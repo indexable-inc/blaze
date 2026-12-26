@@ -14,7 +14,6 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![warn(blaze::default_policy)]
-
 #![blaze::limit(io)]
 
 pub(crate) mod png;
@@ -94,7 +93,13 @@ impl<A: Allocator> Image<A> {
     /// An image of `pixels`, which must be exactly `height` rows of [`row_bytes`]; the width and
     /// the height are each in `1..=`[`MAX_SIDE`].
     #[blaze::limit(alloc, block, suspend, positions)]
-    pub fn new(width: u32, height: u32, color: Color, depth: Depth, pixels: Vec<u8, A>) -> Result<Image<A>, ImageError> {
+    pub fn new(
+        width: u32,
+        height: u32,
+        color: Color,
+        depth: Depth,
+        pixels: Vec<u8, A>,
+    ) -> Result<Image<A>, ImageError> {
         if !(1..=MAX_SIDE).contains(&width) {
             return Err(ImageError::Header { field: "width", value: width });
         }
@@ -161,7 +166,15 @@ impl<A: Allocator, B: Allocator> PartialEq<Image<B>> for Image<A> {
 
 impl<A: Allocator> fmt::Debug for Image<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Image({}x{} {:?} {:?}, {} bytes)", self.width, self.height, self.color, self.depth, self.pixels.len())
+        write!(
+            f,
+            "Image({}x{} {:?} {:?}, {} bytes)",
+            self.width,
+            self.height,
+            self.color,
+            self.depth,
+            self.pixels.len()
+        )
     }
 }
 
@@ -198,7 +211,12 @@ pub fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits) -> Result<Im
 /// Decode to straight RGBA8. Check the pixel count before allocating even the filtered rows.
 /// Sixteen-bit samples contribute their high byte after transparency comparison.
 #[blaze::limit(block, suspend, positions)]
-pub fn decode_rgba8<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits, max_pixels: u64) -> Result<Image<A>, ImageError> {
+pub fn decode_rgba8<A: Allocator>(
+    bytes: &[u8],
+    alloc: A,
+    limits: Limits,
+    max_pixels: u64,
+) -> Result<Image<A>, ImageError> {
     png::decode(bytes, alloc, limits, Some(max_pixels))
 }
 
@@ -283,8 +301,12 @@ impl fmt::Display for ImageError {
                 write!(f, "png: chunk {chunk} at byte {at} is critical and not one PNG defines")
             }
             ImageError::Missing { chunk } => write!(f, "png: the image has no {chunk} chunk"),
-            ImageError::Header { field, value } => write!(f, "png: IHDR's {field} is {value}, which PNG does not allow"),
-            ImageError::PaletteIndex { index, entries } => write!(f, "png: palette index {index} exceeds a palette of {entries} entries"),
+            ImageError::Header { field, value } => {
+                write!(f, "png: IHDR's {field} is {value}, which PNG does not allow")
+            }
+            ImageError::PaletteIndex { index, entries } => {
+                write!(f, "png: palette index {index} exceeds a palette of {entries} entries")
+            }
             ImageError::Limit { limit, asked, most } => {
                 write!(f, "png: the image's {limit} is {asked}, past the decode limit {most}")
             }

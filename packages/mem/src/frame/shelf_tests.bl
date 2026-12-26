@@ -5,7 +5,10 @@
 
 use std::thread;
 
-use super::{CHUNK, SHELF, SPAN_POOL, SPAN_WARM, SPANS, ShelfSize, WARM, WARM_ALL, pooled_span_bytes, size_shelf, spare_bytes, task, trim_spare};
+use super::{
+    CHUNK, SHELF, SPAN_POOL, SPAN_WARM, SPANS, ShelfSize, WARM, WARM_ALL, pooled_span_bytes, size_shelf, spare_bytes,
+    task, trim_spare,
+};
 use crate::{Tag, ok};
 
 #[test]
@@ -64,7 +67,11 @@ fn a_128_thread_machine_keeps_its_idle_frames_under_its_bound() {
     assert!(most <= wide.bytes(), "a 128-thread machine's worker keeps {most} bytes warm, past {}", wide.bytes());
     assert!(128 * most <= 1024 << 20);
     let today = ok(thread::spawn(busy_then_spare).join());
-    assert!(today > wide.bytes(), "the control: an unsized shelf keeps {today} bytes, no more than a sized one's {}", wide.bytes());
+    assert!(
+        today > wide.bytes(),
+        "the control: an unsized shelf keeps {today} bytes, no more than a sized one's {}",
+        wide.bytes()
+    );
     assert!(today <= WARM);
     let eight = ok(thread::spawn(|| {
         size_shelf(ShelfSize::for_threads(8));
@@ -258,18 +265,13 @@ fn deterministic_chunk_magazine_conservation_under_concurrent_load() {
                     frame.with_reset(keep, |f| {
                         let mut slices = Vec::with_capacity(blocks);
                         for blk in 0..blocks {
-                            let tag_byte =
-                                ((tid.wrapping_mul(31)) ^ (round.wrapping_mul(17)) ^ blk).to_le_bytes()[0];
+                            let tag_byte = ((tid.wrapping_mul(31)) ^ (round.wrapping_mul(17)) ^ blk).to_le_bytes()[0];
                             let s = f.alloc_slice_fill_with(1 << 20, |_| tag_byte);
                             slices.push((s, tag_byte));
                         }
                         for (bytes, expected) in slices {
                             assert_eq!(bytes[0], expected, "chunk start corrupted on tid {tid}");
-                            assert_eq!(
-                                bytes[bytes.len() - 1],
-                                expected,
-                                "chunk end corrupted on tid {tid}"
-                            );
+                            assert_eq!(bytes[bytes.len() - 1], expected, "chunk end corrupted on tid {tid}");
                         }
                     });
                     // Task frame (`task == true`) hitting Shelf + per-worker magazine.
@@ -314,8 +316,8 @@ fn settle_spare_cools_only_calling_thread_span_shard_without_map_fixed() {
     };
 
     use super::{
-        Frame, ask_spare_cool, cool_span_pool_shard, pooled_span_bytes_shard, settle_spare,
-        thread_span_shard, trim_span_pool_shard,
+        Frame, ask_spare_cool, cool_span_pool_shard, pooled_span_bytes_shard, settle_spare, thread_span_shard,
+        trim_span_pool_shard,
     };
 
     let ready_a = Arc::new(AtomicBool::new(false));
@@ -341,10 +343,7 @@ fn settle_spare_cools_only_calling_thread_span_shard_without_map_fixed() {
                 let big = frame.alloc_slice_fill_with(3 << 20, |i| i.to_le_bytes()[0]);
                 assert_eq!(big[(3 << 20) - 1], u8::MAX);
             }
-            assert!(
-                pooled_span_bytes_shard(my_shard) >= SPAN_WARM,
-                "shard A holds a warm span before cool"
-            );
+            assert!(pooled_span_bytes_shard(my_shard) >= SPAN_WARM, "shard A holds a warm span before cool");
             ready_a.store(true, Ordering::Release);
             while !ready_b.load(Ordering::Acquire) {
                 thread::yield_now();
@@ -357,19 +356,14 @@ fn settle_spare_cools_only_calling_thread_span_shard_without_map_fixed() {
             let before = blaze_meter::Meter::now();
             cool_span_pool_shard(my_shard);
             assert_eq!(
-                ok(before.used()).calls(blaze_meter::Call::Mmap).0, 0,
+                ok(before.used()).calls(blaze_meter::Call::Mmap).0,
+                0,
                 "discard_after cooling must issue 0 MAP_FIXED/mmap syscalls"
             );
             let a_after = pooled_span_bytes_shard(my_shard);
-            assert!(
-                a_after > 0 && a_after < SPAN_WARM,
-                "thread A's shard cooled to one granule (got {a_after})"
-            );
+            assert!(a_after > 0 && a_after < SPAN_WARM, "thread A's shard cooled to one granule (got {a_after})");
             let b_while = pooled_span_bytes_shard(other_shard);
-            assert!(
-                b_while >= SPAN_WARM,
-                "cooling shard A must not touch shard B (got {b_while})"
-            );
+            assert!(b_while >= SPAN_WARM, "cooling shard A must not touch shard B (got {b_while})");
 
             // Re-warm shard A and verify `ask_spare_cool()` + `settle_spare()` cools shard A
             // alone (leaving shard B warm).
@@ -381,10 +375,7 @@ fn settle_spare_cools_only_calling_thread_span_shard_without_map_fixed() {
             ask_spare_cool();
             assert!(settle_spare(), "thread A answers ask_spare_cool");
             let a_settled = pooled_span_bytes_shard(my_shard);
-            assert!(
-                a_settled < SPAN_WARM,
-                "thread A's settle_spare cooled its own shard (got {a_settled})"
-            );
+            assert!(a_settled < SPAN_WARM, "thread A's settle_spare cooled its own shard (got {a_settled})");
             let b_after_a_settle = pooled_span_bytes_shard(other_shard);
             assert!(
                 b_after_a_settle >= SPAN_WARM,
@@ -396,12 +387,8 @@ fn settle_spare_cools_only_calling_thread_span_shard_without_map_fixed() {
     };
 
     let hb = {
-        let (ready_a, ready_b, cool_done_a, shard_b) = (
-            Arc::clone(&ready_a),
-            Arc::clone(&ready_b),
-            Arc::clone(&cool_done_a),
-            Arc::clone(&shard_b),
-        );
+        let (ready_a, ready_b, cool_done_a, shard_b) =
+            (Arc::clone(&ready_a), Arc::clone(&ready_b), Arc::clone(&cool_done_a), Arc::clone(&shard_b));
         thread::spawn(move || {
             while settle_spare() {}
             let my_shard = thread_span_shard();
@@ -411,20 +398,14 @@ fn settle_spare_cools_only_calling_thread_span_shard_without_map_fixed() {
                 let big = frame.alloc_slice_fill_with(3 << 20, |i| (i ^ 0x5a).to_le_bytes()[0]);
                 assert_eq!(big[(3 << 20) - 1], u8::MAX ^ 0x5a);
             }
-            assert!(
-                pooled_span_bytes_shard(my_shard) >= SPAN_WARM,
-                "shard B holds a warm span before cool"
-            );
+            assert!(pooled_span_bytes_shard(my_shard) >= SPAN_WARM, "shard B holds a warm span before cool");
             ready_b.store(true, Ordering::Release);
             while !ready_a.load(Ordering::Acquire) || !cool_done_a.load(Ordering::Acquire) {
                 thread::yield_now();
             }
             assert!(settle_spare(), "thread B answers ask_spare_cool on its own shard");
             let b_after = pooled_span_bytes_shard(my_shard);
-            assert!(
-                b_after < SPAN_WARM,
-                "thread B's settle_spare cooled its own shard (got {b_after})"
-            );
+            assert!(b_after < SPAN_WARM, "thread B's settle_spare cooled its own shard (got {b_after})");
             trim_span_pool_shard(my_shard);
         })
     };

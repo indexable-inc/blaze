@@ -15,8 +15,7 @@ use crate::narrow;
 pub const MAX_COCHANGE_GROUP: usize = 32;
 
 // The dense rank, next, teleport and outgoing-weight arrays share a 256 MiB budget.
-const MAX_RANK_DOCS: usize = (256 * 1024 * 1024)
-    / (core::mem::size_of::<f32>() + 3 * core::mem::size_of::<f64>());
+const MAX_RANK_DOCS: usize = (256 * 1024 * 1024) / (core::mem::size_of::<f32>() + 3 * core::mem::size_of::<f64>());
 
 // Even at d = 0.999, the initial error contracts to less than 1e-28
 // after this many steps. A roundoff cycle must not run forever.
@@ -25,11 +24,7 @@ const MAX_RANK_ITERS: usize = 65_536;
 /// Log-compressed authority contribution `ln(1 + max(0, pagerank))` for ranking fusion.
 #[inline]
 pub fn authority_boost(pagerank: f32) -> f32 {
-    let clamped = if pagerank.is_finite() && pagerank > 0.0 {
-        pagerank
-    } else {
-        0.0
-    };
+    let clamped = if pagerank.is_finite() && pagerank > 0.0 { pagerank } else { 0.0 };
     blaze_math::lnf(1.0 + clamped)
 }
 
@@ -97,7 +92,9 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         }
         self.authority_doc_count = None;
         let storage = Erased::new(&self.alloc);
-        with alloc = storage.handle() { self.edges.push(edge); }
+        with alloc = storage.handle() {
+            self.edges.push(edge);
+        }
     }
 
     /// Links every distinct pair in `docs` with bidirectional [`EdgeKind::CoChange`] edges.
@@ -139,13 +136,8 @@ impl<A: Allocator + Clone> EntityGraph<A> {
     /// Computes deterministic global PageRank over `0..doc_count`, normalized so the mean
     /// authority across all documents is `1.0`. Returns an empty vector if the count
     /// would require over 256 MiB of dense working arrays.
-    pub fn compute_pagerank(
-        &self,
-        doc_count: usize,
-        damping: f32,
-        max_iters: usize,
-        eps: f32,
-    ) -> cap::Vec<f32> using alloc: Alloc<'_> {
+    pub fn compute_pagerank(&self, doc_count: usize, damping: f32, max_iters: usize, eps: f32) -> cap::Vec<f32>
+    using alloc: Alloc<'_> {
         self.personalized_pagerank(doc_count, &[], damping, max_iters, eps)
     }
 
@@ -193,20 +185,13 @@ impl<A: Allocator + Clone> EntityGraph<A> {
     ) {
         let doc_count = result.len();
 
-        let d = if damping.is_finite() {
-            damping.clamp(0.0, 0.999)
-        } else {
-            0.85
-        };
+        let d = if damping.is_finite() { damping.clamp(0.0, 0.999) } else { 0.85 };
         let tol = if eps.is_finite() && eps > 0.0 { eps } else { 1e-6 };
         let n = f64::from(u32::try_from(doc_count).unwrap_or(u32::MAX));
         let inv_n = 1.0 / n;
 
         // Repeated finite f32 weights can overflow before normalization.
-        let mut teleport = LinearGuard::new(
-            BrandedVec::from_elem_in(cx, 0.0f64, doc_count),
-            |v| v.drop_with(cx),
-        );
+        let mut teleport = LinearGuard::new(BrandedVec::from_elem_in(cx, 0.0f64, doc_count), |v| v.drop_with(cx));
         let mut seed_sum = 0.0f64;
         for &(doc_id, w) in seeds {
             if w.is_finite() && w > 0.0 {
@@ -228,10 +213,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         }
 
         // Compute outgoing weight sum per document.
-        let mut out_sum = LinearGuard::new(
-            BrandedVec::from_elem_in(cx, 0.0f64, doc_count),
-            |v| v.drop_with(cx),
-        );
+        let mut out_sum = LinearGuard::new(BrandedVec::from_elem_in(cx, 0.0f64, doc_count), |v| v.drop_with(cx));
         for edge in self.edges.iter() {
             let s = edge.src.index();
             let t = edge.dst.index();
@@ -245,10 +227,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         result.fill(narrow(inv_n));
         // Round once per destination. Rounding after every parallel edge can
         // lose the entire contribution of a large group of light edges.
-        let mut next = LinearGuard::new(
-            BrandedVec::from_elem_in(cx, 0.0f64, doc_count),
-            |v| v.drop_with(cx),
-        );
+        let mut next = LinearGuard::new(BrandedVec::from_elem_in(cx, 0.0f64, doc_count), |v| v.drop_with(cx));
         for _ in 0..max_iters.min(MAX_RANK_ITERS) {
             let mut dangling_mass = 0.0f64;
             for (&r, &os) in result.iter().zip(out_sum.iter()) {

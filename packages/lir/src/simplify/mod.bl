@@ -13,11 +13,11 @@
 
 use core::fmt;
 
-use crate::{AlgebraicLaws, BuildError, Flags, Op, Ty, VerifyError, View};
-use blaze_ids::ContentId;
 use crate::body::{Bodies, BodyId};
 use crate::func::{ParamKind, RefId, RefKind, RefRec, SigId};
+use crate::{AlgebraicLaws, BuildError, Flags, Op, Ty, VerifyError, View};
 use crate::{guard_filled as scratch_filled, scratch_vec};
+use blaze_ids::ContentId;
 
 #[cfg(test)]
 use crate::tests::must_ok;
@@ -76,8 +76,12 @@ impl CallAlgebraicSpec {
         Some(Self { callee, laws, identity_const, proof_digest: witness_digest })
     }
 
-    pub const fn callee(self) -> ContentId { self.callee }
-    pub const fn laws(self) -> AlgebraicLaws { self.laws }
+    pub const fn callee(self) -> ContentId {
+        self.callee
+    }
+    pub const fn laws(self) -> AlgebraicLaws {
+        self.laws
+    }
 
     /// Derive usable identity sides without changing the certified bits.
     fn rewrite_laws(self) -> AlgebraicLaws {
@@ -93,8 +97,12 @@ impl CallAlgebraicSpec {
         laws
     }
 
-    pub const fn identity_const(self) -> Option<u64> { self.identity_const }
-    pub const fn proof_digest(self) -> [u8; 32] { self.proof_digest }
+    pub const fn identity_const(self) -> Option<u64> {
+        self.identity_const
+    }
+    pub const fn proof_digest(self) -> [u8; 32] {
+        self.proof_digest
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -134,11 +142,13 @@ impl<'a> AlgebraicLawTable<'a> {
     /// Bind the caller's identity to the borrowed code and reference columns.
     /// Rebind for each root. Two roots can share the exact same LIR storage,
     /// in which case only the caller can distinguish them.
-    pub fn for_body<'b>(
-        self, view: View<'b>, root: BodyId, bodies: &'b dyn Bodies,
-    ) -> AlgebraicLawTable<'b> where 'a: 'b {
+    pub fn for_body<'b>(self, view: View<'b>, root: BodyId, bodies: &'b dyn Bodies) -> AlgebraicLawTable<'b>
+    where
+        'a: 'b,
+    {
         AlgebraicLawTable {
-            rows: self.rows, sorted: self.sorted,
+            rows: self.rows,
+            sorted: self.sorted,
             scope: Some(CallScope { ops: view.ops, refs: view.refs, root, bodies }),
         }
     }
@@ -151,8 +161,7 @@ impl<'a> AlgebraicLawTable<'a> {
         if self.sorted {
             let first = self.rows.partition_point(|row| row.callee < callee);
             let (row, rest) = self.rows.get(first..)?.split_first()?;
-            return (row.callee == callee && !rest.first().is_some_and(|r| r.callee == callee))
-                .then_some(*row);
+            return (row.callee == callee && !rest.first().is_some_and(|r| r.callee == callee)).then_some(*row);
         }
         let mut rows = self.rows.iter().filter(|row| row.callee == callee);
         let row = *rows.next()?;
@@ -168,7 +177,8 @@ impl<'a> AlgebraicLawTable<'a> {
         let &[callee, sig, 2, left, right, ..] = view.extra.get(at..)? else { return None };
         let scope = self.scope?;
         let reference = RefId(callee);
-        if !core::ptr::eq(scope.ops, view.ops) || !core::ptr::eq(scope.refs, view.refs)
+        if !core::ptr::eq(scope.ops, view.ops)
+            || !core::ptr::eq(scope.refs, view.refs)
             || RefKind::from_word(view.try_reference(reference)?.kind) != Some(RefKind::Func)
         {
             return None;
@@ -261,9 +271,7 @@ pub mod escape {
 
     use super::SimplifyError;
     pub(crate) use super::escape_analysis::escape_sources;
-    pub use super::escape_analysis::{
-        AllocRole, EscapeOutput, EscapeStats, EscapeSummary, summarize_escape,
-    };
+    pub use super::escape_analysis::{AllocRole, EscapeOutput, EscapeStats, EscapeSummary, summarize_escape};
     use super::stack_promo::{StackAllocRole, stack_promo};
     use crate::View;
 
@@ -283,8 +291,10 @@ pub mod escape {
                 AllocRole::Alloc { size_arg: 0, align_arg: None } => arity == 1,
                 AllocRole::Alloc { size_arg: 0, align_arg: Some(1) } => arity == 2,
                 AllocRole::Dealloc { ptr_arg: 0 } => arity == 1 || arity == 3,
-                AllocRole::Alloc { .. } | AllocRole::Dealloc { .. }
-                | AllocRole::EscapingCall | AllocRole::NonEscapingCall => false,
+                AllocRole::Alloc { .. }
+                | AllocRole::Dealloc { .. }
+                | AllocRole::EscapingCall
+                | AllocRole::NonEscapingCall => false,
             };
             StackAllocRole::Ordinary(if expected { role } else { AllocRole::EscapingCall })
         };
@@ -335,49 +345,46 @@ pub mod vectorize;
 
 pub use aegraph::{AegraphOpts, AegraphOutput, AegraphStats, EClassId, aegraph_optimize, aegraph_optimize_with_laws};
 pub use alias::{
-    BaseObj, LoopExtent, LoopMemAccess, SlabPtr, base_obj_of, decompose_slab_ptr,
-    may_alias_base_objs, provably_noalias_bases, provably_noalias_bases_with_escape,
-    provably_noalias_loop_accesses, provably_noalias_loop_accesses_with_escape, ptr_root,
+    BaseObj, LoopExtent, LoopMemAccess, SlabPtr, base_obj_of, decompose_slab_ptr, may_alias_base_objs,
+    provably_noalias_bases, provably_noalias_bases_with_escape, provably_noalias_loop_accesses,
+    provably_noalias_loop_accesses_with_escape, ptr_root,
 };
 pub use amac::{AmacOpts, AmacOutput, AmacStats, interleave_amac_loops};
 pub use bce::{BceOutput, BceStats, eliminate_redundant_checks};
 pub use bce_hoist::{BceHoistOpts, BceHoistOutput, BceHoistStats, hoist_loop_bounds_checks};
 pub use cert_validate::{
-    BvTranslationCert, BvTranslationVerdict, CertLowerError, CertValidateOpts, LirCertOutcome,
-    LirProofCert, certify_lir_equivalence, lower_lir_to_cic, validate_pass_bv_lrat,
+    BvTranslationCert, BvTranslationVerdict, CertLowerError, CertValidateOpts, LirCertOutcome, LirProofCert,
+    certify_lir_equivalence, lower_lir_to_cic, validate_pass_bv_lrat,
 };
 pub use certified_opt::{RewriteRuleReport, verify_optimizer_rewrite_suite};
 pub use coldsplit::{ColdSplitOutput, ColdSplitStats, RpoOrderOutput, partition_cold_blocks, reorder_blocks_rpo};
-pub use coro_opt::{
-    CoroFramePlan, CoroFrameSlot, CoroFrameStats, pack_coroutine_frame_colored,
-};
+pub use coro_opt::{CoroFramePlan, CoroFrameSlot, CoroFrameStats, pack_coroutine_frame_colored};
 pub use dce::{coalesce_cfg, dead, dead_strip_assumes};
 pub use devirt::{
-    DevirtOutput, DevirtStats, IndirectTarget, VtableMethodOffset, VtableSlotOffset,
-    find_vtable_load_slot, speculative_devirt,
+    DevirtOutput, DevirtStats, IndirectTarget, VtableMethodOffset, VtableSlotOffset, find_vtable_load_slot,
+    speculative_devirt,
 };
 // LTO has its own interprocedural escape summaries and larger layout budget.
 pub use escape_analysis::{
     AllocRole, EscapeOutput, EscapeStats, EscapeSummary, promote_heap_to_stack, summarize_escape,
 };
 pub use gemm::{
-    GemmOpts, GemmOutput, GemmStats, SME2_GEMM_F32_INTRINSIC, SME2_GEMM_F64_INTRINSIC,
-    SME2_GEMM_I8_I32_INTRINSIC, SME2_GEMM_U8_U32_INTRINSIC, optimize_gemm_loops,
+    GemmOpts, GemmOutput, GemmStats, SME2_GEMM_F32_INTRINSIC, SME2_GEMM_F64_INTRINSIC, SME2_GEMM_I8_I32_INTRINSIC,
+    SME2_GEMM_U8_U32_INTRINSIC, optimize_gemm_loops,
 };
 pub use heapfwd::{HeapFwdCallRole, HeapFwdOutput, HeapFwdStats, forward_readonly_heap_clones};
 pub use ifconv::{IfConvOutput, IfConvStats, if_convert};
 pub use jump_thread::thread_jumps;
 pub use licm::hoist_loop_invariants;
-pub use modiv::{ModIvOutput, ModIvStats, reduce_mod_ivs};
 pub use loopnest::{LoopNestOutput, LoopNestStats, fuse_adjacent_loops, interchange_and_tile_loops};
 pub use mach_egraph::{
-    AppleM5PortModel, CacheDecodeError, CacheEncodeError, CachedRewrite, MachEGraphOpts, MachEGraphOutput, MachEGraphStats,
-    SuperoptCache, optimize_mach_egraph,
+    AppleM5PortModel, CacheDecodeError, CacheEncodeError, CachedRewrite, MachEGraphOpts, MachEGraphOutput,
+    MachEGraphStats, SuperoptCache, optimize_mach_egraph,
 };
 pub use memssa::{
-    AliasAnalysis, MemLoc, MemNodeKind, MemSsaGraph, MemSsaOutput, MemSsaStats, MemVersion,
-    SlotEscape, optimize_memssa,
+    AliasAnalysis, MemLoc, MemNodeKind, MemSsaGraph, MemSsaOutput, MemSsaStats, MemVersion, SlotEscape, optimize_memssa,
 };
+pub use modiv::{ModIvOutput, ModIvStats, reduce_mod_ivs};
 pub use modulo_sched::{ModuloSchedOpts, ModuloSchedOutput, ModuloSchedStats, NotPipelined, swing_modulo_schedule};
 pub use prefetch::{
     PREFETCH_READ_L1_INTRINSIC, PrefetchOutput, PrefetchStats, build_fast_utoa_u64, build_swisstable_probe_16b,
@@ -393,8 +400,8 @@ pub use rvsdg::{PortCostModel, RegionCost, RvsdgOutput, RvsdgStats, co_optimize_
 pub use sched::{SchedOutput, SchedStats, schedule_dag};
 pub use semproof::CertifiedParamProof;
 pub use semproof::{
-    ParamProof, SemProofOutput, SemProofStats, apply_semantic_proofs,
-    apply_semantic_proofs_auto, extract_param_proofs_from_view,
+    ParamProof, SemProofOutput, SemProofStats, apply_semantic_proofs, apply_semantic_proofs_auto,
+    extract_param_proofs_from_view,
 };
 pub use simd_idioms::{
     A64_CRC32B_INTRINSIC, A64_CRC32CB_INTRINSIC, A64_CRC32CX_INTRINSIC, A64_CRC32X_INTRINSIC, NEON_SDOT_INTRINSIC,
@@ -411,17 +418,15 @@ pub use stream_fusion::{StreamFusionOutput, StreamFusionStats, fuse_streams};
 pub use superopt::{AArch64MicroArch, SuperoptOpts, SuperoptOutput, SuperoptStats, superopt_a64};
 pub use taildup::{TailDupOutput, TailDupStats, tail_duplicate_dispatch};
 pub use unroll::{
-    NotRotated, RotateDeclines, RotateOutput, RotateStats, UnrollOutput, UnrollStats, rotate_loops,
-    unroll_scalar_loops,
+    NotRotated, RotateDeclines, RotateOutput, RotateStats, UnrollOutput, UnrollStats, rotate_loops, unroll_scalar_loops,
 };
 pub use unswitch::{UnswitchOutput, UnswitchStats, unswitch_loops};
 pub use validate::{
     Counterexample, OutcomeSummary, ValidationOpts, ValidationReport, prove_i8_rewrite_exact, validate_equivalence,
 };
 pub use vectorize::{
-    ParallelCallReduction, ReductionOrder, VectorizeOutput, VectorizeStats,
-    auto_vectorize_loops, auto_vectorize_loops_with_width, recognize_parallel_call_reductions,
-    vectorize_iv_div_loops,
+    ParallelCallReduction, ReductionOrder, VectorizeOutput, VectorizeStats, auto_vectorize_loops,
+    auto_vectorize_loops_with_width, recognize_parallel_call_reductions, vectorize_iv_div_loops,
 };
 
 #[cfg(test)]
@@ -543,9 +548,13 @@ pub(super) fn reserve_column<T, A: core::alloc::Allocator>(
         return Ok(());
     }
     let what = core::any::type_name::<T>();
-    let overflow = || SimplifyError::allocation(inst, table, blaze_own::AllocFailure::CapacityOverflow {
-        what, len, additional: count,
-    });
+    let overflow = || {
+        SimplifyError::allocation(
+            inst,
+            table,
+            blaze_own::AllocFailure::CapacityOverflow { what, len, additional: count },
+        )
+    };
     let minimum = if core::mem::size_of::<T>() == 1 { 8 } else { 4 };
     let target = len.checked_add(count).ok_or_else(overflow)?.max(column.capacity().saturating_mul(2)).max(minimum);
     let Ok(layout) = core::alloc::Layout::array::<T>(target) else {

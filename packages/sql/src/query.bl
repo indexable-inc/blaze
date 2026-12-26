@@ -125,9 +125,7 @@ pub struct Join<'s, A: Allocator> {
 impl<A: Allocator> Query<'_, A> {
     fn fits_debug(&self, depth: u32) -> bool {
         depth < MAX_DEPTH
-            && self.with.as_ref().map_or(true, |with| {
-                with.ctes.iter().all(|cte| cte.query.fits_debug(depth + 1))
-            })
+            && self.with.as_ref().map_or(true, |with| with.ctes.iter().all(|cte| cte.query.fits_debug(depth + 1)))
             && self.body.fits_debug(depth + 1)
     }
 }
@@ -140,9 +138,7 @@ impl<A: Allocator> SetExpr<'_, A> {
         match self {
             Self::Core(core) => core.from.iter().all(|item| item.fits_debug(depth + 1)),
             Self::Nested(query) => query.fits_debug(depth + 1),
-            Self::SetOp { left, right, .. } => {
-                left.fits_debug(depth + 1) && right.fits_debug(depth + 1)
-            }
+            Self::SetOp { left, right, .. } => left.fits_debug(depth + 1) && right.fits_debug(depth + 1),
         }
     }
 }
@@ -155,9 +151,7 @@ impl<A: Allocator> FromItem<'_, A> {
         match self {
             Self::Table { .. } | Self::Function { .. } => true,
             Self::Subquery { query, .. } => query.fits_debug(depth + 1),
-            Self::Join(join) => {
-                join.left.fits_debug(depth + 1) && join.right.fits_debug(depth + 1)
-            }
+            Self::Join(join) => join.left.fits_debug(depth + 1) && join.right.fits_debug(depth + 1),
         }
     }
 }
@@ -270,9 +264,7 @@ impl<A: Allocator> Analytic<'_, A> {
             Analytic::Exists(_) => "`exists`",
             Analytic::InQuery { .. } => "`in (select ..)`",
             Analytic::Aggregate(Aggregate { over: Some(_), .. }) => "a window function",
-            Analytic::Aggregate(Aggregate { over: None, .. }) => {
-                "an aggregate with `filter` or `order by`"
-            }
+            Analytic::Aggregate(Aggregate { over: None, .. }) => "an aggregate with `filter` or `order by`",
             Analytic::Convert { .. } => "a cast to a query type",
             Analytic::Files(_) => "`@table`",
         }

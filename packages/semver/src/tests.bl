@@ -159,17 +159,8 @@ fn repeated_bounds_on_long_prerelease_components() {
 fn the_specs_order() {
     // SemVer 2.0.0, section 11.
     let chain = [
-        "1.0.0-alpha",
-        "1.0.0-alpha.1",
-        "1.0.0-alpha.beta",
-        "1.0.0-beta",
-        "1.0.0-beta.2",
-        "1.0.0-beta.11",
-        "1.0.0-rc.1",
-        "1.0.0",
-        "2.0.0",
-        "2.1.0",
-        "2.1.1",
+        "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11",
+        "1.0.0-rc.1", "1.0.0", "2.0.0", "2.1.0", "2.1.1",
     ];
     for pair in chain.windows(2) {
         let (a, b) = (v(pair[0]), v(pair[1]));
@@ -185,10 +176,7 @@ fn the_specs_order() {
     assert_eq!(v("1.0.0+1").cmp(&v("1.0.0+01")), Ordering::Less, "equal values, shorter first");
     assert_ne!(a, b);
     // Numeric identifiers of any length.
-    assert_eq!(
-        v("1.0.0-99999999999999999999").cmp(&v("1.0.0-100000000000000000000")),
-        Ordering::Less
-    );
+    assert_eq!(v("1.0.0-99999999999999999999").cmp(&v("1.0.0-100000000000000000000")), Ordering::Less);
 }
 
 #[test]
@@ -218,10 +206,7 @@ fn versions_and_requirements_are_their_text_as_values() {
     let bad = Value::from_in(&"1.x.3", heap());
     let error = read(&bad).unwrap_err();
     assert_eq!(error.shape, Shape::Invalid { ty: "version" });
-    assert_eq!(
-        format_in!(heap(), "{error}"),
-        format_in!(heap(), "the value: not a version: {}", version_err("1.x.3"))
-    );
+    assert_eq!(format_in!(heap(), "{error}"), format_in!(heap(), "the value: not a version: {}", version_err("1.x.3")));
     let error = read_req(&Value::from_in(&"*, ^1", heap())).unwrap_err();
     assert_eq!(error.shape, Shape::Invalid { ty: "version requirement" });
     // `Version::parse` and `VersionReq::parse` are `parse_in` under `Limits::SHIPPED` in
@@ -270,10 +255,7 @@ fn version_refusals_name_the_offset_and_part() {
     assert_eq!(v("18446744073709551615.0.0").major, u64::MAX);
     assert_eq!(v("1.0.0+001").build.as_str(), "001", "leading zeros are allowed in build metadata");
     let long = format_in!(heap(), "1.0.0-{:a>2000}", "");
-    assert_eq!(
-        version_err(&long).what,
-        What::TooLong { len: long.len(), most: Limits::SHIPPED.most_len }
-    );
+    assert_eq!(version_err(&long).what, What::TooLong { len: long.len(), most: Limits::SHIPPED.most_len });
     assert!(Prerelease::new_in("alpha.01", heap()).is_err());
     assert_eq!(Prerelease::new_in("alpha.1", heap()).unwrap().as_str(), "alpha.1");
 }
@@ -356,10 +338,7 @@ fn requirement_refusals_name_the_offset() {
     assert_eq!(req_err("*, <2"), Error { at: 1, part: Part::Requirement, what: What::WildcardNotAlone });
     assert_eq!(req_err("* 1").what, What::AfterWildcard);
     assert_eq!(req_err("1.*.3"), Error { at: 4, part: Part::Patch, what: What::AfterWildcard });
-    assert_eq!(
-        req_err(">=1 <2"),
-        Error { at: 4, part: Part::Requirement, what: What::ExpectedComma('<') }
-    );
+    assert_eq!(req_err(">=1 <2"), Error { at: 4, part: Part::Requirement, what: What::ExpectedComma('<') });
     assert_eq!(req_err("1.0,"), Error { at: 4, part: Part::Major, what: What::End });
     assert_eq!(req_err("^01").what, What::LeadingZero);
     assert_eq!(req_err("1.2.3 - 2.0").what, What::ExpectedComma('-'));
@@ -548,7 +527,9 @@ fn caps(tape: &Tape) -> Result<(), Broken<CapBroken>> {
             }
         }
         Err(error) => Err(wrong(format_in!(heap(), "{error}"))),
-        Ok(_) if len > limits.most_len || count > limits.most_comparators => Err(wrong(Text::from_str_in("read", heap()))),
+        Ok(_) if len > limits.most_len || count > limits.most_comparators => {
+            Err(wrong(Text::from_str_in("read", heap())))
+        }
         Ok(_) => Ok(()),
     }
 }

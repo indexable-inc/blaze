@@ -6,8 +6,8 @@ use blaze_sim::{Broke, Config, Tape};
 
 use super::{doc_comment_value, has_bare_cr, is_bare_cr, line_break_len, line_comment_text, without_break_crs};
 use crate::unescape::{
-    EscapeError, check_raw_byte_str, check_raw_c_str, check_raw_str, unescape_byte, unescape_byte_str,
-    unescape_c_str, unescape_char, unescape_str_breaking,
+    EscapeError, check_raw_byte_str, check_raw_c_str, check_raw_str, unescape_byte, unescape_byte_str, unescape_c_str,
+    unescape_char, unescape_str_breaking,
 };
 use crate::{Edition, LexedStr, SyntaxKind};
 
@@ -45,7 +45,8 @@ const PIECES: &[&str] = &[
 ];
 
 /// Frontmatters a drawn source may open with (after its shebang), in their LF form.
-const FRONTMATTERS: &[&str] = &["---\n---\n", "---cargo\n[package]\nedition = \"2024\"\n---\n", "----  x.toml \n\n----\n"];
+const FRONTMATTERS: &[&str] =
+    &["---\n---\n", "---cargo\n[package]\nedition = \"2024\"\n---\n", "----  x.toml \n\n----\n"];
 
 /// Which rules the values are read by: the tree's, or a planted bug.
 #[derive(Clone, Copy, Debug)]
@@ -103,9 +104,7 @@ fn value(text: &str, start: usize, token: &str, kind: SyntaxKind, map: &[usize],
             L::Str { .. } | L::Char { .. } => (1, 1),
             L::ByteStr { .. } | L::CStr { .. } | L::Byte { .. } => (2, 1),
             L::RawStr { n_hashes } => (2 + hashes(n_hashes), 1 + hashes(n_hashes)),
-            L::RawByteStr { n_hashes } | L::RawCStr { n_hashes } => {
-                (3 + hashes(n_hashes), 1 + hashes(n_hashes))
-            }
+            L::RawByteStr { n_hashes } | L::RawCStr { n_hashes } => (3 + hashes(n_hashes), 1 + hashes(n_hashes)),
             L::Int { .. } | L::Float { .. } => return out,
         };
         let Some(inside) = quoted.get(open..quoted.len().saturating_sub(close)) else { return out };

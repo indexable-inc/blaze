@@ -15,9 +15,9 @@
 //!
 //! A core over the recipes: every function that keeps text takes `alloc` and returns it in that allocator; nothing is read
 //! but its arguments and the two per-image registries.
-use blaze_int::Int as _;
 use crate::string::TextOutput;
 use blaze_data::Value;
+use blaze_int::Int as _;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};
 use blaze_text::{Put, Show, Shown, Writes};
 use core::{any::Any, fmt};
@@ -184,13 +184,18 @@ impl Show for Problem<'_> {
         match self.why {
             Why::Allocation(cause) => out.str("could not allocate ").str(cause.what()),
             Why::Unreadable => out.str("cannot read the old value"),
-            Why::DoesNotFit { value, into } => out.str("the old value ").float(value).str(" does not fit ").show(&Named(into)),
+            Why::DoesNotFit { value, into } => {
+                out.str("the old value ").float(value).str(" does not fit ").show(&Named(into))
+            }
             Why::UnreadableTag => out.str("a choice with an unreadable tag"),
             Why::UnknownChoice { value } => out.str("the old value ").int(value).str(" is not a known choice"),
             Why::ChoiceGone { choice } => out.str("the choice `").str(choice).str("` no longer exists"),
-            Why::NeedsStep { was, now } => {
-                out.str("was ").show(&Named(was)).str(", is now ").show(&Named(now)).str(": add a migration step for this field")
-            }
+            Why::NeedsStep { was, now } => out
+                .str("was ")
+                .show(&Named(was))
+                .str(", is now ")
+                .show(&Named(now))
+                .str(": add a migration step for this field"),
             Why::Short { bytes, layout } => out.str("a value of ").int(bytes).str(" bytes, the layout is ").int(layout),
             Why::Step { component, from, to, error } => {
                 out.str(component).str(" migration ").int(from).str(" -> ").int(to).str(": ").show(&error)
@@ -267,7 +272,13 @@ impl<'a> Report<'a> {
     /// An empty report in `alloc`.
     #[must_use]
     pub fn new_in(alloc: Alloc<'a>) -> Self {
-        Self { renamed: cap::Vec::new(), alloc, defaulted: cap::Vec::new(), dropped: cap::Vec::new(), widened: cap::Vec::new() }
+        Self {
+            renamed: cap::Vec::new(),
+            alloc,
+            defaulted: cap::Vec::new(),
+            dropped: cap::Vec::new(),
+            widened: cap::Vec::new(),
+        }
     }
 
     pub fn renamed(&self) -> &[(cap::String, cap::String)] {
@@ -318,7 +329,11 @@ impl Show for Report<'_> {
                 out.str(a.as_str()).str(" -> ").str(b.as_str());
             }
         }
-        for (label, names) in [("new, defaulted: ", &self.defaulted), ("dropped: ", &self.dropped), ("widened: ", &self.widened)] {
+        for (label, names) in [
+            ("new, defaulted: ", &self.defaulted),
+            ("dropped: ", &self.dropped),
+            ("widened: ", &self.widened),
+        ] {
             if !names.is_empty() {
                 part(out, label);
                 out.join(names.iter().map(cap::String::as_str), ", ");
@@ -431,8 +446,8 @@ fn wide_integer(kind: Prim, bytes: &[u8]) -> Option<i128> {
     match kind {
         Prim::I64 => Some(i128::from(i64::from_ne_bytes(bits))),
         Prim::U64 => Some(i128::from(u64::from_ne_bytes(bits))),
-        Prim::Bool | Prim::U8 | Prim::U16 | Prim::U32 | Prim::I8 | Prim::I16 | Prim::I32
-        | Prim::F32 | Prim::F64 | Prim::Ptr | Prim::Str => None,
+        Prim::Bool | Prim::U8 | Prim::U16 | Prim::U32 | Prim::I8 | Prim::I16 | Prim::I32 | Prim::F32 | Prim::F64
+        | Prim::Ptr | Prim::Str => None,
     }
 }
 
@@ -482,7 +497,11 @@ fn write_num(kind: Prim, v: f64, exact: Option<i128>, out: &mut [u8]) -> bool {
 fn prim_kind(r: &Recipe) -> Option<Prim> {
     match r {
         Recipe::Prim { kind, .. } if !matches!(kind, Prim::Ptr | Prim::Str) => Some(*kind),
-        Recipe::Prim { .. } | Recipe::Array { .. } | Recipe::Struct { .. } | Recipe::Enum { .. } | Recipe::Opaque { .. } => None,
+        Recipe::Prim { .. }
+        | Recipe::Array { .. }
+        | Recipe::Struct { .. }
+        | Recipe::Enum { .. }
+        | Recipe::Opaque { .. } => None,
     }
 }
 
@@ -534,9 +553,13 @@ fn convert_value<'a>(
                     if was_renamed {
                         report.rename(path, o.name, n.name)?;
                     }
-                    let ob = ob.get(o.offset..).and_then(|b| b.get(..o.ty.size()))
+                    let ob = ob
+                        .get(o.offset..)
+                        .and_then(|b| b.get(..o.ty.size()))
                         .ok_or_else(|| problem(here.as_str(), Why::Unreadable, alloc))?;
-                    let nb = nb.get_mut(n.offset..).and_then(|b| b.get_mut(..n.ty.size()))
+                    let nb = nb
+                        .get_mut(n.offset..)
+                        .and_then(|b| b.get_mut(..n.ty.size()))
                         .ok_or_else(|| problem(here.as_str(), Why::Unreadable, alloc))?;
                     convert_value(here.as_str(), (o.ty, n.ty), ob, nb, &[], report, alloc)?;
                 }
@@ -545,7 +568,9 @@ fn convert_value<'a>(
         }
         for o in of {
             let kept = nf.iter().any(|n| n.name == o.name)
-                || renames.iter().any(|(new_name, old_name)| *old_name == o.name && nf.iter().any(|n| n.name == *new_name));
+                || renames
+                    .iter()
+                    .any(|(new_name, old_name)| *old_name == o.name && nf.iter().any(|n| n.name == *new_name));
             if !kept {
                 record(&mut report.dropped, join(path, o.name, alloc)?, alloc)?;
             }
@@ -564,9 +589,13 @@ fn convert_value<'a>(
             [a, b, c, d, e, f, g, h] => (i64::from_ne_bytes([a, b, c, d, e, f, g, h]), -1),
             _ => return Err(unreadable()),
         };
-        let name = oc.iter().find(|(_, v)| *v & mask == value).map(|(n, _)| *n)
+        let name = oc
+            .iter()
+            .find(|(_, v)| *v & mask == value)
+            .map(|(n, _)| *n)
             .ok_or_else(|| problem(path, Why::UnknownChoice { value }, alloc))?;
-        let to = nc.iter().find(|(n, _)| *n == name).ok_or_else(|| problem(path, Why::ChoiceGone { choice: name }, alloc))?;
+        let to =
+            nc.iter().find(|(n, _)| *n == name).ok_or_else(|| problem(path, Why::ChoiceGone { choice: name }, alloc))?;
         if !(nb.is_empty() && nc.len() == 1) && !write_tag(to.1, nb) {
             return Err(unreadable());
         }
@@ -639,7 +668,9 @@ impl NewValue<'_> {
     /// # Errors
     /// Returns a field-specific error for a missing, mismatched or truncated field.
     pub fn set<T: Copy + 'static>(&mut self, name: &'static str, v: T) -> Result<(), StepError> {
-        let f = struct_fields(self.recipe).and_then(|fs| fs.iter().find(|f| f.name == name)).ok_or(StepError::NoField { field: name })?;
+        let f = struct_fields(self.recipe)
+            .and_then(|fs| fs.iter().find(|f| f.name == name))
+            .ok_or(StepError::NoField { field: name })?;
         if f.ty.size() != size_of::<T>() {
             return Err(StepError::Size { field: name, field_bytes: f.ty.size(), value_bytes: size_of::<T>() });
         }
@@ -647,7 +678,9 @@ impl NewValue<'_> {
         let kind = prim_kind(f.ty).ok_or(mismatch)?;
         let value: &dyn Any = &v;
         let mut store = |src: &[u8]| {
-            let bytes = f.offset.checked_add(src.len())
+            let bytes = f
+                .offset
+                .checked_add(src.len())
                 .filter(|&end| end <= self.recipe.size())
                 .and_then(|end| self.bytes.get_mut(f.offset..end))
                 .ok_or(StepError::Short { field: name })?;
@@ -700,8 +733,7 @@ pub fn convert<'a>(
     let Some(initial) = default.get(..new.size()) else {
         return Err(problem("", Why::Short { bytes: default.len(), layout: new.size() }, alloc));
     };
-    let bytes_out = with alloc = alloc { cap::Vec::try_from_slice(initial) }
-        .map_err(|cause| allocation(cause, alloc))?;
+    let bytes_out = with alloc = alloc { cap::Vec::try_from_slice(initial) }.map_err(|cause| allocation(cause, alloc))?;
     let mut out = LinearGuard::new(bytes_out, |v| v.drop_with(alloc));
     let mut report = Report::new_in(alloc);
     convert_value("", (old, new), source, &mut out, renames, &mut report, alloc)?;
@@ -744,7 +776,8 @@ pub fn convert_all<'a, E: Copy>(
     });
     let mut report = Report::new_in(alloc);
     for (i, (e, bytes)) in instances.iter().enumerate() {
-        let (b, r) = convert(old, new, renames, steps, default, bytes, alloc).map_err(|problem| InstanceProblem { instance: i, problem })?;
+        let (b, r) = convert(old, new, renames, steps, default, bytes, alloc)
+            .map_err(|problem| InstanceProblem { instance: i, problem })?;
         if i == 0 {
             report = r;
         }
@@ -759,9 +792,14 @@ fn json_kind(v: &Value<Alloc<'_>>, r: &Recipe) -> bool {
         Recipe::Prim { kind: Prim::Bool, .. } => matches!(v, Value::Bool(_)),
         Recipe::Prim { kind: Prim::Str | Prim::Ptr, .. } => matches!(v, Value::Text(_) | Value::Null),
         Recipe::Prim { .. } => matches!(v, Value::Int(_) | Value::Float(_)),
-        Recipe::Array { len, elem, .. } => v.as_list().is_some_and(|a| a.len() == *len && a.iter().all(|x| json_kind(x, elem))),
+        Recipe::Array { len, elem, .. } => {
+            v.as_list().is_some_and(|a| a.len() == *len && a.iter().all(|x| json_kind(x, elem)))
+        }
         Recipe::Struct { .. } => matches!(v, Value::Map(_)),
-        Recipe::Enum { consts, .. } => v.as_str().is_some_and(|s| consts.iter().any(|(n, _)| *n == s)) || matches!(v, Value::Int(_) | Value::Float(_)),
+        Recipe::Enum { consts, .. } => {
+            v.as_str().is_some_and(|s| consts.iter().any(|(n, _)| *n == s))
+                || matches!(v, Value::Int(_) | Value::Float(_))
+        }
         Recipe::Opaque { .. } => true,
     }
 }
@@ -801,7 +839,11 @@ fn check_obj<'a>(
             None => record(&mut report.defaulted, LinearGuard::dismiss(here), alloc)?,
             Some(v) => {
                 if !json_kind(v, f.ty) {
-                    return Err(Problem { at: LinearGuard::dismiss(here), alloc, why: Why::Expected { wanted: f.ty, found: json_word(v) } });
+                    return Err(Problem {
+                        at: LinearGuard::dismiss(here),
+                        alloc,
+                        why: Why::Expected { wanted: f.ty, found: json_word(v) },
+                    });
                 }
                 if let (Some(inner), Some(fs)) = (v.as_map_mut(), struct_fields(f.ty)) {
                     check_obj(here.as_str(), inner, fs, &[], report, alloc)?;
@@ -831,7 +873,12 @@ fn json_word(v: &Value<Alloc<'_>>) -> &'static str {
 ///
 /// # Errors
 /// A [`Problem`] when `value` is not a record or a field has the wrong type.
-pub fn convert_json<'a>(recipe: &'static Recipe, renames: &[(&str, &str)], value: &mut Value<Alloc<'a>>, alloc: Alloc<'a>) -> Result<Report<'a>, Problem<'a>> {
+pub fn convert_json<'a>(
+    recipe: &'static Recipe,
+    renames: &[(&str, &str)],
+    value: &mut Value<Alloc<'a>>,
+    alloc: Alloc<'a>,
+) -> Result<Report<'a>, Problem<'a>> {
     let found = json_word(value);
     let (Some(obj), Some(fields)) = (value.as_map_mut(), struct_fields(recipe)) else {
         return Err(problem("", Why::Expected { wanted: recipe, found }, alloc));
@@ -851,7 +898,9 @@ pub enum LockError {
 impl Show for LockError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
-            Self::Duplicate { key } => out.str("two layout types named ").str(key).str(": the lock keys by crate and type name, rename one"),
+            Self::Duplicate { key } => {
+                out.str("two layout types named ").str(key).str(": the lock keys by crate and type name, rename one")
+            }
             Self::Allocation(cause) => out.str("could not allocate ").str(cause.what()),
         };
     }
@@ -877,7 +926,16 @@ pub fn lock_lines() -> Result<cap::Vec<cap::String>, LockError> using alloc: All
         }
         previous = Some(g.key);
         let mut o = TextOutput::new(alloc);
-        o.str(g.key).str(" v=").int(g.version).str(" kind=").str(g.kind).str(" size=").int(g.size).str(" align=").int(g.align).str(" f=");
+        o.str(g.key)
+            .str(" v=")
+            .int(g.version)
+            .str(" kind=")
+            .str(g.kind)
+            .str(" size=")
+            .int(g.size)
+            .str(" align=")
+            .int(g.align)
+            .str(" f=");
         for (i, f) in g.fields.iter().enumerate() {
             if i > 0 {
                 o.str("|");
@@ -945,7 +1003,8 @@ mod tests {
 
     static F32: Recipe = Recipe::Prim { name: "f32", kind: Prim::F32, size: 4, align: 4 };
     static F64: Recipe = Recipe::Prim { name: "f64", kind: Prim::F64, size: 8, align: 8 };
-    static FLEX_FIELDS: [Field; 2] = [Field { name: "gap", offset: 0, ty: &F32 }, Field { name: "grow", offset: 4, ty: &F32 }];
+    static FLEX_FIELDS: [Field; 2] =
+        [Field { name: "gap", offset: 0, ty: &F32 }, Field { name: "grow", offset: 4, ty: &F32 }];
     static FLEX: Recipe = Recipe::Struct { fields: &FLEX_FIELDS, size: 8, align: 4 };
     static FLEX2_FIELDS: [Field; 1] = [Field { name: "gap", offset: 0, ty: &F64 }];
     static FLEX2: Recipe = Recipe::Struct { fields: &FLEX2_FIELDS, size: 8, align: 8 };
@@ -956,7 +1015,9 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut v = blaze_json::read_in(br#"{"spacing":2.5,"old":1}"#, blaze_json::Limits::SHIPPED, alloc)?;
         let report = convert_json(&FLEX, &[("gap", "spacing")], &mut v, alloc)?;
-        assert!(matches!(report.renamed.as_slice(), [(old, new)] if old.as_str() == "spacing" && new.as_str() == "gap"));
+        assert!(
+            matches!(report.renamed.as_slice(), [(old, new)] if old.as_str() == "spacing" && new.as_str() == "gap")
+        );
         assert!(matches!(report.dropped.as_slice(), [name] if name.as_str() == "old"));
         assert!(matches!(report.defaulted.as_slice(), [name] if name.as_str() == "grow"));
         assert_eq!(v.get("gap").and_then(Value::as_f64), Some(2.5));

@@ -295,7 +295,12 @@ impl TokenPlace {
     }
 
     /// Resolve the requested portion of the bounded tokens for both lookup paths.
-    fn resolved(self, start: usize, (last_start, last_len): (usize, usize), text: &str) -> Result<Range<usize>, PlaceError> {
+    fn resolved(
+        self,
+        start: usize,
+        (last_start, last_len): (usize, usize),
+        text: &str,
+    ) -> Result<Range<usize>, PlaceError> {
         let TokenPlace { last, inside, .. } = self;
         match inside {
             None => {
@@ -325,7 +330,11 @@ impl TokenPlace {
     /// tokens, or a stretch inside one token (an empty range too: at a token's start, inside
     /// it, or at its end). A range that splits a character, starts or ends in trivia, or covers
     /// more than one token and cuts one, is refused.
-    pub fn from_bytes(text: &str, edition: Edition, Range { start, end }: Range<usize>) -> Result<TokenPlace, PlaceError> {
+    pub fn from_bytes(
+        text: &str,
+        edition: Edition,
+        Range { start, end }: Range<usize>,
+    ) -> Result<TokenPlace, PlaceError> {
         fits(text).map_err(|TokenKeyError::TooLong { bytes }| PlaceError::TooLong { bytes })?;
         if end < start || end > text.len() {
             return Err(PlaceError::RangeOutside { start, end, text: text.len() });
@@ -386,7 +395,12 @@ impl TokenPlace {
 /// ([`FileTokens`]) place every [`TokenPlace`] of the file's items ([`TokenPlace::to_bytes_in`]),
 /// so a file is lexed once however many places it holds. The parser keeps nothing of it: the
 /// caller holds the columns, in its own allocator.
-pub fn file_tokens(text: &str, edition: Edition, mut key: impl FnMut(u32, u32), mut comment: impl FnMut(u32, u32)) -> Result<(), TokenKeyError> {
+pub fn file_tokens(
+    text: &str,
+    edition: Edition,
+    mut key: impl FnMut(u32, u32),
+    mut comment: impl FnMut(u32, u32),
+) -> Result<(), TokenKeyError> {
     fits(text)?;
     let lexed = LexedStr::new(edition, text);
     let mut at = 0usize;
@@ -546,8 +560,7 @@ fn joins_right(kind: SyntaxKind) -> bool {
 /// rule a token key's joined bit follows, for `key_tokens` and for a digest made from kinds
 /// (ZIR's FileItems digest).
 pub fn joined(kind: SyntaxKind, next: SyntaxKind) -> bool {
-    (kind == SyntaxKind::BANG && next == SyntaxKind::L_CURLY)
-        || (joins_left(kind) && joins_right(next))
+    (kind == SyntaxKind::BANG && next == SyntaxKind::L_CURLY) || (joins_left(kind) && joins_right(next))
 }
 
 /// `text` fits the u32 offsets and counts of a token place.

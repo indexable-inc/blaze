@@ -44,10 +44,7 @@ impl<'a> Payload<'a> {
 
 impl core::fmt::Debug for Payload<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Payload")
-            .field("bytes", &self.storage.bytes)
-            .field("alloc", &self.storage.alloc)
-            .finish()
+        f.debug_struct("Payload").field("bytes", &self.storage.bytes).field("alloc", &self.storage.alloc).finish()
     }
 }
 

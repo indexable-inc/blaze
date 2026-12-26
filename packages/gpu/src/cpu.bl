@@ -8,7 +8,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::compute::{DpsOut, Grid, IndexSet, IxSlice, LaunchError, SharedMem, SharedRead, SharedWrite, check_grid_shape};
+use crate::compute::{
+    DpsOut, Grid, IndexSet, IxSlice, LaunchError, SharedMem, SharedRead, SharedWrite, check_grid_shape,
+};
 use crate::entry::{InstanceIndex, Position, Thread, VertexIndex};
 use crate::math::{abs, ceil, floor, to_f32, to_u32};
 use crate::schedule::{BoundKernel, FlattenVersion, ScheduleError};
@@ -35,11 +37,8 @@ pub fn dispatch_compute(grid: Grid, mut kernel: impl FnMut(Thread)) -> Result<()
                     for ly in 0..grid.threads.y {
                         for lx in 0..grid.threads.x {
                             let local = uvec3(lx, ly, lz);
-                            let global = uvec3(
-                                gx * grid.threads.x + lx,
-                                gy * grid.threads.y + ly,
-                                gz * grid.threads.z + lz,
-                            );
+                            let global =
+                                uvec3(gx * grid.threads.x + lx, gy * grid.threads.y + ly, gz * grid.threads.z + lz);
                             kernel(Thread::new(global, local, group, grid.threads));
                         }
                     }
@@ -72,11 +71,8 @@ pub fn dispatch_workgroup_2phase<T: Copy, const N: usize>(
                     for ly in 0..grid.threads.y {
                         for lx in 0..grid.threads.x {
                             let local = uvec3(lx, ly, lz);
-                            let global = uvec3(
-                                gx * grid.threads.x + lx,
-                                gy * grid.threads.y + ly,
-                                gz * grid.threads.z + lz,
-                            );
+                            let global =
+                                uvec3(gx * grid.threads.x + lx, gy * grid.threads.y + ly, gz * grid.threads.z + lz);
                             let t = Thread::new(global, local, group, grid.threads);
                             write_phase(&t, &writer);
                         }
@@ -87,11 +83,8 @@ pub fn dispatch_workgroup_2phase<T: Copy, const N: usize>(
                     for ly in 0..grid.threads.y {
                         for lx in 0..grid.threads.x {
                             let local = uvec3(lx, ly, lz);
-                            let global = uvec3(
-                                gx * grid.threads.x + lx,
-                                gy * grid.threads.y + ly,
-                                gz * grid.threads.z + lz,
-                            );
+                            let global =
+                                uvec3(gx * grid.threads.x + lx, gy * grid.threads.y + ly, gz * grid.threads.z + lz);
                             let t = Thread::new(global, local, group, grid.threads);
                             read_phase(&t, &reader);
                         }
@@ -308,10 +301,7 @@ impl<'a, V> QuadCtx<'a, V> {
 
 /// Evaluates a fragment shader across all 4 lanes of a 2×2 quad, returning `None` for any lane
 /// that returned [`FragOutcome::Discard`].
-pub fn eval_quad_2x2<V>(
-    lanes: &[V; 4],
-    mut fs: impl FnMut(&QuadCtx<'_, V>) -> FragOutcome,
-) -> [Option<Vec4>; 4] {
+pub fn eval_quad_2x2<V>(lanes: &[V; 4], mut fs: impl FnMut(&QuadCtx<'_, V>) -> FragOutcome) -> [Option<Vec4>; 4] {
     let mut out = [None; 4];
     for (lane, dst) in out.iter_mut().enumerate() {
         let ctx = QuadCtx { lanes, lane };
@@ -327,7 +317,12 @@ pub fn eval_quad_2x2<V>(
 fn infinite_clip_w_cannot_collapse_to_a_visible_vertex() {
     let mut color = [Vec4::default(); 16];
     rasterize_triangles(
-        4, 4, 1, 1, &mut color, None,
+        4,
+        4,
+        1,
+        1,
+        &mut color,
+        None,
         |i, _| {
             let p = match i.0 {
                 0 => vec4(0.0, 0.0, 0.0, f32::INFINITY),
@@ -394,9 +389,7 @@ pub fn rasterize_triangles<V: Copy>(
             let s2 = vec3((p2.0.x * inv_w2 * 0.5 + 0.5) * fw, (0.5 - p2.0.y * inv_w2 * 0.5) * fh, p2.0.z * inv_w2);
 
             let area = edge_fn(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y);
-            if !area.is_finite() || abs(area) < 1e-8
-                || !s0.z.is_finite() || !s1.z.is_finite() || !s2.z.is_finite()
-            {
+            if !area.is_finite() || abs(area) < 1e-8 || !s0.z.is_finite() || !s1.z.is_finite() || !s2.z.is_finite() {
                 continue;
             }
             let inv_area = 1.0 / area;
@@ -409,12 +402,7 @@ pub fn rasterize_triangles<V: Copy>(
             // Exclusive u32 bounds leave room for the helper lane at +1.
             for qy in (min_y..max_y).step_by(2) {
                 for qx in (min_x..max_x).step_by(2) {
-                    let coords = [
-                        (qx, qy),
-                        (qx + 1, qy),
-                        (qx, qy + 1),
-                        (qx + 1, qy + 1),
-                    ];
+                    let coords = [(qx, qy), (qx + 1, qy), (qx, qy + 1), (qx + 1, qy + 1)];
                     let fragments = coords.map(|(px, py)| {
                         let fx = to_f32(px) + 0.5;
                         let fy = to_f32(py) + 0.5;
@@ -432,8 +420,7 @@ pub fn rasterize_triangles<V: Copy>(
                             vec3(l0, l1, l2)
                         };
 
-                        let covered = inside && in_vp && inv_w.is_finite() && inv_w > 0.0
-                            && (0.0..=1.0).contains(&z);
+                        let covered = inside && in_vp && inv_w.is_finite() && inv_w > 0.0 && (0.0..=1.0).contains(&z);
                         (vec4(fx, fy, z, inv_w), p_bary, covered)
                     });
 
@@ -486,10 +473,7 @@ fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
 /// Deterministically evaluates `f(ix)` across every coordinate in Dex-style [`IndexSet`] `I`
 /// into write-once destination [`DpsOut<'a, I, T>`], returning the sealed read-only slice.
 #[inline]
-pub fn dispatch_indexed<'a, I: IndexSet, T>(
-    out: DpsOut<'a, I, T>,
-    f: impl FnMut(I) -> T,
-) -> &'a [T] {
+pub fn dispatch_indexed<'a, I: IndexSet, T>(out: DpsOut<'a, I, T>, f: impl FnMut(I) -> T) -> &'a [T] {
     out.fill_with(f)
 }
 
@@ -562,10 +546,8 @@ pub fn execute_scheduled_gemm(
                     for (j, dst) in c_row.iter_mut().enumerate().take(bn_end).skip(bn) {
                         let mut acc = *dst;
                         for (&lhs, b_row) in a_row.iter().zip(b.chunks_exact(n)).take(bk_end).skip(bk) {
-                            let rhs = b_row.get(j).ok_or(ScheduleError::BufferTooSmall {
-                                required: n,
-                                actual: b_row.len(),
-                            })?;
+                            let rhs =
+                                b_row.get(j).ok_or(ScheduleError::BufferTooSmall { required: n, actual: b_row.len() })?;
                             acc += lhs * *rhs;
                         }
                         *dst = acc;
@@ -592,14 +574,9 @@ pub fn execute_flattened_reduce<M: Monoid + Copy>(
 ) -> Result<(), ScheduleError> {
     // A zero-sized monoid can have a slice of length usize::MAX, so saturation
     // alone would let an overflowing row range through the length check.
-    let in_req = outer.checked_mul(inner).ok_or(ScheduleError::BufferTooSmall {
-        required: usize::MAX,
-        actual: input.len(),
-    })?;
-    let input = input.get(..in_req).ok_or(ScheduleError::BufferTooSmall {
-        required: in_req,
-        actual: input.len(),
-    })?;
+    let in_req =
+        outer.checked_mul(inner).ok_or(ScheduleError::BufferTooSmall { required: usize::MAX, actual: input.len() })?;
+    let input = input.get(..in_req).ok_or(ScheduleError::BufferTooSmall { required: in_req, actual: input.len() })?;
     let actual = out.len();
     let out = out.get_mut(..outer).ok_or(ScheduleError::BufferTooSmall { required: outer, actual })?;
     if inner == 0 {

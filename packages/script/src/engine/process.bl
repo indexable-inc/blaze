@@ -184,12 +184,8 @@ pub(crate) fn capture(mut command: Command, limit: Duration, mode: GroupMode) ->
             command.process_group(0);
         }
     }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(Unran::Start)?;
+    let mut child =
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(Unran::Start)?;
     // Each pipe is read on a thread of its own and handed over in chunks, so the deadline is
     // kept while a program (or a child it left holding the pipe) writes or is silent.
     let failure = Arc::new(PipeFailure::default());
@@ -201,13 +197,23 @@ pub(crate) fn capture(mut command: Command, limit: Duration, mode: GroupMode) ->
     for (k, pipe) in pipes.into_iter().enumerate() {
         let Some(mut pipe) = pipe else {
             let error = std::io::Error::other("spawn did not provide the requested pipe");
-            return Err(Unran::pipe_failure(format!("opening its {}", PIPES[k]), error, kill_and_reap(&mut child, mode)));
+            return Err(Unran::pipe_failure(
+                format!("opening its {}", PIPES[k]),
+                error,
+                kill_and_reap(&mut child, mode),
+            ));
         };
         let tx = tx.clone();
         let failure = Arc::clone(&failure);
-        let started = std::thread::Builder::new().name(format!("engine-pipe-{k}")).spawn(move || read_pipe(k, &mut *pipe, &tx, &failure));
+        let started = std::thread::Builder::new()
+            .name(format!("engine-pipe-{k}"))
+            .spawn(move || read_pipe(k, &mut *pipe, &tx, &failure));
         if let Err(e) = started {
-            return Err(Unran::pipe_failure(format!("starting the reader of its {}", PIPES[k]), e, kill_and_reap(&mut child, mode)));
+            return Err(Unran::pipe_failure(
+                format!("starting the reader of its {}", PIPES[k]),
+                e,
+                kill_and_reap(&mut child, mode),
+            ));
         }
     }
     drop(tx);
@@ -216,7 +222,11 @@ pub(crate) fn capture(mut command: Command, limit: Duration, mode: GroupMode) ->
     loop {
         // Each failed reader publishes before End, so this also guards a successful wait.
         if let Some((k, error)) = failure.lock().unwrap().take() {
-            return Err(Unran::pipe_failure(format!("reading its {}", PIPES[k]), error, kill_and_reap(&mut child, mode)));
+            return Err(Unran::pipe_failure(
+                format!("reading its {}", PIPES[k]),
+                error,
+                kill_and_reap(&mut child, mode),
+            ));
         }
         if !open[0] && !open[1] {
             let status = child.try_wait().map_err(|error| Unran::After {
@@ -244,8 +254,13 @@ pub(crate) fn capture(mut command: Command, limit: Duration, mode: GroupMode) ->
                 // Every reader is gone. One that sent no `End` stopped before its pipe's end
                 // (it panicked): what it read is not all the program printed.
                 if let Some(k) = (0..2).find(|&k| open[k]) {
-                    let error = std::io::Error::other("the pipe's reader thread stopped before the pipe's end (it panicked)");
-                    return Err(Unran::pipe_failure(format!("reading its {}", PIPES[k]), error, kill_and_reap(&mut child, mode)));
+                    let error =
+                        std::io::Error::other("the pipe's reader thread stopped before the pipe's end (it panicked)");
+                    return Err(Unran::pipe_failure(
+                        format!("reading its {}", PIPES[k]),
+                        error,
+                        kill_and_reap(&mut child, mode),
+                    ));
                 }
                 std::thread::sleep(wait);
             }
@@ -261,7 +276,11 @@ pub fn run(step: &str, argv: &[String], cwd: &Path, env: &Env, timeout: f64, che
         Ok(it) => it,
         Err(Unran::Start(e)) => {
             let program = argv.first().map_or("", String::as_str);
-            return failed(format!("{step}: `{shown}` in {} did not start: {}", cwd.display(), crate::os_error(&e, program)));
+            return failed(format!(
+                "{step}: `{shown}` in {} did not start: {}",
+                cwd.display(),
+                crate::os_error(&e, program)
+            ));
         }
         Err(Unran::After { what, error }) => {
             return failed(format!("{step}: `{shown}` in {}: {what} failed: {error}", cwd.display()));
@@ -270,12 +289,22 @@ pub fn run(step: &str, argv: &[String], cwd: &Path, env: &Env, timeout: f64, che
     match ended {
         Ended::TimedOut { stdout } => {
             let out = String::from_utf8_lossy(&stdout).into_owned();
-            failed(format!("{step}: `{shown}` in {} took more than {timeout:.0} s:\n{}", cwd.display(), last_chars(&out, 3000)))
+            failed(format!(
+                "{step}: `{shown}` in {} took more than {timeout:.0} s:\n{}",
+                cwd.display(),
+                last_chars(&out, 3000)
+            ))
         }
         Ended::Exited { status, stdout, stderr, seconds } => {
-            let ran = Ran { argv: argv.to_vec(), seconds, returncode: status, stdout: text(&stdout), stderr: text(&stderr) };
+            let ran =
+                Ran { argv: argv.to_vec(), seconds, returncode: status, stdout: text(&stdout), stderr: text(&stderr) };
             if check && ran.returncode != 0 {
-                return failed(format!("{step}: `{shown}` in {} exited {}:\n{}", cwd.display(), ran.returncode, ran.said(3000)));
+                return failed(format!(
+                    "{step}: `{shown}` in {} exited {}:\n{}",
+                    cwd.display(),
+                    ran.returncode,
+                    ran.said(3000)
+                ));
             }
             Ok(ran)
         }
@@ -365,15 +394,26 @@ mod tests {
     fn a_run_is_timed_and_its_deadline_kept() {
         let env = scrubbed();
         let here = Path::new(".");
-        let done = run("s", &argv(&["sh", "-c", "printf 'a\\r\\nb'; echo e >&2; exit 3"]), here, &env, 10.0, false).unwrap();
+        let done =
+            run("s", &argv(&["sh", "-c", "printf 'a\\r\\nb'; echo e >&2; exit 3"]), here, &env, 10.0, false).unwrap();
         assert_eq!((done.returncode, done.stdout.as_str(), done.stderr.as_str()), (3, "a\nb", "e\n"));
-        assert!(run("s", &argv(&["sh", "-c", "exit 3"]), here, &env, 10.0, true).unwrap_err().said().starts_with("s: `sh -c exit 3` in . exited 3:"));
+        assert!(
+            run("s", &argv(&["sh", "-c", "exit 3"]), here, &env, 10.0, true)
+                .unwrap_err()
+                .said()
+                .starts_with("s: `sh -c exit 3` in . exited 3:")
+        );
         let started = Instant::now();
         let late = run("s", &argv(&["sh", "-c", "echo early; sleep 5"]), here, &env, 0.3, false).unwrap_err();
         assert_eq!(late.said(), "s: `sh -c echo early; sleep 5` in . took more than 0 s:\nearly\n");
         assert!(started.elapsed() < Duration::from_secs(4));
         let killed = run("s", &argv(&["sh", "-c", "kill -9 $$"]), here, &env, 10.0, false).unwrap();
         assert_eq!(killed.returncode, -9);
-        assert!(run("s", &argv(&["/nonexistent/x"]), here, &env, 10.0, false).unwrap_err().said().ends_with("did not start: [Errno 2] No such file or directory: '/nonexistent/x'"));
+        assert!(
+            run("s", &argv(&["/nonexistent/x"]), here, &env, 10.0, false)
+                .unwrap_err()
+                .said()
+                .ends_with("did not start: [Errno 2] No such file or directory: '/nonexistent/x'")
+        );
     }
 }

@@ -6,9 +6,9 @@
 use std::time::Duration;
 
 use super::{root, world};
-use blaze_stop::Stopped;
-use blaze_runtime::{Plant, hosted::Refused, io::Io};
 use blaze_output::term::{Color, Key, KeyEvent, Size, Style, Styled};
+use blaze_runtime::{Plant, hosted::Refused, io::Io};
+use blaze_stop::Stopped;
 
 fn sim() -> Io {
     world(7, Plant::None)
@@ -42,7 +42,10 @@ fn the_terminal_is_sized_written_and_typed_at_and_raw_mode_ends() {
     assert_eq!(term.size(&cx).expect("its size"), Size { cols: 132, rows: 43 });
     let bold = Style { color: Color::Red, bold: true };
     term.write(&cx, &[Styled { text: "stop", style: bold }]).expect("a write");
-    assert_eq!(io.script(|host| host.script::<blaze_output::term::SimTerm>().written.clone()), Some(vec![("stop".to_owned(), bold)]));
+    assert_eq!(
+        io.script(|host| host.script::<blaze_output::term::SimTerm>().written.clone()),
+        Some(vec![("stop".to_owned(), bold)])
+    );
     // The guard is linear: what is done under it is checked after it is ended.
     let raw = match term.raw(&cx) {
         Ok(raw) => raw,
@@ -66,7 +69,10 @@ fn the_terminal_is_sized_written_and_typed_at_and_raw_mode_ends() {
     // No key is scripted now: the wait ends at its deadline, in a span that names it.
     let brief = cx.until(blaze_clock::Clock::need(&io).expect("a clock").after(Duration::from_millis(5)));
     let stopped = term.key(&brief).expect_err("no key comes");
-    assert!(matches!(stopped.kind, Refused::Stopped(Stopped::Deadline { span: "blaze_output::term key", .. })), "{stopped}");
+    assert!(
+        matches!(stopped.kind, Refused::Stopped(Stopped::Deadline { span: "blaze_output::term key", .. })),
+        "{stopped}"
+    );
 }
 
 #[test]

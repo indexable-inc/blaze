@@ -65,7 +65,8 @@ fn text_is_checked_per_field_even_when_the_buffer_ends_inside_a_character() {
                 seen.push(row.get(at).unwrap().unwrap().into_owned());
             }
             Ok::<bool, Fault>(true)
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(seen, ["a", "東京", "café", "a\"b"]);
     }
     let mut rows = Rows::new(b"good,\xff,\"a\"\"\xff\",ok\n".as_slice(), Dialect::CSV);
@@ -75,7 +76,8 @@ fn text_is_checked_per_field_even_when_the_buffer_ends_inside_a_character() {
         assert!(row.get(2).is_err());
         assert_eq!(row.get(3).unwrap().unwrap(), "ok");
         Ok::<bool, Fault>(true)
-    }).unwrap();
+    })
+    .unwrap();
     // Cutting a valid UTF-8 buffer at a continuation byte leaves an invalid field.
     let dialect = Dialect { delimiter: 0xa9, ..Dialect::CSV };
     let text = "caféok\n".repeat(20);
@@ -86,7 +88,8 @@ fn text_is_checked_per_field_even_when_the_buffer_ends_inside_a_character() {
         assert_eq!(row.get(1).unwrap().unwrap(), "ok");
         count += 1;
         Ok::<bool, Fault>(true)
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(count, 20);
 }
 
@@ -99,7 +102,8 @@ fn plain_rows_need_no_field_array() {
         assert_eq!(row.get(2).unwrap().as_ref(), b"");
         assert!(row.get(3).is_none());
         Ok::<bool, Fault>(false)
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(rows.fields.capacity(), 0);
     assert_eq!(rows.count().unwrap(), 79);
 }
@@ -159,7 +163,8 @@ fn a_reader_can_stop_and_go_on() {
     rows.each(|row: Row<'_>| {
         first = row.get(0).unwrap().into_owned();
         Ok::<bool, Fault>(false)
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(first, b"a");
     assert_eq!(rows.count().unwrap(), 2);
 }
@@ -169,13 +174,15 @@ fn written_rows_read_the_same() {
     let text = "a,\"b\"\n\"c,\",\"d\"\"\"\n\"\"\n\n";
     let mut same = pieces::Gather::new(Vec::new());
     let mut tabs = pieces::Gather::new(Vec::new());
-    Rows::new(text.as_bytes(), Dialect::CSV).each(|row: Row<'_>| {
-        row.put(mut same)?;
-        same.put(b"\n")?;
-        row.put_as(Dialect::TSV, mut tabs)?;
-        tabs.put(b"\n")?;
-        Ok::<bool, Fault>(true)
-    }).unwrap();
+    Rows::new(text.as_bytes(), Dialect::CSV)
+        .each(|row: Row<'_>| {
+            row.put(mut same)?;
+            same.put(b"\n")?;
+            row.put_as(Dialect::TSV, mut tabs)?;
+            tabs.put(b"\n")?;
+            Ok::<bool, Fault>(true)
+        })
+        .unwrap();
     assert_eq!(same.finish().unwrap(), b"a,b\n\"c,\",\"d\"\"\"\n\"\"\n\n");
     assert_eq!(tabs.finish().unwrap(), b"a\tb\nc,\t\"d\"\"\"\n\"\"\n\n");
 }

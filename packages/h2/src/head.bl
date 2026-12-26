@@ -123,7 +123,11 @@ impl<'a> Fields<'a> {
         let Ok(start) = usize::try_from(start) else { return None };
         let Ok(name_end) = usize::try_from(span.name_end) else { return None };
         let Ok(value_end) = usize::try_from(span.value_end) else { return None };
-        Some(Field { name: bytes.get(start..name_end)?, value: bytes.get(name_end..value_end)?, sensitive: span.sensitive })
+        Some(Field {
+            name: bytes.get(start..name_end)?,
+            value: bytes.get(name_end..value_end)?,
+            sensitive: span.sensitive,
+        })
     }
 
     /// The fields in the order they came.
@@ -228,11 +232,15 @@ impl fmt::Display for HeadWhy {
             HeadWhy::PathEmpty => f.write_str("an empty :path (RFC 9113 section 8.3.1)"),
             HeadWhy::Method => f.write_str("a :method that is no token (RFC 9113 section 8.3.1)"),
             HeadWhy::Status => f.write_str("an invalid HTTP/2 :status (RFC 9113 sections 8.3.2, 8.6)"),
-            HeadWhy::AuthorityHost => f.write_str("invalid or inconsistent :authority or host (RFC 9113 section 8.3.1)"),
+            HeadWhy::AuthorityHost => {
+                f.write_str("invalid or inconsistent :authority or host (RFC 9113 section 8.3.1)")
+            }
             HeadWhy::AuthorityEncoding(error) => write!(f, "invalid IPv6 literal encoding: {error}"),
             HeadWhy::InvalidIpv6 => f.write_str("invalid IPv6 address syntax in authority"),
             HeadWhy::PortOverflow { port } => write!(f, "authority port {port} exceeds 65535"),
-            HeadWhy::ContentLength => f.write_str("an invalid, repeated or forbidden content-length (RFC 9113 section 8.1.1)"),
+            HeadWhy::ContentLength => {
+                f.write_str("an invalid, repeated or forbidden content-length (RFC 9113 section 8.1.1)")
+            }
             HeadWhy::TrailersNotEnd => f.write_str("trailers that do not end the stream (RFC 9113 section 8.1)"),
             HeadWhy::InformationalEnd => f.write_str("a 1xx response that ends the stream (RFC 9113 section 8.1)"),
         }
@@ -328,10 +336,8 @@ pub fn check_regular(name: &[u8], value: &[u8]) -> Result<(), HeadWhy> {
         // TE is a list (RFC 9110 section 10.1.4). Each member on each
         // request field line must be trailers (RFC 9113 section 8.2.2).
         b"te" => {
-            let mut members = value.split(|&b| b == b',')
-                .map(<[u8]>::trim_ascii)
-                .filter(|item| !item.is_empty())
-                .peekable();
+            let mut members =
+                value.split(|&b| b == b',').map(<[u8]>::trim_ascii).filter(|item| !item.is_empty()).peekable();
             if members.peek().is_none() || !members.all(|item| item.eq_ignore_ascii_case(b"trailers")) {
                 return Err(HeadWhy::TeNotTrailers);
             }
@@ -561,8 +567,14 @@ fn check_regulars<'a, E>(
     let mut length = None;
     let mut host = None;
     const SINGLETONS: [&[u8]; 8] = [
-        b"range", b"content-range", b"etag", b"location", b"content-type",
-        b"content-location", b"authorization", b"proxy-authorization",
+        b"range",
+        b"content-range",
+        b"etag",
+        b"location",
+        b"content-type",
+        b"content-location",
+        b"authorization",
+        b"proxy-authorization",
     ];
     let mut seen = [false; SINGLETONS.len()];
     for (i, field) in fields.enumerate() {
@@ -586,8 +598,14 @@ fn check_regulars<'a, E>(
             *present = true;
         }
         match field.name {
-            b"content-encoding" | b"trailer" | b"expect" | b"if-match" | b"if-none-match"
-            | b"if-modified-since" | b"if-unmodified-since" | b"if-range"
+            b"content-encoding"
+            | b"trailer"
+            | b"expect"
+            | b"if-match"
+            | b"if-none-match"
+            | b"if-modified-since"
+            | b"if-unmodified-since"
+            | b"if-range"
                 if matches!(section, Section::Trailers) =>
             {
                 return Err(fault(HeadWhy::ForbiddenTrailer));

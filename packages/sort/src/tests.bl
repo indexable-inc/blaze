@@ -212,8 +212,18 @@ impl Case for NonZero<i16> {
 const F64_SPECIAL: [f64; 10] =
     [0.0, -0.0, f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0, -1.0, f64::MIN_POSITIVE, -5e-324];
 
-const F32_SPECIAL: [f32; 10] =
-    [0.0, -0.0, f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0, -1.0, f32::MIN_POSITIVE, -f32::from_bits(1)];
+const F32_SPECIAL: [f32; 10] = [
+    0.0,
+    -0.0,
+    f32::NAN,
+    -f32::NAN,
+    f32::INFINITY,
+    f32::NEG_INFINITY,
+    1.0,
+    -1.0,
+    f32::MIN_POSITIVE,
+    -f32::from_bits(1),
+];
 
 impl Case for f64 {
     const NAME: &'static str = "f64";
@@ -228,7 +238,11 @@ impl Case for f64 {
 impl Case for f32 {
     const NAME: &'static str = "f32";
     fn make(raw: u64, _: u64) -> f32 {
-        if raw % 4 == 0 { F32_SPECIAL[(raw / 4 % 10).truncate_to::<usize>()] } else { f32::from_bits(raw.truncate_to::<u32>()) }
+        if raw % 4 == 0 {
+            F32_SPECIAL[(raw / 4 % 10).truncate_to::<usize>()]
+        } else {
+            f32::from_bits(raw.truncate_to::<u32>())
+        }
     }
     fn order(a: &f32, b: &f32) -> Ordering {
         a.total_cmp(b)
@@ -297,21 +311,8 @@ impl Case for [u64; 3] {
 
 /// Raw values that land on each type's edges once truncated: zero, one, all ones, the sign
 /// bits and the largest positives of 8, 16, 32 and 64 bits.
-const EDGES: [u64; 13] = [
-    0,
-    1,
-    u64::MAX,
-    1 << 63,
-    (1 << 63) - 1,
-    1 << 31,
-    (1 << 31) - 1,
-    0xffff_ffff,
-    1 << 15,
-    0x7fff,
-    0x80,
-    0x7f,
-    0xff,
-];
+const EDGES: [u64; 13] =
+    [0, 1, u64::MAX, 1 << 63, (1 << 63) - 1, 1 << 31, (1 << 31) - 1, 0xffff_ffff, 1 << 15, 0x7fff, 0x80, 0x7f, 0xff];
 
 /// The shapes of input.
 const SHAPES: u64 = 9;
@@ -372,7 +373,8 @@ fn kernels<T: Case>(v: &[T]) -> Result<(), Broke> {
     let mut tagged: Vec<(T, u32)> = v.iter().copied().zip(0u32..).collect();
     let mut stable = tagged.clone();
     stable.sort_by(|a, b| T::order(&a.0, &b.0));
-    crate::sort_by_key_in(blaze_own::testing::heap().alloc(), &mut tagged, |pair| pair.0).map_err(|e| Broke::Harness(e.to_string()))?;
+    crate::sort_by_key_in(blaze_own::testing::heap().alloc(), &mut tagged, |pair| pair.0)
+        .map_err(|e| Broke::Harness(e.to_string()))?;
     ensure(tagged.iter().zip(&stable).all(|(a, b)| T::same(&a.0, &b.0) && a.1 == b.1), || {
         format!("sort_by_key differs from the stable sort for {n} {name}: {v:?} gave {tagged:?}")
     })?;
@@ -386,7 +388,9 @@ fn kernels<T: Case>(v: &[T]) -> Result<(), Broke> {
     let kept = crate::dedup(&mut deduped);
     let mut reference = expect.clone();
     reference.dedup_by(|a, b| T::same(a, b));
-    ensure(same_all(&deduped[..kept], &reference), || format!("dedup differs for {name} {expect:?}: {:?}", &deduped[..kept]))?;
+    ensure(same_all(&deduped[..kept], &reference), || {
+        format!("dedup differs for {name} {expect:?}: {:?}", &deduped[..kept])
+    })?;
 
     let least = v.iter().copied().min_by(T::order);
     let most = v.iter().copied().max_by(T::order);
@@ -415,7 +419,9 @@ fn kernels<T: Case>(v: &[T]) -> Result<(), Broke> {
         ensure(got == want, || format!("lower_bound differs for {probe:?} in {n} {name}: {got}, not {want}"))?;
         let found = crate::binary_search(&expect, &probe);
         let present = expect.get(want).is_some_and(|x| T::same(x, &probe));
-        ensure(found == if present { Ok(want) } else { Err(want) }, || format!("binary_search differs for {probe:?}: {found:?}"))?;
+        ensure(found == if present { Ok(want) } else { Err(want) }, || {
+            format!("binary_search differs for {probe:?}: {found:?}")
+        })?;
     }
     Ok(())
 }
@@ -580,8 +586,8 @@ fn wrapped_wide_key_uses_the_high_bytes() -> Result<(), AllocFailure> {
 
 #[test]
 fn panicking_images_preserve_the_permutation() {
-    use core::cell::Cell;
     use crate::radix;
+    use core::cell::Cell;
 
     fn interrupt(mut v: [u32; 3], stop: usize, sort: impl FnOnce(&mut [u32; 3], &dyn Fn(&u32) -> u32)) {
         let mut expected = v;
@@ -627,7 +633,8 @@ fn sort_by_key_moves_owned_values() {
             (0..n).map(|at| (rng.below(distinct).truncate_to::<u16>(), format!("value {at}"))).collect();
         let mut expect = v.clone();
         expect.sort_by_key(|pair| pair.0);
-        crate::sort_by_key_in(blaze_own::testing::heap().alloc(), &mut v, |pair| pair.0).map_err(|e| Broke::Harness(e.to_string()))?;
+        crate::sort_by_key_in(blaze_own::testing::heap().alloc(), &mut v, |pair| pair.0)
+            .map_err(|e| Broke::Harness(e.to_string()))?;
         ensure(v == expect, || format!("sort_by_key differs on owned values ({n})"))
     });
 }
@@ -670,7 +677,9 @@ fn stable_sort_of_other_types_equals_std() {
         ensure(got == expect, || format!("the stable sort of {n} keyed values differs from std's"))?;
         let mut unstable = v.clone();
         crate::sort_unstable(&mut unstable);
-        ensure(unstable.iter().map(|k| k.key).eq(expect.iter().map(|k| k.key)), || format!("sort_unstable's keys differ"))
+        ensure(unstable.iter().map(|k| k.key).eq(expect.iter().map(|k| k.key)), || {
+            format!("sort_unstable's keys differ")
+        })
     });
 }
 
@@ -692,9 +701,11 @@ fn a_panic_in_the_comparator_keeps_every_value() {
                 };
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     if stable {
-                        if let Err(error) = crate::sort_stable_by_in(
-                            blaze_own::testing::heap().alloc(), &mut sorted, |a, b| compare(a, b).is_lt(),
-                        ) {
+                        if let Err(error) =
+                            crate::sort_stable_by_in(blaze_own::testing::heap().alloc(), &mut sorted, |a, b| {
+                                compare(a, b).is_lt()
+                            })
+                        {
                             panic!("sort scratch: {error}");
                         }
                     } else {
@@ -733,7 +744,8 @@ fn vector_find_equals_scalar_at_every_length_and_alignment() {
                     hay[at] = old;
                 }
                 // Many hits: every value equal to one at a third of the places.
-                let thirds: Vec<T> = hay.iter().enumerate().map(|(at, &x)| if at % 3 == 2 { needle } else { x }).collect();
+                let thirds: Vec<T> =
+                    hay.iter().enumerate().map(|(at, &x)| if at % 3 == 2 { needle } else { x }).collect();
                 assert_eq!(find(&thirds, needle), search::scalar::find(&thirds, needle));
             }
         }
@@ -754,7 +766,11 @@ fn vector_mismatch_equals_scalar_at_every_length_and_alignment() {
             assert_eq!(compare::mismatch(x, &y), None);
             for at in 0..len {
                 y[at] ^= 1;
-                assert_eq!(compare::mismatch(x, &y), compare::scalar::mismatch(x, &y), "len {len} offset {offset} at {at}");
+                assert_eq!(
+                    compare::mismatch(x, &y),
+                    compare::scalar::mismatch(x, &y),
+                    "len {len} offset {offset} at {at}"
+                );
                 y[at] ^= 1;
             }
         }
@@ -851,7 +867,10 @@ fn the_oracle_catches_a_skipped_mismatch_vector() {
 
 #[test]
 fn key_sort_oom_keeps_owned_values_and_releases_pairs() {
-    use blaze_own::{Erased, testing::{Counting, FailAt}};
+    use blaze_own::{
+        Erased,
+        testing::{Counting, FailAt},
+    };
 
     // String needs separate gather storage after the key/index pairs.
     for fail in [0usize, 1] {
@@ -936,7 +955,9 @@ fn text_order_handles_short_keys_equal_prefixes_and_duplicates() -> Result<(), A
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct Label(&'static str, usize);
     impl AsRef<str> for Label {
-        fn as_ref(&self) -> &str { self.0 }
+        fn as_ref(&self) -> &str {
+            self.0
+        }
     }
     let names = ["a", "abcdefgh", "abcdefgh\0", "abcdefghé", "abcdefghê", "中", "", "a\0", "b", "abcdefgh"];
     let mut values: Vec<_> = names.iter().cycle().take(137).enumerate().map(|(i, &s)| Label(s, i)).collect();

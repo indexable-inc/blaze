@@ -101,7 +101,14 @@ fn open_one(config: u64, group: Option<Fd>) -> Result<OwnedFd, Errno> {
     // SAFETY: the kernel can read all 64 bytes and write its expected size on
     // E2BIG. It retains no pointer and returns a fresh descriptor on success.
     owned(unsafe {
-        raw::syscall5(nr::PERF_EVENT_OPEN, core::ptr::addr_of_mut!(attr).expose_provenance(), 0, usize::MAX, group, FD_CLOEXEC)
+        raw::syscall5(
+            nr::PERF_EVENT_OPEN,
+            core::ptr::addr_of_mut!(attr).expose_provenance(),
+            0,
+            usize::MAX,
+            group,
+            FD_CLOEXEC,
+        )
     })
 }
 
@@ -326,7 +333,9 @@ pub fn perf_counters_read(leader: Fd) -> Result<(u64, u64), Errno> {
     // `PERF_FORMAT_GROUP` without other bits: `nr`, then each counter's value.
     let mut read = [0u64; 3];
     // SAFETY: the kernel writes at most 24 bytes into the live local of 24 bytes.
-    let got = raw::check(unsafe { raw::syscall3(nr::READ, arg(leader), read.as_mut_ptr().expose_provenance(), size_of_val(&read)) })?;
+    let got = raw::check(unsafe {
+        raw::syscall3(nr::READ, arg(leader), read.as_mut_ptr().expose_provenance(), size_of_val(&read))
+    })?;
     let [count, insns, cycles] = read;
     if got != size_of_val(&read) || count != 2 {
         return Err(Errno::Inval);

@@ -17,8 +17,8 @@
 
 use core::ops::Range;
 
-use blaze_own::planted::Planted;
 use blaze_own::cap::{Vec, VecDeque};
+use blaze_own::planted::Planted;
 use blaze_own::{Alloc, AllocFailure, DropWith, replace_linear};
 
 use crate::plant::VtPlant;
@@ -351,14 +351,9 @@ impl Drop for Page<'_> {
 impl<'a> Page<'a> {
     fn new(page_rows: usize, cols: usize, alloc: Alloc<'a>) -> Result<Page<'a>, AllocFailure> {
         // Every row offset must fit the packed u32 header on every host.
-        let overflow = AllocFailure::CapacityOverflow {
-            what: "blaze_vt::page::Page::cells",
-            len: page_rows,
-            additional: cols,
-        };
-        let count = page_rows.checked_mul(cols)
-            .filter(|&n| n > 0 && u32::try_from(n).is_ok())
-            .ok_or(overflow)?;
+        let overflow =
+            AllocFailure::CapacityOverflow { what: "blaze_vt::page::Page::cells", len: page_rows, additional: cols };
+        let count = page_rows.checked_mul(cols).filter(|&n| n > 0 && u32::try_from(n).is_ok()).ok_or(overflow)?;
         let mut page = Page { alloc, cells: Vec::new(), rows: Vec::new() };
         with alloc = alloc {
             page.cells.try_reserve_exact(count)?;
@@ -466,23 +461,16 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         Ok(list)
     }
 
-    pub(crate) fn validate_size(
-        cols: usize,
-        rows: usize,
-        page_rows: usize,
-    ) -> Result<(), AllocFailure> {
+    pub(crate) fn validate_size(cols: usize, rows: usize, page_rows: usize) -> Result<(), AllocFailure> {
         // Reject impossible active areas before attempting a page-at-a-time
         // allocation that can never finish. Count the last partial page too.
-        let overflow = AllocFailure::CapacityOverflow {
-            what: "blaze_vt::page::PageList",
-            len: rows,
-            additional: cols,
-        };
+        let overflow = AllocFailure::CapacityOverflow { what: "blaze_vt::page::PageList", len: rows, additional: cols };
         if cols == 0 || rows == 0 || page_rows == 0 {
             return Err(overflow);
         }
         let pages = page_count(rows, page_rows);
-        let bytes = cols.checked_mul(size_of::<Cell>())
+        let bytes = cols
+            .checked_mul(size_of::<Cell>())
             .and_then(|n| n.checked_add(size_of::<Row>()))
             .and_then(|n| n.checked_mul(page_rows))
             .and_then(|n| n.checked_mul(pages));
@@ -525,9 +513,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
 
     /// Bytes one page takes.
     pub fn page_bytes(&self) -> usize {
-        self.page_rows.saturating_mul(
-            self.cols.saturating_mul(size_of::<Cell>()).saturating_add(size_of::<Row>()),
-        )
+        self.page_rows.saturating_mul(self.cols.saturating_mul(size_of::<Cell>()).saturating_add(size_of::<Row>()))
     }
 
     /// Bytes the pages take now.
@@ -589,8 +575,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
             if let Some(page) = self.pages.get_mut(p) {
                 if let Some(row) = page.rows.get_mut(i) {
                     let Ok(at) = usize::try_from(row.cells) else { return (row, &mut []) };
-                    let cells = page.cells.get_mut(at..at.saturating_add(self.cols))
-                        .unwrap_or(&mut []);
+                    let cells = page.cells.get_mut(at..at.saturating_add(self.cols)).unwrap_or(&mut []);
                     return (row, cells);
                 }
             }
@@ -636,7 +621,14 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     /// Writes `text` into row `r` from column `x` with the attributes in `like` and marks the row dirty. `gone`
     /// is told as by [`fill`](Self::fill). Nothing is done, and the answer is false, if the row ends before the text or
     /// a part of a wide character is in the way.
-    pub(crate) fn write(&mut self, r: usize, x: usize, text: Text<'_>, like: Cell, gone: impl FnMut(Cell, u32)) -> bool {
+    pub(crate) fn write(
+        &mut self,
+        r: usize,
+        x: usize,
+        text: Text<'_>,
+        like: Cell,
+        gone: impl FnMut(Cell, u32),
+    ) -> bool {
         let (row, cells) = self.parts_mut(r);
         let used = row.written(cells.len());
         let end = x.saturating_add(text.len());
@@ -663,7 +655,9 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
             }
             Text::Glyph(cp, wide) => {
                 write_glyph(cells, 0, like, cp, wide);
-                if cp == 0x10EEEE { row.kitty_placeholder = true; }
+                if cp == 0x10EEEE {
+                    row.kitty_placeholder = true;
+                }
             }
         }
         row.used = row.used.max(columns(end));
@@ -675,7 +669,11 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     /// code point actually written. Stop before a partial wide pair.
     /// No existing cell or reference can be displaced past the row's high water mark.
     pub(crate) fn append_plain(
-        &mut self, r: usize, x: usize, limit: usize, like: Cell,
+        &mut self,
+        r: usize,
+        x: usize,
+        limit: usize,
+        like: Cell,
         mut next: impl FnMut(usize) -> Option<(u32, bool)>,
     ) -> Option<(usize, u32)> {
         let (row, cells) = self.parts_mut(r);
@@ -688,12 +686,16 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         while n < slots.len() {
             let room = slots.len() - n;
             let Some((cp, wide)) = next(room) else { break };
-            if wide && room < 2 { break; }
+            if wide && room < 2 {
+                break;
+            }
             write_glyph(slots, n, like, cp, wide);
             last = cp;
             n += if wide { 2 } else { 1 };
         }
-        if n == 0 { return None; }
+        if n == 0 {
+            return None;
+        }
         row.used = columns(x + n);
         row.dirty = true;
         Some((n, last))
@@ -718,10 +720,12 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     /// Whether every row's `used` tells the truth, also of rows past the end that wait to be used again.
     #[cfg(test)]
     pub fn used_is_true(&self) -> bool {
-        self.pages.iter().all(|page| page.rows.iter().all(|row| {
-            let at = row.cells as usize;
-            page.cells[at + row.written(self.cols)..at + self.cols].iter().all(|&cell| cell == Cell::BLANK)
-        }))
+        self.pages.iter().all(|page| {
+            page.rows.iter().all(|row| {
+                let at = row.cells as usize;
+                page.cells[at + row.written(self.cols)..at + self.cols].iter().all(|&cell| cell == Cell::BLANK)
+            })
+        })
     }
 
     /// Marks every row dirty.
@@ -738,7 +742,9 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     pub(crate) fn shift_cells(&mut self, r: usize, range: Range<usize>, count: usize, right: bool) {
         let (row, cells) = self.parts_mut(r);
         let used = row.written(cells.len());
-        if range.start >= used { return; }
+        if range.start >= used {
+            return;
+        }
         let end = range.end;
         let Some(slots) = cells.get_mut(range) else { return };
         shift(slots, count, right);
@@ -749,14 +755,18 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     /// Whole rows within a page move as a slice of headers. No wide glyph
     /// can straddle either margin, but a wrapped glyph may leave a spacer.
     pub(crate) fn shift_lines(&mut self, base: usize, len: usize, count: usize, down: bool) -> bool {
-        if len > self.total.saturating_sub(base) || len == 0 { return false; }
+        if len > self.total.saturating_sub(base) || len == 0 {
+            return false;
+        }
         let (p, start) = self.locate(base);
         let Some(page) = self.pages.get_mut(p) else { return false };
         let Some(rows) = page.rows.get_mut(start..start + len) else { return false };
         for row in rows.iter_mut() {
             if row.written(self.cols) == self.cols {
                 let last = row.cells as usize + self.cols - 1;
-                if let Some(end) = page.cells.get_mut(last) && end.wide() == Wide::SpacerHead {
+                if let Some(end) = page.cells.get_mut(last)
+                    && end.wide() == Wide::SpacerHead
+                {
                     end.set_wide(Wide::Narrow);
                 }
             }
@@ -776,11 +786,8 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         let (pa, ia) = self.locate(a);
         let (pb, ib) = self.locate(b);
         // The plant: a row just past a page boundary taken for one in the page before it.
-        let same = if self.plant.has(VtPlant::PageBoundaryOffByOne) && ib == 0 && pb == pa + 1 {
-            true
-        } else {
-            pa == pb
-        };
+        let same =
+            if self.plant.has(VtPlant::PageBoundaryOffByOne) && ib == 0 && pb == pa + 1 { true } else { pa == pb };
         if same {
             if let Some(page) = self.pages.get_mut(pa) {
                 // Both offsets are remainders modulo the fixed page height.
@@ -837,8 +844,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         }
         let first_rows = self.page_rows - self.start;
         if self.pages.len() >= 2
-            && (self.pages.len() >= MAX_PAGES
-                || self.bytes().saturating_add(self.page_bytes()) > self.max_size())
+            && (self.pages.len() >= MAX_PAGES || self.bytes().saturating_add(self.page_bytes()) > self.max_size())
             && self.total - first_rows + 1 >= self.rows
         {
             first_rows
@@ -957,9 +963,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         let end = self.start + self.total;
         if end == self.pages.len() * self.page_rows {
             Self::validate_size(self.cols, self.rows, self.page_rows)?;
-            if self.pages.len() >= MAX_PAGES
-                || self.bytes().saturating_add(self.page_bytes()) > MAX_PAGE_BYTES
-            {
+            if self.pages.len() >= MAX_PAGES || self.bytes().saturating_add(self.page_bytes()) > MAX_PAGE_BYTES {
                 return Err(AllocFailure::CapacityOverflow {
                     what: "blaze_vt::page::PageList::grow_unpruned",
                     len: self.total,

@@ -1,17 +1,24 @@
 //! Explicit choices for environment access, task storage and wait limits.
-use std::time::Duration;
 use super::{root, world};
-use blaze_stop::Stopped;
 use blaze_env::VarName;
-use blaze_runtime::{Plant, io::{Io, Limits, SimWorld}, mem::TASK_FRAME, trace::RecordKind};
+use blaze_runtime::{
+    Plant,
+    io::{Io, Limits, SimWorld},
+    mem::TASK_FRAME,
+    trace::RecordKind,
+};
+use blaze_stop::Stopped;
+use std::time::Duration;
 
 #[test]
 fn a_task_gets_the_scratch_its_spawn_names() {
     let io = world(14, Plant::None);
     let cx = root(&io);
     let scope = cx.scope();
-    let small = scope.may_overlap("small", 64 << 10, |cx| -> Result<(), Stopped> { cx.bytes().try_extend(&vec![0; 8 << 20]) });
-    let roomy = scope.may_overlap("roomy", TASK_FRAME, |cx| -> Result<(), Stopped> { cx.bytes().try_extend(&vec![0; 1 << 20]) });
+    let small =
+        scope.may_overlap("small", 64 << 10, |cx| -> Result<(), Stopped> { cx.bytes().try_extend(&vec![0; 8 << 20]) });
+    let roomy = scope
+        .may_overlap("roomy", TASK_FRAME, |cx| -> Result<(), Stopped> { cx.bytes().try_extend(&vec![0; 1 << 20]) });
     let (small, roomy) = (small.join(&cx), roomy.join(&cx));
     let joined = scope.join(&cx);
     assert!(roomy.is_ok(), "{roomy:?}");
@@ -28,12 +35,7 @@ fn a_task_gets_the_scratch_its_spawn_names() {
 /// the root's opening is a record too, so of five it counts three.
 #[test]
 fn a_worlds_limits_are_the_ones_its_maker_said() {
-    let limits = Limits {
-        abandon_wait: Duration::from_millis(250),
-        poll_fuel: 1 << 10,
-        close_most: 4,
-        trace_most: 2,
-    };
+    let limits = Limits { abandon_wait: Duration::from_millis(250), poll_fuel: 1 << 10, close_most: 4, trace_most: 2 };
     let io = Io::simulated(SimWorld::new(21, limits));
     assert_eq!(io.limits(), limits);
     let cx = root(&io);
@@ -50,16 +52,18 @@ fn a_worlds_limits_are_the_ones_its_maker_said() {
 /// refused whole, and received bytes make room again.
 #[test]
 fn a_streams_inbox_is_bounded_by_what_its_opener_said() {
-    use blaze_url::Url;
     use blaze_runtime::hosted::Refused;
     use blaze_streams::Streams;
+    use blaze_url::Url;
     let io = world(22, Plant::None);
     let cx = root(&io);
     let origin = Url::parse("https://relay.example/session").expect("a URL");
     let origin = origin.origin().expect("an origin");
-    let echo = Streams::handler(|_: &blaze_runtime::Cx, _: &blaze_url::Origin, sent: &[u8], reply: &mut blaze_runtime::mem::Bytes<'_>| {
-        reply.try_extend(sent)
-    });
+    let echo = Streams::handler(
+        |_: &blaze_runtime::Cx, _: &blaze_url::Origin, sent: &[u8], reply: &mut blaze_runtime::mem::Bytes<'_>| {
+            reply.try_extend(sent)
+        },
+    );
     let mut heard = cx.bytes();
     // A stream is linear: finished whatever it carried, and checked after.
     let outcome = match echo.open(&cx, origin, 8) {
@@ -120,7 +124,10 @@ fn a_lock_wait_takes_a_context_and_ends_at_its_deadline() {
     // Free again: the same context takes it.
     assert!(lock.lock(&cx).is_ok());
     let said = io.trace(|trace| {
-        trace.records().iter().any(|record| record.span == "a test's lock" && matches!(record.kind, RecordKind::Opened { .. }))
+        trace
+            .records()
+            .iter()
+            .any(|record| record.span == "a test's lock" && matches!(record.kind, RecordKind::Opened { .. }))
     });
     assert!(said, "the lock's wait opened a span named for it");
 }

@@ -72,9 +72,8 @@ pub fn write_typed<'a, T: Tell + ?Sized>(
 }
 
 /// Converts `value` via [`Tell`] and formats it as pretty `blaze-tab` text in `alloc`.
-pub fn write_typed_pretty<'a, T: Tell + ?Sized>(
-    value: &T,
-) -> Result<cap::String, WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
+pub fn write_typed_pretty<'a, T: Tell + ?Sized>(value: &T) -> Result<cap::String, WriteError<Alloc<'a>>>
+using alloc: Alloc<'a> {
     write_typed_with(value, WriteOptions::PRETTY)
 }
 

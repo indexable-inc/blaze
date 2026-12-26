@@ -9,26 +9,25 @@
 use core::fmt;
 
 use crate::gpu::{
-    AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, EffectMask, MonoidOp, NodeId,
-    NodeKind, NumericPolicy, RegionKind, ScalarTy, Uniformity,
+    AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, EffectMask, MonoidOp, NodeId, NodeKind, NumericPolicy,
+    RegionKind, ScalarTy, Uniformity,
 };
 use blaze_own::{
-    Alloc, DropWith, Erased, LinearGuard, cap::String,
+    Alloc, DropWith, Erased, LinearGuard,
+    cap::String,
     testing::{Counting, TestHeap},
 };
 
 use crate::{
-    APPLE_M4_ANE, AneEmitError, ComputeGraph, ComputeOp, DeviceCostModel, EmitError,
-    GpuAirVerifyError, GpuEmitOpts, GpuSafetyPolicy, MemLevel, Msl41ElemMode, MslCoopBridgeOp,
-    MslCoopElemTy, MslCoopMatmulSpec, MslCoopMatmulStage, MslTarget, NpuIneligibleReason,
-    OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_I_ADD, OP_ATOMIC_U_MIN, Placement, PlacementGoal,
-    PtxEmitOpts, PtxTarget, SPIRV_MAGIC, SPIRV_VERSION_1_6, ShaderBlobOpts, ShaderChangeKind,
-    ShaderTarget, Shape, TargetMemHierarchy, TileEdge, TileTrafficPlan, UniformSchemaHash,
-    ane_output_abi, binary_archive_key, check_npu_eligible, choose_placement,
-    choose_placement_3way, compile_shader_blob, diff_shader_blobs, emit_ane_mil,
-    emit_compute_msl_for_target, emit_compute_wgsl, emit_msl, emit_msl41_coop_matmul_chain,
-    emit_ptx, emit_spirv, emit_wgsl, fuse_module, lower_func_to_lir, msl_dispatch_grid_for_target,
-    optimize_graph, validate_spirv, verify_module, verify_safe_gpu_air,
+    APPLE_M4_ANE, AneEmitError, ComputeGraph, ComputeOp, DeviceCostModel, EmitError, GpuAirVerifyError, GpuEmitOpts,
+    GpuSafetyPolicy, MemLevel, Msl41ElemMode, MslCoopBridgeOp, MslCoopElemTy, MslCoopMatmulSpec, MslCoopMatmulStage,
+    MslTarget, NpuIneligibleReason, OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_I_ADD, OP_ATOMIC_U_MIN, Placement,
+    PlacementGoal, PtxEmitOpts, PtxTarget, SPIRV_MAGIC, SPIRV_VERSION_1_6, ShaderBlobOpts, ShaderChangeKind,
+    ShaderTarget, Shape, TargetMemHierarchy, TileEdge, TileTrafficPlan, UniformSchemaHash, ane_output_abi,
+    binary_archive_key, check_npu_eligible, choose_placement, choose_placement_3way, compile_shader_blob,
+    diff_shader_blobs, emit_ane_mil, emit_compute_msl_for_target, emit_compute_wgsl, emit_msl,
+    emit_msl41_coop_matmul_chain, emit_ptx, emit_spirv, emit_wgsl, fuse_module, lower_func_to_lir,
+    msl_dispatch_grid_for_target, optimize_graph, validate_spirv, verify_module, verify_safe_gpu_air,
 };
 
 /// Borrow a test buffer for an emitter that writes through core::fmt.
@@ -46,29 +45,14 @@ impl fmt::Write for Sink<'_, '_> {
 
 /// Builds a verified structured GPU compute kernel with a statically bounded `For` loop (`0..8`),
 /// a uniform workgroup `Barrier`, and indexed global memory ops.
-fn build_structured_compute_kernel(
-    bias_f32: f32,
-    static_iters: u32,
-) -> AirGpuModule using alloc: Alloc<'_> {
+fn build_structured_compute_kernel(bias_f32: f32, static_iters: u32) -> AirGpuModule using alloc: Alloc<'_> {
     let mut m = AirGpuModule::new();
     let root = m.create_region(
         RegionKind::FuncRoot,
         &[
-            (
-                AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Global },
-                Uniformity::Uniform,
-                EffectMask::PURE,
-            ),
-            (
-                AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Global },
-                Uniformity::Uniform,
-                EffectMask::PURE,
-            ),
-            (
-                AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Global },
-                Uniformity::Uniform,
-                EffectMask::PURE,
-            ),
+            (AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Global }, Uniformity::Uniform, EffectMask::PURE),
+            (AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Global }, Uniformity::Uniform, EffectMask::PURE),
+            (AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Global }, Uniformity::Uniform, EffectMask::PURE),
             (AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE),
         ],
     );
@@ -190,12 +174,7 @@ fn build_structured_compute_kernel(
     );
 
     let st = m.push_node(
-        NodeKind::Store {
-            buf: p_out,
-            idx: m.node_outputs(gid)[0],
-            val: m.node_outputs(for_n)[0],
-            state: s3,
-        },
+        NodeKind::Store { buf: p_out, idx: m.node_outputs(gid)[0], val: m.node_outputs(for_n)[0], state: s3 },
         EffectMask::WRITE_MEM,
         Uniformity::Divergent,
         NumericPolicy::STRICT,
@@ -203,11 +182,7 @@ fn build_structured_compute_kernel(
     );
     let s4 = m.node_outputs(st)[0];
 
-    m.seal_region(
-        root,
-        &[gid, c0, c1, c_end, c_bias, ld_u, ld_x, bar, init, for_n, st],
-        &[s4],
-    );
+    m.seal_region(root, &[gid, c0, c1, c_end, c_bias, ld_u, ld_x, bar, init, for_n, st], &[s4]);
     m.push_func("accum_kernel", root, true, [32, 1, 1]);
     m
 }
@@ -218,8 +193,7 @@ fn air_backends_emit_valid_wgsl_msl_spirv_and_ptx_zero_leaks() -> Result<(), Emi
     let erased = Erased::new(&counting);
     with alloc = erased.handle() {
         let module = LinearGuard::new(build_structured_compute_kernel(0.25, 8), |v| v.drop_with(alloc));
-        let verified = verify_module(&module)
-            .unwrap_or_else(|e| panic!("verify GPU AIR module: {}", e.describe()));
+        let verified = verify_module(&module).unwrap_or_else(|e| panic!("verify GPU AIR module: {}", e.describe()));
         let safe = verify_safe_gpu_air(&module, &verified, 0, GpuSafetyPolicy::default())
             .unwrap_or_else(|e| panic!("verify safe GPU AIR: {}", e.describe()));
 
@@ -230,8 +204,7 @@ fn air_backends_emit_valid_wgsl_msl_spirv_and_ptx_zero_leaks() -> Result<(), Emi
         assert_eq!(cert.fuel_instrumented_loops, 0);
         assert_eq!(cert.checked_memory_ops, 3);
 
-        let emit_opts =
-            GpuEmitOpts::new().with_entry_name("accum_kernel").with_workgroup_size(32, 1, 1);
+        let emit_opts = GpuEmitOpts::new().with_entry_name("accum_kernel").with_workgroup_size(32, 1, 1);
 
         // 1. Direct WGSL
         let wgsl = emit_wgsl(&module, safe.verified(), safe.func_idx(), emit_opts)
@@ -253,8 +226,7 @@ fn air_backends_emit_valid_wgsl_msl_spirv_and_ptx_zero_leaks() -> Result<(), Emi
             .unwrap_or_else(|e| panic!("emit SPIR-V 1.6: {}", e.describe()));
         assert_eq!(spv.as_words()[0], SPIRV_MAGIC);
         assert_eq!(spv.as_words()[1], SPIRV_VERSION_1_6);
-        let stats = validate_spirv(spv.as_words())
-            .unwrap_or_else(|e| panic!("validate SPIR-V 1.6: {}", e.describe()));
+        let stats = validate_spirv(spv.as_words()).unwrap_or_else(|e| panic!("validate SPIR-V 1.6: {}", e.describe()));
         assert!(stats.word_count > 5);
         assert_eq!(stats.function_count, 1);
         assert_eq!(stats.loop_merges, 1);
@@ -271,10 +243,7 @@ fn air_backends_emit_valid_wgsl_msl_spirv_and_ptx_zero_leaks() -> Result<(), Emi
                 &module,
                 safe.verified(),
                 safe.func_idx(),
-                PtxEmitOpts::new()
-                    .with_entry_name("accum_kernel")
-                    .with_target(target)
-                    .with_workgroup_size(32, 1, 1),
+                PtxEmitOpts::new().with_entry_name("accum_kernel").with_target(target).with_workgroup_size(32, 1, 1),
             )
             .unwrap_or_else(|e| panic!("emit PTX: {}", e.describe()));
             assert!(ptx.as_str().contains(version));
@@ -284,9 +253,7 @@ fn air_backends_emit_valid_wgsl_msl_spirv_and_ptx_zero_leaks() -> Result<(), Emi
         }
 
         // 5. All 4 targets via `compile_shader_blob`
-        for target in
-            [ShaderTarget::Wgsl, ShaderTarget::Msl, ShaderTarget::Spirv, ShaderTarget::Ptx]
-        {
+        for target in [ShaderTarget::Wgsl, ShaderTarget::Msl, ShaderTarget::Spirv, ShaderTarget::Ptx] {
             let blob = compile_shader_blob(
                 &module,
                 &verified,
@@ -297,7 +264,6 @@ fn air_backends_emit_valid_wgsl_msl_spirv_and_ptx_zero_leaks() -> Result<(), Emi
             assert!(blob.safety_cert == *cert);
             blob.drop_with(erased.handle());
         }
-
     }
     counting.assert_empty();
     Ok(())
@@ -308,7 +274,6 @@ fn air_safety_enforces_pod_loop_fuel_and_shared_budget_zero_leaks() -> Result<()
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
     with alloc = erased.handle() {
-
         // 1. Non-Pod `f64` buffer kernel refused loudly by `compile_shader_blob`.
         let mut f64_mod = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
         let root = f64_mod.create_region(
@@ -325,8 +290,7 @@ fn air_safety_enforces_pod_loop_fuel_and_shared_budget_zero_leaks() -> Result<()
         let s0 = f64_mod.region_params(root)[1];
         f64_mod.seal_region(root, &[], &[s0]);
         f64_mod.push_func("f64_kernel", root, true, [64, 1, 1]);
-        let verified_f64 = verify_module(&f64_mod)
-            .unwrap_or_else(|e| panic!("verify f64 module: {}", e.describe()));
+        let verified_f64 = verify_module(&f64_mod).unwrap_or_else(|e| panic!("verify f64 module: {}", e.describe()));
 
         let err = match compile_shader_blob(
             &f64_mod,
@@ -340,10 +304,7 @@ fn air_safety_enforces_pod_loop_fuel_and_shared_budget_zero_leaks() -> Result<()
                 panic!("f64 must be refused under require_pod=true");
             }
         };
-        assert!(matches!(
-            err,
-            EmitError::Safety(GpuAirVerifyError::NonPodGpuType { ty: ScalarTy::F64, .. })
-        ));
+        assert!(matches!(err, EmitError::Safety(GpuAirVerifyError::NonPodGpuType { ty: ScalarTy::F64, .. })));
 
         // 2. Dynamic loop with `loop_fuel == 0` refused loudly with `ZeroLoopFuel`.
         let mut dyn_mod_guard = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
@@ -404,13 +365,10 @@ fn air_safety_enforces_pod_loop_fuel_and_shared_budget_zero_leaks() -> Result<()
         );
         dyn_mod.seal_region(root, &[c0, c1, loop_n], &[s0]);
         dyn_mod.push_func("dyn_loop", root, true, [64, 1, 1]);
-        let verified_dyn = verify_module(&dyn_mod)
-            .unwrap_or_else(|e| panic!("verify dyn_loop: {}", e.describe()));
+        let verified_dyn = verify_module(&dyn_mod).unwrap_or_else(|e| panic!("verify dyn_loop: {}", e.describe()));
 
-        let mut zero_fuel_opts =
-            ShaderBlobOpts::compute("bad::dyn_loop", ShaderTarget::Msl, "dyn_loop");
-        zero_fuel_opts.safety_policy =
-            GpuSafetyPolicy { loop_fuel: 0, ..GpuSafetyPolicy::default() };
+        let mut zero_fuel_opts = ShaderBlobOpts::compute("bad::dyn_loop", ShaderTarget::Msl, "dyn_loop");
+        zero_fuel_opts.safety_policy = GpuSafetyPolicy { loop_fuel: 0, ..GpuSafetyPolicy::default() };
         let err = match compile_shader_blob(&dyn_mod, &verified_dyn, 0, zero_fuel_opts) {
             Err(err) => err,
             Ok(blob) => {
@@ -419,15 +377,13 @@ fn air_safety_enforces_pod_loop_fuel_and_shared_budget_zero_leaks() -> Result<()
             }
         };
         assert_eq!(err, EmitError::Safety(GpuAirVerifyError::ZeroLoopFuel));
-        let mut fuel_opts =
-            ShaderBlobOpts::compute("safe::dyn_loop", ShaderTarget::Msl, "dyn_loop");
+        let mut fuel_opts = ShaderBlobOpts::compute("safe::dyn_loop", ShaderTarget::Msl, "dyn_loop");
         fuel_opts.safety_policy.loop_fuel = 1_234;
         let fueled = compile_shader_blob(&dyn_mod, &verified_dyn, 0, fuel_opts)?;
         assert_eq!(fueled.safety_cert.fuel_instrumented_loops, 1);
         assert_eq!(fueled.safety_cert.loop_fuel, Some(1_234));
         assert!(
-            core::str::from_utf8(fueled.source_bytes.as_slice())
-                .is_ok_and(|source| source.contains("_bz_gpu_fuel"))
+            core::str::from_utf8(fueled.source_bytes.as_slice()).is_ok_and(|source| source.contains("_bz_gpu_fuel"))
         );
         fueled.drop_with(erased.handle());
 
@@ -435,11 +391,7 @@ fn air_safety_enforces_pod_loop_fuel_and_shared_budget_zero_leaks() -> Result<()
         let mut shared = LinearGuard::new(AirGpuModule::new(), |v| v.drop_with(alloc));
         let root = shared.create_region(
             RegionKind::FuncRoot,
-            &[(
-                AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Shared },
-                Uniformity::Uniform,
-                EffectMask::PURE,
-            )],
+            &[(AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Shared }, Uniformity::Uniform, EffectMask::PURE)],
         );
         shared.seal_region(root, &[], &[]);
         shared.push_func("shared_budget", root, true, [32, 1, 1]);
@@ -449,24 +401,21 @@ fn air_safety_enforces_pod_loop_fuel_and_shared_budget_zero_leaks() -> Result<()
             Err(GpuAirVerifyError::InvalidTypeOrTable { .. })
         ));
         let buf = shared.region_params(root)[0];
-        shared.shared_tiles.push((buf, crate::gpu::CuteTileAnnotation {
-            layout: crate::gpu::CuteLayoutAnnotation::new_2d(1, 256, 256, 1),
-            swizzle: None,
-            shared_bytes: 1024,
-        }));
-        let verified = verify_module(&shared)
-            .unwrap_or_else(|e| panic!("verify shared buffer: {}", e.describe()));
+        shared.shared_tiles.push((
+            buf,
+            crate::gpu::CuteTileAnnotation {
+                layout: crate::gpu::CuteLayoutAnnotation::new_2d(1, 256, 256, 1),
+                swizzle: None,
+                shared_bytes: 1024,
+            },
+        ));
+        let verified = verify_module(&shared).unwrap_or_else(|e| panic!("verify shared buffer: {}", e.describe()));
         let policy = GpuSafetyPolicy { max_shared_bytes: 1024, ..GpuSafetyPolicy::default() };
         let safe = verify_safe_gpu_air(&shared, &verified, 0, policy)
             .unwrap_or_else(|e| panic!("exact shared budget: {}", e.describe()));
         assert_eq!(safe.cert().shared_memory_bytes, 1024);
         assert!(matches!(
-            verify_safe_gpu_air(
-                &shared,
-                &verified,
-                0,
-                GpuSafetyPolicy { max_shared_bytes: 1023, ..policy },
-            ),
+            verify_safe_gpu_air(&shared, &verified, 0, GpuSafetyPolicy { max_shared_bytes: 1023, ..policy },),
             Err(GpuAirVerifyError::SharedMemoryLimitExceeded { bytes: 1024, limit: 1023 })
         ));
     }
@@ -491,25 +440,38 @@ fn fused_streams_require_writable_sinks_and_fit_their_allocations() -> Result<()
             let u = Uniformity::Uniform;
             let pure = EffectMask::PURE;
             let elem = ScalarTy::U32;
-            let root = m.create_region(RegionKind::FuncRoot, &[
-                (AirGpuTy::Ptr { elem, space: AddrSpace::Shared }, u, pure),
-                (AirGpuTy::Ptr { elem, space }, u, pure),
-                (AirGpuTy::State, u, pure),
-            ]);
+            let root = m.create_region(
+                RegionKind::FuncRoot,
+                &[
+                    (AirGpuTy::Ptr { elem, space: AddrSpace::Shared }, u, pure),
+                    (AirGpuTy::Ptr { elem, space }, u, pure),
+                    (AirGpuTy::State, u, pure),
+                ],
+            );
             let source_buf = m.region_params(root)[0];
             let out_buf = m.region_params(root)[1];
             let state = m.region_params(root)[2];
-            m.shared_tiles.push((source_buf, CuteTileAnnotation {
-                layout: CuteLayoutAnnotation::new_2d(1, 4, 4, 1),
-                swizzle: None,
-                shared_bytes: 16,
-            }));
+            m.shared_tiles.push((
+                source_buf,
+                CuteTileAnnotation {
+                    layout: CuteLayoutAnnotation::new_2d(1, 4, 4, 1),
+                    swizzle: None,
+                    shared_bytes: 16,
+                },
+            ));
             let pipeline = m.push_node(
                 NodeKind::FusedPipeline {
-                    source_buf, rhs_buf: None, len, elem, state, stages: RangeU32::EMPTY,
+                    source_buf,
+                    rhs_buf: None,
+                    len,
+                    elem,
+                    state,
+                    stages: RangeU32::EMPTY,
                     sink: FusedSink::Store { out_buf },
                 },
-                EffectMask::WRITE_MEM, u, NumericPolicy::STRICT,
+                EffectMask::WRITE_MEM,
+                u,
+                NumericPolicy::STRICT,
                 &[(AirGpuTy::U32, u, pure), (AirGpuTy::State, u, EffectMask::WRITE_MEM)],
             );
             m.seal_region(root, &[pipeline], &[m.node_outputs(pipeline)[1]]);
@@ -534,33 +496,25 @@ fn binary_archive_key_is_deterministic_and_device_and_target_sensitive_zero_leak
     with alloc = erased.handle() {
         let m1 = LinearGuard::new(build_structured_compute_kernel(0.25, 8), |v| v.drop_with(alloc));
         let m2 = LinearGuard::new(build_structured_compute_kernel(0.50, 8), |v| v.drop_with(alloc));
-        let v1 =
-            verify_module(&m1).unwrap_or_else(|e| panic!("verify m1: {}", e.describe()));
-        let v2 =
-            verify_module(&m2).unwrap_or_else(|e| panic!("verify m2: {}", e.describe()));
+        let v1 = verify_module(&m1).unwrap_or_else(|e| panic!("verify m1: {}", e.describe()));
+        let v2 = verify_module(&m2).unwrap_or_else(|e| panic!("verify m2: {}", e.describe()));
         assert!(matches!(
             verify_safe_gpu_air(&m2, &v1, 0, GpuSafetyPolicy::default()),
             Err(GpuAirVerifyError::ProofMismatch)
         ));
 
-        let msl_v1 = LinearGuard::new(compile_shader_blob(
-            &m1,
-            &v1,
-            0,
-            ShaderBlobOpts::compute("scene::pbr_cs", ShaderTarget::Msl, "pbr_main"),
-        )?, |v| v.drop_with(alloc));
-        let msl_v2 = LinearGuard::new(compile_shader_blob(
-            &m2,
-            &v2,
-            0,
-            ShaderBlobOpts::compute("scene::pbr_cs", ShaderTarget::Msl, "pbr_main"),
-        )?, |v| v.drop_with(alloc));
-        let wgsl_v1 = LinearGuard::new(compile_shader_blob(
-            &m1,
-            &v1,
-            0,
-            ShaderBlobOpts::compute("scene::pbr_cs", ShaderTarget::Wgsl, "pbr_main"),
-        )?, |v| v.drop_with(alloc));
+        let msl_v1 = LinearGuard::new(
+            compile_shader_blob(&m1, &v1, 0, ShaderBlobOpts::compute("scene::pbr_cs", ShaderTarget::Msl, "pbr_main"))?,
+            |v| v.drop_with(alloc),
+        );
+        let msl_v2 = LinearGuard::new(
+            compile_shader_blob(&m2, &v2, 0, ShaderBlobOpts::compute("scene::pbr_cs", ShaderTarget::Msl, "pbr_main"))?,
+            |v| v.drop_with(alloc),
+        );
+        let wgsl_v1 = LinearGuard::new(
+            compile_shader_blob(&m1, &v1, 0, ShaderBlobOpts::compute("scene::pbr_cs", ShaderTarget::Wgsl, "pbr_main"))?,
+            |v| v.drop_with(alloc),
+        );
 
         let k_m4_a = binary_archive_key(&msl_v1, "Apple M4 Max");
         let k_m4_b = binary_archive_key(&msl_v1, "Apple M4 Max");
@@ -575,15 +529,11 @@ fn binary_archive_key_is_deterministic_and_device_and_target_sensitive_zero_leak
 
         // Also confirm `diff_shader_blobs` marks edited shader with identical uniform schema as HotSwapLive.
         assert_eq!(msl_v1.uniform_schema_hash, UniformSchemaHash::NONE);
-        let delta = diff_shader_blobs(
-            core::slice::from_ref(&*msl_v1),
-            core::slice::from_ref(&*msl_v2),
-        )
-        .map_err(EmitError::Allocation)?;
+        let delta = diff_shader_blobs(core::slice::from_ref(&*msl_v1), core::slice::from_ref(&*msl_v2))
+            .map_err(EmitError::Allocation)?;
         assert_eq!(delta.shader_changes.len(), 1);
         assert!(matches!(delta.shader_changes.as_slice()[0].kind, ShaderChangeKind::HotSwapLive));
         delta.drop_with(erased.handle());
-
     }
     counting.assert_empty();
     Ok(())
@@ -593,9 +543,7 @@ fn binary_archive_key_is_deterministic_and_device_and_target_sensitive_zero_leak
 fn welder_propagates_shared_tiles_and_refuses_capacity_and_register_exchange() -> Result<(), &'static str> {
     let target = TargetMemHierarchy::apple_m4();
     let mut plan = TileTrafficPlan::new([16, 16, 4]);
-    let edge = plan
-        .add_edge(TileEdge::new(NodeId(0), NodeId(1), 4, 4096, 2, true))
-        .ok_or("one edge fits")?;
+    let edge = plan.add_edge(TileEdge::new(NodeId(0), NodeId(1), 4, 4096, 2, true)).ok_or("one edge fits")?;
     assert!(plan.set_connect(edge, MemLevel::Smem));
     plan.propagate_tile_sizes();
     assert_eq!(plan.edges()[edge].tile_dims, [16, 16, 4]);
@@ -622,24 +570,13 @@ fn welder_propagates_shared_tiles_and_refuses_capacity_and_register_exchange() -
 
 #[test]
 fn welder_fuses_air_map_reduce_into_one_emitted_pipeline() -> Result<(), EmitError> {
-    fn push(
-        m: &mut AirGpuModule,
-        kind: NodeKind,
-        effects: EffectMask,
-        outputs: &[AirGpuTy],
-    ) -> NodeId using alloc: Alloc<'_> {
+    fn push(m: &mut AirGpuModule, kind: NodeKind, effects: EffectMask, outputs: &[AirGpuTy]) -> NodeId
+    using alloc: Alloc<'_> {
         let mut ports = [(AirGpuTy::State, Uniformity::Uniform, effects); 2];
         for (port, &ty) in ports.iter_mut().zip(outputs) {
-            *port =
-                (ty, Uniformity::Uniform, if ty.is_state() { effects } else { EffectMask::PURE });
+            *port = (ty, Uniformity::Uniform, if ty.is_state() { effects } else { EffectMask::PURE });
         }
-        m.push_node(
-            kind,
-            effects,
-            Uniformity::Uniform,
-            NumericPolicy::STRICT,
-            &ports[..outputs.len()],
-        )
+        m.push_node(kind, effects, Uniformity::Uniform, NumericPolicy::STRICT, &ports[..outputs.len()])
     }
 
     let counting = Counting::new(TestHeap);
@@ -669,27 +606,15 @@ fn welder_fuses_air_map_reduce_into_one_emitted_pipeline() -> Result<(), EmitErr
         );
         let source = module.node_outputs(src)[0];
         let done = module.node_outputs(src)[1];
-        let body = module.create_region(
-            RegionKind::Combinator,
-            &[(AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE)],
-        );
+        let body =
+            module.create_region(RegionKind::Combinator, &[(AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE)]);
         let x = module.region_params(body)[0];
-        let double = push(
-            module,
-            NodeKind::Binary { op: BinaryOp::Add, lhs: x, rhs: x },
-            EffectMask::PURE,
-            &[AirGpuTy::F32],
-        );
+        let double =
+            push(module, NodeKind::Binary { op: BinaryOp::Add, lhs: x, rhs: x }, EffectMask::PURE, &[AirGpuTy::F32]);
         module.seal_region(body, &[double], &[module.node_outputs(double)[0]]);
-        let map = push(
-            module,
-            NodeKind::Map { input: source, body_region: body },
-            EffectMask::PURE,
-            &[stream],
-        );
+        let map = push(module, NodeKind::Map { input: source, body_region: body }, EffectMask::PURE, &[stream]);
         let mapped = module.node_outputs(map)[0];
-        let zero =
-            push(module, NodeKind::ConstF32(0), EffectMask::PURE, &[AirGpuTy::F32]);
+        let zero = push(module, NodeKind::ConstF32(0), EffectMask::PURE, &[AirGpuTy::F32]);
         let init = module.node_outputs(zero)[0];
         let reduce = push(
             module,
@@ -697,11 +622,7 @@ fn welder_fuses_air_map_reduce_into_one_emitted_pipeline() -> Result<(), EmitErr
             EffectMask::PURE,
             &[AirGpuTy::F32],
         );
-        module.seal_region(
-            root,
-            &[src, map, zero, reduce],
-            &[module.node_outputs(reduce)[0], done],
-        );
+        module.seal_region(root, &[src, map, zero, reduce], &[module.node_outputs(reduce)[0], done]);
         module.push_func("welder_sum", root, true, [32, 1, 1]);
         let proof = verify_module(&module)?;
         let (fused, proof, stats) = fuse_module(&module, &proof).map_err(|crate::FuseError::Verify(err)| err)?;
@@ -722,24 +643,9 @@ fn msl41_bf16_relu_chain_keeps_the_handoff_in_registers_zero_leaks() -> Result<(
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
     with alloc = erased.handle() {
-        let first = MslCoopMatmulStage::new(
-            16,
-            32,
-            16,
-            MslCoopElemTy::BF16,
-            MslCoopElemTy::BF16,
-            MslCoopElemTy::BF16,
-        );
-        let second = MslCoopMatmulStage::new(
-            16,
-            16,
-            32,
-            MslCoopElemTy::BF16,
-            MslCoopElemTy::BF16,
-            MslCoopElemTy::F32,
-        );
-        let spec = MslCoopMatmulSpec::chained_attention("bf16_relu", first, second)
-            .with_bridge(MslCoopBridgeOp::Relu);
+        let first = MslCoopMatmulStage::new(16, 32, 16, MslCoopElemTy::BF16, MslCoopElemTy::BF16, MslCoopElemTy::BF16);
+        let second = MslCoopMatmulStage::new(16, 16, 32, MslCoopElemTy::BF16, MslCoopElemTy::BF16, MslCoopElemTy::F32);
+        let spec = MslCoopMatmulSpec::chained_attention("bf16_relu", first, second).with_bridge(MslCoopBridgeOp::Relu);
         let msl = emit_msl41_coop_matmul_chain(&spec)?;
         let src = msl.as_str();
         assert!(src.contains("tensor<device bfloat"));
@@ -790,8 +696,7 @@ fn rectangular_matmul_uses_msl24_simdgroups_and_graph_bound_ane_mil() -> Result<
 
         let cpu = DeviceCostModel { launch_overhead_ns: 100_000, ..DeviceCostModel::APPLE_M_CPU };
         let gpu = DeviceCostModel { launch_overhead_ns: 100_000, ..DeviceCostModel::APPLE_M_GPU };
-        let decision =
-            choose_placement_3way(&graph, &cpu, &gpu, &APPLE_M4_ANE, PlacementGoal::MinLatency);
+        let decision = choose_placement_3way(&graph, &cpu, &gpu, &APPLE_M4_ANE, PlacementGoal::MinLatency);
         assert_eq!(decision.chosen, Placement::Npu);
 
         let edited = graph.scale(c, 0.5, policy);
@@ -899,8 +804,7 @@ fn placement_accounts_for_launch_transfer_and_npu_eligibility_zero_leaks() -> Re
                 choose_placement(&graph, &cpu, &discrete).gpu_est_ns > decision.gpu_est_ns,
                 "host/device transfer adds latency with identical compute and launch costs"
             );
-            let three_way =
-                choose_placement_3way(&graph, &cpu, &gpu, &APPLE_M4_ANE, PlacementGoal::MinLatency);
+            let three_way = choose_placement_3way(&graph, &cpu, &gpu, &APPLE_M4_ANE, PlacementGoal::MinLatency);
             if ty == ScalarTy::F64 {
                 assert!(matches!(
                     three_way.npu_ineligible,
@@ -985,10 +889,7 @@ fn device_atomics_emit_exact_msl_ptx_and_spirv_instructions_zero_leaks() {
             rw,
             Uniformity::Divergent,
             NumericPolicy::STRICT,
-            &[
-                (AirGpuTy::U32, Uniformity::Divergent, rw),
-                (AirGpuTy::State, Uniformity::Divergent, rw),
-            ],
+            &[(AirGpuTy::U32, Uniformity::Divergent, rw), (AirGpuTy::State, Uniformity::Divergent, rw)],
         );
         let old_add32 = m.node_outputs(a_add32)[0];
         let s1 = m.node_outputs(a_add32)[1];
@@ -998,29 +899,17 @@ fn device_atomics_emit_exact_msl_ptx_and_spirv_instructions_zero_leaks() {
             rw,
             Uniformity::Divergent,
             NumericPolicy::STRICT,
-            &[
-                (AirGpuTy::U32, Uniformity::Divergent, rw),
-                (AirGpuTy::State, Uniformity::Divergent, rw),
-            ],
+            &[(AirGpuTy::U32, Uniformity::Divergent, rw), (AirGpuTy::State, Uniformity::Divergent, rw)],
         );
         let old_min32 = m.node_outputs(a_min32)[0];
         let s2 = m.node_outputs(a_min32)[1];
 
         let a_cas32 = m.push_node(
-            NodeKind::AtomicCasU32 {
-                buf: p_u32,
-                idx,
-                expected: old_min32,
-                desired,
-                state: s2,
-            },
+            NodeKind::AtomicCasU32 { buf: p_u32, idx, expected: old_min32, desired, state: s2 },
             rw,
             Uniformity::Divergent,
             NumericPolicy::STRICT,
-            &[
-                (AirGpuTy::U32, Uniformity::Divergent, rw),
-                (AirGpuTy::State, Uniformity::Divergent, rw),
-            ],
+            &[(AirGpuTy::U32, Uniformity::Divergent, rw), (AirGpuTy::State, Uniformity::Divergent, rw)],
         );
         let old_cas32 = m.node_outputs(a_cas32)[0];
         let s3 = m.node_outputs(a_cas32)[1];
@@ -1030,10 +919,7 @@ fn device_atomics_emit_exact_msl_ptx_and_spirv_instructions_zero_leaks() {
             rw,
             Uniformity::Divergent,
             NumericPolicy::STRICT,
-            &[
-                (AirGpuTy::U64, Uniformity::Divergent, rw),
-                (AirGpuTy::State, Uniformity::Divergent, rw),
-            ],
+            &[(AirGpuTy::U64, Uniformity::Divergent, rw), (AirGpuTy::State, Uniformity::Divergent, rw)],
         );
         let old_add64 = m.node_outputs(a_add64)[0];
         let s4 = m.node_outputs(a_add64)[1];
@@ -1043,10 +929,7 @@ fn device_atomics_emit_exact_msl_ptx_and_spirv_instructions_zero_leaks() {
             rw,
             Uniformity::Divergent,
             NumericPolicy::STRICT,
-            &[
-                (AirGpuTy::U64, Uniformity::Divergent, rw),
-                (AirGpuTy::State, Uniformity::Divergent, rw),
-            ],
+            &[(AirGpuTy::U64, Uniformity::Divergent, rw), (AirGpuTy::State, Uniformity::Divergent, rw)],
         );
         let old_min64 = m.node_outputs(a_min64)[0];
         let s5 = m.node_outputs(a_min64)[1];
@@ -1069,54 +952,41 @@ fn device_atomics_emit_exact_msl_ptx_and_spirv_instructions_zero_leaks() {
         );
         let s7 = m.node_outputs(st64)[0];
 
-        m.seal_region(
-            root,
-            &[gid, c_des, a_add32, a_min32, a_cas32, a_add64, a_min64, st32, st64],
-            &[s7],
-        );
+        m.seal_region(root, &[gid, c_des, a_add32, a_min32, a_cas32, a_add64, a_min64, st32, st64], &[s7]);
         m.push_func("atomic_ops_kernel", root, true, [64, 1, 1]);
 
-        let verified = verify_module(&m)
-            .unwrap_or_else(|e| panic!("verify atomic module: {}", e.describe()));
+        let verified = verify_module(&m).unwrap_or_else(|e| panic!("verify atomic module: {}", e.describe()));
         let safe = verify_safe_gpu_air(&m, &verified, 0, GpuSafetyPolicy::default())
             .unwrap_or_else(|e| panic!("verify safe atomic module: {}", e.describe()));
         assert_eq!(safe.cert().checked_memory_ops, 7);
 
-        let emit_opts = GpuEmitOpts::new()
-            .with_entry_name("atomic_ops_kernel")
-            .with_workgroup_size(64, 1, 1);
+        let emit_opts = GpuEmitOpts::new().with_entry_name("atomic_ops_kernel").with_workgroup_size(64, 1, 1);
 
         // 1. Metal 3.2 MSL: exact atomic_fetch_add_explicit / atomic_fetch_min_explicit / CAS
         let msl = emit_msl(&m, safe.verified(), safe.func_idx(), emit_opts)
             .unwrap_or_else(|e| panic!("emit MSL atomics: {}", e.describe()));
         assert!(
-            msl.as_str()
-                .contains("atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>"),
+            msl.as_str().contains("atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>"),
             "MSL missing u32 atomic_fetch_add_explicit:\n{}",
             msl.as_str()
         );
         assert!(
-            msl.as_str()
-                .contains("atomic_fetch_min_explicit(reinterpret_cast<device atomic_uint*>"),
+            msl.as_str().contains("atomic_fetch_min_explicit(reinterpret_cast<device atomic_uint*>"),
             "MSL missing u32 atomic_fetch_min_explicit:\n{}",
             msl.as_str()
         );
         assert!(
-            msl.as_str()
-                .contains("atomic_fetch_add_explicit(reinterpret_cast<device atomic_ulong*>"),
+            msl.as_str().contains("atomic_fetch_add_explicit(reinterpret_cast<device atomic_ulong*>"),
             "MSL missing u64 atomic_fetch_add_explicit:\n{}",
             msl.as_str()
         );
         assert!(
-            msl.as_str()
-                .contains("atomic_fetch_min_explicit(reinterpret_cast<device atomic_ulong*>"),
+            msl.as_str().contains("atomic_fetch_min_explicit(reinterpret_cast<device atomic_ulong*>"),
             "MSL missing u64 atomic_fetch_min_explicit:\n{}",
             msl.as_str()
         );
         assert!(
-            msl.as_str().contains(
-                "atomic_compare_exchange_weak_explicit(reinterpret_cast<device atomic_uint*>"
-            ),
+            msl.as_str().contains("atomic_compare_exchange_weak_explicit(reinterpret_cast<device atomic_uint*>"),
             "MSL missing u32 atomic_compare_exchange_weak_explicit:\n{}",
             msl.as_str()
         );
@@ -1130,38 +1000,18 @@ fn device_atomics_emit_exact_msl_ptx_and_spirv_instructions_zero_leaks() {
             PtxEmitOpts::new().with_target(PtxTarget::Sm80).with_entry_name("atomic_ops_kernel"),
         )
         .unwrap_or_else(|e| panic!("emit PTX atomics: {}", e.describe()));
-        assert!(
-            ptx.as_str().contains("atom.global.add.u32 "),
-            "PTX missing atom.global.add.u32:\n{}",
-            ptx.as_str()
-        );
-        assert!(
-            ptx.as_str().contains("atom.global.min.u32 "),
-            "PTX missing atom.global.min.u32:\n{}",
-            ptx.as_str()
-        );
-        assert!(
-            ptx.as_str().contains("atom.global.add.u64 "),
-            "PTX missing atom.global.add.u64:\n{}",
-            ptx.as_str()
-        );
-        assert!(
-            ptx.as_str().contains("atom.global.min.u64 "),
-            "PTX missing atom.global.min.u64:\n{}",
-            ptx.as_str()
-        );
-        assert!(
-            ptx.as_str().contains("atom.global.cas.b32 "),
-            "PTX missing atom.global.cas.b32:\n{}",
-            ptx.as_str()
-        );
+        assert!(ptx.as_str().contains("atom.global.add.u32 "), "PTX missing atom.global.add.u32:\n{}", ptx.as_str());
+        assert!(ptx.as_str().contains("atom.global.min.u32 "), "PTX missing atom.global.min.u32:\n{}", ptx.as_str());
+        assert!(ptx.as_str().contains("atom.global.add.u64 "), "PTX missing atom.global.add.u64:\n{}", ptx.as_str());
+        assert!(ptx.as_str().contains("atom.global.min.u64 "), "PTX missing atom.global.min.u64:\n{}", ptx.as_str());
+        assert!(ptx.as_str().contains("atom.global.cas.b32 "), "PTX missing atom.global.cas.b32:\n{}", ptx.as_str());
         ptx.free();
 
         // 3. SPIR-V 1.6: exact OpAtomicIAdd / OpAtomicUMin / OpAtomicCompareExchange + Int64Atomics
         let spv = emit_spirv(&m, safe.verified(), safe.func_idx(), emit_opts)
             .unwrap_or_else(|e| panic!("emit SPIR-V atomics: {}", e.describe()));
-        let stats = validate_spirv(spv.as_words())
-            .unwrap_or_else(|e| panic!("validate SPIR-V atomics: {}", e.describe()));
+        let stats =
+            validate_spirv(spv.as_words()).unwrap_or_else(|e| panic!("validate SPIR-V atomics: {}", e.describe()));
         assert!(stats.word_count > 5);
 
         let words = spv.as_words();
@@ -1239,19 +1089,11 @@ fn device_atomics_verifier_rejects_constant_addrspace_and_type_mismatch_zero_lea
         let rw = EffectMask::READ_MEM | EffectMask::WRITE_MEM;
         let params = m.region_params(root);
         let bad = m.push_node(
-            NodeKind::AtomicMinU64 {
-                buf: params[0],
-                idx: m.node_outputs(idx0)[0],
-                val: params[1],
-                state: params[2],
-            },
+            NodeKind::AtomicMinU64 { buf: params[0], idx: m.node_outputs(idx0)[0], val: params[1], state: params[2] },
             rw,
             Uniformity::Uniform,
             NumericPolicy::STRICT,
-            &[
-                (AirGpuTy::U64, Uniformity::Uniform, rw),
-                (AirGpuTy::State, Uniformity::Uniform, rw),
-            ],
+            &[(AirGpuTy::U64, Uniformity::Uniform, rw), (AirGpuTy::State, Uniformity::Uniform, rw)],
         );
         m.seal_region(root, &[idx0, bad], &[m.node_outputs(bad)[1]]);
         m.push_func("bad_const_atomic", root, true, [32, 1, 1]);
@@ -1273,22 +1115,27 @@ fn divergent_while_cannot_reenter_a_condition_barrier() {
         let mut m = AirGpuModule::new();
         let u = Uniformity::Uniform;
         let state = (AirGpuTy::State, u, EffectMask::PURE);
-        let root = m.create_region(RegionKind::FuncRoot, &[
-            state, (AirGpuTy::BOOL, Uniformity::Divergent, EffectMask::PURE),
-        ]);
+        let root =
+            m.create_region(RegionKind::FuncRoot, &[state, (AirGpuTy::BOOL, Uniformity::Divergent, EffectMask::PURE)]);
         let cond_region = m.create_region(RegionKind::WhileCond, &[]);
         let body_region = m.create_region(RegionKind::WhileBody, &[]);
         let token = m.region_params(root)[0];
         let cond = m.region_params(root)[1];
         let barrier = m.push_node(
             NodeKind::Barrier { state: token, scope: BarrierScope::Workgroup },
-            EffectMask::BARRIER, u, NumericPolicy::STRICT, &[state],
+            EffectMask::BARRIER,
+            u,
+            NumericPolicy::STRICT,
+            &[state],
         );
         m.seal_region(cond_region, &[barrier], &[cond]);
         m.seal_region(body_region, &[], &[]);
         let loop_node = m.push_node(
             NodeKind::While { init_vals: crate::gpu::RangeU32::EMPTY, cond_region, body_region },
-            EffectMask::BARRIER, u, NumericPolicy::STRICT, &[],
+            EffectMask::BARRIER,
+            u,
+            NumericPolicy::STRICT,
+            &[],
         );
         m.seal_region(root, &[loop_node], &[]);
         m.push_func("reentry", root, true, [32, 1, 1]);
@@ -1360,9 +1207,7 @@ fn lir_extrema_propagate_nan_and_keep_the_right_operand_on_ties() -> Result<(), 
             graph.set_output(out);
             let lowered = crate::lower_graph_to_lir(&graph, None, &counting)?;
             let view = lowered.func.view();
-            let conditions = (0..view.len())
-                .filter(|&i| view.op(i) == Op::Fcmp)
-                .map(|i| view.operands(i).float_cond());
+            let conditions = (0..view.len()).filter(|&i| view.op(i) == Op::Fcmp).map(|i| view.operands(i).float_cond());
             assert!(conditions.eq([cmp, FloatCond::Uno]));
             assert!(!(0..view.len()).any(|i| matches!(view.op(i), Op::FminNum | Op::FmaxNum)));
             assert!(op.combine_f32(f32::NAN, 1.0).is_nan());
@@ -1398,9 +1243,12 @@ fn looplet_folds_preserve_zero_sign_and_exceptional_products() -> Result<(), &'s
         let neg_zero = p.run(0, 4, -0.0);
         let inf = p.run(0, 4, f32::INFINITY);
         for (a, b, op) in [
-            (x, zero, ElemOp::Mul), (zero, x, ElemOp::Mul),
-            (x, zero, ElemOp::Add), (zero, x, ElemOp::Add),
-            (x, neg_zero, ElemOp::Sub), (x, x, ElemOp::Sub),
+            (x, zero, ElemOp::Mul),
+            (zero, x, ElemOp::Mul),
+            (x, zero, ElemOp::Add),
+            (zero, x, ElemOp::Add),
+            (x, neg_zero, ElemOp::Sub),
+            (x, x, ElemOp::Sub),
         ] {
             let result = p.coiterate(a, b, op);
             assert!(matches!(p.node(result).ok_or("missing looplet")?.kind, LoopletKind::Thunk { .. }));
@@ -1413,13 +1261,13 @@ fn looplet_folds_preserve_zero_sign_and_exceptional_products() -> Result<(), &'s
         assert!(p.node(product).ok_or("missing looplet")?.kind.run_value().is_some_and(f32::is_nan));
         let neg = p.thunk_unary(0, 4, ElemOp::scale(-1.0), zero);
         let folded = p.simplify(neg);
-        assert_eq!(
-            p.node(folded).ok_or("missing looplet")?.kind.run_value().map(f32::to_bits),
-            Some(0x8000_0000),
-        );
+        assert_eq!(p.node(folded).ok_or("missing looplet")?.kind.run_value().map(f32::to_bits), Some(0x8000_0000),);
         let spike = p.spike(0, 4, zero, -0.0);
         let distinct = p.simplify(spike);
-        assert!(matches!(p.node(distinct).ok_or("missing looplet")?.kind, LoopletKind::Spike { tail_bits: 0x8000_0000, .. }));
+        assert!(matches!(
+            p.node(distinct).ok_or("missing looplet")?.kind,
+            LoopletKind::Spike { tail_bits: 0x8000_0000, .. }
+        ));
         let left = p.run(0, 2, 1.0);
         let right = p.run(2, 4, 2.0);
         let sequence = p.sequence(0, 4, 2, left, right);
@@ -1448,10 +1296,15 @@ fn evaluator_rounds_half_casts_once_including_subnormals() -> Result<(), crate::
             graph.add_output(cast);
         }
         let input = [
-            -0.0, f32::from_bits(0x7f80_0001), 65_520.0,
-            f32::from_bits(0x3300_0000), f32::from_bits(0x3300_0001),
-            f32::from_bits(0x3f80_1000), f32::from_bits(0x3f80_3000),
-            f32::from_bits(0x3f80_8000), f32::from_bits(0x3f81_8000),
+            -0.0,
+            f32::from_bits(0x7f80_0001),
+            65_520.0,
+            f32::from_bits(0x3300_0000),
+            f32::from_bits(0x3300_0001),
+            f32::from_bits(0x3f80_1000),
+            f32::from_bits(0x3f80_3000),
+            f32::from_bits(0x3f80_8000),
+            f32::from_bits(0x3f81_8000),
         ];
         let result = LinearGuard::new(crate::eval_f32(&graph, &[&input])?, |v| v.drop_with(alloc));
         let (Some(half), Some(bf)) = (result.output(0), result.output(1)) else {
@@ -1495,9 +1348,7 @@ fn map_fusion_cannot_hide_invalid_arity_or_mask_rank() {
         let mut graph = ComputeGraph::new();
         let input = graph.input(0, Shape::d1(4), ScalarTy::F32, policy);
         let masked = graph.push_node(ComputeNode {
-            op: ComputeOp::FusedMapReduce {
-                input, map_op: ElemOp::NegInfMask, reduce_op: MonoidOp::Add, axis: 0,
-            },
+            op: ComputeOp::FusedMapReduce { input, map_op: ElemOp::NegInfMask, reduce_op: MonoidOp::Add, axis: 0 },
             shape: Shape::scalar(),
             ty: ScalarTy::F32,
             policy,
@@ -1524,16 +1375,18 @@ fn direct_emitters_refuse_unimplemented_casts_before_writing_any_shader() -> Res
             let input = graph.input(0, shape, ScalarTy::F32, policy);
             let cast = graph.cast(input, ty, policy);
             let reduce = graph.push_node(ComputeNode {
-                op: ComputeOp::FusedMapReduce {
-                    input, map_op: ElemOp::Cast, reduce_op: MonoidOp::Add, axis: 1,
-                },
+                op: ComputeOp::FusedMapReduce { input, map_op: ElemOp::Cast, reduce_op: MonoidOp::Add, axis: 1 },
                 shape: Shape::d1(2),
                 ty,
                 policy,
             });
             let stencil = graph.push_node(ComputeNode {
                 op: ComputeOp::FusedMapStencil {
-                    input, map_op: ElemOp::Cast, width: 4, height: 2, radius: 1,
+                    input,
+                    map_op: ElemOp::Cast,
+                    width: 4,
+                    height: 2,
+                    radius: 1,
                     boundary: BoundaryMode::Clamp,
                 },
                 shape,
@@ -1552,9 +1405,8 @@ fn direct_emitters_refuse_unimplemented_casts_before_writing_any_shader() -> Res
                 assert_eq!(wgsl.is_ok(), supported);
                 assert_eq!(src.as_str().is_empty(), !supported);
                 src.clear();
-                let ptx = emit_compute_ptx(
-                    &graph, None, "cast_map", ComputePtxOpts::BLACKWELL, &mut Sink(&mut src, alloc),
-                );
+                let ptx =
+                    emit_compute_ptx(&graph, None, "cast_map", ComputePtxOpts::BLACKWELL, &mut Sink(&mut src, alloc));
                 assert_eq!(ptx.is_ok(), supported);
                 assert_eq!(src.as_str().is_empty(), !supported);
                 src.clear();

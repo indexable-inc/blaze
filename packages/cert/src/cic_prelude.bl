@@ -319,27 +319,14 @@ impl Prelude {
 
     /// Construct `Eq.{level} ty lhs rhs`.
     #[inline]
-    pub fn mk_eq(
-        &self,
-        env: &mut KernelEnv<'_>,
-        level: LevelId,
-        ty: ExprId,
-        lhs: ExprId,
-        rhs: ExprId,
-    ) -> ExprId {
+    pub fn mk_eq(&self, env: &mut KernelEnv<'_>, level: LevelId, ty: ExprId, lhs: ExprId, rhs: ExprId) -> ExprId {
         let eq_c = env.mk_const(self.eq, &[level]);
         env.mk_apps(eq_c, &[ty, lhs, rhs])
     }
 
     /// Construct `Eq.refl.{level} ty x`.
     #[inline]
-    pub fn mk_eq_refl(
-        &self,
-        env: &mut KernelEnv<'_>,
-        level: LevelId,
-        ty: ExprId,
-        x: ExprId,
-    ) -> ExprId {
+    pub fn mk_eq_refl(&self, env: &mut KernelEnv<'_>, level: LevelId, ty: ExprId, x: ExprId) -> ExprId {
         let refl_c = env.mk_const(self.eq_refl, &[level]);
         env.mk_apps(refl_c, &[ty, x])
     }
@@ -353,14 +340,7 @@ impl Prelude {
 
     /// Construct `f a b c` for a monomorphic constant `f`.
     #[inline]
-    pub fn mk_app3(
-        &self,
-        env: &mut KernelEnv<'_>,
-        f: NameId,
-        a: ExprId,
-        b: ExprId,
-        c: ExprId,
-    ) -> ExprId {
+    pub fn mk_app3(&self, env: &mut KernelEnv<'_>, f: NameId, a: ExprId, b: ExprId, c: ExprId) -> ExprId {
         let fc = env.mk_const(f, &[]);
         env.mk_apps(fc, &[a, b, c])
     }
@@ -374,12 +354,7 @@ impl Prelude {
 
     /// Construct `Outcome.Refines target source`.
     #[inline]
-    pub fn mk_outcome_refines(
-        &self,
-        env: &mut KernelEnv<'_>,
-        target: ExprId,
-        source: ExprId,
-    ) -> ExprId {
+    pub fn mk_outcome_refines(&self, env: &mut KernelEnv<'_>, target: ExprId, source: ExprId) -> ExprId {
         self.mk_app2(env, self.outcome_refines, target, source)
     }
 
@@ -480,24 +455,13 @@ pub(crate) fn pis(env: &mut KernelEnv<'_>, vars: &[Var], mut body: ExprId) -> Re
 }
 
 #[inline]
-fn arrow2(
-    env: &mut KernelEnv<'_>,
-    a: ExprId,
-    b: ExprId,
-    c: ExprId,
-) -> Result<ExprId, KernelError> {
+fn arrow2(env: &mut KernelEnv<'_>, a: ExprId, b: ExprId, c: ExprId) -> Result<ExprId, KernelError> {
     let bc = env.mk_arrow(b, c)?;
     env.mk_arrow(a, bc)
 }
 
 #[inline]
-fn arrow3(
-    env: &mut KernelEnv<'_>,
-    a: ExprId,
-    b: ExprId,
-    c: ExprId,
-    d: ExprId,
-) -> Result<ExprId, KernelError> {
+fn arrow3(env: &mut KernelEnv<'_>, a: ExprId, b: ExprId, c: ExprId, d: ExprId) -> Result<ExprId, KernelError> {
     let cd = env.mk_arrow(c, d)?;
     arrow2(env, a, b, cd)
 }
@@ -510,13 +474,7 @@ pub(crate) fn check_def<'a>(
     value: ExprId,
     is_theorem: bool,
 ) -> Result<(), KernelError> {
-    env.check_decl(Decl::Def {
-        name,
-        level_params,
-        ty,
-        value,
-        is_theorem,
-    })
+    env.check_decl(Decl::Def { name, level_params, ty, value, is_theorem })
 }
 
 // =================================================================================================
@@ -557,15 +515,7 @@ impl CoreLogic {
         env.mk_apps(refl_c, &[ty, x])
     }
 
-    fn symm_expr(
-        &self,
-        env: &mut KernelEnv<'_>,
-        lvl: LevelId,
-        ty: ExprId,
-        a: ExprId,
-        b: ExprId,
-        h: ExprId,
-    ) -> ExprId {
+    fn symm_expr(&self, env: &mut KernelEnv<'_>, lvl: LevelId, ty: ExprId, a: ExprId, b: ExprId, h: ExprId) -> ExprId {
         let c = env.mk_const(self.eq_symm, &[lvl]);
         env.mk_apps(c, &[ty, a, b, h])
     }
@@ -637,13 +587,7 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
     let prop_false = env.intern_name("False");
     let false_rec = env.intern_name("False.rec");
     let false_c = env.mk_const(prop_false, &[]);
-    env.check_decl(Decl::Inductive {
-        name: prop_false,
-        level_params: &[],
-        num_params: 0,
-        ty: prop,
-        ctors: &[],
-    })?;
+    env.check_decl(Decl::Inductive { name: prop_false, level_params: &[], num_params: 0, ty: prop, ctors: &[] })?;
     let false_rec_ty = {
         let m_ty = env.mk_arrow(false_c, sort_u)?;
         let m = fresh(env, m_ty);
@@ -896,13 +840,7 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
         let b = fresh(env, alpha.expr);
         pis(env, &[alpha, a, b], prop)?
     };
-    env.check_decl(Decl::Inductive {
-        name: eq,
-        level_params: &[u_name],
-        num_params: 2,
-        ty: eq_ty,
-        ctors: &[eq_refl],
-    })?;
+    env.check_decl(Decl::Inductive { name: eq, level_params: &[u_name], num_params: 2, ty: eq_ty, ctors: &[eq_refl] })?;
     let eq_u = env.mk_const(eq, &[u_lvl]);
     let eq_refl_ty = {
         let alpha = fresh(env, sort_u);
@@ -993,8 +931,7 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
         let hx = fresh(env, eq_bx);
         let eq_ax = env.mk_apps(eq_u, &[alpha.expr, a.expr, x.expr]);
         let motive = lams(env, &[x, hx], eq_ax)?;
-        let body =
-            env.mk_apps(eq_rec_0u, &[alpha.expr, b.expr, motive, hab.expr, c.expr, hbc.expr]);
+        let body = env.mk_apps(eq_rec_0u, &[alpha.expr, b.expr, motive, hab.expr, c.expr, hbc.expr]);
         let val = lams(env, &[alpha, a, b, c, hab, hbc], body)?;
         check_def(env, eq_trans, &[u_name], ty, val, true)?;
     }
@@ -1357,11 +1294,7 @@ struct NatDecls {
     thm_nat_blt_irrefl: NameId,
 }
 
-fn install_nat<'a>(
-    env: &mut KernelEnv<'a>,
-    logic: &CoreLogic,
-    bools: &BoolDecls,
-) -> Result<NatDecls, KernelError> {
+fn install_nat<'a>(env: &mut KernelEnv<'a>, logic: &CoreLogic, bools: &BoolDecls) -> Result<NatDecls, KernelError> {
     let u_name = env.intern_name("u");
     let u_lvl = env.mk_level_param(u_name);
     let zero_lvl = env.level_zero();
@@ -1758,8 +1691,7 @@ fn install_nat<'a>(
         let add_0_k = env.mk_apps(add_c, &[zero_c, k.expr]);
         let ih_ty = logic.eq_expr(env, one_lvl, nat_c, add_0_k, k.expr);
         let ih = fresh(env, ih_ty);
-        let step_body =
-            logic.congr_arg_expr(env, one_lvl, one_lvl, nat_c, nat_c, succ_c, add_0_k, k.expr, ih.expr);
+        let step_body = logic.congr_arg_expr(env, one_lvl, one_lvl, nat_c, nat_c, succ_c, add_0_k, k.expr, ih.expr);
         let step = lams(env, &[k, ih], step_body)?;
         let pf = env.mk_apps(nat_rec_0, &[motive, base, step]);
         check_def(env, thm_nat_zero_add, &[], ty, pf, true)?;
@@ -1786,8 +1718,7 @@ fn install_nat<'a>(
         let rhs_k = env.mk_app(succ_c, add_m_k);
         let ih_ty = logic.eq_expr(env, one_lvl, nat_c, lhs_k, rhs_k);
         let ih = fresh(env, ih_ty);
-        let step_body =
-            logic.congr_arg_expr(env, one_lvl, one_lvl, nat_c, nat_c, succ_c, lhs_k, rhs_k, ih.expr);
+        let step_body = logic.congr_arg_expr(env, one_lvl, one_lvl, nat_c, nat_c, succ_c, lhs_k, rhs_k, ih.expr);
         let step = lams(env, &[k, ih], step_body)?;
         let rec_app = env.mk_apps(nat_rec_0, &[motive, base, step]);
         let pf = lam(env, m, rec_app)?;
@@ -1850,8 +1781,7 @@ fn install_nat<'a>(
         let rhs_k = env.mk_apps(add_c, &[a.expr, bk]);
         let ih_ty = logic.eq_expr(env, one_lvl, nat_c, lhs_k, rhs_k);
         let ih = fresh(env, ih_ty);
-        let step_body =
-            logic.congr_arg_expr(env, one_lvl, one_lvl, nat_c, nat_c, succ_c, lhs_k, rhs_k, ih.expr);
+        let step_body = logic.congr_arg_expr(env, one_lvl, one_lvl, nat_c, nat_c, succ_c, lhs_k, rhs_k, ih.expr);
         let step = lams(env, &[k, ih], step_body)?;
         let rec_app = env.mk_apps(nat_rec_0, &[motive, base, step]);
         let pf = lams(env, &[a, b], rec_app)?;
@@ -1914,8 +1844,7 @@ fn install_nat<'a>(
         let rhs_k = env.mk_apps(sub_c, &[m.expr, k.expr]);
         let ih_ty = logic.eq_expr(env, one_lvl, nat_c, lhs_k, rhs_k);
         let ih = fresh(env, ih_ty);
-        let step_body =
-            logic.congr_arg_expr(env, one_lvl, one_lvl, nat_c, nat_c, pred_c, lhs_k, rhs_k, ih.expr);
+        let step_body = logic.congr_arg_expr(env, one_lvl, one_lvl, nat_c, nat_c, pred_c, lhs_k, rhs_k, ih.expr);
         let step = lams(env, &[k, ih], step_body)?;
         let rec_app = env.mk_apps(nat_rec_0, &[motive, base, step]);
         let pf = lam(env, m, rec_app)?;
@@ -2127,8 +2056,7 @@ fn prove_word_bit_self<'a>(
     let eq_cond = logic.eq_expr(env, ctx.one_lvl, ctx.word_c, cond_c, target_sn);
     let eq_motive = lams(env, &[c_var, hc_var], eq_cond)?;
     let minor = logic.refl_expr(env, ctx.one_lvl, ctx.word_c, target_sn);
-    let step_body =
-        env.mk_apps(ctx.eq_rec_01, &[ctx.bool_c, ctx.bt_c, eq_motive, minor, beq_sn, h_symm]);
+    let step_body = env.mk_apps(ctx.eq_rec_01, &[ctx.bool_c, ctx.bt_c, eq_motive, minor, beq_sn, h_symm]);
     let step = lams(env, &[n, ih], step_body)?;
 
     let pf = env.mk_apps(ctx.nat_rec_0, &[motive, base, step]);
@@ -2635,9 +2563,7 @@ fn install_word<'a>(
             let hf_ty = logic.eq_expr(env, one_lvl, bool_c, odd_k, bf_c);
             let hf = fresh(env, hf_ty);
             let p1 = env.mk_apps(eq_rec_01, &[bool_c, odd_k, m1, minor1, bf_c, hf.expr]);
-            let p2 = logic.congr_arg_expr(
-                env, one_lvl, one_lvl, word_c, word_c, word_not_c, not_sk, k.expr, p1,
-            );
+            let p2 = logic.congr_arg_expr(env, one_lvl, one_lvl, word_c, word_c, word_not_c, not_sk, k.expr, p1);
             let not_k = env.mk_app(word_not_c, k.expr);
             let c3 = fresh(env, bool_c);
             let hc3_ty = logic.eq_expr(env, one_lvl, bool_c, odd_k, c3.expr);
@@ -2657,9 +2583,7 @@ fn install_word<'a>(
             let ht_ty = logic.eq_expr(env, one_lvl, bool_c, odd_k, bt_c);
             let ht = fresh(env, ht_ty);
             let q1 = env.mk_apps(eq_rec_01, &[bool_c, odd_k, m1, minor1, bt_c, ht.expr]);
-            let q2 = logic.congr_arg_expr(
-                env, one_lvl, one_lvl, word_c, word_c, word_not_c, not_sk, ssk, q1,
-            );
+            let q2 = logic.congr_arg_expr(env, one_lvl, one_lvl, word_c, word_c, word_not_c, not_sk, ssk, q1);
             let not_ssk = env.mk_app(word_not_c, ssk);
             let c3 = fresh(env, bool_c);
             let hc3_ty = logic.eq_expr(env, one_lvl, bool_c, odd_k, c3.expr);
@@ -2726,9 +2650,8 @@ fn install_word<'a>(
         let not_k = env.mk_app(word_not_c, k.expr);
         let not_not_k = env.mk_app(word_not_c, not_k);
         let pf_not_k = env.mk_app(word_not_not_c, k.expr);
-        let step_body = logic.congr_arg_expr(
-            env, one_lvl, one_lvl, word_c, word_c, succ_c, not_not_k, k.expr, pf_not_k,
-        );
+        let step_body =
+            logic.congr_arg_expr(env, one_lvl, one_lvl, word_c, word_c, succ_c, not_not_k, k.expr, pf_not_k);
         let step = lams(env, &[k, ih], step_body)?;
         let pf = env.mk_apps(nat_rec_0, &[motive, base, step]);
         check_def(env, thm_word_neg_neg, &[], ty, pf, true)?;
@@ -2757,7 +2680,13 @@ fn install_word<'a>(
     }
 
     let (thm_word_eq_symm, thm_word_rem_zero_mul_div) = install_word_div_theorems(
-        env, logic, bools, nats, word_c, word0, [word_eq_c, word_mul_c, word_div_c, word_rem_c],
+        env,
+        logic,
+        bools,
+        nats,
+        word_c,
+        word0,
+        [word_eq_c, word_mul_c, word_div_c, word_rem_c],
     )?;
 
     Ok(WordDecls {
@@ -3002,11 +2931,7 @@ fn install_word_eq_symm<'a>(
 }
 
 /// 3. `Nat.zero_mul : ∀ n, Nat.mul 0 n = 0`
-fn install_nat_zero_mul<'a>(
-    env: &mut KernelEnv<'a>,
-    logic: &CoreLogic,
-    c: &WordDivCtx,
-) -> Result<ExprId, KernelError> {
+fn install_nat_zero_mul<'a>(env: &mut KernelEnv<'a>, logic: &CoreLogic, c: &WordDivCtx) -> Result<ExprId, KernelError> {
     let thm_nat_zero_mul = env.intern_name("Nat.zero_mul");
     let n = fresh(env, c.nat_c);
     let lhs = env.mk_apps(c.mul_c, &[c.zero_c, n.expr]);
@@ -3025,11 +2950,7 @@ fn install_nat_zero_mul<'a>(
 }
 
 /// 4. `Nat.succ_mul : ∀ m n, Nat.mul (Nat.succ m) n = Nat.add (Nat.mul m n) n`
-fn install_nat_succ_mul<'a>(
-    env: &mut KernelEnv<'a>,
-    logic: &CoreLogic,
-    c: &WordDivCtx,
-) -> Result<ExprId, KernelError> {
+fn install_nat_succ_mul<'a>(env: &mut KernelEnv<'a>, logic: &CoreLogic, c: &WordDivCtx) -> Result<ExprId, KernelError> {
     let thm_nat_succ_mul = env.intern_name("Nat.succ_mul");
     let m = fresh(env, c.nat_c);
     let n = fresh(env, c.nat_c);
@@ -3206,8 +3127,7 @@ fn install_nat_ble_add_of_ble_sub<'a>(
     let eq_m_body = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_xs_t, c.bt_c);
     let eq_m = lams(env, &[t_v, ht_v], eq_m_body)?;
     let pf_sub_ss = env.mk_apps(c.sub_ss_c, &[a_k.expr, b_k.expr]);
-    let h_sub_transported =
-        env.mk_apps(c.eq_rec_01, &[c.nat_c, sub_ss_lhs, eq_m, h_subs.expr, sub_ss_rhs, pf_sub_ss]);
+    let h_sub_transported = env.mk_apps(c.eq_rec_01, &[c.nat_c, sub_ss_lhs, eq_m, h_subs.expr, sub_ss_rhs, pf_sub_ss]);
     let step_a_body = env.mk_apps(ih_b.expr, &[a_k.expr, x_s.expr, h_bas.expr, h_sub_transported]);
     let step_a = lams(env, &[a_k, ih_a, x_s, h_bas, h_subs], step_a_body)?;
 
@@ -3244,8 +3164,8 @@ fn install_nat_div_fuel_mul_ble<'a>(
     let a0 = fresh(env, c.nat_c);
     let b0 = fresh(env, c.nat_c);
     let z0_body = mk_div_fuel_zero_case(
-        env, logic, c.one_lvl, c.nat_c, c.zero_c, c.bool_c, c.bt_c, c.mul_c, c.ble_c, zero_mul_c, c.eq_rec_01,
-        a0.expr, b0.expr,
+        env, logic, c.one_lvl, c.nat_c, c.zero_c, c.bool_c, c.bt_c, c.mul_c, c.ble_c, zero_mul_c, c.eq_rec_01, a0.expr,
+        b0.expr,
     )?;
     let base_f = lams(env, &[a0, b0], z0_body)?;
 
@@ -3737,10 +3657,7 @@ fn mk_singleton_trans_case<'a>(
 
     let a_arg = fresh(env, ctx.outcome_c);
     let b_arg = fresh(env, ctx.outcome_c);
-    let rec_app = env.mk_apps(
-        ctx.o_rec_0,
-        &[motive_b, b_ok, b_trap, b_ub, b_div, b_arg.expr, a_arg.expr],
-    );
+    let rec_app = env.mk_apps(ctx.o_rec_0, &[motive_b, b_ok, b_trap, b_ub, b_div, b_arg.expr, a_arg.expr]);
     lams(env, &[a_arg, b_arg], rec_app)
 }
 
@@ -3881,21 +3798,15 @@ fn install_outcome<'a>(
         let t_val = fresh(env, word_c);
         let eq_t_s = logic.eq_expr(env, one_lvl, word_c, t_val.expr, s_val.expr);
         let ok_t_case = lam(env, t_val, eq_t_s)?;
-        let src_ok_body =
-            env.mk_apps(o_rec_1, &[const_prop_m, ok_t_case, false_c, false_c, false_c, target.expr]);
+        let src_ok_body = env.mk_apps(o_rec_1, &[const_prop_m, ok_t_case, false_c, false_c, false_c, target.expr]);
         let when_src_ok = lam(env, s_val, src_ok_body)?;
 
         let dummy_w = fresh(env, word_c);
         let const_false_w = lam(env, dummy_w, false_c)?;
-        let when_src_trap =
-            env.mk_apps(o_rec_1, &[const_prop_m, const_false_w, true_c, false_c, false_c, target.expr]);
-        let when_src_div =
-            env.mk_apps(o_rec_1, &[const_prop_m, const_false_w, false_c, false_c, true_c, target.expr]);
+        let when_src_trap = env.mk_apps(o_rec_1, &[const_prop_m, const_false_w, true_c, false_c, false_c, target.expr]);
+        let when_src_div = env.mk_apps(o_rec_1, &[const_prop_m, const_false_w, false_c, false_c, true_c, target.expr]);
 
-        let body = env.mk_apps(
-            o_rec_1,
-            &[const_prop_m, when_src_ok, when_src_trap, true_c, when_src_div, source.expr],
-        );
+        let body = env.mk_apps(o_rec_1, &[const_prop_m, when_src_ok, when_src_trap, true_c, when_src_div, source.expr]);
         let val = lams(env, &[target, source], body)?;
         check_def(env, outcome_refines, &[], ty, val, false)?;
     }
@@ -3928,18 +3839,8 @@ fn install_outcome<'a>(
     // Outcome.refines_trans : ∀ (a b c : Outcome), Refines a b → Refines b c → Refines a c
     let refines_trans = env.intern_name("Outcome.refines_trans");
     {
-        let ctx = OutcomeTransCtx {
-            outcome_c,
-            word_c,
-            ok_c,
-            trap_c,
-            ub_c,
-            div_c,
-            refines_c,
-            o_rec_0,
-            false_c,
-            false_rec_0,
-        };
+        let ctx =
+            OutcomeTransCtx { outcome_c, word_c, ok_c, trap_c, ub_c, div_c, refines_c, o_rec_0, false_c, false_rec_0 };
 
         let a = fresh(env, outcome_c);
         let b = fresh(env, outcome_c);
@@ -4123,10 +4024,7 @@ struct ListMachineDecls {
     machine_invariant_all_runs: NameId,
 }
 
-fn install_list_and_machine<'a>(
-    env: &mut KernelEnv<'a>,
-    logic: &CoreLogic,
-) -> Result<ListMachineDecls, KernelError> {
+fn install_list_and_machine<'a>(env: &mut KernelEnv<'a>, logic: &CoreLogic) -> Result<ListMachineDecls, KernelError> {
     let u_name = env.intern_name("u");
     let v_name = env.intern_name("v");
     let u_lvl = env.mk_level_param(u_name);
@@ -4362,17 +4260,12 @@ fn install_list_and_machine<'a>(
         };
         let h_impl = fresh(env, h_impl_ty);
 
-        let all_s0_evs =
-            env.mk_apps(all_allowed_c, &[s_ty.expr, e_ty.expr, allows.expr, step.expr, s0.expr, evs.expr]);
+        let all_s0_evs = env.mk_apps(all_allowed_c, &[s_ty.expr, e_ty.expr, allows.expr, step.expr, s0.expr, evs.expr]);
         let h_all = fresh(env, all_s0_evs);
         let run_s0_evs = env.mk_apps(machine_run_c, &[s_ty.expr, e_ty.expr, step.expr, s0.expr, evs.expr]);
         let goal = env.mk_app(inv_prop.expr, run_s0_evs);
 
-        let ty = pis(
-            env,
-            &[s_ty, e_ty, wf, allows, step, inv_prop, s0, evs, h_init, h_pres, h_impl, h_all],
-            goal,
-        )?;
+        let ty = pis(env, &[s_ty, e_ty, wf, allows, step, inv_prop, s0, evs, h_init, h_pres, h_impl, h_all], goal)?;
 
         // Induction on `evs` with generalized state `s : S`:
         //   motive xs := ∀ (s : S), wf s → AllAllowed S E allows step s xs → wf (run S E step s xs)
@@ -4380,8 +4273,7 @@ fn install_list_and_machine<'a>(
         let s_m = fresh(env, s_ty.expr);
         let wf_sm = env.mk_app(wf.expr, s_m.expr);
         let hwf_m = fresh(env, wf_sm);
-        let hall_m_ty =
-            env.mk_apps(all_allowed_c, &[s_ty.expr, e_ty.expr, allows.expr, step.expr, s_m.expr, xs.expr]);
+        let hall_m_ty = env.mk_apps(all_allowed_c, &[s_ty.expr, e_ty.expr, allows.expr, step.expr, s_m.expr, xs.expr]);
         let hall_m = fresh(env, hall_m_ty);
         let run_m = env.mk_apps(machine_run_c, &[s_ty.expr, e_ty.expr, step.expr, s_m.expr, xs.expr]);
         let wf_run_m = env.mk_app(wf.expr, run_m);
@@ -4394,8 +4286,7 @@ fn install_list_and_machine<'a>(
             let wf_s = env.mk_app(wf.expr, s.expr);
             let h_wf = fresh(env, wf_s);
             let nil_e = env.mk_app(nil_0, e_ty.expr);
-            let h_a_ty =
-                env.mk_apps(all_allowed_c, &[s_ty.expr, e_ty.expr, allows.expr, step.expr, s.expr, nil_e]);
+            let h_a_ty = env.mk_apps(all_allowed_c, &[s_ty.expr, e_ty.expr, allows.expr, step.expr, s.expr, nil_e]);
             let h_a = fresh(env, h_a_ty);
             lams(env, &[s, h_wf, h_a], h_wf.expr)?
         };
@@ -4407,13 +4298,10 @@ fn install_list_and_machine<'a>(
             let s_ih = fresh(env, s_ty.expr);
             let wf_s_ih = env.mk_app(wf.expr, s_ih.expr);
             let hwf_ih = fresh(env, wf_s_ih);
-            let hall_ih_ty = env.mk_apps(
-                all_allowed_c,
-                &[s_ty.expr, e_ty.expr, allows.expr, step.expr, s_ih.expr, rest.expr],
-            );
+            let hall_ih_ty =
+                env.mk_apps(all_allowed_c, &[s_ty.expr, e_ty.expr, allows.expr, step.expr, s_ih.expr, rest.expr]);
             let hall_ih = fresh(env, hall_ih_ty);
-            let run_ih =
-                env.mk_apps(machine_run_c, &[s_ty.expr, e_ty.expr, step.expr, s_ih.expr, rest.expr]);
+            let run_ih = env.mk_apps(machine_run_c, &[s_ty.expr, e_ty.expr, step.expr, s_ih.expr, rest.expr]);
             let wf_run_ih = env.mk_app(wf.expr, run_ih);
             let ih_ty = pis(env, &[s_ih, hwf_ih, hall_ih], wf_run_ih)?;
             let ih = fresh(env, ih_ty);
@@ -4422,17 +4310,12 @@ fn install_list_and_machine<'a>(
             let wf_s = env.mk_app(wf.expr, s.expr);
             let h_wf = fresh(env, wf_s);
             let cons_e_rest = env.mk_apps(cons_0, &[e_ty.expr, e.expr, rest.expr]);
-            let h_a_ty = env.mk_apps(
-                all_allowed_c,
-                &[s_ty.expr, e_ty.expr, allows.expr, step.expr, s.expr, cons_e_rest],
-            );
+            let h_a_ty =
+                env.mk_apps(all_allowed_c, &[s_ty.expr, e_ty.expr, allows.expr, step.expr, s.expr, cons_e_rest]);
             let h_a = fresh(env, h_a_ty);
             let p_allow = env.mk_apps(allows.expr, &[s.expr, e.expr]);
             let s_next = env.mk_apps(step.expr, &[s.expr, e.expr]);
-            let p_rest = env.mk_apps(
-                all_allowed_c,
-                &[s_ty.expr, e_ty.expr, allows.expr, step.expr, s_next, rest.expr],
-            );
+            let p_rest = env.mk_apps(all_allowed_c, &[s_ty.expr, e_ty.expr, allows.expr, step.expr, s_next, rest.expr]);
             let h_allow = env.mk_apps(and_left_c, &[p_allow, p_rest, h_a.expr]);
             let h_rest = env.mk_apps(and_right_c, &[p_allow, p_rest, h_a.expr]);
             let h_wf_next = env.mk_apps(h_pres.expr, &[s.expr, e.expr, h_wf.expr, h_allow]);
@@ -4445,11 +4328,7 @@ fn install_list_and_machine<'a>(
             &[e_ty.expr, motive, nil_case, cons_case, evs.expr, s0.expr, h_init.expr, h_all.expr],
         );
         let body = env.mk_apps(h_impl.expr, &[run_s0_evs, h_wf_end]);
-        let pf = lams(
-            env,
-            &[s_ty, e_ty, wf, allows, step, inv_prop, s0, evs, h_init, h_pres, h_impl, h_all],
-            body,
-        )?;
+        let pf = lams(env, &[s_ty, e_ty, wf, allows, step, inv_prop, s0, evs, h_init, h_pres, h_impl, h_all], body)?;
         check_def(env, machine_invariant_all_runs, &[], ty, pf, true)?;
     }
 
@@ -4478,14 +4357,8 @@ mod tests {
 
         // Every single theorem in `Prelude` MUST verify with ZERO axioms (`&[]`).
         for thm in prelude.all_theorems() {
-            let report = env
-                .verify_theorem(thm, &[])
-                .expect("every prelude theorem must verify with zero axioms");
-            assert!(
-                report.used_axioms.is_empty(),
-                "theorem {} unexpectedly used axioms",
-                env.name_str(thm),
-            );
+            let report = env.verify_theorem(thm, &[]).expect("every prelude theorem must verify with zero axioms");
+            assert!(report.used_axioms.is_empty(), "theorem {} unexpectedly used axioms", env.name_str(thm),);
         }
 
         // Spot-check concrete reductions of Word arithmetic, bitwise ops, comparisons, and Outcome.
@@ -4549,15 +4422,12 @@ mod tests {
         assert_eq!(exported.as_str(), exported_again.as_str());
 
         let mut fresh = KernelEnv::new_in(alloc());
-        fresh
-            .load_export(exported.as_str())
-            .expect("fresh KernelEnv must accept exported prelude");
+        fresh.load_export(exported.as_str()).expect("fresh KernelEnv must accept exported prelude");
 
         for thm in prelude.all_theorems() {
             let name = env.name_str(thm);
-            let fresh_id = fresh
-                .lookup_name(name)
-                .unwrap_or_else(|| panic!("missing theorem {name} after load_export"));
+            let fresh_id =
+                fresh.lookup_name(name).unwrap_or_else(|| panic!("missing theorem {name} after load_export"));
             let report = fresh
                 .verify_theorem(fresh_id, &[])
                 .unwrap_or_else(|e| panic!("re-verification of {name} failed: {e:?}"));
@@ -4568,13 +4438,9 @@ mod tests {
         // `Machine.invariant_all_runs` and `Word.not_not`.
         for target in [prelude.machine_invariant_all_runs, prelude.thm_word_not_not] {
             let target_name = env.name_str(target);
-            let cert = env
-                .export_theorem_cert(target)
-                .expect("export_theorem_cert must succeed");
+            let cert = env.export_theorem_cert(target).expect("export_theorem_cert must succeed");
             let mut cert_env = KernelEnv::new_in(alloc());
-            cert_env
-                .load_export(cert.as_str())
-                .expect("fresh KernelEnv must accept theorem cert");
+            cert_env.load_export(cert.as_str()).expect("fresh KernelEnv must accept theorem cert");
             let fresh_id = cert_env.lookup_name(target_name).expect("theorem name present");
             let report = cert_env
                 .verify_theorem(fresh_id, &DEFAULT_ALLOWED_AXIOMS)

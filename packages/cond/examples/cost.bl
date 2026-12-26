@@ -19,22 +19,22 @@
 use blaze_int::Int as _;
 use core::{hint::black_box, time::Duration};
 
+use blaze_args::Args;
+use blaze_clock::{Clock, Instant};
 use blaze_cond::{
     Atom, Bdd, Cond, Limits, Space, SpaceBuilder, Var, VarKey,
     cfg::{self, Expr, Op},
     isop::Cover,
     portable::{export, import},
 };
-use blaze_own::cap::{CompactString, CompactVec};
-use blaze_own::{Alloc, Arena, DropWith, LinearGuard};
-use blaze_args::Args;
-use blaze_clock::{Clock, Instant};
-use blaze_runtime::cx::Cx;
 use blaze_entry::entry::Error;
 use blaze_file_system::{Dir, ReadOnly};
-use blaze_runtime::mem::Mem;
 use blaze_output::out::Out;
+use blaze_own::cap::{CompactString, CompactVec};
+use blaze_own::{Alloc, Arena, DropWith, LinearGuard};
 use blaze_path::Path;
+use blaze_runtime::cx::Cx;
+use blaze_runtime::mem::Mem;
 
 /// The most one measurement's arena hands out: two diagrams of up to 2^23 nodes, their unique
 /// tables and caches, and the blocks their growth left behind.
@@ -42,7 +42,18 @@ const ARENA_BYTES: usize = 1 << 30;
 
 /// A target and its atoms: (name, `unix`/`windows`/"", family, os, arch, pointer width, env,
 /// vendor, 64-bit atomics, panic).
-type Row = (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str, bool, &'static str);
+type Row = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    bool,
+    &'static str,
+);
 
 const TARGETS: &[Row] = &[
     ("x86_64-unknown-linux-gnu", "unix", "unix", "linux", "x86_64", "64", "gnu", "unknown", true, "unwind"),
@@ -61,24 +72,12 @@ const TARGETS: &[Row] = &[
 ];
 
 const TARGET_ATOMS: &[&str] = &[
-    "unix",
-    "windows",
-    "target_family",
-    "target_os",
-    "target_arch",
-    "target_pointer_width",
-    "target_env",
-    "target_vendor",
-    "target_endian",
-    "target_has_atomic",
-    "panic",
-    "target_feature",
-    "target_abi",
+    "unix", "windows", "target_family", "target_os", "target_arch", "target_pointer_width", "target_env",
+    "target_vendor", "target_endian", "target_has_atomic", "panic", "target_feature", "target_abi",
 ];
 
 fn guarded<'a, T: DropWith<Alloc<'a>>>(#[blaze::consumes] value: T) -> LinearGuard<T, impl FnOnce(T)>
-using alloc: Alloc<'a>
-{
+using alloc: Alloc<'a> {
     LinearGuard::new(value, move |v: T| v.drop_with(alloc))
 }
 
@@ -197,8 +196,7 @@ fn measure(cx: &Cx, out: &Out, clock: &Clock, src: &Dir<ReadOnly>, path: &str, m
 }
 
 fn measure_in(cx: &Cx, out: &Out, clock: &Clock, path: &str, text: &str, arena: Arena<'_>) -> Result<(), Error>
-using alloc: Alloc<'_>
-{
+using alloc: Alloc<'_> {
     let short = path.rsplit("/src/").nth(1).map_or(path, |p| p.rsplit('/').next().unwrap_or(p));
     let mut exprs = guarded(CompactVec::<Expr<'_, '_>>::new());
     let mut preds = guarded(CompactVec::<(&str, bool)>::new());
@@ -407,9 +405,7 @@ fn random(cx: &Cx, out: &Out, clock: &Clock, mem: &Mem) -> Result<(), Error> {
     with alloc = arena.alloc() { random_in(cx, out, clock, arena) }
 }
 
-fn random_in(cx: &Cx, out: &Out, clock: &Clock, arena: Arena<'_>) -> Result<(), Error>
-using alloc: Alloc<'_>
-{
+fn random_in(cx: &Cx, out: &Out, clock: &Clock, arena: Arena<'_>) -> Result<(), Error> using alloc: Alloc<'_> {
     const VARS: u16 = 32;
     let mut bdd = Bdd::new_in(arena, usize::from(VARS), Limits { nodes: 1 << 23, cache_bits: 18 })?;
     let mut rng = Rng(0x5eed);

@@ -13,10 +13,10 @@
 //! Each fixture's answers are all `yes`; the counters are bounded so a change that brings the
 //! cost back fails here with the counters in its message.
 
-use blaze_own::Int as _;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use blaze_own::Int as _;
 
 use blaze_own::Alloc;
 
@@ -82,15 +82,28 @@ impl Shy<'_> {
 }
 
 impl crate::facts::Facts for Shy<'_> {
-    fn trait_def(&self, seal: crate::facts::Seal, t: crate::term::Def) -> crate::facts::Fetch<crate::facts::TraitDef<'_>> {
+    fn trait_def(
+        &self,
+        seal: crate::facts::Seal,
+        t: crate::term::Def,
+    ) -> crate::facts::Fetch<crate::facts::TraitDef<'_>> {
         self.gate(crate::facts::Question::TraitDef(t))?;
         self.world.trait_def(seal, t)
     }
-    fn impls(&self, seal: crate::facts::Seal, t: crate::term::Def, shape: crate::term::Shape) -> crate::facts::Fetch<crate::facts::ImplSet<'_>> {
+    fn impls(
+        &self,
+        seal: crate::facts::Seal,
+        t: crate::term::Def,
+        shape: crate::term::Shape,
+    ) -> crate::facts::Fetch<crate::facts::ImplSet<'_>> {
         self.gate(crate::facts::Question::Impls(t, shape))?;
         self.world.impls(seal, t, shape)
     }
-    fn impl_header(&self, seal: crate::facts::Seal, i: crate::term::Def) -> crate::facts::Fetch<crate::facts::ImplHeader<'_>> {
+    fn impl_header(
+        &self,
+        seal: crate::facts::Seal,
+        i: crate::term::Def,
+    ) -> crate::facts::Fetch<crate::facts::ImplHeader<'_>> {
         self.gate(crate::facts::Question::ImplHeader(i))?;
         self.world.impl_header(seal, i)
     }
@@ -106,7 +119,11 @@ impl crate::facts::Facts for Shy<'_> {
         self.gate(crate::facts::Question::Assoc(d))?;
         self.world.assoc(seal, d)
     }
-    fn opaque(&self, seal: crate::facts::Seal, d: crate::term::Def) -> crate::facts::Fetch<crate::facts::OpaqueDef<'_>> {
+    fn opaque(
+        &self,
+        seal: crate::facts::Seal,
+        d: crate::term::Def,
+    ) -> crate::facts::Fetch<crate::facts::OpaqueDef<'_>> {
         // One fact, two kinds of question (`Question::OpaqueHidden`): either fill gives it.
         self.gate(crate::facts::Question::Opaque(d)).or_else(|_| self.gate(crate::facts::Question::OpaqueHidden(d)))?;
         self.world.opaque(seal, d)
@@ -120,10 +137,20 @@ impl crate::facts::Facts for Shy<'_> {
         self.world.is_local(seal, d)
     }
     /// Its question names the caller's terms, not the arguments: answered at once.
-    fn const_holds(&self, seal: crate::facts::Seal, cond: crate::term::Def, args: &[crate::term::Ty]) -> crate::facts::Fetch<crate::facts::ConstHolds> {
+    fn const_holds(
+        &self,
+        seal: crate::facts::Seal,
+        cond: crate::term::Def,
+        args: &[crate::term::Ty],
+    ) -> crate::facts::Fetch<crate::facts::ConstHolds> {
         self.world.const_holds(seal, cond, args)
     }
-    fn specializes(&self, seal: crate::facts::Seal, a: crate::term::Def, b: crate::term::Def) -> crate::facts::Fetch<bool> {
+    fn specializes(
+        &self,
+        seal: crate::facts::Seal,
+        a: crate::term::Def,
+        b: crate::term::Def,
+    ) -> crate::facts::Fetch<bool> {
         self.gate(crate::facts::Question::Specializes(a, b))?;
         self.world.specializes(seal, a, b)
     }
@@ -225,7 +252,9 @@ fn run_with(text: &str, fresh: bool, off: Off, feed: Feed) -> Result<Run, String
     let sc = Scope { params: &case.params, bound: &[] };
     // The case's `env` clauses and its parameters' implicit `Sized`, as run.rs builds them
     // (no `?Sized` here).
-    let clauses = |tys: &mut TestTys, vars: &mut std::collections::HashMap<String, crate::term::Ty>| -> Result<Vec<Clause>, String> {
+    let clauses = |tys: &mut TestTys,
+                   vars: &mut std::collections::HashMap<String, crate::term::Ty>|
+     -> Result<Vec<Clause>, String> {
         let mut out: Vec<Clause> = Vec::new();
         let mut a = Arena { tys, vars };
         for p in &case.env {
@@ -236,7 +265,8 @@ fn run_with(text: &str, fresh: bool, off: Off, feed: Feed) -> Result<Run, String
         Ok(out)
     };
     let cl0 = clauses(&mut tys, &mut vars)?;
-    let mut env = env_fed(feed, &mut solver, &mut tys, &mut shy, &cl0, &mut reads).map_err(|s| format!("the env: {s:?}"))?;
+    let mut env =
+        env_fed(feed, &mut solver, &mut tys, &mut shy, &cl0, &mut reads).map_err(|s| format!("the env: {s:?}"))?;
     reads.clear();
     let mut answers = Vec::new();
     let mut starts = Vec::new();
@@ -249,7 +279,8 @@ fn run_with(text: &str, fresh: bool, off: Off, feed: Feed) -> Result<Run, String
             solver.turn_off(off);
             let mut scratch: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
             let cl = clauses(&mut tys, &mut vars)?;
-            env = env_fed(feed, &mut solver, &mut tys, &mut shy, &cl, &mut scratch).map_err(|s| format!("the env: {s:?}"))?;
+            env = env_fed(feed, &mut solver, &mut tys, &mut shy, &cl, &mut scratch)
+                .map_err(|s| format!("the env: {s:?}"))?;
         }
         starts.push(reads.len());
         let mut cl: Vec<Clause> = Vec::new();
@@ -290,10 +321,19 @@ fn same_reads(name: &str, text: &str) {
         let (a, b, c) = (shared.set(i), fresh.set(i), plain.set(i));
         assert!(a == b, "{name}: goal {i} reads {} with the cache and {} without: {a:?} vs {b:?}", a.len(), b.len());
         if fresh.answers[i] == Answer::Yes {
-            assert!(b == c, "{name}: goal {i} reads {} with the summaries and {} without: {b:?} vs {c:?}", b.len(), c.len());
+            assert!(
+                b == c,
+                "{name}: goal {i} reads {} with the summaries and {} without: {b:?} vs {c:?}",
+                b.len(),
+                c.len()
+            );
         } else {
             let missing: Vec<&Read> = c.iter().filter(|r| b.binary_search(r).is_err()).collect();
-            assert!(missing.is_empty(), "{name}: goal {i} ({:?}) misses reads with the summaries: {missing:?}", fresh.answers[i]);
+            assert!(
+                missing.is_empty(),
+                "{name}: goal {i} ({:?}) misses reads with the summaries: {missing:?}",
+                fresh.answers[i]
+            );
         }
     }
 }
@@ -319,26 +359,14 @@ fn controls_text() -> String {
     s.push_str("struct W2<T>(W1<T>, Box<W1<T>>, &'static W1<T>)\n");
     s.push_str("struct C1<T>(Cell<T>, u8)\nstruct C2<T>(Option<C1<T>>)\n");
     s.push_str("struct P1<T>(*const T)\nstruct Ph<T>(PhantomData<T>, u8)\n");
-    s.push_str("auto trait Mark\nstruct In(u8)\nimpl !Mark for In\nstruct O1<T>(T, In)\nstruct O2<T>(Option<O1<T>>, T)\n");
+    s.push_str(
+        "auto trait Mark\nstruct In(u8)\nimpl !Mark for In\nstruct O1<T>(T, In)\nstruct O2<T>(Option<O1<T>>, T)\n",
+    );
     s.push_str("case controls = fixture (cost.rs)\nparams T\nenv T: Send\n");
     for g in [
-        "W2<u8>: Send",
-        "W2<Rc<u8>>: Send",
-        "W2<Rc<u8>>: Sync",
-        "W2<String>: Sync",
-        "W2<L<u8>>: Send",
-        "W2<L<Rc<u8>>>: Send",
-        "C2<u8>: Send",
-        "C2<u8>: Sync",
-        "C2<Rc<u8>>: Send",
-        "P1<u8>: Send",
-        "P1<Rc<u8>>: Send",
-        "Ph<Rc<u8>>: Send",
-        "Ph<u8>: Sync",
-        "O2<u8>: Mark",
-        "O2<u16>: Send",
-        "W2<T>: Send",
-        "W2<T>: Sync",
+        "W2<u8>: Send", "W2<Rc<u8>>: Send", "W2<Rc<u8>>: Sync", "W2<String>: Sync", "W2<L<u8>>: Send",
+        "W2<L<Rc<u8>>>: Send", "C2<u8>: Send", "C2<u8>: Sync", "C2<Rc<u8>>: Send", "P1<u8>: Send", "P1<Rc<u8>>: Send",
+        "Ph<Rc<u8>>: Send", "Ph<u8>: Sync", "O2<u8>: Mark", "O2<u16>: Send", "W2<T>: Send", "W2<T>: Sync",
     ] {
         s.push_str(&format!("goal {g} => yes\n"));
     }
@@ -547,10 +575,11 @@ fn cost_fixture_counters() {
         Ok(r) => r,
         Err(e) => panic!("deep: {e}"),
     };
-    let d0 = match run_with(&deep_text(false), false, Off { summaries: false, prematch: true, memo: false }, Feed::Whole) {
-        Ok(r) => r,
-        Err(e) => panic!("deep without the pre-match: {e}"),
-    };
+    let d0 =
+        match run_with(&deep_text(false), false, Off { summaries: false, prematch: true, memo: false }, Feed::Whole) {
+            Ok(r) => r,
+            Err(e) => panic!("deep without the pre-match: {e}"),
+        };
     all_yes("nested", &n);
     all_yes("chain", &c);
     all_yes("deep", &d);
@@ -587,7 +616,10 @@ fn cost_fixture_counters() {
     ceil("deep (no pre-match) impl_header_mismatch", d0.stats.impl_header_mismatch, 1560);
     ceil("deep terms_imported", d.stats.terms_imported, 160);
     ceil("deep impl_header_mismatch", d.stats.impl_header_mismatch, 0);
-    assert_eq!(d.stats.impl_prematch_rejected, 1560, "deep: the pre-match refused other than the 1560 failing headers\n{line}");
+    assert_eq!(
+        d.stats.impl_prematch_rejected, 1560,
+        "deep: the pre-match refused other than the 1560 failing headers\n{line}"
+    );
 }
 
 /// The pull against the stop (rule 78), over the world that lacks every fact at its first ask
@@ -648,7 +680,11 @@ fn memo_equals_walk(name: &str, text: &str) {
             assert!(a == b, "{line}: goal {i} reads {a:?} with the memo and {b:?} without");
         }
         assert_eq!(walk.stats.canon_skipped, 0, "{line}: the memo ran while off");
-        assert_eq!(memo.stats.canonicalized + memo.stats.canon_skipped, walk.stats.canonicalized, "{line}: goals asked differ");
+        assert_eq!(
+            memo.stats.canonicalized + memo.stats.canon_skipped,
+            walk.stats.canonicalized,
+            "{line}: goals asked differ"
+        );
         assert!(memo.stats.canon_skipped > 0, "{line}: no goal was found by its plain key");
         assert_eq!(memo.stats.frames, walk.stats.frames, "{line}: frames differ with the memo");
     }
@@ -744,7 +780,11 @@ fn cost_shared_wide_subtree_is_solved_once() {
     };
     let line = show("wide", &r);
     std::println!("WIDE {line}");
-    assert_eq!(r.answers, [Answer::Yes, Answer::Yes, Answer::No], "wide: `A0` and `R` are Send, `Rn` (an `Rc<u8>` field) is not\n{line}");
+    assert_eq!(
+        r.answers,
+        [Answer::Yes, Answer::Yes, Answer::No],
+        "wide: `A0` and `R` are Send, `Rn` (an `Rc<u8>` field) is not\n{line}"
+    );
     // Each distinct goal is solved once, but `Rn`'s cycle reruns once (its first answer `no`
     // differs from the coinductive start `yes`): its members are solved again, a handful.
     assert!(r.stats.frames <= r.stats.distinct_goals + 8, "wide: a goal was solved more than once\n{line}");
@@ -974,7 +1014,9 @@ fn cost_bevy_query_data_clique_scaling() {
             // Put alias clauses BEFORE direct `P{i}: QueryData` to verify 3-tier ordering is
             // independent of `ParamEnv` clause order.
             s.push_str(&format!("env <P{i} as QueryData>::ReadOnly: ReadOnlyQueryData\n"));
-            s.push_str(&format!("env <<P{i} as QueryData>::ReadOnly as WorldQuery>::State == <P{i} as WorldQuery>::State\n"));
+            s.push_str(&format!(
+                "env <<P{i} as QueryData>::ReadOnly as WorldQuery>::State == <P{i} as WorldQuery>::State\n"
+            ));
             s.push_str(&format!("env P{i}: QueryData\n"));
         }
         s.push_str(&format!("goal P{}: QueryData => yes\n", k - 1));
@@ -1036,8 +1078,18 @@ fn cost_bevy_query_data_stress_env_and_auto_traits() {
         let states: Vec<String> = (0..arity).map(|i| format!("<F{i} as WorldQuery>::State")).collect();
         let ros: Vec<String> = (0..arity).map(|i| format!("<F{i} as QueryData>::ReadOnly")).collect();
         let items: Vec<String> = (0..arity).map(|i| format!("<F{i} as QueryData>::Item")).collect();
-        s.push_str(&format!("impl<{}> WorldQuery for {tup} {{ type Fetch = ({}); type State = ({}); }}\n", wq_params.join(", "), fetches.join(", "), states.join(", ")));
-        s.push_str(&format!("impl<{}> QueryData for {tup} {{ type ReadOnly = ({}); type Item = ({}); }}\n", qd_params.join(", "), ros.join(", "), items.join(", ")));
+        s.push_str(&format!(
+            "impl<{}> WorldQuery for {tup} {{ type Fetch = ({}); type State = ({}); }}\n",
+            wq_params.join(", "),
+            fetches.join(", "),
+            states.join(", ")
+        ));
+        s.push_str(&format!(
+            "impl<{}> QueryData for {tup} {{ type ReadOnly = ({}); type Item = ({}); }}\n",
+            qd_params.join(", "),
+            ros.join(", "),
+            items.join(", ")
+        ));
         s.push_str(&format!("impl<{}> ReadOnlyQueryData for {tup}\n", ro_params.join(", ")));
     }
 
@@ -1052,7 +1104,8 @@ fn cost_bevy_query_data_stress_env_and_auto_traits() {
         }
     };
     let state_fields: Vec<String> = (1..=29).map(|i| format!("<{} as WorldQuery>::State", field_ty(i))).collect();
-    let ro_state_fields: Vec<String> = (1..=29).map(|i| format!("<<{} as QueryData>::ReadOnly as WorldQuery>::State", field_ty(i))).collect();
+    let ro_state_fields: Vec<String> =
+        (1..=29).map(|i| format!("<<{} as QueryData>::ReadOnly as WorldQuery>::State", field_ty(i))).collect();
     let fetch_fields: Vec<String> = (1..=29).map(|i| format!("<{} as WorldQuery>::Fetch", field_ty(i))).collect();
     s.push_str("struct Missing(u32)\n");
     s.push_str(&format!("struct BigState({})\n", state_fields.join(", ")));
@@ -1068,7 +1121,9 @@ fn cost_bevy_query_data_stress_env_and_auto_traits() {
         s.push_str(&format!("env <P{i} as QueryData>::ReadOnly: ReadOnlyQueryData\n"));
         s.push_str(&format!("env <P{i} as QueryData>::ReadOnly: QueryData\n"));
         s.push_str(&format!("env <P{i} as QueryData>::ReadOnly: WorldQuery\n"));
-        s.push_str(&format!("env <<P{i} as QueryData>::ReadOnly as WorldQuery>::State == <P{i} as WorldQuery>::State\n"));
+        s.push_str(&format!(
+            "env <<P{i} as QueryData>::ReadOnly as WorldQuery>::State == <P{i} as WorldQuery>::State\n"
+        ));
         s.push_str(&format!("env <P{i} as WorldQuery>::State: Send\n"));
         s.push_str(&format!("env <P{i} as WorldQuery>::State: Sync\n"));
         s.push_str(&format!("env <P{i} as WorldQuery>::Fetch: Clone\n"));
@@ -1083,7 +1138,13 @@ fn cost_bevy_query_data_stress_env_and_auto_traits() {
         (format!("goal <{ptup} as WorldQuery>::State: Send => yes\n"), Answer::Yes, 500),
         (format!("goal <{ptup} as WorldQuery>::State: Sync => yes\n"), Answer::Yes, 500),
         (format!("goal <{ptup} as QueryData>::ReadOnly: ReadOnlyQueryData => yes\n"), Answer::Yes, 250),
-        (format!("goal <<{ptup} as QueryData>::ReadOnly as WorldQuery>::State == <{ptup} as WorldQuery>::State => yes\n"), Answer::Yes, 900),
+        (
+            format!(
+                "goal <<{ptup} as QueryData>::ReadOnly as WorldQuery>::State == <{ptup} as WorldQuery>::State => yes\n"
+            ),
+            Answer::Yes,
+            900,
+        ),
         ("goal Missing: QueryData => no\n".into(), Answer::No, 100),
         ("goal P0: Clone => no\n".into(), Answer::No, 100),
     ];
@@ -1188,7 +1249,9 @@ fn hmac_sha2_text(goal_line: &str) -> String {
     let ct_where = format!(
         "T: VariableOutputCore; OutSize: IsLessOrEqual<<T as OutputSizeUser>::OutputSize>; <OutSize as IsLessOrEqual<<T as OutputSizeUser>::OutputSize>>::Output: NonZero; <T as BlockSizeUser>::BlockSize: IsLess<{u256_ty}>; <<T as BlockSizeUser>::BlockSize as IsLess<{u256_ty}>>::Output: NonZero"
     );
-    s.push_str(&format!("impl<T, OutSize> HashMarker for CtVariableCoreWrapper<T, OutSize> where T: HashMarker; {ct_where}\n"));
+    s.push_str(&format!(
+        "impl<T, OutSize> HashMarker for CtVariableCoreWrapper<T, OutSize> where T: HashMarker; {ct_where}\n"
+    ));
     s.push_str(&format!("impl<T, OutSize> Clone for CtVariableCoreWrapper<T, OutSize> where T: Clone; {ct_where}\n"));
     s.push_str(&format!("impl<T, OutSize> Default for CtVariableCoreWrapper<T, OutSize> where {ct_where}\n"));
     s.push_str(&format!("impl<T, OutSize> BlockSizeUser for CtVariableCoreWrapper<T, OutSize> where {ct_where} {{ type BlockSize = <T as BlockSizeUser>::BlockSize; }}\n"));
@@ -1253,12 +1316,16 @@ fn cost_hmac_sha2_why_no_uses_global_cache() -> Result<(), String> {
     let world = World::build(&decls).map_err(|e| format!("world: {e:?}"))?;
     let alloc = blaze_own::testing::heap().alloc();
 
-    let parse_goal = |tys: &mut TestTys, vars: &mut std::collections::HashMap<String, crate::term::Ty>, idx: usize|
-        -> Result<Clause, String> {
+    let parse_goal = |tys: &mut TestTys,
+                      vars: &mut std::collections::HashMap<String, crate::term::Ty>,
+                      idx: usize|
+     -> Result<Clause, String> {
         let CheckA::Goal(p) = &case.goals[idx].check else { panic!("goal") };
         let mut out = Vec::new();
         let mut a = Arena { tys, vars };
-        world.names.pred(&mut a, Scope { params: &[], bound: &[] }, case.goals[idx].line, p, &mut out)
+        world
+            .names
+            .pred(&mut a, Scope { params: &[], bound: &[] }, case.goals[idx].line, p, &mut out)
             .map_err(|e| format!("pred: {e:?}"))?;
         out.into_iter().next().ok_or_else(|| format!("goal {idx} produced no clause"))
     };
@@ -1273,19 +1340,34 @@ fn cost_hmac_sha2_why_no_uses_global_cache() -> Result<(), String> {
     let digest_cl = parse_goal(&mut tys, &mut vars, 1)?;
 
     let mac_ans = solver
-        .evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: mac_cl.pred, bound: mac_cl.bound }, &mut reads)
+        .evaluate(
+            &mut tys,
+            &world,
+            TypingMode::Analysis,
+            Goal { env, pred: mac_cl.pred, bound: mac_cl.bound },
+            &mut reads,
+        )
         .map_err(|e| format!("Mac: {e:?}"))?;
     assert_eq!(mac_ans, Answer::Yes, "Hmac<Sha256>: Mac must hold");
     let digest_ans = solver
-        .evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: digest_cl.pred, bound: digest_cl.bound }, &mut reads)
+        .evaluate(
+            &mut tys,
+            &world,
+            TypingMode::Analysis,
+            Goal { env, pred: digest_cl.pred, bound: digest_cl.bound },
+            &mut reads,
+        )
         .map_err(|e| format!("Digest: {e:?}"))?;
     assert_eq!(digest_ans, Answer::No, "Hmac<Sha256>: Digest must not hold");
 
     let before_warm = solver.stats();
     let warm_why = solver
         .why_no(
-            &mut tys, &mut crate::facts::Stopping(&world), TypingMode::Analysis,
-            Goal { env, pred: digest_cl.pred, bound: digest_cl.bound }, &mut reads,
+            &mut tys,
+            &mut crate::facts::Stopping(&world),
+            TypingMode::Analysis,
+            Goal { env, pred: digest_cl.pred, bound: digest_cl.bound },
+            &mut reads,
         )
         .map_err(|e| format!("warm why_no must not exhaust MAX_STEPS: {e:?}"))?;
     let after_warm = solver.stats();
@@ -1303,12 +1385,16 @@ fn cost_hmac_sha2_why_no_uses_global_cache() -> Result<(), String> {
     let mut cold_vars = std::collections::HashMap::new();
     let mut cold_solver = Solver::new_in(alloc);
     let mut cold_reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-    let cold_env = cold_solver.env(&mut cold_tys, &world, &[], &mut cold_reads).map_err(|e| format!("cold env: {e:?}"))?;
+    let cold_env =
+        cold_solver.env(&mut cold_tys, &world, &[], &mut cold_reads).map_err(|e| format!("cold env: {e:?}"))?;
     let cold_digest = parse_goal(&mut cold_tys, &mut cold_vars, 1)?;
     let cold_why = cold_solver
         .why_no(
-            &mut cold_tys, &mut crate::facts::Stopping(&world), TypingMode::Analysis,
-            Goal { env: cold_env, pred: cold_digest.pred, bound: cold_digest.bound }, &mut cold_reads,
+            &mut cold_tys,
+            &mut crate::facts::Stopping(&world),
+            TypingMode::Analysis,
+            Goal { env: cold_env, pred: cold_digest.pred, bound: cold_digest.bound },
+            &mut cold_reads,
         )
         .map_err(|e| format!("cold why_no must not exhaust MAX_STEPS: {e:?}"))?;
     let cold_st = cold_solver.stats();
@@ -1347,7 +1433,9 @@ fn cost_hmac_sha2_why_maybe_uses_global_cache() -> Result<(), String> {
     let mut out = Vec::new();
     {
         let mut a = Arena { tys: &mut tys, vars: &mut vars };
-        world.names.pred(&mut a, Scope { params: &[], bound: &[] }, case.goals[0].line, p, &mut out)
+        world
+            .names
+            .pred(&mut a, Scope { params: &[], bound: &[] }, case.goals[0].line, p, &mut out)
             .map_err(|e| format!("pred: {e:?}"))?;
     }
     let cl = out.into_iter().next().ok_or_else(|| String::from("goal produced no clause"))?;
@@ -1360,12 +1448,16 @@ fn cost_hmac_sha2_why_maybe_uses_global_cache() -> Result<(), String> {
     let before = solver.stats();
     let why = solver
         .why_maybe(
-            &mut tys, &mut crate::facts::Stopping(&world), TypingMode::Analysis,
-            Goal { env, pred: cl.pred, bound: cl.bound }, &mut reads,
+            &mut tys,
+            &mut crate::facts::Stopping(&world),
+            TypingMode::Analysis,
+            Goal { env, pred: cl.pred, bound: cl.bound },
+            &mut reads,
         )
         .map_err(|e| format!("why_maybe must not exhaust MAX_STEPS: {e:?}"))?;
     let after = solver.stats();
-    let steps = (after.frames - before.frames) + (after.candidates - before.candidates) + (after.reruns - before.reruns);
+    let steps =
+        (after.frames - before.frames) + (after.candidates - before.candidates) + (after.reruns - before.reruns);
     let hits = after.cache_hits - before.cache_hits;
     assert!(!matches!(why.leaf, crate::why_maybe::Leaf::NotMaybe), "expected ambiguous leaf, got {:?}", why.leaf);
     assert!(hits > 0, "why_maybe must reuse cached decided subgoals (Rule 23), got 0 hits");

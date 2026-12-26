@@ -6,22 +6,23 @@
 
 #![forbid(unsafe_code)]
 
+use blaze_own::{DropWith, LinearGuard, cap::Vec as CapVec};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use blaze_own::{DropWith, LinearGuard, cap::Vec as CapVec};
-use syntax::{AstNode, ast::{self, HasName}};
+use syntax::{
+    AstNode,
+    ast::{self, HasName},
+};
 
 use blaze_std_convert::{
-    Decisions, SmAllocMode, WorkspaceSnapshot, analyze_workspace, build_questions,
-    MAX_SOURCE_BYTES, compile_file_functions_opts, convert_workspace, rust_source_issue,
-    report::{
-        render_analysis_json, render_analysis_markdown, render_conversion_markdown,
-        render_questions_markdown,
-    },
+    Decisions, MAX_SOURCE_BYTES, SmAllocMode, WorkspaceSnapshot, analyze_workspace, build_questions,
+    compile_file_functions_opts, convert_workspace,
+    report::{render_analysis_json, render_analysis_markdown, render_conversion_markdown, render_questions_markdown},
     rewrite::{insert_no_std_header, machine_imports, modern_source_issue, rewrite_manifest, rewrite_rust_no_std_core},
+    rust_source_issue,
 };
 
 const USAGE: &str = "\
@@ -103,7 +104,10 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
                 let defaults = Decisions::from_recommended(&questions);
                 let json = defaults.to_json(alloc).map_err(|e| e.to_string())?;
                 write_new(Path::new(path), &json, None)?;
-                output_line(format_args!("Wrote recommended decisions template ({} questions) to {path}", questions.len()))?;
+                output_line(format_args!(
+                    "Wrote recommended decisions template ({} questions) to {path}",
+                    questions.len()
+                ))?;
             } else {
                 output(format_args!("{}", render_questions_markdown(&questions)))?;
             }
@@ -111,8 +115,7 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
         }
         "ask" => {
             let root = args.get(1).ok_or_else(|| "ask requires <workspace-dir>".to_owned())?;
-            let out_path = flag_value(args, "--out")
-                .ok_or_else(|| "ask requires --out <decisions.json>".to_owned())?;
+            let out_path = flag_value(args, "--out").ok_or_else(|| "ask requires --out <decisions.json>".to_owned())?;
             let snap = load_analysis_inputs(Path::new(root), alloc)?;
             let analysis = analyze_workspace(&snap, alloc);
             let questions = build_questions(&analysis);
@@ -126,11 +129,7 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             let file = args.get(1).ok_or_else(|| "lift requires <file.rs>".to_owned())?;
             let only_fn = flag_value(args, "--fn");
             let plain_alloc = args.iter().any(|a| a == "--plain-alloc");
-            let mode = if plain_alloc {
-                SmAllocMode::PlainAlloc
-            } else {
-                SmAllocMode::ExplicitAlloc
-            };
+            let mode = if plain_alloc { SmAllocMode::PlainAlloc } else { SmAllocMode::ExplicitAlloc };
             let src = read_text(Path::new(file), MAX_SOURCE_BYTES)?;
             let machines = with alloc = alloc { compile_file_functions_opts(&src, only_fn, None, mode) }
                 .map_err(|refusal| format!("lift {file}: {refusal}"))?;
@@ -148,7 +147,9 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
                 output_line(format_args!("{import}"))?;
             }
             for sm in machines.iter() {
-                output_line(format_args!("// =========================================================================="))?;
+                output_line(format_args!(
+                    "// =========================================================================="
+                ))?;
                 output_line(format_args!(
                     "// Function `{}` -> `{}` ({} states, max {} live vars saved / {} total locals)",
                     sm.fn_name,
@@ -157,7 +158,9 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
                     sm.liveness.max_live_at_suspend,
                     sm.liveness.total_locals
                 ))?;
-                output_line(format_args!("// ==========================================================================\n"))?;
+                output_line(format_args!(
+                    "// ==========================================================================\n"
+                ))?;
                 output_line(format_args!("{}", sm.sans_io_code))?;
                 output_line(format_args!("{}", sm.runtime_driver_code))?;
                 output_line(format_args!("{}", sm.sim_test_code))?;
@@ -188,7 +191,9 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             Ok(())
         }
         "convert" => {
-            let root = args.get(1).filter(|dir| !dir.is_empty() && !dir.starts_with("--"))
+            let root = args
+                .get(1)
+                .filter(|dir| !dir.is_empty() && !dir.starts_with("--"))
                 .ok_or_else(|| "convert requires <workspace-dir>".to_owned())?;
             let out_dir = flag_value(args, "--out")
                 .ok_or_else(|| "convert requires --out <dest-dir> (non-destructive output)".to_owned())?;
@@ -222,11 +227,7 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             }
 
             decisions.validate_conversion().map_err(|e| format!("unsupported automatic conversion: {e}"))?;
-            let filter = if only_crates.is_empty() {
-                None
-            } else {
-                Some(only_crates)
-            };
+            let filter = if only_crates.is_empty() { None } else { Some(only_crates) };
 
             if let Some(selected) = &filter {
                 let names: BTreeSet<_> = analysis.crates.iter().map(|c| c.name.as_str()).collect();
@@ -265,7 +266,9 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             }
             write_output_dir(Path::new(out_dir), &result.files, filter.as_ref(), &analysis)?;
             output(format_args!("{}", render_conversion_markdown(&result)))?;
-            output_line(format_args!("\nConverted Rust sources and Cargo.toml files written to `{out_dir}`. Assets and other files are excluded."))?;
+            output_line(format_args!(
+                "\nConverted Rust sources and Cargo.toml files written to `{out_dir}`. Assets and other files are excluded."
+            ))?;
             Ok(())
         }
         other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
@@ -283,10 +286,8 @@ fn validate_args(command: &str, args: &[String]) -> Result<(), String> {
             return Err(format!("duplicate option {arg}"));
         }
         match (command, arg.as_str()) {
-            ("convert", "--defaults") | ("analyze", "--json") | ("questions", "--md")
-            | ("lift", "--plain-alloc") => {}
-            ("convert", "--out" | "--decisions" | "--crate")
-            | ("ask" | "questions", "--out") | ("lift", "--fn") => {
+            ("convert", "--defaults") | ("analyze", "--json") | ("questions", "--md") | ("lift", "--plain-alloc") => {}
+            ("convert", "--out" | "--decisions" | "--crate") | ("ask" | "questions", "--out") | ("lift", "--fn") => {
                 if !iter.next().is_some_and(|v| !v.is_empty() && !v.starts_with("--")) {
                     return Err(format!("{arg} requires a value"));
                 }
@@ -305,10 +306,7 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 fn repeated_flag_values(args: &[String], flag: &str) -> BTreeSet<String> {
-    args.iter().zip(args.iter().skip(1))
-        .filter(|(k, _)| *k == flag)
-        .map(|(_, v)| v.clone())
-        .collect()
+    args.iter().zip(args.iter().skip(1)).filter(|(k, _)| *k == flag).map(|(_, v)| v.clone()).collect()
 }
 
 fn run_interactive_qa(questions: &[blaze_std_convert::Question]) -> Result<Decisions, String> {
@@ -316,7 +314,10 @@ fn run_interactive_qa(questions: &[blaze_std_convert::Question]) -> Result<Decis
     let mut lines = stdin.lock();
     let mut answers = BTreeMap::new();
 
-    output_line(format_args!("Interactive `blaze-std-convert` Q&A ({} decisions). Press Enter for recommended.\n", questions.len()))?;
+    output_line(format_args!(
+        "Interactive `blaze-std-convert` Q&A ({} decisions). Press Enter for recommended.\n",
+        questions.len()
+    ))?;
     for (idx, q) in questions.iter().enumerate() {
         output_line(format_args!("[{}/{}] {} ({})", idx + 1, questions.len(), q.id, q.category.as_str()))?;
         output_line(format_args!("  {}", q.prompt))?;
@@ -327,8 +328,7 @@ fn run_interactive_qa(questions: &[blaze_std_convert::Question]) -> Result<Decis
         output(format_args!("  Choice [1-{} / Enter for default]: ", q.options.len()))?;
         io::stdout().flush().map_err(|e| format!("prompt {}: {e}", q.id))?;
         let mut input = String::new();
-        let n = (&mut lines).take(4097).read_line(&mut input)
-            .map_err(|e| format!("read answer for {}: {e}", q.id))?;
+        let n = (&mut lines).take(4097).read_line(&mut input).map_err(|e| format!("read answer for {}: {e}", q.id))?;
         if n == 0 {
             return Err(format!("EOF answering {}", q.id));
         }
@@ -363,10 +363,13 @@ fn load_analysis_inputs(root: &Path, alloc: blaze_own::Alloc<'_>) -> Result<Work
         if path == "Cargo.toml" || path.ends_with("/Cargo.toml") {
             let valid = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, alloc, |doc| {
                 match doc.root().get("package") {
-                    Some(package) => package.get("name").and_then(|name| name.as_str()).is_some_and(|s| !s.trim().is_empty()),
+                    Some(package) => {
+                        package.get("name").and_then(|name| name.as_str()).is_some_and(|s| !s.trim().is_empty())
+                    }
                     None => doc.root().get("workspace").is_some_and(|w| w.is_table()),
                 }
-            }).map_err(|error| format!("parse {path}: {error:?}"))?;
+            })
+            .map_err(|error| format!("parse {path}: {error:?}"))?;
             if !valid {
                 return Err(format!("{path} needs a package name or a workspace table"));
             }
@@ -431,10 +434,9 @@ fn load_workspace(root: &Path, alloc: blaze_own::Alloc<'_>) -> Result<WorkspaceS
             if name_str.contains('\\') {
                 return Err(format!("ambiguous path separator: {path:?}"));
             }
-            if !under_src && matches!(
-                name_str,
-                ".git" | "target" | "vendor" | "node_modules" | ".cache" | ".venv" | ".cargo"
-            ) {
+            if !under_src
+                && matches!(name_str, ".git" | "target" | "vendor" | "node_modules" | ".cache" | ".venv" | ".cargo")
+            {
                 continue;
             }
             let ftype = entry.file_type().map_err(|e| format!("file_type {}: {e}", path.display()))?;
@@ -448,7 +450,8 @@ fn load_workspace(root: &Path, alloc: blaze_own::Alloc<'_>) -> Result<WorkspaceS
                 with alloc = alloc { stack.try_push(path) }
                     .map_err(|e| format!("queue {}: {}", e.value.display(), e.why))?;
             } else if ftype.is_file() && (name_str == "Cargo.toml" || name_str.ends_with(".rs")) {
-                let limit = if name_str == "Cargo.toml" { blaze_toml::Limits::CARGO.most_bytes } else { MAX_SOURCE_BYTES };
+                let limit =
+                    if name_str == "Cargo.toml" { blaze_toml::Limits::CARGO.most_bytes } else { MAX_SOURCE_BYTES };
                 let text = read_text(&path, limit.min(bytes_left))?;
                 bytes_left = bytes_left.checked_sub(text.len()).ok_or("workspace exceeds 512 MiB")?;
                 let rel = path.strip_prefix(root).map_err(|e| format!("relative path {path:?}: {e}"))?;
@@ -470,9 +473,10 @@ fn write_new(path: &Path, text: &str, permissions: Option<fs::Permissions>) -> R
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.create_new(true).write(true).open(path)
-        .map_err(|e| format!("create {}: {e}", path.display()))?;
-    let result = file.write_all(text.as_bytes())
+    let mut file =
+        options.create_new(true).write(true).open(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let result = file
+        .write_all(text.as_bytes())
         .and_then(|()| match permissions {
             Some(mode) => file.set_permissions(mode),
             None => Ok(()),
@@ -548,7 +552,13 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
     }
     let toml = snap.files.get("Cargo.toml").ok_or_else(|| format!("missing {}/Cargo.toml", crate_dir.display()))?;
     let is_proc_macro = blaze_toml::Document::with_parsed(toml, blaze_toml::Limits::CARGO, alloc, |doc| {
-        if !doc.root().get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()).is_some_and(|s| !s.trim().is_empty()) {
+        if !doc
+            .root()
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(|n| n.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+        {
             return Err("missing package name");
         }
         let lib = doc.root().get("lib");
@@ -564,8 +574,9 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
             Some(value) => value.as_bool().ok_or("invalid lib.proc-macro"),
             None => Ok(false),
         }
-    }).map_err(|e| format!("parse {}/Cargo.toml: {e:?}", crate_dir.display()))?
-        .map_err(|e| format!("{e} in {}/Cargo.toml", crate_dir.display()))?;
+    })
+    .map_err(|e| format!("parse {}/Cargo.toml: {e:?}", crate_dir.display()))?
+    .map_err(|e| format!("{e} in {}/Cargo.toml", crate_dir.display()))?;
     let mut total_edits = 0usize;
     let mut any_remaining_std = is_proc_macro;
     let mut any_needs_alloc = false;
@@ -595,11 +606,7 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
     let mut graduated = false;
     if !any_remaining_std {
         let lib_rel = "src/lib.rs".to_owned();
-        if let Some(lib_src) = rewritten_files
-            .get(&lib_rel)
-            .cloned()
-            .or_else(|| snap.files.get(&lib_rel).cloned())
-        {
+        if let Some(lib_src) = rewritten_files.get(&lib_rel).cloned().or_else(|| snap.files.get(&lib_rel).cloned()) {
             let with_hdr = insert_no_std_header(&lib_src, any_needs_alloc);
             if with_hdr != lib_src {
                 rewritten_files.insert(lib_rel, with_hdr);
@@ -616,7 +623,9 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
     }
 
     if write {
-        let library = rewritten_files.get("src/lib.rs").or_else(|| snap.files.get("src/lib.rs"))
+        let library = rewritten_files
+            .get("src/lib.rs")
+            .or_else(|| snap.files.get("src/lib.rs"))
             .ok_or_else(|| format!("{}: missing src/lib.rs", crate_dir.display()))?;
         if any_remaining_std || !has_no_std_header(&require_valid_source("src/lib.rs", library)?) {
             return Err(format!("{}: incomplete no_std library conversion, no files written", crate_dir.display()));
@@ -682,7 +691,8 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
 fn require_modern_edition(path: &str, text: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
     let modern = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, alloc, |doc| {
         doc.root().get("package").and_then(|p| p.get("edition")).and_then(|e| e.as_str()) == Some("blaze-2026.11")
-    }).map_err(|e| format!("parse {path}: {e:?}"))?;
+    })
+    .map_err(|e| format!("parse {path}: {e:?}"))?;
     if !modern {
         return Err(format!("{path}: failed to set edition to blaze-2026.11, no files written"));
     }
@@ -769,8 +779,12 @@ fn verify_converted_workspace(snap: &WorkspaceSnapshot, alloc: blaze_own::Alloc<
                 no_std_crates += 1;
             }
             if machine {
-                if tree.syntax().descendants().filter_map(ast::MacroCall::cast)
-                    .any(|call| call.syntax().text().to_string().starts_with("unreachable!(\"bounded CFG")) {
+                if tree
+                    .syntax()
+                    .descendants()
+                    .filter_map(ast::MacroCall::cast)
+                    .any(|call| call.syntax().text().to_string().starts_with("unreachable!(\"bounded CFG"))
+                {
                     sm_bounded_unreachables += 1;
                 }
                 let mut seen = BTreeSet::new();
@@ -778,7 +792,8 @@ fn verify_converted_workspace(snap: &WorkspaceSnapshot, alloc: blaze_own::Alloc<
                     if let Some(ident) = item.name() {
                         let name = ident.text().to_string();
                         if name.ends_with("Machine") && !seen.insert(name) {
-                            sm_duplicate_names = sm_duplicate_names.checked_add(1).ok_or("too many duplicate machine names")?;
+                            sm_duplicate_names =
+                                sm_duplicate_names.checked_add(1).ok_or("too many duplicate machine names")?;
                         }
                     }
                 }
@@ -787,9 +802,17 @@ fn verify_converted_workspace(snap: &WorkspaceSnapshot, alloc: blaze_own::Alloc<
     }
 
     output_line(format_args!("# blaze-std-convert Verification Report\n"))?;
-    output_line(format_args!("- **Cargo.toml files parsed cleanly**: {} / {toml_total} ({toml_errors} errors)", toml_total.saturating_sub(toml_errors)))?;
-    output_line(format_args!("- **Rust `.rs` files parsed cleanly**: {} / {rs_total} ({rs_parse_errors} files with syntax errors)", rs_total.saturating_sub(rs_parse_errors)))?;
-    output_line(format_args!("- **Generated `sans_io_machines.rs` files**: {sm_files} ({sm_parse_errors} parse errors, {sm_duplicate_names} duplicate machine names, {sm_bounded_unreachables} depth-limit hits)"))?;
+    output_line(format_args!(
+        "- **Cargo.toml files parsed cleanly**: {} / {toml_total} ({toml_errors} errors)",
+        toml_total.saturating_sub(toml_errors)
+    ))?;
+    output_line(format_args!(
+        "- **Rust `.rs` files parsed cleanly**: {} / {rs_total} ({rs_parse_errors} files with syntax errors)",
+        rs_total.saturating_sub(rs_parse_errors)
+    ))?;
+    output_line(format_args!(
+        "- **Generated `sans_io_machines.rs` files**: {sm_files} ({sm_parse_errors} parse errors, {sm_duplicate_names} duplicate machine names, {sm_bounded_unreachables} depth-limit hits)"
+    ))?;
     output_line(format_args!("- **Crates graduated to `no_std`**: {no_std_crates}"))?;
     if !sm_error_samples.is_empty() {
         output_line(format_args!("\nSample `sans_io_machines.rs` parse errors:"))?;
@@ -803,8 +826,13 @@ fn verify_converted_workspace(snap: &WorkspaceSnapshot, alloc: blaze_own::Alloc<
             output_line(format_args!("  - {s}"))?;
         }
     }
-    if toml_total == 0 || rs_total == 0 || toml_errors > 0 || rs_parse_errors > 0
-        || sm_duplicate_names > 0 || sm_bounded_unreachables > 0 {
+    if toml_total == 0
+        || rs_total == 0
+        || toml_errors > 0
+        || rs_parse_errors > 0
+        || sm_duplicate_names > 0
+        || sm_bounded_unreachables > 0
+    {
         return Err("verification failed or workspace is incomplete".to_owned());
     }
     Ok(())

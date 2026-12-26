@@ -13,20 +13,18 @@ use blaze_sys::windows::{
     Handle,
     foundation::{FILE_SUPPORTS_BLOCK_REFCOUNTING, FILETIME, GENERIC_READ, GENERIC_WRITE},
     fs::{
-        CREATE_NEW, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-        FILE_BASIC_INFO, FILE_END_OF_FILE_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN,
-        FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
-        FileEndOfFileInfo, GetFileAttributesW, GetFileInformationByHandleEx, GetFileSizeEx,
-        INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        OPEN_ALWAYS, OPEN_EXISTING, ReadFile,
+        CREATE_NEW, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_END_OF_FILE_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN,
+        FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo, FileEndOfFileInfo,
+        GetFileAttributesW, GetFileInformationByHandleEx, GetFileSizeEx, INVALID_FILE_ATTRIBUTES,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, ReadFile,
         SetFileAttributesW, SetFileInformationByHandle, SetFileTime,
     },
     io::{
-        DUPLICATE_EXTENTS_DATA, DeviceIoControl, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-        FSCTL_GET_INTEGRITY_INFORMATION, FSCTL_GET_INTEGRITY_INFORMATION_BUFFER,
-        FSCTL_SET_INTEGRITY_INFORMATION, FSCTL_SET_INTEGRITY_INFORMATION_BUFFER,
+        DUPLICATE_EXTENTS_DATA, DeviceIoControl, FSCTL_DUPLICATE_EXTENTS_TO_FILE, FSCTL_GET_INTEGRITY_INFORMATION,
+        FSCTL_GET_INTEGRITY_INFORMATION_BUFFER, FSCTL_SET_INTEGRITY_INFORMATION,
+        FSCTL_SET_INTEGRITY_INFORMATION_BUFFER,
     },
 };
 
@@ -51,12 +49,7 @@ pub(super) fn open(wide: &[u16], access: Access) -> io::Result<OwnedHandle> {
         Access::Append => (FILE_APPEND_DATA, OPEN_ALWAYS),
         Access::WriteAt => (GENERIC_WRITE, OPEN_EXISTING),
     };
-    sys::open_shared(
-        wide,
-        rights,
-        disposition,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
-    )
+    sys::open_shared(wide, rights, disposition, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED)
 }
 
 /// The whole file at `wide` (NUL-terminated, as [`sys::Paths`] makes it), read on the calling
@@ -65,11 +58,7 @@ pub(super) fn open(wide: &[u16], access: Access) -> io::Result<OwnedHandle> {
 /// read marks the end. Larger files grow the buffer as data arrives.
 /// The error is the system's, unnamed: the caller names the file.
 pub(super) fn read_whole(wide: &[u16]) -> io::Result<Vec<u8>> {
-    let handle = sys::open_existing(
-        wide,
-        GENERIC_READ,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-    )?;
+    let handle = sys::open_existing(wide, GENERIC_READ, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN)?;
     let raw = sys::handle_of(&handle);
     let size = usize::try_from(size(raw)?).map_err(io::Error::other)?;
     // alloc: the bytes read, `Done::Read`'s payload, which the reads write in place.
@@ -86,13 +75,7 @@ pub(super) fn read_whole(wide: &[u16]) -> io::Result<Vec<u8>> {
         // written at most `room` bytes into the `Vec`'s spare room, which is that long, and
         // their count into `got`.
         sys::check(unsafe {
-            ReadFile(
-                raw,
-                bytes.spare_capacity_mut().as_mut_ptr().cast(),
-                room,
-                &mut got,
-                core::ptr::null_mut(),
-            )
+            ReadFile(raw, bytes.spare_capacity_mut().as_mut_ptr().cast(), room, &mut got, core::ptr::null_mut())
         })?;
         // SAFETY: the call wrote `got` bytes, at most `room`, from the start of the spare room.
         unsafe { bytes.set_len(bytes.len() + got.min(room).to_usize()) };
@@ -115,19 +98,12 @@ fn moved(from: &Path, to: &Path) -> io::Result<()> {
     // SAFETY: two NUL-terminated paths. Write-through: it returns once the new name is on
     // the disk, which a directory's sync is on Unix.
     sys::check(unsafe {
-        MoveFileExW(
-            wide_from.as_ptr(),
-            wide_to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
+        MoveFileExW(wide_from.as_ptr(), wide_to.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
     })
 }
 
 /// Only a successful exclusive create gives this writer a temporary file to clean up.
-fn with_temporary(
-    temporary: &Path,
-    place: impl FnOnce(std::fs::File) -> io::Result<()>,
-) -> io::Result<()> {
+fn with_temporary(temporary: &Path, place: impl FnOnce(std::fs::File) -> io::Result<()>) -> io::Result<()> {
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(temporary)?;
     place(file).map_err(|error| remove_incomplete(temporary, error))
 }
@@ -175,9 +151,7 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn moved_unsynced(from: &Path, to: &Path) -> io::Result<()> {
     let (wide_from, wide_to) = (sys::path(from)?, sys::path(to)?);
     // SAFETY: two NUL-terminated paths.
-    sys::check(unsafe {
-        MoveFileExW(wide_from.as_ptr(), wide_to.as_ptr(), MOVEFILE_REPLACE_EXISTING)
-    })
+    sys::check(unsafe { MoveFileExW(wide_from.as_ptr(), wide_to.as_ptr(), MOVEFILE_REPLACE_EXISTING) })
 }
 
 /// [`crate::Effect::WriteUnsynced`]: `bytes` as the whole of `path`, a temporary file next to
@@ -244,10 +218,7 @@ pub(crate) fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
 fn read_only_of(path: &Path, mode: u32) -> io::Result<bool> {
     let owner = (mode >> 6) & 0o7;
     let shared = owner & 0o5;
-    let keepable = mode & !0o777 == 0
-        && owner & 0o4 != 0
-        && (mode >> 3) & 0o7 == shared
-        && mode & 0o7 == shared;
+    let keepable = mode & !0o777 == 0 && owner & 0o4 != 0 && (mode >> 3) & 0o7 == shared && mode & 0o7 == shared;
     if !keepable {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -273,10 +244,7 @@ const UNIX_EPOCH_INTERVALS: u64 = 116_444_736_000_000_000;
 fn file_time(modified_ns: u64) -> FILETIME {
     let intervals = modified_ns / 100 + UNIX_EPOCH_INTERVALS;
     let [a, b, c, d, e, f, g, h] = intervals.to_le_bytes();
-    FILETIME {
-        dwLowDateTime: u32::from_le_bytes([a, b, c, d]),
-        dwHighDateTime: u32::from_le_bytes([e, f, g, h]),
-    }
+    FILETIME { dwLowDateTime: u32::from_le_bytes([a, b, c, d]), dwHighDateTime: u32::from_le_bytes([e, f, g, h]) }
 }
 
 /// The access and modification times of the file or directory at `wide` (NUL-terminated, as
@@ -284,17 +252,11 @@ fn file_time(modified_ns: u64) -> FILETIME {
 /// attributes alone, `SetFileTime`, closed. The error is the system's, unnamed: the caller
 /// names the file.
 pub(super) fn set_times_of(wide: &[u16], modified_ns: u64) -> io::Result<()> {
-    let handle = sys::open_existing(
-        wide,
-        FILE_WRITE_ATTRIBUTES,
-        FILE_FLAG_BACKUP_SEMANTICS,
-    )?;
+    let handle = sys::open_existing(wide, FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)?;
     let time = file_time(modified_ns);
     // SAFETY: an open handle with the right to write attributes, and a `FILETIME` alive across
     // the call for both the access and the write time; the null creation time is left as is.
-    sys::check(unsafe {
-        SetFileTime(sys::handle_of(&handle), core::ptr::null(), &time, &time)
-    })
+    sys::check(unsafe { SetFileTime(sys::handle_of(&handle), core::ptr::null(), &time, &time) })
 }
 
 /// [`set_times_of`] of `path`, for the calls on threads; the error names `path`.
@@ -321,12 +283,8 @@ fn plain(path: &Path, rights: u32, disposition: u32) -> io::Result<OwnedHandle> 
 fn clone_source(from: &Path) -> io::Result<OwnedHandle> {
     let wide = sys::path(from)?;
     // alloc: an error path.
-    let source = sys::open_existing(
-        &wide,
-        GENERIC_READ,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-    )
-    .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", from.display())))?;
+    let source = sys::open_existing(&wide, GENERIC_READ, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", from.display())))?;
     let info = attribute_tag(&source)
         // alloc: an error path.
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", from.display())))?;
@@ -339,11 +297,9 @@ fn clone_source(from: &Path) -> io::Result<OwnedHandle> {
         // alloc: an error path.
         match name_surrogate(tag) {
             true => format!("{} {}", from.display(), crate::CLONE_THROUGH_A_LINK),
-            false => format!(
-                "{} (a reparse point of tag {tag:#x}, no link) {}",
-                from.display(),
-                crate::CLONE_OF_NO_FILE
-            ),
+            false => {
+                format!("{} (a reparse point of tag {tag:#x}, no link) {}", from.display(), crate::CLONE_OF_NO_FILE)
+            }
         },
     ))
 }
@@ -384,26 +340,23 @@ pub(crate) fn seal(path: &Path, mode: u32) -> io::Result<()> {
     let read_only = read_only_of(path, mode)?;
     let wide = sys::path(path)?;
     // alloc: an error path.
-    let named = |error: io::Error| {
-        io::Error::new(error.kind(), format!("{}: sealing it: {error}", path.display()))
-    };
+    let named = |error: io::Error| io::Error::new(error.kind(), format!("{}: sealing it: {error}", path.display()));
     let handle = sys::open_existing(
         &wide,
         FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-    ).map_err(named)?;
+    )
+    .map_err(named)?;
     let info = attribute_tag(&handle).map_err(named)?;
     let attributes = info.FileAttributes;
     let refused = match () {
         // alloc: an error path.
-        () if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && name_surrogate(info.ReparseTag) => {
-            Some(format!(
-                "{} (a symbolic link or junction, tag {:#x}) {}",
-                path.display(),
-                info.ReparseTag,
-                crate::SEAL_THROUGH_A_LINK
-            ))
-        }
+        () if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && name_surrogate(info.ReparseTag) => Some(format!(
+            "{} (a symbolic link or junction, tag {:#x}) {}",
+            path.display(),
+            info.ReparseTag,
+            crate::SEAL_THROUGH_A_LINK
+        )),
         // alloc: an error path.
         () if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 => {
             Some(format!("{} (a directory) {}", path.display(), crate::SEAL_OF_NO_FILE))
@@ -446,16 +399,9 @@ pub(crate) fn seal(path: &Path, mode: u32) -> io::Result<()> {
     .map_err(named)
 }
 
-fn control<T, U>(
-    handle: &OwnedHandle,
-    code: u32,
-    input: Option<&T>,
-    output: Option<&mut U>,
-) -> io::Result<()> {
-    let (in_ptr, in_len) =
-        input.map_or((core::ptr::null(), 0), |it| ((&raw const *it).cast(), size_of::<T>()));
-    let (out_ptr, out_len) =
-        output.map_or((core::ptr::null_mut(), 0), |it| ((&raw mut *it).cast(), size_of::<U>()));
+fn control<T, U>(handle: &OwnedHandle, code: u32, input: Option<&T>, output: Option<&mut U>) -> io::Result<()> {
+    let (in_ptr, in_len) = input.map_or((core::ptr::null(), 0), |it| ((&raw const *it).cast(), size_of::<T>()));
+    let (out_ptr, out_len) = output.map_or((core::ptr::null_mut(), 0), |it| ((&raw mut *it).cast(), size_of::<U>()));
     let mut returned = 0;
     // SAFETY: an open handle that is not overlapped, so the call is synchronous and the buffers
     // (of `size_of::<T>()` and `size_of::<U>()` bytes, from live references) outlive it; every
@@ -541,10 +487,7 @@ pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
     cloned.map_err(|error: io::Error| {
         let error = remove_incomplete(to, error);
         // alloc: an error path.
-        io::Error::new(
-            error.kind(),
-            format!("cloning {} to {}: {error}", from.display(), to.display()),
-        )
+        io::Error::new(error.kind(), format!("cloning {} to {}: {error}", from.display(), to.display()))
     })
 }
 

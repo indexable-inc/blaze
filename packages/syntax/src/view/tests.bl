@@ -2,16 +2,15 @@
 //! parses, the view gives the node, token, text or value the handle gives.
 
 use crate::{
-    AstNode as _, Edition, Parse, SourceFile, SyntaxKind, SyntaxNode, SyntaxToken,
-    Text, TextRange, TextSize,
+    AstNode as _, Edition, Parse, SourceFile, SyntaxKind, SyntaxNode, SyntaxToken, Text, TextRange, TextSize,
     ast::{
-        self, HasArgList as _, HasAttrs as _, HasLoopBody as _, HasModuleItem as _, HasName as _,
-        IsString as _, RangeItem as _,
+        self, HasArgList as _, HasAttrs as _, HasLoopBody as _, HasModuleItem as _, HasName as _, IsString as _,
+        RangeItem as _,
     },
     unescape::EscapeError,
     view::{
-        self, AstNode as _, AstToken as _, HasArgList as _, HasAttrs as _, HasLoopBody as _,
-        HasModuleItem as _, HasName as _, IsString as _, RangeItem as _,
+        self, AstNode as _, AstToken as _, HasArgList as _, HasAttrs as _, HasLoopBody as _, HasModuleItem as _,
+        HasName as _, IsString as _, RangeItem as _,
     },
 };
 
@@ -187,31 +186,17 @@ impl Fixture {
     fn nodes<'t, H: ast::AstNode, V: view::AstNode<'t>>(&'t self) -> Vec<(H, V)> {
         let handles: Vec<H> = self.handle().descendants().filter_map(H::cast).collect();
         let views: Vec<V> = self.view().descendants().filter_map(V::cast).collect();
-        assert_eq!(
-            handles.iter().map(hn).collect::<Vec<_>>(),
-            views.iter().map(vn).collect::<Vec<_>>()
-        );
+        assert_eq!(handles.iter().map(hn).collect::<Vec<_>>(), views.iter().map(vn).collect::<Vec<_>>());
         handles.into_iter().zip(views).collect()
     }
 
     /// Every token that is an `H` and its view twin, in order.
     fn tokens<'t, H: ast::AstToken, V: view::AstToken<'t>>(&'t self) -> Vec<(H, V)> {
-        let handles: Vec<H> = self
-            .handle()
-            .descendants_with_tokens()
-            .filter_map(|it| it.into_token())
-            .filter_map(H::cast)
-            .collect();
-        let views: Vec<V> = self
-            .view()
-            .descendants_with_tokens()
-            .filter_map(|it| it.into_token())
-            .filter_map(V::cast)
-            .collect();
-        assert_eq!(
-            handles.iter().map(htk).collect::<Vec<_>>(),
-            views.iter().map(vtk).collect::<Vec<_>>()
-        );
+        let handles: Vec<H> =
+            self.handle().descendants_with_tokens().filter_map(|it| it.into_token()).filter_map(H::cast).collect();
+        let views: Vec<V> =
+            self.view().descendants_with_tokens().filter_map(|it| it.into_token()).filter_map(V::cast).collect();
+        assert_eq!(handles.iter().map(htk).collect::<Vec<_>>(), views.iter().map(vtk).collect::<Vec<_>>());
         handles.into_iter().zip(views).collect()
     }
 }
@@ -270,10 +255,7 @@ fn either_and_macro_pointers_view_their_nodes() {
     for (h, v) in some(f.nodes::<ast::Macro, view::Macro<'_>>()) {
         let found = crate::AstPtr::new(&h).to_view(f.view());
         assert_eq!(vn(&found), vn(&v));
-        assert_eq!(
-            matches!(found, view::Macro::MacroRules(_)),
-            matches!(h, ast::Macro::MacroRules(_))
-        );
+        assert_eq!(matches!(found, view::Macro::MacroRules(_)), matches!(h, ast::Macro::MacroRules(_)));
     }
 }
 
@@ -292,10 +274,8 @@ fn an_items_written_range_leaves_out_its_attributes_and_comments() {
 
     let f = Fixture::source();
     for (h, v) in f.handle().descendants().zip(f.view().descendants()) {
-        let of_handle = view::written_range_of(
-            h.text_range(),
-            h.children_with_tokens().map(|it| (it.kind(), it.text_range())),
-        );
+        let of_handle =
+            view::written_range_of(h.text_range(), h.children_with_tokens().map(|it| (it.kind(), it.text_range())));
         assert_eq!(view::written_range(v), of_handle, "{:?}", v.kind());
     }
 }
@@ -303,10 +283,8 @@ fn an_items_written_range_leaves_out_its_attributes_and_comments() {
 /// blaze-diagnostics' and blaze-lints' `signature_range` before it moved here, on handles.
 fn signature_range_reference(item: &ast::Fn) -> TextRange {
     let node = item.syntax();
-    let range = view::written_range_of(
-        node.text_range(),
-        node.children_with_tokens().map(|it| (it.kind(), it.text_range())),
-    );
+    let range =
+        view::written_range_of(node.text_range(), node.children_with_tokens().map(|it| (it.kind(), it.text_range())));
     let end = match item.body() {
         Some(body) => {
             let mut end = body.syntax().text_range().start();
@@ -413,24 +391,12 @@ fn names_and_lifetimes() {
         assert_eq!(h.as_tuple_field(), v.as_tuple_field());
         assert_eq!(h.token_kind(), v.token_kind());
         assert_eq!(ho(ast::Impl::for_trait_name_ref(&h)), vo(view::Impl::for_trait_name_ref(v)));
-        assert_eq!(
-            ho(ast::RecordExprField::for_field_name(&h)),
-            vo(view::RecordExprField::for_field_name(v))
-        );
-        assert_eq!(
-            ho(ast::RecordExprField::for_name_ref(&h)),
-            vo(view::RecordExprField::for_name_ref(v))
-        );
-        assert_eq!(
-            ho(ast::RecordPatField::for_field_name_ref(&h)),
-            vo(view::RecordPatField::for_field_name_ref(v))
-        );
+        assert_eq!(ho(ast::RecordExprField::for_field_name(&h)), vo(view::RecordExprField::for_field_name(v)));
+        assert_eq!(ho(ast::RecordExprField::for_name_ref(&h)), vo(view::RecordExprField::for_name_ref(v)));
+        assert_eq!(ho(ast::RecordPatField::for_field_name_ref(&h)), vo(view::RecordPatField::for_field_name_ref(v)));
     }
     for (h, v) in some(f.nodes::<ast::Name, view::Name<'_>>()) {
-        assert_eq!(
-            ho(ast::RecordPatField::for_field_name(&h)),
-            vo(view::RecordPatField::for_field_name(v))
-        );
+        assert_eq!(ho(ast::RecordPatField::for_field_name(&h)), vo(view::RecordPatField::for_field_name(v)));
     }
 }
 
@@ -446,10 +412,7 @@ fn name_likes() {
         assert_eq!(h.text(), v.text());
         assert_eq!(h.to_string(), v.to_string());
         let tag = |name: bool| u8::from(name);
-        assert_eq!(
-            tag(matches!(h, ast::NameOrNameRef::Name(_))),
-            tag(matches!(v, view::NameOrNameRef::Name(_)))
-        );
+        assert_eq!(tag(matches!(h, ast::NameOrNameRef::Name(_))), tag(matches!(v, view::NameOrNameRef::Name(_))));
     }
 }
 
@@ -527,10 +490,8 @@ fn fn_bodies() {
 
     let text = "fn f() { let x = 1; }\nfn g() { #![allow(unused)] let y = 2; }\nfn h();\n";
     let outline = SourceFile::parse_outline(Text::from(text), Edition::CURRENT);
-    let handles: Vec<ast::Fn> =
-        outline.syntax_node().descendants().filter_map(ast::Fn::cast).collect();
-    let views: Vec<view::Fn<'_>> =
-        outline.root().descendants().filter_map(view::Fn::cast).collect();
+    let handles: Vec<ast::Fn> = outline.syntax_node().descendants().filter_map(ast::Fn::cast).collect();
+    let views: Vec<view::Fn<'_>> = outline.root().descendants().filter_map(view::Fn::cast).collect();
     assert_eq!(handles.len(), 3);
     assert_eq!(views.len(), 3);
     for (h, v) in handles.iter().zip(&views) {
@@ -667,9 +628,7 @@ fn paths() {
         assert_eq!(ho(h.qualifying_trait()), vo(v.qualifying_trait()));
         let hk = h.kind().map(|it| match it {
             ast::PathSegmentKind::Name(it) => (0, vec![Some(hn(&it))]),
-            ast::PathSegmentKind::Type { type_ref, trait_ref } => {
-                (1, vec![ho(type_ref), ho(trait_ref)])
-            }
+            ast::PathSegmentKind::Type { type_ref, trait_ref } => (1, vec![ho(type_ref), ho(trait_ref)]),
             ast::PathSegmentKind::SelfTypeKw => (2, vec![]),
             ast::PathSegmentKind::SelfKw => (3, vec![]),
             ast::PathSegmentKind::SuperKw => (4, vec![]),
@@ -677,9 +636,7 @@ fn paths() {
         });
         let vk = v.kind().map(|it| match it {
             view::PathSegmentKind::Name(it) => (0, vec![Some(vn(&it))]),
-            view::PathSegmentKind::Type { type_ref, trait_ref } => {
-                (1, vec![vo(type_ref), vo(trait_ref)])
-            }
+            view::PathSegmentKind::Type { type_ref, trait_ref } => (1, vec![vo(type_ref), vo(trait_ref)]),
             view::PathSegmentKind::SelfTypeKw => (2, vec![]),
             view::PathSegmentKind::SelfKw => (3, vec![]),
             view::PathSegmentKind::SuperKw => (4, vec![]),
@@ -1001,10 +958,7 @@ fn loops_and_args() {
     for (h, v) in some(f.nodes::<ast::ArgList, view::ArgList<'_>>()) {
         assert!(!h.has_named_args() && !v.has_named_args());
         assert_eq!(hs(h.args()), vs(v.call_args()));
-        assert_eq!(
-            h.args_maybe_empty().map(ho).collect::<Vec<_>>(),
-            v.args_maybe_empty().map(vo).collect::<Vec<_>>()
-        );
+        assert_eq!(h.args_maybe_empty().map(ho).collect::<Vec<_>>(), v.args_maybe_empty().map(vo).collect::<Vec<_>>());
         assert_eq!(hs(h.args()), vs(v.args()));
     }
     for (h, v) in some(f.nodes::<ast::ForExpr, view::ForExpr<'_>>()) {
@@ -1065,9 +1019,7 @@ fn comptime_type_names_are_visible_on_handles_and_views() {
 fn match_views() {
     use ast::prec::ExprPrecedence::{Postfix, Unambiguous};
 
-    let f = Fixture::new(
-        "fn f() { match x {} x.await?.match { _ => 0 }; }",
-    );
+    let f = Fixture::new("fn f() { match x {} x.await?.match { _ => 0 }; }");
     assert!(f.parse.errors().is_empty());
     let forms = f.nodes::<ast::MatchExpr, view::MatchExpr<'_>>();
     assert_eq!(forms.len(), 2);
@@ -1088,9 +1040,7 @@ fn match_views() {
 fn is_and_let_views() {
     use ast::prec::ExprPrecedence::{Compare, Prefix};
 
-    let f = Fixture::blaze(
-        "fn f() { let ok = x is Some(v); !(x is 0); a || x is Some(v); if let Some(v) = x {} }",
-    );
+    let f = Fixture::blaze("fn f() { let ok = x is Some(v); !(x is 0); a || x is Some(v); if let Some(v) = x {} }");
     assert!(f.parse.errors().is_empty());
     let forms = f.nodes::<ast::LetExpr, view::LetExpr<'_>>();
     assert_eq!(forms.len(), 4);
@@ -1124,10 +1074,7 @@ fn expressions() {
         assert_eq!(hto(h.op_token()), vto(v.op_token()));
     }
     for (h, v) in some(f.nodes::<ast::BinExpr, view::BinExpr<'_>>()) {
-        assert_eq!(
-            h.op_details().map(|(t, op)| (ht(&t), op)),
-            v.op_details().map(|(t, op)| (vt(&t), op))
-        );
+        assert_eq!(h.op_details().map(|(t, op)| (ht(&t), op)), v.op_details().map(|(t, op)| (vt(&t), op)));
         assert_eq!(h.op_kind(), v.op_kind());
         assert_eq!(hto(h.op_token()), vto(v.op_token()));
         assert_eq!(ho(h.lhs()), vo(v.lhs()));
@@ -1149,25 +1096,18 @@ fn expressions() {
     }
     for (h, v) in some(f.nodes::<ast::ArrayExpr, view::ArrayExpr<'_>>()) {
         let hk = match h.kind() {
-            ast::ArrayExprKind::Repeat { initializer, repeat } => {
-                (0, vec![ho(initializer), ho(repeat)])
-            }
+            ast::ArrayExprKind::Repeat { initializer, repeat } => (0, vec![ho(initializer), ho(repeat)]),
             ast::ArrayExprKind::ElementList(it) => (1, it.map(|it| Some(hn(&it))).collect()),
         };
         let vk = match v.kind() {
-            view::ArrayExprKind::Repeat { initializer, repeat } => {
-                (0, vec![vo(initializer), vo(repeat)])
-            }
+            view::ArrayExprKind::Repeat { initializer, repeat } => (0, vec![vo(initializer), vo(repeat)]),
             view::ArrayExprKind::ElementList(it) => (1, it.map(|it| Some(vn(&it))).collect()),
         };
         assert_eq!(hk, vk);
     }
     for (h, v) in some(f.nodes::<ast::CallableExpr, view::CallableExpr<'_>>()) {
         assert_eq!(ho(h.arg_list()), vo(v.arg_list()));
-        assert_eq!(
-            matches!(h, ast::CallableExpr::Call(_)),
-            matches!(v, view::CallableExpr::Call(_))
-        );
+        assert_eq!(matches!(h, ast::CallableExpr::Call(_)), matches!(v, view::CallableExpr::Call(_)));
     }
     for (h, v) in some(f.nodes::<ast::MacroDef, view::MacroDef<'_>>()) {
         assert_eq!(ho(h.args()), vo(v.args()));
@@ -1195,9 +1135,8 @@ fn literals() {
         r#"regex pattern literals (`re"..."`) are only valid in pattern position under a Blaze edition"#
     );
     let mut kinds = [false; 11];
-    let literals = [&f, &formatted, &regex]
-        .into_iter()
-        .flat_map(|fixture| fixture.nodes::<ast::Literal, view::Literal<'_>>());
+    let literals =
+        [&f, &formatted, &regex].into_iter().flat_map(|fixture| fixture.nodes::<ast::Literal, view::Literal<'_>>());
     for (h, v) in literals {
         let Ok(token) = h.token() else { panic!("missing literal token") };
         assert_eq!(ht(&token), vt(&v.token()));
@@ -1482,15 +1421,17 @@ fn is_preserves_block_operands_range_boundaries_and_record_patterns() {
         assert_eq!(forms.len(), 1, "{source}");
         for (h, v) in forms {
             assert!(
-                h.syntax().parent().zip(h.expr()).is_some_and(|(parent, expr)| {
-                    expr.needs_parens_in_place_of(&parent, h.syntax())
-                }),
+                h.syntax()
+                    .parent()
+                    .zip(h.expr())
+                    .is_some_and(|(parent, expr)| { expr.needs_parens_in_place_of(&parent, h.syntax()) }),
                 "{source}"
             );
             assert!(
-                v.syntax().parent().zip(v.expr()).is_some_and(|(parent, expr)| {
-                    expr.needs_parens_in_place_of(parent, v.syntax())
-                }),
+                v.syntax()
+                    .parent()
+                    .zip(v.expr())
+                    .is_some_and(|(parent, expr)| { expr.needs_parens_in_place_of(parent, v.syntax()) }),
                 "{source}"
             );
         }
@@ -1499,9 +1440,7 @@ fn is_preserves_block_operands_range_boundaries_and_record_patterns() {
 
 #[test]
 fn postfix_match_preserves_jump_operands() {
-    let f = Fixture::new(
-        "fn f() { (return).match {}; (break).match {}; (yield).match {}; (continue).match {}; }",
-    );
+    let f = Fixture::new("fn f() { (return).match {}; (break).match {}; (yield).match {}; (continue).match {}; }");
     assert!(f.parse.errors().is_empty());
     let forms = f.nodes::<ast::MatchExpr, view::MatchExpr<'_>>();
     assert_eq!(forms.len(), 4);
@@ -1518,9 +1457,7 @@ fn postfix_match_preserves_jump_operands() {
 
 #[test]
 fn postfix_methods_and_await_preserve_jump_operands() {
-    let f = Fixture::new(
-        "fn f() { (return).f(); (break).await; (yield).g(); (continue).await; (return)?; }",
-    );
+    let f = Fixture::new("fn f() { (return).f(); (break).await; (yield).g(); (continue).await; (return)?; }");
     assert!(f.parse.errors().is_empty());
     let forms = f.nodes::<ast::ParenExpr, view::ParenExpr<'_>>();
     assert_eq!(forms.len(), 5);
@@ -1549,11 +1486,8 @@ fn precedence_and_parens() {
         }
     }
     // Every expression in the place of each of the first ones with a parent.
-    let places: Vec<_> = exprs
-        .iter()
-        .filter_map(|(h, v)| Some((h.syntax().parent()?, h, v.syntax().parent()?, v)))
-        .take(64)
-        .collect();
+    let places: Vec<_> =
+        exprs.iter().filter_map(|(h, v)| Some((h.syntax().parent()?, h, v.syntax().parent()?, v))).take(64).collect();
     let mut parens = 0;
     for (h, v) in &exprs {
         for (hp, hplace, vp, vplace) in &places {

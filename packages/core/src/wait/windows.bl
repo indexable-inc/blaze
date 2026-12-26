@@ -41,9 +41,10 @@ pub(crate) fn completions(
         if ok.is_true() {
             return Ok(match got {
                 0 => Once::Spurious,
-                got if got <= room => Once::Ready(usize::try_from(got).map_err(|_| {
-                    io::Error::other("GetQueuedCompletionStatusEx: count exceeds usize")
-                })?),
+                got if got <= room => Once::Ready(
+                    usize::try_from(got)
+                        .map_err(|_| io::Error::other("GetQueuedCompletionStatusEx: count exceeds usize"))?,
+                ),
                 _ => return Err(io::Error::other("GetQueuedCompletionStatusEx: count exceeds buffer")),
             });
         }
@@ -95,11 +96,7 @@ fn wait_one(handle: Handle, ms: u32) -> u32 {
 
 /// Sleeps until `deadline` on `clock`, each call a `Sleep` of what is left, rounded up to a
 /// millisecond; one that ends before the deadline on `clock` sleeps again for what is left.
-pub fn sleep_until(
-    what: &'static str,
-    deadline: Deadline,
-    clock: &impl Clock,
-) -> Result<(), WaitError> {
+pub fn sleep_until(what: &'static str, deadline: Deadline, clock: &impl Clock) -> Result<(), WaitError> {
     let waited = until(what, clock, Some(deadline), |left| -> io::Result<Once<Infallible>> {
         sleep(ms(Some(left.unwrap_or_default())));
         Ok(Once::TimedOut)
@@ -130,30 +127,22 @@ pub(crate) fn wait_shared(
     clock: &impl Clock,
 ) -> Result<Waited<()>, WaitError> {
     const {
-        assert!(
-            cfg!(target_endian = "little"),
-            "low 32 bits of AtomicU64 must sit at offset 0 for WaitOnAddress"
-        );
+        assert!(cfg!(target_endian = "little"), "low 32 bits of AtomicU64 must sit at offset 0 for WaitOnAddress");
     }
     // SAFETY: `word` is an aligned 8-byte `AtomicU64` on little-endian Windows, so its low
     // 4 bytes form a valid aligned `AtomicU32` for `WaitOnAddress`.
     let low = unsafe { &*word.as_ptr().cast::<AtomicU32>() };
-    until(what, clock, Some(deadline), |left| {
-        match blaze_sys::windows::park(low, expected, ms(left)) {
-            Ok(blaze_sys::windows::ParkOutcome::Woken) => Ok(Once::Ready(())),
-            Ok(blaze_sys::windows::ParkOutcome::TimedOut) => Ok(Once::TimedOut),
-            Err(win) => Err(io::Error::from_raw_os_error(i32::from_ne_bytes(win.code().to_ne_bytes()))),
-        }
+    until(what, clock, Some(deadline), |left| match blaze_sys::windows::park(low, expected, ms(left)) {
+        Ok(blaze_sys::windows::ParkOutcome::Woken) => Ok(Once::Ready(())),
+        Ok(blaze_sys::windows::ParkOutcome::TimedOut) => Ok(Once::TimedOut),
+        Err(win) => Err(io::Error::from_raw_os_error(i32::from_ne_bytes(win.code().to_ne_bytes()))),
     })
 }
 
 /// Wakes every thread sleeping in [`wait_shared`] on `word` via `WakeByAddressAll`.
 pub(crate) fn wake_shared(word: &AtomicU64) {
     const {
-        assert!(
-            cfg!(target_endian = "little"),
-            "low 32 bits of AtomicU64 must sit at offset 0 for WakeByAddressAll"
-        );
+        assert!(cfg!(target_endian = "little"), "low 32 bits of AtomicU64 must sit at offset 0 for WakeByAddressAll");
     }
     // SAFETY: `word` is an aligned 8-byte `AtomicU64` on little-endian Windows; its low 4
     // bytes are the exact address passed to `WaitOnAddress` in `wait_shared`.

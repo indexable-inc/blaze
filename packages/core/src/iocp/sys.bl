@@ -24,10 +24,7 @@ use blaze_sys::windows::{
         CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFullPathNameW,
         GetVolumeInformationByHandleW, OPEN_EXISTING, SetFileCompletionNotificationModes,
     },
-    io::{
-        CreateIoCompletionPort, OVERLAPPED, OVERLAPPED_0_0, OVERLAPPED_ENTRY,
-        PostQueuedCompletionStatus,
-    },
+    io::{CreateIoCompletionPort, OVERLAPPED, OVERLAPPED_0_0, OVERLAPPED_ENTRY, PostQueuedCompletionStatus},
 };
 
 use crate::{
@@ -222,8 +219,7 @@ impl Paths {
         let bytes = text.as_bytes();
         // A name std reads as having a prefix or root of its own (which `join` puts in place of
         // the root's), or refuses, or a root that is not Unicode: made as std makes it.
-        if !self.unicode || text.contains('\0') || text.starts_with('\\') || bytes.get(1) == Some(&b':')
-        {
+        if !self.unicode || text.contains('\0') || text.starts_with('\\') || bytes.get(1) == Some(&b':') {
             // alloc: a name Windows reads as rooted, or one that fails.
             let wide = path(&self.root.join(text))?;
             self.out.clear();
@@ -265,9 +261,7 @@ fn full_path(wide: &[u16], into: &mut Vec<u16>) -> io::Result<()> {
         let room = u32::try_from(into.capacity().max(260)).map_err(io::Error::other)?;
         into.resize(room.to_usize(), 0);
         // SAFETY: a NUL-terminated path, a buffer of the length given, and no part asked for.
-        let len = unsafe {
-            GetFullPathNameW(wide.as_ptr(), room, into.as_mut_ptr(), core::ptr::null_mut())
-        };
+        let len = unsafe { GetFullPathNameW(wide.as_ptr(), room, into.as_mut_ptr(), core::ptr::null_mut()) };
         let len = len.to_usize();
         if len == 0 {
             return Err(io::Error::last_os_error());
@@ -286,28 +280,13 @@ fn full_path(wide: &[u16], into: &mut Vec<u16>) -> io::Result<()> {
 pub(super) const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 /// Open a NUL-terminated path without restricting other openers.
-pub(super) fn open_shared(
-    wide: &[u16],
-    rights: u32,
-    disposition: u32,
-    flags: u32,
-) -> io::Result<OwnedHandle> {
+pub(super) fn open_shared(wide: &[u16], rights: u32, disposition: u32, flags: u32) -> io::Result<OwnedHandle> {
     if wide.last() != Some(&0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "path missing its NUL terminator"));
     }
     // SAFETY: a NUL-terminated path; no security attributes or template. The returned
     // handle is newly owned, or an invalid handle with the last error still set.
-    owned(unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            rights,
-            SHARE_ALL,
-            core::ptr::null(),
-            disposition,
-            flags,
-            Handle::NULL,
-        )
-    })
+    owned(unsafe { CreateFileW(wide.as_ptr(), rights, SHARE_ALL, core::ptr::null(), disposition, flags, Handle::NULL) })
 }
 
 pub(super) fn open_existing(wide: &[u16], rights: u32, flags: u32) -> io::Result<OwnedHandle> {
@@ -432,10 +411,8 @@ impl Head {
         // integers and a null handle.
         let mut fresh: OVERLAPPED = unsafe { core::mem::zeroed() };
         let [a, b, c, d, e, f, g, h] = at.to_le_bytes();
-        fresh.Anonymous.Anonymous = OVERLAPPED_0_0 {
-            Offset: u32::from_le_bytes([a, b, c, d]),
-            OffsetHigh: u32::from_le_bytes([e, f, g, h]),
-        };
+        fresh.Anonymous.Anonymous =
+            OVERLAPPED_0_0 { Offset: u32::from_le_bytes([a, b, c, d]), OffsetHigh: u32::from_le_bytes([e, f, g, h]) };
         // SAFETY: `overlapped` is the first field of this head's `repr(C)` slot, aligned and
         // live while `self` is; no step of the request is in flight (every caller starts one
         // at once after this), so neither the kernel nor another thread reads or writes it.
@@ -539,8 +516,7 @@ pub(super) struct Port(OwnedHandle);
 impl Port {
     pub(super) fn new() -> io::Result<Port> {
         // SAFETY: no handle to associate; a new port, for one thread at a time.
-        let port =
-            unsafe { CreateIoCompletionPort(Handle::INVALID, Handle::NULL, 0, 1) };
+        let port = unsafe { CreateIoCompletionPort(Handle::INVALID, Handle::NULL, 0, 1) };
         Ok(Port(owned(port)?))
     }
 
@@ -635,17 +611,11 @@ mod tests {
             let count = rng.below(1000);
             let (name, used) = blaze_alloc_count::measure(|| {
                 let mut name = WideName::<128>::new();
-                name.text(r"\\.\pipe\blaze-")
-                    .number(u64::from(pid))
-                    .text("-")
-                    .number(n)
-                    .text("-out-")
-                    .number(count);
+                name.text(r"\\.\pipe\blaze-").number(u64::from(pid)).text("-").number(n).text("-out-").number(count);
                 name
             });
             assert_eq!(used.allocations, 0);
-            let wanted =
-                wide(OsStr::new(&format!(r"\\.\pipe\blaze-{pid}-{n}-out-{count}")))?;
+            let wanted = wide(OsStr::new(&format!(r"\\.\pipe\blaze-{pid}-{n}-out-{count}")))?;
             // SAFETY: the name's units, NUL-terminated within its room.
             let made = unsafe { core::slice::from_raw_parts(name.as_ptr(), wanted.len()) };
             assert_eq!(made, &wanted[..]);
@@ -669,11 +639,7 @@ mod tests {
         assert_eq!(entries[0].lpCompletionKey, KEY_WAKE);
         assert_eq!(entries[0].lpOverlapped as usize, 7);
         assert_eq!(entries[0].dwNumberOfBytesTransferred, 3);
-        assert_eq!(
-            port.take(&mut entries, Some(Deadline::PASSED), &clock)?,
-            0,
-            "the refused packet was posted"
-        );
+        assert_eq!(port.take(&mut entries, Some(Deadline::PASSED), &clock)?, 0, "the refused packet was posted");
         Ok(())
     }
 }

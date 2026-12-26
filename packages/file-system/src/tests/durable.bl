@@ -28,9 +28,9 @@ use std::num::NonZero;
 use blaze_sim::{Broke, Config, Context, Tape};
 
 use super::{control_case, path, root};
+use crate::{Content, Dir, Durable, Flushed, FsKind, How, Patch, Placed, Plant, ReadWrite};
 use blaze_disk_ledger::DiskCounts;
 use blaze_runtime::{Cx, io::Io};
-use crate::{Plant, Content, Dir, Durable, Flushed, FsKind, How, Patch, Placed, ReadWrite};
 
 const PATHS: [&str; 3] = ["a", "b", "deep/c"];
 
@@ -85,7 +85,12 @@ fn plan(tape: &Tape) -> Plan {
             match tape.int_in(0..=13u64, "act") {
                 0..=4 => Act::Publish { at, len: tape.int_in(0..=48usize, "len"), durable },
                 5 => Act::Clone { at, from: tape.int_in(0..=2usize, "from"), durable },
-                6 => Act::Copy { at, from: tape.int_in(0..=2usize, "from"), chunk: tape.int_in(1..=32usize, "chunk"), durable },
+                6 => Act::Copy {
+                    at,
+                    from: tape.int_in(0..=2usize, "from"),
+                    chunk: tape.int_in(1..=32usize, "chunk"),
+                    durable,
+                },
                 7 => Act::Derive {
                     at,
                     from: tape.int_in(0..=2usize, "from"),
@@ -235,8 +240,9 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
                 }
                 content[start..end].copy_from_slice(&bytes);
                 let patches = [Patch { at: offset, bytes: &bytes }];
-                let published =
-                    dir.publish_synced(&cx, &path(PATHS[at]), Content::patch_of(&base, &patches)).context(format_args!("act {step} ({act:?})"))?;
+                let published = dir
+                    .publish_synced(&cx, &path(PATHS[at]), Content::patch_of(&base, &patches))
+                    .context(format_args!("act {step} ({act:?})"))?;
                 took(act, published.how, How::Derived)?;
                 slots[at].changed(Some(content), Durable::Yes, Some(published.file));
             }
@@ -339,9 +345,8 @@ fn barrier_publish_never_tears_through_crashes() {
         let dir = fs.open_dir(&cx, &path("data")).expect("dir");
         dir.publish_synced(&cx, &path("state"), Content::bytes(&initial)).expect("initial synced publish");
         let before = counts(&io).expect("sim disk");
-        let published = dir
-            .publish(&cx, &path("state"), Content::bytes(&replacement), Durable::Barrier)
-            .expect("barrier publish");
+        let published =
+            dir.publish(&cx, &path("state"), Content::bytes(&replacement), Durable::Barrier).expect("barrier publish");
         assert!(matches!(published.file, Placed::Written(_)), "Barrier does not claim Flushed");
         assert_eq!(published.how, How::Written);
         let after = counts(&io).expect("sim disk");
@@ -367,5 +372,8 @@ fn barrier_publish_never_tears_through_crashes() {
             );
         }
     }
-    assert!(kept_old > 0 && kept_new > 0, "expected both old ({kept_old}) and complete new ({kept_new}) across 128 seeds");
+    assert!(
+        kept_old > 0 && kept_new > 0,
+        "expected both old ({kept_old}) and complete new ({kept_new}) across 128 seeds"
+    );
 }

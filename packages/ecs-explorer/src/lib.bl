@@ -12,6 +12,4 @@ pub mod ui;
 #[cfg(test)]
 mod tests;
 
-pub use explorer::{
-    EXPLORER_HTML, ExplorerResponse, handle_http_request, handle_request, handle_request_with_wasm,
-};
+pub use explorer::{EXPLORER_HTML, ExplorerResponse, handle_http_request, handle_request, handle_request_with_wasm};

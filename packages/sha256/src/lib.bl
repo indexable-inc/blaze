@@ -26,8 +26,11 @@
         not(any(
             all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2"),
             all(
-                target_arch = "x86_64", target_feature = "sse2",
-                target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"
+                target_arch = "x86_64",
+                target_feature = "sse2",
+                target_feature = "sha",
+                target_feature = "ssse3",
+                target_feature = "sse4.1"
             )
         ))
     ),
@@ -64,9 +67,8 @@ const X86_SHA_NI: bool = cfg!(all(
     target_feature = "sse4.1"
 ));
 
-const INITIAL: [u32; 8] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-];
+const INITIAL: [u32; 8] =
+    [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 
 fn wipe<T: Copy + Default, const N: usize>(buffer: &mut [T; N]) {
     buffer.fill(T::default());
@@ -75,14 +77,14 @@ fn wipe<T: Copy + Default, const N: usize>(buffer: &mut [T; N]) {
 }
 
 const K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+    0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+    0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+    0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+    0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+    0xc67178f2,
 ];
 
 /// The SHA-256 of `bytes`. Whole blocks are compressed in place, never copied.
@@ -189,8 +191,11 @@ impl Sha256 {
         any(
             all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2"),
             all(
-                target_arch = "x86_64", target_feature = "sse2",
-                target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"
+                target_arch = "x86_64",
+                target_feature = "sse2",
+                target_feature = "sha",
+                target_feature = "ssse3",
+                target_feature = "sse4.1"
             )
         )
     ),
@@ -201,16 +206,23 @@ fn compress(state: &mut [u32; 8], blocks: &[u8]) {
         return;
     }
     #[cfg(all(
-        not(miri), target_arch = "aarch64", target_endian = "little",
-        target_feature = "neon", target_feature = "sha2"
+        not(miri),
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        target_feature = "sha2"
     ))]
     if AARCH64_SHA2 {
         // SAFETY: AARCH64_SHA2 requires both NEON and SHA-256 across the target.
         return unsafe { aarch64::compress(state, blocks) };
     }
     #[cfg(all(
-        not(miri), target_arch = "x86_64", target_feature = "sse2",
-        target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"
+        not(miri),
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        target_feature = "sha",
+        target_feature = "ssse3",
+        target_feature = "sse4.1"
     ))]
     if X86_SHA_NI {
         // SAFETY: X86_SHA_NI requires SHA-NI, SSE2, SSSE3 (which implies SSE3) and SSE4.1.
@@ -262,8 +274,11 @@ fn portable(state: &mut [u32; 8], blocks: &[u8]) {
     any(
         all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2"),
         all(
-            target_arch = "x86_64", target_feature = "sse2",
-            target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"
+            target_arch = "x86_64",
+            target_feature = "sse2",
+            target_feature = "sha",
+            target_feature = "ssse3",
+            target_feature = "sse4.1"
         )
     )
 ))]
@@ -278,14 +293,17 @@ fn block_lanes(block: &[u8]) -> Option<[&[u8; 16]; 4]> {
 
 // The schedule reverses bytes in each little-endian word before the SHA rounds.
 #[cfg(all(
-    not(miri), target_arch = "aarch64", target_endian = "little",
-    target_feature = "neon", target_feature = "sha2"
+    not(miri),
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon",
+    target_feature = "sha2"
 ))]
 #[expect(unsafe_code, reason = "NEON loads and stores use exact slice widths on a SHA-256 capable CPU")]
 mod aarch64 {
     use core::arch::aarch64::{
-        uint8x16_t, uint32x4_t, vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8,
-        vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+        uint8x16_t, uint32x4_t, vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+        vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
     };
 
     use super::K;
@@ -391,14 +409,16 @@ mod aarch64 {
     not(miri),
     target_arch = "x86_64",
     target_feature = "sse2",
-    target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"
+    target_feature = "sha",
+    target_feature = "ssse3",
+    target_feature = "sse4.1"
 ))]
 #[expect(unsafe_code, reason = "SSE2 loads and stores use exact slice widths on a SHA-NI capable CPU")]
 mod x86 {
     use core::arch::x86_64::{
         __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_blend_epi16, _mm_loadu_si128, _mm_set_epi64x,
-        _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi8,
-        _mm_shuffle_epi32, _mm_storeu_si128,
+        _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi8, _mm_shuffle_epi32,
+        _mm_storeu_si128,
     };
 
     use super::K;
@@ -455,10 +475,8 @@ mod x86 {
                     return super::portable(state, blocks);
                 };
                 if group >= 4 {
-                    let early = _mm_add_epi32(
-                        _mm_sha256msg1_epu32(words[0], words[1]),
-                        _mm_alignr_epi8(words[3], words[2], 4),
-                    );
+                    let early =
+                        _mm_add_epi32(_mm_sha256msg1_epu32(words[0], words[1]), _mm_alignr_epi8(words[3], words[2], 4));
                     words[0] = _mm_sha256msg2_epu32(early, words[3]);
                 }
                 let mixed = _mm_add_epi32(words[0], self::words(constants));

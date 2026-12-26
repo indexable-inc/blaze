@@ -102,10 +102,13 @@ fn writable_mappings_are_confined_to_the_lent_folder() {
     driver.submit(&mut effects);
     let mut got = collect(&mut driver, &io, 2);
     got.sort_unstable_by_key(|it| it.tag.0);
-    assert!(matches!(got.as_slice(), [
+    assert!(
+        matches!(got.as_slice(), [
         Completion { tag: Tag(1), done: Done::MappedWrite(map) },
         Completion { tag: Tag(2), done: Done::Failed(why) },
-    ] if map.len() == 4 && why.0.contains("store-other/stage is outside store")), "{got:?}");
+    ] if map.len() == 4 && why.0.contains("store-other/stage is outside store")),
+        "{got:?}"
+    );
 }
 
 /// A lock taken and let go through the lent driver: the unlock names the asker's lock tag and

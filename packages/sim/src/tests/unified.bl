@@ -1,10 +1,9 @@
 //! The unified driver must satisfy both the search and the fault coverage policy.
 
 use crate::{
-    Broke, CaseFaultRecovery, Config, ErrorVariantSet, FaultSiteId, Origin, Passed, Tape,
-    UnifiedCheckPlan, UnifiedCoverageError, UnionFaultCoverage, UnionFaultSpec, UnrecoveredCase,
-    Verdict, evaluate_fault_coverage, run_unified_sim, run_unified_sim_with_recovery,
-    run_variant_seed, run_variant_seed_with_recovery,
+    Broke, CaseFaultRecovery, Config, ErrorVariantSet, FaultSiteId, Origin, Passed, Tape, UnifiedCheckPlan,
+    UnifiedCoverageError, UnionFaultCoverage, UnionFaultSpec, UnrecoveredCase, Verdict, evaluate_fault_coverage,
+    run_unified_sim, run_unified_sim_with_recovery, run_variant_seed, run_variant_seed_with_recovery,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,9 +93,8 @@ fn cases_are_grouped_by_slot_and_share_the_exact_budget() -> Result<(), UnifiedC
     for requested in [5, 6] {
         let plan = PLAN.with_cases(requested);
         assert_eq!(plan.search_config()?.cases, requested);
-        let mut order = [(0, 42), (0, 43), (1, 43), (1, 44), (2, 44)]
-            .into_iter()
-            .chain((requested == 6).then_some((2, 45)));
+        let mut order =
+            [(0, 42), (0, 43), (1, 43), (1, 44), (2, 44)].into_iter().chain((requested == 6).then_some((2, 45)));
         let report = run_unified_sim(plan, &SITE, |tape, injected| {
             let Some((idx, seed)) = order.next() else { panic!("extra case") };
             assert_eq!(injected.map(|(slot, _)| slot), Some(idx));
@@ -233,10 +231,7 @@ fn every_hit_requires_its_own_recovery() -> Result<(), UnifiedCoverageError> {
             }),
         );
         assert_eq!(evaluate_fault_coverage(plan, &report.coverage), report.coverage_check);
-        assert_eq!(
-            evaluate_fault_coverage(plan.with_require_full_recovery(false), &report.coverage),
-            Ok(()),
-        );
+        assert_eq!(evaluate_fault_coverage(plan.with_require_full_recovery(false), &report.coverage), Ok(()),);
     }
     Ok(())
 }
@@ -250,9 +245,7 @@ fn only_required_recovery_reports_the_first_miss_across_seed_wrap() -> Result<()
             &SITE,
             |tape, injected, recovery| {
                 let attempt = tape.next_u64("attempt");
-                if injected == Some((0, Fault::Busy))
-                    && attempt == Tape::seeded(u64::MAX).next_u64("attempt")
-                {
+                if injected == Some((0, Fault::Busy)) && attempt == Tape::seeded(u64::MAX).next_u64("attempt") {
                     recovery.mark_recovered();
                 }
             },
@@ -274,10 +267,7 @@ fn mismatch_rejects_before_the_first_case() {
         assert_eq!(run_unified_sim(plan, &site, |_, _| calls += 1), Err(error));
         assert_eq!(run_unified_sim_with_recovery(plan, &site, |_, _, _| calls += 1), Err(error));
         assert_eq!(run_variant_seed(plan, &site, 0, 42, |_, _| calls += 1), Err(error));
-        assert_eq!(
-            run_variant_seed_with_recovery(plan, &site, 0, 42, |_, _, _| calls += 1),
-            Err(error),
-        );
+        assert_eq!(run_variant_seed_with_recovery(plan, &site, 0, 42, |_, _, _| calls += 1), Err(error),);
         assert_eq!(calls, 0);
     }
     let mut calls = 0;

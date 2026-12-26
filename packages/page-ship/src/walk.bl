@@ -1,109 +1,134 @@
 //! First-person movement in ship space. Metres forward, to port and up.
-use crate::{Watch,cabin,deck,obstacles,planks};
 #[cfg(test)]
 use crate::gunnery;
-use math::{Aabb3,Sweep,Vec2,Vec3};
+use crate::{Watch, cabin, deck, obstacles, planks};
+use math::{Aabb3, Sweep, Vec2, Vec3};
 
 // The upper face of each original plank starts a 36-vertex solid.
 // The last step meets the wider sill at the head of the ladder.
-const STEPS:usize = 7;
-type Stairs(first:Vec3, pitch:Vec3, half:Vec3, sill:Vec3, landing:Vec3)
+const STEPS: usize = 7;
+type Stairs(first: Vec3, pitch: Vec3, half: Vec3, sill: Vec3, landing: Vec3)
 
-fn boards(x:f64) -> (usize,usize) {
-    if x<0.0 { (43356,42744) } else { (44556,43944) }
+fn boards(x: f64) -> (usize, usize) {
+    if x < 0.0 { (43356, 42744) } else { (44556, 43944) }
 }
 
 // Newel centres and the widest piece of the post, its brass cap.
 // The mesh, crew and camera all measure from the same tread.
-const CAP:f64 = 0.056;
+const CAP: f64 = 0.056;
 impl Stairs {
-    fn post(self) -> f64 { self.half.y+0.019 }
-    fn toe(self) -> f64 { self.first.x-self.first.x.signum()*0.04 }
-    fn head(self) -> f64 { self.sill.x+self.first.x.signum()*0.06 }
-    fn throat(self,radius:f64) -> f64 { self.post()-CAP-radius }
-    fn outer(self,radius:f64) -> f64 { self.post()+CAP+radius }
+    fn post(self) -> f64 {
+        self.half.y + 0.019
+    }
+    fn toe(self) -> f64 {
+        self.first.x - self.first.x.signum() * 0.04
+    }
+    fn head(self) -> f64 {
+        self.sill.x + self.first.x.signum() * 0.06
+    }
+    fn throat(self, radius: f64) -> f64 {
+        self.post() - CAP - radius
+    }
+    fn outer(self, radius: f64) -> f64 {
+        self.post() + CAP + radius
+    }
 
     // Port treads precede starboard. The last row is one continuous
     // sill across both flights.
-    fn vertex(self,row:usize,side:f64) -> usize {
-        let (step,sill) = boards(self.first.x);
-        if row>=STEPS { return sill; }
-        step+36*(row+if side<0.0 { STEPS } else { 0 })
+    fn vertex(self, row: usize, side: f64) -> usize {
+        let (step, sill) = boards(self.first.x);
+        if row >= STEPS {
+            return sill;
+        }
+        step + 36 * (row + if side < 0.0 { STEPS } else { 0 })
     }
 
     // Opposite corners, including the underside of the overhang.
-    fn board(self,row:usize,side:f64) -> Aabb3 {
-        let i = self.vertex(row,side);
-        Aabb3::new(planks::corner(i+8),planks::corner(i+4))
+    fn board(self, row: usize, side: f64) -> Aabb3 {
+        let i = self.vertex(row, side);
+        Aabb3::new(planks::corner(i + 8), planks::corner(i + 4))
     }
 
-    fn nose(self,row:usize) -> f64 {
-        let i = self.vertex(row,1.0);
-        planks::corner(if self.pitch.x<0.0 { i+4 } else { i }).x
+    fn nose(self, row: usize) -> f64 {
+        let i = self.vertex(row, 1.0);
+        planks::corner(if self.pitch.x < 0.0 { i + 4 } else { i }).x
     }
 
     // Clip out the portion covered by the next tread, including the
     // longer overhang where the sill covers the final tread's centre.
-    fn exposed(self,row:usize,side:f64) -> Aabb3 {
-        let mut b = self.board(row,side);
-        if row<STEPS {
-            let x = self.nose(row+1);
-            if self.pitch.x<0.0 { b.lo.x = x; } else { b.hi.x = x; }
+    fn exposed(self, row: usize, side: f64) -> Aabb3 {
+        let mut b = self.board(row, side);
+        if row < STEPS {
+            let x = self.nose(row + 1);
+            if self.pitch.x < 0.0 {
+                b.lo.x = x;
+            } else {
+                b.hi.x = x;
+            }
         }
         b
     }
 
     // Pitch locates the two neighbouring boards in constant time.
     // At the seam compare against the actual f32 edge in the mesh.
-    fn row(self,x:f64) -> Option<usize> {
-        if !x.is_finite() || x.abs()>self.landing.x.abs() { return None; }
-        if (x-self.sill.x).abs()<=(self.landing.x-self.sill.x).abs() { return Some(STEPS); }
-        let along = (x-self.first.x)/self.pitch.x;
-        let upper = (math::floor(along)+1.0).clamp(0.0,(STEPS-1) as f64) as usize;
-        if (x-self.nose(upper))*self.pitch.x>=0.0 { Some(upper) }
-        else { upper.checked_sub(1) }
+    fn row(self, x: f64) -> Option<usize> {
+        if !x.is_finite() || x.abs() > self.landing.x.abs() {
+            return None;
+        }
+        if (x - self.sill.x).abs() <= (self.landing.x - self.sill.x).abs() {
+            return Some(STEPS);
+        }
+        let along = (x - self.first.x) / self.pitch.x;
+        let upper = (math::floor(along) + 1.0).clamp(0.0, (STEPS - 1) as f64) as usize;
+        if (x - self.nose(upper)) * self.pitch.x >= 0.0 { Some(upper) } else { upper.checked_sub(1) }
     }
 }
 
-fn stairs(x:f64) -> Stairs {
-    let (step,cap) = boards(x);
-    let center = |i| (planks::corner(i)+planks::corner(i+4))*0.5;
+fn stairs(x: f64) -> Stairs {
+    let (step, cap) = boards(x);
+    let center = |i| (planks::corner(i) + planks::corner(i + 4)) * 0.5;
     let first = center(step);
-    let pitch = (center(step+36*(STEPS-1))-first)*(1.0/(STEPS-1) as f64);
-    let half = first-planks::corner(step);
+    let pitch = (center(step + 36 * (STEPS - 1)) - first) * (1.0 / (STEPS - 1) as f64);
+    let half = first - planks::corner(step);
     let sill = center(cap);
-    let landing = planks::corner(if x<0.0 { cap } else { cap+4 });
-    Stairs(first:first,pitch:pitch,half:half,sill:sill,landing:landing)
+    let landing = planks::corner(if x < 0.0 { cap } else { cap + 4 });
+    Stairs(first: first, pitch: pitch, half: half, sill: sill, landing: landing)
 }
 
 /// Metres along a stringer between successive steps.
-pub fn step_pitch(x:f64) -> f64 { stairs(x).pitch.length() }
+pub fn step_pitch(x: f64) -> f64 {
+    stairs(x).pitch.length()
+}
 
 /// Highest tread or landing under a foot in ship space. Overlapping
 /// noses always bear the foot on the upper of two planks.
-pub fn tread(x:f64, y:f64) -> Option<f64> {
+pub fn tread(x: f64, y: f64) -> Option<f64> {
     let s = stairs(x);
-    if !y.is_finite() || (y.abs()-s.first.y).abs()>s.half.y { return None; }
-    Some(planks::corner(s.vertex(s.row(x)?,y)).z)
+    if !y.is_finite() || (y.abs() - s.first.y).abs() > s.half.y {
+        return None;
+    }
+    Some(planks::corner(s.vertex(s.row(x)?, y)).z)
 }
 
 // The paired gangways follow the same routes on both sides of the ship.
-fn flight(x:f64) -> (deck::Point,deck::Point) {
-    let first = if x<0.0 { 245 } else { 249 };
-    (deck::node(first),deck::node(first+1))
+fn flight(x: f64) -> (deck::Point, deck::Point) {
+    let first = if x < 0.0 { 245 } else { 249 };
+    (deck::node(first), deck::node(first + 1))
 }
 
-const LIP:f64 = 0.70;
-const SILL:f64 = 1.14;
-const PASSAGE:f64 = 0.56;
+const LIP: f64 = 0.70;
+const SILL: f64 = 1.14;
+const PASSAGE: f64 = 0.56;
 
-fn first(best:Option<Sweep>, hit:Option<Sweep>, delta:Vec2) -> Option<Sweep> {
+fn first(best: Option<Sweep>, hit: Option<Sweep>, delta: Vec2) -> Option<Sweep> {
     if let Some(h) = hit {
         // At rest recover from the deepest overlap. In motion leave a
         // way out of it, even if another sailor has walked into us.
-        if delta==Vec2::ZERO {
-            if h.depth>0.0 && best.is_none_or(|old| h.depth>old.depth) { return Some(h); }
-        } else if h.normal.dot(delta)<0.0 && best.is_none_or(|old| h.time<old.time) {
+        if delta == Vec2::ZERO {
+            if h.depth > 0.0 && best.is_none_or(|old| h.depth > old.depth) {
+                return Some(h);
+            }
+        } else if h.normal.dot(delta) < 0.0 && best.is_none_or(|old| h.time < old.time) {
             return Some(h);
         }
     }
@@ -112,30 +137,36 @@ fn first(best:Option<Sweep>, hit:Option<Sweep>, delta:Vec2) -> Option<Sweep> {
 
 // Sweep the real radius around the newels. The rounded approach matters
 // where the forward gun leaves little room at the bottom of the stairs.
-fn gangway(start:Vec2, delta:Vec2) -> Option<Sweep> {
+fn gangway(start: Vec2, delta: Vec2) -> Option<Sweep> {
     let mut best = None;
-    let end = start+delta;
+    let end = start + delta;
     let radius = obstacles::RADIUS;
-    for sign in [-1.0,1.0] {
-        let ([low,_,_],[high,_,_]) = flight(sign);
-        let span = high-low;
-        let a = low+LIP*span+sign*radius;
-        let b = low+SILL*span-sign*radius;
-        if start.x.max(end.x)<low.min(b)-radius || start.x.min(end.x)>low.max(b)+radius { continue; }
+    for sign in [-1.0, 1.0] {
+        let ([low, _, _], [high, _, _]) = flight(sign);
+        let span = high - low;
+        let a = low + LIP * span + sign * radius;
+        let b = low + SILL * span - sign * radius;
+        if start.x.max(end.x) < low.min(b) - radius || start.x.min(end.x) > low.max(b) + radius {
+            continue;
+        }
         let s = stairs(sign);
         let lane = s.first.y;
-        let toe = s.toe()-sign*CAP;
-        let head = s.head()+sign*CAP;
-        let inner = lane-s.throat(0.0);
-        let outer = lane+s.throat(0.0);
+        let toe = s.toe() - sign * CAP;
+        let head = s.head() + sign * CAP;
+        let inner = lane - s.throat(0.0);
+        let outer = lane + s.throat(0.0);
         let width = s.outer(0.0);
-        for (x0,x1,y0,y1) in [
-            (toe,head,lane-width,inner),(toe,head,outer,lane+width),
-            (toe,head,-inner,width-lane),(toe,head,-lane-width,-outer),
-            (a,b,-inner,inner),(a,b,outer,6.0),(a,b,-6.0,-outer),
+        for (x0, x1, y0, y1) in [
+            (toe, head, lane - width, inner),
+            (toe, head, outer, lane + width),
+            (toe, head, -inner, width - lane),
+            (toe, head, -lane - width, -outer),
+            (a, b, -inner, inner),
+            (a, b, outer, 6.0),
+            (a, b, -6.0, -outer),
         ] {
-            let bounds = Aabb3::new(Vec3::new(x0.min(x1),y0,0.0),Vec3::new(x0.max(x1),y1,0.0));
-            best = first(best,bounds.sweep_disc(start,delta,radius),delta);
+            let bounds = Aabb3::new(Vec3::new(x0.min(x1), y0, 0.0), Vec3::new(x0.max(x1), y1, 0.0));
+            best = first(best, bounds.sweep_disc(start, delta, radius), delta);
         }
     }
     best
@@ -143,131 +174,171 @@ fn gangway(start:Vec2, delta:Vec2) -> Option<Sweep> {
 
 /// Height of the planking at the walker's feet. A missing surface marks
 /// the rail, a bulkhead or the shoulder clearance around a fitting.
-pub fn floor(x:f64, y:f64) -> Option<f64> {
+pub fn floor(x: f64, y: f64) -> Option<f64> {
     let beam = y.abs();
-    if !(-18.2..16.0).contains(&x) || !y.is_finite() || beam > deck::rail(x) { return None; }
-    if gangway(Vec2::new(x,y),Vec2::ZERO).is_some() { return None; }
+    if !(-18.2..16.0).contains(&x) || !y.is_finite() || beam > deck::rail(x) {
+        return None;
+    }
+    if gangway(Vec2::new(x, y), Vec2::ZERO).is_some() {
+        return None;
+    }
 
     // Follow a continuous ramp between the actual planks under both
     // landings. Feet use individual treads, the camera need not bob.
-    let ([low,lane,_],[high,_,_]) = flight(x);
-    let along = (x-low)/(high-low);
-    let across = (beam-lane).abs();
+    let ([low, lane, _], [high, _, _]) = flight(x);
+    let along = (x - low) / (high - low);
+    let across = (beam - lane).abs();
     if along >= 0.0 && along <= 1.0 && across <= stairs(x).post() {
-        let bottom = planks::height(low,y)?;
-        let top = planks::height(high,y)?;
-        return Some(bottom+(top-bottom)*along);
+        let bottom = planks::height(low, y)?;
+        let top = planks::height(high, y)?;
+        return Some(bottom + (top - bottom) * along);
     }
-    if obstacles::sweep(Vec3::new(x,y,0.0),Vec2::ZERO,obstacles::RADIUS).is_some() { return None; }
-    planks::height(x,y)
+    if obstacles::sweep(Vec3::new(x, y, 0.0), Vec2::ZERO, obstacles::RADIUS).is_some() {
+        return None;
+    }
+    planks::height(x, y)
 }
 
-#[derive(Clone,Copy)]
-pub type Walker(x:f64, y:f64, z:f64, yaw:f64, vx:f64, vy:f64, spin:f64, inside:bool)
+#[derive(Clone, Copy)]
+pub type Walker(x: f64, y: f64, z: f64, yaw: f64, vx: f64, vy: f64, spin: f64, inside: bool)
 
 impl Default for Walker {
     fn default() -> Self {
         // Stand abaft the wheel looking along the port gangway.
-        let (x,y) = (-16.6,1.9);
-        Self { x, y, z:planks::height(x,y).unwrap(), yaw:0.0, vx:0.0, vy:0.0, spin:0.0, inside:false }
+        let (x, y) = (-16.6, 1.9);
+        Self { x, y, z: planks::height(x, y).unwrap(), yaw: 0.0, vx: 0.0, vy: 0.0, spin: 0.0, inside: false }
     }
 }
 
 impl Walker {
     /// Start at the cabin door looking aft across the chart to the stern lights.
     pub fn cabin() -> Self {
-        Self { x:-15.58, y:0.0, z:cabin::FLOOR, yaw:core::f64::consts::PI,
-            vx:0.0, vy:0.0, spin:0.0, inside:true }
+        Self {
+            x: -15.58,
+            y: 0.0,
+            z: cabin::FLOOR,
+            yaw: core::f64::consts::PI,
+            vx: 0.0,
+            vy: 0.0,
+            spin: 0.0,
+            inside: true,
+        }
     }
 
-    fn surface(self, x:f64, y:f64, room:&mut cabin::Interior<'_>) -> Result<Option<f64>,ecs::EcsError> {
-        if !self.inside { return Ok(floor(x,y)); }
-        Ok(room.walkable(x,y)?.then_some(cabin::FLOOR))
+    fn surface(self, x: f64, y: f64, room: &mut cabin::Interior<'_>) -> Result<Option<f64>, ecs::EcsError> {
+        if !self.inside {
+            return Ok(floor(x, y));
+        }
+        Ok(room.walkable(x, y)?.then_some(cabin::FLOOR))
     }
 
-    pub fn eye(self) -> [f64;3] { [self.x,self.y,self.z+1.62] }
+    pub fn eye(self) -> [f64; 3] {
+        [self.x, self.y, self.z + 1.62]
+    }
 
     /// Signed controls. Positive forward is ahead. Positive side and
     /// turn go to port. Yaw is measured in radians from the bow.
-    pub fn advance(mut self, dt:f64, forward:f64, side:f64, turn:f64, crew:Watch,
-        room:&mut cabin::Interior<'_>) -> Result<(),ecs::EcsError> {
-        if dt<=0.0 || !dt.is_finite() || !forward.is_finite() || !side.is_finite() || !turn.is_finite() {
+    pub fn advance(
+        mut self,
+        dt: f64,
+        forward: f64,
+        side: f64,
+        turn: f64,
+        crew: Watch,
+        room: &mut cabin::Interior<'_>,
+    ) -> Result<(), ecs::EcsError> {
+        if dt <= 0.0 || !dt.is_finite() || !forward.is_finite() || !side.is_finite() || !turn.is_finite() {
             return Ok(());
         }
-        if let Some(hit) = self.sailors(Vec2::ZERO,crew) {
-            let escape = hit.normal*hit.depth.min(0.5*dt).min(0.019);
-            self.slide(escape,crew,mut *room)?;
+        if let Some(hit) = self.sailors(Vec2::ZERO, crew) {
+            let escape = hit.normal * hit.depth.min(0.5 * dt).min(0.019);
+            self.slide(escape, crew, mut *room)?;
         }
-        if forward==0.0 && side==0.0 && turn==0.0
-            && self.vx.abs()+self.vy.abs()+self.spin.abs()<1e-6 { return Ok(()); }
+        if forward == 0.0 && side == 0.0 && turn == 0.0 && self.vx.abs() + self.vy.abs() + self.spin.abs() < 1e-6 {
+            return Ok(());
+        }
         // A resumed tab cannot leap a rail. Substep even at low frame
         // rates, so a single accepted step travels at most two centimetres.
         let time = dt.min(0.2);
-        let steps = math::ceil(time*120.0) as usize;
-        let h = time/steps as f64;
-        let ease = physics::response(15.0,h);
+        let steps = math::ceil(time * 120.0) as usize;
+        let h = time / steps as f64;
+        let ease = physics::response(15.0, h);
         let pace = if self.inside { 1.27 } else { 2.3 };
-        let scale = pace/math::sqrt(forward*forward+side*side).max(1.0);
+        let scale = pace / math::sqrt(forward * forward + side * side).max(1.0);
         for _ in 0..steps {
-            self.spin += (turn.clamp(-1.0,1.0)*1.95-self.spin)*ease;
-            self.yaw += h*self.spin;
-            let (s,c) = math::sin_cos(self.yaw);
-            self.vx += ((forward*c-side*s)*scale-self.vx)*ease;
-            self.vy += ((forward*s+side*c)*scale-self.vy)*ease;
-            self.stride(self.vx*h,self.vy*h,crew,mut *room)?;
+            self.spin += (turn.clamp(-1.0, 1.0) * 1.95 - self.spin) * ease;
+            self.yaw += h * self.spin;
+            let (s, c) = math::sin_cos(self.yaw);
+            self.vx += ((forward * c - side * s) * scale - self.vx) * ease;
+            self.vy += ((forward * s + side * c) * scale - self.vy) * ease;
+            self.stride(self.vx * h, self.vy * h, crew, mut *room)?;
         }
         Ok(())
     }
 
-    fn sailors(self, delta:Vec2, crew:Watch) -> Option<Sweep> {
-        if self.inside || crew.n==0 { return None; }
-        let start = Vec2::new(self.x,self.y);
+    fn sailors(self, delta: Vec2, crew: Watch) -> Option<Sweep> {
+        if self.inside || crew.n == 0 {
+            return None;
+        }
+        let start = Vec2::new(self.x, self.y);
         let mut best = None;
         for hand in crew.hands.iter() {
-            if hand.away || hand.hidden { continue; }
-            let [x,y,z] = hand.path.at;
-            let p = Vec3::new(x+hand.offset[0],y+hand.offset[1],z);
-            if (z-self.z).abs()>1.25 || (self.x-p.x).abs()>PASSAGE+delta.x.abs()
-                || (self.y-p.y).abs()>PASSAGE+delta.y.abs() { continue; }
-            best = first(best,Aabb3::new(p,p).sweep_disc(start,delta,PASSAGE),delta);
+            if hand.away || hand.hidden {
+                continue;
+            }
+            let [x, y, z] = hand.path.at;
+            let p = Vec3::new(x + hand.offset[0], y + hand.offset[1], z);
+            if (z - self.z).abs() > 1.25
+                || (self.x - p.x).abs() > PASSAGE + delta.x.abs()
+                || (self.y - p.y).abs() > PASSAGE + delta.y.abs()
+            {
+                continue;
+            }
+            best = first(best, Aabb3::new(p, p).sweep_disc(start, delta, PASSAGE), delta);
         }
         best
     }
 
-    fn contact(self, delta:Vec2, crew:Watch, room:&mut cabin::Interior<'_>) -> Result<Option<Sweep>,ecs::EcsError> {
-        let start = Vec2::new(self.x,self.y);
-        let mut best = self.sailors(delta,crew);
+    fn contact(self, delta: Vec2, crew: Watch, room: &mut cabin::Interior<'_>) -> Result<Option<Sweep>, ecs::EcsError> {
+        let start = Vec2::new(self.x, self.y);
+        let mut best = self.sailors(delta, crew);
         if self.inside {
             // Same live, already padded footprints as Interior::walkable.
             let floor = room.floor;
-            room.objects.0.each_with_entity::<(&scene_physics::Body,&scene_physics::Collider)>(|id,(body,shape)| {
-                if id!=floor && (body.center.z-self.z).abs()<=shape.half.z {
-                    let bounds = Aabb3::new(body.center-shape.half,body.center+shape.half);
-                    best = first(best,bounds.sweep_disc(start,delta,0.0),delta);
-                }
-            })?;
+            room.objects.0.each_with_entity::<(&scene_physics::Body, &scene_physics::Collider)>(
+                |id, (body, shape)| {
+                    if id != floor && (body.center.z - self.z).abs() <= shape.half.z {
+                        let bounds = Aabb3::new(body.center - shape.half, body.center + shape.half);
+                        best = first(best, bounds.sweep_disc(start, delta, 0.0), delta);
+                    }
+                },
+            )?;
         } else {
-            let foot = Vec3::new(self.x,self.y,self.z);
-            best = first(best,obstacles::sweep(foot,delta,obstacles::RADIUS),delta);
-            best = first(best,gangway(start,delta),delta);
+            let foot = Vec3::new(self.x, self.y, self.z);
+            best = first(best, obstacles::sweep(foot, delta, obstacles::RADIUS), delta);
+            best = first(best, gangway(start, delta), delta);
         }
         Ok(best)
     }
 
-    fn slide(mut self, displacement:Vec2, crew:Watch,room:&mut cabin::Interior<'_>) -> Result<bool,ecs::EcsError> {
+    fn slide(mut self, displacement: Vec2, crew: Watch, room: &mut cabin::Interior<'_>) -> Result<bool, ecs::EcsError> {
         let mut delta = displacement;
         let mut moved = false;
         for _ in 0..4 {
             let distance = delta.length();
-            if distance<1e-8 { return Ok(true); }
-            let Some(hit) = self.contact(delta,crew,mut *room)? else {
-                return Ok(self.try_step(delta.x,delta.y,mut *room)? || moved);
+            if distance < 1e-8 {
+                return Ok(true);
+            }
+            let Some(hit) = self.contact(delta, crew, mut *room)? else {
+                return Ok(self.try_step(delta.x, delta.y, mut *room)? || moved);
             };
             // Stop just short of the inclusive cabin footprints. Recast
             // the tangent to avoid crossing a second object at a corner.
-            let step = delta*(hit.time-1e-6/distance).max(0.0);
-            if step!=Vec2::ZERO {
-                if !self.try_step(step.x,step.y,mut *room)? { return Ok(moved); }
+            let step = delta * (hit.time - 1e-6 / distance).max(0.0);
+            if step != Vec2::ZERO {
+                if !self.try_step(step.x, step.y, mut *room)? {
+                    return Ok(moved);
+                }
                 moved = true;
             }
             delta = hit.slide(delta);
@@ -275,27 +346,35 @@ impl Walker {
         Ok(moved)
     }
 
-    fn stride(mut self, dx:f64, dy:f64, crew:Watch,room:&mut cabin::Interior<'_>) -> Result<(),ecs::EcsError> {
-        if self.slide(Vec2::new(dx,dy),crew,mut *room)? { return Ok(()); }
+    fn stride(mut self, dx: f64, dy: f64, crew: Watch, room: &mut cabin::Interior<'_>) -> Result<(), ecs::EcsError> {
+        if self.slide(Vec2::new(dx, dy), crew, mut *room)? {
+            return Ok(());
+        }
         // Curved hull and unsupported planking still reject the endpoint.
         // Sweep each alternative too, never bypassing a sailor or fitting.
-        if dx!=0.0 && dy!=0.0 && !self.slide(Vec2::new(dx,0.0),crew,mut *room)? {
-            self.slide(Vec2::new(0.0,dy),crew,mut *room)?;
+        if dx != 0.0 && dy != 0.0 && !self.slide(Vec2::new(dx, 0.0), crew, mut *room)? {
+            self.slide(Vec2::new(0.0, dy), crew, mut *room)?;
         }
         Ok(())
     }
 
-    fn try_step(mut self, dx:f64, dy:f64,room:&mut cabin::Interior<'_>) -> Result<bool,ecs::EcsError> {
-        let Some(mut z) = self.surface(self.x+dx,self.y+dy,mut *room)? else { return Ok(false); };
-        let rise = z-self.z;
-        if rise.abs()>0.06 { return Ok(false); }
+    fn try_step(mut self, dx: f64, dy: f64, room: &mut cabin::Interior<'_>) -> Result<bool, ecs::EcsError> {
+        let Some(mut z) = self.surface(self.x + dx, self.y + dy, mut *room)? else {
+            return Ok(false);
+        };
+        let rise = z - self.z;
+        if rise.abs() > 0.06 {
+            return Ok(false);
+        }
         // Measure speed along the surface, including the deck camber.
-        let run = dx*dx+dy*dy;
-        let fraction = if run>0.0 { math::sqrt(run/(run+rise*rise)) } else { 1.0 };
-        let x = self.x+dx*fraction;
-        let y = self.y+dy*fraction;
-        if fraction<1.0 {
-            let Some(height) = self.surface(x,y,mut *room)? else { return Ok(false); };
+        let run = dx * dx + dy * dy;
+        let fraction = if run > 0.0 { math::sqrt(run / (run + rise * rise)) } else { 1.0 };
+        let x = self.x + dx * fraction;
+        let y = self.y + dy * fraction;
+        if fraction < 1.0 {
+            let Some(height) = self.surface(x, y, mut *room)? else {
+                return Ok(false);
+            };
             z = height;
         }
         self.x = x;
@@ -312,28 +391,28 @@ fn cabin_passages_reach_both_sides_of_the_chart_table() {
     let mut room = with alloc = store.handle() { cabin::Interior::new().unwrap() };
     let used = pool.used();
     let crew = Watch::default();
-    for side in [-1.0,1.0] {
+    for side in [-1.0, 1.0] {
         let mut w = Walker::cabin();
-        let mut go = |forward:f64,across:f64,steps:usize| {
+        let mut go = |forward: f64, across: f64, steps: usize| {
             for _ in 0..steps {
-                w.advance(1.0/60.0,forward,across,0.0,crew,mut room).unwrap();
+                w.advance(1.0 / 60.0, forward, across, 0.0, crew, mut room).unwrap();
             }
             w.eye()
         };
-        let [x,_,z] = go(1.0,0.0,150);
-        assert!(x> -17.58 && x< -17.25 && (z-3.09).abs()<0.001);
-        let [_,y,_] = go(0.0,side,78);
-        assert!(y.abs()>1.49 && y.abs()<1.85);
-        let [x,_,_] = go(1.0,0.0,150);
-        assert!(x> -19.20 && x< -18.65);
-        let [_,y,_] = go(0.0,-side,90);
-        assert!(y.abs()>=1.49);
-        let [x,_,_] = go(-1.0,0.0,260);
-        assert!(x< -15.15 && x> -15.6);
-        let [_,y,_] = go(0.0,side,120);
-        assert!(y.abs()>1.75 && y.abs()<2.0);
+        let [x, _, z] = go(1.0, 0.0, 150);
+        assert!(x > -17.58 && x < -17.25 && (z - 3.09).abs() < 0.001);
+        let [_, y, _] = go(0.0, side, 78);
+        assert!(y.abs() > 1.49 && y.abs() < 1.85);
+        let [x, _, _] = go(1.0, 0.0, 150);
+        assert!(x > -19.20 && x < -18.65);
+        let [_, y, _] = go(0.0, -side, 90);
+        assert!(y.abs() >= 1.49);
+        let [x, _, _] = go(-1.0, 0.0, 260);
+        assert!(x < -15.15 && x > -15.6);
+        let [_, y, _] = go(0.0, side, 120);
+        assert!(y.abs() > 1.75 && y.abs() < 2.0);
     }
-    assert_eq!(pool.used(),used);
+    assert_eq!(pool.used(), used);
 }
 
 #[cfg(test)]
@@ -347,14 +426,14 @@ fn long_steps_stop_at_a_sailor_and_an_idle_walker_yields_gradually() {
     let mut crew = Watch::default();
     let mut w = Walker::default();
     crew.n = 1;
-    let x = w.x+0.8;
-    crew.hands[0].path.at = [x,w.y,w.z];
-    w.stride(1.7,0.0,crew,mut room).unwrap();
-    assert!(w.x<=x-PASSAGE && w.x>x-PASSAGE-0.01);
+    let x = w.x + 0.8;
+    crew.hands[0].path.at = [x, w.y, w.z];
+    w.stride(1.7, 0.0, crew, mut room).unwrap();
+    assert!(w.x <= x - PASSAGE && w.x > x - PASSAGE - 0.01);
     let stopped = w.x;
-    crew.hands[0].path.at[0] = stopped+0.5;
-    w.advance(0.05,0.0,0.0,0.0,crew,mut room).unwrap();
-    assert!(w.x<stopped && w.x>=stopped-0.02);
+    crew.hands[0].path.at[0] = stopped + 0.5;
+    w.advance(0.05, 0.0, 0.0, 0.0, crew, mut room).unwrap();
+    assert!(w.x < stopped && w.x >= stopped - 0.02);
 }
 
 #[test]
@@ -362,17 +441,17 @@ fn a_clear_destination_does_not_allow_crossing_the_chart_or_stringers() {
     let mut room = test_room();
     let crew = Watch::default();
     let mut w = Walker::cabin();
-    assert!(room.walkable(w.x-2.0,1.65).unwrap());
-    w.stride(-2.0,1.65,crew,mut room).unwrap();
-    assert!((w.x+17.32).abs()<0.0001 && (w.y-1.65).abs()<0.0001);
-    for side in [-1.0,1.0] {
-        let start = Vec2::new(-7.35,side*1.4);
-        let delta = Vec2::new(0.0,side*1.6);
-        let hit = gangway(start,delta).unwrap();
-        let stop = start+delta*hit.time;
+    assert!(room.walkable(w.x - 2.0, 1.65).unwrap());
+    w.stride(-2.0, 1.65, crew, mut room).unwrap();
+    assert!((w.x + 17.32).abs() < 0.0001 && (w.y - 1.65).abs() < 0.0001);
+    for side in [-1.0, 1.0] {
+        let start = Vec2::new(-7.35, side * 1.4);
+        let delta = Vec2::new(0.0, side * 1.6);
+        let hit = gangway(start, delta).unwrap();
+        let stop = start + delta * hit.time;
         let s = stairs(start.x);
-        assert!((stop.y.abs()+s.outer(obstacles::RADIUS)-s.first.y).abs()<1e-6);
-        assert_eq!(hit.slide(delta),Vec2::ZERO);
+        assert!((stop.y.abs() + s.outer(obstacles::RADIUS) - s.first.y).abs() < 1e-6);
+        assert_eq!(hit.slide(delta), Vec2::ZERO);
     }
 }
 
@@ -380,66 +459,71 @@ fn a_clear_destination_does_not_allow_crossing_the_chart_or_stringers() {
 fn moving_a_fitting_opens_the_passage_but_does_not_move_the_floor() {
     let mut room = test_room();
     let walker = Walker::cabin();
-    assert_eq!(room.objects.0.parent_children_slice(room.floor).len(),6);
-    assert_eq!(walker.surface(-18.0,0.0,mut room).unwrap(),None);
+    assert_eq!(room.objects.0.parent_children_slice(room.floor).len(), 6);
+    assert_eq!(walker.surface(-18.0, 0.0, mut room).unwrap(), None);
     let floor = room.floor;
-    room.objects.0.each_with_entity::<&mut scene_physics::Body>(|id, body| {
-        if id != floor { body.center.y += 5.0; }
-    }).unwrap();
-    assert_eq!(walker.surface(-18.0,0.0,mut room).unwrap(),Some(cabin::FLOOR));
-    assert_eq!(walker.surface(-20.0,0.0,mut room).unwrap(),None);
+    room.objects
+        .0
+        .each_with_entity::<&mut scene_physics::Body>(|id, body| {
+            if id != floor {
+                body.center.y += 5.0;
+            }
+        })
+        .unwrap();
+    assert_eq!(walker.surface(-18.0, 0.0, mut room).unwrap(), Some(cabin::FLOOR));
+    assert_eq!(walker.surface(-20.0, 0.0, mut room).unwrap(), None);
 }
 
 #[test]
 fn soles_land_on_the_exposed_nose_of_every_tread() {
-    for (cap,first) in [(42744,43356),(43944,44556)] {
+    for (cap, first) in [(42744, 43356), (43944, 44556)] {
         for side in 0..2 {
             let mut previous = None;
             for i in 0..STEPS {
-                let raw = first+(side*STEPS+i)*36;
+                let raw = first + (side * STEPS + i) * 36;
                 let a = planks::corner(raw);
-                let b = planks::corner(raw+4);
-                let center = (a+b)*0.5;
-                let x = center.x-center.x.signum()*0.08;
-                let top = tread(x,center.y).unwrap();
-                assert!((top-a.z).abs()<1e-6);
+                let b = planks::corner(raw + 4);
+                let center = (a + b) * 0.5;
+                let x = center.x - center.x.signum() * 0.08;
+                let top = tread(x, center.y).unwrap();
+                assert!((top - a.z).abs() < 1e-6);
                 if let Some(old) = previous {
-                    let delta:Vec3 = center-old;
-                    assert!((step_pitch(x)-delta.length()).abs()<1e-6);
+                    let delta: Vec3 = center - old;
+                    assert!((step_pitch(x) - delta.length()).abs() < 1e-6);
                 }
                 previous = Some(center);
             }
-            let sill = (planks::corner(cap)+planks::corner(cap+4))*0.5;
+            let sill = (planks::corner(cap) + planks::corner(cap + 4)) * 0.5;
             let y = previous.unwrap().y;
-            assert_eq!(tread(sill.x,y),Some(sill.z));
-            assert_eq!(tread(sill.x,y+0.50),None);
+            assert_eq!(tread(sill.x, y), Some(sill.z));
+            assert_eq!(tread(sill.x, y + 0.50), None);
         }
     }
-    assert_eq!(tread(0.0,2.2),None);
+    assert_eq!(tread(0.0, 2.2), None);
 }
 
 #[test]
 fn all_four_stairs_connect_the_decks_without_a_drop() {
-    for end in [-1.0,1.0] {
-        for side in [-1.0,1.0] {
-            let mut z = planks::height(end*6.65,side*2.2).unwrap();
-            let ([start,_,_],[finish,_,_]) = flight(end);
+    for end in [-1.0, 1.0] {
+        for side in [-1.0, 1.0] {
+            let mut z = planks::height(end * 6.65, side * 2.2).unwrap();
+            let ([start, _, _], [finish, _, _]) = flight(end);
             for i in 0..130 {
-                let x = end*(6.65+0.02*i as f64);
-                let next = floor(x,side*2.2).unwrap();
-                assert!((next-z).abs()<0.03);
-                if x.abs()>start.abs() && x.abs()<finish.abs() {
-                    assert!(next>z);
+                let x = end * (6.65 + 0.02 * i as f64);
+                let next = floor(x, side * 2.2).unwrap();
+                assert!((next - z).abs() < 0.03);
+                if x.abs() > start.abs() && x.abs() < finish.abs() {
+                    assert!(next > z);
                 } else {
-                    assert!((next-planks::height(x,side*2.2).unwrap()).abs()<1e-6);
+                    assert!((next - planks::height(x, side * 2.2).unwrap()).abs() < 1e-6);
                 }
                 z = next;
             }
-            assert!(z>3.6);
+            assert!(z > 3.6);
         }
     }
-    assert_eq!(floor(8.2,0.0),None);
-    assert_eq!(floor(-8.3,0.0),None);
+    assert_eq!(floor(8.2, 0.0), None);
+    assert_eq!(floor(-8.3, 0.0), None);
 }
 
 #[test]
@@ -447,21 +531,25 @@ fn a_clear_walk_can_cross_both_gangways_and_return() {
     let mut room = test_room();
     let crew = Watch::default();
     let mut w = Walker::default();
-    assert_eq!(Some(w.z),floor(w.x,w.y));
+    assert_eq!(Some(w.z), floor(w.x, w.y));
     let mut low = w.eye();
     let mut last = w.eye()[2];
     for _ in 0..900 {
-        w.advance(1.0/60.0,1.0,0.0,0.0,crew,mut room).unwrap();
+        w.advance(1.0 / 60.0, 1.0, 0.0, 0.0, crew, mut room).unwrap();
         let z = w.eye()[2];
-        if z<low[2] { low = w.eye(); }
-        assert!((z-last).abs()<0.031,"at {} from {last} to {z}",w.x);
+        if z < low[2] {
+            low = w.eye();
+        }
+        assert!((z - last).abs() < 0.031, "at {} from {last} to {z}", w.x);
         last = z;
     }
-    assert!((low[2]-1.62-planks::height(6.7,low[1]).unwrap()).abs()<0.001);
-    assert!(w.x>11.0 && w.z>3.6);
-    for _ in 0..220 { w.advance(0.1,-1.0,0.0,0.0,crew,mut room).unwrap(); }
-    assert!(w.x< -18.1 && w.x>= -18.2);
-    assert_eq!(Some(w.z),floor(w.x,w.y));
+    assert!((low[2] - 1.62 - planks::height(6.7, low[1]).unwrap()).abs() < 0.001);
+    assert!(w.x > 11.0 && w.z > 3.6);
+    for _ in 0..220 {
+        w.advance(0.1, -1.0, 0.0, 0.0, crew, mut room).unwrap();
+    }
+    assert!(w.x < -18.1 && w.x >= -18.2);
+    assert_eq!(Some(w.z), floor(w.x, w.y));
 }
 
 #[test]
@@ -469,18 +557,24 @@ fn the_rail_holds_and_a_diagonal_input_slides_along_it() {
     let mut room = test_room();
     let crew = Watch::default();
     let mut w = Walker::default();
-    for _ in 0..100 { w.advance(0.05,0.0,1.0,0.0,crew,mut room).unwrap(); }
-    assert!(w.y>2.8 && w.y<=deck::rail(w.x));
+    for _ in 0..100 {
+        w.advance(0.05, 0.0, 1.0, 0.0, crew, mut room).unwrap();
+    }
+    assert!(w.y > 2.8 && w.y <= deck::rail(w.x));
     let x = w.x;
-    for _ in 0..20 { w.advance(0.05,1.0,1.0,0.0,crew,mut room).unwrap(); }
-    assert!(w.x>x+1.0 && w.y<=deck::rail(w.x));
-    for (x,y) in [(-15.9,0.0),(-12.8,0.0),(-11.0,0.0),(-5.8,0.0),(-3.6,0.0),
-        (-0.5,0.0),(4.7,0.0),(8.75,0.0),(10.2,0.0),(12.7,0.0)] {
-        assert_eq!(floor(x,y),None);
+    for _ in 0..20 {
+        w.advance(0.05, 1.0, 1.0, 0.0, crew, mut room).unwrap();
+    }
+    assert!(w.x > x + 1.0 && w.y <= deck::rail(w.x));
+    for (x, y) in [
+        (-15.9, 0.0), (-12.8, 0.0), (-11.0, 0.0), (-5.8, 0.0), (-3.6, 0.0), (-0.5, 0.0), (4.7, 0.0), (8.75, 0.0),
+        (10.2, 0.0), (12.7, 0.0),
+    ] {
+        assert_eq!(floor(x, y), None);
     }
     for i in 0..gunnery::DECK {
         let gun = gunnery::breech(i);
-        assert_eq!(floor(gun.x,gun.y),None);
+        assert_eq!(floor(gun.x, gun.y), None);
     }
 }
 
@@ -490,18 +584,24 @@ fn turn_and_strafe_follow_the_clock_and_release_eases_to_rest() {
     let crew = Watch::default();
     let mut slow = Walker::default();
     let mut fast = Walker::default();
-    for _ in 0..18 { slow.advance(1.0/30.0,1.0,0.5,0.6,crew,mut room).unwrap(); }
-    for _ in 0..72 { fast.advance(1.0/120.0,1.0,0.5,0.6,crew,mut room).unwrap(); }
-    assert!(slow.yaw>0.5 && slow.yaw<0.8 && slow.y>2.2);
-    assert!(deck::distance(slow.eye(),fast.eye())<0.001);
-    assert!((slow.yaw-fast.yaw).abs()<0.001);
+    for _ in 0..18 {
+        slow.advance(1.0 / 30.0, 1.0, 0.5, 0.6, crew, mut room).unwrap();
+    }
+    for _ in 0..72 {
+        fast.advance(1.0 / 120.0, 1.0, 0.5, 0.6, crew, mut room).unwrap();
+    }
+    assert!(slow.yaw > 0.5 && slow.yaw < 0.8 && slow.y > 2.2);
+    assert!(deck::distance(slow.eye(), fast.eye()) < 0.001);
+    assert!((slow.yaw - fast.yaw).abs() < 0.001);
     let released = slow.eye();
-    for _ in 0..60 { slow.advance(1.0/60.0,0.0,0.0,0.0,crew,mut room).unwrap(); }
-    let drift = deck::distance(released,slow.eye());
-    assert!(drift>0.01 && drift<0.16);
+    for _ in 0..60 {
+        slow.advance(1.0 / 60.0, 0.0, 0.0, 0.0, crew, mut room).unwrap();
+    }
+    let drift = deck::distance(released, slow.eye());
+    assert!(drift > 0.01 && drift < 0.16);
     let stopped = slow.eye();
-    slow.advance(1.0,0.0,0.0,0.0,crew,mut room).unwrap();
-    assert!(deck::distance(stopped,slow.eye())<0.0001);
+    slow.advance(1.0, 0.0, 0.0, 0.0, crew, mut room).unwrap();
+    assert!(deck::distance(stopped, slow.eye()) < 0.0001);
 }
 
 #[test]
@@ -510,26 +610,30 @@ fn a_visible_hand_blocks_passage_only_on_the_same_deck() {
     let mut crew = Watch::default();
     let mut w = Walker::default();
     crew.n = 1;
-    let x = w.x+1.5;
-    crew.hands[0].path.at = [x,w.y,w.z];
-    for _ in 0..25 { w.advance(0.05,1.0,0.0,0.0,crew,mut room).unwrap(); }
-    assert!(w.x<x-0.53 && w.x>x-0.60);
+    let x = w.x + 1.5;
+    crew.hands[0].path.at = [x, w.y, w.z];
+    for _ in 0..25 {
+        w.advance(0.05, 1.0, 0.0, 0.0, crew, mut room).unwrap();
+    }
+    assert!(w.x < x - 0.53 && w.x > x - 0.60);
     crew.hands[0].path.at[2] += 3.0;
-    for _ in 0..10 { w.advance(0.05,1.0,0.0,0.0,crew,mut room).unwrap(); }
-    assert!(w.x>x);
+    for _ in 0..10 {
+        w.advance(0.05, 1.0, 0.0, 0.0, crew, mut room).unwrap();
+    }
+    assert!(w.x > x);
 }
 
 #[test]
 fn the_opening_watch_leaves_room_to_start_walking() {
     let mut room = test_room();
     let mut crew = Watch::default();
-    crew.step(0.0,24,18.0,0.606414,0.0,0.0);
+    crew.step(0.0, 24, 18.0, 0.606414, 0.0, 0.0);
     let mut w = Walker::default();
     let start = w.x;
     for _ in 0..60 {
-        crew.step(1.0/60.0,24,18.0,0.606414,0.0,0.0);
-        w.advance(1.0/60.0,1.0,0.0,0.0,crew,mut room).unwrap();
-        assert_eq!(Some(w.z),floor(w.x,w.y));
+        crew.step(1.0 / 60.0, 24, 18.0, 0.606414, 0.0, 0.0);
+        w.advance(1.0 / 60.0, 1.0, 0.0, 0.0, crew, mut room).unwrap();
+        assert_eq!(Some(w.z), floor(w.x, w.y));
     }
-    assert!(w.x>start+1.0);
+    assert!(w.x > start + 1.0);
 }

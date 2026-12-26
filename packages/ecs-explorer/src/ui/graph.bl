@@ -146,13 +146,7 @@ pub(super) fn valid_position(v: f32) -> bool {
     v.is_finite() && v.abs() <= 1.0e12
 }
 
-fn displayed_position(
-    world: &World<'_>,
-    entity: Entity,
-    mode: GraphMode,
-    x: f32,
-    y: f32,
-) -> Option<(f32, f32)> {
+fn displayed_position(world: &World<'_>, entity: Entity, mode: GraphMode, x: f32, y: f32) -> Option<(f32, f32)> {
     match mode {
         GraphMode::Relational => (valid_position(x) && valid_position(y)).then_some((x, y)),
         GraphMode::Spatial => {
@@ -169,7 +163,13 @@ fn displayed_radius(radius: f32, selected: bool, hovered: bool) -> f32 {
     if !radius.is_finite() || radius <= 0.0 {
         return 0.0;
     }
-    let extra = if selected { 2.2 } else if hovered { 1.2 } else { 0.0 };
+    let extra = if selected {
+        2.2
+    } else if hovered {
+        1.2
+    } else {
+        0.0
+    };
     (radius + extra).min(MAX_NODE_RADIUS)
 }
 
@@ -205,31 +205,30 @@ pub fn step_and_pack(
     let mut sim = guard(CapVec::<SimNode>::new(), alloc);
     let mut index = guard(CapVec::<(Entity, usize)>::new(), alloc);
     for (i, e) in entries.iter().enumerate() {
-        let gb = world.get::<GraphNode>(e.entity)?
-            .ok_or(EcsError::InvalidSnapshot { reason: "missing graph node" })?;
-        if mode == GraphMode::Relational
-            && ![gb.x, gb.y, gb.vx, gb.vy].iter().all(|&v| valid_position(v))
-        {
+        let gb = world.get::<GraphNode>(e.entity)?.ok_or(EcsError::InvalidSnapshot { reason: "missing graph node" })?;
+        if mode == GraphMode::Relational && ![gb.x, gb.y, gb.vx, gb.vy].iter().all(|&v| valid_position(v)) {
             return Err(EcsError::InvalidSnapshot { reason: "invalid graph position or velocity" });
         }
         index.0.try_push((e.entity, i)).map_err(|r| r.why)?;
-        sim.0.try_push(SimNode {
-            entity: e.entity,
-            slot: e.slot,
-            x: gb.x,
-            y: gb.y,
-            vx: gb.vx,
-            vy: gb.vy,
-            fx: 0.0,
-            fy: 0.0,
-            radius: displayed_radius(gb.radius, selected_slot == Some(e.slot), hovered_slot == Some(e.slot)),
-            pinned: gb.pinned,
-            is_prefab: gb.is_prefab,
-            px: gb.x,
-            py: gb.y,
-            visible: true,
-            neighbor: false,
-        }).map_err(|r| r.why)?;
+        sim.0
+            .try_push(SimNode {
+                entity: e.entity,
+                slot: e.slot,
+                x: gb.x,
+                y: gb.y,
+                vx: gb.vx,
+                vy: gb.vy,
+                fx: 0.0,
+                fy: 0.0,
+                radius: displayed_radius(gb.radius, selected_slot == Some(e.slot), hovered_slot == Some(e.slot)),
+                pinned: gb.pinned,
+                is_prefab: gb.is_prefab,
+                px: gb.x,
+                py: gb.y,
+                visible: true,
+                neighbor: false,
+            })
+            .map_err(|r| r.why)?;
     }
 
     // Collect relational edges straight from `World` via real `ChildOf` and `IsA` pairs.
@@ -253,13 +252,18 @@ pub fn step_and_pack(
     // Reserve full records before publishing any element. Each spatial node adds at
     // most one velocity edge in addition to the relational edges.
     let node_words = entries.len().checked_mul(8).ok_or(AllocFailure::CapacityOverflow {
-        what: "graph node records", len: 0, additional: entries.len(),
+        what: "graph node records",
+        len: 0,
+        additional: entries.len(),
     })?;
     let velocity_edges = if mode == GraphMode::Spatial { entries.len() } else { 0 };
-    let edge_words = rel_edges.0.len().checked_add(velocity_edges)
-        .and_then(|n| n.checked_mul(8)).ok_or(AllocFailure::CapacityOverflow {
-            what: "graph edge records", len: rel_edges.0.len(), additional: velocity_edges,
-        })?;
+    let edge_words = rel_edges.0.len().checked_add(velocity_edges).and_then(|n| n.checked_mul(8)).ok_or(
+        AllocFailure::CapacityOverflow {
+            what: "graph edge records",
+            len: rel_edges.0.len(),
+            additional: velocity_edges,
+        },
+    )?;
     out.nodes.try_reserve(node_words)?;
     out.edges.try_reserve(edge_words)?;
 
@@ -293,9 +297,7 @@ pub fn step_and_pack(
 
         // Hooke springs along relational ECS edges (`ChildOf` tighter, `IsA` looser)
         for &(a, b, is_isa) in rel_edges.0.as_slice() {
-            let (Some(na), Some(nb)) =
-                (sim.0.as_slice().get(a).copied(), sim.0.as_slice().get(b).copied())
-            else {
+            let (Some(na), Some(nb)) = (sim.0.as_slice().get(a).copied(), sim.0.as_slice().get(b).copied()) else {
                 continue;
             };
             let dx = nb.x - na.x;
@@ -414,11 +416,7 @@ pub fn step_and_pack(
                 continue;
             };
             if !is_isa && na.visible && nb.visible {
-                let (r, g, bl, al) = if light_theme {
-                    (0.20, 0.20, 0.22, 0.16)
-                } else {
-                    (0.80, 0.79, 0.77, 0.14)
-                };
+                let (r, g, bl, al) = if light_theme { (0.20, 0.20, 0.22, 0.16) } else { (0.80, 0.79, 0.77, 0.14) };
                 out.edges.try_extend_from_slice(&[na.px, na.py, nb.px, nb.py, r, g, bl, al])?;
             }
         }
@@ -427,8 +425,10 @@ pub fn step_and_pack(
                 continue;
             }
             if let Some(sb) = world.get::<SpatialBody>(s.entity)? {
-                if sb.has_velocity && [sb.dx, sb.dy, sb.dz].iter().all(|&v| valid_position(v))
-                    && (sb.dx * sb.dx + sb.dy * sb.dy + sb.dz * sb.dz) > 0.001 {
+                if sb.has_velocity
+                    && [sb.dx, sb.dy, sb.dz].iter().all(|&v| valid_position(v))
+                    && (sb.dx * sb.dx + sb.dy * sb.dy + sb.dz * sb.dz) > 0.001
+                {
                     let vx_end = s.px + (sb.dx * 2.4 + sb.dz * 0.65) * 1.4;
                     let vy_end = s.py + (-sb.dy * 2.4 - sb.dz * 0.45) * 1.4;
                     let edge = [s.px, s.py, vx_end, vy_end, 0.878, 0.275, 0.102, 0.78];
@@ -471,11 +471,7 @@ pub fn step_and_pack(
         } else if s.is_prefab {
             (0.878f32, 0.275f32, 0.102f32, if dimmed { 0.22 } else { 0.72 })
         } else if light_theme {
-            if is_hov {
-                (0.09, 0.09, 0.10, 1.0)
-            } else {
-                (0.24, 0.24, 0.26, if dimmed { 0.20 } else { 0.88 })
-            }
+            if is_hov { (0.09, 0.09, 0.10, 1.0) } else { (0.24, 0.24, 0.26, if dimmed { 0.20 } else { 0.88 }) }
         } else if is_hov {
             (0.94, 0.93, 0.91, 1.0)
         } else {
@@ -508,7 +504,8 @@ pub fn step_and_pack(
         };
         let separator = if first_label { "" } else { "," };
         first_label = false;
-        let label = entry_names.get(entry.name_start..entry.name_end)
+        let label = entry_names
+            .get(entry.name_start..entry.name_end)
             .ok_or(EcsError::InvalidSnapshot { reason: "invalid graph label range" })?;
         labels_ok = write!(lw, "{separator}[{},{:.2},{:.2},\"", s.slot, s.px, s.py).is_ok()
             && write_json_escaped(&mut lw, label).is_ok()
@@ -522,7 +519,8 @@ pub fn step_and_pack(
     // Commit motion only after all fallible writes have succeeded.
     if mode == GraphMode::Relational {
         for s in sim.0.as_slice() {
-            let gb = world.get_mut::<GraphNode>(s.entity)?
+            let gb = world
+                .get_mut::<GraphNode>(s.entity)?
                 .ok_or(EcsError::InvalidSnapshot { reason: "missing graph node" })?;
             gb.x = s.x;
             gb.y = s.y;
@@ -535,14 +533,7 @@ pub fn step_and_pack(
 }
 
 /// Hit-test graph nodes in world coordinates, returning the matching server entity slot.
-pub fn pick_node(
-    world: &World<'_>,
-    entries: &[NodeEntry],
-    mode: GraphMode,
-    wx: f32,
-    wy: f32,
-    pad: f32,
-) -> Option<u32> {
+pub fn pick_node(world: &World<'_>, entries: &[NodeEntry], mode: GraphMode, wx: f32, wy: f32, pad: f32) -> Option<u32> {
     pick_highlighted(world, entries, mode, wx, wy, pad, None, None)
 }
 
@@ -576,11 +567,7 @@ pub(super) fn pick_highlighted(
 }
 
 /// Compute `[center_x, center_y, span_w, span_h]` bounding box of active nodes for auto-fit.
-pub fn fit_bounds(
-    world: &World<'_>,
-    entries: &[NodeEntry],
-    mode: GraphMode,
-) -> (f32, f32, f32, f32) {
+pub fn fit_bounds(world: &World<'_>, entries: &[NodeEntry], mode: GraphMode) -> (f32, f32, f32, f32) {
     let mut min_x = f32::MAX;
     let mut max_x = f32::MIN;
     let mut min_y = f32::MAX;
@@ -634,8 +621,8 @@ fn write_json_escaped<W: core::fmt::Write>(out: &mut W, s: &str) -> core::fmt::R
 #[cfg(test)]
 mod tests {
     use super::{
-        GraphBuffers, GraphMode, GraphNode, MAX_NODE_RADIUS, NodeEntry, SpatialBody,
-        displayed_radius, fit_bounds, pick_highlighted, pick_node, step_and_pack,
+        GraphBuffers, GraphMode, GraphNode, MAX_NODE_RADIUS, NodeEntry, SpatialBody, displayed_radius, fit_bounds,
+        pick_highlighted, pick_node, step_and_pack,
     };
     use blaze_ecs::{EcsError, World};
     use blaze_own::testing::heap;
@@ -655,47 +642,61 @@ mod tests {
             let _node = world.register_copy::<GraphNode>()?;
             let _body = world.register_copy::<SpatialBody>()?;
             let entity = world.spawn()?;
-            world.set_copy(entity, GraphNode {
-                x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, radius: 6.0,
-                pinned: false, is_prefab: false, comp_count: 2,
-            })?;
-            world.set_copy(entity, SpatialBody {
-                x: 5.0, y: 10.0, z: 20.0, dx: 5.0, dy: 0.0, dz: 0.0,
-                has_transform: true, has_velocity: true, active: true,
-            })?;
-            let entries = [NodeEntry {
-                entity, slot: 42, name_start: 0, name_end: 1,
-                parent_slot: None, prefab_slot: None,
-            }];
+            world.set_copy(
+                entity,
+                GraphNode {
+                    x: 0.0,
+                    y: 0.0,
+                    vx: 0.0,
+                    vy: 0.0,
+                    radius: 6.0,
+                    pinned: false,
+                    is_prefab: false,
+                    comp_count: 2,
+                },
+            )?;
+            world.set_copy(
+                entity,
+                SpatialBody {
+                    x: 5.0,
+                    y: 10.0,
+                    z: 20.0,
+                    dx: 5.0,
+                    dy: 0.0,
+                    dz: 0.0,
+                    has_transform: true,
+                    has_velocity: true,
+                    active: true,
+                },
+            )?;
+            let entries =
+                [NodeEntry { entity, slot: 42, name_start: 0, name_end: 1, parent_slot: None, prefab_slot: None }];
             let mut gpu = GraphBuffers::new();
             let mode = GraphMode::Spatial;
-            assert_eq!(step_and_pack(
-                &mut world, &entries, "A", mode, 0.016, Some(42), None,
-                &[], None, false, &mut gpu,
-            ), Ok(()));
+            assert_eq!(
+                step_and_pack(&mut world, &entries, "A", mode, 0.016, Some(42), None, &[], None, false, &mut gpu,),
+                Ok(())
+            );
             assert_eq!(gpu.nodes.len(), 8);
             assert!(gpu.nodes.as_slice().starts_with(&[25.0, -33.0, 8.2, 1.0]));
             assert_eq!(gpu.edges.len(), 8);
             assert!(gpu.edges.as_slice().starts_with(&[25.0, -33.0, 41.8, -33.0]));
             assert_eq!(fit_bounds(&world, &entries, mode), (25.0, -33.0, 240.0, 240.0));
             assert_eq!(pick_node(&world, &entries, mode, 33.0, -33.0, 0.0), None);
-            assert_eq!(
-                pick_highlighted(&world, &entries, mode, 33.0, -33.0, 0.0, Some(42), None),
-                Some(42),
-            );
+            assert_eq!(pick_highlighted(&world, &entries, mode, 33.0, -33.0, 0.0, Some(42), None), Some(42),);
             assert_eq!(pick_node(&world, &entries, mode, 25.0, -33.0, f32::INFINITY), None);
             for hits in [[1, 42, 42], [42, 1, 1]] {
-                assert_eq!(step_and_pack(
-                    &mut world, &entries, "A", mode, 0.016, None, None,
-                    &hits, None, false, &mut gpu,
-                ), Ok(()));
+                assert_eq!(
+                    step_and_pack(&mut world, &entries, "A", mode, 0.016, None, None, &hits, None, false, &mut gpu,),
+                    Ok(())
+                );
                 assert_eq!(gpu.nodes.as_slice().get(3), Some(&3.0));
             }
             // A truncated label pool fails after writing the velocity edge and node.
-            assert!(matches!(step_and_pack(
-                &mut world, &entries, "", mode, 0.016, None, None,
-                &[], None, false, &mut gpu,
-            ), Err(EcsError::InvalidSnapshot { .. })));
+            assert!(matches!(
+                step_and_pack(&mut world, &entries, "", mode, 0.016, None, None, &[], None, false, &mut gpu,),
+                Err(EcsError::InvalidSnapshot { .. })
+            ));
             assert!(gpu.nodes.is_empty() && gpu.edges.is_empty() && gpu.labels.as_str().is_empty());
             gpu.free();
             world.free();

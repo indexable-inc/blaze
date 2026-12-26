@@ -5,17 +5,15 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use crate::gpu::{
-    BoundaryMode, ComputeGraph, ComputeGraphError, ComputeNode, ComputeNodeId, ComputeOp, ElemOp,
-    IndexSpace, LoopletId, LoopletKind, LoopletNode, LoopletProgram, MonoidOp, NumericPolicy,
-    ScalarTy, Shape,
+    BoundaryMode, ComputeGraph, ComputeGraphError, ComputeNode, ComputeNodeId, ComputeOp, ElemOp, IndexSpace,
+    LoopletId, LoopletKind, LoopletNode, LoopletProgram, MonoidOp, NumericPolicy, ScalarTy, Shape,
 };
 use blaze_hw_probe::SynthesizedSchedule;
 use blaze_lir::builder::{BuildError, Builder, Full, MemAttrs, Param, Variadic};
 use blaze_lir::flags::{Flags, FloatCond, IntCond};
 use blaze_lir::func::{Block, BlockKind, Conv, Func, SlotKind, Value};
 use blaze_lir::numeric::{
-    FloatContractViolation, NumericContractMask, NumericPassStats, apply_numeric_contract,
-    verify_float_contract,
+    FloatContractViolation, NumericContractMask, NumericPassStats, apply_numeric_contract, verify_float_contract,
 };
 use blaze_lir::op::Op;
 use blaze_lir::ty::Ty;
@@ -82,10 +80,7 @@ impl fmt::Display for ComputeLirError {
                 write!(f, "compute LIR lowering failed: exceeded max {max} {kind}")
             }
             Self::BufferSizeOverflow { node } => {
-                write!(
-                    f,
-                    "compute LIR lowering failed: buffer size overflow at {node:?}"
-                )
+                write!(f, "compute LIR lowering failed: buffer size overflow at {node:?}")
             }
             Self::Build(err) => write!(f, "compute LIR lowering failed in LIR builder: {err}"),
             Self::Verify(err) => write!(f, "compute LIR lowering failed LIR verification: {err}"),
@@ -134,10 +129,7 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
 ) -> Result<ComputeLirResult<A>, ComputeLirError> {
     let nodes = graph.nodes();
     if nodes.len() > MAX_LOWER_NODES {
-        return Err(ComputeLirError::CapacityExceeded {
-            kind: "compute nodes",
-            max: MAX_LOWER_NODES,
-        });
+        return Err(ComputeLirError::CapacityExceeded { kind: "compute nodes", max: MAX_LOWER_NODES });
     }
 
     let verified = graph.verify().map_err(ComputeLirError::InvalidGraph)?;
@@ -162,10 +154,7 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
 
     // Count input slots needed for the kernel signature.
     let input_slot_count = count_live_inputs(graph);
-    let param_limit = ComputeLirError::CapacityExceeded {
-        kind: "kernel params",
-        max: MAX_LIR_PARAMS,
-    };
+    let param_limit = ComputeLirError::CapacityExceeded { kind: "kernel params", max: MAX_LIR_PARAMS };
     let param_count = input_slot_count.checked_add(1).ok_or(param_limit)?;
     let params = [Param::of(Ty::PTR); MAX_LIR_PARAMS];
     let sig_params = params.get(..param_count).ok_or(param_limit)?;
@@ -204,8 +193,8 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
         } else if id == primary_out {
             out_ptr
         } else {
-            let bytes = node.shape.elem_count().max(1).checked_mul(4)
-                .ok_or(ComputeLirError::BufferSizeOverflow { node: id })?;
+            let bytes =
+                node.shape.elem_count().max(1).checked_mul(4).ok_or(ComputeLirError::BufferSizeOverflow { node: id })?;
             let Ok(size_u32) = u32::try_from(bytes) else {
                 return Err(ComputeLirError::BufferSizeOverflow { node: id });
             };
@@ -219,14 +208,15 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
         if graph.is_dead(id) {
             continue;
         }
-        let invalid_ref = |target| ComputeLirError::InvalidGraph(ComputeGraphError::InvalidNodeRef {
-            consumer: Some(id),
-            target,
-            node_count: verified.node_count(),
-        });
-        let ptr = |target: ComputeNodeId| {
-            node_ptrs.get(target.index()).copied().flatten().ok_or_else(|| invalid_ref(target))
+        let invalid_ref = |target| {
+            ComputeLirError::InvalidGraph(ComputeGraphError::InvalidNodeRef {
+                consumer: Some(id),
+                target,
+                node_count: verified.node_count(),
+            })
         };
+        let ptr =
+            |target: ComputeNodeId| node_ptrs.get(target.index()).copied().flatten().ok_or_else(|| invalid_ref(target));
         let dst_ptr = ptr(id)?;
         let contract_fma = node.policy.contract_fma;
         match node.op {
@@ -237,16 +227,7 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
                     emit_copy_loop(&mut b, dst_ptr, out_ptr, elems, &consts);
                 }
             }
-            ComputeOp::FusedFlashAttention {
-                q,
-                k,
-                v,
-                seq_len,
-                head_dim,
-                causal,
-                tile_k: op_tile_k,
-                scale_bits,
-            } => {
+            ComputeOp::FusedFlashAttention { q, k, v, seq_len, head_dim, causal, tile_k: op_tile_k, scale_bits } => {
                 let eff_tk = schedule.map_or(op_tile_k, |s| s.tile_k).clamp(1, seq_len.max(1));
                 emit_flash_attention(
                     &mut b,
@@ -302,31 +283,11 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
             }
             ComputeOp::Softmax { input, axis, rows, cols } => {
                 let columnwise = node.shape.rank == 2 && axis == 0;
-                emit_softmax(
-                    &mut b,
-                    ptr(input)?,
-                    dst_ptr,
-                    rows,
-                    cols,
-                    columnwise,
-                    contract_fma,
-                    &consts,
-                );
+                emit_softmax(&mut b, ptr(input)?, dst_ptr, rows, cols, columnwise, contract_fma, &consts);
             }
             ComputeOp::Reduce { input, op, axis } => {
                 let in_shape = graph.node(input).ok_or_else(|| invalid_ref(input))?.shape;
-                emit_reduce(
-                    &mut b,
-                    ptr(input)?,
-                    dst_ptr,
-                    input,
-                    in_shape,
-                    axis,
-                    None,
-                    op,
-                    contract_fma,
-                    &consts,
-                )?;
+                emit_reduce(&mut b, ptr(input)?, dst_ptr, input, in_shape, axis, None, op, contract_fma, &consts)?;
             }
             ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
                 let in_shape = graph.node(input).ok_or_else(|| invalid_ref(input))?.shape;
@@ -344,13 +305,7 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
                 )?;
             }
             ComputeOp::Worklist { initial, .. } => {
-                emit_copy_loop(
-                    &mut b,
-                    ptr(initial)?,
-                    dst_ptr,
-                    node.shape.elem_count(),
-                    &consts,
-                );
+                emit_copy_loop(&mut b, ptr(initial)?, dst_ptr, node.shape.elem_count(), &consts);
             }
             ComputeOp::Fft2d { .. } => {
                 return Err(ComputeLirError::UnsupportedFft2d { node: id });
@@ -431,9 +386,7 @@ fn select_tiles(
             (seq_len.clamp(1, 16), seq_len.clamp(1, 16), tile_k.max(1))
         }
         Some(ComputeOp::MatMul { m, n, k, .. }) => (m.clamp(1, 32), n.clamp(1, 32), k.clamp(1, 32)),
-        Some(ComputeOp::Fft2d { width, height, .. }) => {
-            (height.clamp(1, 32), width.clamp(1, 32), 1)
-        }
+        Some(ComputeOp::Fft2d { width, height, .. }) => (height.clamp(1, 32), width.clamp(1, 32), 1),
         Some(
             ComputeOp::Stencil2d { width, height, radius, .. }
             | ComputeOp::FusedMapStencil { width, height, radius, .. },
@@ -671,9 +624,8 @@ fn emit_flash_attention<A: Allocator + Clone>(
     b.br(Flags::NONE, masked, (j_hdr, &[j_next, m_j, l_j]), (update_blk, &[]));
 
     b.begin(update_blk);
-    let m_new = crate::lower_lir::emit_monoid_combine(
-        b, MonoidOp::Max, ScalarTy::F32, NumericPolicy::STRICT, m_j, score,
-    );
+    let m_new =
+        crate::lower_lir::emit_monoid_combine(b, MonoidOp::Max, ScalarTy::F32, NumericPolicy::STRICT, m_j, score);
     let diff_old = b.binary(Op::Fsub, Flags::NONE, m_j, m_new);
     let diff_cur = b.binary(Op::Fsub, Flags::NONE, score, m_new);
     let alpha = emit_rational_exp_neg(b, diff_old, contract_fma, c);
@@ -956,8 +908,7 @@ fn emit_softmax<A: Allocator + Clone>(
     let r_cond = b.icmp(IntCond::Ult, r, c_slice_count);
     let base = if columnwise { r } else { b.binary(Op::Mul, Flags::NONE, r, c_cols) };
     let elem_index = |b: &mut Builder<A, Full>, offset| {
-        let offset =
-            if columnwise { b.binary(Op::Mul, Flags::NONE, offset, c_cols) } else { offset };
+        let offset = if columnwise { b.binary(Op::Mul, Flags::NONE, offset, c_cols) } else { offset };
         b.binary(Op::Add, Flags::NONE, base, offset)
     };
     b.br(Flags::NONE, r_cond, (max_hdr, &[c.i_zero, c.f_neg_inf]), (done, &[]));
@@ -973,9 +924,8 @@ fn emit_softmax<A: Allocator + Clone>(
     let m_idx = elem_index(b, cm);
     let mv = emit_load_at(b, src_ptr, m_idx, c);
     // A NaN among masked entries must not be mistaken for an all-masked row.
-    let rmax_next = crate::lower_lir::emit_monoid_combine(
-        b, MonoidOp::Max, ScalarTy::F32, NumericPolicy::STRICT, rmax, mv,
-    );
+    let rmax_next =
+        crate::lower_lir::emit_monoid_combine(b, MonoidOp::Max, ScalarTy::F32, NumericPolicy::STRICT, rmax, mv);
     let cm_next = b.binary(Op::Add, Flags::NONE, cm, c.i_one);
     b.jump((max_hdr, &[cm_next, rmax_next]));
 
@@ -1048,9 +998,11 @@ fn emit_reduce<A: Allocator + Clone>(
             inner = inner.checked_mul(u64::from(extent)).ok_or(overflow)?;
         }
     }
-    let red_len = u64::from(in_shape.dim(axis).ok_or(ComputeLirError::InvalidGraph(
-        ComputeGraphError::InvalidAxis { node: input, axis, rank: in_shape.rank },
-    ))?);
+    let red_len = u64::from(in_shape.dim(axis).ok_or(ComputeLirError::InvalidGraph(ComputeGraphError::InvalidAxis {
+        node: input,
+        axis,
+        rank: in_shape.rank,
+    }))?);
 
     let c_outer = b.iconst(Ty::I64, u128::from(outer));
     let c_inner = b.iconst(Ty::I64, u128::from(inner));
@@ -1095,9 +1047,7 @@ fn emit_reduce<A: Allocator + Clone>(
         None => raw,
     };
     // The graph-wide numeric contract is applied after construction.
-    let acc_next = crate::lower_lir::emit_monoid_combine(
-        b, reduce_op, ScalarTy::F32, NumericPolicy::STRICT, acc, val,
-    );
+    let acc_next = crate::lower_lir::emit_monoid_combine(b, reduce_op, ScalarTy::F32, NumericPolicy::STRICT, acc, val);
     let r_next = b.binary(Op::Add, Flags::NONE, r, c.i_one);
     b.jump((r_hdr, &[r_next, acc_next]));
 
@@ -1264,14 +1214,10 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
     policy: NumericPolicy,
     alloc: A,
 ) -> Result<ComputeLirResult<A>, ComputeLirError> {
-    let root =
-        program.root().ok_or(ComputeLirError::InvalidGraph(ComputeGraphError::EmptyOutputs))?;
+    let root = program.root().ok_or(ComputeLirError::InvalidGraph(ComputeGraphError::EmptyOutputs))?;
     let nodes = program.nodes();
     if nodes.len() > MAX_LOWER_NODES {
-        return Err(ComputeLirError::CapacityExceeded {
-            kind: "Looplet nodes",
-            max: MAX_LOWER_NODES,
-        });
+        return Err(ComputeLirError::CapacityExceeded { kind: "Looplet nodes", max: MAX_LOWER_NODES });
     }
     let Ok(nodes_len_u32) = u32::try_from(nodes.len()) else {
         return Err(ComputeLirError::CapacityExceeded { kind: "Looplet nodes", max: MAX_LOWER_NODES });
@@ -1285,10 +1231,7 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
     }
 
     let input_slot_count = program.input_slot_count();
-    let param_limit = ComputeLirError::CapacityExceeded {
-        kind: "looplet params",
-        max: MAX_LIR_PARAMS,
-    };
+    let param_limit = ComputeLirError::CapacityExceeded { kind: "looplet params", max: MAX_LIR_PARAMS };
     let param_count = input_slot_count.checked_add(1).ok_or(param_limit)?;
     let params = [Param::of(Ty::PTR); MAX_LIR_PARAMS];
     let sig_params = params.get(..param_count).ok_or(param_limit)?;
@@ -1333,9 +1276,7 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
                 continue;
             }
             for cid in [Some(lhs), rhs].into_iter().flatten() {
-                let (Some(child), Some(size)) =
-                    (nodes.get(cid.index()), temp_sizes.get_mut(cid.index()))
-                else {
+                let (Some(child), Some(size)) = (nodes.get(cid.index()), temp_sizes.get_mut(cid.index())) else {
                     return Err(ComputeLirError::InvalidGraph(ComputeGraphError::InvalidNodeRef {
                         consumer: Some(ComputeNodeId(idx)),
                         target: ComputeNodeId(cid.0),
@@ -1349,7 +1290,10 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
                         node: ComputeNodeId(idx),
                     }));
                 }
-                let bytes = child.hi.max(1).checked_mul(4)
+                let bytes = child
+                    .hi
+                    .max(1)
+                    .checked_mul(4)
                     .ok_or(ComputeLirError::BufferSizeOverflow { node: ComputeNodeId(idx) })?;
                 *size = (*size).max(bytes);
             }
@@ -1396,12 +1340,7 @@ struct LoopletLowerCtx<'a> {
 }
 
 #[inline]
-fn is_sparse_coiter_pair(
-    nodes: &[LoopletNode],
-    expr_op: ElemOp,
-    lhs: LoopletId,
-    rhs: Option<LoopletId>,
-) -> bool {
+fn is_sparse_coiter_pair(nodes: &[LoopletNode], expr_op: ElemOp, lhs: LoopletId, rhs: Option<LoopletId>) -> bool {
     if expr_op != ElemOp::Mul {
         return false;
     }
@@ -1439,31 +1378,11 @@ fn emit_looplet_iter<A: Allocator + Copy>(
     root_dst: Value,
 ) -> Result<(), ComputeLirError> using alloc: Alloc<'_> {
     enum EmitWork {
-        Visit {
-            id: LoopletId,
-            dst_ptr: Value,
-            depth: usize,
-        },
-        SpikeTail {
-            last_coord: u32,
-            tail_bits: u32,
-            dst_ptr: Value,
-        },
-        SwitchToElse {
-            else_blk: Block,
-            merge_blk: Block,
-        },
-        FinishSwitch {
-            merge_blk: Block,
-        },
-        FinishThunk {
-            lo: u32,
-            hi: u32,
-            expr_op: ElemOp,
-            lhs_tmp: Value,
-            rhs_tmp: Value,
-            dst_ptr: Value,
-        },
+        Visit { id: LoopletId, dst_ptr: Value, depth: usize },
+        SpikeTail { last_coord: u32, tail_bits: u32, dst_ptr: Value },
+        SwitchToElse { else_blk: Block, merge_blk: Block },
+        FinishSwitch { merge_blk: Block },
+        FinishThunk { lo: u32, hi: u32, expr_op: ElemOp, lhs_tmp: Value, rhs_tmp: Value, dst_ptr: Value },
     }
 
     let c = ctx.consts;
@@ -1471,13 +1390,13 @@ fn emit_looplet_iter<A: Allocator + Copy>(
     // A DAG with repeated children can expand exponentially even at bounded depth.
     const MAX_VISITS: usize = MAX_LOWER_NODES * MAX_LOWER_NODES;
     let mut visits = 0usize;
-    let invalid_ref = |target: LoopletId| ComputeLirError::InvalidGraph(
-        ComputeGraphError::InvalidNodeRef {
+    let invalid_ref = |target: LoopletId| {
+        ComputeLirError::InvalidGraph(ComputeGraphError::InvalidNodeRef {
             consumer: None,
             target: ComputeNodeId(target.0),
             node_count: ctx.node_count,
-        },
-    );
+        })
+    };
     stack.push(EmitWork::Visit { id: root, dst_ptr: root_dst, depth: 0 });
 
     while let Some(step) = stack.pop() {
@@ -1510,15 +1429,7 @@ fn emit_looplet_iter<A: Allocator + Copy>(
 
                 b.begin(body);
                 let va = emit_load_at(b, lhs_tmp, i, c);
-                let res = emit_elem_op(
-                    b,
-                    va,
-                    Some((rhs_tmp, i)),
-                    expr_op,
-                    Some(c_hi),
-                    ctx.contract_fma,
-                    c,
-                );
+                let res = emit_elem_op(b, va, Some((rhs_tmp, i)), expr_op, Some(c_hi), ctx.contract_fma, c);
                 emit_store_at(b, res, dst_ptr, i, c);
                 let next = b.binary(Op::Add, Flags::NONE, i, c.i_one);
                 b.jump((hdr, &[next]));
@@ -1530,16 +1441,12 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                     return Err(ComputeLirError::CapacityExceeded { kind: "Looplet depth", max: 64 });
                 }
                 if visits >= MAX_VISITS {
-                    return Err(ComputeLirError::CapacityExceeded {
-                        kind: "expanded Looplet nodes",
-                        max: MAX_VISITS,
-                    });
+                    return Err(ComputeLirError::CapacityExceeded { kind: "expanded Looplet nodes", max: MAX_VISITS });
                 }
                 visits += 1;
                 let &node = ctx.nodes.get(id.index()).ok_or_else(|| invalid_ref(id))?;
-                let invalid_bound = ComputeLirError::InvalidGraph(
-                    ComputeGraphError::InvalidBound { node: ComputeNodeId(id.0) },
-                );
+                let invalid_bound =
+                    ComputeLirError::InvalidGraph(ComputeGraphError::InvalidBound { node: ComputeNodeId(id.0) });
                 if node.lo >= node.hi {
                     continue;
                 }
@@ -1569,14 +1476,11 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                     }
 
                     LoopletKind::Lookup { buf_slot, stride, offset } => {
-                        let &src_ptr =
-                            ctx.input_ptrs.get(usize::from(buf_slot)).ok_or(invalid_bound)?;
+                        let &src_ptr = ctx.input_ptrs.get(usize::from(buf_slot)).ok_or(invalid_bound)?;
                         // The product of two u32 values plus a u32 fits in u64.
                         let last = u64::from(node.hi - 1) * u64::from(stride) + u64::from(offset);
                         if last.checked_mul(4).is_none() {
-                            return Err(ComputeLirError::BufferSizeOverflow {
-                                node: ComputeNodeId(id.0),
-                            });
+                            return Err(ComputeLirError::BufferSizeOverflow { node: ComputeNodeId(id.0) });
                         }
                         let c_lo = b.iconst(Ty::I64, u128::from(node.lo));
                         let c_hi = b.iconst(Ty::I64, u128::from(node.hi));
@@ -1605,11 +1509,7 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                     }
 
                     LoopletKind::Spike { body, tail_bits } => {
-                        stack.push(EmitWork::SpikeTail {
-                            last_coord: node.hi - 1,
-                            tail_bits,
-                            dst_ptr,
-                        });
+                        stack.push(EmitWork::SpikeTail { last_coord: node.hi - 1, tail_bits, dst_ptr });
                         if node.hi > node.lo.saturating_add(1) {
                             stack.push(EmitWork::Visit { id: body, dst_ptr, depth: depth + 1 });
                         }
@@ -1621,8 +1521,7 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                     }
 
                     LoopletKind::Switch { cond_slot, threshold, then_branch, else_branch } => {
-                        let &cond_ptr =
-                            ctx.input_ptrs.get(usize::from(cond_slot)).ok_or(invalid_bound)?;
+                        let &cond_ptr = ctx.input_ptrs.get(usize::from(cond_slot)).ok_or(invalid_bound)?;
                         let cond_val = emit_load_u32_as_i64(b, cond_ptr, c.i_zero, c);
                         let c_thresh = b.iconst(Ty::I64, u128::from(threshold));
                         let pred = b.icmp(IntCond::Ult, cond_val, c_thresh);
@@ -1641,22 +1540,18 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                     }
 
                     LoopletKind::Stepper { idx_slot, val_slot, pos, nnz, .. } => {
-                        let (Some(&idx_ptr), Some(&val_ptr)) = (
-                            ctx.input_ptrs.get(usize::from(idx_slot)),
-                            ctx.input_ptrs.get(usize::from(val_slot)),
-                        ) else {
+                        let (Some(&idx_ptr), Some(&val_ptr)) =
+                            (ctx.input_ptrs.get(usize::from(idx_slot)), ctx.input_ptrs.get(usize::from(val_slot)))
+                        else {
                             return Err(invalid_bound);
                         };
-                        emit_looplet_sparse_scan(
-                            b, idx_ptr, val_ptr, dst_ptr, node.lo, node.hi, pos, nnz, 1, c,
-                        );
+                        emit_looplet_sparse_scan(b, idx_ptr, val_ptr, dst_ptr, node.lo, node.hi, pos, nnz, 1, c);
                     }
 
                     LoopletKind::Jumper { idx_slot, val_slot, pos, nnz, stride_hint } => {
-                        let (Some(&idx_ptr), Some(&val_ptr)) = (
-                            ctx.input_ptrs.get(usize::from(idx_slot)),
-                            ctx.input_ptrs.get(usize::from(val_slot)),
-                        ) else {
+                        let (Some(&idx_ptr), Some(&val_ptr)) =
+                            (ctx.input_ptrs.get(usize::from(idx_slot)), ctx.input_ptrs.get(usize::from(val_slot)))
+                        else {
                             return Err(invalid_bound);
                         };
                         emit_looplet_sparse_scan(
@@ -1676,14 +1571,11 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                     LoopletKind::Thunk { expr_op, lhs, rhs } => {
                         let sparse = is_sparse_coiter_pair(ctx.nodes, expr_op, lhs, rhs);
                         if let (true, Some(rhs_id)) = (sparse, rhs) {
-                            emit_looplet_sparse_coiter_mul(
-                                b, ctx, lhs, rhs_id, dst_ptr, node.lo, node.hi,
-                            );
+                            emit_looplet_sparse_coiter_mul(b, ctx, lhs, rhs_id, dst_ptr, node.lo, node.hi);
                             continue;
                         }
                         let temp = |child: LoopletId| {
-                            ctx.temp_ptrs.get(child.index()).copied().flatten()
-                                .ok_or_else(|| invalid_ref(child))
+                            ctx.temp_ptrs.get(child.index()).copied().flatten().ok_or_else(|| invalid_ref(child))
                         };
                         let lhs_tmp = temp(lhs)?;
                         let rhs_tmp = match rhs {
@@ -1700,11 +1592,7 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                             dst_ptr,
                         });
                         if let Some(r) = rhs {
-                            stack.push(EmitWork::Visit {
-                                id: r,
-                                dst_ptr: rhs_tmp,
-                                depth: depth + 1,
-                            });
+                            stack.push(EmitWork::Visit { id: r, dst_ptr: rhs_tmp, depth: depth + 1 });
                         }
                         stack.push(EmitWork::Visit { id: lhs, dst_ptr: lhs_tmp, depth: depth + 1 });
                     }
@@ -1806,20 +1694,22 @@ fn emit_looplet_sparse_coiter_mul<A: Allocator + Copy>(
     };
     let (a_idx_slot, a_val_slot, a_pos, a_nnz) = match lhs_node.kind {
         LoopletKind::Stepper { idx_slot, val_slot, pos, nnz, .. }
-        | LoopletKind::Jumper { idx_slot, val_slot, pos, nnz, .. } => {
-            (idx_slot, val_slot, pos, nnz)
-        }
-        LoopletKind::Run { .. } | LoopletKind::Lookup { .. } | LoopletKind::Spike { .. }
-        | LoopletKind::Switch { .. } | LoopletKind::Thunk { .. }
+        | LoopletKind::Jumper { idx_slot, val_slot, pos, nnz, .. } => (idx_slot, val_slot, pos, nnz),
+        LoopletKind::Run { .. }
+        | LoopletKind::Lookup { .. }
+        | LoopletKind::Spike { .. }
+        | LoopletKind::Switch { .. }
+        | LoopletKind::Thunk { .. }
         | LoopletKind::Sequence { .. } => return,
     };
     let (b_idx_slot, b_val_slot, b_pos, b_nnz) = match rhs_node.kind {
         LoopletKind::Stepper { idx_slot, val_slot, pos, nnz, .. }
-        | LoopletKind::Jumper { idx_slot, val_slot, pos, nnz, .. } => {
-            (idx_slot, val_slot, pos, nnz)
-        }
-        LoopletKind::Run { .. } | LoopletKind::Lookup { .. } | LoopletKind::Spike { .. }
-        | LoopletKind::Switch { .. } | LoopletKind::Thunk { .. }
+        | LoopletKind::Jumper { idx_slot, val_slot, pos, nnz, .. } => (idx_slot, val_slot, pos, nnz),
+        LoopletKind::Run { .. }
+        | LoopletKind::Lookup { .. }
+        | LoopletKind::Spike { .. }
+        | LoopletKind::Switch { .. }
+        | LoopletKind::Thunk { .. }
         | LoopletKind::Sequence { .. } => return,
     };
 

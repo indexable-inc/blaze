@@ -25,8 +25,7 @@ use blaze_own::{AllocFailure, ByteCursor, Erased, Vec};
 
 use blaze_digest::crc32c;
 use blaze_lz77::{
-    HASH_SIZE, alloc_hash_table, count_match, match_hash, read_u16_le_fast, read_u32_le_fast,
-    reserve_for_decode,
+    HASH_SIZE, alloc_hash_table, count_match, match_hash, read_u16_le_fast, read_u32_le_fast, reserve_for_decode,
 };
 
 const HASH_PRIME: u32 = 0x1E35_A7BD;
@@ -42,18 +41,7 @@ const CHUNK_UNCOMPRESSED: u8 = 0x01;
 const CHUNK_STREAM_ID: u8 = 0xFF;
 
 const STREAM_IDENTIFIER_PAYLOAD: [u8; 6] = *b"sNaPpY";
-const STREAM_IDENTIFIER_CHUNK: [u8; 10] = [
-    CHUNK_STREAM_ID,
-    0x06,
-    0x00,
-    0x00,
-    b's',
-    b'N',
-    b'a',
-    b'P',
-    b'p',
-    b'Y',
-];
+const STREAM_IDENTIFIER_CHUNK: [u8; 10] = [CHUNK_STREAM_ID, 0x06, 0x00, 0x00, b's', b'N', b'a', b'P', b'p', b'Y'];
 const MAX_CHUNK_UNCOMPRESSED: usize = 65_536;
 const MAX_EXACT_PREALLOC: usize = 16 << 20;
 
@@ -116,20 +104,12 @@ impl fmt::Display for SnappyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             SnappyError::Truncated => f.write_str("snappy: truncated block or framed stream"),
-            SnappyError::InvalidVarint => {
-                f.write_str("snappy: uncompressed length varint overflows u32")
-            }
+            SnappyError::InvalidVarint => f.write_str("snappy: uncompressed length varint overflows u32"),
             SnappyError::InvalidOffset { offset, available } => {
-                write!(
-                    f,
-                    "snappy: invalid copy offset {offset} with only {available} decoded bytes"
-                )
+                write!(f, "snappy: invalid copy offset {offset} with only {available} decoded bytes")
             }
             SnappyError::LengthMismatch { expected, found } => {
-                write!(
-                    f,
-                    "snappy: decoded length {found} does not match declared length {expected}"
-                )
+                write!(f, "snappy: decoded length {found} does not match declared length {expected}")
             }
             SnappyError::MissingStreamIdentifier => {
                 f.write_str("snappy: framed stream must begin with stream identifier chunk")
@@ -138,22 +118,13 @@ impl fmt::Display for SnappyError {
                 f.write_str("snappy: invalid stream identifier payload (expected \"sNaPpY\")")
             }
             SnappyError::UnsupportedChunk { chunk_type } => {
-                write!(
-                    f,
-                    "snappy: unsupported unskippable chunk type 0x{chunk_type:02x}"
-                )
+                write!(f, "snappy: unsupported unskippable chunk type 0x{chunk_type:02x}")
             }
             SnappyError::ChecksumMismatch { expected, found } => {
-                write!(
-                    f,
-                    "snappy: masked CRC-32C mismatch (expected 0x{expected:08x}, computed 0x{found:08x})"
-                )
+                write!(f, "snappy: masked CRC-32C mismatch (expected 0x{expected:08x}, computed 0x{found:08x})")
             }
             SnappyError::ChunkTooLarge { bytes, limit } => {
-                write!(
-                    f,
-                    "snappy: framed chunk uncompressed size {bytes} exceeds limit {limit}"
-                )
+                write!(f, "snappy: framed chunk uncompressed size {bytes} exceeds limit {limit}")
             }
             SnappyError::OutputLimitExceeded { bytes, limit } => {
                 write!(f, "snappy: output size {bytes} exceeds caller limit {limit}")
@@ -193,10 +164,7 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, SnappyError> {
 }
 
 #[inline]
-fn write_varint_u32<A: Allocator>(
-    cur: &mut ByteCursor<'_, A>,
-    value: u32,
-) -> Result<(), SnappyError> {
+fn write_varint_u32<A: Allocator>(cur: &mut ByteCursor<'_, A>, value: u32) -> Result<(), SnappyError> {
     let (bytes, len) = blaze_leb128::encode_u64(u64::from(value));
     cur.try_write_slice(&bytes[..len])?;
     Ok(())
@@ -395,10 +363,7 @@ fn compress_raw_into_cursor<A: Allocator>(
 
         let mut match_len: usize = 4;
         let max_extra = input.len().saturating_sub(ip + 4);
-        if let (Some(a), Some(b)) = (
-            input.get(found_prev + 4..found_prev + 4 + max_extra),
-            input.get(ip + 4..),
-        ) {
+        if let (Some(a), Some(b)) = (input.get(found_prev + 4..found_prev + 4 + max_extra), input.get(ip + 4..)) {
             match_len += count_match(a, b);
         }
 
@@ -448,15 +413,10 @@ fn compress_raw_into_cursor<A: Allocator>(
 ///
 /// Writes the LEB128 uncompressed length varint followed by literal (`0b00`) and copy
 /// (`0b01`, `0b10`, `0b11`) tags produced by a 4096-entry 4-byte hash table.
-pub fn compress_in<A: Allocator + Copy>(
-    input: &[u8],
-    alloc: A,
-) -> Result<Vec<u8, A>, SnappyError> {
+pub fn compress_in<A: Allocator + Copy>(input: &[u8], alloc: A) -> Result<Vec<u8, A>, SnappyError> {
     let max_u32 = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
-    let len_u32 = u32::try_from(input.len()).map_err(|_| SnappyError::InputTooLarge {
-        bytes: input.len(),
-        limit: max_u32,
-    })?;
+    let len_u32 =
+        u32::try_from(input.len()).map_err(|_| SnappyError::InputTooLarge { bytes: input.len(), limit: max_u32 })?;
 
     if input.len() < 4 {
         let cap = 6 + input.len() + 32;
@@ -473,8 +433,7 @@ pub fn compress_in<A: Allocator + Copy>(
 
     let scratch = Erased::new(alloc);
     let mut table_vec = alloc_hash_table(scratch.handle())?;
-    let table_arr: &mut [u32; HASH_SIZE] =
-        table_vec.as_mut_slice().try_into().map_err(|_| SnappyError::Truncated)?;
+    let table_arr: &mut [u32; HASH_SIZE] = table_vec.as_mut_slice().try_into().map_err(|_| SnappyError::Truncated)?;
 
     let mut cur = out.byte_cursor();
     write_varint_u32(&mut cur, len_u32)?;
@@ -487,12 +446,7 @@ pub fn compress_in<A: Allocator + Copy>(
 
 #[cold]
 #[inline(never)]
-fn read_long_lit_len(
-    input: &[u8],
-    pos: &mut usize,
-    code: u8,
-    declared_len: usize,
-) -> Result<usize, SnappyError> {
+fn read_long_lit_len(input: &[u8], pos: &mut usize, code: u8, declared_len: usize) -> Result<usize, SnappyError> {
     match code {
         60 => {
             let extra = *input.get(*pos).ok_or(SnappyError::Truncated)?;
@@ -530,10 +484,9 @@ fn decompress_raw_into<A: Allocator>(
     start_pos: usize,
 ) -> Result<(), SnappyError> {
     let base_len = cur.len();
-    let target_end = base_len.checked_add(declared_len).ok_or(SnappyError::LengthMismatch {
-        expected: declared_len,
-        found: usize::MAX,
-    })?;
+    let target_end = base_len
+        .checked_add(declared_len)
+        .ok_or(SnappyError::LengthMismatch { expected: declared_len, found: usize::MAX })?;
 
     // Every 3 bytes of Snappy payload produce at most 64 bytes (21.33x), so a valid block never
     // exceeds `22 * payload_len`; capping by this prevents a tiny hostile block from OOMing while
@@ -564,10 +517,7 @@ fn decompress_raw_into<A: Allocator>(
 
                 let rem_out = target_end.saturating_sub(dst);
                 if lit_len > rem_out {
-                    let found = dst
-                        .saturating_sub(base_len)
-                        .checked_add(lit_len)
-                        .unwrap_or(usize::MAX);
+                    let found = dst.saturating_sub(base_len).checked_add(lit_len).unwrap_or(usize::MAX);
                     return Err(SnappyError::LengthMismatch { expected: declared_len, found });
                 }
                 let lit_end = pos.checked_add(lit_len).ok_or(SnappyError::Truncated)?;
@@ -593,8 +543,7 @@ fn decompress_raw_into<A: Allocator>(
             }
             TAG_COPY_2 => {
                 let copy_len = usize::from(tag >> 2) + 1;
-                let offset =
-                    usize::from(read_u16_le_fast(input, pos).ok_or(SnappyError::Truncated)?);
+                let offset = usize::from(read_u16_le_fast(input, pos).ok_or(SnappyError::Truncated)?);
                 pos += 2;
                 (offset, copy_len)
             }
@@ -626,10 +575,7 @@ fn decompress_raw_into<A: Allocator>(
 
     let dst = cur.len();
     if dst != target_end {
-        return Err(SnappyError::LengthMismatch {
-            expected: declared_len,
-            found: dst.saturating_sub(base_len),
-        });
+        return Err(SnappyError::LengthMismatch { expected: declared_len, found: dst.saturating_sub(base_len) });
     }
     Ok(())
 }
@@ -647,10 +593,7 @@ pub fn decompress_in<A: Allocator + Copy>(
     let (declared_u32, start_pos) = decode_varint_u32(input)?;
     let declared_len = blaze_int::idx(declared_u32);
     if declared_len > max_output_bytes {
-        return Err(SnappyError::OutputLimitExceeded {
-            bytes: declared_len,
-            limit: max_output_bytes,
-        });
+        return Err(SnappyError::OutputLimitExceeded { bytes: declared_len, limit: max_output_bytes });
     }
 
     let mut out = if declared_len > 0 {
@@ -673,10 +616,7 @@ pub fn decompress_in<A: Allocator + Copy>(
 /// Emits the stream identifier chunk followed by compressed (`0x00`) or uncompressed (`0x01`)
 /// 64 KiB chunks, each protected by a 4-byte little-endian masked CRC-32C computed with
 /// [`blaze_digest::crc32c`].
-pub fn compress_framed_in<A: Allocator + Copy>(
-    input: &[u8],
-    alloc: A,
-) -> Result<Vec<u8, A>, SnappyError> {
+pub fn compress_framed_in<A: Allocator + Copy>(input: &[u8], alloc: A) -> Result<Vec<u8, A>, SnappyError> {
     if input.is_empty() {
         let mut out = Vec::try_with_capacity_in(STREAM_IDENTIFIER_CHUNK.len(), alloc)?;
         out.try_extend_from_slice(&STREAM_IDENTIFIER_CHUNK)?;
@@ -703,17 +643,13 @@ pub fn compress_framed_in<A: Allocator + Copy>(
 
         let compressed_len = if chunk.len() >= 4 {
             let tvec = table_vec.as_mut().ok_or(SnappyError::Truncated)?;
-            let table_arr: &mut [u32; HASH_SIZE] =
-                tvec.as_mut_slice().try_into().map_err(|_| SnappyError::Truncated)?;
+            let table_arr: &mut [u32; HASH_SIZE] = tvec.as_mut_slice().try_into().map_err(|_| SnappyError::Truncated)?;
             table_arr.fill(0);
-            let chunk_len_u32 = u32::try_from(chunk.len()).map_err(|_| SnappyError::ChunkTooLarge {
-                bytes: chunk.len(),
-                limit: MAX_CHUNK_UNCOMPRESSED,
-            })?;
-            let abort_at = payload_start.checked_add(chunk.len() - 1).ok_or(SnappyError::InputTooLarge {
-                bytes: input.len(),
-                limit: usize::MAX - payload_start,
-            })?;
+            let chunk_len_u32 = u32::try_from(chunk.len())
+                .map_err(|_| SnappyError::ChunkTooLarge { bytes: chunk.len(), limit: MAX_CHUNK_UNCOMPRESSED })?;
+            let abort_at = payload_start
+                .checked_add(chunk.len() - 1)
+                .ok_or(SnappyError::InputTooLarge { bytes: input.len(), limit: usize::MAX - payload_start })?;
             let mut cur = out.byte_cursor();
             write_varint_u32(&mut cur, chunk_len_u32)?;
             let fitted = compress_raw_into_cursor(chunk, &mut cur, table_arr, Some(abort_at))?;
@@ -733,19 +669,13 @@ pub fn compress_framed_in<A: Allocator + Copy>(
             }
         };
 
-        let chunk_body_len = payload_len.checked_add(4).ok_or(SnappyError::ChunkTooLarge {
-            bytes: usize::MAX,
-            limit: MAX_CHUNK_UNCOMPRESSED,
-        })?;
-        let body_u32 = u32::try_from(chunk_body_len).map_err(|_| SnappyError::ChunkTooLarge {
-            bytes: chunk_body_len,
-            limit: 0x00FF_FFFF,
-        })?;
+        let chunk_body_len = payload_len
+            .checked_add(4)
+            .ok_or(SnappyError::ChunkTooLarge { bytes: usize::MAX, limit: MAX_CHUNK_UNCOMPRESSED })?;
+        let body_u32 = u32::try_from(chunk_body_len)
+            .map_err(|_| SnappyError::ChunkTooLarge { bytes: chunk_body_len, limit: 0x00FF_FFFF })?;
         if body_u32 > 0x00FF_FFFF {
-            return Err(SnappyError::ChunkTooLarge {
-                bytes: chunk_body_len,
-                limit: 0x00FF_FFFF,
-            });
+            return Err(SnappyError::ChunkTooLarge { bytes: chunk_body_len, limit: 0x00FF_FFFF });
         }
         let [l0, l1, l2, _] = body_u32.to_le_bytes();
         let [c0, c1, c2, c3] = masked_crc.to_le_bytes();
@@ -778,11 +708,7 @@ fn decompress_framed_in_planted<A: Allocator + Copy>(
     }
 
     let est = input.len().min(limits.most_output_bytes).min(MAX_EXACT_PREALLOC);
-    let mut out = if est > 0 {
-        Vec::try_with_capacity_in(est.saturating_add(32), alloc)?
-    } else {
-        Vec::new_in(alloc)
-    };
+    let mut out = if est > 0 { Vec::try_with_capacity_in(est.saturating_add(32), alloc)? } else { Vec::new_in(alloc) };
     {
         let mut cur = out.byte_cursor();
         let mut pos: usize = 0;
@@ -792,10 +718,7 @@ fn decompress_framed_in_planted<A: Allocator + Copy>(
         while pos < input.len() {
             chunks = chunks.saturating_add(1);
             if chunks > limits.most_chunks {
-                return Err(SnappyError::TooManyChunks {
-                    count: chunks,
-                    limit: limits.most_chunks,
-                });
+                return Err(SnappyError::TooManyChunks { count: chunks, limit: limits.most_chunks });
             }
 
             let chunk_type = *input.get(pos).ok_or(SnappyError::Truncated)?;
@@ -830,17 +753,12 @@ fn decompress_framed_in_planted<A: Allocator + Copy>(
                     let (declared_u32, data_start) = decode_varint_u32(block_bytes)?;
                     let declared_len = blaze_int::idx(declared_u32);
                     if declared_len > MAX_CHUNK_UNCOMPRESSED {
-                        return Err(SnappyError::ChunkTooLarge {
-                            bytes: declared_len,
-                            limit: MAX_CHUNK_UNCOMPRESSED,
-                        });
+                        return Err(SnappyError::ChunkTooLarge { bytes: declared_len, limit: MAX_CHUNK_UNCOMPRESSED });
                     }
-                    let total_after = cur.len().checked_add(declared_len).ok_or(
-                        SnappyError::OutputLimitExceeded {
-                            bytes: usize::MAX,
-                            limit: limits.most_output_bytes,
-                        },
-                    )?;
+                    let total_after = cur.len().checked_add(declared_len).ok_or(SnappyError::OutputLimitExceeded {
+                        bytes: usize::MAX,
+                        limit: limits.most_output_bytes,
+                    })?;
                     if total_after > limits.most_output_bytes {
                         return Err(SnappyError::OutputLimitExceeded {
                             bytes: total_after,
@@ -852,8 +770,7 @@ fn decompress_framed_in_planted<A: Allocator + Copy>(
                     decompress_raw_into(block_bytes, &mut cur, declared_len, data_start)?;
 
                     if !plant_skip_crc {
-                        let decoded =
-                            cur.as_slice().get(chunk_out_start..).ok_or(SnappyError::Truncated)?;
+                        let decoded = cur.as_slice().get(chunk_out_start..).ok_or(SnappyError::Truncated)?;
                         let actual_masked = mask_crc32c(crc32c(decoded));
                         if actual_masked != expected_masked {
                             return Err(SnappyError::ChecksumMismatch {
@@ -867,17 +784,12 @@ fn decompress_framed_in_planted<A: Allocator + Copy>(
                     let expected_masked = read_u32_le(body, 0)?;
                     let payload = body.get(4..).ok_or(SnappyError::Truncated)?;
                     if payload.len() > MAX_CHUNK_UNCOMPRESSED {
-                        return Err(SnappyError::ChunkTooLarge {
-                            bytes: payload.len(),
-                            limit: MAX_CHUNK_UNCOMPRESSED,
-                        });
+                        return Err(SnappyError::ChunkTooLarge { bytes: payload.len(), limit: MAX_CHUNK_UNCOMPRESSED });
                     }
-                    let total_after = cur.len().checked_add(payload.len()).ok_or(
-                        SnappyError::OutputLimitExceeded {
-                            bytes: usize::MAX,
-                            limit: limits.most_output_bytes,
-                        },
-                    )?;
+                    let total_after = cur.len().checked_add(payload.len()).ok_or(SnappyError::OutputLimitExceeded {
+                        bytes: usize::MAX,
+                        limit: limits.most_output_bytes,
+                    })?;
                     if total_after > limits.most_output_bytes {
                         return Err(SnappyError::OutputLimitExceeded {
                             bytes: total_after,
@@ -919,9 +831,9 @@ mod tests {
     use blaze_sim::{Broke, Config, Tape, check, control};
 
     use super::{
-        CHUNK_COMPRESSED, CHUNK_UNCOMPRESSED, STREAM_IDENTIFIER_CHUNK, SnappyError, SnappyLimits,
-        TAG_COPY_4, compress_framed_in, compress_in, decompress_framed_in,
-        decompress_framed_in_planted, decompress_in, mask_crc32c,
+        CHUNK_COMPRESSED, CHUNK_UNCOMPRESSED, STREAM_IDENTIFIER_CHUNK, SnappyError, SnappyLimits, TAG_COPY_4,
+        compress_framed_in, compress_in, decompress_framed_in, decompress_framed_in_planted, decompress_in,
+        mask_crc32c,
     };
     use blaze_digest::crc32c;
 
@@ -961,10 +873,7 @@ mod tests {
         rep.resize(16_384, b'R');
         let raw_rep = compress_in(rep.as_slice(), alloc).expect("raw rep");
         assert!(raw_rep.len() < 1_024);
-        assert_eq!(
-            decompress_in(raw_rep.as_slice(), 32_768, alloc).expect("dec rep").as_slice(),
-            rep.as_slice()
-        );
+        assert_eq!(decompress_in(raw_rep.as_slice(), 32_768, alloc).expect("dec rep").as_slice(), rep.as_slice());
 
         // Multi-chunk (> 64 KiB) + 4-byte copy tag (offset > 65_535)
         let marker = b"SNAPPY_LONG_DISTANCE_MATCH_01234";
@@ -1021,9 +930,7 @@ mod tests {
         with_skip.extend_from_slice(&masked.to_le_bytes());
         with_skip.extend_from_slice(payload);
         assert_eq!(
-            decompress_framed_in(with_skip.as_slice(), SnappyLimits::SHIPPED, alloc)
-                .expect("skippable")
-                .as_slice(),
+            decompress_framed_in(with_skip.as_slice(), SnappyLimits::SHIPPED, alloc).expect("skippable").as_slice(),
             payload
         );
 
@@ -1113,13 +1020,10 @@ mod tests {
             }
 
             // Framed stream round-trip
-            let framed = compress_framed_in(payload.as_slice(), alloc).map_err(|e| {
-                Broke::Oracle(format_in!(alloc, "framed compress: {e}").as_str().into())
-            })?;
-            let decoded_framed =
-                decompress_framed_in(framed.as_slice(), SnappyLimits::SHIPPED, alloc).map_err(
-                    |e| Broke::Oracle(format_in!(alloc, "framed decompress: {e}").as_str().into()),
-                )?;
+            let framed = compress_framed_in(payload.as_slice(), alloc)
+                .map_err(|e| Broke::Oracle(format_in!(alloc, "framed compress: {e}").as_str().into()))?;
+            let decoded_framed = decompress_framed_in(framed.as_slice(), SnappyLimits::SHIPPED, alloc)
+                .map_err(|e| Broke::Oracle(format_in!(alloc, "framed decompress: {e}").as_str().into()))?;
             if decoded_framed.as_slice() != payload.as_slice() {
                 return Err(Broke::Oracle("framed round-trip mismatch".into()));
             }
@@ -1151,9 +1055,8 @@ mod tests {
         control(Config::cases(128), false, true, "", |tape, plant| {
             let alloc = h.alloc();
             let payload = draw_payload(tape, 1, alloc);
-            let mut framed = compress_framed_in(payload.as_slice(), alloc).map_err(|e| {
-                Broke::Oracle(format_in!(alloc, "compress_framed_in: {e}").as_str().into())
-            })?;
+            let mut framed = compress_framed_in(payload.as_slice(), alloc)
+                .map_err(|e| Broke::Oracle(format_in!(alloc, "compress_framed_in: {e}").as_str().into()))?;
 
             // Corrupt 1 byte inside the first data chunk's 4-byte masked CRC-32C (bytes 14..18).
             let crc_off = tape.int_in(0usize..=3usize, "crc_byte");
@@ -1162,19 +1065,14 @@ mod tests {
                 *slot ^= xor;
             }
 
-            match decompress_framed_in_planted(
-                framed.as_slice(),
-                SnappyLimits::SHIPPED,
-                alloc,
-                plant,
-            ) {
+            match decompress_framed_in_planted(framed.as_slice(), SnappyLimits::SHIPPED, alloc, plant) {
                 Err(SnappyError::ChecksumMismatch { .. }) => Ok(()),
-                Ok(_) => Err(Broke::Oracle(
-                    "corrupted Snappy masked CRC-32C was accepted without ChecksumMismatch".into(),
-                )),
-                Err(other) => Err(Broke::Oracle(
-                    format_in!(alloc, "expected ChecksumMismatch, got {other}").as_str().into(),
-                )),
+                Ok(_) => {
+                    Err(Broke::Oracle("corrupted Snappy masked CRC-32C was accepted without ChecksumMismatch".into()))
+                }
+                Err(other) => {
+                    Err(Broke::Oracle(format_in!(alloc, "expected ChecksumMismatch, got {other}").as_str().into()))
+                }
             }
         });
     }

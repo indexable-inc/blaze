@@ -6,22 +6,20 @@
 
 use core::alloc::Allocator;
 
-use blaze_data::{Cursor, Kind, Shape, ShapeError, Value};
 use crate::GuardedVec;
+use blaze_data::{Cursor, Kind, Shape, ShapeError, Value};
 use blaze_own::{AllocFailure, Box as OwnBox, Refused, SharedAlloc, String as OwnString};
 use blaze_search::engine::DEFAULT_RRF_K;
 
-use crate::ast::{
-    BoostWeights, FieldKind, FileKind, ParsedQuery, QueryBranch, QueryExpr, QueryHints,
-};
+use crate::ast::{BoostWeights, FieldKind, FileKind, ParsedQuery, QueryBranch, QueryExpr, QueryHints};
 use crate::error::{ParseError, SchemaError, TabSyntaxError};
 use crate::explain::{ExplainError, render_in};
 use crate::parser::{
     MAX_EXPR_NODES, MAX_PARSE_DEPTH, MAX_QUERY_BYTES, MAX_QUERY_TOKENS, check_phrase, parse_query_str,
 };
 use crate::range::{
-    RangeFilter, parse_depth_range, parse_dimension_range, parse_duration_range, parse_mtime_range,
-    parse_pages_range, parse_resolution_range, parse_size_range,
+    RangeFilter, parse_depth_range, parse_dimension_range, parse_duration_range, parse_mtime_range, parse_pages_range,
+    parse_resolution_range, parse_size_range,
 };
 
 /// Internal error wrapper satisfying `From<ShapeError<A>>` for any cursor allocator `A`.
@@ -68,44 +66,25 @@ impl<'a, A: Allocator> LocalErr<'a, A> {
 }
 
 /// Parses a `blaze-tab` structured LLM query into [`ParsedQuery`] (`QueryExpr` + `QueryHints`).
-pub fn parse_query_tab<'a>(
-    bytes: &[u8],
-    alloc: SharedAlloc<'a>,
-) -> Result<ParsedQuery<'a>, SchemaError<'a>> {
+pub fn parse_query_tab<'a>(bytes: &[u8], alloc: SharedAlloc<'a>) -> Result<ParsedQuery<'a>, SchemaError<'a>> {
     let local = alloc.local();
-    let limits = blaze_tab::Limits {
-        most_bytes: MAX_QUERY_BYTES,
-        most_depth: MAX_PARSE_DEPTH,
-        ..blaze_tab::Limits::SHIPPED
-    };
+    let limits =
+        blaze_tab::Limits { most_bytes: MAX_QUERY_BYTES, most_depth: MAX_PARSE_DEPTH, ..blaze_tab::Limits::SHIPPED };
     let value = blaze_tab::read(bytes, limits, local).map_err(|err| {
         let path = match OwnString::try_from_str_in(err.path.as_str(), alloc) {
             Ok(path) => path,
             Err(source) => return SchemaError::Allocation(source),
         };
-        SchemaError::Tab(TabSyntaxError {
-            at: err.at,
-            line: err.line,
-            col: err.col,
-            path,
-            what: err.what,
-        })
+        SchemaError::Tab(TabSyntaxError { at: err.at, line: err.line, col: err.col, path, what: err.what })
     })?;
     parse_query_value_in(&value, local, alloc)
 }
 
 /// Parses a strict RFC 8259 JSON structured LLM query into [`ParsedQuery`] (`QueryExpr` + `QueryHints`).
-pub fn parse_query_json<'a>(
-    bytes: &[u8],
-    alloc: SharedAlloc<'a>,
-) -> Result<ParsedQuery<'a>, SchemaError<'a>> {
-    let limits = blaze_json::Limits {
-        most_bytes: MAX_QUERY_BYTES,
-        most_depth: MAX_PARSE_DEPTH,
-        ..blaze_json::Limits::SHIPPED
-    };
-    let value = blaze_json::read_in(bytes, limits, alloc)
-        .map_err(SchemaError::Json)?;
+pub fn parse_query_json<'a>(bytes: &[u8], alloc: SharedAlloc<'a>) -> Result<ParsedQuery<'a>, SchemaError<'a>> {
+    let limits =
+        blaze_json::Limits { most_bytes: MAX_QUERY_BYTES, most_depth: MAX_PARSE_DEPTH, ..blaze_json::Limits::SHIPPED };
+    let value = blaze_json::read_in(bytes, limits, alloc).map_err(SchemaError::Json)?;
     parse_query_value_in(&value, alloc, alloc)
 }
 
@@ -142,13 +121,10 @@ fn check_value<'a, A: Allocator>(
     if depth >= MAX_PARSE_DEPTH && matches!(value, Value::List(_) | Value::Map(_)) {
         return Err(SchemaError::Limit { resource: "schema depth", max: MAX_PARSE_DEPTH });
     }
-    *tokens = tokens.checked_sub(1).ok_or(SchemaError::Limit {
-        resource: "schema values", max: MAX_QUERY_TOKENS,
-    })?;
+    *tokens = tokens.checked_sub(1).ok_or(SchemaError::Limit { resource: "schema values", max: MAX_QUERY_TOKENS })?;
     let charge = |left: &mut usize, data: &[u8]| {
-        *left = left.checked_sub(data.len()).ok_or(SchemaError::Limit {
-            resource: "query bytes", max: MAX_QUERY_BYTES,
-        })?;
+        *left =
+            left.checked_sub(data.len()).ok_or(SchemaError::Limit { resource: "query bytes", max: MAX_QUERY_BYTES })?;
         if data.contains(&0) {
             return Err(SchemaError::Nul);
         }
@@ -333,16 +309,14 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
 
         if let Some(c) = f.cursor_opt("width")? {
             if !c.is_null() {
-                let r =
-                    parse_dimension_range(c.text()?, 0, "width").map_err(|e| expr_err(&c, e, alloc))?;
+                let r = parse_dimension_range(c.text()?, 0, "width").map_err(|e| expr_err(&c, e, alloc))?;
                 clauses.try_push(QueryExpr::Range(RangeFilter::Width(r)))?;
             }
         }
 
         if let Some(c) = f.cursor_opt("height")? {
             if !c.is_null() {
-                let r = parse_dimension_range(c.text()?, 0, "height")
-                    .map_err(|e| expr_err(&c, e, alloc))?;
+                let r = parse_dimension_range(c.text()?, 0, "height").map_err(|e| expr_err(&c, e, alloc))?;
                 clauses.try_push(QueryExpr::Range(RangeFilter::Height(r)))?;
             }
         }
@@ -359,11 +333,7 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
             if !c.is_null() {
                 let trimmed = c.text()?.trim();
                 if trimmed.is_empty() {
-                    return Err(expr_err(
-                        &c,
-                        ParseError::ExpectedFieldValue { offset: 0, field: "similar" },
-                        alloc,
-                    ));
+                    return Err(expr_err(&c, ParseError::ExpectedFieldValue { offset: 0, field: "similar" }, alloc));
                 }
                 clauses.try_push(QueryExpr::SimilarTo { path: OwnString::try_from_str_in(trimmed, alloc)? })?;
             }
@@ -392,21 +362,20 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
         // Charge the entire fan-out before making the first deep copy.
         let mut nodes = if clauses.is_empty() { 0 } else { branches.len() };
         let mut bytes = 0usize;
-        for (expr, copies) in branch_or_exprs.iter().map(|expr| (expr, 1usize))
-            .chain(clauses.iter().map(|expr| (expr, branches.len())))
+        for (expr, copies) in
+            branch_or_exprs.iter().map(|expr| (expr, 1usize)).chain(clauses.iter().map(|expr| (expr, branches.len())))
         {
             let (n, b) = expr.validated_size().map_err(|e| expr_err(root, e, alloc))?;
             nodes = nodes.saturating_add(n.saturating_mul(copies));
             bytes = bytes.saturating_add(b.saturating_mul(copies));
             if nodes > MAX_EXPR_NODES {
                 return Err(LocalErr::Schema(SchemaError::Limit {
-                    resource: "branch expression nodes", max: MAX_EXPR_NODES,
+                    resource: "branch expression nodes",
+                    max: MAX_EXPR_NODES,
                 }));
             }
             if bytes > MAX_QUERY_BYTES {
-                return Err(LocalErr::Schema(SchemaError::Limit {
-                    resource: "branch bytes", max: MAX_QUERY_BYTES,
-                }));
+                return Err(LocalErr::Schema(SchemaError::Limit { resource: "branch bytes", max: MAX_QUERY_BYTES }));
             }
         }
     }
@@ -484,10 +453,7 @@ fn decode_single_branch<'a, A: Allocator + Clone>(
             Some(wc) if !wc.is_null() => decode_positive_f32(&wc)?,
             None | Some(_) => 1.0,
         };
-        Ok((
-            QueryBranch { terms: OwnString::try_from_str_in(terms_raw, alloc)?, expr, lang, weight },
-            dup_expr,
-        ))
+        Ok((QueryBranch { terms: OwnString::try_from_str_in(terms_raw, alloc)?, expr, lang, weight }, dup_expr))
     })
 }
 
@@ -667,11 +633,7 @@ fn decode_field_atom<'a, A: Allocator + Clone>(
 ) -> Result<QueryExpr<'a>, LocalErr<'a, A>> {
     let trimmed = cursor.text()?.trim();
     if trimmed.is_empty() {
-        return Err(expr_err(
-            cursor,
-            ParseError::ExpectedFieldValue { offset: 0, field: field.as_str() },
-            alloc,
-        ));
+        return Err(expr_err(cursor, ParseError::ExpectedFieldValue { offset: 0, field: field.as_str() }, alloc));
     }
 
     match field {
@@ -683,11 +645,7 @@ fn decode_field_atom<'a, A: Allocator + Clone>(
         FieldKind::Ext => {
             let norm = trimmed.trim_start_matches('.');
             if norm.is_empty() {
-                return Err(expr_err(
-                    cursor,
-                    ParseError::ExpectedFieldValue { offset: 0, field: "ext" },
-                    alloc,
-                ));
+                return Err(expr_err(cursor, ParseError::ExpectedFieldValue { offset: 0, field: "ext" }, alloc));
             }
             let mut term = QueryExpr::try_term(norm, 0, 1.0, alloc)?;
             if let QueryExpr::Term { raw, .. } = &mut term {
@@ -695,10 +653,9 @@ fn decode_field_atom<'a, A: Allocator + Clone>(
             }
             Ok(term)
         }
-        FieldKind::Name | FieldKind::Dir | FieldKind::Path | FieldKind::Lang | FieldKind::Sym
-        | FieldKind::Fn | FieldKind::Struct | FieldKind::Enum | FieldKind::Trait | FieldKind::Impl
-        | FieldKind::Import | FieldKind::Def | FieldKind::Title | FieldKind::Author
-        | FieldKind::Codec | FieldKind::Transcript => {
+        FieldKind::Name | FieldKind::Dir | FieldKind::Path | FieldKind::Lang | FieldKind::Sym | FieldKind::Fn
+        | FieldKind::Struct | FieldKind::Enum | FieldKind::Trait | FieldKind::Impl | FieldKind::Import
+        | FieldKind::Def | FieldKind::Title | FieldKind::Author | FieldKind::Codec | FieldKind::Transcript => {
             if trimmed.starts_with('/') || trimmed.starts_with('"') || trimmed.starts_with('~') {
                 parse_query_str(trimmed, alloc).map_err(|e| expr_err(cursor, e, alloc))
             } else {
@@ -708,9 +665,7 @@ fn decode_field_atom<'a, A: Allocator + Clone>(
     }
 }
 
-fn decode_boost_weights<'a, A: Allocator + Clone>(
-    cursor: &Cursor<'_, '_, A>,
-) -> Result<BoostWeights, LocalErr<'a, A>> {
+fn decode_boost_weights<'a, A: Allocator + Clone>(cursor: &Cursor<'_, '_, A>) -> Result<BoostWeights, LocalErr<'a, A>> {
     let mut weights = BoostWeights::DEFAULT;
     cursor.fields::<(), LocalErr<'a, A>>(|f| {
         if let Some(c) = f.cursor_opt("name")? {
@@ -754,12 +709,9 @@ fn decode_boost_weights<'a, A: Allocator + Clone>(
     Ok(weights)
 }
 
-fn decode_positive_f32<'a, A: Allocator + Clone>(
-    cursor: &Cursor<'_, '_, A>,
-) -> Result<f32, LocalErr<'a, A>> {
-    positive_f32(cursor.f64_or_int()?).ok_or_else(|| {
-        LocalErr::Shape(cursor.error(Shape::OutOfRange { ty: "positive finite f32" }))
-    })
+fn decode_positive_f32<'a, A: Allocator + Clone>(cursor: &Cursor<'_, '_, A>) -> Result<f32, LocalErr<'a, A>> {
+    positive_f32(cursor.f64_or_int()?)
+        .ok_or_else(|| LocalErr::Shape(cursor.error(Shape::OutOfRange { ty: "positive finite f32" })))
 }
 
 /// Round to nearest, ties to even, including subnormals at the bottom of the range.

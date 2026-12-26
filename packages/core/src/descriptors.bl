@@ -193,7 +193,12 @@ impl<H: Send + Sync + 'static> Table<H> {
     /// on its ring) allocates no shard's table for it.
     pub(crate) fn new(bound: usize) -> Table<H> {
         Table {
-            found: SharedMap::new(SharedMapOpts { name: "core.descriptors.found", hasher: FixedState, alloc: Global, capacity: None }),
+            found: SharedMap::new(SharedMapOpts {
+                name: "core.descriptors.found",
+                hasher: FixedState,
+                alloc: Global,
+                capacity: None,
+            }),
             owned: Lock::new(
                 "core.descriptors",
                 Owned {
@@ -248,7 +253,8 @@ impl<H: Send + Sync + 'static> Table<H> {
                     found.used.store(self.tick.load(Ordering::Relaxed), Ordering::Relaxed);
                 }
                 (held, Some(opened))
-            } else if self.forgets.load(Ordering::Relaxed) != opening.forgets && !plant.has(TablePlant::KeptAfterForget) {
+            } else if self.forgets.load(Ordering::Relaxed) != opening.forgets && !plant.has(TablePlant::KeptAfterForget)
+            {
                 // Relaxed: forgets move under the lock held here. The open may be of the file a
                 // forget let go: the read takes it, the table does not keep it.
                 return opened;
@@ -256,7 +262,10 @@ impl<H: Send + Sync + 'static> Table<H> {
                 let mut evicted = None;
                 if owned.files.len() >= self.bound && !plant.has(TablePlant::PastBound) {
                     // The oldest stamp; under the lock both halves hold the same keys.
-                    let oldest = pinned.iter().min_by_key(|(_, found)| found.used.load(Ordering::Relaxed)).map(|((name, cache, access), _)| (name.share(), *cache, *access)); // clone: two refcounts, once a descriptor closed
+                    let oldest = pinned
+                        .iter()
+                        .min_by_key(|(_, found)| found.used.load(Ordering::Relaxed))
+                        .map(|((name, cache, access), _)| (name.share(), *cache, *access)); // clone: two refcounts, once a descriptor closed
                     // A miss may proceed uncached, never over budget, even if the
                     // weak half could not supply a matching eviction candidate.
                     let Some(oldest) = oldest else { return opened };
@@ -271,7 +280,10 @@ impl<H: Send + Sync + 'static> Table<H> {
                 }
                 let now = self.tick.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
                 // alloc: an entry of each half, once a descriptor kept.
-                pinned.insert((key.0.share(), key.1, key.2), Found { file: Arc::downgrade(&opened), used: AtomicU64::new(now) }); // clone: a refcount
+                pinned.insert(
+                    (key.0.share(), key.1, key.2),
+                    Found { file: Arc::downgrade(&opened), used: AtomicU64::new(now) },
+                ); // clone: a refcount
                 owned.files.insert(key, Arc::clone(&opened)); // clone: a refcount, the table's
                 (opened, evicted)
             }

@@ -324,8 +324,7 @@ impl Planner {
 
     /// Makes the tables, for a stream that begins with `data` and has `whole` bytes if its length is known.
     pub(crate) fn prepare(&mut self, data: &[u8], whole: Option<usize>) -> Result<(), AllocFailure>
-    using alloc: blaze_own::Alloc<'_>
-    {
+    using alloc: blaze_own::Alloc<'_> {
         let most = whole.unwrap_or(usize::MAX);
         let mut bits = 9;
         while bits < HASH_BITS && most >> bits != 0 {
@@ -378,9 +377,7 @@ impl Planner {
     }
 
     #[blaze::consumes]
-    pub(crate) fn free(self)
-    using alloc: blaze_own::Alloc<'_>
-    {
+    pub(crate) fn free(self) using alloc: blaze_own::Alloc<'_> {
         let Planner { heads, links, steps, costs, .. } = self;
         heads.free();
         links.free();
@@ -417,7 +414,9 @@ impl Planner {
             self.plan(data, from, part);
         }
         let mut at = 0;
-        while let Some(&step) = self.steps.get(at) && at < part.len() {
+        while let Some(&step) = self.steps.get(at)
+            && at < part.len()
+        {
             send(step)?;
             if step < BYTE {
                 let end = at + step.widen_to::<usize>();
@@ -472,7 +471,11 @@ impl Planner {
         if found == NONE {
             return false;
         }
-        let Some((before, links)) = self.links.get_mut(..to - from).and_then(|links| links.split_at_mut_checked(at - from)) else { return false };
+        let Some((before, links)) =
+            self.links.get_mut(..to - from).and_then(|links| links.split_at_mut_checked(at - from))
+        else {
+            return false
+        };
         before.fill(NONE);
         let Some((first, links)) = links.split_first_mut() else { return false };
         *first = found;
@@ -561,7 +564,9 @@ impl Planner {
                 at += 1;
                 continue;
             }
-            if run != at && let Some(step) = self.steps.get_mut(run) {
+            if run != at
+                && let Some(step) = self.steps.get_mut(run)
+            {
                 *step = (at - run).saturate::<u32>();
             }
             let taken = if link < TOLD { link } else { longer(data, from + at, link, len - at) };
@@ -571,7 +576,9 @@ impl Planner {
             at += length(taken);
             run = at;
         }
-        if run != len && let Some(step) = self.steps.get_mut(run) {
+        if run != len
+            && let Some(step) = self.steps.get_mut(run)
+        {
             *step = (len - run).saturate::<u32>();
         }
     }

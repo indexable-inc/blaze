@@ -13,8 +13,10 @@ use core::alloc::Allocator;
 use core::{fmt, mem, ops::ControlFlow};
 
 use blaze_own::{
-    Alloc, AllocFailure, BTreeMap, Erased, String, cap::Vec, replace_linear, swap_linear,
+    Alloc, AllocFailure, BTreeMap, Erased, String,
+    cap::Vec,
     planted::{NoPlant, Planted},
+    replace_linear, swap_linear,
 };
 
 use crate::{DataPlant, Value};
@@ -64,18 +66,11 @@ impl From<AllocFailure> for MapBuildError {
 
 impl<A: Allocator + Clone> MapBuilder<A> {
     pub(crate) fn new(capacity: usize, alloc: A) -> Result<Self, AllocFailure> {
-        Ok(Self {
-            map: Map::try_with_capacity_in(capacity, alloc.clone())?,
-            keys: BTreeMap::new_in(alloc),
-        })
+        Ok(Self { map: Map::try_with_capacity_in(capacity, alloc.clone())?, keys: BTreeMap::new_in(alloc) })
     }
 
     pub(crate) fn position(&self, key: &str) -> Option<usize> {
-        if self.keys.is_empty() {
-            self.map.position(key)
-        } else {
-            self.keys.get(key).copied()
-        }
+        if self.keys.is_empty() { self.map.position(key) } else { self.keys.get(key).copied() }
     }
 
     /// Callers discard the entire builder after a failure.
@@ -185,9 +180,8 @@ impl<A: Allocator> Map<A> {
     }
 
     fn find_by(&self, mut cmp: impl FnMut(&str) -> core::cmp::Ordering) -> Result<(usize, usize), usize> {
-        let slot = self.order.binary_search_by(|&i| {
-            self.entry_at(i).map_or(core::cmp::Ordering::Less, |(key, _)| cmp(key))
-        })?;
+        let slot =
+            self.order.binary_search_by(|&i| self.entry_at(i).map_or(core::cmp::Ordering::Less, |(key, _)| cmp(key)))?;
         self.order.get(slot).map(|&index| (slot, index)).ok_or(slot)
     }
 
@@ -228,11 +222,7 @@ impl<A: Allocator> Map<A> {
     }
 
     /// As `insert`, leaving the contents and sorted index intact on allocation failure.
-    pub(crate) fn try_insert(
-        &mut self,
-        key: String<A>,
-        value: Value<A>,
-    ) -> Result<Option<Value<A>>, AllocFailure> {
+    pub(crate) fn try_insert(&mut self, key: String<A>, value: Value<A>) -> Result<Option<Value<A>>, AllocFailure> {
         match self.find(key.as_str()) {
             Ok((_, index)) => Ok(self.entries.get_mut_at(index).map(|(_, old)| mem::replace(old, value))),
             Err(slot) => {
@@ -456,8 +446,7 @@ impl<A: Allocator + Clone> Clone for Map<A> {
 /// By content: the same keys with equal values, whatever the insertion orders.
 impl<A: Allocator, B: Allocator> PartialEq<Map<B>> for Map<A> {
     fn eq(&self, other: &Map<B>) -> bool {
-        self.len() == other.len()
-            && self.sorted().zip(other.sorted()).all(|((ka, va), (kb, vb))| ka == kb && va == vb)
+        self.len() == other.len() && self.sorted().zip(other.sorted()).all(|((ka, va), (kb, vb))| ka == kb && va == vb)
     }
 }
 

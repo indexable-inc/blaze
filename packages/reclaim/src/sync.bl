@@ -40,9 +40,8 @@ std::thread_local! {
 #[cfg(blaze_check)]
 pub(super) fn with_local<R>(f: impl FnOnce(&Local) -> R) -> R {
     let id = blaze_check::thread::current().id();
-    let active = ACTIVE.with(|active| {
-        active.borrow().iter().find(|(key, _)| *key == id).map(|(_, local)| Rc::clone(local))
-    });
+    let active =
+        ACTIVE.with(|active| active.borrow().iter().find(|(key, _)| *key == id).map(|(_, local)| Rc::clone(local)));
     let local = match active {
         Some(local) => local,
         None => match LOCAL.try_with(Rc::clone) {

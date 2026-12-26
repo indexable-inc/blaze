@@ -42,7 +42,6 @@
 
 #![cfg_attr(not(test), no_std)]
 #![warn(blaze::default_policy)]
-
 #![blaze::limit(io)]
 #![forbid(unsafe_code)]
 
@@ -54,10 +53,9 @@ use blaze_text::{Put, Show, Writes};
 pub mod fast;
 
 pub use fast::{
-    AfXdpRingState, BlueFlameSubmission, DEFAULT_TOEPLITZ_RSS_KEY, FastDatapathCap,
-    FastDatapathTier, FastNetError, IoUringUdpConfig, ProbeInputs, RdmaNativeEscape,
-    RdmaTransportMode, SpscRingCursor, UdpGroSliceIter, UdpGsoBatch, UmemSlabSpec, ZcrxConfig,
-    ecmp_src_port, probe_fast_datapath_simulated, solve_rss_src_port_for_queue,
+    AfXdpRingState, BlueFlameSubmission, DEFAULT_TOEPLITZ_RSS_KEY, FastDatapathCap, FastDatapathTier, FastNetError,
+    IoUringUdpConfig, ProbeInputs, RdmaNativeEscape, RdmaTransportMode, SpscRingCursor, UdpGroSliceIter, UdpGsoBatch,
+    UmemSlabSpec, ZcrxConfig, ecmp_src_port, probe_fast_datapath_simulated, solve_rss_src_port_for_queue,
     steer_actor_shard_port, toeplitz_rss_hash_v4,
 };
 
@@ -99,11 +97,15 @@ impl NumaNode {
     /// Raw `u8` NUMA node index.
     #[inline]
     #[must_use]
-    pub const fn as_u8(self) -> u8 { self.0 }
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
 }
 
 impl Show for NumaNode {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) { out.str("numa#").int(self.0); }
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("numa#").int(self.0);
+    }
 }
 
 /// Registered RDMA Memory Region key (`lkey` or `rkey`; `0` is invalid).
@@ -115,11 +117,15 @@ impl MrKey {
     /// Raw 32-bit hardware memory key.
     #[inline]
     #[must_use]
-    pub const fn as_u32(self) -> u32 { self.0 }
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
 }
 
 impl Show for MrKey {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) { out.str("mr#0x").hex(self.0); }
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("mr#0x").hex(self.0);
+    }
 }
 
 impl MrKey {
@@ -129,11 +135,7 @@ impl MrKey {
     /// Validates that `raw` is non-zero before constructing an [`MrKey`].
     #[inline]
     pub const fn try_new(raw: u32) -> Result<Self, HwError> {
-        if raw == 0 {
-            Err(HwError::InvalidMrKey)
-        } else {
-            Ok(Self(raw))
-        }
+        if raw == 0 { Err(HwError::InvalidMrKey) } else { Ok(Self(raw)) }
     }
 
     /// Returns `true` if this key is non-zero.
@@ -153,11 +155,15 @@ impl Lba {
     /// Raw 64-bit LBA.
     #[inline]
     #[must_use]
-    pub const fn as_u64(self) -> u64 { self.0 }
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
 }
 
 impl Show for Lba {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) { out.str("lba#").int(self.0); }
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("lba#").int(self.0);
+    }
 }
 
 impl Lba {
@@ -181,11 +187,15 @@ impl QueueDepth {
     /// Raw queue depth entry count.
     #[inline]
     #[must_use]
-    pub const fn as_u16(self) -> u16 { self.0 }
+    pub const fn as_u16(self) -> u16 {
+        self.0
+    }
 }
 
 impl Show for QueueDepth {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) { out.str("qd=").int(self.0); }
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("qd=").int(self.0);
+    }
 }
 
 /// Physical CPU core identifier.
@@ -197,11 +207,15 @@ impl CoreId {
     /// Raw physical core index.
     #[inline]
     #[must_use]
-    pub const fn as_u16(self) -> u16 { self.0 }
+    pub const fn as_u16(self) -> u16 {
+        self.0
+    }
 }
 
 impl Show for CoreId {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) { out.str("core#").int(self.0); }
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("core#").int(self.0);
+    }
 }
 
 /// Hardware NIC queue or NVMe submission queue identifier.
@@ -213,11 +227,15 @@ impl QueueId {
     /// Raw hardware queue index.
     #[inline]
     #[must_use]
-    pub const fn as_u16(self) -> u16 { self.0 }
+    pub const fn as_u16(self) -> u16 {
+        self.0
+    }
 }
 
 impl Show for QueueId {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) { out.str("q#").int(self.0); }
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("q#").int(self.0);
+    }
 }
 
 /// RDMA Queue Pair number (`qp_num`).
@@ -229,11 +247,15 @@ impl QpNum {
     /// Raw 32-bit Queue Pair number.
     #[inline]
     #[must_use]
-    pub const fn as_u32(self) -> u32 { self.0 }
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
 }
 
 impl Show for QpNum {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) { out.str("qp#").int(self.0); }
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("qp#").int(self.0);
+    }
 }
 
 /// NVMe Namespace Identifier (`nsid`; valid namespaces are 1-based).
@@ -245,11 +267,15 @@ impl NvmeNsId {
     /// Raw 32-bit namespace identifier.
     #[inline]
     #[must_use]
-    pub const fn as_u32(self) -> u32 { self.0 }
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
 }
 
 impl Show for NvmeNsId {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) { out.str("ns#").int(self.0); }
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("ns#").int(self.0);
+    }
 }
 
 impl NvmeNsId {
@@ -259,11 +285,7 @@ impl NvmeNsId {
     /// Validates that `raw` is non-zero before constructing an [`NvmeNsId`].
     #[inline]
     pub const fn try_new(raw: u32) -> Result<Self, HwError> {
-        if raw == 0 {
-            Err(HwError::InvalidNamespaceId)
-        } else {
-            Ok(Self(raw))
-        }
+        if raw == 0 { Err(HwError::InvalidNamespaceId) } else { Ok(Self(raw)) }
     }
 }
 
@@ -276,11 +298,15 @@ impl NvmeCid {
     /// Raw 16-bit command identifier.
     #[inline]
     #[must_use]
-    pub const fn as_u16(self) -> u16 { self.0 }
+    pub const fn as_u16(self) -> u16 {
+        self.0
+    }
 }
 
 impl Show for NvmeCid {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) { out.str("cid#").int(self.0); }
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("cid#").int(self.0);
+    }
 }
 
 /// Physical or IOVA DMA address (used for RDMA MR addresses and NVMe PRP1/PRP2 pointers).
@@ -292,11 +318,15 @@ impl DmaAddr {
     /// Raw 64-bit DMA address.
     #[inline]
     #[must_use]
-    pub const fn as_u64(self) -> u64 { self.0 }
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
 }
 
 impl Show for DmaAddr {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) { out.str("0x").hex(self.0); }
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("0x").hex(self.0);
+    }
 }
 
 impl DmaAddr {
@@ -337,11 +367,15 @@ impl WrId {
     /// Raw 64-bit work request id.
     #[inline]
     #[must_use]
-    pub const fn as_u64(self) -> u64 { self.0 }
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
 }
 
 impl Show for WrId {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) { out.str("wr#").int(self.0); }
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("wr#").int(self.0);
+    }
 }
 
 /// Logical actor worker index for NUMA locality pinning.
@@ -353,11 +387,15 @@ impl ActorIndex {
     /// Raw 32-bit actor index.
     #[inline]
     #[must_use]
-    pub const fn as_u32(self) -> u32 { self.0 }
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
 }
 
 impl Show for ActorIndex {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) { out.str("actor#").int(self.0); }
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("actor#").int(self.0);
+    }
 }
 
 /// Explicit kernel-bypass admission policy for [`NicCaps::plan_datapath`] (Rule 3, Rule 73).
@@ -549,10 +587,7 @@ impl Show for HwError {
                 out.str("invalid zero RDMA MrKey");
             }
             Self::UnalignedAddress { addr, required_align } => {
-                out.str("DMA address ")
-                    .show(addr)
-                    .str(" does not meet required alignment ")
-                    .int(*required_align);
+                out.str("DMA address ").show(addr).str(" does not meet required alignment ").int(*required_align);
             }
             Self::ZeroLengthTransfer => {
                 out.str("zero-length hardware DMA transfer refused");
@@ -573,24 +608,16 @@ impl Show for HwError {
                     .str(" B");
             }
             Self::SgeLimitExceeded { requested, max_sge } => {
-                out.str("RDMA SGE count ")
-                    .int(*requested)
-                    .str(" invalid for HCA rdma_max_sge ")
-                    .int(*max_sge);
+                out.str("RDMA SGE count ").int(*requested).str(" invalid for HCA rdma_max_sge ").int(*max_sge);
             }
             Self::InvalidNamespaceId => {
                 out.str("NVMe namespace id (nsid) must be non-zero");
             }
             Self::InvalidBlockSize { logical_block_bytes } => {
-                out.str("NVMe logical_block_bytes ")
-                    .int(*logical_block_bytes)
-                    .str(" must be a non-zero power of two");
+                out.str("NVMe logical_block_bytes ").int(*logical_block_bytes).str(" must be a non-zero power of two");
             }
             Self::InvalidBlockCount { block_count, max_blocks } => {
-                out.str("NVMe block_count ")
-                    .int(*block_count)
-                    .str(" outside 1..=")
-                    .int(*max_blocks);
+                out.str("NVMe block_count ").int(*block_count).str(" outside 1..=").int(*max_blocks);
             }
             Self::MissingPrp2 { transfer_bytes } => {
                 out.str("NVMe transfer of ")
@@ -748,32 +775,15 @@ pub struct NicCaps {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NetDatapath {
     /// Hardware RDMA Verbs queue pairs (ConnectX InfiniBand / RoCEv2).
-    RdmaVerbs {
-        inline_max: u16,
-        max_sge: u8,
-        sq_depth: QueueDepth,
-        gpudirect: bool,
-    },
+    RdmaVerbs { inline_max: u16, max_sge: u8, sq_depth: QueueDepth, gpudirect: bool },
     /// Linux `AF_XDP` zero-copy UMEM ring datapath.
-    AfXdpZeroCopy {
-        frame_bytes: u16,
-        fill_ring_entries: QueueDepth,
-    },
+    AfXdpZeroCopy { frame_bytes: u16, fill_ring_entries: QueueDepth },
     /// Linux `io_uring` zero-copy send + provided buffer ring datapath.
-    IoUringZeroCopy {
-        pbuf_entries: QueueDepth,
-        send_zc: bool,
-        udp_gso: bool,
-    },
+    IoUringZeroCopy { pbuf_entries: QueueDepth, send_zc: bool, udp_gso: bool },
     /// Windows Registered I/O (`RIO`) pre-registered completion/request queue datapath.
-    WindowsRio {
-        cq_entries: QueueDepth,
-    },
+    WindowsRio { cq_entries: QueueDepth },
     /// Standard OS kernel socket datapath with explicit buffer sizing and `TCP_NODELAY`.
-    KernelCoalesced {
-        tx_buf_bytes: u32,
-        tcp_nodelay: bool,
-    },
+    KernelCoalesced { tx_buf_bytes: u32, tcp_nodelay: bool },
 }
 
 impl Show for NetDatapath {
@@ -791,11 +801,7 @@ impl Show for NetDatapath {
                     .byte(b')');
             }
             Self::AfXdpZeroCopy { frame_bytes, fill_ring_entries } => {
-                out.str("AfXdpZeroCopy(frame=")
-                    .int(*frame_bytes)
-                    .str("B, ")
-                    .show(fill_ring_entries)
-                    .byte(b')');
+                out.str("AfXdpZeroCopy(frame=").int(*frame_bytes).str("B, ").show(fill_ring_entries).byte(b')');
             }
             Self::IoUringZeroCopy { pbuf_entries, send_zc, udp_gso } => {
                 out.str("IoUringZeroCopy(")
@@ -848,11 +854,7 @@ impl NicCaps {
     /// When `bypass == BypassPolicy::RequireKernelBypass`, refuses any non-bypass NIC with
     /// [`HwError::KernelBypassUnavailable`] instead of silently falling back (Rule 3).
     #[must_use = "datapath planning fails loudly when required kernel bypass is absent"]
-    pub const fn plan_datapath(
-        &self,
-        workload: NetWorkload,
-        bypass: BypassPolicy,
-    ) -> Result<NetDatapath, HwError> {
+    pub const fn plan_datapath(&self, workload: NetWorkload, bypass: BypassPolicy) -> Result<NetDatapath, HwError> {
         self.plan_datapath_inner(workload, bypass, self.gpudirect_rdma)
     }
 
@@ -919,9 +921,7 @@ impl NicCaps {
         if self.windows_rio {
             let cq_entries = match workload {
                 NetWorkload::BulkTransfer => QueueDepth(2048),
-                NetWorkload::ActorRpc | NetWorkload::PacketDatagram | NetWorkload::GpuCollective => {
-                    QueueDepth(1024)
-                }
+                NetWorkload::ActorRpc | NetWorkload::PacketDatagram | NetWorkload::GpuCollective => QueueDepth(1024),
             };
             return Ok(NetDatapath::WindowsRio { cq_entries });
         }
@@ -972,17 +972,10 @@ impl MrRegion {
         }
         let align_u64 = Cast::<u32, u64>::widen(spec.align_bytes);
         if spec.base_addr.is_null() || !spec.base_addr.is_aligned_to(align_u64) {
-            return Err(HwError::UnalignedAddress {
-                addr: spec.base_addr,
-                required_align: align_u64,
-            });
+            return Err(HwError::UnalignedAddress { addr: spec.base_addr, required_align: align_u64 });
         }
         if spec.base_addr.checked_add(spec.byte_len).is_none() {
-            return Err(HwError::RegionOutOfBounds {
-                offset: 0,
-                byte_len: u32::MAX,
-                region_len: spec.byte_len,
-            });
+            return Err(HwError::RegionOutOfBounds { offset: 0, byte_len: u32::MAX, region_len: spec.byte_len });
         }
         Ok(Self {
             base_addr: spec.base_addr,
@@ -1042,9 +1035,7 @@ impl MrRegion {
         }
         match self.base_addr.checked_add(offset) {
             Some(addr) => Ok(addr),
-            None => {
-                Err(HwError::RegionOutOfBounds { offset, byte_len, region_len: self.byte_len })
-            }
+            None => Err(HwError::RegionOutOfBounds { offset, byte_len, region_len: self.byte_len }),
         }
     }
 }
@@ -1420,10 +1411,7 @@ impl<const CAP: usize> RdmaSqWriter<'_, CAP> {
     pub fn push_send_inline(&mut self, mr: &MrRegion, args: RdmaSendArgs) -> Result<(), HwError> {
         let local_addr = mr.checked_slice_addr(args.local_offset, args.byte_len)?;
         if args.byte_len > u32::from(self.batch.inline_max) {
-            return Err(HwError::InlinePayloadTooLarge {
-                byte_len: args.byte_len,
-                max_inline: self.batch.inline_max,
-            });
+            return Err(HwError::InlinePayloadTooLarge { byte_len: args.byte_len, max_inline: self.batch.inline_max });
         }
         self.batch.push_raw(RdmaWr {
             wr_id: args.wr_id,
@@ -1440,18 +1428,10 @@ impl<const CAP: usize> RdmaSqWriter<'_, CAP> {
     }
 
     /// Appends a scatter-gather [`RdmaOp::SendSge`] WQE validated against `rdma_max_sge`.
-    pub fn push_send_sge(
-        &mut self,
-        mr: &MrRegion,
-        args: RdmaSendArgs,
-        sge_count: u8,
-    ) -> Result<(), HwError> {
+    pub fn push_send_sge(&mut self, mr: &MrRegion, args: RdmaSendArgs, sge_count: u8) -> Result<(), HwError> {
         let local_addr = mr.checked_slice_addr(args.local_offset, args.byte_len)?;
         if sge_count == 0 || sge_count > self.batch.max_sge {
-            return Err(HwError::SgeLimitExceeded {
-                requested: sge_count,
-                max_sge: self.batch.max_sge,
-            });
+            return Err(HwError::SgeLimitExceeded { requested: sge_count, max_sge: self.batch.max_sge });
         }
         self.batch.push_raw(RdmaWr {
             wr_id: args.wr_id,
@@ -1619,30 +1599,13 @@ pub struct BlockHwCaps {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockDatapath {
     /// Direct 64-byte NVMe SQE submission via `io_uring` `IORING_OP_URING_CMD` passthrough.
-    NvmeUringCmdPassthrough {
-        queue_depth: QueueDepth,
-        iopoll: bool,
-        fua: bool,
-        untorn_atomic_4k: bool,
-    },
+    NvmeUringCmdPassthrough { queue_depth: QueueDepth, iopoll: bool, fua: bool, untorn_atomic_4k: bool },
     /// `io_uring` `O_DIRECT` + `IORING_SETUP_IOPOLL` completion polling.
-    IoUringDirectIoPoll {
-        queue_depth: QueueDepth,
-        fua: bool,
-        untorn_atomic_4k: bool,
-    },
+    IoUringDirectIoPoll { queue_depth: QueueDepth, fua: bool, untorn_atomic_4k: bool },
     /// `io_uring` `O_DIRECT` interrupt-driven async block IO.
-    IoUringDirect {
-        queue_depth: QueueDepth,
-        fua: bool,
-        untorn_atomic_4k: bool,
-    },
+    IoUringDirect { queue_depth: QueueDepth, fua: bool, untorn_atomic_4k: bool },
     /// OS direct block IO (`pread`/`pwrite` with `F_NOCACHE`/`O_DIRECT` or Windows overlapped IO).
-    DirectOsIo {
-        queue_depth: QueueDepth,
-        fua: bool,
-        untorn_atomic_4k: bool,
-    },
+    DirectOsIo { queue_depth: QueueDepth, fua: bool, untorn_atomic_4k: bool },
 }
 
 impl Show for BlockDatapath {
@@ -1753,8 +1716,7 @@ impl BlockHwCaps {
     pub const fn plan_datapath(&self, workload: BlockWorkload) -> BlockDatapath {
         let untorn_atomic_4k = self.supports_untorn_atomic(PAGE_BYTES_4K);
         if self.uring_cmd_passthrough {
-            let iopoll =
-                self.io_uring_iopoll && !matches!(workload, BlockWorkload::SequentialStream);
+            let iopoll = self.io_uring_iopoll && !matches!(workload, BlockWorkload::SequentialStream);
             return BlockDatapath::NvmeUringCmdPassthrough {
                 queue_depth: self.queue_depth,
                 iopoll,
@@ -1771,18 +1733,12 @@ impl BlockHwCaps {
                         untorn_atomic_4k,
                     }
                 }
-                BlockWorkload::SequentialStream => BlockDatapath::IoUringDirect {
-                    queue_depth: self.queue_depth,
-                    fua: self.fua,
-                    untorn_atomic_4k,
-                },
+                BlockWorkload::SequentialStream => {
+                    BlockDatapath::IoUringDirect { queue_depth: self.queue_depth, fua: self.fua, untorn_atomic_4k }
+                }
             };
         }
-        BlockDatapath::DirectOsIo {
-            queue_depth: self.queue_depth,
-            fua: self.fua,
-            untorn_atomic_4k,
-        }
+        BlockDatapath::DirectOsIo { queue_depth: self.queue_depth, fua: self.fua, untorn_atomic_4k }
     }
 }
 
@@ -2000,8 +1956,7 @@ impl NvmeSqe {
 
 impl NvmeCqe {
     /// Zeroed 16-byte CQE template.
-    pub const ZERO: Self =
-        Self { result: 0, rsvd: 0, sq_head: 0, sq_id: 0, cid: 0, status_and_phase: 0 };
+    pub const ZERO: Self = Self { result: 0, rsvd: 0, sq_head: 0, sq_id: 0, cid: 0, status_and_phase: 0 };
 
     /// Constructs a hardware-exact [`NvmeCqe`] from typed fields.
     #[inline]
@@ -2170,11 +2125,7 @@ pub struct NvmeSqBatch<const CAP: usize> {
 
 impl<const CAP: usize> NvmeSqBatch<CAP> {
     /// Creates an empty NVMe SQ batcher validated against `nsid` and `caps`.
-    pub const fn try_new(
-        sq_id: QueueId,
-        nsid: NvmeNsId,
-        caps: &BlockHwCaps,
-    ) -> Result<Self, HwError> {
+    pub const fn try_new(sq_id: QueueId, nsid: NvmeNsId, caps: &BlockHwCaps) -> Result<Self, HwError> {
         if nsid.as_u32() == 0 {
             return Err(HwError::InvalidNamespaceId);
         }
@@ -2329,17 +2280,9 @@ impl<const CAP: usize> NvmeSqBatch<CAP> {
         cid
     }
 
-    fn validate_prp(
-        &self,
-        block_count: u32,
-        prp1: DmaAddr,
-        prp2: DmaAddr,
-    ) -> Result<u16, HwError> {
+    fn validate_prp(&self, block_count: u32, prp1: DmaAddr, prp2: DmaAddr) -> Result<u16, HwError> {
         if block_count == 0 || block_count > NVME_MAX_BLOCKS_PER_CMD {
-            return Err(HwError::InvalidBlockCount {
-                block_count,
-                max_blocks: NVME_MAX_BLOCKS_PER_CMD,
-            });
+            return Err(HwError::InvalidBlockCount { block_count, max_blocks: NVME_MAX_BLOCKS_PER_CMD });
         }
         // NVMe PRP1 must be non-null and at least 4-byte (dword) aligned.
         if prp1.is_null() || !prp1.is_aligned_to(4) {
@@ -2347,10 +2290,7 @@ impl<const CAP: usize> NvmeSqBatch<CAP> {
         }
         // Any non-null PRP2 must be 4 KiB page-aligned per NVMe Base Spec.
         if !prp2.is_null() && !prp2.is_aligned_to(PAGE_BYTES_4K_U64) {
-            return Err(HwError::UnalignedAddress {
-                addr: prp2,
-                required_align: PAGE_BYTES_4K_U64,
-            });
+            return Err(HwError::UnalignedAddress { addr: prp2, required_align: PAGE_BYTES_4K_U64 });
         }
         let transfer_bytes = u64::from(block_count) * u64::from(self.logical_block_bytes);
         let page_offset = prp1.as_u64() & (PAGE_BYTES_4K_U64 - 1);
@@ -2630,11 +2570,7 @@ impl CpuCaps {
     #[inline]
     #[must_use]
     pub const fn cores_per_numa_node(&self) -> u16 {
-        if self.numa_nodes == 0 {
-            0
-        } else {
-            self.physical_cores / Cast::<u8, u16>::widen(self.numa_nodes)
-        }
+        if self.numa_nodes == 0 { 0 } else { self.physical_cores / Cast::<u8, u16>::widen(self.numa_nodes) }
     }
 }
 
@@ -3058,11 +2994,7 @@ impl MachineCaps {
     /// `self.nic` and `self.gpu`.
     #[inline]
     #[must_use = "datapath planning fails loudly when required kernel bypass is absent"]
-    pub const fn plan_net_datapath(
-        &self,
-        workload: NetWorkload,
-        bypass: BypassPolicy,
-    ) -> Result<NetDatapath, HwError> {
+    pub const fn plan_net_datapath(&self, workload: NetWorkload, bypass: BypassPolicy) -> Result<NetDatapath, HwError> {
         self.nic.plan_datapath_with_gpu(&self.gpu, workload, bypass)
     }
 
@@ -3093,11 +3025,7 @@ impl MachineCaps {
     pub const fn plan_actor_pin(&self, actor: ActorIndex) -> NumaPinPlan {
         let numa_count = if self.cpu.numa_nodes == 0 { 1 } else { self.cpu.numa_nodes };
         let preferred_node = self.nic.numa_node.as_u8();
-        let node_u8 = if preferred_node < numa_count {
-            preferred_node
-        } else {
-            preferred_node % numa_count
-        };
+        let node_u8 = if preferred_node < numa_count { preferred_node } else { preferred_node % numa_count };
         let numa_node = NumaNode(node_u8);
 
         let total_cores = self.cpu.physical_cores;
@@ -3123,23 +3051,17 @@ impl MachineCaps {
         let nic_rx_queue = if self.nic.rx_queues == 0 {
             QueueId(0)
         } else {
-            QueueId(Cast::<u32, u16>::truncate(
-                actor_u32 % Cast::<u16, u32>::widen(self.nic.rx_queues),
-            ))
+            QueueId(Cast::<u32, u16>::truncate(actor_u32 % Cast::<u16, u32>::widen(self.nic.rx_queues)))
         };
         let nic_tx_queue = if self.nic.tx_queues == 0 {
             QueueId(0)
         } else {
-            QueueId(Cast::<u32, u16>::truncate(
-                actor_u32 % Cast::<u16, u32>::widen(self.nic.tx_queues),
-            ))
+            QueueId(Cast::<u32, u16>::truncate(actor_u32 % Cast::<u16, u32>::widen(self.nic.tx_queues)))
         };
         let block_sq_id = if self.block.queue_depth.as_u16() == 0 {
             QueueId(0)
         } else {
-            QueueId(Cast::<u32, u16>::truncate(
-                actor_u32 % Cast::<u16, u32>::widen(self.block.queue_depth.as_u16()),
-            ))
+            QueueId(Cast::<u32, u16>::truncate(actor_u32 % Cast::<u16, u32>::widen(self.block.queue_depth.as_u16())))
         };
 
         NumaPinPlan {
@@ -3200,16 +3122,7 @@ const fn read_le_u32_64(b: &[u8; 64], off: usize) -> u32 {
 
 #[inline]
 const fn read_le_u64_64(b: &[u8; 64], off: usize) -> u64 {
-    u64::from_le_bytes([
-        b[off],
-        b[off + 1],
-        b[off + 2],
-        b[off + 3],
-        b[off + 4],
-        b[off + 5],
-        b[off + 6],
-        b[off + 7],
-    ])
+    u64::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7]])
 }
 
 #[inline]
@@ -3393,17 +3306,10 @@ mod tests {
     ///    doorbell write.
     #[test]
     fn hw_floor_256_seed_planner_and_rdma_batch_dst() {
-        const WORKLOADS: [NetWorkload; 4] = [
-            NetWorkload::ActorRpc,
-            NetWorkload::BulkTransfer,
-            NetWorkload::PacketDatagram,
-            NetWorkload::GpuCollective,
-        ];
-        const BLK_WORKLOADS: [BlockWorkload; 3] = [
-            BlockWorkload::CowSuperblockCommit,
-            BlockWorkload::RandomPageIops,
-            BlockWorkload::SequentialStream,
-        ];
+        const WORKLOADS: [NetWorkload; 4] =
+            [NetWorkload::ActorRpc, NetWorkload::BulkTransfer, NetWorkload::PacketDatagram, NetWorkload::GpuCollective];
+        const BLK_WORKLOADS: [BlockWorkload; 3] =
+            [BlockWorkload::CowSuperblockCommit, BlockWorkload::RandomPageIops, BlockWorkload::SequentialStream];
 
         let mut seen_inline_send = 0u64;
         let mut seen_dma_send = 0u64;
@@ -3539,10 +3445,7 @@ mod tests {
                 assert!(w.pushed() == wqe_n);
                 assert!(w.remaining() == 16 - wqe_n);
             }
-            let db = must_ok(
-                rdma_batch.seal_doorbell(SignaledMode::LastInBatch),
-                "seal RDMA doorbell",
-            );
+            let db = must_ok(rdma_batch.seal_doorbell(SignaledMode::LastInBatch), "seal RDMA doorbell");
             assert!(
                 check_rdma_batch_oracle(&rdma_batch, &db, SignaledMode::LastInBatch).is_ok(),
                 "RDMA batch oracle failed"
@@ -3574,8 +3477,7 @@ mod tests {
                     ..MachineCaps::apple_silicon_m4_max().nic
                 },
             };
-            let bypass_res =
-                non_bypass_nic.plan_datapath(net_wl, BypassPolicy::RequireKernelBypass);
+            let bypass_res = non_bypass_nic.plan_datapath(net_wl, BypassPolicy::RequireKernelBypass);
             assert!(
                 bypass_res == Err(HwError::KernelBypassUnavailable { nic: non_bypass_nic.kind }),
                 "RequireKernelBypass MUST fail loudly on non-bypass NIC"
@@ -3664,11 +3566,7 @@ mod tests {
 
             // --- 5. Pure-Rust 64 B NVMe SQE & 16 B CQE Doorbell Batching ---
             let mut nvme_batch = must_ok(
-                NvmeSqBatch::<8>::try_new(
-                    QueueId(pin.block_sq_id.as_u16()),
-                    NvmeNsId::PRIMARY,
-                    &cx7.block,
-                ),
+                NvmeSqBatch::<8>::try_new(QueueId(pin.block_sq_id.as_u16()), NvmeNsId::PRIMARY, &cx7.block),
                 "valid NVMe SQ batch",
             );
             let cmd_n = 1 + rng.next_usize(8);
@@ -3681,10 +3579,7 @@ mod tests {
                     let prp1 = DmaAddr(0x0001_0000_0000 + u64::from(rng.next_u32(1024)) * 4096);
                     let prp2 = DmaAddr(0x0002_0000_0000 + u64::from(rng.next_u32(1024)) * 4096);
                     let cid = match rng.next_u32(4) {
-                        0 => must_ok(
-                            w.push_read(NvmeReadArgs { lba, block_count: 1, prp1, .. }),
-                            "nvme read",
-                        ),
+                        0 => must_ok(w.push_read(NvmeReadArgs { lba, block_count: 1, prp1, .. }), "nvme read"),
                         1 => {
                             let fua = if (rng.next_u64() & 1) == 0 {
                                 FuaMode::ForceUnitAccess
@@ -3692,16 +3587,10 @@ mod tests {
                                 FuaMode::VolatileCache
                             };
                             let block_count = 1 + rng.next_u32(4);
-                            must_ok(
-                                w.push_write(NvmeWriteArgs { lba, block_count, prp1, prp2, fua }),
-                                "nvme write",
-                            )
+                            must_ok(w.push_write(NvmeWriteArgs { lba, block_count, prp1, prp2, fua }), "nvme write")
                         }
                         2 => must_ok(w.push_flush(), "nvme flush"),
-                        _ => must_ok(
-                            w.push_trim(prp1, 1 + Cast::<u32, u8>::truncate(rng.next_u32(8))),
-                            "nvme trim",
-                        ),
+                        _ => must_ok(w.push_trim(prp1, 1 + Cast::<u32, u8>::truncate(rng.next_u32(8))), "nvme trim"),
                     };
                     cids[j] = cid;
                     j += 1;
@@ -3719,15 +3608,7 @@ mod tests {
                 let decoded = NvmeSqe::from_le_bytes(&wire);
                 assert!(decoded == sqe, "64-byte NVMe SQE wire round-trip mismatch");
                 assert!(decoded.cid == cids[j].as_u16());
-                let cqe = NvmeCqe::new(
-                    cids[j],
-                    nvme_batch.sq_id(),
-                    nvme_db.new_sq_tail,
-                    phase,
-                    0,
-                    0,
-                    0,
-                );
+                let cqe = NvmeCqe::new(cids[j], nvme_batch.sq_id(), nvme_db.new_sq_tail, phase, 0, 0, 0);
                 let cqe_wire = cqe.to_le_bytes();
                 assert!(NvmeCqe::from_le_bytes(&cqe_wire) == cqe);
                 assert!(cqe.verify(phase) == Ok(0));
@@ -3760,10 +3641,7 @@ mod tests {
         assert!(size_of::<NvmeCqe>() == 16);
 
         let caps = MachineCaps::linux_128c_connectx7_nvme_mi300x().block;
-        let mut batch = must_ok(
-            NvmeSqBatch::<2>::try_new(QueueId(3), NvmeNsId::PRIMARY, &caps),
-            "valid NVMe batch",
-        );
+        let mut batch = must_ok(NvmeSqBatch::<2>::try_new(QueueId(3), NvmeNsId::PRIMARY, &caps), "valid NVMe batch");
 
         let lba = Lba(0x0000_0123_4567_89AB);
         let prp1 = DmaAddr(0x0000_0004_0000_1000);
@@ -3773,22 +3651,11 @@ mod tests {
             let mut w = batch.writer();
             // Multi-page write (2 x 4 KiB = 8 KiB) without prp2 MUST fail loudly.
             assert!(
-                w.push_write(NvmeWriteArgs {
-                    lba,
-                    block_count: 2,
-                    prp1,
-                    fua: FuaMode::ForceUnitAccess,
-                    ..
-                }) == Err(HwError::MissingPrp2 { transfer_bytes: 8192 })
+                w.push_write(NvmeWriteArgs { lba, block_count: 2, prp1, fua: FuaMode::ForceUnitAccess, .. })
+                    == Err(HwError::MissingPrp2 { transfer_bytes: 8192 })
             );
             let cid_w = must_ok(
-                w.push_write(NvmeWriteArgs {
-                    lba,
-                    block_count: 2,
-                    prp1,
-                    prp2,
-                    fua: FuaMode::ForceUnitAccess,
-                }),
+                w.push_write(NvmeWriteArgs { lba, block_count: 2, prp1, prp2, fua: FuaMode::ForceUnitAccess }),
                 "write with FUA + prp2",
             );
             let cid_f = must_ok(w.push_flush(), "flush");
@@ -3816,17 +3683,17 @@ mod tests {
         assert!(raw0[0] == 0x01); // Write opcode
         assert!(u16::from_le_bytes([raw0[2], raw0[3]]) == cid_w.as_u16());
         assert!(u32::from_le_bytes([raw0[4], raw0[5], raw0[6], raw0[7]]) == 1); // NSID = 1
-        assert!(u64::from_le_bytes([
-            raw0[24], raw0[25], raw0[26], raw0[27], raw0[28], raw0[29], raw0[30], raw0[31]
-        ]) == prp1.as_u64());
-        assert!(u64::from_le_bytes([
-            raw0[32], raw0[33], raw0[34], raw0[35], raw0[36], raw0[37], raw0[38], raw0[39]
-        ]) == prp2.as_u64());
+        assert!(
+            u64::from_le_bytes([raw0[24], raw0[25], raw0[26], raw0[27], raw0[28], raw0[29], raw0[30], raw0[31]])
+                == prp1.as_u64()
+        );
+        assert!(
+            u64::from_le_bytes([raw0[32], raw0[33], raw0[34], raw0[35], raw0[36], raw0[37], raw0[38], raw0[39]])
+                == prp2.as_u64()
+        );
         assert!(u32::from_le_bytes([raw0[40], raw0[41], raw0[42], raw0[43]]) == 0x4567_89AB);
         assert!(u32::from_le_bytes([raw0[44], raw0[45], raw0[46], raw0[47]]) == 0x0000_0123);
-        assert!(
-            u32::from_le_bytes([raw0[48], raw0[49], raw0[50], raw0[51]]) == (1u32 | NVME_RW_FUA)
-        );
+        assert!(u32::from_le_bytes([raw0[48], raw0[49], raw0[50], raw0[51]]) == (1u32 | NVME_RW_FUA));
         assert!(NvmeSqe::from_le_bytes(&raw0) == sqe0);
 
         // Verify 16-byte CQE wire layout, phase mismatch, and controller error detection.
@@ -3836,45 +3703,27 @@ mod tests {
         assert!(cqe_ok.verify(PhaseTag::One) == Ok(0xCAFE));
         assert!(
             cqe_ok.verify(PhaseTag::Zero)
-                == Err(HwError::CqePhaseMismatch {
-                    expected: PhaseTag::Zero,
-                    observed: PhaseTag::One,
-                    cid: cid_f,
-                })
+                == Err(HwError::CqePhaseMismatch { expected: PhaseTag::Zero, observed: PhaseTag::One, cid: cid_f })
         );
         let cqe_err = NvmeCqe::new(cid_w, QueueId(3), 1, PhaseTag::One, 0x02, 0x81, 0);
         assert!(
             cqe_err.verify(PhaseTag::One)
-                == Err(HwError::NvmeCompletionError {
-                    cid: cid_w,
-                    status_code_type: 0x02,
-                    status_code: 0x81,
-                })
+                == Err(HwError::NvmeCompletionError { cid: cid_w, status_code_type: 0x02, status_code: 0x81 })
         );
 
         // Device lacking FUA or TRIM refuses loudly (Rule 3).
         let no_fua_caps = BlockHwCaps { fua: false, discard_trim: false, ..caps };
-        let mut strict_batch = must_ok(
-            NvmeSqBatch::<4>::try_new(QueueId(0), NvmeNsId::PRIMARY, &no_fua_caps),
-            "valid batch",
-        );
+        let mut strict_batch =
+            must_ok(NvmeSqBatch::<4>::try_new(QueueId(0), NvmeNsId::PRIMARY, &no_fua_caps), "valid batch");
         {
             let mut w = strict_batch.writer();
             assert!(
-                w.push_write(NvmeWriteArgs {
-                    lba: Lba(0),
-                    block_count: 1,
-                    prp1,
-                    fua: FuaMode::ForceUnitAccess,
-                    ..
-                }) == Err(HwError::FuaUnsupported { kind: BlockHwKind::NvmePassthrough })
+                w.push_write(NvmeWriteArgs { lba: Lba(0), block_count: 1, prp1, fua: FuaMode::ForceUnitAccess, .. })
+                    == Err(HwError::FuaUnsupported { kind: BlockHwKind::NvmePassthrough })
             );
             assert!(
                 w.push_trim(prp1, 1)
-                    == Err(HwError::TrimUnsupported {
-                        kind: BlockHwKind::NvmePassthrough,
-                        range_count: 1,
-                    })
+                    == Err(HwError::TrimUnsupported { kind: BlockHwKind::NvmePassthrough, range_count: 1 })
             );
         }
         assert!(strict_batch.seal_doorbell() == Err(HwError::EmptyBatch));
@@ -3962,14 +3811,8 @@ mod tests {
         let mut batch = must_ok(RdmaSqBatch::<4>::try_new(QpNum(1), &cx7.nic), "RDMA batch");
         {
             let mut w = batch.writer();
-            must_ok(
-                w.push_send_auto(&mr, RdmaSendArgs { wr_id: WrId(1), local_offset: 0, byte_len: 64 }),
-                "wqe 1",
-            );
-            must_ok(
-                w.push_send_auto(&mr, RdmaSendArgs { wr_id: WrId(2), local_offset: 64, byte_len: 1024 }),
-                "wqe 2",
-            );
+            must_ok(w.push_send_auto(&mr, RdmaSendArgs { wr_id: WrId(1), local_offset: 0, byte_len: 64 }), "wqe 1");
+            must_ok(w.push_send_auto(&mr, RdmaSendArgs { wr_id: WrId(2), local_offset: 64, byte_len: 1024 }), "wqe 2");
         }
         // Planted bug 1: signal every WQE instead of amortizing to LastInBatch.
         let bad_db = must_ok(batch.seal_doorbell(SignaledMode::EveryWqe), "seal");

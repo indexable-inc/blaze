@@ -16,9 +16,9 @@ use core::char;
 use core::cmp::Ordering::{Equal, Greater, Less};
 
 use self::tables::bidi_class_table;
-use crate::data_source::BidiMatchedOpeningBracket;
 use crate::BidiClass::*;
 use crate::BidiDataSource;
+use crate::data_source::BidiMatchedOpeningBracket;
 /// Hardcoded Bidi data that ships with the unicode-bidi crate.
 ///
 pub struct HardcodedBidiData;
@@ -41,10 +41,7 @@ pub(crate) fn bidi_matched_opening_bracket(c: char) -> Option<BidiMatchedOpening
     for pair in self::tables::bidi_pairs_table {
         if pair.0 == c || pair.1 == c {
             let skeleton = pair.2.unwrap_or(pair.0);
-            return Some(BidiMatchedOpeningBracket {
-                opening: skeleton,
-                is_open: pair.0 == c,
-            });
+            return Some(BidiMatchedOpeningBracket { opening: skeleton, is_open: pair.0 == c });
         }
     }
     None

@@ -58,8 +58,7 @@ pub fn summary_planted<'a>(
     for (i, part) in scene.parts.iter().enumerate() {
         let parent = match part.parent {
             Some(p) => Some(
-                scene.parts.get(idx(p)).filter(|_| idx(p) < i)
-                    .ok_or(SummaryError::ParentOrder { part: i, parent: p })?,
+                scene.parts.get(idx(p)).filter(|_| idx(p) < i).ok_or(SummaryError::ParentOrder { part: i, parent: p })?,
             ),
             None => None,
         };

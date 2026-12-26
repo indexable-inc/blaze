@@ -191,7 +191,13 @@ pub fn sample_triplanar(tex: &TextureView<'_>, pos: Vec3, normal: Vec3, tile_siz
 }
 
 /// Like [`sample_triplanar`], filtering and blending sRGB textures in linear light.
-pub fn sample_triplanar_srgb(tex: &TextureView<'_>, pos: Vec3, normal: Vec3, tile_size_m: f64, hex_tile: bool) -> [f64; 4] {
+pub fn sample_triplanar_srgb(
+    tex: &TextureView<'_>,
+    pos: Vec3,
+    normal: Vec3,
+    tile_size_m: f64,
+    hex_tile: bool,
+) -> [f64; 4] {
     triplanar::<true>(tex, pos, normal, tile_size_m, hex_tile)
 }
 
@@ -221,7 +227,13 @@ fn projections(pos: Vec3, normal: Vec3, tile_size_m: f64) -> Option<([[f64; 2]; 
     Some(([uv_x, uv_y, uv_z], [wx, wy, wz]))
 }
 
-fn triplanar<const SRGB: bool>(tex: &TextureView<'_>, pos: Vec3, normal: Vec3, tile_size_m: f64, use_hex: bool) -> [f64; 4] {
+fn triplanar<const SRGB: bool>(
+    tex: &TextureView<'_>,
+    pos: Vec3,
+    normal: Vec3,
+    tile_size_m: f64,
+    use_hex: bool,
+) -> [f64; 4] {
     let Some(([uv_x, uv_y, uv_z], [wx, wy, wz])) = projections(pos, normal, tile_size_m) else {
         return UNTEXTURED;
     };
@@ -235,7 +247,12 @@ fn triplanar<const SRGB: bool>(tex: &TextureView<'_>, pos: Vec3, normal: Vec3, t
 
 /// Return a world-space normal using the same projections as [`sample_triplanar`].
 pub fn sample_triplanar_normal(
-    tex: &TextureView<'_>, pos: Vec3, normal: Vec3, tile_size_m: f64, use_hex: bool, strength: f64,
+    tex: &TextureView<'_>,
+    pos: Vec3,
+    normal: Vec3,
+    tile_size_m: f64,
+    use_hex: bool,
+    strength: f64,
 ) -> Vec3 {
     let [nx, ny, nz] = tangent_direction([normal.x, normal.y, normal.z]);
     let n = Vec3::new(nx, ny, nz);
@@ -243,8 +260,7 @@ pub fn sample_triplanar_normal(
         return n;
     };
     let [[xu, xv, xh], [yu, yv, yh], [zu, zv, zh]] = uvs.map(|uv| {
-        if use_hex { sample_hex_tile_normal(tex, uv, 0.5, strength) }
-        else { sample_bilinear_normal(tex, uv, strength) }
+        if use_hex { sample_hex_tile_normal(tex, uv, 0.5, strength) } else { sample_bilinear_normal(tex, uv, strength) }
     });
     // Each plane has its own +U and +V (YZ, XZ, XY). Project the combined
     // detail onto the actual tangent plane so flat maps preserve curved surfaces.
@@ -296,9 +312,7 @@ pub fn rnm_blend(base: [f64; 3], detail: [f64; 3]) -> [f64; 3] {
 #[inline]
 pub fn perturb_normal(n: Vec3, t: Vec3, b: Vec3, tn: [f64; 3]) -> Vec3 {
     let [x, y, z] = tn;
-    (t * x + b * y + n * z).normalized()
-        .or_else(|| n.normalized())
-        .unwrap_or(Vec3::new(0.0, 0.0, 1.0))
+    (t * x + b * y + n * z).normalized().or_else(|| n.normalized()).unwrap_or(Vec3::new(0.0, 0.0, 1.0))
 }
 
 // The upper bound rounds to 2^63. Its predecessor leaves room for the +1 neighbour.
@@ -383,7 +397,8 @@ mod tests {
 
     use super::{
         TextureView, decode_tangent_normal, fbm3, hash2, noise3, sample_bilinear, sample_bilinear_normal,
-        sample_bilinear_srgb, sample_hex_tile_normal, sample_hex_tile_srgb, sample_triplanar_normal, sample_triplanar_srgb,
+        sample_bilinear_srgb, sample_hex_tile_normal, sample_hex_tile_srgb, sample_triplanar_normal,
+        sample_triplanar_srgb,
     };
     use crate::tonemap::srgb_to_linear_u8;
 
@@ -443,7 +458,12 @@ mod tests {
         ];
         let tex = TextureView { width: 2, height: 2, pixels: &pixels };
         let mid = sample_bilinear(&tex, [0.5, 0.5]);
-        assert!((mid[0] - 0.5).abs() < 1e-12 && (mid[1] - 0.5).abs() < 1e-12 && mid[2].abs() < 1e-12 && (mid[3] - 1.0).abs() < 1e-12);
+        assert!(
+            (mid[0] - 0.5).abs() < 1e-12
+                && (mid[1] - 0.5).abs() < 1e-12
+                && mid[2].abs() < 1e-12
+                && (mid[3] - 1.0).abs() < 1e-12
+        );
 
         assert_eq!(fbm3(Vec3::new(1.2, -0.4, 3.1), 0), 0.5);
         let p = Vec3::new(1.2, -0.4, 3.1);

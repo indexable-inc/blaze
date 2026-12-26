@@ -20,9 +20,15 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub fn path() -> PathBuf { paths::home().join("harness.db") }
-pub fn object_dir(id: &str) -> PathBuf { paths::home().join("objects").join(id) }
-pub fn archive_path(root: &str) -> PathBuf { paths::home().join("archive/objects").join(format!("{root}.parquet")) }
+pub fn path() -> PathBuf {
+    paths::home().join("harness.db")
+}
+pub fn object_dir(id: &str) -> PathBuf {
+    paths::home().join("objects").join(id)
+}
+pub fn archive_path(root: &str) -> PathBuf {
+    paths::home().join("archive/objects").join(format!("{root}.parquet"))
+}
 
 const SCHEMA: &str = "
 create table if not exists objects(
@@ -75,13 +81,17 @@ fn conn() -> rusqlite::Result<MutexGuard<'static, Connection>> {
     Ok(db.lock())
 }
 
-fn log<T>(what: &str, r: rusqlite::Result<T>) -> Option<T> { r.map_err(|e| eprintln!("harness.db {what}: {e}")).ok() }
+fn log<T>(what: &str, r: rusqlite::Result<T>) -> Option<T> {
+    r.map_err(|e| eprintln!("harness.db {what}: {e}")).ok()
+}
 
 fn timestamp(ms: u64) -> rusqlite::Result<i64> {
     i64::try_from(ms).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
 }
 
-fn size(p: &Path) -> Option<i64> { i64::try_from(std::fs::metadata(p).ok()?.len()).ok() }
+fn size(p: &Path) -> Option<i64> {
+    i64::try_from(std::fs::metadata(p).ok()?.len()).ok()
+}
 
 pub struct Obj<'a> {
     pub id: &'a str,
@@ -160,15 +170,26 @@ pub fn upsert_run(m: &Value, dir: &Path, a: H) {
         let tx = c.transaction()?;
         let session = jm.k("session").u64();
         let parent = jm.k("parent").str().map(str::to_string).or(session.map(|s| format!("s{s}")));
-        put_obj(&tx, &Obj {
-            id: &id, kind: "proc", name: jm.k("name").str(), parent: parent.as_deref(), cwd: jm.k("cwd").str(),
-            args: value!(in a; [jm.k("cmd").get()]),
-            created_ms: jm.k("start_ms").i64(), ended_ms: jm.k("end_ms").i64(), status: jm.k("status").str(),
-            exit_code: jm.k("exit_code").i64(), signal: jm.k("signal").str(),
-            meta: value!(in a; { "session": session, "parent_run": jm.k("parent").get(), "pid": jm.k("pid").get(),
+        put_obj(
+            &tx,
+            &Obj {
+                id: &id,
+                kind: "proc",
+                name: jm.k("name").str(),
+                parent: parent.as_deref(),
+                cwd: jm.k("cwd").str(),
+                args: value!(in a; [jm.k("cmd").get()]),
+                created_ms: jm.k("start_ms").i64(),
+                ended_ms: jm.k("end_ms").i64(),
+                status: jm.k("status").str(),
+                exit_code: jm.k("exit_code").i64(),
+                signal: jm.k("signal").str(),
+                meta: value!(in a; { "session": session, "parent_run": jm.k("parent").get(), "pid": jm.k("pid").get(),
                 "split": jm.k("split").get(), "pipelines": jm.k("pipelines").get(), "final_out_bytes": jm.k("final_out_bytes").get(), "dir": dir }),
-            ..Default::default()
-        }, a)?;
+                ..Default::default()
+            },
+            a,
+        )?;
         for (stream, file) in [("final_err", "final.err"), ("stdin", "stdin")] {
             if dir.join(file).exists() {
                 put_stream(&tx, &id, stream, &dir.join(file))?;
@@ -177,13 +198,24 @@ pub fn upsert_run(m: &Value, dir: &Path, a: H) {
         for (k, s) in jm.k("stages").list().iter().enumerate() {
             let js = J::of(s);
             let sid = format!("{id}.{k}");
-            put_obj(&tx, &Obj {
-                id: &sid, kind: "stage", parent: Some(&id), cwd: jm.k("cwd").str(), args: value!(in a; [js.k("text").get()]),
-                created_ms: js.k("start_ms").i64(), ended_ms: js.k("end_ms").i64(), status: js.k("status").str(),
-                exit_code: js.k("exit_code").i64(), signal: js.k("signal").str(),
-                meta: value!(in a; { "idx": k, "pipeline": js.k("pipeline").get(), "pid": js.k("pid").get() }),
-                ..Default::default()
-            }, a)?;
+            put_obj(
+                &tx,
+                &Obj {
+                    id: &sid,
+                    kind: "stage",
+                    parent: Some(&id),
+                    cwd: jm.k("cwd").str(),
+                    args: value!(in a; [js.k("text").get()]),
+                    created_ms: js.k("start_ms").i64(),
+                    ended_ms: js.k("end_ms").i64(),
+                    status: js.k("status").str(),
+                    exit_code: js.k("exit_code").i64(),
+                    signal: js.k("signal").str(),
+                    meta: value!(in a; { "idx": k, "pipeline": js.k("pipeline").get(), "pid": js.k("pid").get() }),
+                    ..Default::default()
+                },
+                a,
+            )?;
             put_stream(&tx, &sid, "stdout", &dir.join(format!("s{k}.out")))?;
             put_stream(&tx, &sid, "stderr", &dir.join(format!("s{k}.err")))?;
         }
@@ -283,13 +315,22 @@ pub fn session_start(s: &SessionRow, a: H) {
     let Some(mut c) = log("session_start open", conn()) else { return };
     let r = (|| {
         let tx = c.transaction()?;
-        put_obj(&tx, &Obj {
-            id: &id, kind: s.kind, name: s.name, parent: s.parent.map(|p| format!("s{p}")).as_deref(), cwd: Some(s.cwd),
-            args: value!(in a; s.argv),
-            created_ms: Some(timestamp(s.created_ms)?),
-            status: Some("running"), meta: s.meta.copy_in(a),
-            ..Default::default()
-        }, a)?;
+        put_obj(
+            &tx,
+            &Obj {
+                id: &id,
+                kind: s.kind,
+                name: s.name,
+                parent: s.parent.map(|p| format!("s{p}")).as_deref(),
+                cwd: Some(s.cwd),
+                args: value!(in a; s.argv),
+                created_ms: Some(timestamp(s.created_ms)?),
+                status: Some("running"),
+                meta: s.meta.copy_in(a),
+                ..Default::default()
+            },
+            a,
+        )?;
         put_stream(&tx, &id, s.stream, &object_dir(&id).join(s.stream))?;
         tx.commit()
     })();
@@ -311,7 +352,13 @@ pub fn session_end(id: u64, code: i32, status: &str, ended_ms: u64) {
     for stream in ["pty", "chat"] {
         let path = object_dir(&oid).join(stream);
         if path.exists() {
-            log("session_end bytes", c.execute("update streams set bytes = ?3 where object = ?1 and stream = ?2", params![oid, stream, size(&path)]));
+            log(
+                "session_end bytes",
+                c.execute(
+                    "update streams set bytes = ?3 where object = ?1 and stream = ?2",
+                    params![oid, stream, size(&path)],
+                ),
+            );
         }
     }
 }
@@ -321,13 +368,20 @@ pub fn session_end(id: u64, code: i32, status: &str, ended_ms: u64) {
 pub fn mark_lost_sessions() {
     let r = (|| {
         let c = conn()?;
-        let mut st = c.prepare("select id from objects where status = 'running' and kind not in ('proc', 'stage', 'repl')")?;
+        let mut st =
+            c.prepare("select id from objects where status = 'running' and kind not in ('proc', 'stage', 'repl')")?;
         let ids = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         for id in ids {
-            let heard = ["pty", "chat"].iter().find_map(|f| std::fs::metadata(object_dir(&id).join(f)).and_then(|m| m.modified()).ok());
-            let ms = heard.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            let heard = ["pty", "chat"]
+                .iter()
+                .find_map(|f| std::fs::metadata(object_dir(&id).join(f)).and_then(|m| m.modified()).ok());
+            let ms = heard
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or_else(crate::runs::now_ms, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-            c.execute("update objects set status = 'lost', ended_ms = coalesce(ended_ms, ?2) where id = ?1", params![id, timestamp(ms)?])?;
+            c.execute(
+                "update objects set status = 'lost', ended_ms = coalesce(ended_ms, ?2) where id = ?1",
+                params![id, timestamp(ms)?],
+            )?;
         }
         Ok(())
     })();
@@ -335,8 +389,7 @@ pub fn mark_lost_sessions() {
 }
 
 /// The columns a session row (`sessions`, `session`) reads.
-const SESSION_COLS: &str =
-    "select id, kind, name, parent, cwd, args, status, created_ms, ended_ms, exit_code, meta from objects where kind not in ('proc', 'stage', 'repl')";
+const SESSION_COLS: &str = "select id, kind, name, parent, cwd, args, status, created_ms, ended_ms, exit_code, meta from objects where kind not in ('proc', 'stage', 'repl')";
 
 /// One row of `SESSION_COLS` as a session row (daemon::Session::info's type) in `a`: its mode (`chat` or `tui`), title,
 /// label (a rename) and model from its meta.
@@ -347,9 +400,7 @@ fn session_row(r: &rusqlite::Row<'_>, a: H) -> rusqlite::Result<SessionInfo> {
     let meta: Value = r.get::<_, Option<String>>(10)?.and_then(|m| json::read(&m, a).ok()).unwrap_or(Value::Null);
     let jm = J::of(&meta);
     let u = |v: Option<i64>| v.and_then(|v| u64::try_from(v).ok());
-    let argv: Vec<String> = args
-        .and_then(|s| blaze_json::from_slice(s.as_bytes()).ok())
-        .unwrap_or_default();
+    let argv: Vec<String> = args.and_then(|s| blaze_json::from_slice(s.as_bytes()).ok()).unwrap_or_default();
     let parent: Option<String> = r.get(3)?;
     Ok(SessionInfo {
         id: num(Some(&object)).unwrap_or(0),
@@ -395,7 +446,9 @@ pub fn sessions(a: H, out: &mut List<SessionInfo>, include: impl Fn(&SessionInfo
 
 /// Session `sN` as the index knows it (one that ended before this daemon started), in the shape of [`sessions`]' rows.
 pub fn session(id: u64, a: H) -> Option<SessionInfo> {
-    let r = log("session open", conn())?.query_row(&format!("{SESSION_COLS} and id = ?1"), [format!("s{id}")], |r| session_row(r, a)).optional();
+    let r = log("session open", conn())?
+        .query_row(&format!("{SESSION_COLS} and id = ?1"), [format!("s{id}")], |r| session_row(r, a))
+        .optional();
     log("session", r).flatten()
 }
 
@@ -415,7 +468,11 @@ pub fn chats_unmarked(schema: u32) -> Vec<String> {
 
 /// Forget one stream of an object (its file is the caller's).
 pub fn drop_stream(object: &str, stream: &str) {
-    log("drop_stream", conn().and_then(|c| c.execute("delete from streams where object = ?1 and stream = ?2", params![object, stream])));
+    log(
+        "drop_stream",
+        conn()
+            .and_then(|c| c.execute("delete from streams where object = ?1 and stream = ?2", params![object, stream])),
+    );
 }
 
 /// Chat sessions whose index row has no title yet (chat::backfill_titles).
@@ -475,7 +532,9 @@ pub fn object_kind_meta(id: &str, a: H) -> Option<(String, Value)> {
 /// The most recent object ever named `name`.
 pub fn object_by_name(name: &str) -> Option<String> {
     let r = log("object_by_name open", conn())?
-        .query_row("select id from objects where name = ?1 order by created_ms desc limit 1", [name], |r| r.get::<_, String>(0))
+        .query_row("select id from objects where name = ?1 order by created_ms desc limit 1", [name], |r| {
+            r.get::<_, String>(0)
+        })
         .optional();
     log("object_by_name", r).flatten()
 }
@@ -541,15 +600,22 @@ pub fn repl_task(task: &proto::Map, a: H) -> Result<()> {
     );
     let parent = task.get("session").and_then(Value::as_u64).map(|s| format!("s{s}"));
     let c = conn()?;
-    put_obj(&c, &Obj {
-        id: &id, kind: "repl", parent: parent.as_deref(), cwd: task.get("cwd").and_then(Value::as_str),
-        args: value!(in a; [task.get("code")]),
-        created_ms: task.get("started_ms").and_then(Value::as_i64),
-        ended_ms: task.get("ended_ms").and_then(Value::as_i64),
-        status: task.get("status").and_then(Value::as_str),
-        meta: value!(in a; { "repl": task.get("repl"), "task": task.get("id"), "code": task.get("code"), "logs": task.get("logs"), "result": task.get("result") }),
-        ..Default::default()
-    }, a)?;
+    put_obj(
+        &c,
+        &Obj {
+            id: &id,
+            kind: "repl",
+            parent: parent.as_deref(),
+            cwd: task.get("cwd").and_then(Value::as_str),
+            args: value!(in a; [task.get("code")]),
+            created_ms: task.get("started_ms").and_then(Value::as_i64),
+            ended_ms: task.get("ended_ms").and_then(Value::as_i64),
+            status: task.get("status").and_then(Value::as_str),
+            meta: value!(in a; { "repl": task.get("repl"), "task": task.get("id"), "code": task.get("code"), "logs": task.get("logs"), "result": task.get("result") }),
+            ..Default::default()
+        },
+        a,
+    )?;
     Ok(())
 }
 

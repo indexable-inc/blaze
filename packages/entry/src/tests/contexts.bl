@@ -62,7 +62,8 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
             Make::Span => parent.span("child"),
             Make::Scope => parent.scoped(),
             Make::Task => {
-                let frame = Frame::with_reserve(FRAME, blaze_mem::Tag::Frames).map_err(|e| Broke::Harness(format!("{e:?}")))?;
+                let frame =
+                    Frame::with_reserve(FRAME, blaze_mem::Tag::Frames).map_err(|e| Broke::Harness(format!("{e:?}")))?;
                 parent.task("task", frame, u32::try_from(at).expect("at most 32 contexts") + 1)
             }
         };
@@ -74,7 +75,9 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
             )));
         }
         if child.cancelled() != parent.cancelled() {
-            return Err(Broke::Oracle(format!("context {at} ({make:?}) is cancelled where its parent is not, or the other way")));
+            return Err(Broke::Oracle(format!(
+                "context {at} ({make:?}) is cancelled where its parent is not, or the other way"
+            )));
         }
         made.push(child);
         // Time passes between makes, as it does in a program.

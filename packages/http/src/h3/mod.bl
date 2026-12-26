@@ -88,19 +88,15 @@ use core::{fmt, net::SocketAddr, time::Duration};
 use blaze_own::{SharedAlloc, String};
 
 pub use config::{
-    ALPN, ClientConfig, DerPart, DerWhy, Identity, MOST_PINS, MOST_TICKET_SERVERS,
-    MOST_TICKETS_PER_SERVER, MOST_VALID, PinRefused, ServerConfig, Ticket, Transport, Trust,
-    check_pinned, server_tls,
+    ALPN, ClientConfig, DerPart, DerWhy, Identity, MOST_PINS, MOST_TICKET_SERVERS, MOST_TICKETS_PER_SERVER, MOST_VALID,
+    PinRefused, ServerConfig, Ticket, Transport, Trust, check_pinned, server_tls,
 };
 pub use endpoint::{
-    Closed, ConnId, Direction, Endpoint, Event, LINGER, MOST_HELD, SETTINGS_WAIT, SessionId,
-    SessionRequest, StreamRef, Transmit, WINDOW,
+    Closed, ConnId, Direction, Endpoint, Event, LINGER, MOST_HELD, SETTINGS_WAIT, SessionId, SessionRequest, StreamRef,
+    Transmit, WINDOW,
 };
 pub use frame::{NotWebTransport, Settings};
-pub use request::{
-    DATA_FRAME, Early, Length, Range, Request, RequestEnd, RequestId, ResponseHead, Served,
-    USER_AGENT,
-};
+pub use request::{DATA_FRAME, Early, Length, Range, Request, RequestEnd, RequestId, ResponseHead, Served, USER_AGENT};
 
 /// A step of an endpoint's work: what an [`Error`] was about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,9 +188,5 @@ pub trait Wire {
     /// hands each datagram that came (its sender and bytes) to `received`. `until` is the
     /// wait's bound: a wire never waits past it. (A driver opens a span naming the wait's
     /// peer for it, every-wait-says-what.)
-    fn wait(
-        &mut self,
-        until: Duration,
-        received: &mut dyn FnMut(SocketAddr, &[u8]),
-    ) -> Waited;
+    fn wait(&mut self, until: Duration, received: &mut dyn FnMut(SocketAddr, &[u8])) -> Waited;
 }

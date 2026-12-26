@@ -40,10 +40,9 @@ impl<'a> Emitter<'a> {
     /// The emitter of `config`'s emit mode; a JSON one writes its footer in `alloc`.
     pub(crate) fn new(config: &Config, alloc: Alloc<'a>) -> Emitter<'a> {
         match config.emit_mode() {
-            EmitMode::Files => Self::Files {
-                print_names: config.print_misformatted_file_names(),
-                backup: config.make_backup(),
-            },
+            EmitMode::Files => {
+                Self::Files { print_names: config.print_misformatted_file_names(), backup: config.make_backup() }
+            }
             EmitMode::Stdout | EmitMode::Coverage => Self::Stdout(config.verbose()),
             EmitMode::Json => Self::Json(JsonEmitter::new(alloc)),
             EmitMode::ModifiedLines => Self::ModifiedLines,
@@ -130,8 +129,7 @@ impl<'a> Emitter<'a> {
         match self {
             Self::Checkstyle => writeln!(output, "</checkstyle>"),
             Self::Json(json) => json.emit_footer(output),
-            Self::Files { .. } | Self::Stdout(_) | Self::ModifiedLines
-            | Self::Diff(_) => Ok(()),
+            Self::Files { .. } | Self::Stdout(_) | Self::ModifiedLines | Self::Diff(_) => Ok(()),
         }
     }
 }
@@ -196,12 +194,7 @@ struct Replacement<'a> {
     original: Original<'a>,
 }
 
-fn replace_file(
-    path: &Path,
-    target: &Path,
-    text: &str,
-    original: Original<'_>,
-) -> io::Result<()> {
+fn replace_file(path: &Path, target: &Path, text: &str, original: Original<'_>) -> io::Result<()> {
     let metadata = target.symlink_metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file"));
@@ -214,11 +207,7 @@ fn replace_file(
 
 /// Stage beside the resolved target so the single publishing rename preserves symlinks
 /// and never crosses filesystems. Only clean up a file we exclusively created.
-fn publish_file(
-    target: &Path,
-    text: &str,
-    existing: Option<Replacement<'_>>,
-) -> io::Result<()> {
+fn publish_file(target: &Path, text: &str, existing: Option<Replacement<'_>>) -> io::Result<()> {
     use core::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 

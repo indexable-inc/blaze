@@ -3,9 +3,9 @@
 
 use core::alloc::Allocator;
 
+use blaze_ecs::guarded::{dismiss_in, guard_in, guard_vec_linear};
 use blaze_ecs::{ChildOf, Entity, World};
 use blaze_json::{Event, Limits, Reader, Str};
-use blaze_ecs::guarded::{dismiss_in, guard_in, guard_vec_linear};
 use blaze_own::cap::{BrandedVec, Vec};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, String as OwnString, replace_linear};
 use blaze_ui::ChildOrder;
@@ -117,17 +117,9 @@ pub struct NoteEntry<A: Allocator + Copy> {
 
 #[blaze::linear]
 pub enum Block<A: Allocator + Copy> {
-    Bar {
-        name: Vec<Word<A>>,
-        links: Vec<Word<A>>,
-        backed: Vec<Word<A>>,
-    },
-    Title {
-        words: Vec<Word<A>>,
-    },
-    Label {
-        words: Vec<Word<A>>,
-    },
+    Bar { name: Vec<Word<A>>, links: Vec<Word<A>>, backed: Vec<Word<A>> },
+    Title { words: Vec<Word<A>> },
+    Label { words: Vec<Word<A>> },
     Command {
         words: Vec<Word<A>>,
         parts: Vec<OwnString<A>>,
@@ -139,22 +131,10 @@ pub enum Block<A: Allocator + Copy> {
         /// Root item indices into `PageModel::items_arena`.
         items: Vec<usize>,
     },
-    Soon {
-        label: Vec<Word<A>>,
-        items: Vec<usize>,
-    },
-    Sign {
-        image: ImageName,
-        closing: Vec<Word<A>>,
-        words: Vec<Word<A>>,
-        contact: Vec<Word<A>>,
-    },
-    Notes {
-        notes: Vec<NoteEntry<A>>,
-    },
-    Footer {
-        links: Vec<Word<A>>,
-    },
+    Soon { label: Vec<Word<A>>, items: Vec<usize> },
+    Sign { image: ImageName, closing: Vec<Word<A>>, words: Vec<Word<A>>, contact: Vec<Word<A>> },
+    Notes { notes: Vec<NoteEntry<A>> },
+    Footer { links: Vec<Word<A>> },
 }
 
 #[blaze::linear]
@@ -165,13 +145,8 @@ pub struct TipRow<A: Allocator + Copy> {
 
 #[blaze::linear]
 pub enum TipKind<A: Allocator + Copy> {
-    Text {
-        title: Option<Vec<Word<A>>>,
-        body: Vec<Word<A>>,
-    },
-    Rows {
-        rows: Vec<TipRow<A>>,
-    },
+    Text { title: Option<Vec<Word<A>>>, body: Vec<Word<A>> },
+    Rows { rows: Vec<TipRow<A>> },
 }
 
 #[blaze::linear]
@@ -391,32 +366,32 @@ pub struct SiteFeatureList;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SiteFeatureItem;
 
-fn copy_words_in<A: Allocator + Copy>(
-    words: &[Word<A>],
-    storage: A,
-) -> Result<EcsWords<A>, SiteError> {
+fn copy_words_in<A: Allocator + Copy>(words: &[Word<A>], storage: A) -> Result<EcsWords<A>, SiteError> {
     let erased = Erased::new(storage);
     with alloc = erased.handle() {
         let mut out = EcsWords(Vec::try_with_capacity(words.len())?, storage);
         for w in words {
-            let mut copy = guard_in(Word {
-                text: OwnString::try_from_str_in(w.text.as_str(), storage)?,
-                role: w.role,
-                glyphs: Vec::new(),
-                xs: Vec::new(),
-                adv: w.adv,
-                space: w.space,
-                link: w.link,
-                chip: w.chip,
-                chip_kind: w.chip_kind,
-                deco: w.deco,
-                image: w.image,
-                rise: w.rise,
-                drop: w.drop,
-                raise: w.raise,
-                part: w.part,
-                scramble: Vec::new(),
-            }, erased.handle());
+            let mut copy = guard_in(
+                Word {
+                    text: OwnString::try_from_str_in(w.text.as_str(), storage)?,
+                    role: w.role,
+                    glyphs: Vec::new(),
+                    xs: Vec::new(),
+                    adv: w.adv,
+                    space: w.space,
+                    link: w.link,
+                    chip: w.chip,
+                    chip_kind: w.chip_kind,
+                    deco: w.deco,
+                    image: w.image,
+                    rise: w.rise,
+                    drop: w.drop,
+                    raise: w.raise,
+                    part: w.part,
+                    scramble: Vec::new(),
+                },
+                erased.handle(),
+            );
             copy.0.glyphs.try_extend_from_slice(w.glyphs.as_slice())?;
             copy.0.xs.try_extend_from_slice(w.xs.as_slice())?;
             copy.0.scramble.try_extend_from_slice(w.scramble.as_slice())?;
@@ -456,9 +431,11 @@ impl<A: Allocator + Copy> PageModel<A> {
                 }
             }
         }
-        if arena.iter().enumerate().all(|(i, node)| {
-            node.children.as_slice().iter().all(|&child| i < child && child < arena.len())
-        }) {
+        if arena
+            .iter()
+            .enumerate()
+            .all(|(i, node)| node.children.as_slice().iter().all(|&child| i < child && child < arena.len()))
+        {
             return Ok(());
         }
 
@@ -526,43 +503,14 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
         match role {
             RoleName::Note => self.scramble_note.as_slice(),
             RoleName::Tip => self.scramble_tip.as_slice(),
-            RoleName::Wordmark
-            | RoleName::Bar
-            | RoleName::Footer
-            | RoleName::Backed
-            | RoleName::Title
-            | RoleName::TitleMark
-            | RoleName::Label
-            | RoleName::Cmd
-            | RoleName::CmdDim
-            | RoleName::CmdFaint
-            | RoleName::CmdPrompt
-            | RoleName::Button
-            | RoleName::Item
-            | RoleName::Sub
-            | RoleName::SubHead
-            | RoleName::SubMark
-            | RoleName::Code
-            | RoleName::CodeArg
-            | RoleName::CodeProg
-            | RoleName::CodeMark
-            | RoleName::CodePrompt
-            | RoleName::Badge
-            | RoleName::RsText
-            | RoleName::RsKw
-            | RoleName::RsFn
-            | RoleName::RsTy
-            | RoleName::RsParam
-            | RoleName::RsMark
-            | RoleName::RaceWho
-            | RoleName::RaceWhoLead
-            | RoleName::RaceNum
-            | RoleName::RaceNumLead
-            | RoleName::RaceUnit
-            | RoleName::Sign
-            | RoleName::TipTitle
-            | RoleName::TipCode
-            | RoleName::TipPrompt => &[],
+            RoleName::Wordmark | RoleName::Bar | RoleName::Footer | RoleName::Backed | RoleName::Title
+            | RoleName::TitleMark | RoleName::Label | RoleName::Cmd | RoleName::CmdDim | RoleName::CmdFaint
+            | RoleName::CmdPrompt | RoleName::Button | RoleName::Item | RoleName::Sub | RoleName::SubHead
+            | RoleName::SubMark | RoleName::Code | RoleName::CodeArg | RoleName::CodeProg | RoleName::CodeMark
+            | RoleName::CodePrompt | RoleName::Badge | RoleName::RsText | RoleName::RsKw | RoleName::RsFn
+            | RoleName::RsTy | RoleName::RsParam | RoleName::RsMark | RoleName::RaceWho | RoleName::RaceWhoLead
+            | RoleName::RaceNum | RoleName::RaceNumLead | RoleName::RaceUnit | RoleName::Sign | RoleName::TipTitle
+            | RoleName::TipCode | RoleName::TipPrompt => &[],
         }
     }
 
@@ -767,8 +715,14 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
                         _ => skip_value(&mut r)?,
                     }
                 }
-                Event::StartMap | Event::StartList | Event::EndList | Event::Null
-                | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                Event::StartMap
+                | Event::StartList
+                | Event::EndList
+                | Event::Null
+                | Event::Bool(_)
+                | Event::Int(_)
+                | Event::Float(_)
+                | Event::Text(_) => {
                     return Err(SiteError::JsonParse);
                 }
             }
@@ -840,8 +794,14 @@ fn model_number(event: Event<'_>) -> Result<f32, SiteError> {
                 Err(SiteError::JsonParse)
             }
         }
-        Event::StartMap | Event::Key(_) | Event::EndMap | Event::StartList | Event::EndList
-        | Event::Null | Event::Bool(_) | Event::Text(_) => Err(SiteError::JsonParse),
+        Event::StartMap
+        | Event::Key(_)
+        | Event::EndMap
+        | Event::StartList
+        | Event::EndList
+        | Event::Null
+        | Event::Bool(_)
+        | Event::Text(_) => Err(SiteError::JsonParse),
     }
 }
 
@@ -954,16 +914,28 @@ fn parse_word_list<A: Allocator + Copy>(
                                 _ => skip_value(r)?,
                             }
                         }
-                        Event::StartMap | Event::StartList | Event::EndList | Event::Null
-                        | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                        Event::StartMap
+                        | Event::StartList
+                        | Event::EndList
+                        | Event::Null
+                        | Event::Bool(_)
+                        | Event::Int(_)
+                        | Event::Float(_)
+                        | Event::Text(_) => {
                             return Err(SiteError::JsonParse);
                         }
                     }
                 }
                 append_row(out, dismiss_in(word))?;
             }
-            Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
-            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+            Event::EndMap
+            | Event::Key(_)
+            | Event::StartList
+            | Event::Null
+            | Event::Bool(_)
+            | Event::Int(_)
+            | Event::Float(_)
+            | Event::Text(_) => {
                 return Err(SiteError::JsonParse);
             }
         }
@@ -1021,8 +993,14 @@ fn parse_item_tree<A: Allocator + Copy>(
                                     _ => skip_value(r)?,
                                 }
                             }
-                            Event::StartMap | Event::StartList | Event::EndList | Event::Null
-                            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                            Event::StartMap
+                            | Event::StartList
+                            | Event::EndList
+                            | Event::Null
+                            | Event::Bool(_)
+                            | Event::Int(_)
+                            | Event::Float(_)
+                            | Event::Text(_) => {
                                 return Err(SiteError::JsonParse);
                             }
                         }
@@ -1031,11 +1009,7 @@ fn parse_item_tree<A: Allocator + Copy>(
             }
             Event::StartMap => {
                 let my_idx = arena.len();
-                append_row(arena, ItemNode {
-                    words: Vec::new(),
-                    children: Vec::new(),
-                    race: None,
-                })?;
+                append_row(arena, ItemNode { words: Vec::new(), children: Vec::new(), race: None })?;
                 match parent_opt {
                     None => root_out.try_push(my_idx).map_err(|e| SiteError::Alloc(e.why))?,
                     Some(p_idx) => {
@@ -1067,15 +1041,27 @@ fn parse_item_tree<A: Allocator + Copy>(
                                 _ => skip_value(r)?,
                             }
                         }
-                        Event::StartMap | Event::StartList | Event::EndList | Event::Null
-                        | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                        Event::StartMap
+                        | Event::StartList
+                        | Event::EndList
+                        | Event::Null
+                        | Event::Bool(_)
+                        | Event::Int(_)
+                        | Event::Float(_)
+                        | Event::Text(_) => {
                             return Err(SiteError::JsonParse);
                         }
                     }
                 }
             }
-            Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
-            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+            Event::EndMap
+            | Event::Key(_)
+            | Event::StartList
+            | Event::Null
+            | Event::Bool(_)
+            | Event::Int(_)
+            | Event::Float(_)
+            | Event::Text(_) => {
                 return Err(SiteError::JsonParse);
             }
         }
@@ -1083,7 +1069,8 @@ fn parse_item_tree<A: Allocator + Copy>(
     Ok(())
 }
 
-fn parse_race<A: Allocator + Copy>(r: &mut Reader<'_, A>, storage: A) -> Result<Race<A>, SiteError> using alloc: Alloc<'_> {
+fn parse_race<A: Allocator + Copy>(r: &mut Reader<'_, A>, storage: A) -> Result<Race<A>, SiteError>
+using alloc: Alloc<'_> {
     expect_event(r, Event::StartMap)?;
     let mut rows = guard_vec_linear(Vec::new(), alloc);
     let mut title = OwnString::new_in(storage);
@@ -1101,12 +1088,10 @@ fn parse_race<A: Allocator + Copy>(r: &mut Reader<'_, A>, storage: A) -> Result<
                             match rev {
                                 Event::EndList => break,
                                 Event::StartMap => {
-                                    let mut guarded = guard_in(RaceRow {
-                                        who: Vec::new(),
-                                        took: Vec::new(),
-                                        share: 0.0,
-                                        lead: false,
-                                    }, alloc);
+                                    let mut guarded = guard_in(
+                                        RaceRow { who: Vec::new(), took: Vec::new(), share: 0.0, lead: false },
+                                        alloc,
+                                    );
                                     let row = &mut guarded.0;
                                     while let Some(fev) = next_ev(r)? {
                                         match fev {
@@ -1121,16 +1106,28 @@ fn parse_race<A: Allocator + Copy>(r: &mut Reader<'_, A>, storage: A) -> Result<
                                                     _ => skip_value(r)?,
                                                 }
                                             }
-                                            Event::StartMap | Event::StartList | Event::EndList | Event::Null
-                                            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                                            Event::StartMap
+                                            | Event::StartList
+                                            | Event::EndList
+                                            | Event::Null
+                                            | Event::Bool(_)
+                                            | Event::Int(_)
+                                            | Event::Float(_)
+                                            | Event::Text(_) => {
                                                 return Err(SiteError::JsonParse);
                                             }
                                         }
                                     }
                                     append_row(&mut rows.0, dismiss_in(guarded))?;
                                 }
-                                Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
-                                | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                                Event::EndMap
+                                | Event::Key(_)
+                                | Event::StartList
+                                | Event::Null
+                                | Event::Bool(_)
+                                | Event::Int(_)
+                                | Event::Float(_)
+                                | Event::Text(_) => {
                                     return Err(SiteError::JsonParse);
                                 }
                             }
@@ -1139,8 +1136,14 @@ fn parse_race<A: Allocator + Copy>(r: &mut Reader<'_, A>, storage: A) -> Result<
                     _ => skip_value(r)?,
                 }
             }
-            Event::StartMap | Event::StartList | Event::EndList | Event::Null
-            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+            Event::StartMap
+            | Event::StartList
+            | Event::EndList
+            | Event::Null
+            | Event::Bool(_)
+            | Event::Int(_)
+            | Event::Float(_)
+            | Event::Text(_) => {
                 return Err(SiteError::JsonParse);
             }
         }
@@ -1201,8 +1204,14 @@ fn parse_blocks<A: Allocator + Copy>(
                                                 decode_str_into(ps, &mut s)?;
                                                 parts.0.try_push(s).map_err(|e| SiteError::Alloc(e.why))?;
                                             }
-                                            Event::StartMap | Event::EndMap | Event::Key(_) | Event::StartList
-                                            | Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) => {
+                                            Event::StartMap
+                                            | Event::EndMap
+                                            | Event::Key(_)
+                                            | Event::StartList
+                                            | Event::Null
+                                            | Event::Bool(_)
+                                            | Event::Int(_)
+                                            | Event::Float(_) => {
                                                 return Err(SiteError::JsonParse);
                                             }
                                         }
@@ -1211,9 +1220,9 @@ fn parse_blocks<A: Allocator + Copy>(
                                 "copy" => read_string_into(r, &mut copy)?,
                                 "button" => parse_word_list(r, &mut button.0, storage)?,
                                 "copied" => parse_word_list(r, &mut copied.0, storage)?,
-                                "items" => BrandedAlloc::scope(storage, |cx| {
-                                    parse_item_tree(r, arena, &mut items.0, cx)
-                                })?,
+                                "items" => {
+                                    BrandedAlloc::scope(storage, |cx| parse_item_tree(r, arena, &mut items.0, cx))?
+                                }
                                 "image" => {
                                     read_string_into(r, &mut img_s)?;
                                     image = ImageName::from_str(img_s.as_str()).unwrap_or(ImageName::Signature);
@@ -1239,19 +1248,31 @@ fn parse_blocks<A: Allocator + Copy>(
                                                                 _ => skip_value(r)?,
                                                             }
                                                         }
-                                                        Event::StartMap | Event::StartList | Event::EndList | Event::Null
-                                                        | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                                                        Event::StartMap
+                                                        | Event::StartList
+                                                        | Event::EndList
+                                                        | Event::Null
+                                                        | Event::Bool(_)
+                                                        | Event::Int(_)
+                                                        | Event::Float(_)
+                                                        | Event::Text(_) => {
                                                             return Err(SiteError::JsonParse);
                                                         }
                                                     }
                                                 }
-                                                append_row(&mut notes.0, NoteEntry {
-                                                    id: nid,
-                                                    words: dismiss_in(nwords),
-                                                })?;
+                                                append_row(
+                                                    &mut notes.0,
+                                                    NoteEntry { id: nid, words: dismiss_in(nwords) },
+                                                )?;
                                             }
-                                            Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
-                                            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                                            Event::EndMap
+                                            | Event::Key(_)
+                                            | Event::StartList
+                                            | Event::Null
+                                            | Event::Bool(_)
+                                            | Event::Int(_)
+                                            | Event::Float(_)
+                                            | Event::Text(_) => {
                                                 return Err(SiteError::JsonParse);
                                             }
                                         }
@@ -1260,19 +1281,23 @@ fn parse_blocks<A: Allocator + Copy>(
                                 _ => skip_value(r)?,
                             }
                         }
-                        Event::StartMap | Event::StartList | Event::EndList | Event::Null
-                        | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                        Event::StartMap
+                        | Event::StartList
+                        | Event::EndList
+                        | Event::Null
+                        | Event::Bool(_)
+                        | Event::Int(_)
+                        | Event::Float(_)
+                        | Event::Text(_) => {
                             return Err(SiteError::JsonParse);
                         }
                     }
                 }
 
                 let blk = match kind_s.as_str() {
-                    "bar" => Block::Bar {
-                        name: dismiss_in(name),
-                        links: dismiss_in(links),
-                        backed: dismiss_in(backed),
-                    },
+                    "bar" => {
+                        Block::Bar { name: dismiss_in(name), links: dismiss_in(links), backed: dismiss_in(backed) }
+                    }
                     "title" => Block::Title { words: dismiss_in(words) },
                     "label" => Block::Label { words: dismiss_in(words) },
                     "command" => Block::Command {
@@ -1283,10 +1308,7 @@ fn parse_blocks<A: Allocator + Copy>(
                         copied: dismiss_in(copied),
                     },
                     "list" => Block::List { items: dismiss_in(items) },
-                    "soon" => Block::Soon {
-                        label: dismiss_in(label),
-                        items: dismiss_in(items),
-                    },
+                    "soon" => Block::Soon { label: dismiss_in(label), items: dismiss_in(items) },
                     "sign" => Block::Sign {
                         image,
                         closing: dismiss_in(closing),
@@ -1299,8 +1321,14 @@ fn parse_blocks<A: Allocator + Copy>(
                 };
                 append_row(blocks, blk)?;
             }
-            Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
-            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+            Event::EndMap
+            | Event::Key(_)
+            | Event::StartList
+            | Event::Null
+            | Event::Bool(_)
+            | Event::Int(_)
+            | Event::Float(_)
+            | Event::Text(_) => {
                 return Err(SiteError::JsonParse);
             }
         }
@@ -1342,16 +1370,28 @@ fn parse_links<A: Allocator + Copy>(
                                 _ => skip_value(r)?,
                             }
                         }
-                        Event::StartMap | Event::StartList | Event::EndList | Event::Null
-                        | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                        Event::StartMap
+                        | Event::StartList
+                        | Event::EndList
+                        | Event::Null
+                        | Event::Bool(_)
+                        | Event::Int(_)
+                        | Event::Float(_)
+                        | Event::Text(_) => {
                             return Err(SiteError::JsonParse);
                         }
                     }
                 }
                 out.try_push(Link { href, tip, note }).map_err(|e| SiteError::Alloc(e.why))?;
             }
-            Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
-            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+            Event::EndMap
+            | Event::Key(_)
+            | Event::StartList
+            | Event::Null
+            | Event::Bool(_)
+            | Event::Int(_)
+            | Event::Float(_)
+            | Event::Text(_) => {
                 return Err(SiteError::JsonParse);
             }
         }
@@ -1410,19 +1450,31 @@ fn parse_tips<A: Allocator + Copy>(
                                                                 _ => skip_value(r)?,
                                                             }
                                                         }
-                                                        Event::StartMap | Event::StartList | Event::EndList | Event::Null
-                                                        | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                                                        Event::StartMap
+                                                        | Event::StartList
+                                                        | Event::EndList
+                                                        | Event::Null
+                                                        | Event::Bool(_)
+                                                        | Event::Int(_)
+                                                        | Event::Float(_)
+                                                        | Event::Text(_) => {
                                                             return Err(SiteError::JsonParse);
                                                         }
                                                     }
                                                 }
-                                                append_row(&mut rows.0, TipRow {
-                                                    says: dismiss_in(says),
-                                                    does: dismiss_in(does),
-                                                })?;
+                                                append_row(
+                                                    &mut rows.0,
+                                                    TipRow { says: dismiss_in(says), does: dismiss_in(does) },
+                                                )?;
                                             }
-                                            Event::EndMap | Event::Key(_) | Event::StartList | Event::Null
-                                            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                                            Event::EndMap
+                                            | Event::Key(_)
+                                            | Event::StartList
+                                            | Event::Null
+                                            | Event::Bool(_)
+                                            | Event::Int(_)
+                                            | Event::Float(_)
+                                            | Event::Text(_) => {
                                                 return Err(SiteError::JsonParse);
                                             }
                                         }
@@ -1431,8 +1483,14 @@ fn parse_tips<A: Allocator + Copy>(
                                 _ => skip_value(r)?,
                             }
                         }
-                        Event::StartMap | Event::StartList | Event::EndList | Event::Null
-                        | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                        Event::StartMap
+                        | Event::StartList
+                        | Event::EndList
+                        | Event::Null
+                        | Event::Bool(_)
+                        | Event::Int(_)
+                        | Event::Float(_)
+                        | Event::Text(_) => {
                             return Err(SiteError::JsonParse);
                         }
                     }
@@ -1448,8 +1506,14 @@ fn parse_tips<A: Allocator + Copy>(
                 };
                 append_row(out, TipEntry { key: entry_key, kind })?;
             }
-            Event::StartMap | Event::StartList | Event::EndList | Event::Null
-            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+            Event::StartMap
+            | Event::StartList
+            | Event::EndList
+            | Event::Null
+            | Event::Bool(_)
+            | Event::Int(_)
+            | Event::Float(_)
+            | Event::Text(_) => {
                 return Err(SiteError::JsonParse);
             }
         }
@@ -1481,8 +1545,14 @@ fn parse_scramble<A: Allocator + Copy>(
                     skip_value(r)?;
                 }
             }
-            Event::StartMap | Event::StartList | Event::EndList | Event::Null
-            | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+            Event::StartMap
+            | Event::StartList
+            | Event::EndList
+            | Event::Null
+            | Event::Bool(_)
+            | Event::Int(_)
+            | Event::Float(_)
+            | Event::Text(_) => {
                 return Err(SiteError::JsonParse);
             }
         }

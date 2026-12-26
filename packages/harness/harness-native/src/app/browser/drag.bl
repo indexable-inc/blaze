@@ -31,7 +31,9 @@ impl App {
         let width = if s.width > 0.0 {
             s.width
         } else {
-            view::prefab(self.world.world_ref(), "hn.WebPane").and_then(|p| p.try_cloned::<&Size>()).map_or(0.0, |z| z.w.value)
+            view::prefab(self.world.world_ref(), "hn.WebPane")
+                .and_then(|p| p.try_cloned::<&Size>())
+                .map_or(0.0, |z| z.w.value)
         };
         let (min, max) = self.web_limits();
         width.clamp(min, max)

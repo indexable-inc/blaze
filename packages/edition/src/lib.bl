@@ -304,9 +304,7 @@ impl Edition {
     }
 
     pub fn iter() -> impl Iterator<Item = Edition> {
-        [Edition::Edition2015, Edition::Edition2018, Edition::Edition2021, Edition::Edition2024]
-            .iter()
-            .copied()
+        [Edition::Edition2015, Edition::Edition2018, Edition::Edition2021, Edition::Edition2024].iter().copied()
     }
 }
 
@@ -460,17 +458,8 @@ impl BlazeEdition {
     /// (`edition = "blaze-2026.11"` and `edition = "blaze-2027"`) with zero `#![feature(...)]`
     /// boilerplate. Sorted alphabetically for binary search and canonical crate-root storage.
     pub const DEFAULT_LANG_FEATURES: &'static [&'static str] = &[
-        "arbitrary_ints",
-        "blaze_comptime",
-        "comptime_types",
-        "default_field_values",
-        "enum_literals",
-        "error_unions",
-        "lawful_traits",
-        "pattern_types",
-        "records",
-        "regex_match",
-        "view_types",
+        "arbitrary_ints", "blaze_comptime", "comptime_types", "default_field_values", "enum_literals", "error_unions",
+        "lawful_traits", "pattern_types", "records", "regex_match", "view_types",
     ];
 
     /// Whether this edition opts in to the safety defaults introduced in `blaze-2026.11`.
@@ -1404,11 +1393,7 @@ pub fn is_root_file_name(name: &str) -> bool {
 /// Effective default syntax extensions for a file at `path`: `.bl` files automatically enable
 /// [`Extensions::ALL_BLAZE`], while `.rs` and other files keep `base` unchanged.
 pub fn default_extensions_for_path(path: &str, base: Extensions) -> Extensions {
-    if is_bl_file(path) {
-        base.with(Extensions::ALL_BLAZE)
-    } else {
-        base
-    }
+    if is_bl_file(path) { base.with(Extensions::ALL_BLAZE) } else { base }
 }
 
 #[cfg(test)]
@@ -1681,10 +1666,8 @@ mod blaze_edition_tests {
             syntax_capabilities(Edition::Edition2021),
             syntax_capabilities(Edition::Edition2024),
         ];
-        const BLAZE: [[bool; 11]; 2] = [
-            blaze_capabilities(BlazeEdition::Blaze2026_11),
-            blaze_capabilities(BlazeEdition::Blaze2027),
-        ];
+        const BLAZE: [[bool; 11]; 2] =
+            [blaze_capabilities(BlazeEdition::Blaze2026_11), blaze_capabilities(BlazeEdition::Blaze2027)];
         const RUST_DEFAULT: [bool; 11] = package_capabilities(PackageEdition::DEFAULT);
         const BLAZE_DEFAULT: [bool; 11] = package_capabilities(PackageEdition::BLAZE_DEFAULT);
         assert_eq!(RUST, [[false; 11]; 4]);
@@ -1744,22 +1727,10 @@ mod blaze_edition_tests {
             let feats = pkg.default_lang_features();
             assert!(feats.windows(2).all(|w| w[0] < w[1]), "DEFAULT_LANG_FEATURES must be sorted and unique");
             for required in [
-                "arbitrary_ints",
-                "blaze_comptime",
-                "comptime_types",
-                "default_field_values",
-                "enum_literals",
-                "error_unions",
-                "lawful_traits",
-                "pattern_types",
-                "records",
-                "regex_match",
-                "view_types",
+                "arbitrary_ints", "blaze_comptime", "comptime_types", "default_field_values", "enum_literals",
+                "error_unions", "lawful_traits", "pattern_types", "records", "regex_match", "view_types",
             ] {
-                assert!(
-                    feats.binary_search(&required).is_ok(),
-                    "missing default Blaze feature `{required}` on {ed}"
-                );
+                assert!(feats.binary_search(&required).is_ok(), "missing default Blaze feature `{required}` on {ed}");
             }
         }
 
@@ -1855,9 +1826,8 @@ mod blaze_edition_tests {
     #[test]
     fn bl_and_rs_source_extension_helpers() {
         use super::{
-            SOURCE_EXTENSIONS, default_extensions_for_path, is_bl_file, is_blaze_source_ext,
-            is_mod_file_name, is_root_file_name, is_source_path, strip_mod_file_suffix,
-            strip_source_ext,
+            SOURCE_EXTENSIONS, default_extensions_for_path, is_bl_file, is_blaze_source_ext, is_mod_file_name,
+            is_root_file_name, is_source_path, strip_mod_file_suffix, strip_source_ext,
         };
 
         assert_eq!(SOURCE_EXTENSIONS, [".bl", ".rs"]);

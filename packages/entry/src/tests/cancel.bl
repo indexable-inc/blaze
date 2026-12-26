@@ -10,9 +10,13 @@ use std::time::Duration;
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{control_case, path, root, world, write_synced};
-use blaze_stop::Stopped;
-use blaze_runtime::{Plant, mem::TASK_FRAME, task::{TaskError, TaskWhy}};
 use blaze_clock::SleepError;
+use blaze_runtime::{
+    Plant,
+    mem::TASK_FRAME,
+    task::{TaskError, TaskWhy},
+};
+use blaze_stop::Stopped;
 
 const NAMES: [&str; 6] = ["t0", "t1", "t2", "t3", "t4", "t5"];
 
@@ -121,7 +125,9 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
             };
             if fits { Ok(()) } else { Err(Broke::Oracle(format!("task {at} failed the scope with {why:?}"))) }
         }
-        (want, got) => Err(Broke::Oracle(format!("the scope's first failure should be task {want:?}; it returned {got:?}"))),
+        (want, got) => {
+            Err(Broke::Oracle(format!("the scope's first failure should be task {want:?}; it returned {got:?}")))
+        }
     }
 }
 

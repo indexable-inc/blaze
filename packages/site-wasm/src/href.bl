@@ -5,9 +5,7 @@
 /// Accept local references and explicit web, email and phone links. Reject ambiguous
 /// whitespace, controls and backslashes before a browser can normalize them.
 pub(crate) fn safe_href(href: &str) -> &str {
-    if href.starts_with("//") || href.trim() != href
-        || href.chars().any(|ch| ch.is_control() || ch == '\\')
-    {
+    if href.starts_with("//") || href.trim() != href || href.chars().any(|ch| ch.is_control() || ch == '\\') {
         return "#";
     }
     // Only a colon before the first path, query or fragment delimiter denotes a scheme.
@@ -24,12 +22,22 @@ pub(crate) fn safe_href(href: &str) -> &str {
 #[cfg(test)]
 #[test]
 fn link_policy_preserves_local_references_and_explicit_web_links() {
-    for url in ["#chapter:2", "?q=file:", "/docs/a:b", "../é", "notes here", "HTTPS://ix.dev",
-                "mailto:team@example.org", "tel:+123"] {
+    for url in [
+        "#chapter:2",
+        "?q=file:",
+        "/docs/a:b",
+        "../é",
+        "notes here",
+        "HTTPS://ix.dev",
+        "mailto:team@example.org",
+        "tel:+123",
+    ] {
         assert_eq!(safe_href(url), url);
     }
-    for url in ["//host", "/\\host", "\\\\host", " /path", "a\0b", "JaVaScRiPt:x",
-                "java\nscript:x", "\tdata:x", "VbScript:x", "data:x", "FiLe:///a"] {
+    for url in [
+        "//host", "/\\host", "\\\\host", " /path", "a\0b", "JaVaScRiPt:x", "java\nscript:x", "\tdata:x", "VbScript:x",
+        "data:x", "FiLe:///a",
+    ] {
         assert_eq!(safe_href(url), "#");
     }
 }

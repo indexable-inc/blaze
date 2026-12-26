@@ -122,9 +122,7 @@ pub mod affine {
     const fn resize_le<const N: usize>(mut src: &[u8]) -> [u8; N] {
         let mut bytes = [0; N];
         let mut dst: &mut [u8] = &mut bytes;
-        while let (Some((byte, rest)), Some((slot, tail))) =
-            (src.split_first(), dst.split_first_mut())
-        {
+        while let (Some((byte, rest)), Some((slot, tail))) = (src.split_first(), dst.split_first_mut()) {
             *slot = *byte;
             src = rest;
             dst = tail;
@@ -132,12 +130,7 @@ pub mod affine {
         bytes
     }
 
-    pub const fn shifted<const N: usize>(
-        base: &[u8],
-        amount: &[u8],
-        room: &[u8],
-        down: bool,
-    ) -> Option<[u8; N]> {
+    pub const fn shifted<const N: usize>(base: &[u8], amount: &[u8], room: &[u8], down: bool) -> Option<[u8; N]> {
         let amount = u128::from_le_bytes(resize_le(amount));
         if amount > u128::from_le_bytes(resize_le(room)) {
             return None;

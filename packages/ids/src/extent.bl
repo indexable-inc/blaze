@@ -321,7 +321,9 @@ impl ManifestHeader {
         let (root, _) = crate::split_prefix::<32>(root).ok_or(ManifestError::Truncated)?;
         let root = *root;
         let len = usize::try_from(contract_len)?;
-        let prefix_len = count.widen_to::<usize>().checked_mul(EXTENT_ENTRY_LEN)
+        let prefix_len = count
+            .widen_to::<usize>()
+            .checked_mul(EXTENT_ENTRY_LEN)
             .and_then(|n| n.checked_add(MANIFEST_HEADER_LEN))
             .and_then(|n| n.checked_add(len))
             // A prefix must fit in a single byte slice, even on 32-bit hosts.
@@ -354,7 +356,10 @@ impl<'a> UnifiedExtentManifest<'a> {
 
     /// Write the returned header followed by the contract and canonical entry bytes.
     pub fn encode(
-        mode: ExtentManifestMode, role: ManifestRole, contract: &[u8], table: &[u8],
+        mode: ExtentManifestMode,
+        role: ManifestRole,
+        contract: &[u8],
+        table: &[u8],
     ) -> Result<[u8; MANIFEST_HEADER_LEN], ManifestError> {
         let count = u32::try_from(table.len() / EXTENT_ENTRY_LEN)?;
         let mut h = [0; MANIFEST_HEADER_LEN];
@@ -411,11 +416,10 @@ impl<'a> UnifiedExtentManifest<'a> {
     }
 
     pub fn entries(&self) -> impl ExactSizeIterator<Item = ExtentEntry> + 'a {
-        self.table.chunks_exact(EXTENT_ENTRY_LEN)
-            .map(|row| match ExtentEntry::decode(row) {
-                Ok(entry) => entry,
-                Err(error) => panic!("validated immutable extent table: {error:?}"),
-            })
+        self.table.chunks_exact(EXTENT_ENTRY_LEN).map(|row| match ExtentEntry::decode(row) {
+            Ok(entry) => entry,
+            Err(error) => panic!("validated immutable extent table: {error:?}"),
+        })
     }
 }
 
@@ -428,17 +432,14 @@ mod tests {
         // A 42-byte contract frames to one row, but 42 is an invalid startup byte.
         // 1792 (00 07 00 ... in little endian) encodes false, Metadata and the
         // low six zero bytes of a 2^48 alignment. Its framed length is 36 rows.
-        let row = ExtentEntry {
-            extent: ExtentRef::new(ExtentKind::Metadata, 1u64 << 48, b"meta"),
-            startup: false,
-        };
+        let row = ExtentEntry { extent: ExtentRef::new(ExtentKind::Metadata, 1u64 << 48, b"meta"), startup: false };
         let edge = row.encode();
         let framed = edge.repeat(36);
         let contract = &framed[8..];
         assert_eq!(&framed[..8], &contract.len().widen_to::<u64>().to_le_bytes());
-        let header = UnifiedExtentManifest::encode(
-            ExtentManifestMode::LocalStore, ManifestRole::StoreBundle, contract, &edge,
-        ).unwrap();
+        let header =
+            UnifiedExtentManifest::encode(ExtentManifestMode::LocalStore, ManifestRole::StoreBundle, contract, &edge)
+                .unwrap();
         let frame = &header[..24];
         let mut graph = ExtentGraphManifest::new(frame);
         for _ in 0..37 {
@@ -461,8 +462,11 @@ mod tests {
             let payload = &bytes[1..1 + n];
             let extent = ExtentRef::new(kind, alignment, payload);
             let mut scalar = blaze_blake3::Hasher::on(Engine::SCALAR, Mode::DeriveKey(*EXTENT.key()));
-            scalar.update(&[kind.tag()]).update(&alignment.to_le_bytes())
-                .update(&n.widen_to::<u64>().to_le_bytes()).update(payload);
+            scalar
+                .update(&[kind.tag()])
+                .update(&alignment.to_le_bytes())
+                .update(&n.widen_to::<u64>().to_le_bytes())
+                .update(payload);
             assert_eq!(extent.id.0, scalar.finalize(), "{n} bytes");
             let mut stream = ExtentId::hasher(kind, alignment, n.widen_to::<u64>());
             for part in payload.chunks(997) {
@@ -470,9 +474,9 @@ mod tests {
             }
             assert_eq!(stream.finish(), Some(extent));
             let edge = ExtentEntry { extent, startup: false }.encode();
-            let header = UnifiedExtentManifest::encode(
-                ExtentManifestMode::LocalStore, ManifestRole::BootImage, b"", &edge,
-            ).expect("valid extent manifest");
+            let header =
+                UnifiedExtentManifest::encode(ExtentManifestMode::LocalStore, ManifestRole::BootImage, b"", &edge)
+                    .expect("valid extent manifest");
             let manifest = [header.as_slice(), &edge].concat();
             let view = UnifiedExtentManifest::decode(&manifest).expect("BZEX01");
             assert_eq!(view.entry(0).expect("only entry").extent, extent);
@@ -511,9 +515,10 @@ mod tests {
         let (header, table) = bytes.split_at_mut(MANIFEST_HEADER_LEN);
         table[..EXTENT_ENTRY_LEN].copy_from_slice(&first.encode());
         table[EXTENT_ENTRY_LEN..].copy_from_slice(&last.encode());
-        header.copy_from_slice(&UnifiedExtentManifest::encode(
-            ExtentManifestMode::LocalStore, ManifestRole::StoreBundle, b"", table,
-        ).unwrap());
+        header.copy_from_slice(
+            &UnifiedExtentManifest::encode(ExtentManifestMode::LocalStore, ManifestRole::StoreBundle, b"", table)
+                .unwrap(),
+        );
         let view = UnifiedExtentManifest::decode(&bytes).unwrap();
         assert_eq!(view.entry(1), Some(last));
         assert_eq!(view.entry(0), Some(first));
@@ -561,9 +566,9 @@ mod tests {
 
     #[test]
     fn reject_noncanonical_rows_and_overflow_before_slicing() {
-        let encode = |table: &[u8]| UnifiedExtentManifest::encode(
-            ExtentManifestMode::InlineStream, ManifestRole::StoreBundle, b"", table,
-        );
+        let encode = |table: &[u8]| {
+            UnifiedExtentManifest::encode(ExtentManifestMode::InlineStream, ManifestRole::StoreBundle, b"", table)
+        };
         let mut header = encode(&[]).unwrap();
         header[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(ManifestHeader::parse(&header), Err(ManifestError::Overflow));

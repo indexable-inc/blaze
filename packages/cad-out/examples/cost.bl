@@ -63,7 +63,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for side in [256u32, 1024, 2048] {
         for noise in [false, true] {
             let px = picture(side, noise, alloc)?;
-            for (name, level) in [("store", blaze_deflate::Level::Store), ("fast", blaze_deflate::Level::Fast), ("default", blaze_deflate::Level::Default)] {
+            for (name, level) in [
+                ("store", blaze_deflate::Level::Store),
+                ("fast", blaze_deflate::Level::Fast),
+                ("default", blaze_deflate::Level::Default),
+            ] {
                 let t = Instant::now();
                 let out = png(
                     Image { width: side, height: side, kind: PngKind::Rgba8, pixels: px.as_slice() },
@@ -72,7 +76,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| format!("encode {side} px PNG at {name}: {e:?}"))?;
                 let s = t.elapsed().as_secs_f64().max(1e-9);
                 let mpx = f64::from(side) * f64::from(side) / 1e6;
-                println!("| {side} x {side} | {} | {name} | {} | {:.1} |", if noise { "noise" } else { "disc" }, out.len(), mpx / s);
+                println!(
+                    "| {side} x {side} | {} | {name} | {} | {:.1} |",
+                    if noise { "noise" } else { "disc" },
+                    out.len(),
+                    mpx / s
+                );
             }
         }
     }

@@ -21,21 +21,34 @@ use blaze_cad::prelude::{
 use blaze_cad::{Checked, ThinWall};
 
 fn report(what: &str, c: &Checked<ThinWall>, ms: f64) {
-    println!("{what}: {} ({} boxes, {} samples, {} points, {ms:.1} ms)", Shown(&c.verdict), c.boxes, c.samples, c.points);
+    println!(
+        "{what}: {} ({} boxes, {} samples, {} points, {ms:.1} ms)",
+        Shown(&c.verdict),
+        c.boxes,
+        c.samples,
+        c.points
+    );
 }
 
 fn main() -> Result<(), String> {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let dir = std::env::args_os().nth(1).map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("target/hull"));
+    let dir = std::env::args_os()
+        .nth(1)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("target/hull"));
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
 
     let mut model = Model::new(ModelOpts { alloc, .. });
     let (hull, _) = hull_model::build(&mut model, 10.0).map_err(|e| format!("build hull: {e:?}"))?;
 
     // Walls.
-    let walls: [(&str, &Part<Inside>, f64); 4] =
-        [("skin, 6 mm", &hull.skin, 6.0), ("frames, 6 mm", &hull.frames, 6.0), ("deck, 6 mm", &hull.deck, 6.0), ("skin, 14 mm", &hull.skin, 14.0)];
+    let walls: [(&str, &Part<Inside>, f64); 4] = [
+        ("skin, 6 mm", &hull.skin, 6.0),
+        ("frames, 6 mm", &hull.frames, 6.0),
+        ("deck, 6 mm", &hull.deck, 6.0),
+        ("skin, 14 mm", &hull.skin, 14.0),
+    ];
     for (name, part, wall) in walls {
         let t = Instant::now();
         let c = min_wall(model.graph_ref(), part, MinWallOpts { wall: Length::mm(wall), scratch: alloc, .. })
@@ -44,10 +57,10 @@ fn main() -> Result<(), String> {
     }
 
     // The cover against the deck, where they sit.
-    let cover = placed_tape(model.graph(), &hull.cover, Detail::Shape, alloc)
-        .map_err(|e| format!("compile cover: {e:?}"))?;
-    let deck = placed_tape(model.graph(), &hull.deck, Detail::Shape, alloc)
-        .map_err(|e| format!("compile deck: {e:?}"))?;
+    let cover =
+        placed_tape(model.graph(), &hull.cover, Detail::Shape, alloc).map_err(|e| format!("compile cover: {e:?}"))?;
+    let deck =
+        placed_tape(model.graph(), &hull.deck, Detail::Shape, alloc).map_err(|e| format!("compile deck: {e:?}"))?;
     let clear = no_interference(&cover, &deck, InterferenceOpts { clearance: Length::mm(5.0), scratch: alloc, .. })
         .map_err(|e| format!("check cover clearance: {e:?}"))?;
     println!("hatch cover 5 mm clear of the deck: {}", Shown(&clear.verdict));
@@ -55,8 +68,13 @@ fn main() -> Result<(), String> {
     // The whole section in the transport envelope.
     let whole = model.assembly().map_err(|e| format!("assemble hull: {e:?}"))?;
     let envelope = hull_model::envelope(&mut model).map_err(|e| format!("build envelope: {e:?}"))?;
-    let fit = fits_within(model.graph(), whole, envelope.weaken(), FitOpts { scratch: alloc, tolerance: Length::mm(1.0), .. })
-        .map_err(|e| format!("check envelope: {e:?}"))?;
+    let fit = fits_within(
+        model.graph(),
+        whole,
+        envelope.weaken(),
+        FitOpts { scratch: alloc, tolerance: Length::mm(1.0), .. },
+    )
+    .map_err(|e| format!("check envelope: {e:?}"))?;
     println!("fits the 800 x 800 x 500 mm envelope: {} ({} boxes)", Shown(&fit.verdict), fit.boxes);
 
     // Mass, part by part, in steel, and each stage timed: the solid compiled to a tape, meshed,
@@ -85,7 +103,8 @@ fn main() -> Result<(), String> {
                 scratch: alloc,
                 ..
             },
-        ).map_err(|e| format!("simplify {}: {e:?}", part.name.as_str()))?;
+        )
+        .map_err(|e| format!("simplify {}: {e:?}", part.name.as_str()))?;
         let t3 = Instant::now();
         let mp = mass_properties(&m.verified(), steel);
         let [x, y, z] = mp.centre;
@@ -126,7 +145,13 @@ fn main() -> Result<(), String> {
     // A picture of it.
     let pic = picture(model.graph_ref(), whole, hull_model::view(960, 640), PictureOpts { alloc, scratch: alloc, .. })
         .map_err(|e| format!("render hull: {e:?}"))?;
-    let png = pic.png(blaze_cad_out::PngOpts { level: blaze_deflate::Level::Default, limits: blaze_cad_out::Limits::SHIPPED, alloc, scratch: alloc })
+    let png = pic
+        .png(blaze_cad_out::PngOpts {
+            level: blaze_deflate::Level::Default,
+            limits: blaze_cad_out::Limits::SHIPPED,
+            alloc,
+            scratch: alloc,
+        })
         .map_err(|e| format!("encode hull PNG: {e:?}"))?;
     let path = dir.join("hull.png");
     std::fs::write(&path, png.as_slice()).map_err(|e| format!("write {}: {e}", path.display()))?;
@@ -134,8 +159,13 @@ fn main() -> Result<(), String> {
     // And the file a viewer or a game engine reads (it meshes and simplifies every part again, as
     // above, then writes the glTF).
     let t_write = Instant::now();
-    let out = export_glb(model.graph_ref(), model.parts(), ExportOpts { alloc, scratch: alloc, tolerance, density: Some(steel), .. }, None)
-        .map_err(|e| format!("export hull: {e:?}"))?;
+    let out = export_glb(
+        model.graph_ref(),
+        model.parts(),
+        ExportOpts { alloc, scratch: alloc, tolerance, density: Some(steel), .. },
+        None,
+    )
+    .map_err(|e| format!("export hull: {e:?}"))?;
     println!("export: {:.1} ms", t_write.elapsed().as_secs_f64() * 1e3);
     let out = out.get();
     for (part, c) in model.parts().iter().zip(out.counts.iter()) {

@@ -1,36 +1,33 @@
 //! A circuit denotes (old input, change) -> change. Running starts at zero.
 //! All operators preserve zero. Functions supplied by the caller must be pure.
-use core::alloc::Allocator;
 use crate::{Bag, Change, Error, Reach, Shape, Stats};
+use core::alloc::Allocator;
 
-sealed type Plan<I, T, A: Allocator, F>(
-    step: F,
-    shape: Shape,
-    types: core::marker::PhantomData<(I, T, A)>,
-)
+sealed type Plan<I, T, A: Allocator, F>(step: F, shape: Shape, types: core::marker::PhantomData<(I, T, A)>)
 
 fn plan<I, T, A: Allocator, F>(move shape: Shape, move step: F) -> Plan<I, T, A, F> {
     Plan { step, shape, types: core::marker::PhantomData }
 }
 
 pub fn input<I: Eq + Clone, A: Allocator + Copy>()
-    -> Plan<I, I, A, impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<I, A>>) -> Result<Bag<I, A>, Error>>
-{
+-> Plan<I, I, A, impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<I, A>>) -> Result<Bag<I, A>, Error>> {
     plan(Shape::default(), |_: &Bag<I, A>, d: &Bag<I, A>, _: Option<&Bag<I, A>>| d.filter(|_| true))
 }
 
-sealed type Kept<I, T, A: Allocator, F>(
-    query: Plan<I, T, A, F>,
-    old: Bag<I, A>,
-    result: Bag<T, A>,
-)
+sealed type Kept<I, T, A: Allocator, F>(query: Plan<I, T, A, F>, old: Bag<I, A>, result: Bag<T, A>)
 
-impl<I: Eq + Clone, T: Eq + Clone, A: Allocator + Copy,
-    F: Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>> Kept<I, T, A, F>
+impl<
+    I: Eq + Clone,
+    T: Eq + Clone,
+    A: Allocator + Copy,
+    F: Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>,
+> Kept<I, T, A, F>
 {
     pub fn apply(mut self, changes: &[Change<I>]) -> Result<Bag<T, A>, Error> {
         let d = Bag::from_changes(self.old.allocator(), changes)?;
-        if self.query.shape.linear() { return (self.query.step)(&self.old, &d, None); }
+        if self.query.shape.linear() {
+            return (self.query.step)(&self.old, &d, None);
+        }
         let next = self.old.union(&d)?;
         let out = (self.query.step)(&self.old, &d, Some(&self.result))?;
         self.result = self.result.union(&out)?;
@@ -39,10 +36,16 @@ impl<I: Eq + Clone, T: Eq + Clone, A: Allocator + Copy,
     }
 }
 
-impl<I: Eq + Clone, T: Eq + Clone, A: Allocator + Copy,
-    F: Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>> Plan<I, T, A, F>
+impl<
+    I: Eq + Clone,
+    T: Eq + Clone,
+    A: Allocator + Copy,
+    F: Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>,
+> Plan<I, T, A, F>
 {
-    pub fn explain(self) -> Shape { self.shape }
+    pub fn explain(self) -> Shape {
+        self.shape
+    }
 
     pub fn run(self, rows: &Bag<I, A>) -> Result<Bag<T, A>, Error> {
         (self.step)(&Bag::new(rows.allocator()), rows, None)
@@ -56,62 +59,105 @@ impl<I: Eq + Clone, T: Eq + Clone, A: Allocator + Copy,
         Kept { query: self, old: Bag::new(alloc), result: Bag::new(alloc) }
     }
 
-    pub fn filter(move self, move test: impl Fn(&T) -> bool)
-        -> Plan<I, T, A, impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>>
+    pub fn filter(
+        move self,
+        move test: impl Fn(&T) -> bool,
+    ) -> Plan<I, T, A, impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>> {
+        plan(
+            self.shape.merge(Shape { filters: 1, ..Shape::default() }),
+            move |old: &Bag<I, A>, d: &Bag<I, A>, _: Option<&Bag<T, A>>| (self.step)(old, d, None)?.filter(&test),
+        )
+    }
+
+    pub fn map<U: Eq + Clone>(
+        move self,
+        move f: impl Fn(&T) -> U,
+    ) -> Plan<I, U, A, impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<U, A>>) -> Result<Bag<U, A>, Error>> {
+        plan(
+            self.shape.merge(Shape { projections: 1, ..Shape::default() }),
+            move |old: &Bag<I, A>, d: &Bag<I, A>, _: Option<&Bag<U, A>>| (self.step)(old, d, None)?.map(&f),
+        )
+    }
+
+    pub fn union<G>(
+        move self,
+        move right: Plan<I, T, A, G>,
+    ) -> Plan<I, T, A, impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>>
+    where
+        G: Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>,
     {
-        plan(self.shape.merge(Shape { filters: 1, ..Shape::default() }), move |old: &Bag<I, A>, d: &Bag<I, A>, _: Option<&Bag<T, A>>| (self.step)(old, d, None)?.filter(&test))
+        plan(
+            self.shape.merge(right.shape).merge(Shape { unions: 1, ..Shape::default() }),
+            move |old: &Bag<I, A>, d: &Bag<I, A>, _: Option<&Bag<T, A>>| {
+                (self.step)(old, d, None)?.union(&(right.step)(old, d, None)?)
+            },
+        )
     }
 
-    pub fn map<U: Eq + Clone>(move self, move f: impl Fn(&T) -> U)
-        -> Plan<I, U, A, impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<U, A>>) -> Result<Bag<U, A>, Error>>
+    pub fn minus<G>(
+        move self,
+        move right: Plan<I, T, A, G>,
+    ) -> Plan<I, T, A, impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>>
+    where
+        G: Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>,
     {
-        plan(self.shape.merge(Shape { projections: 1, ..Shape::default() }), move |old: &Bag<I, A>, d: &Bag<I, A>, _: Option<&Bag<U, A>>| (self.step)(old, d, None)?.map(&f))
-    }
-
-    pub fn union<G>(move self, move right: Plan<I, T, A, G>)
-        -> Plan<I, T, A, impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>>
-    where G: Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error> {
-        plan(self.shape.merge(right.shape).merge(Shape { unions: 1, ..Shape::default() }), move |old: &Bag<I, A>, d: &Bag<I, A>, _: Option<&Bag<T, A>>| (self.step)(old, d, None)?.union(&(right.step)(old, d, None)?))
-    }
-
-    pub fn minus<G>(move self, move right: Plan<I, T, A, G>)
-        -> Plan<I, T, A, impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>>
-    where G: Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error> {
-        plan(self.shape.merge(right.shape).merge(Shape { subtractions: 1, ..Shape::default() }), move |old: &Bag<I, A>, d: &Bag<I, A>, _: Option<&Bag<T, A>>| (self.step)(old, d, None)?.minus(&(right.step)(old, d, None)?))
+        plan(
+            self.shape.merge(right.shape).merge(Shape { subtractions: 1, ..Shape::default() }),
+            move |old: &Bag<I, A>, d: &Bag<I, A>, _: Option<&Bag<T, A>>| {
+                (self.step)(old, d, None)?.minus(&(right.step)(old, d, None)?)
+            },
+        )
     }
 
     pub fn join<U: Eq + Clone, V: Eq + Clone, G>(
-        move self, move right: Plan<I, U, A, G>, move on: impl Fn(&T, &U) -> Option<V>,
+        move self,
+        move right: Plan<I, U, A, G>,
+        move on: impl Fn(&T, &U) -> Option<V>,
     ) -> Plan<I, V, A, impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<V, A>>) -> Result<Bag<V, A>, Error>>
-    where G: Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<U, A>>) -> Result<Bag<U, A>, Error> {
-        plan(self.shape.merge(right.shape).merge(Shape { joins: 1, ..Shape::default() }), move |old: &Bag<I, A>, d: &Bag<I, A>, _: Option<&Bag<V, A>>| {
-            let dl = (self.step)(old, d, None)?;
-            let dr = (right.step)(old, d, None)?;
-            let new_right = right.run(old)?.union(&dr)?;
-            self.run(old)?.join_changes(&dl, &new_right, &dr, &on)
-        })
+    where
+        G: Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<U, A>>) -> Result<Bag<U, A>, Error>,
+    {
+        plan(
+            self.shape.merge(right.shape).merge(Shape { joins: 1, ..Shape::default() }),
+            move |old: &Bag<I, A>, d: &Bag<I, A>, _: Option<&Bag<V, A>>| {
+                let dl = (self.step)(old, d, None)?;
+                let dr = (right.step)(old, d, None)?;
+                let new_right = right.run(old)?.union(&dr)?;
+                self.run(old)?.join_changes(&dl, &new_right, &dr, &on)
+            },
+        )
     }
 
-
-    pub fn distinct(move self)
-        -> Plan<I, T, A, impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>>
-    {
+    pub fn distinct(
+        move self,
+    ) -> Plan<I, T, A, impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>> {
         let shape = self.shape.merge(Shape { thresholds: 1, ..Shape::default() });
         plan(shape, move |old: &Bag<I, A>, d: &Bag<I, A>, _: Option<&Bag<T, A>>| {
             let changes = (self.step)(old, d, None)?;
-            if old.rows().is_empty() { return changes.distinct(); }
+            if old.rows().is_empty() {
+                return changes.distinct();
+            }
             let before = self.run(old)?.filter(|row| changes.rows().iter().any(|c| &c.row == row))?;
             before.union(&changes)?.distinct()?.minus(&before.distinct()?)
         })
     }
 
-    pub fn group<K: Eq + Clone>(move self, move key: impl Fn(&T) -> K, move value: impl Fn(&T) -> i64)
-        -> Plan<I, (K, Stats), A, impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<(K, Stats), A>>) -> Result<Bag<(K, Stats), A>, Error>>
-    {
+    pub fn group<K: Eq + Clone>(
+        move self,
+        move key: impl Fn(&T) -> K,
+        move value: impl Fn(&T) -> i64,
+    ) -> Plan<
+        I,
+        (K, Stats),
+        A,
+        impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<(K, Stats), A>>) -> Result<Bag<(K, Stats), A>, Error>,
+    > {
         let shape = self.shape.merge(Shape { groups: 1, ..Shape::default() });
         plan(shape, move |old: &Bag<I, A>, d: &Bag<I, A>, previous: Option<&Bag<(K, Stats), A>>| {
             let changes = (self.step)(old, d, None)?;
-            if old.rows().is_empty() { return changes.group(&key, &value); }
+            if old.rows().is_empty() {
+                return changes.group(&key, &value);
+            }
             let touched = |k: &K| changes.rows().iter().any(|c| key(&c.row) == *k);
             let before = self.run(old)?.filter(|row| touched(&key(row)))?;
             let prior = match previous {
@@ -123,14 +169,16 @@ impl<I: Eq + Clone, T: Eq + Clone, A: Allocator + Copy,
     }
 
     pub fn fix<U: Eq + Clone>(
-        move self, limit: usize,
+        move self,
+        limit: usize,
         move body: impl Fn(&Reach<T, A>, &Reach<U, A>) -> Result<Reach<U, A>, Error>,
-    ) -> Plan<I, U, A, impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<U, A>>) -> Result<Bag<U, A>, Error>>
-    {
+    ) -> Plan<I, U, A, impl Fn(&Bag<I, A>, &Bag<I, A>, Option<&Bag<U, A>>) -> Result<Bag<U, A>, Error>> {
         let shape = self.shape.merge(Shape { loops: 1, ..Shape::default() });
         plan(shape, move |old: &Bag<I, A>, d: &Bag<I, A>, previous: Option<&Bag<U, A>>| {
             let changes = (self.step)(old, d, None)?;
-            if old.rows().is_empty() { return changes.fix(limit, &body); }
+            if old.rows().is_empty() {
+                return changes.fix(limit, &body);
+            }
             let before = self.run(old)?;
             let after = before.union(&changes)?;
             // A lost fact can invalidate an entire strongly connected component.

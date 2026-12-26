@@ -21,11 +21,26 @@ pub fn henyey_greenstein(cosine: f32, asymmetry: f32) -> f32 {
     return gap * (1.0 + a) / (d * gpu::math::sqrt(d));
 }
 
-/// Append both functions without introducing resource bindings.
+/// Compress a signed distance while preserving scale at the origin.
+/// For positive strength the result lies inside ±1/strength. Negate the
+/// strength on that interval to recover the uncompressed distance.
+#[gpu::helper]
+pub fn compress_distance(x: f32, strength: f32) -> f32 {
+    return x / (1.0 + strength * x.abs());
+}
+
+/// Widen a density transition as the sample footprint grows. Each
+/// doubling of the footprint adds one mip level and one increment.
+#[gpu::helper]
+pub fn filter_width(lod: f32, base: f32, increment: f32) -> f32 {
+    return base + increment * lod.max(0.0);
+}
+
+/// Append the volume functions without introducing resource bindings.
 pub fn emit_wgsl(out: &mut dyn core::fmt::Write) -> core::fmt::Result {
     let module = gpu::emit::ShaderModule {
         structs: &[],
-        helpers: &[transmittance::IR, henyey_greenstein::IR],
+        helpers: &[transmittance::IR, henyey_greenstein::IR, compress_distance::IR, filter_width::IR],
         entries: &[],
     };
     gpu::emit::emit_wgsl_pipeline(&module, out)
@@ -33,6 +48,27 @@ pub fn emit_wgsl(out: &mut dyn core::fmt::Write) -> core::fmt::Result {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compression_is_odd_ordered_and_invertible() {
+        for strength in [0.0, 0.25, 1.0, 4.0] {
+            let mut previous = -1.0;
+            for x in [0.0, 0.1, 1.0, 8.0, 24.0] {
+                let y = super::compress_distance(x, strength);
+                assert!(previous < y && y <= x && strength * y < 1.0);
+                assert_eq!(super::compress_distance(-x, strength), -y);
+                assert!((super::compress_distance(y, -strength) - x).abs() < 0.0002);
+                previous = y;
+            }
+        }
+    }
+
+    #[test]
+    fn filtering_respects_the_finest_level_and_fractional_footprints() {
+        assert_eq!(super::filter_width(-2.0, 0.5, 0.25), 0.5);
+        assert_eq!(super::filter_width(0.0, 0.5, 0.25), 0.5);
+        assert_eq!(super::filter_width(1.5, 0.5, 0.25), 0.875);
+    }
+
     #[test]
     fn segments_attenuate_independently() {
         assert_eq!(super::transmittance(-1.0), 1.0);
@@ -47,8 +83,7 @@ mod tests {
     fn phase_peaks_in_the_scattering_direction_and_stays_finite() {
         for cosine in [-1.0, -0.1, 0.0, 0.25, 1.0] {
             assert_eq!(super::henyey_greenstein(cosine, 0.0), 1.0);
-            assert_eq!(super::henyey_greenstein(cosine, -0.6),
-                       super::henyey_greenstein(-cosine, 0.6));
+            assert_eq!(super::henyey_greenstein(cosine, -0.6), super::henyey_greenstein(-cosine, 0.6));
         }
         assert_eq!(super::henyey_greenstein(1.0, 0.5), 6.0);
         let peak = super::henyey_greenstein(1.0, 0.99);
@@ -77,6 +112,8 @@ mod tests {
         let code = out.as_str();
         assert!(code.contains("fn transmittance("));
         assert!(code.contains("fn henyey_greenstein("));
+        assert!(code.contains("fn compress_distance("));
+        assert!(code.contains("fn filter_width("));
         assert!(code.contains("exp("));
         assert!(code.contains("sqrt("));
         assert!(!code.contains("@binding"));

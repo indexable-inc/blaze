@@ -44,8 +44,8 @@ use blaze_core::wait::Deadline;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_roots::Seen;
 use blaze_sandbox_plan::{
-    Effect, Event, Fault, HermeticError, HermeticMachine, HermeticPlant, HermeticRun, HermeticSpec, Level,
-    MachineOpts, Plan, PlanOpts, Program, RootFiles, State, report,
+    Effect, Event, Fault, HermeticError, HermeticMachine, HermeticPlant, HermeticRun, HermeticSpec, Level, MachineOpts,
+    Plan, PlanOpts, Program, RootFiles, State, report,
 };
 
 use blaze_process::Spawner;
@@ -187,16 +187,10 @@ impl RootReader {
         match blaze_runtime::rt::try_reserve_reaper_slot() {
             Ok(()) => {}
             Err(blaze_runtime::rt::ReaperReserveError::BacklogFull) => {
-                return Err(Fault::Host {
-                    call: "blaze_file_system root io (stalled-reader backlog full)",
-                    code: 11,
-                });
+                return Err(Fault::Host { call: "blaze_file_system root io (stalled-reader backlog full)", code: 11 });
             }
             Err(blaze_runtime::rt::ReaperReserveError::SpawnFailed) => {
-                return Err(Fault::Host {
-                    call: "blaze_file_system root io (reaper worker spawn failed)",
-                    code: 11,
-                });
+                return Err(Fault::Host { call: "blaze_file_system root io (reaper worker spawn failed)", code: 11 });
             }
         }
         let mut slot_guard = ReaperSlotGuard(true);
@@ -262,8 +256,7 @@ impl RootReader {
 
     fn sub_cx(&self, cx: &Cx) -> Result<(Cx, Deadline), Fault> {
         let io = self.io_ref()?;
-        let left = remaining_for_cx(cx)
-            .map_err(|why| Fault::HostStopped { call: "nix runtime closure", why })?;
+        let left = remaining_for_cx(cx).map_err(|why| Fault::HostStopped { call: "nix runtime closure", why })?;
         let deadline = Deadline::after(io.now(), left);
         Ok((cx.on_beside(blaze_own::Share::share(io), deadline), deadline))
     }
@@ -306,10 +299,7 @@ impl RootReader {
                 ) {
                     self.inner.stalled.store(true, core::sync::atomic::Ordering::Release);
                 }
-                return Err(Fault::HostStopped {
-                    call,
-                    why: blaze_stop::Stopped::Cancelled { span: cx.name() },
-                });
+                return Err(Fault::HostStopped { call, why: blaze_stop::Stopped::Cancelled { span: cx.name() } });
             }
             let now = io.now();
             if deadline.passed(now) {
@@ -348,10 +338,8 @@ impl RootReader {
         let file = self.root_ref()?.open_read(&open_cx, &rel).map_err(|e| fs_err_to_fault(call, e))?;
         let mut filled = 0usize;
         while filled < out.len() {
-            let step_off = u64::try_from(filled)
-                .ok()
-                .and_then(|d| offset.checked_add(d))
-                .ok_or(Fault::Host { call, code: 75 })?;
+            let step_off =
+                u64::try_from(filled).ok().and_then(|d| offset.checked_add(d)).ok_or(Fault::Host { call, code: 75 })?;
             let (read_cx, deadline) = self.sub_cx(cx)?;
             let Some(dst) = out.get_mut(filled..) else {
                 break;
@@ -436,15 +424,14 @@ impl VerifiedExec {
             blaze_sys::posix::io::MemfdExec::Supported => blaze_sys::posix::io::MemfdFlags::CLOSE_ON_EXEC
                 .with(blaze_sys::posix::io::MemfdFlags::ALLOW_SEALING)
                 .with(blaze_sys::posix::io::MemfdFlags::EXEC),
-            blaze_sys::posix::io::MemfdExec::LegacyKernel => blaze_sys::posix::io::MemfdFlags::CLOSE_ON_EXEC
-                .with(blaze_sys::posix::io::MemfdFlags::ALLOW_SEALING),
+            blaze_sys::posix::io::MemfdExec::LegacyKernel => {
+                blaze_sys::posix::io::MemfdFlags::CLOSE_ON_EXEC.with(blaze_sys::posix::io::MemfdFlags::ALLOW_SEALING)
+            }
             blaze_sys::posix::io::MemfdExec::Denied(errno) => return Err(VerifiedExecError::ExecMemfdDenied(errno)),
         };
         let file = dir.open_read(cx, rel).map_err(VerifiedExecError::from_fs)?;
-        let memfd = match blaze_sys::posix::io::memfd_create(
-            blaze_sys::Path::new(c"blaze-verified-exec"),
-            memfd_flags,
-        ) {
+        let memfd = match blaze_sys::posix::io::memfd_create(blaze_sys::Path::new(c"blaze-verified-exec"), memfd_flags)
+        {
             Ok(fd) => fd,
             Err(errno @ (blaze_sys::Errno::Perm | blaze_sys::Errno::Acces)) => {
                 return Err(VerifiedExecError::ExecMemfdDenied(errno));
@@ -455,10 +442,7 @@ impl VerifiedExec {
         let mut offset = 0u64;
         loop {
             let _ = remaining_for_cx(cx).map_err(VerifiedExecError::Stopped)?;
-            let n = file
-                .read_into(&mut chunk_buf, offset)
-                .wait(cx)
-                .map_err(VerifiedExecError::from_fs)?;
+            let n = file.read_into(&mut chunk_buf, offset).wait(cx).map_err(VerifiedExecError::from_fs)?;
             if n == 0 {
                 break;
             }
@@ -493,7 +477,12 @@ impl VerifiedExec {
 
     /// Streams the sealed snapshot in bounded 64 KiB chunks through `blaze_file_system` into `on_chunk`
     /// (used by tests to verify immutability of the sealed `memfd`).
-    pub fn stream_chunks(&self, reader: &RootReader, cx: &Cx, mut on_chunk: impl FnMut(&[u8])) -> Result<(), VerifiedExecError> {
+    pub fn stream_chunks(
+        &self,
+        reader: &RootReader,
+        cx: &Cx,
+        mut on_chunk: impl FnMut(&[u8]),
+    ) -> Result<(), VerifiedExecError> {
         let _ = reader
             .stream_fd(cx, self.fd.fd(), "read (sealed memfd)", |chunk| on_chunk(chunk))
             .map_err(|_| VerifiedExecError::Os { call: "read (sealed memfd)", errno: blaze_sys::Errno::Io })?;
@@ -543,7 +532,9 @@ impl VerifiedExecError {
             | blaze_file_system::FsKind::TooLong { .. }
             | blaze_file_system::FsKind::Confined(_)
             | blaze_file_system::FsKind::NoRootDescriptor
-            | blaze_file_system::FsKind::TwoContents { .. } => VerifiedExecError::Os { call: "blaze_file_system read", errno: blaze_sys::Errno::Io },
+            | blaze_file_system::FsKind::TwoContents { .. } => {
+                VerifiedExecError::Os { call: "blaze_file_system read", errno: blaze_sys::Errno::Io }
+            }
         }
     }
 }
@@ -566,10 +557,10 @@ impl core::fmt::Display for VerifiedExecError {
     }
 }
 
-#[cfg(test)]
-mod tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod process_tests;
+#[cfg(test)]
+mod tests;
 
 /// Sans-IO coordinator for bounded independent reaper workers (`rt::retire_stalled_io` and
 /// `rt::retire_lock_fd`): guarantees that retiring an abandoned driver or file lock NEVER drops
@@ -609,7 +600,12 @@ pub struct ReaperCore<T> {
 impl<T> ReaperCore<T> {
     /// `alloc` holds the pending queue (it may be handed between threads with the core): the
     /// maker's heap, or a test's root.
-    pub fn new(max_workers: usize, max_pending: usize, plant: ReaperPlant, alloc: blaze_own::SharedAlloc<'static>) -> Self {
+    pub fn new(
+        max_workers: usize,
+        max_pending: usize,
+        plant: ReaperPlant,
+        alloc: blaze_own::SharedAlloc<'static>,
+    ) -> Self {
         Self {
             max_workers: max_workers.max(1),
             max_pending: max_pending.max(1),
@@ -759,7 +755,12 @@ pub struct StandbyReaperCore<T> {
 impl<T> StandbyReaperCore<T> {
     /// `alloc` holds the pending queue (shared by the pool's threads): the maker's heap, or a
     /// test's root.
-    pub fn new(max_workers: usize, max_pending: usize, plant: StandbyReaperPlant, alloc: blaze_own::SharedAlloc<'static>) -> Self {
+    pub fn new(
+        max_workers: usize,
+        max_pending: usize,
+        plant: StandbyReaperPlant,
+        alloc: blaze_own::SharedAlloc<'static>,
+    ) -> Self {
         Self {
             max_workers: max_workers.max(1),
             max_pending: max_pending.max(1),
@@ -872,25 +873,24 @@ impl<T> StandbyReaperCore<T> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use blaze_runtime::rt::{
+    AttemptSignal, LockBackend, LockFault, LockIoError, LockPlant, LockRuntime, LockRuntimeOpts, LockStep,
+    LockedIoHandshake, LockedIoPlant, LockedOp, NativeLockErr,
+};
+pub use execution::{BlazeLauncher, EXECUTION_BACKENDS, ExecutionBackend, HypervisorSandbox};
 pub use inode_record::{
-    DirInodeRecordIo, ELF_INODE_RECORD_SUBDIR, InodeRecord, InodeRecordIo, InodeRecordPlant,
-    InodeStamp, MAX_INODE_RECORD_BYTES, MAX_INODE_RECORD_ENTRIES, RecordCorrupt, RecordRead,
-    decode_record, decode_record_with_parser, encode_record, encode_record_with_parser,
-    lookup_inode_record, parser_identity, publish_inode_record, publish_inode_record_capped,
+    DirInodeRecordIo, ELF_INODE_RECORD_SUBDIR, InodeRecord, InodeRecordIo, InodeRecordPlant, InodeStamp,
+    MAX_INODE_RECORD_BYTES, MAX_INODE_RECORD_ENTRIES, RecordCorrupt, RecordRead, decode_record,
+    decode_record_with_parser, encode_record, encode_record_with_parser, lookup_inode_record, parser_identity,
+    publish_inode_record, publish_inode_record_capped,
 };
 #[cfg(target_os = "linux")]
 pub use landlock::{
-    ElfClosureTarget, HostLdCaps, PreloadScanner,
-    dl_dst_lib_token, dl_dst_platform_token, expand_rpath_tokens,
-    feed_nix_runtime_closure, feed_nix_runtime_closure_with, grant_elf_closure_rules,
-    parse_ld_so_cache_match, validate_rpath_entry, x86_64_fhs_hwcap_subdirs,
+    ElfClosureTarget, HostLdCaps, PreloadScanner, dl_dst_lib_token, dl_dst_platform_token, expand_rpath_tokens,
+    feed_nix_runtime_closure, feed_nix_runtime_closure_with, grant_elf_closure_rules, parse_ld_so_cache_match,
+    validate_rpath_entry, x86_64_fhs_hwcap_subdirs,
 };
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use blaze_runtime::rt::{
-    AttemptSignal, LockBackend, LockFault, LockIoError, LockPlant, LockRuntime, LockRuntimeOpts, LockStep, LockedIoHandshake,
-    LockedIoPlant, LockedOp, NativeLockErr,
-};
-pub use execution::{BlazeLauncher, EXECUTION_BACKENDS, ExecutionBackend, HypervisorSandbox};
 pub use sim::{Act, LinesReport, STEP, SimFiles, SimOs, SimPort, Source};
 
 /// What a backend starts: the spec, the plan the child is confined by and the child's
@@ -981,7 +981,9 @@ pub fn drive<'a, Pt: Port, P: blaze_own::planted::Planted<HermeticPlant>>(
                 machine.step(now, Event::Discarded)?;
             }
             None => {
-                let until = machine.next_deadline().ok_or(Fault::Machine { state: machine.state(), event: "no effect and no deadline" })?;
+                let until = machine
+                    .next_deadline()
+                    .ok_or(Fault::Machine { state: machine.state(), event: "no effect and no deadline" })?;
                 port.wait(until)?;
                 machine.step(port.now(), Event::Tick)?;
             }
@@ -1019,13 +1021,22 @@ impl Hermetic {
 
     /// `spec` run at its level, with `files` its roots' owner, everything that comes back in
     /// `alloc`. [`Level::Execution`] is refused today, naming the absent backends.
-    pub fn run<'a>(&self, cx: &Cx, spec: &'a HermeticSpec<'a, VerifiedExec>, files: &dyn RootFiles, alloc: Alloc<'a>) -> Result<HermeticRun<'a>, HermeticError<'a>> {
+    pub fn run<'a>(
+        &self,
+        cx: &Cx,
+        spec: &'a HermeticSpec<'a, VerifiedExec>,
+        files: &dyn RootFiles,
+        alloc: Alloc<'a>,
+    ) -> Result<HermeticRun<'a>, HermeticError<'a>> {
         let name = spec.program().name();
         match spec.level() {
             Level::Execution => {
                 for backend in EXECUTION_BACKENDS {
                     if let Some(why) = backend.absent() {
-                        return Err(HermeticError::new(name, Fault::LevelUnavailable { level: Level::Execution, backend: backend.name(), why }));
+                        return Err(HermeticError::new(
+                            name,
+                            Fault::LevelUnavailable { level: Level::Execution, backend: backend.name(), why },
+                        ));
                     }
                 }
                 Err(HermeticError::new(name, Fault::NoBackend { os: "any" }))
@@ -1040,17 +1051,35 @@ impl Hermetic {
     }
 
     #[cfg(target_os = "macos")]
-    fn run_inputs<'a>(&self, cx: &Cx, spec: &'a HermeticSpec<'a, VerifiedExec>, files: &dyn RootFiles, alloc: Alloc<'a>) -> Result<HermeticRun<'a>, HermeticError<'a>> {
+    fn run_inputs<'a>(
+        &self,
+        cx: &Cx,
+        spec: &'a HermeticSpec<'a, VerifiedExec>,
+        files: &dyn RootFiles,
+        alloc: Alloc<'a>,
+    ) -> Result<HermeticRun<'a>, HermeticError<'a>> {
         seatbelt::run(&self.spawner, &self.clock, cx, spec, files, alloc)
     }
 
     #[cfg(target_os = "linux")]
-    fn run_inputs<'a>(&self, cx: &Cx, spec: &'a HermeticSpec<'a, VerifiedExec>, files: &dyn RootFiles, alloc: Alloc<'a>) -> Result<HermeticRun<'a>, HermeticError<'a>> {
+    fn run_inputs<'a>(
+        &self,
+        cx: &Cx,
+        spec: &'a HermeticSpec<'a, VerifiedExec>,
+        files: &dyn RootFiles,
+        alloc: Alloc<'a>,
+    ) -> Result<HermeticRun<'a>, HermeticError<'a>> {
         landlock::run(&self.spawner, &self.clock, cx, spec, files, alloc)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn run_inputs<'a>(&self, _cx: &Cx, spec: &'a HermeticSpec<'a, VerifiedExec>, _files: &dyn RootFiles, _alloc: Alloc<'a>) -> Result<HermeticRun<'a>, HermeticError<'a>> {
+    fn run_inputs<'a>(
+        &self,
+        _cx: &Cx,
+        spec: &'a HermeticSpec<'a, VerifiedExec>,
+        _files: &dyn RootFiles,
+        _alloc: Alloc<'a>,
+    ) -> Result<HermeticRun<'a>, HermeticError<'a>> {
         Err(HermeticError::new(spec.program().name(), Fault::NoBackend { os: "neither Linux nor macOS" }))
     }
 }
@@ -1066,7 +1095,8 @@ pub fn run_through<'a, Pt: Port, P: blaze_own::planted::Planted<HermeticPlant>>(
     plant: P,
 ) -> Result<HermeticRun<'a>, HermeticError<'a>> {
     let name = spec.program().name();
-    let plan = Plan::new(PlanOpts { spec, system, files, alloc }, plant).map_err(|fault| HermeticError::new(name, fault))?;
+    let plan =
+        Plan::new(PlanOpts { spec, system, files, alloc }, plant).map_err(|fault| HermeticError::new(name, fault))?;
     let plan = LinearGuard::new(plan, move |p| p.drop_with(alloc));
     let mut machine = HermeticMachine::new(MachineOpts { spec, alloc, plant });
     let driven = drive(&mut machine, port, &plan, files, alloc);

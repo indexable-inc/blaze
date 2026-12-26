@@ -118,12 +118,7 @@ impl Corpus {
         sources.dedup_by(|(a, _), (b, _)| a == b);
 
         let mut parser = tree_sitter::Parser::new();
-        let mut budget = ParseBudget {
-            bytes: 64 << 20,
-            nodes: 4_000_000,
-            lines: 8_000_000,
-            callbacks: 1_000_000,
-        };
+        let mut budget = ParseBudget { bytes: 64 << 20, nodes: 4_000_000, lines: 8_000_000, callbacks: 1_000_000 };
         let files = sources
             .into_iter()
             .map(|(path, lang)| load_file(&mut parser, path, lang, &mut budget))
@@ -141,9 +136,7 @@ impl Corpus {
     /// An invalid reference has an empty kind and no parent.
     #[must_use]
     pub fn node_info(&self, node: NodeRef) -> &NodeInfo {
-        static INVALID: NodeInfo = NodeInfo {
-            kind: "", start: 0, end: 0, parent: None, named: false,
-        };
+        static INVALID: NodeInfo = NodeInfo { kind: "", start: 0, end: 0, parent: None, named: false };
         self.lookup(node).map_or(&INVALID, |(_, info, _)| info)
     }
 
@@ -177,11 +170,7 @@ impl Corpus {
     }
 }
 
-fn collect_dir(
-    path: &Path,
-    sources: &mut Vec<(PathBuf, Lang)>,
-    budget: &mut crate::walk::Budget,
-) -> Result<(), Error> {
+fn collect_dir(path: &Path, sources: &mut Vec<(PathBuf, Lang)>, budget: &mut crate::walk::Budget) -> Result<(), Error> {
     let mut files = Vec::new_in(Global);
     crate::walk::files(path, &mut files, budget)?;
     for file in files {
@@ -240,16 +229,14 @@ fn load_file(
         return Err(SourceError::ParseFile { path }.into());
     };
     let count = tree.root_node().descendant_count();
-    budget.nodes = budget.nodes.checked_sub(count).ok_or_else(|| SourceError::CorpusLimit {
-        path: path.clone(), resource: "syntax nodes",
-    })?;
+    budget.nodes = budget
+        .nodes
+        .checked_sub(count)
+        .ok_or_else(|| SourceError::CorpusLimit { path: path.clone(), resource: "syntax nodes" })?;
     let table = build_node_table(&tree, &text, &path)?;
-    let line_starts = build_line_starts(&text, &mut budget.lines).ok_or_else(|| {
-        SourceError::CorpusLimit { path: path.clone(), resource: "line index" }
-    })?;
-    Ok(SourceFile {
-        path, metadata, lang, text, nodes: table.nodes, line_starts, by_id: table.by_id, tree,
-    })
+    let line_starts = build_line_starts(&text, &mut budget.lines)
+        .ok_or_else(|| SourceError::CorpusLimit { path: path.clone(), resource: "line index" })?;
+    Ok(SourceFile { path, metadata, lang, text, nodes: table.nodes, line_starts, by_id: table.by_id, tree })
 }
 
 /// Preorder node table with parent indices, plus tree-sitter node id lookup.
@@ -258,11 +245,7 @@ struct NodeTable {
     by_id: HashMap<usize, usize, Global>,
 }
 
-fn build_node_table(
-    tree: &tree_sitter::Tree,
-    text: &str,
-    path: &Path,
-) -> Result<NodeTable, SourceError> {
+fn build_node_table(tree: &tree_sitter::Tree, text: &str, path: &Path) -> Result<NodeTable, SourceError> {
     // The root has depth zero. Bound both the cursor stack and later ancestor walks.
     const MAX_NODE_DEPTH: usize = 512;
     let mut nodes = Vec::new();
@@ -279,19 +262,10 @@ fn build_node_table(
         }
         let index = nodes.len();
         by_id.insert(node.id(), index);
-        nodes.push(NodeInfo {
-            kind: node.kind(),
-            start,
-            end,
-            parent: parents.last().copied(),
-            named: node.is_named(),
-        });
+        nodes.push(NodeInfo { kind: node.kind(), start, end, parent: parents.last().copied(), named: node.is_named() });
         if cursor.goto_first_child() {
             if parents.len() >= MAX_NODE_DEPTH {
-                return Err(SourceError::CorpusLimit {
-                    path: path.to_path_buf(),
-                    resource: "syntax depth",
-                });
+                return Err(SourceError::CorpusLimit { path: path.to_path_buf(), resource: "syntax depth" });
             }
             parents.push(index);
             continue;

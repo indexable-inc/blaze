@@ -3,25 +3,23 @@
 //! `~/.cache/blaze-shell/cli-specs/`, and runs bounded background probes without ever blocking UI.
 
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use crate::prompt::read_text_limited;
+use crate::{CaptureLimit, capture_command};
 use blaze_cli_spec::codec::{decode_cache_in, encode_cache_in};
 use blaze_cli_spec::help_parser::parse_help_output_in;
-use blaze_cli_spec::man_parser::{
-    parse_fish_completions_in, parse_man_output_in, parse_man_summary_in,
-};
+use blaze_cli_spec::man_parser::{parse_fish_completions_in, parse_man_output_in, parse_man_summary_in};
 use blaze_cli_spec::manual::manual_spec_in;
 use blaze_cli_spec::{CliSpec, SpecSource, is_unsafe_to_exec_help};
 use blaze_own::{Alloc, DropWith};
-use crate::prompt::read_text_limited;
-use crate::{CaptureLimit, capture_command};
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
 
@@ -78,7 +76,10 @@ fn probe_names<'a>(cmd: &'a str, subcmd: Option<&'a str>) -> Option<(&'a str, Op
     let base = Path::new(cmd).file_name().and_then(|s| s.to_str()).unwrap_or(cmd);
     // Both the full-spec and summary probes may pass this name to man.
     // A topic must be a single command name, never a command-line option.
-    if base.is_empty() || base.starts_with('.') || base.starts_with('-') || base.len() > 64
+    if base.is_empty()
+        || base.starts_with('.')
+        || base.starts_with('-')
+        || base.len() > 64
         || !base.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
     {
         return None;
@@ -109,27 +110,19 @@ pub fn lookup_nonblocking(
 
     let (base_cmd, clean_sub) = probe_names(cmd, subcmd)?;
 
-    let key = CacheKey {
-        cmd: base_cmd.to_owned(),
-        subcmd: clean_sub.map(str::to_owned),
-    };
+    let key = CacheKey { cmd: base_cmd.to_owned(), subcmd: clean_sub.map(str::to_owned) };
 
     let resolved = resolve_executable(base_cmd, path_env);
     let (bin_mtime, bin_len) = resolved.as_deref().and_then(file_stamp).unwrap_or((0, 0));
 
     let shared = SHARED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let matching = |records: &HashMap<CacheKey, EncodedRecord>| {
-        records.get(&key)
-            .filter(|e| e.bin_mtime == bin_mtime && e.bin_len == bin_len)
-            .map(|e| Arc::clone(&e.encoded))
+        records.get(&key).filter(|e| e.bin_mtime == bin_mtime && e.bin_len == bin_len).map(|e| Arc::clone(&e.encoded))
     };
     let decode = |encoded: Arc<str>| {
-        if let Some(hit) = LOCAL_CACHE.with(|c| {
-            c.borrow()
-                .get(&key)
-                .filter(|e| Arc::ptr_eq(&e.encoded, &encoded))
-                .map(|e| Rc::clone(&e.spec))
-        }) {
+        if let Some(hit) = LOCAL_CACHE
+            .with(|c| c.borrow().get(&key).filter(|e| Arc::ptr_eq(&e.encoded, &encoded)).map(|e| Rc::clone(&e.spec)))
+        {
             return if hit.is_empty() { None } else { Some(hit) };
         }
         let alloc = Alloc::global();
@@ -141,13 +134,7 @@ pub fn lookup_nonblocking(
             if m.len() >= 128 {
                 m.clear();
             }
-            m.insert(
-                key.clone(),
-                LocalDecoded {
-                    encoded,
-                    spec: Rc::clone(&rc),
-                },
-            );
+            m.insert(key.clone(), LocalDecoded { encoded, spec: Rc::clone(&rc) });
         });
         if rc.is_empty() { None } else { Some(rc) }
     };
@@ -201,48 +188,36 @@ pub fn lookup_nonblocking(
             let sub_owned = clean_sub.map(str::to_owned);
             let home_owned = home.map(str::to_owned);
             let guard = InFlightGuard { set: inflight, key: key.clone() };
-            if let Err(error) = std::thread::Builder::new()
-                .name(format!("cli-spec-{cmd_owned}"))
-                .spawn(move || {
-                    let alloc = Alloc::global();
-                    let probed =
-                        probe_binary_spec(&cmd_owned, &bin_path, sub_owned.as_deref(), alloc);
-                    if let Some(ref pspec) = probed {
-                        save_disk_cache(
-                            home_owned.as_deref(),
-                            &cmd_owned,
-                            sub_owned.as_deref(),
-                            bin_mtime,
-                            bin_len,
-                            pspec,
-                            alloc,
-                        );
+            if let Err(error) = std::thread::Builder::new().name(format!("cli-spec-{cmd_owned}")).spawn(move || {
+                let alloc = Alloc::global();
+                let probed = probe_binary_spec(&cmd_owned, &bin_path, sub_owned.as_deref(), alloc);
+                if let Some(ref pspec) = probed {
+                    save_disk_cache(
+                        home_owned.as_deref(),
+                        &cmd_owned,
+                        sub_owned.as_deref(),
+                        bin_mtime,
+                        bin_len,
+                        pspec,
+                        alloc,
+                    );
+                }
+                let mut merged = manual_spec_in(&cmd_owned, sub_owned.as_deref(), alloc)
+                    .unwrap_or_else(|| CliSpec::empty_in(&cmd_owned, SpecSource::Help, alloc));
+                if sub_owned.is_none() {
+                    if let Some(fish) = load_fish_file(&cmd_owned, home_owned.as_deref(), alloc) {
+                        merged.merge_from(&fish, alloc);
                     }
-                    let mut merged = manual_spec_in(&cmd_owned, sub_owned.as_deref(), alloc)
-                        .unwrap_or_else(|| CliSpec::empty_in(&cmd_owned, SpecSource::Help, alloc));
-                    if sub_owned.is_none() {
-                        if let Some(fish) = load_fish_file(&cmd_owned, home_owned.as_deref(), alloc) {
-                            merged.merge_from(&fish, alloc);
-                        }
-                    }
-                    if let Some(pspec) = probed {
-                        merged.merge_from(&pspec, alloc);
-                    }
-                    let encoded: Arc<str> =
-                        encode_cache_in(&merged, bin_mtime, bin_len, alloc).as_str().into();
-                    if let Ok(mut g) = shared.lock() {
-                        g.insert(
-                            guard.key.clone(),
-                            EncodedRecord {
-                                bin_mtime,
-                                bin_len,
-                                encoded,
-                            },
-                        );
-                        REVISION.fetch_add(1, Ordering::Release);
-                    }
-                })
-            {
+                }
+                if let Some(pspec) = probed {
+                    merged.merge_from(&pspec, alloc);
+                }
+                let encoded: Arc<str> = encode_cache_in(&merged, bin_mtime, bin_len, alloc).as_str().into();
+                if let Ok(mut g) = shared.lock() {
+                    g.insert(guard.key.clone(), EncodedRecord { bin_mtime, bin_len, encoded });
+                    REVISION.fetch_add(1, Ordering::Release);
+                }
+            }) {
                 eprintln!("blaze-shell: starting CLI spec probe for {base_cmd} failed: {error}");
                 return if rc.is_empty() { None } else { Some(rc) };
             }
@@ -302,8 +277,7 @@ pub fn lookup_man_summary_nonblocking(cmd: &str, subcmd: Option<&str>) -> Option
         let thread_name = format!("man-summary-{}", key.0);
         let guard = InFlightGuard { set: in_flight, key };
         let spawned = std::thread::Builder::new().name(thread_name).spawn(move || {
-            let (summary, base_summary) =
-                probe_man_summary(&guard.key.0, guard.key.1.as_deref(), MAN_SUMMARY_TIMEOUT);
+            let (summary, base_summary) = probe_man_summary(&guard.key.0, guard.key.1.as_deref(), MAN_SUMMARY_TIMEOUT);
 
             if let Ok(mut map) = cache.lock() {
                 if map.len() >= MAX_CACHED_MAN_SUMMARIES {
@@ -330,11 +304,7 @@ pub fn lookup_man_summary_nonblocking(cmd: &str, subcmd: Option<&str>) -> Option
 ///
 /// Returns `(resolved_summary, optional_base_cmd_summary)` so a fallback probe of `cmd` can also
 /// populate `(cmd, None)` in [`MAN_SUMMARY_CACHE`].
-fn probe_man_summary(
-    cmd: &str,
-    subcmd: Option<&str>,
-    timeout: Duration,
-) -> (Option<String>, Option<Option<String>>) {
+fn probe_man_summary(cmd: &str, subcmd: Option<&str>, timeout: Duration) -> (Option<String>, Option<Option<String>>) {
     let alloc = Alloc::global();
     let deadline = Instant::now() + timeout;
     let summary = |topic: &str| {
@@ -364,11 +334,7 @@ fn probe_man_summary(
 
     let base_summary = summary(cmd);
 
-    if subcmd.is_some() {
-        (base_summary.clone(), Some(base_summary))
-    } else {
-        (base_summary, None)
-    }
+    if subcmd.is_some() { (base_summary.clone(), Some(base_summary)) } else { (base_summary, None) }
 }
 
 fn probe_command(program: &Path) -> Command {
@@ -421,12 +387,7 @@ fn load_fish_file<'a>(cmd: &str, home: Option<&str>, alloc: Alloc<'a>) -> Option
     None
 }
 
-fn probe_binary_spec<'a>(
-    cmd: &str,
-    bin_path: &Path,
-    subcmd: Option<&str>,
-    alloc: Alloc<'a>,
-) -> Option<CliSpec<'a>> {
+fn probe_binary_spec<'a>(cmd: &str, bin_path: &Path, subcmd: Option<&str>, alloc: Alloc<'a>) -> Option<CliSpec<'a>> {
     let label = match subcmd {
         Some(s) => format!("{cmd} {s}"),
         None => cmd.to_owned(),
@@ -450,9 +411,7 @@ fn probe_binary_spec<'a>(
         Some(s) => format!("{cmd}-{s}"),
         None => cmd.to_owned(),
     };
-    if let Some(out) =
-        run_bounded(Path::new("/usr/bin/man"), &[&man_topic], Duration::from_millis(1200))
-    {
+    if let Some(out) = run_bounded(Path::new("/usr/bin/man"), &[&man_topic], Duration::from_millis(1200)) {
         let spec = parse_man_output_in(&label, &out, alloc);
         if !spec.is_empty() {
             return Some(spec);
@@ -504,11 +463,7 @@ fn resolve_executable(cmd: &str, path_env: &str) -> Option<PathBuf> {
 
 fn file_stamp(p: &Path) -> Option<(u128, u64)> {
     let m = fs::metadata(p).ok()?;
-    let mt = m
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
+    let mt = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
     Some((mt, m.len()))
 }
 
@@ -604,13 +559,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(
-            spec_revision() > rev_before,
-            "expected spec_revision() to advance after background man probe"
-        );
-        assert!(
-            resolved.as_deref().is_some_and(|s| !s.is_empty()),
-            "expected non-empty man NAME summary for `ls`"
-        );
+        assert!(spec_revision() > rev_before, "expected spec_revision() to advance after background man probe");
+        assert!(resolved.as_deref().is_some_and(|s| !s.is_empty()), "expected non-empty man NAME summary for `ls`");
     }
 }

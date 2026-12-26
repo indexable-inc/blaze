@@ -70,7 +70,10 @@ fn release<T>(values: &mut blaze_own::cap::Vec<T>) {
 }
 
 /// Borrow a capability vector with its concrete usize length index.
-#[blaze::limit(panic, trusted = "RawParts::ptr_non_null for usize uses the vector's valid pointer and initialized length")]
+#[blaze::limit(
+    panic,
+    trusted = "RawParts::ptr_non_null for usize uses the vector's valid pointer and initialized length"
+)]
 #[blaze::limit(alloc, trusted = "RawParts::ptr_non_null for usize borrows existing storage without growth")]
 #[blaze::limit(block, trusted = "RawParts::ptr_non_null for usize reads only the vector header")]
 fn cap_slice<T>(values: &blaze_own::cap::Vec<T>) -> &[T] {
@@ -99,10 +102,10 @@ pub mod kept;
 pub mod kind;
 #[macro_use]
 pub mod limits;
+pub mod formal;
 pub mod observe;
 pub mod scaling;
 pub mod search;
-pub mod formal;
 pub mod shape;
 pub mod shrink;
 pub mod storage;
@@ -113,39 +116,32 @@ pub mod unified;
 #[cfg(test)]
 mod tests;
 
-pub use check::{Context, Harness, Outcome, Report, case, check, check_given, search};
+pub use any_in::AnyIn;
 /// Run a property in a plain `#[test]` using the same configuration and caller location as `check`.
 /// Name the test `kind_simulation` inside a module named after the property for tier selection.
 pub use check::check as check_prop;
+pub use check::{Context, Harness, Outcome, Report, case, check, check_given, search};
+pub use control::{ControlsFailed, Expect, MOST_PLANTS, NoPlant, Plant, Planted, Plants, Refusal, control, controls};
+pub use differ::{Answer, Approved, Differ, Pair, Side, cache_edits, differ, differ_all};
+pub use draw::Any;
+pub use error_fault::{ErrorVariantSet, FaultSiteId, UnionFaultCoverage, UnionFaultSpec, inject_union_error};
+pub use flight::{Flight, Nanos};
 pub use kept::check_kept;
-pub use control::{
-    ControlsFailed, Expect, MOST_PLANTS, NoPlant, Plant, Planted, Plants, Refusal, control,
-    controls,
-};
 pub use kind::{Kind, simulate};
 pub use limits::{Limits, Point, PointId, SimLimits, tiny_cap};
 pub use observe::ObserveMode;
-pub use storage::{
-    STORAGE_SECTOR_BYTES, StorageFault, StorageFaultKind, StorageFaultPoint, StorageFaultState,
-    StorageFaultSwarm, StorageFaultTarget, TearGranularity,
-};
-pub use differ::{Answer, Approved, Differ, Pair, Side, cache_edits, differ, differ_all};
-pub use any_in::AnyIn;
-pub use draw::Any;
-pub use error_fault::{
-    ErrorVariantSet, FaultSiteId, UnionFaultCoverage, UnionFaultSpec, inject_union_error,
-};
-pub use flight::{Flight, Nanos};
 pub use scaling::{
-    Axis, AxisError, ScalingBound, ScalingCheck, ScalingViolation, WorkSample, check_axis,
-    check_scaling, check_work_scaling, verify_scaling,
+    Axis, AxisError, ScalingBound, ScalingCheck, ScalingViolation, WorkSample, check_axis, check_scaling,
+    check_work_scaling, verify_scaling,
 };
-pub use search::{
-    Broke, Broken, Config, Ended, Failed, Failure, Given, GivenError, Origin, Passed, Verdict,
+pub use search::{Broke, Broken, Config, Ended, Failed, Failure, Given, GivenError, Origin, Passed, Verdict};
+pub use storage::{
+    STORAGE_SECTOR_BYTES, StorageFault, StorageFaultKind, StorageFaultPoint, StorageFaultState, StorageFaultSwarm,
+    StorageFaultTarget, TearGranularity,
 };
 pub use tape::{Choice, Int, Note, Record, RecordIn, Span, Tail, Tape};
 pub use unified::{
-    CaseFaultRecovery, UnifiedCheckPlan, UnifiedCoverageError, UnifiedSimReport, UnrecoveredCase,
-    VariantReplay, run_variant_seed_with_recovery,
+    CaseFaultRecovery, UnifiedCheckPlan, UnifiedCoverageError, UnifiedSimReport, UnrecoveredCase, VariantReplay,
     evaluate_fault_coverage, run_unified_sim, run_unified_sim_with_recovery, run_variant_seed,
+    run_variant_seed_with_recovery,
 };

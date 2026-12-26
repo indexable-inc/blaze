@@ -3,12 +3,18 @@
 use page_ship::cabin::berth::*;
 
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
-    for (name,kind) in [("ticking",MATTRESS),("pillow",PILLOW),("blanket",BLANKET)] {
-        writeln!(out,"const {name}: f32 = {kind};")?;
+    for (name, kind) in [("ticking", MATTRESS), ("pillow", PILLOW), ("blanket", BLANKET)] {
+        writeln!(out, "const {name}: f32 = {kind};")?;
     }
-    for (name,[x,y,z]) in [("matLo",MAT_LO),("matHi",MAT_HI),("caseLo",PILLOW_LO),
-                           ("caseHi",PILLOW_HI),("coverLo",COVER_LO),("coverHi",COVER_HI)] {
-        writeln!(out,"const {name} = vec3f({x},{y},{z});")?;
+    for (name, [x, y, z]) in [
+        ("matLo", MAT_LO),
+        ("matHi", MAT_HI),
+        ("caseLo", PILLOW_LO),
+        ("caseHi", PILLOW_HI),
+        ("coverLo", COVER_LO),
+        ("coverHi", COVER_HI),
+    ] {
+        writeln!(out, "const {name} = vec3f({x},{y},{z});")?;
     }
     out.write_str(SOURCE)
 }

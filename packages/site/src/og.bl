@@ -12,21 +12,24 @@
 use blaze_int::Int as _;
 use core::alloc::Allocator;
 
-use blaze_ecs::{ChildOf, Entity, World, guarded::{GuardedIn, guard_in}};
+use blaze_ecs::{
+    ChildOf, Entity, World,
+    guarded::{GuardedIn, guard_in},
+};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, Erased, String as OwnString};
 use blaze_ui::slug::SlugFontTable;
 use blaze_ui::slug_shader::{SiteInst, SiteUniform, SlugSiteVaryings, slug_site_fs};
 use blaze_ui::{
-    Align, ChildOrder, DrawList, Edges, Justify, LayoutEngine, Rect, Rgba, ShapedGlyph, Sizing,
-    ViewScope, extract_slug_insts,
+    Align, ChildOrder, DrawList, Edges, Justify, LayoutEngine, Rect, Rgba, ShapedGlyph, Sizing, ViewScope,
+    extract_slug_insts,
 };
 use gpu::prelude::{Flat, Position, Sampler, Texture2d, Vec4, vec2, vec4};
 
 use crate::error::SiteError;
 use crate::model::{
-    EcsWords, SiteBacked, SiteCopyLabel, SiteFeatureItem, SiteFeatureList, SiteHeroTitle,
-    SiteInstallCmd, SiteMeta, SiteWordmark, Word,
+    EcsWords, SiteBacked, SiteCopyLabel, SiteFeatureItem, SiteFeatureList, SiteHeroTitle, SiteInstallCmd, SiteMeta,
+    SiteWordmark, Word,
 };
 use crate::palette::{ImageName, RoleName, SiteTheme};
 
@@ -86,7 +89,8 @@ fn pack_words_run<'a, A: Allocator + Copy>(
             }
             let gid = u32::try_from(g).unwrap_or(0);
             let gx = x_em + w.xs.get(k).copied().unwrap_or(0.0);
-            glyphs.0
+            glyphs
+                .0
                 .try_push(ShapedGlyph { glyph_id: gid, x_em: gx, color: col })
                 .map_err(|r| SiteError::Alloc(r.why))?;
         }
@@ -105,8 +109,7 @@ fn visit_tagged_words<'a, Tag: 'static, A: Allocator + Copy + 'static>(
     world: &mut World<'a>,
     queried: &mut u32,
     mut visit: impl FnMut(&EcsWords<A>) -> Result<(), SiteError>,
-) -> Result<(), SiteError>
-using alloc: Alloc<'a> {
+) -> Result<(), SiteError> using alloc: Alloc<'a> {
     let mut result = Ok(());
     world.query::<&EcsWords<A>>().with_tag::<Tag>()?.each(|words| {
         if result.is_ok() {
@@ -127,8 +130,7 @@ pub fn build_og_scene<'a, A: Allocator + Copy + 'static>(
     dark: bool,
     insts: &mut Vec<SiteInst>,
     storage: A,
-) -> Result<OgStats, SiteError>
-using alloc: Alloc<'a> {
+) -> Result<OgStats, SiteError> using alloc: Alloc<'a> {
     insts.clear();
     let theme = if dark { SiteTheme::dark() } else { SiteTheme::light() };
     let mut queried: u32 = 0;
@@ -226,7 +228,8 @@ using alloc: Alloc<'a> {
         queried = queried.saturating_add(1);
         // Retain only the first three in stable sibling order, then shape those three.
         let mut first: [Option<(u32, Entity)>; 3] = [None; 3];
-        world.query::<(&EcsWords<A>, &ChildOrder)>()
+        world
+            .query::<(&EcsWords<A>, &ChildOrder)>()
             .with_tag::<SiteFeatureItem>()?
             .with_relation::<ChildOf>(list_e)?
             .each_with_entity(|entity, (_, ord)| {
@@ -256,17 +259,9 @@ using alloc: Alloc<'a> {
     // -------------------------------------------------------------------------
     let mut view_world = guard_in(World::new()?, alloc);
     let card_inner_w = 1200.0 - 2.0 * 28.0 - 2.0 * 56.0; // 1032px
-    let title_size = if hero_run.adv_em > 0.01 {
-        (card_inner_w / hero_run.adv_em).min(64.0)
-    } else {
-        62.0
-    };
+    let title_size = if hero_run.adv_em > 0.01 { (card_inner_w / hero_run.adv_em).min(64.0) } else { 62.0 };
     let cmd_avail_w = card_inner_w - 172.0; // leave room for padding + Copy pill
-    let cmd_size = if cmd_run.adv_em > 0.01 {
-        (cmd_avail_w / cmd_run.adv_em).min(25.0)
-    } else {
-        25.0
-    };
+    let cmd_size = if cmd_run.adv_em > 0.01 { (cmd_avail_w / cmd_run.adv_em).min(25.0) } else { 25.0 };
     let yc_orange = Rgba::new(251.0 / 255.0, 101.0 / 255.0, 30.0 / 255.0, 1.0);
 
     let mut scope = ViewScope::root(&mut view_world.0, storage);
@@ -289,15 +284,7 @@ using alloc: Alloc<'a> {
                                 if has_yc_badge {
                                     bk.z_stack(|badge| {
                                         if !yc_letter.is_empty() {
-                                            badge.text(
-                                                yc_letter.as_str(),
-                                                15.5,
-                                                0,
-                                                600,
-                                                16.0,
-                                                Rgba::WHITE,
-                                                table,
-                                            )?;
+                                            badge.text(yc_letter.as_str(), 15.5, 0, 600, 16.0, Rgba::WHITE, table)?;
                                         }
                                         Ok(())
                                     })?
@@ -315,15 +302,7 @@ using alloc: Alloc<'a> {
                         }
                         hdr.spacer()?;
                         if !domain_str.is_empty() {
-                            hdr.text(
-                                domain_str.as_str(),
-                                20.0,
-                                1,
-                                400,
-                                0.0,
-                                theme.ink_3,
-                                table,
-                            )?;
+                            hdr.text(domain_str.as_str(), 20.0, 1, 400, 0.0, theme.ink_3, table)?;
                         }
                         Ok(())
                     })?
@@ -392,11 +371,7 @@ using alloc: Alloc<'a> {
                 .corner_radius(22.0)?;
 
             // Warm `--fire` ember accent line sitting flush on top-left of card border
-            outer
-                .rounded_rect(1.5)?
-                .frame(96.0, 3.0)?
-                .background(theme.fire)?
-                .offset(84.0, 27.5)?;
+            outer.rounded_rect(1.5)?.frame(96.0, 3.0)?.background(theme.fire)?.offset(84.0, 27.5)?;
 
             Ok(())
         })?
@@ -412,7 +387,12 @@ using alloc: Alloc<'a> {
     let view_nodes = layout.compute(
         &mut view_world.0,
         card_root,
-        Rect::new(0.0, 0.0, f32::from(u16::try_from(OG_WIDTH).unwrap_or(1200)), f32::from(u16::try_from(OG_HEIGHT).unwrap_or(630))),
+        Rect::new(
+            0.0,
+            0.0,
+            f32::from(u16::try_from(OG_WIDTH).unwrap_or(1200)),
+            f32::from(u16::try_from(OG_HEIGHT).unwrap_or(630)),
+        ),
         &mut draw,
     )?;
     let glyph_count = extract_slug_insts(&view_world.0, layout.paint_order(), table, insts, storage)?;
@@ -436,8 +416,7 @@ pub fn render_og_card_rgba<'a, A: Allocator + Copy + 'static>(
     dark: bool,
     rgba_out: &mut Vec<u8>,
     storage: A,
-) -> Result<OgStats, SiteError>
-using alloc: Alloc<'a> {
+) -> Result<OgStats, SiteError> using alloc: Alloc<'a> {
     let erased = Erased::new(storage);
     let scratch = erased.handle();
     let mut insts = guard_in(Vec::new(), scratch);
@@ -532,9 +511,7 @@ using alloc: Alloc<'a> {
                 }
                 let off = row_off.saturating_add(px).saturating_mul(4);
                 let inv_a = (1.0 - src.w).clamp(0.0, 1.0);
-                if let (Some(&dr), Some(&dg), Some(&db)) =
-                    (fb.get(off), fb.get(off + 1), fb.get(off + 2))
-                {
+                if let (Some(&dr), Some(&dg), Some(&db)) = (fb.get(off), fb.get(off + 1), fb.get(off + 2)) {
                     let nr = (src.x + f32::from(dr) / 255.0 * inv_a).clamp(0.0, 1.0);
                     let ng = (src.y + f32::from(dg) / 255.0 * inv_a).clamp(0.0, 1.0);
                     let nb = (src.z + f32::from(db) / 255.0 * inv_a).clamp(0.0, 1.0);

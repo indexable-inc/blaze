@@ -120,7 +120,9 @@ impl<'a> Marks<'a> {
                 return Err(fail(MarkWhy::DrawsNothing));
             }
             let mark = Mark { bbox: p.bbox, band: p.band, gdata: p.gdata, centroid, spread };
-            with alloc = alloc { out.marks.push(mark); }
+            with alloc = alloc {
+                out.marks.push(mark);
+            }
         }
         Ok(out)
     }
@@ -137,9 +139,7 @@ impl<'a> Marks<'a> {
 pub fn place(m: &Mark, x: f32, y: f32, side: f32) -> ([f32; 4], [f32; 4]) {
     let [x0, y0, x1, y1] = m.bbox;
     let long = (x1 - x0).max(y1 - y0);
-    let s = ((side * SPREAD / m.spread.max(1e-6)) * (side * FILL / long))
-        .sqrt()
-        .min(side * MAX_FILL / long);
+    let s = ((side * SPREAD / m.spread.max(1e-6)) * (side * FILL / long)).sqrt().min(side * MAX_FILL / long);
     let [mx, my] = m.centroid;
     let (mid_x, mid_y) = (((x0 + x1) * 0.5 + mx) * 0.5, ((y0 + y1) * 0.5 + my) * 0.5);
     let (cx, cy) = (x + side * 0.5, y + side * 0.5);
@@ -159,7 +159,9 @@ fn path_data(svg: &str) -> Option<&str> {
 fn ink(o: &Outline<'_>, scratch: Alloc<'_>) -> ([f32; 2], f32) {
     const N: u16 = 128;
     let mut segs = Scratch::with_capacity(o.curves.len().min(4096) * 8, scratch);
-    segs.extend_from_iter(o.curves.iter().flat_map(|q| (0u8..8).map(move |i| (q.at(f32::from(i) / 8.0), q.at(f32::from(i + 1) / 8.0)))));
+    segs.extend_from_iter(
+        o.curves.iter().flat_map(|q| (0u8..8).map(move |i| (q.at(f32::from(i) / 8.0), q.at(f32::from(i + 1) / 8.0)))),
+    );
     let [x0, y0, x1, y1] = o.bbox;
     let (dx, dy) = ((x1 - x0) / f32::from(N), (y1 - y0) / f32::from(N));
     // The covered cells' count, the sum of their centres and of their squares: the centroid and spread from sums alone.

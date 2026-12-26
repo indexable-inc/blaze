@@ -65,10 +65,7 @@ pub struct CookieLimits {
 
 impl CookieLimits {
     /// Generous default bounds (16 KiB header, 256 cookies).
-    pub const USUAL: Self = Self {
-        most_header_bytes: 16 * 1024,
-        most_cookies: 256,
-    };
+    pub const USUAL: Self = Self { most_header_bytes: 16 * 1024, most_cookies: 256 };
 
     /// Alias matching `blaze_json::Limits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
@@ -164,39 +161,23 @@ impl From<fmt::Error> for CookieError {
 impl fmt::Display for CookieError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            CookieError::HeaderTooLarge => {
-                f.write_str("cookie: header exceeds configured byte limit")
-            }
-            CookieError::TooManyCookies => {
-                f.write_str("cookie: cookie count exceeds configured limit")
-            }
-            CookieError::MissingEquals => {
-                f.write_str("cookie: cookie pair is missing `=` separator")
-            }
-            CookieError::InvalidName => {
-                f.write_str("cookie: invalid cookie name (must be non-empty RFC 7230 token)")
-            }
+            CookieError::HeaderTooLarge => f.write_str("cookie: header exceeds configured byte limit"),
+            CookieError::TooManyCookies => f.write_str("cookie: cookie count exceeds configured limit"),
+            CookieError::MissingEquals => f.write_str("cookie: cookie pair is missing `=` separator"),
+            CookieError::InvalidName => f.write_str("cookie: invalid cookie name (must be non-empty RFC 7230 token)"),
             CookieError::InvalidValue => {
                 f.write_str("cookie: invalid cookie value (disallowed octets or unbalanced quotes)")
             }
-            CookieError::InvalidAttribute => {
-                f.write_str("cookie: unrecognized or malformed Set-Cookie attribute")
-            }
-            CookieError::InvalidMaxAge => {
-                f.write_str("cookie: invalid Max-Age attribute value")
-            }
+            CookieError::InvalidAttribute => f.write_str("cookie: unrecognized or malformed Set-Cookie attribute"),
+            CookieError::InvalidMaxAge => f.write_str("cookie: invalid Max-Age attribute value"),
             CookieError::InvalidExpires => {
                 f.write_str("cookie: invalid Expires attribute (expected RFC 7231 IMF-fixdate)")
             }
             CookieError::InvalidSameSite => {
                 f.write_str("cookie: invalid SameSite attribute (expected Strict, Lax, or None)")
             }
-            CookieError::InvalidDomain => {
-                f.write_str("cookie: invalid Domain attribute value")
-            }
-            CookieError::InvalidPath => {
-                f.write_str("cookie: invalid Path attribute value")
-            }
+            CookieError::InvalidDomain => f.write_str("cookie: invalid Domain attribute value"),
+            CookieError::InvalidPath => f.write_str("cookie: invalid Path attribute value"),
             CookieError::Format => f.write_str("cookie: formatting into writer failed"),
             CookieError::Alloc(err) => write!(f, "cookie: allocation failed ({err})"),
         }
@@ -251,10 +232,7 @@ pub fn parse_cookie_header_in<'a, A: Allocator + Copy>(
 /// Validates name and value octets strictly and parses attributes case-insensitively:
 /// `Expires` (RFC 7231 IMF-fixdate), `Max-Age`, `Domain` (stripping a single leading `.`),
 /// `Path`, `Secure`, `HttpOnly`, `SameSite`, and `Partitioned`.
-pub fn parse_set_cookie<'a>(
-    header: &'a str,
-    limits: CookieLimits,
-) -> Result<SetCookie<'a>, CookieError> {
+pub fn parse_set_cookie<'a>(header: &'a str, limits: CookieLimits) -> Result<SetCookie<'a>, CookieError> {
     if header.len() > limits.most_header_bytes {
         return Err(CookieError::HeaderTooLarge);
     }
@@ -357,10 +335,7 @@ pub fn parse_set_cookie<'a>(
 /// Validates `name`, `value`, `domain`, `path`, and `expires` before writing so CRLF or
 /// semicolon header injection is impossible. `Expires` is formatted in RFC 7231 IMF-fixdate
 /// UTC (`Thu, 01 Jan 1970 00:00:00 GMT`).
-pub fn format_set_cookie_into<W: fmt::Write>(
-    cookie: &SetCookie<'_>,
-    out: &mut W,
-) -> Result<(), CookieError> {
+pub fn format_set_cookie_into<W: fmt::Write>(cookie: &SetCookie<'_>, out: &mut W) -> Result<(), CookieError> {
     if !is_valid_cookie_name(cookie.name) {
         return Err(CookieError::InvalidName);
     }
@@ -428,10 +403,7 @@ pub fn format_set_cookie_into<W: fmt::Write>(
 }
 
 /// Validate and format `cookie` as an HTTP `Set-Cookie` header value into a [`String`] in `alloc`.
-pub fn format_set_cookie_in<A: Allocator + Copy>(
-    cookie: &SetCookie<'_>,
-    alloc: A,
-) -> Result<String<A>, CookieError> {
+pub fn format_set_cookie_in<A: Allocator + Copy>(cookie: &SetCookie<'_>, alloc: A) -> Result<String<A>, CookieError> {
     let mut out = String::new_in(alloc);
     let mut writer = FallibleStringWriter { out: &mut out, alloc_err: None };
     if let Err(err) = format_set_cookie_into(cookie, &mut writer) {
@@ -451,20 +423,12 @@ pub fn domain_matches(cookie_domain: &str, request_host: &str) -> bool {
     domain_matches_planted(cookie_domain, request_host, false)
 }
 
-fn domain_matches_planted(
-    cookie_domain: &str,
-    request_host: &str,
-    plant_skip_dot_boundary: bool,
-) -> bool {
+fn domain_matches_planted(cookie_domain: &str, request_host: &str, plant_skip_dot_boundary: bool) -> bool {
     let cd = match cookie_domain.strip_prefix('.') {
         Some(rest) => rest,
         None => cookie_domain,
     };
-    if cd.is_empty()
-        || request_host.is_empty()
-        || cd.starts_with('.')
-        || request_host.starts_with('.')
-    {
+    if cd.is_empty() || request_host.is_empty() || cd.starts_with('.') || request_host.starts_with('.') {
         return false;
     }
     if cd.eq_ignore_ascii_case(request_host) {
@@ -871,32 +835,15 @@ mod tests {
             ]
         );
 
+        assert_eq!(parse_cookie_header_in("no_equals", CookieLimits::USUAL, alloc), Err(CookieError::MissingEquals));
+        assert_eq!(parse_cookie_header_in("bad name=1", CookieLimits::USUAL, alloc), Err(CookieError::InvalidName));
+        assert_eq!(parse_cookie_header_in("a=bad value", CookieLimits::USUAL, alloc), Err(CookieError::InvalidValue));
         assert_eq!(
-            parse_cookie_header_in("no_equals", CookieLimits::USUAL, alloc),
-            Err(CookieError::MissingEquals)
-        );
-        assert_eq!(
-            parse_cookie_header_in("bad name=1", CookieLimits::USUAL, alloc),
-            Err(CookieError::InvalidName)
-        );
-        assert_eq!(
-            parse_cookie_header_in("a=bad value", CookieLimits::USUAL, alloc),
-            Err(CookieError::InvalidValue)
-        );
-        assert_eq!(
-            parse_cookie_header_in(
-                "a=1; b=2",
-                CookieLimits { most_header_bytes: 100, most_cookies: 1 },
-                alloc,
-            ),
+            parse_cookie_header_in("a=1; b=2", CookieLimits { most_header_bytes: 100, most_cookies: 1 }, alloc,),
             Err(CookieError::TooManyCookies)
         );
         assert_eq!(
-            parse_cookie_header_in(
-                "a=1; b=2",
-                CookieLimits { most_header_bytes: 4, most_cookies: 10 },
-                alloc,
-            ),
+            parse_cookie_header_in("a=1; b=2", CookieLimits { most_header_bytes: 4, most_cookies: 10 }, alloc,),
             Err(CookieError::HeaderTooLarge)
         );
     }
@@ -956,25 +903,13 @@ mod tests {
             Err(CookieError::InvalidExpires)
         );
         // Leading '+' on Max-Age refused.
-        assert_eq!(
-            parse_set_cookie("a=1; Max-Age=+60", CookieLimits::USUAL),
-            Err(CookieError::InvalidMaxAge)
-        );
+        assert_eq!(parse_set_cookie("a=1; Max-Age=+60", CookieLimits::USUAL), Err(CookieError::InvalidMaxAge));
         // Unknown attribute refused.
-        assert_eq!(
-            parse_set_cookie("a=1; Priority=High", CookieLimits::USUAL),
-            Err(CookieError::InvalidAttribute)
-        );
+        assert_eq!(parse_set_cookie("a=1; Priority=High", CookieLimits::USUAL), Err(CookieError::InvalidAttribute));
         // Value on boolean flag refused.
-        assert_eq!(
-            parse_set_cookie("a=1; Secure=true", CookieLimits::USUAL),
-            Err(CookieError::InvalidAttribute)
-        );
+        assert_eq!(parse_set_cookie("a=1; Secure=true", CookieLimits::USUAL), Err(CookieError::InvalidAttribute));
         // Double leading dot in domain refused.
-        assert_eq!(
-            parse_set_cookie("a=1; Domain=..example.com", CookieLimits::USUAL),
-            Err(CookieError::InvalidDomain)
-        );
+        assert_eq!(parse_set_cookie("a=1; Domain=..example.com", CookieLimits::USUAL), Err(CookieError::InvalidDomain));
     }
 
     #[test]
@@ -1003,14 +938,8 @@ mod tests {
         bad_path_semi.path = Some("/app; HttpOnly");
         assert_eq!(format_set_cookie_in(&bad_path_semi, alloc), Err(CookieError::InvalidPath));
 
-        assert_eq!(
-            parse_set_cookie("a=1\r\nEvil: x", CookieLimits::USUAL),
-            Err(CookieError::InvalidValue)
-        );
-        assert_eq!(
-            parse_set_cookie("a=1; Path=/foo\r\n", CookieLimits::USUAL),
-            Err(CookieError::InvalidPath)
-        );
+        assert_eq!(parse_set_cookie("a=1\r\nEvil: x", CookieLimits::USUAL), Err(CookieError::InvalidValue));
+        assert_eq!(parse_set_cookie("a=1; Path=/foo\r\n", CookieLimits::USUAL), Err(CookieError::InvalidPath));
     }
 
     #[test]
@@ -1053,12 +982,8 @@ mod tests {
         const VALUES: &[&str] = &["", "abc123", "\"quoted\"", "v1:2/3=4", "token~_.-!"];
         const DOMAINS: &[Option<&str>] = &[None, Some("example.com"), Some("api.sub.example.org")];
         const PATHS: &[Option<&str>] = &[None, Some("/"), Some("/api"), Some("/api/v1/")];
-        const SAME_SITES: &[Option<SameSite>] = &[
-            None,
-            Some(SameSite::Strict),
-            Some(SameSite::Lax),
-            Some(SameSite::None),
-        ];
+        const SAME_SITES: &[Option<SameSite>] =
+            &[None, Some(SameSite::Strict), Some(SameSite::Lax), Some(SameSite::None)];
 
         let h = heap();
         let alloc = h.alloc();
@@ -1067,18 +992,12 @@ mod tests {
             let value = VALUES.get(tape.index(VALUES.len(), "value")).copied().unwrap_or("");
             let domain = DOMAINS.get(tape.index(DOMAINS.len(), "domain")).copied().unwrap_or(None);
             let path = PATHS.get(tape.index(PATHS.len(), "path")).copied().unwrap_or(None);
-            let same_site = SAME_SITES
-                .get(tape.index(SAME_SITES.len(), "same_site"))
-                .copied()
-                .unwrap_or(None);
+            let same_site = SAME_SITES.get(tape.index(SAME_SITES.len(), "same_site")).copied().unwrap_or(None);
             let secure = tape.coin("secure");
             let http_only = tape.coin("http_only");
             let partitioned = tape.coin("partitioned");
-            let max_age = if tape.coin("has_max_age") {
-                Some(tape.int_in(-10i64..=86_400i64, "max_age"))
-            } else {
-                None
-            };
+            let max_age =
+                if tape.coin("has_max_age") { Some(tape.int_in(-10i64..=86_400i64, "max_age")) } else { None };
             let expires = if tape.coin("has_expires") {
                 let unix_secs = tape.int_in(0i64..=4_102_444_800i64, "expires_secs");
                 DateTime::from_unix_secs(unix_secs)
@@ -1086,27 +1005,15 @@ mod tests {
                 None
             };
 
-            let original = SetCookie {
-                name,
-                value,
-                expires,
-                max_age,
-                domain,
-                path,
-                secure,
-                http_only,
-                same_site,
-                partitioned,
-            };
+            let original =
+                SetCookie { name, value, expires, max_age, domain, path, secure, http_only, same_site, partitioned };
             let encoded = format_set_cookie_in(&original, alloc)
                 .map_err(|e| Broke::Oracle(format_in!(alloc, "format failed: {e}").as_str().into()))?;
             let decoded = parse_set_cookie(encoded.as_str(), CookieLimits::USUAL)
                 .map_err(|e| Broke::Oracle(format_in!(alloc, "parse failed: {e}").as_str().into()))?;
             if decoded != original {
                 return Err(Broke::Oracle(
-                    format_in!(alloc, "round-trip mismatch for '{}'", encoded.as_str())
-                        .as_str()
-                        .into(),
+                    format_in!(alloc, "round-trip mismatch for '{}'", encoded.as_str()).as_str().into(),
                 ));
             }
             Ok(())
@@ -1141,12 +1048,6 @@ mod tests {
 
     #[test]
     fn control_catches_bogus_suffix_domain_matching() {
-        control(
-            Config::cases(64),
-            false,
-            true,
-            "bogus suffix domain matched",
-            run_domain_match_oracle,
-        );
+        control(Config::cases(64), false, true, "bogus suffix domain matched", run_domain_match_oracle);
     }
 }

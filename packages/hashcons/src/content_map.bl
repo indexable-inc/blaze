@@ -43,11 +43,7 @@ pub struct Mismatch {
 
 impl fmt::Display for Mismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "a value said to have the content id {:?} has {:?}: it is not stored",
-            self.claimed, self.actual
-        )
+        write!(f, "a value said to have the content id {:?} has {:?}: it is not stored", self.claimed, self.actual)
     }
 }
 
@@ -85,11 +81,7 @@ impl<V, A: Allocator> ContentMap<V, A> {
     /// An empty map in `alloc` with room for `capacity` values: one allocation, and none
     /// after until it holds more.
     pub fn with_capacity_in(capacity: usize, alloc: A) -> Result<Self, AllocFailure> {
-        let held = Map::try_new(MapOpts {
-            hasher: BuildKeyHasher::default(),
-            alloc,
-            capacity: Some(capacity),
-        })?;
+        let held = Map::try_new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(capacity) })?;
         Ok(ContentMap { held })
     }
 
@@ -138,11 +130,7 @@ impl<V: Consed, A: Allocator> ContentMap<V, A> {
 
     /// [`ContentMap::insert`] of a value that came with an id from outside: stored only when
     /// `claimed` is the id of its content.
-    pub fn insert_claimed(
-        &mut self,
-        claimed: ContentId,
-        value: V,
-    ) -> Result<ContentId, ContentInsertError> {
+    pub fn insert_claimed(&mut self, claimed: ContentId, value: V) -> Result<ContentId, ContentInsertError> {
         let actual = content_of(&value);
         if actual != claimed {
             return Err(ContentInsertError::Mismatch(Mismatch { claimed, actual }));
@@ -156,9 +144,7 @@ impl<V: Consed, A: Allocator> ContentMap<V, A> {
                 return Err(ContentInsertError::Collision(id));
             }
         } else {
-            let _ = self.held
-                .try_get_or_insert_with(&id, |_| (id, value))
-                .map_err(ContentInsertError::Allocation)?;
+            let _ = self.held.try_get_or_insert_with(&id, |_| (id, value)).map_err(ContentInsertError::Allocation)?;
         }
         Ok(id)
     }
@@ -318,10 +304,7 @@ mod tests {
             Err(AllocFailure::CapacityOverflow { .. })
         ));
         let mut map = ContentMap::new_in(FailAt::at(TestHeap, 0));
-        assert!(matches!(
-            map.insert(Half(1, 1)),
-            Err(ContentInsertError::Allocation(AllocFailure::Refused { .. }))
-        ));
+        assert!(matches!(map.insert(Half(1, 1)), Err(ContentInsertError::Allocation(AllocFailure::Refused { .. }))));
         assert!(map.is_empty());
         assert_eq!(map.insert(Half(1, 1)), Ok(content_of(&Half(1, 1))));
     }

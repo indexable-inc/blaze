@@ -30,48 +30,33 @@ impl<'a, 'src> VerifiedSafeTree<'a, 'src> {
 
 /// Scans every node in `cst` iteratively (O(N), zero recursion) and returns a
 /// [`VerifiedSafeTree`] proof if and only if no disallowed low-level construct appears.
-pub(crate) fn verify_safe_for_js<'a, 'src>(
-    cst: &'a Cst<'src>,
-) -> Result<VerifiedSafeTree<'a, 'src>, JsEmitError> {
+pub(crate) fn verify_safe_for_js<'a, 'src>(cst: &'a Cst<'src>) -> Result<VerifiedSafeTree<'a, 'src>, JsEmitError> {
     for node in cst.all_nodes() {
         let kind = node.kind;
         if kind == SyntaxKind::UNSAFE_KW {
-            return Err(JsEmitError::UnsupportedUnsafe {
-                byte_offset: node.start,
-            });
+            return Err(JsEmitError::UnsupportedUnsafe { byte_offset: node.start });
         } else if kind == SyntaxKind::PTR_TYPE {
-            return Err(JsEmitError::RawPointerNotAllowedInJs {
-                byte_offset: node.start,
-            });
+            return Err(JsEmitError::RawPointerNotAllowedInJs { byte_offset: node.start });
         } else if kind == SyntaxKind::ASM_EXPR {
-            return Err(JsEmitError::InlineAsmNotAllowedInJs {
-                byte_offset: node.start,
-            });
+            return Err(JsEmitError::InlineAsmNotAllowedInJs { byte_offset: node.start });
         } else if kind == SyntaxKind::UNION {
-            return Err(JsEmitError::UntaggedUnionNotAllowedInJs {
-                byte_offset: node.start,
-            });
+            return Err(JsEmitError::UntaggedUnionNotAllowedInJs { byte_offset: node.start });
         } else if kind == SyntaxKind::EXTERN_BLOCK {
-            return Err(JsEmitError::ExternBlockNotAllowedInJs {
-                byte_offset: node.start,
-            });
+            return Err(JsEmitError::ExternBlockNotAllowedInJs { byte_offset: node.start });
         } else if kind == SyntaxKind::MACRO_CALL {
-            let segment = node.first_child
+            let segment = node
+                .first_child
                 .and_then(|first| find_direct_path(cst, first))
                 .and_then(|path| last_path_segment(cst, path));
             if let Some(seg) = segment {
                 let name = seg_ident_name(cst, seg);
                 let ident = name.strip_prefix("r#").unwrap_or(name);
                 if matches!(ident, "asm" | "global_asm" | "naked_asm") {
-                    return Err(JsEmitError::InlineAsmNotAllowedInJs {
-                        byte_offset: node.start,
-                    });
+                    return Err(JsEmitError::InlineAsmNotAllowedInJs { byte_offset: node.start });
                 }
             }
         } else if kind == SyntaxKind::ERROR {
-            return Err(JsEmitError::ParseError {
-                byte_offset: node.start,
-            });
+            return Err(JsEmitError::ParseError { byte_offset: node.start });
         }
     }
 

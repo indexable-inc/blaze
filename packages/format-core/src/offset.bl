@@ -102,19 +102,17 @@ pub enum Unfit {
 impl fmt::Display for Unfit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Unfit::Forward { field_at, target_at } => write!(
-                f,
-                "a reference at byte {field_at} to byte {target_at}, which is not written before it"
-            ),
+            Unfit::Forward { field_at, target_at } => {
+                write!(f, "a reference at byte {field_at} to byte {target_at}, which is not written before it")
+            }
             Unfit::Far { field_at, target_at, offset } => write!(
                 f,
                 "a reference at byte {field_at} to byte {target_at}: {} bytes back is past an offset of {offset}",
                 field_at.abs_diff(*target_at)
             ),
-            Unfit::Long { field_at, len, offset } => write!(
-                f,
-                "a slice at byte {field_at} of {len} values: past the length of an offset of {offset}"
-            ),
+            Unfit::Long { field_at, len, offset } => {
+                write!(f, "a slice at byte {field_at} of {len} values: past the length of an offset of {offset}")
+            }
         }
     }
 }
@@ -124,11 +122,7 @@ impl core::error::Error for Unfit {}
 /// The offset from a field at `field_at` back to a target at `target_at`, both from the
 /// buffer's start: `strict` when the target must be strictly before the field (a [`Rel`],
 /// whose offset 0 means none).
-pub(crate) fn offset_between<O: Offset>(
-    field_at: u64,
-    target_at: u64,
-    strict: bool,
-) -> Result<O, Unfit> {
+pub(crate) fn offset_between<O: Offset>(field_at: u64, target_at: u64, strict: bool) -> Result<O, Unfit> {
     let forward = match strict {
         true => target_at >= field_at,
         false => target_at > field_at,

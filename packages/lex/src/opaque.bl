@@ -65,10 +65,7 @@ pub(crate) fn scan(text: &str, regex: bool, mut token_len: impl FnMut(&str) -> u
     if !bytes.starts_with(b"f\"") {
         return if regex { regex_literal(bytes) } else { None };
     }
-    let incomplete = |error| Some(Literal {
-        len: bytes.len(),
-        error: Some(error),
-    });
+    let incomplete = |error| Some(Literal { len: bytes.len(), error: Some(error) });
     let mut frames = [Frame::Text; MAX_STRINGS];
     let mut top = 0;
     let mut at = 2;

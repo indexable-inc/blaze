@@ -9,8 +9,8 @@
 //! told ([`App::with_chat_plan`]), and nothing until one was. An offscreen shot can stand one in
 //! (`HARNESS_NATIVE_SHOT_PLAN`, [`App::set_shot_plan`]).
 use super::pick::{TRACK_ALPHA, fill_of, set_fill};
-use super::*;
 use super::wire::PlanWindow;
+use super::*;
 use blaze_own::{DropWith, cap, replace_linear};
 
 /// The window the bar shows: the one nearest its limit, a refused one first, then one the agent warns of, then the most
@@ -33,7 +33,9 @@ pub(super) fn words(w: &PlanWindow) -> String {
 /// `Opus week` Opus weekly, `3d` the 3-day window; any other as it is.
 fn long_name(name: &str) -> String {
     let count = |unit: char, word: &str| {
-        name.strip_suffix(unit).filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).map(|n| format!("{n}-{word} window"))
+        name.strip_suffix(unit)
+            .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            .map(|n| format!("{n}-{word} window"))
     };
     match name {
         "week" => "Weekly".to_owned(),
@@ -144,7 +146,14 @@ fn tone_of(w: &PlanWindow) -> &'static str {
 /// The plan meter in `slot` (the status bar's `plan`) for `windows` (none: no meter, no room), as agent kind `agent`'s
 /// maker counts them, at unix second `now`: the shown window's bar filling in its tone over a track of `ink` faintly,
 /// its words in its tone (`worded`; else the bar alone, the words leading its tooltip), the tooltip saying every window.
-pub(in crate::app) fn fill_plan(slot: View<'_>, windows: &[PlanWindow], agent: &str, ink: Fill, now: u64, worded: bool) {
+pub(in crate::app) fn fill_plan(
+    slot: View<'_>,
+    windows: &[PlanWindow],
+    agent: &str,
+    ink: Fill,
+    now: u64,
+    worded: bool,
+) {
     let w = slot.entity().world();
     view::for_each_of(slot, shown(windows).map(|s| ("plan", "hn.ChatPlan", s)), |v, s, _| {
         let tone = fill_of(w, tone_of(s));
@@ -159,7 +168,10 @@ pub(in crate::app) fn fill_plan(slot: View<'_>, windows: &[PlanWindow], agent: &
             set_fill(p, tone);
         }
         let Some(track) = v.part("track") else { return };
-        set_fill(track, Fill { dark: Rgba { a: TRACK_ALPHA, ..ink.dark }, light: Rgba { a: TRACK_ALPHA, ..ink.light } });
+        set_fill(
+            track,
+            Fill { dark: Rgba { a: TRACK_ALPHA, ..ink.dark }, light: Rgba { a: TRACK_ALPHA, ..ink.light } },
+        );
         let Some(size) = track.entity().try_cloned::<&Size>() else { return };
         let Some(bar) = track.part("fill") else { return };
         // As long as the share used, a dot (the bar's own height) at the least once any is used.
@@ -221,7 +233,13 @@ fn shot_plan(spec: &str, now: u64, alloc: super::wire::Al) -> Result<ShotPlan, S
         let later = if name == "5h" { 2 * 3_600 } else { 3 * 86_400 };
         let name = super::wire::Str::from_str_in(name, alloc);
         with alloc = alloc.local() {
-            out.windows.push(PlanWindow { name, used, resets_at: now.checked_add(later), warn: limited || used >= PlanWindow::WARN, limited });
+            out.windows.push(PlanWindow {
+                name,
+                used,
+                resets_at: now.checked_add(later),
+                warn: limited || used >= PlanWindow::WARN,
+                limited,
+            });
         }
     }
     Ok(out)
@@ -246,9 +264,18 @@ mod tests {
     fn the_bar_shows_the_window_nearest_its_limit() {
         let name = |ws: &[PlanWindow]| shown(ws).map(|w| w.name.as_str().to_owned());
         assert_eq!(name(&[]), None);
-        assert_eq!(name(&[window("5h", 0.08, false, false), window("week", 0.79, true, false)]).as_deref(), Some("week"));
-        assert_eq!(name(&[window("5h", 0.62, false, false), window("week", 0.41, false, false)]).as_deref(), Some("5h"));
-        assert_eq!(name(&[window("5h", 0.9, false, false), window("week", 0.76, true, false)]).as_deref(), Some("week"));
+        assert_eq!(
+            name(&[window("5h", 0.08, false, false), window("week", 0.79, true, false)]).as_deref(),
+            Some("week")
+        );
+        assert_eq!(
+            name(&[window("5h", 0.62, false, false), window("week", 0.41, false, false)]).as_deref(),
+            Some("5h")
+        );
+        assert_eq!(
+            name(&[window("5h", 0.9, false, false), window("week", 0.76, true, false)]).as_deref(),
+            Some("week")
+        );
         assert_eq!(name(&[window("5h", 1.0, true, true), window("week", 0.95, true, false)]).as_deref(), Some("5h"));
         assert_eq!(name(&[window("5h", 0.0, false, false), window("week", 0.0, false, false)]).as_deref(), Some("5h"));
     }
@@ -259,14 +286,24 @@ mod tests {
         assert_eq!(words(&window("week", 0.786, true, false)), "79% of week");
         assert_eq!(words(&window("5h", 0.08, false, false)), "8% of 5h");
         assert_eq!(words(&window("week", 1.2, true, true)), "100% of week");
-        assert_eq!((long_name("5h"), long_name("week"), long_name("Opus week"), long_name("3d")), ("5-hour window".into(), "Weekly".into(), "Opus weekly".into(), "3-day window".into()));
+        assert_eq!(
+            (long_name("5h"), long_name("week"), long_name("Opus week"), long_name("3d")),
+            ("5-hour window".into(), "Weekly".into(), "Opus weekly".into(), "3-day window".into())
+        );
     }
 
     /// Resets in plain words: the time alone today, tomorrow by name, a weekday within the week, a date past it; the
     /// tooltip says every window and whose plan it is.
     #[test]
     fn resets_in_plain_words() {
-        let at = |day: i32, wday: usize, hour: i32, min: i32| Clock { day: i64::from(day), wday, mon: 10, mday: 9 + (day - 100), hour, min };
+        let at = |day: i32, wday: usize, hour: i32, min: i32| Clock {
+            day: i64::from(day),
+            wday,
+            mon: 10,
+            mday: 9 + (day - 100),
+            hour,
+            min,
+        };
         let now = at(100, 1, 11, 0);
         assert_eq!(reset_words(at(100, 1, 15, 10), now), "at 3:10 pm");
         assert_eq!(reset_words(at(101, 2, 9, 0), now), "tomorrow at 9 am");
@@ -277,11 +314,13 @@ mod tests {
             PlanWindow { resets_at: Some(1), ..window("5h", 0.08, false, false) },
             PlanWindow { resets_at: Some(2), ..window("week", 0.79, true, false) },
         ];
-        let local = |s: u64| Some(match s {
-            1 => at(100, 1, 15, 10),
-            2 => at(104, 5, 16, 0),
-            _ => now,
-        });
+        let local = |s: u64| {
+            Some(match s {
+                1 => at(100, 1, 15, 10),
+                2 => at(104, 5, 16, 0),
+                _ => now,
+            })
+        };
         assert_eq!(
             tip(&ws, "claude", 0, local),
             "5-hour window 8%, resets at 3:10 pm \u{b7} Weekly 79%, resets Fri 4 pm\nYour account's Claude plan, shared by all its chats: not this chat's alone"
@@ -292,7 +331,10 @@ mod tests {
     #[test]
     fn a_shot_stands_in_a_plan() -> Result<(), String> {
         let ws = shot_plan("5h=0.08,week=0.79", 1_000, a())?;
-        assert_eq!(ws.windows.as_slice().iter().map(|w| (w.name.as_str(), w.warn, w.limited, w.resets_at)).collect::<Vec<_>>(), [("5h", false, false, Some(8_200)), ("week", true, false, Some(260_200))]);
+        assert_eq!(
+            ws.windows.as_slice().iter().map(|w| (w.name.as_str(), w.warn, w.limited, w.resets_at)).collect::<Vec<_>>(),
+            [("5h", false, false, Some(8_200)), ("week", true, false, Some(260_200))]
+        );
         assert!(shot_plan("week=1!", 0, a())?.windows.as_slice().first().is_some_and(|w| w.limited));
         let error = blaze_assert::test_asserts::expect_err(shot_plan("5h=0.2,week=bad", 0, a()));
         assert!(error.contains(&blaze_assert::test_asserts::expect_err("bad".parse::<f64>()).to_string()));

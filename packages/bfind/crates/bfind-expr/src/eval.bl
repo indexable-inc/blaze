@@ -36,15 +36,9 @@ pub enum LeafPred<'q, 'a> {
         max_slop: u16,
         boost: f32,
     },
-    Regex {
-        field: Option<FieldKind>,
-        pattern: &'q str,
-        case_insensitive: bool,
-    },
+    Regex { field: Option<FieldKind>, pattern: &'q str, case_insensitive: bool },
     Range(RangeFilter),
-    SimilarTo {
-        path: &'q str,
-    },
+    SimilarTo { path: &'q str },
 }
 
 impl<'q, 'a> LeafPred<'q, 'a> {
@@ -62,8 +56,9 @@ impl<'q, 'a> LeafPred<'q, 'a> {
     pub fn as_file_kind(&self) -> Option<FileKind> {
         match *self {
             Self::Term { field: Some(FieldKind::Kind), lower, .. } => FileKind::parse(lower),
-            Self::Term { .. } | Self::Phrase { .. } | Self::Regex { .. }
-            | Self::Range(_) | Self::SimilarTo { .. } => None,
+            Self::Term { .. } | Self::Phrase { .. } | Self::Regex { .. } | Self::Range(_) | Self::SimilarTo { .. } => {
+                None
+            }
         }
     }
 }
@@ -100,11 +95,7 @@ pub fn eval_bool_expr<'q, 'a>(
     Ok(eval_inner(expr, None, &predicate))
 }
 
-fn eval_inner<'q, 'a, F>(
-    expr: &'q QueryExpr<'a>,
-    active_field: Option<FieldKind>,
-    predicate: &F,
-) -> bool
+fn eval_inner<'q, 'a, F>(expr: &'q QueryExpr<'a>, active_field: Option<FieldKind>, predicate: &F) -> bool
 where
     F: Fn(&LeafPred<'q, 'a>) -> bool,
 {
@@ -113,24 +104,18 @@ where
         QueryExpr::Or(items) => items.iter().any(|item| eval_inner(item, active_field, predicate)),
         QueryExpr::Not(inner) => !eval_inner(inner, active_field, predicate),
         QueryExpr::Field { field, inner } => eval_inner(inner, Some(*field), predicate),
-        QueryExpr::Term {
-            raw,
-            lower,
-            anchor_idx,
-            anchor_lo,
-            anchor_hi,
-            fuzzy_max_dist,
-            boost,
-        } => predicate(&LeafPred::Term {
-            field: active_field,
-            raw: raw.as_str(),
-            lower: lower.as_str(),
-            anchor_idx: *anchor_idx,
-            anchor_lo: *anchor_lo,
-            anchor_hi: *anchor_hi,
-            fuzzy_max_dist: *fuzzy_max_dist,
-            boost: *boost,
-        }),
+        QueryExpr::Term { raw, lower, anchor_idx, anchor_lo, anchor_hi, fuzzy_max_dist, boost } => {
+            predicate(&LeafPred::Term {
+                field: active_field,
+                raw: raw.as_str(),
+                lower: lower.as_str(),
+                anchor_idx: *anchor_idx,
+                anchor_lo: *anchor_lo,
+                anchor_hi: *anchor_hi,
+                fuzzy_max_dist: *fuzzy_max_dist,
+                boost: *boost,
+            })
+        }
         QueryExpr::Phrase { words, raw, raw_lower, max_slop, boost } => predicate(&LeafPred::Phrase {
             field: active_field,
             words: words.as_slice(),
@@ -201,23 +186,12 @@ pub fn extract_positive_terms<'a>(
     extract_inner(expr, alloc).map_err(|source| ParseError::AllocationFailed { offset: 0, source })
 }
 
-fn extract_inner<'a>(
-    expr: &QueryExpr<'_>,
-    alloc: SharedAlloc<'a>,
-) -> Result<PositiveTerms<'a>, AllocFailure> {
+fn extract_inner<'a>(expr: &QueryExpr<'_>, alloc: SharedAlloc<'a>) -> Result<PositiveTerms<'a>, AllocFailure> {
     let mut literals: GuardedVec<'a, PositiveLiteral<'a>> = GuardedVec::new_in(alloc);
     let mut trigram_set: Set<[u8; 3], FixedState, SharedAlloc<'a>> =
         Set::try_new(SetOpts { hasher: FixedState, alloc, capacity: None })?;
 
-    let dnf_clauses = collect_positive(
-        expr,
-        None,
-        false,
-        true,
-        alloc,
-        &mut literals,
-        &mut trigram_set,
-    )?;
+    let dnf_clauses = collect_positive(expr, None, false, true, alloc, &mut literals, &mut trigram_set)?;
 
     let mut trigrams = GuardedVec::try_with_capacity_in(trigram_set.len(), alloc)?;
     for tri in trigram_set.iter() {
@@ -241,24 +215,12 @@ fn collect_positive<'a>(
     trigram_set: &mut Set<[u8; 3], FixedState, SharedAlloc<'a>>,
 ) -> Result<Dnf<'a>, AllocFailure> {
     match expr {
-        QueryExpr::Not(inner) => collect_positive(
-            inner,
-            active_field,
-            !negated,
-            on_required_spine,
-            alloc,
-            literals,
-            trigram_set,
-        ),
-        QueryExpr::Field { field, inner } => collect_positive(
-            inner,
-            Some(*field),
-            negated,
-            on_required_spine,
-            alloc,
-            literals,
-            trigram_set,
-        ),
+        QueryExpr::Not(inner) => {
+            collect_positive(inner, active_field, !negated, on_required_spine, alloc, literals, trigram_set)
+        }
+        QueryExpr::Field { field, inner } => {
+            collect_positive(inner, Some(*field), negated, on_required_spine, alloc, literals, trigram_set)
+        }
         // By De Morgan's law:
         //   positive AND  / negative OR  -> conjunction
         //   positive OR   / negative AND -> disjunction
@@ -332,9 +294,7 @@ fn collect_positive<'a>(
             dnf.try_push(clause).map_err(|err| err.why)?;
             Ok(dnf)
         }
-        QueryExpr::Regex { .. } | QueryExpr::Range(_) | QueryExpr::SimilarTo { .. } => {
-            trivial_true_dnf(alloc)
-        }
+        QueryExpr::Regex { .. } | QueryExpr::Range(_) | QueryExpr::SimilarTo { .. } => trivial_true_dnf(alloc),
     }
 }
 
@@ -350,15 +310,7 @@ fn collect_conjunction<'a>(
     let mut acc = trivial_true_dnf(alloc)?;
 
     for item in items {
-        let child_dnf = collect_positive(
-            item,
-            active_field,
-            negated,
-            on_required_spine,
-            alloc,
-            literals,
-            trigram_set,
-        )?;
+        let child_dnf = collect_positive(item, active_field, negated, on_required_spine, alloc, literals, trigram_set)?;
         // Extend each existing clause in place for a flat AND instead of
         // repeatedly copying the entire growing prefix into fresh storage.
         if let [clause] = child_dnf.as_slice() {
@@ -386,15 +338,7 @@ fn collect_disjunction<'a>(
     let mut acc = GuardedVec::new_in(alloc);
 
     for item in items {
-        let child_dnf = collect_positive(
-            item,
-            active_field,
-            negated,
-            false,
-            alloc,
-            literals,
-            trigram_set,
-        )?;
+        let child_dnf = collect_positive(item, active_field, negated, false, alloc, literals, trigram_set)?;
         for clause in child_dnf {
             acc.try_push(clause).map_err(|err| err.why)?;
         }
@@ -403,18 +347,13 @@ fn collect_disjunction<'a>(
     Ok(acc)
 }
 
-fn trivial_true_dnf<'a>(
-    alloc: SharedAlloc<'a>,
-) -> Result<Dnf<'a>, AllocFailure> {
+fn trivial_true_dnf<'a>(alloc: SharedAlloc<'a>) -> Result<Dnf<'a>, AllocFailure> {
     let mut dnf = GuardedVec::new_in(alloc);
     dnf.try_push(GuardedVec::new_in(alloc)).map_err(|err| err.why)?;
     Ok(dnf)
 }
 
-fn single_literal_dnf<'a>(
-    lit_idx: usize,
-    alloc: SharedAlloc<'a>,
-) -> Result<Dnf<'a>, AllocFailure> {
+fn single_literal_dnf<'a>(lit_idx: usize, alloc: SharedAlloc<'a>) -> Result<Dnf<'a>, AllocFailure> {
     let mut clause = GuardedVec::new_in(alloc);
     clause.try_push(lit_idx).map_err(|err| err.why)?;
     let mut dnf = GuardedVec::new_in(alloc);
@@ -474,10 +413,7 @@ fn push_unique_sorted<'a>(vec: &mut GuardedVec<'a, usize>, val: usize) -> Result
     Ok(())
 }
 
-fn add_trigrams<'a>(
-    bytes: &[u8],
-    set: &mut Set<[u8; 3], FixedState, SharedAlloc<'a>>,
-) -> Result<(), AllocFailure> {
+fn add_trigrams<'a>(bytes: &[u8], set: &mut Set<[u8; 3], FixedState, SharedAlloc<'a>>) -> Result<(), AllocFailure> {
     for window in bytes.windows(3) {
         if let Ok(tri) = <[u8; 3]>::try_from(window) {
             set.try_get_or_insert_with(&tri, |key| *key)?;

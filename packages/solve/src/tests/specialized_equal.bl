@@ -49,11 +49,23 @@ fn left(a_to: u32, b_to: u32, spec: bool) -> Result<alloc::vec::Vec<Def>, Stop> 
     let rb = binding(&mut resps, b_to)?;
     let m = Merger { resps: &mut resps, vars: 1, bail: None };
     let mut cands = crate::guarded::guard(Vec::new(), alloc);
-    with alloc = alloc { cands.0.push(Done { cand: Cand::new(Source::Impl(TRUSTED_LEN_IMPL), Rule::Certain(Certainty::Yes)), resp: ra }); }
-    with alloc = alloc { cands.0.push(Done { cand: Cand::new(Source::Impl(ITERATOR_IMPL), Rule::Certain(Certainty::Yes)), resp: rb }); }
-    let mut specializes = |a: Def, b: Def| -> Result<bool, Stop> { Ok(spec && a == TRUSTED_LEN_IMPL && b == ITERATOR_IMPL) };
-    filter_specialized_impls(&m, TypingMode::Analysis, InferenceConstraints::NotAllowed, &mut cands.0, &mut specializes)?;
-    Ok(cands.0
+    with alloc = alloc {
+        cands.0.push(Done { cand: Cand::new(Source::Impl(TRUSTED_LEN_IMPL), Rule::Certain(Certainty::Yes)), resp: ra });
+    }
+    with alloc = alloc {
+        cands.0.push(Done { cand: Cand::new(Source::Impl(ITERATOR_IMPL), Rule::Certain(Certainty::Yes)), resp: rb });
+    }
+    let mut specializes =
+        |a: Def, b: Def| -> Result<bool, Stop> { Ok(spec && a == TRUSTED_LEN_IMPL && b == ITERATOR_IMPL) };
+    filter_specialized_impls(
+        &m,
+        TypingMode::Analysis,
+        InferenceConstraints::NotAllowed,
+        &mut cands.0,
+        &mut specializes,
+    )?;
+    Ok(cands
+        .0
         .iter()
         .map(|d| match d.cand.source {
             Source::Impl(i) => i,
@@ -78,7 +90,11 @@ fn an_equal_response_lets_the_specializing_impl_drop_the_general() -> Result<(),
 /// the guess "the specializing impl applies"): both stay, and the merge bails.
 #[test]
 fn a_different_binding_response_keeps_both() -> Result<(), Stop> {
-    assert_eq!(left(7, 9, true)?, alloc::vec![TRUSTED_LEN_IMPL, ITERATOR_IMPL], "different responses: nothing dropped under NotAllowed");
+    assert_eq!(
+        left(7, 9, true)?,
+        alloc::vec![TRUSTED_LEN_IMPL, ITERATOR_IMPL],
+        "different responses: nothing dropped under NotAllowed"
+    );
     Ok(())
 }
 

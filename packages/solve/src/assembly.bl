@@ -19,7 +19,7 @@ use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, Vec};
 
 use crate::error::{ParamHead, SolveError, Stop};
-use crate::facts::{AdtDef, Ask, AssocDef, FnSigDef, ImplHeader, ImplSet, OpaqueDef, Portable, Read, TraitDef, Facts};
+use crate::facts::{AdtDef, Ask, AssocDef, Facts, FnSigDef, ImplHeader, ImplSet, OpaqueDef, Portable, Read, TraitDef};
 use crate::fold::{self, Inst, Scratch};
 use crate::guarded::{Guarded, guard};
 use crate::term::{Certainty, Def, GoalSource, Lang, List, Pred, Shape, Ty, TyKind, TypingMode, VarKind};
@@ -212,7 +212,11 @@ impl<'a> SmallTys<'a> {
 
     #[inline]
     pub(crate) fn from_list_range<T: Tys>(
-        tys: &T, l: List, from: u32, to: u32, alloc: Alloc<'a>,
+        tys: &T,
+        l: List,
+        from: u32,
+        to: u32,
+        alloc: Alloc<'a>,
     ) -> Result<Self, SolveError> {
         let to = to.min(l.len);
         let mut items = Self::new_with_len(crate::index(to.saturating_sub(from)), alloc)?;
@@ -450,7 +454,14 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
 
     /// A bound of an instantiated alias. Its arguments include the associated item's own.
     #[track_caller]
-    pub(crate) fn import_alias_bound(&mut self, alias: Def, bound: u32, p: Portable<'_>, pred: Pred, args: List) -> Result<Pred, Stop> {
+    pub(crate) fn import_alias_bound(
+        &mut self,
+        alias: Def,
+        bound: u32,
+        p: Portable<'_>,
+        pred: Pred,
+        args: List,
+    ) -> Result<Pred, Stop> {
         #[cfg(test)]
         let args = crate::tests::plant::head_args(args);
         self.import_pred(p, pred, args).map_err(|e| e.in_head(ParamHead::AliasBound { alias, bound }))
@@ -542,9 +553,17 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     }
 
     /// [`Cx::add_from`] under `bound` higher-ranked bound variables (`for<'a, ..>`).
-    pub fn add_bound_from(&mut self, source: GoalSource, pred: Pred, bound: u32, reach: Reach) -> Result<(), SolveError> {
+    pub fn add_bound_from(
+        &mut self,
+        source: GoalSource,
+        pred: Pred,
+        bound: u32,
+        reach: Reach,
+    ) -> Result<(), SolveError> {
         with alloc = self.alloc {
-            self.added.try_push(Added { source, pred, bound, via_only: false, reach }).map_err(|e| SolveError::Allocation(e.why))
+            self.added
+                .try_push(Added { source, pred, bound, via_only: false, reach })
+                .map_err(|e| SolveError::Allocation(e.why))
         }
     }
 
@@ -560,7 +579,9 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     pub fn add_via(&mut self, pred: Pred) -> Result<(), SolveError> {
         let reach = Reach::Nth(crate::error::row(self.added.len())?);
         with alloc = self.alloc {
-            self.added.try_push(Added { source: GoalSource::Misc, pred, bound: 0, via_only: true, reach }).map_err(|e| SolveError::Allocation(e.why))
+            self.added
+                .try_push(Added { source: GoalSource::Misc, pred, bound: 0, via_only: true, reach })
+                .map_err(|e| SolveError::Allocation(e.why))
         }
     }
 
@@ -631,7 +652,10 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
         let digest = self.langs.digests.get_mut(i).ok_or_else(bad)?;
         match *state {
             Some(d) => {
-                crate::facts::Log::note(self.reads, Read { question: crate::facts::Question::Lang(l), digest: *digest })?;
+                crate::facts::Log::note(
+                    self.reads,
+                    Read { question: crate::facts::Question::Lang(l), digest: *digest },
+                )?;
                 Ok(d)
             }
             None => {
@@ -652,7 +676,13 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
 /// The portable predicate `pred` of `p`, imported with `args` (`Cx::import_pred` outside a
 /// context).
 #[track_caller]
-pub(crate) fn import_pred<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, p: Portable<'_>, pred: Pred, args: &[Ty]) -> Result<Pred, SolveError> {
+pub(crate) fn import_pred<T: Tys>(
+    tys: &mut T,
+    s: &mut Scratch<'_>,
+    p: Portable<'_>,
+    pred: Pred,
+    args: &[Ty],
+) -> Result<Pred, SolveError> {
     let site = core::panic::Location::caller();
     let inst = Inst { args, bound: &[] };
     let pair = |tys: &mut T, s: &mut Scratch<'_>, a, b| -> Result<[Ty; 2], SolveError> {
@@ -768,7 +798,9 @@ pub fn filter_specialized_impls(
     }
     for (i, row) in cands.iter().enumerate() {
         let Source::Impl(a) = row.cand.source else {
-            with alloc = storage { keep.0.push(true); }
+            with alloc = storage {
+                keep.0.push(true);
+            }
             continue;
         };
         let mut retain = true;
@@ -797,9 +829,13 @@ pub fn filter_specialized_impls(
             }
             j += 1;
         }
-        with alloc = storage { keep.0.push(retain); }
+        with alloc = storage {
+            keep.0.push(retain);
+        }
         if retain {
-            with alloc = storage { maximal.0.push((i, a)); }
+            with alloc = storage {
+                maximal.0.push((i, a));
+            }
         }
     }
     let mut flags = keep.0.iter();
@@ -848,8 +884,10 @@ impl Merger<'_, '_> {
     /// `try_merge_candidates` (solve/mod.rs).
     pub fn try_merge(&self, cands: &[Done]) -> Option<(crate::canon::RespId, MergeInfo)> {
         let (first, rest) = cands.split_first()?;
-        if let Some((i, candidate)) =
-            cands.iter().enumerate().find(|(_, c)| self.certainty(c.resp) == Certainty::Yes && self.no_constraints(c.resp))
+        if let Some((i, candidate)) = cands
+            .iter()
+            .enumerate()
+            .find(|(_, c)| self.certainty(c.resp) == Certainty::Yes && self.no_constraints(c.resp))
         {
             return Some((candidate.resp, MergeInfo::AlwaysApplicable(i)));
         }
@@ -902,17 +940,16 @@ impl Merger<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cand, Cx, Done, EnvId, Goal, InferenceConstraints, Langs, Merger, Rule, Source, Via,
-        filter_specialized_impls,
+        Cand, Cx, Done, EnvId, Goal, InferenceConstraints, Langs, Merger, Rule, Source, Via, filter_specialized_impls,
     };
-    use blaze_own::cap::Vec as CapVec;
-    use blaze_own::Vec;
     use crate::error::{SolveError, Stop};
     use crate::facts::Ask;
     use crate::fold::Scratch;
     use crate::guarded::guard;
     use crate::term::{Certainty, Def, Pred, TypingMode};
     use crate::tys::Tys;
+    use blaze_own::Vec;
+    use blaze_own::cap::Vec as CapVec;
 
     #[test]
     fn placeholder_universe_cannot_wrap_into_the_root() -> crate::testing::parse::Parsed<()> {
@@ -955,18 +992,28 @@ mod tests {
         let mut rows = guard(CapVec::new(), alloc);
         let row = |id| Done { cand: Cand::new(Source::Impl(Def(id)), Rule::Certain(Certainty::Yes)), resp };
         for id in 0..64 {
-            with alloc = alloc { rows.0.push(row(id)); }
+            with alloc = alloc {
+                rows.0.push(row(id));
+            }
         }
         let mut queries = 0;
-        filter_specialized_impls(&m, TypingMode::Analysis, InferenceConstraints::NotAllowed, &mut rows.0, &mut |a, b| {
-            queries += 1;
-            Ok(a.0 > b.0)
-        })?;
+        filter_specialized_impls(
+            &m,
+            TypingMode::Analysis,
+            InferenceConstraints::NotAllowed,
+            &mut rows.0,
+            &mut |a, b| {
+                queries += 1;
+                Ok(a.0 > b.0)
+            },
+        )?;
         assert_eq!(queries, 2 * 63);
         assert_eq!(rows.0.len(), 1);
         assert_eq!(rows.0[0].cand.source, Source::Impl(Def(63)));
 
-        with alloc = alloc { rows.0.push(row(64)); }
+        with alloc = alloc {
+            rows.0.push(row(64));
+        }
         filter_specialized_impls(&m, TypingMode::Analysis, InferenceConstraints::Allowed, &mut rows.0, &mut |_, _| {
             Ok(true)
         })?;

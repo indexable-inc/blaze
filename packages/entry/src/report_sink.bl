@@ -11,11 +11,11 @@ use core::{alloc::Allocator, fmt};
 
 use blaze_own::Vec;
 
-use blaze_telemetry::{Level, Report, TelemetryError};
-use blaze_path::Path;
-use blaze_runtime::cx::Cx;
 use blaze_file_system::{Content, Dir, Durable, FsError, ReadWrite};
 use blaze_output::out::{Out, OutError};
+use blaze_path::Path;
+use blaze_runtime::cx::Cx;
+use blaze_telemetry::{Level, Report, TelemetryError};
 
 /// The report's form.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -87,7 +87,12 @@ impl Sink {
 
     /// `report` written, its bytes made in `scratch` (the exit's frame). Refused for a report
     /// not finished.
-    pub fn write<A: Allocator + Copy, B: Allocator + Copy>(&self, cx: &Cx, report: &Report<A>, scratch: B) -> Result<(), SinkError> {
+    pub fn write<A: Allocator + Copy, B: Allocator + Copy>(
+        &self,
+        cx: &Cx,
+        report: &Report<A>,
+        scratch: B,
+    ) -> Result<(), SinkError> {
         if !report.finished() {
             return Err(SinkError::Report(TelemetryError::Unfinished));
         }
@@ -108,7 +113,10 @@ impl Sink {
 
 /// `report`'s text appended to `bytes`: what a sink writes as text, and what the runtime
 /// writes to standard error at exit (where no context is left to hand an `Out`).
-pub(crate) fn text_into<A: Allocator + Copy, B: Allocator>(report: &Report<A>, bytes: &mut Vec<u8, B>) -> Result<(), SinkError> {
+pub(crate) fn text_into<A: Allocator + Copy, B: Allocator>(
+    report: &Report<A>,
+    bytes: &mut Vec<u8, B>,
+) -> Result<(), SinkError> {
     if !report.finished() {
         return Err(SinkError::Report(TelemetryError::Unfinished));
     }

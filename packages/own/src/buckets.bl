@@ -150,9 +150,13 @@ impl<const K: usize> BucketCounts<K> {
         let mut sum = 0usize;
         for &count in &self.counts {
             let c = count.widen_to::<usize>();
-            sum = sum.checked_add(c).unwrap_or_else(|| crate::error::fail(
-                AllocFailure::CapacityOverflow { what: "BucketCounts::total", len: sum, additional: c }
-            ));
+            sum = sum.checked_add(c).unwrap_or_else(|| {
+                crate::error::fail(AllocFailure::CapacityOverflow {
+                    what: "BucketCounts::total",
+                    len: sum,
+                    additional: c,
+                })
+            });
         }
         sum
     }
@@ -237,11 +241,7 @@ impl<'a, T, const K: usize> BucketBuilder<'a, T, K> {
         if self.tagged.len() >= u32::MAX.widen_to::<usize>() {
             return Err(Refused {
                 value: item,
-                why: AllocFailure::CapacityOverflow {
-                    what: BUCKETS_WHAT,
-                    len: self.tagged.len(),
-                    additional: 1,
-                },
+                why: AllocFailure::CapacityOverflow { what: BUCKETS_WHAT, len: self.tagged.len(), additional: 1 },
             });
         }
         let Ok(tag) = u32::try_from(bucket) else {

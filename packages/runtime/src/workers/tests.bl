@@ -30,8 +30,8 @@ use blaze_rng::SplitMix64;
 use blaze_sim::{Broken, Config, NoPlant, Tape, check, controls};
 
 use super::{
-    Held, Limits, MOST_CALLERS, MOST_LEASE_ATTEMPTS, Slot, SlotOpts, WorkerId, Workers, WorkersError, WorkersOpts, WorkersPlant,
-    WorkersSetup, charge_wait,
+    Held, Limits, MOST_CALLERS, MOST_LEASE_ATTEMPTS, Slot, SlotOpts, WorkerId, Workers, WorkersError, WorkersOpts,
+    WorkersPlant, WorkersSetup, charge_wait,
 };
 use crate::io::{Io, Limits as IoLimits, SimWorld};
 
@@ -113,7 +113,8 @@ struct Task<'a> {
 }
 
 fn workers_for(models: u32, plant: CellPlant) -> Result<(Workers, Slot<Owned>, Slot<Mark>), Broken<CellBroken>> {
-    let setup = WorkersSetup { limits: Limits { most_workers: models, callers: 1, most_slots: 4 }, seed: Some(7), models: 0 };
+    let setup =
+        WorkersSetup { limits: Limits { most_workers: models, callers: 1, most_slots: 4 }, seed: Some(7), models: 0 };
     let refused = |error: super::WorkersError| Broken::Harness(format!("the stand-in's workers: {error}"));
     let mut opts = WorkersOpts::new(setup).map_err(refused)?;
     let alloc = blaze_own::testing::heap().shared();
@@ -127,7 +128,11 @@ fn workers_for(models: u32, plant: CellPlant) -> Result<(Workers, Slot<Owned>, S
         _ => WorkersPlant::None,
     };
     let mark: Slot<Mark> = opts.slot_planted(
-        SlotOpts { name: "test.mark", alloc, make: |worker: WorkerId, _alloc: Alloc<'_>| Mark { owner: worker.index(), value: 0 } },
+        SlotOpts {
+            name: "test.mark",
+            alloc,
+            make: |worker: WorkerId, _alloc: Alloc<'_>| Mark { owner: worker.index(), value: 0 },
+        },
         reused,
     );
     let workers = Workers::new(opts).map_err(refused)?;
@@ -209,7 +214,9 @@ fn hop(tape: &Tape, plant: CellPlant) -> Result<(), Broken<CellBroken>> {
     drop(tasks);
     let mut waited_ns = 0u64;
     for worker in 0..models {
-        let mut held = workers.hold(workers.pool_worker(worker)).map_err(|busy| Broken::Harness(format!("{busy:?} after the run")))?;
+        let mut held = workers
+            .hold(workers.pool_worker(worker))
+            .map_err(|busy| Broken::Harness(format!("{busy:?} after the run")))?;
         waited_ns += held.worker().meter().waits().total().1;
     }
     if work_ns + waited_ns != elapsed_ns {
@@ -250,7 +257,8 @@ fn count_driver(cx: &crate::Cx, words: Slot<WordCounts>, text: &str) -> u32 {
 
 #[test]
 fn a_driver_lends_its_core_the_workers_buffer() {
-    let mut opts = WorkersOpts::new(WorkersSetup { limits: Limits::SHIPPED, seed: Some(7), models: 4 }).expect("the workers' reservation");
+    let mut opts = WorkersOpts::new(WorkersSetup { limits: Limits::SHIPPED, seed: Some(7), models: 4 })
+        .expect("the workers' reservation");
     let words: Slot<WordCounts> = opts.slot(SlotOpts {
         name: "test.words",
         alloc: blaze_own::testing::heap().shared(),
@@ -376,7 +384,11 @@ fn caller_lease_boundaries_and_limit_checks() {
 
     // Zero callers is refused.
     assert!(matches!(
-        WorkersOpts::new(WorkersSetup { limits: Limits { most_workers: 1, callers: 0, most_slots: 0 }, seed: None, models: 0 }),
+        WorkersOpts::new(WorkersSetup {
+            limits: Limits { most_workers: 1, callers: 0, most_slots: 0 },
+            seed: None,
+            models: 0
+        }),
         Err(WorkersError::LimitZero { limit: "Limits::callers" })
     ));
 
@@ -494,12 +506,9 @@ fn lease_sim(tape: &Tape, plant: LeasePlant) -> Result<(), Broken<LeaseBroken>> 
     let most_workers = 1 + u32::try_from(tape.below(8, "most_workers")).unwrap_or(0);
     let models = u32::try_from(tape.below(4, "models")).unwrap_or(0);
     let first = most_workers + models;
-    let workers = Workers::bare(WorkersSetup {
-        limits: Limits { most_workers, callers, most_slots: 0 },
-        seed: None,
-        models,
-    })
-    .map_err(|error| Broken::Harness(format!("workers setup: {error}")))?;
+    let workers =
+        Workers::bare(WorkersSetup { limits: Limits { most_workers, callers, most_slots: 0 }, seed: None, models })
+            .map_err(|error| Broken::Harness(format!("workers setup: {error}")))?;
 
     let wp = to_workers_plant(plant);
     let mut held = StdVec::new();
@@ -700,7 +709,9 @@ fn run_concurrent_lease_contention(seed: u64, callers: u32, plant: LeasePlant) -
             let barrier = &barrier_b;
             let failed = &failed;
             handles.push(scope.spawn(move || {
-                let mut rng = SplitMix64::new(seed.wrapping_add(1) ^ (u64::try_from(tid).unwrap().wrapping_mul(0xBF58_476D_1CE4_E5B9)));
+                let mut rng = SplitMix64::new(
+                    seed.wrapping_add(1) ^ (u64::try_from(tid).unwrap().wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                );
                 let mut held: StdVec<super::Lease> = StdVec::with_capacity(over_quota);
                 let mut broken: Option<LeaseBroken> = None;
                 barrier.wait();
@@ -857,7 +868,8 @@ fn contended_lease_returns_callers_contended_and_rolls_back_reservation() {
 
     // Prove zero leaked capacity: all 130 caller slots remain leaseable, and the 131st fails with
     // `CallersTaken { most: 130 }`.
-    let leases: StdVec<_> = (0..CALLERS).map(|_| workers.lease().expect("all 130 slots available after rollback")).collect();
+    let leases: StdVec<_> =
+        (0..CALLERS).map(|_| workers.lease().expect("all 130 slots available after rollback")).collect();
     assert!(matches!(workers.lease(), Err(WorkersError::CallersTaken { most: CALLERS })));
     drop(leases);
 }

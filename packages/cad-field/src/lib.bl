@@ -21,7 +21,10 @@
 #![forbid(unsafe_code)]
 
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
-use core::simd::{Simd, num::{SimdFloat, SimdInt, SimdUint}};
+use core::simd::{
+    Simd,
+    num::{SimdFloat, SimdInt, SimdUint},
+};
 
 #[inline]
 fn idx(value: u32) -> usize {
@@ -69,8 +72,9 @@ fn narrow(value: f64) -> f32 {
 type Buffers<T> = LinearGuard<T, fn(T)>;
 
 /// Work buffers never own linear elements. The guard covers early exits from field walks.
-fn work_vec<'a, T: Copy + 'a>(capacity: usize) -> Result<LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + 'a>, blaze_own::AllocFailure>
-using alloc: Alloc<'a> {
+fn work_vec<'a, T: Copy + 'a>(
+    capacity: usize,
+) -> Result<LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + 'a>, blaze_own::AllocFailure> using alloc: Alloc<'a> {
     // Bound the initial reservation in bytes, including for elements wider
     // than grid samples and for callers that raise Limits.
     const MAX_BYTES: usize = 1 << 30;
@@ -78,6 +82,7 @@ using alloc: Alloc<'a> {
     Ok(LinearGuard::new(Vec::try_with_capacity(capacity)?, move |v: Vec<T>| v.drop_with(alloc)))
 }
 
+mod corner;
 mod error;
 mod eval;
 mod font3d;
@@ -96,26 +101,27 @@ mod tape;
 #[cfg(test)]
 mod tests;
 
+pub use corner::PipeOpts;
 pub use error::{CadError, CompileError, DecodeError, EvalError, InspectError, Name, NodeKind, Value};
 pub use eval::{
-    Choice, Choices, Lanes, Points, Scratch, eval_box, eval_box_with, eval_grad, eval_grad_with, eval_grads, eval_grads_with, eval_point,
-    eval_points, eval_points_with, simplify, simplify_with, try_eval_point, try_eval_grad,
+    Choice, Choices, Lanes, Points, Scratch, eval_box, eval_box_with, eval_grad, eval_grad_with, eval_grads,
+    eval_grads_with, eval_point, eval_points, eval_points_with, simplify, simplify_with, try_eval_grad, try_eval_point,
+};
+pub use font3d::Text3dOpts;
+pub use graph::{
+    AffineOpts, BendOpts, BlendOpts, BoxOpts, CapsuleOpts, CircularOpts, ConeOpts, CylinderOpts, DetailOpts,
+    EdgeSelect, EllipsoidOpts, ExtrudeOpts, Graph, GraphOpts, GridOpts, GuideRail, GuidedLoftOpts, GuidedStation,
+    GyroidOpts, HalfSpaceOpts, LoftOpts, MirrorOpts, OffsetOpts, Prof, ProfileOpts, RadiusProfile, RadiusStop,
+    RailPoint, RepeatOpts, RevolveOpts, RevolvePartOpts, RoundOpts, ScaleOpts, ShellOpts, Solid, SphereOpts, Station,
+    SuperellipsoidOpts, SweepArcOpts, SweepCrossSection, SweepFrame, SweepFramesOpts, SweepPolylineOpts, TaperOpts,
+    TorusOpts, TwistOpts, VariableBlendOpts, VariableOffsetOpts,
 };
 pub use inspect::{
     Bounds, BoundsOpts, Class, DistanceOpts, DistanceStopOpts, Gap, Hit, RayOpts, bounds, classify, distance_between,
     distance_between_stopping, ray, section,
 };
-pub use lower::{CompileOpts, compile};
-pub use tape::{INSTR_BYTES, Instr, Op, Tape, schema_digest};
-pub use graph::{
-    AffineOpts, BendOpts, BlendOpts, BoxOpts, CapsuleOpts, CircularOpts, ConeOpts, CylinderOpts, DetailOpts, EdgeSelect, EllipsoidOpts,
-    ExtrudeOpts, Graph, GraphOpts, GridOpts, GuideRail, GuidedLoftOpts, GuidedStation, GyroidOpts, HalfSpaceOpts, LoftOpts, MirrorOpts,
-    OffsetOpts, Prof, ProfileOpts, RadiusProfile, RadiusStop, RailPoint, RepeatOpts, RevolveOpts, RevolvePartOpts, RoundOpts, ScaleOpts,
-    ShellOpts, Solid, SphereOpts, Station, SuperellipsoidOpts, SweepArcOpts, SweepCrossSection, SweepFrame, SweepFramesOpts,
-    SweepPolylineOpts, TaperOpts, TorusOpts, TwistOpts, VariableBlendOpts, VariableOffsetOpts,
-};
 pub use level::{AtLeastInside, AtLeastOutside, Bound, Ex, Exact, Inside, Join, Level, Lipschitz, Outside, Weakens};
-pub use font3d::Text3dOpts;
+pub use lower::{CompileOpts, compile};
 pub use mech::{
     GearOpts, ProfileWithHoles, ThreadOpts, ThreadProfile, gear_outer_radius, gear_pitch_radius, gear_root_radius,
 };
@@ -123,7 +129,8 @@ pub use node::{Boolean, Detail, Digest, Edge, LoftContinuity, Node, NodeId, Prof
 pub use nurbs::{BezierCurve3, MAX_NURBS_DEGREE, NurbsCurve3, clamped_uniform_knots};
 pub use placement::{Axis, LINEAR_GRID, Placement};
 pub use plant::CadPlant;
-pub use profile::{Cubic, Point2, Profile, Segment};
+pub use profile::{Corner, Cubic, Point2, Profile, Segment};
+pub use tape::{INSTR_BYTES, Instr, Op, Tape, schema_digest};
 
 /// The bounds every table and walk of the crate keeps (rule 18): a graph, a compile, a decode
 /// and an inspection stop with a typed error at these, never grow past them.

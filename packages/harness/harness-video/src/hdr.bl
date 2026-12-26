@@ -63,17 +63,35 @@ impl Show for HdrError {
             }
             HdrError::Incomplete { status } => _ = out.str("P010 did not complete, Metal status ").int(*status),
             HdrError::InvalidDimensions { w, h } => {
-                out.str("invalid P010 size ").int(*w).byte(b'x').int(*h).str(" (expected positive even i32 dimensions)");
+                out.str("invalid P010 size ")
+                    .int(*w)
+                    .byte(b'x')
+                    .int(*h)
+                    .str(" (expected positive even i32 dimensions)");
             }
             HdrError::SourceSize { actual, w, h } => {
-                out.str("source is ").int(actual.0).byte(b'x').int(actual.1).str(", expected ").int(*w).byte(b'x').int(*h);
+                out.str("source is ")
+                    .int(actual.0)
+                    .byte(b'x')
+                    .int(actual.1)
+                    .str(", expected ")
+                    .int(*w)
+                    .byte(b'x')
+                    .int(*h);
             }
             HdrError::InvalidTexture { role, reason } => _ = out.str(role).str(" texture ").str(reason),
             HdrError::TextureFormat { role, actual, expected } => {
                 out.str(role).str(" texture format is ").debug(actual).str(", expected ").debug(expected);
             }
             HdrError::Planes { luma, chroma, w, h } => {
-                out.str("planes [(").int(luma.0).str(", ").int(luma.1).str("), (").int(chroma.0).str(", ").int(chroma.1);
+                out.str("planes [(")
+                    .int(luma.0)
+                    .str(", ")
+                    .int(luma.1)
+                    .str("), (")
+                    .int(chroma.0)
+                    .str(", ")
+                    .int(chroma.1);
                 out.str(")] for a ").int(*w).byte(b'x').int(*h).str(" frame (want luma ").int(*w).byte(b'x').int(*h);
                 out.str(", chroma ").int(w / 2).byte(b'x').int(h / 2).byte(b')');
             }
@@ -211,7 +229,8 @@ impl P010 {
         let f = lib.newFunctionWithName(&NSString::from_str("p010")).ok_or(HdrError::NoFunction)?;
         let pso = dev.newComputePipelineStateWithFunction_error(&f).map_err(HdrError::Pipeline)?;
         let queue = dev.newCommandQueue().ok_or(HdrError::NoQueue)?;
-        let top = dev.newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared).ok_or(HdrError::NoPeakBuffer)?;
+        let top =
+            dev.newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared).ok_or(HdrError::NoPeakBuffer)?;
         let word = peak_word(&top).ok_or(HdrError::NoPeakBuffer)?;
         // SAFETY: checked aligned, writable shared word in a new buffer with no other users.
         unsafe { word.write(0) };
@@ -256,7 +275,11 @@ impl P010 {
             }
             let flags = texture.usage();
             if !flags.is_empty() && !flags.contains(usage) {
-                let reason = if usage == MTLTextureUsage::ShaderRead { "requires ShaderRead usage" } else { "requires ShaderWrite usage" };
+                let reason = if usage == MTLTextureUsage::ShaderRead {
+                    "requires ShaderRead usage"
+                } else {
+                    "requires ShaderWrite usage"
+                };
                 return Err(HdrError::InvalidTexture { role, reason });
             }
         }
@@ -280,11 +303,7 @@ impl P010 {
             enc.setTexture_atIndex(Some(luma), 1);
             enc.setTexture_atIndex(Some(chroma), 2);
             enc.setBuffer_offset_atIndex(Some(&**top), 0, 0);
-            enc.setBytes_length_atIndex(
-                NonNull::from(&p).cast(),
-                core::mem::size_of::<Params>(),
-                1,
-            );
+            enc.setBytes_length_atIndex(NonNull::from(&p).cast(), core::mem::size_of::<Params>(), 1);
         }
         enc.dispatchThreads_threadsPerThreadgroup(
             MTLSize { width: w / 2, height: h / 2, depth: 1 },

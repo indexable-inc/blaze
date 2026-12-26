@@ -122,11 +122,7 @@ pub struct Guest<'a> {
 impl<'a> Guest<'a> {
     pub fn new(opts: GuestOpts<'a>) -> Guest<'a> {
         let frames = Frames { send: Vec::new(), answer: Vec::new() };
-        Guest {
-            wire: opts.wire,
-            phase: Phase::Ready,
-            frames: guard(frames, opts.alloc),
-        }
+        Guest { wire: opts.wire, phase: Phase::Ready, frames: guard(frames, opts.alloc) }
     }
 
     /// The caps checked when encoding requests and decoding replies.
@@ -166,10 +162,24 @@ impl<'a> Guest<'a> {
             Call::Hello { protocol } => Some(Expected::Hello(*protocol)),
             Call::Look { want, .. } => Some(Expected::Look(*want)),
             Call::Random { len } => Some(Expected::Random(*len)),
-            Call::Env { .. } | Call::EnvAll | Call::Args | Call::Cwd | Call::Clock { .. }
-            | Call::Write { .. } | Call::WriteFile { .. } | Call::SetLen { .. } | Call::CreateDir { .. }
-            | Call::Remove { .. } | Call::Rename { .. } | Call::Sleep { .. } | Call::Thread | Call::Socket
-            | Call::Spawn { .. } | Call::Bridge { .. } | Call::TrackEnv { .. } | Call::TrackPath { .. }
+            Call::Env { .. }
+            | Call::EnvAll
+            | Call::Args
+            | Call::Cwd
+            | Call::Clock { .. }
+            | Call::Write { .. }
+            | Call::WriteFile { .. }
+            | Call::SetLen { .. }
+            | Call::CreateDir { .. }
+            | Call::Remove { .. }
+            | Call::Rename { .. }
+            | Call::Sleep { .. }
+            | Call::Thread
+            | Call::Socket
+            | Call::Spawn { .. }
+            | Call::Bridge { .. }
+            | Call::TrackEnv { .. }
+            | Call::TrackPath { .. }
             | Call::Denied { .. } => Some(Expected::Kind(call.kind())),
         });
         Ok(())
@@ -224,15 +234,24 @@ pub fn fits(on: CallKind, answer: &Answer<'_>) -> bool {
         Answer::Random { .. } => on == K::Random,
         Answer::Done => matches!(
             on,
-            K::Write | K::WriteFile | K::SetLen | K::CreateDir | K::Remove | K::Rename | K::Sleep | K::TrackEnv | K::TrackPath
+            K::Write
+                | K::WriteFile
+                | K::SetLen
+                | K::CreateDir
+                | K::Remove
+                | K::Rename
+                | K::Sleep
+                | K::TrackEnv
+                | K::TrackPath
         ),
         Answer::Spawned { .. } => on == K::Spawn,
         Answer::Bridge { .. } => on == K::Bridge,
         Answer::Error(SysError::TooLarge) => !matches!(on, K::Hello | K::Clock | K::Sleep | K::TrackEnv),
         Answer::Error(SysError::Invalid) if on == K::Args => true,
-        Answer::Error(SysError::Invalid | SysError::NotFound | SysError::NotADir | SysError::IsADir
-            | SysError::ReadOnly | SysError::Unsupported | SysError::NoSpace | SysError::Exists | SysError::NotEmpty) =>
-            !matches!(on, K::Hello | K::EnvAll | K::Args | K::Cwd | K::Clock | K::Random | K::Sleep | K::TrackEnv),
+        Answer::Error(
+            SysError::Invalid | SysError::NotFound | SysError::NotADir | SysError::IsADir | SysError::ReadOnly
+            | SysError::Unsupported | SysError::NoSpace | SysError::Exists | SysError::NotEmpty,
+        ) => !matches!(on, K::Hello | K::EnvAll | K::Args | K::Cwd | K::Clock | K::Random | K::Sleep | K::TrackEnv),
     }
 }
 
@@ -244,7 +263,9 @@ mod tests {
     fn reply(guest: &mut Guest<'_>, answer: Answer<'_>) -> Result<(), GuestError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut frame = guard(Vec::new(), alloc);
-        with alloc = alloc { write_answer(&answer, &mut frame.0, guest.wire).unwrap(); }
+        with alloc = alloc {
+            write_answer(&answer, &mut frame.0, guest.wire).unwrap();
+        }
         let (body, _) = split_frame(&frame.0, guest.wire).unwrap().unwrap();
         guest.step(Nanos(0), GuestEvent::Frame(body))
     }

@@ -54,7 +54,10 @@ impl Kind {
 
     /// The kind of the test named `test` (a libtest path), by its last segment; `None` for a test
     /// not declared with [`kind_test!`](crate::kind_test).
-    #[blaze::limit(panic, trusted = "str::get(start..) returns Option and core::str::is_char_boundary's internal check never panics")]
+    #[blaze::limit(
+        panic,
+        trusted = "str::get(start..) returns Option and core::str::is_char_boundary's internal check never panics"
+    )]
     #[blaze::limit(alloc, block)]
     pub fn of_test(test: &str) -> Option<Kind> {
         let bytes = test.as_bytes();

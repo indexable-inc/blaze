@@ -3,8 +3,8 @@ use blaze_own::{Alloc, AllocFailure, Erased, FixedString};
 use blaze_sim::{Config, check};
 
 use crate::{
-    ConfigLimits, ConfigLoader, FrameCodec, FrameError, FrameLimits, List, LoadStep, Message,
-    RemoteCompletion, RemoteGitSummary, Text, glob_match, parse_config, parse_known_hosts,
+    ConfigLimits, ConfigLoader, FrameCodec, FrameError, FrameLimits, List, LoadStep, Message, RemoteCompletion,
+    RemoteGitSummary, Text, glob_match, parse_config, parse_known_hosts,
 };
 
 #[track_caller]
@@ -57,10 +57,7 @@ Host bastion
     let prod = with alloc = alloc { allocated(cfg.resolve("prod-api")) };
     assert_eq!(prod.user.as_ref().map(|s| s.as_str()), Some("deploy"));
     assert_eq!(prod.port, Some(2222));
-    assert_eq!(
-        prod.hostname.as_ref().map(|s| s.as_str()),
-        Some("prod-api.internal.example.com")
-    );
+    assert_eq!(prod.hostname.as_ref().map(|s| s.as_str()), Some("prod-api.internal.example.com"));
     assert_eq!(prod.proxy_jump.as_ref().map(|s| s.as_str()), Some("bastion"));
     assert_eq!(prod.forward_agent, Some(true));
 
@@ -235,10 +232,7 @@ fn bsh1_rejects_invalid_headers_and_trailing_payload() {
 
         let mut oversized = FrameCodec::new(FrameLimits { max_payload_bytes: 8 });
         oversized.push_bytes(b"BSH1\x09\0\0\0");
-        assert_eq!(
-            oversized.next_message(),
-            Err(FrameError::PayloadTooLarge { len: 9, max: 8 })
-        );
+        assert_eq!(oversized.next_message(), Err(FrameError::PayloadTooLarge { len: 9, max: 8 }));
 
         let mut trailing = FrameCodec::new(FrameLimits::SHIPPED);
         trailing.push_bytes(b"BSH1\x09\0\0\0\x0b");
@@ -376,16 +370,16 @@ fn bsh1_protocol_round_trips_chunked_stream() {
 fn round_trip() -> Result<(), FrameError> using alloc: Alloc<'_> {
     let mut wire = List::new();
 
-    let m1 = Message::Hello {
-        version: 1,
-        client_id: Text::try_from_str("blaze-shell").map_err(FrameError::Allocation)?,
-    };
+    let m1 =
+        Message::Hello { version: 1, client_id: Text::try_from_str("blaze-shell").map_err(FrameError::Allocation)? };
     let mut items = List::new();
-    items.try_push(RemoteCompletion {
-        label: Text::try_from_str("crates/").map_err(FrameError::Allocation)?,
-        detail: Text::try_from_str("dir").map_err(FrameError::Allocation)?,
-        is_dir: true,
-    }).map_err(FrameError::Allocation)?;
+    items
+        .try_push(RemoteCompletion {
+            label: Text::try_from_str("crates/").map_err(FrameError::Allocation)?,
+            detail: Text::try_from_str("dir").map_err(FrameError::Allocation)?,
+            is_dir: true,
+        })
+        .map_err(FrameError::Allocation)?;
     let m2 = Message::CompleteResp { req_id: 7, items };
     let m3 = Message::PromptResp {
         req_id: 9,

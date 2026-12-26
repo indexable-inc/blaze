@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 use blaze_machine::{
-    CancelAction, DriveError, DriveOpts, DurableCodec, DurableError, DurableHandlerError,
-    DurableJournal, DurableRecorder, DurableReplayHandler, DurableRequest, GraceBudget, Handler,
-    JournalKind, Machine, Perform, Request, SchemaHash, Stopped, Turn, drive,
+    CancelAction, DriveError, DriveOpts, DurableCodec, DurableError, DurableHandlerError, DurableJournal,
+    DurableRecorder, DurableReplayHandler, DurableRequest, GraceBudget, Handler, JournalKind, Machine, Perform,
+    Request, SchemaHash, Stopped, Turn, drive,
 };
 
 type Journal = DurableJournal<8, 16>;
@@ -132,10 +132,7 @@ impl DurableRequest for Byte {
         }
     }
 
-    fn deliver_owned<Out>(
-        owned: Self::OwnedAnswer,
-        deliver: impl FnOnce(Perform<Self::Answer<'_>>) -> Out,
-    ) -> Out {
+    fn deliver_owned<Out>(owned: Self::OwnedAnswer, deliver: impl FnOnce(Perform<Self::Answer<'_>>) -> Out) -> Out {
         deliver(Perform::Answered(owned))
     }
 }
@@ -270,9 +267,7 @@ fn fuel_and_journal_capacity_discard_without_a_live_submission() {
     );
     assert_eq!(
         drive(&mut rec, &mut (), Cleanup, DriveOpts { max_steps: 1 }),
-        Err(DriveError::Handler(DurableHandlerError::Durable(
-            DurableError::JournalFull { cap: 1 }
-        )))
+        Err(DriveError::Handler(DurableHandlerError::Durable(DurableError::JournalFull { cap: 1 })))
     );
     assert_eq!((live.calls, live.discarded, journal.len()), (0, 2, 0));
 }

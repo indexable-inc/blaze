@@ -77,11 +77,7 @@ pub struct WatchEvent {
 }
 
 impl WatchEvent {
-    pub const EMPTY: WatchEvent = WatchEvent {
-        token: WatchToken(0),
-        kind: WatchEventKind::NONE,
-        needs_rearm: false,
-    };
+    pub const EMPTY: WatchEvent = WatchEvent { token: WatchToken(0), kind: WatchEventKind::NONE, needs_rearm: false };
 }
 
 /// Typed failure from [`FsWatcher`] naming the exact operation and cause (Rule 19).
@@ -105,9 +101,7 @@ impl fmt::Display for WatchError {
             WatchError::Sys { op, errno } => {
                 write!(f, "fs_watch: `{op}` failed with errno {}", errno.raw())
             }
-            WatchError::Unsupported => {
-                f.write_str("fs_watch: OS file watcher is not built for this target")
-            }
+            WatchError::Unsupported => f.write_str("fs_watch: OS file watcher is not built for this target"),
         }
     }
 }
@@ -125,8 +119,7 @@ pub mod debounce {
     #![deny(blaze::sans_io_core)]
 
     use super::{
-        DEFAULT_MAX_LATENCY_NS, DEFAULT_QUIET_WINDOW_NS, MAX_DEBOUNCE_TOKENS, WatchEvent,
-        WatchEventKind, WatchToken,
+        DEFAULT_MAX_LATENCY_NS, DEFAULT_QUIET_WINDOW_NS, MAX_DEBOUNCE_TOKENS, WatchEvent, WatchEventKind, WatchToken,
     };
 
     /// Configuration for [`WatchDebouncer::new`].
@@ -139,10 +132,8 @@ pub mod debounce {
     }
 
     impl DebounceOpts {
-        pub const DEFAULT: DebounceOpts = DebounceOpts {
-            quiet_window_ns: DEFAULT_QUIET_WINDOW_NS,
-            max_latency_ns: DEFAULT_MAX_LATENCY_NS,
-        };
+        pub const DEFAULT: DebounceOpts =
+            DebounceOpts { quiet_window_ns: DEFAULT_QUIET_WINDOW_NS, max_latency_ns: DEFAULT_MAX_LATENCY_NS };
     }
 
     /// One coalesced token emitted when a debounce window closes.
@@ -155,12 +146,8 @@ pub mod debounce {
     }
 
     impl ChangedToken {
-        pub const EMPTY: ChangedToken = ChangedToken {
-            token: WatchToken(0),
-            kind: WatchEventKind::NONE,
-            needs_rearm: false,
-            coalesced_events: 0,
-        };
+        pub const EMPTY: ChangedToken =
+            ChangedToken { token: WatchToken(0), kind: WatchEventKind::NONE, needs_rearm: false, coalesced_events: 0 };
     }
 
     /// Bounded, deterministic, `#![no_std]` event debouncer.
@@ -327,7 +314,11 @@ pub use debounce::{ChangedToken, DebounceOpts, WatchDebouncer};
 
 // All three native watchers use the same bounded token table. Keep the
 // platform entry types local so their descriptors retain native ownership.
-#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), windows))]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    windows
+))]
 impl imp::FsWatcher {
     /// Number of currently watched paths.
     pub const fn len(&self) -> usize {
@@ -357,8 +348,7 @@ impl imp::FsWatcher {
     // Replacing an owned descriptor closes it (also removing EVFILT_VNODE).
     // inotify IDs need explicit removal, unless rearming reused the same ID.
     fn install_watch(&mut self, index: usize, entry: imp::WatchedEntry) -> Result<(), WatchError> {
-        let slot = self.entries.get_mut(index)
-            .ok_or(WatchError::Sys { op: "watch slot", errno: Errno::Inval })?;
+        let slot = self.entries.get_mut(index).ok_or(WatchError::Sys { op: "watch slot", errno: Errno::Inval })?;
         #[cfg(target_os = "linux")]
         if let Some(old) = slot.as_ref() {
             if old.wd != entry.wd {
@@ -401,10 +391,7 @@ impl imp::FsWatcher {
 mod imp {
     use core::mem::MaybeUninit;
 
-    use super::{
-        Errno, Fd, MAX_WATCHED_FDS, Path, Timespec, WatchError, WatchEvent, WatchEventKind,
-        WatchToken, io,
-    };
+    use super::{Errno, Fd, MAX_WATCHED_FDS, Path, Timespec, WatchError, WatchEvent, WatchEventKind, WatchToken, io};
 
     pub(super) struct WatchedEntry {
         // Keeping the descriptor open keeps the EVFILT_VNODE registration alive.
@@ -426,19 +413,13 @@ mod imp {
         .with(io::NoteFlags::DELETE)
         .with(io::NoteFlags::REVOKE);
 
-    const REARM_NOTES: io::NoteFlags = io::NoteFlags::RENAME
-        .with(io::NoteFlags::DELETE)
-        .with(io::NoteFlags::REVOKE);
+    const REARM_NOTES: io::NoteFlags = io::NoteFlags::RENAME.with(io::NoteFlags::DELETE).with(io::NoteFlags::REVOKE);
 
     impl FsWatcher {
         /// Opens a new `kqueue` instance for file watching.
         pub fn new() -> Result<FsWatcher, WatchError> {
             let kq = io::kqueue().map_err(|errno| WatchError::Sys { op: "kqueue", errno })?;
-            Ok(FsWatcher {
-                kq,
-                entries: [const { None }; MAX_WATCHED_FDS],
-                len: 0,
-            })
+            Ok(FsWatcher { kq, entries: [const { None }; MAX_WATCHED_FDS], len: 0 })
         }
 
         /// Underlying `kqueue` descriptor, ready for `POLLIN` whenever a vnode event is queued.
@@ -450,12 +431,8 @@ mod imp {
         pub fn watch_path(&mut self, path: Path<'_>, token: WatchToken) -> Result<(), WatchError> {
             let slot = self.watch_slot(token)?;
 
-            let fd = io::open(
-                path,
-                io::OpenFlags::EVTONLY.with(io::OpenFlags::CLOSE_ON_EXEC),
-                0,
-            )
-            .map_err(|errno| WatchError::Sys { op: "open(O_EVTONLY)", errno })?;
+            let fd = io::open(path, io::OpenFlags::EVTONLY.with(io::OpenFlags::CLOSE_ON_EXEC), 0)
+                .map_err(|errno| WatchError::Sys { op: "open(O_EVTONLY)", errno })?;
 
             let change = io::Kevent {
                 ident: usize::try_from(fd.fd().raw())
@@ -483,10 +460,7 @@ mod imp {
             if data != 0 {
                 let code = u16::try_from(data)
                     .map_err(|cause| WatchError::Sys { op: "kevent(receipt errno)", errno: crate::overflow(cause) })?;
-                return Err(WatchError::Sys {
-                    op: "kevent(EVFILT_VNODE)",
-                    errno: Errno::from_raw(code),
-                });
+                return Err(WatchError::Sys { op: "kevent(EVFILT_VNODE)", errno: Errno::from_raw(code) });
             }
 
             self.install_watch(slot, WatchedEntry { _fd: fd, token })
@@ -495,19 +469,15 @@ mod imp {
         /// Waits up to `timeout` for OS file-change events, writing up to `out.len()` events.
         ///
         /// Bounded by `timeout` (Rule 18). Returns `Ok(0)` on timeout. An interrupted poll cannot certify a clean queue.
-        pub fn wait(
-            &mut self,
-            timeout: Timespec,
-            out: &mut [WatchEvent],
-        ) -> Result<usize, WatchError> {
+        pub fn wait(&mut self, timeout: Timespec, out: &mut [WatchEvent]) -> Result<usize, WatchError> {
             if out.is_empty() {
                 return Ok(0);
             }
             const BATCH: usize = 64;
             let mut raw = [const { MaybeUninit::<io::Kevent>::uninit() }; BATCH];
             let cap = if out.len() < BATCH { out.len() } else { BATCH };
-            let raw_slice = raw.get_mut(..cap)
-                .ok_or(WatchError::Sys { op: "kevent(capacity)", errno: Errno::Overflow })?;
+            let raw_slice =
+                raw.get_mut(..cap).ok_or(WatchError::Sys { op: "kevent(capacity)", errno: Errno::Overflow })?;
             let events = match io::kevent_uninit(self.kq.fd(), &[], raw_slice, Some(timeout)) {
                 Ok(ev) => ev,
                 Err(errno) => return Err(WatchError::Sys { op: "kevent(wait)", errno }),
@@ -547,8 +517,8 @@ mod imp {
                     kind = kind.with(WatchEventKind::REVOKE);
                 }
                 let needs_rearm = (fflags.bits() & REARM_NOTES.bits()) != 0 || flags.contains(io::KeventFlags::EOF);
-                let dst = out.get_mut(written)
-                    .ok_or(WatchError::Sys { op: "kevent(output full)", errno: Errno::Overflow })?;
+                let dst =
+                    out.get_mut(written).ok_or(WatchError::Sys { op: "kevent(output full)", errno: Errno::Overflow })?;
                 *dst = WatchEvent { token: WatchToken(token), kind, needs_rearm };
                 written = written.saturating_add(1);
             }
@@ -559,10 +529,7 @@ mod imp {
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod imp {
-    use super::{
-        Errno, Fd, MAX_WATCHED_FDS, Path, Timespec, WatchError, WatchEvent, WatchEventKind,
-        WatchToken, io,
-    };
+    use super::{Errno, Fd, MAX_WATCHED_FDS, Path, Timespec, WatchError, WatchEvent, WatchEventKind, WatchToken, io};
 
     #[derive(Clone, Copy)]
     pub(super) struct WatchedEntry {
@@ -587,8 +554,7 @@ mod imp {
         .with(io::InotifyMask::MOVE_SELF)
         .with(io::InotifyMask::ATTRIB);
 
-    const LINUX_WRITE_MASK: io::InotifyMask =
-        io::InotifyMask::MODIFY.with(io::InotifyMask::CLOSE_WRITE);
+    const LINUX_WRITE_MASK: io::InotifyMask = io::InotifyMask::MODIFY.with(io::InotifyMask::CLOSE_WRITE);
     const LINUX_RENAME_MASK: io::InotifyMask =
         io::InotifyMask::MOVED_TO.with(io::InotifyMask::MOVED_FROM).with(io::InotifyMask::MOVE_SELF);
     const LINUX_REARM_MASK: io::InotifyMask = io::InotifyMask::DELETE_SELF
@@ -607,15 +573,9 @@ mod imp {
     impl FsWatcher {
         /// Opens a non-blocking, close-on-exec `inotify` instance.
         pub fn new() -> Result<FsWatcher, WatchError> {
-            let inotify = io::inotify_init1(
-                io::InotifyFlags::NONBLOCK.with(io::InotifyFlags::CLOSE_ON_EXEC),
-            )
-            .map_err(|errno| WatchError::Sys { op: "inotify_init1", errno })?;
-            Ok(FsWatcher {
-                inotify,
-                entries: [None; MAX_WATCHED_FDS],
-                len: 0,
-            })
+            let inotify = io::inotify_init1(io::InotifyFlags::NONBLOCK.with(io::InotifyFlags::CLOSE_ON_EXEC))
+                .map_err(|errno| WatchError::Sys { op: "inotify_init1", errno })?;
+            Ok(FsWatcher { inotify, entries: [None; MAX_WATCHED_FDS], len: 0 })
         }
 
         /// Underlying `inotify` descriptor, ready for `POLLIN` whenever events are queued.
@@ -654,11 +614,7 @@ mod imp {
         }
 
         /// Waits up to `timeout` via `poll` and drains queued inotify events into `out`.
-        pub fn wait(
-            &mut self,
-            timeout: Timespec,
-            out: &mut [WatchEvent],
-        ) -> Result<usize, WatchError> {
+        pub fn wait(&mut self, timeout: Timespec, out: &mut [WatchEvent]) -> Result<usize, WatchError> {
             if out.is_empty() {
                 return Ok(0);
             }
@@ -741,22 +697,20 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use super::{
-        Errno, Fd, MAX_WATCHED_FDS, Path, Timespec, WatchError, WatchEvent, WatchToken,
-    };
+    use super::{Errno, Fd, MAX_WATCHED_FDS, Path, Timespec, WatchError, WatchEvent, WatchToken};
     use crate::win_pure::parse_windows_notify_buffer;
     use crate::windows::{
-        Bool, Handle, OwnedHandle, WinError, u32_to_usize,
+        Bool, Handle, OwnedHandle, WinError,
         foundation::{ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, WAIT_FAILED, WAIT_TIMEOUT},
         fs::{
-            create_file, WideCStr, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
-            FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION,
-            FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+            FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+            FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW, WideCStr, create_file,
         },
         io::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         threading::{CreateEventW, WaitForMultipleObjects},
+        u32_to_usize,
     };
 
     const NOTIFY_FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
@@ -778,13 +732,17 @@ mod imp {
         pub(super) len: usize,
     }
 
-    #[blaze::limit(panic, trusted = "str::encode_utf16 on validated UTF-8 yields complete units; every destination access is checked")]
+    #[blaze::limit(
+        panic,
+        trusted = "str::encode_utf16 on validated UTF-8 yields complete units; every destination access is checked"
+    )]
     #[blaze::may(panic)]
     fn wide_path<'a>(bytes: &[u8], out: &'a mut [u16]) -> Result<WideCStr<'a>, WatchError> {
         let invalid = WatchError::Sys { op: "utf8_to_wide", errno: Errno::Inval };
         let too_long = WatchError::Sys { op: "utf8_to_wide", errno: Errno::NameTooLong };
         let text = core::str::from_utf8(bytes).map_err(|cause| {
-            let op = if cause.error_len().is_some() { "utf8_to_wide(invalid sequence)" } else { "utf8_to_wide(truncated)" };
+            let op =
+                if cause.error_len().is_some() { "utf8_to_wide(invalid sequence)" } else { "utf8_to_wide(truncated)" };
             WatchError::Sys { op, errno: Errno::Inval }
         })?;
         let mut len = 0usize;
@@ -813,10 +771,7 @@ mod imp {
     impl FsWatcher {
         /// Creates an empty table of `ReadDirectoryChangesW` directory watches.
         pub fn new() -> Result<FsWatcher, WatchError> {
-            Ok(FsWatcher {
-                entries: [const { None }; MAX_WATCHED_FDS],
-                len: 0,
-            })
+            Ok(FsWatcher { entries: [const { None }; MAX_WATCHED_FDS], len: 0 })
         }
 
         /// Windows uses events rather than POSIX file descriptors. Returns sentinel `-1`.
@@ -835,7 +790,8 @@ mod imp {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-            ).map_err(|err| WatchError::Sys { op: "CreateFileW(dir)", errno: err.to_errno() })?;
+            )
+            .map_err(|err| WatchError::Sys { op: "CreateFileW(dir)", errno: err.to_errno() })?;
             // SAFETY: `CreateFileW` returned a fresh handle owned by this entry.
             let dir = unsafe { OwnedHandle::from_raw(raw) };
             // SAFETY: null attributes and name request a private, unnamed manual-reset event.
@@ -860,11 +816,7 @@ mod imp {
         /// Issues bounded `ReadDirectoryChangesW` reads across watched directories, waits up to
         /// `timeout` for the first completion, cancels & drains every remaining request before
         /// returning, and decodes completed `FILE_NOTIFY_INFORMATION` records into `out`.
-        pub fn wait(
-            &mut self,
-            timeout: Timespec,
-            out: &mut [WatchEvent],
-        ) -> Result<usize, WatchError> {
+        pub fn wait(&mut self, timeout: Timespec, out: &mut [WatchEvent]) -> Result<usize, WatchError> {
             if out.is_empty() || self.len == 0 {
                 return Ok(0);
             }
@@ -903,16 +855,20 @@ mod imp {
             let mut armed = [false; MAX_WATCHED_FDS];
             let mut failure = None;
             let mut slot = 0usize;
-            while let (Some(entry), Some(buf), Some(flag)) = (
-                entries.get(slot), bufs.get(slot), armed.get_mut(slot),
-            ) {
+            while let (Some(entry), Some(buf), Some(flag)) = (entries.get(slot), bufs.get(slot), armed.get_mut(slot)) {
                 if let Some(entry) = entry {
                     // SAFETY: the DWORD-aligned buffer and OVERLAPPED are private to this
                     // slot, remain stationary, and are drained on every path below.
                     let ok = unsafe {
                         ReadDirectoryChangesW(
-                            entry.dir.handle(), buf.get().cast(), BUF_LENGTH, Bool::FALSE, NOTIFY_FILTER,
-                            core::ptr::null_mut(), ops.wrapping_add(slot), None,
+                            entry.dir.handle(),
+                            buf.get().cast(),
+                            BUF_LENGTH,
+                            Bool::FALSE,
+                            NOTIFY_FILTER,
+                            core::ptr::null_mut(),
+                            ops.wrapping_add(slot),
+                            None,
                         )
                     };
                     if !ok.is_true() {
@@ -929,9 +885,11 @@ mod imp {
 
             if failure.is_none() {
                 // SAFETY: the first count handles are distinct, live events owned by entries.
-                let result = unsafe { WaitForMultipleObjects(count, events.as_ptr(), Bool::FALSE, timeout_to_ms(timeout)) };
+                let result =
+                    unsafe { WaitForMultipleObjects(count, events.as_ptr(), Bool::FALSE, timeout_to_ms(timeout)) };
                 if result == WAIT_FAILED {
-                    failure = Some(WatchError::Sys { op: "WaitForMultipleObjects", errno: WinError::last().to_errno() });
+                    failure =
+                        Some(WatchError::Sys { op: "WaitForMultipleObjects", errno: WinError::last().to_errno() });
                 } else if result >= count && result != WAIT_TIMEOUT {
                     failure = Some(WatchError::Sys { op: "WaitForMultipleObjects(status)", errno: Errno::Io });
                 }
@@ -941,9 +899,7 @@ mod imp {
             // every final result, including these late writes, before releasing storage.
             let mut written = 0usize;
             let mut idx = 0usize;
-            while let (Some(entry), Some(buf), Some(&pending)) = (
-                entries.get(idx), bufs.get(idx), armed.get(idx),
-            ) {
+            while let (Some(entry), Some(buf), Some(&pending)) = (entries.get(idx), bufs.get(idx), armed.get(idx)) {
                 let ov = ops.wrapping_add(idx);
                 idx = idx.wrapping_add(1);
                 let Some(entry) = entry else { continue };
@@ -963,7 +919,8 @@ mod imp {
                 }
                 // SAFETY: each operation has a private event and both its storage
                 // and the byte count remain live until the synchronous wait returns.
-                let done = unsafe { GetOverlappedResult(entry.dir.handle(), ov, core::ptr::addr_of_mut!(bytes), Bool::TRUE) };
+                let done =
+                    unsafe { GetOverlappedResult(entry.dir.handle(), ov, core::ptr::addr_of_mut!(bytes), Bool::TRUE) };
                 if !done.is_true() {
                     let err = WinError::last();
                     if err.code() != ERROR_OPERATION_ABORTED || !cancelled.is_true() {
@@ -974,7 +931,8 @@ mod imp {
                 // SAFETY: GetOverlappedResult succeeded, so this slot is no longer live in the kernel.
                 let finished = unsafe { &*buf.get() };
                 let Some(slice) = finished.0.get(..u32_to_usize(bytes)) else {
-                    failure.get_or_insert(WatchError::Sys { op: "ReadDirectoryChangesW(size)", errno: Errno::Overflow });
+                    failure
+                        .get_or_insert(WatchError::Sys { op: "ReadDirectoryChangesW(size)", errno: Errno::Overflow });
                     continue;
                 };
                 // Zero bytes denotes dropped events. Decode to bounded scratch first so
@@ -982,7 +940,10 @@ mod imp {
                 let mut decoded = [WatchEvent::EMPTY; BUF_BYTES / 12];
                 let count = parse_windows_notify_buffer(slice, entry.token, &mut decoded);
                 if count == 0 || count > out.len().saturating_sub(written) {
-                    failure.get_or_insert(WatchError::Sys { op: "ReadDirectoryChangesW(overflow)", errno: Errno::Overflow });
+                    failure.get_or_insert(WatchError::Sys {
+                        op: "ReadDirectoryChangesW(overflow)",
+                        errno: Errno::Overflow,
+                    });
                     continue;
                 }
                 let mut pos = 0usize;
@@ -1002,7 +963,11 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), windows)))]
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    windows
+)))]
 mod imp {
     use super::{Fd, Path, Timespec, WatchError, WatchEvent, WatchToken};
 
@@ -1034,11 +999,7 @@ mod imp {
             false
         }
 
-        pub fn wait(
-            &mut self,
-            _timeout: Timespec,
-            _out: &mut [WatchEvent],
-        ) -> Result<usize, WatchError> {
+        pub fn wait(&mut self, _timeout: Timespec, _out: &mut [WatchEvent]) -> Result<usize, WatchError> {
             Err(WatchError::Unsupported)
         }
     }
@@ -1077,22 +1038,18 @@ mod tests {
         // Editor save burst for token 7 (write at t=10ms, rename at t=20ms, attrib at t=30ms)
         // interleaved with token 2 (write at t=15ms).
         let ms = |n: u64| n * 1_000_000;
-        assert!(deb.record(
-            WatchEvent { token: WatchToken(7), kind: WatchEventKind::WRITE, needs_rearm: false },
-            ms(10),
-        ));
-        assert!(deb.record(
-            WatchEvent { token: WatchToken(2), kind: WatchEventKind::WRITE, needs_rearm: false },
-            ms(15),
-        ));
-        assert!(deb.record(
-            WatchEvent { token: WatchToken(7), kind: WatchEventKind::RENAME, needs_rearm: true },
-            ms(20),
-        ));
-        assert!(deb.record(
-            WatchEvent { token: WatchToken(7), kind: WatchEventKind::ATTRIB, needs_rearm: false },
-            ms(30),
-        ));
+        assert!(
+            deb.record(WatchEvent { token: WatchToken(7), kind: WatchEventKind::WRITE, needs_rearm: false }, ms(10),)
+        );
+        assert!(
+            deb.record(WatchEvent { token: WatchToken(2), kind: WatchEventKind::WRITE, needs_rearm: false }, ms(15),)
+        );
+        assert!(
+            deb.record(WatchEvent { token: WatchToken(7), kind: WatchEventKind::RENAME, needs_rearm: true }, ms(20),)
+        );
+        assert!(
+            deb.record(WatchEvent { token: WatchToken(7), kind: WatchEventKind::ATTRIB, needs_rearm: false }, ms(30),)
+        );
 
         // Quiet deadline is last_event(30ms) + 40ms = 70ms (< first(10ms) + 250ms = 260ms).
         assert_eq!(deb.next_deadline_ns(), Some(ms(70)));
@@ -1125,16 +1082,12 @@ mod tests {
     #[blaze::may(panic, alloc)]
     fn debouncer_respects_max_latency_under_continuous_writes() {
         let ms = |n: u64| n * 1_000_000;
-        let mut deb = WatchDebouncer::new(DebounceOpts {
-            quiet_window_ns: ms(40),
-            max_latency_ns: ms(100),
-        });
+        let mut deb = WatchDebouncer::new(DebounceOpts { quiet_window_ns: ms(40), max_latency_ns: ms(100) });
         let mut t = ms(0);
         while t < ms(100) {
-            assert!(deb.record(
-                WatchEvent { token: WatchToken(1), kind: WatchEventKind::WRITE, needs_rearm: false },
-                t,
-            ));
+            assert!(
+                deb.record(WatchEvent { token: WatchToken(1), kind: WatchEventKind::WRITE, needs_rearm: false }, t,)
+            );
             let mut out = [ChangedToken::EMPTY; 4];
             assert_eq!(deb.drain_ready(t, &mut out), (0, false));
             t += ms(10);
@@ -1222,8 +1175,7 @@ mod tests {
         assert!(
             events[..n].iter().any(|e| {
                 e.token == WatchToken(10)
-                    && (e.kind.bits() & WatchEventKind::WRITE.with(WatchEventKind::EXTEND).bits())
-                        != 0
+                    && (e.kind.bits() & WatchEventKind::WRITE.with(WatchEventKind::EXTEND).bits()) != 0
             }),
             "expected WRITE/EXTEND event for token 10, got {:?}",
             &events[..n]

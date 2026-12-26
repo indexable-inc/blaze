@@ -8,8 +8,7 @@ use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, DropWith};
 use blaze_sh::lex::highlight;
 use blaze_sh::{
-    Bytes, ColDisplay, DateTime, PathKind, Record, Scoped, ShellError, Table, Value, format_relative_time,
-    line_col,
+    Bytes, ColDisplay, DateTime, PathKind, Record, Scoped, ShellError, Table, Value, format_relative_time, line_col,
 };
 use blaze_vim::{CursorShape, Mode as VimMode};
 use blaze_vt::color::Colors;
@@ -18,11 +17,10 @@ use blaze_vt::screen::CursorShape as VtCursor;
 use blaze_vt::style::{Color as VtColor, Rgb as VtRgb, Underline as VtUnderline};
 use blaze_vt::terminal::{Mode as VtMode, Terminal};
 
-use crate::{count_f32 as layout_count, pixel_count as layout_usize};
 use crate::blocks::{Block, BlockBody, BlockId, BlockStore, BranchId, TABLE_FOLD_ROWS};
 use crate::editor::{
-    COMPLETION_VISIBLE_ROWS, CommandPalette, CompletionKind, Editor, HISTORY_VISIBLE_ROWS,
-    LiveHint, PALETTE_VISIBLE_ROWS, clamp_char_boundary, round_up_char_boundary,
+    COMPLETION_VISIBLE_ROWS, CommandPalette, CompletionKind, Editor, HISTORY_VISIBLE_ROWS, LiveHint,
+    PALETTE_VISIBLE_ROWS, clamp_char_boundary, round_up_char_boundary,
 };
 use crate::icons::{Icon, draw_icon, icon_for_record_key};
 use crate::prompt::{GitFileStatus, PromptInfo};
@@ -30,12 +28,12 @@ use crate::svg_icons::icon_name_for_file;
 use crate::theme;
 use crate::tiling::{PaneId, SplitAxis, SplitHandle, SplitId, TabId};
 use crate::view::{
-    ActiveDrag, ActivePopover, CellMetrics, CursorTrail, DragPayload, HitAction, HitRect,
-    HoverKind, OutputNav, OutputVisualMode, Scene, TextFace, TextSelection, compute_text_selection,
-    extract_visual_lines, format_duration_ms, format_duration_ns, format_value_cell_at,
-    is_expandable_cell,
-    output_nav_geometry, truncate_chars, truncate_middle, wrap_lines,
+    ActiveDrag, ActivePopover, CellMetrics, CursorTrail, DragPayload, HitAction, HitRect, HoverKind, OutputNav,
+    OutputVisualMode, Scene, TextFace, TextSelection, compute_text_selection, extract_visual_lines, format_duration_ms,
+    format_duration_ns, format_value_cell_at, is_expandable_cell, output_nav_geometry, truncate_chars, truncate_middle,
+    wrap_lines,
 };
+use crate::{count_f32 as layout_count, pixel_count as layout_usize};
 
 pub const TOP_BAR_H: f32 = 34.0;
 pub const SIDEBAR_W: f32 = 240.0;
@@ -106,7 +104,8 @@ fn rgba_u8_to_f32(c: [u8; 4]) -> [f32; 4] {
 }
 
 fn dirty_count(status: &crate::prompt::GitStatusSummary) -> u32 {
-    status.conflicted
+    status
+        .conflicted
         .saturating_add(status.staged)
         .saturating_add(status.modified)
         .saturating_add(status.deleted)
@@ -120,7 +119,9 @@ fn symbol_display_width(sym: &str, h: f32) -> f32 {
     if let Some(reg) = crate::term_server::lookup_global_symbol(key) {
         return (f32::from(reg.width_cells.max(1)) * h).max(h);
     }
-    if let Some(reg) = sym.chars().next()
+    if let Some(reg) = sym
+        .chars()
+        .next()
         .filter(|ch| ch.len_utf8() == sym.len())
         .and_then(|ch| crate::term_server::lookup_global_codepoint(u32::from(ch)))
     {
@@ -148,7 +149,9 @@ fn draw_symbol_or_emoji(
         scene.custom_symbol(x, y, w, h, reg.name, eff_tint, alpha, clip_id);
         return w;
     }
-    if let Some(reg) = sym.chars().next()
+    if let Some(reg) = sym
+        .chars()
+        .next()
         .filter(|ch| ch.len_utf8() == sym.len())
         .and_then(|ch| crate::term_server::lookup_global_codepoint(u32::from(ch)))
     {
@@ -209,17 +212,8 @@ fn build_scene_inner(input: &LayoutInput<'_>, draw_top_bar: bool) -> Scene {
         let draw_y = feed_top + content_y - input.scroll_y;
         scene.block_tops.push((blk.id, content_y));
         let h = layout_block(
-            &mut scene,
-            blk,
-            show_capsule,
-            col_x0,
-            draw_y,
-            col_x1,
-            m,
-            feed_clip,
-            input.cursor_visible,
-            input.pty_focused,
-            input.now_ns,
+            &mut scene, blk, show_capsule, col_x0, draw_y, col_x1, m, feed_clip, input.cursor_visible,
+            input.pty_focused, input.now_ns,
         );
         content_y += h + BLOCK_PAD_Y;
     }
@@ -308,7 +302,9 @@ fn build_scene_inner(input: &LayoutInput<'_>, draw_top_bar: bool) -> Scene {
                     let mut sel_x1 = cx1;
                     if let Some(row) = vlines.get(li).filter(|row| !row.chars.is_empty()) {
                         let ci = nav.col.min(row.chars.len() - 1);
-                        if let Some(&(x, ch)) = row.chars.get(ci) && !ch.is_whitespace() {
+                        if let Some(&(x, ch)) = row.chars.get(ci)
+                            && !ch.is_whitespace()
+                        {
                             sel_x0 = x;
                             for &(prev, ch) in row.chars.get(..ci).unwrap_or_default().iter().rev() {
                                 if ch.is_whitespace() || sel_x0 - prev > m.cw * 1.6 {
@@ -337,27 +333,11 @@ fn build_scene_inner(input: &LayoutInput<'_>, draw_top_bar: bool) -> Scene {
                         [0.48, 0.72, 1.0, 0.45],
                         feed_clip,
                     );
-                    scene.over_round_rect(
-                        cx0,
-                        cy1 - 1.0,
-                        cx1,
-                        cy1 + 0.75,
-                        0.75,
-                        [0.64, 0.82, 1.0, 0.85],
-                        feed_clip,
-                    );
+                    scene.over_round_rect(cx0, cy1 - 1.0, cx1, cy1 + 0.75, 0.75, [0.64, 0.82, 1.0, 0.85], feed_clip);
                 }
             } else {
                 // Visual selection active: subtle outline on the head character without stark inversion.
-                scene.over_round_rect(
-                    cx0,
-                    cy1 - 1.0,
-                    cx1,
-                    cy1 + 0.75,
-                    0.75,
-                    [0.72, 0.86, 1.0, 0.90],
-                    feed_clip,
-                );
+                scene.over_round_rect(cx0, cy1 - 1.0, cx1, cy1 + 0.75, 0.75, [0.72, 0.86, 1.0, 0.90], feed_clip);
             }
         }
         let mode_lbl = match nav.visual {
@@ -371,63 +351,26 @@ fn build_scene_inner(input: &LayoutInput<'_>, draw_top_bar: bool) -> Scene {
         let px0 = px1 - pill_w;
         let py1 = vh - 12.0;
         let py0 = py1 - pill_h;
-        scene.overlay_round_rect(
-            px0,
-            py0,
-            px1,
-            py1,
-            6.0,
-            theme::BG_POPUP,
-            1.0,
-            theme::LINE_STRONG,
-            0,
-        );
+        scene.overlay_round_rect(px0, py0, px1, py1, 6.0, theme::BG_POPUP, 1.0, theme::LINE_STRONG, 0);
         scene.overlay_text_run(px0 + 10.0, py0 + 4.0, mode_lbl, theme::INK_2, false, false, 0);
     }
 
     // 4. Unified inline macOS titlebar (branch tabs, cwd/git pill, zoom, icon fork button).
     if draw_top_bar {
-        layout_top_bar(
-            &mut scene,
-            input.store,
-            input.prompt,
-            vw,
-            m,
-            input.zoom_pct,
-            input.inline_titlebar,
-        );
+        layout_top_bar(&mut scene, input.store, input.prompt, vw, m, input.zoom_pct, input.inline_titlebar);
     }
 
     // 5. Floating overlays: Atuin-class Ctrl+R history palette, Tab completion popup, hover popover, drag chip.
     if let Some(rs) = &input.editor.reverse_search {
         layout_reverse_search_overlay(&mut scene, rs, vw, vh, m, input.now_ns);
     } else if !input.editor.completions.is_empty() {
-        layout_completion_popup(
-            &mut scene,
-            input.editor,
-            col_x0,
-            prompt_y0,
-            prompt_y1,
-            vh,
-            col_x1,
-            m,
-            input.now_ns,
-        );
+        layout_completion_popup(&mut scene, input.editor, col_x0, prompt_y0, prompt_y1, vh, col_x1, m, input.now_ns);
     } else if let Some(pop) = input.active_popover {
         layout_active_popover(&mut scene, pop, vw, vh, m, input.mouse_pos, input.now_ns);
     } else if !input.pty_focused {
         if let Some(hint) = input.editor.live_inline_hint() {
             layout_live_hint_strip(
-                &mut scene,
-                &hint,
-                input.editor,
-                col_x0,
-                prompt_y0,
-                prompt_y1,
-                vh,
-                col_x1,
-                m,
-                input.mouse_pos,
+                &mut scene, &hint, input.editor, col_x0, prompt_y0, prompt_y1, vh, col_x1, m, input.mouse_pos,
             );
         }
     }
@@ -491,24 +434,13 @@ pub(crate) fn layout_top_bar(
     // Inline repo/directory + branch + uncommitted file icons tucked cleanly on the right of the titlebar.
     let dir_txt = truncate_chars(&prompt.dir_short, 24);
     let branch_part = prompt.git_branch.as_deref().unwrap_or("");
-    let top_icons: &[(&'static str, u32)] = prompt
-        .git_status
-        .as_ref()
-        .map(|s| s.changed_icons.as_slice())
-        .unwrap_or(&[]);
-    let top_dirty_total: u32 = prompt
-        .git_status
-        .as_ref()
-        .map(dirty_count)
-        .unwrap_or(0);
+    let top_icons: &[(&'static str, u32)] =
+        prompt.git_status.as_ref().map(|s| s.changed_icons.as_slice()).unwrap_or(&[]);
+    let top_dirty_total: u32 = prompt.git_status.as_ref().map(dirty_count).unwrap_or(0);
     let dir_icon_s = 13.0;
     let mini_icon_s = 11.5;
     let shown_top_icons = top_icons.len().min(3);
-    let dirty_count_str = if top_dirty_total > 0 {
-        format!("{top_dirty_total}")
-    } else {
-        String::new()
-    };
+    let dirty_count_str = if top_dirty_total > 0 { format!("{top_dirty_total}") } else { String::new() };
     let mut info_w = dir_icon_s + 6.0 + layout_count(dir_txt.chars().count()) * m.cw;
     if !branch_part.is_empty() {
         info_w += 14.0 + icon_s + 5.0 + layout_count(branch_part.chars().count()) * m.cw;
@@ -566,25 +498,12 @@ pub(crate) fn layout_top_bar(
         let name_col = if is_active { theme::INK_1 } else { theme::INK_3 };
         let count_col = if is_active { theme::INK_3 } else { theme::INK_4 };
         if is_active {
-            scene.round_rect(
-                x,
-                btn_y0,
-                x + tab_w,
-                btn_y1,
-                6.0,
-                theme::BG_CHIP,
-                1.0,
-                theme::LINE,
-                0,
-            );
+            scene.round_rect(x, btn_y0, x + tab_w, btn_y1, 6.0, theme::BG_CHIP, 1.0, theme::LINE, 0);
         }
         draw_icon(scene, Icon::Branch, x + pad_x, icon_y, icon_s, icon_col, 0);
         scene.text(x + pad_x + icon_s + 6.0, mid_y, name, name_col, is_active, false, 0);
         scene.text(x + pad_x + icon_s + 6.0 + name_w, mid_y, count_str, count_col, false, false, 0);
-        scene.push_hit(
-            HitRect::new(x, btn_y0, x + tab_w, btn_y1),
-            HitAction::SwitchBranch(branch.id),
-        );
+        scene.push_hit(HitRect::new(x, btn_y0, x + tab_w, btn_y1), HitAction::SwitchBranch(branch.id));
         x += tab_w + 8.0;
     }
 }
@@ -617,8 +536,12 @@ pub fn collect_branch_tree(store: &BlockStore) -> Vec<SidebarBranchNode> {
     // Bound the quadratic parent/child scans while keeping the active branch in view.
     const MAX_BRANCHES: usize = 4_096;
     let start = if branches.len() > MAX_BRANCHES {
-        branches.iter().position(|b| b.id == active_id).unwrap_or(0)
-            .saturating_sub(MAX_BRANCHES / 2).min(branches.len() - MAX_BRANCHES)
+        branches
+            .iter()
+            .position(|b| b.id == active_id)
+            .unwrap_or(0)
+            .saturating_sub(MAX_BRANCHES / 2)
+            .min(branches.len() - MAX_BRANCHES)
     } else {
         0
     };
@@ -674,17 +597,7 @@ pub fn collect_branch_tree(store: &BlockStore) -> Vec<SidebarBranchNode> {
         };
         let n_children = child_indices.len();
         for (pos, ci) in child_indices.into_iter().enumerate() {
-            dfs(
-                store,
-                branches,
-                ci,
-                depth + 1,
-                pos + 1 == n_children,
-                next_mask,
-                active_id,
-                visited,
-                out,
-            );
+            dfs(store, branches, ci, depth + 1, pos + 1 == n_children, next_mask, active_id, visited, out);
         }
     }
 
@@ -692,24 +605,12 @@ pub fn collect_branch_tree(store: &BlockStore) -> Vec<SidebarBranchNode> {
     let roots: Vec<usize> = branches
         .iter()
         .enumerate()
-        .filter(|(_, br)| {
-            br.parent_branch.map_or(true, |pid| !branches.iter().any(|b| b.id == pid))
-        })
+        .filter(|(_, br)| br.parent_branch.map_or(true, |pid| !branches.iter().any(|b| b.id == pid)))
         .map(|(i, _)| i)
         .collect();
     let n_roots = roots.len();
     for (pos, ri) in roots.into_iter().enumerate() {
-        dfs(
-            store,
-            branches,
-            ri,
-            0,
-            pos + 1 == n_roots,
-            0,
-            active_id,
-            &mut visited,
-            &mut out,
-        );
+        dfs(store, branches, ri, 0, pos + 1 == n_roots, 0, active_id, &mut visited, &mut out);
     }
     // Safety net: append any remaining unvisited cycle nodes at root depth.
     for i in 0..branches.len() {
@@ -867,11 +768,7 @@ impl SidebarMotion {
 
     /// Geometry this frame.
     pub fn chrome(&self, vw: f32, now_s: f64) -> Chrome {
-        Chrome {
-            sidebar_w: Chrome::sidebar_width(vw),
-            dock: self.dock.value(now_s),
-            peek: self.peek.value(now_s),
-        }
+        Chrome { sidebar_w: Chrome::sidebar_width(vw), dock: self.dock.value(now_s), peek: self.peek.value(now_s) }
     }
 
     /// Geometry once the springs settle: terminals are sized for this, not for each frame
@@ -1085,7 +982,9 @@ pub fn layout_workspace_sidebar(
         if tab.active || hovered {
             scene.fill_rect(
                 [row_rect.x0, row_rect.y0, row_rect.x1, row_rect.y1],
-                7.0, if tab.active { SIDEBAR_ACTIVE } else { SIDEBAR_HOVER }, clip_id,
+                7.0,
+                if tab.active { SIDEBAR_ACTIVE } else { SIDEBAR_HOVER },
+                clip_id,
             );
         }
 
@@ -1134,14 +1033,7 @@ pub fn layout_workspace_sidebar(
         let avail_w = (rx - tx - 2.0).max(20.0);
         let max_ch = layout_usize((avail_w / m.measure("n", TextFace::Chrome).max(5.5)).floor().max(4.0));
         let shown = truncate_chars(tab.title, max_ch);
-        scene.chrome_text(
-            tx,
-            ty,
-            &shown,
-            if tab.active { theme::INK_1 } else { theme::INK_2 },
-            tab.active,
-            clip_id,
-        );
+        scene.chrome_text(tx, ty, &shown, if tab.active { theme::INK_1 } else { theme::INK_2 }, tab.active, clip_id);
 
         // Push the tab hit first, then the close hit on top (hit_test resolves last-pushed first).
         scene.push_hit_clipped(row_rect, clip_id, HitAction::SwitchTab(tab.id));
@@ -1164,7 +1056,9 @@ pub fn layout_workspace_sidebar(
                 if is_active_node || b_hov {
                     scene.fill_rect(
                         [b_rect.x0, b_rect.y0, b_rect.x1, b_rect.y1],
-                        5.0, if is_active_node { SIDEBAR_ACTIVE } else { SIDEBAR_HOVER }, clip_id,
+                        5.0,
+                        if is_active_node { SIDEBAR_ACTIVE } else { SIDEBAR_HOVER },
+                        clip_id,
                     );
                 }
 
@@ -1359,14 +1253,8 @@ fn layout_starship_line(
     let tool_s = m.icon_md();
 
     // Consistent calm capsule styling across both live & past prompts (never flashes/dims on Enter!).
-    let (cap_bg, cap_bd, sep_col, dir_col, meta_col, icon_alpha) = (
-        theme::BG_SURFACE,
-        theme::LINE,
-        theme::LINE,
-        theme::INK_1,
-        theme::INK_3,
-        1.0f32,
-    );
+    let (cap_bg, cap_bd, sep_col, dir_col, meta_col, icon_alpha) =
+        (theme::BG_SURFACE, theme::LINE, theme::LINE, theme::INK_1, theme::INK_3, 1.0f32);
 
     // Reserve outer capsule rect slot so we can patch exact width after laying out segments.
     let cap_idx = scene.rects.len();
@@ -1380,12 +1268,9 @@ fn layout_starship_line(
     // Segment 0: Host, only when `[host]`/`[hosts.x]` (or a `TermServer` host binding) sets a
     // symbol or label, or the session is remote: the custom symbol + the (overridden) hostname.
     let host_configured = prompt.host_symbol.is_some() || prompt.host_label_override.is_some();
-    let host_label_raw = prompt
-        .host_label_override
-        .as_deref()
-        .unwrap_or(prompt.host.as_str());
-    let show_host = (host_configured || prompt.is_remote)
-        && (prompt.host_symbol.is_some() || !host_label_raw.is_empty());
+    let host_label_raw = prompt.host_label_override.as_deref().unwrap_or(prompt.host.as_str());
+    let show_host =
+        (host_configured || prompt.is_remote) && (prompt.host_symbol.is_some() || !host_label_raw.is_empty());
     if show_host {
         let seg0_x0 = cx - 4.0;
         let host_s = m.icon_md();
@@ -1437,13 +1322,7 @@ fn layout_starship_line(
     let seg1_x0 = cx - 4.0;
     let raw_dir_lbl = match prompt.project_label_override.as_deref() {
         Some(custom) => custom,
-        None => {
-            if prompt.dir_short.is_empty() {
-                &prompt.cwd_display
-            } else {
-                &prompt.dir_short
-            }
-        }
+        None => if prompt.dir_short.is_empty() { &prompt.cwd_display } else { &prompt.dir_short },
     };
     let eff_dir_col = prompt.project_color.unwrap_or(dir_col);
     if let Some(sym) = prompt.project_symbol.as_deref() {
@@ -1534,11 +1413,7 @@ fn layout_starship_line(
             if let (true, Some(rel)) = (is_live, st.branch_relation.as_ref().filter(|r| r.ahead > 0 || r.behind > 0)) {
                 cx += 7.0;
                 let a_col = theme::rgb(0x57, 0xc7, 0x85);
-                let b_col = if rel.behind >= 10 {
-                    theme::rgb(0xf0, 0x71, 0x78)
-                } else {
-                    theme::rgb(0xe8, 0xa8, 0x48)
-                };
+                let b_col = if rel.behind >= 10 { theme::rgb(0xf0, 0x71, 0x78) } else { theme::rgb(0xe8, 0xa8, 0x48) };
                 if rel.ahead > 0 {
                     let s = format!("↑{}", rel.ahead);
                     scene.text(cx, ty, &s, a_col, false, false, clip_id);
@@ -1583,10 +1458,7 @@ fn layout_starship_line(
             .map(|s| s.branches.clone())
             .filter(|b| !b.is_empty())
             .unwrap_or_else(|| vec![branch.clone()]);
-        let relation = prompt
-            .git_status
-            .as_ref()
-            .and_then(|s| s.branch_relation.clone());
+        let relation = prompt.git_status.as_ref().and_then(|s| s.branch_relation.clone());
         scene.push_hover_clipped(
             branch_rect,
             clip_id,
@@ -1739,16 +1611,8 @@ fn layout_starship_line(
         draw_divider(scene, cx);
         cx += sep_pad;
         let seg6_x0 = cx - 4.0;
-        let pill_fg = if fp.is_hot {
-            theme::rgb(0xff, 0xa8, 0x5c)
-        } else {
-            theme::rgb(0x7c, 0xd4, 0xa8)
-        };
-        let dot_col = if fp.is_hot {
-            theme::rgb(0xff, 0x6b, 0x4a)
-        } else {
-            theme::OK
-        };
+        let pill_fg = if fp.is_hot { theme::rgb(0xff, 0xa8, 0x5c) } else { theme::rgb(0x7c, 0xd4, 0xa8) };
+        let dot_col = if fp.is_hot { theme::rgb(0xff, 0x6b, 0x4a) } else { theme::OK };
 
         // Collect up to 4 distinct process icons in priority order (macOS app icons + SVG runtime badges).
         let mut distinct_icons: Vec<ProcBadgeIcon<'_>> = Vec::with_capacity(4);
@@ -1918,8 +1782,12 @@ fn layout_block(
     let running_pid: Option<u32> = match &block.body {
         BlockBody::Running { run, .. } => run.pid(),
         BlockBody::Terminal { pid, running: true, .. } => *pid,
-        BlockBody::Terminal { running: false, .. } | BlockBody::Value(_) | BlockBody::StreamAndValue { .. }
-        | BlockBody::Error { .. } | BlockBody::RustCell { .. } | BlockBody::SysMon(_) => None,
+        BlockBody::Terminal { running: false, .. }
+        | BlockBody::Value(_)
+        | BlockBody::StreamAndValue { .. }
+        | BlockBody::Error { .. }
+        | BlockBody::RustCell { .. }
+        | BlockBody::SysMon(_) => None,
     };
     if matches!(&block.body, BlockBody::Running { .. } | BlockBody::Terminal { running: true, .. }) {
         if matches!(&block.body, BlockBody::Terminal { running: true, .. }) {
@@ -1962,17 +1830,7 @@ fn layout_block(
             };
             let foc_w = layout_count(foc_lbl.chars().count()) * m.cw + 10.0;
             let foc_x0 = rx - foc_w;
-            scene.round_rect(
-                foc_x0,
-                cur_y - 1.0,
-                rx,
-                cur_y + m.ch + 1.0,
-                4.0,
-                foc_bg,
-                1.0,
-                foc_border,
-                clip_id,
-            );
+            scene.round_rect(foc_x0, cur_y - 1.0, rx, cur_y + m.ch + 1.0, 4.0, foc_bg, 1.0, foc_border, clip_id);
             scene.text(foc_x0 + 5.0, cur_y, foc_lbl, foc_fg, false, false, clip_id);
             let foc_rect = HitRect::new(foc_x0, cur_y - 2.0, rx, cur_y + m.ch + 2.0);
             if !pty_focused {
@@ -2003,11 +1861,8 @@ fn layout_block(
         scene.over_circle(rx - w - 9.0, cur_y + m.ch * 0.5, 3.0, theme::FIRE, clip_id);
         rx -= w + 20.0;
     } else {
-        let eff_ns = if block.duration_ns > 0 {
-            block.duration_ns
-        } else {
-            block.duration_ms.saturating_mul(1_000_000)
-        };
+        let eff_ns =
+            if block.duration_ns > 0 { block.duration_ns } else { block.duration_ms.saturating_mul(1_000_000) };
         let dur_lbl = format_duration_ns(eff_ns);
         let dur_w = layout_count(dur_lbl.chars().count()) * m.cw;
         let dx0 = rx - dur_w;
@@ -2043,28 +1898,18 @@ fn layout_block(
     let prompt_col = match &block.body {
         BlockBody::Error { .. } | BlockBody::Value(Value::Error(_)) => theme::DANGER,
         BlockBody::RustCell { .. } => theme::FIRE,
-        BlockBody::Value(_) | BlockBody::StreamAndValue { .. } | BlockBody::Terminal { .. }
-        | BlockBody::Running { .. } | BlockBody::SysMon(_) => {
-            if block.exit_code != 0 { theme::DANGER } else { theme::INK_3 }
-        }
+        BlockBody::Value(_)
+        | BlockBody::StreamAndValue { .. }
+        | BlockBody::Terminal { .. }
+        | BlockBody::Running { .. }
+        | BlockBody::SysMon(_) => if block.exit_code != 0 { theme::DANGER } else { theme::INK_3 },
     };
     scene.text(x0, cur_y, "❯", prompt_col, true, false, clip_id);
 
     let cmd_x = x0 + 1.8 * m.cw;
     let cmd_max_x = (rx - 8.0).max(cmd_x + 100.0);
-    let cmd_h = layout_highlighted_source(
-        scene,
-        &block.source,
-        None,
-        None,
-        None,
-        false,
-        cmd_x,
-        cur_y,
-        cmd_max_x,
-        m,
-        clip_id,
-    );
+    let cmd_h =
+        layout_highlighted_source(scene, &block.source, None, None, None, false, cmd_x, cur_y, cmd_max_x, m, clip_id);
     cur_y += cmd_h;
 
     // Body flows flush left at `x0` (just like a native terminal — zero extra left indent!).
@@ -2073,9 +1918,7 @@ fn layout_block(
         cur_y += 3.0;
         let body_w = (x1 - x0).max(120.0);
         let body_h = match &block.body {
-            BlockBody::Value(val) => {
-                layout_value(scene, block, val, x0, cur_y, body_w, m, clip_id, 0, now_ns)
-            }
+            BlockBody::Value(val) => layout_value(scene, block, val, x0, cur_y, body_w, m, clip_id, 0, now_ns),
             BlockBody::StreamAndValue { lines, value } => {
                 let mut sy = cur_y;
                 let max_cols = layout_usize((body_w / m.cw).floor().max(20.0));
@@ -2091,25 +1934,10 @@ fn layout_block(
                 }
                 sy - cur_y
             }
-            BlockBody::Error { err } => {
-                layout_error_panel(scene, &block.source, err, x0, cur_y, body_w, m, clip_id)
-            }
-            BlockBody::RustCell { compile_ms, run_ms, stdout, value, .. } => {
-                layout_rust_cell_body(
-                    scene,
-                    block,
-                    *compile_ms,
-                    *run_ms,
-                    stdout,
-                    value,
-                    x0,
-                    cur_y,
-                    body_w,
-                    m,
-                    clip_id,
-                    now_ns,
-                )
-            }
+            BlockBody::Error { err } => layout_error_panel(scene, &block.source, err, x0, cur_y, body_w, m, clip_id),
+            BlockBody::RustCell { compile_ms, run_ms, stdout, value, .. } => layout_rust_cell_body(
+                scene, block, *compile_ms, *run_ms, stdout, value, x0, cur_y, body_w, m, clip_id, now_ns,
+            ),
             BlockBody::Terminal { term, running, .. } => layout_inline_terminal(
                 scene,
                 block.id,
@@ -2135,29 +1963,12 @@ fn layout_block(
                     label.clone()
                 };
                 let max_cols = layout_usize(((body_w - 15.0) / m.cw).floor().max(10.0));
-                scene.text(
-                    x0 + 15.0,
-                    cur_y,
-                    truncate_chars(&txt, max_cols),
-                    theme::INK_3,
-                    false,
-                    false,
-                    clip_id,
-                );
+                scene.text(x0 + 15.0, cur_y, truncate_chars(&txt, max_cols), theme::INK_3, false, false, clip_id);
                 m.ch + 2.0
             }
-            BlockBody::SysMon(state) => crate::sysmon_view::layout_sysmon_block(
-                scene,
-                block.id,
-                state,
-                x0,
-                cur_y,
-                x1,
-                None,
-                m,
-                clip_id,
-                false,
-            ),
+            BlockBody::SysMon(state) => {
+                crate::sysmon_view::layout_sysmon_block(scene, block.id, state, x0, cur_y, x1, None, m, clip_id, false)
+            }
         };
         cur_y += body_h;
     }
@@ -2220,8 +2031,7 @@ fn layout_highlighted_source(
                     // instead of screaming red mid-word (e.g. `Car` -> `Cargo.lock` / `cargo`).
                     let editing_here = live_cursor.is_some_and(|c| c >= s && c <= e);
                     if editing_here
-                        && (has_live_completions
-                            || crate::editor::is_known_command_prefix(tok, cwd, abbrevs))
+                        && (has_live_completions || crate::editor::is_known_command_prefix(tok, cwd, abbrevs))
                     {
                         theme::INK_1
                     } else {
@@ -2274,15 +2084,7 @@ fn layout_highlighted_source(
             col += 1;
         }
         if !run_buf.is_empty() {
-            scene.text(
-                x0 + layout_count(run_start_col) * m.cw,
-                cur_y,
-                run_buf,
-                run_color,
-                false,
-                false,
-                clip_id,
-            );
+            scene.text(x0 + layout_count(run_start_col) * m.cw, cur_y, run_buf, run_color, false, false, clip_id);
         }
         cur_y += line_step;
     }
@@ -2321,9 +2123,7 @@ fn layout_highlighted_source(
             if tok.start >= tok.end || tok.end > source.len() {
                 continue;
             }
-            if matches!(tok.role, blaze_cli_spec::explain::TokenRole::Arg)
-                && tok.for_flag.is_none()
-            {
+            if matches!(tok.role, blaze_cli_spec::explain::TokenRole::Arg) && tok.for_flag.is_none() {
                 continue;
             }
             let Some((tx0, ty0)) = byte_pos_xy.get(tok.start).copied().flatten() else {
@@ -2340,11 +2140,7 @@ fn layout_highlighted_source(
             scene.push_hover_clipped(
                 HitRect::new(tx0, ty0, tx1, ty0 + m.ch),
                 clip_id,
-                HoverKind::CommandToken {
-                    source: source.to_owned(),
-                    token_start: tok.start,
-                    token_end: tok.end,
-                },
+                HoverKind::CommandToken { source: source.to_owned(), token_start: tok.start, token_end: tok.end },
             );
         }
     }
@@ -2370,7 +2166,16 @@ fn layout_value(
         let base = target.parent().unwrap_or(cwd);
         with_cached_open_preview(block.id.0, fname, bytes, |doc| {
             crate::yazi::render_rich_preview(
-                scene, doc, Some(base), Some(&target), x0, y0, width, y0 + max_h, m, clip_id,
+                scene,
+                doc,
+                Some(base),
+                Some(&target),
+                x0,
+                y0,
+                width,
+                y0 + max_h,
+                m,
+                clip_id,
             )
             .max(m.ch)
         })
@@ -2389,9 +2194,7 @@ fn layout_value(
         }
         Value::Record(r) => layout_record(scene, block, r, x0, y0, width, m, clip_id, depth, now_ns),
         Value::List(items) => layout_list(scene, block, items, x0, y0, width, m, clip_id, depth, now_ns),
-        Value::Error(err) => {
-            layout_error_panel(scene, &block.source, err, x0, y0, width, m, clip_id)
-        }
+        Value::Error(err) => layout_error_panel(scene, &block.source, err, x0, y0, width, m, clip_id),
         Value::String(s) if depth == 0 => match open_target_filename(&block.source) {
             Some(fname) => preview(scene, &fname, s.as_ref().as_bytes(), if block.folded { 520.0 } else { 16000.0 }),
             None => layout_scalar(scene, val, x0, y0, width, m, clip_id, now_ns),
@@ -2400,12 +2203,19 @@ fn layout_value(
             Some(fname) => preview(scene, &fname, b.as_ref(), 540.0),
             None => layout_scalar(scene, val, x0, y0, width, m, clip_id, now_ns),
         },
-        Value::Output(out) => {
-            layout_command_output(scene, block.id.0, &block.source, out, x0, y0, width, m, clip_id)
-        }
-        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Path { .. }
-        | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_) | Value::Binary(_)
-        | Value::Closure(_) | Value::CellPath(_) => layout_scalar(scene, val, x0, y0, width, m, clip_id, now_ns),
+        Value::Output(out) => layout_command_output(scene, block.id.0, &block.source, out, x0, y0, width, m, clip_id),
+        Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::String(_)
+        | Value::Path { .. }
+        | Value::Size(_)
+        | Value::Duration(_)
+        | Value::Date(_)
+        | Value::Range(_)
+        | Value::Binary(_)
+        | Value::Closure(_)
+        | Value::CellPath(_) => layout_scalar(scene, val, x0, y0, width, m, clip_id, now_ns),
     }
 }
 
@@ -2426,12 +2236,8 @@ fn with_cached_open_preview<R>(
     }
     CACHE.with(|cell| {
         let build = || {
-            let open_limits = blaze_preview::PreviewLimits {
-                max_rows: 64,
-                max_cols: 8,
-                max_lines: 240,
-                max_cell_chars: 96,
-            };
+            let open_limits =
+                blaze_preview::PreviewLimits { max_rows: 64, max_cols: 8, max_lines: 240, max_cell_chars: 96 };
             let alloc = Alloc::global();
             let doc = with alloc = alloc {
                 blaze_preview::build_preview(fname, bytes, crate::usize_to_u64(bytes.len()), open_limits)
@@ -2504,11 +2310,7 @@ fn drag_path_for_entry(prefix: Option<&str>, entry_name: &str) -> String {
     if entry_name.starts_with('/') || entry_name.trim_end_matches('/').contains('/') {
         return entry_name.to_owned();
     }
-    if let Some(dir) = prefix {
-        format!("{}/{entry_name}", dir.trim_end_matches('/'))
-    } else {
-        entry_name.to_owned()
-    }
+    if let Some(dir) = prefix { format!("{}/{entry_name}", dir.trim_end_matches('/')) } else { entry_name.to_owned() }
 }
 
 fn full_path_for_entry(block_cwd: &str, prefix: Option<&str>, entry_name: &str) -> String {
@@ -2521,11 +2323,7 @@ fn full_path_for_entry(block_cwd: &str, prefix: Option<&str>, entry_name: &str) 
             return format!("{}/{rest}", home.trim_end_matches('/'));
         }
     }
-    if block_cwd.is_empty() {
-        rel
-    } else {
-        format!("{}/{}", block_cwd.trim_end_matches('/'), rel)
-    }
+    if block_cwd.is_empty() { rel } else { format!("{}/{}", block_cwd.trim_end_matches('/'), rel) }
 }
 
 fn resolve_ls_target_dir(block_cwd: &str, prefix: Option<&str>) -> std::path::PathBuf {
@@ -2556,17 +2354,13 @@ fn cached_ls_git_statuses(
         let Ok(cache) = c.try_borrow() else {
             return None;
         };
-        cache
-            .get(&key)
-            .filter(|(t, _)| t.elapsed() < Duration::from_millis(750))
-            .map(|(_, v)| v.clone())
+        cache.get(&key).filter(|(t, _)| t.elapsed() < Duration::from_millis(750)).map(|(_, v)| v.clone())
     });
     if let Some(hit) = cached {
         return hit;
     }
     let dir = resolve_ls_target_dir(block.state_after.cwd.as_ref(), ls_prefix);
-    let computed =
-        crate::prompt::git_ls_entry_statuses(&dir, entries, block.prompt_snapshot.git_status.as_ref());
+    let computed = crate::prompt::git_ls_entry_statuses(&dir, entries, block.prompt_snapshot.git_status.as_ref());
     CACHE.with(|c| {
         let Ok(mut m) = c.try_borrow_mut() else {
             return;
@@ -2584,46 +2378,22 @@ fn git_status_style(st: GitFileStatus, is_dir: bool) -> (f32, [f32; 4], Option<(
         // Ignored / build artifacts: strongly faded, zero badge clutter.
         GitFileStatus::Ignored => (0.40, theme::INK_4, None, false),
         // Clean tracked: normal bright text, NO dot clutter (IntelliJ VCS style).
-        GitFileStatus::Tracked => (
-            1.0,
-            if is_dir { theme::INK_1 } else { theme::INK_2 },
-            None,
-            false,
-        ),
+        GitFileStatus::Tracked => (1.0, if is_dir { theme::INK_1 } else { theme::INK_2 }, None, false),
         // Tracked with uncommitted edits: IntelliJ VCS modified sky-blue + `M`.
-        GitFileStatus::Modified => (
-            1.0,
-            theme::rgb(0x7c, 0xc0, 0xff),
-            Some(("M", theme::rgb(0x58, 0x9d, 0xf6))),
-            false,
-        ),
+        GitFileStatus::Modified => {
+            (1.0, theme::rgb(0x7c, 0xc0, 0xff), Some(("M", theme::rgb(0x58, 0x9d, 0xf6))), false)
+        }
         // Staged / added: IntelliJ VCS added emerald + `+`.
-        GitFileStatus::Staged => (
-            1.0,
-            theme::rgb(0x88, 0xe0, 0x9e),
-            Some(("+", theme::rgb(0x57, 0xc7, 0x85))),
-            false,
-        ),
+        GitFileStatus::Staged => (1.0, theme::rgb(0x88, 0xe0, 0x9e), Some(("+", theme::rgb(0x57, 0xc7, 0x85))), false),
         // Untracked (not in git yet): visibly faded warm-rust (IntelliJ VCS untracked),
         // NO `?` glued right after `/` so folders like `.blaze/` stay crisp and clean.
-        GitFileStatus::Untracked => (
-            0.76,
-            theme::rgb(0xc8, 0x89, 0x76),
-            None,
-            false,
-        ),
-        GitFileStatus::Deleted => (
-            0.75,
-            theme::rgb(0xf0, 0x71, 0x78),
-            Some(("D", theme::rgb(0xf0, 0x71, 0x78))),
-            false,
-        ),
-        GitFileStatus::Conflicted => (
-            1.0,
-            theme::rgb(0xff, 0x88, 0x88),
-            Some(("!", theme::rgb(0xf8, 0x51, 0x49))),
-            false,
-        ),
+        GitFileStatus::Untracked => (0.76, theme::rgb(0xc8, 0x89, 0x76), None, false),
+        GitFileStatus::Deleted => {
+            (0.75, theme::rgb(0xf0, 0x71, 0x78), Some(("D", theme::rgb(0xf0, 0x71, 0x78))), false)
+        }
+        GitFileStatus::Conflicted => {
+            (1.0, theme::rgb(0xff, 0x88, 0x88), Some(("!", theme::rgb(0xf8, 0x51, 0x49))), false)
+        }
     }
 }
 
@@ -2661,11 +2431,7 @@ fn layout_file_grid(
     let max_grid_rows = layout_usize(((pane_h / 3.0 - 24.0) / row_h).floor().clamp(4.0, 9.0));
     // Cap initial scan for optimal column packing; after packing we enforce `<= 1/3` pane height.
     let grid_scan_cap = (max_grid_rows * 6).min(54);
-    let visible_scan = if block.folded && total > grid_scan_cap {
-        grid_scan_cap
-    } else {
-        total
-    };
+    let visible_scan = if block.folded && total > grid_scan_cap { grid_scan_cap } else { total };
 
     if visible_scan > MAX_LAYOUT_ROWS {
         scene.text(x0, y0, "Directory exceeds grid display limit", theme::INK_4, false, true, clip_id);
@@ -2687,17 +2453,10 @@ fn layout_file_grid(
     let mut raw_entries: Vec<(String, bool)> = Vec::with_capacity(visible_scan.min(MAX_LAYOUT_ROWS));
     let mut items: Vec<GridItem> = Vec::with_capacity(visible_scan.min(MAX_LAYOUT_ROWS));
     for r in 0..visible_scan {
-        let raw = table
-            .cell(r, name_col)
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let raw = table.cell(r, name_col).and_then(Value::as_str).unwrap_or("");
         let kind = type_col.and_then(|ti| table.cell(r, ti)).and_then(Value::as_str);
         let is_dir = kind.is_some_and(blaze_sniff::is_dir_label) || raw.ends_with('/');
-        let label = if is_dir && !raw.ends_with('/') {
-            format!("{raw}/")
-        } else {
-            raw.to_owned()
-        };
+        let label = if is_dir && !raw.ends_with('/') { format!("{raw}/") } else { raw.to_owned() };
         let icon = icon_name_for_file(raw, kind);
         raw_entries.push((raw.to_owned(), is_dir));
         items.push(GridItem { raw: raw.to_owned(), label, icon, is_dir, git: None, w_px: 0.0 });
@@ -2705,9 +2464,8 @@ fn layout_file_grid(
     let dir_prefix = resolve_block_dir_prefix(&block.source);
     let ls_prefix = dir_prefix.as_deref();
     let git_statuses = cached_ls_git_statuses(block, ls_prefix, &raw_entries);
-    let has_any_badge = git_statuses
-        .as_ref()
-        .is_some_and(|v| v.iter().any(|st| git_status_style(*st, false).2.is_some()));
+    let has_any_badge =
+        git_statuses.as_ref().is_some_and(|v| v.iter().any(|st| git_status_style(*st, false).2.is_some()));
     let badge_pad = if has_any_badge { m.cw * 1.45 } else { 0.0 };
     for (idx, item) in items.iter_mut().enumerate() {
         item.git = git_statuses.as_ref().and_then(|v| v.get(idx).copied());
@@ -2784,16 +2542,7 @@ fn layout_file_grid(
                     scene.svg_icon_alpha(cx, iy, icon_s, item.icon, icon_alpha, clip_id);
                     icon_s
                 };
-                draw_shaded_filename(
-                    scene,
-                    cx + drawn_icon_w + icon_gap,
-                    ty,
-                    &txt,
-                    item.is_dir,
-                    col,
-                    m,
-                    clip_id,
-                );
+                draw_shaded_filename(scene, cx + drawn_icon_w + icon_gap, ty, &txt, item.is_dir, col, m, clip_id);
                 let mut end_x = cx + drawn_icon_w + icon_gap + txt_w;
                 if let Some((tag, tag_col)) = badge {
                     let bx = end_x + (m.cw * 0.45).max(3.5);
@@ -2801,13 +2550,7 @@ fn layout_file_grid(
                     end_x = bx + m.cw;
                 } else if tracked_dot {
                     let dx = end_x + (m.cw * 0.55).max(4.5);
-                    scene.over_circle(
-                        dx,
-                        ty + m.ch * 0.52,
-                        1.9,
-                        theme::rgba(0x3f, 0xb9, 0x50, 0.52),
-                        clip_id,
-                    );
+                    scene.over_circle(dx, ty + m.ch * 0.52, 1.9, theme::rgba(0x3f, 0xb9, 0x50, 0.52), clip_id);
                     end_x = dx + 4.0;
                 }
                 let item_rect = HitRect::new(cx - 3.0, cur_y, end_x + 4.0, cur_y + row_h);
@@ -2887,9 +2630,18 @@ fn effective_col_display(table: &Table<'_>, c: usize, visible_rows: usize) -> Co
                 Value::Date(_) => return ColDisplay::HumanTime,
                 Value::Duration(_) => return ColDisplay::Duration,
                 Value::Bool(_) => return ColDisplay::Status,
-                Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Path { .. }
-                | Value::Range(_) | Value::Binary(_) | Value::Output(_) | Value::List(_)
-                | Value::Record(_) | Value::Table(_) | Value::Closure(_) | Value::CellPath(_)
+                Value::Int(_)
+                | Value::Float(_)
+                | Value::String(_)
+                | Value::Path { .. }
+                | Value::Range(_)
+                | Value::Binary(_)
+                | Value::Output(_)
+                | Value::List(_)
+                | Value::Record(_)
+                | Value::Table(_)
+                | Value::Closure(_)
+                | Value::CellPath(_)
                 | Value::Error(_) => break,
             }
         }
@@ -2934,8 +2686,7 @@ fn layout_table(
         })
         .unwrap_or(720.0);
     // Keep default folded tables compact: never more than ~1/3 of the pane height (4..=TABLE_FOLD_ROWS).
-    let fold_rows = layout_usize(((pane_h / 3.0 - (m.ch + 28.0)) / row_h_est).floor())
-        .clamp(4, TABLE_FOLD_ROWS);
+    let fold_rows = layout_usize(((pane_h / 3.0 - (m.ch + 28.0)) / row_h_est).floor()).clamp(4, TABLE_FOLD_ROWS);
     let type_col_idx = table.col_index("type");
     let sample_rows = total_rows.min(256);
 
@@ -2946,9 +2697,7 @@ fn layout_table(
     for c in 0..ncols {
         col_displays.push(effective_col_display(table, c, sample_rows));
     }
-    let file_entry_col = col_displays
-        .iter()
-        .position(|&d| matches!(d, ColDisplay::FileEntry | ColDisplay::TreeEntry));
+    let file_entry_col = col_displays.iter().position(|&d| matches!(d, ColDisplay::FileEntry | ColDisplay::TreeEntry));
     let tree_prefix_col = table.col_index("tree_prefix");
     let tree_path_col = table.col_index("path");
     let size_col_idx = col_displays.iter().position(|&d| d == ColDisplay::FileSize);
@@ -2957,14 +2706,12 @@ fn layout_table(
     let mut dust_max_bytes: u64 = 0;
     if let Some(fc) = file_entry_col.filter(|_| size_col_idx.is_some() || time_col_idx.is_some()) {
         // Always scan up to 512 rows when sorting by size or modified so folder order is exact!
-        let dust_scan_rows = if block
-            .table_sort
-            .is_some_and(|(sc, _)| Some(sc) == size_col_idx || Some(sc) == time_col_idx)
-        {
-            total_rows.min(512)
-        } else {
-            total_rows.min(64)
-        };
+        let dust_scan_rows =
+            if block.table_sort.is_some_and(|(sc, _)| Some(sc) == size_col_idx || Some(sc) == time_col_idx) {
+                total_rows.min(512)
+            } else {
+                total_rows.min(64)
+            };
         for (r, slot) in all_row_dust.iter_mut().take(dust_scan_rows).enumerate() {
             let fk = type_col_idx.and_then(|ti| table.cell(r, ti)).and_then(Value::as_str);
             let raw = tree_path_col
@@ -2972,16 +2719,12 @@ fn layout_table(
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .unwrap_or_else(|| {
-                    table
-                        .cell(r, fc)
-                        .map(|c| format_value_cell_at(c, Some(now_ns)))
-                        .unwrap_or_default()
+                    table.cell(r, fc).map(|c| format_value_cell_at(c, Some(now_ns))).unwrap_or_default()
                 });
             let is_dir = fk.is_some_and(blaze_sniff::is_dir_label) || raw.ends_with('/');
             if is_dir && !raw.is_empty() {
                 let full_p = full_path_for_entry(block.state_after.cwd.as_ref(), ls_prefix, &raw);
-                if let Some(prog) = crate::dust_driver::request_dir_size(std::path::Path::new(&full_p))
-                {
+                if let Some(prog) = crate::dust_driver::request_dir_size(std::path::Path::new(&full_p)) {
                     if prog.bytes > dust_max_bytes {
                         dust_max_bytes = prog.bytes;
                     }
@@ -3017,11 +2760,8 @@ fn layout_table(
                 eff_bytes(a).cmp(&eff_bytes(b))
             } else if sort_is_human_time {
                 let eff_ns = |row_idx: usize| -> i64 {
-                    let base = if let Some(Value::Date(dt)) = table.cell(row_idx, sort_col) {
-                        dt.utc_ns
-                    } else {
-                        i64::MIN
-                    };
+                    let base =
+                        if let Some(Value::Date(dt)) = table.cell(row_idx, sort_col) { dt.utc_ns } else { i64::MIN };
                     all_row_dust.get(row_idx).copied().flatten().map_or(base, |p| p.max_mtime_ns.max(base))
                 };
                 eff_ns(a).cmp(&eff_ns(b))
@@ -3029,8 +2769,9 @@ fn layout_table(
                 let va = table.cell(a, sort_col);
                 let vb = table.cell(b, sort_col);
                 match (va, vb) {
-                    (Some(x), Some(y)) if sort_as_text => format_value_cell_at(x, Some(now_ns))
-                        .cmp(&format_value_cell_at(y, Some(now_ns))),
+                    (Some(x), Some(y)) if sort_as_text => {
+                        format_value_cell_at(x, Some(now_ns)).cmp(&format_value_cell_at(y, Some(now_ns)))
+                    }
                     (Some(x), Some(y)) => x.compare(y).unwrap_or(core::cmp::Ordering::Equal),
                     (Some(_), None) => core::cmp::Ordering::Greater,
                     (None, Some(_)) => core::cmp::Ordering::Less,
@@ -3054,10 +2795,7 @@ fn layout_table(
             for r in 0..total_rows {
                 entries.push((r, table.cell(r, fc).and_then(Value::as_str).unwrap_or("")));
             }
-            Some(GitStatusTree {
-                name_col: fc,
-                rows: with alloc = Alloc::global() { git_status_tree_rows(&entries) },
-            })
+            Some(GitStatusTree { name_col: fc, rows: with alloc = Alloc::global() { git_status_tree_rows(&entries) } })
         }
         Some(_) | None => None,
     };
@@ -3104,18 +2842,13 @@ fn layout_table(
     }
     let mut columns = Vec::with_capacity(ncols.min(MAX_LAYOUT_COLS));
     for (c, &disp) in col_displays.iter().enumerate() {
-
         let hdr = table.columns.get(c).map(|s| s.as_ref()).unwrap_or("");
         let is_icon_only_bool = hdr == "readonly"
             || (disp == ColDisplay::Status
                 && (0..sample_rows)
                     .filter_map(|r| table.cell(r, c))
                     .all(|v| matches!(v, Value::Bool(_) | Value::Nothing)));
-        let mut max_c = if is_icon_only_bool {
-            2
-        } else {
-            (hdr.chars().count() + 2).max(3)
-        };
+        let mut max_c = if is_icon_only_bool { 2 } else { (hdr.chars().count() + 2).max(3) };
         let mut numeric_votes = 0usize;
         let mut non_empty = 0usize;
         let mut max_bytes = 0u64;
@@ -3154,19 +2887,14 @@ fn layout_table(
                         txt.push('/');
                     }
                     let extra_prefix_c = if disp == ColDisplay::TreeEntry {
-                        tree_prefix_col
-                            .and_then(|pc| table.cell(r, pc))
-                            .and_then(Value::as_str)
-                            .map_or(0, |s| {
-                                let (segs, _, _) = parse_tree_prefix(s);
-                                if segs == 0 {
-                                    0
-                                } else {
-                                    layout_usize(
-                                        ((layout_count(segs) * DATAFRAME_TREE_STEP + 4.0) / m.cw.max(1.0)).ceil(),
-                                    )
-                                }
-                            })
+                        tree_prefix_col.and_then(|pc| table.cell(r, pc)).and_then(Value::as_str).map_or(0, |s| {
+                            let (segs, _, _) = parse_tree_prefix(s);
+                            if segs == 0 {
+                                0
+                            } else {
+                                layout_usize(((layout_count(segs) * DATAFRAME_TREE_STEP + 4.0) / m.cw.max(1.0)).ceil())
+                            }
+                        })
                     } else {
                         0
                     };
@@ -3217,8 +2945,12 @@ fn layout_table(
                 ColDisplay::Status => 14.0,
                 ColDisplay::FileSize if reserve_size_bar => SIZE_BAR_W + 10.0,
                 ColDisplay::Percent if has_positive_percent || max_bytes > 0 => SIZE_BAR_W + 10.0,
-                ColDisplay::Auto | ColDisplay::Duration | ColDisplay::HumanTime
-                | ColDisplay::FileSize | ColDisplay::Percent | ColDisplay::GitCommit => 0.0,
+                ColDisplay::Auto
+                | ColDisplay::Duration
+                | ColDisplay::HumanTime
+                | ColDisplay::FileSize
+                | ColDisplay::Percent
+                | ColDisplay::GitCommit => 0.0,
             }
         };
         // Tree guides and leaf names replace full paths in the name column.
@@ -3250,10 +2982,7 @@ fn layout_table(
             layout_count(chars) * m.cw + extra + col_gap
         };
         let flex = hdr != "readonly"
-            && !matches!(
-                disp,
-                ColDisplay::FileSize | ColDisplay::HumanTime | ColDisplay::Percent | ColDisplay::Status
-            );
+            && !matches!(disp, ColDisplay::FileSize | ColDisplay::HumanTime | ColDisplay::Percent | ColDisplay::Status);
         columns.push(Column { display: disp, visible, flex, width, right_align, max_bytes });
     }
 
@@ -3331,35 +3060,27 @@ fn layout_table(
     // Progressive git last-commit column for `ls -l` / `ll` inside any git repository
     // (mirrors GitHub's repo tree view: circular GitHub avatar + short SHA + commit subject!).
     let has_status_col = table.col_index("status").is_some();
-    let ls_dir_commits = if depth <= 1
-        && !has_status_col
-        && file_entry_col.is_some()
-        && table.col_index("commit").is_none()
-    {
-        let dir = resolve_ls_target_dir(block.state_after.cwd.as_ref(), ls_prefix);
-        crate::git_meta_driver::request_dir_commits(&dir)
-            .filter(|snap| !snap.entries.is_empty())
-    } else {
-        None
-    };
+    let ls_dir_commits =
+        if depth <= 1 && !has_status_col && file_entry_col.is_some() && table.col_index("commit").is_none() {
+            let dir = resolve_ls_target_dir(block.state_after.cwd.as_ref(), ls_prefix);
+            crate::git_meta_driver::request_dir_commits(&dir).filter(|snap| !snap.entries.is_empty())
+        } else {
+            None
+        };
     let base_cols_w: f32 = columns.iter().map(|col| col.width).sum();
     let ls_commit_col_w: f32 = if ls_dir_commits.is_some() {
         if let Some(&(_, custom_w)) = block.col_width_overrides.iter().find(|&&(oc, _)| oc == ncols) {
             custom_w
         } else {
             let remaining = avail_w - base_cols_w;
-            if remaining >= 140.0 {
-                remaining.clamp(160.0, 380.0)
-            } else {
-                0.0
-            }
+            if remaining >= 140.0 { remaining.clamp(160.0, 380.0) } else { 0.0 }
         }
     } else {
         0.0
     };
     let show_ls_commit_col = ls_dir_commits.is_some() && ls_commit_col_w >= 80.0;
-    let table_w = (idx_w + base_cols_w + ls_commit_col_w + hidden_toggle_reserve - col_gap * 0.4)
-        .min(width - scrollbar_reserve);
+    let table_w =
+        (idx_w + base_cols_w + ls_commit_col_w + hidden_toggle_reserve - col_gap * 0.4).min(width - scrollbar_reserve);
     let x1 = x0 + table_w;
 
     let row_h = m.ch + TABLE_ROW_PAD_Y * 2.0;
@@ -3397,21 +3118,13 @@ fn layout_table(
             let hdr_base = truncate_chars(col_raw, max_ch.saturating_sub(suffix.chars().count()).max(1));
             let hdr = format!("{hdr_base}{suffix}");
             let hdr_w = m.measure(&hdr, TextFace::MonoSmall);
-            let tx = if column.right_align {
-                cx + content_w - hdr_w
-            } else {
-                cx
-            };
+            let tx = if column.right_align { cx + content_w - hdr_w } else { cx };
             scene.mono_small(tx, y0, hdr, hdr_col, active_sort.is_some(), false, clip_id);
         }
         if depth <= 1 {
             let resize_x = cx + cw - col_gap * 0.5;
             let hdr_hit = HitRect::new(cx - 4.0, y0 - 2.0, (resize_x - 5.0).max(cx + 8.0), y0 + m.ch + 4.0);
-            scene.push_hit_clipped(
-                hdr_hit,
-                clip_id,
-                HitAction::SortTableColumn { block: block.id, col: c },
-            );
+            scene.push_hit_clipped(hdr_hit, clip_id, HitAction::SortTableColumn { block: block.id, col: c });
             scene.push_hover_clipped(
                 hdr_hit,
                 clip_id,
@@ -3430,11 +3143,7 @@ fn layout_table(
             scene.push_hit_clipped(
                 resize_hit,
                 clip_id,
-                HitAction::ResizeTableColumn {
-                    block: block.id,
-                    col: c,
-                    col_x0: layout_i32(cx.round()),
-                },
+                HitAction::ResizeTableColumn { block: block.id, col: c, col_x0: layout_i32(cx.round()) },
             );
         }
         cx += cw;
@@ -3447,11 +3156,7 @@ fn layout_table(
         scene.push_hit_clipped(
             HitRect::new(resize_x - 5.0, y0 - 2.0, resize_x + 5.0, y0 + m.ch + 4.0),
             clip_id,
-            HitAction::ResizeTableColumn {
-                block: block.id,
-                col: ncols,
-                col_x0: layout_i32(cx.round()),
-            },
+            HitAction::ResizeTableColumn { block: block.id, col: ncols, col_x0: layout_i32(cx.round()) },
         );
         cx += ls_commit_col_w;
     }
@@ -3469,17 +3174,7 @@ fn layout_table(
         let px0 = (x1 - pw).max(cx - 8.0);
         let py0 = y0 - 1.0;
         let py1 = y0 + m.ch + 1.0;
-        scene.round_rect(
-            px0,
-            py0,
-            px0 + pw,
-            py1,
-            4.0,
-            theme::BG_CHIP,
-            1.0,
-            theme::LINE_FAINT,
-            clip_id,
-        );
+        scene.round_rect(px0, py0, px0 + pw, py1, 4.0, theme::BG_CHIP, 1.0, theme::LINE_FAINT, clip_id);
         scene.mono_small(
             px0 + 6.0,
             y0,
@@ -3533,10 +3228,7 @@ fn layout_table(
     let table_git_statuses: Option<Vec<GitFileStatus>> = if let Some(fc) = file_entry_col.filter(|_| !has_status_col) {
         let mut raw_entries = Vec::with_capacity(total_rows.min(MAX_LAYOUT_ROWS));
         for r in 0..total_rows {
-            let raw = table
-                .cell(r, fc)
-                .map(|c| format_value_cell_at(c, Some(now_ns)))
-                .unwrap_or_default();
+            let raw = table.cell(r, fc).map(|c| format_value_cell_at(c, Some(now_ns))).unwrap_or_default();
             let fk = type_col_idx.and_then(|ti| table.cell(r, ti)).and_then(Value::as_str);
             let is_dir = fk.is_some_and(blaze_sniff::is_dir_label) || raw.ends_with('/');
             raw_entries.push((raw, is_dir));
@@ -3557,15 +3249,11 @@ fn layout_table(
                 continue;
             }
             let fk = type_col_idx.and_then(|ti| table.cell(r, ti)).and_then(Value::as_str);
-            let raw = table
-                .cell(r, fc)
-                .map(|c| format_value_cell_at(c, Some(now_ns)))
-                .unwrap_or_default();
+            let raw = table.cell(r, fc).map(|c| format_value_cell_at(c, Some(now_ns))).unwrap_or_default();
             let is_dir = fk.is_some_and(blaze_sniff::is_dir_label) || raw.ends_with('/');
             if is_dir && !raw.is_empty() {
                 let full_p = full_path_for_entry(&block.prompt_snapshot.cwd, ls_prefix, &raw);
-                if let Some(prog) = crate::dust_driver::request_dir_size(std::path::Path::new(&full_p))
-                {
+                if let Some(prog) = crate::dust_driver::request_dir_size(std::path::Path::new(&full_p)) {
                     if prog.bytes > dust_max_bytes {
                         dust_max_bytes = prog.bytes;
                     }
@@ -3585,9 +3273,7 @@ fn layout_table(
             let iy = ty + (m.ch - icon_s) * 0.5;
             // `git status` tree: a quiet directory row (guides, folder icon, muted collapsed chain;
             // no index, status, size or time), or an entry row drawn with guides and its leaf name.
-            let (r, tree_entry): (usize, Option<(usize, &str, &str)>) = if let Some(tree) =
-                git_tree.as_ref()
-            {
+            let (r, tree_entry): (usize, Option<(usize, &str, &str)>) = if let Some(tree) = git_tree.as_ref() {
                 let Some(tree_row) = tree.rows.as_slice().get(disp_idx) else { break };
                 match &tree_row.kind {
                     GitTreeRowKind::Dir { label, path } => {
@@ -3607,28 +3293,13 @@ fn layout_table(
                         );
                         let item_x = rx + pref_w;
                         let icon_name = icon_name_for_file(path, None);
-                        let max_ch = layout_usize(((content_w - pref_w - icon_pad - 6.0) / m.cw)
-                            .floor()
-                            .max(4.0));
+                        let max_ch = layout_usize(((content_w - pref_w - icon_pad - 6.0) / m.cw).floor().max(4.0));
                         let txt = truncate_middle(label, max_ch);
                         let txt_w = layout_count(txt.chars().count()) * m.cw;
                         scene.svg_icon_alpha(item_x, iy, icon_s, icon_name, 0.7, clip_id);
-                        draw_shaded_filename(
-                            scene,
-                            item_x + icon_pad,
-                            ty,
-                            &txt,
-                            true,
-                            theme::INK_3,
-                            m,
-                            clip_id,
-                        );
-                        let cell_rect = HitRect::new(
-                            item_x - 3.0,
-                            cur_y,
-                            item_x + icon_pad + txt_w + 6.0,
-                            cur_y + row_h,
-                        );
+                        draw_shaded_filename(scene, item_x + icon_pad, ty, &txt, true, theme::INK_3, m, clip_id);
+                        let cell_rect =
+                            HitRect::new(item_x - 3.0, cur_y, item_x + icon_pad + txt_w + 6.0, cur_y + row_h);
                         scene.push_drag_source_clipped(
                             cell_rect,
                             clip_id,
@@ -3642,11 +3313,7 @@ fn layout_table(
                             cell_rect,
                             clip_id,
                             HoverKind::FileEntry {
-                                full_path: full_path_for_entry(
-                                    &block.prompt_snapshot.cwd,
-                                    ls_prefix,
-                                    path,
-                                ),
+                                full_path: full_path_for_entry(&block.prompt_snapshot.cwd, ls_prefix, path),
                                 name: path.to_owned(),
                                 icon: Some(icon_name),
                                 is_dir: true,
@@ -3668,9 +3335,7 @@ fn layout_table(
                 (row, None)
             };
 
-            let row_file_kind = type_col_idx
-                .and_then(|ti| table.cell(r, ti))
-                .and_then(Value::as_str);
+            let row_file_kind = type_col_idx.and_then(|ti| table.cell(r, ti)).and_then(Value::as_str);
 
             let dust = all_row_dust.get(r).copied().flatten();
             let directory_mtime = |is_dir: bool| {
@@ -3688,12 +3353,7 @@ fn layout_table(
                 let [hr, hg, hb, _] = theme::recency_heat_color(age_secs);
                 let blend = if age_secs < 600 { 0.42 } else { 0.28 };
                 let [red, green, blue, alpha] = base;
-                [
-                    red + (hr - red) * blend,
-                    green + (hg - green) * blend,
-                    blue + (hb - blue) * blend,
-                    alpha,
-                ]
+                [red + (hr - red) * blend, green + (hg - green) * blend, blue + (hb - blue) * blend, alpha]
             };
 
             let mut expanded_for_row: Vec<(usize, &Value<'_>)> = Vec::new();
@@ -3743,8 +3403,8 @@ fn layout_table(
                                     .and_then(|pc| table.cell(r, pc))
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
-                                let is_dir = row_file_kind.is_some_and(blaze_sniff::is_dir_label)
-                                    || leaf_name.ends_with('/');
+                                let is_dir =
+                                    row_file_kind.is_some_and(blaze_sniff::is_dir_label) || leaf_name.ends_with('/');
                                 let icon_name = icon_name_for_file(rel_path, row_file_kind);
                                 let display_name = if is_dir && !leaf_name.ends_with('/') {
                                     format!("{leaf_name}/")
@@ -3758,8 +3418,7 @@ fn layout_table(
                                         .and_then(|&next_r| tree_prefix_col.and_then(|pc| table.cell(next_r, pc)))
                                         .and_then(Value::as_str)
                                         .unwrap_or("");
-                                    let (next_segs, next_mask, next_elbow) =
-                                        parse_tree_prefix(next_prefix);
+                                    let (next_segs, next_mask, next_elbow) = parse_tree_prefix(next_prefix);
                                     (next_elbow.is_some() && next_segs == cur_segs + 1)
                                         || (cur_segs < 64 && ((next_mask >> cur_segs) & 1) != 0)
                                 };
@@ -3774,21 +3433,17 @@ fn layout_table(
                                     clip_id,
                                 );
                                 let item_x = rx + pref_w;
-                                let max_ch = layout_usize(((content_w - pref_w - icon_pad - 6.0) / m.cw)
-                                    .floor()
-                                    .max(4.0));
+                                let max_ch =
+                                    layout_usize(((content_w - pref_w - icon_pad - 6.0) / m.cw).floor().max(4.0));
                                 let txt = truncate_chars(&display_name, max_ch);
                                 let txt_w = layout_count(txt.chars().count()) * m.cw;
                                 let mut name_col = if is_dir { theme::INK_1 } else { theme::INK_2 };
                                 name_col = recent_name_color(name_col, is_dir);
-                                let tree_full_path = full_path_for_entry(
-                                    block.state_after.cwd.as_ref(),
-                                    ls_prefix,
-                                    rel_path,
-                                );
-                                let tree_entity = crate::term_server::lookup_global_path_entity(
-                                    std::path::Path::new(&tree_full_path),
-                                );
+                                let tree_full_path =
+                                    full_path_for_entry(block.state_after.cwd.as_ref(), ls_prefix, rel_path);
+                                let tree_entity = crate::term_server::lookup_global_path_entity(std::path::Path::new(
+                                    &tree_full_path,
+                                ));
                                 if let Some(c) = tree_entity.as_ref().and_then(|e| e.color) {
                                     name_col = rgba_u8_to_f32(c);
                                 }
@@ -3800,16 +3455,8 @@ fn layout_table(
                                 let drawn_icon_pad = if let Some(sym) =
                                     tree_entity.as_ref().and_then(|e| e.symbol.as_deref())
                                 {
-                                    draw_symbol_or_emoji(
-                                        scene,
-                                        item_x,
-                                        iy,
-                                        icon_s,
-                                        sym,
-                                        Some(name_col),
-                                        1.0,
-                                        clip_id,
-                                    ) + 6.0
+                                    draw_symbol_or_emoji(scene, item_x, iy, icon_s, sym, Some(name_col), 1.0, clip_id)
+                                        + 6.0
                                 } else {
                                     scene.svg_icon(item_x, iy, icon_s, icon_name, clip_id);
                                     icon_pad
@@ -3867,8 +3514,8 @@ fn layout_table(
                                 let content_w = (content_w - tree_pref_w).max(m.cw * 2.0);
                                 let raw_name = format_value_cell_at(cell, Some(now_ns));
                                 let icon_name = icon_name_for_file(&raw_name, row_file_kind);
-                                let is_dir = row_file_kind.is_some_and(blaze_sniff::is_dir_label)
-                                    || raw_name.ends_with('/');
+                                let is_dir =
+                                    row_file_kind.is_some_and(blaze_sniff::is_dir_label) || raw_name.ends_with('/');
                                 let display_name = if is_dir && !raw_name.ends_with('/') {
                                     format!("{raw_name}/")
                                 } else {
@@ -3881,19 +3528,15 @@ fn layout_table(
                                 };
                                 // Subtle warm recency glow on freshly modified files/folders (< 2h)
                                 // when not already colored by git status (`M`, `A`, `?`, ignored).
-                                let is_neutral_git =
-                                    matches!(row_git, None | Some(GitFileStatus::Tracked));
+                                let is_neutral_git = matches!(row_git, None | Some(GitFileStatus::Tracked));
                                 if is_neutral_git {
                                     name_col = recent_name_color(name_col, is_dir);
                                 }
-                                let entry_full_path = full_path_for_entry(
-                                    &block.prompt_snapshot.cwd,
-                                    ls_prefix,
-                                    &raw_name,
-                                );
-                                let entry_entity = crate::term_server::lookup_global_path_entity(
-                                    std::path::Path::new(&entry_full_path),
-                                );
+                                let entry_full_path =
+                                    full_path_for_entry(&block.prompt_snapshot.cwd, ls_prefix, &raw_name);
+                                let entry_entity = crate::term_server::lookup_global_path_entity(std::path::Path::new(
+                                    &entry_full_path,
+                                ));
                                 if let Some(c) = entry_entity.as_ref().and_then(|e| e.color) {
                                     name_col = rgba_u8_to_f32(c);
                                 }
@@ -3903,7 +3546,8 @@ fn layout_table(
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or(tree_leaf.unwrap_or(&display_name));
                                 let git_pad = if badge.is_some() { m.cw * 1.8 } else { 0.0 };
-                                let max_ch = layout_usize(((content_w - icon_pad - 8.0 - git_pad) / m.cw).floor().max(4.0));
+                                let max_ch =
+                                    layout_usize(((content_w - icon_pad - 8.0 - git_pad) / m.cw).floor().max(4.0));
                                 // Middle-truncate nested paths (`crates/…/layout.rs`) so filenames stay visible!
                                 let txt = if shown_name.contains('/') {
                                     truncate_middle(shown_name, max_ch)
@@ -3911,13 +3555,12 @@ fn layout_table(
                                     truncate_chars(shown_name, max_ch)
                                 };
                                 let txt_w = layout_count(txt.chars().count()) * m.cw;
-                                let drawn_icon_pad = if let Some(sym) =
-                                    entry_entity.as_ref().and_then(|e| e.symbol.as_deref())
-                                {
-                                    symbol_display_width(sym, icon_s) + 6.0
-                                } else {
-                                    icon_pad
-                                };
+                                let drawn_icon_pad =
+                                    if let Some(sym) = entry_entity.as_ref().and_then(|e| e.symbol.as_deref()) {
+                                        symbol_display_width(sym, icon_s) + 6.0
+                                    } else {
+                                        icon_pad
+                                    };
                                 let chip_w = (drawn_icon_pad + txt_w + 10.0).min(content_w + 2.0);
                                 let bx0 = rx - 5.0;
                                 let by0 = cur_y + 2.0;
@@ -3998,11 +3641,7 @@ fn layout_table(
                                 scene.push_drag_source_clipped(
                                     HitRect::new(rx - 4.0, cur_y, rx + item_w, cur_y + row_h),
                                     clip_id,
-                                    DragPayload {
-                                        label: raw.clone(),
-                                        insert_text: raw,
-                                        icon: Some("rust_dark"),
-                                    },
+                                    DragPayload { label: raw.clone(), insert_text: raw, icon: Some("rust_dark") },
                                 );
                             }
                             ColDisplay::Process => {
@@ -4018,16 +3657,11 @@ fn layout_table(
                                     .and_then(|ec| table.cell(r, ec))
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
-                                let full_sha = sha_col_idx
-                                    .and_then(|sc| table.cell(r, sc))
-                                    .and_then(Value::as_str);
+                                let full_sha = sha_col_idx.and_then(|sc| table.cell(r, sc)).and_then(Value::as_str);
                                 let avatar_s = 15.0f32.min(m.ch + 1.0);
                                 let av_pad = avatar_s + 7.0;
-                                let av = crate::git_meta_driver::request_avatar(
-                                    email,
-                                    full_sha,
-                                    table_gh_repo.as_ref(),
-                                );
+                                let av =
+                                    crate::git_meta_driver::request_avatar(email, full_sha, table_gh_repo.as_ref());
                                 draw_git_avatar(
                                     scene,
                                     rx,
@@ -4062,11 +3696,7 @@ fn layout_table(
                                 let txt = truncate_chars(&short_sha, max_ch);
                                 scene.text(rx, ty, txt, theme::rgb(0x8a, 0xa8, 0xd4), false, false, clip_id);
                                 let cell_rect = HitRect::new(rx, cur_y, rx + content_w, cur_y + row_h);
-                                scene.push_hit_clipped(
-                                    cell_rect,
-                                    clip_id,
-                                    HitAction::CopyText(short_sha.clone()),
-                                );
+                                scene.push_hit_clipped(cell_rect, clip_id, HitAction::CopyText(short_sha.clone()));
                                 let summary = summary_col_idx
                                     .and_then(|sc| table.cell(r, sc))
                                     .and_then(Value::as_str)
@@ -4080,11 +3710,7 @@ fn layout_table(
                                     cell_rect,
                                     clip_id,
                                     HoverKind::Tooltip {
-                                        title: if summary.is_empty() {
-                                            short_sha
-                                        } else {
-                                            summary.to_owned()
-                                        },
+                                        title: if summary.is_empty() { short_sha } else { summary.to_owned() },
                                         subtitle: Some(format!("{full_sha} · click to copy SHA")),
                                     },
                                 );
@@ -4096,22 +3722,43 @@ fn layout_table(
                                     if col_name == "readonly" {
                                         if *flag {
                                             let ls = m.icon_sm();
-                                            draw_icon(scene, Icon::Lock, rx + 2.0, ty + (m.ch - ls) * 0.5, ls, theme::INK_2, clip_id);
+                                            draw_icon(
+                                                scene,
+                                                Icon::Lock,
+                                                rx + 2.0,
+                                                ty + (m.ch - ls) * 0.5,
+                                                ls,
+                                                theme::INK_2,
+                                                clip_id,
+                                            );
                                             scene.push_hover_clipped(
                                                 HitRect::new(rx, cur_y, rx + 18.0, cur_y + row_h),
                                                 clip_id,
-                                                HoverKind::Tooltip {
-                                                    title: "read-only".to_owned(),
-                                                    subtitle: None,
-                                                },
+                                                HoverKind::Tooltip { title: "read-only".to_owned(), subtitle: None },
                                             );
                                         } else {
-                                            scene.text(rx + 4.0, ty, "·", theme::rgba(0x57, 0x57, 0x5a, 0.45), false, false, clip_id);
+                                            scene.text(
+                                                rx + 4.0,
+                                                ty,
+                                                "·",
+                                                theme::rgba(0x57, 0x57, 0x5a, 0.45),
+                                                false,
+                                                false,
+                                                clip_id,
+                                            );
                                         }
                                     } else if *flag {
                                         scene.over_circle(rx + 6.0, ty + m.ch * 0.5, 3.0, theme::OK, clip_id);
                                     } else {
-                                        scene.text(rx + 4.0, ty, "·", theme::rgba(0x57, 0x57, 0x5a, 0.45), false, false, clip_id);
+                                        scene.text(
+                                            rx + 4.0,
+                                            ty,
+                                            "·",
+                                            theme::rgba(0x57, 0x57, 0x5a, 0.45),
+                                            false,
+                                            false,
+                                            clip_id,
+                                        );
                                     }
                                 } else {
                                     let raw = format_value_cell_at(cell, Some(now_ns));
@@ -4122,8 +3769,8 @@ fn layout_table(
                                         || raw.eq_ignore_ascii_case("current")
                                         || raw == "R"
                                         || raw == "S";
-                                    let is_danger = raw.eq_ignore_ascii_case("conflict")
-                                        || raw.eq_ignore_ascii_case("deleted");
+                                    let is_danger =
+                                        raw.eq_ignore_ascii_case("conflict") || raw.eq_ignore_ascii_case("deleted");
                                     let compact_w = content_w < 7.5 * m.cw;
                                     if compact_w {
                                         // Crisp compact single-letter status badge when narrow (`M`, `A`, `D`, `?`, `R`).
@@ -4177,11 +3824,8 @@ fn layout_table(
                                 let row_is_dir = row_file_kind.is_some_and(blaze_sniff::is_dir_label);
                                 let effective_max = column.max_bytes.max(dust_max_bytes);
                                 let bar_on = effective_max > 0;
-                                let text_area_w = if bar_on {
-                                    (content_w - SIZE_BAR_W - 10.0).max(m.cw * 3.0)
-                                } else {
-                                    content_w
-                                };
+                                let text_area_w =
+                                    if bar_on { (content_w - SIZE_BAR_W - 10.0).max(m.cw * 3.0) } else { content_w };
                                 let tier_bar_color = |bytes: u64, scanning: bool| -> [f32; 4] {
                                     if scanning {
                                         return theme::rgba(0xe5, 0xb5, 0x67, 0.50);
@@ -4193,39 +3837,47 @@ fn layout_table(
                                         blaze_dust::SizeTier::GiB => theme::rgb(0xe8, 0x6a, 0x45),
                                     }
                                 };
-                                let draw_size = |scene: &mut Scene,
-                                                 raw: &str,
-                                                 bytes: Option<u64>,
-                                                 progress: Option<blaze_dust::DustProgress>| {
-                                    let scanning = progress.is_some_and(|prog| !prog.done);
-                                    let max_ch = layout_usize((text_area_w / m.cw).floor().max(2.0));
-                                    let txt = truncate_chars(raw, max_ch);
-                                    let tx = rx + text_area_w - layout_count(txt.chars().count()) * m.cw;
-                                    let color = if scanning { theme::INK_3 } else { theme::INK_2 };
-                                    scene.text(tx, ty, txt, color, false, false, clip_id);
+                                let draw_size =
+                                    |scene: &mut Scene,
+                                     raw: &str,
+                                     bytes: Option<u64>,
+                                     progress: Option<blaze_dust::DustProgress>| {
+                                        let scanning = progress.is_some_and(|prog| !prog.done);
+                                        let max_ch = layout_usize((text_area_w / m.cw).floor().max(2.0));
+                                        let txt = truncate_chars(raw, max_ch);
+                                        let tx = rx + text_area_w - layout_count(txt.chars().count()) * m.cw;
+                                        let color = if scanning { theme::INK_3 } else { theme::INK_2 };
+                                        scene.text(tx, ty, txt, color, false, false, clip_id);
 
-                                    let Some(bytes) = bytes else { return };
-                                    if bar_on && bytes > 0 {
-                                        let frac = blaze_dust::bar_fraction(bytes, effective_max);
-                                        if frac >= 0.02 {
-                                            let bx = rx + text_area_w + 10.0;
-                                            let by = ty + m.ch * 0.5 - 2.0;
-                                            let fill_w = (SIZE_BAR_W * frac).max(3.0);
-                                            scene.fill_rect(
-                                                [bx, by, bx + SIZE_BAR_W, by + 4.0],
-                                                2.0, theme::BG_TRACK, clip_id,
-                                            );
-                                            scene.fill_rect(
-                                                [bx, by, bx + fill_w, by + 4.0],
-                                                2.0, tier_bar_color(bytes, scanning), clip_id,
-                                            );
+                                        let Some(bytes) = bytes else { return };
+                                        if bar_on && bytes > 0 {
+                                            let frac = blaze_dust::bar_fraction(bytes, effective_max);
+                                            if frac >= 0.02 {
+                                                let bx = rx + text_area_w + 10.0;
+                                                let by = ty + m.ch * 0.5 - 2.0;
+                                                let fill_w = (SIZE_BAR_W * frac).max(3.0);
+                                                scene.fill_rect(
+                                                    [bx, by, bx + SIZE_BAR_W, by + 4.0],
+                                                    2.0,
+                                                    theme::BG_TRACK,
+                                                    clip_id,
+                                                );
+                                                scene.fill_rect(
+                                                    [bx, by, bx + fill_w, by + 4.0],
+                                                    2.0,
+                                                    tier_bar_color(bytes, scanning),
+                                                    clip_id,
+                                                );
+                                            }
                                         }
-                                    }
-                                    push_exact_size_hover(
-                                        scene, HitRect::new(rx, cur_y, rx + content_w, cur_y + row_h),
-                                        bytes, progress, clip_id,
-                                    );
-                                };
+                                        push_exact_size_hover(
+                                            scene,
+                                            HitRect::new(rx, cur_y, rx + content_w, cur_y + row_h),
+                                            bytes,
+                                            progress,
+                                            clip_id,
+                                        );
+                                    };
                                 if row_is_dir {
                                     if let Some(prog) = dust.filter(|p| p.done || p.bytes > 0) {
                                         let base = crate::dust_driver::format_bytes_compact(prog.bytes);
@@ -4239,7 +3891,15 @@ fn layout_table(
                                         draw_size(scene, &raw, Some(prog.bytes), Some(prog));
                                     } else {
                                         let placeholder = if dust.is_some() { "…" } else { "—" };
-                                        scene.text(rx + text_area_w - m.cw, ty, placeholder, theme::INK_4, false, false, clip_id);
+                                        scene.text(
+                                            rx + text_area_w - m.cw,
+                                            ty,
+                                            placeholder,
+                                            theme::INK_4,
+                                            false,
+                                            false,
+                                            clip_id,
+                                        );
                                     }
                                 } else {
                                     let raw = format_value_cell_at(cell, Some(now_ns));
@@ -4256,13 +3916,10 @@ fn layout_table(
                                 let dust_mtime = directory_mtime(row_is_dir);
                                 let (raw, txt_col, hover_dt) = if let Value::Date(dt) = cell {
                                     let eff_ns = dt.utc_ns.max(dust_mtime);
-                                    let eff_dt = blaze_sh::DateTime {
-                                        utc_ns: eff_ns,
-                                        offset_secs: dt.offset_secs,
-                                    };
+                                    let eff_dt = blaze_sh::DateTime { utc_ns: eff_ns, offset_secs: dt.offset_secs };
                                     let eff_val = Value::Date(eff_dt);
-                                    let age_secs = u64::try_from(now_ns.saturating_sub(eff_ns))
-                                        .unwrap_or(0) / 1_000_000_000;
+                                    let age_secs =
+                                        u64::try_from(now_ns.saturating_sub(eff_ns)).unwrap_or(0) / 1_000_000_000;
                                     (
                                         format_value_cell_at(&eff_val, Some(now_ns)),
                                         theme::recency_heat_color(age_secs),
@@ -4299,7 +3956,9 @@ fn layout_table(
                                 };
                                 // Render registered PUA custom symbols (`U+E100..=U+EFFF`) live inside
                                 // table cells (e.g. `term symbol list`'s `preview` column!).
-                                if let Some(sym) = raw.chars().next()
+                                if let Some(sym) = raw
+                                    .chars()
+                                    .next()
                                     .filter(|ch| ch.len_utf8() == raw.len())
                                     .and_then(|ch| crate::term_server::lookup_global_codepoint(u32::from(ch)))
                                 {
@@ -4329,10 +3988,7 @@ fn layout_table(
                                     scene.push_hover_clipped(
                                         cell_rect,
                                         clip_id,
-                                        HoverKind::Tooltip {
-                                            title: raw,
-                                            subtitle: None,
-                                        },
+                                        HoverKind::Tooltip { title: raw, subtitle: None },
                                     );
                                 }
                             }
@@ -4343,10 +3999,7 @@ fn layout_table(
             }
             if let (true, Some(snap), Some(fc)) = (show_ls_commit_col, ls_dir_commits.as_ref(), file_entry_col) {
                 let content_w = (ls_commit_col_w - col_gap).max(m.cw * 6.0);
-                let raw_name = table
-                    .cell(r, fc)
-                    .map(|c| format_value_cell_at(c, Some(now_ns)))
-                    .unwrap_or_default();
+                let raw_name = table.cell(r, fc).map(|c| format_value_cell_at(c, Some(now_ns))).unwrap_or_default();
                 let entry_key = raw_name.trim_end_matches('/');
                 if let Some(cm) = snap.entries.get(entry_key) {
                     let avatar_s = 15.0f32.min(m.ch + 1.0);
@@ -4378,11 +4031,7 @@ fn layout_table(
                         scene.text(subj_x, ty, subj_txt, theme::INK_3, false, false, clip_id);
                     }
                     let cell_rect = HitRect::new(rx, cur_y, rx + content_w, cur_y + row_h);
-                    scene.push_hit_clipped(
-                        cell_rect,
-                        clip_id,
-                        HitAction::CopyText(cm.short_sha.clone()),
-                    );
+                    scene.push_hit_clipped(cell_rect, clip_id, HitAction::CopyText(cm.short_sha.clone()));
                     let mut iso = String::new();
                     if cm.author_time_secs > 0 {
                         let _ = blaze_sh::format_date(
@@ -4406,10 +4055,7 @@ fn layout_table(
                     scene.push_hover_clipped(
                         cell_rect,
                         clip_id,
-                        HoverKind::Tooltip {
-                            title: cm.subject.clone(),
-                            subtitle: Some(sub),
-                        },
+                        HoverKind::Tooltip { title: cm.subject.clone(), subtitle: Some(sub) },
                     );
                 } else {
                     scene.text(rx, ty, "—", theme::INK_4, false, false, clip_id);
@@ -4453,29 +4099,20 @@ fn layout_table(
     // Crisp macOS-style minimal scrollbar track + thumb when scrolling a large table on the row grid.
     if is_scrollable && max_first_row > 0 {
         scene.row_scrollbar(
-            x1 + 5.0, rows_top_y, cur_y,
+            x1 + 5.0,
+            rows_top_y,
+            cur_y,
             layout_count(visible_rows) / layout_count(disp_rows),
             layout_count(first_row) / layout_count(max_first_row),
             clip_id,
         );
-        scene.push_scroll_region(
-            HitRect::new(x0, y0, x1 + 14.0, cur_y),
-            clip_id,
-            block.id,
-            max_scroll_y,
-            0.0,
-        );
+        scene.push_scroll_region(HitRect::new(x0, y0, x1 + 14.0, cur_y), clip_id, block.id, max_scroll_y, 0.0);
     }
 
     if depth <= 1 && disp_rows > fold_rows {
         cur_y += 4.0;
         let lbl = if block.folded {
-            format!(
-                "rows {}–{} of {} · scroll or show all",
-                first_row + 1,
-                first_row + visible_rows,
-                disp_rows
-            )
+            format!("rows {}–{} of {} · scroll or show all", first_row + 1, first_row + visible_rows, disp_rows)
         } else {
             format!("− collapse to {fold_rows}-row scrollable view")
         };
@@ -4524,10 +4161,7 @@ enum GitTreeRowKind {
 /// Git change words the native `git status` table writes in its `status` column
 /// (`prompt::status_label_for_tag`), plus the rename/add words the status renderer knows.
 fn is_git_change_word(s: &str) -> bool {
-    matches!(
-        s,
-        "staged" | "modified" | "deleted" | "untracked" | "conflict" | "renamed" | "added"
-    )
+    matches!(s, "staged" | "modified" | "deleted" | "untracked" | "conflict" | "renamed" | "added")
 }
 
 /// Recognizes the native `git status` table: a `status` column holding only git change words,
@@ -4540,10 +4174,7 @@ fn is_git_status_table(table: &Table<'_>, name_col: usize) -> bool {
         return false;
     }
     (0..table.nrows()).all(|r| {
-        table
-            .cell(r, status_col)
-            .and_then(Value::as_str)
-            .is_some_and(is_git_change_word)
+        table.cell(r, status_col).and_then(Value::as_str).is_some_and(is_git_change_word)
             && table.cell(r, name_col).and_then(Value::as_str).is_some()
     })
 }
@@ -4577,15 +4208,12 @@ fn split_git_tree_path<'p>(path: &'p str) -> CapVec<&'p str> using alloc: Alloc<
 /// Lay `(table_row, path)` entries out as a rough `eza --tree` scoped to them: sorted by path
 /// segments, each directory a row above its entries, a directory whose only child is a directory
 /// collapsed into one row (`packages/shell/src/`), and leaves showing their last segment.
-fn git_status_tree_rows<'a>(entries: &[(usize, &str)]) -> Scoped<'a, CapVec<GitTreeRow>>
-using alloc: Alloc<'a> {
+fn git_status_tree_rows<'a>(entries: &[(usize, &str)]) -> Scoped<'a, CapVec<GitTreeRow>> using alloc: Alloc<'a> {
     let mut items = CapVec::with_capacity(entries.len().min(MAX_LAYOUT_ROWS));
     for &(row, path) in entries {
         items.push((row, split_git_tree_path(path)));
     }
-    crate::sort_owned_rows(items.as_mut_slice(), |a, b| {
-        a.1.as_slice().cmp(b.1.as_slice()).then(a.0.cmp(&b.0))
-    });
+    crate::sort_owned_rows(items.as_mut_slice(), |a, b| a.1.as_slice().cmp(b.1.as_slice()).then(a.0.cmp(&b.0)));
     let mut out = CapVec::with_capacity(items.len().saturating_mul(2).min(MAX_LAYOUT_ROWS));
     let mut rails = CapVec::new();
     push_git_tree_level(&items, 0, true, &mut rails, &mut out);
@@ -4612,9 +4240,10 @@ fn push_git_tree_level(
         let is_dir = segs.len() > level + 1;
         i += 1;
         if is_dir {
-            while items.get(i).is_some_and(|(_, parts)| {
-                parts.len() > level + 1 && parts.as_slice().get(level) == Some(&seg)
-            }) {
+            while items
+                .get(i)
+                .is_some_and(|(_, parts)| parts.len() > level + 1 && parts.as_slice().get(level) == Some(&seg))
+            {
                 i += 1;
             }
         }
@@ -4631,13 +4260,7 @@ fn push_git_tree_level(
         if !is_dir {
             // Every item here has more than `level` segments: the top level splits to at least
             // one, and a directory group recurses at `next` only while all go past it.
-            out.push(GitTreeRow {
-                prefix,
-                kind: GitTreeRowKind::Entry {
-                    row: *row,
-                    leaf: seg.to_owned(),
-                },
-            });
+            out.push(GitTreeRow { prefix, kind: GitTreeRowKind::Entry { row: *row, leaf: seg.to_owned() } });
             continue;
         }
         // Collapse the chain while every entry goes deeper through one shared directory.
@@ -4651,10 +4274,7 @@ fn push_git_tree_level(
         label.push('/');
         let mut path = segs.get(..next).unwrap_or_default().join("/");
         path.push('/');
-        out.push(GitTreeRow {
-            prefix,
-            kind: GitTreeRowKind::Dir { label, path },
-        });
+        out.push(GitTreeRow { prefix, kind: GitTreeRowKind::Dir { label, path } });
         if !top {
             rails.push(!is_last);
         }
@@ -4722,11 +4342,7 @@ fn draw_dataframe_tree_guides(
     let cy = (cur_y + row_h * 0.5).round();
     let row_y1 = cur_y + row_h;
 
-    let pass_through_end = if last_is_elbow_last.is_some() {
-        segments_count.saturating_sub(1)
-    } else {
-        segments_count
-    };
+    let pass_through_end = if last_is_elbow_last.is_some() { segments_count.saturating_sub(1) } else { segments_count };
 
     // Continuous pass-through vertical ancestor rails spanning the exact full row height.
     for lvl in 0..pass_through_end.min(64) {
@@ -4761,11 +4377,7 @@ fn draw_dataframe_tree_guides(
         }
     }
 
-    if segments_count == 0 {
-        0.0
-    } else {
-        layout_count(segments_count) * TREE_STEP + 2.0
-    }
+    if segments_count == 0 { 0.0 } else { layout_count(segments_count) * TREE_STEP + 2.0 }
 }
 
 /// Draw a filename with subtle semantic shading between the stem and `.{ext}` (or trailing `/`):
@@ -4809,9 +4421,7 @@ fn draw_shaded_filename(
     }
 
     // Split leaf into `(stem, ext)` without mis-splitting dotfiles like `.gitignore` or `.env`.
-    let ext_dot = leaf
-        .rfind('.')
-        .filter(|&i| i > 0 && i + 1 < leaf.len());
+    let ext_dot = leaf.rfind('.').filter(|&i| i > 0 && i + 1 < leaf.len());
     let Some(dot_idx) = ext_dot else {
         scene.text(cur_x, y, leaf, base_col, false, false, clip_id);
         return;
@@ -4834,16 +4444,8 @@ fn draw_shaded_filename(
     let stem = leaf.get(..split_idx).unwrap_or(leaf);
     let suffix = leaf.get(split_idx..).unwrap_or_default();
 
-    let stem_col = if is_secondary {
-        scale_alpha(base_col, 0.80)
-    } else {
-        base_col
-    };
-    let ext_col = if is_secondary {
-        scale_alpha(base_col, 0.50)
-    } else {
-        scale_alpha(base_col, 0.64)
-    };
+    let stem_col = if is_secondary { scale_alpha(base_col, 0.80) } else { base_col };
+    let ext_col = if is_secondary { scale_alpha(base_col, 0.50) } else { scale_alpha(base_col, 0.64) };
 
     scene.text(cur_x, y, stem, stem_col, false, false, clip_id);
     let ex = cur_x + layout_count(stem.chars().count()) * m.cw;
@@ -4877,8 +4479,7 @@ fn with_cached_help_doc<R>(
             if map.len() > 48 {
                 map.clear();
             }
-            let parsed =
-                crate::help_view::parse_help_doc_in(cmd_source, lines, blaze_own::Alloc::global());
+            let parsed = crate::help_view::parse_help_doc_in(cmd_source, lines, blaze_own::Alloc::global());
             map.insert(key, parsed);
         }
         f(map.get(&key).and_then(Option::as_ref))
@@ -4917,38 +4518,16 @@ fn layout_command_output(
     let pill_w = m.measure(&pill_lbl, TextFace::MonoSmall) + 16.0;
     let bx0 = (x0 + width - pill_w).max(x0 + 80.0);
     let (pill_bg, pill_border, pill_fg) = if out.exit_code != 0 {
-        (
-            theme::rgba(0xe0, 0x6c, 0x75, 0.14),
-            theme::rgba(0xe0, 0x6c, 0x75, 0.55),
-            theme::DANGER,
-        )
+        (theme::rgba(0xe0, 0x6c, 0x75, 0.14), theme::rgba(0xe0, 0x6c, 0x75, 0.55), theme::DANGER)
     } else if stderr_len > 0 {
-        (
-            theme::rgba(0xe5, 0xb5, 0x67, 0.10),
-            theme::rgba(0xe5, 0xb5, 0x67, 0.45),
-            theme::rgb(0xe5, 0xb5, 0x67),
-        )
+        (theme::rgba(0xe5, 0xb5, 0x67, 0.10), theme::rgba(0xe5, 0xb5, 0x67, 0.45), theme::rgb(0xe5, 0xb5, 0x67))
     } else {
-        (
-            theme::rgba(0x4c, 0xc3, 0x8a, 0.08),
-            theme::rgba(0x4c, 0xc3, 0x8a, 0.36),
-            theme::rgb(0x7c, 0xd4, 0xa8),
-        )
+        (theme::rgba(0x4c, 0xc3, 0x8a, 0.08), theme::rgba(0x4c, 0xc3, 0x8a, 0.36), theme::rgb(0x7c, 0xd4, 0xa8))
     };
     let draw_meta_pill = |scene: &mut Scene, pill_y: f32, inset_right: f32| {
         let px1 = x0 + width - inset_right;
         let px0 = (px1 - pill_w).max(x0 + 80.0);
-        scene.round_rect(
-            px0,
-            pill_y,
-            px1,
-            pill_y + m.ch - 1.0,
-            (m.ch - 1.0) * 0.5,
-            pill_bg,
-            1.0,
-            pill_border,
-            clip_id,
-        );
+        scene.round_rect(px0, pill_y, px1, pill_y + m.ch - 1.0, (m.ch - 1.0) * 0.5, pill_bg, 1.0, pill_border, clip_id);
         scene.mono_small(px0 + 8.0, pill_y, &pill_lbl, pill_fg, out.exit_code != 0, false, clip_id);
         scene.push_hover_clipped(
             HitRect::new(px0, pill_y - 2.0, px1, pill_y + m.ch + 1.0),
@@ -5056,29 +4635,13 @@ fn layout_command_output(
     let plain = |line: &str| !line.chars().any(|ch| ch.is_control() && ch != '\t');
     if !truncated && lines.len() <= 500 && lines.iter().all(|(_, _, line)| plain(line)) {
         let all_refs: Vec<&str> = lines.iter().map(|(_, _, s)| s.as_str()).collect();
-        let help_h = with_cached_help_doc(
-            block_id,
-            cmd_source,
-            stdout_len,
-            stderr_len,
-            &all_refs,
-            |doc| {
-                doc.map(|d| {
-                    let h = crate::help_view::layout_help_doc(
-                        scene,
-                        d,
-                        x0,
-                        y0,
-                        width,
-                        pill_w + 18.0,
-                        m,
-                        clip_id,
-                    );
-                    draw_meta_pill(scene, y0 + 7.5, 14.0);
-                    h
-                })
-            },
-        );
+        let help_h = with_cached_help_doc(block_id, cmd_source, stdout_len, stderr_len, &all_refs, |doc| {
+            doc.map(|d| {
+                let h = crate::help_view::layout_help_doc(scene, d, x0, y0, width, pill_w + 18.0, m, clip_id);
+                draw_meta_pill(scene, y0 + 7.5, 14.0);
+                h
+            })
+        });
         if let Some(h) = help_h {
             return h;
         }
@@ -5134,15 +4697,7 @@ fn layout_command_output(
                 li = end;
                 let right_reserve = if row_idx == 0 { pill_w + 14.0 } else { 0.0 };
                 let h = crate::diag_view::layout_stderr_diagnostic_group(
-                    scene,
-                    &group,
-                    out.exit_code,
-                    x0,
-                    cur_y,
-                    width,
-                    right_reserve,
-                    m,
-                    clip_id,
+                    scene, &group, out.exit_code, x0, cur_y, width, right_reserve, m, clip_id,
                 );
                 cur_y += h + 4.0;
                 row_idx += li - group_start;
@@ -5150,11 +4705,7 @@ fn layout_command_output(
             }
         }
 
-        let default_fg = if is_err {
-            theme::rgb(0xec, 0x9b, 0x82)
-        } else {
-            theme::INK_1
-        };
+        let default_fg = if is_err { theme::rgb(0xec, 0x9b, 0x82) } else { theme::INK_1 };
         let spans = parse_ansi_sgr_spans(raw_line, style_state);
         let line_x = if is_err { x0 + 8.0 } else { x0 };
         let block_y0 = cur_y;
@@ -5168,7 +4719,9 @@ fn layout_command_output(
             for sp in &spans {
                 let mut fg = sp.style.fg.unwrap_or(default_fg);
                 if sp.style.dim {
-                    if let Some(alpha) = fg.last_mut() { *alpha *= 0.65; }
+                    if let Some(alpha) = fg.last_mut() {
+                        *alpha *= 0.65;
+                    }
                 }
                 let bg = sp.style.bg;
                 let mut rest = sp.text.as_str();
@@ -5200,7 +4753,10 @@ fn layout_command_output(
                             }
                         }
                         if let Some(sb) = last_space_b.filter(|&sb| sb > 0) {
-                            (rest.get(..sb).unwrap_or(rest), rest.get(sb + 1..).unwrap_or_default().trim_start_matches(' '))
+                            (
+                                rest.get(..sb).unwrap_or(rest),
+                                rest.get(sb + 1..).unwrap_or_default().trim_start_matches(' '),
+                            )
                         } else {
                             (rest.get(..cut_b).unwrap_or(rest), rest.get(cut_b..).unwrap_or_default())
                         }
@@ -5244,10 +4800,7 @@ fn layout_command_output(
         scene.push_hover_clipped(
             HitRect::new(x0, block_y0, max_line_x1.max(x0 + 40.0), cur_y),
             clip_id,
-            HoverKind::Tooltip {
-                title: format!("+{at_lbl} · {}", stream.as_str()),
-                subtitle: None,
-            },
+            HoverKind::Tooltip { title: format!("+{at_lbl} · {}", stream.as_str()), subtitle: None },
         );
         li += 1;
     }
@@ -5420,10 +4973,7 @@ fn parse_ansi_sgr_spans(s: &str, style: &mut AnsiStyle) -> Vec<StyledSpan> {
                     if matches!(bytes.get(j), Some(0x40..=0x7e)) {
                         if bytes.get(j) == Some(&b'm') {
                             if !cur.is_empty() {
-                                out.push(StyledSpan {
-                                    text: core::mem::take(&mut cur),
-                                    style: *style,
-                                });
+                                out.push(StyledSpan { text: core::mem::take(&mut cur), style: *style });
                             }
                             if let Some(params) = s.get(start..j) {
                                 apply_sgr_params(params, style);
@@ -5528,11 +5078,7 @@ fn push_exact_size_hover(
     let mut b_str = String::new();
     let _ = blaze_sh::format_u64_commas(bytes, &mut b_str);
     let unit = if bytes == 1 { "byte" } else { "bytes" };
-    let title = if dust.is_some() {
-        format!("{b_str} {unit} on disk")
-    } else {
-        format!("{b_str} {unit}")
-    };
+    let title = if dust.is_some() { format!("{b_str} {unit} on disk") } else { format!("{b_str} {unit}") };
     let subtitle = if let Some(prog) = dust {
         let mut files_s = String::new();
         let mut dirs_s = String::new();
@@ -5579,31 +5125,14 @@ fn push_exact_date_hover(
     } else {
         let _ = core::fmt::Write::write_fmt(&mut elapsed, format_args!("in {}s", diff_secs.unsigned_abs()));
     }
-    let subtitle = if is_recursive_folder {
-        format!("{elapsed} · latest edit inside folder")
-    } else {
-        elapsed
-    };
-    scene.push_hover_clipped(
-        rect,
-        clip_id,
-        HoverKind::Tooltip {
-            title: iso,
-            subtitle: Some(subtitle),
-        },
-    );
+    let subtitle = if is_recursive_folder { format!("{elapsed} · latest edit inside folder") } else { elapsed };
+    scene.push_hover_clipped(rect, clip_id, HoverKind::Tooltip { title: iso, subtitle: Some(subtitle) });
 }
 
 /// General reusable exact-value hover dispatcher for any formatted `blaze_sh::Value` across
 /// tables, records, and lists (`Size`, `Date`, `Duration`, large `Int`, `Float`).
 /// Returns `true` if a structured exact tooltip was attached.
-fn push_exact_value_hover(
-    scene: &mut Scene,
-    rect: HitRect,
-    val: &Value<'_>,
-    now_ns: i64,
-    clip_id: u32,
-) -> bool {
+fn push_exact_value_hover(scene: &mut Scene, rect: HitRect, val: &Value<'_>, now_ns: i64, clip_id: u32) -> bool {
     match val {
         Value::Size(Bytes(b)) if *b >= 0 => {
             push_exact_size_hover(scene, rect, b.unsigned_abs(), None, clip_id);
@@ -5634,10 +5163,7 @@ fn push_exact_value_hover(
             scene.push_hover_clipped(
                 rect,
                 clip_id,
-                HoverKind::Tooltip {
-                    title: format!("{neg}{ns_str} ns"),
-                    subtitle: sub,
-                },
+                HoverKind::Tooltip { title: format!("{neg}{ns_str} ns"), subtitle: sub },
             );
             true
         }
@@ -5648,10 +5174,7 @@ fn push_exact_value_hover(
             scene.push_hover_clipped(
                 rect,
                 clip_id,
-                HoverKind::Tooltip {
-                    title: format!("{neg}{s}"),
-                    subtitle: Some(format!("0x{:x}", n.unsigned_abs())),
-                },
+                HoverKind::Tooltip { title: format!("{neg}{s}"), subtitle: Some(format!("0x{:x}", n.unsigned_abs())) },
             );
             true
         }
@@ -5660,16 +5183,25 @@ fn push_exact_value_hover(
             scene.push_hover_clipped(
                 rect,
                 clip_id,
-                HoverKind::Tooltip {
-                    title: exact,
-                    subtitle: Some(format!("{f:.6e}")),
-                },
+                HoverKind::Tooltip { title: exact, subtitle: Some(format!("{f:.6e}")) },
             );
             true
         }
-        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Size(_)
-        | Value::String(_) | Value::Path { .. } | Value::Range(_) | Value::Binary(_) | Value::Output(_)
-        | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_) | Value::CellPath(_)
+        Value::Nothing
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::Size(_)
+        | Value::String(_)
+        | Value::Path { .. }
+        | Value::Range(_)
+        | Value::Binary(_)
+        | Value::Output(_)
+        | Value::List(_)
+        | Value::Record(_)
+        | Value::Table(_)
+        | Value::Closure(_)
+        | Value::CellPath(_)
         | Value::Error(_) => false,
     }
 }
@@ -5695,12 +5227,7 @@ fn layout_record(
     let icon_s = m.icon_sm();
     let icon_gutter = if has_any_icon { icon_s + 8.0 } else { 0.0 };
 
-    let max_key_chars = rec
-        .iter()
-        .map(|(k, _)| k.chars().count())
-        .max()
-        .unwrap_or(4)
-        .clamp(4, 28);
+    let max_key_chars = rec.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(4).clamp(4, 28);
     let key_col_w = (icon_gutter + layout_count(max_key_chars) * m.cw + 22.0).min(width * 0.38);
     let val_x = x0 + key_col_w;
     let val_w = (width - key_col_w).max(80.0);
@@ -5755,7 +5282,9 @@ fn layout_record(
                         let fill_col = if frac > 0.85 { theme::FIRE } else { theme::INK_3 };
                         scene.fill_rect(
                             [bar_x0, by0, bar_x0 + (bar_w * frac).max(3.0), by0 + 5.0],
-                            2.5, fill_col, clip_id,
+                            2.5,
+                            fill_col,
+                            clip_id,
                         );
                         let pct = format!("{:.0}%", frac * 100.0);
                         scene.text(bar_x0 + bar_w + 8.0, ty, pct, theme::INK_4, false, false, clip_id);
@@ -5796,16 +5325,11 @@ fn layout_list(
     let total_items = items.len();
     let row_h = m.ch + TABLE_ROW_PAD_Y * 2.0;
     let is_scrollable = depth <= 1 && block.folded && total_items > TABLE_FOLD_ROWS;
-    let visible_items = if is_scrollable {
-        TABLE_FOLD_ROWS
-    } else {
-        total_items
-    };
+    let visible_items = if is_scrollable { TABLE_FOLD_ROWS } else { total_items };
     let max_first_item = total_items.saturating_sub(visible_items);
     let max_scroll_y = layout_count(max_first_item) * row_h;
     let first_item = if is_scrollable {
-        layout_usize((block.table_scroll_y.max(0.0).min(max_scroll_y.max(0.0)) / row_h).round())
-            .min(max_first_item)
+        layout_usize((block.table_scroll_y.max(0.0).min(max_scroll_y.max(0.0)) / row_h).round()).min(max_first_item)
     } else {
         0
     };
@@ -5825,14 +5349,7 @@ fn layout_list(
             scene.text(val_x, cur_y + TABLE_ROW_PAD_Y, &txt, theme::value_color(val), false, false, clip_id);
             let cell_rect = HitRect::new(val_x, cur_y, x0 + content_w, cur_y + row_h);
             if !push_exact_value_hover(scene, cell_rect, val, now_ns, clip_id) && txt != raw {
-                scene.push_hover_clipped(
-                    cell_rect,
-                    clip_id,
-                    HoverKind::Tooltip {
-                        title: raw,
-                        subtitle: None,
-                    },
-                );
+                scene.push_hover_clipped(cell_rect, clip_id, HoverKind::Tooltip { title: raw, subtitle: None });
             }
         }
         cur_y += row_h;
@@ -5841,29 +5358,20 @@ fn layout_list(
     // Crisp macOS-style minimal scrollbar track + thumb when scrolling a folded list in place.
     if is_scrollable && max_first_item > 0 {
         scene.row_scrollbar(
-            x0 + content_w + 5.0, y0, cur_y,
+            x0 + content_w + 5.0,
+            y0,
+            cur_y,
             layout_count(visible_items) / layout_count(total_items),
             layout_count(first_item) / layout_count(max_first_item),
             clip_id,
         );
-        scene.push_scroll_region(
-            HitRect::new(x0, y0, x0 + width, cur_y),
-            clip_id,
-            block.id,
-            max_scroll_y,
-            0.0,
-        );
+        scene.push_scroll_region(HitRect::new(x0, y0, x0 + width, cur_y), clip_id, block.id, max_scroll_y, 0.0);
     }
 
     if depth <= 1 && total_items > TABLE_FOLD_ROWS {
         cur_y += 4.0;
         let lbl = if block.folded {
-            format!(
-                "items {}–{} of {} · scroll or show all",
-                first_item + 1,
-                first_item + visible_items,
-                total_items
-            )
+            format!("items {}–{} of {} · scroll or show all", first_item + 1, first_item + visible_items, total_items)
         } else {
             format!("− collapse to {TABLE_FOLD_ROWS}-item scrollable view")
         };
@@ -5899,11 +5407,7 @@ fn layout_scalar(
             PathKind::Symlink => Some("symlink"),
             PathKind::Unknown => None,
         };
-        let icon_name = if *kind == PathKind::Dir {
-            "folder_macos"
-        } else {
-            icon_name_for_file(raw, kind_hint)
-        };
+        let icon_name = if *kind == PathKind::Dir { "folder_macos" } else { icon_name_for_file(raw, kind_hint) };
         let icon_s = 14.0;
         let icon_pad = icon_s + 6.0;
         let type_lbl = "path";
@@ -5943,11 +5447,7 @@ fn layout_scalar(
         scene.push_drag_source_clipped(
             HitRect::new(x0 - 4.0, y0 - 2.0, x0 - 4.0 + chip_w, y0 + m.ch + 2.0),
             clip_id,
-            DragPayload {
-                label: shown,
-                insert_text: raw.to_owned(),
-                icon: Some(icon_name),
-            },
+            DragPayload { label: shown, insert_text: raw.to_owned(), icon: Some(icon_name) },
         );
         return m.ch + 4.0;
     }
@@ -5963,7 +5463,17 @@ fn layout_scalar(
     // Subtle pill-outlined type tag matching `Opt-in` in `ix.dev/blaze`!
     let pill_w = type_w + 14.0;
     let bx0 = x0 + width - pill_w;
-    scene.round_rect(bx0, y0 - 1.0, x0 + width, y0 + m.ch + 1.0, (m.ch + 2.0) * 0.5, [0.0; 4], 1.0, theme::LINE, clip_id);
+    scene.round_rect(
+        bx0,
+        y0 - 1.0,
+        x0 + width,
+        y0 + m.ch + 1.0,
+        (m.ch + 2.0) * 0.5,
+        [0.0; 4],
+        1.0,
+        theme::LINE,
+        clip_id,
+    );
     scene.text(bx0 + 7.0, y0, type_lbl, theme::INK_3, false, false, clip_id);
 
     let mut cur_y = y0;
@@ -6038,8 +5548,14 @@ fn layout_error_panel(
         scene.text(px, cur_y, gutter, theme::INK_4, false, false, clip_id);
         scene.text(px + gutter_w, cur_y, line_text, theme::INK_2, false, false, clip_id);
 
-        let start_b = clamp_char_boundary(source, usize::try_from(err.span.start).unwrap_or(usize::MAX).max(lc.line_start).min(lc.line_end));
-        let end_b = round_up_char_boundary(source, usize::try_from(err.span.end).unwrap_or(usize::MAX).max(start_b).min(lc.line_end));
+        let start_b = clamp_char_boundary(
+            source,
+            usize::try_from(err.span.start).unwrap_or(usize::MAX).max(lc.line_start).min(lc.line_end),
+        );
+        let end_b = round_up_char_boundary(
+            source,
+            usize::try_from(err.span.end).unwrap_or(usize::MAX).max(start_b).min(lc.line_end),
+        );
         let col0 = source.get(lc.line_start..start_b).unwrap_or_default().chars().count();
         let span_chars = source.get(start_b..end_b).unwrap_or_default().chars().count().max(1);
         let ux0 = px + gutter_w + layout_count(col0) * m.cw;
@@ -6110,11 +5626,7 @@ fn layout_rust_cell_body(
 
     scene.svg_icon(px, cur_y + (m.ch - icon_s) * 0.5, icon_s, "rust_dark", clip_id);
     let timing = if run_ms > 0 {
-        format!(
-            "blaze run · {} / {}",
-            format_duration_ms(compile_ms),
-            format_duration_ms(run_ms)
-        )
+        format!("blaze run · {} / {}", format_duration_ms(compile_ms), format_duration_ms(run_ms))
     } else {
         format!("blaze run · {}", format_duration_ms(compile_ms))
     };
@@ -6182,34 +5694,14 @@ fn layout_inline_terminal(
     } else {
         (1.0, theme::LINE)
     };
-    scene.round_rect(
-        x0,
-        y0,
-        x1,
-        y0 + total_h,
-        8.0,
-        theme::BG_SURFACE,
-        border_w,
-        border_col,
-        clip_id,
-    );
+    scene.round_rect(x0, y0, x1, y0 + total_h, 8.0, theme::BG_SURFACE, border_w, border_col, clip_id);
     if running {
         let card_rect = HitRect::new(x0, y0, x1, y0 + total_h);
         scene.inline_pty_rect = Some(card_rect);
         scene.push_hit_clipped(card_rect, clip_id, HitAction::FocusInlinePty(block_id));
     }
     let inner_clip = scene.push_clip(x0 + 1.0, y0 + 1.0, x1 - 1.0, y0 + total_h - 1.0, 7.0);
-    draw_terminal_rows(
-        scene,
-        term,
-        x0 + pad,
-        y0 + pad,
-        show_rows,
-        m,
-        cursor_on,
-        focused,
-        inner_clip,
-    );
+    draw_terminal_rows(scene, term, x0 + pad, y0 + pad, show_rows, m, cursor_on, focused, inner_clip);
     total_h
 }
 
@@ -6227,16 +5719,7 @@ pub fn layout_fullscreen_terminal(
     inline_titlebar: bool,
 ) -> Scene {
     layout_fullscreen_terminal_inner(
-        term,
-        store,
-        prompt,
-        viewport_w,
-        viewport_h,
-        m,
-        cursor_on,
-        zoom_pct,
-        inline_titlebar,
-        true,
+        term, store, prompt, viewport_w, viewport_h, m, cursor_on, zoom_pct, inline_titlebar, true,
     )
 }
 
@@ -6250,9 +5733,7 @@ pub fn layout_fullscreen_terminal_pane(
     cursor_on: bool,
     zoom_pct: u16,
 ) -> Scene {
-    layout_fullscreen_terminal_inner(
-        term, store, prompt, viewport_w, viewport_h, m, cursor_on, zoom_pct, false, false,
-    )
+    layout_fullscreen_terminal_inner(term, store, prompt, viewport_w, viewport_h, m, cursor_on, zoom_pct, false, false)
 }
 
 fn layout_fullscreen_terminal_inner(
@@ -6272,11 +5753,7 @@ fn layout_fullscreen_terminal_inner(
     let vh = viewport_h.max(160.0);
     let colors = term.colors();
     let bg0 = colors.background.get().unwrap_or(theme::TERM_BG);
-    scene.clear_color = [
-        f32::from(bg0.r) / 255.0,
-        f32::from(bg0.g) / 255.0,
-        f32::from(bg0.b) / 255.0,
-    ];
+    scene.clear_color = [f32::from(bg0.r) / 255.0, f32::from(bg0.g) / 255.0, f32::from(bg0.b) / 255.0];
     scene.scroll_viewport_height = (vh - TOP_BAR_H).max(1.0);
     scene.input_top_y = vh;
 
@@ -6349,7 +5826,9 @@ fn draw_terminal_rows(
                     VtCursor::Underline => scene.over_round_rect(x0, y1 - 2.0, x1, y1, 0.0, color, clip_id),
                     VtCursor::BlockHollow => {
                         if !cursor_focused {
-                            if let Some(alpha) = color.last_mut() { *alpha = 0.34; }
+                            if let Some(alpha) = color.last_mut() {
+                                *alpha = 0.34;
+                            }
                         }
                         scene.round_rect(x0, y0, x1, y1, 1.0, [0.0; 4], 1.0, color, clip_id);
                     }
@@ -6361,7 +5840,9 @@ fn draw_terminal_rows(
             }
             let mut color = vt_rgbf(fg);
             if f.faint {
-                if let Some(alpha) = color.last_mut() { *alpha = 0.55; }
+                if let Some(alpha) = color.last_mut() {
+                    *alpha = 0.55;
+                }
             }
             if f.underline != VtUnderline::None {
                 let uy = y0 + m.ch - 2.0;
@@ -6423,7 +5904,9 @@ fn draw_custom_terminal_glyph(
     // edges that touch the cell boundary so adjacent block cells join with alpha == 1.0.
     let mut emit_frac = |fx0: f32, fy0: f32, fx1: f32, fy1: f32, alpha_scale: f32| {
         let mut c = color;
-        if let Some(alpha) = c.last_mut() { *alpha *= alpha_scale; }
+        if let Some(alpha) = c.last_mut() {
+            *alpha *= alpha_scale;
+        }
         let rx0 = x0 + w * fx0 - if fx0 <= 0.001 { BLEED } else { 0.0 };
         let ry0 = y0 + h * fy0 - if fy0 <= 0.001 { BLEED } else { 0.0 };
         let rx1 = x0 + w * fx1 + if fx1 >= 0.999 { BLEED } else { 0.0 };
@@ -6434,22 +5917,22 @@ fn draw_custom_terminal_glyph(
     // 1. Block Elements (`U+2580..=U+259F`)
     if (0x2580..=0x259F).contains(&cp) {
         match cp {
-            0x2580 => emit_frac(0.0, 0.0, 1.0, 0.5, 1.0),                 // ▀ Upper half
+            0x2580 => emit_frac(0.0, 0.0, 1.0, 0.5, 1.0), // ▀ Upper half
             0x2581..=0x2587 => {
                 let frac = layout_count(crate::u32_to_usize(cp - 0x2580)) / 8.0; // ▁..▇ Lower 1/8..7/8
                 emit_frac(0.0, 1.0 - frac, 1.0, 1.0, 1.0);
             }
-            0x2588 => emit_frac(0.0, 0.0, 1.0, 1.0, 1.0),                 // █ Full block
+            0x2588 => emit_frac(0.0, 0.0, 1.0, 1.0, 1.0), // █ Full block
             0x2589..=0x258F => {
                 let frac = layout_count(crate::u32_to_usize(0x2590 - cp)) / 8.0; // ▉..▏ Left 7/8..1/8
                 emit_frac(0.0, 0.0, frac, 1.0, 1.0);
             }
-            0x2590 => emit_frac(0.5, 0.0, 1.0, 1.0, 1.0),                 // ▐ Right half
-            0x2591 => emit_frac(0.0, 0.0, 1.0, 1.0, 0.25),                // ░ Light shade
-            0x2592 => emit_frac(0.0, 0.0, 1.0, 1.0, 0.50),                // ▒ Medium shade
-            0x2593 => emit_frac(0.0, 0.0, 1.0, 1.0, 0.75),                // ▓ Dark shade
-            0x2594 => emit_frac(0.0, 0.0, 1.0, 0.125, 1.0),               // ▔ Upper 1/8
-            0x2595 => emit_frac(0.875, 0.0, 1.0, 1.0, 1.0),               // ▕ Right 1/8
+            0x2590 => emit_frac(0.5, 0.0, 1.0, 1.0, 1.0),   // ▐ Right half
+            0x2591 => emit_frac(0.0, 0.0, 1.0, 1.0, 0.25),  // ░ Light shade
+            0x2592 => emit_frac(0.0, 0.0, 1.0, 1.0, 0.50),  // ▒ Medium shade
+            0x2593 => emit_frac(0.0, 0.0, 1.0, 1.0, 0.75),  // ▓ Dark shade
+            0x2594 => emit_frac(0.0, 0.0, 1.0, 0.125, 1.0), // ▔ Upper 1/8
+            0x2595 => emit_frac(0.875, 0.0, 1.0, 1.0, 1.0), // ▕ Right 1/8
             // Quadrant blocks (`▖`..`▟`, bitmask: UL=1, UR=2, LL=4, LR=8).
             0x2596..=0x259F => {
                 let mask: u8 = match cp {
@@ -6487,10 +5970,18 @@ fn draw_custom_terminal_glyph(
                         emit_frac(0.5, 0.0, 1.0, 0.52, 1.0);
                     }
                 } else {
-                    if ul { emit_frac(0.0, 0.0, 0.5, 0.5, 1.0); }
-                    if ur { emit_frac(0.5, 0.0, 1.0, 0.5, 1.0); }
-                    if ll { emit_frac(0.0, 0.5, 0.5, 1.0, 1.0); }
-                    if lr { emit_frac(0.5, 0.5, 1.0, 1.0, 1.0); }
+                    if ul {
+                        emit_frac(0.0, 0.0, 0.5, 0.5, 1.0);
+                    }
+                    if ur {
+                        emit_frac(0.5, 0.0, 1.0, 0.5, 1.0);
+                    }
+                    if ll {
+                        emit_frac(0.0, 0.5, 0.5, 1.0, 1.0);
+                    }
+                    if lr {
+                        emit_frac(0.5, 0.5, 1.0, 1.0, 1.0);
+                    }
                 }
             }
             _ => return false,
@@ -6503,22 +5994,22 @@ fn draw_custom_terminal_glyph(
     // Tuple: `(left, right, up, down)`.
     if (0x2500..=0x257F).contains(&cp) {
         let arms: Option<(u8, u8, u8, u8)> = match cp {
-            0x2500 => Some((1, 1, 0, 0)), // ─
-            0x2501 => Some((2, 2, 0, 0)), // ━
-            0x2502 => Some((0, 0, 1, 1)), // │
-            0x2503 => Some((0, 0, 2, 2)), // ┃
+            0x2500 => Some((1, 1, 0, 0)),          // ─
+            0x2501 => Some((2, 2, 0, 0)),          // ━
+            0x2502 => Some((0, 0, 1, 1)),          // │
+            0x2503 => Some((0, 0, 2, 2)),          // ┃
             0x250C | 0x256D => Some((0, 1, 0, 1)), // ┌ ╭
             0x250D => Some((0, 2, 0, 1)),
             0x250E => Some((0, 1, 0, 2)),
-            0x250F => Some((0, 2, 0, 2)), // ┏
+            0x250F => Some((0, 2, 0, 2)),          // ┏
             0x2510 | 0x256E => Some((1, 0, 0, 1)), // ┐ ╮
             0x2511 => Some((2, 0, 0, 1)),
             0x2512 => Some((1, 0, 0, 2)),
-            0x2513 => Some((2, 0, 0, 2)), // ┓
+            0x2513 => Some((2, 0, 0, 2)),          // ┓
             0x2514 | 0x2570 => Some((0, 1, 1, 0)), // └ ╰
             0x2515 => Some((0, 2, 1, 0)),
             0x2516 => Some((0, 1, 2, 0)),
-            0x2517 => Some((0, 2, 2, 0)), // ┗
+            0x2517 => Some((0, 2, 2, 0)),          // ┗
             0x2518 | 0x256F => Some((1, 0, 1, 0)), // ┘ ╯
             0x2519 => Some((2, 0, 1, 0)),
             0x251A => Some((1, 0, 2, 0)),
@@ -6733,12 +6224,7 @@ fn layout_inline_prompt(
     scene.text(x0, input_y, "❯", prompt_col, true, false, clip_id);
 
     let text_x = x0 + 1.8 * m.cw;
-    scene.composer_rect = HitRect::new(
-        (x0 - 8.0).max(0.0),
-        input_y - 4.0,
-        x1 + 8.0,
-        input_y + text_h + 6.0,
-    );
+    scene.composer_rect = HitRect::new((x0 - 8.0).max(0.0), input_y - 4.0, x1 + 8.0, input_y + text_h + 6.0);
     scene.composer_text_origin = [text_x, input_y];
 
     // The preview replaces the entire command, including its selection and cursor.
@@ -6833,9 +6319,8 @@ fn layout_inline_prompt(
             CursorShape::Block => {
                 // Solid Vim block behind text + re-render character under block in inverted dark ink.
                 scene.fill_rect(cur_rect, 1.5, cur_col, clip_id);
-                if let Some(ch) = editor.text.get(editor.cursor..)
-                    .and_then(|s| s.chars().next())
-                    .filter(|&ch| ch != '\n')
+                if let Some(ch) =
+                    editor.text.get(editor.cursor..).and_then(|s| s.chars().next()).filter(|&ch| ch != '\n')
                 {
                     let mut tmp = [0u8; 4];
                     let s = ch.encode_utf8(&mut tmp);
@@ -6928,7 +6413,9 @@ fn layout_ghostty_cursor_trail(
             let step_a = alpha * (0.25 + 0.75 * frac) * 0.65;
             scene.fill_rect(
                 [cx - cur_w * 0.5, cy - cur_h * 0.5, cx + cur_w * 0.5, cy + cur_h * 0.5],
-                1.5, [r, g, b, step_a], clip_id,
+                1.5,
+                [r, g, b, step_a],
+                clip_id,
             );
         }
     }
@@ -6970,11 +6457,7 @@ fn layout_live_hint_strip(
             let mut chip_specs: Vec<(&str, &str, f32)> = Vec::with_capacity(flags.len().min(4));
             for (flag, short_doc) in flags.iter().take(4) {
                 let fw = m.measure(flag, TextFace::MonoSmall);
-                let dw = if short_doc.is_empty() {
-                    0.0
-                } else {
-                    4.0 + m.measure(short_doc, TextFace::UiSmall)
-                };
+                let dw = if short_doc.is_empty() { 0.0 } else { 4.0 + m.measure(short_doc, TextFace::UiSmall) };
                 let w = fw + dw + 10.0;
                 chip_specs.push((flag.as_str(), short_doc.as_str(), w));
                 chips_total_w += w + 5.0;
@@ -7070,22 +6553,11 @@ fn layout_live_hint_strip(
                     );
                     if show_short {
                         let fw = m.measure(flag, TextFace::MonoSmall);
-                        scene.overlay_ui_small(
-                            fx + fw + 4.0,
-                            ty,
-                            short_doc,
-                            theme::INK_3,
-                            false,
-                            false,
-                            0,
-                        );
+                        scene.overlay_ui_small(fx + fw + 4.0, ty, short_doc, theme::INK_3, false, false, 0);
                     }
                     scene.push_hit(
                         rect,
-                        HitAction::InsertLiveHint {
-                            replace_start: editor.cursor,
-                            insert: flag.to_owned(),
-                        },
+                        HitAction::InsertLiveHint { replace_start: editor.cursor, insert: flag.to_owned() },
                     );
                     cx += chip_w + 5.0;
                 }
@@ -7173,7 +6645,9 @@ fn layout_completion_popup(
         let mut bytes_done = true;
         let mut bytes_capped = false;
         let mut mtime_ns = item.fs_meta.as_ref().and_then(|f| f.mtime_ns);
-        if let Some(prog) = item.fs_meta.as_ref()
+        if let Some(prog) = item
+            .fs_meta
+            .as_ref()
             .filter(|_| item.kind == CompletionKind::Dir)
             .and_then(|fs| crate::dust_driver::request_dir_size(std::path::Path::new(&fs.path)))
         {
@@ -7242,27 +6716,23 @@ fn layout_completion_popup(
     };
     let icon_s = m.icon_md();
     let max_inline_label_w = if inline_doc_mode {
-        visible.clone()
+        visible
+            .clone()
             .map(|item| layout_count(item.label.chars().count()) * m.cw)
             .fold(0.0f32, f32::max)
             .clamp(76.0, 210.0)
     } else {
         0.0
     };
-    let sel_preview = editor
-        .completions
-        .get(editor.completion_selected)
-        .and_then(|c| c.preview.as_ref());
+    let sel_preview = editor.completions.get(editor.completion_selected).and_then(|c| c.preview.as_ref());
     let total_avail_w = (x1 - x0).max(200.0);
     let show_preview_pane = sel_preview.is_some() && total_avail_w >= 580.0;
-    let max_left_w = if show_preview_pane {
-        (total_avail_w - 290.0).clamp(270.0, 440.0)
-    } else {
-        total_avail_w.min(640.0)
-    };
+    let max_left_w =
+        if show_preview_pane { (total_avail_w - 290.0).clamp(270.0, 440.0) } else { total_avail_w.min(640.0) };
 
     let popup_w = if inline_doc_mode {
-        let max_doc_w = visible.clone()
+        let max_doc_w = visible
+            .clone()
             .map(|item| m.measure(&item.doc, TextFace::UiSmall))
             .fold(0.0f32, f32::max)
             .min(if show_preview_pane { 220.0 } else { 340.0 });
@@ -7273,21 +6743,16 @@ fn layout_completion_popup(
     };
 
     let preview_gap = 8.0f32;
-    let preview_w = if show_preview_pane {
-        (total_avail_w - popup_w - preview_gap).clamp(260.0, 380.0)
-    } else {
-        0.0
-    };
-    let group_w = if show_preview_pane {
-        popup_w + preview_gap + preview_w
-    } else {
-        popup_w
-    };
+    let preview_w = if show_preview_pane { (total_avail_w - popup_w - preview_gap).clamp(260.0, 380.0) } else { 0.0 };
+    let group_w = if show_preview_pane { popup_w + preview_gap + preview_w } else { popup_w };
 
     // Anchor horizontally to the start of the active token being completed (rock-steady while typing),
     // shifting gently left if needed so the right-hand preview card stays fully visible inside the window.
     let tok_start = clamp_char_boundary(&editor.text, editor.completion_replace_start);
-    let anchor_col = editor.text.get(..tok_start).unwrap_or_default()
+    let anchor_col = editor
+        .text
+        .get(..tok_start)
+        .unwrap_or_default()
         .rsplit('\n')
         .next()
         .map(|line| line.chars().count())
@@ -7307,17 +6772,7 @@ fn layout_completion_popup(
     let py1 = py0 + popup_h;
 
     scene.overlay_shadow(px0, py0 + 4.0, px1, py1 + 4.0, 8.0, 18.0, theme::SHADOW_SOFT, 0);
-    scene.overlay_round_rect(
-        px0,
-        py0,
-        px1,
-        py1,
-        8.0,
-        theme::BG_POPUP,
-        1.0,
-        theme::LINE_STRONG,
-        0,
-    );
+    scene.overlay_round_rect(px0, py0, px1, py1, 8.0, theme::BG_POPUP, 1.0, theme::LINE_STRONG, 0);
 
     let list_y0 = py0 + 5.0;
     let mut ry = list_y0;
@@ -7325,15 +6780,9 @@ fn layout_completion_popup(
         let idx = win_start + offset;
         let is_sel = idx == editor.completion_selected;
         if is_sel {
-            scene.overlay_fill_rect(
-                [px0 + 5.0, ry, px1 - 5.0 - sb_pad, ry + row_h],
-                5.0, theme::COMPLETION_SEL_BG, 0,
-            );
+            scene.overlay_fill_rect([px0 + 5.0, ry, px1 - 5.0 - sb_pad, ry + row_h], 5.0, theme::COMPLETION_SEL_BG, 0);
             // Crisp IntelliJ blue left accent rail inside the selected row.
-            scene.overlay_fill_rect(
-                [px0 + 5.0, ry + 4.0, px0 + 7.0, ry + row_h - 4.0],
-                1.0, theme::MATCH_HIGHLIGHT, 0,
-            );
+            scene.overlay_fill_rect([px0 + 5.0, ry + 4.0, px0 + 7.0, ry + row_h - 4.0], 1.0, theme::MATCH_HIGHLIGHT, 0);
         }
 
         let ty = ry + (row_h - m.ch) * 0.5;
@@ -7417,13 +6866,7 @@ fn layout_completion_popup(
                     theme::rgba(0x39, 0x87, 0xe5, 0.70),
                     theme::SERIES_BLUE,
                 ),
-                CompletionKind::File => (
-                    "·",
-                    3.5,
-                    theme::BG_TRACK,
-                    theme::LINE_STRONG,
-                    theme::INK_3,
-                ),
+                CompletionKind::File => ("·", 3.5, theme::BG_TRACK, theme::LINE_STRONG, theme::INK_3),
                 CompletionKind::RemoteRepo => (
                     "⎇",
                     icon_s * 0.5,
@@ -7615,10 +7058,7 @@ fn layout_completion_popup(
             }
         }
 
-        scene.push_hit(
-            HitRect::new(px0 + 5.0, ry, px1 - 5.0 - sb_pad, ry + row_h),
-            HitAction::SelectCompletion(idx),
-        );
+        scene.push_hit(HitRect::new(px0 + 5.0, ry, px1 - 5.0 - sb_pad, ry + row_h), HitAction::SelectCompletion(idx));
         ry += row_h;
     }
 
@@ -7677,16 +7117,8 @@ fn layout_completion_preview_card(
     }
     let header_h = m.ch + 14.0;
     let row_h = m.ch + 5.0;
-    let table_hdr_h = if preview.table_headers.is_empty() {
-        0.0
-    } else {
-        m.ch + 6.0
-    };
-    let footer_h = if preview.footer.is_empty() {
-        0.0
-    } else {
-        m.ch + 10.0
-    };
+    let table_hdr_h = if preview.table_headers.is_empty() { 0.0 } else { m.ch + 6.0 };
+    let footer_h = if preview.footer.is_empty() { 0.0 } else { m.ch + 10.0 };
     let body_rows = preview.rows.len().max(1);
     let content_h = header_h + 6.0 + table_hdr_h + layout_count(body_rows) * row_h + 6.0 + footer_h;
     let max_h = (vh - y0 - 12.0).max(min_h.min(220.0));
@@ -7694,50 +7126,20 @@ fn layout_completion_preview_card(
     let y1 = y0 + card_h;
 
     scene.overlay_shadow(x0, y0 + 4.0, x1, y1 + 4.0, 8.0, 18.0, theme::SHADOW_SOFT, 0);
-    scene.overlay_round_rect(
-        x0,
-        y0,
-        x1,
-        y1,
-        8.0,
-        theme::BG_POPUP,
-        1.0,
-        theme::LINE_STRONG,
-        0,
-    );
+    scene.overlay_round_rect(x0, y0, x1, y1, 8.0, theme::BG_POPUP, 1.0, theme::LINE_STRONG, 0);
 
     // Header: semantic type badge pill + compact metadata (`200 items · 195 unique`).
     let pad_x = 12.0f32;
     let (pill_bg, pill_border, pill_fg) = if preview.type_tag.starts_with("table") {
-        (
-            theme::rgba(0x5c, 0xb8, 0xff, 0.16),
-            theme::rgba(0x5c, 0xb8, 0xff, 0.45),
-            theme::CMD_BUILTIN,
-        )
+        (theme::rgba(0x5c, 0xb8, 0xff, 0.16), theme::rgba(0x5c, 0xb8, 0xff, 0.45), theme::CMD_BUILTIN)
     } else if preview.type_tag.starts_with("record") {
-        (
-            theme::rgba(0x56, 0xb6, 0xc2, 0.16),
-            theme::rgba(0x56, 0xb6, 0xc2, 0.45),
-            theme::rgb(0x56, 0xb6, 0xc2),
-        )
+        (theme::rgba(0x56, 0xb6, 0xc2, 0.16), theme::rgba(0x56, 0xb6, 0xc2, 0.45), theme::rgb(0x56, 0xb6, 0xc2))
     } else if preview.type_tag.starts_with("list") {
-        (
-            theme::rgba(0xc6, 0x78, 0xdd, 0.16),
-            theme::rgba(0xc6, 0x78, 0xdd, 0.45),
-            theme::CMD_ABBREV,
-        )
+        (theme::rgba(0xc6, 0x78, 0xdd, 0.16), theme::rgba(0xc6, 0x78, 0xdd, 0.45), theme::CMD_ABBREV)
     } else if preview.type_tag == "string" {
-        (
-            theme::rgba(0x6a, 0xab, 0x73, 0.16),
-            theme::rgba(0x6a, 0xab, 0x73, 0.45),
-            theme::rgb(0x7c, 0xc9, 0x8b),
-        )
+        (theme::rgba(0x6a, 0xab, 0x73, 0.16), theme::rgba(0x6a, 0xab, 0x73, 0.45), theme::rgb(0x7c, 0xc9, 0x8b))
     } else {
-        (
-            theme::rgba(0xe5, 0xc0, 0x7b, 0.16),
-            theme::rgba(0xe5, 0xc0, 0x7b, 0.45),
-            theme::CMD_EXTERNAL,
-        )
+        (theme::rgba(0xe5, 0xc0, 0x7b, 0.16), theme::rgba(0xe5, 0xc0, 0x7b, 0.45), theme::CMD_EXTERNAL)
     };
 
     let tag_w = m.measure_styled(&preview.type_tag, TextFace::UiSmall, true);
@@ -7745,17 +7147,7 @@ fn layout_completion_preview_card(
     let pill_h = m.ch + 2.0;
     let pill_x0 = x0 + pad_x;
     let pill_y0 = y0 + (header_h - pill_h) * 0.5;
-    scene.overlay_round_rect(
-        pill_x0,
-        pill_y0,
-        pill_x0 + pill_w,
-        pill_y0 + pill_h,
-        4.0,
-        pill_bg,
-        1.0,
-        pill_border,
-        0,
-    );
+    scene.overlay_round_rect(pill_x0, pill_y0, pill_x0 + pill_w, pill_y0 + pill_h, 4.0, pill_bg, 1.0, pill_border, 0);
     let hdr_ty = y0 + (header_h - m.ch) * 0.5;
     scene.overlay_ui_small(pill_x0 + 6.0, hdr_ty, &preview.type_tag, pill_fg, true, false, 0);
 
@@ -7809,24 +7201,12 @@ fn layout_completion_preview_card(
         scene.overlay_ui_small(x0 + pad_x, ty, "(empty)", theme::INK_4, false, false, 0);
     } else {
         // Record / List / Scalar preview with crisp aligned key/index gutter.
-        let max_key_chars = preview
-            .rows
-            .iter()
-            .map(|r| r.key.chars().count())
-            .max()
-            .unwrap_or(0);
-        let key_col_w = if max_key_chars == 0 {
-            0.0
-        } else {
-            ((layout_count(max_key_chars.min(14))) * m.cw + 12.0).min(w * 0.40)
-        };
+        let max_key_chars = preview.rows.iter().map(|r| r.key.chars().count()).max().unwrap_or(0);
+        let key_col_w =
+            if max_key_chars == 0 { 0.0 } else { ((layout_count(max_key_chars.min(14))) * m.cw + 12.0).min(w * 0.40) };
         let val_x = x0 + pad_x + key_col_w;
         let val_max_ch = layout_usize(((x1 - pad_x - val_x) / m.cw).floor().max(8.0));
-        let key_max_ch = if key_col_w > 0.0 {
-            layout_usize(((key_col_w - 10.0) / m.cw).floor().max(2.0))
-        } else {
-            0
-        };
+        let key_max_ch = if key_col_w > 0.0 { layout_usize(((key_col_w - 10.0) / m.cw).floor().max(2.0)) } else { 0 };
 
         for row in &preview.rows {
             if ry + row_h > body_bottom + 2.0 {
@@ -7839,11 +7219,7 @@ fn layout_completion_preview_card(
             }
             if let Some(cell) = row.cells.first() {
                 let vtxt = truncate_chars(cell, val_max_ch);
-                let vcol = if row.is_null || cell == "—" {
-                    theme::INK_4
-                } else {
-                    theme::INK_1
-                };
+                let vcol = if row.is_null || cell == "—" { theme::INK_4 } else { theme::INK_1 };
                 scene.overlay_text_run(val_x, ty, vtxt, vcol, false, false, 0);
             }
             ry += row_h;
@@ -7874,11 +7250,7 @@ fn draw_overlay_scrollbar(
     let track_h = (y1 - y0).max(16.0);
     let frac = (layout_count(visible) / layout_count(total.max(1))).clamp(0.12, 1.0);
     let thumb_h = (track_h * frac).max(18.0).min(track_h);
-    let ratio = if max_scroll == 0 {
-        0.0
-    } else {
-        layout_count(scroll) / layout_count(max_scroll)
-    };
+    let ratio = if max_scroll == 0 { 0.0 } else { layout_count(scroll) / layout_count(max_scroll) };
     let ty0 = y0 + ratio * (track_h - thumb_h);
     scene.overlay_fill_rect([x, y0, x + 3.5, y1], 1.75, theme::rgba(0x28, 0x28, 0x2d, 0.45), 0);
     scene.overlay_fill_rect([x, ty0, x + 3.5, ty0 + thumb_h], 1.75, theme::rgba(0x88, 0x88, 0x92, 0.72), 0);
@@ -7965,7 +7337,16 @@ fn layout_reverse_search_overlay(
     if total_matches > max_rows {
         // Bottom-up scroll: `win_start = 0` sits at the bottom, larger `win_start` moves thumb upward.
         let thumb_pos = max_scroll.saturating_sub(win_start);
-        draw_overlay_scrollbar(scene, x1 - 7.5, list_top + 2.0, list_bottom - 2.0, thumb_pos, max_scroll, max_rows, total_matches);
+        draw_overlay_scrollbar(
+            scene,
+            x1 - 7.5,
+            list_top + 2.0,
+            list_bottom - 2.0,
+            thumb_pos,
+            max_scroll,
+            max_rows,
+            total_matches,
+        );
     }
     if rs.results.is_empty() {
         let mid_y = (list_top + list_bottom - m.ch) * 0.5;
@@ -7995,10 +7376,7 @@ fn layout_reverse_search_overlay(
             let ty = ry + (row_h - m.ch) * 0.5;
 
             if is_sel {
-                scene.overlay_fill_rect(
-                    [x0 + 6.0, ry, x1 - 6.0, ry + row_h],
-                    5.0, theme::rgb(0x1f, 0x1f, 0x24), 0,
-                );
+                scene.overlay_fill_rect([x0 + 6.0, ry, x1 - 6.0, ry + row_h], 5.0, theme::rgb(0x1f, 0x1f, 0x24), 0);
                 scene.overlay_fill_rect([x0 + 6.0, ry + 4.0, x0 + 8.0, ry + row_h - 4.0], 1.0, theme::INK_1, 0);
             }
 
@@ -8032,11 +7410,8 @@ fn layout_reverse_search_overlay(
             // Quiet relative timestamp in muted neutral grey (no rainbow blue).
             let ago_lbl = if item.entry.timestamp_ns > 0 {
                 let mut s = String::new();
-                let _ = format_relative_time(
-                    DateTime { utc_ns: item.entry.timestamp_ns, offset_secs: 0 },
-                    now_ns,
-                    &mut s,
-                );
+                let _ =
+                    format_relative_time(DateTime { utc_ns: item.entry.timestamp_ns, offset_secs: 0 }, now_ns, &mut s);
                 s
             } else {
                 "now".to_owned()
@@ -8052,11 +7427,7 @@ fn layout_reverse_search_overlay(
                 let is_other_host = !rs.host.is_empty() && !host_raw.is_empty() && *host_raw != rs.host;
                 let pill_w = (layout_count(host_lbl.chars().count()) * m.cw + 8.0).min(host_col_w - m.cw);
                 if !host_lbl.is_empty() {
-                    let pill_bg = if is_other_host {
-                        theme::BG_TRACK
-                    } else {
-                        theme::BG_CHIP
-                    };
+                    let pill_bg = if is_other_host { theme::BG_TRACK } else { theme::BG_CHIP };
                     let pill_fg = if is_other_host { theme::INK_2 } else { theme::INK_4 };
                     scene.overlay_fill_rect([cx, ry + 3.0, cx + pill_w, ry + row_h - 3.0], 4.0, pill_bg, 0);
                     scene.overlay_text_run(cx + 4.0, ty, host_lbl, pill_fg, false, false, 0);
@@ -8083,7 +7454,9 @@ fn layout_reverse_search_overlay(
                         let rw = layout_count(text.chars().count()) * m.cw;
                         scene.overlay_fill_rect(
                             [rx - 0.5, ty, rx + rw + 0.5, ty + m.ch],
-                            2.5, [1.0, 1.0, 1.0, 0.10], 0,
+                            2.5,
+                            [1.0, 1.0, 1.0, 0.10],
+                            0,
                         );
                     }
                     let col = if matched { [1.0, 1.0, 1.0, 1.0] } else { base_col };
@@ -8114,10 +7487,7 @@ fn layout_reverse_search_overlay(
                 scene.overlay_text_run(x1 - pad_x - lw, ty, leaf_txt, theme::INK_4, false, false, 0);
             }
 
-            scene.push_hit(
-                HitRect::new(x0 + 6.0, ry, x1 - 6.0, ry + row_h),
-                HitAction::SelectHistory(idx),
-            );
+            scene.push_hit(HitRect::new(x0 + 6.0, ry, x1 - 6.0, ry + row_h), HitAction::SelectHistory(idx));
         }
     }
 
@@ -8130,7 +7500,17 @@ fn layout_reverse_search_overlay(
     let sb_x0 = x0 + pad_x;
     let sb_y0 = in_y0 + 5.0;
     let sb_y1 = in_y0 + input_h - 5.0;
-    scene.overlay_round_rect(sb_x0, sb_y0, sb_x0 + scope_w, sb_y1, 5.0, theme::rgb(0x1f, 0x1f, 0x24), 1.0, theme::LINE_STRONG, 0);
+    scene.overlay_round_rect(
+        sb_x0,
+        sb_y0,
+        sb_x0 + scope_w,
+        sb_y1,
+        5.0,
+        theme::rgb(0x1f, 0x1f, 0x24),
+        1.0,
+        theme::LINE_STRONG,
+        0,
+    );
     scene.overlay_text_run(sb_x0 + 8.0, in_ty, scope_lbl, theme::INK_1, true, false, 0);
     scene.push_hit(HitRect::new(sb_x0, sb_y0, sb_x0 + scope_w, sb_y1), HitAction::CycleHistoryScope);
 
@@ -8138,7 +7518,15 @@ fn layout_reverse_search_overlay(
     scene.overlay_text_run(qx, in_ty, "❯", theme::INK_1, true, false, 0);
     let q_txt_x = qx + 1.8 * m.cw;
     if rs.query.is_empty() {
-        scene.overlay_text_run(q_txt_x, in_ty, "fuzzy search command history across servers…", theme::INK_4, false, false, 0);
+        scene.overlay_text_run(
+            q_txt_x,
+            in_ty,
+            "fuzzy search command history across servers…",
+            theme::INK_4,
+            false,
+            false,
+            0,
+        );
     } else {
         scene.overlay_text_run(q_txt_x, in_ty, &rs.query, theme::INK_1, false, false, 0);
     }
@@ -8188,11 +7576,7 @@ fn layout_reverse_search_overlay(
 fn branch_graph_row_count(rel: &crate::prompt::BranchRelation) -> usize {
     if rel.ahead == 0 && rel.behind == 0 {
         let recent = rel.recent_commits.len().min(3);
-        if recent > 0 {
-            recent
-        } else {
-            usize::from(!rel.merge_base_short.is_empty())
-        }
+        if recent > 0 { recent } else { usize::from(!rel.merge_base_short.is_empty()) }
     } else {
         let shown_ahead = rel.ahead_commits.len().min(5);
         let more_ahead = usize::from(usize::try_from(rel.ahead).unwrap_or(usize::MAX) > shown_ahead);
@@ -8221,9 +7605,7 @@ fn layout_active_popover(
     let icon_s = m.icon_md();
     let gap = 6.0;
 
-    let is_hovered = |r: HitRect| -> bool {
-        mouse_pos.is_some_and(|[mx, my]| r.contains(mx, my))
-    };
+    let is_hovered = |r: HitRect| -> bool { mouse_pos.is_some_and(|[mx, my]| r.contains(mx, my)) };
 
     let highlight_row = |scene: &mut Scene, r: HitRect| {
         if is_hovered(r) {
@@ -8234,11 +7616,7 @@ fn layout_active_popover(
     // Compute exact popover dimensions per variant before placing relative to `pop.anchor`.
     let (pop_w, pop_h): (f32, f32) = match &pop.kind {
         HoverKind::Tooltip { title, subtitle } => {
-            let max_c = title
-                .chars()
-                .count()
-                .max(subtitle.as_ref().map_or(0, |s| s.chars().count()))
-                .min(48);
+            let max_c = title.chars().count().max(subtitle.as_ref().map_or(0, |s| s.chars().count())).min(48);
             let w = (layout_count(max_c) * m.cw + pad_x * 2.0).clamp(110.0, 420.0);
             let h = pad_y * 2.0 + m.ch + if subtitle.is_some() { m.ch + 2.0 } else { 0.0 };
             (w, h)
@@ -8258,28 +7636,15 @@ fn layout_active_popover(
                 let w = if graph_rows > 0 {
                     (vw - 32.0).min(540.0).max(410.0)
                 } else {
-                    let max_br = branches
-                        .iter()
-                        .take(shown)
-                        .map(|b| b.chars().count())
-                        .max()
-                        .unwrap_or(10)
-                        .max(24)
-                        .min(48);
+                    let max_br =
+                        branches.iter().take(shown).map(|b| b.chars().count()).max().unwrap_or(10).max(24).min(48);
                     (layout_count(max_br) * m.cw + pad_x * 2.0 + 36.0).clamp(300.0, 450.0)
                 };
                 let h = (hdr_h + card_h + 8.0 + layout_count(shown) * row_h + pad_y).min(vh - 36.0);
                 (w, h)
             } else {
                 let shown = branches.len().clamp(1, 10);
-                let max_c = branches
-                    .iter()
-                    .take(shown)
-                    .map(|b| b.chars().count())
-                    .max()
-                    .unwrap_or(10)
-                    .max(24)
-                    .min(42);
+                let max_c = branches.iter().take(shown).map(|b| b.chars().count()).max().unwrap_or(10).max(24).min(42);
                 let w = (layout_count(max_c) * m.cw + pad_x * 2.0 + 36.0).clamp(220.0, 380.0);
                 let h = hdr_h + layout_count(shown) * row_h + pad_y;
                 (w, h)
@@ -8305,14 +7670,8 @@ fn layout_active_popover(
                 (w, total_h.min(vh - 48.0))
             } else {
                 let shown = stashes.len().clamp(1, 8);
-                let max_c = stashes
-                    .iter()
-                    .take(shown)
-                    .map(|s| s.chars().count() + 11)
-                    .max()
-                    .unwrap_or(20)
-                    .max(22)
-                    .min(58);
+                let max_c =
+                    stashes.iter().take(shown).map(|s| s.chars().count() + 11).max().unwrap_or(20).max(22).min(58);
                 let w = (layout_count(max_c) * m.cw + pad_x * 2.0).clamp(260.0, 520.0);
                 let h = hdr_h + layout_count(shown) * row_h + pad_y;
                 (w, h)
@@ -8329,12 +7688,7 @@ fn layout_active_popover(
                     .max()
                     .unwrap_or(28)
             } else {
-                files
-                    .iter()
-                    .take(shown)
-                    .map(|(p, _, _)| p.chars().count() + 16)
-                    .max()
-                    .unwrap_or(28)
+                files.iter().take(shown).map(|(p, _, _)| p.chars().count() + 16).max().unwrap_or(28)
             };
             let max_c = row_chars.max(hdr_chars).min(68);
             let w = (layout_count(max_c) * m.cw + pad_x * 2.0 + icon_s + 18.0).clamp(350.0, 580.0);
@@ -8369,8 +7723,7 @@ fn layout_active_popover(
                 .map(|&(_, name, marker)| name.chars().count() + marker.chars().count() + 6)
                 .max()
                 .unwrap_or(20);
-            let w = ((layout_count(hdr_chars.max(row_chars)) * m.cw) + pad_x * 2.0 + icon_s + 12.0)
-                .clamp(280.0, 460.0);
+            let w = ((layout_count(hdr_chars.max(row_chars)) * m.cw) + pad_x * 2.0 + icon_s + 12.0).clamp(280.0, 460.0);
             let h = hdr_h + layout_count(shown) * row_h + pad_y;
             (w, h)
         }
@@ -8391,9 +7744,8 @@ fn layout_active_popover(
                 .unwrap_or(28)
                 .max(name.chars().count() + meta.chars().count() + 6)
                 .min(72);
-            let w = (layout_count(max_line_c) * m.cw + pad_x * 2.0 + 16.0)
-                .clamp(300.0, 580.0)
-                .min((vw - 24.0).max(240.0));
+            let w =
+                (layout_count(max_line_c) * m.cw + pad_x * 2.0 + 16.0).clamp(300.0, 580.0).min((vw - 24.0).max(240.0));
             let line_h = m.ch + 2.0;
             let extra = if *truncated { m.ch + 4.0 } else { 0.0 };
             let h = hdr_h + 6.0 + layout_count(shown) * line_h + extra + pad_y;
@@ -8410,10 +7762,7 @@ fn layout_active_popover(
                 .clamp(14, 28);
             let has_kind = entries.iter().take(shown).any(|e| !e.kind_label.is_empty());
             let has_size = entries.iter().take(shown).any(|e| !e.size_label.is_empty());
-            let row_chars = max_name_c
-                + 4
-                + if has_kind { 14 } else { 0 }
-                + if has_size { 10 } else { 0 };
+            let row_chars = max_name_c + 4 + if has_kind { 14 } else { 0 } + if has_size { 10 } else { 0 };
             let hdr_chars = name.chars().count() + meta.chars().count() + 7;
             let total_c = row_chars.max(hdr_chars).min(64);
             let w = (layout_count(total_c) * m.cw + pad_x * 2.0 + icon_s + 14.0)
@@ -8458,27 +7807,18 @@ fn layout_active_popover(
 
     // Place file & directory previews on the RIGHT-HAND SIDE (never above/below, so hovering up/down
     // a file list glides smoothly row-by-row!); place prompt-capsule dropdown menus below their anchor.
-    let is_side_preview = matches!(
-        pop.kind,
-        HoverKind::FilePreview { .. } | HoverKind::DirPreview { .. } | HoverKind::FileEntry { .. }
-    );
+    let is_side_preview =
+        matches!(pop.kind, HoverKind::FilePreview { .. } | HoverKind::DirPreview { .. } | HoverKind::FileEntry { .. });
     let (x0, y0) = if is_side_preview {
         let right_x0 = pop.anchor.x1 + 14.0;
-        let sx0 = if right_x0 + pop_w <= vw - 12.0 {
-            right_x0
-        } else {
-            (pop.anchor.x0 - 14.0 - pop_w).max(12.0)
-        };
+        let sx0 = if right_x0 + pop_w <= vw - 12.0 { right_x0 } else { (pop.anchor.x0 - 14.0 - pop_w).max(12.0) };
         let sy0 = (pop.anchor.y0 - 4.0).clamp(TOP_BAR_H + 8.0, (vh - pop_h - 10.0).max(TOP_BAR_H + 8.0));
         (sx0, sy0)
     } else {
         let sx0 = pop.anchor.x0.clamp(12.0, (vw - pop_w - 12.0).max(12.0));
         let below_y0 = pop.anchor.y1 + gap;
-        let sy0 = if below_y0 + pop_h <= vh - 10.0 {
-            below_y0
-        } else {
-            (pop.anchor.y0 - gap - pop_h).max(TOP_BAR_H + 6.0)
-        };
+        let sy0 =
+            if below_y0 + pop_h <= vh - 10.0 { below_y0 } else { (pop.anchor.y0 - gap - pop_h).max(TOP_BAR_H + 6.0) };
         (sx0, sy0)
     };
     let x1 = x0 + pop_w;
@@ -8503,49 +7843,25 @@ fn layout_active_popover(
         if is_cmd_explain {
             scene.overlay_fill_rect(
                 [ax0 + 2.0, ay1 - 1.5, ax1 - 2.0, ay1],
-                0.75, theme::rgba(0x7c, 0xb7, 0xff, 0.92), 0,
+                0.75,
+                theme::rgba(0x7c, 0xb7, 0xff, 0.92),
+                0,
             );
         }
         if is_side_preview {
             scene.overlay_fill_rect([ax0, ay0 + 3.0, ax0 + 2.0, ay1 - 3.0], 1.0, theme::INK_1, 0);
             let mid_y = ((ay0 + ay1) * 0.5).clamp(y0 + 10.0, (y1 - 10.0).max(y0 + 10.0));
             if x0 >= ax1 + 2.0 {
-                scene.overlay_line(
-                    ax1 + 1.0,
-                    mid_y,
-                    x0 - 1.0,
-                    mid_y,
-                    1.0,
-                    theme::rgba(0xff, 0xff, 0xff, 0.20),
-                    0,
-                );
+                scene.overlay_line(ax1 + 1.0, mid_y, x0 - 1.0, mid_y, 1.0, theme::rgba(0xff, 0xff, 0xff, 0.20), 0);
             } else if x1 + 2.0 <= ax0 {
-                scene.overlay_line(
-                    x1 + 1.0,
-                    mid_y,
-                    ax0 - 1.0,
-                    mid_y,
-                    1.0,
-                    theme::rgba(0xff, 0xff, 0xff, 0.20),
-                    0,
-                );
+                scene.overlay_line(x1 + 1.0, mid_y, ax0 - 1.0, mid_y, 1.0, theme::rgba(0xff, 0xff, 0xff, 0.20), 0);
             }
         }
     }
 
     // Soft shadow + dark glass body + 1px hairline border.
     scene.overlay_fill_rect([x0 - 2.0, y0 + 3.0, x1 + 2.0, y1 + 5.0], 10.0, theme::rgba(0, 0, 0, 0.42), 0);
-    scene.overlay_round_rect(
-        x0,
-        y0,
-        x1,
-        y1,
-        8.0,
-        theme::BG_POPUP,
-        1.0,
-        theme::LINE,
-        0,
-    );
+    scene.overlay_round_rect(x0, y0, x1, y1, 8.0, theme::BG_POPUP, 1.0, theme::LINE, 0);
 
     let draw_header = |scene: &mut Scene, left: &str, right: &str| -> f32 {
         let hy = y0 + (hdr_h - m.ch) * 0.5;
@@ -8592,17 +7908,7 @@ fn layout_active_popover(
                 } else {
                     m.ch + 16.0
                 };
-                scene.overlay_round_rect(
-                    card_x0,
-                    ry,
-                    card_x1,
-                    ry + card_h,
-                    6.0,
-                    card_bg,
-                    1.0,
-                    theme::LINE,
-                    0,
-                );
+                scene.overlay_round_rect(card_x0, ry, card_x1, ry + card_h, 6.0, card_bg, 1.0, theme::LINE, 0);
 
                 let add_col = theme::rgb(0x57, 0xc7, 0x85);
                 let del_col = theme::rgb(0xf0, 0x71, 0x78);
@@ -8617,11 +7923,7 @@ fn layout_active_popover(
                 let pill_y0 = row1_y - 1.0;
 
                 let mut rx = inner_x1;
-                let draw_badge = |scene: &mut Scene,
-                                  rx: &mut f32,
-                                  label: &str,
-                                  fg: [f32; 4],
-                                  bg: [f32; 4]| {
+                let draw_badge = |scene: &mut Scene, rx: &mut f32, label: &str, fg: [f32; 4], bg: [f32; 4]| {
                     let bw = layout_count(label.chars().count()) * m.cw + 10.0;
                     let bx0 = *rx - bw;
                     scene.overlay_fill_rect([bx0, pill_y0, *rx, pill_y0 + pill_h], 4.0, bg, 0);
@@ -8630,13 +7932,7 @@ fn layout_active_popover(
                 };
 
                 if rel.ahead == 0 && rel.behind == 0 {
-                    draw_badge(
-                        scene,
-                        &mut rx,
-                        "up to date",
-                        theme::OK,
-                        theme::rgba(0x46, 0xc9, 0x7a, 0.14),
-                    );
+                    draw_badge(scene, &mut rx, "up to date", theme::OK, theme::rgba(0x46, 0xc9, 0x7a, 0.14));
                 } else {
                     if rel.behind > 0 {
                         let lbl = if rel.ahead == 0 {
@@ -8644,13 +7940,7 @@ fn layout_active_popover(
                         } else {
                             format!("↓{}", rel.behind)
                         };
-                        draw_badge(
-                            scene,
-                            &mut rx,
-                            &lbl,
-                            behind_col,
-                            theme::rgba(0xe5, 0x9b, 0x45, 0.15),
-                        );
+                        draw_badge(scene, &mut rx, &lbl, behind_col, theme::rgba(0xe5, 0x9b, 0x45, 0.15));
                     }
                     if rel.ahead > 0 {
                         let lbl = if rel.behind == 0 {
@@ -8658,13 +7948,7 @@ fn layout_active_popover(
                         } else {
                             format!("↑{}", rel.ahead)
                         };
-                        draw_badge(
-                            scene,
-                            &mut rx,
-                            &lbl,
-                            theme::OK,
-                            theme::rgba(0x46, 0xc9, 0x7a, 0.15),
-                        );
+                        draw_badge(scene, &mut rx, &lbl, theme::OK, theme::rgba(0x46, 0xc9, 0x7a, 0.15));
                     }
                 }
 
@@ -8702,76 +7986,65 @@ fn layout_active_popover(
                     let sep_y = ry + graph_hdr_h;
                     scene.overlay_fill_rect(
                         [card_x0 + 1.0, sep_y, card_x1 - 1.0, sep_y + 1.0],
-                        0.0, theme::LINE_FAINT, 0,
+                        0.0,
+                        theme::LINE_FAINT,
+                        0,
                     );
 
                     let g_top = sep_y + 5.0;
-                    let draw_diff_stats = |scene: &mut Scene,
-                                           right_x: f32,
-                                           ty: f32,
-                                           cy: f32,
-                                           added: u32,
-                                           deleted: u32| -> f32 {
-                        let mut cur_rx = right_x;
-                        if added == 0 && deleted == 0 {
-                            return cur_rx;
-                        }
-                        // Compact 2-color proportional `+/-` bar (`20px × 3.5px`).
-                        let bar_w = 20.0f32;
-                        let bar_h = 3.5f32;
-                        let bar_x0 = cur_rx - bar_w;
-                        let bar_y0 = cy - bar_h * 0.5;
-                        if added > 0 && deleted > 0 {
-                            let gap = 1.0;
-                            let avail = bar_w - gap;
-                            let total = u64::from(added) + u64::from(deleted);
-                            let aw = (layout_ratio(u64::from(added), total) * avail).clamp(2.5, avail - 2.5);
-                            scene.overlay_fill_rect(
-                                [bar_x0, bar_y0, bar_x0 + aw, bar_y0 + bar_h],
-                                1.5, add_col, 0,
-                            );
-                            scene.overlay_fill_rect(
-                                [bar_x0 + aw + gap, bar_y0, cur_rx, bar_y0 + bar_h],
-                                1.5, del_col, 0,
-                            );
-                        } else if added > 0 {
-                            scene.overlay_fill_rect([bar_x0, bar_y0, cur_rx, bar_y0 + bar_h], 1.5, add_col, 0);
-                        } else {
-                            scene.overlay_fill_rect([bar_x0, bar_y0, cur_rx, bar_y0 + bar_h], 1.5, del_col, 0);
-                        }
-                        cur_rx = bar_x0 - 6.0;
+                    let draw_diff_stats =
+                        |scene: &mut Scene, right_x: f32, ty: f32, cy: f32, added: u32, deleted: u32| -> f32 {
+                            let mut cur_rx = right_x;
+                            if added == 0 && deleted == 0 {
+                                return cur_rx;
+                            }
+                            // Compact 2-color proportional `+/-` bar (`20px × 3.5px`).
+                            let bar_w = 20.0f32;
+                            let bar_h = 3.5f32;
+                            let bar_x0 = cur_rx - bar_w;
+                            let bar_y0 = cy - bar_h * 0.5;
+                            if added > 0 && deleted > 0 {
+                                let gap = 1.0;
+                                let avail = bar_w - gap;
+                                let total = u64::from(added) + u64::from(deleted);
+                                let aw = (layout_ratio(u64::from(added), total) * avail).clamp(2.5, avail - 2.5);
+                                scene.overlay_fill_rect([bar_x0, bar_y0, bar_x0 + aw, bar_y0 + bar_h], 1.5, add_col, 0);
+                                scene.overlay_fill_rect(
+                                    [bar_x0 + aw + gap, bar_y0, cur_rx, bar_y0 + bar_h],
+                                    1.5,
+                                    del_col,
+                                    0,
+                                );
+                            } else if added > 0 {
+                                scene.overlay_fill_rect([bar_x0, bar_y0, cur_rx, bar_y0 + bar_h], 1.5, add_col, 0);
+                            } else {
+                                scene.overlay_fill_rect([bar_x0, bar_y0, cur_rx, bar_y0 + bar_h], 1.5, del_col, 0);
+                            }
+                            cur_rx = bar_x0 - 6.0;
 
-                        if deleted > 0 {
-                            let ds = format!("-{deleted}");
-                            let dw = layout_count(ds.len()) * m.cw;
-                            cur_rx -= dw;
-                            scene.overlay_text_run(cur_rx, ty, &ds, del_col, false, false, 0);
-                            cur_rx -= 5.0;
-                        }
-                        if added > 0 {
-                            let as_ = format!("+{added}");
-                            let aw = layout_count(as_.len()) * m.cw;
-                            cur_rx -= aw;
-                            scene.overlay_text_run(cur_rx, ty, &as_, add_col, false, false, 0);
-                            cur_rx -= 6.0;
-                        }
-                        cur_rx
-                    };
+                            if deleted > 0 {
+                                let ds = format!("-{deleted}");
+                                let dw = layout_count(ds.len()) * m.cw;
+                                cur_rx -= dw;
+                                scene.overlay_text_run(cur_rx, ty, &ds, del_col, false, false, 0);
+                                cur_rx -= 5.0;
+                            }
+                            if added > 0 {
+                                let as_ = format!("+{added}");
+                                let aw = layout_count(as_.len()) * m.cw;
+                                cur_rx -= aw;
+                                scene.overlay_text_run(cur_rx, ty, &as_, add_col, false, false, 0);
+                                cur_rx -= 6.0;
+                            }
+                            cur_rx
+                        };
 
-                    let draw_sha_chip = |scene: &mut Scene,
-                                         sx: f32,
-                                         ty: f32,
-                                         sha: &str,
-                                         accent: [f32; 4]| -> f32 {
+                    let draw_sha_chip = |scene: &mut Scene, sx: f32, ty: f32, sha: &str, accent: [f32; 4]| -> f32 {
                         let short: String = sha.chars().take(7).collect();
                         let sw = layout_count(short.chars().count()) * m.cw;
                         let r = HitRect::new(sx - 2.0, ty - 1.0, sx + sw + 2.0, ty + m.ch + 1.0);
                         let [red, green, blue, _] = accent;
-                        let bg = if is_hovered(r) {
-                            [red, green, blue, 0.24]
-                        } else {
-                            [red, green, blue, 0.10]
-                        };
+                        let bg = if is_hovered(r) { [red, green, blue, 0.24] } else { [red, green, blue, 0.10] };
                         scene.overlay_fill_rect([r.x0, r.y0, r.x1, r.y1], 3.0, bg, 0);
                         scene.overlay_text_run(sx, ty, &short, accent, false, false, 0);
                         scene.push_hit(r, HitAction::CopyText(sha.to_owned()));
@@ -8785,17 +8058,7 @@ fn layout_active_popover(
                                     fill: [f32; 4],
                                     border_w: f32,
                                     border: [f32; 4]| {
-                        scene.overlay_round_rect(
-                            cx - r,
-                            cy - r,
-                            cx + r,
-                            cy + r,
-                            r,
-                            fill,
-                            border_w,
-                            border,
-                            0,
-                        );
+                        scene.overlay_round_rect(cx - r, cy - r, cx + r, cy + r, r, fill, border_w, border, 0);
                     };
 
                     if rel.ahead == 0 && rel.behind == 0 {
@@ -8826,7 +8089,8 @@ fn layout_active_popover(
                                     &c.short_sha,
                                     if idx == 0 { theme::OK } else { sha_col },
                                 );
-                                let right_limit = draw_diff_stats(scene, inner_x1, ty, cy, c.added_lines, c.deleted_lines);
+                                let right_limit =
+                                    draw_diff_stats(scene, inner_x1, ty, cy, c.added_lines, c.deleted_lines);
                                 let rem_c = layout_usize(((right_limit - sx - 2.0) / m.cw).floor().max(0.0));
                                 if rem_c >= 3 {
                                     scene.overlay_text_run(
@@ -8848,7 +8112,15 @@ fn layout_active_popover(
                             let sx = draw_sha_chip(scene, text_x0, ty, &rel.merge_base_short, sha_col);
                             let rem_c = layout_usize(((inner_x1 - sx) / m.cw).floor().max(0.0));
                             if rem_c >= 3 {
-                                scene.overlay_text_run(sx, ty, truncate_chars(&rel.merge_base_subject, rem_c), theme::INK_3, false, false, 0);
+                                scene.overlay_text_run(
+                                    sx,
+                                    ty,
+                                    truncate_chars(&rel.merge_base_subject, rem_c),
+                                    theme::INK_3,
+                                    false,
+                                    false,
+                                    0,
+                                );
                             }
                         }
                     } else {
@@ -8886,11 +8158,7 @@ fn layout_active_popover(
                         }
                         if behind_rows > 0 {
                             let y_b0 = row_cy(ahead_rows);
-                            let y_b_end = if has_mb {
-                                row_cy(mb_idx)
-                            } else {
-                                row_cy(ahead_rows + behind_rows - 1)
-                            };
+                            let y_b_end = if has_mb { row_cy(mb_idx) } else { row_cy(ahead_rows + behind_rows - 1) };
                             if y_b_end > y_b0 {
                                 scene.overlay_line(lx0, y_b0, lx0, y_b_end, 1.75, behind_col, 0);
                             }
@@ -9000,7 +8268,9 @@ fn layout_active_popover(
                             let [r, g, b, _] = node_col;
                             scene.overlay_fill_rect(
                                 [tag_x0, ty - 1.0, inner_x1, ty + m.ch + 1.0],
-                                3.5, [r, g, b, 0.14], 0,
+                                3.5,
+                                [r, g, b, 0.14],
+                                0,
                             );
                             scene.overlay_text_run(tag_x0 + 4.0, ty, &tag_shown, node_col, true, false, 0);
 
@@ -9052,7 +8322,9 @@ fn layout_active_popover(
                 if is_cur {
                     scene.overlay_fill_rect(
                         [x0 + pad_x + 1.0, ty + m.ch * 0.5 - 2.5, x0 + pad_x + 6.0, ty + m.ch * 0.5 + 2.5],
-                        2.5, theme::OK, 0,
+                        2.5,
+                        theme::OK,
+                        0,
                     );
                 }
                 let right_tag = if is_cur {
@@ -9063,9 +8335,7 @@ fn layout_active_popover(
                     None
                 };
                 let right_reserve = right_tag.map_or(0.0, |t| (layout_count(t.len()) + 2.0) * m.cw);
-                let max_c = layout_usize(((pop_w - pad_x * 2.0 - 18.0 - right_reserve) / m.cw)
-                    .floor()
-                    .max(8.0));
+                let max_c = layout_usize(((pop_w - pad_x * 2.0 - 18.0 - right_reserve) / m.cw).floor().max(8.0));
                 let shown_br = truncate_chars(br, max_c);
                 draw_styled_branch_name(scene, x0 + pad_x + 14.0, ty, &shown_br, is_cur, true, m, 0);
                 if let Some(tag) = right_tag {
@@ -9097,7 +8367,9 @@ fn layout_active_popover(
                     let idx_w = layout_count(idx_lbl.len()) * m.cw;
                     scene.overlay_fill_rect(
                         [x0 + pad_x - 2.0, ty, x0 + pad_x + idx_w + 4.0, ty + m.ch],
-                        3.5, theme::BG_TRACK, 0,
+                        3.5,
+                        theme::BG_TRACK,
+                        0,
                     );
                     scene.overlay_text_run(x0 + pad_x + 1.0, ty, &idx_lbl, theme::PROMPT_BRANCH, true, false, 0);
 
@@ -9135,15 +8407,7 @@ fn layout_active_popover(
                         }
                     }
                     let max_sum = layout_usize(((stat_x - tx - 6.0) / m.cw).floor().max(6.0));
-                    scene.overlay_text_run(
-                        tx,
-                        ty,
-                        truncate_chars(&ent.summary, max_sum),
-                        theme::INK_1,
-                        true,
-                        false,
-                        0,
-                    );
+                    scene.overlay_text_run(tx, ty, truncate_chars(&ent.summary, max_sum), theme::INK_1, true, false, 0);
                     scene.push_hit(
                         row_rect,
                         HitAction::InsertToken(format!("git stash show -p stash@{{{}}}", ent.index)),
@@ -9196,7 +8460,9 @@ fn layout_active_popover(
                         );
                         ry += file_row_h;
                     }
-                    if usize::try_from(ent.total_files).unwrap_or(usize::MAX) > shown_files && ry + file_row_h <= y1 - 4.0 {
+                    if usize::try_from(ent.total_files).unwrap_or(usize::MAX) > shown_files
+                        && ry + file_row_h <= y1 - 4.0
+                    {
                         let rem = usize::try_from(ent.total_files).unwrap_or(usize::MAX) - shown_files;
                         let fty = ry + (file_row_h - m.ch) * 0.5;
                         scene.overlay_text_run(
@@ -9367,20 +8633,8 @@ fn layout_active_popover(
                 let tx = ix + icon_s + 7.0;
                 let max_c = layout_usize(((x1 - pad_x - tag_w - 10.0 - tx) / m.cw).floor().max(6.0));
                 let col = if is_cur { theme::INK_1 } else { theme::INK_2 };
-                scene.overlay_text_run(
-                    tx,
-                    ty,
-                    truncate_chars(label, max_c),
-                    col,
-                    is_cur,
-                    false,
-                    0,
-                );
-                let tag_col = if is_cur && is_hovered(row_rect) {
-                    theme::INK_2
-                } else {
-                    theme::INK_4
-                };
+                scene.overlay_text_run(tx, ty, truncate_chars(label, max_c), col, is_cur, false, 0);
+                let tag_col = if is_cur && is_hovered(row_rect) { theme::INK_2 } else { theme::INK_4 };
                 scene.overlay_text_run(x1 - pad_x - tag_w, ty, &right_tag, tag_col, false, false, 0);
                 if is_cur {
                     scene.push_hit(row_rect, HitAction::CopyText(full_path.clone()));
@@ -9458,7 +8712,13 @@ fn layout_active_popover(
                 .filter(|p| p.bytes > 0)
                 .map(|p| {
                     let s = crate::dust_driver::format_bytes_compact(p.bytes);
-                    if !p.done { format!("~{s}") } else if p.capped { format!("{s}+") } else { s }
+                    if !p.done {
+                        format!("~{s}")
+                    } else if p.capped {
+                        format!("{s}+")
+                    } else {
+                        s
+                    }
                 });
             let header_meta = match (meta.is_empty(), dir_total_lbl) {
                 (false, Some(sz)) => format!("{meta} · {sz}"),
@@ -9495,20 +8755,12 @@ fn layout_active_popover(
                 let show_kind = inner_w >= 320.0 && entries.iter().take(16).any(|e| !e.kind_label.is_empty());
                 let kind_w = if show_kind { 11.5 * m.cw } else { 0.0 };
                 let name_x = x0 + pad_x + icon_s + 8.0;
-                let name_max_c = layout_usize(((x1 - pad_x - size_w - kind_w - 8.0 - name_x) / m.cw)
-                    .floor()
-                    .max(10.0));
+                let name_max_c = layout_usize(((x1 - pad_x - size_w - kind_w - 8.0 - name_x) / m.cw).floor().max(10.0));
                 let base_dir = std::path::Path::new(full_path);
 
                 for ent in entries.iter().take(16) {
                     let ty = ry + (dir_row_h - m.ch) * 0.5;
-                    scene.overlay_svg_icon(
-                        x0 + pad_x,
-                        ty + (m.ch - icon_s) * 0.5,
-                        icon_s,
-                        ent.icon,
-                        0,
-                    );
+                    scene.overlay_svg_icon(x0 + pad_x, ty + (m.ch - icon_s) * 0.5, icon_s, ent.icon, 0);
                     let lbl = if ent.is_dir { format!("{}/", ent.name) } else { ent.name.clone() };
                     let col = if ent.muted {
                         theme::INK_4
@@ -9577,10 +8829,8 @@ fn layout_active_popover(
             }
         }
         HoverKind::FolderProcs { summary } => {
-            let folder_name = std::path::Path::new(&summary.folder)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&summary.folder);
+            let folder_name =
+                std::path::Path::new(&summary.folder).file_name().and_then(|s| s.to_str()).unwrap_or(&summary.folder);
             let left_hdr = if summary.is_hot {
                 format!("🔥 running in {folder_name}/ · {}", summary.items.len())
             } else {
@@ -9637,11 +8887,9 @@ fn layout_active_popover(
                 );
                 scene.overlay_ui_small(kill_x0 + 6.0, ty1, kill_lbl, theme::DANGER, true, false, 0);
 
-                let target = item.shell_pane.and_then(|sp| {
-                    match u32::try_from(sp.pane_id) {
-                        Ok(id) => Some((sp, PaneId(id))),
-                        Err(_) => None,
-                    }
+                let target = item.shell_pane.and_then(|sp| match u32::try_from(sp.pane_id) {
+                    Ok(id) => Some((sp, PaneId(id))),
+                    Err(_) => None,
                 });
                 let (act_lbl, act_fg, act_bg, action) = if let Some((sp, pane)) = target {
                     let lbl = if sp.is_alt_screen {
@@ -9653,10 +8901,7 @@ fn layout_active_popover(
                         lbl,
                         theme::rgb(0x8c, 0xc2, 0xff),
                         theme::rgba(0x58, 0x9d, 0xf6, 0.18),
-                        HitAction::FocusPaneBlock {
-                            pane,
-                            block: crate::blocks::BlockId(sp.block_id),
-                        },
+                        HitAction::FocusPaneBlock { pane, block: crate::blocks::BlockId(sp.block_id) },
                     )
                 } else {
                     (
@@ -9673,13 +8918,7 @@ fn layout_active_popover(
                 scene.overlay_ui_small(act_x0 + 6.0, ty1, &act_lbl, act_fg, target.is_some(), false, 0);
 
                 let mut rx = act_x0 - 8.0;
-                let max_mem = summary
-                    .items
-                    .iter()
-                    .map(|p| p.mem_bytes)
-                    .max()
-                    .unwrap_or(1)
-                    .max(1);
+                let max_mem = summary.items.iter().map(|p| p.mem_bytes).max().unwrap_or(1).max(1);
                 let bar_h = 4.0f32;
                 let bar_y0 = ty1 + (m.ch - bar_h) * 0.5;
 
@@ -9714,11 +8953,7 @@ fn layout_active_popover(
 
                 // Fixed-width CPU column: right-aligned % + heat-colored proportional CPU bar.
                 let cpu_col_w = 36.0f32;
-                let cpu_s = if item.is_hot {
-                    format!("{:.0}%", item.cpu_pct)
-                } else {
-                    format!("{:.1}%", item.cpu_pct)
-                };
+                let cpu_s = if item.is_hot { format!("{:.0}%", item.cpu_pct) } else { format!("{:.1}%", item.cpu_pct) };
                 let cpu_col = if item.is_hot {
                     theme::rgb(0xff, 0x7c, 0x4c)
                 } else if item.cpu_pct >= 15.0 {
@@ -9900,13 +9135,7 @@ fn layout_active_popover(
 
 /// Monochrome dark-glass `Cmd+Shift+P` Command Palette rendered in Apple SF Pro with
 /// right-aligned monospace shortcut keycaps, fuzzy matching, & trackpad scrolling.
-pub fn layout_command_palette(
-    scene: &mut Scene,
-    palette: &CommandPalette,
-    vw: f32,
-    vh: f32,
-    m: CellMetrics,
-) {
+pub fn layout_command_palette(scene: &mut Scene, palette: &CommandPalette, vw: f32, vh: f32, m: CellMetrics) {
     let total = palette.matches.len();
     let show = total.min(PALETTE_VISIBLE_ROWS).max(1);
     let max_scroll = total.saturating_sub(PALETTE_VISIBLE_ROWS);
@@ -9993,14 +9222,20 @@ pub fn layout_command_palette(
                 0,
             );
 
-            scene.push_hit(
-                HitRect::new(x0 + 6.0, ry, x1 - 6.0 - sb_pad, ry + row_h),
-                HitAction::SelectPalette(idx),
-            );
+            scene.push_hit(HitRect::new(x0 + 6.0, ry, x1 - 6.0 - sb_pad, ry + row_h), HitAction::SelectPalette(idx));
             ry += row_h;
         }
         if has_sb {
-            draw_overlay_scrollbar(scene, x1 - 8.0, list_y0 + 2.0, ry - 2.0, win_start, max_scroll, PALETTE_VISIBLE_ROWS, total);
+            draw_overlay_scrollbar(
+                scene,
+                x1 - 8.0,
+                list_y0 + 2.0,
+                ry - 2.0,
+                win_start,
+                max_scroll,
+                PALETTE_VISIBLE_ROWS,
+                total,
+            );
         }
     }
 
@@ -10030,12 +9265,7 @@ pub fn apply_find_overlay(
     mouse_pos: Option<[f32; 2]>,
 ) -> Option<crate::find::FindMatch> {
     // 1. Scan all stream text runs (skipping top chrome runs at clip_id == 0).
-    let stream_runs: Vec<crate::view::TextRun> = scene
-        .text_runs
-        .iter()
-        .filter(|r| r.clip_id != 0)
-        .cloned()
-        .collect();
+    let stream_runs: Vec<crate::view::TextRun> = scene.text_runs.iter().filter(|r| r.clip_id != 0).cloned().collect();
     let vlines = extract_visual_lines(&stream_runs, m, -1.0e6, 1.0e6);
     let matches = crate::find::find_matches_in_lines(&vlines, m, &fb.query, fb.case_sensitive);
     fb.clamp_current(matches.len());
@@ -10091,17 +9321,7 @@ pub fn apply_find_overlay(
     let y1 = y0 + bar_h;
 
     scene.overlay_shadow(x0, y0, x1, y1, 9.0, 14.0, [0.0, 0.0, 0.0, 0.45], 0);
-    scene.overlay_round_rect(
-        x0,
-        y0,
-        x1,
-        y1,
-        9.0,
-        theme::with_alpha(theme::BG_POPUP, 0.96),
-        1.0,
-        theme::LINE_STRONG,
-        0,
-    );
+    scene.overlay_round_rect(x0, y0, x1, y1, 9.0, theme::with_alpha(theme::BG_POPUP, 0.96), 1.0, theme::LINE_STRONG, 0);
 
     let ty = y0 + (bar_h - m.ch) * 0.5;
     // Right-side compact controls: [Aa] [↑] [↓] [×]
@@ -10126,11 +9346,7 @@ pub fn apply_find_overlay(
         } else {
             theme::rgba(0, 0, 0, 0.0)
         };
-        let border = if active {
-            theme::rgba(0x64, 0x98, 0xf2, 0.72)
-        } else {
-            theme::rgba(0, 0, 0, 0.0)
-        };
+        let border = if active { theme::rgba(0x64, 0x98, 0xf2, 0.72) } else { theme::rgba(0, 0, 0, 0.0) };
         if active || hovered {
             scene.overlay_round_rect(bx0, btn_y0, bx1, btn_y1, 5.0, bg, 1.0, border, 0);
         }
@@ -10154,18 +9370,10 @@ pub fn apply_find_overlay(
 
     // Match counter (`3/14` or `0/0` in muted coral when query has no matches).
     let counter = fb.counter_label();
-    let counter_w = if counter.is_empty() {
-        0.0
-    } else {
-        m.measure(&counter, TextFace::UiSmall)
-    };
+    let counter_w = if counter.is_empty() { 0.0 } else { m.measure(&counter, TextFace::UiSmall) };
     let counter_x = case_x0 - 8.0 - counter_w;
     if !counter.is_empty() {
-        let ccol = if fb.total_matches == 0 {
-            theme::rgb(0xe0, 0x6c, 0x75)
-        } else {
-            theme::INK_3
-        };
+        let ccol = if fb.total_matches == 0 { theme::rgb(0xe0, 0x6c, 0x75) } else { theme::INK_3 };
         scene.overlay_ui_small(counter_x, ty, &counter, ccol, false, false, 0);
     }
 
@@ -10198,16 +9406,7 @@ fn is_shell_name(name: &str) -> bool {
     let base = name.trim_start_matches('-');
     matches!(
         base.to_ascii_lowercase().as_str(),
-        "nu" | "zsh"
-            | "bash"
-            | "fish"
-            | "sh"
-            | "dash"
-            | "tcsh"
-            | "csh"
-            | "elvish"
-            | "xonsh"
-            | "pwsh"
+        "nu" | "zsh" | "bash" | "fish" | "sh" | "dash" | "tcsh" | "csh" | "elvish" | "xonsh" | "pwsh"
     )
 }
 
@@ -10312,11 +9511,7 @@ fn parent_breadcrumbs(cwd: &str) -> Vec<(String, String)> {
     for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
         acc.push('/');
         acc.push_str(seg);
-        let label = if out.is_empty() {
-            format!("/{seg}")
-        } else {
-            seg.to_owned()
-        };
+        let label = if out.is_empty() { format!("/{seg}") } else { seg.to_owned() };
         out.push((label, acc.clone()));
     }
     if out.len() > 6 {
@@ -10419,17 +9614,11 @@ mod tests {
         ];
         let dir = |prefix: &str, label: &str, path: &str| GitTreeRow {
             prefix: prefix.to_owned(),
-            kind: GitTreeRowKind::Dir {
-                label: label.to_owned(),
-                path: path.to_owned(),
-            },
+            kind: GitTreeRowKind::Dir { label: label.to_owned(), path: path.to_owned() },
         };
         let entry = |prefix: &str, row: usize, leaf: &str| GitTreeRow {
             prefix: prefix.to_owned(),
-            kind: GitTreeRowKind::Entry {
-                row,
-                leaf: leaf.to_owned(),
-            },
+            kind: GitTreeRowKind::Entry { row, leaf: leaf.to_owned() },
         };
         let alloc = blaze_own::testing::heap().alloc();
         let rows = with alloc = alloc { git_status_tree_rows(&entries) };
@@ -10452,11 +9641,7 @@ mod tests {
         };
         assert_eq!(
             collapsed.as_slice(),
-            [
-                dir("", "a/b/", "a/b/"),
-                entry("├── ", 0, "c.rs"),
-                entry("└── ", 1, "d.rs"),
-            ]
+            [dir("", "a/b/", "a/b/"), entry("├── ", 0, "c.rs"), entry("└── ", 1, "d.rs"),]
         );
     }
 

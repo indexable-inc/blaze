@@ -11,13 +11,13 @@ use crate::coherence::{Overlap, overlap};
 use crate::error::Stop;
 use crate::eval::{Answer, Solver};
 use crate::facts::{
-    AdtDef, AdtFlags, AssocDef, AssocKind, ConstHolds, Discr, Facts, Fetch, FnSigDef, ImplAssoc, ImplFlags,
-    ImplHeader, ImplPolarity, ImplSet, Missing, OpaqueDef, Portable, Question, Read, Seal, TraitDef, TraitFlags,
+    AdtDef, AdtFlags, AssocDef, AssocKind, ConstHolds, Discr, Facts, Fetch, FnSigDef, ImplAssoc, ImplFlags, ImplHeader,
+    ImplPolarity, ImplSet, Missing, OpaqueDef, Portable, Question, Read, Seal, TraitDef, TraitFlags,
 };
 use crate::prefilter::Columns;
 use crate::term::{
-    AliasKind, Certainty, Def, FloatTy, IntTy, Lang, List, Mutbl, Polarity, Pred, Rigid, Shape, Ty, TyKind,
-    TypingMode, UintTy, ValTy, VarKind,
+    AliasKind, Certainty, Def, FloatTy, IntTy, Lang, List, Mutbl, Polarity, Pred, Rigid, Shape, Ty, TyKind, TypingMode,
+    UintTy, ValTy, VarKind,
 };
 use crate::testing::tys::TestTys;
 use crate::tys::Tys;
@@ -55,105 +55,54 @@ const IMPL_COIND_BLANKET: Def = Def(0x3008);
 const IMPL_ASSOC_WRAPPER: Def = Def(0x3009);
 
 // Portable tables for each ADT / impl.
-static PORT_I32_I32: Portable<'static> = Portable {
-    nodes: &[TyKind::Int(IntTy::I32)],
-    lists: &[],
-};
+static PORT_I32_I32: Portable<'static> = Portable { nodes: &[TyKind::Int(IntTy::I32)], lists: &[] };
 static FIELDS_I32_I32: &[Ty] = &[Ty(0), Ty(0)];
 static VAR_2: &[(u32, u32)] = &[(0, 2)];
 
 static FIELDS_EMPTY: &[Ty] = &[];
 static VAR_0: &[(u32, u32)] = &[(0, 0)];
 
-static PORT_I32_BOOL: Portable<'static> = Portable {
-    nodes: &[TyKind::Int(IntTy::I32), TyKind::Bool],
-    lists: &[],
-};
+static PORT_I32_BOOL: Portable<'static> = Portable { nodes: &[TyKind::Int(IntTy::I32), TyKind::Bool], lists: &[] };
 static FIELDS_I32_BOOL: &[Ty] = &[Ty(0), Ty(1)];
 
-static PORT_I32_F32: Portable<'static> = Portable {
-    nodes: &[TyKind::Int(IntTy::I32), TyKind::Float(FloatTy::F32)],
-    lists: &[],
-};
+static PORT_I32_F32: Portable<'static> =
+    Portable { nodes: &[TyKind::Int(IntTy::I32), TyKind::Float(FloatTy::F32)], lists: &[] };
 static FIELDS_I32_F32: &[Ty] = &[Ty(0), Ty(1)];
 
-static PORT_SHIP: Portable<'static> = Portable {
-    nodes: &[TyKind::Adt(ADT_POS, List::EMPTY), TyKind::Bool],
-    lists: &[],
-};
+static PORT_SHIP: Portable<'static> =
+    Portable { nodes: &[TyKind::Adt(ADT_POS, List::EMPTY), TyKind::Bool], lists: &[] };
 static FIELDS_SHIP: &[Ty] = &[Ty(0), Ty(1)];
 
-static PORT_BAD_SHIP: Portable<'static> = Portable {
-    nodes: &[TyKind::Adt(ADT_POS, List::EMPTY), TyKind::Adt(ADT_BAD, List::EMPTY)],
-    lists: &[],
-};
+static PORT_BAD_SHIP: Portable<'static> =
+    Portable { nodes: &[TyKind::Adt(ADT_POS, List::EMPTY), TyKind::Adt(ADT_BAD, List::EMPTY)], lists: &[] };
 static FIELDS_BAD_SHIP: &[Ty] = &[Ty(0), Ty(1)];
 
-static PORT_PAIR: Portable<'static> = Portable {
-    nodes: &[TyKind::Param(0)],
-    lists: &[],
-};
+static PORT_PAIR: Portable<'static> = Portable { nodes: &[TyKind::Param(0)], lists: &[] };
 static FIELDS_PAIR: &[Ty] = &[Ty(0), Ty(0)];
 
-static PORT_SELF_REC: Portable<'static> = Portable {
-    nodes: &[TyKind::Adt(ADT_SELF_REC, List::EMPTY)],
-    lists: &[],
-};
+static PORT_SELF_REC: Portable<'static> = Portable { nodes: &[TyKind::Adt(ADT_SELF_REC, List::EMPTY)], lists: &[] };
 static FIELDS_SELF_REC: &[Ty] = &[Ty(0)];
 static VAR_1: &[(u32, u32)] = &[(0, 1)];
 
 // Impl headers' portable tables.
-static PORT_IMPL_I32: Portable<'static> = Portable {
-    nodes: &[TyKind::Int(IntTy::I32)],
-    lists: &[Ty(0)],
-};
-static PORT_IMPL_BOOL: Portable<'static> = Portable {
-    nodes: &[TyKind::Bool],
-    lists: &[Ty(0)],
-};
-static PORT_IMPL_POS: Portable<'static> = Portable {
-    nodes: &[TyKind::Adt(ADT_POS, List::EMPTY)],
-    lists: &[Ty(0)],
-};
-static PORT_IMPL_BLANKET: Portable<'static> = Portable {
-    nodes: &[TyKind::Param(0)],
-    lists: &[Ty(0)],
-};
-static WC_CODEC_BLANKET: &[Pred] = &[Pred::ForFields {
-    container: Ty(0),
-    trait_: TR_CODEC,
-    args_after_self: List::EMPTY,
-}];
-static WC_COIND_BLANKET: &[Pred] = &[Pred::ForFields {
-    container: Ty(0),
-    trait_: TR_COINDUCTIVE,
-    args_after_self: List::EMPTY,
-}];
-static PORT_IMPL_TAG_I32_U8: Portable<'static> = Portable {
-    nodes: &[TyKind::Int(IntTy::I32), TyKind::Uint(UintTy::U8)],
-    lists: &[Ty(0), Ty(1)],
-};
-static PORT_IMPL_TAG_BOOL_U8: Portable<'static> = Portable {
-    nodes: &[TyKind::Bool, TyKind::Uint(UintTy::U8)],
-    lists: &[Ty(0), Ty(1)],
-};
-static PORT_IMPL_ASSOC_WRAPPER: Portable<'static> = Portable {
-    nodes: &[TyKind::Adt(ADT_WRAPPER, List::EMPTY), TyKind::Adt(ADT_POS, List::EMPTY)],
-    lists: &[Ty(0)],
-};
-static ASSOC_WRAPPER_ITEMS: &[ImplAssoc] = &[ImplAssoc {
-    trait_item: ASSOC_OUT,
-    value: Ty(1),
-    own_generics: 0,
-    is_default: false,
-}];
-static TRAIT_ASSOC_ITEMS: &[crate::facts::AssocTy] = &[crate::facts::AssocTy {
-    def: ASSOC_OUT,
-    own_generics: 0,
-    bounds_start: 0,
-    bounds_len: 0,
-    default: None,
-}];
+static PORT_IMPL_I32: Portable<'static> = Portable { nodes: &[TyKind::Int(IntTy::I32)], lists: &[Ty(0)] };
+static PORT_IMPL_BOOL: Portable<'static> = Portable { nodes: &[TyKind::Bool], lists: &[Ty(0)] };
+static PORT_IMPL_POS: Portable<'static> = Portable { nodes: &[TyKind::Adt(ADT_POS, List::EMPTY)], lists: &[Ty(0)] };
+static PORT_IMPL_BLANKET: Portable<'static> = Portable { nodes: &[TyKind::Param(0)], lists: &[Ty(0)] };
+static WC_CODEC_BLANKET: &[Pred] =
+    &[Pred::ForFields { container: Ty(0), trait_: TR_CODEC, args_after_self: List::EMPTY }];
+static WC_COIND_BLANKET: &[Pred] =
+    &[Pred::ForFields { container: Ty(0), trait_: TR_COINDUCTIVE, args_after_self: List::EMPTY }];
+static PORT_IMPL_TAG_I32_U8: Portable<'static> =
+    Portable { nodes: &[TyKind::Int(IntTy::I32), TyKind::Uint(UintTy::U8)], lists: &[Ty(0), Ty(1)] };
+static PORT_IMPL_TAG_BOOL_U8: Portable<'static> =
+    Portable { nodes: &[TyKind::Bool, TyKind::Uint(UintTy::U8)], lists: &[Ty(0), Ty(1)] };
+static PORT_IMPL_ASSOC_WRAPPER: Portable<'static> =
+    Portable { nodes: &[TyKind::Adt(ADT_WRAPPER, List::EMPTY), TyKind::Adt(ADT_POS, List::EMPTY)], lists: &[Ty(0)] };
+static ASSOC_WRAPPER_ITEMS: &[ImplAssoc] =
+    &[ImplAssoc { trait_item: ASSOC_OUT, value: Ty(1), own_generics: 0, is_default: false }];
+static TRAIT_ASSOC_ITEMS: &[crate::facts::AssocTy] =
+    &[crate::facts::AssocTy { def: ASSOC_OUT, own_generics: 0, bounds_start: 0, bounds_len: 0, default: None }];
 
 const EMPTY_COLS: Columns<'static> = Columns { bytes: &[], stride: 0, len: 0 };
 
@@ -680,7 +629,12 @@ fn for_fields_with_args_after_self() -> Result<(), Stop> {
     let arg_u16 = tys.mk_list(&[u16_ty])?;
 
     assert_eq!(
-        eval_pred(&world, &mut tys, &[], Pred::ForFields { container: mixed, trait_: TR_TAG, args_after_self: arg_u8 })?,
+        eval_pred(
+            &world,
+            &mut tys,
+            &[],
+            Pred::ForFields { container: mixed, trait_: TR_TAG, args_after_self: arg_u8 }
+        )?,
         Answer::Yes
     );
     assert_eq!(
@@ -708,10 +662,8 @@ fn for_fields_with_args_after_self() -> Result<(), Stop> {
     assert_eq!(tys.shallow_resolve(infer_arg), u8_ty);
 
     // ParamEnv matching with args_after_self.
-    let env_tag = [Clause {
-        pred: Pred::ForFields { container: param0, trait_: TR_TAG, args_after_self: arg_u8 },
-        bound: 0,
-    }];
+    let env_tag =
+        [Clause { pred: Pred::ForFields { container: param0, trait_: TR_TAG, args_after_self: arg_u8 }, bound: 0 }];
     let infer_env = tys.fresh(VarKind::Ty)?;
     let arg_infer_env = tys.mk_list(&[infer_env])?;
     assert_eq!(
@@ -807,19 +759,14 @@ fn for_fields_cycles_normalization_and_missing_adt() -> Result<(), Stop> {
         &world,
         &mut tys,
         &[],
-        Pred::Trait {
-            trait_: TR_COINDUCTIVE,
-            args: self_rec_args,
-            polarity: Polarity::Positive,
-        },
+        Pred::Trait { trait_: TR_COINDUCTIVE, args: self_rec_args, polarity: Polarity::Positive },
     )?;
     assert_eq!(rec_coind, Answer::Yes);
 
     // Alias container normalization: `<Wrapper as Assoc>::Out` normalizes to `Pos` -> Yes.
     let wrapper = tys.mk(TyKind::Adt(ADT_WRAPPER, List::EMPTY))?;
     let wrapper_args = tys.mk_list(&[wrapper])?;
-    let alias_out = tys
-        .mk(TyKind::Alias(Rigid::No, AliasKind::Projection, ASSOC_OUT, wrapper_args))?;
+    let alias_out = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, ASSOC_OUT, wrapper_args))?;
     assert_eq!(
         eval_pred(
             &world,

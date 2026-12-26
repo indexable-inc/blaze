@@ -8,27 +8,16 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod scan;
 #[cfg(test)]
 mod tests;
-mod scan;
 
 /// Smart folds case unless a term contains an upper-case letter.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub type Case {
-    Smart
-    | Sensitive
-    | Insensitive
-}
+pub type Case { Smart | Sensitive | Insensitive }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-type Kind {
-    Fuzzy
-    | Exact
-    | Word
-    | Prefix
-    | Suffix
-    | Whole
-}
+type Kind { Fuzzy | Exact | Word | Prefix | Suffix | Whole }
 
 /// Split the query before decoding escaped spaces. Only a backslash followed by a
 /// literal space escapes a separator. Tabs and line breaks always start a new term.
@@ -40,11 +29,14 @@ pub fn tokens(query: &str) -> impl Iterator<Item = &str> {
             return None;
         }
         let mut slash = false;
-        let end = query.bytes().position(|byte| {
-            let split = byte.is_ascii_whitespace() && !(slash && byte == b' ');
-            slash = byte == b'\\';
-            split
-        }).unwrap_or(query.len());
+        let end = query
+            .bytes()
+            .position(|byte| {
+                let split = byte.is_ascii_whitespace() && !(slash && byte == b' ');
+                slash = byte == b'\\';
+                split
+            })
+            .unwrap_or(query.len());
         let (word, rest) = query.split_at(end);
         query = rest;
         Some(word)
@@ -120,7 +112,10 @@ impl<'a> Term<'a> {
     fn anchored(self, line: &str) -> Option<i64> {
         if self.negative && self.kind == Kind::Exact && self.text.is_ascii() && line.is_ascii() {
             let text = self.text.as_bytes();
-            let found = line.as_bytes().windows(text.len()).any(|part| part == text || (self.fold && part.eq_ignore_ascii_case(text)));
+            let found = line
+                .as_bytes()
+                .windows(text.len())
+                .any(|part| part == text || (self.fold && part.eq_ignore_ascii_case(text)));
             return found.then_some(0);
         }
         for (at, _) in line.char_indices() {
@@ -238,7 +233,8 @@ impl Matcher {
             return Some(boundary(line, start) + points(window.len()));
         }
         if (window.len() > WINDOW && window.chars().count() > WINDOW)
-            || (term.text.len() > 256 && term.text.chars().count() > 256) {
+            || (term.text.len() > 256 && term.text.chars().count() > 256)
+        {
             let mut backward = line.char_indices().rev();
             let mut latest = 0;
             for want in term.text.chars().rev() {
@@ -260,7 +256,11 @@ impl Matcher {
                 let mut value = IMPOSSIBLE;
                 if term.matches(want, ch) {
                     let bonus = boundary(line, start + at);
-                    let prefix = if i == 0 { bonus } else { (adjacent + ADJACENT).max(gap - at as i64 - (OPEN_GAP - 1) + bonus) };
+                    let prefix = if i == 0 {
+                        bonus
+                    } else {
+                        (adjacent + ADJACENT).max(gap - at as i64 - (OPEN_GAP - 1) + bonus)
+                    };
                     value = prefix + points(want.len_utf8()) - (ch != want) as i64;
                     best = best.max(value);
                 }
@@ -280,7 +280,13 @@ fn greedy(term: &Term<'_>, line: &str, start: usize) -> Option<i64> {
     for want in term.text.chars() {
         let (at, ch) = hay.find(|&(_, ch)| term.matches(want, ch))?;
         total += points(want.len_utf8()) - (ch != want) as i64;
-        total += if at == 0 { boundary(line, start) } else if at == end { ADJACENT } else { boundary(line, start + at) - (at - end) as i64 - (OPEN_GAP - 1) };
+        total += if at == 0 {
+            boundary(line, start)
+        } else if at == end {
+            ADJACENT
+        } else {
+            boundary(line, start + at) - (at - end) as i64 - (OPEN_GAP - 1)
+        };
         end = at + ch.len_utf8();
     }
     Some(total)

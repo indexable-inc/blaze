@@ -86,8 +86,8 @@ mod stack;
 /// The SwissTable group probe, a crate of its own below this one (`blaze-swiss`), so the bottom
 /// of the tree (`blaze-ids`) reaches it without this crate's dependencies.
 pub use blaze_swiss as swiss;
-pub mod syscalls;
 mod sync;
+pub mod syscalls;
 pub mod tag;
 pub mod text;
 
@@ -102,16 +102,16 @@ pub use chunk_bump::ChunkBump;
 pub use column::{Block, Column};
 pub use error::{HugetlbStep, MemError, OsError, SettingText, SysCode};
 pub use frame::{Frame, Marker};
-pub use hardened::{
-    Corruption, CorruptionKind, GuardedSpan, HardenedConfig, HardenedError, QuarantineEntry,
-    QuarantineRing, QuarantineViolation, RedzoneLayout, zeroize_bytes, zeroize_slice,
-};
-pub use root::SharedBump;
-pub use host::HostMemory;
 pub use handle::{Handle, Slab};
+pub use hardened::{
+    Corruption, CorruptionKind, GuardedSpan, HardenedConfig, HardenedError, QuarantineEntry, QuarantineRing,
+    QuarantineViolation, RedzoneLayout, zeroize_bytes, zeroize_slice,
+};
+pub use host::HostMemory;
 pub use pool::{Cache, Pool, Pooled, Shared};
 pub use region::Region;
 pub use revision::{Built, Revisions};
+pub use root::SharedBump;
 pub use root::{LiveAtDrop, Root, RootOpts, RootUsed};
 pub use tag::Tag;
 pub use text::{FromUtf8Error, String};

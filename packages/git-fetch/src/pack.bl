@@ -32,9 +32,11 @@ use core::{alloc::Allocator, fmt};
 
 use blaze_deflate::ZlibInto;
 use blaze_own::{
-    Alloc, AllocFailure, Erased, Int, LinearGuard, Vec, cap, swap_linear,
+    Alloc, AllocFailure, Erased, Int, LinearGuard, Vec,
     blaze_int::idx,
+    cap,
     planted::{NoPlant, Planted},
+    swap_linear,
 };
 
 use crate::{
@@ -139,7 +141,9 @@ impl fmt::Display for PackError {
             PackWhy::Version { version } => write!(f, "version {version}, not 2 or 3"),
             PackWhy::Checksum => f.write_str("the trailer is not the SHA-1 of the pack"),
             PackWhy::ObjectsOver { count, most } => write!(f, "{count} objects, past the most allowed, {most}"),
-            PackWhy::Header if self.entry.is_none() && self.at == 8 => f.write_str("entry count cannot fit in the pack"),
+            PackWhy::Header if self.entry.is_none() && self.at == 8 => {
+                f.write_str("entry count cannot fit in the pack")
+            }
             PackWhy::Header => f.write_str("an entry header cut short or too large"),
             PackWhy::Type { number } => write!(f, "entry type {number}, no object or delta"),
             PackWhy::ObjectOver { size, most } => write!(f, "an object of {size} bytes, past the most allowed, {most}"),
@@ -277,7 +281,12 @@ impl<'p, A: Allocator + Clone> PlantedIndex<'p, A, NoPlant> {
 impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P> {
     /// [`Index::new_in`] with its plant seam: `plant` is [`NoPlant`] where it ships and a
     /// [`GitFetchPlant`] under a control (D165).
-    pub fn new_planted(pack: &'p [u8], limits: Limits, alloc: A, plant: P) -> Result<PlantedIndex<'p, A, P>, PackError> {
+    pub fn new_planted(
+        pack: &'p [u8],
+        limits: Limits,
+        alloc: A,
+        plant: P,
+    ) -> Result<PlantedIndex<'p, A, P>, PackError> {
         let fail = |at: u64, entry: Option<u32>, why| PackError { entry, at, why };
         if pack.len() < 32 {
             return Err(fail(0, None, PackWhy::Short));
@@ -303,22 +312,25 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
             return Err(fail(8, None, PackWhy::Header));
         }
         // On any early return, run the index's Drop while it still owns its allocator.
-        let mut guard = LinearGuard::new(PlantedIndex {
-            plant,
-            pack: &pack[..end],
-            limits,
-            entries: cap::Vec::new(),
-            by_oid: cap::Vec::new(),
-            slots: cap::Vec::new(),
-            held: 0,
-            tick: 0,
-            stats: CacheStats::default(),
-            chain: cap::Vec::new(),
-            now: cap::Vec::new(),
-            next: cap::Vec::new(),
-            delta: cap::Vec::new(),
-            alloc: Erased::new(alloc),
-        }, core::mem::drop);
+        let mut guard = LinearGuard::new(
+            PlantedIndex {
+                plant,
+                pack: &pack[..end],
+                limits,
+                entries: cap::Vec::new(),
+                by_oid: cap::Vec::new(),
+                slots: cap::Vec::new(),
+                held: 0,
+                tick: 0,
+                stats: CacheStats::default(),
+                chain: cap::Vec::new(),
+                now: cap::Vec::new(),
+                next: cap::Vec::new(),
+                delta: cap::Vec::new(),
+                alloc: Erased::new(alloc),
+            },
+            core::mem::drop,
+        );
         let index = &mut *guard;
         with alloc = index.alloc.handle() {
             index.entries.try_reserve_exact(rows).map_err(|e| fail(8, None, PackWhy::Alloc(e)))?;
@@ -346,7 +358,8 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
             let (base, base_at) = match number {
                 6 => {
                     let back = ofs_back(pack, &mut pos).ok_or(refuse(PackWhy::Header))?;
-                    let base_at = at.checked_sub(back).filter(|_| back > 0).ok_or(refuse(PackWhy::BaseOffset { back }))?;
+                    let base_at =
+                        at.checked_sub(back).filter(|_| back > 0).ok_or(refuse(PackWhy::BaseOffset { back }))?;
                     let Ok(row) = self.entries.binary_search_by_key(&base_at, |e| e.at) else {
                         return Err(refuse(PackWhy::BaseOffset { back }));
                     };
@@ -562,8 +575,8 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
             self.stats.inflated += entry.raw;
             self.next.clear();
             let next = &mut self.next;
-            apply(&self.now, &self.delta, self.limits.most_object, self.plant, |chunk| {
-                with alloc = handle { next.try_extend_from_slice(chunk) }
+            apply(&self.now, &self.delta, self.limits.most_object, self.plant, |chunk| with alloc = handle {
+                next.try_extend_from_slice(chunk)
             })?;
             swap_linear(&mut self.now, &mut self.next);
             self.keep(delta_at)?;
@@ -614,7 +627,9 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
             Ok(found) => Some(self.by_oid[found]),
             // A planted lookup that takes the entry where the id would be: an object accepted
             // without its id matching.
-            Err(near) if self.plant.has(GitFetchPlant::NearestId) && near < self.by_oid.len() => Some(self.by_oid[near]),
+            Err(near) if self.plant.has(GitFetchPlant::NearestId) && near < self.by_oid.len() => {
+                Some(self.by_oid[near])
+            }
             Err(_) => None,
         }
     }

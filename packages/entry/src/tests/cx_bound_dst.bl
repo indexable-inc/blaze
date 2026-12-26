@@ -2,12 +2,12 @@ use core::time::Duration;
 
 use blaze_sim::{Broke, Config, Tape, check, control};
 
-use blaze_stop::Stopped;
 use blaze_runtime::{
     Plant,
     io::{Io, Limits, SimWorld},
     mem::format_in,
 };
+use blaze_stop::Stopped;
 
 /// Deterministic `blaze_sim` model check driving [`blaze_runtime::cx::CxBound`] across random
 /// interleavings of caller clock advances, secondary-world clock advances, parent scope
@@ -20,11 +20,11 @@ fn cx_bound_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let steps = *tape.one_of(&[6usize, 10, 16, MAX_STEPS], "steps");
 
     let caller_io = Io::planted(blaze_core::testing::os(), SimWorld::new(seed, Limits::USUAL), plant);
-    let secondary_io = Io::planted(blaze_core::testing::os(), SimWorld::new(seed.wrapping_add(1), Limits::USUAL), plant);
-    let caller_clock = blaze_clock::Clock::need(&caller_io)
-        .map_err(|_| Broke::Oracle("missing caller clock".into()))?;
-    let secondary_clock = blaze_clock::Clock::need(&secondary_io)
-        .map_err(|_| Broke::Oracle("missing secondary clock".into()))?;
+    let secondary_io =
+        Io::planted(blaze_core::testing::os(), SimWorld::new(seed.wrapping_add(1), Limits::USUAL), plant);
+    let caller_clock = blaze_clock::Clock::need(&caller_io).map_err(|_| Broke::Oracle("missing caller clock".into()))?;
+    let secondary_clock =
+        blaze_clock::Clock::need(&secondary_io).map_err(|_| Broke::Oracle("missing secondary clock".into()))?;
 
     let caller_root = caller_io
         .cx(Duration::from_secs(60), blaze_runtime::mem::TASK_FRAME)
@@ -34,10 +34,8 @@ fn cx_bound_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         .map_err(|e| Broke::Oracle(format_in!(caller_root.frame(), "secondary root cx: {e}").as_str().into()))?;
 
     let caller_deadline_at = caller_io.now().saturating_add(Duration::from_millis(caller_budget_ms));
-    let caller_cx = caller_root.until(blaze_core::wait::Deadline::after(
-        caller_io.now(),
-        Duration::from_millis(caller_budget_ms),
-    ));
+    let caller_cx =
+        caller_root.until(blaze_core::wait::Deadline::after(caller_io.now(), Duration::from_millis(caller_budget_ms)));
 
     let mut oracle_err: Option<Broke> = None;
     let _ = caller_cx.scope_with(|scope| {
@@ -233,18 +231,6 @@ fn cx_bound_dst_propagates_parent_cancellation_and_never_widens_deadline() {
 
 #[test]
 fn cx_bound_dst_negative_controls_catch_ignored_cancel_and_deadline() {
-    control(
-        Config::cases(500),
-        Plant::None,
-        Plant::WaitIgnoresCancel,
-        "cancelled",
-        cx_bound_schedule,
-    );
-    control(
-        Config::cases(500),
-        Plant::None,
-        Plant::WaitIgnoresDeadline,
-        "deadline",
-        cx_bound_schedule,
-    );
+    control(Config::cases(500), Plant::None, Plant::WaitIgnoresCancel, "cancelled", cx_bound_schedule);
+    control(Config::cases(500), Plant::None, Plant::WaitIgnoresDeadline, "deadline", cx_bound_schedule);
 }

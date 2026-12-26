@@ -139,6 +139,11 @@ pub const Finder = struct {
     /// The header or framework for which the compile `args` of `zig cc`, run in `cwd`, needs the SDK. Null when it
     /// needs none, or names only what no SDK has.
     pub fn need(f: *Finder, a: A, cwd: S, args: []const S) !?S {
+        return f.needWithStdin(a, cwd, args, null);
+    }
+
+    /// As `need`, also inspecting standard input text when the command reads from `-`.
+    pub fn needWithStdin(f: *Finder, a: A, cwd: S, args: []const S, stdin_text: ?S) !?S {
         if (!f.looked) {
             f.sdk = try installed(f.a, f.io);
             f.looked = true;
@@ -172,27 +177,44 @@ pub const Finder = struct {
             }
         }
         var seen: std.StringHashMapUnmanaged(void) = .empty;
+        if (stdin_text) |text| {
+            if (try f.resolveIncludes(a, cwd, dirs.items, &seen, &queue, try scan(a, text))) |header| return header;
+        }
         var at: usize = 0;
         while (at < queue.items.len) : (at += 1) {
             const file = queue.items[at];
             if ((try seen.getOrPut(a, file)).found_existing) continue;
-            next: for (try f.names(a, file) orelse continue) |named| {
-                if (named.quoted) {
-                    const near = try path.resolvePosix(a, &.{ path.dirname(file).?, named.name });
-                    if (seen.contains(near)) continue;
-                    if (there(f.io, near)) {
-                        try queue.append(a, near);
-                        continue;
-                    }
+            const list = try f.names(a, file) orelse continue;
+            if (try f.resolveIncludes(a, path.dirname(file).?, dirs.items, &seen, &queue, list)) |header| return header;
+        }
+        return null;
+    }
+
+    fn resolveIncludes(
+        f: *const Finder,
+        a: A,
+        base_dir: S,
+        dirs: []const S,
+        seen: *const std.StringHashMapUnmanaged(void),
+        queue: *ArrayList(S),
+        list: []const Named,
+    ) !?S {
+        next: for (list) |named| {
+            if (named.quoted) {
+                const near = try path.resolvePosix(a, &.{ base_dir, named.name });
+                if (seen.contains(near)) continue;
+                if (there(f.io, near)) {
+                    try queue.append(a, near);
+                    continue;
                 }
-                for (dirs.items) |dir| {
-                    const full = try path.resolvePosix(a, &.{ dir, named.name });
-                    if (!seen.contains(full) and !there(f.io, full)) continue;
-                    try queue.append(a, full);
-                    continue :next;
-                }
-                if (try f.lacks(a, named.name)) return named.name;
             }
+            for (dirs) |dir| {
+                const full = try path.resolvePosix(a, &.{ dir, named.name });
+                if (!seen.contains(full) and !there(f.io, full)) continue;
+                try queue.append(a, full);
+                continue :next;
+            }
+            if (try f.lacks(a, named.name)) return named.name;
         }
         return null;
     }
@@ -220,6 +242,12 @@ pub const Finder = struct {
         const keep = if (stays) f.a else a;
         const text = Dir.cwd().readFileAlloc(f.io, file, a, .limited(64 << 20)) catch |err|
             return if (err == error.OutOfMemory) err else null;
+        const list = try scan(keep, text);
+        if (stays) try f.files.put(f.a, try f.a.dupe(u8, file), list);
+        return list;
+    }
+
+    fn scan(a: A, text: S) ![]const Named {
         var list: ArrayList(Named) = .empty;
         var lines = mem.splitScalar(u8, text, '\n');
         while (lines.next()) |line| {
@@ -228,17 +256,16 @@ pub const Finder = struct {
             rest = mem.trimStart(u8, rest[1..], blanks);
             for ([_]S{ "include_next", "include", "import" }) |word| {
                 if (!mem.startsWith(u8, rest, word)) continue;
-                try add(keep, &list, mem.trimStart(u8, rest[word.len..], blanks));
+                try add(a, &list, mem.trimStart(u8, rest[word.len..], blanks));
                 break;
             } else {
                 const ask = "__has_include(";
                 while (mem.find(u8, rest, ask)) |start| {
                     rest = rest[start + ask.len ..];
-                    try add(keep, &list, mem.trimStart(u8, rest, blanks));
+                    try add(a, &list, mem.trimStart(u8, rest, blanks));
                 }
             }
         }
-        if (stays) try f.files.put(f.a, try f.a.dupe(u8, file), list.items);
         return list.items;
     }
 
@@ -332,6 +359,16 @@ test "rust.host a compile asks for the Apple SDK only by a header that Zig's lib
     }
     // A file that no grant covers is not read to find out.
     try t.expectEqual(null, try f.need(a, base, &.{ "cc", "-c", "zig/libc/include/any-darwin-any/stdio.h" }));
+    // Standard input text is scanned the same way, resolving quoted includes against cwd.
+    try t.expectEqualStrings(
+        "Cocoa/Cocoa.h",
+        (try f.needWithStdin(a, src, &.{ "cc", "-E", "-" }, "#include <Cocoa/Cocoa.h>\n")).?,
+    );
+    try t.expectEqualStrings(
+        "Cocoa/Cocoa.h",
+        (try f.needWithStdin(a, src, &.{ "cc", "-Iinc", "-E", "-" }, "#include \"far.c\"\n")).?,
+    );
+    try t.expectEqual(null, try f.needWithStdin(a, src, &.{ "cc", "-E", "-" }, "#include <stdio.h>\n"));
     // Without an SDK the refusal still knows what asked for one.
     f.sdk = null;
     try t.expectEqualStrings("Cocoa/Cocoa.h", (try f.need(a, src, &.{ "cc", "-Iinc", "-c", "far.c" })).?);

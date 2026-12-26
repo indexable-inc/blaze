@@ -10,9 +10,9 @@
 //! bytes ... nothing appended once the input has ended ... Reads are answered in the order
 //! asked."
 
-use blaze_runtime::test::root;
 use crate::{In, InError, InPlant};
 use blaze_runtime::io::Io;
+use blaze_runtime::test::root;
 
 /// The seeds the test runs.
 const SEEDS: u64 = 64;
@@ -60,7 +60,15 @@ fn holds(seed: u64, at: &'static str, read: usize, into: &[u8], want: &[u8]) -> 
 /// Reads of at most `most` bytes each until one gives `0` (the end), which must add exactly
 /// `want` in all. A read may give fewer bytes than asked (the sim picks how many, as a pipe
 /// does), never more, and never `0` while bytes are left.
-fn read_to_end(seed: u64, at: &'static str, input: &In, cx: &blaze_runtime::cx::Cx, most: usize, want: &[u8], plant: InPlant) -> Result<(), Finding> {
+fn read_to_end(
+    seed: u64,
+    at: &'static str,
+    input: &In,
+    cx: &blaze_runtime::cx::Cx,
+    most: usize,
+    want: &[u8],
+    plant: InPlant,
+) -> Result<(), Finding> {
     let mut into = cx.bytes();
     let mut total = 0;
     for _ in 0..READS {
@@ -89,7 +97,8 @@ fn run(seed: u64, plant: InPlant) -> Result<(), Finding> {
     let cx = root(&io);
     let input = scripted(&io, b"ab\n")?;
     let mut first = cx.bytes();
-    let read = input.read_in(&cx, 1, &mut first, plant).map_err(|error| Finding::Read { seed, at: "one byte asked", error })?;
+    let read =
+        input.read_in(&cx, 1, &mut first, plant).map_err(|error| Finding::Read { seed, at: "one byte asked", error })?;
     holds(seed, "one byte asked", read, first.as_slice(), b"a")?;
     read_to_end(seed, "the rest", &input, &cx, 16, b"b\n", plant)
 }
@@ -113,6 +122,9 @@ fn stdin_reads_what_the_world_holds_then_ends() {
 fn stdin_test_catches_a_read_that_keeps_its_slot() {
     for seed in 0..SEEDS {
         let found = run(seed, InPlant::KeepsSlot);
-        assert!(matches!(found, Err(Finding::Bytes { .. })), "seed {seed}: the planted kept slot was not caught: {found:?}");
+        assert!(
+            matches!(found, Err(Finding::Bytes { .. })),
+            "seed {seed}: the planted kept slot was not caught: {found:?}"
+        );
     }
 }

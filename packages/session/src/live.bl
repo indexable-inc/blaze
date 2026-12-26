@@ -1,9 +1,9 @@
 //! Dependency-free root embedded in the live compiler. The host owns framing.
 extern crate alloc;
 
-mod sample;
-pub mod report;
 pub mod arguments;
+pub mod report;
+mod sample;
 pub use sample::*;
 mod describe;
 pub use describe::{page, sample_list};

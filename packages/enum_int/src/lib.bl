@@ -35,9 +35,7 @@ impl<R: fmt::Display> fmt::Display for InvalidDiscriminant<R> {
 impl<R: fmt::Display + fmt::Debug> core::error::Error for InvalidDiscriminant<R> {}
 
 /// Sealed integer representations for archived enum discriminants.
-pub trait DiscriminantInt:
-    sealed::Sealed + Copy + Eq + Ord + fmt::Display + fmt::Debug + 'static
-{
+pub trait DiscriminantInt: sealed::Sealed + Copy + Eq + Ord + fmt::Display + fmt::Debug + 'static {
     /// Fixed wire size in bytes of this integer representation (at most 8 bytes).
     const BYTE_SIZE: usize;
 

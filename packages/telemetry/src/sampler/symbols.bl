@@ -46,9 +46,15 @@ impl fmt::Display for SymbolsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SymbolsError::Short { what, at } => write!(f, "the executable ends before its {what} at byte {at}"),
-            SymbolsError::Magic { found } => write!(f, "the executable is neither a 64-bit Mach-O nor an ELF (magic {found:#x})"),
-            SymbolsError::Kind { found } => write!(f, "the file is of kind {found}, not an executable or shared library"),
-            SymbolsError::NoTable => f.write_str("the executable has no symbol table (it was stripped): the sampler names no function"),
+            SymbolsError::Magic { found } => {
+                write!(f, "the executable is neither a 64-bit Mach-O nor an ELF (magic {found:#x})")
+            }
+            SymbolsError::Kind { found } => {
+                write!(f, "the file is of kind {found}, not an executable or shared library")
+            }
+            SymbolsError::NoTable => {
+                f.write_str("the executable has no symbol table (it was stripped): the sampler names no function")
+            }
             SymbolsError::NoText => f.write_str("the executable has no text section"),
             SymbolsError::BadName { at } => write!(f, "the symbol name at byte {at} has no NUL or is not UTF-8"),
             SymbolsError::Reserve { bytes } => write!(f, "could not reserve {bytes} bytes for the symbol table"),

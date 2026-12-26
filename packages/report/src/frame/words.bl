@@ -86,7 +86,9 @@ impl Kind {
             Kind::Error | Kind::Failure => Severity::Error,
             Kind::Warning => Severity::Warning,
             Kind::Borrows if policy.borrows_are_errors => Severity::Error,
-            Kind::Unchecked | Kind::Grouped | Kind::BorrowsUnchecked | Kind::Borrows | Kind::Waited | Kind::Told => Severity::Note,
+            Kind::Unchecked | Kind::Grouped | Kind::BorrowsUnchecked | Kind::Borrows | Kind::Waited | Kind::Told => {
+                Severity::Note
+            }
         }
     }
 }
@@ -864,11 +866,12 @@ pub fn fill(out: &mut impl Put, template: &str, args: &[&str]) {
 /// [`fill`] over typed arguments into any writer: a [`Arg::Count`] is drawn in decimal, a
 /// `{code:n}` set in backticks. The one filler of a finding's words ([`crate::finding`]).
 pub fn fill_args(out: &mut dyn core::fmt::Write, template: &str, args: &[Arg<'_>]) -> core::fmt::Result {
-    fill_with(out, template, args.len(), &mut |n: usize, out: &mut dyn core::fmt::Write| {
-        match *args.get(n).ok_or(core::fmt::Error)? {
-            Arg::Text(text) => out.write_str(text),
-            Arg::Count(count) => write!(out, "{count}"),
-        }
+    fill_with(out, template, args.len(), &mut |n: usize, out: &mut dyn core::fmt::Write| match *args
+        .get(n)
+        .ok_or(core::fmt::Error)?
+    {
+        Arg::Text(text) => out.write_str(text),
+        Arg::Count(count) => write!(out, "{count}"),
     })
 }
 

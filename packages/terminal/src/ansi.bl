@@ -141,11 +141,7 @@ fn sanitized_len(bytes: &[u8]) -> usize {
     };
     let start = at + 1;
     // U+0080..U+009F encode as C2 80..9F, equivalent to ESC 40..5F.
-    let second = if bytes.first() == Some(&0xc2) && (0x80..=0x9f).contains(&second) {
-        second - 0x40
-    } else {
-        second
-    };
+    let second = if bytes.first() == Some(&0xc2) && (0x80..=0x9f).contains(&second) { second - 0x40 } else { second };
     match second {
         // CSI: ESC [ <param 0x30..=0x3f>* <intermediate 0x20..=0x2f>* <final 0x40..=0x7e>
         b'[' => {
@@ -170,9 +166,7 @@ fn sanitized_len(bytes: &[u8]) -> usize {
                 if b == 0x07 && second == b']' {
                     return i + 1;
                 }
-                if (b == 0x1b && bytes.get(i + 1) == Some(&b'\\'))
-                    || (b == 0xc2 && bytes.get(i + 1) == Some(&0x9c))
-                {
+                if (b == 0x1b && bytes.get(i + 1) == Some(&b'\\')) || (b == 0xc2 && bytes.get(i + 1) == Some(&0x9c)) {
                     return i + 2;
                 }
                 i += 1;
@@ -214,11 +208,7 @@ pub fn strip_into<W: fmt::Write>(input: &str, out: &mut W) -> fmt::Result {
     strip_into_planted(input, out, false)
 }
 
-fn strip_into_planted<W: fmt::Write>(
-    input: &str,
-    out: &mut W,
-    plant_keep_osc: bool,
-) -> fmt::Result {
+fn strip_into_planted<W: fmt::Write>(input: &str, out: &mut W, plant_keep_osc: bool) -> fmt::Result {
     if !has_ansi(input) {
         return out.write_str(input);
     }
@@ -525,8 +515,22 @@ mod tests {
     fn stripped_bytes_are_the_text_segments() {
         let h = heap();
         const PIECES: &[&[u8]] = &[
-            b"\x1b[0m", b"\x1b[38;2;142;165;194;1;2;3m", b"\x1b[1 q", b"\x1b[ 0", b"\x1b[", b"\x1b", b"\x1b]0;title\x07", b"\x1b]8;;x\x1b\\",
-            b"\x1bM", b"\x1b(B", b"a", b"seven..", b"exactly sixteen!", b"more than sixteen bytes", b"\xff\n", b"0;1",
+            b"\x1b[0m",
+            b"\x1b[38;2;142;165;194;1;2;3m",
+            b"\x1b[1 q",
+            b"\x1b[ 0",
+            b"\x1b[",
+            b"\x1b",
+            b"\x1b]0;title\x07",
+            b"\x1b]8;;x\x1b\\",
+            b"\x1bM",
+            b"\x1b(B",
+            b"a",
+            b"seven..",
+            b"exactly sixteen!",
+            b"more than sixteen bytes",
+            b"\xff\n",
+            b"0;1",
         ];
         blaze_sim::check(Config::cases(2_000), |tape| {
             let mut input = Vec::new_in(h.alloc());
@@ -552,13 +556,8 @@ mod tests {
     fn property_strip_inverts_styled_and_preserves_width() {
         let h = heap();
         const WORDS: &[&str] = &["hello", "blaze", "café", "日本", "e\u{0301}", "123", ""];
-        const COLORS: &[Option<Color>] = &[
-            None,
-            Some(Color::Red),
-            Some(Color::Cyan),
-            Some(Color::Indexed(208)),
-            Some(Color::Rgb(12, 200, 99)),
-        ];
+        const COLORS: &[Option<Color>] =
+            &[None, Some(Color::Red), Some(Color::Cyan), Some(Color::Indexed(208)), Some(Color::Rgb(12, 200, 99))];
         blaze_sim::check(Config::cases(256), |tape| {
             let word = WORDS[tape.index(WORDS.len(), "word")];
             let fg = COLORS[tape.index(COLORS.len(), "fg")];
@@ -589,7 +588,8 @@ mod tests {
     #[test]
     fn bytes_are_stripped_as_text_is() {
         let h = heap();
-        const PIECES: &[&str] = &["\x1b[1;32m", "\x1b]8;;x\x07", "\x1bPq\x1b\\", "\x1b", "\x1b(B", "a", "é", "日本", "[", "\n"];
+        const PIECES: &[&str] =
+            &["\x1b[1;32m", "\x1b]8;;x\x07", "\x1bPq\x1b\\", "\x1b", "\x1b(B", "a", "é", "日本", "[", "\n"];
         blaze_sim::check(Config::cases(256), |tape| {
             let mut input = String::new_in(h.alloc());
             for _ in 0..tape.index(12, "pieces") {
@@ -615,9 +615,7 @@ mod tests {
             strip_into_planted(input.as_str(), &mut out, plant).expect("write");
             if out.as_str() != label {
                 return Err(Broke::Oracle(
-                    format_in!(h.alloc(), "expected {label:?}, got {:?}", out.as_str())
-                        .as_str()
-                        .into(),
+                    format_in!(h.alloc(), "expected {label:?}, got {:?}", out.as_str()).as_str().into(),
                 ));
             }
             Ok(())

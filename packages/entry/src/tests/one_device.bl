@@ -2,15 +2,20 @@
 //! simulation, and their spellings in the spec and in `--grant`. `main`'s status says what its
 //! call met (`Status(n)`, n chosen per case), so nothing is kept aside.
 
-use blaze_name::DeviceName;
-use blaze_gpu_device::Gpu;
-use blaze_runtime::{test::expect_ok, cx::Cx, hosted::Refused, io::{Io, Offers}};
+use crate::entry::{Status, launch_in};
 use blaze_audio::{AudioIn, AudioOut, Pcm};
 use blaze_device::Camera;
-use crate::entry::{Status, launch_in};
+use blaze_gpu_device::Gpu;
 use blaze_grant::{
     grant::{LaunchAlloc, Manifest, Param},
     spec::{GrantName, Granted, RunSpec, Scope, delivery},
+};
+use blaze_name::DeviceName;
+use blaze_runtime::{
+    cx::Cx,
+    hosted::Refused,
+    io::{Io, Offers},
+    test::expect_ok,
 };
 
 fn alloc() -> LaunchAlloc {
@@ -165,5 +170,8 @@ fn a_gpu_is_granted_whole_and_the_simulation_has_none() {
     let (status, said) = launch(&GPU, Io::sim(1), &[], body());
     assert_eq!(status, Status::REFUSED, "{said}");
     assert!(said.contains("no grant"), "{said}");
-    assert_eq!(GPU.write(alloc()).as_str(), r#"{"params":[{"capability":"gpu","fills_itself":false,"kind":"whole","name":"gpu"}],"version":1}"#);
+    assert_eq!(
+        GPU.write(alloc()).as_str(),
+        r#"{"params":[{"capability":"gpu","fills_itself":false,"kind":"whole","name":"gpu"}],"version":1}"#
+    );
 }

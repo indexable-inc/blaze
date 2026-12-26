@@ -44,7 +44,9 @@ impl Ordering {
             'V' => Kind::Version,
             _ => return Ok(false),
         };
-        if let Some(other) = self.kind.replace(move kind) && other.letter() != letter {
+        if let Some(other) = self.kind.replace(move kind)
+            && other.letter() != letter
+        {
             return Err(incompatible(other.letter(), letter));
         }
         self.fits()

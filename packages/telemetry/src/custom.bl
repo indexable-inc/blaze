@@ -583,20 +583,29 @@ mod tests {
 
         let find = |name: &str| snap.metrics.iter().find(|m| m.name.as_str() == name).unwrap();
         let counter = find("requests");
-        assert_eq!((counter.kind, counter.count, counter.sum, counter.min, counter.max), (MetricKind::Counter, 2, 10, 3, 7));
+        assert_eq!(
+            (counter.kind, counter.count, counter.sum, counter.min, counter.max),
+            (MetricKind::Counter, 2, 10, 3, 7)
+        );
 
         let gauge = find("queue_depth");
         assert_eq!((gauge.kind, gauge.count, gauge.last), (MetricKind::Gauge, 2, 19));
 
         let hist = find("payload_size");
-        assert_eq!((hist.kind, hist.unit.as_str(), hist.count, hist.sum, hist.min, hist.max), (MetricKind::Hist, "bytes", 2, 4608, 512, 4096));
+        assert_eq!(
+            (hist.kind, hist.unit.as_str(), hist.count, hist.sum, hist.min, hist.max),
+            (MetricKind::Hist, "bytes", 2, 4608, 512, 4096)
+        );
         assert_eq!(hist.dist.unwrap().count(), 2);
 
         let ratio = find("ir_cache");
         assert_eq!((ratio.kind, ratio.hits, ratio.total, ratio.hit_rate_pct()), (MetricKind::Ratio, 20, 30, Some(66)));
 
         let timer = find("parse_file");
-        assert_eq!((timer.kind, timer.unit.as_str(), timer.count, timer.sum, timer.min, timer.max, timer.avg()), (MetricKind::Timer, "ns", 2, 2000, 500, 1500, Some(1000)));
+        assert_eq!(
+            (timer.kind, timer.unit.as_str(), timer.count, timer.sum, timer.min, timer.max, timer.avg()),
+            (MetricKind::Timer, "ns", 2, 2000, 500, 1500, Some(1000))
+        );
         assert_eq!(timer.dist.unwrap().count(), 2);
 
         // Reset clears delta metrics & marks, while preserving active gauges.

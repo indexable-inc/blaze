@@ -63,16 +63,8 @@ impl<T: Default> Tree<T> {
     // every time we convert it to usize to index our nodes.
     pub(crate) fn with_capacity(cap: usize) -> Tree<T> {
         let mut nodes = Vec::with_capacity(cap);
-        nodes.push(Node {
-            child: None,
-            next: None,
-            item: <T as Default>::default(),
-        });
-        Tree {
-            nodes,
-            spine: Vec::new(),
-            cur: None,
-        }
+        nodes.push(Node { child: None, next: None, item: <T as Default>::default() });
+        Tree { nodes, spine: Vec::new(), cur: None }
     }
 
     /// Returns the index of the element currently in focus.
@@ -97,11 +89,7 @@ impl<T: Default> Tree<T> {
     /// Create an isolated node.
     pub(crate) fn create_node(&mut self, item: T) -> TreeIndex {
         let this = self.nodes.len();
-        self.nodes.push(Node {
-            child: None,
-            next: None,
-            item,
-        });
+        self.nodes.push(Node { child: None, next: None, item });
         TreeIndex::new(this)
     }
 
@@ -137,11 +125,7 @@ impl<T: Default> Tree<T> {
 
     /// Look at grandparent node.
     pub(crate) fn peek_grandparent(&self) -> Option<TreeIndex> {
-        if self.spine.len() >= 2 {
-            Some(self.spine[self.spine.len() - 2])
-        } else {
-            None
-        }
+        if self.spine.len() >= 2 { Some(self.spine[self.spine.len() - 2]) } else { None }
     }
 
     /// Returns true when there are no nodes other than the root node
@@ -178,11 +162,7 @@ impl<T: Default> Tree<T> {
 
     /// Resets the focus to the first node added to the tree, if it exists.
     pub(crate) fn reset(&mut self) {
-        self.cur = if self.is_empty() {
-            None
-        } else {
-            Some(TreeIndex::new(1))
-        };
+        self.cur = if self.is_empty() { None } else { Some(TreeIndex::new(1)) };
         self.spine.clear();
     }
 

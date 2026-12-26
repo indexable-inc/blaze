@@ -147,7 +147,12 @@ pub fn repr(value: &Value) -> String {
 pub fn py_str(value: &Value) -> String {
     match value {
         Value::Text(s) => s.as_str().to_owned(),
-        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_)
+        Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::Bytes(_)
+        | Value::List(_)
         | Value::Map(_) => repr(value),
     }
 }
@@ -234,7 +239,11 @@ mod tests {
             (0.1, "3602879701896397", "36028797018963968"),
             (1e20, "100000000000000000000", "1"),
             (-2.5, "-5", "2"),
-            (5e-324, "1", "202402253307310618352495346718917307049556649764142118356901358027430339567995346891960383701437124495187077864316811911389808737385793476867013399940738509921517424276566361364466907742093216341239767678472745068562007483424692698618103355649159556340810056512358769552333414615230502532186327508646006263307707741093494784"),
+            (
+                5e-324,
+                "1",
+                "202402253307310618352495346718917307049556649764142118356901358027430339567995346891960383701437124495187077864316811911389808737385793476867013399940738509921517424276566361364466907742093216341239767678472745068562007483424692698618103355649159556340810056512358769552333414615230502532186327508646006263307707741093494784",
+            ),
         ];
         for (x, numerator, denominator) in cases {
             assert_eq!(fraction(x), (numerator.to_owned(), denominator.to_owned()), "{x}");
@@ -249,7 +258,10 @@ mod tests {
         assert_eq!(repr_str("it's"), "\"it's\"");
         assert_eq!(repr_str("'\""), "'\\'\"'");
         assert_eq!(repr_str("a\tb\\\u{1}é\u{2028}"), "'a\\tb\\\\\\x01é\\u2028'");
-        assert_eq!(repr(&json::parse(r#"{"a": [1, 2.5, null, true, "x"]}"#).unwrap()), "{'a': [1, 2.5, None, True, 'x']}");
+        assert_eq!(
+            repr(&json::parse(r#"{"a": [1, 2.5, null, true, "x"]}"#).unwrap()),
+            "{'a': [1, 2.5, None, True, 'x']}"
+        );
         assert_eq!(py_str(&json::text("x")), "x");
         assert_eq!(py_str(&json::Value::Null), "None");
         assert_eq!(repr_strs(&["a", "b"]), "['a', 'b']");

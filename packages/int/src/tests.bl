@@ -29,12 +29,9 @@ pub(super) trait Primitive: Int + fmt::Debug + Ord {
 }
 
 fn edges<S: Primitive + TryFrom<T>, T: Primitive>() -> impl Iterator<Item = S> {
-    S::CASES.into_iter().chain(
-        [T::MAX, T::MIN]
-            .into_iter()
-            .filter_map(|limit| S::try_from(limit).ok())
-            .flat_map(S::neighbors),
-    )
+    S::CASES
+        .into_iter()
+        .chain([T::MAX, T::MIN].into_iter().filter_map(|limit| S::try_from(limit).ok()).flat_map(S::neighbors))
 }
 
 pub(super) fn check_widen<S, T>(widen: fn(S) -> T) -> &'static str

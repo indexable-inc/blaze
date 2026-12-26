@@ -8,9 +8,9 @@
 #[cfg(test)]
 extern crate std;
 
-pub mod sparse;
-pub mod interval;
 pub mod chunked;
+pub mod interval;
+pub mod sparse;
 
 pub use chunked::ChunkedBitSet;
 pub use interval::IntervalSet;

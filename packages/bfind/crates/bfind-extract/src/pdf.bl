@@ -216,9 +216,7 @@ fn extract_info_field<'id, 'a>(
         raw.clear();
         let parsed = match val_start.first() {
             Some(&b'(') => parse_literal_string(val_start, cx, &mut raw, MAX_META_BYTES),
-            Some(&b'<') if !val_start.starts_with(b"<<") => {
-                parse_hex_string(val_start, cx, &mut raw, MAX_META_BYTES)
-            }
+            Some(&b'<') if !val_start.starts_with(b"<<") => parse_hex_string(val_start, cx, &mut raw, MAX_META_BYTES),
             Some(_) | None => continue,
         };
         if let Err(warning) = parsed {
@@ -424,8 +422,7 @@ fn extract_all_streams<'id, 'a>(
         let Some(end_rel) = memmem::find_iter(after_payload, b"endstream").find(|&pos| {
             let before = pos.checked_sub(1).and_then(|i| after_payload.get(i));
             let after = after_payload.get(pos.saturating_add(b"endstream".len()));
-            before.is_none_or(|&b| matches!(b, b'\r' | b'\n'))
-                && after.is_none_or(|&b| !is_pdf_regular(b))
+            before.is_none_or(|&b| matches!(b, b'\r' | b'\n')) && after.is_none_or(|&b| !is_pdf_regular(b))
         }) else {
             push_warning(&mut doc.warnings, PdfWarning::MalformedStream);
             break;
@@ -490,12 +487,7 @@ fn extract_all_streams<'id, 'a>(
                 continue;
             }
         };
-        if let Err(warning) = extract_text_from_content_stream(
-            content,
-            limits.max_output_bytes,
-            cx,
-            &mut doc.text,
-        ) {
+        if let Err(warning) = extract_text_from_content_stream(content, limits.max_output_bytes, cx, &mut doc.text) {
             push_warning_once(&mut doc.warnings, warning);
         }
     }
@@ -634,8 +626,7 @@ fn extract_text_from_content_stream<'id, 'a>(
                         has_pending_str = false;
                     }
                     b"TJ" if in_text && has_pending_array => {
-                        let text = core::str::from_utf8(pending_array.as_slice())
-                            .map_err(PdfWarning::InvalidText)?;
+                        let text = core::str::from_utf8(pending_array.as_slice()).map_err(PdfWarning::InvalidText)?;
                         if text.len() > max_output_bytes.saturating_sub(out.len()) {
                             crate::append_bounded(text.chars(), out, max_output_bytes)
                                 .map_err(PdfWarning::AllocationFailed)?;
@@ -883,11 +874,7 @@ fn parse_pdf_number_int(tok: &[u8]) -> Option<i64> {
     Some(if neg { acc.saturating_neg() } else { acc })
 }
 
-fn decode_pdf_bytes_into(
-    raw: &[u8],
-    out: &mut OwnString<SharedAlloc<'_>>,
-    max_bytes: usize,
-) -> Result<(), PdfWarning> {
+fn decode_pdf_bytes_into(raw: &[u8], out: &mut OwnString<SharedAlloc<'_>>, max_bytes: usize) -> Result<(), PdfWarning> {
     decode_pdf_chars(raw, max_bytes.saturating_sub(out.len()), |ch| out.try_push(ch))
 }
 
@@ -927,11 +914,7 @@ fn push_clean_chars(
     Ok(())
 }
 
-fn append_separator(
-    out: &mut OwnString<SharedAlloc<'_>>,
-    sep: char,
-    max_bytes: usize,
-) -> Result<(), PdfWarning> {
+fn append_separator(out: &mut OwnString<SharedAlloc<'_>>, sep: char, max_bytes: usize) -> Result<(), PdfWarning> {
     let Some(last) = out.as_str().chars().next_back() else {
         return Ok(());
     };

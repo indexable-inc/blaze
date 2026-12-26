@@ -10,8 +10,7 @@ use std::process::ExitCode;
 use std::{fs, io};
 
 use astlog_core::{
-    Analysis, Finding, NodeInfo, NodeRef, Relation, Severity, SourceFile, SuppressedFinding, Value,
-    one_line,
+    Analysis, Finding, NodeInfo, NodeRef, Relation, Severity, SourceFile, SuppressedFinding, Value, one_line,
 };
 use blaze_data::value;
 use blaze_json::{BytesAs, KeyOrder, Style, WriteError, WriteOptions};
@@ -266,8 +265,7 @@ impl core::error::Error for Error {
             // Transparent: the core error displays as this one, so its own source is next.
             Self::Core { source } => core::error::Error::source(source),
             Self::Output(source) => Some(source),
-            Self::NoRelation { .. } | Self::Findings { .. } | Self::Json { .. }
-            | Self::InvalidOutput(_) => None,
+            Self::NoRelation { .. } | Self::Findings { .. } | Self::Json { .. } | Self::InvalidOutput(_) => None,
         }
     }
 }
@@ -356,16 +354,14 @@ fn write_rewrites(analysis: &Analysis) -> Result<(), Error> {
     let mut pending = Vec::new();
     for fixed in &rewrites {
         let fail = |source| Error::WriteFixed { path: fixed.path.clone(), source };
-        let index = files
-            .binary_search_by(|file| file.path.cmp(&fixed.path))
-            .map_err(|position| {
-                fail(io::Error::other(format!(
-                    "rewrite has no original in the corpus (insertion index {position} of {})",
-                    files.len()
-                )))
-            })?;
-        let original = files.get(index)
-            .ok_or_else(|| fail(io::Error::new(io::ErrorKind::Other, "invalid original file index")))?;
+        let index = files.binary_search_by(|file| file.path.cmp(&fixed.path)).map_err(|position| {
+            fail(io::Error::other(format!(
+                "rewrite has no original in the corpus (insertion index {position} of {})",
+                files.len()
+            )))
+        })?;
+        let original =
+            files.get(index).ok_or_else(|| fail(io::Error::new(io::ErrorKind::Other, "invalid original file index")))?;
         let meta = original.rewrite_metadata().map_err(fail)?;
         check_snapshot(&original.metadata, &meta).map_err(fail)?;
         #[cfg(unix)]
@@ -382,8 +378,7 @@ fn write_rewrites(analysis: &Analysis) -> Result<(), Error> {
         }
     }
     for (original, content) in pending {
-        write_fixed(original, content)
-            .map_err(|source| Error::WriteFixed { path: original.path.clone(), source })?;
+        write_fixed(original, content).map_err(|source| Error::WriteFixed { path: original.path.clone(), source })?;
     }
     Ok(())
 }
@@ -491,7 +486,8 @@ fn write_fixed(original: &SourceFile, content: &str) -> io::Result<()> {
         }
         let mut buffer = [0_u8; 8192];
         for chunk in original.text.as_bytes().chunks(buffer.len()) {
-            let bytes = buffer.get_mut(..chunk.len())
+            let bytes = buffer
+                .get_mut(..chunk.len())
                 .ok_or_else(|| Error::new(io::ErrorKind::Other, "source chunk exceeds verification buffer"))?;
             locked.read_exact(bytes)?;
             if &*bytes != chunk {
@@ -521,22 +517,23 @@ fn write_fixed(original: &SourceFile, content: &str) -> io::Result<()> {
             fs::remove_file(&temp)
         };
         if let Err(cleanup) = cleanup() {
-            return Err(Error::new(io::ErrorKind::Other, format!(
-                "{source}, also failed to remove {}: {cleanup}", temp.display()
-            )));
+            return Err(Error::new(
+                io::ErrorKind::Other,
+                format!("{source}, also failed to remove {}: {cleanup}", temp.display()),
+            ));
         }
         return Err(source);
     }
     #[cfg(unix)]
-    directory.sync_all().map_err(|source| Error::new(
-        source.kind(), format!("replacement published but parent directory sync failed: {source}"),
-    ))?;
+    directory.sync_all().map_err(|source| {
+        Error::new(source.kind(), format!("replacement published but parent directory sync failed: {source}"))
+    })?;
     Ok(())
 }
 
 fn load(rules: &Path, paths: &[PathBuf]) -> Result<Analysis, Error> {
-    let source = astlog_core::read_rules(rules)
-        .map_err(|source| Error::ReadRules { path: rules.to_path_buf(), source })?;
+    let source =
+        astlog_core::read_rules(rules).map_err(|source| Error::ReadRules { path: rules.to_path_buf(), source })?;
     Ok(astlog_core::analyze(&source, paths)?)
 }
 
@@ -643,10 +640,7 @@ fn print_suppressed_json(suppressed: &[SuppressedFinding], alloc: Alloc<'static>
     print_value(&Json::List(rows), alloc)
 }
 
-fn select<'a>(
-    analysis: &'a Analysis,
-    relation: Option<&str>,
-) -> Result<Vec<(&'a str, &'a Relation)>, Error> {
+fn select<'a>(analysis: &'a Analysis, relation: Option<&str>) -> Result<Vec<(&'a str, &'a Relation)>, Error> {
     let all = &analysis.database.relations;
     match relation {
         None => Ok(all.iter().map(|(name, relation)| (name.as_str(), relation)).collect()),
@@ -670,8 +664,7 @@ fn node_parts(analysis: &Analysis, node: NodeRef) -> Result<(&Path, &NodeInfo, &
 // Charge raw bytes before scanning them. A JSON control byte can take six bytes.
 fn charge_output(remaining: &mut usize, overhead: usize, bytes: &[u8], json: bool) -> Result<(), Error> {
     let limit = || Error::InvalidOutput("output exceeds storage limit");
-    *remaining = remaining.checked_sub(overhead).and_then(|n| n.checked_sub(bytes.len()))
-        .ok_or_else(limit)?;
+    *remaining = remaining.checked_sub(overhead).and_then(|n| n.checked_sub(bytes.len())).ok_or_else(limit)?;
     if json {
         for &byte in bytes {
             let extra = match byte {
@@ -753,21 +746,14 @@ fn print_text(analysis: &Analysis, selected: &[(&str, &Relation)]) -> Result<(),
     Ok(())
 }
 
-fn print_json(
-    analysis: &Analysis,
-    selected: &[(&str, &Relation)],
-    alloc: Alloc<'static>,
-) -> Result<(), Error> {
+fn print_json(analysis: &Analysis, selected: &[(&str, &Relation)], alloc: Alloc<'static>) -> Result<(), Error> {
     let mut output = blaze_data::Map::new_in(alloc);
     for &(name, relation) in selected {
         let mut rows = blaze_own::Vec::with_capacity_in(relation.rows().len(), alloc);
         for row in relation.rows() {
             let mut cells = blaze_data::Map::new_in(alloc);
             for (column, value) in relation.columns.iter().zip(row) {
-                cells.insert(
-                    blaze_own::String::from_str_in(column, alloc),
-                    json_value(analysis, value, alloc)?,
-                );
+                cells.insert(blaze_own::String::from_str_in(column, alloc), json_value(analysis, value, alloc)?);
             }
             rows.push(Json::Map(cells));
         }
@@ -807,10 +793,7 @@ mod tests {
     #[test]
     fn rejects_empty_paths_and_reports_unread_flags() -> Result<(), super::ArgError> {
         let parse = |line: &[&str]| super::Args::new(line.iter().map(Into::into)).and_then(super::parse);
-        assert!(matches!(
-            parse(&["scan", ""]),
-            Err(super::ArgError::Missing { what: "<RULES>" })
-        ));
+        assert!(matches!(parse(&["scan", ""]), Err(super::ArgError::Missing { what: "<RULES>" })));
         assert!(matches!(
             parse(&["scan", "rules.astlog", ""]),
             Err(super::ArgError::Missing { what: "nonempty source path" })
@@ -830,10 +813,7 @@ mod tests {
         let args = || super::Args::new(["rules.astlog".into()]);
         let (_, paths) = super::rules_and_paths(args()?, false)?;
         assert_eq!(paths, [PathBuf::from(".")]);
-        assert!(matches!(
-            super::rules_and_paths(args()?, true),
-            Err(super::ArgError::Missing { what: "<PATHS>..." })
-        ));
+        assert!(matches!(super::rules_and_paths(args()?, true), Err(super::ArgError::Missing { what: "<PATHS>..." })));
         Ok(())
     }
 
@@ -852,8 +832,7 @@ mod tests {
         use std::io::Write as _;
         use std::os::unix::fs::MetadataExt as _;
 
-        let path = std::env::temp_dir().canonicalize()?
-            .join(format!("astlog-rewrite-{}.rs", std::process::id()));
+        let path = std::env::temp_dir().canonicalize()?.join(format!("astlog-rewrite-{}.rs", std::process::id()));
         let mut source = fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
         source.write_all(b"fn before() {}")?;
         drop(source);

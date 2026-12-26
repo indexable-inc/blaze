@@ -11,10 +11,10 @@ use std::net::SocketAddr;
 
 use blaze_sim::{Broke, Config, Tape};
 
-use blaze_runtime::test::{control_case, root, world};
-use blaze_int::Int;
-use blaze_runtime::{Cx, io::Io};
 use crate::{Addr, Conn, HostPort, Listener, NetKind};
+use blaze_int::Int;
+use blaze_runtime::test::{control_case, root, world};
+use blaze_runtime::{Cx, io::Io};
 
 #[derive(Clone, Copy, Debug)]
 enum Flow {
@@ -61,7 +61,9 @@ fn flows(plan: &NetPlan, io: &Io, cx: &Cx, conn: &Conn, peer: blaze_core::Conn, 
                 let bytes = vec![at.truncate_to::<u8>(); len];
                 let fits = used + len.widen_to::<u64>() <= limit;
                 let sent = conn.send_all(cx, &bytes);
-                let got = io.with_sim(|sim| sim.peer_received(peer)).ok_or_else(|| Broke::Harness("the world is not simulated".to_owned()))?;
+                let got = io
+                    .with_sim(|sim| sim.peer_received(peer))
+                    .ok_or_else(|| Broke::Harness("the world is not simulated".to_owned()))?;
                 delivered += got.len().widen_to::<u64>();
                 match (sent, fits) {
                     (Ok(()), true) if got == bytes => used += len.widen_to::<u64>(),
@@ -82,7 +84,8 @@ fn flows(plan: &NetPlan, io: &Io, cx: &Cx, conn: &Conn, peer: blaze_core::Conn, 
                 }
             }
             Flow::Recv(sends, most) => {
-                io.with_sim(|sim| sim.peer_send(peer, &vec![at.truncate_to::<u8>(); sends])).ok_or_else(|| Broke::Harness("the world is not simulated".to_owned()))?;
+                io.with_sim(|sim| sim.peer_send(peer, &vec![at.truncate_to::<u8>(); sends]))
+                    .ok_or_else(|| Broke::Harness("the world is not simulated".to_owned()))?;
                 unread += sends;
                 let left = limit - used;
                 let mut into = cx.bytes();
@@ -111,7 +114,14 @@ fn flows(plan: &NetPlan, io: &Io, cx: &Cx, conn: &Conn, peer: blaze_core::Conn, 
 }
 
 /// The flows on the connection `listener` accepts from `peer`.
-fn served(plan: &NetPlan, io: &Io, cx: &Cx, listener: &mut Listener, peer: blaze_core::Conn, limit: u64) -> Result<(), Broke> {
+fn served(
+    plan: &NetPlan,
+    io: &Io,
+    cx: &Cx,
+    listener: &mut Listener,
+    peer: blaze_core::Conn,
+    limit: u64,
+) -> Result<(), Broke> {
     // The connection is linear: the flows borrow it, then it is finished whatever they found.
     let conn = match listener.accept(cx) {
         Ok(conn) => conn,

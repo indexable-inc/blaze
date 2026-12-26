@@ -9,9 +9,9 @@
 //! one without stays on its line. The text is read by the package `toml` first, so what is written here only has
 //! to find where things end.
 
-mod text;
 #[cfg(test)]
 mod tests;
+mod text;
 
 use text::Text;
 
@@ -23,8 +23,19 @@ pub type Options(
 
 /// `text` laid out. The error is that it is not TOML.
 pub fn laid_out(text: &str, options: Options) -> Result<String, toml::Error> {
-    toml::Document::with_parsed(text, toml::Limits { most_bytes: u32::MAX as usize, most_nodes: u32::MAX as usize, ..toml::Limits::SHIPPED }, std::alloc::Global, |_| ())?;
-    let mut layout = Layout { text: Text::new(text), options, out: String::with_capacity(text.len() + text.len() / 8), broken: Vec::new(), next: 0 };
+    toml::Document::with_parsed(
+        text,
+        toml::Limits { most_bytes: u32::MAX as usize, most_nodes: u32::MAX as usize, ..toml::Limits::SHIPPED },
+        std::alloc::Global,
+        |_| (),
+    )?;
+    let mut layout = Layout {
+        text: Text::new(text),
+        options,
+        out: String::with_capacity(text.len() + text.len() / 8),
+        broken: Vec::new(),
+        next: 0,
+    };
     layout.document();
     Ok(layout.out)
 }
@@ -64,11 +75,11 @@ impl<'t> Layout<'t> {
                         filled = true;
                     }
                     between.blank = true;
-                },
+                }
                 Some(b'#') => {
                     between.comments.push(self.text.comment());
                     self.text.line_end();
-                },
+                }
                 Some(b'[') => {
                     begun |= filled;
                     if begun {
@@ -78,7 +89,7 @@ impl<'t> Layout<'t> {
                     self.comments(mut between, false);
                     self.header();
                     (filled, begun) = (false, true);
-                },
+                }
                 Some(_) => {
                     if !between.comments.is_empty() {
                         self.comments(mut between, filled);
@@ -90,7 +101,7 @@ impl<'t> Layout<'t> {
                     self.pair(0, false);
                     self.rest_of_line();
                     filled = true;
-                },
+                }
             }
         }
         self.comments(mut between, filled);
@@ -178,7 +189,7 @@ impl<'t> Layout<'t> {
                 } else {
                     self.out.push_str(scalar);
                 }
-            },
+            }
         }
     }
 
@@ -195,9 +206,17 @@ impl<'t> Layout<'t> {
                 if self.text.peek().is_none_or(|byte| byte == close as u8) {
                     break;
                 }
-                self.out.push_str(match () { () if !first => ", ", () if pairs => " ", () => "" });
+                self.out.push_str(match () {
+                    () if !first => ", ",
+                    () if pairs => " ",
+                    () => "",
+                });
                 first = false;
-                if pairs { self.pair(level, true) } else { self.value(level) }
+                if pairs {
+                    self.pair(level, true)
+                } else {
+                    self.value(level)
+                }
                 self.text.skip_between();
                 if self.text.peek() == Some(b',') {
                     self.text.skip(1);
@@ -220,7 +239,11 @@ impl<'t> Layout<'t> {
                 }
                 any = true;
                 self.spaces(level + 1);
-                if pairs { self.pair(level + 1, true) } else { self.value(level + 1) }
+                if pairs {
+                    self.pair(level + 1, true)
+                } else {
+                    self.value(level + 1)
+                }
                 self.out.push(',');
                 at_start = self.behind_element(level + 1);
             }
@@ -274,12 +297,12 @@ impl<'t> Layout<'t> {
                     self.out.push('\n');
                     self.text.line_end();
                     (part, at_start) = (true, true);
-                },
+                }
                 Some(b'\n' | b'\r') => {
                     self.text.line_end();
                     blank |= at_start && part;
                     at_start = true;
-                },
+                }
                 Some(_) | None => break,
             }
         }
@@ -320,14 +343,14 @@ fn shape(mut text: Text<'_>, mut broken: Vec<bool>) -> bool {
             Some(byte) if byte == close => {
                 text.skip(1);
                 break;
-            },
+            }
             Some(_) => {
                 any = true;
                 if close == b'}' {
                     text.whole_key();
                 }
                 inside |= shape(mut text, mut broken);
-            },
+            }
         }
     }
     // The pairs of an inline table stay on one line even if a value among them has several.

@@ -41,10 +41,7 @@
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
-#![expect(
-    unsafe_code,
-    reason = "a token cell's two views of its value and its `Sync`, each with its SAFETY"
-)]
+#![expect(unsafe_code, reason = "a token cell's two views of its value and its `Sync`, each with its SAFETY")]
 #![warn(blaze::default_policy)]
 
 use core::{fmt, marker::PhantomData};

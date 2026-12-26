@@ -152,9 +152,15 @@ impl<'a> TargetRefused<'a> {
 impl fmt::Display for TargetRefused<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TargetRefused::NoName => f.write_str("the table has no `name` (\"This is required for all targets except `[lib]`.\")"),
+            TargetRefused::NoName => {
+                f.write_str("the table has no `name` (\"This is required for all targets except `[lib]`.\")")
+            }
             TargetRefused::OutsidePackage { path } => {
-                write!(f, "its `path` `{}` leaves the package's directory, where blaze reads every target's root", path.as_str())
+                write!(
+                    f,
+                    "its `path` `{}` leaves the package's directory, where blaze reads every target's root",
+                    path.as_str()
+                )
             }
             TargetRefused::NoFile { path } => write!(f, "no file `{}` for its root", path.as_str()),
             TargetRefused::Duplicate { first } => write!(
@@ -218,14 +224,18 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         let mut pending = false;
         for kind in ExtraKind::ALL {
             let any_written = package.extras.iter().any(|raw| raw.kind == kind);
-            let auto = auto_written(package, kind).unwrap_or(!(edition.syntax == edition::Edition::Edition2015 && any_written));
+            let auto = auto_written(package, kind)
+                .unwrap_or(!(edition.syntax == edition::Edition::Edition2015 && any_written));
             // The found files are needed even with discovery off: a written table with no
             // `path` takes the found file of its name.
             let Some(mut found_extras) = self.inferred(&found.dir, kind) else {
                 pending = true;
                 continue;
             };
-            let paths = package.extras.iter().filter(|raw| raw.kind == kind && raw.name.is_some())
+            let paths = package
+                .extras
+                .iter()
+                .filter(|raw| raw.kind == kind && raw.name.is_some())
                 .filter_map(|raw| raw.path.as_ref().map(|p| p.as_str()));
             found_extras.exclude_written(&found.dir, paths);
             let mut names: BTreeMap<Text<'a>, Span, Alloc<'a>> = BTreeMap::new_in(alloc);
@@ -239,12 +249,15 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
                         // Even a later duplicate reserves its root during discovery.
                         roots.insert(target.root.clone_in(alloc), ());
                         if let Some(&first) = names.get(target.name.as_str()) {
-                            duplicates.push(&scratch, RefusedTarget {
-                                kind,
-                                target: target.name,
-                                at: target.span,
-                                why: TargetRefused::Duplicate { first },
-                            });
+                            duplicates.push(
+                                &scratch,
+                                RefusedTarget {
+                                    kind,
+                                    target: target.name,
+                                    at: target.span,
+                                    why: TargetRefused::Duplicate { first },
+                                },
+                            );
                         } else {
                             names.insert(target.name.clone_in(alloc), target.span);
                             out.push(target);
@@ -265,7 +278,10 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
                             kind,
                             target: name.clone_in(alloc),
                             at: package.span,
-                            why: TargetRefused::Ambiguous { first: first.clone_in(alloc), second: second.clone_in(alloc) },
+                            why: TargetRefused::Ambiguous {
+                                first: first.clone_in(alloc),
+                                second: second.clone_in(alloc),
+                            },
                         });
                     }
                 }
@@ -299,7 +315,14 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             return None;
         }
         out.sort_unstable_by(|a, b| (a.kind, a.name.as_str()).cmp(&(b.kind, b.name.as_str())));
-        refused.sort_unstable_by(|a, b| (a.at.manifest, a.at.start, a.kind, a.target.as_str()).cmp(&(b.at.manifest, b.at.start, b.kind, b.target.as_str())));
+        refused.sort_unstable_by(|a, b| {
+            (a.at.manifest, a.at.start, a.kind, a.target.as_str()).cmp(&(
+                b.at.manifest,
+                b.at.start,
+                b.kind,
+                b.target.as_str(),
+            ))
+        });
         Some((out, refused))
     }
 
@@ -333,7 +356,11 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
                     let has_rs = sub_entries.is_some_and(|e| e.iter().any(|(n, d)| n.as_str() == "main.rs" && !*d));
                     match (has_bl, has_rs) {
                         (true, true) => {
-                            index.collision(name.clone_in(alloc), file(&sub, "main.bl", alloc), file(&sub, "main.rs", alloc));
+                            index.collision(
+                                name.clone_in(alloc),
+                                file(&sub, "main.bl", alloc),
+                                file(&sub, "main.rs", alloc),
+                            );
                         }
                         (true, false) => index.record(name.clone_in(alloc), file(&sub, "main.bl", alloc)),
                         (false, true) => index.record(name.clone_in(alloc), file(&sub, "main.rs", alloc)),

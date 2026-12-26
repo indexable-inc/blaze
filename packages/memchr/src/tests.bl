@@ -41,11 +41,7 @@ fn naive_find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
 }
 
 fn same<T: PartialEq + core::fmt::Debug>(what: &str, got: T, want: T) -> Result<(), Broke> {
-    if got == want {
-        Ok(())
-    } else {
-        Err(Broke::Oracle(format!("{what}: got {got:?}, the naive search {want:?}")))
-    }
+    if got == want { Ok(()) } else { Err(Broke::Oracle(format!("{what}: got {got:?}, the naive search {want:?}"))) }
 }
 
 /// The refinement: each search on the vector `L` equals its byte-at-a-time model.
@@ -79,10 +75,12 @@ fn case(tape: &Tape) -> Result<(), Broke> {
 #[test]
 fn substring_positions_across_blocks_and_short_tails() {
     let mut seed = 1u32;
-    let bytes: Vec<_> = (0..8192).map(|_| {
-        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-        (seed >> 24) as u8
-    }).collect();
+    let bytes: Vec<_> = (0..8192)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        })
+        .collect();
     for len in [0, 1, 2, 17, 63, 64, 65, 80, 127, 128, 129, 4097] {
         for skip in 0..16 {
             let text = &bytes[skip..skip + len];
@@ -129,10 +127,7 @@ fn dense_candidates_preserve_the_first_match_and_nonoverlapping_iteration() {
             haystack[start..start + needle.len()].copy_from_slice(&needle);
         }
         assert_eq!(finder.find(&haystack), naive_find_bytes(&haystack, &needle));
-        assert_eq!(
-            finder.find_iter(&haystack).collect::<Vec<_>>(),
-            naive_find_all(&haystack, &needle)
-        );
+        assert_eq!(finder.find_iter(&haystack).collect::<Vec<_>>(), naive_find_all(&haystack, &needle));
     }
     // Long common prefixes force expensive failed verifications before the switch.
     needle.fill(b'a');
@@ -198,19 +193,9 @@ fn the_oracle_catches_a_word_mask_that_drops_the_last_lane() {
         let start = tape.index(buffer.len() + 1, "start");
         let haystack = &buffer[start..];
         let needle = byte(tape);
-        same(
-            "word find",
-            find_swar_planted(needle, haystack, plant),
-            naive_find(&[needle], haystack),
-        )
+        same("word find", find_swar_planted(needle, haystack, plant), naive_find(&[needle], haystack))
     };
-    blaze_sim::control(
-        Config::cases(500),
-        Plant::Clean,
-        Plant::DropsLastLane,
-        "the naive search",
-        run,
-    );
+    blaze_sim::control(Config::cases(500), Plant::Clean, Plant::DropsLastLane, "the naive search", run);
 }
 
 #[test]
@@ -220,19 +205,9 @@ fn the_oracle_catches_a_native_mask_that_drops_the_last_lane() {
         let start = tape.index(buffer.len() + 1, "start");
         let haystack = &buffer[start..];
         let needle = byte(tape);
-        same(
-            "native find",
-            find_native_planted(needle, haystack, plant),
-            naive_find(&[needle], haystack),
-        )
+        same("native find", find_native_planted(needle, haystack, plant), naive_find(&[needle], haystack))
     };
-    blaze_sim::control(
-        Config::cases(500),
-        Plant::Clean,
-        Plant::DropsLastLane,
-        "the naive search",
-        run,
-    );
+    blaze_sim::control(Config::cases(500), Plant::Clean, Plant::DropsLastLane, "the naive search", run);
 }
 
 /// The public paths, on this target's vector: the iterators from both ends and the finder.
@@ -267,11 +242,7 @@ fn iterators(tape: &Tape) -> Result<(), Broke> {
         memmem::find_iter(&haystack, &bytes[..]).collect::<Vec<_>>(),
         naive_find_all(&haystack, &bytes),
     )?;
-    same(
-        "a finder",
-        memmem::Finder::new(&bytes[..]).find(&haystack),
-        naive_find_bytes(&haystack, &bytes),
-    )
+    same("a finder", memmem::Finder::new(&bytes[..]).find(&haystack), naive_find_bytes(&haystack, &bytes))
 }
 
 #[test]

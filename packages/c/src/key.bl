@@ -29,7 +29,7 @@ use core::fmt;
 
 use blaze_format_core::declared::Reflected;
 use blaze_format_core::derive_record::usize_to_u64;
-use blaze_format_core::{FormatError, Placed, Slice, Writer, WriterOpts, open_as, schema_of, Part, Record, SchemaHash};
+use blaze_format_core::{FormatError, Part, Placed, Record, SchemaHash, Slice, Writer, WriterOpts, open_as, schema_of};
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::Alloc;
 use blaze_own::cap::{String, Vec};
@@ -41,10 +41,7 @@ use crate::{at, narrow};
 
 /// A scalar's size and alignment in bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub type Scalar(
-    pub size: u8,
-    pub align: u8,
-)
+pub type Scalar(pub size: u8, pub align: u8)
 
 impl Scalar {
     /// Consecutive array elements must each satisfy the scalar alignment.
@@ -55,11 +52,7 @@ impl Scalar {
 
 /// Integer models supported by the 64-bit preprocessing evaluator.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub type CDataModel {
-    Ilp32 |
-    Lp64 |
-    Llp64
-}
+pub type CDataModel { Ilp32 | Lp64 | Llp64 }
 
 impl CDataModel {
     /// Signed and unsigned pointer-sized C integer spellings.
@@ -73,10 +66,7 @@ impl CDataModel {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub type Endian {
-    Little = 0 |
-    Big = 1
-}
+pub type Endian { Little = 0 | Big = 1 }
 
 impl Endian {
     const fn byte(move self) -> u8 {
@@ -110,22 +100,26 @@ pub type CAbi(
 
 impl CAbi {
     fn scalars(self) -> [Scalar; 9] {
-        [self.pointer, self.bool_, self.short, self.int, self.long, self.long_long,
-            self.float, self.double, self.long_double]
+        [
+            self.pointer, self.bool_, self.short, self.int, self.long, self.long_long, self.float, self.double,
+            self.long_double,
+        ]
     }
 
     /// max_align_t need not cover extended types such as __int128.
     pub fn biggest_alignment(self) -> u8 {
-        self.scalars().into_iter().chain(self.int128)
-            .fold(self.max_align, |align, scalar| align.max(scalar.align))
+        self.scalars().into_iter().chain(self.int128).fold(self.max_align, |align, scalar| align.max(scalar.align))
     }
 
     pub fn is_valid(self) -> bool {
         self.max_align.is_power_of_two()
             && self.scalars().into_iter().all(Scalar::is_valid)
             && self.int128.map_or(true, |s| s.is_valid() && s.size == 16)
-            && self.short.size >= 2 && self.long.size >= 4 && self.long_long.size >= 8
-            && self.short.size <= self.int.size && self.int.size <= self.long.size
+            && self.short.size >= 2
+            && self.long.size >= 4
+            && self.long_long.size >= 8
+            && self.short.size <= self.int.size
+            && self.int.size <= self.long.size
             && self.long.size <= self.long_long.size
     }
 
@@ -204,10 +198,12 @@ impl CTarget<'_> {
     pub fn wchar_kind(self) -> IntKind {
         if self.is_windows() {
             IntKind::UShort
-        } else if (self.triple.starts_with("arm") || self.triple.starts_with("thumb")
+        } else if (self.triple.starts_with("arm")
+            || self.triple.starts_with("thumb")
             || self.triple.starts_with("aarch64"))
             && !self.is_apple()
-            && !self.triple.contains("android") && !self.triple.contains("musl")
+            && !self.triple.contains("android")
+            && !self.triple.contains("musl")
         {
             IntKind::UInt
         } else {
@@ -219,14 +215,7 @@ impl CTarget<'_> {
 /// The C dialect the front end parses in. The import's grammar has no `std` argument yet; the
 /// caller passes the toolchain's default for C imports, and the key holds it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub type CDialect {
-    Gnu11 = 0 |
-    Gnu17 = 1 |
-    Gnu23 = 2 |
-    C11 = 3 |
-    C17 = 4 |
-    C23 = 5
-}
+pub type CDialect { Gnu11 = 0 | Gnu17 = 1 | Gnu23 = 2 | C11 = 3 | C17 = 4 | C23 = 5 }
 
 impl CDialect {
     pub const ALL: [Self; 6] = [Self::C11, Self::C17, Self::C23, Self::Gnu11, Self::Gnu17, Self::Gnu23];
@@ -261,17 +250,11 @@ impl CDialect {
 /// The safety mode selected for a native C unit or function.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(u8)]
-pub type CSafetyMode {
-    CheckedPointers = 0 |
-    RawC = 1 |
-    LeanSfi = 2
-}
+pub type CSafetyMode { CheckedPointers = 0 | RawC = 1 | LeanSfi = 2 }
 
 impl CSafetyMode {
     pub fn parse(s: &str) -> Option<Self> {
-        [Self::CheckedPointers, Self::RawC, Self::LeanSfi]
-            .into_iter()
-            .find(|mode| mode.as_str() == s)
+        [Self::CheckedPointers, Self::RawC, Self::LeanSfi].into_iter().find(|mode| mode.as_str() == s)
     }
 
     pub const fn as_str(move self) -> &'static str {
@@ -482,36 +465,24 @@ fn unit_parts(h: &mut Hasher, request: &Request<'_>) {
 
 /// One read: a place and the digest of what was there, `None` for nothing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub type Read<'r>(
-    pub place: Place<'r>,
-    pub digest: Option<ContentId>,
-)
+pub type Read<'r>(pub place: Place<'r>, pub digest: Option<ContentId>)
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-type Entry(
-    root: Root,
-    start: u32,
-    end: u32,
-    digest: Option<ContentId>,
-)
+type Entry(root: Root, start: u32, end: u32, digest: Option<ContentId>)
 
 /// Why reads are not one read list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub type ReadsError {
     /// One place answered twice with different bytes (or once present, once absent) during one
     /// import: the file changed under it. The entry is by its index in the sorted list.
-    Changed( entry: u32 ) |
+    Changed(entry: u32) |
     /// The encoded record would exceed the signed relative offset range.
-    RecordTooLarge( bytes: usize, error: core::num::TryFromIntError ) |
+    RecordTooLarge(bytes: usize, error: core::num::TryFromIntError) |
     TooMany
 }
 
 /// The reads of an import while it runs: in the order asked, possibly with repeats.
-pub(crate) type ReadsBuilder<'a>(
-    text: Vec<u8>,
-    entries: Vec<Entry>,
-    alloc: Alloc<'a>,
-)
+pub(crate) type ReadsBuilder<'a>(text: Vec<u8>, entries: Vec<Entry>, alloc: Alloc<'a>)
 
 impl Drop for ReadsBuilder<'_> {
     #[blaze::consumes]
@@ -574,11 +545,7 @@ impl<'a> ReadsBuilder<'a> {
 }
 
 /// An import's read list: sorted by place, one entry a place (see the module's text).
-pub type ReadList<'a>(
-    alloc: Alloc<'a>,
-    text: Vec<u8>,
-    entries: Vec<Entry>,
-)
+pub type ReadList<'a>(alloc: Alloc<'a>, text: Vec<u8>, entries: Vec<Entry>)
 
 impl Drop for ReadList<'_> {
     #[blaze::consumes]
@@ -628,13 +595,17 @@ impl<'a> ReadList<'a> {
     pub fn encode<'b>(self) -> Result<crate::RecordBytes<'b>, ReadsError> using alloc: Alloc<'b> {
         // All three columns have byte alignment. Bound the relative offsets
         // and the complete allocation before materializing the wire rows.
-        let bytes = self.entries.len().checked_mul(core::mem::size_of::<ReadRow>())
+        let bytes = self
+            .entries
+            .len()
+            .checked_mul(core::mem::size_of::<ReadRow>())
             .and_then(|n| n.checked_add(self.text.len()))
             .and_then(|n| n.checked_add(core::mem::size_of::<ReadsRoot>()))
             .and_then(|n| n.checked_add(blaze_format_core::HEADER_LEN + blaze_format_core::ALIGN - 1))
             .ok_or(ReadsError::TooMany)?;
         i32::try_from(bytes).map_err(|error| ReadsError::RecordTooLarge { bytes, error })?;
-        let mut out = Writer::new(WriterOpts { schema: reads_schema(), alloc: crate::RecordIn(alloc), capacity: Some(bytes) });
+        let mut out =
+            Writer::new(WriterOpts { schema: reads_schema(), alloc: crate::RecordIn(alloc), capacity: Some(bytes) });
         let rows = {
             let mut rows = crate::scoped(Vec::<ReadRow>::with_capacity(self.entries.len()));
             for e in self.entries.iter() {
@@ -666,19 +637,11 @@ impl<'a> ReadList<'a> {
 /// One read of the record: the digest (zero when absent), the path's bytes in `text`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
-pub type ReadRow(
-    pub digest: ContentId,
-    pub start: u32,
-    pub end: u32,
-    pub root: u8,
-    pub present: u8,
-    pub pad: [u8; 2],
-)
+pub type ReadRow(pub digest: ContentId, pub start: u32, pub end: u32, pub root: u8, pub present: u8, pub pad: [u8; 2])
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<ReadRow>()
-        == 0
-            + ::core::mem::size_of::<ContentId>()
+        == 0 + ::core::mem::size_of::<ContentId>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u8>()
@@ -694,60 +657,42 @@ impl blaze_format_core::declared::Declared for ReadRow {
         Part::Str("digest"),
         Part::U64({
             let offset = Reflected::<ReadRow>::offset::<{ Reflected::<ReadRow>::COUNT }>("digest");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field digest",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field digest",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<ContentId as Record>::SCHEMA),
         Part::Str("start"),
         Part::U64({
             let offset = Reflected::<ReadRow>::offset::<{ Reflected::<ReadRow>::COUNT }>("start");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field start",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field start",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("end"),
         Part::U64({
             let offset = Reflected::<ReadRow>::offset::<{ Reflected::<ReadRow>::COUNT }>("end");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field end",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field end",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("root"),
         Part::U64({
             let offset = Reflected::<ReadRow>::offset::<{ Reflected::<ReadRow>::COUNT }>("root");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field root",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field root",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("present"),
         Part::U64({
             let offset = Reflected::<ReadRow>::offset::<{ Reflected::<ReadRow>::COUNT }>("present");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field present",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field present",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("pad"),
         Part::U64({
             let offset = Reflected::<ReadRow>::offset::<{ Reflected::<ReadRow>::COUNT }>("pad");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field pad",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field pad",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<[u8; 2] as Record>::SCHEMA),
@@ -760,16 +705,11 @@ const _: () = blaze_format_core::declared::assert_declared::<ReadRow>();
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
-pub type ReadsRoot(
-    pub text: Slice<u8>,
-    pub rows: Slice<ReadRow>,
-)
+pub type ReadsRoot(pub text: Slice<u8>, pub rows: Slice<ReadRow>)
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<ReadsRoot>()
-        == 0
-            + ::core::mem::size_of::<Slice<u8>>()
-            + ::core::mem::size_of::<Slice<ReadRow>>(),
+        == 0 + ::core::mem::size_of::<Slice<u8>>() + ::core::mem::size_of::<Slice<ReadRow>>(),
     "ReadsRoot has padding: order its fields by alignment",
 );
 
@@ -780,20 +720,14 @@ impl blaze_format_core::declared::Declared for ReadsRoot {
         Part::Str("text"),
         Part::U64({
             let offset = Reflected::<ReadsRoot>::offset::<{ Reflected::<ReadsRoot>::COUNT }>("text");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field text",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field text",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<u8> as Record>::SCHEMA),
         Part::Str("rows"),
         Part::U64({
             let offset = Reflected::<ReadsRoot>::offset::<{ Reflected::<ReadsRoot>::COUNT }>("rows");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field rows",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field rows",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<ReadRow> as Record>::SCHEMA),
@@ -815,16 +749,13 @@ pub type ReadsOpenError {
     Format(FormatError) |
     /// Row `row` is not a read: a path outside the text or not a [`RelPath`], a root or presence
     /// byte no value has, rows out of order or repeated.
-    Invalid( row: u32, what: &'static str ) |
-    PathUtf8( row: u32, error: core::str::Utf8Error ) |
-    Path( row: u32, error: PlaceError )
+    Invalid(row: u32, what: &'static str) |
+    PathUtf8(row: u32, error: core::str::Utf8Error) |
+    Path(row: u32, error: PlaceError)
 }
 
 /// A read-list record, checked once by [`ReadsView::open`] and then read in place.
-pub type ReadsView<'b>(
-    text: &'b [u8],
-    rows: &'b [ReadRow],
-)
+pub type ReadsView<'b>(text: &'b [u8], rows: &'b [ReadRow])
 
 impl<'b> ReadsView<'b> {
     pub fn open(buffer: &'b [u8]) -> Result<ReadsView<'b>, ReadsOpenError> {
@@ -865,10 +796,7 @@ impl<'b> ReadsView<'b> {
         let Ok(text) = core::str::from_utf8(bytes) else { return None };
         let Ok(path) = RelPath::new(text) else { return None };
         Some(Read {
-            place: Place {
-                root: Root::from_byte(row.root)?,
-                path,
-            },
+            place: Place { root: Root::from_byte(row.root)?, path },
             digest: (row.present == 1).then_some(row.digest),
         })
     }

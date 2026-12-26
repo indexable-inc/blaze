@@ -5,18 +5,14 @@
 //! A kept line is kept for the test path the check names its test by: the name libtest gives
 //! the test's thread. So each test here writes its lines for its own name ([`this_test`]).
 
-#![expect(
-    blaze::error_debug,
-    reason = "a test's failure message shows the values it compared as they are"
-)]
+#![expect(blaze::error_debug, reason = "a test's failure message shows the values it compared as they are")]
 
 use core::panic::Location;
 use std::cell::Cell;
 
 use super::{
-    DATE_TO_FILL, File, KEEP, KeptError, KeptFailed, KeptRefusal, LineProblem, Order, PRIMITIVES,
-    Replayed, Test, Versions, Why, all_known, kept_then_search, kept_then_search_with, paths,
-    unknown, write_line, write_line_with,
+    DATE_TO_FILL, File, KEEP, KeptError, KeptFailed, KeptRefusal, LineProblem, Order, PRIMITIVES, Replayed, Test,
+    Versions, Why, all_known, kept_then_search, kept_then_search_with, paths, unknown, write_line, write_line_with,
 };
 use crate::check::{report_here, search, with_test_name};
 use crate::search::{Broke, Config, Verdict};
@@ -244,11 +240,7 @@ fn a_malformed_line_and_a_line_for_no_test_are_refused_naming_the_line() {
     let Err(failed @ KeptFailed::File(error)) = &got else {
         panic!("a malformed line was not refused: {got:?}");
     };
-    assert_eq!(
-        *error,
-        KeptError::Line { krate: KRATE, line: 4, problem: LineProblem::NotAVersion },
-        "{error}"
-    );
+    assert_eq!(*error, KeptError::Line { krate: KRATE, line: 4, problem: LineProblem::NotAVersion }, "{error}");
     let message = said(failed);
     assert!(message.contains("line 4 of `blaze-sim`'s sim-kept.tapes"), "{message}");
     assert_eq!(calls.get(), 0, "nothing runs before the file is whole");
@@ -269,17 +261,11 @@ fn a_malformed_line_and_a_line_for_no_test_are_refused_naming_the_line() {
         "{read:?}"
     );
 
-    let gone = File::new(
-        "kept::d v1 5\n# a comment\ngone::test v1  # renamed since\nkept::d v1 6\n",
-        KRATE,
-    );
+    let gone = File::new("kept::d v1 5\n# a comment\ngone::test v1  # renamed since\nkept::d v1 6\n", KRATE);
     let listed: Result<Vec<_>, _> = paths(gone).collect();
     assert_eq!(listed, Ok(vec!["kept::d", "gone::test"]), "each path once, at its first line");
     let refused = unknown(gone, &["kept::d"]);
-    assert_eq!(
-        refused,
-        Err(KeptError::UnknownTest { krate: KRATE, line: 3, test: "gone::test" })
-    );
+    assert_eq!(refused, Err(KeptError::UnknownTest { krate: KRATE, line: 3, test: "gone::test" }));
     assert_eq!(unknown(gone, &["kept::d", "gone::test"]), Ok(()));
     println!("refused: line 4 (not a version), line 3 (gone::test)");
 }
@@ -301,18 +287,14 @@ fn a_line_of_the_other_primitives_version_is_refused_not_replayed() {
     let file = File::new(leaked(format!("{test} v{other} {KEY}  # the key, other draws\n")), KRATE);
 
     let (calls, first_failed) = (Cell::new(0u32), Cell::new(None));
-    let got =
-        kept_then_search(Config::cases(8), file, keyed(&calls, &first_failed), Order::KeptFirst);
+    let got = kept_then_search(Config::cases(8), file, keyed(&calls, &first_failed), Order::KeptFirst);
     assert_eq!(got, Ok(Replayed { kept: 0, refused: 1 }), "refused, not replayed, not failed");
     assert_eq!(first_failed.get(), None, "the other version's tape never ran");
     let Some(Ok(line)) = file.lines().next() else {
         panic!("the file's one line did not parse");
     };
     let refusal = KeptRefusal::of(file, &line);
-    assert_eq!(
-        refusal,
-        Some(KeptRefusal::OtherPrimitives { krate: KRATE, line: 1, kept: other, build: PRIMITIVES })
-    );
+    assert_eq!(refusal, Some(KeptRefusal::OtherPrimitives { krate: KRATE, line: 1, kept: other, build: PRIMITIVES }));
     let said = refusal.map(|refusal| refusal.to_string()).unwrap_or_default();
     let expected = format!(
         "blaze-sim: line 1 of `blaze-sim`'s sim-kept.tapes kept under v{other}, not replayed by this v{PRIMITIVES} build: the search re-finds it"
@@ -321,13 +303,8 @@ fn a_line_of_the_other_primitives_version_is_refused_not_replayed() {
     assert_eq!(all_known(file, &[test.as_str()]), Ok(()));
 
     let (calls, first_failed) = (Cell::new(0u32), Cell::new(None));
-    let planted = kept_then_search_with(
-        Config::cases(8),
-        file,
-        keyed(&calls, &first_failed),
-        Order::KeptFirst,
-        Versions::All,
-    );
+    let planted =
+        kept_then_search_with(Config::cases(8), file, keyed(&calls, &first_failed), Order::KeptFirst, Versions::All);
     let Err(KeptFailed::Replay(replay)) = &planted else {
         panic!("replayed anyway, the key's tape did not fail: {planted:?}");
     };

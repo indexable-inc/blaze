@@ -57,9 +57,14 @@ fn tile(camera: Camera, first: cad_impeller::Section, last: cad_impeller::Sectio
     let depth = (a.y + b.y + c.y + d.y + a.z + b.z + c.z + d.z) * 2500.0;
     Tile {
         depth: depth as i32,
-        a: project(a + h), b: project(b + k), c: project(c + k),
-        d: project(d + h), e: project(c - k), f: project(d - h),
-        light, gloss,
+        a: project(a + h),
+        b: project(b + k),
+        c: project(c + k),
+        d: project(d + h),
+        e: project(c - k),
+        f: project(d - h),
+        light,
+        gloss,
     }
 }
 
@@ -83,8 +88,12 @@ const HUB: &str = r##"<path d="M2770 1509V2030L2510 2370Q3200 2790 3890 2370L363
 <path d="M2970 1515Q3200 1380 3430 1515A230 165 0 0 1 2970 1515" fill="url(#cad-rim)" opacity=".42"/>"##;
 
 fn draw(out: &mut impl core::fmt::Write, blades: u32, twist: u32, angle: f64) -> core::fmt::Result {
-    let Some(rotor) = cad_impeller::impeller(blades, twist) else { return Err(core::fmt::Error); };
-    if !angle.is_finite() { return Err(core::fmt::Error); }
+    let Some(rotor) = cad_impeller::impeller(blades, twist) else {
+        return Err(core::fmt::Error);
+    };
+    if !angle.is_finite() {
+        return Err(core::fmt::Error);
+    }
     let camera = Camera(cos: math::cos(angle), sin: math::sin(angle));
     let mut tiles = [Tile::default(); 26 * STRIPS];
     let mut used = 0;
@@ -112,10 +121,19 @@ fn draw(out: &mut impl core::fmt::Write, blades: u32, twist: u32, angle: f64) ->
             hub = true;
         }
         let Tile { a, b, c, d, e, f, light: l, gloss: g, .. } = *face;
-        write!(out, r#"<path d="M{a}L{b} {c} {d}Z" fill="rgb({l},{},{})" stroke="rgb({l},{},{})" stroke-width="4"/>"#, l + 5, l + 11, l + 5, l + 11)?;
+        write!(
+            out,
+            r#"<path d="M{a}L{b} {c} {d}Z" fill="rgb({l},{},{})" stroke="rgb({l},{},{})" stroke-width="4"/>"#,
+            l + 5,
+            l + 11,
+            l + 5,
+            l + 11
+        )?;
         write!(out, r#"<path d="M{d}L{c} {e} {f}Z" fill="rgb({g},{g},{})" stroke="white" stroke-width="3"/>"#, g + 1)?;
     }
-    if !hub { out.write_str(HUB)?; }
+    if !hub {
+        out.write_str(HUB)?;
+    }
     out.write_str("</g>")
 }
 
@@ -219,7 +237,9 @@ fn the_last_sample_sleeps_until_the_scene_or_surface_changes() {
     let second = draw(target, 7, 58);
     assert!(second.starts_with(r#"{"pass":2,"weight":0.5,"jit":[-0.25,0.16"#));
     assert!(!second.contains("model"));
-    for _ in 3..=24 { assert!(!draw(target, 7, 58).is_empty()); }
+    for _ in 3..=24 {
+        assert!(!draw(target, 7, 58).is_empty());
+    }
     assert!(draw(target, 7, 58).is_empty());
     target.dark = true;
     assert!(draw(target, 7, 58).contains(r#""night":1"#));
@@ -317,7 +337,9 @@ fn canvas(width: u32, height: u32, density: f64) -> Canvas {
 }
 
 impl Canvas {
-    fn aspect(self) -> f64 { self.width as f64 / self.height as f64 }
+    fn aspect(self) -> f64 {
+        self.width as f64 / self.height as f64
+    }
 }
 
 #[derive(Default, PartialEq)]
@@ -327,16 +349,29 @@ type Scene(width: u32, height: u32, dark: bool, blades: u32, sweep: u32, angle: 
 /// stays the same when the canvas changes shape. All-zero storage starts idle.
 #[derive(Default)]
 type Motion(
-    ready: bool, resume: bool, down: bool, x: f64, angle: f64, speed: f64,
-    twist: f64, time: f64, wheel: f64, coast: f64,
-    scrolling: bool, horizontal: bool, last_ms: f64,
-    scene: Scene, samples: u32,
+    ready: bool,
+    resume: bool,
+    down: bool,
+    x: f64,
+    angle: f64,
+    speed: f64,
+    twist: f64,
+    time: f64,
+    wheel: f64,
+    coast: f64,
+    scrolling: bool,
+    horizontal: bool,
+    last_ms: f64,
+    scene: Scene,
+    samples: u32,
 )
 
 /// Subpixel offset in one dimension of the Halton sequence. Compute it
 /// once per frame. The moving picture always uses the centre of each pixel.
 fn jitter(pass: u32, base: u32) -> f64 {
-    if pass < 2 || base < 2 { return 0.0; }
+    if pass < 2 || base < 2 {
+        return 0.0;
+    }
     let mut pass = pass;
     let mut f = 1.0;
     let mut r = 0.0;
@@ -349,20 +384,28 @@ fn jitter(pass: u32, base: u32) -> f64 {
 }
 
 impl Motion {
-    fn speed(self) -> f64 { self.speed }
+    fn speed(self) -> f64 {
+        self.speed
+    }
 
-    fn leave(mut self) { self.resume = true; }
+    fn leave(mut self) {
+        self.resume = true;
+    }
 
     /// The first delta after a gap chooses the axis for the whole gesture.
     /// Return true only if the canvas consumed it. Leave pinch zoom to the page.
     fn scroll(mut self, ms: f64, dx: f64, dy: f64, mode: u32, ctrl: bool, y: f64, height: f64) -> bool {
-        if ctrl || height <= 0.0 { return false; }
+        if ctrl || height <= 0.0 {
+            return false;
+        }
         if !self.scrolling || ms - self.last_ms > 180.0 {
             self.horizontal = dx.abs() > dy.abs();
             self.scrolling = true;
         }
         self.last_ms = ms;
-        if !self.horizontal { return false; }
+        if !self.horizontal {
+            return false;
+        }
         let unit = if mode == 0 { 1.0 } else { 16.0 };
         let pixels = ((height + 0.5) as u32).max(1) as f64;
         self.pointer(3, -dx * unit * 2.0 / pixels, y / height, 1.0);
@@ -371,7 +414,9 @@ impl Motion {
     }
 
     fn pointer(mut self, event: u32, u: f64, v: f64, aspect: f64) {
-        if !u.is_finite() || !v.is_finite() || !aspect.is_finite() { return; }
+        if !u.is_finite() || !v.is_finite() || !aspect.is_finite() {
+            return;
+        }
         let sign = if v < 0.44 { -1.0 } else { 1.0 };
         match event {
             1 => {
@@ -380,34 +425,50 @@ impl Motion {
                 self.speed = 0.0;
                 self.wheel = 0.0;
                 self.coast = 0.0;
-            },
+            }
             2 => self.down = false,
             0 if self.down => {
                 let turn = (u - self.x) * aspect * 2.6 * sign;
                 self.x = u;
                 self.angle += turn;
                 self.speed = self.speed * 0.6 + turn * 24.0;
-            },
+            }
             3 => {
                 self.wheel += u * 1.3 * sign;
                 self.coast = self.time + 0.09;
-            },
-            _ => {},
+            }
+            _ => {}
         }
     }
 
-    fn frame(mut self, out: &mut impl core::fmt::Write, blades: u32, twist: u32, t: f64, still: bool) -> core::fmt::Result {
+    fn frame(
+        mut self,
+        out: &mut impl core::fmt::Write,
+        blades: u32,
+        twist: u32,
+        t: f64,
+        still: bool,
+    ) -> core::fmt::Result {
         let rotor = self.advance(blades, twist, t, still)?;
         self.model(mut *out, rotor)
     }
 
     /// Keep the same controls and pose while the GPU is unavailable. A zero
     /// backing size distinguishes this projection from a restored GPU surface.
-    fn flat(mut self, out: &mut impl core::fmt::Write, blades: u32, twist: u32, t: f64, still: bool) -> core::fmt::Result {
+    fn flat(
+        mut self,
+        out: &mut impl core::fmt::Write,
+        blades: u32,
+        twist: u32,
+        t: f64,
+        still: bool,
+    ) -> core::fmt::Result {
         self.advance(blades, twist, t, still)?;
         let sweep = (self.twist + 0.5) as u32;
         let scene = Scene { blades, sweep, angle: self.angle, ..Scene::default() };
-        if self.scene == scene { return Ok(()); }
+        if self.scene == scene {
+            return Ok(());
+        }
         out.write_str(r#"<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" viewBox="0 0 640 540" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none">"#)?;
         draw(mut *out, blades, sweep, self.angle)?;
         out.write_str("</svg>")?;
@@ -418,17 +479,29 @@ impl Motion {
 
     /// Blend 24 samples for a still image. Only send the changed uniforms,
     /// and send nothing once the image settles. Keep the motion clock current.
-    fn render(mut self, out: &mut impl core::fmt::Write, blades: u32, twist: u32, t: f64, surface: Surface) -> core::fmt::Result {
+    fn render(
+        mut self,
+        out: &mut impl core::fmt::Write,
+        blades: u32,
+        twist: u32,
+        t: f64,
+        surface: Surface,
+    ) -> core::fmt::Result {
         let rotor = self.advance(blades, twist, t, surface.still)?;
         let size = canvas(surface.width, surface.height, surface.density);
         let (width, height) = (size.width, size.height);
-        let scene = Scene { width, height, dark: surface.dark, blades, sweep: twist, angle: self.angle, twist: self.twist };
+        let scene =
+            Scene { width, height, dark: surface.dark, blades, sweep: twist, angle: self.angle, twist: self.twist };
         let resize = surface.fresh || width != self.scene.width || height != self.scene.height;
         let pass = if resize || scene != self.scene { 1 } else { self.samples + 1 };
-        if pass > 24 { return Ok(()); }
+        if pass > 24 {
+            return Ok(());
+        }
         write!(out, r#"{{"pass":{pass},"weight":{}"#, 1.0 / pass as f64)?;
         write!(out, r#","jit":[{},{}]"#, jitter(pass, 2), jitter(pass, 3))?;
-        if resize { write!(out, r#","size":[{width},{height}]"#)?; }
+        if resize {
+            write!(out, r#","size":[{width},{height}]"#)?;
+        }
         if pass == 1 {
             write!(out, r#","night":{},"model":"#, surface.dark as u32)?;
             self.model(mut *out, rotor)?;
@@ -439,22 +512,34 @@ impl Motion {
         Ok(())
     }
 
-    fn advance(mut self, blades: u32, twist: u32, t: f64, still: bool) -> Result<cad_impeller::Impeller, core::fmt::Error> {
+    fn advance(
+        mut self,
+        blades: u32,
+        twist: u32,
+        t: f64,
+        still: bool,
+    ) -> Result<cad_impeller::Impeller, core::fmt::Error> {
         let rotor = cad_impeller::impeller(blades, twist).ok_or(core::fmt::Error)?;
-        if !t.is_finite() { return Err(core::fmt::Error); }
+        if !t.is_finite() {
+            return Err(core::fmt::Error);
+        }
         let elapsed = t - self.time;
         let dt = if self.ready && !self.resume { elapsed.clamp(0.0, 0.034) } else { 0.016 };
         if !self.ready {
             self.ready = true;
             self.angle += 0.3;
             self.twist = 58.0;
-            if !self.down { self.speed = 3.4; }
+            if !self.down {
+                self.speed = 3.4;
+            }
         } else if self.resume && !self.down && self.speed.abs() < 0.4 {
             self.speed = 3.2;
         }
         self.resume = false;
         self.time = t;
-        if still && !self.down { self.speed = 0.0; }
+        if still && !self.down {
+            self.speed = 0.0;
+        }
         if self.wheel != 0.0 || t < self.coast {
             self.angle += self.wheel;
             self.speed = self.speed * 0.6 + self.wheel / dt.max(0.004) * 0.4;
@@ -462,14 +547,18 @@ impl Motion {
         } else if !self.down && self.speed != 0.0 {
             self.angle += self.speed * dt;
             self.speed *= math::exp(-dt);
-            if self.speed.abs() < 0.03 { self.speed = 0.0; }
+            if self.speed.abs() < 0.03 {
+                self.speed = 0.0;
+            }
         }
         let target = rotor.twist as f64;
         // Reduced motion stops free rotation. A direct slider gesture still
         // eases into the chosen shape, just like a drag turns the wheel.
         if self.twist != target {
             self.twist += (target - self.twist) * (1.0 - math::exp(-dt * 14.0));
-            if (target - self.twist).abs() < 0.05 { self.twist = target; }
+            if (target - self.twist).abs() < 0.05 {
+                self.twist = target;
+            }
         }
         self.angle %= core::f64::consts::TAU;
         Ok(rotor)
@@ -483,8 +572,17 @@ impl Motion {
         let outlet = rotor.blade(0, 1.0).ok_or(core::fmt::Error)?;
         let radians = self.twist * core::f64::consts::PI / 180.0;
         let gauge = outlet.half.length();
-        write!(out, "[{},{},{},{},{},{},{},{}]", rotor.blades, radians, self.angle,
-            math::hypot(inlet.root.x, inlet.root.y) + 0.02, math::hypot(splitter.root.x, splitter.root.y),
-            math::hypot(outlet.root.x, outlet.root.y), gauge + 0.008, gauge - 0.001)
+        write!(
+            out,
+            "[{},{},{},{},{},{},{},{}]",
+            rotor.blades,
+            radians,
+            self.angle,
+            math::hypot(inlet.root.x, inlet.root.y) + 0.02,
+            math::hypot(splitter.root.x, splitter.root.y),
+            math::hypot(outlet.root.x, outlet.root.y),
+            gauge + 0.008,
+            gauge - 0.001
+        )
     }
 }

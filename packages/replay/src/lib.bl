@@ -22,20 +22,28 @@ impl<T: Copy, const N: usize> Track<T, N> {
     /// Append the next tick or replace a recorded sample. A gap or a tick
     /// beyond capacity returns false and leaves the recording unchanged.
     fn record(mut self, tick: usize, value: T) -> bool {
-        if tick > self.len { return false; }
-        let Some(slot) = self.frames.get_mut(tick) else { return false; };
+        if tick > self.len {
+            return false;
+        }
+        let Some(slot) = self.frames.get_mut(tick) else {
+            return false;
+        };
         *slot = value;
         self.len = self.len.max(tick + 1);
         true
     }
 
     fn at(self, tick: usize) -> Option<T> {
-        if tick >= self.len { return None; }
+        if tick >= self.len {
+            return None;
+        }
         self.frames.get(tick).copied()
     }
 
     /// Forget the visible prefix without clearing the underlying storage.
-    fn clear(mut self) { self.len = 0; }
+    fn clear(mut self) {
+        self.len = 0;
+    }
 }
 
 #[test]
@@ -63,7 +71,10 @@ fn seek_revise_and_restart() {
 #[test]
 fn generate_visits_ticks_once_in_order() {
     let mut total = 0;
-    let run = Track::<usize, 4>::generate(|tick| { total += tick; total });
+    let run = Track::<usize, 4>::generate(|tick| {
+        total += tick;
+        total
+    });
     assert_eq!(run.at(3), Some(6));
     assert_eq!(run.at(2), Some(3));
     assert_eq!(run.at(4), None);

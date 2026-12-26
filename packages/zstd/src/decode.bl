@@ -8,21 +8,17 @@ use blaze_own::{Alloc, ByteCursor, Erased, Int, RevBitCursor, SeqOp, Vec, cap, r
 
 use crate::dict::MAX_DICT_BYTES;
 use crate::fse::{
-    FseDecTable, LL_DEFAULT_LOG, LL_DEFAULT_NORM, LL_MAX_CODE, LL_MAX_LOG, ML_DEFAULT_LOG,
-    ML_DEFAULT_NORM, ML_MAX_CODE, ML_MAX_LOG, OF_DEFAULT_LOG, OF_DEFAULT_NORM, OF_MAX_CODE,
-    OF_MAX_LOG, SEQ_ML_OFFSET, SEQ_OF_OFFSET, SeqKind, SeqTables,
+    FseDecTable, LL_DEFAULT_LOG, LL_DEFAULT_NORM, LL_MAX_CODE, LL_MAX_LOG, ML_DEFAULT_LOG, ML_DEFAULT_NORM,
+    ML_MAX_CODE, ML_MAX_LOG, OF_DEFAULT_LOG, OF_DEFAULT_NORM, OF_MAX_CODE, OF_MAX_LOG, SEQ_ML_OFFSET, SEQ_OF_OFFSET,
+    SeqKind, SeqTables,
 };
 use crate::huffman::HuffTable;
+use crate::{MAX_BLOCK_SIZE, SKIPPABLE_MAGIC_MAX, SKIPPABLE_MAGIC_MIN, ZSTD_MAGIC, ZstdError, ZstdLimits};
 use blaze_own::xxhash::xxh64;
-use crate::{
-    MAX_BLOCK_SIZE, SKIPPABLE_MAGIC_MAX, SKIPPABLE_MAGIC_MIN, ZSTD_MAGIC, ZstdError, ZstdLimits,
-};
 
 /// Grow `lit_buf` (reused across blocks and calls) via a single `memset` into spare capacity.
 #[inline]
-fn grow_lit_buf(buf: &mut cap::Vec<u8>, target: usize) -> Result<(), ZstdError>
-using alloc: Alloc<'_>
-{
+fn grow_lit_buf(buf: &mut cap::Vec<u8>, target: usize) -> Result<(), ZstdError> using alloc: Alloc<'_> {
     if buf.len() < target {
         buf.try_resize(target, 0)?;
     }
@@ -148,13 +144,7 @@ fn parse_frame_header(cur: &mut Cursor<'_>) -> Result<FrameHeader, ZstdError> {
     }
 
     let content_size = match fcs_flag {
-        0 => {
-            if single_segment {
-                Some(u64::from(cur.read_u8()?))
-            } else {
-                None
-            }
-        }
+        0 => if single_segment { Some(u64::from(cur.read_u8()?)) } else { None },
         1 => Some(u64::from(cur.read_u16_le()?) + 256u64),
         2 => Some(u64::from(cur.read_u32_le()?)),
         _ => Some(cur.read_u64_le()?),
@@ -253,12 +243,7 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
     /// Create a new reusable Zstandard decoder backed by `alloc`.
     #[inline]
     pub fn new_in(alloc: A) -> Self {
-        Self {
-            state: FrameState::new(),
-            lit_buf: cap::Vec::new(),
-            dict_work: Vec::new_in(alloc),
-            alloc,
-        }
+        Self { state: FrameState::new(), lit_buf: cap::Vec::new(), dict_work: Vec::new_in(alloc), alloc }
     }
 
     /// Decompress `input` into a freshly allocated `Vec<u8, A>` in this decoder's allocator.
@@ -282,12 +267,7 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
 
     /// Decompress `input`, appending decoded bytes into `out` without pre-zeroing `out`'s spare
     /// capacity. Callers reusing `out` across frames pay zero allocations after warmup.
-    pub fn decompress_into(
-        &mut self,
-        input: &[u8],
-        limits: ZstdLimits,
-        out: &mut Vec<u8, A>,
-    ) -> Result<(), ZstdError> {
+    pub fn decompress_into(&mut self, input: &[u8], limits: ZstdLimits, out: &mut Vec<u8, A>) -> Result<(), ZstdError> {
         self.decompress_into_inner(input, limits, out, false)
     }
 
@@ -305,9 +285,7 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
         if dict.is_empty() {
             return self.decompress_into_inner(input, limits, out, false);
         }
-        let dict_slice = dict
-            .get(dict.len().saturating_sub(MAX_DICT_BYTES)..)
-            .ok_or(ZstdError::CorruptSequences)?;
+        let dict_slice = dict.get(dict.len().saturating_sub(MAX_DICT_BYTES)..).ok_or(ZstdError::CorruptSequences)?;
         let dict_len = dict_slice.len();
         if self.dict_work.as_slice().get(..dict_len) != Some(dict_slice) {
             self.dict_work.clear();
@@ -364,9 +342,7 @@ fn decompress_into_core<O: Allocator>(
     let mut frames: usize = 0;
 
     while !cur.is_empty() {
-        frames = frames
-            .checked_add(1)
-            .ok_or(ZstdError::TooManyFrames { limit: limits.most_frames })?;
+        frames = frames.checked_add(1).ok_or(ZstdError::TooManyFrames { limit: limits.most_frames })?;
         if frames > limits.most_frames {
             return Err(ZstdError::TooManyFrames { limit: limits.most_frames });
         }
@@ -390,10 +366,7 @@ fn decompress_into_core<O: Allocator>(
             }
         }
         if hdr.window_bytes > limits.most_window_bytes.widen_to::<u64>() {
-            return Err(ZstdError::WindowTooLarge {
-                window_bytes: hdr.window_bytes,
-                limit: limits.most_window_bytes,
-            });
+            return Err(ZstdError::WindowTooLarge { window_bytes: hdr.window_bytes, limit: limits.most_window_bytes });
         }
 
         // Each data frame starts with the same dictionary, never the previous frame's bytes.
@@ -446,13 +419,7 @@ fn decompress_into_core<O: Allocator>(
                             return Err(ZstdError::BlockTooLarge { size: block_size });
                         }
                         let block_bytes = cur.read_slice(block_size)?;
-                        decode_compressed_block(
-                            block_bytes,
-                            state,
-                            lit_buf,
-                            &mut writer,
-                            &budget,
-                        )?;
+                        decode_compressed_block(block_bytes, state, lit_buf, &mut writer, &budget)?;
                     }
                     _ => return Err(ZstdError::BadBlockType),
                 }
@@ -660,11 +627,8 @@ impl BlockBudget {
     #[inline]
     fn offset_bounds(&self, after_lit: usize) -> (usize, usize) {
         let available = after_lit.saturating_sub(self.history_start);
-        let max_off = if after_lit.saturating_sub(self.frame_start) <= self.win_usize {
-            available
-        } else {
-            self.win_usize
-        };
+        let max_off =
+            if after_lit.saturating_sub(self.frame_start) <= self.win_usize { available } else { self.win_usize };
         (available, max_off)
     }
 
@@ -730,12 +694,7 @@ fn next_offsets(rep: [u32; 3], value: u32, empty: bool) -> [u32; 3] {
 }
 
 #[cold]
-fn resolve_offset(
-    rep: &mut [u32; 3],
-    value: u32,
-    lit_len: usize,
-    available: usize,
-) -> Result<usize, ZstdError> {
+fn resolve_offset(rep: &mut [u32; 3], value: u32, lit_len: usize, available: usize) -> Result<usize, ZstdError> {
     if value == 0 {
         return Err(ZstdError::CorruptSequences);
     }
@@ -825,8 +784,7 @@ fn decode_exec_leaf<const WINDOW_FULL: bool, const WIDE: bool, A: Allocator>(
 
         // Both the extra fields and the following state transitions come
         // from the same word. Each wrapping shift uses only the low six bits.
-        let offset_value =
-            e_of.base().wrapping_add(extract_top_u64(bits, b_of).truncate_to::<u32>());
+        let offset_value = e_of.base().wrapping_add(extract_top_u64(bits, b_of).truncate_to::<u32>());
         let win_fse = bits.wrapping_shl(b_sum.truncate_to::<u32>());
         // The low byte sums both extra widths. Zero means both lengths
         // are complete, even when the state transitions still consume bits.
@@ -846,26 +804,17 @@ fn decode_exec_leaf<const WINDOW_FULL: bool, const WIDE: bool, A: Allocator>(
 
         // The literal and match transitions each use at most nine bits.
         let ll_nb = b_ll >> 8;
-        ll_state =
-            e_ll.baseline().wrapping_add(extract_top_u64(win_fse, ll_nb).truncate_to::<usize>());
+        ll_state = e_ll.baseline().wrapping_add(extract_top_u64(win_fse, ll_nb).truncate_to::<usize>());
         let ml_nb = b_ml >> 8;
         let ll_ml_nb = b_lengths >> 8;
         let win_fse_ml = win_fse.wrapping_shl(ll_nb.truncate_to::<u32>());
         let win_fse_of = win_fse.wrapping_shl(ll_ml_nb.truncate_to::<u32>());
-        ml_state = e_ml
-            .baseline()
-            .wrapping_add(extract_top_u64(win_fse_ml, ml_nb).truncate_to::<usize>());
+        ml_state = e_ml.baseline().wrapping_add(extract_top_u64(win_fse_ml, ml_nb).truncate_to::<usize>());
         let of_nb = b_of >> 8;
-        of_state = e_of
-            .baseline()
-            .wrapping_add(extract_top_u64(win_fse_of, of_nb).truncate_to::<usize>());
+        of_state = e_of.baseline().wrapping_add(extract_top_u64(win_fse_of, of_nb).truncate_to::<usize>());
 
         if !ctx.exec_leaf_fast(lit_len_u32, actual_offset, match_len_u32) {
-            break LeafStop::Bail(SeqOp {
-                lit_len: lit_len_u32,
-                match_len: match_len_u32,
-                offset: actual_offset,
-            });
+            break LeafStop::Bail(SeqOp { lit_len: lit_len_u32, match_len: match_len_u32, offset: actual_offset });
         }
         rem -= 1;
     };
@@ -986,68 +935,41 @@ fn decode_sequences_fast<'a, A: Allocator>(
     last_idx: usize,
     budget: &BlockBudget,
 ) -> Result<FusedState<'a>, ZstdError> {
-    let mut st = FusedState {
-        br: *br_in,
-        ll_state,
-        of_state,
-        ml_state,
-        rep: rep_in,
-        lit_pos: 0,
-        seq_idx: 0,
-    };
+    let mut st = FusedState { br: *br_in, ll_state, of_state, ml_state, rep: rep_in, lit_pos: 0, seq_idx: 0 };
     let wide = tables.max_seq_bits() > 56;
     let block_out_limit = budget.end();
     let win_full_at = budget.frame_start.saturating_add(budget.win_usize);
 
     loop {
-        if st.seq_idx >= last_idx
-            || literals.len().saturating_sub(st.lit_pos) < 32
-            || writer.spare() < 48
-        {
+        if st.seq_idx >= last_idx || literals.len().saturating_sub(st.lit_pos) < 32 || writer.spare() < 48 {
             break;
         }
         // A sequence crossing the boundary bails for an exact check after its literals.
         let window_full = writer.len() > win_full_at;
-        let leaf_out_limit = if window_full {
-            block_out_limit
-        } else {
-            block_out_limit.min(win_full_at)
-        };
+        let leaf_out_limit = if window_full { block_out_limit } else { block_out_limit.min(win_full_at) };
 
         let stop = match (window_full, wide) {
-            (true, false) => decode_exec_leaf::<true, false, A>(
-                tables, literals, writer, &mut st, last_idx, budget, leaf_out_limit,
-            ),
-            (false, false) => decode_exec_leaf::<false, false, A>(
-                tables, literals, writer, &mut st, last_idx, budget, leaf_out_limit,
-            ),
-            (true, true) => decode_exec_leaf::<true, true, A>(
-                tables, literals, writer, &mut st, last_idx, budget, leaf_out_limit,
-            ),
-            (false, true) => decode_exec_leaf::<false, true, A>(
-                tables, literals, writer, &mut st, last_idx, budget, leaf_out_limit,
-            ),
+            (true, false) => {
+                decode_exec_leaf::<true, false, A>(tables, literals, writer, &mut st, last_idx, budget, leaf_out_limit)
+            }
+            (false, false) => {
+                decode_exec_leaf::<false, false, A>(tables, literals, writer, &mut st, last_idx, budget, leaf_out_limit)
+            }
+            (true, true) => {
+                decode_exec_leaf::<true, true, A>(tables, literals, writer, &mut st, last_idx, budget, leaf_out_limit)
+            }
+            (false, true) => {
+                decode_exec_leaf::<false, true, A>(tables, literals, writer, &mut st, last_idx, budget, leaf_out_limit)
+            }
         };
 
         match stop {
             LeafStop::Done => break,
             LeafStop::Bail(seq) => {
-                exec_one_bail_seq(
-                    literals,
-                    writer,
-                    &mut st,
-                    seq,
-                    budget,
-                )?;
+                exec_one_bail_seq(literals, writer, &mut st, seq, budget)?;
             }
             LeafStop::Wide => {
-                decode_one_wide_seq(
-                    tables,
-                    literals,
-                    writer,
-                    &mut st,
-                    budget,
-                )?;
+                decode_one_wide_seq(tables, literals, writer, &mut st, budget)?;
             }
         }
         st.seq_idx = st.seq_idx.checked_add(1).ok_or(ZstdError::CorruptSequences)?;
@@ -1101,8 +1023,8 @@ fn decode_compressed_block<O: Allocator>(
 
     // Each sequence contributes at least three match bytes in addition to the literals.
     // The wire count is at most 0x7f00 + 0xffff and literals fit one block.
-    let minimum = num_seq.checked_mul(3).and_then(|n| literals.len().checked_add(n))
-        .ok_or(ZstdError::CorruptSequences)?;
+    let minimum =
+        num_seq.checked_mul(3).and_then(|n| literals.len().checked_add(n)).ok_or(ZstdError::CorruptSequences)?;
     budget.check(minimum)?;
 
     let modes = cur.read_u8_or(ZstdError::CorruptSequences)?;
@@ -1161,10 +1083,7 @@ fn decode_compressed_block<O: Allocator>(
     let ml_log = u32::from(state.seqs.ml_log());
 
     // read_bits returns exactly the requested width, including zero for RLE.
-    if ll_log > u32::from(LL_MAX_LOG)
-        || of_log > u32::from(OF_MAX_LOG)
-        || ml_log > u32::from(ML_MAX_LOG)
-    {
+    if ll_log > u32::from(LL_MAX_LOG) || of_log > u32::from(OF_MAX_LOG) || ml_log > u32::from(ML_MAX_LOG) {
         return Err(ZstdError::CorruptSequences);
     }
     let Some(ll_bits) = br.read_bits(ll_log) else {
@@ -1177,13 +1096,12 @@ fn decode_compressed_block<O: Allocator>(
         return Err(ZstdError::CorruptSequences);
     };
     let ll_state = ll_bits.widen_to::<usize>();
-    let of_state = SEQ_OF_OFFSET.checked_add(of_bits.widen_to::<usize>())
-        .ok_or(ZstdError::CorruptSequences)?;
-    let ml_state = SEQ_ML_OFFSET.checked_add(ml_bits.widen_to::<usize>())
-        .ok_or(ZstdError::CorruptSequences)?;
+    let of_state = SEQ_OF_OFFSET.checked_add(of_bits.widen_to::<usize>()).ok_or(ZstdError::CorruptSequences)?;
+    let ml_state = SEQ_ML_OFFSET.checked_add(ml_bits.widen_to::<usize>()).ok_or(ZstdError::CorruptSequences)?;
 
     // Reserve room for up to one full block (+ 64B wildcopy slack) once, with ZERO zeroing.
-    let block_reserve = budget.end()
+    let block_reserve = budget
+        .end()
         .checked_sub(budget.start)
         .and_then(|size| size.checked_add(64))
         .ok_or(ZstdError::OutputTooLarge { limit: budget.limit })?;
@@ -1192,26 +1110,10 @@ fn decode_compressed_block<O: Allocator>(
     let lit_total = literals.len();
     let last_idx = num_seq - 1;
 
-    let FusedState {
-        mut br,
-        mut ll_state,
-        mut of_state,
-        mut ml_state,
-        rep,
-        mut lit_pos,
-        mut seq_idx,
-    } = decode_sequences_fast(
-        &state.seqs,
-        literals,
-        writer,
-        &br,
-        ll_state,
-        of_state,
-        ml_state,
-        state.rep,
-        last_idx,
-        budget,
-    )?;
+    let FusedState { mut br, mut ll_state, mut of_state, mut ml_state, rep, mut lit_pos, mut seq_idx } =
+        decode_sequences_fast(
+            &state.seqs, literals, writer, &br, ll_state, of_state, ml_state, state.rep, last_idx, budget,
+        )?;
 
     // Exact tail loop for the final sequences (`br.avail_bytes() < 8`/`< 16` or `seq_idx == last_idx`).
     let mut block_regen = budget.block_size(writer.len())?;
@@ -1264,8 +1166,7 @@ fn decode_compressed_block<O: Allocator>(
         block_regen = next_regen;
         budget.check(block_regen)?;
 
-        let after_lit = writer.len().checked_add(lit_len)
-            .ok_or(ZstdError::OutputTooLarge { limit: budget.limit })?;
+        let after_lit = writer.len().checked_add(lit_len).ok_or(ZstdError::OutputTooLarge { limit: budget.limit })?;
         let (available, max_off) = budget.offset_bounds(after_lit);
         let actual_offset = resolve_offset(&mut state.rep, offset_value, lit_len, available)?;
         if actual_offset == 0 || actual_offset > max_off {

@@ -326,8 +326,7 @@ mod tests {
 
     /// Every path this CPU can run, the portable one first, for the differential tests.
     fn paths() -> Vec<(&'static str, fn(u32, &[u8]) -> u32)> {
-        let mut out: Vec<(&'static str, fn(u32, &[u8]) -> u32)> =
-            vec![("portable", extend_portable)];
+        let mut out: Vec<(&'static str, fn(u32, &[u8]) -> u32)> = vec![("portable", extend_portable)];
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("sse4.2") {
             out.push(("sse4.2", extend_sse42));
@@ -472,9 +471,7 @@ mod tests {
         for (stream, table) in ROUNDS {
             let zeros = vec![0u8; stream];
             let random = if cfg!(miri) { 2 } else { 100 };
-            for state in
-                [0, 1, !0, 0x8000_0000].into_iter().chain((0..random).map(|_| rng.next_u32()))
-            {
+            for state in [0, 1, !0, 0x8000_0000].into_iter().chain((0..random).map(|_| rng.next_u32())) {
                 assert_eq!(shift(table, state), portable(state, &zeros), "{stream}: {state:#x}");
             }
         }

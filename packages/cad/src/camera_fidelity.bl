@@ -28,8 +28,9 @@ use blaze_cad_mesh::{FeatureRegion, MeshView};
 use blaze_cad_out::glb_read::{GlbWithMaterials, read_glb_with_materials};
 use blaze_cad_out::{GlbReadOpts, Limits, Material, Matrix, PngOpts, Transform, Up, png_planted};
 use blaze_cad_picture::{
-    Camera, MaterialMaps, MeshPictureOpts, MeshScenePart, Picture, PictureError, Projection, RenderMode, Shading, StripLight,
-    StudioOpts, TextureMap, View, ZebraOpts, compose_grid, compose_side_by_side, diff_pictures, render_mesh_scene,
+    Camera, MaterialMaps, MeshPictureOpts, MeshScenePart, Picture, PictureError, Projection, RenderMode, Shading,
+    StripLight, StudioOpts, TextureMap, View, ZebraOpts, compose_grid, compose_side_by_side, diff_pictures,
+    render_mesh_scene,
 };
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
@@ -37,9 +38,9 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Length};
 
-use crate::{ModelError, Owned, VecGuard};
 use crate::region::{checked_m, checked_point};
 use crate::surface::{to_v3, triangle_values};
+use crate::{ModelError, Owned, VecGuard};
 
 /// Grazing-silhouette cosine threshold (`|n · v| < 0.25`, ~75.5° from view vector).
 const GRAZING_SILHOUETTE_COS: f64 = 0.25;
@@ -115,7 +116,13 @@ pub struct DecalSpec {
 impl DecalSpec {
     /// Construct a [`DecalSpec`] in the part's local coordinate frame.
     #[inline]
-    pub fn new(name: &str, center: Vec3, normal: Vec3, stroke_width: Length, texels_per_metre: Option<f64>) -> DecalSpec {
+    pub fn new(
+        name: &str,
+        center: Vec3,
+        normal: Vec3,
+        stroke_width: Length,
+        texels_per_metre: Option<f64>,
+    ) -> DecalSpec {
         DecalSpec { name: Name::new(name), center, normal, stroke_width, texels_per_metre }
     }
 }
@@ -312,10 +319,12 @@ impl CameraFrame {
         let v = &named.view;
         let cam = Camera::new(v)?;
         let eye = metres_to_v3(v.eye);
-        let forward = (metres_to_v3(v.target) - eye).normalized().ok_or(ModelError::Picture(PictureError::EyeAtTarget))?;
+        let forward =
+            (metres_to_v3(v.target) - eye).normalized().ok_or(ModelError::Picture(PictureError::EyeAtTarget))?;
         let [x, y, z] = v.up;
         let hint = Vec3::new(x, y, z);
-        let right = forward.cross(hint).normalized().ok_or(ModelError::Picture(PictureError::UpAlongView { up: v.up }))?;
+        let right =
+            forward.cross(hint).normalized().ok_or(ModelError::Picture(PictureError::UpAlongView { up: v.up }))?;
         let up = right.cross(forward);
         let (half, perspective) = match v.projection {
             Projection::Perspective { fov } => (blaze_math::tan(fov.as_radians() / 2.0), true),
@@ -479,20 +488,14 @@ pub fn check_camera_fidelity_planted<'a>(
 
     // Validate cameras up front.
     let mut frames: VecGuard<'_, CameraFrame> = VecGuard::new(s);
-    frames
-        .try_reserve(o.cameras.len())
-        .map_err(crate::allocation("camera fidelity frames"))?;
+    frames.try_reserve(o.cameras.len()).map_err(crate::allocation("camera fidelity frames"))?;
     for cam in o.cameras {
-        frames
-            .try_push(CameraFrame::new(cam)?)
-            .map_err(crate::push_failure("camera fidelity frames"))?;
+        frames.try_push(CameraFrame::new(cam)?).map_err(crate::push_failure("camera fidelity frames"))?;
     }
 
     // Validate seams and precompute world-space centers.
     let mut seam_world_centers: VecGuard<'_, Vec3> = VecGuard::new(s);
-    seam_world_centers
-        .try_reserve(o.seams.len())
-        .map_err(crate::allocation("camera fidelity seams"))?;
+    seam_world_centers.try_reserve(o.seams.len()).map_err(crate::allocation("camera fidelity seams"))?;
     for seam in o.seams {
         if seam.width < Length::ZERO || seam.depth < Length::ZERO {
             return Err(ModelError::Argument {
@@ -502,9 +505,12 @@ pub fn check_camera_fidelity_planted<'a>(
             });
         }
         // The AABB clamps negative radii and can mask a NaN capsule endpoint.
-        if matches!(seam.region, FeatureRegion::Ball { radius, .. } | FeatureRegion::Capsule { radius, .. } if radius < Length::ZERO) {
+        if matches!(seam.region, FeatureRegion::Ball { radius, .. } | FeatureRegion::Capsule { radius, .. } if radius < Length::ZERO)
+        {
             return Err(ModelError::Argument {
-                function: "check_camera_fidelity", arg: "seams.region", accepted: "a non-negative radius",
+                function: "check_camera_fidelity",
+                arg: "seams.region",
+                accepted: "a non-negative radius",
             });
         }
         if let FeatureRegion::Capsule { a, b, .. } = seam.region {
@@ -521,16 +527,12 @@ pub fn check_camera_fidelity_planted<'a>(
         }
         let world = placement.apply(c_local);
         checked_point(world)?;
-        seam_world_centers
-            .try_push(world)
-            .map_err(crate::push_failure("camera fidelity seams"))?;
+        seam_world_centers.try_push(world).map_err(crate::push_failure("camera fidelity seams"))?;
     }
 
     // Validate decals and precompute world-space centers & unit normals.
     let mut decal_world: VecGuard<'_, (Vec3, Vec3)> = VecGuard::new(s);
-    decal_world
-        .try_reserve(o.decals.len())
-        .map_err(crate::allocation("camera fidelity decals"))?;
+    decal_world.try_reserve(o.decals.len()).map_err(crate::allocation("camera fidelity decals"))?;
     for decal in o.decals {
         if !(decal.center.x.is_finite() && decal.center.y.is_finite() && decal.center.z.is_finite()) {
             return Err(ModelError::Argument {
@@ -561,17 +563,17 @@ pub fn check_camera_fidelity_planted<'a>(
             });
         }
         let world_n = lin.apply(local_n).normalized().ok_or(ModelError::Argument {
-            function: "check_camera_fidelity", arg: "placement", accepted: "a finite transformed normal",
+            function: "check_camera_fidelity",
+            arg: "placement",
+            accepted: "a finite transformed normal",
         })?;
         let world = placement.apply(decal.center);
         checked_point(world)?;
-        decal_world
-            .try_push((world, world_n))
-            .map_err(crate::push_failure("camera fidelity decals"))?;
+        decal_world.try_push((world, world_n)).map_err(crate::push_failure("camera fidelity decals"))?;
     }
 
-    let mut lod_reports = VecGuard::try_with_capacity(report_cap, o.alloc)
-        .map_err(crate::allocation("camera fidelity lod reports"))?;
+    let mut lod_reports =
+        VecGuard::try_with_capacity(report_cap, o.alloc).map_err(crate::allocation("camera fidelity lod reports"))?;
     let mut silhouette_issues = VecGuard::new(o.alloc);
     let mut seam_checks = VecGuard::new(o.alloc);
     let mut decal_checks = VecGuard::new(o.alloc);
@@ -590,12 +592,12 @@ pub fn check_camera_fidelity_planted<'a>(
     let mut all_passed = true;
 
     // Scratch storage indexed by `lod_idx * o.seams.len() + seam_idx`.
-    seam_tri_counts
-        .try_reserve(total_seam_slots)
-        .map_err(crate::allocation("camera fidelity seam triangle counts"))?;
+    seam_tri_counts.try_reserve(total_seam_slots).map_err(crate::allocation("camera fidelity seam triangle counts"))?;
     let seam_index = crate::check::spatial_index(o.seams.iter().map(|seam| seam.region.aabb()), s)?;
     let invalid_seam = ModelError::Argument {
-        function: "check_camera_fidelity", arg: "seam index", accepted: "an existing seam for this LOD",
+        function: "check_camera_fidelity",
+        arg: "seam index",
+        accepted: "an existing seam for this LOD",
     };
     for mesh in lod_meshes {
         crate::fidelity::check_fidelity_mesh(mesh)?;
@@ -604,8 +606,7 @@ pub fn check_camera_fidelity_planted<'a>(
         if !o.seams.is_empty() {
             let base = seam_tri_counts.as_slice().len();
             for _ in o.seams {
-                seam_tri_counts.try_push(0)
-                    .map_err(crate::push_failure("camera fidelity seam triangle counts"))?;
+                seam_tri_counts.try_push(0).map_err(crate::push_failure("camera fidelity seam triangle counts"))?;
             }
             let counts = seam_tri_counts.as_mut_slice().get_mut(base..).ok_or(invalid_seam)?;
             for &tri in tris {
@@ -629,7 +630,9 @@ pub fn check_camera_fidelity_planted<'a>(
     for frame in frames.as_slice().iter() {
         for (lod_idx, mesh) in lod_meshes.iter().enumerate() {
             let lod_u32 = u32::try_from(lod_idx).map_err(crate::out_of_range(ModelError::Argument {
-                function: "check_camera_fidelity", arg: "lod_meshes", accepted: "32-bit LOD indices",
+                function: "check_camera_fidelity",
+                arg: "lod_meshes",
+                accepted: "32-bit LOD indices",
             }))?;
             let pos = mesh.positions();
             let tris = mesh.triangles();
@@ -641,16 +644,16 @@ pub fn check_camera_fidelity_planted<'a>(
 
             if !ignore_silhouette && !tris.is_empty() {
                 tri_normals.clear();
-                tri_normals
-                    .try_reserve(tris.len())
-                    .map_err(crate::allocation("camera fidelity triangle normals"))?;
+                tri_normals.try_reserve(tris.len()).map_err(crate::allocation("camera fidelity triangle normals"))?;
                 half_edges.clear();
                 half_edges
                     .try_reserve(tris.len().saturating_mul(3))
                     .map_err(crate::allocation("camera fidelity edge adjacency"))?;
 
                 let invalid_edge = ModelError::Argument {
-                    function: "check_camera_fidelity", arg: "edge adjacency", accepted: "a valid triangle normal index",
+                    function: "check_camera_fidelity",
+                    arg: "edge adjacency",
+                    accepted: "a valid triangle normal index",
                 };
                 for &tri in tris {
                     let points = triangle_values(pos, tri)?;
@@ -662,10 +665,9 @@ pub fn check_camera_fidelity_planted<'a>(
                     };
                     // MeshView bounds triangle count by u32::MAX / 3. Dense indices retain
                     // triangle order while skipping degenerate faces and their edges together.
-                    let normal = u32::try_from(tri_normals.as_slice().len()).map_err(crate::out_of_range(invalid_edge))?;
-                    tri_normals
-                        .try_push(world_n)
-                        .map_err(crate::push_failure("camera fidelity triangle normals"))?;
+                    let normal =
+                        u32::try_from(tri_normals.as_slice().len()).map_err(crate::out_of_range(invalid_edge))?;
+                    tri_normals.try_push(world_n).map_err(crate::push_failure("camera fidelity triangle normals"))?;
                     let [ka, kb, kc] = points.map(pos_key);
                     for (ku, kv) in [(ka, kb), (kb, kc), (kc, ka)] {
                         if ku == kv {
@@ -741,7 +743,9 @@ pub fn check_camera_fidelity_planted<'a>(
                         let shift_px = offset_m / px_size;
                         if !shift_px.is_finite() {
                             return Err(ModelError::Argument {
-                                function: "check_camera_fidelity", arg: "silhouette", accepted: "finite pixel displacement",
+                                function: "check_camera_fidelity",
+                                arg: "silhouette",
+                                accepted: "finite pixel displacement",
                             });
                         }
                         if edge_best.map_or(true, |b| shift_px > b.shift_px) {
@@ -762,7 +766,9 @@ pub fn check_camera_fidelity_planted<'a>(
                             worst_sil = Some(shift);
                         }
                         if shift.shift_px > o.max_silhouette_shift_px {
-                            if silhouette_issues.as_slice().len() >= MAX_TABLE_BYTES / core::mem::size_of::<SilhouetteShift>() {
+                            if silhouette_issues.as_slice().len()
+                                >= MAX_TABLE_BYTES / core::mem::size_of::<SilhouetteShift>()
+                            {
                                 return Err(ModelError::Alloc { what: "camera fidelity silhouette issues" });
                             }
                             silhouette_issues
@@ -785,15 +791,14 @@ pub fn check_camera_fidelity_planted<'a>(
                 let projected_width_px = seam.width.as_m() / px_size;
                 if !projected_width_px.is_finite() {
                     return Err(ModelError::Argument {
-                        function: "check_camera_fidelity", arg: "seams", accepted: "finite projected seam width",
+                        function: "check_camera_fidelity",
+                        arg: "seams",
+                        accepted: "finite projected seam width",
                     });
                 }
                 let resolved_triangles = *counts.get(si).ok_or(invalid_seam)?;
-                let visible = if ignore_seam {
-                    true
-                } else {
-                    projected_width_px >= o.min_seam_px && resolved_triangles > 0
-                };
+                let visible =
+                    if ignore_seam { true } else { projected_width_px >= o.min_seam_px && resolved_triangles > 0 };
                 if !visible {
                     seams_lost = seams_lost.saturating_add(1);
                 }
@@ -827,7 +832,9 @@ pub fn check_camera_fidelity_planted<'a>(
                 let texels_per_screen_px = decal.texels_per_metre.map(|tpm| tpm * px_size);
                 if !projected_stroke_px.is_finite() || texels_per_screen_px.is_some_and(|r| !r.is_finite()) {
                     return Err(ModelError::Argument {
-                        function: "check_camera_fidelity", arg: "decals", accepted: "finite projected stroke and texel density",
+                        function: "check_camera_fidelity",
+                        arg: "decals",
+                        accepted: "finite projected stroke and texel density",
                     });
                 }
                 let legible = if ignore_decal {
@@ -964,17 +971,8 @@ impl GameCameraRig {
         )?;
 
         // 2. Carried: mid-distance 3/4 carried-prop view (fov = 45°, elevated right-front).
-        let carried_view = perspective_view(
-            center,
-            Vec3::new(0.62, -0.72, 0.30),
-            z_up,
-            radius,
-            45.0,
-            0.72,
-            aspect,
-            width,
-            height,
-        )?;
+        let carried_view =
+            perspective_view(center, Vec3::new(0.62, -0.72, 0.30), z_up, radius, 45.0, 0.72, aspect, width, height)?;
 
         // 3. Inspect: tight hero close-up inspection view (fov = 34°, primary front/shoulder face).
         let inspect_target = center + Vec3::new(0.0, -raw_half.y * 0.15, raw_half.z * 0.05);
@@ -991,17 +989,8 @@ impl GameCameraRig {
         )?;
 
         // 4. HeroThreeQuarter: classic studio 3/4 turnaround view (fov = 40°).
-        let hero_view = perspective_view(
-            center,
-            Vec3::new(0.65, -0.65, 0.40),
-            z_up,
-            radius,
-            40.0,
-            0.76,
-            aspect,
-            width,
-            height,
-        )?;
+        let hero_view =
+            perspective_view(center, Vec3::new(0.65, -0.65, 0.40), z_up, radius, 40.0, 0.76, aspect, width, height)?;
 
         // 5. TopOrthographic: orthographic top-down plan view (looking down -Z with +Y up).
         let span_x = (2.0 * raw_half.x).max(1e-4);
@@ -1019,17 +1008,8 @@ impl GameCameraRig {
         let _cam = Camera::new(&top_view)?;
 
         // 6. ZebraInspect: close oblique inspection angle for Class-A zebra reflection evaluation.
-        let zebra_view = perspective_view(
-            center,
-            Vec3::new(-0.52, -0.74, 0.42),
-            z_up,
-            radius,
-            35.0,
-            0.85,
-            aspect,
-            width,
-            height,
-        )?;
+        let zebra_view =
+            perspective_view(center, Vec3::new(-0.52, -0.74, 0.42), z_up, radius, 35.0, 0.85, aspect, width, height)?;
         let views = [
             (GameCameraPreset::Aiming, aiming_view),
             (GameCameraPreset::Carried, carried_view),
@@ -1037,7 +1017,8 @@ impl GameCameraRig {
             (GameCameraPreset::HeroThreeQuarter, hero_view),
             (GameCameraPreset::TopOrthographic, top_view),
             (GameCameraPreset::ZebraInspect, zebra_view),
-        ].map(|(preset, view)| (preset, NamedCamera::new(preset.name(), view)));
+        ]
+        .map(|(preset, view)| (preset, NamedCamera::new(preset.name(), view)));
         let out = with alloc = alloc { cap::Vec::try_from_slice(&views) }
             .map_err(crate::allocation("standard game camera views"))?;
         Ok(Owned::new(out, alloc))
@@ -1065,9 +1046,12 @@ impl<'a> GlbPreviewOpts<'a, '_> {
         panels: impl core::iter::ExactSizeIterator<Item = &'p Picture<'a>>,
         columns: u32,
         what: &'static str,
-    ) -> Result<Picture<'a>, ModelError> where 'a: 'p {
-        let mut refs = with alloc = self.scratch { cap::Vec::try_with_capacity(panels.len()) }
-            .map_err(crate::allocation(what))?;
+    ) -> Result<Picture<'a>, ModelError>
+    where
+        'a: 'p,
+    {
+        let mut refs =
+            with alloc = self.scratch { cap::Vec::try_with_capacity(panels.len()) }.map_err(crate::allocation(what))?;
         for panel in panels {
             let pushed = with alloc = self.scratch { refs.try_push(panel) };
             if let Err(failure) = pushed {
@@ -1149,11 +1133,8 @@ fn with_scene_bindings<T>(
     scratch: Alloc<'_>,
     render: impl FnOnce(&GlbSceneBindings<'_>) -> Result<T, ModelError>,
 ) -> Result<T, ModelError> {
-    let bindings = GlbSceneBindings {
-        parts: cap::Vec::new(),
-        materials: cap::Vec::new(),
-        material_maps: cap::Vec::new(),
-    };
+    let bindings =
+        GlbSceneBindings { parts: cap::Vec::new(), materials: cap::Vec::new(), material_maps: cap::Vec::new() };
     let mut bindings = LinearGuard::new(bindings, |scene| scene.drop_with(scratch));
     let mut worlds = LinearGuard::new(cap::Vec::new(), |worlds| worlds.drop_with(scratch));
     with alloc = scratch { build_scene_bindings(source, &mut bindings, &mut worlds) }?;
@@ -1167,9 +1148,7 @@ fn build_scene_bindings<'m>(
     worlds: &mut cap::Vec<Matrix>,
 ) -> Result<(), ModelError> using alloc: Alloc<'_> {
     let loaded = source.scene();
-    bindings.parts
-        .try_reserve(loaded.parts.len())
-        .map_err(crate::allocation("glb preview scene parts"))?;
+    bindings.parts.try_reserve(loaded.parts.len()).map_err(crate::allocation("glb preview scene parts"))?;
     // The reader guarantees parent-before-child order, including empty groups.
     // Compose each ancestor once even in a deeply nested scene.
     worlds.try_reserve(loaded.parts.len()).map_err(crate::allocation("glb world matrices"))?;
@@ -1179,7 +1158,9 @@ fn build_scene_bindings<'m>(
             None => local,
             Some(index) => {
                 let invalid_parent = ModelError::Argument {
-                    function: "build_scene_bindings", arg: "parent", accepted: "a preceding scene node",
+                    function: "build_scene_bindings",
+                    arg: "parent",
+                    accepted: "a preceding scene node",
                 };
                 let at = usize::try_from(index).map_err(crate::out_of_range(invalid_parent))?;
                 let parent = worlds.as_slice().get(at).ok_or(invalid_parent)?;
@@ -1189,7 +1170,9 @@ fn build_scene_bindings<'m>(
         let det = matrix.det();
         if !det.is_finite() || det == 0.0 || !matrix.column_major().iter().all(|v| v.is_finite()) {
             return Err(ModelError::Argument {
-                function: "build_scene_bindings", arg: "transform", accepted: "a finite nonsingular world matrix",
+                function: "build_scene_bindings",
+                arg: "transform",
+                accepted: "a finite nonsingular world matrix",
             });
         }
         worlds.try_push(matrix).map_err(crate::push_failure("glb world matrices"))?;
@@ -1197,25 +1180,26 @@ fn build_scene_bindings<'m>(
             continue;
         };
         let world = Transform::Matrix(matrix);
-        bindings.parts
+        bindings
+            .parts
             .try_push(MeshScenePart { mesh: mesh.view(), parent: None, transform: world, tint_override: None })
             .map_err(crate::push_failure("glb preview scene parts"))?;
     }
 
-    bindings.materials
-        .try_reserve(loaded.materials.len())
-        .map_err(crate::allocation("glb preview materials"))?;
-    bindings.material_maps
-        .try_reserve(loaded.materials.len())
-        .map_err(crate::allocation("glb preview material maps"))?;
+    bindings.materials.try_reserve(loaded.materials.len()).map_err(crate::allocation("glb preview materials"))?;
+    bindings.material_maps.try_reserve(loaded.materials.len()).map_err(crate::allocation("glb preview material maps"))?;
 
     let tex_of = |img_idx: Option<u32>| -> Result<Option<TextureMap<'m>>, ModelError> {
         let Some(index) = img_idx else { return Ok(None) };
         let img = loaded.image(index).ok_or(ModelError::Argument {
-            function: "build_scene_bindings", arg: "texture", accepted: "an existing decoded image",
+            function: "build_scene_bindings",
+            arg: "texture",
+            accepted: "an existing decoded image",
         })?;
         let invalid_texture = ModelError::Argument {
-            function: "build_scene_bindings", arg: "texture", accepted: "a nonempty RGBA8 image matching its dimensions",
+            function: "build_scene_bindings",
+            arg: "texture",
+            accepted: "a nonempty RGBA8 image matching its dimensions",
         };
         let width = usize::try_from(img.width).map_err(crate::out_of_range(invalid_texture))?;
         let height = usize::try_from(img.height).map_err(crate::out_of_range(invalid_texture))?;
@@ -1226,10 +1210,9 @@ fn build_scene_bindings<'m>(
         Ok(Some(TextureMap { width: img.width, height: img.height, rgba: &img.rgba }))
     };
     for (mat, scalar) in loaded.materials.iter().zip(source.materials()) {
-        bindings.materials
-            .try_push(scalar)
-            .map_err(crate::push_failure("glb preview materials"))?;
-        bindings.material_maps
+        bindings.materials.try_push(scalar).map_err(crate::push_failure("glb preview materials"))?;
+        bindings
+            .material_maps
             .try_push(MaterialMaps {
                 base_colour: tex_of(mat.textures.base_colour)?,
                 metallic_roughness: tex_of(mat.textures.metallic_roughness)?,
@@ -1272,8 +1255,8 @@ fn render_bound_views<'a>(
 ) -> Result<GlbRenderSet<'a>, ModelError> {
     let shading = effective_shading(&o.shading, &o.strip_lights);
 
-    let mut rendered = VecGuard::try_with_capacity(views.len(), o.alloc)
-        .map_err(crate::allocation("glb rendered views"))?;
+    let mut rendered =
+        VecGuard::try_with_capacity(views.len(), o.alloc).map_err(crate::allocation("glb rendered views"))?;
 
     for &(preset, named_cam) in views {
         let mode = mode_for_preset(preset);
@@ -1327,9 +1310,7 @@ pub fn compare_glb_revisions<'a>(
         .map_err(|cause| ModelError::GlbRead { function: "compare_glb_revisions", cause })?;
     let curr_loaded = LinearGuard::new(curr_loaded, |scene| scene.drop_with(o.scratch));
     with_scene_bindings(&prev_loaded, o.scratch, |prev_scene| {
-        with_scene_bindings(&curr_loaded, o.scratch, |curr_scene| {
-            compare_bound_views(prev_scene, curr_scene, views, o)
-        })
+        with_scene_bindings(&curr_loaded, o.scratch, |curr_scene| compare_bound_views(prev_scene, curr_scene, views, o))
     })
 }
 
@@ -1341,8 +1322,8 @@ fn compare_bound_views<'a>(
 ) -> Result<GlbRevisionComparison<'a>, ModelError> {
     let shading = effective_shading(&o.shading, &o.strip_lights);
 
-    let mut compared = VecGuard::try_with_capacity(views.len(), o.alloc)
-        .map_err(crate::allocation("glb revision comparison views"))?;
+    let mut compared =
+        VecGuard::try_with_capacity(views.len(), o.alloc).map_err(crate::allocation("glb revision comparison views"))?;
 
     for &(preset, named_cam) in views {
         let mode = mode_for_preset(preset);
@@ -1395,7 +1376,8 @@ fn compare_bound_views<'a>(
             .map_err(crate::push_failure("glb revision comparison views"))?;
     }
 
-    let sheet = o.sheet(compared.as_slice().iter().map(|v| &v.side_by_side), 1, "glb revision comparison sheet panels")?;
+    let sheet =
+        o.sheet(compared.as_slice().iter().map(|v| &v.side_by_side), 1, "glb revision comparison sheet panels")?;
     let sheet_png = o.encode(&sheet)?;
 
     Ok(GlbRevisionComparison { views: Owned::new(compared.into_vec(), o.alloc), sheet, sheet_png })
@@ -1445,7 +1427,9 @@ fn preview_view(view: View, up: Up) -> Result<View, ModelError> {
         Up::Y => {
             let point = |[x, y, z]: [Length; 3]| -> Result<[Length; 3], ModelError> {
                 let neg_z = z.as_nm().checked_neg().ok_or(ModelError::Argument {
-                    function: "preview_view", arg: "camera", accepted: "coordinates representable in CAD Z-up",
+                    function: "preview_view",
+                    arg: "camera",
+                    accepted: "coordinates representable in CAD Z-up",
                 })?;
                 Ok([x, Length::nm(neg_z), y])
             };
@@ -1497,7 +1481,14 @@ fn perspective_view(
     let limiting_sin = limiting_tan / blaze_math::sqrt(1.0 + limiting_tan * limiting_tan);
     let dist = (radius / (fill * limiting_sin)).max(radius * 1.15);
     let eye = target + dir * dist;
-    let view = View { eye: checked_point(eye)?, target: checked_point(target)?, up, projection: Projection::Perspective { fov }, width, height };
+    let view = View {
+        eye: checked_point(eye)?,
+        target: checked_point(target)?,
+        up,
+        projection: Projection::Perspective { fov },
+        width,
+        height,
+    };
     let _cam = Camera::new(&view)?;
     Ok(view)
 }

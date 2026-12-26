@@ -100,10 +100,8 @@ pub fn lod_chain<'a>(mesh: &Verified<'_>, opts: LodOpts<'a, '_>) -> Result<LodCh
     }
     let view = mesh.view();
     let mut levels = V::new_in(opts.alloc);
-    let level0 = Mesh::new(MeshVecs::copy_from(view.columns(), opts.alloc)?).map_err(|e| LodError::Decimate {
-        level: 0,
-        error: DecimateError::Built(e),
-    })?;
+    let level0 = Mesh::new(MeshVecs::copy_from(view.columns(), opts.alloc)?)
+        .map_err(|e| LodError::Decimate { level: 0, error: DecimateError::Built(e) })?;
     push(&mut levels, LodLevel { mesh: level0, error: Length::ZERO, switch_distance: Length::ZERO })?;
     let mut last_count = view.triangle_count();
     let mut last_distance = Length::ZERO;

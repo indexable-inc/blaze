@@ -20,13 +20,11 @@ use std::{
 };
 
 use blaze_core::{
-    DirName, Done, Driver as _, Effect, FileName, Kind as CoreKind, Listing, Mapping, Names,
-    STAMP_MOST, Stamp, Tag,
+    DirName, Done, Driver as _, Effect, FileName, Kind as CoreKind, Listing, Mapping, Names, STAMP_MOST, Stamp, Tag,
 };
 use blaze_git::{
-    Detail, FileKind, FileStat, FileStatus, Head, Limits, PromptStatus, RepoState, ShortOid,
-    StatusCounts, StatusEntry, StatusMachine, StatusOpts, Step, Truncated, UntrackedMode,
-    WorktreeKind,
+    Detail, FileKind, FileStat, FileStatus, Head, Limits, PromptStatus, RepoState, ShortOid, StatusCounts, StatusEntry,
+    StatusMachine, StatusOpts, Step, Truncated, UntrackedMode, WorktreeKind,
     guarded::{Scratch, Text},
     ignore::IgnoreStack,
     machine::{DirListing, FileData, Got, PathScope, RangeData, ScopedPath, StatEntry, Want},
@@ -34,8 +32,8 @@ use blaze_git::{
     storage::{ObjectStore, RefStore, RefTarget},
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of, store::Commit};
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec, planted::NoPlant};
 use blaze_int::Int;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec, planted::NoPlant};
 use blaze_safety::{IntNarrowExt, WireSlice};
 
 use crate::disk::{BgitDiskStore, tree_entry_name, write_file_atomic};
@@ -75,8 +73,7 @@ fn status_batch(
                     OptionalPath::Directory(path) => (path, true),
                 };
                 match fs::symlink_metadata(&path) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound
-                        || e.kind() == io::ErrorKind::NotADirectory => return,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::NotADirectory => return,
                     Err(e) => error = Some(fs_err(FsOp::ReadWorktreeFile, &path)(e)),
                     Ok(meta) if directory && !meta.is_dir() => return,
                     Ok(_) => error = Some(io::Error::other(format!("{}: {cause}", path.display()))),
@@ -87,7 +84,8 @@ fn status_batch(
         } else if let Err(err) = consume(comp) {
             error = Some(err);
         }
-    }).map_err(io::Error::from)?;
+    })
+    .map_err(io::Error::from)?;
     match error {
         Some(err) => Err(err),
         None => Ok(()),
@@ -142,46 +140,48 @@ impl DirCache {
 
         let path = bgit_dir.join("dircache.bgdc");
         // A malformed cache is a miss. Publish entries only after the entire body decodes.
-        let entries = read_optional(&path)?.as_deref().and_then(|raw| {
-            let end = raw.len().checked_sub(4)?;
-            let mut file = WireSlice::new(raw);
-            let body = file.take_bytes(end)?;
-            let mut wire = WireSlice::new(body);
-            if wire.take_bytes(4)? != DIRCACHE_MAGIC || wire.take_u32_le()? != DIRCACHE_VERSION
-                || dircache_crc32(body) != file.take_u32_le()?
-            {
-                return None;
-            }
-            let Ok(count) = usize::try_from(wire.take_u32_le()?) else { return None };
-            let Ok(limit) = usize::try_from(Limits::SHIPPED.most_worktree_entries) else { return None };
-            wire.checked_reserve_count(count, 27)?;
-            if count > limit {
-                return None;
-            }
-            let mut entries = BTreeMap::new();
-            for _ in 0..count {
-                let dir = take_name(&mut wire)?;
-                let mtime_ns = wire.take_u64_le()?;
-                let ctime_ns = wire.take_u64_le()?;
-                let ino = wire.take_u64_le()?;
-                let n_children = usize::from(wire.take_u8()?);
-                if !blaze_git::valid_entry_path(dir.as_bytes(), 0o040000)
-                    || n_children > MAX_SPARSE_CHILDREN
+        let entries = read_optional(&path)?
+            .as_deref()
+            .and_then(|raw| {
+                let end = raw.len().checked_sub(4)?;
+                let mut file = WireSlice::new(raw);
+                let body = file.take_bytes(end)?;
+                let mut wire = WireSlice::new(body);
+                if wire.take_bytes(4)? != DIRCACHE_MAGIC
+                    || wire.take_u32_le()? != DIRCACHE_VERSION
+                    || dircache_crc32(body) != file.take_u32_le()?
                 {
                     return None;
                 }
-                let mut children = Vec::with_capacity(wire.checked_reserve_count(n_children, 3)?);
-                for _ in 0..n_children {
-                    let name = take_name(&mut wire)?;
-                    if name.contains('/') || !crate::valid_path(name.as_bytes()) {
+                let Ok(count) = usize::try_from(wire.take_u32_le()?) else { return None };
+                let Ok(limit) = usize::try_from(Limits::SHIPPED.most_worktree_entries) else { return None };
+                wire.checked_reserve_count(count, 27)?;
+                if count > limit {
+                    return None;
+                }
+                let mut entries = BTreeMap::new();
+                for _ in 0..count {
+                    let dir = take_name(&mut wire)?;
+                    let mtime_ns = wire.take_u64_le()?;
+                    let ctime_ns = wire.take_u64_le()?;
+                    let ino = wire.take_u64_le()?;
+                    let n_children = usize::from(wire.take_u8()?);
+                    if !blaze_git::valid_entry_path(dir.as_bytes(), 0o040000) || n_children > MAX_SPARSE_CHILDREN {
                         return None;
                     }
-                    children.push(name.to_owned());
+                    let mut children = Vec::with_capacity(wire.checked_reserve_count(n_children, 3)?);
+                    for _ in 0..n_children {
+                        let name = take_name(&mut wire)?;
+                        if name.contains('/') || !crate::valid_path(name.as_bytes()) {
+                            return None;
+                        }
+                        children.push(name.to_owned());
+                    }
+                    entries.insert(dir.to_owned(), SparseDirEntry { mtime_ns, ctime_ns, ino, children });
                 }
-                entries.insert(dir.to_owned(), SparseDirEntry { mtime_ns, ctime_ns, ino, children });
-            }
-            (wire.is_empty() && entries.len() == count).then_some(entries)
-        }).unwrap_or_default();
+                (wire.is_empty() && entries.len() == count).then_some(entries)
+            })
+            .unwrap_or_default();
         Ok(Self { path, entries, dirty: false })
     }
 
@@ -219,9 +219,9 @@ impl DirCache {
                 out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(c.as_bytes());
             }
-            written = written.checked_add(1).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "too many directory cache entries")
-            })?;
+            written = written
+                .checked_add(1)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "too many directory cache entries"))?;
         }
         out.get_mut(8..12)
             .ok_or_else(|| io::Error::other("missing directory cache header"))?
@@ -263,9 +263,7 @@ enum DiscoveredRepo {
         bgit_dir: Option<PathBuf>,
         kind: WorktreeKind,
     },
-    BgitOnly {
-        worktree: PathBuf,
-    },
+    BgitOnly { worktree: PathBuf },
 }
 
 /// Walk upward from `start` to discover the enclosing `.git`, linked worktree, bare repo, or `.bgit`.
@@ -296,9 +294,8 @@ fn discover_repo(start: &Path) -> io::Result<DiscoveredRepo> {
             }
             if meta.is_file() {
                 let raw = crate::read_bounded(&dot_git, 64 << 10)?;
-                let target = blaze_git::refs::parse_gitdir_file(&raw).map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("bad .git file: {e}"))
-                })?;
+                let target = blaze_git::refs::parse_gitdir_file(&raw)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad .git file: {e}")))?;
                 let gd = {
                     let p = Path::new(target);
                     if p.is_absolute() { p.to_path_buf() } else { cur.join(p) }
@@ -373,9 +370,7 @@ pub(crate) fn run_status<'a>(
         DiscoveredRepo::Git { worktree, git_dir, common_dir, bgit_dir, kind } => {
             run_git_status(worktree, git_dir, common_dir, bgit_dir, kind, opts, alloc)?
         }
-        DiscoveredRepo::BgitOnly { worktree } => {
-            run_bgit_only_status(&worktree, opts, alloc)?
-        }
+        DiscoveredRepo::BgitOnly { worktree } => run_bgit_only_status(&worktree, opts, alloc)?,
     };
     timing.total_us = u64::try_from(t_total.elapsed().as_micros()).unwrap_or(u64::MAX);
     Ok((status, timing))
@@ -462,11 +457,7 @@ impl NativeGitDriver {
         crate::disk::worktree_target(base, rel).map(Some)
     }
 
-    fn exec_read_files<'a>(
-        &mut self,
-        paths: &[ScopedPath<'a>],
-        alloc: Alloc<'a>,
-    ) -> io::Result<Got<'a>> {
+    fn exec_read_files<'a>(&mut self, paths: &[ScopedPath<'a>], alloc: Alloc<'a>) -> io::Result<Got<'a>> {
         let mut out = Scratch::with_capacity_in(paths.len(), alloc);
         for _ in paths {
             out.push_in(None);
@@ -527,11 +518,7 @@ impl NativeGitDriver {
         Ok(Got::Files(out))
     }
 
-    fn exec_read_with_stat<'a>(
-        &mut self,
-        paths: &[ScopedPath<'a>],
-        alloc: Alloc<'a>,
-    ) -> io::Result<Got<'a>> {
+    fn exec_read_with_stat<'a>(&mut self, paths: &[ScopedPath<'a>], alloc: Alloc<'a>) -> io::Result<Got<'a>> {
         let mut out = Scratch::with_capacity_in(paths.len(), alloc);
         for sp in paths.iter() {
             let mut full = self.resolve_path(sp.scope, sp.path.as_str())?;
@@ -588,11 +575,7 @@ impl NativeGitDriver {
         Ok(Got::FilesWithStat(out))
     }
 
-    fn exec_list_dirs<'a>(
-        &mut self,
-        dirs: &[ScopedPath<'a>],
-        alloc: Alloc<'a>,
-    ) -> io::Result<Got<'a>> {
+    fn exec_list_dirs<'a>(&mut self, dirs: &[ScopedPath<'a>], alloc: Alloc<'a>) -> io::Result<Got<'a>> {
         let mut out = Scratch::with_capacity_in(dirs.len(), alloc);
         for _ in dirs {
             out.push_in(None);
@@ -628,7 +611,9 @@ impl NativeGitDriver {
                     continue;
                 }
                 let dir_str = sp.path.as_str();
-                if let Some(entry) = self.dircache.as_ref()
+                if let Some(entry) = self
+                    .dircache
+                    .as_ref()
                     .filter(|_| !dir_str.is_empty())
                     .and_then(|dc| dc.entries.get(dir_str))
                     .filter(|entry| stamp_names.len() + 1 + entry.children.len() <= STAMP_MOST)
@@ -675,10 +660,8 @@ impl NativeGitDriver {
             }
 
             let mut stamps_out: Option<Vec<Stamp>> = None;
-            let mut new_sparse_candidates = LinearGuard::new(
-                CapVec::<(usize, Vec<String>)>::new(),
-                move |v| v.drop_with(alloc),
-            );
+            let mut new_sparse_candidates =
+                LinearGuard::new(CapVec::<(usize, Vec<String>)>::new(), move |v| v.drop_with(alloc));
             let record_dircache = self.dircache.is_some();
 
             // A removed or replaced directory has no tracked children on disk.
@@ -702,21 +685,17 @@ impl NativeGitDriver {
                     let slot = usize::try_from(comp.tag.0).map_err(io::Error::other)?;
                     if let Done::Entries(listing) = comp.done {
                         let is_root = listing.dir().name().is_none();
-                        if record_dircache
-                            && !is_root
-                            && listing.len() <= MAX_SPARSE_CHILDREN
-                        {
+                        if record_dircache && !is_root && listing.len() <= MAX_SPARSE_CHILDREN {
                             let mut names = Vec::with_capacity(listing.len());
                             for k in 0..listing.len() {
                                 names.push(listing.leaf(k).as_str().to_owned());
                             }
-                            with alloc = alloc { new_sparse_candidates.push((slot, names)); }
+                            with alloc = alloc {
+                                new_sparse_candidates.push((slot, names));
+                            }
                         }
-                        *out.get_mut(slot).ok_or_else(invalid_slot)? = Some(listing_to_dir_listing(
-                            &listing,
-                            is_root && hide_root_bgit,
-                            alloc,
-                        ));
+                        *out.get_mut(slot).ok_or_else(invalid_slot)? =
+                            Some(listing_to_dir_listing(&listing, is_root && hide_root_bgit, alloc));
                     }
                     Ok(())
                 })?;
@@ -731,10 +710,7 @@ impl NativeGitDriver {
                         stale_slots.push_in(chk.slot);
                         continue;
                     };
-                    let entry = self
-                        .dircache
-                        .as_ref()
-                        .and_then(|dc| dc.entries.get(dir_str));
+                    let entry = self.dircache.as_ref().and_then(|dc| dc.entries.get(dir_str));
                     let valid = entry.filter(|e| {
                         CoreKind::of(&dir_st) == CoreKind::Dir
                             && dir_st.mtime_ns > 0
@@ -743,12 +719,11 @@ impl NativeGitDriver {
                             && dir_st.ino == e.ino
                     });
                     if let Some(e) = valid {
-                        let mut dl =
-                            DirListing::with_capacity(chk.child_count, chk.child_count * 16, alloc);
+                        let mut dl = DirListing::with_capacity(chk.child_count, chk.child_count * 16, alloc);
                         for (k, cname) in e.children.iter().enumerate() {
-                            let cst = *stamps.get(chk.child_start + k).ok_or_else(|| {
-                                io::Error::new(io::ErrorKind::InvalidData, "short child stamp batch")
-                            })?;
+                            let cst = *stamps
+                                .get(chk.child_start + k)
+                                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short child stamp batch"))?;
                             let kind = CoreKind::of(&cst);
                             if kind != CoreKind::Gone {
                                 dl.push(cname, stamp_to_file_stat(cst, kind));
@@ -789,9 +764,12 @@ impl NativeGitDriver {
                                 for k in 0..listing.len() {
                                     names.push(listing.leaf(k).as_str().to_owned());
                                 }
-                                with alloc = alloc { new_sparse_candidates.push((slot, names)); }
+                                with alloc = alloc {
+                                    new_sparse_candidates.push((slot, names));
+                                }
                             }
-                            *out.get_mut(slot).ok_or_else(invalid_slot)? = Some(listing_to_dir_listing(&listing, false, alloc));
+                            *out.get_mut(slot).ok_or_else(invalid_slot)? =
+                                Some(listing_to_dir_listing(&listing, false, alloc));
                         }
                         Ok(())
                     })?;
@@ -814,15 +792,19 @@ impl NativeGitDriver {
                 }
                 new_sparse_candidates.truncate(accepted);
                 if accepted != 0 {
-                    let mut st_eff =
-                        vec![Effect::Stamp { files: Arc::new(cand_names), tag: Tag(0) }];
+                    let mut st_eff = vec![Effect::Stamp { files: Arc::new(cand_names), tag: Tag(0) }];
                     let mut cand_stamps: Option<Vec<Stamp>> = None;
-                    status_batch(drv, &mut st_eff, |_| None, |comp| {
-                        if let Done::Stamped(s) = comp.done {
-                            cand_stamps = Some(s);
-                        }
-                        Ok(())
-                    })?;
+                    status_batch(
+                        drv,
+                        &mut st_eff,
+                        |_| None,
+                        |comp| {
+                            if let Done::Stamped(s) = comp.done {
+                                cand_stamps = Some(s);
+                            }
+                            Ok(())
+                        },
+                    )?;
                     if let (Some(stamps), Some(dc)) = (cand_stamps, self.dircache.as_mut()) {
                         for ((slot, names), st) in new_sparse_candidates.iter_mut().zip(stamps) {
                             if CoreKind::of(&st) == CoreKind::Dir
@@ -869,7 +851,9 @@ impl NativeGitDriver {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "metadata listing too large"));
                 }
                 let meta = fs::symlink_metadata(entry.path())?;
-                with alloc = alloc { entries.push((name, meta_to_file_stat(&meta)?)); }
+                with alloc = alloc {
+                    entries.push((name, meta_to_file_stat(&meta)?));
+                }
             }
             entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
             let mut dl = DirListing::with_capacity(entries.len(), entries.len() * 16, alloc);
@@ -882,13 +866,11 @@ impl NativeGitDriver {
         Ok(Got::Dirs(out))
     }
 
-    fn exec_stat_paths<'a>(
-        &mut self,
-        paths: &[ScopedPath<'a>],
-        alloc: Alloc<'a>,
-    ) -> io::Result<Got<'a>> {
+    fn exec_stat_paths<'a>(&mut self, paths: &[ScopedPath<'a>], alloc: Alloc<'a>) -> io::Result<Got<'a>> {
         let mut out = Scratch::with_capacity_in(paths.len(), alloc);
-        with alloc = alloc { out.resize(paths.len(), StatEntry { stat: FileStat::GONE }); }
+        with alloc = alloc {
+            out.resize(paths.len(), StatEntry { stat: FileStat::GONE });
+        }
 
         // For Worktree paths, group dense directories (>= 4 paths) into parallel `Effect::Entries`
         // (`getattrlistbulk`) and send sparse paths in parallel chunked `Effect::Stamp` batches!
@@ -907,10 +889,11 @@ impl NativeGitDriver {
                     let root = self.worktree.as_deref().ok_or_else(|| io::Error::other("missing worktree"))?;
                     crate::check_dir(&root.join(dir)).map_err(io::Error::other)?;
                 }
-                let items = by_dir.entry(dir).or_insert_with(|| {
-                    LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc))
-                });
-                with alloc = alloc { items.push((i, leaf)); }
+                let items =
+                    by_dir.entry(dir).or_insert_with(|| LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc)));
+                with alloc = alloc {
+                    items.push((i, leaf));
+                }
             }
 
             let mut bulk_dirs = Scratch::new_in(alloc);
@@ -953,10 +936,7 @@ impl NativeGitDriver {
                 if !batch_slots.is_empty() {
                     let tag_idx = stamp_base + stamp_batches.len();
                     stamp_batches.push_in(batch_slots);
-                    effects.push(Effect::Stamp {
-                        files: Arc::new(names),
-                        tag: Tag(tag_idx.widen_to::<u64>()),
-                    });
+                    effects.push(Effect::Stamp { files: Arc::new(names), tag: Tag(tag_idx.widen_to::<u64>()) });
                 }
             }
 
@@ -975,12 +955,8 @@ impl NativeGitDriver {
                         if let Done::Entries(listing) = comp.done {
                             for &(slot, leaf) in bulk_dirs.get(idx).ok_or_else(invalid_slot)?.1.iter() {
                                 if let Some(pos) = listing.find(leaf) {
-                                    *out.get_mut(slot).ok_or_else(invalid_slot)? = StatEntry {
-                                        stat: stamp_to_file_stat(
-                                            listing.stamp(pos),
-                                            listing.kind(pos),
-                                        ),
-                                    };
+                                    *out.get_mut(slot).ok_or_else(invalid_slot)? =
+                                        StatEntry { stat: stamp_to_file_stat(listing.stamp(pos), listing.kind(pos)) };
                                 }
                             }
                         }
@@ -988,7 +964,8 @@ impl NativeGitDriver {
                         let slots = stamp_batches.get(idx - stamp_base).ok_or_else(invalid_slot)?;
                         for (&slot, &stamp) in slots.iter().zip(stamps.iter()) {
                             let kind = CoreKind::of(&stamp);
-                            *out.get_mut(slot).ok_or_else(invalid_slot)? = StatEntry { stat: stamp_to_file_stat(stamp, kind) };
+                            *out.get_mut(slot).ok_or_else(invalid_slot)? =
+                                StatEntry { stat: stamp_to_file_stat(stamp, kind) };
                         }
                     }
                     Ok(())
@@ -1003,7 +980,9 @@ impl NativeGitDriver {
             }
             if let Some(full) = self.resolve_path(sp.scope, sp.path.as_str())? {
                 match fs::symlink_metadata(&full) {
-                    Ok(meta) => *out.get_mut(i).ok_or_else(invalid_slot)? = StatEntry { stat: meta_to_file_stat(&meta)? },
+                    Ok(meta) => {
+                        *out.get_mut(i).ok_or_else(invalid_slot)? = StatEntry { stat: meta_to_file_stat(&meta)? }
+                    }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(fs_err(FsOp::ReadStateFile, &full)(e)),
                 }
@@ -1013,11 +992,7 @@ impl NativeGitDriver {
         Ok(Got::Stats(out))
     }
 
-    fn exec_read_links<'a>(
-        &mut self,
-        paths: &[ScopedPath<'a>],
-        alloc: Alloc<'a>,
-    ) -> io::Result<Got<'a>> {
+    fn exec_read_links<'a>(&mut self, paths: &[ScopedPath<'a>], alloc: Alloc<'a>) -> io::Result<Got<'a>> {
         let mut out = Scratch::with_capacity_in(paths.len(), alloc);
         for sp in paths.iter() {
             let Some(full) = self.resolve_path(sp.scope, sp.path.as_str())? else {
@@ -1036,11 +1011,7 @@ impl NativeGitDriver {
         Ok(Got::Links(out))
     }
 
-    fn exec_read_ranges<'a>(
-        &mut self,
-        reads: &[blaze_git::RangeRead<'a>],
-        alloc: Alloc<'a>,
-    ) -> io::Result<Got<'a>> {
+    fn exec_read_ranges<'a>(&mut self, reads: &[blaze_git::RangeRead<'a>], alloc: Alloc<'a>) -> io::Result<Got<'a>> {
         let mut out = Scratch::with_capacity_in(reads.len(), alloc);
         let mut open_files: HashMap<PathBuf, File> = HashMap::new();
         let mut buf = Scratch::new_in(alloc);
@@ -1061,31 +1032,38 @@ impl NativeGitDriver {
                     Err(e) => return Err(fs_err(FsOp::ReadStateFile, &full)(e)),
                 },
             };
-            let len = usize::try_from(rr.len)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let len = usize::try_from(rr.len).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             // The on-disk range also includes the entry header and zlib framing.
             let file_len = file.metadata()?.len();
             if rr.len > Limits::SHIPPED.most_object_bytes * 2
                 || rr.offset.checked_add(rr.len).map_or(true, |end| end > file_len)
             {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
-                    "invalid pack range {}+{} in {}", rr.offset, rr.len, full.display()
-                )));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid pack range {}+{} in {}", rr.offset, rr.len, full.display()),
+                ));
             }
-            with alloc = alloc { buf.resize(len, 0); }
+            with alloc = alloc {
+                buf.resize(len, 0);
+            }
             let mut n = 0usize;
             while n < buf.len() {
-                let off = rr.offset.checked_add(n.widen_to::<u64>()).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "pack read offset overflow")
-                })?;
+                let off = rr
+                    .offset
+                    .checked_add(n.widen_to::<u64>())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "pack read offset overflow"))?;
                 let remaining = buf.get_mut(n..).ok_or_else(|| io::Error::other("invalid pack read position"))?;
                 match blaze_safety::eintr_retry(
                     64,
                     || file.read_at(remaining, off),
                     |e| e.kind() == io::ErrorKind::Interrupted,
                 ) {
-                    Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof,
-                        format!("short pack read at {off} in {}", full.display()))),
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("short pack read at {off} in {}", full.display()),
+                        ))
+                    }
                     Ok(read) => n += read,
                     Err(e) => return Err(fs_err(FsOp::ReadStateFile, &full)(e)),
                 }
@@ -1096,11 +1074,7 @@ impl NativeGitDriver {
     }
 }
 
-fn listing_to_dir_listing<'a>(
-    listing: &Listing,
-    skip_bgit: bool,
-    alloc: Alloc<'a>,
-) -> DirListing<'a> {
+fn listing_to_dir_listing<'a>(listing: &Listing, skip_bgit: bool, alloc: Alloc<'a>) -> DirListing<'a> {
     let initial = listing.len().min(STAMP_MOST);
     let mut dl = DirListing::with_capacity(initial, initial * 16, alloc);
     for i in 0..listing.len() {
@@ -1129,14 +1103,9 @@ fn run_git_status<'a>(
 ) -> io::Result<(PromptStatus<'a>, StatusTiming)> {
     // O(dirty) fast-path when an in-process FSEvents monitor (`blaze-shell` host) is active!
     if let Some(wt) = worktree.as_deref() {
-        if let Some(cached) = crate::fsmonitor::try_cached_status(
-            wt,
-            &git_dir,
-            &common_dir,
-            bgit_dir.as_deref(),
-            opts,
-            alloc,
-        )? {
+        if let Some(cached) =
+            crate::fsmonitor::try_cached_status(wt, &git_dir, &common_dir, bgit_dir.as_deref(), opts, alloc)?
+        {
             return Ok((cached, StatusTiming::default()));
         }
     }
@@ -1151,15 +1120,7 @@ fn run_git_status<'a>(
     };
     let hide_root_bgit = bgit_dir.is_some();
     let dircache = bgit_dir.as_deref().map(DirCache::load).transpose()?;
-    let mut driver = NativeGitDriver {
-        worktree,
-        worktree_io,
-        git_dir,
-        common_dir,
-        bgit_dir,
-        hide_root_bgit,
-        dircache,
-    };
+    let mut driver = NativeGitDriver { worktree, worktree_io, git_dir, common_dir, bgit_dir, hide_root_bgit, dircache };
 
     let mut machine = StatusMachine::new(opts, kind, alloc, NoPlant);
     if let Some(global_ignore) = load_global_exclude()? {
@@ -1228,9 +1189,7 @@ fn run_git_status<'a>(
                     }
                 };
                 let f0 = Instant::now();
-                machine
-                    .feed(got)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                machine.feed(got).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                 add_elapsed(&mut timing.machine_us, f0);
             }
         }
@@ -1267,19 +1226,18 @@ fn flatten_bgit_tree<'a>(
         return Err(io::Error::new(io::ErrorKind::InvalidData, "expected tree object"));
     }
     let mut iter = TreeIter::new(tree_oid, &raw);
-    while let Some(te) = iter
-        .next_entry()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
-    {
-        *remaining = remaining.checked_sub(1).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "status tree entry limit exceeded")
-        })?;
+    while let Some(te) = iter.next_entry().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))? {
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "status tree entry limit exceeded"))?;
         let name = tree_entry_name(tree_oid, te.name)?;
         let full = if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
         if te.is_dir() {
             flatten_bgit_tree(store, te.oid, &full, depth + 1, limits, remaining, alloc, out)?;
         } else {
-            with alloc = alloc { out.push(TrackedTreeBlob { path: full, mode: te.mode, oid: te.oid }); }
+            with alloc = alloc {
+                out.push(TrackedTreeBlob { path: full, mode: te.mode, oid: te.oid });
+            }
         }
     }
     Ok(())
@@ -1291,30 +1249,20 @@ fn run_bgit_only_status<'a>(
     alloc: Alloc<'a>,
 ) -> io::Result<(PromptStatus<'a>, StatusTiming)> {
     let store = BgitDiskStore::open(worktree, alloc)?;
-    let (head, head_oid) = match store
-        .read_head(alloc)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
-    {
-        Some(RefTarget::Symbolic(sym)) => {
-            let branch = sym.as_str().strip_prefix("refs/heads/").unwrap_or(sym.as_str());
-            let oid = store
-                .resolve_ref("HEAD")
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-            let short = oid.map(|o| ShortOid::from_oid(o, opts.short_oid_len));
-            (Head::Branch { name: Text::from_str_in(branch, alloc), oid, short }, oid)
-        }
-        Some(RefTarget::Direct(oid)) => {
-            (Head::Detached { oid, short: ShortOid::from_oid(oid, opts.short_oid_len) }, Some(oid))
-        }
-        None => (
-            Head::Branch {
-                name: Text::from_str_in("main", alloc),
-                oid: None,
-                short: None,
-            },
-            None,
-        ),
-    };
+    let (head, head_oid) =
+        match store.read_head(alloc).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))? {
+            Some(RefTarget::Symbolic(sym)) => {
+                let branch = sym.as_str().strip_prefix("refs/heads/").unwrap_or(sym.as_str());
+                let oid =
+                    store.resolve_ref("HEAD").map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                let short = oid.map(|o| ShortOid::from_oid(o, opts.short_oid_len));
+                (Head::Branch { name: Text::from_str_in(branch, alloc), oid, short }, oid)
+            }
+            Some(RefTarget::Direct(oid)) => {
+                (Head::Detached { oid, short: ShortOid::from_oid(oid, opts.short_oid_len) }, Some(oid))
+            }
+            None => (Head::Branch { name: Text::from_str_in("main", alloc), oid: None, short: None }, None),
+        };
 
     // Flatten HEAD tree from `.bgit` mmap slabs.
     let mut tracked = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
@@ -1325,8 +1273,7 @@ fn run_bgit_only_status<'a>(
         if kind != Some(ObjectKind::Commit) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("expected HEAD commit {oid}")));
         }
-        let commit = Commit::parse(&raw)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+        let commit = Commit::parse(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
         let mut remaining = opts.limits.most_index_entries;
         flatten_bgit_tree(&store, commit.tree, "", 0, opts.limits, &mut remaining, alloc, &mut tracked)?;
     }
@@ -1345,7 +1292,9 @@ fn run_bgit_only_status<'a>(
     // BFS walk worktree via parallel `Effect::Entries` (`getattrlistbulk`), loading `.gitignore`s.
     let mut queue = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     let mut wave = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
-    with alloc = alloc { queue.push((String::new(), None::<usize>, false)); }
+    with alloc = alloc {
+        queue.push((String::new(), None::<usize>, false));
+    }
     let mut disk_files: HashMap<String, (CoreKind, u32)> = HashMap::new();
     let mut untracked_entries = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     let mut collapse_roots = LinearGuard::new(CapVec::<Option<String>>::new(), move |v| v.drop_with(alloc));
@@ -1372,15 +1321,22 @@ fn run_bgit_only_status<'a>(
             effects.push(Effect::Entries { dir: dir_name, tag: Tag(k.widen_to::<u64>()) });
         }
         let mut listings = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
-        with alloc = alloc { listings.extend_from_iter((0..wave.len()).map(|_| None)); }
+        with alloc = alloc {
+            listings.extend_from_iter((0..wave.len()).map(|_| None));
+        }
         let io0 = Instant::now();
-        status_batch(&mut drv, &mut effects, |_| None, |comp| {
-            if let Done::Entries(listing) = comp.done {
-                let slot = usize::try_from(comp.tag.0).map_err(io::Error::other)?;
-                *listings.get_mut(slot).ok_or_else(invalid_slot)? = Some(listing);
-            }
-            Ok(())
-        })?;
+        status_batch(
+            &mut drv,
+            &mut effects,
+            |_| None,
+            |comp| {
+                if let Done::Entries(listing) = comp.done {
+                    let slot = usize::try_from(comp.tag.0).map_err(io::Error::other)?;
+                    *listings.get_mut(slot).ok_or_else(invalid_slot)? = Some(listing);
+                }
+                Ok(())
+            },
+        )?;
         add_status_count(&mut timing.list_dirs_count, wave.len());
         add_elapsed(&mut timing.list_dirs_us, io0);
         timing.rounds = timing.rounds.saturating_add(1);
@@ -1390,20 +1346,19 @@ fn run_bgit_only_status<'a>(
             let Some(listing) = maybe_listing.take() else {
                 return Err(io::Error::other(format!("status could not list {}", worktree.join(dir).display())));
             };
-            remaining = remaining.checked_sub(listing.len()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "status worktree entry limit exceeded")
-            })?;
+            remaining = remaining
+                .checked_sub(listing.len())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "status worktree entry limit exceeded"))?;
             if let Some(idx) = collapsed {
                 if collapse_roots.get(idx).ok_or_else(invalid_slot)?.is_none() {
                     continue;
                 }
             }
-            if !tracked_only
-                && listing.find(".gitignore").is_some_and(|i| listing.kind(i) == CoreKind::File)
-            {
+            if !tracked_only && listing.find(".gitignore").is_some_and(|i| listing.kind(i) == CoreKind::File) {
                 let gi_path =
                     if dir.is_empty() { worktree.join(".gitignore") } else { worktree.join(dir).join(".gitignore") };
-                let bytes = crate::read_bounded(&gi_path, Limits::SHIPPED.most_object_bytes).map_err(fs_err(FsOp::ReadWorktreeFile, &gi_path))?;
+                let bytes = crate::read_bounded(&gi_path, Limits::SHIPPED.most_object_bytes)
+                    .map_err(fs_err(FsOp::ReadWorktreeFile, &gi_path))?;
                 ignores.add_folder_gitignore(dir, &bytes, NoPlant);
             }
             for i in 0..listing.len() {
@@ -1418,7 +1373,9 @@ fn run_bgit_only_status<'a>(
                     let ignored = tracked_only || ignores.is_ignored(&child, true);
                     if tracked_has_prefix(tracked, &child) {
                         // Ignore rules never hide tracked descendants.
-                        with alloc = alloc { queue.push((child, None, ignored)); }
+                        with alloc = alloc {
+                            queue.push((child, None, ignored));
+                        }
                         continue;
                     }
                     if ignored {
@@ -1426,13 +1383,21 @@ fn run_bgit_only_status<'a>(
                     }
                     match opts.untracked {
                         UntrackedMode::Off => {}
-                        UntrackedMode::All => with alloc = alloc { queue.push((child, None, false)); },
+                        UntrackedMode::All => {
+                            with alloc = alloc {
+                                queue.push((child, None, false));
+                            }
+                        }
                         UntrackedMode::Normal => {
                             let root = collapsed.unwrap_or_else(|| {
-                                with alloc = alloc { collapse_roots.push(Some(format!("{child}/"))); }
+                                with alloc = alloc {
+                                    collapse_roots.push(Some(format!("{child}/")));
+                                }
                                 collapse_roots.len() - 1
                             });
-                            with alloc = alloc { queue.push((child, Some(root), false)); }
+                            with alloc = alloc {
+                                queue.push((child, Some(root), false));
+                            }
                         }
                     }
                 } else {
@@ -1445,11 +1410,15 @@ fn run_bgit_only_status<'a>(
                     {
                         if let Some(idx) = collapsed {
                             if let Some(root) = collapse_roots.get_mut(idx).ok_or_else(invalid_slot)?.take() {
-                                with alloc = alloc { untracked_entries.push(root); }
+                                with alloc = alloc {
+                                    untracked_entries.push(root);
+                                }
                             }
                             break;
                         }
-                        with alloc = alloc { untracked_entries.push(child); }
+                        with alloc = alloc {
+                            untracked_entries.push(child);
+                        }
                     }
                 }
             }
@@ -1512,7 +1481,8 @@ fn run_bgit_only_status<'a>(
                 let link = fs::read_link(&full).map_err(fs_err(FsOp::ReadWorktreeFile, &full))?;
                 oid_of(ObjectKind::Blob, link.as_os_str().as_encoded_bytes())
             } else {
-                let bytes = crate::read_bounded(&full, Limits::SHIPPED.most_object_bytes).map_err(fs_err(FsOp::ReadWorktreeFile, &full))?;
+                let bytes = crate::read_bounded(&full, Limits::SHIPPED.most_object_bytes)
+                    .map_err(fs_err(FsOp::ReadWorktreeFile, &full))?;
                 oid_of(ObjectKind::Blob, &bytes)
             };
             if oid != t.oid {
@@ -1588,7 +1558,7 @@ fn tracked_has_prefix(tracked: &[TrackedTreeBlob], dir: &str) -> bool {
             None => p < dir_bytes,
         }
     });
-    tracked.get(start).is_some_and(|t| {
-        t.path.as_bytes().strip_prefix(dir_bytes).is_some_and(|rest| rest.starts_with(b"/"))
-    })
+    tracked
+        .get(start)
+        .is_some_and(|t| t.path.as_bytes().strip_prefix(dir_bytes).is_some_and(|rest| rest.starts_with(b"/")))
 }

@@ -9,7 +9,10 @@ extern crate alloc;
 pub mod claim;
 pub mod deque;
 pub mod idle;
-#[expect(unsafe_code, reason = "a batch ring is written by the tasks that end into it, each unsafe operation states its invariant")]
+#[expect(
+    unsafe_code,
+    reason = "a batch ring is written by the tasks that end into it, each unsafe operation states its invariant"
+)]
 pub mod ring;
 pub mod seat;
 

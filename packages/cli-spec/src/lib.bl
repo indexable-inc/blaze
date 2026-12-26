@@ -141,10 +141,7 @@ const _: () = assert!(core::mem::size_of::<SubcommandSpec>() == 48);
 
 impl SubcommandSpec {
     pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
-        Self {
-            name: String::from_str(&self.name),
-            description: String::from_str(&self.description),
-        }
+        Self { name: String::from_str(&self.name), description: String::from_str(&self.description) }
     }
 }
 
@@ -190,8 +187,10 @@ impl fmt::Debug for CliSpec<'_> {
 
 impl PartialEq for CliSpec<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.command == other.command && self.flags == other.flags
-            && self.subcommands == other.subcommands && self.source == other.source
+        self.command == other.command
+            && self.flags == other.flags
+            && self.subcommands == other.subcommands
+            && self.source == other.source
     }
 }
 
@@ -279,9 +278,8 @@ impl<'a> CliSpec<'a> {
                     }
                     i
                 };
-                if let Some(slot) = self.flags.get(i)
-                    .and_then(|row| row.short.as_deref())
-                    .and_then(|key| shorts.get_mut(key))
+                if let Some(slot) =
+                    self.flags.get(i).and_then(|row| row.short.as_deref()).and_then(|key| shorts.get_mut(key))
                 {
                     *slot = Some(slot.map_or(i, |old| old.min(i)));
                 }
@@ -300,9 +298,7 @@ impl<'a> CliSpec<'a> {
             }
             for sub in other.subcommands.iter() {
                 let key = sub.name.as_str();
-                if let Some(existing) = names.get(key).copied().flatten()
-                    .and_then(|i| self.subcommands.get_mut_at(i))
-                {
+                if let Some(existing) = names.get(key).copied().flatten().and_then(|i| self.subcommands.get_mut_at(i)) {
                     if existing.description.is_empty() {
                         with alloc = self.alloc {
                             existing.description.push_str(&sub.description);
@@ -337,7 +333,10 @@ pub fn is_unsafe_to_exec_help(cmd: &str) -> bool {
     let cmd = cmd.rsplit(['/', '\\']).next().unwrap_or("");
     matches!(
         cmd,
-        "" | "." | ".." | "rm" | "rmdir"
+        "" | "."
+            | ".."
+            | "rm"
+            | "rmdir"
             | "dd"
             | "mkfs"
             | "fdisk"

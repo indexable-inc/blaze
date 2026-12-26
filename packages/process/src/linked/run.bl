@@ -29,14 +29,17 @@ use alloc::{string::String, vec::Vec};
 use core::alloc::Allocator;
 use core::{fmt, time::Duration};
 
-pub use blaze_core::linked::{
-    channel::{CHILD_FD, ChannelError, ChannelReady, Message, PREFIX, PollReady, Read, WakePipe, Write, whole_messages},
-    run::{Input, Output, ParentDeath, Streams},
-};
-#[cfg(unix)]
-use blaze_core::linked::channel::{self, Channel, DeadlineFd};
 #[cfg(windows)]
 use blaze_core::linked::channel::DeadlinePipe;
+#[cfg(unix)]
+use blaze_core::linked::channel::{self, Channel, DeadlineFd};
+pub use blaze_core::linked::{
+    channel::{
+        CHILD_FD, ChannelError, ChannelReady, Message, PREFIX, PollReady, Read, WakePipe, Write, whole_messages,
+    },
+    run::{Input, Output, ParentDeath, Streams},
+};
+use blaze_core::wait::Deadline;
 #[cfg(any(unix, windows))]
 use blaze_core::{
     Command, Sandbox,
@@ -45,16 +48,15 @@ use blaze_core::{
         run::{RunLink, start_run},
     },
 };
-use blaze_core::wait::Deadline;
 
 #[cfg(any(unix, windows))]
 use super::DriverClock;
 use super::{Exit, Spawner, Waited};
+use blaze_process_effects::ProcId;
+use blaze_runtime::cx::Cx;
+use blaze_runtime::io::Io;
 #[cfg(any(unix, windows))]
 use blaze_stop::Stopped;
-use blaze_runtime::io::Io;
-use blaze_runtime::cx::Cx;
-use blaze_process_effects::ProcId;
 
 /// The span a run child's waits are named by in a [`Stopped::Deadline`].
 #[cfg(any(unix, windows))]
@@ -340,7 +342,8 @@ impl Spawner {
             return Err(refuse(RunFault::Stopped(Stopped::Deadline { span: RUN_SPAN, at: task.get() })));
         }
         let command = make_command(spec.program, spec.args, spec.env, spec.dir);
-        let pid = blaze_core::linked::run::start_detached(&command).map_err(|error: LinkError| refuse(RunFault::Host { what: error.op.what(), os: error.os }))?;
+        let pid = blaze_core::linked::run::start_detached(&command)
+            .map_err(|error: LinkError| refuse(RunFault::Host { what: error.op.what(), os: error.os }))?;
         Ok(ProcId(pid))
     }
 }
@@ -485,7 +488,8 @@ impl Spawner {
             parent_death: spec.parent_death,
             confine,
         };
-        let started = start_run(&command, &link).map_err(|error: LinkError| refuse(RunFault::Host { what: error.op.what(), os: error.os }))?;
+        let started = start_run(&command, &link)
+            .map_err(|error: LinkError| refuse(RunFault::Host { what: error.op.what(), os: error.os }))?;
         let proc = ProcId(started.child.pid());
         let pipe = |fd, what| match DeadlineFd::new(fd, what) {
             Ok(fd) => Ok(OutPipe { fd, proc, io: self.io.clone(), task }),
@@ -502,7 +506,10 @@ impl Spawner {
         let stdout = started.stdout.map(|fd| pipe(fd, "a run child's standard output")).transpose()?;
         let stderr = started.stderr.map(|fd| pipe(fd, "a run child's standard error")).transpose()?;
         let rest = Rest { proc, io: self.io.clone(), task };
-        Ok(Started { child: Run { child: started.child, own_group: spec.own_group, rest }, pipes: Pipes { stdout, stderr } })
+        Ok(Started {
+            child: Run { child: started.child, own_group: spec.own_group, rest },
+            pipes: Pipes { stdout, stderr },
+        })
     }
 }
 
@@ -535,10 +542,18 @@ impl Rest {
 
     /// A read of `channel` by `deadline` (capped by the task's).
     #[cfg(unix)]
-    fn recv<A: Allocator>(&self, channel: &mut Channel, into: &mut blaze_own::Vec<u8, A>, most: u32, deadline: Deadline) -> Result<Message, RunError> {
+    fn recv<A: Allocator>(
+        &self,
+        channel: &mut Channel,
+        into: &mut blaze_own::Vec<u8, A>,
+        most: u32,
+        deadline: Deadline,
+    ) -> Result<Message, RunError> {
         let (until, task_first) = self.capped(deadline);
         match channel.recv_message(into, most, until, &DriverClock(&self.io)) {
-            Ok(Message::Deadline) if task_first && until.passed(self.io.now()) => Err(self.stopped(RunStep::Recv, until)),
+            Ok(Message::Deadline) if task_first && until.passed(self.io.now()) => {
+                Err(self.stopped(RunStep::Recv, until))
+            }
             Ok(message) => Ok(message),
             Err(error) => Err(self.error(RunStep::Recv, channel_fault(error))),
         }
@@ -572,7 +587,9 @@ impl Run {
 
     /// `SIGTERM` to it (its group where it leads one). See [`RunChild::terminate`].
     pub fn terminate(&mut self) -> Result<(), RunError> {
-        self.child.terminate().map_err(|error| self.rest.error(RunStep::Terminate, RunFault::Host { what: error.op.what(), os: error.os }))
+        self.child.terminate().map_err(|error| {
+            self.rest.error(RunStep::Terminate, RunFault::Host { what: error.op.what(), os: error.os })
+        })
     }
 
     fn wait_rest(self, deadline: Deadline) -> Result<Waited<Run, (Exit, Rest)>, RunError> {
@@ -650,7 +667,9 @@ impl RunChild for Served {
     fn wait_ready(&mut self, want_read: bool, want_write: bool, deadline: Deadline) -> Result<ChannelReady, RunError> {
         let rest = &self.run.rest;
         let (until, task_first) = rest.capped(deadline);
-        let ready = self.channel.wait_ready(want_read, want_write, until, &DriverClock(&rest.io))
+        let ready = self
+            .channel
+            .wait_ready(want_read, want_write, until, &DriverClock(&rest.io))
             .map_err(|error| rest.error(RunStep::Recv, channel_fault(error)))?;
         if !ready.readable && !ready.writable && task_first && until.passed(rest.io.now()) {
             return Err(rest.stopped(RunStep::Recv, until));
@@ -679,8 +698,16 @@ impl RunChild for Served {
     ) -> Result<PollReady, RunError> {
         let rest = &self.run.rest;
         let (until, task_first) = rest.capped(deadline);
-        match self.channel.wait_ready_or_wake_fd(want_read, want_write, wake, extra_read, until, &DriverClock(&rest.io)) {
-            Ok(res) if !res.channel.readable && !res.channel.writable && !res.woken && !res.extra_readable && task_first && until.passed(rest.io.now()) => {
+        match self.channel.wait_ready_or_wake_fd(want_read, want_write, wake, extra_read, until, &DriverClock(&rest.io))
+        {
+            Ok(res)
+                if !res.channel.readable
+                    && !res.channel.writable
+                    && !res.woken
+                    && !res.extra_readable
+                    && task_first
+                    && until.passed(rest.io.now()) =>
+            {
                 Err(rest.stopped(RunStep::Recv, until))
             }
             Ok(res) => Ok(res),
@@ -721,7 +748,12 @@ impl ServedEnd {
 
     /// What the child wrote before its end, as [`RunChild::recv_message`] reads it; then
     /// [`Message::Closed`] (its end closed the channel).
-    pub fn recv_message<A: Allocator>(&mut self, into: &mut blaze_own::Vec<u8, A>, most: u32, deadline: Deadline) -> Result<Message, RunError> {
+    pub fn recv_message<A: Allocator>(
+        &mut self,
+        into: &mut blaze_own::Vec<u8, A>,
+        most: u32,
+        deadline: Deadline,
+    ) -> Result<Message, RunError> {
         self.rest.recv(&mut self.channel, into, most, deadline)
     }
 }
@@ -747,7 +779,14 @@ impl OutPipe {
 }
 
 impl fmt::Debug for Run {
-    fn fmt(&self, #[cfg_attr(not(any(unix, windows)), expect(unused_variables, reason = "Run is unconstructible on unsupported targets"))] f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(
+        &self,
+        #[cfg_attr(
+            not(any(unix, windows)),
+            expect(unused_variables, reason = "Run is unconstructible on unsupported targets")
+        )]
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
         #[cfg(any(unix, windows))]
         {
             write!(f, "Run({})", self.rest.proc)
@@ -758,7 +797,11 @@ impl fmt::Debug for Run {
 }
 
 impl fmt::Debug for Served {
-    fn fmt(&self, #[cfg_attr(not(unix), expect(unused_variables, reason = "Served is unconstructible off Unix"))] f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(
+        &self,
+        #[cfg_attr(not(unix), expect(unused_variables, reason = "Served is unconstructible off Unix"))]
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
         #[cfg(unix)]
         {
             write!(f, "Served({})", self.run.rest.proc)
@@ -769,7 +812,11 @@ impl fmt::Debug for Served {
 }
 
 impl fmt::Debug for ServedEnd {
-    fn fmt(&self, #[cfg_attr(not(unix), expect(unused_variables, reason = "ServedEnd is unconstructible off Unix"))] f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(
+        &self,
+        #[cfg_attr(not(unix), expect(unused_variables, reason = "ServedEnd is unconstructible off Unix"))]
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
         #[cfg(unix)]
         {
             write!(f, "ServedEnd({})", self.rest.proc)
@@ -786,10 +833,7 @@ impl Spawner {
         Err(RunError {
             step: RunStep::Start,
             proc: None,
-            fault: RunFault::Host {
-                what: "blaze_process::Spawner::start is not implemented on this OS",
-                os: 0,
-            },
+            fault: RunFault::Host { what: "blaze_process::Spawner::start is not implemented on this OS", os: 0 },
         })
     }
 
@@ -873,7 +917,12 @@ impl RunChild for Served {
         match self.never {}
     }
 
-    fn wait_ready(&mut self, _want_read: bool, _want_write: bool, _deadline: Deadline) -> Result<ChannelReady, RunError> {
+    fn wait_ready(
+        &mut self,
+        _want_read: bool,
+        _want_write: bool,
+        _deadline: Deadline,
+    ) -> Result<ChannelReady, RunError> {
         match self.never {}
     }
 
@@ -996,17 +1045,13 @@ mod windows_tests {
         assert_eq!(exit, Exit::Exited(7));
 
         // 3. start_detached returns a valid PID
-        let detached = DetachedSpec {
-            program: "cmd.exe",
-            args: &["/C", "exit", "/B", "0"],
-            env: &[],
-            dir: ".",
-        };
+        let detached = DetachedSpec { program: "cmd.exe", args: &["/C", "exit", "/B", "0"], env: &[], dir: "." };
         let pid = spawner.start_detached(&cx, &detached).expect("Spawner::start_detached");
         assert!(pid.0 > 0, "expected positive detached PID, got {pid}");
 
         // 4. start_served returns typed ChannelError::Unsupported on Windows
-        let served_err = spawner.start_served(&cx, &hello_spec).err().expect("start_served must fail loudly on Windows");
+        let served_err =
+            spawner.start_served(&cx, &hello_spec).err().expect("start_served must fail loudly on Windows");
         assert!(
             matches!(served_err.fault, RunFault::Channel(ChannelError::Unsupported { .. })),
             "expected typed ChannelError::Unsupported, got {served_err:?}"

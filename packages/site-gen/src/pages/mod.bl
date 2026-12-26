@@ -1,14 +1,13 @@
 //! Page & artifact orchestrator over `blaze-ecs` (`SiteWorld`).
 
-
 mod docs;
 mod home;
 
 use blaze_own::cap::Vec;
 use blaze_own::text::format_into;
 use blaze_own::{Alloc, DropWith, LinearGuard};
-use blaze_sha256::Sha256;
 use blaze_safety::truncate_utf8;
+use blaze_sha256::Sha256;
 
 use crate::css;
 use crate::html::{HtmlDoc, write_xml_escaped};
@@ -55,11 +54,8 @@ pub fn render_all<'a>(
     inputs: &BuildInputs<'_>,
     alloc: Alloc<'a>,
 ) -> Result<Vec<GeneratedFile>, SiteGenError> {
-    let mut served = sw
-        .world
-        .get::<Served>(sw.site_root)?
-        .copied()
-        .unwrap_or(Served { origin: "https://ix.dev", base: "/blaze" });
+    let mut served =
+        sw.world.get::<Served>(sw.site_root)?.copied().unwrap_or(Served { origin: "https://ix.dev", base: "/blaze" });
     // Canonical, Open Graph and sitemap URLs concatenate these components.
     // Require an absolute web origin and a local mount path before joining.
     if !served.origin.is_empty() {
@@ -69,19 +65,17 @@ pub fn render_all<'a>(
         let host = host.trim_end_matches('/');
         if crate::href::safe_href(served.origin) != served.origin
             || !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-            || host.is_empty() || host.contains(['/', '?', '#', '@', ' '])
+            || host.is_empty()
+            || host.contains(['/', '?', '#', '@', ' '])
         {
             return Err(SiteGenError::InvalidData { what: "site origin" });
         }
         served.origin = served.origin.trim_end_matches('/');
     }
-    served.base = crate::html::mount_path(served.base)
-        .ok_or(SiteGenError::InvalidData { what: "site base" })?;
+    served.base = crate::html::mount_path(served.base).ok_or(SiteGenError::InvalidData { what: "site base" })?;
 
     let storage = with alloc = alloc { Vec::try_with_capacity(24) }?;
-    let mut files = LinearGuard::new(storage, move |v: Vec<GeneratedFile>| {
-        v.drop_with_alloc_elems(alloc)
-    });
+    let mut files = LinearGuard::new(storage, move |v: Vec<GeneratedFile>| v.drop_with_alloc_elems(alloc));
 
     // 1. Generate all 4 typed CSS stylesheets (zero hand-written .css files!)
     let site_css = css::emit_site_css(alloc)?;
@@ -109,23 +103,15 @@ pub fn render_all<'a>(
     let mut search_count = 0usize;
 
     for page_ent in sw.all_pages() {
-        let route = sw
-            .world
-            .get::<PageRoute>(page_ent)?
-            .copied()
-            .ok_or(SiteGenError::MissingEntity { path: "PageRoute" })?;
+        let route =
+            sw.world.get::<PageRoute>(page_ent)?.copied().ok_or(SiteGenError::MissingEntity { path: "PageRoute" })?;
         if !route.url.starts_with('/') || crate::html::mount_path(route.url).is_none() {
             return Err(SiteGenError::InvalidData { what: "page route" });
         }
         if !crate::html::site_file(route.file) {
             return Err(SiteGenError::InvalidData { what: "page output file" });
         }
-        let title = sw
-            .world
-            .get::<Title>(page_ent)?
-            .copied()
-            .map(|t| t.text)
-            .unwrap_or(route.url);
+        let title = sw.world.get::<Title>(page_ent)?.copied().map(|t| t.text).unwrap_or(route.url);
 
         let html = if page_ent == sw.page_index {
             home::render_home(sw, served, inputs, alloc)?
@@ -187,7 +173,9 @@ pub fn render_all<'a>(
 }
 
 fn append_sitemap_entry(out: &mut RenderBuffer<'_>, served: Served, url: &str) {
-    if url == "/404" { return; }
+    if url == "/404" {
+        return;
+    }
     out.push_str("<url><loc>");
     write_xml_escaped(out, served.origin);
     write_xml_escaped(out, served.base);
@@ -272,11 +260,8 @@ fn append_search_entries<'a>(
     out.push_str(",\"t\":");
     push_json_str(out, title);
     out.push_str(",\"h\":\"\",\"x\":");
-    let body = html
-        .split_once("<main")
-        .and_then(|(_, main)| main.split_once('>'))
-        .map(|(_, body)| body)
-        .unwrap_or(html);
+    let body =
+        html.split_once("<main").and_then(|(_, main)| main.split_once('>')).map(|(_, body)| body).unwrap_or(html);
     const MAX_SNIPPET_BYTES: usize = 600;
     let mut snippet = RenderBuffer::new_in(MAX_SNIPPET_BYTES + 3, alloc);
     strip_html_snippet(body, MAX_SNIPPET_BYTES, &mut snippet);
@@ -350,7 +335,8 @@ fn search_and_sitemap_publish_the_same_guide_urls() {
         let mut html = RenderBuffer::new_in(1024, alloc);
         let intro = body.trim_start().split("\n\n").find(|p| !p.starts_with("```")).unwrap();
         crate::html::render_inline(intro, served, &mut cites, &mut html).unwrap();
-        append_search_entries(&mut search, &mut count, served.base, route, title, html.as_str().unwrap(), alloc).unwrap();
+        append_search_entries(&mut search, &mut count, served.base, route, title, html.as_str().unwrap(), alloc)
+            .unwrap();
         append_sitemap_entry(&mut sitemap, served, route);
     }
     search.push(']');
@@ -358,12 +344,24 @@ fn search_and_sitemap_publish_the_same_guide_urls() {
     let sitemap = sitemap.as_str().unwrap();
     assert_eq!(count, site_web::GUIDES.len());
     for &(_, route, _, _) in site_web::GUIDES {
-        assert_eq!(search.split("\"u\":\"/blaze").skip(1)
-            .filter(|s| s.split_once('"').is_some_and(|(path, _)| path == route)).count(), 1,
-            "search entry for {route}");
-        assert_eq!(sitemap.split("<loc>https://ix.dev/blaze").skip(1)
-            .filter(|s| s.split_once("</loc>").is_some_and(|(path, _)| path == route)).count(), 1,
-            "sitemap entry for {route}");
+        assert_eq!(
+            search
+                .split("\"u\":\"/blaze")
+                .skip(1)
+                .filter(|s| s.split_once('"').is_some_and(|(path, _)| path == route))
+                .count(),
+            1,
+            "search entry for {route}"
+        );
+        assert_eq!(
+            sitemap
+                .split("<loc>https://ix.dev/blaze")
+                .skip(1)
+                .filter(|s| s.split_once("</loc>").is_some_and(|(path, _)| path == route))
+                .count(),
+            1,
+            "sitemap entry for {route}"
+        );
     }
     assert!(search.contains("\"u\":\"/blaze/install\",\"t\":\"Installing blaze\""));
     assert!(search.contains("\"u\":\"/blaze/benchmarks\",\"t\":\"Benchmarks from edit to output\""));
@@ -382,8 +380,13 @@ fn the_usage_guide_links_to_install_and_benchmarks() {
         for paragraph in source.split("\n\n").filter(|p| p.contains("](")) {
             crate::html::render_inline(paragraph, served, &mut cites, &mut out).unwrap();
         }
-        assert!(out.as_str().unwrap().split("href=\"").skip(1)
-            .any(|s| s.split_once('"').is_some_and(|(target, _)| target == link)),
-            "expected {route} to link to {link}");
+        assert!(
+            out.as_str()
+                .unwrap()
+                .split("href=\"")
+                .skip(1)
+                .any(|s| s.split_once('"').is_some_and(|(target, _)| target == link)),
+            "expected {route} to link to {link}"
+        );
     }
 }

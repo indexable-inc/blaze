@@ -209,7 +209,10 @@ impl Limits {
         let most = u64::MAX / u64::from(self.peer_resets.max(1));
         let value = u64::try_from(self.peer_resets_window.as_nanos()).map_err(|_| LimitsFault {
             what: "peer_resets_window (seconds rounded up)",
-            value: self.peer_resets_window.as_secs().saturating_add(u64::from(self.peer_resets_window.subsec_nanos() != 0)),
+            value: self
+                .peer_resets_window
+                .as_secs()
+                .saturating_add(u64::from(self.peer_resets_window.subsec_nanos() != 0)),
             least: 0,
             most: most / 1_000_000_000,
         })?;

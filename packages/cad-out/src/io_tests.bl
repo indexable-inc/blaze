@@ -11,14 +11,12 @@ use blaze_own::{DropWith, LinearGuard, cap};
 
 use crate::tests::{checked, discard, heap};
 use crate::{
-    Anisotropy, BlueprintError, BlueprintOpts, BlueprintUnit, DETERMINISTIC_TIMESTAMP, Encoding,
-    GlbOpts, GlbReadError, GlbReadOpts, Limits, Material, MaterialTextures, Matrix, NormalBits,
-    ObjOpts, ObjPart, ObjReadError, ObjReadOpts, ObjUnit, Part, Scene, Sheen, StepAxis, StepError,
-    StepNamedShape, StepOpts, StepPrimitive, StepShape, StepUnit, StlFormat, StlOpts, StlReadError,
-    StlReadOpts, StlUnit, ThreeMfCompression, ThreeMfError, ThreeMfOpts, ThreeMfPart, ThreeMfUnit,
-    Transform, Transmission, Up, blueprint, glb, obj, read_glb, read_obj, read_obj_welded, read_stl,
-    read_stl_ascii, read_stl_binary, read_stl_welded, step, step_mesh, step_primitive, stl, threemf,
-    threemf_mesh,
+    Anisotropy, BlueprintError, BlueprintOpts, BlueprintUnit, DETERMINISTIC_TIMESTAMP, Encoding, GlbOpts, GlbReadError,
+    GlbReadOpts, Limits, Material, MaterialTextures, Matrix, NormalBits, ObjOpts, ObjPart, ObjReadError, ObjReadOpts,
+    ObjUnit, Part, Scene, Sheen, StepAxis, StepError, StepNamedShape, StepOpts, StepPrimitive, StepShape, StepUnit,
+    StlFormat, StlOpts, StlReadError, StlReadOpts, StlUnit, ThreeMfCompression, ThreeMfError, ThreeMfOpts, ThreeMfPart,
+    ThreeMfUnit, Transform, Transmission, Up, blueprint, glb, obj, read_glb, read_obj, read_obj_welded, read_stl,
+    read_stl_ascii, read_stl_binary, read_stl_welded, step, step_mesh, step_primitive, stl, threemf, threemf_mesh,
 };
 
 #[test]
@@ -50,7 +48,8 @@ fn glb_preview_materials_keep_sparse_extensions_on_their_own_roles() {
     let opts = GlbOpts { encoding: Encoding::Float, up: Up::Z, limits, alloc: heap(), scratch: heap() };
     let bytes = crate::guard(checked(glb(&scene, opts), "glb"), heap());
     let read = GlbReadOpts { up: Up::Z, limits, alloc: heap(), scratch: heap() };
-    let loaded = crate::guard(checked(crate::glb_read::read_glb_with_materials(&bytes, read), "read materials"), heap());
+    let loaded =
+        crate::guard(checked(crate::glb_read::read_glb_with_materials(&bytes, read), "read materials"), heap());
     assert!(loaded.materials().eq(materials.iter().copied()));
 }
 
@@ -59,17 +58,20 @@ fn glb_nonuniform_grid_preserves_tangent_frame_and_linear_rgba() {
     use blaze_cad_mesh::{Columns, MeshView};
 
     let colours = [[0, 1, 2, 3], [127, 128, 129, 0], [255, 254, 253, 255]];
-    let view = checked(MeshView::new(Columns {
-        positions: &[[0.0; 3], [4.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-        normals: &[[0.0, 0.0, 1.0]; 3],
-        tangents: &[[0.6, 0.8, 0.0, -1.0]; 3],
-        uvs: &[],
-        colours: &colours,
-        triangles: &[[0, 1, 2]],
-        parts: &[PartId(0)],
-        roles: &[MaterialRole(0)],
-        creases: &[],
-    }), "MeshView::new");
+    let view = checked(
+        MeshView::new(Columns {
+            positions: &[[0.0; 3], [4.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: &[[0.0, 0.0, 1.0]; 3],
+            tangents: &[[0.6, 0.8, 0.0, -1.0]; 3],
+            uvs: &[],
+            colours: &colours,
+            triangles: &[[0, 1, 2]],
+            parts: &[PartId(0)],
+            roles: &[MaterialRole(0)],
+            creases: &[],
+        }),
+        "MeshView::new",
+    );
     let parts = [Part {
         name: "sheet",
         parent: None,
@@ -85,7 +87,10 @@ fn glb_nonuniform_grid_preserves_tangent_frame_and_linear_rgba() {
     let scene = Scene { parts: &parts, materials: &materials, .. };
     let limits = Limits::SHIPPED;
     let encoding = Encoding::Quantized { normals: NormalBits::Eight };
-    let bytes = crate::guard(checked(glb(&scene, GlbOpts { encoding, up: Up::Y, limits, alloc: heap(), scratch: heap() }), "glb"), heap());
+    let bytes = crate::guard(
+        checked(glb(&scene, GlbOpts { encoding, up: Up::Y, limits, alloc: heap(), scratch: heap() }), "glb"),
+        heap(),
+    );
     // Inspect the encoded direction independently of our reader. The BIN starts with three
     // 8-byte positions and three 4-byte normals. Applying the node scale must recover T.
     let json_len = u32::from_le_bytes(checked(bytes[12..16].try_into(), "four-byte field"));
@@ -192,34 +197,27 @@ fn make_box_mesh(dx: f32, dy: f32, dz: f32) -> Mesh<'static> {
 
 /// Build an exact verified regular-ish tetrahedron in metres.
 fn make_tet_mesh() -> Mesh<'static> {
-    let p: [P3; 4] = [
-        [0.0, 0.0, 0.0],
-        [0.02, 0.0, 0.0],
-        [0.0, 0.02, 0.0],
-        [0.0, 0.0, 0.02],
-    ];
-    let corners = [
-        [p[0], p[2], p[1]],
-        [p[0], p[1], p[3]],
-        [p[1], p[2], p[3]],
-        [p[2], p[0], p[3]],
-    ];
+    let p: [P3; 4] = [[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.0, 0.02, 0.0], [0.0, 0.0, 0.02]];
+    let corners = [[p[0], p[2], p[1]], [p[0], p[1], p[3]], [p[1], p[2], p[3]], [p[2], p[0], p[3]]];
     weld_fixture(&corners, &[MaterialRole(0); 4], "tet weld")
 }
 
 fn weld_fixture<const N: usize>(corners: &[[P3; 3]; N], roles: &[MaterialRole; N], label: &str) -> Mesh<'static> {
-    checked(weld(
-        Soup { corners, parts: &[PartId(0); N], roles },
-        WeldOpts { twins: Twins::Keep, limits: MeshLimits::SHIPPED, alloc: heap(), scratch: heap() },
-    ), label)
+    checked(
+        weld(
+            Soup { corners, parts: &[PartId(0); N], roles },
+            WeldOpts { twins: Twins::Keep, limits: MeshLimits::SHIPPED, alloc: heap(), scratch: heap() },
+        ),
+        label,
+    )
     .mesh
 }
 
 fn verify<'m>(mesh: &'m Mesh<'_>) -> Verified<'m> {
-    checked(check(
-        mesh.view(),
-        CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() },
-    ), "mesh should verify as closed manifold")
+    checked(
+        check(mesh.view(), CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }),
+        "mesh should verify as closed manifold",
+    )
 }
 
 /// Validate ISO 10303-21 STEP AP214 grammar and sequential entity IDs `#1..=#N`.
@@ -306,7 +304,8 @@ fn step_faceted_verified_mesh_and_mixed_assembly() {
     let tet = make_tet_mesh();
     let tet_v = verify(&tet);
 
-    let tet_stp = crate::guard(checked(step_mesh(&tet_v, step_opts(StepUnit::Millimeter, "tetra")), "step_mesh tet"), heap());
+    let tet_stp =
+        crate::guard(checked(step_mesh(&tet_v, step_opts(StepUnit::Millimeter, "tetra")), "step_mesh tet"), heap());
     let text = assert_valid_step_ap214(&tet_stp);
     assert_eq!(text.matches("VERTEX_POINT(").count(), 4);
     assert_eq!(text.matches("EDGE_CURVE(").count(), 6);
@@ -332,7 +331,8 @@ fn step_faceted_verified_mesh_and_mixed_assembly() {
         },
         StepNamedShape { name: "housing", shape: StepShape::Mesh(&cube_v) },
     ];
-    let asm = crate::guard(checked(step(&shapes, step_opts(StepUnit::Millimeter, "assembly")), "step assembly"), heap());
+    let asm =
+        crate::guard(checked(step(&shapes, step_opts(StepUnit::Millimeter, "assembly")), "step assembly"), heap());
     let asm_text = assert_valid_step_ap214(&asm);
     assert_eq!(asm_text.matches("MANIFOLD_SOLID_BREP(").count(), 3);
     assert!(asm_text.contains("CYLINDRICAL_SURFACE("));
@@ -397,15 +397,33 @@ fn parse_and_verify_zip(zip: &[u8]) -> [GuardedDecodedEntry<'_, impl FnOnce(cap:
         assert_eq!(mod_time, 0, "CDH DOS mod time must be 0");
         assert_eq!(mod_date, 0, "CDH DOS mod date must be 0");
         let want_crc = u32::from_le_bytes([zip[cd_pos + 16], zip[cd_pos + 17], zip[cd_pos + 18], zip[cd_pos + 19]]);
-        let comp_len = blaze_int::idx(u32::from_le_bytes([zip[cd_pos + 20], zip[cd_pos + 21], zip[cd_pos + 22], zip[cd_pos + 23]]));
-        let uncomp_len = blaze_int::idx(u32::from_le_bytes([zip[cd_pos + 24], zip[cd_pos + 25], zip[cd_pos + 26], zip[cd_pos + 27]]));
+        let comp_len = blaze_int::idx(u32::from_le_bytes([
+            zip[cd_pos + 20],
+            zip[cd_pos + 21],
+            zip[cd_pos + 22],
+            zip[cd_pos + 23],
+        ]));
+        let uncomp_len = blaze_int::idx(u32::from_le_bytes([
+            zip[cd_pos + 24],
+            zip[cd_pos + 25],
+            zip[cd_pos + 26],
+            zip[cd_pos + 27],
+        ]));
         let name_len = usize::from(u16::from_le_bytes([zip[cd_pos + 28], zip[cd_pos + 29]]));
-        let lfh_off = blaze_int::idx(u32::from_le_bytes([zip[cd_pos + 42], zip[cd_pos + 43], zip[cd_pos + 44], zip[cd_pos + 45]]));
+        let lfh_off = blaze_int::idx(u32::from_le_bytes([
+            zip[cd_pos + 42],
+            zip[cd_pos + 43],
+            zip[cd_pos + 44],
+            zip[cd_pos + 45],
+        ]));
         let name = checked(core::str::from_utf8(&zip[cd_pos + 46..cd_pos + 46 + name_len]), "valid UTF-8");
         cd_pos += 46 + name_len;
 
         // Verify matching Local File Header.
-        assert_eq!(u32::from_le_bytes([zip[lfh_off], zip[lfh_off + 1], zip[lfh_off + 2], zip[lfh_off + 3]]), 0x0403_4b50);
+        assert_eq!(
+            u32::from_le_bytes([zip[lfh_off], zip[lfh_off + 1], zip[lfh_off + 2], zip[lfh_off + 3]]),
+            0x0403_4b50
+        );
         assert_eq!(u16::from_le_bytes([zip[lfh_off + 10], zip[lfh_off + 11]]), 0, "LFH DOS time must be 0");
         assert_eq!(u16::from_le_bytes([zip[lfh_off + 12], zip[lfh_off + 13]]), 0, "LFH DOS date must be 0");
         let lfh_name_len = usize::from(u16::from_le_bytes([zip[lfh_off + 26], zip[lfh_off + 27]]));
@@ -413,7 +431,10 @@ fn parse_and_verify_zip(zip: &[u8]) -> [GuardedDecodedEntry<'_, impl FnOnce(cap:
         let payload = &zip[lfh_off + 30 + lfh_name_len..lfh_off + 30 + lfh_name_len + comp_len];
 
         let decoded = match method {
-            0 => crate::guard(checked(with alloc = heap() { cap::Vec::try_from_slice(payload) }, "copy ZIP entry"), heap()),
+            0 => crate::guard(
+                checked(with alloc = heap() { cap::Vec::try_from_slice(payload) }, "copy ZIP entry"),
+                heap(),
+            ),
             8 => {
                 let limits = InflateLimits { most_out: 1 << 24, most_ratio: MAX_RATIO, most_header: 0 };
                 assert!(uncomp_len.widen_to::<u64>() <= limits.most_out);
@@ -470,9 +491,8 @@ fn threemf_multipart_ams_colors_zip_crc_xml_and_determinism() {
     ];
 
     for compression in [ThreeMfCompression::Deflate(Level::Fast), ThreeMfCompression::Stored] {
-        let write = || {
-            threemf(&parts, ThreeMfOpts { compression, ..threemf_opts(ThreeMfUnit::Millimeter, "AMS Dual Plate") })
-        };
+        let write =
+            || threemf(&parts, ThreeMfOpts { compression, ..threemf_opts(ThreeMfUnit::Millimeter, "AMS Dual Plate") });
         let a = crate::guard(checked(write(), "threemf"), heap());
         let b = crate::guard(checked(write(), "threemf repeat"), heap());
         assert_eq!(a.as_slice(), b.as_slice(), "3MF archive must be bit-identical");
@@ -501,7 +521,10 @@ fn threemf_multipart_ams_colors_zip_crc_xml_and_determinism() {
 fn threemf_inch_and_error_cases() {
     let tet = make_tet_mesh();
     let tet_v = verify(&tet);
-    let zip = crate::guard(checked(threemf_mesh(&tet_v, threemf_opts(ThreeMfUnit::Inch, "Inch Part")), "threemf inch"), heap());
+    let zip = crate::guard(
+        checked(threemf_mesh(&tet_v, threemf_opts(ThreeMfUnit::Inch, "Inch Part")), "threemf inch"),
+        heap(),
+    );
     let entries = parse_and_verify_zip(&zip);
     let model = checked(core::str::from_utf8(&entries[2].data), "valid UTF-8");
     assert!(model.contains("unit=\"inch\""));
@@ -532,15 +555,19 @@ fn obj_roundtrip_verified_mesh_and_materials() {
     let orig_props = mass_properties(&cube_v);
 
     for unit in [ObjUnit::Meter, ObjUnit::Millimeter, ObjUnit::Inch] {
-        let parts = [ObjPart {
-            name: "chassis",
-            mesh: cube_v.view(),
-            material_names: &["anodized_black", "brushed_steel"],
-        }];
+        let parts =
+            [ObjPart { name: "chassis", mesh: cube_v.view(), material_names: &["anodized_black", "brushed_steel"] }];
         let write = || {
             obj(
                 &parts,
-                ObjOpts { title: "Chassis Test", unit, mtllib: "chassis.mtl", limits: Limits::SHIPPED, alloc: heap(), .. },
+                ObjOpts {
+                    title: "Chassis Test",
+                    unit,
+                    mtllib: "chassis.mtl",
+                    limits: Limits::SHIPPED,
+                    alloc: heap(),
+                    ..
+                },
             )
         };
         let bytes_a = crate::guard(checked(write(), "obj write"), heap());
@@ -623,10 +650,13 @@ fn stl_binary_and_ascii_roundtrip() {
     let orig_props = mass_properties(&cube_v);
 
     for unit in [StlUnit::Millimetres, StlUnit::Metres] {
-        let bin = crate::guard(checked(stl(
-            &cube_v,
-            StlOpts { title: "cube", unit, limits: Limits::SHIPPED, alloc: heap() },
-        ), "binary stl write"), heap());
+        let bin = crate::guard(
+            checked(
+                stl(&cube_v, StlOpts { title: "cube", unit, limits: Limits::SHIPPED, alloc: heap() }),
+                "binary stl write",
+            ),
+            heap(),
+        );
         let loaded = checked(read_stl(&bin, stl_read_opts(unit)), "binary stl read");
         let details = (loaded.format, loaded.corners.len());
         loaded.drop_with(heap());
@@ -639,10 +669,13 @@ fn stl_binary_and_ascii_roundtrip() {
     }
 
     // Binary STL whose 80-byte header starts with "solid " must STILL decode as Binary!
-    let mut tricky_bin = crate::guard(checked(stl(
-        &cube_v,
-        StlOpts { title: "tricky", unit: StlUnit::Metres, limits: Limits::SHIPPED, alloc: heap() },
-    ), "stl write"), heap());
+    let mut tricky_bin = crate::guard(
+        checked(
+            stl(&cube_v, StlOpts { title: "tricky", unit: StlUnit::Metres, limits: Limits::SHIPPED, alloc: heap() }),
+            "stl write",
+        ),
+        heap(),
+    );
     tricky_bin[0..6].copy_from_slice(b"solid ");
     let loaded_tricky = checked(read_stl(&tricky_bin, stl_read_opts(StlUnit::Metres)), "tricky binary stl");
     let tricky_details = (loaded_tricky.format, loaded_tricky.corners.len());
@@ -713,10 +746,7 @@ fn stl_reader_rejects_corrupt_and_oversized() {
         Err(StlReadError::Syntax { line: 5, expected: "vertex" })
     );
     assert!(matches!(
-        discard(read_stl_ascii(
-            b"solid empty\nendsolid empty\n",
-            stl_read_opts(StlUnit::Metres),
-        )),
+        discard(read_stl_ascii(b"solid empty\nendsolid empty\n", stl_read_opts(StlUnit::Metres),)),
         Err(StlReadError::Empty)
     ));
 }
@@ -734,9 +764,7 @@ fn blueprint_four_view_dimensions_title_block_and_determinism() {
     let prism = make_box_mesh(0.04, 0.025, 0.015);
     let prism_v = verify(&prism);
 
-    let write = || {
-        blueprint(&prism_v, blueprint_opts(BlueprintUnit::Millimeter, "Bracket <A&B>\u{fffe}\u{ffff}X"))
-    };
+    let write = || blueprint(&prism_v, blueprint_opts(BlueprintUnit::Millimeter, "Bracket <A&B>\u{fffe}\u{ffff}X"));
     let svg_a = crate::guard(checked(write(), "blueprint mm"), heap());
     let svg_b = crate::guard(checked(write(), "blueprint mm repeat"), heap());
     assert_eq!(svg_a.as_slice(), svg_b.as_slice(), "Blueprint SVG must be bit-identical on double emit");
@@ -769,10 +797,10 @@ fn blueprint_four_view_dimensions_title_block_and_determinism() {
     assert!(text.contains(">12</text>"));
 
     // Imperial inches mode.
-    let svg_in = crate::guard(checked(blueprint(
-        &prism_v,
-        blueprint_opts(BlueprintUnit::Inch, "Imperial Block"),
-    ), "blueprint inch"), heap());
+    let svg_in = crate::guard(
+        checked(blueprint(&prism_v, blueprint_opts(BlueprintUnit::Inch, "Imperial Block")), "blueprint inch"),
+        heap(),
+    );
     let text_in = checked(core::str::from_utf8(&svg_in), "valid UTF-8");
     assert!(text_in.contains("IMPERIAL INCHES"));
     assert!(text_in.contains("in^3"));
@@ -780,11 +808,17 @@ fn blueprint_four_view_dimensions_title_block_and_determinism() {
 
     // Refusals.
     assert_eq!(
-        discard(blueprint(&prism_v, BlueprintOpts { crease_cos: 1.5, ..blueprint_opts(BlueprintUnit::Millimeter, "bad") })),
+        discard(blueprint(
+            &prism_v,
+            BlueprintOpts { crease_cos: 1.5, ..blueprint_opts(BlueprintUnit::Millimeter, "bad") }
+        )),
         Err(BlueprintError::BadCreaseThreshold)
     );
     assert!(matches!(
-        discard(blueprint(&prism_v, BlueprintOpts { max_bytes: 100, ..blueprint_opts(BlueprintUnit::Millimeter, "cap") })),
+        discard(blueprint(
+            &prism_v,
+            BlueprintOpts { max_bytes: 100, ..blueprint_opts(BlueprintUnit::Millimeter, "cap") }
+        )),
         Err(BlueprintError::TooLarge { .. })
     ));
 }

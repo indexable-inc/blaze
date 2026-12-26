@@ -79,7 +79,10 @@ impl Drop for Access {
     fn drop(&mut self) {
         let checked = rt::with(|rt| {
             let me = rt.current();
-            let (reads, writes) = rt.cell_mut(self.obj)?.active.get_mut(me)
+            let (reads, writes) = rt
+                .cell_mut(self.obj)?
+                .active
+                .get_mut(me)
                 .ok_or_else(|| format!("blaze-check: invalid cell owner {me} at {}", self.at))?;
             if self.write {
                 *writes = writes.checked_sub(1).ok_or("blaze-check: unmatched cell write")?;
@@ -113,12 +116,15 @@ impl<T: ?Sized> UnsafeCell<T> {
             } else {
                 rt.cell_read(obj, at)?;
             }
-            let (reads, writes) = rt.cell_mut(obj)?.active.get_mut(me)
+            let (reads, writes) = rt
+                .cell_mut(obj)?
+                .active
+                .get_mut(me)
                 .ok_or_else(|| format!("blaze-check: invalid cell owner {me} at {at}"))?;
             let count = if write { writes } else { reads };
-            *count = count.checked_add(1).ok_or_else(|| {
-                format!("blaze-check: cell callback count exhausted at {at} by thread {me}")
-            })?;
+            *count = count
+                .checked_add(1)
+                .ok_or_else(|| format!("blaze-check: cell callback count exhausted at {at} by thread {me}"))?;
             Ok(Access { obj, at, write })
         })?;
         match checked {

@@ -146,11 +146,7 @@ fn draw_ops(tape: &Tape) -> Vec<Op> {
     for _ in 0..count {
         let op = tape.span("op", |tape| match tape.int_in(0..=9u8, "op") {
             0..=3 => Op::Insert { name: draw_text(tape, &names), data: draw_blob(tape) },
-            4 | 5 => Op::Update {
-                find: draw_text(tape, &names),
-                name: draw_text(tape, &names),
-                data: draw_blob(tape),
-            },
+            4 | 5 => Op::Update { find: draw_text(tape, &names), name: draw_text(tape, &names), data: draw_blob(tape) },
             6 | 7 => Op::Find { find: draw_text(tape, &names) },
             _ => Op::Delete { find: draw_text(tape, &names) },
         });
@@ -180,21 +176,15 @@ fn bind_named(
     for (at, slot) in slots.iter().enumerate() {
         let k = u32::try_from(at + 1).expect("fewer than 2^32 placeholders");
         let Slot::Scalar { param } = *slot else {
-            return Err(format!(
-                "{text}: placeholder {k} is {slot:?}, and the statement has no list"
-            ));
+            return Err(format!("{text}: placeholder {k} is {slot:?}, and the statement has no list"));
         };
         let Some(param) = params.get(idx(param)) else {
-            return Err(format!(
-                "{text}: placeholder {k} binds parameter {param}, past the description's"
-            ));
+            return Err(format!("{text}: placeholder {k} binds parameter {param}, past the description's"));
         };
         let Some(&(_, value)) = named.iter().find(|(name, _)| *name == param.name) else {
             return Err(format!("{text}: no value for `${}`", param.name));
         };
-        statement
-            .bind(k, value)
-            .map_err(|error| format!("{text}: binding `${}`: {error}", param.name))?;
+        statement.bind(k, value).map_err(|error| format!("{text}: binding `${}`: {error}", param.name))?;
     }
     Ok(())
 }
@@ -206,10 +196,8 @@ fn execute(
     text: &'static str,
     named: &[(&str, ValueRef<'_>)],
 ) -> Result<u64, String> {
-    let checked = blaze_sql::check(schema, text, Global)
-        .map_err(|error| format!("{text}: refused: {error}"))?;
-    let mut statement =
-        connection.prepare(&checked, &[]).map_err(|error| format!("{text}: {error}"))?;
+    let checked = blaze_sql::check(schema, text, Global).map_err(|error| format!("{text}: refused: {error}"))?;
+    let mut statement = connection.prepare(&checked, &[]).map_err(|error| format!("{text}: {error}"))?;
     bind_named(&mut statement, &checked.description().params, named, text)?;
     match statement.step().map_err(|error| format!("{text}: {error}"))? {
         Step::Done { changed } => Ok(changed),
@@ -224,22 +212,17 @@ fn query(
     text: &'static str,
     named: &[(&str, ValueRef<'_>)],
 ) -> Result<Vec<Row>, String> {
-    let checked = blaze_sql::check(schema, text, Global)
-        .map_err(|error| format!("{text}: refused: {error}"))?;
-    let mut statement =
-        connection.prepare(&checked, &[]).map_err(|error| format!("{text}: {error}"))?;
+    let checked = blaze_sql::check(schema, text, Global).map_err(|error| format!("{text}: refused: {error}"))?;
+    let mut statement = connection.prepare(&checked, &[]).map_err(|error| format!("{text}: {error}"))?;
     bind_named(&mut statement, &checked.description().params, named, text)?;
     let mut rows = Vec::new();
     for _ in 0..MAX_STEPS {
         match statement.step().map_err(|error| format!("{text}: {error}"))? {
             Step::Done { .. } => return Ok(rows),
             Step::Row => {
-                let read = |index: u32| {
-                    statement.column(index).map_err(|error| format!("{text}: {error}"))
-                };
+                let read = |index: u32| statement.column(index).map_err(|error| format!("{text}: {error}"));
                 let values = (read(0)?, read(1)?, read(2)?);
-                let (ValueRef::Integer(id), ValueRef::Text(name), ValueRef::Blob(data)) = values
-                else {
+                let (ValueRef::Integer(id), ValueRef::Text(name), ValueRef::Blob(data)) = values else {
                     return Err(format!("{text}: a row of {values:?}"));
                 };
                 rows.push(Row { id, name: name.to_owned(), data: data.to_vec() });
@@ -279,9 +262,7 @@ fn runs_as_the_model_does(ops: &[Op], insertion: Insertion) -> Result<(), String
                         Insertion::Spliced => {
                             connection
                                 .execute_script(&spliced_insert(next_id, name, data))
-                                .map_err(|error| {
-                                    format!("op {at}: the spliced insert failed: {error}")
-                                })?;
+                                .map_err(|error| format!("op {at}: the spliced insert failed: {error}"))?;
                             1
                         }
                     };
@@ -312,41 +293,33 @@ fn runs_as_the_model_does(ops: &[Op], insertion: Insertion) -> Result<(), String
                 }
                 Op::Find { find } => {
                     let rows = query(&connection, schema, FIND, &[("find", ValueRef::Text(find))])?;
-                    let want: Vec<Row> =
-                        model.iter().filter(|row| row.name == *find).cloned().collect();
+                    let want: Vec<Row> = model.iter().filter(|row| row.name == *find).cloned().collect();
                     if rows != want {
                         return Err(format!(
                             "op {at}: `name = $find` with {find:?} found {rows:?}; the model holds {want:?}"
                         ));
                     }
-                    if let Some(row) =
-                        rows.iter().find(|row| row.name.as_bytes() != find.as_bytes())
-                    {
+                    if let Some(row) = rows.iter().find(|row| row.name.as_bytes() != find.as_bytes()) {
                         return Err(format!("op {at}: {find:?} read back as {:?}", row.name));
                     }
                     (0, 0)
                 }
                 Op::Delete { find } => {
-                    let changed =
-                        execute(&connection, schema, DELETE, &[("find", ValueRef::Text(find))])?;
+                    let changed = execute(&connection, schema, DELETE, &[("find", ValueRef::Text(find))])?;
                     let before = model.len();
                     model.retain(|row| row.name != *find);
                     (changed, u64::try_from(before - model.len()).expect("a small count"))
                 }
             };
             if changed != expected {
-                return Err(format!(
-                    "op {at} ({op:?}) changed {changed} rows; the model changed {expected}"
-                ));
+                return Err(format!("op {at} ({op:?}) changed {changed} rows; the model changed {expected}"));
             }
-            connection.verify(schema).map_err(|error| {
-                format!("after op {at} ({op:?}) the database's schema differs: {error}")
-            })?;
+            connection
+                .verify(schema)
+                .map_err(|error| format!("after op {at} ({op:?}) the database's schema differs: {error}"))?;
             let rows = query(&connection, schema, ALL, &[])?;
             if rows != model {
-                return Err(format!(
-                    "after op {at} ({op:?}) the table holds {rows:?}; the model holds {model:?}"
-                ));
+                return Err(format!("after op {at} ({op:?}) the table holds {rows:?}; the model holds {model:?}"));
             }
         }
         Ok(())
@@ -359,9 +332,7 @@ fn runs_as_the_model_does(ops: &[Op], insertion: Insertion) -> Result<(), String
 /// value read back is byte-equal to the one bound.
 #[test]
 fn a_parameter_is_data_whatever_its_bytes() {
-    blaze_sim::check(Config::cases(300), |tape| {
-        runs_as_the_model_does(&draw_ops(tape), Insertion::Bound)
-    });
+    blaze_sim::check(Config::cases(300), |tape| runs_as_the_model_does(&draw_ops(tape), Insertion::Bound));
 }
 
 /// An insert that splices its value between quotes into the text runs another statement for
@@ -369,11 +340,7 @@ fn a_parameter_is_data_whatever_its_bytes() {
 #[test]
 fn the_oracle_catches_a_value_spliced_into_the_text() {
     let directed = [Op::Insert { name: "'); drop table note; --".to_owned(), data: b"x".to_vec() }];
-    assert_eq!(
-        runs_as_the_model_does(&directed, Insertion::Bound),
-        Ok(()),
-        "bound, the value is data"
-    );
+    assert_eq!(runs_as_the_model_does(&directed, Insertion::Bound), Ok(()), "bound, the value is data");
     assert!(
         runs_as_the_model_does(&directed, Insertion::Spliced).is_err(),
         "the oracle missed a value spliced into the text"
@@ -382,18 +349,11 @@ fn the_oracle_catches_a_value_spliced_into_the_text() {
     // Each case runs bound first, which must pass, then spliced with the same ops; the
     // control passes once the oracle refuses a spliced run, and panics naming the plant when
     // no drawn value in `CONTROL_CASES` cases made the spliced insert diverge.
-    blaze_sim::control(
-        Config::cases(CONTROL_CASES),
-        Insertion::Bound,
-        Insertion::Spliced,
-        "",
-        |tape, insertion| {
-            let ops = draw_ops(tape);
-            runs_as_the_model_does(&ops, Insertion::Bound)
-                .map_err(|why| Broke::Harness(format!("bound: {why}")))?;
-            runs_as_the_model_does(&ops, insertion).map_err(Broke::Oracle)
-        },
-    );
+    blaze_sim::control(Config::cases(CONTROL_CASES), Insertion::Bound, Insertion::Spliced, "", |tape, insertion| {
+        let ops = draw_ops(tape);
+        runs_as_the_model_does(&ops, Insertion::Bound).map_err(|why| Broke::Harness(format!("bound: {why}")))?;
+        runs_as_the_model_does(&ops, insertion).map_err(Broke::Oracle)
+    });
 }
 
 /// `check` refuses `text`, by syntax, with a message holding `token`.
@@ -401,15 +361,9 @@ fn refused(text: &'static str, token: &str) {
     with_schema(|schema| match blaze_sql::check(schema, text, Global) {
         Ok(_) => panic!("`{text}` was accepted"),
         Err(error) => {
-            assert!(
-                matches!(error, blaze_sql::Error::Syntax(_)),
-                "`{text}`: refused by type: {error}"
-            );
+            assert!(matches!(error, blaze_sql::Error::Syntax(_)), "`{text}`: refused by type: {error}");
             let message = error.to_string();
-            assert!(
-                message.contains(token),
-                "`{text}`: the message does not name `{token}`: {message}"
-            );
+            assert!(message.contains(token), "`{text}`: the message does not name `{token}`: {message}");
         }
     });
 }
@@ -421,11 +375,7 @@ fn check_refuses_a_second_statement() {
     refused("select id from note;;", "second statement");
     with_schema(|schema| {
         let one = blaze_sql::check(schema, "select id from note where name = $v;", Global);
-        assert!(
-            one.is_ok(),
-            "one statement and its `;`: {:?}",
-            one.err().map(|error| error.to_string())
-        );
+        assert!(one.is_ok(), "one statement and its `;`: {:?}", one.err().map(|error| error.to_string()));
     });
 }
 

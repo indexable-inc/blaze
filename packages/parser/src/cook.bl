@@ -7,12 +7,12 @@
 
 use core::ops::Range;
 
-use rustc_lexer::{Base, LiteralKind, RawStrError, validate_raw_str};
 use crate::Message;
-use crate::line_break::{find_byte, is_bare_cr};
 #[cfg(doc)]
 use crate::line_break::line_comment_text;
+use crate::line_break::{find_byte, is_bare_cr};
 use crate::unescape::{EscapeError, Mode, check_for_errors};
+use rustc_lexer::{Base, LiteralKind, RawStrError, validate_raw_str};
 
 /// `rustc_ast::token::LitKind` as rustc's lexer makes it: never `Bool`, and `Err` without the
 /// `ErrorGuaranteed`.
@@ -181,8 +181,15 @@ fn cook_quoted<'s>(
     // An error keeps the quotes in the symbol, as rustc's does.
     Ok(match kind {
         LitKind::Err => (kind, literal),
-        LitKind::Byte | LitKind::Char | LitKind::Integer | LitKind::Float | LitKind::Str
-        | LitKind::StrRaw(_) | LitKind::ByteStr | LitKind::ByteStrRaw(_) | LitKind::CStr
+        LitKind::Byte
+        | LitKind::Char
+        | LitKind::Integer
+        | LitKind::Float
+        | LitKind::Str
+        | LitKind::StrRaw(_)
+        | LitKind::ByteStr
+        | LitKind::ByteStrRaw(_)
+        | LitKind::CStr
         | LitKind::CStrRaw(_) => (kind, content),
     })
 }
@@ -193,18 +200,16 @@ fn raw_str_error(rest: &str, token_len: u32, prefix_len: u32) -> CookError {
     let message: Message = match validate_raw_str(rest, prefix_len) {
         Err(RawStrError::InvalidStarter { bad_char }) => {
             // alloc: error path
-            let mut message = String::from(
-                "found invalid character; only `#` is allowed in raw string delimitation: ",
-            );
+            let mut message = String::from("found invalid character; only `#` is allowed in raw string delimitation: ");
             escaped_char(bad_char, &mut message);
             message.into()
         }
         Err(RawStrError::NoTerminator { .. }) => "unterminated raw string".into(),
         // alloc: error path
-        Err(RawStrError::TooManyDelimiters { found }) => format!(
-            "too many `#` symbols: raw strings may be delimited by up to 255 `#` symbols, but found {found}"
-        )
-        .into(),
+        Err(RawStrError::TooManyDelimiters { found }) => {
+            format!("too many `#` symbols: raw strings may be delimited by up to 255 `#` symbols, but found {found}")
+                .into()
+        }
         Ok(()) => "inconsistent raw string delimiter metadata".into(),
     };
     CookError::new(0..token_len, message)
@@ -244,12 +249,7 @@ pub fn escaped_char(c: char, out: &mut String) {
 
 /// The primary message `emit_unescape_error` emits for `error` at `range` of `lit` (the
 /// literal between its quotes), or `None` for the two that are warnings.
-pub fn escape_message(
-    lit: &str,
-    mode: Mode,
-    range: Range<usize>,
-    error: &EscapeError,
-) -> Option<String> {
+pub fn escape_message(lit: &str, mode: Mode, range: Range<usize>, error: &EscapeError) -> Option<String> {
     let last_char = || lit.get(range.clone())?.chars().next_back();
     // The message, and the character it ends with between backquotes.
     let (head, shown): (&str, Option<char>) = match error {
@@ -259,8 +259,9 @@ pub fn escape_message(
         EscapeError::MoreThanOneChar => ("character literal may only contain one codepoint", None),
         EscapeError::EscapeOnlyChar => match mode {
             Mode::Byte => ("byte constant must be escaped: ", last_char()),
-            Mode::Char | Mode::Str | Mode::RawStr | Mode::ByteStr | Mode::RawByteStr
-            | Mode::CStr | Mode::RawCStr => ("character constant must be escaped: ", last_char()),
+            Mode::Char | Mode::Str | Mode::RawStr | Mode::ByteStr | Mode::RawByteStr | Mode::CStr | Mode::RawCStr => {
+                ("character constant must be escaped: ", last_char())
+            }
         },
         EscapeError::BareCarriageReturn => match mode.in_double_quotes() {
             true => ("bare CR not allowed in string, use `\\r` instead", None),
@@ -269,16 +270,13 @@ pub fn escape_message(
         EscapeError::BareCarriageReturnInRawString => ("bare CR not allowed in raw string", None),
         EscapeError::InvalidEscape => match mode {
             Mode::Byte | Mode::ByteStr => ("unknown byte escape: ", last_char()),
-            Mode::Char | Mode::Str | Mode::RawStr | Mode::RawByteStr | Mode::CStr
-            | Mode::RawCStr => ("unknown character escape: ", last_char()),
+            Mode::Char | Mode::Str | Mode::RawStr | Mode::RawByteStr | Mode::CStr | Mode::RawCStr => {
+                ("unknown character escape: ", last_char())
+            }
         },
         EscapeError::TooShortHexEscape => ("numeric character escape is too short", None),
-        EscapeError::InvalidCharInHexEscape => {
-            ("invalid character in numeric character escape: ", last_char())
-        }
-        EscapeError::InvalidCharInUnicodeEscape => {
-            ("invalid character in unicode escape: ", last_char())
-        }
+        EscapeError::InvalidCharInHexEscape => ("invalid character in numeric character escape: ", last_char()),
+        EscapeError::InvalidCharInUnicodeEscape => ("invalid character in unicode escape: ", last_char()),
         EscapeError::NonAsciiCharInByte => match mode {
             Mode::Byte => ("non-ASCII character in byte literal", None),
             Mode::ByteStr => ("non-ASCII character in byte string literal", None),
@@ -288,9 +286,7 @@ pub fn escape_message(
             }
         },
         EscapeError::OutOfRangeHexEscape => ("out of range hex escape", None),
-        EscapeError::LeadingUnderscoreUnicodeEscape => {
-            ("invalid start of unicode escape: `_`", None)
-        }
+        EscapeError::LeadingUnderscoreUnicodeEscape => ("invalid start of unicode escape: `_`", None),
         EscapeError::OverlongUnicodeEscape => ("overlong unicode escape", None),
         EscapeError::UnclosedUnicodeEscape => ("unterminated unicode escape", None),
         EscapeError::NoBraceInUnicodeEscape => ("incorrect unicode escape sequence", None),

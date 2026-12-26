@@ -100,101 +100,64 @@ fn tuple_terms(core: &mut WorldCore, terms: &[FetchTerm]) -> Option<Vec<Resolved
         }
         remaining = rest;
     }
-    terms.iter().map(|term| {
-        let id = (term.resolve)(core);
-        (id != ResolvedId::Null).then_some(id)
-    }).collect()
+    terms
+        .iter()
+        .map(|term| {
+            let id = (term.resolve)(core);
+            (id != ResolvedId::Null).then_some(id)
+        })
+        .collect()
 }
 
 impl<A: Access, B: Access> sealed::Tuple for (A, B) {}
 impl<A: Access, B: Access> QueryTuple for (A, B) {
     type Out<'x> = (A::Out<'x>, B::Out<'x>);
-    const BORROWS_STORAGE: bool = A::BORROWS_STORAGE
-        || B::BORROWS_STORAGE;
+    const BORROWS_STORAGE: bool = A::BORROWS_STORAGE || B::BORROWS_STORAGE;
     fn conflicts(core: &WorldCore) -> bool {
-        A::conflicts(core)
-            || B::conflicts(core)
+        A::conflicts(core) || B::conflicts(core)
     }
     fn terms(core: &mut WorldCore) -> Option<Vec<ResolvedId>> {
-        tuple_terms(core, &[
-            FetchTerm::of::<A>(),
-            FetchTerm::of::<B>(),
-        ])
+        tuple_terms(core, &[FetchTerm::of::<A>(), FetchTerm::of::<B>()])
     }
     unsafe fn fetch<'x>(core: &mut WorldCore, entity: EcsEntity) -> Option<Self::Out<'x>> {
         // SAFETY: tuple_terms rejected aliases. The caller retains each reservation
         // through 'x, including earlier reservations if a later lookup fails.
-        unsafe {
-            Some((
-                A::fetch(core, entity)?,
-                B::fetch(core, entity)?,
-            ))
-        }
+        unsafe { Some((A::fetch(core, entity)?, B::fetch(core, entity)?)) }
     }
 }
 
 impl<A: Access, B: Access, C: Access> sealed::Tuple for (A, B, C) {}
 impl<A: Access, B: Access, C: Access> QueryTuple for (A, B, C) {
     type Out<'x> = (A::Out<'x>, B::Out<'x>, C::Out<'x>);
-    const BORROWS_STORAGE: bool = A::BORROWS_STORAGE
-        || B::BORROWS_STORAGE
-        || C::BORROWS_STORAGE;
+    const BORROWS_STORAGE: bool = A::BORROWS_STORAGE || B::BORROWS_STORAGE || C::BORROWS_STORAGE;
     fn conflicts(core: &WorldCore) -> bool {
-        A::conflicts(core)
-            || B::conflicts(core)
-            || C::conflicts(core)
+        A::conflicts(core) || B::conflicts(core) || C::conflicts(core)
     }
     fn terms(core: &mut WorldCore) -> Option<Vec<ResolvedId>> {
-        tuple_terms(core, &[
-            FetchTerm::of::<A>(),
-            FetchTerm::of::<B>(),
-            FetchTerm::of::<C>(),
-        ])
+        tuple_terms(core, &[FetchTerm::of::<A>(), FetchTerm::of::<B>(), FetchTerm::of::<C>()])
     }
     unsafe fn fetch<'x>(core: &mut WorldCore, entity: EcsEntity) -> Option<Self::Out<'x>> {
         // SAFETY: tuple_terms rejected aliases. The caller retains each reservation
         // through 'x, including earlier reservations if a later lookup fails.
-        unsafe {
-            Some((
-                A::fetch(core, entity)?,
-                B::fetch(core, entity)?,
-                C::fetch(core, entity)?,
-            ))
-        }
+        unsafe { Some((A::fetch(core, entity)?, B::fetch(core, entity)?, C::fetch(core, entity)?)) }
     }
 }
 
 impl<A: Access, B: Access, C: Access, D: Access> sealed::Tuple for (A, B, C, D) {}
 impl<A: Access, B: Access, C: Access, D: Access> QueryTuple for (A, B, C, D) {
     type Out<'x> = (A::Out<'x>, B::Out<'x>, C::Out<'x>, D::Out<'x>);
-    const BORROWS_STORAGE: bool = A::BORROWS_STORAGE
-        || B::BORROWS_STORAGE
-        || C::BORROWS_STORAGE
-        || D::BORROWS_STORAGE;
+    const BORROWS_STORAGE: bool = A::BORROWS_STORAGE || B::BORROWS_STORAGE || C::BORROWS_STORAGE || D::BORROWS_STORAGE;
     fn conflicts(core: &WorldCore) -> bool {
-        A::conflicts(core)
-            || B::conflicts(core)
-            || C::conflicts(core)
-            || D::conflicts(core)
+        A::conflicts(core) || B::conflicts(core) || C::conflicts(core) || D::conflicts(core)
     }
     fn terms(core: &mut WorldCore) -> Option<Vec<ResolvedId>> {
-        tuple_terms(core, &[
-            FetchTerm::of::<A>(),
-            FetchTerm::of::<B>(),
-            FetchTerm::of::<C>(),
-            FetchTerm::of::<D>(),
-        ])
+        tuple_terms(core, &[FetchTerm::of::<A>(), FetchTerm::of::<B>(), FetchTerm::of::<C>(), FetchTerm::of::<D>()])
     }
     unsafe fn fetch<'x>(core: &mut WorldCore, entity: EcsEntity) -> Option<Self::Out<'x>> {
         // SAFETY: tuple_terms rejected aliases. The caller retains each reservation
         // through 'x, including earlier reservations if a later lookup fails.
         unsafe {
-            Some((
-                A::fetch(core, entity)?,
-                B::fetch(core, entity)?,
-                C::fetch(core, entity)?,
-                D::fetch(core, entity)?,
-            ))
+            Some((A::fetch(core, entity)?, B::fetch(core, entity)?, C::fetch(core, entity)?, D::fetch(core, entity)?))
         }
     }
 }
@@ -300,17 +263,8 @@ impl<'a, Q: QueryTuple> QueryBuilder<'a, Q> {
 
     #[must_use]
     pub fn build(self) -> Query<'a, Q> {
-        let fetched = if self.filters.missing {
-            None
-        } else {
-            Q::terms(&mut self.core.borrow_mut())
-        };
-        Query {
-            core: self.core,
-            fetched,
-            filters: self.filters.terms,
-            _q: PhantomData,
-        }
+        let fetched = if self.filters.missing { None } else { Q::terms(&mut self.core.borrow_mut()) };
+        Query { core: self.core, fetched, filters: self.filters.terms, _q: PhantomData }
     }
 }
 
@@ -449,13 +403,11 @@ impl Drop for DeferScope<'_> {
 
 /// Visit a single component or a row of a resolved query.
 pub(crate) fn with_row<Q: QueryTuple, R>(
-    core: &RefCell<WorldCore>, entity: EcsEntity, f: impl FnOnce(Q::Out<'_>) -> R,
+    core: &RefCell<WorldCore>,
+    entity: EcsEntity,
+    f: impl FnOnce(Q::Out<'_>) -> R,
 ) -> Option<R> {
-    let defer = if Q::BORROWS_STORAGE {
-        Some(DeferScope::enter(core)?)
-    } else {
-        None
-    };
+    let defer = if Q::BORROWS_STORAGE { Some(DeferScope::enter(core)?) } else { None };
     // SAFETY: builders resolved tuple terms. Single accesses resolve on lookup.
     // Sealed implementations reserve storage through the callback, even on unwind. The
     // higher-ranked callback cannot retain the row beyond that scope.
@@ -486,8 +438,6 @@ impl<'a, Q: QueryTuple> Query<'a, Q> {
     #[must_use]
     pub fn count(&self) -> usize {
         let Some(fetched) = &self.fetched else { return 0 };
-        self.core.borrow()
-            .query_entities(fetched, &self.filters)
-            .len()
+        self.core.borrow().query_entities(fetched, &self.filters).len()
     }
 }

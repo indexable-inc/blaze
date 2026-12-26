@@ -24,12 +24,7 @@ pub const FUTEX_ANY: u32 = u32::MAX;
 /// direct wait driver (`wait/direct.rs`).
 /// replaces libc::syscall(libc::SYS_futex) (FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG; as blaze_sys::linux::futex_wait_bitset(word: &AtomicU32, expected, at: absolute CLOCK_MONOTONIC Timespec or None, bitset, FUTEX_ANY for MATCH_ANY); returns Result<(), Errno>, the site's -1/errno check becomes the Err; a shared wait (no PRIVATE flag) or a plain FUTEX_WAIT with a relative time is not this call)
 /// replaces libc::SYS_futex
-pub fn futex_wait_bitset(
-    word: &AtomicU32,
-    expected: u32,
-    at: Option<Timespec>,
-    bitset: u32,
-) -> Result<(), Errno> {
+pub fn futex_wait_bitset(word: &AtomicU32, expected: u32, at: Option<Timespec>, bitset: u32) -> Result<(), Errno> {
     let at = at.as_ref().map_or(0, |it| core::ptr::from_ref(it).expose_provenance());
     // SAFETY: `word` is a live `u32` of this process the kernel only reads; the timespec
     // (null for no limit) is a live local it reads; it keeps no pointer after the call.
@@ -109,7 +104,15 @@ pub fn futex_wait_bitset_shared(
     // SAFETY: `word` is a live, aligned `u32` the kernel only reads; the timespec (null for no
     // limit) is a live local it reads; it keeps no pointer after the call.
     raw::check(unsafe {
-        raw::syscall6(nr::FUTEX, word.as_ptr().expose_provenance(), FUTEX_WAIT_BITSET_SHARED, raw::unsigned(expected), at, 0, raw::unsigned(bitset))
+        raw::syscall6(
+            nr::FUTEX,
+            word.as_ptr().expose_provenance(),
+            FUTEX_WAIT_BITSET_SHARED,
+            raw::unsigned(expected),
+            at,
+            0,
+            raw::unsigned(bitset),
+        )
     })
     .map(|_| ())
 }
@@ -225,9 +228,7 @@ pub fn ppoll(fds: &mut [PollFd], left: Option<Timespec>, mask: Option<SigSet>) -
     };
     // SAFETY: the kernel can write revents in all count pollfds and update the exclusive
     // timeout copy. It reads the kernel-sized mask. Absent options are null, none retained.
-    raw::check(unsafe {
-        raw::syscall5(nr::PPOLL, fds.as_mut_ptr().expose_provenance(), count, ts, set, size)
-    })
+    raw::check(unsafe { raw::syscall5(nr::PPOLL, fds.as_mut_ptr().expose_provenance(), count, ts, set, size) })
 }
 
 /// A kernel clock.
@@ -283,7 +284,6 @@ impl ClockId {
         }
     }
 
-
     /// The clock's `clockid_t`: for a caller that writes it into a kernel struct itself, as
     /// `perf_event_attr`'s `clockid` with `use_clockid` (`PerfEventAttr::clockid`).
     /// replaces libc::CLOCK_MONOTONIC (as a raw clockid_t in a struct the caller fills: blaze_sys::linux::ClockId::Monotonic.id(), an i32; the same for the other clocks)
@@ -316,8 +316,14 @@ pub fn clock_gettime(clock: ClockId) -> Result<Timespec, Errno> {
 /// the same on every call, not a fallback. A nonzero answer of the vDSO's function is the
 /// errno it negates, returned as it is ([`Errno::Inval`] for a clock the kernel lacks).
 /// replaces libc::clock_gettime (glibc's vDSO path)
-#[blaze::limit(alloc, trusted = "the vDSO's clock_gettime is the kernel's code: it reads the clock page and, for a clock it cannot read there, makes the system call; it calls no code of this process, so no allocator runs")]
-#[blaze::limit(panic, trusted = "the vDSO's clock_gettime is the kernel's code: it reads the clock page or makes the system call and returns an integer, never unwinding or panicking")]
+#[blaze::limit(
+    alloc,
+    trusted = "the vDSO's clock_gettime is the kernel's code: it reads the clock page and, for a clock it cannot read there, makes the system call; it calls no code of this process, so no allocator runs"
+)]
+#[blaze::limit(
+    panic,
+    trusted = "the vDSO's clock_gettime is the kernel's code: it reads the clock page or makes the system call and returns an integer, never unwinding or panicking"
+)]
 #[blaze::may(panic, alloc)]
 pub fn clock_gettime_vdso(vdso: &super::vdso::Vdso, clock: ClockId) -> Result<Timespec, Errno> {
     let Some(read) = vdso.clock_gettime_fn() else { return clock_gettime(clock) };
@@ -342,7 +348,13 @@ pub fn clock_nanosleep_until(clock: ClockId, at: Timespec) -> Result<(), Errno> 
     // SAFETY: `at` is a live timespec the kernel reads; no remainder is asked for, as the
     // time is absolute.
     raw::check(unsafe {
-        raw::syscall4(nr::CLOCK_NANOSLEEP, clock.syscall_arg(), ABSOLUTE, core::ptr::addr_of!(at).expose_provenance(), 0)
+        raw::syscall4(
+            nr::CLOCK_NANOSLEEP,
+            clock.syscall_arg(),
+            ABSOLUTE,
+            core::ptr::addr_of!(at).expose_provenance(),
+            0,
+        )
     })
     .map(|_| ())
 }
@@ -351,8 +363,8 @@ pub fn clock_nanosleep_until(clock: ClockId, at: Timespec) -> Result<(), Errno> 
 mod shared_futex {
     use core::sync::atomic::AtomicU32;
 
-    use crate::test_support::ok;
     use super::{FUTEX_WAIT_SHARED, FUTEX_WAKE_SHARED, futex_wait_shared, futex_wake_shared};
+    use crate::test_support::ok;
     use crate::{Errno, Timespec};
 
     /// The shared operations are linux/futex.h's `FUTEX_WAIT` and `FUTEX_WAKE`; a wait on a word that

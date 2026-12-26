@@ -20,10 +20,7 @@ pub fn repo_root_from(start: &std::path::Path) -> Option<PathBuf> {
 pub fn repo_root() -> std::io::Result<PathBuf> {
     let start = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     repo_root_from(start).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("no project.bl above {}", start.display()),
-        )
+        std::io::Error::new(std::io::ErrorKind::NotFound, format!("no project.bl above {}", start.display()))
     })
 }
 
@@ -35,11 +32,7 @@ mod tests {
     fn resolves_workspace_root_at_any_depth() -> std::io::Result<()> {
         let root = repo_root()?;
         assert!(root.join("project.bl").is_file());
-        for sub in [
-            "packages/flat",
-            "packages/harness/harness",
-            "packages/bfind/crates/deeper",
-        ] {
+        for sub in ["packages/flat", "packages/harness/harness", "packages/bfind/crates/deeper"] {
             let synthetic = root.join(sub);
             assert_eq!(repo_root_from(&synthetic).as_deref(), Some(root.as_path()));
         }

@@ -145,8 +145,7 @@ impl Slot {
 static FIRST: [Slot; CHUNK] = [const { Slot::EMPTY }; CHUNK];
 
 /// The table's later chunks, by number (the first's place is unused): null until made.
-static LATER: [AtomicPtr<[Slot; CHUNK]>; CHUNKS] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; CHUNKS];
+static LATER: [AtomicPtr<[Slot; CHUNK]>; CHUNKS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; CHUNKS];
 
 /// Chunk `n` of the table, if it is made.
 fn chunk(n: usize) -> Option<&'static [Slot; CHUNK]> {
@@ -166,12 +165,7 @@ fn grow(n: usize) -> Option<&'static [Slot; CHUNK]> {
     let target = LATER.get(n)?;
     // alloc: a chunk of the registry, once per `CHUNK` regions held at once, kept for the process's life
     let fresh = Box::into_raw(Box::new([const { Slot::EMPTY }; CHUNK]));
-    let made = match target.compare_exchange(
-        core::ptr::null_mut(),
-        fresh,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
+    let made = match target.compare_exchange(core::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => fresh,
         Err(theirs) => {
             // SAFETY: `fresh` is this call's own box, which no one else was given.
@@ -229,11 +223,7 @@ impl Spans {
     /// Dropping the guard must happen before any later use of stale spans for IO. A driver
     /// writes into the bytes from another thread (the threads driver, the kernel), so a read
     /// of them that races a read in flight is a data race.
-    pub unsafe fn register(
-        name: &'static str,
-        base: NonNull<u8>,
-        len: usize,
-    ) -> Result<Registered, SpansFull> {
+    pub unsafe fn register(name: &'static str, base: NonNull<u8>, len: usize) -> Result<Registered, SpansFull> {
         // Bounded: each chunk of the table once, the first free slot taken; a chunk not yet
         // made is made, so only a table grown to its last chunk with every slot taken refuses.
         for n in 0..CHUNKS {
@@ -249,11 +239,7 @@ impl Spans {
                 let generation = u32::try_from(state >> 2).map_err(|_| SpansFull { name })?;
                 let index = u32::try_from(n * CHUNK + at).map_err(|_| SpansFull { name })?;
                 let filling = u64::from(generation) << 2 | FILLING;
-                if slot
-                    .state
-                    .compare_exchange(state, filling, Ordering::Acquire, Ordering::Relaxed)
-                    .is_err()
-                {
+                if slot.state.compare_exchange(state, filling, Ordering::Acquire, Ordering::Relaxed).is_err() {
                     continue;
                 }
                 // Pair with Slot::snapshot if it sees even one of these stores.
@@ -272,11 +258,7 @@ impl Spans {
 
     /// How many regions are registered now.
     pub fn registered() -> usize {
-        (0..CHUNKS)
-            .map_while(chunk)
-            .flatten()
-            .filter(|it| it.state.load(Ordering::Relaxed) & PHASE == LIVE)
-            .count()
+        (0..CHUNKS).map_while(chunk).flatten().filter(|it| it.state.load(Ordering::Relaxed) & PHASE == LIVE).count()
     }
 }
 
@@ -328,9 +310,9 @@ fn name_of(region: SpanRegion) -> String {
         // alloc: an error path.
         return format!("region {} (no slot of the registry)", region.slot);
     };
-    let Some((at, len)) = slot.snapshot(region.generation, || {
-        (slot.name.load(Ordering::Relaxed), slot.name_len.load(Ordering::Relaxed))
-    }) else {
+    let Some((at, len)) =
+        slot.snapshot(region.generation, || (slot.name.load(Ordering::Relaxed), slot.name_len.load(Ordering::Relaxed)))
+    else {
         // alloc: an error path.
         return format!(
             "region {}.{} (not registered now: given back, or never registered)",
@@ -432,9 +414,9 @@ pub(crate) fn read_run(
         // nothing else touches a read's span while it is in flight; no two spans of the run
         // overlap (checked above), so no two slices alias. The slices live only for this call.
         *slice = io::IoSliceMut::new(unsafe { core::slice::from_raw_parts_mut(span.at.as_ptr(), span.len) });
-        want = want.checked_add(span.len).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "read run length exceeds usize")
-        })?;
+        want = want
+            .checked_add(span.len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read run length exceeds usize"))?;
     }
     if !crate::valid_positional_span(at, want) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "read run exceeds i64::MAX"));
@@ -454,9 +436,7 @@ pub(crate) fn read_run(
                 }
                 io::IoSliceMut::advance_slices(&mut left, n);
             }
-            Err(error)
-                if error.kind() == io::ErrorKind::Interrupted && interrupted < crate::fs::INTERRUPTS =>
-            {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted && interrupted < crate::fs::INTERRUPTS => {
                 interrupted += 1;
             }
             Err(error) => return Err(error),
@@ -470,13 +450,7 @@ pub(crate) fn read_run(
 /// the span past the region's end, or, to
 /// bypass the page cache, an offset, address or length that is not a whole number of
 /// [`DIRECT_ALIGN`]. Every driver asks this before anything else, so each refuses the same.
-pub(crate) fn resolve(
-    span: &Span,
-    file: &FileName,
-    at: u64,
-    cache: Cache,
-    what: &str,
-) -> Result<Resolved, IoError> {
+pub(crate) fn resolve(span: &Span, file: &FileName, at: u64, cache: Cache, what: &str) -> Result<Resolved, IoError> {
     if !crate::valid_positional_span(at, span.len.to_usize()) {
         return Err(refusal(span, file, at, what, format_args!("file range exceeds i64::MAX")));
     }
@@ -485,9 +459,9 @@ pub(crate) fn resolve(
     };
     // A snapshot validates the pair. The registration contract keeps the
     // allocation alive for the entire effect after the lookup.
-    let Some((base, len)) = slot.snapshot(span.region.generation, || {
-        (slot.base.load(Ordering::Relaxed), slot.len.load(Ordering::Relaxed))
-    }) else {
+    let Some((base, len)) =
+        slot.snapshot(span.region.generation, || (slot.base.load(Ordering::Relaxed), slot.len.load(Ordering::Relaxed)))
+    else {
         return Err(refusal(span, file, at, what, format_args!("its region is not registered")));
     };
     let len = crate::wide_len(len);
@@ -497,18 +471,24 @@ pub(crate) fn resolve(
     if span.len == 0 {
         return Err(refusal(span, file, at, what, format_args!("an empty span")));
     }
-    let offset = usize::try_from(span.offset)
-        .map_err(|_| refusal(span, file, at, what, format_args!("offset exceeds usize")))?;
-    let start = base.addr().checked_add(offset)
-        .ok_or_else(|| refusal(span, file, at, what, format_args!("address overflow")))?;
+    let offset =
+        usize::try_from(span.offset).map_err(|_| refusal(span, file, at, what, format_args!("offset exceeds usize")))?;
+    let start =
+        base.addr().checked_add(offset).ok_or_else(|| refusal(span, file, at, what, format_args!("address overflow")))?;
     if cache == Cache::Bypassed {
         let align = DIRECT_ALIGN;
         if at % align != 0 || crate::wide_len(start) % align != 0 || u64::from(span.len) % align != 0 {
-            return Err(refusal(span, file, at, what, format_args!(
-                "bypassing the page cache takes an offset, address and length that are each a \
+            return Err(refusal(
+                span,
+                file,
+                at,
+                what,
+                format_args!(
+                    "bypassing the page cache takes an offset, address and length that are each a \
                  whole number of {align} bytes (blaze_core::spans::DIRECT_ALIGN); nothing goes \
                  through the cache instead"
-            )));
+                ),
+            ));
         }
     }
     match NonNull::new(base.with_addr(start)) {
@@ -521,13 +501,7 @@ pub(crate) fn resolve(
 /// holds its files' bytes itself): `bytes`, what the file holds from `at` on, copied into the
 /// span's first bytes, as many as fit, and how many that was. The span's bytes past them are
 /// left as they were. Refused as every driver refuses a span ([`resolve`]).
-pub fn read_into(
-    span: &Span,
-    file: &FileName,
-    at: u64,
-    cache: Cache,
-    bytes: &[u8],
-) -> Result<u32, IoError> {
+pub fn read_into(span: &Span, file: &FileName, at: u64, cache: Cache, bytes: &[u8]) -> Result<u32, IoError> {
     let resolved = resolve(span, file, at, cache, "reading")?;
     resolved.with_mut(|into| {
         let len = into.len().min(bytes.len());
@@ -542,17 +516,12 @@ pub fn read_into(
 /// A write from `span` carried out by a driver outside this crate: the span's bytes as they
 /// are now, copied, for the driver to put at `at` of `file`. Refused as every driver refuses a
 /// span ([`resolve`]).
-pub fn written_from(
-    span: &Span,
-    file: &FileName,
-    at: u64,
-    cache: Cache,
-) -> Result<cap::Vec<u8>, IoError>
-using alloc: Alloc<'_>
-{
+pub fn written_from(span: &Span, file: &FileName, at: u64, cache: Cache) -> Result<cap::Vec<u8>, IoError>
+using alloc: Alloc<'_> {
     let resolved = resolve(span, file, at, cache, "writing")?;
     // alloc: a model's driver keeps the bytes as its file's change; never a build's path.
-    resolved.with(|bytes| with alloc = alloc { cap::Vec::try_from_slice(bytes) })
+    resolved
+        .with(|bytes| with alloc = alloc { cap::Vec::try_from_slice(bytes) })
         .map_err(|why| refusal(span, file, at, "writing", format_args!("copying span: {why:?}")))
 }
 
@@ -595,8 +564,7 @@ impl Memory {
         let layout = Layout::from_size_align(len.max(1), align).map_err(|_| SpansFull { name })?;
         // SAFETY: the layout's size is at least one byte (`layout`).
         // alloc: a test's or a simulation's memory, once per region.
-        let at = NonNull::new(unsafe { alloc_zeroed(layout) })
-            .ok_or(SpansFull { name })?;
+        let at = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(SpansFull { name })?;
         let allocation = Allocation { at, layout };
         // SAFETY: the bytes were just allocated, are this `Memory`'s until it drops, and it drops
         // the registration before it frees them; the caller keeps the contract above.
@@ -643,8 +611,7 @@ impl Memory {
             return Err(IoError(format!("write {} bytes at {offset} outside {self:?}", bytes.len())));
         }
         // SAFETY: as in `read`, and `&mut self` is the one borrow of the memory here.
-        let into =
-            unsafe { core::slice::from_raw_parts_mut(self.allocation.at.as_ptr().add(offset), bytes.len()) };
+        let into = unsafe { core::slice::from_raw_parts_mut(self.allocation.at.as_ptr().add(offset), bytes.len()) };
         into.copy_from_slice(bytes);
         Ok(())
     }
@@ -678,8 +645,8 @@ impl fmt::Debug for Memory {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHUNK, Cache, DIRECT_ALIGN, FileName, Memory, Ordering, PHASE, RETIRED, Slot, Span, Spans,
-        live, resolve, written_from,
+        CHUNK, Cache, DIRECT_ALIGN, FileName, Memory, Ordering, PHASE, RETIRED, Slot, Span, Spans, live, resolve,
+        written_from,
     };
 
     fn name(it: &str) -> FileName {
@@ -792,15 +759,12 @@ mod tests {
         let block = crate::ok(usize::try_from(DIRECT_ALIGN));
         let len = crate::ok(u32::try_from(DIRECT_ALIGN));
         // SAFETY: no effect is asked on their spans.
-        let held: Vec<Memory> =
-            (0..200).map(|_| crate::ok(unsafe { Memory::new("one of many", block) })).collect();
+        let held: Vec<Memory> = (0..200).map(|_| crate::ok(unsafe { Memory::new("one of many", block) })).collect();
         assert!(Spans::registered() >= 200);
         assert!(held.iter().any(|it| crate::ok(usize::try_from(it.region().slot)) >= CHUNK), "none past a chunk");
         let spans: Vec<Span> = held.iter().map(|it| it.span(0, len)).collect();
-        let mut addrs: Vec<u64> = spans
-            .iter()
-            .map(|span| crate::ok(resolve(span, &file, 0, Cache::Kept, "read into")).addr())
-            .collect();
+        let mut addrs: Vec<u64> =
+            spans.iter().map(|span| crate::ok(resolve(span, &file, 0, Cache::Kept, "read into")).addr()).collect();
         addrs.sort_unstable();
         addrs.dedup();
         assert_eq!(addrs.len(), 200, "each region resolves to memory of its own");

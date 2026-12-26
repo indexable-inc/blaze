@@ -11,8 +11,8 @@ use blaze_own::{Alloc, Box, Erased, String, Vec, cap};
 use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Planted, Point, PointId, Tape, check, controls};
 
 use crate::{
-    CborPlant, Decoder, Encoder, Error, Event, Head, Limits, Reader, StreamError, StreamWhat, major,
-    must_err, must_ok, read_in, to_vec_in, why, write_into_planted,
+    CborPlant, Decoder, Encoder, Error, Event, Head, Limits, Reader, StreamError, StreamWhat, major, must_err, must_ok,
+    read_in, to_vec_in, why, write_into_planted,
 };
 
 fn hex(text: &str) -> cap::Vec<u8> using alloc: Alloc<'_> {
@@ -103,15 +103,40 @@ fn appendix_a_reads_and_writes_back() {
         ("64f0908591", Value::from_in(&"\u{10151}", alloc)),
         ("80", Value::List(Vec::new_in(alloc))),
         ("83010203", Value::from_in(&[1, 2, 3], alloc)),
-        ("8301820203820405", Value::from_in(&[Value::from_in(&1, alloc), Value::from_in(&[2, 3], alloc), Value::from_in(&[4, 5], alloc)], alloc)),
+        (
+            "8301820203820405",
+            Value::from_in(
+                &[Value::from_in(&1, alloc), Value::from_in(&[2, 3], alloc), Value::from_in(&[4, 5], alloc)],
+                alloc,
+            ),
+        ),
         (
             "98190102030405060708090a0b0c0d0e0f101112131415161718181819",
-            Value::from_in(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25], alloc),
+            Value::from_in(
+                &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25],
+                alloc,
+            ),
         ),
         ("a0", Value::Map(Map::new_in(alloc))),
-        ("a26161016162820203", map_value(alloc, [("a", Value::from_in(&1, alloc)), ("b", Value::from_in(&[2, 3], alloc))])),
-        ("826161a161626163", Value::from_in(&[Value::from_in(&"a", alloc), map_value(alloc, [("b", Value::from_in(&"c", alloc))])], alloc)),
-        ("a56161614161626142616361436164614461656145", map_value(alloc, [("a", "A"), ("b", "B"), ("c", "C"), ("d", "D"), ("e", "E")].map(|(k, v)| (k, Value::from_in(&v, alloc))))),
+        (
+            "a26161016162820203",
+            map_value(alloc, [("a", Value::from_in(&1, alloc)), ("b", Value::from_in(&[2, 3], alloc))]),
+        ),
+        (
+            "826161a161626163",
+            Value::from_in(
+                &[Value::from_in(&"a", alloc), map_value(alloc, [("b", Value::from_in(&"c", alloc))])],
+                alloc,
+            ),
+        ),
+        (
+            "a56161614161626142616361436164614461656145",
+            map_value(
+                alloc,
+                [("a", "A"), ("b", "B"), ("c", "C"), ("d", "D"), ("e", "E")]
+                    .map(|(k, v)| (k, Value::from_in(&v, alloc))),
+            ),
+        ),
     ];
     with alloc = alloc {
         for (text, value) in ints {
@@ -187,7 +212,10 @@ fn each_deterministic_rule_refuses_its_breach() {
     assert_eq!(refused("ff", alloc), Error { at: 0, why: why::INDEFINITE });
     // Keys in their encodings' bytewise order, the shorter first, none twice.
     let ordered = [0xa2, 0x61, b'b', 1, 0x62, b'a', b'a', 2];
-    assert_eq!(read(&ordered, alloc), map_value(alloc, [("b", Value::from_in(&1, alloc)), ("aa", Value::from_in(&2, alloc))]));
+    assert_eq!(
+        read(&ordered, alloc),
+        map_value(alloc, [("b", Value::from_in(&1, alloc)), ("aa", Value::from_in(&2, alloc))])
+    );
     let reversed = map_value(alloc, [("aa", Value::from_in(&2, alloc)), ("b", Value::from_in(&1, alloc))]);
     assert_eq!(to_vec_in(&reversed, alloc).as_slice(), ordered.as_slice());
     assert_eq!(refused("a2 626161 02 6162 01", alloc), Error { at: 5, why: why::KEY_ORDER });
@@ -200,10 +228,20 @@ fn each_deterministic_rule_refuses_its_breach() {
     assert_eq!(refused("fb47efffffe0000000", alloc), Error { at: 0, why: why::FLOAT_NOT_SHORTEST });
     assert_eq!(refused("f97e01", alloc), Error { at: 0, why: why::NAN_NOT_CANONICAL });
     assert_eq!(refused("f9fe00", alloc), Error { at: 0, why: why::NAN_NOT_CANONICAL });
-    assert_eq!(to_vec_in(&Value::from_in(&f64::from_bits(0x7ff8_0000_0000_0001), alloc), alloc).as_slice(), [0xf9, 0x7e, 0x00].as_slice(), "every NaN is one");
-    assert_eq!(to_vec_in(&Value::from_in(&1.0e-7, alloc), alloc).as_slice(), [0xfb, 0x3e, 0x7a, 0xd7, 0xf2, 0x9a, 0xbc, 0xaf, 0x48].as_slice());
+    assert_eq!(
+        to_vec_in(&Value::from_in(&f64::from_bits(0x7ff8_0000_0000_0001), alloc), alloc).as_slice(),
+        [0xf9, 0x7e, 0x00].as_slice(),
+        "every NaN is one"
+    );
+    assert_eq!(
+        to_vec_in(&Value::from_in(&1.0e-7, alloc), alloc).as_slice(),
+        [0xfb, 0x3e, 0x7a, 0xd7, 0xf2, 0x9a, 0xbc, 0xaf, 0x48].as_slice()
+    );
     assert_eq!(to_vec_in(&Value::from_in(&0.5f32, alloc), alloc).as_slice(), [0xf9, 0x38, 0x00].as_slice());
-    assert_eq!(to_vec_in(&Value::from_in(&f64::from(f32::MIN_POSITIVE), alloc), alloc).as_slice(), [0xfa, 0x00, 0x80, 0x00, 0x00].as_slice());
+    assert_eq!(
+        to_vec_in(&Value::from_in(&f64::from(f32::MIN_POSITIVE), alloc), alloc).as_slice(),
+        [0xfa, 0x00, 0x80, 0x00, 0x00].as_slice()
+    );
     // One value, then the end.
     assert_eq!(refused("0000", alloc), Error { at: 1, why: why::BYTES_AFTER });
     assert_eq!(refused("", alloc), Error { at: 0, why: why::END_AT_VALUE });
@@ -277,12 +315,11 @@ fn check_agrees_with_the_reader() {
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     let inputs = [
-        "00", "17", "1818", "3bfffffffffffffffe", "f4", "f5", "f6", "f97e00", "f93800", "fb3e7ad7f29abcaf48",
-        "40", "4401020304", "60", "6449455446", "80", "83010203", "a0", "a2 6162 01 626161 02",
-        "a1 6161 81 a1 6162 f6", "1817", "5800", "9800", "b800", "1c", "5fff", "bfff", "ff", "9fff",
-        "a2 626161 02 6162 01", "a2 6161 01 6161 02", "a201020304", "fa3f800000", "f97e01", "c11a514b67b0",
-        "f7", "3bffffffffffffffff", "0000", "", "9affffffff00", "a2616100", "62c3", "61ff", "1903",
-        "a16161",
+        "00", "17", "1818", "3bfffffffffffffffe", "f4", "f5", "f6", "f97e00", "f93800", "fb3e7ad7f29abcaf48", "40",
+        "4401020304", "60", "6449455446", "80", "83010203", "a0", "a2 6162 01 626161 02", "a1 6161 81 a1 6162 f6",
+        "1817", "5800", "9800", "b800", "1c", "5fff", "bfff", "ff", "9fff", "a2 626161 02 6162 01",
+        "a2 6161 01 6161 02", "a201020304", "fa3f800000", "f97e01", "c11a514b67b0", "f7", "3bffffffffffffffff", "0000",
+        "", "9affffffff00", "a2616100", "62c3", "61ff", "1903", "a16161",
     ];
     with alloc = alloc {
         for limits in [Limits::DEFAULT, Limits { most_depth: 1, most_bytes: 4 }] {
@@ -617,7 +654,11 @@ fn events_stream_both_ways() {
         assert_eq!(must_err(e.event(&Event::Null), "reject invalid event").what, StreamWhat::KeyDue);
         must_ok(e.event(&Event::Key("b")), "encode event");
         must_ok(e.event(&Event::Null), "encode event");
-        assert_eq!(must_err(e.event(&Event::Key("a")), "reject invalid event").what, StreamWhat::KeyOrder, "refused, not moved");
+        assert_eq!(
+            must_err(e.event(&Event::Key("a")), "reject invalid event").what,
+            StreamWhat::KeyOrder,
+            "refused, not moved"
+        );
         assert_eq!(must_err(e.event(&Event::Key("b")), "reject invalid event").what, StreamWhat::KeyTwice);
         assert_eq!(must_err(e.event(&Event::EndMap), "reject invalid event").what, StreamWhat::TooFew);
         assert_eq!(must_err(e.event(&Event::EndList), "reject invalid event").what, StreamWhat::Unbalanced);
@@ -663,7 +704,9 @@ fn draw_value<'a>(tape: &Tape, depth: u32, alloc: Alloc<'a>) -> Value<Alloc<'a>>
         }
         _ => {
             let mut map = Map::new_in(alloc);
-            for (key, value) in tape.vec(0..=4, "map", |t| (t.text_from("ab", 0..=3, "key"), draw_value(t, depth - 1, alloc))) {
+            for (key, value) in
+                tape.vec(0..=4, "map", |t| (t.text_from("ab", 0..=3, "key"), draw_value(t, depth - 1, alloc)))
+            {
                 map.insert(String::from_str_in(&key, alloc), value);
             }
             Value::Map(map)
@@ -677,12 +720,10 @@ fn round_trip<'a>(tape: &Tape, alloc: Alloc<'a>, plant: impl Planted<CborPlant>)
     let v = draw_value(tape, 3, alloc);
     with alloc = alloc {
         let mut bytes = cap::Vec::new();
-        write_into_planted(&v, alloc, plant, |head, payload| {
-            with alloc = alloc {
-                bytes.reserve(head.as_bytes().len().saturating_add(payload.len()));
-                bytes.extend_from_slice(head.as_bytes());
-                bytes.extend_from_slice(payload);
-            }
+        write_into_planted(&v, alloc, plant, |head, payload| with alloc = alloc {
+            bytes.reserve(head.as_bytes().len().saturating_add(payload.len()));
+            bytes.extend_from_slice(head.as_bytes());
+            bytes.extend_from_slice(payload);
         });
         // `check` takes what was written, as the reader below must (and refuses a planted breach
         // with the reader's error).
@@ -690,9 +731,13 @@ fn round_trip<'a>(tape: &Tape, alloc: Alloc<'a>, plant: impl Planted<CborPlant>)
             .and_then(|()| read_in(bytes.as_slice(), Limits::SHIPPED, alloc))
         {
             Ok(back) => back,
-            Err(error) => return Err(Broken::Oracle(TripBroken::Unread {
-                value: v, bytes: Box::from_slice_in(bytes.as_slice(), alloc), error,
-            })),
+            Err(error) => {
+                return Err(Broken::Oracle(TripBroken::Unread {
+                    value: v,
+                    bytes: Box::from_slice_in(bytes.as_slice(), alloc),
+                    error,
+                }))
+            }
         };
         let canonical = |x: &Value<Alloc<'_>>| to_vec_in(x, alloc);
         if canonical(&back) != bytes.as_slice() || (!has_nan(&v) && back != v) {
@@ -700,8 +745,8 @@ fn round_trip<'a>(tape: &Tape, alloc: Alloc<'a>, plant: impl Planted<CborPlant>)
         }
         let mut out = Vec::new_in(alloc);
         let mut encoder = Encoder::new_in(&mut out, alloc);
-        let mut decoder =
-            Decoder::new_in(bytes.as_slice(), Limits::SHIPPED, alloc).map_err(|error| Broken::Oracle(TripBroken::Decoder { error }))?;
+        let mut decoder = Decoder::new_in(bytes.as_slice(), Limits::SHIPPED, alloc)
+            .map_err(|error| Broken::Oracle(TripBroken::Decoder { error }))?;
         while let Some(item) = decoder.next().map_err(|error| Broken::Oracle(TripBroken::Decoder { error }))? {
             encoder.event(&item.event).map_err(|error| Broken::Oracle(TripBroken::Encoder { error }))?;
         }

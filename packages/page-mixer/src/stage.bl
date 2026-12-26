@@ -5,16 +5,30 @@ pub type Event = (u32, f64, f64, f64, f64);
 // One game frame can include every member of a 520-enemy swarm.
 const CAP: usize = 640;
 pub type Stage(
-    data: [[f64;5]; CAP], used: usize, beds: [(f64,f64);8],
-    pressed: usize, until: [f64;48], pub tear: f64, pub time: f64,
-    pub pin: bool, pub pouring: bool, pub reduced: bool,
+    data: [[f64; 5]; CAP],
+    used: usize,
+    beds: [(f64, f64); 8],
+    pressed: usize,
+    until: [f64; 48],
+    pub tear: f64,
+    pub time: f64,
+    pub pin: bool,
+    pub pouring: bool,
+    pub reduced: bool,
 )
 
 impl Stage {
     pub const ZERO: Self = Self {
-        data: [[0.0;5]; CAP], used: 0, beds: [(0.0,0.0);8],
-        pressed: 0, until: [0.0;48], tear: 0.0, time: 0.0,
-        pin: false, pouring: false, reduced: false,
+        data: [[0.0; 5]; CAP],
+        used: 0,
+        beds: [(0.0, 0.0); 8],
+        pressed: 0,
+        until: [0.0; 48],
+        tear: 0.0,
+        time: 0.0,
+        pin: false,
+        pouring: false,
+        reduced: false,
     };
 
     pub fn press(mut self, id: usize, t: f64) {
@@ -29,63 +43,88 @@ impl Stage {
 
     pub fn touch(mut self, id: usize, t: f64) {
         if id > 0 && t.is_finite() {
-            if let Some(end) = self.until.get_mut(id) { *end = t + 5.0; }
+            if let Some(end) = self.until.get_mut(id) {
+                *end = t + 5.0;
+            }
         }
     }
 
     pub fn gate(self, id: usize, t: f64) -> f64 {
-        if id == 0 || !t.is_finite() { return 0.0; }
-        if self.pressed == id { return 1.0; }
-        self.until.get(id).map_or(0.0, |end| (*end-t).clamp(0.0,1.0))
+        if id == 0 || !t.is_finite() {
+            return 0.0;
+        }
+        if self.pressed == id {
+            return 1.0;
+        }
+        self.until.get(id).map_or(0.0, |end| (*end - t).clamp(0.0, 1.0))
     }
 
     pub fn send(mut self, event: Event) {
-        let (kind,a,b,c,d) = event;
+        let (kind, a, b, c, d) = event;
         if let Some(slot) = self.data.get_mut(self.used) {
-            *slot = [kind as f64,a,b,c,d];
+            *slot = [kind as f64, a, b, c, d];
             self.used += 1;
         }
     }
 
     pub fn bed(mut self, kind: u32, level: f64, pitch: f64) {
-        if !(10..=17).contains(&kind) { return; }
+        if !(10..=17).contains(&kind) {
+            return;
+        }
         let v = if level < 0.004 { 0.0 } else { level };
-        let Some(last) = self.beds.get_mut((kind-10) as usize) else { return; };
-        if (last.0-v).abs() < 0.004 && (last.1-pitch).abs() < 0.05 && (last.0>0.0)==(v>0.0) { return; }
-        *last = (v,pitch);
-        self.send((kind,v,pitch,0.0,0.0));
+        let Some(last) = self.beds.get_mut((kind - 10) as usize) else {
+            return;
+        };
+        if (last.0 - v).abs() < 0.004 && (last.1 - pitch).abs() < 0.05 && (last.0 > 0.0) == (v > 0.0) {
+            return;
+        }
+        *last = (v, pitch);
+        self.send((kind, v, pitch, 0.0, 0.0));
     }
 
     pub fn hush(mut self) {
         self.used = 0;
-        self.beds.fill((0.0,0.0));
+        self.beds.fill((0.0, 0.0));
         self.pressed = 0;
         self.until.fill(0.0);
-        self.send((18,0.0,0.0,0.0,0.0));
+        self.send((18, 0.0, 0.0, 0.0, 0.0));
     }
 
     pub fn leave(mut self, id: usize) {
         match id {
-            1 => { self.bed(16,0.0,0.0); self.bed(17,0.0,0.0); }
-            6 => { self.bed(12,0.0,0.0); self.bed(15,0.0,0.0); self.pin = false; self.tear = 0.0; }
-            8 => self.bed(14,0.0,0.0),
-            22 => { self.pouring = false; self.bed(13,0.0,0.0); }
+            1 => {
+                self.bed(16, 0.0, 0.0);
+                self.bed(17, 0.0, 0.0);
+            }
+            6 => {
+                self.bed(12, 0.0, 0.0);
+                self.bed(15, 0.0, 0.0);
+                self.pin = false;
+                self.tear = 0.0;
+            }
+            8 => self.bed(14, 0.0, 0.0),
+            22 => {
+                self.pouring = false;
+                self.bed(13, 0.0, 0.0);
+            }
             _ => {}
         }
     }
 
     pub fn slider(mut self, min: f64, max: f64, old: f64, new: f64) {
         if old != new && min < max && new.is_finite() {
-            self.send((6,0.22,1.3-0.6*(new-min)/(max-min),0.0,0.0));
+            self.send((6, 0.22, 1.3 - 0.6 * (new - min) / (max - min), 0.0, 0.0));
         }
     }
 
-    pub fn words(self) -> usize { self.data.as_ptr() as usize }
+    pub fn words(self) -> usize {
+        self.data.as_ptr() as usize
+    }
 
     pub fn take(mut self) -> usize {
         let n = self.used;
         self.used = 0;
-        n*5
+        n * 5
     }
 }
 
@@ -114,6 +153,6 @@ mod tests {
         stage.bed(16, 0.001, 0.0);
         stage.bed(16, 0.0, 0.0);
         assert_eq!(stage.take(), 5);
-        assert_eq!(stage.data[0], [16.0,0.0,0.0,0.0,0.0]);
+        assert_eq!(stage.data[0], [16.0, 0.0, 0.0, 0.0, 0.0]);
     }
 }

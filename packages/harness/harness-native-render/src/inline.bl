@@ -134,7 +134,9 @@ impl From<Refused> for TargetError {
 impl core::fmt::Display for TargetError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::NotAComponent { name } => write!(f, "<{name}> is not an inline component ({MODULE} has no such entity)"),
+            Self::NotAComponent { name } => {
+                write!(f, "<{name}> is not an inline component ({MODULE} has no such entity)")
+            }
             Self::Refused(why) => core::fmt::Display::fmt(why, f),
         }
     }
@@ -202,7 +204,10 @@ pub fn icon(w: WorldRef<'_>, tag: &Tag, dark: bool) -> ChipIcon {
         return match opens {
             Some(loc) if sr.file_icon => ChipIcon::Drawing(files::drawing(files::kind_at(&loc, sr.folder))),
             None if sr.file_icon => unknown(),
-            Some(_) | None => ChipIcon::Glyph(sr.glyph.as_str().to_owned(), s.try_cloned::<&Fill>().map_or(quiet, |f| ink_of(f, dark))),
+            Some(_) | None => ChipIcon::Glyph(
+                sr.glyph.as_str().to_owned(),
+                s.try_cloned::<&Fill>().map_or(quiet, |f| ink_of(f, dark)),
+            ),
         };
     }
     match opens {

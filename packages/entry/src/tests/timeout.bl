@@ -3,10 +3,14 @@ use core::time::Duration;
 use blaze_core::wait::Deadline;
 use blaze_sim::{Broke, Config, Tape, check, control};
 
-use blaze_runtime::cx::{CancelSource, TimeoutError, with_timeout, with_timeout_or_none};
-use blaze_stop::Stopped;
-use blaze_runtime::{Plant, io::{Io, Limits, SimWorld}, mem::{TASK_FRAME, format_in}};
 use blaze_clock::SleepError;
+use blaze_runtime::cx::{CancelSource, TimeoutError, with_timeout, with_timeout_or_none};
+use blaze_runtime::{
+    Plant,
+    io::{Io, Limits, SimWorld},
+    mem::{TASK_FRAME, format_in},
+};
+use blaze_stop::Stopped;
 
 /// Deterministic `blaze_sim` model check for `with_timeout` and `with_timeout_or_none`:
 /// verifies monotonic deadline narrowing (`min(parent, now + dur)`), exact `TimeoutError`
@@ -19,9 +23,8 @@ fn timeout_monotonic_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let advance_before_ms = *tape.one_of(&[0u64, 5, 25, 120], "advance_before_ms");
 
     let io = Io::planted(blaze_core::testing::os(), SimWorld::new(seed, Limits::USUAL), plant);
-    let root = io
-        .cx(Duration::from_secs(60), TASK_FRAME)
-        .map_err(|e| Broke::Oracle(alloc::format!("root cx failed: {}", e)))?;
+    let root =
+        io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|e| Broke::Oracle(alloc::format!("root cx failed: {}", e)))?;
     let clock = blaze_clock::Clock::need(&io)
         .map_err(|e| Broke::Oracle(format_in!(root.frame(), "missing clock: {}", e).as_str().into()))?;
 
@@ -75,8 +78,7 @@ fn timeout_monotonic_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 
     if expected_deadline.passed(now_before) {
         match res {
-            Err(TimeoutError::Elapsed { parent_tighter, .. })
-                if parent_tighter == expected_parent_tighter => {}
+            Err(TimeoutError::Elapsed { parent_tighter, .. }) if parent_tighter == expected_parent_tighter => {}
             other => {
                 return Err(Broke::Oracle(
                     format_in!(
@@ -88,8 +90,7 @@ fn timeout_monotonic_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 ));
             }
         }
-    } else if now_before.saturating_add(Duration::from_millis(work_ms)) > expected_deadline.get()
-    {
+    } else if now_before.saturating_add(Duration::from_millis(work_ms)) > expected_deadline.get() {
         match res {
             Err(TimeoutError::Elapsed { at, parent_tighter, .. })
                 if at == expected_deadline.get() && parent_tighter == expected_parent_tighter => {}
@@ -104,16 +105,11 @@ fn timeout_monotonic_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 ));
             }
         }
-    } else if now_before.saturating_add(Duration::from_millis(work_ms)) < expected_deadline.get()
-        && res != Ok(77u32)
-    {
+    } else if now_before.saturating_add(Duration::from_millis(work_ms)) < expected_deadline.get() && res != Ok(77u32) {
         return Err(Broke::Oracle(
-            format_in!(
-                root.frame(),
-                "work finishing before {expected_deadline:?} must succeed, got {res:?}"
-            )
-            .as_str()
-            .into(),
+            format_in!(root.frame(), "work finishing before {expected_deadline:?} must succeed, got {res:?}")
+                .as_str()
+                .into(),
         ));
     }
 
@@ -157,12 +153,9 @@ fn timeout_monotonic_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     });
     if quick_ok != Some(42u32) {
         return Err(Broke::Oracle(
-            format_in!(
-                root.frame(),
-                "with_timeout_or_none quick op expected Some(42), got {quick_ok:?}"
-            )
-            .as_str()
-            .into(),
+            format_in!(root.frame(), "with_timeout_or_none quick op expected Some(42), got {quick_ok:?}")
+                .as_str()
+                .into(),
         ));
     }
 
@@ -188,11 +181,5 @@ fn with_timeout_dst_is_monotonic_and_maps_errors_losslessly() {
 
 #[test]
 fn with_timeout_dst_negative_control_catches_widening_deadline() {
-    control(
-        Config::cases(300),
-        Plant::None,
-        Plant::UntilWidens,
-        "widened",
-        timeout_monotonic_schedule,
-    );
+    control(Config::cases(300), Plant::None, Plant::UntilWidens, "widened", timeout_monotonic_schedule);
 }

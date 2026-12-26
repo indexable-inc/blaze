@@ -1,6 +1,12 @@
 //! `poll`, the wait on descriptors of every Unix.
 
-use blaze_sys::{Errno, Timespec, posix::{io::{PollFd, poll}, types::nfds_t}};
+use blaze_sys::{
+    Errno, Timespec,
+    posix::{
+        io::{PollFd, poll},
+        types::nfds_t,
+    },
+};
 use std::{io, time::Duration};
 
 use super::{Clock, Deadline, Once, WaitError, Waited, until};
@@ -14,9 +20,8 @@ pub fn readable(
     deadline: Option<Deadline>,
     clock: &impl Clock,
 ) -> Result<Waited<usize>, WaitError> {
-    nfds_t::try_from(fds.len()).map_err(|_| {
-        WaitError::io(what, io::Error::new(io::ErrorKind::InvalidInput, "too many descriptors"))
-    })?;
+    nfds_t::try_from(fds.len())
+        .map_err(|_| WaitError::io(what, io::Error::new(io::ErrorKind::InvalidInput, "too many descriptors")))?;
     until(what, clock, deadline, |left| {
         let timeout = left.map(|left| {
             // Rounded up, so a wait shorter than a millisecond is not a spin.
@@ -34,4 +39,3 @@ pub fn readable(
         }
     })
 }
-

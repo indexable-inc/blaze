@@ -210,10 +210,7 @@ impl EventSink {
                 Event::Token { kind, .. } => Some(*kind),
                 // A lazy node is a balanced `{ ... }`.
                 Event::Lazy { .. } => Some(SyntaxKind::R_CURLY),
-                Event::Start { .. }
-                | Event::Finish
-                | Event::FloatSplitHack { .. }
-                | Event::Error { .. } => None,
+                Event::Start { .. } | Event::Finish | Event::FloatSplitHack { .. } | Event::Error { .. } => None,
             })
             .or(self.previous)
     }
@@ -251,10 +248,7 @@ impl Sink for EventSink {
 
     fn abandon(&mut self, mark: u32, _at: u32) {
         if !self.overflowed && self.events.len().checked_sub(1) == Some(crate::wide(mark)) {
-            assert!(matches!(
-                self.events.pop(),
-                Some(Event::Start { kind: TOMBSTONE, forward_parent: None })
-            ));
+            assert!(matches!(self.events.pop(), Some(Event::Start { kind: TOMBSTONE, forward_parent: None })));
         }
     }
 

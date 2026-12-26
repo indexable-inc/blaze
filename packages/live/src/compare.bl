@@ -25,13 +25,18 @@ pub(crate) fn same(module: &str, program: &str) -> Result<(), Difference> {
         let (module_fact, program_fact) = (a.map(split), b.map(split));
         let name = module_fact.or(program_fact).map_or("", |fact| fact.0);
         let (Some((theirs_name, theirs)), Some((ours_name, ours))) = (module_fact, program_fact) else {
-            return Err(Difference { name: name.into(), module: module_fact.map(|f| f.1.into()), program: program_fact.map(|f| f.1.into()) });
+            return Err(Difference {
+                name: name.into(),
+                module: module_fact.map(|f| f.1.into()),
+                program: program_fact.map(|f| f.1.into()),
+            });
         };
         if theirs_name == ours_name {
             return Err(Difference { name: name.into(), module: Some(theirs.into()), program: Some(ours.into()) });
         }
         // A field that only one side has moves all lines after it.
-        let elsewhere = |text: &str, name: &str| text.lines().map(split).find(|fact| fact.0 == name).map(|fact| fact.1.to_owned());
+        let elsewhere =
+            |text: &str, name: &str| text.lines().map(split).find(|fact| fact.0 == name).map(|fact| fact.1.to_owned());
         let in_program = elsewhere(program, theirs_name);
         return Err(if in_program.is_none() {
             Difference { name: theirs_name.into(), module: Some(theirs.into()), program: None }
@@ -50,7 +55,9 @@ impl fmt::Display for Difference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = &self.name;
         match (&self.module, &self.program) {
-            (Some(module), Some(program)) => write!(f, "`{name}` is `{module}` in the module, and the program has `{program}`"),
+            (Some(module), Some(program)) => {
+                write!(f, "`{name}` is `{module}` in the module, and the program has `{program}`")
+            }
             (Some(module), None) => write!(f, "the module has `{name}: {module}`, and the program does not"),
             (None, Some(program)) => write!(f, "the program has `{name}: {program}`, and the module does not"),
             (None, None) => write!(f, "the descriptions of the module and the program differ"),
@@ -73,7 +80,10 @@ mod tests {
     fn a_difference_shows_both_sides() {
         assert_eq!(same(WORLD, WORLD), Ok(()));
         let speed = told(&WORLD.replace("f32", "i32"));
-        assert!(speed.starts_with("`state::World.speed` is `i32 at 4` in the module, and the program has `f32 at 4`."), "{speed}");
+        assert!(
+            speed.starts_with("`state::World.speed` is `i32 at 4` in the module, and the program has `f32 at 4`."),
+            "{speed}"
+        );
     }
 
     #[test]

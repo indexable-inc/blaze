@@ -8,13 +8,17 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use syntax::{AstNode, Edition, LexedStr, SyntaxKind, ast::{self, HasGenericArgs, HasLoopBody, HasName, HasVisibility}};
-
-use crate::analyze::LineIndex;
-use super::{
-    BasicBlock, BlockId, PureStmt, SmCfg, Terminator, UnwrapMode, to_pascal_case,
-    effects::{contains_effect, extract_effect_expr, extract_simple_ident, find_nested_effect},
+use syntax::{
+    AstNode, Edition, LexedStr, SyntaxKind,
+    ast::{self, HasGenericArgs, HasLoopBody, HasName, HasVisibility},
 };
+
+use super::{
+    BasicBlock, BlockId, PureStmt, SmCfg, Terminator, UnwrapMode,
+    effects::{contains_effect, extract_effect_expr, extract_simple_ident, find_nested_effect},
+    to_pascal_case,
+};
+use crate::analyze::LineIndex;
 
 struct CfgBuilder<'a> {
     source: &'a LineIndex,
@@ -88,11 +92,7 @@ impl<'a> CfgBuilder<'a> {
         for stmt in stmt_list.statements() {
             self.lower_stmt(&stmt)?;
         }
-        if let Some(tail) = stmt_list.tail_expr() {
-            self.lower_tail_expr(&tail)
-        } else {
-            Some(None)
-        }
+        if let Some(tail) = stmt_list.tail_expr() { self.lower_tail_expr(&tail) } else { Some(None) }
     }
 
     /// Lower a block whose result is discarded (`if`/`else` stmt branch, `while`/`loop`/`for` body):
@@ -101,11 +101,7 @@ impl<'a> CfgBuilder<'a> {
     fn lower_unit_block(&mut self, block: &ast::BlockExpr) -> Option<()> {
         if let Some(tail) = self.lower_block(block)? {
             if !tail.is_empty() && tail != "()" {
-                let code = if tail.ends_with('}') || tail.ends_with(';') {
-                    tail
-                } else {
-                    format!("{tail};")
-                };
+                let code = if tail.ends_with('}') || tail.ends_with(';') { tail } else { format!("{tail};") };
                 self.push_stmt(PureStmt { code, defined_var: None, is_mut: false, var_type: None })?;
             }
         }
@@ -115,10 +111,7 @@ impl<'a> CfgBuilder<'a> {
     fn lower_stmt(&mut self, stmt: &ast::Stmt) -> Option<()> {
         match stmt {
             ast::Stmt::LetStmt(let_stmt) => {
-                let pat_txt = let_stmt
-                    .pat()
-                    .map(|p| p.syntax().text().to_string())
-                    .unwrap_or_else(|| "_".to_owned());
+                let pat_txt = let_stmt.pat().map(|p| p.syntax().text().to_string()).unwrap_or_else(|| "_".to_owned());
                 let is_mut = pat_txt.trim_start().starts_with("mut ");
                 let simple_var = extract_simple_ident(&pat_txt);
                 let explicit_ty = let_stmt.ty().map(|t| t.syntax().text().to_string().trim().to_owned());
@@ -257,7 +250,9 @@ impl<'a> CfgBuilder<'a> {
                                 let tmp = format!("__iflet_{}", self.suspend_count);
                                 let tmp_ty = match unwrap_mode {
                                     UnwrapMode::Raw => effect.kind.event_payload_type().to_owned(),
-                                    UnwrapMode::TryPropagate | UnwrapMode::UnwrapOrPanic | UnwrapMode::UnwrapOrDefault => effect.kind.ok_payload_type().to_owned(),
+                                    UnwrapMode::TryPropagate
+                                    | UnwrapMode::UnwrapOrPanic
+                                    | UnwrapMode::UnwrapOrDefault => effect.kind.ok_payload_type().to_owned(),
                                 };
                                 let pat = let_expr
                                     .pat()
@@ -330,7 +325,9 @@ impl<'a> CfgBuilder<'a> {
                         let tmp = format!("__match_{}", self.suspend_count);
                         let tmp_ty = match unwrap_mode {
                             UnwrapMode::Raw => effect.kind.event_payload_type().to_owned(),
-                            UnwrapMode::TryPropagate | UnwrapMode::UnwrapOrPanic | UnwrapMode::UnwrapOrDefault => effect.kind.ok_payload_type().to_owned(),
+                            UnwrapMode::TryPropagate | UnwrapMode::UnwrapOrPanic | UnwrapMode::UnwrapOrDefault => {
+                                effect.kind.ok_payload_type().to_owned()
+                            }
                         };
                         let resume = self.new_block();
                         let sidx = self.suspend_count;
@@ -468,12 +465,7 @@ impl<'a> CfgBuilder<'a> {
                     is_mut: true,
                     var_type: Some("Vec<String>".to_owned()),
                 })?;
-                self.push_stmt(PureStmt {
-                    code: reverse,
-                    defined_var: None,
-                    is_mut: false,
-                    var_type: None,
-                })?;
+                self.push_stmt(PureStmt { code: reverse, defined_var: None, is_mut: false, var_type: None })?;
 
                 let header_bb = self.new_block();
                 let body_bb = self.new_block();
@@ -481,11 +473,7 @@ impl<'a> CfgBuilder<'a> {
 
                 self.finish_with(Terminator::Goto(header_bb))?;
                 self.cur = header_bb;
-                self.finish_with(Terminator::Branch {
-                    cond: loop_cond,
-                    then_bb: body_bb,
-                    else_bb: exit_bb,
-                })?;
+                self.finish_with(Terminator::Branch { cond: loop_cond, then_bb: body_bb, else_bb: exit_bb })?;
 
                 self.loop_stack.push((header_bb, exit_bb));
                 self.cur = body_bb;
@@ -547,7 +535,9 @@ impl<'a> CfgBuilder<'a> {
                     let tmp = format!("__eff_{}", self.suspend_count);
                     let tmp_ty = match unwrap_mode {
                         UnwrapMode::Raw => effect.kind.event_payload_type().to_owned(),
-                        UnwrapMode::TryPropagate | UnwrapMode::UnwrapOrPanic | UnwrapMode::UnwrapOrDefault => effect.kind.ok_payload_type().to_owned(),
+                        UnwrapMode::TryPropagate | UnwrapMode::UnwrapOrPanic | UnwrapMode::UnwrapOrDefault => {
+                            effect.kind.ok_payload_type().to_owned()
+                        }
                     };
                     let mut spliced = splice_effect(expr.syntax(), inner_range, &tmp)?;
                     spliced.push(';');
@@ -580,7 +570,9 @@ impl<'a> CfgBuilder<'a> {
             let tmp = format!("__tail_{}", self.suspend_count);
             let ty = match unwrap_mode {
                 UnwrapMode::Raw => effect.kind.event_payload_type().to_owned(),
-                UnwrapMode::TryPropagate | UnwrapMode::UnwrapOrPanic | UnwrapMode::UnwrapOrDefault => effect.kind.ok_payload_type().to_owned(),
+                UnwrapMode::TryPropagate | UnwrapMode::UnwrapOrPanic | UnwrapMode::UnwrapOrDefault => {
+                    effect.kind.ok_payload_type().to_owned()
+                }
             };
             let resume = self.new_block();
             let sidx = self.suspend_count;
@@ -641,11 +633,29 @@ fn detect_mutations_in_code(code: &str, mut_vars: &mut BTreeSet<String>) -> Opti
             let assigned = (next == "=" && !matches!(second, "=" | ">"))
                 || (matches!(next, "+" | "-" | "*" | "/" | "%" | "|" | "&" | "^") && second == "=")
                 || (matches!(next, "<" | ">") && second == next && lookahead.next() == Some("="));
-            let mutated = next == "." && matches!(second,
-                "push" | "push_str" | "insert" | "remove" | "clear" | "extend" | "sort"
-                | "sort_by" | "sort_by_key" | "sort_unstable" | "sort_unstable_by"
-                | "sort_unstable_by_key" | "get_mut" | "poll" | "next" | "gen" | "gen_range"
-                | "gen_bool" | "gen_ratio")
+            let mutated = next == "."
+                && matches!(
+                    second,
+                    "push"
+                        | "push_str"
+                        | "insert"
+                        | "remove"
+                        | "clear"
+                        | "extend"
+                        | "sort"
+                        | "sort_by"
+                        | "sort_by_key"
+                        | "sort_unstable"
+                        | "sort_unstable_by"
+                        | "sort_unstable_by_key"
+                        | "get_mut"
+                        | "poll"
+                        | "next"
+                        | "gen"
+                        | "gen_range"
+                        | "gen_bool"
+                        | "gen_ratio"
+                )
                 && lookahead.next() == Some("(");
             if assigned || mutated || (prev == "mut" && matches!(before, "&" | "let")) {
                 mut_vars.insert(ident.to_owned());
@@ -791,11 +801,7 @@ fn infer_expr_type(
     let txt = expr.syntax().text().to_string();
     let t = txt.trim();
 
-    if t == "true"
-        || t == "false"
-        || t.ends_with(".is_empty()")
-        || t.ends_with(".is_ok()")
-        || t.ends_with(".is_some()")
+    if t == "true" || t == "false" || t.ends_with(".is_empty()") || t.ends_with(".is_ok()") || t.ends_with(".is_some()")
     {
         return Some("bool".to_owned());
     }
@@ -885,10 +891,8 @@ fn infer_expr_type(
     }
     if let Some(callee) = t.split('(').next() {
         let callee = callee.trim();
-        let is_clean_path = !callee.is_empty()
-            && callee
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':');
+        let is_clean_path =
+            !callee.is_empty() && callee.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':');
         // Type constructor `Poll::new(...)`, `Events::with_capacity(...)`, `Duration::from_millis(...)`!
         if is_clean_path {
             if let Some((ty_name, ctor)) = callee.rsplit_once("::") {
@@ -926,10 +930,11 @@ fn unwrap_result_or_option(ty: &ast::Type) -> Option<String> {
     let name = segment.name_ref()?.text().to_string();
     let owner = path.qualifier().map(|p| crate::analyze::compact_path(p.syntax()));
     let owner = owner.as_deref().map(|p| p.strip_prefix("::").unwrap_or(p));
-    if !matches!((owner, name.as_str()),
+    if !matches!(
+        (owner, name.as_str()),
         (None | Some("core::result" | "std::result"), "Result")
-        | (None | Some("core::option" | "std::option"), "Option"))
-    {
+            | (None | Some("core::option" | "std::option"), "Option")
+    ) {
         return None;
     }
     let args = segment.generic_arg_list()?;

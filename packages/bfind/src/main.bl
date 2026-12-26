@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use bfind::cli_spec::{CliArgs, CliOutcome, ColorMode, MAX_ARGS, MAX_ARG_BYTES, SignalArgs, VoteArgs, parse_args};
+use bfind::cli_spec::{CliArgs, CliOutcome, ColorMode, MAX_ARG_BYTES, MAX_ARGS, SignalArgs, VoteArgs, parse_args};
 use bfind::expr_bridge::CompiledQuery;
 use bfind::format::{
     ColorSupport, IndexFreshness, OutputFormat, RenderError, RenderMeta, try_render_output, try_render_spill_file,
@@ -27,20 +27,18 @@ use bfind::format::{
 use bfind::gpu_search::try_format_gpu_info;
 use bfind::index::{IndexError, IndexView, hash_root_path, try_index_filename_for_hash};
 use bfind::rank::{
-    CorpusStats, RankConfig, RankSignals, fuse_branches_rrf, rank_and_diversify,
-    rank_and_diversify_with_signals,
+    CorpusStats, RankConfig, RankSignals, fuse_branches_rrf, rank_and_diversify, rank_and_diversify_with_signals,
 };
 use bfind::signals::{
-    DocId, EventKind, SignalAckMeta, SignalEvent, collect_positive_navboost_docs,
-    doc_id_for_path, query_signature, try_format_signal_ack,
+    DocId, EventKind, SignalAckMeta, SignalEvent, collect_positive_navboost_docs, doc_id_for_path, query_signature,
+    try_format_signal_ack,
 };
 use driver::{
-    BgRefreshOutcome, ENV_DETACHED_REFRESH, ENV_LOCK_HANDOFF_PID, IndexBuildStats,
-    SearchPhaseTimings, WalkConfig, elapsed_us, extract_git_cochange_groups,
-    incremental_refresh_index, inject_navboost_candidates, load_signal_ledger, map_index_storage,
-    now_unix_ms, now_unix_secs, open_index_parallel, parallel_walk, parallel_walk_and_build_index,
-    populate_winner_snippets, process_alloc, refresh_lock_path, release_refresh_lock_if_owned,
-    search_similar_images, search_with_index, spawn_detached_refresh, update_signal_ledger,
+    BgRefreshOutcome, ENV_DETACHED_REFRESH, ENV_LOCK_HANDOFF_PID, IndexBuildStats, SearchPhaseTimings, WalkConfig,
+    elapsed_us, extract_git_cochange_groups, incremental_refresh_index, inject_navboost_candidates, load_signal_ledger,
+    map_index_storage, now_unix_ms, now_unix_secs, open_index_parallel, parallel_walk, parallel_walk_and_build_index,
+    populate_winner_snippets, process_alloc, refresh_lock_path, release_refresh_lock_if_owned, search_similar_images,
+    search_with_index, spawn_detached_refresh, update_signal_ledger,
 };
 
 /// Default candidate cap for warm indexed content scans on huge corpora (all multi-clause,
@@ -236,9 +234,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let voted = match ledger_opt.as_ref().map(|ledger| {
-        collect_positive_navboost_docs(ledger, query_sigs.as_slice(), now_ms, alloc)
-    }).transpose() {
+    let voted = match ledger_opt
+        .as_ref()
+        .map(|ledger| collect_positive_navboost_docs(ledger, query_sigs.as_slice(), now_ms, alloc))
+        .transpose()
+    {
         Ok(docs) => docs,
         Err(error) => {
             report(format_args!("cannot collect voted documents: {error}"));
@@ -265,11 +265,7 @@ fn main() -> ExitCode {
     };
 
     let build_cfg = WalkConfig { max_depth: cli.max_depth, ..walk_cfg };
-    let max_content_candidates = if cli.show_all {
-        usize::MAX
-    } else {
-        DEFAULT_MAX_CONTENT_CANDIDATES
-    };
+    let max_content_candidates = if cli.show_all { usize::MAX } else { DEFAULT_MAX_CONTENT_CANDIDATES };
 
     let display_limit = if cli.show_all { usize::MAX } else { cli.limit };
     let rank_cfg = RankConfig {
@@ -294,19 +290,8 @@ fn main() -> ExitCode {
     // Multi-branch cross-language RRF execution path (`--query-tab '{branches: [...]}'`):
     if !compiled.branches.is_empty() {
         return run_multi_branch_search(
-            &cli,
-            &compiled,
-            &root_path,
-            &canonical_root,
-            root_hash,
-            &index_path,
-            walk_cfg,
-            max_content_candidates,
-            rank_cfg,
-            &rank_signals,
-            navboost_doc_ids,
-            t0,
-            alloc,
+            &cli, &compiled, &root_path, &canonical_root, root_hash, &index_path, walk_cfg, max_content_candidates,
+            rank_cfg, &rank_signals, navboost_doc_ids, t0, alloc,
         );
     }
 
@@ -389,15 +374,12 @@ fn main() -> ExitCode {
                 let hdr = view.header();
                 // A wider index can answer narrower searches, but its untrusted header
                 // must never raise the walk limits for a foreground or detached refresh.
-                let wider = hdr.config.max_file_size > cli.max_file_size
-                    || hdr.config.max_depth > cli.max_depth;
+                let wider = hdr.config.max_file_size > cli.max_file_size || hdr.config.max_depth > cli.max_depth;
                 if cli.refresh_index && (wider || !compatible_index(&view, build_cfg)) {
                     index_freshness = IndexFreshness::ColdBuilt;
                     cold_build()
                 } else if !compatible_index(&view, walk_cfg) {
-                    report(format_args!(
-                        "note: cached index flags differ from request; running direct walk"
-                    ));
+                    report(format_args!("note: cached index flags differ from request; running direct walk"));
                     direct_walk()
                 } else {
                     // Use the newer of `hdr.built_at_secs` and the index file's on-disk mtime so a
@@ -417,19 +399,10 @@ fn main() -> ExitCode {
                         // Explicit `--refresh`: synchronous refresh before answering!
                         let t_ref = Instant::now();
                         if let Err(err) = view.verify_all_chunks() {
-                            report(format_args!(
-                                "{}: {err} (re-run with --reindex to rebuild)",
-                                index_path.display()
-                            ));
+                            report(format_args!("{}: {err} (re-run with --reindex to rebuild)", index_path.display()));
                             return ExitCode::FAILURE;
                         }
-                        match incremental_refresh_index(
-                            &canonical_root,
-                            &view,
-                            build_cfg,
-                            &index_path,
-                            alloc,
-                        ) {
+                        match incremental_refresh_index(&canonical_root, &view, build_cfg, &index_path, alloc) {
                             Ok((fresh_bytes, _)) => {
                                 refresh_us = elapsed_us(t_ref);
                                 index_freshness = IndexFreshness::Fresh;
@@ -506,17 +479,11 @@ fn main() -> ExitCode {
             }
             Err(IndexError::UnsupportedVersion { found, expected }) => {
                 index_freshness = IndexFreshness::ColdBuilt;
-                report(format_args!(
-                    "{}: index version {found} != {expected}; rebuilding index",
-                    index_path.display()
-                ));
+                report(format_args!("{}: index version {found} != {expected}; rebuilding index", index_path.display()));
                 cold_build()
             }
             Err(err) => {
-                report(format_args!(
-                    "{}: {err} (re-run with --reindex to rebuild)",
-                    index_path.display()
-                ));
+                report(format_args!("{}: {err} (re-run with --reindex to rebuild)", index_path.display()));
                 return ExitCode::FAILURE;
             }
         }
@@ -583,9 +550,7 @@ fn main() -> ExitCode {
     }
 
     let t_rank = Instant::now();
-    let mut outcome = match rank_and_diversify_with_signals(
-        candidates, &stats, query, &rank_signals, rank_cfg, alloc,
-    ) {
+    let mut outcome = match rank_and_diversify_with_signals(candidates, &stats, query, &rank_signals, rank_cfg, alloc) {
         Ok(outcome) => outcome,
         Err(e) => {
             report(format_args!("cannot rank search results: {e}"));
@@ -653,11 +618,7 @@ fn main() -> ExitCode {
         if has_non_stop && t.is_stopword {
             continue;
         }
-        let s = if query.case_sensitive || t.is_compound_ident {
-            t.raw.as_str()
-        } else {
-            t.lower.as_str()
-        };
+        let s = if query.case_sensitive || t.is_compound_ident { t.raw.as_str() } else { t.lower.as_str() };
         if !s.is_empty() && !highlight_terms.contains(&s) {
             highlight_terms.push(s);
         }
@@ -714,12 +675,7 @@ fn write_search_output(
                 env::temp_dir().join(fname.as_str())
             }
         };
-        let spill_meta = RenderMeta {
-            color: ColorSupport::None,
-            highlight_terms: &[],
-            show_explain: false,
-            ..meta
-        };
+        let spill_meta = RenderMeta { color: ColorSupport::None, highlight_terms: &[], show_explain: false, ..meta };
         let spill_body = try_render_spill_file(outcome, stats, spill_meta, alloc)?;
         if let Err(e) = driver::write_index_atomic(&spill_target, spill_body.as_bytes()) {
             if cli.spill_path_override.is_some() {
@@ -783,16 +739,8 @@ fn run_index_only(
     };
 
     let build = |action| {
-        parallel_walk_and_build_index(
-            canonical_root,
-            root_hash,
-            None,
-            cli.max_depth,
-            walk_cfg,
-            index_path,
-            alloc,
-        )
-        .map(|(_, _, stats)| (action, stats))
+        parallel_walk_and_build_index(canonical_root, root_hash, None, cli.max_depth, walk_cfg, index_path, alloc)
+            .map(|(_, _, stats)| (action, stats))
     };
     let result = if !cli.reindex && index_path.exists() {
         let raw_storage = match map_index_storage(index_path) {
@@ -818,17 +766,11 @@ fn run_index_only(
                 }
             }
             Err(IndexError::UnsupportedVersion { found, expected }) => {
-                report(format_args!(
-                    "{}: index version {found} != {expected}; rebuilding index",
-                    index_path.display()
-                ));
+                report(format_args!("{}: index version {found} != {expected}; rebuilding index", index_path.display()));
                 build("rebuilt")
             }
             Err(err) => {
-                report(format_args!(
-                    "{}: {err} (re-run with --reindex to rebuild)",
-                    index_path.display()
-                ));
+                report(format_args!("{}: {err} (re-run with --reindex to rebuild)", index_path.display()));
                 return ExitCode::FAILURE;
             }
         }
@@ -936,17 +878,11 @@ fn canonicalize_target_path(raw: &str) -> io::Result<String> {
         }
         Err(err) => return Err(err),
     };
-    let text = abs.to_str().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "canonical target is not UTF-8")
-    })?;
+    let text = abs.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "canonical target is not UTF-8"))?;
     Ok(if text == "/" { text } else { text.trim_end_matches('/') }.to_owned())
 }
 
-fn write_signal_ack(
-    meta: SignalAckMeta<'_>,
-    format: OutputFormat,
-    alloc: blaze_own::SharedAlloc<'static>,
-) -> ExitCode {
+fn write_signal_ack(meta: SignalAckMeta<'_>, format: OutputFormat, alloc: blaze_own::SharedAlloc<'static>) -> ExitCode {
     match try_format_signal_ack(meta, format, alloc) {
         Ok(ack) => stdout_status(io::stdout().write_all(ack.as_bytes())),
         Err(error) => {
@@ -1006,19 +942,9 @@ fn run_signal_command(sig: &SignalArgs<'_>, alloc: blaze_own::SharedAlloc<'stati
     };
     let doc_id = doc_id_for_path(&canon_target);
     let ts_ms = now_unix_ms();
-    let q_sig = sig
-        .query
-        .as_ref()
-        .map(|q| query_signature(q.as_str()))
-        .filter(|&s| s != 0);
+    let q_sig = sig.query.as_ref().map(|q| query_signature(q.as_str())).filter(|&s| s != 0);
     let total_events = match update_signal_ledger(&signals_path, alloc, |ledger| {
-        ledger.record_event(SignalEvent {
-            ts_ms,
-            actor: sig.actor,
-            kind: sig.kind,
-            doc_id,
-            query_sig: q_sig,
-        });
+        ledger.record_event(SignalEvent { ts_ms, actor: sig.actor, kind: sig.kind, doc_id, query_sig: q_sig });
     }) {
         Ok(n) => n,
         Err(msg) => {
@@ -1111,14 +1037,7 @@ fn run_multi_branch_search(
             walk_cfg.max_depth = walk_cfg.max_depth.min(depth);
         }
         let (mut cands, st) = if let Some(view) = use_view {
-            match search_with_index(
-                canonical_root,
-                view,
-                &branch.compiled,
-                walk_cfg,
-                max_content_candidates,
-                alloc,
-            ) {
+            match search_with_index(canonical_root, view, &branch.compiled, walk_cfg, max_content_candidates, alloc) {
                 Ok((c, s, _)) => (c, s),
                 Err(msg) => {
                     report(format_args!("{msg}"));
@@ -1168,13 +1087,8 @@ fn run_multi_branch_search(
         branch_outcomes.push((branch.weight, b_out));
     }
 
-    let mut outcome = match fuse_branches_rrf(
-        branch_outcomes.as_slice(),
-        compiled.rrf_k,
-        rank_signals,
-        rank_cfg,
-        alloc,
-    ) {
+    let mut outcome = match fuse_branches_rrf(branch_outcomes.as_slice(), compiled.rrf_k, rank_signals, rank_cfg, alloc)
+    {
         Ok(outcome) => outcome,
         Err(e) => {
             report(format_args!("cannot fuse query branches: {e}"));
@@ -1203,11 +1117,7 @@ fn run_multi_branch_search(
     let mut highlight_terms: Vec<&str> = Vec::new();
     for b in compiled.branches.iter() {
         for t in b.compiled.legacy.terms.iter() {
-            let s = if b.compiled.legacy.case_sensitive {
-                t.raw.as_str()
-            } else {
-                t.lower.as_str()
-            };
+            let s = if b.compiled.legacy.case_sensitive { t.raw.as_str() } else { t.lower.as_str() };
             if !s.is_empty() && !highlight_terms.contains(&s) {
                 highlight_terms.push(s);
             }

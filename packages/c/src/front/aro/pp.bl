@@ -13,7 +13,6 @@
 //! stack tracking, and deterministic target predefined macros derived solely from
 //! `CTarget` / `CAbi` / `CDialect` (fixed `__DATE__` / `__TIME__` / `__TIMESTAMP__`, zero clock).
 
-
 use core::fmt;
 use core::num::NonZeroU32;
 
@@ -25,8 +24,7 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Refused};
 
 use super::ast::BinaryOp;
 use super::lex::{
-    IntegerLiteral, Keyword, Lang, Lexer, RawToken, TokenFlags, TokenKind, dialect_integer,
-    parse_target_char_literal,
+    IntegerLiteral, Keyword, Lang, Lexer, RawToken, TokenFlags, TokenKind, dialect_integer, parse_target_char_literal,
 };
 use super::source::{SourceError, SourceMap, Span};
 use crate::front::SearchDir;
@@ -108,11 +106,7 @@ impl Interner {
     /// Creates an empty interner with zero allocations.
     #[inline]
     pub const fn new() -> Interner {
-        Interner {
-            bytes: CompactVec::new(),
-            spans: CompactVec::new(),
-            buckets: CompactVec::new(),
-        }
+        Interner { bytes: CompactVec::new(), spans: CompactVec::new(), buckets: CompactVec::new() }
     }
 
     /// Number of distinct interned symbols.
@@ -198,10 +192,15 @@ impl Interner {
         let need_grow = (u64::from(sym_id) + 1) * 10 >= usize_to_u64(self.buckets.len()) * 7;
         if need_grow {
             let capacity = self.buckets.len();
-            let new_cap = capacity.checked_mul(2).filter(|&n| n <= at(NONE))
+            let new_cap = capacity
+                .checked_mul(2)
+                .filter(|&n| n <= at(NONE))
                 .ok_or(AllocFailure::CapacityOverflow {
-                    what: "Interner bucket count", len: capacity, additional: capacity,
-                })?.max(64);
+                    what: "Interner bucket count",
+                    len: capacity,
+                    additional: capacity,
+                })?
+                .max(64);
             self.rehash(new_cap)?;
         }
         self.bytes.try_extend_from_slice(text)?;
@@ -212,9 +211,7 @@ impl Interner {
 
     fn insert_bucket(buckets: &mut [u32], text: &[u8], id: u32) -> Result<(), AllocFailure> {
         let cap = buckets.len();
-        let full = AllocFailure::CapacityOverflow {
-            what: "Interner bucket", len: cap, additional: 1,
-        };
+        let full = AllocFailure::CapacityOverflow { what: "Interner bucket", len: cap, additional: 1 };
         let mask = cap.checked_sub(1).ok_or(full)?;
         let mut idx = at(crate::model::split(fnv1a_64(text)).0) & mask;
         for _ in 0..cap {
@@ -230,10 +227,8 @@ impl Interner {
 
     fn rehash(mut self, new_cap: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let symbols = compact_len(self.spans.len(), "Interner symbols")?;
-        let mut next = LinearGuard::new(
-            CompactVec::try_from_elem(0u32, new_cap)?,
-            move |v: CompactVec<u32>| v.drop_with(alloc),
-        );
+        let mut next =
+            LinearGuard::new(CompactVec::try_from_elem(0u32, new_cap)?, move |v: CompactVec<u32>| v.drop_with(alloc));
         for sym_idx in 0..symbols {
             // CompactVec lengths are u32, so every index is below NONE.
             let sym = Sym(sym_idx);
@@ -262,12 +257,7 @@ impl<'a> DropWith<Alloc<'a>> for Interner {
 }
 
 /// A preprocessed output token (`20 B`, `Copy`).
-pub type PpToken(
-    pub span: Span,
-    pub sym: Sym,
-    pub kind: TokenKind,
-    pub flags: TokenFlags,
-)
+pub type PpToken(pub span: Span, pub sym: Sym, pub kind: TokenKind, pub flags: TokenFlags)
 
 impl PpToken {
     #[inline]
@@ -278,10 +268,7 @@ impl PpToken {
 
 /// Token during macro expansion, carrying its Prosser hide-set handle (`24 B`, `Copy`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-type ExpToken(
-    tok: PpToken,
-    hide: HideSetId,
-)
+type ExpToken(tok: PpToken, hide: HideSetId)
 
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
 const _: () = assert!(core::mem::size_of::<ExpToken>() == 24);
@@ -315,12 +302,8 @@ impl HideSetPool {
         self.slice(id).binary_search(&sym).is_ok()
     }
 
-    fn insert(
-        mut self,
-        move id: HideSetId,
-        move sym: Sym,
-        move span: Span,
-    ) -> Result<HideSetId, PpError> using alloc: Alloc<'_> {
+    fn insert(mut self, move id: HideSetId, move sym: Sym, move span: Span) -> Result<HideSetId, PpError>
+    using alloc: Alloc<'_> {
         if self.contains(id, sym) {
             return Ok(id);
         }
@@ -348,12 +331,8 @@ impl HideSetPool {
         Ok(HideSetId(compact_len(self.ranges.len(), "hide set ranges")?))
     }
 
-    fn union(
-        mut self,
-        move a: HideSetId,
-        move b: HideSetId,
-        move span: Span,
-    ) -> Result<HideSetId, PpError> using alloc: Alloc<'_> {
+    fn union(mut self, move a: HideSetId, move b: HideSetId, move span: Span) -> Result<HideSetId, PpError>
+    using alloc: Alloc<'_> {
         if a.0 == 0 {
             return Ok(b);
         }
@@ -409,12 +388,8 @@ impl HideSetPool {
         Ok(HideSetId(compact_len(self.ranges.len(), "hide set ranges")?))
     }
 
-    fn intersect(
-        mut self,
-        move a: HideSetId,
-        move b: HideSetId,
-        move span: Span,
-    ) -> Result<HideSetId, PpError> using alloc: Alloc<'_> {
+    fn intersect(mut self, move a: HideSetId, move b: HideSetId, move span: Span) -> Result<HideSetId, PpError>
+    using alloc: Alloc<'_> {
         if a.0 == 0 || b.0 == 0 {
             return Ok(HideSetId::EMPTY);
         }
@@ -474,24 +449,10 @@ pub type MacroKind {
 
 /// Dynamically evaluated predefined C macros.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub type BuiltinMacro {
-    Line |
-    File |
-    Counter |
-    IncludeLevel |
-    Date |
-    Time |
-    Timestamp
-}
+pub type BuiltinMacro { Line | File | Counter | IncludeLevel | Date | Time | Timestamp }
 
 /// One macro entry stored flat in [`MacroTable`].
-pub type MacroDef(
-    pub name: Sym,
-    pub span: Span,
-    pub kind: MacroKind,
-    pub body_start: u32,
-    pub body_len: u32,
-)
+pub type MacroDef(pub name: Sym, pub span: Span, pub kind: MacroKind, pub body_start: u32, pub body_len: u32)
 
 /// Flat CSR macro table indexed directly by [`Sym`] (`64 B`, zero stored allocators).
 #[blaze::linear]
@@ -563,14 +524,18 @@ impl MacroTable {
         let body_start = compact_len(self.body.len(), "macro replacement")?;
         let Ok(body_len) = u32::try_from(body.len()) else {
             return Err(AllocFailure::CapacityOverflow {
-                what: "macro replacement", len: self.body.len(), additional: body.len(),
+                what: "macro replacement",
+                len: self.body.len(),
+                additional: body.len(),
             });
         };
         let kind = if is_fn {
             let params_start = compact_len(self.params.len(), "macro parameters")?;
             let Ok(params_len) = u32::try_from(params.len()) else {
                 return Err(AllocFailure::CapacityOverflow {
-                    what: "macro parameters", len: self.params.len(), additional: params.len(),
+                    what: "macro parameters",
+                    len: self.params.len(),
+                    additional: params.len(),
                 });
             };
             self.params.try_extend_from_slice(params)?;
@@ -580,28 +545,21 @@ impl MacroTable {
         };
         self.body.try_extend_from_slice(body)?;
         let def_idx = compact_len(self.defs.len(), "macro definitions")?;
-        self.defs
-            .try_push(MacroDef { name, span, kind, body_start, body_len })
-            .map_err(|r| r.why)?;
+        self.defs.try_push(MacroDef { name, span, kind, body_start, body_len }).map_err(|r| r.why)?;
         self.set_slot(name, def_idx)
     }
 
-    pub fn define_builtin(
-        mut self,
-        move name: Sym,
-        move builtin: BuiltinMacro,
-    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    pub fn define_builtin(mut self, move name: Sym, move builtin: BuiltinMacro) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_> {
         let def_idx = compact_len(self.defs.len(), "macro definitions")?;
         self.defs
-            .try_push(
-                MacroDef {
-                    name,
-                    span: Span::SYNTHETIC,
-                    kind: MacroKind::Builtin(builtin),
-                    body_start: 0,
-                    body_len: 0,
-                },
-            )
+            .try_push(MacroDef {
+                name,
+                span: Span::SYNTHETIC,
+                kind: MacroKind::Builtin(builtin),
+                body_start: 0,
+                body_len: 0,
+            })
             .map_err(|r| r.why)?;
         self.set_slot(name, def_idx)
     }
@@ -615,15 +573,9 @@ impl MacroTable {
         }
     }
 
-    fn set_slot(
-        mut self,
-        move name: Sym,
-        idx: u32,
-    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    fn set_slot(mut self, move name: Sym, idx: u32) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         if name.is_none() {
-            return Err(AllocFailure::CapacityOverflow {
-                what: "reserved macro symbol", len: at(NONE), additional: 1,
-            });
+            return Err(AllocFailure::CapacityOverflow { what: "reserved macro symbol", len: at(NONE), additional: 1 });
         }
         let target = at(name.0);
         if target >= self.by_sym.len() {
@@ -635,7 +587,9 @@ impl MacroTable {
         }
         let len = self.by_sym.len();
         *self.by_sym.get_mut(target).ok_or(AllocFailure::CapacityOverflow {
-            what: "macro symbol index", len, additional: 1,
+            what: "macro symbol index",
+            len,
+            additional: 1,
         })? = idx;
         Ok(())
     }
@@ -667,19 +621,13 @@ pub type PackEvent(
 
 /// One saved entry on the `#pragma pack(push/pop)` stack.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-type PackEntry(
-    id: Sym,
-    pack: Option<NonZeroU32>,
-)
+type PackEntry(id: Sym, pack: Option<NonZeroU32>)
 
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
 const _: () = assert!(core::mem::size_of::<PackEntry>() == 8);
 
 /// Non-fatal preprocessor diagnostic (e.g. `#warning`).
-pub type PpWarning(
-    pub span: Span,
-    pub message: Sym,
-)
+pub type PpWarning(pub span: Span, pub message: Sym)
 
 /// Typed preprocessor error (Rule 3 & Rule 19: never silently ignore).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -687,29 +635,29 @@ pub type PpError {
     Alloc(AllocFailure) |
     Source(SourceError) |
     Path(PlaceError) |
-    DirectoryOffset( offset: usize, cause: core::num::TryFromIntError ) |
+    DirectoryOffset(offset: usize, cause: core::num::TryFromIntError) |
     UnsupportedAbi |
-    OutOfState( state: FrontState ) |
+    OutOfState(state: FrontState) |
     NoRootHeader |
-    UnexpectedFileNumber( expected: FileNo, got: FileNo ) |
-    UnexpectedFilePlace( file: FileNo ) |
-    IncludeNotFound( span: Span ) |
-    IncludeDepthExceeded( span: Span ) |
-    InputLimitExceeded( span: Span ) |
-    ExpansionLimitExceeded( span: Span ) |
-    CondDepthExceeded( span: Span ) |
-    ExprDepthExceeded( span: Span ) |
-    UnterminatedConditional( span: Span ) |
-    UnterminatedToken( span: Span ) |
-    UnexpectedDirective( span: Span ) |
-    MalformedDirective( span: Span ) |
-    DivideByZero( span: Span ) |
-    InvalidExpr( span: Span ) |
-    MacroArgCountMismatch( span: Span, expected: u32, got: u32 ) |
-    UnterminatedMacroInvocation( span: Span ) |
-    ErrorDirective( span: Span, message: Sym ) |
-    PackStackOverflow( span: Span ) |
-    InvalidPackAlignment( span: Span, value: u64 )
+    UnexpectedFileNumber(expected: FileNo, got: FileNo) |
+    UnexpectedFilePlace(file: FileNo) |
+    IncludeNotFound(span: Span) |
+    IncludeDepthExceeded(span: Span) |
+    InputLimitExceeded(span: Span) |
+    ExpansionLimitExceeded(span: Span) |
+    CondDepthExceeded(span: Span) |
+    ExprDepthExceeded(span: Span) |
+    UnterminatedConditional(span: Span) |
+    UnterminatedToken(span: Span) |
+    UnexpectedDirective(span: Span) |
+    MalformedDirective(span: Span) |
+    DivideByZero(span: Span) |
+    InvalidExpr(span: Span) |
+    MacroArgCountMismatch(span: Span, expected: u32, got: u32) |
+    UnterminatedMacroInvocation(span: Span) |
+    ErrorDirective(span: Span, message: Sym) |
+    PackStackOverflow(span: Span) |
+    InvalidPackAlignment(span: Span, value: u64)
 }
 
 impl From<AllocFailure> for PpError {
@@ -789,9 +737,9 @@ impl fmt::Display for PpError {
 #[derive(Clone, Copy, Debug)]
 pub type PpInput<'e> {
     /// Start preprocessing a [`Request`] for `target`, `dialect`, and `lang`.
-    Begin( request: &'e Request<'e>, target: CTarget<'e>, dialect: CDialect, lang: Lang ) |
+    Begin(request: &'e Request<'e>, target: CTarget<'e>, dialect: CDialect, lang: Lang) |
     /// Answer to the pending read effect: the file's place and raw bytes.
-    File( file: FileNo, place: Place<'e>, text: &'e [u8] ) |
+    File(file: FileNo, place: Place<'e>, text: &'e [u8]) |
     /// Answer to the pending read effect: no search directory contained the file.
     Missing |
     /// Step forward without I/O.
@@ -800,12 +748,7 @@ pub type PpInput<'e> {
 
 /// Zero-allocation borrowed view of a pending `#include` / `__has_include` read request.
 #[derive(Clone, Copy, Debug)]
-pub type PendingRead<'m>(
-    name: RelPath<'m>,
-    dirs_text: &'m str,
-    dirs: &'m [SearchDir],
-    is_has_include: bool,
-)
+pub type PendingRead<'m>(name: RelPath<'m>, dirs_text: &'m str, dirs: &'m [SearchDir], is_has_include: bool)
 
 impl<'m> PendingRead<'m> {
     /// Included header relative path.
@@ -838,14 +781,10 @@ impl<'m> PendingRead<'m> {
     }
 
     /// Populates `out` and yields a [`crate::FrontEffect::Read`] borrowing `self` and `out`.
-    pub fn to_front_effect<'b>(
-        self,
-        out: &'m mut SearchList<'b>,
-    ) -> Result<FrontEffect<'m>, PlaceError> {
+    pub fn to_front_effect<'b>(self, out: &'m mut SearchList<'b>) -> Result<FrontEffect<'m>, PlaceError> {
         out.clear();
         for &entry in self.dirs {
-            let dir = entry.dir(self.dirs_text)
-                .ok_or(PlaceError::NotCanonical { at: entry.start })?;
+            let dir = entry.dir(self.dirs_text).ok_or(PlaceError::NotCanonical { at: entry.start })?;
             out.push(dir)?;
         }
         Ok(FrontEffect::Read { name: self.name, search: out.as_search() })
@@ -855,9 +794,9 @@ impl<'m> PendingRead<'m> {
 /// What triggered a pending read effect.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 type PendingKind {
-    RootHeader( index: u32 ) |
-    Include( span: Span, angled: bool, is_next: bool, key: ContentId ) |
-    HasInclude( key: ContentId, resume_offset: u32 )
+    RootHeader(index: u32) |
+    Include(span: Span, angled: bool, is_next: bool, key: ContentId) |
+    HasInclude(key: ContentId, resume_offset: u32)
 }
 
 /// Pending read buffer stored inside [`Preprocessor`] with zero stored allocators.
@@ -889,9 +828,8 @@ impl PendingInclude {
     }
 
     fn push_dir(mut self, move dir: Dir<'_>) -> Result<(), PpError> using alloc: Alloc<'_> {
-        let directory_offset = |offset: usize| {
-            u32::try_from(offset).map_err(|cause| PpError::DirectoryOffset { offset, cause })
-        };
+        let directory_offset =
+            |offset: usize| u32::try_from(offset).map_err(|cause| PpError::DirectoryOffset { offset, cause });
         let start = directory_offset(self.dirs_text.len())?;
         if let Some(p) = dir.path {
             self.dirs_text.try_push_str(p.as_str())?;
@@ -928,12 +866,7 @@ impl PendingInclude {
 /// Only Waiting can select a later branch. Skipped covers both an inactive
 /// parent and a chain that already selected an earlier branch.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-type CondBranch {
-    Waiting |
-    Active |
-    Skipped |
-    Else( active: bool )
-}
+type CondBranch { Waiting | Active | Skipped | Else(active: bool) }
 
 impl CondBranch {
     fn evaluated(value: bool) -> Self {
@@ -964,11 +897,11 @@ type GuardDetect {
     /// Before any non-directive token or directive: looking for `#ifndef G` or `#if !defined(G)`.
     Initial |
     /// Saw opening `#ifndef G` at `cond_depth == 0`; expecting `#define G` before other content.
-    SawIfndef( guard: Sym ) |
+    SawIfndef(guard: Sym) |
     /// Saw `#define G`; valid so far until matching `#endif`.
-    Active( guard: Sym ) |
+    Active(guard: Sym) |
     /// Matched `#endif`; valid if EOF arrives with no trailing tokens.
-    Closed( guard: Sym ) |
+    Closed(guard: Sym) |
     /// File does not follow the classic include-guard pattern.
     Invalid
 }
@@ -1010,32 +943,20 @@ impl IncludeFrame {
 
 /// Cached include-guard association for a header (`path_digest -> guard_macro`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-type IncludeGuardEntry(
-    path_digest: ContentId,
-    guard: Sym,
-)
+type IncludeGuardEntry(path_digest: ContentId, guard: Sym)
 
 /// Cached include resolution `(lookup_key -> resolved_path_digest)` so `#pragma once` and
 /// active include guards skip redundant file reads deterministically.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-type ResolvedInclude(
-    key: ContentId,
-    path_digest: ContentId,
-)
+type ResolvedInclude(key: ContentId, path_digest: ContentId)
 
 /// Cached `__has_include` probe `(lookup_key -> present)`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-type HasIncludeEntry(
-    key: ContentId,
-    present: bool,
-)
+type HasIncludeEntry(key: ContentId, present: bool)
 
 /// Flat list of strings with zero stored allocators (`32 B`).
 #[blaze::linear]
-type StringList(
-    bytes: CompactString,
-    ranges: CompactVec<(u32, u32)>,
-)
+type StringList(bytes: CompactString, ranges: CompactVec<(u32, u32)>)
 
 impl StringList {
     const fn new() -> StringList {
@@ -1057,7 +978,9 @@ impl StringList {
         let start = compact_len(self.bytes.len(), "header path")?;
         let Ok(len) = u32::try_from(text.len()) else {
             return Err(AllocFailure::CapacityOverflow {
-                what: "header path", len: self.bytes.len(), additional: text.len(),
+                what: "header path",
+                len: self.bytes.len(),
+                additional: text.len(),
             });
         };
         self.bytes.try_push_str(text)?;
@@ -1072,10 +995,7 @@ impl StringList {
 }
 
 /// 64-bit signed/unsigned `#if` constant expression value.
-pub type PpValue(
-    pub bits: u64,
-    pub unsigned: bool,
-)
+pub type PpValue(pub bits: u64, pub unsigned: bool)
 
 impl PpValue {
     #[inline]
@@ -1324,7 +1244,9 @@ impl Preprocessor {
         // be retried, and a directive error must never be resumable via Tick.
         self.state = FrontState::Failed;
         self.init_common(target, dialect, lang)?;
-        self.input_bytes_left = self.input_bytes_left.checked_sub(source.len())
+        self.input_bytes_left = self
+            .input_bytes_left
+            .checked_sub(source.len())
             .and_then(|n| n.checked_sub(filename.as_str().len()))
             .ok_or(PpError::InputLimitExceeded { span: Span::SYNTHETIC })?;
         let header = self.sources.add_file(Root::Package, filename, source)?;
@@ -1341,10 +1263,7 @@ impl Preprocessor {
     }
 
     /// Steps the sans-IO state machine with `input`.
-    pub fn step(
-        mut self,
-        move input: PpInput<'_>,
-    ) -> Result<FrontState, PpError> using alloc: Alloc<'_> {
+    pub fn step(mut self, move input: PpInput<'_>) -> Result<FrontState, PpError> using alloc: Alloc<'_> {
         let res = self.step_inner(input);
         if res.is_err() {
             self.state = FrontState::Failed;
@@ -1353,29 +1272,31 @@ impl Preprocessor {
         res
     }
 
-    fn step_inner(
-        mut self,
-        move input: PpInput<'_>,
-    ) -> Result<FrontState, PpError> using alloc: Alloc<'_> {
+    fn step_inner(mut self, move input: PpInput<'_>) -> Result<FrontState, PpError> using alloc: Alloc<'_> {
         match (self.state, input) {
             (FrontState::Begin, PpInput::Begin { request, target, dialect, lang }) => {
                 if request.headers.is_empty() {
                     return Err(PpError::NoRootHeader);
                 }
                 self.init_common(target, dialect, lang)?;
-                if request.headers.len() > MAX_READS || request.include.len() > MAX_READS
+                if request.headers.len() > MAX_READS
+                    || request.include.len() > MAX_READS
                     || request.defines.len() > MAX_DIRECTIVE_TOKENS
                 {
                     return Err(PpError::InputLimitExceeded { span: Span::SYNTHETIC });
                 }
                 // Store root headers and include search dirs in exact request order.
                 for h in request.headers.iter() {
-                    self.input_bytes_left = self.input_bytes_left.checked_sub(h.as_str().len())
+                    self.input_bytes_left = self
+                        .input_bytes_left
+                        .checked_sub(h.as_str().len())
                         .ok_or(PpError::InputLimitExceeded { span: Span::SYNTHETIC })?;
                     self.root_headers.push(h.as_str())?;
                 }
                 for d in request.include.iter() {
-                    self.input_bytes_left = self.input_bytes_left.checked_sub(d.as_str().len())
+                    self.input_bytes_left = self
+                        .input_bytes_left
+                        .checked_sub(d.as_str().len())
                         .ok_or(PpError::InputLimitExceeded { span: Span::SYNTHETIC })?;
                     self.include_dirs.push(d.as_str())?;
                 }
@@ -1392,15 +1313,16 @@ impl Preprocessor {
                 if file != expected {
                     return Err(PpError::UnexpectedFileNumber { expected, got: file });
                 }
-                let matched_slot = self.pending.match_dir_slot(place)?
-                    .ok_or(PpError::UnexpectedFilePlace { file })?;
+                let matched_slot = self.pending.match_dir_slot(place)?.ok_or(PpError::UnexpectedFilePlace { file })?;
                 self.pending.next_file = FileNo(file.0.checked_add(1).ok_or(SourceError::TooManyFiles)?);
                 self.pending.clear();
                 match kind {
                     PendingKind::RootHeader { .. } => {
                         let digest = path_digest(place.root, place.path);
                         if !self.is_skipped_by_once_or_guard(digest) {
-                            self.input_bytes_left = self.input_bytes_left.checked_sub(text.len())
+                            self.input_bytes_left = self
+                                .input_bytes_left
+                                .checked_sub(text.len())
                                 .and_then(|n| n.checked_sub(place.path.as_str().len()))
                                 .ok_or(PpError::InputLimitExceeded { span: Span::SYNTHETIC })?;
                             let header = self.sources.add_file(place.root, place.path, text)?;
@@ -1415,7 +1337,9 @@ impl Preprocessor {
                                 return Err(PpError::IncludeDepthExceeded { span });
                             }
                             let search_slot = self.compute_frame_search_slot(angled, is_next, matched_slot)?;
-                            self.input_bytes_left = self.input_bytes_left.checked_sub(text.len())
+                            self.input_bytes_left = self
+                                .input_bytes_left
+                                .checked_sub(text.len())
                                 .and_then(|n| n.checked_sub(place.path.as_str().len()))
                                 .ok_or(PpError::InputLimitExceeded { span })?;
                             let header = self.sources.add_file(place.root, place.path, text)?;
@@ -1463,18 +1387,15 @@ impl Preprocessor {
             (FrontState::Begin, PpInput::File { .. } | PpInput::Missing | PpInput::Tick)
             | (FrontState::Reading, PpInput::Begin { .. } | PpInput::Tick)
             | (FrontState::Working, PpInput::Begin { .. } | PpInput::File { .. } | PpInput::Missing)
-            | (FrontState::Done | FrontState::Failed, PpInput::Begin { .. } | PpInput::File { .. } | PpInput::Missing | PpInput::Tick) => {
-                Err(PpError::OutOfState { state: self.state })
-            }
+            | (
+                FrontState::Done | FrontState::Failed,
+                PpInput::Begin { .. } | PpInput::File { .. } | PpInput::Missing | PpInput::Tick,
+            ) => Err(PpError::OutOfState { state: self.state }),
         }
     }
 
-    fn init_common(
-        mut self,
-        move target: CTarget<'_>,
-        move dialect: CDialect,
-        move lang: Lang,
-    ) -> Result<(), PpError> using alloc: Alloc<'_> {
+    fn init_common(mut self, move target: CTarget<'_>, move dialect: CDialect, move lang: Lang) -> Result<(), PpError>
+    using alloc: Alloc<'_> {
         self.char_signed = target.abi.char_signed;
         let model = target.abi.data_model().ok_or(PpError::UnsupportedAbi)?;
         self.long_is_64 = model == CDataModel::Lp64;
@@ -1581,9 +1502,10 @@ impl Preprocessor {
             IntKind::UShort => ("unsigned short", "65535"),
             IntKind::UInt => ("unsigned int", "4294967295U"),
             IntKind::Int => ("int", "2147483647"),
-            IntKind::Char | IntKind::SChar | IntKind::UChar | IntKind::Short | IntKind::Long
-            | IntKind::ULong | IntKind::LongLong | IntKind::ULongLong | IntKind::Int128
-            | IntKind::UInt128 => return Err(PpError::UnsupportedAbi),
+            IntKind::Char | IntKind::SChar | IntKind::UChar | IntKind::Short | IntKind::Long | IntKind::ULong
+            | IntKind::LongLong | IntKind::ULongLong | IntKind::Int128 | IntKind::UInt128 => {
+                return Err(PpError::UnsupportedAbi)
+            }
         };
         self.define_simple_text("__WCHAR_TYPE__", wtype)?;
         self.define_simple_text("__WCHAR_MAX__", wmax)?;
@@ -1624,11 +1546,8 @@ impl Preprocessor {
         self.define_simple_text("__UINT32_TYPE__", "unsigned int")?;
         // Darwin's int64_t is long long even when long is 64 bits.
         let apple = target.is_apple();
-        let (i64_type, u64_type) = if self.long_is_64 && !apple {
-            ("long", "unsigned long")
-        } else {
-            ("long long", "unsigned long long")
-        };
+        let (i64_type, u64_type) =
+            if self.long_is_64 && !apple { ("long", "unsigned long") } else { ("long long", "unsigned long long") };
         self.define_simple_text("__INT64_TYPE__", i64_type)?;
         self.define_simple_text("__UINT64_TYPE__", u64_type)?;
         // Darwin LP64 uses long for intmax_t even though int64_t is long long.
@@ -1704,16 +1623,12 @@ impl Preprocessor {
         Ok(())
     }
 
-    fn apply_request_defines(
-        mut self,
-        request: &Request<'_>,
-    ) -> Result<(), PpError> using alloc: Alloc<'_> {
-        let mut buf = LinearGuard::new(
-            CompactString::new(),
-            move |s: CompactString| s.drop_with(alloc),
-        );
+    fn apply_request_defines(mut self, request: &Request<'_>) -> Result<(), PpError> using alloc: Alloc<'_> {
+        let mut buf = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
         for def in request.defines.iter() {
-            self.input_bytes_left = self.input_bytes_left.checked_sub(def.name.len())
+            self.input_bytes_left = self
+                .input_bytes_left
+                .checked_sub(def.name.len())
                 .and_then(|n| n.checked_sub(def.value.map_or(1, |v| v.text.len())))
                 .ok_or(PpError::InputLimitExceeded { span: Span::SYNTHETIC })?;
             if !is_valid_c_ident(def.name.as_bytes()) || def.name == "defined" {
@@ -1734,26 +1649,15 @@ impl Preprocessor {
         Ok(())
     }
 
-    fn define_u64(
-        mut self,
-        name: &str,
-        val: u64,
-    ) -> Result<(), PpError> using alloc: Alloc<'_> {
+    fn define_u64(mut self, name: &str, val: u64) -> Result<(), PpError> using alloc: Alloc<'_> {
         let mut tmp = [0u8; 24];
         let s = format_u64_ascii(val, &mut tmp)?;
         self.define_simple_text(name, s)
     }
 
-    fn define_simple_text(
-        mut self,
-        name: &str,
-        body_text: &str,
-    ) -> Result<(), PpError> using alloc: Alloc<'_> {
+    fn define_simple_text(mut self, name: &str, body_text: &str) -> Result<(), PpError> using alloc: Alloc<'_> {
         let name_sym = self.interner.intern(name.as_bytes())?;
-        let mut body = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<PpToken>| v.drop_with(alloc),
-        );
+        let mut body = LinearGuard::new(CompactVec::new(), move |v: CompactVec<PpToken>| v.drop_with(alloc));
         let mut lex = Lexer::new(body_text.as_bytes(), self.dialect, self.lang);
         loop {
             let rt = lex.next_token();
@@ -1769,8 +1673,8 @@ impl Preprocessor {
             if body.len() >= MAX_DIRECTIVE_TOKENS {
                 return Err(PpError::InputLimitExceeded { span: Span::SYNTHETIC });
             }
-            self.input_tokens_left = self.input_tokens_left.checked_sub(1)
-                .ok_or(PpError::InputLimitExceeded { span: Span::SYNTHETIC })?;
+            self.input_tokens_left =
+                self.input_tokens_left.checked_sub(1).ok_or(PpError::InputLimitExceeded { span: Span::SYNTHETIC })?;
             let sym = self.intern_raw_token(body_text.as_bytes(), rt)?;
             let flags = rt.flags.without(TokenFlags::START_OF_LINE);
             body.try_push(PpToken::new(rt.kind, Span::SYNTHETIC, sym, flags))?;
@@ -1857,10 +1761,16 @@ impl Preprocessor {
     /// Feature-test operators have special operand expansion rules but are
     /// visible to both defined(...) and the conditional directives.
     fn is_defined(self, move sym: Sym) -> bool {
-        self.macros.is_defined(sym) || [
-            self.sym_has_include, self.sym_has_include_next, self.sym_has_builtin,
-            self.sym_has_attribute, self.sym_has_feature, self.sym_has_extension,
-        ].contains(&sym)
+        self.macros.is_defined(sym)
+            || [
+                self.sym_has_include,
+                self.sym_has_include_next,
+                self.sym_has_builtin,
+                self.sym_has_attribute,
+                self.sym_has_feature,
+                self.sym_has_extension,
+            ]
+            .contains(&sym)
     }
 
     fn is_active_branch(self) -> bool {
@@ -1886,8 +1796,7 @@ impl Preprocessor {
 
             let (rt, next_pos, next_line_start) = {
                 let sf = self.sources.get(header).ok_or(PpError::OutOfState { state: self.state })?;
-                let mut lex =
-                    resume_lexer(sf.spliced_bytes(), start_pos, at_line_start, self.dialect, self.lang)?;
+                let mut lex = resume_lexer(sf.spliced_bytes(), start_pos, at_line_start, self.dialect, self.lang)?;
                 let tok = lex.next_token();
                 let next_ls = tok.kind == TokenKind::Newline;
                 (tok, lex.offset(), next_ls)
@@ -1910,10 +1819,7 @@ impl Preprocessor {
             // Directive line: `#` at start of logical line.
             if rt.kind == TokenKind::Hash && rt.flags.contains(TokenFlags::START_OF_LINE) {
                 let line_start_offset = start_pos;
-                let mut line = LinearGuard::new(
-                    CompactVec::new(),
-                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
-                );
+                let mut line = LinearGuard::new(CompactVec::new(), move |v: CompactVec<PpToken>| v.drop_with(alloc));
                 let action = self.handle_directive(header, rt, line_start_offset, &mut line)?;
                 match action {
                     FrameStep::Continue => continue,
@@ -1924,9 +1830,7 @@ impl Preprocessor {
             // If inside an inactive `#if` branch, discard non-directive tokens fast.
             if !self.is_active_branch() {
                 if rt.flags.contains(TokenFlags::INCOMPLETE) {
-                    return Err(PpError::UnterminatedToken {
-                        span: self.sources.map_span(header, rt.start, rt.end()),
-                    });
+                    return Err(PpError::UnterminatedToken { span: self.sources.map_span(header, rt.start, rt.end()) });
                 }
                 continue;
             }
@@ -1965,11 +1869,8 @@ impl Preprocessor {
     }
 
     /// Reads the rest of the current logical line (up to `Newline` or `Eof`) into `out`.
-    fn read_directive_line(
-        mut self,
-        move header: HeaderId,
-        out: &mut CompactVec<PpToken>,
-    ) -> Result<(), PpError> using alloc: Alloc<'_> {
+    fn read_directive_line(mut self, move header: HeaderId, out: &mut CompactVec<PpToken>) -> Result<(), PpError>
+    using alloc: Alloc<'_> {
         loop {
             let (pos, at_ls) = {
                 let f = self.frames.last().ok_or(PpError::OutOfState { state: self.state })?;
@@ -2067,10 +1968,10 @@ impl Preprocessor {
             let invalid = match f.guard {
                 GuardDetect::Initial => !matches!(dir_kind, DirKind::If | DirKind::Ifndef),
                 GuardDetect::SawIfndef { .. } => dir_kind != DirKind::Define,
-                GuardDetect::Active { .. } => cond_depth == 1 && matches!(
-                    dir_kind,
-                    DirKind::Elif | DirKind::Elifdef | DirKind::Elifndef | DirKind::Else
-                ),
+                GuardDetect::Active { .. } => {
+                    cond_depth == 1
+                        && matches!(dir_kind, DirKind::Elif | DirKind::Elifdef | DirKind::Elifndef | DirKind::Else)
+                }
                 GuardDetect::Closed { .. } => true,
                 GuardDetect::Invalid => false,
             };
@@ -2125,11 +2026,7 @@ impl Preprocessor {
                     }
                     CondBranch::evaluated(self.is_defined(tok.sym) == (dir_kind == DirKind::Ifdef))
                 };
-                self.cond_stack.try_push(CondFrame {
-                    open_start: hash_rt.start,
-                    open_end: hash_rt.end(),
-                    branch,
-                })?;
+                self.cond_stack.try_push(CondFrame { open_start: hash_rt.start, open_end: hash_rt.end(), branch })?;
                 return Ok(FrameStep::Continue);
             }
             DirKind::Elif | DirKind::Elifdef | DirKind::Elifndef => {
@@ -2170,7 +2067,10 @@ impl Preprocessor {
                 if self.cond_stack.len() <= base {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
                 }
-                let (c, outer) = self.cond_stack.as_mut_slice().split_last_mut()
+                let (c, outer) = self
+                    .cond_stack
+                    .as_mut_slice()
+                    .split_last_mut()
                     .ok_or(PpError::UnexpectedDirective { span: hash_span })?;
                 if outer.last().map_or(true, CondFrame::active) {
                     if let Some(tok) = rest.first() {
@@ -2189,8 +2089,8 @@ impl Preprocessor {
                 if self.cond_stack.len() <= base {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
                 }
-                let (_, outer) = self.cond_stack.as_slice().split_last()
-                    .ok_or(PpError::UnexpectedDirective { span: hash_span })?;
+                let (_, outer) =
+                    self.cond_stack.as_slice().split_last().ok_or(PpError::UnexpectedDirective { span: hash_span })?;
                 if outer.last().map_or(true, CondFrame::active) {
                     if let Some(tok) = rest.first() {
                         return Err(PpError::MalformedDirective { span: tok.span });
@@ -2206,9 +2106,8 @@ impl Preprocessor {
                 }
                 return Ok(FrameStep::Continue);
             }
-            DirKind::Define | DirKind::Undef | DirKind::Include | DirKind::IncludeNext
-            | DirKind::Pragma | DirKind::Error | DirKind::Warning | DirKind::Line
-            | DirKind::Unknown => {}
+            DirKind::Define | DirKind::Undef | DirKind::Include | DirKind::IncludeNext | DirKind::Pragma
+            | DirKind::Error | DirKind::Warning | DirKind::Line | DirKind::Unknown => {}
         }
 
         // Skip all non-conditional directives inside inactive branches.
@@ -2257,10 +2156,8 @@ impl Preprocessor {
             }
             DirKind::Line => {
                 self.read_directive_line(header, rest)?;
-                let mut expanded = LinearGuard::new(
-                    CompactVec::new(),
-                    move |v: CompactVec<ExpToken>| v.drop_with(alloc),
-                );
+                let mut expanded =
+                    LinearGuard::new(CompactVec::new(), move |v: CompactVec<ExpToken>| v.drop_with(alloc));
                 for &tok in rest.as_slice() {
                     expanded.try_push(ExpToken { tok, hide: HideSetId::EMPTY })?;
                 }
@@ -2276,9 +2173,10 @@ impl Preprocessor {
                 if first.kind != TokenKind::Number || !bytes.iter().all(u8::is_ascii_digit) {
                     return Err(malformed());
                 }
-                let line_no = bytes.iter().try_fold(0i32, |n, &d| {
-                    n.checked_mul(10)?.checked_add(i32::from(d - b'0'))
-                }).ok_or_else(malformed)?;
+                let line_no = bytes
+                    .iter()
+                    .try_fold(0i32, |n, &d| n.checked_mul(10)?.checked_add(i32::from(d - b'0')))
+                    .ok_or_else(malformed)?;
                 if line_no == 0 {
                     return Err(malformed());
                 }
@@ -2324,14 +2222,12 @@ impl Preprocessor {
         (bang.kind == TokenKind::Bang
             && defined.kind == TokenKind::Ident
             && defined.sym == self.sym_defined
-            && name.kind == TokenKind::Ident).then_some(name.sym)
+            && name.kind == TokenKind::Ident)
+            .then_some(name.sym)
     }
 
-    fn handle_define(
-        mut self,
-        move hash_span: Span,
-        line: &mut [PpToken],
-    ) -> Result<(), PpError> using alloc: Alloc<'_> {
+    fn handle_define(mut self, move hash_span: Span, line: &mut [PpToken]) -> Result<(), PpError> using alloc: Alloc<'_>
+    {
         let Some(&name_tok) = line.first() else {
             return Err(PpError::MalformedDirective { span: hash_span });
         };
@@ -2355,15 +2251,10 @@ impl Preprocessor {
         // Function-like macro iff `(` immediately follows the macro name with NO leading whitespace!
         let mut idx = 1usize;
         let mut is_fn = false;
-        let mut params = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<Sym>| v.drop_with(alloc),
-        );
+        let mut params = LinearGuard::new(CompactVec::new(), move |v: CompactVec<Sym>| v.drop_with(alloc));
         let mut variadic: Option<Sym> = None;
 
-        if line.get(idx).is_some_and(|t| {
-            t.kind == TokenKind::LParen && !t.flags.contains(TokenFlags::LEADING_SPACE)
-        }) {
+        if line.get(idx).is_some_and(|t| t.kind == TokenKind::LParen && !t.flags.contains(TokenFlags::LEADING_SPACE)) {
             is_fn = true;
             idx += 1;
             let mut closed = false;
@@ -2422,12 +2313,12 @@ impl Preprocessor {
         }
 
         // Remaining tokens form the replacement list; strip `LEADING_SPACE` on first body token.
-        let replacement = line.get_mut(idx..)
-            .ok_or(PpError::MalformedDirective { span: hash_span })?;
+        let replacement = line.get_mut(idx..).ok_or(PpError::MalformedDirective { span: hash_span })?;
         let mut previous = None;
         let mut tokens = replacement.iter_mut().peekable();
         while let Some(tok) = tokens.next() {
-            if is_fn && tok.kind == TokenKind::Hash
+            if is_fn
+                && tok.kind == TokenKind::Hash
                 && !tokens.peek().is_some_and(|target| {
                     target.kind == TokenKind::Ident
                         && (Some(target.sym) == variadic || params.as_slice().contains(&target.sym))
@@ -2436,12 +2327,13 @@ impl Preprocessor {
                 return Err(PpError::MalformedDirective { span: tok.span });
             }
             if tok.kind == TokenKind::HashHash
-                && (previous.is_none() || tokens.peek().is_none()
-                    || previous == Some(TokenKind::HashHash))
+                && (previous.is_none() || tokens.peek().is_none() || previous == Some(TokenKind::HashHash))
             {
                 return Err(PpError::MalformedDirective { span: tok.span });
             }
-            if variadic.is_some() && tok.kind == TokenKind::Ident && tok.sym == self.sym_va_opt
+            if variadic.is_some()
+                && tok.kind == TokenKind::Ident
+                && tok.sym == self.sym_va_opt
                 && tokens.peek().map(|t| t.kind) != Some(TokenKind::LParen)
             {
                 return Err(PpError::MalformedDirective { span: tok.span });
@@ -2453,14 +2345,7 @@ impl Preprocessor {
             previous = Some(tok.kind);
         }
 
-        self.macros.define(
-            name_tok.sym,
-            name_tok.span,
-            is_fn,
-            params.as_slice(),
-            variadic,
-            replacement,
-        )?;
+        self.macros.define(name_tok.sym, name_tok.span, is_fn, params.as_slice(), variadic, replacement)?;
         Ok(())
     }
 
@@ -2493,27 +2378,22 @@ impl Preprocessor {
         let first_tok = self.materialize_raw_token(header, first_rt)?;
         self.read_directive_line(header, rest)?;
 
-        let mut header_name_buf = LinearGuard::new(
-            CompactString::new(),
-            move |s: CompactString| s.drop_with(alloc),
-        );
+        let mut header_name_buf = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
         let angled: bool;
-        if first_tok.kind == TokenKind::HeaderNameAngle || first_tok.kind == TokenKind::HeaderNameQuote
-        {
+        if first_tok.kind == TokenKind::HeaderNameAngle || first_tok.kind == TokenKind::HeaderNameQuote {
             if let Some(extra) = rest.as_slice().first() {
                 return Err(PpError::MalformedDirective { span: extra.span });
             }
             angled = first_tok.kind == TokenKind::HeaderNameAngle;
-            let inner = self.interner.get_str(first_tok.sym)
+            let inner = self
+                .interner
+                .get_str(first_tok.sym)
                 .and_then(|raw| raw.get(1..raw.len().saturating_sub(1)))
                 .ok_or(PpError::MalformedDirective { span: first_tok.span })?;
             header_name_buf.try_push_str(inner)?;
         } else {
             // Computed include: macro-expand the line!
-            let mut exp = LinearGuard::new(
-                CompactVec::new(),
-                move |v: CompactVec<ExpToken>| v.drop_with(alloc),
-            );
+            let mut exp = LinearGuard::new(CompactVec::new(), move |v: CompactVec<ExpToken>| v.drop_with(alloc));
             exp.try_push(ExpToken { tok: first_tok, hide: HideSetId::EMPTY })?;
             for &t in rest.as_slice() {
                 exp.try_push(ExpToken { tok: t, hide: HideSetId::EMPTY })?;
@@ -2524,10 +2404,7 @@ impl Preprocessor {
         }
 
         // Normalize `./` segments while rejecting escapes above root.
-        let mut norm_name = LinearGuard::new(
-            CompactString::new(),
-            move |s: CompactString| s.drop_with(alloc),
-        );
+        let mut norm_name = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
         let path = normalize_include_name(header_name_buf.as_str(), &mut norm_name)?;
         let lookup_key = self.include_lookup_key(path, angled, is_next)?;
 
@@ -2592,12 +2469,7 @@ impl Preprocessor {
         Ok(())
     }
 
-    fn compute_frame_search_slot(
-        self,
-        angled: bool,
-        is_next: bool,
-        slot: usize,
-    ) -> Result<Option<u32>, PpError> {
+    fn compute_frame_search_slot(self, angled: bool, is_next: bool, slot: usize) -> Result<Option<u32>, PpError> {
         let offset = if is_next {
             let start = match self.frames.last().and_then(|f| f.search_slot) {
                 None => 0,
@@ -2656,20 +2528,15 @@ impl Preprocessor {
         false
     }
 
-    fn record_include_guard(
-        mut self,
-        move digest: ContentId,
-        move guard: Sym,
-    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    fn record_include_guard(mut self, move digest: ContentId, move guard: Sym) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_> {
         for entry in self.include_guards.as_mut_slice() {
             if entry.path_digest == digest {
                 entry.guard = guard;
                 return Ok(());
             }
         }
-        self.include_guards
-            .try_push(IncludeGuardEntry { path_digest: digest, guard })
-            .map_err(|r| r.why)
+        self.include_guards.try_push(IncludeGuardEntry { path_digest: digest, guard }).map_err(|r| r.why)
     }
 
     fn lookup_resolved_include(self, move key: ContentId) -> Option<ContentId> {
@@ -2681,20 +2548,15 @@ impl Preprocessor {
         None
     }
 
-    fn record_resolved_include(
-        mut self,
-        move key: ContentId,
-        move path_digest: ContentId,
-    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    fn record_resolved_include(mut self, move key: ContentId, move path_digest: ContentId) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_> {
         for entry in self.resolved_includes.as_mut_slice() {
             if entry.key == key {
                 entry.path_digest = path_digest;
                 return Ok(());
             }
         }
-        self.resolved_includes
-            .try_push(ResolvedInclude { key, path_digest })
-            .map_err(|r| r.why)
+        self.resolved_includes.try_push(ResolvedInclude { key, path_digest }).map_err(|r| r.why)
     }
 
     fn lookup_has_include(self, move key: ContentId) -> Option<bool> {
@@ -2706,27 +2568,18 @@ impl Preprocessor {
         None
     }
 
-    fn record_has_include(
-        mut self,
-        move key: ContentId,
-        present: bool,
-    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    fn record_has_include(mut self, move key: ContentId, present: bool) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_> {
         for entry in self.has_include_cache.as_mut_slice() {
             if entry.key == key {
                 entry.present = present;
                 return Ok(());
             }
         }
-        self.has_include_cache
-            .try_push(HasIncludeEntry { key, present })
-            .map_err(|r| r.why)
+        self.has_include_cache.try_push(HasIncludeEntry { key, present }).map_err(|r| r.why)
     }
 
-    fn handle_pragma(
-        mut self,
-        move hash_span: Span,
-        tokens: &[PpToken],
-    ) -> Result<(), PpError> using alloc: Alloc<'_> {
+    fn handle_pragma(mut self, move hash_span: Span, tokens: &[PpToken]) -> Result<(), PpError> using alloc: Alloc<'_> {
         let Some((&first, rest)) = tokens.split_first() else {
             return Ok(());
         };
@@ -2753,11 +2606,7 @@ impl Preprocessor {
     /// - `#pragma pack(n)` -> set to `Some(n)`
     /// - `#pragma pack(push)` / `push, n` / `push, id` / `push, id, n`
     /// - `#pragma pack(pop)` / `pop, n` / `pop, id` / `pop, id, n`
-    fn handle_pragma_pack(
-        mut self,
-        move span: Span,
-        tokens: &[PpToken],
-    ) -> Result<(), PpError> using alloc: Alloc<'_> {
+    fn handle_pragma_pack(mut self, move span: Span, tokens: &[PpToken]) -> Result<(), PpError> using alloc: Alloc<'_> {
         let [open, inner @ .., close] = tokens else {
             return Err(PpError::MalformedDirective { span });
         };
@@ -2771,10 +2620,7 @@ impl Preprocessor {
 
         // Macro-expand inner tokens (common in MSVC/GCC headers: `#pragma pack(MY_PACK)`).
         let header = self.frames.last().map_or(HeaderId(NONE), |f| f.header);
-        let mut exp = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<ExpToken>| v.drop_with(alloc),
-        );
+        let mut exp = LinearGuard::new(CompactVec::new(), move |v: CompactVec<ExpToken>| v.drop_with(alloc));
         for &t in inner {
             exp.try_push(ExpToken { tok: t, hide: HideSetId::EMPTY })?;
         }
@@ -2863,15 +2709,11 @@ impl Preprocessor {
     fn set_pack(mut self, move pack: Option<u32>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let token_index = compact_len(self.output.len(), "pragma pack token index")?;
         self.current_pack = pack;
-        if let Some(last) = self.pack_events.last_mut().filter(|last| {
-            last.token_index == token_index
-        }) {
+        if let Some(last) = self.pack_events.last_mut().filter(|last| last.token_index == token_index) {
             last.pack = pack;
             return Ok(());
         }
-        self.pack_events
-            .try_push(PackEvent { token_index, pack })
-            .map_err(|r| r.why)
+        self.pack_events.try_push(PackEvent { token_index, pack }).map_err(|r| r.why)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2897,11 +2739,8 @@ impl Preprocessor {
     }
 
     /// Expands a self-contained token list (e.g., `#if` expression or computed `#include`).
-    fn expand_token_list(
-        mut self,
-        move header: HeaderId,
-        stream: &mut CompactVec<ExpToken>,
-    ) -> Result<(), PpError> using alloc: Alloc<'_> {
+    fn expand_token_list(mut self, move header: HeaderId, stream: &mut CompactVec<ExpToken>) -> Result<(), PpError>
+    using alloc: Alloc<'_> {
         self.expand_loop(header, stream, false, 0)
     }
 
@@ -2924,10 +2763,10 @@ impl Preprocessor {
         }
         // Reuse the input allocation as the work stack. The caller owns the
         // output even on error and discards any partial expansion.
-        let mut pending = LinearGuard::new(
-            blaze_own::replace_linear(stream, CompactVec::new()),
-            move |v: CompactVec<ExpToken>| v.drop_with(alloc),
-        );
+        let mut pending =
+            LinearGuard::new(blaze_own::replace_linear(stream, CompactVec::new()), move |v: CompactVec<ExpToken>| {
+                v.drop_with(alloc)
+            });
         pending.as_mut_slice().reverse();
         let out = stream;
 
@@ -2953,10 +2792,7 @@ impl Preprocessor {
                 continue;
             }
 
-            let mut rep = LinearGuard::new(
-                CompactVec::new(),
-                move |v: CompactVec<ExpToken>| v.drop_with(alloc),
-            );
+            let mut rep = LinearGuard::new(CompactVec::new(), move |v: CompactVec<ExpToken>| v.drop_with(alloc));
             match def.kind {
                 MacroKind::Builtin(b) => {
                     let expanded = self.expand_builtin_macro(b, cur.tok.span, cur.tok.flags)?;
@@ -2983,14 +2819,10 @@ impl Preprocessor {
                     let _lparen = pending.pop();
 
                     // Collect arguments up to balanced `)`.
-                    let mut arg_tokens = LinearGuard::new(
-                        CompactVec::new(),
-                        move |v: CompactVec<ExpToken>| v.drop_with(alloc),
-                    );
-                    let mut arg_ranges = LinearGuard::new(
-                        CompactVec::new(),
-                        move |v: CompactVec<(u32, u32)>| v.drop_with(alloc),
-                    );
+                    let mut arg_tokens =
+                        LinearGuard::new(CompactVec::new(), move |v: CompactVec<ExpToken>| v.drop_with(alloc));
+                    let mut arg_ranges =
+                        LinearGuard::new(CompactVec::new(), move |v: CompactVec<(u32, u32)>| v.drop_with(alloc));
                     let rparen_hide = self.collect_macro_args(
                         header,
                         cur.tok.span,
@@ -3019,19 +2851,16 @@ impl Preprocessor {
 
                     // C11/C17 require an argument for the ellipsis, even if empty.
                     // F(x,) supplies one more range than F(x).
-                    let require_tail = is_variadic && self.lang == Lang::C
-                        && !self.gnu_extensions() && !self.dialect.is_c23();
-                    let expected = params_len.checked_add(u32::from(require_tail))
+                    let require_tail =
+                        is_variadic && self.lang == Lang::C && !self.gnu_extensions() && !self.dialect.is_c23();
+                    let expected = params_len
+                        .checked_add(u32::from(require_tail))
                         .ok_or(PpError::ExpansionLimitExceeded { span: cur.tok.span })?;
                     if actual_args < at(expected) || (!is_variadic && actual_args > formal_count) {
                         let Ok(got) = u32::try_from(actual_args) else {
                             return Err(PpError::ExpansionLimitExceeded { span: cur.tok.span });
                         };
-                        return Err(PpError::MacroArgCountMismatch {
-                            span: cur.tok.span,
-                            expected,
-                            got,
-                        });
+                        return Err(PpError::MacroArgCountMismatch { span: cur.tok.span, expected, got });
                     }
 
                     // Prosser's hide set for function-like expansion:
@@ -3088,10 +2917,7 @@ impl Preprocessor {
                     Self::charge(&mut self.spelling_left, bytes, span)?;
                     return Ok(PpToken::new(TokenKind::StrLit, span, sym, flags));
                 }
-                let mut quoted = LinearGuard::new(
-                    CompactString::new(),
-                    move |s: CompactString| s.drop_with(alloc),
-                );
+                let mut quoted = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
                 quoted.try_push('"')?;
                 if let Some(sf) = self.frames.last().and_then(|f| self.sources.get(f.header)) {
                     let bytes = sf.path().len().saturating_mul(2);
@@ -3236,8 +3062,7 @@ impl Preprocessor {
         };
         let mut cur_start = offset(arg_tokens.len())?;
         loop {
-            let Some(mut et) = self.pull_next_exp_token(header, pending, can_pull_from_file)?
-            else {
+            let Some(mut et) = self.pull_next_exp_token(header, pending, can_pull_from_file)? else {
                 return Err(PpError::UnterminatedMacroInvocation { span: call_span });
             };
             Self::charge(&mut self.expansion_left, 1, call_span)?;
@@ -3276,20 +3101,20 @@ impl Preprocessor {
         let invalid = || PpError::MalformedDirective { span: call_span };
         let mut positions = 0..at(def.body_len);
         while let Some(i) = positions.next() {
-            let body = self.macros.body.as_slice().get(at(def.body_start)..)
-                .and_then(|s| s.get(..at(def.body_len))).ok_or_else(invalid)?;
+            let body = self
+                .macros
+                .body
+                .as_slice()
+                .get(at(def.body_start)..)
+                .and_then(|s| s.get(..at(def.body_len)))
+                .ok_or_else(invalid)?;
             let raw_t = *body.get(i).ok_or_else(invalid)?;
             // Check for `##` token pasting in object-like macro body.
             if raw_t.kind == TokenKind::HashHash {
                 let lhs = out.pop().ok_or(PpError::MalformedDirective { span: call_span })?;
                 let rhs_raw = *positions.next().and_then(|j| body.get(j)).ok_or_else(invalid)?;
                 let rhs = ExpToken {
-                    tok: PpToken::new(
-                        rhs_raw.kind,
-                        call_span,
-                        rhs_raw.sym,
-                        rhs_raw.flags.with(TokenFlags::EXPANDED),
-                    ),
+                    tok: PpToken::new(rhs_raw.kind, call_span, rhs_raw.sym, rhs_raw.flags.with(TokenFlags::EXPANDED)),
                     hide,
                 };
                 out.try_push(self.paste_tokens(lhs, rhs, call_span)?)?;
@@ -3302,9 +3127,7 @@ impl Preprocessor {
                     flags = flags.with(TokenFlags::LEADING_SPACE);
                 }
             }
-            out.try_push(
-                ExpToken { tok: PpToken::new(raw_t.kind, call_span, raw_t.sym, flags), hide },
-            )?;
+            out.try_push(ExpToken { tok: PpToken::new(raw_t.kind, call_span, raw_t.sym, flags), hide })?;
         }
         Ok(())
     }
@@ -3341,28 +3164,17 @@ impl Preprocessor {
         };
         // Cache each argument's prescan once, including empty expansions. Raw-only
         // uses (#, ##) and discarded arguments must never advance __COUNTER__.
-        let mut ranges = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<Option<(u32, u32)>>| v.drop_with(alloc),
-        );
+        let mut ranges =
+            LinearGuard::new(CompactVec::new(), move |v: CompactVec<Option<(u32, u32)>>| v.drop_with(alloc));
         for _ in 0..formal_count {
             ranges.try_push(None)?;
         }
-        let mut cache = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<ExpToken>| v.drop_with(alloc),
-        );
-        let mut va_expanded = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<ExpToken>| v.drop_with(alloc),
-        );
+        let mut cache = LinearGuard::new(CompactVec::new(), move |v: CompactVec<ExpToken>| v.drop_with(alloc));
+        let mut va_expanded = LinearGuard::new(CompactVec::new(), move |v: CompactVec<ExpToken>| v.drop_with(alloc));
         let mut va_ready = false;
 
         // Flatten body (expanding `__VA_OPT__(...)` before substitution/pasting).
-        let mut body_flat = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<PpToken>| v.drop_with(alloc),
-        );
+        let mut body_flat = LinearGuard::new(CompactVec::new(), move |v: CompactVec<PpToken>| v.drop_with(alloc));
         let body_len = at(def.body_len);
         let body_start = at(def.body_start);
         let replacement = |table: &MacroTable, i: usize| {
@@ -3416,8 +3228,12 @@ impl Preprocessor {
 
         // Helper closure to look up a parameter index by symbol.
         let param_of = |sym: Sym, table: &MacroTable| -> Result<Option<ParamRef>, PpError> {
-            let params_slice = table.params.as_slice().get(at(params_start)..)
-                .and_then(|s| s.get(..formal_count)).ok_or_else(invalid)?;
+            let params_slice = table
+                .params
+                .as_slice()
+                .get(at(params_start)..)
+                .and_then(|s| s.get(..formal_count))
+                .ok_or_else(invalid)?;
             if variadic == Some(sym) {
                 return Ok(Some(ParamRef::Variadic));
             }
@@ -3431,10 +3247,7 @@ impl Preprocessor {
         };
 
         // Track whether each emitted slot was a placemaker (empty argument next to `##`).
-        let mut items = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<SubItem>| v.drop_with(alloc),
-        );
+        let mut items = LinearGuard::new(CompactVec::new(), move |v: CompactVec<SubItem>| v.drop_with(alloc));
 
         let flat_len = body_flat.len();
         let flat = |index: usize| body_flat.as_slice().get(index).copied().ok_or_else(invalid);
@@ -3449,7 +3262,8 @@ impl Preprocessor {
 
             // GNU drops the comma for an omitted tail, but keeps it for an explicit
             // empty tail. ISO C uses the ordinary ## placemaker rules in both cases.
-            if self.gnu_extensions() && variadic.is_some()
+            if self.gnu_extensions()
+                && variadic.is_some()
                 && t.kind == TokenKind::Comma
                 && i + 2 < flat_len
                 && flat(i + 1)?.kind == TokenKind::HashHash
@@ -3460,12 +3274,10 @@ impl Preprocessor {
                     i += 3;
                     continue;
                 } else {
-                    items.try_push(
-                        SubItem::Tok(ExpToken {
-                            tok: PpToken::new(t.kind, call_span, t.sym, t.flags.with(TokenFlags::EXPANDED)),
-                            hide,
-                        }),
-                    )?;
+                    items.try_push(SubItem::Tok(ExpToken {
+                        tok: PpToken::new(t.kind, call_span, t.sym, t.flags.with(TokenFlags::EXPANDED)),
+                        hide,
+                    }))?;
                     if !va_ready {
                         va_expanded.try_extend_from_slice(va_raw)?;
                         self.expand_loop(header, &mut va_expanded, false, prescan_depth)?;
@@ -3483,8 +3295,7 @@ impl Preprocessor {
             }
 
             // `#` stringification operator: stringifies the RAW (unexpanded) argument!
-            if t.kind == TokenKind::Hash && i + 1 < flat_len && flat(i + 1)?.kind == TokenKind::Ident
-            {
+            if t.kind == TokenKind::Hash && i + 1 < flat_len && flat(i + 1)?.kind == TokenKind::Ident {
                 let target_sym = flat(i + 1)?.sym;
                 let pref = param_of(target_sym, &self.macros)?;
                 if let Some(pref) = pref {
@@ -3495,12 +3306,10 @@ impl Preprocessor {
                     let str_sym = self.stringify_exp_slice(raw_slice, call_span)?;
                     let mut flags = t.flags.with(TokenFlags::EXPANDED);
                     flags = flags.without(TokenFlags::START_OF_LINE);
-                    items.try_push(
-                        SubItem::Tok(ExpToken {
-                            tok: PpToken::new(TokenKind::StrLit, call_span, str_sym, flags),
-                            hide,
-                        }),
-                    )?;
+                    items.try_push(SubItem::Tok(ExpToken {
+                        tok: PpToken::new(TokenKind::StrLit, call_span, str_sym, flags),
+                        hide,
+                    }))?;
                     i += 2;
                     continue;
                 }
@@ -3514,11 +3323,7 @@ impl Preprocessor {
             }
 
             // Parameter reference.
-            let pref = if t.kind == TokenKind::Ident {
-                param_of(t.sym, &self.macros)?
-            } else {
-                None
-            };
+            let pref = if t.kind == TokenKind::Ident { param_of(t.sym, &self.macros)? } else { None };
 
             if let Some(pref) = pref {
                 let adj_paste = (i > 0 && flat(i - 1)?.kind == TokenKind::HashHash)
@@ -3595,12 +3400,10 @@ impl Preprocessor {
             }
 
             // Ordinary replacement token.
-            items.try_push(
-                SubItem::Tok(ExpToken {
-                    tok: PpToken::new(t.kind, call_span, t.sym, t.flags.with(TokenFlags::EXPANDED)),
-                    hide,
-                }),
-            )?;
+            items.try_push(SubItem::Tok(ExpToken {
+                tok: PpToken::new(t.kind, call_span, t.sym, t.flags.with(TokenFlags::EXPANDED)),
+                hide,
+            }))?;
             i += 1;
         }
 
@@ -3642,49 +3445,33 @@ impl Preprocessor {
         Ok(())
     }
 
-    fn paste_tokens(
-        mut self,
-        move lhs: ExpToken,
-        move rhs: ExpToken,
-        move span: Span,
-    ) -> Result<ExpToken, PpError> using alloc: Alloc<'_> {
+    fn paste_tokens(mut self, move lhs: ExpToken, move rhs: ExpToken, move span: Span) -> Result<ExpToken, PpError>
+    using alloc: Alloc<'_> {
         let size = self.token_text(lhs.tok).len().saturating_add(self.token_text(rhs.tok).len());
         Self::charge(&mut self.spelling_left, size, span)?;
-        let mut joined = LinearGuard::new(
-            CompactString::new(),
-            move |s: CompactString| s.drop_with(alloc),
-        );
+        let mut joined = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
         joined.try_push_str(self.token_text(lhs.tok))?;
         joined.try_push_str(self.token_text(rhs.tok))?;
         let bytes = joined.as_str().as_bytes();
         let mut lex = Lexer::new(bytes, self.dialect, self.lang);
         let rt = lex.next_token();
         if matches!(rt.kind, TokenKind::Invalid | TokenKind::Eof | TokenKind::Newline)
-            || rt.start != 0 || at(rt.len) != bytes.len()
+            || rt.start != 0
+            || at(rt.len) != bytes.len()
         {
             return Err(PpError::MalformedDirective { span });
         }
         let sym = self.intern_raw_token(bytes, rt)?;
         let hide = self.hides.intersect(lhs.hide, rhs.hide, span)?;
-        let flags = lhs
-            .tok
-            .flags
-            .with(TokenFlags::EXPANDED)
-            .without(TokenFlags::DISABLE_EXPAND);
+        let flags = lhs.tok.flags.with(TokenFlags::EXPANDED).without(TokenFlags::DISABLE_EXPAND);
         Ok(ExpToken { tok: PpToken::new(rt.kind, span, sym, flags), hide })
     }
 
     /// Implements C11 §6.10.3.2 stringification (`#param`) into a `StrLit` symbol.
-    fn stringify_exp_slice(
-        mut self,
-        slice: &[ExpToken],
-        move span: Span,
-    ) -> Result<Sym, PpError> using alloc: Alloc<'_> {
+    fn stringify_exp_slice(mut self, slice: &[ExpToken], move span: Span) -> Result<Sym, PpError> using alloc: Alloc<'_>
+    {
         Self::charge(&mut self.spelling_left, 2, span)?;
-        let mut s = LinearGuard::new(
-            CompactString::new(),
-            move |buf: CompactString| buf.drop_with(alloc),
-        );
+        let mut s = LinearGuard::new(CompactString::new(), move |buf: CompactString| buf.drop_with(alloc));
         s.try_push('"')?;
         for (k, et) in slice.iter().enumerate() {
             // At most one escape per byte and one separating space per token.
@@ -3707,14 +3494,8 @@ impl Preprocessor {
     }
 
     /// Joins raw directive tokens into an unquoted message symbol (for `#error` / `#warning`).
-    fn stringify_raw_slice(
-        mut self,
-        slice: &[PpToken],
-    ) -> Result<Sym, AllocFailure> using alloc: Alloc<'_> {
-        let mut s = LinearGuard::new(
-            CompactString::new(),
-            move |buf: CompactString| buf.drop_with(alloc),
-        );
+    fn stringify_raw_slice(mut self, slice: &[PpToken]) -> Result<Sym, AllocFailure> using alloc: Alloc<'_> {
+        let mut s = LinearGuard::new(CompactString::new(), move |buf: CompactString| buf.drop_with(alloc));
         for (k, tok) in slice.iter().enumerate() {
             if k > 0 && tok.flags.contains(TokenFlags::LEADING_SPACE) {
                 s.try_push(' ')?;
@@ -3780,32 +3561,23 @@ impl Preprocessor {
         // Step 1: resolve `defined`, `__has_include`, `__has_include_next`, `__has_builtin`,
         // `__has_attribute`, `__has_feature`, `__has_extension` BEFORE general macro expansion
         // of their operands!
-        let mut pre = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<ExpToken>| v.drop_with(alloc),
-        );
+        let mut pre = LinearGuard::new(CompactVec::new(), move |v: CompactVec<ExpToken>| v.drop_with(alloc));
         let mut i = 0usize;
         while let Some(&t) = raw_tokens.get(i) {
             let invalid = || PpError::InvalidExpr { span: t.span };
             let tail = raw_tokens.get(i + 1..).ok_or_else(invalid)?;
             if t.kind == TokenKind::Ident && t.sym == self.sym_defined {
                 let (name_sym, consumed) = defined_operand(tail.iter().copied(), t.span)?;
-                let val_sym = self.interner.intern(
-                    if self.is_defined(name_sym) { b"1" } else { b"0" },
-                )?;
-                pre.try_push(
-                    ExpToken {
-                        tok: PpToken::new(TokenKind::Number, t.span, val_sym, TokenFlags::NONE),
-                        hide: HideSetId::EMPTY,
-                    },
-                )?;
+                let val_sym = self.interner.intern(if self.is_defined(name_sym) { b"1" } else { b"0" })?;
+                pre.try_push(ExpToken {
+                    tok: PpToken::new(TokenKind::Number, t.span, val_sym, TokenFlags::NONE),
+                    hide: HideSetId::EMPTY,
+                })?;
                 i += consumed + 1;
                 continue;
             }
 
-            if t.kind == TokenKind::Ident
-                && (t.sym == self.sym_has_include || t.sym == self.sym_has_include_next)
-            {
+            if t.kind == TokenKind::Ident && (t.sym == self.sym_has_include || t.sym == self.sym_has_include_next) {
                 probes += 1;
                 if probes > MAX_IF_PROBES {
                     return Err(PpError::ExpansionLimitExceeded { span: t.span });
@@ -3837,10 +3609,8 @@ impl Preprocessor {
                     return Err(invalid());
                 }
                 let inner = args.get(..end).ok_or_else(invalid)?;
-                let mut arg_exp = LinearGuard::new(
-                    CompactVec::new(),
-                    move |v: CompactVec<ExpToken>| v.drop_with(alloc),
-                );
+                let mut arg_exp =
+                    LinearGuard::new(CompactVec::new(), move |v: CompactVec<ExpToken>| v.drop_with(alloc));
                 for &at in inner {
                     arg_exp.try_push(ExpToken { tok: at, hide: HideSetId::EMPTY })?;
                 }
@@ -3849,30 +3619,21 @@ impl Preprocessor {
                 if inner.first().map(|tok| tok.kind) != Some(TokenKind::Lt) {
                     self.expand_token_list(header, &mut arg_exp)?;
                 }
-                let mut name_buf = LinearGuard::new(
-                    CompactString::new(),
-                    move |s: CompactString| s.drop_with(alloc),
-                );
+                let mut name_buf = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
                 let angled = self
                     .extract_header_from_expanded(arg_exp.as_slice(), &mut name_buf)?
                     .ok_or(PpError::InvalidExpr { span: t.span })?;
-                let mut norm = LinearGuard::new(
-                    CompactString::new(),
-                    move |s: CompactString| s.drop_with(alloc),
-                );
+                let mut norm = LinearGuard::new(CompactString::new(), move |s: CompactString| s.drop_with(alloc));
                 let path = normalize_include_name(name_buf.as_str(), &mut norm)?;
                 let key = self.include_lookup_key(path, angled, is_next)?;
-                if let Some(present) = self
-                    .lookup_has_include(key)
-                    .or_else(|| self.lookup_resolved_include(key).map(|_| true))
+                if let Some(present) =
+                    self.lookup_has_include(key).or_else(|| self.lookup_resolved_include(key).map(|_| true))
                 {
                     let val_sym = self.interner.intern(if present { b"1" } else { b"0" })?;
-                    pre.try_push(
-                        ExpToken {
-                            tok: PpToken::new(TokenKind::Number, t.span, val_sym, TokenFlags::NONE),
-                            hide: HideSetId::EMPTY,
-                        },
-                    )?;
+                    pre.try_push(ExpToken {
+                        tok: PpToken::new(TokenKind::Number, t.span, val_sym, TokenFlags::NONE),
+                        hide: HideSetId::EMPTY,
+                    })?;
                     i += end + 3;
                     continue;
                 }
@@ -3906,14 +3667,11 @@ impl Preprocessor {
                     } else {
                         has_feature_or_extension(query)
                     };
-                    let val_sym =
-                        self.interner.intern(if supported { b"1" } else { b"0" })?;
-                    pre.try_push(
-                        ExpToken {
-                            tok: PpToken::new(TokenKind::Number, t.span, val_sym, TokenFlags::NONE),
-                            hide: HideSetId::EMPTY,
-                        },
-                    )?;
+                    let val_sym = self.interner.intern(if supported { b"1" } else { b"0" })?;
+                    pre.try_push(ExpToken {
+                        tok: PpToken::new(TokenKind::Number, t.span, val_sym, TokenFlags::NONE),
+                        hide: HideSetId::EMPTY,
+                    })?;
                     i += 4;
                     continue;
                 }
@@ -3931,19 +3689,14 @@ impl Preprocessor {
         }
 
         // Step 3: resolve any `defined` produced by macro expansion (GCC/Clang compatibility).
-        let mut final_toks = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<PpToken>| v.drop_with(alloc),
-        );
+        let mut final_toks = LinearGuard::new(CompactVec::new(), move |v: CompactVec<PpToken>| v.drop_with(alloc));
         let mut k = 0usize;
         while let Some(et) = pre.as_slice().get(k) {
             let t = et.tok;
             if t.kind == TokenKind::Ident && t.sym == self.sym_defined {
                 let tail = pre.as_slice().get(k + 1..).ok_or(PpError::InvalidExpr { span: t.span })?;
                 let (name_sym, consumed) = defined_operand(tail.iter().map(|et| et.tok), t.span)?;
-                let val_sym = self.interner.intern(
-                    if self.is_defined(name_sym) { b"1" } else { b"0" },
-                )?;
+                let val_sym = self.interner.intern(if self.is_defined(name_sym) { b"1" } else { b"0" })?;
                 final_toks.try_push(PpToken::new(TokenKind::Number, t.span, val_sym, TokenFlags::NONE))?;
                 k += consumed + 1;
                 continue;
@@ -3956,12 +3709,7 @@ impl Preprocessor {
             return Err(PpError::InvalidExpr { span: hash_span });
         }
 
-        let mut parser = ExprEval {
-            pp: self,
-            toks: final_toks.as_slice(),
-            depth: 0,
-            fallback_span: hash_span,
-        };
+        let mut parser = ExprEval { pp: self, toks: final_toks.as_slice(), depth: 0, fallback_span: hash_span };
         let val = parser.eval_comma(false)?;
         if !parser.toks.is_empty() {
             return Err(PpError::InvalidExpr { span: parser.cur_span() });
@@ -3969,14 +3717,10 @@ impl Preprocessor {
         Ok(IfEvalOutcome::Value(val))
     }
 
-    fn materialize_raw_token(
-        mut self,
-        move header: HeaderId,
-        move rt: RawToken,
-    ) -> Result<PpToken, PpError> using alloc: Alloc<'_> {
+    fn materialize_raw_token(mut self, move header: HeaderId, move rt: RawToken) -> Result<PpToken, PpError>
+    using alloc: Alloc<'_> {
         let span = self.sources.map_span(header, rt.start, rt.end());
-        self.input_tokens_left = self.input_tokens_left.checked_sub(1)
-            .ok_or(PpError::InputLimitExceeded { span })?;
+        self.input_tokens_left = self.input_tokens_left.checked_sub(1).ok_or(PpError::InputLimitExceeded { span })?;
         if rt.flags.contains(TokenFlags::INCOMPLETE) {
             return Err(PpError::UnterminatedToken { span });
         }
@@ -3989,16 +3733,8 @@ impl Preprocessor {
         Ok(PpToken::new(rt.kind, span, sym, rt.flags))
     }
 
-    fn intern_raw_token(
-        mut self,
-        src: &[u8],
-        move rt: RawToken,
-    ) -> Result<Sym, AllocFailure> using alloc: Alloc<'_> {
-        if rt.kind.punct_str().is_some() {
-            Ok(Sym::NONE)
-        } else {
-            self.interner.intern(rt.bytes(src))
-        }
+    fn intern_raw_token(mut self, src: &[u8], move rt: RawToken) -> Result<Sym, AllocFailure> using alloc: Alloc<'_> {
+        if rt.kind.punct_str().is_some() { Ok(Sym::NONE) } else { self.interner.intern(rt.bytes(src)) }
     }
 
     /// Releases every buffer owned by this preprocessor back to `alloc`.
@@ -4033,11 +3769,7 @@ impl<'a> DropWith<Alloc<'a>> for Preprocessor {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-type FrameStep {
-    Continue |
-    YieldRead |
-    FinishedFrame
-}
+type FrameStep { Continue | YieldRead | FinishedFrame }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 type DirKind {
@@ -4061,10 +3793,7 @@ type DirKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-type ParamRef {
-    Positional(u32) |
-    Variadic
-}
+type ParamRef { Positional(u32) | Variadic }
 
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
 const _: () = assert!(core::mem::size_of::<ParamRef>() == 8);
@@ -4073,25 +3802,13 @@ const _: () = assert!(core::mem::size_of::<ParamRef>() == 8);
 const _: () = assert!(core::mem::size_of::<Option<(u32, u32)>>() == 12);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-type SubItem {
-    Tok(ExpToken) |
-    PasteOp |
-    Placemaker
-}
+type SubItem { Tok(ExpToken) | PasteOp | Placemaker }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-type IfEvalOutcome {
-    Value(PpValue) |
-    NeedRead
-}
+type IfEvalOutcome { Value(PpValue) | NeedRead }
 
 /// Depth-bounded (`<= MAX_EXPR_DEPTH`) 64-bit C11/C23 `#if` constant-expression evaluator.
-type ExprEval<'a>(
-    pp: &'a Preprocessor,
-    toks: &'a [PpToken],
-    fallback_span: Span,
-    depth: u8,
-)
+type ExprEval<'a>(pp: &'a Preprocessor, toks: &'a [PpToken], fallback_span: Span, depth: u8)
 
 // Allow one extra level for the failing depth check.
 const _: () = assert!(MAX_EXPR_DEPTH < 255);
@@ -4107,8 +3824,7 @@ impl<'a> ExprEval<'a> {
 
     #[inline]
     fn bump(mut self) -> Result<PpToken, PpError> {
-        let (&token, rest) = self.toks.split_first()
-            .ok_or(PpError::InvalidExpr { span: self.fallback_span })?;
+        let (&token, rest) = self.toks.split_first().ok_or(PpError::InvalidExpr { span: self.fallback_span })?;
         self.toks = rest;
         Ok(token)
     }
@@ -4195,8 +3911,7 @@ impl<'a> ExprEval<'a> {
             }
             self.bump()?;
         }
-        let unary = start.get(..start.len() - self.toks.len())
-            .ok_or(PpError::InvalidExpr { span: self.cur_span() })?;
+        let unary = start.get(..start.len() - self.toks.len()).ok_or(PpError::InvalidExpr { span: self.cur_span() })?;
         let mut val = self.eval_primary(dead)?;
         for t in unary.iter().rev() {
             if t.kind == TokenKind::Minus {
@@ -4232,8 +3947,11 @@ impl<'a> ExprEval<'a> {
                 };
                 Ok(PpValue { bits: literal.bits, unsigned: literal.unsigned })
             }
-            TokenKind::CharLit | TokenKind::U8CharLit | TokenKind::U16CharLit
-            | TokenKind::U32CharLit | TokenKind::WideCharLit => {
+            TokenKind::CharLit
+            | TokenKind::U8CharLit
+            | TokenKind::U16CharLit
+            | TokenKind::U32CharLit
+            | TokenKind::WideCharLit => {
                 let Some(v) = self.pp.char_literal(t) else {
                     return Err(PpError::InvalidExpr { span: t.span });
                 };
@@ -4244,30 +3962,25 @@ impl<'a> ExprEval<'a> {
             }
             TokenKind::Ident => {
                 // C23 / C++ `true` = 1, `false` = 0; any remaining unknown identifier = 0.
-                if (self.pp.dialect.is_c23() || matches!(self.pp.lang, Lang::Cxx))
-                    && t.sym == self.pp.sym_true
-                {
+                if (self.pp.dialect.is_c23() || matches!(self.pp.lang, Lang::Cxx)) && t.sym == self.pp.sym_true {
                     Ok(PpValue::signed(1))
                 } else {
                     Ok(PpValue::signed(0))
                 }
             }
-            TokenKind::Eof | TokenKind::Newline | TokenKind::StrLit | TokenKind::U8StrLit
-            | TokenKind::U16StrLit | TokenKind::U32StrLit | TokenKind::WideStrLit
-            | TokenKind::HeaderNameAngle | TokenKind::HeaderNameQuote | TokenKind::RParen
-            | TokenKind::LBracket | TokenKind::RBracket | TokenKind::LBrace | TokenKind::RBrace
-            | TokenKind::Dot | TokenKind::Ellipsis | TokenKind::Arrow | TokenKind::Comma
-            | TokenKind::Semi | TokenKind::Colon | TokenKind::Question | TokenKind::Tilde
-            | TokenKind::Bang | TokenKind::BangEq | TokenKind::Plus | TokenKind::PlusPlus
-            | TokenKind::PlusEq | TokenKind::Minus | TokenKind::MinusMinus | TokenKind::MinusEq
-            | TokenKind::Star | TokenKind::StarEq | TokenKind::Slash | TokenKind::SlashEq
-            | TokenKind::Percent | TokenKind::PercentEq | TokenKind::Amp | TokenKind::AmpAmp
-            | TokenKind::AmpEq | TokenKind::Pipe | TokenKind::PipePipe | TokenKind::PipeEq
-            | TokenKind::Caret | TokenKind::CaretEq | TokenKind::Eq | TokenKind::EqEq
-            | TokenKind::Lt | TokenKind::LtEq | TokenKind::LtLt | TokenKind::LtLtEq
-            | TokenKind::Gt | TokenKind::GtEq | TokenKind::GtGt | TokenKind::GtGtEq
-            | TokenKind::Hash | TokenKind::HashHash | TokenKind::ColonColon | TokenKind::ArrowStar
-            | TokenKind::DotStar | TokenKind::Spaceship | TokenKind::Invalid => {
+            TokenKind::Eof | TokenKind::Newline | TokenKind::StrLit | TokenKind::U8StrLit | TokenKind::U16StrLit
+            | TokenKind::U32StrLit | TokenKind::WideStrLit | TokenKind::HeaderNameAngle
+            | TokenKind::HeaderNameQuote | TokenKind::RParen | TokenKind::LBracket | TokenKind::RBracket
+            | TokenKind::LBrace | TokenKind::RBrace | TokenKind::Dot | TokenKind::Ellipsis | TokenKind::Arrow
+            | TokenKind::Comma | TokenKind::Semi | TokenKind::Colon | TokenKind::Question | TokenKind::Tilde
+            | TokenKind::Bang | TokenKind::BangEq | TokenKind::Plus | TokenKind::PlusPlus | TokenKind::PlusEq
+            | TokenKind::Minus | TokenKind::MinusMinus | TokenKind::MinusEq | TokenKind::Star | TokenKind::StarEq
+            | TokenKind::Slash | TokenKind::SlashEq | TokenKind::Percent | TokenKind::PercentEq | TokenKind::Amp
+            | TokenKind::AmpAmp | TokenKind::AmpEq | TokenKind::Pipe | TokenKind::PipePipe | TokenKind::PipeEq
+            | TokenKind::Caret | TokenKind::CaretEq | TokenKind::Eq | TokenKind::EqEq | TokenKind::Lt
+            | TokenKind::LtEq | TokenKind::LtLt | TokenKind::LtLtEq | TokenKind::Gt | TokenKind::GtEq
+            | TokenKind::GtGt | TokenKind::GtGtEq | TokenKind::Hash | TokenKind::HashHash | TokenKind::ColonColon
+            | TokenKind::ArrowStar | TokenKind::DotStar | TokenKind::Spaceship | TokenKind::Invalid => {
                 Err(PpError::InvalidExpr { span: t.span })
             }
         }
@@ -4282,7 +3995,8 @@ fn defined_operand(move mut tokens: impl Iterator<Item = PpToken>, move span: Sp
         return Ok((first.sym, 1));
     }
     let name = tokens.next().ok_or_else(invalid)?;
-    if first.kind != TokenKind::LParen || name.kind != TokenKind::Ident
+    if first.kind != TokenKind::LParen
+        || name.kind != TokenKind::Ident
         || tokens.next().map(|t| t.kind) != Some(TokenKind::RParen)
     {
         return Err(invalid());
@@ -4305,11 +4019,7 @@ fn apply_binop(
     let boolean = |v: bool| PpValue::signed(i64::from(v));
     // Unevaluated operands still contribute their type to the conditional operator.
     let signed = |value: Option<i64>| {
-        if dead {
-            Ok(PpValue::signed(0))
-        } else {
-            value.map(PpValue::signed).ok_or_else(invalid)
-        }
+        if dead { Ok(PpValue::signed(0)) } else { value.map(PpValue::signed).ok_or_else(invalid) }
     };
     let bits = match op {
         B::LogOr => return Ok(boolean(a.is_truthy() || b.is_truthy())),
@@ -4353,9 +4063,8 @@ fn apply_binop(
         B::Rem if unsigned => x % y,
         B::Div => return signed(sx.checked_div(sy)),
         B::Rem => return signed(sx.checked_rem(sy)),
-        B::Assign | B::MulAssign | B::DivAssign | B::RemAssign | B::AddAssign
-        | B::SubAssign | B::ShlAssign | B::ShrAssign | B::AndAssign | B::XorAssign
-        | B::OrAssign | B::Comma => return Err(invalid()),
+        B::Assign | B::MulAssign | B::DivAssign | B::RemAssign | B::AddAssign | B::SubAssign | B::ShlAssign
+        | B::ShrAssign | B::AndAssign | B::XorAssign | B::OrAssign | B::Comma => return Err(invalid()),
     };
     Ok(PpValue { bits, unsigned })
 }
@@ -4368,17 +4077,14 @@ fn resume_lexer<'src>(
     move dialect: CDialect,
     move lang: Lang,
 ) -> Result<Lexer<'src>, PpError> {
-    Lexer::resume(src, pos, at_line_start, dialect, lang)
-        .ok_or(PpError::MalformedDirective { span: Span::SYNTHETIC })
+    Lexer::resume(src, pos, at_line_start, dialect, lang).ok_or(PpError::MalformedDirective { span: Span::SYNTHETIC })
 }
 
 /// Normalizes an `#include` path's `./` segments and duplicate `/` while strictly refusing
 /// absolute paths, `\` separators, NUL bytes, or `..` escapes above root (validates as `RelPath`).
 /// Borrow canonical input directly. Only rewritten paths need the caller's empty buffer.
-fn normalize_include_name<'a>(
-    raw: &'a str,
-    out: &'a mut CompactString,
-) -> Result<RelPath<'a>, PpError> using alloc: Alloc<'_> {
+fn normalize_include_name<'a>(raw: &'a str, out: &'a mut CompactString) -> Result<RelPath<'a>, PpError>
+using alloc: Alloc<'_> {
     // Validate the original prefix before cancelling components. Otherwise
     // "C:/../local.h" could silently turn into a package-relative request.
     match RelPath::new(raw) {
@@ -4387,10 +4093,7 @@ fn normalize_include_name<'a>(
         Err(e) => return Err(PpError::Path(e)),
     }
 
-    let mut segs = LinearGuard::new(
-        CompactVec::new(),
-        move |v: CompactVec<&str>| v.drop_with(alloc),
-    );
+    let mut segs = LinearGuard::new(CompactVec::new(), move |v: CompactVec<&str>| v.drop_with(alloc));
     // RelPath already bounded raw to MOST bytes. Keep the borrowed UTF-8 components.
     let mut offset = 0usize;
     for part in raw.split('/') {
@@ -4430,8 +4133,7 @@ fn normalize_include_name<'a>(
 fn format_u64_ascii(move mut val: u64, buf: &mut [u8; 24]) -> Result<&str, PpError> {
     let mut remaining = buf.as_mut_slice();
     loop {
-        let (digit, rest) = remaining.split_last_mut()
-            .ok_or(PpError::InvalidExpr { span: Span::SYNTHETIC })?;
+        let (digit, rest) = remaining.split_last_mut().ok_or(PpError::InvalidExpr { span: Span::SYNTHETIC })?;
         let Ok(remainder) = u8::try_from(val % 10) else {
             return Err(PpError::InvalidExpr { span: Span::SYNTHETIC });
         };
@@ -4488,10 +4190,7 @@ fn has_builtin(name: &[u8]) -> bool {
 
 /// Known GNU/Clang attributes reported by `__has_attribute(x)`.
 fn has_attribute(name: &[u8]) -> bool {
-    let trimmed = name
-        .strip_prefix(b"__")
-        .and_then(|s| s.strip_suffix(b"__"))
-        .unwrap_or(name);
+    let trimmed = name.strip_prefix(b"__").and_then(|s| s.strip_suffix(b"__")).unwrap_or(name);
     matches!(
         trimmed,
         b"packed"

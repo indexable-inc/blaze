@@ -7,12 +7,8 @@ use blaze_trace::debug;
 use crate::comment::{combine_strs_with_missing_comments, contains_comment};
 use crate::config::lists::{DefinitiveListTactic, ListTactic, SeparatorPlace, SeparatorTactic};
 use crate::config::{IndentStyle, StyleEdition, TypeDensity};
-use crate::expr::{
-    ExprType, format_expr, rewrite_assign_rhs, rewrite_tuple, rewrite_unary_prefix,
-};
-use crate::lists::{
-    ListFormatting, ListItem, Separator, definitive_tactic, itemize_list, write_list,
-};
+use crate::expr::{ExprType, format_expr, rewrite_assign_rhs, rewrite_tuple, rewrite_unary_prefix};
+use crate::lists::{ListFormatting, ListItem, Separator, definitive_tactic, itemize_list, write_list};
 use crate::macros::{MacroPosition, rewrite_macro};
 use crate::overflow;
 use crate::pairs::{PairParts, rewrite_pair};
@@ -22,8 +18,8 @@ use crate::shape::Shape;
 use crate::source_map::SpanUtils;
 use crate::spanned::Spanned;
 use crate::utils::{
-    colon_spaces, extra_offset, first_line_width, format_extern, format_mutability,
-    format_range_end, last_line_extendable, last_line_width, mk_sp, rewrite_ident,
+    colon_spaces, extra_offset, first_line_width, format_extern, format_mutability, format_range_end,
+    last_line_extendable, last_line_width, mk_sp, rewrite_ident,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -122,14 +118,7 @@ where
 
         let extra_offset = extra_offset(&buffer, shape);
         let new_shape = shape.shrink_left(extra_offset, mk_sp(span_lo, span_hi))?;
-        let segment_string = rewrite_segment(
-            path_context,
-            segment,
-            &mut span_lo,
-            span_hi,
-            context,
-            new_shape,
-        )?;
+        let segment_string = rewrite_segment(path_context, segment, &mut span_lo, span_hi, context, new_shape)?;
 
         buffer.push_str(&segment_string);
     }
@@ -181,9 +170,7 @@ impl Rewrite for ast::PreciseCapturingArg {
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         match self {
             ast::PreciseCapturingArg::Lifetime(lt) => lt.rewrite_result(context, shape),
-            ast::PreciseCapturingArg::Arg(p, _) => {
-                rewrite_path(context, PathContext::Type, &None, p, shape)
-            }
+            ast::PreciseCapturingArg::Arg(p, _) => rewrite_path(context, PathContext::Type, &None, p, shape),
         }
     }
 }
@@ -196,10 +183,7 @@ impl Rewrite for ast::AssocItemConstraint {
         result.push_str(rewrite_ident(context, self.ident));
 
         if let Some(ref gen_args) = self.gen_args {
-            let budget = shape
-                .width
-                .checked_sub(result.len())
-                .max_width_error(shape.width, self.span)?;
+            let budget = shape.width.checked_sub(result.len()).max_width_error(shape.width, self.span)?;
             let shape = Shape::legacy(budget, shape.indent + result.len());
             let gen_str = rewrite_generic_args(gen_args, context, shape, gen_args.span())?;
             result.push_str(&gen_str);
@@ -212,10 +196,7 @@ impl Rewrite for ast::AssocItemConstraint {
         };
         result.push_str(infix);
 
-        let budget = shape
-            .width
-            .checked_sub(result.len())
-            .max_width_error(shape.width, self.span)?;
+        let budget = shape.width.checked_sub(result.len()).max_width_error(shape.width, self.span)?;
         let shape = Shape::legacy(budget, shape.indent + result.len());
         let rewrite = self.kind.rewrite_result(context, shape)?;
         result.push_str(&rewrite);
@@ -270,28 +251,18 @@ fn rewrite_segment(
         match **args {
             // If we're in a macro ctx then we don't want to remove the `::` even if the args
             // are empty since they could be required tokens.
-            ast::GenericArgs::AngleBracketed(ref data)
-                if (!data.args.is_empty() || context.inside_macro()) =>
-            {
+            ast::GenericArgs::AngleBracketed(ref data) if (!data.args.is_empty() || context.inside_macro()) => {
                 // HACK: squeeze out the span between the identifier and the parameters.
                 // The hack is required so that we don't remove the separator inside macro calls.
                 // This does not work in the presence of comment, hoping that people are
                 // sane about where to put their comment.
-                let separator_snippet = context
-                    .snippet(mk_sp(segment.ident.span.hi(), data.span.lo()))
-                    .trim();
+                let separator_snippet = context.snippet(mk_sp(segment.ident.span.hi(), data.span.lo())).trim();
                 let force_separator = context.inside_macro() && separator_snippet.starts_with("::");
-                let separator = if path_context == PathContext::Expr || force_separator {
-                    "::"
-                } else {
-                    ""
-                };
+                let separator = if path_context == PathContext::Expr || force_separator { "::" } else { "" };
                 result.push_str(separator);
 
                 // Update position of last bracket.
-                *span_lo = context
-                    .snippet_provider
-                    .span_after(mk_sp(*span_lo, span_hi), "<");
+                *span_lo = context.snippet_provider.span_after(mk_sp(*span_lo, span_hi), "<");
             }
             ast::GenericArgs::AngleBracketed(_)
             | ast::GenericArgs::Parenthesized(_)
@@ -322,14 +293,14 @@ fn format_function_type(
     let output_hi = output.span().hi();
     let output = match *output {
         FnRetTy::Ty(ref ty) => {
-            let (prefix, suffix) = if effects.is_some()
-                && !context.inside_macro()
-                && crate::items::ends_in_callable_without_effects(ty)
-            {
-                (" -> (", ")")
-            } else {
-                (" -> ", "")
-            };
+            let (prefix, suffix) =
+                if effects.is_some() && !context.inside_macro() && crate::items::ends_in_callable_without_effects(ty) {
+                    (" -> (", ")")
+                } else if matches!(ty.kind, ast::TyKind::Yields(_)) {
+                    (" ", "")
+                } else {
+                    (" -> ", "")
+                };
             let ty_shape = match context.config.indent_style() {
                 IndentStyle::Block => shape.offset_left(prefix.len(), span)?,
                 IndentStyle::Visual => shape.block_left(prefix.len(), span)?,
@@ -342,16 +313,10 @@ fn format_function_type(
     };
 
     let list_shape = if context.use_block_indent() {
-        Shape::indented(
-            shape.block().indent.block_indent(context.config),
-            context.config,
-        )
+        Shape::indented(shape.block().indent.block_indent(context.config), context.config)
     } else {
         // 2 for ()
-        let budget = shape
-            .width
-            .checked_sub(2)
-            .max_width_error(shape.width, span)?;
+        let budget = shape.width.checked_sub(2).max_width_error(shape.width, span)?;
         // 1 for (
         let offset = shape.indent + 1;
         Shape::legacy(budget, offset)
@@ -362,11 +327,7 @@ fn format_function_type(
     let (list_str, tactic) = if is_inputs_empty {
         let tactic = get_tactics(&[], &output, shape);
         let list_hi = context.snippet_provider.span_before(span, ")");
-        let comment = context
-            .snippet_provider
-            .span_to_snippet(mk_sp(list_lo, list_hi))
-            .unknown_error()?
-            .trim();
+        let comment = context.snippet_provider.span_to_snippet(mk_sp(list_lo, list_hi)).unknown_error()?.trim();
         let comment = if comment.starts_with("//") {
             format!(
                 "{}{}{}",
@@ -408,10 +369,7 @@ fn format_function_type(
         (write_list(&item_vec, &fmt)?, tactic)
     };
 
-    let args = if tactic == DefinitiveListTactic::Horizontal
-        || !context.use_block_indent()
-        || is_inputs_empty
-    {
+    let args = if tactic == DefinitiveListTactic::Horizontal || !context.use_block_indent() || is_inputs_empty {
         format!("({list_str})")
     } else {
         format!(
@@ -422,17 +380,11 @@ fn format_function_type(
         )
     };
     let signature = if output.is_empty()
-        || last_line_width(&args, context.config.tab_spaces()) + first_line_width(&output)
-            <= shape.width
+        || last_line_width(&args, context.config.tab_spaces()) + first_line_width(&output) <= shape.width
     {
         format!("{args}{output}")
     } else {
-        format!(
-            "{}\n{}{}",
-            args,
-            list_shape.indent.to_string(context.config),
-            output.trim_start()
-        )
+        format!("{}\n{}{}", args, list_shape.indent.to_string(context.config), output.trim_start())
     };
     match effects {
         Some(row) => combine_strs_with_missing_comments(
@@ -476,13 +428,15 @@ impl Rewrite for ast::WherePredicate {
                 ref bound_generic_params,
                 ref bounded_ty,
                 ref bounds,
-                ..
+                quantifier,
             }) => {
                 let type_str = bounded_ty.rewrite_result(context, shape)?;
+                let type_str = match quantifier {
+                    Some(before) => format!("{before}{type_str}"),
+                    None => type_str,
+                };
                 let colon = type_bound_colon(context).trim_end();
-                let lhs = if let Some(binder_str) =
-                    rewrite_bound_params(context, shape, bound_generic_params)
-                {
+                let lhs = if let Some(binder_str) = rewrite_bound_params(context, shape, bound_generic_params) {
                     format!("for<{binder_str}> {type_str}{colon}")
                 } else {
                     format!("{type_str}{colon}")
@@ -490,30 +444,28 @@ impl Rewrite for ast::WherePredicate {
 
                 rewrite_assign_rhs(context, lhs, bounds, shape)?
             }
-            ast::WherePredicateKind::RegionPredicate(ast::WhereRegionPredicate {
-                ref lifetime,
-                ref bounds,
-            }) => rewrite_bounded_lifetime(lifetime, bounds, self.span, context, shape)?,
+            ast::WherePredicateKind::RegionPredicate(ast::WhereRegionPredicate { ref lifetime, ref bounds }) => {
+                rewrite_bounded_lifetime(lifetime, bounds, self.span, context, shape)?
+            }
+            ast::WherePredicateKind::ConstPredicate(ref condition) => condition.rewrite_result(context, shape)?,
         };
 
-        let mut result = String::with_capacity(attrs_str.len().saturating_add(pred_str.len()).min(crate::MAX_INITIAL_CAPACITY));
+        let mut result =
+            String::with_capacity(attrs_str.len().saturating_add(pred_str.len()).min(crate::MAX_INITIAL_CAPACITY));
         result.push_str(&attrs_str);
         let pred_start = self.span.lo();
-        let line_len = last_line_width(&attrs_str, context.config.tab_spaces())
-            + 1
-            + first_line_width(&pred_str);
-        if let Some(last_attr) = self.attrs.last().filter(|last_attr| {
-            contains_comment(context.snippet(mk_sp(last_attr.span.hi(), pred_start)))
-        }) {
+        let line_len = last_line_width(&attrs_str, context.config.tab_spaces()) + 1 + first_line_width(&pred_str);
+        if let Some(last_attr) = self
+            .attrs
+            .last()
+            .filter(|last_attr| contains_comment(context.snippet(mk_sp(last_attr.span.hi(), pred_start))))
+        {
             result = combine_strs_with_missing_comments(
                 context,
                 &result,
                 &pred_str,
                 mk_sp(last_attr.span.hi(), pred_start),
-                Shape {
-                    width: shape.width.min(context.config.inline_attribute_width()),
-                    ..shape
-                },
+                Shape { width: shape.width.min(context.config.inline_attribute_width()), ..shape },
                 !last_attr.is_doc_comment(),
             )?;
         } else {
@@ -561,27 +513,17 @@ fn rewrite_generic_args(
                     .args
                     .iter()
                     .map(|x| match x {
-                        ast::AngleBracketedArg::Arg(generic_arg) => {
-                            SegmentParam::from_generic_arg(generic_arg)
-                        }
-                        ast::AngleBracketedArg::Constraint(constraint) => {
-                            SegmentParam::Binding(constraint)
-                        }
+                        ast::AngleBracketedArg::Arg(generic_arg) => SegmentParam::from_generic_arg(generic_arg),
+                        ast::AngleBracketedArg::Constraint(constraint) => SegmentParam::Binding(constraint),
                     })
                     .collect::<Vec<_>>();
 
                 overflow::rewrite_with_angle_brackets(context, "", args.iter(), shape, span)
             }
         }
-        ast::GenericArgs::Parenthesized(data) => format_function_type(
-            &data.inputs,
-            &data.output,
-            data.effects.as_ref(),
-            false,
-            data.span,
-            context,
-            shape,
-        ),
+        ast::GenericArgs::Parenthesized(data) => {
+            format_function_type(&data.inputs, &data.output, data.effects.as_ref(), false, data.span, context, shape)
+        }
         ast::GenericArgs::ParenthesizedElided(..) => Ok("(..)".to_owned()),
     }
 }
@@ -601,12 +543,7 @@ fn rewrite_bounded_lifetime(
         let colon = type_bound_colon(context);
         let overhead = last_line_width(&result, context.config.tab_spaces()) + colon.len();
         let shape = shape.sub_width(overhead, span)?;
-        let result = format!(
-            "{}{}{}",
-            result,
-            colon,
-            join_bounds(context, shape, bounds, true)?
-        );
+        let result = format!("{}{}{}", result, colon, join_bounds(context, shape, bounds, true)?);
         Ok(result)
     }
 }
@@ -629,9 +566,7 @@ impl Rewrite for ast::GenericBound {
             ast::GenericBound::Trait(ref poly_trait_ref) => {
                 let snippet = context.snippet(self.span());
                 let has_paren = snippet.starts_with('(') && snippet.ends_with(')');
-                poly_trait_ref
-                    .rewrite_result(context, shape)
-                    .map(|s| if has_paren { format!("({})", s) } else { s })
+                poly_trait_ref.rewrite_result(context, shape).map(|s| if has_paren { format!("({})", s) } else { s })
             }
             ast::GenericBound::Use(ref args, span) => {
                 overflow::rewrite_with_angle_brackets(context, "use", args.iter(), shape, span)
@@ -654,10 +589,7 @@ impl Rewrite for ast::GenericBounds {
 impl Rewrite for ast::GenericParam {
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         // FIXME: If there are more than one attributes, this will force multiline.
-        let mut result = self
-            .attrs
-            .rewrite_result(context, shape)
-            .unwrap_or(String::new());
+        let mut result = self.attrs.rewrite_result(context, shape).unwrap_or(String::new());
         let has_attrs = !result.is_empty();
 
         let mut param = String::with_capacity(128);
@@ -673,12 +605,8 @@ impl Rewrite for ast::GenericParam {
                     TypeDensity::Wide => " = ",
                 };
                 param.push_str(eq_str);
-                let budget = shape
-                    .width
-                    .checked_sub(param.len())
-                    .max_width_error(shape.width, self.span())?;
-                let rewrite =
-                    default.rewrite_result(context, Shape::legacy(budget, shape.indent))?;
+                let budget = shape.width.checked_sub(param.len()).max_width_error(shape.width, self.span())?;
+                let rewrite = default.rewrite_result(context, Shape::legacy(budget, shape.indent))?;
                 param.push_str(&rewrite);
             }
             span.lo()
@@ -691,27 +619,22 @@ impl Rewrite for ast::GenericParam {
             param.push_str(type_bound_colon(context));
             param.push_str(&self.bounds.rewrite_result(context, shape)?)
         }
-        if let ast::GenericParamKind::Type {
-            default: Some(ref def),
-        } = self.kind
-        {
+        if let ast::GenericParamKind::Type { default: Some(ref def) } = self.kind {
             let eq_str = match context.config.type_punctuation_density() {
                 TypeDensity::Compressed => "=",
                 TypeDensity::Wide => " = ",
             };
             param.push_str(eq_str);
-            let budget = shape
-                .width
-                .checked_sub(param.len())
-                .max_width_error(shape.width, self.span())?;
-            let rewrite =
-                def.rewrite_result(context, Shape::legacy(budget, shape.indent + param.len()))?;
+            let budget = shape.width.checked_sub(param.len()).max_width_error(shape.width, self.span())?;
+            let rewrite = def.rewrite_result(context, Shape::legacy(budget, shape.indent + param.len()))?;
             param.push_str(&rewrite);
         }
 
-        if let Some(last_attr) = self.attrs.last().filter(|last_attr| {
-            contains_comment(context.snippet(mk_sp(last_attr.span.hi(), param_start)))
-        }) {
+        if let Some(last_attr) = self
+            .attrs
+            .last()
+            .filter(|last_attr| contains_comment(context.snippet(mk_sp(last_attr.span.hi(), param_start))))
+        {
             result = combine_strs_with_missing_comments(
                 context,
                 &result,
@@ -737,22 +660,17 @@ impl Rewrite for ast::GenericParam {
 
 impl Rewrite for ast::PolyTraitRef {
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
-        let (binder, shape) = if let Some(lifetime_str) =
-            rewrite_bound_params(context, shape, &self.bound_generic_params)
-        {
-            // 6 is "for<> ".len()
-            let extra_offset = lifetime_str.len() + 6;
-            let shape = shape.offset_left(extra_offset, self.span)?;
-            (format!("for<{lifetime_str}> "), shape)
-        } else {
-            (String::new(), shape)
-        };
+        let (binder, shape) =
+            if let Some(lifetime_str) = rewrite_bound_params(context, shape, &self.bound_generic_params) {
+                // 6 is "for<> ".len()
+                let extra_offset = lifetime_str.len() + 6;
+                let shape = shape.offset_left(extra_offset, self.span)?;
+                (format!("for<{lifetime_str}> "), shape)
+            } else {
+                (String::new(), shape)
+            };
 
-        let ast::TraitBoundModifiers {
-            constness,
-            asyncness,
-            polarity,
-        } = self.modifiers;
+        let ast::TraitBoundModifiers { constness, asyncness, polarity } = self.modifiers;
         let mut constness = constness.as_str().to_string();
         if !constness.is_empty() {
             constness.push(' ');
@@ -765,9 +683,7 @@ impl Rewrite for ast::PolyTraitRef {
         let shape = shape.offset_left(constness.len() + polarity.len(), self.span)?;
 
         let path_str = self.trait_ref.rewrite_result(context, shape)?;
-        Ok(format!(
-            "{binder}{constness}{asyncness}{polarity}{path_str}"
-        ))
+        Ok(format!("{binder}{constness}{asyncness}{polarity}{path_str}"))
     }
 }
 
@@ -808,8 +724,7 @@ impl Rewrite for ast::Ty {
 
                 rewrite_unary_prefix(context, prefix, &*ty, shape)
             }
-            ast::TyKind::Ref(ref lifetime, ref ty, mutbl)
-            | ast::TyKind::PinnedRef(ref lifetime, ref ty, mutbl) => {
+            ast::TyKind::Ref(ref lifetime, ref ty, mutbl) | ast::TyKind::PinnedRef(ref lifetime, ref ty, mutbl) => {
                 let mut_str = format_mutability(mutbl);
                 let mut_len = mut_str.len();
                 let mut result = String::with_capacity(128);
@@ -818,24 +733,13 @@ impl Rewrite for ast::Ty {
                 let mut cmnt_lo = ref_hi;
 
                 if let Some(ref lifetime) = *lifetime {
-                    let lt_budget = shape
-                        .width
-                        .checked_sub(2 + mut_len)
-                        .max_width_error(shape.width, self.span())?;
-                    let lt_str = lifetime.rewrite_result(
-                        context,
-                        Shape::legacy(lt_budget, shape.indent + 2 + mut_len),
-                    )?;
+                    let lt_budget = shape.width.checked_sub(2 + mut_len).max_width_error(shape.width, self.span())?;
+                    let lt_str =
+                        lifetime.rewrite_result(context, Shape::legacy(lt_budget, shape.indent + 2 + mut_len))?;
                     let before_lt_span = mk_sp(cmnt_lo, lifetime.ident.span.lo());
                     if contains_comment(context.snippet(before_lt_span)) {
-                        result = combine_strs_with_missing_comments(
-                            context,
-                            &result,
-                            &lt_str,
-                            before_lt_span,
-                            shape,
-                            true,
-                        )?;
+                        result =
+                            combine_strs_with_missing_comments(context, &result, &lt_str, before_lt_span, shape, true)?;
                     } else {
                         result.push_str(&lt_str);
                     }
@@ -880,14 +784,8 @@ impl Rewrite for ast::Ty {
                     )?;
                 } else {
                     let used_width = last_line_width(&result, context.config.tab_spaces());
-                    let budget = shape
-                        .width
-                        .checked_sub(used_width)
-                        .max_width_error(shape.width, self.span())?;
-                    let ty_str = ty.rewrite_result(
-                        context,
-                        Shape::legacy(budget, shape.indent + used_width),
-                    )?;
+                    let budget = shape.width.checked_sub(used_width).max_width_error(shape.width, self.span())?;
+                    let ty_str = ty.rewrite_result(context, Shape::legacy(budget, shape.indent + used_width))?;
                     result.push_str(&ty_str);
                 }
 
@@ -899,10 +797,7 @@ impl Rewrite for ast::Ty {
                 if context.config.style_edition() <= StyleEdition::Edition2021
                     || context.config.indent_style() == IndentStyle::Visual
                 {
-                    let budget = shape
-                        .width
-                        .checked_sub(2)
-                        .max_width_error(shape.width, self.span())?;
+                    let budget = shape.width.checked_sub(2).max_width_error(shape.width, self.span())?;
                     return ty
                         .rewrite_result(context, Shape::legacy(budget, shape.indent + 1))
                         .map(|ty_str| format!("({})", ty_str));
@@ -918,31 +813,29 @@ impl Rewrite for ast::Ty {
                 }
 
                 let indent_str = shape.indent.to_string_with_newline(context.config);
-                let shape = shape
-                    .block_indent(context.config.tab_spaces())
-                    .with_max_width(context.config);
+                let shape = shape.block_indent(context.config.tab_spaces()).with_max_width(context.config);
                 let rw = ty.rewrite_result(context, shape)?;
-                Ok(format!(
-                    "({}{}{})",
-                    shape.to_string_with_newline(context.config),
-                    rw,
-                    indent_str
-                ))
+                Ok(format!("({}{}{})", shape.to_string_with_newline(context.config), rw, indent_str))
+            }
+            ast::TyKind::Yields(ref ty) => {
+                const WORD: &str = "yields ";
+                let inner = ty.rewrite_result(context, shape.offset_left(WORD.len(), self.span())?)?;
+                Ok(format!("{WORD}{inner}"))
+            }
+            ast::TyKind::Optional(ref ty) => {
+                let inner = ty.rewrite_result(context, shape.sub_width(1, self.span())?)?;
+                Ok(format!("{inner}?"))
+            }
+            ast::TyKind::Written(ref text) => {
+                Some(text.clone()).filter(|text| text.len() <= shape.width).max_width_error(shape.width, self.span())
             }
             ast::TyKind::Slice(ref ty) => {
-                let budget = shape
-                    .width
-                    .checked_sub(4)
-                    .max_width_error(shape.width, self.span())?;
+                let budget = shape.width.checked_sub(4).max_width_error(shape.width, self.span())?;
                 ty.rewrite_result(context, Shape::legacy(budget, shape.indent + 1))
                     .map(|ty_str| format!("[{}]", ty_str))
             }
-            ast::TyKind::Tup(ref items) => {
-                rewrite_tuple(context, items.iter(), self.span, shape, items.len() == 1)
-            }
-            ast::TyKind::Path(ref q_self, ref path) => {
-                rewrite_path(context, PathContext::Type, q_self, path, shape)
-            }
+            ast::TyKind::Tup(ref items) => rewrite_tuple(context, items.iter(), self.span, shape, items.len() == 1),
+            ast::TyKind::Path(ref q_self, ref path) => rewrite_path(context, PathContext::Type, q_self, path, shape),
             ast::TyKind::Array(ref ty, ref repeats) => rewrite_pair(
                 &**ty,
                 &*repeats.value,
@@ -955,17 +848,12 @@ impl Rewrite for ast::Ty {
                 if shape.width >= 1 {
                     Ok("_".to_owned())
                 } else {
-                    Err(RewriteError::ExceedsMaxWidth {
-                        configured_width: shape.width,
-                        span: self.span(),
-                    })
+                    Err(RewriteError::ExceedsMaxWidth { configured_width: shape.width, span: self.span() })
                 }
             }
             ast::TyKind::FnPtr(ref fn_ptr) => rewrite_fn_ptr(fn_ptr, self.span, context, shape),
             ast::TyKind::Never => Ok(String::from("!")),
-            ast::TyKind::MacCall(ref mac) => {
-                rewrite_macro(mac, context, shape, MacroPosition::Expression)
-            }
+            ast::TyKind::MacCall(ref mac) => rewrite_macro(mac, context, shape, MacroPosition::Expression),
             ast::TyKind::ImplicitSelf => Ok(String::from("")),
             ast::TyKind::ImplTrait(_, ref it) => {
                 // Empty trait is not a parser error.
@@ -1002,9 +890,7 @@ impl Rewrite for ast::Ty {
                     // We always want to write `unsafe<>` since `unsafe<> Ty`
                     // and `Ty` are distinct types.
                     result.push_str("unsafe<> ")
-                } else if let Some(ref lifetime_str) =
-                    rewrite_bound_params(context, shape, &binder.generic_params)
-                {
+                } else if let Some(ref lifetime_str) = rewrite_bound_params(context, shape, &binder.generic_params) {
                     result.push_str("unsafe<");
                     result.push_str(lifetime_str);
                     result.push_str("> ");
@@ -1013,9 +899,7 @@ impl Rewrite for ast::Ty {
                 let inner_ty_shape = if context.use_block_indent() {
                     shape.offset_left(result.len(), self.span())?
                 } else {
-                    shape
-                        .visual_indent(result.len())
-                        .sub_width(result.len(), self.span())?
+                    shape.visual_indent(result.len()).sub_width(result.len(), self.span())?
                 };
 
                 let rewrite = binder.inner_ty.rewrite_result(context, inner_ty_shape)?;
@@ -1062,12 +946,7 @@ impl Rewrite for ast::TyPat {
     }
 }
 
-fn rewrite_fn_ptr(
-    fn_ptr: &ast::FnPtrTy,
-    span: Span,
-    context: &RewriteContext<'_>,
-    shape: Shape,
-) -> RewriteResult {
+fn rewrite_fn_ptr(fn_ptr: &ast::FnPtrTy, span: Span, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
     debug!("rewrite_bare_fn {:#?}", shape);
 
     let mut result = String::with_capacity(128);
@@ -1083,19 +962,17 @@ fn rewrite_fn_ptr(
 
     result.push_str(crate::utils::format_safety(fn_ptr.safety));
 
-    result.push_str(&format_extern(
-        fn_ptr.ext,
-        context.config.force_explicit_abi(),
-    ));
+    result.push_str(&format_extern(fn_ptr.ext, context.config.force_explicit_abi()));
 
+    if fn_ptr.is_pure {
+        result.push_str("pure ");
+    }
     result.push_str("fn");
 
     let func_ty_shape = if context.use_block_indent() {
         shape.offset_left(result.len(), span)?
     } else {
-        shape
-            .visual_indent(result.len())
-            .sub_width(result.len(), span)?
+        shape.visual_indent(result.len()).sub_width(result.len(), span)?
     };
 
     let rewrite = format_function_type(
@@ -1121,9 +998,7 @@ fn is_generic_bounds_in_order(generic_bounds: &[ast::GenericBound]) -> bool {
     let last_trait_index = generic_bounds.iter().rposition(is_trait);
     let first_lifetime_index = generic_bounds.iter().position(is_lifetime);
     match (last_trait_index, first_lifetime_index) {
-        (Some(last_trait_index), Some(first_lifetime_index)) => {
-            last_trait_index < first_lifetime_index
-        }
+        (Some(last_trait_index), Some(first_lifetime_index)) => last_trait_index < first_lifetime_index,
         (None, _) | (Some(_), None) => true,
     }
 }
@@ -1173,17 +1048,13 @@ fn join_bounds_inner(
         (String::new(), None, false),
         |(strs, prev_trailing_span, prev_extendable), (i, item)| {
             let trailing_span = items.get(i + 1).map(|next| {
-                let hi = context
-                    .snippet_provider
-                    .span_before(mk_sp(next.span().lo(), item.span().hi()), "+");
+                let hi = context.snippet_provider.span_before(mk_sp(next.span().lo(), item.span().hi()), "+");
 
                 mk_sp(item.span().hi(), hi)
             });
             let previous = i.checked_sub(1).and_then(|index| items.get(index));
             let (leading_span, has_leading_comment) = if let Some(previous) = previous {
-                let lo = context
-                    .snippet_provider
-                    .span_after(mk_sp(previous.span().hi(), item.span().lo()), "+");
+                let lo = context.snippet_provider.span_after(mk_sp(previous.span().hi(), item.span().lo()), "+");
 
                 let span = mk_sp(lo, item.span().lo());
 
@@ -1199,17 +1070,12 @@ fn join_bounds_inner(
             };
 
             let shape = if need_indent && force_newline {
-                shape
-                    .block_indent(context.config.tab_spaces())
-                    .with_max_width(context.config)
+                shape.block_indent(context.config.tab_spaces()).with_max_width(context.config)
             } else {
                 shape
             };
             let whitespace = if force_newline && (!prev_extendable || !generic_bounds_in_order) {
-                shape
-                    .indent
-                    .to_string_with_newline(context.config)
-                    .to_string()
+                shape.indent.to_string_with_newline(context.config).to_string()
             } else {
                 String::from(" ")
             };
@@ -1218,16 +1084,8 @@ fn join_bounds_inner(
                 TypeDensity::Compressed => String::from("+"),
                 TypeDensity::Wide => whitespace + "+ ",
             };
-            let joiner = if has_leading_comment {
-                joiner.trim_end()
-            } else {
-                &joiner
-            };
-            let joiner = if prev_has_trailing_comment {
-                joiner.trim_start()
-            } else {
-                joiner
-            };
+            let joiner = if has_leading_comment { joiner.trim_end() } else { &joiner };
+            let joiner = if prev_has_trailing_comment { joiner.trim_start() } else { joiner };
 
             let (extendable, trailing_str) = if i == 0 {
                 let bound_str = item.rewrite_result(context, shape)?;
@@ -1237,26 +1095,16 @@ fn join_bounds_inner(
                 match leading_span {
                     Some(ls) if has_leading_comment => (
                         is_bound_extendable(bound_str, item),
-                        combine_strs_with_missing_comments(
-                            context, joiner, bound_str, ls, shape, true,
-                        )?,
+                        combine_strs_with_missing_comments(context, joiner, bound_str, ls, shape, true)?,
                     ),
-                    Some(_) | None => (
-                        is_bound_extendable(bound_str, item),
-                        String::from(joiner) + bound_str,
-                    ),
+                    Some(_) | None => (is_bound_extendable(bound_str, item), String::from(joiner) + bound_str),
                 }
             };
             match prev_trailing_span {
-                Some(ts) if prev_has_trailing_comment => combine_strs_with_missing_comments(
-                    context,
-                    &strs,
-                    &trailing_str,
-                    ts,
-                    shape,
-                    true,
-                )
-                .map(|v| (v, trailing_span, extendable)),
+                Some(ts) if prev_has_trailing_comment => {
+                    combine_strs_with_missing_comments(context, &strs, &trailing_str, ts, shape, true)
+                        .map(|v| (v, trailing_span, extendable))
+                }
                 Some(_) | None => Ok((strs + &trailing_str, trailing_span, extendable)),
             }
         },
@@ -1269,45 +1117,27 @@ fn join_bounds_inner(
     //          and any of the internal arrays contains more than one item;
     let retry_with_force_newline = match context.config.style_edition() {
         StyleEdition::Edition2015 | StyleEdition::Edition2018 | StyleEdition::Edition2021 => {
-            !force_newline
-                && items.len() > 1
-                && (result.0.contains('\n') || result.0.len() > shape.width)
+            !force_newline && items.len() > 1 && (result.0.contains('\n') || result.0.len() > shape.width)
         }
         _ if force_newline => false,
         _ if (!result.0.contains('\n') && result.0.len() <= shape.width) => false,
         _ if items.len() > 1 => true,
-        StyleEdition::Edition2024 | StyleEdition::Edition2027 => {
-            is_item_with_multi_items_array(first)
-        }
+        StyleEdition::Edition2024 | StyleEdition::Edition2027 => is_item_with_multi_items_array(first),
     };
 
-    if retry_with_force_newline {
-        join_bounds_inner(context, shape, items, need_indent, true)
-    } else {
-        Ok(result.0)
-    }
+    if retry_with_force_newline { join_bounds_inner(context, shape, items, need_indent, true) } else { Ok(result.0) }
 }
 
 pub(crate) fn opaque_ty(ty: &Option<Box<ast::Ty>>) -> Option<&ast::GenericBounds> {
-    ty.as_ref().and_then(|t| {
-        if let ast::TyKind::ImplTrait(_, bounds) = &t.kind {
-            Some(bounds)
-        } else {
-            None
-        }
-    })
+    ty.as_ref().and_then(|t| if let ast::TyKind::ImplTrait(_, bounds) = &t.kind { Some(bounds) } else { None })
 }
 
-pub(crate) fn can_be_overflowed_type(
-    context: &RewriteContext<'_>,
-    ty: &ast::Ty,
-    len: usize,
-) -> bool {
+pub(crate) fn can_be_overflowed_type(context: &RewriteContext<'_>, ty: &ast::Ty, len: usize) -> bool {
     match ty.kind {
         ast::TyKind::Tup(..) => context.use_block_indent() && len == 1,
-        ast::TyKind::Ref(_, ref ty, _)
-        | ast::TyKind::PinnedRef(_, ref ty, _)
-        | ast::TyKind::Ptr(ref ty, _) => can_be_overflowed_type(context, &*ty, len),
+        ast::TyKind::Ref(_, ref ty, _) | ast::TyKind::PinnedRef(_, ref ty, _) | ast::TyKind::Ptr(ref ty, _) => {
+            can_be_overflowed_type(context, &*ty, len)
+        }
         ast::TyKind::Slice(..)
         | ast::TyKind::Array(..)
         | ast::TyKind::FnPtr(..)
@@ -1325,6 +1155,9 @@ pub(crate) fn can_be_overflowed_type(
         | ast::TyKind::FieldOf(..)
         | ast::TyKind::View(..)
         | ast::TyKind::GcaMacro(..)
+        | ast::TyKind::Yields(..)
+        | ast::TyKind::Optional(..)
+        | ast::TyKind::Written(..)
         | ast::TyKind::Dummy
         | ast::TyKind::Err(..) => false,
     }
@@ -1336,14 +1169,7 @@ pub(crate) fn rewrite_bound_params(
     shape: Shape,
     generic_params: &[ast::GenericParam],
 ) -> Option<String> {
-    let result = generic_params
-        .iter()
-        .map(|param| param.rewrite(context, shape))
-        .collect::<Option<Vec<_>>>()?
-        .join(", ");
-    if result.is_empty() {
-        None
-    } else {
-        Some(result)
-    }
+    let result =
+        generic_params.iter().map(|param| param.rewrite(context, shape)).collect::<Option<Vec<_>>>()?.join(", ");
+    if result.is_empty() { None } else { Some(result) }
 }

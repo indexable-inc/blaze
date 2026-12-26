@@ -4,16 +4,15 @@ use blaze_data::{Sink, Tell};
 use blaze_json::{BytesAs, KeyOrder, Style, WriteOptions};
 use blaze_own::Alloc;
 
-use std::io::{self, Write};
 use crate::FileName;
 use crate::rustfmt_diff::{DiffLine, Mismatch};
+use std::io::{self, Write};
 
 /// rustfmt's JSON (serde_json's `to_writer` over serde's derive): one line, no blanks, each
 /// struct's keys in declaration order. blaze-json escapes a string as serde_json does (`\"`,
 /// `\\`, `\n`, `\r`, `\t`, `\b`, `\f`, any other byte below 0x20 as `\u00xx` in lowercase hex,
 /// nothing else) and writes integers in decimal, so the bytes are rustfmt's.
-const JSON: WriteOptions =
-    WriteOptions { style: Style::Compact, keys: KeyOrder::Insertion, bytes: BytesAs::Refuse };
+const JSON: WriteOptions = WriteOptions { style: Style::Compact, keys: KeyOrder::Insertion, bytes: BytesAs::Refuse };
 
 /// The mismatches of a run, written as one JSON array by the footer.
 #[derive(Debug)]
@@ -81,10 +80,7 @@ impl Tell for MismatchedFile {
 
 impl<'a> JsonEmitter<'a> {
     pub(crate) fn new(alloc: Alloc<'a>) -> JsonEmitter<'a> {
-        JsonEmitter {
-            mismatched_files: Vec::new(),
-            alloc,
-        }
+        JsonEmitter { mismatched_files: Vec::new(), alloc }
     }
 
     pub(crate) fn emit_footer(&self, output: &mut impl Write) -> Result<(), io::Error> {
@@ -108,9 +104,6 @@ impl<'a> JsonEmitter<'a> {
             }
             mismatches.push(MismatchedBlock { original, expected });
         }
-        self.mismatched_files.push(MismatchedFile {
-            name: format!("{filename}"),
-            mismatches,
-        });
+        self.mismatched_files.push(MismatchedFile { name: format!("{filename}"), mismatches });
     }
 }

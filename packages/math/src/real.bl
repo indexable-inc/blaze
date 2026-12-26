@@ -27,10 +27,7 @@ pub trait Real:
     /// One truth value per lane.
     type Mask: Copy + BitAnd<Output = Self::Mask> + BitOr<Output = Self::Mask> + Not<Output = Self::Mask>;
     /// The bits of each lane, with wrapping integer arithmetic.
-    type Bits: Copy
-        + BitAnd<Output = Self::Bits>
-        + BitOr<Output = Self::Bits>
-        + BitXor<Output = Self::Bits>;
+    type Bits: Copy + BitAnd<Output = Self::Bits> + BitOr<Output = Self::Bits> + BitXor<Output = Self::Bits>;
 
     /// `x` in every lane.
     fn splat(x: f64) -> Self;

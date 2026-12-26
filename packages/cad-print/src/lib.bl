@@ -32,8 +32,9 @@ mod tests;
 
 pub use dfm::{
     AmsEstimateCheck, BedPlacement, BridgeCeilingCheck, BuildVolumeCheck, ClearanceCheck, DfmOpts, DfmPlant, DfmReport,
-    DfmSeverity, FloatingIslandsCheck, MinWallCheck, OverhangCheck, StabilityCheck, WatertightCheck, audit_assembly_dfm,
-    audit_clearance_assembly_sdf, audit_dfm, audit_dfm_oriented, audit_dfm_planted, audit_dfm_verified, audit_min_wall_sdf,
+    DfmSeverity, FloatingIslandsCheck, MinWallCheck, OverhangCheck, StabilityCheck, WatertightCheck,
+    audit_assembly_dfm, audit_clearance_assembly_sdf, audit_dfm, audit_dfm_oriented, audit_dfm_planted,
+    audit_dfm_verified, audit_min_wall_sdf,
 };
 pub use heatmap::{
     COLOR_FAIL, COLOR_PASS, COLOR_WARN, FaceAudit, FaceIssue, HeatmapOpts, classify_faces, classify_faces_oriented,
@@ -42,7 +43,8 @@ pub use heatmap::{
 pub use orient::{OrientOpts, OrientPlant, OrientResult, OrientWeights, auto_orient, auto_orient_planted};
 pub use profiles::{
     ExclusionZone, HEAT_SET_INSERTS, HeatSetInsertSpec, InsertSize, MATERIALS, MaterialId, MaterialProfile, PRINTERS,
-    PrintProcess, PrinterId, PrinterProfile, find_material, find_printer, heat_set_insert, material_profile, printer_profile,
+    PrintProcess, PrinterId, PrinterProfile, find_material, find_printer, heat_set_insert, material_profile,
+    printer_profile,
 };
 
 use blaze_cad::ModelError;
@@ -139,13 +141,7 @@ impl Show for PrintError {
                 out.str("blaze-cad-print: ").str(function).str(": empty mesh (0 triangles)");
             }
             PrintError::LimitExceeded { what, got, most } => {
-                out.str("blaze-cad-print: ")
-                    .str(what)
-                    .str(" exceeded cap (")
-                    .int(got)
-                    .str(" > ")
-                    .int(most)
-                    .str(")");
+                out.str("blaze-cad-print: ").str(what).str(" exceeded cap (").int(got).str(" > ").int(most).str(")");
             }
             PrintError::FaceAuditLength { want, got } => {
                 out.str("blaze-cad-print: face audit slice length mismatch (want ")

@@ -126,13 +126,27 @@ impl<T: crate::Pod + ShaderType> ShaderType for crate::RawOut<T> {
     const IR_TYPE: IrTy = T::IR_TYPE;
 }
 
-impl ShaderType for crate::Mat2 { const IR_TYPE: IrTy = IrTy::Mat2; }
-impl ShaderType for crate::Mat3 { const IR_TYPE: IrTy = IrTy::Mat3; }
-impl ShaderType for crate::Mat4 { const IR_TYPE: IrTy = IrTy::Mat4; }
-impl ShaderType for crate::Texture2d { const IR_TYPE: IrTy = IrTy::Void; }
-impl ShaderType for crate::Texture2dWrite { const IR_TYPE: IrTy = IrTy::Void; }
-impl ShaderType for crate::Sampler { const IR_TYPE: IrTy = IrTy::Void; }
-impl ShaderType for crate::Tlas { const IR_TYPE: IrTy = IrTy::Void; }
+impl ShaderType for crate::Mat2 {
+    const IR_TYPE: IrTy = IrTy::Mat2;
+}
+impl ShaderType for crate::Mat3 {
+    const IR_TYPE: IrTy = IrTy::Mat3;
+}
+impl ShaderType for crate::Mat4 {
+    const IR_TYPE: IrTy = IrTy::Mat4;
+}
+impl ShaderType for crate::Texture2d {
+    const IR_TYPE: IrTy = IrTy::Void;
+}
+impl ShaderType for crate::Texture2dWrite {
+    const IR_TYPE: IrTy = IrTy::Void;
+}
+impl ShaderType for crate::Sampler {
+    const IR_TYPE: IrTy = IrTy::Void;
+}
+impl ShaderType for crate::Tlas {
+    const IR_TYPE: IrTy = IrTy::Void;
+}
 
 /// A field in an [`IrStruct`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -196,34 +210,14 @@ pub enum IrExpr<'a> {
     Cast(IrTy, &'a IrExpr<'a>),
     /// Conditional value selection (`((cond) ? (then_val) : (else_val))` in MSL,
     /// `select(else_val, then_val, cond)` in WGSL).
-    Select {
-        cond: &'a IrExpr<'a>,
-        then_val: &'a IrExpr<'a>,
-        else_val: &'a IrExpr<'a>,
-    },
-    Sample2d {
-        tex: &'a str,
-        smp: &'a str,
-        uv: &'a IrExpr<'a>,
-        level: Option<&'a IrExpr<'a>>,
-    },
-    Load2d {
-        tex: &'a str,
-        coord: &'a IrExpr<'a>,
-        level: &'a IrExpr<'a>,
-    },
+    Select { cond: &'a IrExpr<'a>, then_val: &'a IrExpr<'a>, else_val: &'a IrExpr<'a> },
+    Sample2d { tex: &'a str, smp: &'a str, uv: &'a IrExpr<'a>, level: Option<&'a IrExpr<'a>> },
+    Load2d { tex: &'a str, coord: &'a IrExpr<'a>, level: &'a IrExpr<'a> },
     /// Unfiltered mip-0 texel load for storage/compute 2D textures (`Texture2d::load_texel`).
     /// Emits `tex.read(uint2(coord))` (no mip level) in MSL and `textureLoad(tex, coord, 0)` in WGSL.
-    LoadTexel2d {
-        tex: &'a str,
-        coord: &'a IrExpr<'a>,
-    },
+    LoadTexel2d { tex: &'a str, coord: &'a IrExpr<'a> },
     /// Write a pixel into a writable 2D storage texture (`Texture2dWrite::store`).
-    Store2d {
-        tex: &'a str,
-        coord: &'a IrExpr<'a>,
-        value: &'a IrExpr<'a>,
-    },
+    Store2d { tex: &'a str, coord: &'a IrExpr<'a>, value: &'a IrExpr<'a> },
     /// Hardware closest-hit triangle ray query (`Tlas::trace_closest`).
     TraceClosest {
         tlas: &'a str,
@@ -253,39 +247,15 @@ pub enum IrExpr<'a> {
 /// Structured shader IR statement.
 #[derive(Copy, Clone, Debug)]
 pub enum IrStmt<'a> {
-    Let {
-        name: &'a str,
-        ty: Option<IrTy>,
-        mutable: bool,
-        init: IrExpr<'a>,
-    },
-    Assign {
-        target: IrExpr<'a>,
-        value: IrExpr<'a>,
-    },
-    If {
-        cond: IrExpr<'a>,
-        then_body: &'a [IrStmt<'a>],
-        else_body: &'a [IrStmt<'a>],
-    },
-    ForRange {
-        var: &'a str,
-        start: IrExpr<'a>,
-        end: IrExpr<'a>,
-        body: &'a [IrStmt<'a>],
-    },
-    While {
-        cond: IrExpr<'a>,
-        body: &'a [IrStmt<'a>],
-    },
+    Let { name: &'a str, ty: Option<IrTy>, mutable: bool, init: IrExpr<'a> },
+    Assign { target: IrExpr<'a>, value: IrExpr<'a> },
+    If { cond: IrExpr<'a>, then_body: &'a [IrStmt<'a>], else_body: &'a [IrStmt<'a>] },
+    ForRange { var: &'a str, start: IrExpr<'a>, end: IrExpr<'a>, body: &'a [IrStmt<'a>] },
+    While { cond: IrExpr<'a>, body: &'a [IrStmt<'a>] },
     /// Fixed-size workgroup-shared SRAM array:
     /// - MSL: `threadgroup <elem_ty> <name>[<len>];` inside the kernel body
     /// - WGSL: hoisted to module-scope `var<workgroup> <name>: array<<elem_ty>, <len>>;`
-    SharedArray {
-        name: &'a str,
-        elem_ty: IrTy,
-        len: u32,
-    },
+    SharedArray { name: &'a str, elem_ty: IrTy, len: u32 },
     /// Synchronize the workgroup and make shared and storage writes visible to its lanes.
     WorkgroupBarrier,
     Break,
@@ -332,11 +302,7 @@ impl IrTy {
     /// Shared MSL/WGSL (stride, alignment). A repr(C) Pod has no implicit gaps,
     /// so every field must already start at its shader alignment. In particular,
     /// Metal gives float3 a full 16 bytes where WGSL can reuse its last lane.
-    fn buffer_layout(
-        self,
-        structs: &[IrStruct],
-        layout: AddressLayout,
-    ) -> Result<(u32, u32), fmt::Error> {
+    fn buffer_layout(self, structs: &[IrStruct], layout: AddressLayout) -> Result<(u32, u32), fmt::Error> {
         // A short chain of named structs can expand to exponentially many fields.
         let mut remaining = 65_536;
         self.layout_inner(structs, layout, MAX_IR_DEPTH, &mut remaining)
@@ -359,8 +325,7 @@ impl IrTy {
             Self::Void | Self::Bool => Err(fmt::Error),
             Self::F32 | Self::I32 | Self::U32 => Ok((4, 4)),
             Self::Vec2 | Self::IVec2 | Self::UVec2 => Ok((8, 8)),
-            Self::Vec3 | Self::IVec3 | Self::UVec3
-            | Self::Vec4 | Self::IVec4 | Self::UVec4 => Ok((16, 16)),
+            Self::Vec3 | Self::IVec3 | Self::UVec3 | Self::Vec4 | Self::IVec4 | Self::UVec4 => Ok((16, 16)),
             Self::Mat2 => Ok((16, 8)),
             Self::Mat3 => Ok((48, 16)),
             Self::Mat4 => Ok((64, 16)),
@@ -395,18 +360,14 @@ impl IrTy {
                         return Err(fmt::Error);
                     }
                     // MSL requires nested records to be defined before use.
-                    let (width, required) =
-                        field.ty.layout_inner(earlier, layout, next, remaining)?;
+                    let (width, required) = field.ty.layout_inner(earlier, layout, next, remaining)?;
                     if wgsl_uniform {
                         // Uniform aggregate members start on a 16-byte boundary. A nested
                         // record also needs its size rounded up before the next member.
                         if matches!(field.ty, Self::Struct(_) | Self::Array(..)) && bytes % 16 != 0 {
                             return Err(fmt::Error);
                         }
-                        if matches!(field.ty, Self::Struct(_))
-                            && i + 1 < fields.len()
-                            && width % 16 != 0
-                        {
+                        if matches!(field.ty, Self::Struct(_)) && i + 1 < fields.len() && width % 16 != 0 {
                             return Err(fmt::Error);
                         }
                     }
@@ -423,18 +384,19 @@ impl IrTy {
 }
 
 impl IrEntry<'_> {
-    fn resource_ty(
-        &self,
-        i: usize,
-        structs: &[IrStruct],
-        lang: ShaderLang,
-    ) -> Result<IrTy, fmt::Error> {
+    fn resource_ty(&self, i: usize, structs: &[IrStruct], lang: ShaderLang) -> Result<IrTy, fmt::Error> {
         let kind = self.desc.params.get(i).ok_or(fmt::Error)?.kind;
         let bytes = match kind {
             Kind::Uniform { size } => size,
             Kind::Storage { stride } | Kind::RawOut { stride } => stride,
-            Kind::VertexIndex | Kind::InstanceIndex | Kind::Varyings(_) | Kind::Thread
-            | Kind::Texture2d | Kind::Texture2dWrite | Kind::Sampler | Kind::Tlas => return Ok(IrTy::Void),
+            Kind::VertexIndex
+            | Kind::InstanceIndex
+            | Kind::Varyings(_)
+            | Kind::Thread
+            | Kind::Texture2d
+            | Kind::Texture2dWrite
+            | Kind::Sampler
+            | Kind::Tlas => return Ok(IrTy::Void),
         };
         let ty = *self.param_types.get(i).ok_or(fmt::Error)?;
         let layout = if matches!(lang, ShaderLang::Wgsl) && matches!(kind, Kind::Uniform { .. }) {
@@ -465,10 +427,7 @@ pub struct ShaderModule<'a> {
 /// `[[texture(N)]]`, `[[sampler(N)]]` bindings matching [`EntryDesc`].
 pub fn emit_msl(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
     writeln!(out, "#include <metal_stdlib>")?;
-    let uses_raytracing = module
-        .entries
-        .iter()
-        .any(|e| e.desc.params.iter().any(|p| matches!(p.kind, Kind::Tlas)));
+    let uses_raytracing = module.entries.iter().any(|e| e.desc.params.iter().any(|p| matches!(p.kind, Kind::Tlas)));
     if uses_raytracing {
         writeln!(out, "#include <metal_raytracing>")?;
     }
@@ -840,7 +799,9 @@ pub(crate) fn write_stmt(
             ShaderLang::Wgsl => Ok(()),
         },
         IrStmt::WorkgroupBarrier => match lang {
-            ShaderLang::Msl => writeln!(out, "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"),
+            ShaderLang::Msl => {
+                writeln!(out, "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);")
+            }
             ShaderLang::Wgsl => {
                 writeln!(out, "workgroupBarrier();")?;
                 write_indent(out, depth)?;
@@ -885,11 +846,7 @@ fn write_f32_lit(out: &mut dyn Write, lang: ShaderLang, v: f32) -> fmt::Result {
         write!(&mut tmp, "{v}")?;
     }
     let s = tmp.as_str();
-    if s.contains('.') || s.contains('e') || s.contains('E') {
-        write!(out, "{s}")
-    } else {
-        write!(out, "{s}.0")
-    }
+    if s.contains('.') || s.contains('e') || s.contains('E') { write!(out, "{s}") } else { write!(out, "{s}.0") }
 }
 
 pub(crate) fn msl_builtin_name(name: &str) -> &str {
@@ -918,8 +875,15 @@ fn storage_index_and_stride(desc: Option<&EntryDesc>, param_name: &str) -> Optio
                 }
                 storage_idx = storage_idx.checked_add(1)?;
             }
-            Kind::VertexIndex | Kind::InstanceIndex | Kind::Varyings(_) | Kind::Thread
-            | Kind::Uniform { .. } | Kind::Texture2d | Kind::Texture2dWrite | Kind::Sampler | Kind::Tlas => {}
+            Kind::VertexIndex
+            | Kind::InstanceIndex
+            | Kind::Varyings(_)
+            | Kind::Thread
+            | Kind::Uniform { .. }
+            | Kind::Texture2d
+            | Kind::Texture2dWrite
+            | Kind::Sampler
+            | Kind::Tlas => {}
         }
     }
     None
@@ -1151,15 +1115,18 @@ fn inspect_body(
                 let (stride, align) = elem_ty.buffer_layout(structs, AddressLayout::Workgroup)?;
                 let bytes = stride.checked_mul(*len).ok_or(fmt::Error)?;
                 // Bound each function's static allocations. Device limits depend on the target.
-                *shared_bytes = crate::ceil_div(*shared_bytes, align).checked_mul(align)
-                    .and_then(|start| start.checked_add(bytes)).ok_or(fmt::Error)?;
+                *shared_bytes = crate::ceil_div(*shared_bytes, align)
+                    .checked_mul(align)
+                    .and_then(|start| start.checked_add(bytes))
+                    .ok_or(fmt::Error)?;
                 false
             }
             IrStmt::WorkgroupBarrier if matches!(stage, Some(Stage::Vertex | Stage::Fragment)) => {
                 return Err(fmt::Error);
             }
-            IrStmt::WorkgroupBarrier | IrStmt::Break | IrStmt::Continue
-            | IrStmt::Discard | IrStmt::Return(None) => false,
+            IrStmt::WorkgroupBarrier | IrStmt::Break | IrStmt::Continue | IrStmt::Discard | IrStmt::Return(None) => {
+                false
+            }
         };
     }
     Ok(sizes)
@@ -1170,9 +1137,11 @@ fn inspect_expr(root: &IrExpr<'_>, depth: usize) -> Result<bool, fmt::Error> {
     let uses = |e: &IrExpr<'_>| inspect_expr(e, next);
     Ok(match root {
         IrExpr::Var(name) => *name == "_gpu_sizes",
-        IrExpr::Unary(_, a) | IrExpr::Field(a, _) | IrExpr::Cast(_, a)
-        | IrExpr::LoadTexel2d { coord: a, .. } => uses(a)?,
-        IrExpr::Binary(_, a, b) | IrExpr::Index(a, b)
+        IrExpr::Unary(_, a) | IrExpr::Field(a, _) | IrExpr::Cast(_, a) | IrExpr::LoadTexel2d { coord: a, .. } => {
+            uses(a)?
+        }
+        IrExpr::Binary(_, a, b)
+        | IrExpr::Index(a, b)
         | IrExpr::Load2d { coord: a, level: b, .. }
         | IrExpr::Store2d { coord: a, value: b, .. } => uses(a)? | uses(b)?,
         IrExpr::Construct(_, args) | IrExpr::Call(_, args) => {
@@ -1183,16 +1152,24 @@ fn inspect_expr(root: &IrExpr<'_>, depth: usize) -> Result<bool, fmt::Error> {
             sizes
         }
         IrExpr::Select { cond, then_val, else_val } => uses(cond)? | uses(then_val)? | uses(else_val)?,
-        IrExpr::Sample2d { uv, level, .. } => uses(uv)? | match level {
-            Some(lod) => uses(lod)?,
-            None => false,
-        },
+        IrExpr::Sample2d { uv, level, .. } => {
+            uses(uv)?
+                | match level {
+                    Some(lod) => uses(lod)?,
+                    None => false,
+                }
+        }
         IrExpr::TraceClosest { origin, dir, t_min, t_max, mask, .. }
         | IrExpr::TraceOccluded { origin, dir, t_min, t_max, mask, .. } => {
             uses(origin)? | uses(dir)? | uses(t_min)? | uses(t_max)? | uses(mask)?
         }
-        IrExpr::LitF32(_) | IrExpr::LitU32(_) | IrExpr::LitI32(_) | IrExpr::LitBool(_)
-        | IrExpr::BufferLen(_) | IrExpr::ThreadGlobal(_) | IrExpr::ThreadLocal(_)
+        IrExpr::LitF32(_)
+        | IrExpr::LitU32(_)
+        | IrExpr::LitI32(_)
+        | IrExpr::LitBool(_)
+        | IrExpr::BufferLen(_)
+        | IrExpr::ThreadGlobal(_)
+        | IrExpr::ThreadLocal(_)
         | IrExpr::ThreadGroup(_) => false,
     })
 }
@@ -1277,8 +1254,14 @@ fn emit_wgsl_shared_decls<'a>(
             IrStmt::ForRange { body, .. } | IrStmt::While { body, .. } => {
                 emit_wgsl_shared_decls(body, declarations, out)?;
             }
-            IrStmt::Let { .. } | IrStmt::Assign { .. } | IrStmt::WorkgroupBarrier | IrStmt::Break
-            | IrStmt::Continue | IrStmt::Discard | IrStmt::Return(_) | IrStmt::Expr(_) => {}
+            IrStmt::Let { .. }
+            | IrStmt::Assign { .. }
+            | IrStmt::WorkgroupBarrier
+            | IrStmt::Break
+            | IrStmt::Continue
+            | IrStmt::Discard
+            | IrStmt::Return(_)
+            | IrStmt::Expr(_) => {}
         }
     }
     Ok(())
@@ -1460,8 +1443,13 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
                     sep(out, &mut first)?;
                     write!(out, "{}: {}_in", p.name, d.name)?;
                 }
-                Kind::Uniform { .. } | Kind::Storage { .. } | Kind::RawOut { .. }
-                | Kind::Tlas | Kind::Texture2d | Kind::Texture2dWrite | Kind::Sampler => {}
+                Kind::Uniform { .. }
+                | Kind::Storage { .. }
+                | Kind::RawOut { .. }
+                | Kind::Tlas
+                | Kind::Texture2d
+                | Kind::Texture2dWrite
+                | Kind::Sampler => {}
             }
         }
         write!(out, ")")?;
@@ -1767,13 +1755,10 @@ fn nonfinite_literals_preserve_sign_and_nan_payload() -> fmt::Result {
 #[cfg(test)]
 mod resource_tests {
     use super::{
-        IrEntry, IrExpr, IrField, IrStmt, IrStruct, IrTy, ShaderLang, ShaderModule, StackWriter,
-        emit_msl, emit_wgsl, emit_wgsl_pipeline, write_msl_expr, write_msl_varyings_struct,
-        write_wgsl_varyings_struct,
+        IrEntry, IrExpr, IrField, IrStmt, IrStruct, IrTy, ShaderLang, ShaderModule, StackWriter, emit_msl, emit_wgsl,
+        emit_wgsl_pipeline, write_msl_expr, write_msl_varyings_struct, write_wgsl_varyings_struct,
     };
-    use crate::entry::{
-        EntryDesc, Field, FieldKind, Interp, Kind, Out, ParamDesc, Stage, ValueTy, layout, sizes_slot,
-    };
+    use crate::entry::{EntryDesc, Field, FieldKind, Interp, Kind, Out, ParamDesc, Stage, ValueTy, layout, sizes_slot};
     use core::fmt;
 
     const PARAMS: [ParamDesc; 1] = match layout(["buf"], [Kind::Storage { stride: 48 }]) {
@@ -1795,9 +1780,8 @@ mod resource_tests {
         let huge = IrStmt::SharedArray { name: "huge", elem_ty: IrTy::Vec3, len: 1 << 28 };
         let large = IrStmt::SharedArray { name: "large", elem_ty: IrTy::U32, len: u32::MAX / 4 };
         let tail = IrStmt::SharedArray { name: "tail", elem_ty: IrTy::Mat3, len: 1 };
-        let cases: &[(&EntryDesc, &[IrStmt<'_>])] = &[
-            (&invalid, &[]), (&DESC, &[empty]), (&DESC, &[huge]), (&DESC, &[large, tail]),
-        ];
+        let cases: &[(&EntryDesc, &[IrStmt<'_>])] =
+            &[(&invalid, &[]), (&DESC, &[empty]), (&DESC, &[huge]), (&DESC, &[large, tail])];
         for &(desc, body) in cases {
             let entries = [IrEntry { desc, param_types: &[IrTy::Mat3], body }];
             let module = ShaderModule { structs: &[], helpers: &[], entries: &entries };
@@ -1848,10 +1832,8 @@ mod resource_tests {
     fn named_buffers_require_a_complete_padding_free_shader_layout() {
         let entry = IrEntry { desc: &DESC, param_types: &[IrTy::Struct("Record")], body: &[] };
         let row = IrStruct { name: "Row", fields: &[IrField { name: "v", ty: IrTy::Vec4 }] };
-        let valid = IrStruct {
-            name: "Record",
-            fields: &[IrField { name: "rows", ty: IrTy::Array(&IrTy::Struct("Row"), 3) }],
-        };
+        let valid =
+            IrStruct { name: "Record", fields: &[IrField { name: "rows", ty: IrTy::Array(&IrTy::Struct("Row"), 3) }] };
         let misaligned = IrStruct {
             name: "Record",
             fields: &[

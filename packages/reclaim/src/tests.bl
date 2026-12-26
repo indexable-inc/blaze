@@ -8,8 +8,8 @@ use std::{
 };
 
 use super::{
-    Cell, Grace, Guard, Horizon, LATE, Limbo, Local, ManuallyDrop, OUT, PhantomData, SLOTS, begin,
-    blocks, claim, enter, in_task, joined, leave, oldest, park, pinned, ptr, scans, unpark,
+    Cell, Grace, Guard, Horizon, LATE, Limbo, Local, ManuallyDrop, OUT, PhantomData, SLOTS, begin, blocks, claim,
+    enter, in_task, joined, leave, oldest, park, pinned, ptr, scans, unpark,
 };
 
 /// Drops set their flag.
@@ -324,9 +324,8 @@ fn a_parked_task_a_busy_thread_refuses_is_ended_not_left_pinning() {
 fn simultaneous_claims_link_and_pin_an_overflow_block() {
     // Hold actual claims with Local's normal teardown without spawning a
     // thread per slot. Only the overflow slot needs to publish an epoch.
-    let mut locals: Vec<_> = (0..=SLOTS)
-        .map(|_| Local { slot: Cell::new(Some(claim())), depth: Cell::new(0) })
-        .collect();
+    let mut locals: Vec<_> =
+        (0..=SLOTS).map(|_| Local { slot: Cell::new(Some(claim())), depth: Cell::new(0) }).collect();
     let Some(index) = locals.iter().position(|local| {
         let Some(slot) = local.slot.get() else { panic!("claimed slot") };
         blocks().skip(1).any(|block| block.slots.iter().any(|s| ptr::eq(s, slot)))
@@ -374,9 +373,8 @@ fn a_thread_that_ends_gives_its_slot_back() {
     for _ in 0..(SLOTS * 3) {
         joined(thread::spawn(|| drop(enter())).join());
     }
-    let taken: usize = blocks()
-        .map(|block| block.slots.iter().filter(|it| it.taken.load(Ordering::SeqCst)).count())
-        .sum();
+    let taken: usize =
+        blocks().map(|block| block.slots.iter().filter(|it| it.taken.load(Ordering::SeqCst)).count()).sum();
     assert!(taken < SLOTS * 2, "{taken} slots held after their threads ended");
 }
 
@@ -396,8 +394,7 @@ fn readers_never_see_a_node_freed_under_them() {
     }
     const NODES: usize = 20_000;
     const READS_PER_GUARD: u64 = 8;
-    let freed: Arc<Vec<AtomicBool>> =
-        Arc::new((0..NODES).map(|_| AtomicBool::new(false)).collect());
+    let freed: Arc<Vec<AtomicBool>> = Arc::new((0..NODES).map(|_| AtomicBool::new(false)).collect());
     // If the writer unwinds before all readers join, leak both sets of
     // owners. Dropping a JoinHandle detaches its reader.
     let mut linked = ManuallyDrop::new(Arc::new(Node { id: 0, freed: freed.clone() }));

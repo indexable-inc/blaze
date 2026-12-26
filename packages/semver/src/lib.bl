@@ -163,11 +163,7 @@ struct Cursor<'t> {
 impl<'t> Cursor<'t> {
     fn new(text: &'t str, limits: Limits, part: Part) -> Result<Cursor<'t>, Error> {
         if text.len() > limits.most_len {
-            return Err(Error {
-                at: 0,
-                part,
-                what: What::TooLong { len: text.len(), most: limits.most_len },
-            });
+            return Err(Error { at: 0, part, what: What::TooLong { len: text.len(), most: limits.most_len } });
         }
         Ok(Cursor { text, at: 0 })
     }

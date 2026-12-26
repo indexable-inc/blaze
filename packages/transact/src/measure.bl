@@ -6,11 +6,7 @@
 pub type Counters([u16; 100])
 
 #[derive(Clone, Copy, Debug)]
-pub type Invalid {
-    Key |
-    CannotRemove |
-    Overflow
-}
+pub type Invalid { Key | CannotRemove | Overflow }
 
 impl crate::State for Counters {
     type Key = usize;
@@ -33,25 +29,11 @@ impl crate::State for Counters {
     fn query(self, move _: ()) {}
 }
 
+pub type Failure { Transaction(crate::Error<Counters>) | ClockDidNotAdvance | LostIncrement }
 
-pub type Failure {
-    Transaction(crate::Error<Counters>) |
-    ClockDidNotAdvance |
-    LostIncrement
-}
+pub type Rate(pub writers: usize, pub shared_key: bool, pub elapsed_ns: u64, pub transactions_per_second: u64)
 
-pub type Rate(
-    pub writers: usize,
-    pub shared_key: bool,
-    pub elapsed_ns: u64,
-    pub transactions_per_second: u64,
-)
-
-pub type Report(
-    pub rates: [Rate; 6],
-    pub follow_ns: u64,
-    pub reruns: usize,
-)
+pub type Report(pub rates: [Rate; 6], pub follow_ns: u64, pub reruns: usize)
 
 fn elapsed(start: u64, end: u64) -> Result<u64, Failure> {
     if end <= start {
@@ -66,7 +48,7 @@ impl From<crate::Error<Counters>> for Failure {
     }
 }
 
-fn increment(tx: &mut crate::Tx<'_,Counters>, move key: usize) -> Result<(), crate::Error<Counters>> {
+fn increment(tx: &mut crate::Tx<'_, Counters>, move key: usize) -> Result<(), crate::Error<Counters>> {
     let old = tx.get(key)?.ok_or(crate::Error::Rejected(Invalid::Key))?;
     let next = old.checked_add(1).ok_or(crate::Error::Rejected(Invalid::Overflow))?;
     tx.put(key, Some(next))
@@ -90,12 +72,7 @@ fn rate<const W: usize>(
     }
     let elapsed_ns = elapsed(start, now_ns())?;
     verify(main.read(), 1000)?;
-    Ok(Rate {
-        writers: W,
-        shared_key,
-        elapsed_ns,
-        transactions_per_second: 1_000_000_000_000 / elapsed_ns,
-    })
+    Ok(Rate { writers: W, shared_key, elapsed_ns, transactions_per_second: 1_000_000_000_000 / elapsed_ns })
 }
 
 fn verify(state: Counters, expected: u32) -> Result<(), Failure> {
@@ -112,10 +89,7 @@ fn verify(state: Counters, expected: u32) -> Result<(), Failure> {
 /// The child increments each key once. The parent then increments only the
 /// even keys, so exactly half the child's transactions need a second run.
 /// Reuses caller-owned storage for each of the seven measurements.
-pub fn run(
-    arena: own::Arena<'_>,
-    mut now_ns: impl FnMut() -> u64,
-) -> Result<Report, Failure> {
+pub fn run(arena: own::Arena<'_>, mut now_ns: impl FnMut() -> u64) -> Result<Report, Failure> {
     let rates = [
         rate::<1>(arena, false, &mut now_ns)?,
         rate::<10>(arena, false, &mut now_ns)?,

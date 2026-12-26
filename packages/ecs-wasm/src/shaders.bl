@@ -47,12 +47,7 @@ pub fn edge_fs(v: EdgeVaryings) -> Vec4 {
 #[gpu::vertex]
 pub fn node_vs(vi: VertexIndex, ii: InstanceIndex, cam: &Pod32, nodes: &[Pod32]) -> NodeVaryings {
     let _shader_inputs = (vi, ii, cam, nodes);
-    NodeVaryings {
-        pos: Position(vec4(0.0, 0.0, 0.0, 1.0)),
-        uv: vec2(0.0, 0.0),
-        col: Vec4::splat(1.0),
-        flags: 0.0,
-    }
+    NodeVaryings { pos: Position(vec4(0.0, 0.0, 0.0, 1.0)), uv: vec2(0.0, 0.0), col: Vec4::splat(1.0), flags: 0.0 }
 }
 
 #[gpu::fragment]
@@ -81,15 +76,11 @@ const NODE_INST_FIELDS: [IrField; 4] = [
     IrField { name: "col", ty: IrTy::Vec4 },
 ];
 
-const EDGE_STRUCTS: [IrStruct; 2] = [
-    IrStruct { name: "Cam", fields: &CAM_FIELDS },
-    IrStruct { name: "EdgeInst", fields: &EDGE_INST_FIELDS },
-];
+const EDGE_STRUCTS: [IrStruct; 2] =
+    [IrStruct { name: "Cam", fields: &CAM_FIELDS }, IrStruct { name: "EdgeInst", fields: &EDGE_INST_FIELDS }];
 
-const NODE_STRUCTS: [IrStruct; 2] = [
-    IrStruct { name: "Cam", fields: &CAM_FIELDS },
-    IrStruct { name: "NodeInst", fields: &NODE_INST_FIELDS },
-];
+const NODE_STRUCTS: [IrStruct; 2] =
+    [IrStruct { name: "Cam", fields: &CAM_FIELDS }, IrStruct { name: "NodeInst", fields: &NODE_INST_FIELDS }];
 
 // Compare magnitude bits before doing floating-point arithmetic. This also
 // rejects infinities and every NaN payload on finite-math WGSL implementations.
@@ -97,10 +88,7 @@ const NODE_STRUCTS: [IrStruct; 2] = [
 // length of a screen-space edge fits in f32.
 const BOUNDED: IrFn<'static> = IrFn {
     name: "bounded",
-    params: &[
-        IrFnParam { name: "value", ty: IrTy::Vec2 },
-        IrFnParam { name: "limit", ty: IrTy::F32 },
-    ],
+    params: &[IrFnParam { name: "value", ty: IrTy::Vec2 }, IrFnParam { name: "limit", ty: IrTy::F32 }],
     ret: IrTy::Vec2,
     body: &[IrStmt::Return(Some(IrExpr::Select {
         cond: &IrExpr::Binary(
@@ -121,24 +109,26 @@ const COLOR: IrFn<'static> = IrFn {
     name: "bounded_color",
     params: &[IrFnParam { name: "color", ty: IrTy::Vec4 }],
     ret: IrTy::Vec4,
-    body: &[IrStmt::Return(Some(IrExpr::Construct(IrTy::Vec4, &[
-        IrExpr::Call("bounded", &[IrExpr::Field(&IrExpr::Var("color"), "xy"), IrExpr::LitF32(1.0)]),
-        IrExpr::Call("bounded", &[IrExpr::Field(&IrExpr::Var("color"), "zw"), IrExpr::LitF32(1.0)]),
-    ])))],
+    body: &[IrStmt::Return(Some(IrExpr::Construct(
+        IrTy::Vec4,
+        &[
+            IrExpr::Call("bounded", &[IrExpr::Field(&IrExpr::Var("color"), "xy"), IrExpr::LitF32(1.0)]),
+            IrExpr::Call("bounded", &[IrExpr::Field(&IrExpr::Var("color"), "zw"), IrExpr::LitF32(1.0)]),
+        ],
+    )))],
 };
 
-const CENTER: IrExpr<'static> = IrExpr::Call(
-    "bounded",
-    &[IrExpr::Field(&IrExpr::Var("cam"), "center"), IrExpr::LitF32(super::MAX_COORD)],
+const CENTER: IrExpr<'static> =
+    IrExpr::Call("bounded", &[IrExpr::Field(&IrExpr::Var("cam"), "center"), IrExpr::LitF32(super::MAX_COORD)]);
+const SCALE: IrExpr<'static> =
+    IrExpr::Call("bounded", &[IrExpr::Field(&IrExpr::Var("cam"), "scale"), IrExpr::LitF32(16.0)]);
+const VIEWPORT: IrExpr<'static> = IrExpr::Call(
+    "max",
+    &[
+        IrExpr::Call("bounded", &[IrExpr::Field(&IrExpr::Var("cam"), "viewport"), IrExpr::LitF32(32768.0)]),
+        IrExpr::Construct(IrTy::Vec2, &[IrExpr::LitF32(1.0)]),
+    ],
 );
-const SCALE: IrExpr<'static> = IrExpr::Call(
-    "bounded",
-    &[IrExpr::Field(&IrExpr::Var("cam"), "scale"), IrExpr::LitF32(16.0)],
-);
-const VIEWPORT: IrExpr<'static> = IrExpr::Call("max", &[
-    IrExpr::Call("bounded", &[IrExpr::Field(&IrExpr::Var("cam"), "viewport"), IrExpr::LitF32(32768.0)]),
-    IrExpr::Construct(IrTy::Vec2, &[IrExpr::LitF32(1.0)]),
-]);
 
 /// Emit the instanced anti-aliased edge quad shader as WGSL using [`gpu::emit::emit_wgsl`].
 pub fn emit_edge_wgsl(out: &mut dyn fmt::Write) -> fmt::Result {
@@ -210,10 +200,7 @@ pub fn emit_edge_wgsl(out: &mut dyn fmt::Write) -> fmt::Result {
     let hvpy = IrExpr::Binary(IrBinOp::Mul, &vpy, &half);
     let ndc_x = IrExpr::Binary(IrBinOp::Div, &spx, &hvpx);
     let ndc_y = IrExpr::Binary(IrBinOp::Div, &neg_spy, &hvpy);
-    let clip_pos = IrExpr::Construct(
-        IrTy::Vec4,
-        &[ndc_x, ndc_y, IrExpr::LitF32(0.0), IrExpr::LitF32(1.0)],
-    );
+    let clip_pos = IrExpr::Construct(IrTy::Vec4, &[ndc_x, ndc_y, IrExpr::LitF32(0.0), IrExpr::LitF32(1.0)]);
     let vs_ret = IrExpr::Construct(IrTy::Struct("edge_vs_out"), &[clip_pos, e_col, qy]);
 
     let vs_body = [
@@ -247,27 +234,15 @@ pub fn emit_edge_wgsl(out: &mut dyn fmt::Write) -> fmt::Result {
     let v_a = IrExpr::Field(&v_col, "a");
     let out_a = IrExpr::Binary(IrBinOp::Mul, &v_a, &aa_var);
     let fs_ret = IrExpr::Construct(IrTy::Vec4, &[v_rgb, out_a]);
-    let fs_body = [
-        IrStmt::Let { name: "aa", ty: None, mutable: false, init: aa_init },
-        IrStmt::Return(Some(fs_ret)),
-    ];
+    let fs_body = [IrStmt::Let { name: "aa", ty: None, mutable: false, init: aa_init }, IrStmt::Return(Some(fs_ret))];
 
     let entries = [
         IrEntry {
             desc: &edge_vs::ENTRY,
-            param_types: &[
-                IrTy::Void,
-                IrTy::Void,
-                IrTy::Struct("Cam"),
-                IrTy::Struct("EdgeInst"),
-            ],
+            param_types: &[IrTy::Void, IrTy::Void, IrTy::Struct("Cam"), IrTy::Struct("EdgeInst")],
             body: &vs_body,
         },
-        IrEntry {
-            desc: &edge_fs::ENTRY,
-            param_types: &[IrTy::Void],
-            body: &fs_body,
-        },
+        IrEntry { desc: &edge_fs::ENTRY, param_types: &[IrTy::Void], body: &fs_body },
     ];
     let module = ShaderModule { structs: &EDGE_STRUCTS, helpers: &[BOUNDED, COLOR], entries: &entries };
     emit_wgsl(&module, out)
@@ -295,10 +270,13 @@ pub fn emit_node_wgsl(out: &mut dyn fmt::Write) -> fmt::Result {
     let n_var = IrExpr::Var("node");
 
     let n_xy = IrExpr::Call("bounded", &[IrExpr::Field(&n_var, "xy"), IrExpr::LitF32(super::MAX_COORD)]);
-    let params = IrExpr::Call("bounded", &[
-        IrExpr::Construct(IrTy::Vec2, &[IrExpr::Field(&n_var, "radius"), IrExpr::Field(&n_var, "flags")]),
-        IrExpr::LitF32(blaze_ecs_explorer::ui::graph::MAX_NODE_RADIUS),
-    ]);
+    let params = IrExpr::Call(
+        "bounded",
+        &[
+            IrExpr::Construct(IrTy::Vec2, &[IrExpr::Field(&n_var, "radius"), IrExpr::Field(&n_var, "flags")]),
+            IrExpr::LitF32(blaze_ecs_explorer::ui::graph::MAX_NODE_RADIUS),
+        ],
+    );
     let n_r = IrExpr::Field(&params, "x");
     let n_flags = IrExpr::Field(&params, "y");
     let n_col = IrExpr::Call("bounded_color", &[IrExpr::Field(&n_var, "col")]);
@@ -306,11 +284,7 @@ pub fn emit_node_wgsl(out: &mut dyn fmt::Write) -> fmt::Result {
     let f_gt = IrExpr::Binary(IrBinOp::Gt, &n_flags, &IrExpr::LitF32(0.5));
     let f_lt = IrExpr::Binary(IrBinOp::Lt, &n_flags, &IrExpr::LitF32(2.5));
     let is_lit = IrExpr::Binary(IrBinOp::And, &f_gt, &f_lt);
-    let pad_init = IrExpr::Select {
-        cond: &is_lit,
-        then_val: &IrExpr::LitF32(2.35),
-        else_val: &IrExpr::LitF32(1.45),
-    };
+    let pad_init = IrExpr::Select { cond: &is_lit, then_val: &IrExpr::LitF32(2.35), else_val: &IrExpr::LitF32(1.45) };
     let pad_var = IrExpr::Var("pad");
     let pr_init = IrExpr::Binary(IrBinOp::Mul, &n_r, &pad_var);
     let pr_var = IrExpr::Var("pr");
@@ -338,10 +312,7 @@ pub fn emit_node_wgsl(out: &mut dyn fmt::Write) -> fmt::Result {
     let hvpy = IrExpr::Binary(IrBinOp::Mul, &vpy, &half);
     let ndc_x = IrExpr::Binary(IrBinOp::Div, &spx, &hvpx);
     let ndc_y = IrExpr::Binary(IrBinOp::Div, &neg_spy, &hvpy);
-    let clip_pos = IrExpr::Construct(
-        IrTy::Vec4,
-        &[ndc_x, ndc_y, IrExpr::LitF32(0.0), IrExpr::LitF32(1.0)],
-    );
+    let clip_pos = IrExpr::Construct(IrTy::Vec4, &[ndc_x, ndc_y, IrExpr::LitF32(0.0), IrExpr::LitF32(1.0)]);
     let uv_out = IrExpr::Binary(IrBinOp::Mul, &q_var, &pad_var);
     let vs_ret = IrExpr::Construct(IrTy::Struct("node_vs_out"), &[clip_pos, uv_out, n_col, n_flags]);
 
@@ -392,10 +363,7 @@ pub fn emit_node_wgsl(out: &mut dyn fmt::Write) -> fmt::Result {
     let exp_val = IrExpr::Call("exp", &[neg_decay]);
     let glow = IrExpr::Binary(IrBinOp::Mul, &exp_val, &IrExpr::LitF32(0.34));
     let halo = IrExpr::Call("max", &[ring1_a_scaled, glow]);
-    let lit_then = [IrStmt::Assign {
-        target: alpha_var,
-        value: IrExpr::Call("max", &[alpha_var, halo]),
-    }];
+    let lit_then = [IrStmt::Assign { target: alpha_var, value: IrExpr::Call("max", &[alpha_var, halo]) }];
 
     // Prefab subtle outer ring (flags > 3.5)
     let pring_a = IrExpr::Binary(
@@ -406,16 +374,9 @@ pub fn emit_node_wgsl(out: &mut dyn fmt::Write) -> fmt::Result {
     let pring_b = IrExpr::Call("smoothstep", &[IrExpr::LitF32(1.06), IrExpr::LitF32(1.18), d_var]);
     let pring = IrExpr::Binary(IrBinOp::Mul, &pring_a, &pring_b);
     let pring_scaled = IrExpr::Binary(IrBinOp::Mul, &pring, &IrExpr::LitF32(0.55));
-    let prefab_then = [IrStmt::Assign {
-        target: alpha_var,
-        value: IrExpr::Call("max", &[alpha_var, pring_scaled]),
-    }];
+    let prefab_then = [IrStmt::Assign { target: alpha_var, value: IrExpr::Call("max", &[alpha_var, pring_scaled]) }];
     let prefab_cond = IrExpr::Binary(IrBinOp::Gt, &v_flags, &IrExpr::LitF32(3.5));
-    let lit_else = [IrStmt::If {
-        cond: prefab_cond,
-        then_body: &prefab_then,
-        else_body: &[],
-    }];
+    let lit_else = [IrStmt::If { cond: prefab_cond, then_body: &prefab_then, else_body: &[] }];
 
     let lit_cond = IrExpr::Binary(
         IrBinOp::And,
@@ -439,19 +400,10 @@ pub fn emit_node_wgsl(out: &mut dyn fmt::Write) -> fmt::Result {
     let entries = [
         IrEntry {
             desc: &node_vs::ENTRY,
-            param_types: &[
-                IrTy::Void,
-                IrTy::Void,
-                IrTy::Struct("Cam"),
-                IrTy::Struct("NodeInst"),
-            ],
+            param_types: &[IrTy::Void, IrTy::Void, IrTy::Struct("Cam"), IrTy::Struct("NodeInst")],
             body: &vs_body,
         },
-        IrEntry {
-            desc: &node_fs::ENTRY,
-            param_types: &[IrTy::Void],
-            body: &fs_body,
-        },
+        IrEntry { desc: &node_fs::ENTRY, param_types: &[IrTy::Void], body: &fs_body },
     ];
     let module = ShaderModule { structs: &NODE_STRUCTS, helpers: &[BOUNDED, COLOR], entries: &entries };
     emit_wgsl(&module, out)

@@ -22,10 +22,10 @@
 #![warn(blaze::default_policy)]
 extern crate alloc;
 
-pub mod network;
-pub mod resolver;
 mod datagrams;
 pub mod local;
+pub mod network;
+pub mod resolver;
 pub use blaze_hw::fast;
 pub mod options;
 pub mod req;
@@ -33,25 +33,30 @@ pub mod req;
 use alloc::{alloc::Global, boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use core::fmt;
 
+pub use blaze_core::dgram::{Batch, DgramError, Ecn, Head, Options as DgramOptions, Slots};
+pub use blaze_core::sockopt::{Ask, Linger, MulticastV4, Tcp, TcpOptions, UdpOptions};
 use blaze_core::{
     Address, Done, Effect, Tag,
     trust::{Roots, TrustError},
 };
-pub use blaze_core::dgram::{Batch, DgramError, Ecn, Head, Options as DgramOptions, Slots};
-pub use blaze_core::sockopt::{Ask, Linger, MulticastV4, Tcp, TcpOptions, UdpOptions};
 pub use datagrams::{Datagrams, DatagramsOrAccept, RecvArm};
 // An `Addr` from a `core::net::SocketAddr`, its IP written without `core::fmt`.
 mod socket_addr;
 pub use socket_addr::AddrOfError;
 
-use blaze_int::Cast;
+use crate::resolver::Resolver;
 use blaze_budget::{Budget, Over};
+use blaze_env::{Env, NotAllowed, VarName};
+use blaze_int::Cast;
+use blaze_path::Path;
+use blaze_runtime::{
+    cx::Cx,
+    io::{Ends, Io},
+    mem::Bytes,
+    pending::{self, Pending},
+};
 use blaze_stop::Stopped;
 use blaze_stop::Unfinished;
-use blaze_path::Path;
-use blaze_runtime::{cx::Cx, io::{Ends, Io}, mem::Bytes, pending::{self, Pending}};
-use blaze_env::{Env, NotAllowed, VarName};
-use crate::resolver::Resolver;
 
 /// Where to connect or listen.
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: a refcount or a copy
@@ -264,7 +269,7 @@ impl Net {
 
     /// Name lookup alone, for the hosts this may connect to: for code that should resolve and
     /// not connect (packages/runtime/std.md, "The rest of the set", `Resolver`).
-        pub fn resolver(&self) -> Resolver {
+    pub fn resolver(&self) -> Resolver {
         // clone: authority held, narrowed: a refcount or a copy.
         Resolver::new(self.io.clone(), self.connect.clone())
     }
@@ -298,7 +303,7 @@ impl Net {
     /// by runtime. A send or receive with no room left ends in [`NetKind::OverLimit`], and
     /// nothing of it is sent. A limit set on a `Net` that has one is inside it: both count,
     /// so it never raises what is left (packages/runtime/std.md, "Budgets ride the same
-        /// way"). A rate limit is not written yet.
+    /// way"). A rate limit is not written yet.
     pub fn limit(&self, bytes: u64) -> Net {
         // clone: authority held, narrowed: refcounts or copies.
         let (connect, listen, bind) = (self.connect.clone(), self.listen.clone(), self.bind.clone());
@@ -447,7 +452,9 @@ impl Listener {
     /// The next connection made to it: finished with [`Conn::finish`].
     #[track_caller]
     pub fn accept(&mut self, cx: &Cx) -> Result<Conn, NetError> {
-        let done = self.listening.io
+        let done = self
+            .listening
+            .io
             .wait(cx, self.listening.tag, Ends::Stream)
             .map_err(|stopped| error(NetOp::Accept, &self.at, NetKind::Stopped(stopped)))?;
         self.accept_done(done)
@@ -557,7 +564,9 @@ impl<'buf> pending::Complete<'buf> for WriteFrom<'buf> {
             WriteFrom::Refused(err) => Err(err),
             WriteFrom::InFlight { peer, budget, asked, after } => match done {
                 Ok(Done::Sent(_)) => match budget {
-                    Some(budget) if after => budget.take(asked).map_err(|over| error(NetOp::Send, peer, NetKind::OverLimit(over))),
+                    Some(budget) if after => {
+                        budget.take(asked).map_err(|over| error(NetOp::Send, peer, NetKind::OverLimit(over)))
+                    }
                     Some(_) | None => Ok(()),
                 },
                 Ok(done) => Err(unexpected(NetOp::Send, peer, done)),
@@ -637,32 +646,46 @@ impl Conn {
             Some(_) | None => None,
         };
         if let Some(short) = short {
-            return pending::refused(&self.link.io, "blaze_net write_from", WriteFrom::Refused(error(NetOp::Send, peer, NetKind::OverLimit(short))));
+            return pending::refused(
+                &self.link.io,
+                "blaze_net write_from",
+                WriteFrom::Refused(error(NetOp::Send, peer, NetKind::OverLimit(short))),
+            );
         }
         // alloc: the effect's bytes, which blaze-core's `Effect` owns.
         let bytes = from.to_vec();
         let effect = |tag| Effect::Send { conn, bytes, tag };
-        pending::start(&self.link.io, "blaze_net write_from", &mut [], effect, WriteFrom::InFlight { peer, budget, asked, after })
+        pending::start(
+            &self.link.io,
+            "blaze_net write_from",
+            &mut [],
+            effect,
+            WriteFrom::InFlight { peer, budget, asked, after },
+        )
     }
 
     /// All of `bytes` sent, or an error: never a part said sent. Its [`Conn::write_from`],
     /// waited for. The bytes are handed to the driver as one send with nothing kept back or
     /// joined to another: there is no buffer between a call and the socket.
     pub fn send_all(&self, cx: &Cx, bytes: &[u8]) -> Result<(), NetError> {
-        cx.stopped_by(self.link.io.now())
-            .map_err(|stopped| error(NetOp::Send, &self.peer, NetKind::Stopped(stopped)))?;
+        cx.stopped_by(self.link.io.now()).map_err(|stopped| error(NetOp::Send, &self.peer, NetKind::Stopped(stopped)))?;
         self.write_from(bytes).wait(cx)
     }
 
     /// Sends all `parts` in order as one send, joining once directly into the effect's buffer
     /// (avoiding a separate caller allocation for header + payload framing).
     pub fn send_vectored(&self, cx: &Cx, parts: &[&[u8]]) -> Result<(), NetError> {
-        cx.stopped_by(self.link.io.now())
-            .map_err(|stopped| error(NetOp::Send, &self.peer, NetKind::Stopped(stopped)))?;
-        let out_of_memory = |asked| error(NetOp::Send, &self.peer, NetKind::Stopped(
-            Stopped::OutOfMemory { arena: "blaze_net send_vectored", asked },
-        ));
-        let total = parts.iter().try_fold(0usize, |n, part| n.checked_add(part.len()))
+        cx.stopped_by(self.link.io.now()).map_err(|stopped| error(NetOp::Send, &self.peer, NetKind::Stopped(stopped)))?;
+        let out_of_memory = |asked| {
+            error(
+                NetOp::Send,
+                &self.peer,
+                NetKind::Stopped(Stopped::OutOfMemory { arena: "blaze_net send_vectored", asked }),
+            )
+        };
+        let total = parts
+            .iter()
+            .try_fold(0usize, |n, part| n.checked_add(part.len()))
             .ok_or_else(|| out_of_memory(usize::MAX))?;
         let asked = Cast::<usize, u64>::widen(total);
         let after = self.link.io.control::<Plant>() == Plant::BudgetCheckedAfter;

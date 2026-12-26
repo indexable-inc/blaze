@@ -73,37 +73,32 @@ impl<S: core::error::Error + 'static> fmt::Display for Error<S> {
             Self::Limit { line, resource, cap } => {
                 write!(f, "rules:{line}: {resource} limit exceeded (cap {cap})")
             }
-            Self::TooDeep { line, max } => write!(
-                f,
-                "rules:{line}: this `(` is nested past {max} lists, the deepest a rules file may nest"
-            ),
+            Self::TooDeep { line, max } => {
+                write!(f, "rules:{line}: this `(` is nested past {max} lists, the deepest a rules file may nest")
+            }
             Self::Regex { line, name, pattern, .. } => {
                 write!(f, "rules:{line}: invalid regex `{pattern}` in {name}")
             }
             Self::UnboundHeadVar { line, var } => {
                 write!(f, "rules:{line}: head variable `{var}` is not bound by the body")
             }
-            Self::UnboundBuiltinArg { line, name, arg } => write!(
-                f,
-                "rules:{line}: builtin `{name}` needs argument `{arg}` bound at this point"
-            ),
+            Self::UnboundBuiltinArg { line, name, arg } => {
+                write!(f, "rules:{line}: builtin `{name}` needs argument `{arg}` bound at this point")
+            }
             Self::UnboundSourceArg { line, name, arg } => write!(
                 f,
                 "rules:{line}: `{name}` needs `{arg}` bound by an atom to its left; it is \
                  demand-driven and never enumerates every value"
             ),
-            Self::BuiltinArity { line, name, expected, got } => write!(
-                f,
-                "rules:{line}: builtin `{name}` takes {expected} arguments, got {got}"
-            ),
-            Self::BuiltinNotNode { line, name, arg, what } => write!(
-                f,
-                "rules:{line}: builtin `{name}` needs a node, but `{arg}` is {what}"
-            ),
-            Self::BuiltinNotNumber { line, name, arg, what } => write!(
-                f,
-                "rules:{line}: builtin `{name}` needs a number, but `{arg}` is {what}"
-            ),
+            Self::BuiltinArity { line, name, expected, got } => {
+                write!(f, "rules:{line}: builtin `{name}` takes {expected} arguments, got {got}")
+            }
+            Self::BuiltinNotNode { line, name, arg, what } => {
+                write!(f, "rules:{line}: builtin `{name}` needs a node, but `{arg}` is {what}")
+            }
+            Self::BuiltinNotNumber { line, name, arg, what } => {
+                write!(f, "rules:{line}: builtin `{name}` needs a number, but `{arg}` is {what}")
+            }
             Self::CaseNotIdentifier { line, text } => write!(
                 f,
                 "rules:{line}: `case` reads an identifier's words, but `{text}` is not an \

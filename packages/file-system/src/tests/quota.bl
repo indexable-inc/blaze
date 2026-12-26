@@ -1,5 +1,5 @@
-use blaze_runtime::Cx;
 use crate::{Content, Dir, FsKind, Plant, ReadWrite, Unsynced};
+use blaze_runtime::Cx;
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{control_case, path, root, world};
@@ -35,7 +35,12 @@ fn quota_plan(tape: &Tape) -> QuotaPlan {
 
 /// `len` bytes appended to the file at `name` through `limited`: `None` when the file is not
 /// there, else how the append went.
-fn append(cx: &Cx, limited: &Dir<ReadWrite>, name: &str, len: usize) -> Result<Option<Result<(), crate::FsError>>, Broke> {
+fn append(
+    cx: &Cx,
+    limited: &Dir<ReadWrite>,
+    name: &str,
+    len: usize,
+) -> Result<Option<Result<(), crate::FsError>>, Broke> {
     // The file is linear: closed whatever its append did.
     let file = match limited.open(cx, &path(name)) {
         Ok(file) => file,
@@ -59,7 +64,15 @@ fn quota_run(plan: &QuotaPlan, plant: Plant) -> Result<(), Broke> {
     let mut used: u64 = 0;
     for (at, &change) in plan.changes.iter().enumerate() {
         let (file, len, changed) = match change {
-            Change::Write(file, len) => (file, len, Some(limited.publish_unsynced(&cx, &path(FILES[file]), Content::bytes(&vec![3; len]), Unsynced::No).map(|_| ()))),
+            Change::Write(file, len) => (
+                file,
+                len,
+                Some(
+                    limited
+                        .publish_unsynced(&cx, &path(FILES[file]), Content::bytes(&vec![3; len]), Unsynced::No)
+                        .map(|_| ()),
+                ),
+            ),
             Change::Append(file, len) => (file, len, append(&cx, &limited, FILES[file], len)?),
         };
         let fits = used + len.widen_to::<u64>() <= plan.quota;

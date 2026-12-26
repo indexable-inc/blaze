@@ -8,19 +8,18 @@
 use super::font::{Font as SystemFont, FontSource};
 use super::{Attrs, FontId, Glyph, Read, breaks, hangs};
 use crate::numeric::{to_f32, to_f64};
+use blaze_bidi::{BidiClass, Level};
+use core::cell::{OnceCell, RefCell};
 use harfrust::{
-    Buffer, BufferFlags, ClusterLevel, Direction, Feature, Script, ShapeOptions, ShapePlan,
-    ShaperFont, Tag,
+    Buffer, BufferFlags, ClusterLevel, Direction, Feature, Script, ShapeOptions, ShapePlan, ShaperFont, Tag,
 };
 use icu_properties::props::{EmojiPresentation, LineBreak, Script as Uscript};
 use icu_properties::{CodePointMapData, CodePointSetData, PropertyNamesShort};
 use icu_segmenter::options::LineBreakOptions;
 use icu_segmenter::{GraphemeClusterSegmenter, LineSegmenter};
 use read_fonts::model::{Font, Variation};
-use core::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use blaze_bidi::{BidiClass, Level};
 
 /// Sub-units of a font unit positions are shaped in: HarfRust rounds each position to a whole unit of its scale, and a
 /// varied font's advances fall between font units.
@@ -65,11 +64,8 @@ fn face_of(font: &SystemFont) -> Option<Font> {
 /// The variation `font` is set at: the axes the system reports away from their defaults, and its optical size the
 /// point size unless one is reported (the system sizes a font with an `opsz` axis to the size it is set at).
 fn variations_of(font: &SystemFont, size: f32) -> Vec<Variation> {
-    let mut out: Vec<Variation> = font
-        .variations()
-        .into_iter()
-        .map(|(k, v)| Variation::new(Tag::from_be_bytes(k.to_be_bytes()), v))
-        .collect();
+    let mut out: Vec<Variation> =
+        font.variations().into_iter().map(|(k, v)| Variation::new(Tag::from_be_bytes(k.to_be_bytes()), v)).collect();
     if !out.iter().any(|v| v.tag == Tag::new(b"opsz")) {
         out.push(Variation::new(Tag::new(b"opsz"), size));
     }
@@ -88,20 +84,12 @@ fn instance(fonts: &mut super::Fonts, system: &SystemFont) -> Option<Rc<Instance
         return i.clone();
     }
     let size = system.size();
-    let face = fonts
-        .shaper
-        .faces
-        .entry(system.post_script_name())
-        .or_insert_with(|| face_of(system))
-        .clone();
+    let face = fonts.shaper.faces.entry(system.post_script_name()).or_insert_with(|| face_of(system)).clone();
     let made = face.map(|face| {
         let font = face.instance_builder().variations(variations_of(system, size)).build();
         let upem = i32::from(font.units_per_em());
-        let own: Vec<Feature> = key
-            .1
-            .iter()
-            .map(|&(t, v)| Feature::new(Tag::from_be_bytes(t.to_be_bytes()), v, ..))
-            .collect();
+        let own: Vec<Feature> =
+            key.1.iter().map(|&(t, v)| Feature::new(Tag::from_be_bytes(t.to_be_bytes()), v, ..)).collect();
         let mut unkerned = own.clone();
         unkerned.push(Feature::new(Tag::new(b"kern"), 0, ..));
         Rc::new(Instance {
@@ -133,13 +121,7 @@ impl Instance {
             .entry(key)
             .or_insert_with(|| {
                 let dir = if rtl { Direction::RightToLeft } else { Direction::LeftToRight };
-                Rc::new(ShapePlan::new(
-                    &self.font,
-                    dir,
-                    Some(script),
-                    None,
-                    self.features(kerning),
-                ))
+                Rc::new(ShapePlan::new(&self.font, dir, Some(script), None, self.features(kerning)))
             })
             .clone()
     }
@@ -157,10 +139,8 @@ impl Instance {
             buf.set_direction(Direction::LeftToRight);
             buf.set_script(Some(Script::COMMON));
             let plan = self.plan(Script::COMMON, false, false);
-            let options = ShapeOptions::new()
-                .plan(Some(&plan))
-                .features(self.features(false))
-                .point_size(Some(self.size));
+            let options =
+                ShapeOptions::new().plan(Some(&plan)).features(self.features(false)).point_size(Some(self.size));
             if harfrust::shape(font, &mut buf, options).is_err() {
                 return 0;
             }
@@ -186,11 +166,7 @@ pub struct RunGlyph {
 /// A terminal row run (`cells`, one grapheme each, all set in `system`) shaped by HarfRust with contextual alternates
 /// and ligatures on and kerning off, each glyph keeping the index of the cell it came from as its cluster: a ligature
 /// over N cells is one glyph (or N glyphs, as JetBrains Mono sets them) at the run's first cell of it.
-pub(crate) fn shape_cells(
-    fonts: &mut super::Fonts,
-    system: &SystemFont,
-    cells: &[&str],
-) -> Vec<RunGlyph> {
+pub(crate) fn shape_cells(fonts: &mut super::Fonts, system: &SystemFont, cells: &[&str]) -> Vec<RunGlyph> {
     let Some(inst) = instance(fonts, system) else { return Vec::new() };
     let mut feats = inst.features(false).to_vec();
     feats.push(Feature::new(Tag::new(b"calt"), 1, ..));
@@ -199,11 +175,7 @@ pub(crate) fn shape_cells(
     buf.set_direction(Direction::LeftToRight);
     buf.set_script(Some(Script::LATIN));
     buf.set_cluster_level(ClusterLevel::MonotoneGraphemes);
-    buf.set_flags(
-        BufferFlags::BEGINNING_OF_TEXT
-            | BufferFlags::END_OF_TEXT
-            | BufferFlags::DO_NOT_INSERT_DOTTED_CIRCLE,
-    );
+    buf.set_flags(BufferFlags::BEGINNING_OF_TEXT | BufferFlags::END_OF_TEXT | BufferFlags::DO_NOT_INSERT_DOTTED_CIRCLE);
     for (i, s) in cells.iter().enumerate() {
         let Ok(cell) = u32::try_from(i) else { return Vec::new() };
         if s.is_empty() {
@@ -213,11 +185,9 @@ pub(crate) fn shape_cells(
             buf.push(u32::from(c), cell);
         }
     }
-    let plan =
-        ShapePlan::new(&inst.font, Direction::LeftToRight, Some(Script::LATIN), None, &feats);
+    let plan = ShapePlan::new(&inst.font, Direction::LeftToRight, Some(Script::LATIN), None, &feats);
     let font = ShaperFont::new(&inst.font).with_scale(i32::from(inst.font.units_per_em()) * SUB);
-    let options =
-        ShapeOptions::new().plan(Some(&plan)).features(&feats).point_size(Some(inst.size));
+    let options = ShapeOptions::new().plan(Some(&plan)).features(&feats).point_size(Some(inst.size));
     if harfrust::shape(&font, &mut buf, options).is_err() {
         return Vec::new();
     }
@@ -266,19 +236,15 @@ fn owners(
     mut owner: Vec<usize>,
 ) -> Vec<usize> {
     let cmap = font.charmap();
-    let nominal = |u: usize| {
-        scalars(units, u, end).next().and_then(|(_, c)| cmap.map_unicode(c)).map(|g| g.to_u32())
-    };
+    let nominal = |u: usize| scalars(units, u, end).next().and_then(|(_, c)| cmap.map_unicode(c)).map(|g| g.to_u32());
     for (k, info) in infos.iter().enumerate() {
         let Some(&c) = owner.get(k) else { break };
         if nominal(c) == Some(info.glyph_id) {
             continue;
         }
         let ahead = scalars(units, (c + 1).min(end), end).take(4).map(|(u, _)| u);
-        let behind =
-            (c.saturating_sub(8).max(start)..c).filter(|&u| {
-                units.get(u).is_some_and(|unit| !(0xDC00..0xE000).contains(unit))
-            });
+        let behind = (c.saturating_sub(8).max(start)..c)
+            .filter(|&u| units.get(u).is_some_and(|unit| !(0xDC00..0xE000).contains(unit)));
         let near = ahead
             .chain(behind)
             .filter(|&u| !owner.contains(&u) && nominal(u) == Some(info.glyph_id))
@@ -370,9 +336,7 @@ fn opportunities(units: &[u16], code: &[bool]) -> Vec<bool> {
     }
     type L = LineBreak;
     let classes = CodePointMapData::<LineBreak>::new();
-    let at = |i: usize| {
-        scalars(units, i, n).next().map_or(0xFFFD, |(_, c)| c)
-    };
+    let at = |i: usize| scalars(units, i, n).next().map_or(0xFFFD, |(_, c)| c);
     // The scalar that ends before unit `i`.
     let before = |i: usize| match i {
         0 => None,
@@ -389,8 +353,7 @@ fn opportunities(units: &[u16], code: &[bool]) -> Vec<bool> {
         let Some(slot) = opportunity.get_mut(p) else { break };
         if code.get(p) == Some(&true) && code.get(p - 1) == Some(&true) {
             let white = |c: Option<u32>| matches!(c, Some(0x20 | 0x09));
-            *slot = class(prev)
-                .is_some_and(|c| matches!(c, L::BK | L::CR | L::LF | L::NL))
+            *slot = class(prev).is_some_and(|c| matches!(c, L::BK | L::CR | L::LF | L::NL))
                 || white(prev) && !white(Some(c));
             p += if c > 0xFFFF { 2 } else { 1 };
             continue;
@@ -449,10 +412,7 @@ impl Typesetter {
         }
 
         let mut faces: Vec<Rc<Instance>> = Vec::new();
-        let index = |fonts: &mut super::Fonts,
-                     faces: &mut Vec<Rc<Instance>>,
-                     f: &SystemFont|
-         -> Option<usize> {
+        let index = |fonts: &mut super::Fonts, faces: &mut Vec<Rc<Instance>>, f: &SystemFont| -> Option<usize> {
             let inst = instance(fonts, f)?;
             Some(match faces.iter().position(|f| Rc::ptr_eq(f, &inst)) {
                 Some(k) => k,
@@ -463,8 +423,7 @@ impl Typesetter {
                 }
             })
         };
-        let spans: Vec<Option<usize>> =
-            attrs.fonts.iter().map(|f| index(fonts, &mut faces, f)).collect();
+        let spans: Vec<Option<usize>> = attrs.fonts.iter().map(|f| index(fonts, &mut faces, f)).collect();
         let presents = CodePointSetData::new::<EmojiPresentation>();
         let mut face = vec![0usize; n];
         let mut g = 0;
@@ -481,9 +440,8 @@ impl Typesetter {
                 emoji |= c == 0xFE0F || presents.contains32(c);
                 text_style |= c == 0xFE0E;
                 if !invisible(c) {
-                    covered &= base.and_then(|b| faces.get(b)).is_some_and(|f| {
-                        f.font.charmap().map_unicode(c).is_some()
-                    });
+                    covered &=
+                        base.and_then(|b| faces.get(b)).is_some_and(|f| f.font.charmap().map_unicode(c).is_some());
                 }
             }
             let chosen = if covered && !(emoji && !text_style) {
@@ -498,9 +456,7 @@ impl Typesetter {
                         let text = String::from_utf16_lossy(cluster);
                         // Private-use symbols (Nerd Font icons) are the bundled Symbols Nerd Font's, which CoreText's
                         // cascade does not know.
-                        let private = text
-                            .chars()
-                            .all(|c| matches!(u32::from(c), 0xE000..=0xF8FF | 0xF0000..));
+                        let private = text.chars().all(|c| matches!(u32::from(c), 0xE000..=0xF8FF | 0xF0000..));
                         private
                             .then(|| {
                                 super::register_term_fonts();
@@ -588,12 +544,9 @@ impl Typesetter {
         let post: Vec<u32> = scalars(&self.units, b, ctx.1).take(5).map(|(_, c)| c).collect();
         buf.set_post_context_codepoints(&post);
         let plan = inst.plan(script, rtl, kerning);
-        let font =
-            ShaperFont::new(&inst.font).with_scale(i32::from(inst.font.units_per_em()) * SUB);
-        let options = ShapeOptions::new()
-            .plan(Some(&plan))
-            .features(inst.features(kerning))
-            .point_size(Some(inst.size));
+        let font = ShaperFont::new(&inst.font).with_scale(i32::from(inst.font.units_per_em()) * SUB);
+        let options =
+            ShapeOptions::new().plan(Some(&plan)).features(inst.features(kerning)).point_size(Some(inst.size));
         if harfrust::shape(&font, &mut buf, options).is_err() {
             return;
         }
@@ -633,7 +586,8 @@ impl Typesetter {
             } else {
                 let added = (f64::from(pos.x_advance)
                     - f64::from(font.glyph_h_advance(harfrust::GlyphId::new(info.glyph_id)))
-                    - f64::from(trak)) * inst.scale;
+                    - f64::from(trak))
+                    * inst.scale;
                 (inst.advance(id) + added + kern, added + kern, added)
             };
             out.push(Shaped {
@@ -694,19 +648,13 @@ impl Typesetter {
                     *level = para;
                     trailing = true;
                 }
-                BidiClass::WS
-                | BidiClass::FSI
-                | BidiClass::LRI
-                | BidiClass::RLI
-                | BidiClass::PDI
-                | BidiClass::BN => {
+                BidiClass::WS | BidiClass::FSI | BidiClass::LRI | BidiClass::RLI | BidiClass::PDI | BidiClass::BN => {
                     if trailing {
                         *level = para;
                     }
                 }
-                BidiClass::AL | BidiClass::AN | BidiClass::CS | BidiClass::EN
-                | BidiClass::ES | BidiClass::ET | BidiClass::L | BidiClass::LRE
-                | BidiClass::LRO | BidiClass::NSM | BidiClass::ON | BidiClass::PDF
+                BidiClass::AL | BidiClass::AN | BidiClass::CS | BidiClass::EN | BidiClass::ES | BidiClass::ET
+                | BidiClass::L | BidiClass::LRE | BidiClass::LRO | BidiClass::NSM | BidiClass::ON | BidiClass::PDF
                 | BidiClass::R | BidiClass::RLE | BidiClass::RLO => trailing = false,
             }
         }
@@ -737,9 +685,7 @@ impl Typesetter {
         let mut shaped = Vec::new();
         let same = |i: usize, j: usize| {
             let kerning = |k: usize| self.kern.get(k).copied().unwrap_or_default() != 0.0;
-            self.face.get(j) == self.face.get(i)
-                && self.script.get(j) == self.script.get(i)
-                && kerning(j) == kerning(i)
+            self.face.get(j) == self.face.get(i) && self.script.get(j) == self.script.get(i) && kerning(j) == kerning(i)
         };
         let low = |i: usize| self.units.get(i).is_some_and(|u| (0xDC00..0xE000).contains(u));
         for &(a, b, level) in &runs {
@@ -749,9 +695,7 @@ impl Typesetter {
             for (i, c) in scalars(&self.units, a, b) {
                 let w = if c > 0xFFFF { 2 } else { 1 };
                 match items.last_mut() {
-                    Some(it) if same(it.0, i) && self.para(it.0).0 == self.para(i).0 => {
-                        it.1 = i + w
-                    }
+                    Some(it) if same(it.0, i) && self.para(it.0).0 == self.para(i).0 => it.1 = i + w,
                     Some(_) | None => items.push((i, i + w)),
                 }
             }
@@ -764,8 +708,7 @@ impl Typesetter {
                 // (Berkeley Mono's `|>` broken after the `|`) is the paragraph's; the line's start looks back at nothing.
                 let (pa, pb, _) = self.para(x);
                 let mut y1 = y;
-                while y1 < pb && y1 - y < REACH && same(x, y1) && self.levels.get(y1) == self.levels.get(x)
-                {
+                while y1 < pb && y1 - y < REACH && same(x, y1) && self.levels.get(y1) == self.levels.get(x) {
                     y1 += 1;
                 }
                 if low(y1) {
@@ -1001,13 +944,7 @@ impl SetLine {
                 _ => {}
             }
             let id = ts.faces.get(g.face)?.id;
-            read.glyphs.push(Glyph {
-                font: id,
-                id: g.id,
-                x: to_f32(pen + g.dx),
-                y: to_f32(g.dy),
-                idx: g.idx,
-            });
+            read.glyphs.push(Glyph { font: id, id: g.id, x: to_f32(pen + g.dx), y: to_f32(g.dy), idx: g.idx });
             read.xs.push(pen + g.dx);
             read.adv.push(g.adv);
             let key = key(g.idx);

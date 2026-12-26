@@ -50,11 +50,7 @@ impl<'io> WatchHandle<'io> {
     /// the handle.
     #[inline]
     pub const fn next_change(&self) -> NextChangeReq<'io> {
-        NextChangeReq {
-            slot: self.slot,
-            generation: self.generation,
-            _brand: self._brand,
-        }
+        NextChangeReq { slot: self.slot, generation: self.generation, _brand: self._brand }
     }
 
     /// Consumes this linear watch handle into an [`UnwatchReq`].
@@ -151,11 +147,7 @@ pub struct WatchDirReq<'io, 'a> {
 impl<'io, 'a> WatchDirReq<'io, 'a> {
     #[inline]
     pub const fn new(opts: WatchDirOpts<'a>) -> Self {
-        Self {
-            dir: opts.dir,
-            recursive: opts.recursive,
-            _brand: PhantomData,
-        }
+        Self { dir: opts.dir, recursive: opts.recursive, _brand: PhantomData }
     }
 
     #[blaze::consumes]
@@ -274,11 +266,7 @@ impl fmt::Display for SimWatchHandlerError {
 impl core::error::Error for SimWatchHandlerError {}
 
 enum SlotState<'a> {
-    Live {
-        recursive: bool,
-        events: Vec<WatchChange, Alloc<'a>>,
-        head: usize,
-    },
+    Live { recursive: bool, events: Vec<WatchChange, Alloc<'a>>, head: usize },
     Vacant,
     Retired,
 }
@@ -320,11 +308,7 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
     }
 
     /// Pushes a scripted `change` onto an already-open `watch` handle.
-    pub fn push_change(
-        &mut self,
-        watch: &WatchHandle<'io>,
-        change: WatchChange,
-    ) -> Result<(), WatchError> {
+    pub fn push_change(&mut self, watch: &WatchHandle<'io>, change: WatchChange) -> Result<(), WatchError> {
         let slot = watch.slot();
         let generation = watch.generation();
         let Some(entry) = usize::try_from(slot).ok().and_then(|idx| self.slots.get_mut(idx)) else {
@@ -334,12 +318,8 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
             return Err(WatchError::StaleHandle { slot, generation });
         }
         match &mut entry.state {
-            SlotState::Live { events, .. } => {
-                events.try_push(change).map_err(|_| WatchError::OutOfMemory)
-            }
-            SlotState::Vacant | SlotState::Retired => {
-                Err(WatchError::StaleHandle { slot, generation })
-            }
+            SlotState::Live { events, .. } => events.try_push(change).map_err(|_| WatchError::OutOfMemory),
+            SlotState::Vacant | SlotState::Retired => Err(WatchError::StaleHandle { slot, generation }),
         }
     }
 
@@ -355,9 +335,7 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
         }
         match entry.state {
             SlotState::Live { recursive, .. } => Ok(recursive),
-            SlotState::Vacant | SlotState::Retired => {
-                Err(WatchError::StaleHandle { slot, generation })
-            }
+            SlotState::Vacant | SlotState::Retired => Err(WatchError::StaleHandle { slot, generation }),
         }
     }
 
@@ -403,8 +381,7 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
 
         if let Some(&slot_idx) = self.free_list.last() {
             let events = self.seed_events(dir)?;
-            let Some(entry) = usize::try_from(slot_idx).ok().and_then(|idx| self.slots.get_mut(idx))
-            else {
+            let Some(entry) = usize::try_from(slot_idx).ok().and_then(|idx| self.slots.get_mut(idx)) else {
                 return Err(WatchError::TableFull { max_watches: self.max_watches });
             };
             let _ = self.free_list.pop();
@@ -413,8 +390,8 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
             return Ok(WatchHandle::new(slot_idx, entry.generation, self.brand));
         }
 
-        let slot_idx = u32::try_from(self.slots.len())
-            .map_err(|_| WatchError::TableFull { max_watches: self.max_watches })?;
+        let slot_idx =
+            u32::try_from(self.slots.len()).map_err(|_| WatchError::TableFull { max_watches: self.max_watches })?;
         if slot_idx >= self.max_watches {
             return Err(WatchError::TableFull { max_watches: self.max_watches });
         }
@@ -423,18 +400,12 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
         self.slots.try_reserve(1).map_err(|_| WatchError::OutOfMemory)?;
         let events = self.seed_events(dir)?;
         let generation = NonZeroU32::MIN;
-        self.slots.push(WatchSlot {
-            generation,
-            state: SlotState::Live { recursive, events, head: 0 },
-        });
+        self.slots.push(WatchSlot { generation, state: SlotState::Live { recursive, events, head: 0 } });
         self.live_watches = self.live_watches.saturating_add(1);
         Ok(WatchHandle::new(slot_idx, generation, self.brand))
     }
 
-    fn handle_next_change(
-        &mut self,
-        req: NextChangeReq<'io>,
-    ) -> Result<Option<WatchChange>, WatchError> {
+    fn handle_next_change(&mut self, req: NextChangeReq<'io>) -> Result<Option<WatchChange>, WatchError> {
         let (slot, generation) = req.into_parts();
         let Some(entry) = usize::try_from(slot).ok().and_then(|idx| self.slots.get_mut(idx)) else {
             return Err(WatchError::StaleHandle { slot, generation });
@@ -451,9 +422,7 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
                     Ok(None)
                 }
             }
-            SlotState::Vacant | SlotState::Retired => {
-                Err(WatchError::StaleHandle { slot, generation })
-            }
+            SlotState::Vacant | SlotState::Retired => Err(WatchError::StaleHandle { slot, generation }),
         }
     }
 

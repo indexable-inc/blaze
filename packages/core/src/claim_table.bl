@@ -218,12 +218,24 @@ pub enum ClaimError {
 impl fmt::Display for ClaimError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            ClaimError::Full { capacity } => write!(f, "the claim table's {capacity} slots all hold other keys (rule 18: a table has a cap)"),
-            ClaimError::Reserving { at } => write!(f, "claim slot {}: its key was still being written after {SPIN_MOST} rounds (rule 18)", at.0),
-            ClaimError::Contended { at } => write!(f, "claim slot {}: task already waiting or push lost {SPIN_MOST} races", at.0),
-            ClaimError::NoSuchTask { task, tasks } => write!(f, "task {} is past the claim table's {tasks} task rows", task.0),
-            ClaimError::NoSuchSlot { at, capacity } => write!(f, "claim slot {} is past the table's {capacity} slots", at.0),
-            ClaimError::Memory { slots, tasks } => write!(f, "the claim table's room ({slots} slots, {tasks} task rows) could not be had"),
+            ClaimError::Full { capacity } => {
+                write!(f, "the claim table's {capacity} slots all hold other keys (rule 18: a table has a cap)")
+            }
+            ClaimError::Reserving { at } => {
+                write!(f, "claim slot {}: its key was still being written after {SPIN_MOST} rounds (rule 18)", at.0)
+            }
+            ClaimError::Contended { at } => {
+                write!(f, "claim slot {}: task already waiting or push lost {SPIN_MOST} races", at.0)
+            }
+            ClaimError::NoSuchTask { task, tasks } => {
+                write!(f, "task {} is past the claim table's {tasks} task rows", task.0)
+            }
+            ClaimError::NoSuchSlot { at, capacity } => {
+                write!(f, "claim slot {} is past the table's {capacity} slots", at.0)
+            }
+            ClaimError::Memory { slots, tasks } => {
+                write!(f, "the claim table's room ({slots} slots, {tasks} task rows) could not be had")
+            }
         }
     }
 }
@@ -324,9 +336,8 @@ impl<A: Allocator> ClaimTable<A> {
     {
         let refused = ClaimError::Memory { slots, tasks };
         let capacity = slots.max(1).checked_next_power_of_two().ok_or(refused)?;
-        let mut table = Self {
-            alloc: Erased::new(alloc), slots: Vec::new(), tasks: Vec::new(), mask: capacity - 1, plant,
-        };
+        let mut table =
+            Self { alloc: Erased::new(alloc), slots: Vec::new(), tasks: Vec::new(), mask: capacity - 1, plant };
         with alloc = table.alloc.handle() {
             table.slots.try_reserve_exact(usize::try_from(capacity).map_err(|_| refused)?).map_err(|_| refused)?;
             table.tasks.try_reserve_exact(usize::try_from(tasks).map_err(|_| refused)?).map_err(|_| refused)?;
@@ -453,7 +464,8 @@ impl<A: Allocator> ClaimTable<A> {
         // until Rest::step reads it and clears the edge. A repeated push
         // could otherwise link the task to itself or splice two stacks.
         let reserve = || {
-            row.waiting_on.compare_exchange(0, edge, SeqCst, SeqCst)
+            row.waiting_on
+                .compare_exchange(0, edge, SeqCst, SeqCst)
                 .map(|_| ())
                 .map_err(|_| ClaimError::Contended { at })
         };
@@ -500,7 +512,9 @@ impl<A: Allocator> ClaimTable<A> {
                 slot.waiters.store(CLOSED, SeqCst);
                 head
             }
-            ClaimPlant::None | ClaimPlant::ReserveByStore | ClaimPlant::WalkBeforeEdge => slot.waiters.swap(CLOSED, SeqCst),
+            ClaimPlant::None | ClaimPlant::ReserveByStore | ClaimPlant::WalkBeforeEdge => {
+                slot.waiters.swap(CLOSED, SeqCst)
+            }
         }
     }
 
@@ -697,14 +711,18 @@ mod tests {
         let t = table(ClaimPlant::None);
         let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             let Ok(Claimed::Mine(_claim)) = t.claim(K, TaskId(0)) else { panic!("set-up claim") };
-            let Ok(Seen::Running { at, .. }) = t.claim(K, TaskId(1)).map(seen_of) else { panic!("the second asker finds it running") };
+            let Ok(Seen::Running { at, .. }) = t.claim(K, TaskId(1)).map(seen_of) else {
+                panic!("the second asker finds it running")
+            };
             assert_eq!(t.wait(at, TaskId(1)), Ok(Waited::Parked));
             panic!("the owner's job fails before it publishes");
         }));
         assert!(unwound.is_err(), "the owner unwound");
         assert_eq!(woken(t.orphans()), [TaskId(1)]);
         assert!(woken(t.orphans()).is_empty(), "an orphan is taken once");
-        let Ok(Seen::Abandoned { at }) = t.claim(K, TaskId(1)).map(seen_of) else { panic!("the re-claim sees the slot abandoned") };
+        let Ok(Seen::Abandoned { at }) = t.claim(K, TaskId(1)).map(seen_of) else {
+            panic!("the re-claim sees the slot abandoned")
+        };
         assert_eq!(t.wait(at, TaskId(2)), Ok(Waited::Abandoned { at }));
         // Control: a published slot reads its value and leaves no orphans.
         let Ok(Claimed::Mine(claim)) = t.claim(L, TaskId(0)) else { panic!("claim L") };
@@ -734,10 +752,14 @@ mod tests {
         let Ok(Claimed::Mine(claim)) = t.claim(K, TaskId(0)) else { panic!("set-up claim") };
         let at = claim.at();
         let mut pending = Some(claim);
-        let (published, waited) = threads::two(schedule, || {
-            let claim = crate::some(blaze_own::take_option(&mut pending));
-            woken(claim.publish(7))
-        }, || t.wait(at, TaskId(1)));
+        let (published, waited) = threads::two(
+            schedule,
+            || {
+                let claim = crate::some(blaze_own::take_option(&mut pending));
+                woken(claim.publish(7))
+            },
+            || t.wait(at, TaskId(1)),
+        );
         // A schedule can finish before the publisher starts. End its claim outside the run.
         if let Some(claim) = pending {
             let _ = woken(claim.publish(7));
@@ -785,7 +807,10 @@ mod tests {
     /// Drawn schedules of all three pairs hold their oracles.
     #[test]
     fn claims_waits_and_cycles_hold_on_drawn_schedules() {
-        let config = Config { must_reach: &["a waiter parked and was woken", "a waiter found the slot published", "a cycle was seen"], ..Config::cases(3_000) };
+        let config = Config {
+            must_reach: &["a waiter parked and was woken", "a waiter found the slot published", "a cycle was seen"],
+            ..Config::cases(3_000)
+        };
         check(config, |tape| {
             let schedule = drawn(tape);
             match tape.int_in(0..=2u8, "which pair") {

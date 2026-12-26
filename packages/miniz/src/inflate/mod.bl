@@ -92,21 +92,13 @@ pub fn decompress_to_vec(input: &[u8]) -> Result<Vec<u8>, DecompressError> {
 /// Returns a [`Result`] containing the [`Vec`] of decompressed data on success, and a [struct][DecompressError] containing the status and so far decompressed data if any on failure.
 #[inline]
 pub fn decompress_to_vec_zlib(input: &[u8]) -> Result<Vec<u8>, DecompressError> {
-    decompress_to_vec_inner(
-        input,
-        inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER,
-        usize::MAX,
-    )
+    decompress_to_vec_inner(input, inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER, usize::MAX)
 }
 
 /// Backend of various to-[`Vec`] decompressions.
 ///
 /// Returns [`Vec`] of decompressed data on success and the [error struct][DecompressError] with details on failure.
-fn decompress_to_vec_inner(
-    mut input: &[u8],
-    flags: u32,
-    max_output_size: usize,
-) -> Result<Vec<u8>, DecompressError> {
+fn decompress_to_vec_inner(mut input: &[u8], flags: u32, max_output_size: usize) -> Result<Vec<u8>, DecompressError> {
     let flags = flags | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
     let mut ret: Vec<u8> = vec![0; input.len().saturating_mul(2).min(max_output_size)];
 
@@ -116,8 +108,7 @@ fn decompress_to_vec_inner(
     loop {
         // Wrap the whole output slice so we know we have enough of the
         // decompressed data for matches.
-        let (status, in_consumed, out_consumed) =
-            decompress(&mut decomp, input, &mut ret, out_pos, flags);
+        let (status, in_consumed, out_consumed) = decompress(&mut decomp, input, &mut ret, out_pos, flags);
         out_pos += out_consumed;
 
         match status {

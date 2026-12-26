@@ -56,25 +56,16 @@ pub struct SuppressedFinding {
 ///
 /// Fails with [`Error::LintNoNode`] when a lint relation derives a row with
 /// no node-valued column to locate the finding at.
-pub(crate) fn findings(
-    program: &Program,
-    corpus: &Corpus,
-    db: &Database,
-) -> Result<Vec<Finding>, Error> {
+pub(crate) fn findings(program: &Program, corpus: &Corpus, db: &Database) -> Result<Vec<Finding>, Error> {
     let suppressions = Suppressions::collect(corpus)?;
     let mut findings = Vec::new();
     for_each_candidate(program, corpus, db, |candidate| {
-        if suppressions
-            .source(candidate.file_index, candidate.finding.line, &candidate.finding.rule)
-            .is_none()
-        {
+        if suppressions.source(candidate.file_index, candidate.finding.line, &candidate.finding.rule).is_none() {
             findings.push(candidate.finding);
         }
         Ok(())
     })?;
-    findings.sort_by(|a, b| {
-        (&a.file, a.line, a.column, &a.rule).cmp(&(&b.file, b.line, b.column, &b.rule))
-    });
+    findings.sort_by(|a, b| (&a.file, a.line, a.column, &a.rule).cmp(&(&b.file, b.line, b.column, &b.rule)));
     Ok(findings)
 }
 
@@ -85,19 +76,12 @@ pub(crate) fn findings(
 ///
 /// Fails with [`Error::LintNoNode`] when a lint relation derives a row with
 /// no node-valued column to locate the finding at.
-pub(crate) fn suppressed(
-    program: &Program,
-    corpus: &Corpus,
-    db: &Database,
-) -> Result<Vec<SuppressedFinding>, Error> {
+pub(crate) fn suppressed(program: &Program, corpus: &Corpus, db: &Database) -> Result<Vec<SuppressedFinding>, Error> {
     let suppressions = Suppressions::collect(corpus)?;
     let mut suppressed = Vec::new();
     for_each_candidate(program, corpus, db, |candidate| {
-        if let Some(source) = suppressions.source(
-            candidate.file_index,
-            candidate.finding.line,
-            &candidate.finding.rule,
-        ) {
+        if let Some(source) = suppressions.source(candidate.file_index, candidate.finding.line, &candidate.finding.rule)
+        {
             suppressed.push(SuppressedFinding {
                 finding: candidate.finding,
                 comment_line: source.line,
@@ -137,10 +121,8 @@ fn for_each_candidate(
     // can otherwise be copied for every row in a relation.
     let mut remaining = MAX_FINDING_WORK;
     for lint in &program.lints {
-        let relation = db.relations.get(&lint.relation).ok_or_else(|| {
-            Error::Internal {
-                what: format!("lint relation `{}` missing from database", lint.relation),
-            }
+        let relation = db.relations.get(&lint.relation).ok_or_else(|| Error::Internal {
+            what: format!("lint relation `{}` missing from database", lint.relation),
         })?;
         for row in relation.rows() {
             let node = row
@@ -149,19 +131,20 @@ fn for_each_candidate(
                     Value::Node(node) => Some(*node),
                     Value::Text(_) | Value::Int(_) => None,
                 })
-                .ok_or_else(|| {
-                    Error::LintNoNode { rule: lint.relation.clone(), line: lint.line }
-                })?;
+                .ok_or_else(|| Error::LintNoNode { rule: lint.relation.clone(), line: lint.line })?;
             let (file, info, text) = corpus.lookup(node).ok_or_else(|| Error::Internal {
                 what: format!("invalid node {node:?} for lint `{}`", lint.relation),
             })?;
             // Include the finding header and both bounded snippets, even for
             // candidates that ultimately get filtered out.
-            let cost = 768usize.saturating_add(lint.relation.len())
+            let cost = 768usize
+                .saturating_add(lint.relation.len())
                 .saturating_add(text.len())
                 .saturating_add(file.path.as_os_str().len());
             remaining = remaining.checked_sub(cost).ok_or(Error::Limit {
-                line: lint.line, resource: "lint finding storage", cap: MAX_FINDING_WORK,
+                line: lint.line,
+                resource: "lint finding storage",
+                cap: MAX_FINDING_WORK,
             })?;
             let start = corpus.position(node.file, info.start);
             let end = corpus.position(node.file, info.end);
@@ -202,21 +185,21 @@ fn render_message(
         let part: &str = match segment {
             Segment::Lit(lit) => lit,
             Segment::Var(var) => {
-                let index = columns.iter().position(|column| column == var).ok_or_else(|| {
-                    Error::Internal {
-                        what: format!(
-                            "lint `{}` message variable `{var}` survived checking \
+                let index = columns.iter().position(|column| column == var).ok_or_else(|| Error::Internal {
+                    what: format!(
+                        "lint `{}` message variable `{var}` survived checking \
                                  without a relation column",
-                            lint.relation
-                        ),
-                    }
+                        lint.relation
+                    ),
                 })?;
                 let value = row.get(index).ok_or_else(|| Error::Internal {
                     what: format!("lint `{}` row lacks column `{var}`", lint.relation),
                 })?;
                 let text = corpus.value_text(value);
                 *remaining = remaining.checked_sub(text.len()).ok_or(Error::Limit {
-                    line: lint.line, resource: "lint message work", cap: MAX_FINDING_WORK,
+                    line: lint.line,
+                    resource: "lint message work",
+                    cap: MAX_FINDING_WORK,
                 })?;
                 rendered = one_line(&text);
                 &rendered
@@ -224,7 +207,9 @@ fn render_message(
         };
         // Even an empty substitution costs a column lookup.
         *remaining = remaining.checked_sub(part.len().max(columns.len())).ok_or(Error::Limit {
-            line: lint.line, resource: "lint message", cap: MAX_FINDING_WORK,
+            line: lint.line,
+            resource: "lint message",
+            cap: MAX_FINDING_WORK,
         })?;
         message.push_str(part);
     }
@@ -234,9 +219,10 @@ fn render_message(
 /// Collapse a node's source text to one bounded line for terminal output.
 #[must_use]
 pub fn one_line(text: &str) -> String {
-    let mut flat = text.split_whitespace().enumerate().flat_map(|(index, word)| {
-        (index > 0).then_some(' ').into_iter().chain(word.chars())
-    });
+    let mut flat = text
+        .split_whitespace()
+        .enumerate()
+        .flat_map(|(index, word)| (index > 0).then_some(' ').into_iter().chain(word.chars()));
     let mut out: String = flat.by_ref().take(60).collect();
     if flat.next().is_some() {
         out.push('…');
@@ -275,9 +261,9 @@ impl Suppressions {
             .map(|(file_index, file)| {
                 let mut lines: HashMap<usize, LineSuppression, Global> = HashMap::new_in(Global);
                 let mut charge = |bytes: usize| -> Result<(), Error> {
-                    remaining = remaining.checked_sub(bytes).ok_or_else(|| SourceError::CorpusLimit {
-                        path: file.path.clone(), resource: "suppression",
-                    })?;
+                    remaining = remaining
+                        .checked_sub(bytes)
+                        .ok_or_else(|| SourceError::CorpusLimit { path: file.path.clone(), resource: "suppression" })?;
                     Ok(())
                 };
                 for info in &file.nodes {
@@ -306,10 +292,7 @@ impl Suppressions {
                             Directive::Rules(rules) => {
                                 for &rule in rules {
                                     charge(384usize.saturating_add(rule.len()))?;
-                                    entry
-                                        .rules
-                                        .entry(rule.to_owned())
-                                        .or_insert_with(|| source.clone());
+                                    entry.rules.entry(rule.to_owned()).or_insert_with(|| source.clone());
                                 }
                             }
                         }
@@ -352,9 +335,11 @@ fn parse_directive<'a>(
     };
     let mut rules = Vec::new();
     for token in names.split(',') {
-        let name = token.trim_start()
+        let name = token
+            .trim_start()
             .split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_')))
-            .next().unwrap_or_default();
+            .next()
+            .unwrap_or_default();
         if !name.is_empty() {
             charge(32)?;
             rules.push(name);

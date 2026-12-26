@@ -2,10 +2,7 @@
 //! Route verified store completions by job. A cancelled job may reply
 //! late. Its cancellation includes the transfer but keeps partial bytes.
 
-sealed type Import(
-    table: crate::Digest,
-    ready: bool,
-)
+sealed type Import(table: crate::Digest, ready: bool)
 
 #[derive(Clone, Copy)]
 pub type Function(
@@ -15,10 +12,7 @@ pub type Function(
 )
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub type Permission {
-    Attested(crate::trust::Verified) |
-    Explicit(input: crate::Digest, output: crate::Digest)
-}
+pub type Permission { Attested(crate::trust::Verified) | Explicit(input: crate::Digest, output: crate::Digest) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub type Action {
@@ -40,27 +34,27 @@ impl Import {
     }
 
     pub fn signatures_ready(mut self, digest: crate::Digest) -> bool {
-        if digest != self.table { return false; }
+        if digest != self.table {
+            return false;
+        }
         self.ready = true;
         true
     }
 
     /// Reading and inlining always ask for a single definition.
     pub fn read(self, function: Function) -> Action {
-        if !self.ready { return Action::Wait; }
+        if !self.ready {
+            return Action::Wait;
+        }
         Action::FetchSource(function.source)
     }
 
     /// Supply None for a missing machine, release or verified statement.
     pub fn call(self, function: Function, permission: Option<Permission>) -> Option<(Race, Action)> {
-        if !self.ready { return None; }
-        let mut race = Race {
-            function,
-            remote: None,
-            local: Local::Delayed,
-            audit: Audit::None,
-            done: false,
-        };
+        if !self.ready {
+            return None;
+        }
+        let mut race = Race { function, remote: None, local: Local::Delayed, audit: Audit::None, done: false };
         if let Some(proof) = permission {
             let (input, output) = match proof {
                 Permission::Attested(v) => (v.input, v.output),
@@ -115,7 +109,9 @@ impl Race {
             }
             Local::Running => Action::Wait,
             Local::Failed => {
-                if self.remote.is_some() { return Action::Wait; }
+                if self.remote.is_some() {
+                    return Action::Wait;
+                }
                 self.done = true;
                 Action::Failed
             }
@@ -123,12 +119,16 @@ impl Race {
     }
 
     pub fn step(mut self, move event: Event) -> Action {
-        if self.done { return self.audit_step(event); }
+        if self.done {
+            return self.audit_step(event);
+        }
         match event {
             Event::DelayElapsed => self.start(),
             Event::NativeReady(output) => {
                 let Some((expected, proof)) = self.remote.take() else { return Action::Wait };
-                if output != expected { return self.start(); }
+                if output != expected {
+                    return self.start();
+                }
                 self.done = true;
                 self.audit = Audit::Pending(output);
                 Action::Ready { output, assumption: Some(proof) }
@@ -138,12 +138,16 @@ impl Race {
                 self.start()
             }
             Event::Built(output) => {
-                if self.local != Local::Running { return Action::Wait; }
+                if self.local != Local::Running {
+                    return Action::Wait;
+                }
                 self.done = true;
                 Action::Ready { output, assumption: None }
             }
             Event::BuildFailed => {
-                if self.local != Local::Running { return Action::Wait; }
+                if self.local != Local::Running {
+                    return Action::Wait;
+                }
                 self.local = Local::Failed;
                 self.start()
             }
@@ -170,8 +174,11 @@ impl Race {
                 }
                 Action::Wait
             }
-            Event::DelayElapsed | Event::NativeReady(_) | Event::NativeFailed |
-            Event::Built(_) | Event::BuildFailed => Action::Wait,
+            Event::DelayElapsed
+            | Event::NativeReady(_)
+            | Event::NativeFailed
+            | Event::Built(_)
+            | Event::BuildFailed => Action::Wait,
         }
     }
 }
@@ -189,9 +196,7 @@ fn force_each_winner_and_deliver_the_cancelled_reply() {
     assert!(package.signatures_ready([1; 32]));
     assert_eq!(package.read(function), Action::FetchSource(function.source));
     let output = blaze_blake3::hash(&[0, 7]);
-    let proof = Permission::Attested(crate::trust::Verified {
-        input: function.input, output, signer: [8; 32],
-    });
+    let proof = Permission::Attested(crate::trust::Verified { input: function.input, output, signer: [8; 32] });
     for remote_first in [false, true] {
         let (mut race, request) = package.call(function, Some(proof)).unwrap();
         assert_eq!(request, Action::FetchNative { output, delay_ms: 25 });

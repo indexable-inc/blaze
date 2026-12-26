@@ -62,7 +62,8 @@ fn socket_pair() -> (OwnedFd, OwnedFd) {
 fn write_all(fd: &OwnedFd, bytes: &[u8]) {
     let mut at = 0;
     while at < bytes.len() {
-        let wrote = crate::ok(crate::raw::retry_intr(|| blaze_sys::posix::io::write(Fd::new(fd.as_raw_fd()), &bytes[at..])));
+        let wrote =
+            crate::ok(crate::raw::retry_intr(|| blaze_sys::posix::io::write(Fd::new(fd.as_raw_fd()), &bytes[at..])));
         assert!(wrote > 0, "write took nothing");
         at += wrote;
     }
@@ -149,7 +150,8 @@ fn linked_child_echoes_on_fd_3_and_its_group_is_killed() {
 #[test]
 fn a_sandbox_is_refused_by_name() {
     let mut command = command();
-    command.sandbox = Sandbox::On { read: Vec::new(), write: Vec::new(), network: false, trace: false, services: Vec::new() };
+    command.sandbox =
+        Sandbox::On { read: Vec::new(), write: Vec::new(), network: false, trace: false, services: Vec::new() };
     let refused = crate::some(start_linked(&command, &Link { inherit: &[], own_group: true }).err());
     assert_eq!(refused.op, super::LinkOp::SandboxNotJoined);
 }

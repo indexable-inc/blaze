@@ -45,11 +45,7 @@ pub trait Language {
     /// # Errors
     ///
     /// A malformed atom of this source, named by its line.
-    fn parse_atom(
-        head: &str,
-        args: &[Sexpr],
-        line: usize,
-    ) -> Result<Option<Parsed<Self::Atom>>, Error<Self::Error>>;
+    fn parse_atom(head: &str, args: &[Sexpr], line: usize) -> Result<Option<Parsed<Self::Atom>>, Error<Self::Error>>;
 
     /// `(head args...)` as one of this source's rewrite actions, or `None`.
     ///
@@ -171,13 +167,12 @@ fn compile_regex<S: core::error::Error + 'static>(
     if pattern.len() > MAX_REGEX_BYTES {
         return Err(Error::Dsl { line, message: format!("regex exceeds {MAX_REGEX_BYTES} bytes") });
     }
-    regex::Regex::with_limit(pattern, MAX_REGEX_INSTRUCTIONS)
-        .map_err(|source| Error::Regex {
-            line,
-            name: name.to_owned(),
-            pattern: pattern.to_owned(),
-            source,
-        })
+    regex::Regex::with_limit(pattern, MAX_REGEX_INSTRUCTIONS).map_err(|source| Error::Regex {
+        line,
+        name: name.to_owned(),
+        pattern: pattern.to_owned(),
+        source,
+    })
 }
 
 #[derive(Debug)]
@@ -345,9 +340,7 @@ impl<L: Language> Program<L> {
                 other => {
                     return Err(Error::Dsl {
                         line: form.line(),
-                        message: format!(
-                            "expected (rule ...), (rewrite ...), or (lint ...), got `{other}`"
-                        ),
+                        message: format!("expected (rule ...), (rewrite ...), or (lint ...), got `{other}`"),
                     });
                 }
             }
@@ -406,9 +399,9 @@ impl<L: Language> Program<L> {
                 heads.entry(rule.name.as_str()).or_insert(rule.head_vars.as_slice());
             }
             for lint in &self.lints {
-                let columns = heads.get(lint.relation.as_str()).ok_or_else(|| {
-                    Error::UnknownRelation { name: lint.relation.clone(), line: lint.line }
-                })?;
+                let columns = heads
+                    .get(lint.relation.as_str())
+                    .ok_or_else(|| Error::UnknownRelation { name: lint.relation.clone(), line: lint.line })?;
                 Self::check_lint(lint, columns)?;
             }
         }
@@ -431,8 +424,7 @@ impl<L: Language> Program<L> {
         // Relax stratum levels: a positive edge a->b needs level(a) >= level(b); a negative edge
         // needs level(a) > level(b). A negative edge inside a cycle forces unbounded growth, so
         // if anything still changes after one pass per relation the program is unstratifiable.
-        let mut level: HashMap<&str, usize, Global> =
-            self.rules.iter().map(|r| (r.name.as_str(), 0)).collect();
+        let mut level: HashMap<&str, usize, Global> = self.rules.iter().map(|r| (r.name.as_str(), 0)).collect();
         let passes = level.len();
         let mut remaining = MAX_EDGE_VISITS;
         let unknown = |head: &str, name: &str| Error::<L::Error>::UnknownRelation {
@@ -447,13 +439,12 @@ impl<L: Language> Program<L> {
             })?;
             let mut grew: Option<&str> = None;
             for &(a, b, negative) in &edges {
-                let need = level
-                    .get(b)
-                    .ok_or_else(|| unknown(a, b))?
-                    .checked_add(usize::from(negative))
-                    .ok_or_else(|| Error::Dsl {
-                        line: self.rules.iter().find(|r| r.name == a).map_or(0, |r| r.line),
-                        message: format!("stratum overflow for `{a}`"),
+                let need =
+                    level.get(b).ok_or_else(|| unknown(a, b))?.checked_add(usize::from(negative)).ok_or_else(|| {
+                        Error::Dsl {
+                            line: self.rules.iter().find(|r| r.name == a).map_or(0, |r| r.line),
+                            message: format!("stratum overflow for `{a}`"),
+                        }
                     })?;
                 if *level.get(a).ok_or_else(|| unknown(a, a))? < need {
                     level.insert(a, need);
@@ -465,11 +456,7 @@ impl<L: Language> Program<L> {
                 Some(name) if pass == passes => {
                     let line = self.rules.iter().find(|r| r.name == name).map_or(0, |r| r.line);
                     let cycle = negative_cycle(&edges, remaining)
-                        .ok_or(Error::Limit {
-                            line,
-                            resource: "stratification edge visits",
-                            cap: MAX_EDGE_VISITS,
-                        })?
+                        .ok_or(Error::Limit { line, resource: "stratification edge visits", cap: MAX_EDGE_VISITS })?
                         .join(", ");
                     return Err(Error::UnstratifiableProgram { cycle, line });
                 }
@@ -503,10 +490,7 @@ impl<L: Language> Program<L> {
                         edges.push((&rule.name, &neg.name, true));
                     }
                     BodyAtom::Count(count) => edges.push((&rule.name, &count.inner.name, true)),
-                    BodyAtom::App(_)
-                    | BodyAtom::Negation(_)
-                    | BodyAtom::Source(_)
-                    | BodyAtom::NegatedSource(_) => {}
+                    BodyAtom::App(_) | BodyAtom::Negation(_) | BodyAtom::Source(_) | BodyAtom::NegatedSource(_) => {}
                 }
             }
         }
@@ -534,10 +518,7 @@ impl<L: Language> Program<L> {
 
 /// The relations on some cycle that passes through a negative edge, sorted by name: the strongly
 /// connected component of a negative edge's two ends.
-fn negative_cycle<'a>(
-    edges: &[(&'a str, &'a str, bool)],
-    mut remaining: usize,
-) -> Option<Vec<String>> {
+fn negative_cycle<'a>(edges: &[(&'a str, &'a str, bool)], mut remaining: usize) -> Option<Vec<String>> {
     let mut forward: HashMap<&str, Vec<&str>, Global> = HashMap::new_in(Global);
     let mut reverse: HashMap<&str, Vec<&str>, Global> = HashMap::new_in(Global);
     for &(a, b, _) in edges {
@@ -598,9 +579,9 @@ fn check_atoms<A, S: core::error::Error + 'static>(
                     check_builtin(app, arity)?;
                     continue;
                 }
-                let expected = *arities.get(app.name.as_str()).ok_or_else(|| {
-                    Error::UnknownRelation { name: app.name.clone(), line: app.line }
-                })?;
+                let expected = *arities
+                    .get(app.name.as_str())
+                    .ok_or_else(|| Error::UnknownRelation { name: app.name.clone(), line: app.line })?;
                 check_arity(app, expected, false)?;
                 continue;
             }
@@ -619,9 +600,9 @@ fn check_atoms<A, S: core::error::Error + 'static>(
                 message: format!("{filter} cannot read the builtin `{}`", relation.name),
             });
         }
-        let expected = *arities.get(relation.name.as_str()).ok_or_else(|| {
-            Error::UnknownRelation { name: relation.name.clone(), line: relation.line }
-        })?;
+        let expected = *arities
+            .get(relation.name.as_str())
+            .ok_or_else(|| Error::UnknownRelation { name: relation.name.clone(), line: relation.line })?;
         check_arity(relation, expected, false)?;
     }
     Ok(())
@@ -634,10 +615,7 @@ fn check_builtin<S: core::error::Error + 'static>(app: &AppAtom, arity: usize) -
     let dsl = |message: String| Err(Error::Dsl { line: app.line, message });
     if VARIADIC.contains(&app.name.as_str()) {
         if app.args.len() < arity {
-            return dsl(format!(
-                "{} takes the text, a pattern and one variable per capture group",
-                app.name
-            ));
+            return dsl(format!("{} takes the text, a pattern and one variable per capture group", app.name));
         }
     } else {
         check_arity(app, arity, true)?;
@@ -707,8 +685,7 @@ fn check_replacement(regex: &regex::Regex, replacement: &str) -> Result<(), Stri
         Ok(index) => index < regex.captures_len(),
         Err(_) => names.contains(name),
     };
-    let groups = regex.captures_len().checked_sub(1)
-        .ok_or_else(|| "missing whole-match capture".to_owned())?;
+    let groups = regex.captures_len().checked_sub(1).ok_or_else(|| "missing whole-match capture".to_owned())?;
     let mut rest = replacement;
     while let Some((_, tail)) = rest.split_once('$') {
         rest = tail;
@@ -724,8 +701,7 @@ fn check_replacement(regex: &regex::Regex, replacement: &str) -> Result<(), Stri
                 (name, tail, true)
             }
             None => {
-                let (name, tail) = split_name(rest)
-                    .ok_or_else(|| "invalid group name boundary".to_owned())?;
+                let (name, tail) = split_name(rest).ok_or_else(|| "invalid group name boundary".to_owned())?;
                 (name, tail, false)
             }
         };
@@ -742,30 +718,19 @@ fn check_replacement(regex: &regex::Regex, replacement: &str) -> Result<(), Stri
                 }
                 Some(_) | None => String::new(),
             };
-            return Err(format!(
-                "`${name}` names no group of the pattern, which has {groups} groups{hint}"
-            ));
+            return Err(format!("`${name}` names no group of the pattern, which has {groups} groups{hint}"));
         }
         rest = after;
     }
     Ok(())
 }
 
-fn check_arity<S: core::error::Error + 'static>(
-    app: &AppAtom,
-    expected: usize,
-    builtin: bool,
-) -> Result<(), Error<S>> {
+fn check_arity<S: core::error::Error + 'static>(app: &AppAtom, expected: usize, builtin: bool) -> Result<(), Error<S>> {
     if app.args.len() == expected {
         return Ok(());
     }
     if builtin {
-        return Err(Error::BuiltinArity {
-            name: app.name.clone(),
-            expected,
-            got: app.args.len(),
-            line: app.line,
-        });
+        return Err(Error::BuiltinArity { name: app.name.clone(), expected, got: app.args.len(), line: app.line });
     }
     Err(Error::ArityMismatch { name: app.name.clone(), expected, got: app.args.len(), line: app.line })
 }
@@ -852,11 +817,7 @@ pub(crate) fn check_modes<A, S: core::error::Error + 'static>(
                         .filter_map(|&c| source.args.get(c).map(term_display))
                         .collect::<Vec<_>>()
                         .join(if any { "` or `" } else { "`, `" });
-                    return Err(Error::UnboundSourceArg {
-                        line: source.line,
-                        name: source.name.clone(),
-                        arg,
-                    });
+                    return Err(Error::UnboundSourceArg { line: source.line, name: source.name.clone(), arg });
                 }
                 bound.extend(vars(&source.args));
             }
@@ -881,9 +842,7 @@ pub(crate) fn check_modes<A, S: core::error::Error + 'static>(
                     if !bound.contains(var) && matches!(last.get(var), Some(&at) if at > index) {
                         return Err(Error::Dsl {
                             line: count.line,
-                            message: format!(
-                                "`{var}` is local to the (count ...) and cannot be used after it"
-                            ),
+                            message: format!("`{var}` is local to the (count ...) and cannot be used after it"),
                         });
                     }
                 }
@@ -949,10 +908,7 @@ fn check_action<X, S: core::error::Error + 'static>(
     Ok(())
 }
 
-fn expect_list<'a, S: core::error::Error + 'static>(
-    form: &'a Sexpr,
-    what: &str,
-) -> Result<ListForm<'a>, Error<S>> {
+fn expect_list<'a, S: core::error::Error + 'static>(form: &'a Sexpr, what: &str) -> Result<ListForm<'a>, Error<S>> {
     let Sexpr::List { items, line } = form else {
         return Err(Error::Dsl { line: form.line(), message: format!("{what} must be a list") });
     };
@@ -960,37 +916,26 @@ fn expect_list<'a, S: core::error::Error + 'static>(
         return Err(Error::Dsl { line: *line, message: format!("{what} cannot be empty") });
     };
     let Sexpr::Atom { text, .. } = first else {
-        return Err(Error::Dsl {
-            line: first.line(),
-            message: format!("{what} must start with an atom"),
-        });
+        return Err(Error::Dsl { line: first.line(), message: format!("{what} must start with an atom") });
     };
     Ok((text, rest))
 }
 
-fn parse_rule<L: Language>(
-    items: &[Sexpr],
-    line: usize,
-    regexes: &mut usize,
-) -> Result<Rule<L::Atom>, LError<L>> {
+fn parse_rule<L: Language>(items: &[Sexpr], line: usize, regexes: &mut usize) -> Result<Rule<L::Atom>, LError<L>> {
     let Some((head, body)) = items.split_first() else {
         return Err(Error::Dsl { line, message: "(rule ...) needs a head".to_owned() });
     };
     let (name, head_args) = expect_list(head, "rule head")?;
     if let Some(extra) = head_args.get(MAX_COLUMNS) {
-        return Err(Error::Dsl {
-            line: extra.line(),
-            message: format!("rule head exceeds {MAX_COLUMNS} columns"),
-        });
+        return Err(Error::Dsl { line: extra.line(), message: format!("rule head exceeds {MAX_COLUMNS} columns") });
     }
     let head_vars = head_args
         .iter()
         .map(|arg| match arg {
             Sexpr::Atom { text, .. } if !is_integer(text) => Ok(text.clone()),
-            Sexpr::Atom { .. } | Sexpr::Str { .. } | Sexpr::List { .. } => Err(Error::Dsl {
-                line: arg.line(),
-                message: "rule head arguments must be variables".to_owned(),
-            }),
+            Sexpr::Atom { .. } | Sexpr::Str { .. } | Sexpr::List { .. } => {
+                Err(Error::Dsl { line: arg.line(), message: "rule head arguments must be variables".to_owned() })
+            }
         })
         .collect::<Result<Vec<_>, _>>()?;
     let body = parse_body::<L>(body, regexes)?;
@@ -1063,10 +1008,7 @@ fn parse_action<L: Language>(form: &Sexpr) -> Result<Option<Action<L::Action>>, 
         ) => (target, parse_template::<L::Error>(L::TEMPLATE, template, *line)?),
         (TextKind::Delete | TextKind::Replace | TextKind::InsertBefore | TextKind::InsertAfter, _) => {
             let shape = if kind == TextKind::Delete { "var" } else { "var \"template\"" };
-            return Err(Error::Dsl {
-                line: form.line(),
-                message: format!("{head} form is ({head} {shape})"),
-            });
+            return Err(Error::Dsl { line: form.line(), message: format!("{head} form is ({head} {shape})") });
         }
     };
     Ok(Some(Action::Text(TextAction { kind, target: target.clone(), template, line: form.line() })))
@@ -1099,30 +1041,18 @@ fn parse_lint<L: Language>(items: &[Sexpr], line: usize) -> Result<Lint, LError<
     })
 }
 
-fn parse_body<L: Language>(
-    atoms: &[Sexpr],
-    regexes: &mut usize,
-) -> Result<Vec<BodyAtom<L::Atom>>, LError<L>> {
+fn parse_body<L: Language>(atoms: &[Sexpr], regexes: &mut usize) -> Result<Vec<BodyAtom<L::Atom>>, LError<L>> {
     if let Some(extra) = atoms.get(MAX_BODY_ATOMS) {
-        return Err(Error::Dsl {
-            line: extra.line(),
-            message: format!("body exceeds {MAX_BODY_ATOMS} atoms"),
-        });
+        return Err(Error::Dsl { line: extra.line(), message: format!("body exceeds {MAX_BODY_ATOMS} atoms") });
     }
     atoms.iter().map(|atom| parse_body_atom::<L>(atom, regexes)).collect()
 }
 
-fn parse_body_atom<L: Language>(
-    form: &Sexpr,
-    regexes: &mut usize,
-) -> Result<BodyAtom<L::Atom>, LError<L>> {
+fn parse_body_atom<L: Language>(form: &Sexpr, regexes: &mut usize) -> Result<BodyAtom<L::Atom>, LError<L>> {
     let (name, args) = expect_list(form, "body atom")?;
     if name == "not" {
         let [inner] = args else {
-            return Err(Error::Dsl {
-                line: form.line(),
-                message: "not form is (not (<relation> args...))".to_owned(),
-            });
+            return Err(Error::Dsl { line: form.line(), message: "not form is (not (<relation> args...))".to_owned() });
         };
         return match parse_positive::<L>(inner, regexes)? {
             BodyAtom::App(app) => Ok(BodyAtom::Negation(app)),
@@ -1153,10 +1083,7 @@ fn parse_body_atom<L: Language>(
 }
 
 // Negation and counting may wrap a positive atom only. Never recurse into more wrappers.
-fn parse_positive<L: Language>(
-    form: &Sexpr,
-    regexes: &mut usize,
-) -> Result<BodyAtom<L::Atom>, LError<L>> {
+fn parse_positive<L: Language>(form: &Sexpr, regexes: &mut usize) -> Result<BodyAtom<L::Atom>, LError<L>> {
     let (name, args) = expect_list(form, "body atom")?;
     let line = form.line();
     if matches!(name, "not" | "count") {
@@ -1168,10 +1095,7 @@ fn parse_positive<L: Language>(
     if builtin(name).is_none() {
         if let Some(parsed) = L::parse_atom(name, args, form.line())? {
             if parsed.args.len() > MAX_COLUMNS {
-                return Err(Error::Dsl {
-                    line,
-                    message: format!("source atom exceeds {MAX_COLUMNS} columns"),
-                });
+                return Err(Error::Dsl { line, message: format!("source atom exceeds {MAX_COLUMNS} columns") });
             }
             return Ok(BodyAtom::Source(SourceAtom {
                 name: name.to_owned(),
@@ -1185,10 +1109,9 @@ fn parse_positive<L: Language>(
     let args = terms(args)?;
     let regex = match args.get(1) {
         Some(Term::Text(pattern)) if REGEX_BUILTINS.contains(&name) => {
-            *regexes = regexes.checked_sub(1).ok_or_else(|| Error::Dsl {
-                line,
-                message: format!("rules file exceeds {MAX_REGEXES} regexes"),
-            })?;
+            *regexes = regexes
+                .checked_sub(1)
+                .ok_or_else(|| Error::Dsl { line, message: format!("rules file exceeds {MAX_REGEXES} regexes") })?;
             Some(compile_regex(name, pattern, form.line())?)
         }
         Some(Term::Var(_) | Term::Text(_) | Term::Int(_)) | None => None,
@@ -1208,18 +1131,15 @@ pub fn terms<S: core::error::Error + 'static>(args: &[Sexpr]) -> Result<Vec<Term
 
 fn term<S: core::error::Error + 'static>(arg: &Sexpr) -> Result<Term, Error<S>> {
     match arg {
-        Sexpr::Atom { text, line } if is_integer(text) => {
-            text.parse().map(Term::Int).map_err(|error| Error::Dsl {
-                line: *line,
-                message: format!("invalid integer `{text}`: {error}"),
-            })
-        }
+        Sexpr::Atom { text, line } if is_integer(text) => text
+            .parse()
+            .map(Term::Int)
+            .map_err(|error| Error::Dsl { line: *line, message: format!("invalid integer `{text}`: {error}") }),
         Sexpr::Atom { text, .. } => Ok(Term::Var(text.clone())),
         Sexpr::Str { text, .. } => Ok(Term::Text(text.clone())),
-        Sexpr::List { line, .. } => Err(Error::Dsl {
-            line: *line,
-            message: "atom arguments are variables, numbers or strings".to_owned(),
-        }),
+        Sexpr::List { line, .. } => {
+            Err(Error::Dsl { line: *line, message: "atom arguments are variables, numbers or strings".to_owned() })
+        }
     }
 }
 
@@ -1239,10 +1159,7 @@ pub fn parse_template<S: core::error::Error + 'static>(
     line: usize,
 ) -> Result<Template, Error<S>> {
     if template.len() > MAX_TEMPLATE_BYTES {
-        return Err(Error::Dsl {
-            line,
-            message: format!("template exceeds {MAX_TEMPLATE_BYTES} bytes"),
-        });
+        return Err(Error::Dsl { line, message: format!("template exceeds {MAX_TEMPLATE_BYTES} bytes") });
     }
     match syntax {
         TemplateSyntax::Braces => parse_braces(template, line),
@@ -1250,10 +1167,7 @@ pub fn parse_template<S: core::error::Error + 'static>(
     }
 }
 
-fn parse_braces<S: core::error::Error + 'static>(
-    template: &str,
-    line: usize,
-) -> Result<Template, Error<S>> {
+fn parse_braces<S: core::error::Error + 'static>(template: &str, line: usize) -> Result<Template, Error<S>> {
     let mut segments = Vec::new();
     let mut lit = String::new();
     let mut chars = template.chars().peekable();
@@ -1277,20 +1191,14 @@ fn parse_braces<S: core::error::Error + 'static>(
                         Some('}') => break,
                         Some(c) => var.push(c),
                         None => {
-                            return Err(Error::Dsl {
-                                line,
-                                message: "unclosed `{` in template".to_owned(),
-                            });
+                            return Err(Error::Dsl { line, message: "unclosed `{` in template".to_owned() });
                         }
                     }
                 }
                 segments.push(Segment::Var(var));
             }
             '}' => {
-                return Err(Error::Dsl {
-                    line,
-                    message: "stray `}` in template (escape as `}}`)".to_owned(),
-                });
+                return Err(Error::Dsl { line, message: "stray `}` in template (escape as `}}`)".to_owned() });
             }
             other => lit.push(other),
         }
@@ -1309,10 +1217,7 @@ fn split_ident(text: &str) -> Option<(&str, &str)> {
 }
 
 /// `$name`, `${name}` and `$$$name` splice `name`; `$$` is a literal `$`.
-fn parse_dollar<S: core::error::Error + 'static>(
-    template: &str,
-    line: usize,
-) -> Result<Template, Error<S>> {
+fn parse_dollar<S: core::error::Error + 'static>(template: &str, line: usize) -> Result<Template, Error<S>> {
     let mut segments = Vec::new();
     let mut lit = String::new();
     let mut rest = template;
@@ -1333,10 +1238,7 @@ fn parse_dollar<S: core::error::Error + 'static>(
         } else if let Some(pair) = split_ident(rest) {
             pair
         } else {
-            return Err(Error::Dsl {
-                line,
-                message: "stray `$` in template (a literal `$` is `$$`)".to_owned(),
-            });
+            return Err(Error::Dsl { line, message: "stray `$` in template (a literal `$` is `$$`)".to_owned() });
         };
         if !lit.is_empty() {
             segments.push(Segment::Lit(core::mem::take(&mut lit)));

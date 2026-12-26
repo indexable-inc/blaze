@@ -26,8 +26,8 @@
 
 extern crate alloc;
 use alloc::string::String;
-use core::{borrow::Borrow, fmt, hash, ops::Deref, str::Utf8Error};
 use alloc::sync::Arc;
+use core::{borrow::Borrow, fmt, hash, ops::Deref, str::Utf8Error};
 
 use blaze_mem::{Kept, Tag};
 
@@ -85,11 +85,7 @@ impl Bytes {
     /// their count: bytes kept past any request that die on their own, as a fetched source's
     /// files do with the VFS tree that holds them. `write`'s error is returned, and the block
     /// freed, when it fails.
-    pub fn kept<E>(
-        tag: Tag,
-        len: usize,
-        write: impl FnOnce(&mut [u8]) -> Result<(), E>,
-    ) -> Result<Bytes, E> {
+    pub fn kept<E>(tag: Tag, len: usize, write: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Result<Bytes, E> {
         let made = Arc::<[u8], Kept>::new_zeroed_slice_in(len, Kept(tag));
         // SAFETY: every element is already initialized to zero, a valid u8.
         let mut shared = unsafe { made.assume_init() };
@@ -350,9 +346,5 @@ fn check(bytes: &[u8]) -> Result<(), Utf8Error> {
 
 /// The length of the whole 64-byte chunks of ASCII `bytes` start with.
 fn ascii_prefix(bytes: &[u8]) -> usize {
-    bytes
-        .chunks_exact(64)
-        .take_while(|chunk| chunk.iter().fold(0u8, |bits, &byte| bits | byte) < 0x80)
-        .count()
-        * 64
+    bytes.chunks_exact(64).take_while(|chunk| chunk.iter().fold(0u8, |bits, &byte| bits | byte) < 0x80).count() * 64
 }

@@ -14,10 +14,14 @@ const RUB: f64 = 0.10;
 impl Sheet<'_> {
     /// Go on by `count` steps, which are one picture. It may tear at the end.
     fn step(mut self, count: usize) {
-        if count == 0 { return; }
+        if count == 0 {
+            return;
+        }
         self.time += count as f64 * STEP;
         self.blow();
-        for (old, at) in self.old.iter_mut().zip(self.at.iter()) { *old = *at; }
+        for (old, at) in self.old.iter_mut().zip(self.at.iter()) {
+            *old = *at;
+        }
         self.meet();
         self.reach(count as f64 * STEP);
         let (mut went, mut fresh) = (0.0, 0);
@@ -57,7 +61,9 @@ impl Sheet<'_> {
         let (t, wind) = (self.time, self.wind);
         for i in 0..self.at.len() {
             let math::Vec3 { x, y, .. } = self.at[i];
-            let gust = 0.55 + 0.45 * math::sin(t * 0.9 + x * 1.1) * math::sin(t * 0.53 + 1.3) + 0.30 * math::sin(t * 2.3 - x * 2.6 + y * 1.7);
+            let gust = 0.55
+                + 0.45 * math::sin(t * 0.9 + x * 1.1) * math::sin(t * 0.53 + 1.3)
+                + 0.30 * math::sin(t * 2.3 - x * 2.6 + y * 1.7);
             let s = wind * 0.30 * gust.max(0.0);
             let air = math::Vec3::new(
                 s * (0.55 + 0.5 * math::sin(t * 0.7 + y * 2.0)),
@@ -74,8 +80,12 @@ impl Sheet<'_> {
         self.near.clear();
         let gap = self.linen.gap();
         for (i, j) in self.grid.pairs(self.at.as_slice(), (THICK + SKIN) * gap) {
-            if self.at[i].y < FLOOR + 0.4 || (self.flat[i] - self.flat[j]).length() < THICK * 1.3 * gap { continue; }
-            if self.near.len() == self.near.capacity() { break; }
+            if self.at[i].y < FLOOR + 0.4 || (self.flat[i] - self.flat[j]).length() < THICK * 1.3 * gap {
+                continue;
+            }
+            if self.near.len() == self.near.capacity() {
+                break;
+            }
             self.near.push((i, j));
         }
     }
@@ -83,10 +93,14 @@ impl Sheet<'_> {
     /// The hand goes to where it wants to be, but not at once.
     fn reach(mut self, seconds: f64) {
         self.far = false;
-        let Some(first) = self.grip.first() else { return; };
+        let Some(first) = self.grip.first() else {
+            return;
+        };
         let way = self.goal - self.hand;
         let long = way.length();
-        if long > 0.0 { self.hand = self.hand + way * (2.6 * seconds / long).min(0.5); }
+        if long > 0.0 {
+            self.hand = self.hand + way * (2.6 * seconds / long).min(0.5);
+        }
         for tether in self.tethers[first.point].iter().flatten() {
             let pin = self.pins[tether.pin].at;
             self.far |= (self.hand - math::Vec2::new(pin.x, pin.y)).length() > tether.long * 1.04 + 0.03;
@@ -103,7 +117,9 @@ impl Sheet<'_> {
                 let mut way = (at - self.was[i]) * 0.9996;
                 let long = way.length();
                 quick = quick.max(long);
-                if long > most { way = way * (most / long); }
+                if long > most {
+                    way = way * (most / long);
+                }
                 self.at[i] = at + way + self.push[i];
             }
             self.was[i] = at;
@@ -117,7 +133,9 @@ impl Sheet<'_> {
         for held in self.pinned.iter() {
             let way = self.pins[held.by].at + held.off - self.at[held.point];
             let long = way.length();
-            if long > 0.0 { self.at[held.point] += way * (FAST * 0.8 * gap / long).min(0.10); }
+            if long > 0.0 {
+                self.at[held.point] += way * (FAST * 0.8 * gap / long).min(0.10);
+            }
         }
         for held in self.grip.iter() {
             let i = held.point;
@@ -140,7 +158,9 @@ impl Sheet<'_> {
     /// Threads rub against each other: neighbours lose the difference between their speeds, and the sheet as a whole keeps its
     /// swing. Without this it trembles for ever after it was shaken, and one hears it.
     fn rub(mut self) {
-        for m in 0..self.threads.len() { self.drag(self.threads[m].a, self.threads[m].b, RUB); }
+        for m in 0..self.threads.len() {
+            self.drag(self.threads[m].a, self.threads[m].b, RUB);
+        }
     }
 
     fn drag(mut self, a: usize, b: usize, much: f64) {
@@ -152,7 +172,9 @@ impl Sheet<'_> {
     fn unfold(mut self) {
         for t in self.folds.iter() {
             let loose = (self.loose[t.a], self.loose[t.b]);
-            if (self.at[t.b] - self.at[t.a]).length() >= t.long { continue; }
+            if (self.at[t.b] - self.at[t.a]).length() >= t.long {
+                continue;
+            }
             let (a, b) = xpbd::keep(self.at[t.a], self.at[t.b], loose, t.long, t.stiff);
             self.at[t.a] = a;
             self.at[t.b] = b;
@@ -162,7 +184,9 @@ impl Sheet<'_> {
     /// Nothing hangs lower than the cloth between it and its pins allows.
     fn hang_on(mut self) {
         for i in 0..self.at.len() {
-            if self.loose[i] == 0.0 { continue; }
+            if self.loose[i] == 0.0 {
+                continue;
+            }
             for tether in self.tethers[i].iter().flatten() {
                 let pin = self.pins[tether.pin].at;
                 let most = tether.long * 1.015 + 0.004;
@@ -178,7 +202,9 @@ impl Sheet<'_> {
         let thick = THICK * self.linen.gap();
         for k in 0..self.near.len() {
             let (a, b) = self.near[k];
-            let Some(two) = xpbd::apart(self.at[a], self.at[b], (self.loose[a], self.loose[b]), thick) else { continue; };
+            let Some(two) = xpbd::apart(self.at[a], self.at[b], (self.loose[a], self.loose[b]), thick) else {
+                continue;
+            };
             self.at[a] = two.0;
             self.at[b] = two.1;
             self.drag(a, b, 0.06);

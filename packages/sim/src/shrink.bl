@@ -17,9 +17,9 @@ use core::ops::Range;
 use blaze_own::{Alloc, DropWith, Erased, cap::Vec, replace_linear, swap_linear};
 use blaze_rng::{GAMMA, mix};
 
-use crate::{Root, cap_slice};
 use crate::board::u64_of;
 use crate::tape::{Record, RecordIn, Span};
+use crate::{Root, cap_slice};
 
 /// A bug a control plants in the shrinker, for a test's oracle to catch (rule dst-not-review).
 /// Passed in by value through [`Shrinker::planted`].
@@ -207,12 +207,11 @@ fn handle<A: Allocator>(owner: &Erased<A>) -> Alloc<'_> {
     owner.handle()
 }
 
-#[blaze::limit(block, trusted = "The usize RawParts candidate buffer is reset and filled by copying words with the supplied allocator")]
-fn rebuild<'a>(
-    out: &'a mut Vec<u64>,
-    left: &[u64],
-    right: &[u64],
-) -> &'a mut [u64] using alloc: Alloc<'_> {
+#[blaze::limit(
+    block,
+    trusted = "The usize RawParts candidate buffer is reset and filled by copying words with the supplied allocator"
+)]
+fn rebuild<'a>(out: &'a mut Vec<u64>, left: &[u64], right: &[u64]) -> &'a mut [u64] using alloc: Alloc<'_> {
     out.clear();
     out.extend_from_slice(left);
     out.extend_from_slice(right);
@@ -305,11 +304,7 @@ impl<A: Allocator> ShrinkerIn<A> {
 
     /// Let the search keep the full trace of exactly the candidate the shrinker accepted.
     #[blaze::limit(block)]
-    pub(crate) fn consider<B: Allocator>(
-        &mut self,
-        record: &RecordIn<B>,
-        fails: Fails,
-    ) -> Result<Fate, &'static str> {
+    pub(crate) fn consider<B: Allocator>(&mut self, record: &RecordIn<B>, fails: Fails) -> Result<Fate, &'static str> {
         if !self.waiting {
             return Err("blaze-sim: ShrinkerIn::ran without a pending candidate");
         }
@@ -367,9 +362,7 @@ impl<A: Allocator> ShrinkerIn<A> {
         if self.done {
             return false;
         }
-        let bound = round_bound(self.best.len(), self.spans.len())
-            .saturating_mul(2)
-            .saturating_add(STEP_MARGIN);
+        let bound = round_bound(self.best.len(), self.spans.len()).saturating_mul(2).saturating_add(STEP_MARGIN);
         for _ in 0..bound {
             match self.turn() {
                 Turn::Again => {}
@@ -454,7 +447,10 @@ impl<A: Allocator> ShrinkerIn<A> {
     }
 
     /// Adds a fingerprint; false when it was there already.
-    #[blaze::limit(block, trusted = "Inserting a fingerprint shifts u128 words in usize RawParts using the shrinker's allocator for growth")]
+    #[blaze::limit(
+        block,
+        trusted = "Inserting a fingerprint shifts u128 words in usize RawParts using the shrinker's allocator for growth"
+    )]
     fn remember(&mut self, print: u128) -> bool {
         let Err(at) = cap_slice(&self.seen).binary_search(&print) else { return false };
         with alloc = handle(&self.alloc) {
@@ -464,7 +460,14 @@ impl<A: Allocator> ShrinkerIn<A> {
     }
 
     /// The record's spans as the best's, longest first, then by start.
-    #[blaze::limit(block, io, suspend, positions, state, trusted = "slice::sort_unstable_by on Span with a pure comparator never blocks, suspends, or mutates ambient state")]
+    #[blaze::limit(
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "slice::sort_unstable_by on Span with a pure comparator never blocks, suspends, or mutates ambient state"
+    )]
     fn take_spans<B: Allocator>(&mut self, record: &RecordIn<B>) {
         self.spans.clear();
         with alloc = handle(&self.alloc) {
@@ -637,9 +640,7 @@ impl<A: Allocator> ShrinkerIn<A> {
             Lowering::Zero => match fate {
                 Fate::Kept => None,
                 Fate::Dropped => match self.best().get(at) {
-                    Some(&value) if has_room(0..value) => {
-                        Some(Lowering::Between { lo: 0, hi: value })
-                    }
+                    Some(&value) if has_room(0..value) => Some(Lowering::Between { lo: 0, hi: value }),
                     Some(_) | None => None,
                 },
             },

@@ -856,9 +856,7 @@ impl Clone for Span {
         Span {
             inner: match &self.inner {
                 Inner::None => Inner::None,
-                Inner::Ring { site, config, span } => {
-                    Inner::Ring { site: *site, config: *config, span: *span }
-                }
+                Inner::Ring { site, config, span } => Inner::Ring { site: *site, config: *config, span: *span },
                 Inner::Sink(open) => {
                     let _guard = record::Callback::begin();
                     Inner::Sink(Open { id: open.sink.clone_span(&open.id), ..*open })
@@ -895,11 +893,9 @@ impl fmt::Debug for Span {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.inner {
             Inner::None => f.write_str("Span(none)"),
-            Inner::Ring { site, span, .. } => f
-                .debug_struct("Span")
-                .field("name", &site.metadata().name())
-                .field("id", span)
-                .finish(),
+            Inner::Ring { site, span, .. } => {
+                f.debug_struct("Span").field("name", &site.metadata().name()).field("id", span).finish()
+            }
             Inner::Sink(open) => f.debug_struct("Span").field("name", &open.meta.name()).field("id", &open.id).finish(),
         }
     }

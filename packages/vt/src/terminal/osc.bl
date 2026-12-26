@@ -29,10 +29,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             },
             Command::ColorOperation(_) | Command::KittyColorProtocol(_) => self.colors_op(&cmd),
             Command::ShowDesktopNotification { title, body } => {
-                self.effect_with([title, body], |[title, body]| Effect::DesktopNotification {
-                    title,
-                    body,
-                });
+                self.effect_with([title, body], |[title, body]| Effect::DesktopNotification { title, body });
             }
             Command::HyperlinkStart { id, uri } => self.scr().start_hyperlink(uri, id),
             Command::HyperlinkEnd => self.scr().end_hyperlink(),
@@ -69,9 +66,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             if !fits {
                 return;
             }
-            if bytes.len() > cap.saturating_sub(replies.len())
-                || replies.try_reserve(bytes.len()).is_err()
-            {
+            if bytes.len() > cap.saturating_sub(replies.len()) || replies.try_reserve(bytes.len()).is_err() {
                 fits = false;
                 return;
             }
@@ -153,7 +148,9 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             return;
         }
         if raw {
-            with alloc = self.alloc { self.pwd.extend_from_slice(path); };
+            with alloc = self.alloc {
+                self.pwd.extend_from_slice(path);
+            };
         } else if osc::url_percent_decode(path, &mut |b| with alloc = self.alloc { self.pwd.push(b) }).is_err() {
             self.pwd.truncate(start);
             return self.unsupported();
@@ -254,26 +251,15 @@ fn local_path<'u>(url: &'u [u8], hostname: &[u8]) -> Option<(&'u [u8], bool)> {
     let path = rest.get(slash..)?;
     let host = authority.rsplit(|&b| b == b'@').next()?;
     // A MAC address host (uri.zig `mac_address`) keeps its colons; otherwise one is a port.
-    let host = if is_mac_address(host) {
-        host
-    } else {
-        host.split(|&b| b == b':').next()?
-    };
+    let host = if is_mac_address(host) { host } else { host.split(|&b| b == b':').next()? };
     if host.is_empty() || !(host == b"localhost" || (!hostname.is_empty() && host == hostname)) {
         return None;
     }
-    let path = if raw {
-        path
-    } else {
-        path.split(|&b| b == b'?' || b == b'#').next()?
-    };
+    let path = if raw { path } else { path.split(|&b| b == b'?' || b == b'#').next()? };
     Some((path, raw))
 }
 
 /// `XX:XX:XX:XX:XX:XX` in hex (uri.zig `isValidMacAddress`).
 fn is_mac_address(s: &[u8]) -> bool {
-    s.len() == 17
-        && s.iter()
-            .enumerate()
-            .all(|(i, &b)| if i % 3 == 2 { b == b':' } else { b.is_ascii_hexdigit() })
+    s.len() == 17 && s.iter().enumerate().all(|(i, &b)| if i % 3 == 2 { b == b':' } else { b.is_ascii_hexdigit() })
 }

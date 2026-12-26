@@ -1,10 +1,7 @@
 //! Bulk reads pinned to a live runtime directory.
 
 use blaze_bulk_io::{BatchReadOutcome, BatchReadReq, BulkError, BulkReader, BulkStats, FixedSlabPool, SealedRoMap};
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 use blaze_sys::bulk_io::NativeBulkReader;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -12,20 +9,14 @@ use blaze_own::Share as _;
 
 /// Platform-native [`BulkReader`] pinned to a live [`blaze_file_system::Dir`] root descriptor so the
 /// underlying directory fd can never close while this reader exists.
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 pub struct AnchoredBulkReader {
     // Field order: drop the reader/ring before releasing the Arc holding the root directory fd.
     reader: NativeBulkReader<'static>,
     _pin: blaze_own::Arc<crate::rt::NativeRootDir, blaze_own::SharedAlloc<'static>>,
 }
 
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 impl BulkReader for AnchoredBulkReader {
     fn read_batch_into_slab(
         &mut self,
@@ -89,10 +80,7 @@ impl<'a> NativeDirAnchor<'a> {
     /// Opens a platform-native [`AnchoredBulkReader`] pinned to this directory descriptor.
     #[cfg(target_os = "macos")]
     pub fn open_reader(&self) -> Result<AnchoredBulkReader, BulkError> {
-        Ok(AnchoredBulkReader {
-            reader: NativeBulkReader::new_at(self.fd),
-            _pin: self.pin.share(),
-        })
+        Ok(AnchoredBulkReader { reader: NativeBulkReader::new_at(self.fd), _pin: self.pin.share() })
     }
 
     /// Opens a long-lived read-only [`SealedRoMap`] over a sealed immutable file beneath this
@@ -106,14 +94,9 @@ impl<'a> NativeDirAnchor<'a> {
         unsafe_code,
         reason = "forwards SealedRoMap::open_at immutability contract to callers owning sealed files"
     )]
-    pub unsafe fn open_ro_map(
-        &self,
-        rel_path: &[u8],
-        stats: &mut BulkStats,
-    ) -> Result<SealedRoMap, BulkError> {
+    pub unsafe fn open_ro_map(&self, rel_path: &[u8], stats: &mut BulkStats) -> Result<SealedRoMap, BulkError> {
         let mut buf = [0u8; 4096];
-        let sys_path = blaze_sys::Path::in_buffer(rel_path, &mut buf)
-            .map_err(|_| BulkError::InvalidPath { index: 0 })?;
+        let sys_path = blaze_sys::Path::in_buffer(rel_path, &mut buf).map_err(|_| BulkError::InvalidPath { index: 0 })?;
         // SAFETY: caller upholds `open_ro_map`'s immutable backing-file contract.
         unsafe { SealedRoMap::open_at(self.fd, sys_path, stats) }
     }

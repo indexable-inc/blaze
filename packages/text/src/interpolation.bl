@@ -1,5 +1,8 @@
 //! A marker closure identifies the template even when two texts borrow the same types.
-use crate::{Parts, Put, Show, Writes, template::{Field, Layout, layout}};
+use crate::{
+    Parts, Put, Show, Writes,
+    template::{Field, Layout, layout},
+};
 
 #[rustc_intrinsic]
 const fn blaze_text_template<F>() -> &'static str;
@@ -68,9 +71,15 @@ impl Field {
     #[inline]
     fn aligned<P: Put + ?Sized, T: Show>(&self, out: &mut P, value: &T) {
         match self.align {
-            b'<' => { out.left(value, self.width); }
-            b'>' => { out.right(value, self.width); }
-            b'^' => { out.center(value, self.width); }
+            b'<' => {
+                out.left(value, self.width);
+            }
+            b'>' => {
+                out.right(value, self.width);
+            }
+            b'^' => {
+                out.center(value, self.width);
+            }
             _ => value.show(out),
         }
     }
@@ -82,7 +91,9 @@ trait Render {
 }
 
 impl<F: FnOnce() -> &'static str, H> Show for (F, H)
-where (F, H): Render {
+where
+    (F, H): Render,
+{
     #[inline]
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         self.render(out);
@@ -146,7 +157,9 @@ impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show, E: Show> R
     }
 }
 
-impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show, E: Show, F: Show> Render for (M, (A, B, C, D, E, F)) {
+impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show, E: Show, F: Show> Render
+    for (M, (A, B, C, D, E, F))
+{
     const LAYOUT: Layout = layout(Self::PARTS, 6);
     #[inline]
     fn render<P: Put + ?Sized>(&self, out: &mut P) {
@@ -159,7 +172,9 @@ impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show, E: Show, F
     }
 }
 
-impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show, E: Show, F: Show, G: Show> Render for (M, (A, B, C, D, E, F, G)) {
+impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show, E: Show, F: Show, G: Show> Render
+    for (M, (A, B, C, D, E, F, G))
+{
     const LAYOUT: Layout = layout(Self::PARTS, 7);
     #[inline]
     fn render<P: Put + ?Sized>(&self, out: &mut P) {
@@ -173,7 +188,9 @@ impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show, E: Show, F
     }
 }
 
-impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show, E: Show, F: Show, G: Show, H: Show> Render for (M, (A, B, C, D, E, F, G, H)) {
+impl<M: FnOnce() -> &'static str, A: Show, B: Show, C: Show, D: Show, E: Show, F: Show, G: Show, H: Show> Render
+    for (M, (A, B, C, D, E, F, G, H))
+{
     const LAYOUT: Layout = layout(Self::PARTS, 8);
     #[inline]
     fn render<P: Put + ?Sized>(&self, out: &mut P) {

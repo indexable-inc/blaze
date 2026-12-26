@@ -78,9 +78,7 @@ const DOMAIN_ENCAPS_SE: u8 = 0x96;
 const SS32_DOMAIN_PREFIX: &[u8] = b"blaze-frodo976-ss32\0";
 
 /// FrodoKEM-976 discrete Gaussian half-CDF table `T_chi` (`s = 10`, 11 entries).
-const CDF_TABLE: [u16; 11] = [
-    5638, 15915, 23689, 28571, 31116, 32217, 32613, 32731, 32760, 32766, 32767,
-];
+const CDF_TABLE: [u16; 11] = [5638, 15915, 23689, 28571, 31116, 32217, 32613, 32731, 32760, 32766, 32767];
 
 /// Error returned when decoding FrodoKEM-976 keys or ciphertexts from byte slices.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -92,10 +90,9 @@ pub enum FrodoError {
 impl fmt::Display for FrodoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            FrodoError::InvalidLength { expected, got } => write!(
-                f,
-                "blaze-pqc::frodokem: invalid byte length (expected {expected}, got {got})"
-            ),
+            FrodoError::InvalidLength { expected, got } => {
+                write!(f, "blaze-pqc::frodokem: invalid byte length (expected {expected}, got {got})")
+            }
         }
     }
 }
@@ -244,12 +241,7 @@ fn decode(mat: &[u16; NBAR * NBAR]) -> [u8; LEN_MU] {
 }
 
 /// Derive `(seedSE || k) = SHAKE256(pkh || mu, 24 + 24)`.
-fn derive_seed_se_and_k(
-    pkh: &[u8],
-    mu: &[u8; LEN_MU],
-    seed_se_out: &mut [u8; LEN_SEED_SE],
-    k_out: &mut [u8; LEN_K],
-) {
+fn derive_seed_se_and_k(pkh: &[u8], mu: &[u8; LEN_MU], seed_se_out: &mut [u8; LEN_SEED_SE], k_out: &mut [u8; LEN_K]) {
     let mut xof = Shake256::new();
     xof.update(pkh);
     xof.update(mu);
@@ -417,9 +409,7 @@ pub fn keygen_into(
 ) {
     let s = seed.get(0..LEN_S).unwrap_or(&[]);
     let seed_se = seed.get(LEN_S..LEN_S + LEN_KEYGEN_SEED_SE).unwrap_or(&[]);
-    let z = seed
-        .get(LEN_S + LEN_KEYGEN_SEED_SE..LEN_S + LEN_KEYGEN_SEED_SE + LEN_Z)
-        .unwrap_or(&[]);
+    let z = seed.get(LEN_S + LEN_KEYGEN_SEED_SE..LEN_S + LEN_KEYGEN_SEED_SE + LEN_Z).unwrap_or(&[]);
 
     // 1. seed_A = SHAKE256(z, 16).
     let mut seed_a = [0u8; LEN_SEED_A];
@@ -442,11 +432,7 @@ pub fn keygen_into(
         for (i, pk_row_bytes) in pk_b_bytes.chunks_exact_mut(NBAR * 2).enumerate() {
             sample_matrix_from_xof(&mut reader, &mut e_row);
             gen_a_row(&seed_a, i, &mut a_row);
-            for ((b_ik, &e_ik), s_row) in b_row
-                .iter_mut()
-                .zip(e_row.iter())
-                .zip(s_t.chunks_exact(N))
-            {
+            for ((b_ik, &e_ik), s_row) in b_row.iter_mut().zip(e_row.iter()).zip(s_t.chunks_exact(N)) {
                 let mut acc = e_ik;
                 for (&a_ij, &s_kj) in a_row.iter().zip(s_row.iter()) {
                     acc = acc.wrapping_add(a_ij.wrapping_mul(s_kj));
@@ -524,11 +510,7 @@ pub fn encapsulate_into(
 
 /// Decapsulate `ct` under `sk` with constant-time Fujisaki-Okamoto implicit rejection, writing
 /// the 24-byte shared secret into `ss_out` (FrodoKEM Algorithm 14).
-pub fn decapsulate_into(
-    sk: &[u8; FRODO976_SK_LEN],
-    ct: &[u8; FRODO976_CT_LEN],
-    ss_out: &mut [u8; FRODO976_SS_LEN],
-) {
+pub fn decapsulate_into(sk: &[u8; FRODO976_SK_LEN], ct: &[u8; FRODO976_CT_LEN], ss_out: &mut [u8; FRODO976_SS_LEN]) {
     decapsulate_internal(sk, ct, ss_out, false);
 }
 
@@ -551,10 +533,7 @@ pub fn encapsulate_ss32_into(
 /// Decapsulate `ct` under `sk` with constant-time implicit rejection and return the
 /// domain-separated 32-byte [`SharedSecret`] (`SHAKE256("blaze-frodo976-ss32\0" || ss_24)`).
 #[must_use]
-pub fn decapsulate_ss32(
-    sk: &[u8; FRODO976_SK_LEN],
-    ct: &[u8; FRODO976_CT_LEN],
-) -> SharedSecret {
+pub fn decapsulate_ss32(sk: &[u8; FRODO976_SK_LEN], ct: &[u8; FRODO976_CT_LEN]) -> SharedSecret {
     let mut ss24 = [0u8; FRODO976_SS_LEN];
     decapsulate_into(sk, ct, &mut ss24);
     let ss32 = expand_ss24_to_ss32(&ss24);
@@ -595,9 +574,7 @@ impl Frodo976PublicKey {
 
     /// Decode the fixed-size wire representation, rejecting any other length.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, FrodoError> {
-        let bytes = crate::wire_bytes(bytes, |expected, got| {
-            FrodoError::InvalidLength { expected, got }
-        })?;
+        let bytes = crate::wire_bytes(bytes, |expected, got| FrodoError::InvalidLength { expected, got })?;
         Ok(Self { bytes })
     }
 
@@ -637,9 +614,7 @@ impl Frodo976PublicKey {
 
 impl fmt::Debug for Frodo976PublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Frodo976PublicKey")
-            .field("len", &FRODO976_PK_LEN)
-            .finish()
+        f.debug_struct("Frodo976PublicKey").field("len", &FRODO976_PK_LEN).finish()
     }
 }
 
@@ -667,9 +642,7 @@ impl Frodo976SecretKey {
 
     /// Decode the fixed-size wire representation, rejecting any other length.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, FrodoError> {
-        let bytes = crate::wire_bytes(bytes, |expected, got| {
-            FrodoError::InvalidLength { expected, got }
-        })?;
+        let bytes = crate::wire_bytes(bytes, |expected, got| FrodoError::InvalidLength { expected, got })?;
         Ok(Self { bytes })
     }
 
@@ -687,11 +660,7 @@ impl Frodo976SecretKey {
     }
 
     /// Decapsulate `ct` into the raw 24-byte shared secret `ss_out`.
-    pub fn decapsulate_into(
-        &self,
-        ct: &Frodo976Ciphertext,
-        ss_out: &mut [u8; FRODO976_SS_LEN],
-    ) {
+    pub fn decapsulate_into(&self, ct: &Frodo976Ciphertext, ss_out: &mut [u8; FRODO976_SS_LEN]) {
         decapsulate_into(&self.bytes, &ct.bytes, ss_out);
     }
 
@@ -743,9 +712,7 @@ impl Frodo976Ciphertext {
 
     /// Decode the fixed-size wire representation, rejecting any other length.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, FrodoError> {
-        let bytes = crate::wire_bytes(bytes, |expected, got| {
-            FrodoError::InvalidLength { expected, got }
-        })?;
+        let bytes = crate::wire_bytes(bytes, |expected, got| FrodoError::InvalidLength { expected, got })?;
         Ok(Self { bytes })
     }
 
@@ -765,22 +732,18 @@ impl Frodo976Ciphertext {
 
 impl fmt::Debug for Frodo976Ciphertext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Frodo976Ciphertext")
-            .field("len", &FRODO976_CT_LEN)
-            .finish()
+        f.debug_struct("Frodo976Ciphertext").field("len", &FRODO976_CT_LEN).finish()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        B_MATRIX_LEN, FRODO976_CT_LEN, FRODO976_ENCAPS_SEED_LEN, FRODO976_KEYGEN_SEED_LEN,
-        FRODO976_PK_LEN, FRODO976_SK_LEN, FRODO976_SS_LEN, Frodo976Ciphertext, Frodo976PublicKey,
-        Frodo976SecretKey, FrodoError, LEN_K, LEN_MU, LEN_SEED_SE, SK_PKH_OFFSET, SK_PK_OFFSET,
-        SK_S_OFFSET, Shake256, ct_eq_packed_u16_mask, decapsulate_internal, decapsulate_into,
-        decapsulate_ss32,
-        decode, derive_seed_se_and_k, encapsulate_into, encode, expand_ss24_to_ss32, keygen_into,
-        shake256,
+        B_MATRIX_LEN, FRODO976_CT_LEN, FRODO976_ENCAPS_SEED_LEN, FRODO976_KEYGEN_SEED_LEN, FRODO976_PK_LEN,
+        FRODO976_SK_LEN, FRODO976_SS_LEN, Frodo976Ciphertext, Frodo976PublicKey, Frodo976SecretKey, FrodoError, LEN_K,
+        LEN_MU, LEN_SEED_SE, SK_PK_OFFSET, SK_PKH_OFFSET, SK_S_OFFSET, Shake256, ct_eq_packed_u16_mask,
+        decapsulate_internal, decapsulate_into, decapsulate_ss32, decode, derive_seed_se_and_k, encapsulate_into,
+        encode, expand_ss24_to_ss32, keygen_into, shake256,
     };
 
     #[test]
@@ -809,10 +772,7 @@ mod tests {
         }
     }
 
-    fn compute_implicit_rejection(
-        ct: &[u8; FRODO976_CT_LEN],
-        sk: &[u8; FRODO976_SK_LEN],
-    ) -> [u8; FRODO976_SS_LEN] {
+    fn compute_implicit_rejection(ct: &[u8; FRODO976_CT_LEN], sk: &[u8; FRODO976_SK_LEN]) -> [u8; FRODO976_SS_LEN] {
         let s = sk.get(SK_S_OFFSET..SK_PK_OFFSET).unwrap_or(&[]);
         let mut xof = Shake256::new();
         xof.update(ct);
@@ -839,15 +799,8 @@ mod tests {
         shake256(b"frodo976-encode-decode-pat-7", &mut patterns[7]);
 
         // Exact noise-free roundtrip and tolerance up to +-(2^12 - 1) = +-4095.
-        let noise_levels: [u16; 7] = [
-            0,
-            1,
-            0u16.wrapping_sub(1),
-            2048,
-            0u16.wrapping_sub(2048),
-            4095,
-            0u16.wrapping_sub(4095),
-        ];
+        let noise_levels: [u16; 7] =
+            [0, 1, 0u16.wrapping_sub(1), 2048, 0u16.wrapping_sub(2048), 4095, 0u16.wrapping_sub(4095)];
 
         for pattern in &patterns {
             let encoded = encode(pattern);
@@ -865,11 +818,7 @@ mod tests {
             let mut mixed_noisy = encoded;
             for (idx, val) in mixed_noisy.iter_mut().enumerate() {
                 let mag = u16::try_from((idx * 63) & 0x0FFF).unwrap_or(0);
-                let delta = if (idx & 1) == 0 {
-                    mag
-                } else {
-                    0u16.wrapping_sub(mag)
-                };
+                let delta = if (idx & 1) == 0 { mag } else { 0u16.wrapping_sub(mag) };
                 *val = val.wrapping_add(delta);
             }
             assert_eq!(decode(&mixed_noisy), *pattern);
@@ -955,12 +904,8 @@ mod tests {
         let ss32_honest = expand_ss24_to_ss32(&ss_honest);
 
         // Flip 1 bit in c1 (start and middle) and in c2 (start and end).
-        let flip_positions: [(usize, u8); 4] = [
-            (0, 0x01),
-            (B_MATRIX_LEN / 2, 0x80),
-            (B_MATRIX_LEN, 0x01),
-            (FRODO976_CT_LEN - 1, 0x01),
-        ];
+        let flip_positions: [(usize, u8); 4] =
+            [(0, 0x01), (B_MATRIX_LEN / 2, 0x80), (B_MATRIX_LEN, 0x01), (FRODO976_CT_LEN - 1, 0x01)];
 
         for (pos, mask) in flip_positions {
             let mut ct_bad = ct.clone();
@@ -1010,12 +955,7 @@ mod tests {
         assert_ne!(ss_checked, ss_honest);
 
         let mut ss_planted_bug = [0u8; FRODO976_SS_LEN];
-        decapsulate_internal(
-            sk.as_bytes(),
-            ct_tampered.as_bytes(),
-            &mut ss_planted_bug,
-            true,
-        );
+        decapsulate_internal(sk.as_bytes(), ct_tampered.as_bytes(), &mut ss_planted_bug, true);
         assert_ne!(
             ss_planted_bug, expected_reject,
             "skipping FO re-encryption check must be caught by implicit-rejection oracle"

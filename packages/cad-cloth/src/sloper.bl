@@ -41,8 +41,7 @@ pub struct BodySlice {
 
 impl BodySlice {
     fn usable(self) -> bool {
-        self.rx > 0.0 && self.rz > 0.0
-            && [self.y, self.cx, self.cz, self.rx, self.rz].iter().all(|v| v.abs() <= 1e150)
+        self.rx > 0.0 && self.rz > 0.0 && [self.y, self.cx, self.cz, self.rx, self.rz].iter().all(|v| v.abs() <= 1e150)
     }
 }
 
@@ -84,7 +83,13 @@ impl BodySloper {
         for (s, slot) in (0..SLICES).zip(torso_slices.iter_mut()) {
             let y = y_min + (y_max - y_min) * f64::from(s) / f64::from(SLICES - 1);
             // Exclude arms past `|x| = 0.225` (narrower above Y = 1.43 where neck narrows).
-            let x_cap = if y > 1.475 { 0.105 } else if y > 1.435 { 0.195 } else { 0.225 };
+            let x_cap = if y > 1.475 {
+                0.105
+            } else if y > 1.435 {
+                0.195
+            } else {
+                0.225
+            };
             let mut min_x = f64::INFINITY;
             let mut max_x = f64::NEG_INFINITY;
             let mut min_z = f64::INFINITY;
@@ -152,14 +157,7 @@ impl BodySloper {
         let left_arm_dir = (left_arm_end - left_arm_start).normalized().unwrap_or(Vec3::new(-1.0, 0.0, 0.0));
         let right_arm_dir = (right_arm_end - right_arm_start).normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
 
-        Ok(Self {
-            torso_slices,
-            left_arm_start,
-            left_arm_dir,
-            right_arm_start,
-            right_arm_dir,
-            shoulder_top_y,
-        })
+        Ok(Self { torso_slices, left_arm_start, left_arm_dir, right_arm_start, right_arm_dir, shoulder_top_y })
     }
 
     /// Linearly interpolate at world height `y`. Use the hip reference for an undefined
@@ -382,11 +380,7 @@ impl BodySloper {
                 let cv = idx(cslice.grid_vertex(i, j));
                 let Some(uv) = mesh.rest_uv_m.get(cv) else { return };
                 let v_height = uv.y - bottom.y;
-                let top_target = Vec3::new(
-                    cx_top + rx_top * sin(theta),
-                    base.y + v_height,
-                    cz_top - rz_t * cth,
-                );
+                let top_target = Vec3::new(cx_top + rx_top * sin(theta), base.y + v_height, cz_top - rz_t * cth);
                 let p = Vec3::new(
                     base.x * (1.0 - fj) + top_target.x * fj,
                     base.y + v_height,

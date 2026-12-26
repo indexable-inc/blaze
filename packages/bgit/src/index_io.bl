@@ -5,13 +5,13 @@
 use std::{
     alloc::Global,
     collections::{BTreeMap, BTreeSet},
-    fs,
-    io,
+    fs, io,
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use blaze_git::guarded::Scratch;
 use blaze_git::{
     Limits,
     ignore::IgnoreStack,
@@ -21,14 +21,13 @@ use blaze_git::{
     storage::{ObjectStore, Signature, TreeBuildEntry, encode_tree_into, git_tree_name_cmp},
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of, store::Commit};
-use blaze_git::guarded::Scratch;
 use blaze_own::{Alloc, Erased, cap::Vec as CapVec, planted::NoPlant};
 use blaze_safety::{IntNarrowExt, WireSlice};
 
 use crate::{
     disk::{
-        BgitDiskStore, ensure_directory, locate_git_dir, sync_directory, tree_entry_name,
-        validate_worktree_path, worktree_target, write_file_atomic, write_file_atomic_mode,
+        BgitDiskStore, ensure_directory, locate_git_dir, sync_directory, tree_entry_name, validate_worktree_path,
+        worktree_target, write_file_atomic, write_file_atomic_mode,
     },
     error::{BgitError, FsOp, fs_err, remove_file_if_present},
 };
@@ -78,13 +77,13 @@ const MAX_CONFIG_BYTES: u64 = 8 << 20;
 /// Validate the complete DIRC envelope before either status or porcelain parses it.
 pub(crate) fn verify_index(raw: &[u8], idx_path: &Path) -> io::Result<()> {
     if raw.len() > MAX_INDEX_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
-            "invalid index length {} at {}", raw.len(), idx_path.display()
-        )));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid index length {} at {}", raw.len(), idx_path.display()),
+        ));
     }
-    let truncated = || {
-        io::Error::new(io::ErrorKind::InvalidData, format!("truncated index header at {}", idx_path.display()))
-    };
+    let truncated =
+        || io::Error::new(io::ErrorKind::InvalidData, format!("truncated index header at {}", idx_path.display()));
     let checksum_at = raw.len().checked_sub(20).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, format!("missing index checksum at {}", idx_path.display()))
     })?;
@@ -94,9 +93,10 @@ pub(crate) fn verify_index(raw: &[u8], idx_path: &Path) -> io::Result<()> {
     entries.take_bytes(8).ok_or_else(truncated)?;
     let count = entries.take_u32_be().ok_or_else(truncated)?;
     if &blaze_sha1::digest(body) != trailer {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
-            "index SHA-1 mismatch at {}", idx_path.display()
-        )));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("index SHA-1 mismatch at {}", idx_path.display()),
+        ));
     }
     // Every supported DIRC version needs at least 64 bytes per entry. Reject
     // impossible counts before the parser reserves its entry table.
@@ -114,13 +114,11 @@ pub(crate) fn verify_index(raw: &[u8], idx_path: &Path) -> io::Result<()> {
 pub(crate) fn index_path_for(repo_root: &Path) -> io::Result<PathBuf> {
     let path = match locate_git_dir(repo_root) {
         Ok(git_dir) => git_dir.join("index"),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            match fs::symlink_metadata(repo_root.join(".git")) {
-                Err(missing) if missing.kind() == io::ErrorKind::NotFound => repo_root.join(".bgit/index"),
-                Err(source) => return Err(source),
-                Ok(_) => return Err(e),
-            }
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(repo_root.join(".git")) {
+            Err(missing) if missing.kind() == io::ErrorKind::NotFound => repo_root.join(".bgit/index"),
+            Err(source) => return Err(source),
+            Ok(_) => return Err(e),
+        },
         Err(e) => return Err(e),
     };
     crate::check_file(&path).map_err(io::Error::other)?;
@@ -129,10 +127,7 @@ pub(crate) fn index_path_for(repo_root: &Path) -> io::Result<PathBuf> {
 
 /// Loads the repository index into a path-sorted map (`BTreeMap<repo_rel_path, entry>`).
 /// Returns an empty map if no index file exists yet (e.g. freshly initialized repo).
-pub(crate) fn load_index<'a>(
-    repo_root: &Path,
-    alloc: Alloc<'a>,
-) -> io::Result<BTreeMap<String, WritableIndexEntry>> {
+pub(crate) fn load_index<'a>(repo_root: &Path, alloc: Alloc<'a>) -> io::Result<BTreeMap<String, WritableIndexEntry>> {
     let idx_path = index_path_for(repo_root)?;
     let limit = u64::try_from(MAX_INDEX_BYTES).map_err(io::Error::other)?;
     let raw = match crate::read_bounded(&idx_path, limit) {
@@ -148,18 +143,20 @@ pub(crate) fn load_index<'a>(
     }
     let mut map = BTreeMap::<String, WritableIndexEntry>::new();
     for entry in parsed.entries.iter() {
-        let path = core::str::from_utf8(parsed.path_bytes(entry))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let path =
+            core::str::from_utf8(parsed.path_bytes(entry)).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         validate_worktree_path(path)?;
         if entry.assume_valid || entry.skip_worktree || entry.intent_to_add || entry.is_sparse_dir() {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, format!(
-                "cannot preserve index flags or sparse directory at {path:?}"
-            )));
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("cannot preserve index flags or sparse directory at {path:?}"),
+            ));
         }
         if map.last_key_value().is_some_and(|(last, _)| last.as_str() >= path) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
-                "duplicate or out-of-order index entry at {path:?}"
-            )));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("duplicate or out-of-order index entry at {path:?}"),
+            ));
         }
         map.insert(
             path.to_owned(),
@@ -183,12 +180,8 @@ pub(crate) fn load_index<'a>(
 }
 
 /// Encodes `entries` into a valid, SHA-1-checksummed Git `DIRC` v2 index and writes it atomically.
-pub(crate) fn write_index(
-    repo_root: &Path,
-    entries: &BTreeMap<String, WritableIndexEntry>,
-) -> io::Result<()> {
-    let count = u32::try_from(entries.len())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+pub(crate) fn write_index(repo_root: &Path, entries: &BTreeMap<String, WritableIndexEntry>) -> io::Result<()> {
+    let count = u32::try_from(entries.len()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     if count > Limits::SHIPPED.most_index_entries {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many index entries"));
     }
@@ -207,7 +200,10 @@ pub(crate) fn write_index(
             if path != &e.path {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "index key and path disagree"));
             }
-            let entry_len = path.len().checked_add(70).map(|n| n & !7)
+            let entry_len = path
+                .len()
+                .checked_add(70)
+                .map(|n| n & !7)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "index path too long"))?;
             if out.len().checked_add(entry_len).map_or(true, |n| n > MAX_INDEX_BYTES - 20) {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "index too large"));
@@ -300,11 +296,7 @@ fn index_round_trip_rejects_corruption_and_unmerged_stages() {
 }
 
 /// Builds a `WritableIndexEntry` from on-disk `symlink_metadata` + blob `oid`.
-pub(crate) fn stat_to_index_entry(
-    repo_root: &Path,
-    rel_path: &str,
-    oid: Oid,
-) -> io::Result<WritableIndexEntry> {
+pub(crate) fn stat_to_index_entry(repo_root: &Path, rel_path: &str, oid: Oid) -> io::Result<WritableIndexEntry> {
     let full = worktree_target(repo_root, rel_path)?;
     let meta = fs::symlink_metadata(&full)?;
     if !meta.is_file() && !meta.file_type().is_symlink() {
@@ -350,9 +342,10 @@ pub(crate) fn read_worktree_blob(path: &Path) -> io::Result<(u32, Vec<u8>)> {
         Ok((0o120000, bytes))
     } else {
         if !meta.is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!(
-                "expected file or symlink at {}", path.display()
-            )));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("expected file or symlink at {}", path.display()),
+            ));
         }
         let bytes = crate::read_bounded(path, Limits::SHIPPED.most_object_bytes)?;
         let mode = if meta.permissions().mode() & 0o111 != 0 { 0o100755 } else { 0o100644 };
@@ -375,8 +368,8 @@ pub(crate) fn read_commit_tree<'a, S: ObjectStore<'a> + ?Sized>(
             format!("missing, wrong-kind or corrupt commit {commit_oid}"),
         ));
     }
-    let commit = Commit::parse(&buf)
-        .map_err(|(at, why)| io::Error::from(BgitError::CommitParse { oid: commit_oid, at, why }))?;
+    let commit =
+        Commit::parse(&buf).map_err(|(at, why)| io::Error::from(BgitError::CommitParse { oid: commit_oid, at, why }))?;
     Ok(commit.tree)
 }
 
@@ -388,9 +381,9 @@ fn check_directory_depth(depth: usize) -> io::Result<()> {
 }
 
 fn count_entry(remaining: &mut u32) -> io::Result<()> {
-    *remaining = remaining.checked_sub(1).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "worktree entry limit exceeded")
-    })?;
+    *remaining = remaining
+        .checked_sub(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "worktree entry limit exceeded"))?;
     Ok(())
 }
 
@@ -416,11 +409,7 @@ fn flatten_tree_rec<'a, S: ObjectStore<'a> + ?Sized>(
 ) -> io::Result<()> {
     check_directory_depth(prefix.split_terminator('/').count())?;
     for (name, (mode, oid)) in read_tree_children(store, Some(tree_oid), alloc, remaining)? {
-        let path = if prefix.is_empty() {
-            name
-        } else {
-            format!("{prefix}/{name}")
-        };
+        let path = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
         if mode == 0o040000 {
             flatten_tree_rec(store, oid, &path, alloc, out, remaining)?;
         } else {
@@ -479,9 +468,7 @@ fn build_tree_rec<'a>(
 
     for (name, _, _) in &direct {
         if subdirs.contains_key(*name) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
-                "{name:?} is both a file and a directory"
-            )));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{name:?} is both a file and a directory")));
         }
     }
     for (dir_name, children) in subdirs {
@@ -489,9 +476,7 @@ fn build_tree_rec<'a>(
         direct.push_in((dir_name, 0o040000, sub_oid));
     }
 
-    direct.sort_by(|a, b| {
-        git_tree_name_cmp(a.0.as_bytes(), a.1 == 0o040000, b.0.as_bytes(), b.1 == 0o040000)
-    });
+    direct.sort_by(|a, b| git_tree_name_cmp(a.0.as_bytes(), a.1 == 0o040000, b.0.as_bytes(), b.1 == 0o040000));
 
     let mut build_entries = Scratch::with_capacity_in(direct.len(), alloc);
     for &(name, mode, oid) in &direct {
@@ -500,9 +485,7 @@ fn build_tree_rec<'a>(
     let mut encoded = Scratch::new_in(alloc);
     (with alloc = alloc { encode_tree_into(&build_entries, &mut encoded) })
         .map_err(|e| io::Error::other(format!("encode_tree: {e}")))?;
-    store
-        .write_object(ObjectKind::Tree, &encoded)
-        .map_err(|e| io::Error::other(format!("write tree: {e}")))
+    store.write_object(ObjectKind::Tree, &encoded).map_err(|e| io::Error::other(format!("write tree: {e}")))
 }
 
 /// Populates an index map from a flattened tree without assuming the working tree matches.
@@ -555,8 +538,7 @@ pub(crate) fn checkout_tree_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
                 return Err(checkout_obstruction(&full));
             }
         } else if !force {
-            let (mode, bytes) = read_worktree_blob(&full)
-                .map_err(fs_err(FsOp::ReadWorktreeFile, &full))?;
+            let (mode, bytes) = read_worktree_blob(&full).map_err(fs_err(FsOp::ReadWorktreeFile, &full))?;
             if mode != old_mode || oid_of(ObjectKind::Blob, &bytes) != old_oid {
                 dirty.push_in(path.as_str());
             }
@@ -609,8 +591,7 @@ pub(crate) fn checkout_tree_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
         } else if mode == 0o160000 {
             return Err(checkout_obstruction(&dst));
         } else if !force && !old_flat.contains_key(path) {
-            let (actual_mode, bytes) = read_worktree_blob(&dst)
-                .map_err(fs_err(FsOp::ReadWorktreeFile, &dst))?;
+            let (actual_mode, bytes) = read_worktree_blob(&dst).map_err(fs_err(FsOp::ReadWorktreeFile, &dst))?;
             if actual_mode != mode || oid_of(ObjectKind::Blob, &bytes) != oid {
                 untracked.push_in(path.as_str());
             }
@@ -728,18 +709,12 @@ fn checkout_writes_no_link_that_leaves_the_worktree() {
 }
 
 fn checkout_obstruction(path: &Path) -> io::Error {
-    io::Error::new(io::ErrorKind::AlreadyExists, format!(
-        "working tree path obstructs checkout: {}", path.display()
-    ))
+    io::Error::new(io::ErrorKind::AlreadyExists, format!("working tree path obstructs checkout: {}", path.display()))
 }
 
 /// Every remaining directory must be an ancestor of a planned removal so pruning
 /// will empty it. Do not follow symlinks or remove unrelated directories recursively.
-fn check_directory_replacement(
-    dir: &Path,
-    removals: &BTreeMap<PathBuf, &str>,
-    depth: usize,
-) -> io::Result<()> {
+fn check_directory_replacement(dir: &Path, removals: &BTreeMap<PathBuf, &str>, depth: usize) -> io::Result<()> {
     check_directory_depth(depth)?;
     let mut empty = true;
     for entry in fs::read_dir(dir)? {
@@ -767,13 +742,9 @@ fn read_checkout_blob<'a, S: ObjectStore<'a> + ?Sized>(
     oid: Oid,
     buf: &mut CapVec<u8>,
 ) -> io::Result<()> using alloc: Alloc<'a> {
-    let kind = store.read_object_into(&oid, buf)
-        .map_err(|e| io::Error::other(format!("{e}")))?;
+    let kind = store.read_object_into(&oid, buf).map_err(|e| io::Error::other(format!("{e}")))?;
     if kind != Some(ObjectKind::Blob) || oid_of(ObjectKind::Blob, buf.as_slice()) != oid {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("missing, wrong-kind or corrupt blob {oid}"),
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("missing, wrong-kind or corrupt blob {oid}")));
     }
     if mode == 0o120000 {
         symlink_target(dst, link_depth(rel), buf.as_slice())?;
@@ -812,7 +783,10 @@ pub(crate) fn write_blob_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
 
 fn validate_entry_name(path: &Path, mode: u32) -> io::Result<()> {
     if !path.file_name().is_some_and(|name| blaze_git::valid_entry_path(name.as_encoded_bytes(), mode)) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid entry {} for mode {mode:o}", path.display())));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid entry {} for mode {mode:o}", path.display()),
+        ));
     }
     Ok(())
 }
@@ -827,9 +801,8 @@ fn symlink_target<'a>(path: &Path, depth: usize, bytes: &'a [u8]) -> io::Result<
     if !blaze_git::valid_symlink_target(bytes, depth) {
         return Err(BgitError::SymlinkLeavesWorktree { path: path.to_path_buf() }.into());
     }
-    core::str::from_utf8(bytes).map_err(|source| {
-        BgitError::NonUtf8SymlinkTarget { path: path.to_path_buf() }.with_utf8_source(source)
-    })
+    core::str::from_utf8(bytes)
+        .map_err(|source| BgitError::NonUtf8SymlinkTarget { path: path.to_path_buf() }.with_utf8_source(source))
 }
 
 /// Stage the symlink in the destination directory. A bad target or failed
@@ -861,9 +834,7 @@ pub(crate) fn write_symlink_atomic(path: &Path, depth: usize, bytes: &[u8]) -> i
         }
         return sync_directory(parent);
     }
-    Err(io::Error::new(io::ErrorKind::AlreadyExists, format!(
-        "cannot stage symlink at {}", path.display()
-    )))
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("cannot stage symlink at {}", path.display())))
 }
 
 #[cfg(test)]
@@ -889,7 +860,8 @@ fn utf8_failure_keeps_context_and_decoder_offset() {
     let mut buf = Scratch::new_in(alloc);
     let err = with alloc = alloc {
         write_blob_to_worktree(&store, &std::env::temp_dir(), &name, 0o120000, oid, &mut buf)
-    }.unwrap_err();
+    }
+    .unwrap_err();
     assert_eq!(fs::read(&dst).unwrap().as_slice(), b"original");
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(matches!(
@@ -968,18 +940,13 @@ fn walk_dir_rec(
     alloc: Alloc<'_>,
 ) -> io::Result<()> {
     check_directory_depth(rel_dir.split_terminator('/').count())?;
-    let abs_dir = if rel_dir.is_empty() {
-        repo_root.to_path_buf()
-    } else {
-        repo_root.join(rel_dir)
-    };
+    let abs_dir = if rel_dir.is_empty() { repo_root.to_path_buf() } else { repo_root.join(rel_dir) };
     crate::check_dir(&abs_dir).map_err(io::Error::other)?;
     if !include_ignored {
         let gi = abs_dir.join(".gitignore");
         match fs::symlink_metadata(&gi) {
             Ok(meta) if meta.is_file() => {
-                let bytes = crate::read_bounded(&gi, MAX_CONFIG_BYTES)
-                    .map_err(fs_err(FsOp::ReadConfig, &gi))?;
+                let bytes = crate::read_bounded(&gi, MAX_CONFIG_BYTES).map_err(fs_err(FsOp::ReadConfig, &gi))?;
                 stack.add_folder_gitignore(rel_dir, &bytes, NoPlant);
             }
             Ok(_) => {}
@@ -996,9 +963,10 @@ fn walk_dir_rec(
         let ent = ent?;
         count_entry(remaining)?;
         let name = ent.file_name().into_string().map_err(|name| {
-            io::Error::new(io::ErrorKind::InvalidData, format!(
-                "non-UTF-8 filename {name:?} under {}", abs_dir.display()
-            ))
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("non-UTF-8 filename {name:?} under {}", abs_dir.display()),
+            )
         })?;
         if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".bgit") {
             continue;
@@ -1011,13 +979,12 @@ fn walk_dir_rec(
     entries.reverse();
     while let Some((name, ft)) = entries.pop() {
         if !blaze_git::git_name_allows_kind(name.as_bytes(), ft.is_file()) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid entry {name:?} under {rel_dir:?}")));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid entry {name:?} under {rel_dir:?}"),
+            ));
         }
-        let rel = if rel_dir.is_empty() {
-            name
-        } else {
-            format!("{rel_dir}/{name}")
-        };
+        let rel = if rel_dir.is_empty() { name } else { format!("{rel_dir}/{name}") };
         let is_dir = ft.is_dir();
         if !include_ignored && stack.is_ignored(&rel, is_dir) {
             continue;
@@ -1037,27 +1004,29 @@ pub(crate) fn to_repo_relative(repo_root: &Path, cwd: &Path, raw: &str) -> io::R
     use std::path::Component;
     let canon_root = fs::canonicalize(repo_root)?;
     let canon_cwd = fs::canonicalize(cwd)?;
-    let mut rel = canon_cwd.strip_prefix(&canon_root).map_err(|source| {
-        io::Error::from(BgitError::OutsideRepository {
-            path: raw.to_owned(),
-            root: repo_root.to_path_buf(),
-            source,
-        })
-    })?.to_path_buf();
+    let mut rel = canon_cwd
+        .strip_prefix(&canon_root)
+        .map_err(|source| {
+            io::Error::from(BgitError::OutsideRepository {
+                path: raw.to_owned(),
+                root: repo_root.to_path_buf(),
+                source,
+            })
+        })?
+        .to_path_buf();
     for component in Path::new(raw).components() {
         match component {
             Component::CurDir => {}
             Component::Normal(part) => rel.push(part),
             Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!(
-                    "expected relative path without parent components: {raw:?}"
-                )));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("expected relative path without parent components: {raw:?}"),
+                ));
             }
         }
     }
-    let s = rel.to_str().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "repository path is not UTF-8")
-    })?;
+    let s = rel.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "repository path is not UTF-8"))?;
     if !s.is_empty() {
         validate_worktree_path(s)?;
     }
@@ -1106,15 +1075,18 @@ impl<'a> GitConfig<'a> {
             }
             if let Some((k, v)) = line.split_once('=') {
                 let cost = std::mem::size_of::<(String, Option<String>, String, String)>()
-                    + cur_sec.len() + cur_sub.as_ref().map_or(0, String::len) + line.len();
-                remaining = remaining.checked_sub(cost).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "expanded Git config too large")
-                })?;
+                    + cur_sec.len()
+                    + cur_sub.as_ref().map_or(0, String::len)
+                    + line.len();
+                remaining = remaining
+                    .checked_sub(cost)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "expanded Git config too large"))?;
                 let key = k.trim().to_ascii_lowercase();
                 let val = strip_inline_comment(v.trim());
                 with alloc = alloc {
                     self.entries.try_push((cur_sec.clone(), cur_sub.clone(), key, val))
-                }.map_err(|failure| io::Error::other(failure.why))?;
+                }
+                .map_err(|failure| io::Error::other(failure.why))?;
             }
         }
         Ok(())
@@ -1167,9 +1139,7 @@ impl<'a> GitConfig<'a> {
         self.entries
             .iter()
             .rev()
-            .find(|(s, sb, k, _)| {
-                s == &sec && sb.as_deref() == sub.as_deref() && k == &key
-            })
+            .find(|(s, sb, k, _)| s == &sec && sb.as_deref() == sub.as_deref() && k == &key)
             .map(|(_, _, _, v)| v.as_str())
     }
 
@@ -1196,12 +1166,10 @@ impl<'a> GitConfig<'a> {
 
     /// Removes all entries matching a dotted key. Returns true if any entry was removed.
     pub(crate) fn unset(&mut self, dotted: &str) -> io::Result<bool> {
-        let (sec, sub, key) = split_config_key(dotted).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid config key `{dotted}`"))
-        })?;
+        let (sec, sub, key) = split_config_key(dotted)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid config key `{dotted}`")))?;
         let before = self.entries.len();
-        self.entries
-            .retain_mut(|(s, sb, k, _)| !(s == &sec && sb.as_deref() == sub.as_deref() && k == &key));
+        self.entries.retain_mut(|(s, sb, k, _)| !(s == &sec && sb.as_deref() == sub.as_deref() && k == &key));
         Ok(self.entries.len() != before)
     }
 
@@ -1278,15 +1246,13 @@ impl<'a> GitConfig<'a> {
 
     /// Formats all key=value pairs in `git config --list` format.
     pub(crate) fn format_list(&self) -> impl Iterator<Item = (String, &str)> {
-        self.entries
-            .iter()
-            .map(|(s, sb, k, v)| {
-                let full = match sb {
-                    Some(sub) => format!("{s}.{sub}.{k}"),
-                    None => format!("{s}.{k}"),
-                };
-                (full, v.as_str())
-            })
+        self.entries.iter().map(|(s, sb, k, v)| {
+            let full = match sb {
+                Some(sub) => format!("{s}.{sub}.{k}"),
+                None => format!("{s}.{k}"),
+            };
+            (full, v.as_str())
+        })
     }
 }
 
@@ -1388,23 +1354,15 @@ pub(crate) fn diff_line_stats(old: &[u8], new: &[u8]) -> (usize, usize) {
 }
 
 /// Formats a Git-compatible unified diff for one file pair (with optional ANSI color).
-pub(crate) fn format_unified_diff(
-    path: &str,
-    old: Option<&[u8]>,
-    new: Option<&[u8]>,
-    use_color: bool,
-) -> String {
+pub(crate) fn format_unified_diff(path: &str, old: Option<&[u8]>, new: Option<&[u8]>, use_color: bool) -> String {
     let old_b = old.unwrap_or(b"");
     let new_b = new.unwrap_or(b"");
     if old == new {
         return String::new();
     }
 
-    let (bold, red, green, cyan, reset) = if use_color {
-        ("\x1b[1m", "\x1b[31m", "\x1b[32m", "\x1b[36m", "\x1b[0m")
-    } else {
-        ("", "", "", "", "")
-    };
+    let (bold, red, green, cyan, reset) =
+        if use_color { ("\x1b[1m", "\x1b[31m", "\x1b[32m", "\x1b[36m", "\x1b[0m") } else { ("", "", "", "", "") };
 
     let mut out = String::new();
     out.push_str(&format!("{bold}diff --git a/{path} b/{path}{reset}\n"));
@@ -1462,9 +1420,7 @@ pub(crate) fn format_unified_diff(
         la += old_count;
         lb += new_count;
         cursor = h_end;
-        out.push_str(&format!(
-            "{cyan}@@ -{old_start},{old_count} +{new_start},{new_count} @@{reset}\n"
-        ));
+        out.push_str(&format!("{cyan}@@ -{old_start},{old_count} +{new_start},{new_count} @@{reset}\n"));
         for op in hunk {
             match *op {
                 DiffOp::Equal(line) => {
@@ -1515,11 +1471,7 @@ fn split_lines<'a, 's>(bytes: &'a [u8], alloc: Alloc<'s>) -> Scratch<'s, &'a [u8
 }
 
 /// Myers O((N+M)D) line diff (with common prefix/suffix trimming and bounded fallback for huge files).
-fn compute_line_diff<'a, 's>(
-    a: &[&'a [u8]],
-    b: &[&'a [u8]],
-    alloc: Alloc<'s>,
-) -> Scratch<'s, DiffOp<'a>> {
+fn compute_line_diff<'a, 's>(a: &[&'a [u8]], b: &[&'a [u8]], alloc: Alloc<'s>) -> Scratch<'s, DiffOp<'a>> {
     let (mut left, mut right) = (a, b);
     let mut ops = Scratch::new_in(alloc);
     while let (Some((&x, xs)), Some((&y, ys))) = (left.split_first(), right.split_first()) {
@@ -1539,11 +1491,7 @@ fn compute_line_diff<'a, 's>(
         right = ys;
     }
 
-    let middle = if left.is_empty() || right.is_empty() {
-        None
-    } else {
-        bounded_diff(left, right, alloc)
-    };
+    let middle = if left.is_empty() || right.is_empty() { None } else { bounded_diff(left, right, alloc) };
     with alloc = alloc {
         if let Some(mid) = middle {
             ops.extend_from_slice(mid.as_slice());
@@ -1559,19 +1507,11 @@ fn compute_line_diff<'a, 's>(
 
 // Row d stores the furthest x at each deletion count j, i.e. diagonal k = 2*j - d.
 // Use the same tie break when walking the trace backwards.
-fn bounded_diff<'a, 's>(
-    a: &[&'a [u8]],
-    b: &[&'a [u8]],
-    alloc: Alloc<'s>,
-) -> Option<Scratch<'s, DiffOp<'a>>> {
+fn bounded_diff<'a, 's>(a: &[&'a [u8]], b: &[&'a [u8]], alloc: Alloc<'s>) -> Option<Scratch<'s, DiffOp<'a>>> {
     fn predecessor(row: &[usize], j: usize) -> Option<(usize, usize)> {
         let insert = row.get(j).copied();
         let delete = j.checked_sub(1).and_then(|i| row.get(i)).copied();
-        if insert > delete {
-            Some((j, insert?))
-        } else {
-            Some((j.checked_sub(1)?, delete?))
-        }
+        if insert > delete { Some((j, insert?)) } else { Some((j.checked_sub(1)?, delete?)) }
     }
 
     // The common prefix has already been consumed, so row zero ends at (0, 0).
@@ -1630,12 +1570,7 @@ pub(crate) fn path_matches_filters(rel: &str, filters: &[String]) -> bool {
     if filters.is_empty() {
         return true;
     }
-    filters.iter().any(|f| {
-        f.is_empty()
-            || f == "."
-            || rel == f
-            || rel.starts_with(&format!("{f}/"))
-    })
+    filters.iter().any(|f| f.is_empty() || f == "." || rel == f || rel.starts_with(&format!("{f}/")))
 }
 
 /// Collects all unique paths across two sorted path maps.
@@ -1709,26 +1644,18 @@ fn read_tree_children<'a, S: ObjectStore<'a> + ?Sized>(
         return Ok(BTreeMap::new());
     };
     let mut buf = Scratch::new_in(alloc);
-    let kind = with alloc = alloc { store.read_object_into(&oid, &mut buf) }
-        .map_err(|e| io::Error::other(format!("{e}")))?;
+    let kind =
+        with alloc = alloc { store.read_object_into(&oid, &mut buf) }.map_err(|e| io::Error::other(format!("{e}")))?;
     if kind != Some(ObjectKind::Tree) || oid_of(ObjectKind::Tree, buf.as_slice()) != oid {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("missing, wrong-kind or corrupt tree {oid}"),
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("missing, wrong-kind or corrupt tree {oid}")));
     }
     let mut iter = TreeIter::new(oid, buf.as_slice());
     let mut map = BTreeMap::new();
-    while let Some(entry) = iter
-        .next_entry()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?
-    {
+    while let Some(entry) = iter.next_entry().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))? {
         count_entry(remaining)?;
         let name = tree_entry_name(oid, entry.name)?;
         if map.insert(name.to_owned(), (entry.mode, entry.oid)).is_some() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
-                "duplicate tree entry {name:?} in {oid}"
-            )));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("duplicate tree entry {name:?} in {oid}")));
         }
     }
     Ok(map)

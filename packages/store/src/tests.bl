@@ -8,20 +8,17 @@ fn two_roots_share_a_nested_file_across_crashes() {
         let file = store.put(b"shared")?;
         assert_eq!(file, store.put(b"shared")?);
         let sub = store.tree(&[super::Entry { name: "one", child: file }])?;
-        let top = store.tree(&[
-            super::Entry { name: "dir", child: sub },
-            super::Entry { name: "two", child: file },
-        ])?;
+        let top = store.tree(&[super::Entry { name: "dir", child: sub }, super::Entry { name: "two", child: file }])?;
         assert!(store.tree(&[super::Entry { name: "a/b", child: file }]).is_err());
-        assert!(store.tree(&[
-            super::Entry { name: "a", child: file },
-            super::Entry { name: "a", child: sub },
-        ]).is_err());
+        assert!(
+            store.tree(&[super::Entry { name: "a", child: file }, super::Entry { name: "a", child: sub },]).is_err()
+        );
         store.pin("current", top)?;
         store.pin("saved", file)?;
         store.put(b"unused")?;
         Ok((file, top))
-    }).unwrap();
+    })
+    .unwrap();
     assert!(io.crash());
     super::with_store(&cx, &parent, &folder, |store| {
         assert_eq!(store.root("current")?, Some(top));
@@ -37,7 +34,8 @@ fn two_roots_share_a_nested_file_across_crashes() {
         assert_eq!(store.collect()?, 2);
         assert!(store.pin("current", top).is_err());
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert!(io.crash());
     super::with_store(&cx, &parent, &folder, |store| {
         assert_eq!(store.root("current")?, None);
@@ -50,7 +48,8 @@ fn two_roots_share_a_nested_file_across_crashes() {
         assert_eq!(store.collect()?, 1);
         assert_eq!(store.collect()?, 0);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 // Mirror Dir::publish_new_synced and Dir::publish_synced at the Effect
@@ -68,36 +67,76 @@ fn every_write_leaves_a_whole_object_and_a_whole_root() {
         &mut sim,
         blaze_core::sim::Sweep { cap: 65536, recovery_seed: 9 },
         |steps| {
-            assert!(matches!(steps.step("create temporary", blaze_core::Effect::Truncate {
-                file: name("tmp"), len: 0, tag: blaze_core::Tag(10),
-            })?, blaze_core::Done::Truncated));
-            assert!(matches!(steps.step("write value", blaze_core::Effect::Append {
-                file: name("tmp"), bytes: data.to_vec(), tag: blaze_core::Tag(1),
-            })?, blaze_core::Done::Appended));
-            assert!(matches!(steps.step("flush value", blaze_core::Effect::SyncExisting {
-                file: name("tmp"), tag: blaze_core::Tag(2),
-            })?, blaze_core::Done::Synced));
-            assert!(matches!(steps.step("link", blaze_core::Effect::Link {
-                from: name("tmp"), to: name("object"), tag: blaze_core::Tag(3),
-            })?, blaze_core::Done::Linked));
-            assert!(matches!(steps.step("unlink temporary", blaze_core::Effect::Remove {
-                file: name("tmp"), tag: blaze_core::Tag(4),
-            })?, blaze_core::Done::Removed));
-            assert!(matches!(steps.step("sync object name", blaze_core::Effect::SyncDir {
-                dir: blaze_core::DirName::Root, tag: blaze_core::Tag(5),
-            })?, blaze_core::Done::Synced));
-            assert!(matches!(steps.step("create next root", blaze_core::Effect::Truncate {
-                file: name("next"), len: 0, tag: blaze_core::Tag(11),
-            })?, blaze_core::Done::Truncated));
-            assert!(matches!(steps.step("write root", blaze_core::Effect::Append {
-                file: name("next"), bytes: new.to_vec(), tag: blaze_core::Tag(6),
-            })?, blaze_core::Done::Appended));
-            assert!(matches!(steps.step("flush root", blaze_core::Effect::SyncExisting {
-                file: name("next"), tag: blaze_core::Tag(7),
-            })?, blaze_core::Done::Synced));
-            assert!(matches!(steps.step("replace root", blaze_core::Effect::Rename {
-                from: name("next"), to: name("root"), tag: blaze_core::Tag(8),
-            })?, blaze_core::Done::Renamed));
+            assert!(matches!(
+                steps.step(
+                    "create temporary",
+                    blaze_core::Effect::Truncate { file: name("tmp"), len: 0, tag: blaze_core::Tag(10) }
+                )?,
+                blaze_core::Done::Truncated
+            ));
+            assert!(matches!(
+                steps.step(
+                    "write value",
+                    blaze_core::Effect::Append { file: name("tmp"), bytes: data.to_vec(), tag: blaze_core::Tag(1) }
+                )?,
+                blaze_core::Done::Appended
+            ));
+            assert!(matches!(
+                steps.step(
+                    "flush value",
+                    blaze_core::Effect::SyncExisting { file: name("tmp"), tag: blaze_core::Tag(2) }
+                )?,
+                blaze_core::Done::Synced
+            ));
+            assert!(matches!(
+                steps.step(
+                    "link",
+                    blaze_core::Effect::Link { from: name("tmp"), to: name("object"), tag: blaze_core::Tag(3) }
+                )?,
+                blaze_core::Done::Linked
+            ));
+            assert!(matches!(
+                steps.step(
+                    "unlink temporary",
+                    blaze_core::Effect::Remove { file: name("tmp"), tag: blaze_core::Tag(4) }
+                )?,
+                blaze_core::Done::Removed
+            ));
+            assert!(matches!(
+                steps.step(
+                    "sync object name",
+                    blaze_core::Effect::SyncDir { dir: blaze_core::DirName::Root, tag: blaze_core::Tag(5) }
+                )?,
+                blaze_core::Done::Synced
+            ));
+            assert!(matches!(
+                steps.step(
+                    "create next root",
+                    blaze_core::Effect::Truncate { file: name("next"), len: 0, tag: blaze_core::Tag(11) }
+                )?,
+                blaze_core::Done::Truncated
+            ));
+            assert!(matches!(
+                steps.step(
+                    "write root",
+                    blaze_core::Effect::Append { file: name("next"), bytes: new.to_vec(), tag: blaze_core::Tag(6) }
+                )?,
+                blaze_core::Done::Appended
+            ));
+            assert!(matches!(
+                steps.step(
+                    "flush root",
+                    blaze_core::Effect::SyncExisting { file: name("next"), tag: blaze_core::Tag(7) }
+                )?,
+                blaze_core::Done::Synced
+            ));
+            assert!(matches!(
+                steps.step(
+                    "replace root",
+                    blaze_core::Effect::Rename { from: name("next"), to: name("root"), tag: blaze_core::Tag(8) }
+                )?,
+                blaze_core::Done::Renamed
+            ));
             Ok(())
         },
         |fresh, point| {
@@ -117,7 +156,8 @@ fn every_write_leaves_a_whole_object_and_a_whole_root() {
             }
             Ok(())
         },
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(sweep.moments, 11);
     assert!(sweep.failures().is_empty());
 }
@@ -140,12 +180,14 @@ fn forget_rewrites_shared_history_and_backup_then_survives_restart() {
         assert_eq!(proof.rewritten, 3);
         assert_eq!(proof.removed, 3);
         Ok((secret, safe))
-    }).unwrap();
+    })
+    .unwrap();
     assert!(io.crash());
     super::with_store(&cx, &parent, &folder, |store| {
         assert_eq!(store.root("cache")?, Some(safe));
         assert_eq!(store.forget(secret, b"removed")?.rewritten, 0);
         assert!(store.get(&secret, &mut cx.bytes()).is_err());
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 }

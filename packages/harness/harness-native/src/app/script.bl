@@ -47,9 +47,7 @@ pub fn click(world: &World, target: u64, alt: bool) {
         if let Some(act) = e.try_cloned::<&ClickAct>() {
             let name = act.action.as_str();
             if !name.is_empty() {
-                ACTS.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push((name.to_owned(), alt));
+                ACTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((name.to_owned(), alt));
             }
         }
         cur = e.parent();

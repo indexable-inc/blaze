@@ -65,7 +65,9 @@ impl core::fmt::Display for VdsoError {
     #[blaze::may(panic, alloc)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            VdsoError::Malformed { what } => write!(f, "the vDSO at AT_SYSINFO_EHDR: {what} is malformed or out of the image"),
+            VdsoError::Malformed { what } => {
+                write!(f, "the vDSO at AT_SYSINFO_EHDR: {what} is malformed or out of the image")
+            }
         }
     }
 }
@@ -159,7 +161,9 @@ impl Vdso {
         // bytes are not written while read: the image is read-only.
         let head = unsafe { core::slice::from_raw_parts(start, PAGE_MIN) };
         let load = layout(head)?;
-        let Ok(size) = usize::try_from(load.size) else { return Err(VdsoError::Malformed { what: "PT_LOAD's p_filesz" }) };
+        let Ok(size) = usize::try_from(load.size) else {
+            return Err(VdsoError::Malformed { what: "PT_LOAD's p_filesz" })
+        };
         if base.checked_add(size).is_none() {
             return Err(VdsoError::Malformed { what: "PT_LOAD's p_filesz" });
         }
@@ -178,7 +182,9 @@ impl Vdso {
         let clock_gettime = match symbol(image, &load, name, version)? {
             None => None,
             Some(offset) => {
-                let Ok(offset) = usize::try_from(offset) else { return Err(VdsoError::Malformed { what: "the symbol's value" }) };
+                let Ok(offset) = usize::try_from(offset) else {
+                    return Err(VdsoError::Malformed { what: "the symbol's value" })
+                };
                 let at = image.as_ptr().wrapping_add(offset);
                 // SAFETY: `at` is inside the image's executable `PT_LOAD` (checked in `symbol`),
                 // the defined `STT_FUNC` the kernel exports as its `clock_gettime`, whose ABI is
@@ -424,7 +430,8 @@ fn symbol(image: &[u8], load: &Load, name: &[u8], version: &[u8]) -> Result<Opti
         return Err(VdsoError::Malformed { what: "DT_SYMENT" });
     }
     let at = super::raw::word(strtab);
-    let strtab = at.checked_add(super::raw::word(strsz))
+    let strtab = at
+        .checked_add(super::raw::word(strsz))
         .and_then(|end| image.get(at..end))
         .ok_or(VdsoError::Malformed { what: "DT_STRTAB" })?;
     const SYM: &str = "DT_SYMTAB";
@@ -461,9 +468,9 @@ fn symbol(image: &[u8], load: &Load, name: &[u8], version: &[u8]) -> Result<Opti
 /// the real image. Linux; the facts by `Aux::from_proc`, the test process's source.
 #[cfg(test)]
 mod tests {
-    use crate::test_support::{ok, some};
     use super::super::wait::{ClockId, clock_gettime, clock_gettime_vdso};
     use super::{Aux, CLOCK_GETTIME, Load, Timespec, Vdso, layout, symbol};
+    use crate::test_support::{ok, some};
 
     /// This test process's facts.
     #[blaze::may(panic, alloc)]
@@ -488,7 +495,10 @@ mod tests {
         let load = ok(layout(&image));
         let (name, version) = CLOCK_GETTIME;
         let offset = some(ok(symbol(&image, &load, name, version)));
-        assert_eq!(vdso.clock_gettime_fn().map(|it| (it as *const ()).addr()), Some(base + ok(usize::try_from(offset))));
+        assert_eq!(
+            vdso.clock_gettime_fn().map(|it| (it as *const ()).addr()),
+            Some(base + ok(usize::try_from(offset)))
+        );
         // A version the image does not define is not found.
         assert_eq!(ok(symbol(&image, &load, name, b"LINUX_9.9")), None);
         assert_eq!(ok(symbol(&image, &load, b"__vdso_no_such_call", version)), None);

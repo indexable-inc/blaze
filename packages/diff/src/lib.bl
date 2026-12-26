@@ -126,11 +126,7 @@ pub struct ParsePatchLimits {
 
 impl ParsePatchLimits {
     /// Generous default limits suitable for source patches (16 MiB, 16,384 hunks, 262,144 lines).
-    pub const USUAL: Self = Self {
-        most_bytes: 16 << 20,
-        most_hunks: 16_384,
-        most_lines: 262_144,
-    };
+    pub const USUAL: Self = Self { most_bytes: 16 << 20, most_hunks: 16_384, most_lines: 262_144 };
 
     /// Alias matching `blaze_json::Limits::SHIPPED` / `blaze_toml::Limits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
@@ -186,12 +182,7 @@ pub enum ParseWhy {
     InvalidHunkHeader,
     InvalidLinePrefix { byte: u8 },
     UnexpectedNoNewlineMarker,
-    HunkLineCountMismatch {
-        expected_old: usize,
-        actual_old: usize,
-        expected_new: usize,
-        actual_new: usize,
-    },
+    HunkLineCountMismatch { expected_old: usize, actual_old: usize, expected_new: usize, actual_new: usize },
     UnexpectedLine,
     MultipleFiles,
     OutOfMemory(AllocFailure),
@@ -206,9 +197,7 @@ impl fmt::Display for ParsePatchError {
             }
             ParseWhy::TooManyHunks { limit } => write!(f, "hunk count exceeds limit {limit}"),
             ParseWhy::TooManyLines { limit } => write!(f, "hunk line count exceeds limit {limit}"),
-            ParseWhy::MissingNewHeader => {
-                f.write_str("expected `+++ <new>` header after `--- <old>`")
-            }
+            ParseWhy::MissingNewHeader => f.write_str("expected `+++ <new>` header after `--- <old>`"),
             ParseWhy::InvalidHunkHeader => f.write_str("malformed `@@ -a,b +c,d @@` hunk header"),
             ParseWhy::InvalidLinePrefix { byte } => {
                 write!(f, "unexpected hunk line prefix byte 0x{byte:02x}")
@@ -216,19 +205,12 @@ impl fmt::Display for ParsePatchError {
             ParseWhy::UnexpectedNoNewlineMarker => {
                 f.write_str("`\\ No newline at end of file` without a preceding hunk line")
             }
-            ParseWhy::HunkLineCountMismatch {
-                expected_old,
-                actual_old,
-                expected_new,
-                actual_new,
-            } => write!(
+            ParseWhy::HunkLineCountMismatch { expected_old, actual_old, expected_new, actual_new } => write!(
                 f,
                 "hunk line counts do not match header (expected -{expected_old}/+{expected_new}, got -{actual_old}/+{actual_new})"
             ),
             ParseWhy::UnexpectedLine => f.write_str("unexpected line outside hunk"),
-            ParseWhy::MultipleFiles => {
-                f.write_str("patch contains multiple files; use `parse_patches`")
-            }
+            ParseWhy::MultipleFiles => f.write_str("patch contains multiple files; use `parse_patches`"),
             ParseWhy::OutOfMemory(error) => fmt::Display::fmt(&error, f),
         }
     }
@@ -253,11 +235,7 @@ impl fmt::Display for ApplyPatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             ApplyPatchError::HunkMismatch { hunk, expected_line } => {
-                write!(
-                    f,
-                    "diff: hunk #{} failed to apply at line {expected_line}",
-                    hunk + 1
-                )
+                write!(f, "diff: hunk #{} failed to apply at line {expected_line}", hunk + 1)
             }
             ApplyPatchError::InvalidHunkStart { hunk, start } => {
                 write!(f, "diff: hunk #{} has invalid start line {start}", hunk + 1)
@@ -370,14 +348,7 @@ fn diff_text<'a, A: Allocator + Copy>(
     let old_tokens = LinearGuard::new(split(old, grant).map_err(DiffError::Alloc)?, move |v| v.drop_with(grant));
     let new_tokens = LinearGuard::new(split(new, grant).map_err(DiffError::Alloc)?, move |v| v.drop_with(grant));
     let edit_ops = ops(old_tokens.as_slice(), new_tokens.as_slice(), opts)?;
-    coalesce_token_ops(
-        old,
-        new,
-        old_tokens.as_slice(),
-        new_tokens.as_slice(),
-        edit_ops.as_slice(),
-        opts.alloc,
-    )
+    coalesce_token_ops(old, new, old_tokens.as_slice(), new_tokens.as_slice(), edit_ops.as_slice(), opts.alloc)
 }
 
 /// Compute unified diff [`Hunk`]s between `old` and `new`.
@@ -400,37 +371,26 @@ pub(crate) fn hunks_planted<'a, A: Allocator + Copy>(
     }
     let scratch = Erased::new(opts.alloc);
     let grant = scratch.handle();
-    let old_lines = LinearGuard::new(
-        with alloc = grant { tokenize::split_lines(old) }.map_err(DiffError::Alloc)?,
-        move |v| v.drop_with(grant),
-    );
-    let new_lines = LinearGuard::new(
-        with alloc = grant { tokenize::split_lines(new) }.map_err(DiffError::Alloc)?,
-        move |v| v.drop_with(grant),
-    );
+    let old_lines =
+        LinearGuard::new(with alloc = grant { tokenize::split_lines(old) }.map_err(DiffError::Alloc)?, move |v| {
+            v.drop_with(grant)
+        });
+    let new_lines =
+        LinearGuard::new(with alloc = grant { tokenize::split_lines(new) }.map_err(DiffError::Alloc)?, move |v| {
+            v.drop_with(grant)
+        });
     let edit_ops = ops(
         old_lines.as_slice(),
         new_lines.as_slice(),
         DiffOpts { algorithm: opts.algorithm, budget: opts.budget, alloc: opts.alloc },
     )?;
-    patch::build_hunks(
-        old_lines.as_slice(),
-        new_lines.as_slice(),
-        edit_ops.as_slice(),
-        opts.context,
-        opts.alloc,
-        plant,
-    )
+    patch::build_hunks(old_lines.as_slice(), new_lines.as_slice(), edit_ops.as_slice(), opts.context, opts.alloc, plant)
 }
 
 /// Create a standard unified diff patch transforming `old` into `new`.
 ///
 /// Returns an empty string when `old == new`.
-pub fn create_patch<A: Allocator + Copy>(
-    old: &str,
-    new: &str,
-    opts: PatchOpts<'_, A>,
-) -> Result<String<A>, DiffError> {
+pub fn create_patch<A: Allocator + Copy>(old: &str, new: &str, opts: PatchOpts<'_, A>) -> Result<String<A>, DiffError> {
     create_patch_planted(old, new, opts, DiffPlant::None)
 }
 
@@ -487,17 +447,12 @@ pub fn format_patch_ansi_into<W: fmt::Write>(patch_text: &str, out: &mut W) -> f
 
 /// Highlight unified diff text with ANSI colors AND inline word-level emphasis on paired `-`/`+`
 /// lines (like `delta` / GitHub's inline diff view).
-pub fn format_patch_ansi_inline<A: Allocator + Copy>(
-    patch_text: &str,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn format_patch_ansi_inline<A: Allocator + Copy>(patch_text: &str, alloc: A) -> Result<String<A>, AllocFailure> {
     let mut out = String::try_with_capacity_in(patch_text.len(), alloc)?;
-    format_patch_ansi_inline_into(patch_text, alloc, &mut out).map_err(|_| {
-        AllocFailure::CapacityOverflow {
-            what: "blaze_diff::format_patch_ansi_inline",
-            len: out.len(),
-            additional: 1,
-        }
+    format_patch_ansi_inline_into(patch_text, alloc, &mut out).map_err(|_| AllocFailure::CapacityOverflow {
+        what: "blaze_diff::format_patch_ansi_inline",
+        len: out.len(),
+        additional: 1,
     })?;
     Ok(out)
 }
@@ -570,12 +525,7 @@ pub fn edit_distance<T: Eq, A: Allocator + Copy>(
 
 /// Normalized similarity ratio in `0.0..=1.0` (`2 * lcs / (old.len() + new.len())`, `1.0` when
 /// both are empty).
-pub fn similarity<T: Eq, A: Allocator + Copy>(
-    old: &[T],
-    new: &[T],
-    budget: usize,
-    alloc: A,
-) -> Result<f64, DiffError> {
+pub fn similarity<T: Eq, A: Allocator + Copy>(old: &[T], new: &[T], budget: usize, alloc: A) -> Result<f64, DiffError> {
     let total = old.len().saturating_add(new.len());
     if total == 0 {
         return Ok(1.0);
@@ -583,10 +533,7 @@ pub fn similarity<T: Eq, A: Allocator + Copy>(
     let dist = edit_distance(old, new, budget, alloc)?;
     let matched = total.saturating_sub(dist);
     // Exact integer ratio scaled to 1_000_000 (parts per million) so no `as` cast is needed.
-    let ppm = u128::try_from(matched)
-        .unwrap_or(0)
-        .saturating_mul(1_000_000)
-        / u128::try_from(total).unwrap_or(1);
+    let ppm = u128::try_from(matched).unwrap_or(0).saturating_mul(1_000_000) / u128::try_from(total).unwrap_or(1);
     let ppm_u32 = u32::try_from(ppm).unwrap_or(1_000_000);
     Ok(f64::from(ppm_u32) / 1_000_000.0)
 }
@@ -601,15 +548,9 @@ fn ops_to_changes<'a, T, A: Allocator>(
     out.try_reserve(ops.len()).map_err(DiffError::Alloc)?;
     for op in ops {
         let ch = match *op {
-            Op::Equal { old_start, len, .. } => {
-                Change::Equal(old.get(old_start..(old_start + len)).unwrap_or(&[]))
-            }
-            Op::Delete { old_start, len } => {
-                Change::Delete(old.get(old_start..(old_start + len)).unwrap_or(&[]))
-            }
-            Op::Insert { new_start, len } => {
-                Change::Insert(new.get(new_start..(new_start + len)).unwrap_or(&[]))
-            }
+            Op::Equal { old_start, len, .. } => Change::Equal(old.get(old_start..(old_start + len)).unwrap_or(&[])),
+            Op::Delete { old_start, len } => Change::Delete(old.get(old_start..(old_start + len)).unwrap_or(&[])),
+            Op::Insert { new_start, len } => Change::Insert(new.get(new_start..(new_start + len)).unwrap_or(&[])),
         };
         out.try_push(ch).map_err(|r| DiffError::Alloc(r.why))?;
     }

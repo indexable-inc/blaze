@@ -115,21 +115,21 @@ use core::{fmt, marker::PhantomData, num::NonZero};
 
 use blaze_core::{DirName, Done, Effect, FileName, Tag};
 use blaze_mem::Frame;
-use blaze_runtime::mem::scratch_oom;
 use blaze_own::{Alloc, DropWith, LinearGuard, Share as _, cap::Vec as CapVec};
+use blaze_runtime::mem::scratch_oom;
 
 use blaze_budget::{Budget, Over};
-use blaze_int::Cast;
-use blaze_stop::Stopped;
-use blaze_stop::Unfinished;
-use blaze_path::Path;
 use blaze_disk_ledger::dir_of;
+use blaze_int::Cast;
+use blaze_path::Path;
 use blaze_runtime::{
     cx::Cx,
     io::{Ends, Io},
     mem::Bytes,
     pending::{self, Pending},
 };
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
 
 #[cfg(test)]
 pub(crate) fn test_path(raw: &str) -> Path {
@@ -146,9 +146,9 @@ pub use ancestors::{AboveShown, Ancestor, AncestorError, AncestorKind};
 // Many paths looked at in one effect: the batched stat; and sorted paths of many folders, each
 // folder listed whole or its paths stamped, chosen by a count (`Dir::facts_of`).
 mod looks;
-pub use looks::{ByCount, EachPath, Facts, FactsError, Look, Looks, Strategy, Whole};
 #[cfg(test)]
 pub(crate) use looks::SkipsLast;
+pub use looks::{ByCount, EachPath, Facts, FactsError, Look, Looks, Strategy, Whole};
 
 // A file read whose length the caller knows: one read of len + 1, no stat before it.
 mod read_sized;
@@ -198,13 +198,10 @@ pub use txn::{Committed, Txn};
 
 // Zero-alloc typed linear filesystem requests, handles, and sans-IO machines (`blaze_core::request`).
 pub mod req;
-pub use req::{
-    DirectAtomicPublishError,
-    DirectAtomicPublishOpts, publish_atomic_direct, publish_atomic_machine,
-};
 pub use blaze_core::{Cursor, Lost, MapAdvice, Mapping};
 #[cfg(test)]
 pub(crate) use dirs::DirsPlant;
+pub use req::{DirectAtomicPublishError, DirectAtomicPublishOpts, publish_atomic_direct, publish_atomic_machine};
 #[cfg(test)]
 pub(crate) use walk::WalkPlant;
 pub use walk::{Enter, WalkError, WalkLimit, WalkLimits, Walked};
@@ -312,7 +309,10 @@ impl ReadWrite {
     /// The right to change a file, held by the `File` its caller's caller opened.
     #[track_caller]
     fn held() -> ReadWrite {
-        ReadWrite(Unfinished::new("fs::File<ReadWrite>", "close(cx, durable), close_synced(cx) or close_unsynced(unsynced)"))
+        ReadWrite(Unfinished::new(
+            "fs::File<ReadWrite>",
+            "close(cx, durable), close_synced(cx) or close_unsynced(unsynced)",
+        ))
     }
 
     /// The file it was held by was closed: the one way a `ReadWrite` ends.
@@ -494,8 +494,8 @@ pub fn write_atomic(cx: &Cx, dir: &Dir<ReadWrite>, path: &Path, data: &[u8]) -> 
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if dir.io.is_native_driver() {
-        let root = dir.io.native_root_dir()
-            .ok_or_else(|| FsError::new(FsOp::Publish, &name, FsKind::NoRootDescriptor))?;
+        let root =
+            dir.io.native_root_dir().ok_or_else(|| FsError::new(FsOp::Publish, &name, FsKind::NoRootDescriptor))?;
         return publish_native(cx, dir, blaze_runtime::rt::IoRoot::Pinned(&root), &name, data, true);
     }
 
@@ -626,12 +626,21 @@ impl FileLock {
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             FileLockKind::Native(native) => {
-                match blaze_runtime::rt::read_bounded_under_lock_off_thread(cx, native, name.as_str(), max_bytes, single_read_plant, alloc) {
+                match blaze_runtime::rt::read_bounded_under_lock_off_thread(
+                    cx,
+                    native,
+                    name.as_str(),
+                    max_bytes,
+                    single_read_plant,
+                    alloc,
+                ) {
                     Ok(blaze_runtime::rt::NativeBoundedRead::Absent) => Ok(BoundedRead::Absent),
                     Ok(blaze_runtime::rt::NativeBoundedRead::Oversized) => Ok(BoundedRead::Oversized),
                     Ok(blaze_runtime::rt::NativeBoundedRead::Grew) => Ok(BoundedRead::Grew),
                     Ok(blaze_runtime::rt::NativeBoundedRead::Whole(bytes)) => Ok(BoundedRead::Whole(bytes)),
-                    Err(blaze_runtime::rt::NativeLockErr::Stopped(s)) => Err(FsError::new(FsOp::Read, &name, FsKind::Stopped(s))),
+                    Err(blaze_runtime::rt::NativeLockErr::Stopped(s)) => {
+                        Err(FsError::new(FsOp::Read, &name, FsKind::Stopped(s)))
+                    }
                     Err(blaze_runtime::rt::NativeLockErr::Driver(msg)) => Err(driver_error(FsOp::Read, &name, &msg)),
                 }
             }
@@ -685,7 +694,9 @@ impl FileLock {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             FileLockKind::Native(native) => {
                 blaze_runtime::rt::unlock_off_thread(cx, native).map_err(|err| match err {
-                    blaze_runtime::rt::NativeLockErr::Stopped(s) => FsError::new(FsOp::Publish, &self.name, FsKind::Stopped(s)),
+                    blaze_runtime::rt::NativeLockErr::Stopped(s) => {
+                        FsError::new(FsOp::Publish, &self.name, FsKind::Stopped(s))
+                    }
                     blaze_runtime::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &self.name, &msg),
                 })?;
                 self.unlocked = true;
@@ -1069,7 +1080,9 @@ impl fmt::Display for Answered {
             Answered::Other(done) => f.write_str(done),
             Answered::NotBeneath { name } => write!(f, "a listing with {name}, which is no path beneath it"),
             Answered::OtherListing { listed } => write!(f, "a listing of {listed}, not of the folder asked"),
-            Answered::ShortPart { read, at, end } => write!(f, "{read} bytes read at {at} of a part that ends at {end}"),
+            Answered::ShortPart { read, at, end } => {
+                write!(f, "{read} bytes read at {at} of a part that ends at {end}")
+            }
         }
     }
 }
@@ -1153,13 +1166,25 @@ impl fmt::Display for FsError {
                 write!(f, "blaze_file_system {op} of {path}: the driver answered {done} (a driver's bug)")
             }
             FsKind::Reserve(error) => write!(f, "blaze_file_system {op} of {path}: {error}"),
-            FsKind::Reserving(why) => write!(f, "blaze_file_system {op} of {path}: the write in place lost its order ({why:?}, a runtime bug)"),
-            FsKind::TooLong { len } => write!(f, "blaze_file_system {op} of {path}: {len} bytes is more than this machine's memory indexes"),
-            FsKind::Confined(Confined::PrefixNotPath) => write!(f, "blaze_file_system {op} of {path}: a folder above it is no path"),
-            FsKind::Confined(Confined::NotADirectory) => {
-                write!(f, "blaze_file_system {op} of {path}: a symbolic link (or a file) where a confined call needs a directory")
+            FsKind::Reserving(why) => write!(
+                f,
+                "blaze_file_system {op} of {path}: the write in place lost its order ({why:?}, a runtime bug)"
+            ),
+            FsKind::TooLong { len } => {
+                write!(f, "blaze_file_system {op} of {path}: {len} bytes is more than this machine's memory indexes")
             }
-            FsKind::NoRootDescriptor => write!(f, "blaze_file_system {op} of {path}: the native world has no open descriptor of its root"),
+            FsKind::Confined(Confined::PrefixNotPath) => {
+                write!(f, "blaze_file_system {op} of {path}: a folder above it is no path")
+            }
+            FsKind::Confined(Confined::NotADirectory) => {
+                write!(
+                    f,
+                    "blaze_file_system {op} of {path}: a symbolic link (or a file) where a confined call needs a directory"
+                )
+            }
+            FsKind::NoRootDescriptor => {
+                write!(f, "blaze_file_system {op} of {path}: the native world has no open descriptor of its root")
+            }
             FsKind::TwoContents { there, wrote } => match wrote {
                 Some(len) => write!(
                     f,
@@ -1238,7 +1263,21 @@ impl FsError {
     pub fn stopped(&self) -> Option<&Stopped> {
         match &self.kind {
             FsKind::Stopped(stopped) => Some(stopped),
-            FsKind::NotFound | FsKind::IsADirectory | FsKind::NotADirectory | FsKind::Exists | FsKind::OverQuota(..) | FsKind::Stale { .. } | FsKind::Moved { .. } | FsKind::Driver(..) | FsKind::Answered(..) | FsKind::Reserve(..) | FsKind::Reserving(..) | FsKind::TooLong { .. } | FsKind::Confined(..) | FsKind::NoRootDescriptor | FsKind::TwoContents { .. } => None,
+            FsKind::NotFound
+            | FsKind::IsADirectory
+            | FsKind::NotADirectory
+            | FsKind::Exists
+            | FsKind::OverQuota(..)
+            | FsKind::Stale { .. }
+            | FsKind::Moved { .. }
+            | FsKind::Driver(..)
+            | FsKind::Answered(..)
+            | FsKind::Reserve(..)
+            | FsKind::Reserving(..)
+            | FsKind::TooLong { .. }
+            | FsKind::Confined(..)
+            | FsKind::NoRootDescriptor
+            | FsKind::TwoContents { .. } => None,
         }
     }
 }
@@ -1499,9 +1538,9 @@ fn copy_file(
         let len = read.len();
         if len > 0 {
             let copied = Cast::<usize, u64>::widen(len);
-            at = at.checked_add(copied).ok_or_else(|| {
-                driver_error(FsOp::CopyTo, of, &"copy exceeds the file offset range")
-            })?;
+            at = at
+                .checked_add(copied)
+                .ok_or_else(|| driver_error(FsOp::CopyTo, of, &"copy exceeds the file offset range"))?;
             within(io, quota, FsOp::CopyTo, to, copied, || append(io, cx, FsOp::CopyTo, to, read))?;
         }
         if len < chunk.get() {
@@ -1597,11 +1636,15 @@ impl Fs {
     /// (a file made under it makes it); a file there is refused.
     pub fn open_dir(&self, cx: &Cx, path: &Path) -> Result<Dir<ReadWrite>, FsError> {
         match stat(&self.io, cx, FsOp::OpenDir, path.name())? {
-            Some(Meta { dir: false, .. }) => {
-                Err(FsError::new(FsOp::OpenDir, path.name(), FsKind::NotADirectory))
-            }
+            Some(Meta { dir: false, .. }) => Err(FsError::new(FsOp::OpenDir, path.name(), FsKind::NotADirectory)),
             // clone: the directory's name, a refcount.
-            Some(_) | None => Ok(Dir { io: self.io.clone(), base: DirName::Named(path.name().clone()), quota: None, rights: PhantomData, scope: PhantomData }),
+            Some(_) | None => Ok(Dir {
+                io: self.io.clone(),
+                base: DirName::Named(path.name().clone()),
+                quota: None,
+                rights: PhantomData,
+                scope: PhantomData,
+            }),
         }
     }
 
@@ -1613,7 +1656,13 @@ impl Fs {
     /// `home` names a folder beneath it. A path that is not absolute or has `.` or `..` in it,
     /// a file where `folder` should be, or a driver that cannot be made over `home`, is a
     /// [`HomeError`] naming `home`.
-    pub fn home(&self, os: &'static blaze_core::Os, cx: &Cx, home: &str, folder: &Path) -> Result<Dir<ReadWrite>, HomeError> {
+    pub fn home(
+        &self,
+        os: &'static blaze_core::Os,
+        cx: &Cx,
+        home: &str,
+        folder: &Path,
+    ) -> Result<Dir<ReadWrite>, HomeError> {
         // alloc: an error's path.
         let refused = |why| HomeError { home: String::from(home), why };
         let Some(below) = strip_absolute_home(home) else { return Err(refused(HomeWhy::NotAbsolute)) };
@@ -1641,7 +1690,13 @@ impl Fs {
     /// already present) is private to the current user (same owner, no group/other write bits, and
     /// on macOS no extended ACL; issue #1617). Use for `BLAZE_HOME` and other user-private state
     /// directories, never for shared/read-only system trees such as OS SDKs.
-    pub fn private_home(&self, os: &'static blaze_core::Os, cx: &Cx, home: &str, folder: &Path) -> Result<Dir<ReadWrite>, HomeError> {
+    pub fn private_home(
+        &self,
+        os: &'static blaze_core::Os,
+        cx: &Cx,
+        home: &str,
+        folder: &Path,
+    ) -> Result<Dir<ReadWrite>, HomeError> {
         let dir = self.home(os, cx, home, folder)?;
         #[cfg(any(unix, windows))]
         if !self.io.is_sim() {
@@ -1670,11 +1725,7 @@ fn strip_absolute_home(home: &str) -> Option<&str> {
         return Some(rest);
     }
     let bytes = home.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/')
-    {
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/') {
         return Some(&home[3..]);
     }
     None
@@ -1697,7 +1748,13 @@ pub struct Dir<#[blaze::linear] P: Rights, S: Scope = Subtree> {
 impl<#[blaze::linear] P: Rights, S: Scope> Clone for Dir<P, S> {
     fn clone(&self) -> Dir<P, S> {
         // clone: authority held, copied: a refcount each.
-        Dir { io: self.io.clone(), base: self.base.clone(), quota: self.quota.clone(), rights: PhantomData, scope: PhantomData }
+        Dir {
+            io: self.io.clone(),
+            base: self.base.clone(),
+            quota: self.quota.clone(),
+            rights: PhantomData,
+            scope: PhantomData,
+        }
     }
 }
 
@@ -1720,7 +1777,8 @@ impl Dir<ReadWrite> {
         // clone: the facts and their directory name are shared with the simulation.
         let facts = io.script(|host| host.script::<UserFacts>().clone())?;
         let base = facts.home.name().clone();
-        let home = Dir { io: io.clone(), base: DirName::Named(base), quota: None, rights: PhantomData, scope: PhantomData };
+        let home =
+            Dir { io: io.clone(), base: DirName::Named(base), quota: None, rights: PhantomData, scope: PhantomData };
         Some((facts, home))
     }
 }
@@ -1731,7 +1789,7 @@ impl<S: Scope> Dir<ReadWrite, S> {
     /// counted by runtime. A write with no room left ends in [`FsKind::OverQuota`], and nothing
     /// of it is written. A quota set on a directory that has one is inside it: both count,
     /// so it never raises what is left (packages/runtime/std.md, "Budgets ride the same
-        /// way").
+    /// way").
     ///
     /// What it counts is bytes handed to the driver: an append's, a positional write's, a
     /// publish's bytes (a copy's as they are copied, a patch's ranges; a clone hands over
@@ -1770,14 +1828,26 @@ impl<#[blaze::linear] P: Rights, S: Scope> Dir<P, S> {
     /// The same directory, read only (preserves [`Scope`]).
     pub fn read_only(&self) -> Dir<ReadOnly, S> {
         // clone: authority held, narrowed: a refcount each.
-        Dir { io: self.io.clone(), base: self.base.clone(), quota: self.quota.clone(), rights: PhantomData, scope: PhantomData }
+        Dir {
+            io: self.io.clone(),
+            base: self.base.clone(),
+            quota: self.quota.clone(),
+            rights: PhantomData,
+            scope: PhantomData,
+        }
     }
 
     /// Narrows this directory to [`Flat`] scope: only direct children ([`Leaf`] names) may be
     /// accessed; `subdir` and `walk` are absent at compile time. Monotone and never widens.
     pub fn flat(&self) -> Dir<P, Flat> {
         // clone: authority held, narrowed: a refcount each.
-        Dir { io: self.io.clone(), base: self.base.clone(), quota: self.quota.clone(), rights: PhantomData, scope: PhantomData }
+        Dir {
+            io: self.io.clone(),
+            base: self.base.clone(),
+            quota: self.quota.clone(),
+            rights: PhantomData,
+            scope: PhantomData,
+        }
     }
 }
 
@@ -1785,7 +1855,13 @@ impl<#[blaze::linear] P: Rights> Dir<P, Flat> {
     #[inline]
     fn as_subtree_for_leaf(&self) -> Dir<P, Subtree> {
         // clone: internal delegation ONLY for validated single-segment `Leaf` names.
-        Dir { io: self.io.clone(), base: self.base.clone(), quota: self.quota.clone(), rights: PhantomData, scope: PhantomData }
+        Dir {
+            io: self.io.clone(),
+            base: self.base.clone(),
+            quota: self.quota.clone(),
+            rights: PhantomData,
+            scope: PhantomData,
+        }
     }
 
     /// What is directly in this folder itself, one level (no descent into child directories).
@@ -1825,12 +1901,23 @@ impl Dir<ReadWrite, Flat> {
     }
 
     /// Atomically publishes `content` at direct child `leaf`, synced.
-    pub fn publish_leaf_synced(&self, cx: &Cx, leaf: &Leaf, content: Content<'_>) -> Result<Published<Flushed>, FsError> {
+    pub fn publish_leaf_synced(
+        &self,
+        cx: &Cx,
+        leaf: &Leaf,
+        content: Content<'_>,
+    ) -> Result<Published<Flushed>, FsError> {
         self.as_subtree_for_leaf().publish_synced(cx, leaf.as_path(), content)
     }
 
     /// Atomically publishes `content` at direct child `leaf`, unsynced.
-    pub fn publish_leaf_unsynced(&self, cx: &Cx, leaf: &Leaf, content: Content<'_>, unsynced: Unsynced) -> Result<Published<Written>, FsError> {
+    pub fn publish_leaf_unsynced(
+        &self,
+        cx: &Cx,
+        leaf: &Leaf,
+        content: Content<'_>,
+        unsynced: Unsynced,
+    ) -> Result<Published<Written>, FsError> {
         self.as_subtree_for_leaf().publish_unsynced(cx, leaf.as_path(), content, unsynced)
     }
 
@@ -1851,7 +1938,12 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         let base = match self.io.control() {
             // clone: the planted bug keeps the parent's name, a refcount.
             Plant::SubdirKeepsParent => self.base.clone(),
-            Plant::None | Plant::OpenCreates | Plant::LexicalParent | Plant::SyncSkipped | Plant::CloseSkipsSync | Plant::BudgetCheckedAfter | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => DirName::Named(self.beneath(path)),
+            Plant::None | Plant::OpenCreates | Plant::LexicalParent | Plant::SyncSkipped | Plant::CloseSkipsSync
+            | Plant::BudgetCheckedAfter | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync
+            | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned
+            | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => {
+                DirName::Named(self.beneath(path))
+            }
         };
         // clone: the quota shared, a refcount.
         Dir { io: self.io.clone(), base, quota: self.quota.clone(), rights: PhantomData, scope: PhantomData }
@@ -1924,7 +2016,8 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
                 return Err(FsError::new(FsOp::List, &self.base, FsKind::Answered(answered)));
             };
             found.try_reserve(1).map_err(|_| {
-                let stopped = Stopped::OutOfMemory { arena: "blaze_file_system list", asked: size_of::<(Path, Meta)>() };
+                let stopped =
+                    Stopped::OutOfMemory { arena: "blaze_file_system list", asked: size_of::<(Path, Meta)>() };
                 FsError::new(FsOp::List, &self.base, FsKind::Stopped(stopped))
             })?;
             found.push((path, Meta::of(meta)));
@@ -1990,9 +2083,13 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         let alloc = Alloc::of(frame);
         let mut tags = LinearGuard::new(CapVec::<Tag>::new(), move |v| v.drop_with(alloc));
         let mut meta = LinearGuard::new(CapVec::<(usize, DirName, Option<Path>)>::new(), move |v| v.drop_with(alloc));
-        let no_room = |error| FsError::new(FsOp::Entries, &self.base, FsKind::Stopped(
-            scratch_oom(error, "blaze_file_system::entries_many"),
-        ));
+        let no_room = |error| {
+            FsError::new(
+                FsOp::Entries,
+                &self.base,
+                FsKind::Stopped(scratch_oom(error, "blaze_file_system::entries_many")),
+            )
+        };
         with alloc = alloc {
             tags.try_reserve(cap).map_err(no_room)?;
             meta.try_reserve(cap).map_err(no_room)?;
@@ -2147,8 +2244,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         let file = name.clone();
         match call(&self.io, cx, FsOp::Read, &name, |tag| Effect::ReadLink { file, tag })? {
             Done::Read(bytes) => {
-                into.try_extend(&bytes)
-                    .map_err(|stopped| FsError::new(FsOp::Read, &name, FsKind::Stopped(stopped)))?;
+                into.try_extend(&bytes).map_err(|stopped| FsError::new(FsOp::Read, &name, FsKind::Stopped(stopped)))?;
                 Ok(bytes.len())
             }
             other => Err(unexpected(FsOp::Read, &name, other)),
@@ -2157,7 +2253,13 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
 
     /// Simulation / non-inline helper: checks every parent component along `path` is a real
     /// directory (never a symlink) and returns the leaf's [`EntryKind`].
-    fn check_confined_leaf(&self, cx: &Cx, op: FsOp, name: &FileName, path: &Path) -> Result<Option<EntryKind>, FsError> {
+    fn check_confined_leaf(
+        &self,
+        cx: &Cx,
+        op: FsOp,
+        name: &FileName,
+        path: &Path,
+    ) -> Result<Option<EntryKind>, FsError> {
         let raw_rel = path.as_str();
         let alloc = Alloc::of(cx.frame());
         let mut prefixes = LinearGuard::new(CapVec::<Path>::new(), move |v| v.drop_with(alloc));
@@ -2216,14 +2318,25 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
     /// Kernel-confined positional range read: opens `path` strictly beneath this directory without
     /// following any symbolic link in any directory component or final leaf, verifies it is a
     /// regular file, and reads up to `len` bytes starting at `at` into `into`.
-    pub fn read_range_confined(&self, cx: &Cx, path: &Path, at: u64, len: usize, into: &mut Bytes<'_>) -> Result<usize, FsError> {
+    pub fn read_range_confined(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        at: u64,
+        len: usize,
+        into: &mut Bytes<'_>,
+    ) -> Result<usize, FsError> {
         let name = self.beneath(path);
         if let Some(lent) = self.io.read_range_confined(cx, &name, at, len, into) {
             return match lent {
                 Ok(blaze_runtime::io::ReadAllLent::Read(read)) => Ok(read),
-                Ok(blaze_runtime::io::ReadAllLent::Moved { stated, read }) => Err(FsError::new(FsOp::Read, &name, FsKind::Moved { stated, read })),
+                Ok(blaze_runtime::io::ReadAllLent::Moved { stated, read }) => {
+                    Err(FsError::new(FsOp::Read, &name, FsKind::Moved { stated, read }))
+                }
                 Ok(blaze_runtime::io::ReadAllLent::NotFound) => Err(FsError::new(FsOp::Read, &name, FsKind::NotFound)),
-                Ok(blaze_runtime::io::ReadAllLent::Failed(error)) => Err(FsError::new(FsOp::Read, &name, FsKind::Driver(error.0))),
+                Ok(blaze_runtime::io::ReadAllLent::Failed(error)) => {
+                    Err(FsError::new(FsOp::Read, &name, FsKind::Driver(error.0)))
+                }
                 Err(stopped) => Err(FsError::new(FsOp::Read, &name, FsKind::Stopped(stopped))),
             };
         }
@@ -2238,8 +2351,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         let file = name.share();
         match call(&self.io, cx, FsOp::Read, &name, |tag| Effect::Read { file, at, len, tag })? {
             Done::Read(bytes) if bytes.len() <= len => {
-                into.try_extend(&bytes)
-                    .map_err(|stopped| FsError::new(FsOp::Read, &name, FsKind::Stopped(stopped)))?;
+                into.try_extend(&bytes).map_err(|stopped| FsError::new(FsOp::Read, &name, FsKind::Stopped(stopped)))?;
                 Ok(bytes.len())
             }
             other => Err(unexpected(FsOp::Read, &name, other)),
@@ -2256,9 +2368,13 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         if let Some(lent) = self.io.read_all_confined(cx, &name, into) {
             return match lent {
                 Ok(blaze_runtime::io::ReadAllLent::Read(len)) => Ok(len),
-                Ok(blaze_runtime::io::ReadAllLent::Moved { stated, read }) => Err(FsError::new(FsOp::Read, &name, FsKind::Moved { stated, read })),
+                Ok(blaze_runtime::io::ReadAllLent::Moved { stated, read }) => {
+                    Err(FsError::new(FsOp::Read, &name, FsKind::Moved { stated, read }))
+                }
                 Ok(blaze_runtime::io::ReadAllLent::NotFound) => Err(FsError::new(FsOp::Read, &name, FsKind::NotFound)),
-                Ok(blaze_runtime::io::ReadAllLent::Failed(error)) => Err(FsError::new(FsOp::Read, &name, FsKind::Driver(error.0))),
+                Ok(blaze_runtime::io::ReadAllLent::Failed(error)) => {
+                    Err(FsError::new(FsOp::Read, &name, FsKind::Driver(error.0)))
+                }
                 Err(stopped) => Err(FsError::new(FsOp::Read, &name, FsKind::Stopped(stopped))),
             };
         }
@@ -2273,8 +2389,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         let file = name.share();
         match call(&self.io, cx, FsOp::Read, &name, |tag| Effect::ReadAll { file, tag })? {
             Done::Read(bytes) => {
-                into.try_extend(&bytes)
-                    .map_err(|stopped| FsError::new(FsOp::Read, &name, FsKind::Stopped(stopped)))?;
+                into.try_extend(&bytes).map_err(|stopped| FsError::new(FsOp::Read, &name, FsKind::Stopped(stopped)))?;
                 Ok(bytes.len())
             }
             other => Err(unexpected(FsOp::Read, &name, other)),
@@ -2302,9 +2417,13 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         let looks = self.looks(cx, paths.iter().copied())?;
         let alloc = Alloc::of(cx.frame());
         let mut names = LinearGuard::new(CapVec::<FileName>::new(), move |v| v.drop_with(alloc));
-        let no_room = |error| FsError::new(FsOp::Read, &self.base, FsKind::Stopped(
-            scratch_oom(error, "blaze_file_system::read_all_many"),
-        ));
+        let no_room = |error| {
+            FsError::new(
+                FsOp::Read,
+                &self.base,
+                FsKind::Stopped(scratch_oom(error, "blaze_file_system::read_all_many")),
+            )
+        };
         with alloc = alloc {
             names.try_reserve(paths.len()).map_err(no_room)?;
         }
@@ -2317,7 +2436,9 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
                             .try_reserve(len)
                             .map_err(|stopped| FsError::new(FsOp::Read, &name, FsKind::Stopped(stopped)))?;
                     }
-                    with alloc = alloc { names.push(name); }
+                    with alloc = alloc {
+                        names.push(name);
+                    }
                 }
                 Some(look) if look.kind == EntryKind::Gone => {
                     return Err(FsError::new(FsOp::Read, &name, FsKind::NotFound));
@@ -2420,12 +2541,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         let name = self.beneath(path);
         // clone: the effect's name, a refcount.
         let file = name.clone();
-        match call(&self.io, cx, FsOp::ReadAdvise, &name, |tag| Effect::ReadAdvise {
-            file,
-            offset: at,
-            len,
-            tag,
-        })? {
+        match call(&self.io, cx, FsOp::ReadAdvise, &name, |tag| Effect::ReadAdvise { file, offset: at, len, tag })? {
             Done::Advised => Ok(()),
             done => Err(unexpected(FsOp::ReadAdvise, &name, done)),
         }
@@ -2495,7 +2611,9 @@ impl Dir<ReadWrite> {
             }
             Kind::Parts { parts, most } => {
                 truncate(&self.io, cx, FsOp::Publish, &temp, 0, Missing::Create)?;
-                let mut left = parts.iter().try_fold(0usize, |n, part| n.checked_add(part.len()))
+                let mut left = parts
+                    .iter()
+                    .try_fold(0usize, |n, part| n.checked_add(part.len()))
                     .ok_or_else(|| driver_error(FsOp::Publish, &temp, &"combined part lengths exceed usize"))?;
                 let mut rest = parts.iter();
                 let mut part: &[u8] = &[];
@@ -2504,8 +2622,13 @@ impl Dir<ReadWrite> {
                     let room = left.min(most.get());
                     // alloc: the effect's bytes, which blaze-core's `Effect` owns.
                     let mut bytes = Vec::new();
-                    bytes.try_reserve_exact(room).map_err(|_| FsError::new(FsOp::Publish, &temp,
-                        FsKind::Stopped(Stopped::OutOfMemory { arena: "blaze_file_system parts", asked: room })))?;
+                    bytes.try_reserve_exact(room).map_err(|_| {
+                        FsError::new(
+                            FsOp::Publish,
+                            &temp,
+                            FsKind::Stopped(Stopped::OutOfMemory { arena: "blaze_file_system parts", asked: room }),
+                        )
+                    })?;
                     while bytes.len() < room {
                         if part.is_empty() {
                             match rest.next() {
@@ -2539,17 +2662,22 @@ impl Dir<ReadWrite> {
                 // alloc: the effect's bytes, which blaze-core's `Effect` owns; one chunk at a time.
                 let buffer = || -> Result<Vec<u8>, FsError> {
                     let mut bytes = Vec::new();
-                    bytes.try_reserve_exact(room).map_err(|_| FsError::new(FsOp::Publish, &temp,
-                        FsKind::Stopped(Stopped::OutOfMemory { arena: "blaze_file_system parts_of", asked: room })))?;
+                    bytes.try_reserve_exact(room).map_err(|_| {
+                        FsError::new(
+                            FsOp::Publish,
+                            &temp,
+                            FsKind::Stopped(Stopped::OutOfMemory { arena: "blaze_file_system parts_of", asked: room }),
+                        )
+                    })?;
                     Ok(bytes)
                 };
                 let mut bytes = buffer()?;
                 for part in parts {
                     let of = part.of.name();
                     let mut at = part.at;
-                    let end = at.checked_add(part.len).ok_or_else(|| {
-                        driver_error(FsOp::Publish, of, &"part exceeds the file offset range")
-                    })?;
+                    let end = at
+                        .checked_add(part.len)
+                        .ok_or_else(|| driver_error(FsOp::Publish, of, &"part exceeds the file offset range"))?;
                     // Each turn reads at least one byte toward `end`, or fails: bounded.
                     while at < end {
                         if bytes.len() == room {
@@ -2558,7 +2686,12 @@ impl Dir<ReadWrite> {
                         let len = usize::try_from(end - at).unwrap_or(usize::MAX).min(room - bytes.len());
                         // clone: the effect's name, a refcount.
                         let file = of.clone();
-                        let read = match call(&self.io, cx, FsOp::Publish, of, |tag| Effect::Read { file, at, len, tag })? {
+                        let read = match call(&self.io, cx, FsOp::Publish, of, |tag| Effect::Read {
+                            file,
+                            at,
+                            len,
+                            tag,
+                        })? {
                             Done::Read(read) => read,
                             done => return Err(unexpected(FsOp::Publish, of, done)),
                         };
@@ -2600,16 +2733,28 @@ impl Dir<ReadWrite> {
                 remove(&self.io, cx, FsOp::Publish, &temp)?;
                 clone_file(&self.io, cx, FsOp::Publish, base.name(), &temp)?;
                 for patch in patches {
-                    within(&self.io, quota, FsOp::Publish, &temp, Cast::<usize, u64>::widen(patch.bytes.len()), || {
-                        // clone: the effect's name, a refcount.
-                        let file = temp.clone();
-                        // alloc: the effect's bytes, which blaze-core's `Effect` owns.
-                        let (at, bytes) = (patch.at, patch.bytes.to_vec());
-                        match call(&self.io, cx, FsOp::Publish, &temp, |tag| Effect::WriteAt { file, at, bytes, tag })? {
-                            Done::Written => Ok(()),
-                            done => Err(unexpected(FsOp::Publish, &temp, done)),
-                        }
-                    })?;
+                    within(
+                        &self.io,
+                        quota,
+                        FsOp::Publish,
+                        &temp,
+                        Cast::<usize, u64>::widen(patch.bytes.len()),
+                        || {
+                            // clone: the effect's name, a refcount.
+                            let file = temp.clone();
+                            // alloc: the effect's bytes, which blaze-core's `Effect` owns.
+                            let (at, bytes) = (patch.at, patch.bytes.to_vec());
+                            match call(&self.io, cx, FsOp::Publish, &temp, |tag| Effect::WriteAt {
+                                file,
+                                at,
+                                bytes,
+                                tag,
+                            })? {
+                                Done::Written => Ok(()),
+                                done => Err(unexpected(FsOp::Publish, &temp, done)),
+                            }
+                        },
+                    )?;
                 }
                 How::Derived
             }
@@ -2666,28 +2811,39 @@ impl Dir<ReadWrite> {
         let name = self.beneath(path);
         let how = match content.kind {
             Kind::Bytes(bytes) => {
-                within(&self.io, self.quota.as_deref(), FsOp::Publish, &name, Cast::<usize, u64>::widen(bytes.len()), || {
-                    // clone: the effect's name, a refcount.
-                    let file = name.clone();
-                    // alloc: the effect's bytes, which blaze-core's `Effect` owns.
-                    let owned = bytes.to_vec();
-                    if self.io.control::<Plant>() == Plant::PublishBeforeRename {
-                        let tag = self.io.submit(|tag| Effect::WriteUnsynced { file, bytes: owned, tag });
-                        self.io.forget(tag, Ends::Once);
-                        return Ok(());
-                    }
-                    match call(&self.io, cx, FsOp::Publish, &name, |tag| Effect::WriteUnsynced {
-                        file,
-                        bytes: owned,
-                        tag,
-                    })? {
-                        Done::Written => Ok(()),
-                        done => Err(unexpected(FsOp::Publish, &name, done)),
-                    }
-                })?;
+                within(
+                    &self.io,
+                    self.quota.as_deref(),
+                    FsOp::Publish,
+                    &name,
+                    Cast::<usize, u64>::widen(bytes.len()),
+                    || {
+                        // clone: the effect's name, a refcount.
+                        let file = name.clone();
+                        // alloc: the effect's bytes, which blaze-core's `Effect` owns.
+                        let owned = bytes.to_vec();
+                        if self.io.control::<Plant>() == Plant::PublishBeforeRename {
+                            let tag = self.io.submit(|tag| Effect::WriteUnsynced { file, bytes: owned, tag });
+                            self.io.forget(tag, Ends::Once);
+                            return Ok(());
+                        }
+                        match call(&self.io, cx, FsOp::Publish, &name, |tag| Effect::WriteUnsynced {
+                            file,
+                            bytes: owned,
+                            tag,
+                        })? {
+                            Done::Written => Ok(()),
+                            done => Err(unexpected(FsOp::Publish, &name, done)),
+                        }
+                    },
+                )?;
                 How::Written
             }
-            Kind::CloneOf(_) | Kind::CopyOf { .. } | Kind::PatchOf { .. } | Kind::Parts { .. } | Kind::PartsOf { .. } => {
+            Kind::CloneOf(_)
+            | Kind::CopyOf { .. }
+            | Kind::PatchOf { .. }
+            | Kind::Parts { .. }
+            | Kind::PartsOf { .. } => {
                 let (temp, how) = self.place(cx, &name, content)?;
                 // The moment a reader stops seeing the old contents and sees the new; nothing synced.
                 rename_unsynced(&self.io, cx, FsOp::Publish, &temp, &name, unsynced)?;
@@ -2705,12 +2861,7 @@ impl Dir<ReadWrite> {
     /// temporary file before [`Effect::RenameUnsynced`]: a crash leaves either the previous
     /// durable contents or the complete new `content` (never a torn file), without paying a
     /// full drive-cache flush (`F_FULLFSYNC`).
-    pub fn publish_barrier(
-        &self,
-        cx: &Cx,
-        path: &Path,
-        content: Content<'_>,
-    ) -> Result<Published<Written>, FsError> {
+    pub fn publish_barrier(&self, cx: &Cx, path: &Path, content: Content<'_>) -> Result<Published<Written>, FsError> {
         let name = self.beneath(path);
         let (temp, how) = self.place(cx, &name, content)?;
         barrier_wait(&self.io, cx, FsOp::Publish, &temp)?;
@@ -2826,7 +2977,8 @@ impl Dir<ReadWrite> {
                 // `EEXIST` comes back as words (blaze-core's `IoError`): the name is looked
                 // at to say which. There: another process put it; not there: the link's
                 // own failure, said as the driver said it.
-                Done::Failed(error) => match (stat(io, cx, FsOp::Publish, &name)?, stat(io, cx, FsOp::Publish, &temp)?) {
+                Done::Failed(error) => match (stat(io, cx, FsOp::Publish, &name)?, stat(io, cx, FsOp::Publish, &temp)?)
+                {
                     (Some(there), Some(ours)) if there.len == ours.len => Put::Held,
                     (Some(there), ours) => {
                         let _ = remove(io, cx, FsOp::Publish, &temp);
@@ -2885,12 +3037,7 @@ impl Dir<ReadWrite> {
     /// Commits a [`StagedPublish`] created by [`Dir::stage_publish_if_absent`] via `Effect::Link`
     /// only if the target path is still absent, removing the temporary file and syncing directory
     /// names as requested by `durable`.
-    pub fn finish_publish_if_absent(
-        &self,
-        cx: &Cx,
-        staged: StagedPublish,
-        durable: Durable,
-    ) -> Result<bool, FsError> {
+    pub fn finish_publish_if_absent(&self, cx: &Cx, staged: StagedPublish, durable: Durable) -> Result<bool, FsError> {
         self.finish_if_absent_inner(cx, staged, durable)
     }
 
@@ -2915,12 +3062,7 @@ impl Dir<ReadWrite> {
         Ok(StagedPublish { name, temp, how })
     }
 
-    fn finish_if_absent_inner(
-        &self,
-        cx: &Cx,
-        staged: StagedPublish,
-        durable: Durable,
-    ) -> Result<bool, FsError> {
+    fn finish_if_absent_inner(&self, cx: &Cx, staged: StagedPublish, durable: Durable) -> Result<bool, FsError> {
         let StagedPublish { name, temp, how } = staged;
         let from = temp.share();
         let to = name.share();
@@ -2978,16 +3120,19 @@ impl Dir<ReadWrite> {
         if self.io.is_native_driver() {
             let root_dir =
                 self.io.native_root_dir().ok_or_else(|| FsError::new(FsOp::Publish, &name, FsKind::NoRootDescriptor))?;
-            let native = blaze_runtime::rt::lock_exclusive_off_thread(cx, root_dir, name.as_str()).map_err(|err| match err {
-                blaze_runtime::rt::NativeLockErr::Stopped(s) => FsError::new(FsOp::Publish, &name, FsKind::Stopped(s)),
-                blaze_runtime::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &name, &msg),
+            let native = blaze_runtime::rt::lock_exclusive_off_thread(cx, root_dir, name.as_str()).map_err(|err| {
+                match err {
+                    blaze_runtime::rt::NativeLockErr::Stopped(s) => {
+                        FsError::new(FsOp::Publish, &name, FsKind::Stopped(s))
+                    }
+                    blaze_runtime::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &name, &msg),
+                }
             })?;
             return Ok(FileLock { kind: FileLockKind::Native(native), dir: self.share(), name, unlocked: false });
         }
         let backoff = core::time::Duration::from_millis(2);
         loop {
-            cx.stopped_by(self.io.now())
-                .map_err(|s| FsError::new(FsOp::Publish, &name, FsKind::Stopped(s)))?;
+            cx.stopped_by(self.io.now()).map_err(|s| FsError::new(FsOp::Publish, &name, FsKind::Stopped(s)))?;
             let lock_file = name.share();
             let mut acquired_tag = blaze_core::Tag(0);
             let done = self
@@ -3180,12 +3325,7 @@ impl Dir<ReadWrite> {
         let name = self.beneath(path);
         // clone: the effect's name, a refcount.
         let file = name.clone();
-        match call(&self.io, cx, FsOp::PunchHole, &name, |tag| Effect::Discard {
-            file,
-            offset: at,
-            len,
-            tag,
-        })? {
+        match call(&self.io, cx, FsOp::PunchHole, &name, |tag| Effect::Discard { file, offset: at, len, tag })? {
             Done::Discarded => Ok(()),
             done => Err(unexpected(FsOp::PunchHole, &name, done)),
         }
@@ -3474,10 +3614,14 @@ impl<#[blaze::linear] P: Rights> File<P> {
         if let Some(lent) = self.io.read_all_lent(cx, &self.name, into) {
             return match lent {
                 Ok(blaze_runtime::io::ReadAllLent::Read(len)) => Ok(len),
-                Ok(blaze_runtime::io::ReadAllLent::Moved { stated, read }) => Err(FsError::new(FsOp::Read, &self.name, FsKind::Moved { stated, read })),
+                Ok(blaze_runtime::io::ReadAllLent::Moved { stated, read }) => {
+                    Err(FsError::new(FsOp::Read, &self.name, FsKind::Moved { stated, read }))
+                }
                 Ok(blaze_runtime::io::ReadAllLent::NotFound) => Ok(0),
                 // alloc: an error's message.
-                Ok(blaze_runtime::io::ReadAllLent::Failed(error)) => Err(FsError::new(FsOp::Read, &self.name, FsKind::Driver(error.0))),
+                Ok(blaze_runtime::io::ReadAllLent::Failed(error)) => {
+                    Err(FsError::new(FsOp::Read, &self.name, FsKind::Driver(error.0)))
+                }
                 Err(stopped) => Err(FsError::new(FsOp::Read, &self.name, FsKind::Stopped(stopped))),
             };
         }
@@ -3500,12 +3644,8 @@ impl<#[blaze::linear] P: Rights> File<P> {
     pub fn read_advise(&self, cx: &Cx, at: u64, len: u64) -> Result<(), FsError> {
         // clone: the effect's name, a refcount.
         let file = self.name.clone();
-        match call(&self.io, cx, FsOp::ReadAdvise, &self.name, |tag| Effect::ReadAdvise {
-            file,
-            offset: at,
-            len,
-            tag,
-        })? {
+        match call(&self.io, cx, FsOp::ReadAdvise, &self.name, |tag| Effect::ReadAdvise { file, offset: at, len, tag })?
+        {
             Done::Advised => Ok(()),
             done => Err(unexpected(FsOp::ReadAdvise, &self.name, done)),
         }
@@ -3547,7 +3687,9 @@ impl<'buf> pending::Complete<'buf> for WriteFrom<'buf> {
             WriteFrom::Refused(err) => Err(err),
             WriteFrom::InFlight { name, quota, asked, after } => match done {
                 Ok(Done::Written) => match quota {
-                    Some(quota) if after => quota.take(asked).map_err(|over| FsError::new(FsOp::WriteAt, name, FsKind::OverQuota(over))),
+                    Some(quota) if after => {
+                        quota.take(asked).map_err(|over| FsError::new(FsOp::WriteAt, name, FsKind::OverQuota(over)))
+                    }
                     Some(_) | None => Ok(()),
                 },
                 Ok(done) => Err(unexpected(FsOp::WriteAt, name, done)),
@@ -3562,13 +3704,18 @@ impl File<ReadWrite> {
     /// ([`Io::write_lent`]), so a native world writes them with no copy and the simulation
     /// queues its own copy, as before.
     fn append_bytes(&self, cx: &Cx, bytes: &[u8]) -> Result<(), FsError> {
-        within(&self.io, self.quota.as_deref(), FsOp::Append, &self.name, Cast::<usize, u64>::widen(bytes.len()), || {
-            match self.io.write_lent(cx, &self.name, blaze_runtime::io::Lent::End, bytes) {
+        within(
+            &self.io,
+            self.quota.as_deref(),
+            FsOp::Append,
+            &self.name,
+            Cast::<usize, u64>::widen(bytes.len()),
+            || match self.io.write_lent(cx, &self.name, blaze_runtime::io::Lent::End, bytes) {
                 Ok(Done::Appended) => Ok(()),
                 Ok(done) => Err(unexpected(FsOp::Append, &self.name, done)),
                 Err(stopped) => Err(FsError::new(FsOp::Append, &self.name, FsKind::Stopped(stopped))),
-            }
-        })
+            },
+        )
     }
 
     /// `bytes` added at the end, as durably as `durable` says: [`File::append_unsynced`],
@@ -3619,8 +3766,7 @@ impl File<ReadWrite> {
                 .map_err(|s| FsError::new(FsOp::Append, &self.name, FsKind::Stopped(s)))?;
             for &p in parts {
                 if !p.is_empty() {
-                    buf.try_extend(p)
-                        .map_err(|s| FsError::new(FsOp::Append, &self.name, FsKind::Stopped(s)))?;
+                    buf.try_extend(p).map_err(|s| FsError::new(FsOp::Append, &self.name, FsKind::Stopped(s)))?;
                 }
             }
             self.append_unsynced(scx, buf.as_slice(), unsynced)
@@ -3652,14 +3798,24 @@ impl File<ReadWrite> {
             Some(_) | None => None,
         };
         if let Some(short) = short {
-            return pending::refused(&self.io, "blaze_file_system write_from", WriteFrom::Refused(FsError::new(FsOp::WriteAt, name, FsKind::OverQuota(short))));
+            return pending::refused(
+                &self.io,
+                "blaze_file_system write_from",
+                WriteFrom::Refused(FsError::new(FsOp::WriteAt, name, FsKind::OverQuota(short))),
+            );
         }
         // clone: the effect's name, a refcount.
         let file = self.name.clone();
         // alloc: the effect's bytes, which blaze-core's `Effect` owns.
         let bytes = from.to_vec();
         let effect = |tag| Effect::WriteAt { file, at, bytes, tag };
-        pending::start(&self.io, "blaze_file_system write_from", &mut [], effect, WriteFrom::InFlight { name, quota, asked, after })
+        pending::start(
+            &self.io,
+            "blaze_file_system write_from",
+            &mut [],
+            effect,
+            WriteFrom::InFlight { name, quota, asked, after },
+        )
     }
 
     /// `bytes` written at `at`, past the end making it longer, as durably as `durable`
@@ -3685,13 +3841,18 @@ impl File<ReadWrite> {
         cx.stopped_by(self.io.now())
             .map_err(|stopped| FsError::new(FsOp::WriteAt, &self.name, FsKind::Stopped(stopped)))?;
         positional_span(FsOp::WriteAt, &self.name, at, bytes.len())?;
-        within(&self.io, self.quota.as_deref(), FsOp::WriteAt, &self.name, Cast::<usize, u64>::widen(bytes.len()), || {
-            match self.io.write_lent(cx, &self.name, blaze_runtime::io::Lent::At(at), bytes) {
+        within(
+            &self.io,
+            self.quota.as_deref(),
+            FsOp::WriteAt,
+            &self.name,
+            Cast::<usize, u64>::widen(bytes.len()),
+            || match self.io.write_lent(cx, &self.name, blaze_runtime::io::Lent::At(at), bytes) {
                 Ok(Done::Written) => Ok(()),
                 Ok(done) => Err(unexpected(FsOp::WriteAt, &self.name, done)),
                 Err(stopped) => Err(FsError::new(FsOp::WriteAt, &self.name, FsKind::Stopped(stopped))),
-            }
-        })?;
+            },
+        )?;
         started(&self.io, &self.name, unsynced);
         Ok(())
     }
@@ -3704,7 +3865,13 @@ impl File<ReadWrite> {
 
     /// Writes every slice in `parts` contiguously starting at `at` in a single write call
     /// (coalescing multiple non-empty slices in an ephemeral [`Cx::scratch`] buffer).
-    pub fn write_vectored_unsynced(&self, cx: &Cx, at: u64, parts: &[&[u8]], unsynced: Unsynced) -> Result<(), FsError> {
+    pub fn write_vectored_unsynced(
+        &self,
+        cx: &Cx,
+        at: u64,
+        parts: &[&[u8]],
+        unsynced: Unsynced,
+    ) -> Result<(), FsError> {
         let mut non_empty = 0usize;
         let mut single: &[u8] = &[];
         let mut total = 0usize;
@@ -3712,7 +3879,8 @@ impl File<ReadWrite> {
             if !p.is_empty() {
                 non_empty += 1;
                 single = p;
-                total = total.checked_add(p.len())
+                total = total
+                    .checked_add(p.len())
                     .ok_or_else(|| driver_error(FsOp::WriteAt, &self.name, &"vectored write length overflow"))?;
             }
         }
@@ -3731,8 +3899,7 @@ impl File<ReadWrite> {
                 .map_err(|s| FsError::new(FsOp::WriteAt, &self.name, FsKind::Stopped(s)))?;
             for &p in parts {
                 if !p.is_empty() {
-                    buf.try_extend(p)
-                        .map_err(|s| FsError::new(FsOp::WriteAt, &self.name, FsKind::Stopped(s)))?;
+                    buf.try_extend(p).map_err(|s| FsError::new(FsOp::WriteAt, &self.name, FsKind::Stopped(s)))?;
                 }
             }
             self.write_at_unsynced(scx, at, buf.as_slice(), unsynced)
@@ -3778,12 +3945,7 @@ impl File<ReadWrite> {
         within(&self.io, self.quota.as_deref(), FsOp::WriteAt, &self.name, total, || {
             // clone: the effect's name, a refcount.
             let file = self.name.clone();
-            match call(&self.io, cx, FsOp::WriteAt, &self.name, |tag| Effect::WriteMany {
-                file,
-                at,
-                chunks,
-                tag,
-            })? {
+            match call(&self.io, cx, FsOp::WriteAt, &self.name, |tag| Effect::WriteMany { file, at, chunks, tag })? {
                 Done::WrittenMany { bytes } => {
                     written = bytes;
                     Ok(())
@@ -3840,11 +4002,7 @@ impl File<ReadWrite> {
         within(&self.io, self.quota.as_deref(), FsOp::Preallocate, &self.name, len, || {
             // clone: the effect's name, a refcount.
             let file = self.name.clone();
-            match call(&self.io, cx, FsOp::Preallocate, &self.name, |tag| Effect::Allocate {
-                file,
-                len,
-                tag,
-            })? {
+            match call(&self.io, cx, FsOp::Preallocate, &self.name, |tag| Effect::Allocate { file, len, tag })? {
                 Done::Allocated => Ok(()),
                 done => Err(unexpected(FsOp::Preallocate, &self.name, done)),
             }
@@ -3858,12 +4016,7 @@ impl File<ReadWrite> {
     pub fn punch_hole(&self, cx: &Cx, at: u64, len: u64) -> Result<(), FsError> {
         // clone: the effect's name, a refcount.
         let file = self.name.clone();
-        match call(&self.io, cx, FsOp::PunchHole, &self.name, |tag| Effect::Discard {
-            file,
-            offset: at,
-            len,
-            tag,
-        })? {
+        match call(&self.io, cx, FsOp::PunchHole, &self.name, |tag| Effect::Discard { file, offset: at, len, tag })? {
             Done::Discarded => Ok(()),
             done => Err(unexpected(FsOp::PunchHole, &self.name, done)),
         }
@@ -3977,11 +4130,7 @@ impl File<ReadWrite> {
     /// [`Stopped::OutOfMemory`], naming the buffer.
     #[track_caller]
     #[blaze::limit(block)]
-    pub fn buffered<'f, 'a>(
-        &'f self,
-        frame: &'a Frame,
-        capacity: NonZero<usize>,
-    ) -> Result<Buffered<'f, 'a>, FsError> {
+    pub fn buffered<'f, 'a>(&'f self, frame: &'a Frame, capacity: NonZero<usize>) -> Result<Buffered<'f, 'a>, FsError> {
         let mut held = Bytes::new_in(frame, "blaze_file_system buffered");
         held.try_reserve(capacity.get())
             .map_err(|stopped| FsError::new(FsOp::Append, &self.name, FsKind::Stopped(stopped)))?;

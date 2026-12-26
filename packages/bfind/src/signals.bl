@@ -9,8 +9,8 @@ use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};
 pub use blaze_search::model::{ActorKind, DocId, EventKind, SignalEvent};
 pub use blaze_search::signals::{
-    BSG1_MAGIC, BSG1_VERSION, DEFAULT_FRECENCY_HALF_LIFE_MS, DEFAULT_NAVBOOST_HALF_LIFE_MS,
-    LedgerError, SignalLedger, query_signature,
+    BSG1_MAGIC, BSG1_VERSION, DEFAULT_FRECENCY_HALF_LIFE_MS, DEFAULT_NAVBOOST_HALF_LIFE_MS, LedgerError, SignalLedger,
+    query_signature,
 };
 
 use crate::format::{DisplayText, Output, OutputFormat, RenderError, insert_text, insert_u64, render_value};
@@ -76,10 +76,7 @@ pub fn parse_event_kind(raw: &str, dwell_ms: Option<u32>) -> Option<EventKind> {
         Some(EventKind::Skip)
     } else if raw.eq_ignore_ascii_case("vote_up") || raw == "+1" || raw.eq_ignore_ascii_case("up") {
         Some(EventKind::VoteUp)
-    } else if raw.eq_ignore_ascii_case("vote_down")
-        || raw == "-1"
-        || raw.eq_ignore_ascii_case("down")
-    {
+    } else if raw.eq_ignore_ascii_case("vote_down") || raw == "-1" || raw.eq_ignore_ascii_case("down") {
         Some(EventKind::VoteDown)
     } else {
         None
@@ -178,11 +175,7 @@ pub fn try_format_signal_ack<'a>(
             if let EventKind::DwellMs(ms) = meta.kind {
                 write!(out, " dwell_ms={ms}")?;
             }
-            writeln!(
-                out,
-                " -> {} ({} total events)",
-                DisplayText(meta.ledger_path), meta.total_events
-            )?;
+            writeln!(out, " -> {} ({} total events)", DisplayText(meta.ledger_path), meta.total_events)?;
             Ok(out.0)
         }
         OutputFormat::Tab | OutputFormat::Json => {

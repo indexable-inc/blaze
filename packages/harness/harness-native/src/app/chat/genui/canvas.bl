@@ -5,9 +5,9 @@
 //! colours. Den's Canvas (den/repl/src/ui/types.ts `CanvasProps`, `ShapeProps`), drawn with harness's primitives.
 use super::*;
 use crate::app::{count, scalar};
+use harness_native_ui_input_api::{Action, HitBox, Hoverable};
 use harness_native_ui_layout_api::Aspect;
 use harness_native_ui_look_api::{Rgba, Stroke};
-use harness_native_ui_input_api::{Action, HitBox, Hoverable};
 use harness_native_ui_node_api::Laid;
 use harness_native_ui_spring_api::{Spring, Tune};
 use harness_native_ui_text_api::{Vector, VectorFit, VectorText};
@@ -179,7 +179,8 @@ pub(super) fn put_shape(v: View<'_>, s: &Shape) {
     }
     match &s.text {
         Some(t) => {
-            let want = VectorText { s: t.s.as_str().into(), x: t.x, y: t.y, anchor: t.anchor, size: t.size, bold: t.bold };
+            let want =
+                VectorText { s: t.s.as_str().into(), x: t.x, y: t.y, anchor: t.anchor, size: t.size, bold: t.bold };
             if e.try_cloned::<&VectorText>().as_ref() != Some(&want) {
                 v.set(want);
             }
@@ -235,14 +236,19 @@ fn view_box(node: &Value) -> Result<Option<[f32; 4]>, String> {
     let nums: Option<Vec<f32>> = match prop(node, "view") {
         Value::Null => return Ok(None),
         Value::Text(s) => s.split([' ', ',']).filter(|t| !t.is_empty()).take(5).map(|t| t.parse().ok()).collect(),
-        Value::List(a) => a.iter().take(5).map(|v| {
-            v.as_f64().filter(|x| x.abs() <= f64::from(f32::MAX)).map(scalar)
-        }).collect(),
+        Value::List(a) => {
+            a.iter().take(5).map(|v| v.as_f64().filter(|x| x.abs() <= f64::from(f32::MAX)).map(scalar)).collect()
+        }
         Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_) => None,
     };
     match nums.as_deref() {
-        Some(&[x, y, w, h]) if w > 0.0 && h > 0.0 && [x, y, w, h].iter().all(|v| v.is_finite()) => Ok(Some([x, y, w, h])),
-        _ => Err(format!("view={:?} is not a view box: four numbers, x y width height, the last two above 0", prop(node, "view"))),
+        Some(&[x, y, w, h]) if w > 0.0 && h > 0.0 && [x, y, w, h].iter().all(|v| v.is_finite()) => {
+            Ok(Some([x, y, w, h]))
+        }
+        _ => Err(format!(
+            "view={:?} is not a view box: four numbers, x y width height, the last two above 0",
+            prop(node, "view")
+        )),
     }
 }
 
@@ -265,7 +271,17 @@ fn path_of(node: &Value, alloc: blaze_own::Alloc<'static>) -> Result<(String, bo
             if r > 0.0 {
                 let d = format!(
                     "M{} {y}H{}A{r} {r} 0 0 1 {} {}V{}A{r} {r} 0 0 1 {} {}H{}A{r} {r} 0 0 1 {x} {}V{}A{r} {r} 0 0 1 {} {y}Z",
-                    x + r, x + w - r, x + w, y + r, y + h - r, x + w - r, y + h, x + r, y + h - r, y + r, x + r
+                    x + r,
+                    x + w - r,
+                    x + w,
+                    y + r,
+                    y + h - r,
+                    x + w - r,
+                    y + h,
+                    x + r,
+                    y + h - r,
+                    y + r,
+                    x + r
                 );
                 (d, false)
             } else {
@@ -284,14 +300,18 @@ fn path_of(node: &Value, alloc: blaze_own::Alloc<'static>) -> Result<(String, bo
         "Line" => (format!("M{} {}L{} {}", n("x1"), n("y1"), n("x2"), n("y2")), true),
         "Polyline" => {
             let pts: Vec<f32> = match prop(node, "points") {
-                Value::Text(s) => s.split([' ', ',']).filter(|t| !t.is_empty()).filter_map(|t| t.parse().ok()).collect(),
+                Value::Text(s) => {
+                    s.split([' ', ',']).filter(|t| !t.is_empty()).filter_map(|t| t.parse().ok()).collect()
+                }
                 Value::List(a) => a
                     .iter()
                     .flat_map(|p| p.as_list().unwrap_or_else(|| core::slice::from_ref(p)))
                     .filter_map(Value::as_f64)
                     .map(scalar)
                     .collect(),
-                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_) => Vec::new(),
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_) => {
+                    Vec::new()
+                }
             };
             if pts.len() < 4 || pts.len() % 2 != 0 {
                 return Err(format!("<{kind}> points are {} numbers: it takes pairs, at least two points", pts.len()));

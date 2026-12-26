@@ -143,13 +143,8 @@ impl HardwareProfile {
     /// Appends a [`MemLevel`] to the hierarchy, failing if capacity would be exceeded.
     pub fn push_level(&mut self, level: MemLevel) -> Result<(), ProfileFullError> {
         let idx = usize::from(self.level_count);
-        let limit = if self.neural_accelerator().is_some() {
-            MAX_MEM_LEVELS - 1
-        } else {
-            MAX_MEM_LEVELS
-        };
-        let slot = self.levels.get_mut(idx).filter(|_| idx < limit)
-            .ok_or(ProfileFullError { max_levels: limit })?;
+        let limit = if self.neural_accelerator().is_some() { MAX_MEM_LEVELS - 1 } else { MAX_MEM_LEVELS };
+        let slot = self.levels.get_mut(idx).filter(|_| idx < limit).ok_or(ProfileFullError { max_levels: limit })?;
         *slot = Some(level);
         self.level_count += 1;
         Ok(())
@@ -195,12 +190,9 @@ impl HardwareProfile {
     #[inline]
     pub const fn neural_accelerator(&self) -> Option<NeuralAccelerator> {
         let Some(&Some(MemLevel {
-            kind: MemKind::NeuralAccelerator,
-            capacity_bytes,
-            bandwidth_gb_s,
-            latency_ns,
-            ..
-        })) = self.levels.last() else {
+            kind: MemKind::NeuralAccelerator, capacity_bytes, bandwidth_gb_s, latency_ns, ..
+        })) = self.levels.last()
+        else {
             return None;
         };
         let [n0, n1, n2, n3, m0, m1, m2, m3] = capacity_bytes.to_le_bytes();
@@ -214,7 +206,8 @@ impl HardwareProfile {
 
     /// Iterates over populated memory levels in hierarchy order.
     pub fn iter_levels(&self) -> impl Iterator<Item = &MemLevel> {
-        self.levels.iter()
+        self.levels
+            .iter()
             .take(usize::from(self.level_count))
             .filter_map(Option::as_ref)
             .filter(|lvl| lvl.kind != MemKind::NeuralAccelerator)
@@ -242,9 +235,7 @@ impl HardwareProfile {
     /// Returns the L2 / last-level cache if present.
     pub fn l2_cache(&self) -> Option<&MemLevel> {
         // When multiple L2/LLC tiers exist, pick the largest-capacity one for reuse modeling.
-        self.iter_levels()
-            .filter(|lvl| lvl.kind == MemKind::L2Cache)
-            .max_by_key(|lvl| lvl.capacity_bytes)
+        self.iter_levels().filter(|lvl| lvl.kind == MemKind::L2Cache).max_by_key(|lvl| lvl.capacity_bytes)
     }
 
     /// Returns the backing main memory level ([`MemKind::Hbm`] or [`MemKind::UnifiedDram`]).

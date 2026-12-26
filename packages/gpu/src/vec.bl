@@ -305,39 +305,84 @@ macro_rules! float_vector {
 
 vector!(
     /// Metal `float2` / WGSL `vec2<f32>`.
-    Vec2, vec2, f32, x, y
+    Vec2,
+    vec2,
+    f32,
+    x,
+    y
 );
 vector!(
     /// Metal `float3` / WGSL `vec3<f32>`. 12 bytes, so never a field of a uniform: Metal's `float3` there is 16.
-    Vec3, vec3, f32, x, y, z
+    Vec3,
+    vec3,
+    f32,
+    x,
+    y,
+    z
 );
 vector!(
     /// Metal `float4` / WGSL `vec4<f32>`.
-    Vec4, vec4, f32, x, y, z, w
+    Vec4,
+    vec4,
+    f32,
+    x,
+    y,
+    z,
+    w
 );
 vector!(
     /// Metal `uint2` / WGSL `vec2<u32>`.
-    UVec2, uvec2, u32, x, y
+    UVec2,
+    uvec2,
+    u32,
+    x,
+    y
 );
 vector!(
     /// Metal `uint3` / WGSL `vec3<u32>`. 12 bytes, so never a field of a uniform, like `Vec3`.
-    UVec3, uvec3, u32, x, y, z
+    UVec3,
+    uvec3,
+    u32,
+    x,
+    y,
+    z
 );
 vector!(
     /// Metal `uint4` / WGSL `vec4<u32>`.
-    UVec4, uvec4, u32, x, y, z, w
+    UVec4,
+    uvec4,
+    u32,
+    x,
+    y,
+    z,
+    w
 );
 vector!(
     /// Metal `int2` / WGSL `vec2<i32>`.
-    IVec2, ivec2, i32, x, y
+    IVec2,
+    ivec2,
+    i32,
+    x,
+    y
 );
 vector!(
     /// Metal `int3` / WGSL `vec3<i32>`. 12 bytes, so never a field of a uniform, like `Vec3`.
-    IVec3, ivec3, i32, x, y, z
+    IVec3,
+    ivec3,
+    i32,
+    x,
+    y,
+    z
 );
 vector!(
     /// Metal `int4` / WGSL `vec4<i32>`.
-    IVec4, ivec4, i32, x, y, z, w
+    IVec4,
+    ivec4,
+    i32,
+    x,
+    y,
+    z,
+    w
 );
 
 impl Eq for UVec2 {}
@@ -519,11 +564,7 @@ impl Vec3 {
     /// Cross product `self × o`.
     #[inline]
     pub const fn cross(self, o: Vec3) -> Vec3 {
-        vec3(
-            self.y * o.z - self.z * o.y,
-            self.z * o.x - self.x * o.z,
-            self.x * o.y - self.y * o.x,
-        )
+        vec3(self.y * o.z - self.z * o.y, self.z * o.x - self.x * o.z, self.x * o.y - self.y * o.x)
     }
 
     /// It with a fourth component (`float4(v.xyz, w)`).

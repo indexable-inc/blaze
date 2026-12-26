@@ -29,7 +29,14 @@
 //! - Places: every `<Path>` and `<FileRef>` of a shown chat that names one place wherever it is said (absolute, or from
 //!   `~`) is looked at once as its words change (the `fs` feed), so its chip's icon is a folder's when it is a folder
 //!   whatever its name says, and a place that is not there says why as its tooltip ([`App::sync_places`]).
+use super::checks;
+use super::wire::{GhCheckState, GhChecks, GhCi, GhItem, GhKind, GhRef, GhState, PageMeta};
 use super::*;
+use blaze_own::{
+    ABTreeMap, ABTreeSet, Alloc, DropWith, LinearGuard,
+    cap::{String as Said, Vec as CapVec},
+};
+use blaze_text::{Put, PutDisplay, Writes};
 use harness_native_render::inline::{self as vocab, ChipIcon};
 use harness_native_render::markdown::{CHIP_INSET_EM, Inline};
 use harness_native_render::paint::spans_of;
@@ -37,10 +44,6 @@ use harness_native_ui_inline::{Tag, files};
 use harness_native_ui_look_api::Fill;
 use harness_native_ui_node_api::Laid;
 use harness_native_ui_text_api::{Highlight, Icon, InlineHot, InlineLive, InlineMark, InlineState, PageView, Picture};
-use super::checks;
-use super::wire::{GhCheckState, GhChecks, GhCi, GhItem, GhKind, GhRef, GhState, PageMeta};
-use blaze_own::{ABTreeMap, ABTreeSet, Alloc, DropWith, LinearGuard, cap::{String as Said, Vec as CapVec}};
-use blaze_text::{Put, PutDisplay, Writes};
 
 /// Render into the card's capability string while the writer has the app's grant.
 pub(super) struct CardWriter<'a, 'grant> {
@@ -209,7 +212,10 @@ fn vocab_path<'a>(group: &str, name: &str, alloc: Alloc<'a>) -> impl core::ops::
 }
 
 /// The live entities under `ui.inline.live`, by their key, this pass.
-fn live_entities<'w>(root: EntityView<'w>, alloc: Alloc<'static>) -> impl core::ops::Deref<Target = ABTreeMap<'static, Said, EntityView<'w>>> {
+fn live_entities<'w>(
+    root: EntityView<'w>,
+    alloc: Alloc<'static>,
+) -> impl core::ops::Deref<Target = ABTreeMap<'static, Said, EntityView<'w>>> {
     let mut have = LinearGuard::new(ABTreeMap::new_in(alloc), move |map: ABTreeMap<'static, Said, EntityView<'w>>| {
         map.into_iter().for_each(|(key, _)| key.drop_with(alloc));
     });
@@ -230,7 +236,15 @@ impl App {
 
     /// A chat pane's frame for its chips (from `fill_chat_pane`): ask after its pull requests and issues, write what the
     /// link knows into the world, find the chip under the pointer and keep its card.
-    pub(super) fn fill_chat_peek(&self, pv: View<'_>, st: &mut ChatState, t: &Transcript, rows: &[(String, Row)], focused: bool, cwd: &str) {
+    pub(super) fn fill_chat_peek(
+        &self,
+        pv: View<'_>,
+        st: &mut ChatState,
+        t: &Transcript,
+        rows: &[(String, Row)],
+        focused: bool,
+        cwd: &str,
+    ) {
         let w = self.world.world_ref();
         self.ask_github(w, st, t, rows, focused);
         self.sync_live(w);
@@ -311,16 +325,31 @@ impl App {
             let mut seen_places = ABTreeSet::new_in(alloc);
             let mut seen_urls: ABTreeSet<'static, String> = ABTreeSet::new_in(alloc);
             let mut urls = LinearGuard::new(CapVec::new(), move |v: CapVec<Said>| v.drop_with_alloc_elems(alloc));
-            let mut places = LinearGuard::new(CapVec::new(), move |v: CapVec<(String, String, EntityView<'_>)>| v.drop_with(alloc));
+            let mut places =
+                LinearGuard::new(CapVec::new(), move |v: CapVec<(String, String, EntityView<'_>)>| v.drop_with(alloc));
             let mut live = self.peek_live.borrow_mut();
             let live_alloc = live.alloc;
             for (_, r) in rows {
                 // A card's component is asked after as a chip's is.
                 let card = match r {
                     Row::RefCard(src) => Some(Words::at("", src.clone(), true)),
-                    Row::User(..) | Row::Pictures(..) | Row::Prose(_) | Row::Heading(..) | Row::ListItem { .. }
-                    | Row::Quote(_) | Row::Code { .. } | Row::Math(_) | Row::Tool { .. } | Row::Steps(_) | Row::Out(_)
-                    | Row::Grid { .. } | Row::Table(_) | Row::Ui { .. } | Row::Thinking { .. } | Row::Note(_) | Row::Error(_) => None,
+                    Row::User(..)
+                    | Row::Pictures(..)
+                    | Row::Prose(_)
+                    | Row::Heading(..)
+                    | Row::ListItem { .. }
+                    | Row::Quote(_)
+                    | Row::Code { .. }
+                    | Row::Math(_)
+                    | Row::Tool { .. }
+                    | Row::Steps(_)
+                    | Row::Out(_)
+                    | Row::Grid { .. }
+                    | Row::Table(_)
+                    | Row::Ui { .. }
+                    | Row::Thinking { .. }
+                    | Row::Note(_)
+                    | Row::Error(_) => None,
                 };
                 for Words { src, md, .. } in texts(r, self.inline_cx()).into_iter().chain(card) {
                     if !md {
@@ -342,8 +371,8 @@ impl App {
                             }
                             with alloc = alloc { urls.push(said(&url, alloc)) }
                             seen_urls.insert(url);
-                        } else if let Some(place) = vocab::place(w, &tag.tag)
-                            .filter(|place| seen_places.insert(place.0.clone()))
+                        } else if let Some(place) =
+                            vocab::place(w, &tag.tag).filter(|place| seen_places.insert(place.0.clone()))
                         {
                             with alloc = alloc { places.push(place) }
                         }
@@ -401,7 +430,8 @@ impl App {
             let component = component_of(r.kind);
             let state = it.state.and_then(|s| w.try_lookup(&vocab_path(component, state_name(s), alloc)));
             let mark = it.ci.and_then(|c| w.try_lookup(&vocab_path("marks", ci_name(c), alloc)));
-            for (rel, to) in [(w.component::<InlineState>().id().0, state), (w.component::<InlineMark>().id().0, mark)] {
+            for (rel, to) in [(w.component::<InlineState>().id().0, state), (w.component::<InlineMark>().id().0, mark)]
+            {
                 let cur = e.target(rel, 0).map(|t| t.id().0);
                 match to {
                     Some(t) if cur != Some(t.id().0) => _ = e.add((rel, t.id().0)),
@@ -567,14 +597,19 @@ impl App {
                         page_view = Some(view.unwrap_or(PageView { url: url.as_str().into(), key: 0, ready: false }));
                     }
                     Ok(target) => {
-                        let limit = |name| usize::try_from(crate::app::whole(crate::look::width(w, name))).unwrap_or(usize::MAX);
+                        let limit = |name| {
+                            usize::try_from(crate::app::whole(crate::look::width(w, name))).unwrap_or(usize::MAX)
+                        };
                         let n = limit("inline_peek_lines");
                         let entries = limit("inline_peek_entries");
                         let file_alloc = st.peek.alloc;
                         let peeked = &*st.peek.files.get_or_insert_with(target.as_str(), |path| {
                             with alloc = file_alloc { (said(path, file_alloc), peek_place(path, n, entries)) }
                         });
-                        let path = target.split_once(':').filter(|(n, _)| n.parse::<u32>().is_ok()).map_or(target.as_str(), |(_, p)| p);
+                        let path = target
+                            .split_once(':')
+                            .filter(|(n, _)| n.parse::<u32>().is_ok())
+                            .map_or(target.as_str(), |(_, p)| p);
                         // Its icon by what the file system said (a folder's whatever its name), the name's when it said nothing.
                         let kind = match peeked {
                             Peeked::Folder { .. } => files::kind_at(path, true),
@@ -590,7 +625,11 @@ impl App {
                                 lines.push(("body", "hn.PeekMarkdown", Line::Markdown(said(text, alloc))));
                             }
                             Peeked::Text(text) => {
-                                lines.push(("code", "hn.PeekCode", Line::Code { text: said(text, alloc), file: said(path, alloc) }));
+                                lines.push((
+                                    "code",
+                                    "hn.PeekCode",
+                                    Line::Code { text: said(text, alloc), file: said(path, alloc) },
+                                ));
                             }
                             Peeked::Note(note) => lines.push(("why", "hn.PeekMeta", Line::Words(said(note, alloc)))),
                             Peeked::Folder { entries, more } => {
@@ -600,13 +639,19 @@ impl App {
                                 }
                                 lines.push(("entries", "hn.PeekList", Line::Entries(copy)));
                                 if *more > 0 {
-                                    lines.push(("more", "hn.PeekMeta", Line::Words(text_in(alloc, |o| o.int(*more).str(" more")))));
+                                    lines.push((
+                                        "more",
+                                        "hn.PeekMeta",
+                                        Line::Words(text_in(alloc, |o| o.int(*more).str(" more"))),
+                                    ));
                                 }
                             }
                         }
                     }
                     // `TargetError` is harness-native-render's, still on `core::fmt`: its `Display`, named.
-                    Err(why) => lines.push(("why", "hn.PeekMeta", Line::Words(text_in(alloc, |out| out.put_display(&why))))),
+                    Err(why) => {
+                        lines.push(("why", "hn.PeekMeta", Line::Words(text_in(alloc, |out| out.put_display(&why)))))
+                    }
                 }
             }
         }
@@ -657,14 +702,19 @@ impl App {
                 }
             }
             Line::Entries(entries) => {
-                view::for_each(v, "hn.PeekEntry", entries.iter().map(|(k, d, n)| (k.as_str(), (*d, n.as_str()))), |r, (d, n), _| {
-                    if let Some(i) = r.part("icon") {
-                        i.drawing(d);
-                    }
-                    if let Some(l) = r.part("name") {
-                        l.text(n);
-                    }
-                });
+                view::for_each(
+                    v,
+                    "hn.PeekEntry",
+                    entries.iter().map(|(k, d, n)| (k.as_str(), (*d, n.as_str()))),
+                    |r, (d, n), _| {
+                        if let Some(i) = r.part("icon") {
+                            i.drawing(d);
+                        }
+                        if let Some(l) = r.part("name") {
+                            l.text(n);
+                        }
+                    },
+                );
             }
             Line::Favicon { picture, name } => {
                 if let Some(i) = v.part("icon") {
@@ -692,7 +742,9 @@ impl App {
                     c.text(checks);
                 }
                 if let Some(list) = v.part("list") {
-                    view::for_each_of(list, rows.iter().map(|(k, p, r)| (k.as_str(), *p, r)), |rv, r, _| fill_check(rv, r));
+                    view::for_each_of(list, rows.iter().map(|(k, p, r)| (k.as_str(), *p, r)), |rv, r, _| {
+                        fill_check(rv, r)
+                    });
                 }
             }
             Line::Image(path) => set_if(v, Picture { handle: path.as_str().into() }),
@@ -708,12 +760,18 @@ impl App {
             let mut measure = |s: &str, style: &TextStyle, md: bool| paint.width(s, style, md);
             // In the card's type: its body size and line (hn.PeekBody's), a step under its title, for every block's words.
             let body = view::prefab(w, "hn.PeekBody").and_then(|p| p.try_cloned::<&TextStyle>());
-            view::for_each_of(v, rows.iter().enumerate().map(|(k, r)| (blaze_text::text_in(alloc, |o| o.str("b").int(k)), r.prefab(), r)), |row, r, _| {
-                super::fill_row(row, r, &super::RowCtx::nowhere(self.inline_cx()), &mut measure);
-                if let Some(b) = body {
-                    card_type(row.entity(), b);
-                }
-            });
+            view::for_each_of(
+                v,
+                rows.iter()
+                    .enumerate()
+                    .map(|(k, r)| (blaze_text::text_in(alloc, |o| o.str("b").int(k)), r.prefab(), r)),
+                |row, r, _| {
+                    super::fill_row(row, r, &super::RowCtx::nowhere(self.inline_cx()), &mut measure);
+                    if let Some(b) = body {
+                        card_type(row.entity(), b);
+                    }
+                },
+            );
         }
     }
 
@@ -869,7 +927,9 @@ fn breathe(m: View<'_>, on: bool) {
     let e = m.entity();
     match (on, e.has(Breath::id())) {
         (true, false) => {
-            let Some(running) = view::prefab(e.world(), "hn.chat_status.running").and_then(|p| p.try_cloned::<&Breath>()) else {
+            let Some(running) =
+                view::prefab(e.world(), "hn.chat_status.running").and_then(|p| p.try_cloned::<&Breath>())
+            else {
                 eprintln!("harness-native: hn.chat_status.running has no Breath (scene/widgets/chat_status.flecs)");
                 return;
             };
@@ -913,7 +973,10 @@ type Entries = CapVec<(Said, &'static str, Said)>;
 impl<'a> DropWith<Alloc<'a>> for Line {
     fn drop_with(self, alloc: Alloc<'a>) {
         match self {
-            Self::Words(text) | Self::Markdown(text) | Self::Title(text) | Self::Image(text)
+            Self::Words(text)
+            | Self::Markdown(text)
+            | Self::Title(text)
+            | Self::Image(text)
             | Self::Art { name: text, .. } => text.drop_with(alloc),
             Self::Code { text, file } => (text, file).drop_with(alloc),
             Self::Site { glyph, name, .. } => (glyph, name).drop_with(alloc),
@@ -962,7 +1025,8 @@ fn set_if<T: harness_native_flecs::prelude::ComponentId + Clone + PartialEq>(v: 
 /// A GitHub item's card: a header of its icon in its state's ink and `owner/repo #n`, its title, its state and checks
 /// (what is left of them once they are known one by one, their list while it is open), who and how much, its
 /// description's start. Before an answer: asking; after a failure: the error, naming it.
-fn gh_lines(w: WorldRef<'_>, tag: &Tag, r: &GhRef, it: Option<&GhItem>, at: &Checks<'_>, dark: bool, out: &mut Lines) using alloc: Alloc<'_> {
+fn gh_lines(w: WorldRef<'_>, tag: &Tag, r: &GhRef, it: Option<&GhItem>, at: &Checks<'_>, dark: bool, out: &mut Lines)
+using alloc: Alloc<'_> {
     let icon = vocab::icon(w, tag, dark);
     let component = component_of(r.kind);
     let fill_of = |path: &str| w.try_lookup(path).and_then(|e| e.try_cloned::<&Fill>());
@@ -990,7 +1054,10 @@ fn gh_lines(w: WorldRef<'_>, tag: &Tag, r: &GhRef, it: Option<&GhItem>, at: &Che
         let mark = it.ci.and_then(|c| {
             let e = w.try_lookup(&vocab_path("marks", ci_name(c), alloc))?;
             let fill = e.try_cloned::<&Fill>()?;
-            let g = said(e.lookup_child("card")?.try_cloned::<&harness_native_ui_text_api::InlineRef>()?.glyph.as_str(), alloc);
+            let g = said(
+                e.lookup_child("card")?.try_cloned::<&harness_native_ui_text_api::InlineRef>()?.glyph.as_str(),
+                alloc,
+            );
             Some((g, fill))
         });
         // One by one once the daemon has them (asked only while some run or failed); until then the rollup's word.
@@ -1036,7 +1103,8 @@ fn gh_lines(w: WorldRef<'_>, tag: &Tag, r: &GhRef, it: Option<&GhItem>, at: &Che
 
 /// A page's card: a header of its favicon (else `globe`) and its site, its title flush left, its description, its
 /// picture only when it has one, its live view only when a browser host made one; asking, or its error.
-fn page_lines(url: &str, page: Option<&PageMeta>, globe: &ChipIcon, view: Option<&PageView>, out: &mut Lines) using alloc: Alloc<'_> {
+fn page_lines(url: &str, page: Option<&PageMeta>, globe: &ChipIcon, view: Option<&PageView>, out: &mut Lines)
+using alloc: Alloc<'_> {
     let host = harness_native_ui_inline::host(url);
     let Some(p) = page.filter(|p| p.error.is_empty()) else {
         out.push(header(globe, None, said(host, alloc), alloc));

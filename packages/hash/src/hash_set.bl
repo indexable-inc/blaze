@@ -51,11 +51,7 @@ impl<T, S, A: Allocator> Set<T, S, A> {
     /// [`Set::new`], with a refused allocation of `opts.capacity` returned.
     #[inline]
     pub fn try_new(opts: SetOpts<S, A>) -> Result<Self, AllocFailure> {
-        Ok(Set(Map::try_new(MapOpts {
-            hasher: opts.hasher,
-            alloc: opts.alloc,
-            capacity: opts.capacity,
-        })?))
+        Ok(Set(Map::try_new(MapOpts { hasher: opts.hasher, alloc: opts.alloc, capacity: opts.capacity })?))
     }
 }
 
@@ -201,7 +197,13 @@ impl<T: Eq, S: KeyHash<T>, A: Allocator> Set<T, S, A> {
     pub fn try_replace(&mut self, value: T) -> Result<Option<T>, Refused<T>> {
         let Map { table, hasher } = &mut self.0;
         let hash = hasher.hash_for::<T>(&value);
-        match table.find_or_fill(hash, value, |value, (held, ())| *held == *value, |value| (value, ()), by_key(&*hasher))? {
+        match table.find_or_fill(
+            hash,
+            value,
+            |value, (held, ())| *held == *value,
+            |value| (value, ()),
+            by_key(&*hasher),
+        )? {
             (index, Some(value)) => Ok(Some(blaze_own::replace_linear(&mut table.get_mut(index).0, value))),
             (_, None) => Ok(None),
         }
@@ -212,7 +214,13 @@ impl<T: Eq, S: KeyHash<T>, A: Allocator> Set<T, S, A> {
     pub fn get_or_insert(&mut self, value: T) -> &T {
         let Map { table, hasher } = &mut self.0;
         let hash = hasher.hash_for::<T>(&value);
-        match table.find_or_fill(hash, value, |value, (held, ())| *held == *value, |value| (value, ()), by_key(&*hasher)) {
+        match table.find_or_fill(
+            hash,
+            value,
+            |value, (held, ())| *held == *value,
+            |value| (value, ()),
+            by_key(&*hasher),
+        ) {
             Ok((index, _)) => &table.get(index).0,
             Err(refused) => crate::raw::fail(refused.why),
         }
@@ -240,11 +248,7 @@ impl<T: Eq, S: KeyHash<T>, A: Allocator> Set<T, S, A> {
     /// return an element equal to `value` (checked in debug builds); a refused allocation is
     /// a panic naming it.
     #[inline]
-    pub fn get_or_insert_with<Q: ?Sized + Equivalent<T>>(
-        &mut self,
-        value: &Q,
-        make: impl FnOnce(&Q) -> T,
-    ) -> &T
+    pub fn get_or_insert_with<Q: ?Sized + Equivalent<T>>(&mut self, value: &Q, make: impl FnOnce(&Q) -> T) -> &T
     where
         S: KeyHash<Q>,
     {
@@ -280,10 +284,7 @@ impl<T: Eq, S: KeyHash<T>, A: Allocator> Set<T, S, A> {
 
     /// [`Set::get`] of each of `values`, as one batch: [`Map::get_many`]'s group prefetching.
     #[inline]
-    pub fn get_many<Q: ?Sized + Equivalent<T>, const N: usize>(
-        &self,
-        values: [&Q; N],
-    ) -> [Option<&T>; N]
+    pub fn get_many<Q: ?Sized + Equivalent<T>, const N: usize>(&self, values: [&Q; N]) -> [Option<&T>; N]
     where
         S: KeyHash<Q>,
     {
@@ -459,9 +460,7 @@ impl<'a, T, S, A: Allocator> IntoIterator for &'a Set<T, S, A> {
 
 /// `collect()` into a set in an allocator that is `Default` (`Global`); one in a frame is
 /// made with [`Set::from_iter_in`]. The ratchet's, as [`Default`].
-impl<T: Eq, S: KeyHash<T> + Default, A: Allocator + Default> FromIterator<T>
-    for Set<T, S, A>
-{
+impl<T: Eq, S: KeyHash<T> + Default, A: Allocator + Default> FromIterator<T> for Set<T, S, A> {
     #[inline]
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         Set::from_iter_in(iter, A::default())

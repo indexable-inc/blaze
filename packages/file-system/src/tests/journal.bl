@@ -43,7 +43,11 @@ fn a_write_after_the_cursor_is_named_by_the_next_replay() {
     // A write outside the folder is not told for it.
     write_synced(&cx, &fs.root(), &path("other/x.rs"), b"").expect("other/x.rs is written");
     let outside = ws.changes_since(&cx, after.cursor).expect("a replay after a write elsewhere");
-    assert!(outside.files().all(|it| !it.contains("x.rs")), "a write outside ws: {:?}", outside.files().collect::<std::vec::Vec<_>>());
+    assert!(
+        outside.files().all(|it| !it.contains("x.rs")),
+        "a write outside ws: {:?}",
+        outside.files().collect::<std::vec::Vec<_>>()
+    );
 
     std::println!("changes_since: {} name told after a write, {} after none", files.len(), none.events);
 }
@@ -88,7 +92,10 @@ fn no_journal_is_refused_before_any_effect() {
         other => panic!("a world with no journal refuses: {other:?}"),
     }
     let asked = io.asked();
-    assert!(!asked.iter().any(|it| matches!(it, Effect::Journal { .. } | Effect::Unwatch { .. })), "no journal effect was made: {asked:?}");
+    assert!(
+        !asked.iter().any(|it| matches!(it, Effect::Journal { .. } | Effect::Unwatch { .. })),
+        "no journal effect was made: {asked:?}"
+    );
 }
 
 /// A held stream (the journal helper's): a flush names every write made before it, and its
@@ -115,7 +122,10 @@ fn a_held_stream_names_each_write_at_its_flush_as_a_replay_from_its_cursor_does(
     assert!(flushed.contains(&"src/a.rs"), "a write before the flush is named by it: {flushed:?}");
     let replay = ws.changes_since(&cx, first.cursor).expect("a replay from the first flush's cursor");
     for name in replay.files() {
-        assert!(flushed.contains(&name), "{name} is named by the replay from the first flush's cursor but not by the held stream's next flush: {flushed:?}");
+        assert!(
+            flushed.contains(&name),
+            "{name} is named by the replay from the first flush's cursor but not by the held stream's next flush: {flushed:?}"
+        );
     }
 
     let third = held.flush(&cx).expect("a flush with nothing written");
@@ -125,7 +135,10 @@ fn a_held_stream_names_each_write_at_its_flush_as_a_replay_from_its_cursor_does(
     io.asked();
     drop(held);
     let asked = io.asked();
-    assert!(asked.iter().any(|it| matches!(it, Effect::Unwatch { .. })), "a held stream dropped is unwatched: {asked:?}");
+    assert!(
+        asked.iter().any(|it| matches!(it, Effect::Unwatch { .. })),
+        "a held stream dropped is unwatched: {asked:?}"
+    );
 }
 
 /// The driver's root is journaled as any folder (a checkout run from its own folder): a file

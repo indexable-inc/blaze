@@ -23,10 +23,10 @@
 //! at most [`WALK_MAX`] entries. A git that fails for any other reason says why in the menu, naming the directory.
 //! While the index builds the menu says so, and the app is woken when it lands.
 use super::*;
-use harness_native_ui_inline::files;
-use harness_native_ui_view::menu::{self as vmenu, Nav};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::String as CapString};
 use blaze_text::{Writes, text_in};
+use harness_native_ui_inline::files;
+use harness_native_ui_view::menu::{self as vmenu, Nav};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -230,7 +230,9 @@ pub(super) fn rank(places: &[Place], q: &str) -> Vec<Place> {
         return top.into_iter().take(ROWS).cloned().collect();
     }
     let mut hits: Vec<(i64, &Place)> = places.iter().filter_map(|p| Some((score(q, &p.path)?, p))).collect(); // alloc: the matches, once per query
-    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.len().cmp(&b.1.path.len())).then_with(|| a.1.path.cmp(&b.1.path)));
+    hits.sort_by(|a, b| {
+        b.0.cmp(&a.0).then_with(|| a.1.path.len().cmp(&b.1.path.len())).then_with(|| a.1.path.cmp(&b.1.path))
+    });
     hits.into_iter().take(ROWS).map(|(_, p)| p.clone()).collect()
 }
 
@@ -337,7 +339,11 @@ fn read_preview(path: &str, lines: usize, cols: usize, entries: usize) -> Previe
                 if i > 0 {
                     cut.push('\n');
                 }
-                for c in l.chars().flat_map(|c| if c == '\t' { [' '; 4].into_iter().take(4) } else { [c; 4].into_iter().take(1) }).take(cols) {
+                for c in l
+                    .chars()
+                    .flat_map(|c| if c == '\t' { [' '; 4].into_iter().take(4) } else { [c; 4].into_iter().take(1) })
+                    .take(cols)
+                {
                     cut.push(c);
                 }
             }
@@ -363,7 +369,9 @@ impl Mention {
             return false;
         }
         let fixed = q.starts_with('/') || q.starts_with('~');
-        let (index, error, rev) = if fixed { (None, None, 0) } else {
+        let (index, error, rev) = if fixed {
+            (None, None, 0)
+        } else {
             match index_of(dir, wake) {
                 Some((p, e, r)) => (Some(p), e, r),
                 None => (None, None, 0),
@@ -386,7 +394,9 @@ impl Mention {
                 (None, None) => (Vec::new(), Some(format!("Indexing {dir}\u{2026}"))),
                 (Some(p), None) => {
                     let r = rank(&p, q);
-                    let note = r.is_empty().then(|| if q.is_empty() { "Empty folder".to_owned() } else { "No matches".to_owned() });
+                    let note = r
+                        .is_empty()
+                        .then(|| if q.is_empty() { "Empty folder".to_owned() } else { "No matches".to_owned() });
                     (r, note)
                 }
             }
@@ -427,7 +437,11 @@ impl App {
         let hovered = w.entity_named(APP).target(Hovered::id(), 0);
         let items_id = items.id();
         let under = hovered
-            .and_then(|h| core::iter::successors(Some(h), |n| n.parent()).take(16).find(|n| n.parent().is_some_and(|p| p.id() == items_id)))
+            .and_then(|h| {
+                core::iter::successors(Some(h), |n| n.parent())
+                    .take(16)
+                    .find(|n| n.parent().is_some_and(|p| p.id() == items_id))
+            })
             .and_then(|row| row.name().strip_prefix('r').and_then(|i| i.parse::<usize>().ok()))
             .filter(|&i| i < m.rows.len());
         m.nav.pointer(under);
@@ -439,7 +453,8 @@ impl App {
                 vmenu::light(v.entity(), hot == Some(i));
                 v.action(&format!("chat:mention:{sid}:{i}"));
                 let trimmed = p.path.trim_end_matches('/');
-                let (folder, name) = trimmed.rfind('/')
+                let (folder, name) = trimmed
+                    .rfind('/')
                     .and_then(|k| p.path.get(..=k).zip(p.path.get(k + 1..)))
                     .unwrap_or(("", p.path.as_str()));
                 if let Some(icon) = v.part("lead").and_then(|l| l.part("icon")) {
@@ -481,16 +496,22 @@ impl App {
         let preview = match (p, real.as_deref()) {
             (Some(p), Some(real)) => {
                 // As many as fit under the path: more would push the box's words up over it.
-                let fit = |h: f32| usize::try_from(crate::app::whole((look.image_h / h.max(1.0)).max(1.0))).unwrap_or(usize::MAX);
-                let (lines, cols, entries) = (fit(look.line), usize::try_from(look.cols).unwrap_or(usize::MAX), fit(look.entry));
+                let fit = |h: f32| {
+                    usize::try_from(crate::app::whole((look.image_h / h.max(1.0)).max(1.0))).unwrap_or(usize::MAX)
+                };
+                let (lines, cols, entries) =
+                    (fit(look.line), usize::try_from(look.cols).unwrap_or(usize::MAX), fit(look.entry));
                 let cache = m.previews.get_or_insert_with(|| {
                     let release: fn(PreviewCache) = drop_previews;
                     LinearGuard::new((HashMap::new(), self.alloc), release)
                 });
                 let alloc = cache.1;
-                Some(&*cache.0.entry(p.path.clone()).or_insert_with(|| {
-                    with alloc = alloc { read_preview(real, lines, cols, entries) }
-                }))
+                Some(
+                    &*cache
+                        .0
+                        .entry(p.path.clone())
+                        .or_insert_with(|| with alloc = alloc { read_preview(real, lines, cols, entries) }),
+                )
             }
             (None, _) | (Some(_), None) => None,
         };
@@ -504,7 +525,10 @@ impl App {
         });
         let more = match &preview {
             Some(Preview::Peeked(Peeked::Folder { more, .. })) if *more > 0 => Some(("more", "hn.PeekMeta", None)),
-            Some(Preview::Image { .. } | Preview::Peeked(Peeked::Folder { .. } | Peeked::Text(_) | Peeked::Note(_))) | None => None,
+            Some(
+                Preview::Image { .. } | Preview::Peeked(Peeked::Folder { .. } | Peeked::Text(_) | Peeked::Note(_)),
+            )
+            | None => None,
         };
         view::for_each_of(pane, head.into_iter().chain(body).chain(more), |v, pv, _| match pv {
             None if v.entity().name() == "head" => _ = v.text(p.map_or("", |p| p.path.as_str())),
@@ -545,14 +569,19 @@ impl App {
             }
             Some(Preview::Peeked(Peeked::Note(n))) => _ = v.text(n),
             Some(Preview::Peeked(Peeked::Folder { entries, .. })) => {
-                view::for_each(v, "hn.PeekEntry", entries.iter().map(|(k, d, n)| (k.as_str(), (*d, n.as_str()))), |r, (d, n), _| {
-                    if let Some(i) = r.part("icon") {
-                        i.drawing(d);
-                    }
-                    if let Some(l) = r.part("name") {
-                        l.text(n);
-                    }
-                });
+                view::for_each(
+                    v,
+                    "hn.PeekEntry",
+                    entries.iter().map(|(k, d, n)| (k.as_str(), (*d, n.as_str()))),
+                    |r, (d, n), _| {
+                        if let Some(i) = r.part("icon") {
+                            i.drawing(d);
+                        }
+                        if let Some(l) = r.part("name") {
+                            l.text(n);
+                        }
+                    },
+                );
             }
         });
     }
@@ -657,16 +686,33 @@ mod tests {
 
     #[test]
     fn a_name_beats_a_path_and_a_start_beats_a_middle() {
-        let p = places(&[concat!("docs/", "main/notes.md"), "src/main.rs", "src/domain.rs", "src/", "docs/", "docs/main/"]);
+        let p =
+            places(&[concat!("docs/", "main/notes.md"), "src/main.rs", "src/domain.rs", "src/", "docs/", "docs/main/"]);
         let r = rank(&p, "main");
         assert_eq!(r[0].path, "src/main.rs", "{r:?}");
-        assert!(r.iter().position(|x| x.path == "src/domain.rs") > r.iter().position(|x| x.path == "docs/main/"), "{r:?}");
+        assert!(
+            r.iter().position(|x| x.path == "src/domain.rs") > r.iter().position(|x| x.path == "docs/main/"),
+            "{r:?}"
+        );
         assert_eq!(rank(&p, "zzz"), vec![]);
         let top = rank(&p, "");
-        assert_eq!(top.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(), ["docs/", "src/"], "the directory's own, folders first");
-        let p = places(&["harness-native-ui-state-api/", "rustfmt.toml", "icons/files/rust.svg", "harness-native-render/icons/files/ruby.svg"]);
+        assert_eq!(
+            top.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(),
+            ["docs/", "src/"],
+            "the directory's own, folders first"
+        );
+        let p = places(&[
+            "harness-native-ui-state-api/",
+            "rustfmt.toml",
+            "icons/files/rust.svg",
+            "harness-native-render/icons/files/ruby.svg",
+        ]);
         let r = rank(&p, "rus");
-        assert_eq!(r.last().map(|x| x.path.as_str()), Some("harness-native-ui-state-api/"), "letters strewn about rank last: {r:?}");
+        assert_eq!(
+            r.last().map(|x| x.path.as_str()),
+            Some("harness-native-ui-state-api/"),
+            "letters strewn about rank last: {r:?}"
+        );
     }
 
     #[test]

@@ -17,8 +17,13 @@ pub(crate) fn mail_of(msg: Msg, alloc: Alloc<'static>) -> Mail {
                 Answer::RunsFound => Mail::RunsFound(rows),
             }
         }
-        plain @ (Msg::Link(_) | Msg::Refused(_) | Msg::RunsPageFailed { .. } | Msg::Data { .. }
-        | Msg::Exit { .. } | Msg::Detached { .. } | Msg::RunData { .. }) => Mail::Plain(plain),
+        plain @ (Msg::Link(_)
+        | Msg::Refused(_)
+        | Msg::RunsPageFailed { .. }
+        | Msg::Data { .. }
+        | Msg::Exit { .. }
+        | Msg::Detached { .. }
+        | Msg::RunData { .. }) => Mail::Plain(plain),
     }
 }
 

@@ -73,12 +73,7 @@ struct ResizeCase {
     cursor: Option<(usize, usize)>,
 }
 
-const fn case(
-    name: &'static str,
-    at: &'static str,
-    size: (u16, u16),
-    input: &'static str,
-) -> ResizeCase {
+const fn case(name: &'static str, at: &'static str, size: (u16, u16), input: &'static str) -> ResizeCase {
     ResizeCase {
         name,
         at,
@@ -104,22 +99,22 @@ fn run(cases: &[ResizeCase]) {
         let got = text(&t);
         let all = all_text(&t);
         let at = cursor(&t);
-        let bad =
-            got != c.text || c.all.is_some_and(|a| a != all) || c.cursor.is_some_and(|x| x != at);
+        let bad = got != c.text || c.all.is_some_and(|a| a != all) || c.cursor.is_some_and(|x| x != at);
         if bad {
             failed.push(alloc::format!(
                 "{} ({}):\n  text   {:?}\n  wanted {:?}\n  all    {:?}\n  wanted {:?}\n  cursor {:?}, wanted {:?}",
-                c.name, c.at, got, c.text, all, c.all, at, c.cursor
+                c.name,
+                c.at,
+                got,
+                c.text,
+                all,
+                c.all,
+                at,
+                c.cursor
             ));
         }
     }
-    assert!(
-        failed.is_empty(),
-        "{} of {} cases failed:\n{}",
-        failed.len(),
-        cases.len(),
-        failed.join("\n")
-    );
+    assert!(failed.is_empty(), "{} of {} cases failed:\n{}", failed.len(), cases.len(), failed.join("\n"));
 }
 
 const LINES3: &str = "1ABCD\r\n2EFGH\r\n3IJKL";
@@ -182,23 +177,13 @@ fn resize_without_reflow() {
             reflow: false,
             to: (7, 10),
             text: "1ABCD\n2EFGH\n3IJKL\n4ABCD\n5EFGH",
-            ..case(
-                "resize (no reflow) more rows with scrollback cursor end",
-                "Screen.zig:6539",
-                (7, 3),
-                LINES5,
-            )
+            ..case("resize (no reflow) more rows with scrollback cursor end", "Screen.zig:6539", (7, 3), LINES5)
         },
         ResizeCase {
             reflow: false,
             to: (7, 2),
             text: "4ABCD\n5EFGH",
-            ..case(
-                "resize (no reflow) less rows with scrollback",
-                "Screen.zig:6556",
-                (7, 3),
-                LINES5,
-            )
+            ..case("resize (no reflow) less rows with scrollback", "Screen.zig:6556", (7, 3), LINES5)
         },
         ResizeCase {
             reflow: false,
@@ -216,12 +201,7 @@ fn resize_without_reflow() {
             reflow: false,
             to: (2, 10),
             text: "1A\n2B\n3C\n4E\n5F\n6G",
-            ..case(
-                "resize (no reflow) more rows with soft wrapping",
-                "Screen.zig:6599",
-                (2, 3),
-                "1A2B\r\n3C4E\r\n5F6G",
-            )
+            ..case("resize (no reflow) more rows with soft wrapping", "Screen.zig:6599", (2, 3), "1A2B\r\n3C4E\r\n5F6G")
         },
         ResizeCase {
             reflow: false,
@@ -229,12 +209,7 @@ fn resize_without_reflow() {
             text: "6\n7\n8",
             all: Some("1\n2\n3\n4\n5\n6\n7\n8"),
             cursor: Some((1, 2)),
-            ..case(
-                "resize (no reflow) more cols with scrollback scrolled up",
-                "Screen.zig:6786",
-                (5, 3),
-                DIGITS8,
-            )
+            ..case("resize (no reflow) more cols with scrollback scrolled up", "Screen.zig:6786", (5, 3), DIGITS8)
         },
         ResizeCase {
             reflow: false,
@@ -242,23 +217,13 @@ fn resize_without_reflow() {
             text: "6\n7\n8",
             all: Some("1\n2\n3\n4\n5\n6\n7\n8"),
             cursor: Some((1, 2)),
-            ..case(
-                "resize (no reflow) less cols with scrollback scrolled up",
-                "Screen.zig:6819",
-                (5, 3),
-                DIGITS8,
-            )
+            ..case("resize (no reflow) less cols with scrollback scrolled up", "Screen.zig:6819", (5, 3), DIGITS8)
         },
         ResizeCase {
             to: (3, 3),
             text: "1AB\n2EF\n3IJ",
             cursor: Some((0, 0)),
-            ..case(
-                "resize less cols no reflow",
-                "Screen.zig:7437",
-                (5, 3),
-                "1AB\r\n2EF\r\n3IJ\x1b[H",
-            )
+            ..case("resize less cols no reflow", "Screen.zig:7437", (5, 3), "1AB\r\n2EF\r\n3IJ\x1b[H")
         },
     ]);
 }
@@ -293,23 +258,13 @@ fn resize_rows() {
             to: (5, 1),
             text: "3IJKL",
             cursor: Some((0, 0)),
-            ..case(
-                "resize less rows no scrollback",
-                "Screen.zig:7272",
-                (5, 3),
-                "1ABCD\r\n2EFGH\r\n3IJKL\x1b[H",
-            )
+            ..case("resize less rows no scrollback", "Screen.zig:7272", (5, 3), "1ABCD\r\n2EFGH\r\n3IJKL\x1b[H")
         },
         ResizeCase {
             to: (5, 1),
             text: "3IJKL",
             cursor: Some((1, 0)),
-            ..case(
-                "resize less rows moving cursor",
-                "Screen.zig:7303",
-                (5, 3),
-                "1ABCD\r\n2EFGH\r\n3IJKL\x1b[3;2H",
-            )
+            ..case("resize less rows moving cursor", "Screen.zig:7303", (5, 3), "1ABCD\r\n2EFGH\r\n3IJKL\x1b[3;2H")
         },
         ResizeCase {
             to: (5, 1),
@@ -412,23 +367,13 @@ fn resize_more_cols_reflows() {
             all: Some("1ABC\n2DEF\n3ABC\n4DEF"),
             text: "2DEF\n3ABC\n4DEF",
             cursor: Some((2, 2)),
-            ..case(
-                "resize more cols with reflow",
-                "Screen.zig:7198",
-                (2, 3),
-                "1ABC\r\n2DEF\r\n3ABC\r\n4DEF\x1b[3;1H",
-            )
+            ..case("resize more cols with reflow", "Screen.zig:7198", (2, 3), "1ABC\r\n2DEF\r\n3ABC\r\n4DEF\x1b[3;1H")
         },
         ResizeCase {
             to: (5, 10),
             text: "1A2B\n3C4D",
             cursor: Some((3, 1)),
-            ..case(
-                "resize more rows and cols with wrapping",
-                "Screen.zig:7239",
-                (2, 4),
-                "1A2B\r\n3C4D",
-            )
+            ..case("resize more rows and cols with wrapping", "Screen.zig:7239", (2, 4), "1A2B\r\n3C4D")
         },
     ]);
 }
@@ -440,12 +385,7 @@ fn resize_less_cols_reflows() {
             to: (3, 3),
             text: "1AB\nCD",
             cursor: Some((1, 1)),
-            ..case(
-                "resize less cols with reflow but row space",
-                "Screen.zig:7466",
-                (5, 3),
-                "1ABCD\x1b[1;5H",
-            )
+            ..case("resize less cols with reflow but row space", "Screen.zig:7466", (5, 3), "1ABCD\x1b[1;5H")
         },
         ResizeCase {
             to: (3, 3),
@@ -471,12 +411,7 @@ fn resize_less_cols_reflows() {
         ResizeCase {
             to: (3, 3),
             text: "ABC\nD5E\nFGH",
-            ..case(
-                "resize less cols with reflow previously wrapped",
-                "Screen.zig:7552",
-                (5, 3),
-                "3IJKL4ABCD5EFGH",
-            )
+            ..case("resize less cols with reflow previously wrapped", "Screen.zig:7552", (5, 3), "3IJKL4ABCD5EFGH")
         },
         ResizeCase {
             to: (3, 3),
@@ -526,12 +461,7 @@ fn resize_less_cols_reflows() {
         ResizeCase {
             to: (1, 1),
             text: "",
-            ..case(
-                "resize less cols to eliminate wide char",
-                "Screen.zig:7791",
-                (2, 1),
-                "\u{1F600}",
-            )
+            ..case("resize less cols to eliminate wide char", "Screen.zig:7791", (2, 1), "\u{1F600}")
         },
         ResizeCase {
             to: (2, 3),
@@ -541,12 +471,7 @@ fn resize_less_cols_reflows() {
         ResizeCase {
             to: (1, 2),
             text: "",
-            ..case(
-                "resize less cols to eliminate wide char with row space",
-                "Screen.zig:7865",
-                (2, 2),
-                "\u{1F600}",
-            )
+            ..case("resize less cols to eliminate wide char with row space", "Screen.zig:7865", (2, 2), "\u{1F600}")
         },
         ResizeCase {
             to: (25, 7),
@@ -563,12 +488,7 @@ fn resize_less_cols_reflows() {
             to: (5, 3),
             text: "abc",
             cursor: Some((4, 1)),
-            ..case(
-                "resize less cols reflows cursor after empty cells",
-                "Screen.zig:7915",
-                (10, 3),
-                "abc\x1b[6C",
-            )
+            ..case("resize less cols reflows cursor after empty cells", "Screen.zig:7915", (10, 3), "abc\x1b[6C")
         },
     ]);
 }
@@ -579,32 +499,17 @@ fn resize_wide_spacer_heads() {
         ResizeCase {
             to: (4, 2),
             text: "  \u{1F600}",
-            ..case(
-                "resize more cols with wide spacer head",
-                "Screen.zig:7933",
-                (3, 2),
-                "  \u{1F600}",
-            )
+            ..case("resize more cols with wide spacer head", "Screen.zig:7933", (3, 2), "  \u{1F600}")
         },
         ResizeCase {
             to: (8, 2),
             text: "xxxyy\u{1F600}",
-            ..case(
-                "resize more cols with wide spacer head multiple lines",
-                "Screen.zig:7986",
-                (3, 3),
-                "xxxyy\u{1F600}",
-            )
+            ..case("resize more cols with wide spacer head multiple lines", "Screen.zig:7986", (3, 3), "xxxyy\u{1F600}")
         },
         ResizeCase {
             to: (3, 2),
             text: "xx\n\u{1F600}",
-            ..case(
-                "resize more cols requiring a wide spacer head",
-                "Screen.zig:8037",
-                (2, 2),
-                "xx\u{1F600}",
-            )
+            ..case("resize more cols requiring a wide spacer head", "Screen.zig:8037", (2, 2), "xx\u{1F600}")
         },
     ]);
     // The cells, as ghostty's tests check them.
@@ -664,12 +569,7 @@ fn resize_more_cols_no_reflow_preserves_semantic_prompt() {
     assert_eq!(prompts, [RowPrompt::None, RowPrompt::Prompt, RowPrompt::None]);
 }
 
-fn screen_resize(
-    t: &mut crate::terminal::Terminal<'_>,
-    cols: usize,
-    rows: usize,
-    how: PromptRedraw,
-) {
+fn screen_resize(t: &mut crate::terminal::Terminal<'_>, cols: usize, rows: usize, how: PromptRedraw) {
     t.screen_mut().resize(Resize { cols, rows, reflow: true, prompt_redraw: how });
 }
 
@@ -787,12 +687,7 @@ fn resize_rejects_unrepresentable_page_before_mutating_cells() {
 fn oversized_grid_and_outside_coordinates_leave_real_cells_alone() {
     let mut t = fed(4, 2, b"abc");
     let s = t.screen_mut();
-    s.resize(Resize {
-        cols: 8192,
-        rows: 8192,
-        reflow: true,
-        prompt_redraw: PromptRedraw::False,
-    });
+    s.resize(Resize { cols: 8192, rows: 8192, reflow: true, prompt_redraw: PromptRedraw::False });
     assert_eq!((s.cols(), s.rows()), (4, 2));
     assert_eq!(s.stats.alloc_failed, 1);
     s.pages.row_mut(usize::MAX).wrap = true;

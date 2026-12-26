@@ -18,12 +18,7 @@ pub const BLOOM_WORDS_UVEC4: usize = 2;
 /// Uses a Murmur3-style 32-bit bijective finalizer over the packed 24-bit trigram.
 #[inline]
 pub const fn trigram_bits(b0: u8, b1: u8, b2: u8) -> (u32, u32) {
-    let tri = u32::from_le_bytes([
-        b0.to_ascii_lowercase(),
-        b1.to_ascii_lowercase(),
-        b2.to_ascii_lowercase(),
-        0,
-    ]);
+    let tri = u32::from_le_bytes([b0.to_ascii_lowercase(), b1.to_ascii_lowercase(), b2.to_ascii_lowercase(), 0]);
 
     let mut h = tri.wrapping_mul(0x9e37_79b1);
     h ^= h >> 16;

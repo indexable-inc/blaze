@@ -1,7 +1,7 @@
 //! `vtdump COLS ROWS < bytes`: feed bytes into a fresh terminal and print its screen text, then every cell that is
 //! not plain, and the cursor. For checking attach snapshots by hand. A driver: std's args, stdin and stdout.
-use std::io::{self, BufRead};
 use blaze_own::{DropWith, LinearGuard, cap, replace_linear};
+use std::io::{self, BufRead};
 
 use harness_vt::{Term, TermError, TermOpts};
 
@@ -11,8 +11,10 @@ fn main() -> io::Result<()> {
     let alloc = heap.alloc();
     let mut args = std::env::args().skip(1);
     let mut dimension = || {
-        args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "usage: vtdump COLS ROWS"))?
-            .parse::<u16>().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+        args.next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "usage: vtdump COLS ROWS"))?
+            .parse::<u16>()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
     };
     let cols = dimension()?;
     let rows = dimension()?;
@@ -54,6 +56,13 @@ fn main() -> io::Result<()> {
         }
     }
     let c = t.cursor();
-    println!("cursor={},{} visible={} decscusr={}\ntitle={:?}", c.x, c.y, c.visible, c.decscusr(), guard(t.title_in(alloc).map_err(refused)?).as_str());
+    println!(
+        "cursor={},{} visible={} decscusr={}\ntitle={:?}",
+        c.x,
+        c.y,
+        c.visible,
+        c.decscusr(),
+        guard(t.title_in(alloc).map_err(refused)?).as_str()
+    );
     Ok(())
 }

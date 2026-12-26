@@ -24,7 +24,9 @@ impl Play {
         let closing = id == 408;
         let current = 400 + self.game;
         if closing {
-            if !self.active { return Ok(()); }
+            if !self.active {
+                return Ok(());
+            }
             if event.clicked {
                 // Back will send another event with the actual destination.
                 if self.pushed && event.marked {
@@ -33,17 +35,27 @@ impl Play {
                 out.write_str(r#"<template data-target="html" data-history="clear"></template>"#)?;
             }
         } else {
-            if !(400..=406).contains(&id) || self.active && id == current { return Ok(()); }
+            if !(400..=406).contains(&id) || self.active && id == current {
+                return Ok(());
+            }
             if event.clicked {
                 let action = if self.active { "replace" } else { "push" };
-                if !self.active { self.pushed = true; }
-                write!(out, r##"<template data-target="#cards [data-control='{id}']" data-history="{action}"></template>"##)?;
+                if !self.active {
+                    self.pushed = true;
+                }
+                write!(
+                    out,
+                    r##"<template data-target="#cards [data-control='{id}']" data-history="{action}"></template>"##
+                )?;
             }
         }
         if !event.still && (closing || !self.active) {
             let card = if closing { current } else { id };
             let direction = if closing { "reverse" } else { "normal" };
-            write!(out, r##"<template data-target="#play .drawing" data-from="#cards [data-control='{card}'] .stage" data-zoom="{direction}"></template>"##)?;
+            write!(
+                out,
+                r##"<template data-target="#play .drawing" data-from="#cards [data-control='{card}'] .stage" data-zoom="{direction}"></template>"##
+            )?;
         }
         self.control(mut *out, mut games, id, event.touch, t)
     }
@@ -54,28 +66,43 @@ impl Play {
             return Ok(());
         }
         if id == 408 {
-            if !self.active { return Ok(()); }
+            if !self.active {
+                return Ok(());
+            }
             self.active = false;
             page_games::clear_input(mut games, self.game);
             out.write_str(r##"<template data-target="#page" data-remove="inert"></template><template data-target="#play" data-attr="inert"></template><template data-target="#play,#word" data-remove="class"></template><template data-target="#score span"></template>"##)?;
-            return write!(out, r##"<template data-target="#cards [data-control='{}']" data-focus></template>"##, 400 + self.game);
+            return write!(
+                out,
+                r##"<template data-target="#cards [data-control='{}']" data-focus></template>"##,
+                400 + self.game
+            );
         }
         if id == 407 {
             page_games::reset(mut games, self.game);
         } else {
             let game = id.wrapping_sub(400);
-            let Some(&(name, keys, finger)) = TIPS.get(game as usize) else { return Ok(()); };
-            if self.active && self.game == game { return Ok(()); }
+            let Some(&(name, keys, finger)) = TIPS.get(game as usize) else {
+                return Ok(());
+            };
+            if self.active && self.game == game {
+                return Ok(());
+            }
             self.active = true;
             self.game = game;
             self.touch = touch;
             self.hint_until = t + 3.2;
             page_games::clear_input(mut games, self.game);
-            if page_games::lost(games, self.game) { page_games::reset(mut games, self.game); }
+            if page_games::lost(games, self.game) {
+                page_games::reset(mut games, self.game);
+            }
             let tip = if touch { finger } else { keys };
             let back = page_games::back(self.game);
             let hidden = if self.game == 4 { "data-attr" } else { "data-remove" };
-            write!(out, r##"<template data-target="#play" data-attr="style">--back:{back}</template><template data-target="#play" data-attr="aria-label">{name}</template><template data-target="#index button" data-remove="aria-current"></template><template data-target="#index [data-control='{id}']" data-attr="aria-current">true</template><template data-target="#score,#again" {hidden}="hidden"></template><template data-target="#play" data-remove="inert"></template><template data-target="#page" data-attr="inert"></template><template data-target="#word"><span>{tip}</span></template>"##)?;
+            write!(
+                out,
+                r##"<template data-target="#play" data-attr="style">--back:{back}</template><template data-target="#play" data-attr="aria-label">{name}</template><template data-target="#index button" data-remove="aria-current"></template><template data-target="#index [data-control='{id}']" data-attr="aria-current">true</template><template data-target="#score,#again" {hidden}="hidden"></template><template data-target="#play" data-remove="inert"></template><template data-target="#page" data-attr="inert"></template><template data-target="#word"><span>{tip}</span></template>"##
+            )?;
         }
         self.overlay(mut *out, games, t)?;
         out.write_str(r##"<template data-target="#play .drawing" data-attr="tabindex">-1</template><template data-target="#play .drawing" data-focus></template>"##)
@@ -86,19 +113,38 @@ impl Play {
         let night = if matches!(n, 2 | 3 | 4 | 6) { " night" } else { "" };
         let score = page_games::score(games, n);
         let lost = page_games::lost(games, n);
-        if lost { self.hint_until = 0.0; }
+        if lost {
+            self.hint_until = 0.0;
+        }
         let dim = if lost { " lost" } else { "" };
-        let word = if lost { "end" } else if t < self.hint_until { "on" } else { "" };
-        write!(out, r##"<template data-target="#play" data-attr="class">on open{night}{dim}</template><template data-target="#word" data-attr="class">{word}</template><template data-target="#score span">"##)?;
+        let word = if lost {
+            "end"
+        } else if t < self.hint_until {
+            "on"
+        } else {
+            ""
+        };
+        write!(
+            out,
+            r##"<template data-target="#play" data-attr="class">on open{night}{dim}</template><template data-target="#word" data-attr="class">{word}</template><template data-target="#score span">"##
+        )?;
         if n == 5 {
-            if page_games::lap_complete(games) { write!(out, "{}.{:02} s", score / 100, score % 100)?; }
-            else { write!(out, "{}.{}", (score + 5) / 100, (score + 5) / 10 % 10)?; }
-        } else if n != 4 { write!(out, "{score}")?; }
+            if page_games::lap_complete(games) {
+                write!(out, "{}.{:02} s", score / 100, score % 100)?;
+            } else {
+                write!(out, "{}.{}", (score + 5) / 100, (score + 5) / 10 % 10)?;
+            }
+        } else if n != 4 {
+            write!(out, "{score}")?;
+        }
         out.write_str("</template>")?;
         if lost {
             write!(out, r##"<template data-target="#word"><em>{score}</em><span>"##)?;
-            if page_games::record(games,n) { out.write_str("New best")?; }
-            else { write!(out, "Best · {}", page_games::best(games,n))?; }
+            if page_games::record(games, n) {
+                out.write_str("New best")?;
+            } else {
+                write!(out, "Best · {}", page_games::best(games, n))?;
+            }
             let tap = if self.touch { "Tap" } else { "Click" };
             write!(out, "</span><span>{tap} to play again</span></template>")?;
         }

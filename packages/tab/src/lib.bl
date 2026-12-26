@@ -144,12 +144,8 @@ impl Limits {
     };
 
     /// Least legal value of each cap.
-    pub const SMALLEST: Limits = Limits {
-        most_bytes: 1,
-        most_depth: 1,
-        most_number_len: 1,
-        duplicates: Duplicates::Refuse,
-    };
+    pub const SMALLEST: Limits =
+        Limits { most_bytes: 1, most_depth: 1, most_number_len: 1, duplicates: Duplicates::Refuse };
 
     /// Alias for [`Limits::SHIPPED`].
     pub const DEFAULT: Limits = Limits::SHIPPED;
@@ -313,7 +309,9 @@ impl<A: Allocator> fmt::Display for ReadError<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.path.is_empty() {
             true => write!(f, "{} at byte {} ({}:{})", self.what, self.at, self.line, self.col),
-            false => write!(f, "{} at byte {} ({}:{}) [{}]", self.what, self.at, self.line, self.col, self.path.as_str()),
+            false => {
+                write!(f, "{} at byte {} ({}:{}) [{}]", self.what, self.at, self.line, self.col, self.path.as_str())
+            }
         }
     }
 }
@@ -331,7 +329,10 @@ impl<A: Allocator> core::error::Error for ReadError<A> {}
 pub fn line_col(text: &[u8], at: usize) -> (usize, usize) {
     let (prefix, _) = text.split_at(at.min(text.len()));
     let line = prefix.split(|&b| b == b'\n').count();
-    let col = prefix.iter().copied().rev()
+    let col = prefix
+        .iter()
+        .copied()
+        .rev()
         .take_while(|&b| b != b'\n')
         .filter(|&b| b & 0xC0 != 0x80)
         .chain(core::iter::once(0))

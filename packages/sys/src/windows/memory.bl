@@ -469,12 +469,16 @@ pub unsafe fn virtual_alloc(
 
 /// `VirtualAllocExNuma` in this process, at an address the system chooses: a new range whose
 /// pages come from NUMA node `node` when first touched.
-pub fn virtual_alloc_numa(bytes: usize, kind: Allocation, protect: Protect, node: u32) -> Result<NonNull<c_void>, WinError> {
+pub fn virtual_alloc_numa(
+    bytes: usize,
+    kind: Allocation,
+    protect: Protect,
+    node: u32,
+) -> Result<NonNull<c_void>, WinError> {
     // SAFETY: a null address makes a new range nothing else refers to, so no reference can be
     // affected; the process is this one (its pseudo-handle).
-    let base = unsafe {
-        VirtualAllocExNuma(CURRENT_PROCESS, core::ptr::null(), bytes, kind.bits(), protect.bits(), node)
-    };
+    let base =
+        unsafe { VirtualAllocExNuma(CURRENT_PROCESS, core::ptr::null(), bytes, kind.bits(), protect.bits(), node) };
     NonNull::new(base).ok_or_else(WinError::last)
 }
 
@@ -522,19 +526,13 @@ pub unsafe fn virtual_protect(
 pub fn create_file_mapping_read_only(file: Handle) -> Result<Handle, WinError> {
     // SAFETY: null security attributes and null name create an unnamed mapping over `file` with
     // size 0 (the file's current length).
-    let mapping = unsafe {
-        CreateFileMappingW(file, core::ptr::null(), PAGE_READONLY, 0, 0, core::ptr::null())
-    };
+    let mapping = unsafe { CreateFileMappingW(file, core::ptr::null(), PAGE_READONLY, 0, 0, core::ptr::null()) };
     if mapping.is_null() { Err(WinError::last()) } else { Ok(mapping) }
 }
 
 /// `MapViewOfFile`: maps a read-only view of `mapping` starting at `offset` (`bytes == 0` maps to
 /// the end of the mapping). `offset` must be a multiple of the system allocation granularity.
-pub fn map_view_read_only(
-    mapping: Handle,
-    offset: u64,
-    bytes: usize,
-) -> Result<NonNull<c_void>, WinError> {
+pub fn map_view_read_only(mapping: Handle, offset: u64, bytes: usize) -> Result<NonNull<c_void>, WinError> {
     map_view_with_access(mapping, FILE_MAP_READ, offset, bytes)
 }
 
@@ -577,8 +575,6 @@ pub fn map_view_with_access(
     let hi = u32::from_le_bytes([b4, b5, b6, b7]);
     // SAFETY: `MapViewOfFile` creates a fresh view at an OS-chosen address; invalid handles or
     // misaligned offsets return null with `GetLastError` set.
-    let view = unsafe {
-        MapViewOfFile(mapping, access, hi, lo, bytes)
-    };
+    let view = unsafe { MapViewOfFile(mapping, access, hi, lo, bytes) };
     NonNull::new(view.Value).ok_or_else(WinError::last)
 }

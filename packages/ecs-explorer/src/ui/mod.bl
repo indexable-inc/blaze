@@ -209,8 +209,9 @@ impl<'a> ExplorerApp<'a> {
         let Ok(val) = blaze_json::read_in(bytes, JsonLimits::SHIPPED, alloc) else {
             return false;
         };
-        let Some(entities) = val.as_map().and_then(|m| m.get("entities")).and_then(Value::as_list)
-        else { return false };
+        let Some(entities) = val.as_map().and_then(|m| m.get("entities")).and_then(Value::as_list) else {
+            return false
+        };
         let mut index = guard(CapVec::<(u32, usize, Option<u32>)>::new(), alloc);
         for (i, value) in entities.iter().enumerate() {
             let Some(row) = value.as_map() else { return false };
@@ -397,22 +398,21 @@ impl<'a> ExplorerApp<'a> {
                 }
             }
             "find_step" => {
-                if !self.find_open { return false; }
+                if !self.find_open {
+                    return false;
+                }
                 let delta = map.get("delta").and_then(Value::as_i64).unwrap_or(1);
                 self.step_find(delta);
                 true
             }
             "query_result" => {
                 let Some(raw) = map_str(map, "raw") else { return false };
-                let Ok(parsed) = blaze_json::read_in(raw.as_bytes(), JsonLimits::SHIPPED, alloc)
-                else { return false };
+                let Ok(parsed) = blaze_json::read_in(raw.as_bytes(), JsonLimits::SHIPPED, alloc) else { return false };
                 let Some(result) = parsed.as_map() else { return false };
                 let Some(rows) = result.get("entities").and_then(Value::as_list) else { return false };
                 let Ok(count) = u64::try_from(rows.len()) else { return false };
                 if result.get("count").and_then(Value::as_u64) != Some(count)
-                    || rows.iter().any(|row| !matches!(
-                        row.as_map().and_then(snapshot_identity), Some((_, Some(_)))
-                    ))
+                    || rows.iter().any(|row| !matches!(row.as_map().and_then(snapshot_identity), Some((_, Some(_)))))
                 {
                     return false;
                 }
@@ -433,25 +433,27 @@ impl<'a> ExplorerApp<'a> {
                 // Use the server's exact JSON bytes, including any normalization or
                 // 64-bit values which would be rounded by a JS parse/stringify cycle.
                 let Some(raw) = map_str(map, "raw") else { return false };
-                let Ok(mut result) = blaze_json::read_in(raw.as_bytes(), JsonLimits::SHIPPED, alloc)
-                else { return false };
+                let Ok(mut result) = blaze_json::read_in(raw.as_bytes(), JsonLimits::SHIPPED, alloc) else {
+                    return false
+                };
                 let Value::Map(response) = &mut result else { return false };
-                let Some((slot, Some(generation))) = snapshot_identity(response)
-                else { return false };
+                let Some((slot, Some(generation))) = snapshot_identity(response) else { return false };
                 let index = self.snapshot_index.as_slice();
                 let Some((_, row, current)) = lookup_sorted(index, slot, |p| p.0) else { return false };
-                if current != Some(generation) { return false; }
+                if current != Some(generation) {
+                    return false;
+                }
                 let spatial = extract_spatial(response);
                 let Some(values) = response.get_mut("components") else { return false };
-                if values.as_map().is_none() { return false; }
+                if values.as_map().is_none() {
+                    return false;
+                }
                 let Some(Value::Map(snapshot)) = self.snapshot.as_mut() else { return false };
                 let Some(Value::List(rows)) = snapshot.get_mut("entities") else { return false };
-                let Some(Value::Map(target)) = rows.as_mut_slice().get_mut(row)
-                else { return false };
+                let Some(Value::Map(target)) = rows.as_mut_slice().get_mut(row) else { return false };
                 let Some(previous) = target.get_mut("components") else { return false };
                 if let Some(entry) = self.entries.as_slice().iter().find(|e| e.slot == slot) {
-                    let Ok(Some(body)) = self.world.get_mut::<SpatialBody>(entry.entity)
-                    else { return false };
+                    let Ok(Some(body)) = self.world.get_mut::<SpatialBody>(entry.entity) else { return false };
                     *body = spatial;
                 }
                 core::mem::swap(previous, values);
@@ -496,7 +498,9 @@ impl<'a> ExplorerApp<'a> {
             return true;
         }
         let Some(f) = num.and_then(f64_to_f32_no_cast) else { return false };
-        if !graph::valid_position(f) { return false; }
+        if !graph::valid_position(f) {
+            return false;
+        }
         match (comp, field) {
             ("Transform", "x") if sb.has_transform => sb.x = f,
             ("Transform", "y") if sb.has_transform => sb.y = f,
@@ -542,16 +546,8 @@ impl<'a> ExplorerApp<'a> {
                 let comp_count_usize = em.get("components").and_then(Value::as_map).map_or(0, Map::len);
                 let comp_count = comp_count_usize.min(65535).truncate_to::<u16>();
 
-                let parent_slot = em
-                    .get("parents")
-                    .and_then(Value::as_list)
-                    .and_then(|l| l.first())
-                    .and_then(val_u32);
-                let prefab_slot = em
-                    .get("prefabs")
-                    .and_then(Value::as_list)
-                    .and_then(|l| l.first())
-                    .and_then(val_u32);
+                let parent_slot = em.get("parents").and_then(Value::as_list).and_then(|l| l.first()).and_then(val_u32);
+                let prefab_slot = em.get("prefabs").and_then(Value::as_list).and_then(|l| l.first()).and_then(val_u32);
 
                 let ent = new_world.0.spawn()?;
                 let identity = (slot, map_u32(em, "gen"));
@@ -563,25 +559,9 @@ impl<'a> ExplorerApp<'a> {
                     });
                 vis_idx += 1;
 
-                let radius = if is_prefab {
-                    9.5
-                } else {
-                    6.5 + f32::from(comp_count.min(6)) * 1.15
-                };
+                let radius = if is_prefab { 9.5 } else { 6.5 + f32::from(comp_count.min(6)) * 1.15 };
                 new_world.0.set_copy(ent, RemoteSlot(slot))?;
-                new_world.0.set_copy(
-                    ent,
-                    GraphNode {
-                        x,
-                        y,
-                        vx,
-                        vy,
-                        radius,
-                        pinned,
-                        is_prefab,
-                        comp_count,
-                    },
-                )?;
+                new_world.0.set_copy(ent, GraphNode { x, y, vx, vy, radius, pinned, is_prefab, comp_count })?;
                 let spatial = extract_spatial(em);
                 new_world.0.set_copy(ent, spatial)?;
 
@@ -597,14 +577,10 @@ impl<'a> ExplorerApp<'a> {
                     new_entry_names.0.try_push_str(name_str)?;
                 }
                 let name_end = new_entry_names.0.len();
-                new_entries.0.try_push(NodeEntry {
-                    entity: ent,
-                    slot,
-                    name_start,
-                    name_end,
-                    parent_slot,
-                    prefab_slot,
-                }).map_err(|r| r.why)?;
+                new_entries
+                    .0
+                    .try_push(NodeEntry { entity: ent, slot, name_start, name_end, parent_slot, prefab_slot })
+                    .map_err(|r| r.why)?;
             }
 
             let mut visible = guard(CapVec::<(u32, Entity)>::new(), alloc);
@@ -653,8 +629,7 @@ impl<'a> ExplorerApp<'a> {
                     return;
                 }
             }
-            cur_slot =
-                self.find_cur.and_then(|i| self.find_matches.as_slice().get(i)).map(|m| m.slot);
+            cur_slot = self.find_cur.and_then(|i| self.find_matches.as_slice().get(i)).map(|m| m.slot);
         }
         hit_slots.0.as_mut_slice().sort_unstable();
         self.graph_error = graph::step_and_pack(
@@ -669,7 +644,8 @@ impl<'a> ExplorerApp<'a> {
             cur_slot,
             self.light_theme,
             &mut self.gpu,
-        ).err();
+        )
+        .err();
     }
 
     /// Legacy signed hit test. Misses and slots above i32::MAX return `-1`.
@@ -683,15 +659,20 @@ impl<'a> ExplorerApp<'a> {
     /// Full-width hit test, including slots above the signed legacy ABI range.
     pub fn pick_graph_slot(&self, wx: f32, wy: f32, pad: f32) -> Option<u32> {
         graph::pick_highlighted(
-            &self.world, self.entries.as_slice(), self.graph_mode, wx, wy, pad,
-            self.selected_slot, self.hovered_slot,
+            &self.world,
+            self.entries.as_slice(),
+            self.graph_mode,
+            wx,
+            wy,
+            pad,
+            self.selected_slot,
+            self.hovered_slot,
         )
     }
 
     /// Pin/move a node during pointer drag in the WebGPU graph.
     pub fn drag_graph(&mut self, slot: u32, wx: f32, wy: f32, active: bool) {
-        if active && (self.graph_mode == GraphMode::Spatial
-            || !graph::valid_position(wx) || !graph::valid_position(wy))
+        if active && (self.graph_mode == GraphMode::Spatial || !graph::valid_position(wx) || !graph::valid_position(wy))
         {
             return;
         }
@@ -723,13 +704,12 @@ impl<'a> ExplorerApp<'a> {
 
     /// Return JSON `[cx, cy, span_w, span_h]` to fit all active WebGPU nodes cleanly.
     pub fn fit_graph_json(&mut self) -> &str using alloc: Alloc<'_> {
-        let (cx, cy, w, h) =
-            graph::fit_bounds(&self.world, self.entries.as_slice(), self.graph_mode);
+        let (cx, cy, w, h) = graph::fit_bounds(&self.world, self.entries.as_slice(), self.graph_mode);
         self.out_buf.clear();
         let mut ow = CapStringWriter::new(&mut self.out_buf, alloc);
         let formatted = write!(ow, "[{:.2},{:.2},{:.2},{:.2}]", cx, cy, w, h);
-        self.render_error = ow.finish().map_err(RenderError::Alloc)
-            .and_then(|()| formatted.map_err(RenderError::Format)).err();
+        self.render_error =
+            ow.finish().map_err(RenderError::Alloc).and_then(|()| formatted.map_err(RenderError::Format)).err();
         if self.render_error.is_some() {
             self.out_buf.clear();
         }
@@ -741,9 +721,8 @@ impl<'a> ExplorerApp<'a> {
         let arch_cnt = self.snapshot_stat("archetypes");
         let comp_cnt = self.snapshot_stat("components");
         let ent_cnt = self.snapshot_stat("entities");
-        let has_builtins = self.snapshot_list("entities").is_some_and(|es| {
-            es.iter().any(|v| v.as_map().is_some_and(is_builtin))
-        });
+        let has_builtins =
+            self.snapshot_list("entities").is_some_and(|es| es.iter().any(|v| v.as_map().is_some_and(is_builtin)));
         let n = self.find_matches.len();
         let cur_idx = self.find_cur.map_or(0, |i| i + 1);
         let q_empty = self.find_query.as_str().trim().is_empty();
@@ -765,8 +744,8 @@ impl<'a> ExplorerApp<'a> {
             cur_idx,
             !q_empty && n == 0,
         );
-        self.render_error = ow.finish().map_err(RenderError::Alloc)
-            .and_then(|()| formatted.map_err(RenderError::Format)).err();
+        self.render_error =
+            ow.finish().map_err(RenderError::Alloc).and_then(|()| formatted.map_err(RenderError::Format)).err();
         if self.render_error.is_some() {
             self.out_buf.clear();
         }
@@ -787,7 +766,9 @@ impl<'a> ExplorerApp<'a> {
     }
 
     fn write_sidebar(&self, out: &mut CapStringWriter<'_, '_>) -> Result<(), RenderError> using alloc: Alloc<'_> {
-        out.write_str(r##"<div class="sidetop"><a class="brand" href="#" data-act="home" title="Blaze ECS Explorer">"##)?;
+        out.write_str(
+            r##"<div class="sidetop"><a class="brand" href="#" data-act="home" title="Blaze ECS Explorer">"##,
+        )?;
         out.write_str(BLAZE_LOGO_SVG)?;
         out.write_str(r#"<span>blaze</span><span class="sub">ecs</span></a><button class="iconbtn" id="btnSpawn" type="button" title="Spawn entity">"#)?;
         write_icon(out, Icon::Plus, 14, "")?;
@@ -797,7 +778,9 @@ impl<'a> ExplorerApp<'a> {
         write_icon(out, Icon::Search, 13, "")?;
         out.write_str(r#"<span>Find…</span><kbd>⌘F</kbd></button>"#)?;
 
-        out.write_str(r#"<div class="scrollbox"><div class="navlist" id="navList"><div class="glide-hov" id="glideHov"></div>"#)?;
+        out.write_str(
+            r#"<div class="scrollbox"><div class="navlist" id="navList"><div class="glide-hov" id="glideHov"></div>"#,
+        )?;
 
         let vis_count = self.entries.len();
         out.write_str(r#"<details class="sec" open><summary class="sechead">"#)?;
@@ -860,14 +843,17 @@ impl<'a> ExplorerApp<'a> {
         write_icon(out, Icon::Braces, 13, "")?;
         out.write_str(r#"</button><button class="iconbtn sm" id="btnTab" type="button" title="Export world TAB">"#)?;
         write_icon(out, Icon::Rows, 13, "")?;
-        out.write_str(r#"</button><button class="iconbtn sm" id="btnTheme" type="button" title="Toggle light / dark">"#)?;
+        out.write_str(
+            r#"</button><button class="iconbtn sm" id="btnTheme" type="button" title="Toggle light / dark">"#,
+        )?;
         write_icon(out, Icon::Contrast, 13, "")?;
         out.write_str(r#"</button></div></div>"#)?;
         Ok(())
     }
 
     /// Iterative (zero-recursion) hierarchy tree renderer using an explicit stack.
-    fn write_hierarchy_tree(&self, out: &mut CapStringWriter<'_, '_>) -> Result<(), RenderError> using alloc: Alloc<'_> {
+    fn write_hierarchy_tree(&self, out: &mut CapStringWriter<'_, '_>) -> Result<(), RenderError> using alloc: Alloc<'_>
+    {
         let Some(ents) = self.snapshot_list("entities") else {
             out.write_str(r#"<div class="empty-sm">Loading…</div>"#)?;
             return Ok(());
@@ -911,14 +897,9 @@ impl<'a> ExplorerApp<'a> {
             if vis_slots.0.as_slice().binary_search(&slot).is_err() {
                 continue;
             }
-            let has_vis_parent = em
-                .get("parents")
-                .and_then(Value::as_list)
-                .is_some_and(|ps| {
-                    ps.iter()
-                        .filter_map(val_u32)
-                        .any(|p| vis_slots.0.as_slice().binary_search(&p).is_ok())
-                });
+            let has_vis_parent = em.get("parents").and_then(Value::as_list).is_some_and(|ps| {
+                ps.iter().filter_map(val_u32).any(|p| vis_slots.0.as_slice().binary_search(&p).is_ok())
+            });
             if !has_vis_parent {
                 roots.0.try_push(slot).map_err(|r| r.why)?;
             }
@@ -970,12 +951,7 @@ impl<'a> ExplorerApp<'a> {
             if is_cur {
                 out.write_str(" find-cur")?;
             }
-            write!(
-                out,
-                r#"" data-slot="{}"{}>"#,
-                slot,
-                if is_sel { r#" aria-current="page""# } else { "" }
-            )?;
+            write!(out, r#"" data-slot="{}"{}>"#, slot, if is_sel { r#" aria-current="page""# } else { "" })?;
 
             write!(
                 out,
@@ -1055,11 +1031,8 @@ impl<'a> ExplorerApp<'a> {
         let generation = map_u32(em, "gen").unwrap_or(0);
         let table_id = map_u32(em, "table_id").unwrap_or(0);
         let is_prefab = map_bool(em, "is_prefab").unwrap_or(false);
-        let cur_match = if self.find_open {
-            self.find_cur.and_then(|i| self.find_matches.as_slice().get(i))
-        } else {
-            None
-        };
+        let cur_match =
+            if self.find_open { self.find_cur.and_then(|i| self.find_matches.as_slice().get(i)) } else { None };
         let is_ent_cur = cur_match.is_some_and(|m| m.slot == slot && m.kind == MatchKind::Entity);
 
         let mut chain = guard(CapVec::<u32>::new(), alloc);
@@ -1156,15 +1129,13 @@ impl<'a> ExplorerApp<'a> {
         }
         out.write_str("</div></div>")?;
 
-        let cur_parent = em
-            .get("parents")
-            .and_then(Value::as_list)
-            .and_then(|l| l.first())
-            .and_then(val_u32);
+        let cur_parent = em.get("parents").and_then(Value::as_list).and_then(|l| l.first()).and_then(val_u32);
 
         out.write_str(r#"<div class="props-bar"><div class="prop-group" title="Parent entity (ChildOf)">"#)?;
         write_icon(out, Icon::Parent, 13, " prop-ico")?;
-        out.write_str(r#"<select class="flat-select" id="selParent" aria-label="Parent entity"><option value="">Root</option>"#)?;
+        out.write_str(
+            r#"<select class="flat-select" id="selParent" aria-label="Parent entity"><option value="">Root</option>"#,
+        )?;
         if let Some(ents) = self.snapshot_list("entities") {
             for ev in ents {
                 let Some(om) = ev.as_map() else { continue };
@@ -1175,12 +1146,7 @@ impl<'a> ExplorerApp<'a> {
                 if self.hide_builtins && is_builtin(om) {
                     continue;
                 }
-                write!(
-                    out,
-                    r#"<option value="{}"{}>"#,
-                    os,
-                    if cur_parent == Some(os) { " selected" } else { "" }
-                )?;
+                write!(out, r#"<option value="{}"{}>"#, os, if cur_parent == Some(os) { " selected" } else { "" })?;
                 write_entity_label_escaped(out, om, os)?;
                 out.write_str("</option>")?;
             }
@@ -1201,14 +1167,15 @@ impl<'a> ExplorerApp<'a> {
                 }
             }
         }
-        out.write_str(r#"<input class="tag-add" id="inTag" placeholder="+ tag" aria-label="Add tag"></div></div></div>"#)?;
+        out.write_str(
+            r#"<input class="tag-add" id="inTag" placeholder="+ tag" aria-label="Add tag"></div></div></div>"#,
+        )?;
 
         let comps_map = em.get("components").and_then(Value::as_map);
         let comp_cnt = comps_map.map_or(0, Map::len);
         let all_shut = comp_cnt > 0
             && comps_map.is_some_and(|cm| {
-                cm.iter()
-                    .all(|(k, _)| self.collapsed_comps.as_slice().iter().any(|c| c.as_str() == k))
+                cm.iter().all(|(k, _)| self.collapsed_comps.as_slice().iter().any(|c| c.as_str() == k))
             });
 
         out.write_str(r#"<div class="comp-bar"><div class="comp-bar-l"><span class="comp-bar-title">"#)?;
@@ -1240,7 +1207,9 @@ impl<'a> ExplorerApp<'a> {
                     continue;
                 }
                 if !attachable_any {
-                    out.write_str(r#"<select class="flat-select framed" id="attachSel" aria-label="Attach component">"#)?;
+                    out.write_str(
+                        r#"<select class="flat-select framed" id="attachSel" aria-label="Attach component">"#,
+                    )?;
                     attachable_any = true;
                 }
                 out.write_str(r#"<option value=""#)?;
@@ -1250,7 +1219,9 @@ impl<'a> ExplorerApp<'a> {
                 out.write_str("</option>")?;
             }
             if attachable_any {
-                out.write_str(r#"</select><button class="btn-subtle" id="btnAttach" type="button" title="Attach component">"#)?;
+                out.write_str(
+                    r#"</select><button class="btn-subtle" id="btnAttach" type="button" title="Attach component">"#,
+                )?;
                 write_icon(out, Icon::Plus, 12, "")?;
                 out.write_str("<span>Attach</span></button>")?;
             }
@@ -1265,8 +1236,7 @@ impl<'a> ExplorerApp<'a> {
         if let Some(cm) = comps_map {
             for (cname, cval) in cm.iter() {
                 let is_open = !self.collapsed_comps.as_slice().iter().any(|c| c.as_str() == cname);
-                let is_comp_cur =
-                    cur_match.is_some_and(|m| m.slot == slot && self.match_comp(m) == cname);
+                let is_comp_cur = cur_match.is_some_and(|m| m.slot == slot && self.match_comp(m) == cname);
                 let component = self.component_by_name(cname);
                 let size_bytes = component.and_then(|m| map_u32(m, "size"));
                 let schema = component.and_then(|m| m.get("schema")).and_then(Value::as_map);
@@ -1370,15 +1340,16 @@ impl<'a> ExplorerApp<'a> {
                     fields.0.try_push((fk, ftype, Some(fv))).map_err(|r| r.why)?;
                 }
             } else {
-                let ftype = schema
-                    .and_then(|m| map_str(m, "type"))
-                    .unwrap_or("f64");
+                let ftype = schema.and_then(|m| map_str(m, "type")).unwrap_or("f64");
                 let is_num = is_numeric_type(ftype);
                 if let Value::Bool(value) = cval {
                     out.write_str(r#"<label class="well well-bool">value<input type="checkbox" data-comp=""#)?;
                     write_html_escaped(out, cname)?;
-                    write!(out, r#"" data-direct="1" data-type="bool"{}></label>"#,
-                        if *value { " checked" } else { "" })?;
+                    write!(
+                        out,
+                        r#"" data-direct="1" data-type="bool"{}></label>"#,
+                        if *value { " checked" } else { "" }
+                    )?;
                     return Ok(());
                 }
                 out.write_str(r#"<div class="well" title=""#)?;
@@ -1420,8 +1391,7 @@ impl<'a> ExplorerApp<'a> {
             }
             if run >= 2 {
                 if scalar_len > 0 {
-                    if let Some(sl) = fields.0.as_slice().get(scalar_start..scalar_start + scalar_len)
-                    {
+                    if let Some(sl) = fields.0.as_slice().get(scalar_start..scalar_start + scalar_len) {
                         self.write_scalar_grid(out, cname, sl, cur_match, is_comp_cur)?;
                     }
                     scalar_len = 0;
@@ -1429,8 +1399,7 @@ impl<'a> ExplorerApp<'a> {
                 write!(out, r#"<div class="vec-row n{}">"#, run)?;
                 if let Some(vsl) = fields.0.as_slice().get(i..i + run) {
                     for f in vsl {
-                        let is_fcur =
-                            is_comp_cur && cur_match.is_some_and(|m| self.match_field(m) == f.0);
+                        let is_fcur = is_comp_cur && cur_match.is_some_and(|m| self.match_field(m) == f.0);
                         self.write_field_well(out, cname, f.0, f.1, f.2, is_fcur)?;
                     }
                 }
@@ -1572,7 +1541,9 @@ impl<'a> ExplorerApp<'a> {
                 write!(out, r#"{}</span><span class="spill">"#, slot)?;
                 write_icon(out, Icon::Layers, 11, "")?;
                 write!(out, r#"{}</span>"#, comp_cnt)?;
-                out.write_str(r#"<button class="btn-subtle" data-open-insp="1" type="button" title="Open in Inspector">"#)?;
+                out.write_str(
+                    r#"<button class="btn-subtle" data-open-insp="1" type="button" title="Open in Inspector">"#,
+                )?;
                 write_icon(out, Icon::Sliders, 11, "")?;
                 out.write_str("<span>Inspect</span></button></div>")?;
                 if let Some(entry) = self.entries.as_slice().iter().find(|e| e.slot == slot) {
@@ -1725,7 +1696,9 @@ impl<'a> ExplorerApp<'a> {
                 write!(
                     out,
                     r#"<pre class="schema-block"><span class="cm">// id {} · {}B{}</span>"#,
-                    cid, sz, if map_bool(cm, "can_copy") == Some(true) { " · Copy" } else { "" }
+                    cid,
+                    sz,
+                    if map_bool(cm, "can_copy") == Some(true) { " · Copy" } else { "" }
                 )?;
                 out.write_char('\n')?;
                 let sm = cm.get("schema").and_then(Value::as_map);
@@ -1771,9 +1744,7 @@ impl<'a> ExplorerApp<'a> {
 
     fn recompute_find(&mut self, keep_current: bool) -> Result<(), RenderError> using alloc: Alloc<'_> {
         let prev = if keep_current {
-            self.find_cur
-                .and_then(|i| self.find_matches.as_slice().get(i))
-                .map(|m| (m.slot, m.kind))
+            self.find_cur.and_then(|i| self.find_matches.as_slice().get(i)).map(|m| (m.slot, m.kind))
         } else {
             None
         };
@@ -1790,27 +1761,33 @@ impl<'a> ExplorerApp<'a> {
                         continue;
                     }
                     if contains_icase(name, q) {
-                        new_matches.0.try_push(FindMatch {
-                            slot,
-                            kind: MatchKind::Entity,
-                            comp_start: 0,
-                            comp_end: 0,
-                            field_start: 0,
-                            field_end: 0,
-                        }).map_err(|r| r.why)?;
+                        new_matches
+                            .0
+                            .try_push(FindMatch {
+                                slot,
+                                kind: MatchKind::Entity,
+                                comp_start: 0,
+                                comp_end: 0,
+                                field_start: 0,
+                                field_end: 0,
+                            })
+                            .map_err(|r| r.why)?;
                     }
                     if let Some(tags) = em.get("tags").and_then(Value::as_list) {
                         for tv in tags {
                             if let Some(t) = tv.as_str() {
                                 if contains_icase(t, q) {
-                                    new_matches.0.try_push(FindMatch {
-                                        slot,
-                                        kind: MatchKind::Tag,
-                                        comp_start: 0,
-                                        comp_end: 0,
-                                        field_start: 0,
-                                        field_end: 0,
-                                    }).map_err(|r| r.why)?;
+                                    new_matches
+                                        .0
+                                        .try_push(FindMatch {
+                                            slot,
+                                            kind: MatchKind::Tag,
+                                            comp_start: 0,
+                                            comp_end: 0,
+                                            field_start: 0,
+                                            field_end: 0,
+                                        })
+                                        .map_err(|r| r.why)?;
                                 }
                             }
                         }
@@ -1821,14 +1798,17 @@ impl<'a> ExplorerApp<'a> {
                                 let comp_start = new_match_text.0.len();
                                 new_match_text.0.try_push_str(cn)?;
                                 let comp_end = new_match_text.0.len();
-                                new_matches.0.try_push(FindMatch {
-                                    slot,
-                                    kind: MatchKind::Comp,
-                                    comp_start,
-                                    comp_end,
-                                    field_start: 0,
-                                    field_end: 0,
-                                }).map_err(|r| r.why)?;
+                                new_matches
+                                    .0
+                                    .try_push(FindMatch {
+                                        slot,
+                                        kind: MatchKind::Comp,
+                                        comp_start,
+                                        comp_end,
+                                        field_start: 0,
+                                        field_end: 0,
+                                    })
+                                    .map_err(|r| r.why)?;
                             }
                             if let Some(vm) = cv.as_map() {
                                 for (fk, fv) in vm.iter() {
@@ -1839,23 +1819,24 @@ impl<'a> ExplorerApp<'a> {
                                         vw.finish()?;
                                         formatted?;
                                     }
-                                    if contains_icase(fk, q)
-                                        || contains_icase(val_str.0.as_str(), q)
-                                    {
+                                    if contains_icase(fk, q) || contains_icase(val_str.0.as_str(), q) {
                                         let comp_start = new_match_text.0.len();
                                         new_match_text.0.try_push_str(cn)?;
                                         let comp_end = new_match_text.0.len();
                                         let field_start = new_match_text.0.len();
                                         new_match_text.0.try_push_str(fk)?;
                                         let field_end = new_match_text.0.len();
-                                        new_matches.0.try_push(FindMatch {
-                                            slot,
-                                            kind: MatchKind::Field,
-                                            comp_start,
-                                            comp_end,
-                                            field_start,
-                                            field_end,
-                                        }).map_err(|r| r.why)?;
+                                        new_matches
+                                            .0
+                                            .try_push(FindMatch {
+                                                slot,
+                                                kind: MatchKind::Field,
+                                                comp_start,
+                                                comp_end,
+                                                field_start,
+                                                field_end,
+                                            })
+                                            .map_err(|r| r.why)?;
                                     }
                                 }
                             }
@@ -1870,12 +1851,7 @@ impl<'a> ExplorerApp<'a> {
         if self.find_matches.is_empty() {
             self.find_cur = None;
         } else if let Some((ps, pk)) = prev {
-            self.find_cur = self
-                .find_matches
-                .as_slice()
-                .iter()
-                .position(|m| m.slot == ps && m.kind == pk)
-                .or(Some(0));
+            self.find_cur = self.find_matches.as_slice().iter().position(|m| m.slot == ps && m.kind == pk).or(Some(0));
         } else {
             self.find_cur = self
                 .selected_slot
@@ -1891,11 +1867,7 @@ impl<'a> ExplorerApp<'a> {
             return;
         }
         let cur = self.find_cur.unwrap_or(0);
-        let next = if delta < 0 {
-            if cur == 0 { n - 1 } else { cur - 1 }
-        } else {
-            (cur + 1) % n
-        };
+        let next = if delta < 0 { if cur == 0 { n - 1 } else { cur - 1 } } else { (cur + 1) % n };
         self.find_cur = Some(next);
         self.reveal_current_match();
     }
@@ -1946,11 +1918,7 @@ impl<'a> ExplorerApp<'a> {
     fn toggle_all_selected_comps(&mut self) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let Some(slot) = self.selected_slot else { return Ok(()) };
         let mut names = guard_vec_linear(CapVec::<CapString>::new(), alloc);
-        if let Some(cm) = self
-            .entity_map_by_slot(slot)
-            .and_then(|m| m.get("components"))
-            .and_then(Value::as_map)
-        {
+        if let Some(cm) = self.entity_map_by_slot(slot).and_then(|m| m.get("components")).and_then(Value::as_map) {
             for (cn, _) in cm.iter() {
                 let s = CapString::try_from_str(cn)?;
                 if let Err(r) = names.0.try_push(s) {
@@ -1962,16 +1930,11 @@ impl<'a> ExplorerApp<'a> {
         if names.0.is_empty() {
             return Ok(());
         }
-        let all_shut = names
-            .0
-            .as_slice()
-            .iter()
-            .all(|n| self.collapsed_comps.as_slice().iter().any(|c| c.as_str() == n.as_str()));
+        let all_shut =
+            names.0.as_slice().iter().all(|n| self.collapsed_comps.as_slice().iter().any(|c| c.as_str() == n.as_str()));
         if all_shut {
             for n in names.0.as_slice() {
-                if let Some(p) =
-                    self.collapsed_comps.as_slice().iter().position(|c| c.as_str() == n.as_str())
-                {
+                if let Some(p) = self.collapsed_comps.as_slice().iter().position(|c| c.as_str() == n.as_str()) {
                     self.collapsed_comps.remove_swap(p).free();
                 }
             }
@@ -2014,7 +1977,12 @@ impl<'a> ExplorerApp<'a> {
         }
     }
 
-    fn write_highlighted(&self, out: &mut CapStringWriter<'_, '_>, text: &str, is_cur: bool) -> Result<(), RenderError> {
+    fn write_highlighted(
+        &self,
+        out: &mut CapStringWriter<'_, '_>,
+        text: &str,
+        is_cur: bool,
+    ) -> Result<(), RenderError> {
         let q = if self.find_open { self.find_query.as_str().trim() } else { "" };
         if q.is_empty() {
             write_html_escaped(out, text)?;
@@ -2157,7 +2125,9 @@ fn lookup_sorted<T: Copy, K: Ord>(rows: &[T], key: K, by: impl FnMut(&T) -> K) -
 
 fn extract_spatial<'a>(em: &Map<Alloc<'a>>) -> SpatialBody {
     fn coordinate(m: &Map<Alloc<'_>>, key: &str) -> f32 {
-        if m.get(key).is_none() { return 0.0; }
+        if m.get(key).is_none() {
+            return 0.0;
+        }
         // Invalid coordinates must be skipped by packing, fitting and picking.
         map_f64(m, key).and_then(f64_to_f32_no_cast).unwrap_or(f32::NAN)
     }
@@ -2192,8 +2162,7 @@ fn extract_spatial<'a>(em: &Map<Alloc<'a>>) -> SpatialBody {
 fn is_numeric_type(t: &str) -> bool {
     matches!(
         t,
-        "f32" | "f64" | "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64"
-            | "usize" | "number"
+        "f32" | "f64" | "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" | "number"
     )
 }
 
@@ -2206,8 +2175,7 @@ fn map_bool<'a>(m: &Map<Alloc<'a>>, key: &str) -> Option<bool> {
 }
 
 fn is_builtin(row: &Map<Alloc<'_>>) -> bool {
-    map_bool(row, "is_builtin")
-        .unwrap_or_else(|| map_str(row, "name").is_some_and(Builtins::is_builtin_name))
+    map_bool(row, "is_builtin").unwrap_or_else(|| map_str(row, "name").is_some_and(Builtins::is_builtin_name))
 }
 
 // Accept legacy slot-only rows, but never downgrade a malformed versioned row.
@@ -2239,7 +2207,9 @@ fn map_f64<'a>(m: &Map<Alloc<'a>>, key: &str) -> Option<f64> {
         Value::Float(f) => f.is_finite().then_some(*f),
         Value::Int(n) => {
             let mut buf = blaze_own::FixedString::<64>::new();
-            if write!(buf, "{}", n).is_err() { return None; }
+            if write!(buf, "{}", n).is_err() {
+                return None;
+            }
             let Ok(value) = buf.as_str().parse::<f64>() else { return None };
             value.is_finite().then_some(value)
         }

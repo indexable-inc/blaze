@@ -14,16 +14,14 @@ use core::fmt;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-pub use blaze_fixed::{Brand, with_brand};
 use crate::planted::{NoPlant, Planted, Plants};
 use crate::{Handler, Perform, Request};
+pub use blaze_fixed::{Brand, with_brand};
 
 static NEXT_RING_ID: AtomicU32 = AtomicU32::new(1);
 
 fn next_ring_id(counter: &AtomicU32) -> Result<u32, LeaseError> {
-    let Ok(id) = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-        cur.checked_add(1)
-    }) else {
+    let Ok(id) = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1)) else {
         return Err(LeaseError::RingIdExhausted);
     };
     Ok(id)
@@ -165,10 +163,7 @@ impl fmt::Display for LeaseError {
             LeaseError::RingIdExhausted => write!(f, "provided-buffer ring ids exhausted"),
             LeaseError::InconsistentSlots => write!(f, "provided-buffer ring slot count mismatch"),
             LeaseError::CapacityExceeded { requested, max } => {
-                write!(
-                    f,
-                    "provided-buffer ring capacity {requested} exceeds inline bitset limit {max}"
-                )
+                write!(f, "provided-buffer ring capacity {requested} exceeds inline bitset limit {max}")
             }
             LeaseError::RingEmpty => write!(f, "provided-buffer ring has no free Rx buffers"),
             LeaseError::InvalidBufId { buf_id } => {
@@ -178,10 +173,7 @@ impl fmt::Display for LeaseError {
                 write!(f, "buffer id {} was already returned to provided-buffer ring", buf_id.0)
             }
             LeaseError::LeakedLeases { outstanding } => {
-                write!(
-                    f,
-                    "provided-buffer ring still has {outstanding} unreturned lease(s) outstanding"
-                )
+                write!(f, "provided-buffer ring still has {outstanding} unreturned lease(s) outstanding")
             }
         }
     }
@@ -231,11 +223,7 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
     }
 
     /// Creates a new provided-buffer ring with `count` available Rx slots (`count <= WORDS * 64`).
-    pub fn with_words(
-        group: RingGroupId,
-        count: u16,
-        brand: Brand<'io>,
-    ) -> Result<Self, LeaseError> {
+    pub fn with_words(group: RingGroupId, count: u16, brand: Brand<'io>) -> Result<Self, LeaseError> {
         let max = Self::max_capacity();
         if usize::from(count) > max {
             return Err(LeaseError::CapacityExceeded { requested: count, max });
@@ -307,13 +295,8 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
             return Err(LeaseError::InconsistentSlots);
         }
         for w in (start..words).chain(0..start) {
-            let valid_mask = if w == self.count / 64 {
-                !(u64::MAX << (self.count % 64))
-            } else {
-                u64::MAX
-            };
-            let slot = self.in_flight_bits.get_mut(usize::from(w))
-                .ok_or(LeaseError::InconsistentSlots)?;
+            let valid_mask = if w == self.count / 64 { !(u64::MAX << (self.count % 64)) } else { u64::MAX };
+            let slot = self.in_flight_bits.get_mut(usize::from(w)).ok_or(LeaseError::InconsistentSlots)?;
             let free_mask = valid_mask & !*slot;
             if free_mask != 0 {
                 let Ok(bit) = u16::try_from(free_mask.trailing_zeros()) else {
@@ -357,21 +340,13 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
 
     /// Returns a leased Rx buffer through the [`Planted`] seam for planted-bug controls.
     #[blaze::consumes]
-    pub fn release_with<P: Planted<LeasePlant>>(
-        &mut self,
-        req: ReturnBuf<'io>,
-        plant: P,
-    ) -> Result<(), LeaseError> {
+    pub fn release_with<P: Planted<LeasePlant>>(&mut self, req: ReturnBuf<'io>, plant: P) -> Result<(), LeaseError> {
         let result = self.release_slot(&req.lease, plant);
         req.into_lease().finish_return();
         result
     }
 
-    fn release_slot<P: Planted<LeasePlant>>(
-        &mut self,
-        lease: &LeasedBuf<'io>,
-        plant: P,
-    ) -> Result<(), LeaseError> {
+    fn release_slot<P: Planted<LeasePlant>>(&mut self, lease: &LeasedBuf<'io>, plant: P) -> Result<(), LeaseError> {
         let buf_id = lease.buf_id;
         if lease.ring_id != self.ring_id || lease.group != self.group || buf_id.0 >= self.count {
             return Err(LeaseError::InvalidBufId { buf_id });

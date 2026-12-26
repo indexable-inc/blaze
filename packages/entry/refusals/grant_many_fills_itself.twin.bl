@@ -1,8 +1,8 @@
 // The twin: many folders.
 
-use blaze_runtime::Cx;
-use blaze_grant::{grant::Many};
 use blaze_file_system::{Dir, ReadOnly};
+use blaze_grant::grant::Many;
+use blaze_runtime::Cx;
 
 #[blaze_entry::main]
 pub fn main(_cx: &Cx, inputs: Many<Dir<ReadOnly>>) {

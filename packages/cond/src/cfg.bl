@@ -262,7 +262,11 @@ struct Opened<V> {
 
 /// Reads one predicate at the start of `text` into `sink`: its value and the byte offset after
 /// it. The one reader of the grammar; its open functions are a fixed stack of [`MOST_DEPTH`].
-fn read<'s, S: Sink<'s>>(text: &'s str, sink: &mut S, strings: Option<Arena<'s>>) -> Result<(S::Value, usize), ParseError> {
+fn read<'s, S: Sink<'s>>(
+    text: &'s str,
+    sink: &mut S,
+    strings: Option<Arena<'s>>,
+) -> Result<(S::Value, usize), ParseError> {
     let mut open: FixedVec<Opened<S::Value>, MOST_DEPTH> = FixedVec::new();
     let mut lexer = Lexer { text, at: 0 };
     loop {
@@ -299,7 +303,11 @@ fn read<'s, S: Sink<'s>>(text: &'s str, sink: &mut S, strings: Option<Arena<'s>>
                     let _token = lexer.next();
                     let (value, vat) = lexer.next();
                     if value != Tok::Quote {
-                        return Err(if value == Tok::End { ParseError::End { at: vat } } else { ParseError::Unexpected { at: vat } });
+                        return Err(if value == Tok::End {
+                            ParseError::End { at: vat }
+                        } else {
+                            ParseError::Unexpected { at: vat }
+                        });
                     }
                     let literal = Literal { text, at: vat };
                     let mut len = 0;
@@ -609,7 +617,10 @@ pub fn lower<'a>(
                 // ascending variable order rebuilds every prefix, costing
                 // quadratic nodes even though the final diagram is linear.
                 let base = stack.len().checked_sub(n).ok_or(CondError::MalformedExpr { at })?;
-                stack.as_mut_slice().get_mut(base..).ok_or(CondError::MalformedExpr { at })?
+                stack
+                    .as_mut_slice()
+                    .get_mut(base..)
+                    .ok_or(CondError::MalformedExpr { at })?
                     .sort_unstable_by_key(|&c| (bdd.level_of(c), c));
                 let mut acc = if all { Cond::TRUE } else { Cond::FALSE };
                 for _ in 0..n {

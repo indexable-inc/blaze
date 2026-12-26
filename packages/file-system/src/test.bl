@@ -1,9 +1,9 @@
 //! Filesystem simulation and failure reporting for tests.
-use blaze_runtime::{Cx, Io};
-use blaze_sim::Broke;
+use crate::{Content, Dir, FsError, ReadWrite};
 use alloc::string::ToString;
 use blaze_path::Path;
-use crate::{Content, Dir, FsError, ReadWrite};
+use blaze_runtime::{Cx, Io};
+use blaze_sim::Broke;
 
 impl From<FsError> for Broke {
     fn from(error: FsError) -> Self {
@@ -24,7 +24,11 @@ pub fn disk(seed: u64, latency_us: Option<u64>) -> (Io, crate::Fs) {
 
 /// [`disk`] with a safeguard of the runtime turned off.
 #[cfg(test)]
-pub(crate) fn planted_disk(seed: u64, latency_us: Option<u64>, plant: impl Copy + Send + Sync + 'static) -> (Io, crate::Fs) {
+pub(crate) fn planted_disk(
+    seed: u64,
+    latency_us: Option<u64>,
+    plant: impl Copy + Send + Sync + 'static,
+) -> (Io, crate::Fs) {
     disk_of(Io::planted(blaze_core::testing::os(), disk_world(seed, latency_us), plant))
 }
 

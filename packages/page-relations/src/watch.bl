@@ -1,38 +1,37 @@
 //! The mobile and the ship's thoughts describe the same live assignments.
-use page_ship::watch::{FREE, MEND, TALK, LEAD, SLEEP, PUMP};
+use page_ship::watch::{FREE, LEAD, MEND, PUMP, SLEEP, TALK};
 
 #[derive(Clone, Copy, Default)]
-type Role(slot: usize, at: [f64;3], going: bool, climbing: bool)
+type Role(slot: usize, at: [f64; 3], going: bool, climbing: bool)
 #[derive(Clone, Copy)]
-type Report(
-    roles: [Role;40], n: usize, gale: f64, turn: f64, wind: f64, water: f64, want: [f64;11],
-)
+type Report(roles: [Role; 40], n: usize, gale: f64, turn: f64, wind: f64, water: f64, want: [f64; 11])
 
 fn report(crew: page_ship::Watch) -> Report {
-    let mut roles = [Role::default();40];
-    for (r,q) in roles.iter_mut().zip(crew.hands.iter()) {
-        *r = Role(slot:q.slot, at:q.path.at, going:q.path.going(), climbing:q.path.climbing());
+    let mut roles = [Role::default(); 40];
+    for (r, q) in roles.iter_mut().zip(crew.hands.iter()) {
+        *r = Role(slot: q.slot, at: q.path.at, going: q.path.going(), climbing: q.path.climbing());
     }
-    Report { roles, n:crew.n, gale:crew.gale, wind:crew.wind, turn:crew.turn, water:crew.water, want:crew.want }
+    Report { roles, n: crew.n, gale: crew.gale, wind: crew.wind, turn: crew.turn, water: crew.water, want: crew.want }
 }
 
-const SAILS: [&str;11] = ["fore course","fore topsail","fore topgallant","fore royal",
-    "main course","main topsail","main topgallant","main royal",
-    "mizzen topsail","mizzen topgallant","mizzen royal"];
+const SAILS: [&str; 11] = [
+    "fore course", "fore topsail", "fore topgallant", "fore royal", "main course", "main topsail", "main topgallant",
+    "main royal", "mizzen topsail", "mizzen topgallant", "mizzen royal",
+];
 
-const TASKS: [(&str,&str,&str);12] = [
-    ("steer the ship","steers the ship","The ship needs a steady hand at the helm."),
-    ("keep a lookout","keeps a lookout","You can see farther from up here."),
-    ("turn the sails","turns the sails","The ship is turning."),
-    ("pump","pumps","Water is rising in the hull."),
-    ("scrub the deck","scrubs the deck","It’s calm enough to scrub the salt off."),
-    ("fish","fishes","There’s time to catch supper."),
-    ("look at the sea","looks at the sea","Even sailors like the view."),
-    ("check the ropes high up","checks the ropes high up","A broken rope could cost the ship a mast."),
-    ("talk","talks",""),
-    ("eat","eats","The kitchen is warm."),
-    ("go below and sleep","sleeps below","It’s been a long watch."),
-    ("lead the ship","leads the ship","The crew is waiting for orders."),
+const TASKS: [(&str, &str, &str); 12] = [
+    ("steer the ship", "steers the ship", "The ship needs a steady hand at the helm."),
+    ("keep a lookout", "keeps a lookout", "You can see farther from up here."),
+    ("turn the sails", "turns the sails", "The ship is turning."),
+    ("pump", "pumps", "Water is rising in the hull."),
+    ("scrub the deck", "scrubs the deck", "It’s calm enough to scrub the salt off."),
+    ("fish", "fishes", "There’s time to catch supper."),
+    ("look at the sea", "looks at the sea", "Even sailors like the view."),
+    ("check the ropes high up", "checks the ropes high up", "A broken rope could cost the ship a mast."),
+    ("talk", "talks", ""),
+    ("eat", "eats", "The kitchen is warm."),
+    ("go below and sleep", "sleeps below", "It’s been a long watch."),
+    ("lead the ship", "leads the ship", "The crew is waiting for orders."),
 ];
 
 impl Report {
@@ -40,7 +39,7 @@ impl Report {
         match slot {
             0 => "steer",
             1 => "look out",
-            2..=12 => if self.want.get(slot-2) == Some(&1.0) { "open sail" } else { "fold sail" },
+            2..=12 => if self.want.get(slot - 2) == Some(&1.0) { "open sail" } else { "fold sail" },
             13 => "turn sails",
             PUMP => "pump",
             15 => "scrub",
@@ -57,14 +56,17 @@ impl Report {
 
     fn say(self, out: &mut impl core::fmt::Write, slot: usize, doing: bool) -> core::fmt::Result {
         if (2..13).contains(&slot) {
-            let name = SAILS.get(slot-2).ok_or(core::fmt::Error)?;
-            let fold = self.want.get(slot-2) == Some(&0.0);
-            let action = match (doing,fold) {
-                (false,true) => "take in", (true,true) => "takes in", (false,false) => "set", (true,false) => "sets",
+            let name = SAILS.get(slot - 2).ok_or(core::fmt::Error)?;
+            let fold = self.want.get(slot - 2) == Some(&0.0);
+            let action = match (doing, fold) {
+                (false, true) => "take in",
+                (true, true) => "takes in",
+                (false, false) => "set",
+                (true, false) => "sets",
             };
-            return write!(out,"{action} the {name}");
+            return write!(out, "{action} the {name}");
         }
-        let i = if slot < 2 { slot } else { slot-11 };
+        let i = if slot < 2 { slot } else { slot - 11 };
         let task = TASKS.get(i).ok_or(core::fmt::Error)?;
         out.write_str(if doing { task.1 } else { task.0 })
     }
@@ -72,25 +74,36 @@ impl Report {
     fn tell(self, out: &mut impl core::fmt::Write, index: usize) -> core::fmt::Result {
         let role = self.roles.get(index).ok_or(core::fmt::Error)?;
         let slot = role.slot;
-        if slot == FREE { return out.write_str("looks around. There’s no urgent work."); }
+        if slot == FREE {
+            return out.write_str("looks around. There’s no urgent work.");
+        }
         if role.going {
             out.write_str(if role.climbing { "climbs to " } else { "goes to " })?;
-            if slot == SLEEP { out.write_str("sleep")?; } else { self.say(mut *out,slot,false)?; }
-        } else { self.say(mut *out,slot,true)?; }
+            if slot == SLEEP {
+                out.write_str("sleep")?;
+            } else {
+                self.say(mut *out, slot, false)?;
+            }
+        } else {
+            self.say(mut *out, slot, true)?;
+        }
         out.write_str(". ")?;
         match slot {
             0 if self.turn.abs() > 0.06 => out.write_str("You’ve changed course."),
             2..=12 => {
                 let speed = math::round(self.wind) as u32;
-                if self.want.get(slot-2) == Some(&0.0) { write!(out,"The sail could split in winds of {speed} m/s.") }
-                else { write!(out,"The wind has eased to {speed} m/s.") }
+                if self.want.get(slot - 2) == Some(&0.0) {
+                    write!(out, "The sail could split in winds of {speed} m/s.")
+                } else {
+                    write!(out, "The wind has eased to {speed} m/s.")
+                }
             }
-            PUMP => write!(out,"There are {} cm of water in the hull.",math::round(self.water*100.0) as u32),
+            PUMP => write!(out, "There are {} cm of water in the hull.", math::round(self.water * 100.0) as u32),
             MEND if self.gale <= 0.5 => out.write_str("The ropes are due for a check."),
-            TALK => write!(out,"{} has a story.",super::NAMES.get(index^1).ok_or(core::fmt::Error)?),
+            TALK => write!(out, "{} has a story.", super::NAMES.get(index ^ 1).ok_or(core::fmt::Error)?),
             LEAD if self.gale <= 0.6 => out.write_str("The ship is in order."),
             _ => {
-                let i = if slot < 2 { slot } else { slot-11 };
+                let i = if slot < 2 { slot } else { slot - 11 };
                 out.write_str(TASKS.get(i).ok_or(core::fmt::Error)?.2)
             }
         }

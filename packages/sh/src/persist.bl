@@ -89,11 +89,7 @@ pub struct PMap<'a, K, V> {
 impl<'a, K, V> Clone for PMap<'a, K, V> {
     #[inline]
     fn clone(&self) -> Self {
-        Self {
-            root: self.root.as_ref().map(Share::share),
-            len: self.len,
-            alloc: self.alloc,
-        }
+        Self { root: self.root.as_ref().map(Share::share), len: self.len, alloc: self.alloc }
     }
 }
 
@@ -297,10 +293,8 @@ fn insert_node<'a, K: Eq + Clone, V: Clone>(
                 return None;
             }
             let existing_hash = *eh;
-            let existing_leaf = Rc::new_in(
-                MapNode::Leaf { hash: existing_hash, key: ek.clone(), val: ev.clone() },
-                alloc,
-            );
+            let existing_leaf =
+                Rc::new_in(MapNode::Leaf { hash: existing_hash, key: ek.clone(), val: ev.clone() }, alloc);
             let new_leaf = Rc::new_in(MapNode::Leaf { hash, key, val }, alloc);
             *node = merge_two_leaves(existing_hash, existing_leaf, hash, new_leaf, shift);
             None
@@ -316,10 +310,7 @@ fn insert_node<'a, K: Eq + Clone, V: Clone>(
                 None
             } else {
                 let old_hash = *eh;
-                let old_node = Rc::new_in(
-                    MapNode::Collision { hash: old_hash, entries: entries.clone() },
-                    alloc,
-                );
+                let old_node = Rc::new_in(MapNode::Collision { hash: old_hash, entries: entries.clone() }, alloc);
                 let new_leaf = Rc::new_in(MapNode::Leaf { hash, key, val }, alloc);
                 *node = merge_two_leaves(old_hash, old_node, hash, new_leaf, shift);
                 None
@@ -386,11 +377,7 @@ where
 {
     match slot.as_ref() {
         MapNode::Leaf { hash: eh, key: ek, val } => {
-            if *eh == hash && ek.borrow() == key {
-                (Some(val.clone()), Some(RemoveState::Empty))
-            } else {
-                (None, None)
-            }
+            if *eh == hash && ek.borrow() == key { (Some(val.clone()), Some(RemoveState::Empty)) } else { (None, None) }
         }
         MapNode::Collision { hash: eh, entries } => {
             if *eh != hash {
@@ -540,13 +527,7 @@ impl<'a, T> Share for PVec<'a, T> {}
 impl<'a, T> PVec<'a, T> {
     #[inline]
     pub fn new(alloc: Alloc<'a>) -> Self {
-        Self {
-            len: 0,
-            shift: BITS,
-            root: None,
-            tail: Rc::new_in(Scoped::new(Vec::new(), alloc), alloc),
-            alloc,
-        }
+        Self { len: 0, shift: BITS, root: None, tail: Rc::new_in(Scoped::new(Vec::new(), alloc), alloc), alloc }
     }
 
     /// O(1) structural-sharing fork of this vector.
@@ -572,11 +553,7 @@ impl<'a, T> PVec<'a, T> {
 
     #[inline]
     fn tail_offset(&self) -> usize {
-        if self.len < WIDTH {
-            0
-        } else {
-            ((self.len - 1) >> BITS) << BITS
-        }
+        if self.len < WIDTH { 0 } else { ((self.len - 1) >> BITS) << BITS }
     }
 
     /// Look up element at `index` in O(log_32 N) (O(1) for elements in the tail).
@@ -704,11 +681,8 @@ impl<'a, T: Clone> PVec<'a, T> {
         let new_tail_items = rightmost_leaf(self.root.as_ref()?)?.clone();
         let popped = Rc::make_mut(&mut self.tail).inner_mut().pop();
         self.tail = Rc::new_in(new_tail_items, self.alloc);
-        let new_root = if let Some(mut r) = self.root.take() {
-            pop_tail(self.shift, &mut r, self.len - 2)
-        } else {
-            None
-        };
+        let new_root =
+            if let Some(mut r) = self.root.take() { pop_tail(self.shift, &mut r, self.len - 2) } else { None };
         self.len -= 1;
         match new_root {
             None => {
@@ -736,8 +710,7 @@ impl<'a, T: Clone> PVec<'a, T> {
     }
 }
 
-fn new_path<'a, T>(level: u32, node: ARc<'a, VecNode<'a, T>>) -> ARc<'a, VecNode<'a, T>>
-using alloc: Alloc<'a> {
+fn new_path<'a, T>(level: u32, node: ARc<'a, VecNode<'a, T>>) -> ARc<'a, VecNode<'a, T>> using alloc: Alloc<'a> {
     if level == 0 {
         node
     } else {
@@ -771,12 +744,7 @@ fn push_tail<'a, T: Clone>(
     }
 }
 
-fn set_in_trie<'a, T: Clone>(
-    level: u32,
-    node: &mut ARc<'a, VecNode<'a, T>>,
-    index: usize,
-    val: T,
-) -> Option<T> {
+fn set_in_trie<'a, T: Clone>(level: u32, node: &mut ARc<'a, VecNode<'a, T>>, index: usize, val: T) -> Option<T> {
     match Rc::make_mut(node) {
         VecNode::Internal(children) => {
             let sub = (index >> level) & MASK;

@@ -6,8 +6,8 @@ use blaze_sim::{Broke, Config};
 
 use super::guarded::guard_in;
 use super::{
-    CachedQuery, EcsError, EcsQueryError, Entity, Event, EventKind, Id, OnDeletePolicy, OnInstantiate, Parent,
-    Phase, Pipeline, QuerySpec, SceneBuilder, SnapshotCodec, SystemDesc, World,
+    CachedQuery, EcsError, EcsQueryError, Entity, Event, EventKind, Id, OnDeletePolicy, OnInstantiate, Parent, Phase,
+    Pipeline, QuerySpec, SceneBuilder, SnapshotCodec, SystemDesc, World,
 };
 
 pub(super) enum TestErr {
@@ -162,10 +162,7 @@ fn archetype_transitions_edges_swap_remove_and_stale_entities() -> Result<(), Ec
         let pos_id = w.register_copy_component::<Pos>("Pos")?;
         let vel_id = w.register_copy_component::<Vel>("Vel")?;
 
-        assert_eq!(
-            w.register_copy_component::<Pos>("Pos2"),
-            Err(EcsError::ComponentAlreadyRegistered(pos_id))
-        );
+        assert_eq!(w.register_copy_component::<Pos>("Pos2"), Err(EcsError::ComponentAlreadyRegistered(pos_id)));
 
         let e1 = w.spawn()?;
         let e2 = w.spawn()?;
@@ -193,12 +190,8 @@ fn archetype_transitions_edges_swap_remove_and_stale_entities() -> Result<(), Ec
 
         {
             let tbl = w.table_mut(t1)?;
-            assert_eq!(
-                tbl.columns_2_mut::<Pos, Pos>(pos_id, pos_id),
-                Err(EcsError::AliasedComponentAccess(pos_id))
-            );
-            let (positions, velocities) =
-                tbl.columns_1_mut_1_ref::<Pos, Vel>(pos_id, vel_id)?;
+            assert_eq!(tbl.columns_2_mut::<Pos, Pos>(pos_id, pos_id), Err(EcsError::AliasedComponentAccess(pos_id)));
+            let (positions, velocities) = tbl.columns_1_mut_1_ref::<Pos, Vel>(pos_id, vel_id)?;
             for (p, v) in positions.iter_mut().zip(velocities.iter()) {
                 p.x += v.dx;
                 p.y += v.dy;
@@ -349,9 +342,7 @@ fn hierarchy_exclusive_reparent_cycle_cascade_transforms_and_delete_cascade() ->
         for &e in ordered.as_slice() {
             let local = *w.get::<LocalPos>(e)?.ok_or(TestErr::Missing("local position"))?;
             let parent_world = match w.parent_of(e)? {
-                Some(p) => {
-                    w.get::<WorldPos>(p)?.copied().unwrap_or(WorldPos { x: 0, y: 0 })
-                }
+                Some(p) => w.get::<WorldPos>(p)?.copied().unwrap_or(WorldPos { x: 0, y: 0 }),
                 None => WorldPos { x: 0, y: 0 },
             };
             w.set(e, WorldPos { x: parent_world.x + local.x, y: parent_world.y + local.y })?;
@@ -454,13 +445,10 @@ fn cached_queries_incremental_sync_and_reactive_observers() -> Result<(), TestEr
         let obs_add_pos = w.observe(EventKind::OnAdd, Id::Component(pos_id))?;
         let obs_set_pos = w.observe(EventKind::OnSet, Id::Component(pos_id))?;
         let obs_rem_pos = w.observe(EventKind::OnRemove, Id::Component(pos_id))?;
-        let obs_child_wild =
-            w.observe(EventKind::OnAdd, Id::Pair(child_of, wc))?;
+        let obs_child_wild = w.observe(EventKind::OnAdd, Id::Pair(child_of, wc))?;
         let obs_capped = w.observe_with_cap(EventKind::OnSet, Id::Component(pos_id), 2)?;
 
-        let spec = QuerySpec::new()
-            .with_component(pos_id)?
-            .with_component(vel_id)?;
+        let spec = QuerySpec::new().with_component(pos_id)?.with_component(vel_id)?;
         let mut cached_guard = guard_in(CachedQuery::new(spec), a);
         let cached = &mut cached_guard.0;
 
@@ -537,8 +525,7 @@ fn observer_callback_invoked_synchronously() -> Result<(), TestErr> {
         let cb = move |_ev: Event| {
             hit_cb.set(hit_cb.get().saturating_add(1));
         };
-        let obs_id = w
-            .observe_with_callback(EventKind::OnAdd, Id::Component(pos_id), cb)?;
+        let obs_id = w.observe_with_callback(EventKind::OnAdd, Id::Component(pos_id), cb)?;
         let e = w.spawn()?;
         w.set(e, Pos { x: 7, y: 8 })?;
         w.set(e, Pos { x: 9, y: 10 })?;
@@ -559,10 +546,8 @@ fn sys_load<'w>(world: &mut World<'w>, _alloc: Alloc<'w>) -> Result<(), EcsError
 
 fn sys_integrate_pos<'w>(world: &mut World<'w>, alloc: Alloc<'w>) -> Result<(), EcsError> {
     with alloc = alloc {
-        let pos_id =
-            world.component_id::<Pos>().ok_or(EcsError::UnknownComponent(super::ComponentId(0)))?;
-        let vel_id =
-            world.component_id::<Vel>().ok_or(EcsError::UnknownComponent(super::ComponentId(1)))?;
+        let pos_id = world.component_id::<Pos>().ok_or(EcsError::UnknownComponent(super::ComponentId(0)))?;
+        let vel_id = world.component_id::<Vel>().ok_or(EcsError::UnknownComponent(super::ComponentId(1)))?;
         let spec = QuerySpec::new().with_component(pos_id)?.with_component(vel_id)?;
         let mut cached = CachedQuery::new(spec);
         let result = (|| -> Result<(), EcsError> {
@@ -590,9 +575,7 @@ fn sys_integrate_pos<'w>(world: &mut World<'w>, alloc: Alloc<'w>) -> Result<(), 
 
 fn sys_regen_health<'w>(world: &mut World<'w>, alloc: Alloc<'w>) -> Result<(), EcsError> {
     with alloc = alloc {
-        let hp_id = world
-            .component_id::<Health>()
-            .ok_or(EcsError::UnknownComponent(super::ComponentId(2)))?;
+        let hp_id = world.component_id::<Health>().ok_or(EcsError::UnknownComponent(super::ComponentId(2)))?;
         let spec = QuerySpec::new().with_component(hp_id)?;
         let mut cached = CachedQuery::new(spec);
         let result = (|| -> Result<(), EcsError> {
@@ -656,10 +639,7 @@ fn phased_pipeline_scheduling_batches_and_conflict_detection() -> Result<(), Tes
             Err(EcsError::SystemAccessConflict { system: "bad", id: Id::Component(pos_id) })
         );
 
-        let _ = pipe.add_system(
-            SystemDesc::new("store", Phase::OnStore, sys_store)
-                .read(Id::Component(pos_id))?,
-        )?;
+        let _ = pipe.add_system(SystemDesc::new("store", Phase::OnStore, sys_store).read(Id::Component(pos_id))?)?;
 
         let _ = pipe.add_system(
             SystemDesc::new("integrate", Phase::OnUpdate, sys_integrate_pos)
@@ -667,15 +647,11 @@ fn phased_pipeline_scheduling_batches_and_conflict_detection() -> Result<(), Tes
                 .read(Id::Component(vel_id))?,
         )?;
 
-        let _ = pipe.add_system(
-            SystemDesc::new("regen", Phase::OnUpdate, sys_regen_health)
-                .write(Id::Component(hp_id))?,
-        )?;
+        let _ =
+            pipe.add_system(SystemDesc::new("regen", Phase::OnUpdate, sys_regen_health).write(Id::Component(hp_id))?)?;
 
-        let _ = pipe.add_system(
-            SystemDesc::new("post_pos_reader", Phase::OnUpdate, sys_load)
-                .read(Id::Component(pos_id))?,
-        )?;
+        let _ = pipe
+            .add_system(SystemDesc::new("post_pos_reader", Phase::OnUpdate, sys_load).read(Id::Component(pos_id))?)?;
 
         let _ = pipe.add_system(SystemDesc::new("load", Phase::OnLoad, sys_load))?;
 
@@ -706,8 +682,7 @@ fn snapshot_tab_is_deterministic_and_complete() -> Result<(), EcsError> {
     with alloc = a {
         let mut world = guard_in(World::new()?, a);
         let w = &mut world.0;
-        let _pos =
-            w.register_copy_component_with_schema::<Pos>("Pos", 0xCAFE_BABE_0000_0001)?;
+        let _pos = w.register_copy_component_with_schema::<Pos>("Pos", 0xCAFE_BABE_0000_0001)?;
         let _vel = w.register_copy_component::<Vel>("Vel")?;
 
         let ship = w.spawn_prefab("Ship")?;
@@ -867,12 +842,9 @@ impl RefWorld {
 fn run_ecs_model_case(tape: &blaze_sim::Tape, plant_skip_swap_row: bool) -> Result<(), Broke> {
     let a = alloc();
     with alloc = a {
-        let mut world = World::new()
-            .map_err(|e| Broke::Oracle(
-                blaze_own::text::format(a, format_args!("world init failed: {e}"))
-                    .as_str()
-                    .into(),
-            ))?;
+        let mut world = World::new().map_err(|e| {
+            Broke::Oracle(blaze_own::text::format(a, format_args!("world init failed: {e}")).as_str().into())
+        })?;
         let res = run_ecs_model_body(tape, plant_skip_swap_row, &mut world, a);
         world.free();
         res
@@ -884,23 +856,14 @@ fn run_ecs_model_body(
     plant_skip_swap_row: bool,
     world: &mut World<'static>,
     a: Alloc<'static>,
-) -> Result<(), Broke>
-using alloc: Alloc<'static> {
+) -> Result<(), Broke> using alloc: Alloc<'static> {
     world.set_plant_skip_swap_row_update(plant_skip_swap_row);
     let _pos_id = world
         .register_copy_component::<Pos>("Pos")
-        .map_err(|e| Broke::Oracle(
-            blaze_own::text::format(a, format_args!("reg Pos: {e}"))
-                .as_str()
-                .into(),
-        ))?;
+        .map_err(|e| Broke::Oracle(blaze_own::text::format(a, format_args!("reg Pos: {e}")).as_str().into()))?;
     let _hp_id = world
         .register_copy_component::<Health>("Health")
-        .map_err(|e| Broke::Oracle(
-            blaze_own::text::format(a, format_args!("reg Health: {e}"))
-                .as_str()
-                .into(),
-        ))?;
+        .map_err(|e| Broke::Oracle(blaze_own::text::format(a, format_args!("reg Health: {e}")).as_str().into()))?;
 
     let child_of = world.child_of();
     let is_a = world.is_a();
@@ -918,26 +881,24 @@ using alloc: Alloc<'static> {
                 let e = match world.spawn() {
                     Ok(e) => e,
                     Err(er) => {
-                        outcome = Err(Broke::Oracle(
-                            blaze_own::text::format(a, format_args!("spawn: {er}"))
-                                .as_str()
-                                .into(),
-                        ));
+                        outcome =
+                            Err(Broke::Oracle(blaze_own::text::format(a, format_args!("spawn: {er}")).as_str().into()));
                         break 'outer;
                     }
                 };
                 history.push(e);
-                assert!(matches!(ref_world.entities.try_insert(
-                    e,
-                    RefEntity { alive: true, pos: None, hp: None, parent: None, isa: None },
-                ), Ok(None)));
+                assert!(matches!(
+                    ref_world
+                        .entities
+                        .try_insert(e, RefEntity { alive: true, pos: None, hp: None, parent: None, isa: None },),
+                    Ok(None)
+                ));
             }
             1 => {
                 if history.is_empty() {
                     continue;
                 }
-                let idx = usize::try_from(tape.below(u64::try_from(history.len()).unwrap_or(1), "e"))
-                    .unwrap_or(0);
+                let idx = usize::try_from(tape.below(u64::try_from(history.len()).unwrap_or(1), "e")).unwrap_or(0);
                 let e = *history.get(idx).unwrap_or(&Entity::NULL);
                 let x = i32::try_from(tape.int_in(-50..=50, "x")).unwrap_or(0);
                 let y = i32::try_from(tape.int_in(-50..=50, "y")).unwrap_or(0);
@@ -946,9 +907,7 @@ using alloc: Alloc<'static> {
                 if alive {
                     if let Err(er) = res {
                         outcome = Err(Broke::Oracle(
-                            blaze_own::text::format(a, format_args!("set Pos: {er}"))
-                                .as_str()
-                                .into(),
+                            blaze_own::text::format(a, format_args!("set Pos: {er}")).as_str().into(),
                         ));
                         break 'outer;
                     }
@@ -956,8 +915,7 @@ using alloc: Alloc<'static> {
                         r.pos = Some(Pos { x, y });
                     }
                 } else if res != Err(EcsError::DeadEntity(e)) {
-                    outcome =
-                        Err(Broke::Oracle("dead entity set Pos did not return DeadEntity".into()));
+                    outcome = Err(Broke::Oracle("dead entity set Pos did not return DeadEntity".into()));
                     break 'outer;
                 }
             }
@@ -965,29 +923,23 @@ using alloc: Alloc<'static> {
                 if history.is_empty() {
                     continue;
                 }
-                let idx = usize::try_from(tape.below(u64::try_from(history.len()).unwrap_or(1), "e"))
-                    .unwrap_or(0);
+                let idx = usize::try_from(tape.below(u64::try_from(history.len()).unwrap_or(1), "e")).unwrap_or(0);
                 let e = *history.get(idx).unwrap_or(&Entity::NULL);
                 let hp = i32::try_from(tape.int_in(1..=200, "hp")).unwrap_or(1);
                 let res = world.set(e, Health(hp));
                 let alive = ref_world.entities.get(&e).is_some_and(|r| r.alive);
                 if alive {
                     if let Err(er) = res {
-                        outcome =
-                            Err(Broke::Oracle(
-                                blaze_own::text::format(a, format_args!("set Health: {er}"))
-                                    .as_str()
-                                    .into(),
-                            ));
+                        outcome = Err(Broke::Oracle(
+                            blaze_own::text::format(a, format_args!("set Health: {er}")).as_str().into(),
+                        ));
                         break 'outer;
                     }
                     if let Some(r) = ref_world.entities.get_mut(&e) {
                         r.hp = Some(Health(hp));
                     }
                 } else if res != Err(EcsError::DeadEntity(e)) {
-                    outcome = Err(Broke::Oracle(
-                        "dead entity set Health did not return DeadEntity".into(),
-                    ));
+                    outcome = Err(Broke::Oracle("dead entity set Health did not return DeadEntity".into()));
                     break 'outer;
                 }
             }
@@ -995,8 +947,7 @@ using alloc: Alloc<'static> {
                 if history.is_empty() {
                     continue;
                 }
-                let idx = usize::try_from(tape.below(u64::try_from(history.len()).unwrap_or(1), "e"))
-                    .unwrap_or(0);
+                let idx = usize::try_from(tape.below(u64::try_from(history.len()).unwrap_or(1), "e")).unwrap_or(0);
                 let e = *history.get(idx).unwrap_or(&Entity::NULL);
                 let res = world.remove::<Pos>(e);
                 let alive = ref_world.entities.get(&e).is_some_and(|r| r.alive);
@@ -1004,12 +955,9 @@ using alloc: Alloc<'static> {
                     let removed = match res {
                         Ok(r) => r,
                         Err(er) => {
-                            outcome =
-                                Err(Broke::Oracle(
-                                    blaze_own::text::format(a, format_args!("remove Pos: {er}"))
-                                        .as_str()
-                                        .into(),
-                                ));
+                            outcome = Err(Broke::Oracle(
+                                blaze_own::text::format(a, format_args!("remove Pos: {er}")).as_str().into(),
+                            ));
                             break 'outer;
                         }
                     };
@@ -1022,9 +970,7 @@ using alloc: Alloc<'static> {
                         r.pos = None;
                     }
                 } else if res != Err(EcsError::DeadEntity(e)) {
-                    outcome = Err(Broke::Oracle(
-                        "dead entity remove Pos did not return DeadEntity".into(),
-                    ));
+                    outcome = Err(Broke::Oracle("dead entity remove Pos did not return DeadEntity".into()));
                     break 'outer;
                 }
             }
@@ -1032,8 +978,7 @@ using alloc: Alloc<'static> {
                 if history.is_empty() {
                     continue;
                 }
-                let idx = usize::try_from(tape.below(u64::try_from(history.len()).unwrap_or(1), "e"))
-                    .unwrap_or(0);
+                let idx = usize::try_from(tape.below(u64::try_from(history.len()).unwrap_or(1), "e")).unwrap_or(0);
                 let e = *history.get(idx).unwrap_or(&Entity::NULL);
                 let res = world.remove::<Health>(e);
                 let alive = ref_world.entities.get(&e).is_some_and(|r| r.alive);
@@ -1042,9 +987,7 @@ using alloc: Alloc<'static> {
                         Ok(r) => r,
                         Err(er) => {
                             outcome = Err(Broke::Oracle(
-                                blaze_own::text::format(a, format_args!("remove Health: {er}"))
-                                    .as_str()
-                                    .into(),
+                                blaze_own::text::format(a, format_args!("remove Health: {er}")).as_str().into(),
                             ));
                             break 'outer;
                         }
@@ -1058,9 +1001,7 @@ using alloc: Alloc<'static> {
                         r.hp = None;
                     }
                 } else if res != Err(EcsError::DeadEntity(e)) {
-                    outcome = Err(Broke::Oracle(
-                        "dead entity remove Health did not return DeadEntity".into(),
-                    ));
+                    outcome = Err(Broke::Oracle("dead entity remove Health did not return DeadEntity".into()));
                     break 'outer;
                 }
             }
@@ -1087,12 +1028,9 @@ using alloc: Alloc<'static> {
                     }
                 } else {
                     if let Err(er) = res {
-                        outcome =
-                            Err(Broke::Oracle(
-                                blaze_own::text::format(a, format_args!("add ChildOf: {er}"))
-                                    .as_str()
-                                    .into(),
-                            ));
+                        outcome = Err(Broke::Oracle(
+                            blaze_own::text::format(a, format_args!("add ChildOf: {er}")).as_str().into(),
+                        ));
                         break 'outer;
                     }
                     if let Some(r) = ref_world.entities.get_mut(&c) {
@@ -1118,9 +1056,7 @@ using alloc: Alloc<'static> {
                 if let Some(old_t) = old_isa {
                     if let Err(er) = world.remove_pair(c, is_a, old_t) {
                         outcome = Err(Broke::Oracle(
-                            blaze_own::text::format(a, format_args!("rm IsA: {er}"))
-                                .as_str()
-                                .into(),
+                            blaze_own::text::format(a, format_args!("rm IsA: {er}")).as_str().into(),
                         ));
                         break 'outer;
                     }
@@ -1137,12 +1073,9 @@ using alloc: Alloc<'static> {
                     }
                 } else {
                     if let Err(er) = res {
-                        outcome =
-                            Err(Broke::Oracle(
-                                blaze_own::text::format(a, format_args!("add IsA: {er}"))
-                                    .as_str()
-                                    .into(),
-                            ));
+                        outcome = Err(Broke::Oracle(
+                            blaze_own::text::format(a, format_args!("add IsA: {er}")).as_str().into(),
+                        ));
                         break 'outer;
                     }
                     if let Some(r) = ref_world.entities.get_mut(&c) {
@@ -1154,50 +1087,38 @@ using alloc: Alloc<'static> {
                 if history.is_empty() {
                     continue;
                 }
-                let idx = usize::try_from(tape.below(u64::try_from(history.len()).unwrap_or(1), "e"))
-                    .unwrap_or(0);
+                let idx = usize::try_from(tape.below(u64::try_from(history.len()).unwrap_or(1), "e")).unwrap_or(0);
                 let e = *history.get(idx).unwrap_or(&Entity::NULL);
                 let alive = ref_world.entities.get(&e).is_some_and(|r| r.alive);
                 let res = world.despawn(e);
                 if alive {
                     if let Err(er) = res {
-                        outcome =
-                            Err(Broke::Oracle(
-                                blaze_own::text::format(a, format_args!("despawn: {er}"))
-                                    .as_str()
-                                    .into(),
-                            ));
+                        outcome = Err(Broke::Oracle(
+                            blaze_own::text::format(a, format_args!("despawn: {er}")).as_str().into(),
+                        ));
                         break 'outer;
                     }
                     ref_world.despawn_cascade(e);
                 } else if res != Err(EcsError::DeadEntity(e)) {
-                    outcome = Err(Broke::Oracle(
-                        "dead entity despawn did not return DeadEntity".into(),
-                    ));
+                    outcome = Err(Broke::Oracle("dead entity despawn did not return DeadEntity".into()));
                     break 'outer;
                 }
             }
         }
 
         if let Err(er) = world.verify_invariants() {
-            outcome =
-                Err(Broke::Oracle(
-                    blaze_own::text::format(a, format_args!("bijection invariant failed: {er}"))
-                        .as_str()
-                        .into(),
-                ));
+            outcome = Err(Broke::Oracle(
+                blaze_own::text::format(a, format_args!("bijection invariant failed: {er}")).as_str().into(),
+            ));
             break 'outer;
         }
 
         for &e in history.as_slice() {
             let Some(rec) = ref_world.entities.get(&e) else { continue };
             if world.is_alive(e) != rec.alive {
-                outcome =
-                    Err(Broke::Oracle(
-                        blaze_own::text::format(a, format_args!("liveness mismatch for {e}"))
-                            .as_str()
-                            .into(),
-                    ));
+                outcome = Err(Broke::Oracle(
+                    blaze_own::text::format(a, format_args!("liveness mismatch for {e}")).as_str().into(),
+                ));
                 break 'outer;
             }
             if !rec.alive {
@@ -1206,11 +1127,8 @@ using alloc: Alloc<'static> {
             let got_pos = match world.get::<Pos>(e) {
                 Ok(p) => p.copied(),
                 Err(er) => {
-                    outcome = Err(Broke::Oracle(
-                        blaze_own::text::format(a, format_args!("get Pos: {er}"))
-                            .as_str()
-                            .into(),
-                    ));
+                    outcome =
+                        Err(Broke::Oracle(blaze_own::text::format(a, format_args!("get Pos: {er}")).as_str().into()));
                     break 'outer;
                 }
             };
@@ -1226,9 +1144,7 @@ using alloc: Alloc<'static> {
                 Ok(h) => h.copied(),
                 Err(er) => {
                     outcome = Err(Broke::Oracle(
-                        blaze_own::text::format(a, format_args!("get Health: {er}"))
-                            .as_str()
-                            .into(),
+                        blaze_own::text::format(a, format_args!("get Health: {er}")).as_str().into(),
                     ));
                     break 'outer;
                 }
@@ -1245,9 +1161,7 @@ using alloc: Alloc<'static> {
                 Ok(h) => h.copied(),
                 Err(er) => {
                     outcome = Err(Broke::Oracle(
-                        blaze_own::text::format(a, format_args!("get_inherited Health: {er}"))
-                            .as_str()
-                            .into(),
+                        blaze_own::text::format(a, format_args!("get_inherited Health: {er}")).as_str().into(),
                     ));
                     break 'outer;
                 }
@@ -1255,32 +1169,33 @@ using alloc: Alloc<'static> {
             let exp_inherited_hp = ref_world.get_inherited_hp(e);
             if got_inherited_hp != exp_inherited_hp {
                 outcome = Err(Broke::Oracle(
-                    blaze_own::text::format(a, format_args!(
-                        "inherited Health mismatch for {e}: got {got_inherited_hp:?} vs {exp_inherited_hp:?}"
-                    ))
-                        .as_str()
-                        .into(),
+                    blaze_own::text::format(
+                        a,
+                        format_args!(
+                            "inherited Health mismatch for {e}: got {got_inherited_hp:?} vs {exp_inherited_hp:?}"
+                        ),
+                    )
+                    .as_str()
+                    .into(),
                 ));
                 break 'outer;
             }
             let got_parent = match world.parent_of(e) {
                 Ok(p) => p,
                 Err(er) => {
-                    outcome = Err(Broke::Oracle(
-                        blaze_own::text::format(a, format_args!("parent_of: {er}"))
-                            .as_str()
-                            .into(),
-                    ));
+                    outcome =
+                        Err(Broke::Oracle(blaze_own::text::format(a, format_args!("parent_of: {er}")).as_str().into()));
                     break 'outer;
                 }
             };
             if got_parent != rec.parent {
                 outcome = Err(Broke::Oracle(
-                    blaze_own::text::format(a, format_args!(
-                        "ChildOf parent mismatch for {e}: got {got_parent:?} vs {:?}", rec.parent
-                    ))
-                        .as_str()
-                        .into(),
+                    blaze_own::text::format(
+                        a,
+                        format_args!("ChildOf parent mismatch for {e}: got {got_parent:?} vs {:?}", rec.parent),
+                    )
+                    .as_str()
+                    .into(),
                 ));
                 break 'outer;
             }
@@ -1288,9 +1203,7 @@ using alloc: Alloc<'static> {
                 Ok(ps) => ps,
                 Err(er) => {
                     outcome = Err(Broke::Oracle(
-                        blaze_own::text::format(a, format_args!("targets_of: {er}"))
-                            .as_str()
-                            .into(),
+                        blaze_own::text::format(a, format_args!("targets_of: {er}")).as_str().into(),
                     ));
                     break 'outer;
                 }
@@ -1318,9 +1231,7 @@ fn property_world_matches_reference_model_and_bijection() {
 #[test]
 fn the_oracle_catches_stale_entity_row_update() {
     let config = Config { first: 2026_1123, ..Config::cases(128) };
-    blaze_sim::control(config, false, true, "", |tape, plant| {
-        run_ecs_model_case(tape, plant)
-    });
+    blaze_sim::control(config, false, true, "", |tape, plant| run_ecs_model_case(tape, plant));
 }
 
 // -----------------------------------------------------------------------------
@@ -1497,10 +1408,7 @@ fn typed_queries_chunks_3_and_4_components_filters_and_aliasing_rejection() -> R
             .relate::<AllyRel>(ally_target)?
             .id();
 
-        let e2 = w
-            .spawn_with((Pos { x: 5, y: 6 }, Vel { dx: 2, dy: 3 }, Health(40), Armor(7)))?
-            .tag::<Alive>()?
-            .id();
+        let e2 = w.spawn_with((Pos { x: 5, y: 6 }, Vel { dx: 2, dy: 3 }, Health(40), Armor(7)))?.tag::<Alive>()?.id();
 
         let e3 = w
             .spawn_with((Pos { x: 10, y: 10 }, Vel { dx: -1, dy: -2 }, Health(80), Armor(12)))?
@@ -1557,31 +1465,18 @@ fn typed_queries_chunks_3_and_4_components_filters_and_aliasing_rejection() -> R
                 + w.get::<Pos>(e3)?.ok_or(TestErr::Missing("e3 position"))?.x
         );
 
-        let non_stunned_alive = w
-            .query::<(&Pos, &Vel)>()
-            .with_tag::<Alive>()?
-            .without::<Stunned>()?
-            .count()?;
+        let non_stunned_alive = w.query::<(&Pos, &Vel)>().with_tag::<Alive>()?.without::<Stunned>()?.count()?;
         assert_eq!(non_stunned_alive, 2);
 
-        let allied_count = w
-            .query::<(&Pos, &Vel)>()
-            .with_relation::<AllyRel>(ally_target)?
-            .count()?;
+        let allied_count = w.query::<(&Pos, &Vel)>().with_relation::<AllyRel>(ally_target)?.count()?;
         assert_eq!(allied_count, 1);
 
         let with_prefabs = w.query::<(&Pos, &Vel)>().include_prefabs().count()?;
         assert_eq!(with_prefabs, 4);
 
         let pos_id = w.component_id::<Pos>().ok_or(TestErr::Missing("Pos id"))?;
-        assert_eq!(
-            w.each::<(&mut Pos, &Pos)>(|_| {}),
-            Err(EcsError::ConflictingAccess { id: Id::Component(pos_id) })
-        );
-        assert_eq!(
-            w.each::<(&Pos, &mut Pos)>(|_| {}),
-            Err(EcsError::ConflictingAccess { id: Id::Component(pos_id) })
-        );
+        assert_eq!(w.each::<(&mut Pos, &Pos)>(|_| {}), Err(EcsError::ConflictingAccess { id: Id::Component(pos_id) }));
+        assert_eq!(w.each::<(&Pos, &mut Pos)>(|_| {}), Err(EcsError::ConflictingAccess { id: Id::Component(pos_id) }));
         assert_eq!(
             w.each::<(&mut Pos, &mut Pos)>(|_| {}),
             Err(EcsError::ConflictingAccess { id: Id::Component(pos_id) })
@@ -1643,9 +1538,7 @@ fn typed_pipeline_add_query_automatic_disjoint_batching() -> Result<(), TestErr>
         let mut world = guard_in(World::new()?, a);
         let w = &mut world.0;
 
-        let e = w
-            .spawn_with((Pos { x: 1, y: 2 }, Vel { dx: 4, dy: 6 }, Health(20)))?
-            .id();
+        let e = w.spawn_with((Pos { x: 1, y: 2 }, Vel { dx: 4, dy: 6 }, Health(20)))?.id();
         let sink = w.spawn_named("AuditSink")?;
 
         let mut pipe_guard = guard_in(Pipeline::new(), a);
@@ -1735,14 +1628,7 @@ fn glitch_free_push_pull_signals_memos_diamonds_and_incremental_aggregates() -> 
 
         let b = g.memo(move |cx| cx.val(sig_a) % 2)?;
         let c = g.memo(move |cx| cx.val(sig_a) * 2)?;
-        let d = g
-            .memo(move |cx| {
-                if cx.val(flag) {
-                    cx.memo_val(b) + cx.memo_val(c)
-                } else {
-                    cx.val(other)
-                }
-            })?;
+        let d = g.memo(move |cx| if cx.val(flag) { cx.memo_val(b) + cx.memo_val(c) } else { cx.val(other) })?;
 
         let parity_memo = g.memo(move |cx| cx.memo_val(b) == 0)?;
 
@@ -1906,10 +1792,7 @@ fn flecs_4_2_parent_component_storage_1000_nodes_zero_fragmentation() -> Result<
         assert_eq!(w.parent_children_slice(root).len(), 2);
 
         // Cycle rejection on `set_parent`.
-        assert!(matches!(
-            w.set_parent(root, leaf),
-            Err(EcsError::HierarchyCycle { .. })
-        ));
+        assert!(matches!(w.set_parent(root, leaf), Err(EcsError::HierarchyCycle { .. })));
 
         let spec_guard = guard_in(QuerySpec::new().with_component(pos_cid)?.cascade_parent(), a);
         let spec = &spec_guard.0;
@@ -1955,10 +1838,8 @@ fn resolved_slot_iteration_borrows_names_and_preserves_generations() -> Result<(
         let root = Entity::from_parts(1, 1);
         let body = Entity::from_parts(2, 8);
         let title = Entity::from_parts(3, 17);
-        let mut inst_guard = guard_in(
-            super::TreeInstance { root, entities: cap::Vec::new(), slots: CapFlatMap::new() },
-            a,
-        );
+        let mut inst_guard =
+            guard_in(super::TreeInstance { root, entities: cap::Vec::new(), slots: CapFlatMap::new() }, a);
         let inst = &mut inst_guard.0;
         assert_eq!(inst.slots().len(), 0);
         inst.entities.push(root);
@@ -2189,11 +2070,10 @@ fn flecs_4_2_sparse_components_and_can_toggle_zero_archetype_moves() -> Result<(
 
         // DSL query ALSO skips disabled `e2`!
         let mut dsl_sum = 0i32;
-        let dsl_n = w
-            .exec_dsl_query("[in] Pos, [in] Vel", |row| {
-                dsl_sum += row.get::<Vel>()?.dx;
-                Ok(())
-            })?;
+        let dsl_n = w.exec_dsl_query("[in] Pos, [in] Vel", |row| {
+            dsl_sum += row.get::<Vel>()?.dx;
+            Ok(())
+        })?;
         assert_eq!(dsl_n, 2);
         assert_eq!(dsl_sum, 40);
 
@@ -2258,9 +2138,7 @@ fn flecs_4_2_monitor_data_bearing_pairs_and_relationship_traits() -> Result<(), 
         let vel_cid = w.register_copy::<Vel>()?;
 
         // 1. Multi-term `Monitor` observer: fires ONCE on Enter and ONCE on Leave!
-        let mon_spec = QuerySpec::new()
-            .with_component(pos_cid)?
-            .with_component(vel_cid)?;
+        let mon_spec = QuerySpec::new().with_component(pos_cid)?.with_component(vel_cid)?;
         let mon = w.monitor(mon_spec)?;
 
         let e = w.spawn()?;
@@ -2302,10 +2180,7 @@ fn flecs_4_2_monitor_data_bearing_pairs_and_relationship_traits() -> Result<(), 
         let eats = w.spawn_named("Eats")?;
         w.set_one_of(eats, food_scope)?;
         w.add_pair(e, eats, apple)?;
-        assert!(matches!(
-            w.add_pair(e, eats, rock),
-            Err(EcsError::OneOfViolation { .. })
-        ));
+        assert!(matches!(w.add_pair(e, eats, rock), Err(EcsError::OneOfViolation { .. })));
 
         // 4. `Union`: exclusive + non-fragmenting (0 archetype moves)!
         let state_rel = w.spawn_named("MoveState")?;
@@ -2348,10 +2223,7 @@ fn flecs_4_2_monitor_data_bearing_pairs_and_relationship_traits() -> Result<(), 
         w.set_on_delete_target(owns_panic, OnDeletePolicy::Panic)?;
         let t_panic = w.spawn()?;
         w.add_pair(e, owns_panic, t_panic)?;
-        assert!(matches!(
-            w.despawn(t_panic),
-            Err(EcsError::OnDeleteTargetPanic { .. })
-        ));
+        assert!(matches!(w.despawn(t_panic), Err(EcsError::OnDeleteTargetPanic { .. })));
         assert!(w.is_alive(t_panic), "Panic policy must refuse without deleting target");
         assert!(w.is_alive(e), "Panic policy must leave holder alive");
 
@@ -2375,8 +2247,7 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() -> 
     }
 
     impl SnapshotCodec for GameConfig {
-        fn encode_snapshot(&self, out: &mut cap::Vec<u8>) -> Result<(), EcsError>
-        using alloc: Alloc<'_> {
+        fn encode_snapshot(&self, out: &mut cap::Vec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
             out.try_extend_from_slice(&self.gravity.to_le_bytes())?;
             Ok(())
         }
@@ -2393,8 +2264,7 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() -> 
     struct SparseMana(u32);
 
     impl SnapshotCodec for SparseMana {
-        fn encode_snapshot(&self, out: &mut cap::Vec<u8>) -> Result<(), EcsError>
-        using alloc: Alloc<'_> {
+        fn encode_snapshot(&self, out: &mut cap::Vec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
             out.try_extend_from_slice(&self.0.to_le_bytes())?;
             Ok(())
         }
@@ -2427,27 +2297,24 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() -> 
         let (e1, e2, e3) = {
             let mut sb = SceneBuilder::with_parent_storage(w);
             let _ = sb.singleton(GameConfig { gravity: -981 })?;
-            let root = sb
-                .entity("Hero", |scene: &mut SceneBuilder<'_, '_>, e: Entity| {
-                    let world = scene.world_mut();
-                    world.set_copy(e, Pos { x: 30, y: 1 })?;
-                    world.set_copy(e, Vel { dx: 1, dy: 0 })?;
-                    world.set_copy(e, Health(100))
-                })?;
-            let c1 = sb
-                .entity("Wingman1", |scene: &mut SceneBuilder<'_, '_>, e: Entity| {
-                    let world = scene.world_mut();
-                    world.set_parent(e, root)?;
-                    world.set_copy(e, Pos { x: 10, y: 2 })?;
-                    world.set_copy(e, Vel { dx: 2, dy: 0 })
-                })?;
-            let c2 = sb
-                .entity("Wingman2", |scene: &mut SceneBuilder<'_, '_>, e: Entity| {
-                    let world = scene.world_mut();
-                    world.set_parent(e, root)?;
-                    world.set_copy(e, Pos { x: 20, y: 3 })?;
-                    world.set_copy(e, Vel { dx: 3, dy: 0 })
-                })?;
+            let root = sb.entity("Hero", |scene: &mut SceneBuilder<'_, '_>, e: Entity| {
+                let world = scene.world_mut();
+                world.set_copy(e, Pos { x: 30, y: 1 })?;
+                world.set_copy(e, Vel { dx: 1, dy: 0 })?;
+                world.set_copy(e, Health(100))
+            })?;
+            let c1 = sb.entity("Wingman1", |scene: &mut SceneBuilder<'_, '_>, e: Entity| {
+                let world = scene.world_mut();
+                world.set_parent(e, root)?;
+                world.set_copy(e, Pos { x: 10, y: 2 })?;
+                world.set_copy(e, Vel { dx: 2, dy: 0 })
+            })?;
+            let c2 = sb.entity("Wingman2", |scene: &mut SceneBuilder<'_, '_>, e: Entity| {
+                let world = scene.world_mut();
+                world.set_parent(e, root)?;
+                world.set_copy(e, Pos { x: 20, y: 3 })?;
+                world.set_copy(e, Vel { dx: 3, dy: 0 })
+            })?;
             (root, c1, c2)
         };
 
@@ -2463,8 +2330,7 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() -> 
         let g_spec = &g_spec_guard.0;
         let grouped = w.query_grouped(g_spec)?;
         assert_eq!(grouped.groups.len(), 2);
-        let total_grouped: usize =
-            grouped.groups.as_slice().iter().map(|g| grouped.group_entities(g).len()).sum();
+        let total_grouped: usize = grouped.groups.as_slice().iter().map(|g| grouped.group_entities(g).len()).sum();
         assert_eq!(total_grouped, 3);
         for group in grouped.groups.as_slice() {
             if group.group_key == red {
@@ -2479,10 +2345,8 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() -> 
         // `order_by` sorts deterministically by Pos.x ascending: e2(10), e3(20), e1(30)!
         let o_spec_guard = guard_in(QuerySpec::new().with_component(pos_cid)?, a);
         let o_spec = &o_spec_guard.0;
-        let ordered = w
-            .query_ordered_by(o_spec, |world, ent| {
-                world.get::<Pos>(ent).ok().flatten().map_or(i32::MAX, |p| p.x)
-            })?;
+        let ordered =
+            w.query_ordered_by(o_spec, |world, ent| world.get::<Pos>(ent).ok().flatten().map_or(i32::MAX, |p| p.x))?;
         assert_eq!(ordered.as_slice(), &[e2, e3, e1]);
         ordered.free();
 
@@ -2526,10 +2390,7 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() -> 
         let _ = w2.register_codec::<SparseMana>()?;
 
         // Corrupted snapshot refused cleanly.
-        assert!(matches!(
-            w2.restore_snapshot(b"BAD!"),
-            Err(EcsError::InvalidSnapshot { .. })
-        ));
+        assert!(matches!(w2.restore_snapshot(b"BAD!"), Err(EcsError::InvalidSnapshot { .. })));
 
         w2.restore_snapshot(bytes1.as_slice())?;
         assert_eq!(w2.sync_query(cached)?, w2.table_count() - prefix);
@@ -2569,30 +2430,15 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
         let a = alloc();
         with alloc = a {
             let mut w = World::new()
-                .map_err(|e| Broke::Oracle(
-                    blaze_own::text::format(a, format_args!("init: {e}"))
-                        .as_str()
-                        .into(),
-                ))?;
+                .map_err(|e| Broke::Oracle(blaze_own::text::format(a, format_args!("init: {e}")).as_str().into()))?;
             let setup = (|| -> Result<(), Broke> {
                 w.register_copy::<Pos>()
-                    .map_err(|e| Broke::Oracle(
-                        blaze_own::text::format(a, format_args!("Pos: {e}"))
-                            .as_str()
-                            .into(),
-                    ))?;
+                    .map_err(|e| Broke::Oracle(blaze_own::text::format(a, format_args!("Pos: {e}")).as_str().into()))?;
                 w.register_toggleable::<Vel>()
-                    .map_err(|e| Broke::Oracle(
-                        blaze_own::text::format(a, format_args!("Vel: {e}"))
-                            .as_str()
-                            .into(),
-                    ))?;
-                w.register_sparse::<SimSparse>()
-                    .map_err(|e| Broke::Oracle(
-                        blaze_own::text::format(a, format_args!("Sparse: {e}"))
-                            .as_str()
-                            .into(),
-                    ))?;
+                    .map_err(|e| Broke::Oracle(blaze_own::text::format(a, format_args!("Vel: {e}")).as_str().into()))?;
+                w.register_sparse::<SimSparse>().map_err(|e| {
+                    Broke::Oracle(blaze_own::text::format(a, format_args!("Sparse: {e}")).as_str().into())
+                })?;
                 Ok(())
             })();
             if let Err(e) = setup {
@@ -2632,9 +2478,7 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
                             let moves_before = w.archetype_moves();
                             if let Err(err) = w.set(e, SimSparse(42)) {
                                 res = Err(Broke::Oracle(
-                                    blaze_own::text::format(a, format_args!("set sparse: {err}"))
-                                        .as_str()
-                                        .into(),
+                                    blaze_own::text::format(a, format_args!("set sparse: {err}")).as_str().into(),
                                 ));
                                 break;
                             }
@@ -2651,9 +2495,7 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
                             let moves_before = w.archetype_moves();
                             if let Err(err) = w.disable::<Vel>(e).and_then(|()| w.enable::<Vel>(e)) {
                                 res = Err(Broke::Oracle(
-                                    blaze_own::text::format(a, format_args!("toggle Vel: {err}"))
-                                        .as_str()
-                                        .into(),
+                                    blaze_own::text::format(a, format_args!("toggle Vel: {err}")).as_str().into(),
                                 ));
                                 break;
                             }
@@ -2675,9 +2517,7 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
                                 Ok(()) | Err(EcsError::HierarchyCycle { .. }) => {}
                                 Err(err) => {
                                     res = Err(Broke::Oracle(
-                                        blaze_own::text::format(a, format_args!("set parent: {err}"))
-                                            .as_str()
-                                            .into(),
+                                        blaze_own::text::format(a, format_args!("set parent: {err}")).as_str().into(),
                                     ));
                                     break;
                                 }
@@ -2696,9 +2536,7 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
                                 Err(EcsError::HierarchyCycle { relation, .. }) if relation == w.child_of() => break,
                                 Err(e) => {
                                     res = Err(Broke::Oracle(
-                                        blaze_own::text::format(a, format_args!("defer_end: {e}"))
-                                            .as_str()
-                                            .into(),
+                                        blaze_own::text::format(a, format_args!("defer_end: {e}")).as_str().into(),
                                     ));
                                     break;
                                 }
@@ -2711,9 +2549,7 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
                         if w.is_alive(e) {
                             if let Err(err) = w.despawn(e) {
                                 res = Err(Broke::Oracle(
-                                    blaze_own::text::format(a, format_args!("despawn: {err}"))
-                                        .as_str()
-                                        .into(),
+                                    blaze_own::text::format(a, format_args!("despawn: {err}")).as_str().into(),
                                 ));
                                 break;
                             }
@@ -2723,11 +2559,7 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
                 }
                 if w.defer_depth() == 0 {
                     if let Err(e) = w.verify_invariants() {
-                        res = Err(Broke::Oracle(
-                            blaze_own::text::format(a, format_args!("inv: {e}"))
-                                .as_str()
-                                .into(),
-                        ));
+                        res = Err(Broke::Oracle(blaze_own::text::format(a, format_args!("inv: {e}")).as_str().into()));
                         break;
                     }
                 }
@@ -2739,9 +2571,7 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
                     Err(EcsError::HierarchyCycle { relation, .. }) if relation == w.child_of() => break,
                     Err(e) => {
                         res = Err(Broke::Oracle(
-                            blaze_own::text::format(a, format_args!("final defer_end: {e}"))
-                                .as_str()
-                                .into(),
+                            blaze_own::text::format(a, format_args!("final defer_end: {e}")).as_str().into(),
                         ));
                         break;
                     }
@@ -2749,11 +2579,8 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
             }
             if res.is_ok() {
                 if let Err(e) = w.verify_invariants() {
-                    res = Err(Broke::Oracle(
-                        blaze_own::text::format(a, format_args!("final inv: {e}"))
-                            .as_str()
-                            .into(),
-                    ));
+                    res =
+                        Err(Broke::Oracle(blaze_own::text::format(a, format_args!("final inv: {e}")).as_str().into()));
                 }
             }
             ents.free();

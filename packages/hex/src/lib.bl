@@ -69,11 +69,7 @@ fn digits_encode_the_low_nibble(byte: u8) -> bool {
     let n = byte & 15;
     let lower = digit(byte);
     let upper = digit_upper(byte);
-    if n < 10 {
-        lower == b'0' + n && upper == lower
-    } else {
-        lower == b'a' - 10 + n && upper == b'A' - 10 + n
-    }
+    if n < 10 { lower == b'0' + n && upper == lower } else { lower == b'a' - 10 + n && upper == b'A' - 10 + n }
 }
 
 /// `value`'s two lowercase digits, high nibble first.
@@ -111,7 +107,13 @@ pub const fn nibble_lower(byte: u8) -> Option<u8> {
 const fn digit_value(byte: u8, lower: bool) -> u8 {
     let number = byte.wrapping_sub(b'0');
     let letter = (byte | if lower { 0 } else { 32 }).wrapping_sub(b'a');
-    if number < 10 { number } else if letter < 6 { letter + 10 } else { 16 }
+    if number < 10 {
+        number
+    } else if letter < 6 {
+        letter + 10
+    } else {
+        16
+    }
 }
 
 /// Four bytes as eight lowercase digits, high nibble first: the way back of [`decode_word`].

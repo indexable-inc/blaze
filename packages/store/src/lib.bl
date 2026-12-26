@@ -21,24 +21,15 @@ pub type Error {
     Scratch
 }
 
-pub type Entry<'a>(
-    pub name: &'a str,
-    pub child: Digest,
-)
+pub type Entry<'a>(pub name: &'a str, pub child: Digest)
 
-pub type Value<'a> {
-    File(&'a [u8]) |
-    Tree(Tree<'a>)
-}
+pub type Value<'a> { File(&'a [u8]) | Tree(Tree<'a>) }
 
 const TREE: [u8; 8] = *b"BLZTREE1";
 const SCHEMA: blaze_format_core::SchemaHash = blaze_format_core::schema("store.tree(front,ids32)");
 const HEADER: usize = blaze_format_core::derive_record::PREAMBLE_LEN;
 
-sealed type Tree<'a>(
-    names: blaze_columns::enc::front::FrontView<'a>,
-    ids: blaze_columns::enc::IdView<'a, 32>,
-)
+sealed type Tree<'a>(names: blaze_columns::enc::front::FrontView<'a>, ids: blaze_columns::enc::IdView<'a, 32>)
 
 fn check_name(move last: Option<&str>, name: &str) -> Result<(), Error> {
     blaze_file_system::Leaf::new(name).map_err(|_| Error::Name)?;
@@ -92,8 +83,7 @@ fn encode_tree(
     blaze_columns::enc::encode_ids(children, mut columns).map_err(Error::Column)?;
     let len = columns.len().checked_add(HEADER + 4).ok_or(Error::Scratch)?;
     let len = u64::try_from(len).map_err(|_| Error::Scratch)?;
-    blaze_format_core::derive_record::write_preamble(mut record, TREE, 1, 0, len, SCHEMA)
-        .map_err(|_| Error::Scratch)?;
+    blaze_format_core::derive_record::write_preamble(mut record, TREE, 1, 0, len, SCHEMA).map_err(|_| Error::Scratch)?;
     record.try_extend_from_slice(&n.to_le_bytes()).map_err(|_| Error::Scratch)?;
     record.try_extend_from_slice(columns.as_slice()).map_err(|_| Error::Scratch)
 }
@@ -116,10 +106,7 @@ fn root_path(name: &str) -> Result<blaze_path::Path, Error> {
     Ok(path("roots")?.join(leaf.as_path()))
 }
 
-sealed type Store<'a>(
-    dir: Dir,
-    cx: &'a blaze_runtime::Cx,
-)
+sealed type Store<'a>(dir: Dir, cx: &'a blaze_runtime::Cx)
 
 pub fn with_store<T>(
     cx: &blaze_runtime::Cx,
@@ -251,7 +238,11 @@ impl Store<'_> {
 
     /// With a candidate, validate only. Otherwise mark all roots before
     /// touching any object. The work list also bounds stack use for deep trees.
-    fn trace(self, move candidate: Option<Digest>, move mut visit: impl FnMut(Digest, &[u8]) -> Result<(), Error>) -> Result<usize, Error> {
+    fn trace(
+        self,
+        move candidate: Option<Digest>,
+        move mut visit: impl FnMut(Digest, &[u8]) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
         let mut work = blaze_own::Vec::new_in(self.cx.frame());
         let mut live = blaze_hash::HashSet::new_in(self.cx.frame());
         if let Some(id) = candidate {
@@ -313,11 +304,7 @@ mod tests;
 /// Evidence about this locked store only. The object path was statted
 /// absent after synced collection. No claim about physical blocks,
 /// temporary files, other digests, other stores or exported copies.
-pub type Absence(
-    pub object: Digest,
-    pub rewritten: usize,
-    pub removed: usize,
-)
+pub type Absence(pub object: Digest, pub rewritten: usize, pub removed: usize)
 
 impl Store<'_> {
     /// Replace one complete file object everywhere. The caller supplies
@@ -326,12 +313,16 @@ impl Store<'_> {
     /// partial run produces no receipt. Collection includes unrelated garbage.
     pub fn forget(self, target: Digest, replacement: &[u8]) -> Result<Absence, Error> {
         let safe = self.put(replacement)?;
-        if safe == target { return Err(Error::Corrupt); }
+        if safe == target {
+            return Err(Error::Corrupt);
+        }
         let file = object(&target)?;
         let mut buf = self.cx.bytes();
         if self.dir.stat(self.cx, &file).map_err(Error::Fs)?.is_some() {
             let stored = self.get(&target, mut buf)?;
-            let Value::File(_) = stored else { return Err(Error::Corrupt); };
+            let Value::File(_) = stored else {
+                return Err(Error::Corrupt);
+            };
         }
         let mut mapped = blaze_hash::HashMap::new_in(self.cx.frame());
         mapped.try_reserve(1).map_err(|_| Error::Scratch)?;
@@ -341,11 +332,15 @@ impl Store<'_> {
         if let Some(roots) = self.dir.entries(self.cx, &path("roots")?).map_err(Error::Fs)? {
             for i in 0..roots.len() {
                 let name = roots.name(i);
-                if name.starts_with('.') { continue; }
+                if name.starts_with('.') {
+                    continue;
+                }
                 let old = self.root(name)?.ok_or(Error::Corrupt)?;
                 work.try_push((old, false)).map_err(|_| Error::Scratch)?;
                 while let Some((id, visited)) = work.pop() {
-                    if mapped.get(&id).is_some() { continue; }
+                    if mapped.get(&id).is_some() {
+                        continue;
+                    }
                     let mut new = id;
                     let stored = self.get(&id, mut buf)?;
                     if let Value::Tree(tree) = stored {
@@ -401,8 +396,12 @@ impl Store<'_> {
 
     /// Stage a frame. Only a successful pin validates the entire closure.
     pub fn receive(self, id: Digest, bytes: &[u8]) -> Result<(), Error> {
-        if blaze_blake3::hash(bytes) != id { return Err(Error::Corrupt); }
-        if !bytes.starts_with(&[0]) { Tree::open(bytes)?; }
+        if blaze_blake3::hash(bytes) != id {
+            return Err(Error::Corrupt);
+        }
+        if !bytes.starts_with(&[0]) {
+            Tree::open(bytes)?;
+        }
         self.publish(bytes)?;
         Ok(())
     }
@@ -413,7 +412,9 @@ impl Store<'_> {
         if let Some(roots) = self.dir.entries(self.cx, &path("roots")?).map_err(Error::Fs)? {
             for i in 0..roots.len() {
                 let name = roots.name(i);
-                if name.starts_with('.') { continue; }
+                if name.starts_with('.') {
+                    continue;
+                }
                 let head = self.root(name)?.ok_or(Error::Corrupt)?;
                 self.send(head, |id, bytes: &[u8]| emit(name, id, bytes.len()))?;
             }
@@ -425,20 +426,32 @@ impl Store<'_> {
 impl Store<'_> {
     /// Find literal occurrences in reachable file payloads, including
     /// files holding a larger text. Do not return any matching plaintext.
-    pub fn containing(self, needle: &[u8], move mut emit: impl FnMut(Digest) -> Result<(), Error>) -> Result<(), Error> {
-        if needle.is_empty() { return Err(Error::Name); }
+    pub fn containing(
+        self,
+        needle: &[u8],
+        move mut emit: impl FnMut(Digest) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if needle.is_empty() {
+            return Err(Error::Name);
+        }
         let mut seen = blaze_hash::HashSet::new_in(self.cx.frame());
         if let Some(roots) = self.dir.entries(self.cx, &path("roots")?).map_err(Error::Fs)? {
             for i in 0..roots.len() {
                 let name = roots.name(i);
-                if name.starts_with('.') { continue; }
+                if name.starts_with('.') {
+                    continue;
+                }
                 let head = self.root(name)?.ok_or(Error::Corrupt)?;
                 self.send(head, |id: Digest, bytes: &[u8]| {
-                    if seen.contains(&id) { return Ok(()); }
+                    if seen.contains(&id) {
+                        return Ok(());
+                    }
                     seen.try_reserve(1).map_err(|_| Error::Scratch)?;
                     seen.insert(id);
                     if let Some(file) = bytes.strip_prefix(&[0]) {
-                        if file.windows(needle.len()).any(|part| part == needle) { emit(id)?; }
+                        if file.windows(needle.len()).any(|part| part == needle) {
+                            emit(id)?;
+                        }
                     }
                     Ok(())
                 })?;
@@ -464,21 +477,16 @@ impl Store<'_> {
     }
 }
 
-pub type Replica<'a>(
-    pub name: &'a str,
-    pub reachable: Option<&'a Store<'a>>,
-)
+pub type Replica<'a>(pub name: &'a str, pub reachable: Option<&'a Store<'a>>)
 
-pub type Coverage {
-    Verified |
-    Unreachable |
-    Failed(Error)
-}
+pub type Coverage { Verified | Unreachable | Failed(Error) }
 
 /// The inventory is supplied by the owner. Report even failed and
 /// disconnected copies, and continue with every remaining store.
 pub fn redact_all(
-    replicas: &[Replica<'_>], needle: &[u8], replacement: &[u8],
+    replicas: &[Replica<'_>],
+    needle: &[u8],
+    replacement: &[u8],
     move mut removed: impl FnMut(&str, Absence),
     move mut report: impl FnMut(&str, Coverage),
 ) {

@@ -25,7 +25,10 @@
 //! Mach services, `blaze-cargo/src/sandbox/macos.rs`): it filters no system call by number and
 //! macOS has one wait driver, so there is nothing of this to run there.
 
-use blaze_sys::{Errno, linux, posix::{net, types::pid_t}};
+use blaze_sys::{
+    Errno, linux,
+    posix::{net, types::pid_t},
+};
 use std::{
     panic::{UnwindSafe, catch_unwind},
     time::Duration,
@@ -74,11 +77,8 @@ fn install_filter() -> Result<(), String> {
     let setup = u32::try_from(linux::nr::IO_URING_SETUP)
         .map_err(|_| "io_uring_setup number exceeds the filter field".to_owned())?;
     let insn = |code, jt, jf, k| linux::SockFilter { code, jt, jf, k };
-    let (load, jump, ret) = (
-        net::BPF_LD | net::BPF_W | net::BPF_ABS,
-        net::BPF_JMP | net::BPF_JEQ | net::BPF_K,
-        net::BPF_RET | net::BPF_K,
-    );
+    let (load, jump, ret) =
+        (net::BPF_LD | net::BPF_W | net::BPF_ABS, net::BPF_JMP | net::BPF_JEQ | net::BPF_K, net::BPF_RET | net::BPF_K);
     let filter = [
         // The call's number, which is `io_uring_setup`'s or not.
         insn(load, 0, 0, 0),
@@ -87,9 +87,8 @@ fn install_filter() -> Result<(), String> {
         insn(ret, 0, 0, net::SECCOMP_RET_ALLOW),
     ];
     linux::prctl(linux::Prctl::NoNewPrivs).map_err(|error| format!("no_new_privs: {error:?}"))?;
-    linux::seccomp_filter(&filter, linux::SeccompFlags::NONE).map_err(|error| {
-        format!("seccomp: {}", std::io::Error::from_raw_os_error(i32::from(error.raw())))
-    })
+    linux::seccomp_filter(&filter, linux::SeccompFlags::NONE)
+        .map_err(|error| format!("seccomp: {}", std::io::Error::from_raw_os_error(i32::from(error.raw()))))
 }
 
 /// What `io_uring_setup` answers this thread: the error's number.
@@ -199,8 +198,7 @@ pub fn run(case: &'static str, marked: bool, within: Duration) -> Ended {
         return failed(why);
     }
     // alloc: a test's outcome
-    let said =
-        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     match (hung, out.status.code()) {
         (true, _) => Ended::Hung { case, within, said },
         (false, Some(0)) => Ended::Passed { said },
@@ -251,10 +249,8 @@ mod tests {
             Waited::Deadline => panic!("a written pipe did not poll readable within 60 s"),
         }
 
-        let mut child = ok(std::process::Command::new("/bin/sh")
-            .args(["-c", "exit 7"])
-            .stdin(std::process::Stdio::null())
-            .spawn());
+        let mut child =
+            ok(std::process::Command::new("/bin/sh").args(["-c", "exit 7"]).stdin(std::process::Stdio::null()).spawn());
         let pid = ok(i32::try_from(child.id()));
         let ended = ok(exited("a filtered test's child", pid, long(&clock), &clock));
         assert_eq!(ended, Waited::Ready(()), "a child that exits at once had not within 60 s");
@@ -263,14 +259,12 @@ mod tests {
         let parker = Arc::new(Parker::new());
         let waker = {
             let parker = Arc::clone(&parker); // clone: a reference count, for the waking thread
-            ok(std::thread::Builder::new()
-                .name("filtered-unpark".to_owned())
-                .spawn(move || {
-                    let clock = Monotonic::new();
-                    let until = Deadline::after(clock.now(), ms(20));
-                    ok(sleep_until("a filtered test's pause before its unpark", until, &clock));
-                    parker.unpark();
-                }))
+            ok(std::thread::Builder::new().name("filtered-unpark".to_owned()).spawn(move || {
+                let clock = Monotonic::new();
+                let until = Deadline::after(clock.now(), ms(20));
+                ok(sleep_until("a filtered test's pause before its unpark", until, &clock));
+                parker.unpark();
+            }))
         };
         let parked = ok(parker.park("a filtered test's park", long(&clock), &clock));
         assert_eq!(parked, Waited::Ready(()), "a park was not ended by its unpark within 60 s");

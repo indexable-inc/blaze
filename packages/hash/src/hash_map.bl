@@ -19,7 +19,12 @@
 //! names and meanings; its iteration order is the table's slot order, a function of the inserts,
 //! the removals and the hasher, the same on every run.
 
-use core::{alloc::Allocator, fmt, iter::{FusedIterator, Walk}, ops::Index};
+use core::{
+    alloc::Allocator,
+    fmt,
+    iter::{FusedIterator, Walk},
+    ops::Index,
+};
 
 use blaze_own::AllocFailure;
 use blaze_swiss::At;
@@ -279,10 +284,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     /// started, then each probed in order, so on a table larger than the cache the batch's
     /// misses overlap.
     #[inline]
-    pub(crate) fn find_many<Q: ?Sized + Equivalent<K>, const N: usize>(
-        &self,
-        keys: [&Q; N],
-    ) -> [Option<usize>; N]
+    pub(crate) fn find_many<Q: ?Sized + Equivalent<K>, const N: usize>(&self, keys: [&Q; N]) -> [Option<usize>; N]
     where
         S: KeyHash<Q>,
     {
@@ -343,10 +345,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     /// It loses on a table the cache holds (10^3 to 10^5 entries: 0.83 to 1.03 times in
     /// every shape), so it is for tables past the cache and keys mostly held.
     #[inline]
-    pub fn get_many<Q: ?Sized + Equivalent<K>, const N: usize>(
-        &self,
-        keys: [&Q; N],
-    ) -> [Option<&V>; N]
+    pub fn get_many<Q: ?Sized + Equivalent<K>, const N: usize>(&self, keys: [&Q; N]) -> [Option<&V>; N]
     where
         S: KeyHash<Q>,
     {
@@ -395,7 +394,13 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let Map { table, hasher } = self;
         let hash = hasher.hash_for::<K>(&key);
-        match table.find_or_fill(hash, (key, value), |(key, _), (held, _)| *held == *key, |entry| entry, by_key(&*hasher)) {
+        match table.find_or_fill(
+            hash,
+            (key, value),
+            |(key, _), (held, _)| *held == *key,
+            |entry| entry,
+            by_key(&*hasher),
+        ) {
             Ok((index, Some((_, value)))) => Some(core::mem::replace(&mut table.get_mut(index).1, value)),
             Ok((_, None)) => None,
             Err(refused) => raw::fail(refused.why),
@@ -459,11 +464,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     /// on a hit. `make` must return a key equal to `key` (checked in debug builds); a refused
     /// allocation is a panic naming it.
     #[inline]
-    pub fn get_or_insert_with<Q: ?Sized + Equivalent<K>>(
-        &mut self,
-        key: &Q,
-        make: impl FnOnce(&Q) -> (K, V),
-    ) -> &mut V
+    pub fn get_or_insert_with<Q: ?Sized + Equivalent<K>>(&mut self, key: &Q, make: impl FnOnce(&Q) -> (K, V)) -> &mut V
     where
         S: KeyHash<Q>,
     {
@@ -1003,8 +1004,7 @@ impl<K: fmt::Debug, V: fmt::Debug, S, A: Allocator> fmt::Debug for Map<K, V, S, 
 /// The same keys, each with an equal value, whatever the order.
 impl<K: Eq, V: PartialEq, S: KeyHash<K>, A: Allocator> PartialEq for Map<K, V, S, A> {
     fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len()
-            && self.iter().all(|(key, value)| other.get(key).is_some_and(|it| *value == *it))
+        self.len() == other.len() && self.iter().all(|(key, value)| other.get(key).is_some_and(|it| *value == *it))
     }
 }
 
@@ -1061,9 +1061,7 @@ impl<'a, K, V, S, A: Allocator> IntoIterator for &'a mut Map<K, V, S, A> {
 
 /// `collect()` into a map in an allocator that is `Default` (`Global`); one in a frame is
 /// made with [`Map::from_iter_in`]. The ratchet's, as [`Default`].
-impl<K: Eq, V, S: KeyHash<K> + Default, A: Allocator + Default> FromIterator<(K, V)>
-    for Map<K, V, S, A>
-{
+impl<K: Eq, V, S: KeyHash<K> + Default, A: Allocator + Default> FromIterator<(K, V)> for Map<K, V, S, A> {
     #[inline]
     fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
         Map::from_iter_in(iter, A::default())
@@ -1083,9 +1081,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Extend<(K, V)> for Map<K, V, S, A> {
     }
 }
 
-impl<'a, K: Eq + Copy, V: Copy, S: KeyHash<K>, A: Allocator> Extend<(&'a K, &'a V)>
-    for Map<K, V, S, A>
-{
+impl<'a, K: Eq + Copy, V: Copy, S: KeyHash<K>, A: Allocator> Extend<(&'a K, &'a V)> for Map<K, V, S, A> {
     #[inline]
     fn extend<I: IntoIterator<Item = (&'a K, &'a V)>>(&mut self, iter: I) {
         self.extend(iter.into_iter().map(|(key, value)| (*key, *value)));

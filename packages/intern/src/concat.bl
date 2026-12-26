@@ -12,9 +12,7 @@ impl Symbol {
     /// storage cannot be reserved.
     pub fn intern_concat(parts: &[&str]) -> Option<Symbol> {
         // Reject lengths the record cannot represent before allocating the joined text.
-        let len = parts
-            .iter()
-            .try_fold(0usize, |sum, part| sum.checked_add(part.len()))?;
+        let len = parts.iter().try_fold(0usize, |sum, part| sum.checked_add(part.len()))?;
         if !crate::typed::fits_record(len) {
             return None;
         }

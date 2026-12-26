@@ -195,10 +195,7 @@ where
         self.inner.perform(request, |perf| match perf {
             Perform::Answered(ans) => {
                 let recorded = Req::record_answer(&ans);
-                if entries
-                    .push(TranscriptEntry::Answered { req: req_copy, ans: recorded })
-                    .is_err()
-                {
+                if entries.push(TranscriptEntry::Answered { req: req_copy, ans: recorded }).is_err() {
                     *overflowed = overflowed.saturating_add(1);
                 }
                 deliver(Perform::Answered(ans))

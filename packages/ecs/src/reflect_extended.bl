@@ -28,20 +28,11 @@ pub const fn fields_of<T: ?Sized>() -> FieldsOf<T> {
 
 /// Collects deterministic [`FieldDesc`] metadata (`name`, `index`, `offset`, `size`, `align`,
 /// `ty_name`, `type_tag`) for every field of `T` via `inline for f in fields_of::<T>()`.
-pub fn reflect_fields<T: 'static>() -> Result<cap::Vec<FieldDesc>, AllocFailure>
-using alloc: Alloc<'_> {
+pub fn reflect_fields<T: 'static>() -> Result<cap::Vec<FieldDesc>, AllocFailure> using alloc: Alloc<'_> {
     let mut out = guard(cap::Vec::<FieldDesc>::new(), alloc);
     inline for f in fields_of::<T>() {
         out.0
-            .try_push(FieldDesc::from_raw(
-                f.name,
-                f.index,
-                f.offset,
-                f.size,
-                f.align,
-                f.ty_name,
-                f.type_tag,
-            ))
+            .try_push(FieldDesc::from_raw(f.name, f.index, f.offset, f.size, f.align, f.ty_name, f.type_tag))
             .map_err(|r| r.why)?;
     }
     Ok(dismiss(out))
@@ -98,12 +89,7 @@ using alloc: Alloc<'a> {
     let mut list = OwnVec::new_in(alloc);
     inline for f in fields_of::<T>() {
         let mut fobj = schema_map(&[("name", f.name), ("type", f.ty_name), ("tag", f.type_tag)])?;
-        for (key, value) in [
-            ("index", f.index),
-            ("offset", f.offset),
-            ("size", f.size),
-            ("align", f.align),
-        ] {
+        for (key, value) in [("index", f.index), ("offset", f.offset), ("size", f.size), ("align", f.align)] {
             fobj.insert(
                 OwnString::try_from_str_in(key, alloc)?,
                 Value::Int(Int::from(blaze_int::Cast::<usize, u64>::widen(value))),

@@ -124,7 +124,10 @@ impl<A: Allocator + Clone> Muxer<A> {
         }
         // configurationVersion 1, and the fixed header before the arrays (23 bytes).
         if track.hvcc.len() < 23 || track.hvcc[0] != 1 {
-            return Err(MuxError::Config { field: "hvcc", why: "is not an HEVCDecoderConfigurationRecord (version 1, 23 bytes or more)" });
+            return Err(MuxError::Config {
+                field: "hvcc",
+                why: "is not an HEVCDecoderConfigurationRecord (version 1, 23 bytes or more)",
+            });
         }
         let mut hvcc = Vec::new_in(alloc.clone());
         hvcc.try_reserve_exact(track.hvcc.len())
@@ -182,14 +185,21 @@ impl<A: Allocator + Clone> Muxer<A> {
         if offset < 0 {
             return Err(MuxError::Order { sample: n, why: "it is presented before it is decoded" });
         }
-        let offset = u32::try_from(offset).map_err(|_| MuxError::Range { sample: n, what: "composition offset", value: offset })?;
-        let dt = packet.dts.checked_sub(d0).ok_or(MuxError::Range { sample: n, what: "decode time", value: packet.dts })?;
+        let offset = u32::try_from(offset).map_err(|_| MuxError::Range {
+            sample: n,
+            what: "composition offset",
+            value: offset,
+        })?;
+        let dt =
+            packet.dts.checked_sub(d0).ok_or(MuxError::Range { sample: n, what: "decode time", value: packet.dts })?;
         let size = u32::try_from(packet.data.len()).map_err(|_| MuxError::Range {
             sample: n,
             what: "sample size",
             value: i64::try_from(packet.data.len()).unwrap_or(i64::MAX),
         })?;
-        let shown_end = packet.pts.checked_sub(p0)
+        let shown_end = packet
+            .pts
+            .checked_sub(p0)
             .and_then(|start| start.checked_add(i64::from(packet.duration)))
             .ok_or(MuxError::Range { sample: n, what: "presentation end", value: packet.pts })?;
         let count = n.checked_add(1).ok_or(MuxError::TooLarge { kind: *b"stsz", size: n })?;
@@ -536,7 +546,9 @@ impl<A: Allocator + Clone> Muxer<A> {
             self.moov()?;
         }
         self.durations(next)?;
-        self.sequence = self.sequence.checked_add(1)
+        self.sequence = self
+            .sequence
+            .checked_add(1)
             .ok_or(MuxError::TooLarge { kind: *b"mfhd", size: u64::from(self.sequence) + 1 })?;
         let base = self.samples.first().map_or(0, |s| s.dt);
         let large = Cast::<usize, u64>::widen(self.data.len()) + 8 > u64::from(u32::MAX);

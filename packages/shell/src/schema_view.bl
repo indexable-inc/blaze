@@ -11,8 +11,8 @@
 use blaze_sh::schema::{MAX_DEPTH, MAX_FIELDS, SCHEMA_MARKER_KEY, SCHEMA_SUBJECT_KEY};
 use blaze_sh::{Record, Table, Value};
 
-use crate::{count_f32, finite_f32, pixel_count, theme};
 use crate::view::{CellMetrics, HitAction, HitRect, Scene, TextFace, truncate_chars};
+use crate::{count_f32, finite_f32, pixel_count, theme};
 
 /// Returns `true` if `rec` is a structured schema record emitted by `blaze-sh`'s `schema`/`describe`.
 pub fn is_schema_record(rec: &Record<'_>) -> bool {
@@ -50,12 +50,7 @@ fn extract_rows<'a>(tbl: &'a Table<'_>) -> Vec<ParsedSchemaRow<'a>> {
             .min(MAX_DEPTH.saturating_sub(1));
         let ty = tbl.get_by_name(i, "type").and_then(Value::as_str).unwrap_or("any");
         let pattern = tbl.get_by_name(i, "pattern").and_then(Value::as_str).unwrap_or("");
-        let count = |key| {
-            tbl.get_by_name(i, key)
-                .and_then(Value::as_int)
-                .filter(|&n| n >= 0)
-                .map(i64::unsigned_abs)
-        };
+        let count = |key| tbl.get_by_name(i, key).and_then(Value::as_int).filter(|&n| n >= 0).map(i64::unsigned_abs);
         let present = count("present").unwrap_or(0);
         let total = count("total").unwrap_or(1);
         let sample = tbl.get_by_name(i, "sample").and_then(Value::as_str).unwrap_or("");
@@ -77,11 +72,7 @@ pub fn layout_schema_card(
 ) -> f32 {
     let kind = rec.get("kind").and_then(Value::as_str).unwrap_or("value");
     let summary = rec.get("summary").and_then(Value::as_str).unwrap_or(kind);
-    let rows = if let Some(Value::Table(tbl)) = rec.get("fields") {
-        extract_rows(tbl)
-    } else {
-        Vec::new()
-    };
+    let rows = if let Some(Value::Table(tbl)) = rec.get("fields") { extract_rows(tbl) } else { Vec::new() };
 
     let card_w = width.max(280.0);
     let x1 = x0 + card_w;
@@ -93,17 +84,7 @@ pub fn layout_schema_card(
     let total_h = header_h + col_hdr_h + body_h + 8.0;
 
     // Card frame
-    scene.round_rect(
-        x0,
-        y0,
-        x1,
-        y0 + total_h,
-        8.0,
-        theme::BG_SURFACE,
-        1.0,
-        theme::LINE,
-        clip_id,
-    );
+    scene.round_rect(x0, y0, x1, y0 + total_h, 8.0, theme::BG_SURFACE, 1.0, theme::LINE, clip_id);
     // Header subtle tint + bottom hairline
     scene.round_rect(
         x0 + 1.0,
@@ -135,10 +116,7 @@ pub fn layout_schema_card(
     let show_hint = card_w >= 460.0;
     let sum_right = if show_hint { x1 - pad_x - hint_w - 14.0 } else { x1 - pad_x };
     // Strip redundant leading `<kind> · ` prefix from `summary` since the kind pill already shows it!
-    let clean_summary = summary
-        .strip_prefix(kind)
-        .and_then(|s| s.strip_prefix(" · "))
-        .unwrap_or(summary);
+    let clean_summary = summary.strip_prefix(kind).and_then(|s| s.strip_prefix(" · ")).unwrap_or(summary);
     let sum_txt = fit_ui_text(clean_summary, (sum_right - sum_x).max(40.0), m, TextFace::Ui, true);
     scene.ui_text(sum_x, hdr_ty, sum_txt, theme::INK_1, true, false, clip_id);
     if show_hint {
@@ -231,9 +209,8 @@ pub fn layout_schema_card(
             for d in 1..=row.depth {
                 let cx = col_name_x + count_f32(d - 1) * 16.0 + 6.0;
                 // Does any subsequent row before leaving depth `d` exist at depth `d`?
-                let has_next_sibling = rows.iter().skip(idx + 1)
-                    .take_while(|next| next.depth >= d)
-                    .any(|next| next.depth == d);
+                let has_next_sibling =
+                    rows.iter().skip(idx + 1).take_while(|next| next.depth >= d).any(|next| next.depth == d);
                 if d < row.depth {
                     if has_next_sibling {
                         scene.line(cx, ry, cx, ry + row_h, 1.0, line_col, clip_id);
@@ -282,7 +259,17 @@ pub fn layout_schema_card(
             let bar_w = 34.0;
             let bar_y0 = row_cy - 2.0;
             let bar_y1 = row_cy + 2.0;
-            scene.round_rect(col_fill_x, bar_y0, col_fill_x + bar_w, bar_y1, 2.0, theme::BG_TRACK, 0.0, [0.0; 4], clip_id);
+            scene.round_rect(
+                col_fill_x,
+                bar_y0,
+                col_fill_x + bar_w,
+                bar_y1,
+                2.0,
+                theme::BG_TRACK,
+                0.0,
+                [0.0; 4],
+                clip_id,
+            );
             let fill_col = if pct >= 100 {
                 theme::rgb(0x4e, 0xc9, 0x90)
             } else if pct >= 50 {
@@ -351,15 +338,7 @@ fn fraction(part: u64, total: u64) -> f32 {
 
 /// Draw either an 8-bin native Metal GPU histogram (`num:b0,b1,...`) or a proportional
 /// stacked categorical distribution bar (`cat:c0,c1,...`).
-fn draw_dist_spark(
-    scene: &mut Scene,
-    hist: &str,
-    x0: f32,
-    y0: f32,
-    w: f32,
-    h: f32,
-    clip_id: u32,
-) {
+fn draw_dist_spark(scene: &mut Scene, hist: &str, x0: f32, y0: f32, w: f32, h: f32, clip_id: u32) {
     if let Some(rest) = hist.strip_prefix("num:") {
         let mut bins = [0u32; 8];
         let mut max_v = 0u32;
@@ -397,11 +376,11 @@ fn draw_dist_spark(
         }
     } else if let Some(rest) = hist.strip_prefix("cat:") {
         const PALETTE: [[f32; 4]; 6] = [
-            theme::rgb(0x56, 0xb6, 0xc2), // teal
-            theme::rgb(0x58, 0x9d, 0xf6), // blue
-            theme::rgb(0xc6, 0x78, 0xdd), // violet
-            theme::rgb(0xe5, 0xb5, 0x67), // amber
-            theme::rgb(0x6a, 0xab, 0x73), // sage
+            theme::rgb(0x56, 0xb6, 0xc2),        // teal
+            theme::rgb(0x58, 0x9d, 0xf6),        // blue
+            theme::rgb(0xc6, 0x78, 0xdd),        // violet
+            theme::rgb(0xe5, 0xb5, 0x67),        // amber
+            theme::rgb(0x6a, 0xab, 0x73),        // sage
             theme::rgba(0x88, 0x90, 0x9e, 0.45), // other tail
         ];
         // The producer emits five categories at most and an optional tail.
@@ -440,41 +419,17 @@ fn draw_dist_spark(
 fn type_badge_colors(ty: &str) -> ([f32; 4], [f32; 4], [f32; 4]) {
     let base = ty.trim_end_matches('?');
     if base.starts_with("table") || base.starts_with("record") || base == "output" {
-        (
-            theme::rgb(0x7c, 0xb7, 0xff),
-            theme::rgba(0x58, 0x9d, 0xf6, 0.14),
-            theme::rgba(0x58, 0x9d, 0xf6, 0.34),
-        )
+        (theme::rgb(0x7c, 0xb7, 0xff), theme::rgba(0x58, 0x9d, 0xf6, 0.14), theme::rgba(0x58, 0x9d, 0xf6, 0.34))
     } else if base.starts_with("list") {
-        (
-            theme::rgb(0xc6, 0x78, 0xdd),
-            theme::rgba(0xc6, 0x78, 0xdd, 0.14),
-            theme::rgba(0xc6, 0x78, 0xdd, 0.34),
-        )
+        (theme::rgb(0xc6, 0x78, 0xdd), theme::rgba(0xc6, 0x78, 0xdd, 0.14), theme::rgba(0xc6, 0x78, 0xdd, 0.34))
     } else if base == "string" {
-        (
-            theme::rgb(0x7c, 0xc9, 0x8b),
-            theme::rgba(0x6a, 0xab, 0x73, 0.14),
-            theme::rgba(0x6a, 0xab, 0x73, 0.34),
-        )
+        (theme::rgb(0x7c, 0xc9, 0x8b), theme::rgba(0x6a, 0xab, 0x73, 0.14), theme::rgba(0x6a, 0xab, 0x73, 0.34))
     } else if matches!(base, "int" | "float") {
-        (
-            theme::rgb(0xe5, 0xb5, 0x67),
-            theme::rgba(0xe5, 0xb5, 0x67, 0.14),
-            theme::rgba(0xe5, 0xb5, 0x67, 0.34),
-        )
+        (theme::rgb(0xe5, 0xb5, 0x67), theme::rgba(0xe5, 0xb5, 0x67, 0.14), theme::rgba(0xe5, 0xb5, 0x67, 0.34))
     } else if matches!(base, "size" | "duration" | "date") {
-        (
-            theme::rgb(0x56, 0xb6, 0xc2),
-            theme::rgba(0x56, 0xb6, 0xc2, 0.14),
-            theme::rgba(0x56, 0xb6, 0xc2, 0.34),
-        )
+        (theme::rgb(0x56, 0xb6, 0xc2), theme::rgba(0x56, 0xb6, 0xc2, 0.14), theme::rgba(0x56, 0xb6, 0xc2, 0.34))
     } else if base == "bool" {
-        (
-            theme::rgb(0xd1, 0x9a, 0x66),
-            theme::rgba(0xd1, 0x9a, 0x66, 0.14),
-            theme::rgba(0xd1, 0x9a, 0x66, 0.34),
-        )
+        (theme::rgb(0xd1, 0x9a, 0x66), theme::rgba(0xd1, 0x9a, 0x66, 0.14), theme::rgba(0xd1, 0x9a, 0x66, 0.34))
     } else {
         (theme::INK_3, theme::BG_CHIP, theme::LINE)
     }
@@ -504,43 +459,23 @@ fn fit_ui_text(s: &str, max_w: f32, m: CellMetrics, face: TextFace, bold: bool) 
 
 fn pattern_badge_colors(pat: &str) -> ([f32; 4], [f32; 4], [f32; 4]) {
     if pat == "x.y.z" {
-        (
-            theme::rgb(0x56, 0xb6, 0xc2),
-            theme::rgba(0x56, 0xb6, 0xc2, 0.14),
-            theme::rgba(0x56, 0xb6, 0xc2, 0.36),
-        )
+        (theme::rgb(0x56, 0xb6, 0xc2), theme::rgba(0x56, 0xb6, 0xc2, 0.14), theme::rgba(0x56, 0xb6, 0xc2, 0.36))
     } else if pat.starts_with("hex") || pat == "uuid" {
-        (
-            theme::rgb(0x9b, 0xb8, 0xff),
-            theme::rgba(0x7c, 0x9c, 0xf5, 0.14),
-            theme::rgba(0x7c, 0x9c, 0xf5, 0.36),
-        )
+        (theme::rgb(0x9b, 0xb8, 0xff), theme::rgba(0x7c, 0x9c, 0xf5, 0.14), theme::rgba(0x7c, 0x9c, 0xf5, 0.36))
     } else if pat == "enum" || pat == "const" || pat == "const url" {
-        (
-            theme::rgb(0xd8, 0xa8, 0xf0),
-            theme::rgba(0xc6, 0x78, 0xdd, 0.12),
-            theme::rgba(0xc6, 0x78, 0xdd, 0.30),
-        )
+        (theme::rgb(0xd8, 0xa8, 0xf0), theme::rgba(0xc6, 0x78, 0xdd, 0.12), theme::rgba(0xc6, 0x78, 0xdd, 0.30))
     } else if pat == "unique" {
-        (
-            theme::rgb(0x4e, 0xc9, 0x90),
-            theme::rgba(0x4e, 0xc9, 0x90, 0.12),
-            theme::rgba(0x4e, 0xc9, 0x90, 0.30),
-        )
+        (theme::rgb(0x4e, 0xc9, 0x90), theme::rgba(0x4e, 0xc9, 0x90, 0.12), theme::rgba(0x4e, 0xc9, 0x90, 0.30))
     } else {
-        (
-            theme::INK_2,
-            theme::rgba(0xff, 0xff, 0xff, 0.05),
-            theme::LINE_STRONG,
-        )
+        (theme::INK_2, theme::rgba(0xff, 0xff, 0xff, 0.05), theme::LINE_STRONG)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CellMetrics, HitAction, MAX_DEPTH, MAX_FIELDS, Record, SCHEMA_MARKER_KEY, Scene, Table,
-        Value, draw_dist_spark, extract_rows, is_schema_record, layout_schema_card,
+        CellMetrics, HitAction, MAX_DEPTH, MAX_FIELDS, Record, SCHEMA_MARKER_KEY, Scene, Table, Value, draw_dist_spark,
+        extract_rows, is_schema_record, layout_schema_card,
     };
     use blaze_own::Rc;
     use blaze_sh::PVec;
@@ -579,11 +514,7 @@ mod tests {
         for i in 0..MAX_FIELDS - 1 {
             record.insert_str(&format!("key{i}"), Value::Nothing);
         }
-        let output = blaze_sh::CommandOutput {
-            exit_code: 0,
-            duration: blaze_sh::Nanos(0),
-            chunks: PVec::new(alloc),
-        };
+        let output = blaze_sh::CommandOutput { exit_code: 0, duration: blaze_sh::Nanos(0), chunks: PVec::new(alloc) };
         record.insert_str("output", Value::Output(Rc::new_in(output, alloc)));
         let Value::Record(card) = blaze_sh::schema::infer_schema_value(&Value::Record(record), alloc) else {
             panic!("expected schema record");

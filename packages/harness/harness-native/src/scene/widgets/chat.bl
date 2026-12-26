@@ -5,8 +5,8 @@ use crate::scene::tokens::{tok, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Action, Cursor, Hoverable, Pointer, Pressable, Tooltip};
 use harness_native_ui_layout_api::{
-    Align, AlignSelf, Background, FixedSize, Flex, FlexAxis, GrowLimit, Justify, LayoutPriority, LazyStack, Opens, Overlay,
-    Padding, Side, Size, SizeKind, Sizing,
+    Align, AlignSelf, Background, FixedSize, Flex, FlexAxis, GrowLimit, Justify, LayoutPriority, LazyStack, Opens,
+    Overlay, Padding, Side, Size, SizeKind, Sizing,
 };
 use harness_native_ui_look_api::{Edge, Fill, HoverLook, PressLook, Shape, Stroke, TextStyle};
 use harness_native_ui_motion_api::Pose;
@@ -212,10 +212,7 @@ pub fn build(w: WorldRef<'_>) {
         chip_radius: chat_code_radius,
     };
 
-    let chat_pane = w
-        .prefab("hn::ChatPane")
-        .is_a(w.lookup("hn::Pane"))
-        .set(tone_ground);
+    let chat_pane = w.prefab("hn::ChatPane").is_a(w.lookup("hn::Pane")).set(tone_ground);
     chat_pane.child("lantern").is_a(w.lookup("ui::Lamp"));
 
     let list = chat_pane
@@ -244,33 +241,33 @@ pub fn build(w: WorldRef<'_>) {
         .set(Padding { l: chat_pad, r: chat_pad, t: chat_foot_pad_t, b: chat_foot_pad_b });
     foot.child("activity")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: chat_activity_gap, align: Align::Center, justify: Justify::Start, wrap: true })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: chat_w },
-            h: Sizing::FIT,
-        });
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: chat_activity_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: true,
+        })
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: chat_w }, h: Sizing::FIT });
     foot.child("activity_pop").is_a(w.lookup("ui::Node")).add(Overlay::id());
     foot.child("aside")
         .is_a(w.lookup("ui::Column"))
         .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: chat_w },
-            h: Sizing::FIT,
-        });
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: chat_w }, h: Sizing::FIT });
     foot.child("queued")
         .is_a(w.lookup("ui::Column"))
-        .set(Flex { axis: FlexAxis::Column, gap: chat_queued_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: chat_w },
-            h: Sizing::FIT,
-        });
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: chat_queued_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
+        })
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: chat_w }, h: Sizing::FIT });
     foot.child("external")
         .is_a(w.lookup("ui::Column"))
         .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Center, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: chat_w },
-            h: Sizing::FIT,
-        });
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: chat_w }, h: Sizing::FIT });
 
     let card = foot
         .child("card")
@@ -281,11 +278,14 @@ pub fn build(w: WorldRef<'_>) {
         .set(Cursor { shape: Pointer::Text })
         .add(Pressable::id())
         .set(Action { name: ScriptString::from("chat:focus") })
-        .set(Flex { axis: FlexAxis::Column, gap: chat_composer_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: chat_w },
-            h: Sizing::FIT,
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: chat_composer_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
         })
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: chat_w }, h: Sizing::FIT })
         .set(Padding { l: chat_composer_pad, r: chat_composer_pad, t: chat_composer_pad_t, b: chat_composer_pad_b });
     card.child("mention").is_a(w.lookup("ui::Node")).add(Overlay::id());
 
@@ -298,7 +298,13 @@ pub fn build(w: WorldRef<'_>) {
     entry
         .child("attach")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: chat_attach_gap, align: Align::Start, justify: Justify::Start, wrap: true })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: chat_attach_gap,
+            align: Align::Start,
+            justify: Justify::Start,
+            wrap: true,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
     entry
         .child("area")
@@ -309,7 +315,13 @@ pub fn build(w: WorldRef<'_>) {
         .child("bar")
         .is_a(w.lookup("ui::Row"))
         .set(Cursor { shape: Pointer::Arrow })
-        .set(Flex { axis: FlexAxis::Row, gap: chat_bar_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: chat_bar_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(chat_send) });
     let bar_label = bar.child("label").is_a(w.lookup("hn::ChatBarControl"));
     bar_label.child("text").is_a(w.lookup("hn::ChatBarWord"));
@@ -318,12 +330,8 @@ pub fn build(w: WorldRef<'_>) {
         .set(Size { w: Sizing::fixed(tree_effort_w), h: Sizing::fixed(chat_pick_h) })
         .set(Padding { l: 0.0, r: 0.0, t: 0.0, b: 0.0 });
     bar.child("spacer").is_a(w.lookup("ui::Spacer"));
-    bar.child("understand")
-        .is_a(w.lookup("ui::Row"))
-        .set(Padding { l: 0.0, r: chat_bar_trail, t: 0.0, b: 0.0 });
-    bar.child("context")
-        .is_a(w.lookup("ui::Row"))
-        .set(Padding { l: 0.0, r: chat_bar_trail, t: 0.0, b: 0.0 });
+    bar.child("understand").is_a(w.lookup("ui::Row")).set(Padding { l: 0.0, r: chat_bar_trail, t: 0.0, b: 0.0 });
+    bar.child("context").is_a(w.lookup("ui::Row")).set(Padding { l: 0.0, r: chat_bar_trail, t: 0.0, b: 0.0 });
     bar.child("context_pop").is_a(w.lookup("ui::Node")).add(Overlay::id());
     bar.child("send").is_a(w.lookup("ui::Row"));
 
@@ -331,20 +339,25 @@ pub fn build(w: WorldRef<'_>) {
         .prefab("hn::ExternalChatNote")
         .is_a(w.lookup("ui::Row"))
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: chat_w },
-            h: Sizing::FIT,
-        })
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: chat_w }, h: Sizing::FIT })
         .set(Padding { l: 0.0, r: 0.0, t: chat_foot_pad_t, b: chat_foot_pad_b });
-    external_note
-        .child("words")
-        .is_a(w.lookup("ui::Line"))
-        .is_a(w.lookup("Faint"))
-        .set(TextStyle { size: size_caption, line: line_chrome, role: 0, bold: 0, ..TextStyle::default() });
+    external_note.child("words").is_a(w.lookup("ui::Line")).is_a(w.lookup("Faint")).set(TextStyle {
+        size: size_caption,
+        line: line_chrome,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     w.prefab("hn::ChatEffort")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: chat_effort_gap, align: Align::End, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: chat_effort_gap,
+            align: Align::End,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::FIT, h: Sizing::fixed(chat_effort_h) })
         .set(Padding { l: chat_effort_lead - chat_pick_gap, r: chat_pick_gap, t: 0.0, b: 0.0 });
 
@@ -397,7 +410,13 @@ pub fn build(w: WorldRef<'_>) {
         .child("preview")
         .is_a(w.lookup("ui::Column"))
         .add(Clip::id())
-        .set(Flex { axis: FlexAxis::Column, gap: inline_peek_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: inline_peek_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::fixed(chat_mention_preview_w), h: Sizing::fixed(chat_mention_preview_h) })
         .set(Padding {
             l: chat_mention_preview_pad,
@@ -431,10 +450,7 @@ pub fn build(w: WorldRef<'_>) {
         .child("icon")
         .is_a(w.lookup("ui::Art"))
         .set(Size { w: Sizing::fixed(chat_mention_icon), h: Sizing::fixed(chat_mention_icon) });
-    mi_lead
-        .child("after")
-        .is_a(w.lookup("ui::Node"))
-        .set(Size { w: Sizing::fixed(0.0), h: Sizing::fixed(1.0) });
+    mi_lead.child("after").is_a(w.lookup("ui::Node")).set(Size { w: Sizing::fixed(0.0), h: Sizing::fixed(1.0) });
 
     let pick_models = w
         .prefab("hn::ChatPickModels")
@@ -540,7 +556,13 @@ pub fn build(w: WorldRef<'_>) {
         .add(Hoverable::id())
         .set(Cursor { shape: Pointer::Arrow })
         .set(Tooltip { text: ScriptString::default() })
-        .set(Flex { axis: FlexAxis::Row, gap: chat_plan_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: chat_plan_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::FIT, h: Sizing::fixed(chat_bar_h) })
         .set(Padding { l: chat_plan_lead, r: chat_plan_trail, t: 0.0, b: 0.0 });
     let plan_track = chat_plan
@@ -556,11 +578,13 @@ pub fn build(w: WorldRef<'_>) {
         .set(tone_ink_muted)
         .set(Shape { radius: chat_plan_meter_radius, n: 4.0, border: 0.0, feather: 0.0 })
         .set(Size { w: Sizing::fixed(0.0), h: Sizing::fixed(chat_plan_meter_h) });
-    chat_plan
-        .child("words")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_chrome, line: line_chrome, role: 0, bold: 0, ..TextStyle::default() });
+    chat_plan.child("words").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: size_chrome,
+        line: line_chrome,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let working_row = w
         .prefab("hn::ChatWorking")
@@ -595,7 +619,12 @@ pub fn build(w: WorldRef<'_>) {
         .add(HoverGroup::id())
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Start, justify: Justify::End, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
-        .set(Padding { l: chat_bubble_lead, r: 0.0, t: chat_gap_turn - chat_block_half, b: chat_gap_reply - chat_block_half });
+        .set(Padding {
+            l: chat_bubble_lead,
+            r: 0.0,
+            t: chat_gap_turn - chat_block_half,
+            b: chat_gap_reply - chat_block_half,
+        });
     chat_user
         .child("steps")
         .is_a(w.lookup("ui::Row"))
@@ -613,10 +642,7 @@ pub fn build(w: WorldRef<'_>) {
         .set(tone_raised)
         .set(Padding { l: chat_bubble_pad_x, r: chat_bubble_pad_x, t: chat_bubble_pad_y, b: chat_bubble_pad_y })
         .set(Shape { radius: chat_bubble_radius, n: 4.0, border: 0.0, feather: 0.0 })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Fit, value: 0.0, min: 0.0, max: chat_bubble_max_w },
-            h: Sizing::FIT,
-        });
+        .set(Size { w: Sizing { kind: SizeKind::Fit, value: 0.0, min: 0.0, max: chat_bubble_max_w }, h: Sizing::FIT });
     user_bubble
         .child("text")
         .is_a(w.lookup("ui::Words"))
@@ -637,13 +663,25 @@ pub fn build(w: WorldRef<'_>) {
         .set(edge_of(tone_aside_line))
         .set(Shape { radius: chat_aside_radius, n: 4.0, border: 1.0, feather: 0.0 })
         .set(Cursor { shape: Pointer::Arrow })
-        .set(Flex { axis: FlexAxis::Column, gap: chat_aside_head_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: chat_aside_head_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(Padding { l: chat_aside_pad_x, r: chat_aside_pad_x, t: chat_aside_pad_t, b: chat_aside_pad_b });
     let aside_head = aside_plate
         .child("head")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: chat_bar_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: chat_bar_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(chat_bar_h) });
     aside_head
         .child("label")
@@ -679,9 +717,12 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(working_row)
         .set(Tooltip { text: ScriptString::from("Asking aside  esc to close") });
 
-    w.prefab("hn::ChatUserUnder")
-        .is_a(chat_user)
-        .set(Padding { l: chat_bubble_lead, r: 0.0, t: 0.0, b: chat_gap_reply - chat_block_half });
+    w.prefab("hn::ChatUserUnder").is_a(chat_user).set(Padding {
+        l: chat_bubble_lead,
+        r: 0.0,
+        t: 0.0,
+        b: chat_gap_reply - chat_block_half,
+    });
 
     let chat_attach = w
         .prefab("hn::ChatAttach")
@@ -724,9 +765,12 @@ pub fn build(w: WorldRef<'_>) {
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(Padding { l: chat_bubble_lead, r: 0.0, t: chat_gap_turn - chat_block_half, b: chat_attach_gap });
 
-    w.prefab("hn::ChatSentPicturesLast")
-        .is_a(sent_pics)
-        .set(Padding { l: chat_bubble_lead, r: 0.0, t: chat_gap_turn - chat_block_half, b: chat_gap_reply - chat_block_half });
+    w.prefab("hn::ChatSentPicturesLast").is_a(sent_pics).set(Padding {
+        l: chat_bubble_lead,
+        r: 0.0,
+        t: chat_gap_turn - chat_block_half,
+        b: chat_gap_reply - chat_block_half,
+    });
 
     w.prefab("hn::ChatSentPicture")
         .is_a(w.lookup("ui::Node"))
@@ -746,11 +790,14 @@ pub fn build(w: WorldRef<'_>) {
         .set(tone_card)
         .set(edge_of(tone_line))
         .set(Shape { radius: inline_peek_radius, n: 4.0, border: 1.0, feather: 0.0 })
-        .set(Flex { axis: FlexAxis::Column, gap: inline_peek_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: chat_ref_w },
-            h: Sizing::FIT,
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: inline_peek_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
         })
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: chat_ref_w }, h: Sizing::FIT })
         .set(Padding { l: inline_peek_pad, r: inline_peek_pad, t: inline_peek_pad, b: inline_peek_pad });
 
     let activity_item = w
@@ -762,7 +809,13 @@ pub fn build(w: WorldRef<'_>) {
         .set(tone_clear)
         .set(hover_of(tone_hover, 0.0, -1.0))
         .set(Shape { radius: chat_activity_radius, n: 4.0, border: 0.0, feather: 0.0 })
-        .set(Flex { axis: FlexAxis::Row, gap: chat_activity_icon_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: chat_activity_icon_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size {
             w: Sizing { kind: SizeKind::Fit, value: 0.0, min: 0.0, max: chat_activity_max_w },
             h: Sizing::fixed(chat_activity_h),
@@ -773,11 +826,13 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Symbol"))
         .set(tone_ink_muted)
         .set(Size { w: Sizing::fixed(chat_activity_icon), h: Sizing::fixed(chat_activity_icon) });
-    activity_item
-        .child("words")
-        .is_a(w.lookup("ui::Lead"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_chrome, line: line_chrome, role: 0, bold: 0, ..TextStyle::default() });
+    activity_item.child("words").is_a(w.lookup("ui::Lead")).set(tone_ink_muted).set(TextStyle {
+        size: size_chrome,
+        line: line_chrome,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     activity_item
         .child("took")
         .is_a(w.lookup("ui::Line"))
@@ -788,9 +843,20 @@ pub fn build(w: WorldRef<'_>) {
     w.prefab("hn::ChatActivityPop")
         .is_a(w.lookup("ui::Menu"))
         .set(Side { edge: Opens::Top, dx: 0.0, dy: menu_gap, align: Align::Start })
-        .set(Flex { axis: FlexAxis::Column, gap: chat_activity_pop_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: chat_activity_pop_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::fixed(chat_activity_pop_w), h: Sizing::FIT })
-        .set(Padding { l: chat_activity_pop_pad, r: chat_activity_pop_pad, t: chat_activity_pop_pad, b: chat_activity_pop_pad });
+        .set(Padding {
+            l: chat_activity_pop_pad,
+            r: chat_activity_pop_pad,
+            t: chat_activity_pop_pad,
+            b: chat_activity_pop_pad,
+        });
 
     let pop_item = w
         .prefab("hn::ChatActivityPopItem")
@@ -803,10 +869,13 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Block"))
         .set(Size { w: Sizing::fixed(chat_activity_pop_item), h: Sizing::fixed(chat_activity_pop_item) });
 
-    w.prefab("hn::ChatActivityPopHead")
-        .is_a(w.lookup("ui::Lead"))
-        .is_a(w.lookup("Strong"))
-        .set(TextStyle { size: size_peek_body, line: line_peek_title, role: 0, bold: 1, ..TextStyle::default() });
+    w.prefab("hn::ChatActivityPopHead").is_a(w.lookup("ui::Lead")).is_a(w.lookup("Strong")).set(TextStyle {
+        size: size_peek_body,
+        line: line_peek_title,
+        role: 0,
+        bold: 1,
+        ..TextStyle::default()
+    });
 
     w.prefab("hn::ChatActivityPopMeta")
         .is_a(w.lookup("ui::Words"))
@@ -830,7 +899,13 @@ pub fn build(w: WorldRef<'_>) {
     let pop_step = w
         .prefab("hn::ChatActivityPopStep")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: chat_activity_icon_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: chat_activity_icon_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
     pop_step
         .child("icon")
@@ -843,16 +918,24 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(w.lookup("Ink"))
         .set(LayoutPriority { value: 1.0 })
         .set(TextStyle { size: size_peek_body, line: line_peek_meta, role: 0, bold: 0, ..TextStyle::default() });
-    pop_step
-        .child("what")
-        .is_a(w.lookup("ui::Lead"))
-        .is_a(w.lookup("Muted"))
-        .set(TextStyle { size: size_code, line: line_peek_meta, role: 9, bold: 0, ..TextStyle::default() });
+    pop_step.child("what").is_a(w.lookup("ui::Lead")).is_a(w.lookup("Muted")).set(TextStyle {
+        size: size_code,
+        line: line_peek_meta,
+        role: 9,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let queued = w
         .prefab("hn::ChatQueued")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: chat_activity_icon_gap, align: Align::Center, justify: Justify::End, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: chat_activity_icon_gap,
+            align: Align::Center,
+            justify: Justify::End,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(Padding { l: chat_bubble_lead, r: 0.0, t: 0.0, b: 0.0 })
         .set(Cursor { shape: Pointer::Arrow })
@@ -877,15 +960,14 @@ pub fn build(w: WorldRef<'_>) {
         .set(Pose { dx: 0.0, dy: 0.0, shrink: 0.0, fade: chat_queued_fade, cut: 0.0 })
         .set(Padding { l: chat_bubble_pad_x, r: chat_bubble_pad_x, t: chat_bubble_pad_y, b: chat_bubble_pad_y })
         .set(Shape { radius: chat_bubble_radius, n: 4.0, border: 0.0, feather: 0.0 })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Fit, value: 0.0, min: 0.0, max: chat_bubble_max_w },
-            h: Sizing::FIT,
-        });
-    q_bubble
-        .child("text")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_chat, line: line_chat_bubble, role: 0, bold: 0, ..TextStyle::default() });
+        .set(Size { w: Sizing { kind: SizeKind::Fit, value: 0.0, min: 0.0, max: chat_bubble_max_w }, h: Sizing::FIT });
+    q_bubble.child("text").is_a(w.lookup("ui::Words")).set(tone_ink).set(TextStyle {
+        size: size_chat,
+        line: line_chat_bubble,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let turn_steps = w
         .prefab("hn::ChatTurnSteps")
@@ -907,39 +989,40 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(Padding { l: 0.0, r: 0.0, t: chat_block_half, b: chat_block_half });
-    prose
-        .child("text")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink)
-        .set(md_full)
-        .set(TextStyle { size: size_chat, line: line_chat, role: 0, bold: 0, ..TextStyle::default() });
+    prose.child("text").is_a(w.lookup("ui::Words")).set(tone_ink).set(md_full).set(TextStyle {
+        size: size_chat,
+        line: line_chat,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
-    let h1 = w
-        .prefab("hn::ChatH1")
-        .is_a(prose)
-        .set(Padding { l: 0.0, r: 0.0, t: chat_h1_above, b: chat_h1_below });
-    h1.child("text")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink_strong)
-        .set(TextStyle { size: size_chat_h1, line: line_chat_h1, role: 0, bold: 1, ..TextStyle::default() });
+    let h1 = w.prefab("hn::ChatH1").is_a(prose).set(Padding { l: 0.0, r: 0.0, t: chat_h1_above, b: chat_h1_below });
+    h1.child("text").is_a(w.lookup("ui::Words")).set(tone_ink_strong).set(TextStyle {
+        size: size_chat_h1,
+        line: line_chat_h1,
+        role: 0,
+        bold: 1,
+        ..TextStyle::default()
+    });
 
-    let h2 = w
-        .prefab("hn::ChatH2")
-        .is_a(prose)
-        .set(Padding { l: 0.0, r: 0.0, t: chat_h2_above, b: chat_h2_below });
-    h2.child("text")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink_strong)
-        .set(TextStyle { size: size_chat_h2, line: line_chat_h2, role: 0, bold: 1, ..TextStyle::default() });
+    let h2 = w.prefab("hn::ChatH2").is_a(prose).set(Padding { l: 0.0, r: 0.0, t: chat_h2_above, b: chat_h2_below });
+    h2.child("text").is_a(w.lookup("ui::Words")).set(tone_ink_strong).set(TextStyle {
+        size: size_chat_h2,
+        line: line_chat_h2,
+        role: 0,
+        bold: 1,
+        ..TextStyle::default()
+    });
 
-    let h3 = w
-        .prefab("hn::ChatH3")
-        .is_a(prose)
-        .set(Padding { l: 0.0, r: 0.0, t: chat_h3_above, b: chat_h3_below });
-    h3.child("text")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink_strong)
-        .set(TextStyle { size: size_chat_h3, line: line_chat_h3, role: 0, bold: 1, ..TextStyle::default() });
+    let h3 = w.prefab("hn::ChatH3").is_a(prose).set(Padding { l: 0.0, r: 0.0, t: chat_h3_above, b: chat_h3_below });
+    h3.child("text").is_a(w.lookup("ui::Words")).set(tone_ink_strong).set(TextStyle {
+        size: size_chat_h3,
+        line: line_chat_h3,
+        role: 0,
+        bold: 1,
+        ..TextStyle::default()
+    });
 
     let item = w
         .prefab("hn::ChatItem")
@@ -964,18 +1047,22 @@ pub fn build(w: WorldRef<'_>) {
         .set(TextStyle { size: size_chat, line: line_chat, role: 0, bold: 0, ..TextStyle::default() });
 
     let item_number = w.prefab("hn::ChatItemNumber").is_a(item);
-    item_number
-        .child("mark")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_chat, line: line_chat, role: 10, bold: 0, ..TextStyle::default() });
+    item_number.child("mark").is_a(w.lookup("ui::Words")).set(tone_ink_muted).set(TextStyle {
+        size: size_chat,
+        line: line_chat,
+        role: 10,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let item_task = w.prefab("hn::ChatItemTask").is_a(item);
-    item_task
-        .child("mark")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_chat, line: line_chat, role: 0, bold: 0, ..TextStyle::default() });
+    item_task.child("mark").is_a(w.lookup("ui::Words")).set(tone_ink_muted).set(TextStyle {
+        size: size_chat,
+        line: line_chat,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let quote = w
         .prefab("hn::ChatQuote")
@@ -1029,11 +1116,13 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Column, gap: 4.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(Padding { l: 12.0, r: 12.0, t: 9.0, b: 10.0 });
-    code_card
-        .child("text")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_code, line: line_chat_code, role: 9, bold: 0, ..TextStyle::default() });
+    code_card.child("text").is_a(w.lookup("ui::Words")).set(tone_ink).set(TextStyle {
+        size: size_code,
+        line: line_chat_code,
+        role: 9,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let line_look = w
         .prefab("hn::ChatLineLook")
@@ -1120,17 +1209,9 @@ pub fn build(w: WorldRef<'_>) {
     chat_tool.child("head").is_a(chat_line);
 
     let chat_tool_failed = w.prefab("hn::ChatToolFailed").is_a(chat_tool);
-    chat_tool_failed
-        .child("head")
-        .is_a(chat_line)
-        .child("detail")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_error);
+    chat_tool_failed.child("head").is_a(chat_line).child("detail").is_a(w.lookup("ui::Line")).set(tone_error);
 
-    let chat_tool_open = w
-        .prefab("hn::ChatToolOpen")
-        .is_a(chat_tool)
-        .set(Padding { l: 0.0, r: 0.0, t: 1.0, b: 8.0 });
+    let chat_tool_open = w.prefab("hn::ChatToolOpen").is_a(chat_tool).set(Padding { l: 0.0, r: 0.0, t: 1.0, b: 8.0 });
     let cto_body = chat_tool_open
         .child("body")
         .is_a(w.lookup("ui::Column"))
@@ -1147,28 +1228,25 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Column, gap: 8.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(Padding { l: 12.0, r: 12.0, t: 9.0, b: 10.0 });
-    cto_card
-        .child("input")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_code, line: line_chat_code, role: 9, bold: 0, ..TextStyle::default() });
-    cto_card
-        .child("result")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_code, line: line_chat_code, role: 9, bold: 0, ..TextStyle::default() });
+    cto_card.child("input").is_a(w.lookup("ui::Words")).set(tone_ink_muted).set(TextStyle {
+        size: size_code,
+        line: line_chat_code,
+        role: 9,
+        bold: 0,
+        ..TextStyle::default()
+    });
+    cto_card.child("result").is_a(w.lookup("ui::Words")).set(tone_ink).set(TextStyle {
+        size: size_code,
+        line: line_chat_code,
+        role: 9,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let chat_tool_open_failed = w.prefab("hn::ChatToolOpenFailed").is_a(chat_tool_open);
-    chat_tool_open_failed
-        .child("head")
-        .is_a(chat_line)
-        .child("detail")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_error);
+    chat_tool_open_failed.child("head").is_a(chat_line).child("detail").is_a(w.lookup("ui::Line")).set(tone_error);
 
-    w.prefab("hn::ChatNest")
-        .is_a(w.lookup("ui::Node"))
-        .set(Padding { l: chat_nest, r: 0.0, t: 0.0, b: 0.0 });
+    w.prefab("hn::ChatNest").is_a(w.lookup("ui::Node")).set(Padding { l: chat_nest, r: 0.0, t: 0.0, b: 0.0 });
 
     for (name, base, fill) in [
         ("hn::ChatTableCell", "ui::TableCell", tone_ink),
@@ -1185,10 +1263,7 @@ pub fn build(w: WorldRef<'_>) {
 
     w.prefab("hn::ChatTableCellLink").is_a(w.lookup("ui::TableCellLink"));
 
-    for (name, base) in [
-        ("hn::ChatTableField", "ui::TableField"),
-        ("hn::ChatTableFieldMd", "ui::TableFieldMd"),
-    ] {
+    for (name, base) in [("hn::ChatTableField", "ui::TableField"), ("hn::ChatTableFieldMd", "ui::TableFieldMd")] {
         let p = w.prefab(name).is_a(w.lookup(base));
         p.child("key").is_a(w.lookup("ui::Line")).set(tone_ink_muted);
         p.child("value").is_a(w.lookup("ui::Words")).set(tone_ink);
@@ -1253,11 +1328,13 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(Padding { l: 10.0, r: 10.0, t: 7.0, b: 8.0 });
-    co_card
-        .child("text")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_code, line: line_chat_code, role: 9, bold: 0, ..TextStyle::default() });
+    co_card.child("text").is_a(w.lookup("ui::Words")).set(tone_ink).set(TextStyle {
+        size: size_code,
+        line: line_chat_code,
+        role: 9,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let chat_thinking = w
         .prefab("hn::ChatThinking")
@@ -1268,10 +1345,8 @@ pub fn build(w: WorldRef<'_>) {
     chat_thinking.child("guide").is_a(guide_off);
     chat_thinking.child("head").is_a(chat_line);
 
-    let chat_thinking_open = w
-        .prefab("hn::ChatThinkingOpen")
-        .is_a(chat_thinking)
-        .set(Padding { l: 0.0, r: 0.0, t: 1.0, b: 8.0 });
+    let chat_thinking_open =
+        w.prefab("hn::ChatThinkingOpen").is_a(chat_thinking).set(Padding { l: 0.0, r: 0.0, t: 1.0, b: 8.0 });
     let ctho_body = chat_thinking_open
         .child("body")
         .is_a(w.lookup("ui::Column"))
@@ -1279,11 +1354,13 @@ pub fn build(w: WorldRef<'_>) {
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(Padding { l: chat_line_inset, r: 0.0, t: 0.0, b: 0.0 });
     ctho_body.child("guide").is_a(guide);
-    ctho_body
-        .child("text")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_body, line: 19.0, role: 0, bold: 0, ..TextStyle::default() });
+    ctho_body.child("text").is_a(w.lookup("ui::Words")).set(tone_ink_muted).set(TextStyle {
+        size: size_body,
+        line: 19.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let chat_note = w
         .prefab("hn::ChatNote")
@@ -1291,11 +1368,13 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(Padding { l: 0.0, r: 0.0, t: 6.0, b: 6.0 });
-    chat_note
-        .child("text")
-        .is_a(w.lookup("ui::Words"))
-        .is_a(w.lookup("Faint"))
-        .set(TextStyle { size: size_caption, line: 15.0, role: 0, bold: 0, ..TextStyle::default() });
+    chat_note.child("text").is_a(w.lookup("ui::Words")).is_a(w.lookup("Faint")).set(TextStyle {
+        size: size_caption,
+        line: 15.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let chat_error = w
         .prefab("hn::ChatError")
@@ -1303,9 +1382,11 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Start, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(Padding { l: 0.0, r: 0.0, t: chat_block_half, b: chat_block_half });
-    chat_error
-        .child("text")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_error)
-        .set(TextStyle { size: size_body, line: 19.0, role: 0, bold: 0, ..TextStyle::default() });
+    chat_error.child("text").is_a(w.lookup("ui::Words")).set(tone_error).set(TextStyle {
+        size: size_body,
+        line: 19.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 }

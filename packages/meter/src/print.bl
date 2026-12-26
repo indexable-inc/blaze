@@ -28,7 +28,9 @@ impl fmt::Display for Field {
                 Some(call) => write!(f, "{group}[{}]", call.name()),
                 None => write!(f, "{group}[{}]", self.index),
             },
-            Group::Counts | Group::Sizes | Group::FrameTagBytes | Group::FrameResets => write!(f, "{group}[{}]", self.index),
+            Group::Counts | Group::Sizes | Group::FrameTagBytes | Group::FrameResets => {
+                write!(f, "{group}[{}]", self.index)
+            }
         }
     }
 }
@@ -39,7 +41,9 @@ impl fmt::Display for Unpaired {
             Unpaired::OtherThread => f.write_str("two threads' snapshots"),
             Unpaired::OtherTally => f.write_str("snapshots of two tallies (or one with a tally, one without)"),
             Unpaired::AcrossStop => f.write_str("snapshots on either side of the tests' meter switch"),
-            Unpaired::Backwards { field, before, now } => write!(f, "{field} went down from {before} to {now}: not one owner's counters"),
+            Unpaired::Backwards { field, before, now } => {
+                write!(f, "{field} went down from {before} to {now}: not one owner's counters")
+            }
         }
     }
 }
@@ -89,7 +93,12 @@ pub struct Bytes(pub u64);
 
 impl fmt::Display for Bytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        scaled(f, self.0, &[(1_000_000_000_000, " TB"), (1_000_000_000, " GB"), (1_000_000, " MB"), (1_000, " kB")], " B")
+        scaled(
+            f,
+            self.0,
+            &[(1_000_000_000_000, " TB"), (1_000_000_000, " GB"), (1_000_000, " MB"), (1_000, " kB")],
+            " B",
+        )
     }
 }
 
@@ -117,7 +126,13 @@ fn scaled(f: &mut fmt::Formatter<'_>, n: u64, units: &[(u64, &str)], below: &str
 }
 
 /// One reading: its value in `show`'s form, or "<label> unavailable (<why>)".
-fn reading(f: &mut fmt::Formatter<'_>, first: &mut bool, read: Reading, label: &str, show: fn(&mut fmt::Formatter<'_>, u64, &str) -> fmt::Result) -> fmt::Result {
+fn reading(
+    f: &mut fmt::Formatter<'_>,
+    first: &mut bool,
+    read: Reading,
+    label: &str,
+    show: fn(&mut fmt::Formatter<'_>, u64, &str) -> fmt::Result,
+) -> fmt::Result {
     match read {
         Reading::Got(0) => Ok(()),
         Reading::Got(n) => {
@@ -189,7 +204,13 @@ impl fmt::Display for Used {
         }
         if self.count(Count::StoreGets) > 0 {
             sep(f, first)?;
-            write!(f, "{} store gets {} ({} keys)", Grouped(self.count(Count::StoreGets)), Bytes(self.count(Count::StoreRead)), Grouped(self.count(Count::StoreKeys)))?;
+            write!(
+                f,
+                "{} store gets {} ({} keys)",
+                Grouped(self.count(Count::StoreGets)),
+                Bytes(self.count(Count::StoreRead)),
+                Grouped(self.count(Count::StoreKeys))
+            )?;
         }
         if self.count(Count::StoreCopied) > 0 {
             sep(f, first)?;
@@ -295,7 +316,14 @@ impl fmt::Display for LocksReport<'_> {
         for row in locks.by_wait().iter().flatten().take(REPORT_LOCKS) {
             rest -= row.contended;
             rest_ns -= row.ns;
-            write!(f, "\n  {:<24} {} waits {}, longest {}", row.lock, Grouped(row.contended), Ns(row.ns), Ns(row.longest_ns))?;
+            write!(
+                f,
+                "\n  {:<24} {} waits {}, longest {}",
+                row.lock,
+                Grouped(row.contended),
+                Ns(row.ns),
+                Ns(row.longest_ns)
+            )?;
             if row.reads_behind_write > 0 {
                 write!(f, "; {} readers behind a writer", Grouped(row.reads_behind_write))?;
             }
@@ -304,7 +332,13 @@ impl fmt::Display for LocksReport<'_> {
             }
             if let Some(top) = row.top {
                 let bound = if top.whole { "up to" } else { "at least" };
-                write!(f, "; most by `{}` {} (hold {bound} {})", Doing(top.doing), Ns(top.caused_ns), Ns(top.longest_hold_ns))?;
+                write!(
+                    f,
+                    "; most by `{}` {} (hold {bound} {})",
+                    Doing(top.doing),
+                    Ns(top.caused_ns),
+                    Ns(top.longest_hold_ns)
+                )?;
             }
             if row.unseen_holder > 0 {
                 write!(f, "; {} with no holder seen", Grouped(row.unseen_holder))?;

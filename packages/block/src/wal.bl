@@ -36,8 +36,8 @@ use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec};
 use super::io::{BlockIo, PAGE_BYTES, PageBuf, StoragePlant, core_error};
 use super::slab::{AppendSlab, SlabOffset};
 use super::{BlockError, BlockKind, BlockOp, BlockSize, Blocks, Lba, Range};
-use blaze_runtime::mem::scratch_oom;
 use blaze_int::{Cast, Int, idx};
+use blaze_runtime::mem::scratch_oom;
 
 /// Magic tag of a framed ring-WAL record.
 pub const WAL_MAGIC: [u8; 4] = *b"BZWR";
@@ -138,22 +138,14 @@ impl WalWatermark {
         let [a0, a1, a2, a3, a4, a5, a6, a7] = self.head_seq.to_le_bytes();
         let [b0, b1, b2, b3, b4, b5, b6, b7] = self.head_offset.to_le_bytes();
         let [c0, c1, c2, c3, c4, c5, c6, c7] = self.valid_bytes.to_le_bytes();
-        [
-            a0, a1, a2, a3, a4, a5, a6, a7,
-            b0, b1, b2, b3, b4, b5, b6, b7,
-            c0, c1, c2, c3, c4, c5, c6, c7,
-        ]
+        [a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, c0, c1, c2, c3, c4, c5, c6, c7]
     }
 
     /// Decode watermark from 24 little-endian bytes.
     #[inline]
     #[blaze::limit(panic, alloc, block, suspend, positions, state)]
     pub const fn from_le_bytes(bytes: &[u8; Self::WIRE_LEN]) -> Self {
-        let &[
-            a0, a1, a2, a3, a4, a5, a6, a7,
-            b0, b1, b2, b3, b4, b5, b6, b7,
-            c0, c1, c2, c3, c4, c5, c6, c7,
-        ] = bytes;
+        let &[a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, c0, c1, c2, c3, c4, c5, c6, c7] = bytes;
         let head_seq = u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]);
         let head_offset = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
         let valid_bytes = u64::from_le_bytes([c0, c1, c2, c3, c4, c5, c6, c7]);
@@ -474,7 +466,11 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
             self.read_ring_bytes_cached(io, cursor, &mut hdr, &mut page_cache, &mut cached_ring_page)?;
 
             if hdr[0..4] != WAL_MAGIC {
-                return Err(core_error(BlockOp::Read, None, BlockKind::Corrupt { what: "WAL compaction magic mismatch" }));
+                return Err(core_error(
+                    BlockOp::Read,
+                    None,
+                    BlockKind::Corrupt { what: "WAL compaction magic mismatch" },
+                ));
             }
             let seq = u64::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15]]);
             if seq != expected_seq {
@@ -514,11 +510,7 @@ impl<P: Planted<StoragePlant>> RingWal<P> {
             cursor += total_len;
         }
 
-        let next_watermark = WalWatermark {
-            head_seq: self.next_seq,
-            head_offset: self.write_offset,
-            valid_bytes: 0,
-        };
+        let next_watermark = WalWatermark { head_seq: self.next_seq, head_offset: self.write_offset, valid_bytes: 0 };
         Ok((LinearGuard::dismiss(entries), next_watermark))
     }
 

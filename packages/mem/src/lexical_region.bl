@@ -74,10 +74,7 @@ impl LexicalRegion<'_> {
     /// Places `value` in this region; its storage is reclaimed in bulk when the region exits.
     #[inline]
     #[track_caller]
-    #[expect(
-        clippy::mut_from_ref,
-        reason = "each bump allocation returns fresh, disjoint memory in the frame"
-    )]
+    #[expect(clippy::mut_from_ref, reason = "each bump allocation returns fresh, disjoint memory in the frame")]
     pub fn alloc_val<T>(&self, value: T) -> &mut T {
         self.frame.alloc(value)
     }
@@ -85,10 +82,7 @@ impl LexicalRegion<'_> {
     /// Copies `values` into this region.
     #[inline]
     #[track_caller]
-    #[expect(
-        clippy::mut_from_ref,
-        reason = "each bump allocation returns fresh, disjoint memory in the frame"
-    )]
+    #[expect(clippy::mut_from_ref, reason = "each bump allocation returns fresh, disjoint memory in the frame")]
     pub fn alloc_slice_copy<T: Copy>(&self, values: &[T]) -> &mut [T] {
         self.frame.alloc_slice_copy(values)
     }
@@ -96,10 +90,7 @@ impl LexicalRegion<'_> {
     /// Allocates `len` values initialized by `f(0)`, `f(1)`, ..., in this region.
     #[inline]
     #[track_caller]
-    #[expect(
-        clippy::mut_from_ref,
-        reason = "each bump allocation returns fresh, disjoint memory in the frame"
-    )]
+    #[expect(clippy::mut_from_ref, reason = "each bump allocation returns fresh, disjoint memory in the frame")]
     pub fn alloc_slice_fill_with<T>(&self, len: usize, f: impl FnMut(usize) -> T) -> &mut [T] {
         self.frame.alloc_slice_fill_with(len, f)
     }
@@ -107,10 +98,7 @@ impl LexicalRegion<'_> {
     /// Copies `text` into this region.
     #[inline]
     #[track_caller]
-    #[expect(
-        clippy::mut_from_ref,
-        reason = "each bump allocation returns fresh, disjoint memory in the frame"
-    )]
+    #[expect(clippy::mut_from_ref, reason = "each bump allocation returns fresh, disjoint memory in the frame")]
     pub fn alloc_str(&self, text: &str) -> &mut str {
         self.frame.alloc_str(text)
     }
@@ -172,11 +160,7 @@ impl fmt::Debug for LexicalRegion<'_> {
 /// The `for<'r>` bound combined with [`LexicalRegion<'r>`]'s invariant lifetime proves at compile
 /// time that no allocation or handle from `r` can escape `f`.
 #[inline]
-pub fn with_region<R>(
-    frame: &mut Frame,
-    keep_committed: usize,
-    f: impl for<'r> FnOnce(LexicalRegion<'r>) -> R,
-) -> R {
+pub fn with_region<R>(frame: &mut Frame, keep_committed: usize, f: impl for<'r> FnOnce(LexicalRegion<'r>) -> R) -> R {
     let guard = RegionResetGuard { frame, keep_committed };
     let region = LexicalRegion { frame: &mut *guard.frame, _invariant: PhantomData };
     f(region)
@@ -189,10 +173,7 @@ pub fn with_region<R>(
 /// On return or panic unwind, the cursor rolls back to the entry marker while preserving every
 /// outer allocation made before this call.
 #[inline]
-pub fn with_nested_region<R>(
-    outer: &mut Frame,
-    f: impl for<'r> FnOnce(LexicalRegion<'r>) -> R,
-) -> R {
+pub fn with_nested_region<R>(outer: &mut Frame, f: impl for<'r> FnOnce(LexicalRegion<'r>) -> R) -> R {
     let guard = outer.marker_guard();
     let region = LexicalRegion { frame: &mut *guard.frame, _invariant: PhantomData };
     f(region)
@@ -221,22 +202,20 @@ mod tests {
             let used_after_outer = outer.used();
             assert!(used_after_outer > 0);
 
-            let inner_sum = outer.nested(|inner| {
-                with alloc = inner.alloc() {
-                    let bump = inner.bump();
-                    let mut v = cap::Vec::with_capacity(64);
-                    for i in 0..64u64 {
-                        v.push(i);
-                    }
-                    let sum = v.iter().sum::<u64>();
-                    v.drop_with(bump);
-                    let txt = cap::String::from_str("nested-scratch");
-                    let matches = txt.as_str() == "nested-scratch";
-                    txt.drop_with(bump);
-                    assert!(matches);
-                    assert!(inner.used() > used_after_outer);
-                    sum
+            let inner_sum = outer.nested(|inner| with alloc = inner.alloc() {
+                let bump = inner.bump();
+                let mut v = cap::Vec::with_capacity(64);
+                for i in 0..64u64 {
+                    v.push(i);
                 }
+                let sum = v.iter().sum::<u64>();
+                v.drop_with(bump);
+                let txt = cap::String::from_str("nested-scratch");
+                let matches = txt.as_str() == "nested-scratch";
+                txt.drop_with(bump);
+                assert!(matches);
+                assert!(inner.used() > used_after_outer);
+                sum
             });
 
             // Marker rollback freed inner allocations while preserving outer allocations.
@@ -316,16 +295,14 @@ mod tests {
         let before = frame.used();
         assert!(before > 0);
 
-        let sum = with_nested_region(&mut frame, |inner| {
-            with alloc = inner.alloc() {
-                let bump = inner.bump();
-                let mut v = cap::Vec::with_capacity(32);
-                v.extend_from_slice(&[5u64, 15, 25]);
-                let sum = v.iter().sum::<u64>();
-                v.drop_with(bump);
-                assert!(inner.used() > before);
-                sum
-            }
+        let sum = with_nested_region(&mut frame, |inner| with alloc = inner.alloc() {
+            let bump = inner.bump();
+            let mut v = cap::Vec::with_capacity(32);
+            v.extend_from_slice(&[5u64, 15, 25]);
+            let sum = v.iter().sum::<u64>();
+            v.drop_with(bump);
+            assert!(inner.used() > before);
+            sum
         });
         assert_eq!(sum, 45);
         assert_eq!(frame.used(), before);
@@ -353,11 +330,7 @@ mod tests {
         });
         assert_eq!(len, 3 << 20);
         assert_eq!(frame.used(), 0);
-        assert!(
-            frame.committed() <= CHUNK,
-            "expected committed <= {CHUNK}, got {}",
-            frame.committed()
-        );
+        assert!(frame.committed() <= CHUNK, "expected committed <= {CHUNK}, got {}", frame.committed());
 
         // `keep_committed = 0` trims all committed chunks back to 0 bytes on exit.
         let got = with_region(&mut frame, 0, |r| {

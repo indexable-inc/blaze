@@ -3,7 +3,6 @@
 //! Escapes all text and attribute values by construction and supports Blaze doc inline syntax:
 //! `` `code` ``, `**strong**`, `*emphasis*`, `[label](url)`, `[[ref_key]]`, and `[label][ref_key]`.
 
-
 use blaze_own::cap::Vec;
 use blaze_own::text::format_into;
 use blaze_own::{Alloc, AllocFailure, DropWith, replace_linear};
@@ -48,8 +47,7 @@ pub fn write_xml_escaped<'a>(out: &mut RenderBuffer<'a>, text: &str) {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}'
-            | '\u{fffe}' | '\u{ffff}' => out.push('\u{fffd}'),
+            '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => out.push('\u{fffd}'),
             c => out.push(c),
         }
     }
@@ -130,7 +128,8 @@ impl<'a> HtmlDoc<'a> {
         self.buf.push_str(name);
         self.buf.push_str("=\"");
         let url = ["href", "src", "action", "formaction", "poster", "xlink:href"]
-            .iter().any(|key| name.eq_ignore_ascii_case(key));
+            .iter()
+            .any(|key| name.eq_ignore_ascii_case(key));
         write_escaped(&mut self.buf, if url { crate::href::safe_href(value) } else { value });
         self.buf.push('"');
         self

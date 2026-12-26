@@ -127,16 +127,11 @@ pub enum HqcError {
 impl fmt::Display for HqcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            HqcError::InvalidLength { expected, got } => write!(
-                f,
-                "blaze-pqc::hqc: invalid byte length (expected {expected}, got {got})"
-            ),
-            HqcError::InvalidPublicKey => {
-                f.write_str("blaze-pqc::hqc: public key has non-canonical top padding bits")
+            HqcError::InvalidLength { expected, got } => {
+                write!(f, "blaze-pqc::hqc: invalid byte length (expected {expected}, got {got})")
             }
-            HqcError::InvalidCiphertext => {
-                f.write_str("blaze-pqc::hqc: ciphertext has non-canonical top padding bits")
-            }
+            HqcError::InvalidPublicKey => f.write_str("blaze-pqc::hqc: public key has non-canonical top padding bits"),
+            HqcError::InvalidCiphertext => f.write_str("blaze-pqc::hqc: ciphertext has non-canonical top padding bits"),
         }
     }
 }
@@ -659,10 +654,7 @@ fn poly_to_bytes(p: &Poly) -> [u8; VEC_N_SIZE_BYTES] {
     for (word, chunk) in p.0.iter().take(VEC_N_SIZE_64 - 1).zip(out.chunks_exact_mut(8)) {
         chunk.copy_from_slice(&word.to_le_bytes());
     }
-    if let (Some(&top), Some(last)) = (
-        p.0.get(VEC_N_SIZE_64 - 1),
-        out.get_mut(VEC_N_SIZE_BYTES - 1),
-    ) {
+    if let (Some(&top), Some(last)) = (p.0.get(VEC_N_SIZE_64 - 1), out.get_mut(VEC_N_SIZE_BYTES - 1)) {
         let [low, ..] = top.to_le_bytes();
         *last = low & TOP_BYTE_MASK;
     }
@@ -675,10 +667,7 @@ fn poly_from_bytes(bytes: &[u8; VEC_N_SIZE_BYTES]) -> Poly {
         let arr: [u8; 8] = chunk.try_into().unwrap_or([0u8; 8]);
         *slot = u64::from_le_bytes(arr);
     }
-    if let (Some(&last), Some(top)) = (
-        bytes.get(VEC_N_SIZE_BYTES - 1),
-        words.get_mut(VEC_N_SIZE_64 - 1),
-    ) {
+    if let (Some(&last), Some(top)) = (bytes.get(VEC_N_SIZE_BYTES - 1), words.get_mut(VEC_N_SIZE_64 - 1)) {
         *top = u64::from(last & TOP_BYTE_MASK);
     }
     Poly(words)
@@ -734,13 +723,8 @@ fn poly_rot_words_public(src: &Poly, word_shift: usize) -> Poly {
     const RED_SHIFT: u32 = 5; // 17669 % 64
     const RED_INV_SHIFT: u32 = 64 - RED_SHIFT; // 59
 
-    let read = |idx: usize| -> u64 {
-        if idx >= word_shift {
-            src.0.get(idx - word_shift).copied().unwrap_or(0)
-        } else {
-            0
-        }
-    };
+    let read =
+        |idx: usize| -> u64 { if idx >= word_shift { src.0.get(idx - word_shift).copied().unwrap_or(0) } else { 0 } };
 
     let mut out = [0u64; VEC_N_SIZE_64];
     for (i, dst) in out.iter_mut().enumerate() {
@@ -858,10 +842,7 @@ fn expand_xy(sk_seed: &[u8; SEED_SIZE]) -> ([u16; PARAM_OMEGA], [u16; PARAM_OMEG
     xof.update(DS_XY);
     xof.update(sk_seed);
     let mut reader = xof.finalize_xof();
-    (
-        sample_fixed_weight::<PARAM_OMEGA>(&mut reader),
-        sample_fixed_weight::<PARAM_OMEGA>(&mut reader),
-    )
+    (sample_fixed_weight::<PARAM_OMEGA>(&mut reader), sample_fixed_weight::<PARAM_OMEGA>(&mut reader))
 }
 
 // ---------------------------------------------------------------------------
@@ -933,11 +914,7 @@ fn pke_encrypt(
     (u_bytes, v_bytes)
 }
 
-fn hqc128_decaps(
-    sk_bytes: &[u8; HQC128_SK_LEN],
-    ct_bytes: &[u8; HQC128_CT_LEN],
-    _skip_fo_check: bool,
-) -> SharedSecret {
+fn hqc128_decaps(sk_bytes: &[u8; HQC128_SK_LEN], ct_bytes: &[u8; HQC128_CT_LEN], _skip_fo_check: bool) -> SharedSecret {
     let mut sk_seed = read_array::<SEED_SIZE>(sk_bytes, 0);
     let mut sigma = read_array::<SIGMA_SIZE>(sk_bytes, SEED_SIZE);
     let pk_bytes = read_array::<HQC128_PK_LEN>(sk_bytes, SEED_SIZE + SIGMA_SIZE);
@@ -957,8 +934,7 @@ fn hqc128_decaps(
 
     // Re-encrypt (u', v') and compare in constant time.
     let (mut u_prime_bytes, mut v_prime_bytes) = pke_encrypt(&pk_bytes, &m_prime, &salt);
-    let valid_mask =
-        black_box(ct_eq_mask(&u_bytes, &u_prime_bytes) & ct_eq_mask(&v_bytes, &v_prime_bytes));
+    let valid_mask = black_box(ct_eq_mask(&u_bytes, &u_prime_bytes) & ct_eq_mask(&v_bytes, &v_prime_bytes));
     #[cfg(test)]
     let valid_mask = if _skip_fo_check { 0xff } else { valid_mask };
 
@@ -1006,10 +982,7 @@ impl Hqc128PublicKey {
     /// Decode and validate a 2249-byte HQC-128 public key.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, HqcError> {
         if bytes.len() != HQC128_PK_LEN {
-            return Err(HqcError::InvalidLength {
-                expected: HQC128_PK_LEN,
-                got: bytes.len(),
-            });
+            return Err(HqcError::InvalidLength { expected: HQC128_PK_LEN, got: bytes.len() });
         }
         let top_byte = bytes.get(HQC128_PK_LEN - 1).copied().unwrap_or(0xff);
         if !validate_poly_top_byte(top_byte) {
@@ -1030,10 +1003,7 @@ impl Hqc128PublicKey {
     /// Encapsulate a fresh 32-byte shared secret using explicit 32-byte randomness
     /// `rand = m (16) || salt (16)`.
     #[must_use]
-    pub fn encapsulate(
-        &self,
-        rand: &[u8; HQC128_ENCAPS_SEED_LEN],
-    ) -> (Hqc128Ciphertext, SharedSecret) {
+    pub fn encapsulate(&self, rand: &[u8; HQC128_ENCAPS_SEED_LEN]) -> (Hqc128Ciphertext, SharedSecret) {
         let mut m = read_array::<PARAM_K>(rand, 0);
         let salt = read_array::<SALT_SIZE>(rand, PARAM_K);
 
@@ -1062,10 +1032,7 @@ impl Hqc128SecretKey {
     /// Decode and validate a 2305-byte HQC-128 secret key.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, HqcError> {
         if bytes.len() != HQC128_SK_LEN {
-            return Err(HqcError::InvalidLength {
-                expected: HQC128_SK_LEN,
-                got: bytes.len(),
-            });
+            return Err(HqcError::InvalidLength { expected: HQC128_SK_LEN, got: bytes.len() });
         }
         let pk_top_byte = bytes.get(HQC128_SK_LEN - 1).copied().unwrap_or(0xff);
         if !validate_poly_top_byte(pk_top_byte) {
@@ -1126,10 +1093,7 @@ impl Hqc128Ciphertext {
     /// Decode and validate a 4434-byte HQC-128 ciphertext.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, HqcError> {
         if bytes.len() != HQC128_CT_LEN {
-            return Err(HqcError::InvalidLength {
-                expected: HQC128_CT_LEN,
-                got: bytes.len(),
-            });
+            return Err(HqcError::InvalidLength { expected: HQC128_CT_LEN, got: bytes.len() });
         }
         let u_top = bytes.get(VEC_N_SIZE_BYTES - 1).copied().unwrap_or(0xff);
         let v_top = bytes.get(2 * VEC_N_SIZE_BYTES - 1).copied().unwrap_or(0xff);
@@ -1188,10 +1152,7 @@ impl Hqc128KeyPair {
         zeroize_u16(&mut y);
         x_dense.zeroize();
 
-        Self {
-            pk: Hqc128PublicKey { bytes: pk_bytes },
-            sk,
-        }
+        Self { pk: Hqc128PublicKey { bytes: pk_bytes }, sk }
     }
 
     /// Borrow the public key.
@@ -1211,10 +1172,7 @@ impl Hqc128KeyPair {
 
 impl core::fmt::Debug for Hqc128KeyPair {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Hqc128KeyPair")
-            .field("pk", &self.pk)
-            .field("sk", &"[REDACTED]")
-            .finish()
+        f.debug_struct("Hqc128KeyPair").field("pk", &self.pk).field("sk", &"[REDACTED]").finish()
     }
 }
 
@@ -1225,14 +1183,13 @@ impl core::fmt::Debug for Hqc128KeyPair {
 #[cfg(test)]
 mod tests {
     use super::{
-        DS_KEY, DS_REJ, GF_ALPHA, HQC128_CT_LEN, HQC128_ENCAPS_SEED_LEN, HQC128_KEYGEN_SEED_LEN,
-        HQC128_PK_LEN, HQC128_SK_LEN, Hqc128Ciphertext, Hqc128KeyPair, Hqc128PublicKey,
-        Hqc128SecretKey, HqcError, PARAM_DELTA, PARAM_K, PARAM_N, PARAM_N1, PARAM_N_U16,
-        PARAM_OMEGA, PARAM_OMEGA_R, RS_GEN, SALT_SIZE, SEED_SIZE, SIGMA_SIZE, Shake256,
-        TOP_BYTE_MASK, VEC_N_SIZE_BYTES, code_decode, ct_bit64, expand_xy, gf_inv, gf_mul,
-        gf_mul_const, gf_pow_const, hash_shared_secret, hqc128_decaps, poly_from_bytes,
-        poly_from_sparse, poly_mul_sparse_ct, poly_to_bytes, read_array, rm_decode_384,
-        rm_encode_128, rs_decode, rs_encode, rs_syndromes, sample_fixed_weight,
+        DS_KEY, DS_REJ, GF_ALPHA, HQC128_CT_LEN, HQC128_ENCAPS_SEED_LEN, HQC128_KEYGEN_SEED_LEN, HQC128_PK_LEN,
+        HQC128_SK_LEN, Hqc128Ciphertext, Hqc128KeyPair, Hqc128PublicKey, Hqc128SecretKey, HqcError, PARAM_DELTA,
+        PARAM_K, PARAM_N, PARAM_N_U16, PARAM_N1, PARAM_OMEGA, PARAM_OMEGA_R, RS_GEN, SALT_SIZE, SEED_SIZE, SIGMA_SIZE,
+        Shake256, TOP_BYTE_MASK, VEC_N_SIZE_BYTES, code_decode, ct_bit64, expand_xy, gf_inv, gf_mul, gf_mul_const,
+        gf_pow_const, hash_shared_secret, hqc128_decaps, poly_from_bytes, poly_from_sparse, poly_mul_sparse_ct,
+        poly_to_bytes, read_array, rm_decode_384, rm_encode_128, rs_decode, rs_encode, rs_syndromes,
+        sample_fixed_weight,
     };
     use crate::sha3::shake256;
 
@@ -1389,11 +1346,7 @@ mod tests {
                 let err = stream[80 + i] | 1;
                 corrupted[pos] ^= err;
             }
-            assert_eq!(
-                rs_decode(&corrupted),
-                msg,
-                "RS decode failed on 15 byte errors (trial {trial})"
-            );
+            assert_eq!(rs_decode(&corrupted), msg, "RS decode failed on 15 byte errors (trial {trial})");
         }
     }
 
@@ -1434,28 +1387,16 @@ mod tests {
         // X^17668 * X^1 = X^17669 == 1.
         assert_eq!(poly_mul_sparse_ct(&x_last, &[1]), poly_from_sparse(&[0]));
         // X^17668 * X^17668 = X^35336 == X^17667.
-        assert_eq!(
-            poly_mul_sparse_ct(&x_last, &[PARAM_N_U16 - 1]),
-            poly_from_sparse(&[PARAM_N_U16 - 2])
-        );
+        assert_eq!(poly_mul_sparse_ct(&x_last, &[PARAM_N_U16 - 1]), poly_from_sparse(&[PARAM_N_U16 - 2]));
         // X^63 * X^17606 = X^17669 == 1.
         let x_63 = poly_from_sparse(&[63]);
         assert_eq!(poly_mul_sparse_ct(&x_63, &[17606]), poly_from_sparse(&[0]));
         // X^63 * X^17668 = X^17731 == X^62.
-        assert_eq!(
-            poly_mul_sparse_ct(&x_63, &[PARAM_N_U16 - 1]),
-            poly_from_sparse(&[62])
-        );
+        assert_eq!(poly_mul_sparse_ct(&x_63, &[PARAM_N_U16 - 1]), poly_from_sparse(&[62]));
         // Arbitrary single-monomial check across bit/word boundaries.
         let x_1000 = poly_from_sparse(&[1000]);
-        assert_eq!(
-            poly_mul_sparse_ct(&x_1000, &[16669]),
-            poly_from_sparse(&[0])
-        );
-        assert_eq!(
-            poly_mul_sparse_ct(&x_1000, &[17000]),
-            poly_from_sparse(&[331])
-        );
+        assert_eq!(poly_mul_sparse_ct(&x_1000, &[16669]), poly_from_sparse(&[0]));
+        assert_eq!(poly_mul_sparse_ct(&x_1000, &[17000]), poly_from_sparse(&[331]));
 
         // Fixed-weight sampling properties (exact weight, in-bounds, distinct).
         let s1 = sample_fixed_weight::<PARAM_OMEGA>(&mut reader);
@@ -1610,8 +1551,7 @@ mod tests {
         // still recovers the exact plaintext `m_orig`.
         let mut perturbed_bytes = *ct.as_bytes();
         perturbed_bytes[VEC_N_SIZE_BYTES] ^= 0x01;
-        let perturbed_ct =
-            crate::ok(Hqc128Ciphertext::from_bytes(&perturbed_bytes), "canonical perturbed ct");
+        let perturbed_ct = crate::ok(Hqc128Ciphertext::from_bytes(&perturbed_bytes), "canonical perturbed ct");
 
         let u_bytes = read_array::<VEC_N_SIZE_BYTES>(&perturbed_bytes, 0);
         let v_bytes = read_array::<VEC_N_SIZE_BYTES>(&perturbed_bytes, VEC_N_SIZE_BYTES);

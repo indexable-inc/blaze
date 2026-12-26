@@ -11,7 +11,9 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 fn read(text: &str) -> Result<usize, String<Alloc<'static>>> {
     let alloc = blaze_own::testing::heap().alloc();
     Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
-        NativeInputs::read(doc, alloc).map(|inputs| inputs.inputs.len()).map_err(|refused| format_in!(alloc, "{refused}"))
+        NativeInputs::read(doc, alloc)
+            .map(|inputs| inputs.inputs.len())
+            .map_err(|refused| format_in!(alloc, "{refused}"))
     })
     .map_err(|error| format_in!(alloc, "invalid TOML: {error}"))?
 }
@@ -66,7 +68,9 @@ fn the_old_sandbox_opt_out_is_not_a_native_key() -> TestResult {
 
 #[test]
 fn a_missing_key_is_refused_by_its_path() -> TestResult {
-    let error = read("[workspace.metadata.blaze.native.cef]\npin = \"pins/cef.json\"\npackages = [\"cef-dll-sys\"]\n").err().ok_or("expected refusal")?;
+    let error = read("[workspace.metadata.blaze.native.cef]\npin = \"pins/cef.json\"\npackages = [\"cef-dll-sys\"]\n")
+        .err()
+        .ok_or("expected refusal")?;
     assert!(error.contains("cef.env: missing"), "{error}");
     Ok(())
 }
@@ -74,7 +78,10 @@ fn a_missing_key_is_refused_by_its_path() -> TestResult {
 #[test]
 fn a_variable_blaze_sets_is_refused() -> TestResult {
     for var in ["OUT_DIR", "CARGO_MANIFEST_DIR", "DEP_Z_INCLUDE", "PATH", "lower"] {
-        let text = format_in!(heap().alloc(), "[workspace.metadata.blaze.native.x]\npin = \"p.json\"\nenv = \"{var}\"\npackages = [\"x\"]\n");
+        let text = format_in!(
+            heap().alloc(),
+            "[workspace.metadata.blaze.native.x]\npin = \"p.json\"\nenv = \"{var}\"\npackages = [\"x\"]\n"
+        );
         let error = read(&text).err().ok_or("expected refusal")?;
         assert!(error.contains("x.env: not a variable name"), "{var}: {error}");
     }
@@ -103,8 +110,18 @@ fn a_date_is_not_a_pin_path() -> TestResult {
 
 #[test]
 fn a_pin_path_that_leaves_the_workspace_is_refused() -> TestResult {
-    for pin in ["../pins/cef.json", "/etc/cef.json", "pins//cef.json", "pins/./cef.json", "pins/C:/cef.json", r"pins\\cef.json"] {
-        let text = format_in!(heap().alloc(), "[workspace.metadata.blaze.native.x]\npin = \"{pin}\"\nenv = \"X_DIR\"\npackages = [\"x\"]\n");
+    for pin in [
+        "../pins/cef.json",
+        "/etc/cef.json",
+        "pins//cef.json",
+        "pins/./cef.json",
+        "pins/C:/cef.json",
+        r"pins\\cef.json",
+    ] {
+        let text = format_in!(
+            heap().alloc(),
+            "[workspace.metadata.blaze.native.x]\npin = \"{pin}\"\nenv = \"X_DIR\"\npackages = [\"x\"]\n"
+        );
         let error = read(&text).err().ok_or("expected refusal")?;
         assert!(error.contains("x.pin: not a workspace-relative path"), "{pin}: {error}");
     }
@@ -113,10 +130,30 @@ fn a_pin_path_that_leaves_the_workspace_is_refused() -> TestResult {
 
 #[test]
 fn a_bad_name_or_grant_is_refused() -> TestResult {
-    assert!(read("[workspace.metadata.blaze.native.CEF]\npin = \"p.json\"\nenv = \"X\"\npackages = [\"x\"]\n").err().ok_or("expected refusal")?.contains("native input name"));
-    assert!(read("[workspace.metadata.blaze.native.x]\npin = \"p.json\"\nenv = \"X\"\npackages = []\n").err().ok_or("expected refusal")?.contains("granted to no package"));
-    assert!(read("[workspace.metadata.blaze.native.x]\npin = \"p.json\"\nenv = \"X\"\npackages = [\"x/\"]\n").err().ok_or("expected refusal")?.contains("feature name"));
-    assert!(read("[workspace.metadata.blaze.native.x]\npin = \"p.json\"\nenv = \"X\"\npackages = [\"9x\"]\n").err().ok_or("expected refusal")?.contains("package name"));
+    assert!(
+        read("[workspace.metadata.blaze.native.CEF]\npin = \"p.json\"\nenv = \"X\"\npackages = [\"x\"]\n")
+            .err()
+            .ok_or("expected refusal")?
+            .contains("native input name")
+    );
+    assert!(
+        read("[workspace.metadata.blaze.native.x]\npin = \"p.json\"\nenv = \"X\"\npackages = []\n")
+            .err()
+            .ok_or("expected refusal")?
+            .contains("granted to no package")
+    );
+    assert!(
+        read("[workspace.metadata.blaze.native.x]\npin = \"p.json\"\nenv = \"X\"\npackages = [\"x/\"]\n")
+            .err()
+            .ok_or("expected refusal")?
+            .contains("feature name")
+    );
+    assert!(
+        read("[workspace.metadata.blaze.native.x]\npin = \"p.json\"\nenv = \"X\"\npackages = [\"9x\"]\n")
+            .err()
+            .ok_or("expected refusal")?
+            .contains("package name")
+    );
     Ok(())
 }
 
@@ -163,7 +200,8 @@ fn a_pin_refuses_unknown_keys_bad_digests_and_insecure_releases() -> TestResult 
 fn read_c(text: &str) -> TestResult<Result<PackageNativeC<'static>, PackageNativeRefused<'static>>> {
     let alloc = blaze_own::testing::heap().alloc();
     Document::with_parsed(text, Limits::CARGO, alloc, |doc| -> TestResult<_> {
-        let edition = doc.root().get("package").and_then(|package| package.get("edition")).and_then(|item| item.as_str());
+        let edition =
+            doc.root().get("package").and_then(|package| package.get("edition")).and_then(|item| item.as_str());
         let edition = match edition {
             Some(spelling) => edition::PackageEdition::of_manifest(spelling)?,
             None => edition::PackageEdition::DEFAULT,
@@ -206,7 +244,10 @@ fn native_c_defaults_follow_the_edition_when_opted_in() -> TestResult {
         ("blaze-2027", CSafetyMode::CheckedPointers),
         ("2024", CSafetyMode::RawC),
     ] {
-        let text = format_in!(heap().alloc(), "[package]\nedition = {edition:?}\n[package.metadata.blaze.native]\nsources = [\"a.c\"]\n");
+        let text = format_in!(
+            heap().alloc(),
+            "[package]\nedition = {edition:?}\n[package.metadata.blaze.native]\nsources = [\"a.c\"]\n"
+        );
         let parsed = read_c(&text)??;
         assert_eq!(parsed.units[0].safety, safety);
         let rendered = parsed.render_toml(blaze_own::testing::heap().alloc());
@@ -258,7 +299,8 @@ sources = ["sources.c"]
 #[test]
 fn native_c_accepts_every_declared_dialect() -> TestResult {
     for dialect in ["c11", "c17", "c23", "gnu11", "gnu17", "gnu23"] {
-        let text = format_in!(heap().alloc(), "[package.metadata.blaze.native]\nsources = [\"a.c\"]\nstd = {dialect:?}\n");
+        let text =
+            format_in!(heap().alloc(), "[package.metadata.blaze.native]\nsources = [\"a.c\"]\nstd = {dialect:?}\n");
         let parsed = read_c(&text)??;
         assert_eq!(parsed.units[0].dialect.map(blaze_c::CDialect::as_str), Some(dialect));
         let rendered = parsed.render_toml(blaze_own::testing::heap().alloc());
@@ -282,7 +324,10 @@ fn unknown_c_unit_fields_are_reported_with_the_known_fields() -> TestResult {
         assert_eq!(&text[refused.span], header);
         assert!(error.starts_with("Cargo.toml:1:1: [package.metadata.blaze.native]"), "{error}");
         assert!(error.contains("unknown field \"source\""), "{error}");
-        assert!(error.contains("known: \"sources\", \"include_dirs\", \"defines\", \"link_libs\", \"safety\", \"std\""), "{error}");
+        assert!(
+            error.contains("known: \"sources\", \"include_dirs\", \"defines\", \"link_libs\", \"safety\", \"std\""),
+            "{error}"
+        );
     }
     Ok(())
 }
@@ -304,7 +349,10 @@ fn native_c_refuses_invalid_or_missing_fields() -> TestResult {
         ("sources = [\"a.c\"]\nlink_libs = [\"\"]", "link_libs[0]: not a library name"),
         ("sources = [\"a.c\"]\nlink_libs = [\"-L/tmp\"]", "link_libs[0]: not a library name"),
         ("sources = [\"a.c\"]\ndefines = [\"=42\"]", "defines[0]: not a C definition"),
-        ("sources = [\"a.c\"]\ndefines = [\"X\", \"Y=1\", \"X=42\"]", "defines[2]: not a C definition: name already defined"),
+        (
+            "sources = [\"a.c\"]\ndefines = [\"X\", \"Y=1\", \"X=42\"]",
+            "defines[2]: not a C definition: name already defined",
+        ),
         ("sources = [2026-11-01]", "sources[0]: not a TOML string"),
     ] {
         let text = format_in!(heap().alloc(), "[package.metadata.blaze.native]\n{body}\n");

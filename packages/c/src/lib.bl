@@ -40,8 +40,8 @@
 extern crate alloc;
 
 use blaze_format_core::{WriteBuffer, WriterIn};
-use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 pub mod canon;
 pub mod differ;
@@ -86,24 +86,22 @@ pub(crate) fn must_some<T>(move value: Option<T>, msg: &str) -> T {
 }
 
 pub use canon::{CanonPlant, decls_schema, encode};
-pub use differ::{Column, Difference, DifferPlant, Part, first_difference};
+pub use differ::{Column, DifferPlant, Difference, Part, first_difference};
 pub use finding::Finding;
+#[cfg(any(test, feature = "model-front-end"))]
+pub use front::ModelFrontEnd;
 pub use front::{
     CFrontEnd, FileNo, FrontEffect, FrontError, FrontFault, FrontInput, FrontState, ModelInclude, Search, SearchList,
     abi_row,
 };
-#[cfg(any(test, feature = "model-front-end"))]
-pub use front::ModelFrontEnd;
 pub use grammar::{
-    Arg, C_SCALARS, Define, DefineValue, Expected, GrammarError, GrammarFault, MOST_POINTERS, MacroFn, MacroParam, MacroType,
-    Pattern, Request, Tok, TokKind, parse,
+    Arg, C_SCALARS, Define, DefineValue, Expected, GrammarError, GrammarFault, MOST_POINTERS, MacroFn, MacroParam,
+    MacroType, Pattern, Request, Tok, TokKind, parse,
 };
-pub use import::{
-    Files, Import, ImportEffect, ImportError, ImportEvent, ImportOpts, ImportState, Imported, import,
-};
+pub use import::{Files, Import, ImportEffect, ImportError, ImportEvent, ImportOpts, ImportState, Imported, import};
 pub use key::{
-    CAbi, CDataModel, CDialect, CSafetyMode, CTarget, Endian, ImportKey, KeyInputs, Read, ReadList, ReadsError, ReadsOpenError, ReadsView,
-    RenderKey, RequestKey, Scalar, UnitKey, reads_schema,
+    CAbi, CDataModel, CDialect, CSafetyMode, CTarget, Endian, ImportKey, KeyInputs, Read, ReadList, ReadsError,
+    ReadsOpenError, ReadsView, RenderKey, RequestKey, Scalar, UnitKey, reads_schema,
 };
 pub use model::{
     Bitfield, CType, Conv, DeclKind, DeclsBuilder, DeclsOpts, EnumConst, EnumId, Field, FloatKind, FnAttrs, Function,
@@ -129,9 +127,8 @@ pub(crate) fn narrow(value: usize) -> Option<u32> {
 }
 
 /// Keep scratch live across fallible steps and release it on every exit.
-fn scoped<'a, T: DropWith<Alloc<'a>>>(
-    #[blaze::consumes] move value: T,
-) -> LinearGuard<T, impl FnOnce(T)> using alloc: Alloc<'a> {
+fn scoped<'a, T: DropWith<Alloc<'a>>>(#[blaze::consumes] move value: T) -> LinearGuard<T, impl FnOnce(T)>
+using alloc: Alloc<'a> {
     LinearGuard::new(move value, move |value| value.drop_with(alloc))
 }
 
@@ -148,10 +145,7 @@ fn dedup<T: Copy, K: Eq>(rows: &mut Vec<T>, move key: impl Fn(T) -> K) {
 
 /// A declaration or read-list record. The format writer grows this buffer directly,
 /// so returning the completed record never copies its bytes.
-pub type RecordBytes<'a>(
-    bytes: Vec<u8>,
-    alloc: Alloc<'a>,
-)
+pub type RecordBytes<'a>(bytes: Vec<u8>, alloc: Alloc<'a>)
 
 impl RecordBytes<'_> {
     pub fn as_slice(self) -> &[u8] {

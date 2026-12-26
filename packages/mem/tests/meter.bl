@@ -87,7 +87,12 @@ fn exact(used: &Used) -> Result<(), String> {
     let sizes = SIZES.map(|size| ok(u64::try_from(size)));
     let allocated = sizes.iter().sum::<u64>() + 64;
     let freed = 8 + 64 + sizes[1..].iter().sum::<u64>();
-    let got = (used.allocations().map_err(|overflow| format!("{overflow}"))?, used.count(Count::HeapBytes), used.count(Count::HeapFrees), used.count(Count::HeapFreedBytes));
+    let got = (
+        used.allocations().map_err(|overflow| format!("{overflow}"))?,
+        used.count(Count::HeapBytes),
+        used.count(Count::HeapFrees),
+        used.count(Count::HeapFreedBytes),
+    );
     let want = (5, allocated, 5, freed);
     match got == want {
         true => Ok(()),

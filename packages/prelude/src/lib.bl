@@ -12,11 +12,11 @@ mod bridge_tests;
 /// that take one text, which shadow those of the earlier prelude.
 pub mod blaze_2027 {
     pub use super::blaze_2026_11::*;
-    pub use blaze_iter::Items;
-    pub use blaze_text::Text;
     pub use blaze_assert as assert;
     pub use blaze_assert::assert;
+    pub use blaze_iter::Items;
     pub use blaze_output::out::{eprint, panic, print, todo, unreachable};
+    pub use blaze_text::Text;
 }
 
 #[cfg(test)]
@@ -33,16 +33,14 @@ pub mod blaze_2026_11 {
     // Preserve both the panic module and macro exposed by the edition prelude.
     pub use core::panic;
     pub use core::prelude::rust_2024::{
-        AsMut, AsRef, AsyncFn, AsyncFnMut, AsyncFnOnce, Clone, Copy, Default, DoubleEndedIterator,
-        Drop, Eq, Err, ExactSizeIterator, Extend, Fn, FnMut, FnOnce, From, FromIterator, Future,
-        Into, IntoFuture, IntoIterator, Iterator, None, Ok, Option, Ord, PartialEq, PartialOrd,
-        Result, Send, Sized, Some, Sync, TryFrom, TryInto, Unpin, align_of, align_of_val, drop,
-        size_of, size_of_val,
-        Debug, Hash, alloc_error_handler, assert, assert_eq, assert_ne, bench, cfg, cfg_select,
-        column, compile_error, concat,
-        debug_assert, debug_assert_eq, debug_assert_ne, derive, env, file, format_args,
-        global_allocator, include, include_bytes, include_str, line, matches, module_path,
-        option_env, stringify, test, test_case, todo, r#try, unimplemented, unreachable, write, writeln,
+        AsMut, AsRef, AsyncFn, AsyncFnMut, AsyncFnOnce, Clone, Copy, Debug, Default, DoubleEndedIterator, Drop, Eq,
+        Err, ExactSizeIterator, Extend, Fn, FnMut, FnOnce, From, FromIterator, Future, Hash, Into, IntoFuture,
+        IntoIterator, Iterator, None, Ok, Option, Ord, PartialEq, PartialOrd, Result, Send, Sized, Some, Sync, TryFrom,
+        TryInto, Unpin, align_of, align_of_val, alloc_error_handler, assert, assert_eq, assert_ne, bench, cfg,
+        cfg_select, column, compile_error, concat, debug_assert, debug_assert_eq, debug_assert_ne, derive, drop, env,
+        file, format_args, global_allocator, include, include_bytes, include_str, line, matches, module_path,
+        option_env, size_of, size_of_val, stringify, test, test_case, todo, r#try, unimplemented, unreachable, write,
+        writeln,
     };
 
     pub use blaze_hash::cap::{Map, OrderMap, OrderSet, Set};
@@ -55,44 +53,42 @@ pub mod blaze_2026_11 {
     pub use blaze_own::Box;
     pub use blaze_runtime::mem::{Frame, Heap, format_in};
 
-    pub use blaze_runtime::{cx::Cx, mem::Alloc};
     pub use blaze_entry::entry::Error;
     pub use blaze_format_text::{FmtArgs, FmtSpec, format, format_into};
     pub use blaze_memo::Memo;
-    pub use blaze_reflect::{Enum, EnumMeta, FromLowercaseStr, FromSnakeStr, FromVariantStr, UnitEnum};
     pub use blaze_path::RelPath;
+    pub use blaze_reflect::{Enum, EnumMeta, FromLowercaseStr, FromSnakeStr, FromVariantStr, UnitEnum};
     pub use blaze_runtime::safety::{ScopeGuard, Secret, Url};
+    pub use blaze_runtime::{cx::Cx, mem::Alloc};
 
     pub use blaze_locale::Locale;
 
     // Entry grants are available without an explicit import (D104).
     pub use blaze_args::Args;
-    pub use blaze_clock::Clock;
-    pub use blaze_env::{Env, EnvVar};
-    pub use blaze_keys::Keys;
-    pub use blaze_random::Rng;
-    pub use blaze_trust_roots::Roots;
     pub use blaze_audio::Audio;
-    pub use blaze_code::Code;
-    pub use blaze_input::In;
-    pub use blaze_opener::Opener;
-    pub use blaze_process::host::Host;
-    pub use blaze_power::Power;
-    pub use blaze_streams::Streams;
     pub use blaze_automation::Automation;
+    pub use blaze_clock::Clock;
+    pub use blaze_code::Code;
     pub use blaze_device::{Bluetooth, Camera, Clipboard, Location, Notify, Screen, Serial, Usb};
+    pub use blaze_env::{Env, EnvVar};
+    pub use blaze_file_system::{Dir, Fs, ReadOnly, ReadWrite};
+    pub use blaze_grant::grant::Spec;
+    pub use blaze_input::In;
+    pub use blaze_keys::Keys;
+    pub use blaze_net::Net;
+    pub use blaze_opener::Opener;
+    pub use blaze_output::fmt::{print, println};
+    pub use blaze_output::out::Out;
+    pub use blaze_output::term::Term;
+    pub use blaze_power::Power;
+    pub use blaze_process::host::Host;
+    pub use blaze_random::Rng;
+    pub use blaze_requests::Http;
+    pub use blaze_runtime::mem::Mem;
+    pub use blaze_streams::Streams;
+    pub use blaze_trust_roots::Roots;
     pub use blaze_user::User;
     pub use blaze_window::Window;
-    pub use blaze_net::Net;
-    pub use blaze_grant::{
-        grant::Spec,
-    };
-    pub use blaze_file_system::{Dir, Fs, ReadOnly, ReadWrite};
-    pub use blaze_output::out::Out;
-    pub use blaze_output::fmt::{print, println};
-    pub use blaze_output::term::Term;
-    pub use blaze_runtime::mem::Mem;
-    pub use blaze_requests::Http;
 }
 
 /// Explicit capabilities and collections that store zero bytes of allocator state.
@@ -101,11 +97,10 @@ pub mod v2026_11 {
     pub use core::fmt::Debug;
     pub use core::hash::Hash;
     pub use core::prelude::rust_2024::{
-        AsMut, AsRef, AsyncFn, AsyncFnMut, AsyncFnOnce, Clone, Copy, Default, DoubleEndedIterator,
-        Drop, Eq, Err, ExactSizeIterator, Extend, Fn, FnMut, FnOnce, From, FromIterator, Future,
-        Into, IntoFuture, IntoIterator, Iterator, None, Ok, Option, Ord, PartialEq, PartialOrd,
-        Result, Send, Sized, Some, Sync, TryFrom, TryInto, Unpin, align_of, align_of_val, drop,
-        size_of, size_of_val,
+        AsMut, AsRef, AsyncFn, AsyncFnMut, AsyncFnOnce, Clone, Copy, Default, DoubleEndedIterator, Drop, Eq, Err,
+        ExactSizeIterator, Extend, Fn, FnMut, FnOnce, From, FromIterator, Future, Into, IntoFuture, IntoIterator,
+        Iterator, None, Ok, Option, Ord, PartialEq, PartialOrd, Result, Send, Sized, Some, Sync, TryFrom, TryInto,
+        Unpin, align_of, align_of_val, drop, size_of, size_of_val,
     };
 
     pub use blaze_hash::cap::{Map, OrderMap, OrderSet, Set};
@@ -113,17 +108,17 @@ pub mod v2026_11 {
     pub use blaze_own::{AllocFailure, DropWith, Provide};
 
     pub use blaze_clock::Clock;
-    pub use blaze_runtime::cx::Cx;
     pub use blaze_env::{Env, EnvVar};
-    pub use blaze_format_text::{FmtArgs, FmtSpec, format, format_into};
     pub use blaze_file_system::Fs;
-    pub use blaze_runtime::mem::Alloc;
+    pub use blaze_format_text::{FmtArgs, FmtSpec, format, format_into};
     pub use blaze_memo::Memo;
     pub use blaze_net::Net;
-    pub use blaze_output::out::Out;
     pub use blaze_output::fmt::{print, println};
-    pub use blaze_random::Rng;
+    pub use blaze_output::out::Out;
     pub use blaze_path::RelPath;
+    pub use blaze_random::Rng;
+    pub use blaze_runtime::cx::Cx;
+    pub use blaze_runtime::mem::Alloc;
     pub use blaze_runtime::safety::{ScopeGuard, Secret, Url};
 }
 
@@ -131,9 +126,9 @@ pub mod v2026_11 {
 #[test]
 fn canonical_prelude() -> Result<(), blaze_format_text::FmtError> {
     use crate::v2026_11::{
-        Alloc, AllocFailure, BitCol, Box, Buckets, Clock, Cx, DropWith, Env, EnvVar, FmtArgs,
-        FmtSpec, Fs, Lists, Map, Memo, Net, OrderMap, OrderSet, Out, Provide, RelPath, Rng,
-        ScopeGuard, Secret, Set, Soa, String, Url, Vec, format, format_into, print, println,
+        Alloc, AllocFailure, BitCol, Box, Buckets, Clock, Cx, DropWith, Env, EnvVar, FmtArgs, FmtSpec, Fs, Lists, Map,
+        Memo, Net, OrderMap, OrderSet, Out, Provide, RelPath, Rng, ScopeGuard, Secret, Set, Soa, String, Url, Vec,
+        format, format_into, print, println,
     };
     use blaze_runtime::io::Io;
     use blaze_runtime::mem::TASK_FRAME;
@@ -142,21 +137,34 @@ fn canonical_prelude() -> Result<(), blaze_format_text::FmtError> {
 
     // Type identity catches an accidental switch to a stored-allocator collection.
     let _: PhantomData<(
-        BitCol, Box<u8>, Buckets<u8, 2>, Lists<u8>, Soa<(u64, u32)>, String, Vec<u8>,
-        Map<u8, u8>, OrderMap<u8, u8>, OrderSet<u8>, Set<u8>,
+        BitCol,
+        Box<u8>,
+        Buckets<u8, 2>,
+        Lists<u8>,
+        Soa<(u64, u32)>,
+        String,
+        Vec<u8>,
+        Map<u8, u8>,
+        OrderMap<u8, u8>,
+        OrderSet<u8>,
+        Set<u8>,
     )> = PhantomData::<(
-        blaze_own::cap::BitCol, blaze_own::cap::Box<u8>, blaze_own::cap::Buckets<u8, 2>, blaze_own::cap::Lists<u8>,
-        blaze_own::cap::Soa<(u64, u32)>, blaze_own::cap::String, blaze_own::cap::Vec<u8>, blaze_hash::cap::Map<u8, u8>,
-        blaze_hash::cap::OrderMap<u8, u8>, blaze_hash::cap::OrderSet<u8>, blaze_hash::cap::Set<u8>,
+        blaze_own::cap::BitCol,
+        blaze_own::cap::Box<u8>,
+        blaze_own::cap::Buckets<u8, 2>,
+        blaze_own::cap::Lists<u8>,
+        blaze_own::cap::Soa<(u64, u32)>,
+        blaze_own::cap::String,
+        blaze_own::cap::Vec<u8>,
+        blaze_hash::cap::Map<u8, u8>,
+        blaze_hash::cap::OrderMap<u8, u8>,
+        blaze_hash::cap::OrderSet<u8>,
+        blaze_hash::cap::Set<u8>,
     )>;
     let _capabilities = PhantomData::<(Clock, Cx, Env, Fs, Net, Out, Rng)>;
-    let _safety = PhantomData::<(
-        Secret<8>, EnvVar<'static>, ScopeGuard<(), fn(())>,
-        AllocFailure,
-    )>;
-    let _: PhantomData<(RelPath<'static>, Url<'static>, Memo<u8, u8>)> = PhantomData::<(
-        blaze_path::RelPath<'static>, blaze_runtime::safety::Url<'static>, blaze_memo::Memo<u8, u8>,
-    )>;
+    let _safety = PhantomData::<(Secret<8>, EnvVar<'static>, ScopeGuard<(), fn(())>, AllocFailure)>;
+    let _: PhantomData<(RelPath<'static>, Url<'static>, Memo<u8, u8>)> =
+        PhantomData::<(blaze_path::RelPath<'static>, blaze_runtime::safety::Url<'static>, blaze_memo::Memo<u8, u8>)>;
 
     let io = Io::sim(11);
     let cx = match io.cx(Duration::from_secs(1), TASK_FRAME) {

@@ -120,23 +120,8 @@ fn port_binds_what_the_host_binds() {
     assert_eq!(
         names,
         [
-            "panel_vs",
-            "panel_fs",
-            "line_vs",
-            "line_fs",
-            "path_vs",
-            "path_fs",
-            "image_vs",
-            "image_fs",
-            "surface_vs",
-            "surface_fs",
-            "sprite_vs",
-            "sprite_fs",
-            "glyph_vs",
-            "glyph_fs",
-            "mascot_vs",
-            "mascot_fs",
-            "mascot_quad_vs",
+            "panel_vs", "panel_fs", "line_vs", "line_fs", "path_vs", "path_fs", "image_vs", "image_fs", "surface_vs",
+            "surface_fs", "sprite_vs", "sprite_fs", "glyph_vs", "glyph_fs", "mascot_vs", "mascot_fs", "mascot_quad_vs",
             "mascot_quad_fs",
         ]
     );
@@ -200,6 +185,9 @@ fn port_curves_are_hdrs() {
         let frame = pack::Frame { textfx: [h, 0.0], ..pack::Frame::default() };
         let ours = port::Frame { textfx: vec2(h, 0.0), ..port::Frame::default() };
         assert_eq!(port::frame_headroom(&ours), frame.headroom());
-        assert_eq!((port::HDR_WHITE_NITS, port::HDR_HLG_PEAK_NITS, port::HDR_KNEE), (hdr::WHITE_NITS, hdr::HLG_PEAK_NITS, hdr::KNEE));
+        assert_eq!(
+            (port::HDR_WHITE_NITS, port::HDR_HLG_PEAK_NITS, port::HDR_KNEE),
+            (hdr::WHITE_NITS, hdr::HLG_PEAK_NITS, hdr::KNEE)
+        );
     });
 }

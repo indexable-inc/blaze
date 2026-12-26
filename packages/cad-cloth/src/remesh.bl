@@ -368,7 +368,9 @@ pub fn adaptive_refine_cloth(
         }
 
         // Deterministic sort: highest score first, ties broken canonically by (lo, hi).
-        candidates.as_mut_slice().sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then_with(|| (a.lo, a.hi).cmp(&(b.lo, b.hi))));
+        candidates
+            .as_mut_slice()
+            .sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then_with(|| (a.lo, a.hi).cmp(&(b.lo, b.hi))));
         let split_count = candidates.len().min(idx(opts.max_splits));
         candidates.truncate(split_count);
 
@@ -532,7 +534,9 @@ pub fn adaptive_refine_cloth(
             for panel in mesh.panels.iter_mut() {
                 panel.tri_count = 0;
             }
-            for ((&tri, &panel), &fabric) in out_tris.as_slice().iter().zip(out_panel.as_slice().iter()).zip(out_fabric.as_slice().iter()) {
+            for ((&tri, &panel), &fabric) in
+                out_tris.as_slice().iter().zip(out_panel.as_slice().iter()).zip(out_fabric.as_slice().iter())
+            {
                 push_in(&mut mesh.triangles, tri, alloc)?;
                 push_in(&mut mesh.tri_panel, panel, alloc)?;
                 push_in(&mut mesh.tri_fabric, fabric, alloc)?;

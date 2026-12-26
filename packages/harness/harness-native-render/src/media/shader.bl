@@ -20,11 +20,11 @@
 //! Completion is polled: each prepare reads the in-flight command buffer's `status` (and its GPU start and end times once
 //! completed). A completion block keeps video mappings alive independently of the element.
 use core::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
 use core::ptr::NonNull;
+use core::time::Duration;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
-use core::time::Duration;
 use std::time::{Instant, SystemTime};
 
 use block2::RcBlock;
@@ -164,7 +164,9 @@ fn describe(e: &NSError) -> String {
 }
 
 fn paused(ms: f64) -> Status {
-    Status::Paused(format!("this shader took {ms:.0} ms of GPU a frame (the budget is {BUDGET_MS:.0} ms) and was paused"))
+    Status::Paused(format!(
+        "this shader took {ms:.0} ms of GPU a frame (the budget is {BUDGET_MS:.0} ms) and was paused"
+    ))
 }
 
 /// An RGBA8 texture of `w` by `h` texels from tightly packed `px`.
@@ -391,12 +393,11 @@ impl Shaders {
         let stamp = mtime();
         // Straight RGBA, sRGB-encoded bytes (photo.bl un-premultiplies CoreGraphics's output), sampled as RGBA8Unorm so the
         // shader sees the values as the UI's colours are: encoded, not linearised.
-        let tex = crate::photo::decode(std::path::Path::new(path), None, false)
-            .and_then(|ph| {
-                let w = usize::try_from(ph.w).map_err(|e| format!("{path}: width {}: {e}", ph.w))?;
-                let h = usize::try_from(ph.h).map_err(|e| format!("{path}: height {}: {e}", ph.h))?;
-                rgba8(&self.dev, w, h, &ph.rgba).map_err(|e| format!("{path}: {e}"))
-            });
+        let tex = crate::photo::decode(std::path::Path::new(path), None, false).and_then(|ph| {
+            let w = usize::try_from(ph.w).map_err(|e| format!("{path}: width {}: {e}", ph.w))?;
+            let h = usize::try_from(ph.h).map_err(|e| format!("{path}: height {}: {e}", ph.h))?;
+            rgba8(&self.dev, w, h, &ph.rgba).map_err(|e| format!("{path}: {e}"))
+        });
         let version = self.photos.get(path).map_or(1, |p| p.version + 1);
         self.photos.insert(path.to_owned(), Photo { tex: tex.clone(), mtime: stamp, checked: Instant::now(), version });
         (tex, version)
@@ -420,7 +421,9 @@ impl Shaders {
                     if let Some(e) = self.elements.get(k) {
                         // A shader's latest finished picture (its own: the previous frame); premultiplied, as stored.
                         let tex = match e.front {
-                            Some(i) => e.pictures.get(i).ok_or_else(|| format!("shader {k} lost picture {i}"))?.tex.clone(),
+                            Some(i) => {
+                                e.pictures.get(i).ok_or_else(|| format!("shader {k} lost picture {i}"))?.tex.clone()
+                            }
                             None => self.blank.clone(),
                         };
                         Bound { tex, version: e.version, frame: None }
@@ -466,7 +469,9 @@ impl Shaders {
         self.elements.retain(|_, e| e.flight.is_some() || now.duration_since(e.seen).as_secs_f64() < FORGET_SECS);
         let used: std::collections::HashSet<u64> = self.elements.values().map(|e| e.msl_key).collect();
         self.pipes.retain(|k, p| {
-            matches!(p.pipe, Pipe::Failed(_)) || used.contains(k) || now.duration_since(p.seen).as_secs_f64() < FORGET_SECS
+            matches!(p.pipe, Pipe::Failed(_))
+                || used.contains(k)
+                || now.duration_since(p.seen).as_secs_f64() < FORGET_SECS
         });
     }
 
@@ -547,7 +552,11 @@ impl Shaders {
             Input::None | Input::Photo(_) => false,
         };
         let inputs_fresh = el.shown_inputs.len() == versions.len()
-            && el.shown_inputs.iter().zip(&versions).zip(&spec.textures)
+            && el
+                .shown_inputs
+                .iter()
+                .zip(&versions)
+                .zip(&spec.textures)
                 .all(|((&shown, &version), input)| shown == version || (shown > 0 && moving(input)));
         el.fresh = front_level == Some(el.level) && el.shown == spec.data && inputs_fresh;
         let need = !el.fresh || el.shown_inputs != versions;
@@ -561,12 +570,11 @@ impl Shaders {
         let size = scaled_size(spec.pixels, el.level);
         // A picture to write: not the one shown, and no window frame still in flight samples it.
         // Feedback may have bound the old front just before we harvested a new one.
-        let free = |p: &Picture| {
-            p.sampled.get() <= done && !bound.iter().any(|b| core::ptr::eq(&*b.tex, &*p.tex))
-        };
+        let free = |p: &Picture| p.sampled.get() <= done && !bound.iter().any(|b| core::ptr::eq(&*b.tex, &*p.tex));
         let [w, h] = size;
         let fits = |p: &Picture| u32::try_from(p.tex.width()) == Ok(w) && u32::try_from(p.tex.height()) == Ok(h);
-        let pick = el.pictures.iter().enumerate().find_map(|(i, p)| (Some(i) != el.front && free(p) && fits(p)).then_some(i));
+        let pick =
+            el.pictures.iter().enumerate().find_map(|(i, p)| (Some(i) != el.front && free(p) && fits(p)).then_some(i));
         let pick = match pick {
             Some(i) => i,
             None => {
@@ -667,7 +675,8 @@ fn render(
     let ptr = NonNull::new(bytes.as_ptr().cast_mut().cast()).ok_or("a shader frame with no data")?;
     let buffer = if bytes.len() > INLINE_BYTES {
         // SAFETY: Metal copies the nonempty, initialized f32 slice synchronously within the device limit.
-        let buf = unsafe { dev.newBufferWithBytes_length_options(ptr, bytes.len(), MTLResourceOptions::StorageModeShared) };
+        let buf =
+            unsafe { dev.newBufferWithBytes_length_options(ptr, bytes.len(), MTLResourceOptions::StorageModeShared) };
         Some(buf.ok_or_else(|| format!("Metal made no {} byte buffer for the shader's data", bytes.len()))?)
     } else {
         None

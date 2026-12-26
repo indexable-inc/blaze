@@ -47,10 +47,7 @@ impl Storage {
     /// The storage `cast` names by `name`, without regard to ASCII case.
     #[blaze::may(panic)]
     pub fn named(name: &str) -> Option<Storage> {
-        Storage::NAMES
-            .iter()
-            .find(|(_, text)| text.eq_ignore_ascii_case(name))
-            .map(|&(storage, _)| storage)
+        Storage::NAMES.iter().find(|(_, text)| text.eq_ignore_ascii_case(name)).map(|&(storage, _)| storage)
     }
 
     /// The name `cast` writes this storage by; `None` only if [`Storage::NAMES`] missed it.

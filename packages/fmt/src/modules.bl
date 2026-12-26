@@ -14,9 +14,7 @@ use crate::config::FileName;
 use crate::items::is_mod_decl;
 use crate::parse::macros::cfg_if::parse_cfg_if;
 use crate::parse::macros::cfg_select::parse_items_from_cfg_select;
-use crate::parse::parser::{
-    Directory, DirectoryOwnership, ModError, ModulePathSuccess, Parser,
-};
+use crate::parse::parser::{Directory, DirectoryOwnership, ModError, ModulePathSuccess, Parser};
 use crate::parse::session::ParseSess;
 use crate::utils::{contains_custom_attributes, contains_skip, mk_sp};
 
@@ -40,17 +38,8 @@ impl<'a> Module<'a> {
         mod_items: Cow<'a, ThinVec<Box<ast::Item>>>,
         mod_attrs: &[ast::Attribute],
     ) -> Self {
-        let inner_attr = mod_attrs
-            .iter()
-            .filter(|attr| attr.style == ast::AttrStyle::Inner)
-            .cloned()
-            .collect();
-        Module {
-            items: mod_items,
-            inner_attr,
-            span: mod_span,
-            ast_mod_kind,
-        }
+        let inner_attr = mod_attrs.iter().filter(|attr| attr.style == ast::AttrStyle::Inner).cloned().collect();
+        Module { items: mod_items, inner_attr, span: mod_span, ast_mod_kind }
     }
 
     pub(crate) fn attrs(&self) -> &[ast::Attribute] {
@@ -84,11 +73,7 @@ pub(crate) struct ModuleResolutionError {
 
 impl core::fmt::Display for ModuleResolutionError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "failed to resolve `mod {}` declared at {}: {}",
-            self.module, self.declared_at, self.kind
-        )
+        write!(f, "failed to resolve `mod {}` declared at {}: {}", self.module, self.declared_at, self.kind)
     }
 }
 
@@ -121,10 +106,7 @@ pub(crate) enum ModuleResolutionErrorKind {
     /// File cannot be found.
     NotFound { file: PathBuf },
     /// File a.rs and a/mod.rs both exist
-    MultipleCandidates {
-        default_path: PathBuf,
-        secondary_path: PathBuf,
-    },
+    MultipleCandidates { default_path: PathBuf, secondary_path: PathBuf },
 }
 
 impl core::fmt::Display for ModuleResolutionErrorKind {
@@ -139,13 +121,9 @@ impl core::fmt::Display for ModuleResolutionErrorKind {
             ModuleResolutionErrorKind::NotFound { file } => {
                 write!(f, "{} does not exist", file.display())
             }
-            ModuleResolutionErrorKind::MultipleCandidates {
-                default_path,
-                secondary_path,
-            } => write!(
-                f,
-                "file for module found at both {default_path:?} and {secondary_path:?}"
-            ),
+            ModuleResolutionErrorKind::MultipleCandidates { default_path, secondary_path } => {
+                write!(f, "file for module found at both {default_path:?} and {secondary_path:?}")
+            }
         }
     }
 }
@@ -171,10 +149,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         config_output: Option<&'psess Path>,
     ) -> Self {
         ModResolver {
-            directory: Directory {
-                path: PathBuf::new(),
-                ownership: directory_ownership,
-            },
+            directory: Directory { path: PathBuf::new(), ownership: directory_ownership },
             file_map: BTreeMap::new(),
             visited: HashSet::new(),
             config_output,
@@ -247,10 +222,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         Ok((self.file_map, errors))
     }
 
-    fn visit_cfg_items(
-        &mut self,
-        parsed: Result<Vec<ast::Item>, String>,
-    ) -> Result<(), ModuleResolutionError> {
+    fn visit_cfg_items(&mut self, parsed: Result<Vec<ast::Item>, String>) -> Result<(), ModuleResolutionError> {
         match parsed {
             Ok(items) => {
                 for item in items {
@@ -267,22 +239,14 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
             self.visit_sub_mod(
                 *ident,
                 item,
-                Module::new(
-                    item.span,
-                    Some(Cow::Owned(kind.clone())),
-                    Cow::Owned(Vec::new()),
-                    &[],
-                ),
+                Module::new(item.span, Some(Cow::Owned(kind.clone())), Cow::Owned(Vec::new()), &[]),
             )?;
         }
         Ok(())
     }
 
     /// Visit modules defined inside macro calls.
-    fn visit_mod_outside_ast(
-        &mut self,
-        items: ThinVec<Box<ast::Item>>,
-    ) -> Result<(), ModuleResolutionError> {
+    fn visit_mod_outside_ast(&mut self, items: ThinVec<Box<ast::Item>>) -> Result<(), ModuleResolutionError> {
         for item in items {
             if let ast::ItemKind::MacCall(mac) = &item.kind {
                 if is_cfg_if(mac) {
@@ -298,10 +262,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
     }
 
     /// Visit modules from AST.
-    fn visit_mod_from_ast(
-        &mut self,
-        items: &'ast [Box<ast::Item>],
-    ) -> Result<(), ModuleResolutionError> {
+    fn visit_mod_from_ast(&mut self, items: &'ast [Box<ast::Item>]) -> Result<(), ModuleResolutionError> {
         for item in items {
             if let ast::ItemKind::MacCall(mac) = &item.kind {
                 if is_cfg_if(mac) {
@@ -317,12 +278,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                 self.visit_sub_mod(
                     ident,
                     item,
-                    Module::new(
-                        span,
-                        Some(Cow::Borrowed(sub_mod_kind)),
-                        Cow::Owned(Vec::new()),
-                        &item.attrs,
-                    ),
+                    Module::new(span, Some(Cow::Borrowed(sub_mod_kind)), Cow::Owned(Vec::new()), &item.attrs),
                 )?;
             }
         }
@@ -376,21 +332,14 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         }
     }
 
-    fn insert_sub_mod(
-        &mut self,
-        sub_mod_kind: SubModKind<'c, 'ast>,
-    ) -> Result<(), ModuleResolutionError> {
+    fn insert_sub_mod(&mut self, sub_mod_kind: SubModKind<'c, 'ast>) -> Result<(), ModuleResolutionError> {
         match sub_mod_kind {
             SubModKind::External(mod_path, _, sub_mod) => {
-                self.file_map
-                    .entry(FileName::Real(mod_path))
-                    .or_insert(sub_mod);
+                self.file_map.entry(FileName::Real(mod_path)).or_insert(sub_mod);
             }
             SubModKind::MultiExternal(mods) => {
                 for (mod_path, _, sub_mod) in mods {
-                    self.file_map
-                        .entry(FileName::Real(mod_path))
-                        .or_insert(sub_mod);
+                    self.file_map.entry(FileName::Real(mod_path)).or_insert(sub_mod);
                 }
             }
             SubModKind::Internal(..) => (),
@@ -437,9 +386,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
             self.directory = directory;
         }
         match (sub_mod.ast_mod_kind, sub_mod.items) {
-            (Some(Cow::Borrowed(ast::ModKind::Loaded(items, _, _))), _) => {
-                self.visit_mod_from_ast(items)
-            }
+            (Some(Cow::Borrowed(ast::ModKind::Loaded(items, _, _))), _) => self.visit_mod_from_ast(items),
             (Some(Cow::Owned(ast::ModKind::Loaded(items, _, _))), _) | (_, Cow::Owned(items)) => {
                 self.visit_mod_outside_ast(items)
             }
@@ -455,34 +402,22 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         sub_mod: &Module<'ast>,
         skipped: bool,
     ) -> Result<Option<SubModKind<'c, 'ast>>, ModuleResolutionError> {
-        let error = |kind| ModuleResolutionError {
-            module: mod_name.to_string(),
-            declared_at: String::new(),
-            kind,
-        };
+        let error = |kind| ModuleResolutionError { module: mod_name.to_string(), declared_at: String::new(), kind };
         // A direct #[path] takes precedence over nested paths and the default location.
         let (file_path, dir_ownership, outside) = if let Some(path) =
             Parser::submod_path_from_attr(attrs, &self.directory.path)
         {
-            (
-                path,
-                DirectoryOwnership::Owned { relative: None },
-                None,
-            )
+            (path, DirectoryOwnership::Owned { relative: None }, None)
         } else {
             let outside = self.find_mods_outside_of_ast(attrs, sub_mod.span, mod_name, skipped);
             let relative = match self.directory.ownership {
                 DirectoryOwnership::Owned { relative } => relative,
                 DirectoryOwnership::UnownedViaBlock => None,
             };
-            match self
-                .psess
-                .default_submod_path(mod_name, relative, &self.directory.path)
-            {
-                Ok(ModulePathSuccess {
-                    file_path,
-                    dir_ownership,
-                }) => (file_path, dir_ownership, outside),
+            let declared_in = self.psess.span_to_filename(sub_mod.span);
+            let extension = crate::source_file::module_extension(&declared_in);
+            match self.psess.default_submod_path(mod_name, relative, &self.directory.path, extension) {
+                Ok(ModulePathSuccess { file_path, dir_ownership }) => (file_path, dir_ownership, outside),
                 Err(ModError::Resolve { file, error: cause }) => {
                     return Err(error(ModuleResolutionErrorKind::Resolve { file, error: cause }));
                 }
@@ -492,16 +427,17 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                 Err(ModError::FileNotFound(file, _)) => {
                     // A custom macro may consume the module tokens before expansion.
                     if contains_custom_attributes(attrs) {
-                        blaze_trace::event!(blaze_trace::Level::WARN, "Couldn't find file for mod {};`", mod_name.to_string());
+                        blaze_trace::event!(
+                            blaze_trace::Level::WARN,
+                            "Couldn't find file for mod {};`",
+                            mod_name.to_string()
+                        );
                         return Ok(None);
                     }
                     return Err(error(ModuleResolutionErrorKind::NotFound { file }));
                 }
                 Err(ModError::MultipleCandidates(default_path, secondary_path)) => {
-                    return Err(error(ModuleResolutionErrorKind::MultipleCandidates {
-                        default_path,
-                        secondary_path,
-                    }));
+                    return Err(error(ModuleResolutionErrorKind::MultipleCandidates { default_path, secondary_path }));
                 }
             }
         };
@@ -535,10 +471,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
             Ok(path) => path,
             Err(cause) if skipped && cause.kind() == std::io::ErrorKind::NotFound => return None,
             Err(cause) => {
-                self.errors.push(error(ModuleResolutionErrorKind::Resolve {
-                    file: path.to_owned(),
-                    error: cause,
-                }));
+                self.errors.push(error(ModuleResolutionErrorKind::Resolve { file: path.to_owned(), error: cause }));
                 return None;
             }
         };
@@ -557,14 +490,8 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
             self.psess.reset_errors();
             return None;
         };
-        (!contains_skip(&attrs)).then(|| {
-            Module::new(
-                span,
-                Some(Cow::Owned(ast::ModKind::Unloaded)),
-                Cow::Owned(items),
-                &attrs,
-            )
-        })
+        (!contains_skip(&attrs))
+            .then(|| Module::new(span, Some(Cow::Owned(ast::ModKind::Unloaded)), Cow::Owned(items), &attrs))
     }
 
     fn push_inline_mod_directory(&mut self, id: symbol::Ident, attrs: &[ast::Attribute]) {
@@ -618,11 +545,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
             if !matches!(actual_path.try_exists(), Ok(false)) {
                 let modules = result.get_or_insert_with(Vec::new);
                 if let Some(module) = self.parse_external(&actual_path, span, mod_name, skipped) {
-                    modules.push((
-                        actual_path,
-                        DirectoryOwnership::Owned { relative: None },
-                        module,
-                    ));
+                    modules.push((actual_path, DirectoryOwnership::Owned { relative: None }, module));
                 }
             }
         }
@@ -631,11 +554,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
 }
 
 fn path_value(attr: &ast::Attribute) -> Option<Symbol> {
-    if attr.has_name(sym::path) {
-        attr.value_str()
-    } else {
-        None
-    }
+    if attr.has_name(sym::path) { attr.value_str() } else { None }
 }
 
 // N.B., even when there are multiple `#[path = ...]` attributes, we just need to
@@ -647,15 +566,9 @@ fn find_path_value(attrs: &[ast::Attribute]) -> Option<Symbol> {
 
 // Accept both cfg_if! and cfg_if::cfg_if!, and any qualified cfg_select!.
 fn is_cfg_if(mac: &ast::MacCall) -> bool {
-    mac.path
-        .segments
-        .first()
-        .is_some_and(|s| s.ident.name == Symbol::intern("cfg_if"))
+    mac.path.segments.first().is_some_and(|s| s.ident.name == Symbol::intern("cfg_if"))
 }
 
 fn is_cfg_select(mac: &ast::MacCall) -> bool {
-    mac.path
-        .segments
-        .last()
-        .is_some_and(|s| s.ident.name == Symbol::intern("cfg_select"))
+    mac.path.segments.last().is_some_and(|s| s.ident.name == Symbol::intern("cfg_select"))
 }

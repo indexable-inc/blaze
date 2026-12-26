@@ -33,17 +33,17 @@
 #![blaze::limit(io)]
 
 #[cfg(feature = "edge-first")]
+use crate::board::u64_of;
+#[cfg(feature = "edge-first")]
+use crate::tape::{Choice, Tape, list_stop_one_in};
+#[cfg(feature = "edge-first")]
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
+#[cfg(feature = "edge-first")]
 use core::cell::Cell;
 #[cfg(feature = "edge-first")]
 use core::cmp::Ordering;
 #[cfg(feature = "edge-first")]
 use core::ops::{Range, RangeInclusive};
-#[cfg(feature = "edge-first")]
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
-#[cfg(feature = "edge-first")]
-use crate::board::u64_of;
-#[cfg(feature = "edge-first")]
-use crate::tape::{Choice, Tape, list_stop_one_in};
 
 #[cfg(test)]
 mod tests;
@@ -116,12 +116,7 @@ fn forced(tape: &Tape, earlier: usize) -> Option<(usize, Last)> {
 /// (0, calm); `Some(None)`: a fresh element (1); `Some(Some(..))`: a replay (2 on). With no
 /// earlier element it is `more` exactly: bound 1, the same canonical value.
 #[cfg(feature = "edge-first")]
-fn going_on(
-    tape: &Tape,
-    stop: u64,
-    label: &'static str,
-    earlier: usize,
-) -> Option<Option<(usize, Last)>> {
+fn going_on(tape: &Tape, stop: u64, label: &'static str, earlier: usize) -> Option<Option<(usize, Last)>> {
     let n = u64_of(earlier);
     let value = tape.draw_shaped(label, 1 + FORMS * n, |rng| {
         let raw = rng.next_u64();
@@ -189,12 +184,7 @@ impl Shaping {
     /// Empty, allocating nothing.
     #[blaze::limit(panic, block)]
     pub(crate) fn new() -> Shaping {
-        Shaping {
-            taken: CapVec::new(),
-            lists: 0,
-            replay: CapVec::new(),
-            replaying: false,
-        }
+        Shaping { taken: CapVec::new(), lists: 0, replay: CapVec::new(), replaying: false }
     }
 
     /// Back to no list open and no replay, keeping the buffers: a new case.
@@ -351,10 +341,9 @@ pub(crate) fn try_shaped<T, E>(
     let initial = edge.unwrap_or(min).min(1024);
     // Where each element's own choices lie in the shaping's `taken`.
     let alloc = crate::root_alloc();
-    let mut owns = LinearGuard::new(
-        with alloc = alloc { CapVec::<Range<usize>>::with_capacity(initial) },
-        move |v| v.drop_with(alloc),
-    );
+    let mut owns = LinearGuard::new(with alloc = alloc { CapVec::<Range<usize>>::with_capacity(initial) }, move |v| {
+        v.drop_with(alloc)
+    });
     tape.with_shaping(label, Shaping::open_list);
     // Bounded by the edge size or by `max`, and past `min` each turn draws, so a recorded
     // tape's bound holds it.
@@ -405,9 +394,7 @@ fn one_element<T>(
     repetition: Repetition,
 ) -> (T, Range<usize>) {
     let installed = match (source, repetition) {
-        (Some((from, last)), Repetition::On) => {
-            tape.with_shaping(REPLAY, |shaping| shaping.begin_replay(from, last))
-        }
+        (Some((from, last)), Repetition::On) => tape.with_shaping(REPLAY, |shaping| shaping.begin_replay(from, last)),
         (Some(_), Repetition::Off) | (None, Repetition::On | Repetition::Off) => false,
     };
     let drawn = tape.span(label, |tape| {
@@ -421,7 +408,6 @@ fn one_element<T>(
     }
     drawn
 }
-
 
 /// Which kinds of operation are on for one case: drawn once by `Tape::swarm`, read by
 /// `Tape::op`. Kinds are the positions of the slice `swarm` was given.
@@ -484,7 +470,9 @@ impl Tape {
         let elements = if order == ALL_ONE { Elements::AllLikeFirst } else { Elements::Free };
         let mut list = LinearGuard::new(CapVec::<T>::new(), move |v| v.drop_with(alloc));
         let result = try_shaped(self, sizes, label, element, elements, Repetition::On, |item| {
-            with alloc = alloc { list.push(item); }
+            with alloc = alloc {
+                list.push(item);
+            }
             Ok::<(), core::convert::Infallible>(())
         });
         match result {

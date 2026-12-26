@@ -47,16 +47,15 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .is_a(ui_row)
         .set(flex_row(0.0, Align::Center, Justify::Start))
         .set(size(grow(), fixed(level_head_h)));
-    head.child("label")
-        .is_a(ui_line)
-        .is_a(muted)
-        .set(text_style(size_level_head, level_head_h, 0, 0, 0));
+    head.child("label").is_a(ui_line).is_a(muted).set(text_style(size_level_head, level_head_h, 0, 0, 0));
     head.child("gap").is_a(ui_spacer);
-    head.child("value")
-        .is_a(ui_line)
-        .is_a(strong)
-        .set(FixedSize { h: true, v: false })
-        .set(text_style(size_level_head, level_head_h, 0, 0, 500));
+    head.child("value").is_a(ui_line).is_a(strong).set(FixedSize { h: true, v: false }).set(text_style(
+        size_level_head,
+        level_head_h,
+        0,
+        0,
+        500,
+    ));
 
     let track = slider
         .child("track")
@@ -64,11 +63,8 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(flex_row(0.0, Align::Center, Justify::Start))
         .set(size(grow(), fixed(level_knob)));
 
-    let groove = track
-        .child("groove")
-        .is_a(ui_col)
-        .add(Background::id())
-        .set(flex_col(0.0, Align::Stretch, Justify::Center));
+    let groove =
+        track.child("groove").is_a(ui_col).add(Background::id()).set(flex_col(0.0, Align::Stretch, Justify::Center));
     groove
         .child("bar")
         .is_a(ui_node)
@@ -115,14 +111,6 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .is_a(ui_row)
         .set(flex_row(0.0, Align::Center, Justify::SpaceBetween))
         .set(size(grow(), fit()));
-    scale
-        .child("lo")
-        .is_a(ui_line)
-        .set(tone_level_scale)
-        .set(text_style(size_level_scale, line_level_scale, 0, 0, 0));
-    scale
-        .child("hi")
-        .is_a(ui_line)
-        .set(tone_level_scale)
-        .set(text_style(size_level_scale, line_level_scale, 0, 0, 0));
+    scale.child("lo").is_a(ui_line).set(tone_level_scale).set(text_style(size_level_scale, line_level_scale, 0, 0, 0));
+    scale.child("hi").is_a(ui_line).set(tone_level_scale).set(text_style(size_level_scale, line_level_scale, 0, 0, 0));
 }

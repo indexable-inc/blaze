@@ -214,7 +214,13 @@ impl<'t, S: Allocator> Reader<'t, S> {
     }
 
     /// Where the value ends that starts at `at` in `text`, inside of `depth` lists and maps.
-    pub(crate) fn end_of_value(text: &'t str, at: usize, limits: Limits, depth: usize, scratch: S) -> Result<usize, Error> {
+    pub(crate) fn end_of_value(
+        text: &'t str,
+        at: usize,
+        limits: Limits,
+        depth: usize,
+        scratch: S,
+    ) -> Result<usize, Error> {
         let mut reader = Reader::over(text, limits, scratch);
         reader.at = at;
         reader.most_depth -= depth;
@@ -250,7 +256,9 @@ impl<'t, S: Allocator> Reader<'t, S> {
     fn spaces(&mut self) {
         // Compact JSON has no spaces between tokens. Avoid starting a vector
         // scan at every delimiter when the first byte cannot be whitespace.
-        if !self.peek().is_some_and(|byte| byte <= b' ') { return; }
+        if !self.peek().is_some_and(|byte| byte <= b' ') {
+            return;
+        }
         if let Some(rest) = self.text.as_bytes().get(self.at..) {
             self.at += skip_json_whitespace(rest);
         }
@@ -343,7 +351,8 @@ impl<'t, S: Allocator> Reader<'t, S> {
                 return Ok(Some(token));
             }
             None | Some(_) => {
-                let expected = if self.state == State::FirstInList { Expected::ValueOrEndList } else { Expected::Value };
+                let expected =
+                    if self.state == State::FirstInList { Expected::ValueOrEndList } else { Expected::Value };
                 return Err(self.unexpected(at, expected));
             }
         };
@@ -364,10 +373,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
         if self.stack.depth() == self.most_depth {
             return Err(self.err(self.at, What::TooDeep { most: self.most_depth }));
         }
-        self.stack.push(map).ok_or(Error {
-            at: self.at,
-            what: What::TooDeep { most: self.most_depth },
-        })?;
+        self.stack.push(map).ok_or(Error { at: self.at, what: What::TooDeep { most: self.most_depth } })?;
         self.at += 1;
         self.state = match map {
             true => State::FirstInMap,
@@ -413,7 +419,6 @@ impl<'t, S: Allocator> Reader<'t, S> {
         let raw = self.text.get(start..i).ok_or_else(|| self.err(start, What::Utf8))?;
         Ok(Str { raw, decoded_len: raw.len() - saved })
     }
-
 }
 
 fn numeric(number: Number<'_>) -> Result<Event<'_>, What> {

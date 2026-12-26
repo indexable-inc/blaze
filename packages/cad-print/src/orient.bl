@@ -13,9 +13,9 @@ use blaze_text::{Put, Show, Writes};
 use blaze_units::{Area, Length};
 
 use crate::dfm::{
-    DfmOpts, TriAdjacencyView, check_ams_estimate, check_build_volume, check_overhangs, check_stability, compute_volume_and_com,
-    detect_bridges_and_ceilings_faces, detect_floating_islands_faces, effective_layer_height_m, validate_opts, with_tri_geom,
-    with_triangle_adjacency,
+    DfmOpts, TriAdjacencyView, check_ams_estimate, check_build_volume, check_overhangs, check_stability,
+    compute_volume_and_com, detect_bridges_and_ceilings_faces, detect_floating_islands_faces, effective_layer_height_m,
+    validate_opts, with_tri_geom, with_triangle_adjacency,
 };
 use crate::{PrintError, len_u32, push, work_vec};
 
@@ -112,7 +112,11 @@ impl Show for OrientResult {
 }
 
 /// Find the optimal print orientation for `view` across 6 axis-aligned + principal face-normal candidates.
-pub fn auto_orient(view: MeshView<'_>, opts: OrientOpts<'_, '_>, scratch: Alloc<'_>) -> Result<OrientResult, PrintError> {
+pub fn auto_orient(
+    view: MeshView<'_>,
+    opts: OrientOpts<'_, '_>,
+    scratch: Alloc<'_>,
+) -> Result<OrientResult, PrintError> {
     auto_orient_planted(view, opts, scratch, NoPlant)
 }
 
@@ -126,8 +130,14 @@ pub fn auto_orient_planted(
     validate_opts("auto_orient", &view, &opts.dfm)?;
     let w = opts.weights;
     let weights = [
-        w.floating_island, w.unsupported_ceiling, w.out_of_volume, w.overhang_area_cm2,
-        w.z_height_mm, w.bed_contact_cm2, w.stability, w.ams_swap,
+        w.floating_island,
+        w.unsupported_ceiling,
+        w.out_of_volume,
+        w.overhang_area_cm2,
+        w.z_height_mm,
+        w.bed_contact_cm2,
+        w.stability,
+        w.ams_swap,
     ];
     if !weights.iter().all(|value| value.is_finite()) {
         return Err(PrintError::Argument { function: "auto_orient", arg: "weights", accepted: "finite weights" });

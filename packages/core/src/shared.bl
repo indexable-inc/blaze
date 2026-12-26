@@ -27,8 +27,11 @@ use std::{
     sync::atomic::AtomicU64,
 };
 
-use blaze_sys::posix::{io::{MapFlags, Prot, munmap}, thread::geteuid};
 use crate::wait::{Clock, Deadline, WaitError, Waited};
+use blaze_sys::posix::{
+    io::{MapFlags, Prot, munmap},
+    thread::geteuid,
+};
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("the shared file's words are little-endian, and a wait reads a word's low half at its address");
@@ -53,12 +56,7 @@ impl Shared {
     /// a name of this process's (`initial`, then zeros, mode 0600), then linked into place. Its
     /// first `identity` words must be `initial`'s, its length `len` words and its owner this
     /// user; otherwise a typed error names the file, which is left as it is.
-    pub fn open_or_create(
-        path: &Path,
-        initial: &[u64],
-        len: usize,
-        identity: usize,
-    ) -> Result<Shared, SharedError> {
+    pub fn open_or_create(path: &Path, initial: &[u64], len: usize, identity: usize) -> Result<Shared, SharedError> {
         let error = |why| SharedError {
             // alloc: the path an error names, once an error
             path: path.to_path_buf(),
@@ -73,9 +71,8 @@ impl Shared {
         }
         // Check both multiplication and the isize::MAX bound of from_raw_parts
         // before creating a file or interpreting an existing one.
-        let layout = core::alloc::Layout::array::<AtomicU64>(len).map_err(|_| {
-            io("size the mapping")(io::Error::new(io::ErrorKind::InvalidInput, "too many shared words"))
-        })?;
+        let layout = core::alloc::Layout::array::<AtomicU64>(len)
+            .map_err(|_| io("size the mapping")(io::Error::new(io::ErrorKind::InvalidInput, "too many shared words")))?;
         let file = match open(path) {
             Ok(file) => file,
             Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
@@ -299,8 +296,7 @@ mod tests {
         assert!(words[4..].iter().all(|&word| word == 0), "{words:?}");
         assert_eq!(crate::ok(std::fs::metadata(&path)).len(), crate::ok(u64::try_from(LEN * 8)));
         // Another header asked: the file's stays, as only its identity is checked.
-        let second = crate::ok(Shared::open_or_create(
-            &path, &[HEADER[0], HEADER[1], 1, 1], LEN, 2));
+        let second = crate::ok(Shared::open_or_create(&path, &[HEADER[0], HEADER[1], 1, 1], LEN, 2));
         assert_eq!(second.words()[2].load(SeqCst), HEADER[2]);
         first.words()[9].store(77, SeqCst);
         assert_eq!(second.words()[9].load(SeqCst), 77);
@@ -370,9 +366,8 @@ mod tests {
         let shared = crate::ok(Shared::open_or_create(&path, &HEADER, LEN, 2));
         let clock = Monotonic::new();
         let wait = Duration::from_millis(30);
-        let waited = crate::ok(shared.wait(
-            "a test's wait nobody wakes", 5, 0, Deadline::after(clock.now(), wait), &clock,
-        ));
+        let waited =
+            crate::ok(shared.wait("a test's wait nobody wakes", 5, 0, Deadline::after(clock.now(), wait), &clock));
         assert_eq!(waited, Waited::Deadline);
         assert!(clock.now() >= wait);
     }
@@ -386,18 +381,15 @@ mod tests {
         let path = held.join("machine.1");
         let waiter_side = Arc::new(crate::ok(Shared::open_or_create(&path, &HEADER, LEN, 2)));
         let waker_side = crate::ok(Shared::open_or_create(&path, &HEADER, LEN, 2));
-        let waiter = crate::ok(std::thread::Builder::new()
-            .name("shared-wait-test".into())
-            .spawn({
-                let shared = waiter_side.clone();
-                move || {
-                    let clock = Monotonic::new();
-                    let deadline = Deadline::after(clock.now(), Duration::from_secs(60));
-                    let waited = shared.wait("a test's shared wait", 4, 0, deadline, &clock);
-                    (waited, clock.now())
-                }
-            })
-        );
+        let waiter = crate::ok(std::thread::Builder::new().name("shared-wait-test".into()).spawn({
+            let shared = waiter_side.clone();
+            move || {
+                let clock = Monotonic::new();
+                let deadline = Deadline::after(clock.now(), Duration::from_secs(60));
+                let waited = shared.wait("a test's shared wait", 4, 0, deadline, &clock);
+                (waited, clock.now())
+            }
+        }));
         let clock = Monotonic::new();
         while !waiter.is_finished() {
             waker_side.wake_all(4);

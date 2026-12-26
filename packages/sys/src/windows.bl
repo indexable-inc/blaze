@@ -376,15 +376,12 @@ impl Drop for OwnedSocket {
             const WSAEWOULDBLOCK: u32 = 10035;
             const SO_LINGER: i32 = 0x0080;
             // SAFETY: this owner holds the sole closesocket obligation.
-            if unsafe { net::closesocket(self.0) } != 0
-                && WinError::last_socket().code() == WSAEWOULDBLOCK
-            {
+            if unsafe { net::closesocket(self.0) } != 0 && WinError::last_socket().code() == WSAEWOULDBLOCK {
                 // A nonblocking socket with positive linger is still open on this error.
                 let disabled = [0u16; 2];
                 // SAFETY: Winsock LINGER is two USHORTs, copied during setsockopt.
-                let result = unsafe {
-                    net::setsockopt(self.0, net::SOL_SOCKET, SO_LINGER, disabled.as_ptr().cast(), 4)
-                };
+                let result =
+                    unsafe { net::setsockopt(self.0, net::SOL_SOCKET, SO_LINGER, disabled.as_ptr().cast(), 4) };
                 if result == 0 {
                     // SAFETY: the failed close retained ownership. With linger disabled
                     // the retry can close immediately and drain queued data in the background.
@@ -436,11 +433,7 @@ const fn clamp_usize_to_u32(len: usize) -> u32 {
     #[cfg(target_pointer_width = "64")]
     {
         let [b0, b1, b2, b3, b4, b5, b6, b7] = len.to_le_bytes();
-        if (b4 | b5 | b6 | b7) != 0 {
-            u32::MAX
-        } else {
-            u32::from_le_bytes([b0, b1, b2, b3])
-        }
+        if (b4 | b5 | b6 | b7) != 0 { u32::MAX } else { u32::from_le_bytes([b0, b1, b2, b3]) }
     }
     #[cfg(target_pointer_width = "32")]
     {
@@ -452,11 +445,7 @@ const fn clamp_usize_to_u32(len: usize) -> u32 {
 const fn clamp_usize_to_i32(len: usize) -> i32 {
     let clamped = clamp_usize_to_u32(len);
     let max = u32::from_ne_bytes(i32::MAX.to_ne_bytes());
-    if clamped > max {
-        i32::MAX
-    } else {
-        i32::from_ne_bytes(clamped.to_ne_bytes())
-    }
+    if clamped > max { i32::MAX } else { i32::from_ne_bytes(clamped.to_ne_bytes()) }
 }
 
 // ---- All 35 `sys.md` typed operations --------------------------------------------------------
@@ -537,11 +526,7 @@ pub fn rename(
 /// Removes a file (`DeleteFileW`) or empty directory (`RemoveDirectoryW`).
 #[blaze::limit(panic, alloc)]
 pub fn remove(path: fs::WideCStr<'_>, is_dir: bool) -> Result<(), WinError> {
-    if is_dir {
-        fs::remove_directory(path)
-    } else {
-        fs::delete_file(path)
-    }
+    if is_dir { fs::remove_directory(path) } else { fs::delete_file(path) }
 }
 
 /// Creates a directory at `path` (`CreateDirectoryW`).
@@ -572,11 +557,7 @@ pub fn list(dir: Handle, buf: &mut [u8], restart: bool) -> Result<usize, WinErro
     if buf.as_ptr().addr() & (align_of::<fs::FILE_ID_BOTH_DIR_INFO>() - 1) != 0 {
         return Err(WinError(foundation::ERROR_INVALID_PARAMETER));
     }
-    let class = if restart {
-        fs::FileIdBothDirectoryRestartInfo
-    } else {
-        fs::FileIdBothDirectoryInfo
-    };
+    let class = if restart { fs::FileIdBothDirectoryRestartInfo } else { fs::FileIdBothDirectoryInfo };
     // SAFETY: the checked 8-byte aligned buffer has at least cap writable bytes
     // for either directory class and stays exclusively borrowed through the call.
     let ok = unsafe { fs::GetFileInformationByHandleEx(dir, class, buf.as_mut_ptr().cast(), cap) };
@@ -584,11 +565,7 @@ pub fn list(dir: Handle, buf: &mut [u8], restart: bool) -> Result<usize, WinErro
         return Ok(u32_to_usize(cap));
     }
     let err = WinError::last();
-    if err.code() == foundation::ERROR_NO_MORE_FILES {
-        Ok(0)
-    } else {
-        Err(err)
-    }
+    if err.code() == foundation::ERROR_NO_MORE_FILES { Ok(0) } else { Err(err) }
 }
 
 /// Zero-copy ReFS/Dev Drive block clone (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`).
@@ -608,9 +585,7 @@ pub fn clone_file(
 #[blaze::limit(panic, alloc)]
 pub fn reserve(bytes: usize) -> Result<NonNull<c_void>, WinError> {
     // SAFETY: null base allocates a brand-new uncommitted reservation with no prior references.
-    let base = unsafe {
-        memory::VirtualAlloc(core::ptr::null(), bytes, memory::MEM_RESERVE, memory::PAGE_NOACCESS)
-    };
+    let base = unsafe { memory::VirtualAlloc(core::ptr::null(), bytes, memory::MEM_RESERVE, memory::PAGE_NOACCESS) };
     NonNull::new(base).ok_or_else(WinError::last)
 }
 
@@ -627,9 +602,7 @@ pub unsafe fn commit(
     prot: memory::Protect,
 ) -> Result<NonNull<c_void>, WinError> {
     // SAFETY: caller upholds reservation ownership and protection compatibility.
-    let base = unsafe {
-        memory::VirtualAlloc(address.as_ptr(), bytes, memory::MEM_COMMIT, prot.bits())
-    };
+    let base = unsafe { memory::VirtualAlloc(address.as_ptr(), bytes, memory::MEM_COMMIT, prot.bits()) };
     NonNull::new(base).ok_or_else(WinError::last)
 }
 
@@ -698,11 +671,7 @@ pub fn park(word: &AtomicU32, expected: u32, timeout_ms: u32) -> Result<ParkOutc
         return Ok(ParkOutcome::Woken);
     }
     let err = WinError::last();
-    if err.code() == foundation::ERROR_TIMEOUT {
-        Ok(ParkOutcome::TimedOut)
-    } else {
-        Err(err)
-    }
+    if err.code() == foundation::ERROR_TIMEOUT { Ok(ParkOutcome::TimedOut) } else { Err(err) }
 }
 
 /// Wakes one thread parked on `word` (`WakeByAddressSingle`).
@@ -805,12 +774,8 @@ pub unsafe fn spawn(
         Some(p) => p.as_ptr(),
         None => core::ptr::null(),
     };
-    let mut pi = threading::PROCESS_INFORMATION {
-        hProcess: Handle::NULL,
-        hThread: Handle::NULL,
-        dwProcessId: 0,
-        dwThreadId: 0,
-    };
+    let mut pi =
+        threading::PROCESS_INFORMATION { hProcess: Handle::NULL, hThread: Handle::NULL, dwProcessId: 0, dwThreadId: 0 };
     // SAFETY: caller upholds `command_line` mutability and `startup` layout; `app_ptr` and
     // `dir_ptr` are valid NUL-terminated UTF-16 or null; `pi` is a live output struct.
     foundation::check_bool(unsafe {
@@ -828,9 +793,7 @@ pub unsafe fn spawn(
         )
     })?;
     // SAFETY: `CreateProcessW` succeeded and returned newly created process and thread handles.
-    let (process, thread) = unsafe {
-        (OwnedHandle::from_raw(pi.hProcess), OwnedHandle::from_raw(pi.hThread))
-    };
+    let (process, thread) = unsafe { (OwnedHandle::from_raw(pi.hProcess), OwnedHandle::from_raw(pi.hThread)) };
     Ok(SpawnedProcess { process, thread, pid: pi.dwProcessId, tid: pi.dwThreadId })
 }
 
@@ -869,11 +832,7 @@ pub fn socket(af: i32, kind: i32, protocol: i32, overlapped: bool) -> Result<Own
 /// Keep `sock` open and `addr` aligned and readable for the call. The positive
 /// byte count must describe a valid address for the socket family.
 #[blaze::limit(panic, alloc)]
-pub unsafe fn connect(
-    sock: Socket,
-    addr: *const net::SOCKADDR,
-    addr_len: i32,
-) -> Result<(), WinError> {
+pub unsafe fn connect(sock: Socket, addr: *const net::SOCKADDR, addr_len: i32) -> Result<(), WinError> {
     // SAFETY: the caller supplies a live socket and a matching readable address and size.
     if unsafe { net::connect(sock, addr, addr_len) } != 0 {
         return Err(WinError::last_socket());
@@ -888,11 +847,7 @@ pub unsafe fn connect(
 /// Keep `sock` open and `addr` aligned and readable for the call. The positive
 /// byte count must describe a valid address for the socket family.
 #[blaze::limit(panic, alloc)]
-pub unsafe fn bind(
-    sock: Socket,
-    addr: *const net::SOCKADDR,
-    addr_len: i32,
-) -> Result<(), WinError> {
+pub unsafe fn bind(sock: Socket, addr: *const net::SOCKADDR, addr_len: i32) -> Result<(), WinError> {
     // SAFETY: the caller supplies a live socket and a matching readable address and size.
     if unsafe { net::bind(sock, addr, addr_len) } != 0 {
         return Err(WinError::last_socket());
@@ -979,10 +934,7 @@ mod tests {
         #[repr(align(8))]
         struct Aligned([u8; 256]);
         let mut buf = Aligned([0; 256]);
-        assert_eq!(
-            list(Handle::NULL, &mut buf.0[1..], true),
-            Err(WinError(foundation::ERROR_INVALID_PARAMETER))
-        );
+        assert_eq!(list(Handle::NULL, &mut buf.0[1..], true), Err(WinError(foundation::ERROR_INVALID_PARAMETER)));
     }
 
     #[test]

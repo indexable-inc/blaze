@@ -59,10 +59,7 @@ pub(crate) fn render_in<'a>(
 }
 
 /// Writes the compact explanation of `expr` into any [`fmt::Write`] sink without allocating.
-pub fn write_explain_ast<W: fmt::Write + ?Sized>(
-    expr: &QueryExpr<'_>,
-    out: &mut W,
-) -> fmt::Result {
+pub fn write_explain_ast<W: fmt::Write + ?Sized>(expr: &QueryExpr<'_>, out: &mut W) -> fmt::Result {
     expr.validate().map_err(|_| fmt::Error)?;
     write_inner(expr, out)
 }
@@ -133,11 +130,7 @@ fn write_inner<W: fmt::Write + ?Sized>(expr: &QueryExpr<'_>, out: &mut W) -> fmt
 }
 
 fn write_boost<W: fmt::Write + ?Sized>(boost: f32, out: &mut W) -> fmt::Result {
-    if (boost - 1.0).abs() > f32::EPSILON {
-        write!(out, "^{boost}")
-    } else {
-        Ok(())
-    }
+    if (boost - 1.0).abs() > f32::EPSILON { write!(out, "^{boost}") } else { Ok(()) }
 }
 
 fn write_quoted<W: fmt::Write + ?Sized>(s: &str, out: &mut W) -> fmt::Result {

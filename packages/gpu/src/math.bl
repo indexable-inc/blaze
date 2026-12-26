@@ -13,18 +13,18 @@ use core::ops::{Add, Mul, Neg, Sub};
 /// Widen a GPU index on a 32- or 64-bit host.
 pub const fn to_usize(value: u32) -> usize {
     #[cfg(target_pointer_width = "32")]
-    { usize::from_le_bytes(value.to_le_bytes()) }
+    {
+        usize::from_le_bytes(value.to_le_bytes())
+    }
     #[cfg(target_pointer_width = "64")]
-    { usize::from_le_bytes(crate::u64_from_u32(value).to_le_bytes()) }
+    {
+        usize::from_le_bytes(crate::u64_from_u32(value).to_le_bytes())
+    }
 }
 
 /// A vector of `f32`s.
 pub trait FloatVec:
-    Copy
-    + Add<Output = Self>
-    + Sub<Output = Self>
-    + Mul<f32, Output = Self>
-    + Neg<Output = Self>
+    Copy + Add<Output = Self> + Sub<Output = Self> + Mul<f32, Output = Self> + Neg<Output = Self>
 {
     const ZERO: Self;
     fn dot(self, o: Self) -> f32;
@@ -71,11 +71,7 @@ pub fn reflect<V: FloatVec>(i: V, n: V) -> V {
 pub fn refract<V: FloatVec>(i: V, n: V, eta: f32) -> V {
     let ndoti = dot(n, i);
     let k = 1.0 - eta * eta * (1.0 - ndoti * ndoti);
-    if k < 0.0 {
-        V::ZERO
-    } else {
-        i * eta - n * (eta * ndoti + sqrt(k))
-    }
+    if k < 0.0 { V::ZERO } else { i * eta - n * (eta * ndoti + sqrt(k)) }
 }
 
 /// Orients normal `n` to face against incident vector `i` using reference normal `nref`
@@ -144,11 +140,7 @@ pub fn to_u32(x: f32) -> u32 {
     let bits = x.to_bits();
     let exponent = (bits >> 23) - 127; // 0..=31 for 1 <= x < 2^32
     let significand = (bits & 0x7f_ffff) | 0x80_0000;
-    if exponent >= 23 {
-        significand << (exponent - 23)
-    } else {
-        significand >> (23 - exponent)
-    }
+    if exponent >= 23 { significand << (exponent - 23) } else { significand >> (23 - exponent) }
 }
 
 /// Absolute value of `x` (clears the sign bit).
@@ -572,9 +564,7 @@ fn ln_parts_f64(mut x: f64) -> (i32, f64) {
         * u
         * (1.0
             + u2 * (1.0 / 3.0
-                + u2 * (1.0 / 5.0
-                    + u2 * (1.0 / 7.0
-                        + u2 * (1.0 / 9.0 + u2 * (1.0 / 11.0 + u2 * (1.0 / 13.0)))))));
+                + u2 * (1.0 / 5.0 + u2 * (1.0 / 7.0 + u2 * (1.0 / 9.0 + u2 * (1.0 / 11.0 + u2 * (1.0 / 13.0)))))));
     (exp, ln_m)
 }
 
@@ -663,15 +653,13 @@ fn sin_cos_f64(x: f32) -> (f64, f64) {
                     + r2 * (-1.0 / 5_040.0
                         + r2 * (1.0 / 362_880.0
                             + r2 * (-1.0 / 39_916_800.0
-                                + r2 * (1.0 / 6_227_020_800.0
-                                    - r2 * (1.0 / 1_307_674_368_000.0))))))));
+                                + r2 * (1.0 / 6_227_020_800.0 - r2 * (1.0 / 1_307_674_368_000.0))))))));
     let c = 1.0
         + r2 * (-0.5
             + r2 * (1.0 / 24.0
                 + r2 * (-1.0 / 720.0
                     + r2 * (1.0 / 40_320.0
-                        + r2 * (-1.0 / 3_628_800.0
-                            + r2 * (1.0 / 479_001_600.0 - r2 * (1.0 / 87_178_291_200.0)))))));
+                        + r2 * (-1.0 / 3_628_800.0 + r2 * (1.0 / 479_001_600.0 - r2 * (1.0 / 87_178_291_200.0)))))));
     match k.rem_euclid(4) {
         0 => (s, c),
         1 => (c, -s),
@@ -711,8 +699,7 @@ fn atan_small_f64(u: f64) -> f64 {
                             + u2 * (1.0 / 13.0
                                 + u2 * (-1.0 / 15.0
                                     + u2 * (1.0 / 17.0
-                                        + u2 * (-1.0 / 19.0
-                                            + u2 * (1.0 / 21.0 - u2 * (1.0 / 23.0))))))))))))
+                                        + u2 * (-1.0 / 19.0 + u2 * (1.0 / 21.0 - u2 * (1.0 / 23.0))))))))))))
 }
 
 #[inline]

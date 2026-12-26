@@ -4,15 +4,26 @@
 use blaze_math::Vec3;
 use blaze_units::Length;
 
-#[derive(Clone,Copy,Debug,PartialEq)]
-pub enum Surface { Face, Rim, Bore }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Surface {
+    Face,
+    Rim,
+    Bore,
+}
 
-#[derive(Clone,Copy,Debug,PartialEq)]
-pub enum Error { TooFewHoles, TooFewSides, NonPositive, OverlappingBores, RimBreakout, CountOverflow }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Error {
+    TooFewHoles,
+    TooFewSides,
+    NonPositive,
+    OverlappingBores,
+    RimBreakout,
+    CountOverflow,
+}
 
 /// All radii are measured to the vertices. One sector covers one bore
 /// and `sides` edges of the rim. Its bore has two more edges than the arc.
-#[derive(Clone,Copy)]
+#[derive(Clone, Copy)]
 pub struct Plate {
     pub radius: Length,
     pub thickness: Length,
@@ -22,80 +33,117 @@ pub struct Plate {
     pub sides: usize,
 }
 
-fn direction(turn:f64) -> Vec3 {
-    let (s,c) = blaze_math::sin_cos(core::f64::consts::TAU*turn);
-    Vec3::new(c,s,0.0)
+fn direction(turn: f64) -> Vec3 {
+    let (s, c) = blaze_math::sin_cos(core::f64::consts::TAU * turn);
+    Vec3::new(c, s, 0.0)
 }
 
 impl Plate {
     /// Storage for both faces, the rim and each through bore. Validate
     /// dimensions with `triangles` before using the resulting mesh.
     pub const fn vertices(self) -> Option<usize> {
-        if self.holes<2 || self.sides<2 { return None; }
+        if self.holes < 2 || self.sides < 2 {
+            return None;
+        }
         // Each sector has two faces with sides+2 quads, sides rim
         // quads and sides+2 bore quads. Every quad emits two triangles.
-        let Some(rim) = self.sides.checked_mul(24) else { return None; };
-        let Some(sector) = rim.checked_add(36) else { return None; };
+        let Some(rim) = self.sides.checked_mul(24) else {
+            return None;
+        };
+        let Some(sector) = rim.checked_add(36) else {
+            return None;
+        };
         sector.checked_mul(self.holes)
     }
 
     /// Hole axes cross the XY midplane here in metres, starting on +X.
-    pub fn center(self, i:usize) -> Option<Vec3> {
-        if i>=self.holes { return None; }
-        Some(direction(i as f64/self.holes as f64)*self.pitch.as_m())
+    pub fn center(self, i: usize) -> Option<Vec3> {
+        if i >= self.holes {
+            return None;
+        }
+        Some(direction(i as f64 / self.holes as f64) * self.pitch.as_m())
     }
 
     /// Emit position in metres, outward normal and surface in triangle
     /// order. All parameter errors are returned before the first vertex.
-    pub fn triangles(self, mut emit:impl FnMut(Vec3,Vec3,Surface)) -> Result<usize,Error> {
-        if self.holes<2 { return Err(Error::TooFewHoles); }
-        if self.sides<2 { return Err(Error::TooFewSides); }
+    pub fn triangles(self, mut emit: impl FnMut(Vec3, Vec3, Surface)) -> Result<usize, Error> {
+        if self.holes < 2 {
+            return Err(Error::TooFewHoles);
+        }
+        if self.sides < 2 {
+            return Err(Error::TooFewSides);
+        }
         let count = self.vertices().ok_or(Error::CountOverflow)?;
         let pitch = self.pitch.as_m();
         let r = self.radius.as_m();
         let b = self.bore.as_m();
-        let half = self.thickness.as_m()*0.5;
-        if pitch<=0.0 || r<=0.0 || b<=0.0 || half<=0.0 { return Err(Error::NonPositive); }
-        let arc = core::f64::consts::PI/self.holes as f64;
-        if pitch*blaze_math::sin(arc)<=b { return Err(Error::OverlappingBores); }
-        if pitch+b>=r*blaze_math::cos(arc/self.sides as f64) { return Err(Error::RimBreakout); }
-        let up = Vec3::new(0.0,0.0,1.0);
-        let h = up*half;
-        let edges = self.holes*self.sides;
+        let half = self.thickness.as_m() * 0.5;
+        if pitch <= 0.0 || r <= 0.0 || b <= 0.0 || half <= 0.0 {
+            return Err(Error::NonPositive);
+        }
+        let arc = core::f64::consts::PI / self.holes as f64;
+        if pitch * blaze_math::sin(arc) <= b {
+            return Err(Error::OverlappingBores);
+        }
+        if pitch + b >= r * blaze_math::cos(arc / self.sides as f64) {
+            return Err(Error::RimBreakout);
+        }
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let h = up * half;
+        let edges = self.holes * self.sides;
         for i in 0..self.holes {
-            let center = direction(i as f64/self.holes as f64)*pitch;
+            let center = direction(i as f64 / self.holes as f64) * pitch;
             // Project the sector boundary radially onto the hole circle.
             // Every strip lies between consecutive rays. The first and
             // last go to the plate centre, which has no exposed rim.
             let mut a = Vec3::ZERO;
             let mut outer = Vec3::ZERO;
-            let mut inner = direction(i as f64/self.holes as f64);
-            let mut c = center-inner*b;
-            for j in 0..=self.sides+1 {
-                let end = j>self.sides;
-                let edge = (i*self.sides+j)%edges;
-                let next = if end { Vec3::ZERO } else {
-                    direction((edge as f64-self.sides as f64*0.5)/edges as f64)
+            let mut inner = direction(i as f64 / self.holes as f64);
+            let mut c = center - inner * b;
+            for j in 0..=self.sides + 1 {
+                let end = j > self.sides;
+                let edge = (i * self.sides + j) % edges;
+                let next =
+                    if end { Vec3::ZERO } else { direction((edge as f64 - self.sides as f64 * 0.5) / edges as f64) };
+                let q = next * r;
+                let inward = if end {
+                    direction(i as f64 / self.holes as f64)
+                } else {
+                    (center - q).normalized().ok_or(Error::RimBreakout)?
                 };
-                let q = next*r;
-                let inward = if end { direction(i as f64/self.holes as f64) } else {
-                    (center-q).normalized().ok_or(Error::RimBreakout)?
-                };
-                let d = center-inward*b;
-                for p in [a,q,d,a,d,c] { emit(p+h,up,Surface::Face); }
-                for p in [c,d,q,c,q,a] { emit(p-h,up*(-1.0),Surface::Face); }
-                if j>0 && !end {
-                    for (p,n) in [(a-h,outer),(q-h,next),(q+h,next),(a-h,outer),(q+h,next),(a+h,outer)] {
-                        emit(p,n,Surface::Rim);
+                let d = center - inward * b;
+                for p in [a, q, d, a, d, c] {
+                    emit(p + h, up, Surface::Face);
+                }
+                for p in [c, d, q, c, q, a] {
+                    emit(p - h, up * (-1.0), Surface::Face);
+                }
+                if j > 0 && !end {
+                    for (p, n) in [
+                        (a - h, outer),
+                        (q - h, next),
+                        (q + h, next),
+                        (a - h, outer),
+                        (q + h, next),
+                        (a + h, outer),
+                    ] {
+                        emit(p, n, Surface::Rim);
                     }
                 }
-                for (p,n) in [(d-h,inward),(c-h,inner),(c+h,inner),(d-h,inward),(c+h,inner),(d+h,inward)] {
-                    emit(p,n,Surface::Bore);
+                for (p, n) in [
+                    (d - h, inward),
+                    (c - h, inner),
+                    (c + h, inner),
+                    (d - h, inward),
+                    (c + h, inner),
+                    (d + h, inward),
+                ] {
+                    emit(p, n, Surface::Bore);
                 }
-                a=q;
-                c=d;
-                outer=next;
-                inner=inward;
+                a = q;
+                c = d;
+                outer = next;
+                inner = inward;
             }
         }
         Ok(count)

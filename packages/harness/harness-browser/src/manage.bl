@@ -58,7 +58,8 @@ fn validate_url(url: &str) -> Result<(), ManageError<'_>> {
 
 /// The open window's references, taken out of the host (CEF `clone` takes a reference).
 fn current() -> Option<(Window, BrowserView)> {
-    host::with("looking up the manage window", |h| h.manage.as_ref().map(|o| (o.window.clone(), o.view.clone()))).flatten()
+    host::with("looking up the manage window", |h| h.manage.as_ref().map(|o| (o.window.clone(), o.view.clone())))
+        .flatten()
 }
 
 /// Open the manage window at `url` (`chrome://extensions` when None), or load `url` in the one already open.
@@ -78,8 +79,15 @@ pub fn open(url: Option<&str>) -> Result<(), ManageError<'_>> {
     let mut client = handlers::plain_client();
     let mut delegate = handlers::manage_view_delegate();
     let settings = BrowserSettings::default();
-    let view = browser_view_create(Some(&mut client), Some(&CefString::from(url)), Some(&settings), None, None, Some(&mut delegate))
-        .ok_or(ManageError::ViewRefused { url })?;
+    let view = browser_view_create(
+        Some(&mut client),
+        Some(&CefString::from(url)),
+        Some(&settings),
+        None,
+        None,
+        Some(&mut delegate),
+    )
+    .ok_or(ManageError::ViewRefused { url })?;
     let mut wd = handlers::manage_window(view.clone());
     let window = window_create_top_level(Some(&mut wd)).ok_or(ManageError::WindowRefused { url })?;
     host::with("keeping the manage window", |h| h.manage = Some(Open { window, view })).ok_or(ManageError::NotRunning)

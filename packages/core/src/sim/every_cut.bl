@@ -425,7 +425,10 @@ impl fmt::Display for Refused {
         match self {
             Refused::Allocation(why) => write!(f, "allocating a crash report: {why}"),
             Refused::TooMany { points, cap } => {
-                write!(f, "too many: {points} crash points over the cap of {cap}; {rule}: the random crash is for a run this long")
+                write!(
+                    f,
+                    "too many: {points} crash points over the cap of {cap}; {rule}: the random crash is for a run this long"
+                )
             }
             Refused::TooManyTuples { after, tuples } => {
                 write!(f, "too many: {tuples} cut tuples at the moment after step {after}, over {TUPLES_MOST}; {rule}")
@@ -437,10 +440,16 @@ impl fmt::Display for Refused {
                 write!(f, "step {step:?}: {rule} cannot enumerate {effect}")
             }
             Refused::InFlight { after, effects } => {
-                write!(f, "after step {after}: {effects} effects in flight, which a crash may land; {rule} takes one at a time")
+                write!(
+                    f,
+                    "after step {after}: {effects} effects in flight, which a crash may land; {rule} takes one at a time"
+                )
             }
             Refused::MappedForWriting { after } => {
-                write!(f, "after step {after}: a mapping for writing is held, which a crash folds; {rule} does not enumerate it")
+                write!(
+                    f,
+                    "after step {after}: a mapping for writing is held, which a crash folds; {rule} does not enumerate it"
+                )
             }
             Refused::NotOneAtATime { step, tag } => {
                 write!(f, "step {step:?}: told {tag:?}, not its own effect alone; {rule} takes one effect at a time")
@@ -750,7 +759,8 @@ fn pairs_of(all: usize) -> Vec<(usize, usize)> {
 /// names the crash keeps.
 fn close(disk: &DiskCopy, stamps: &[Vec<u64>], names: Option<u64>, cut: &mut [(usize, usize)]) {
     let mut files: Vec<(&[u64], &[(usize, u64)])> = Vec::with_capacity_in(disk.files.len().min(4096), Global);
-    files.extend(disk.files.iter().zip(stamps).map(|((_, file), stamps)| (stamps.as_slice(), file.barriers.as_slice())));
+    files
+        .extend(disk.files.iter().zip(stamps).map(|((_, file), stamps)| (stamps.as_slice(), file.barriers.as_slice())));
     keep_ordered(&files, names, disk.barriers_not_kept, cut);
 }
 
@@ -770,9 +780,9 @@ fn groups(moment: &Moment) -> Result<Vec<(Vec<Vec<(usize, usize)>>, Vec<Vec<bool
         let newest = names_kept(&moment.disk, &set);
         match by_newest.binary_search_by(|(it, _)| it.cmp(&newest)) {
             Ok(at) => {
-                let (_, sets) = by_newest.get_mut(at).ok_or(Refused::NotEnumerated {
-                    step: moment.step, effect: "missing epoch group",
-                })?;
+                let (_, sets) = by_newest
+                    .get_mut(at)
+                    .ok_or(Refused::NotEnumerated { step: moment.step, effect: "missing epoch group" })?;
                 sets.push(set);
             }
             Err(at) => {
@@ -941,9 +951,11 @@ fn put(files: &mut cap::Vec<Left>, left: Left) -> Result<(), AllocFailure> {
                 *entry = left;
             }
         }
-        Err(at) => with alloc = SIM_ALLOC.handle() {
-            files.try_insert_shift(at, left).map_err(|e| e.why)?;
-        },
+        Err(at) => {
+            with alloc = SIM_ALLOC.handle() {
+                files.try_insert_shift(at, left).map_err(|e| e.why)?;
+            }
+        }
     }
     Ok(())
 }
@@ -970,7 +982,9 @@ fn left_by(disk: &DiskCopy, files: &[FileCut], undone: &[bool]) -> Result<AfterC
                 Left::new(name, file.link, &bytes)?
             }
         };
-        with alloc = SIM_ALLOC.handle() { left.try_push(entry).map_err(|e| e.why)?; }
+        with alloc = SIM_ALLOC.handle() {
+            left.try_push(entry).map_err(|e| e.why)?;
+        }
     }
     for (change, undo) in disk.names.iter().zip(undone).rev() {
         if !*undo {
@@ -1022,9 +1036,10 @@ fn enumerate(moment: &Moment) -> Result<Vec<(CrashPoint, AfterCrash)>, Refused> 
         for cut in tuples {
             let mut lists = Vec::with_capacity_in(cut.len().min(4096), Global);
             for ((_, file), (kept, upto)) in disk.files.iter().zip(&cut) {
-                lists.push(tears_of(file, *kept, *upto).ok_or(Refused::NotEnumerated {
-                    step: moment.step, effect: "tear outside addressable range",
-                })?);
+                lists.push(
+                    tears_of(file, *kept, *upto)
+                        .ok_or(Refused::NotEnumerated { step: moment.step, effect: "tear outside addressable range" })?,
+                );
             }
             let mut index = Vec::with_capacity_in(lists.len().min(4096), Global);
             index.resize(lists.len(), 0usize);
@@ -1041,9 +1056,9 @@ fn enumerate(moment: &Moment) -> Result<Vec<(CrashPoint, AfterCrash)>, Refused> 
                         point.files.try_reserve_exact(lists.len())?;
                         let rows = disk.files.iter().zip(&cut).zip(&lists).zip(&index);
                         for ((((name, file), (kept, _)), list), at) in rows {
-                            let mask = list.get(*at).ok_or(Refused::NotEnumerated {
-                                step: moment.step, effect: "missing tear",
-                            })?;
+                            let mask = list
+                                .get(*at)
+                                .ok_or(Refused::NotEnumerated { step: moment.step, effect: "missing tear" })?;
                             let tear = mask.as_ref().map(TearMask::expand).transpose()?;
                             let entry = FileCut { name: name.share(), changes: file.ops.len(), whole: *kept, tear };
                             point.files.try_push(entry).map_err(|e| e.why)?;
@@ -1076,8 +1091,8 @@ mod tests {
     use blaze_sim::{Broke, Config, check};
 
     use super::{
-        AfterCrash, Deadline, Done, Driver, Duration, Effect, FileName, Plant, Refused, Rng,
-        Share, Sim, Sweep, Swept, Tag, UnknownKind, enumerate, every_cut, record,
+        AfterCrash, Deadline, Done, Driver, Duration, Effect, FileName, Plant, Refused, Rng, Share, Sim, Sweep, Swept,
+        Tag, UnknownKind, enumerate, every_cut, record,
     };
     use crate::sim::Faults;
     use crate::{Address, DirName, run_until_idle};
@@ -1105,7 +1120,10 @@ mod tests {
     /// The two payloads: the first record is 504 bytes, so the second's header is in the first
     /// sector and its payload in the second. Never zero.
     fn payloads() -> [Vec<u8>; 2] {
-        [(0..496u32).map(|i| (i % 251).to_le_bytes()[0] + 1).collect(), (0..40u32).map(|i| (i % 241).to_le_bytes()[0] + 3).collect()]
+        [
+            (0..496u32).map(|i| (i % 251).to_le_bytes()[0] + 1).collect(),
+            (0..40u32).map(|i| (i % 241).to_le_bytes()[0] + 3).collect(),
+        ]
     }
 
     /// The log's run: append, sync, the name synced, append, sync.
@@ -1263,7 +1281,11 @@ mod tests {
         let Some((point, broken)) = swept.failures().first() else {
             panic!("the planted bug passed every one of {} crash points", swept.points);
         };
-        eprintln!("the planted bug: first at {point}: {broken:?}; {} of {} crash points fail", swept.failures().len(), swept.points);
+        eprintln!(
+            "the planted bug: first at {point}: {broken:?}; {} of {} crash points fail",
+            swept.failures().len(),
+            swept.points
+        );
         assert_eq!(point.after, 1, "the first failing point is a torn first record: {point}");
         let steps = wal_steps().len();
         let mut found = None;
@@ -1282,7 +1304,10 @@ mod tests {
             }
         }
         let Some(seeds) = found else { panic!("the random crash never found the planted bug in 100000 seeds") };
-        eprintln!("the random crash found it after {seeds} seeds; the enumeration in 1 run of {} crash points", swept.points);
+        eprintln!(
+            "the random crash found it after {seeds} seeds; the enumeration in 1 run of {} crash points",
+            swept.points
+        );
     }
 
     /// (d) Past the cap the answer is the typed refusal with the count, never a sample.
@@ -1369,7 +1394,11 @@ mod tests {
     #[test]
     fn every_crash_point_of_a_rename_after_a_barrier_holds_a_whole_table() {
         let swept = sweep_table(false).unwrap_or_else(|refused| panic!("{refused}"));
-        eprintln!("every cut of the table's commit: {} crash points, {} failures", swept.points, swept.failures().len());
+        eprintln!(
+            "every cut of the table's commit: {} crash points, {} failures",
+            swept.points,
+            swept.failures().len()
+        );
         if let Some((point, broken)) = swept.failures().first() {
             panic!("the table's name held a broken table at {point}: {broken:?}");
         }
@@ -1493,22 +1522,65 @@ mod tests {
                         effects.push(Effect::Recv { conn, most: 64, into: Vec::new(), tag: Tag(2) })
                     }
                     Done::Read(bytes) if completion.tag == Tag(2) => return bytes,
-                    Done::Read(_) | Done::ReadInto { .. } | Done::ReadMany(_) | Done::Appended
-                    | Done::Synced | Done::Ordered | Done::WrittenBack | Done::Truncated
-                    | Done::Written | Done::Listed(_) | Done::Renamed | Done::Moded
-                    | Done::Private(_) | Done::Timed | Done::Cloned | Done::Copied { .. }
-                    | Done::Prewarmed { .. } | Done::Linked | Done::Stat(_) | Done::Removed
-                    | Done::Locked | Done::Contended | Done::Unlocked | Done::Changed { .. }
-                    | Done::Journaled(_) | Done::Stamped(_) | Done::Entries(_) | Done::Unwatched
-                    | Done::Pressed { .. } | Done::Flushed | Done::Fired | Done::Mapped(_)
-                    | Done::MappedWrite(_) | Done::Exited(_) | Done::Connected { .. }
-                    | Done::Unlistened | Done::Sent(_) | Done::HungUp | Done::Broken { .. }
-                    | Done::Bound { .. } | Done::Datagrams(_) | Done::SentDatagrams(_)
-                    | Done::DatagramsFailed { .. } | Done::Unbound | Done::Resolved(_)
-                    | Done::Unresolved(_) | Done::Wall(_) | Done::Random(_) | Done::Roots(_)
-                    | Done::Untrusted(_) | Done::MadeDir | Done::RemovedDir | Done::Ancestors(_)
-                    | Done::Allocated | Done::Discarded | Done::Advised | Done::Swapped
-                    | Done::WrittenMany { .. } | Done::Failed(_) => {}
+                    Done::Read(_)
+                    | Done::ReadInto { .. }
+                    | Done::ReadMany(_)
+                    | Done::Appended
+                    | Done::Synced
+                    | Done::Ordered
+                    | Done::WrittenBack
+                    | Done::Truncated
+                    | Done::Written
+                    | Done::Listed(_)
+                    | Done::Renamed
+                    | Done::Moded
+                    | Done::Private(_)
+                    | Done::Timed
+                    | Done::Cloned
+                    | Done::Copied { .. }
+                    | Done::Prewarmed { .. }
+                    | Done::Linked
+                    | Done::Stat(_)
+                    | Done::Removed
+                    | Done::Locked
+                    | Done::Contended
+                    | Done::Unlocked
+                    | Done::Changed { .. }
+                    | Done::Journaled(_)
+                    | Done::Stamped(_)
+                    | Done::Entries(_)
+                    | Done::Unwatched
+                    | Done::Pressed { .. }
+                    | Done::Flushed
+                    | Done::Fired
+                    | Done::Mapped(_)
+                    | Done::MappedWrite(_)
+                    | Done::Exited(_)
+                    | Done::Connected { .. }
+                    | Done::Unlistened
+                    | Done::Sent(_)
+                    | Done::HungUp
+                    | Done::Broken { .. }
+                    | Done::Bound { .. }
+                    | Done::Datagrams(_)
+                    | Done::SentDatagrams(_)
+                    | Done::DatagramsFailed { .. }
+                    | Done::Unbound
+                    | Done::Resolved(_)
+                    | Done::Unresolved(_)
+                    | Done::Wall(_)
+                    | Done::Random(_)
+                    | Done::Roots(_)
+                    | Done::Untrusted(_)
+                    | Done::MadeDir
+                    | Done::RemovedDir
+                    | Done::Ancestors(_)
+                    | Done::Allocated
+                    | Done::Discarded
+                    | Done::Advised
+                    | Done::Swapped
+                    | Done::WrittenMany { .. }
+                    | Done::Failed(_) => {}
                 }
             }
             sim.submit(&mut effects);
@@ -1523,7 +1595,9 @@ mod tests {
     fn a_short_receive_breaks_a_reader_that_takes_one_receive_as_a_frame() {
         let without = (0..64).filter(|seed| one_receive(*seed, &[]) != FRAME).count();
         let with = (0..64).filter(|seed| one_receive(*seed, &["short-receive"]) != FRAME).count();
-        eprintln!("short-receive: a one-receive frame reader fails on {with} of 64 seeds with the kind, {without} without");
+        eprintln!(
+            "short-receive: a one-receive frame reader fails on {with} of 64 seeds with the kind, {without} without"
+        );
         assert_eq!(without, 0);
         assert!(with > 0);
     }

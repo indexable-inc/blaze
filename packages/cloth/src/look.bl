@@ -10,16 +10,22 @@ trait Seen {
 }
 
 impl Seen for math::Vec3 {
-    fn seen(self) -> math::Vec2 { math::Vec2::new(self.x, self.y) * (1.0 / (1.0 - self.z * NEARER)) }
+    fn seen(self) -> math::Vec2 {
+        math::Vec2::new(self.x, self.y) * (1.0 / (1.0 - self.z * NEARER))
+    }
 }
 
 impl Sheet<'_> {
     /// Which way each point looks, and how deep it lies between the points around it.
     fn look(mut self) {
-        for facing in self.facing.iter_mut() { *facing = math::Vec3::ZERO; }
+        for facing in self.facing.iter_mut() {
+            *facing = math::Vec3::ZERO;
+        }
         for [a, b, c] in self.corners.iter().copied() {
             let area = (self.at[b] - self.at[a]).cross(self.at[c] - self.at[a]);
-            for i in [a, b, c] { self.facing[i] += area; }
+            for i in [a, b, c] {
+                self.facing[i] += area;
+            }
         }
         for (facing, (depth, at)) in self.facing.iter_mut().zip(self.depth.iter_mut().zip(self.at.iter())) {
             *facing = facing.normalized().unwrap_or(math::Vec3::ZERO);
@@ -35,10 +41,14 @@ impl Sheet<'_> {
                 }
             }
             for (depth, (sum, count)) in self.depth.iter_mut().zip(self.sums.iter()) {
-                if *count > 0.0 { *depth = sum / count; }
+                if *count > 0.0 {
+                    *depth = sum / count;
+                }
             }
         }
-        for (depth, at) in self.depth.iter_mut().zip(self.at.iter()) { *depth -= at.z; }
+        for (depth, at) in self.depth.iter_mut().zip(self.at.iter()) {
+            *depth -= at.z;
+        }
     }
 
     /// The point that a hand at `place` would take.
@@ -55,8 +65,12 @@ impl Sheet<'_> {
     /// Take what is at `place`: a pin, else the cloth. [`drag`](Sheet::drag_to) moves it and [`drop`](Sheet::let_go) lets go.
     fn grab(mut self, place: math::Vec2) -> bool {
         self.carried = self.pin_at(place);
-        if self.carried.is_some() { return true; }
-        let Some(taken) = self.find(place) else { return false; };
+        if self.carried.is_some() {
+            return true;
+        }
+        let Some(taken) = self.find(place) else {
+            return false;
+        };
         let at = self.at[taken];
         self.hand = math::Vec2::new(at.x, at.y);
         self.goal = place;
@@ -75,16 +89,22 @@ impl Sheet<'_> {
     /// The hand is at `place` now. A pin goes no farther from another than the cloth between them, nor past `side`.
     fn drag_to(mut self, place: math::Vec2, side: f64) {
         self.goal = place;
-        let Some(carried) = self.carried else { return; };
+        let Some(carried) = self.carried else {
+            return;
+        };
         let mut to = math::Vec2::new(place.x.clamp(-side, side), place.y.clamp(-0.6, 1.02));
         let thread = self.pins[carried].thread;
         for _ in 0..4 {
             for (k, pin) in self.pins.iter().enumerate() {
-                if k == carried { continue; }
+                if k == carried {
+                    continue;
+                }
                 let from = math::Vec2::new(pin.at.x, pin.at.y);
                 let way = to - from;
                 let most = pin.thread.abs_diff(thread) as f64 * self.linen.gap() * 0.985;
-                if way.length() > most { to = from + way * (most / way.length()); }
+                if way.length() > most {
+                    to = from + way * (most / way.length());
+                }
             }
         }
         self.pins[carried].at = math::Vec3::new(to.x, to.y, 0.07);

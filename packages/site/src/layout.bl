@@ -200,22 +200,16 @@ impl<'a, A: Allocator + Copy> LayoutCtx<'a, A> {
         match role {
             RoleName::Title => self.title_size,
             RoleName::TitleMark => 0.62 * self.title_size,
-            RoleName::Wordmark | RoleName::Bar | RoleName::Footer | RoleName::Backed
-            | RoleName::Label | RoleName::Cmd | RoleName::CmdDim | RoleName::CmdFaint
-            | RoleName::CmdPrompt | RoleName::Button | RoleName::Item | RoleName::Sub
-            | RoleName::SubHead | RoleName::SubMark | RoleName::Code | RoleName::CodeArg
-            | RoleName::CodeProg | RoleName::CodeMark | RoleName::CodePrompt | RoleName::Badge
-            | RoleName::RsText | RoleName::RsKw | RoleName::RsFn | RoleName::RsTy
-            | RoleName::RsParam | RoleName::RsMark | RoleName::RaceWho | RoleName::RaceWhoLead
-            | RoleName::RaceNum | RoleName::RaceNumLead | RoleName::RaceUnit | RoleName::Sign
-            | RoleName::Note | RoleName::TipTitle | RoleName::Tip | RoleName::TipCode
-            | RoleName::TipPrompt => {
+            RoleName::Wordmark | RoleName::Bar | RoleName::Footer | RoleName::Backed | RoleName::Label
+            | RoleName::Cmd | RoleName::CmdDim | RoleName::CmdFaint | RoleName::CmdPrompt | RoleName::Button
+            | RoleName::Item | RoleName::Sub | RoleName::SubHead | RoleName::SubMark | RoleName::Code
+            | RoleName::CodeArg | RoleName::CodeProg | RoleName::CodeMark | RoleName::CodePrompt | RoleName::Badge
+            | RoleName::RsText | RoleName::RsKw | RoleName::RsFn | RoleName::RsTy | RoleName::RsParam
+            | RoleName::RsMark | RoleName::RaceWho | RoleName::RaceWhoLead | RoleName::RaceNum
+            | RoleName::RaceNumLead | RoleName::RaceUnit | RoleName::Sign | RoleName::Note | RoleName::TipTitle
+            | RoleName::Tip | RoleName::TipCode | RoleName::TipPrompt => {
                 let s = role.spec();
-                if self.narrow {
-                    s.narrow.unwrap_or(s.size)
-                } else {
-                    s.size
-                }
+                if self.narrow { s.narrow.unwrap_or(s.size) } else { s.size }
             }
         }
     }
@@ -226,11 +220,7 @@ impl<'a, A: Allocator + Copy> LayoutCtx<'a, A> {
             Some(inst) => (inst.ascent, inst.descent),
             None => (0.92, -0.24),
         };
-        (
-            gpu::math::round(asc * size),
-            gpu::math::round((-desc) * size),
-            spec.lead * size,
-        )
+        (gpu::math::round(asc * size), gpu::math::round((-desc) * size), spec.lead * size)
     }
 }
 
@@ -408,14 +398,7 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
                 }
             }
         }
-        Ok(Self {
-            page,
-            ctx,
-            part_count: 0,
-            block: 0,
-            item: None,
-            sep: None,
-        })
+        Ok(Self { page, ctx, part_count: 0, block: 0, item: None, sep: None })
     }
 
     fn row(&mut self, sep: char) {
@@ -424,7 +407,12 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
 
     fn push_char(&mut self, x0: f32, x1: f32, top: f32, bottom: f32, ch: char) -> Result<u32, SiteError> {
         let storage = Erased::new(self.page.alloc);
-        let before = if !self.page.chars.is_empty() { self.sep.take() } else { self.sep = None; None };
+        let before = if !self.page.chars.is_empty() {
+            self.sep.take()
+        } else {
+            self.sep = None;
+            None
+        };
         let idx = u32::try_from(self.page.chars.len()).unwrap_or(0);
         with alloc = storage.handle() {
             self.page.chars.try_push(CharBox { x0, x1, top, bottom, ch, before, block: self.block, item: self.item })
@@ -581,18 +569,19 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
         let mut i = 0usize;
         while i < line.len() {
             let link = line.get(i).and_then(|b| words.get(b.word_idx)).and_then(|w| w.link);
-            let Some(lid) = link else { i += 1; continue; };
+            let Some(lid) = link else {
+                i += 1;
+                continue;
+            };
             let mut j = i;
             while j + 1 < line.len()
                 && line.get(j + 1).and_then(|b| words.get(b.word_idx)).and_then(|w| w.link) == Some(lid)
             {
                 j += 1;
             }
-            if let (Some(&bi), Some(&bj), Some(list)) = (
-                line.get(i),
-                line.get(j),
-                self.page.links.get_mut(usize::try_from(lid).unwrap_or(usize::MAX)),
-            ) {
+            if let (Some(&bi), Some(&bj), Some(list)) =
+                (line.get(i), line.get(j), self.page.links.get_mut(usize::try_from(lid).unwrap_or(usize::MAX)))
+            {
                 let r = Rect::new(left + bi.x, top, bj.x + bj.span() - bi.x, bottom - top);
                 with alloc = storage.handle() {
                     list.try_push(r)
@@ -608,13 +597,12 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
             let key = |idx: usize| -> Option<u32> {
                 let b = line.get(idx)?;
                 let w = words.get(b.word_idx)?;
-                if w.image.is_none() && w.role.spec().link.map_or(false, |l| l.underline) {
-                    w.link
-                } else {
-                    None
-                }
+                if w.image.is_none() && w.role.spec().link.map_or(false, |l| l.underline) { w.link } else { None }
             };
-            let Some(lid) = key(i) else { i += 1; continue; };
+            let Some(lid) = key(i) else {
+                i += 1;
+                continue;
+            };
             let mut j = i;
             while j + 1 < line.len() && key(j + 1) == Some(lid) {
                 j += 1;
@@ -648,7 +636,10 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
                 let w = words.get(b.word_idx)?;
                 if w.chip.is_some() && w.image.is_none() { w.link } else { None }
             };
-            let Some(lid) = key(i) else { i += 1; continue; };
+            let Some(lid) = key(i) else {
+                i += 1;
+                continue;
+            };
             let mut j = i;
             while j + 1 < line.len() && key(j + 1) == Some(lid) {
                 j += 1;
@@ -681,7 +672,10 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
         let mut i = 0usize;
         while i < line.len() {
             let pid_opt = line.get(i).and_then(|b| words.get(b.word_idx)).and_then(|w| w.part);
-            let Some(pid) = pid_opt else { i += 1; continue; };
+            let Some(pid) = pid_opt else {
+                i += 1;
+                continue;
+            };
             let mut j = i;
             while j + 1 < line.len()
                 && line.get(j + 1).and_then(|b| words.get(b.word_idx)).and_then(|w| w.part) == Some(pid)
@@ -751,7 +745,12 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
                 y,
                 above,
                 below,
-                EmitOpts { final_line: lines.peek().is_none(), base_size: self.ctx.size(base), button: None, tail_to: None },
+                EmitOpts {
+                    final_line: lines.peek().is_none(),
+                    base_size: self.ctx.size(base),
+                    button: None,
+                    tail_to: None,
+                },
             )?;
             y += above + below;
         }
@@ -923,7 +922,18 @@ pub fn layout_page<A: Allocator + Copy>(
 
                 if ctx.narrow {
                     out.row('\n');
-                    let _ = layout_flex(&mut out, links.as_slice(), PAD, Some(right), y, cw, 16.0, false, Some(72.0), RoleName::Bar)?;
+                    let _ = layout_flex(
+                        &mut out,
+                        links.as_slice(),
+                        PAD,
+                        Some(right),
+                        y,
+                        cw,
+                        16.0,
+                        false,
+                        Some(72.0),
+                        RoleName::Bar,
+                    )?;
                     out.row('\n');
                     let mut bbs = measure_boxes(ctx, backed.as_slice(), alloc)?;
                     place_line(bbs.as_mut_slice());
@@ -935,7 +945,12 @@ pub fn layout_page<A: Allocator + Copy>(
                         y + 52.0,
                         ba,
                         bb,
-                        EmitOpts { final_line: true, base_size: ctx.size(RoleName::Backed), button: None, tail_to: None },
+                        EmitOpts {
+                            final_line: true,
+                            base_size: ctx.size(RoleName::Backed),
+                            button: None,
+                            tail_to: None,
+                        },
                     )?;
                 } else {
                     out.row('\n');
@@ -963,10 +978,26 @@ pub fn layout_page<A: Allocator + Copy>(
                         y + (72.0 - ba - bb) * 0.5,
                         ba,
                         bb,
-                        EmitOpts { final_line: true, base_size: ctx.size(RoleName::Backed), button: None, tail_to: None },
+                        EmitOpts {
+                            final_line: true,
+                            base_size: ctx.size(RoleName::Backed),
+                            button: None,
+                            tail_to: None,
+                        },
                     )?;
                     out.row('\n');
-                    let _ = layout_flex(&mut out, links.as_slice(), PAD, Some(right), y, cw, 22.0, false, Some(72.0), RoleName::Bar)?;
+                    let _ = layout_flex(
+                        &mut out,
+                        links.as_slice(),
+                        PAD,
+                        Some(right),
+                        y,
+                        cw,
+                        22.0,
+                        false,
+                        Some(72.0),
+                        RoleName::Bar,
+                    )?;
                 }
                 y += 72.0;
             }
@@ -1037,7 +1068,12 @@ pub fn layout_page<A: Allocator + Copy>(
                     btn_r.y + (bh - a0 - b0) * 0.5,
                     a0,
                     b0,
-                    EmitOpts { final_line: true, base_size: ctx.size(RoleName::Button), button: Some(0), tail_to: None },
+                    EmitOpts {
+                        final_line: true,
+                        base_size: ctx.size(RoleName::Button),
+                        button: Some(0),
+                        tail_to: None,
+                    },
                 )?;
                 let (a1, b1) = vertical_metrics(ctx, cpd_words.as_slice(), l1.as_slice(), RoleName::Button, None);
                 out.emit_line(
@@ -1047,7 +1083,12 @@ pub fn layout_page<A: Allocator + Copy>(
                     btn_r.y + (bh - a1 - b1) * 0.5,
                     a1,
                     b1,
-                    EmitOpts { final_line: true, base_size: ctx.size(RoleName::Button), button: Some(1), tail_to: None },
+                    EmitOpts {
+                        final_line: true,
+                        base_size: ctx.size(RoleName::Button),
+                        button: Some(1),
+                        tail_to: None,
+                    },
                 )?;
 
                 let mut cbs = measure_boxes(ctx, words.as_slice(), alloc)?;
@@ -1094,7 +1135,12 @@ pub fn layout_page<A: Allocator + Copy>(
                 let w = 202.0f32.min(cw);
                 let h = w / image.aspect();
                 with alloc = storage.handle() {
-                    out.page.pics.try_push(Pic { rect: Rect::new(PAD - 2.0, y, w, h), image: *image, ink: Some(Token::Ink1), link: None })
+                    out.page.pics.try_push(Pic {
+                        rect: Rect::new(PAD - 2.0, y, w, h),
+                        image: *image,
+                        ink: Some(Token::Ink1),
+                        link: None,
+                    })
                 }
                 .map_err(|r| SiteError::Alloc(r.why))?;
                 y += h + 4.0;
@@ -1278,12 +1324,10 @@ fn layout_item_list<A: Allocator + Copy>(
                             ci -= 1;
                             if let Some(&ch_idx) = it.children.get(ci) {
                                 stack
-                                    .try_push(cx, Step::Enter {
-                                        idx: ch_idx,
-                                        level: level.saturating_add(1),
-                                        x: tx,
-                                        ring: false,
-                                    })
+                                    .try_push(
+                                        cx,
+                                        Step::Enter { idx: ch_idx, level: level.saturating_add(1), x: tx, ring: false },
+                                    )
                                     .map_err(|r| SiteError::Alloc(r.why))?;
                             }
                         }
@@ -1369,12 +1413,10 @@ pub fn layout_tip<A: Allocator + Copy + 'static>(
                 let d_bal = balance_width(db.as_mut_slice(), dw);
                 let mut dl = break_lines(db.as_mut_slice(), d_bal).peekable();
 
-                let first_s_above = sl
-                    .peek()
-                    .map_or(0.0, |l| vertical_metrics(ctx, r.says.as_slice(), l, RoleName::Tip, None).0);
-                let first_d_above = dl
-                    .peek()
-                    .map_or(0.0, |l| vertical_metrics(ctx, r.does.as_slice(), l, RoleName::Tip, None).0);
+                let first_s_above =
+                    sl.peek().map_or(0.0, |l| vertical_metrics(ctx, r.says.as_slice(), l, RoleName::Tip, None).0);
+                let first_d_above =
+                    dl.peek().map_or(0.0, |l| vertical_metrics(ctx, r.does.as_slice(), l, RoleName::Tip, None).0);
                 let first_above = first_s_above.max(first_d_above);
 
                 let mut bottom = y;
@@ -1389,7 +1431,12 @@ pub fn layout_tip<A: Allocator + Copy + 'static>(
                         ly,
                         a,
                         b,
-                        EmitOpts { final_line: sl.peek().is_none(), base_size: ctx.size(RoleName::Tip), button: None, tail_to: None },
+                        EmitOpts {
+                            final_line: sl.peek().is_none(),
+                            base_size: ctx.size(RoleName::Tip),
+                            button: None,
+                            tail_to: None,
+                        },
                     )?;
                     ly += a + b;
                 }
@@ -1405,7 +1452,12 @@ pub fn layout_tip<A: Allocator + Copy + 'static>(
                         ry,
                         a,
                         b,
-                        EmitOpts { final_line: dl.peek().is_none(), base_size: ctx.size(RoleName::Tip), button: None, tail_to: None },
+                        EmitOpts {
+                            final_line: dl.peek().is_none(),
+                            base_size: ctx.size(RoleName::Tip),
+                            button: None,
+                            tail_to: None,
+                        },
                     )?;
                     ry += a + b;
                 }

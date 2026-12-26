@@ -17,9 +17,7 @@ use blaze_own::{Alloc, cap::Vec};
 use blaze_units::{Angle, Length};
 
 use crate::error::{CadError, NodeKind, Value, positive};
-use crate::graph::{
-    ConeOpts, CylinderOpts, ExtrudeOpts, Graph, ProfileOpts, Solid, TwistOpts,
-};
+use crate::graph::{ConeOpts, CylinderOpts, ExtrudeOpts, Graph, ProfileOpts, Solid, TwistOpts};
 use crate::level::{Bound, Exact, Inside};
 use crate::placement::Placement;
 use crate::plant::CadPlant;
@@ -125,11 +123,18 @@ pub fn gear_root_radius(teeth: u32, module: Length) -> Length {
     gear_radius(teeth, module, -5)
 }
 
-fn push_polar(pts: &mut Vec<Point2>, r_m: f64, theta: f64, kind: NodeKind, name: Option<&str>) -> Result<(), CadError> using alloc: Alloc<'_> {
+fn push_polar(pts: &mut Vec<Point2>, r_m: f64, theta: f64, kind: NodeKind, name: Option<&str>) -> Result<(), CadError>
+using alloc: Alloc<'_> {
     let (s, c) = blaze_math::sin_cos(theta);
     let (x, y) = (r_m * c, r_m * s);
     if !crate::placement::fits_grid(x * 1e9) || !crate::placement::fits_grid(y * 1e9) {
-        return Err(CadError::argument(kind, name, "radius", Value::Ratio(r_m), "profile points within the nanometre grid"));
+        return Err(CadError::argument(
+            kind,
+            name,
+            "radius",
+            Value::Ratio(r_m),
+            "profile points within the nanometre grid",
+        ));
     }
     pts.try_push([Length::m(x), Length::m(y)]).map_err(|err| err.why)?;
     Ok(())
@@ -174,18 +179,10 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         positive(kind, o.name, "height", o.height)?;
         let pa_uas = o.pressure_angle.as_microarcsec();
         if pa_uas <= MIN_PRESSURE_UAS || pa_uas >= MAX_PRESSURE_UAS {
-            return Err(bad(
-                "pressure_angle",
-                Value::Angle(o.pressure_angle),
-                "strictly between 5 and 45 degrees",
-            ));
+            return Err(bad("pressure_angle", Value::Angle(o.pressure_angle), "strictly between 5 and 45 degrees"));
         }
         if o.samples_per_flank < 2 || o.samples_per_flank > 64 {
-            return Err(bad(
-                "samples_per_flank",
-                Value::Count(u64::from(o.samples_per_flank)),
-                "2 to 64",
-            ));
+            return Err(bad("samples_per_flank", Value::Count(u64::from(o.samples_per_flank)), "2 to 64"));
         }
         if o.root_fillet.as_nm() < 0 {
             return Err(bad("root_fillet", Value::Length(o.root_fillet), "zero or more"));
@@ -201,11 +198,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         }
         if let Some(bore_r) = o.bore {
             if bore_r.as_nm() <= 0 || bore_r.as_m() >= r_root {
-                return Err(bad(
-                    "bore",
-                    Value::Length(bore_r),
-                    "strictly above zero and below root radius",
-                ));
+                return Err(bad("bore", Value::Length(bore_r), "strictly above zero and below root radius"));
             }
         }
 
@@ -228,15 +221,17 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let fillet_r = o.root_fillet.as_m().min(max_fillet);
 
         // One valley plus both flanks and their transitions, at most 135 points per tooth.
-        let transition = if fillet_r > 0.0 { 2u64 } else if r_root < r_base { 1 } else { 0 };
+        let transition = if fillet_r > 0.0 {
+            2u64
+        } else if r_root < r_base {
+            1
+        } else {
+            0
+        };
         let per_tooth = 2 * (u64::from(o.samples_per_flank) + 1 + transition) + 1;
         let est_total = per_tooth * u64::from(o.teeth);
         if est_total > u64::from(self.limits().most_profile_points) {
-            return Err(bad(
-                "teeth",
-                Value::Count(est_total),
-                "gear polygon points within Limits::most_profile_points",
-            ));
+            return Err(bad("teeth", Value::Count(est_total), "gear polygon points within Limits::most_profile_points"));
         }
 
         let Ok(cap) = usize::try_from(est_total) else {
@@ -303,26 +298,18 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             }
         }
 
-        let prof = self.profile(ProfileOpts {
-            profile: Profile::Polygon { points: &pts },
-            name: o.name,
-        })?;
-        let body = self.extrude(
-            prof,
-            ExtrudeOpts {
-                height: o.height,
-                name: if o.bore.is_none() { o.name } else { None },
-            },
-        )?;
+        let prof = self.profile(ProfileOpts { profile: Profile::Polygon { points: &pts }, name: o.name })?;
+        let body =
+            self.extrude(prof, ExtrudeOpts { height: o.height, name: if o.bore.is_none() { o.name } else { None } })?;
 
         if let Some(bore_r) = o.bore {
-            let bore_h = Length::nm(o.height.as_nm().checked_add(o.height.as_nm().max(2_000_000))
-                .ok_or_else(|| bad("height", Value::Length(o.height), "room for an extended bore cutter"))?);
-            let hole = self.cylinder(CylinderOpts {
-                radius: bore_r,
-                height: bore_h,
-                name: None,
-            })?;
+            let bore_h = Length::nm(
+                o.height
+                    .as_nm()
+                    .checked_add(o.height.as_nm().max(2_000_000))
+                    .ok_or_else(|| bad("height", Value::Length(o.height), "room for an extended bore cutter"))?,
+            );
+            let hole = self.cylinder(CylinderOpts { radius: bore_r, height: bore_h, name: None })?;
             let with_bore = self.difference(body, hole)?;
             Ok(with_bore)
         } else {
@@ -351,11 +338,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             return Err(bad("starts", Value::Count(u64::from(o.starts)), "1 to 16"));
         }
         if o.angular_samples < 16 || o.angular_samples > 2048 {
-            return Err(bad(
-                "angular_samples",
-                Value::Count(u64::from(o.angular_samples)),
-                "16 to 2048",
-            ));
+            return Err(bad("angular_samples", Value::Count(u64::from(o.angular_samples)), "16 to 2048"));
         }
 
         let total_h_m = o.turns * o.pitch.as_m();
@@ -403,21 +386,12 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             with alloc = self.alloc() { push_polar(&mut pts, r, theta, kind, o.name)? };
         }
 
-        let prof = self.profile(ProfileOpts {
-            profile: Profile::Polygon { points: &pts },
-            name: None,
-        })?;
+        let prof = self.profile(ProfileOpts { profile: Profile::Polygon { points: &pts }, name: None })?;
         let extruded = self.extrude(prof, ExtrudeOpts { height: total_h, name: None })?;
 
         // Twist rate: one full revolution (`2π`) per `o.pitch * o.starts` (the lead).
         let per_metre = Angle::radians(rate);
-        let twisted = self.twist(
-            extruded,
-            TwistOpts {
-                per_metre,
-                name: if chamfer_nm == 0 { o.name } else { None },
-            },
-        )?;
+        let twisted = self.twist(extruded, TwistOpts { per_metre, name: if chamfer_nm == 0 { o.name } else { None } })?;
 
         if chamfer_nm == 0 {
             return Ok(twisted);
@@ -432,26 +406,12 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let ch_half_m = 0.5 * ch.as_m();
 
         let mid = self.cylinder(CylinderOpts { radius: o.major_r, height: mid_h, name: None })?;
-        let top_cone_raw = self.cone(ConeOpts {
-            bottom: o.major_r,
-            top: tip_r,
-            height: ch,
-            name: None,
-        })?;
-        let top_cone = self.place(
-            top_cone_raw,
-            Placement::shift(Length::ZERO, Length::ZERO, Length::m(half_total_m - ch_half_m)),
-        )?;
-        let bot_cone_raw = self.cone(ConeOpts {
-            bottom: tip_r,
-            top: o.major_r,
-            height: ch,
-            name: None,
-        })?;
-        let bot_cone = self.place(
-            bot_cone_raw,
-            Placement::shift(Length::ZERO, Length::ZERO, Length::m(-(half_total_m - ch_half_m))),
-        )?;
+        let top_cone_raw = self.cone(ConeOpts { bottom: o.major_r, top: tip_r, height: ch, name: None })?;
+        let top_cone = self
+            .place(top_cone_raw, Placement::shift(Length::ZERO, Length::ZERO, Length::m(half_total_m - ch_half_m)))?;
+        let bot_cone_raw = self.cone(ConeOpts { bottom: tip_r, top: o.major_r, height: ch, name: None })?;
+        let bot_cone = self
+            .place(bot_cone_raw, Placement::shift(Length::ZERO, Length::ZERO, Length::m(-(half_total_m - ch_half_m))))?;
 
         let env = self.union_all(&[bot_cone, mid, top_cone])?;
         let chamfered = self.intersect(twisted, env)?;
@@ -473,16 +433,19 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             return Err(CadError::argument(kind, o.name, "holes", Value::Count(u64::MAX), "addressable hole count"));
         };
         if hole_count > u64::from(self.limits().most_copies) {
-            return Err(CadError::argument(kind, o.name, "holes", Value::Count(hole_count), "at most Limits::most_copies hole loops"));
+            return Err(CadError::argument(
+                kind,
+                o.name,
+                "holes",
+                Value::Count(hole_count),
+                "at most Limits::most_copies hole loops",
+            ));
         }
 
         let outer_prof = self.profile(ProfileOpts { profile: p.outer, name: o.name })?;
         let outer_solid = self.extrude(
             outer_prof,
-            ExtrudeOpts {
-                height: o.height,
-                name: if p.holes.is_empty() { o.name } else { None },
-            },
+            ExtrudeOpts { height: o.height, name: if p.holes.is_empty() { o.name } else { None } },
         )?;
 
         if p.holes.is_empty() {
@@ -490,8 +453,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         }
 
         // Extrude every hole cutter strictly past both caps to avoid coplanar z-fighting.
-        let cut_h = Length::nm(o.height.as_nm().checked_add(o.height.as_nm().max(2_000_000))
-            .ok_or_else(|| CadError::argument(kind, o.name, "height", Value::Length(o.height), "room for extended hole cutters"))?);
+        let cut_h = Length::nm(o.height.as_nm().checked_add(o.height.as_nm().max(2_000_000)).ok_or_else(|| {
+            CadError::argument(kind, o.name, "height", Value::Length(o.height), "room for extended hole cutters")
+        })?);
         let mut hole_solids = with alloc = self.alloc() { crate::work_vec::<Solid<Exact>>(p.holes.len())? };
         for hole_profile in p.holes {
             let hp = self.profile(ProfileOpts { profile: *hole_profile, name: None })?;

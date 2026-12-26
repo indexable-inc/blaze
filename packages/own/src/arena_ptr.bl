@@ -123,19 +123,10 @@ impl<'id, A: Allocator> ArenaBase<'id, A> {
         brand: Brand<'id>,
     ) -> Result<Self, AllocFailure> {
         if capacity_bytes == 0 {
-            return Ok(Self {
-                base: NonNull::dangling(),
-                cap: 0,
-                top: Cell::new(0),
-                alloc,
-                brand,
-            });
+            return Ok(Self { base: NonNull::dangling(), cap: 0, top: Cell::new(0), alloc, brand });
         }
-        let overflow = AllocFailure::CapacityOverflow {
-            what: "ArenaBase",
-            len: SLOT_ALIGN,
-            additional: capacity_bytes,
-        };
+        let overflow =
+            AllocFailure::CapacityOverflow { what: "ArenaBase", len: SLOT_ALIGN, additional: capacity_bytes };
         let Some(with_guard) = capacity_bytes.checked_add(SLOT_ALIGN) else {
             return Err(overflow);
         };
@@ -148,16 +139,8 @@ impl<'id, A: Allocator> ArenaBase<'id, A> {
         let Ok(layout) = Layout::from_size_align(total, SLAB_ALIGN) else {
             return Err(overflow);
         };
-        let block = alloc
-            .allocate(layout)
-            .map_err(|_| AllocFailure::Refused { what: "ArenaBase", layout })?;
-        Ok(Self {
-            base: block.cast(),
-            cap: total,
-            top: Cell::new(SLOT_ALIGN),
-            alloc,
-            brand,
-        })
+        let block = alloc.allocate(layout).map_err(|_| AllocFailure::Refused { what: "ArenaBase", layout })?;
+        Ok(Self { base: block.cast(), cap: total, top: Cell::new(SLOT_ALIGN), alloc, brand })
     }
 
     /// Allocates a base-anchored slab with at least `capacity_bytes` of usable storage; panics
@@ -250,11 +233,7 @@ impl<'id, A: Allocator> ArenaBase<'id, A> {
         if is_zst::<T>() {
             // ZST needs no slab bytes; `NonZeroU32::MIN` is a valid non-zero sentinel.
             core::mem::forget(val);
-            return Ok(Ref32 {
-                off: NonZeroU32::MIN,
-                _brand: self.brand,
-                _marker: PhantomData,
-            });
+            return Ok(Ref32 { off: NonZeroU32::MIN, _brand: self.brand, _marker: PhantomData });
         }
         let off = self.alloc_slot(Layout::new::<T>(), type_name::<T>())?;
         // SAFETY: `alloc_slot` returned a fresh, unaliased, `align_of::<T>()`-aligned slot of
@@ -476,10 +455,7 @@ impl<'id, T, I: LenIdx> ArenaVecIdx<'id, T, I> {
     /// `&'a ArenaBase` keeps the slab live and still allows disjoint `ArenaVec`s in the same
     /// arena to be mutated independently.
     #[inline]
-    pub fn as_mut_slice<'a, A: Allocator>(
-        &'a mut self,
-        arena: &'a ArenaBase<'id, A>,
-    ) -> &'a mut [T] {
+    pub fn as_mut_slice<'a, A: Allocator>(&'a mut self, arena: &'a ArenaBase<'id, A>) -> &'a mut [T] {
         // SAFETY: `self` uniquely owns its disjoint backing slice inside `arena`; `&'a mut self`
         // prevents any concurrent alias to this slice and `&'a ArenaBase` prevents `arena.get_mut`
         // or slab deallocation.
@@ -544,11 +520,8 @@ impl<'id, T, I: LenIdx> ArenaVecIdx<'id, T, I> {
         }
         debug_assert!(!is_zst::<T>() && required > self.capacity());
 
-        let target_cap = if exact {
-            required
-        } else {
-            growth_capacity::<T>(self.capacity(), required).min(I::MAX_USIZE)
-        };
+        let target_cap =
+            if exact { required } else { growth_capacity::<T>(self.capacity(), required).min(I::MAX_USIZE) };
         let layout = Layout::array::<T>(target_cap).map_err(|_| overflow)?;
         let target_idx = I::from_usize(target_cap).ok_or(overflow)?;
 
@@ -571,11 +544,7 @@ impl<'id, T, I: LenIdx> ArenaVecIdx<'id, T, I> {
     /// Appends `val`, returning `Err(Refused { value, why })` if growing fails.
     #[blaze::cost(amortized O(1))]
     #[inline]
-    pub fn try_push<A: Allocator>(
-        &mut self,
-        arena: &ArenaBase<'id, A>,
-        val: T,
-    ) -> Result<(), Refused<T>> {
+    pub fn try_push<A: Allocator>(&mut self, arena: &ArenaBase<'id, A>, val: T) -> Result<(), Refused<T>> {
         if self.len == self.cap {
             if let Err(why) = self.try_grow_cold(arena, 1, false) {
                 return Err(Refused { value: val, why });
@@ -713,9 +682,7 @@ impl<'id, T, I: LenIdx> Default for ArenaVecIdx<'id, T, I> {
     }
 }
 
-impl<'a, 'id, T, I: LenIdx, A: Allocator> DropWith<&'a ArenaBase<'id, A>>
-    for ArenaVecIdx<'id, T, I>
-{
+impl<'a, 'id, T, I: LenIdx, A: Allocator> DropWith<&'a ArenaBase<'id, A>> for ArenaVecIdx<'id, T, I> {
     #[inline]
     #[blaze::consumes]
     fn drop_with(mut self, cx: &'a ArenaBase<'id, A>) {
@@ -867,8 +834,7 @@ mod tests {
             assert_eq!(arena.used_bytes(), used_before);
 
             // u16 overflow refuses cleanly without truncation.
-            let err = ArenaVec::<u32>::try_with_capacity_in(&arena, usize::from(u16::MAX) + 1)
-                .unwrap_err();
+            let err = ArenaVec::<u32>::try_with_capacity_in(&arena, usize::from(u16::MAX) + 1).unwrap_err();
             assert!(matches!(err, AllocFailure::CapacityOverflow { .. }));
         });
         counting.assert_empty();

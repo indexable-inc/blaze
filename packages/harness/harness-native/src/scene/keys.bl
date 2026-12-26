@@ -26,14 +26,13 @@ pub fn build(w: WorldRef<'_>) {
     // ---- actions (`act.*`) ----
     let act = w.entity_named("act").add(flecs::OrderedChildren::ID);
 
-    let act_hide = act
-        .child("Hide")
-        .set(Selector { sel: ScriptString::from("hide:") })
-        .set(menu("harness", "Hide harness", 0));
-    let act_quit = act
-        .child("Quit")
-        .set(Selector { sel: ScriptString::from("terminate:") })
-        .set(menu("harness", "Quit harness", 1));
+    let act_hide =
+        act.child("Hide").set(Selector { sel: ScriptString::from("hide:") }).set(menu("harness", "Hide harness", 0));
+    let act_quit = act.child("Quit").set(Selector { sel: ScriptString::from("terminate:") }).set(menu(
+        "harness",
+        "Quit harness",
+        1,
+    ));
 
     let act_new_chat = act.child("NewChat").set(menu("File", "New", 0));
     let act_open_chat = act.child("OpenChat").set(menu("File", "Open Chat\u{2026}", 0));
@@ -74,18 +73,10 @@ pub fn build(w: WorldRef<'_>) {
     let act_rename = act.child("Rename").set(menu("File", "Rename", 1));
     let act_archive = act.child("Archive").set(menu("File", "Archive", 0));
 
-    let act_cut = act
-        .child("Cut")
-        .set(Selector { sel: ScriptString::from("cut:") })
-        .set(menu("Edit", "Cut", 0));
-    let act_copy = act
-        .child("Copy")
-        .set(Selector { sel: ScriptString::from("copy:") })
-        .set(menu("Edit", "Copy", 0));
-    let act_paste = act
-        .child("Paste")
-        .set(Selector { sel: ScriptString::from("paste:") })
-        .set(menu("Edit", "Paste", 0));
+    let act_cut = act.child("Cut").set(Selector { sel: ScriptString::from("cut:") }).set(menu("Edit", "Cut", 0));
+    let act_copy = act.child("Copy").set(Selector { sel: ScriptString::from("copy:") }).set(menu("Edit", "Copy", 0));
+    let act_paste =
+        act.child("Paste").set(Selector { sel: ScriptString::from("paste:") }).set(menu("Edit", "Paste", 0));
     let act_select_all = act.child("SelectAll").set(menu("Edit", "Select All", 0));
     let act_emoji_picker = act
         .child("EmojiPicker")
@@ -97,16 +88,8 @@ pub fn build(w: WorldRef<'_>) {
     let act_palette = act.child("Palette").set(menu("View", "Command Palette", 0));
 
     let act_zoom = w.prefab("act::Zoom");
-    let act_zoom_in = act
-        .child("ZoomIn")
-        .is_a(act_zoom)
-        .set(ZoomStep { step: 1 })
-        .set(menu("View", "Zoom In", 1));
-    let act_zoom_out = act
-        .child("ZoomOut")
-        .is_a(act_zoom)
-        .set(ZoomStep { step: -1 })
-        .set(menu("View", "Zoom Out", 0));
+    let act_zoom_in = act.child("ZoomIn").is_a(act_zoom).set(ZoomStep { step: 1 }).set(menu("View", "Zoom In", 1));
+    let act_zoom_out = act.child("ZoomOut").is_a(act_zoom).set(ZoomStep { step: -1 }).set(menu("View", "Zoom Out", 0));
     let act_zoom_reset = act.child("ZoomReset").set(menu("View", "Actual Size", 0));
     let act_toggle_stats = act.child("ToggleStats").set(menu("View", "Debug Stats", 1));
 
@@ -166,9 +149,7 @@ pub fn build(w: WorldRef<'_>) {
     let act_undo = act.child("Undo").is_a(act_send_bytes).set(Bytes { bytes: ScriptString::from("^_") });
 
     let act_edit = w.prefab("act::Edit");
-    let edit_act = |name: &str, op: &str| {
-        act.child(name).is_a(act_edit).set(EditOp { op: ScriptString::from(op) })
-    };
+    let edit_act = |name: &str, op: &str| act.child(name).is_a(act_edit).set(EditOp { op: ScriptString::from(op) });
     let act_chat_send = edit_act("ChatSend", "send");
     let act_chat_newline = edit_act("ChatNewline", "newline");
     let act_chat_submit = edit_act("ChatSubmit", "submit");

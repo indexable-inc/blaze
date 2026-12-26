@@ -2,9 +2,9 @@
 
 use core::time::Duration;
 
-use blaze_runtime::Cx;
 use blaze_clock::Clock;
-use blaze_entry::{entry::{Error, Exit, Status}};
+use blaze_entry::entry::{Error, Exit, Status};
+use blaze_runtime::Cx;
 
 /// A `main` whose roots are a context and the one grant it uses, a clock (D104: a whole `Io`
 /// cannot be asked for).

@@ -10,13 +10,13 @@
 //! panicking"`: a future whose poll unwound is in a state of its own, which a later poll
 //! panics on and its drop leaves alone (its cleanup already dropped what was live).
 
-use crate::tests::must_ok_msg;
 use super::{
-    Block, BlockKind, Broke, BuildError, Builder, CELLS, CX, Config, Conv, CoroutineError,
-    Event, Fault, Flags, Full, Func, Gen, Made, MemAttrs, Op, PENDING, POISONED, PREFIX,
-    Param, Plant, READY, RefId, RefKind, STATE, Shape, SlotKind, Split, Stop, Tape, TestHeap,
-    Ty, Val, Variadic, World, agree, check, control, own_sig, run, split, split_error,
+    Block, BlockKind, Broke, BuildError, Builder, CELLS, CX, Config, Conv, CoroutineError, Event, Fault, Flags, Full,
+    Func, Gen, Made, MemAttrs, Op, PENDING, POISONED, PREFIX, Param, Plant, READY, RefId, RefKind, STATE, Shape,
+    SlotKind, Split, Stop, Tape, TestHeap, Ty, Val, Variadic, World, agree, check, control, own_sig, run, split,
+    split_error,
 };
+use crate::tests::must_ok_msg;
 
 use crate::coroutine::{Panics, RESUMED_TRAP, split_planted_with, split_with};
 
@@ -127,8 +127,7 @@ fn unwinding_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
     let made = unwinding_body(t).map_err(|e| Broke::Harness(format!("the generator: {e}")))?;
     let view = made.func.view();
     let upvars = [t.below(50, "an upvar"), t.below(50, "an upvar")];
-    let split = split_planted_with(view, made.shape, Panics::NONE, plant, TestHeap)
-        .map_err(|e| split_error(e, view))?;
+    let split = split_planted_with(view, made.shape, Panics::NONE, plant, TestHeap).map_err(|e| split_error(e, view))?;
     agree(view, made.shape, &split, upvars)
 }
 
@@ -241,7 +240,12 @@ fn a_poll_that_unwinds_drops_its_live_slots_and_poisons() {
         let mut world = World::new(crate::index(split.layout().size), [5, 9]);
         let layout = split.layout();
         must_ok_msg(
-            world.store(Val::Int(0), layout.tag_ty, Val::Ptr { region: 0, at: 0 }, must_ok_msg(i32::try_from(layout.tag_offset), "tag offset")),
+            world.store(
+                Val::Int(0),
+                layout.tag_ty,
+                Val::Ptr { region: 0, at: 0 },
+                must_ok_msg(i32::try_from(layout.tag_offset), "tag offset"),
+            ),
             "the tag is stored",
         );
         match must_ok_msg(poll_once(&mut world, split, 1), "poll 1 runs") {
@@ -251,14 +255,20 @@ fn a_poll_that_unwinds_drops_its_live_slots_and_poisons() {
             }
         }
         assert!(matches!(poll_once(&mut world, split, 2), Ok(Stop::Unwound)), "poll 2 does not unwind");
-        assert_eq!(world.trace, [Event::Out(vec![PENDING, PENDING]), Event::Observe(1), Event::Observe(20), Event::Observe(10)]);
+        assert_eq!(
+            world.trace,
+            [Event::Out(vec![PENDING, PENDING]), Event::Observe(1), Event::Observe(20), Event::Observe(10)]
+        );
         let tag = tag_of(&mut world, split);
         (world, tag)
     };
     let split = must_ok_msg(split_with(view, shape, panics, TestHeap), "the body splits");
     let (mut world, tag) = run_to_unwind(&split);
     assert_eq!(tag, PANICKED_TAG, "after an unwind the tag must be PANICKED (2), found {tag}");
-    assert!(matches!(poll_once(&mut world, &split, 3), Ok(Stop::Trapped(RESUMED_AFTER_PANICKING))), "poll 3 does not take the panicked block");
+    assert!(
+        matches!(poll_once(&mut world, &split, 3), Ok(Stop::Trapped(RESUMED_AFTER_PANICKING))),
+        "poll 3 does not take the panicked block"
+    );
     // The drop of a `Panicked` state returns at once: nothing more is observed.
     let glue = split.drop_fn().view();
     let mut frame = world.frame(glue);
@@ -271,10 +281,8 @@ fn a_poll_that_unwinds_drops_its_live_slots_and_poisons() {
     let (mut world, _) = run_to_unwind(&bare);
     assert!(matches!(poll_once(&mut world, &bare, 3), Ok(Stop::Trapped(RESUMED_TRAP))), "poll 3 does not trap");
     // The planted bug: the tag still names point 0.
-    let planted = must_ok_msg(
-        split_planted_with(view, shape, panics, Plant::NoPoisonOnUnwind, TestHeap),
-        "the body splits",
-    );
+    let planted =
+        must_ok_msg(split_planted_with(view, shape, panics, Plant::NoPoisonOnUnwind, TestHeap), "the body splits");
     let (_, tag) = run_to_unwind(&planted);
     assert_eq!(tag, 3, "the planted split stored the tag anyway");
     // And the body agrees with its split on every schedule.

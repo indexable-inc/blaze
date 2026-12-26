@@ -91,9 +91,7 @@ pub fn reserve_for_decode<A: Allocator>(
 ) -> Result<(), AllocFailure> {
     let cur_len = cur.len();
     let block_written = cur_len.saturating_sub(block_start);
-    let grow_to = needed_end
-        .max(cur_len.saturating_add(block_written.max(4096)))
-        .min(block_limit);
+    let grow_to = needed_end.max(cur_len.saturating_add(block_written.max(4096))).min(block_limit);
     let additional = grow_to.saturating_sub(cur_len).saturating_add(32);
     cur.try_reserve(additional)
 }

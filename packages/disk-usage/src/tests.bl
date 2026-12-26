@@ -47,7 +47,8 @@ fn collect(place: &Place, move mut walk: Walk, names: &[&str]) -> (BTreeMap<Stri
                 .Unknown(path, _) | .Unread(path, _) => wrong.push(short(path)),
             }
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
     }
     (found, wrong, walk.total.amount)
 }
@@ -63,26 +64,34 @@ fn a_listing_says_what_asking_for_each_entry_says() {
     std::fs::write(place.path.join("large"), vec![1; 300_000]).unwrap();
     // More than one call gives.
     for number in 0..1500 {
-        std::fs::write(place.path.join(format!("a file with a long name, so that they do not fit {number}")), [1]).unwrap();
+        std::fs::write(place.path.join(format!("a file with a long name, so that they do not fit {number}")), [1])
+            .unwrap();
     }
     let root = place.path.as_os_str().as_bytes();
     for clock in [Clock::Written, Clock::Changed, Clock::Read] {
         let folder = Folder::open(None, root, false).unwrap();
         let mut names = Vec::new();
-        folder.each(clock, mut vec![0; ROOM], mut |name: &[u8], known: Result<crate::Facts>| {
-            assert_eq!(known?, facts(Some(&folder), name, false, clock)?.with_links_of_a_listing());
-            names.push(String::from_utf8_lossy(name).into_owned());
-            Ok(())
-        }).unwrap();
+        folder
+            .each(clock, mut vec![0; ROOM], mut |name: &[u8], known: Result<crate::Facts>| {
+                assert_eq!(known?, facts(Some(&folder), name, false, clock)?.with_links_of_a_listing());
+                names.push(String::from_utf8_lossy(name).into_owned());
+                Ok(())
+            })
+            .unwrap();
         names.sort();
-        let mut expected: Vec<String> = std::fs::read_dir(&place.path).unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let mut expected: Vec<String> = std::fs::read_dir(&place.path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
         expected.sort();
         assert_eq!(names, expected);
     }
     let known = facts(None, place.path.join("large").as_os_str().as_bytes(), false, .Written).unwrap();
     let expected = std::fs::metadata(place.path.join("large")).unwrap();
-    assert_eq!((known.len, known.held, known.inode, known.time.seconds), (300_000, expected.blocks() * 512, expected.ino(), expected.mtime()));
+    assert_eq!(
+        (known.len, known.held, known.inode, known.time.seconds),
+        (300_000, expected.blocks() * 512, expected.ino(), expected.mtime())
+    );
 }
 
 impl crate::Facts {
@@ -203,37 +212,81 @@ fn a_tree_may_be_of_any_depth() {
             .Unknown(path, error) | .Unread(path, error) => panic!("{} {error}", path.len()),
         }
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!((walk.total.amount, deepest), (603, 601));
 }
 
 #[test]
 fn patterns_match_as_in_a_shell() {
     let cases = [
-        ("a", "a", true), ("a", "b", false), ("", "", true), ("", "a", false), ("*", "", true), ("*", "a/b", true), ("?", "/", true),
-        ("a*c", "abcbc", true), ("a*c", "abcb", false), ("*a*b*", "xxaxxb", true), ("**a", "ba", true), ("[a-c]x", "bx", true),
-        ("[!a-c]x", "bx", false), ("[^a-c]x", "dx", true), ("[]a]", "]", true), ("[a-]", "-", true), ("[ab", "[ab", true), ("[ab", "a", false),
-        ("\\*", "*", true), ("\\*", "a", false), ("[a]*[b]", "a[b]b", true),
+        ("a", "a", true),
+        ("a", "b", false),
+        ("", "", true),
+        ("", "a", false),
+        ("*", "", true),
+        ("*", "a/b", true),
+        ("?", "/", true),
+        ("a*c", "abcbc", true),
+        ("a*c", "abcb", false),
+        ("*a*b*", "xxaxxb", true),
+        ("**a", "ba", true),
+        ("[a-c]x", "bx", true),
+        ("[!a-c]x", "bx", false),
+        ("[^a-c]x", "dx", true),
+        ("[]a]", "]", true),
+        ("[a-]", "-", true),
+        ("[ab", "[ab", true),
+        ("[ab", "a", false),
+        ("\\*", "*", true),
+        ("\\*", "a", false),
+        ("[a]*[b]", "a[b]b", true),
     ];
     for (pattern, text, expected) in cases {
         assert_eq!(Pattern::new(pattern.as_bytes()).matches(text.as_bytes()), *expected, "{pattern} {text}");
     }
     let target = Pattern::new(b"target");
-    let found = ["target", "a/target", "/target", "a//target", "atarget", "target/a"].map(|path| target.finds(path.as_bytes()));
+    let found =
+        ["target", "a/target", "/target", "a//target", "atarget", "target/a"].map(|path| target.finds(path.as_bytes()));
     assert_eq!(found, [true, true, true, true, false, false]);
 }
 
 #[test]
 fn amounts_are_rounded_up() {
     let human = [
-        (0, "0"), (1, "1"), (1023, "1023"), (1024, "1.0K"), (1025, "1.1K"), (9 * 1024 + 922, "10K"), (10 * 1024, "10K"), (10 * 1024 + 1, "11K"),
-        (1023 * 1024, "1023K"), (1023 * 1024 + 1, "1.0M"), (1 << 30, "1.0G"), (u64::MAX, "16E"),
+        (0, "0"),
+        (1, "1"),
+        (1023, "1023"),
+        (1024, "1.0K"),
+        (1025, "1.1K"),
+        (9 * 1024 + 922, "10K"),
+        (10 * 1024, "10K"),
+        (10 * 1024 + 1, "11K"),
+        (1023 * 1024, "1023K"),
+        (1023 * 1024 + 1, "1.0M"),
+        (1 << 30, "1.0G"),
+        (u64::MAX, "16E"),
     ];
     for (amount, text) in human {
         assert_eq!(Unit::Fitting(1024).write(*amount), *text);
     }
-    assert_eq!(["999", "1.0k", "1.1k", "1.0M"], [999, 1000, 1001, 999_001].map(|amount| Unit::Fitting(1000).write(amount)));
-    let units = [("1", "5000"), ("512", "10"), ("K", "5K"), ("1K", "5"), ("KB", "5kB"), ("KiB", "5KiB"), ("2k", "3"), ("m", "1M"), ("mB", "1MB"), ("kiB", "5KiB"), ("si", "5.0k")];
+    assert_eq!(
+        ["999", "1.0k", "1.1k", "1.0M"],
+        [999, 1000, 1001, 999_001].map(|amount| Unit::Fitting(1000).write(amount))
+    );
+    let units = [
+        ("1", "5000"),
+        ("512", "10"),
+        ("K", "5K"),
+        ("1K", "5"),
+        ("KB", "5kB"),
+        ("KiB", "5KiB"),
+        ("2k", "3"),
+        ("m", "1M"),
+        ("mB", "1MB"),
+        ("kiB", "5KiB"),
+        ("si", "5.0k"),
+    ];
     for (unit, text) in units {
         assert_eq!(Unit::parse(unit).unwrap().write(5000), *text, "{unit}");
     }

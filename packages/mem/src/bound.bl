@@ -61,7 +61,10 @@ impl Share {
         match self {
             Share::Rest => free,
             Share::Fraction { num, den } => {
-                assert!(den != 0 && num != 0 && num <= den, "blaze-mem: a child's share of {num}/{den} is no part of its parent");
+                assert!(
+                    den != 0 && num != 0 && num <= den,
+                    "blaze-mem: a child's share of {num}/{den} is no part of its parent"
+                );
                 // Divided first: `limit * num` may pass `usize`; the remainder below `den` is
                 // the parent's.
                 (limit / den) * num
@@ -189,7 +192,12 @@ impl Frame {
     /// past the share.) Refused when the share does not fit, or the kernel refuses the
     /// reservation, or `boxed_in` cannot hold the arena header.
     #[track_caller]
-    pub fn shared_child<'a>(&self, opts: ChildOpts, tag: Tag, boxed_in: SharedAlloc<'a>) -> Result<SharedChild<'_, 'a>, MemError> {
+    pub fn shared_child<'a>(
+        &self,
+        opts: ChildOpts,
+        tag: Tag,
+        boxed_in: SharedAlloc<'a>,
+    ) -> Result<SharedChild<'_, 'a>, MemError> {
         let lease = self.lease(opts)?;
         let bump = SharedBump::new_as(lease.bytes, tag, lease.who)?;
         // On refusal the returned bump drops its reservation before the lease
@@ -202,11 +210,7 @@ impl Frame {
                 }
             };
             if let Some(full) = boxed_in.refusal() {
-                return MemError::Exhausted {
-                    tag,
-                    reserved: full.bound,
-                    wanted: full.used.saturating_add(full.wanted),
-                };
+                return MemError::Exhausted { tag, reserved: full.bound, wanted: full.used.saturating_add(full.wanted) };
             }
             MemError::Reserve { tag, bytes, os: OsError::WholeRefused { bytes } }
         })?;
@@ -249,7 +253,10 @@ mod tests {
             Err(MemError::Exhausted { reserved, .. }) => assert_eq!(reserved, MIB, "refused naming the parent's bound"),
             other => panic!("a half past a quarter left was {:?}", other.map(|c| c.reserved())),
         }
-        assert!(parent.try_alloc_layout(ok(Layout::from_size_align(MIB + 1, 1))).is_err(), "the parent's own use stays within what it kept");
+        assert!(
+            parent.try_alloc_layout(ok(Layout::from_size_align(MIB + 1, 1))).is_err(),
+            "the parent's own use stays within what it kept"
+        );
         drop(a);
         assert_eq!(parent.bound(), 3 * MIB, "a's share came back when it dropped");
         let rest = ok(parent.child(ChildOpts { name: "rest", share: Share::Rest }, Tag::Other));

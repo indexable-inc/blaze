@@ -36,11 +36,7 @@ fn vec3_to_length3(v: Vec3) -> [Length; 3] {
 // the range where a direct dot product is representable.
 fn direction(v: Vec3) -> Option<Vec3> {
     let scale = v.abs().max_component();
-    if scale > 0.0 && scale.is_finite() {
-        Vec3::new(v.x / scale, v.y / scale, v.z / scale).normalized()
-    } else {
-        None
-    }
+    if scale > 0.0 && scale.is_finite() { Vec3::new(v.x / scale, v.y / scale, v.z / scale).normalized() } else { None }
 }
 
 /// Choose an initial unit normal perpendicular to `tangent` using `up_hint` (falling back to a
@@ -53,14 +49,8 @@ fn initial_normal(tangent: Vec3, up_hint: Vec3) -> Vec3 {
             return n;
         }
     }
-    let alt = if tangent.z.abs() < 0.9 {
-        Vec3::new(0.0, 0.0, 1.0)
-    } else {
-        Vec3::new(1.0, 0.0, 0.0)
-    };
-    (alt - tangent * alt.dot(tangent))
-        .normalized()
-        .unwrap_or(Vec3::new(0.0, 1.0, 0.0))
+    let alt = if tangent.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+    (alt - tangent * alt.dot(tangent)).normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0))
 }
 
 /// Parallel-transport (Bishop / Rotation-Minimizing Frame) normal update from `(p0, t0, n0)` to
@@ -76,11 +66,7 @@ fn transport_normal(p0: Vec3, t0: Vec3, n0: Vec3, p1: Vec3, t1: Vec3) -> Vec3 {
     let t_l = t0 - v1 * (2.0 / c1 * v1.dot(t0));
     let v2 = t1 - t_l;
     let c2 = v2.dot(v2);
-    let n1 = if c2 > 1e-24 {
-        r_l - v2 * (2.0 / c2 * v2.dot(r_l))
-    } else {
-        r_l
-    };
+    let n1 = if c2 > 1e-24 { r_l - v2 * (2.0 / c2 * v2.dot(r_l)) } else { r_l };
     let orth = n1 - t1 * n1.dot(t1);
     orth.normalized().unwrap_or_else(|| initial_normal(t1, n0))
 }
@@ -130,13 +116,16 @@ fn bishop_frames<'a>(
             p = next;
             t = tan;
         }
-        with alloc = alloc { out.try_push(SweepFrame {
-            point: vec3_to_length3(p),
-            tangent: t.to_array(),
-            normal: n.to_array(),
-            width,
-            depth,
-        }).map_err(|refused| refused.why)? };
+        with alloc = alloc {
+            out.try_push(SweepFrame {
+                point: vec3_to_length3(p),
+                tangent: t.to_array(),
+                normal: n.to_array(),
+                width,
+                depth,
+            })
+            .map_err(|refused| refused.why)?
+        };
     }
     Ok(LinearGuard::dismiss(out))
 }
@@ -264,11 +253,7 @@ fn knot_count(n: usize, degree: usize) -> Result<usize, CadError> {
 /// Builds an open clamped uniform knot vector of length `num_ctrl + degree + 1` on `[0.0, 1.0]`.
 /// Generated knot vectors are limited to 2^20 knots (8 MiB).
 /// Release the returned vector with `drop_with(alloc)`.
-pub fn clamped_uniform_knots<'a>(
-    num_ctrl: usize,
-    degree: usize,
-    alloc: Alloc<'a>,
-) -> Result<Vec<f64>, CadError> {
+pub fn clamped_uniform_knots<'a>(num_ctrl: usize, degree: usize, alloc: Alloc<'a>) -> Result<Vec<f64>, CadError> {
     if degree == 0 || degree > MAX_NURBS_DEGREE {
         let d = u64::try_from(degree).unwrap_or(u64::MAX);
         return Err(bad("degree", Value::Count(d), "1 to MAX_NURBS_DEGREE"));
@@ -285,7 +270,8 @@ pub fn clamped_uniform_knots<'a>(
         return Err(bad("num_ctrl", Value::Count(crate::wide(num_ctrl)), "span count fits in u32"));
     };
     let mut knots = with alloc = alloc { Vec::try_with_capacity(m)? };
-    let values = (0..=degree).map(|_| 0.0)
+    let values = (0..=degree)
+        .map(|_| 0.0)
         .chain((1..interior).map(|step| f64::from(step) / f64::from(interior)))
         .chain((0..=degree).map(|_| 1.0));
     let result = with alloc = alloc { knots.try_extend_from_iter(values) };
@@ -432,9 +418,13 @@ impl<'s> NurbsCurve3<'s> {
         let (span, basis, deriv) = self.basis_and_derivs::<true>(u, domain)?;
         let start = span - self.degree;
         let support = start..=span;
-        let weights = self.weights.get(support.clone())
+        let weights = self
+            .weights
+            .get(support.clone())
             .ok_or_else(|| bad("weights", Value::Count(crate::wide(span)), "weights covering the active span"))?;
-        let points = self.control_points.get(support)
+        let points = self
+            .control_points
+            .get(support)
             .ok_or_else(|| bad("control_points", Value::Count(crate::wide(span)), "points covering the active span"))?;
         let terms = weights.iter().zip(basis.iter()).zip(deriv.iter());
         let mut scale = 0.0f64;
@@ -566,11 +556,10 @@ impl<'s> NurbsCurve3<'s> {
             } else {
                 None
             };
-            with alloc = alloc { out.try_push(RailPoint {
-                z: z_len,
-                value: Length::nm(snap_nm(val_m)),
-                tangent,
-            }).map_err(|refused| refused.why)? };
+            with alloc = alloc {
+                out.try_push(RailPoint { z: z_len, value: Length::nm(snap_nm(val_m)), tangent })
+                    .map_err(|refused| refused.why)?
+            };
         }
         Ok(LinearGuard::dismiss(out))
     }

@@ -48,7 +48,14 @@ impl Rng {
         self.draws.below(n.get())
     }
 
-    #[blaze::limit(block, io, suspend, positions, state, trusted = "SplitMix64::fill writes little-endian u64 draws into out without blocking, suspending, or ambient state")]
+    #[blaze::limit(
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "SplitMix64::fill writes little-endian u64 draws into out without blocking, suspending, or ambient state"
+    )]
     #[blaze::limit(alloc, trusted = "SplitMix64::fill writes directly into out and never allocates")]
     #[blaze::limit(block, trusted = "SplitMix64::fill is in-memory PRNG arithmetic and never blocks")]
     pub fn fill(&mut self, out: &mut [u8]) {

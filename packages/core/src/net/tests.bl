@@ -1,8 +1,6 @@
-use std::{
-    os::{
-        fd::AsRawFd as _,
-        unix::net::{UnixListener, UnixStream},
-    },
+use std::os::{
+    fd::AsRawFd as _,
+    unix::net::{UnixListener, UnixStream},
 };
 
 use super::{Socket, listen, peer_judged};
@@ -153,12 +151,17 @@ fn a_connection_of_another_user_is_refused_before_a_byte_is_read() {
     crate::ok(foreign.set_read_timeout(Some(core::time::Duration::from_secs(5))));
     crate::ok(foreign.write_all(b"x"));
     let refused = match listener.accept() {
-        Ok(_) => panic!("a connection of uid {own} was taken by a listener answering uid {} alone", own.wrapping_add(1)),
+        Ok(_) => {
+            panic!("a connection of uid {own} was taken by a listener answering uid {} alone", own.wrapping_add(1))
+        }
         Err(error) => error,
     };
     assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionAborted, "{refused}");
     let said = refused.to_string();
-    assert!(said.contains(&format!("uid {own}")) && said.contains(&format!("uid {}", own.wrapping_add(1))), "the refusal names both users: {said}");
+    assert!(
+        said.contains(&format!("uid {own}")) && said.contains(&format!("uid {}", own.wrapping_add(1))),
+        "the refusal names both users: {said}"
+    );
     // Closed unread: the peer sees its end, no answer.
     let mut answer = [0u8; 1];
     match foreign.read(&mut answer) {
@@ -187,7 +190,14 @@ fn a_peer_whose_uid_cannot_be_read_is_refused_not_taken() {
     let refused = peer_judged(Err(blaze_sys::Errno::Inval), 501).expect_err("a peer of no readable uid was taken");
     assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionAborted, "{refused}");
     let said = refused.to_string();
-    assert!(said.contains("could not be read") && said.contains("uid 501"), "the refusal says why and whom the socket answers: {said}");
+    assert!(
+        said.contains("could not be read") && said.contains("uid 501"),
+        "the refusal says why and whom the socket answers: {said}"
+    );
     assert!(peer_judged(Ok(501), 501).is_ok(), "CONTROL: the socket's own user is taken");
-    assert_eq!(peer_judged(Ok(502), 501).map_err(|error| error.kind()), Err(std::io::ErrorKind::ConnectionAborted), "another user is refused");
+    assert_eq!(
+        peer_judged(Ok(502), 501).map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::ConnectionAborted),
+        "another user is refused"
+    );
 }

@@ -89,11 +89,7 @@ pub unsafe trait RadixKey: Copy {
     /// zero-extend the image for `at >= BYTES`.
     #[inline(always)]
     fn byte(&self, at: usize) -> u8 {
-        if at < Self::BYTES && at < 16 {
-            self.image().to_le_bytes().get(at).copied().unwrap_or(0)
-        } else {
-            0
-        }
+        if at < Self::BYTES && at < 16 { self.image().to_le_bytes().get(at).copied().unwrap_or(0) } else { 0 }
     }
 
     /// The order of the two whole images.
@@ -499,8 +495,7 @@ unsafe impl<A: RadixKey, B: RadixKey> RadixKey for (A, B) {
 
     #[inline]
     fn cmp_image(&self, other: &Self) -> Ordering {
-        self.0.cmp_image(&other.0)
-            .then_with(|| self.1.cmp_image(&other.1))
+        self.0.cmp_image(&other.0).then_with(|| self.1.cmp_image(&other.1))
     }
 }
 
@@ -533,9 +528,7 @@ unsafe impl<A: RadixKey, B: RadixKey, C: RadixKey> RadixKey for (A, B, C) {
 
     #[inline]
     fn cmp_image(&self, other: &Self) -> Ordering {
-        self.0.cmp_image(&other.0)
-            .then_with(|| self.1.cmp_image(&other.1))
-            .then_with(|| self.2.cmp_image(&other.2))
+        self.0.cmp_image(&other.0).then_with(|| self.1.cmp_image(&other.1)).then_with(|| self.2.cmp_image(&other.2))
     }
 }
 
@@ -573,7 +566,8 @@ unsafe impl<A: RadixKey, B: RadixKey, C: RadixKey, D: RadixKey> RadixKey for (A,
 
     #[inline]
     fn cmp_image(&self, other: &Self) -> Ordering {
-        self.0.cmp_image(&other.0)
+        self.0
+            .cmp_image(&other.0)
             .then_with(|| self.1.cmp_image(&other.1))
             .then_with(|| self.2.cmp_image(&other.2))
             .then_with(|| self.3.cmp_image(&other.3))

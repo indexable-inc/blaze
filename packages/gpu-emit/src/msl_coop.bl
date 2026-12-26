@@ -264,10 +264,7 @@ impl<'a> MslCoopMatmulSpec<'a> {
     }
 }
 
-fn push_u32(
-    out: &mut String,
-    mut v: u32,
-) using alloc: Alloc<'_> {
+fn push_u32(out: &mut String, mut v: u32) using alloc: Alloc<'_> {
     // Every u32 fits in ten decimal places. Emit zero as one digit.
     let mut buf = [0u8; 10];
     for digit in buf.iter_mut().rev() {
@@ -283,10 +280,7 @@ fn push_u32(
     }
 }
 
-fn push_bool(
-    out: &mut String,
-    v: bool,
-) using alloc: Alloc<'_> {
+fn push_bool(out: &mut String, v: bool) using alloc: Alloc<'_> {
     out.push_str(if v { "true" } else { "false" });
 }
 
@@ -332,12 +326,8 @@ fn emit_coop_matmul2d_decl(
 
 // A lane can hold elements from multiple rows. The row tensor maps each
 // score iterator to the matching reduction result, including partial tiles.
-pub(crate) fn emit_row_softmax(
-    out: &mut String,
-    air_stage: Option<u32>,
-    acc_ty: &str,
-    scale_bits: Option<u32>,
-) using alloc: Alloc<'_> {
+pub(crate) fn emit_row_softmax(out: &mut String, air_stage: Option<u32>, acc_ty: &str, scale_bits: Option<u32>)
+using alloc: Alloc<'_> {
     let stage = air_stage.unwrap_or(0);
     out.push_str("    {\n        using namespace mpp::tensor_ops;\n        auto& scores = _bz_ct_");
     push_u32(out, stage);
@@ -363,7 +353,8 @@ pub(crate) fn emit_row_softmax(
         push_u32(out, bits);
         out.push_str("u)");
     }
-    out.push_str(";
+    out.push_str(
+        ";
         for (auto it = scores.begin(); it != scores.end(); ++it) {
             *it = Elem(float(*it) * scale);
         }
@@ -378,15 +369,12 @@ pub(crate) fn emit_row_softmax(
             *it = Elem(float(*it) / float(*row));
         }
     }
-");
+",
+    );
 }
 
-fn emit_coop_bridge_in_registers(
-    out: &mut String,
-    ct_name: &str,
-    acc_ty: MslCoopElemTy,
-    bridge: MslCoopBridgeOp,
-) using alloc: Alloc<'_> {
+fn emit_coop_bridge_in_registers(out: &mut String, ct_name: &str, acc_ty: MslCoopElemTy, bridge: MslCoopBridgeOp)
+using alloc: Alloc<'_> {
     match bridge {
         MslCoopBridgeOp::None => {}
         MslCoopBridgeOp::Relu => {
@@ -416,9 +404,8 @@ fn emit_coop_bridge_in_registers(
 /// - `simdgroups != 1` when direct chaining (Metal 4.1 `get_left_input_cooperative_tensor`
 ///   requires `execution_simdgroup`);
 /// - invalid or mismatched tile dimensions.
-pub fn emit_msl41_coop_matmul_chain(
-    spec: &MslCoopMatmulSpec<'_>,
-) -> Result<String, MslCoopError> using alloc: Alloc<'_> {
+pub fn emit_msl41_coop_matmul_chain(spec: &MslCoopMatmulSpec<'_>) -> Result<String, MslCoopError> using alloc: Alloc<'_>
+{
     if !crate::valid_gpu_identifier(spec.kernel_name) {
         return Err(MslCoopError::InvalidSpec { what: "invalid cooperative matmul kernel name" });
     }
@@ -429,15 +416,11 @@ pub fn emit_msl41_coop_matmul_chain(
     }
     // Each SIMD-group occupies 32 threads out of at most 1024 per threadgroup.
     if spec.simdgroups == 0 || spec.simdgroups > 32 {
-        return Err(MslCoopError::InvalidSpec {
-            what: "cooperative matmul requires 1 to 32 SIMD-groups",
-        });
+        return Err(MslCoopError::InvalidSpec { what: "cooperative matmul requires 1 to 32 SIMD-groups" });
     }
     for stage in core::iter::once(spec.first).chain(spec.chained) {
         use MslCoopElemTy::{BF16, F16, F32, I8, I32};
-        if stage.m == 0 || stage.n == 0
-            || [stage.m, stage.n, stage.k].into_iter().any(|d| i32::try_from(d).is_err())
-        {
+        if stage.m == 0 || stage.n == 0 || [stage.m, stage.n, stage.k].into_iter().any(|d| i32::try_from(d).is_err()) {
             return Err(MslCoopError::InvalidSpec {
                 what: "matmul2d dimensions must fit Metal int and M and N must be non-zero",
             });
@@ -454,13 +437,12 @@ pub fn emit_msl41_coop_matmul_chain(
             }
         };
         if !supported {
-            return Err(MslCoopError::InvalidSpec {
-                what: "unsupported matmul2d operand and accumulator types",
-            });
+            return Err(MslCoopError::InvalidSpec { what: "unsupported matmul2d operand and accumulator types" });
         }
     }
     if matches!(spec.bridge, MslCoopBridgeOp::ScaleSoftmax { .. })
-        && (spec.version != MslVersion::V4_1 || spec.simdgroups != 1
+        && (spec.version != MslVersion::V4_1
+            || spec.simdgroups != 1
             || matches!(spec.first.acc_ty, MslCoopElemTy::I8 | MslCoopElemTy::I32))
     {
         return Err(MslCoopError::InvalidSpec {
@@ -489,9 +471,7 @@ pub fn emit_msl41_coop_matmul_chain(
             });
         }
         if second.m != spec.first.m {
-            return Err(MslCoopError::InvalidSpec {
-                what: "chained matmul2d M tile must match producer M tile",
-            });
+            return Err(MslCoopError::InvalidSpec { what: "chained matmul2d M tile must match producer M tile" });
         }
         if second.k != spec.first.n || i32::try_from(second.k) == Ok(i32::MAX) {
             return Err(MslCoopError::InvalidSpec {
@@ -548,9 +528,7 @@ pub fn emit_msl41_coop_matmul_chain(
 
     // Stage 0: primary `mpp::tensor_ops::matmul2d` into register-resident `cooperative_tensor`.
     emit_coop_matmul2d_decl(&mut out, "_bz_desc_0", "_bz_mm_0", &spec.first, spec.simdgroups);
-    out.push_str(
-        "  auto _bz_ct_0 = _bz_mm_0.get_destination_cooperative_tensor<decltype(t_a), decltype(t_b), ",
-    );
+    out.push_str("  auto _bz_ct_0 = _bz_mm_0.get_destination_cooperative_tensor<decltype(t_a), decltype(t_b), ");
     out.push_str(spec.first.acc_ty.msl_name());
     out.push_str(">();\n");
     if spec.first.mode == MslCoopMatmulMode::MultiplyAccumulate {
@@ -636,9 +614,8 @@ mod tests {
     fn emit_msl41_single_coop_matmul2d_well_formed_zero_leaks() -> Result<(), MslCoopError> {
         let stage = MslCoopMatmulStage::new(64, 32, 0, MslCoopElemTy::F16, MslCoopElemTy::F16, MslCoopElemTy::F32)
             .with_mode(MslCoopMatmulMode::MultiplyAccumulate);
-        let spec = MslCoopMatmulSpec::single("gemm_f16_f32", stage)
-            .with_simdgroups(4)
-            .with_bridge(MslCoopBridgeOp::Relu);
+        let spec =
+            MslCoopMatmulSpec::single("gemm_f16_f32", stage).with_simdgroups(4).with_bridge(MslCoopBridgeOp::Relu);
 
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
@@ -648,12 +625,14 @@ mod tests {
 
             assert_balanced_braces(src);
             assert!(src.contains("#include <metal_tensor>"), "{src}");
+            assert!(src.contains("#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>"), "{src}");
+            assert!(src.contains("kernel void gemm_f16_f32("), "{src}");
             assert!(
-                src.contains("#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>"),
+                src.contains(
+                    "mpp::tensor_ops::matmul2d_descriptor(\n    64, 32, mpp::tensor_ops::dynamic_length_v<int>"
+                ),
                 "{src}"
             );
-            assert!(src.contains("kernel void gemm_f16_f32("), "{src}");
-            assert!(src.contains("mpp::tensor_ops::matmul2d_descriptor(\n    64, 32, mpp::tensor_ops::dynamic_length_v<int>"), "{src}");
             assert!(src.contains("mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate"), "{src}");
             assert!(src.contains("mpp::tensor_ops::matmul2d<_bz_desc_0, execution_simdgroups<4>> _bz_mm_0;"), "{src}");
             assert!(src.contains("get_destination_cooperative_tensor<decltype(t_a), decltype(t_b), float>()"), "{src}");
@@ -684,10 +663,7 @@ mod tests {
 
             assert_balanced_braces(src);
             assert!(src.contains("-std=metal4.1"), "{src}");
-            assert!(
-                src.contains("#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>"),
-                "{src}"
-            );
+            assert!(src.contains("#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>"), "{src}");
             assert!(src.contains("kernel void flash_attn_qk_pv("), "{src}");
             assert!(src.contains("mpp::tensor_ops::matmul2d<_bz_desc_0, execution_simdgroup> _bz_mm_0;"), "{src}");
             assert!(src.contains("mpp::tensor_ops::matmul2d<_bz_desc_1, execution_simdgroup> _bz_mm_1;"), "{src}");
@@ -696,12 +672,11 @@ mod tests {
             assert!(src.contains("reduce_rows(scores, rows, reduction_operation::sum"), "{src}");
             assert_eq!(src.matches("rows.map_iterator(it)").count(), 2);
             assert!(!src.contains("_bz_ct_0.load(t_out)"));
+            assert!(src.contains("if (_bz_mm_1.is_compatible_as_left_input<float, half, float>(_bz_ct_0))"), "{src}");
             assert!(
-                src.contains("if (_bz_mm_1.is_compatible_as_left_input<float, half, float>(_bz_ct_0))"),
-                "{src}"
-            );
-            assert!(
-                src.contains("auto _bz_ct_left_1 = _bz_mm_1.get_left_input_cooperative_tensor<float, half, float>(_bz_ct_0);"),
+                src.contains(
+                    "auto _bz_ct_left_1 = _bz_mm_1.get_left_input_cooperative_tensor<float, half, float>(_bz_ct_0);"
+                ),
                 "{src}"
             );
             assert!(src.contains("_bz_ct_1.load(t_out);\n    _bz_mm_1.run(_bz_ct_left_1, t_v, _bz_ct_1);"), "{src}");
@@ -735,13 +710,11 @@ mod tests {
             expect_invalid(&MslCoopMatmulSpec::single("bad\nname", qk));
             expect_invalid(&MslCoopMatmulSpec::single("oversized", qk).with_simdgroups(33));
             // Chaining on Metal 4.0 must be refused cleanly (Rule 3: zero silent fallbacks).
-            let v40_chained = MslCoopMatmulSpec::chained_attention("attn_v40", qk, pv)
-                .with_version(MslVersion::V4_0);
+            let v40_chained = MslCoopMatmulSpec::chained_attention("attn_v40", qk, pv).with_version(MslVersion::V4_0);
             expect_invalid(&v40_chained);
 
             // Chaining on Metal 3.2 must be refused cleanly.
-            let v32_chained = MslCoopMatmulSpec::chained_attention("attn_v32", qk, pv)
-                .with_version(MslVersion::V3_2);
+            let v32_chained = MslCoopMatmulSpec::chained_attention("attn_v32", qk, pv).with_version(MslVersion::V3_2);
             expect_invalid(&v32_chained);
 
             // Single matmul2d on Metal 3.2 must be refused cleanly (MPP requires Metal 4.0+).

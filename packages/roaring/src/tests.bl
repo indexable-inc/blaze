@@ -17,7 +17,7 @@ fn some(mut dice: Dice) -> Vec<u32> {
     for high in 0..4 {
         let base = high << 16;
         match dice.below(6) {
-            0 => {},
+            0 => {}
             1 => numbers.extend((0..dice.below(300)).map(|_| base + dice.below(1 << 16))),
             2 => numbers.extend((0..9000).map(|_| base + dice.below(1 << 16))),
             3 => {
@@ -25,7 +25,7 @@ fn some(mut dice: Dice) -> Vec<u32> {
                     let from = dice.below(1 << 16);
                     numbers.extend((from..(from + dice.below(9000)).min(1 << 16)).map(|low| base + low));
                 }
-            },
+            }
             4 => numbers.extend((0..4090 + dice.below(12)).map(|low| base + 3 * low)),
             _ => numbers.extend(base..base + (1 << 16)),
         }
@@ -50,8 +50,12 @@ fn combines_as_plain_sets_do() {
         let (a, b) = (some(mut dice), some(mut dice));
         let (mut x, mut y): (Bitmap, Bitmap) = (a.iter().copied().collect(), b.iter().copied().collect());
         let (a, b): (BTreeSet<u32>, BTreeSet<u32>) = (a.into_iter().collect(), b.into_iter().collect());
-        if turn % 2 == 1 { x.shrink(); }
-        if turn % 3 == 1 { y.shrink(); }
+        if turn % 2 == 1 {
+            x.shrink();
+        }
+        if turn % 3 == 1 {
+            y.shrink();
+        }
         assert_eq!(x.len(), a.len() as u64);
         for (set, plain) in [
             (&x & &y, a.intersection(&b).copied().collect::<Vec<_>>()),
@@ -83,7 +87,9 @@ fn puts_in_and_takes_out() {
     for shrink in [false, true] {
         let mut plain: BTreeSet<u32> = (100..70_000).collect();
         let mut set = Bitmap::from(100..=69_999);
-        if !shrink { set = plain.iter().copied().collect(); }
+        if !shrink {
+            set = plain.iter().copied().collect();
+        }
         for _ in 0..3000 {
             let number = dice.below(140_000);
             if dice.below(2) == 0 {
@@ -104,12 +110,15 @@ fn puts_in_and_takes_out() {
 #[test]
 fn writes_the_portable_format() {
     let few: Bitmap = [1, 2, 0x2_0003].into_iter().collect();
-    assert_eq!(written(&few), [
-        0x3a, 0x30, 0, 0, 2, 0, 0, 0, // without runs, two parts
-        0, 0, 1, 0, 2, 0, 0, 0, // their upper halves, and counts less one
-        24, 0, 0, 0, 28, 0, 0, 0, // where they begin
-        1, 0, 2, 0, 3, 0,
-    ]);
+    assert_eq!(
+        written(&few),
+        [
+            0x3a, 0x30, 0, 0, 2, 0, 0, 0, // without runs, two parts
+            0, 0, 1, 0, 2, 0, 0, 0, // their upper halves, and counts less one
+            24, 0, 0, 0, 28, 0, 0, 0, // where they begin
+            1, 0, 2, 0, 3, 0,
+        ]
+    );
     assert_eq!(written(&Bitmap::from(7..=9)), [0x3b, 0x30, 0, 0, 1, 0, 0, 2, 0, 1, 0, 7, 0, 2, 0]);
     assert_eq!(written(&Bitmap::new()), [0x3a, 0x30, 0, 0, 0, 0, 0, 0]);
 }

@@ -52,15 +52,15 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(web_url_h) })
         .set(Padding { l: 10.0, r: 10.0, t: 0.0, b: 0.0 });
-    url.child("text")
-        .is_a(w.lookup("ui::LineMiddle"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_caption, line: 16.0, role: 0, bold: 0, ..TextStyle::default() });
+    url.child("text").is_a(w.lookup("ui::LineMiddle")).set(tone_ink).set(TextStyle {
+        size: size_caption,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
-    let button = w
-        .prefab("hn::WebButton")
-        .is_a(w.lookup("ui::IconButton"))
-        .set(AlignSelf { align: Align::Center });
+    let button = w.prefab("hn::WebButton").is_a(w.lookup("ui::IconButton")).set(AlignSelf { align: Align::Center });
     button.child("icon").is_a(w.lookup("ui::Symbol"));
 
     let pane = w
@@ -99,10 +99,8 @@ pub fn build(w: WorldRef<'_>) {
         .set(Action { name: ScriptString::from("web:close") })
         .set(Tooltip { text: ScriptString::from("Close") });
 
-    let page = pane
-        .child("page")
-        .is_a(w.lookup("ui::Browser"))
-        .set(Shape { radius: 0.0, n: 4.0, border: 0.0, feather: 0.0 });
+    let page =
+        pane.child("page").is_a(w.lookup("ui::Browser")).set(Shape { radius: 0.0, n: 4.0, border: 0.0, feather: 0.0 });
     page.child("pic").set(Shape { radius: 0.0, n: 4.0, border: 0.0, feather: 0.0 });
     page.child("load")
         .is_a(w.lookup("ui::Node"))

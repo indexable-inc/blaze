@@ -16,25 +16,25 @@ const ROWS: usize = 12;
 const GLYPHS: [&[&str; ROWS]; 5] = [
     // b
     &[
-        "XX.....", "XX.....", "XX.....", "XX.....", "XXXXXX.", "XXXXXXX", "XX...XX", "XX...XX",
-        "XX...XX", "XX...XX", "XXXXXXX", "XXXXXX.",
+        "XX.....", "XX.....", "XX.....", "XX.....", "XXXXXX.", "XXXXXXX", "XX...XX", "XX...XX", "XX...XX", "XX...XX",
+        "XXXXXXX", "XXXXXX.",
     ],
     // l
     &["XX", "XX", "XX", "XX", "XX", "XX", "XX", "XX", "XX", "XX", "XX", "XX"],
     // a
     &[
-        ".......", ".......", ".......", ".......", ".XXXXX.", "XXXXXXX", ".....XX", ".XXXXXX",
-        "XXXXXXX", "XX...XX", "XXXXXXX", ".XXXXXX",
+        ".......", ".......", ".......", ".......", ".XXXXX.", "XXXXXXX", ".....XX", ".XXXXXX", "XXXXXXX", "XX...XX",
+        "XXXXXXX", ".XXXXXX",
     ],
     // z
     &[
-        ".......", ".......", ".......", ".......", "XXXXXXX", "XXXXXXX", "....XXX", "...XXX.",
-        "..XXX..", ".XXX...", "XXXXXXX", "XXXXXXX",
+        ".......", ".......", ".......", ".......", "XXXXXXX", "XXXXXXX", "....XXX", "...XXX.", "..XXX..", ".XXX...",
+        "XXXXXXX", "XXXXXXX",
     ],
     // e
     &[
-        ".......", ".......", ".......", ".......", ".XXXXX.", "XXXXXXX", "XX...XX", "XXXXXXX",
-        "XXXXXXX", "XX.....", "XXXXXXX", ".XXXXX.",
+        ".......", ".......", ".......", ".......", ".XXXXX.", "XXXXXXX", "XX...XX", "XXXXXXX", "XXXXXXX", "XX.....",
+        "XXXXXXX", ".XXXXX.",
     ],
 ];
 const LETTER_GAP: usize = 2;
@@ -91,24 +91,12 @@ struct Theme {
 const ON_DARK: Theme = Theme {
     ink: [0xf0, 0xf6, 0xfc],
     shade: [0x6e, 0x2a, 0x14],
-    fire: [
-        [0xa8, 0x24, 0x0f],
-        [0xe0, 0x46, 0x1a],
-        [0xff, 0x8f, 0x1f],
-        [0xff, 0xd4, 0x3b],
-        [0xff, 0xf6, 0xc2],
-    ],
+    fire: [[0xa8, 0x24, 0x0f], [0xe0, 0x46, 0x1a], [0xff, 0x8f, 0x1f], [0xff, 0xd4, 0x3b], [0xff, 0xf6, 0xc2]],
 };
 const ON_LIGHT: Theme = Theme {
     ink: [0x1f, 0x23, 0x28],
     shade: [0xe8, 0xc3, 0xa0],
-    fire: [
-        [0x9a, 0x1f, 0x0c],
-        [0xd6, 0x3c, 0x12],
-        [0xf5, 0x7a, 0x10],
-        [0xff, 0xae, 0x1a],
-        [0xff, 0xd8, 0x4a],
-    ],
+    fire: [[0x9a, 0x1f, 0x0c], [0xd6, 0x3c, 0x12], [0xf5, 0x7a, 0x10], [0xff, 0xae, 0x1a], [0xff, 0xd8, 0x4a]],
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -173,12 +161,7 @@ impl Blaze {
                 x0 += LETTER_GAP;
             }
             for (y, row) in rows.iter().enumerate() {
-                letters.extend(
-                    row.bytes()
-                        .enumerate()
-                        .filter(|&(_, b)| b == b'X')
-                        .map(|(dx, _)| (x0 + dx, y, i)),
-                );
+                letters.extend(row.bytes().enumerate().filter(|&(_, b)| b == b'X').map(|(dx, _)| (x0 + dx, y, i)));
             }
             let [first, ..] = rows;
             x0 += first.len();
@@ -338,8 +321,7 @@ impl Blaze {
                 } else {
                     x
                 };
-                let mut cool = (COOL_MIN
-                    + (COOL_MAX - COOL_MIN) * noise(2, x, k, 2.2, 4.0).powf(1.5))
+                let mut cool = (COOL_MIN + (COOL_MAX - COOL_MIN) * noise(2, x, k, 2.2, 4.0).powf(1.5))
                     * (1.0 - 0.25 * flare)
                     + parted;
                 // Near the top edge, so no flame is cut off flat.
@@ -373,9 +355,8 @@ impl Blaze {
         let mut lit = vec![[0u8; 4]; pixels];
         let theme = self.theme;
         // How lit a colour is: a fire colour by its place in the palette, anything else (ink, ash) not at all.
-        let glow = |rgb: Rgb| {
-            theme.fire.iter().zip(LIT).find_map(|(&f, level)| (f == rgb).then_some(level)).unwrap_or(0)
-        };
+        let glow =
+            |rgb: Rgb| theme.fire.iter().zip(LIT).find_map(|(&f, level)| (f == rgb).then_some(level)).unwrap_or(0);
         // Fills the box from (x0, y0) to (x1, y1), in cells, snapped to whole pixels.
         let mut rect = |x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb| {
             let [r, g, b] = rgb;
@@ -410,9 +391,7 @@ impl Blaze {
                         (0, Cell::Air | Cell::Shadow(_)) => (flame(), Some(0.0)),
                         (0, Cell::Letter(_)) if u >= CHAR => (flame(), Some(0.0)),
                         // A shadow goes when the letter casting it catches.
-                        (1, Cell::Shadow(n)) if self.burnt(i - self.w - 1, t) < 0.0 => {
-                            (Some(theme.shade), offset(n))
-                        }
+                        (1, Cell::Shadow(n)) if self.burnt(i - self.w - 1, t) < 0.0 => (Some(theme.shade), offset(n)),
                         (2, Cell::Letter(n)) => (self.letter(u), offset(n)),
                         (_, Cell::Air | Cell::Shadow(_) | Cell::Letter(_)) => continue,
                     };
@@ -475,9 +454,7 @@ impl Blaze {
                 continue;
             }
             let (x0, y0) = (to_f32(i % self.w) + 0.5, to_f32(i / self.w) + 0.5);
-            let x = x0
-                + 2.0 * (r(6) - 0.5) * age
-                + 0.6 * (TAU * (0.6 + 0.8 * r(7)) * age + TAU * r(8)).sin();
+            let x = x0 + 2.0 * (r(6) - 0.5) * age + 0.6 * (TAU * (0.6 + 0.8 * r(7)) * age + TAU * r(8)).sin();
             let y = y0 - (2.0 + 4.0 * r(11)) * age - 3.0 * age * age;
             if let Some(&rgb) = self.theme.fire.get(3usize.saturating_sub(to_usize(f * 4.0))) {
                 out.push((x, y, rgb, 1.0 - 0.5 * f));
@@ -511,8 +488,7 @@ pub fn knock(t: f32) -> (f32, f32) {
     for (i, &start) in DROP_START.iter().enumerate() {
         let since = t - start - DROP_DUR;
         if (0.0..0.2).contains(&since) {
-            let amp =
-                if i == DROP_START.len() - 1 { 0.6 } else { 0.35 } * (1.0 - since / 0.2).powi(2);
+            let amp = if i == DROP_START.len() - 1 { 0.6 } else { 0.35 } * (1.0 - since / 0.2).powi(2);
             kx += amp * 0.4 * (TAU * 31.0 * since).sin();
             ky += amp * (TAU * 24.0 * since + 0.7).sin();
         }

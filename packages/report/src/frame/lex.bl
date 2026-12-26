@@ -3,8 +3,8 @@
 //! header of the item a finding is in (`fn main`), for the frame's context.
 
 use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
-use blaze_own::cap::Vec;
 use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 
 use super::{frame_size, index_of};
 
@@ -33,15 +33,14 @@ pub(crate) enum Class {
 }
 
 const KEYWORDS: &[&str] = &[
-    "Self", "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
-    "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref",
-    "return", "self", "static", "struct", "super", "trait", "true", "type", "union", "unsafe", "use", "where",
-    "while", "yield",
+    "Self", "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false",
+    "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+    "self", "static", "struct", "super", "trait", "true", "type", "union", "unsafe", "use", "where", "while", "yield",
 ];
 
 const PRIMITIVES: &[&str] = &[
-    "bool", "char", "f16", "f32", "f64", "f128", "i8", "i16", "i32", "i64", "i128", "isize", "str", "u8", "u16",
-    "u32", "u64", "u128", "usize",
+    "bool", "char", "f16", "f32", "f64", "f128", "i8", "i16", "i32", "i64", "i128", "isize", "str", "u8", "u16", "u32",
+    "u64", "u128", "usize",
 ];
 
 fn trivia(kind: TokenKind) -> bool {
@@ -166,14 +165,19 @@ impl Highlighter for Toml {
                 _ if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' || byte == b'+' => {
                     let end = tail
                         .iter()
-                        .position(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b':') || (b == b'.' && !key_side)))
+                        .position(|&b| {
+                            !(b.is_ascii_alphanumeric()
+                                || matches!(b, b'_' | b'-' | b'+' | b':')
+                                || (b == b'.' && !key_side))
+                        })
                         .map_or(text.len(), |it| at + it);
                     let Some(word) = text.get(at..end) else { break };
                     let class = if key_side {
                         Class::Function
                     } else if word == b"true" || word == b"false" {
                         Class::Keyword
-                    } else if byte.is_ascii_digit() || byte == b'+' || byte == b'-' || word == b"inf" || word == b"nan" {
+                    } else if byte.is_ascii_digit() || byte == b'+' || byte == b'-' || word == b"inf" || word == b"nan"
+                    {
                         Class::Number
                     } else {
                         Class::Plain
@@ -189,9 +193,8 @@ impl Highlighter for Toml {
 }
 
 fn line_start(text: &[u8], at: usize) -> bool {
-    text.get(..at).is_some_and(|prefix| {
-        prefix.iter().rev().take_while(|&&b| b != b'\n').all(|&b| b == b' ' || b == b'\t')
-    })
+    text.get(..at)
+        .is_some_and(|prefix| prefix.iter().rev().take_while(|&&b| b != b'\n').all(|&b| b == b' ' || b == b'\t'))
 }
 
 /// Past the string opening at `at` with `quote` (`"` with escapes, `'` literal).

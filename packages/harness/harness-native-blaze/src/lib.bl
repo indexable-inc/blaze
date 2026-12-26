@@ -31,7 +31,9 @@ pub mod numeric {
 
     impl<T: Exact> Coordinate for T {
         #[inline]
-        fn wide(self) -> f64 { self.into() }
+        fn wide(self) -> f64 {
+            self.into()
+        }
     }
 
     impl Coordinate for u64 {
@@ -49,8 +51,7 @@ pub mod numeric {
         #[inline]
         fn wide(self) -> f64 {
             let [a, b, c, d, e, f, g, h] = self.to_le_bytes();
-            f64::from(u32::from_le_bytes([e, f, g, h])) * 4_294_967_296.0
-                + f64::from(u32::from_le_bytes([a, b, c, d]))
+            f64::from(u32::from_le_bytes([e, f, g, h])) * 4_294_967_296.0 + f64::from(u32::from_le_bytes([a, b, c, d]))
         }
     }
 
@@ -70,10 +71,14 @@ pub mod numeric {
 
     impl Coordinate for usize {
         #[inline]
-        fn single(self) -> f32 { u64::try_from(self).unwrap_or(u64::MAX).single() }
+        fn single(self) -> f32 {
+            u64::try_from(self).unwrap_or(u64::MAX).single()
+        }
 
         #[inline]
-        fn wide(self) -> f64 { u64::try_from(self).unwrap_or(u64::MAX).wide() }
+        fn wide(self) -> f64 {
+            u64::try_from(self).unwrap_or(u64::MAX).wide()
+        }
     }
 
     impl Coordinate for isize {

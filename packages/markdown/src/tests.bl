@@ -3,10 +3,8 @@
 use blaze_own::{String as OwnString, format_in, testing::heap};
 use blaze_sim::{Broke, Config};
 
+use crate::{Block, Inline, MarkdownError, MarkdownLimits, parse_in, to_ansi_in, to_html_in};
 use blaze_terminal::ansi::{has_ansi, strip_in, visible_width};
-use crate::{
-    Block, Inline, MarkdownError, MarkdownLimits, parse_in, to_ansi_in, to_html_in,
-};
 use blaze_terminal::table::Align;
 
 #[test]
@@ -66,10 +64,7 @@ plain tilde fence
         doc.blocks.as_slice().first(),
         Some(Block::CodeBlock { lang: Some("rust"), code: "fn add(a: u32, b: u32) -> u32 { a + b }" })
     ));
-    assert!(matches!(
-        doc.blocks.as_slice().get(1),
-        Some(Block::CodeBlock { lang: None, code: "plain tilde fence" })
-    ));
+    assert!(matches!(doc.blocks.as_slice().get(1), Some(Block::CodeBlock { lang: None, code: "plain tilde fence" })));
     assert!(matches!(
         doc.blocks.as_slice().get(3),
         Some(Block::List { ordered: false, start: 1, items }) if items.len() == 2
@@ -80,7 +75,10 @@ plain tilde fence
     ));
 
     let html = to_html_in(src, MarkdownLimits::SHIPPED, h.alloc()).expect("html");
-    assert!(html.as_str().contains("<pre><code class=\"language-rust\">fn add(a: u32, b: u32) -&gt; u32 { a + b }</code></pre>\n"));
+    assert!(
+        html.as_str()
+            .contains("<pre><code class=\"language-rust\">fn add(a: u32, b: u32) -&gt; u32 { a + b }</code></pre>\n")
+    );
     assert!(html.as_str().contains("<blockquote><p>Quote line one\nQuote line two</p></blockquote>\n"));
     assert!(html.as_str().contains("<ul>\n<li>apple</li>\n<li>banana</li>\n</ul>\n"));
     assert!(html.as_str().contains("<ol start=\"3\">\n<li>third</li>\n<li>fourth</li>\n</ol>\n"));
@@ -203,10 +201,7 @@ fn enforces_markdown_limits() {
     ));
 
     let tiny_blocks = MarkdownLimits { most_bytes: 1024, most_blocks: 1, most_inlines: 100 };
-    assert!(matches!(
-        parse_in("# A\n\n# B\n", tiny_blocks, h.alloc()),
-        Err(MarkdownError::TooManyBlocks { limit: 1 })
-    ));
+    assert!(matches!(parse_in("# A\n\n# B\n", tiny_blocks, h.alloc()), Err(MarkdownError::TooManyBlocks { limit: 1 })));
 
     let tiny_inlines = MarkdownLimits { most_bytes: 1024, most_blocks: 100, most_inlines: 2 };
     assert!(matches!(
@@ -251,9 +246,7 @@ fn property_hostile_markdown_obeys_limits_escapes_script_and_strips_ansi() {
         let count = usize::try_from(tape.int_in(0..=16, "count")).unwrap_or(0);
         let mut src = OwnString::new_in(h.alloc());
         for _ in 0..count {
-            let idx =
-                usize::try_from(tape.below(u64::try_from(TOKENS.len()).unwrap_or(1), "tok"))
-                    .unwrap_or(0);
+            let idx = usize::try_from(tape.below(u64::try_from(TOKENS.len()).unwrap_or(1), "tok")).unwrap_or(0);
             src.push_str(TOKENS[idx]);
         }
         if tape.coin("inject_script") {
@@ -265,35 +258,23 @@ fn property_hostile_markdown_obeys_limits_escapes_script_and_strips_ansi() {
             Ok(doc) => {
                 if doc.blocks.len() > limits.most_blocks {
                     return Err(Broke::Oracle(
-                        format_in!(
-                            h.alloc(),
-                            "blocks {} > limit {}",
-                            doc.blocks.len(),
-                            limits.most_blocks
-                        )
-                        .as_str()
-                        .into(),
+                        format_in!(h.alloc(), "blocks {} > limit {}", doc.blocks.len(), limits.most_blocks)
+                            .as_str()
+                            .into(),
                     ));
                 }
                 if doc.inlines.len() > limits.most_inlines {
                     return Err(Broke::Oracle(
-                        format_in!(
-                            h.alloc(),
-                            "inlines {} > limit {}",
-                            doc.inlines.len(),
-                            limits.most_inlines
-                        )
-                        .as_str()
-                        .into(),
+                        format_in!(h.alloc(), "inlines {} > limit {}", doc.inlines.len(), limits.most_inlines)
+                            .as_str()
+                            .into(),
                     ));
                 }
                 let mut html = OwnString::new_in(h.alloc());
                 doc.render_html_into(&mut html).expect("render html");
                 if html.as_str().contains("<script") {
                     return Err(Broke::Oracle(
-                        format_in!(h.alloc(), "unescaped <script in HTML: {:?}", html.as_str())
-                            .as_str()
-                            .into(),
+                        format_in!(h.alloc(), "unescaped <script in HTML: {:?}", html.as_str()).as_str().into(),
                     ));
                 }
                 let mut ansi = OwnString::new_in(h.alloc());
@@ -301,9 +282,7 @@ fn property_hostile_markdown_obeys_limits_escapes_script_and_strips_ansi() {
                 let stripped = strip_in(ansi.as_str(), h.alloc()).expect("strip");
                 if has_ansi(stripped.as_str()) {
                     return Err(Broke::Oracle(
-                        format_in!(h.alloc(), "ANSI remained after strip: {:?}", stripped.as_str())
-                            .as_str()
-                            .into(),
+                        format_in!(h.alloc(), "ANSI remained after strip: {:?}", stripped.as_str()).as_str().into(),
                     ));
                 }
             }
@@ -313,9 +292,7 @@ fn property_hostile_markdown_obeys_limits_escapes_script_and_strips_ansi() {
                 | MarkdownError::TooManyInlines { .. },
             ) => {}
             Err(MarkdownError::Alloc(why)) => {
-                return Err(Broke::Oracle(
-                    format_in!(h.alloc(), "unexpected alloc error: {why}").as_str().into(),
-                ));
+                return Err(Broke::Oracle(format_in!(h.alloc(), "unexpected alloc error: {why}").as_str().into()));
             }
         }
         Ok(())
@@ -336,9 +313,7 @@ fn the_oracle_catches_unescaped_html_script_tag() {
         doc.render_html_into_planted(&mut html, plant).expect("render");
         if html.as_str().contains("<script") {
             return Err(Broke::Oracle(
-                format_in!(h.alloc(), "unescaped <script leaked: {:?}", html.as_str())
-                    .as_str()
-                    .into(),
+                format_in!(h.alloc(), "unescaped <script leaked: {:?}", html.as_str()).as_str().into(),
             ));
         }
         Ok(())

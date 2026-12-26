@@ -24,9 +24,9 @@ use super::fs::{arg, owned};
 use super::probe::{Fact, HashStep, KernelFacts, Presence, RingFutex, ensure_private_hash};
 use super::task::fstatat;
 use super::{
-    AtFlags, CloneArgs, CloneFlags, Cloned, MapFlags, OpenFlags, OpenHow, OwnedFd, Prot, RWF_ATOMIC,
-    Resolve, StatxMask, clone3_process, futex_wait_bitset, futex_wake, getdents64, kill, mmap, munmap,
-    nr, openat, openat2, pread, pwrite, pwrite_flagged, raw, statx,
+    AtFlags, CloneArgs, CloneFlags, Cloned, MapFlags, OpenFlags, OpenHow, OwnedFd, Prot, RWF_ATOMIC, Resolve,
+    StatxMask, clone3_process, futex_wait_bitset, futex_wake, getdents64, kill, mmap, munmap, nr, openat, openat2,
+    pread, pwrite, pwrite_flagged, raw, statx,
 };
 use crate::{Errno, Fd, Path, Timespec};
 
@@ -143,14 +143,7 @@ pub fn futex_waitv(words: &[Watched<'_>], at: Option<Timespec>) -> Result<usize,
     // `u32` of this process the kernel only reads; the timespec (null for none) is
     // a live local; the kernel keeps no pointer after the call.
     raw::check(unsafe {
-        raw::syscall5(
-            nr::FUTEX_WAITV,
-            waiters.as_ptr().expose_provenance(),
-            words.len(),
-            0,
-            timeout,
-            CLOCK_MONOTONIC,
-        )
+        raw::syscall5(nr::FUTEX_WAITV, waiters.as_ptr().expose_provenance(), words.len(), 0, timeout, CLOCK_MONOTONIC)
     })
 }
 
@@ -887,7 +880,14 @@ impl ResidentPages {
     /// The resident pages of `file` from byte `at` (a multiple of `page`) for `len` bytes
     /// (more than 0). `held` is the mapping form's room, a byte a page (unused by the other);
     /// too small is [`Errno::Inval`]. `page` is the page size the auxiliary vector says.
-    pub fn count(self, file: Fd, at: u64, len: NonZeroUsize, page: NonZeroUsize, held: &mut [u8]) -> Result<u64, Errno> {
+    pub fn count(
+        self,
+        file: Fd,
+        at: u64,
+        len: NonZeroUsize,
+        page: NonZeroUsize,
+        held: &mut [u8],
+    ) -> Result<u64, Errno> {
         if at.checked_rem(raw::wide(page.get())) != Some(0) {
             return Err(Errno::Inval);
         }
@@ -918,7 +918,9 @@ impl ResidentPages {
                 {
                     return Err(Errno::Inval);
                 }
-                let pages = len.get().checked_sub(1)
+                let pages = len
+                    .get()
+                    .checked_sub(1)
                     .and_then(|last| last.checked_div(p))
                     .and_then(|index| index.checked_add(1))
                     .ok_or(Errno::Overflow)?;

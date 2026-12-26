@@ -38,13 +38,13 @@ use core::fmt;
 
 use blaze_core::{Done, Effect, IoError, RECV_MOST};
 
-use blaze_stop::Stopped;
 use blaze_runtime::{
     cx::Cx,
     io::Io,
     mem::Bytes,
     pending::{self, Pending},
 };
+use blaze_stop::Stopped;
 
 /// The planted bug of the read's test (`tests/input.bl`): the bytes kept are the slot asked
 /// for, not the count read, so a short read leaves zeros after what came. Only the test that
@@ -77,7 +77,9 @@ impl fmt::Display for InError {
         match &self.why {
             InWhy::Stopped(stopped) => write!(f, "blaze_input::In::read_into: standard input: {stopped}"),
             InWhy::Host(said) => write!(f, "blaze_input::In::read_into: standard input: the host refused: {}", said.0),
-            InWhy::Answered(done) => write!(f, "blaze_input::In::read_into: standard input: the driver answered {done:?}, not a read"),
+            InWhy::Answered(done) => {
+                write!(f, "blaze_input::In::read_into: standard input: the driver answered {done:?}, not a read")
+            }
         }
     }
 }

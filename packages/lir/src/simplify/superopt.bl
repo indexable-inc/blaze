@@ -21,15 +21,14 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::Alloc;
 
 use super::{
-    scratch_filled, scratch_vec,
-    SimplifyError,
-    mach_egraph::{EClass, UnionFind, reindex},
+    SimplifyError, at,
     dce::{NONE, apply_source_fixups, copy_with_source_fixups, dead},
-    at, idx_or_zero as to_idx, set_at, to_u32, trunc_u32, trunc_u64,
+    idx_or_zero as to_idx,
+    mach_egraph::{EClass, UnionFind, reindex},
+    scratch_filled, scratch_vec, set_at, to_u32, trunc_u32, trunc_u64,
 };
 use crate::{
-    GuardedVec,
-    Block, Flags, Func, Op, Ty, View,
+    Block, Flags, Func, GuardedVec, Op, Ty, View,
     arith::{binary, iconst_value, sext, unary, wide_value},
     verify,
 };
@@ -60,32 +59,17 @@ pub struct SuperoptOpts {
 impl SuperoptOpts {
     /// Default release/export superoptimizer configuration for Apple Silicon.
     pub const fn apple_silicon() -> Self {
-        Self {
-            microarch: AArch64MicroArch::AppleSilicon,
-            max_iters: 4,
-            max_enodes: 1024,
-            hot_only: false,
-        }
+        Self { microarch: AArch64MicroArch::AppleSilicon, max_iters: 4, max_enodes: 1024, hot_only: false }
     }
 
     /// Default release/export superoptimizer configuration for Graviton 4/5 (Neoverse V2/V3).
     pub const fn neoverse_v2() -> Self {
-        Self {
-            microarch: AArch64MicroArch::NeoverseV2,
-            max_iters: 4,
-            max_enodes: 1024,
-            hot_only: false,
-        }
+        Self { microarch: AArch64MicroArch::NeoverseV2, max_iters: 4, max_enodes: 1024, hot_only: false }
     }
 
     /// Default release/export superoptimizer configuration for x86-64 (EPYC Zen 5 / x86-64-v3).
     pub const fn x86_64_zen5() -> Self {
-        Self {
-            microarch: AArch64MicroArch::X86_64Zen5,
-            max_iters: 4,
-            max_enodes: 1024,
-            hot_only: false,
-        }
+        Self { microarch: AArch64MicroArch::X86_64Zen5, max_iters: 4, max_enodes: 1024, hot_only: false }
     }
 }
 
@@ -299,13 +283,7 @@ impl<'a, A: Allocator + Copy> EGraph<'a, A> {
         let mut merges = scratch_vec(0, self.classes.1);
         const MAX_REINDEX_PASSES: usize = 8;
         for _ in 0..MAX_REINDEX_PASSES {
-            reindex(
-                &mut self.uf,
-                &mut self.classes,
-                &mut self.owners,
-                &mut merges,
-                ENode::canonicalize,
-            );
+            reindex(&mut self.uf, &mut self.classes, &mut self.owners, &mut merges, ENode::canonicalize);
             if merges.is_empty() {
                 return true;
             }
@@ -658,7 +636,8 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<'_, A>) -> Option<u32> {
                                             let Some(comb) = eg.add(ENode::Binary(op, lhs, rhs), ty, bits) else {
                                                 break;
                                             };
-                                            if let Some(prod) = eg.add(ENode::Binary(Bin::Mul, comb, factor), ty, bits) {
+                                            if let Some(prod) = eg.add(ENode::Binary(Bin::Mul, comb, factor), ty, bits)
+                                            {
                                                 unions.push((cid_e, prod));
                                             }
                                         }
@@ -802,25 +781,24 @@ fn pure_op(op: Op, ty: Ty, flags: Flags, ptr_bits: u32) -> Option<(PureOp, u32)>
         Op::Param | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit | Op::Udiv | Op::Sdiv
         | Op::Urem | Op::Srem | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat
         | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow
-        | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow
-        | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::Select
-        | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp
-        | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum
-        | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt
-        | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze
-        | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr
-        | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load
-        | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore
-        | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle
-        | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
-        | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
+        | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Clz
+        | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::Select | Op::Zext | Op::Sext
+        | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast
+        | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum
+        | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
+        | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze | Op::Assume | Op::PtrAdd | Op::PtrAddr
+        | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr
+        | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
+        | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract
+        | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr
+        | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
         | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore
-        | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm
-        | Op::Project | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Jump | Op::Br
-        | Op::Switch | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke
-        | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled
-        | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard
-        | Op::GpuDeriv | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => return None,
+        | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project
+        | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return
+        | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall
+        | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier
+        | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery
+        | Op::DynAlloca | Op::StackSave | Op::StackRestore => return None,
     };
     Some((kind, bits))
 }
@@ -1042,10 +1020,7 @@ pub fn superopt_a64<A: Allocator + Copy>(
             with alloc = wave_alloc { hot_blocks.push(h) };
         }
         if !any_hot {
-            return Ok(SuperoptOutput {
-                func: view.to_func_in(alloc),
-                stats: SuperoptStats::default(),
-            });
+            return Ok(SuperoptOutput { func: view.to_func_in(alloc), stats: SuperoptStats::default() });
         }
     }
 
@@ -1141,7 +1116,10 @@ pub fn superopt_a64<A: Allocator + Copy>(
                 PureOp::IconstWide => {
                     let idx = to_idx(at(view.data, inst));
                     let w = to_idx(ty.const_words());
-                    let words = view.extra.get(idx..).and_then(|tail| tail.get(..w))
+                    let words = view
+                        .extra
+                        .get(idx..)
+                        .and_then(|tail| tail.get(..w))
                         .ok_or(SimplifyError::Refused { inst, what: "invalid wide constant" })?;
                     let v = trunc_u64(wide_value(words, bits)) & mask;
                     Some(ENode::Const(v))
@@ -1333,12 +1311,7 @@ mod tests {
         // Zero `Op::Mul` left in the function, strictly lower AArch64 cycle cost, exact evaluator equivalence!
         let alloc = TestHeap;
         let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);

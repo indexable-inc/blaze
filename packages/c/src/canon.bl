@@ -25,14 +25,14 @@ use blaze_format_core::declared::Reflected;
 use blaze_format_core::{Part, Placed, Record, SchemaHash, Slice, Writer, WriterOpts, schema_of};
 use blaze_hash::cap::Map;
 use blaze_ids::{ContentId, Hasher};
+use blaze_own::cap::Vec;
 use blaze_own::planted::{Planted, Plants};
 use blaze_own::{Alloc, DropWith, LinearGuard};
-use blaze_own::cap::Vec;
 
 use crate::model::{
     AbiRow, BaseRow, ConstRow, DeclKind, DeclsBuilder, EnumRow, FieldRow, FnRow, HeaderRow, MOST_DEPTH, MacroRow,
-    ModelError, Name, NamespaceRow, RecordRow, TypeId, TypeRow, TypedefRow, UnexpressedRow, UnitRow, VarRow,
-    count, tag,
+    ModelError, Name, NamespaceRow, RecordRow, TypeId, TypeRow, TypedefRow, UnexpressedRow, UnitRow, VarRow, count,
+    tag,
 };
 use crate::{NONE, at};
 
@@ -64,8 +64,7 @@ pub type DeclsRoot(
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<DeclsRoot>()
-        == 0
-            + ::core::mem::size_of::<Slice<u8>>()
+        == 0 + ::core::mem::size_of::<Slice<u8>>()
             + ::core::mem::size_of::<Slice<u32>>()
             + ::core::mem::size_of::<Slice<HeaderRow>>()
             + ::core::mem::size_of::<Slice<NamespaceRow>>()
@@ -95,212 +94,200 @@ impl blaze_format_core::declared::Declared for DeclsRoot {
         Part::Str("name_bytes"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("name_bytes");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field name_bytes",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field name_bytes",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<u8> as Record>::SCHEMA),
         Part::Str("name_ends"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("name_ends");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field name_ends",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field name_ends",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<u32> as Record>::SCHEMA),
         Part::Str("headers"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("headers");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field headers",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field headers",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<HeaderRow> as Record>::SCHEMA),
         Part::Str("namespaces"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("namespaces");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field namespaces",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field namespaces",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<NamespaceRow> as Record>::SCHEMA),
         Part::Str("types"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("types");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field types",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field types",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<TypeRow> as Record>::SCHEMA),
         Part::Str("type_lists"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("type_lists");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field type_lists",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field type_lists",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<u32> as Record>::SCHEMA),
         Part::Str("records"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("records");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field records",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field records",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<RecordRow> as Record>::SCHEMA),
         Part::Str("fields"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("fields");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field fields",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field fields",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<FieldRow> as Record>::SCHEMA),
         Part::Str("units"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("units");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field units",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field units",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<UnitRow> as Record>::SCHEMA),
         Part::Str("bases"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("bases");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field bases",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field bases",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<BaseRow> as Record>::SCHEMA),
         Part::Str("enums"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("enums");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field enums",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field enums",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<EnumRow> as Record>::SCHEMA),
         Part::Str("consts"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("consts");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field consts",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field consts",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<ConstRow> as Record>::SCHEMA),
         Part::Str("fns"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("fns");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field fns",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field fns",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<FnRow> as Record>::SCHEMA),
         Part::Str("name_lists"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("name_lists");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field name_lists",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field name_lists",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<u32> as Record>::SCHEMA),
         Part::Str("vars"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("vars");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field vars",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field vars",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<VarRow> as Record>::SCHEMA),
         Part::Str("typedefs"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("typedefs");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field typedefs",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field typedefs",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<TypedefRow> as Record>::SCHEMA),
         Part::Str("macros"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("macros");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field macros",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field macros",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<MacroRow> as Record>::SCHEMA),
         Part::Str("strings"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("strings");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field strings",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field strings",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<u8> as Record>::SCHEMA),
         Part::Str("unexpressed"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("unexpressed");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field unexpressed",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field unexpressed",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<Slice<UnexpressedRow> as Record>::SCHEMA),
         Part::Str("abi"),
         Part::U64({
             let offset = Reflected::<DeclsRoot>::offset::<{ Reflected::<DeclsRoot>::COUNT }>("abi");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field abi",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field abi",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<AbiRow as Record>::SCHEMA),
     ]);
 
-    type Layout = blaze_format_core::declared::Fields<
-        (Slice<u8>, (Slice<u32>, (Slice<HeaderRow>, (Slice<NamespaceRow>, (Slice<TypeRow>,
-            (Slice<u32>, (Slice<RecordRow>, (Slice<FieldRow>, (Slice<UnitRow>, (Slice<BaseRow>,
-                (Slice<EnumRow>, (Slice<ConstRow>, (Slice<FnRow>, (Slice<u32>, (Slice<VarRow>,
-                    (Slice<TypedefRow>, (Slice<MacroRow>, (Slice<u8>, (Slice<UnexpressedRow>,
-                        (AbiRow, ())))))))))))))))))))),
-    >;
+    type Layout = blaze_format_core::declared::Fields<(
+        Slice<u8>,
+        (
+            Slice<u32>,
+            (
+                Slice<HeaderRow>,
+                (
+                    Slice<NamespaceRow>,
+                    (
+                        Slice<TypeRow>,
+                        (
+                            Slice<u32>,
+                            (
+                                Slice<RecordRow>,
+                                (
+                                    Slice<FieldRow>,
+                                    (
+                                        Slice<UnitRow>,
+                                        (
+                                            Slice<BaseRow>,
+                                            (
+                                                Slice<EnumRow>,
+                                                (
+                                                    Slice<ConstRow>,
+                                                    (
+                                                        Slice<FnRow>,
+                                                        (
+                                                            Slice<u32>,
+                                                            (
+                                                                Slice<VarRow>,
+                                                                (
+                                                                    Slice<TypedefRow>,
+                                                                    (
+                                                                        Slice<MacroRow>,
+                                                                        (
+                                                                            Slice<u8>,
+                                                                            (Slice<UnexpressedRow>, (AbiRow, ())),
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )>;
 }
 
 const _: () = blaze_format_core::declared::assert_declared::<DeclsRoot>();
@@ -327,10 +314,7 @@ impl Plants for CanonPlant {}
 /// canonical, and for a function type its parameters' digest (the row's own list start is not
 /// part of what it is).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-type TypeKey(
-    row: TypeRow,
-    params: ContentId,
-)
+type TypeKey(row: TypeRow, params: ContentId)
 
 type Canon<'m, 'd, P>(
     model: &'m DeclsBuilder<'d>,
@@ -447,7 +431,8 @@ impl<'m, 'd, P: Planted<CanonPlant>> Canon<'m, 'd, P> {
                 row.a = *self.enum_map.get(at(row.a)).ok_or(ModelError::Dangling { what: "an enum", index: row.a })?;
             }
             tag::TYPEDEF => {
-                row.a = *self.typedef_map.get(at(row.a)).ok_or(ModelError::Dangling { what: "a typedef", index: row.a })?;
+                row.a =
+                    *self.typedef_map.get(at(row.a)).ok_or(ModelError::Dangling { what: "a typedef", index: row.a })?;
             }
             _ => {}
         }
@@ -520,7 +505,10 @@ fn sorted<T, K: Ord>(
 
 /// The record of `model`, in `alloc`. `plant` is [`blaze_own::planted::NoPlant`] but in a
 /// control.
-pub fn encode<'b>(model: &DeclsBuilder<'_>, move plant: impl Planted<CanonPlant>) -> Result<crate::RecordBytes<'b>, ModelError> using alloc: Alloc<'b> {
+pub fn encode<'b>(
+    model: &DeclsBuilder<'_>,
+    move plant: impl Planted<CanonPlant>,
+) -> Result<crate::RecordBytes<'b>, ModelError> using alloc: Alloc<'b> {
     let names = model.name_ends.len();
     // Names: sorted by text, each once.
     let mut name_order = crate::scoped(Vec::<u32>::with_capacity(names));
@@ -540,7 +528,12 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, move plant: impl Planted<CanonPlant>
             name_ends.push(count(name_bytes.len(), "name bytes")?);
             last = Some(text);
         }
-        assign(&mut name_map, *old, name_ends.len().checked_sub(1).and_then(crate::narrow).ok_or(too_large("names"))?, "names")?;
+        assign(
+            &mut name_map,
+            *old,
+            name_ends.len().checked_sub(1).and_then(crate::narrow).ok_or(too_large("names"))?,
+            "names",
+        )?;
     }
 
     // Headers: sorted by digest and root, each once.
@@ -557,7 +550,12 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, move plant: impl Planted<CanonPlant>
         if headers.last() != Some(&row) {
             headers.push(row);
         }
-        assign(&mut header_map, *old, headers.len().checked_sub(1).and_then(crate::narrow).ok_or(too_large("headers"))?, "headers")?;
+        assign(
+            &mut header_map,
+            *old,
+            headers.len().checked_sub(1).and_then(crate::narrow).ok_or(too_large("headers"))?,
+            "headers",
+        )?;
     }
 
     // Namespaces: by depth (a parent is made before its children), then by new parent and name.
@@ -567,8 +565,12 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, move plant: impl Planted<CanonPlant>
     for (k, row) in model.namespaces.iter().enumerate() {
         let d = match row.parent {
             NONE => 0,
-            parent => by_depth.get(at(parent)).ok_or(ModelError::Dangling { what: "a namespace", index: parent })?
-                .0.checked_add(1).ok_or(ModelError::TooDeep { ty: TypeId(NONE) })?,
+            parent => by_depth
+                .get(at(parent))
+                .ok_or(ModelError::Dangling { what: "a namespace", index: parent })?
+                .0
+                .checked_add(1)
+                .ok_or(ModelError::TooDeep { ty: TypeId(NONE) })?,
         };
         if d > MOST_DEPTH {
             return Err(ModelError::TooDeep { ty: TypeId(NONE) });
@@ -592,8 +594,9 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, move plant: impl Planted<CanonPlant>
         level_keys.sort_unstable();
         for &(parent, name, k) in level_keys.iter() {
             let new = match namespaces.last() {
-                Some(last) if last.parent == parent && last.name == name => namespaces.len().checked_sub(1)
-                    .and_then(crate::narrow).ok_or(too_large("namespaces"))?,
+                Some(last) if last.parent == parent && last.name == name => {
+                    namespaces.len().checked_sub(1).and_then(crate::narrow).ok_or(too_large("namespaces"))?
+                }
                 Some(_) | None => {
                     let index = count(namespaces.len(), "namespaces")?;
                     namespaces.push(NamespaceRow { name, parent });
@@ -608,18 +611,29 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, move plant: impl Planted<CanonPlant>
 
     // Named records, enums (anonymous ones by their first constant), typedefs.
     let named_records = crate::scoped(sorted(
-        &model.records, DeclKind::Record, |row| row.name, |row| Ok((ns(row.ns)?, nm(row.name)?)),
+        &model.records,
+        DeclKind::Record,
+        |row| row.name,
+        |row| Ok((ns(row.ns)?, nm(row.name)?)),
     )?);
-    let enum_order = crate::scoped(sorted(&model.enums, DeclKind::Enum, |row| row.name, |row| {
-        let first = if row.name == NONE && row.consts_len != 0 {
-            nm(lookup(&model.consts, row.consts_start, "an enum constant")?.name)?
-        } else {
-            NONE
-        };
-        Ok((ns(row.ns)?, nm(row.name)?, first))
-    })?);
+    let enum_order = crate::scoped(sorted(
+        &model.enums,
+        DeclKind::Enum,
+        |row| row.name,
+        |row| {
+            let first = if row.name == NONE && row.consts_len != 0 {
+                nm(lookup(&model.consts, row.consts_start, "an enum constant")?.name)?
+            } else {
+                NONE
+            };
+            Ok((ns(row.ns)?, nm(row.name)?, first))
+        },
+    )?);
     let typedef_order = crate::scoped(sorted(
-        &model.typedefs, DeclKind::Typedef, |row| row.name, |row| Ok((ns(row.ns)?, nm(row.name)?)),
+        &model.typedefs,
+        DeclKind::Typedef,
+        |row| row.name,
+        |row| Ok((ns(row.ns)?, nm(row.name)?)),
     )?);
     // Sort declarations with the definition first, then by place. Parameter
     // spelling breaks ties in the merge below.
@@ -632,9 +646,8 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, move plant: impl Planted<CanonPlant>
     if !plant.has(CanonPlant::FunctionsInBuilderOrder) {
         fn_order.sort_unstable();
     }
-    let var_order = crate::scoped(sorted(
-        &model.vars, DeclKind::Variable, |row| row.name, |row| Ok((ns(row.ns)?, nm(row.name)?)),
-    )?);
+    let var_order =
+        crate::scoped(sorted(&model.vars, DeclKind::Variable, |row| row.name, |row| Ok((ns(row.ns)?, nm(row.name)?)))?);
     let macro_order = crate::scoped(sorted(&model.macros, DeclKind::Macro, |row| row.name, |row| nm(row.name))?);
     let mut unexpressed_order = crate::scoped(Vec::with_capacity(model.unexpressed.len()));
     for (k, row) in model.unexpressed.iter().enumerate() {
@@ -706,11 +719,16 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, move plant: impl Planted<CanonPlant>
             c.record(row.owner)?;
         }
         c.drain()?;
-        if let (Some(prev), Some(&prev_ty), Some((prev_key, prev_place))) = (fn_kept.last_mut(), fn_types.last(), previous) {
+        if let (Some(prev), Some(&prev_ty), Some((prev_key, prev_place))) =
+            (fn_kept.last_mut(), fn_types.last(), previous)
+        {
             if prev_key == key {
                 let first = lookup(&model.fns, *prev, "a function")?;
-                let agree = prev_ty == ty && first.linkage == row.linkage && first.method == row.method
-                    && first.owner == row.owner && first.attrs == row.attrs;
+                let agree = prev_ty == ty
+                    && first.linkage == row.linkage
+                    && first.method == row.method
+                    && first.owner == row.owner
+                    && first.attrs == row.attrs;
                 // Sorted definition first: a second body is a second row with `body` 1.
                 if !agree || row.body == 1 {
                     return Err(ModelError::Redeclared { name: Name(row.name) });
@@ -766,7 +784,9 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, move plant: impl Planted<CanonPlant>
             f.name = opt(&c.name_map, f.name, "a name")?;
             f.ty = *c.type_memo.get(at(f.ty)).ok_or(ModelError::Dangling { what: "a type", index: f.ty })?;
             if f.unit != NONE {
-                f.unit = f.unit.checked_sub(row.units_start)
+                f.unit = f
+                    .unit
+                    .checked_sub(row.units_start)
                     .filter(|&unit| unit < row.units_len)
                     .and_then(|unit| units_start.checked_add(unit))
                     .ok_or(ModelError::Dangling { what: "a storage unit", index: f.unit })?;
@@ -775,7 +795,9 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, move plant: impl Planted<CanonPlant>
         }
         units.extend_from_slice(rows(&model.units, row.units_start, row.units_len, "units")?);
         for base in rows(&model.bases, row.bases_start, row.bases_len, "bases")? {
-            let record = *c.rec_map.get(at(base.record))
+            let record = *c
+                .rec_map
+                .get(at(base.record))
                 .ok_or(ModelError::Dangling { what: "a base record", index: base.record })?;
             bases.push(BaseRow { record, ..*base });
         }

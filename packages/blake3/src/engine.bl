@@ -172,13 +172,7 @@ impl Isa {
     /// Four lanes on NEON, eight on AVX2 and SSE2 and sixteen on AVX-512F.
     pub const fn default_degree(self) -> Degree {
         match self.kind {
-            IsaKind::Baseline => {
-                if cfg!(target_arch = "aarch64") {
-                    Degree::Four
-                } else {
-                    Degree::Eight
-                }
-            }
+            IsaKind::Baseline => if cfg!(target_arch = "aarch64") { Degree::Four } else { Degree::Eight },
             #[cfg(target_arch = "x86_64")]
             IsaKind::Avx2 => Degree::Eight,
             #[cfg(target_arch = "x86_64")]
@@ -189,13 +183,7 @@ impl Isa {
     /// AArch64 handles pairs in scalar registers. Other targets prefer vectors.
     pub const fn default_pair(self) -> Pair {
         match self.kind {
-            IsaKind::Baseline => {
-                if cfg!(target_arch = "aarch64") {
-                    Pair::Interleaved
-                } else {
-                    Pair::Lanes
-                }
-            }
+            IsaKind::Baseline => if cfg!(target_arch = "aarch64") { Pair::Interleaved } else { Pair::Lanes },
             #[cfg(target_arch = "x86_64")]
             IsaKind::Avx2 | IsaKind::Avx512 => Pair::Lanes,
         }

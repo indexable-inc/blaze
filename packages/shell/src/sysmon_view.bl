@@ -179,11 +179,8 @@ impl SysMonState {
         if !self.engine.tree_mode() {
             return;
         }
-        let Some((pid, has_children, collapsed, depth)) = self
-            .engine
-            .rows()
-            .get(self.selected_row)
-            .map(|r| (r.pid, r.has_children, r.collapsed, r.depth))
+        let Some((pid, has_children, collapsed, depth)) =
+            self.engine.rows().get(self.selected_row).map(|r| (r.pid, r.has_children, r.collapsed, r.depth))
         else {
             return;
         };
@@ -192,11 +189,7 @@ impl SysMonState {
             self.clamp_selection(visible_rows);
         } else if has_children
             && !collapsed
-            && self
-                .engine
-                .rows()
-                .get(self.selected_row + 1)
-                .is_some_and(|next| next.depth > depth)
+            && self.engine.rows().get(self.selected_row + 1).is_some_and(|next| next.depth > depth)
         {
             self.move_selection(1, visible_rows);
         }
@@ -210,11 +203,8 @@ impl SysMonState {
         if !self.engine.tree_mode() {
             return;
         }
-        let Some((pid, ppid, has_children, collapsed, depth)) = self
-            .engine
-            .rows()
-            .get(self.selected_row)
-            .map(|r| (r.pid, r.ppid, r.has_children, r.collapsed, r.depth))
+        let Some((pid, ppid, has_children, collapsed, depth)) =
+            self.engine.rows().get(self.selected_row).map(|r| (r.pid, r.ppid, r.has_children, r.collapsed, r.depth))
         else {
             return;
         };
@@ -222,10 +212,8 @@ impl SysMonState {
             self.engine.toggle_collapse(pid);
             self.clamp_selection(visible_rows);
         } else if depth > 0 {
-            let parent_idx = self.engine.rows()
-                .iter()
-                .take(self.selected_row)
-                .rposition(|r| r.pid == ppid || r.depth < depth);
+            let parent_idx =
+                self.engine.rows().iter().take(self.selected_row).rposition(|r| r.pid == ppid || r.depth < depth);
             if let Some(idx) = parent_idx {
                 self.select_row(idx, visible_rows);
             }
@@ -422,21 +410,10 @@ pub fn format_count_compact(n: u32) -> String {
 }
 
 /// Compute the number of process rows that fit in the monitor for a given height budget.
-pub fn visible_rows_for_height(
-    max_h: Option<f32>,
-    fullscreen: bool,
-    has_filter_bar: bool,
-) -> usize {
+pub fn visible_rows_for_height(max_h: Option<f32>, fullscreen: bool, has_filter_bar: bool) -> usize {
     let filter_h = if has_filter_bar { FILTER_H + FILTER_GAP } else { 0.0 };
-    let fixed_without_inspector = PAD_Y * 2.0
-        + HEADER_H
-        + HEADER_GAP
-        + CARDS_H
-        + CARDS_GAP
-        + filter_h
-        + TABLE_HEADER_H
-        + FOOTER_GAP
-        + FOOTER_H;
+    let fixed_without_inspector =
+        PAD_Y * 2.0 + HEADER_H + HEADER_GAP + CARDS_H + CARDS_GAP + filter_h + TABLE_HEADER_H + FOOTER_GAP + FOOTER_H;
     let fixed = fixed_without_inspector + INSPECTOR_GAP + INSPECTOR_H;
     let default_h = fixed + count_f32(INLINE_VISIBLE_ROWS) * ROW_H;
     let max_h = max_h.filter(|h| h.is_finite());
@@ -505,17 +482,7 @@ pub fn layout_sysmon_block(
     if fullscreen {
         scene.round_rect(x0, y0, eff_x1, y0 + total_h, 0.0, theme::BG_CANVAS, 0.0, [0.0; 4], clip_id);
     } else {
-        scene.round_rect(
-            x0,
-            y0,
-            eff_x1,
-            y0 + total_h,
-            outer_radius,
-            theme::BG_SURFACE,
-            1.0,
-            theme::LINE,
-            clip_id,
-        );
+        scene.round_rect(x0, y0, eff_x1, y0 + total_h, outer_radius, theme::BG_SURFACE, 1.0, theme::LINE, clip_id);
     }
 
     let inner_clip = intersect_clip(
@@ -561,46 +528,19 @@ pub fn layout_sysmon_block(
     let insp_y1 = footer_y0 - FOOTER_GAP;
     let insp_y0 = insp_y1 - INSPECTOR_H;
     let min_table_y1 = cur_y + TABLE_HEADER_H + ROW_H;
-    let show_inspector =
-        selected_row.is_some() && insp_y0 - INSPECTOR_GAP >= min_table_y1 && insp_y1 <= footer_y0;
+    let show_inspector = selected_row.is_some() && insp_y0 - INSPECTOR_GAP >= min_table_y1 && insp_y1 <= footer_y0;
 
-    let table_y1 = if show_inspector {
-        insp_y0 - INSPECTOR_GAP
-    } else {
-        (footer_y0 - FOOTER_GAP).max(min_table_y1)
-    };
+    let table_y1 = if show_inspector { insp_y0 - INSPECTOR_GAP } else { (footer_y0 - FOOTER_GAP).max(min_table_y1) };
     let rows_avail = layout_count((table_y1 - cur_y - TABLE_HEADER_H) / ROW_H).max(1);
     let table_visible_rows = if fullscreen { rows_avail } else { visible_rows.min(rows_avail) };
 
-    draw_process_table(
-        scene,
-        block_id,
-        state,
-        ix0,
-        cur_y,
-        ix1,
-        table_y1,
-        table_visible_rows,
-        m,
-        inner_clip,
-    );
+    draw_process_table(scene, block_id, state, ix0, cur_y, ix1, table_y1, table_visible_rows, m, inner_clip);
 
     // -------------------------------------------------------------------------
     // f. Selected-Process Inspector Bar
     // -------------------------------------------------------------------------
     if let Some(row) = selected_row.filter(|_| show_inspector) {
-        draw_selected_inspector(
-            scene,
-            block_id,
-            state,
-            row,
-            ix0,
-            insp_y0,
-            ix1,
-            insp_y1,
-            m,
-            inner_clip,
-        );
+        draw_selected_inspector(scene, block_id, state, row, ix0, insp_y0, ix1, insp_y1, m, inner_clip);
     }
 
     // -------------------------------------------------------------------------
@@ -711,7 +651,12 @@ fn draw_header_bar(
     // [Σ Cumul] / [Self] toggle pill (shown in tree mode; cumulative by default!)
     if tree {
         let (cum_label, cum_fg, cum_bg, cum_border) = if state.cumulative {
-            ("Σ Cumul", theme::rgb(0x96, 0xc2, 0xff), theme::rgba(0x58, 0x9d, 0xf6, 0.14), theme::rgba(0x58, 0x9d, 0xf6, 0.36))
+            (
+                "Σ Cumul",
+                theme::rgb(0x96, 0xc2, 0xff),
+                theme::rgba(0x58, 0x9d, 0xf6, 0.14),
+                theme::rgba(0x58, 0x9d, 0xf6, 0.36),
+            )
         } else {
             ("Self", theme::INK_3, theme::BG_CHIP, theme::LINE)
         };
@@ -781,9 +726,7 @@ fn draw_header_bar(
 
     // Muted summary strip ("312 procs · 2.1k thr · load 2.14 1.98 · up 4d 12h")
     if lx + 48.0 < left_max_x {
-        let [one_min, five_min, _] = state.engine.load_avg().map(|v| {
-            if v.is_finite() && v >= 0.0 { v } else { 0.0 }
-        });
+        let [one_min, five_min, _] = state.engine.load_avg().map(|v| if v.is_finite() && v >= 0.0 { v } else { 0.0 });
         let summary = format!(
             "{} procs · {} thr · load {:.2} {:.2} · up {}",
             state.engine.process_count(),
@@ -1043,11 +986,7 @@ fn draw_mem_card(
     let pct_w = m.measure_styled(&pct_str, TextFace::UiSmall, true);
     scene.ui_small(ix1 - pct_w, head_y + 2.0, pct_str, pct_color, true, false, cclip);
 
-    let gib_str = if total_bytes > 0 {
-        format!("{used_gib:.1} / {total_gib:.0} GiB")
-    } else {
-        "—".to_owned()
-    };
+    let gib_str = if total_bytes > 0 { format!("{used_gib:.1} / {total_gib:.0} GiB") } else { "—".to_owned() };
     let gib_w = m.measure_styled(&gib_str, TextFace::Ui, true);
     let gib_x = ix1 - pct_w - 6.0 - gib_w;
     if gib_x > ix0 + 30.0 {
@@ -1107,28 +1046,14 @@ fn draw_mem_card(
         let pill_w = sw_w + 8.0;
         let px0 = ix1 - pill_w;
         if px0 > ix0 + 70.0 {
-            scene.round_rect(
-                px0,
-                leg_y - 1.0,
-                ix1,
-                leg_y + 13.0,
-                3.5,
-                AMBER_BG,
-                0.75,
-                AMBER_BORDER,
-                cclip,
-            );
+            scene.round_rect(px0, leg_y - 1.0, ix1, leg_y + 13.0, 3.5, AMBER_BG, 0.75, AMBER_BORDER, cclip);
             scene.ui_small(px0 + 4.0, leg_y, swap_str, AMBER, true, false, cclip);
             leg_limit_x = px0 - 6.0;
         }
     }
 
-    let legend_items: [(&str, [f32; 4]); 4] = [
-        ("App", MEM_APP),
-        ("Wired", MEM_WIRED),
-        ("Comp", MEM_COMP),
-        ("Cache", MEM_CACHED),
-    ];
+    let legend_items: [(&str, [f32; 4]); 4] =
+        [("App", MEM_APP), ("Wired", MEM_WIRED), ("Comp", MEM_COMP), ("Cache", MEM_CACHED)];
     let mut lx = ix0;
     let dot_cy = leg_y + m.line_h(TextFace::UiSmall) * 0.45;
     for (name, col) in legend_items {
@@ -1253,17 +1178,7 @@ fn draw_sparkline(
                     let oh = (inner_h * ov_frac).max(2.0);
                     let oy = (base_y - oh).max(y0 + pad_y);
                     let ov_col = theme::with_alpha(overlay_color, 0.82);
-                    scene.round_rect(
-                        bx0,
-                        oy,
-                        bx1,
-                        (oy + 1.8).min(base_y),
-                        0.8,
-                        ov_col,
-                        0.0,
-                        [0.0; 4],
-                        plot_clip,
-                    );
+                    scene.round_rect(bx0, oy, bx1, (oy + 1.8).min(base_y), 0.8, ov_col, 0.0, [0.0; 4], plot_clip);
                 }
             }
         }
@@ -1302,15 +1217,7 @@ fn draw_filter_bar(
     if state.filter_input.is_empty() {
         scene.ui_small(lx, ty, "filter…", theme::INK_4, false, false, fclip);
         if state.filter_focused {
-            scene.over_round_rect(
-                lx,
-                y0 + 5.0,
-                lx + 1.5,
-                y0 + h - 5.0,
-                0.75,
-                theme::MATCH_HIGHLIGHT,
-                fclip,
-            );
+            scene.over_round_rect(lx, y0 + 5.0, lx + 1.5, y0 + h - 5.0, 0.75, theme::MATCH_HIGHLIGHT, fclip);
         }
     } else {
         let max_chars = layout_count((count_x - 10.0 - lx) / m.cw.max(4.0)).max(1);
@@ -1319,15 +1226,7 @@ fn draw_filter_bar(
         scene.text(lx, text_ty, shown, theme::INK_1, false, false, fclip);
         if state.filter_focused {
             let cx = (lx + shown_w + 1.0).min(count_x - 6.0);
-            scene.over_round_rect(
-                cx,
-                y0 + 5.0,
-                cx + 1.5,
-                y0 + h - 5.0,
-                0.75,
-                theme::MATCH_HIGHLIGHT,
-                fclip,
-            );
+            scene.over_round_rect(cx, y0 + 5.0, cx + 1.5, y0 + h - 5.0, 0.75, theme::MATCH_HIGHLIGHT, fclip);
         }
     }
 }
@@ -1494,11 +1393,7 @@ fn draw_process_table(
     let body_clip = intersect_clip(scene, tclip, x0 + 1.0, rows_y0, x1 - 1.0, y1 - 1.0, 0.0);
 
     if rows.is_empty() {
-        let msg = if !state.filter_input.is_empty() {
-            "No processes match filter"
-        } else {
-            "Collecting telemetry…"
-        };
+        let msg = if !state.filter_input.is_empty() { "No processes match filter" } else { "Collecting telemetry…" };
         let mw = m.measure(msg, TextFace::UiSmall);
         let my = center_text_y(rows_y0, (y1 - rows_y0).max(ROW_H), m.line_h(TextFace::UiSmall));
         scene.ui_small(x0 + (x1 - x0 - mw) * 0.5, my, msg, theme::INK_4, false, false, body_clip);
@@ -1543,17 +1438,7 @@ fn draw_process_table(
                 body_clip,
             );
         } else if vis_i % 2 == 1 {
-            scene.round_rect(
-                x0 + 1.0,
-                ry0,
-                content_x1 - 1.0,
-                ry1,
-                0.0,
-                ZEBRA_BG,
-                0.0,
-                [0.0; 4],
-                body_clip,
-            );
+            scene.round_rect(x0 + 1.0, ry0, content_x1 - 1.0, ry1, 0.0, ZEBRA_BG, 0.0, [0.0; 4], body_clip);
         }
 
         // Whole row click target (pushed before chevron so chevron takes priority)
@@ -1564,19 +1449,7 @@ fn draw_process_table(
         );
 
         // Process column (tree prefix + collapse chevron + icon + name + collapsed child badge)
-        draw_process_cell(
-            scene,
-            block_id,
-            row,
-            tree_mode,
-            selected,
-            proc_x0,
-            proc_x1,
-            ry0,
-            ry1,
-            m,
-            body_clip,
-        );
+        draw_process_cell(scene, block_id, row, tree_mode, selected, proc_x0, proc_x1, ry0, ry1, m, body_clip);
 
         // Show cumulative subtree CPU %, GPU %, and Memory on parent rows by default in tree mode
         // (and always when collapsed), so app trees immediately reflect their true combined footprint!
@@ -1717,11 +1590,8 @@ fn draw_process_cell(
     // Pixel-snapped GPU vector tree guides + crisp disclosure chevron
     if tree_mode {
         let guide_col = theme::rgba(0xff, 0xff, 0xff, 0.13);
-        let active_guide_col = if selected {
-            theme::rgba(0x7c, 0xb7, 0xff, 0.42)
-        } else {
-            theme::rgba(0xff, 0xff, 0xff, 0.17)
-        };
+        let active_guide_col =
+            if selected { theme::rgba(0x7c, 0xb7, 0xff, 0.42) } else { theme::rgba(0xff, 0xff, 0xff, 0.17) };
         let chev_col = if selected { theme::INK_1 } else { theme::INK_2 };
 
         let depth = usize::from(row.depth).min(TREE_MAX_VISUAL_DEPTH);
@@ -1741,73 +1611,23 @@ fn draw_process_cell(
         if depth >= 1 {
             let sx = stem_x(depth - 1);
             if row.is_last_sibling {
-                scene.round_rect(
-                    sx - 0.5,
-                    ry0,
-                    sx + 0.5,
-                    cy + 0.5,
-                    0.0,
-                    active_guide_col,
-                    0.0,
-                    [0.0; 4],
-                    pclip,
-                );
+                scene.round_rect(sx - 0.5, ry0, sx + 0.5, cy + 0.5, 0.0, active_guide_col, 0.0, [0.0; 4], pclip);
             } else if selected {
-                scene.round_rect(
-                    sx - 0.5,
-                    ry0,
-                    sx + 0.5,
-                    cy + 0.5,
-                    0.0,
-                    active_guide_col,
-                    0.0,
-                    [0.0; 4],
-                    pclip,
-                );
-                scene.round_rect(
-                    sx - 0.5,
-                    cy + 0.5,
-                    sx + 0.5,
-                    ry1,
-                    0.0,
-                    guide_col,
-                    0.0,
-                    [0.0; 4],
-                    pclip,
-                );
+                scene.round_rect(sx - 0.5, ry0, sx + 0.5, cy + 0.5, 0.0, active_guide_col, 0.0, [0.0; 4], pclip);
+                scene.round_rect(sx - 0.5, cy + 0.5, sx + 0.5, ry1, 0.0, guide_col, 0.0, [0.0; 4], pclip);
             } else {
                 scene.round_rect(sx - 0.5, ry0, sx + 0.5, ry1, 0.0, guide_col, 0.0, [0.0; 4], pclip);
             }
 
             let branch_x1 = if row.has_children { my_x - 6.5 } else { my_x + 5.0 };
             if branch_x1 > sx - 0.5 {
-                scene.round_rect(
-                    sx - 0.5,
-                    cy - 0.5,
-                    branch_x1,
-                    cy + 0.5,
-                    0.0,
-                    active_guide_col,
-                    0.0,
-                    [0.0; 4],
-                    pclip,
-                );
+                scene.round_rect(sx - 0.5, cy - 0.5, branch_x1, cy + 0.5, 0.0, active_guide_col, 0.0, [0.0; 4], pclip);
             }
         }
 
         // Parent-to-child drop connector (meets first child's ry0 with zero vertical gap)
         if row.has_children && !row.collapsed {
-            scene.round_rect(
-                my_x - 0.5,
-                cy + 6.0,
-                my_x + 0.5,
-                ry1,
-                0.0,
-                guide_col,
-                0.0,
-                [0.0; 4],
-                pclip,
-            );
+            scene.round_rect(my_x - 0.5, cy + 6.0, my_x + 0.5, ry1, 0.0, guide_col, 0.0, [0.0; 4], pclip);
         }
 
         // Crisp GPU vector disclosure chevron + hit target
@@ -1835,10 +1655,7 @@ fn draw_process_cell(
     let icon_size = 16.0;
     let icon_y = ry0 + (ROW_H - icon_size) * 0.5;
     if cx + icon_size < x1 {
-        let app_icon = row
-            .app_bundle_path
-            .as_deref()
-            .and_then(crate::sysmon_driver::lookup_or_cache_app_icon);
+        let app_icon = row.app_bundle_path.as_deref().and_then(crate::sysmon_driver::lookup_or_cache_app_icon);
         if let Some(icon_path) = app_icon {
             scene.image(cx, icon_y, icon_size, icon_size, icon_path, pclip);
         } else if let Some(svg_name) = fallback_svg_icon_for_process(row.name.as_str()) {
@@ -1855,9 +1672,7 @@ fn draw_process_cell(
     } else {
         None
     };
-    let badge_reserve = child_badge
-        .as_deref()
-        .map_or(0.0, |b| m.measure_styled(b, TextFace::UiSmall, true) + 14.0);
+    let badge_reserve = child_badge.as_deref().map_or(0.0, |b| m.measure_styled(b, TextFace::UiSmall, true) + 14.0);
 
     let name_avail_w = (x1 - cx - badge_reserve - 2.0).max(16.0);
     let avg_char_w = (m.cw * 0.85).max(4.5);
@@ -1881,15 +1696,7 @@ fn draw_process_cell(
     }
 }
 
-fn draw_process_glyph_badge(
-    scene: &mut Scene,
-    name: &str,
-    x: f32,
-    y: f32,
-    size: f32,
-    m: CellMetrics,
-    clip_id: u32,
-) {
+fn draw_process_glyph_badge(scene: &mut Scene, name: &str, x: f32, y: f32, size: f32, m: CellMetrics, clip_id: u32) {
     let inset = 0.5;
     scene.round_rect(
         x + inset,
@@ -1902,11 +1709,7 @@ fn draw_process_glyph_badge(
         theme::LINE,
         clip_id,
     );
-    let ch = name
-        .chars()
-        .find(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_uppercase())
-        .unwrap_or('·');
+    let ch = name.chars().find(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).unwrap_or('·');
     let mut buf = [0u8; 4];
     let s = ch.encode_utf8(&mut buf);
     let tw = m.measure_styled(s, TextFace::UiSmall, true);
@@ -2024,10 +1827,7 @@ fn draw_selected_inspector(
     let icon_size = 14.0;
     let icon_y = line1_y0 + (line1_h - icon_size) * 0.5;
     if lx + icon_size < line1_max_x {
-        let app_icon = row
-            .app_bundle_path
-            .as_deref()
-            .and_then(crate::sysmon_driver::lookup_or_cache_app_icon);
+        let app_icon = row.app_bundle_path.as_deref().and_then(crate::sysmon_driver::lookup_or_cache_app_icon);
         if let Some(icon_path) = app_icon {
             scene.image(lx, icon_y, icon_size, icon_size, icon_path, l1_clip);
         } else if let Some(svg_name) = fallback_svg_icon_for_process(row.name.as_str()) {
@@ -2115,17 +1915,10 @@ fn draw_selected_inspector(
         cmd_max_x = (cwd_x - 10.0).max(ix0 + 40.0);
     }
 
-    let cached_cmd = state
-        .cached_cmdline
-        .as_ref()
-        .and_then(|(p, cmd)| (*p == row.pid && !cmd.is_empty()).then_some(cmd.as_str()));
-    let cmd_raw = cached_cmd.unwrap_or_else(|| {
-        if !row.exe_path.is_empty() {
-            row.exe_path.as_str()
-        } else {
-            row.name.as_str()
-        }
-    });
+    let cached_cmd =
+        state.cached_cmdline.as_ref().and_then(|(p, cmd)| (*p == row.pid && !cmd.is_empty()).then_some(cmd.as_str()));
+    let cmd_raw =
+        cached_cmd.unwrap_or_else(|| if !row.exe_path.is_empty() { row.exe_path.as_str() } else { row.name.as_str() });
     let cmd_avail_w = (cmd_max_x - ix0).max(24.0);
     let cmd_clip = intersect_clip(scene, iclip, ix0, line2_y0, cmd_max_x, line2_y0 + line2_h, 0.0);
     let cmd_max_chars = layout_count(cmd_avail_w / (m.cw * 0.80).max(4.5)).max(4);
@@ -2148,9 +1941,7 @@ fn draw_footer_bar(
 
     if let Some((pid, ref name)) = state.confirm_kill {
         scene.round_rect(x0, y0, x1, y0 + h, 6.0, KILL_BG, 1.0, KILL_BORDER, fclip);
-        let prompt = format!(
-            "Terminate {name} (PID {pid})?  [y] SIGTERM · [K] SIGKILL · [Esc] cancel"
-        );
+        let prompt = format!("Terminate {name} (PID {pid})?  [y] SIGTERM · [K] SIGKILL · [Esc] cancel");
         scene.ui_small(x0 + 10.0, ty, prompt, theme::DANGER, true, false, fclip);
     } else if let Some(ref msg) = state.status_msg {
         scene.round_rect(x0, y0, x1, y0 + h, 6.0, theme::BG_CHIP, 1.0, theme::LINE, fclip);
@@ -2208,10 +1999,8 @@ fn fallback_svg_icon_for_process(name: &str) -> Option<&'static str> {
         }
         return Some("rust_dark");
     }
-    if matches!(
-        lower.as_str(),
-        "zsh" | "bash" | "sh" | "fish" | "nu" | "tmux" | "screen" | "ssh" | "sshd" | "login"
-    ) || lower.contains("terminal")
+    if matches!(lower.as_str(), "zsh" | "bash" | "sh" | "fish" | "nu" | "tmux" | "screen" | "ssh" | "sshd" | "login")
+        || lower.contains("terminal")
         || lower.contains("shell")
     {
         return Some("shell_dark");
@@ -2234,15 +2023,7 @@ fn fallback_svg_icon_for_process(name: &str) -> Option<&'static str> {
     None
 }
 
-fn intersect_clip(
-    scene: &mut Scene,
-    parent_clip: u32,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    radius: f32,
-) -> u32 {
+fn intersect_clip(scene: &mut Scene, parent_clip: u32, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32) -> u32 {
     if let Some(parent) = scene.clips.get(usize::try_from(parent_clip).unwrap_or(usize::MAX)) {
         let [left, top, right, bottom] = parent.rect;
         let cx0 = x0.max(left);
@@ -2261,13 +2042,13 @@ fn intersect_clip(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        BlockId, CellMetrics, HitAction, INLINE_VISIBLE_ROWS, ProcessMetric, Scene, SortColumn,
-        SysMonState, draw_metric_cell, format_count_compact, format_iec_bytes,
-        format_uptime, layout_sysmon_block, theme, visible_rows_for_height,
-    };
     #[cfg(target_pointer_width = "64")]
     use super::count_f32;
+    use super::{
+        BlockId, CellMetrics, HitAction, INLINE_VISIBLE_ROWS, ProcessMetric, Scene, SortColumn, SysMonState,
+        draw_metric_cell, format_count_compact, format_iec_bytes, format_uptime, layout_sysmon_block, theme,
+        visible_rows_for_height,
+    };
 
     #[test]
     fn large_counts_round_once_across_byte_boundaries() {
@@ -2393,12 +2174,7 @@ mod tests {
             timestamp_ns: 1,
             wall_time_secs: u64::MAX,
             cores: cap::Vec::new(),
-            mem: RawMemSample {
-                total_bytes: 1,
-                app_bytes: u64::MAX,
-                wired_bytes: u64::MAX,
-                ..RawMemSample::default()
-            },
+            mem: RawMemSample { total_bytes: 1, app_bytes: u64::MAX, wired_bytes: u64::MAX, ..RawMemSample::default() },
             gpu,
             processes: cap::Vec::new(),
             load_avg: [f32::NAN, f32::INFINITY, 0.0],
@@ -2406,8 +2182,16 @@ mod tests {
         });
         let mut scene = Scene::new();
         let height = layout_sysmon_block(
-            &mut scene, BlockId(42), &st, 0.0, 0.0, 2048.0, Some(f32::INFINITY),
-            CellMetrics::default(), 0, true,
+            &mut scene,
+            BlockId(42),
+            &st,
+            0.0,
+            0.0,
+            2048.0,
+            Some(f32::INFINITY),
+            CellMetrics::default(),
+            0,
+            true,
         );
         assert!(height.is_finite());
         assert!(scene.rects.iter().all(|r| r.rect.iter().all(|v| v.is_finite())));
@@ -2421,8 +2205,15 @@ mod tests {
     fn missing_memory_total_leaves_process_bar_empty() {
         let mut scene = Scene::new();
         draw_metric_cell(
-            &mut scene, ProcessMetric::Memory(1024, 0), 0.0, 128.0, 0.0, 0.0,
-            true, CellMetrics::default(), 0,
+            &mut scene,
+            ProcessMetric::Memory(1024, 0),
+            0.0,
+            128.0,
+            0.0,
+            0.0,
+            true,
+            CellMetrics::default(),
+            0,
         );
         assert_eq!(scene.text_runs[0].text, "1.0 KiB");
         assert_eq!(scene.rects.len(), 1);
@@ -2457,12 +2248,7 @@ mod tests {
         let make_snap = |ts_ns: u64, tick: u64| with alloc = alloc {
             let mut cores = cap::Vec::new();
             for i in 0..8 {
-                cores.push(CoreTicks {
-                    user: 100 * tick + i * 5,
-                    system: 40 * tick,
-                    idle: 200 * tick,
-                    nice: 0,
-                });
+                cores.push(CoreTicks { user: 100 * tick + i * 5, system: 40 * tick, idle: 200 * tick, nice: 0 });
             }
             let mut procs = cap::Vec::new();
             // Parent app process (pid 100) + 15 child helpers (pid 101..=115)
@@ -2471,9 +2257,7 @@ mod tests {
                 ppid: 1,
                 uid: 501,
                 name: cap::String::from_str("Google Chrome"),
-                exe_path: cap::String::from_str(
-                    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                ),
+                exe_path: cap::String::from_str("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
                 cwd: cap::String::from_str("/Volumes/Projects/blaze"),
                 app_bundle_path: None,
                 cpu_time_ns: 250_000_000 * tick,
@@ -2559,30 +2343,22 @@ mod tests {
         // Render inline card and verify height + key hit regions + inspector text.
         let mut scene = Scene::new();
         let bid = BlockId(42);
-        let h = layout_sysmon_block(
-            &mut scene,
-            bid,
-            &st,
-            16.0,
-            40.0,
-            960.0,
-            None,
-            CellMetrics::default(),
-            0,
-            false,
-        );
+        let h = layout_sysmon_block(&mut scene, bid, &st, 16.0, 40.0, 960.0, None, CellMetrics::default(), 0, false);
         assert!((545.0..=590.0).contains(&h), "inline height should be ~568px, got {h}");
         assert!(scene.hit_regions.iter().any(|r| r.action == HitAction::SysMonToggleTree(bid)));
         assert!(scene.hit_regions.iter().any(|r| r.action == HitAction::SysMonTogglePause(bid)));
         assert!(scene.hit_regions.iter().any(|r| r.action == HitAction::SysMonRequestKill(bid)));
         assert!(scene.hit_regions.iter().any(|r| r.action == HitAction::TogglePtyFullscreen));
         assert!(scene.hit_regions.iter().any(|r| r.action == HitAction::SysMonClose(bid)));
-        assert!(scene.hit_regions.iter().any(|r| {
-            r.action == HitAction::SysMonSort { block: bid, col: SortColumn::Gpu.as_u8() }
-        }));
-        assert!(scene.hit_regions.iter().any(|r| {
-            r.action == HitAction::SysMonToggleCollapse { block: bid, pid: 100 }
-        }));
+        assert!(
+            scene
+                .hit_regions
+                .iter()
+                .any(|r| { r.action == HitAction::SysMonSort { block: bid, col: SortColumn::Gpu.as_u8() } })
+        );
+        assert!(
+            scene.hit_regions.iter().any(|r| { r.action == HitAction::SysMonToggleCollapse { block: bid, pid: 100 } })
+        );
         assert!(scene.text_runs.iter().any(|t| t.text.contains("Apple M5 Max")));
         assert!(scene.text_runs.iter().any(|t| t.text.contains("Activity & GPU")));
         assert!(scene.text_runs.iter().any(|t| t.text.contains("PID 100")));

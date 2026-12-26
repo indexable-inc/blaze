@@ -35,12 +35,19 @@ impl Search {
     pub fn edit(&mut self, e: Edit<'_>) -> bool {
         let before = self.query.len();
         match e {
-            Edit::Type(s) => self.query.extend(s.chars().filter(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c))),
+            Edit::Type(s) => {
+                self.query.extend(s.chars().filter(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c)))
+            }
             Edit::Erase => {
                 self.query.pop();
             }
             Edit::EraseWord => {
-                let cut = self.query.trim_end().char_indices().rfind(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
+                let cut = self
+                    .query
+                    .trim_end()
+                    .char_indices()
+                    .rfind(|(_, c)| c.is_whitespace())
+                    .map_or(0, |(i, c)| i + c.len_utf8());
                 self.query.truncate(cut);
             }
             Edit::Clear => self.query.clear(),

@@ -1,0 +1,183 @@
+//! HOLES: drilled into a part from a face, plain, counterbored or countersunk, one or many.
+//!
+//! A hole is said the way a drawing says it: where on the face, which way the face looks, how
+//! wide, how deep, what head it takes. The cutter's length, its overshoot above the face and its
+//! placement follow from that. A hole that starts off the face, or points out of the part, is an
+//! error: as a boolean it would cut nothing, or a hidden void, and say nothing.
+
+#![blaze::limit(io)]
+
+use blaze_cad_field::{
+    CadPlant, CompileOpts, ConeOpts, CylinderOpts, Ex, Exact, Graph, Inside, Join, Placement, Scratch, Solid, compile,
+    eval_point,
+};
+use blaze_math::{Aabb3, Vec3};
+use blaze_own::Alloc;
+use blaze_own::planted::Planted;
+use blaze_units::{Angle, Length};
+
+use crate::region::positive_length;
+use crate::{ModelError, VecGuard};
+
+/// How far a hole goes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum HoleDepth {
+    /// Out of the other side of the whole part.
+    Through,
+    /// This far below the face, with a flat bottom.
+    Blind(Length),
+}
+
+/// The room for a screw's head at the face.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum HoleHead {
+    /// None: the hole meets the face.
+    Plain,
+    /// A wider, flat-bottomed step for a cylinder head.
+    Counterbore { diameter: Length, depth: Length },
+    /// A cone for a flat head: `diameter` at the face, closing by the whole `angle` (90 degrees
+    /// for metric screws).
+    Countersink { diameter: Length, angle: Angle },
+}
+
+/// Holes of one kind in one direction (rule 83).
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct HoleOpts<'p, 's> {
+    /// Where each hole's axis meets the face.
+    pub at: &'p [[Length; 3]],
+    /// Out of the material, towards the drill: `[0.0, 0.0, 1.0]` for a hole in a top face.
+    pub out: [f64; 3],
+    pub diameter: Length,
+    pub depth: HoleDepth,
+    pub head: HoleHead = HoleHead::Plain,
+    /// Where the check that each hole starts on the part keeps its lists.
+    pub scratch: Alloc<'s>,
+}
+
+/// How far a hole's start may be from the part's surface.
+const ON_SURFACE: f64 = 2e-6;
+
+/// `body` with every hole of `o` cut into it.
+pub fn drill<K: Join<Inside>, P: Planted<CadPlant>>(
+    g: &mut Graph<'_, P>,
+    body: Solid<K>,
+    o: HoleOpts<'_, '_>,
+) -> Result<Solid<K::Intersect>, ModelError> {
+    let bad = |arg, accepted| ModelError::Argument { function: "drill", arg, accepted };
+    positive_length("drill", "diameter", o.diameter)?;
+    let out = Vec3::from_array(o.out).normalized().ok_or(bad("out", "a direction that is not zero"))?;
+    let radius = o.diameter * 0.5;
+    // Radius at the face, and depth of the head's room.
+    let (mouth, step) = match o.head {
+        HoleHead::Plain => (radius, Length::ZERO),
+        HoleHead::Counterbore { diameter, depth } => {
+            positive_length("drill", "head depth", depth)?;
+            (diameter * 0.5, depth)
+        }
+        HoleHead::Countersink { diameter, angle } => {
+            let half = angle.as_radians() * 0.5;
+            if !(half > 0.0 && half < core::f64::consts::FRAC_PI_2) {
+                return Err(bad("head angle", "between 0 and 180 degrees"));
+            }
+            (diameter * 0.5, (diameter * 0.5 - radius) * (1.0 / blaze_math::tan(half)))
+        }
+    };
+    if o.head != HoleHead::Plain && mouth <= radius {
+        return Err(bad("head diameter", "wider than the hole"));
+    }
+    let bounds = g.aabb(body.id());
+    if !crate::region::finite_aabb(&bounds) {
+        return Err(bad("body", "a solid of finite size"));
+    }
+    check_starts(g, body, &o, out, mouth)?;
+
+    let mut cutters = VecGuard::<Solid<Exact>>::new(o.scratch);
+    for &point in o.at {
+        let at = Vec3::from_array(point.map(Length::as_m));
+        let depth = match o.depth {
+            HoleDepth::Blind(depth) => depth,
+            // A mouth's width past the far side.
+            HoleDepth::Through => Length::m(reach(&bounds, at, out)) + mouth,
+        };
+        if depth <= step {
+            return Err(bad("depth", "deeper than the head"));
+        }
+        // Every cutter overshoots the face, so that nothing is left at it.
+        let over = mouth;
+        let mut cut = |g: &mut Graph<'_, P>, solid: Solid<Exact>, below: Length, above: Length| {
+            let middle = (above - below) * 0.5;
+            let frame =
+                Placement::along(out, at + out * middle.as_m()).ok_or(bad("at", "a point within the nanometre grid"))?;
+            cutters.try_push(g.place(solid, frame)?).map_err(crate::push_failure("drill cutters"))
+        };
+        let hole = g.cylinder(CylinderOpts { radius, height: depth + over, .. })?;
+        cut(g, hole, depth, over)?;
+        match o.head {
+            HoleHead::Plain => {}
+            HoleHead::Counterbore { .. } => {
+                let room = g.cylinder(CylinderOpts { radius: mouth, height: step + over, .. })?;
+                cut(g, room, step, over)?;
+            }
+            HoleHead::Countersink { .. } => {
+                // The cone goes on opening above the face, as far again as it is deep.
+                let top = mouth * 2.0 - radius;
+                let room = g.cone(ConeOpts { bottom: radius, top, height: step * 2.0, .. })?;
+                cut(g, room, step, step)?;
+            }
+        }
+    }
+    let cut = g.union_all(cutters.as_slice())?;
+    Ok(g.difference(body, cut)?)
+}
+
+/// From `at` against `out` to the farthest corner of `bounds`.
+fn reach(bounds: &Aabb3, at: Vec3, out: Vec3) -> f64 {
+    let (lo, hi) = (bounds.lo - at, bounds.hi - at);
+    // The corner with the least `out` component, one axis at a time.
+    let least = |l: f64, h: f64, o: f64| (l * o).min(h * o);
+    -(least(lo.x, hi.x, out.x) + least(lo.y, hi.y, out.y) + least(lo.z, hi.z, out.z))
+}
+
+/// Each hole must start on the surface with the material behind it. A second hole on the axis of
+/// a first starts in the air, so points around the mouth count as well.
+fn check_starts<K: Ex, P: Planted<CadPlant>>(
+    g: &Graph<'_, P>,
+    body: Solid<K>,
+    o: &HoleOpts<'_, '_>,
+    out: Vec3,
+    mouth: Length,
+) -> Result<(), ModelError> {
+    let tape = compile(g, body.id(), CompileOpts { alloc: o.scratch, .. })?;
+    let mut sc = Scratch::new(o.scratch);
+    let up = if out.z.abs() > 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 0.0, 1.0) };
+    let x = out.cross(up).normalized().unwrap_or(up);
+    let y = out.cross(x);
+    let rim = mouth.as_m() * 1.01;
+    for (i, point) in o.at.iter().enumerate() {
+        let hole = crate::part_number(i)?;
+        let at = Vec3::from_array(point.map(Length::as_m));
+        let mut field = |p: Vec3| eval_point(&tape, p, &mut sc);
+        let centre = field(at)?;
+        let on = |f: f64| f.abs() <= ON_SURFACE;
+        let mut start = Some(at).filter(|_| on(centre));
+        for k in 0..8u32 {
+            if start.is_some() {
+                break;
+            }
+            let (s, c) = blaze_math::sin_cos(f64::from(k) * core::f64::consts::FRAC_PI_4);
+            let p = at + x * (rim * c) + y * (rim * s);
+            if on(field(p)?) {
+                start = Some(p);
+            }
+        }
+        let Some(start) = start else {
+            return Err(ModelError::HoleOffSurface { hole, inside: centre < 0.0 });
+        };
+        let probe = out * 1e-5;
+        if field(start + probe)? <= field(start - probe)? {
+            return Err(ModelError::HoleBackwards { hole });
+        }
+    }
+    Ok(())
+}

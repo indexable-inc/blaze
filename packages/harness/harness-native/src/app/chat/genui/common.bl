@@ -15,9 +15,9 @@ use harness_native_ui_node_api::Z;
 
 /// The props every element takes, besides its own (props.bl `check` lets them through on every element).
 pub(super) const COMMON: [&str; 29] = [
-    "tip", "width", "height", "minWidth", "maxWidth", "minHeight", "maxHeight", "grow", "padX", "padY", "x", "y", "scale", "rotate", "opacity",
-    "z", "flip", "enter", "exit", "hover", "onPointerdown", "onPointermove", "onPointerup", "onDrag", "onWheel", "onHover",
-    "onKeydown", "onFocus", "onBlur",
+    "tip", "width", "height", "minWidth", "maxWidth", "minHeight", "maxHeight", "grow", "padX", "padY", "x", "y",
+    "scale", "rotate", "opacity", "z", "flip", "enter", "exit", "hover", "onPointerdown", "onPointermove",
+    "onPointerup", "onDrag", "onWheel", "onHover", "onKeydown", "onFocus", "onBlur",
 ];
 
 /// The pointer, key and focus handlers, wire name and the key [`GenOn`] keeps it under.
@@ -54,12 +54,10 @@ pub struct GenFeel {
 
 /// Missing scene tuning disables springs and drag slop.
 pub(super) fn feel(world: WorldRef<'_>) -> GenFeel {
-    view::prefab(world, "hn.GenUniversal")
-        .and_then(|p| p.try_cloned::<&GenFeel>())
-        .unwrap_or_else(|| {
-            eprintln!("harness-native: hn.GenUniversal has no GenFeel, disabling springs and drag slop");
-            GenFeel::default()
-        })
+    view::prefab(world, "hn.GenUniversal").and_then(|p| p.try_cloned::<&GenFeel>()).unwrap_or_else(|| {
+        eprintln!("harness-native: hn.GenUniversal has no GenFeel, disabling springs and drag slop");
+        GenFeel::default()
+    })
 }
 
 /// An element's pointer, key and focus handlers and the cell they go to, as JSON (`{"cell": .., "down": "h3", ..}`).
@@ -137,9 +135,13 @@ pub(super) fn tone(world: WorldRef<'_>, name: &str) -> Option<Fill> {
 pub(super) fn check(world: WorldRef<'_>, node: &Value) -> Option<String> {
     let kind = at(node, "type").as_str().unwrap_or("");
     let p = at(node, "props");
-    let bad = |name: &str, want: &str| Some(format!("<{kind}> {name} is {}, not {want}", control::describe(at(p, name))));
+    let bad =
+        |name: &str, want: &str| Some(format!("<{kind}> {name} is {}, not {want}", control::describe(at(p, name))));
     let own = OWN_SIZE.contains(&kind);
-    for k in ["width", "height", "minWidth", "maxWidth", "minHeight", "maxHeight", "padX", "padY", "x", "y", "scale", "rotate", "opacity", "z"] {
+    for k in [
+        "width", "height", "minWidth", "maxWidth", "minHeight", "maxHeight", "padX", "padY", "x", "y", "scale",
+        "rotate", "opacity", "z",
+    ] {
         if own && (k == "width" || k == "height") {
             continue;
         }
@@ -177,10 +179,23 @@ pub(super) fn check(world: WorldRef<'_>, node: &Value) -> Option<String> {
                 let ok = match k {
                     "x" | "y" | "scale" | "rotate" | "opacity" => is_num(v),
                     "fill" | "stroke" | "tone" => v.as_str().is_some_and(|t| tone(world, t).is_some()),
-                    _ => return Some(format!("<{kind}> hover has no \u{201C}{}\u{201D}: it takes x, y, scale, rotate, opacity, fill, stroke, tone", k.chars().take(32).collect::<String>())),
+                    _ => {
+                        return Some(format!(
+                            "<{kind}> hover has no \u{201C}{}\u{201D}: it takes x, y, scale, rotate, opacity, fill, stroke, tone",
+                            k.chars().take(32).collect::<String>()
+                        ))
+                    }
                 };
                 if !ok {
-                    return Some(format!("<{kind}> hover {k} is {}, not {}", control::describe(v), if matches!(k, "fill" | "stroke" | "tone") { "a tone (ink muted strong error accent success warning, faint, series1 to series8)" } else { "a number" }));
+                    return Some(format!(
+                        "<{kind}> hover {k} is {}, not {}",
+                        control::describe(v),
+                        if matches!(k, "fill" | "stroke" | "tone") {
+                            "a tone (ink muted strong error accent success warning, faint, series1 to series8)"
+                        } else {
+                            "a number"
+                        }
+                    ));
                 }
             }
         }
@@ -200,7 +215,9 @@ pub(super) fn apply(v: View<'_>, node: &Value, kind: &str, b: &mut Budget<'_, '_
     let before = rec;
 
     // Size: the given axes, over what the element's own code (or its prefab) says. Grow is along its parent's flow.
-    let sized = !OWN_SIZE.contains(&kind) && !(kind == "Spacer" && !at(p, "size").is_null()) && SIZE_PROPS.iter().any(|k| !at(p, k).is_null());
+    let sized = !OWN_SIZE.contains(&kind)
+        && !(kind == "Spacer" && !at(p, "size").is_null())
+        && SIZE_PROPS.iter().any(|k| !at(p, k).is_null());
     let cur = e.try_cloned::<&Size>();
     if sized {
         let base = match cur {
@@ -296,7 +313,12 @@ pub(super) fn apply(v: View<'_>, node: &Value, kind: &str, b: &mut Budget<'_, '_
     let hover = at(p, "hover");
     let flip = at(p, "flip").as_bool() == Some(true);
     let mut hp = HoverPose::default();
-    for (k, bit) in [("x", HoverPose::X), ("y", HoverPose::Y), ("scale", HoverPose::SCALE), ("opacity", HoverPose::OPACITY)] {
+    for (k, bit) in [
+        ("x", HoverPose::X),
+        ("y", HoverPose::Y),
+        ("scale", HoverPose::SCALE),
+        ("opacity", HoverPose::OPACITY),
+    ] {
         if let Some(n) = num(at(hover, k)) {
             hp.set |= bit;
             match k {
@@ -310,7 +332,10 @@ pub(super) fn apply(v: View<'_>, node: &Value, kind: &str, b: &mut Budget<'_, '_
     if rest != Posed::REST || enter.is_some() || exit.is_some() || hp.set != 0 || flip {
         let to = exit.map_or(rest, |x| from_of(x, rest));
         let feel = feel(world);
-        let (omega, zeta) = exit.or(enter).filter(|t| t.ms > 0.0).map_or((0.0, 0.0), |t| (feel.settle_rate * 1000.0 / t.ms, feel.settle_zeta));
+        let (omega, zeta) = exit
+            .or(enter)
+            .filter(|t| t.ms > 0.0)
+            .map_or((0.0, 0.0), |t| (feel.settle_rate * 1000.0 / t.ms, feel.settle_zeta));
         let axis = exit.or(enter).map_or(PoseAxis::Y, |t| t.axis);
         let target = Posed { omega, zeta, axis, ..to };
         if e.try_cloned::<&Posed>() != Some(target) {
@@ -517,7 +542,9 @@ impl App {
         let w = self.world.world_ref();
         let h = w.entity_named(APP).target(Hovered::id(), 0)?;
         let a = self.shared;
-        core::iter::successors(Some(h), |n| n.parent()).take(64).find_map(|n| On::of(n, a).filter(|o| want(o)).map(|o| (n.id().0, o)))
+        core::iter::successors(Some(h), |n| n.parent())
+            .take(64)
+            .find_map(|n| On::of(n, a).filter(|o| want(o)).map(|o| (n.id().0, o)))
     }
 
     /// Send element `el`'s handler `key` (one of [`HANDLERS`]'s) with `value`, when it has one and is still there.
@@ -560,7 +587,8 @@ impl App {
         if on.has("down") {
             self.gen_emit(el, "down", point_value(rect, x, y, self.shared));
         }
-        self.gen_prims.borrow_mut().press = Some(Press { el, rect, start: (x, y), last: (x, y), sent: (x, y), moved: false, pending: false });
+        self.gen_prims.borrow_mut().press =
+            Some(Press { el, rect, start: (x, y), last: (x, y), sent: (x, y), moved: false, pending: false });
         self.poke();
         true
     }

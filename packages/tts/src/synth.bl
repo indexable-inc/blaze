@@ -18,10 +18,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
 use crate::{
     TtsError,
     frontend::{FRAME_HOP_SAMPLES, Phoneme, ProsodyFrame, SAMPLE_RATE_HZ, UtterancePlan},
-    num::{
-        DeterministicRng, PI_F32, TAU_F32, f32_clamp, f32_sanitize, tanh_f32, u32_to_f32,
-        usize_to_f32,
-    },
+    num::{DeterministicRng, PI_F32, TAU_F32, f32_clamp, f32_sanitize, tanh_f32, u32_to_f32, usize_to_f32},
 };
 
 /// Maximum output audio length in samples (~10 minutes @ 24 kHz).
@@ -80,14 +77,7 @@ fn interpolate_formant(a: f32, b: f32, weight: f32) -> f32 {
 }
 
 impl FormantTarget {
-    const fn vowel(
-        f1: f32,
-        f2: f32,
-        f3: f32,
-        b1: f32,
-        b2: f32,
-        b3: f32,
-    ) -> Self {
+    const fn vowel(f1: f32, f2: f32, f3: f32, b1: f32, b2: f32, b3: f32) -> Self {
         Self {
             f1_hz: f1,
             f2_hz: f2,
@@ -111,14 +101,7 @@ impl FormantTarget {
         }
     }
 
-    const fn diphthong(
-        f1a: f32,
-        f2a: f32,
-        f3a: f32,
-        f1b: f32,
-        f2b: f32,
-        f3b: f32,
-    ) -> Self {
+    const fn diphthong(f1a: f32, f2a: f32, f3a: f32, f1b: f32, f2b: f32, f3b: f32) -> Self {
         Self {
             f1_hz: f1a,
             f2_hz: f2a,
@@ -212,10 +195,7 @@ pub const fn formant_target(phoneme: Phoneme) -> FormantTarget {
         Phoneme::AA => FormantTarget::vowel(730.0, 1090.0, 2440.0, 80.0, 100.0, 140.0),
         Phoneme::AE => FormantTarget::vowel(660.0, 1720.0, 2410.0, 75.0, 100.0, 140.0),
         Phoneme::AH => FormantTarget::vowel(640.0, 1190.0, 2390.0, 80.0, 105.0, 145.0),
-        Phoneme::AO => FormantTarget {
-            a3: 0.12,
-            ..FormantTarget::vowel(570.0, 840.0, 2410.0, 75.0, 95.0, 140.0)
-        },
+        Phoneme::AO => FormantTarget { a3: 0.12, ..FormantTarget::vowel(570.0, 840.0, 2410.0, 75.0, 95.0, 140.0) },
         Phoneme::EH => FormantTarget::vowel(530.0, 1840.0, 2480.0, 70.0, 100.0, 145.0),
         Phoneme::ER => FormantTarget::vowel(490.0, 1350.0, 1690.0, 70.0, 100.0, 130.0),
         Phoneme::IH => FormantTarget::vowel(390.0, 1990.0, 2550.0, 65.0, 100.0, 150.0),
@@ -225,10 +205,7 @@ pub const fn formant_target(phoneme: Phoneme) -> FormantTarget {
             a3: 0.35,
             ..FormantTarget::vowel(270.0, 2290.0, 3010.0, 60.0, 95.0, 150.0)
         },
-        Phoneme::UH => FormantTarget {
-            a3: 0.12,
-            ..FormantTarget::vowel(440.0, 1020.0, 2400.0, 70.0, 95.0, 140.0)
-        },
+        Phoneme::UH => FormantTarget { a3: 0.12, ..FormantTarget::vowel(440.0, 1020.0, 2400.0, 70.0, 95.0, 140.0) },
         Phoneme::UW => FormantTarget {
             a1: 1.0,
             a2: 0.72,
@@ -727,13 +704,7 @@ struct KlattResonator {
 
 impl KlattResonator {
     const fn new() -> Self {
-        Self {
-            a1: 0.0,
-            a2: 0.0,
-            gain: 0.0,
-            y1: 0.0,
-            y2: 0.0,
-        }
+        Self { a1: 0.0, a2: 0.0, gain: 0.0, y1: 0.0, y2: 0.0 }
     }
 
     fn set_params(&mut self, freq_hz: f32, bw_hz: f32, sample_rate_hz: f32) {
@@ -860,35 +831,24 @@ impl<'a> DropWith<Alloc<'a>> for AudioTrack {
 
 /// Synthesizes a [`UtterancePlan`] into `24,000 Hz` mono `f32` audio using the built-in
 /// zero-weight parallel Klatt formant synthesizer.
-pub fn synthesize_klatt(
-    plan: &UtterancePlan,
-    opts: SynthOpts,
-) -> Result<AudioTrack, TtsError> using alloc: Alloc<'_> {
+pub fn synthesize_klatt(plan: &UtterancePlan, opts: SynthOpts) -> Result<AudioTrack, TtsError> using alloc: Alloc<'_> {
     synthesize_frames(plan.frames(), opts)
 }
 
 /// Synthesizes an arbitrary slice of `10 ms` [`ProsodyFrame`]s into `24,000 Hz` mono `f32` audio.
 /// Returns [`TtsError::EmptyInput`] for an empty slice. Controls are bounded to the planner's
 /// ranges. Pitches above 500 Hz saturate, and non-finite or unvoiced pitches keep the last F0.
-pub fn synthesize_frames(
-    frames: &[ProsodyFrame],
-    opts: SynthOpts,
-) -> Result<AudioTrack, TtsError> using alloc: Alloc<'_> {
+pub fn synthesize_frames(frames: &[ProsodyFrame], opts: SynthOpts) -> Result<AudioTrack, TtsError>
+using alloc: Alloc<'_> {
     if frames.is_empty() {
         return Err(TtsError::EmptyInput);
     }
     let total_samples = frames
         .len()
         .checked_mul(FRAME_HOP_SAMPLES)
-        .ok_or(TtsError::OutputLimitExceeded {
-            what: "synth_samples",
-            limit: MAX_SYNTH_SAMPLES,
-        })?;
+        .ok_or(TtsError::OutputLimitExceeded { what: "synth_samples", limit: MAX_SYNTH_SAMPLES })?;
     if total_samples > MAX_SYNTH_SAMPLES {
-        return Err(TtsError::OutputLimitExceeded {
-            what: "synth_samples",
-            limit: MAX_SYNTH_SAMPLES,
-        });
+        return Err(TtsError::OutputLimitExceeded { what: "synth_samples", limit: MAX_SYNTH_SAMPLES });
     }
 
     let samples = CompactVec::try_with_capacity(total_samples).map_err(TtsError::Allocation)?;
@@ -921,11 +881,7 @@ pub fn synthesize_frames(
         let frame = frame.bounded();
         let cur_raw = formant_target(frame.phoneme).at_progress(frame.progress);
         let next_raw = formant_target(frame.next_phoneme);
-        let mut target = if frame.coart_blend > 0.0 {
-            cur_raw.blend(next_raw, frame.coart_blend)
-        } else {
-            cur_raw
-        };
+        let mut target = if frame.coart_blend > 0.0 { cur_raw.blend(next_raw, frame.coart_blend) } else { cur_raw };
 
         // Plosive envelope: realistic closure phase followed by short release burst & VOT.
         let mut frame_energy = frame.energy;
@@ -971,10 +927,8 @@ pub fn synthesize_frames(
                 let energy = prev_energy + (frame_energy - prev_energy) * t;
 
                 let voicing = prev_target.voicing + (target.voicing - prev_target.voicing) * t;
-                let aspiration =
-                    prev_target.aspiration + (target.aspiration - prev_target.aspiration) * t;
-                let frication =
-                    prev_target.frication + (target.frication - prev_target.frication) * t;
+                let aspiration = prev_target.aspiration + (target.aspiration - prev_target.aspiration) * t;
+                let frication = prev_target.frication + (target.frication - prev_target.frication) * t;
                 let nasal = prev_target.nasal + (target.nasal - prev_target.nasal) * t;
 
                 // Advance glottal phase deterministically.
@@ -1003,8 +957,7 @@ pub fn synthesize_frames(
                 // Dividing by tanh(drive) restores unity gain at |raw| = 1
                 // but permits overshoot above that point.
                 let limited = f32_sanitize(0.98 * tanh_f32(raw * drive) * inv_tanh_drive);
-                samples.try_push(f32_clamp(limited, -0.98, 0.98))
-                    .map_err(|e| TtsError::Allocation(e.why))?;
+                samples.try_push(f32_clamp(limited, -0.98, 0.98)).map_err(|e| TtsError::Allocation(e.why))?;
             }
         }
 
@@ -1013,10 +966,7 @@ pub fn synthesize_frames(
         prev_energy = frame_energy;
     }
 
-    Ok(AudioTrack {
-        sample_rate_hz: SAMPLE_RATE_HZ,
-        samples: LinearGuard::dismiss(samples),
-    })
+    Ok(AudioTrack { sample_rate_hz: SAMPLE_RATE_HZ, samples: LinearGuard::dismiss(samples) })
 }
 
 /// Synthesizes a sustained single vowel/phoneme for acoustic formant verification and calibration.
@@ -1029,26 +979,25 @@ pub fn synthesize_sustained_phoneme(
 ) -> Result<AudioTrack, TtsError> using alloc: Alloc<'_> {
     let n = usize::from(duration_frames.max(1));
     if n > MAX_SYNTH_SAMPLES / FRAME_HOP_SAMPLES {
-        return Err(TtsError::OutputLimitExceeded {
-            what: "synth_samples",
-            limit: MAX_SYNTH_SAMPLES,
-        });
+        return Err(TtsError::OutputLimitExceeded { what: "synth_samples", limit: MAX_SYNTH_SAMPLES });
     }
     let frames = CompactVec::try_with_capacity(n).map_err(TtsError::Allocation)?;
     let mut frames = LinearGuard::new(frames, |v| v.drop_with(alloc));
     let denom = usize_to_f32(n);
     for i in 0..n {
         let progress = (usize_to_f32(i) + 0.5) / denom;
-        frames.try_push(ProsodyFrame {
-            phoneme,
-            next_phoneme: phoneme,
-            progress,
-            coart_blend: 0.0,
-            f0_hz,
-            energy: 1.0,
-            stress: crate::frontend::Stress::Primary,
-            tone: crate::frontend::BoundaryTone::Continuation,
-        }).map_err(|e| TtsError::Allocation(e.why))?;
+        frames
+            .try_push(ProsodyFrame {
+                phoneme,
+                next_phoneme: phoneme,
+                progress,
+                coart_blend: 0.0,
+                f0_hz,
+                energy: 1.0,
+                stress: crate::frontend::Stress::Primary,
+                tone: crate::frontend::BoundaryTone::Continuation,
+            })
+            .map_err(|e| TtsError::Allocation(e.why))?;
     }
     synthesize_frames(frames.as_slice(), opts)
 }

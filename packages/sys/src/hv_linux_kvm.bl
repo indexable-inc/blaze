@@ -13,8 +13,7 @@ use core::mem::{align_of, size_of};
 use core::ptr::{NonNull, addr_of, addr_of_mut};
 
 use crate::hv_pure::{
-    HV_PAGE_SIZE_4K, HvAarch64Regs, HvExit, HvMapRangeError, HvMemoryAccess, HvStepControl,
-    hv_validate_gpa_mapping,
+    HV_PAGE_SIZE_4K, HvAarch64Regs, HvExit, HvMapRangeError, HvMemoryAccess, HvStepControl, hv_validate_gpa_mapping,
 };
 use crate::linux::fdctl::ioctl;
 use crate::linux::{CWD, MapFlags, OpenFlags, OwnedFd, Prot, mmap, munmap, openat};
@@ -196,17 +195,15 @@ impl KvmVm {
     #[blaze::limit(panic, alloc)]
     pub fn create() -> Result<KvmVm, KvmError> {
         let path = Path::from_bytes_with_nul(b"/dev/kvm\0").ok_or(KvmError::Os(Errno::Inval))?;
-        let kvm_fd = openat(CWD, path, OpenFlags::READ_WRITE.with(OpenFlags::CLOSE_ON_EXEC), 0)
-            .map_err(KvmError::Os)?;
+        let kvm_fd = openat(CWD, path, OpenFlags::READ_WRITE.with(OpenFlags::CLOSE_ON_EXEC), 0).map_err(KvmError::Os)?;
         // SAFETY: `KVM_GET_API_VERSION` takes no pointer argument.
-        let version = unsafe { ioctl(kvm_fd.fd(), KVM_GET_API_VERSION, core::ptr::null_mut()) }
-            .map_err(KvmError::Os)?;
+        let version = unsafe { ioctl(kvm_fd.fd(), KVM_GET_API_VERSION, core::ptr::null_mut()) }.map_err(KvmError::Os)?;
         if version != KVM_API_VERSION {
             return Err(KvmError::UnsupportedApiVersion(version));
         }
         // SAFETY: `KVM_GET_VCPU_MMAP_SIZE` takes no pointer argument.
-        let mmap_raw = unsafe { ioctl(kvm_fd.fd(), KVM_GET_VCPU_MMAP_SIZE, core::ptr::null_mut()) }
-            .map_err(KvmError::Os)?;
+        let mmap_raw =
+            unsafe { ioctl(kvm_fd.fd(), KVM_GET_VCPU_MMAP_SIZE, core::ptr::null_mut()) }.map_err(KvmError::Os)?;
         let Ok(vcpu_mmap_size) = usize::try_from(mmap_raw) else {
             return Err(KvmError::InvalidMmapSize(mmap_raw));
         };
@@ -214,8 +211,7 @@ impl KvmVm {
             return Err(KvmError::InvalidMmapSize(mmap_raw));
         }
         // SAFETY: `KVM_CREATE_VM` with arg 0 creates a new VM fd owned by this process.
-        let vm_raw = unsafe { ioctl(kvm_fd.fd(), KVM_CREATE_VM, core::ptr::null_mut()) }
-            .map_err(KvmError::Os)?;
+        let vm_raw = unsafe { ioctl(kvm_fd.fd(), KVM_CREATE_VM, core::ptr::null_mut()) }.map_err(KvmError::Os)?;
         // SAFETY: `vm_raw` is a fresh open file descriptor returned by `KVM_CREATE_VM`.
         let vm_fd = unsafe { OwnedFd::from_raw(vm_raw) };
         Ok(KvmVm { _kvm_fd: kvm_fd, vm_fd, vcpu_mmap_size })
@@ -274,11 +270,7 @@ impl KvmVm {
         hv_validate_gpa_mapping(ram.len(), host_offset, guest_phys_addr, size_in_bytes, host_page_size)
             .map_err(KvmError::Range)?;
         let src = ram.base.as_ptr().wrapping_add(host_offset);
-        let flags = if (access.bits() & HvMemoryAccess::WRITE.bits()) == 0 {
-            KVM_MEM_READONLY
-        } else {
-            0
-        };
+        let flags = if (access.bits() & HvMemoryAccess::WRITE.bits()) == 0 { KVM_MEM_READONLY } else { 0 };
         let mut region = KvmUserspaceMemoryRegion {
             slot,
             flags,
@@ -297,13 +289,8 @@ impl KvmVm {
     /// Clears a previously mapped KVM guest physical memory slot (`memory_size = 0`).
     #[blaze::limit(panic, alloc)]
     pub fn clear_user_memory_region(&self, slot: u32, guest_phys_addr: u64) -> Result<(), KvmError> {
-        let mut region = KvmUserspaceMemoryRegion {
-            slot,
-            flags: 0,
-            guest_phys_addr,
-            memory_size: 0,
-            userspace_addr: 0,
-        };
+        let mut region =
+            KvmUserspaceMemoryRegion { slot, flags: 0, guest_phys_addr, memory_size: 0, userspace_addr: 0 };
         // SAFETY: `memory_size = 0` instructs KVM to delete `slot` without referencing host RAM.
         unsafe { ioctl(self.vm_fd.fd(), KVM_SET_USER_MEMORY_REGION, addr_of_mut!(region).cast()) }
             .map_err(KvmError::Os)?;
@@ -323,22 +310,13 @@ impl KvmVm {
 
         let mut init = KvmVcpuInit::default();
         // SAFETY: `init` is a live output `KvmVcpuInit` for `KVM_ARM_PREFERRED_TARGET`.
-        unsafe { ioctl(self.vm_fd.fd(), KVM_ARM_PREFERRED_TARGET, addr_of_mut!(init).cast()) }
-            .map_err(KvmError::Os)?;
+        unsafe { ioctl(self.vm_fd.fd(), KVM_ARM_PREFERRED_TARGET, addr_of_mut!(init).cast()) }.map_err(KvmError::Os)?;
         // SAFETY: `init` carries the kernel's preferred ARM64 target for `KVM_ARM_VCPU_INIT`.
-        unsafe { ioctl(vcpu_fd.fd(), KVM_ARM_VCPU_INIT, addr_of_mut!(init).cast()) }
-            .map_err(KvmError::Os)?;
+        unsafe { ioctl(vcpu_fd.fd(), KVM_ARM_VCPU_INIT, addr_of_mut!(init).cast()) }.map_err(KvmError::Os)?;
 
         // SAFETY: Maps the kernel-owned `kvm_run` shared page for `vcpu_fd` (`PROT_READ | PROT_WRITE`, `MAP_SHARED`).
         let run_ptr = unsafe {
-            mmap(
-                None,
-                self.vcpu_mmap_size,
-                Prot::READ.with(Prot::WRITE),
-                MapFlags::SHARED,
-                Some(vcpu_fd.fd()),
-                0,
-            )
+            mmap(None, self.vcpu_mmap_size, Prot::READ.with(Prot::WRITE), MapFlags::SHARED, Some(vcpu_fd.fd()), 0)
         }
         .map_err(KvmError::Os)?;
 
@@ -393,9 +371,8 @@ impl KvmVcpu<'_> {
                         let byte = data.get_mut(index).ok_or(KvmError::Os(Errno::Inval))?;
                         // SAFETY: KVM initialized this write's first len bytes,
                         // index < len <= 8, and the vCPU is still stopped.
-                        *byte = unsafe {
-                            core::ptr::read_volatile(addr_of!((*hdr_ptr).mmio.data).cast::<u8>().add(index))
-                        };
+                        *byte =
+                            unsafe { core::ptr::read_volatile(addr_of!((*hdr_ptr).mmio.data).cast::<u8>().add(index)) };
                         index = index.wrapping_add(1);
                     }
                 }
@@ -405,9 +382,7 @@ impl KvmVcpu<'_> {
             KVM_EXIT_SHUTDOWN => HvExit::Shutdown,
             KVM_EXIT_SYSTEM_EVENT => {
                 // SAFETY: `kvm_run.system_event.type` (`u32`) starts at union offset 32 (same as `mmio`).
-                let event_type = unsafe {
-                    core::ptr::read_volatile(self.run_ptr.as_ptr().add(32).cast::<u32>())
-                };
+                let event_type = unsafe { core::ptr::read_volatile(self.run_ptr.as_ptr().add(32).cast::<u32>()) };
                 if event_type == KVM_SYSTEM_EVENT_SHUTDOWN {
                     HvExit::Shutdown
                 } else {
@@ -440,8 +415,7 @@ impl KvmVcpu<'_> {
         let mut req = KvmOneReg { id, addr: crate::usize_to_u64(addr_of_mut!(val).expose_provenance()) };
         // SAFETY: `id` was verified to carry `KVM_REG_SIZE_U64`, so the kernel writes at most 8
         // bytes into live stack storage `val`.
-        unsafe { ioctl(self.vcpu_fd.fd(), KVM_GET_ONE_REG, addr_of_mut!(req).cast::<c_void>()) }
-            .map_err(KvmError::Os)?;
+        unsafe { ioctl(self.vcpu_fd.fd(), KVM_GET_ONE_REG, addr_of_mut!(req).cast::<c_void>()) }.map_err(KvmError::Os)?;
         Ok(val)
     }
 
@@ -454,8 +428,7 @@ impl KvmVcpu<'_> {
         let mut req = KvmOneReg { id, addr: crate::usize_to_u64(addr_of_mut!(copy).expose_provenance()) };
         // SAFETY: `id` was verified to carry `KVM_REG_SIZE_U64`, so the kernel reads exactly 8
         // bytes from live stack storage `copy`.
-        unsafe { ioctl(self.vcpu_fd.fd(), KVM_SET_ONE_REG, addr_of_mut!(req).cast::<c_void>()) }
-            .map_err(KvmError::Os)?;
+        unsafe { ioctl(self.vcpu_fd.fd(), KVM_SET_ONE_REG, addr_of_mut!(req).cast::<c_void>()) }.map_err(KvmError::Os)?;
         core::hint::black_box(&mut copy);
         Ok(())
     }

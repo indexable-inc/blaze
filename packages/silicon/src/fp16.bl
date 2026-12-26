@@ -144,9 +144,7 @@ pub fn f16_to_f32(bits: u16) -> f32 {
 /// Returns an error without writing if the lengths differ.
 pub fn f32_slice_to_f16(src: &[f32], dst: &mut [u16]) -> Result<(), SiliconError> {
     if src.len() != dst.len() {
-        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-            "f32_slice_to_f16 length mismatch",
-        )));
+        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc("f32_slice_to_f16 length mismatch")));
     }
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d = f32_to_f16(s);
@@ -159,9 +157,7 @@ pub fn f32_slice_to_f16(src: &[f32], dst: &mut [u16]) -> Result<(), SiliconError
 /// Returns an error without writing if the lengths differ.
 pub fn f16_slice_to_f32(src: &[u16], dst: &mut [f32]) -> Result<(), SiliconError> {
     if src.len() != dst.len() {
-        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-            "f16_slice_to_f32 length mismatch",
-        )));
+        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc("f16_slice_to_f32 length mismatch")));
     }
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d = f16_to_f32(s);

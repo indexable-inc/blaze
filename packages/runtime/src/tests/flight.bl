@@ -20,8 +20,6 @@ use std::{
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{control_case, root, world};
-use blaze_int::Int;
-use blaze_stop::Stopped;
 use crate::{
     Plant,
     sync::{
@@ -29,6 +27,8 @@ use crate::{
         flight::{Ask, Table},
     },
 };
+use blaze_int::Int;
+use blaze_stop::Stopped;
 
 #[derive(Clone, Copy, Debug)]
 enum Op {
@@ -69,18 +69,26 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
                         return Err(Broke::Oracle(format!("step {step}: key {key} is computed again while it runs")));
                     }
                     if evicted.is_some() != full {
-                        return Err(Broke::Oracle(format!("step {step}: only a full table should hand back an eviction")));
+                        return Err(Broke::Oracle(format!(
+                            "step {step}: only a full table should hand back an eviction"
+                        )));
                     }
                     computing.push((key, attempt));
                 }
                 Ask::Wait { attempt, .. } => {
                     if !computing.contains(&(key, attempt)) && !succeeded.contains(&(key, attempt)) {
-                        return Err(Broke::Oracle(format!("step {step}: an asker of {key} waits on {attempt}, which neither runs nor succeeded")));
+                        return Err(Broke::Oracle(format!(
+                            "step {step}: an asker of {key} waits on {attempt}, which neither runs nor succeeded"
+                        )));
                     }
                 }
                 Ask::Full => {
                     if computing.len() != plan.capacity {
-                        return Err(Broke::Oracle(format!("step {step}: full with {} of {} running", computing.len(), plan.capacity)));
+                        return Err(Broke::Oracle(format!(
+                            "step {step}: full with {} of {} running",
+                            computing.len(),
+                            plan.capacity
+                        )));
                     }
                 }
             },
@@ -97,7 +105,11 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
             Op::Finish { .. } => {}
         }
         if table.len() > plan.capacity {
-            return Err(Broke::Oracle(format!("step {step}: the table holds {} keys, its capacity {}", table.len(), plan.capacity)));
+            return Err(Broke::Oracle(format!(
+                "step {step}: the table holds {} keys, its capacity {}",
+                table.len(),
+                plan.capacity
+            )));
         }
         let mut running: Vec<(u8, u64)> = table.running().map(|(&k, a)| (k, a)).collect();
         running.sort_unstable();
@@ -140,7 +152,8 @@ fn a_flight_keeps_successes_and_retries_failures() {
     assert_eq!(failed, Err(FlightError::Failed { flight: "test.flight", error: "no".to_owned() }));
     assert_eq!(flight.ask(&cx, 2, |_| count(20)), Ok(20), "a failed key is computed again");
 
-    let panicked = catch_unwind(AssertUnwindSafe(|| flight.ask(&cx, 3, |_| panic!("a planted panic of the flight test"))));
+    let panicked =
+        catch_unwind(AssertUnwindSafe(|| flight.ask(&cx, 3, |_| panic!("a planted panic of the flight test"))));
     assert!(panicked.is_err());
     assert_eq!(flight.ask(&cx, 3, |_| count(30)), Ok(30), "a panicked key is computed again");
 

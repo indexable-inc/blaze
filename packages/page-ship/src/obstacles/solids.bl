@@ -1,24 +1,24 @@
 //! The same fitting bounds feed point recovery and continuous sweeps.
 //! The hull is immutable. Read only the defining corners, never the whole
 //! mesh, and reject rows outside the swept rectangle before reading them.
-use super::{Block,CASK,CASKS,FITTINGS,RADIUS};
-use crate::{gunnery,helm,planks};
-use math::{Aabb3,Vec3};
+use super::{Block, CASK, CASKS, FITTINGS, RADIUS};
+use crate::{gunnery, helm, planks};
+use math::{Aabb3, Vec3};
 
 const GRATING: usize = 45060;
-const LOWER_MASTS: [usize;3] = [67710,76566,85422];
+const LOWER_MASTS: [usize; 3] = [67710, 76566, 85422];
 
-fn padded(b:Aabb3) -> Block {
-    let p = (b.lo+b.hi)*0.5;
-    let half = (b.hi-b.lo)*0.5;
-    Block(x:p.x,y:p.y,half:half.x+RADIUS,beam:half.y+RADIUS,margin:RADIUS)
+fn padded(b: Aabb3) -> Block {
+    let p = (b.lo + b.hi) * 0.5;
+    let half = (b.hi - b.lo) * 0.5;
+    Block(x: p.x, y: p.y, half: half.x + RADIUS, beam: half.y + RADIUS, margin: RADIUS)
 }
 
 // Opposite corners of the upper face of a 36-vertex hull board.
-fn board(first:usize) -> Block {
+fn board(first: usize) -> Block {
     let mut bounds = blaze_cad_mesh::Aabb::EMPTY;
-    for i in [first,first+4] {
-        bounds.include(gunnery::point(i).to_array().map(|v:f64| v as f32));
+    for i in [first, first + 4] {
+        bounds.include(gunnery::point(i).to_array().map(|v: f64| v as f32));
     }
     padded(bounds.as_box())
 }
@@ -26,14 +26,14 @@ fn board(first:usize) -> Block {
 // The lower spar tapers and rakes aft. Intersect its four cardinal
 // edges with the two planes bounding a standing body. Include the full
 // eight centimetres of camber, not the mast below the deck or aloft.
-fn mast(first:usize, deck:f64) -> Block {
+fn mast(first: usize, deck: f64) -> Block {
     let mut bounds = Aabb3::EMPTY;
-    for i in [0,18,36,54] {
-        let a = gunnery::point(first+i);
-        let v = gunnery::point(first+i+2)-a;
-        let sole = a+v*((deck-0.08-a.z)/v.z);
-        let crown = a+v*((deck+2.0-a.z)/v.z);
-        bounds = bounds.union(&Aabb3::new(sole.min(crown),sole.max(crown)));
+    for i in [0, 18, 36, 54] {
+        let a = gunnery::point(first + i);
+        let v = gunnery::point(first + i + 2) - a;
+        let sole = a + v * ((deck - 0.08 - a.z) / v.z);
+        let crown = a + v * ((deck + 2.0 - a.z) / v.z);
+        bounds = bounds.union(&Aabb3::new(sole.min(crown), sole.max(crown)));
     }
     padded(bounds)
 }
@@ -43,40 +43,42 @@ fn mast(first:usize, deck:f64) -> Block {
 // edge of the bar is |dx*dy|/length. Split at the drum if that exceeds
 // the solver's recovery range, or the empty corner can close an aisle.
 // The widest points of each hexagonal end are half a turn apart.
-fn handles(first:usize) -> (Block,Option<Block>) {
-    let end = |i:usize| {
+fn handles(first: usize) -> (Block, Option<Block>) {
+    let end = |i: usize| {
         let a = gunnery::point(i);
-        let b = gunnery::point(i+18);
-        Aabb3::new(a.min(b),a.max(b))
+        let b = gunnery::point(i + 18);
+        Aabb3::new(a.min(b), a.max(b))
     };
     let a = end(first);
-    let b = end(first+2);
-    let v = b.lo-a.lo;
-    let area = v.x*v.y;
-    if area*area<=super::RECOVERY*super::RECOVERY*v.dot(v) {
-        return (padded(a.union(&b)),None);
+    let b = end(first + 2);
+    let v = b.lo - a.lo;
+    let area = v.x * v.y;
+    if area * area <= super::RECOVERY * super::RECOVERY * v.dot(v) {
+        return (padded(a.union(&b)), None);
     }
-    let drum = Aabb3::new((a.lo+b.lo)*0.5,(a.hi+b.hi)*0.5);
-    (padded(a.union(&drum)),Some(padded(b.union(&drum))))
+    let drum = Aabb3::new((a.lo + b.lo) * 0.5, (a.hi + b.hi) * 0.5);
+    (padded(a.union(&drum)), Some(padded(b.union(&drum))))
 }
 
 #[test]
 fn each_raked_mast_keeps_clearance_through_head_height() {
     for first in LOWER_MASTS {
-        let deck = planks::height(gunnery::point(first).x,0.0).unwrap();
-        let b = mast(first,deck);
+        let deck = planks::height(gunnery::point(first).x, 0.0).unwrap();
+        let b = mast(first, deck);
         // Slice all twelve faces independently, including their diagonal
         // edges. The four edges used by the fast path must enclose them.
-        for i in (first..first+72).step_by(3) {
+        for i in (first..first + 72).step_by(3) {
             for j in 0..3 {
-                let a = gunnery::point(i+j);
-                let v = gunnery::point(i+(j+1)%3)-a;
-                if v.z.abs()<1.0 { continue; }
-                for z in [deck-0.08,deck+1.62,deck+2.0] {
-                    let p = a+v*((z-a.z)/v.z);
-                    assert!((p.x-b.x).abs()<=b.half-RADIUS+1e-6);
-                    assert!((p.y-b.y).abs()<=b.beam-RADIUS+1e-6);
-                    assert!(!super::clear(p.x-0.99*RADIUS,p.y));
+                let a = gunnery::point(i + j);
+                let v = gunnery::point(i + (j + 1) % 3) - a;
+                if v.z.abs() < 1.0 {
+                    continue;
+                }
+                for z in [deck - 0.08, deck + 1.62, deck + 2.0] {
+                    let p = a + v * ((z - a.z) / v.z);
+                    assert!((p.x - b.x).abs() <= b.half - RADIUS + 1e-6);
+                    assert!((p.y - b.y).abs() <= b.beam - RADIUS + 1e-6);
+                    assert!(!super::clear(p.x - 0.99 * RADIUS, p.y));
                 }
             }
         }
@@ -85,149 +87,185 @@ fn each_raked_mast_keeps_clearance_through_head_height() {
 
 #[test]
 fn a_sailor_can_round_the_capstan_beside_the_aft_stairs() {
-    let ([x,lane,z],_) = crate::walk::flight(-1.0);
-    let room = crate::walk::stairs(x).outer(crate::watch::CORE*0.5);
-    let y = lane-room-RADIUS;
+    let ([x, lane, z], _) = crate::walk::flight(-1.0);
+    let room = crate::walk::stairs(x).outer(crate::watch::CORE * 0.5);
+    let y = lane - room - RADIUS;
     // One shoulder-width along the aisle, then outboard towards the rail.
     // The space between the cask and the diagonal bar has to stay open.
-    let start = [x-0.05,y,z];
-    let turn = [start[0]+crate::watch::CORE,y,z];
-    let end = [turn[0],lane,z];
-    for (a,b) in [(start,turn),(turn,end)] {
-        assert!(super::unobstructed(a,b) && super::unobstructed(b,a),"{a:?} to {b:?}");
-        assert!(super::contact(b[0],b[1],b[2]).is_none());
+    let start = [x - 0.05, y, z];
+    let turn = [start[0] + crate::watch::CORE, y, z];
+    let end = [turn[0], lane, z];
+    for (a, b) in [(start, turn), (turn, end)] {
+        assert!(super::unobstructed(a, b) && super::unobstructed(b, a), "{a:?} to {b:?}");
+        assert!(super::contact(b[0], b[1], b[2]).is_none());
     }
 }
 
 #[test]
 fn the_return_route_slides_along_the_tip_of_the_bar() {
-    for (n,m) in [(105,107),(106,108)] {
+    for (n, m) in [(105, 107), (106, 108)] {
         let side = super::waypoint(crate::deck::node(n));
         let tip = super::waypoint(crate::deck::node(m));
-        let corner = [side[0],tip[1],tip[2]];
-        assert!(super::unobstructed(side,corner) && super::unobstructed(corner,tip),
-            "blocked return from {side:?} around {corner:?} to {tip:?}");
+        let corner = [side[0], tip[1], tip[2]];
+        assert!(
+            super::unobstructed(side, corner) && super::unobstructed(corner, tip),
+            "blocked return from {side:?} around {corner:?} to {tip:?}"
+        );
     }
 }
 
 #[test]
 fn the_bars_stop_a_body_but_leave_both_aisles_open() {
     for i in 0..4 {
-        let first = helm::fittings::BARS+i*36;
-        let (near,far) = handles(first);
-        let bars = [near,far.unwrap_or(near)];
-        for j in (first..first+36).step_by(6) {
+        let first = helm::fittings::BARS + i * 36;
+        let (near, far) = handles(first);
+        let bars = [near, far.unwrap_or(near)];
+        for j in (first..first + 36).step_by(6) {
             let a = gunnery::point(j);
-            let b = gunnery::point(j+2);
-            let middle = (a+b)*0.5;
-            for (handle,tip) in bars.into_iter().zip([a,b]) {
-                for p in [middle,tip] {
-                    assert!((p.x-handle.x).abs()<=handle.half-RADIUS+1e-6);
-                    assert!((p.y-handle.y).abs()<=handle.beam-RADIUS+1e-6);
-                    assert!(!super::clear(p.x,p.y));
+            let b = gunnery::point(j + 2);
+            let middle = (a + b) * 0.5;
+            for (handle, tip) in bars.into_iter().zip([a, b]) {
+                for p in [middle, tip] {
+                    assert!((p.x - handle.x).abs() <= handle.half - RADIUS + 1e-6);
+                    assert!((p.y - handle.y).abs() <= handle.beam - RADIUS + 1e-6);
+                    assert!(!super::clear(p.x, p.y));
                 }
             }
         }
     }
-    for side in [-1.0,1.0] {
-        let lane = side*1.75;
-        assert!(super::unobstructed([-6.65,lane,2.18],[-3.85,lane,2.18]));
-        let start = Vec3::new(-5.8,lane,2.18);
-        let hit = super::sweep(start,math::Vec2::new(0.0,-side),RADIUS).unwrap();
-        let (a,b) = handles(helm::fittings::BARS+2*36);
-        let tip = b.filter(|p| p.y*side>0.0).unwrap_or(a);
-        assert!((lane.abs()-hit.time-tip.y.abs()-tip.beam).abs()<1e-6);
+    for side in [-1.0, 1.0] {
+        let lane = side * 1.75;
+        assert!(super::unobstructed([-6.65, lane, 2.18], [-3.85, lane, 2.18]));
+        let start = Vec3::new(-5.8, lane, 2.18);
+        let hit = super::sweep(start, math::Vec2::new(0.0, -side), RADIUS).unwrap();
+        let (a, b) = handles(helm::fittings::BARS + 2 * 36);
+        let tip = b.filter(|p| p.y * side > 0.0).unwrap_or(a);
+        assert!((lane.abs() - hit.time - tip.y.abs() - tip.beam).abs() < 1e-6);
     }
 }
 
 #[test]
 fn hatch_corners_bound_the_entire_drawn_board() {
-    for first in [GRATING,helm::END] {
-        let points:[[f32;3];36] = core::array::from_fn(|i:usize|
-            gunnery::point(first+i).to_array().map(|v:f64| v as f32));
+    for first in [GRATING, helm::END] {
+        let points: [[f32; 3]; 36] =
+            core::array::from_fn(|i: usize| gunnery::point(first + i).to_array().map(|v: f64| v as f32));
         let b = blaze_cad_mesh::Aabb::vertices(&points).unwrap();
         let shape = board(first);
-        assert!((shape.x-shape.half+RADIUS-b.lo.x).abs()<1e-6);
-        assert!((shape.x+shape.half-RADIUS-b.hi.x).abs()<1e-6);
-        assert!((shape.y-shape.beam+RADIUS-b.lo.y).abs()<1e-6);
-        assert!((shape.y+shape.beam-RADIUS-b.hi.y).abs()<1e-6);
+        assert!((shape.x - shape.half + RADIUS - b.lo.x).abs() < 1e-6);
+        assert!((shape.x + shape.half - RADIUS - b.hi.x).abs() < 1e-6);
+        assert!((shape.y - shape.beam + RADIUS - b.lo.y).abs() < 1e-6);
+        assert!((shape.y + shape.beam - RADIUS - b.hi.y).abs() < 1e-6);
     }
 }
 
 // The base ring projects inboard. The trucks run only under the bed,
 // leaving room to pass between guns and to approach the rail.
-fn gun(back:Vec3) -> [Block;2] {
+fn gun(back: Vec3) -> [Block; 2] {
     // The top of the barrel is below the shoulders. Only hips and
     // legs need clearance beside the low trucks and breech.
     let waist = 0.125;
     let side = back.y.signum();
     let low = gunnery::BUTTON;
     let high = gunnery::MUZZLE;
-    [Block(x:back.x,y:back.y+side*(high+low)*0.5,
-           half:gunnery::BASE_RADIUS+waist,beam:(high-low)*0.5+waist,margin:waist),
-     Block(x:back.x,y:back.y+side*gunnery::BED_AT,
-           half:gunnery::HALF_AXLE+gunnery::HUB_END+waist,beam:gunnery::BED_HALF+waist,margin:waist)]
+    [
+        Block(
+            x: back.x,
+            y: back.y + side * (high + low) * 0.5,
+            half: gunnery::BASE_RADIUS + waist,
+            beam: (high - low) * 0.5 + waist,
+            margin: waist,
+        ),
+        Block(
+            x: back.x,
+            y: back.y + side * gunnery::BED_AT,
+            half: gunnery::HALF_AXLE + gunnery::HUB_END + waist,
+            beam: gunnery::BED_HALF + waist,
+            margin: waist,
+        ),
+    ]
 }
 
 #[test]
 fn collision_cells_enclose_each_generated_gun_and_carriage() {
-    let mut vertices = [[0.0;14];gunnery::GUN];
+    let mut vertices = [[0.0; 14]; gunnery::GUN];
     for i in 0..gunnery::DECK {
-        let mut mesh = helm::Mesh { vertices:&mut vertices,cursor:0,material:7.0 };
-        gunnery::carriage(mut mesh,i);
-        let split = helm::turn_count(12,gunnery::BARREL);
-        let [tube,stock] = gun(gunnery::breech(i));
-        for (shape,rows) in [(tube,&vertices[..split]),(stock,&vertices[split..gunnery::GUN-24])] {
+        let mut mesh = helm::Mesh { vertices: &mut vertices, cursor: 0, material: 7.0 };
+        gunnery::carriage(mut mesh, i);
+        let split = helm::turn_count(12, gunnery::BARREL);
+        let [tube, stock] = gun(gunnery::breech(i));
+        for (shape, rows) in [(tube, &vertices[..split]), (stock, &vertices[split..gunnery::GUN - 24])] {
             let b = blaze_cad_mesh::Aabb::vertices(rows).unwrap();
-            for p in [b.lo,b.hi] {
-                assert!((p.x-shape.x).abs()<=shape.half-shape.margin+1e-5);
+            for p in [b.lo, b.hi] {
+                assert!((p.x - shape.x).abs() <= shape.half - shape.margin + 1e-5);
                 // A tilted lip projects a few millimetres farther along the beam.
-                assert!((p.y-shape.y).abs()<=shape.beam-shape.margin+0.004);
+                assert!((p.y - shape.y).abs() <= shape.beam - shape.margin + 0.004);
             }
         }
     }
 }
 
-fn visit(x:f64,y:f64,dx:f64,dy:f64,move take:impl FnMut(Block)) {
+fn visit(x: f64, y: f64, dx: f64, dy: f64, move take: impl FnMut(Block)) {
     let mut take = take;
-    let mut offer = |b:Block| {
-        if (x-b.x).abs()<=b.half+dx && (y-b.y).abs()<=b.beam+dy { take(b); }
+    let mut offer = |b: Block| {
+        if (x - b.x).abs() <= b.half + dx && (y - b.y).abs() <= b.beam + dy {
+            take(b);
+        }
     };
-    for &[a,b,w,h] in FITTINGS { offer(Block(x:a,y:b,half:w,beam:h,margin:RADIUS)); }
-    if y.abs()<=1.0+dy {
+    for &[a, b, w, h] in FITTINGS {
+        offer(Block(x: a, y: b, half: w, beam: h, margin: RADIUS));
+    }
+    if y.abs() <= 1.0 + dy {
         for first in LOWER_MASTS {
             let axis = gunnery::point(first).x;
-            if (x-axis).abs()<=1.0+dx {
-                if let Some(z) = planks::height(axis,0.0) { offer(mast(first,z)); }
+            if (x - axis).abs() <= 1.0 + dx {
+                if let Some(z) = planks::height(axis, 0.0) {
+                    offer(mast(first, z));
+                }
             }
         }
     }
-    if (x+15.9).abs()<=1.2+dx { offer(board(helm::END)); }
-    if x.abs()>8.0+dx { return; }
-    if y.abs()<=1.85+dy {
-        if (x+3.6).abs()<=1.2+dx { offer(board(GRATING)); }
-        if x-dx< -4.0 {
-            for i in [2,1,3,0] {
-                let (a,b) = handles(helm::fittings::BARS+i*36);
+    if (x + 15.9).abs() <= 1.2 + dx {
+        offer(board(helm::END));
+    }
+    if x.abs() > 8.0 + dx {
+        return;
+    }
+    if y.abs() <= 1.85 + dy {
+        if (x + 3.6).abs() <= 1.2 + dx {
+            offer(board(GRATING));
+        }
+        if x - dx < -4.0 {
+            for i in [2, 1, 3, 0] {
+                let (a, b) = handles(helm::fittings::BARS + i * 36);
                 offer(a);
-                if let Some(other) = b { offer(other); }
+                if let Some(other) = b {
+                    offer(other);
+                }
             }
         }
         for i in 0..5 {
-            let start = CASKS+i*CASK;
+            let start = CASKS + i * CASK;
             let a = gunnery::point(start);
-            if (a.x-x).abs()>0.80+dx { continue; }
-            let p = (a+gunnery::point(start+5*6))*0.5;
-            offer(Block(x:p.x,y:p.y,half:0.49,beam:0.49,margin:RADIUS));
+            if (a.x - x).abs() > 0.80 + dx {
+                continue;
+            }
+            let p = (a + gunnery::point(start + 5 * 6)) * 0.5;
+            offer(Block(x: p.x, y: p.y, half: 0.49, beam: 0.49, margin: RADIUS));
         }
     }
-    if y.abs()+dy>=1.8 {
-        for i in 0..gunnery::DECK/2 {
-            let p = gunnery::breech(2*i);
-            if (p.x-x).abs()>dx+gunnery::HALF_AXLE+gunnery::HUB_END+RADIUS { continue; }
-            for side in [-1.0,1.0] {
-                if y*side+dy<1.8 { continue; }
-                for b in gun(Vec3::new(p.x,p.y*side,p.z)) { offer(b); }
+    if y.abs() + dy >= 1.8 {
+        for i in 0..gunnery::DECK / 2 {
+            let p = gunnery::breech(2 * i);
+            if (p.x - x).abs() > dx + gunnery::HALF_AXLE + gunnery::HUB_END + RADIUS {
+                continue;
+            }
+            for side in [-1.0, 1.0] {
+                if y * side + dy < 1.8 {
+                    continue;
+                }
+                for b in gun(Vec3::new(p.x, p.y * side, p.z)) {
+                    offer(b);
+                }
             }
         }
     }

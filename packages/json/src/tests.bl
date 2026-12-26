@@ -11,8 +11,8 @@ use blaze_own::{Alloc, DropWith, String, Vec, cap};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls};
 
 use crate::{
-    BytesAs, Duplicates, Error, Event, Expected, JsonPlant, KeyOrder, Limits, Reader, StreamError, Style,
-    Unwritable, What, WriteOptions, Writer, line_col, read_in, to_string_in, to_string_planted,
+    BytesAs, Duplicates, Error, Event, Expected, JsonPlant, KeyOrder, Limits, Reader, StreamError, Style, Unwritable,
+    What, WriteOptions, Writer, line_col, read_in, to_string_in, to_string_planted,
 };
 
 pub(crate) type TestString = String<Alloc<'static>>;
@@ -102,7 +102,10 @@ fn typed_shortcuts_read_strictly_and_write() {
 
     let unknown = read(br#"{"suite": "u", "timeout": 1, "timout": 2}"#);
     let Err(FromJsonError::Shape(error)) = unknown else { panic!("an unknown field is refused") };
-    assert!(blaze_own::text::format(heap(), core::format_args!("{error}")).contains("unknown field \"timout\""), "{error}");
+    assert!(
+        blaze_own::text::format(heap(), core::format_args!("{error}")).contains("unknown field \"timout\""),
+        "{error}"
+    );
     let syntax = read(b"{\"suite\": ");
     assert!(matches!(syntax, Err(FromJsonError::Syntax(Error { at: 10, .. }))));
     let kind = read(br#"{"suite": "u", "timeout": "30"}"#);
@@ -469,7 +472,7 @@ fn after_a_comma_the_reader_requires_another_item() {
         let mut reader = ok(Reader::new_in(text.as_bytes(), Limits::SHIPPED, heap()));
         let failure = loop {
             match reader.next() {
-                Ok(Some(_)) => {},
+                Ok(Some(_)) => {}
                 other => break err(other),
             }
         };
@@ -490,16 +493,30 @@ fn the_reader_streams_events() {
                     let suffix = if k.as_plain().is_some() { "" } else { "*" };
                     blaze_own::text::format(heap(), core::format_args!("{}:{}{suffix}", item.at, k.raw()))
                 }
-                Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) |
-                Event::StartList | Event::EndList | Event::StartMap | Event::EndMap => {
-                    blaze_own::text::format(heap(), core::format_args!("{}:{:?}", item.at, item.event))
-                }
+                Event::Null
+                | Event::Bool(_)
+                | Event::Int(_)
+                | Event::Float(_)
+                | Event::StartList
+                | Event::EndList
+                | Event::StartMap
+                | Event::EndMap => blaze_own::text::format(heap(), core::format_args!("{}:{:?}", item.at, item.event)),
             };
             seen.push(shown);
         }
         assert_eq!(
             seen.as_slice(),
-            ["0:StartMap", "1:a", "6:StartList", "7:Int(Int(NonNegative(1)))", "10:x\\n*", "15:EndList", "18:b", "23:y", "26:EndMap"]
+            [
+                "0:StartMap",
+                "1:a",
+                "6:StartList",
+                "7:Int(Int(NonNegative(1)))",
+                "10:x\\n*",
+                "15:EndList",
+                "18:b",
+                "23:y",
+                "26:EndMap"
+            ]
         );
     };
 }
@@ -540,7 +557,9 @@ pub(crate) fn draw_value(tape: &Tape, depth: u32) -> V {
         }
         _ => {
             let mut map = Map::new_in(heap());
-            for (key, value) in tape.vec(0..=4, "map", |t| (t.text_from("ab\"\\\u{1}é", 0..=3, "key"), draw_value(t, depth - 1))) {
+            for (key, value) in
+                tape.vec(0..=4, "map", |t| (t.text_from("ab\"\\\u{1}é", 0..=3, "key"), draw_value(t, depth - 1)))
+            {
                 map.insert(String::from_str_in(&key, heap()), value);
             }
             Value::Map(map)
@@ -594,8 +613,8 @@ fn round_trip(tape: &Tape, plant: impl Planted<JsonPlant> + Copy) -> Result<(), 
     }
     let doc = crate::Document::read_in(text.as_bytes(), Limits::SHIPPED, heap())
         .map_err(|error| Broken::Oracle(TripBroken::Reader { error }))?;
-    let out = doc.to_string_in(WriteOptions::COMPACT, heap())
-        .map_err(|error| Broken::Oracle(TripBroken::Writer { error }))?;
+    let out =
+        doc.to_string_in(WriteOptions::COMPACT, heap()).map_err(|error| Broken::Oracle(TripBroken::Writer { error }))?;
     if out.as_str() != text.as_str() {
         return Err(Broken::Oracle(TripBroken::Events { events: out, text }));
     }
@@ -832,8 +851,9 @@ fn sample_unifies_nested_rows_before_deciding_optional_fields() {
 #[test]
 fn sample_reports_the_conflicting_element_and_missing_evidence() {
     let sample = r#"[{"a.b":[1]},{"a.b":[2,false]}]"#;
-    let crate::SampleError::Mixed { path, expected, found } = err(crate::shape_in(sample, &Render, heap()))
-    else { panic!("expected conflicting kinds") };
+    let crate::SampleError::Mixed { path, expected, found } = err(crate::shape_in(sample, &Render, heap())) else {
+        panic!("expected conflicting kinds")
+    };
     assert_eq!(path.as_str(), r#"$[1]["a.b"][1]"#);
     assert_eq!(expected, blaze_data::Kind::Int);
     assert_eq!(found, blaze_data::Kind::Bool);
@@ -913,8 +933,10 @@ fn document_and_numeric_reader_stop_at_the_same_fraction_delimiters() {
 #[test]
 fn exact_numbers_keep_the_grammar_and_limits() {
     let error = |text: &[u8], limits| err(crate::Document::read_in(text, limits, heap()).map(drop));
-    for bad in ["+1", "-", "00", "-01", "1.", "2e", "0E+", "2e-3x", "[1 2]", "[0,]", "NaN",
-        "{\"x\":1,\"x\":2}", r#"{"x":1,"\u0078":2}"#, r#"[1,"\ud800"]"#] {
+    for bad in [
+        "+1", "-", "00", "-01", "1.", "2e", "0E+", "2e-3x", "[1 2]", "[0,]", "NaN", "{\"x\":1,\"x\":2}",
+        r#"{"x":1,"\u0078":2}"#, r#"[1,"\ud800"]"#,
+    ] {
         assert_eq!(error(bad.as_bytes(), Limits::SHIPPED), refused(bad.as_bytes()), "{bad}");
     }
     let limits = Limits { most_number_len: 4, most_depth: 1, most_bytes: 16, ..Limits::SHIPPED };

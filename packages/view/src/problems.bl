@@ -1,16 +1,7 @@
 #[derive(Clone, PartialEq)]
-pub type Key(
-    code: Option<String>,
-    message: String,
-    context: String,
-    file: Option<String>,
-)
+pub type Key(code: Option<String>, message: String, context: String, file: Option<String>)
 
-pub type Report(
-    pub retained: Vec<Key>,
-    pub added: Vec<Key>,
-    pub lines: Vec<String>,
-)
+pub type Report(pub retained: Vec<Key>, pub added: Vec<Key>, pub lines: Vec<String>)
 
 fn context(text: &str, at: &blaze_session::Place) -> String {
     let Some(before) = text.get(..at.start as usize) else { return String::new() };
@@ -39,11 +30,7 @@ fn diagnostic(p: &blaze_session::Problem, children: usize) -> String {
     lines.join("\n")
 }
 
-pub fn compare(
-    events: &[blaze_session::Event],
-    old: &[Key],
-    files: &dyn Fn(&str) -> Option<String>,
-) -> Report {
+pub fn compare(events: &[blaze_session::Event], old: &[Key], files: &dyn Fn(&str) -> Option<String>) -> Report {
     let mut roots: Vec<&blaze_session::Problem> = Vec::new();
     let mut counts: Vec<usize> = Vec::new();
     let mut owners: Vec<(u64, usize)> = Vec::new();

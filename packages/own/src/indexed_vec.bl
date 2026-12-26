@@ -258,11 +258,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
         // returned above.
         debug_assert!(!is_zst::<T>() && required > self.capacity());
 
-        let target = if exact {
-            required
-        } else {
-            growth_capacity::<T>(self.capacity(), required).min(I::MAX_USIZE)
-        };
+        let target = if exact { required } else { growth_capacity::<T>(self.capacity(), required).min(I::MAX_USIZE) };
         let layout = Layout::array::<T>(target).map_err(|_| overflow)?;
         let target_idx = I::from_usize(target).ok_or(overflow)?;
         Ok((target_idx, layout))
@@ -406,10 +402,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
     /// blocks to their arenas.
     #[cold]
     #[inline(never)]
-    unsafe fn try_grow_in_bump<'id, A: Allocator>(
-        &mut self,
-        arena: &BrandedBump<'id, A>,
-    ) -> Result<(), AllocFailure> {
+    unsafe fn try_grow_in_bump<'id, A: Allocator>(&mut self, arena: &BrandedBump<'id, A>) -> Result<(), AllocFailure> {
         debug_assert!(self.len == self.cap);
         let (new_cap, new_layout) = self.plan_grow(1, false)?;
         let refused = AllocFailure::Refused { what: type_name::<T>(), layout: new_layout };
@@ -693,10 +686,7 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
     }
 
     /// Creates a `BrandedVecIdx` containing clones of `slice` in `alloc`.
-    pub fn try_from_slice_in<A: Allocator>(
-        alloc: &BrandedAlloc<'id, A>,
-        slice: &[T],
-    ) -> Result<Self, AllocFailure>
+    pub fn try_from_slice_in<A: Allocator>(alloc: &BrandedAlloc<'id, A>, slice: &[T]) -> Result<Self, AllocFailure>
     where
         T: Clone,
     {
@@ -727,10 +717,7 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
 
     /// Clones `self` into a fresh `BrandedVecIdx` backed by `alloc`.
     #[inline]
-    pub fn try_clone_in<A: Allocator>(
-        &self,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<Self, AllocFailure>
+    pub fn try_clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Result<Self, AllocFailure>
     where
         T: Clone,
     {
@@ -875,11 +862,7 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
     /// overflow or OOM.
     #[inline]
     #[track_caller]
-    pub fn reserve<A: Allocator>(
-        #[blaze::consumes] &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        additional: usize,
-    ) {
+    pub fn reserve<A: Allocator>(#[blaze::consumes] &mut self, alloc: &BrandedAlloc<'id, A>, additional: usize) {
         if let Err(failure) = self.try_reserve(alloc, additional) {
             fail_in(failure, alloc.alloc());
         }
@@ -901,11 +884,7 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
     /// Like [`Self::try_reserve_exact`], panicking on overflow or allocation failure.
     #[inline]
     #[track_caller]
-    pub fn reserve_exact<A: Allocator>(
-        #[blaze::consumes] &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        additional: usize,
-    ) {
+    pub fn reserve_exact<A: Allocator>(#[blaze::consumes] &mut self, alloc: &BrandedAlloc<'id, A>, additional: usize) {
         if let Err(failure) = self.try_reserve_exact(alloc, additional) {
             fail_in(failure, alloc.alloc());
         }
@@ -945,11 +924,7 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
     #[blaze::cost(amortized O(1))]
     #[inline]
     #[track_caller]
-    pub fn push<A: Allocator>(
-        #[blaze::consumes] &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        #[blaze::consumes] value: T,
-    ) {
+    pub fn push<A: Allocator>(#[blaze::consumes] &mut self, alloc: &BrandedAlloc<'id, A>, #[blaze::consumes] value: T) {
         self.reserve(alloc, 1);
         self.push_reserved(value);
     }
@@ -994,11 +969,8 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
     /// Appends clones of `other` into `self`; panics with [`AllocFailure`], naming the
     /// allocator, on overflow or OOM.
     #[track_caller]
-    pub fn extend_from_slice<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        other: &[T],
-    ) where
+    pub fn extend_from_slice<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, other: &[T])
+    where
         T: Clone,
     {
         if let Err(failure) = self.try_extend_from_slice(alloc, other) {
@@ -1081,9 +1053,7 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
     }
 }
 
-impl<'a, 'id, T, I: LenIdx, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
-    for BrandedVecIdx<'id, T, I>
-{
+impl<'a, 'id, T, I: LenIdx, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for BrandedVecIdx<'id, T, I> {
     #[inline]
     #[blaze::consumes]
     fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
@@ -1097,7 +1067,9 @@ impl<'a, T, I: LenIdx> IntoIterator for &'a BrandedVecIdx<'_, T, I> {
     type IntoIter = slice::Iter<'a, T>;
 
     #[inline]
-    fn into_iter(self) -> Self::IntoIter { self.as_slice().iter() }
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
 }
 
 impl<'a, T, I: LenIdx> IntoIterator for &'a mut BrandedVecIdx<'_, T, I> {
@@ -1105,7 +1077,9 @@ impl<'a, T, I: LenIdx> IntoIterator for &'a mut BrandedVecIdx<'_, T, I> {
     type IntoIter = slice::IterMut<'a, T>;
 
     #[inline]
-    fn into_iter(self) -> Self::IntoIter { self.as_mut_slice().iter_mut() }
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_mut_slice().iter_mut()
+    }
 }
 
 // Compile-time hardware-floor layout proofs (64-bit targets).

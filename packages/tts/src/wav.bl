@@ -133,35 +133,25 @@ impl WavHeader {
     /// Parses and strictly validates a 44-byte canonical RIFF/WAVE header.
     pub fn parse(bytes: &[u8]) -> Result<Self, TtsError> {
         if bytes.len() < WAV_HEADER_BYTES {
-            return Err(TtsError::InvalidWavHeader {
-                reason: "buffer shorter than 44-byte RIFF/WAVE header",
-            });
+            return Err(TtsError::InvalidWavHeader { reason: "buffer shorter than 44-byte RIFF/WAVE header" });
         }
         if !bytes.starts_with(b"RIFF") || bytes.get(8..12) != Some(b"WAVE".as_slice()) {
-            return Err(TtsError::InvalidWavHeader {
-                reason: "missing RIFF or WAVE magic",
-            });
+            return Err(TtsError::InvalidWavHeader { reason: "missing RIFF or WAVE magic" });
         }
         if bytes.get(12..16) != Some(b"fmt ".as_slice()) || bytes.get(36..40) != Some(b"data".as_slice()) {
-            return Err(TtsError::InvalidWavHeader {
-                reason: "missing fmt or data chunk tag",
-            });
+            return Err(TtsError::InvalidWavHeader { reason: "missing fmt or data chunk tag" });
         }
         let riff_chunk_size = read_u32_le(bytes, 4)?;
         let fmt_chunk_size = read_u32_le(bytes, 16)?;
         if fmt_chunk_size != 16 {
-            return Err(TtsError::InvalidWavHeader {
-                reason: "fmt chunk size must be 16",
-            });
+            return Err(TtsError::InvalidWavHeader { reason: "fmt chunk size must be 16" });
         }
         let format_tag = read_u16_le(bytes, 20)?;
         let format = match format_tag {
             1 => WavFormat::Pcm16,
             3 => WavFormat::Float32,
             _ => {
-                return Err(TtsError::InvalidWavHeader {
-                    reason: "unsupported WAVE format tag",
-                });
+                return Err(TtsError::InvalidWavHeader { reason: "unsupported WAVE format tag" });
             }
         };
         let channels = read_u16_le(bytes, 22)?;
@@ -172,47 +162,27 @@ impl WavHeader {
         let data_bytes = read_u32_le(bytes, 40)?;
 
         if bits_per_sample != format.bits_per_sample() {
-            return Err(TtsError::InvalidWavHeader {
-                reason: "bits_per_sample mismatches format tag",
-            });
+            return Err(TtsError::InvalidWavHeader { reason: "bits_per_sample mismatches format tag" });
         }
         let pcm = Pcm { rate, channels };
-        let layout = FrameLayout::try_new(pcm, format).ok_or(TtsError::InvalidWavHeader {
-            reason: "invalid rate, channel count or byte rate overflow",
-        })?;
+        let layout = FrameLayout::try_new(pcm, format)
+            .ok_or(TtsError::InvalidWavHeader { reason: "invalid rate, channel count or byte rate overflow" })?;
         if block_align != layout.block_align || byte_rate != layout.byte_rate {
-            return Err(TtsError::InvalidWavHeader {
-                reason: "block alignment or byte rate mismatches audio format",
-            });
+            return Err(TtsError::InvalidWavHeader { reason: "block alignment or byte rate mismatches audio format" });
         }
         if data_bytes % u32::from(layout.block_align) != 0 {
-            return Err(TtsError::InvalidWavHeader {
-                reason: "data chunk ends in a partial audio frame",
-            });
+            return Err(TtsError::InvalidWavHeader { reason: "data chunk ends in a partial audio frame" });
         }
-        let expected_riff = data_bytes.checked_add(36).ok_or(TtsError::InvalidWavHeader {
-            reason: "RIFF chunk size overflow",
-        })?;
+        let expected_riff =
+            data_bytes.checked_add(36).ok_or(TtsError::InvalidWavHeader { reason: "RIFF chunk size overflow" })?;
         if riff_chunk_size != expected_riff {
-            return Err(TtsError::InvalidWavHeader {
-                reason: "RIFF chunk size does not equal 36 + data_bytes",
-            });
+            return Err(TtsError::InvalidWavHeader { reason: "RIFF chunk size does not equal 36 + data_bytes" });
         }
         if usize::try_from(data_bytes) != Ok(bytes.len() - WAV_HEADER_BYTES) {
-            return Err(TtsError::InvalidWavHeader {
-                reason: "buffer length does not match 44 + data_bytes",
-            });
+            return Err(TtsError::InvalidWavHeader { reason: "buffer length does not match 44 + data_bytes" });
         }
 
-        Ok(Self {
-            format,
-            pcm,
-            byte_rate,
-            block_align,
-            bits_per_sample,
-            riff_chunk_size,
-            data_bytes,
-        })
+        Ok(Self { format, pcm, byte_rate, block_align, bits_per_sample, riff_chunk_size, data_bytes })
     }
 }
 
@@ -232,33 +202,24 @@ fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, TtsError> {
 
 /// Deterministically encodes interleaved `f32` audio samples (`[-1.0, 1.0]`) into a RIFF/WAVE
 /// buffer using explicit `alloc`. Non-finite and subnormal samples encode as silence.
-pub fn encode_wav(
-    samples: &[f32],
-    opts: WavEncodeOpts,
-) -> Result<WavBuffer, TtsError> using alloc: Alloc<'_> {
+pub fn encode_wav(samples: &[f32], opts: WavEncodeOpts) -> Result<WavBuffer, TtsError> using alloc: Alloc<'_> {
     let rate = opts.pcm.rate;
     let channels = opts.pcm.channels;
-    let FrameLayout { block_align, byte_rate } = FrameLayout::try_new(opts.pcm, opts.format)
-        .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
+    let FrameLayout { block_align, byte_rate } =
+        FrameLayout::try_new(opts.pcm, opts.format).ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
     let ch_usize = usize::from(channels);
     if samples.len() % ch_usize != 0 {
         return Err(TtsError::InvalidAudioFormat { rate, channels });
     }
 
     let bytes_per_sample = opts.format.bytes_per_sample();
-    let data_bytes_usize = samples
-        .len()
-        .checked_mul(bytes_per_sample)
-        .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
-    let data_bytes = usize_to_u32(data_bytes_usize)
-        .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
-    let riff_chunk_size = data_bytes
-        .checked_add(36)
-        .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
+    let data_bytes_usize =
+        samples.len().checked_mul(bytes_per_sample).ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
+    let data_bytes = usize_to_u32(data_bytes_usize).ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
+    let riff_chunk_size = data_bytes.checked_add(36).ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
 
-    let total_bytes = WAV_HEADER_BYTES
-        .checked_add(data_bytes_usize)
-        .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
+    let total_bytes =
+        WAV_HEADER_BYTES.checked_add(data_bytes_usize).ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
     let out = Vec::try_with_capacity(total_bytes).map_err(TtsError::Allocation)?;
     let mut out = LinearGuard::new(out, |v| v.drop_with(alloc));
     let mut append = |bytes: &[u8]| out.try_extend_from_slice(bytes).map_err(TtsError::Allocation);

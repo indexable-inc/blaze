@@ -2,12 +2,15 @@
 //! of copying rows. A cursor bounds all scans until the next commit.
 
 pub fn rounds<E>(
-    limit: usize, move exhausted: impl Fn() -> E,
+    limit: usize,
+    move exhausted: impl Fn() -> E,
     move advance: impl FnMut(usize) -> Result<bool, E>,
 ) -> Result<(), E> {
     let mut step = advance;
     for round in 0..limit {
-        if !step(round)? { return Ok(()); }
+        if !step(round)? {
+            return Ok(());
+        }
     }
     Err(exhausted())
 }
@@ -21,15 +24,24 @@ pub trait Stratum {
     fn batch(self) -> Self::Batch;
     fn positions(self, rule: usize) -> Result<usize, Self::Error>;
     fn recursive(self, rule: usize, position: usize) -> bool;
-    fn evaluate(self, rule: usize, move position: Option<usize>, from: &Self::Cursor,
-        to: &Self::Cursor, mut batch: Self::Batch) -> Result<(), Self::Error>;
+    fn evaluate(
+        self,
+        rule: usize,
+        move position: Option<usize>,
+        from: &Self::Cursor,
+        to: &Self::Cursor,
+        mut batch: Self::Batch,
+    ) -> Result<(), Self::Error>;
     fn commit(mut self, move batch: Self::Batch) -> Result<bool, Self::Error>;
 }
 
 /// Seed every rule once. Subsequent rounds differentiate one recursive
 /// occurrence at a time. Commit must deduplicate overlaps before reporting growth.
 pub fn stratum<S: Stratum>(
-    mut state: S, rules: &[usize], limit: usize, move exhausted: impl Fn() -> S::Error,
+    mut state: S,
+    rules: &[usize],
+    limit: usize,
+    move exhausted: impl Fn() -> S::Error,
 ) -> Result<(), S::Error> {
     let mut from = state.cursor();
     rounds(limit, move exhausted, |round| {
@@ -55,7 +67,9 @@ pub fn stratum<S: Stratum>(
 /// bindings to its left. Advancing must undo the cursor's previous bindings
 /// even on exhaustion. The empty conjunction emits one binding.
 pub fn indexed_join<A: core::alloc::Allocator, Env, Out, Cursor, E>(
-    move alloc: A, mut env: Env, mut out: Out,
+    move alloc: A,
+    mut env: Env,
+    mut out: Out,
     move open: impl Fn(usize, &mut Env, &Out) -> Result<Option<Cursor>, E>,
     move advance: impl Fn(&mut Cursor, &mut Env) -> Result<bool, E>,
     move mut emit: impl FnMut(&Env, &mut Out) -> Result<(), E>,
@@ -68,8 +82,12 @@ pub fn indexed_join<A: core::alloc::Allocator, Env, Out, Cursor, E>(
             None => emit(&env, &mut out)?,
         }
         loop {
-            let Some(cursor) = stack.as_mut_slice().last_mut() else { return Ok(()); };
-            if advance(&mut *cursor, &mut env)? { break; }
+            let Some(cursor) = stack.as_mut_slice().last_mut() else {
+                return Ok(());
+            };
+            if advance(&mut *cursor, &mut env)? {
+                break;
+            }
             let _ = stack.pop();
         }
     }

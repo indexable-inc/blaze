@@ -111,7 +111,9 @@ pub fn entry_size(name: &[u8], value: &[u8]) -> u64 {
 
 fn size_from_lengths(name: usize, value: usize) -> u64 {
     // usize to u64 cannot lose bits on any target blaze builds for.
-    u64::try_from(name).unwrap_or(u64::MAX).saturating_add(u64::try_from(value).unwrap_or(u64::MAX))
+    u64::try_from(name)
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::try_from(value).unwrap_or(u64::MAX))
         .saturating_add(u64::from(ENTRY_OVERHEAD))
 }
 
@@ -245,7 +247,9 @@ impl<'a> Table<'a> {
         let mut evict = 0usize;
         let mut size = self.size;
         let additional = name.len().checked_add(value.len()).ok_or(AllocFailure::CapacityOverflow {
-            what: "HPACK entry", len: name.len(), additional: value.len(),
+            what: "HPACK entry",
+            len: name.len(),
+            additional: value.len(),
         })?;
         let remaining = u64::from(self.max).saturating_sub(new);
         while size > remaining {

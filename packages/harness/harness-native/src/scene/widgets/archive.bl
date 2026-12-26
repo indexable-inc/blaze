@@ -70,29 +70,40 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(ui_symbol)
         .is_a(faint)
         .set(Size { w: Sizing::fixed(icon_box), h: Sizing::fixed(icon_box) });
-    search
-        .child("text")
-        .is_a(ui_lead)
-        .is_a(muted)
-        .set(TextStyle { size: size_body, line: 16.0, role: 0, bold: 0, ..TextStyle::default() });
-    head.child("chips")
-        .is_a(ui_list)
-        .set(Size { w: Sizing::GROW, h: Sizing::FIT })
-        .set(Flex { axis: FlexAxis::Row, gap: 6.0, align: Align::Center, justify: Justify::Start, wrap: false });
+    search.child("text").is_a(ui_lead).is_a(muted).set(TextStyle {
+        size: size_body,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
+    head.child("chips").is_a(ui_list).set(Size { w: Sizing::GROW, h: Sizing::FIT }).set(Flex {
+        axis: FlexAxis::Row,
+        gap: 6.0,
+        align: Align::Center,
+        justify: Justify::Start,
+        wrap: false,
+    });
 
     let list = pane
         .child("list")
         .is_a(ui_scroll)
         .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
         .set(Padding { l: 10.0, r: 10.0, t: 0.0, b: 12.0 });
-    list.child("rows")
-        .is_a(ui_lazy_column)
-        .set(Lazy { count: 0, row: row_h, overscan: 6 })
-        .set(Flex { axis: FlexAxis::Column, gap: 1.0, align: Align::Stretch, justify: Justify::Start, wrap: false });
-    list.child("empty")
-        .is_a(ui_list)
-        .set(Size { w: Sizing::GROW, h: Sizing::GROW })
-        .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false });
+    list.child("rows").is_a(ui_lazy_column).set(Lazy { count: 0, row: row_h, overscan: 6 }).set(Flex {
+        axis: FlexAxis::Column,
+        gap: 1.0,
+        align: Align::Stretch,
+        justify: Justify::Start,
+        wrap: false,
+    });
+    list.child("empty").is_a(ui_list).set(Size { w: Sizing::GROW, h: Sizing::GROW }).set(Flex {
+        axis: FlexAxis::Column,
+        gap: 0.0,
+        align: Align::Center,
+        justify: Justify::Center,
+        wrap: false,
+    });
 
     // hn::KipArchive
     w.prefab("hn::KipArchive").set(Kip {
@@ -115,10 +126,14 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Size { w: Sizing::FIT, h: Sizing::fixed(chip_h) })
         .set(Padding { l: 10.0, r: 10.0, t: 0.0, b: 0.0 });
-    chip.child("label")
-        .is_a(ui_line)
-        .is_a(muted)
-        .set(TextStyle { size: size_run, line: 15.0, role: 0, bold: 0, weight: weight_row, ..TextStyle::default() });
+    chip.child("label").is_a(ui_line).is_a(muted).set(TextStyle {
+        size: size_run,
+        line: 15.0,
+        role: 0,
+        bold: 0,
+        weight: weight_row,
+        ..TextStyle::default()
+    });
 
     // hn::ArchSection
     let section = w
@@ -127,11 +142,14 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::End, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(row_h) })
         .set(Padding { l: row_pad, r: row_pad, t: 0.0, b: 5.0 });
-    section
-        .child("label")
-        .is_a(ui_line)
-        .is_a(faint)
-        .set(TextStyle { size: size_label, line: 14.0, role: 0, bold: 1, weight: weight_label, ..TextStyle::default() });
+    section.child("label").is_a(ui_line).is_a(faint).set(TextStyle {
+        size: size_label,
+        line: 14.0,
+        role: 0,
+        bold: 1,
+        weight: weight_label,
+        ..TextStyle::default()
+    });
 
     // hn::ArchRow
     let row = w
@@ -146,22 +164,24 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Row, gap: row_gap, align: Align::Center, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(row_h) })
         .set(Padding { l: 2.0, r: row_pad, t: 0.0, b: 0.0 });
-    row.child("indent")
-        .is_a(ui_node)
-        .set(Size { w: Sizing::fixed(0.0), h: Sizing::fixed(1.0) });
+    row.child("indent").is_a(ui_node).set(Size { w: Sizing::fixed(0.0), h: Sizing::fixed(1.0) });
     row.child("disclose").is_a(hn_disclosure);
-    row.child("glyph")
-        .is_a(ui_symbol)
-        .set(Size { w: Sizing::fixed(icon_box), h: Sizing::fixed(icon_box) });
-    row.child("name")
-        .is_a(ui_lead)
-        .is_a(ink)
-        .set(TextStyle { size: size_row, line: 16.0, role: 0, bold: 0, weight: weight_row, ..TextStyle::default() });
-    row.child("under")
-        .is_a(ui_lead)
-        .is_a(faint)
-        .set(LayoutPriority { value: -2.0 })
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, ..TextStyle::default() });
+    row.child("glyph").is_a(ui_symbol).set(Size { w: Sizing::fixed(icon_box), h: Sizing::fixed(icon_box) });
+    row.child("name").is_a(ui_lead).is_a(ink).set(TextStyle {
+        size: size_row,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        weight: weight_row,
+        ..TextStyle::default()
+    });
+    row.child("under").is_a(ui_lead).is_a(faint).set(LayoutPriority { value: -2.0 }).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     row.child("spacer").is_a(ui_spacer);
     row.child("status").is_a(hn_badge).set(LayoutPriority { value: 1.0 });
     let took = row
@@ -169,19 +189,25 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(ui_row)
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::End, wrap: false })
         .set(Size { w: Sizing::fixed(arch_took_w), h: Sizing::fixed(16.0) });
-    took.child("text")
-        .is_a(ui_line)
-        .is_a(faint)
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, ..TextStyle::default() });
+    took.child("text").is_a(ui_line).is_a(faint).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     let time = row
         .child("time")
         .is_a(ui_row)
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::End, wrap: false })
         .set(Size { w: Sizing::fixed(arch_time_w), h: Sizing::fixed(16.0) });
-    time.child("text")
-        .is_a(ui_line)
-        .is_a(faint)
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, ..TextStyle::default() });
+    time.child("text").is_a(ui_line).is_a(faint).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     // hn::ArchMore
     let more = w
@@ -194,10 +220,13 @@ pub fn build(w: WorldRef<'_>) {
         .set(HoverLook { dark: tone_hover.dark, light: tone_hover.light, pad: 0.0, radius: -1.0 })
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(row_h) });
-    more.child("label")
-        .is_a(ui_line)
-        .is_a(muted)
-        .set(TextStyle { size: size_run, line: 15.0, role: 0, bold: 0, ..TextStyle::default() });
+    more.child("label").is_a(ui_line).is_a(muted).set(TextStyle {
+        size: size_run,
+        line: 15.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     // hn::ArchNote
     let note = w
@@ -206,8 +235,11 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Column, gap: 6.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Size { w: Sizing::FIT, h: Sizing::FIT });
     note.child("kip").is_a(ui_node).add(Hoverable::id());
-    note.child("label")
-        .is_a(ui_line)
-        .is_a(faint)
-        .set(TextStyle { size: size_body, line: 16.0, role: 0, bold: 0, ..TextStyle::default() });
+    note.child("label").is_a(ui_line).is_a(faint).set(TextStyle {
+        size: size_body,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 }

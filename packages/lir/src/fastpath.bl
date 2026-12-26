@@ -4,17 +4,16 @@
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 
+use crate::{GuardedVec, guard_filled, guard_vec};
 use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::{Alloc, Erased, cap};
-use crate::{GuardedVec, guard_filled, guard_vec};
 
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, Value, View,
     body::BodyId,
     cfg::CfgAnalysis,
     func::{
-        Conv, FnAttrs, Inline, NONE, ParamKind, ParamRec, RefId, RefKind, RefRec, SigId,
-        SigRec, SlotKind, SlotRec,
+        Conv, FnAttrs, Inline, NONE, ParamKind, ParamRec, RefId, RefKind, RefRec, SigId, SigRec, SlotKind, SlotRec,
     },
     inline::{ImportedRef, local_data_stays_private},
     lto::{ModuleLto, OptimizedBody},
@@ -40,8 +39,12 @@ pub struct FastpathOpts {
 impl FastpathOpts {
     pub const fn aarch64() -> Self {
         Self {
-            cost_budget: 8, shared_budget: 0, max_int_regs: 8, max_fp_regs: 8,
-            win64: false, target_shrink_wrap: true,
+            cost_budget: 8,
+            shared_budget: 0,
+            max_int_regs: 8,
+            max_fp_regs: 8,
+            win64: false,
+            target_shrink_wrap: true,
         }
     }
 
@@ -104,40 +107,36 @@ impl<A: Allocator> Drop for FastpathModuleResult<A> {
 
 fn needs_frame(view: View<'_>, inst: usize) -> bool {
     match view.op(inst) {
-        Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect | Op::TailCall
-        | Op::TailCallIndirect | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::TlsAddr
-        | Op::Resume | Op::Asm | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::DynAlloca
-        | Op::StackSave | Op::StackRestore | Op::StackPointer | Op::FrameAddress
-        | Op::ReturnAddress | Op::Frem => true,
-        Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
-        | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl
-        | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat
-        | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow
-        | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
-        | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp
-        | Op::Fcmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc
-        | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub
-        | Op::Fmul | Op::Fdiv | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
-        | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
-        | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::AtomicLoad | Op::AtomicStore
-        | Op::AtomicRmw | Op::Cmpxchg => {
+        Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect
+        | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::TlsAddr | Op::Resume | Op::Asm | Op::AsmBr
+        | Op::Suspend | Op::Cancelled | Op::DynAlloca | Op::StackSave | Op::StackRestore | Op::StackPointer
+        | Op::FrameAddress | Op::ReturnAddress | Op::Frem => true,
+        Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::And | Op::Or
+        | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
+        | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax
+        | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
+        | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Fcmp
+        | Op::Select | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi
+        | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::FminNum
+        | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor
+        | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::AtomicLoad
+        | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg => {
             let wide = |ty: Ty| ty == Ty::I128 || ty == Ty::F128;
             let Some(&ty) = view.tys.get(inst) else { return true };
             let mut helper = wide(Ty(ty));
             view.each_value(inst, |v| helper |= wide(view.ty(Value(v))));
             helper
         }
-        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst
-        | Op::Null | Op::Uninit | Op::Freeze | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
-        | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::SlotAddr
-        | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Fence | Op::Splat | Op::Extract
-        | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
-        | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
-        | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
-        | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter
-        | Op::TargetIntrinsic | Op::Project | Op::Jump | Op::Br | Op::Switch | Op::Return
-        | Op::Unreachable | Op::Trap | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp
-        | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery => false,
+        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit
+        | Op::Freeze | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr
+        | Op::FuncAddr | Op::DataAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store
+        | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd
+        | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax
+        | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
+        | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::TargetIntrinsic
+        | Op::Project | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap
+        | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+        | Op::TexSample | Op::RayQuery => false,
     }
 }
 
@@ -168,8 +167,8 @@ fn trivial(v: View<'_>, i: usize, depth: u8) -> bool {
     if op == Op::Add {
         let a = o.value().index();
         let b = o.value().index();
-        let flag = |x| v.op(x) == Op::Icmp || (v.op(x) == Op::Zext
-            && matches!(v.ty(v.operands(x).value()), Ty::I1 | Ty::I8));
+        let flag =
+            |x| v.op(x) == Op::Icmp || (v.op(x) == Op::Zext && matches!(v.ty(v.operands(x).value()), Ty::I1 | Ty::I8));
         return (constant(v.op(a)) && flag(b)) || (constant(v.op(b)) && flag(a));
     }
     false
@@ -198,7 +197,11 @@ fn root(v: View<'_>, mut i: usize) -> usize {
 }
 
 fn flood<A: Allocator + Copy>(
-    cfg: &CfgAnalysis<A>, seen: &mut [bool], allowed: &[bool], reverse: bool, scratch: Alloc<'_>,
+    cfg: &CfgAnalysis<A>,
+    seen: &mut [bool],
+    allowed: &[bool],
+    reverse: bool,
+    scratch: Alloc<'_>,
 ) -> Option<()> {
     let mut work = guard_vec(cap::Vec::new(), scratch);
     for (i, &seed) in seen.iter().enumerate() {
@@ -230,7 +233,10 @@ struct Partition<'a> {
 // A trivial guard can already avoid a prologue by machine shrink-wrapping.
 // Count stores only on the return side, excluding setup shared with the call.
 fn trivial_exit<A: Allocator + Copy>(
-    v: View<'_>, cfg: &CfgAnalysis<A>, p: &Partition<'_>, scratch: Alloc<'_>,
+    v: View<'_>,
+    cfg: &CfgAnalysis<A>,
+    p: &Partition<'_>,
+    scratch: Alloc<'_>,
 ) -> Option<bool> {
     let mut to_rest = guard_filled(v.blocks(), false, scratch);
     for &t in p.targets.iter() {
@@ -264,8 +270,9 @@ fn trivial_exit<A: Allocator + Copy>(
                 let x = o.value().index();
                 let dst = root(v, o.value().index());
                 let Some(param) = own.get(dst) else { return Some(false) };
-                let copy = param.kind == ParamKind::Sret.to_byte() && (trivial(v, x, 4)
-                    || (v.op(x) == Op::Load && root(v, v.operands(x).value().index()) < own.len()));
+                let copy = param.kind == ParamKind::Sret.to_byte()
+                    && (trivial(v, x, 4)
+                        || (v.op(x) == Op::Load && root(v, v.operands(x).value().index()) < own.len()));
                 if !copy && !constant(v.op(x)) {
                     return Some(false);
                 }
@@ -282,7 +289,11 @@ fn trivial_exit<A: Allocator + Copy>(
     for b in 0..v.blocks() {
         if *p.rest.get(b)? {
             let d = degree.get_mut(b)?;
-            *d = cfg.preds(u32::try_from(b).ok()?).iter().filter(|&&x| p.rest.get(crate::index(x)) == Some(&true)).count();
+            *d = cfg
+                .preds(u32::try_from(b).ok()?)
+                .iter()
+                .filter(|&&x| p.rest.get(crate::index(x)) == Some(&true))
+                .count();
             if *d == 0 {
                 work.push(b);
             }
@@ -301,7 +312,10 @@ fn trivial_exit<A: Allocator + Copy>(
 }
 
 fn partition<'a, A: Allocator + Copy>(
-    v: View<'_>, cfg: &CfgAnalysis<A>, opts: FastpathOpts, scratch: Alloc<'a>,
+    v: View<'_>,
+    cfg: &CfgAnalysis<A>,
+    opts: FastpathOpts,
+    scratch: Alloc<'a>,
 ) -> Option<Partition<'a>> {
     let n = v.blocks();
     let mut clean = guard_filled(n, false, scratch);
@@ -363,10 +377,11 @@ fn partition<'a, A: Allocator + Copy>(
             if v.block_kind(block).is_landing() {
                 return None;
             }
-            let cold = v.block_kind(block) == BlockKind::Cold || v.block(block).any(|i| {
-                v.op(i) == Op::Trap || (matches!(v.op(i), Op::Call | Op::Invoke)
-                    && v.flags(i).contains(Flags::COLD))
-            });
+            let cold = v.block_kind(block) == BlockKind::Cold
+                || v.block(block).any(|i| {
+                    v.op(i) == Op::Trap
+                        || (matches!(v.op(i), Op::Call | Op::Invoke) && v.flags(i).contains(Flags::COLD))
+                });
             stats.cold_targets += usize::from(cold);
             *rest.get_mut(b)? = true;
             targets.push(b);
@@ -390,7 +405,9 @@ fn partition<'a, A: Allocator + Copy>(
         return None;
     }
     let p = Partition { keep, rest, targets, stats };
-    if opts.target_shrink_wrap && !opts.win64 && stats.cold_targets != stats.targets
+    if opts.target_shrink_wrap
+        && !opts.win64
+        && stats.cold_targets != stats.targets
         && trivial_exit(v, cfg, &p, scratch)?
     {
         return None;
@@ -421,7 +438,9 @@ fn fits(params: &[ParamRec], selector: bool, opts: FastpathOpts) -> bool {
     let mut fps = 0;
     for p in params {
         let ty = Ty(p.ty);
-        if p.kind == ParamKind::Byval.to_byte() || ty == Ty::I128 || ty == Ty::F128
+        if p.kind == ParamKind::Byval.to_byte()
+            || ty == Ty::I128
+            || ty == Ty::F128
             || !(ty.is_int() || ty.is_float() || ty == Ty::PTR)
             || (ty.is_vector() && (opts.win64 || ty.const_words() == 0 || ty.bits(64) > 128))
         {
@@ -437,7 +456,11 @@ fn fits(params: &[ParamRec], selector: bool, opts: FastpathOpts) -> bool {
 }
 
 fn layout<'a, A: Allocator + Copy>(
-    v: View<'_>, cfg: &CfgAnalysis<A>, p: &Partition<'_>, opts: FastpathOpts, scratch: Alloc<'a>,
+    v: View<'_>,
+    cfg: &CfgAnalysis<A>,
+    p: &Partition<'_>,
+    opts: FastpathOpts,
+    scratch: Alloc<'a>,
 ) -> Option<Layout<'a>> {
     let mut home = guard_filled(v.len(), NONE, scratch);
     for b in 0..v.blocks() {
@@ -519,9 +542,7 @@ fn layout<'a, A: Allocator + Copy>(
         let mut used = guard_filled(params.len(), false, scratch);
         let mut args = guard_vec(cap::Vec::new(), scratch);
         let mask = *live.get(block)?;
-        let mine = candidates.iter().enumerate().filter_map(|(k, &x)| {
-            (mask & (1u64 << k) != 0).then_some(x)
-        });
+        let mine = candidates.iter().enumerate().filter_map(|(k, &x)| (mask & (1u64 << k) != 0).then_some(x));
         // Entry parameters are the first instructions. Always forward
         // sret, even when the IR does not read the pointer on this edge.
         for x in mine.clone().filter(|&x| x < own.len()) {
@@ -536,17 +557,15 @@ fn layout<'a, A: Allocator + Copy>(
         }
         let xfer = v.params(Block(u32::try_from(block).ok()?));
         let count = xfer.len();
-        let capacity = if opts.win64 {
-            opts.max_int_regs.min(4)
-        } else {
-            opts.max_int_regs.saturating_add(opts.max_fp_regs)
-        };
+        let capacity =
+            if opts.win64 { opts.max_int_regs.min(4) } else { opts.max_int_regs.saturating_add(opts.max_fp_regs) };
         if count > capacity {
             return None;
         }
         for x in mine.filter(|&x| x >= own.len()).chain(xfer) {
             let param = plain(*v.tys.get(x)?);
-            let free = (own.len()..params.len()).chain(0..own.len())
+            let free = (own.len()..params.len())
+                .chain(0..own.len())
                 .find(|&j| used.get(j) == Some(&false) && params.get(j) == Some(&param));
             let j = free.unwrap_or_else(|| {
                 params.push(param);
@@ -589,9 +608,7 @@ fn layout<'a, A: Allocator + Copy>(
     Some(Layout { params, ways, rematerialize, home })
 }
 
-const INVALID_LAYOUT: SimplifyError = SimplifyError::Refused {
-    inst: 0, what: "out-of-range fast path layout index",
-};
+const INVALID_LAYOUT: SimplifyError = SimplifyError::Refused { inst: 0, what: "out-of-range fast path layout index" };
 
 fn column_index(index: usize) -> Result<u32, SimplifyError> {
     let Ok(index) = u32::try_from(index) else { return Err(INVALID_LAYOUT) };
@@ -602,16 +619,21 @@ fn column_index(index: usize) -> Result<u32, SimplifyError> {
 // but rebuild all instruction columns and the packed extra stream together.
 fn shell<A: Allocator + Copy>(v: View<'_>, layout: &Layout<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
     let mut f = View {
-        ops: &[], flags: &[], tys: &[], data: &[], attrs: &[], locs: &[], extra: &[],
-        block_starts: &[], block_kinds: &[], ..v
-    }.to_func_in(alloc);
+        ops: &[],
+        flags: &[],
+        tys: &[],
+        data: &[],
+        attrs: &[],
+        locs: &[],
+        extra: &[],
+        block_starts: &[],
+        block_kinds: &[],
+        ..v
+    }
+    .to_func_in(alloc);
     let sig = *v.sigs.get(crate::index(v.head.sig)).ok_or(INVALID_LAYOUT)?;
     let Ok(params) = u16::try_from(layout.params.len()) else { return Err(INVALID_LAYOUT) };
-    f.sigs.push(SigRec {
-        first: column_index(f.sig_params.len())?,
-        params,
-        ..sig
-    });
+    f.sigs.push(SigRec { first: column_index(f.sig_params.len())?, params, ..sig });
     f.sig_params.extend_from_slice(&layout.params);
     f.sig_params.extend_from_slice(v.sig(SigId(v.head.sig)).rets);
     Ok(f)
@@ -645,13 +667,23 @@ fn zero<A: Allocator>(f: &mut Func<A>, ty: Ty) -> Result<u32, SimplifyError> {
         let op = if ty.is_vector() { Op::Vconst } else { Op::FconstWide };
         extra(f, op, ty, [0; 4].get(..crate::index(ty.const_words())).ok_or(INVALID_LAYOUT)?)
     } else {
-        let op = if ty.is_float() { Op::Fconst } else if ty.is_ptr() { Op::Null } else { Op::Iconst };
+        let op = if ty.is_float() {
+            Op::Fconst
+        } else if ty.is_ptr() {
+            Op::Null
+        } else {
+            Op::Iconst
+        };
         emit(f, op, ty, 0)
     }
 }
 
 fn fast_half<A: Allocator + Copy>(
-    v: View<'_>, p: &Partition<'_>, layout: &Layout<'_>, sym: u32, alloc: A,
+    v: View<'_>,
+    p: &Partition<'_>,
+    layout: &Layout<'_>,
+    sym: u32,
+    alloc: A,
 ) -> Result<(Func<A>, RefId), SimplifyError> {
     let arena = Erased::new(&alloc);
     let scratch = arena.handle();
@@ -686,12 +718,11 @@ fn fast_half<A: Allocator + Copy>(
             continue;
         }
         let Ok(ti) = p.targets.binary_search(&b) else {
-            return Err(SimplifyError::Refused {
-                inst: v.terminator(block), what: "a fast path exit without a target",
-            });
+            return Err(SimplifyError::Refused { inst: v.terminator(block), what: "a fast path exit without a target" });
         };
         let way = layout.ways.get(ti).ok_or(SimplifyError::Refused {
-            inst: v.terminator(block), what: "a fast path exit without an argument layout",
+            inst: v.terminator(block),
+            what: "a fast path exit without an argument layout",
         })?;
         // Values can be defined later in layout order. Defer those
         // operands until the final map is complete, just like copied edges.
@@ -735,7 +766,12 @@ fn target<A: Allocator>(f: &mut Func<A>, way: &Way<'_>, blocks: &[u32]) -> Resul
     Ok(())
 }
 
-fn dispatch<A: Allocator>(f: &mut Func<A>, layout: &Layout<'_>, blocks: &[u32], pads: bool) -> Result<(), SimplifyError> {
+fn dispatch<A: Allocator>(
+    f: &mut Func<A>,
+    layout: &Layout<'_>,
+    blocks: &[u32],
+    pads: bool,
+) -> Result<(), SimplifyError> {
     let n = layout.ways.len();
     let dest = |f: &mut Func<A>, i: usize| -> Result<(), SimplifyError> {
         if pads {
@@ -777,7 +813,10 @@ fn dispatch<A: Allocator>(f: &mut Func<A>, layout: &Layout<'_>, blocks: &[u32], 
 }
 
 fn slow_half<A: Allocator + Copy>(
-    v: View<'_>, p: &Partition<'_>, layout: &Layout<'_>, alloc: A,
+    v: View<'_>,
+    p: &Partition<'_>,
+    layout: &Layout<'_>,
+    alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
     let arena = Erased::new(&alloc);
     let scratch = arena.handle();
@@ -812,31 +851,24 @@ fn slow_half<A: Allocator + Copy>(
                 *value = param;
             } else {
                 spills = true;
-                let size = crate::arith::ceil_div_u32(Ty(*v.tys.get(x).ok_or(INVALID_LAYOUT)?).bits(v.head.ptr_bits), 8);
+                let size =
+                    crate::arith::ceil_div_u32(Ty(*v.tys.get(x).ok_or(INVALID_LAYOUT)?).bits(v.head.ptr_bits), 8);
                 let slot = column_index(f.slots.len())?;
                 let Ok(align) = u8::try_from(size.trailing_zeros()) else { return Err(INVALID_LAYOUT) };
-                f.slots.push(SlotRec {
-                    size,
-                    align,
-                    kind: SlotKind::Temp.to_byte(),
-                    pad: [0; 2],
-                });
+                f.slots.push(SlotRec { size, align, kind: SlotKind::Temp.to_byte(), pad: [0; 2] });
                 *addr.get_mut(x).ok_or(INVALID_LAYOUT)? = emit(&mut f, Op::SlotAddr, Ty::PTR, slot)?;
             }
         }
     }
     let pads = spills && layout.ways.len() > 1;
-    let mut next = if pads {
-        column_index(layout.ways.len())?.checked_add(1).ok_or(INVALID_LAYOUT)?
-    } else {
-        1
-    };
+    let mut next = if pads { column_index(layout.ways.len())?.checked_add(1).ok_or(INVALID_LAYOUT)? } else { 1 };
     let mut blocks = guard_filled(v.blocks(), NONE, scratch);
     for b in 0..v.blocks() {
         if *p.rest.get(b).ok_or(INVALID_LAYOUT)? {
             *blocks.get_mut(b).ok_or(INVALID_LAYOUT)? = next;
             next = next.checked_add(1).ok_or(SimplifyError::Refused {
-                inst: v.terminator(Block(column_index(b)?)), what: "too many outlined blocks",
+                inst: v.terminator(Block(column_index(b)?)),
+                what: "too many outlined blocks",
             })?;
         }
     }
@@ -902,7 +934,8 @@ fn slow_half<A: Allocator + Copy>(
                     if result.is_ok() {
                         result = reload(crate::index(x));
                     }
-                }).ok_or(INVALID_LAYOUT)?;
+                })
+                .ok_or(INVALID_LAYOUT)?;
                 result?;
             }
             let mapped = copy_remapped_with_fixups(&v, i, &values, Some(&blocks), &mut f, &mut fixups);
@@ -924,7 +957,10 @@ fn slow_half<A: Allocator + Copy>(
 /// Split a verified function. The caller assigns the new function's symbol
 /// and resolves the returned reference in the fast half to the slow half.
 pub fn split_leaf_fastpath<A: Allocator + Copy>(
-    view: View<'_>, slow_ref_sym: u32, mut opts: FastpathOpts, alloc: A,
+    view: View<'_>,
+    slow_ref_sym: u32,
+    mut opts: FastpathOpts,
+    alloc: A,
 ) -> Result<Option<FastpathSplit<A>>, SimplifyError> {
     let excluded = FnAttrs::COLD | FnAttrs::NORETURN | FnAttrs::OPT_SIZE | FnAttrs::NAKED | FnAttrs::OPT_NONE;
     if view.blocks() < 3 || view.head.attrs & excluded != 0 {
@@ -952,8 +988,9 @@ pub fn split_leaf_fastpath<A: Allocator + Copy>(
             opts.max_int_regs = if opts.win64 { 6 } else { opts.max_int_regs.min(6) };
             opts.win64 = false;
         }
-        Some(Conv::PreserveMost | Conv::GpuVertex | Conv::GpuFragment
-            | Conv::GpuKernel | Conv::GpuDevice) | None => return Ok(None),
+        Some(Conv::PreserveMost | Conv::GpuVertex | Conv::GpuFragment | Conv::GpuKernel | Conv::GpuDevice) | None => {
+            return Ok(None)
+        }
     }
     // Suspension changes the identity of the frame the coroutine pass owns.
     if view.has_suspend() || view.ops.contains(&Op::Cancelled.to_byte()) {
@@ -978,9 +1015,7 @@ pub fn split_leaf_fastpath<A: Allocator + Copy>(
 
 // Domain-separate the parent's opaque identity, then probe the whole
 // 256-bit space. The set includes earlier splits as well as all originals.
-fn slow_identity<A: Allocator + Copy>(
-    parent: BodyId, ids: &mut Set<BodyId, FixedState, A>,
-) -> BodyId {
+fn slow_identity<A: Allocator + Copy>(parent: BodyId, ids: &mut Set<BodyId, FixedState, A>) -> BodyId {
     let mut h = blaze_ids::Hasher::new("blaze v2 lir fastpath slow 1");
     h.update(&parent.0);
     let mut id = BodyId(h.finish().0);
@@ -1000,7 +1035,9 @@ fn slow_identity<A: Allocator + Copy>(
 /// their parent, so the copy forwards their origins through ImportedRef.
 /// On error no bodies or imports are published. Reserved capacity may grow.
 pub fn split_leaf_fastpaths<A: Allocator + Copy>(
-    module: &mut ModuleLto<A>, opts: FastpathOpts, alloc: A,
+    module: &mut ModuleLto<A>,
+    opts: FastpathOpts,
+    alloc: A,
 ) -> Result<FastpathModuleResult<A>, SimplifyError> {
     let bodies = &mut module.bodies;
     let arena = Erased::new(&alloc);
@@ -1046,8 +1083,7 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
         }
         let Some(split) = split_leaf_fastpath(v, sym, opts, alloc)? else { continue };
         let parent_id = parent.id;
-        ids.try_reserve(1)
-            .map_err(|cause| SimplifyError::allocation(i, "slow path body identity", cause))?;
+        ids.try_reserve(1).map_err(|cause| SimplifyError::allocation(i, "slow path body identity", cause))?;
         let slow_id = slow_identity(parent_id, &mut ids);
         let slow_ref = split.slow_ref;
         let mut imported_refs = Vec::new_in(alloc);
@@ -1055,9 +1091,7 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
         for (j, &rec) in v.refs.iter().enumerate() {
             if rec.kind != RefKind::Data.to_word() {
                 let caller_ref = RefId(column_index(j)?);
-                imported_refs.push(ImportedRef {
-                    caller_ref, source_body: parent_id, source_ref: caller_ref, rec,
-                });
+                imported_refs.push(ImportedRef { caller_ref, source_body: parent_id, source_ref: caller_ref, rec });
             }
         }
         let summary = FnSummary::try_compute(split.slow.view(), &alloc)?;
@@ -1074,17 +1108,19 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
             imported_refs,
             summary_changed: false,
         };
-        let rec = *split.fast.refs.get(slow_ref.index()).ok_or(SimplifyError::Refused {
-            inst: 0, what: "a fast path missing its outlined function reference",
-        })?;
-        splits.try_push(FastpathSplitRecord { parent_id, slow_id, slow_ref })
+        let rec = *split
+            .fast
+            .refs
+            .get(slow_ref.index())
+            .ok_or(SimplifyError::Refused { inst: 0, what: "a fast path missing its outlined function reference" })?;
+        splits
+            .try_push(FastpathSplitRecord { parent_id, slow_id, slow_ref })
             .map_err(|failure| SimplifyError::allocation(i, "fast path split records", failure.why))?;
         crate::simplify::reserve_column(&mut parent.imported_refs, 1, i, "fast path references")?;
-        let import = ImportedRef {
-            caller_ref: slow_ref, source_body: slow_id, source_ref: ImportedRef::DIRECT_BODY_REF,
-            rec,
-        };
-        pending.try_push((i, split.fast, import, fast_summary, slow))
+        let import =
+            ImportedRef { caller_ref: slow_ref, source_body: slow_id, source_ref: ImportedRef::DIRECT_BODY_REF, rec };
+        pending
+            .try_push((i, split.fast, import, fast_summary, slow))
             .map_err(|failure| SimplifyError::allocation(i, "pending fast path splits", failure.why))?;
         stats.splits += 1;
         stats.targets += split.stats.targets;
@@ -1092,7 +1128,8 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
         stats.kept_insts += split.stats.kept_insts;
         stats.cold_targets += split.stats.cold_targets;
     }
-    bodies.try_reserve_exact(pending.len())
+    bodies
+        .try_reserve_exact(pending.len())
         .map_err(|cause| SimplifyError::allocation(0, "outlined LTO bodies", cause))?;
     // Indices came from the unchanged original prefix. Append in record order.
     pending.as_mut_slice().reverse();
@@ -1111,8 +1148,8 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
 mod tests {
     use core::alloc::Allocator;
 
-    use crate::tests::{must_ok, must_ok_msg, must_some};
     use super::{FastpathOpts, split_leaf_fastpath};
+    use crate::tests::{must_ok, must_ok_msg, must_some};
     use crate::{
         Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
         body::{Bodies, BodyId},
@@ -1211,7 +1248,8 @@ mod tests {
             let args = [Val::Int(tag)];
             let before = must_ok(eval::run_calls_in(input.view(), ROOT, &args, 1000, &bank, alloc));
             let hit = tag == u128::from(crate::size64(N));
-            let after = must_ok(eval::run_calls_in(if hit { fast } else { expanded.view() }, ROOT, &args, 1000, &bank, alloc));
+            let after =
+                must_ok(eval::run_calls_in(if hit { fast } else { expanded.view() }, ROOT, &args, 1000, &bank, alloc));
             let expected = if hit { tag + 10 } else { 3 * tag + 30 };
             assert!(matches!(&before, Outcome::Returned(v) if v[..] == [Val::Int(expected)]));
             assert_eq!(before, after, "tag {tag}");
@@ -1230,14 +1268,20 @@ mod tests {
                 func.flags.clear();
             }
             bodies.push(super::OptimizedBody {
-                id, func, prev_summary: summary, summary,
+                id,
+                func,
+                prev_summary: summary,
+                summary,
                 read: super::Vec::new_in(alloc),
                 imported_refs: super::Vec::new_in(alloc),
                 summary_changed: false,
             });
         }
         let mut module = super::ModuleLto {
-            bodies, fastpath: None, scc_count: 2, total_inlined_bodies: 0,
+            bodies,
+            fastpath: None,
+            scc_count: 2,
+            total_inlined_bodies: 0,
             simplify_stats: crate::lto::LtoSimplifyStats::default(),
         };
         assert!(matches!(
@@ -1272,14 +1316,19 @@ mod tests {
             summary_changed: false,
         });
         let mut module = super::ModuleLto {
-            bodies, fastpath: None, scc_count: 1, total_inlined_bodies: 0,
+            bodies,
+            fastpath: None,
+            scc_count: 1,
+            total_inlined_bodies: 0,
             simplify_stats: crate::lto::LtoSimplifyStats::default(),
         };
         storage.fail_at(storage.seen());
         assert!(matches!(
             super::split_leaf_fastpaths(&mut module, FastpathOpts::default(), alloc),
             Err(super::SimplifyError::Build(crate::BuildError::Allocation {
-                table: "outlined LTO bodies", cause: blaze_own::AllocFailure::Refused { .. }, ..
+                table: "outlined LTO bodies",
+                cause: blaze_own::AllocFailure::Refused { .. },
+                ..
             }))
         ));
         assert_eq!(module.bodies.len(), 1);

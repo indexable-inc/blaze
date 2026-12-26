@@ -201,8 +201,8 @@ pub fn parse_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutcom
     }
     let mut remaining = MAX_ARG_BYTES;
     for arg in args {
-        remaining = remaining.checked_sub(arg.len())
-            .ok_or_else(|| cli_err(alloc, "arguments", "exceed 128 KiB in total"))?;
+        remaining =
+            remaining.checked_sub(arg.len()).ok_or_else(|| cli_err(alloc, "arguments", "exceed 128 KiB in total"))?;
         if arg.contains('\0') {
             return Err(cli_err(alloc, "arguments", "embedded NUL byte"));
         }
@@ -500,7 +500,14 @@ fn is_touch_subcommand(rest: &[&str]) -> bool {
     // Avoid hijacking search flags like `bfind touch --no-index` if user runs `bfind touch ...`
     !matches!(
         next,
-        "-n" | "--limit" | "--all" | "--reindex" | "--no-index" | "--index-only" | "--query-tab" | "--query-json" | "--explain"
+        "-n" | "--limit"
+            | "--all"
+            | "--reindex"
+            | "--no-index"
+            | "--index-only"
+            | "--query-tab"
+            | "--query-json"
+            | "--explain"
     )
 }
 
@@ -517,10 +524,7 @@ fn is_signal_subcommand(rest: &[&str]) -> bool {
         || parse_event_kind(next, None).is_some()
 }
 
-fn parse_vote_args<'a>(
-    args: &[&str],
-    cx: &BrandedAlloc<'_, SharedAlloc<'a>>,
-) -> Result<CliOutcome<'a>, CliError<'a>> {
+fn parse_vote_args<'a>(args: &[&str], cx: &BrandedAlloc<'_, SharedAlloc<'a>>) -> Result<CliOutcome<'a>, CliError<'a>> {
     let alloc = *cx.alloc();
     let mut actor = ActorKind::Human;
     let mut format = OutputFormat::Pretty;
@@ -541,8 +545,7 @@ fn parse_vote_args<'a>(
         match flag {
             "--actor" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                actor = ActorKind::parse(v)
-                    .ok_or_else(|| cli_err(alloc, flag, "expected `human` or `llm`"))?;
+                actor = ActorKind::parse(v).ok_or_else(|| cli_err(alloc, flag, "expected `human` or `llm`"))?;
             }
             "-f" | "--format" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
@@ -564,11 +567,7 @@ fn parse_vote_args<'a>(
     }
 
     let [direction, raw_query, raw_path] = positionals.as_slice() else {
-        return Err(cli_err(
-            alloc,
-            "vote",
-            "usage: bfind vote <+1|-1> \"<query>\" <path> [--actor human|llm]",
-        ));
+        return Err(cli_err(alloc, "vote", "usage: bfind vote <+1|-1> \"<query>\" <path> [--actor human|llm]"));
     };
     let up = match *direction {
         "+1" | "up" | "UP" => true,
@@ -609,8 +608,7 @@ fn parse_signal_common<'a>(
         match flag {
             "--actor" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
-                actor = ActorKind::parse(v)
-                    .ok_or_else(|| cli_err(alloc, flag, "expected `human` or `llm`"))?;
+                actor = ActorKind::parse(v).ok_or_else(|| cli_err(alloc, flag, "expected `human` or `llm`"))?;
             }
             "-f" | "--format" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
@@ -662,20 +660,11 @@ fn parse_signal_common<'a>(
         }
     };
 
-    let kind = parse_event_kind(kind_raw, dwell_ms).ok_or_else(|| {
-        cli_err(alloc, kind_raw, "expected one of: open, edit, commit, cite, dwell, skip")
-    })?;
+    let kind = parse_event_kind(kind_raw, dwell_ms)
+        .ok_or_else(|| cli_err(alloc, kind_raw, "expected one of: open, edit, commit, cite, dwell, skip"))?;
     let path = copy_arg(path_raw, alloc)?;
 
-    Ok(CliOutcome::Signal(SignalArgs {
-        action,
-        kind,
-        path,
-        query,
-        actor,
-        format,
-        signals_path,
-    }))
+    Ok(CliOutcome::Signal(SignalArgs { action, kind, path, query, actor, format, signals_path }))
 }
 
 fn split_flag(arg: &str) -> (&str, Option<&str>) {

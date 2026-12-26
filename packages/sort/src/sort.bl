@@ -160,8 +160,12 @@ fn distribute<T: RadixKey>(alloc: Alloc<'_>, v: &mut [T]) -> Result<bool, AllocF
     }
     fn each<T: Copy>(v: &[T], mut run: impl FnMut(T)) {
         let (groups, tail) = v.as_chunks::<4>();
-        for group in groups { group.map(&mut run); }
-        for &x in tail { run(x); }
+        for group in groups {
+            group.map(&mut run);
+        }
+        for &x in tail {
+            run(x);
+        }
     }
     // Keep the counter base in a register during counting.
     #[inline(never)]
@@ -189,7 +193,9 @@ fn distribute<T: RadixKey>(alloc: Alloc<'_>, v: &mut [T]) -> Result<bool, AllocF
         used & Simd::splat(!15) == Simd::splat(0)
     }
     let mut counts = [0u16; BINS];
-    if !starts(v, &mut counts) { return Ok(false); }
+    if !starts(v, &mut counts) {
+        return Ok(false);
+    }
     BrandedAlloc::scope(alloc, |cx| {
         let storage = BrandedVec::<T>::try_from_slice_in(cx, v)?;
         let mut guard = LinearGuard::new(storage, |buf| buf.free(cx));
@@ -344,11 +350,7 @@ pub fn sort_by_key_in<T, K: RadixKey>(
     }
 }
 
-fn by_key<T, K: RadixKey, I: Index>(
-    alloc: Alloc<'_>,
-    v: &mut [T],
-    key: impl Fn(&T) -> K,
-) -> Result<(), AllocFailure> {
+fn by_key<T, K: RadixKey, I: Index>(alloc: Alloc<'_>, v: &mut [T], key: impl Fn(&T) -> K) -> Result<(), AllocFailure> {
     if const { K::BYTES <= 4 } {
         by_key_word::<T, K, u32, I>(alloc, v, key)
     } else if const { K::BYTES <= 8 } {
@@ -402,7 +404,11 @@ fn by_key_word<T, K: RadixKey, W: Word, I: Index>(
 /// The pairs a sort by key of `n` values needs: `2 * n`, which overflows only for a slice of
 /// a zero-sized type longer than half the address space.
 fn pair_room(n: usize) -> Result<usize, AllocFailure> {
-    n.checked_mul(2).ok_or(AllocFailure::CapacityOverflow { what: "blaze_sort::sort_by_key_in's pairs", len: n, additional: n })
+    n.checked_mul(2).ok_or(AllocFailure::CapacityOverflow {
+        what: "blaze_sort::sort_by_key_in's pairs",
+        len: n,
+        additional: n,
+    })
 }
 
 /// Writes `(make(v[i]), i)` into the first `v.len()` slots of `buf` (room for twice that) and
@@ -489,7 +495,9 @@ pub fn sort_text_in<T: AsRef<str>>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), 
         let left = a.as_ref().as_bytes();
         let right = b.as_ref().as_bytes();
         if let (Some(x), Some(y)) = (left.first_chunk(), right.first_chunk()) {
-            if x != y { return u64::from_be_bytes(*x) < u64::from_be_bytes(*y); }
+            if x != y {
+                return u64::from_be_bytes(*x) < u64::from_be_bytes(*y);
+            }
         }
         left < right
     })

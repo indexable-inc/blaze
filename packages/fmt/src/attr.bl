@@ -39,11 +39,7 @@ pub(crate) fn get_span_without_attrs(stmt: &ast::Stmt) -> Span {
 
 /// Returns attributes that are within `outer_span`.
 pub(crate) fn filter_inline_attrs(attrs: &[ast::Attribute], outer_span: Span) -> ast::AttrVec {
-    attrs
-        .iter()
-        .filter(|a| outer_span.lo() <= a.span.lo() && a.span.hi() <= outer_span.hi())
-        .cloned()
-        .collect()
+    attrs.iter().filter(|a| outer_span.lo() <= a.span.lo() && a.span.hi() <= outer_span.hi()).cloned().collect()
 }
 
 fn is_derive(attr: &ast::Attribute) -> bool {
@@ -63,24 +59,15 @@ fn argument_shape(
             if combine {
                 shape.offset_left_opt(left)?
             } else {
-                shape
-                    .block_indent(context.config.tab_spaces())
-                    .with_max_width(context.config)
+                shape.block_indent(context.config.tab_spaces()).with_max_width(context.config)
             }
         }
-        IndentStyle::Visual => shape
-            .visual_indent(0)
-            .shrink_left_opt(left)?
-            .sub_width_opt(right)?,
+        IndentStyle::Visual => shape.visual_indent(0).shrink_left_opt(left)?.sub_width_opt(right)?,
     };
     Some(shape)
 }
 
-fn format_derive(
-    derives: &[ast::Attribute],
-    shape: Shape,
-    context: &RewriteContext<'_>,
-) -> Option<String> {
+fn format_derive(derives: &[ast::Attribute], shape: Shape, context: &RewriteContext<'_>) -> Option<String> {
     // Collect all items from all attributes
     let all_items = derives
         .iter()
@@ -88,11 +75,9 @@ fn format_derive(
             // Parse the derive items and extract the span for each item; if any
             // attribute is not parseable, none of the attributes will be
             // reformatted.
-            let item_spans = attr.meta_item_list().map(|meta_item_list| {
-                meta_item_list
-                    .into_iter()
-                    .map(|meta_item_inner| meta_item_inner.span())
-            })?;
+            let item_spans = attr
+                .meta_item_list()
+                .map(|meta_item_list| meta_item_list.into_iter().map(|meta_item_inner| meta_item_inner.span()))?;
 
             let items = itemize_list(
                 context.snippet_provider,
@@ -120,24 +105,11 @@ fn format_derive(
 
     // Collect formatting parameters.
     let prefix = attr_prefix(derives.first()?);
-    let argument_shape = argument_shape(
-        "[derive()]".len() + prefix.len(),
-        ")]".len(),
-        false,
-        shape,
-        context,
-    )?;
-    let one_line_shape = shape
-        .offset_left_opt("[derive()]".len() + prefix.len())?
-        .sub_width_opt("()]".len())?;
+    let argument_shape = argument_shape("[derive()]".len() + prefix.len(), ")]".len(), false, shape, context)?;
+    let one_line_shape = shape.offset_left_opt("[derive()]".len() + prefix.len())?.sub_width_opt("()]".len())?;
     let one_line_budget = one_line_shape.width;
 
-    let tactic = definitive_tactic(
-        &all_items,
-        ListTactic::HorizontalVertical,
-        Separator::Comma,
-        argument_shape.width,
-    );
+    let tactic = definitive_tactic(&all_items, ListTactic::HorizontalVertical, Separator::Comma, argument_shape.width);
     let trailing_separator = match context.config.indent_style() {
         // We always add the trailing comma and remove it if it is not needed.
         IndentStyle::Block => SeparatorTactic::Always,
@@ -223,18 +195,10 @@ fn rewrite_initial_doc_comments(
     // Rewrite doc comments
     let sugared_docs = take_while_with_pred(context, attrs, |a| a.is_doc_comment());
     if !sugared_docs.is_empty() {
-        let snippet = sugared_docs
-            .iter()
-            .map(|a| context.snippet(a.span))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let snippet = sugared_docs.iter().map(|a| context.snippet(a.span)).collect::<Vec<_>>().join("\n");
         return Ok((
             sugared_docs.len(),
-            Some(rewrite_doc_comment(
-                &snippet,
-                shape.comment(context.config),
-                context.config,
-            )?),
+            Some(rewrite_doc_comment(&snippet, shape.comment(context.config), context.config)?),
         ));
     }
 
@@ -257,13 +221,7 @@ fn has_newlines_before_after_comment(comment: &str) -> (&str, &str) {
     let mla = if split.is_none() {
         mlb
     } else {
-        comment
-            .chars()
-            .rev()
-            .take_while(|c| c.is_whitespace())
-            .filter(|&c| c == '\n')
-            .count()
-            > 1
+        comment.chars().rev().take_while(|c| c.is_whitespace()).filter(|&c| c == '\n').count() > 1
     };
     (if mlb { "\n" } else { "" }, if mla { "\n" } else { "" })
 }
@@ -271,9 +229,7 @@ fn has_newlines_before_after_comment(comment: &str) -> (&str, &str) {
 impl Rewrite for ast::MetaItem {
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         Ok(match self.kind {
-            ast::MetaItemKind::Word => {
-                rewrite_path(context, PathContext::Type, &None, &self.path, shape)?
-            }
+            ast::MetaItemKind::Word => rewrite_path(context, PathContext::Type, &None, &self.path, shape)?,
             ast::MetaItemKind::List(ref list) => {
                 let path = rewrite_path(context, PathContext::Type, &None, &self.path, shape)?;
                 let has_trailing_comma = crate::expr::span_ends_with_comma(context, self.span);
@@ -285,11 +241,7 @@ impl Rewrite for ast::MetaItem {
                     shape.sub_width(1, self.span)?,
                     self.span,
                     context.config.attr_fn_like_width(),
-                    Some(if has_trailing_comma {
-                        SeparatorTactic::Always
-                    } else {
-                        SeparatorTactic::Never
-                    }),
+                    Some(if has_trailing_comma { SeparatorTactic::Always } else { SeparatorTactic::Never }),
                 )?
             }
             ast::MetaItemKind::NameValue(ref lit) => {
@@ -316,10 +268,7 @@ impl Rewrite for ast::Attribute {
         if self.is_doc_comment() {
             rewrite_doc_comment(snippet, shape.comment(context.config), context.config)
         } else {
-            let should_skip = self
-                .name()
-                .map(|s| context.skip_context.attributes.skip(s.as_str()))
-                .unwrap_or(false);
+            let should_skip = self.name().map(|s| context.skip_context.attributes.skip(s.as_str())).unwrap_or(false);
             let prefix = attr_prefix(self);
 
             if should_skip || contains_comment(snippet) {
@@ -336,14 +285,9 @@ impl Rewrite for ast::Attribute {
                         };
 
                         let literal_str = literal.as_str();
-                        let doc_comment_formatter =
-                            DocCommentFormatter::new(literal_str, comment_style);
+                        let doc_comment_formatter = DocCommentFormatter::new(literal_str, comment_style);
                         let doc_comment = format!("{doc_comment_formatter}");
-                        return rewrite_doc_comment(
-                            &doc_comment,
-                            shape.comment(context.config),
-                            context.config,
-                        );
+                        return rewrite_doc_comment(&doc_comment, shape.comment(context.config), context.config);
                     }
                 }
 
@@ -391,8 +335,7 @@ impl Rewrite for [ast::Attribute] {
         // merging derives into a single attribute.
         while let Some((first, tail)) = attrs.split_first() {
             // Handle doc comments.
-            let (doc_comment_len, doc_comment_str) =
-                rewrite_initial_doc_comments(context, attrs, shape)?;
+            let (doc_comment_len, doc_comment_str) = rewrite_initial_doc_comments(context, attrs, shape)?;
             if doc_comment_len > 0 {
                 let doc_comment_str = doc_comment_str.unknown_error()?;
                 let docs = attrs.get(..doc_comment_len).unknown_error()?;
@@ -410,11 +353,8 @@ impl Rewrite for [ast::Attribute] {
                         context,
                         0,
                     )?;
-                    let comment = if comment.is_empty() {
-                        format!("\n{mlb}")
-                    } else {
-                        format!("{mla}{comment}\n{mlb}")
-                    };
+                    let comment =
+                        if comment.is_empty() { format!("\n{mlb}") } else { format!("{mla}{comment}\n{mlb}") };
                     result.push_str(&comment);
                     result.push_str(&shape.indent.to_string(context.config));
                 }
@@ -463,9 +403,7 @@ impl Rewrite for [ast::Attribute] {
             let formatted_attr = first.rewrite_result(context, shape)?;
             result.push_str(&formatted_attr);
 
-            let missing_span = attrs
-                .get(1)
-                .map(|next| mk_sp(first.span.hi(), next.span.lo()));
+            let missing_span = attrs.get(1).map(|next| mk_sp(first.span.hi(), next.span.lo()));
             if let Some(missing_span) = missing_span {
                 let comment = crate::comment::recover_missing_comment_in_span(
                     missing_span,
@@ -507,11 +445,7 @@ pub(crate) trait MetaVisitor<'ast> {
         }
     }
 
-    fn visit_meta_list(
-        &mut self,
-        _meta_item: &'ast ast::MetaItem,
-        list: &'ast [ast::MetaItemInner],
-    ) {
+    fn visit_meta_list(&mut self, _meta_item: &'ast ast::MetaItem, list: &'ast [ast::MetaItemInner]) {
         for nm in list {
             self.visit_meta_item_inner(nm);
         }
@@ -519,12 +453,7 @@ pub(crate) trait MetaVisitor<'ast> {
 
     fn visit_meta_word(&mut self, _meta_item: &'ast ast::MetaItem) {}
 
-    fn visit_meta_name_value(
-        &mut self,
-        _meta_item: &'ast ast::MetaItem,
-        _lit: &'ast ast::MetaItemLit,
-    ) {
-    }
+    fn visit_meta_name_value(&mut self, _meta_item: &'ast ast::MetaItem, _lit: &'ast ast::MetaItemLit) {}
 
     fn visit_meta_item_inner(&mut self, nm: &'ast ast::MetaItemInner) {
         match nm {

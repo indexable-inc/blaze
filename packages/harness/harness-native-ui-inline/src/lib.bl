@@ -62,7 +62,8 @@ impl Forms {
 
     /// `name`'s form; a name the vocabulary lacks has the empty form (a chip of its first prop's value).
     fn form(&self, name: &str) -> &Form {
-        static NONE: Form = Form { label: String::new(), mark: false, plain: false, href: String::new(), url: String::new() };
+        static NONE: Form =
+            Form { label: String::new(), mark: false, plain: false, href: String::new(), url: String::new() };
         self.by_name.get(name).unwrap_or(&NONE)
     }
 }
@@ -129,7 +130,8 @@ impl Forms {
                 (k, p)
             })
             .collect();
-        let mut tag = Tag { name, props, label: String::new(), mark: form.mark, plain: form.plain, meta: String::new() };
+        let mut tag =
+            Tag { name, props, label: String::new(), mark: form.mark, plain: form.plain, meta: String::new() };
         let words = words.map(str::trim).filter(|w| !w.is_empty() && !w.contains("://") && *w != bare(url));
         tag.label = match words {
             Some(w) => w.to_owned(),
@@ -240,7 +242,9 @@ impl core::fmt::Display for Refused {
                 "<{tag}> {prop}={{{expr}}} is an expression the words cannot evaluate: write the value as a string, {prop}=\"...\""
             ),
             Self::NotALine { tag, prop } => write!(f, "<{tag}> {prop} is not a line number (1 or more)"),
-            Self::ParseLine { tag, prop, source } => write!(f, "<{tag}> {prop} is not a line number (1 or more): {source}"),
+            Self::ParseLine { tag, prop, source } => {
+                write!(f, "<{tag}> {prop} is not a line number (1 or more): {source}")
+            }
             Self::UnmatchedBrace { tag, fmt } => write!(f, "<{tag}>'s format {fmt:?} has an unmatched brace"),
             Self::NotATarget { loc } => write!(f, "{loc:?} is not a path or an http(s) link"),
         }
@@ -284,7 +288,9 @@ impl Tag {
         match self.props.iter().find(|(k, _)| k == name).map(|(_, v)| v) {
             Some(Prop::Text(s)) => Ok(s.clone()),
             Some(Prop::Number(n)) => Ok(fmt_number(*n)),
-            Some(Prop::Expr(e)) => Err(Refused::Expr { tag: self.name.clone(), prop: name.to_owned(), expr: e.clone() }),
+            Some(Prop::Expr(e)) => {
+                Err(Refused::Expr { tag: self.name.clone(), prop: name.to_owned(), expr: e.clone() })
+            }
             None => Err(Refused::NoProp { tag: self.name.clone(), prop: name.to_owned() }),
         }
     }
@@ -294,7 +300,9 @@ impl Tag {
         let invalid = || Refused::NotALine { tag: self.name.clone(), prop: name.to_owned() };
         let line = match self.props.iter().find(|(k, _)| k == name).map(|(_, v)| v) {
             None => return Ok(None),
-            Some(Prop::Number(n)) if *n >= 1.0 && n.fract() == 0.0 && *n <= f64::from(u32::MAX) => fmt_number(*n).parse::<u32>(),
+            Some(Prop::Number(n)) if *n >= 1.0 && n.fract() == 0.0 && *n <= f64::from(u32::MAX) => {
+                fmt_number(*n).parse::<u32>()
+            }
             Some(Prop::Text(s)) => s.parse::<u32>(),
             Some(Prop::Number(_) | Prop::Expr(_)) => return Err(invalid()),
         }
@@ -331,7 +339,8 @@ fn read_tag(forms: &Forms, chars: &[char], at: usize) -> Option<(Tag, usize)> {
                     return None;
                 }
                 let form = forms.form(&name);
-                let mut tag = Tag { name, props, label: String::new(), mark: form.mark, plain: form.plain, meta: String::new() };
+                let mut tag =
+                    Tag { name, props, label: String::new(), mark: form.mark, plain: form.plain, meta: String::new() };
                 // A label its props cannot fill (a missing prop) leaves the tag as words, shown as written.
                 tag.label = if form.label.is_empty() && !form.url.is_empty() {
                     // A link with no words: its address, shown bare (or what it is, `as_link`).
@@ -408,7 +417,8 @@ fn quoted(chars: &[char], i: &mut usize) -> Option<String> {
     if !matches!(q, '"' | '\'' | '`') {
         return None;
     }
-    let end = *i + 1 + chars.get(*i..)?.windows(2).position(|pair| matches!(pair, [prev, ch] if *ch == q && *prev != '\\'))?;
+    let end =
+        *i + 1 + chars.get(*i..)?.windows(2).position(|pair| matches!(pair, [prev, ch] if *ch == q && *prev != '\\'))?;
     let s: String = chars.get(*i + 1..end)?.iter().collect();
     *i = end + 1;
     Some(s.replace(&format!("\\{q}"), &q.to_string()))
@@ -491,12 +501,21 @@ mod tests {
         let (t, _) = at(&v, "<Path loc={'~/a/b.rs'} line={12} />").ok_or("expected a tag")?;
         assert_eq!((t.label.as_str(), t.line("line")?), ("b.rs", Some(12)));
         let (t, _) = at(&v, "<Path loc='b.rs' line='4294967296' />").ok_or("expected a tag")?;
-        assert!(matches!(t.line("line"), Err(Refused::ParseLine { source, .. }) if source.kind() == &core::num::IntErrorKind::PosOverflow));
+        assert!(
+            matches!(t.line("line"), Err(Refused::ParseLine { source, .. }) if source.kind() == &core::num::IntErrorKind::PosOverflow)
+        );
         let (t, _) = at(&v, "<Path loc = {blazePath}>blaze</Path>").ok_or("expected a tag")?;
         let e = t.prop("loc").err().ok_or("expression was accepted as a literal")?;
         assert!(matches!(&e, Refused::Expr { prop, expr, .. } if prop == "loc" && expr == "blazePath"));
         assert!(e.to_string().contains("loc={blazePath} is an expression"), "the words it shows are the old string's");
-        for words in ["<T>", "Vec<T> and more", "<Path loc=\"x\">no close", "<Path loc=\"x\">a\nb</Path>", "< Path />", "<path loc=\"x\"/>"] {
+        for words in [
+            "<T>",
+            "Vec<T> and more",
+            "<Path loc=\"x\">no close",
+            "<Path loc=\"x\">a\nb</Path>",
+            "< Path />",
+            "<path loc=\"x\"/>",
+        ] {
             assert!(at(&v, words).is_none(), "{words:?} is words");
         }
         Ok(())
@@ -541,16 +560,28 @@ mod tests {
         let t = v.from_url(pr, None).ok_or("expected a recognized URL")?;
         assert_eq!((t.name.as_str(), t.label.as_str(), t.mark), ("PR", "#1770", true));
         assert_eq!((t.prop("repo")?, t.prop("n")?), ("indexable-inc/blaze".to_owned(), "1770".to_owned()));
-        assert_eq!(v.from_url(&format!("{pr}/files?w=1"), Some("the charts")).ok_or("expected a recognized URL")?.label, "the charts");
-        assert_eq!(v.from_url("https://github.com/a/b/issues/9#top", None).ok_or("expected a recognized URL")?.name, "Issue");
-        for no in ["https://github.com/a/b", "https://github.com/a/b/pull/", "https://gitlab.com/a/b/pull/1", "https://github.com/a/b/pulls"] {
+        assert_eq!(
+            v.from_url(&format!("{pr}/files?w=1"), Some("the charts")).ok_or("expected a recognized URL")?.label,
+            "the charts"
+        );
+        assert_eq!(
+            v.from_url("https://github.com/a/b/issues/9#top", None).ok_or("expected a recognized URL")?.name,
+            "Issue"
+        );
+        for no in [
+            "https://github.com/a/b",
+            "https://github.com/a/b/pull/",
+            "https://gitlab.com/a/b/pull/1",
+            "https://github.com/a/b/pulls",
+        ] {
             assert!(v.from_url(no, None).is_none(), "{no} is no component");
         }
         let (t, _) = at(&v, &format!(r#"<Link href="{pr}">charts</Link>"#)).ok_or("expected a tag")?;
         assert_eq!((t.name.as_str(), t.label.as_str()), ("PR", "charts"));
         let (t, _) = at(&v, &format!(r#"<Link href="{pr}"/>"#)).ok_or("expected a tag")?;
         assert_eq!((t.name.as_str(), t.label.as_str()), ("PR", "#1770"));
-        let (t, _) = at(&v, r#"<Link href="https://www.example.com/doc/">the design doc</Link>"#).ok_or("expected a tag")?;
+        let (t, _) =
+            at(&v, r#"<Link href="https://www.example.com/doc/">the design doc</Link>"#).ok_or("expected a tag")?;
         assert_eq!((t.name.as_str(), t.label.as_str(), t.meta.as_str()), ("Link", "the design doc", "example.com"));
         let (t, _) = at(&v, r#"<Link href="https://www.example.com/doc/"/>"#).ok_or("expected a tag")?;
         assert_eq!((t.label.as_str(), t.meta.as_str()), ("example.com/doc", ""));

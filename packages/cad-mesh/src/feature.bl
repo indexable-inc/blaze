@@ -30,11 +30,7 @@ fn finite(p: Vec3) -> bool {
 
 // Reject out-of-segment parameters before division, even for tiny segments.
 fn segment_parameter(num: f64, den: f64) -> Option<f64> {
-    if den.is_finite() && den != 0.0 && (den.min(0.0)..=den.max(0.0)).contains(&num) {
-        Some(num / den)
-    } else {
-        None
-    }
+    if den.is_finite() && den != 0.0 && (den.min(0.0)..=den.max(0.0)).contains(&num) { Some(num / den) } else { None }
 }
 
 impl FeatureRegion {
@@ -80,12 +76,8 @@ impl FeatureRegion {
                 let ext = Vec3::splat(margin.as_m());
                 FeatureRegion::Box(Aabb3::new(b.lo - ext, b.hi + ext))
             }
-            FeatureRegion::Ball { center, radius } => {
-                FeatureRegion::Ball { center, radius: padded(radius) }
-            }
-            FeatureRegion::Capsule { a, b, radius } => {
-                FeatureRegion::Capsule { a, b, radius: padded(radius) }
-            }
+            FeatureRegion::Ball { center, radius } => FeatureRegion::Ball { center, radius: padded(radius) },
+            FeatureRegion::Capsule { a, b, radius } => FeatureRegion::Capsule { a, b, radius: padded(radius) },
         }
     }
 
@@ -144,7 +136,8 @@ impl FeatureRegion {
     #[inline]
     pub fn intersects_aabb(&self, box3: &Aabb3) -> bool {
         let mine = self.aabb();
-        if mine.is_empty() || box3.is_empty()
+        if mine.is_empty()
+            || box3.is_empty()
             || mine.hi.x < box3.lo.x
             || mine.lo.x > box3.hi.x
             || mine.hi.y < box3.lo.y
@@ -275,7 +268,9 @@ impl FeatureRegion {
                 let d = b.hi - b.lo;
                 d.x.min(d.y).min(d.z).max(0.0)
             }
-            FeatureRegion::Ball { radius, .. } | FeatureRegion::Capsule { radius, .. } => (radius.as_m() * 2.0).max(0.0),
+            FeatureRegion::Ball { radius, .. } | FeatureRegion::Capsule { radius, .. } => {
+                (radius.as_m() * 2.0).max(0.0)
+            }
         }
     }
 }
@@ -503,7 +498,11 @@ pub fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> ClosestT
         let num = d4 - d3;
         let denom = num + (d5 - d6);
         if let Some(w) = segment_parameter(num, denom) {
-            return ClosestTrianglePoint { point: b + (c - b) * w, bary: [0.0, 1.0 - w, w], region: TriangleRegion::EdgeBC };
+            return ClosestTrianglePoint {
+                point: b + (c - b) * w,
+                bary: [0.0, 1.0 - w, w],
+                region: TriangleRegion::EdgeBC,
+            };
         }
     }
 
@@ -536,7 +535,13 @@ pub fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> ClosestT
                     } else {
                         [t, 0.0, 1.0 - t]
                     };
-                    let region = if t == 0.0 { from } else if t == 1.0 { to } else { edge };
+                    let region = if t == 0.0 {
+                        from
+                    } else if t == 1.0 {
+                        to
+                    } else {
+                        edge
+                    };
                     best = ClosestTrianglePoint { point, bary, region };
                 }
             }

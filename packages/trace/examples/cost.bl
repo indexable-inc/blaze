@@ -78,10 +78,13 @@ fn run(case: Case, threads: u16) -> f64 {
             })
         })
         .collect();
-    let total: f64 = handles.into_iter().map(|handle| match handle.join() {
-        Ok(ns) => ns,
-        Err(payload) => std::panic::resume_unwind(payload),
-    }).sum();
+    let total: f64 = handles
+        .into_iter()
+        .map(|handle| match handle.join() {
+            Ok(ns) => ns,
+            Err(payload) => std::panic::resume_unwind(payload),
+        })
+        .sum();
     total / f64::from(threads)
 }
 

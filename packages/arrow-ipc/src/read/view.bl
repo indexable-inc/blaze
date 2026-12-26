@@ -1,10 +1,13 @@
 //! Borrow the file's buffers, including the validity bitmap.
-use super::{Allocator, FileKind, IpcError, Int, Parts, Phys, Read, Schema, Tab, Vec, bit, file_with};
+use super::{Allocator, FileKind, Int, IpcError, Parts, Phys, Read, Schema, Tab, Vec, bit, file_with};
 
 /// Read a flat Arrow file without copying its column buffers. Only the schema, metadata and
 /// batch descriptors use the allocator. Each batch has one view per field in schema order.
 /// Use [`crate::read_file`] for lists, dictionaries or batches that must outlive the bytes.
-pub fn view_file<'a, A: Allocator + Clone>(bytes: &'a [u8], alloc: A) -> Result<Read<A, Vec<ColumnView<'a>, A>>, IpcError> {
+pub fn view_file<'a, A: Allocator + Clone>(
+    bytes: &'a [u8],
+    alloc: A,
+) -> Result<Read<A, Vec<ColumnView<'a>, A>>, IpcError> {
     file_with(bytes, alloc, FileKind::Flat, record)
 }
 
@@ -42,15 +45,22 @@ impl<'a> ColumnView<'a> {
     }
 
     fn numbers<const N: usize, T: 'a>(
-        &self, phys: Phys, decode: impl Fn([u8; N]) -> T + 'a,
+        &self,
+        phys: Phys,
+        decode: impl Fn([u8; N]) -> T + 'a,
     ) -> Option<impl Iterator<Item = Option<T>> + 'a> {
         if self.phys != phys {
             return None;
         }
         let valid = self.valid;
-        Some(self.data.as_chunks::<N>().0.iter().enumerate().map(move |(row, &raw)| {
-            if live(valid, row) { Some(decode(raw)) } else { None }
-        }))
+        Some(
+            self.data
+                .as_chunks::<N>()
+                .0
+                .iter()
+                .enumerate()
+                .map(move |(row, &raw)| if live(valid, row) { Some(decode(raw)) } else { None }),
+        )
     }
 
     pub fn i8s(&self) -> Option<impl Iterator<Item = Option<i8>> + 'a> {
@@ -112,9 +122,11 @@ impl<'a> ColumnView<'a> {
             return None;
         }
         let (valid, data) = (self.valid, self.data);
-        Some(self.offsets.windows(2).enumerate().map(move |(row, pair)| {
-            if live(valid, row) { data.get(offset(pair[0])..offset(pair[1])) } else { None }
-        }))
+        Some(
+            self.offsets.windows(2).enumerate().map(move |(row, pair)| {
+                if live(valid, row) { data.get(offset(pair[0])..offset(pair[1])) } else { None }
+            }),
+        )
     }
 
     pub fn strs(&self) -> Option<impl Iterator<Item = Option<&'a str>> + 'a> {
@@ -152,7 +164,10 @@ fn text<'a>(parts: &mut Parts<'a>, field: usize, valid: Option<&[u8]>) -> Result
 }
 
 fn record<'a, A: Allocator + Clone>(
-    schema: &Schema<A>, record: Tab<'a>, body: &'a [u8], alloc: &A,
+    schema: &Schema<A>,
+    record: Tab<'a>,
+    body: &'a [u8],
+    alloc: &A,
 ) -> Result<Vec<ColumnView<'a>, A>, IpcError> {
     let mut parts = Parts::batch(record, body, schema.fields.is_empty())?;
     let mut columns = Vec::try_with_capacity_in(schema.fields.len().min(256), alloc.clone())?;
@@ -173,7 +188,9 @@ fn record<'a, A: Allocator + Clone>(
                 offsets = raw;
                 bytes
             }
-            Phys::Dict { .. } => return Err(IpcError::Unsupported { field: Some(at), what: "a dictionary in a flat view", code: 0 }),
+            Phys::Dict { .. } => {
+                return Err(IpcError::Unsupported { field: Some(at), what: "a dictionary in a flat view", code: 0 })
+            }
         };
         columns.try_push(ColumnView { rows, nulls, valid, phys: leaf.phys, data, offsets }).map_err(|r| r.why)?;
     }

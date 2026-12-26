@@ -19,17 +19,10 @@ use crate::width_info::WidthInfo;
 /// Returns the [UAX #11](https://www.unicode.org/reports/tr11/) based width of `c`.
 /// Ambiguous width characters are treated as narrow.
 #[inline]
-pub(crate) fn width_in_str(
-    c: char,
-    mut next_info: WidthInfo,
-) -> (i8, WidthInfo) {
+pub(crate) fn width_in_str(c: char, mut next_info: WidthInfo) -> (i8, WidthInfo) {
     if next_info.is_emoji_presentation() {
         if starts_emoji_presentation_seq(c) {
-            let width = if next_info.is_zwj_emoji_presentation() {
-                0
-            } else {
-                2
-            };
+            let width = if next_info.is_zwj_emoji_presentation() { 0 } else { 2 };
             return (width, WidthInfo::EMOJI_PRESENTATION);
         } else {
             next_info = next_info.unset_emoji_presentation();
@@ -80,9 +73,7 @@ pub(crate) fn width_in_str(
 
             match (next_info, c) {
                 // Arabic Lam-Alef ligature
-                (WidthInfo::JOINING_GROUP_ALEF, _) if is_joining_group_lam(c) => {
-                    return (0, WidthInfo::DEFAULT)
-                }
+                (WidthInfo::JOINING_GROUP_ALEF, _) if is_joining_group_lam(c) => return (0, WidthInfo::DEFAULT),
                 (WidthInfo::JOINING_GROUP_ALEF, _) if is_transparent_zero_width(c) => {
                     return (0, WidthInfo::JOINING_GROUP_ALEF);
                 }
@@ -101,9 +92,7 @@ pub(crate) fn width_in_str(
                 (WidthInfo::ZWJ_BUGINESE_LETTER_YA, '\u{1A17}') => {
                     return (0, WidthInfo::BUGINESE_VOWEL_SIGN_I_ZWJ_LETTER_YA)
                 }
-                (WidthInfo::BUGINESE_VOWEL_SIGN_I_ZWJ_LETTER_YA, '\u{1A15}') => {
-                    return (0, WidthInfo::DEFAULT)
-                }
+                (WidthInfo::BUGINESE_VOWEL_SIGN_I_ZWJ_LETTER_YA, '\u{1A15}') => return (0, WidthInfo::DEFAULT),
 
                 // Tifinagh bi-consonants
                 (WidthInfo::TIFINAGH_CONSONANT | WidthInfo::ZWJ_TIFINAGH_CONSONANT, '\u{2D7F}') => {
@@ -131,10 +120,9 @@ pub(crate) fn width_in_str(
                 }
 
                 // Regional indicator
-                (
-                    WidthInfo::REGIONAL_INDICATOR | WidthInfo::SEVERAL_REGIONAL_INDICATOR,
-                    '\u{1F1E6}'..='\u{1F1FF}',
-                ) => return (1, WidthInfo::SEVERAL_REGIONAL_INDICATOR),
+                (WidthInfo::REGIONAL_INDICATOR | WidthInfo::SEVERAL_REGIONAL_INDICATOR, '\u{1F1E6}'..='\u{1F1FF}') => {
+                    return (1, WidthInfo::SEVERAL_REGIONAL_INDICATOR)
+                }
 
                 // ZWJ emoji
                 (
@@ -158,14 +146,12 @@ pub(crate) fn width_in_str(
                     return (1, WidthInfo::REGIONAL_INDICATOR_ZWJ_PRESENTATION);
                 }
                 (
-                    WidthInfo::REGIONAL_INDICATOR_ZWJ_PRESENTATION
-                    | WidthInfo::ODD_REGIONAL_INDICATOR_ZWJ_PRESENTATION,
+                    WidthInfo::REGIONAL_INDICATOR_ZWJ_PRESENTATION | WidthInfo::ODD_REGIONAL_INDICATOR_ZWJ_PRESENTATION,
                     '\u{1F1E6}'..='\u{1F1FF}',
                 ) => return (-1, WidthInfo::EVEN_REGIONAL_INDICATOR_ZWJ_PRESENTATION),
-                (
-                    WidthInfo::EVEN_REGIONAL_INDICATOR_ZWJ_PRESENTATION,
-                    '\u{1F1E6}'..='\u{1F1FF}',
-                ) => return (3, WidthInfo::ODD_REGIONAL_INDICATOR_ZWJ_PRESENTATION),
+                (WidthInfo::EVEN_REGIONAL_INDICATOR_ZWJ_PRESENTATION, '\u{1F1E6}'..='\u{1F1FF}') => {
+                    return (3, WidthInfo::ODD_REGIONAL_INDICATOR_ZWJ_PRESENTATION)
+                }
                 (WidthInfo::ZWJ_EMOJI_PRESENTATION, '\u{1F3FB}'..='\u{1F3FF}') => {
                     return (0, WidthInfo::EMOJI_MODIFIER);
                 }
@@ -212,9 +198,7 @@ pub(crate) fn width_in_str(
                     | WidthInfo::TAG_D3_END_ZWJ_EMOJI_PRESENTATION,
                     '\u{1F3F4}',
                 ) => return (0, WidthInfo::EMOJI_PRESENTATION),
-                (WidthInfo::ZWJ_EMOJI_PRESENTATION, _)
-                    if lookup_width(c).1 == WidthInfo::EMOJI_PRESENTATION =>
-                {
+                (WidthInfo::ZWJ_EMOJI_PRESENTATION, _) if lookup_width(c).1 == WidthInfo::EMOJI_PRESENTATION => {
                     return (0, WidthInfo::EMOJI_PRESENTATION)
                 }
 

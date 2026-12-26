@@ -167,7 +167,9 @@ pub fn write_header(
 ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     if len > MOST_FRAME {
         return Err(AllocFailure::CapacityOverflow {
-            what: "HTTP/2 frame payload", len: 0, additional: usize::try_from(len).unwrap_or(usize::MAX),
+            what: "HTTP/2 frame payload",
+            len: 0,
+            additional: usize::try_from(len).unwrap_or(usize::MAX),
         });
     }
     let [_, l0, l1, l2] = len.to_be_bytes();
@@ -190,7 +192,8 @@ pub fn unpad(header: Header, payload: &[u8]) -> Result<&[u8], Rule> {
     let Some((&pad, rest)) = payload.split_first() else {
         return Err(Rule::Length { len: header.len });
     };
-    rest.len().checked_sub(usize::from(pad))
+    rest.len()
+        .checked_sub(usize::from(pad))
         .and_then(|end| rest.get(..end))
         .ok_or(Rule::Padding { pad, len: header.len })
 }
@@ -330,7 +333,9 @@ pub fn write_headers(
 /// Appends a SETTINGS frame of `entries`.
 pub fn write_settings(out: &mut Vec<u8>, entries: &[SettingEntry]) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     let bytes = entries.len().checked_mul(6).ok_or(AllocFailure::CapacityOverflow {
-        what: "HTTP/2 SETTINGS entries", len: 0, additional: entries.len(),
+        what: "HTTP/2 SETTINGS entries",
+        len: 0,
+        additional: entries.len(),
     })?;
     let len = payload_len(bytes)?;
     out.try_reserve(framed_len(bytes, usize::MAX)?)?;

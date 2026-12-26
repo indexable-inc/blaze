@@ -10,8 +10,8 @@ use blaze_core::{AboveRefused, FileName, sim::SimAbove};
 use blaze_sim::{Broke, Config, Context, Tape};
 
 use super::{control_case, path, root};
+use crate::{AncestorKind, Fs, Plant};
 use blaze_runtime::io::{Io, Limits, SimWorld};
-use crate::{Plant, AncestorKind, Fs};
 
 const MANIFEST: &[u8] = b"[workspace]\n";
 
@@ -28,7 +28,8 @@ struct Plan {
 
 fn plan(tape: &Tape) -> Plan {
     let seed = tape.next_u64("sim seed");
-    let manifests = (0..tape.int_in(0..=4u64, "folders above")).map(|_| tape.int_in(0..=1u64, "a manifest") == 1).collect();
+    let manifests =
+        (0..tape.int_in(0..=4u64, "folders above")).map(|_| tape.int_in(0..=1u64, "a manifest") == 1).collect();
     let top = tape.int_in(0..=5u8, "granted top");
     let step = tape.int_in(0..=6u8, "step");
     Plan { seed, manifests, top, step }
@@ -45,7 +46,10 @@ fn simulated(manifests: &[bool], top: u8, seed: u64, plant: Plant) -> Io {
         .iter()
         .enumerate()
         .map(|(at, &manifest)| {
-            let mut files = vec![(FileName::new("src/lib.rs").expect("a name"), vec![u8::try_from(at).expect("small ancestor index")])];
+            let mut files = vec![(
+                FileName::new("src/lib.rs").expect("a name"),
+                vec![u8::try_from(at).expect("small ancestor index")],
+            )];
             if manifest {
                 files.push((FileName::new("Cargo.toml").expect("a name"), MANIFEST.to_vec()));
             }
@@ -67,11 +71,17 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     }
     for (at, ancestor) in ancestors.iter().enumerate() {
         if usize::from(ancestor.up()) != at + 1 || ancestor.toward() != toward(at + 1) {
-            return Err(Broke::Oracle(format!("the {at}th folder above is {ancestor:?} toward {:?}", ancestor.toward())));
+            return Err(Broke::Oracle(format!(
+                "the {at}th folder above is {ancestor:?} toward {:?}",
+                ancestor.toward()
+            )));
         }
         let stat = ancestor.stat(&cx, &path("Cargo.toml")).harness()?;
         if stat.is_some() != plan.manifests[at] {
-            return Err(Broke::Oracle(format!("{ancestor:?}: a Cargo.toml is {stat:?}, and the world put one: {}", plan.manifests[at])));
+            return Err(Broke::Oracle(format!(
+                "{ancestor:?}: a Cargo.toml is {stat:?}, and the world put one: {}",
+                plan.manifests[at]
+            )));
         }
         let mut into = cx.bytes();
         ancestor.read_all(&cx, &path("src/lib.rs"), &mut into).harness()?;
@@ -82,19 +92,25 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
         let down = path(&format!("{}/x", toward(at + 1)));
         match ancestor.stat(&cx, &down) {
             Err(error) if matches!(error.kind, AncestorKind::Refused(AboveRefused::IntoStart { .. })) => {}
-            got => return Err(Broke::Oracle(format!("{ancestor:?}: a stat of {down} walking into the start gave {got:?}"))),
+            got => {
+                return Err(Broke::Oracle(format!("{ancestor:?}: a stat of {down} walking into the start gave {got:?}")))
+            }
         }
     }
     let step = fs.ancestor(&cx, plan.step);
     let want = match plan.step {
         0 => Some(AboveRefused::Root),
-        up if usize::from(up) > granted => Some(AboveRefused::PastTop { up, depth: u8::try_from(granted).expect("small grant depth") }),
+        up if usize::from(up) > granted => {
+            Some(AboveRefused::PastTop { up, depth: u8::try_from(granted).expect("small grant depth") })
+        }
         _ => None,
     };
     match (step, want) {
         (Ok(ancestor), None) if ancestor.up() == plan.step => Ok(()),
         (Err(error), Some(want)) if error.kind == AncestorKind::Refused(want.clone()) => Ok(()),
-        (got, want) => Err(Broke::Oracle(format!("a step {} up of {granted} granted gave {got:?}, not {want:?}", plan.step))),
+        (got, want) => {
+            Err(Broke::Oracle(format!("a step {} up of {granted} granted gave {got:?}, not {want:?}", plan.step)))
+        }
     }
 }
 

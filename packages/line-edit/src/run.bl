@@ -106,15 +106,14 @@ type Ahead { Unknown | At(Match) | Never }
 type Later { Text(Vec<u8>) | File(String) }
 
 /// A selection or substitution with no state between lines.
-type Batch<'a> {
-    Literal(needle: &'a [u8], edit: Edit<'a>) |
-    Global(which: usize, how: &'a Substitute)
-}
+type Batch<'a> { Literal(needle: &'a [u8], edit: Edit<'a>) | Global(which: usize, how: &'a Substitute) }
 type Edit<'a> { Select(bool) | Replace(text: &'a [u8], all: bool) }
 
 impl<'a> Batch<'a> {
     fn of(script: &'a Script, options: &Options) -> Option<Batch<'a>> {
-        if options.now || options.end != b'\n' { return None; }
+        if options.now || options.end != b'\n' {
+            return None;
+        }
         let [command] = script.commands.as_slice() else { return None };
         match (&command.when, &command.what) {
             (When::At(Place::Match(Some(which))), what) => {
@@ -123,12 +122,15 @@ impl<'a> Batch<'a> {
                 } else {
                     matches!(what, What::Delete | What::DeleteFirst)
                 };
-                if !selects { return None; }
+                if !selects {
+                    return None;
+                }
                 let needle = script.patterns.get(*which)?.lines.as_ref()?.literal()?;
                 Some(Batch::Literal { needle, edit: Edit::Select(options.quiet != command.others) })
-            },
-            (When::Always, What::Substitute(how)) if !command.others && !options.quiet
-                && how.first == 1 && !how.print && how.write.is_none() => {
+            }
+            (When::Always, What::Substitute(how))
+                if !command.others && !options.quiet && how.first == 1 && !how.print && how.write.is_none() =>
+            {
                 let which = how.which?;
                 let lines = script.patterns.get(which)?.lines.as_ref()?;
                 let text = match how.parts.as_slice() {
@@ -140,7 +142,7 @@ impl<'a> Batch<'a> {
                     return Some(Batch::Literal { needle, edit: Edit::Replace { text, all: how.all } });
                 }
                 if how.all { Some(Batch::Global { which, how }) } else { None }
-            },
+            }
             _ => None,
         }
     }
@@ -156,16 +158,20 @@ impl Edit<'_> {
                     let start = line_start(block, at, at + offset);
                     let end = line_end(block, at + offset + needle.len());
                     let (from, to) = if keep { (start, end) } else { (at, start) };
-                    if from != copied { block.copy_within(from..to, copied); }
+                    if from != copied {
+                        block.copy_within(from..to, copied);
+                    }
                     copied += to - from;
                     at = end;
                 }
                 if !keep {
-                    if at != copied { block.copy_within(at.., copied); }
+                    if at != copied {
+                        block.copy_within(at.., copied);
+                    }
                     copied += block.len() - at;
                 }
                 out.lines(&block[..copied])?;
-            },
+            }
             // Keeping the width leaves all following offsets intact.
             Edit::Replace { text, all } if text.len() == needle.len() => {
                 let open = !block.ends_with(b"\n");
@@ -176,7 +182,7 @@ impl Edit<'_> {
                     at = if all { end } else { line_end(block, end) };
                 }
                 out.piece(block, open)?;
-            },
+            }
             Edit::Replace { text, all } => {
                 let mut copied = 0;
                 let open = !block.ends_with(b"\n");
@@ -193,9 +199,11 @@ impl Edit<'_> {
                     copied = end;
                     at = if all { end } else { line_end(block, end) };
                 }
-                if !spare.is_empty() { out.text(spare)?; }
+                if !spare.is_empty() {
+                    out.text(spare)?;
+                }
                 out.piece(&block[copied..], open)?;
-            },
+            }
         }
         Ok(())
     }
@@ -205,7 +213,9 @@ impl Edit<'_> {
 /// identify a match, let the substring search filter the remaining starts.
 fn find(block: &[u8], needle: &[u8]) -> Option<usize> {
     let first = memchr::memchr(*needle.first()?, block)?;
-    if block[first..].starts_with(needle) { return Some(first); }
+    if block[first..].starts_with(needle) {
+        return Some(first);
+    }
     let from = first + 1;
     memchr::memmem::find(&block[from..], needle).map(|at| from + at)
 }
@@ -225,12 +235,17 @@ impl Skip {
             at += 1;
             let fixed = command.when.fixed();
             if let What::Substitute(substitute) = &command.what {
-                if let Some(which) = substitute.which && (fixed.is_some() || !matches!(command.when, When::Between(..))) {
+                if let Some(which) = substitute.which
+                    && (fixed.is_some() || !matches!(command.when, When::Between(..)))
+                {
                     skip.patterns.push(which);
                     continue;
                 }
             }
-            if matches!(command.what, What::JumpIfDone(_)) && fixed.is_none() && !matches!(command.when, When::Between(..)) {
+            if matches!(command.what, What::JumpIfDone(_))
+                && fixed.is_none()
+                && !matches!(command.when, When::Between(..))
+            {
                 continue;
             }
             if command.others {
@@ -242,7 +257,7 @@ impl Skip {
                     Place::Match(Some(which)) => skip.patterns.push(which),
                     Place::Line(line) => skip.lines.push((line, line)),
                     Place::Last => skip.last = true,
-                    Place::Start => {},
+                    Place::Start => {}
                     Place::Match(None) | Place::Step { .. } => return None,
                 },
                 (When::Always, None) => return None,
@@ -254,7 +269,10 @@ impl Skip {
         }
         skip.patterns.sort_unstable();
         skip.patterns.dedup();
-        skip.patterns.iter().all(|which| script.patterns.get(*which).is_some_and(|known| known.lines.is_some())).then_some(move skip)
+        skip.patterns
+            .iter()
+            .all(|which| script.patterns.get(*which).is_some_and(|known| known.lines.is_some()))
+            .then_some(move skip)
     }
 }
 
@@ -272,7 +290,7 @@ impl When {
                     Until::Last | Until::Match(_) => return None,
                 };
                 Some((from, to.max(from)))
-            },
+            }
             When::At(_) | When::Between(..) | When::Always => None,
         }
     }
@@ -281,19 +299,24 @@ impl When {
 /// How the work on a line ends.
 type Flow {
     /// The line is written.
-    End
-    | /// It is not.
-      Gone
-    | /// The script begins again with what is left of it.
-      Again
-    | /// There are no more lines.
-      Over
-    | /// The program ends, after the line is written, or without it.
-      Quit(print: bool, status: u8)
+    End |
+    /// It is not.
+    Gone |
+    /// The script begins again with what is left of it.
+    Again |
+    /// There are no more lines.
+    Over |
+    /// The program ends, after the line is written, or without it.
+    Quit(print: bool, status: u8)
 }
 
 impl<'a> Machine<'a> {
-    fn new(script: &'a Script, move names: Vec<String>, options: &'a Options, move to: Box<dyn Write>) -> io::Result<Machine<'a>> {
+    fn new(
+        script: &'a Script,
+        move names: Vec<String>,
+        options: &'a Options,
+        move to: Box<dyn Write>,
+    ) -> io::Result<Machine<'a>> {
         let groups = |which: usize| {
             script.commands.iter().any(|command| {
                 matches!(&command.what, What::Substitute(how) if how.groups && how.which.is_none_or(|own| own == which))
@@ -301,7 +324,8 @@ impl<'a> Machine<'a> {
         };
         let mut outs = vec![Out::new(move to, options.end)];
         for name in script.files.iter().skip(1) {
-            let to: Box<dyn Write> = if name == "/dev/stderr" { Box::new(io::stderr()) } else { Box::new(File::create(name)?) };
+            let to: Box<dyn Write> =
+                if name == "/dev/stderr" { Box::new(io::stderr()) } else { Box::new(File::create(name)?) };
             outs.push(Out::new(move to, options.end));
         }
         for out in &mut outs {
@@ -352,17 +376,21 @@ impl<'a> Machine<'a> {
     fn run(mut self) -> io::Result<u8> {
         if let Some(batch) = Batch::of(self.script, self.options) {
             loop {
-                if !self.fill()? { return Ok(0); }
+                if !self.fill()? {
+                    return Ok(0);
+                }
                 match &batch {
                     Batch::Literal { needle, edit } => {
                         let Block::Bytes(block) = &mut self.source.block else { break };
                         edit.apply(needle, &mut *block, mut self.outs[0], mut self.spare)?;
                         self.at = block.len();
-                    },
+                    }
                     Batch::Global { which, how } => {
                         // The block pattern respects line boundaries. Omit the last
                         // delimiter so an empty match cannot start a phantom line.
-                        if !self.in_block(*which) { break; }
+                        if !self.in_block(*which) {
+                            break;
+                        }
                         let block = self.source.block.bytes();
                         self.at = block.len();
                         self.space.whole = block.ends_with(b"\n");
@@ -370,7 +398,7 @@ impl<'a> Machine<'a> {
                         if !self.substitute(how, true)? {
                             self.print(0)?;
                         }
-                    },
+                    }
                 }
             }
         }
@@ -382,20 +410,20 @@ impl<'a> Machine<'a> {
             again = false;
             match self.line()? {
                 Flow::End => self.print_line()?,
-                Flow::Gone => {},
+                Flow::Gone => {}
                 Flow::Again => again = true,
                 Flow::Over => {
                     self.print_line()?;
                     self.print_later()?;
                     return Ok(0);
-                },
+                }
                 Flow::Quit { print, status } => {
                     if print {
                         self.print_line()?;
                         self.print_later()?;
                     }
                     return Ok(status);
-                },
+                }
             }
             if !self.later.is_empty() {
                 self.print_later()?;
@@ -420,9 +448,13 @@ impl<'a> Machine<'a> {
             match later {
                 Later::Text(text) => self.outs[0].text(&text)?,
                 // It is no fault if there is no such file.
-                Later::File(name) => if let Ok(text) = std::fs::read(Path::new(&name)) && !text.is_empty() {
-                    self.outs[0].text(&text)?;
-                },
+                Later::File(name) => {
+                    if let Ok(text) = std::fs::read(Path::new(&name))
+                        && !text.is_empty()
+                    {
+                        self.outs[0].text(&text)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -466,7 +498,9 @@ impl<'a> Machine<'a> {
     fn finish_file(mut self) -> io::Result<()> {
         let Some((new, name)) = self.writing.take() else { return Ok(()) };
         self.outs[0].flush()?;
-        if let Some(suffix) = &self.options.in_place && !suffix.is_empty() {
+        if let Some(suffix) = &self.options.in_place
+            && !suffix.is_empty()
+        {
             let path = Path::new(&name);
             let own = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             let kept = if suffix.contains('*') { suffix.replace('*', &own) } else { format!("{own}{suffix}") };
@@ -525,7 +559,9 @@ impl<'a> Machine<'a> {
             if !self.in_block(which) {
                 return Ok(());
             }
-            if let Some(found) = self.next(which, from) && found.start <= to {
+            if let Some(found) = self.next(which, from)
+                && found.start <= to
+            {
                 to = line_start(self.source.block.bytes(), from, found.start);
             }
         }
@@ -540,7 +576,9 @@ impl<'a> Machine<'a> {
             // The first line that some number names.
             let after = self.number + 1;
             let named = skip.lines.iter().filter(|(_, last)| *last >= after).map(|(first, _)| after.max(*first)).min();
-            if let Some(named) = named && named <= self.number + passed {
+            if let Some(named) = named
+                && named <= self.number + passed
+            {
                 to = from;
                 for _ in after..named {
                     to += memchr::memchr(b'\n', &block[to..]).map_or(0, |ahead| ahead + 1);
@@ -561,7 +599,9 @@ impl<'a> Machine<'a> {
     fn in_block(self, which: usize) -> bool {
         match (&self.lines[which], &self.source.block) {
             (Some(_), Block::Text(_)) => true,
-            (Some(_), Block::Bytes(_)) => self.script.patterns[which].lines.as_ref().is_some_and(|lines| lines.is_plain()),
+            (Some(_), Block::Bytes(_)) => {
+                self.script.patterns[which].lines.as_ref().is_some_and(|lines| lines.is_plain())
+            }
             (None, _) => false,
         }
     }
@@ -650,7 +690,7 @@ impl<'a> Machine<'a> {
                     self.in_ranges += 1;
                 }
                 return Ok(true);
-            },
+            }
         };
         if over {
             self.ranges[at] = None;
@@ -693,7 +733,7 @@ impl<'a> Machine<'a> {
                 }
             }
             match &command.what {
-                What::Open(_) => {},
+                What::Open(_) => {}
                 What::Substitute(substitute) => {
                     if self.substitute(substitute, false)? {
                         self.done = true;
@@ -704,7 +744,7 @@ impl<'a> Machine<'a> {
                             self.print(to)?;
                         }
                     }
-                },
+                }
                 What::Append(text) => self.later.push(Later::Text(text.clone())),
                 What::Insert(text) => self.outs[0].text(text)?,
                 What::Change(text) => {
@@ -712,21 +752,25 @@ impl<'a> Machine<'a> {
                         self.outs[0].text(text)?;
                     }
                     return Ok(Flow::Gone);
-                },
+                }
                 What::Jump(to) => at = *to,
-                What::JumpIfDone(to) => if std::mem::replace(&mut self.done, false) {
-                    at = *to;
-                },
-                What::JumpIfNot(to) => if !std::mem::replace(&mut self.done, false) {
-                    at = *to;
-                },
+                What::JumpIfDone(to) => {
+                    if std::mem::replace(&mut self.done, false) {
+                        at = *to;
+                    }
+                }
+                What::JumpIfNot(to) => {
+                    if !std::mem::replace(&mut self.done, false) {
+                        at = *to;
+                    }
+                }
                 What::Delete => return Ok(Flow::Gone),
                 What::DeleteFirst => {
                     let own = self.own();
                     let Some(first) = memchr::memchr(end, own) else { return Ok(Flow::Gone) };
                     own.drain(..=first);
                     return Ok(Flow::Again);
-                },
+                }
                 What::Print => self.print(0)?,
                 What::PrintFirst => self.print_first(0)?,
                 What::Next => {
@@ -737,7 +781,7 @@ impl<'a> Machine<'a> {
                     self.print_later()?;
                     self.fill()?;
                     self.enter();
-                },
+                }
                 What::Join => {
                     if self.is_last() {
                         return Ok(if self.options.posix { Flow::Gone } else { Flow::Over });
@@ -751,70 +795,72 @@ impl<'a> Machine<'a> {
                     space.extend_from_slice(text_of(&self.space, &self.source.block));
                     self.space.own = space;
                     self.space.line = None;
-                },
+                }
                 What::Keep => {
                     self.hold.clear();
                     self.hold.extend_from_slice(text_of(&self.space, &self.source.block));
                     self.hold_whole = self.space.whole;
-                },
+                }
                 What::KeepToo => {
                     self.hold.push(end);
                     self.hold.extend_from_slice(text_of(&self.space, &self.source.block));
                     self.hold_whole = self.space.whole;
-                },
+                }
                 What::Take => {
                     self.space.line = None;
                     self.space.own.clear();
                     self.space.own.extend_from_slice(&self.hold);
                     self.space.whole = self.hold_whole;
-                },
+                }
                 What::TakeToo => {
                     self.own();
                     self.space.own.push(end);
                     self.space.own.extend_from_slice(&self.hold);
                     self.space.whole = self.hold_whole;
-                },
+                }
                 What::Swap => {
                     self.own();
                     std::mem::swap(&mut self.space.own, &mut self.hold);
                     std::mem::swap(&mut self.space.whole, &mut self.hold_whole);
-                },
+                }
                 What::List(wide) => {
                     let text = listed(text_of(&self.space, &self.source.block), wide.unwrap_or(self.options.wide));
                     self.outs[0].text(&text)?;
-                },
+                }
                 What::Number => {
                     let text = format!("{}\n", self.number);
                     self.outs[0].text(text.as_bytes())?;
-                },
+                }
                 What::Name => {
                     let text = format!("{}\n", self.source.name());
                     self.outs[0].text(text.as_bytes())?;
-                },
+                }
                 What::Clear => {
                     self.space.line = None;
                     self.space.own.clear();
-                },
+                }
                 What::Quit { print, status } => return Ok(Flow::Quit { print: *print, status: *status }),
                 What::ReadFile(name) => self.later.push(Later::File(name.clone())),
                 What::ReadLine(name) => {
                     let line = self.read_line(name)?;
                     self.later.extend(line.map(Later::Text));
-                },
+                }
                 What::Write(to) => self.print(*to)?,
                 What::WriteFirst(to) => self.print_first(*to)?,
                 What::Translate(translate) => {
                     let own = self.own();
                     match translate {
-                        Translate::Bytes(table) => for byte in own.iter_mut() {
-                            *byte = table[usize::from(*byte)];
-                        },
+                        Translate::Bytes(table) => {
+                            for byte in own.iter_mut() {
+                                *byte = table[usize::from(*byte)];
+                            }
+                        }
                         Translate::Chars(pairs) => {
                             let new = exchanged(own, pairs);
                             *own = new;
-                        },
+                        }
                     }
-                },
+                }
             }
         }
         Ok(Flow::End)
@@ -835,7 +881,7 @@ impl<'a> Machine<'a> {
             None => {
                 self.readers.push((name.to_owned(), File::open(Path::new(name)).ok().map(BufReader::new)));
                 self.readers.len() - 1
-            },
+            }
         };
         let Some(reader) = &mut self.readers[at].1 else { return Ok(None) };
         let mut line = Vec::new();
@@ -867,7 +913,7 @@ impl<'a> Machine<'a> {
             None => {
                 let text = text_of(&self.space, block);
                 (text, 0, text.len())
-            },
+            }
         };
         let mut hunt = match (place, block) {
             (Some(_), Block::Text(text)) => self.lines[which].as_mut().map(|finder| finder.again(text)),
@@ -885,14 +931,16 @@ impl<'a> Machine<'a> {
         let mut count = 0;
         let mut copied = start;
         let mut any = false;
-        while let Some(found) = next && found.start <= end {
+        while let Some(found) = next
+            && found.start <= end
+        {
             count += 1;
             if count >= how.first {
                 any = true;
                 new.extend_from_slice(&text[copied..found.start]);
                 copied = found.end;
                 match how.parts.as_slice() {
-                    [] => {},
+                    [] => {}
                     [Part::Text(text)] => new.extend_from_slice(text),
                     parts => {
                         let group = |group: usize| {
@@ -900,7 +948,7 @@ impl<'a> Machine<'a> {
                             place.map_or(b"".as_slice(), |place| &text[place.start..place.end])
                         };
                         replace(parts, group, mut new);
-                    },
+                    }
                 }
                 if !how.all {
                     break;
@@ -957,28 +1005,30 @@ fn replace<'t>(parts: &[Part], group: impl Fn(usize) -> &'t [u8], mut out: Vec<u
                     Case::Upper | Case::Lower | Case::End => {
                         all = case;
                         first = Case::End;
-                    },
+                    }
                 }
                 continue;
-            },
+            }
         };
         let from = out.len();
         match text {
             [byte] => out.push(byte),
             _ => out.extend_from_slice(text),
         }
-        if matches!(all, Case::End) && matches!(first, Case::End) { continue; }
+        if matches!(all, Case::End) && matches!(first, Case::End) {
+            continue;
+        }
         let Some(new) = out.get_mut(from..) else { continue };
         match all {
             Case::Upper => new.make_ascii_uppercase(),
             Case::Lower => new.make_ascii_lowercase(),
-            Case::FirstUpper | Case::FirstLower | Case::End => {},
+            Case::FirstUpper | Case::FirstLower | Case::End => {}
         }
         if let Some(byte) = new.first_mut() {
             match first {
                 Case::FirstUpper => byte.make_ascii_uppercase(),
                 Case::FirstLower => byte.make_ascii_lowercase(),
-                Case::Upper | Case::Lower | Case::End => {},
+                Case::Upper | Case::Lower | Case::End => {}
             }
             first = Case::End;
         }

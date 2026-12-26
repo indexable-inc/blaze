@@ -135,7 +135,11 @@ impl PartWriter<'_> {
 
     /// A [`Seq`] of `items`, each written by `f` as exactly one part: `0x41`, the count as u64
     /// LE, then each.
-    pub fn seq_with<T, E>(&mut self, items: &[T], mut f: impl FnMut(&mut Self, &T) -> Result<(), E>) -> Result<&mut Self, E> {
+    pub fn seq_with<T, E>(
+        &mut self,
+        items: &[T],
+        mut f: impl FnMut(&mut Self, &T) -> Result<(), E>,
+    ) -> Result<&mut Self, E> {
         self.seq_head(items.len());
         for item in items {
             f(self, item)?;
@@ -249,7 +253,11 @@ impl KeyWriter {
     /// Field `field`, holding one part that `f` writes: for a value whose walk can stop (a type
     /// by its structure), the stop returned and the key left unfinished. Discard the writer
     /// on error. Further fields and `finish` panic because the hash may contain a partial part.
-    pub fn field_with<E>(&mut self, field: Field, f: impl FnOnce(&mut PartWriter<'_>) -> Result<(), E>) -> Result<&mut KeyWriter, E> {
+    pub fn field_with<E>(
+        &mut self,
+        field: Field,
+        f: impl FnOnce(&mut PartWriter<'_>) -> Result<(), E>,
+    ) -> Result<&mut KeyWriter, E> {
         let mut w = self.start(field);
         f(&mut w)?;
         self.pending = None;
@@ -391,7 +399,8 @@ pub mod kinds {
     pub const BODY_ORDINAL: KindTag = KindTag(8);
 
     /// Every kind, for the distinctness test.
-    pub const ALL: [KindTag; 8] = [ITEM_KEY, TYPECK_ITEM, TYPECK_NAME, INSTANCE_KEY, VTABLE_KEY, EXPR, VARIANT, BODY_ORDINAL];
+    pub const ALL: [KindTag; 8] =
+        [ITEM_KEY, TYPECK_ITEM, TYPECK_NAME, INSTANCE_KEY, VTABLE_KEY, EXPR, VARIANT, BODY_ORDINAL];
 }
 
 /// A marker that names an [`Ordinal`]'s kind.
@@ -755,8 +764,8 @@ impl<A: KeyPart, B: KeyPart, C: KeyPart, D: KeyPart, E: KeyPart, F: KeyPart> Key
     }
 }
 
-impl<A: KeyPart, B: KeyPart, C: KeyPart, D: KeyPart, E: KeyPart, F: KeyPart, G: KeyPart>
-    KeyPart for (A, B, C, D, E, F, G)
+impl<A: KeyPart, B: KeyPart, C: KeyPart, D: KeyPart, E: KeyPart, F: KeyPart, G: KeyPart> KeyPart
+    for (A, B, C, D, E, F, G)
 {
     fn put(&self, w: &mut PartWriter<'_>) {
         w.feed(&[tag::TUPLE, 7]);
@@ -770,8 +779,8 @@ impl<A: KeyPart, B: KeyPart, C: KeyPart, D: KeyPart, E: KeyPart, F: KeyPart, G: 
     }
 }
 
-impl<A: KeyPart, B: KeyPart, C: KeyPart, D: KeyPart, E: KeyPart, F: KeyPart, G: KeyPart, H: KeyPart>
-    KeyPart for (A, B, C, D, E, F, G, H)
+impl<A: KeyPart, B: KeyPart, C: KeyPart, D: KeyPart, E: KeyPart, F: KeyPart, G: KeyPart, H: KeyPart> KeyPart
+    for (A, B, C, D, E, F, G, H)
 {
     fn put(&self, w: &mut PartWriter<'_>) {
         w.feed(&[tag::TUPLE, 8]);
@@ -880,12 +889,18 @@ mod tests {
     fn writer_digests_its_tape() {
         let mut buf = [0u8; 256];
         let mut tape = Tape::new(&mut buf);
-        tape.field(Field::new(1), "a").field(Field::new(2), &Some(3u32)).field(Field::new(3), &Read::<bool, Why>::Absent);
+        tape.field(Field::new(1), "a")
+            .field(Field::new(2), &Some(3u32))
+            .field(Field::new(3), &Read::<bool, Why>::Absent);
         let want = match tape.bytes() {
             Ok(bytes) => ContentId::of_domain(&TEST_DOMAIN, bytes),
             Err(TapeFull) => panic!("tape full"),
         };
-        let got = KeyWriter::new(&TEST_DOMAIN).field(Field::new(1), "a").field(Field::new(2), &Some(3u32)).field(Field::new(3), &Read::<bool, Why>::Absent).finish();
+        let got = KeyWriter::new(&TEST_DOMAIN)
+            .field(Field::new(1), "a")
+            .field(Field::new(2), &Some(3u32))
+            .field(Field::new(3), &Read::<bool, Why>::Absent)
+            .finish();
         assert!(got == want, "the writer's digest is its tape's");
         // A long part takes the two-write path: same bytes, same digest.
         let long = [9u8; 100];
@@ -997,7 +1012,9 @@ mod tests {
     }
 
     /// The oracle: the first two labels whose encodings are equal.
-    fn first_conflation(encoded: &[(std::string::String, std::vec::Vec<u8>)]) -> Option<(std::string::String, std::string::String)> {
+    fn first_conflation(
+        encoded: &[(std::string::String, std::vec::Vec<u8>)],
+    ) -> Option<(std::string::String, std::string::String)> {
         for (i, (a, x)) in encoded.iter().enumerate() {
             for (b, y) in &encoded[i + 1..] {
                 if x == y {
@@ -1033,12 +1050,20 @@ mod tests {
                     bytes.push(0);
                 } else if let Some(rest) = what.strip_prefix("have ") {
                     bytes.push(1);
-                    bytes.extend(rest.split(' ').take(2).flat_map(|s| s.trim_matches('"').bytes().collect::<std::vec::Vec<u8>>()));
+                    bytes.extend(
+                        rest.split(' ')
+                            .take(2)
+                            .flat_map(|s| s.trim_matches('"').bytes().collect::<std::vec::Vec<u8>>()),
+                    );
                 }
                 (what.clone(), bytes)
             })
             .collect();
         assert!(first_conflation(&planted).is_some(), "the oracle must catch the planted encoder");
-        std::println!("key parts: {} values apart; the planted encoder conflates {:?}", encoded.len(), first_conflation(&planted));
+        std::println!(
+            "key parts: {} values apart; the planted encoder conflates {:?}",
+            encoded.len(),
+            first_conflation(&planted)
+        );
     }
 }

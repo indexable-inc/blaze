@@ -375,11 +375,15 @@ const _: () = assert!(CMSG_HEADER <= crate::u32_to_usize(c_uint::MAX) && CMSG_HE
 
 #[cfg(target_os = "linux")]
 #[blaze::limit(panic, alloc)]
-const fn control_bytes(len: size_t) -> usize { len }
+const fn control_bytes(len: size_t) -> usize {
+    len
+}
 
 #[cfg(target_os = "macos")]
 #[blaze::limit(panic, alloc)]
-const fn control_bytes(len: socklen_t) -> usize { crate::u32_to_usize(len) }
+const fn control_bytes(len: socklen_t) -> usize {
+    crate::u32_to_usize(len)
+}
 
 // Callers bound the length to c_uint::MAX before extracting the low word.
 #[blaze::limit(panic, alloc)]
@@ -415,11 +419,7 @@ pub const fn CMSG_SPACE(len: c_uint) -> c_uint {
 /// replaces libc::CMSG_FIRSTHDR
 #[blaze::limit(panic, alloc)]
 pub const fn CMSG_FIRSTHDR(mhdr: &msghdr) -> *mut cmsghdr {
-    if control_bytes(mhdr.msg_controllen) >= size_of::<cmsghdr>() {
-        mhdr.msg_control.cast()
-    } else {
-        ptr::null_mut()
-    }
+    if control_bytes(mhdr.msg_controllen) >= size_of::<cmsghdr>() { mhdr.msg_control.cast() } else { ptr::null_mut() }
 }
 
 /// `CMSG_DATA(cmsg)`: where the control message's data starts. Address arithmetic only:
@@ -1319,7 +1319,11 @@ fn unix_sockaddr(path: &[u8]) -> Result<(sockaddr_storage, socklen_t), Errno> {
     // SAFETY: distinct locals, no padding in sockaddr_un, and the 128-byte destination
     // accepts all bit patterns. The byte copy requires alignment one.
     unsafe {
-        ptr::copy_nonoverlapping(ptr::addr_of!(un).cast::<u8>(), ptr::addr_of_mut!(storage).cast::<u8>(), size_of::<sockaddr_un>());
+        ptr::copy_nonoverlapping(
+            ptr::addr_of!(un).cast::<u8>(),
+            ptr::addr_of_mut!(storage).cast::<u8>(),
+            size_of::<sockaddr_un>(),
+        );
     }
     let socklen = match socklen_t::try_from(addr_len) {
         Ok(len) => len,
@@ -1481,11 +1485,17 @@ pub fn recv(socket: Fd, into: &mut [u8], flags: MsgFlags) -> Result<usize, Errno
 #[blaze::limit(panic, alloc)]
 const fn byte_option(level: c_int, name: c_int) -> Result<(), Errno> {
     match (level, name) {
-        (SOL_SOCKET, SO_REUSEADDR | SO_TYPE | SO_ERROR | SO_BROADCAST | SO_SNDBUF | SO_RCVBUF
-            | SO_KEEPALIVE | SO_LINGER | SO_REUSEPORT | SO_ACCEPTCONN | SO_RCVTIMEO | SO_SNDTIMEO)
+        (
+            SOL_SOCKET,
+            SO_REUSEADDR | SO_TYPE | SO_ERROR | SO_BROADCAST | SO_SNDBUF | SO_RCVBUF | SO_KEEPALIVE | SO_LINGER
+            | SO_REUSEPORT | SO_ACCEPTCONN | SO_RCVTIMEO | SO_SNDTIMEO,
+        )
         | (IPPROTO_TCP, TCP_NODELAY | TCP_KEEPINTVL | TCP_KEEPCNT | TCP_FASTOPEN | TCP_NOTSENT_LOWAT)
         | (IPPROTO_IP, IP_TOS | IP_PKTINFO | IP_RECVTOS | IP_MULTICAST_TTL | IP_MULTICAST_LOOP | IP_ADD_MEMBERSHIP)
-        | (IPPROTO_IPV6, IPV6_V6ONLY | IPV6_TCLASS | IPV6_RECVTCLASS | IPV6_PKTINFO | IPV6_RECVPKTINFO | IPV6_DONTFRAG) => Ok(()),
+        | (
+            IPPROTO_IPV6,
+            IPV6_V6ONLY | IPV6_TCLASS | IPV6_RECVTCLASS | IPV6_PKTINFO | IPV6_RECVPKTINFO | IPV6_DONTFRAG,
+        ) => Ok(()),
         #[cfg(target_os = "linux")]
         (SOL_SOCKET, SO_PEERCRED)
         | (IPPROTO_TCP, TCP_KEEPIDLE | TCP_QUICKACK | TCP_CONGESTION | TCP_FASTOPEN_CONNECT)
@@ -1831,37 +1841,33 @@ mod tests {
     use core::ffi::c_int;
     use core::mem::offset_of;
 
+    use super::super::io::OwnedFd;
     use super::{
-        AF_INET, AF_INET6, AF_UNIX, CMSG_DATA, CMSG_FIRSTHDR, CMSG_HEADER, CMSG_LEN, CMSG_NXTHDR,
-        CMSG_SPACE, Errno, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, IPV6_DONTFRAG, IPV6_PKTINFO,
-        IPV6_RECVPKTINFO, IPV6_RECVTCLASS, IPV6_TCLASS, IPV6_V6ONLY, IP_ADD_MEMBERSHIP,
-        IP_MULTICAST_LOOP, IP_MULTICAST_TTL, IP_PKTINFO, IP_RECVTOS, IP_TOS, MSG_CTRUNC,
-        MSG_NOSIGNAL, MSG_TRUNC, MsgFlags, SCM_RIGHTS, SHUT_RDWR, SOCK_DGRAM, SOCK_STREAM,
-        SOL_SOCKET, SOMAXCONN, SO_ACCEPTCONN, SO_BROADCAST, SO_ERROR, SO_KEEPALIVE, SO_LINGER,
-        SO_RCVBUF, SO_RCVTIMEO, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_SNDTIMEO, SO_TYPE,
-        TCP_FASTOPEN, TCP_KEEPCNT, TCP_KEEPINTVL, TCP_NODELAY, bind, getsockname,
-        getsockopt_int, in_addr, ip_mreq, listen_unix,
-        msghdr, peer_ids, peer_is_self_uid, peer_pid, pending_error, ptr, recv, sa_family_t,
-        send, setsockopt_int, size_of, sockaddr,
-        sockaddr_in, sockaddr_storage, sockaddr_un, socket, socketpair, socklen_t,
+        AF_INET, AF_INET6, AF_UNIX, CMSG_DATA, CMSG_FIRSTHDR, CMSG_HEADER, CMSG_LEN, CMSG_NXTHDR, CMSG_SPACE, Errno,
+        IP_ADD_MEMBERSHIP, IP_MULTICAST_LOOP, IP_MULTICAST_TTL, IP_PKTINFO, IP_RECVTOS, IP_TOS, IPPROTO_IP,
+        IPPROTO_IPV6, IPPROTO_TCP, IPV6_DONTFRAG, IPV6_PKTINFO, IPV6_RECVPKTINFO, IPV6_RECVTCLASS, IPV6_TCLASS,
+        IPV6_V6ONLY, MSG_CTRUNC, MSG_NOSIGNAL, MSG_TRUNC, MsgFlags, SCM_RIGHTS, SHUT_RDWR, SO_ACCEPTCONN, SO_BROADCAST,
+        SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_RCVBUF, SO_RCVTIMEO, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_SNDTIMEO,
+        SO_TYPE, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, SOMAXCONN, TCP_FASTOPEN, TCP_KEEPCNT, TCP_KEEPINTVL, TCP_NODELAY,
+        bind, getsockname, getsockopt_int, in_addr, ip_mreq, listen_unix, msghdr, peer_ids, peer_is_self_uid, peer_pid,
+        pending_error, ptr, recv, sa_family_t, send, setsockopt_int, size_of, sockaddr, sockaddr_in, sockaddr_storage,
+        sockaddr_un, socket, socketpair, socklen_t,
     };
     #[cfg(target_os = "linux")]
     use super::{
-        BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, Fd, IPV6_MTU_DISCOVER,
-        IPV6_PMTUDISC_PROBE, IP_MTU_DISCOVER, IP_PMTUDISC_DO, IP_PMTUDISC_DONT,
-        IP_PMTUDISC_INTERFACE, IP_PMTUDISC_OMIT, IP_PMTUDISC_PROBE, IP_PMTUDISC_WANT,
-        MSG_CMSG_CLOEXEC, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SOCK_CLOEXEC, SOCK_NONBLOCK,
-        SOL_UDP, SO_PEERCRED, TCP_CONGESTION, TCP_FASTOPEN_CONNECT, TCP_KEEPIDLE,
-        TCP_NOTSENT_LOWAT, TCP_QUICKACK, UDP_GRO, UDP_SEGMENT, c_uint, linux_addr, mmsghdr,
-        peer_cred, recvmmsg, recvmsg, sendmmsg, sendmsg, setsockopt_bytes, unix_sockaddr,
+        BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, Fd, IP_MTU_DISCOVER, IP_PMTUDISC_DO,
+        IP_PMTUDISC_DONT, IP_PMTUDISC_INTERFACE, IP_PMTUDISC_OMIT, IP_PMTUDISC_PROBE, IP_PMTUDISC_WANT,
+        IPV6_MTU_DISCOVER, IPV6_PMTUDISC_PROBE, MSG_CMSG_CLOEXEC, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SO_PEERCRED,
+        SOCK_CLOEXEC, SOCK_NONBLOCK, SOL_UDP, TCP_CONGESTION, TCP_FASTOPEN_CONNECT, TCP_KEEPIDLE, TCP_NOTSENT_LOWAT,
+        TCP_QUICKACK, UDP_GRO, UDP_SEGMENT, c_uint, linux_addr, mmsghdr, peer_cred, recvmmsg, recvmsg, sendmmsg,
+        sendmsg, setsockopt_bytes, unix_sockaddr,
     };
     #[cfg(target_os = "macos")]
     use super::{
-        IP_DONTFRAG, IP_RECVDSTADDR, LOCAL_PEERPID, LOCAL_PEERTOKEN, SOL_LOCAL, SO_LINGER_SEC,
-        SO_NOSIGPIPE, TCP_KEEPALIVE, c, peer_token,
+        IP_DONTFRAG, IP_RECVDSTADDR, LOCAL_PEERPID, LOCAL_PEERTOKEN, SO_LINGER_SEC, SO_NOSIGPIPE, SOL_LOCAL,
+        TCP_KEEPALIVE, c, peer_token,
     };
     use crate::test_support::ok;
-    use super::super::io::OwnedFd;
 
     fn test_pair(kind: c_int) -> [OwnedFd; 2] {
         let [a, b] = ok(socketpair(AF_UNIX, kind, 0));
@@ -2048,8 +2054,7 @@ mod tests {
         let _: unsafe extern "C" fn(c_int, *mut sockaddr, *mut socklen_t) -> c_int = c::getsockname;
         let _: unsafe extern "C" fn(c_int, c_int, c_int, *mut core::ffi::c_void, *mut socklen_t) -> c_int =
             c::getsockopt;
-        let _: unsafe extern "C" fn(c_int, c_int, c_int, *const core::ffi::c_void, socklen_t) -> c_int =
-            c::setsockopt;
+        let _: unsafe extern "C" fn(c_int, c_int, c_int, *const core::ffi::c_void, socklen_t) -> c_int = c::setsockopt;
         let _: unsafe extern "C" fn(c_int, c_int, c_int) -> c_int = c::socket;
         let _: unsafe extern "C" fn(c_int, c_int) -> c_int = c::listen;
         let _: unsafe extern "C" fn(c_int, *const sockaddr, socklen_t) -> c_int = c::bind;

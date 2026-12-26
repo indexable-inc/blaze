@@ -119,9 +119,7 @@ impl Range {
     pub fn parse(text: &str) -> Option<Range> {
         let (unit, bounds) = text.split_once('=')?;
         let (first, last) = bounds.split_once('-')?;
-        if !unit.eq_ignore_ascii_case("bytes")
-            || !first.bytes().chain(last.bytes()).all(|b| b.is_ascii_digit())
-        {
+        if !unit.eq_ignore_ascii_case("bytes") || !first.bytes().chain(last.bytes()).all(|b| b.is_ascii_digit()) {
             return None;
         }
         let (Ok(at), Ok(last)) = (first.parse::<u64>(), last.parse::<u64>()) else {
@@ -194,11 +192,7 @@ impl<'a> Early<'a> {
     }
 
     /// A HEAD of `path` at `authority`.
-    pub fn head(
-        authority: String<SharedAlloc<'a>>,
-        path: String<SharedAlloc<'a>>,
-        deadline: Duration,
-    ) -> Early<'a> {
+    pub fn head(authority: String<SharedAlloc<'a>>, path: String<SharedAlloc<'a>>, deadline: Duration) -> Early<'a> {
         Early(Request {
             method: crate::Method::Head,
             authority,

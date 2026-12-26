@@ -103,7 +103,18 @@ const LOGGED_HAS_GLUE: bool = core::mem::needs_drop::<Logged>();
 
 #[test]
 fn an_address_anywhere_inside_is_refused() {
-    let names = ["a reference", "a raw pointer", "a box", "a vec", "an arc", "a cell", "a function pointer", "a usize", "an allocator", "a reference two levels down"];
+    let names = [
+        "a reference",
+        "a raw pointer",
+        "a box",
+        "a vec",
+        "an arc",
+        "a cell",
+        "a function pointer",
+        "a usize",
+        "an allocator",
+        "a reference two levels down",
+    ];
     for (refused, name) in REFUSED.iter().zip(names) {
         assert!(*refused, "the walk cleared a type holding {name}");
     }

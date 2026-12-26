@@ -4,7 +4,9 @@ use crate::look::Breath;
 use crate::scene::tokens::{tok, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Action, Cursor, Pointer, Pressable};
-use harness_native_ui_layout_api::{Align, FixedSize, Flex, FlexAxis, Justify, Opens, Padding, Side, Size, SizeKind, Sizing};
+use harness_native_ui_layout_api::{
+    Align, FixedSize, Flex, FlexAxis, Justify, Opens, Padding, Side, Size, SizeKind, Sizing,
+};
 use harness_native_ui_look_api::{Fill, HoverLook, PressLook, Shape, TextStyle};
 use harness_native_ui_node_api::{Clip, Placed};
 use harness_native_ui_spring_api::Spring;
@@ -54,21 +56,31 @@ pub fn build(w: WorldRef<'_>) {
     let inline_peek_image_h = tok(w, "inline_peek_image_h");
     let inline_peek_page_h = tok(w, "inline_peek_page_h");
 
-    w.prefab("hn::ChatPeekAnchor")
-        .is_a(w.lookup("ui::Node"))
-        .add(Placed::id());
+    w.prefab("hn::ChatPeekAnchor").is_a(w.lookup("ui::Node")).add(Placed::id());
 
     w.prefab("hn::ChatPeek")
         .is_a(w.lookup("ui::Menu"))
         .set(Side { edge: Opens::Bottom, dx: 0.0, dy: menu_gap, align: Align::Start })
-        .set(Flex { axis: FlexAxis::Column, gap: inline_peek_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: inline_peek_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::fixed(inline_peek_w), h: Sizing::FIT })
         .set(Padding { l: inline_peek_pad, r: inline_peek_pad, t: inline_peek_pad, b: inline_peek_pad });
 
     let site = w
         .prefab("hn::PeekSite")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: inline_peek_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: inline_peek_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
     site.child("icon")
         .is_a(w.lookup("ui::Node"))
@@ -76,60 +88,93 @@ pub fn build(w: WorldRef<'_>) {
         .add(Clip::id())
         .set(Shape { radius: inline_peek_icon_radius, n: 4.0, border: 0.0, feather: 0.0 })
         .set(Size { w: Sizing::fixed(inline_peek_icon_w), h: Sizing::fixed(inline_peek_icon_w) });
-    site.child("name")
-        .is_a(w.lookup("ui::Line"))
-        .is_a(w.lookup("Muted"))
-        .set(TextStyle { size: size_peek_meta, line: line_peek_meta, role: 0, bold: 0, ..TextStyle::default() });
+    site.child("name").is_a(w.lookup("ui::Line")).is_a(w.lookup("Muted")).set(TextStyle {
+        size: size_peek_meta,
+        line: line_peek_meta,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let site_glyph = w
         .prefab("hn::PeekSiteGlyph")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: inline_peek_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: inline_peek_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
     site_glyph
         .child("icon")
         .is_a(w.lookup("ui::Symbol"))
         .set(Size { w: Sizing::fixed(inline_peek_icon_w), h: Sizing::fixed(inline_peek_icon_w) });
-    site_glyph
-        .child("name")
-        .is_a(w.lookup("ui::Line"))
-        .is_a(w.lookup("Muted"))
-        .set(TextStyle { size: size_peek_meta, line: line_peek_meta, role: 0, bold: 0, ..TextStyle::default() });
+    site_glyph.child("name").is_a(w.lookup("ui::Line")).is_a(w.lookup("Muted")).set(TextStyle {
+        size: size_peek_meta,
+        line: line_peek_meta,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let site_art = w
         .prefab("hn::PeekSiteArt")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: inline_peek_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: inline_peek_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
     site_art
         .child("icon")
         .is_a(w.lookup("ui::Art"))
         .set(Size { w: Sizing::fixed(inline_peek_icon_w), h: Sizing::fixed(inline_peek_icon_w) });
-    site_art
-        .child("name")
-        .is_a(w.lookup("ui::LineMiddle"))
-        .is_a(w.lookup("Muted"))
-        .set(TextStyle { size: size_peek_meta, line: line_peek_meta, role: 0, bold: 0, ..TextStyle::default() });
+    site_art.child("name").is_a(w.lookup("ui::LineMiddle")).is_a(w.lookup("Muted")).set(TextStyle {
+        size: size_peek_meta,
+        line: line_peek_meta,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     w.prefab("hn::PeekList")
         .is_a(w.lookup("ui::Column"))
-        .set(Flex { axis: FlexAxis::Column, gap: inline_peek_entry_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: inline_peek_entry_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
 
     let entry = w
         .prefab("hn::PeekEntry")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: inline_peek_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: inline_peek_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
     entry
         .child("icon")
         .is_a(w.lookup("ui::Art"))
         .set(Size { w: Sizing::fixed(inline_peek_entry_icon_w), h: Sizing::fixed(inline_peek_entry_icon_w) });
-    entry
-        .child("name")
-        .is_a(w.lookup("ui::Lead"))
-        .is_a(w.lookup("Ink"))
-        .set(TextStyle { size: size_peek_body, line: line_peek_entry, role: 0, bold: 0, ..TextStyle::default() });
+    entry.child("name").is_a(w.lookup("ui::Lead")).is_a(w.lookup("Ink")).set(TextStyle {
+        size: size_peek_body,
+        line: line_peek_entry,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     w.prefab("hn::PeekTitle")
         .is_a(w.lookup("ui::Words"))
@@ -147,7 +192,13 @@ pub fn build(w: WorldRef<'_>) {
     let top = state
         .child("top")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: inline_peek_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: inline_peek_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
 
     let badge = top
@@ -157,19 +208,24 @@ pub fn build(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::FIT, h: Sizing::FIT })
         .set(Padding { l: inline_peek_badge_pad, r: inline_peek_badge_pad, t: 1.0, b: 1.0 });
-    badge
-        .child("label")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_on_accent)
-        .set(TextStyle { size: size_peek_meta, line: line_peek_meta, role: 0, bold: 1, ..TextStyle::default() });
+    badge.child("label").is_a(w.lookup("ui::Line")).set(tone_on_accent).set(TextStyle {
+        size: size_peek_meta,
+        line: line_peek_meta,
+        role: 0,
+        bold: 1,
+        ..TextStyle::default()
+    });
 
     top.child("mark")
         .is_a(w.lookup("ui::Symbol"))
         .set(Size { w: Sizing::fixed(inline_peek_mark_w), h: Sizing::fixed(inline_peek_mark_w) });
-    top.child("checks")
-        .is_a(w.lookup("ui::Lead"))
-        .is_a(w.lookup("Muted"))
-        .set(TextStyle { size: size_peek_meta, line: line_peek_meta, role: 0, bold: 0, ..TextStyle::default() });
+    top.child("checks").is_a(w.lookup("ui::Lead")).is_a(w.lookup("Muted")).set(TextStyle {
+        size: size_peek_meta,
+        line: line_peek_meta,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     state
         .child("list")
@@ -187,23 +243,33 @@ pub fn build(w: WorldRef<'_>) {
         .set(Shape { radius: inline_peek_check_radius, n: 4.0, border: 0.0, feather: 0.0 })
         .set(hover_of(tone_hover, 0.0, -1.0))
         .set(press_of(tone_press))
-        .set(Flex { axis: FlexAxis::Row, gap: inline_peek_check_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: inline_peek_check_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(inline_peek_check_h) })
         .set(Padding { l: inline_peek_check_pad, r: inline_peek_check_pad, t: 0.0, b: 0.0 });
     check
         .child("mark")
         .is_a(w.lookup("ui::Symbol"))
         .set(Size { w: Sizing::fixed(inline_peek_mark_w), h: Sizing::fixed(inline_peek_mark_w) });
-    check
-        .child("name")
-        .is_a(w.lookup("ui::Line"))
-        .is_a(w.lookup("Ink"))
-        .set(TextStyle { size: size_peek_meta, line: line_peek_meta, role: 0, bold: 0, ..TextStyle::default() });
-    check
-        .child("step")
-        .is_a(w.lookup("ui::Lead"))
-        .is_a(w.lookup("Muted"))
-        .set(TextStyle { size: size_peek_meta, line: line_peek_meta, role: 0, bold: 0, ..TextStyle::default() });
+    check.child("name").is_a(w.lookup("ui::Line")).is_a(w.lookup("Ink")).set(TextStyle {
+        size: size_peek_meta,
+        line: line_peek_meta,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
+    check.child("step").is_a(w.lookup("ui::Lead")).is_a(w.lookup("Muted")).set(TextStyle {
+        size: size_peek_meta,
+        line: line_peek_meta,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     check.child("gap").is_a(w.lookup("ui::Spacer")).set(Size {
         w: Sizing { kind: SizeKind::Grow, value: 1.0, min: inline_peek_check_gap, max: 0.0 },
         h: Sizing::fixed(1.0),
@@ -216,11 +282,14 @@ pub fn build(w: WorldRef<'_>) {
         .set(TextStyle { size: size_peek_meta, line: line_peek_meta, role: 10, bold: 0, ..TextStyle::default() });
 
     let check_failed = w.prefab("hn::PeekCheckFailed").is_a(check);
-    check_failed
-        .child("name")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_gh_ci_failure)
-        .set(TextStyle { size: size_peek_meta, line: line_peek_meta, role: 0, bold: 0, weight: 560, ..TextStyle::default() });
+    check_failed.child("name").is_a(w.lookup("ui::Line")).set(tone_gh_ci_failure).set(TextStyle {
+        size: size_peek_meta,
+        line: line_peek_meta,
+        role: 0,
+        bold: 0,
+        weight: 560,
+        ..TextStyle::default()
+    });
     check_failed
         .child("mark")
         .is_a(w.lookup("ui::Symbol"))
@@ -245,7 +314,13 @@ pub fn build(w: WorldRef<'_>) {
     let checks_folded = w
         .prefab("hn::PeekChecksFolded")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: inline_peek_check_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: inline_peek_check_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(inline_peek_check_h) })
         .set(Padding { l: inline_peek_check_pad, r: inline_peek_check_pad, t: 0.0, b: 0.0 });
     checks_folded
@@ -254,11 +329,13 @@ pub fn build(w: WorldRef<'_>) {
         .set(Icon { glyph: ScriptString::from("\u{F42E}") })
         .set(tone_ink_faint)
         .set(Size { w: Sizing::fixed(inline_peek_mark_w), h: Sizing::fixed(inline_peek_mark_w) });
-    checks_folded
-        .child("label")
-        .is_a(w.lookup("ui::Lead"))
-        .is_a(w.lookup("Muted"))
-        .set(TextStyle { size: size_peek_meta, line: line_peek_meta, role: 0, bold: 0, ..TextStyle::default() });
+    checks_folded.child("label").is_a(w.lookup("ui::Lead")).is_a(w.lookup("Muted")).set(TextStyle {
+        size: size_peek_meta,
+        line: line_peek_meta,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     w.prefab("hn::PeekMeta")
         .is_a(w.lookup("ui::Words"))

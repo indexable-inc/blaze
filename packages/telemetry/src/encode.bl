@@ -17,8 +17,8 @@
 use core::alloc::Allocator;
 
 use blaze_cbor::{array, boolean, null, text, uint};
-use blaze_meter::{Cells, Waited};
 use blaze_int::Cast;
+use blaze_meter::{Cells, Waited};
 use blaze_own::Vec;
 
 use super::{Brief, ChainReport, Dist, Report, SpanPath, SpanRow, TelemetryError, Then, WaitDistRow, sampler::Profile};

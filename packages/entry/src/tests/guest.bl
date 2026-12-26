@@ -9,9 +9,12 @@ use std::time::Duration;
 use blaze_sim::{Broke, Config, Tape};
 
 use super::control_case;
-use blaze_wire::{self as wire, Answer, HostTable, code};
+use crate::{
+    entry::{Error, Status},
+    hosting::Hosting,
+};
 use blaze_runtime::{Plant, cx::Cx, guest, io::Io};
-use crate::{entry::{Error, Status}, hosting::Hosting};
+use blaze_wire::{self as wire, Answer, HostTable, code};
 
 const EXCHANGE: usize = 4096;
 
@@ -22,10 +25,13 @@ fn hello(cx: &Cx, out: blaze_output::out::Out) -> Result<(), Error> {
 
 /// What `#[blaze_entry::main]` makes of `hello` for a hosted start.
 fn hosted_hello(cx: &Cx, io: Io) -> Status {
-    let ran = hello(cx, match crate::entry::grant::<blaze_output::out::Out>(&io, "out") {
-        Some(granted) => granted,
-        None => return Status::REFUSED,
-    });
+    let ran = hello(
+        cx,
+        match crate::entry::grant::<blaze_output::out::Out>(&io, "out") {
+            Some(granted) => granted,
+            None => return Status::REFUSED,
+        },
+    );
     guest::finish(&io, ran)
 }
 
@@ -133,7 +139,9 @@ std::thread_local! {
 /// invariant behind the lockless hosted world (`guest::Run`) refuses.
 fn smuggler(_cx: &Cx, io: Io) -> Status {
     let elsewhere = io.clone();
-    let other = std::thread::spawn(move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || elsewhere.now())).is_err());
+    let other = std::thread::spawn(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || elsewhere.now())).is_err()
+    });
     let refused_elsewhere = other.join().expect("the other thread ends");
     SMUGGLED.with(|kept| *kept.borrow_mut() = Some(io));
     if refused_elsewhere { Status::OK } else { Status::FAILED }
@@ -203,7 +211,11 @@ fn plan(tape: &Tape) -> Vec<Call> {
     let mut calls = Vec::new();
     while tape.more(12, "another call") {
         let call = match tape.below(5, "an entry") {
-            0 => Call::Write { stream: u32::try_from(tape.below(4, "a stream")).expect("below four"), at: place(tape), len: place(tape) },
+            0 => Call::Write {
+                stream: u32::try_from(tape.below(4, "a stream")).expect("below four"),
+                at: place(tape),
+                len: place(tape),
+            },
             1 => Call::Clock { which: u32::try_from(tape.below(4, "a clock")).expect("below four") },
             2 => Call::Arg { index: tape.one_of(&[0, 1, u64::MAX], "an index").to_owned() },
             3 => Call::Grant { at: place(tape), len: place(tape) },
@@ -306,7 +318,11 @@ fn run(calls: &Vec<Call>, plant: Plant) -> Result<(), Broke> {
     }
     let written = io.script(|host| host.out.clone()).unwrap_or_default();
     if written != out {
-        return Err(Broke::Oracle(format!("standard output holds {} bytes; the in-range writes were {}", written.len(), out.len())));
+        return Err(Broke::Oracle(format!(
+            "standard output holds {} bytes; the in-range writes were {}",
+            written.len(),
+            out.len()
+        )));
     }
     Ok(())
 }

@@ -70,7 +70,9 @@ impl Show for OriginError<'_> {
             Why::OpenBracket => out.str("an IPv6 host with no closing bracket"),
             Why::NoHost => out.str("it names no host"),
             Why::InvalidHost(host) => out.str("its host/port ").escaped(host).str(" is invalid"),
-            Why::Port(p, error) => out.str("its port ").escaped(p).str(" is not a number from 0 to 65535: ").put_display(error),
+            Why::Port(p, error) => {
+                out.str("its port ").escaped(p).str(" is not a number from 0 to 65535: ").put_display(error)
+            }
             Why::Scheme(s) => out.str("its scheme is ").str(s).str(" (a UI view is file://, http:// or https://)"),
         };
     }
@@ -292,14 +294,28 @@ mod tests {
         assert!(d.admits("https://example.com:443/a"), "the port the scheme implies");
         assert!(d.admits("https://user@example.com/"));
         assert!(!d.admits("http://example.com/"));
-        assert!(matches!(of("http://[::1]:8080/")?, Origin::Http { https: false, host, port: 8080 } if host.as_str() == "::1"));
-        assert!(matches!(of("http://Example.COM/")?, Origin::Http { host, .. } if host.as_str() == "example.com"), "the host is kept lowercased");
+        assert!(
+            matches!(of("http://[::1]:8080/")?, Origin::Http { https: false, host, port: 8080 } if host.as_str() == "::1")
+        );
+        assert!(
+            matches!(of("http://Example.COM/")?, Origin::Http { host, .. } if host.as_str() == "example.com"),
+            "the host is kept lowercased"
+        );
         Ok(())
     }
 
     #[test]
     fn other_schemes_and_broken_urls_are_refused() -> Result<(), &'static str> {
-        for url in ["about:blank", "chrome://extensions", "data:text/html,x", "file://host/p", "file://", "http://", "http://h:99999/", "http://[::1/"] {
+        for url in [
+            "about:blank",
+            "chrome://extensions",
+            "data:text/html,x",
+            "file://host/p",
+            "file://",
+            "http://",
+            "http://h:99999/",
+            "http://[::1/",
+        ] {
             let Err(OfError::Url(e)) = Origin::of(url, TestHeap) else { return Err(url) };
             assert_eq!(e.url, url);
             let text = blaze_text::Shown(e).to_string();

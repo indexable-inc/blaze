@@ -50,7 +50,9 @@ pub fn join(plates: &mut [Plate]) {
     while let Some(row) = rows.next() {
         let above = previous.filter(|a| touches(a, row));
         let below = rows.peek().map(|b| **b).filter(|b| touches(row, b));
-        let covers = |n: Option<Plate>, left: bool| n.is_some_and(|n| if left { n.x0 <= row.x0 + 0.5 } else { n.x1 >= row.x1 - 0.5 });
+        let covers = |n: Option<Plate>, left: bool| {
+            n.is_some_and(|n| if left { n.x0 <= row.x0 + 0.5 } else { n.x1 >= row.x1 - 0.5 })
+        };
         row.square = u8::from(covers(above, true))
             | u8::from(covers(above, false)) << 1
             | u8::from(covers(below, false)) << 2
@@ -344,7 +346,8 @@ mod tests {
     #[test]
     fn the_light_crosses_every_row_from_nothing_to_nothing() -> Result<(), &'static str> {
         let l = look(false);
-        let rows = [Plate::of(0.0, 0.0, 200.0, 20.0), Plate::of(0.0, 20.0, 200.0, 20.0), Plate::of(0.0, 40.0, 120.0, 20.0)];
+        let rows =
+            [Plate::of(0.0, 0.0, 200.0, 20.0), Plate::of(0.0, 20.0, 200.0, 20.0), Plate::of(0.0, 40.0, 120.0, 20.0)];
         let lit = |age: f32, at: (f32, f32)| {
             let mut f = CopyFlash::kicked(0.6);
             f.age = age;

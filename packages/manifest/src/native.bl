@@ -135,7 +135,12 @@ impl<'a> NativeInputs<'a> {
     pub fn read(manifest: &Document<'_, '_>, alloc: Alloc<'a>) -> Result<NativeInputs<'a>, NativeRefused<'a>> {
         let mut inputs = Vec::new_in(alloc);
         let root = manifest.root();
-        let Some(table) = root.get("workspace").and_then(|w| w.get("metadata")).and_then(|m| m.get("blaze")).and_then(|b| b.get("native")) else {
+        let Some(table) = root
+            .get("workspace")
+            .and_then(|w| w.get("metadata"))
+            .and_then(|m| m.get("blaze"))
+            .and_then(|b| b.get("native"))
+        else {
             return Ok(NativeInputs { inputs });
         };
         let value = table.to_value_in(alloc);
@@ -201,7 +206,11 @@ impl fmt::Display for Says {
     }
 }
 
-fn read_input<'a>(name: &str, c: &Cursor<'_, '_, Alloc<'a>>, table: Item<'_, '_, '_>) -> Result<NativeInput<'a>, ShapeError<Alloc<'a>>> {
+fn read_input<'a>(
+    name: &str,
+    c: &Cursor<'_, '_, Alloc<'a>>,
+    table: Item<'_, '_, '_>,
+) -> Result<NativeInput<'a>, ShapeError<Alloc<'a>>> {
     let alloc = *c.alloc();
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
         return Err(c.invalid("native input name", &Says("a name is lowercase ASCII letters, digits and `-`")));
@@ -234,18 +243,29 @@ fn read_input<'a>(name: &str, c: &Cursor<'_, '_, Alloc<'a>>, table: Item<'_, '_,
             }
             let feature_bad = match feature {
                 None => false,
-                Some(feature) => feature.is_empty() || !feature.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '+' | '.')),
+                Some(feature) => {
+                    feature.is_empty()
+                        || !feature.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '+' | '.'))
+                }
             };
             if feature_bad {
                 return Err(entry.invalid("feature name", &Says("a feature is letters, digits, `-`, `_`, `+` and `.`")));
             }
-            grants.push(Grant { package: String::from_str_in(package, alloc), feature: feature.map(|f| String::from_str_in(f, alloc)) });
+            grants.push(Grant {
+                package: String::from_str_in(package, alloc),
+                feature: feature.map(|f| String::from_str_in(f, alloc)),
+            });
             Ok::<(), ShapeError<Alloc<'a>>>(())
         })?;
         if grants.is_empty() {
             return Err(packages.invalid("package list", &Says("an input granted to no package is read by nothing")));
         }
-        Ok(NativeInput { name: String::from_str_in(name, alloc), pin: String::from_str_in(pin_text, alloc), env: String::from_str_in(env_text, alloc), grants })
+        Ok(NativeInput {
+            name: String::from_str_in(name, alloc),
+            pin: String::from_str_in(pin_text, alloc),
+            env: String::from_str_in(env_text, alloc),
+            grants,
+        })
     })
 }
 
@@ -275,7 +295,9 @@ fn variable(name: &str) -> Result<(), &'static str> {
         false => name == *r,
     });
     match reserved {
-        true => Err("blaze sets this variable itself (OUT_DIR, TARGET, HOST, NUM_JOBS, OPT_LEVEL, PROFILE, DEBUG, RUSTC*, RUSTDOC, PATH, HOME, CARGO_*, DEP_*, BLAZE_*)"),
+        true => Err(
+            "blaze sets this variable itself (OUT_DIR, TARGET, HOST, NUM_JOBS, OPT_LEVEL, PROFILE, DEBUG, RUSTC*, RUSTDOC, PATH, HOME, CARGO_*, DEP_*, BLAZE_*)",
+        ),
         false => Ok(()),
     }
 }
@@ -381,7 +403,11 @@ impl<'a> FromValue<Alloc<'a>> for Archive<'a> {
             let tree_text = tree_at.text()?;
             let tree = match tree_text {
                 PENDING => TreePin::Pending,
-                hex => TreePin::Blake3(hex32(hex).ok_or_else(|| tree_at.invalid("tree digest", &Says("64 lowercase hex digits, or \"PENDING\"")))?),
+                hex => {
+                    TreePin::Blake3(hex32(hex).ok_or_else(|| {
+                        tree_at.invalid("tree digest", &Says("64 lowercase hex digits, or \"PENDING\""))
+                    })?)
+                }
             };
             Ok(Archive { name: String::from_str_in(name_text, alloc), size, sha256, top, tree })
         })
@@ -491,8 +517,8 @@ impl<'a> PackageNativeC<'a> {
         let flat_field = map.iter().any(|(key, value)| C_UNIT_FIELDS.contains(&key) && value.as_map().is_none());
         let only_scalar_fields = !map.is_empty() && map.iter().all(|(_, value)| value.as_map().is_none());
         if flat_field || only_scalar_fields {
-            let unit = read_c_unit(DEFAULT_C_UNIT, &cursor, table, default_safety)
-                .map_err(|error| refuse(table, error))?;
+            let unit =
+                read_c_unit(DEFAULT_C_UNIT, &cursor, table, default_safety).map_err(|error| refuse(table, error))?;
             units.push(unit);
         } else {
             for (name, _) in map.iter() {
@@ -521,7 +547,9 @@ impl<'a> PackageNativeC<'a> {
             }
             out.push_str("]\n");
             write_c_list(&mut out, SOURCES, &unit.sources, |text, out| blaze_toml::write_string(text.as_str(), out));
-            write_c_list(&mut out, INCLUDE_DIRS, &unit.include_dirs, |text, out| blaze_toml::write_string(text.as_str(), out));
+            write_c_list(&mut out, INCLUDE_DIRS, &unit.include_dirs, |text, out| {
+                blaze_toml::write_string(text.as_str(), out)
+            });
             write_c_list(&mut out, DEFINES, &unit.defines, |define, out| {
                 define_text.clear();
                 define_text.push_str(define.name.as_str());
@@ -531,7 +559,9 @@ impl<'a> PackageNativeC<'a> {
                 }
                 blaze_toml::write_string(define_text.as_str(), out);
             });
-            write_c_list(&mut out, LINK_LIBS, &unit.link_libs, |text, out| blaze_toml::write_string(text.as_str(), out));
+            write_c_list(&mut out, LINK_LIBS, &unit.link_libs, |text, out| {
+                blaze_toml::write_string(text.as_str(), out)
+            });
             write_c_text(&mut out, SAFETY, unit.safety.as_str());
             if let Some(dialect) = unit.dialect {
                 write_c_text(&mut out, DIALECT, dialect.as_str());
@@ -595,7 +625,10 @@ fn read_c_unit<'a>(
             names.as_mut_slice().sort_unstable();
             for (left, right) in names.iter().zip(names.iter().skip(1)) {
                 if left.0 == right.0 {
-                    return Err(c.field(DEFINES)?.index(right.1)?.invalid("C definition", &Says("name already defined")));
+                    return Err(c
+                        .field(DEFINES)?
+                        .index(right.1)?
+                        .invalid("C definition", &Says("name already defined")));
                 }
             }
             Ok(())
@@ -603,7 +636,9 @@ fn read_c_unit<'a>(
     }
     let link_libs = read_c_list(c, table, LINK_LIBS, |entry, text| {
         if text.is_empty() || !text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-')) {
-            return Err(entry.invalid("library name", &Says("expected one or more ASCII letters, digits, `_`, `+` or `-`")));
+            return Err(
+                entry.invalid("library name", &Says("expected one or more ASCII letters, digits, `_`, `+` or `-`"))
+            );
         }
         Ok(String::from_str_in(text, alloc))
     })?;
@@ -619,7 +654,15 @@ fn read_c_unit<'a>(
             Some(*CDialect::ALL.get(index).ok_or_else(|| dialect.invalid("C dialect", &Says("unknown dialect")))?)
         }
     };
-    Ok(NativeCUnit { name: String::from_str_in(name, alloc), sources, include_dirs, defines, link_libs, safety, dialect })
+    Ok(NativeCUnit {
+        name: String::from_str_in(name, alloc),
+        sources,
+        include_dirs,
+        defines,
+        link_libs,
+        safety,
+        dialect,
+    })
 }
 
 fn read_c_list<'a, T>(

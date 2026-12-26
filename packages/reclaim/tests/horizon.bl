@@ -17,10 +17,7 @@ fn a_horizon_never_counts_a_grace_started_after_it() {
     assert!(!in_task(), "this test binary runs this test in no task");
     let horizon = Horizon::now();
     let after = Grace::start();
-    assert!(
-        !horizon.passed(after),
-        "a horizon taken with no thread in a task passed a grace started after it"
-    );
+    assert!(!horizon.passed(after), "a horizon taken with no thread in a task passed a grace started after it");
     // The rest of what a horizon says: a grace no task holds is passed, one a task holds is not.
     let before = Grace::start();
     assert!(Horizon::now().passed(before), "a grace with no thread in a task was not passed");

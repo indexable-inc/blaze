@@ -76,9 +76,7 @@ impl Dwell {
 
 fn source(w: WorldRef<'_>) -> Option<EntityView<'_>> {
     let hovered = w.entity_named(APP).target(Hovered::id(), 0)?;
-    core::iter::successors(Some(hovered), |n| n.parent())
-        .take(HOVER_DEPTH)
-        .find(|n| n.has(Tooltip::id()))
+    core::iter::successors(Some(hovered), |n| n.parent()).take(HOVER_DEPTH).find(|n| n.has(Tooltip::id()))
 }
 
 fn fill(card: View<'_>, text: &str) -> bool {
@@ -159,7 +157,10 @@ impl App {
         }
         let Some((_, words)) = &self.hover_help.dwell.source else { return false };
         let anchor = View::root(w, "ui.Node").add(Placed::id()).set(Laid {
-            x: self.pointer.x, y: self.pointer.y, w: 0.0, h: 0.0,
+            x: self.pointer.x,
+            y: self.pointer.y,
+            w: 0.0,
+            h: 0.0,
         });
         let card = View::root(w, "hn.HoverHelp").anchored(anchor.id());
         if !fill(card, words) {
@@ -224,16 +225,21 @@ mod tests {
         harness_native_ui_layout::install(w);
         harness_native_ui_input::install(w);
         world.set(Viewport { w: 240.0, h: 160.0 });
-        let control = View::root(w, "ui.Node").add(Placed::id()).add(Hoverable::id())
+        let control = View::root(w, "ui.Node")
+            .add(Placed::id())
+            .add(Hoverable::id())
             .set(Laid { x: -200.0, y: -200.0, w: 1000.0, h: 1000.0 })
             .set(Tooltip { text: "Model\nSupporting context".into() });
-        let anchor = View::root(w, "ui.Node").add(Placed::id())
-            .set(Laid { x: 200.0, y: 120.0, w: 0.0, h: 0.0 });
+        let anchor = View::root(w, "ui.Node").add(Placed::id()).set(Laid { x: 200.0, y: 120.0, w: 0.0, h: 0.0 });
         let card = View::root(w, "hn.HoverHelp").anchored(anchor.id());
         fill(card, "Model\nSupporting context");
         let title = card.part("title").ok_or("missing tooltip title")?;
         title.set(Intrinsic { w: 160.0, h: 16.0, ..Intrinsic::default() });
-        card.part("detail").ok_or("missing tooltip detail")?.set(Intrinsic { w: 190.0, h: 32.0, ..Intrinsic::default() });
+        card.part("detail").ok_or("missing tooltip detail")?.set(Intrinsic {
+            w: 190.0,
+            h: 32.0,
+            ..Intrinsic::default()
+        });
         assert!(card.entity().has(Windowed::id()));
         assert!(title.entity().try_cloned::<&TextStyle>().is_some_and(|style| style.bold > 0));
         fn passive(e: EntityView<'_>) {
@@ -243,11 +249,16 @@ mod tests {
         passive(card.entity());
         world.set(PointerState { x: 200.0, y: 120.0, ..PointerState::default() });
         for screen in [None, Some([-100.0, -80.0, 360.0, 260.0])] {
-            if let Some([x, y, sw, sh]) = screen { world.set(Screen { x, y, w: sw, h: sh }); }
+            if let Some([x, y, sw, sh]) = screen {
+                world.set(Screen { x, y, w: sw, h: sh });
+            }
             world.progress_time(0.0);
             let l = card.entity().try_cloned::<&Laid>().ok_or("missing tooltip layout")?;
             let [x, y, sw, sh] = screen.unwrap_or([0.0, 0.0, 240.0, 160.0]);
-            assert!(l.x >= x && l.y >= y && l.x + l.w <= x + sw + 0.01 && l.y + l.h <= y + sh + 0.01, "tooltip escaped room: {l:?}");
+            assert!(
+                l.x >= x && l.y >= y && l.x + l.w <= x + sw + 0.01 && l.y + l.h <= y + sh + 0.01,
+                "tooltip escaped room: {l:?}"
+            );
             // Even when a screen clamp places the card over a control, its words and plate never steal that control.
             world.set(PointerState { x: l.x + 1.0, y: l.y + 1.0, ..PointerState::default() });
             world.progress_time(0.0);

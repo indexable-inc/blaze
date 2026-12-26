@@ -3,11 +3,20 @@ use crate::*;
 fn snapshot(world: &mut ecs::World<'_>, actor: ecs::Entity) -> (figure::Color, figure::Attachments, Gear) {
     let mut shirt = None;
     let mut fitted = None;
-    outfits(mut world, |id, part| {
-        if id == actor && matches!(part.kind, figure::Material::Shirt(_)) { shirt = Some(part.color); }
-    }, |id, joints, kit| {
-        if id == actor { fitted = Some((joints, kit.unwrap())); }
-    }).unwrap();
+    outfits(
+        mut world,
+        |id, part| {
+            if id == actor && matches!(part.kind, figure::Material::Shirt(_)) {
+                shirt = Some(part.color);
+            }
+        },
+        |id, joints, kit| {
+            if id == actor {
+                fitted = Some((joints, kit.unwrap()));
+            }
+        },
+    )
+    .unwrap();
     let (joints, kit) = fitted.unwrap();
     (shirt.unwrap(), joints, kit)
 }

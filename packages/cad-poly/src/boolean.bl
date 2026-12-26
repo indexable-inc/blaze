@@ -15,12 +15,12 @@ use blaze_math::abs;
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
-use crate::{PolyError, guard};
 use crate::mesh::{FaceMeta, FaceTag, OpId, PolyMesh, dsu_find};
 use crate::vec3::{
-    add, cross, dist_sq, dot, is_finite_p3, item, len, len_sq, lerp, plus_zero_p3, push_cap, scale, sub, total_cmp_p3, u32_len,
-    triangulate_face_3d, unit,
+    add, cross, dist_sq, dot, is_finite_p3, item, len, len_sq, lerp, plus_zero_p3, push_cap, scale, sub, total_cmp_p3,
+    triangulate_face_3d, u32_len, unit,
 };
+use crate::{PolyError, guard};
 
 const PLANE_EPS: f64 = 1e-8;
 const COPLANAR_COS: f64 = 1.0 - 1e-8;
@@ -36,35 +36,16 @@ const MAX_CLIP_POINTS: usize = 1 << 18;
 
 /// CSG boolean operation kind.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub type BoolOp {
-    Union |
-    Difference |
-    Intersection
-}
+pub type BoolOp { Union | Difference | Intersection }
 
 #[derive(Clone, Copy)]
-type WorkTri(
-    p: [[f64; 3]; 3],
-    normal: [f64; 3],
-    aabb_min: [f64; 3],
-    aabb_max: [f64; 3],
-    meta: FaceMeta,
-)
+type WorkTri(p: [[f64; 3]; 3], normal: [f64; 3], aabb_min: [f64; 3], aabb_max: [f64; 3], meta: FaceMeta)
 
 #[derive(Clone, Copy)]
-type BvhNode(
-    min: [f64; 3],
-    max: [f64; 3],
-    left_or_start: u32,
-    count_or_right: u32,
-    is_leaf: bool,
-)
+type BvhNode(min: [f64; 3], max: [f64; 3], left_or_start: u32, count_or_right: u32, is_leaf: bool)
 
 #[blaze::linear]
-type Bvh(
-    nodes: CompactVec<BvhNode>,
-    indices: CompactVec<u32>,
-)
+type Bvh(nodes: CompactVec<BvhNode>, indices: CompactVec<u32>)
 
 impl<'a> DropWith<Alloc<'a>> for Bvh {
     #[blaze::consumes]
@@ -190,13 +171,8 @@ fn build_bvh<T>(
             for i in 0..n {
                 push_cap(&mut indices, u32_len(i))?;
             }
-            let placeholder = BvhNode {
-                min: [0.0; 3],
-                max: [0.0; 3],
-                left_or_start: 0,
-                count_or_right: 0,
-                is_leaf: true,
-            };
+            let placeholder =
+                BvhNode { min: [0.0; 3], max: [0.0; 3], left_or_start: 0, count_or_right: 0, is_leaf: true };
             push_cap(&mut nodes, placeholder)?;
             push_cap(&mut work, (0, 0, n))?;
             let item_bounds = |id| items.get(idx(id)).and_then(&bounds);
@@ -288,7 +264,11 @@ fn build_bvh<T>(
 }
 
 /// Triangulates a [`PolyMesh`] into `WorkTri` records (preserving metadata).
-fn extract_work_tris(mesh: &PolyMesh, move default_tag: FaceTag, move alloc: Alloc<'_>) -> Result<CompactVec<WorkTri>, PolyError> {
+fn extract_work_tris(
+    mesh: &PolyMesh,
+    move default_tag: FaceTag,
+    move alloc: Alloc<'_>,
+) -> Result<CompactVec<WorkTri>, PolyError> {
     let fc = mesh.face_count();
     if idx(fc) > MAX_CSG_TRIS || mesh.vertices().len() > 3 * MAX_CSG_TRIS {
         return Err(PolyError::InvalidParameter);
@@ -352,13 +332,7 @@ fn extract_work_tris(mesh: &PolyMesh, move default_tag: FaceTag, move alloc: All
                     }
                 };
                 let (aabb_min, aabb_max) = tri_aabb(p);
-                let wt = WorkTri {
-                    p,
-                    normal: nrm,
-                    aabb_min,
-                    aabb_max,
-                    meta,
-                };
+                let wt = WorkTri { p, normal: nrm, aabb_min, aabb_max, meta };
                 if let Err(e) = push_cap(&mut out, wt) {
                     f_tris.free();
                     out.free();
@@ -613,7 +587,8 @@ fn split_tri_against_cutters(
         if err_opt.is_none() {
             let mut start = 0;
             for &end in cur_ends.as_slice() {
-                let Some((&p0, rest)) = cur_pts.as_slice().get(start..idx(end)).and_then(|poly| poly.split_first()) else {
+                let Some((&p0, rest)) = cur_pts.as_slice().get(start..idx(end)).and_then(|poly| poly.split_first())
+                else {
                     err_opt = Some(PolyError::InvalidParameter);
                     break;
                 };
@@ -682,12 +657,7 @@ fn push_unique_plane(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-type TriClass {
-    Outside |
-    Inside |
-    CoplanarSame |
-    CoplanarOpposite
-}
+type TriClass { Outside | Inside | CoplanarSame | CoplanarOpposite }
 
 fn on_plane(move points: [[f64; 3]; 3], move u: WorkTri) -> bool {
     let [origin, ..] = u.p;
@@ -757,11 +727,7 @@ fn classify_triangle(
     for &oi in query_buf.as_slice() {
         let u = item(other_tris, idx(oi))?;
         if abs(dot(tri_n, u.normal)) >= COPLANAR_COS && on_plane(tri_p, u) && point_on_triangle(c, u) {
-            return if dot(tri_n, u.normal) > 0.0 {
-                Ok(TriClass::CoplanarSame)
-            } else {
-                Ok(TriClass::CoplanarOpposite)
-            };
+            return if dot(tri_n, u.normal) > 0.0 { Ok(TriClass::CoplanarSame) } else { Ok(TriClass::CoplanarOpposite) };
         }
     }
 
@@ -774,11 +740,7 @@ fn classify_triangle(
     for &oi in query_buf.as_slice() {
         winding += crossing(c, item(other_tris, idx(oi))?);
     }
-    if winding > 0 {
-        Ok(TriClass::Inside)
-    } else {
-        Ok(TriClass::Outside)
-    }
+    if winding > 0 { Ok(TriClass::Inside) } else { Ok(TriClass::Outside) }
 }
 
 /// Rotate triangle vertex indices to start at the minimum vertex index, preserving orientation.
@@ -866,11 +828,7 @@ fn assemble_watertight_mesh(
                 unique += 1;
             }
             order.truncate(unique);
-            let bvh = build_bvh(
-                order.as_slice(),
-                |&a| corner_pts.as_slice().get(idx(a)).map(|&p| (p, p)),
-                scratch,
-            )?;
+            let bvh = build_bvh(order.as_slice(), |&a| corner_pts.as_slice().get(idx(a)).map(|&p| (p, p)), scratch)?;
             let mut neighbors = CompactVec::new();
             let joined = (|| -> Result<(), PolyError> {
                 for (i, &a) in order.as_slice().iter().enumerate() {
@@ -1247,18 +1205,33 @@ pub fn boolean_op(
 
 /// Computes the watertight manifold CSG union `A ∪ B`.
 #[inline]
-pub fn union(a: &PolyMesh, b: &PolyMesh, move alloc: Alloc<'_>, move scratch: Alloc<'_>) -> Result<PolyMesh, PolyError> {
+pub fn union(
+    a: &PolyMesh,
+    b: &PolyMesh,
+    move alloc: Alloc<'_>,
+    move scratch: Alloc<'_>,
+) -> Result<PolyMesh, PolyError> {
     boolean_op(a, b, BoolOp::Union, alloc, scratch)
 }
 
 /// Computes the watertight manifold CSG difference `A \ B`.
 #[inline]
-pub fn difference(a: &PolyMesh, b: &PolyMesh, move alloc: Alloc<'_>, move scratch: Alloc<'_>) -> Result<PolyMesh, PolyError> {
+pub fn difference(
+    a: &PolyMesh,
+    b: &PolyMesh,
+    move alloc: Alloc<'_>,
+    move scratch: Alloc<'_>,
+) -> Result<PolyMesh, PolyError> {
     boolean_op(a, b, BoolOp::Difference, alloc, scratch)
 }
 
 /// Computes the watertight manifold CSG intersection `A ∩ B`.
 #[inline]
-pub fn intersection(a: &PolyMesh, b: &PolyMesh, move alloc: Alloc<'_>, move scratch: Alloc<'_>) -> Result<PolyMesh, PolyError> {
+pub fn intersection(
+    a: &PolyMesh,
+    b: &PolyMesh,
+    move alloc: Alloc<'_>,
+    move scratch: Alloc<'_>,
+) -> Result<PolyMesh, PolyError> {
     boolean_op(a, b, BoolOp::Intersection, alloc, scratch)
 }

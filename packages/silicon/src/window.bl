@@ -14,33 +14,29 @@ use core::ffi::{c_char, c_void};
 use crate::error::{ErrorMsg, SiliconError};
 #[cfg(target_os = "macos")]
 use crate::fp16::{finite_f32, trunc_u32};
-use crate::metal::{MetalBuffer, MetalDevice, MetalKernel, MetalTexture2d};
 #[cfg(target_os = "macos")]
 use crate::metal::{
-    AsyncLeases, METAL_COMPUTE_BUFFER_SLOTS, MetalInFlightCmd, SyncLeases, commit_command,
-    validate_dispatch,
+    AsyncLeases, METAL_COMPUTE_BUFFER_SLOTS, MetalInFlightCmd, SyncLeases, commit_command, validate_dispatch,
 };
-use crate::rt::MetalAccelStruct;
+use crate::metal::{MetalBuffer, MetalDevice, MetalKernel, MetalTexture2d};
 #[cfg(target_os = "macos")]
 use crate::objc::{
-    self, AutoreleasePool, Bool, Encoder, Framework, Id, MtlSize, NO, OwnedId, YES, cls, msg0, msg1,
-    msg2, msg3, msg4, ns_string_from_str, release, retain, sel,
+    self, AutoreleasePool, Bool, Encoder, Framework, Id, MtlSize, NO, OwnedId, YES, cls, msg0, msg1, msg2, msg3, msg4,
+    ns_string_from_str, release, retain, sel,
 };
+use crate::rt::MetalAccelStruct;
 
 /// Triple-buffered command-buffer ring depth matching `CAMetalLayer.maximumDrawableCount = 3`.
 pub const FRAME_RING_LEN: usize = 3;
 
 #[cfg(target_os = "macos")]
-static APPKIT: Framework =
-    Framework::new(c"/System/Library/Frameworks/AppKit.framework/AppKit");
+static APPKIT: Framework = Framework::new(c"/System/Library/Frameworks/AppKit.framework/AppKit");
 
 #[cfg(target_os = "macos")]
-static QUARTZCORE: Framework =
-    Framework::new(c"/System/Library/Frameworks/QuartzCore.framework/QuartzCore");
+static QUARTZCORE: Framework = Framework::new(c"/System/Library/Frameworks/QuartzCore.framework/QuartzCore");
 
 #[cfg(target_os = "macos")]
-static COREGRAPHICS: Framework =
-    Framework::new(c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+static COREGRAPHICS: Framework = Framework::new(c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
 
 #[cfg(target_os = "macos")]
 // SAFETY: libSystem declares both functions with these C signatures.
@@ -89,10 +85,7 @@ pub struct RtComputePass<'a> {
 }
 
 #[cfg(any(test, target_os = "macos"))]
-fn validate_slots<const N: usize>(
-    slots: impl Iterator<Item = usize>,
-    kind: &str,
-) -> Result<(), SiliconError> {
+fn validate_slots<const N: usize>(slots: impl Iterator<Item = usize>, kind: &str) -> Result<(), SiliconError> {
     let mut occupied = [false; N];
     for slot in slots {
         match occupied.get_mut(slot) {
@@ -110,11 +103,7 @@ fn validate_slots<const N: usize>(
 #[cfg(target_os = "macos")]
 impl RtComputePass<'_> {
     fn validate(&self) -> Result<(), SiliconError> {
-        validate_dispatch(
-            self.threadgroups,
-            self.threads_per_tg,
-            self.kernel.max_total_threads_per_threadgroup(),
-        )?;
+        validate_dispatch(self.threadgroups, self.threads_per_tg, self.kernel.max_total_threads_per_threadgroup())?;
         // A TLAS shares the buffer table. Read, write and drawable textures
         // share a single argument table, regardless of shader access mode.
         validate_slots::<METAL_COMPUTE_BUFFER_SLOTS>(
@@ -122,14 +111,16 @@ impl RtComputePass<'_> {
             "buffer",
         )?;
         validate_slots::<128>(
-            self.read_textures.iter().chain(self.write_textures).map(|t| t.0)
-                .chain(self.bind_drawable_slot),
+            self.read_textures.iter().chain(self.write_textures).map(|t| t.0).chain(self.bind_drawable_slot),
             "texture",
         )?;
         // A texture that is written must occupy a single argument, even
         // for read-write access. Encoder boundaries separate successive passes.
         for (index, &(slot, output)) in self.write_textures.iter().enumerate() {
-            if self.read_textures.iter().chain(self.write_textures.iter().take(index))
+            if self
+                .read_textures
+                .iter()
+                .chain(self.write_textures.iter().take(index))
                 .any(|&(_, other)| core::ptr::eq(other, output))
             {
                 return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
@@ -169,21 +160,10 @@ impl RtComputePass<'_> {
         unsafe {
             msg1::<Id, ()>(enc, sel(c"setComputePipelineState:"), self.kernel.raw_pipeline());
             for &(buf_slot, buf) in self.buffers {
-                msg3::<Id, usize, usize, ()>(
-                    enc,
-                    sel(c"setBuffer:offset:atIndex:"),
-                    buf.raw_buffer(),
-                    0,
-                    buf_slot,
-                );
+                msg3::<Id, usize, usize, ()>(enc, sel(c"setBuffer:offset:atIndex:"), buf.raw_buffer(), 0, buf_slot);
             }
             for &(tex_slot, tex) in self.read_textures.iter().chain(self.write_textures) {
-                msg2::<Id, usize, ()>(
-                    enc,
-                    sel(c"setTexture:atIndex:"),
-                    tex.raw_texture(),
-                    tex_slot,
-                );
+                msg2::<Id, usize, ()>(enc, sel(c"setTexture:atIndex:"), tex.raw_texture(), tex_slot);
             }
             if let (Some(out_tex_slot), Some(texture)) = (self.bind_drawable_slot, drawable) {
                 msg2::<Id, usize, ()>(enc, sel(c"setTexture:atIndex:"), texture, out_tex_slot);
@@ -196,26 +176,11 @@ impl RtComputePass<'_> {
                     tlas_slot,
                 );
                 for blas in blases {
-                    msg2::<Id, usize, ()>(
-                        enc,
-                        sel(c"useResource:usage:"),
-                        blas.raw_accel(),
-                        MTL_RESOURCE_USAGE_READ,
-                    );
+                    msg2::<Id, usize, ()>(enc, sel(c"useResource:usage:"), blas.raw_accel(), MTL_RESOURCE_USAGE_READ);
                 }
-                msg2::<Id, usize, ()>(
-                    enc,
-                    sel(c"useResource:usage:"),
-                    tlas.raw_accel(),
-                    MTL_RESOURCE_USAGE_READ,
-                );
+                msg2::<Id, usize, ()>(enc, sel(c"useResource:usage:"), tlas.raw_accel(), MTL_RESOURCE_USAGE_READ);
             }
-            msg2::<MtlSize, MtlSize, ()>(
-                enc,
-                sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),
-                tg_size,
-                tpg_size,
-            );
+            msg2::<MtlSize, MtlSize, ()>(enc, sel(c"dispatchThreadgroups:threadsPerThreadgroup:"), tg_size, tpg_size);
         }
         Ok(())
     }
@@ -404,10 +369,7 @@ fn foundation_rect_round_trip_uses_native_aggregate_abi() {
     let _pool = AutoreleasePool::new();
     let class = cls(c"NSValue");
     assert!(!class.is_null());
-    let rect = CGRect {
-        origin: CGPoint { x: 1.5, y: -2.5 },
-        size: CGSize { width: 640.0, height: 480.0 },
-    };
+    let rect = CGRect { origin: CGPoint { x: 1.5, y: -2.5 }, size: CGSize { width: 640.0, height: 480.0 } };
     // SAFETY: NSValue boxes an NSRect (CGRect on 64-bit macOS) by value.
     let value: Id = unsafe { msg1(class, sel(c"valueWithRect:"), rect) };
     assert!(!value.is_null());
@@ -428,10 +390,7 @@ fn off_main_window_open_is_rejected_before_appkit() {
         // Metal discovery can be blocked by the test sandbox.
         return;
     };
-    assert!(matches!(
-        LiveMetalWindow::open(&metal, "off-main", 64, 64),
-        Err(SiliconError::InvalidArgument(_))
-    ));
+    assert!(matches!(LiveMetalWindow::open(&metal, "off-main", 64, 64), Err(SiliconError::InvalidArgument(_))));
 }
 
 /// Non-blocking input snapshot returned by [`LiveMetalWindow::poll_events`].
@@ -560,11 +519,7 @@ fn accumulate_delta(total: &mut f32, delta: f64) {
 // Return the slot only after its previous submission stops reading shared
 // memory. Keep the command in the ring until presentation collects its result.
 #[cfg(any(test, target_os = "macos"))]
-fn acquire_slot<T>(
-    ring: &[Option<T>; FRAME_RING_LEN],
-    cursor: usize,
-    wait: impl FnOnce(&T),
-) -> usize {
+fn acquire_slot<T>(ring: &[Option<T>; FRAME_RING_LEN], cursor: usize, wait: impl FnOnce(&T)) -> usize {
     let cursor = cursor % FRAME_RING_LEN;
     if let Some(Some(command)) = ring.get(cursor) {
         wait(command);
@@ -623,8 +578,7 @@ fn attach_edr_colorspace(layer: &OwnedId) -> Result<(), SiliconError> {
         )));
     }
     // SAFETY: `create_sym` matches `CGColorSpaceRef CGColorSpaceCreateWithName(CFStringRef)`.
-    let cs_create: unsafe extern "C" fn(*const c_void) -> Id =
-        unsafe { core::mem::transmute(create_sym) };
+    let cs_create: unsafe extern "C" fn(*const c_void) -> Id = unsafe { core::mem::transmute(create_sym) };
     // SAFETY: `release_sym` matches `void CGColorSpaceRelease(CGColorSpaceRef)`.
     let cs_release: unsafe extern "C" fn(Id) = unsafe { core::mem::transmute(release_sym) };
 
@@ -649,30 +603,14 @@ fn attach_edr_colorspace(layer: &OwnedId) -> Result<(), SiliconError> {
 impl LiveMetalWindow {
     /// Opens a live Retina macOS window backed by a 120 Hz ProMotion triple-buffered SDR
     /// (`BGRA8Unorm`) `CAMetalLayer` bound to `metal` and brings it to the front immediately.
-    pub fn open(
-        metal: &MetalDevice,
-        title: &str,
-        width_pts: u32,
-        height_pts: u32,
-    ) -> Result<Self, SiliconError> {
+    pub fn open(metal: &MetalDevice, title: &str, width_pts: u32, height_pts: u32) -> Result<Self, SiliconError> {
         Self::open_with_mode(metal, title, width_pts, height_pts, WindowColorMode::SdrBgra8)
     }
 
     /// Opens a live Retina macOS window backed by a 120 Hz ProMotion triple-buffered XDR/EDR
     /// (`RGBA16Float` + Extended Linear Display P3) `CAMetalLayer` bound to `metal`.
-    pub fn open_hdr(
-        metal: &MetalDevice,
-        title: &str,
-        width_pts: u32,
-        height_pts: u32,
-    ) -> Result<Self, SiliconError> {
-        Self::open_with_mode(
-            metal,
-            title,
-            width_pts,
-            height_pts,
-            WindowColorMode::HdrRgba16FloatEdr,
-        )
+    pub fn open_hdr(metal: &MetalDevice, title: &str, width_pts: u32, height_pts: u32) -> Result<Self, SiliconError> {
+        Self::open_with_mode(metal, title, width_pts, height_pts, WindowColorMode::HdrRgba16FloatEdr)
     }
 
     /// Opens a live Retina macOS window backed by a 120 Hz ProMotion triple-buffered
@@ -741,9 +679,7 @@ impl LiveMetalWindow {
         // SAFETY: The non-nil NSWindow class implements alloc, returning a +1 allocation.
         let win_alloc: Id = unsafe { msg0(win_cls, sel(c"alloc")) };
         if win_alloc.is_null() {
-            return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
-                "NSWindow alloc returned nil",
-            )));
+            return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc("NSWindow alloc returned nil")));
         }
         // SAFETY: init consumes the fresh allocation and takes CGRect by value,
         // two NSUInteger arguments and a BOOL. A non-nil result is owned.
@@ -796,9 +732,7 @@ impl LiveMetalWindow {
         // SAFETY: `+layer` returns an autoreleased `CAMetalLayer*`; we retain it for ownership.
         let layer_ar: Id = unsafe { msg0(layer_cls, sel(c"layer")) };
         if layer_ar.is_null() {
-            return Err(SiliconError::MetalUnavailable(ErrorMsg::from_str_trunc(
-                "CAMetalLayer::layer returned nil",
-            )));
+            return Err(SiliconError::MetalUnavailable(ErrorMsg::from_str_trunc("CAMetalLayer::layer returned nil")));
         }
         // SAFETY: Retaining live `CAMetalLayer*` beyond the autorelease pool.
         let layer = unsafe { retain(layer_ar) };
@@ -862,9 +796,7 @@ impl LiveMetalWindow {
         _height_pts: u32,
         _mode: WindowColorMode,
     ) -> Result<Self, SiliconError> {
-        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
-            "LiveMetalWindow requires macOS",
-        )))
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc("LiveMetalWindow requires macOS")))
     }
 
     /// Current drawable pixel width.
@@ -918,8 +850,7 @@ impl LiveMetalWindow {
         }
         // SAFETY: `screen` is a live `NSScreen*`; `-maximumExtendedDynamicRangeColorComponentValue`
         // returns `CGFloat` (`f64` in `d0`).
-        let val: f64 =
-            unsafe { msg0(screen, sel(c"maximumExtendedDynamicRangeColorComponentValue")) };
+        let val: f64 = unsafe { msg0(screen, sel(c"maximumExtendedDynamicRangeColorComponentValue")) };
         // Round to the public f32 precision only within finite HDR range.
         finite_f32(val).map_or(1.0, |value| value.get().max(1.0))
     }
@@ -973,8 +904,7 @@ impl LiveMetalWindow {
                 #[cfg(not(target_arch = "x86_64"))]
                 type MachBoolean = core::ffi::c_int;
                 // SAFETY: `sym` matches `CGError CGAssociateMouseAndMouseCursorPosition(boolean_t)`.
-                let associate: unsafe extern "C" fn(MachBoolean) -> i32 =
-                    unsafe { core::mem::transmute(sym) };
+                let associate: unsafe extern "C" fn(MachBoolean) -> i32 = unsafe { core::mem::transmute(sym) };
                 let connected: MachBoolean = if locked { 0 } else { 1 };
                 // SAFETY: `0` disassociates mouse deltas from cursor position; `1` re-associates them.
                 unsafe { associate(connected) == 0 }
@@ -1259,18 +1189,17 @@ impl LiveMetalWindow {
         }
         let slot = self.ring_cursor;
 
-        let frame = self.in_flight.get_mut(slot).ok_or_else(|| {
-            SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc("invalid frame ring slot"))
-        })?;
+        let frame = self
+            .in_flight
+            .get_mut(slot)
+            .ok_or_else(|| SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc("invalid frame ring slot")))?;
         let last_gpu_elapsed_ns = match frame.take() {
             Some(command) => command.wait_and_finish_optional_timing()?.gpu_elapsed_ns,
             None => 0,
         };
 
         let mut leases = AsyncLeases::new();
-        let rebuild = metal.lease_rt_buffers(passes, blases, tlas_rebuild, |buffer| {
-            leases.bind(buffer)
-        })?;
+        let rebuild = metal.lease_rt_buffers(passes, blases, tlas_rebuild, |buffer| leases.bind(buffer))?;
 
         // SAFETY: `-nextDrawable` acquires the next swapchain `id<CAMetalDrawable>` (paces to 120 Hz).
         let drawable: Id = unsafe { msg0(self.layer, sel(c"nextDrawable")) };
@@ -1327,9 +1256,7 @@ impl LiveMetalWindow {
         // SAFETY: The drawable is live and all command encoders have ended.
         unsafe { msg1::<Id, ()>(cmd_buf, sel(c"presentDrawable:"), drawable) };
         // SAFETY: Transfer the uncommitted command to the ring for completion and release.
-        *frame = Some(unsafe {
-            commit_command(cmd_buf, objc::monotonic_ns(), leases)
-        });
+        *frame = Some(unsafe { commit_command(cmd_buf, objc::monotonic_ns(), leases) });
         // get_mut above proved slot < FRAME_RING_LEN.
         self.ring_cursor = (slot + 1) % FRAME_RING_LEN;
 
@@ -1345,9 +1272,7 @@ impl LiveMetalWindow {
         _blases: &[&MetalAccelStruct],
         _tlas_rebuild: Option<(&MetalAccelStruct, &MetalBuffer, usize, &MetalBuffer)>,
     ) -> Result<FramePresentTiming, SiliconError> {
-        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
-            "LiveMetalWindow presentation requires macOS",
-        )))
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc("LiveMetalWindow presentation requires macOS")))
     }
 
     /// Single-pass convenience wrapper around [`Self::present_rt_passes`]: acquires the next
@@ -1370,9 +1295,9 @@ impl LiveMetalWindow {
             threadgroups: frame.threadgroups,
             threads_per_tg: frame.threads_per_tg,
         };
-        let rebuild = frame.tlas_rebuild.map(|(instance_buf, instance_count, scratch_buf)| {
-            (frame.tlas, instance_buf, instance_count, scratch_buf)
-        });
+        let rebuild = frame
+            .tlas_rebuild
+            .map(|(instance_buf, instance_count, scratch_buf)| (frame.tlas, instance_buf, instance_count, scratch_buf));
         self.present_rt_passes(metal, &[pass], frame.blases, rebuild)
     }
 }
@@ -1408,10 +1333,7 @@ impl MetalDevice {
         blases: &'a [&'a MetalAccelStruct],
         tlas_rebuild: Option<crate::graph::TlasRebuild<'a>>,
         mut bind: impl FnMut(&'a MetalBuffer) -> Result<(), SiliconError>,
-    ) -> Result<
-        Option<(&'a MetalAccelStruct, crate::rt::ValidatedInstances<'a>, &'a MetalBuffer)>,
-        SiliconError,
-    > {
+    ) -> Result<Option<(&'a MetalAccelStruct, crate::rt::ValidatedInstances<'a>, &'a MetalBuffer)>, SiliconError> {
         let rebuild = if let Some((tlas, instances, count, scratch)) = tlas_rebuild {
             let validated = self.validate_tlas_instances(blases, instances, count)?;
             self.validate_buffer_device(scratch)?;
@@ -1479,9 +1401,7 @@ impl MetalDevice {
 
         let _pool = AutoreleasePool::new();
         let mut leases = SyncLeases::new();
-        let rebuild = self.lease_rt_buffers(passes, blases, tlas_rebuild, |buffer| {
-            leases.bind(buffer)
-        })?;
+        let rebuild = self.lease_rt_buffers(passes, blases, tlas_rebuild, |buffer| leases.bind(buffer))?;
 
         // SAFETY: Creating ONE command buffer on `self.raw_queue()` for TLAS + all headless passes.
         let cmd_buf: Id = unsafe { msg0(self.raw_queue(), sel(c"commandBuffer")) };
@@ -1517,8 +1437,6 @@ impl MetalDevice {
         _blases: &[&MetalAccelStruct],
         _tlas_rebuild: Option<(&MetalAccelStruct, &MetalBuffer, usize, &MetalBuffer)>,
     ) -> Result<u64, SiliconError> {
-        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
-            "headless Metal RT dispatch requires macOS",
-        )))
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc("headless Metal RT dispatch requires macOS")))
     }
 }

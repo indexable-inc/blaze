@@ -376,10 +376,7 @@ pub enum HashEqLawViolation<T> {
 /// Verifies all [`OrdStrategy`] laws (`reflexive`, `antisymmetric`, `transitive`, and
 /// `eq_consistent`) over every combination in `samples`, returning the exact violating tuple on
 /// the first counterexample.
-pub fn check_ord_laws<T: Copy, O: OrdStrategy<T> + ?Sized>(
-    ord: &O,
-    samples: &[T],
-) -> Result<(), OrdLawViolation<T>> {
+pub fn check_ord_laws<T: Copy, O: OrdStrategy<T> + ?Sized>(ord: &O, samples: &[T]) -> Result<(), OrdLawViolation<T>> {
     // 1. Reflexivity: cmp(a, a) == Equal.
     for &a in samples {
         let got = ord.cmp(&a, &a);
@@ -425,8 +422,9 @@ pub fn check_ord_laws<T: Copy, O: OrdStrategy<T> + ?Sized>(
                 let ac = ord.cmp(&a, &c);
                 let violated = match (ab, bc) {
                     (Ordering::Equal, Ordering::Equal) => ac != Ordering::Equal,
-                    (Ordering::Less, Ordering::Less | Ordering::Equal)
-                    | (Ordering::Equal, Ordering::Less) => ac != Ordering::Less,
+                    (Ordering::Less, Ordering::Less | Ordering::Equal) | (Ordering::Equal, Ordering::Less) => {
+                        ac != Ordering::Less
+                    }
                     (Ordering::Greater, _) | (_, Ordering::Greater) => false,
                 };
                 if violated {
@@ -463,12 +461,7 @@ pub fn check_hash_eq_laws<T: Copy, H: HashStrategy<T> + ?Sized>(
                 let ha = hash.hash_u64(&a);
                 let hb = hash.hash_u64(&b);
                 if ha != hb {
-                    return Err(HashEqLawViolation::HashInconsistent {
-                        a,
-                        b,
-                        hash_a: ha,
-                        hash_b: hb,
-                    });
+                    return Err(HashEqLawViolation::HashInconsistent { a, b, hash_a: ha, hash_b: hb });
                 }
             }
         }
@@ -506,11 +499,7 @@ pub fn is_sorted_with<T, O: OrdStrategy<T> + ?Sized>(slice: &[T], ord: &O) -> bo
 
 /// Binary-searches a slice sorted under `ord` for `target`.
 #[inline]
-pub fn binary_search_with<T, O: OrdStrategy<T> + ?Sized>(
-    slice: &[T],
-    target: &T,
-    ord: &O,
-) -> Result<usize, usize> {
+pub fn binary_search_with<T, O: OrdStrategy<T> + ?Sized>(slice: &[T], target: &T, ord: &O) -> Result<usize, usize> {
     slice.binary_search_by(|elem| ord.cmp(elem, target))
 }
 
@@ -597,9 +586,7 @@ impl<'a, K, V, H: HashStrategy<K>> StrategyMap<'a, K, V, H> {
             match &self.buckets[ix] {
                 Bucket::Empty => return None,
                 Bucket::Tombstone => {}
-                Bucket::Occupied { hash: h, key: k, .. }
-                    if *h == hash && self.strategy.eq(k, key) =>
-                {
+                Bucket::Occupied { hash: h, key: k, .. } if *h == hash && self.strategy.eq(k, key) => {
                     return Some(ix);
                 }
                 Bucket::Occupied { .. } => {}
@@ -669,9 +656,7 @@ impl<'a, K, V, H: HashStrategy<K>> StrategyMap<'a, K, V, H> {
                         first_tombstone = Some(ix);
                     }
                 }
-                Bucket::Occupied { hash: h, key: k, value: v }
-                    if *h == hash && self.strategy.eq(k, &key) =>
-                {
+                Bucket::Occupied { hash: h, key: k, value: v } if *h == hash && self.strategy.eq(k, &key) => {
                     return Some(mem::replace(v, value));
                 }
                 Bucket::Occupied { .. } => {}
@@ -835,8 +820,7 @@ mod tests {
         assert_eq!(exact.get(&"alpha"), Some(&2));
         assert_eq!(exact.get(&"ALPHA"), None);
 
-        let mut ci: StrategyMap<'_, &str, u32, AsciiCaseInsensitiveHash> =
-            StrategyMap::new_in(alloc);
+        let mut ci: StrategyMap<'_, &str, u32, AsciiCaseInsensitiveHash> = StrategyMap::new_in(alloc);
         assert_eq!(ci.insert("Alpha", 1), None);
         assert_eq!(ci.insert("alpha", 2), Some(1));
         assert_eq!(ci.len(), 1);
@@ -844,8 +828,7 @@ mod tests {
         assert_eq!(ci.remove(&"AlPhA"), Some(2));
         assert!(ci.is_empty());
 
-        let mut ci_set: StrategySet<'_, &str, AsciiCaseInsensitiveHash> =
-            StrategySet::new_in(alloc);
+        let mut ci_set: StrategySet<'_, &str, AsciiCaseInsensitiveHash> = StrategySet::new_in(alloc);
         assert!(ci_set.insert("Blaze"));
         assert!(!ci_set.insert("BLAZE"));
         assert!(ci_set.contains(&"blaze"));

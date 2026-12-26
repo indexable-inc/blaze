@@ -61,12 +61,8 @@ use core::fmt;
 pub use blaze_ed25519 as ed25519;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 pub use blaze_pqc as pqc;
-pub use blaze_pqc::x25519::{
-    WeakSharedSecret, X25519_BASEPOINT, x25519, x25519_checked, x25519_public_key,
-};
-pub use blaze_pqc::{
-    aes_gcm, channel, ct, frodokem, hqc, hybrid, mceliece, ml_kem, recommended, slh_dsa,
-};
+pub use blaze_pqc::x25519::{WeakSharedSecret, X25519_BASEPOINT, x25519, x25519_checked, x25519_public_key};
+pub use blaze_pqc::{aes_gcm, channel, ct, frodokem, hqc, hybrid, mceliece, ml_kem, recommended, slh_dsa};
 
 use blaze_digest::{HmacSha256, SHA256_LEN, ct_eq, hmac_sha256, sha256};
 
@@ -126,10 +122,9 @@ impl fmt::Display for CryptoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             CryptoError::Auth(err) => fmt::Display::fmt(&err, f),
-            CryptoError::CiphertextTooShort { len } => write!(
-                f,
-                "crypto: ciphertext shorter than {TAG_LEN}-byte tag ({len} bytes)"
-            ),
+            CryptoError::CiphertextTooShort { len } => {
+                write!(f, "crypto: ciphertext shorter than {TAG_LEN}-byte tag ({len} bytes)")
+            }
             CryptoError::Alloc(err) => write!(f, "crypto: allocation failed ({err})"),
         }
     }
@@ -147,10 +142,9 @@ pub enum HkdfError {
 impl fmt::Display for HkdfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            HkdfError::OutputTooLong { requested, max } => write!(
-                f,
-                "crypto::hkdf: requested {requested} bytes exceeds RFC 5869 maximum of {max} bytes"
-            ),
+            HkdfError::OutputTooLong { requested, max } => {
+                write!(f, "crypto::hkdf: requested {requested} bytes exceeds RFC 5869 maximum of {max} bytes")
+            }
         }
     }
 }
@@ -171,12 +165,8 @@ pub enum Pbkdf2Error {
 impl fmt::Display for Pbkdf2Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Pbkdf2Error::ZeroIterations => {
-                f.write_str("crypto::pbkdf2: iteration count must be at least 1")
-            }
-            Pbkdf2Error::EmptyOutput => {
-                f.write_str("crypto::pbkdf2: output buffer must not be empty")
-            }
+            Pbkdf2Error::ZeroIterations => f.write_str("crypto::pbkdf2: iteration count must be at least 1"),
+            Pbkdf2Error::EmptyOutput => f.write_str("crypto::pbkdf2: output buffer must not be empty"),
             Pbkdf2Error::OutputTooLong { requested } => {
                 write!(f, "crypto::pbkdf2: requested {requested} bytes exceeds RFC 2898 limit")
             }
@@ -214,8 +204,38 @@ const fn quarter_round(mut a: u32, mut b: u32, mut c: u32, mut d: u32) -> (u32, 
 #[inline]
 const fn chacha20_block(key: &[u8; KEY_LEN], counter: u32, nonce: &[u8; NONCE_LEN]) -> [u8; 64] {
     let [
-        k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, k16, k17, k18, k19,
-        k20, k21, k22, k23, k24, k25, k26, k27, k28, k29, k30, k31,
+        k0,
+        k1,
+        k2,
+        k3,
+        k4,
+        k5,
+        k6,
+        k7,
+        k8,
+        k9,
+        k10,
+        k11,
+        k12,
+        k13,
+        k14,
+        k15,
+        k16,
+        k17,
+        k18,
+        k19,
+        k20,
+        k21,
+        k22,
+        k23,
+        k24,
+        k25,
+        k26,
+        k27,
+        k28,
+        k29,
+        k30,
+        k31,
     ] = *key;
     let [n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11] = *nonce;
 
@@ -285,11 +305,10 @@ const fn chacha20_block(key: &[u8; KEY_LEN], counter: u32, nonce: &[u8; NONCE_LE
     let [w15_0, w15_1, w15_2, w15_3] = x15.wrapping_add(s15).to_le_bytes();
 
     [
-        w0_0, w0_1, w0_2, w0_3, w1_0, w1_1, w1_2, w1_3, w2_0, w2_1, w2_2, w2_3, w3_0, w3_1, w3_2,
-        w3_3, w4_0, w4_1, w4_2, w4_3, w5_0, w5_1, w5_2, w5_3, w6_0, w6_1, w6_2, w6_3, w7_0, w7_1,
-        w7_2, w7_3, w8_0, w8_1, w8_2, w8_3, w9_0, w9_1, w9_2, w9_3, w10_0, w10_1, w10_2, w10_3,
-        w11_0, w11_1, w11_2, w11_3, w12_0, w12_1, w12_2, w12_3, w13_0, w13_1, w13_2, w13_3, w14_0,
-        w14_1, w14_2, w14_3, w15_0, w15_1, w15_2, w15_3,
+        w0_0, w0_1, w0_2, w0_3, w1_0, w1_1, w1_2, w1_3, w2_0, w2_1, w2_2, w2_3, w3_0, w3_1, w3_2, w3_3, w4_0, w4_1,
+        w4_2, w4_3, w5_0, w5_1, w5_2, w5_3, w6_0, w6_1, w6_2, w6_3, w7_0, w7_1, w7_2, w7_3, w8_0, w8_1, w8_2, w8_3,
+        w9_0, w9_1, w9_2, w9_3, w10_0, w10_1, w10_2, w10_3, w11_0, w11_1, w11_2, w11_3, w12_0, w12_1, w12_2, w12_3,
+        w13_0, w13_1, w13_2, w13_3, w14_0, w14_1, w14_2, w14_3, w15_0, w15_1, w15_2, w15_3,
     ]
 }
 
@@ -328,8 +347,38 @@ struct Poly1305 {
 impl Poly1305 {
     const fn new(otk: [u8; 32]) -> Self {
         let [
-            b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, p0, p1, p2, p3,
-            p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15,
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            b8,
+            b9,
+            b10,
+            b11,
+            b12,
+            b13,
+            b14,
+            b15,
+            p0,
+            p1,
+            p2,
+            p3,
+            p4,
+            p5,
+            p6,
+            p7,
+            p8,
+            p9,
+            p10,
+            p11,
+            p12,
+            p13,
+            p14,
+            p15,
         ] = otk;
         let lo = u64::from_le_bytes([b0, b1, b2, b3 & 0x0f, b4 & 0xfc, b5, b6, b7 & 0x0f]);
         let hi = u64::from_le_bytes([b8 & 0xfc, b9, b10, b11 & 0x0f, b12 & 0xfc, b13, b14, b15 & 0x0f]);
@@ -446,9 +495,7 @@ impl Poly1305 {
         let h_hi = (f1 >> 20) | (f2 << 24);
         let [l0, l1, l2, l3, l4, l5, l6, l7] = h_lo.to_le_bytes();
         let [u0, u1, u2, u3, u4, u5, u6, u7] = h_hi.to_le_bytes();
-        let h128 = u128::from_le_bytes([
-            l0, l1, l2, l3, l4, l5, l6, l7, u0, u1, u2, u3, u4, u5, u6, u7,
-        ]);
+        let h128 = u128::from_le_bytes([l0, l1, l2, l3, l4, l5, l6, l7, u0, u1, u2, u3, u4, u5, u6, u7]);
         let s128 = u128::from_le_bytes(self.pad);
         h128.wrapping_add(s128).to_le_bytes()
     }
@@ -465,12 +512,43 @@ fn usize_to_le64(len: usize) -> [u8; 8] {
 #[inline]
 const fn poly1305_key_gen(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN]) -> [u8; 32] {
     let [
-        k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, k16, k17, k18, k19,
-        k20, k21, k22, k23, k24, k25, k26, k27, k28, k29, k30, k31, ..,
+        k0,
+        k1,
+        k2,
+        k3,
+        k4,
+        k5,
+        k6,
+        k7,
+        k8,
+        k9,
+        k10,
+        k11,
+        k12,
+        k13,
+        k14,
+        k15,
+        k16,
+        k17,
+        k18,
+        k19,
+        k20,
+        k21,
+        k22,
+        k23,
+        k24,
+        k25,
+        k26,
+        k27,
+        k28,
+        k29,
+        k30,
+        k31,
+        ..,
     ] = chacha20_block(key, 0, nonce);
     [
-        k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, k16, k17, k18, k19,
-        k20, k21, k22, k23, k24, k25, k26, k27, k28, k29, k30, k31,
+        k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, k16, k17, k18, k19, k20, k21, k22, k23,
+        k24, k25, k26, k27, k28, k29, k30, k31,
     ]
 }
 
@@ -515,12 +593,7 @@ impl ChaCha20Poly1305 {
 
     /// Encrypt `buf` in place under `(nonce, aad)` and return the 16-byte Poly1305 tag.
     #[must_use]
-    pub fn seal_in_place(
-        &self,
-        nonce: [u8; NONCE_LEN],
-        aad: &[u8],
-        buf: &mut [u8],
-    ) -> [u8; TAG_LEN] {
+    pub fn seal_in_place(&self, nonce: [u8; NONCE_LEN], aad: &[u8], buf: &mut [u8]) -> [u8; TAG_LEN] {
         chacha20_xor_from_one(&self.key, &nonce, buf);
         compute_aead_tag(&self.key, &nonce, aad, buf, false)
     }
@@ -559,12 +632,8 @@ impl ChaCha20Poly1305 {
 
     /// Encrypt `plaintext` under `(nonce, aad)` into a new [`Vec<u8>`] in `alloc` with the
     /// 16-byte authentication tag appended.
-    pub fn encrypt_in(
-        &self,
-        nonce: [u8; NONCE_LEN],
-        aad: &[u8],
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>, AllocFailure> using alloc: Alloc<'_> {
+    pub fn encrypt_in(&self, nonce: [u8; NONCE_LEN], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, AllocFailure>
+    using alloc: Alloc<'_> {
         let total = plaintext.len().saturating_add(TAG_LEN);
         let mut out = LinearGuard::new(Vec::<u8>::try_with_capacity(total)?, move |v| v.drop_with(alloc));
         out.try_extend_from_slice(plaintext)?;
@@ -605,12 +674,40 @@ impl ChaCha20Poly1305 {
 #[must_use]
 pub const fn hchacha20(key: &[u8; KEY_LEN], nonce16: &[u8; 16]) -> [u8; KEY_LEN] {
     let [
-        k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, k16, k17, k18, k19,
-        k20, k21, k22, k23, k24, k25, k26, k27, k28, k29, k30, k31,
+        k0,
+        k1,
+        k2,
+        k3,
+        k4,
+        k5,
+        k6,
+        k7,
+        k8,
+        k9,
+        k10,
+        k11,
+        k12,
+        k13,
+        k14,
+        k15,
+        k16,
+        k17,
+        k18,
+        k19,
+        k20,
+        k21,
+        k22,
+        k23,
+        k24,
+        k25,
+        k26,
+        k27,
+        k28,
+        k29,
+        k30,
+        k31,
     ] = *key;
-    let [
-        n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15,
-    ] = *nonce16;
+    let [n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15] = *nonce16;
 
     let mut x0: u32 = 0x6170_7865;
     let mut x1: u32 = 0x3320_646e;
@@ -653,8 +750,8 @@ pub const fn hchacha20(key: &[u8; KEY_LEN], nonce16: &[u8; 16]) -> [u8; KEY_LEN]
     let [h0, h1, h2, h3] = x15.to_le_bytes();
 
     [
-        a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3, f0, f1, f2,
-        f3, g0, g1, g2, g3, h0, h1, h2, h3,
+        a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3, f0, f1, f2, f3, g0, g1, g2, g3,
+        h0, h1, h2, h3,
     ]
 }
 
@@ -690,25 +787,39 @@ impl XChaCha20Poly1305 {
     #[inline]
     const fn derive(&self, nonce: [u8; XNONCE_LEN]) -> (ChaCha20Poly1305, [u8; NONCE_LEN]) {
         let [
-            n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15, n16, n17, n18,
-            n19, n20, n21, n22, n23,
+            n0,
+            n1,
+            n2,
+            n3,
+            n4,
+            n5,
+            n6,
+            n7,
+            n8,
+            n9,
+            n10,
+            n11,
+            n12,
+            n13,
+            n14,
+            n15,
+            n16,
+            n17,
+            n18,
+            n19,
+            n20,
+            n21,
+            n22,
+            n23,
         ] = nonce;
-        let subkey = hchacha20(
-            &self.key,
-            &[n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15],
-        );
+        let subkey = hchacha20(&self.key, &[n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15]);
         let subnonce = [0, 0, 0, 0, n16, n17, n18, n19, n20, n21, n22, n23];
         (ChaCha20Poly1305::new(subkey), subnonce)
     }
 
     /// Encrypt `buf` in place under `(nonce, aad)` and return the 16-byte Poly1305 tag.
     #[must_use]
-    pub fn seal_in_place(
-        &self,
-        nonce: [u8; XNONCE_LEN],
-        aad: &[u8],
-        buf: &mut [u8],
-    ) -> [u8; TAG_LEN] {
+    pub fn seal_in_place(&self, nonce: [u8; XNONCE_LEN], aad: &[u8], buf: &mut [u8]) -> [u8; TAG_LEN] {
         let (aead, subnonce) = self.derive(nonce);
         aead.seal_in_place(subnonce, aad, buf)
     }
@@ -726,12 +837,8 @@ impl XChaCha20Poly1305 {
     }
 
     /// Encrypt `plaintext` under `(nonce, aad)` into a new [`Vec<u8>`] with the 16-byte tag appended.
-    pub fn encrypt_in(
-        &self,
-        nonce: [u8; XNONCE_LEN],
-        aad: &[u8],
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>, AllocFailure> using alloc: Alloc<'_> {
+    pub fn encrypt_in(&self, nonce: [u8; XNONCE_LEN], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, AllocFailure>
+    using alloc: Alloc<'_> {
         let (aead, subnonce) = self.derive(nonce);
         aead.encrypt_in(subnonce, aad, plaintext)
     }
@@ -793,20 +900,15 @@ impl HkdfSha256 {
     pub fn expand(&self, info: &[u8], out: &mut [u8]) -> Result<(), HkdfError> {
         let out_len = out.len();
         if out_len > HKDF_MAX_OUTPUT_LEN {
-            return Err(HkdfError::OutputTooLong {
-                requested: out_len,
-                max: HKDF_MAX_OUTPUT_LEN,
-            });
+            return Err(HkdfError::OutputTooLong { requested: out_len, max: HKDF_MAX_OUTPUT_LEN });
         }
         if out.is_empty() {
             return Ok(());
         }
         let mut prev = [0u8; SHA256_LEN];
         for (idx, chunk) in out.chunks_mut(SHA256_LEN).enumerate() {
-            let counter = u8::try_from(idx + 1).map_err(|_| HkdfError::OutputTooLong {
-                requested: out_len,
-                max: HKDF_MAX_OUTPUT_LEN,
-            })?;
+            let counter = u8::try_from(idx + 1)
+                .map_err(|_| HkdfError::OutputTooLong { requested: out_len, max: HKDF_MAX_OUTPUT_LEN })?;
             let mut mac = HmacSha256::new(&self.prk);
             if idx > 0 {
                 mac.update(&prev);
@@ -823,12 +925,7 @@ impl HkdfSha256 {
 }
 
 /// One-shot RFC 5869 HKDF-SHA256 extract + expand into `out`.
-pub fn hkdf_sha256(
-    salt: &[u8],
-    ikm: &[u8],
-    info: &[u8],
-    out: &mut [u8],
-) -> Result<(), HkdfError> {
+pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) -> Result<(), HkdfError> {
     HkdfSha256::extract(salt, ikm).expand(info, out)
 }
 
@@ -840,12 +937,7 @@ pub fn hkdf_sha256(
 ///
 /// Refuses `iterations == 0` ([`Pbkdf2Error::ZeroIterations`]) and `out.is_empty()`
 /// ([`Pbkdf2Error::EmptyOutput`]).
-pub fn pbkdf2_hmac_sha256(
-    password: &[u8],
-    salt: &[u8],
-    iterations: u32,
-    out: &mut [u8],
-) -> Result<(), Pbkdf2Error> {
+pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) -> Result<(), Pbkdf2Error> {
     if iterations == 0 {
         return Err(Pbkdf2Error::ZeroIterations);
     }
@@ -864,8 +956,7 @@ pub fn pbkdf2_hmac_sha256(
 
     let out_len = out.len();
     for (idx, chunk) in out.chunks_mut(SHA256_LEN).enumerate() {
-        let block_num = u32::try_from(idx + 1)
-            .map_err(|_| Pbkdf2Error::OutputTooLong { requested: out_len })?;
+        let block_num = u32::try_from(idx + 1).map_err(|_| Pbkdf2Error::OutputTooLong { requested: out_len })?;
         let mut mac = HmacSha256::new(key_bytes);
         mac.update(salt);
         mac.update(&block_num.to_be_bytes());
@@ -898,10 +989,7 @@ mod tests {
     #[test]
     fn rfc8439_section_2_8_2_chacha20_poly1305_vector() {
         let h = heap();
-        let key = decode_array::<32>(
-            b"808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
-        )
-        .expect("key");
+        let key = decode_array::<32>(b"808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f").expect("key");
         let nonce = decode_array::<12>(b"070000004041424344454647").expect("nonce");
         let aad = decode_array::<12>(b"50515253c0c1c2c3c4c5c6c7").expect("aad");
         let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
@@ -946,15 +1034,11 @@ mod tests {
         bad_tag[0] ^= 0x01;
         let mut wiped = OwnVec::new_in(h.alloc());
         wiped.extend_from_slice(expected_ct.as_slice());
-        assert_eq!(
-            aead.open_in_place(nonce, &aad, wiped.as_mut_slice(), &bad_tag),
-            Err(AuthError)
-        );
+        assert_eq!(aead.open_in_place(nonce, &aad, wiped.as_mut_slice(), &bad_tag), Err(AuthError));
         assert!(wiped.as_slice().iter().all(|&b| b == 0));
 
         // Short ciphertext must fail with CiphertextTooShort.
-        let short = with alloc = h.alloc() { aead.decrypt_in(nonce, &aad, &[0u8; 15]) }
-            .map(|v| v.drop_with(h.alloc()));
+        let short = with alloc = h.alloc() { aead.decrypt_in(nonce, &aad, &[0u8; 15]) }.map(|v| v.drop_with(h.alloc()));
         assert_eq!(short, Err(CryptoError::CiphertextTooShort { len: 15 }));
     }
 
@@ -964,10 +1048,8 @@ mod tests {
         let ikm1 = [0x0bu8; 22];
         let salt1 = decode_array::<13>(b"000102030405060708090a0b0c").expect("salt1");
         let info1 = decode_array::<10>(b"f0f1f2f3f4f5f6f7f8f9").expect("info1");
-        let prk1_exp = decode_array::<32>(
-            b"077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
-        )
-        .expect("prk1");
+        let prk1_exp =
+            decode_array::<32>(b"077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5").expect("prk1");
         let okm1_exp = decode_array::<42>(
             b"3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf\
               34007208d5b887185865",
@@ -989,10 +1071,8 @@ mod tests {
             salt2[i] = 0x60 + b;
             info2[i] = 0xb0 + b;
         }
-        let prk2_exp = decode_array::<32>(
-            b"06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244",
-        )
-        .expect("prk2");
+        let prk2_exp =
+            decode_array::<32>(b"06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244").expect("prk2");
         let okm2_exp = decode_array::<82>(
             b"b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c\
               59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71\
@@ -1006,10 +1086,8 @@ mod tests {
         assert_eq!(okm2, okm2_exp);
 
         // Test Case 3 (zero-length salt and info)
-        let prk3_exp = decode_array::<32>(
-            b"19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04",
-        )
-        .expect("prk3");
+        let prk3_exp =
+            decode_array::<32>(b"19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04").expect("prk3");
         let okm3_exp = decode_array::<42>(
             b"8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d\
               9d201395faa4b61a96c8",
@@ -1030,10 +1108,7 @@ mod tests {
         let mut too_big = [0u8; HKDF_MAX_OUTPUT_LEN + 1];
         assert_eq!(
             hkdf1.expand(b"", &mut too_big),
-            Err(HkdfError::OutputTooLong {
-                requested: HKDF_MAX_OUTPUT_LEN + 1,
-                max: HKDF_MAX_OUTPUT_LEN,
-            })
+            Err(HkdfError::OutputTooLong { requested: HKDF_MAX_OUTPUT_LEN + 1, max: HKDF_MAX_OUTPUT_LEN })
         );
     }
 
@@ -1044,38 +1119,24 @@ mod tests {
         pbkdf2_hmac_sha256(b"password", b"salt", 1, &mut dk).expect("c=1");
         assert_eq!(
             dk,
-            decode_array::<32>(
-                b"120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
-            )
-            .expect("v1")
+            decode_array::<32>(b"120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b").expect("v1")
         );
 
         pbkdf2_hmac_sha256(b"password", b"salt", 2, &mut dk).expect("c=2");
         assert_eq!(
             dk,
-            decode_array::<32>(
-                b"ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
-            )
-            .expect("v2")
+            decode_array::<32>(b"ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43").expect("v2")
         );
 
         pbkdf2_hmac_sha256(b"password", b"salt", 4096, &mut dk).expect("c=4096");
         assert_eq!(
             dk,
-            decode_array::<32>(
-                b"c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
-            )
-            .expect("v4096")
+            decode_array::<32>(b"c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a").expect("v4096")
         );
 
         let mut dk40 = [0u8; 40];
-        pbkdf2_hmac_sha256(
-            b"passwordPASSWORDpassword",
-            b"saltSALTsaltSALTsaltSALTsaltSALTsalt",
-            4096,
-            &mut dk40,
-        )
-        .expect("long");
+        pbkdf2_hmac_sha256(b"passwordPASSWORDpassword", b"saltSALTsaltSALTsaltSALTsaltSALTsalt", 4096, &mut dk40)
+            .expect("long");
         assert_eq!(
             dk40,
             decode_array::<40>(
@@ -1085,14 +1146,8 @@ mod tests {
             .expect("vlong")
         );
 
-        assert_eq!(
-            pbkdf2_hmac_sha256(b"password", b"salt", 0, &mut dk),
-            Err(Pbkdf2Error::ZeroIterations)
-        );
-        assert_eq!(
-            pbkdf2_hmac_sha256(b"password", b"salt", 1, &mut []),
-            Err(Pbkdf2Error::EmptyOutput)
-        );
+        assert_eq!(pbkdf2_hmac_sha256(b"password", b"salt", 0, &mut dk), Err(Pbkdf2Error::ZeroIterations));
+        assert_eq!(pbkdf2_hmac_sha256(b"password", b"salt", 1, &mut []), Err(Pbkdf2Error::EmptyOutput));
     }
 
     #[test]
@@ -1139,8 +1194,9 @@ mod tests {
             let tag_pos = pt_len + tape.index(TAG_LEN, "tag_pos");
             let tag_bit = 1u8 << u8::try_from(tape.below(8, "tag_bit")).unwrap_or(0);
             bad_tag_ct.as_mut_slice()[tag_pos] ^= tag_bit;
-            let bad_tag_result = with alloc = h.alloc() { aead.decrypt_in(nonce, aad.as_slice(), bad_tag_ct.as_slice()) }
-                .map(|v| v.drop_with(h.alloc()));
+            let bad_tag_result =
+                with alloc = h.alloc() { aead.decrypt_in(nonce, aad.as_slice(), bad_tag_ct.as_slice()) }
+                    .map(|v| v.drop_with(h.alloc()));
             assert_eq!(bad_tag_result, Err(CryptoError::Auth(AuthError)));
 
             // Flip 1 bit in ciphertext (when non-empty) -> must be refused and wiped.
@@ -1151,10 +1207,7 @@ mod tests {
                 let ct_pos = tape.index(pt_len, "ct_pos");
                 let ct_bit = 1u8 << u8::try_from(tape.below(8, "ct_bit")).unwrap_or(0);
                 ct_buf.as_mut_slice()[ct_pos] ^= ct_bit;
-                assert_eq!(
-                    aead.open_in_place(nonce, aad.as_slice(), ct_buf.as_mut_slice(), &tag),
-                    Err(AuthError)
-                );
+                assert_eq!(aead.open_in_place(nonce, aad.as_slice(), ct_buf.as_mut_slice(), &tag), Err(AuthError));
                 assert!(ct_buf.as_slice().iter().all(|&b| b == 0));
             }
 
@@ -1165,8 +1218,9 @@ mod tests {
                 let aad_pos = tape.index(aad_len, "aad_pos");
                 let aad_bit = 1u8 << u8::try_from(tape.below(8, "aad_bit")).unwrap_or(0);
                 bad_aad.as_mut_slice()[aad_pos] ^= aad_bit;
-                let bad_aad_result = with alloc = h.alloc() { aead.decrypt_in(nonce, bad_aad.as_slice(), sealed.as_slice()) }
-                    .map(|v| v.drop_with(h.alloc()));
+                let bad_aad_result =
+                    with alloc = h.alloc() { aead.decrypt_in(nonce, bad_aad.as_slice(), sealed.as_slice()) }
+                        .map(|v| v.drop_with(h.alloc()));
                 assert_eq!(bad_aad_result, Err(CryptoError::Auth(AuthError)));
             }
         });
@@ -1202,18 +1256,11 @@ mod tests {
             tampered_aad.extend_from_slice(aad.as_slice());
             tampered_aad.as_mut_slice()[0] ^= 0x80;
 
-            let verdict = aead.open_in_place_planted(
-                nonce,
-                tampered_aad.as_slice(),
-                check_buf.as_mut_slice(),
-                &tag,
-                plant,
-            );
+            let verdict =
+                aead.open_in_place_planted(nonce, tampered_aad.as_slice(), check_buf.as_mut_slice(), &tag, plant);
             if verdict.is_ok() {
                 return Err(Broke::Oracle(
-                    format_in!(h.alloc(), "accepted tampered AAD of length {aad_len}")
-                        .as_str()
-                        .into(),
+                    format_in!(h.alloc(), "accepted tampered AAD of length {aad_len}").as_str().into(),
                 ));
             }
             Ok(())
@@ -1224,27 +1271,20 @@ mod tests {
     fn xchacha20_poly1305_and_hchacha20_draft_vectors() {
         let h = heap();
         // draft-irtf-cfrg-xchacha-03 §2.2.1 HChaCha20 test vector
-        let key = blaze_hex::decode_array::<32>(
-            b"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-        )
-        .expect("key");
-        let nonce16 = blaze_hex::decode_array::<16>(b"000000090000004a0000000031415927")
-            .expect("nonce16");
-        let expected_subkey = blaze_hex::decode_array::<32>(
-            b"82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc",
-        )
-        .expect("subkey");
+        let key = blaze_hex::decode_array::<32>(b"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+            .expect("key");
+        let nonce16 = blaze_hex::decode_array::<16>(b"000000090000004a0000000031415927").expect("nonce16");
+        let expected_subkey =
+            blaze_hex::decode_array::<32>(b"82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc")
+                .expect("subkey");
         assert_eq!(hchacha20(&key, &nonce16), expected_subkey);
 
         // draft-irtf-cfrg-xchacha-03 §A.3.1 XChaCha20-Poly1305 AEAD vector
-        let aead_key = blaze_hex::decode_array::<32>(
-            b"808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
-        )
-        .expect("aead_key");
-        let nonce24 = blaze_hex::decode_array::<24>(
-            b"404142434445464748494a4b4c4d4e4f5051525354555657",
-        )
-        .expect("nonce24");
+        let aead_key =
+            blaze_hex::decode_array::<32>(b"808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+                .expect("aead_key");
+        let nonce24 =
+            blaze_hex::decode_array::<24>(b"404142434445464748494a4b4c4d4e4f5051525354555657").expect("nonce24");
         let aad = blaze_hex::decode_array::<12>(b"50515253c0c1c2c3c4c5c6c7").expect("aad");
         let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
         let expected_ct = blaze_hex::decode_in(
@@ -1252,14 +1292,12 @@ mod tests {
             h.alloc(),
         )
         .expect("ct");
-        let expected_tag = blaze_hex::decode_array::<16>(b"c0875924c1c7987947deafd8780acf49")
-            .expect("tag");
+        let expected_tag = blaze_hex::decode_array::<16>(b"c0875924c1c7987947deafd8780acf49").expect("tag");
 
         let x = XChaCha20Poly1305::new(aead_key);
-        let sealed = LinearGuard::new(
-            with alloc = h.alloc() { x.encrypt_in(nonce24, &aad, pt) }.expect("seal"),
-            |v| v.drop_with(h.alloc()),
-        );
+        let sealed = LinearGuard::new(with alloc = h.alloc() { x.encrypt_in(nonce24, &aad, pt) }.expect("seal"), |v| {
+            v.drop_with(h.alloc())
+        });
         assert_eq!(&sealed.as_slice()[..pt.len()], expected_ct.as_slice());
         assert_eq!(&sealed.as_slice()[pt.len()..], &expected_tag);
         let opened = LinearGuard::new(
@@ -1272,33 +1310,21 @@ mod tests {
     #[test]
     fn rfc7748_x25519_vectors_and_commutativity() {
         // RFC 7748 §5.2 Vector 1
-        let s1 = blaze_hex::decode_array::<32>(
-            b"a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4",
-        )
-        .expect("s1");
-        let u1 = blaze_hex::decode_array::<32>(
-            b"e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c",
-        )
-        .expect("u1");
-        let out1 = blaze_hex::decode_array::<32>(
-            b"c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552",
-        )
-        .expect("out1");
+        let s1 = blaze_hex::decode_array::<32>(b"a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+            .expect("s1");
+        let u1 = blaze_hex::decode_array::<32>(b"e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+            .expect("u1");
+        let out1 = blaze_hex::decode_array::<32>(b"c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+            .expect("out1");
         assert_eq!(x25519(s1, u1), out1);
 
         // RFC 7748 §5.2 Vector 2
-        let s2 = blaze_hex::decode_array::<32>(
-            b"4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d",
-        )
-        .expect("s2");
-        let u2 = blaze_hex::decode_array::<32>(
-            b"e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493",
-        )
-        .expect("u2");
-        let out2 = blaze_hex::decode_array::<32>(
-            b"95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957",
-        )
-        .expect("out2");
+        let s2 = blaze_hex::decode_array::<32>(b"4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")
+            .expect("s2");
+        let u2 = blaze_hex::decode_array::<32>(b"e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")
+            .expect("u2");
+        let out2 = blaze_hex::decode_array::<32>(b"95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")
+            .expect("out2");
         assert_eq!(x25519(s2, u2), out2);
 
         // RFC 7748 §5.2 1,000-iteration test
@@ -1309,33 +1335,27 @@ mod tests {
             u = k;
             k = next;
         }
-        let expected_1000 = blaze_hex::decode_array::<32>(
-            b"684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51",
-        )
-        .expect("1000");
+        let expected_1000 =
+            blaze_hex::decode_array::<32>(b"684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51")
+                .expect("1000");
         assert_eq!(k, expected_1000);
 
         // RFC 7748 §6.1 Alice/Bob DH key agreement
-        let alice_priv = blaze_hex::decode_array::<32>(
-            b"77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
-        )
-        .expect("a_priv");
-        let alice_pub_expected = blaze_hex::decode_array::<32>(
-            b"8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
-        )
-        .expect("a_pub");
-        let bob_priv = blaze_hex::decode_array::<32>(
-            b"5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
-        )
-        .expect("b_priv");
-        let bob_pub_expected = blaze_hex::decode_array::<32>(
-            b"de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
-        )
-        .expect("b_pub");
-        let shared_expected = blaze_hex::decode_array::<32>(
-            b"4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
-        )
-        .expect("shared");
+        let alice_priv =
+            blaze_hex::decode_array::<32>(b"77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+                .expect("a_priv");
+        let alice_pub_expected =
+            blaze_hex::decode_array::<32>(b"8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+                .expect("a_pub");
+        let bob_priv =
+            blaze_hex::decode_array::<32>(b"5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+                .expect("b_priv");
+        let bob_pub_expected =
+            blaze_hex::decode_array::<32>(b"de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+                .expect("b_pub");
+        let shared_expected =
+            blaze_hex::decode_array::<32>(b"4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+                .expect("shared");
 
         let alice_pub = x25519_public_key(alice_priv);
         let bob_pub = x25519_public_key(bob_priv);
@@ -1389,21 +1409,18 @@ mod tests {
         // PSK defense-in-depth mixing: matching PSK & domain agree; wrong PSK or domain diverges.
         let psk = recommended::PreSharedKey::from_bytes([0x5au8; 32]);
         let domain = b"bstd-crypto-psk-test-v1";
-        let (psk_ct, psk_ss_enc) =
-            recommended::encapsulate_with_psk(&pk, rand, &psk, domain).expect("encaps with psk");
-        let psk_ss_dec = recommended::decapsulate_with_psk(&sk, &psk_ct, &psk, domain)
-            .expect("decaps with psk");
+        let (psk_ct, psk_ss_enc) = recommended::encapsulate_with_psk(&pk, rand, &psk, domain).expect("encaps with psk");
+        let psk_ss_dec = recommended::decapsulate_with_psk(&sk, &psk_ct, &psk, domain).expect("decaps with psk");
         assert_eq!(psk_ss_enc, psk_ss_dec);
         assert_ne!(psk_ss_enc, ss_enc);
 
         let wrong_psk = recommended::PreSharedKey::from_bytes([0x5bu8; 32]);
-        let ss_wrong_psk = recommended::decapsulate_with_psk(&sk, &psk_ct, &wrong_psk, domain)
-            .expect("decaps wrong psk");
+        let ss_wrong_psk =
+            recommended::decapsulate_with_psk(&sk, &psk_ct, &wrong_psk, domain).expect("decaps wrong psk");
         assert_ne!(psk_ss_enc, ss_wrong_psk);
 
         let ss_wrong_domain =
-            recommended::decapsulate_with_psk(&sk, &psk_ct, &psk, b"other-domain")
-                .expect("decaps wrong domain");
+            recommended::decapsulate_with_psk(&sk, &psk_ct, &psk, b"other-domain").expect("decaps wrong domain");
         assert_ne!(psk_ss_enc, ss_wrong_domain);
     }
 
@@ -1427,10 +1444,7 @@ mod tests {
             vk.verify(b"blaze post-quantum release manifest v2", ctx, &sig_rt),
             Err(slh_dsa::SlhDsaError::VerificationFailed)
         );
-        assert_eq!(
-            vk.verify(msg, b"wrong-ctx", &sig_rt),
-            Err(slh_dsa::SlhDsaError::VerificationFailed)
-        );
+        assert_eq!(vk.verify(msg, b"wrong-ctx", &sig_rt), Err(slh_dsa::SlhDsaError::VerificationFailed));
         let mut bad_sig_bytes = *sig.as_bytes();
         bad_sig_bytes[0] ^= 0x80;
         let bad_sig = recommended::HashSignature::from_bytes(&bad_sig_bytes).expect("bad sig");
@@ -1448,14 +1462,8 @@ mod tests {
 
         // Even with a valid SLH-DSA signature over the shared digest, an invalid Ed25519
         // component must fail verification (both classical and hash-based components required).
-        let hvk = recommended::HybridVerifyingKey {
-            ed25519: [0u8; 32],
-            slh_dsa: *slh_kp.public_key(),
-        };
-        let hsig = recommended::HybridSignature {
-            ed25519: [0u8; 64],
-            slh_dsa: valid_slh_sig,
-        };
+        let hvk = recommended::HybridVerifyingKey { ed25519: [0u8; 32], slh_dsa: *slh_kp.public_key() };
+        let hsig = recommended::HybridSignature { ed25519: [0u8; 64], slh_dsa: valid_slh_sig };
         assert_eq!(hvk.verify(msg, ctx, &hsig), Err(hybrid::HybridSignError::Ed25519Invalid));
     }
 }

@@ -96,12 +96,7 @@ impl<'a> WorldRef<'a> {
     }
 
     /// Register a native reactive template at `path`.
-    pub fn define_template(
-        self,
-        path: &str,
-        props: &'static [PropDef],
-        apply: TemplateApplyFn,
-    ) -> EntityView<'a> {
+    pub fn define_template(self, path: &str, props: &'static [PropDef], apply: TemplateApplyFn) -> EntityView<'a> {
         if path.as_bytes().contains(&0) {
             record_error(-1, "template path contains NUL");
             return EntityView::new(self.core, EcsEntity::NULL);
@@ -160,11 +155,7 @@ impl<'a> WorldRef<'a> {
 
     /// Subscribe to live updates of mutable variable `name`.
     pub fn on_var_changed(self, name: &str, f: impl FnMut(WorldRef<'_>) + 'static) {
-        self.core.borrow_mut()
-            .var_listeners
-            .entry(name.to_owned())
-            .or_default()
-            .push(Box::new(f));
+        self.core.borrow_mut().var_listeners.entry(name.to_owned()).or_default().push(Box::new(f));
     }
 
     #[must_use]
@@ -178,16 +169,13 @@ impl<'a> WorldRef<'a> {
         if path.as_bytes().contains(&0) {
             return None;
         }
-        self.core.borrow()
-            .lookup_path(path)
-            .map(|id| EntityView::new(self.core, id))
+        self.core.borrow().lookup_path(path).map(|id| EntityView::new(self.core, id))
     }
 
     /// Look up entity at `path`, returning a null entity view when absent.
     #[must_use]
     pub fn lookup(self, path: &str) -> EntityView<'a> {
-        self.try_lookup(path)
-            .unwrap_or(EntityView::new(self.core, EcsEntity::NULL))
+        self.try_lookup(path).unwrap_or(EntityView::new(self.core, EcsEntity::NULL))
     }
 
     /// Register component `T` (idempotent).
@@ -262,10 +250,7 @@ impl<'a> WorldRef<'a> {
     }
 
     /// Serve a Blaze ECS Explorer HTTP request directly against the underlying `blaze_ecs::World`.
-    pub fn handle_explorer_http(
-        self,
-        raw_http: &[u8],
-    ) -> Result<cap::Vec<u8>, AllocFailure> using alloc: Alloc<'_> {
+    pub fn handle_explorer_http(self, raw_http: &[u8]) -> Result<cap::Vec<u8>, AllocFailure> using alloc: Alloc<'_> {
         if let Err(reject) = validate_explorer_http(raw_http) {
             return explorer_reject_response(reject);
         }
@@ -655,9 +640,7 @@ impl<R> Get<R> for WorldRef<'_> {
     }
 
     fn get<Q: Access>(self, f: impl FnOnce(Q::Out<'_>) -> R) -> R {
-        let ent = Q::resolved(&mut self.core.borrow_mut())
-            .as_entity()
-            .unwrap_or(EcsEntity::NULL);
+        let ent = Q::resolved(&mut self.core.borrow_mut()).as_entity().unwrap_or(EcsEntity::NULL);
         EntityView::new(self.core, ent).get::<Q>(f)
     }
 }
@@ -688,11 +671,8 @@ enum ExplorerReject {
     HeadersTooLarge(&'static str),
 }
 
-fn explorer_http_error(
-    status: u16,
-    reason: &'static str,
-    message: &'static str,
-) -> Result<cap::Vec<u8>, AllocFailure> using alloc: Alloc<'_> {
+fn explorer_http_error(status: u16, reason: &'static str, message: &'static str) -> Result<cap::Vec<u8>, AllocFailure>
+using alloc: Alloc<'_> {
     let body = format!("{{\"error\":\"{message}\"}}");
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\n\
@@ -797,9 +777,7 @@ fn json_value_contains_nul(value: &blaze_data::Value<Alloc<'_>>) -> bool {
         blaze_data::Value::Text(s) => s.as_str().as_bytes().contains(&0),
         blaze_data::Value::Bytes(b) => b.as_slice().contains(&0),
         blaze_data::Value::List(items) => items.iter().any(json_value_contains_nul),
-        blaze_data::Value::Map(map) => map
-            .iter()
-            .any(|(k, v)| k.as_bytes().contains(&0) || json_value_contains_nul(v)),
+        blaze_data::Value::Map(map) => map.iter().any(|(k, v)| k.as_bytes().contains(&0) || json_value_contains_nul(v)),
         blaze_data::Value::Null
         | blaze_data::Value::Bool(_)
         | blaze_data::Value::Int(_)
@@ -809,9 +787,7 @@ fn json_value_contains_nul(value: &blaze_data::Value<Alloc<'_>>) -> bool {
 
 fn validate_explorer_http(raw: &[u8]) -> Result<(), ExplorerReject> using alloc: Alloc<'_> {
     let (header_end, body_start) = find_explorer_header_end(raw)?;
-    let header_bytes = raw
-        .get(..header_end)
-        .ok_or(ExplorerReject::BadRequest("malformed HTTP header bounds"))?;
+    let header_bytes = raw.get(..header_end).ok_or(ExplorerReject::BadRequest("malformed HTTP header bounds"))?;
 
     for (idx, &b) in header_bytes.iter().enumerate() {
         if b == 0 {
@@ -1014,10 +990,8 @@ mod tests {
         let ok = run_explorer(&world, b"GET /api/world HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"));
 
-        let created = run_explorer(
-            &world,
-            b"POST /api/entity HTTP/1.1\r\nContent-Length: 16\r\n\r\n{\"name\":\"Probe\"}",
-        );
+        let created =
+            run_explorer(&world, b"POST /api/entity HTTP/1.1\r\nContent-Length: 16\r\n\r\n{\"name\":\"Probe\"}");
         assert!(created.starts_with("HTTP/1.1 201 Created\r\n"));
 
         // 414 URI Too Long (target and query bounds).
@@ -1025,10 +999,7 @@ mod tests {
         let res_414_target = run_explorer(&world, long_target.as_bytes());
         assert!(res_414_target.starts_with("HTTP/1.1 414 URI Too Long\r\n"));
 
-        let long_query = format!(
-            "GET /api/query?with={} HTTP/1.1\r\n\r\n",
-            "a".repeat(MAX_EXPLORER_QUERY_BYTES + 1)
-        );
+        let long_query = format!("GET /api/query?with={} HTTP/1.1\r\n\r\n", "a".repeat(MAX_EXPLORER_QUERY_BYTES + 1));
         let res_414_query = run_explorer(&world, long_query.as_bytes());
         assert!(res_414_query.starts_with("HTTP/1.1 414 URI Too Long\r\n"));
 
@@ -1041,10 +1012,8 @@ mod tests {
         let res_431_count = run_explorer(&world, many_headers.as_bytes());
         assert!(res_431_count.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"));
 
-        let huge_header = format!(
-            "GET /api/world HTTP/1.1\r\nX-Pad: {}\r\n\r\n",
-            "a".repeat(MAX_EXPLORER_HEADER_BYTES + 16)
-        );
+        let huge_header =
+            format!("GET /api/world HTTP/1.1\r\nX-Pad: {}\r\n\r\n", "a".repeat(MAX_EXPLORER_HEADER_BYTES + 16));
         let res_431_bytes = run_explorer(&world, huge_header.as_bytes());
         assert!(res_431_bytes.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"));
 
@@ -1054,10 +1023,7 @@ mod tests {
         assert!(res_413_overflow.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
 
         let big_body = " ".repeat(MAX_EXPLORER_BODY_BYTES + 1);
-        let huge_payload = format!(
-            "POST /api/entity HTTP/1.1\r\nContent-Length: {}\r\n\r\n{big_body}",
-            big_body.len()
-        );
+        let huge_payload = format!("POST /api/entity HTTP/1.1\r\nContent-Length: {}\r\n\r\n{big_body}", big_body.len());
         let res_413_body = run_explorer(&world, huge_payload.as_bytes());
         assert!(res_413_body.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
     }
@@ -1100,10 +1066,8 @@ mod tests {
         );
         assert!(dup_resp.contains("invalid JSON body"));
 
-        let nul_json_resp = run_explorer(
-            &world,
-            b"POST /api/entity HTTP/1.1\r\nContent-Length: 18\r\n\r\n{\"name\":\"a\\u0000\"}",
-        );
+        let nul_json_resp =
+            run_explorer(&world, b"POST /api/entity HTTP/1.1\r\nContent-Length: 18\r\n\r\n{\"name\":\"a\\u0000\"}");
         assert!(nul_json_resp.contains("JSON body contains NUL"));
     }
 

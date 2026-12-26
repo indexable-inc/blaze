@@ -4,8 +4,8 @@ use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
 
 use crate::{
-    ApiError, EntityId, EntityKind, EntityMeta, MAX_ENTITIES, MAX_SYMBOLS, PUA_END, PUA_START,
-    ServerMeta, SymbolRecord, SymbolSource, format_u64_pair, formatted, is_valid_symbol_name, protocol,
+    ApiError, EntityId, EntityKind, EntityMeta, MAX_ENTITIES, MAX_SYMBOLS, PUA_END, PUA_START, ServerMeta,
+    SymbolRecord, SymbolSource, format_u64_pair, formatted, is_valid_symbol_name, protocol,
 };
 
 // Keep the bitmap length derived from the public u32 bounds in const context.
@@ -71,9 +71,7 @@ impl TermRegistry<'_> {
 
 impl PartialEq for TermRegistry<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.revision == other.revision
-            && self.symbols() == other.symbols()
-            && self.entities() == other.entities()
+        self.revision == other.revision && self.symbols() == other.symbols() && self.entities() == other.entities()
     }
 }
 
@@ -172,10 +170,9 @@ impl<'a> TermRegistry<'a> {
             }
             None => match existing {
                 Some((_, symbol)) => symbol.codepoint,
-                None => self.lowest_unused_codepoint().ok_or_else(|| ApiError::CapacityExceeded {
-                    kind: "pua_codepoints",
-                    max: PUA_SPAN,
-                })?,
+                None => self
+                    .lowest_unused_codepoint()
+                    .ok_or_else(|| ApiError::CapacityExceeded { kind: "pua_codepoints", max: PUA_SPAN })?,
             },
         };
 
@@ -188,24 +185,22 @@ impl<'a> TermRegistry<'a> {
         } else {
             with alloc = storage { source.try_clone_in() }.map_err(ApiError::Allocation)?
         };
-        let record = SymbolRecord {
-            name: LinearGuard::dismiss(name),
-            codepoint,
-            width_cells,
-            source,
-            revision: record_rev,
-        };
+        let record =
+            SymbolRecord { name: LinearGuard::dismiss(name), codepoint, width_cells, source, revision: record_rev };
 
         let record = LinearGuard::new(record, |r| r.drop_with(storage));
         let old = existing.map_or(0, |(_, s)| protocol::symbol_bytes(s));
-        let bytes = self.record_bytes.checked_sub(old).ok_or_else(|| ApiError::InvalidField {
-            field: "symbols", reason: String::from_str("inconsistent symbol byte count"),
-        })?.saturating_add(protocol::symbol_bytes(&record));
+        let bytes = self
+            .record_bytes
+            .checked_sub(old)
+            .ok_or_else(|| ApiError::InvalidField {
+                field: "symbols",
+                reason: String::from_str("inconsistent symbol byte count"),
+            })?
+            .saturating_add(protocol::symbol_bytes(&record));
         let count = self.symbols().len().saturating_add(usize::from(existing_idx.is_none()));
         validate_snapshot_size(record_rev, bytes, count, self.entities().len())?;
-        let missing = || ApiError::InvalidField {
-            field: "symbols", reason: String::from_str("missing symbol slot"),
-        };
+        let missing = || ApiError::InvalidField { field: "symbols", reason: String::from_str("missing symbol slot") };
         let symbols = &mut self.records.symbols;
         let result = match existing_idx {
             Some(idx) => {
@@ -241,19 +236,16 @@ impl<'a> TermRegistry<'a> {
 
     /// Bind or update metadata for an entity identified by `(meta.id.kind, meta.id.id)`.
     /// Supply the allocator of `meta`. Errors also belong to that allocator.
-    pub fn bind_entity(
-        &mut self,
-        #[blaze::consumes] meta: EntityMeta,
-    ) -> Result<&EntityMeta, ApiError> using alloc: Alloc<'_> {
+    pub fn bind_entity(&mut self, #[blaze::consumes] meta: EntityMeta) -> Result<&EntityMeta, ApiError>
+    using alloc: Alloc<'_> {
         let meta = LinearGuard::new(meta, |m| m.drop_with(alloc));
         if meta.id.id.is_empty() {
-            return Err(ApiError::InvalidField {
-                field: "id",
-                reason: String::from_str("entity id must not be empty"),
-            });
+            return Err(ApiError::InvalidField { field: "id", reason: String::from_str("entity id must not be empty") });
         }
 
-        let existing = self.records.entities
+        let existing = self
+            .records
+            .entities
             .iter()
             .enumerate()
             .find(|(_, e)| e.id.kind == meta.id.kind && e.id.id.as_str() == meta.id.id.as_str());
@@ -274,14 +266,17 @@ impl<'a> TermRegistry<'a> {
         with alloc = storage { normalize_attrs(&mut stored.attrs) }.map_err(ApiError::Allocation)?;
         stored.revision = revision;
         let old = existing.map_or(0, |(_, e)| protocol::entity_bytes(e));
-        let bytes = self.record_bytes.checked_sub(old).ok_or_else(|| ApiError::InvalidField {
-            field: "entities", reason: String::from_str("inconsistent entity byte count"),
-        })?.saturating_add(protocol::entity_bytes(&stored));
+        let bytes = self
+            .record_bytes
+            .checked_sub(old)
+            .ok_or_else(|| ApiError::InvalidField {
+                field: "entities",
+                reason: String::from_str("inconsistent entity byte count"),
+            })?
+            .saturating_add(protocol::entity_bytes(&stored));
         let count = self.entities().len().saturating_add(usize::from(existing_idx.is_none()));
         validate_snapshot_size(revision, bytes, self.symbols().len(), count)?;
-        let missing = || ApiError::InvalidField {
-            field: "entities", reason: String::from_str("missing entity slot"),
-        };
+        let missing = || ApiError::InvalidField { field: "entities", reason: String::from_str("missing entity slot") };
         let entities = &mut self.records.entities;
         let result = match existing_idx {
             Some(idx) => {
@@ -302,10 +297,8 @@ impl<'a> TermRegistry<'a> {
 
     /// Remove a bound entity by `(kind, id)`. Returns `true` if it existed.
     pub fn unbind_entity(&mut self, kind: EntityKind, id: &str) -> bool {
-        let Some((idx, record)) = self.records.entities
-            .iter()
-            .enumerate()
-            .find(|(_, e)| e.id.kind == kind && e.id.id.as_str() == id)
+        let Some((idx, record)) =
+            self.records.entities.iter().enumerate().find(|(_, e)| e.id.kind == kind && e.id.id.as_str() == id)
         else {
             return false;
         };
@@ -320,22 +313,12 @@ impl<'a> TermRegistry<'a> {
     }
 
     /// Handle a JSON-RPC request frame. Returns `(json_response, mutated)`. Never panics.
-    pub fn apply_json(
-        &mut self,
-        raw: &[u8],
-        meta: ServerMeta<'_>,
-        alloc: Alloc<'a>,
-    ) -> (String, bool) {
+    pub fn apply_json(&mut self, raw: &[u8], meta: ServerMeta<'_>, alloc: Alloc<'a>) -> (String, bool) {
         with alloc = alloc { protocol::apply_json(self, raw, meta) }
     }
 
     /// Handle an inbound OSC 7770 payload (JSON or compact `;`-separated `k=v` shorthand).
-    pub fn apply_osc_7770(
-        &mut self,
-        payload: &[u8],
-        meta: ServerMeta<'_>,
-        alloc: Alloc<'a>,
-    ) -> crate::OscOutcome {
+    pub fn apply_osc_7770(&mut self, payload: &[u8], meta: ServerMeta<'_>, alloc: Alloc<'a>) -> crate::OscOutcome {
         with alloc = alloc { protocol::apply_osc_7770(self, payload, meta) }
     }
 
@@ -418,17 +401,14 @@ impl<'a> TermRegistry<'a> {
 
 // Each live record reserves one future deletion. Removing a record always
 // frees more space than the possible extra decimal digit of the revision.
-fn validate_snapshot_size(
-    revision: u64,
-    bytes: usize,
-    symbols: usize,
-    entities: usize,
-) -> Result<(), ApiError> using alloc: Alloc<'_> {
-    let live = symbols.checked_add(entities).and_then(|n| u64::try_from(n).ok())
-        .ok_or_else(|| ApiError::InvalidField {
+fn validate_snapshot_size(revision: u64, bytes: usize, symbols: usize, entities: usize) -> Result<(), ApiError>
+using alloc: Alloc<'_> {
+    let live = symbols.checked_add(entities).and_then(|n| u64::try_from(n).ok()).ok_or_else(|| {
+        ApiError::InvalidField {
             field: "revision",
             reason: String::from_str("live record count exceeds revision range"),
-        })?;
+        }
+    })?;
     if revision.checked_add(live).is_none() {
         return Err(ApiError::InvalidField {
             field: "revision",
@@ -451,9 +431,8 @@ fn normalize_attrs(attrs: &mut Vec<(String, String)>) -> Result<(), AllocFailure
     // Reserve before moving pairs, then drop the references before their backing buffer.
     let output = LinearGuard::new(Vec::try_with_capacity(attrs.len())?, |v| v.drop_with_alloc_elems(alloc));
     let order = Vec::try_with_capacity(attrs.len())?;
-    let mut input = LinearGuard::new(replace_linear(attrs, LinearGuard::dismiss(output)), |v| {
-        v.drop_with_alloc_elems(alloc)
-    });
+    let mut input =
+        LinearGuard::new(replace_linear(attrs, LinearGuard::dismiss(output)), |v| v.drop_with_alloc_elems(alloc));
     let mut order = LinearGuard::new(order, |v| v.drop_with(alloc));
     for entry in input.iter_mut().enumerate() {
         order.push(entry);
@@ -467,9 +446,7 @@ fn normalize_attrs(attrs: &mut Vec<(String, String)>) -> Result<(), AllocFailure
     Ok(())
 }
 
-pub(crate) fn validate_symbol_source(
-    source: &SymbolSource,
-) -> Result<(), ApiError> using alloc: Alloc<'_> {
+pub(crate) fn validate_symbol_source(source: &SymbolSource) -> Result<(), ApiError> using alloc: Alloc<'_> {
     match source {
         SymbolSource::Svg { markup, .. } => {
             if markup.as_str().trim().is_empty() {
@@ -492,9 +469,7 @@ pub(crate) fn validate_symbol_source(
             }
             Ok(())
         }
-        SymbolSource::Png { data_b64 } => {
-            validate_standard_base64(data_b64.as_str(), "data_b64")
-        }
+        SymbolSource::Png { data_b64 } => validate_standard_base64(data_b64.as_str(), "data_b64"),
         SymbolSource::Text { text } => {
             if text.is_empty() {
                 return Err(ApiError::InvalidField {
@@ -508,10 +483,8 @@ pub(crate) fn validate_symbol_source(
 }
 
 /// Zero-allocation canonical base64 validation using `blaze_base64::STANDARD`.
-pub(crate) fn validate_standard_base64(
-    input: &str,
-    field: &'static str,
-) -> Result<(), ApiError> using alloc: Alloc<'_> {
+pub(crate) fn validate_standard_base64(input: &str, field: &'static str) -> Result<(), ApiError> using alloc: Alloc<'_>
+{
     let bytes = input.as_bytes();
     if bytes.len() % 4 != 0 {
         return Err(ApiError::InvalidBase64 {
@@ -521,17 +494,13 @@ pub(crate) fn validate_standard_base64(
     }
 
     let [prefix @ .., a, b, c, d] = bytes else {
-        return Err(ApiError::InvalidBase64 {
-            field,
-            reason: String::from_str("base64 payload must not be empty"),
-        });
+        return Err(ApiError::InvalidBase64 { field, reason: String::from_str("base64 payload must not be empty") });
     };
     let tail = [*a, *b, *c, *d];
     let mut scratch = [0u8; 48];
     let mut offset = 0usize;
     for chunk in prefix.chunks(64) {
-        if let Err(err) = blaze_base64::STANDARD_NO_PAD.decode_into(chunk, &mut scratch)
-        {
+        if let Err(err) = blaze_base64::STANDARD_NO_PAD.decode_into(chunk, &mut scratch) {
             return Err(ApiError::InvalidBase64 {
                 field,
                 reason: formatted(format_args!("{err} (chunk offset {offset})")),
@@ -561,7 +530,8 @@ pub(crate) fn resolve_entity_id(
         if let (EntityKind::File, Some(d), Some(i)) = (kind, dev, ino) {
             let mut buf = [0; 48];
             let expected = format_u64_pair(d, i, &mut buf).ok_or_else(|| ApiError::InvalidField {
-                field: "id", reason: String::from_str("cannot format dev:ino"),
+                field: "id",
+                reason: String::from_str("cannot format dev:ino"),
             })?;
             if id.map_or(false, |raw| raw != expected) {
                 return Err(ApiError::InvalidField {
@@ -576,9 +546,8 @@ pub(crate) fn resolve_entity_id(
             reason: String::from_str("dev and ino must occur together on file entities"),
         });
     }
-    let raw = id.filter(|s| !s.is_empty()).ok_or_else(|| ApiError::InvalidField {
-        field: "id",
-        reason: String::from_str("missing or empty id"),
-    })?;
+    let raw = id
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::InvalidField { field: "id", reason: String::from_str("missing or empty id") })?;
     Ok(EntityId { kind, id: String::try_from_str(raw).map_err(ApiError::Allocation)? })
 }

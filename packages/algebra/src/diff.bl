@@ -57,10 +57,7 @@ impl Dual {
 
     #[inline]
     pub fn mul(self, rhs: Self) -> Self {
-        Self {
-            val: self.val * rhs.val,
-            deriv: self.deriv * rhs.val + self.val * rhs.deriv,
-        }
+        Self { val: self.val * rhs.val, deriv: self.deriv * rhs.val + self.val * rhs.deriv }
     }
 
     #[inline]
@@ -75,11 +72,7 @@ impl Dual {
     pub fn pow(self, exp: Self) -> Self {
         let val = blaze_math::pow(self.val, exp.val);
         let deriv = if exp.deriv == 0.0 {
-            if exp.val == 0.0 {
-                0.0
-            } else {
-                exp.val * blaze_math::pow(self.val, exp.val - 1.0) * self.deriv
-            }
+            if exp.val == 0.0 { 0.0 } else { exp.val * blaze_math::pow(self.val, exp.val - 1.0) * self.deriv }
         } else {
             val * (exp.deriv * blaze_math::ln(self.val) + exp.val * self.deriv / self.val)
         };
@@ -88,27 +81,18 @@ impl Dual {
 
     #[inline]
     pub fn sin(self) -> Self {
-        Self {
-            val: blaze_math::sin(self.val),
-            deriv: blaze_math::cos(self.val) * self.deriv,
-        }
+        Self { val: blaze_math::sin(self.val), deriv: blaze_math::cos(self.val) * self.deriv }
     }
 
     #[inline]
     pub fn cos(self) -> Self {
-        Self {
-            val: blaze_math::cos(self.val),
-            deriv: -blaze_math::sin(self.val) * self.deriv,
-        }
+        Self { val: blaze_math::cos(self.val), deriv: -blaze_math::sin(self.val) * self.deriv }
     }
 
     #[inline]
     pub fn tan(self) -> Self {
         let c = blaze_math::cos(self.val);
-        Self {
-            val: blaze_math::tan(self.val),
-            deriv: self.deriv / (c * c),
-        }
+        Self { val: blaze_math::tan(self.val), deriv: self.deriv / (c * c) }
     }
 
     #[inline]
@@ -119,10 +103,7 @@ impl Dual {
 
     #[inline]
     pub fn ln(self) -> Self {
-        Self {
-            val: blaze_math::ln(self.val),
-            deriv: self.deriv / self.val,
-        }
+        Self { val: blaze_math::ln(self.val), deriv: self.deriv / self.val }
     }
 
     #[inline]
@@ -173,11 +154,7 @@ pub fn eval_dual<A: Allocator + Copy>(
     with alloc = storage.handle() {
         let mut cache = filled_table::<Option<Dual>>(n, None)?;
         let get_d = |cache: &[Option<Dual>], e: ExprId| -> Dual {
-            cache
-                .get(u32_to_usize(e.0))
-                .copied()
-                .flatten()
-                .unwrap_or(Dual::constant(f64::NAN))
+            cache.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(Dual::constant(f64::NAN))
         };
         // State: 0 = visit, 1 = evaluate op (or select condition), 2 = finalize select branch.
         let mut stack = cap::Vec::<(ExprId, u8)>::new();
@@ -196,9 +173,8 @@ pub fn eval_dual<A: Allocator + Copy>(
                         }
                     }
                     Op::Var(v) => {
-                        let val = *env
-                            .get(u32_to_usize(v.0))
-                            .ok_or(AlgebraError::UnknownVar { var: v, env_len: env.len() })?;
+                        let val =
+                            *env.get(u32_to_usize(v.0)).ok_or(AlgebraError::UnknownVar { var: v, env_len: env.len() })?;
                         if let Some(slot) = cache.get_mut(idx) {
                             *slot = Some(Dual::var(val, if v == wrt { 1.0 } else { 0.0 }));
                         }
@@ -214,26 +190,22 @@ pub fn eval_dual<A: Allocator + Copy>(
                     | Op::Abs(a) => {
                         stack.push((id, 1));
                         stack.push((a, 0));
-                    },
-                    Op::Add(a, b)
-                    | Op::Sub(a, b)
-                    | Op::Mul(a, b)
-                    | Op::Div(a, b)
-                    | Op::Pow(a, b) => {
+                    }
+                    Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
                         stack.push((id, 1));
                         stack.push((b, 0));
                         stack.push((a, 0));
-                    },
+                    }
                     Op::Select(c, _, _) => {
                         stack.push((id, 1));
                         stack.push((c, 0));
-                    },
+                    }
                     Op::Fma(a, b, c) => {
                         stack.push((id, 1));
                         stack.push((c, 0));
                         stack.push((b, 0));
                         stack.push((a, 0));
-                    },
+                    }
                 }
                 continue;
             }
@@ -255,9 +227,8 @@ pub fn eval_dual<A: Allocator + Copy>(
             let d = match op {
                 Op::Const(bits) => Dual::constant(f64::from_bits(bits)),
                 Op::Var(v) => {
-                    let val = *env
-                        .get(u32_to_usize(v.0))
-                        .ok_or(AlgebraError::UnknownVar { var: v, env_len: env.len() })?;
+                    let val =
+                        *env.get(u32_to_usize(v.0)).ok_or(AlgebraError::UnknownVar { var: v, env_len: env.len() })?;
                     Dual::var(val, if v == wrt { 1.0 } else { 0.0 })
                 }
                 Op::Neg(a) => get_d(&cache, a).neg(),
@@ -285,11 +256,7 @@ pub fn eval_dual<A: Allocator + Copy>(
                     let dc = get_d(&cache, c);
                     Dual {
                         val: blaze_math::mul_add(da.val, db.val, dc.val),
-                        deriv: blaze_math::mul_add(
-                            da.deriv,
-                            db.val,
-                            blaze_math::mul_add(da.val, db.deriv, dc.deriv),
-                        ),
+                        deriv: blaze_math::mul_add(da.deriv, db.val, blaze_math::mul_add(da.val, db.deriv, dc.deriv)),
                     }
                 }
             };
@@ -301,20 +268,13 @@ pub fn eval_dual<A: Allocator + Copy>(
             .get(u32_to_usize(root.0))
             .copied()
             .flatten()
-            .map(|d| Dual {
-                val: crate::canonical_f64(d.val),
-                deriv: crate::canonical_f64(d.deriv),
-            })
+            .map(|d| Dual { val: crate::canonical_f64(d.val), deriv: crate::canonical_f64(d.deriv) })
             .ok_or(AlgebraError::InvalidExpr { expr: root, node_count: n })
     }
 }
 
 /// Compute the symbolic partial derivative `∂(root) / ∂(wrt)` over the shared DAG (memoized O(|V|)).
-pub fn diff<A: Allocator + Copy>(
-    g: &mut ExprGraph<A>,
-    root: ExprId,
-    wrt: VarId,
-) -> Result<ExprId, AlgebraError> {
+pub fn diff<A: Allocator + Copy>(g: &mut ExprGraph<A>, root: ExprId, wrt: VarId) -> Result<ExprId, AlgebraError> {
     diff_with_plant(g, root, wrt, AlgebraPlant::None)
 }
 
@@ -346,7 +306,13 @@ fn forward<A: Allocator + Copy>(
         cache.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(zero)
     };
     let add_terms = |g: &mut ExprGraph<A>, a: ExprId, b: ExprId| {
-        if a == zero { b } else if b == zero { a } else { g.add(a, b) }
+        if a == zero {
+            b
+        } else if b == zero {
+            a
+        } else {
+            g.add(a, b)
+        }
     };
     let mut stack = cap::Vec::<(ExprId, bool)>::new();
     stack.push((root, false));
@@ -371,25 +337,20 @@ fn forward<A: Allocator + Copy>(
                     stack.push((id, true));
                     stack.push((u, false));
                     continue;
-                },
-                Op::Add(u, v)
-                | Op::Sub(u, v)
-                | Op::Mul(u, v)
-                | Op::Div(u, v)
-                | Op::Select(_, u, v)
-                | Op::Pow(u, v) => {
+                }
+                Op::Add(u, v) | Op::Sub(u, v) | Op::Mul(u, v) | Op::Div(u, v) | Op::Select(_, u, v) | Op::Pow(u, v) => {
                     stack.push((id, true));
                     stack.push((v, false));
                     stack.push((u, false));
                     continue;
-                },
+                }
                 Op::Fma(a, b, c) => {
                     stack.push((id, true));
                     stack.push((c, false));
                     stack.push((b, false));
                     stack.push((a, false));
                     continue;
-                },
+                }
             }
         }
         let out = match op {
@@ -403,7 +364,11 @@ fn forward<A: Allocator + Copy>(
             | Op::Ln(u)
             | Op::Sqrt(u)
             | Op::Tanh(u)
-            | Op::Abs(u) if get_d(cache.as_slice(), u) == zero => zero,
+            | Op::Abs(u)
+                if get_d(cache.as_slice(), u) == zero =>
+            {
+                zero
+            }
             Op::Neg(u) => {
                 let du = get_d(cache.as_slice(), u);
                 g.neg(du)
@@ -416,7 +381,13 @@ fn forward<A: Allocator + Copy>(
             Op::Sub(u, v) => {
                 let du = get_d(cache.as_slice(), u);
                 let dv = get_d(cache.as_slice(), v);
-                if dv == zero { du } else if du == zero { g.neg(dv) } else { g.sub(du, dv) }
+                if dv == zero {
+                    du
+                } else if du == zero {
+                    g.neg(dv)
+                } else {
+                    g.sub(du, dv)
+                }
             }
             Op::Mul(u, v) | Op::Fma(u, v, _) => {
                 let du = get_d(cache.as_slice(), u);
@@ -444,11 +415,7 @@ fn forward<A: Allocator + Copy>(
                     if du == zero { zero } else { g.div(du, v) }
                 } else {
                     let t2 = g.mul(id, dv);
-                    let num = if plant == AlgebraPlant::WrongQuotientSign {
-                        g.add(du, t2)
-                    } else {
-                        g.sub(du, t2)
-                    };
+                    let num = if plant == AlgebraPlant::WrongQuotientSign { g.add(du, t2) } else { g.sub(du, t2) };
                     g.div(num, v)
                 }
             }
@@ -631,11 +598,7 @@ fn reverse_into<A: Allocator + Copy>(
         let guarded = if mask == always { contrib } else { g.select(mask, contrib, zero) };
         *slot = Some(match *slot {
             Some((prev, active)) if plant != AlgebraPlant::WrongReverseAdjointAccum => {
-                let either = if mask == always || active == always {
-                    always
-                } else {
-                    g.select(active, always, mask)
-                };
+                let either = if mask == always || active == always { always } else { g.select(active, always, mask) };
                 (g.add(prev, guarded), either)
             }
             None | Some(_) => (guarded, mask),
@@ -807,19 +770,15 @@ pub(super) fn collect_reachable_postorder<A: Allocator + Copy>(
             | Op::Sqrt(a)
             | Op::Tanh(a)
             | Op::Abs(a) => stack.push((a, false)),
-            Op::Add(a, b)
-            | Op::Sub(a, b)
-            | Op::Mul(a, b)
-            | Op::Div(a, b)
-            | Op::Pow(a, b) => {
+            Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
                 stack.push((b, false));
                 stack.push((a, false));
-            },
+            }
             Op::Select(c, t, e) | Op::Fma(c, t, e) => {
                 stack.push((e, false));
                 stack.push((t, false));
                 stack.push((c, false));
-            },
+            }
         }
     }
     Ok(())
@@ -837,7 +796,9 @@ pub fn jacobian<A: Allocator + Copy>(
         g.node(f)?;
     }
     let limit = usize::from_ne_bytes(isize::MAX.to_ne_bytes()) / core::mem::size_of::<ExprId>();
-    let cells = outputs.len().checked_mul(vars.len())
+    let cells = outputs
+        .len()
+        .checked_mul(vars.len())
         .filter(|&count| count <= limit)
         .ok_or(AlgebraError::SaturationBoundHit { limit })?;
     let mut out = cap::Vec::try_with_capacity(cells.min(crate::INITIAL_CAPACITY))
@@ -880,9 +841,7 @@ pub fn jvp<A: Allocator + Copy>(
     }
     let storage = Erased::new(g.alloc());
     with alloc = storage.handle() {
-        forward(g, root, AlgebraPlant::None, |g, v| {
-            seeds.get(&v).copied().unwrap_or_else(|| g.lit(0.0))
-        })
+        forward(g, root, AlgebraPlant::None, |g, v| seeds.get(&v).copied().unwrap_or_else(|| g.lit(0.0)))
     }
 }
 

@@ -7,7 +7,8 @@ pub type Error { Scan(blaze_rows::Error) | Query(blaze_delta::Error) }
 /// Apply the ordinary source planner first, including ordering and limits.
 /// A failed scan or allocation never publishes a partial answer.
 pub fn collect<S, P, T, A>(
-    move query: blaze_rows::Query<S, P>, move alloc: A,
+    move query: blaze_rows::Query<S, P>,
+    move alloc: A,
     move project: impl Fn(&S::Row) -> T,
 ) -> Result<blaze_delta::Bag<T, A>, Error>
 where
@@ -18,10 +19,12 @@ where
 {
     let mut rows = blaze_delta::Bag::new(alloc);
     let mut status = Ok(());
-    query.drive(|row| {
-        status = rows.add(project(&row), 1);
-        status.is_ok()
-    }).map_err(Error::Scan)?;
+    query
+        .drive(|row| {
+            status = rows.add(project(&row), 1);
+            status.is_ok()
+        })
+        .map_err(Error::Scan)?;
     status.map_err(Error::Query)?;
     Ok(move rows)
 }
@@ -29,10 +32,18 @@ where
 /// Pairs are (caller, callee). A cycle is retracted when its last exit
 /// disappears. The limit includes the final round with no new callers.
 pub fn callers<T: Copy + Eq, A: core::alloc::Allocator + Copy>(
-    move target: T, rounds: usize,
-) -> blaze_delta::Plan<(T, T), T, A, impl Fn(
-    &blaze_delta::Bag<(T, T), A>, &blaze_delta::Bag<(T, T), A>, Option<&blaze_delta::Bag<T, A>>,
-) -> Result<blaze_delta::Bag<T, A>, blaze_delta::Error>> {
+    move target: T,
+    rounds: usize,
+) -> blaze_delta::Plan<
+    (T, T),
+    T,
+    A,
+    impl Fn(
+        &blaze_delta::Bag<(T, T), A>,
+        &blaze_delta::Bag<(T, T), A>,
+        Option<&blaze_delta::Bag<T, A>>,
+    ) -> Result<blaze_delta::Bag<T, A>, blaze_delta::Error>,
+> {
     blaze_delta::input::<(T, T), A>().fix(rounds, move |edges, reached: &blaze_delta::Reach<T, A>| {
         let direct = edges.filter(|e| e.1 == target)?.map(|e| e.0)?;
         direct.union(&edges.join(reached, |e, node| (e.1 == *node).then_some(e.0))?)
@@ -50,13 +61,21 @@ fn question_callers_retract_and_stop() {
     ];
     let a = blaze_own::testing::TestHeap;
     let scan = blaze_rows::records::records(&edges).where(.active);
-    let Ok(rows) = collect(move scan, a, |e| (e.from, e.to)) else { panic!("scan failed"); };
+    let Ok(rows) = collect(move scan, a, |e| (e.from, e.to)) else {
+        panic!("scan failed");
+    };
     let mut watch = callers(0, 4).keep(a);
-    let Ok(added) = watch.apply(rows.rows()) else { panic!("initial walk failed"); };
+    let Ok(added) = watch.apply(rows.rows()) else {
+        panic!("initial walk failed");
+    };
     assert!(added.contains(&1) && added.contains(&2) && !added.contains(&3));
     let exit = blaze_delta::Change { row: (2, 0), count: -1 };
-    let Ok(removed) = watch.apply(&[exit]) else { panic!("retraction failed"); };
-    let Ok(current) = added.union(&removed) else { panic!("sum failed"); };
+    let Ok(removed) = watch.apply(&[exit]) else {
+        panic!("retraction failed");
+    };
+    let Ok(current) = added.union(&removed) else {
+        panic!("sum failed");
+    };
     assert!(current.rows().is_empty());
     assert!(matches!(callers(0, 1).run(&rows), Err(blaze_delta::Error::RoundLimit)));
 }
@@ -76,12 +95,22 @@ fn question_callers_agree_with_store_after_branch_change() {
     for n in [4usize, 1] {
         let branch = blaze_code_store::Calls { head: [n as u8; 32], edges: &edges[..n] };
         let scan = blaze_rows::records::records(branch.edges);
-        let Ok(snapshot) = collect(move scan, a, |e| (e.caller, e.dependency)) else { panic!("scan"); };
-        let Ok(batch) = snapshot.minus(&previous) else { panic!("difference"); };
-        let Ok(changed) = question.apply(batch.rows()) else { panic!("advance"); };
-        let Ok(current) = answer.union(&changed) else { panic!("answer"); };
+        let Ok(snapshot) = collect(move scan, a, |e| (e.caller, e.dependency)) else {
+            panic!("scan");
+        };
+        let Ok(batch) = snapshot.minus(&previous) else {
+            panic!("difference");
+        };
+        let Ok(changed) = question.apply(batch.rows()) else {
+            panic!("advance");
+        };
+        let Ok(current) = answer.union(&changed) else {
+            panic!("answer");
+        };
         let mut scratch = [0; 3];
-        let Ok(check) = branch.recheck(1, mut scratch) else { panic!("recheck"); };
+        let Ok(check) = branch.recheck(1, mut scratch) else {
+            panic!("recheck");
+        };
         for id in [1u128, 2, 3] {
             assert_eq!(check.contains(&id), id == 1 || current.contains(&id));
         }

@@ -22,9 +22,7 @@ fn context_ink(w: WorldRef<'_>, ink: &str) -> Fill {
     }
 }
 
-static INK_PROPS: &[PropDef] = &[
-    PropDef { name: "ink", kind: PropKind::Str, default: Prop::Str("") },
-];
+static INK_PROPS: &[PropDef] = &[PropDef { name: "ink", kind: PropKind::Str, default: Prop::Str("") }];
 
 static HEAD_PROPS: &[PropDef] = &[
     PropDef { name: "used", kind: PropKind::Str, default: Prop::Str("") },
@@ -76,9 +74,13 @@ fn apply_head(e: EntityView<'_>, props: &PropValues) {
     let title = e.child("title");
     ensure_is_a(title, w.lookup("ui::Line"));
     ensure_is_a(title, w.lookup("Strong"));
-    title
-        .set(Text { s: ScriptString::from("Context") })
-        .set(TextStyle { size: size_chat_status, line: line_chat_status, role: 0, bold: 1, ..TextStyle::default() });
+    title.set(Text { s: ScriptString::from("Context") }).set(TextStyle {
+        size: size_chat_status,
+        line: line_chat_status,
+        role: 0,
+        bold: 1,
+        ..TextStyle::default()
+    });
 
     let spacer = e.child("spacer");
     ensure_is_a(spacer, w.lookup("ui::Spacer"));
@@ -86,11 +88,8 @@ fn apply_head(e: EntityView<'_>, props: &PropValues) {
     let used = props.str("used");
     let window = props.str("window");
     let pct = props.str("pct");
-    let total_text = if window.is_empty() {
-        format!("{used} tokens")
-    } else {
-        format!("{used} of {window} \u{00B7} {pct}")
-    };
+    let total_text =
+        if window.is_empty() { format!("{used} tokens") } else { format!("{used} of {window} \u{00B7} {pct}") };
 
     let total = e.child("total");
     ensure_is_a(total, w.lookup("ui::Line"));
@@ -140,11 +139,8 @@ fn apply_row(e: EntityView<'_>, props: &PropValues) {
 
     let name_fill = if split { tone(w, "tone_ink_muted") } else { tone(w, "tone_ink_strong") };
     let tokens_fill = if split { tone(w, "tone_ink_muted") } else { tone(w, "tone_ink") };
-    let tokens_text = if estimate {
-        ScriptString::from(format!("\u{2248} {tokens_str}"))
-    } else {
-        ScriptString::from(tokens_str)
-    };
+    let tokens_text =
+        if estimate { ScriptString::from(format!("\u{2248} {tokens_str}")) } else { ScriptString::from(tokens_str) };
 
     ensure_is_a(e, w.lookup("ui::Row"));
     e.set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::Start, wrap: false })
@@ -185,9 +181,13 @@ fn apply_row(e: EntityView<'_>, props: &PropValues) {
     let words = share.child("words");
     ensure_is_a(words, w.lookup("ui::Line"));
     ensure_is_a(words, w.lookup("Faint"));
-    words
-        .set(Text { s: ScriptString::from(share_str) })
-        .set(TextStyle { size: size_chat_status, line: line_chat_status, role: 0, bold: 0, ..TextStyle::default() });
+    words.set(Text { s: ScriptString::from(share_str) }).set(TextStyle {
+        size: size_chat_status,
+        line: line_chat_status,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 }
 
 fn apply_foot(e: EntityView<'_>, props: &PropValues) {
@@ -197,22 +197,37 @@ fn apply_foot(e: EntityView<'_>, props: &PropValues) {
     let size_caption = tok(w, "size_caption");
 
     ensure_is_a(e, w.lookup("ui::Column"));
-    e.set(Flex { axis: FlexAxis::Column, gap: chat_ctx_foot_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size { w: Sizing::GROW, h: Sizing::FIT })
-        .set(Padding { l: 0.0, r: 0.0, t: chat_ctx_foot_pad, b: 0.0 });
+    e.set(Flex {
+        axis: FlexAxis::Column,
+        gap: chat_ctx_foot_gap,
+        align: Align::Stretch,
+        justify: Justify::Start,
+        wrap: false,
+    })
+    .set(Size { w: Sizing::GROW, h: Sizing::FIT })
+    .set(Padding { l: 0.0, r: 0.0, t: chat_ctx_foot_pad, b: 0.0 });
 
     let cache = e.child("cache");
     ensure_is_a(cache, w.lookup("ui::Line"));
     ensure_is_a(cache, w.lookup("Muted"));
-    cache
-        .set(Text { s: ScriptString::from(props.str("cache")) })
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, ..TextStyle::default() });
+    cache.set(Text { s: ScriptString::from(props.str("cache")) }).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let how = e.child("how");
     ensure_is_a(how, w.lookup("ui::Words"));
     ensure_is_a(how, w.lookup("Faint"));
-    how.set(Text { s: ScriptString::from(props.str("how")) })
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, ..TextStyle::default() });
+    how.set(Text { s: ScriptString::from(props.str("how")) }).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 }
 
 pub fn build(w: WorldRef<'_>) {

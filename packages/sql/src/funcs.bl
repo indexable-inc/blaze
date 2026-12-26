@@ -201,11 +201,7 @@ pub static FUNCTIONS: [Function; 10] = [
 #[blaze::limit(alloc, block, suspend, positions, state)]
 pub fn lookup(name: &Name<'_>) -> Option<&'static Function> {
     FUNCTIONS.iter().find(|function| {
-        if name.quoted {
-            function.name == name.text
-        } else {
-            function.name.eq_ignore_ascii_case(name.text)
-        }
+        if name.quoted { function.name == name.text } else { function.name.eq_ignore_ascii_case(name.text) }
     })
 }
 

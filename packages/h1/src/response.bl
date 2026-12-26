@@ -20,7 +20,8 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Alloc, DropWith, Erased, cap::Vec,
+    Alloc, DropWith, Erased,
+    cap::Vec,
     planted::{NoPlant, Planted},
     replace_linear,
 };
@@ -438,8 +439,8 @@ impl<A: Allocator> Response<A> {
     fn head_line(&mut self, line_start: usize, input: &[u8], at: &mut usize) -> Result<bool, Why> {
         let most = self.limits.most_head;
         let malformed = if line_start == 0 { Why::StatusLine } else { Why::HeaderLine };
-        let limit = usize::try_from(most).map_err(Why::Size)?
-            .checked_sub(self.interim_bytes).ok_or(Why::HeadOver { most })?;
+        let limit =
+            usize::try_from(most).map_err(Why::Size)?.checked_sub(self.interim_bytes).ok_or(Why::HeadOver { most })?;
         let complete = with alloc = self.alloc.handle() {
             read_line(&mut self.head, input, at, limit, Why::HeadOver { most }, malformed)
         }?;
@@ -504,13 +505,7 @@ impl<A: Allocator> Response<A> {
     }
 
     /// Consume at most the remaining length of a fixed body or a data chunk.
-    fn emit_part<O: Out + ?Sized>(
-        &mut self,
-        rest: &[u8],
-        at: &mut usize,
-        left: u64,
-        out: &mut O,
-    ) -> Result<u64, Why> {
+    fn emit_part<O: Out + ?Sized>(&mut self, rest: &[u8], at: &mut usize, left: u64, out: &mut O) -> Result<u64, Why> {
         let n = rest.len().min(usize::try_from(left).unwrap_or(usize::MAX));
         let bytes = rest.get(..n).ok_or(Why::AfterEnd)?;
         let end = at.checked_add(n).ok_or(Why::AfterEnd)?;
@@ -606,8 +601,8 @@ impl<A: Allocator> Response<A> {
                 let is_etag = name.eq_ignore_ascii_case(b"etag");
                 let forbidden: &[&[u8]] = &[
                     b"content-length", b"transfer-encoding", b"connection", b"trailer", b"upgrade",
-                    b"content-encoding", b"te", b"expect", b"if-match", b"if-none-match",
-                    b"if-modified-since", b"if-unmodified-since", b"if-range",
+                    b"content-encoding", b"te", b"expect", b"if-match", b"if-none-match", b"if-modified-since",
+                    b"if-unmodified-since", b"if-range",
                 ];
                 if (is_etag && etag)
                     || (!is_etag && SINGLETONS.iter().any(|(field, _)| name.eq_ignore_ascii_case(field)))
@@ -722,7 +717,8 @@ impl<A: Allocator> Response<A> {
             }
             // On HEAD and 304 the coding describes a hypothetical GET body (RFC 9112 §6.1).
             // No decoder is needed, but conflicting framing remains an error.
-            if forbidden || version == Version::Http10
+            if forbidden
+                || version == Version::Http10
                 || (empty && metadata_chunked.is_none())
                 || (!empty && !coding.eq_ignore_ascii_case(b"chunked"))
             {

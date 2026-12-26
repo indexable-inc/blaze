@@ -3,8 +3,8 @@
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let p = page_ship::cabin::navigation::ROSE;
     let r = page_ship::cabin::navigation::RADIUS;
-    writeln!(out,"const cardCentre = vec2f({},{});",p.x,p.y)?;
-    writeln!(out,"const cardRadius: f32 = {r};")?;
+    writeln!(out, "const cardCentre = vec2f({},{});", p.x, p.y)?;
+    writeln!(out, "const cardRadius: f32 = {r};")?;
     out.write_str(SOURCE)
 }
 
@@ -91,7 +91,7 @@ fn chartInk(p: vec3f, paper: vec3f, px: f32) -> vec3f {
 fn the_outer_graduations_lie_inside_the_chart_border() {
     let p = page_ship::cabin::navigation::ROSE;
     let paper = page_ship::cabin::navigation::CHART;
-    let gap = page_ship::cabin::navigation::RADIUS+0.033+0.04;
-    assert!(p.x-gap>paper.lo.x && p.x+gap<paper.hi.x);
-    assert!(p.y-gap>paper.lo.y && p.y+gap<paper.hi.y);
+    let gap = page_ship::cabin::navigation::RADIUS + 0.033 + 0.04;
+    assert!(p.x - gap > paper.lo.x && p.x + gap < paper.hi.x);
+    assert!(p.y - gap > paper.lo.y && p.y + gap < paper.hi.y);
 }

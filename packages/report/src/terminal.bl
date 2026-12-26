@@ -187,7 +187,8 @@ impl core::fmt::Display for ConfigError<'_> {
             ConfigError::Takes { key, wants, found, line, col } => write!(
                 f,
                 "config.toml's `terminal.{}` (line {line}, column {col}) takes {wants}, not `{}`",
-                crate::render::safe(key.as_str()), crate::render::safe(found.as_str())
+                crate::render::safe(key.as_str()),
+                crate::render::safe(found.as_str())
             ),
             ConfigError::Unknown { key, line, col } => write!(
                 f,
@@ -270,12 +271,7 @@ pub fn in_ci(ci: Option<&str>, tf_build: Option<&str>) -> bool {
 
 /// What the terminal of a stream does, from `config`, the variables `var` gives, whether the
 /// stream is a terminal, and its width.
-pub fn detect(
-    config: &Config,
-    var: impl Fn(&str) -> Option<String>,
-    terminal: bool,
-    width: Option<u16>,
-) -> Terminal {
+pub fn detect(config: &Config, var: impl Fn(&str) -> Option<String>, terminal: bool, width: Option<u16>) -> Terminal {
     let set = |name: &str| var(name).is_some_and(|it| !it.is_empty());
     let term = var("TERM").unwrap_or_default();
     let program = var("TERM_PROGRAM").unwrap_or_default();
@@ -297,11 +293,9 @@ pub fn detect(
         () if term.contains("256color") => Depth::Ansi256,
         () => Depth::Ansi16,
     };
-    let ground = config.background.unwrap_or_else(|| {
-        match crate::frame::background(var("COLORFGBG").as_deref()) {
-            crate::frame::Background::Light => Ground::Light,
-            crate::frame::Background::Dark | crate::frame::Background::Unknown => Ground::Dark,
-        }
+    let ground = config.background.unwrap_or_else(|| match crate::frame::background(var("COLORFGBG").as_deref()) {
+        crate::frame::Background::Light => Ground::Light,
+        crate::frame::Background::Dark | crate::frame::Background::Unknown => Ground::Dark,
     });
     let none = Terminal {
         colors,
@@ -331,8 +325,7 @@ pub fn detect(
     let version = var("TERM_PROGRAM_VERSION").unwrap_or_default();
     // Ghostty draws OSC 9;4 since 1.2.
     let ghostty_progress = kind == Kind::Ghostty && at_least(&version, 1, 2);
-    let shows_progress =
-        ghostty_progress || matches!(kind, Kind::WezTerm | Kind::WindowsTerminal | Kind::ConEmu);
+    let shows_progress = ghostty_progress || matches!(kind, Kind::WezTerm | Kind::WindowsTerminal | Kind::ConEmu);
     let notifier = match kind {
         Kind::Ghostty | Kind::WezTerm | Kind::Foot => Some(Notifier::Osc777),
         Kind::ITerm => Some(Notifier::Osc9),

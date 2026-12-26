@@ -343,16 +343,12 @@ impl ChunkBump {
             self.unlink_avail(meta_ptr);
         }
 
-        let floor = if sub_idx == 0 {
-            sub_offset(SUB_HEADER_SIZE + CHUNK_META_SIZE)
-        } else {
-            sub_offset(SUB_HEADER_SIZE)
-        };
+        let floor =
+            if sub_idx == 0 { sub_offset(SUB_HEADER_SIZE + CHUNK_META_SIZE) } else { sub_offset(SUB_HEADER_SIZE) };
 
         // `sub_idx < 32`, so `sub_idx * SUB_CHUNK < CHUNK`; `chunk_base` is 64 KiB aligned
         // so `sub_ptr` is 64 KiB aligned and within the 2 MiB committed chunk.
-        let sub_ptr: NonNull<SubChunkHeader> =
-            crate::arena::offset(meta.chunk_base, sub_idx * SUB_CHUNK).cast();
+        let sub_ptr: NonNull<SubChunkHeader> = crate::arena::offset(meta.chunk_base, sub_idx * SUB_CHUNK).cast();
         // SAFETY: sub-chunk `sub_idx` was free (bit was set in `free_mask`), so no live pointer
         // aliases its header; writing `SubChunkHeader` initializes bytes `0..64` of the sub-chunk.
         unsafe {
@@ -645,12 +641,7 @@ unsafe impl Allocator for ChunkBump {
     }
 
     #[inline]
-    unsafe fn grow(
-        &self,
-        ptr: NonNull<u8>,
-        old: Layout,
-        new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
+    unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         debug_assert!(new.size() >= old.size());
         if old.size() == 0 {
             return self.allocate(new);
@@ -677,12 +668,7 @@ unsafe impl Allocator for ChunkBump {
     }
 
     #[inline]
-    unsafe fn grow_zeroed(
-        &self,
-        ptr: NonNull<u8>,
-        old: Layout,
-        new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         debug_assert!(new.size() >= old.size());
         if old.size() == 0 {
             return self.allocate_zeroed(new);
@@ -704,12 +690,7 @@ unsafe impl Allocator for ChunkBump {
     }
 
     #[inline]
-    unsafe fn shrink(
-        &self,
-        ptr: NonNull<u8>,
-        old: Layout,
-        new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
+    unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         debug_assert!(new.size() <= old.size());
         if new.size() == 0 {
             let dangling = dangling_for(new)?;
@@ -860,7 +841,7 @@ mod tests {
         let align = 1usize << tape.below(13, "align_pow2"); // 1..=4096
         let size = match tape.below(10, "size_bucket") {
             0 => 0,                                                       // ZST
-            1..=5 => 1 + tape.index(1024, "small_size"),         // 1..=1024 B
+            1..=5 => 1 + tape.index(1024, "small_size"),                  // 1..=1024 B
             6..=8 => 1025 + tape.index(MAX_BUMP_SIZE - 1024, "med_size"), // up to 32 KiB
             _ => MAX_BUMP_SIZE + 1 + tape.index(64 << 10, "oversized"),   // > 32 KiB
         };
@@ -874,18 +855,11 @@ mod tests {
 
         for blk in live {
             if blk.ptr.as_ptr().addr() % blk.layout.align() != 0 {
-                return Err(oracle(format!(
-                    "block {:?} misaligned for {:?}",
-                    blk.ptr, blk.layout
-                )));
+                return Err(oracle(format!("block {:?} misaligned for {:?}", blk.ptr, blk.layout)));
             }
             if blk.layout.size() > 0 {
                 expected_allocs += 1;
-                let len = if is_oversized(blk.layout) {
-                    ok(Kept::held(blk.layout))
-                } else {
-                    blk.layout.size()
-                };
+                let len = if is_oversized(blk.layout) { ok(Kept::held(blk.layout)) } else { blk.layout.size() };
                 expected_bytes += len;
                 if !is_oversized(blk.layout) && !bump.holds_sub_alloc(blk.ptr, blk.layout.size()) {
                     return Err(oracle(format!(
@@ -900,27 +874,16 @@ mod tests {
         }
 
         if bump.live_allocs() != expected_allocs {
-            return Err(oracle(format!(
-                "live_allocs mismatch: bump={} model={}",
-                bump.live_allocs(),
-                expected_allocs
-            )));
+            return Err(oracle(format!("live_allocs mismatch: bump={} model={}", bump.live_allocs(), expected_allocs)));
         }
         if bump.live_bytes() != expected_bytes {
-            return Err(oracle(format!(
-                "live_bytes mismatch: bump={} model={}",
-                bump.live_bytes(),
-                expected_bytes
-            )));
+            return Err(oracle(format!("live_bytes mismatch: bump={} model={}", bump.live_bytes(), expected_bytes)));
         }
 
         ranges.sort_unstable();
         for pair in ranges.windows(2) {
             if pair[0].1 > pair[1].0 {
-                return Err(oracle(format!(
-                    "overlapping live blocks: {:?} and {:?}",
-                    pair[0], pair[1]
-                )));
+                return Err(oracle(format!("overlapping live blocks: {:?} and {:?}", pair[0], pair[1])));
             }
         }
         Ok(())
@@ -933,10 +896,7 @@ mod tests {
         // SAFETY: the model covers only the initialized prefix of this live, unmodified block.
         let bytes = unsafe { slice::from_raw_parts(blk.ptr.as_ptr(), blk.model.len()) };
         if bytes != blk.model.as_slice() {
-            return Err(oracle(format!(
-                "byte corruption (UAF/overlap) in block {:?} ({:?})",
-                blk.ptr, blk.layout
-            )));
+            return Err(oracle(format!("byte corruption (UAF/overlap) in block {:?} ({:?})", blk.ptr, blk.layout)));
         }
         Ok(())
     }
@@ -957,12 +917,8 @@ mod tests {
                         // Allocate (regular or zeroed).
                         let layout = draw_layout(tape);
                         let zeroed = tape.coin("zeroed");
-                        let block = if zeroed {
-                            bump.allocate_zeroed(layout)
-                        } else {
-                            bump.allocate(layout)
-                        }
-                        .map_err(|err| oracle(format!("{err:?}: unexpected OOM on {layout:?}")))?;
+                        let block = if zeroed { bump.allocate_zeroed(layout) } else { bump.allocate(layout) }
+                            .map_err(|err| oracle(format!("{err:?}: unexpected OOM on {layout:?}")))?;
                         let ptr = block.cast::<u8>();
                         let seed = crate::tag::as_u64(step) ^ crate::tag::as_u64(live.len()).wrapping_mul(13);
                         let model = Vec::with_capacity(layout.size());
@@ -970,9 +926,7 @@ mod tests {
                         if layout.size() > 0 {
                             if zeroed {
                                 // SAFETY: `block` is freshly allocated and zeroed for `layout.size()`.
-                                let slice = unsafe {
-                                    slice::from_raw_parts(ptr.as_ptr(), layout.size())
-                                };
+                                let slice = unsafe { slice::from_raw_parts(ptr.as_ptr(), layout.size()) };
                                 if slice.iter().any(|&b| b != 0) {
                                     return Err(oracle(format!(
                                         "allocate_zeroed returned non-zero bytes for {layout:?}"
@@ -982,10 +936,7 @@ mod tests {
                             let model = &mut some(live.last_mut()).model;
                             // SAFETY: this fresh exclusive block may still be uninitialized.
                             let dst = unsafe {
-                                slice::from_raw_parts_mut(
-                                    ptr.cast::<MaybeUninit<u8>>().as_ptr(),
-                                    layout.size(),
-                                )
+                                slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<u8>>().as_ptr(), layout.size())
                             };
                             for (i, slot) in dst.iter_mut().enumerate() {
                                 let b = pattern_byte(seed, i);
@@ -996,11 +947,7 @@ mod tests {
                     }
                     3 if !live.is_empty() => {
                         // Deallocate random live block (also exercises LIFO when idx == len - 1).
-                        let idx = if tape.coin("lifo") {
-                            live.len() - 1
-                        } else {
-                            tape.index(live.len(), "free_idx")
-                        };
+                        let idx = if tape.coin("lifo") { live.len() - 1 } else { tape.index(live.len(), "free_idx") };
                         verify_contents(&live[idx])?;
                         let blk = live.swap_remove(idx);
                         // SAFETY: `blk.ptr` was allocated by `bump` with `blk.layout`.
@@ -1036,10 +983,7 @@ mod tests {
                         // SAFETY: growth grants exclusive access to this entire suffix,
                         // which may be uninitialized for ordinary grow.
                         let tail = unsafe {
-                            slice::from_raw_parts_mut(
-                                blk.ptr.cast::<MaybeUninit<u8>>().as_ptr().add(old.size()),
-                                delta,
-                            )
+                            slice::from_raw_parts_mut(blk.ptr.cast::<MaybeUninit<u8>>().as_ptr().add(old.size()), delta)
                         };
                         for (i, slot) in tail.iter_mut().enumerate() {
                             let b = pattern_byte(seed, old.size() + i);
@@ -1052,11 +996,7 @@ mod tests {
                         let idx = tape.index(live.len(), "shrink_idx");
                         verify_contents(&live[idx])?;
                         let old = live[idx].layout;
-                        let new_size = if old.size() == 0 {
-                            0
-                        } else {
-                            tape.index(old.size() + 1, "shrink_size")
-                        };
+                        let new_size = if old.size() == 0 { 0 } else { tape.index(old.size() + 1, "shrink_size") };
                         let new = ok(Layout::from_size_align(new_size, old.align()));
                         // SAFETY: the block fits `old` and the draw never increases its size.
                         let shrunk = unsafe { bump.shrink(live[idx].ptr, old, new) }
@@ -1119,13 +1059,7 @@ mod tests {
     /// DST oracle's `chunks_held == 0` check.
     #[test]
     fn the_oracle_catches_skipped_sub_chunk_reclaim() {
-        blaze_sim::control(
-            Config::cases(100),
-            Plant::Clean,
-            Plant::SkipReclaim,
-            "chunks_held=",
-            run_sim,
-        );
+        blaze_sim::control(Config::cases(100), Plant::Clean, Plant::SkipReclaim, "chunks_held=", run_sim);
     }
 
     #[test]
@@ -1234,11 +1168,7 @@ mod tests {
             // SAFETY: `p` was allocated with `wave_layout`.
             unsafe { bump.deallocate(p, wave_layout) };
         }
-        assert_eq!(
-            bump.chunks_held(),
-            1,
-            "all chunks except the pinned chunk 0 must be reclaimed immediately"
-        );
+        assert_eq!(bump.chunks_held(), 1, "all chunks except the pinned chunk 0 must be reclaimed immediately");
 
         // SAFETY: `pin` was allocated with `pin_layout`.
         unsafe { bump.deallocate(pin, pin_layout) };

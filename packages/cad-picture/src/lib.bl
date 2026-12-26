@@ -85,16 +85,20 @@ fn trunc_u32(value: f64) -> u32 {
 #[cfg(test)]
 mod tests;
 
-pub use blaze_pbr::{Cc0PackView, DenoiseOpts, EnvironmentPreset, GBufferPixel, SmartMaterial, SurfaceMasks, TextureView, ToneMap};
+pub use blaze_pbr::{
+    Cc0PackView, DenoiseOpts, EnvironmentPreset, GBufferPixel, SmartMaterial, SurfaceMasks, TextureView, ToneMap,
+};
 pub use compare::{PANEL_BORDER_PX, PictureDiff, compose_grid, compose_side_by_side, diff_pictures};
-pub use quad::{QuadOpts, QuadView, quad_preview, quad_view};
 pub use mesh::{
     HighlightStyle, MaterialLook, MaterialMaps, MeshHighlight, MeshNormalSource, MeshPictureOpts, MeshPicturePlant,
     MeshScenePart, PbrRenderParams, PreparedMeshScene, PreparedMeshSceneRef, TextureMap, Wireframe, finish_pbr_frame,
     render_mesh, render_mesh_scene, render_mesh_scene_planted,
 };
+pub use quad::{QuadOpts, QuadView, quad_preview, quad_view};
 
-use blaze_cad_field::{EvalError, Lanes, Points, Scratch, Tape, eval_box_with, eval_grad, eval_point, eval_points, simplify};
+use blaze_cad_field::{
+    EvalError, Lanes, Points, Scratch, Tape, eval_box_with, eval_grad, eval_point, eval_points, simplify,
+};
 use blaze_cad_out::{Image, PngError, PngKind, PngOpts};
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
@@ -516,8 +520,8 @@ fn frame_pixels(width: u32, height: u32, most: u64) -> Result<usize, PictureErro
     let bytes = usize::try_from(isize::MAX)?;
     let limit = u64::try_from(bytes / core::mem::size_of::<f64>())?;
     let most = most.min(MAX_FRAME_PIXELS).min(limit);
-    let pixels = u64::from(width).checked_mul(u64::from(height))
-        .ok_or(PictureError::TooManyPixels { pixels: u64::MAX, most })?;
+    let pixels =
+        u64::from(width).checked_mul(u64::from(height)).ok_or(PictureError::TooManyPixels { pixels: u64::MAX, most })?;
     if pixels > most {
         return Err(PictureError::TooManyPixels { pixels, most });
     }
@@ -601,7 +605,8 @@ impl<'a> Picture<'a> {
     }
 
     fn reserve(width: u32, height: u32, n: usize, grant: Alloc<'a>) -> Result<Self, PictureError> {
-        let mut picture = Self::from_planes(width, height, cap::Vec::new(), cap::Vec::new(), PictureStats::default(), grant);
+        let mut picture =
+            Self::from_planes(width, height, cap::Vec::new(), cap::Vec::new(), PictureStats::default(), grant);
         let planes = &mut picture.buffers.0;
         with alloc = grant {
             planes.pixels.try_reserve_exact(n * 4)?;
@@ -626,7 +631,10 @@ impl<'a> Picture<'a> {
     }
 
     /// The picture as a PNG file's bytes.
-    pub fn png<'b>(&self, o: PngOpts<'b, '_>) -> Result<LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + use<'b>>, PngError> {
+    pub fn png<'b>(
+        &self,
+        o: PngOpts<'b, '_>,
+    ) -> Result<LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + use<'b>>, PngError> {
         blaze_cad_out::png(self.image(), o)
     }
 }
@@ -769,11 +777,7 @@ fn pad_bounds(b: &Aabb3, eye: Vec3) -> Aabb3 {
 fn intersect_aabb(a: &Aabb3, b: &Aabb3) -> Option<Aabb3> {
     let lo = a.lo.max(b.lo);
     let hi = a.hi.min(b.hi);
-    if lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z {
-        Some(Aabb3::new(lo, hi))
-    } else {
-        None
-    }
+    if lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z { Some(Aabb3::new(lo, hi)) } else { None }
 }
 
 /// Conservative 3D AABB containing every point `o + d * t` inside `bounds_pad` for every ray
@@ -1193,14 +1197,9 @@ fn trace_packet(
         steps: u32,
         phase: Phase,
     }
-    let mut rays = [RayState {
-        at: 0.0,
-        o_mag: 0.0,
-        prev_d: f64::INFINITY,
-        init_len: LEAST_STEP,
-        steps: 0,
-        phase: Phase::Sphere,
-    }; PACKET];
+    let mut rays =
+        [RayState { at: 0.0, o_mag: 0.0, prev_d: f64::INFINITY, init_len: LEAST_STEP, steps: 0, phase: Phase::Sphere };
+            PACKET];
     let rays = rays.get_mut(..n).ok_or(PictureError::Unbounded)?;
     for (job, ray) in jobs.iter().zip(rays.iter_mut()) {
         ray.at = job.t0;
@@ -1417,7 +1416,8 @@ fn render_tile_pixels(
                     let (origin, dir) = cam.ray_at(f64::from(px_x) + ox, f64::from(y) + oy);
                     *ray = (origin, dir);
                     if let Some((t0, t1)) = slab(bounds, origin, dir) {
-                        *jobs.get_mut(job_n).ok_or(PictureError::Unbounded)? = RayJob { origin, dir, t0, t1, x: px_x, y, slot };
+                        *jobs.get_mut(job_n).ok_or(PictureError::Unbounded)? =
+                            RayJob { origin, dir, t0, t1, x: px_x, y, slot };
                         job_n += 1;
                     }
                 }
@@ -1455,7 +1455,8 @@ fn render_tile_pixels(
                         };
                         shade::accumulate(&mut sum, sample);
                     }
-                    let px = if min_depth.is_finite() { resolve_samples(sum, 0.25, ctx.linear_blend) } else { o.background };
+                    let px =
+                        if min_depth.is_finite() { resolve_samples(sum, 0.25, ctx.linear_blend) } else { o.background };
                     (px, min_depth)
                 };
                 let pixel = row + idx(px_x);
@@ -1511,7 +1512,11 @@ fn render_fine_tile(
         return Ok(());
     }
 
-    let simplified = if parent_tape.sites() > 0 && parent_tape.len() >= MIN_SIMPLIFY_INSTRS && tile_pixels >= 4 && choices.decided() > 0 {
+    let simplified = if parent_tape.sites() > 0
+        && parent_tape.len() >= MIN_SIMPLIFY_INSTRS
+        && tile_pixels >= 4
+        && choices.decided() > 0
+    {
         let small = simplify(parent_tape, choices, o.scratch).map_err(PictureError::Simplify)?;
         stats.tiles_simplified += 1;
         Some(small)
@@ -1571,7 +1576,9 @@ fn render_core<'a>(
     let mut sc = Scratch::new(o.scratch);
 
     if !tiled {
-        render_tile_pixels(t, t, &b, &cam, &ctx, &o, 0, 0, view.width, view.height, rgba, depth, &mut sc, stats, point_step)?;
+        render_tile_pixels(
+            t, t, &b, &cam, &ctx, &o, 0, 0, view.width, view.height, rgba, depth, &mut sc, stats, point_step,
+        )?;
         return Ok(picture);
     }
 
@@ -1584,7 +1591,10 @@ fn render_core<'a>(
             let mx1 = mx0.saturating_add(MACRO_TILE).min(view.width);
             let single_fine = (mx1 - mx0) <= TILE && (my1 - my0) <= TILE;
             if single_fine {
-                render_fine_tile(t, t, &b_pad, &b, &b_pad, &cam, &ctx, &o, mx0, my0, mx1, my1, rgba, depth, &mut sc, stats, point_step)?;
+                render_fine_tile(
+                    t, t, &b_pad, &b, &b_pad, &cam, &ctx, &o, mx0, my0, mx1, my1, rgba, depth, &mut sc, stats,
+                    point_step,
+                )?;
                 mx0 = mx1;
                 continue;
             }
@@ -1625,23 +1635,8 @@ fn render_core<'a>(
                 while tx0 < mx1 {
                     let tx1 = tx0.saturating_add(TILE).min(mx1);
                     render_fine_tile(
-                        t,
-                        macro_tape,
-                        &macro_box,
-                        &b,
-                        &b_pad,
-                        &cam,
-                        &ctx,
-                        &o,
-                        tx0,
-                        ty0,
-                        tx1,
-                        ty1,
-                        rgba,
-                        depth,
-                        &mut sc,
-                        stats,
-                        point_step,
+                        t, macro_tape, &macro_box, &b, &b_pad, &cam, &ctx, &o, tx0, ty0, tx1, ty1, rgba, depth,
+                        &mut sc, stats, point_step,
                     )?;
                     tx0 = tx1;
                 }
@@ -1662,12 +1657,21 @@ pub fn render<'a>(t: &Tape<'_>, view: View, o: PictureOpts<'a, '_>) -> Result<Pi
 }
 
 /// [`render`] with a planted bug, for the tests' controls.
-pub fn render_planted<'a>(t: &Tape<'_>, view: View, o: PictureOpts<'a, '_>, plant: impl Planted<PicturePlant>) -> Result<Picture<'a>, PictureError> {
+pub fn render_planted<'a>(
+    t: &Tape<'_>,
+    view: View,
+    o: PictureOpts<'a, '_>,
+    plant: impl Planted<PicturePlant>,
+) -> Result<Picture<'a>, PictureError> {
     render_core(t, view, o, plant.has(PicturePlant::PointStep), true)
 }
 
 /// Test-only untiled reference renderer for verifying tile-culling & simplification parity.
 #[cfg(test)]
-pub(crate) fn render_untiled<'a>(t: &Tape<'_>, view: View, o: PictureOpts<'a, '_>) -> Result<Picture<'a>, PictureError> {
+pub(crate) fn render_untiled<'a>(
+    t: &Tape<'_>,
+    view: View,
+    o: PictureOpts<'a, '_>,
+) -> Result<Picture<'a>, PictureError> {
     render_core(t, view, o, false, false)
 }

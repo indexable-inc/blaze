@@ -102,7 +102,11 @@ unsafe extern "C" {
     pub(crate) fn CFRelease(value: *const c_void);
     fn CFRetain(value: *const c_void) -> *const c_void;
     pub(crate) fn CFStringCreateWithBytes(
-        alloc: *const c_void, bytes: *const u8, len: isize, encoding: u32, external: u8,
+        alloc: *const c_void,
+        bytes: *const u8,
+        len: isize,
+        encoding: u32,
+        external: u8,
     ) -> Option<NonNull<CFString>>;
     pub(crate) safe fn CFStringGetLength(s: &CFString) -> isize;
     fn CFStringGetCharacterAtIndex(s: &CFString, index: isize) -> u16;
@@ -114,11 +118,17 @@ unsafe extern "C" {
     pub(crate) fn CFNumberGetValue(number: &CFNumber, kind: isize, out: *mut c_void) -> u8;
     fn CFNumberCreate(alloc: *const c_void, kind: isize, value: &i32) -> Option<Cf<CFNumber>>;
     fn CFDictionaryCreate(
-        alloc: *const c_void, keys: *const *const c_void, values: *const *const c_void,
-        count: isize, key_callbacks: *const u8, value_callbacks: *const u8,
+        alloc: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        count: isize,
+        key_callbacks: *const u8,
+        value_callbacks: *const u8,
     ) -> Option<Cf<CFDictionary>>;
     fn CFAttributedStringCreate(
-        alloc: *const c_void, text: &CFString, attributes: &CFDictionary,
+        alloc: *const c_void,
+        text: &CFString,
+        attributes: &CFDictionary,
     ) -> Option<Cf<CFAttributedString>>;
     static kCFTypeDictionaryKeyCallBacks: u8;
     static kCFTypeDictionaryValueCallBacks: u8;
@@ -131,9 +141,8 @@ impl CFString {
     pub(crate) fn new(text: &str) -> Option<Cf<Self>> {
         // SAFETY: CF copies the UTF-8 slice before returning.
         unsafe {
-            let ptr = CFStringCreateWithBytes(
-                null(), text.as_ptr(), isize::try_from(text.len()).ok()?, 0x0800_0100, 0,
-            )?;
+            let ptr =
+                CFStringCreateWithBytes(null(), text.as_ptr(), isize::try_from(text.len()).ok()?, 0x0800_0100, 0)?;
             Some(Cf::from_raw(ptr))
         }
     }
@@ -171,8 +180,7 @@ impl CFType {
     pub(crate) fn dictionary(&self) -> Option<&CFDictionary> {
         // SAFETY: only cast after checking the dynamic type.
         unsafe {
-            (CFGetTypeID(self) == CFDictionaryGetTypeID())
-                .then(|| &*core::ptr::from_ref(self).cast::<CFDictionary>())
+            (CFGetTypeID(self) == CFDictionaryGetTypeID()).then(|| &*core::ptr::from_ref(self).cast::<CFDictionary>())
         }
     }
 
@@ -194,8 +202,13 @@ impl CFType {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     pub(crate) fn CGBitmapContextCreate(
-        data: *mut c_void, width: usize, height: usize, bits: usize, stride: usize,
-        space: &CGColorSpace, info: u32,
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits: usize,
+        stride: usize,
+        space: &CGColorSpace,
+        info: u32,
     ) -> Option<NonNull<CGContext>>;
     pub(crate) safe fn CGBitmapContextGetData(ctx: &CGContext) -> *mut c_void;
     pub(crate) safe fn CGBitmapContextGetBytesPerRow(ctx: &CGContext) -> usize;
@@ -241,24 +254,31 @@ pub(crate) const HIGH_QUALITY: i32 = 3;
 unsafe extern "C" {
     pub(crate) fn CTFontCreateWithName(name: &CFString, size: f64, matrix: *const c_void) -> Cf<CTFont>;
     pub(crate) fn CTFontCreateWithGraphicsFont(
-        font: &CGFont, size: f64, matrix: *const c_void, descriptor: *const c_void,
+        font: &CGFont,
+        size: f64,
+        matrix: *const c_void,
+        descriptor: *const c_void,
     ) -> Option<Cf<CTFont>>;
     pub(crate) fn CTFontCreateForString(font: &CTFont, s: &CFString, range: CFRange) -> Cf<CTFont>;
-    fn CTFontCreateUIFontForLanguage(
-        kind: u32, size: f64, language: *const CFString,
-    ) -> Option<Cf<CTFont>>;
+    fn CTFontCreateUIFontForLanguage(kind: u32, size: f64, language: *const CFString) -> Option<Cf<CTFont>>;
     pub(crate) safe fn CTFontCopyPostScriptName(font: &CTFont) -> Cf<CFString>;
     pub(crate) safe fn CTFontGetAscent(font: &CTFont) -> f64;
     pub(crate) safe fn CTFontGetDescent(font: &CTFont) -> f64;
     pub(crate) safe fn CTFontGetLeading(font: &CTFont) -> f64;
-    pub(crate) fn CTFontGetGlyphsForCharacters(
-        font: &CTFont, chars: *const u16, glyphs: *mut u16, count: isize,
-    ) -> u8;
+    pub(crate) fn CTFontGetGlyphsForCharacters(font: &CTFont, chars: *const u16, glyphs: *mut u16, count: isize) -> u8;
     pub(crate) fn CTFontGetAdvancesForGlyphs(
-        font: &CTFont, orientation: u32, glyphs: *const u16, advances: *mut CGSize, count: isize,
+        font: &CTFont,
+        orientation: u32,
+        glyphs: *const u16,
+        advances: *mut CGSize,
+        count: isize,
     ) -> f64;
     pub(crate) fn CTFontDrawGlyphs(
-        font: &CTFont, glyphs: *const u16, positions: *const CGPoint, count: usize, ctx: &CGContext,
+        font: &CTFont,
+        glyphs: *const u16,
+        positions: *const CGPoint,
+        count: usize,
+        ctx: &CGContext,
     );
     static kCTFontAttributeName: &'static CFString;
     static kCTForegroundColorAttributeName: &'static CFString;
@@ -266,7 +286,10 @@ unsafe extern "C" {
     static kCTForegroundColorFromContextAttributeName: &'static CFString;
     fn CTLineCreateWithAttributedString(text: &CFAttributedString) -> Option<Cf<CTLine>>;
     pub(crate) safe fn CTLineGetTypographicBounds(
-        line: &CTLine, ascent: &mut f64, descent: &mut f64, leading: &mut f64,
+        line: &CTLine,
+        ascent: &mut f64,
+        descent: &mut f64,
+        leading: &mut f64,
     ) -> f64;
     pub(crate) safe fn CTLineDraw(line: &CTLine, ctx: &CGContext);
     pub(crate) fn CTLineGetGlyphRuns(line: &CTLine) -> *const CFArray;
@@ -284,15 +307,17 @@ pub(crate) enum LineStyle<'a> {
     LigatureFromContext(i32),
 }
 
-unsafe fn attributes<const N: usize>(
-    keys: [&CFString; N], values: [*const c_void; N],
-) -> Option<Cf<CFDictionary>> {
+unsafe fn attributes<const N: usize>(keys: [&CFString; N], values: [*const c_void; N]) -> Option<Cf<CFDictionary>> {
     // SAFETY: caller supplies N live CF references. The type callbacks retain
     // keys and values during creation, including the temporary ligature number.
     unsafe {
         CFDictionaryCreate(
-            null(), keys.as_ptr().cast(), values.as_ptr(), isize::try_from(N).ok()?,
-            &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks,
+            null(),
+            keys.as_ptr().cast(),
+            values.as_ptr(),
+            isize::try_from(N).ok()?,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
         )
     }
 }

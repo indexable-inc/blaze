@@ -6,24 +6,29 @@ const INSTANCE: [Port; 4] = [(3, "center"), (3, "radius"), (2, "more"), (4, "col
 
 fn widths(out: &mut impl core::fmt::Write, fields: &[Port]) -> core::fmt::Result {
     for (i, (width, _)) in fields.iter().enumerate() {
-        if i != 0 { out.write_str(",")?; }
+        if i != 0 {
+            out.write_str(",")?;
+        }
         write!(out, "{width}")?;
     }
     Ok(())
 }
 
 fn gpu(out: &mut impl core::fmt::Write) -> core::fmt::Result {
-    out.write_str(r#"struct Frame { camera: vec4f, paint: vec4f, size: vec2f }
+    out.write_str(
+        r#"struct Frame { camera: vec4f, paint: vec4f, size: vec2f }
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(1) @binding(0) var map: texture_depth_2d;
 @group(1) @binding(1) var compare: sampler_comparison;
 
 struct Piece {
-"#)?;
+"#,
+    )?;
     for (i, (width, name)) in VERTEX.iter().chain(INSTANCE.iter()).enumerate() {
         writeln!(out, "    @location({i}) {name}: vec{width}f,")?;
     }
-    out.write_str(r#"}
+    out.write_str(
+        r#"}
 
 fn spot(piece: Piece) -> vec3f {
     let radius = piece.more.x;
@@ -114,5 +119,6 @@ fn lit(p: vec3f,wide: f32,count: f32,pixel: vec2f) -> f32 {
     let c: vec3f=mix((base+vec3(shine))*mix(1.,.86,paint.y),a*1.12+vec3(.10),K.a);
     return vec4(pow(c,vec3(.90)),1.);
 }
-"#)
+"#,
+    )
 }

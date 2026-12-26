@@ -49,7 +49,10 @@ impl core::fmt::Display for Invalid {
 impl core::error::Error for Invalid {}
 
 /// `bytes` as text, or the offset of its first invalid sequence.
-#[expect(blaze::forbid_unsafe_by_default, reason = "Avx2 gates SIMD dispatch and complete validation proves the str invariant")]
+#[expect(
+    blaze::forbid_unsafe_by_default,
+    reason = "Avx2 gates SIMD dispatch and complete validation proves the str invariant"
+)]
 pub fn validate(cpu: Cpu, bytes: &[u8]) -> Result<Utf8<'_>, Invalid> {
     let invalid = match cpu.path {
         Path::Scalar => first_invalid_scalar(bytes),

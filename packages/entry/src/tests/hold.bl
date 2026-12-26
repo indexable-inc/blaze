@@ -18,14 +18,24 @@ use std::time::Duration;
 use blaze_sim::{Broke, Config, Tape};
 
 use super::control_case;
-use blaze_wire::{self as wire, Answer, HostTable, code};
+use crate::{
+    entry::{Error, Status},
+    hosting::{Call, Hold, Holding, Hosting, Record},
+};
 use blaze_runtime::{cx::Cx, guest, io::Io};
-use crate::{entry::{Error, Status}, hosting::{Call, Hold, Holding, Hosting, Record}};
+use blaze_wire::{self as wire, Answer, HostTable, code};
 
 const EXCHANGE: usize = 4096;
 
 fn host(io: Io, hold: Hold) -> Box<Hosting> {
-    Hosting::holding(io, vec!["toucher".to_owned()], Vec::new(), EXCHANGE, Holding::of(hold), blaze_own::testing::heap().shared())
+    Hosting::holding(
+        io,
+        vec!["toucher".to_owned()],
+        Vec::new(),
+        EXCHANGE,
+        Holding::of(hold),
+        blaze_own::testing::heap().shared(),
+    )
 }
 
 /// Every capability the hosted wire offers, touched once each.
@@ -73,7 +83,9 @@ fn touched(call: &Call) -> String {
         Call::Clock { .. } => "clock wall".to_owned(),
         Call::Arg { .. } => "arg".to_owned(),
         Call::Grant { .. } => "grant".to_owned(),
-        Call::Effect { bytes, .. } => match guest::codec::read_effect(bytes).map(|escaped| escaped.under(blaze_core::Tag(0))) {
+        Call::Effect { bytes, .. } => match guest::codec::read_effect(bytes)
+            .map(|escaped| escaped.under(blaze_core::Tag(0)))
+        {
             Ok(blaze_core::Effect::Random { .. }) => "effect random".to_owned(),
             Ok(blaze_core::Effect::Timer { .. }) => "effect timer".to_owned(),
             Ok(other) => format!("effect {other:?}"),
@@ -110,7 +122,8 @@ fn a_program_touching_every_capability_leaves_each_touch_in_its_record() {
 fn a_replay_answers_from_the_record_and_stops_at_the_first_difference() {
     let recorded = host(Io::sim(2), Hold::Record);
     assert_eq!(guest::start(&recorded.table(), toucher), 0);
-    let record = Record::read(&recorded.record().write(blaze_own::testing::heap().alloc())).expect("the record reads back");
+    let record =
+        Record::read(&recorded.record().write(blaze_own::testing::heap().alloc())).expect("the record reads back");
 
     let elsewhere = Io::sim(77);
     let replayed = host(elsewhere.clone(), Hold::Replay(record.clone()));
@@ -122,7 +135,11 @@ fn a_replay_answers_from_the_record_and_stops_at_the_first_difference() {
     let replayed = host(Io::sim(78), Hold::Replay(record.clone()));
     assert_ne!(guest::start(&replayed.table(), other_toucher), 0, "a refused write fails the program");
     let diverged = replayed.diverged().expect("the replay stopped");
-    let at = record.calls.iter().position(|called| matches!(called.call, Call::Write { .. })).expect("the record has a write");
+    let at = record
+        .calls
+        .iter()
+        .position(|called| matches!(called.call, Call::Write { .. }))
+        .expect("the record has a write");
     assert_eq!(diverged.at, at, "{diverged}");
     assert_eq!(diverged.made, Call::Write { stream: wire::stream::OUT, bytes: b"TO OUT\n".to_vec() });
     assert!(diverged.to_string().contains(&format!("call {at} differs")), "{diverged}");
@@ -164,7 +181,9 @@ fn plan(tape: &Tape) -> (Vec<Step>, usize) {
         let step = match tape.below(5, "an entry") {
             0 => Step::Write {
                 stream: *tape.one_of(&[wire::stream::OUT, wire::stream::ERR], "a stream"),
-                bytes: (0..tape.below(40, "a length")).map(|at| b'a' + u8::try_from(at % 26).expect("remainder below 26")).collect(),
+                bytes: (0..tape.below(40, "a length"))
+                    .map(|at| b'a' + u8::try_from(at % 26).expect("remainder below 26"))
+                    .collect(),
             },
             1 => Step::Clock { which: *tape.one_of(&[wire::clock::MONOTONIC, wire::clock::WALL], "a clock") },
             2 => Step::Arg { index: tape.below(3, "an index") },
@@ -219,7 +238,9 @@ fn made(hosting: &Hosting, steps: &[Step]) -> Vec<(Answer, Vec<u8>)> {
             hosting.put(0, &[0; 64]);
             let answer = make(hosting, &table, step);
             let back = match step {
-                Step::Arg { .. } | Step::Random { .. } if answer.code == code::OK => hosting.head(usize::try_from(answer.value).expect("exchange length")),
+                Step::Arg { .. } | Step::Random { .. } if answer.code == code::OK => {
+                    hosting.head(usize::try_from(answer.value).expect("exchange length"))
+                }
                 _ => Vec::new(),
             };
             (answer, back)
@@ -238,7 +259,8 @@ fn run(plan: &(Vec<Step>, usize), plant: Plant) -> Result<(), Broke> {
         _ => host(Io::sim(5), Hold::Record),
     };
     let first = made(&recorder, steps);
-    let record = Record::read(&recorder.record().write(blaze_own::testing::heap().alloc())).map_err(|error| Broke::Oracle(format!("the record does not read back: {error}")))?;
+    let record = Record::read(&recorder.record().write(blaze_own::testing::heap().alloc()))
+        .map_err(|error| Broke::Oracle(format!("the record does not read back: {error}")))?;
     if record.calls.len() != steps.len() {
         return Err(Broke::Oracle(format!("{} calls made, {} recorded", steps.len(), record.calls.len())));
     }
@@ -252,7 +274,9 @@ fn run(plan: &(Vec<Step>, usize), plant: Plant) -> Result<(), Broke> {
     };
     let (again, diverged, left) = replay(steps);
     if again != first || diverged.is_some() || left != 0 {
-        return Err(Broke::Oracle(format!("the replay differs: {again:?} against {first:?}, diverged {diverged:?}, {left} left")));
+        return Err(Broke::Oracle(format!(
+            "the replay differs: {again:?} against {first:?}, diverged {diverged:?}, {left} left"
+        )));
     }
     let mut other = steps.clone();
     other[*changed] = Step::Arg { index: 1000 };
@@ -282,11 +306,11 @@ fn the_oracle_catches_a_recorder_that_drops_an_answers_bytes() {
 /// The run spec says how a hosted run is held: its provider and its layers.
 #[test]
 fn the_run_spec_picks_the_holding() {
-    use blaze_grant::spec::{Layer, Layers, Provider, RunSpec};
     use crate::{
         hosting::HoldError,
         layers::{Decide, Decision, Fakes, Question},
     };
+    use blaze_grant::spec::{Layer, Layers, Provider, RunSpec};
     struct No;
     impl Decide for No {
         fn decide(&mut self, _: &Question<'_>) -> Decision {
@@ -299,7 +323,12 @@ fn the_run_spec_picks_the_holding() {
     };
     let clock = || Fakes { clock: Some(5), ..Fakes::default() };
     let alloc = blaze_own::testing::heap().shared();
-    let mut spec = RunSpec::defaults(blaze_own::Vec::new_in(alloc), blaze_own::Vec::new_in(alloc), blaze_own::String::new_in(alloc), alloc);
+    let mut spec = RunSpec::defaults(
+        blaze_own::Vec::new_in(alloc),
+        blaze_own::Vec::new_in(alloc),
+        blaze_own::String::new_in(alloc),
+        alloc,
+    );
     assert!(matches!(of(&spec, None, false, Fakes::default()), Ok((Hold::Real, false, false))));
     assert!(matches!(of(&spec, None, false, clock()), Err(HoldError::FakeNotAsked)));
     spec.layers = Layers::NONE.with(Layer::Record);
@@ -323,18 +352,20 @@ fn the_run_spec_picks_the_holding() {
 #[test]
 fn inspect_recorded_bytes_and_observed_time_without_a_world() {
     use crate::hosting::Called;
-    let clock = |which, value| Called {
-        call: Call::Clock { which }, code: code::OK, value, back: Vec::new(),
+    let clock = |which, value| Called { call: Call::Clock { which }, code: code::OK, value, back: Vec::new() };
+    let mut record = Record {
+        calls: vec![
+            clock(wire::clock::MONOTONIC, 3),
+            clock(wire::clock::WALL, 100),
+            Called {
+                // CBOR [READ_ALL, "a"] and [READ, bytes(0, 255)].
+                call: Call::Effect { bytes: vec![0x82, 3, 0x61, b'a'], budget_ns: 5 },
+                code: code::OK,
+                value: 5,
+                back: vec![0x82, 3, 0x42, 0, 255],
+            },
+        ],
     };
-    let mut record = Record { calls: vec![
-        clock(wire::clock::MONOTONIC, 3),
-        clock(wire::clock::WALL, 100),
-        Called {
-            // CBOR [READ_ALL, "a"] and [READ, bytes(0, 255)].
-            call: Call::Effect { bytes: vec![0x82, 3, 0x61, b'a'], budget_ns: 5 },
-            code: code::OK, value: 5, back: vec![0x82, 3, 0x42, 0, 255],
-        },
-    ] };
     assert_eq!(record.observed_time(), None);
     record.calls.push(clock(wire::clock::MONOTONIC, 10));
     assert_eq!(record.observed_time(), Some(Duration::from_nanos(7)));

@@ -61,7 +61,8 @@ fn a_main_with_no_parameter_runs_through_the_launcher() {
         std::thread::sleep(Duration::from_millis(10));
     };
     let mut said = String::new();
-    std::io::Read::read_to_string(&mut child.stderr.take().expect("the child's stderr was piped"), &mut said).expect("the child's stderr reads");
+    std::io::Read::read_to_string(&mut child.stderr.take().expect("the child's stderr was piped"), &mut said)
+        .expect("the child's stderr reads");
     assert_eq!(status.code(), Some(i32::from(Status::FAILED.0)), "stderr: {said}");
     assert!(said.contains("bare main ran"), "the body's error is the run's words: {said}");
 }

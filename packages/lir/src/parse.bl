@@ -2,23 +2,23 @@
 //! parsed is the same bytes; text written by hand is any function the grammar spells, which
 //! the verifier then judges (`parse` checks the text, not what it means).
 
+use alloc::alloc::Global;
 use alloc::{borrow::ToOwned, string::String, string::ToString};
 use core::{alloc::Allocator, fmt};
-use alloc::alloc::Global;
 
 use blaze_format_core::SpanRef;
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, Erased, cap::Vec};
 
 use crate::{
-    GuardedVec, guard_vec,
+    GuardedVec,
     flags::{self, AtomicRmw, FloatCond, IntCond},
     func::{
-        AsmOperandKind, AsmOperandRec, AsmPieceRec, AsmRec, BlockKind, CompoundRec, Conv, DataPositionRec,
-        DataRec, DataRelocRec, Ext, FnAttrs, Func, Head, Inline, InlinedRec, IntrinsicRec, MemAttrsRec, NONE,
-        ParamFactsRec, ParamKind, ParamRec, PositionField, RangeRec, RefKind, RefRec, SigRec, SlotKind, SlotRec,
-        VarRec,
+        AsmOperandKind, AsmOperandRec, AsmPieceRec, AsmRec, BlockKind, CompoundRec, Conv, DataPositionRec, DataRec,
+        DataRelocRec, Ext, FnAttrs, Func, Head, Inline, InlinedRec, IntrinsicRec, MemAttrsRec, NONE, ParamFactsRec,
+        ParamKind, ParamRec, PositionField, RangeRec, RefKind, RefRec, SigRec, SlotKind, SlotRec, VarRec,
     },
+    guard_vec,
     op::{Field, Layout, Op},
     ty::{Scalar, Ty},
 };
@@ -252,7 +252,9 @@ impl<'t, 'a> Line<'t, 'a> {
     fn id(&mut self, prefix: &str, what: &'static str) -> Result<u32> {
         let at = self.at;
         let word = self.word(what)?;
-        if let Some(digits) = word.strip_prefix(prefix).filter(|it| !it.is_empty() && it.bytes().all(|b| b.is_ascii_digit())) {
+        if let Some(digits) =
+            word.strip_prefix(prefix).filter(|it| !it.is_empty() && it.bytes().all(|b| b.is_ascii_digit()))
+        {
             return digits.parse::<u32>().map_err(|cause| {
                 self.at = at;
                 self.err(what).because(ParseCause::Integer(cause))
@@ -297,9 +299,8 @@ impl<'t, 'a> Line<'t, 'a> {
 
     /// Fill a list's reserved count word from the actual payload.
     fn finish_list(&self, words: &mut [u32], count: usize) -> Result<()> {
-        let (slot, items) = words.get_mut(count..)
-            .and_then(|tail| tail.split_first_mut())
-            .ok_or_else(|| self.err("an operand count"))?;
+        let (slot, items) =
+            words.get_mut(count..).and_then(|tail| tail.split_first_mut()).ok_or_else(|| self.err("an operand count"))?;
         *slot = self.column_len(items.len())?;
         Ok(())
     }
@@ -440,7 +441,9 @@ impl<'t, 'a> Line<'t, 'a> {
 
     /// Bit names until the end of the line.
     fn bits<const N: usize>(&mut self, named: &[(u8, &str); N]) -> Result<u8> {
-        const { assert!(N <= 8); }
+        const {
+            assert!(N <= 8);
+        }
         let mut bits = 0;
         while self.peek().is_some() {
             let name = self.word("a flag name")?;
@@ -718,7 +721,12 @@ fn table<A: Allocator>(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<A
                     let item = words.iter().rev().fold(0u128, |it, &word| (it << 32) | u128::from(word));
                     let site = line.number("a source position's site")?;
                     line.column_start(func.data_positions.len(), 1)?;
-                    func.data_positions.push(DataPositionRec { item: item.to_le_bytes(), offset, site, field: field.to_word() });
+                    func.data_positions.push(DataPositionRec {
+                        item: item.to_le_bytes(),
+                        offset,
+                        site,
+                        field: field.to_word(),
+                    });
                     Ok(())
                 })?;
             }
@@ -1009,9 +1017,8 @@ fn instruction<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>, scratc
                 words.extend_from_slice(constant.as_slice());
             }
             Field::Cases => {
-                let width = scrutinee
-                    .and_then(|it| func.tys.get(crate::index(it)))
-                    .map_or(0, |&it| Ty(it).const_words());
+                let width =
+                    scrutinee.and_then(|it| func.tys.get(crate::index(it))).map_or(0, |&it| Ty(it).const_words());
                 let count = words.len();
                 words.push(0);
                 let mut cases = 0u32;

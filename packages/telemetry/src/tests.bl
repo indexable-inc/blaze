@@ -11,10 +11,13 @@ use blaze_own::Vec;
 use blaze_sim::{Broken, Config, Tape, controls};
 
 use super::{
-    Brief, Cell, CellOpts, ChainPlant, Dist, DistPlant, Exit, Level, Partial, Report, ReportOpts, SpanPath, Target, TaskRec,
-    TelemetryError, TelemetryPlant, WaitRec, bucket, dist::Bracket, longest_chain,
+    Brief, Cell, CellOpts, ChainPlant, Dist, DistPlant, Exit, Level, Partial, Report, ReportOpts, SpanPath, Target,
+    TaskRec, TelemetryError, TelemetryPlant, WaitRec, bucket,
+    dist::Bracket,
+    longest_chain,
     sampler::{
-        NO_CALLER, OUTSIDE, Period, Regs, Ring, RingView, SamplerPlant, SamplerRow, Symbolize, Stack, Stop, fold, take, walk,
+        NO_CALLER, OUTSIDE, Period, Regs, Ring, RingView, SamplerPlant, SamplerRow, Stack, Stop, Symbolize, fold, take,
+        walk,
     },
 };
 
@@ -97,7 +100,9 @@ pub enum ChainBroken {
 impl fmt::Display for ChainBroken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ChainBroken::Total { got, want } => write!(f, "the chain's total is {got} ns, the longest path is {want} ns"),
+            ChainBroken::Total { got, want } => {
+                write!(f, "the chain's total is {got} ns, the longest path is {want} ns")
+            }
         }
     }
 }
@@ -260,7 +265,13 @@ fn run(tape: &Tape, plant: TelemetryPlant) -> Result<(), Broken<RunBroken>> {
                 }
                 1 => {
                     let on = WAIT_ON[tape.index(3, "on")];
-                    let rec = WaitRec { task, on, target: Target::Thing { id: Some(tape.below(4, "id")) }, start: clock, end: clock + ns };
+                    let rec = WaitRec {
+                        task,
+                        on,
+                        target: Target::Thing { id: Some(tape.below(4, "id")) },
+                        start: clock,
+                        end: clock + ns,
+                    };
                     cell.wait_ended(&mut tally, rec, plant);
                     truth.waits.0 += 1;
                     truth.waits.1 += ns;
@@ -361,10 +372,17 @@ fn two_merge_orders_of_more_than_eight_wait_keys_encode_equal_bytes() {
             let mut cell = Cell::new(CellOpts { worker, level }, alloc).expect("a cell");
             cell.pool().started(0);
             let waits: StdVec<(&'static str, Option<u64>, u64)> = if worker == 0 {
-                NAMES[..8].iter().enumerate().map(|(at, name)| (*name, None, 100 + blaze_int::Cast::<usize, u64>::widen(at))).collect()
+                NAMES[..8]
+                    .iter()
+                    .enumerate()
+                    .map(|(at, name)| (*name, None, 100 + blaze_int::Cast::<usize, u64>::widen(at)))
+                    .collect()
             } else {
-                let mut waits: StdVec<(&'static str, Option<u64>, u64)> =
-                    NAMES[8..].iter().enumerate().map(|(at, name)| (*name, None, 1000 + blaze_int::Cast::<usize, u64>::widen(at))).collect();
+                let mut waits: StdVec<(&'static str, Option<u64>, u64)> = NAMES[8..]
+                    .iter()
+                    .enumerate()
+                    .map(|(at, name)| (*name, None, 1000 + blaze_int::Cast::<usize, u64>::widen(at)))
+                    .collect();
                 waits.push(("y", Some(1), 105));
                 waits.push(("z", Some(1), 105));
                 waits
@@ -424,7 +442,11 @@ fn a_parallel_spans_use_is_the_sum_over_workers_and_its_wall_is_the_openers() {
     let inline = opener.task_open("body", &a, 2, used(1));
     assert_ne!(opener.current_task(), 0, "a task begun is the worker's current task");
     let task = opener.current_task();
-    opener.wait_ended(&mut opener_tally, WaitRec { task, on: "lock", target: Target::Thing { id: None }, start: 3, end: 5 }, TelemetryPlant::None);
+    opener.wait_ended(
+        &mut opener_tally,
+        WaitRec { task, on: "lock", target: Target::Thing { id: None }, start: 3, end: 5 },
+        TelemetryPlant::None,
+    );
     opener.task_close(inline, 10, used(8), false);
     assert_eq!(opener.current_task(), 0, "the task ended: none is current");
     // Two tasks of the same span on worker 1: uses 100 and 50, neither in an opener's stretch.
@@ -478,7 +500,8 @@ fn nested_inline_tasks_and_spans_never_double_subtract_or_underflow() {
 
     // Case 1: Span("answer: reach") -> Task1 -> Task2 -> Task3 with 0 self-allocs in the span
     // and 9,369 allocs in Task2 (the exact shape that produced u64::MAX - 9368 = 18,446,744,073,709,542,247).
-    let (reach_slot, reach_path) = cell.span_open(&SpanPath::ROOT, "answer: reach", 0, allocs(100)).expect("reach slot");
+    let (reach_slot, reach_path) =
+        cell.span_open(&SpanPath::ROOT, "answer: reach", 0, allocs(100)).expect("reach slot");
     let t1 = cell.task_open("outer_task", &reach_path, 1, allocs(100));
     let t2 = cell.task_open("mid_task", &reach_path, 2, allocs(110));
     let t3 = cell.task_open("leaf_task", &reach_path, 3, allocs(110));
@@ -511,16 +534,32 @@ fn nested_inline_tasks_and_spans_never_double_subtract_or_underflow() {
 
     let row = |names: &[&str]| *report.spans().iter().find(|r| r.path.names() == names).expect("span row");
     let reach = row(&["answer: reach"]);
-    assert_eq!(reach.sum.get(super::Field::Allocs), 10 + 9_369 + 50 + 20, "exact inclusive allocs for answer: reach (no double-subtraction or u64 underflow)");
+    assert_eq!(
+        reach.sum.get(super::Field::Allocs),
+        10 + 9_369 + 50 + 20,
+        "exact inclusive allocs for answer: reach (no double-subtraction or u64 underflow)"
+    );
     assert!(reach.sum.get(super::Field::Allocs) < 1_000_000, "alloc count must never underflow near u64::MAX");
 
     let inner_span = row(&["outer_span", "inner_span"]);
-    assert_eq!(inner_span.sum.get(super::Field::Allocs), 535, "inner_span inclusive allocs = 500 (inner_t) + 35 (self)");
+    assert_eq!(
+        inner_span.sum.get(super::Field::Allocs),
+        535,
+        "inner_span inclusive allocs = 500 (inner_t) + 35 (self)"
+    );
     let outer_span = row(&["outer_span"]);
-    assert_eq!(outer_span.sum.get(super::Field::Allocs), 610, "outer_span inclusive allocs = 500 (inner_t) + 95 (outer_t) + 15 (self)");
+    assert_eq!(
+        outer_span.sum.get(super::Field::Allocs),
+        610,
+        "outer_span inclusive allocs = 500 (inner_t) + 95 (outer_t) + 15 (self)"
+    );
 
     let late_span = row(&["late_span"]);
-    assert_eq!(late_span.sum.get(super::Field::Allocs), 50, "non-LIFO span opened inside task must not subtract task's pre-span allocs");
+    assert_eq!(
+        late_span.sum.get(super::Field::Allocs),
+        50,
+        "non-LIFO span opened inside task must not subtract task's pre-span allocs"
+    );
 
     // Direct check on Brief::since: non-monotonic snapshot saturates to 0 rather than wrapping to ~u64::MAX.
     let dipped = allocs(50).since(&allocs(200));
@@ -539,18 +578,29 @@ fn a_cell_at_totals_allocates_nothing() {
             let mut tally = Tally::ZERO;
             let opened = cell.span_open(&SpanPath::ROOT, "check", 0, Brief::ZERO);
             let begun = cell.task_open("body", &SpanPath::ROOT, 1, Brief::ZERO);
-            cell.wait_ended(&mut tally, WaitRec { task: cell.current_task(), on: "lock", target: Target::Thing { id: None }, start: 1, end: 2 }, TelemetryPlant::None);
+            cell.wait_ended(
+                &mut tally,
+                WaitRec { task: cell.current_task(), on: "lock", target: Target::Thing { id: None }, start: 1, end: 2 },
+                TelemetryPlant::None,
+            );
             cell.effect(Call::Read, 0, 5);
             cell.task_close(begun, 3, Brief::ZERO, false);
             if let Some((slot, _)) = opened {
                 cell.span_close(slot, 4, Brief::ZERO);
             }
             cell.stop(5);
-            assert_eq!(tally.waits().rows.iter().flatten().count(), 1, "the wait reached the tally at {}", level.name());
+            assert_eq!(
+                tally.waits().rows.iter().flatten().count(),
+                1,
+                "the wait reached the tally at {}",
+                level.name()
+            );
         }
         match level {
             Level::Totals => assert_eq!(counting.allocations(), 0, "a Totals cell allocated"),
-            Level::Spans | Level::Detail => assert!(counting.allocations() > 0, "the control: a Spans cell reserves its tables"),
+            Level::Spans | Level::Detail => {
+                assert!(counting.allocations() > 0, "the control: a Spans cell reserves its tables")
+            }
         }
         counting.check().expect("every block freed");
     }
@@ -595,11 +645,16 @@ impl fmt::Display for SampleBroken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SampleBroken::Counts { seen, on_cpu, parked, want_parked } => {
-                write!(f, "the ring saw {seen} on-CPU and {parked} parked ticks, the run had {on_cpu} and {want_parked}")
+                write!(
+                    f,
+                    "the ring saw {seen} on-CPU and {parked} parked ticks, the run had {on_cpu} and {want_parked}"
+                )
             }
             SampleBroken::Kept { k } => write!(f, "kept sample {k} is not the tick at its stride"),
             SampleBroken::ReadPast { reads } => write!(f, "the walk read outside the stack {reads} times"),
-            SampleBroken::Fold { key, got, want } => write!(f, "function {key}: the fold says {got} ticks, the samples {want}"),
+            SampleBroken::Fold { key, got, want } => {
+                write!(f, "function {key}: the fold says {got} ticks, the samples {want}")
+            }
         }
     }
 }
@@ -646,7 +701,10 @@ fn sampler_core(tape: &Tape, plant: SamplerPlant) -> Result<(), Broken<SampleBro
             if !(BASE..TOP).contains(&at) {
                 reads_past.set(reads_past.get().wrapping_add(1));
             }
-            at.checked_sub(BASE).and_then(|off| words.get(blaze_int::Cast::<u64, usize>::saturate(off / 8))).copied().unwrap_or(0)
+            at.checked_sub(BASE)
+                .and_then(|off| words.get(blaze_int::Cast::<u64, usize>::saturate(off / 8)))
+                .copied()
+                .unwrap_or(0)
         };
         let pc = if leaf == 8 { 0x9_0000 } else { func(leaf) };
         let fp = if depth > 0 { BASE } else { 0 };
@@ -665,7 +723,12 @@ fn sampler_core(tape: &Tape, plant: SamplerPlant) -> Result<(), Broken<SampleBro
         return Err(Broken::Oracle(SampleBroken::ReadPast { reads: reads_past.get() }));
     }
     if ring.seen() != on_cpu || ring.parked() != parked {
-        return Err(Broken::Oracle(SampleBroken::Counts { seen: ring.seen(), on_cpu, parked: ring.parked(), want_parked: parked }));
+        return Err(Broken::Oracle(SampleBroken::Counts {
+            seen: ring.seen(),
+            on_cpu,
+            parked: ring.parked(),
+            want_parked: parked,
+        }));
     }
     let stride = usize::try_from(ring.stride()).unwrap();
     for (k, sample) in ring.samples().iter().enumerate() {
@@ -707,7 +770,12 @@ fn the_sampler_keeps_a_uniform_ring_and_folds_exact_counts() {
 fn the_walk_stops_at_a_corrupt_record_a_cycle_and_the_stack_end() {
     let stack = Stack { low: BASE, high: BASE + 64 };
     let words = [BASE + 16, func(1), BASE + 16, func(2), BASE + 48, func(3), 0, 0];
-    let read = |at: u64| at.checked_sub(BASE).and_then(|off| words.get(blaze_int::Cast::<u64, usize>::saturate(off / 8))).copied().unwrap_or(0);
+    let read = |at: u64| {
+        at.checked_sub(BASE)
+            .and_then(|off| words.get(blaze_int::Cast::<u64, usize>::saturate(off / 8)))
+            .copied()
+            .unwrap_or(0)
+    };
     // A cycle: the second record points at itself.
     let walked = walk(BASE, stack, read, SamplerPlant::None.sys());
     assert_eq!((walked.depth, walked.stop), (2, Stop::NotAbove));

@@ -98,13 +98,7 @@ pub fn cosine_similarity_64(t: Thread, query: &[Vec4; 16], docs: &[Vec4], scores
 ///
 /// `params` carries `(clause_count, doc_count, 0, 0)`.
 #[gpu::kernel(threads = 64)]
-pub fn trigram_bloom_filter(
-    t: Thread,
-    params: &UVec4,
-    docs: &[UVec4],
-    clauses: &[UVec4],
-    matches: &RawOut<u32>,
-) {
+pub fn trigram_bloom_filter(t: Thread, params: &UVec4, docs: &[UVec4], clauses: &[UVec4], matches: &RawOut<u32>) {
     let out = Out::new(matches);
     let doc_idx: usize = t.global().x.widen_to::<usize>();
     let param_docs: usize = params.y.widen_to::<usize>();

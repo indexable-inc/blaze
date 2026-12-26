@@ -201,13 +201,7 @@ impl crate::DebugForm for core::num::NonZero<u8> {
 impl ParseInt for u8 {
     #[inline]
     fn parse_with(text: &str, syntax: IntSyntax) -> Result<(Self, &str), ParseError> {
-        parse_unsigned_int(
-            text,
-            syntax,
-            "an integer that fits in u8",
-            u8::checked_mul,
-            u8::checked_add,
-        )
+        parse_unsigned_int(text, syntax, "an integer that fits in u8", u8::checked_mul, u8::checked_add)
     }
 }
 
@@ -260,17 +254,12 @@ impl crate::DebugForm for core::num::NonZero<i8> {
 impl ParseInt for i8 {
     #[inline]
     fn parse_with(text: &str, syntax: IntSyntax) -> Result<(Self, &str), ParseError> {
-        parse_signed_int(
-            text,
-            syntax,
-            "an integer that fits in i8",
-            u8::checked_mul,
-            u8::checked_add,
-            |n, negative| match negative {
+        parse_signed_int(text, syntax, "an integer that fits in i8", u8::checked_mul, u8::checked_add, |n, negative| {
+            match negative {
                 true => 0i8.checked_sub_unsigned(n),
                 false => 0i8.checked_add_unsigned(n),
-            },
-        )
+            }
+        })
     }
 }
 
@@ -323,13 +312,7 @@ impl crate::DebugForm for core::num::NonZero<u16> {
 impl ParseInt for u16 {
     #[inline]
     fn parse_with(text: &str, syntax: IntSyntax) -> Result<(Self, &str), ParseError> {
-        parse_unsigned_int(
-            text,
-            syntax,
-            "an integer that fits in u16",
-            u16::checked_mul,
-            u16::checked_add,
-        )
+        parse_unsigned_int(text, syntax, "an integer that fits in u16", u16::checked_mul, u16::checked_add)
     }
 }
 
@@ -445,13 +428,7 @@ impl crate::DebugForm for core::num::NonZero<u32> {
 impl ParseInt for u32 {
     #[inline]
     fn parse_with(text: &str, syntax: IntSyntax) -> Result<(Self, &str), ParseError> {
-        parse_unsigned_int(
-            text,
-            syntax,
-            "an integer that fits in u32",
-            u32::checked_mul,
-            u32::checked_add,
-        )
+        parse_unsigned_int(text, syntax, "an integer that fits in u32", u32::checked_mul, u32::checked_add)
     }
 }
 
@@ -567,13 +544,7 @@ impl crate::DebugForm for core::num::NonZero<u64> {
 impl ParseInt for u64 {
     #[inline]
     fn parse_with(text: &str, syntax: IntSyntax) -> Result<(Self, &str), ParseError> {
-        parse_unsigned_int(
-            text,
-            syntax,
-            "an integer that fits in u64",
-            u64::checked_mul,
-            u64::checked_add,
-        )
+        parse_unsigned_int(text, syntax, "an integer that fits in u64", u64::checked_mul, u64::checked_add)
     }
 }
 
@@ -689,13 +660,7 @@ impl crate::DebugForm for core::num::NonZero<usize> {
 impl ParseInt for usize {
     #[inline]
     fn parse_with(text: &str, syntax: IntSyntax) -> Result<(Self, &str), ParseError> {
-        parse_unsigned_int(
-            text,
-            syntax,
-            "an integer that fits in usize",
-            usize::checked_mul,
-            usize::checked_add,
-        )
+        parse_unsigned_int(text, syntax, "an integer that fits in usize", usize::checked_mul, usize::checked_add)
     }
 }
 
@@ -811,13 +776,7 @@ impl crate::DebugForm for core::num::NonZero<u128> {
 impl ParseInt for u128 {
     #[inline]
     fn parse_with(text: &str, syntax: IntSyntax) -> Result<(Self, &str), ParseError> {
-        parse_unsigned_int(
-            text,
-            syntax,
-            "an integer that fits in u128",
-            u128::checked_mul,
-            u128::checked_add,
-        )
+        parse_unsigned_int(text, syntax, "an integer that fits in u128", u128::checked_mul, u128::checked_add)
     }
 }
 

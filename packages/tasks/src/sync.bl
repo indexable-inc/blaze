@@ -33,10 +33,7 @@ impl<T> Drop for Publisher<T> {
 
 impl<T> Shared<T> {
     fn new(data: T) -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(State { data, closed: false, waiters: Vec::new() }),
-            ready: Condvar::new(),
-        })
+        Arc::new(Self { state: Mutex::new(State { data, closed: false, waiters: Vec::new() }), ready: Condvar::new() })
     }
 
     fn lock(&self) -> MutexGuard<'_, State<T>> {
@@ -52,7 +49,10 @@ impl<T> Shared<T> {
         }
     }
 
-    fn waiter<R>(&self, mut attempt: impl FnMut(&mut T, bool) -> Option<R>) -> impl FnMut(&mut core::task::Context<'_>) -> Poll<R> {
+    fn waiter<R>(
+        &self,
+        mut attempt: impl FnMut(&mut T, bool) -> Option<R>,
+    ) -> impl FnMut(&mut core::task::Context<'_>) -> Poll<R> {
         let mut registration = Registration { shared: self, key: None };
         move |cx| {
             // A user-supplied waker may invoke arbitrary code on clone/drop.
@@ -108,7 +108,8 @@ impl Semaphore {
     }
 
     pub fn try_acquire_owned(self: Arc<Self>) -> Result<OwnedPermit, &'static str> {
-        self.0.fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| n.checked_sub(1))
+        self.0
+            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| n.checked_sub(1))
             .map_err(|_| "no permits available")?;
         Ok(OwnedPermit(self))
     }

@@ -57,9 +57,8 @@ fn a_line_that_was_written_is_read_back() {
 #[test]
 fn a_list_has_one_form_with_one_space_or_with_two() {
     let digits = SUM.to_string();
-    let name = |reader: &mut Reader, space: &str| {
-        reader.read(format!("{digits}{space}a").as_bytes()).map(|entry| entry.name)
-    };
+    let name =
+        |reader: &mut Reader, space: &str| reader.read(format!("{digits}{space}a").as_bytes()).map(|entry| entry.name);
     let mut two = Reader::new(.Sha256);
     assert_eq!(name(&mut two, "  "), Some(b"a".to_vec()));
     assert_eq!(name(&mut two, " "), None);
@@ -72,9 +71,17 @@ fn a_list_has_one_form_with_one_space_or_with_two() {
 fn what_is_no_line_is_refused() {
     let digits = SUM.to_string();
     let wrong = [
-        String::new(), "a".to_owned(), digits.clone(), format!("{digits} "), format!("{digits}a  a"),
-        format!("{}g  a", &digits[1..]), format!("\\{digits}  a\\x"), format!("\\{digits}  a\\"),
-        format!("SHA256 (a) = {}", &digits[1..]), format!("SHA256 (a) {digits}"), format!("MD5 (a) = {digits}"),
+        String::new(),
+        "a".to_owned(),
+        digits.clone(),
+        format!("{digits} "),
+        format!("{digits}a  a"),
+        format!("{}g  a", &digits[1..]),
+        format!("\\{digits}  a\\x"),
+        format!("\\{digits}  a\\"),
+        format!("SHA256 (a) = {}", &digits[1..]),
+        format!("SHA256 (a) {digits}"),
+        format!("MD5 (a) = {digits}"),
     ];
     for line in &wrong {
         assert_eq!(Reader::new(.Sha256).read(line.as_bytes()), None, "{line}");

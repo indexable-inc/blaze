@@ -26,12 +26,12 @@
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 
-use crate::{item, slot};
 use crate::geom::{D3, P3, add, distance, dot, narrow, scale, sub, tri_normal, unit, up_f32, wide};
 use crate::ids::TriId;
 use crate::mesh::MeshView;
 use crate::plant::ClusterPlant;
 use crate::vecs::{V, adjacency, at, filled, len32, push};
+use crate::{item, slot};
 
 /// The caps of one cluster.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -131,12 +131,10 @@ pub fn clusters_planted<'a>(
     let mut placed = filled(tris.len(), false, s)?;
     // `local[v]` is `v`'s local index in the open cluster, or NONE.
     let mut local = filled(at(n), NONE, s)?;
-    let mut out = crate::vecs::guard(Clusters {
-        clusters: Vec::new(),
-        vertices: Vec::new(),
-        triangles: Vec::new(),
-        sources: Vec::new(),
-    }, opts.alloc);
+    let mut out = crate::vecs::guard(
+        Clusters { clusters: Vec::new(), vertices: Vec::new(), triangles: Vec::new(), sources: Vec::new() },
+        opts.alloc,
+    );
     for cursor in 0..tris.len() {
         if item(placed.as_slice(), cursor)? {
             continue;

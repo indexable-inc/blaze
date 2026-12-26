@@ -39,7 +39,9 @@ fn plan(ast: Ast) -> Option<Plan> {
 /// Whether `select` and `empty` mean what they do in jq's own library.
 fn is_plain(ast: Ast) -> bool {
     let mut plain = true;
-    each_def(ast, &mut |def| plain &= *def.name != *"select" && *def.name != *"empty" && !def.params.iter().any(|param| **param == *"empty"));
+    each_def(ast, &mut |def| {
+        plain &= *def.name != *"select" && *def.name != *"empty" && !def.params.iter().any(|param| **param == *"empty")
+    });
     plain
 }
 
@@ -47,7 +49,10 @@ fn is_plain(ast: Ast) -> bool {
 fn is_quiet(ast: Ast) -> bool {
     let mut quiet = true;
     each_call(ast, &mut |name| {
-        quiet &= !matches!(name, "input" | "inputs" | "debug" | "stderr" | "halt" | "halt_error" | "input_line_number" | "input_filename");
+        quiet &= !matches!(
+            name,
+            "input" | "inputs" | "debug" | "stderr" | "halt" | "halt_error" | "input_line_number" | "input_filename"
+        );
     });
     quiet
 }
@@ -250,7 +255,11 @@ impl Planner {
             return self.slot(&joined(path, &keys));
         }
         if let Some(cond) = selects(ast) {
-            return Ast::If { cond: Box::new(self.at(&cond, path)), then: Box::new(self.slot(path)), other: Some(Box::new(nothing())) };
+            return Ast::If {
+                cond: Box::new(self.at(&cond, path)),
+                then: Box::new(self.slot(path)),
+                other: Some(Box::new(nothing())),
+            };
         }
         match ast {
             Ast::Pipe(first, second) => {
@@ -258,7 +267,11 @@ impl Planner {
                     return self.at(second, &joined(path, &keys));
                 }
                 if let Some(cond) = selects(first) {
-                    return Ast::If { cond: Box::new(self.at(&cond, path)), then: self.boxed(second, path), other: Some(Box::new(nothing())) };
+                    return Ast::If {
+                        cond: Box::new(self.at(&cond, path)),
+                        then: self.boxed(second, path),
+                        other: Some(Box::new(nothing())),
+                    };
                 }
                 Ast::Pipe(self.boxed(first, path), second.clone())
             }
@@ -274,14 +287,18 @@ impl Planner {
                 Ast::Text { format: format.clone(), parts: made }
             }
             Ast::Index { of, key } => Ast::Index { of: self.boxed(of, path), key: self.boxed(key, path) },
-            Ast::Slice { of, from, to } => Ast::Slice { of: self.boxed(of, path), from: self.maybe(from, path), to: self.maybe(to, path) },
+            Ast::Slice { of, from, to } => {
+                Ast::Slice { of: self.boxed(of, path), from: self.maybe(from, path), to: self.maybe(to, path) }
+            }
             Ast::Each(of) => Ast::Each(self.boxed(of, path)),
             // At a place, the step to it is not what may fail quietly.
             Ast::Try { .. } if !path.is_empty() => Ast::Pipe(Box::new(self.slot(path)), Box::new(ast.clone())),
             Ast::Try { body, catch } => Ast::Try { body: self.boxed(body, path), catch: catch.clone() },
             Ast::Comma(first, second) => Ast::Comma(self.boxed(first, path), self.boxed(second, path)),
             Ast::Neg(of) => Ast::Neg(self.boxed(of, path)),
-            Ast::Binary { op, left, right } => Ast::Binary { op: op.clone(), left: self.boxed(left, path), right: self.boxed(right, path) },
+            Ast::Binary { op, left, right } => {
+                Ast::Binary { op: op.clone(), left: self.boxed(left, path), right: self.boxed(right, path) }
+            }
             Ast::And(left, right) => Ast::And(self.boxed(left, path), self.boxed(right, path)),
             Ast::Or(left, right) => Ast::Or(self.boxed(left, path), self.boxed(right, path)),
             Ast::Else(left, right) => Ast::Else(self.boxed(left, path), self.boxed(right, path)),
@@ -301,9 +318,12 @@ impl Planner {
                 }
                 Ast::Object(made)
             }
-            Ast::Reduce { source, pattern, init, update } => {
-                Ast::Reduce { source: self.boxed(source, path), pattern: pattern.clone(), init: self.boxed(init, path), update: update.clone() }
-            }
+            Ast::Reduce { source, pattern, init, update } => Ast::Reduce {
+                source: self.boxed(source, path),
+                pattern: pattern.clone(),
+                init: self.boxed(init, path),
+                update: update.clone(),
+            },
             Ast::Foreach { source, pattern, init, update, extract } => Ast::Foreach {
                 source: self.boxed(source, path),
                 pattern: pattern.clone(),
@@ -318,7 +338,9 @@ impl Planner {
             Ast::Def { def, body } => Ast::Def { def: def.clone(), body: self.boxed(body, path) },
             Ast::Call { .. } if is_nothing(ast) => ast.clone(),
             // Everything else is given the value at the path.
-            Ast::Dot | Ast::Format(_) | Ast::Update { .. } | Ast::Call { .. } => Ast::Pipe(Box::new(self.slot(path)), Box::new(ast.clone())),
+            Ast::Dot | Ast::Format(_) | Ast::Update { .. } | Ast::Call { .. } => {
+                Ast::Pipe(Box::new(self.slot(path)), Box::new(ast.clone()))
+            }
         }
     }
 }
@@ -334,7 +356,9 @@ impl Record for Slots<'_> {
                 return Ok(Value::text(inner));
             }
         }
-        crate::read::value(text, 0).map(|(value, _)| value).map_err(|_| crate::ops::fail("the record changed".to_string()))
+        crate::read::value(text, 0)
+            .map(|(value, _)| value)
+            .map_err(|_| crate::ops::fail("the record changed".to_string()))
     }
 
     fn text(self, slot: usize) -> Result<Option<(&str, bool)>, Stop> {
@@ -343,7 +367,11 @@ impl Record for Slots<'_> {
             Some(Picked::Missing) | None => Ok(None),
             Some(Picked::Blocked { by, keys }) => {
                 let value = crate::read::value(by, 0).map(|(value, _)| value).unwrap_or_default();
-                let key = self.keys.get(slot).and_then(|path| path.get(*keys)).map_or(Value::Null, |key| Value::Str(key.clone()));
+                let key = self
+                    .keys
+                    .get(slot)
+                    .and_then(|path| path.get(*keys))
+                    .map_or(Value::Null, |key| Value::Str(key.clone()));
                 index(&value, &key)?;
                 Ok(None)
             }

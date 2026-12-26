@@ -27,12 +27,12 @@
 //! one field each, past the slots (a value is stored once where it is made and loaded at each
 //! use; its own life is not tracked by markers).
 
-use blaze_own::Alloc;
 use crate::GuardedVec;
+use blaze_own::Alloc;
 use core::cmp::Reverse;
 
-use super::{Body, CoroutineError, Plant, align_up, try_filled, index_word, successors, zero_words};
 use super::CoroutineError::TooLarge;
+use super::{Body, CoroutineError, Plant, align_up, index_word, successors, try_filled, zero_words};
 use crate::{Block, Op, func::NONE};
 
 /// Per held block, the slots whose address may have been taken (or whose storage begun) and
@@ -54,7 +54,11 @@ pub(super) fn addressed<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result<Add
     if body.in_poll.len() != blocks || body.in_drop.len() != blocks {
         return Err(TooLarge);
     }
-    let held = body.in_poll.iter().zip(body.in_drop.iter()).enumerate()
+    let held = body
+        .in_poll
+        .iter()
+        .zip(body.in_drop.iter())
+        .enumerate()
         .filter_map(|(b, (&poll, &drop))| (poll || drop).then_some(b));
     // Per block: the slots whose last marker in it is an address or a `slot_live` (`made`),
     // or a `slot_dead` (`ended`); the slots that may be addressed where it starts and ends.
@@ -98,8 +102,8 @@ pub(super) fn addressed<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result<Add
         let output = at_end.get_mut(base..base + words).ok_or(TooLarge)?;
         for (w, out) in output.iter_mut().enumerate() {
             let i = base + w;
-            *out = *made.get(i).ok_or(TooLarge)?
-                | (*at_start.get(i).ok_or(TooLarge)? & !*ended.get(i).ok_or(TooLarge)?);
+            *out =
+                *made.get(i).ok_or(TooLarge)? | (*at_start.get(i).ok_or(TooLarge)? & !*ended.get(i).ok_or(TooLarge)?);
         }
         let mut valid = Some(());
         successors(view, view.terminator(Block(block)), |to, _| {
@@ -125,10 +129,7 @@ pub(super) fn addressed<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result<Add
 }
 
 /// Calls `f` with the index of each bit set in `bits`, rising.
-fn each_bit(
-    bits: &[u64],
-    mut f: impl FnMut(usize) -> Result<(), CoroutineError>,
-) -> Result<(), CoroutineError> {
+fn each_bit(bits: &[u64], mut f: impl FnMut(usize) -> Result<(), CoroutineError>) -> Result<(), CoroutineError> {
     for (w, &word) in bits.iter().enumerate() {
         let mut rest = word;
         while rest != 0 {
@@ -285,7 +286,10 @@ pub(super) fn offsets<'s>(
         if end > u64::from(u32::MAX) {
             return Err(CoroutineError::TooLarge);
         }
-        *offset.get_mut(i).ok_or(TooLarge)? = match u32::try_from(at) { Ok(value) => value, Err(_) => return Err(TooLarge) };
+        *offset.get_mut(i).ok_or(TooLarge)? = match u32::try_from(at) {
+            Ok(value) => value,
+            Err(_) => return Err(TooLarge),
+        };
         *placed.get_mut(i).ok_or(TooLarge)? = true;
     }
     Ok(offset)

@@ -70,11 +70,7 @@ impl Runtime {
 
     pub(crate) fn condvar(&mut self, id: &core::sync::atomic::AtomicU64) -> u32 {
         self.object(id, |_| {
-            Object::Condvar(Condvar {
-                waiters: [0; MAX_THREADS],
-                len: 0,
-                spurious: [false; MAX_THREADS],
-            })
+            Object::Condvar(Condvar { waiters: [0; MAX_THREADS], len: 0, spurious: [false; MAX_THREADS] })
         })
     }
 
@@ -197,9 +193,7 @@ impl Runtime {
             }
             false => {
                 let count = lock.readers.get_mut(me).ok_or("missing reader lane")?;
-                *count = count
-                    .checked_add(1)
-                    .ok_or("blaze-check: read guard count exhausted")?;
+                *count = count.checked_add(1).ok_or("blaze-check: read guard count exhausted")?;
             }
         }
         let sync = lock.sync;
@@ -231,9 +225,7 @@ impl Runtime {
             }
             false => {
                 let count = lock.readers.get_mut(me).ok_or("missing reader lane")?;
-                *count = count
-                    .checked_sub(1)
-                    .ok_or("blaze-check: read guard without owner")?;
+                *count = count.checked_sub(1).ok_or("blaze-check: read guard without owner")?;
                 lock.released_reads.join(&clock);
             }
         }
@@ -245,9 +237,7 @@ impl Runtime {
 
     pub(crate) fn condvar_spurious(&mut self, obj: u32) -> Result<bool, String> {
         let me = self.current();
-        let Some(Object::Condvar(condvar)) =
-            self.objects.get_mut(crate::index(obj)).map(|entry| &mut entry.obj)
-        else {
+        let Some(Object::Condvar(condvar)) = self.objects.get_mut(crate::index(obj)).map(|entry| &mut entry.obj) else {
             return Err(String::from("blaze-check: a condvar operation on another object"));
         };
         let spur = condvar.spurious.get_mut(me).ok_or("missing condvar lane")?;
@@ -308,9 +298,7 @@ impl Runtime {
     }
 
     pub(crate) fn condvar_notify(&mut self, obj: u32, all: bool) -> Result<(), String> {
-        let Some(Object::Condvar(condvar)) =
-            self.objects.get_mut(crate::index(obj)).map(|entry| &mut entry.obj)
-        else {
+        let Some(Object::Condvar(condvar)) = self.objects.get_mut(crate::index(obj)).map(|entry| &mut entry.obj) else {
             return Err(String::from("blaze-check: a condvar operation on another object"));
         };
         let len = usize::from(condvar.len);

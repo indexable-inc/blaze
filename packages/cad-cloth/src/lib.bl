@@ -230,9 +230,9 @@ mod tests;
 
 pub use cad_gear::{
     CHEST_BEACON_DEFAULT, COBRA_BUCKLE_DEFAULT, COLLAR_CLASP_DEFAULT, CadGearError, append_cad_solid_to_garment,
-    build_chest_beacon_dual_tapes, build_chest_beacon_tape, build_chest_beacon_tape_at,
-    build_cobra_buckle_dual_tapes, build_cobra_buckle_tape, build_cobra_buckle_tape_at,
-    build_collar_clasp_dual_tapes, build_collar_clasp_tape, build_collar_clasp_tape_at,
+    build_chest_beacon_dual_tapes, build_chest_beacon_tape, build_chest_beacon_tape_at, build_cobra_buckle_dual_tapes,
+    build_cobra_buckle_tape, build_cobra_buckle_tape_at, build_collar_clasp_dual_tapes, build_collar_clasp_tape,
+    build_collar_clasp_tape_at,
 };
 pub use collider::{ContactQuery, MeshCollider, UnifiedCollider};
 pub use detail::{GarmentMesh, PanelKind, PanelMeta};

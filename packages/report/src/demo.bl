@@ -1,13 +1,13 @@
 //! Stable diagnostic fixtures, independent of the caller's filesystem and terminal.
-use core::fmt::Write as _;
-use core::str::FromStr;
-use blaze_own::{Erased, FixedString, Inline};
 use crate::Severity;
 use crate::frame::words::{Area, WordsError, say_into, wording};
 use crate::frame::{
     Background, Buffer, Caps, Closing, Colour, Counts, Edit, Finding, Fixes, Form, FrameError, Input, LINK_FILE, Mark,
     Source, closing_into, render_into,
 };
+use blaze_own::{Erased, FixedString, Inline};
+use core::fmt::Write as _;
+use core::str::FromStr;
 
 impl FromStr for Caps {
     type Err = &'static str;
@@ -65,7 +65,10 @@ pub(super) fn render(caps: Caps) -> Result<FixedString<32768>, DemoError> {
     let ledger = "impl Ledger {\n    /// Adds every row.\n    pub fn total(&self, rows: &[Row]) -> u64 {\n        let mut sum = 0;\n        for row in rows {\n            sum += row.value * undefined_rate;\n        }\n        sum\n    }\n}\n";
     let run = "fn run() {\n    let task = spawn(async {\n        let a = fetch().await;\n        let b = parse(a);\n    });\n    task.wait();\n}\n";
     let area = "fn area(w: u32, h: u32) -> u32 {\n    let scale = 2;\n    w * h * scaling\n}\n";
-    let mut long = Buffer::from_str_in("/// Folds every row into the total.\npub fn fold(rows: &[Row]) -> Total {\n    let mut total = Total::default();\n", alloc);
+    let mut long = Buffer::from_str_in(
+        "/// Folds every row into the total.\npub fn fold(rows: &[Row]) -> Total {\n    let mut total = Total::default();\n",
+        alloc,
+    );
     for i in 0..24 {
         let mut row = FixedString::<80>::new();
         writeln!(row, "    total.add(rows[{i}].value, rows[{i}].weight);").map_err(|_| DemoError::Row)?;
@@ -78,7 +81,12 @@ pub(super) fn render(caps: Caps) -> Result<FixedString<32768>, DemoError> {
         Source { shown: "Cargo.toml", absolute: "Cargo.toml", text: manifest.as_bytes(), first_line: 0 },
         Source { shown: "src/ledger.rs", absolute: "/tmp/demo/src/ledger.rs", text: ledger.as_bytes(), first_line: 0 },
         Source { shown: "src/run.rs", absolute: "/tmp/demo/src/run.rs", text: run.as_bytes(), first_line: 0 },
-        Source { shown: "src/fold.rs", absolute: "/tmp/demo/src/fold.rs", text: long.as_str().as_bytes(), first_line: 0 },
+        Source {
+            shown: "src/fold.rs",
+            absolute: "/tmp/demo/src/fold.rs",
+            text: long.as_str().as_bytes(),
+            first_line: 0,
+        },
         Source { shown: "src/names.rs", absolute: "/tmp/demo/src/names.rs", text: lint.as_bytes(), first_line: 0 },
         Source { shown: "src/last.rs", absolute: "/tmp/demo/src/last.rs", text: borrow.as_bytes(), first_line: 0 },
         Source { shown: "src/area.rs", absolute: "/tmp/demo/src/area.rs", text: area.as_bytes(), first_line: 0 },
@@ -143,7 +151,12 @@ pub(super) fn render(caps: Caps) -> Result<FixedString<32768>, DemoError> {
         message: "a bare `as` cast to an integer",
         file: 4,
         item: Some(0),
-        primary: span(long.as_str(), "rows.len() as u64", 0, "use `u64::try_from` and say what happens past 2^64 rows")?,
+        primary: span(
+            long.as_str(),
+            "rows.len() as u64",
+            0,
+            "use `u64::try_from` and say what happens past 2^64 rows",
+        )?,
         secondary: &[],
         fix: &[],
     };
@@ -198,8 +211,13 @@ pub(super) fn render(caps: Caps) -> Result<FixedString<32768>, DemoError> {
     let mut out = Buffer::new(alloc);
     let mut counts = Counts { files: 8, ..Counts::default() };
     for findings in fixtures {
-        render_into(&mut out, &Input { findings, sources: &sources, link: LINK_FILE, fixes: Fixes::ByHand, ids: &[] }, caps, alloc)
-            .map_err(DemoError::Frame)?;
+        render_into(
+            &mut out,
+            &Input { findings, sources: &sources, link: LINK_FILE, fixes: Fixes::ByHand, ids: &[] },
+            caps,
+            alloc,
+        )
+        .map_err(DemoError::Frame)?;
         out.push_str("\n");
         for finding in findings {
             counts.add(finding.severity, !finding.fix.is_empty());
@@ -208,7 +226,19 @@ pub(super) fn render(caps: Caps) -> Result<FixedString<32768>, DemoError> {
     if caps.form == Form::Frames {
         out.push_str("── the closing line ──\n");
     }
-    closing_into(&mut out, &Closing { counts, checked: 8, nanos: 2_400_000, changed: Some(0), fixes: Fixes::ByHand, coverage: None, fix_with: "" }, caps);
+    closing_into(
+        &mut out,
+        &Closing {
+            counts,
+            checked: 8,
+            nanos: 2_400_000,
+            changed: Some(0),
+            fixes: Fixes::ByHand,
+            coverage: None,
+            fix_with: "",
+        },
+        caps,
+    );
     let mut text = FixedString::new();
     text.try_push_str(out.as_str()).map_err(|_| DemoError::Output)?;
     Ok(text)

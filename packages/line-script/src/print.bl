@@ -56,7 +56,9 @@ pub fn printf(format: &[u8], values: &[Value], convert: &[u8], mut out: Vec<u8>)
                 return values.next().map_or(0, |value| value.number() as i64);
             }
             let mut count = 0i64;
-            while let Some(&digit) = format.get(*at) && digit.is_ascii_digit() {
+            while let Some(&digit) = format.get(*at)
+                && digit.is_ascii_digit()
+            {
                 count = (count * 10 + i64::from(digit - b'0')).min(1 << 30);
                 *at += 1;
             }
@@ -82,7 +84,10 @@ pub fn printf(format: &[u8], values: &[Value], convert: &[u8], mut out: Vec<u8>)
             out.push(b'%');
             continue;
         }
-        if !matches!(kind, b'd' | b'i' | b'o' | b'x' | b'X' | b'u' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'c' | b's') {
+        if !matches!(
+            kind,
+            b'd' | b'i' | b'o' | b'x' | b'X' | b'u' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'c' | b's'
+        ) {
             out.extend_from_slice(&format[start..at]);
             continue;
         }
@@ -104,7 +109,7 @@ pub fn printf(format: &[u8], values: &[Value], convert: &[u8], mut out: Vec<u8>)
                     text.truncate(posix_patterns::width(&text).min(text.len()));
                 }
                 pad(&text, &spec, mut out);
-            },
+            }
             b's' => {
                 let mut text = Vec::new();
                 value.push(convert, mut text);
@@ -112,8 +117,8 @@ pub fn printf(format: &[u8], values: &[Value], convert: &[u8], mut out: Vec<u8>)
                     text.truncate(offset(&text, most));
                 }
                 pad(&text, &spec, mut out);
-            },
-            _ => {},
+            }
+            _ => {}
         }
     }
     out.extend_from_slice(&format[at..]);
@@ -234,7 +239,7 @@ fn push_float(number: f64, kind: u8, spec: &Spec, mut out: Vec<u8>) {
                 digits.push('.');
             }
             digits
-        },
+        }
         b'e' | b'E' => scientific(value, exact, spec.other),
         _ => {
             let exact = exact.max(1);
@@ -250,7 +255,7 @@ fn push_float(number: f64, kind: u8, spec: &Spec, mut out: Vec<u8>) {
                 let digits = format!("{value:.places$}");
                 if spec.other { digits } else { shorter(&digits).to_owned() }
             }
-        },
+        }
     };
     let digits = if kind.is_ascii_uppercase() { digits.to_uppercase() } else { digits };
     put(sign, &digits, spec, spec.zero, mut out);
@@ -277,15 +282,45 @@ fn formats() {
         String::from_utf8(move out).unwrap()
     };
     let numbers = [
-        ("%d", 3.99, "3"), ("%5d|", 42.0, "   42|"), ("%-5d|", 42.0, "42   |"), ("%05d", -42.0, "-0042"), ("%+d", 42.0, "+42"), ("%.3d", 7.0, "007"),
-        ("%x", 255.0, "ff"), ("%#X", 255.0, "0XFF"), ("%o", 8.0, "10"), ("%e", 1234.5, "1.234500e+03"), ("%.2E", 0.00012, "1.20E-04"),
-        ("%g", 100000.0, "100000"), ("%g", 1_000_000.0, "1e+06"), ("%g", 0.0001, "0.0001"), ("%g", 0.00001, "1e-05"), ("%#g", 1.5, "1.50000"),
-        ("%.3f", 2.0005, "2.001"), ("%8.2f|", 3.14159, "    3.14|"), ("%08.2f", -3.14159, "-0003.14"), ("%c", 65.0, "A"), ("%c", 233.0, "é"),
-        ("%s", 0.1, "0.1"), ("%s", 3.0, "3"), ("%.0f", 2.5, "2"), ("100%%", 0.0, "100%"), ("%z", 1.0, "%z"),
+        ("%d", 3.99, "3"),
+        ("%5d|", 42.0, "   42|"),
+        ("%-5d|", 42.0, "42   |"),
+        ("%05d", -42.0, "-0042"),
+        ("%+d", 42.0, "+42"),
+        ("%.3d", 7.0, "007"),
+        ("%x", 255.0, "ff"),
+        ("%#X", 255.0, "0XFF"),
+        ("%o", 8.0, "10"),
+        ("%e", 1234.5, "1.234500e+03"),
+        ("%.2E", 0.00012, "1.20E-04"),
+        ("%g", 100000.0, "100000"),
+        ("%g", 1_000_000.0, "1e+06"),
+        ("%g", 0.0001, "0.0001"),
+        ("%g", 0.00001, "1e-05"),
+        ("%#g", 1.5, "1.50000"),
+        ("%.3f", 2.0005, "2.001"),
+        ("%8.2f|", 3.14159, "    3.14|"),
+        ("%08.2f", -3.14159, "-0003.14"),
+        ("%c", 65.0, "A"),
+        ("%c", 233.0, "é"),
+        ("%s", 0.1, "0.1"),
+        ("%s", 3.0, "3"),
+        ("%.0f", 2.5, "2"),
+        ("100%%", 0.0, "100%"),
+        ("%z", 1.0, "%z"),
     ];
     for (format, number, expected) in numbers {
         assert_eq!(made(format, &[Value::Number(*number)]), *expected, "{format}");
     }
-    assert_eq!(made("%5s|%-5s|%.1s|%c", &[Value::text(b"ab"), Value::text(b"cd"), Value::text("éa".as_bytes()), Value::text(b"xyz")]), "   ab|cd   |é|x");
-    assert_eq!(made("%*d|%.*f", &[Value::Number(4.0), Value::Number(7.0), Value::Number(1.0), Value::Number(0.25)]), "   7|0.2");
+    assert_eq!(
+        made(
+            "%5s|%-5s|%.1s|%c",
+            &[Value::text(b"ab"), Value::text(b"cd"), Value::text("éa".as_bytes()), Value::text(b"xyz")]
+        ),
+        "   ab|cd   |é|x"
+    );
+    assert_eq!(
+        made("%*d|%.*f", &[Value::Number(4.0), Value::Number(7.0), Value::Number(1.0), Value::Number(0.25)]),
+        "   7|0.2"
+    );
 }

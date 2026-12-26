@@ -16,12 +16,12 @@ use blaze_core::sim::seeds::{Ended, Fault, Given as SeedsGiven, Seeds, World};
 use blaze_sim::{Tail, Tape};
 
 use super::{Again, Case, DrawnGiven, DrawnWorld, run_with};
-use blaze_runtime::{cx::Cx, mem::Frame};
+use crate::simtest::{
+    granted::{Planned, Setup, Test, boot, spec_of},
+    param::{Draws, Making, Param},
+};
 use blaze_grant::grant::{Given, LaunchAlloc, Manifest, Refused};
-use crate::{simtest::{
-        granted::{Planned, Setup, Test, boot, spec_of},
-        param::{Draws, Making, Param},
-    }};
+use blaze_runtime::{cx::Cx, mem::Frame};
 
 static MANIFEST: Manifest = Manifest::new(&[]);
 static SETUP: Setup = Setup::DEFAULT;
@@ -83,11 +83,16 @@ fn a_large_input_is_reported_shrunk_and_replays_from_its_line() {
     let seed = between(report, "BLAZE_SIM_SEED=", ' ');
     let tape = between(report, "BLAZE_SIM_TAPE='", '\'');
     let world = SeedsGiven::parse(Some(seed), None).unwrap_or_else(|why| panic!("the replay line's seed: {why}"));
-    let again = match run_with(&test, DrawnGiven { world, tape: Some(tape) }, None, alloc(), &fails_from(9), Again::Replay) {
-        Ok(_) => panic!("the replay line's seed {seed} and tape `{tape}` passed:\n{report}"),
-        Err(again) => again,
-    };
-    assert!(again.as_str().contains("  xs = [0, 0, 0, 0, 0, 0, 0, 0, 0]\n"), "the replay drew another value:\n{}", again.as_str());
+    let again =
+        match run_with(&test, DrawnGiven { world, tape: Some(tape) }, None, alloc(), &fails_from(9), Again::Replay) {
+            Ok(_) => panic!("the replay line's seed {seed} and tape `{tape}` passed:\n{report}"),
+            Err(again) => again,
+        };
+    assert!(
+        again.as_str().contains("  xs = [0, 0, 0, 0, 0, 0, 0, 0, 0]\n"),
+        "the replay drew another value:\n{}",
+        again.as_str()
+    );
     // The control: the same search, a bound no drawn list reaches.
     if let Err(report) = run_with(&test, nothing_given(), None, alloc(), &fails_from(17), Again::Replay) {
         panic!("the control failed:\n{}", report.as_str());
@@ -153,13 +158,20 @@ fn a_restart_draws_what_the_first_start_drew() {
             shown: None,
             again,
         };
-        let mut world = DrawnWorld { io: boot(0, &SETUP, &[]), spec: &spec, manifest: &MANIFEST, body: &body, alloc, case: &case };
+        let mut world =
+            DrawnWorld { io: boot(0, &SETUP, &[]), spec: &spec, manifest: &MANIFEST, body: &body, alloc, case: &case };
         (world.run(), world.run())
     };
     for seed in 0..40 {
-        assert_eq!(starts(Again::Replay, seed), (Ended::Well, Ended::Well), "tape {seed}: a restart did not get the first start's values");
+        assert_eq!(
+            starts(Again::Replay, seed),
+            (Ended::Well, Ended::Well),
+            "tape {seed}: a restart did not get the first start's values"
+        );
     }
     let caught = (0..40).filter(|&seed| matches!(starts(Again::Live, seed).1, Ended::Panicked(_))).count();
     assert!(caught > 0, "the planted redraw was caught at no tape: the oracle is blind");
-    std::println!("drawn: restarts draw the first start's values; the planted redraw is caught at {caught} of 40 tapes");
+    std::println!(
+        "drawn: restarts draw the first start's values; the planted redraw is caught at {caught} of 40 tapes"
+    );
 }

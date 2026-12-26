@@ -46,25 +46,16 @@ mod tests {
         assert_eq!(scan(br#"f"{x}""#), None);
         assert_eq!(scan(br#"r"{x}""#), None);
         for literal in [r#"re"{x}""#, r###"re##"x"#y"##"###] {
-            assert_eq!(
-                scan(format!("{literal} tail").as_bytes()),
-                Some(Literal { len: literal.len(), error: None }),
-            );
+            assert_eq!(scan(format!("{literal} tail").as_bytes()), Some(Literal { len: literal.len(), error: None }),);
         }
     }
 
     #[test]
     fn missing_or_oversized_delimiters_are_diagnosed() {
         let partial = br##"re#"x""##;
-        assert_eq!(
-            scan(partial),
-            Some(Literal { len: partial.len(), error: Some(Error::Unterminated) }),
-        );
+        assert_eq!(scan(partial), Some(Literal { len: partial.len(), error: Some(Error::Unterminated) }),);
         let hashes = "#".repeat(256);
         let long = format!("re{hashes}\"x\"{hashes}");
-        assert_eq!(
-            scan(long.as_bytes()),
-            Some(Literal { len: long.len(), error: Some(Error::TooManyHashes) }),
-        );
+        assert_eq!(scan(long.as_bytes()), Some(Literal { len: long.len(), error: Some(Error::TooManyHashes) }),);
     }
 }

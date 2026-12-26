@@ -262,4 +262,3 @@ fn satisfied_raw_growth_requests_leave_storage_untouched() {
     assert_eq!(counting.allocations(), 2);
     counting.assert_empty();
 }
-

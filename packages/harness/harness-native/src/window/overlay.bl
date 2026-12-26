@@ -210,11 +210,20 @@ impl Overlays {
             let [x, y, width, height] = f.rect;
             let [_, _, plate_width, plate_height] = f.plate;
             // Reject invalid layout before giving AppKit a frame.
-            if !zoom.is_finite() || zoom <= 0.0 || !backing.is_finite() || backing <= 0.0
+            if !zoom.is_finite()
+                || zoom <= 0.0
+                || !backing.is_finite()
+                || backing <= 0.0
                 || !f.rect.iter().all(|v| v.is_finite())
-                || width <= 0.0 || height <= 0.0
-                || (f.glass && (!f.plate.iter().all(|v| v.is_finite()) || plate_width < 0.0 || plate_height < 0.0
-                    || !f.radius.is_finite() || f.radius < 0.0 || !f.alpha.is_finite()))
+                || width <= 0.0
+                || height <= 0.0
+                || (f.glass
+                    && (!f.plate.iter().all(|v| v.is_finite())
+                        || plate_width < 0.0
+                        || plate_height < 0.0
+                        || !f.radius.is_finite()
+                        || f.radius < 0.0
+                        || !f.alpha.is_finite()))
             {
                 eprintln!("harness-native: overlay {}: invalid geometry for Metal layer", f.id);
                 out.push(None);
@@ -222,7 +231,12 @@ impl Overlays {
             }
             let at = match self.panels.iter().position(|p| p.id == f.id) {
                 Some(i) => i,
-                None => match self.panels.iter().position(|p| p.id == 0 && !p.shown).or_else(|| self.panels.iter().position(|p| p.id == 0)) {
+                None => match self
+                    .panels
+                    .iter()
+                    .position(|p| p.id == 0 && !p.shown)
+                    .or_else(|| self.panels.iter().position(|p| p.id == 0))
+                {
                     Some(i) => i,
                     None => {
                         let Some(p) = self.make(mtm, f.id) else {
@@ -247,9 +261,11 @@ impl Overlays {
                 (frame.size.height * f64::from(backing)).round().max(1.0),
             );
             // Apply the renderer's maximum 2D texture edge to the actual window conversion.
-            if !frame.origin.x.is_finite() || !frame.origin.y.is_finite()
+            if !frame.origin.x.is_finite()
+                || !frame.origin.y.is_finite()
                 || !(frame.size.width > 0.0 && frame.size.height > 0.0)
-                || pixels.width > 16_384.0 || pixels.height > 16_384.0
+                || pixels.width > 16_384.0
+                || pixels.height > 16_384.0
             {
                 eprintln!("harness-native: overlay {}: invalid screen frame or drawable size", f.id);
                 out.push(None);
@@ -266,7 +282,11 @@ impl Overlays {
             // The glass where the plate is drawn this frame and as faded as it is (a plain container, so up from the bottom).
             let corner = f.glass.then(|| {
                 let [x, y, w, h] = f.plate.map(|v| f64::from(v) * z);
-                (NSRect::new(NSPoint::new(x, frame.size.height - y - h), NSSize::new(w, h)), f64::from(f.radius) * z, f64::from(f.alpha))
+                (
+                    NSRect::new(NSPoint::new(x, frame.size.height - y - h), NSSize::new(w, h)),
+                    f64::from(f.radius) * z,
+                    f64::from(f.alpha),
+                )
             });
             if p.corner != corner {
                 p.glass.setHidden(corner.is_none());
@@ -293,7 +313,10 @@ impl Overlays {
             match p.layer.nextDrawable() {
                 Some(d) => out.push(Some(Dest::Drawable(d))),
                 None => {
-                    eprintln!("harness-native: overlay {}: its window's layer gave no drawable: not shown this frame", f.id);
+                    eprintln!(
+                        "harness-native: overlay {}: its window's layer gave no drawable: not shown this frame",
+                        f.id
+                    );
                     out.push(None);
                 }
             }
@@ -371,7 +394,9 @@ impl Overlays {
         );
         panel.setAcceptsMouseMovedEvents(true);
         let view = OverlayView::new(mtm, self.main.clone(), rect)?;
-        view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+        view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(&*self.device));
         layer.setPixelFormat(gpu::PIXEL_FORMAT);
@@ -397,7 +422,13 @@ impl Overlays {
         // SAFETY: the area is installed only on its owner, which implements all requested
         // tracking selectors and retains the area while installed. No user info.
         let area = unsafe {
-            NSTrackingArea::initWithRect_options_owner_userInfo(NSTrackingArea::alloc(), NSRect::ZERO, options, Some(&view), None)
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                options,
+                Some(&view),
+                None,
+            )
         };
         view.addTrackingArea(&area);
         // The glass under the view, filling the panel as the view does; hidden until a frosted overlay takes the panel.

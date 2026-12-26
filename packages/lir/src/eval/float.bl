@@ -398,8 +398,7 @@ pub(crate) fn float_convert(op: Op, from: Ty, to: Ty, a: u128) -> Result<u128, &
     let (Some(source), Some(target)) = (Format::of(from), Format::of(to)) else {
         return Err("a float conversion from or to a type that is not a scalar float");
     };
-    if (op == Op::Fpext && source.width() >= target.width())
-        || (op == Op::Fptrunc && source.width() <= target.width())
+    if (op == Op::Fpext && source.width() >= target.width()) || (op == Op::Fptrunc && source.width() <= target.width())
     {
         return Err("a float conversion whose width change disagrees with its operation");
     }
@@ -549,18 +548,26 @@ pub(crate) fn float_unary(op: Op, ty: Ty, a: u128) -> Result<u128, &'static str>
     };
     let a = a & low(format.width());
     let (negative, class) = format.unpack(a);
-    enum Round { Down, Up, NearestEven, NearestAway, TowardZero }
+    enum Round {
+        Down,
+        Up,
+        NearestEven,
+        NearestAway,
+        TowardZero,
+    }
     let round = match kind {
         // Sign operations preserve NaN payloads and the signaling bit.
         FloatUnary::Fneg => return Ok(a ^ format.sign()),
         FloatUnary::Fabs => return Ok(format.magnitude(a)),
-        FloatUnary::Sqrt => return Ok(match class {
-            Class::Zero => a,
-            Class::Nan => format.nan(),
-            Class::Inf | Class::Finite { .. } if negative => format.nan(),
-            Class::Inf => a,
-            Class::Finite { m, e } => sqrt(format, m, e),
-        }),
+        FloatUnary::Sqrt => {
+            return Ok(match class {
+                Class::Zero => a,
+                Class::Nan => format.nan(),
+                Class::Inf | Class::Finite { .. } if negative => format.nan(),
+                Class::Inf => a,
+                Class::Finite { m, e } => sqrt(format, m, e),
+            })
+        }
         FloatUnary::Floor => Round::Down,
         FloatUnary::Ceil => Round::Up,
         FloatUnary::Nearest => Round::NearestEven,

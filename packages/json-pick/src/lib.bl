@@ -120,7 +120,14 @@ impl<'p, A: Allocator, S: Allocator> Picker<'p, A, S> {
 
     /// The value at the start of `rest`, the last part of `text`, for the tree's `node`, which is
     /// `keys` keys below the top. Returns what follows it.
-    fn wanted<'t>(mut self, text: &'t str, rest: &'t [u8], node: usize, keys: usize, mut slots: [Picked<'t>]) -> Option<&'t [u8]> {
+    fn wanted<'t>(
+        mut self,
+        text: &'t str,
+        rest: &'t [u8],
+        node: usize,
+        keys: usize,
+        mut slots: [Picked<'t>],
+    ) -> Option<&'t [u8]> {
         let paths = self.paths;
         let here = &paths.nodes[node];
         let mut plain = true;
@@ -145,7 +152,14 @@ impl<'p, A: Allocator, S: Allocator> Picker<'p, A, S> {
     }
 
     /// The map whose inside starts `rest`.
-    fn object<'t>(mut self, text: &'t str, rest: &'t [u8], here: &Node<A>, keys: usize, mut slots: [Picked<'t>]) -> Option<&'t [u8]> {
+    fn object<'t>(
+        mut self,
+        text: &'t str,
+        rest: &'t [u8],
+        here: &Node<A>,
+        keys: usize,
+        mut slots: [Picked<'t>],
+    ) -> Option<&'t [u8]> {
         if keys == self.most_depth {
             return None;
         }
@@ -350,7 +364,9 @@ fn key<'t>(text: &str, rest: &'t [u8]) -> Option<&'t [u8]> {
 
 /// The value of a key which ends right before `rest`.
 fn value_after(rest: &[u8]) -> Option<&[u8]> {
-    if let [b':', first, ..] = rest && first > b' ' {
+    if let [b':', first, ..] = rest
+        && first > b' '
+    {
         return rest.get(1..);
     }
     let [b':', after @ ..] = blanks(rest) else { return None };

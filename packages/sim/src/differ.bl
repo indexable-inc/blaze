@@ -168,10 +168,9 @@ pub enum Refused {
 impl Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Refused::TooFewSides { given } => write!(
-                f,
-                "a differential test compares two sides at least, and was given {given} (rule 78)"
-            ),
+            Refused::TooFewSides { given } => {
+                write!(f, "a differential test compares two sides at least, and was given {given} (rule 78)")
+            }
             Refused::TooManySides { given, most } => write!(
                 f,
                 "a differential test compares at most {most} sides, and was given {given} (rule 18: a table has a cap)"
@@ -230,10 +229,7 @@ impl Tally {
 
     /// Cases the draw discarded: entered and none of equal, approved or differing.
     pub fn discarded(&self) -> u32 {
-        self.entered
-            .saturating_sub(self.equal)
-            .saturating_sub(self.approved)
-            .saturating_sub(self.differed)
+        self.entered.saturating_sub(self.equal).saturating_sub(self.approved).saturating_sub(self.differed)
     }
 }
 
@@ -259,11 +255,7 @@ impl Summary {
     /// none when the run was not judged.
     pub fn stale(&self) -> impl Iterator<Item = &'static str> + '_ {
         let judged = self.judged;
-        self.tally
-            .fired()
-            .iter()
-            .filter(move |(_, count)| judged && *count == 0)
-            .map(|(reason, _)| *reason)
+        self.tally.fired().iter().filter(move |(_, count)| judged && *count == 0).map(|(reason, _)| *reason)
     }
 }
 
@@ -286,11 +278,7 @@ impl Display for Summary {
         if !self.judged && tally.entered == self.declared {
             f.write_str("; approvals not judged: no passing run of the declared seeds")?;
         } else if !self.judged {
-            write!(
-                f,
-                "; approvals not judged: {} cases ran, not the {} declared",
-                tally.entered, self.declared
-            )?;
+            write!(f, "; approvals not judged: {} cases ran, not the {} declared", tally.entered, self.declared)?;
         }
         Ok(())
     }
@@ -318,8 +306,7 @@ pub fn compare<I: Debug, O: Debug + PartialEq>(
     let declared = config.cases;
     let declared_run = given_is_declared(&config.given, declared);
     let mut tally = Tally::new(judge.approved);
-    let verdict =
-        search(config, |tape| one_case(tape, &mut draw, first, others, judge, &mut tally));
+    let verdict = search(config, |tape| one_case(tape, &mut draw, first, others, judge, &mut tally));
     let passed = matches!(verdict, Verdict::Passed(_));
     Ok(Compared { verdict, summary: Summary::new(tally, declared, passed && declared_run) })
 }
@@ -349,13 +336,12 @@ pub fn differ_all<I: Debug, O: Debug + PartialEq>(
     judge: Differ<'_, I, O>,
 ) -> Result<(), String> {
     let at = Location::caller();
-    let (first, others) = shape(sides, &judge)
-        .map_err(|refused| format!("blaze-sim: differ at {}:{}: {refused}", at.file(), at.line()))?;
+    let (first, others) =
+        shape(sides, &judge).map_err(|refused| format!("blaze-sim: differ at {}:{}: {refused}", at.file(), at.line()))?;
     let declared = config.cases;
     let mut tally = Tally::new(judge.approved);
     // A replay can have exactly as many cases as the declared run.
-    let declared_run =
-        check_declared(config, |tape| one_case(tape, &mut draw, first, others, &judge, &mut tally))?;
+    let declared_run = check_declared(config, |tape| one_case(tape, &mut draw, first, others, &judge, &mut tally))?;
     let summary = Summary::new(tally, declared, declared_run);
     say_summary(at, &summary);
     if summary.stale().next().is_some() {
@@ -570,16 +556,14 @@ pub fn cache_edits<I: Clone, O: PartialEq>(
         }
         let want = fresh(&input);
         if kept(&input) != want {
-            return Err(Broke::oracle_parts(&[
-                &|out| out.put_str("stale answer after edit "),
-                &|out| blaze_text::Show::show(&step, out),
-            ]));
+            return Err(Broke::oracle_parts(&[&|out| out.put_str("stale answer after edit "), &|out| {
+                blaze_text::Show::show(&step, out)
+            }]));
         }
         if kept(&input) != want {
-            return Err(Broke::oracle_parts(&[
-                &|out| out.put_str("stale answer on repeat after edit "),
-                &|out| blaze_text::Show::show(&step, out),
-            ]));
+            return Err(Broke::oracle_parts(&[&|out| out.put_str("stale answer on repeat after edit "), &|out| {
+                blaze_text::Show::show(&step, out)
+            }]));
         }
     }
     Ok(())
@@ -588,12 +572,6 @@ pub fn cache_edits<I: Clone, O: PartialEq>(
 #[test]
 fn stale_after_an_edit() {
     let mut first = None;
-    let result = cache_edits(
-        &Tape::calm(),
-        false,
-        |_, x| *x = !*x,
-        |x| *first.get_or_insert(*x),
-        |x| *x,
-    );
+    let result = cache_edits(&Tape::calm(), false, |_, x| *x = !*x, |x| *first.get_or_insert(*x), |x| *x);
     assert_eq!(result, Err(Broke::oracle("stale answer after edit 1")));
 }

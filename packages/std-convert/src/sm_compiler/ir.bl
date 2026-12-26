@@ -1,6 +1,10 @@
 //! The effect graph shared by lowering, analysis and emission.
 
-use alloc::{collections::{BTreeMap, BTreeSet}, string::String, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    string::String,
+    vec::Vec,
+};
 
 use crate::catalog::EffectKind;
 

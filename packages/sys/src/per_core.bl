@@ -101,7 +101,8 @@ pub fn sample_per_core_ticks(out: &mut [CoreTicks]) -> Result<usize, Errno> {
         const MAX_READS: usize = 16;
 
         let mut buf = [0u8; STAT_BUF];
-        let len = read_proc_file(crate::Path::new(const { crate::cstr_from_nul(b"/proc/stat\0") }), &mut buf, MAX_READS)?;
+        let len =
+            read_proc_file(crate::Path::new(const { crate::cstr_from_nul(b"/proc/stat\0") }), &mut buf, MAX_READS)?;
         let slice = buf.get(..len).unwrap_or(&[]);
         Ok(parse_linux_proc_stat(slice, out))
     }
@@ -113,11 +114,7 @@ pub fn sample_per_core_ticks(out: &mut [CoreTicks]) -> Result<usize, Errno> {
         }
         let sys = crate::windows::threading::get_system_times().map_err(|err| err.to_errno())?;
         if let Some(dst) = out.first_mut() {
-            *dst = crate::win_pure::windows_times_to_core_ticks(
-                sys.idle_100ns,
-                sys.kernel_100ns,
-                sys.user_100ns,
-            );
+            *dst = crate::win_pure::windows_times_to_core_ticks(sys.idle_100ns, sys.kernel_100ns, sys.user_100ns);
             return Ok(1);
         }
         Ok(0)
@@ -291,10 +288,7 @@ ctxt 99999\n";
         assert_eq!(tiny[0], CoreTicks { user: 10, nice: 20, system: 30, idle: 40 });
     }
 
-    #[cfg(any(
-        target_os = "macos",
-        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-    ))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
     #[test]
     #[blaze::may(panic, alloc)]
     fn sample_per_core_ticks_reads_live_cores_and_valid_deltas() {
@@ -303,10 +297,7 @@ ctxt 99999\n";
         let n1 = crate::test_support::ok(sample_per_core_ticks(&mut first));
         assert!(n1 > 0, "expected at least 1 logical CPU core");
         assert!(n1 <= MAX_CORES);
-        assert!(
-            first[..n1].iter().any(|c| c.total_ticks() > 0),
-            "expected nonzero cumulative ticks across live cores"
-        );
+        assert!(first[..n1].iter().any(|c| c.total_ticks() > 0), "expected nonzero cumulative ticks across live cores");
 
         // Brief real work so at least one core advances scheduler ticks cleanly.
         let mut acc = 0u64;

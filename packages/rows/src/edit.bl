@@ -14,34 +14,26 @@ pub(crate) type Change(
     pub(crate) replacements: usize,
 )
 
-pub type Edit<D>(
-    disk: D,
-    changes: Result<Vec<Change>, Error>,
-    skipped: usize,
-)
+pub type Edit<D>(disk: D, changes: Result<Vec<Change>, Error>, skipped: usize)
 
-pub type Summary(
-    pub files: usize,
-    pub replacements: usize,
-    pub skipped: usize,
-)
+pub type Summary(pub files: usize, pub replacements: usize, pub skipped: usize)
 
-pub type Preview<'a>(
-    pub path: &'a str,
-    pub replacements: usize,
-    pub diff: String,
-)
+pub type Preview<'a>(pub path: &'a str, pub replacements: usize, pub diff: String)
 
 impl<D> Edit<D> {
     /// Only changed files, without staging any writes.
     pub fn preview(self, move mut emit: impl FnMut(Preview<'_>) -> bool) -> Result<(), Error> {
         let changes = self.changes.as_ref().map_err(|e| Error::new(e.kind(), e.to_string()))?;
         for change in changes {
-            if change.before == change.after { continue; }
+            if change.before == change.after {
+                continue;
+            }
             let mut bytes = Vec::new();
             change.preview(&mut bytes)?;
             let diff = String::from_utf8(move bytes).map_err(|_| Error::from(ErrorKind::InvalidData))?;
-            if !emit(Preview { path: &change.path, replacements: change.replacements, diff }) { break; }
+            if !emit(Preview { path: &change.path, replacements: change.replacements, diff }) {
+                break;
+            }
         }
         Ok(())
     }
@@ -92,13 +84,7 @@ impl Change {
     }
 
     fn preview(self, out: &mut dyn Write) -> Result<(), Error> {
-        writeln!(
-            out,
-            "{} ({} replacement{})",
-            self.path,
-            self.replacements,
-            plural(self.replacements)
-        )?;
+        writeln!(out, "{} ({} replacement{})", self.path, self.replacements, plural(self.replacements))?;
         let mut old = self.before.split_inclusive('\n');
         let mut new = self.after.split_inclusive('\n');
         let mut shown = 0;
@@ -136,17 +122,10 @@ impl<D: Storage> Edit<D> {
     }
 
     pub fn new(move disk: D, path: &str) -> Self {
-        let changes =
-            disk.load(Path::new(path)).map_err(|e| at(Path::new(path), move e)).and_then(|bytes| {
-                let before =
-                    String::from_utf8(move bytes).map_err(|_| invalid(path, "expected UTF-8 text"))?;
-                Ok(Vec::from([Change {
-                    path: path.into(),
-                    after: before.clone(),
-                    before,
-                    replacements: 0,
-                }]))
-            });
+        let changes = disk.load(Path::new(path)).map_err(|e| at(Path::new(path), move e)).and_then(|bytes| {
+            let before = String::from_utf8(move bytes).map_err(|_| invalid(path, "expected UTF-8 text"))?;
+            Ok(Vec::from([Change { path: path.into(), after: before.clone(), before, replacements: 0 }]))
+        });
         Self { disk, changes, skipped: 0 }
     }
 
@@ -166,10 +145,7 @@ impl<D: Storage> Edit<D> {
         self
     }
 
-    fn finish(
-        move self,
-        move mut visit: impl FnMut(&D, &Change) -> Result<(), Error>,
-    ) -> Result<Summary, Error> {
+    fn finish(move self, move mut visit: impl FnMut(&D, &Change) -> Result<(), Error>) -> Result<Summary, Error> {
         let mut summary = Summary { files: 0, replacements: 0, skipped: self.skipped };
         for change in self.changes? {
             summary.replacements += change.replacements;
@@ -301,26 +277,14 @@ mod tests {
             disk: RealDisk(),
             skipped: 0,
             changes: Ok(Vec::from([
-                Change {
-                    path: "same".into(),
-                    before: "a".into(),
-                    after: "a".into(),
-                    replacements: 0,
-                },
-                Change {
-                    path: "changed".into(),
-                    before: "a\nb".into(),
-                    after: "a\nb".into(),
-                    replacements: 0,
-                },
+                Change { path: "same".into(), before: "a".into(), after: "a".into(), replacements: 0 },
+                Change { path: "changed".into(), before: "a\nb".into(), after: "a\nb".into(), replacements: 0 },
             ])),
         };
         let mut out = Vec::new();
         plan.replace_all("b", "temp").replace_all("temp", "c").render(&mut out).unwrap();
         let s = String::from_utf8(move out).unwrap();
         assert!(s.contains("changed") && s.contains("-2 b") && s.contains("+2 c"));
-        assert!(
-            s.contains("2 replacements in 1 file") && !s.contains("same") && !s.contains("temp")
-        );
+        assert!(s.contains("2 replacements in 1 file") && !s.contains("same") && !s.contains("temp"));
     }
 }

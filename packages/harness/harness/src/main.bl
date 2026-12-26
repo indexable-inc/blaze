@@ -10,23 +10,25 @@ mod chat;
 #[cfg(target_os = "macos")]
 mod client;
 #[cfg(target_os = "macos")]
+mod daemon;
+#[cfg(target_os = "macos")]
 mod db;
 #[cfg(target_os = "macos")]
 mod err;
-#[cfg(target_os = "macos")]
-mod json;
-#[cfg(target_os = "macos")]
-mod messages;
-#[cfg(target_os = "macos")]
-mod object;
-#[cfg(target_os = "macos")]
-mod daemon;
 #[cfg(target_os = "macos")]
 mod frame_io;
 #[cfg(target_os = "macos")]
 mod github;
 #[cfg(target_os = "macos")]
 mod inject;
+#[cfg(target_os = "macos")]
+mod instructions;
+#[cfg(target_os = "macos")]
+mod json;
+#[cfg(target_os = "macos")]
+mod messages;
+#[cfg(target_os = "macos")]
+mod object;
 #[cfg(target_os = "macos")]
 mod page;
 #[cfg(target_os = "macos")]
@@ -39,8 +41,6 @@ mod proto;
 mod queries;
 #[cfg(target_os = "macos")]
 mod runs;
-#[cfg(target_os = "macos")]
-mod instructions;
 #[cfg(target_os = "macos")]
 mod skills;
 #[cfg(target_os = "macos")]
@@ -105,25 +105,28 @@ fn cli() -> Result<()> {
         Some(kind @ ("claude" | "codex" | "cursor" | "shell")) => {
             let (cols, rows) = client::terminal_size().unwrap_or((140, 45));
             let cwd = std::env::current_dir()?.display().to_string();
-            let r = client::Ctl::connect(a)?
-                .req(Request::Spawn {
-                    kind: proto::text(kind, a),
-                    args: proto::texts(tail(1), a),
-                    parent: None,
-                    cwd: Some(proto::text(&cwd, a)),
-                    prompt: None,
-                    name: None,
-                    cols: Some(cols),
-                    rows: Some(rows),
-                    mode: None,
-                    model: None,
-                    effort: None,
-                })?;
-            let Reply::Spawned { id } = r else { return Err(Error::msg(format!("harnessd answered spawn with {}", proto::describe(&r, a)))) };
+            let r = client::Ctl::connect(a)?.req(Request::Spawn {
+                kind: proto::text(kind, a),
+                args: proto::texts(tail(1), a),
+                parent: None,
+                cwd: Some(proto::text(&cwd, a)),
+                prompt: None,
+                name: None,
+                cols: Some(cols),
+                rows: Some(rows),
+                mode: None,
+                model: None,
+                effort: None,
+            })?;
+            let Reply::Spawned { id } = r else {
+                return Err(Error::msg(format!("harnessd answered spawn with {}", proto::describe(&r, a))))
+            };
             open_app(Some(id))
         }
         Some("tui") => match args.get(1).map(String::as_str) {
-            Some(kind @ ("claude" | "codex" | "cursor" | "shell")) => client::run(Some((kind.to_string(), tail(2).to_vec())), a),
+            Some(kind @ ("claude" | "codex" | "cursor" | "shell")) => {
+                client::run(Some((kind.to_string(), tail(2).to_vec())), a)
+            }
             Some(_) | None => client::run(None, a),
         },
         Some("daemon") => daemon::run(blaze_own::Heap::process()),
@@ -138,34 +141,52 @@ fn cli() -> Result<()> {
         Some("send") => {
             let id: u64 = arg(1).parse()?;
             let text = proto::text(&tail(2).join(" "), a);
-            client::Ctl::connect(a)?.req(Request::Send { id, text, raw: false, submit: None, images: proto::List::new_in(a) })?;
+            client::Ctl::connect(a)?.req(Request::Send {
+                id,
+                text,
+                raw: false,
+                submit: None,
+                images: proto::List::new_in(a),
+            })?;
             Ok(())
         }
         Some("set-model") => {
-            let id: u64 = arg(1).parse().map_err(|e| Error::msg(format!("harness set-model: {:?} is not a session id: {e}", arg(1))))?;
+            let id: u64 = arg(1)
+                .parse()
+                .map_err(|e| Error::msg(format!("harness set-model: {:?} is not a session id: {e}", arg(1))))?;
             let (mut model, mut effort): (Option<&str>, Option<&str>) = (None, None);
             let mut rest = args.iter().skip(2);
             while let Some(flag) = rest.next() {
                 let slot = match flag.as_str() {
                     "--model" => &mut model,
                     "--effort" => &mut effort,
-                    other => return Err(Error::msg(format!("harness set-model: unknown argument {other:?} (expected --model <m> or --effort <e>)"))),
+                    other => {
+                        return Err(Error::msg(format!(
+                            "harness set-model: unknown argument {other:?} (expected --model <m> or --effort <e>)"
+                        )))
+                    }
                 };
-                *slot = Some(rest.next().ok_or_else(|| Error::msg(format!("harness set-model: {flag} needs a value")))?.as_str());
+                *slot = Some(
+                    rest.next().ok_or_else(|| Error::msg(format!("harness set-model: {flag} needs a value")))?.as_str(),
+                );
             }
             let (model, effort) = (proto::opt_text(model, a), proto::opt_text(effort, a));
             client::Ctl::connect(a)?.req(Request::SetModel { id, model, effort })?;
             Ok(())
         }
         Some("rename") => {
-            let id: u64 = arg(1).parse().map_err(|e| Error::msg(format!("harness rename: {:?} is not a session id: {e}", arg(1))))?;
+            let id: u64 = arg(1)
+                .parse()
+                .map_err(|e| Error::msg(format!("harness rename: {:?} is not a session id: {e}", arg(1))))?;
             let title = proto::text(&tail(2).join(" "), a);
             client::Ctl::connect(a)?.req(Request::Rename { id, title })?;
             Ok(())
         }
         Some("screen") => {
             let r = client::Ctl::connect(a)?.req(Request::Screen { id: arg(1).parse::<u64>()? })?;
-            let Reply::Screen { text, .. } = r else { return Err(Error::msg(format!("harnessd answered screen with {}", proto::describe(&r, a)))) };
+            let Reply::Screen { text, .. } = r else {
+                return Err(Error::msg(format!("harnessd answered screen with {}", proto::describe(&r, a))))
+            };
             print!("{text}");
             Ok(())
         }
@@ -174,9 +195,7 @@ fn cli() -> Result<()> {
             client::Ctl::connect(a)?.req(Request::Kill { id: arg(1).parse::<u64>()? })?;
             Ok(())
         }
-        Some("app") => {
-            open_app(None)
-        }
+        Some("app") => open_app(None),
         Some("stop") => client::stop(a),
         Some("tee") => runs::tee(&arg(1)),
         Some("run") => {
@@ -187,14 +206,31 @@ fn cli() -> Result<()> {
         }
         Some("runs") => {
             let limit: usize = args.get(1).map(|a| a.parse()).transpose()?.unwrap_or(20);
-            let v = client::Ctl::connect(a)?
-                .record(Request::Runs(RunReq::Runs { session: None, limit: Some(limit), before: None, q: None }))?;
+            let v = client::Ctl::connect(a)?.record(Request::Runs(RunReq::Runs {
+                session: None,
+                limit: Some(limit),
+                before: None,
+                q: None,
+            }))?;
             for r in J::of(&v).k("runs").items().rev() {
-                let exit = r.k("exit_code").i64().map(|c| c.to_string()).or_else(|| r.k("signal").str().map(String::from)).unwrap_or("-".into());
+                let exit = r
+                    .k("exit_code")
+                    .i64()
+                    .map(|c| c.to_string())
+                    .or_else(|| r.k("signal").str().map(String::from))
+                    .unwrap_or("-".into());
                 let session = r.k("session").u64().map(|s| s.to_string()).unwrap_or("-".into());
                 let n = r.k("stages").list().len();
                 let cmd: String = r.k("cmd").str().unwrap_or("").replace('\n', " ").chars().take(90).collect();
-                println!("{:>6}  s{:<4} {:<8} {:>4}  {}st  {}", r.k("id").str().unwrap_or(""), session, r.k("status").str().unwrap_or(""), exit, n, cmd);
+                println!(
+                    "{:>6}  s{:<4} {:<8} {:>4}  {}st  {}",
+                    r.k("id").str().unwrap_or(""),
+                    session,
+                    r.k("status").str().unwrap_or(""),
+                    exit,
+                    n,
+                    cmd
+                );
             }
             Ok(())
         }
@@ -204,15 +240,14 @@ fn cli() -> Result<()> {
             let mut ctl = client::Ctl::connect(a)?;
             let mut offset = 0u64;
             loop {
-                let v = ctl
-                    .record(Request::Runs(RunReq::RunRead {
-                        id: proto::text(&arg(1), a),
-                        stage,
-                        stream: proto::text(stream, a),
-                        offset,
-                        max_bytes: None,
-                        wait_ms: 0,
-                    }))?;
+                let v = ctl.record(Request::Runs(RunReq::RunRead {
+                    id: proto::text(&arg(1), a),
+                    stage,
+                    stream: proto::text(stream, a),
+                    offset,
+                    max_bytes: None,
+                    wait_ms: 0,
+                }))?;
                 let jv = J::of(&v);
                 print!("{}", jv.k("data").str().unwrap_or(""));
                 offset = jv.k("next_offset").u64().unwrap_or(offset);
@@ -262,17 +297,16 @@ fn run_cmd(cmd: String, a: H) -> Result<i32> {
         env.insert(proto::text(&k, a), proto::text(&v, a));
     }
     let session = std::env::var("HARNESS_SESSION").ok().and_then(|s| s.parse::<u64>().ok());
-    let v = client::Ctl::connect(a)?
-        .record(Request::Runs(RunReq::Run {
-            cmd: proto::text(&cmd, a),
-            cwd: Some(proto::text(&cwd, a)),
-            env,
-            clear_env: true,
-            session,
-            parent: proto::opt_text(std::env::var("HARNESS_RUN").ok().as_deref(), a),
-            stdin: None,
-            repl: None,
-        }))?;
+    let v = client::Ctl::connect(a)?.record(Request::Runs(RunReq::Run {
+        cmd: proto::text(&cmd, a),
+        cwd: Some(proto::text(&cwd, a)),
+        env,
+        clear_env: true,
+        session,
+        parent: proto::opt_text(std::env::var("HARNESS_RUN").ok().as_deref(), a),
+        stdin: None,
+        repl: None,
+    }))?;
     let id = J::of(&v).k("id").str().unwrap_or_default().to_string();
     let pump = |stream: &'static str| {
         let id = id.clone();
@@ -280,15 +314,14 @@ fn run_cmd(cmd: String, a: H) -> Result<i32> {
             let mut ctl = client::Ctl::connect(a)?;
             let mut offset = 0u64;
             loop {
-                let v = ctl
-                    .record(Request::Runs(RunReq::RunRead {
-                        id: proto::text(&id, a),
-                        stage: None,
-                        stream: proto::text(stream, a),
-                        offset,
-                        max_bytes: None,
-                        wait_ms: 1000,
-                    }))?;
+                let v = ctl.record(Request::Runs(RunReq::RunRead {
+                    id: proto::text(&id, a),
+                    stage: None,
+                    stream: proto::text(stream, a),
+                    offset,
+                    max_bytes: None,
+                    wait_ms: 1000,
+                }))?;
                 let jv = J::of(&v);
                 let data = jv.k("data").str().unwrap_or("");
                 if !data.is_empty() {
@@ -316,7 +349,9 @@ fn run_cmd(cmd: String, a: H) -> Result<i32> {
     let m = client::Ctl::connect(a)?.record(Request::Runs(RunReq::RunStatus { id: proto::text(&id, a) }))?;
     let jm = J::of(&m);
     let code = match (jm.k("exit_code").i64(), jm.k("signal").str()) {
-        (Some(c), Some(_) | None) => i32::try_from(c).map_err(|e| Error::msg(format!("{id}: invalid exit code {c}: {e}")))?,
+        (Some(c), Some(_) | None) => {
+            i32::try_from(c).map_err(|e| Error::msg(format!("{id}: invalid exit code {c}: {e}")))?
+        }
         (None, Some(_)) => 128 + 15,
         (None, None) => 1,
     };
@@ -348,8 +383,9 @@ fn print_log(what: &str, a: H) -> Result<()> {
     for r in log.records.iter() {
         match &r.event {
             Ok(ev) => {
-                let line = blaze_json::to_string_in(ev, blaze_json::WriteOptions::COMPACT, a)
-                    .map_err(|e| Error::msg(format!("{}: record {} cannot be written as JSON: {e}", path.display(), r.n)))?;
+                let line = blaze_json::to_string_in(ev, blaze_json::WriteOptions::COMPACT, a).map_err(|e| {
+                    Error::msg(format!("{}: record {} cannot be written as JSON: {e}", path.display(), r.n))
+                })?;
                 writeln!(out, "{line}")?;
             }
             Err(e) => eprintln!("{}: record {} ({} bytes) is not an event: {e}", path.display(), r.n, r.frame.len()),

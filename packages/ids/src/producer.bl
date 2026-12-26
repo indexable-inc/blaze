@@ -366,11 +366,7 @@ impl SubsystemCodeIds {
 
     /// The supplied identity for a single subsystem, independent of its dependencies.
     pub const fn get(&self, row: Row) -> Option<[u8; 32]> {
-        if self.present_mask & (1u16 << row.index()) != 0 {
-            Some(self.entries[row.index()])
-        } else {
-            None
-        }
+        if self.present_mask & (1u16 << row.index()) != 0 { Some(self.entries[row.index()]) } else { None }
     }
 
     /// Validate the entire set before hashing anything, including in const contexts.
@@ -505,8 +501,8 @@ fn row_digest(domain: &'static str, row: Row, bytes: &[u8]) -> ContentId {
 #[cfg(test)]
 mod tests {
     use super::{
-        BUILD_DOMAIN, BodyChecker, CODE_DOMAIN, CodeBuilder, Expander, Names, Producers, Row,
-        MissingSubsystem, SUBSYSTEM_CODE_DOMAIN, SubsystemCodeIds, Whole,
+        BUILD_DOMAIN, BodyChecker, CODE_DOMAIN, CodeBuilder, Expander, MissingSubsystem, Names, Producers, Row,
+        SUBSYSTEM_CODE_DOMAIN, SubsystemCodeIds, Whole,
     };
     use crate::Hasher;
 
@@ -558,7 +554,11 @@ mod tests {
         assert_ne!(one.get::<CodeBuilder>(), moved.get::<CodeBuilder>(), "changed code id moves CodeBuilder");
         assert_eq!(one.get::<Names>(), moved.get::<Names>(), "unchanged code id keeps Names");
         assert_ne!(one.get::<Whole>(), two.get::<Whole>(), "Whole stays on build_id when not overridden");
-        assert_eq!(with_whole.get::<Whole>(), with_whole_two.get::<Whole>(), "Whole follows code_id when explicitly overridden");
+        assert_eq!(
+            with_whole.get::<Whole>(),
+            with_whole_two.get::<Whole>(),
+            "Whole follows code_id when explicitly overridden"
+        );
         assert_ne!(one.get::<CodeBuilder>().id(), Producers::of_build(b"build-1").get::<CodeBuilder>().id());
     }
 
@@ -654,11 +654,7 @@ mod tests {
             assert_eq!(ids.get(moved), Some([1; 32]));
             let changed = Producers::of_subsystems(b"build", b"cfg", &ids.with(moved, [2; 32])).unwrap();
             for row in Row::ALL {
-                assert_eq!(
-                    changed.row(row) != base.row(row),
-                    row.depends_on(moved),
-                    "{row:?} with {moved:?} moved"
-                );
+                assert_eq!(changed.row(row) != base.row(row), row.depends_on(moved), "{row:?} with {moved:?} moved");
             }
         }
     }

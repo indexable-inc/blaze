@@ -22,7 +22,18 @@ pub enum Role {
 }
 
 impl Role {
-    pub const ALL: [Self; 10] = [Self::Body, Self::EyeL, Self::EyeR, Self::Mouth, Self::AntennaL, Self::AntennaR, Self::ArmL, Self::ArmR, Self::FootL, Self::FootR];
+    pub const ALL: [Self; 10] = [
+        Self::Body,
+        Self::EyeL,
+        Self::EyeR,
+        Self::Mouth,
+        Self::AntennaL,
+        Self::AntennaR,
+        Self::ArmL,
+        Self::ArmR,
+        Self::FootL,
+        Self::FootR,
+    ];
 
     fn select<T>(self, slots: [T; 10]) -> T {
         let [body, eye_l, eye_r, mouth, antenna_l, antenna_r, arm_l, arm_r, foot_l, foot_r] = slots;
@@ -120,7 +131,13 @@ impl Pose {
             *j = j.lerp(b, w);
         }
         let l = |a: f32, b: f32| a + (b - a) * w;
-        Self { joints, lift: l(self.lift, o.lift), yaw: l(self.yaw, o.yaw), squash: l(self.squash, o.squash), glow: l(self.glow, o.glow) }
+        Self {
+            joints,
+            lift: l(self.lift, o.lift),
+            yaw: l(self.yaw, o.yaw),
+            squash: l(self.squash, o.squash),
+            glow: l(self.glow, o.glow),
+        }
     }
 }
 
@@ -217,7 +234,8 @@ impl Rig {
             for &[x, y, z] in p.cells.keys() {
                 let [x, y, z] = [x, y, z].map(super::model::coordinate);
                 for corner in 0u8..8 {
-                    let q = [x + f32::from(corner & 1), y + f32::from((corner >> 1) & 1), z + f32::from((corner >> 2) & 1)];
+                    let q =
+                        [x + f32::from(corner & 1), y + f32::from((corner >> 1) & 1), z + f32::from((corner >> 2) & 1)];
                     let [wx, wy, _] = apply(m, q);
                     top = top.max(wy);
                     side = side.max(wx.abs());

@@ -10,9 +10,9 @@ use core::alloc::Allocator;
 
 use blaze_data::{Cursor, FromValue, Map, ShapeError, Sink, Tell, Value};
 use blaze_own::{AllocFailure, Erased, String};
+use blaze_safety::key_runs;
 use blaze_sys::Errno;
 use blaze_text::{Put, PutDisplay, Show, Writes};
-use blaze_safety::key_runs;
 use harness_proto::OwnedVec;
 use harness_proto::event::Event;
 
@@ -363,7 +363,11 @@ impl<A: Allocator> Show for SourceError<A> {
             SourceWhy::Open(os) => _ = out.str("chat source ").str(path).str(": ").show(os),
             SourceWhy::Read { at, os } => _ = out.str("chat source ").str(path).show(at).str(": ").show(os),
             SourceWhy::BeforeEpoch(error) => {
-                _ = out.str("chat source ").str(path).str(": modification time before epoch by ").debug(&error.duration());
+                _ = out
+                    .str("chat source ")
+                    .str(path)
+                    .str(": modification time before epoch by ")
+                    .debug(&error.duration());
             }
             SourceWhy::TooDeep { most } => {
                 _ = out.str("chat discovery ").str(path).str(" exceeds ").int(*most).str(" directory levels");
@@ -375,10 +379,23 @@ impl<A: Allocator> Show for SourceError<A> {
                 _ = out.str("chat discovery ").str(path).str(": the name ").debug(name.as_str()).str(" is not UTF-8");
             }
             SourceWhy::TooLarge { len, most } => {
-                _ = out.str("chat source ").str(path).str(" is ").int(*len).str(" bytes, exceeding the ").int(*most).str("-byte source limit");
+                _ = out
+                    .str("chat source ")
+                    .str(path)
+                    .str(" is ")
+                    .int(*len)
+                    .str(" bytes, exceeding the ")
+                    .int(*most)
+                    .str("-byte source limit");
             }
             SourceWhy::GrewPast { at, most } => {
-                _ = out.str("chat source ").str(path).str(" exceeds the ").int(*most).str("-byte source limit while reading").show(at);
+                _ = out
+                    .str("chat source ")
+                    .str(path)
+                    .str(" exceeds the ")
+                    .int(*most)
+                    .str("-byte source limit while reading")
+                    .show(at);
             }
             SourceWhy::RecordTooLarge { line, read, most } => {
                 _ = out
@@ -492,7 +509,13 @@ fn object_number(name: &str) -> Option<u64> {
     name.strip_prefix('s')?.parse().ok()
 }
 
-fn walk<A: Allocator + Copy>(root: &str, provider: Provider, depth: usize, out: &mut OwnedVec<Source<A>, A>, alloc: A) -> Result<(), SourceError<A>> {
+fn walk<A: Allocator + Copy>(
+    root: &str,
+    provider: Provider,
+    depth: usize,
+    out: &mut OwnedVec<Source<A>, A>,
+    alloc: A,
+) -> Result<(), SourceError<A>> {
     let entries = match std::fs::read_dir(root) {
         Ok(e) => e,
         Err(e) if depth == 0 && Os::of(&e).not_found() => return Ok(()),
@@ -513,9 +536,14 @@ fn walk<A: Allocator + Copy>(root: &str, provider: Provider, depth: usize, out: 
         // Which entries matter is decided on the name's bytes, so a name that is not UTF-8 is refused only where it
         // would be walked or indexed.
         let wanted = if is_dir {
-            provider != Provider::Harness || (depth == 0 && core::str::from_utf8(name_bytes).ok().and_then(object_number).is_some())
+            provider != Provider::Harness
+                || (depth == 0 && core::str::from_utf8(name_bytes).ok().and_then(object_number).is_some())
         } else if ty.is_file() {
-            if provider == Provider::Harness { name_bytes == b"chat" } else { name_bytes.ends_with(b".jsonl") && name_bytes.len() > b".jsonl".len() }
+            if provider == Provider::Harness {
+                name_bytes == b"chat"
+            } else {
+                name_bytes.ends_with(b".jsonl") && name_bytes.len() > b".jsonl".len()
+            }
         } else {
             false
         };
@@ -555,8 +583,8 @@ pub(crate) fn open_regular_nofollow(path: &std::path::Path) -> Result<(std::fs::
     }
     #[cfg(unix)]
     let file = {
-        use std::os::unix::fs::OpenOptionsExt;
         use blaze_sys::posix::io::OpenFlags;
+        use std::os::unix::fs::OpenOptionsExt;
         let flags = OpenFlags::NO_FOLLOW.with(OpenFlags::NONBLOCK).bits();
         std::fs::OpenOptions::new()
             .read(true)
@@ -591,7 +619,8 @@ pub(crate) fn open_regular_nofollow(path: &std::path::Path) -> Result<(std::fs::
 pub fn read<A: Allocator + Copy>(source: &Source<A>, alloc: A) -> Result<Parsed<A>, SourceError<A>> {
     use std::io::{BufReader, Read};
     let path = source.path.as_str();
-    let (file, meta) = open_regular_nofollow(std::path::Path::new(path)).map_err(|os| fail(path, SourceWhy::Open(os), alloc))?;
+    let (file, meta) =
+        open_regular_nofollow(std::path::Path::new(path)).map_err(|os| fail(path, SourceWhy::Open(os), alloc))?;
     let len = meta.len();
     if len > MAX_SOURCE {
         return Err(fail(path, SourceWhy::TooLarge { len, most: MAX_SOURCE }, alloc));
@@ -628,7 +657,11 @@ fn read_line(reader: &mut impl std::io::BufRead, line: &mut Scratch<'_, u8>, mos
     }
 }
 
-fn read_jsonl<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::io::BufRead, alloc: A) -> Result<Parsed<A>, SourceError<A>> {
+fn read_jsonl<A: Allocator + Copy>(
+    source: &Source<A>,
+    reader: &mut impl std::io::BufRead,
+    alloc: A,
+) -> Result<Parsed<A>, SourceError<A>> {
     let path = source.path.as_str();
     let mut state = parser::State::new(source, alloc);
     let erased = Erased::new(alloc);
@@ -657,7 +690,11 @@ fn read_jsonl<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::io
     state.finish().map_err(SourceError::from)
 }
 
-fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::io::Read, alloc: A) -> Result<Parsed<A>, SourceError<A>> {
+fn read_harness<A: Allocator + Copy>(
+    source: &Source<A>,
+    reader: &mut impl std::io::Read,
+    alloc: A,
+) -> Result<Parsed<A>, SourceError<A>> {
     use std::io::ErrorKind;
     let path = source.path.as_str();
     let mut state = parser::State::new(source, alloc);
@@ -699,7 +736,11 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
                 Ok(0) => break,
                 Ok(n) => {
                     let Some(got) = dst.get(..n) else {
-                        return Err(fail(path, SourceWhy::Read { at: Place::Byte(at), os: Os::Errno(Errno::Inval) }, alloc));
+                        return Err(fail(
+                            path,
+                            SourceWhy::Read { at: Place::Byte(at), os: Os::Errno(Errno::Inval) },
+                            alloc,
+                        ));
                     };
                     payload.extend_from_slice(got);
                     left = left.saturating_sub(n);
@@ -722,7 +763,11 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
 ///
 /// # Errors
 /// As [`read`], and the provider's metadata failing to read.
-pub fn read_session<A: Allocator + Copy>(session: &Session<A>, roots: &Roots<A>, alloc: A) -> Result<Parsed<A>, SourceError<A>> {
+pub fn read_session<A: Allocator + Copy>(
+    session: &Session<A>,
+    roots: &Roots<A>,
+    alloc: A,
+) -> Result<Parsed<A>, SourceError<A>> {
     let path = session.path.as_str();
     if has_parent_dir(std::path::Path::new(path)) {
         return Err(fail(path, SourceWhy::Open(Os::Errno(Errno::Inval)), alloc));
@@ -739,10 +784,18 @@ pub fn read_session<A: Allocator + Copy>(session: &Session<A>, roots: &Roots<A>,
         (Some(_), _) => Provider::Harness,
         (None, "claude") => Provider::Claude,
         (None, "codex") => Provider::Codex,
-        (None, agent) => return Err(fail(path, SourceWhy::UnknownProvider { agent: String::from_str_in(agent, alloc) }, alloc)),
+        (None, agent) => {
+            return Err(fail(path, SourceWhy::UnknownProvider { agent: String::from_str_in(agent, alloc) }, alloc))
+        }
     };
     let mut parsed = read(
-        &Source { path: String::from_str_in(path, alloc), provider, modified_ms: modified(&m, path, alloc)?, len: m.len(), harness_id: session.harness_id },
+        &Source {
+            path: String::from_str_in(path, alloc),
+            provider,
+            modified_ms: modified(&m, path, alloc)?,
+            len: m.len(),
+            harness_id: session.harness_id,
+        },
         alloc,
     )?;
     let mut roots = roots.copy();

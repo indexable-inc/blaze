@@ -81,8 +81,8 @@
 extern crate std;
 
 mod scratch {
-    use core::fmt;
     use blaze_own::{AllocFailure, DropWith, SharedAlloc, cap, replace_linear};
+    use core::fmt;
 
     /// HTTP buffers may outlive a driver turn or cross a mailbox. Keep the
     /// shared grant with the owner and use the same local view for growth
@@ -234,16 +234,10 @@ pub(crate) enum NetDone {
     HungUp,
     Resolved(std::vec::Vec<core::net::SocketAddr>),
     Unresolved(blaze_core::dgram::Unresolved),
-    Bound {
-        sock: blaze_core::Dgram,
-        local: core::net::SocketAddr,
-    },
+    Bound { sock: blaze_core::Dgram, local: core::net::SocketAddr },
     Datagrams(blaze_core::dgram::Batch),
     SentDatagrams(blaze_core::dgram::Batch),
-    DatagramsFailed {
-        batch: blaze_core::dgram::Batch,
-        error: std::boxed::Box<blaze_core::dgram::DgramError>,
-    },
+    DatagramsFailed { batch: blaze_core::dgram::Batch, error: std::boxed::Box<blaze_core::dgram::DgramError> },
     Fired,
     Failed(blaze_core::IoError),
     Other(blaze_core::Done),
@@ -349,18 +343,12 @@ impl core::fmt::Debug for NetDone {
             Self::HungUp => f.write_str("HungUp"),
             Self::Resolved(addrs) => f.debug_tuple("Resolved").field(addrs).finish(),
             Self::Unresolved(error) => f.debug_tuple("Unresolved").field(error).finish(),
-            Self::Bound { sock, local } => f
-                .debug_struct("Bound")
-                .field("sock", sock)
-                .field("local", local)
-                .finish(),
+            Self::Bound { sock, local } => f.debug_struct("Bound").field("sock", sock).field("local", local).finish(),
             Self::Datagrams(batch) => f.debug_tuple("Datagrams").field(batch).finish(),
             Self::SentDatagrams(batch) => f.debug_tuple("SentDatagrams").field(batch).finish(),
-            Self::DatagramsFailed { batch, error } => f
-                .debug_struct("DatagramsFailed")
-                .field("batch", batch)
-                .field("error", error)
-                .finish(),
+            Self::DatagramsFailed { batch, error } => {
+                f.debug_struct("DatagramsFailed").field("batch", batch).field("error", error).finish()
+            }
             Self::Fired => f.write_str("Fired"),
             Self::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
             Self::Other(done) => core::fmt::Debug::fmt(done, f),
@@ -415,8 +403,8 @@ pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
 pub use blaze_h1::Range;
 pub use blaze_tls::TlsPolicy;
 pub use client::{
-    Client, Completion, Config, ConfigOpts, ConnId, Error, Event, HeaderRefused, IDLE_FOR,
-    IDLE_MOST, Io, IoWhy, Kind, REDIRECTS, Request, RequestId, Retries, Step, UrlRefused, WINDOW,
+    Client, Completion, Config, ConfigOpts, ConnId, Error, Event, HeaderRefused, IDLE_FOR, IDLE_MOST, Io, IoWhy, Kind,
+    REDIRECTS, Request, RequestId, Retries, Step, UrlRefused, WINDOW,
 };
 pub use method::Method;
 pub use proxy::{Proxies, Proxy, ProxyError, ProxyKind, ProxyWhy, TunnelWhy, Var};

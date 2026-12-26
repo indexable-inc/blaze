@@ -65,15 +65,7 @@ impl SourceFile {
                 continuations.push(extra);
             }
         }
-        SourceFile {
-            name,
-            source_len,
-            src: Some(Arc::new(src)),
-            original,
-            start_pos,
-            lines,
-            continuations,
-        }
+        SourceFile { name, source_len, src: Some(Arc::new(src)), original, start_pos, lines, continuations }
     }
 
     pub(crate) fn original_src(&self) -> Option<Arc<String>> {
@@ -118,11 +110,7 @@ impl SourceFile {
         let Some(&start) = self.lines.get(line_index) else {
             return self.end_position()..self.end_position();
         };
-        let end = self
-            .lines
-            .get(line_index + 1)
-            .copied()
-            .unwrap_or(self.source_len);
+        let end = self.lines.get(line_index + 1).copied().unwrap_or(self.source_len);
         (self.start_pos + BytePos(start))..(self.start_pos + BytePos(end))
     }
 
@@ -130,8 +118,7 @@ impl SourceFile {
     pub fn get_line(&self, line_number: usize) -> Option<std::borrow::Cow<'_, str>> {
         let src = self.src.as_ref()?;
         let start = BytePos(*self.lines.get(line_number)?).to_usize();
-        let end = self.lines.get(line_number + 1)
-            .map_or(src.len(), |&next| BytePos(next).to_usize() - 1);
+        let end = self.lines.get(line_number + 1).map_or(src.len(), |&next| BytePos(next).to_usize() - 1);
         src.get(start..end).map(std::borrow::Cow::Borrowed)
     }
 
@@ -154,8 +141,8 @@ impl SourceFile {
                 + tail.iter().filter(|&&b| b & 0xc0 == 0x80).count();
             offset.checked_sub(extra)
         };
-        let column = char_index(rel).zip(char_index(BytePos(start).to_usize()))
-            .and_then(|(end, begin)| end.checked_sub(begin));
+        let column =
+            char_index(rel).zip(char_index(BytePos(start).to_usize())).and_then(|(end, begin)| end.checked_sub(begin));
         CharPos(column.unwrap_or(0))
     }
 }
@@ -213,7 +200,9 @@ pub struct SourceMap {
     used_address_space: core::cell::Cell<u32>,
 }
 
-pub(crate) fn share_arc<T: ?Sized>(x: &Arc<T>) -> Arc<T> { Arc::clone(x) }
+pub(crate) fn share_arc<T: ?Sized>(x: &Arc<T>) -> Arc<T> {
+    Arc::clone(x)
+}
 
 impl SourceMap {
     pub fn new() -> SourceMap {
@@ -245,24 +234,19 @@ impl SourceMap {
         }
         let (src, original) = normalize_src(src);
         let start_pos = BytePos(self.used_address_space.get());
-        let exhausted = || {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("source map address space exhausted adding {name}"),
-            )
-        };
+        let exhausted =
+            || io::Error::new(io::ErrorKind::InvalidData, format!("source map address space exhausted adding {name}"));
         let size = u32::try_from(src.len()).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("source map cannot represent {} bytes for {name}: {err}", src.len()),
             )
         })?;
-        let next = start_pos.0.checked_add(size)
-            .and_then(|end| end.checked_add(1))
-            .ok_or_else(exhausted)?;
-        let mut files = self.files.try_borrow_mut().map_err(|err| {
-            io::Error::other(format!("cannot register {name} while source files are borrowed: {err}"))
-        })?;
+        let next = start_pos.0.checked_add(size).and_then(|end| end.checked_add(1)).ok_or_else(exhausted)?;
+        let mut files = self
+            .files
+            .try_borrow_mut()
+            .map_err(|err| io::Error::other(format!("cannot register {name} while source files are borrowed: {err}")))?;
         let file = Arc::new(SourceFile::new(name, src, original, start_pos, size));
         files.push(share_arc(&file));
         self.by_name.borrow_mut().insert(file.name.clone(), share_arc(&file));
@@ -276,14 +260,10 @@ impl SourceMap {
 
     pub fn lookup_source_file(&self, pos: BytePos) -> Arc<SourceFile> {
         let files = self.files.borrow();
-        let i = files
-            .partition_point(|f| f.start_pos <= pos)
-            .saturating_sub(1);
+        let i = files.partition_point(|f| f.start_pos <= pos).saturating_sub(1);
         match files.get(i) {
             Some(file) => share_arc(file),
-            None => SourceFile::unavailable(FileName::Real(
-                super::RealFileName::from_path("<no source loaded>"),
-            )),
+            None => SourceFile::unavailable(FileName::Real(super::RealFileName::from_path("<no source loaded>"))),
         }
     }
 
@@ -292,11 +272,7 @@ impl SourceMap {
         let pos = pos.clamp(file.start_pos, file.end_position());
         let line = file.lookup_line(pos).unwrap_or(0);
         let col = file.char_col(pos, line);
-        Loc {
-            file,
-            line: line + 1,
-            col,
-        }
+        Loc { file, line: line + 1, col }
     }
 
     pub fn lookup_line(&self, pos: BytePos) -> Result<SourceFileAndLine, Arc<SourceFile>> {
@@ -326,35 +302,17 @@ impl SourceMap {
         let mut start_col = lo.col;
         for line_index in lo.line - 1..hi.line - 1 {
             let end = lo.file.line_bounds(line_index).end - BytePos(1);
-            lines.push(LineInfo {
-                line_index,
-                start_col,
-                end_col: lo.file.char_col(end, line_index),
-            });
+            lines.push(LineInfo { line_index, start_col, end_col: lo.file.char_col(end, line_index) });
             start_col = CharPos(0);
         }
-        lines.push(LineInfo {
-            line_index: hi.line - 1,
-            start_col,
-            end_col: hi.col,
-        });
-        Ok(FileLines {
-            file: lo.file,
-            lines,
-        })
+        lines.push(LineInfo { line_index: hi.line - 1, start_col, end_col: hi.col });
+        Ok(FileLines { file: lo.file, lines })
     }
 
     /// `file:line:col: line:col`, as rustc writes a span in a diagnostic's text.
     pub fn span_to_diagnostic_string(&self, span: Span) -> String {
         let lo = self.lookup_char_pos(span.lo());
         let hi = self.lookup_char_pos(span.hi());
-        format!(
-            "{}:{}:{}: {}:{}",
-            lo.file.name,
-            lo.line,
-            lo.col.to_usize() + 1,
-            hi.line,
-            hi.col.to_usize() + 1
-        )
+        format!("{}:{}:{}: {}:{}", lo.file.name, lo.line, lo.col.to_usize() + 1, hi.line, hi.col.to_usize() + 1)
     }
 }

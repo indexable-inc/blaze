@@ -17,12 +17,7 @@ fn handler() -> DcsHandler<'static> {
     DcsHandler::new_in(OPTS, testing::heap().alloc())
 }
 
-fn hook<'h>(
-    h: &'h mut DcsHandler<'_>,
-    intermediates: &[u8],
-    params: &[u16],
-    final_byte: u8,
-) -> Option<DcsCommand<'h>> {
+fn hook<'h>(h: &'h mut DcsHandler<'_>, intermediates: &[u8], params: &[u16], final_byte: u8) -> Option<DcsCommand<'h>> {
     h.hook(&Dcs { intermediates, params, final_byte })
 }
 
@@ -46,10 +41,7 @@ fn keys(cmd: Option<DcsCommand<'_>>) -> StdVec<StdVec<u8>> {
 
 #[test]
 fn oversized_dcs_limit_and_refusal_counters_are_bounded() {
-    let mut h = DcsHandler::new_in(
-        DcsOpts { max_bytes: usize::MAX, ..OPTS },
-        testing::heap().alloc(),
-    );
+    let mut h = DcsHandler::new_in(DcsOpts { max_bytes: usize::MAX, ..OPTS }, testing::heap().alloc());
     assert_eq!(h.opts.max_bytes, DcsOpts::MAX_BYTES);
     h.stats = DcsStats { over_cap: u64::MAX, alloc_refused: u64::MAX };
     let full = h.stats();
@@ -140,14 +132,11 @@ fn inventory_8_tmux_control_mode_enter_exit_and_build_option() {
     // Row "DCS 1000 p": enter with exactly one parameter 1000 and no intermediates; off when the
     // build option is (dcs.zig:55).
     let mut h = handler();
-    for (inter, params) in
-        [(&b""[..], &[][..]), (b"", &[1000, 1][..]), (b"", &[999][..]), (b"$", &[1000][..])]
-    {
+    for (inter, params) in [(&b""[..], &[][..]), (b"", &[1000, 1][..]), (b"", &[999][..]), (b"$", &[1000][..])] {
         assert_eq!(hook(&mut h, inter, params, b'p'), None, "{inter:?} {params:?}");
         assert_eq!(h.unhook(), None);
     }
-    let mut off =
-        DcsHandler::new_in(DcsOpts { tmux_control_mode: false, ..OPTS }, testing::heap().alloc());
+    let mut off = DcsHandler::new_in(DcsOpts { tmux_control_mode: false, ..OPTS }, testing::heap().alloc());
     assert_eq!(hook(&mut off, b"", &[1000], b'p'), None);
     put_all(&mut off, b"%sessions-changed\n");
     assert_eq!(off.unhook(), None);
@@ -422,10 +411,7 @@ fn tmux_session_changed() {
     // control.zig:727 "tmux session-changed"
     let mut c = parser();
     feed_none(&mut c, b"%session-changed $42 foo");
-    assert_eq!(
-        c.put(b'\n'),
-        Ok(Some(Note::SessionChanged { session: SessionId(42), name: b"foo" }))
-    );
+    assert_eq!(c.put(b'\n'), Ok(Some(Note::SessionChanged { session: SessionId(42), name: b"foo" })));
 }
 
 #[test]
@@ -484,10 +470,7 @@ fn tmux_window_pane_changed() {
     // control.zig:802 "tmux window-pane-changed"
     let mut c = parser();
     feed_none(&mut c, b"%window-pane-changed @42 %2");
-    assert_eq!(
-        c.put(b'\n'),
-        Ok(Some(Note::WindowPaneChanged { window: WindowId(42), pane: PaneId(2) }))
-    );
+    assert_eq!(c.put(b'\n'), Ok(Some(Note::WindowPaneChanged { window: WindowId(42), pane: PaneId(2) })));
 }
 
 #[test]
@@ -505,11 +488,7 @@ fn tmux_client_session_changed() {
     feed_none(&mut c, b"%client-session-changed /dev/pts/1 $2 mysession");
     assert_eq!(
         c.put(b'\n'),
-        Ok(Some(Note::ClientSessionChanged {
-            client: b"/dev/pts/1",
-            session: SessionId(2),
-            name: b"mysession"
-        }))
+        Ok(Some(Note::ClientSessionChanged { client: b"/dev/pts/1", session: SessionId(2), name: b"mysession" }))
     );
 }
 
@@ -525,11 +504,8 @@ fn line(bytes: &[u8]) -> Option<StdVec<u8>> {
 fn tmux_greedy_groups_split_where_the_regex_splits() {
     // `(.+) (.+) (.*)$`: group 2 longest, group 4 after the last space (possibly empty).
     let n = |l: &[u8], v: &[u8], f: &[u8]| {
-        alloc::format!(
-            "{:?}",
-            Note::LayoutChange { window: WindowId(1), layout: l, visible_layout: v, raw_flags: f }
-        )
-        .into_bytes()
+        alloc::format!("{:?}", Note::LayoutChange { window: WindowId(1), layout: l, visible_layout: v, raw_flags: f })
+            .into_bytes()
     };
     assert_eq!(line(b"%layout-change @1 a b c d"), Some(n(b"a b", b"c", b"d")));
     assert_eq!(line(b"%layout-change @1 a b "), Some(n(b"a", b"b", b"")));
@@ -539,11 +515,8 @@ fn tmux_greedy_groups_split_where_the_regex_splits() {
     assert_eq!(
         line(b"%client-session-changed a $1 b $2 c"),
         Some(
-            alloc::format!(
-                "{:?}",
-                Note::ClientSessionChanged { client: b"a $1 b", session: SessionId(2), name: b"c" }
-            )
-            .into_bytes()
+            alloc::format!("{:?}", Note::ClientSessionChanged { client: b"a $1 b", session: SessionId(2), name: b"c" })
+                .into_bytes()
         )
     );
     assert_eq!(
@@ -551,11 +524,7 @@ fn tmux_greedy_groups_split_where_the_regex_splits() {
         Some(
             alloc::format!(
                 "{:?}",
-                Note::ClientSessionChanged {
-                    client: b"a",
-                    session: SessionId(1),
-                    name: b"b $2x c"
-                }
+                Note::ClientSessionChanged { client: b"a", session: SessionId(1), name: b"b $2x c" }
             )
             .into_bytes()
         )
@@ -635,10 +604,7 @@ fn any_dcs_bytes_hold_the_cap_and_never_panic() {
     const ALPHABET: &[u8] = b"%\n\r $@+;0123456789abcdefABCDEF begin end error output window-add";
     blaze_sim::check(blaze_sim::Config::cases(400), |tape| {
         let max = tape.int_in(1..=64usize, "max_bytes");
-        let mut h = DcsHandler::new_in(
-            DcsOpts { tmux_control_mode: true, max_bytes: max },
-            testing::heap().alloc(),
-        );
+        let mut h = DcsHandler::new_in(DcsOpts { tmux_control_mode: true, max_bytes: max }, testing::heap().alloc());
         let kind = tape.int_in(0..=2u8, "kind");
         let (inter, params, f): (&[u8], &[u16], u8) = match kind {
             0 => (b"", &[1000], b'p'),

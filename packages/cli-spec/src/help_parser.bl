@@ -102,10 +102,7 @@ fn parse_help<'a>(command: &str, raw: &str) -> CliSpec<'a> using alloc: Alloc<'a
             }
         }
 
-        if section == Section::Commands
-            && (2..=8).contains(&indent)
-            && !trimmed.starts_with('-')
-        {
+        if section == Section::Commands && (2..=8).contains(&indent) && !trimmed.starts_with('-') {
             if let Some(sub) = parse_subcommand_line(trimmed) {
                 spec.subcommands.push(sub);
             }
@@ -182,9 +179,7 @@ fn is_section_header(trimmed: &str) -> bool {
         let body = trimmed.trim_end_matches(':');
         return !body.is_empty()
             && !body.contains("  ")
-            && body
-                .chars()
-                .all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '-' || c == '/');
+            && body.chars().all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '-' || c == '/');
     }
     trimmed.eq_ignore_ascii_case("options")
         || trimmed.eq_ignore_ascii_case("flags")
@@ -194,12 +189,8 @@ fn is_section_header(trimmed: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("core commands")
 }
 
-fn parse_flag_line(
-    line: &str,
-    lines: &[&str],
-    idx: &mut usize,
-    out: &mut Vec<FlagSpec>,
-) -> bool using alloc: Alloc<'_> {
+fn parse_flag_line(line: &str, lines: &[&str], idx: &mut usize, out: &mut Vec<FlagSpec>) -> bool using alloc: Alloc<'_>
+{
     let trimmed = line.trim_start();
     let base_indent = line.len() - trimmed.len();
     let (spec_part, mut desc) = split_spec_and_desc(trimmed);
@@ -208,10 +199,7 @@ fn parse_flag_line(
     if let Some(&next) = lines.get(*idx + 1).filter(|_| desc.is_empty()) {
         let next_trim = next.trim();
         let next_indent = next.len() - next.trim_start_matches([' ', '\t']).len();
-        if !next_trim.is_empty()
-            && next_indent > base_indent + 1
-            && !next_trim.starts_with('-')
-        {
+        if !next_trim.is_empty() && next_indent > base_indent + 1 && !next_trim.starts_with('-') {
             desc = next_trim;
             consumed_next = true;
         }
@@ -233,9 +221,12 @@ pub(super) fn split_spec_and_desc(trimmed: &str) -> (&str, &str) {
             b'>' => angle_depth = angle_depth.saturating_sub(1),
             b'[' => bracket_depth += 1,
             b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            b'\t' | b' ' if i > 0 && angle_depth == 0 && bracket_depth == 0
-                && !matches!(trimmed.as_bytes().get(i - 1), Some(b' ' | b'\t'))
-                && (b == b'\t' || matches!(trimmed.as_bytes().get(i + 1), Some(b' ' | b'\t'))) =>
+            b'\t' | b' '
+                if i > 0
+                    && angle_depth == 0
+                    && bracket_depth == 0
+                    && !matches!(trimmed.as_bytes().get(i - 1), Some(b' ' | b'\t'))
+                    && (b == b'\t' || matches!(trimmed.as_bytes().get(i + 1), Some(b' ' | b'\t'))) =>
             {
                 if let (Some(spec), Some(desc)) = (trimmed.get(..i), trimmed.get(i..)) {
                     if spec.ends_with(',') && desc.trim_start().starts_with('-') {
@@ -250,11 +241,7 @@ pub(super) fn split_spec_and_desc(trimmed: &str) -> (&str, &str) {
     (trimmed, "")
 }
 
-fn parse_flag_spec_chunk(
-    spec_part: &str,
-    desc: &str,
-    out: &mut Vec<FlagSpec>,
-) -> bool using alloc: Alloc<'_> {
+fn parse_flag_spec_chunk(spec_part: &str, desc: &str, out: &mut Vec<FlagSpec>) -> bool using alloc: Alloc<'_> {
     if spec_part.starts_with("- ") || spec_part.starts_with("-- ") {
         return false;
     }
@@ -337,11 +324,7 @@ fn parse_flag_spec_chunk(
         }
     } else {
         for (idx, &l) in longs.iter().enumerate() {
-            let short = if idx == 0 {
-                shorts.first().map(|s| String::from_str(s))
-            } else {
-                None
-            };
+            let short = if idx == 0 { shorts.first().map(|s| String::from_str(s)) } else { None };
             out.push(FlagSpec {
                 long: Some(String::from_str(l)),
                 short,
@@ -371,9 +354,7 @@ fn is_valid_long_flag(s: &str) -> bool {
     };
     !rest.is_empty()
         && rest.len() <= 64
-        && rest
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         && rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
 }
 
@@ -393,17 +374,12 @@ fn parse_subcommand_line(trimmed: &str) -> Option<SubcommandSpec> using alloc: A
     if name.is_empty()
         || name.len() > 32
         || name.starts_with('-')
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
         || !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
     {
         return None;
     }
-    Some(SubcommandSpec {
-        name: String::from_str(name),
-        description: collapse_spaces(desc),
-    })
+    Some(SubcommandSpec { name: String::from_str(name), description: collapse_spaces(desc) })
 }
 
 fn collapse_spaces(s: &str) -> String using alloc: Alloc<'_> {
@@ -467,17 +443,14 @@ Commands:
 "#;
         let spec = parse_help_output_in("claude", sample, alloc);
         assert!(spec.flags.iter().any(|f| {
-            f.long.as_deref() == Some("--dangerously-skip-permissions")
-                && f.description.as_str().contains("Bypass")
+            f.long.as_deref() == Some("--dangerously-skip-permissions") && f.description.as_str().contains("Bypass")
         }));
         assert!(spec.flags.iter().any(|f| {
-            f.long.as_deref() == Some("--allowed-tools")
-                && f.description.as_str().contains("Comma or space-separated")
+            f.long.as_deref() == Some("--allowed-tools") && f.description.as_str().contains("Comma or space-separated")
         }));
-        assert!(spec.flags.iter().any(|f| {
-            f.long.as_deref() == Some("--print")
-                && f.short.as_deref() == Some("-p")
-        }));
+        assert!(
+            spec.flags.iter().any(|f| { f.long.as_deref() == Some("--print") && f.short.as_deref() == Some("-p") })
+        );
         assert!(spec.subcommands.iter().any(|s| s.name.as_str() == "mcp"));
         assert!(spec.subcommands.iter().any(|s| s.name.as_str() == "doctor"));
     }

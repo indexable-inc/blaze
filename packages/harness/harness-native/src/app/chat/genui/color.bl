@@ -94,7 +94,8 @@ fn shown(world: WorldRef<'_>, f: Fill, dark: bool) -> [f32; 3] {
 
 /// The swatches `node` offers, and the colour words `said` name (a tone, else a `#rrggbb`), in `dark`.
 fn swatches(world: WorldRef<'_>, node: &Value, dark: bool) -> Vec<Swatch> {
-    let given: Vec<&str> = prop(node, "options").as_list().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let given: Vec<&str> =
+        prop(node, "options").as_list().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let given = if given.is_empty() { TONES.to_vec() } else { given };
     let mut out: Vec<Swatch> = Vec::new();
     // One swatch a colour: `strong` is the ink here, so the kernel's seven tones show six.
@@ -160,7 +161,8 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     let Some(row) = labelled(v, &words(node, "label"), "hn.GenColorRow", None) else { return };
     let ring = MatchedGeometry { id: format!("hn.gen.color.{id}").as_str().into(), jump: 0.0 };
     let action = |value: &str, well: bool| {
-        let mut act = blaze_data::value!(in a; {"k": "color", "cell": b.cell, "node": id, "change": change, "value": value});
+        let mut act =
+            blaze_data::value!(in a; {"k": "color", "cell": b.cell, "node": id, "change": change, "value": value});
         if well {
             if let Some(m) = act.as_map_mut() {
                 m.insert(crate::proto::text("well", a), Value::Bool(true));
@@ -168,16 +170,24 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
         }
         format!("ui:{}", crate::proto::compact(&act, a))
     };
-    let mut keyed: Vec<(String, &str, Option<&Swatch>)> = all.iter().enumerate().map(|(i, s)| (format!("s{i}"), "hn.GenSwatch", Some(s))).collect();
+    let mut keyed: Vec<(String, &str, Option<&Swatch>)> =
+        all.iter().enumerate().map(|(i, s)| (format!("s{i}"), "hn.GenSwatch", Some(s))).collect();
     keyed.push(("well".to_owned(), "hn.GenSwatch", None));
-    let well_at = custom.clone().or_else(|| pick.clone()).or_else(|| all.first().map(|s| s.hex.clone())).unwrap_or_else(|| "#808080".to_owned());
+    let well_at = custom
+        .clone()
+        .or_else(|| pick.clone())
+        .or_else(|| all.first().map(|s| s.hex.clone()))
+        .unwrap_or_else(|| "#808080".to_owned());
     let wheel = view::prefab(world, "hn.GenColorWheel");
     view::for_each_of(row, keyed, |sw, s, _| {
         let ringed = match s {
             Some(s) => pick.as_deref() == Some(s.hex.as_str()),
             None => custom.is_some(),
         };
-        arm(sw, change.as_ref().map(|_| action(s.map_or(well_at.as_str(), |s| s.hex.as_str()), s.is_none())).as_deref());
+        arm(
+            sw,
+            change.as_ref().map(|_| action(s.map_or(well_at.as_str(), |s| s.hex.as_str()), s.is_none())).as_deref(),
+        );
         let mut parts: Vec<(&str, &str)> = match s {
             Some(_) => vec![("dot", "hn.GenSwatchDot")],
             None if custom.is_some() => vec![("wheel", "hn.GenSwatchWheel"), ("custom", "hn.GenSwatchCustom")],
@@ -211,7 +221,15 @@ fn wedges(v: View<'_>, wheel: Option<EntityView<'_>>) {
         let a0 = -core::f32::consts::FRAC_PI_2 + turn * crate::app::count(i);
         let a1 = a0 + turn * 1.08;
         let d = format!("M0 0L{} {}A1 1 0 0 1 {} {}Z", a0.cos(), a0.sin(), a1.cos(), a1.sin());
-        let want = Vector { d: d.as_str().into(), view_x: -1.0, view_y: -1.0, view_w: 2.0, view_h: 2.0, fit: VectorFit::Meet, ..Vector::default() };
+        let want = Vector {
+            d: d.as_str().into(),
+            view_x: -1.0,
+            view_y: -1.0,
+            view_w: 2.0,
+            view_h: 2.0,
+            fit: VectorFit::Meet,
+            ..Vector::default()
+        };
         if w.entity().try_cloned::<&Vector>().as_ref() != Some(&want) {
             w.set(want);
         }
@@ -231,11 +249,9 @@ impl App {
     /// A press on a ColorPicker's swatch or well (control.bl `genui_action`, `ui:` and `{"k":"color", ...}`): a swatch's
     /// colour shows at once and goes to onChange; the well asks for the system colour panel, for this picker.
     pub(super) fn genui_color(&mut self, v: &Value) {
-        let (Some(cell), Some(node), Some(value)) = (
-            at(v, "cell").as_str(),
-            at(v, "node").as_u64(),
-            at(v, "value").as_str().and_then(parse_hex),
-        ) else {
+        let (Some(cell), Some(node), Some(value)) =
+            (at(v, "cell").as_str(), at(v, "node").as_u64(), at(v, "value").as_str().and_then(parse_hex))
+        else {
             eprintln!("harness-native: genui: a ColorPicker's press names no cell, element and #rrggbb value: {v:?}");
             return;
         };
@@ -243,7 +259,14 @@ impl App {
         let picked = hex(value);
         let mut live = self.genui.borrow_mut();
         if *at(v, "well") == true {
-            live.colors.panel = Some(Panel { cell: cell.to_owned(), node, change, latest: picked.clone(), sent: Some(picked), last: f32::NEG_INFINITY });
+            live.colors.panel = Some(Panel {
+                cell: cell.to_owned(),
+                node,
+                change,
+                latest: picked.clone(),
+                sent: Some(picked),
+                last: f32::NEG_INFINITY,
+            });
             live.colors.ask = Some(value.map(f64::from));
             return;
         }

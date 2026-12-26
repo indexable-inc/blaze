@@ -1,8 +1,7 @@
 //! Custom signed IK first flight. The replay window covers transport only.
 use super::{
-    CryptoError, Identity, PeerId, blake3_hash, blake3_keyed_hash,
-    chacha20_poly1305_open, chacha20_poly1305_seal, csprng_bytes_32,
-    ct_eq, ed25519_verify, x25519, x25519_base,
+    CryptoError, Identity, PeerId, blake3_hash, blake3_keyed_hash, chacha20_poly1305_open, chacha20_poly1305_seal,
+    csprng_bytes_32, ct_eq, ed25519_verify, x25519, x25519_base,
 };
 
 fn joined(a: &[u8], b: &[u8]) -> Vec<u8> {
@@ -19,11 +18,7 @@ fn first_u64(bytes: &[u8]) -> u64 {
 
 fn dh(sk: &[u8; 32], pk: &[u8; 32]) -> Result<[u8; 32], CryptoError> {
     let x = x25519(sk, pk);
-    if ct_eq(&x, &[0; 32]) {
-        Err(CryptoError::SilentDrop)
-    } else {
-        Ok(x)
-    }
+    if ct_eq(&x, &[0; 32]) { Err(CryptoError::SilentDrop) } else { Ok(x) }
 }
 
 fn header(e: &[u8; 32], r: &[u8; 32]) -> Vec<u8> {
@@ -82,13 +77,10 @@ impl NoiseSession {
         let mut frame = self.session_id.to_le_bytes().to_vec();
         frame.extend(n.to_le_bytes());
         let auth = joined(&frame, aad);
-        let sealed = chacha20_poly1305_seal(
-            &self.send_key,
-            &transport_nonce(n),
-            &auth,
-            plaintext,
-        );
-        if sealed.is_empty() { return sealed; }
+        let sealed = chacha20_poly1305_seal(&self.send_key, &transport_nonce(n), &auth, plaintext);
+        if sealed.is_empty() {
+            return sealed;
+        }
         frame.extend(sealed);
         frame
     }
@@ -104,9 +96,8 @@ impl NoiseSession {
             return Err(CryptoError::SilentDrop);
         }
         let auth = joined(&frame[..16], aad);
-        let plaintext =
-            chacha20_poly1305_open(&self.recv_key, &transport_nonce(n), &auth, &frame[16..])
-                .map_err(|_| CryptoError::SilentDrop)?;
+        let plaintext = chacha20_poly1305_open(&self.recv_key, &transport_nonce(n), &auth, &frame[16..])
+            .map_err(|_| CryptoError::SilentDrop)?;
         if next > self.recv_nonce {
             let advance = next - self.recv_nonce;
             self.recv_bitmap = if advance >= 64 { 0 } else { self.recv_bitmap << advance };
@@ -158,17 +149,16 @@ pub fn noise_ik_seal_0rtt_with_ephemeral(
     let mut packet = e.to_vec();
     packet.extend(encrypted);
     let sealed = chacha20_poly1305_seal(&secret, &[0; 12], &t, payload);
-    if sealed.is_empty() { return Err(CryptoError::InvalidLength); }
+    if sealed.is_empty() {
+        return Err(CryptoError::InvalidLength);
+    }
     packet.extend(sealed);
     let s = session(&secret, &packet, *r, None);
     Ok((packet, s))
 }
 
 /// Cache accepted session IDs before using 0-RTT data to prevent first-flight replay.
-pub fn noise_ik_open_0rtt(
-    responder: &Identity,
-    packet: &[u8],
-) -> Result<NoiseIkOpened, CryptoError> {
+pub fn noise_ik_open_0rtt(responder: &Identity, packet: &[u8]) -> Result<NoiseIkOpened, CryptoError> {
     if packet.len() < 192 {
         return Err(CryptoError::SilentDrop);
     }
@@ -176,8 +166,7 @@ pub fn noise_ik_open_0rtt(
     e.copy_from_slice(&packet[..32]);
     let mut t = header(&e, &responder.x25519_pk);
     let k = blake3_keyed_hash(&dh(&responder.x25519_sk, &e)?, &t);
-    let id = chacha20_poly1305_open(&k, &[0; 12], &t, &packet[32..176])
-        .map_err(|_| CryptoError::SilentDrop)?;
+    let id = chacha20_poly1305_open(&k, &[0; 12], &t, &packet[32..176]).map_err(|_| CryptoError::SilentDrop)?;
     let mut x = [0; 32];
     let mut ed = [0; 32];
     let mut signature = [0; 64];
@@ -189,8 +178,7 @@ pub fn noise_ik_open_0rtt(
     }
     t.extend_from_slice(&packet[32..176]);
     let secret = blake3_keyed_hash(&k, &dh(&responder.x25519_sk, &x)?);
-    let payload = chacha20_poly1305_open(&secret, &[0; 12], &t, &packet[176..])
-        .map_err(|_| CryptoError::SilentDrop)?;
+    let payload = chacha20_poly1305_open(&secret, &[0; 12], &t, &packet[176..]).map_err(|_| CryptoError::SilentDrop)?;
     let session = session(&secret, packet, x, Some(ed));
     Ok(NoiseIkOpened {
         initiator_peer_id: session.peer_id,
@@ -203,8 +191,7 @@ pub fn noise_ik_open_0rtt(
 
 #[cfg(test)]
 mod tests {
-    use super::{CryptoError, Identity, NoiseSession, session, noise_ik_open_0rtt,
-        noise_ik_seal_0rtt_with_ephemeral};
+    use super::{CryptoError, Identity, NoiseSession, noise_ik_open_0rtt, noise_ik_seal_0rtt_with_ephemeral, session};
     fn exchange(tx: &mut NoiseSession, rx: &mut NoiseSession) -> Result<(), CryptoError> {
         let mut f = tx.seal_transport(b"aad", b"data");
         for i in [0, 8, 16, 35] {
@@ -256,10 +243,7 @@ mod tests {
         assert_eq!(tx.send_key, rx.recv_key);
         for i in [0, 32, packet.len() - 1] {
             packet[i] ^= 1;
-            assert!(matches!(
-                noise_ik_open_0rtt(&b, &packet),
-                Err(CryptoError::SilentDrop)
-            ));
+            assert!(matches!(noise_ik_open_0rtt(&b, &packet), Err(CryptoError::SilentDrop)));
             packet[i] ^= 1;
         }
         exchange(&mut tx, &mut rx)?;

@@ -2,9 +2,9 @@
 // The read-only folder takes every folder grant first, so the read-write one is never chosen
 // (blaze_grant::grant::compose `one_of_form`). The twin is the useful order: write if granted, else read.
 
-use blaze_runtime::Cx;
-use blaze_grant::{grant::OneOf};
 use blaze_file_system::{Dir, ReadOnly, ReadWrite};
+use blaze_grant::grant::OneOf;
+use blaze_runtime::Cx;
 
 #[blaze_entry::main]
 pub fn main(_cx: &Cx, store: OneOf<(Dir<ReadOnly>, Dir<ReadWrite>)>) {

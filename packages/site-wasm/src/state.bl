@@ -163,12 +163,7 @@ impl<'a> SiteClient<'a> {
                 *slot = e;
             }
 
-            Ok(Self {
-                world,
-                ui_ent,
-                rows,
-                search_docs: guard(Vec::new(), alloc),
-            })
+            Ok(Self { world, ui_ent, rows, search_docs: guard(Vec::new(), alloc) })
         }
     }
 
@@ -313,24 +308,12 @@ impl<'a> SiteClient<'a> {
                     return Ok(());
                 };
                 if let Some(r) = self.world.0.get::<ProjectRow>(ent)? {
-                    push_patch(
-                        out,
-                        "pick",
-                        r.label,
-                        if next_ui.running { "running" } else { "idle" },
-                        "",
-                    )?;
+                    push_patch(out, "pick", r.label, if next_ui.running { "running" } else { "idle" }, "")?;
                 }
             }
             EventKind::ToggleSidebar => {
                 next_ui.sidebar_shut = !cur_ui.sidebar_shut;
-                push_patch(
-                    out,
-                    "sidebar",
-                    if next_ui.sidebar_shut { "shut" } else { "open" },
-                    "",
-                    "",
-                )?;
+                push_patch(out, "sidebar", if next_ui.sidebar_shut { "shut" } else { "open" }, "", "")?;
             }
             EventKind::ToggleDrawer => {
                 next_ui.drawer_open = if arg == "close" {
@@ -340,13 +323,7 @@ impl<'a> SiteClient<'a> {
                 } else {
                     !cur_ui.drawer_open
                 };
-                push_patch(
-                    out,
-                    "drawer",
-                    if next_ui.drawer_open { "open" } else { "closed" },
-                    "",
-                    "",
-                )?;
+                push_patch(out, "drawer", if next_ui.drawer_open { "open" } else { "closed" }, "", "")?;
             }
             EventKind::PathCursorMove => {
                 let delta: i32 = if arg == "up" { -1 } else { 1 };
@@ -356,11 +333,7 @@ impl<'a> SiteClient<'a> {
                 push_patch(out, "path_cursor", idx_str, "", "")?;
             }
             EventKind::ShowTooltip => {
-                let text = if arg == "note-1" {
-                    "Not instant. Really f****ng fast."
-                } else {
-                    arg
-                };
+                let text = if arg == "note-1" { "Not instant. Really f****ng fast." } else { arg };
                 push_patch(out, "tip", "show", text, "")?;
             }
             EventKind::HideTooltip => {
@@ -434,13 +407,7 @@ impl<'a> SiteClient<'a> {
     }
 }
 
-fn push_patch<'a>(
-    out: &mut OwnString<Alloc<'a>>,
-    op: &str,
-    a: &str,
-    b: &str,
-    c: &str,
-) -> Result<(), PatchError> {
+fn push_patch<'a>(out: &mut OwnString<Alloc<'a>>, op: &str, a: &str, b: &str, c: &str) -> Result<(), PatchError> {
     out.try_push_str("{\"op\":\"")?;
     push_json_esc(out, op)?;
     out.try_push_str("\",\"a\":\"")?;

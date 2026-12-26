@@ -4,12 +4,12 @@
 //! blocking the Metal UI thread, and to preview recent user/assistant/tool messages from local
 //! Claude Code and Codex CLI JSONL transcripts.
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -71,21 +71,14 @@ fn probe_cache() -> &'static Mutex<HashMap<String, ProbeEntry>> {
 
 fn probe_pool() -> &'static ProbePool {
     PROBE_POOL.get_or_init(|| ProbePool {
-        state: Mutex::new(PoolState {
-            queue: VecDeque::new(),
-            active_workers: 0,
-            idle_workers: 0,
-        }),
+        state: Mutex::new(PoolState { queue: VecDeque::new(), active_workers: 0, idle_workers: 0 }),
         cv: Condvar::new(),
     })
 }
 
 fn normalize_hostname(hostname: &str) -> String {
     let trimmed = hostname.trim();
-    let unwrapped = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
+    let unwrapped = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(trimmed);
     unwrapped.to_ascii_lowercase()
 }
 
@@ -117,23 +110,15 @@ pub fn lookup_or_probe_server(hostname: &str, port: u16) -> ServerReachability {
             return entry.state;
         }
         if map.len() >= MAX_PROBE_CACHE && !map.contains_key(&key) {
-            if let Some(oldest) = map.iter()
-                .min_by_key(|&(key, entry)| (entry.updated, key))
-                .map(|(key, _)| key.clone())
+            if let Some(oldest) =
+                map.iter().min_by_key(|&(key, entry)| (entry.updated, key)).map(|(key, _)| key.clone())
             {
                 map.remove(&oldest);
             }
         }
         // A slow probe may outlive eviction and reinsertion of the same host.
         let generation = PROBE_GENERATION.fetch_add(1, Ordering::Relaxed);
-        map.insert(
-            key,
-            ProbeEntry {
-                state: ServerReachability::Probing,
-                updated: Instant::now(),
-                generation,
-            },
-        );
+        map.insert(key, ProbeEntry { state: ServerReachability::Probing, updated: Instant::now(), generation });
         generation
     };
 
@@ -167,11 +152,7 @@ fn enqueue_probe(hostname: String, port: u16, generation: u64) {
             map.remove(&key);
             return;
         }
-        state.queue.push_back(ProbeJob {
-            hostname,
-            port,
-            generation,
-        });
+        state.queue.push_back(ProbeJob { hostname, port, generation });
         if state.queue.len() > state.idle_workers && state.active_workers < MAX_PROBE_WORKERS {
             state.active_workers += 1;
             true
@@ -182,9 +163,7 @@ fn enqueue_probe(hostname: String, port: u16, generation: u64) {
     };
 
     if should_spawn {
-        let spawned = std::thread::Builder::new()
-            .name("blaze-ssh-probe".to_owned())
-            .spawn(move || worker_loop(pool));
+        let spawned = std::thread::Builder::new().name("blaze-ssh-probe".to_owned()).spawn(move || worker_loop(pool));
         if spawned.is_err() {
             let abandoned = {
                 let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -212,10 +191,8 @@ fn worker_loop(pool: &'static ProbePool) {
                     break Some(job);
                 }
                 state.idle_workers += 1;
-                let (guard, timeout) = pool
-                    .cv
-                    .wait_timeout(state, WORKER_IDLE_TIMEOUT)
-                    .unwrap_or_else(|e| e.into_inner());
+                let (guard, timeout) =
+                    pool.cv.wait_timeout(state, WORKER_IDLE_TIMEOUT).unwrap_or_else(|e| e.into_inner());
                 state = guard;
                 state.idle_workers = state.idle_workers.saturating_sub(1);
                 if let Some(job) = state.queue.pop_front() {
@@ -233,8 +210,7 @@ fn worker_loop(pool: &'static ProbePool) {
         };
 
         let key = probe_cache_key(&job.hostname, job.port);
-        let current = probe_cache().lock().unwrap_or_else(|e| e.into_inner())
-            .get(&key).map(|entry| entry.generation);
+        let current = probe_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|entry| entry.generation);
         if current != Some(job.generation) {
             continue;
         }
@@ -273,12 +249,7 @@ fn probe_tcp_host(hostname: &str, port: u16) -> ServerReachability {
     ServerReachability::Offline
 }
 
-fn record_probe_result(
-    normalized_host: &str,
-    port: u16,
-    generation: u64,
-    result: ServerReachability,
-) {
+fn record_probe_result(normalized_host: &str, port: u16, generation: u64, result: ServerReachability) {
     let key = probe_cache_key(normalized_host, port);
     {
         let mut map = probe_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -333,25 +304,13 @@ pub struct TranscriptEntry {
 /// (`/`, `.`, `_`, whitespace, etc.) with `-` (e.g. `/Users/alice/.config/nix` ->
 /// `-Users-alice--config-nix`).
 pub fn encode_claude_project_dir(cwd: &str) -> String {
-    let trimmed = if cwd.len() > 1 {
-        cwd.trim_end_matches('/')
-    } else {
-        cwd
-    };
-    trimmed
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
+    let trimmed = if cwd.len() > 1 { cwd.trim_end_matches('/') } else { cwd };
+    trimmed.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
 /// Reads up to `max_entries` recent user/assistant/tool messages from the most recently modified
 /// local session transcript matching `(kind, cwd)` (bounded to the last 24 KiB of the file).
-pub fn read_agent_transcript_tail(
-    kind: &str,
-    cwd: &str,
-    home: &str,
-    max_entries: usize,
-) -> Vec<TranscriptEntry> {
+pub fn read_agent_transcript_tail(kind: &str, cwd: &str, home: &str, max_entries: usize) -> Vec<TranscriptEntry> {
     if max_entries == 0 || cwd.is_empty() || home.is_empty() {
         return Vec::new();
     }
@@ -397,7 +356,9 @@ fn parse_jsonl_tail(text: &str, max_entries: usize, format: TranscriptFormat) ->
     let text = if start == 0 {
         text
     } else {
-        let Some(tail) = text.as_bytes().get(start - 1..)
+        let Some(tail) = text
+            .as_bytes()
+            .get(start - 1..)
             .and_then(|bytes| bytes.iter().position(|&b| b == b'\n'))
             .and_then(|offset| text.get(start.checked_add(offset)?..))
         else {
@@ -416,8 +377,7 @@ fn parse_jsonl_tail(text: &str, max_entries: usize, format: TranscriptFormat) ->
         };
         let message = match format {
             TranscriptFormat::Claude => {
-                if !matches!(top_type, "user" | "assistant")
-                    || val.get("isMeta").and_then(Value::as_bool) == Some(true)
+                if !matches!(top_type, "user" | "assistant") || val.get("isMeta").and_then(Value::as_bool) == Some(true)
                 {
                     continue;
                 }
@@ -474,8 +434,8 @@ fn parse_jsonl_tail(text: &str, max_entries: usize, format: TranscriptFormat) ->
                     }
                 }
             }
-            Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-                | Value::Bytes(_) | Value::Map(_)) | None => {}
+            Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_))
+            | None => {}
         }
     }
     if entries.len() > max_entries {
@@ -506,23 +466,14 @@ fn find_latest_claude_transcript(cwd: &str, home: &str) -> Option<PathBuf> {
         };
         for entry in read_dir.take(MAX_SCAN_ENTRIES).flatten() {
             let path = entry.path();
-            let is_jsonl = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+            let is_jsonl = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
             if !is_jsonl || !path.is_file() {
                 continue;
             }
-            let modified = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let modified = entry.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
             let is_newer = match &best {
                 None => true,
-                Some((best_time, best_path)) => {
-                    modified > *best_time || (modified == *best_time && path > *best_path)
-                }
+                Some((best_time, best_path)) => modified > *best_time || (modified == *best_time && path > *best_path),
             };
             if is_newer {
                 best = Some((modified, path));
@@ -539,10 +490,7 @@ fn find_latest_claude_transcript(cwd: &str, home: &str) -> Option<PathBuf> {
 fn find_latest_codex_transcript(cwd: &str, home: &str) -> Option<PathBuf> {
     let roots = [
         Path::new(home).join(".codex").join("sessions"),
-        Path::new(home)
-            .join(".harness")
-            .join("codex-home")
-            .join("sessions"),
+        Path::new(home).join(".harness").join("codex-home").join("sessions"),
     ];
 
     let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
@@ -570,24 +518,15 @@ fn find_latest_codex_transcript(cwd: &str, home: &str) -> Option<PathBuf> {
     None
 }
 
-fn collect_codex_rollouts(
-    dir: &Path,
-    depth: usize,
-    remaining: &mut usize,
-    out: &mut Vec<(SystemTime, PathBuf)>,
-) {
+fn collect_codex_rollouts(dir: &Path, depth: usize, remaining: &mut usize, out: &mut Vec<(SystemTime, PathBuf)>) {
     if depth > 4 || *remaining == 0 || out.len() >= MAX_CODEX_SCAN_FILES {
         return;
     }
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
     };
-    let mut children: Vec<PathBuf> = read_dir
-        .take(*remaining)
-        .inspect(|_| *remaining -= 1)
-        .flatten()
-        .map(|e| e.path())
-        .collect();
+    let mut children: Vec<PathBuf> =
+        read_dir.take(*remaining).inspect(|_| *remaining -= 1).flatten().map(|e| e.path()).collect();
     // Visit newer YYYY/MM/DD directories first so the bounded cap favors recent sessions.
     children.sort_by(|a, b| b.cmp(a));
 
@@ -597,7 +536,9 @@ fn collect_codex_rollouts(
         }
         if path.is_dir() {
             collect_codex_rollouts(&path, depth + 1, remaining, out);
-        } else if path.file_name().and_then(|n| n.to_str())
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
             .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
         {
             let Ok(metadata) = fs::metadata(&path) else {
@@ -613,11 +554,7 @@ fn collect_codex_rollouts(
 }
 
 fn normalize_cwd_path(cwd: &str) -> String {
-    if cwd.len() > 1 {
-        cwd.trim_end_matches('/').to_owned()
-    } else {
-        cwd.to_owned()
-    }
+    if cwd.len() > 1 { cwd.trim_end_matches('/').to_owned() } else { cwd.to_owned() }
 }
 
 fn codex_rollout_matches_cwd(
@@ -644,11 +581,7 @@ fn codex_rollout_matches_cwd(
     if val.get("type").and_then(Value::as_str) != Some("session_meta") {
         return false;
     }
-    let Some(session_cwd) = val
-        .get("payload")
-        .and_then(|p| p.get("cwd"))
-        .and_then(Value::as_str)
-    else {
+    let Some(session_cwd) = val.get("payload").and_then(|p| p.get("cwd")).and_then(Value::as_str) else {
         return false;
     };
     if normalize_cwd_path(session_cwd) == target_norm {
@@ -699,20 +632,14 @@ fn format_tool_call(name: &str, input: Option<&JsonValue>) -> String {
     }
 }
 
-fn format_codex_tool_call(
-    name: &str,
-    raw_args: Option<&JsonValue>,
-    alloc: Alloc<'static>,
-) -> String {
+fn format_codex_tool_call(name: &str, raw_args: Option<&JsonValue>, alloc: Alloc<'static>) -> String {
     let Some(args) = raw_args else {
         return name.to_owned();
     };
     if let Some(s) = args.as_str() {
         let trimmed = s.trim();
         if trimmed.starts_with('{') {
-            if let Ok(parsed) =
-                blaze_json::read_in(trimmed.as_bytes(), TRANSCRIPT_JSON_LIMITS, alloc)
-            {
+            if let Ok(parsed) = blaze_json::read_in(trimmed.as_bytes(), TRANSCRIPT_JSON_LIMITS, alloc) {
                 if let Some(detail) = extract_tool_detail(&parsed) {
                     return format!("{name}: {detail}");
                 }
@@ -732,17 +659,7 @@ fn extract_tool_detail(input: &JsonValue) -> Option<&str> {
         return (!t.is_empty()).then_some(t);
     }
     let map = input.as_map()?;
-    for key in [
-        "command",
-        "cmd",
-        "file_path",
-        "path",
-        "pattern",
-        "query",
-        "url",
-        "description",
-        "code",
-    ] {
+    for key in ["command", "cmd", "file_path", "path", "pattern", "query", "url", "description", "code"] {
         if let Some(val) = map.get(key).and_then(Value::as_str) {
             let t = val.trim();
             if !t.is_empty() {
@@ -779,8 +696,7 @@ fn extract_content_text(content: Option<&JsonValue>) -> Option<String> {
             }
             None
         }
-        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-        | Value::Bytes(_) | Value::Map(_) => None,
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_) => None,
     }
 }
 
@@ -854,10 +770,7 @@ fn push_entry(entries: &mut Vec<TranscriptEntry>, role: PreviewRole, raw: &str) 
     let Some(text) = clean_snippet(raw, MAX_SNIPPET_CHARS) else {
         return;
     };
-    if entries
-        .last()
-        .is_some_and(|prev| prev.role == role && prev.text == text)
-    {
+    if entries.last().is_some_and(|prev| prev.role == role && prev.text == text) {
         return;
     }
     entries.push(TranscriptEntry { role, text });
@@ -874,39 +787,24 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     use super::{
-        Duration, File, Instant, MAX_SNIPPET_CHARS, PathBuf, PreviewRole, ServerReachability,
-        SystemTime, TranscriptEntry, encode_claude_project_dir, fs, invalidate_probe_cache,
-        lookup_or_probe_server, parse_claude_jsonl_tail, parse_codex_jsonl_tail, probe_cache,
-        probe_cache_key, probe_revision, read_agent_transcript_tail, record_probe_result,
+        Duration, File, Instant, MAX_SNIPPET_CHARS, PathBuf, PreviewRole, ServerReachability, SystemTime,
+        TranscriptEntry, encode_claude_project_dir, fs, invalidate_probe_cache, lookup_or_probe_server,
+        parse_claude_jsonl_tail, parse_codex_jsonl_tail, probe_cache, probe_cache_key, probe_revision,
+        read_agent_transcript_tail, record_probe_result,
     };
 
     fn make_temp_dir(tag: &str) -> std::io::Result<PathBuf> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "blaze-agent-probe-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("blaze-agent-probe-{tag}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir)?;
         Ok(dir)
     }
 
     #[test]
     fn encode_claude_project_dir_matches_on_disk_convention() {
-        assert_eq!(
-            encode_claude_project_dir("/Volumes/Projects/blaze"),
-            "-Volumes-Projects-blaze"
-        );
-        assert_eq!(
-            encode_claude_project_dir("/Volumes/Projects/blaze/"),
-            "-Volumes-Projects-blaze"
-        );
-        assert_eq!(
-            encode_claude_project_dir("/Users/alice/.config/nix"),
-            "-Users-alice--config-nix"
-        );
+        assert_eq!(encode_claude_project_dir("/Volumes/Projects/blaze"), "-Volumes-Projects-blaze");
+        assert_eq!(encode_claude_project_dir("/Volumes/Projects/blaze/"), "-Volumes-Projects-blaze");
+        assert_eq!(encode_claude_project_dir("/Users/alice/.config/nix"), "-Users-alice--config-nix");
         assert_eq!(
             encode_claude_project_dir("/Volumes/Projects/blaze/.claude/worktrees/agent_1"),
             "-Volumes-Projects-blaze--claude-worktrees-agent-1"
@@ -938,34 +836,10 @@ mod tests {
 
         let all = parse_claude_jsonl_tail(&sample, 10);
         assert_eq!(all.len(), 5);
-        assert_eq!(
-            all[0],
-            TranscriptEntry {
-                role: PreviewRole::User,
-                text: "Fix the build now".to_owned(),
-            }
-        );
-        assert_eq!(
-            all[1],
-            TranscriptEntry {
-                role: PreviewRole::Tool,
-                text: "Bash: cargo test --lib".to_owned(),
-            }
-        );
-        assert_eq!(
-            all[2],
-            TranscriptEntry {
-                role: PreviewRole::Tool,
-                text: "Read: src/lib.rs".to_owned(),
-            }
-        );
-        assert_eq!(
-            all[3],
-            TranscriptEntry {
-                role: PreviewRole::Tool,
-                text: "error: not found".to_owned(),
-            }
-        );
+        assert_eq!(all[0], TranscriptEntry { role: PreviewRole::User, text: "Fix the build now".to_owned() });
+        assert_eq!(all[1], TranscriptEntry { role: PreviewRole::Tool, text: "Bash: cargo test --lib".to_owned() });
+        assert_eq!(all[2], TranscriptEntry { role: PreviewRole::Tool, text: "Read: src/lib.rs".to_owned() });
+        assert_eq!(all[3], TranscriptEntry { role: PreviewRole::Tool, text: "error: not found".to_owned() });
         assert_eq!(all[4].role, PreviewRole::Assistant);
         assert!(all[4].text.ends_with('…'));
         assert!(all[4].text.chars().count() <= MAX_SNIPPET_CHARS);
@@ -994,18 +868,9 @@ mod tests {
         assert_eq!(
             entries,
             vec![
-                TranscriptEntry {
-                    role: PreviewRole::User,
-                    text: "Update AGENTS.md".to_owned(),
-                },
-                TranscriptEntry {
-                    role: PreviewRole::Tool,
-                    text: "exec_command: git push".to_owned(),
-                },
-                TranscriptEntry {
-                    role: PreviewRole::Assistant,
-                    text: "Updated AGENTS.md and pushed.".to_owned(),
-                },
+                TranscriptEntry { role: PreviewRole::User, text: "Update AGENTS.md".to_owned() },
+                TranscriptEntry { role: PreviewRole::Tool, text: "exec_command: git push".to_owned() },
+                TranscriptEntry { role: PreviewRole::Assistant, text: "Updated AGENTS.md and pushed.".to_owned() },
             ]
         );
     }
@@ -1017,10 +882,7 @@ mod tests {
         let cwd = "/Volumes/Projects/demo_app";
 
         // 1. Claude transcript larger than 24 KiB verifies bounded seek + partial-line skip.
-        let claude_dir = root
-            .join(".claude")
-            .join("projects")
-            .join(encode_claude_project_dir(cwd));
+        let claude_dir = root.join(".claude").join("projects").join(encode_claude_project_dir(cwd));
         fs::create_dir_all(&claude_dir)?;
         let claude_file = claude_dir.join("session-1.jsonl");
         {
@@ -1040,10 +902,7 @@ mod tests {
         assert_eq!(claude_entries.len(), 2);
         assert_eq!(
             claude_entries[1],
-            TranscriptEntry {
-                role: PreviewRole::Assistant,
-                text: "Final Claude answer".to_owned(),
-            }
+            TranscriptEntry { role: PreviewRole::Assistant, text: "Final Claude answer".to_owned() }
         );
 
         // 2. Codex transcript matched by session_meta cwd.
@@ -1072,20 +931,14 @@ mod tests {
     #[test]
     fn probe_cache_probes_local_listener_and_invalidates_cleanly() -> std::io::Result<()> {
         assert_eq!(lookup_or_probe_server("", 22), ServerReachability::Offline);
-        assert_eq!(
-            lookup_or_probe_server("127.0.0.1", 0),
-            ServerReachability::Offline
-        );
+        assert_eq!(lookup_or_probe_server("127.0.0.1", 0), ServerReachability::Offline);
 
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
 
         invalidate_probe_cache();
         let rev_before = probe_revision();
-        assert_eq!(
-            lookup_or_probe_server("127.0.0.1", port),
-            ServerReachability::Probing
-        );
+        assert_eq!(lookup_or_probe_server("127.0.0.1", port), ServerReachability::Probing);
 
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut final_state = ServerReachability::Probing;
@@ -1113,10 +966,7 @@ mod tests {
             entry.generation
         };
         invalidate_probe_cache();
-        assert_eq!(
-            lookup_or_probe_server("127.0.0.1", port),
-            ServerReachability::Probing
-        );
+        assert_eq!(lookup_or_probe_server("127.0.0.1", port), ServerReachability::Probing);
         record_probe_result("127.0.0.1", port, old_gen, ServerReachability::Offline);
         let Ok(cache) = probe_cache().lock() else { panic!("probe cache poisoned") };
         let Some(entry) = cache.get(&key) else { panic!("new probe missing") };

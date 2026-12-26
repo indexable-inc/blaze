@@ -3,12 +3,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod drift;
 mod drop;
+mod long;
 mod rope;
 mod sand;
 mod swarm;
-mod drift;
-mod long;
 
 #[cfg(test)]
 extern crate std;
@@ -31,63 +31,102 @@ type Arcade(
 // One live game and one preview. Finish each pair before constructing the
 // next, so their temporary grids and simulation buffers share stack space.
 #[inline(never)]
-fn pair<T: Default>() -> [T;2] {
-    [T::default(),T::default()]
+fn pair<T: Default>() -> [T; 2] {
+    [T::default(), T::default()]
 }
 
 impl Default for Arcade {
     fn default() -> Self {
-        Self { visit:0, effects:Effects::default(), games:pair(), balls:pair(), piles:pair(),
-            ropes:pair(), boxes:pair(), crowds:pair(), tracks:pair(), snakes:pair() }
+        Self {
+            visit: 0,
+            effects: Effects::default(),
+            games: pair(),
+            balls: pair(),
+            piles: pair(),
+            ropes: pair(),
+            boxes: pair(),
+            crowds: pair(),
+            tracks: pair(),
+            snakes: pair(),
+        }
     }
 }
 
 // One active frame can defeat 520 foes, fire once, take damage, lose,
 // and level up (two notifications). Other games produce fewer events.
-const CAPACITY: usize = 520+1+1+1+2;
-type Effects(active: bool, read: usize, count: usize, items: [(f64,f64,f64); CAPACITY])
+const CAPACITY: usize = 520 + 1 + 1 + 1 + 2;
+type Effects(active: bool, read: usize, count: usize, items: [(f64, f64, f64); CAPACITY])
 
 impl Default for Effects {
     fn default() -> Self {
-        Effects(active:false, read:0, count:0, items:[(0.0,0.0,0.0);CAPACITY])
+        Effects(active: false, read: 0, count: 0, items: [(0.0, 0.0, 0.0); CAPACITY])
     }
 }
 
 impl Effects {
     fn begin(mut self, active: bool) {
-        self.active=active;
-        self.read=0;
-        self.count=0;
+        self.active = active;
+        self.read = 0;
+        self.count = 0;
     }
 
     fn beep(mut self, hz: f64, level: f64, duration: f64) {
-        if !self.active || self.count>=CAPACITY {return;}
-        self.items[self.count]=(hz,level,duration);
-        self.count+=1;
+        if !self.active || self.count >= CAPACITY {
+            return;
+        }
+        self.items[self.count] = (hz, level, duration);
+        self.count += 1;
     }
 }
 
 /// Drain after each playable draw, in simulation order. Previews emit nothing.
-pub fn next_effect(mut games: Arcade) -> Option<(u32,f64,f64,f64,f64)> {
-    let effects=&mut games.effects;
-    if effects.read>=effects.count {return None;}
-    let &(hz,level,duration)=effects.items.get(effects.read)?;
-    effects.read+=1;
-    Some((19,hz,level,duration,0.0))
+pub fn next_effect(mut games: Arcade) -> Option<(u32, f64, f64, f64, f64)> {
+    let effects = &mut games.effects;
+    if effects.read >= effects.count {
+        return None;
+    }
+    let &(hz, level, duration) = effects.items.get(effects.read)?;
+    effects.read += 1;
+    Some((19, hz, level, duration, 0.0))
 }
 
 #[derive(Default, Clone, Copy)]
 type Turn(
     effect_seed: u64,
-    prepared: usize, aspect: f64, ready: bool, last: f64, t: f64, over: f64, points: u32, best: u32, record: bool, seed: u64,
-    u: f64, v: f64, moved: bool, hit: bool, space: bool, held: bool, up: bool, keys: u32, brush: u8,
+    prepared: usize,
+    aspect: f64,
+    ready: bool,
+    last: f64,
+    t: f64,
+    over: f64,
+    points: u32,
+    best: u32,
+    record: bool,
+    seed: u64,
+    u: f64,
+    v: f64,
+    moved: bool,
+    hit: bool,
+    space: bool,
+    held: bool,
+    up: bool,
+    keys: u32,
+    brush: u8,
 )
 
 impl Turn {
-    fn horizontal(self) -> f64 { ((self.keys >> 2) & 1) as f64 - ((self.keys >> 1) & 1) as f64 }
-    fn vertical(self) -> f64 { ((self.keys >> 4) & 1) as f64 - ((self.keys >> 3) & 1) as f64 }
-    fn tap(self) -> bool { self.hit || self.space }
-    fn down(self) -> bool { self.held || self.keys & 32 != 0 }
+    fn horizontal(self) -> f64 {
+        ((self.keys >> 2) & 1) as f64 - ((self.keys >> 1) & 1) as f64
+    }
+    fn vertical(self) -> f64 {
+        ((self.keys >> 4) & 1) as f64 - ((self.keys >> 3) & 1) as f64
+    }
+    fn tap(self) -> bool {
+        self.hit || self.space
+    }
+    fn down(self) -> bool {
+        self.held || self.keys & 32 != 0
+    }
     fn random(mut self) -> f64 {
         self.seed = self.seed.wrapping_add(1);
         random(self.seed)
@@ -113,22 +152,47 @@ const BACK: [&str; 7] = [LILAC, BONE, PETROL, PLUM, INK, SKY, INK];
 // World size, preview steps and steps per idle slice. A dense material grid
 // takes much more work per step than a stack of slabs.
 const TILES: [(f64, f64, usize, usize); 7] = [
-    (13.0,16.0,900,48), (32.0,22.0,2100,40), (26.0,17.0,300,80),
-    (11.0,13.0,560,96), (220.0,138.0,800,6), (30.0,20.0,700,80), (34.0,24.0,900,12),
+    (13.0, 16.0, 900, 48),
+    (32.0, 22.0, 2100, 40),
+    (26.0, 17.0, 300, 80),
+    (11.0, 13.0, 560, 96),
+    (220.0, 138.0, 800, 6),
+    (30.0, 20.0, 700, 80),
+    (34.0, 24.0, 900, 12),
 ];
 
-fn random(seed: u64) -> f64 { (rng::mix(seed) >> 32) as f64 / 4294967296.0 }
-fn norm(x: f64, y: f64) -> f64 { math::sqrt(x*x + y*y) }
-fn direction(a: f64, b: f64) -> f64 { math::atan2(math::sin(b-a), math::cos(b-a)) }
+fn random(seed: u64) -> f64 {
+    (rng::mix(seed) >> 32) as f64 / 4294967296.0
+}
+fn norm(x: f64, y: f64) -> f64 {
+    math::sqrt(x * x + y * y)
+}
+fn direction(a: f64, b: f64) -> f64 {
+    math::atan2(math::sin(b - a), math::cos(b - a))
+}
 
-fn back(id: u32) -> &'static str { BACK.get(id as usize).copied().unwrap_or(INK) }
-fn score(g: Arcade, id: u32) -> u32 { if id < 7 { g.games[0][id as usize].points } else { 0 } }
-fn best(g: Arcade, id: u32) -> u32 { if id < 7 { g.games[0][id as usize].best } else { 0 } }
-fn record(g: Arcade, id: u32) -> bool { id < 7 && g.games[0][id as usize].record }
-fn lap_complete(g: Arcade) -> bool { g.tracks[0].best > 0.0 }
-fn lost(g: Arcade, id: u32) -> bool { id < 7 && g.games[0][id as usize].over > 0.5 }
+fn back(id: u32) -> &'static str {
+    BACK.get(id as usize).copied().unwrap_or(INK)
+}
+fn score(g: Arcade, id: u32) -> u32 {
+    if id < 7 { g.games[0][id as usize].points } else { 0 }
+}
+fn best(g: Arcade, id: u32) -> u32 {
+    if id < 7 { g.games[0][id as usize].best } else { 0 }
+}
+fn record(g: Arcade, id: u32) -> bool {
+    id < 7 && g.games[0][id as usize].record
+}
+fn lap_complete(g: Arcade) -> bool {
+    g.tracks[0].best > 0.0
+}
+fn lost(g: Arcade, id: u32) -> bool {
+    id < 7 && g.games[0][id as usize].over > 0.5
+}
 fn clear_input(mut g: Arcade, id: u32) {
-    if id >= 7 { return; }
+    if id >= 7 {
+        return;
+    }
     g.effects.begin(false);
     let s = &mut g.games[0][id as usize];
     s.brush = 0;
@@ -146,7 +210,9 @@ fn seed(mut g: Arcade, visit: u64) {
 }
 
 fn reset(mut g: Arcade, id: u32) {
-    if id >= 7 { return; }
+    if id >= 7 {
+        return;
+    }
     clear_input(mut g, id);
     let s = &mut g.games[0][id as usize];
     s.ready = false;
@@ -156,25 +222,41 @@ fn reset(mut g: Arcade, id: u32) {
 }
 
 fn pointer(mut g: Arcade, id: u32, event: u32, u: f64, v: f64) {
-    if id >= 7 { return; }
+    if id >= 7 {
+        return;
+    }
     let s = &mut g.games[0][id as usize];
     s.u = u.clamp(0.0, 1.0);
     s.v = v.clamp(0.0, 1.0);
     s.moved = true;
-    if event == 1 { s.hit = true; s.held = true; }
-    if event == 2 { s.up = s.held; s.held = false; }
+    if event == 1 {
+        s.hit = true;
+        s.held = true;
+    }
+    if event == 2 {
+        s.up = s.held;
+        s.held = false;
+    }
 }
 
 fn key(mut g: Arcade, id: u32, code: u32, down: bool) {
-    if id >= 7 || code > 11 { return; }
+    if id >= 7 || code > 11 {
+        return;
+    }
     let s = &mut g.games[0][id as usize];
     if down {
-        if code == 5 && s.keys & 32 == 0 { s.space = true; }
-        if code >= 6 { s.brush = (code - 5) as u8; }
+        if code == 5 && s.keys & 32 == 0 {
+            s.space = true;
+        }
+        if code >= 6 {
+            s.brush = (code - 5) as u8;
+        }
         s.keys |= 1 << code;
         s.moved = false;
     } else {
-        if code == 5 && s.keys & 32 != 0 { s.up = true; }
+        if code == 5 && s.keys & 32 != 0 {
+            s.up = true;
+        }
         s.keys &= !(1 << code);
     }
 }
@@ -188,45 +270,75 @@ fn draw(mut g: Arcade, out: &mut impl core::fmt::Write, id: u32, t: f64, aspect:
 
 type Silent()
 impl core::fmt::Write for Silent {
-    fn write_str(mut self, _: &str) -> core::fmt::Result { Err(core::fmt::Error) }
+    fn write_str(mut self, _: &str) -> core::fmt::Result {
+        Err(core::fmt::Error)
+    }
 }
 
 /// Use spare time before the tile comes into view. True means no more work is needed.
 /// The last step belongs to draw so that its clock always starts on first paint.
 fn prepare(mut g: Arcade, id: u32, aspect: f64) -> bool {
-    if id >= 7 || !aspect.is_finite() || g.games[1][id as usize].ready { return true; }
+    if id >= 7 || !aspect.is_finite() || g.games[1][id as usize].ready {
+        return true;
+    }
     advance(mut g, &mut Silent(), id, 0.0, aspect, true, false).unwrap_or(true)
 }
 
-fn advance(mut g: Arcade, out: &mut dyn core::fmt::Write, id: u32, t: f64, aspect: f64, demo: bool, painting: bool) -> Result<bool, core::fmt::Error> {
+fn advance(
+    mut g: Arcade,
+    out: &mut dyn core::fmt::Write,
+    id: u32,
+    t: f64,
+    aspect: f64,
+    demo: bool,
+    painting: bool,
+) -> Result<bool, core::fmt::Error> {
     g.effects.begin(!demo);
-    if id >= 7 || !aspect.is_finite() || !t.is_finite() { return Err(core::fmt::Error); }
+    if id >= 7 || !aspect.is_finite() || !t.is_finite() {
+        return Err(core::fmt::Error);
+    }
     let side = demo as usize;
     let s = &mut g.games[side][id as usize];
-    let (w,h,warm,batch) = TILES[id as usize];
+    let (w, h, warm, batch) = TILES[id as usize];
     let mut sink = out;
     let ratio = aspect.clamp(0.2, 6.0);
     let wide = if id == 4 { w.min(h * ratio) } else { w.max(h * ratio) };
     let high = wide / ratio;
     // A different viewport can change the simulation, including where enemies spawn.
-    if s.prepared > 0 && s.aspect != ratio { *s = Turn::default(); }
+    if s.prepared > 0 && s.aspect != ratio {
+        *s = Turn::default();
+    }
     // A gallery paint runs at 15 Hz. Integrate in short steps at display speed
     // and only serialize the last frame. A longer absence pauses the preview.
     let warming = demo && !s.ready;
-    let elapsed = (t-s.last).max(0.0);
+    let elapsed = (t - s.last).max(0.0);
     let ticks = if demo && s.ready && s.over <= 1.4 && elapsed > 0.034 && elapsed <= 0.101 {
-        (elapsed*60.0+0.5) as usize
-    } else { 1 };
+        (elapsed * 60.0 + 0.5) as usize
+    } else {
+        1
+    };
     let remaining = if warming { warm - s.prepared } else { ticks };
-    let steps = if painting { remaining } else { batch.min(remaining-1) };
+    let steps = if painting { remaining } else { batch.min(remaining - 1) };
     let restart = s.over > 0.8 && s.tap();
-    let mut first = if s.prepared > 0 { s.over > 0.0 }
-        else { !s.ready || (demo && s.over > 1.4) || restart };
-    if restart { s.hit = false; s.space = false; s.up = false; s.held = false; s.keys = 0; s.moved = false; }
-    let dt = if first || !s.ready { 0.016 } else { (elapsed/ticks as f64).min(0.034) };
+    let mut first = if s.prepared > 0 { s.over > 0.0 } else { !s.ready || (demo && s.over > 1.4) || restart };
+    if restart {
+        s.hit = false;
+        s.space = false;
+        s.up = false;
+        s.held = false;
+        s.keys = 0;
+        s.moved = false;
+    }
+    let dt = if first || !s.ready { 0.016 } else { (elapsed / ticks as f64).min(0.034) };
     if painting {
         s.last = t;
-        write!(sink, r#"<rect width="1000" height="1000" fill="{}"/><g font-family="'Blaze Mono',monospace" transform="translate(500 500) scale({:.4} {:.4})">"#, back(id), 1000.0/wide, 1000.0/high)?;
+        write!(
+            sink,
+            r#"<rect width="1000" height="1000" fill="{}"/><g font-family="'Blaze Mono',monospace" transform="translate(500 500) scale({:.4} {:.4})">"#,
+            back(id),
+            1000.0 / wide,
+            1000.0 / high
+        )?;
     }
     for step in 0..steps {
         if first {
@@ -240,13 +352,25 @@ fn advance(mut g: Arcade, out: &mut dyn core::fmt::Write, id: u32, t: f64, aspec
             s.record = false;
             s.over = 0.0;
             s.t = 0.0;
-            if s.brush == 0 { s.brush = 1; }
+            if s.brush == 0 {
+                s.brush = 1;
+            }
         }
         let done = s.over > 0.0;
-        if done { s.over += dt; }
+        if done {
+            s.over += dt;
+        }
         s.t += dt;
-        let f = Frame(dt: dt, first: first, demo: demo, skip: !painting || step+1 < steps,
-            w: wide, h: high, x: (s.u - 0.5)*wide, y: (s.v - 0.5)*high);
+        let f = Frame(
+            dt: dt,
+            first: first,
+            demo: demo,
+            skip: !painting || step + 1 < steps,
+            w: wide,
+            h: high,
+            x: (s.u - 0.5) * wide,
+            y: (s.v - 0.5) * high,
+        );
         match id {
             0 => g.balls[side].run(mut s, f, mut g.effects, &mut sink)?,
             1 => g.crowds[side].run(mut s, f, mut g.effects, &mut sink)?,
@@ -274,7 +398,7 @@ fn advance(mut g: Arcade, out: &mut dyn core::fmt::Write, id: u32, t: f64, aspec
         s.prepared += steps;
         s.aspect = ratio;
     }
-    Ok(steps+1 >= remaining)
+    Ok(steps + 1 >= remaining)
 }
 
 fn dot(out: &mut impl core::fmt::Write, x: f64, y: f64, r: f64, fill: &str) -> core::fmt::Result {
@@ -288,16 +412,19 @@ type Spark(x: f64, y: f64, vx: f64, vy: f64, life: f64, color: usize)
 
 /// Plop debris falls. Fragments in Swarm slow down on the plane.
 #[derive(Default)]
-type Sparks(items: [[Spark;32];8], count: usize)
+type Sparks(items: [[Spark; 32]; 8], count: usize)
 
 impl Sparks {
     fn burst(mut self, mut s: Turn, x: f64, y: f64, color: usize, n: usize, falling: bool) {
         for _ in 0..n {
-            if self.count == 256 { break; }
-            let a = s.random()*TAU;
-            let speed = 2.0+s.random()*if falling { 5.0 } else { 7.0 };
-            let life = if falling { 0.5 } else { 0.2+s.random()*0.3 };
-            self.items[self.count/32%8][self.count%32] = Spark(x:x,y:y,vx:math::cos(a)*speed,vy:math::sin(a)*speed,life:life,color:color);
+            if self.count == 256 {
+                break;
+            }
+            let a = s.random() * TAU;
+            let speed = 2.0 + s.random() * if falling { 5.0 } else { 7.0 };
+            let life = if falling { 0.5 } else { 0.2 + s.random() * 0.3 };
+            self.items[self.count / 32 % 8][self.count % 32] =
+                Spark(x: x, y: y, vx: math::cos(a) * speed, vy: math::sin(a) * speed, life: life, color: color);
             self.count += 1;
         }
     }
@@ -305,14 +432,20 @@ impl Sparks {
     fn tick(mut self, dt: f64, falling: bool) {
         let mut left = 0;
         for i in 0..self.count {
-            let mut p = self.items[i/32%8][i%32];
+            let mut p = self.items[i / 32 % 8][i % 32];
             p.life -= dt;
-            if p.life <= 0.0 { continue; }
-            p.x += p.vx*dt;
-            p.y += p.vy*dt;
-            if falling { p.vy += 12.0*dt; }
-            else { p.vx *= 0.94; p.vy *= 0.94; }
-            self.items[left/32%8][left%32] = p;
+            if p.life <= 0.0 {
+                continue;
+            }
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            if falling {
+                p.vy += 12.0 * dt;
+            } else {
+                p.vx *= 0.94;
+                p.vy *= 0.94;
+            }
+            self.items[left / 32 % 8][left % 32] = p;
             left += 1;
         }
         self.count = left;
@@ -320,8 +453,8 @@ impl Sparks {
 
     fn paint(self, out: &mut impl core::fmt::Write, x: f64, y: f64, size: f64) -> core::fmt::Result {
         for i in 0..self.count {
-            let p = self.items[i/32%8][i%32];
-            dot(mut out,p.x-x,p.y-y,p.life*size,PAINT[p.color%9])?;
+            let p = self.items[i / 32 % 8][i % 32];
+            dot(mut out, p.x - x, p.y - y, p.life * size, PAINT[p.color % 9])?;
         }
         Ok(())
     }

@@ -59,8 +59,8 @@ use core::num::NonZeroU32;
 use blaze_core::FileName;
 
 use super::{BlockError, BlockKind, BlockOp, BlockSize, Blocks, Device, DeviceFacts, DeviceFactsOpts, Durable, Lba};
-use blaze_runtime::cx::Cx;
 use blaze_file_system::{File, ReadWrite, Unsynced};
+use blaze_runtime::cx::Cx;
 
 /// Whether a device's reads and writes go through the page cache.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

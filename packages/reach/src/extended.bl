@@ -3,7 +3,10 @@
 //! std.md, "Two builders"): rustc cannot parse a `where const` bound, and its plain impls are
 //! in `own.rs`.
 
-use super::{AnyCapability, NoCapability, reach::{Acyclic, Cycle, none}};
+use super::{
+    AnyCapability, NoCapability,
+    reach::{Acyclic, Cycle, none},
+};
 
 // SAFETY: the walk for `Cycle` cleared `T`: from a `T`, through everything it owns, no
 // counted pointer that can be set after the value exists leads back to `T`, and nothing on the

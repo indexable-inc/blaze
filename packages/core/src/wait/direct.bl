@@ -36,11 +36,7 @@ use std::{
 };
 
 use super::{
-    CallError, Clock, Deadline, Once, WaitError, Waited,
-    linux::WAITING_MASK,
-    parking::Futex,
-    reaping::Children,
-    until,
+    CallError, Clock, Deadline, Once, WaitError, Waited, linux::WAITING_MASK, parking::Futex, reaping::Children, until,
 };
 use crate::atomic::AtomicU32;
 
@@ -195,9 +191,7 @@ impl<S: ChildCalls> Children for Direct<'_, S> {
                         what,
                         io::Error::other(
                             // alloc: an error path.
-                            format!(
-                                "process {pid}: its pidfd polled readable, and waitid after found it running"
-                            ),
+                            format!("process {pid}: its pidfd polled readable, and waitid after found it running"),
                         ),
                     )),
                 }
@@ -218,11 +212,7 @@ pub(super) fn monotonic() -> io::Result<Duration> {
 
 /// One `ppoll` of `fd` for `events`, for up to `left` (no limit for `None`), under
 /// [`WAITING_MASK`]: its `revents` when it is ready.
-fn ppoll_one(
-    fd: RawFd,
-    events: c_short,
-    left: Option<Duration>,
-) -> io::Result<Once<c_short>> {
+fn ppoll_one(fd: RawFd, events: c_short, left: Option<Duration>) -> io::Result<Once<c_short>> {
     let mut fds = [linux::PollFd::new(Fd::new(fd), linux::PollEvents::from_bits(events))];
     match linux::ppoll(&mut fds, left.map(Timespec::from_duration), Some(linux::SigSet(WAITING_MASK))) {
         Ok(0) => Ok(Once::TimedOut),
@@ -364,11 +354,7 @@ pub(crate) fn poll(
 
 /// Sleeps until `deadline` on `clock`: `clock_nanosleep` to the absolute `CLOCK_MONOTONIC` time
 /// that is now plus what is left, recomputed after a signal ended it early.
-pub(crate) fn sleep_until(
-    what: &'static str,
-    deadline: Deadline,
-    clock: &impl Clock,
-) -> Result<(), WaitError> {
+pub(crate) fn sleep_until(what: &'static str, deadline: Deadline, clock: &impl Clock) -> Result<(), WaitError> {
     // Never ready: it ends as its deadline passes on `clock`.
     until(what, clock, Some(deadline), |left| {
         let at = monotonic()?.saturating_add(left.unwrap_or(Duration::ZERO));
@@ -398,8 +384,8 @@ mod tests {
     };
 
     use super::{
-        AtomicU32, Children, Clock, Deadline, Direct, Duration, Errno, FutexCalls, Kernel, Waited,
-        c_int, io, linux, poll, sleep_until,
+        AtomicU32, Children, Clock, Deadline, Direct, Duration, Errno, FutexCalls, Kernel, Waited, c_int, io, linux,
+        poll, sleep_until,
     };
     use crate::ok;
     use crate::wait::{
@@ -450,8 +436,7 @@ mod tests {
         let word = AtomicU32::new(parking::EMPTY);
         parking::unpark(&word, &Direct(&Kernel));
         let clock = Monotonic::new();
-        let parked =
-            parking::park(&word, &Direct(&Kernel), "a test's park", None, &clock, ParkPlant::None);
+        let parked = parking::park(&word, &Direct(&Kernel), "a test's park", None, &clock, ParkPlant::None);
         assert_eq!(ok(parked), Waited::Ready(()));
     }
 
@@ -460,14 +445,7 @@ mod tests {
         let word = AtomicU32::new(parking::EMPTY);
         let clock = Monotonic::new();
         let deadline = Deadline::after(clock.now(), ms(40));
-        let parked = parking::park(
-            &word,
-            &Direct(&Kernel),
-            "a test's park",
-            Some(deadline),
-            &clock,
-            ParkPlant::None,
-        );
+        let parked = parking::park(&word, &Direct(&Kernel), "a test's park", Some(deadline), &clock, ParkPlant::None);
         assert_eq!(ok(parked), Waited::Deadline);
         let end = clock.now();
         assert!(deadline.passed(end), "it said its deadline passed at {end:?}, before it");
@@ -483,12 +461,7 @@ mod tests {
             Kernel.monotonic()
         }
 
-        fn futex_wait(
-            &self,
-            word: &AtomicU32,
-            expected: u32,
-            at: Option<Duration>,
-        ) -> io::Result<()> {
+        fn futex_wait(&self, word: &AtomicU32, expected: u32, at: Option<Duration>) -> io::Result<()> {
             let waited = Kernel.futex_wait(word, expected, at);
             if waited.as_ref().is_err_and(|it| it.raw_os_error() == Some(i32::from(Errno::Intr.raw()))) {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -547,17 +520,11 @@ mod tests {
         assert_eq!(ok(ended), Waited::Deadline);
         assert!(deadline.passed(end), "it said its deadline passed at {end:?}, before it");
         assert!(end < ms(120) + Duration::from_secs(5), "it ended {end:?} in, far past its 120 ms");
-        assert!(
-            calls.0.load(Ordering::SeqCst) > 0,
-            "no futex wait was interrupted: the test signalled nothing"
-        );
+        assert!(calls.0.load(Ordering::SeqCst) > 0, "no futex wait was interrupted: the test signalled nothing");
     }
 
     fn child(script: &str) -> std::process::Child {
-        ok(std::process::Command::new("/bin/sh")
-            .args(["-c", script])
-            .stdin(std::process::Stdio::null())
-            .spawn())
+        ok(std::process::Command::new("/bin/sh").args(["-c", script]).stdin(std::process::Stdio::null()).spawn())
     }
 
     #[test]

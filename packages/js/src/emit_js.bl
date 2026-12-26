@@ -82,7 +82,9 @@ impl<'a, 'src> FnCtx<'a, 'src> {
         self.temp_counter = self.temp_counter.saturating_add(1);
         let mut s = scoped(String::new());
         s.try_push_str(prefix)?;
-        TextSink::write(&mut s, alloc, |sink| { let _ = sink.int(id); })?;
+        TextSink::write(&mut s, alloc, |sink| {
+            let _ = sink.int(id);
+        })?;
         Ok(LinearGuard::dismiss(s))
     }
 
@@ -197,9 +199,7 @@ pub(crate) fn emit_js<'src>(
 
 fn emit_helpers<P: Put + ?Sized>(out: &mut P, h: HelperFlags) {
     if h.opt {
-        out.put_str(
-            "const __opt = (v) => (v == null ? { tag: \"None\" } : { tag: \"Some\", value: v });\n",
-        );
+        out.put_str("const __opt = (v) => (v == null ? { tag: \"None\" } : { tag: \"Some\", value: v });\n");
     }
     if h.strip_prefix {
         out.put_str(
@@ -212,9 +212,7 @@ fn emit_helpers<P: Put + ?Sized>(out: &mut P, h: HelperFlags) {
         );
     }
     if h.unwrap_or {
-        out.put_str(
-            "const __unwrapOr = (v, d) => (v.tag === \"Some\" || v.tag === \"Ok\" ? v.value : d);\n",
-        );
+        out.put_str("const __unwrapOr = (v, d) => (v.tag === \"Some\" || v.tag === \"Ok\" ? v.value : d);\n");
     }
     if h.with_header {
         out.put_str(
@@ -238,11 +236,8 @@ fn emit_helpers<P: Put + ?Sized>(out: &mut P, h: HelperFlags) {
     }
 }
 
-fn emit_fn_decl<'src>(
-    ctx: &mut FnCtx<'_, 'src>,
-    f: &FnInfo<'src>,
-    out: &mut String,
-) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+fn emit_fn_decl<'src>(ctx: &mut FnCtx<'_, 'src>, f: &FnInfo<'src>, out: &mut String) -> Result<(), JsEmitError>
+using alloc: Alloc<'_> {
     if f.is_pub {
         out.try_push_str("export ")?;
     }
@@ -269,27 +264,18 @@ fn emit_fn_decl<'src>(
     out.try_push_str(") {\n")?;
     emit_using_destructure(f, out, 1)?;
     if let Some(body) = f.body {
-        let target = if f.ret_type.is_some() {
-            Target::Return
-        } else {
-            Target::Discard
-        };
+        let target = if f.ret_type.is_some() { Target::Return } else { Target::Discard };
         emit_block_contents(ctx, body, out, 1, target, 0)?;
     }
     out.try_push_str("}\n\n")?;
     if out.len() > ctx.limits.max_output_bytes {
-        return Err(JsEmitError::OutputLimitExceeded {
-            limit: ctx.limits.max_output_bytes,
-        });
+        return Err(JsEmitError::OutputLimitExceeded { limit: ctx.limits.max_output_bytes });
     }
     Ok(())
 }
 
-fn emit_worker_fetch<'src>(
-    ctx: &mut FnCtx<'_, 'src>,
-    f: &FnInfo<'src>,
-    out: &mut String,
-) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+fn emit_worker_fetch<'src>(ctx: &mut FnCtx<'_, 'src>, f: &FnInfo<'src>, out: &mut String) -> Result<(), JsEmitError>
+using alloc: Alloc<'_> {
     let req_name = f.params.first().map(|p| p.name).unwrap_or("req");
     out.try_push_str("export default {\n  ")?;
     if f.is_async {
@@ -304,18 +290,13 @@ fn emit_worker_fetch<'src>(
     }
     out.try_push_str("  },\n};\n")?;
     if out.len() > ctx.limits.max_output_bytes {
-        return Err(JsEmitError::OutputLimitExceeded {
-            limit: ctx.limits.max_output_bytes,
-        });
+        return Err(JsEmitError::OutputLimitExceeded { limit: ctx.limits.max_output_bytes });
     }
     Ok(())
 }
 
-fn emit_using_destructure<'src>(
-    f: &FnInfo<'src>,
-    out: &mut String,
-    indent: usize,
-) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+fn emit_using_destructure<'src>(f: &FnInfo<'src>, out: &mut String, indent: usize) -> Result<(), JsEmitError>
+using alloc: Alloc<'_> {
     if f.using_params.is_empty() {
         return Ok(());
     }
@@ -342,10 +323,7 @@ fn emit_block_contents<'src>(
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     if depth > ctx.limits.max_depth {
-        return Err(JsEmitError::DepthExceeded {
-            depth,
-            limit: ctx.limits.max_depth,
-        });
+        return Err(JsEmitError::DepthExceeded { depth, limit: ctx.limits.max_depth });
     }
     let Some(stmt_list) = ctx.cst.child_of_kind(block, SyntaxKind::STMT_LIST) else {
         return Ok(());
@@ -503,14 +481,7 @@ fn emit_let_stmt<'src>(
                 out.try_push_str("let ")?;
                 out.try_push_str(js_name.as_str())?;
                 out.try_push_str(";\n")?;
-                emit_expr_into_target(
-                    ctx,
-                    init_expr,
-                    out,
-                    indent,
-                    Target::Assign(js_name.as_str()),
-                    depth + 1,
-                )?;
+                emit_expr_into_target(ctx, init_expr, out, indent, Target::Assign(js_name.as_str()), depth + 1)?;
                 return Ok(());
             }
         }
@@ -552,10 +523,7 @@ fn emit_expr_into_target<'src>(
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     if depth > ctx.limits.max_depth {
-        return Err(JsEmitError::DepthExceeded {
-            depth,
-            limit: ctx.limits.max_depth,
-        });
+        return Err(JsEmitError::DepthExceeded { depth, limit: ctx.limits.max_depth });
     }
 
     let kind = ctx.cst.kind(expr);
@@ -710,14 +678,7 @@ fn emit_if_stmt<'src>(
 
             let mut check = scoped(String::new());
             let mut binds = scoped(String::new());
-            emit_pattern_match_check(
-                ctx,
-                pat_node,
-                tmp.as_str(),
-                &mut check,
-                &mut binds,
-                indent + 1,
-            )?;
+            emit_pattern_match_check(ctx, pat_node, tmp.as_str(), &mut check, &mut binds, indent + 1)?;
 
             push_indent(out, indent)?;
             out.try_push_str("if (")?;
@@ -843,9 +804,7 @@ fn emit_match_stmt<'src>(
     // Decide between clean `switch (__match_N.tag)` (enum discriminated unions),
     // clean `switch (__match_N)` (scalar literals), or general `if / else if / else`.
     let can_switch_tag = !arms.is_empty() && all_arms_switchable_tag(ctx, arms.as_slice());
-    let can_switch_lit = !can_switch_tag
-        && !arms.is_empty()
-        && all_arms_switchable_literal(ctx, arms.as_slice());
+    let can_switch_lit = !can_switch_tag && !arms.is_empty() && all_arms_switchable_literal(ctx, arms.as_slice());
 
     if can_switch_tag {
         push_indent(out, indent)?;
@@ -878,14 +837,7 @@ fn emit_match_stmt<'src>(
                 out.try_push_str("\": {\n")?;
                 emit_variant_bindings(ctx, pat, tmp.as_str(), out, indent + 2)?;
             }
-            emit_expr_into_target(
-                ctx,
-                body_expr,
-                out,
-                indent + 2,
-                target_copy(&target),
-                depth + 1,
-            )?;
+            emit_expr_into_target(ctx, body_expr, out, indent + 2, target_copy(&target), depth + 1)?;
             if !matches!(target, Target::Return) {
                 push_indent(out, indent + 2)?;
                 out.try_push_str("break;\n")?;
@@ -946,14 +898,7 @@ fn emit_match_stmt<'src>(
                 emit_literal_pat(ctx.cst, pat, out)?;
                 out.try_push_str(": {\n")?;
             }
-            emit_expr_into_target(
-                ctx,
-                body_expr,
-                out,
-                indent + 2,
-                target_copy(&target),
-                depth + 1,
-            )?;
+            emit_expr_into_target(ctx, body_expr, out, indent + 2, target_copy(&target), depth + 1)?;
             if !matches!(target, Target::Return) {
                 push_indent(out, indent + 2)?;
                 out.try_push_str("break;\n")?;
@@ -987,9 +932,8 @@ fn emit_match_stmt<'src>(
 
         let mut body_indent = indent + 2;
         if let Some(g_node) = guard {
-            let g_expr = first_expr_child(ctx.cst, g_node).ok_or(JsEmitError::ParseError {
-                byte_offset: ctx.cst.start_byte(g_node),
-            })?;
+            let g_expr = first_expr_child(ctx.cst, g_node)
+                .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(g_node) })?;
             let mut g_buf = scoped(String::new());
             emit_expr(ctx, g_expr, &mut g_buf, out, body_indent, depth + 1)?;
             push_indent(out, body_indent)?;
@@ -1129,9 +1073,7 @@ fn extract_variant_tag<'src>(ctx: &FnCtx<'_, 'src>, pat: NodeId) -> Option<&'src
         let path = ctx.cst.child_of_kind(pat, SyntaxKind::PATH)?;
         let seg = last_path_segment(ctx.cst, path)?;
         let name = seg_ident_name(ctx.cst, seg);
-        if name == "None"
-            || ctx.module.find_variant(None, name).is_some()
-            || ctx.cst.trimmed_text(path).contains("::")
+        if name == "None" || ctx.module.find_variant(None, name).is_some() || ctx.cst.trimmed_text(path).contains("::")
         {
             return Some(name);
         }
@@ -1188,7 +1130,9 @@ fn emit_variant_bindings<'src>(
                 out.try_push_str(" = ")?;
                 out.try_push_str(scrut)?;
                 out.try_push_str("._")?;
-                TextSink::write(out, alloc, |sink| { let _ = sink.int(i); })?;
+                TextSink::write(out, alloc, |sink| {
+                    let _ = sink.int(i);
+                })?;
                 out.try_push_str(";\n")?;
             }
         }
@@ -1271,19 +1215,9 @@ fn emit_pattern_match_check<'src>(
                 first = false;
                 let mut sub_cond = scoped(String::new());
                 let mut sub_binds = scoped(String::new());
-                emit_pattern_match_check(
-                    ctx,
-                    c,
-                    scrut,
-                    &mut sub_cond,
-                    &mut sub_binds,
-                    indent,
-                )?;
+                emit_pattern_match_check(ctx, c, scrut, &mut sub_cond, &mut sub_binds, indent)?;
                 if !sub_binds.is_empty() {
-                    return Err(JsEmitError::UnsupportedSyntax {
-                        kind,
-                        byte_offset: ctx.cst.start_byte(c),
-                    });
+                    return Err(JsEmitError::UnsupportedSyntax { kind, byte_offset: ctx.cst.start_byte(c) });
                 }
                 cond_out.try_push_str("(")?;
                 cond_out.try_push_str(sub_cond.as_str())?;
@@ -1301,17 +1235,12 @@ fn emit_pattern_match_check<'src>(
             let mut elem_scrut = scoped(String::new());
             elem_scrut.try_push_str(scrut)?;
             elem_scrut.try_push_str("[")?;
-            TextSink::write(&mut elem_scrut, alloc, |sink| { let _ = sink.int(idx); })?;
+            TextSink::write(&mut elem_scrut, alloc, |sink| {
+                let _ = sink.int(idx);
+            })?;
             elem_scrut.try_push_str("]")?;
             let mut sub_cond = scoped(String::new());
-            emit_pattern_match_check(
-                ctx,
-                c,
-                elem_scrut.as_str(),
-                &mut sub_cond,
-                binds_out,
-                indent,
-            )?;
+            emit_pattern_match_check(ctx, c, elem_scrut.as_str(), &mut sub_cond, binds_out, indent)?;
             if sub_cond.as_str() != "true" {
                 if wrote {
                     cond_out.try_push_str(" && ")?;
@@ -1372,9 +1301,7 @@ fn emit_for_stmt<'src>(
     };
 
     // Fast native `for (let i = start; i < end; i++)` for range expressions `start..end` / `start..=end`.
-    if ctx.cst.kind(iter_node) == SyntaxKind::RANGE_EXPR
-        && ctx.cst.kind(pat_node) == SyntaxKind::IDENT_PAT
-    {
+    if ctx.cst.kind(iter_node) == SyntaxKind::RANGE_EXPR && ctx.cst.kind(pat_node) == SyntaxKind::IDENT_PAT {
         let mut start_e = None;
         let mut end_e = None;
         let mut inclusive = false;
@@ -1396,9 +1323,7 @@ fn emit_for_stmt<'src>(
                 end_e = Some(c);
             }
         }
-        if let (Some(se), Some(ee), Some(var_name)) =
-            (start_e, end_e, ident_pat_name(ctx.cst, pat_node))
-        {
+        if let (Some(se), Some(ee), Some(var_name)) = (start_e, end_e, ident_pat_name(ctx.cst, pat_node)) {
             let mut prelude = scoped(String::new());
             let mut s_buf = scoped(String::new());
             let mut e_buf = scoped(String::new());
@@ -1503,10 +1428,7 @@ fn emit_expr<'src>(
     depth: u32,
 ) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     if depth > ctx.limits.max_depth {
-        return Err(JsEmitError::DepthExceeded {
-            depth,
-            limit: ctx.limits.max_depth,
-        });
+        return Err(JsEmitError::DepthExceeded { depth, limit: ctx.limits.max_depth });
     }
 
     use parser::SyntaxKind::*;
@@ -1620,9 +1542,7 @@ fn emit_expr<'src>(
             }
             if let Some(f) = field_tok {
                 let ft = ctx.cst.trimmed_text(f);
-                if ctx.cst.kind(f) == SyntaxKind::INT_NUMBER
-                    || ft.bytes().all(|b| b.is_ascii_digit())
-                {
+                if ctx.cst.kind(f) == SyntaxKind::INT_NUMBER || ft.bytes().all(|b| b.is_ascii_digit()) {
                     out.try_push_str("[")?;
                     out.try_push_str(ft)?;
                     out.try_push_str("]")?;
@@ -1698,14 +1618,7 @@ fn emit_expr<'src>(
             prelude.try_push_str("let ")?;
             prelude.try_push_str(tmp.as_str())?;
             prelude.try_push_str(";\n")?;
-            emit_if_stmt(
-                ctx,
-                expr,
-                prelude,
-                indent,
-                Target::Assign(tmp.as_str()),
-                depth + 1,
-            )?;
+            emit_if_stmt(ctx, expr, prelude, indent, Target::Assign(tmp.as_str()), depth + 1)?;
             out.try_push_str(tmp.as_str())?;
         }
         SyntaxKind::MATCH_EXPR => {
@@ -1715,14 +1628,7 @@ fn emit_expr<'src>(
             prelude.try_push_str("let ")?;
             prelude.try_push_str(tmp.as_str())?;
             prelude.try_push_str(";\n")?;
-            emit_match_stmt(
-                ctx,
-                expr,
-                prelude,
-                indent,
-                Target::Assign(tmp.as_str()),
-                depth + 1,
-            )?;
+            emit_match_stmt(ctx, expr, prelude, indent, Target::Assign(tmp.as_str()), depth + 1)?;
             out.try_push_str(tmp.as_str())?;
         }
         SyntaxKind::BLOCK_EXPR => {
@@ -1737,76 +1643,374 @@ fn emit_expr<'src>(
                 prelude.try_push_str(";\n")?;
                 push_indent(prelude, indent)?;
                 prelude.try_push_str("{\n")?;
-                emit_block_contents(
-                    ctx,
-                    expr,
-                    prelude,
-                    indent + 1,
-                    Target::Assign(tmp.as_str()),
-                    depth + 1,
-                )?;
+                emit_block_contents(ctx, expr, prelude, indent + 1, Target::Assign(tmp.as_str()), depth + 1)?;
                 push_indent(prelude, indent)?;
                 prelude.try_push_str("}\n")?;
                 out.try_push_str(tmp.as_str())?;
             }
         }
-        TOMBSTONE | EOF | DOLLAR | SEMICOLON | COMMA | L_PAREN | R_PAREN | L_CURLY | R_CURLY
-        | L_BRACK | R_BRACK | L_ANGLE | R_ANGLE | AT | POUND | TILDE | QUESTION | AMP | PIPE
-        | PLUS | STAR | SLASH | CARET | PERCENT | UNDERSCORE | DOT | DOT2 | DOT3 | DOT2EQ
-        | COLON | COLON2 | EQ | EQ2 | FAT_ARROW | BANG | NEQ | MINUS | THIN_ARROW | LTEQ
-        | GTEQ | PLUSEQ | MINUSEQ | PIPEEQ | AMPEQ | CARETEQ | SLASHEQ | STAREQ | PERCENTEQ
-        | AMP2 | PIPE2 | SHL | SHR | SHLEQ | SHREQ | SELF_TYPE_KW | ABSTRACT_KW | AS_KW
-        | BECOME_KW | BOX_KW | BREAK_KW | CONST_KW | CONTINUE_KW | CRATE_KW | DO_KW | ELSE_KW
-        | ENUM_KW | EXTERN_KW | FALSE_KW | FINAL_KW | FN_KW | FOR_KW | IF_KW | IMPL_KW | IN_KW
-        | LET_KW | LOOP_KW | MACRO_KW | MATCH_KW | MOD_KW | MOVE_KW | MUT_KW | OVERRIDE_KW
-        | PRIV_KW | PUB_KW | REF_KW | RETURN_KW | SELF_KW | STATIC_KW | STRUCT_KW | SUPER_KW
-        | TRAIT_KW | TRUE_KW | TYPE_KW | TYPEOF_KW | UNSAFE_KW | UNSIZED_KW | USE_KW
-        | VIRTUAL_KW | WHERE_KW | WHILE_KW | YIELD_KW | ASM_KW | ASYNC_KW | ATT_SYNTAX_KW
-        | AUTO_KW | AWAIT_KW | BIKESHED_KW | BUILTIN_KW | CFG_ATTR_KW | CFG_KW | CLOBBER_ABI_KW
-        | DEFAULT_KW | DEREF_KW | DYN_KW | FORMAT_ARGS_KW | GEN_KW | GLOBAL_ASM_KW
-        | INCLUDE_BYTES_KW | INLATEOUT_KW | INOUT_KW | IS_KW | LABEL_KW | LATEOUT_KW
-        | MACRO_RULES_KW | MAY_UNWIND_KW | NAKED_ASM_KW | NOMEM_KW | NORETURN_KW | NOSTACK_KW
-        | NULL_KW | OFFSET_OF_KW | OPTIONS_KW | OUT_KW | PATTERN_TYPE_KW | PIN_KW
-        | PRESERVES_FLAGS_KW | PURE_KW | RAW_KW | READONLY_KW | SAFE_KW | SYM_KW | TRY_KW
-        | UNION_KW | YEET_KW | BYTE | BYTE_STRING | CHAR | C_STRING | FLOAT_NUMBER | INT_NUMBER
-        | STRING | COMMENT | ERROR | FRONTMATTER | IDENT | INNER_DOC_COMMENT | LIFETIME_IDENT
-        | NEWLINE | OUTER_DOC_COMMENT | SHEBANG | WHITESPACE | ABI | ARG_LIST | ARRAY_TYPE
-        | ASM_CLOBBER_ABI | ASM_CONST | ASM_DIR_SPEC | ASM_EXPR | ASM_LABEL | ASM_OPERAND_EXPR
-        | ASM_OPERAND_NAMED | ASM_OPTION | ASM_OPTIONS | ASM_REG_OPERAND | ASM_REG_SPEC | ASM_SYM
-        | ASSOC_ITEM_LIST | ASSOC_TYPE_ARG | ATTR | BECOME_EXPR | BOX_PAT | BREAK_EXPR | CFG_ATOM
-        | CFG_ATTR_META | CFG_COMPOSITE | CFG_META | CFG_PRED_EXPR | CFG_PRED_PAT | CONST
-        | CONST_ARG | CONST_BLOCK_PAT | CONST_PARAM | CONTINUE_EXPR | DEREF_PAT | DOC_COMMENT
-        | DYN_TRAIT_TYPE | ENUM | EXPR_STMT | EXTERN_BLOCK | EXTERN_CRATE | EXTERN_ITEM_LIST
-        | FN | FN_PTR_TYPE | FORMAT_ARGS_ARG | FORMAT_ARGS_EXPR | FOR_BINDER | FOR_EXPR | FOR_TYPE
-        | GENERIC_ARG_LIST | GENERIC_PARAM_LIST | GUARD_PAT | IDENT_PAT | IMPL | IMPL_RESTRICTION
-        | IMPL_TRAIT_TYPE | INCLUDE_BYTES_EXPR | INFER_TYPE | ITEM_LIST | KEY_VALUE_META | LABEL
-        | LET_ELSE | LET_EXPR | LET_STMT | LIFETIME | LIFETIME_ARG | LIFETIME_PARAM | LITERAL_PAT
-        | LOOP_EXPR | MACRO_CALL | MACRO_DEF | MACRO_ITEMS | MACRO_PAT | MACRO_RULES | MACRO_STMTS
-        | MACRO_TYPE | MATCH_ARM | MATCH_ARM_LIST | MATCH_GUARD | MODULE | MUT_RESTRICTION | NAME
-        | NAME_REF | NEVER_TYPE | NOT_NULL | OFFSET_OF_EXPR | OR_PAT | PARAM | PARAM_LIST
-        | PARENTHESIZED_ARG_LIST | PAREN_PAT | PAREN_TYPE | PATH | PATH_META | PATH_PAT
-        | PATH_SEGMENT | PATH_TYPE | PATTERN_TYPE | PTR_TYPE | RANGE_EXPR | RANGE_PAT
-        | RECORD_EXPR_FIELD | RECORD_EXPR_FIELD_LIST | RECORD_FIELD | RECORD_FIELD_LIST
-        | RECORD_PAT | RECORD_PAT_FIELD | RECORD_PAT_FIELD_LIST | REF_PAT | REF_TYPE | RENAME
-        | REST_PAT | RETURN_EXPR | RETURN_TYPE_SYNTAX | RET_TYPE | SELF_PARAM | SLICE_PAT
-        | SLICE_TYPE | SOURCE_FILE | STATIC | STMT_LIST | STRUCT | TOKEN_TREE | TOKEN_TREE_META
-        | TRAIT | TRY_BLOCK_MODIFIER | TUPLE_FIELD | TUPLE_FIELD_LIST | TUPLE_PAT | TUPLE_STRUCT_PAT
-        | TUPLE_TYPE | TYPE_ALIAS | TYPE_ANCHOR | TYPE_ARG | TYPE_BOUND | TYPE_BOUND_LIST
-        | TYPE_PARAM | UNDERSCORE_EXPR | UNION | UNSAFE_META | USE | USE_BOUND_GENERIC_ARGS
-        | USE_TREE | USE_TREE_LIST | VARIANT | VARIANT_LIST | VISIBILITY | VISIBILITY_INNER
-        | WHERE_CLAUSE | WHERE_PRED | WHILE_EXPR | WILDCARD_PAT | YEET_EXPR | YIELD_EXPR
-        | UNWRAP_BINDER_KW | WRAP_BINDER_KW | UNSAFE_BINDER_CAST_EXPR | UNSAFE_BINDER_TYPE
-        | DECREASES_KW | ENSURES_KW | INVARIANT_KW | RECOMMENDS_KW | REQUIRES_KW | SPEC_CLAUSE
-        | UNIQ_KW | UNION_TYPE | RECORD_TYPE | LAZY_BODY | INLINE_KW | DEFER_EXPR | DEFER_KW
-        | USING_CLAUSE | USING_PARAM | WITH_EXPR | WITH_BINDING | REGION_STMT | IN_REGION_TYPE
-        | USING_KW | WITH_KW | REGION_KW | COMPTIME_KW | MACHINE_KW | STATE_KW | ON_KW
-        | EFFECT_ROW | REFINED_TYPE | MACHINE_DEF | MACHINE_STATE | MACHINE_TRANSITION
-        | REGEX_STRING | REGEX_PAT | QUESTION_COLON | BY_KW | ERRDEFER_KW | ERRDEFER_EXPR
-        | IMPL_DELEGATE | F_STRING | SPEC_KW | PROOF_KW | GHOST_KW | RESERVED | __LAST => {
-            return Err(JsEmitError::UnsupportedSyntax {
-                kind,
-                byte_offset: ctx.cst.start_byte(expr),
-            });
+        TOMBSTONE
+        | EOF
+        | DOLLAR
+        | SEMICOLON
+        | COMMA
+        | L_PAREN
+        | R_PAREN
+        | L_CURLY
+        | R_CURLY
+        | L_BRACK
+        | R_BRACK
+        | L_ANGLE
+        | R_ANGLE
+        | AT
+        | POUND
+        | TILDE
+        | QUESTION
+        | AMP
+        | PIPE
+        | PLUS
+        | STAR
+        | SLASH
+        | CARET
+        | PERCENT
+        | UNDERSCORE
+        | DOT
+        | DOT2
+        | DOT3
+        | DOT2EQ
+        | COLON
+        | COLON2
+        | EQ
+        | EQ2
+        | FAT_ARROW
+        | BANG
+        | NEQ
+        | MINUS
+        | THIN_ARROW
+        | LTEQ
+        | GTEQ
+        | PLUSEQ
+        | MINUSEQ
+        | PIPEEQ
+        | AMPEQ
+        | CARETEQ
+        | SLASHEQ
+        | STAREQ
+        | PERCENTEQ
+        | AMP2
+        | PIPE2
+        | SHL
+        | SHR
+        | SHLEQ
+        | SHREQ
+        | SELF_TYPE_KW
+        | ABSTRACT_KW
+        | AS_KW
+        | BECOME_KW
+        | BOX_KW
+        | BREAK_KW
+        | CONST_KW
+        | CONTINUE_KW
+        | CRATE_KW
+        | DO_KW
+        | ELSE_KW
+        | ENUM_KW
+        | EXTERN_KW
+        | FALSE_KW
+        | FINAL_KW
+        | FN_KW
+        | FOR_KW
+        | IF_KW
+        | IMPL_KW
+        | IN_KW
+        | LET_KW
+        | LOOP_KW
+        | MACRO_KW
+        | MATCH_KW
+        | MOD_KW
+        | MOVE_KW
+        | MUT_KW
+        | OVERRIDE_KW
+        | PRIV_KW
+        | PUB_KW
+        | REF_KW
+        | RETURN_KW
+        | SELF_KW
+        | STATIC_KW
+        | STRUCT_KW
+        | SUPER_KW
+        | TRAIT_KW
+        | TRUE_KW
+        | TYPE_KW
+        | TYPEOF_KW
+        | UNSAFE_KW
+        | UNSIZED_KW
+        | USE_KW
+        | VIRTUAL_KW
+        | WHERE_KW
+        | WHILE_KW
+        | YIELD_KW
+        | ASM_KW
+        | ASYNC_KW
+        | ATT_SYNTAX_KW
+        | AUTO_KW
+        | AWAIT_KW
+        | BIKESHED_KW
+        | BUILTIN_KW
+        | CFG_ATTR_KW
+        | CFG_KW
+        | CLOBBER_ABI_KW
+        | DEFAULT_KW
+        | DEREF_KW
+        | DYN_KW
+        | FORMAT_ARGS_KW
+        | GEN_KW
+        | GLOBAL_ASM_KW
+        | INCLUDE_BYTES_KW
+        | INLATEOUT_KW
+        | INOUT_KW
+        | IS_KW
+        | LABEL_KW
+        | LATEOUT_KW
+        | MACRO_RULES_KW
+        | MAY_UNWIND_KW
+        | NAKED_ASM_KW
+        | NOMEM_KW
+        | NORETURN_KW
+        | NOSTACK_KW
+        | NULL_KW
+        | OFFSET_OF_KW
+        | OPTIONS_KW
+        | OUT_KW
+        | PATTERN_TYPE_KW
+        | PIN_KW
+        | PRESERVES_FLAGS_KW
+        | PURE_KW
+        | RAW_KW
+        | READONLY_KW
+        | SAFE_KW
+        | SYM_KW
+        | TRY_KW
+        | UNION_KW
+        | YEET_KW
+        | BYTE
+        | BYTE_STRING
+        | CHAR
+        | C_STRING
+        | FLOAT_NUMBER
+        | INT_NUMBER
+        | STRING
+        | COMMENT
+        | ERROR
+        | FRONTMATTER
+        | IDENT
+        | INNER_DOC_COMMENT
+        | LIFETIME_IDENT
+        | NEWLINE
+        | OUTER_DOC_COMMENT
+        | SHEBANG
+        | WHITESPACE
+        | ABI
+        | ARG_LIST
+        | ARRAY_TYPE
+        | ASM_CLOBBER_ABI
+        | ASM_CONST
+        | ASM_DIR_SPEC
+        | ASM_EXPR
+        | ASM_LABEL
+        | ASM_OPERAND_EXPR
+        | ASM_OPERAND_NAMED
+        | ASM_OPTION
+        | ASM_OPTIONS
+        | ASM_REG_OPERAND
+        | ASM_REG_SPEC
+        | ASM_SYM
+        | ASSOC_ITEM_LIST
+        | ASSOC_TYPE_ARG
+        | ATTR
+        | BECOME_EXPR
+        | BOX_PAT
+        | BREAK_EXPR
+        | CFG_ATOM
+        | CFG_ATTR_META
+        | CFG_COMPOSITE
+        | CFG_META
+        | CFG_PRED_EXPR
+        | CFG_PRED_PAT
+        | CONST
+        | CONST_ARG
+        | CONST_BLOCK_PAT
+        | CONST_PARAM
+        | CONTINUE_EXPR
+        | DEREF_PAT
+        | DOC_COMMENT
+        | DYN_TRAIT_TYPE
+        | ENUM
+        | EXPR_STMT
+        | EXTERN_BLOCK
+        | EXTERN_CRATE
+        | EXTERN_ITEM_LIST
+        | FN
+        | FN_PTR_TYPE
+        | FORMAT_ARGS_ARG
+        | FORMAT_ARGS_EXPR
+        | FOR_BINDER
+        | FOR_EXPR
+        | FOR_TYPE
+        | GENERIC_ARG_LIST
+        | GENERIC_PARAM_LIST
+        | GUARD_PAT
+        | IDENT_PAT
+        | IMPL
+        | IMPL_RESTRICTION
+        | IMPL_TRAIT_TYPE
+        | INCLUDE_BYTES_EXPR
+        | INFER_TYPE
+        | ITEM_LIST
+        | KEY_VALUE_META
+        | LABEL
+        | LET_ELSE
+        | LET_EXPR
+        | LET_STMT
+        | LIFETIME
+        | LIFETIME_ARG
+        | LIFETIME_PARAM
+        | LITERAL_PAT
+        | LOOP_EXPR
+        | MACRO_CALL
+        | MACRO_DEF
+        | MACRO_ITEMS
+        | MACRO_PAT
+        | MACRO_RULES
+        | MACRO_STMTS
+        | MACRO_TYPE
+        | MATCH_ARM
+        | MATCH_ARM_LIST
+        | MATCH_GUARD
+        | MODULE
+        | MUT_RESTRICTION
+        | NAME
+        | NAME_REF
+        | NEVER_TYPE
+        | NOT_NULL
+        | OFFSET_OF_EXPR
+        | OR_PAT
+        | PARAM
+        | PARAM_LIST
+        | PARENTHESIZED_ARG_LIST
+        | PAREN_PAT
+        | PAREN_TYPE
+        | PATH
+        | PATH_META
+        | PATH_PAT
+        | PATH_SEGMENT
+        | PATH_TYPE
+        | PATTERN_TYPE
+        | PTR_TYPE
+        | RANGE_EXPR
+        | RANGE_PAT
+        | RECORD_EXPR_FIELD
+        | RECORD_EXPR_FIELD_LIST
+        | RECORD_FIELD
+        | RECORD_FIELD_LIST
+        | RECORD_PAT
+        | RECORD_PAT_FIELD
+        | RECORD_PAT_FIELD_LIST
+        | REF_PAT
+        | REF_TYPE
+        | RENAME
+        | REST_PAT
+        | RETURN_EXPR
+        | RETURN_TYPE_SYNTAX
+        | RET_TYPE
+        | SELF_PARAM
+        | SLICE_PAT
+        | SLICE_TYPE
+        | SOURCE_FILE
+        | STATIC
+        | STMT_LIST
+        | STRUCT
+        | TOKEN_TREE
+        | TOKEN_TREE_META
+        | TRAIT
+        | TRY_BLOCK_MODIFIER
+        | TUPLE_FIELD
+        | TUPLE_FIELD_LIST
+        | TUPLE_PAT
+        | TUPLE_STRUCT_PAT
+        | TUPLE_TYPE
+        | TYPE_ALIAS
+        | TYPE_ANCHOR
+        | TYPE_ARG
+        | TYPE_BOUND
+        | TYPE_BOUND_LIST
+        | TYPE_PARAM
+        | UNDERSCORE_EXPR
+        | UNION
+        | UNSAFE_META
+        | USE
+        | USE_BOUND_GENERIC_ARGS
+        | USE_TREE
+        | USE_TREE_LIST
+        | VARIANT
+        | VARIANT_LIST
+        | VISIBILITY
+        | VISIBILITY_INNER
+        | WHERE_CLAUSE
+        | WHERE_PRED
+        | WHILE_EXPR
+        | WILDCARD_PAT
+        | YEET_EXPR
+        | YIELD_EXPR
+        | UNWRAP_BINDER_KW
+        | WRAP_BINDER_KW
+        | UNSAFE_BINDER_CAST_EXPR
+        | UNSAFE_BINDER_TYPE
+        | DECREASES_KW
+        | ENSURES_KW
+        | INVARIANT_KW
+        | RECOMMENDS_KW
+        | REQUIRES_KW
+        | SPEC_CLAUSE
+        | UNIQ_KW
+        | UNION_TYPE
+        | RECORD_TYPE
+        | LAZY_BODY
+        | INLINE_KW
+        | DEFER_EXPR
+        | DEFER_KW
+        | USING_CLAUSE
+        | USING_PARAM
+        | WITH_EXPR
+        | WITH_BINDING
+        | REGION_STMT
+        | IN_REGION_TYPE
+        | USING_KW
+        | WITH_KW
+        | REGION_KW
+        | COMPTIME_KW
+        | MACHINE_KW
+        | STATE_KW
+        | ON_KW
+        | EFFECT_ROW
+        | REFINED_TYPE
+        | MACHINE_DEF
+        | MACHINE_STATE
+        | MACHINE_TRANSITION
+        | REGEX_STRING
+        | REGEX_PAT
+        | QUESTION_COLON
+        | BY_KW
+        | ERRDEFER_KW
+        | ERRDEFER_EXPR
+        | IMPL_DELEGATE
+        | F_STRING
+        | SPEC_KW
+        | PROOF_KW
+        | GHOST_KW
+        | RESERVED
+        | __LAST => {
+            return Err(JsEmitError::UnsupportedSyntax { kind, byte_offset: ctx.cst.start_byte(expr) });
         }
     }
     Ok(())
@@ -1852,10 +2056,8 @@ fn try_emit_simple_ternary_if<'src>(
     if ctx.cst.kind(eb) != SyntaxKind::BLOCK_EXPR {
         return Ok(false);
     }
-    let (Some(t_expr), Some(e_expr)) = (
-        block_single_tail_expr(ctx.cst, tb),
-        block_single_tail_expr(ctx.cst, eb),
-    ) else {
+    let (Some(t_expr), Some(e_expr)) = (block_single_tail_expr(ctx.cst, tb), block_single_tail_expr(ctx.cst, eb))
+    else {
         return Ok(false);
     };
     // Only leaves are guaranteed not to hoist statements from an untaken branch.
@@ -1960,9 +2162,7 @@ fn emit_record_expr<'src>(
             let enum_hint = path_text.split("::").next();
             if path_text.contains("::") {
                 if let Some(eh) = enum_hint {
-                    if ctx.module.find_variant(Some(eh.trim()), last).is_some()
-                        || ctx.module.is_enum_name(eh.trim())
-                    {
+                    if ctx.module.find_variant(Some(eh.trim()), last).is_some() || ctx.module.is_enum_name(eh.trim()) {
                         variant_tag = Some(last);
                     }
                 }
@@ -2054,11 +2254,8 @@ fn emit_record_expr<'src>(
     Ok(())
 }
 
-fn emit_path_expr<'src>(
-    ctx: &FnCtx<'_, 'src>,
-    expr: NodeId,
-    out: &mut String,
-) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+fn emit_path_expr<'src>(ctx: &FnCtx<'_, 'src>, expr: NodeId, out: &mut String) -> Result<(), JsEmitError>
+using alloc: Alloc<'_> {
     let text = ctx.cst.trimmed_text(expr);
     if text == "None" || text == "Option::None" {
         out.try_push_str("{ tag: \"None\" }")?;
@@ -2069,9 +2266,7 @@ fn emit_path_expr<'src>(
             let last = seg_ident_name(ctx.cst, seg);
             if text.contains("::") {
                 let head = text.split("::").next().unwrap_or("").trim();
-                if ctx.module.find_variant(Some(head), last).is_some()
-                    || ctx.module.is_enum_name(head)
-                {
+                if ctx.module.find_variant(Some(head), last).is_some() || ctx.module.is_enum_name(head) {
                     out.try_push_str("{ tag: \"")?;
                     out.try_push_str(last)?;
                     out.try_push_str("\" }")?;
@@ -2089,15 +2284,11 @@ fn emit_path_expr<'src>(
             return Ok(());
         }
     }
-    Err(JsEmitError::UnsupportedSyntax {
-        kind: SyntaxKind::PATH_EXPR,
-        byte_offset: ctx.cst.start_byte(expr),
-    })
+    Err(JsEmitError::UnsupportedSyntax { kind: SyntaxKind::PATH_EXPR, byte_offset: ctx.cst.start_byte(expr) })
 }
 
 /// Every item is a linear string. Keep the partially lowered list guarded through all exits.
-fn argument_buffers<'a>() -> LinearGuard<Vec<String>, impl FnOnce(Vec<String>)>
-using alloc: Alloc<'a> {
+fn argument_buffers<'a>() -> LinearGuard<Vec<String>, impl FnOnce(Vec<String>)> using alloc: Alloc<'a> {
     LinearGuard::new(Vec::<String>::new(), move |args| args.drop_with_alloc_elems(alloc))
 }
 
@@ -2272,11 +2463,8 @@ fn emit_call_expr<'src>(
         if let Some(path) = ctx.cst.child_of_kind(callee_node, SyntaxKind::PATH) {
             if let Some(seg) = last_path_segment(ctx.cst, path) {
                 let last = seg_ident_name(ctx.cst, seg);
-                let enum_hint = if path_text.contains("::") {
-                    path_text.split("::").next().map(|s| s.trim())
-                } else {
-                    None
-                };
+                let enum_hint =
+                    if path_text.contains("::") { path_text.split("::").next().map(|s| s.trim()) } else { None };
                 if let Some(vinfo) = ctx.module.find_variant(enum_hint, last) {
                     out.try_push_str("{ tag: \"")?;
                     out.try_push_str(vinfo.variant_name)?;
@@ -2287,7 +2475,9 @@ fn emit_call_expr<'src>(
                     } else {
                         for (i, a) in lowered_args.as_slice().iter().enumerate() {
                             out.try_push_str(", _")?;
-                            TextSink::write(out, alloc, |sink| { let _ = sink.int(i); })?;
+                            TextSink::write(out, alloc, |sink| {
+                                let _ = sink.int(i);
+                            })?;
                             out.try_push_str(": ")?;
                             out.try_push_str(a.as_str())?;
                         }
@@ -2299,13 +2489,12 @@ fn emit_call_expr<'src>(
         }
 
         // Check if callee is a module function with `using (...)` -> auto-thread `env`!
-        let needs_env = ctx
-            .module
-            .find_fn(path_text)
-            .map(|target_fn| !target_fn.using_params.is_empty())
-            .unwrap_or(false);
+        let needs_env =
+            ctx.module.find_fn(path_text).map(|target_fn| !target_fn.using_params.is_empty()).unwrap_or(false);
 
-        let callee_name = ctx.cst.child_of_kind(callee_node, SyntaxKind::PATH)
+        let callee_name = ctx
+            .cst
+            .child_of_kind(callee_node, SyntaxKind::PATH)
             .and_then(|path| last_path_segment(ctx.cst, path))
             .and_then(|seg| ctx.cst.child_of_kind(seg, SyntaxKind::NAME_REF))
             .ok_or(JsEmitError::UnsupportedSyntax {
@@ -2432,11 +2621,10 @@ fn emit_method_call_expr<'src>(
         }
     }
 
-    let recv_is_request = ctx.cst.kind(recv_node) == SyntaxKind::PATH_EXPR
-        && ctx.is_request_param(ctx.cst.trimmed_text(recv_node));
+    let recv_is_request =
+        ctx.cst.kind(recv_node) == SyntaxKind::PATH_EXPR && ctx.is_request_param(ctx.cst.trimmed_text(recv_node));
     let recv_is_edge_cache = ctx.cst.kind(recv_node) == SyntaxKind::PATH_EXPR
-        && ctx.using_binding_kind(ctx.cst.trimmed_text(recv_node))
-            == Some(EdgeBindingKind::EdgeCache);
+        && ctx.using_binding_kind(ctx.cst.trimmed_text(recv_node)) == Some(EdgeBindingKind::EdgeCache);
 
     // `EdgeCache::get(req)` -> Web Standards `Cache.prototype.match(req)`
     if recv_is_edge_cache && method == "get" {
@@ -2569,11 +2757,21 @@ fn emit_method_call_expr<'src>(
             out.try_push_str("__withHeader(")?;
             out.try_push_str(recv_buf.as_str())?;
             out.try_push_str(", ")?;
-            out.try_push_str(lowered_args.as_slice().get(0)
-                .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(expr) })?.as_str())?;
+            out.try_push_str(
+                lowered_args
+                    .as_slice()
+                    .get(0)
+                    .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(expr) })?
+                    .as_str(),
+            )?;
             out.try_push_str(", ")?;
-            out.try_push_str(lowered_args.as_slice().get(1)
-                .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(expr) })?.as_str())?;
+            out.try_push_str(
+                lowered_args
+                    .as_slice()
+                    .get(1)
+                    .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(expr) })?
+                    .as_str(),
+            )?;
             out.try_push_str(")")?;
             return Ok(());
         }
@@ -2582,13 +2780,17 @@ fn emit_method_call_expr<'src>(
             out.try_push_str("__opt(")?;
             out.try_push_str(recv_buf.as_str())?;
             out.try_push_str(".headers.get(")?;
-            out.try_push_str(lowered_args.as_slice().get(0)
-                .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(expr) })?.as_str())?;
+            out.try_push_str(
+                lowered_args
+                    .as_slice()
+                    .get(0)
+                    .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(expr) })?
+                    .as_str(),
+            )?;
             out.try_push_str("))")?;
             return Ok(());
         }
-        "headers" | "method" | "url" | "status" | "body" | "size" | "etag" | "origin" | "host"
-        | "search"
+        "headers" | "method" | "url" | "status" | "body" | "size" | "etag" | "origin" | "host" | "search"
             if lowered_args.is_empty() =>
         {
             out.try_push_str(recv_buf.as_str())?;
@@ -2617,8 +2819,13 @@ fn emit_method_call_expr<'src>(
             out.try_push_str("__opt(")?;
             out.try_push_str(recv_buf.as_str())?;
             out.try_push_str(".searchParams.get(")?;
-            out.try_push_str(lowered_args.as_slice().get(0)
-                .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(expr) })?.as_str())?;
+            out.try_push_str(
+                lowered_args
+                    .as_slice()
+                    .get(0)
+                    .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(expr) })?
+                    .as_str(),
+            )?;
             out.try_push_str("))")?;
             return Ok(());
         }
@@ -2811,11 +3018,13 @@ fn emit_macro_expr<'src>(
             byte_offset: ctx.cst.start_byte(call),
         });
     };
-    let segment = last_path_segment(ctx.cst, path)
-        .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(path) })?;
+    let segment =
+        last_path_segment(ctx.cst, path).ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(path) })?;
     let name = seg_ident_name(ctx.cst, segment);
     let last_name = name.strip_prefix("r#").unwrap_or(name);
-    let tt = ctx.cst.child_of_kind(call, SyntaxKind::TOKEN_TREE)
+    let tt = ctx
+        .cst
+        .child_of_kind(call, SyntaxKind::TOKEN_TREE)
         .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(call) })?;
 
     match last_name {
@@ -2837,10 +3046,9 @@ fn emit_macro_expr<'src>(
             out.try_push_str("); })()")?;
             Ok(())
         }
-        _ => Err(JsEmitError::UnsupportedSyntax {
-            kind: SyntaxKind::MACRO_CALL,
-            byte_offset: ctx.cst.start_byte(call),
-        }),
+        _ => {
+            Err(JsEmitError::UnsupportedSyntax { kind: SyntaxKind::MACRO_CALL, byte_offset: ctx.cst.start_byte(call) })
+        }
     }
 }
 
@@ -2858,13 +3066,9 @@ fn emit_format_template_literal<'src>(
     let mut parts = scoped(Vec::new());
     split_top_level_commas(raw, &mut parts, ctx.cst.start_byte(tt_node))?;
     let byte_offset = ctx.cst.start_byte(tt_node);
-    let (format, arguments) = parts.as_slice().split_first()
-        .ok_or(JsEmitError::ParseError { byte_offset })?;
+    let (format, arguments) = parts.as_slice().split_first().ok_or(JsEmitError::ParseError { byte_offset })?;
     let fmt_str_raw = format.trim();
-    if !matches!(
-        LexedStr::single_token(Edition::Edition2024, fmt_str_raw),
-        Some((SyntaxKind::STRING, None))
-    ) {
+    if !matches!(LexedStr::single_token(Edition::Edition2024, fmt_str_raw), Some((SyntaxKind::STRING, None))) {
         return Err(JsEmitError::UnsupportedSyntax { kind: SyntaxKind::TOKEN_TREE, byte_offset });
     }
     let decoded = scoped(decode_string(fmt_str_raw, byte_offset)?);
@@ -2894,10 +3098,7 @@ fn emit_format_template_literal<'src>(
             if let Some((spec, tail)) = rest.split_once('}') {
                 let name_part = match spec.split_once(':') {
                     Some((name, "")) => name.trim(),
-                    Some(_) => return Err(JsEmitError::UnsupportedSyntax {
-                        kind: SyntaxKind::TOKEN_TREE,
-                        byte_offset,
-                    }),
+                    Some(_) => return Err(JsEmitError::UnsupportedSyntax { kind: SyntaxKind::TOKEN_TREE, byte_offset }),
                     None => spec.trim(),
                 };
                 out.try_push_str("${")?;
@@ -2913,10 +3114,7 @@ fn emit_format_template_literal<'src>(
                 ) {
                     TextSink::write(out, alloc, |sink| write_js_ident(sink, name_part))?;
                 } else {
-                    return Err(JsEmitError::UnsupportedSyntax {
-                        kind: SyntaxKind::TOKEN_TREE,
-                        byte_offset,
-                    });
+                    return Err(JsEmitError::UnsupportedSyntax { kind: SyntaxKind::TOKEN_TREE, byte_offset });
                 }
                 out.try_push_str("}")?;
                 rest = tail;
@@ -3006,17 +3204,11 @@ fn lower_inline_expr_fragment<'src>(
             }
         }
     }
-    Err(JsEmitError::UnsupportedSyntax {
-        kind: SyntaxKind::TOKEN_TREE,
-        byte_offset: 0,
-    })
+    Err(JsEmitError::UnsupportedSyntax { kind: SyntaxKind::TOKEN_TREE, byte_offset: 0 })
 }
 
-fn split_top_level_commas<'a>(
-    raw: &'a str,
-    out: &mut Vec<&'a str>,
-    byte_offset: u32,
-) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+fn split_top_level_commas<'a>(raw: &'a str, out: &mut Vec<&'a str>, byte_offset: u32) -> Result<(), JsEmitError>
+using alloc: Alloc<'_> {
     // A comma inside a comment, character or raw string is part of one lexer token.
     let lexed = LexedStr::new(Edition::Edition2024, raw);
     let mut depth = 0usize;
@@ -3093,19 +3285,17 @@ fn decode_string(raw: &str, byte_offset: u32) -> Result<String, JsEmitError> usi
     Ok(LinearGuard::dismiss(decoded))
 }
 
-fn emit_literal_pat(cst: &Cst<'_>, pat: NodeId, out: &mut String) -> Result<(), JsEmitError>
-using alloc: Alloc<'_> {
-    let lit = cst.child_of_kind(pat, SyntaxKind::LITERAL).ok_or(JsEmitError::ParseError {
-        byte_offset: cst.start_byte(pat),
-    })?;
+fn emit_literal_pat(cst: &Cst<'_>, pat: NodeId, out: &mut String) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let lit = cst
+        .child_of_kind(pat, SyntaxKind::LITERAL)
+        .ok_or(JsEmitError::ParseError { byte_offset: cst.start_byte(pat) })?;
     if cst.has_child_kind(pat, SyntaxKind::MINUS) {
         out.try_push_str("-")?;
     }
     emit_literal(cst, lit, out)
 }
 
-fn emit_literal(cst: &Cst<'_>, lit: NodeId, out: &mut String) -> Result<(), JsEmitError>
-using alloc: Alloc<'_> {
+fn emit_literal(cst: &Cst<'_>, lit: NodeId, out: &mut String) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let byte_offset = cst.start_byte(lit);
     let token = cst.children(lit).next().ok_or(JsEmitError::ParseError { byte_offset })?;
     let raw = cst.text(token);
@@ -3114,10 +3304,10 @@ using alloc: Alloc<'_> {
         let decoded = scoped(decode_string(raw, byte_offset)?);
         TextSink::write(out, alloc, |sink| write_js_string_escaped(sink, decoded.as_str()))?;
     } else if kind == SyntaxKind::CHAR {
-        let inner = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
-            .ok_or(JsEmitError::ParseError { byte_offset })?;
-        let ch = parser::unescape::unescape_char(inner)
-            .map_err(|cause| JsEmitError::InvalidChar { byte_offset, cause })?;
+        let inner =
+            raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).ok_or(JsEmitError::ParseError { byte_offset })?;
+        let ch =
+            parser::unescape::unescape_char(inner).map_err(|cause| JsEmitError::InvalidChar { byte_offset, cause })?;
         TextSink::write(out, alloc, |sink| write_js_string_escaped(sink, ch.encode_utf8(&mut [0; 4])))?;
     } else if raw == "true" || raw == "false" {
         out.try_push_str(raw)?;
@@ -3129,16 +3319,10 @@ using alloc: Alloc<'_> {
     Ok(())
 }
 
-fn emit_number(
-    raw: &str,
-    kind: SyntaxKind,
-    byte_offset: u32,
-    out: &mut String,
-) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
-    const SUFFIXES: [&str; 14] = [
-        "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
-        "f64", "f32",
-    ];
+fn emit_number(raw: &str, kind: SyntaxKind, byte_offset: u32, out: &mut String) -> Result<(), JsEmitError>
+using alloc: Alloc<'_> {
+    const SUFFIXES: [&str; 14] =
+        ["usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8", "f64", "f32"];
     let mut number = raw;
     let mut bigint = false;
     let mut float = kind == SyntaxKind::FLOAT_NUMBER;
@@ -3206,7 +3390,8 @@ fn emit_number(
     Ok(())
 }
 
-fn emit_binding_pattern(cst: &Cst<'_>, pat: NodeId, out: &mut String) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+fn emit_binding_pattern(cst: &Cst<'_>, pat: NodeId, out: &mut String) -> Result<(), JsEmitError> using alloc: Alloc<'_>
+{
     let kind = cst.kind(pat);
     if kind == SyntaxKind::IDENT_PAT {
         if let Some(name) = ident_pat_name(cst, pat) {

@@ -41,7 +41,9 @@ pub const UNICODE_VERSION: (u8, u8, u8) = tables::UNICODE_VERSION;
 /// One input scalar yields one scalar, even where full folding would expand it.
 /// The UTF-8 width can change. Keep offsets into the original text.
 pub fn simple_fold(c: char) -> char {
-    if c.is_ascii() { return c.to_ascii_lowercase(); }
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
     match c {
         // Default folding excludes the two Turkic mappings.
         'ı' | 'İ' => c,

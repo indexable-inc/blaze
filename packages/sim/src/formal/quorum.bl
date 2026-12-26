@@ -249,14 +249,7 @@ pub enum ByzantineQuorumViolation {
         required: u32,
     },
     /// A write quorum and read quorum overlap in `overlap <= f` nodes (Byzantine stale read possible).
-    InsufficientWriteReadOverlap {
-        w_index: usize,
-        r_index: usize,
-        w: NodeSet,
-        r: NodeSet,
-        overlap: u32,
-        required: u32,
-    },
+    InsufficientWriteReadOverlap { w_index: usize, r_index: usize, w: NodeSet, r: NodeSet, overlap: u32, required: u32 },
 }
 
 /// Zero-stored-allocator quorum system `(ReadQuorums, WriteQuorums)` over a node universe.
@@ -271,22 +264,14 @@ impl QuorumSystem {
     /// Creates an empty quorum system over `nodes` with zero allocations.
     #[inline]
     pub const fn new(nodes: NodeSet) -> QuorumSystem {
-        QuorumSystem {
-            nodes,
-            read_quorums: CompactVec::new(),
-            write_quorums: CompactVec::new(),
-        }
+        QuorumSystem { nodes, read_quorums: CompactVec::new(), write_quorums: CompactVec::new() }
     }
 
     /// Constructs a quorum system from explicit read and write quorum slices.
     #[blaze::may(panic, alloc, block)]
-    pub fn from_slices(
-        nodes: NodeSet,
-        read: &[NodeSet],
-        write: &[NodeSet],
-    ) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
-        let read_quorums =
-            CompactVec::try_from_slice(read).map_err(|_| QuorumError::AllocFailure)?;
+    pub fn from_slices(nodes: NodeSet, read: &[NodeSet], write: &[NodeSet]) -> Result<QuorumSystem, QuorumError>
+    using alloc: Alloc<'_> {
+        let read_quorums = CompactVec::try_from_slice(read).map_err(|_| QuorumError::AllocFailure)?;
         let write_quorums = match CompactVec::try_from_slice(write) {
             Ok(quorums) => quorums,
             Err(_) => {
@@ -300,12 +285,8 @@ impl QuorumSystem {
     /// Builds a threshold read/write quorum system over `n` nodes where read quorums are all
     /// `r`-subsets and write quorums are all `w`-subsets, bounded by `max_quorums` per side.
     #[blaze::may(panic, alloc, block)]
-    pub fn read_write_threshold(
-        n: u8,
-        r: u8,
-        w: u8,
-        max_quorums: usize,
-    ) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
+    pub fn read_write_threshold(n: u8, r: u8, w: u8, max_quorums: usize) -> Result<QuorumSystem, QuorumError>
+    using alloc: Alloc<'_> {
         let nodes = NodeSet::all_first(n)?;
         if r == 0 || r > n {
             return Err(QuorumError::InvalidThreshold { n, threshold: r });
@@ -321,8 +302,7 @@ impl QuorumSystem {
             for i in 1..=k.min(n - k) {
                 // Counts increase up to n/2. Even after division by i <= 64,
                 // an overflowing numerator would exceed any usize cap.
-                count = count.checked_mul(u128::from(n - i + 1)).ok_or(exceeded)?
-                    / u128::from(i);
+                count = count.checked_mul(u128::from(n - i + 1)).ok_or(exceeded)? / u128::from(i);
             }
             if usize::try_from(count).map_err(|_| exceeded)? > max_quorums {
                 return Err(exceeded);
@@ -346,10 +326,7 @@ impl QuorumSystem {
 
     /// Builds a strict majority quorum system (`r = w = floor(n/2) + 1`) over `n` nodes.
     #[blaze::may(panic, alloc, block)]
-    pub fn majority(
-        n: u8,
-        max_quorums: usize,
-    ) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
+    pub fn majority(n: u8, max_quorums: usize) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
         if n == 0 {
             return Err(QuorumError::InvalidThreshold { n: 0, threshold: 1 });
         }
@@ -364,10 +341,7 @@ impl QuorumSystem {
     /// Every two writes intersect in at least 2 cells `(r1, c2)` and `(r2, c1)`, and every read
     /// column intersects every write row at `(r, c')`.
     #[blaze::may(panic, alloc, block)]
-    pub fn grid(
-        rows: u8,
-        cols: u8,
-    ) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
+    pub fn grid(rows: u8, cols: u8) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
         let total = match rows.checked_mul(cols) {
             Some(t) if rows > 0 && cols > 0 && t <= MAX_NODES => t,
             Some(_) | None => return Err(QuorumError::InvalidGrid { rows, cols }),
@@ -412,11 +386,7 @@ impl QuorumSystem {
     /// Builds a Malkhi-Reiter Byzantine dissemination quorum system of size `q = n - f` over `n`
     /// nodes. Satisfies `|q1 ∩ q2| > f` iff `n >= 3f + 1`.
     #[blaze::may(panic, alloc, block)]
-    pub fn byzantine(
-        n: u8,
-        f: u8,
-        max_quorums: usize,
-    ) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
+    pub fn byzantine(n: u8, f: u8, max_quorums: usize) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
         if f >= n {
             return Err(QuorumError::InvalidThreshold { n, threshold: 0 });
         }
@@ -426,24 +396,14 @@ impl QuorumSystem {
 
     /// Adds one read quorum.
     #[blaze::may(panic, alloc, block)]
-    pub fn push_read(
-        &mut self,
-        quorum: NodeSet,
-    ) -> Result<(), QuorumError> using alloc: Alloc<'_> {
-        self.read_quorums
-            .try_push(quorum)
-            .map_err(|_| QuorumError::AllocFailure)
+    pub fn push_read(&mut self, quorum: NodeSet) -> Result<(), QuorumError> using alloc: Alloc<'_> {
+        self.read_quorums.try_push(quorum).map_err(|_| QuorumError::AllocFailure)
     }
 
     /// Adds one write quorum.
     #[blaze::may(panic, alloc, block)]
-    pub fn push_write(
-        &mut self,
-        quorum: NodeSet,
-    ) -> Result<(), QuorumError> using alloc: Alloc<'_> {
-        self.write_quorums
-            .try_push(quorum)
-            .map_err(|_| QuorumError::AllocFailure)
+    pub fn push_write(&mut self, quorum: NodeSet) -> Result<(), QuorumError> using alloc: Alloc<'_> {
+        self.write_quorums.try_push(quorum).map_err(|_| QuorumError::AllocFailure)
     }
 
     /// Declared node universe.
@@ -504,12 +464,7 @@ impl QuorumSystem {
             for (wj, &w2) in writes.iter().enumerate().skip(wi) {
                 let overlap = w1.intersect(w2).len();
                 if overlap == 0 {
-                    return Err(QuorumViolation::DisjointWriteWrite {
-                        w1_index: wi,
-                        w2_index: wj,
-                        w1,
-                        w2,
-                    });
+                    return Err(QuorumViolation::DisjointWriteWrite { w1_index: wi, w2_index: wj, w1, w2 });
                 }
                 if overlap < min_ww {
                     min_ww = overlap;
@@ -522,12 +477,7 @@ impl QuorumSystem {
             for (ri, &r) in reads.iter().enumerate() {
                 let overlap = w.intersect(r).len();
                 if overlap == 0 {
-                    return Err(QuorumViolation::DisjointWriteRead {
-                        w_index: wi2,
-                        r_index: ri,
-                        w,
-                        r,
-                    });
+                    return Err(QuorumViolation::DisjointWriteRead { w_index: wi2, r_index: ri, w, r });
                 }
                 if overlap < min_wr {
                     min_wr = overlap;
@@ -547,13 +497,8 @@ impl QuorumSystem {
     /// Verifies Byzantine `f`-fault intersection: `|w1 ∩ w2| > f` and `|w ∩ r| > f` for every
     /// pair of quorums.
     #[blaze::may(panic, alloc, block)]
-    pub fn verify_byzantine(
-        &self,
-        max_byzantine: u32,
-    ) -> Result<ByzantineQuorumProof, ByzantineQuorumViolation> {
-        let base = self
-            .verify_intersection()
-            .map_err(ByzantineQuorumViolation::Base)?;
+    pub fn verify_byzantine(&self, max_byzantine: u32) -> Result<ByzantineQuorumProof, ByzantineQuorumViolation> {
+        let base = self.verify_intersection().map_err(ByzantineQuorumViolation::Base)?;
         let required = max_byzantine.saturating_add(1);
 
         let writes = self.write_quorums.as_slice();
@@ -632,14 +577,9 @@ fn grid_col_mask(rows: u8, cols: u8, col: u8) -> NodeSet {
 
 /// Generates the preflighted `k`-element subsets of `0..n` iteratively.
 #[blaze::may(panic, alloc, block)]
-fn generate_k_subsets(
-    n: u8,
-    k: u8,
-    out: &mut CompactVec<NodeSet>,
-) -> Result<(), QuorumError> using alloc: Alloc<'_> {
+fn generate_k_subsets(n: u8, k: u8, out: &mut CompactVec<NodeSet>) -> Result<(), QuorumError> using alloc: Alloc<'_> {
     let mut storage = [0u8; 128];
-    let combo = storage.get_mut(..usize::from(k))
-        .ok_or(QuorumError::InvalidThreshold { n, threshold: k })?;
+    let combo = storage.get_mut(..usize::from(k)).ok_or(QuorumError::InvalidThreshold { n, threshold: k })?;
     for (slot, node) in combo.iter_mut().zip(0..k) {
         *slot = node;
     }
@@ -649,15 +589,11 @@ fn generate_k_subsets(
         for &node in combo.iter() {
             bits |= 1u128 << node;
         }
-        out.try_push(NodeSet(bits))
-            .map_err(|_| QuorumError::AllocFailure)?;
+        out.try_push(NodeSet(bits)).map_err(|_| QuorumError::AllocFailure)?;
 
         // Advance the rightmost movable node, then pack its suffix consecutively.
-        let Some((pos, (node, _))) = combo.iter().copied()
-            .zip(n - k..n)
-            .enumerate()
-            .rev()
-            .find(|(_, (node, limit))| node < limit)
+        let Some((pos, (node, _))) =
+            combo.iter().copied().zip(n - k..n).enumerate().rev().find(|(_, (node, limit))| node < limit)
         else {
             break;
         };
@@ -693,14 +629,12 @@ impl AssumptionMask {
     pub const RANDOMIZED_ORACLE: AssumptionMask = AssumptionMask(1 << 5);
 
     /// Union of all timing/synchrony assumptions that safety MUST NOT depend on.
-    pub const TIMING_MASK: AssumptionMask = AssumptionMask(
-        Self::CLOCK_TIMEOUT.0 | Self::SYNCHRONY_DELTA.0 | Self::GST_PARTIAL_SYNCHRONY.0,
-    );
+    pub const TIMING_MASK: AssumptionMask =
+        AssumptionMask(Self::CLOCK_TIMEOUT.0 | Self::SYNCHRONY_DELTA.0 | Self::GST_PARTIAL_SYNCHRONY.0);
 
     /// Assumptions that legitimately circumvent FLP impossibility for liveness.
-    pub const LIVENESS_ESCAPE_MASK: AssumptionMask = AssumptionMask(
-        Self::SYNCHRONY_DELTA.0 | Self::GST_PARTIAL_SYNCHRONY.0 | Self::RANDOMIZED_ORACLE.0,
-    );
+    pub const LIVENESS_ESCAPE_MASK: AssumptionMask =
+        AssumptionMask(Self::SYNCHRONY_DELTA.0 | Self::GST_PARTIAL_SYNCHRONY.0 | Self::RANDOMIZED_ORACLE.0);
 
     /// Union `self | other`.
     #[inline]
@@ -834,10 +768,7 @@ pub fn verify_flp_partition(
     while let Some(&claim) = safety_claims.get(i) {
         let timing = claim.assumptions.intersect(AssumptionMask::TIMING_MASK);
         if !timing.is_empty() {
-            return Err(FlpViolation::SafetyDependsOnTiming {
-                claim_id: claim.id,
-                timing_assumptions: timing,
-            });
+            return Err(FlpViolation::SafetyDependsOnTiming { claim_id: claim.id, timing_assumptions: timing });
         }
         i = i.wrapping_add(1);
     }
@@ -916,11 +847,7 @@ impl PartialSyncLivenessWitness {
     /// tick and largest post-stabilization delay. A zero maximum delay means
     /// no claim declared partial synchrony.
     #[inline]
-    pub const fn new(
-        quorum: QuorumProof,
-        flp: FlpPartitionProof,
-        gst: GstBound,
-    ) -> Option<PartialSyncLivenessWitness> {
+    pub const fn new(quorum: QuorumProof, flp: FlpPartitionProof, gst: GstBound) -> Option<PartialSyncLivenessWitness> {
         if flp.max_delta_ticks == 0
             || gst.gst_ticks != flp.max_gst_ticks
             || gst.max_message_delay_ticks != flp.max_delta_ticks
@@ -959,7 +886,10 @@ impl PartialSyncLivenessWitness {
 #[test]
 #[blaze::may(panic, alloc, block)]
 fn threshold_preflights_both_tables_and_witness_uses_verified_bounds() {
-    use blaze_own::{Erased, testing::{FailAt, TestHeap}};
+    use blaze_own::{
+        Erased,
+        testing::{FailAt, TestHeap},
+    };
 
     let heap = FailAt::at(TestHeap, 0);
     let erased = Erased::new(&heap);
@@ -976,17 +906,13 @@ fn threshold_preflights_both_tables_and_witness_uses_verified_bounds() {
         }
         assert_eq!(heap.seen(), 0);
         heap.fail_at(usize::MAX);
-        let system = QuorumSystem::read_write_threshold(128, 128, 128, 1)
-            .unwrap_or_else(|_| panic!("one full quorum fits"));
+        let system =
+            QuorumSystem::read_write_threshold(128, 128, 128, 1).unwrap_or_else(|_| panic!("one full quorum fits"));
         let intersection = system.verify_intersection();
         system.drop_with(alloc);
         let quorum = intersection.unwrap_or_else(|_| panic!("full overlap"));
         let gst = GstBound { gst_ticks: 100, max_message_delay_ticks: 10 };
-        let claim = LivenessClaim {
-            id: 1,
-            assumptions: AssumptionMask::GST_PARTIAL_SYNCHRONY,
-            gst: Some(gst),
-        };
+        let claim = LivenessClaim { id: 1, assumptions: AssumptionMask::GST_PARTIAL_SYNCHRONY, gst: Some(gst) };
         let proof = verify_flp_partition(&[], &[claim]).unwrap_or_else(|_| panic!("valid GST"));
         let empty = verify_flp_partition(&[], &[]).unwrap_or_else(|_| panic!("empty partition"));
         assert!(PartialSyncLivenessWitness::new(quorum, empty, gst).is_none());

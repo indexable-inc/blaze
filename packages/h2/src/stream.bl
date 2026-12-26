@@ -114,8 +114,10 @@ pub const fn next(state: State, step: Step) -> Option<State> {
         | (HalfClosedLocal, SendHeaders | SendEnd)
         | (HalfClosedRemote, RecvHeaders | RecvEnd)
         | (Closed, SendHeaders | RecvHeaders | SendEnd | RecvEnd | SendReset | RecvReset)
-        | (ReservedLocal | ReservedRemote | Open | HalfClosedLocal | HalfClosedRemote | Closed,
-           SendPushPromise | RecvPushPromise) => return None,
+        | (
+            ReservedLocal | ReservedRemote | Open | HalfClosedLocal | HalfClosedRemote | Closed,
+            SendPushPromise | RecvPushPromise,
+        ) => return None,
     })
 }
 

@@ -23,14 +23,22 @@ fn search(cx: Cx<'_>, value: Value, pattern: Value, flags: Value) -> Result<(Rc<
         let first = parts.first().cloned().unwrap_or_default();
         pattern = first;
     }
-    let Value::Str(text) = value else { return Err(fail(format!("{} cannot be matched, as it is not a string", value.said()))) };
+    let Value::Str(text) = value else {
+        return Err(fail(format!("{} cannot be matched, as it is not a string", value.said())))
+    };
     let Value::Str(pattern) = &pattern else {
-        return Err(fail(if listed { format!("{} is not a string", pattern.said()) } else { format!("{} not a string or array", pattern.kind().name()) }));
+        return Err(fail(if listed {
+            format!("{} is not a string", pattern.said())
+        } else {
+            format!("{} not a string or array", pattern.kind().name())
+        }));
     };
     let names = match &flags {
         Value::Null => "",
         Value::Str(flags) => &**flags,
-        Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Arr(_) | Value::Obj(_) => return Err(fail(format!("{} is not a string", flags.said()))),
+        Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Arr(_) | Value::Obj(_) => {
+            return Err(fail(format!("{} is not a string", flags.said())))
+        }
     };
     let mut options = ParseOptions::DEFAULT;
     let (mut all, mut nonempty, mut spaced) = (false, false, false);
@@ -53,7 +61,9 @@ fn search(cx: Cx<'_>, value: Value, pattern: Value, flags: Value) -> Result<(Rc<
         Some(regex) => regex,
         None => {
             let plain = if spaced { without_blanks(pattern) } else { pattern.to_string() };
-            let regex = Regex::compile_with_options(&plain, LIMITS, options, Global).map_err(|error| fail(format!("{pattern} (at offset {}) is not a valid regex: {error}", error.offset)))?;
+            let regex = Regex::compile_with_options(&plain, LIMITS, options, Global).map_err(|error| {
+                fail(format!("{pattern} (at offset {}) is not a valid regex: {error}", error.offset))
+            })?;
             let regex = Rc::new(move regex);
             cx.run.patterns.borrow_mut().insert(move name, regex.clone());
             regex
@@ -114,15 +124,27 @@ fn each_match(cx: Cx<'_>, value: Value, pattern: Value, flags: Value, out: &mut 
         let Some(whole) = groups.get(0) else { break };
         chars += text[seen..whole.start].chars().count();
         seen = whole.start;
-        from = if whole.end > whole.start { whole.end } else { whole.end + text[whole.end..].chars().next().map_or(1, char::len_utf8) };
+        from = if whole.end > whole.start {
+            whole.end
+        } else {
+            whole.end + text[whole.end..].chars().next().map_or(1, char::len_utf8)
+        };
         if whole.end > whole.start || !search.nonempty {
             let mut captures = Vec::new();
             for group in 1..groups.len() {
-                let name = regex.named_captures().iter().find(|name| name.group as usize == group).map_or(Value::Null, |name| Value::text(regex.capture_name(*name)));
+                let name = regex
+                    .named_captures()
+                    .iter()
+                    .find(|name| name.group as usize == group)
+                    .map_or(Value::Null, |name| Value::text(regex.capture_name(*name)));
                 captures.push(match groups.get(group) {
                     Some(span) => {
                         let part = &text[span.start..span.end];
-                        let offset = if span.start >= seen { chars + text[seen..span.start].chars().count() } else { text[..span.start].chars().count() };
+                        let offset = if span.start >= seen {
+                            chars + text[seen..span.start].chars().count()
+                        } else {
+                            text[..span.start].chars().count()
+                        };
                         found_part(offset, part, Some(name))
                     }
                     None => Value::map(Map::from_iter([

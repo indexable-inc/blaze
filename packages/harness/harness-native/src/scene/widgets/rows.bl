@@ -1,8 +1,8 @@
 //! Sidebar row native templates: `hn::ObjRow`, `hn::RunRow`, and `hn::ArchiveRow`
 //! (ported from `scene/widgets/rows.flecs`).
 
-use crate::app::script::ClickAct;
 use super::row::indent;
+use crate::app::script::ClickAct;
 use crate::look::HoverShow;
 use crate::scene::tokens::{tok, tok_i32, tone};
 use harness_native_flecs::prelude::*;
@@ -186,7 +186,13 @@ fn apply_obj_row(e: EntityView<'_>, props: &PropValues) {
         ensure_is_a(under, w.lookup("ui::Row"));
         under
             .set(Padding { l: 0.0, r: tree_gap, t: 0.0, b: 0.0 })
-            .set(Flex { axis: FlexAxis::Row, gap: tree_under_gap, align: Align::Center, justify: Justify::End, wrap: false })
+            .set(Flex {
+                axis: FlexAxis::Row,
+                gap: tree_under_gap,
+                align: Align::Center,
+                justify: Justify::End,
+                wrap: false,
+            })
             .set(FixedSize { h: true, v: false })
             .set(Tooltip { text: ScriptString::from(format!("{under_str} at work under it")) });
         let dot = under.child("dot");
@@ -220,8 +226,7 @@ fn apply_obj_row(e: EntityView<'_>, props: &PropValues) {
         .set(Padding { l: 0.0, r: tree_pad_r, t: 0.0, b: 0.0 });
     let hint = keys.child("hint");
     ensure_is_a(hint, w.lookup("hn::tree::Trail"));
-    hint.set(Text { s: ScriptString::from(hint_str) })
-        .set(HoverShow { row: 0, keep: false, away: false });
+    hint.set(Text { s: ScriptString::from(hint_str) }).set(HoverShow { row: 0, keep: false, away: false });
 
     let ring = e.child("ring");
     ensure_is_a(ring, w.lookup("hn::RowMenuMark"));

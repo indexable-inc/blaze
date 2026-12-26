@@ -14,9 +14,9 @@
 //! versions of one name under a granted root), and no thread is spawned through the runtime from a
 //! caller with no `Cx` (the report lists them as signatures).
 
+use blaze_env::{Env, EnvVar};
 use blaze_own::{Alloc, AllocFailure, HostPath, SharedAlloc};
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes};
-use blaze_env::{Env, EnvVar};
 
 use crate::OwnedVec;
 use crate::config::{Cadence, Config, Forced, Places, Sources};
@@ -197,7 +197,8 @@ pub fn load<'a>(src: &Sources<'a>, alloc: Alloc<'a>) -> Result<Config<'a>, LiveE
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
                 // A closed stderr must not prevent loading the remaining layers.
-                let _ = writeln!(std::io::stderr(), "harness-ghostty-config: cannot read {}: {e}", host(path).display());
+                let _ =
+                    writeln!(std::io::stderr(), "harness-ghostty-config: cannot read {}: {e}", host(path).display());
                 None
             }
         };
@@ -326,7 +327,11 @@ pub fn watch(alloc: SharedAlloc<'static>, on: impl FnMut(Watched) + Send + 'stat
 
 /// [`watch`], with Ghostty's places found through the caller's `Env` grant, which the thread
 /// takes.
-pub fn watch_from(env: Env, alloc: SharedAlloc<'static>, on: impl FnMut(Watched) + Send + 'static) -> Result<(), WatchError> {
+pub fn watch_from(
+    env: Env,
+    alloc: SharedAlloc<'static>,
+    on: impl FnMut(Watched) + Send + 'static,
+) -> Result<(), WatchError> {
     watch_live(alloc, move |alloc| Live::from_env(&env, alloc), on)
 }
 
@@ -454,7 +459,12 @@ mod mac {
         fn CFStringGetLength(s: CFStringRef) -> isize;
         fn CFGetTypeID(v: *const c_void) -> usize;
         fn CFStringGetTypeID() -> usize;
-        fn CFPreferencesCopyValue(key: CFStringRef, app: CFStringRef, user: CFStringRef, host: CFStringRef) -> *const c_void;
+        fn CFPreferencesCopyValue(
+            key: CFStringRef,
+            app: CFStringRef,
+            user: CFStringRef,
+            host: CFStringRef,
+        ) -> *const c_void;
         fn CFPreferencesSynchronize(app: CFStringRef, user: CFStringRef, host: CFStringRef) -> u8;
         fn CFRelease(v: *const c_void);
     }

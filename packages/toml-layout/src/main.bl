@@ -5,9 +5,15 @@ use toml_layout::{Options, laid_out};
 
 const TOOL: tool::Tool<'static> = tool::Tool { spec: SPEC, failure: 2 };
 
-const FILE: cli::PositionalSpec<'static> = cli::PositionalSpec { name: "FILE", multiple: true, help: "the files; without one, or for `-`, the standard input", .. };
+const FILE: cli::PositionalSpec<'static> = cli::PositionalSpec {
+    name: "FILE",
+    multiple: true,
+    help: "the files; without one, or for `-`, the standard input",
+    ..
+};
 
-const CHECK: cli::CommandSpec<'static> = cli::CommandSpec { name: "check", about: "Say what is wrong, if anything is", positionals: &[FILE], .. };
+const CHECK: cli::CommandSpec<'static> =
+    cli::CommandSpec { name: "check", about: "Say what is wrong, if anything is", positionals: &[FILE], .. };
 const FMT: cli::CommandSpec<'static> = cli::CommandSpec {
     name: "fmt",
     about: "Lay the text out in one way, with all its comments",
@@ -15,7 +21,12 @@ const FMT: cli::CommandSpec<'static> = cli::CommandSpec {
         cli::FlagSpec { long: "check", help: "write nothing, and end with 1 if something would change", .. },
         cli::FlagSpec { long: "in-place", short: Some('i'), help: "write the files anew", .. },
     ],
-    opts: &[cli::OptSpec { long: "indent", value_name: "N", help: "spaces for each level in arrays and inline tables: 2, if nothing is said", .. }],
+    opts: &[cli::OptSpec {
+        long: "indent",
+        value_name: "N",
+        help: "spaces for each level in arrays and inline tables: 2, if nothing is said",
+        ..
+    }],
     positionals: &[FILE],
     ..
 };
@@ -51,7 +62,7 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> io::Result<u8> {
     let mut options = Options { .. };
     if layout {
         match matches.opt_parse::<usize>("indent") {
-            Ok(None) => {},
+            Ok(None) => {}
             Ok(Some(indent)) if indent <= MOST_INDENT => options.indent = indent,
             Ok(Some(_)) | Err(_) => return Ok(tool.misused("--indent is a number up to 64")),
         }
@@ -73,7 +84,7 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> io::Result<u8> {
                 tool.complain(&format!("{name}: {}", tool::why(&error)));
                 worst = 2;
                 continue;
-            },
+            }
         };
         let done = match laid_out(&text, options) {
             Ok(done) => done,
@@ -81,7 +92,7 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> io::Result<u8> {
                 tool.complain(&format!("{name}: {}", error.display(&text)));
                 worst = 2;
                 continue;
-            },
+            }
         };
         if !layout || in_place && done == text {
             continue;
@@ -114,7 +125,8 @@ fn replace(name: &str, text: &str) -> io::Result<()> {
     let mut beside = path.as_os_str().to_owned();
     beside.push(format!(".{}.new", std::process::id()));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&beside)?;
-    let done = file.write_all(text.as_bytes())
+    let done = file
+        .write_all(text.as_bytes())
         .and_then(|()| file.set_permissions(std::fs::metadata(&path)?.permissions()))
         .and_then(|()| std::fs::rename(&beside, &path));
     if done.is_err() {

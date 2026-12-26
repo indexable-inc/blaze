@@ -200,9 +200,15 @@ impl fmt::Display for SignalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let rule = "the run parent's signals while the program runs (D103)";
         match self {
-            SignalError::AlreadyHeld => write!(f, "{rule}: already held in this process; a second program cannot be run beside the first"),
+            SignalError::AlreadyHeld => {
+                write!(f, "{rule}: already held in this process; a second program cannot be run beside the first")
+            }
             SignalError::Sigaction { signal, os } => {
-                write!(f, "{rule}: sigaction of signal {signal}{} failed (os error {os})", crate::signal::described(*signal))
+                write!(
+                    f,
+                    "{rule}: sigaction of signal {signal}{} failed (os error {os})",
+                    crate::signal::described(*signal)
+                )
             }
         }
     }
@@ -391,8 +397,7 @@ mod native {
     fn caught_action(handler: extern "C" fn(c_int)) -> Action {
         // SAFETY: an `extern "C"` function pointer has the same representation as `*const ()`,
         // and POSIX `sa_sigaction` expects its exposed address as `sighandler_t`.
-        let addr = unsafe { core::mem::transmute::<extern "C" fn(c_int), *const ()>(handler) }
-            .expose_provenance();
+        let addr = unsafe { core::mem::transmute::<extern "C" fn(c_int), *const ()>(handler) }.expose_provenance();
         disposition(addr)
     }
 
@@ -597,7 +602,12 @@ mod native {
 
     impl core::fmt::Debug for Asked {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            write!(f, "Asked(interrupt caught: {}, terminate caught: {})", self.interrupt.is_some(), self.terminate.is_some())
+            write!(
+                f,
+                "Asked(interrupt caught: {}, terminate caught: {})",
+                self.interrupt.is_some(),
+                self.terminate.is_some()
+            )
         }
     }
 
@@ -612,9 +622,9 @@ mod native {
         use core::time::Duration;
 
         use super::{Asked, By, Held, ParentSignals, Plant, SignalError, caught_action, sigaction};
+        use crate::ok;
         use blaze_sys::posix::{signal as sig, types::sighandler_t};
         use core::ffi::c_int;
-        use crate::ok;
 
         /// SIGINT's and SIGQUIT's handler for the test's own "before" state: a distinct
         /// address to see come back, and a stray signal does not end the test binary.
@@ -666,7 +676,11 @@ mod native {
             let first_usr1 = ok(sigaction(sig::SIGUSR1, None));
             {
                 let asked = ok(Asked::hold());
-                assert_eq!(Held::hold().map(drop), Err(SignalError::AlreadyHeld), "one holder of the dispositions: Held beside Asked");
+                assert_eq!(
+                    Held::hold().map(drop),
+                    Err(SignalError::AlreadyHeld),
+                    "one holder of the dispositions: Held beside Asked"
+                );
                 assert_eq!(Asked::hold().map(drop), Err(SignalError::AlreadyHeld), "one Asked");
                 let requests = asked.requests();
                 assert_eq!(requests.stop(), None);
@@ -681,7 +695,9 @@ mod native {
             assert_eq!(handler(sig::SIGTERM), first_term.sa_sigaction, "SIGTERM back after an asked hold");
             assert_eq!(handler(sig::SIGUSR1), first_usr1.sa_sigaction, "SIGUSR1 back after an asked hold");
             ok(sigaction(sig::SIGINT, Some(&first_int)));
-            println!("run signals: held ignores INT and QUIT, catches TERM, restores on return and unwind; the planted skipped restore is caught; asked takes INT and TERM as a stop, USR1 as a status, and restores");
+            println!(
+                "run signals: held ignores INT and QUIT, catches TERM, restores on return and unwind; the planted skipped restore is caught; asked takes INT and TERM as a stop, USR1 as a status, and restores"
+            );
         }
     }
 }
@@ -711,7 +727,12 @@ mod tests {
     #[test]
     fn scripted_discards_the_ignored_and_takes_terminate() {
         let ms = Duration::from_millis;
-        let arrivals = [(ms(5), Arrived::Interrupt), (ms(6), Arrived::Quit), (ms(30), Arrived::Terminate), (ms(31), Arrived::Interrupt)];
+        let arrivals = [
+            (ms(5), Arrived::Interrupt),
+            (ms(6), Arrived::Quit),
+            (ms(30), Arrived::Terminate),
+            (ms(31), Arrived::Interrupt),
+        ];
         let mut signals = Scripted::new(&arrivals);
         assert!(!signals.take_terminate(ms(10)));
         assert_eq!(signals.ignored(), 2);

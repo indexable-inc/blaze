@@ -3,10 +3,7 @@
 //! block it judged; its doc holds that block (the case counts in angle brackets are the seeds'
 //! own, to verify by the run).
 
-#![expect(
-    blaze::error_debug,
-    reason = "a test's failure message shows the values it compared as they are"
-)]
+#![expect(blaze::error_debug, reason = "a test's failure message shows the values it compared as they are")]
 
 use core::cell::Cell;
 use core::panic::Location;
@@ -94,9 +91,9 @@ fn the_tally_says_never_varied_rightly(tape: &Tape, plant: TallyPlant) -> Result
         (true, Some(first), Some(other)) => Err(Broke::Oracle(format!(
             "the tally said `n` never varied, but it took {first} and {other} in {cases} cases"
         ))),
-        (false, Some(first), None) => Err(Broke::Oracle(format!(
-            "the tally missed that `n` was {first} in all {cases} cases: `{lines}`"
-        ))),
+        (false, Some(first), None) => {
+            Err(Broke::Oracle(format!("the tally missed that `n` was {first} in all {cases} cases: `{lines}`")))
+        }
         (true, Some(_), None) | (false, Some(_), Some(_)) => Ok(()),
         (_, None, _) => Err(Broke::Harness(format!("no case drew `n` of {cases} cases"))),
     }
@@ -169,10 +166,7 @@ fn control_lines_say_where_each_plant_was_caught_and_a_late_one_is_weak() {
     println!("{}", block_of("early", &early));
     println!("{}", block_of("late", &late));
     assert_eq!(early.as_str(), "  plant Early: caught at case 1 of 20\n");
-    assert_eq!(
-        late.as_str(),
-        "  plant Late: caught at case 20 of 20\n  weak: plant Late needed 20 of 20 cases\n"
-    );
+    assert_eq!(late.as_str(), "  plant Late: caught at case 20 of 20\n  weak: plant Late needed 20 of 20 cases\n");
     assert!(!observe::Caught { case: 18, cases: 20 }.weak(), "case 18 of 20 is not the last tenth");
     assert!(observe::Caught { case: 19, cases: 20 }.weak(), "case 19 of 20 is the last tenth");
 }

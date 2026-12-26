@@ -37,14 +37,11 @@
 use core::fmt;
 
 use blaze_comptime::types::{
-    ComptimeType, ComptimeTypeArena, FieldDesc as ComptimeFieldDesc, FieldVis, StructDesc,
-    StructRepr, SynthesizedStructKey, TextSpan, TypeExprKind, TypeKey, TypeSynthesisError,
-    is_rust_keyword, validate_ident,
+    ComptimeType, ComptimeTypeArena, FieldDesc as ComptimeFieldDesc, FieldVis, StructDesc, StructRepr,
+    SynthesizedStructKey, TextSpan, TypeExprKind, TypeKey, TypeSynthesisError, is_rust_keyword, validate_ident,
 };
 use blaze_own::cap;
-use blaze_own::{
-    Alloc, AllocFailure, DropWith, LinearGuard, Refused, TextHead, swap_linear,
-};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Refused, TextHead, swap_linear};
 
 use super::error::EcsError;
 use super::id::{ComponentId, Entity, Id, Parent, TableId, u32_to_usize};
@@ -144,12 +141,7 @@ pub enum EcsQueryError {
     UnboundVar { var: TextHead<64>, span: DslSpan },
     /// Conflicting mutable borrow (`[inout]`/`[out]`) of the same component on the same subject
     /// or on a shared ancestor/joined entity.
-    MutAliasConflict {
-        component: TextHead<64>,
-        subject: TextHead<64>,
-        first_span: DslSpan,
-        conflict_span: DslSpan,
-    },
+    MutAliasConflict { component: TextHead<64>, subject: TextHead<64>, first_span: DslSpan, conflict_span: DslSpan },
     /// Invalid `cascade(...)` / `up(...)` / `self|up(...)` relation or conflicting cascades.
     InvalidCascade { relation: TextHead<64>, reason: &'static str, span: DslSpan },
     /// Two row items mapped to the same Rust struct field name.
@@ -208,21 +200,15 @@ impl fmt::Display for EcsQueryError {
             Self::TooManySchemaItems { max } => {
                 write!(f, "ECS schema exceeded item limit {max}")
             }
-            Self::UnexpectedToken { expected, found, span } => write!(
-                f,
-                "expected {expected}, found `{}` at byte {}",
-                found.kept(),
-                span.start
-            ),
+            Self::UnexpectedToken { expected, found, span } => {
+                write!(f, "expected {expected}, found `{}` at byte {}", found.kept(), span.start)
+            }
             Self::UnexpectedEof { expected, span } => {
                 write!(f, "expected {expected}, found end of query at byte {}", span.start)
             }
-            Self::InvalidModifier { modifier, reason, span } => write!(
-                f,
-                "invalid query modifier `{}` at byte {}: {reason}",
-                modifier.kept(),
-                span.start
-            ),
+            Self::InvalidModifier { modifier, reason, span } => {
+                write!(f, "invalid query modifier `{}` at byte {}: {reason}", modifier.kept(), span.start)
+            }
             Self::UnknownComponent { name, span } => {
                 write!(f, "unknown ECS component/entity `{}` at byte {}", name.kept(), span.start)
             }
@@ -237,18 +223,12 @@ impl fmt::Display for EcsQueryError {
                 first_span.start,
                 conflict_span.start
             ),
-            Self::InvalidCascade { relation, reason, span } => write!(
-                f,
-                "invalid traversal/cascade relation `{}` at byte {}: {reason}",
-                relation.kept(),
-                span.start
-            ),
-            Self::DuplicateRowField { field, span } => write!(
-                f,
-                "duplicate synthesized query row field `{}` at byte {}",
-                field.kept(),
-                span.start
-            ),
+            Self::InvalidCascade { relation, reason, span } => {
+                write!(f, "invalid traversal/cascade relation `{}` at byte {}: {reason}", relation.kept(), span.start)
+            }
+            Self::DuplicateRowField { field, span } => {
+                write!(f, "duplicate synthesized query row field `{}` at byte {}", field.kept(), span.start)
+            }
             Self::DuplicateSchemaItem { name } => {
                 write!(f, "duplicate ECS schema item `{}`", name.kept())
             }
@@ -424,12 +404,7 @@ impl fmt::Debug for EcsQueryAst<'_> {
 impl<'a> EcsQueryAst<'a> {
     #[inline]
     fn empty() -> Self {
-        Self {
-            terms: cap::Vec::new(),
-            clauses: cap::Vec::new(),
-            group_by_rel: None,
-            order_by_comp: None,
-        }
+        Self { terms: cap::Vec::new(), clauses: cap::Vec::new(), group_by_rel: None, order_by_comp: None }
     }
 
     /// Optional `group_by(Rel)` relation (or `Parent`) specified in the DSL.
@@ -542,9 +517,7 @@ impl<'a> DslCursor<'a> {
                     break;
                 }
             }
-            if self.peek() == Some(b'#')
-                || (self.peek() == Some(b'/') && self.peek2() == Some(b'/'))
-            {
+            if self.peek() == Some(b'#') || (self.peek() == Some(b'/') && self.peek2() == Some(b'/')) {
                 while let Some(b) = self.peek() {
                     self.advance();
                     if b == b'\n' {
@@ -595,10 +568,7 @@ impl<'a> DslCursor<'a> {
                 Ok(())
             }
             Some(_) => Err(self.unexpected_token(label, start)),
-            None => Err(EcsQueryError::UnexpectedEof {
-                expected: label,
-                span: DslSpan::new(start, start),
-            }),
+            None => Err(EcsQueryError::UnexpectedEof { expected: label, span: DslSpan::new(start, start) }),
         }
     }
 
@@ -664,10 +634,7 @@ impl<'a> DslCursor<'a> {
 
     /// Parses an identifier or scoped path (`Position`, `physics::Position`) with no whitespace
     /// permitted around `::`.
-    fn parse_scoped_ident(
-        &mut self,
-        expected: &'static str,
-    ) -> Result<(&'a str, DslSpan), EcsQueryError> {
+    fn parse_scoped_ident(&mut self, expected: &'static str) -> Result<(&'a str, DslSpan), EcsQueryError> {
         self.skip_ws_and_comments();
         let start = self.pos();
         let (_, first_span) = self.parse_ident(expected)?;
@@ -720,8 +687,7 @@ const fn is_ident_continue_byte(b: u32) -> bool {
 }
 
 /// Parses a Flecs 4.2 query DSL string into a flat, zero-stored-allocator [`EcsQueryAst`].
-pub fn parse_ecs_query<'a>(dsl: &'a str) -> Result<EcsQueryAst<'a>, EcsQueryError>
-using alloc: Alloc<'_> {
+pub fn parse_ecs_query<'a>(dsl: &'a str) -> Result<EcsQueryAst<'a>, EcsQueryError> using alloc: Alloc<'_> {
     let mut cur = DslCursor::new(dsl)?;
     if cur.is_eof() {
         return Err(EcsQueryError::EmptyQuery);
@@ -793,10 +759,7 @@ using alloc: Alloc<'_> {
                 validate_or_branch(branch)?;
                 branch.oper = TermOper::Or;
                 if ast.terms.len() >= MAX_DSL_TERMS {
-                    return Err(EcsQueryError::TooManyTerms {
-                        max: MAX_DSL_TERMS,
-                        span: branch.span,
-                    });
+                    return Err(EcsQueryError::TooManyTerms { max: MAX_DSL_TERMS, span: branch.span });
                 }
                 ast.terms.try_push(branch)?;
                 count = count.saturating_add(1);
@@ -804,11 +767,9 @@ using alloc: Alloc<'_> {
                     break;
                 }
             }
-            ast.clauses
-                .try_push(EcsQueryClause::OrGroup { start: first_idx, len: count })?;
+            ast.clauses.try_push(EcsQueryClause::OrGroup { start: first_idx, len: count })?;
         } else {
-            ast.clauses
-                .try_push(EcsQueryClause::Single(first_idx))?;
+            ast.clauses.try_push(EcsQueryClause::Single(first_idx))?;
         }
 
         cur.finish_clause("`,` or `||` or end of query")?;
@@ -883,11 +844,7 @@ fn parse_single_term<'a>(cur: &mut DslCursor<'a>) -> Result<EcsQueryTerm<'a>, Ec
             Some(b'&') => {
                 cur.advance();
                 cur.skip_ws_and_comments();
-                if try_eat_keyword(cur, "mut") {
-                    (TermAccess::InOut, "&mut")
-                } else {
-                    (TermAccess::In, "&")
-                }
+                if try_eat_keyword(cur, "mut") { (TermAccess::InOut, "&mut") } else { (TermAccess::In, "&") }
             }
             Some(b'm') if try_eat_keyword(cur, "mut") => (TermAccess::InOut, "mut"),
             Some(_) | None => break,
@@ -1063,10 +1020,7 @@ fn parse_pair_pred<'a>(cur: &mut DslCursor<'a>) -> Result<TermPred<'a>, EcsQuery
     Ok(TermPred::Pair { rel, target })
 }
 
-fn parse_pair_elem<'a>(
-    cur: &mut DslCursor<'a>,
-    expected: &'static str,
-) -> Result<PairElem<'a>, EcsQueryError> {
+fn parse_pair_elem<'a>(cur: &mut DslCursor<'a>, expected: &'static str) -> Result<PairElem<'a>, EcsQueryError> {
     cur.skip_ws_and_comments();
     match cur.peek() {
         Some(b'*') => {
@@ -1128,8 +1082,7 @@ fn parse_term_modifiers<'a>(
                     span: var_span,
                 });
             }
-            *subject =
-                if var_name == "this" { TermSubject::This } else { TermSubject::Var(var_name) };
+            *subject = if var_name == "this" { TermSubject::This } else { TermSubject::Var(var_name) };
             saw_subject_arg = true;
         } else {
             let (word, word_span) = cur.parse_scoped_ident("source or traversal modifier")?;
@@ -1149,9 +1102,7 @@ fn parse_term_modifiers<'a>(
                 }
                 "self" => Some(TermTraversal::SelfOnly),
                 "up" => Some(TermTraversal::Up { rel: parse_optional_rel_arg(cur, "ChildOf")? }),
-                "cascade" => Some(TermTraversal::Cascade {
-                    rel: parse_optional_rel_arg(cur, "ChildOf")?,
-                }),
+                "cascade" => Some(TermTraversal::Cascade { rel: parse_optional_rel_arg(cur, "ChildOf")? }),
                 other => {
                     // Reject unknown call-like modifiers such as `foo(ChildOf)`.
                     if cur.peek() == Some(b'(') {
@@ -1175,8 +1126,7 @@ fn parse_term_modifiers<'a>(
             };
             if let Some(next) = parsed {
                 if saw_traversal {
-                    let label =
-                        if matches!(next, TermTraversal::SelfUp { .. }) { "self|up" } else { word };
+                    let label = if matches!(next, TermTraversal::SelfUp { .. }) { "self|up" } else { word };
                     let span = if next == TermTraversal::SelfOnly {
                         word_span
                     } else {
@@ -1203,10 +1153,7 @@ fn parse_term_modifiers<'a>(
     Ok(())
 }
 
-fn parse_optional_rel_arg<'a>(
-    cur: &mut DslCursor<'a>,
-    default_rel: &'a str,
-) -> Result<&'a str, EcsQueryError> {
+fn parse_optional_rel_arg<'a>(cur: &mut DslCursor<'a>, default_rel: &'a str) -> Result<&'a str, EcsQueryError> {
     cur.skip_ws_and_comments();
     if !cur.eat_byte(b'(') {
         return Ok(default_rel);
@@ -1240,8 +1187,7 @@ fn span_text(text: &[u8], span: TextSpan) -> &str {
     text.get(lo..hi).and_then(|bytes| core::str::from_utf8(bytes).ok()).unwrap_or("")
 }
 
-fn intern_text(text: &mut cap::Vec<u8>, s: &str) -> Result<TextSpan, EcsQueryError>
-using alloc: Alloc<'_> {
+fn intern_text(text: &mut cap::Vec<u8>, s: &str) -> Result<TextSpan, EcsQueryError> using alloc: Alloc<'_> {
     let Ok(start) = u32::try_from(text.len()) else {
         return Err(EcsQueryError::AllocFailed);
     };
@@ -1279,7 +1225,12 @@ impl EcsSchema {
     /// Create an empty schema with zero allocations.
     #[inline]
     pub const fn new() -> Self {
-        Self { by_name: blaze_own::cap::BTreeMap::new(), names: cap::Vec::new(), kinds: cap::Vec::new(), text: cap::Vec::new() }
+        Self {
+            by_name: blaze_own::cap::BTreeMap::new(),
+            names: cap::Vec::new(),
+            kinds: cap::Vec::new(),
+            text: cap::Vec::new(),
+        }
     }
 
     /// Create a schema pre-populated with Flecs 4.2 built-in relations and traits
@@ -1290,24 +1241,9 @@ impl EcsSchema {
         schema.register_relation_full("ChildOf", true, true, false, false)?;
         schema.register_relation_full("IsA", true, false, false, false)?;
         for tag in [
-            "Prefab",
-            "Any",
-            "Exclusive",
-            "Symmetric",
-            "Transitive",
-            "OnDeleteCascade",
-            "DontFragment",
-            "OrderedChildren",
-            "Traversable",
-            "Acyclic",
-            "SlotOf",
-            "Sparse",
-            "CanToggle",
-            "OneOf",
-            "Union",
-            "With",
-            "OnDeleteTarget",
-            "OnInstantiate",
+            "Prefab", "Any", "Exclusive", "Symmetric", "Transitive", "OnDeleteCascade", "DontFragment",
+            "OrderedChildren", "Traversable", "Acyclic", "SlotOf", "Sparse", "CanToggle", "OneOf", "Union", "With",
+            "OnDeleteTarget", "OnInstantiate",
         ] {
             schema.register_tag(tag)?;
         }
@@ -1339,20 +1275,8 @@ impl EcsSchema {
                 let exclusive = world.has_tag(entity, b.exclusive)?;
                 let symmetric = world.has_tag(entity, b.symmetric)?;
                 let transitive = world.has_tag(entity, b.transitive)?;
-                if entity == b.child_of
-                    || entity == b.is_a
-                    || traversable
-                    || exclusive
-                    || symmetric
-                    || transitive
-                {
-                    schema.register_relation_full(
-                        name,
-                        traversable,
-                        exclusive,
-                        symmetric,
-                        transitive,
-                    )?;
+                if entity == b.child_of || entity == b.is_a || traversable || exclusive || symmetric || transitive {
+                    schema.register_relation_full(name, traversable, exclusive, symmetric, transitive)?;
                 } else {
                     schema.register_tag(name)?;
                 }
@@ -1362,8 +1286,7 @@ impl EcsSchema {
         Ok(LinearGuard::dismiss(schema))
     }
 
-    fn push_item(&mut self, name: &str, kind: EcsItemKind) -> Result<(), EcsQueryError>
-    using alloc: Alloc<'_> {
+    fn push_item(&mut self, name: &str, kind: EcsItemKind) -> Result<(), EcsQueryError> using alloc: Alloc<'_> {
         let index = self.names.len();
         if index >= MAX_SCHEMA_ITEMS {
             return Err(EcsQueryError::TooManySchemaItems { max: MAX_SCHEMA_ITEMS });
@@ -1392,22 +1315,14 @@ impl EcsSchema {
     }
 
     /// Register a data-bearing component with an explicit [`TypeKey`] and Rust type name.
-    pub fn register_component(
-        &mut self,
-        name: &str,
-        type_key: TypeKey,
-        rust_type: &str,
-    ) -> Result<(), EcsQueryError>
+    pub fn register_component(&mut self, name: &str, type_key: TypeKey, rust_type: &str) -> Result<(), EcsQueryError>
     using alloc: Alloc<'_> {
         if self.lookup(name).is_some() {
             return Err(EcsQueryError::DuplicateSchemaItem { name: TextHead::of(name) });
         }
         let saved_text = self.text.len();
         let rust_type_span = intern_text(&mut self.text, rust_type)?;
-        if let Err(err) = self.push_item(
-            name,
-            EcsItemKind::Component { type_key, rust_type: rust_type_span },
-        ) {
+        if let Err(err) = self.push_item(name, EcsItemKind::Component { type_key, rust_type: rust_type_span }) {
             self.text.truncate(saved_text);
             return Err(err);
         }
@@ -1423,18 +1338,12 @@ impl EcsSchema {
     }
 
     /// Register a zero-sized tag.
-    pub fn register_tag(&mut self, name: &str) -> Result<(), EcsQueryError>
-    using alloc: Alloc<'_> {
+    pub fn register_tag(&mut self, name: &str) -> Result<(), EcsQueryError> using alloc: Alloc<'_> {
         self.push_item(name, EcsItemKind::Tag)
     }
 
     /// Register a relationship entity with `traversable` and `exclusive` flags.
-    pub fn register_relation(
-        &mut self,
-        name: &str,
-        traversable: bool,
-        exclusive: bool,
-    ) -> Result<(), EcsQueryError>
+    pub fn register_relation(&mut self, name: &str, traversable: bool, exclusive: bool) -> Result<(), EcsQueryError>
     using alloc: Alloc<'_> {
         self.register_relation_full(name, traversable, exclusive, false, false)
     }
@@ -1447,17 +1356,12 @@ impl EcsSchema {
         exclusive: bool,
         symmetric: bool,
         transitive: bool,
-    ) -> Result<(), EcsQueryError>
-    using alloc: Alloc<'_> {
-        self.push_item(
-            name,
-            EcsItemKind::Relation { traversable, exclusive, symmetric, transitive },
-        )
+    ) -> Result<(), EcsQueryError> using alloc: Alloc<'_> {
+        self.push_item(name, EcsItemKind::Relation { traversable, exclusive, symmetric, transitive })
     }
 
     /// Register a named target entity (e.g. `Bob` in `(Likes, Bob)`).
-    pub fn register_entity(&mut self, name: &str) -> Result<(), EcsQueryError>
-    using alloc: Alloc<'_> {
+    pub fn register_entity(&mut self, name: &str) -> Result<(), EcsQueryError> using alloc: Alloc<'_> {
         self.push_item(name, EcsItemKind::Entity)
     }
 
@@ -1484,33 +1388,25 @@ impl EcsSchema {
 
     /// Deterministic BLAKE3 content-addressed key of this schema.
     pub fn schema_key(&self) -> TypeKey {
-        let iter = self.names.as_slice().iter().zip(self.kinds.as_slice().iter()).map(
-            |(&name_span, &kind)| {
-                let kind_key = match kind {
-                    EcsItemKind::Component { type_key, .. } => TypeKey::of_generic(
-                        TypeKey::of_named("blaze_ecs::schema::Component"),
-                        &[type_key],
-                    ),
-                    EcsItemKind::Tag => TypeKey::of_named("blaze_ecs::schema::Tag"),
-                    EcsItemKind::Relation { traversable, exclusive, symmetric, transitive } => {
-                        let bits = u64::from(traversable)
-                            | (u64::from(exclusive) << 1)
-                            | (u64::from(symmetric) << 2)
-                            | (u64::from(transitive) << 3);
-                        TypeKey::of_array(TypeKey::of_named("blaze_ecs::schema::Relation"), bits)
-                    }
-                    EcsItemKind::Entity => TypeKey::of_named("blaze_ecs::schema::Entity"),
-                };
-                (span_text(self.text.as_slice(), name_span), FieldVis::Pub, kind_key)
-            },
-        );
-        SynthesizedStructKey::derive(
-            TypeKey::of_named("blaze_ecs::query_dsl::EcsSchema"),
-            &[],
-            StructRepr::Rust,
-            iter,
-        )
-        .as_type_key()
+        let iter = self.names.as_slice().iter().zip(self.kinds.as_slice().iter()).map(|(&name_span, &kind)| {
+            let kind_key = match kind {
+                EcsItemKind::Component { type_key, .. } => {
+                    TypeKey::of_generic(TypeKey::of_named("blaze_ecs::schema::Component"), &[type_key])
+                }
+                EcsItemKind::Tag => TypeKey::of_named("blaze_ecs::schema::Tag"),
+                EcsItemKind::Relation { traversable, exclusive, symmetric, transitive } => {
+                    let bits = u64::from(traversable)
+                        | (u64::from(exclusive) << 1)
+                        | (u64::from(symmetric) << 2)
+                        | (u64::from(transitive) << 3);
+                    TypeKey::of_array(TypeKey::of_named("blaze_ecs::schema::Relation"), bits)
+                }
+                EcsItemKind::Entity => TypeKey::of_named("blaze_ecs::schema::Entity"),
+            };
+            (span_text(self.text.as_slice(), name_span), FieldVis::Pub, kind_key)
+        });
+        SynthesizedStructKey::derive(TypeKey::of_named("blaze_ecs::query_dsl::EcsSchema"), &[], StructRepr::Rust, iter)
+            .as_type_key()
     }
 
     /// Number of items registered in this schema.
@@ -1576,10 +1472,8 @@ fn subject_binding_depth(subject: TermSubject<'_>, vars: &[BoundVar<'_>]) -> Opt
     }
 }
 
-fn collect_bound_vars<'a>(
-    ast: &EcsQueryAst<'a>,
-) -> Result<cap::Vec<BoundVar<'a>>, EcsQueryError>
-using alloc: Alloc<'_> {
+fn collect_bound_vars<'a>(ast: &EcsQueryAst<'a>) -> Result<cap::Vec<BoundVar<'a>>, EcsQueryError> using alloc: Alloc<'_>
+{
     let mut vars = query_guard(cap::Vec::<BoundVar<'a>>::new(), alloc);
 
     // Fixed-point binding over positive required (`And`) pairs: `$this` is depth 0; any pair
@@ -1607,10 +1501,7 @@ using alloc: Alloc<'_> {
                 if let PairElem::Var(v) = elem {
                     if find_bound_var(vars.as_slice(), v).is_none() {
                         if vars.len() >= MAX_DSL_VARS {
-                            return Err(EcsQueryError::TooManyVars {
-                                max: MAX_DSL_VARS,
-                                span: term.span,
-                            });
+                            return Err(EcsQueryError::TooManyVars { max: MAX_DSL_VARS, span: term.span });
                         }
                         vars.try_push(BoundVar { name: v, depth: next_depth })?;
                         progress = true;
@@ -1635,8 +1526,8 @@ using alloc: Alloc<'_> {
 /// 3. Every `$var` reference is bound by a positive required pair reachable from `$this`.
 /// 4. Zero mutable aliasing conflicts (`[inout]`/`[out]` + `[in]` or double `[inout]` on the same
 ///    subject & component, or mutable access to shared `up`/`self|up`/`$var` entities).
-pub fn validate_ecs_query(schema: &EcsSchema, ast: &EcsQueryAst<'_>) -> Result<(), EcsQueryError>
-using alloc: Alloc<'_> {
+pub fn validate_ecs_query(schema: &EcsSchema, ast: &EcsQueryAst<'_>) -> Result<(), EcsQueryError> using alloc: Alloc<'_>
+{
     if ast.terms().is_empty() {
         return Err(EcsQueryError::EmptyQuery);
     }
@@ -1653,18 +1544,12 @@ using alloc: Alloc<'_> {
             TermSubject::This => {}
             TermSubject::Var(v) => {
                 if find_bound_var(bound_vars.as_slice(), v).is_none() {
-                    return Err(EcsQueryError::UnboundVar {
-                        var: TextHead::of(v),
-                        span: term.span,
-                    });
+                    return Err(EcsQueryError::UnboundVar { var: TextHead::of(v), span: term.span });
                 }
             }
             TermSubject::Entity(e) => {
                 if schema.lookup(e).is_none() {
-                    return Err(EcsQueryError::UnknownComponent {
-                        name: TextHead::of(e),
-                        span: term.span,
-                    });
+                    return Err(EcsQueryError::UnknownComponent { name: TextHead::of(e), span: term.span });
                 }
             }
         }
@@ -1702,10 +1587,7 @@ using alloc: Alloc<'_> {
         match term.pred {
             TermPred::Component(name) => {
                 let Some(kind) = schema.lookup(name) else {
-                    return Err(EcsQueryError::UnknownComponent {
-                        name: TextHead::of(name),
-                        span: term.span,
-                    });
+                    return Err(EcsQueryError::UnknownComponent { name: TextHead::of(name), span: term.span });
                 };
 
                 let is_component = matches!(kind, EcsItemKind::Component { .. });
@@ -1723,10 +1605,7 @@ using alloc: Alloc<'_> {
                     // Check same-(subject, component) aliasing first so `[inout] X, [in] X`
                     // reports both spans clearly.
                     for prev in accesses.as_slice() {
-                        if prev.subject == term.subject
-                            && prev.component == name
-                            && (prev.mutable || is_mut)
-                        {
+                        if prev.subject == term.subject && prev.component == name && (prev.mutable || is_mut) {
                             return Err(EcsQueryError::MutAliasConflict {
                                 component: TextHead::of(name),
                                 subject: TextHead::of(term.subject.label()),
@@ -1763,13 +1642,12 @@ using alloc: Alloc<'_> {
                         }
                     }
 
-                    accesses
-                        .try_push(AccessRecord {
-                            subject: term.subject,
-                            component: name,
-                            mutable: is_mut,
-                            span: term.span,
-                        })?;
+                    accesses.try_push(AccessRecord {
+                        subject: term.subject,
+                        component: name,
+                        mutable: is_mut,
+                        span: term.span,
+                    })?;
                 }
             }
             TermPred::Pair { rel, target } => {
@@ -1785,10 +1663,7 @@ using alloc: Alloc<'_> {
                         }
                         PairElem::Var(v) => {
                             if find_bound_var(bound_vars.as_slice(), v).is_none() {
-                                return Err(EcsQueryError::UnboundVar {
-                                    var: TextHead::of(v),
-                                    span: term.span,
-                                });
+                                return Err(EcsQueryError::UnboundVar { var: TextHead::of(v), span: term.span });
                             }
                         }
                         PairElem::Wildcard | PairElem::Any => {}
@@ -1800,38 +1675,26 @@ using alloc: Alloc<'_> {
 
     if let Some(rel) = ast.group_by_rel {
         if rel != "Parent" && schema.lookup(rel).is_none() {
-            return Err(EcsQueryError::UnknownComponent {
-                name: TextHead::of(rel),
-                span: DslSpan::EMPTY,
-            });
+            return Err(EcsQueryError::UnknownComponent { name: TextHead::of(rel), span: DslSpan::EMPTY });
         }
     }
     if let Some(comp) = ast.order_by_comp {
         if schema.lookup(comp).is_none() {
-            return Err(EcsQueryError::UnknownComponent {
-                name: TextHead::of(comp),
-                span: DslSpan::EMPTY,
-            });
+            return Err(EcsQueryError::UnknownComponent { name: TextHead::of(comp), span: DslSpan::EMPTY });
         }
     }
 
     Ok(())
 }
 
-fn validate_traversable_rel(
-    schema: &EcsSchema,
-    rel: &str,
-    span: DslSpan,
-) -> Result<(), EcsQueryError> {
+fn validate_traversable_rel(schema: &EcsSchema, rel: &str, span: DslSpan) -> Result<(), EcsQueryError> {
     match schema.lookup(rel) {
         Some(EcsItemKind::Relation { traversable: true, .. }) => Ok(()),
-        Some(EcsItemKind::Relation { traversable: false, .. }) => {
-            Err(EcsQueryError::InvalidCascade {
-                relation: TextHead::of(rel),
-                reason: "relation is not marked `Traversable` in schema",
-                span,
-            })
-        }
+        Some(EcsItemKind::Relation { traversable: false, .. }) => Err(EcsQueryError::InvalidCascade {
+            relation: TextHead::of(rel),
+            reason: "relation is not marked `Traversable` in schema",
+            span,
+        }),
         Some(EcsItemKind::Component { .. } | EcsItemKind::Tag | EcsItemKind::Entity) => {
             Err(EcsQueryError::InvalidCascade {
                 relation: TextHead::of(rel),
@@ -1874,8 +1737,7 @@ pub fn synthesize_ecs_query_row(
     arena: &mut ComptimeTypeArena,
     schema: &EcsSchema,
     ast: &EcsQueryAst<'_>,
-) -> Result<SynthesizedEcsQueryRow, EcsQueryError>
-using alloc: Alloc<'_> {
+) -> Result<SynthesizedEcsQueryRow, EcsQueryError> using alloc: Alloc<'_> {
     // Strict read-only validation BEFORE mutating `arena`!
     validate_ecs_query(schema, ast)?;
 
@@ -1900,11 +1762,7 @@ using alloc: Alloc<'_> {
         };
 
         // Deduplicate repeated identical read-only `(subject, component)` fetches.
-        if seen_comp_fields
-            .as_slice()
-            .iter()
-            .any(|&(s, c)| s == term.subject && c == comp_name)
-        {
+        if seen_comp_fields.as_slice().iter().any(|&(s, c)| s == term.subject && c == comp_name) {
             continue;
         }
         seen_comp_fields.try_push((term.subject, comp_name))?;
@@ -1914,31 +1772,24 @@ using alloc: Alloc<'_> {
         let hi = name_buf.len();
 
         let optional = matches!(term.oper, TermOper::Optional | TermOper::Or);
-        planned
-            .try_push(PlannedRowField {
-                name_lo: lo,
-                name_hi: hi,
-                span: term.span,
-                kind: PlannedRowFieldKind::Component {
-                    type_key,
-                    rust_type,
-                    mutable: term.access.is_mutable(),
-                    optional,
-                },
-            })?;
+        planned.try_push(PlannedRowField {
+            name_lo: lo,
+            name_hi: hi,
+            span: term.span,
+            kind: PlannedRowFieldKind::Component { type_key, rust_type, mutable: term.access.is_mutable(), optional },
+        })?;
     }
 
     for var in bound_vars.as_slice() {
         let lo = name_buf.len();
         push_escaped_ident(&mut name_buf, var.name, "_var")?;
         let hi = name_buf.len();
-        planned
-            .try_push(PlannedRowField {
-                name_lo: lo,
-                name_hi: hi,
-                span: DslSpan::EMPTY,
-                kind: PlannedRowFieldKind::VarEntity,
-            })?;
+        planned.try_push(PlannedRowField {
+            name_lo: lo,
+            name_hi: hi,
+            span: DslSpan::EMPTY,
+            kind: PlannedRowFieldKind::VarEntity,
+        })?;
     }
 
     let buf_slice = name_buf.as_slice();
@@ -1960,10 +1811,7 @@ using alloc: Alloc<'_> {
                 .and_then(|bytes| core::str::from_utf8(bytes).ok())
                 .unwrap_or("");
             if prev_name == fname {
-                return Err(EcsQueryError::DuplicateRowField {
-                    field: TextHead::of(fname),
-                    span: field.span,
-                });
+                return Err(EcsQueryError::DuplicateRowField { field: TextHead::of(fname), span: field.span });
             }
         }
     }
@@ -2003,10 +1851,7 @@ using alloc: Alloc<'_> {
         &[schema_arg_ty],
         StructDesc::with_repr(descs.as_slice(), StructRepr::Rust),
     )?;
-    let row_key = arena
-        .get_synthesized_by_ty(row_ty)
-        .map(|entry| entry.key)
-        .unwrap_or(SynthesizedStructKey([0u8; 32]));
+    let row_key = arena.get_synthesized_by_ty(row_ty).map(|entry| entry.key).unwrap_or(SynthesizedStructKey([0u8; 32]));
 
     let Ok(field_count) = u32::try_from(descs.len()) else {
         return Err(EcsQueryError::AllocFailed);
@@ -2022,8 +1867,7 @@ fn push_component_field_name(
     out: &mut cap::Vec<u8>,
     subject: TermSubject<'_>,
     comp_name: &str,
-) -> Result<(), EcsQueryError>
-using alloc: Alloc<'_> {
+) -> Result<(), EcsQueryError> using alloc: Alloc<'_> {
     let start = out.len();
     match subject {
         TermSubject::This => {}
@@ -2042,11 +1886,7 @@ using alloc: Alloc<'_> {
     push_snake_bytes(out, short)?;
 
     // Escape Rust keywords (`type` -> `r#type`) or disambiguate un-escapable keywords (`self`).
-    let written = out
-        .as_slice()
-        .get(start..)
-        .and_then(|bytes| core::str::from_utf8(bytes).ok())
-        .unwrap_or("");
+    let written = out.as_slice().get(start..).and_then(|bytes| core::str::from_utf8(bytes).ok()).unwrap_or("");
     if matches!(written, "crate" | "self" | "Self" | "super" | "_") {
         out.try_extend_from_slice(b"_comp")?;
     } else if is_rust_keyword(written) {
@@ -2057,11 +1897,7 @@ using alloc: Alloc<'_> {
     Ok(())
 }
 
-fn push_escaped_ident(
-    out: &mut cap::Vec<u8>,
-    ident: &str,
-    unescapable_suffix: &str,
-) -> Result<(), EcsQueryError>
+fn push_escaped_ident(out: &mut cap::Vec<u8>, ident: &str, unescapable_suffix: &str) -> Result<(), EcsQueryError>
 using alloc: Alloc<'_> {
     if matches!(ident, "crate" | "self" | "Self" | "super" | "_") {
         out.try_extend_from_slice(ident.as_bytes())?;
@@ -2075,8 +1911,7 @@ using alloc: Alloc<'_> {
     Ok(())
 }
 
-fn push_snake_bytes(out: &mut cap::Vec<u8>, s: &str) -> Result<(), EcsQueryError>
-using alloc: Alloc<'_> {
+fn push_snake_bytes(out: &mut cap::Vec<u8>, s: &str) -> Result<(), EcsQueryError> using alloc: Alloc<'_> {
     let bytes = s.as_bytes();
     let mut prev: Option<u8> = None;
     for (i, &b) in bytes.iter().enumerate() {
@@ -2106,8 +1941,7 @@ pub fn format_ecs_row_type(
     arena: &ComptimeTypeArena,
     ty: ComptimeType,
     out: &mut cap::Vec<u8>,
-) -> Result<(), AllocFailure>
-using alloc: Alloc<'_> {
+) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     format_row_type_bounded(arena, ty, out, 0)
 }
 
@@ -2116,8 +1950,7 @@ fn format_row_type_bounded(
     ty: ComptimeType,
     out: &mut cap::Vec<u8>,
     depth: usize,
-) -> Result<(), AllocFailure>
-using alloc: Alloc<'_> {
+) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     if depth >= 32 {
         return out.try_extend_from_slice(b"...");
     }
@@ -2126,9 +1959,7 @@ using alloc: Alloc<'_> {
     };
     match kind {
         TypeExprKind::Primitive(p) => out.try_extend_from_slice(p.as_str().as_bytes()),
-        TypeExprKind::Named { name, .. } => {
-            out.try_extend_from_slice(arena.str_at(name).as_bytes())
-        }
+        TypeExprKind::Named { name, .. } => out.try_extend_from_slice(arena.str_at(name).as_bytes()),
         TypeExprKind::OptionOf(inner) => {
             out.try_extend_from_slice(b"Option<")?;
             format_row_type_bounded(arena, inner, out, depth + 1)?;
@@ -2189,8 +2020,7 @@ using alloc: Alloc<'_> {
     }
 }
 
-fn push_u64_decimal(out: &mut cap::Vec<u8>, mut v: u64) -> Result<(), AllocFailure>
-using alloc: Alloc<'_> {
+fn push_u64_decimal(out: &mut cap::Vec<u8>, mut v: u64) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     let mut digits = [b' '; 20];
     for slot in digits.iter_mut().rev() {
         // A decimal remainder fits in the low nibble of an ASCII digit.
@@ -2273,12 +2103,7 @@ impl fmt::Debug for EcsQueryPlan {
 impl EcsQueryPlan {
     #[inline]
     fn empty() -> Self {
-        Self {
-            steps: cap::Vec::new(),
-            cascade_rel: None,
-            var_names: cap::Vec::new(),
-            text: cap::Vec::new(),
-        }
+        Self { steps: cap::Vec::new(), cascade_rel: None, var_names: cap::Vec::new(), text: cap::Vec::new() }
     }
 
     /// Planned execution steps sorted from most selective / lowest cost to broadest.
@@ -2328,9 +2153,7 @@ fn term_uses_var(term: EcsQueryTerm<'_>) -> bool {
     }
     match term.pred {
         TermPred::Component(_) => false,
-        TermPred::Pair { rel, target } => {
-            matches!(rel, PairElem::Var(_)) || matches!(target, PairElem::Var(_))
-        }
+        TermPred::Pair { rel, target } => matches!(rel, PairElem::Var(_)) || matches!(target, PairElem::Var(_)),
     }
 }
 
@@ -2339,11 +2162,7 @@ fn classify_term_tier(schema: &EcsSchema, term: EcsQueryTerm<'_>) -> CostTier {
         TermOper::Optional => return CostTier::OptionalFetch,
         TermOper::Or => return CostTier::OrFilter,
         TermOper::Not => {
-            return if term_uses_var(term) {
-                CostTier::VarSubjectTerm
-            } else {
-                CostTier::NotFilter
-            };
+            return if term_uses_var(term) { CostTier::VarSubjectTerm } else { CostTier::NotFilter };
         }
         TermOper::And => {}
     }
@@ -2352,17 +2171,12 @@ fn classify_term_tier(schema: &EcsSchema, term: EcsQueryTerm<'_>) -> CostTier {
     // `VarSubjectTerm` predicates that read components from those bound variables.
     if let TermPred::Pair { rel, target } = term.pred {
         let has_var = matches!(rel, PairElem::Var(_)) || matches!(target, PairElem::Var(_));
-        let has_concrete =
-            matches!(rel, PairElem::Named(_)) || matches!(target, PairElem::Named(_));
-        let has_wild = matches!(rel, PairElem::Wildcard | PairElem::Any)
-            || matches!(target, PairElem::Wildcard | PairElem::Any);
+        let has_concrete = matches!(rel, PairElem::Named(_)) || matches!(target, PairElem::Named(_));
+        let has_wild =
+            matches!(rel, PairElem::Wildcard | PairElem::Any) || matches!(target, PairElem::Wildcard | PairElem::Any);
 
         return if has_var {
-            if has_concrete {
-                CostTier::BoundVarPairJoin
-            } else {
-                CostTier::OpenWildcardPair
-            }
+            if has_concrete { CostTier::BoundVarPairJoin } else { CostTier::OpenWildcardPair }
         } else if has_wild {
             CostTier::OpenWildcardPair
         } else {
@@ -2385,9 +2199,7 @@ fn classify_term_tier(schema: &EcsSchema, term: EcsQueryTerm<'_>) -> CostTier {
     match term.pred {
         TermPred::Component(name) => match schema.lookup(name) {
             Some(EcsItemKind::Component { .. }) => CostTier::RequiredComponent,
-            Some(EcsItemKind::Tag | EcsItemKind::Relation { .. } | EcsItemKind::Entity) | None => {
-                CostTier::RequiredTag
-            }
+            Some(EcsItemKind::Tag | EcsItemKind::Relation { .. } | EcsItemKind::Entity) | None => CostTier::RequiredTag,
         },
         TermPred::Pair { .. } => CostTier::ExactPairFilter,
     }
@@ -2409,10 +2221,7 @@ fn static_estimate_for_tier(tier: CostTier) -> (u32, u64) {
 }
 
 /// Validates `ast` against `schema` and constructs a deterministic cost-ordered [`EcsQueryPlan`].
-pub fn plan_ecs_query(
-    schema: &EcsSchema,
-    ast: &EcsQueryAst<'_>,
-) -> Result<EcsQueryPlan, EcsQueryError>
+pub fn plan_ecs_query(schema: &EcsSchema, ast: &EcsQueryAst<'_>) -> Result<EcsQueryPlan, EcsQueryError>
 using alloc: Alloc<'_> {
     plan_ecs_query_with_estimator(schema, ast, |_, tier| static_estimate_for_tier(tier))
 }
@@ -2483,25 +2292,13 @@ where
                         max_depth = d;
                     }
                 }
-                let tier = if uses_var || max_depth > 0 {
-                    CostTier::VarSubjectTerm
-                } else {
-                    CostTier::OrFilter
-                };
+                let tier = if uses_var || max_depth > 0 { CostTier::VarSubjectTerm } else { CostTier::OrFilter };
                 (start, tier, max_depth)
             }
         };
 
         let (estimated_tables, estimated_rows) = estimate(clause, tier);
-        plan.steps
-            .try_push(PlanStep {
-                clause_index,
-                term_index,
-                tier,
-                join_depth,
-                estimated_tables,
-                estimated_rows,
-            })?;
+        plan.steps.try_push(PlanStep { clause_index, term_index, tier, join_depth, estimated_tables, estimated_rows })?;
     }
 
     // Deterministic dependency-safe cost sort:
@@ -2552,18 +2349,8 @@ enum CompiledBranch {
         is_sparse_tag: Option<Entity>,
         is_sparse_pair: Option<(Entity, Option<Entity>)>,
     },
-    Pair {
-        subject: CompiledSubject,
-        rel: CompiledPairElem,
-        target: CompiledPairElem,
-        rel_is_sparse: bool,
-    },
-    Traverse {
-        subject: CompiledSubject,
-        cid: ComponentId,
-        rel: Entity,
-        include_self: bool,
-    },
+    Pair { subject: CompiledSubject, rel: CompiledPairElem, target: CompiledPairElem, rel_is_sparse: bool },
+    Traverse { subject: CompiledSubject, cid: ComponentId, rel: Entity, include_self: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2590,12 +2377,7 @@ enum CompiledOp {
         is_sparse_pair: Option<(Entity, Option<Entity>)>,
         is_transitive: bool,
     },
-    NotPair {
-        subject: CompiledSubject,
-        rel: CompiledPairElem,
-        target: CompiledPairElem,
-        rel_is_sparse: bool,
-    },
+    NotPair { subject: CompiledSubject, rel: CompiledPairElem, target: CompiledPairElem, rel_is_sparse: bool },
     RequireId {
         subject: CompiledSubject,
         id: Id,
@@ -2605,15 +2387,8 @@ enum CompiledOp {
         changed_only: bool,
         is_transitive: bool,
     },
-    BindPair {
-        subject: CompiledSubject,
-        binding: PairBinding,
-    },
-    OrGroup {
-        start: u32,
-        len: u32,
-        all_this_archetype: bool,
-    },
+    BindPair { subject: CompiledSubject, binding: PairBinding },
+    OrGroup { start: u32, len: u32, all_this_archetype: bool },
     TraverseComponent {
         subject: CompiledSubject,
         cid: ComponentId,
@@ -2863,8 +2638,7 @@ impl CachedDslQuery {
             if (self.compiled.include_prefabs || !table.has_id(Id::Tag(prefab_tag)))
                 && table_passes_static_steps(table, &self.compiled, wildcard)
             {
-                self.matched_tables
-                    .try_push(table.id())?;
+                self.matched_tables.try_push(table.id())?;
             }
             self.last_table_count = inspected;
         }
@@ -2889,30 +2663,19 @@ impl<C: crate::guarded::Release> DropWith<C> for CachedDslQuery {
     }
 }
 
-fn resolve_world_id(
-    world: &World<'_>,
-    name: &str,
-    span: DslSpan,
-) -> Result<(Id, Option<Entity>), EcsQueryError> {
+fn resolve_world_id(world: &World<'_>, name: &str, span: DslSpan) -> Result<(Id, Option<Entity>), EcsQueryError> {
     if let Some(cid) = world.component_id_by_name(name) {
         return Ok((Id::Component(cid), None));
     }
     if let Some(ent) = world.entity_by_name(name) {
-        let is_sparse = world.sparse_tag_members(ent).is_some()
-            || world.has_tag(ent, world.dont_fragment())?;
+        let is_sparse = world.sparse_tag_members(ent).is_some() || world.has_tag(ent, world.dont_fragment())?;
         return Ok((Id::Tag(ent), if is_sparse { Some(ent) } else { None }));
     }
     Err(EcsQueryError::UnknownComponent { name: TextHead::of(name), span })
 }
 
-fn resolve_world_entity(
-    world: &World<'_>,
-    name: &str,
-    span: DslSpan,
-) -> Result<Entity, EcsQueryError> {
-    world
-        .entity_by_name(name)
-        .ok_or_else(|| EcsQueryError::UnknownComponent { name: TextHead::of(name), span })
+fn resolve_world_entity(world: &World<'_>, name: &str, span: DslSpan) -> Result<Entity, EcsQueryError> {
+    world.entity_by_name(name).ok_or_else(|| EcsQueryError::UnknownComponent { name: TextHead::of(name), span })
 }
 
 fn live_cardinality_for_term(world: &World<'_>, term: EcsQueryTerm<'_>) -> (u32, u64) {
@@ -2964,11 +2727,8 @@ fn live_cardinality_for_term(world: &World<'_>, term: EcsQueryTerm<'_>) -> (u32,
 
 /// Parses, validates, cost-plans against live `world` archetype cardinalities, and compiles
 /// `dsl` into a zero-string-parsing [`CompiledEcsQuery`].
-pub fn compile_ecs_query(
-    world: &World<'_>,
-    dsl: &str,
-) -> Result<CompiledEcsQuery, EcsQueryError>
-using alloc: Alloc<'_> {
+pub fn compile_ecs_query(world: &World<'_>, dsl: &str) -> Result<CompiledEcsQuery, EcsQueryError> using alloc: Alloc<'_>
+{
     let schema = query_guard(EcsSchema::from_world(world)?, alloc);
     let ast = parse_ecs_query(dsl)?;
     let result = compile_parsed_ecs_query(world, &schema, &ast);
@@ -2982,8 +2742,7 @@ pub fn compile_ecs_query_with_row(
     world: &World<'_>,
     arena: &mut ComptimeTypeArena,
     dsl: &str,
-) -> Result<(CompiledEcsQuery, SynthesizedEcsQueryRow), EcsQueryError>
-using alloc: Alloc<'_> {
+) -> Result<(CompiledEcsQuery, SynthesizedEcsQueryRow), EcsQueryError> using alloc: Alloc<'_> {
     let schema = query_guard(EcsSchema::from_world(world)?, alloc);
     let ast = query_guard(parse_ecs_query(dsl)?, alloc);
     let row = synthesize_ecs_query_row(arena, &schema, &ast)?;
@@ -2995,18 +2754,14 @@ fn compile_parsed_ecs_query(
     world: &World<'_>,
     schema: &EcsSchema,
     ast: &EcsQueryAst<'_>,
-) -> Result<CompiledEcsQuery, EcsQueryError>
-using alloc: Alloc<'_> {
+) -> Result<CompiledEcsQuery, EcsQueryError> using alloc: Alloc<'_> {
     let plan = query_guard(
         plan_ecs_query_with_estimator(schema, ast, |clause, tier| match clause {
             EcsQueryClause::Single(idx) => match ast.terms().get(u32_to_usize(idx)) {
                 Some(&term)
                     if term.subject == TermSubject::This
                         && tier != CostTier::OptionalFetch
-                        && matches!(
-                            term.traversal,
-                            TermTraversal::SelfOnly | TermTraversal::Cascade { .. }
-                        ) =>
+                        && matches!(term.traversal, TermTraversal::SelfOnly | TermTraversal::Cascade { .. }) =>
                 {
                     live_cardinality_for_term(world, term)
                 }
@@ -3037,9 +2792,9 @@ using alloc: Alloc<'_> {
         }
     }
     if let Some(ob_comp) = ast.order_by_comp {
-        let cid = world.component_id_by_name(ob_comp).ok_or_else(|| {
-            EcsQueryError::UnknownComponent { name: TextHead::of(ob_comp), span: DslSpan::EMPTY }
-        })?;
+        let cid = world
+            .component_id_by_name(ob_comp)
+            .ok_or_else(|| EcsQueryError::UnknownComponent { name: TextHead::of(ob_comp), span: DslSpan::EMPTY })?;
         compiled.order_by_cid = Some(cid);
     }
 
@@ -3080,22 +2835,17 @@ using alloc: Alloc<'_> {
                                 compiled.traversed_slot_count = compiled
                                     .traversed_slot_count
                                     .checked_add(1)
-                                    .ok_or(EcsQueryError::TooManyTerms {
-                                        max: MAX_DSL_TERMS,
-                                        span: term.span,
-                                    })?;
+                                    .ok_or(EcsQueryError::TooManyTerms { max: MAX_DSL_TERMS, span: term.span })?;
 
                                 if term.oper != TermOper::Not && term.access.is_fetched() {
-                                    compiled
-                                        .accesses
-                                        .try_push(CompiledAccess {
-                                            subject,
-                                            cid,
-                                            can_read: term.access.is_read(),
-                                            can_write: false,
-                                            optional: term.oper == TermOper::Optional,
-                                            traversed_slot: Some(slot),
-                                        })?;
+                                    compiled.accesses.try_push(CompiledAccess {
+                                        subject,
+                                        cid,
+                                        can_read: term.access.is_read(),
+                                        can_write: false,
+                                        optional: term.oper == TermOper::Optional,
+                                        traversed_slot: Some(slot),
+                                    })?;
                                 }
 
                                 let mode = match term.oper {
@@ -3111,30 +2861,26 @@ using alloc: Alloc<'_> {
                                     mode,
                                     traversed_slot: slot,
                                 };
-                                compiled
-                                    .steps
-                                    .try_push(CompiledStep {
-                                        tier: step.tier,
-                                        join_depth: step.join_depth,
-                                        estimated_tables: step.estimated_tables,
-                                        estimated_rows: step.estimated_rows,
-                                        op,
-                                    })?;
+                                compiled.steps.try_push(CompiledStep {
+                                    tier: step.tier,
+                                    join_depth: step.join_depth,
+                                    estimated_tables: step.estimated_tables,
+                                    estimated_rows: step.estimated_rows,
+                                    op,
+                                })?;
                             }
                             TermTraversal::SelfOnly | TermTraversal::Cascade { .. } => {
                                 if let (Id::Component(cid), true) =
                                     (id, term.oper != TermOper::Not && term.access.is_fetched())
                                 {
-                                    compiled
-                                        .accesses
-                                        .try_push(CompiledAccess {
-                                            subject,
-                                            cid,
-                                            can_read: term.access.is_read(),
-                                            can_write: term.access.is_mutable(),
-                                            optional: term.oper == TermOper::Optional,
-                                            traversed_slot: None,
-                                        })?;
+                                    compiled.accesses.try_push(CompiledAccess {
+                                        subject,
+                                        cid,
+                                        can_read: term.access.is_read(),
+                                        can_write: term.access.is_mutable(),
+                                        optional: term.oper == TermOper::Optional,
+                                        traversed_slot: None,
+                                    })?;
                                 }
 
                                 let is_sparse_comp = match id {
@@ -3160,15 +2906,13 @@ using alloc: Alloc<'_> {
                                     },
                                     TermOper::Optional => CompiledOp::OptionalCheck,
                                 };
-                                compiled
-                                    .steps
-                                    .try_push(CompiledStep {
-                                        tier: step.tier,
-                                        join_depth: step.join_depth,
-                                        estimated_tables: step.estimated_tables,
-                                        estimated_rows: step.estimated_rows,
-                                        op,
-                                    })?;
+                                compiled.steps.try_push(CompiledStep {
+                                    tier: step.tier,
+                                    join_depth: step.join_depth,
+                                    estimated_tables: step.estimated_tables,
+                                    estimated_rows: step.estimated_rows,
+                                    op,
+                                })?;
                             }
                         }
                     }
@@ -3176,44 +2920,33 @@ using alloc: Alloc<'_> {
                         let c_rel = resolve_compiled_pair_elem(world, &compiled, rel, term.span)?;
                         let c_tgt = resolve_compiled_pair_elem(world, &compiled, target, term.span)?;
                         let (rel_is_sparse, rel_is_transitive) = match c_rel {
-                            CompiledPairElem::Concrete(r) => (
-                                world.is_sparse_rel(r),
-                                world.has_tag(r, transitive_tag)?,
-                            ),
-                            CompiledPairElem::Var(_)
-                            | CompiledPairElem::Wildcard
-                            | CompiledPairElem::Any => (true, false),
+                            CompiledPairElem::Concrete(r) => {
+                                (world.is_sparse_rel(r), world.has_tag(r, transitive_tag)?)
+                            }
+                            CompiledPairElem::Var(_) | CompiledPairElem::Wildcard | CompiledPairElem::Any => {
+                                (true, false)
+                            }
                         };
-                        let has_var = matches!(c_rel, CompiledPairElem::Var(_))
-                            || matches!(c_tgt, CompiledPairElem::Var(_));
-                        let has_star = matches!(c_rel, CompiledPairElem::Wildcard)
-                            || matches!(c_tgt, CompiledPairElem::Wildcard);
+                        let has_var =
+                            matches!(c_rel, CompiledPairElem::Var(_)) || matches!(c_tgt, CompiledPairElem::Var(_));
+                        let has_star =
+                            matches!(c_rel, CompiledPairElem::Wildcard) || matches!(c_tgt, CompiledPairElem::Wildcard);
                         // Suppress multiplicity ONLY when `_` is used without `*` or `$var`s.
-                        let any_only = (matches!(rel, PairElem::Any)
-                            || matches!(target, PairElem::Any))
-                            && !has_var
-                            && !has_star;
+                        let any_only =
+                            (matches!(rel, PairElem::Any) || matches!(target, PairElem::Any)) && !has_var && !has_star;
 
                         let op = match term.oper {
                             TermOper::Not => {
                                 if has_var {
-                                    CompiledOp::NotPair {
-                                        subject,
-                                        rel: c_rel,
-                                        target: c_tgt,
-                                        rel_is_sparse,
-                                    }
+                                    CompiledOp::NotPair { subject, rel: c_rel, target: c_tgt, rel_is_sparse }
                                 } else {
-                                    let (r_id, t_id, sp) =
-                                        pair_filter_id(c_rel, c_tgt, wildcard, rel_is_sparse);
+                                    let (r_id, t_id, sp) = pair_filter_id(c_rel, c_tgt, wildcard, rel_is_sparse);
                                     CompiledOp::NotId {
                                         subject,
                                         id: Id::Pair(r_id, t_id),
                                         is_sparse_tag: None,
                                         is_sparse_pair: sp,
-                                        is_transitive: rel_is_transitive
-                                            && r_id != wildcard
-                                            && t_id != wildcard,
+                                        is_transitive: rel_is_transitive && r_id != wildcard && t_id != wildcard,
                                     }
                                 }
                             }
@@ -3223,8 +2956,7 @@ using alloc: Alloc<'_> {
                                     || matches!(c_rel, CompiledPairElem::Any)
                                     || matches!(c_tgt, CompiledPairElem::Any);
                                 if !has_var && !has_wild {
-                                    let (r_id, t_id, sp) =
-                                        pair_filter_id(c_rel, c_tgt, wildcard, rel_is_sparse);
+                                    let (r_id, t_id, sp) = pair_filter_id(c_rel, c_tgt, wildcard, rel_is_sparse);
                                     CompiledOp::RequireId {
                                         subject,
                                         id: Id::Pair(r_id, t_id),
@@ -3232,33 +2964,24 @@ using alloc: Alloc<'_> {
                                         is_sparse_pair: sp,
                                         is_sparse_comp: false,
                                         changed_only: false,
-                                        is_transitive: rel_is_transitive
-                                            && r_id != wildcard
-                                            && t_id != wildcard,
+                                        is_transitive: rel_is_transitive && r_id != wildcard && t_id != wildcard,
                                     }
                                 } else {
                                     CompiledOp::BindPair {
                                         subject,
-                                        binding: PairBinding {
-                                            rel: c_rel,
-                                            target: c_tgt,
-                                            any_only,
-                                            rel_is_sparse,
-                                        },
+                                        binding: PairBinding { rel: c_rel, target: c_tgt, any_only, rel_is_sparse },
                                     }
                                 }
                             }
                         };
 
-                        compiled
-                            .steps
-                            .try_push(CompiledStep {
-                                tier: step.tier,
-                                join_depth: step.join_depth,
-                                estimated_tables: step.estimated_tables,
-                                estimated_rows: step.estimated_rows,
-                                op,
-                            })?;
+                        compiled.steps.try_push(CompiledStep {
+                            tier: step.tier,
+                            join_depth: step.join_depth,
+                            estimated_tables: step.estimated_tables,
+                            estimated_rows: step.estimated_rows,
+                            op,
+                        })?;
                     }
                 }
             }
@@ -3270,8 +2993,7 @@ using alloc: Alloc<'_> {
                 let mut all_this_archetype = true;
 
                 for &term in ast.clause_terms(clause) {
-                    let subject =
-                        resolve_compiled_subject(world, &compiled, term.subject, term.span)?;
+                    let subject = resolve_compiled_subject(world, &compiled, term.subject, term.span)?;
                     if subject != CompiledSubject::This {
                         all_this_archetype = false;
                     }
@@ -3286,16 +3008,14 @@ using alloc: Alloc<'_> {
                                     all_this_archetype = false;
                                 }
                                 if term.access.is_fetched() {
-                                    compiled
-                                        .accesses
-                                        .try_push(CompiledAccess {
-                                            subject,
-                                            cid,
-                                            can_read: true,
-                                            can_write: false,
-                                            optional: true,
-                                            traversed_slot: None,
-                                        })?;
+                                    compiled.accesses.try_push(CompiledAccess {
+                                        subject,
+                                        cid,
+                                        can_read: true,
+                                        can_write: false,
+                                        optional: true,
+                                        traversed_slot: None,
+                                    })?;
                                 }
                             }
                             let branch = match term.traversal {
@@ -3313,52 +3033,32 @@ using alloc: Alloc<'_> {
                                         subject,
                                         cid,
                                         rel: rel_ent,
-                                        include_self: matches!(
-                                            term.traversal,
-                                            TermTraversal::SelfUp { .. }
-                                        ),
+                                        include_self: matches!(term.traversal, TermTraversal::SelfUp { .. }),
                                     }
                                 }
                                 TermTraversal::SelfOnly | TermTraversal::Cascade { .. } => {
-                                    CompiledBranch::Id {
-                                        subject,
-                                        id,
-                                        is_sparse_tag: sparse_tag,
-                                        is_sparse_pair: None,
-                                    }
+                                    CompiledBranch::Id { subject, id, is_sparse_tag: sparse_tag, is_sparse_pair: None }
                                 }
                             };
-                            compiled
-                                .or_branches
-                                .try_push(branch)?;
+                            compiled.or_branches.try_push(branch)?;
                             len = len.saturating_add(1);
                         }
                         TermPred::Pair { rel, target } => {
-                            let c_rel =
-                                resolve_compiled_pair_elem(world, &compiled, rel, term.span)?;
-                            let c_tgt =
-                                resolve_compiled_pair_elem(world, &compiled, target, term.span)?;
+                            let c_rel = resolve_compiled_pair_elem(world, &compiled, rel, term.span)?;
+                            let c_tgt = resolve_compiled_pair_elem(world, &compiled, target, term.span)?;
                             let rel_is_sparse = match c_rel {
                                 CompiledPairElem::Concrete(r) => world.is_sparse_rel(r),
-                                CompiledPairElem::Var(_)
-                                | CompiledPairElem::Wildcard
-                                | CompiledPairElem::Any => true,
+                                CompiledPairElem::Var(_) | CompiledPairElem::Wildcard | CompiledPairElem::Any => true,
                             };
-                            let has_var_elem = matches!(c_rel, CompiledPairElem::Var(_))
-                                || matches!(c_tgt, CompiledPairElem::Var(_));
+                            let has_var_elem =
+                                matches!(c_rel, CompiledPairElem::Var(_)) || matches!(c_tgt, CompiledPairElem::Var(_));
                             if rel_is_sparse || has_var_elem {
                                 all_this_archetype = false;
                             }
                             let branch = if has_var_elem {
-                                CompiledBranch::Pair {
-                                    subject,
-                                    rel: c_rel,
-                                    target: c_tgt,
-                                    rel_is_sparse,
-                                }
+                                CompiledBranch::Pair { subject, rel: c_rel, target: c_tgt, rel_is_sparse }
                             } else {
-                                let (r_id, t_id, sp) =
-                                    pair_filter_id(c_rel, c_tgt, wildcard, rel_is_sparse);
+                                let (r_id, t_id, sp) = pair_filter_id(c_rel, c_tgt, wildcard, rel_is_sparse);
                                 CompiledBranch::Id {
                                     subject,
                                     id: Id::Pair(r_id, t_id),
@@ -3366,23 +3066,19 @@ using alloc: Alloc<'_> {
                                     is_sparse_pair: sp,
                                 }
                             };
-                            compiled
-                                .or_branches
-                                .try_push(branch)?;
+                            compiled.or_branches.try_push(branch)?;
                             len = len.saturating_add(1);
                         }
                     }
                 }
 
-                compiled
-                    .steps
-                    .try_push(CompiledStep {
-                        tier: step.tier,
-                        join_depth: step.join_depth,
-                        estimated_tables: step.estimated_tables,
-                        estimated_rows: step.estimated_rows,
-                        op: CompiledOp::OrGroup { start, len, all_this_archetype },
-                    })?;
+                compiled.steps.try_push(CompiledStep {
+                    tier: step.tier,
+                    join_depth: step.join_depth,
+                    estimated_tables: step.estimated_tables,
+                    estimated_rows: step.estimated_rows,
+                    op: CompiledOp::OrGroup { start, len, all_this_archetype },
+                })?;
             }
         }
     }
@@ -3409,9 +3105,7 @@ fn pair_filter_id(
             CompiledPairElem::Concrete(r) => {
                 let tgt = match target {
                     CompiledPairElem::Concrete(t) => Some(t),
-                    CompiledPairElem::Var(_)
-                    | CompiledPairElem::Wildcard
-                    | CompiledPairElem::Any => None,
+                    CompiledPairElem::Var(_) | CompiledPairElem::Wildcard | CompiledPairElem::Any => None,
                 };
                 Some((r, tgt))
             }
@@ -3432,17 +3126,14 @@ fn resolve_compiled_subject(
     match subject {
         TermSubject::This => Ok(CompiledSubject::This),
         TermSubject::Var(name) => {
-            let idx = compiled
-                .var_index(name)
-                .ok_or_else(|| EcsQueryError::UnboundVar { var: TextHead::of(name), span })?;
+            let idx =
+                compiled.var_index(name).ok_or_else(|| EcsQueryError::UnboundVar { var: TextHead::of(name), span })?;
             let Ok(slot) = u16::try_from(idx) else {
                 return Err(EcsQueryError::TooManyVars { max: MAX_DSL_VARS, span });
             };
             Ok(CompiledSubject::Var(slot))
         }
-        TermSubject::Entity(name) => {
-            Ok(CompiledSubject::Entity(resolve_world_entity(world, name, span)?))
-        }
+        TermSubject::Entity(name) => Ok(CompiledSubject::Entity(resolve_world_entity(world, name, span)?)),
     }
 }
 
@@ -3453,13 +3144,10 @@ fn resolve_compiled_pair_elem(
     span: DslSpan,
 ) -> Result<CompiledPairElem, EcsQueryError> {
     match elem {
-        PairElem::Named(name) => {
-            Ok(CompiledPairElem::Concrete(resolve_world_entity(world, name, span)?))
-        }
+        PairElem::Named(name) => Ok(CompiledPairElem::Concrete(resolve_world_entity(world, name, span)?)),
         PairElem::Var(name) => {
-            let idx = compiled
-                .var_index(name)
-                .ok_or_else(|| EcsQueryError::UnboundVar { var: TextHead::of(name), span })?;
+            let idx =
+                compiled.var_index(name).ok_or_else(|| EcsQueryError::UnboundVar { var: TextHead::of(name), span })?;
             let Ok(slot) = u16::try_from(idx) else {
                 return Err(EcsQueryError::TooManyVars { max: MAX_DSL_VARS, span });
             };
@@ -3522,31 +3210,21 @@ impl<'a> DslRow<'_, 'a> {
     }
 
     fn find_access(&self, subject: CompiledSubject, cid: ComponentId) -> Option<CompiledAccess> {
-        self.compiled
-            .accesses
-            .as_slice()
-            .iter()
-            .copied()
-            .find(|a| a.subject == subject && a.cid == cid)
+        self.compiled.accesses.as_slice().iter().copied().find(|a| a.subject == subject && a.cid == cid)
     }
 
     fn component_id<T: 'static>(&self) -> Result<ComponentId, EcsError> {
         self.world.component_id::<T>().ok_or(EcsError::MissingComponent(ComponentId(u32::MAX)))
     }
 
-    fn read_component<T: 'static>(
-        &self,
-        cid: ComponentId,
-        subject: CompiledSubject,
-    ) -> Result<Option<&T>, EcsError> {
+    fn read_component<T: 'static>(&self, cid: ComponentId, subject: CompiledSubject) -> Result<Option<&T>, EcsError> {
         let access = self
             .find_access(subject, cid)
             .filter(|a| a.can_read)
             .ok_or(EcsError::ConflictingAccess { id: Id::Component(cid) })?;
         let target = match (subject, access.traversed_slot) {
             (CompiledSubject::This, Some(slot)) => self.traversed.get(usize::from(slot)).copied(),
-            (CompiledSubject::This, None)
-            | (CompiledSubject::Var(_) | CompiledSubject::Entity(_), _) => {
+            (CompiledSubject::This, None) | (CompiledSubject::Var(_) | CompiledSubject::Entity(_), _) => {
                 resolve_live_subject(self.entity, subject, self.vars)
             }
         };
@@ -3557,7 +3235,8 @@ impl<'a> DslRow<'_, 'a> {
     }
 
     fn var_subject(&self, name: &str, cid: ComponentId) -> Result<CompiledSubject, EcsError> {
-        self.compiled.var_index(name)
+        self.compiled
+            .var_index(name)
             .and_then(|idx| u16::try_from(idx).ok())
             .map(CompiledSubject::Var)
             .ok_or(EcsError::ConflictingAccess { id: Id::Component(cid) })
@@ -3599,8 +3278,7 @@ impl<'a> DslRow<'_, 'a> {
     /// ancestor when declared with a traversal modifier).
     pub fn get<T: 'static>(&self) -> Result<&T, EcsError> {
         let cid = self.component_id::<T>()?;
-        self.read_component::<T>(cid, CompiledSubject::This)?
-            .ok_or(EcsError::MissingComponent(cid))
+        self.read_component::<T>(cid, CompiledSubject::This)?.ok_or(EcsError::MissingComponent(cid))
     }
 
     /// Borrow an optional (or `||`-branch) readable component `T` on `$this` (or its resolved
@@ -3685,14 +3363,12 @@ const _: () = assert!(core::mem::size_of::<MatchedRow>() == 40);
 impl<'a> World<'a> {
     /// Compile a Flecs 4.2 query DSL string once against this world's live archetype tables.
     #[inline]
-    pub fn compile_dsl_query(&self, dsl: &str) -> Result<CompiledEcsQuery, EcsQueryError>
-    using alloc: Alloc<'_> {
+    pub fn compile_dsl_query(&self, dsl: &str) -> Result<CompiledEcsQuery, EcsQueryError> using alloc: Alloc<'_> {
         compile_ecs_query(self, dsl)
     }
 
     /// Compile and incrementally cache a Flecs 4.2 query DSL string against this world.
-    pub fn compile_cached_dsl_query(&self, dsl: &str) -> Result<CachedDslQuery, EcsQueryError>
-    using alloc: Alloc<'_> {
+    pub fn compile_cached_dsl_query(&self, dsl: &str) -> Result<CachedDslQuery, EcsQueryError> using alloc: Alloc<'_> {
         let compiled = compile_ecs_query(self, dsl)?;
         let mut cached = CachedDslQuery {
             compiled,
@@ -3725,23 +3401,15 @@ impl<'a> World<'a> {
 
     /// Execute a cached [`CachedDslQuery`] incrementally against this world, syncing only newly
     /// created archetype tables and advancing `last_exec_tick` for `changed(Comp)` terms.
-    pub fn exec_cached_dsl_query<F>(
-        &mut self,
-        cached: &mut CachedDslQuery,
-        f: F,
-    ) -> Result<usize, EcsQueryError>
+    pub fn exec_cached_dsl_query<F>(&mut self, cached: &mut CachedDslQuery, f: F) -> Result<usize, EcsQueryError>
     using alloc: Alloc<'_>
     where
         F: FnMut(&mut DslRow<'_, 'a>) -> Result<(), EcsError>,
     {
         cached.sync(self)?;
         let since = cached.last_exec_tick;
-        let res = self.exec_compiled_query_on_tables(
-            &cached.compiled,
-            Some(cached.matched_tables.as_slice()),
-            since,
-            f,
-        );
+        let res =
+            self.exec_compiled_query_on_tables(&cached.compiled, Some(cached.matched_tables.as_slice()), since, f);
         if res.is_ok() {
             cached.last_exec_tick = self.tick();
             cached.restore_epoch = Some(self.restore_epoch);
@@ -3753,11 +3421,7 @@ impl<'a> World<'a> {
     /// parsing, invoking `f` for every matched row.
     ///
     /// Returns the number of matched rows visited.
-    pub fn exec_compiled_query<F>(
-        &mut self,
-        compiled: &CompiledEcsQuery,
-        f: F,
-    ) -> Result<usize, EcsQueryError>
+    pub fn exec_compiled_query<F>(&mut self, compiled: &CompiledEcsQuery, f: F) -> Result<usize, EcsQueryError>
     using alloc: Alloc<'_>
     where
         F: FnMut(&mut DslRow<'_, 'a>) -> Result<(), EcsError>,
@@ -3792,11 +3456,7 @@ impl<'a> World<'a> {
 
         let wildcard = self.wildcard();
         let prefab_tag = self.prefab();
-        let sparse_prefabs = if compiled.include_prefabs {
-            None
-        } else {
-            self.sparse_tag_members(prefab_tag)
-        };
+        let sparse_prefabs = if compiled.include_prefabs { None } else { self.sparse_tag_members(prefab_tag) };
 
         let table_count = match cached_tables {
             Some(ids) => ids.len(),
@@ -3871,15 +3531,8 @@ impl<'a> World<'a> {
                                 next_trav.try_extend_from_slice(frame_t)?;
                                 next_frame_count = next_frame(next_frame_count)?;
                             }
-                            CompiledOp::NotId {
-                                subject,
-                                id,
-                                is_sparse_tag,
-                                is_sparse_pair,
-                                is_transitive,
-                            } => {
-                                let Some(subj_ent) = resolve_live_subject(entity, subject, frame_v)
-                                else {
+                            CompiledOp::NotId { subject, id, is_sparse_tag, is_sparse_pair, is_transitive } => {
+                                let Some(subj_ent) = resolve_live_subject(entity, subject, frame_v) else {
                                     continue;
                                 };
                                 if !entity_matches_id_full(
@@ -3896,23 +3549,14 @@ impl<'a> World<'a> {
                                     next_frame_count = next_frame(next_frame_count)?;
                                 }
                             }
-                            CompiledOp::NotPair {
-                                subject,
-                                rel,
-                                target,
-                                rel_is_sparse,
-                            } => {
-                                let Some(subj_ent) = resolve_live_subject(entity, subject, frame_v)
-                                else {
+                            CompiledOp::NotPair { subject, rel, target, rel_is_sparse } => {
+                                let Some(subj_ent) = resolve_live_subject(entity, subject, frame_v) else {
                                     continue;
                                 };
-                                let Some(r_id) = resolve_pair_filter_elem(rel, frame_v, wildcard)
-                                else {
+                                let Some(r_id) = resolve_pair_filter_elem(rel, frame_v, wildcard) else {
                                     continue;
                                 };
-                                let Some(t_id) =
-                                    resolve_pair_filter_elem(target, frame_v, wildcard)
-                                else {
+                                let Some(t_id) = resolve_pair_filter_elem(target, frame_v, wildcard) else {
                                     continue;
                                 };
                                 let sparse_pair = if rel_is_sparse && r_id != wildcard {
@@ -3943,8 +3587,7 @@ impl<'a> World<'a> {
                                 changed_only,
                                 is_transitive,
                             } => {
-                                let Some(subj_ent) = resolve_live_subject(entity, subject, frame_v)
-                                else {
+                                let Some(subj_ent) = resolve_live_subject(entity, subject, frame_v) else {
                                     continue;
                                 };
                                 let matched_id = if is_sparse_comp {
@@ -3952,8 +3595,7 @@ impl<'a> World<'a> {
                                         Id::Component(cid) => {
                                             self.has_sparse_comp(subj_ent, cid)
                                                 && (!changed_only
-                                                    || self.sparse_comp_changed_tick(subj_ent, cid)
-                                                        > changed_since)
+                                                    || self.sparse_comp_changed_tick(subj_ent, cid) > changed_since)
                                         }
                                         Id::Tag(_) | Id::Pair(_, _) => false,
                                     }
@@ -3986,8 +3628,7 @@ impl<'a> World<'a> {
                                 }
                             }
                             CompiledOp::BindPair { subject, binding } => {
-                                let Some(subj_ent) = resolve_live_subject(entity, subject, frame_v)
-                                else {
+                                let Some(subj_ent) = resolve_live_subject(entity, subject, frame_v) else {
                                     continue;
                                 };
                                 next_frame_count = eval_bind_pair_step(
@@ -4003,11 +3644,7 @@ impl<'a> World<'a> {
                             CompiledOp::OrGroup { start, len, .. } => {
                                 let lo = u32_to_usize(start);
                                 let hi = lo.saturating_add(u32_to_usize(len));
-                                let branches = compiled
-                                    .or_branches
-                                    .as_slice()
-                                    .get(lo..hi)
-                                    .unwrap_or(&[]);
+                                let branches = compiled.or_branches.as_slice().get(lo..hi).unwrap_or(&[]);
                                 let mut any_ok = false;
                                 for &branch in branches {
                                     if eval_or_branch(self, entity, branch, frame_v, wildcard)? {
@@ -4021,25 +3658,11 @@ impl<'a> World<'a> {
                                     next_frame_count = next_frame(next_frame_count)?;
                                 }
                             }
-                            CompiledOp::TraverseComponent {
-                                subject,
-                                cid,
-                                rel,
-                                include_self,
-                                mode,
-                                traversed_slot,
-                            } => {
-                                let Some(subj_ent) = resolve_live_subject(entity, subject, frame_v)
-                                else {
+                            CompiledOp::TraverseComponent { subject, cid, rel, include_self, mode, traversed_slot } => {
+                                let Some(subj_ent) = resolve_live_subject(entity, subject, frame_v) else {
                                     continue;
                                 };
-                                let found = find_component_up(
-                                    self,
-                                    subj_ent,
-                                    cid,
-                                    rel,
-                                    include_self,
-                                )?;
+                                let found = find_component_up(self, subj_ent, cid, rel, include_self)?;
                                 let keep = match mode {
                                     TraverseMode::Required => found.is_some(),
                                     TraverseMode::Optional => true,
@@ -4051,8 +3674,8 @@ impl<'a> World<'a> {
                                 next_vars.try_extend_from_slice(frame_v)?;
                                 let out_t_start = next_trav.len();
                                 next_trav.try_extend_from_slice(frame_t)?;
-                                if let Some(slot) = next_trav
-                                    .get_mut(out_t_start.saturating_add(usize::from(traversed_slot)))
+                                if let Some(slot) =
+                                    next_trav.get_mut(out_t_start.saturating_add(usize::from(traversed_slot)))
                                 {
                                     *slot = found.unwrap_or(Entity::NULL);
                                 }
@@ -4083,19 +3706,16 @@ impl<'a> World<'a> {
                         u32::try_from(matched_rows.len()).map_err(|_| EcsQueryError::AllocFailed)?
                     };
 
-                    matched_vars.try_extend_from_slice(
-                        cur_vars.as_slice().get(v_lo..v_hi).ok_or(EcsQueryError::AllocFailed)?,
-                    )?;
-                    matched_traversed.try_extend_from_slice(
-                        cur_trav.as_slice().get(t_lo..t_hi).ok_or(EcsQueryError::AllocFailed)?,
-                    )?;
+                    matched_vars
+                        .try_extend_from_slice(cur_vars.as_slice().get(v_lo..v_hi).ok_or(EcsQueryError::AllocFailed)?)?;
+                    matched_traversed
+                        .try_extend_from_slice(cur_trav.as_slice().get(t_lo..t_hi).ok_or(EcsQueryError::AllocFailed)?)?;
 
                     let cascade_depth = match compiled.cascade_rel {
                         Some(rel) => {
                             let depth = self.hierarchy_depth(entity, rel, &mut depths, MAX_TRAVERSAL_DEPTH)?;
-                            u16::try_from(depth).map_err(|_| EcsError::TraversalBoundExceeded {
-                                limit: MAX_TRAVERSAL_DEPTH,
-                            })?
+                            u16::try_from(depth)
+                                .map_err(|_| EcsError::TraversalBoundExceeded { limit: MAX_TRAVERSAL_DEPTH })?
                         }
                         None => 0,
                     };
@@ -4119,14 +3739,7 @@ impl<'a> World<'a> {
                         None => 0,
                     };
 
-                    matched_rows
-                        .try_push(MatchedRow {
-                            entity,
-                            group_id,
-                            frame,
-                            cascade_depth,
-                            order_tick,
-                        })?;
+                    matched_rows.try_push(MatchedRow { entity, group_id, frame, cascade_depth, order_tick })?;
                 }
             }
         }
@@ -4158,14 +3771,8 @@ impl<'a> World<'a> {
             let t_hi = t_lo.saturating_add(trav_count);
             let vars = matched_vars.as_slice().get(v_lo..v_hi).unwrap_or(&[]);
             let traversed = matched_traversed.as_slice().get(t_lo..t_hi).unwrap_or(&[]);
-            let mut row = DslRow {
-                world: self,
-                compiled,
-                entity: row_meta.entity,
-                group_id: row_meta.group_id,
-                vars,
-                traversed,
-            };
+            let mut row =
+                DslRow { world: self, compiled, entity: row_meta.entity, group_id: row_meta.group_id, vars, traversed };
             f(&mut row)?;
         }
 
@@ -4173,11 +3780,7 @@ impl<'a> World<'a> {
     }
 }
 
-fn table_passes_static_steps(
-    table: &super::table::Table<'_>,
-    compiled: &CompiledEcsQuery,
-    wildcard: Entity,
-) -> bool {
+fn table_passes_static_steps(table: &super::table::Table<'_>, compiled: &CompiledEcsQuery, wildcard: Entity) -> bool {
     for step in compiled.steps() {
         match step.op {
             CompiledOp::NotId {
@@ -4207,18 +3810,11 @@ fn table_passes_static_steps(
             }
             CompiledOp::BindPair {
                 subject: CompiledSubject::This,
-                binding: PairBinding {
-                    rel: CompiledPairElem::Concrete(rel_ent),
-                    target,
-                    rel_is_sparse: false,
-                    ..
-                },
+                binding: PairBinding { rel: CompiledPairElem::Concrete(rel_ent), target, rel_is_sparse: false, .. },
             } => {
                 let tgt_pat = match target {
                     CompiledPairElem::Concrete(t) => t,
-                    CompiledPairElem::Var(_)
-                    | CompiledPairElem::Wildcard
-                    | CompiledPairElem::Any => wildcard,
+                    CompiledPairElem::Var(_) | CompiledPairElem::Wildcard | CompiledPairElem::Any => wildcard,
                 };
                 if !table.matches_id_pattern(Id::Pair(rel_ent, tgt_pat), wildcard) {
                     return false;
@@ -4313,11 +3909,7 @@ fn row_passes_toggle_and_changed(
 }
 
 #[inline]
-fn resolve_live_subject(
-    this_entity: Entity,
-    subject: CompiledSubject,
-    frame_v: &[Entity],
-) -> Option<Entity> {
+fn resolve_live_subject(this_entity: Entity, subject: CompiledSubject, frame_v: &[Entity]) -> Option<Entity> {
     match subject {
         CompiledSubject::This => Some(this_entity),
         CompiledSubject::Var(slot) => {
@@ -4329,11 +3921,7 @@ fn resolve_live_subject(
 }
 
 #[inline]
-fn resolve_pair_filter_elem(
-    elem: CompiledPairElem,
-    frame_v: &[Entity],
-    wildcard: Entity,
-) -> Option<Entity> {
+fn resolve_pair_filter_elem(elem: CompiledPairElem, frame_v: &[Entity], wildcard: Entity) -> Option<Entity> {
     match elem {
         CompiledPairElem::Concrete(e) => Some(e),
         CompiledPairElem::Var(slot) => {
@@ -4352,8 +3940,7 @@ fn entity_matches_id_full(
     is_sparse_pair: Option<(Entity, Option<Entity>)>,
     is_transitive: bool,
     wildcard: Entity,
-) -> Result<bool, EcsQueryError>
-using alloc: Alloc<'_> {
+) -> Result<bool, EcsQueryError> using alloc: Alloc<'_> {
     let (tid, row) = world.entity_table(entity)?;
     if let Id::Component(cid) = id {
         if world.is_sparse_comp(cid) {
@@ -4389,8 +3976,7 @@ fn eval_or_branch(
     branch: CompiledBranch,
     frame_v: &[Entity],
     wildcard: Entity,
-) -> Result<bool, EcsQueryError>
-using alloc: Alloc<'_> {
+) -> Result<bool, EcsQueryError> using alloc: Alloc<'_> {
     match branch {
         CompiledBranch::Id { subject, id, is_sparse_tag, is_sparse_pair } => {
             let Some(subj) = resolve_live_subject(this_entity, subject, frame_v) else {
@@ -4413,15 +3999,7 @@ using alloc: Alloc<'_> {
             } else {
                 None
             };
-            entity_matches_id_full(
-                world,
-                subj,
-                Id::Pair(r_id, t_id),
-                None,
-                sparse_pair,
-                false,
-                wildcard,
-            )
+            entity_matches_id_full(world, subj, Id::Pair(r_id, t_id), None, sparse_pair, false, wildcard)
         }
         CompiledBranch::Traverse { subject, cid, rel, include_self } => {
             let Some(subj) = resolve_live_subject(this_entity, subject, frame_v) else {
@@ -4434,9 +4012,7 @@ using alloc: Alloc<'_> {
 
 fn next_frame(count: usize) -> Result<usize, EcsQueryError> {
     if count >= MAX_DSL_MATCH_FRAMES {
-        return Err(EcsQueryError::Ecs(EcsError::TraversalBoundExceeded {
-            limit: MAX_DSL_MATCH_FRAMES,
-        }));
+        return Err(EcsQueryError::Ecs(EcsError::TraversalBoundExceeded { limit: MAX_DSL_MATCH_FRAMES }));
     }
     Ok(count + 1)
 }
@@ -4450,8 +4026,7 @@ fn eval_bind_pair_step(
     (frame_v, frame_t): (&[Entity], &[Entity]),
     next_vars: &mut cap::Vec<Entity>,
     next_trav: &mut cap::Vec<Entity>,
-) -> Result<usize, EcsQueryError>
-using alloc: Alloc<'_> {
+) -> Result<usize, EcsQueryError> using alloc: Alloc<'_> {
     let PairBinding { rel: rel_elem, target: target_elem, any_only, rel_is_sparse } = binding;
     let (tid, _) = world.entity_table(subject)?;
     let table = world.table(tid)?;
@@ -4559,8 +4134,7 @@ fn find_component_up(
     cid: ComponentId,
     rel: Entity,
     include_self: bool,
-) -> Result<Option<Entity>, EcsQueryError>
-using alloc: Alloc<'_> {
+) -> Result<Option<Entity>, EcsQueryError> using alloc: Alloc<'_> {
     let mut queue = query_guard(cap::Vec::<Entity>::new(), alloc);
     let mut visited = query_guard(blaze_own::cap::BTreeSet::new(), alloc);
     visited.try_insert(start).map_err(|r| EcsError::Alloc(r.why))?;
@@ -4607,9 +4181,9 @@ mod tests {
     use blaze_own::{Alloc, LinearGuard, testing::heap};
 
     use super::{
-        CostTier, EcsQueryError, EcsSchema, PairElem, TermAccess, TermOper, TermPred, TermSubject,
-        TermTraversal, compile_ecs_query, compile_ecs_query_with_row, format_ecs_row_type,
-        parse_ecs_query, plan_ecs_query, query_guard, synthesize_ecs_query_row, validate_ecs_query,
+        CostTier, EcsQueryError, EcsSchema, PairElem, TermAccess, TermOper, TermPred, TermSubject, TermTraversal,
+        compile_ecs_query, compile_ecs_query_with_row, format_ecs_row_type, parse_ecs_query, plan_ecs_query,
+        query_guard, synthesize_ecs_query_row, validate_ecs_query,
     };
     use crate::{EcsError, Entity, Id, World};
 
@@ -4720,22 +4294,10 @@ mod tests {
             assert_eq!(t[6].traversal, TermTraversal::Up { rel: "ChildOf" });
             assert_eq!(t[7].traversal, TermTraversal::Cascade { rel: "ChildOf" });
             assert_eq!(t[8].traversal, TermTraversal::SelfUp { rel: "IsA" });
-            assert_eq!(
-                t[9].pred,
-                TermPred::Pair { rel: PairElem::Named("ChildOf"), target: PairElem::Var("parent") }
-            );
-            assert_eq!(
-                t[10].pred,
-                TermPred::Pair { rel: PairElem::Named("Likes"), target: PairElem::Named("Bob") }
-            );
-            assert_eq!(
-                t[11].pred,
-                TermPred::Pair { rel: PairElem::Named("Eats"), target: PairElem::Wildcard }
-            );
-            assert_eq!(
-                t[12].pred,
-                TermPred::Pair { rel: PairElem::Named("IsA"), target: PairElem::Any }
-            );
+            assert_eq!(t[9].pred, TermPred::Pair { rel: PairElem::Named("ChildOf"), target: PairElem::Var("parent") });
+            assert_eq!(t[10].pred, TermPred::Pair { rel: PairElem::Named("Likes"), target: PairElem::Named("Bob") });
+            assert_eq!(t[11].pred, TermPred::Pair { rel: PairElem::Named("Eats"), target: PairElem::Wildcard });
+            assert_eq!(t[12].pred, TermPred::Pair { rel: PairElem::Named("IsA"), target: PairElem::Any });
             assert_eq!(t[13].subject, TermSubject::Var("parent"));
             assert_eq!(t[13].pred, TermPred::Component("Position"));
             assert_eq!(t[14].oper, TermOper::Or);
@@ -4751,9 +4313,12 @@ mod tests {
             let schema = query_guard(demo_schema()?, alloc);
             let mut arena = query_guard(ComptimeTypeArena::new(), alloc);
 
-            let q1 = query_guard(parse_ecs_query(
-                "[in] Position, [inout] Velocity, !Disabled, [none] Active, ?Health, (ChildOf, $parent)",
-            )?, alloc);
+            let q1 = query_guard(
+                parse_ecs_query(
+                    "[in] Position, [inout] Velocity, !Disabled, [none] Active, ?Health, (ChildOf, $parent)",
+                )?,
+                alloc,
+            );
             let row1 = synthesize_ecs_query_row(&mut arena, &schema, &q1)?;
 
             assert_eq!(row1.field_count, 4);
@@ -4770,27 +4335,18 @@ mod tests {
             // 0: `position: &Position`
             assert_eq!(arena.str_at(fields[0].name), "position");
             assert_eq!(fields[0].vis, FieldVis::Pub);
-            assert!(matches!(
-                arena.kind_of(fields[0].ty),
-                Some(TypeExprKind::RefOf { mutable: false, .. })
-            ));
+            assert!(matches!(arena.kind_of(fields[0].ty), Some(TypeExprKind::RefOf { mutable: false, .. })));
 
             // 1: `velocity: &mut Velocity`
             assert_eq!(arena.str_at(fields[1].name), "velocity");
-            assert!(matches!(
-                arena.kind_of(fields[1].ty),
-                Some(TypeExprKind::RefOf { mutable: true, .. })
-            ));
+            assert!(matches!(arena.kind_of(fields[1].ty), Some(TypeExprKind::RefOf { mutable: true, .. })));
 
             // 2: `health: Option<&Health>`
             assert_eq!(arena.str_at(fields[2].name), "health");
             let Some(TypeExprKind::OptionOf(inner_health)) = arena.kind_of(fields[2].ty) else {
                 panic!("expected Option<&Health>");
             };
-            assert!(matches!(
-                arena.kind_of(inner_health),
-                Some(TypeExprKind::RefOf { mutable: false, .. })
-            ));
+            assert!(matches!(arena.kind_of(inner_health), Some(TypeExprKind::RefOf { mutable: false, .. })));
 
             // 3: `parent: Entity` (`!Disabled` and `[none] Active` omitted — zero dead fields!)
             assert_eq!(arena.str_at(fields[3].name), "parent");
@@ -4805,9 +4361,12 @@ mod tests {
 
             // Reformatted equivalent query (using `&Position`, `mut Velocity`, comments & newlines)
             // MUST hit the exact SynthesizedStructKey cache (Rule 23: cache_hits increments!).
-            let q2 = query_guard(parse_ecs_query(
-                "# physics step\n&Position,\n mut Velocity,\n !Disabled,\n ?Health,\n (ChildOf, $parent),",
-            )?, alloc);
+            let q2 = query_guard(
+                parse_ecs_query(
+                    "# physics step\n&Position,\n mut Velocity,\n !Disabled,\n ?Health,\n (ChildOf, $parent),",
+                )?,
+                alloc,
+            );
             let row2 = synthesize_ecs_query_row(&mut arena, &schema, &q2)?;
             assert_eq!(row2.row_key, row1.row_key);
             assert_eq!(row2.row_ty, row1.row_ty);
@@ -4842,42 +4401,24 @@ mod tests {
 
             // 3. Double mutable borrow & mutable borrow of shared ancestor refused.
             let q_double_mut = query_guard(parse_ecs_query("mut Velocity, [out] Velocity")?, alloc);
-            assert!(matches!(
-                validate_ecs_query(&schema, &q_double_mut),
-                Err(EcsQueryError::MutAliasConflict { .. })
-            ));
+            assert!(matches!(validate_ecs_query(&schema, &q_double_mut), Err(EcsQueryError::MutAliasConflict { .. })));
             let q_mut_up = query_guard(parse_ecs_query("[inout] Position(up(ChildOf))")?, alloc);
-            assert!(matches!(
-                validate_ecs_query(&schema, &q_mut_up),
-                Err(EcsQueryError::MutAliasConflict { .. })
-            ));
+            assert!(matches!(validate_ecs_query(&schema, &q_mut_up), Err(EcsQueryError::MutAliasConflict { .. })));
 
             // 4. Unknown component refused.
             let q_unknown = query_guard(parse_ecs_query("[in] Position, ?NonExistent")?, alloc);
-            assert!(matches!(
-                validate_ecs_query(&schema, &q_unknown),
-                Err(EcsQueryError::UnknownComponent { .. })
-            ));
+            assert!(matches!(validate_ecs_query(&schema, &q_unknown), Err(EcsQueryError::UnknownComponent { .. })));
 
             // 5. Unbound `$var` refused.
             let q_unbound = query_guard(parse_ecs_query("[in] Position, $parent.Position")?, alloc);
-            assert!(matches!(
-                validate_ecs_query(&schema, &q_unbound),
-                Err(EcsQueryError::UnboundVar { .. })
-            ));
+            assert!(matches!(validate_ecs_query(&schema, &q_unbound), Err(EcsQueryError::UnboundVar { .. })));
 
             // 6. Invalid `cascade` on non-traversable relation (`Likes`) and conflicting cascades refused.
             let q_bad_cascade = query_guard(parse_ecs_query("Transform(cascade(Likes))")?, alloc);
-            assert!(matches!(
-                validate_ecs_query(&schema, &q_bad_cascade),
-                Err(EcsQueryError::InvalidCascade { .. })
-            ));
+            assert!(matches!(validate_ecs_query(&schema, &q_bad_cascade), Err(EcsQueryError::InvalidCascade { .. })));
             let q_two_cascades =
                 query_guard(parse_ecs_query("Transform(cascade(ChildOf)), Position(cascade(IsA))")?, alloc);
-            assert!(matches!(
-                validate_ecs_query(&schema, &q_two_cascades),
-                Err(EcsQueryError::InvalidCascade { .. })
-            ));
+            assert!(matches!(validate_ecs_query(&schema, &q_two_cascades), Err(EcsQueryError::InvalidCascade { .. })));
 
             // 7. Invalid access modifier refused at parse time.
             assert!(matches!(
@@ -4898,9 +4439,12 @@ mod tests {
         with alloc = alloc {
             let schema = query_guard(demo_schema()?, alloc);
             // Intentionally written in worst order: optional -> wildcard -> components -> var-read -> pair -> not.
-            let ast = query_guard(parse_ecs_query(
-                "?Health, (Eats, *), $parent.Position, [in] Position, [inout] Velocity, (ChildOf, $parent), !Disabled, Active",
-            )?, alloc);
+            let ast = query_guard(
+                parse_ecs_query(
+                    "?Health, (Eats, *), $parent.Position, [in] Position, [inout] Velocity, (ChildOf, $parent), !Disabled, Active",
+                )?,
+                alloc,
+            );
 
             let plan = query_guard(plan_ecs_query(&schema, &ast)?, alloc);
             let tiers: [CostTier; 8] = [
@@ -4975,55 +4519,46 @@ mod tests {
             let dsl = "[in] Position, [inout] Velocity, !Disabled, ?Health, (ChildOf, $parent)";
 
             let mut arena = query_guard(ComptimeTypeArena::new(), a);
-            let (compiled, synth_row) =
-                compile_ecs_query_with_row(&world, &mut arena, dsl)?;
+            let (compiled, synth_row) = compile_ecs_query_with_row(&world, &mut arena, dsl)?;
             let compiled = query_guard(compiled, a);
             assert_eq!(synth_row.field_count, 4);
             assert_eq!(synth_row.var_count, 1);
 
             assert_eq!(compiled.steps()[0].tier, CostTier::NotFilter);
-            assert_eq!(
-                compiled.steps().last().map(|s| s.tier),
-                Some(CostTier::OptionalFetch)
-            );
+            assert_eq!(compiled.steps().last().map(|s| s.tier), Some(CostTier::OptionalFetch));
 
             let mut seen_e1 = false;
             let mut seen_e2 = false;
-            let matched = world
-                .exec_compiled_query(&compiled, |row| {
-                    let ent = row.entity();
-                    let parent = row.var("parent");
-                    let pos = *row.get::<Position>()?;
-                    let health = row.get_opt::<Health>()?.copied();
+            let matched = world.exec_compiled_query(&compiled, |row| {
+                let ent = row.entity();
+                let parent = row.var("parent");
+                let pos = *row.get::<Position>()?;
+                let health = row.get_opt::<Health>()?.copied();
 
-                    assert_eq!(
-                        row.get_mut::<Position>(),
-                        Err(EcsError::ConflictingAccess { id: Id::Component(pos_cid) })
-                    );
-                    let _ = pos;
+                assert_eq!(row.get_mut::<Position>(), Err(EcsError::ConflictingAccess { id: Id::Component(pos_cid) }));
+                let _ = pos;
 
-                    let (vel, pos_ref) = row.get_1_mut_1_ref::<Velocity, Position>()?;
-                    vel.dx += pos_ref.x;
-                    vel.dy += pos_ref.y;
+                let (vel, pos_ref) = row.get_1_mut_1_ref::<Velocity, Position>()?;
+                vel.dx += pos_ref.x;
+                vel.dy += pos_ref.y;
 
-                    if ent == e1 {
-                        seen_e1 = true;
-                        assert_eq!(parent, Some(parent_a));
-                        assert_eq!(health, Some(Health(80)));
-                    } else if ent == e2 {
-                        seen_e2 = true;
-                        assert_eq!(parent, Some(parent_b));
-                        assert_eq!(health, None);
-                    } else {
-                        panic!("unexpected entity matched: {ent:?}");
-                    }
-                    Ok(())
-                })?;
+                if ent == e1 {
+                    seen_e1 = true;
+                    assert_eq!(parent, Some(parent_a));
+                    assert_eq!(health, Some(Health(80)));
+                } else if ent == e2 {
+                    seen_e2 = true;
+                    assert_eq!(parent, Some(parent_b));
+                    assert_eq!(health, None);
+                } else {
+                    panic!("unexpected entity matched: {ent:?}");
+                }
+                Ok(())
+            })?;
 
             assert_eq!(matched, 2);
             assert!(seen_e1);
             assert!(seen_e2);
-
 
             assert_eq!(world.get::<Velocity>(e1)?, Some(&Velocity { dx: 11, dy: 22 }));
             assert_eq!(world.get::<Velocity>(e2)?, Some(&Velocity { dx: 33, dy: 44 }));
@@ -5057,16 +4592,15 @@ mod tests {
 
             let mut order = [Entity::NULL; 3];
             let mut n = 0usize;
-            let count = world
-                .exec_dsl_query("[inout] Transform(cascade(ChildOf))", |row| {
-                    if let Some(slot) = order.get_mut(n) {
-                        *slot = row.entity();
-                    }
-                    n += 1;
-                    let tf = row.get_mut::<Transform>()?;
-                    tf.world_x *= 2;
-                    Ok(())
-                })?;
+            let count = world.exec_dsl_query("[inout] Transform(cascade(ChildOf))", |row| {
+                if let Some(slot) = order.get_mut(n) {
+                    *slot = row.entity();
+                }
+                n += 1;
+                let tf = row.get_mut::<Transform>()?;
+                tf.world_x *= 2;
+                Ok(())
+            })?;
             assert_eq!(count, 3);
             assert_eq!(order, [root, mid, leaf]);
             assert_eq!(world.get::<Transform>(root)?, Some(&Transform { world_x: 20 }));
@@ -5083,17 +4617,16 @@ mod tests {
 
             let mut observed_color = 0u32;
             let mut observed_parent_x = 0i32;
-            let joined = world
-                .exec_dsl_query(
-                    "[in] Position, Color(self|up(IsA)), (ChildOf, $parent), $parent.Transform",
-                    |row| {
-                        assert_eq!(row.entity(), unit);
-                        assert_eq!(row.var("parent"), Some(root));
-                        observed_color = row.get::<Color>()?.0;
-                        observed_parent_x = row.get_on_var::<Transform>("parent")?.world_x;
-                        Ok(())
-                    },
-                )?;
+            let joined = world.exec_dsl_query(
+                "[in] Position, Color(self|up(IsA)), (ChildOf, $parent), $parent.Transform",
+                |row| {
+                    assert_eq!(row.entity(), unit);
+                    assert_eq!(row.var("parent"), Some(root));
+                    observed_color = row.get::<Color>()?.0;
+                    observed_parent_x = row.get_on_var::<Transform>("parent")?.world_x;
+                    Ok(())
+                },
+            )?;
             assert_eq!(joined, 1);
             assert_eq!(observed_color, 0xFF00AA);
             assert_eq!(observed_parent_x, 20);
@@ -5116,40 +4649,31 @@ mod tests {
 
             let mut found_pos = 0i32;
             let mut found_vel = 0i32;
-            let n = world
-                .exec_dsl_query("Position || Velocity", |row| {
-                    if let Some(p) = row.get_opt::<Position>()? {
-                        found_pos += p.x;
-                    }
-                    if let Some(v) = row.get_opt::<Velocity>()? {
-                        found_vel += v.dx;
-                    }
-                    Ok(())
-                })?;
+            let n = world.exec_dsl_query("Position || Velocity", |row| {
+                if let Some(p) = row.get_opt::<Position>()? {
+                    found_pos += p.x;
+                }
+                if let Some(v) = row.get_opt::<Velocity>()? {
+                    found_vel += v.dx;
+                }
+                Ok(())
+            })?;
             assert_eq!(n, 2);
             assert_eq!(found_pos, 9);
             assert_eq!(found_vel, 4);
 
-            let ro_count = world
-                .exec_dsl_query("[in] Position", |row| {
-                    assert_eq!(
-                        row.get_mut::<Position>(),
-                        Err(EcsError::ConflictingAccess { id: Id::Component(pos_cid) })
-                    );
-                    Ok(())
-                })?;
+            let ro_count = world.exec_dsl_query("[in] Position", |row| {
+                assert_eq!(row.get_mut::<Position>(), Err(EcsError::ConflictingAccess { id: Id::Component(pos_cid) }));
+                Ok(())
+            })?;
             assert_eq!(ro_count, 1);
 
-            let wo_count = world
-                .exec_dsl_query("[out] Position", |row| {
-                    assert_eq!(
-                        row.get::<Position>(),
-                        Err(EcsError::ConflictingAccess { id: Id::Component(pos_cid) })
-                    );
-                    let p = row.get_mut::<Position>()?;
-                    p.x = 77;
-                    Ok(())
-                })?;
+            let wo_count = world.exec_dsl_query("[out] Position", |row| {
+                assert_eq!(row.get::<Position>(), Err(EcsError::ConflictingAccess { id: Id::Component(pos_cid) }));
+                let p = row.get_mut::<Position>()?;
+                p.x = 77;
+                Ok(())
+            })?;
             assert_eq!(wo_count, 1);
             assert_eq!(world.get::<Position>(e_pos)?, Some(&Position { x: 77, y: 0 }));
         }
@@ -5181,25 +4705,23 @@ mod tests {
             let mut seen_rel = None;
             let mut seen_parent = None;
             let mut seen_gp = None;
-            let chained = world
-                .exec_dsl_query("[in] Position, ($rel, $parent), $parent.(ChildOf, $gp)", |row| {
-                    assert_eq!(row.entity(), child);
-                    seen_rel = row.var("rel");
-                    seen_parent = row.var("parent");
-                    seen_gp = row.var("gp");
-                    Ok(())
-                })?;
+            let chained = world.exec_dsl_query("[in] Position, ($rel, $parent), $parent.(ChildOf, $gp)", |row| {
+                assert_eq!(row.entity(), child);
+                seen_rel = row.var("rel");
+                seen_parent = row.var("parent");
+                seen_gp = row.var("gp");
+                Ok(())
+            })?;
             assert_eq!(chained, 1);
             assert_eq!(seen_rel, Some(child_of));
             assert_eq!(seen_parent, Some(parent));
             assert_eq!(seen_gp, Some(grandparent));
 
             let mut matched_ent = Entity::NULL;
-            let neg_count = world
-                .exec_dsl_query("[in] Position, !Color(up(ChildOf))", |row| {
-                    matched_ent = row.entity();
-                    Ok(())
-                })?;
+            let neg_count = world.exec_dsl_query("[in] Position, !Color(up(ChildOf))", |row| {
+                matched_ent = row.entity();
+                Ok(())
+            })?;
             assert_eq!(neg_count, 1);
             assert_eq!(matched_ent, orphan);
         }
@@ -5237,8 +4759,7 @@ mod tests {
             world.add_pair(traitor, child_of, parent)?;
             world.add_pair(traitor, likes, parent)?;
 
-            let compiled =
-                query_guard(compile_ecs_query(&world, "[in] Position, [inout] Velocity")?, a);
+            let compiled = query_guard(compile_ecs_query(&world, "[in] Position, [inout] Velocity")?, a);
             assert_eq!(compiled.steps().len(), 2);
             assert_eq!(compiled.steps()[0].tier, CostTier::RequiredComponent);
             assert_eq!(compiled.steps()[1].tier, CostTier::RequiredComponent);
@@ -5246,12 +4767,11 @@ mod tests {
             assert!(compiled.steps()[0].estimated_rows < compiled.steps()[1].estimated_rows);
 
             let mut matched_ent = Entity::NULL;
-            let count = world
-                .exec_dsl_query("[in] Position, (ChildOf, $parent), !(Likes, $parent)", |row| {
-                    matched_ent = row.entity();
-                    assert_eq!(row.var("parent"), Some(parent));
-                    Ok(())
-                })?;
+            let count = world.exec_dsl_query("[in] Position, (ChildOf, $parent), !(Likes, $parent)", |row| {
+                matched_ent = row.entity();
+                assert_eq!(row.var("parent"), Some(parent));
+                Ok(())
+            })?;
             assert_eq!(count, 1);
             assert_eq!(matched_ent, rare);
         }
@@ -5280,17 +4800,13 @@ mod tests {
             world.set(e3, Position { x: 3, y: 0 })?;
             world.add_pair(e3, faction, blue)?;
 
-            let mut cached = query_guard(
-                world.compile_cached_dsl_query("changed(Position), group_by(Faction)")?,
-                a,
-            );
+            let mut cached = query_guard(world.compile_cached_dsl_query("changed(Position), group_by(Faction)")?, a);
 
             let mut groups = query_guard(cap::Vec::<Option<Entity>>::new(), a);
-            let first = world
-                .exec_cached_dsl_query(&mut cached, |row| {
-                    groups.try_push(row.group_id()).map_err(|r| EcsError::Alloc(r.why))?;
-                    Ok(())
-                })?;
+            let first = world.exec_cached_dsl_query(&mut cached, |row| {
+                groups.try_push(row.group_id()).map_err(|r| EcsError::Alloc(r.why))?;
+                Ok(())
+            })?;
             assert_eq!(first, 3);
             // Grouped by Faction target: contiguous runs (red vs blue, never interleaved).
             assert!(groups.as_slice()[0] == groups.as_slice()[1] || groups.as_slice()[1] == groups.as_slice()[2]);
@@ -5304,11 +4820,10 @@ mod tests {
             world.advance_tick();
             world.set(e2, Position { x: 99, y: 0 })?;
             let mut seen = Entity::NULL;
-            let third = world
-                .exec_cached_dsl_query(&mut cached, |row| {
-                    seen = row.entity();
-                    Ok(())
-                })?;
+            let third = world.exec_cached_dsl_query(&mut cached, |row| {
+                seen = row.entity();
+                Ok(())
+            })?;
             assert_eq!(third, 1);
             assert_eq!(seen, e2);
         }

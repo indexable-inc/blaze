@@ -167,8 +167,14 @@ fn only_member_fn_bodies_are_one_token() {
     let expect: &[(&str, usize)] = &[
         ("fn g() -> impl Fn() -> [u8; {1}] { || [0] }", 1),
         ("fn h<const N: usize = { 1 }>() where Tr<{ N }>: Copy, for<'a> F: Fn(&'a u8) -> &'a u8 { }", 1),
-        ("impl<T, const N: usize> Trait for [T; { N + 1 }] where T: Default, Tr<{ N }>: Copy { const C: u8 = { 3 }; fn h(&self) -> u8 { fn nested() -> u8 { 1 } nested() + Self::C } }", 1),
-        ("impl X<{ N }> { pub(crate) const fn a(&self) -> u8 { 1 } #[inline] pub async fn b() {} default fn c() {} }", 3),
+        (
+            "impl<T, const N: usize> Trait for [T; { N + 1 }] where T: Default, Tr<{ N }>: Copy { const C: u8 = { 3 }; fn h(&self) -> u8 { fn nested() -> u8 { 1 } nested() + Self::C } }",
+            1,
+        ),
+        (
+            "impl X<{ N }> { pub(crate) const fn a(&self) -> u8 { 1 } #[inline] pub async fn b() {} default fn c() {} }",
+            3,
+        ),
         ("impl Foo for fn() -> u8 { fn a() {} }", 1),
         ("unsafe extern \"C\" { pub safe fn a(x: i32) -> i32; pub unsafe fn b(); static C: u8; }", 0),
         ("fn a1() { let x = 1; #[allow(unused)] }", 0),

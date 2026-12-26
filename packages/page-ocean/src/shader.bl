@@ -4,18 +4,30 @@ pub fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     gpu::fullscreen::emit_views(mut *out)?;
     gpu::coverage::emit_wgsl(mut *out)?;
     gpu::volume::emit_wgsl(mut *out)?;
+    crate::sky::emit(mut *out)?;
     crate::fire::emit(mut *out)?;
     crate::portrait::emit(mut *out)?;
     crate::material::emit(mut *out)?;
     crate::rope::wgsl(mut *out)?;
     crate::anchor::wgsl(mut *out)?;
-    writeln!(out,"const SOLID: u32 = {}u;",page_ship::SOLID)?;
-    writeln!(out,"const FIRE_SITES: u32 = {}u;",page_ship::fire::SITES)?;
+    writeln!(out, "const SOLID: u32 = {}u;", page_ship::SOLID)?;
+    writeln!(out, "const FIRE_SITES: u32 = {}u;", page_ship::fire::SITES)?;
     out.write_str("const soundings = array<vec2f,11>(")?;
-    for [x,y] in crate::voyage::SITES { write!(out,"vec2f({x},{y}),")?; }
+    for [x, y] in crate::voyage::SITES {
+        write!(out, "vec2f({x},{y}),")?;
+    }
     out.write_str("vec2f(17,0));\n")?;
-    for source in [COMMON,crate::sky::SOURCE,crate::rig::SOURCE,crate::portrait::SOURCE,crate::material::SOURCE,
-        crate::spectrum::SOURCE,crate::water::SOURCE,crate::fire::SOURCE,crate::spray::SOURCE] {
+    for source in [
+        COMMON,
+        crate::sky::SOURCE,
+        crate::rig::SOURCE,
+        crate::portrait::SOURCE,
+        crate::material::SOURCE,
+        crate::spectrum::SOURCE,
+        crate::water::SOURCE,
+        crate::fire::SOURCE,
+        crate::spray::SOURCE,
+    ] {
         out.write_str(source)?;
     }
     Ok(())

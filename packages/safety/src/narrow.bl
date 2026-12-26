@@ -85,13 +85,7 @@ mod tests {
     use super::IntNarrowExt;
 
     #[blaze::may(block, suspend, positions, state)]
-    fn check(
-        value: impl IntNarrowExt,
-        byte: Option<u8>,
-        short: Option<u16>,
-        word32: Option<u32>,
-        low: u32,
-    ) {
+    fn check(value: impl IntNarrowExt, byte: Option<u8>, short: Option<u16>, word32: Option<u32>, low: u32) {
         assert_eq!(value.try_u8(), byte);
         assert_eq!(value.try_u16(), short);
         assert_eq!(value.try_u32(), word32);

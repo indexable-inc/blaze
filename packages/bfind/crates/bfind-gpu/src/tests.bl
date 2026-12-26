@@ -7,12 +7,11 @@ use gpu::prelude::{UVec4, Vec4, uvec3, uvec4, vec4};
 use gpu::{Slot, Stage, Table};
 
 use crate::{
-    BM25_LEN_NORM_EPS, COSINE_DIMS, COSINE_LANES, DispatchError, KernelId, MAX_BLOOM_CLAUSES,
-    WORKGROUP_SIZE, bloom_contains_256, bm25_batch_score, clause_mask_256, cosine_similarity_64,
-    dispatch_bm25_batch, dispatch_bm25_batch_in, dispatch_cosine_batch, dispatch_cosine_batch_in,
-    dispatch_trigram_filter, dispatch_trigram_filter_in, emit_all_msl, emit_all_msl_in,
-    emit_kernel_msl, emit_kernel_msl_in, emit_kernel_wgsl, emit_kernel_wgsl_in,
-    pack_bm25_doc_stats, pack_bm25_query_params, pack_embedding_64, pack_trigram_bloom_256,
+    BM25_LEN_NORM_EPS, COSINE_DIMS, COSINE_LANES, DispatchError, KernelId, MAX_BLOOM_CLAUSES, WORKGROUP_SIZE,
+    bloom_contains_256, bm25_batch_score, clause_mask_256, cosine_similarity_64, dispatch_bm25_batch,
+    dispatch_bm25_batch_in, dispatch_cosine_batch, dispatch_cosine_batch_in, dispatch_trigram_filter,
+    dispatch_trigram_filter_in, emit_all_msl, emit_all_msl_in, emit_kernel_msl, emit_kernel_msl_in, emit_kernel_wgsl,
+    emit_kernel_wgsl_in, pack_bm25_doc_stats, pack_bm25_query_params, pack_embedding_64, pack_trigram_bloom_256,
     pack_trigram_bloom_256_nul_separated, trigram_bloom_filter,
 };
 
@@ -195,10 +194,8 @@ fn cosine_similarity_64_matches_scalar_oracle_within_1e_5() {
     }
 
     let mut scores = std::vec![f32::NAN; N];
-    let proof = must_ok(
-        dispatch_cosine_batch(&query_packed, &packed_docs, &mut scores),
-        "cosine batch dispatch succeeds",
-    );
+    let proof =
+        must_ok(dispatch_cosine_batch(&query_packed, &packed_docs, &mut scores), "cosine batch dispatch succeeds");
     assert_eq!(proof.grid(), Grid::cover(must_ok(u32::try_from(N), "N fits u32"), WORKGROUP_SIZE));
 
     assert!((scores[0] - 1.0).abs() < 1e-5, "identical scaled vector: {}", scores[0]);
@@ -211,12 +208,7 @@ fn cosine_similarity_64_matches_scalar_oracle_within_1e_5() {
     for i in 0..N {
         let want = scalar_cosine_64(&query_raw, &raw_docs[i]);
         let err = (f64::from(scores[i]) - want).abs();
-        assert!(
-            err < 1e-5,
-            "doc {i}: gpu::cpu={} vs scalar={} (err={err})",
-            scores[i],
-            want
-        );
+        assert!(err < 1e-5, "doc {i}: gpu::cpu={} vs scalar={} (err={err})", scores[i], want);
         if err > max_err {
             max_err = err;
         }
@@ -308,10 +300,7 @@ fn trigram_bloom_filter_matches_scalar_bitwise_and_has_zero_false_negatives() {
     }
 
     let mut matches = std::vec![u32::MAX; N];
-    let proof = must_ok(
-        dispatch_trigram_filter(&docs_flat, &clauses_flat, &mut matches),
-        "bloom dispatch succeeds",
-    );
+    let proof = must_ok(dispatch_trigram_filter(&docs_flat, &clauses_flat, &mut matches), "bloom dispatch succeeds");
     assert_eq!(proof.grid(), Grid::cover(must_ok(u32::try_from(N), "N fits u32"), WORKGROUP_SIZE));
 
     // Exact bitwise equality against scalar reference for every document!
@@ -327,11 +316,7 @@ fn trigram_bloom_filter_matches_scalar_bitwise_and_has_zero_false_negatives() {
 
     // Zero false negatives on ground-truth corpus docs 0..=5:
     for c in 0..6 {
-        assert_ne!(
-            matches[c] & (1u32 << c),
-            0,
-            "corpus doc {c} MUST match clause {c} (zero false negatives)"
-        );
+        assert_ne!(matches[c] & (1u32 << c), 0, "corpus doc {c} MUST match clause {c} (zero false negatives)");
     }
     // Clause 6 ("ab", < 3 bytes) produces an empty mask and matches every doc.
     for (i, &m) in matches.iter().enumerate() {
@@ -352,10 +337,8 @@ fn trigram_bloom_filter_matches_scalar_bitwise_and_has_zero_false_negatives() {
 
     // Explicit allocator variant (`blaze_own::testing::heap().alloc()`).
     let heap = blaze_own::testing::heap().alloc();
-    let owned = must_ok(
-        dispatch_trigram_filter_in(&docs_flat, &clauses_flat, heap),
-        "heap allocator bloom dispatch succeeds",
-    );
+    let owned =
+        must_ok(dispatch_trigram_filter_in(&docs_flat, &clauses_flat, heap), "heap allocator bloom dispatch succeeds");
     assert_eq!(owned.as_slice(), matches.as_slice());
 
     // Error cases: > 8 clauses, misaligned slices.
@@ -404,18 +387,11 @@ fn bm25_batch_score_matches_scalar_oracle_within_1e_5() {
     }
 
     let mut scores = std::vec![f32::NAN; N];
-    let proof = must_ok(
-        dispatch_bm25_batch(&params, &stats, &mut scores),
-        "bm25 dispatch succeeds",
-    );
+    let proof = must_ok(dispatch_bm25_batch(&params, &stats, &mut scores), "bm25 dispatch succeeds");
     assert_eq!(proof.grid(), Grid::cover(must_ok(u32::try_from(N), "N fits u32"), WORKGROUP_SIZE));
 
     assert!((scores[0] - 0.42).abs() < 1e-6, "zero tf keeps path_prior");
-    assert!(
-        (scores[1] - (2.75 + 0.5)).abs() < 1e-5,
-        "BM25 fixed point at tf=1, len_norm=1: {}",
-        scores[1]
-    );
+    assert!((scores[1] - (2.75 + 0.5)).abs() < 1e-5, "BM25 fixed point at tf=1, len_norm=1: {}", scores[1]);
     assert!(scores[2] > scores[3], "shorter doc must outscore longer doc");
     assert!(scores[4].is_finite(), "clamped len_norm must remain finite");
     // Saturation limit: idf_exact * (k1 + 1) = 2.75 * 2.2 = 6.05
@@ -424,30 +400,19 @@ fn bm25_batch_score_matches_scalar_oracle_within_1e_5() {
     for i in 0..N {
         let want = scalar_bm25(params, stats[i]);
         let err = (f64::from(scores[i]) - want).abs();
-        assert!(
-            err < 1e-5,
-            "doc {i}: gpu::cpu={} vs scalar={} (err={err})",
-            scores[i],
-            want
-        );
+        assert!(err < 1e-5, "doc {i}: gpu::cpu={} vs scalar={} (err={err})", scores[i], want);
     }
 
     // k1 = 0.0 with tf = 0.0 must not produce NaN.
     let zero_k1 = pack_bm25_query_params(2.0, 1.0, 0.0, 0.0);
     let mut k1_out = [0.0f32; 1];
-    must_ok(
-        dispatch_bm25_batch(&zero_k1, &[pack_bm25_doc_stats(0.0, 0.0, 0.0, 1.25)], &mut k1_out),
-        "k1=0 ok",
-    );
+    must_ok(dispatch_bm25_batch(&zero_k1, &[pack_bm25_doc_stats(0.0, 0.0, 0.0, 1.25)], &mut k1_out), "k1=0 ok");
     assert_eq!(k1_out[0], 1.25);
 
     // Explicit stack allocator round-trip.
     let arena = Inline::<2048>::new();
     let storage = Erased::new(&arena);
-    let owned = must_ok(
-        dispatch_bm25_batch_in(&params, &stats, storage.handle()),
-        "inline bm25 ok",
-    );
+    let owned = must_ok(dispatch_bm25_batch_in(&params, &stats, storage.handle()), "inline bm25 ok");
     assert_eq!(owned.as_slice(), scores.as_slice());
     let used = arena.used();
     drop(owned);
@@ -542,11 +507,7 @@ fn check_launch_enforces_workgroup_and_padded_bounds() {
 
     // Wrong workgroup size is rejected.
     assert_eq!(
-        check_launch(
-            &bm25_batch_score::ENTRY,
-            Grid::new(uvec3(1, 1, 1), uvec3(32, 1, 1)),
-            64,
-        ),
+        check_launch(&bm25_batch_score::ENTRY, Grid::new(uvec3(1, 1, 1), uvec3(32, 1, 1)), 64,),
         Err(LaunchError::WorkgroupMismatch { expected: [64, 1, 1], got: [32, 1, 1] })
     );
 
@@ -569,10 +530,8 @@ fn check_launch_enforces_workgroup_and_padded_bounds() {
 
     // Empty batch (0 docs) dispatches 0 groups cleanly.
     let mut empty_scores: [f32; 0] = [];
-    let empty_proof = must_ok(
-        dispatch_bm25_batch(&vec4(1.0, 0.5, 1.2, 0.0), &[], &mut empty_scores),
-        "empty batch succeeds",
-    );
+    let empty_proof =
+        must_ok(dispatch_bm25_batch(&vec4(1.0, 0.5, 1.2, 0.0), &[], &mut empty_scores), "empty batch succeeds");
     assert_eq!(empty_proof.grid().groups.x, 0);
     let mut empty_matches: [u32; 0] = [];
     must_ok(
@@ -584,10 +543,7 @@ fn check_launch_enforces_workgroup_and_padded_bounds() {
     let storage = Erased::new(&tiny);
     let empty = must_ok(dispatch_trigram_filter_in(&[], &[], storage.handle()), "empty output");
     assert!(empty.is_empty());
-    assert!(matches!(
-        dispatch_bm25_batch_in(&params, &stats, storage.handle()),
-        Err(DispatchError::Alloc(_))
-    ));
+    assert!(matches!(dispatch_bm25_batch_in(&params, &stats, storage.handle()), Err(DispatchError::Alloc(_))));
 }
 
 #[test]

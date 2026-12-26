@@ -20,11 +20,11 @@
 //!     self type and argument: the impl candidates assembled (each one header imported and
 //!     fresh arguments made, `Stats::impl_candidates`) are the matching impl and the ANY one.
 
-use blaze_own::Int as _;
-use std::collections::HashMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use blaze_own::Int as _;
+use std::collections::HashMap;
 
 use blaze_own::{Alloc, cap};
 use blaze_sim::{Broke, Config, Tape};
@@ -229,7 +229,8 @@ impl Mk for TysMk<'_> {
         if self.rigid {
             return self.node(TyKind::Param(u32::from(i)));
         }
-        let slot = self.params.get_mut(usize::from(i)).ok_or_else(|| Broke::Harness(format!("parameter {i} past three")))?;
+        let slot =
+            self.params.get_mut(usize::from(i)).ok_or_else(|| Broke::Harness(format!("parameter {i} past three")))?;
         if *slot == Ty::NONE {
             *slot = self.tys.fresh(VarKind::Ty).map_err(solve_err)?;
         }
@@ -240,7 +241,10 @@ impl Mk for TysMk<'_> {
         if self.rigid {
             return self.node(TyKind::ConstParam(u32::from(i)));
         }
-        let slot = self.consts.get_mut(usize::from(i)).ok_or_else(|| Broke::Harness(format!("const parameter {i} past three")))?;
+        let slot = self
+            .consts
+            .get_mut(usize::from(i))
+            .ok_or_else(|| Broke::Harness(format!("const parameter {i} past three")))?;
         if *slot == Ty::NONE {
             *slot = self.tys.fresh(VarKind::Const).map_err(solve_err)?;
         }
@@ -491,7 +495,10 @@ fn impl_candidates(world: &World, case: &CaseA, goal: usize) -> Result<(Answer, 
     let CheckA::Goal(p) = &g.check else { return Err(format!("goal {goal} is not a goal")) };
     let sc = Scope { params: &case.params, bound: &[] };
     let mut cl: Vec<Clause> = Vec::new();
-    world.names.pred(&mut Arena { tys: &mut tys, vars: &mut vars }, sc, g.line, p, &mut cl).map_err(|e| format!("{e}"))?;
+    world
+        .names
+        .pred(&mut Arena { tys: &mut tys, vars: &mut vars }, sc, g.line, p, &mut cl)
+        .map_err(|e| format!("{e}"))?;
     let [c] = cl.as_slice() else { return Err("a goal is one predicate".to_string()) };
     let a = solver
         .evaluate(&mut tys, world, TypingMode::Analysis, Goal { env, pred: c.pred, bound: c.bound }, &mut reads)
@@ -521,6 +528,11 @@ fn head_shape_imports_only_matching_and_any() {
     assert_eq!(known, 2, "u32: Plus<S7> assembled {known} impl candidates, want the matching one and the ANY one");
     let (_, unknown) = impl_candidates(&world, case, 1).unwrap_or_else(|e| panic!("u32: Plus<?0>: {e}"));
     // An unknown argument filters nothing past the self shape: 30 u32 impls and 4 blankets.
-    assert_eq!(unknown, 34, "u32: Plus<?0> assembled {unknown} impl candidates, want every one of the u32 and blanket buckets");
-    std::println!("head shape: u32: Plus<S7> assembles {known} of 40 impls (34 by self shape); u32: Plus<?0> assembles {unknown}");
+    assert_eq!(
+        unknown, 34,
+        "u32: Plus<?0> assembled {unknown} impl candidates, want every one of the u32 and blanket buckets"
+    );
+    std::println!(
+        "head shape: u32: Plus<S7> assembles {known} of 40 impls (34 by self shape); u32: Plus<?0> assembles {unknown}"
+    );
 }

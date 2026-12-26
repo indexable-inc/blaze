@@ -155,7 +155,9 @@ mod model {
     /// The interleaving it finds: the joiner's claim before the arriving worker's.
     #[test]
     fn model_claim_catches_a_joiner_that_takes_a_reserved_task() {
-        let found = catch_unwind(AssertUnwindSafe(|| blaze_check::model(|| reserved_then_joined(ClaimPlant::JoinerTakesReserved))));
+        let found = catch_unwind(AssertUnwindSafe(|| {
+            blaze_check::model(|| reserved_then_joined(ClaimPlant::JoinerTakesReserved))
+        }));
         let report = found.err().expect("the model must find the joiner running it");
         let text = report
             .downcast_ref::<std::string::String>()

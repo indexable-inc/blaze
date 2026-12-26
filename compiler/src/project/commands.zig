@@ -232,6 +232,7 @@ const How = struct {
     all_features: bool = false,
     until: ?S = null,
     profile: @FieldType(graph.Options, "profile") = .dev,
+    opt: native.Goal = .build,
     rust_version: ?[3]u16 = null,
 };
 
@@ -514,6 +515,14 @@ fn openQueries(
     if (scripts) |*s| {
         s.stored_macros = how.stored_macros;
         s.script_inputs = how.script_inputs;
+        s.build = .{
+            .goal = switch (how.opt) {
+                .build => .build,
+                .speed => .speed,
+                .size => .size,
+            },
+            .profile = how.profile,
+        };
         if (target == Target.host) {
             s.making.library = shared orelse if (active) |x| try x.library(a, io, options) else null;
         }
@@ -1508,7 +1517,7 @@ pub const BuildOptions = struct {
         return if (o.without.count() == 0) "" else fmt.allocPrint(a, "without {x} ", .{o.without.bits.mask});
     }
 
-    // Only the executable depends on the goal. Retain the existing key for ordinary builds.
+    // Both target build scripts and executables depend on the goal. Retain the existing key for ordinary builds.
     fn identity(o: BuildOptions, a: A, target: Target) !S {
         const prefix: S = switch (o.goal) {
             .build => "",
@@ -2313,6 +2322,7 @@ pub fn make(
         .tests = build_options.tests,
         .stored_macros = build_options.stored_macros,
         .until = build_options.until,
+        .opt = build_options.goal,
         .profile = if (build_options.goal == .build or build_options.tests) .dev else .optimized,
     }) catch |err| {
         if (err == error.Unchanged) {

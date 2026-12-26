@@ -67,10 +67,9 @@ impl TempDir {
     pub fn for_test_socket(prefix: &str) -> TempDir {
         match TempDir::for_socket(prefix) {
             Ok(dir) => dir,
-            Err(e) => std::panic::resume_unwind(Box::new_in(
-                format!("a test's socket directory: {e}"),
-                std::alloc::Global,
-            )),
+            Err(e) => {
+                std::panic::resume_unwind(Box::new_in(format!("a test's socket directory: {e}"), std::alloc::Global))
+            }
         }
     }
 
@@ -103,10 +102,7 @@ impl TempDir {
         compact: bool,
         mut nonce: impl FnMut() -> io::Result<(u64, u64)>,
     ) -> io::Result<TempDir> {
-        if prefix.contains(['/', '\\', '\0'])
-            || prefix.contains("..")
-            || (cfg!(windows) && prefix.contains(':'))
-        {
+        if prefix.contains(['/', '\\', '\0']) || prefix.contains("..") || (cfg!(windows) && prefix.contains(':')) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid temporary directory prefix"));
         }
         if !base.is_dir() {
@@ -148,10 +144,7 @@ impl TempDir {
     pub fn for_test(prefix: &str) -> TempDir {
         match TempDir::new(prefix) {
             Ok(dir) => dir,
-            Err(e) => std::panic::resume_unwind(Box::new_in(
-                format!("a test's directory: {e}"),
-                std::alloc::Global,
-            )),
+            Err(e) => std::panic::resume_unwind(Box::new_in(format!("a test's directory: {e}"), std::alloc::Global)),
         }
     }
 
@@ -237,8 +230,7 @@ mod tests {
     #[test]
     fn a_failed_nonce_does_not_create_a_predictable_directory() {
         let root = TempDir::for_test("temp-nonce-");
-        let err = TempDir::new_in_with_nonce(root.path(), "dir-", false, || Err(io::Error::other("rng")))
-            .unwrap_err();
+        let err = TempDir::new_in_with_nonce(root.path(), "dir-", false, || Err(io::Error::other("rng"))).unwrap_err();
         assert_eq!(err.to_string(), "rng");
         assert_eq!(ok(std::fs::read_dir(root.path())).count(), 0);
     }

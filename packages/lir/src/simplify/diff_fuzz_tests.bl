@@ -17,10 +17,10 @@ use blaze_own::{Erased, cap::Vec, testing::TestHeap};
 use blaze_sim::{Broken, Config, Tape, check};
 
 use super::{
-    scratch_vec, AegraphOpts, BceHoistOpts, MachEGraphOpts, SimplifyError, SuperoptOpts, aegraph_optimize,
-    apply_semantic_proofs, dead, eliminate_redundant_checks, hoist_loop_bounds_checks,
-    hoist_loop_invariants, if_convert, optimize_mach_egraph, optimize_memssa, propagate,
-    rotate_loops, scalar_replace, superopt_a64, thread_jumps, unroll_scalar_loops,
+    AegraphOpts, BceHoistOpts, MachEGraphOpts, SimplifyError, SuperoptOpts, aegraph_optimize, apply_semantic_proofs,
+    dead, eliminate_redundant_checks, hoist_loop_bounds_checks, hoist_loop_invariants, if_convert,
+    optimize_mach_egraph, optimize_memssa, propagate, rotate_loops, scalar_replace, scratch_vec, superopt_a64,
+    thread_jumps, unroll_scalar_loops,
 };
 use crate::tests::{must_ok, must_ok_msg};
 use crate::{
@@ -126,12 +126,7 @@ impl fmt::Display for DiffBug {
     }
 }
 
-fn outcomes_match(
-    ret_tys: &[Ty],
-    ptr_bits: u32,
-    want: &Outcome<TestHeap>,
-    got: &Outcome<TestHeap>,
-) -> bool {
+fn outcomes_match(ret_tys: &[Ty], ptr_bits: u32, want: &Outcome<TestHeap>, got: &Outcome<TestHeap>) -> bool {
     match (want, got) {
         (Outcome::Returned(a), Outcome::Returned(b)) => {
             a.len() == b.len()
@@ -160,9 +155,7 @@ fn run_and_check_pipeline(
     enable_semproof: bool,
 ) -> Result<(), Broken<DiffBug>> {
     // Evaluate baseline on all argument sets first.
-    let arg_sets = inputs.map(|(a, b, c)| {
-        [Val::Int(u128::from(a)), Val::Int(u128::from(b)), Val::Int(u128::from(c))]
-    });
+    let arg_sets = inputs.map(|(a, b, c)| [Val::Int(u128::from(a)), Val::Int(u128::from(b)), Val::Int(u128::from(c))]);
     let mut baseline: [Option<Outcome<TestHeap>>; 6] = core::array::from_fn(|_| None);
     for (args, result) in arg_sets.iter().zip(baseline.iter_mut()) {
         *result = match eval::run_calls_in(before, ROOT_ID, args.as_slice(), BEFORE_FUEL, callees, TestHeap) {
@@ -179,12 +172,7 @@ fn run_and_check_pipeline(
 
     let check_stage = |stage: &'static str, prev: View<'_>, cur: View<'_>| -> Result<(), Broken<DiffBug>> {
         verify(cur).map_err(|error| {
-            Broken::Oracle(DiffBug::VerifyErr {
-                stage,
-                error,
-                before: print(prev),
-                after: print(cur),
-            })
+            Broken::Oracle(DiffBug::VerifyErr { stage, error, before: print(prev), after: print(cur) })
         })?;
         for (args, want_opt) in arg_sets.iter().zip(baseline.iter()) {
             let Some(want) = want_opt else { continue };
@@ -219,9 +207,8 @@ fn run_and_check_pipeline(
 
     let mut stage = |name: &'static str, pass: fn(View<'_>) -> Result<Func<TestHeap>, SimplifyError>| {
         let prev = cur.view();
-        let next = pass(prev).map_err(|error| {
-            Broken::Oracle(DiffBug::PassErr { stage: name, error, before: print(prev) })
-        })?;
+        let next =
+            pass(prev).map_err(|error| Broken::Oracle(DiffBug::PassErr { stage: name, error, before: print(prev) }))?;
         check_stage(name, prev, next.view())?;
         cur = next;
         Ok::<(), Broken<DiffBug>>(())
@@ -234,8 +221,7 @@ fn run_and_check_pipeline(
     stage("thread_jumps", |v| thread_jumps(v, TestHeap))?;
     stage("aegraph_optimize", |v| {
         let erased = Erased::new(TestHeap);
-        aegraph_optimize(v, AegraphOpts::new(true), erased.handle())
-            .map(|o| o.func.view().to_func_in(TestHeap))
+        aegraph_optimize(v, AegraphOpts::new(true), erased.handle()).map(|o| o.func.view().to_func_in(TestHeap))
     })?;
     stage("hoist_loop_invariants", |v| hoist_loop_invariants(v, TestHeap).map(|(f, _)| f))?;
     stage("eliminate_redundant_checks", |v| eliminate_redundant_checks(v, TestHeap).map(|o| o.func))?;
@@ -247,16 +233,13 @@ fn run_and_check_pipeline(
     stage("if_convert", |v| if_convert(v, 4, TestHeap).map(|o| o.func))?;
     if enable_semproof {
         stage("apply_semantic_proofs", |v| {
-            apply_semantic_proofs(v, &[], |r| r == PURE_DIV_REF.0 || r == PURE_LOAD_REF.0, TestHeap)
-                .map(|o| o.func)
+            apply_semantic_proofs(v, &[], |r| r == PURE_DIV_REF.0 || r == PURE_LOAD_REF.0, TestHeap).map(|o| o.func)
         })?;
     }
     stage("optimize_mach_egraph", |v| {
         optimize_mach_egraph(v, MachEGraphOpts::apple_m5(), None, TestHeap).map(|o| o.func)
     })?;
-    stage("superopt_a64", |v| {
-        superopt_a64(v, SuperoptOpts::apple_silicon(), |_| true, TestHeap).map(|o| o.func)
-    })
+    stage("superopt_a64", |v| superopt_a64(v, SuperoptOpts::apple_silicon(), |_| true, TestHeap).map(|o| o.func))
 }
 
 // ============================================================================
@@ -332,11 +315,15 @@ fn semproof_preserves_memory_reading_and_trapping_pure_calls() {
         b.ret(&[sum]);
         let func = must_ok_msg(b.finish_checked(), "pure_load across store");
 
-        let opt = must_ok_msg(apply_semantic_proofs(func.view(), &[], |r| r == PURE_LOAD_REF.0, TestHeap), "apply_semantic_proofs");
+        let opt = must_ok_msg(
+            apply_semantic_proofs(func.view(), &[], |r| r == PURE_LOAD_REF.0, TestHeap),
+            "apply_semantic_proofs",
+        );
         must_ok_msg(verify(opt.func.view()), "verified");
 
         let want = must_ok(eval::run_calls_in(func.view(), ROOT_ID, &[Val::Int(10)], BEFORE_FUEL, &callees, TestHeap));
-        let got = must_ok(eval::run_calls_in(opt.func.view(), ROOT_ID, &[Val::Int(10)], AFTER_FUEL, &callees, TestHeap));
+        let got =
+            must_ok(eval::run_calls_in(opt.func.view(), ROOT_ID, &[Val::Int(10)], AFTER_FUEL, &callees, TestHeap));
         assert_eq!(
             got,
             want,
@@ -378,12 +365,23 @@ fn semproof_preserves_memory_reading_and_trapping_pure_calls() {
         b.ret(&[res]);
         let func = must_ok_msg(b.finish_checked(), "0-trip loop pure_div");
 
-        let opt = must_ok_msg(apply_semantic_proofs(func.view(), &[], |r| r == PURE_DIV_REF.0, TestHeap), "apply_semantic_proofs");
+        let opt = must_ok_msg(
+            apply_semantic_proofs(func.view(), &[], |r| r == PURE_DIV_REF.0, TestHeap),
+            "apply_semantic_proofs",
+        );
         must_ok_msg(verify(opt.func.view()), "verified");
 
         for n_val in [0u128, 1, 5] {
-            let want = must_ok(eval::run_calls_in(func.view(), ROOT_ID, &[Val::Int(n_val)], BEFORE_FUEL, &callees, TestHeap));
-            let got = must_ok(eval::run_calls_in(opt.func.view(), ROOT_ID, &[Val::Int(n_val)], AFTER_FUEL, &callees, TestHeap));
+            let want =
+                must_ok(eval::run_calls_in(func.view(), ROOT_ID, &[Val::Int(n_val)], BEFORE_FUEL, &callees, TestHeap));
+            let got = must_ok(eval::run_calls_in(
+                opt.func.view(),
+                ROOT_ID,
+                &[Val::Int(n_val)],
+                AFTER_FUEL,
+                &callees,
+                TestHeap,
+            ));
             assert_eq!(
                 got,
                 want,
@@ -529,11 +527,7 @@ const ALL_FLOAT_CONDS: &[FloatCond] = &[
 ];
 
 fn draw_edge_const(tape: &Tape, b: &mut Builder<TestHeap, Full>, ty: Ty) -> Value {
-    let raw = if tape.coin("edge const") {
-        *tape.one_of(EDGE_I64, "edge val")
-    } else {
-        tape.next_u64("rand const")
-    };
+    let raw = if tape.coin("edge const") { *tape.one_of(EDGE_I64, "edge val") } else { tape.next_u64("rand const") };
     let bits = ty.bits(64);
     let masked = if bits >= 64 { raw } else { raw & ((1u64 << bits) - 1) };
     b.iconst(ty, u128::from(masked))
@@ -794,11 +788,7 @@ fn gen_int_mem_loop_func(tape: &Tape) -> Func<TestHeap> {
     let v_then = pool64[pool64.len() - 1];
     // Store to `pa` (offset 0 or 8) and optionally alias-select pointer.
     let use_alias = tape.coin("alias select store");
-    let dst_p = if use_alias && init_b {
-        b.select(Flags::NONE, x_low1, pa, pb)
-    } else {
-        pa
-    };
+    let dst_p = if use_alias && init_b { b.select(Flags::NONE, x_low1, pa, pb) } else { pa };
     b.store(Flags::NONE, v_then, dst_p, 0, MemAttrs::aligned(3));
     let ld_then = b.load(Ty::I64, Flags::NONE, pa, 0, MemAttrs::aligned(3));
     let out_then = b.binary(Op::Xor, Flags::NONE, v_then, ld_then);
@@ -960,11 +950,7 @@ fn diff_fuzz_int_mem_loop_full_opt_512_seeds() {
             (3, 1u64 << 63, 1u32 << 31),
             (5, (1u64 << 63) - 1, (1u32 << 31) - 1),
             (8, !0x1337u64, 0x1337),
-            (
-                tape.below(10, "arg n"),
-                tape.next_u64("arg x"),
-                super::trunc_u32(tape.next_u64("arg y")),
-            ),
+            (tape.below(10, "arg n"), tape.next_u64("arg x"), super::trunc_u32(tape.next_u64("arg y"))),
         ];
         run_and_check_pipeline(func.view(), &callees, &[Ty::I64], fixed_inputs, true)
     });
@@ -1030,7 +1016,8 @@ fn regression_aegraph_gvn_intersects_promise_flags_no_poison_leak() {
             );
         }
     }
-    let out = must_ok_msg(eval::run_in(v, &[Val::Int(u128::from(u64::MAX)), Val::Int(1)], BEFORE_FUEL, TestHeap), "eval");
+    let out =
+        must_ok_msg(eval::run_in(v, &[Val::Int(u128::from(u64::MAX)), Val::Int(1)], BEFORE_FUEL, TestHeap), "eval");
     match out {
         Outcome::Returned(ref vals) => assert_eq!(vals.as_slice(), &[Val::Int(0)]),
         other => panic!("expected Returned([0]), got {other:?}"),

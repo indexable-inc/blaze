@@ -35,8 +35,7 @@ pub fn map_std_leaf_no_std_core(rest: &str) -> (&'static str, String) {
         tail.split("::").next(),
         Some("alloc" | "alloc_zeroed" | "dealloc" | "realloc" | "handle_alloc_error"
             | "AllocError" | "Allocator" | "Global" | "GlobalAlloc" | "Layout" | "LayoutError")
-    ))
-        || rest.starts_with("boxed::")
+    )) || rest.starts_with("boxed::")
         || rest.starts_with("string::")
         || path_under(rest, "vec")
         || rest.starts_with("rc::")
@@ -62,7 +61,12 @@ fn path_under(path: &str, prefix: &str) -> bool {
     path == prefix || path.strip_prefix(prefix).is_some_and(|tail| tail.starts_with("::"))
 }
 
-fn map_path(path: &str, strategy: Option<AllocStrategy>, rewrites: &[(&str, &str)], budget: &mut Option<usize>) -> (String, bool, bool) {
+fn map_path(
+    path: &str,
+    strategy: Option<AllocStrategy>,
+    rewrites: &[(&str, &str)],
+    budget: &mut Option<usize>,
+) -> (String, bool, bool) {
     let (absolute, bare) = match path.strip_prefix("::") {
         Some(rest) => ("::", rest),
         None => ("", path),
@@ -70,8 +74,11 @@ fn map_path(path: &str, strategy: Option<AllocStrategy>, rewrites: &[(&str, &str
     if let Some(rest) = bare.strip_prefix("std::") {
         let (target, mapped) = match strategy {
             None => map_std_leaf_no_std_core(rest),
-            Some(AllocStrategy::KeepAllocForNow) if rest.starts_with("collections::")
-                || path_under(rest, "sync::Arc") || path_under(rest, "rc::Rc") => ("std", rest.to_owned()),
+            Some(AllocStrategy::KeepAllocForNow)
+                if rest.starts_with("collections::") || path_under(rest, "sync::Arc") || path_under(rest, "rc::Rc") =>
+            {
+                ("std", rest.to_owned())
+            }
             Some(_) => map_std_leaf(rest),
         };
         return (format!("{absolute}{target}::{mapped}"), target == "std", target == "alloc");
@@ -81,9 +88,10 @@ fn map_path(path: &str, strategy: Option<AllocStrategy>, rewrites: &[(&str, &str
     }
     // Treat destinations as terminal, including same-crate moves such as
     // foo:: -> foo::bar::. Otherwise each pass can add another segment.
-    if rewrites.iter().any(|&(_, new)| {
-        !new.is_empty() && (path_under(bare, new) || (new.ends_with("::") && bare.starts_with(new)))
-    }) {
+    if rewrites
+        .iter()
+        .any(|&(_, new)| !new.is_empty() && (path_under(bare, new) || (new.ends_with("::") && bare.starts_with(new))))
+    {
         return (path.to_owned(), bare == "std", false);
     }
     for &(old, new) in rewrites {
@@ -112,7 +120,8 @@ fn rewrite_use(
     let raw = tree.syntax().text().to_string();
     // Splitting cannot preserve the attachment of comments or the type-only
     // namespace of a grouped self import. Leave these imports intact.
-    if raw.contains("/*") || raw.contains("//")
+    if raw.contains("/*")
+        || raw.contains("//")
         || tree.syntax().descendants().any(|n| n.kind() == SyntaxKind::NAME_REF && n.text().to_string() == "self")
         || tree.syntax().descendants().filter_map(ast::UseTreeList::cast).any(|l| l.use_trees().next().is_none())
     {
@@ -132,19 +141,20 @@ fn rewrite_use(
             Some((p, a)) => (p, Some(a)),
             None => (leaf.as_str(), None),
         };
-        let (mut mapped, std, needs_alloc) = if matches!(strategy, Some(AllocStrategy::ExplicitAllocHandle | AllocStrategy::CxFrameScratch))
-            && matches!(path.trim_start_matches("::"), "std::vec::Vec" | "alloc::vec::Vec")
-        {
-            // Aliases are shadowed at use sites. Replacing just the import
-            // could leave e.g. Buf<T, A> referring to a one-parameter Vec.
-            if alias.is_some() {
-                (path.to_owned(), path.trim_start_matches("::").starts_with("std::"), false)
+        let (mut mapped, std, needs_alloc) =
+            if matches!(strategy, Some(AllocStrategy::ExplicitAllocHandle | AllocStrategy::CxFrameScratch))
+                && matches!(path.trim_start_matches("::"), "std::vec::Vec" | "alloc::vec::Vec")
+            {
+                // Aliases are shadowed at use sites. Replacing just the import
+                // could leave e.g. Buf<T, A> referring to a one-parameter Vec.
+                if alias.is_some() {
+                    (path.to_owned(), path.trim_start_matches("::").starts_with("std::"), false)
+                } else {
+                    ("blaze_own::cap::Vec".to_owned(), false, false)
+                }
             } else {
-                ("blaze_own::cap::Vec".to_owned(), false, false)
-            }
-        } else {
-            map_path(path, strategy, rewrites, budget)
-        };
+                map_path(path, strategy, rewrites, budget)
+            };
         remaining |= std;
         alloc |= needs_alloc;
         changed |= mapped != path;
@@ -167,10 +177,17 @@ fn rewrite_use(
                 let Some((root, tail)) = target.split_once("::") else { return (true, false) };
                 groups.entry(root).or_default().push(tail.to_owned());
             }
-            groups.into_iter().map(|(root, items)| {
-                if let [only] = items.as_slice() { format!("{root}::{only}") }
-                else { format!("{root}::{{{}}}", items.join(", ")) }
-            }).collect::<Vec<_>>().join(";\nuse ")
+            groups
+                .into_iter()
+                .map(|(root, items)| {
+                    if let [only] = items.as_slice() {
+                        format!("{root}::{only}")
+                    } else {
+                        format!("{root}::{{{}}}", items.join(", "))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(";\nuse ")
         } else {
             format!("{{{}}}", targets.join(", "))
         };
@@ -233,7 +250,8 @@ fn rewrite_path(
 /// arguments and attributes. A string or comment spelling std is harmless.
 fn has_std_tokens(root: &SourceFile) -> bool {
     root.syntax().descendants_with_tokens().filter_map(|e| e.into_token()).any(|t| {
-        t.kind() == SyntaxKind::IDENT && matches!(t.text(), "std" | "r#std")
+        t.kind() == SyntaxKind::IDENT
+            && matches!(t.text(), "std" | "r#std")
             && !t.parent().is_some_and(|p| p.ancestors().any(|a| is_cfg_test_item(&a)))
     })
 }
@@ -364,7 +382,10 @@ pub fn rewrite_rust_no_std_core(src: &str) -> (String, usize, bool, bool) {
     has_remaining_std |= has_std_tokens(&updated);
     // Imports in the file root are not visible inside inline modules.
     if !alloc_prelude_needed.is_empty()
-        && root.syntax().descendants().filter_map(ast::Module::cast)
+        && root
+            .syntax()
+            .descendants()
+            .filter_map(ast::Module::cast)
             .any(|m| m.item_list().is_some() && !is_cfg_test_item(m.syntax()))
     {
         has_remaining_std = true;
@@ -422,7 +443,10 @@ pub(super) fn is_cfg_test_item(node: &syntax::SyntaxNode) -> bool {
         return false;
     }
     for attr in node.children().filter_map(ast::Attr::cast) {
-        if attr.path().and_then(|path| path.segment()).and_then(|seg| seg.name_ref())
+        if attr
+            .path()
+            .and_then(|path| path.segment())
+            .and_then(|seg| seg.name_ref())
             .is_some_and(|name| name.text() == "test")
             || compact_path(attr.syntax()) == "#[cfg(test)]"
         {
@@ -459,9 +483,11 @@ pub fn insert_no_std_header(lib_src: &str, add_extern_alloc: bool) -> String {
             _ => {}
         }
     }
-    let already_alloc = root.syntax().children().filter_map(ast::ExternCrate::cast).any(|e| {
-        e.rename().is_none() && e.name_ref().is_some_and(|name| name.text().to_string() == "alloc")
-    });
+    let already_alloc = root
+        .syntax()
+        .children()
+        .filter_map(ast::ExternCrate::cast)
+        .any(|e| e.rename().is_none() && e.name_ref().is_some_and(|name| name.text().to_string() == "alloc"));
     if edits.is_empty() && already_no_std && forbidden && (!add_extern_alloc || already_alloc) {
         return lib_src.to_owned();
     }
@@ -569,14 +595,26 @@ fn shadows(root: &SourceFile, diagnose: bool) -> BTreeSet<String> {
                 let path = leaf.trim_start_matches("::");
                 if let Some((_, alias)) = path.split_once(" as ") {
                     shadowed.insert(alias.trim_start_matches("r#").to_owned());
-                } else if diagnose && path.rsplit_once("::").is_some_and(|(owner, name)| {
-                    matches!(owner, "blaze_own")
-                        && matches!(name, "Vec" | "FrameVec" | "UnmanagedVec" | "RegionVec")
-                }) {
+                } else if diagnose
+                    && path.rsplit_once("::").is_some_and(|(owner, name)| {
+                        matches!(owner, "blaze_own")
+                            && matches!(name, "Vec" | "FrameVec" | "UnmanagedVec" | "RegionVec")
+                    })
+                {
                     continue;
-                } else if !path.starts_with("std::") && !path.starts_with("alloc::") && !path.starts_with("rand::")
-                    && !matches!(path, "blaze_own::cap::Vec" | "blaze_hash::HashMap" | "blaze_hash::HashSet" | "blaze_own::BTreeMap"
-                        | "blaze_own::BTreeSet" | "blaze_own::Arc" | "blaze_own::Rc")
+                } else if !path.starts_with("std::")
+                    && !path.starts_with("alloc::")
+                    && !path.starts_with("rand::")
+                    && !matches!(
+                        path,
+                        "blaze_own::cap::Vec"
+                            | "blaze_hash::HashMap"
+                            | "blaze_hash::HashSet"
+                            | "blaze_own::BTreeMap"
+                            | "blaze_own::BTreeSet"
+                            | "blaze_own::Arc"
+                            | "blaze_own::Rc"
+                    )
                 {
                     if let Some(name) = path.rsplit("::").next() {
                         shadowed.insert(name.trim_start_matches("r#").to_owned());
@@ -593,7 +631,10 @@ fn vector_element(src: &str, path: &ast::Path) -> Option<(usize, ast::Type)> {
     let seg = path.segment()?;
     let start = usize::from(path.syntax().text_range().start());
     let end = usize::from(seg.name_ref()?.syntax().text_range().end());
-    if !matches!(src.get(start..end)?, "Vec" | "std::vec::Vec" | "alloc::vec::Vec" | "::std::vec::Vec" | "::alloc::vec::Vec") {
+    if !matches!(
+        src.get(start..end)?,
+        "Vec" | "std::vec::Vec" | "alloc::vec::Vec" | "::std::vec::Vec" | "::alloc::vec::Vec"
+    ) {
         return None;
     }
     let list = seg.generic_arg_list()?;
@@ -614,9 +655,7 @@ fn vector_factory(func: &ast::Fn, src: &str, shadowed: &BTreeSet<String>) -> Opt
         return None;
     }
     let owner = compact_path(path.qualifier()?.syntax());
-    if !matches!(owner.as_str(), "blaze_own")
-        || shadowed.contains("blaze_own")
-    {
+    if !matches!(owner.as_str(), "blaze_own") || shadowed.contains("blaze_own") {
         return None;
     }
     let segment = path.segment()?;
@@ -771,12 +810,21 @@ pub(super) fn rewrite_rust_source_expressions(
                     }
                 }
                 if alloc_arg.is_some() && node.parent().is_some_and(|p| p.kind() == SyntaxKind::PATH_TYPE) {
-                    if let (Some((head_end, _)), Some(func)) = (vector_element(src, &path), enclosing_threadable_fn(&node)) {
-                        let position = node.ancestors().find(|a| matches!(a.kind(),
-                            SyntaxKind::PARAM | SyntaxKind::LET_STMT | SyntaxKind::RET_TYPE | SyntaxKind::FN
-                        ));
+                    if let (Some((head_end, _)), Some(func)) =
+                        (vector_element(src, &path), enclosing_threadable_fn(&node))
+                    {
+                        let position = node.ancestors().find(|a| {
+                            matches!(
+                                a.kind(),
+                                SyntaxKind::PARAM | SyntaxKind::LET_STMT | SyntaxKind::RET_TYPE | SyntaxKind::FN
+                            )
+                        });
                         if let Some(position) = position.filter(|p| p.kind() != SyntaxKind::FN) {
-                            edits.push(SpanEdit { start, end: head_end, replacement: "blaze_own::cap::Vec".to_owned() });
+                            edits.push(SpanEdit {
+                                start,
+                                end: head_end,
+                                replacement: "blaze_own::cap::Vec".to_owned(),
+                            });
                             if position.kind() != SyntaxKind::RET_TYPE {
                                 bind_vector(&func);
                             }
@@ -784,7 +832,8 @@ pub(super) fn rewrite_rust_source_expressions(
                         }
                     }
                 }
-                has_remaining_std |= rewrite_path(&path, src, Some(alloc_strategy), crate_rewrites, &mut budget, &mut edits).0;
+                has_remaining_std |=
+                    rewrite_path(&path, src, Some(alloc_strategy), crate_rewrites, &mut budget, &mut edits).0;
             }
         } else if let Some(call) = ast::CallExpr::cast(node.clone()) {
             let Some(func) = enclosing_threadable_fn(&node) else { continue };
@@ -804,17 +853,24 @@ pub(super) fn rewrite_rust_source_expressions(
                 path.as_str()
             };
             let path = match bare.strip_prefix("std::").or_else(|| bare.strip_prefix("alloc::")) {
-                Some(rest) if rest.starts_with("vec::Vec::") || rest.starts_with("string::String::")
-                    || rest.starts_with("boxed::Box::") || rest.starts_with("sync::Arc::")
-                    || rest.starts_with("rc::Rc::") || rest.starts_with("collections::HashMap::")
-                    || rest.starts_with("collections::HashSet::") || rest.starts_with("collections::BTreeMap::")
-                    || rest.starts_with("collections::BTreeSet::") => {
+                Some(rest)
+                    if rest.starts_with("vec::Vec::")
+                        || rest.starts_with("string::String::")
+                        || rest.starts_with("boxed::Box::")
+                        || rest.starts_with("sync::Arc::")
+                        || rest.starts_with("rc::Rc::")
+                        || rest.starts_with("collections::HashMap::")
+                        || rest.starts_with("collections::HashSet::")
+                        || rest.starts_with("collections::BTreeMap::")
+                        || rest.starts_with("collections::BTreeSet::") =>
+                {
                     rest.split_once("::").map_or(bare, |(_, tail)| tail)
                 }
                 Some(_) | None => bare,
             };
             let mut iter = args.args();
-            if alloc_arg.is_some() && path.starts_with("Vec::<")
+            if alloc_arg.is_some()
+                && path.starts_with("Vec::<")
                 && (path.ends_with(">::new") || path.ends_with(">::with_capacity"))
             {
                 if let Some(owner) = callee.path().and_then(|p| p.qualifier()) {
@@ -834,7 +890,9 @@ pub(super) fn rewrite_rust_source_expressions(
                     ("Instant::now" | "std::time::Instant::now", Some(_) | None) => {
                         let binding = node.parent().and_then(ast::LetStmt::cast).and_then(|stmt| stmt.pat());
                         if let Some(ast::Pat::IdentPat(pat)) = binding {
-                            if let (Some(name), Some(scope)) = (pat.name(), node.parent().and_then(|stmt| stmt.parent())) {
+                            if let (Some(name), Some(scope)) =
+                                (pat.name(), node.parent().and_then(|stmt| stmt.parent()))
+                            {
                                 let id = name.text().to_string();
                                 let key = (func.syntax().text_range().start(), id.trim_start_matches("r#").to_owned());
                                 if bindings.get(&key) == Some(&true) && compact_path(pat.syntax()) == id {
@@ -870,10 +928,13 @@ pub(super) fn rewrite_rust_source_expressions(
             }
             let arg_start: usize = arg.syntax().text_range().start().into();
             let arg_end: usize = arg.syntax().text_range().end().into();
-            if src.get(start..arg_start).map_or(true, |text| text.contains('/')) || src.get(arg_end..end).map_or(true, |text| text.contains('/')) {
+            if src.get(start..arg_start).map_or(true, |text| text.contains('/'))
+                || src.get(arg_end..end).map_or(true, |text| text.contains('/'))
+            {
                 continue;
             }
-            let string = arg.syntax().kind() == SyntaxKind::LITERAL && src.get(arg_start..arg_end).is_some_and(|text| text.starts_with('"'));
+            let string = arg.syntax().kind() == SyntaxKind::LITERAL
+                && src.get(arg_start..arg_end).is_some_and(|text| text.starts_with('"'));
             let (prefix, suffix) = match (path, alloc_arg) {
                 ("env::var" | "std::env::var", Some(_) | None) if string => {
                     // Env::get returns Result<Option<&str>, NotAllowed>. Only
@@ -882,9 +943,8 @@ pub(super) fn rewrite_rust_source_expressions(
                     let discard = node.parent().and_then(ast::LetStmt::cast).is_some_and(|stmt| {
                         stmt.ty().is_none() && matches!(stmt.pat(), Some(ast::Pat::WildcardPat(_)))
                     });
-                    let key = src.get(arg_start..arg_end)
-                        .and_then(|s| s.strip_prefix('"'))
-                        .and_then(|s| s.strip_suffix('"'));
+                    let key =
+                        src.get(arg_start..arg_end).and_then(|s| s.strip_prefix('"')).and_then(|s| s.strip_suffix('"'));
                     if !discard || !key.is_some_and(|s| !s.is_empty() && !s.contains(['=', '\\', '\0'])) {
                         has_remaining_std = true;
                         continue;
@@ -895,17 +955,25 @@ pub(super) fn rewrite_rust_source_expressions(
                     bind_vector(&func);
                     ("blaze_own::cap::Vec::with_capacity(".to_owned(), ")".to_owned())
                 }
-                ("String::with_capacity", Some(a)) => ("blaze_own::String::with_capacity_in(".to_owned(), format!(", {a})")),
-                ("String::from", Some(a)) if string => ("blaze_own::String::from_str_in(".to_owned(), format!(", {a})")),
+                ("String::with_capacity", Some(a)) => {
+                    ("blaze_own::String::with_capacity_in(".to_owned(), format!(", {a})"))
+                }
+                ("String::from", Some(a)) if string => {
+                    ("blaze_own::String::from_str_in(".to_owned(), format!(", {a})"))
+                }
                 ("Box::new", Some(a)) => ("blaze_own::Box::new_in(".to_owned(), format!(", {a})")),
                 ("Arc::new", Some(a)) => ("blaze_own::Arc::new_in(".to_owned(), format!(", {a})")),
                 ("Rc::new", Some(a)) => ("blaze_own::Rc::new_in(".to_owned(), format!(", {a})")),
                 ("HashMap::with_capacity", Some(a)) => (
-                    format!("blaze_hash::Map::new(blaze_hash::MapOpts {{ hasher: blaze_hash::FixedState, alloc: {a}, capacity: Some("),
+                    format!(
+                        "blaze_hash::Map::new(blaze_hash::MapOpts {{ hasher: blaze_hash::FixedState, alloc: {a}, capacity: Some("
+                    ),
                     ") })".to_owned(),
                 ),
                 ("HashSet::with_capacity", Some(a)) => (
-                    format!("blaze_hash::Set::new(blaze_hash::SetOpts {{ hasher: blaze_hash::FixedState, alloc: {a}, capacity: Some("),
+                    format!(
+                        "blaze_hash::Set::new(blaze_hash::SetOpts {{ hasher: blaze_hash::FixedState, alloc: {a}, capacity: Some("
+                    ),
                     ") })".to_owned(),
                 ),
                 (_, Some(_) | None) => continue,
@@ -920,7 +988,9 @@ pub(super) fn rewrite_rust_source_expressions(
             let Some(name) = mc.name_ref() else { continue };
             let Some(recv) = mc.receiver() else { continue };
             let recv_end: usize = recv.syntax().text_range().end().into();
-            if src.get(recv_end..end).map_or(true, |text| text.contains('/')) || start != usize::from(recv.syntax().text_range().start()) {
+            if src.get(recv_end..end).map_or(true, |text| text.contains('/'))
+                || start != usize::from(recv.syntax().text_range().start())
+            {
                 continue;
             }
             let Some(receiver) = src.get(start..recv_end) else { return (src.to_owned(), 0, true) };
@@ -933,14 +1003,24 @@ pub(super) fn rewrite_rust_source_expressions(
                     let callee_end = usize::from(callee.syntax().text_range().end());
                     if let Some(hash_path @ ("blake3::hash" | "::blake3::hash")) = src.get(start..callee_end) {
                         let absolute = if hash_path.starts_with("::") { "::" } else { "" };
-                        edits.push(SpanEdit { start, end: callee_end, replacement: format!("{absolute}blaze_ids::b3::hash") });
+                        edits.push(SpanEdit {
+                            start,
+                            end: callee_end,
+                            replacement: format!("{absolute}blaze_ids::b3::hash"),
+                        });
                         covered_until = callee_end;
-                        let deref = node.parent().and_then(ast::PrefixExpr::cast)
+                        let deref = node
+                            .parent()
+                            .and_then(ast::PrefixExpr::cast)
                             .filter(|expr| expr.op_kind() == Some(ast::UnaryOp::Deref))
                             .and_then(|expr| expr.op_token());
                         if let Some(star) = deref {
                             let range = star.text_range();
-                            edits.push(SpanEdit { start: range.start().into(), end: range.end().into(), replacement: String::new() });
+                            edits.push(SpanEdit {
+                                start: range.start().into(),
+                                end: range.end().into(),
+                                replacement: String::new(),
+                            });
                             edits.push(SpanEdit { start: recv_end, end, replacement: String::new() });
                         } else {
                             edits.push(SpanEdit { start, end: start, replacement: "(&".to_owned() });
@@ -951,8 +1031,11 @@ pub(super) fn rewrite_rust_source_expressions(
                 }
             }
             let Some(func) = enclosing_threadable_fn(&node) else { continue };
-            if method == "elapsed" && mc.generic_arg_list().is_none() && matches!(recv, ast::Expr::PathExpr(_))
-                && instants.get(&(func.syntax().text_range().start(), receiver.trim_start_matches("r#").to_owned()))
+            if method == "elapsed"
+                && mc.generic_arg_list().is_none()
+                && matches!(recv, ast::Expr::PathExpr(_))
+                && instants
+                    .get(&(func.syntax().text_range().start(), receiver.trim_start_matches("r#").to_owned()))
                     .is_some_and(|scope| scope.contains_range(range))
             {
                 // std saturates backwards readings to zero.
@@ -981,7 +1064,9 @@ pub(super) fn rewrite_rust_source_expressions(
                     // unambiguous destination type without type checking.
                     let ty = if let Some(stmt) = node.parent().and_then(ast::LetStmt::cast) {
                         stmt.ty()
-                    } else if func.body().and_then(|body| body.tail_expr())
+                    } else if func
+                        .body()
+                        .and_then(|body| body.tail_expr())
                         .is_some_and(|tail| tail.syntax().text_range() == range)
                     {
                         func.ret_type().and_then(|ret| ret.ty())
@@ -1002,13 +1087,22 @@ pub(super) fn rewrite_rust_source_expressions(
                 bind_vector(&func);
             } else if mc.generic_arg_list().is_none() {
                 if matches!(method.as_str(), "to_string" | "to_owned")
-                    && recv.syntax().kind() == SyntaxKind::LITERAL && receiver.starts_with('"')
+                    && recv.syntax().kind() == SyntaxKind::LITERAL
+                    && receiver.starts_with('"')
                 {
-                    edits.push(SpanEdit { start, end, replacement: format!("blaze_own::String::from_str_in({}, {a})", receiver) });
+                    edits.push(SpanEdit {
+                        start,
+                        end,
+                        replacement: format!("blaze_own::String::from_str_in({}, {a})", receiver),
+                    });
                     covered_until = end;
                 } else if method == "to_vec" && ast::ArrayExpr::cast(recv.syntax().clone()).is_some() {
                     bind_vector(&func);
-                    edits.push(SpanEdit { start, end: start, replacement: "blaze_own::cap::Vec::from_slice(&(".to_owned() });
+                    edits.push(SpanEdit {
+                        start,
+                        end: start,
+                        replacement: "blaze_own::cap::Vec::from_slice(&(".to_owned(),
+                    });
                     edits.push(SpanEdit { start: recv_end, end, replacement: "))".to_owned() });
                 }
             }
@@ -1029,10 +1123,14 @@ pub(super) fn rewrite_rust_source_expressions(
             // Keep the complete token payload including a possible newline
             // terminating a // comment. The item's semicolon is outside tt.
             let Some(payload) = src.get(open..end) else { return (src.to_owned(), 0, true) };
-            let Some(inner) = payload.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            let Some(inner) = payload
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
                 .or_else(|| payload.strip_prefix('(').and_then(|s| s.strip_suffix(')')))
                 .or_else(|| payload.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
-            else { return (src.to_owned(), 0, true) };
+            else {
+                return (src.to_owned(), 0, true)
+            };
             let replacement = match name.as_str() {
                 "format" | "std::format" | "alloc::format" => format!("blaze_own::format_in!({a}, {inner})"),
                 "vec" | "std::vec" | "alloc::vec" => {
@@ -1046,7 +1144,9 @@ pub(super) fn rewrite_rust_source_expressions(
                         let (Some(value), Some(count)) = (
                             src.get(open.saturating_add(1)..usize::from(range.start())),
                             src.get(usize::from(range.end())..end.saturating_sub(1)),
-                        ) else { return (src.to_owned(), 0, true) };
+                        ) else {
+                            return (src.to_owned(), 0, true)
+                        };
                         format!("blaze_own::cap::Vec::from_elem({value},{count})")
                     } else {
                         // Move the elements, as vec![...] does, without requiring Clone.

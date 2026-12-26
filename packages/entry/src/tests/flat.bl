@@ -1,7 +1,7 @@
 //! The runtime clock carries authority even inside another type.
 
-use blaze_flat::AnyAddress;
 use blaze_clock::Clock;
+use blaze_flat::AnyAddress;
 use blaze_runtime::own::{Verdict, reaches};
 
 #[expect(dead_code, reason = "a shape for the walk to decide, never built")]

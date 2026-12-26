@@ -184,8 +184,7 @@ impl Forgiving {
                 // Four symbols are 24 bits; the output index trails the input's, so this writes
                 // only bytes already read.
                 let [_, b0, b1, b2] = acc.to_be_bytes();
-                buf.get_mut(o..o + 3).ok_or(DecodeError::Length { len: symbols })?
-                    .copy_from_slice(&[b0, b1, b2]);
+                buf.get_mut(o..o + 3).ok_or(DecodeError::Length { len: symbols })?.copy_from_slice(&[b0, b1, b2]);
                 o += 3;
                 (acc, held) = (0, 0);
             }
@@ -201,8 +200,7 @@ impl Forgiving {
             // 18 bits: two bytes, two bits dropped.
             3 => {
                 let [.., b0, b1] = (acc >> 2).to_be_bytes();
-                buf.get_mut(o..o + 2).ok_or(DecodeError::Length { len: symbols })?
-                    .copy_from_slice(&[b0, b1]);
+                buf.get_mut(o..o + 2).ok_or(DecodeError::Length { len: symbols })?.copy_from_slice(&[b0, b1]);
                 o += 2;
             }
             _ => return Err(DecodeError::Length { len: symbols }),
@@ -257,10 +255,9 @@ impl fmt::Display for DecodeError {
             }
             DecodeError::Length { len } => write!(f, "no base64 text of this engine is {len} bytes long"),
             DecodeError::Padding { at } => write!(f, "`=` at offset {at} is not padding this engine allows"),
-            DecodeError::TrailingBits { at } => write!(
-                f,
-                "the base64 symbol at offset {at} sets bits past the last byte (not canonical)"
-            ),
+            DecodeError::TrailingBits { at } => {
+                write!(f, "the base64 symbol at offset {at} sets bits past the last byte (not canonical)")
+            }
             DecodeError::OutputTooSmall(small) => small.fmt(f),
         }
     }
@@ -293,11 +290,12 @@ impl Engine {
 
     /// The most bytes a text of `len` bytes decodes to.
     pub const fn decoded_len_most(&self, len: usize) -> usize {
-        len / 4 * 3 + match len % 4 {
-            2 => 1,
-            3 => 2,
-            _ => 0,
-        }
+        len / 4 * 3
+            + match len % 4 {
+                2 => 1,
+                3 => 2,
+                _ => 0,
+            }
     }
 
     /// Writes the encoding of `input` to the start of `out`; the bytes written.
@@ -330,20 +328,10 @@ impl Engine {
     }
 
     /// Emit a whole quantum per call, with padding confined to the last quantum.
-    fn encode_quanta(
-        &self,
-        mut input: &[u8],
-        plant: impl Planted<Base64Plant>,
-        mut write: impl FnMut(&[u8]),
-    ) {
+    fn encode_quanta(&self, mut input: &[u8], plant: impl Planted<Base64Plant>, mut write: impl FnMut(&[u8])) {
         let a = self.alphabet;
         while let &[b0, b1, b2, ref rest @ ..] = input {
-            write(&[
-                a.symbol(b0 >> 2),
-                a.symbol((b0 << 4) | (b1 >> 4)),
-                a.symbol((b1 << 2) | (b2 >> 6)),
-                a.symbol(b2),
-            ]);
+            write(&[a.symbol(b0 >> 2), a.symbol((b0 << 4) | (b1 >> 4)), a.symbol((b1 << 2) | (b2 >> 6)), a.symbol(b2)]);
             input = rest;
         }
         match *input {
@@ -408,10 +396,7 @@ impl Engine {
         }
         let mut slots = out.iter_mut();
         self.decode_symbols(input, symbols, |byte| {
-            let slot = slots.next().ok_or(DecodeError::OutputTooSmall(OutputTooSmall {
-                need: have + 1,
-                have,
-            }))?;
+            let slot = slots.next().ok_or(DecodeError::OutputTooSmall(OutputTooSmall { need: have + 1, have }))?;
             *slot = byte;
             Ok(())
         })

@@ -8,9 +8,7 @@ use blaze_own::byte_cursor::RevBitSlack8;
 use blaze_own::{AllocFailure, Int, Pow2Array, RevBitCursor, SliceWriter, Vec};
 
 use crate::ZstdError;
-use crate::fse::{
-    FwdBitWriter, FseDecTable, FseEncTable, normalize_fse_counts, write_fse_header,
-};
+use crate::fse::{FseDecTable, FseEncTable, FwdBitWriter, normalize_fse_counts, write_fse_header};
 
 const MAX_HUFF_BITS: u8 = 11;
 const MAX_HUFF_TABLE_SIZE: usize = 1 << MAX_HUFF_BITS;
@@ -137,11 +135,7 @@ impl HuffTable {
             let fse_data = src.get(1..total_bytes)?;
 
             let mut fse_table = FseDecTable::new_empty();
-            let hdr_len = fse_table.decode_header_and_build_opt(
-                fse_data,
-                HUFF_FSE_MAX_SYMBOL,
-                HUFF_FSE_MAX_LOG,
-            )?;
+            let hdr_len = fse_table.decode_header_and_build_opt(fse_data, HUFF_FSE_MAX_SYMBOL, HUFF_FSE_MAX_LOG)?;
             let bitstream = fse_data.get(hdr_len..)?;
             let mut br = RevBitCursor::new(bitstream)?;
 
@@ -201,11 +195,7 @@ impl HuffTable {
         self.decode_description_inner(src).ok_or(ZstdError::CorruptHuffman)
     }
 
-    fn build_from_weights_inner(
-        &mut self,
-        weights: &mut Pow2Array<u8, 256>,
-        num_explicit: usize,
-    ) -> Option<()> {
+    fn build_from_weights_inner(&mut self, weights: &mut Pow2Array<u8, 256>, num_explicit: usize) -> Option<()> {
         if num_explicit == 0 || num_explicit > 255 {
             return None;
         }
@@ -375,9 +365,7 @@ impl HuffTable {
                         let rep = 1usize.checked_shl((w1 - min_w1).truncate_to::<u32>())?;
                         let s1_list = sorted_slice.get(s1_start..s1_end)?;
                         for &s1 in s1_list {
-                            let entry = HuffEntryX2(
-                                base0.wrapping_add((u32::from(s1) << 8) | nb1_shifted),
-                            );
+                            let entry = HuffEntryX2(base0.wrapping_add((u32::from(s1) << 8) | nb1_shifted));
                             let next_pos = dst_pos.checked_add(rep)?;
                             let dst = x2_slice.get_mut(dst_pos..next_pos)?;
                             dst.fill(entry);
@@ -477,11 +465,7 @@ impl HuffTable {
     /// Decode a single reverse Huffman bitstream directly into pre-sized `dst` using a
     /// register-resident [`RevBitSlack8`] cursor and double-symbol `X2` lookups (4 lookups =
     /// 4..8 bytes per 8-byte batched store).
-    pub(crate) fn decode_1_stream_into_slice(
-        &self,
-        src: &[u8],
-        dst: &mut [u8],
-    ) -> Result<(), ZstdError> {
+    pub(crate) fn decode_1_stream_into_slice(&self, src: &[u8], dst: &mut [u8]) -> Result<(), ZstdError> {
         let shift_r = self.lookup_shift()?;
         let mut br = RevBitCursor::new(src).ok_or(ZstdError::CorruptHuffman)?;
         let mut sw = SliceWriter::new(dst);
@@ -578,12 +562,9 @@ impl HuffTable {
         let w2 = st.d2.len().saturating_sub(rem2);
         let w3 = st.d3.len().saturating_sub(rem3);
         let w4 = st.d4.len().saturating_sub(rem4);
-        let (Some(t1), Some(t2), Some(t3), Some(t4)) = (
-            st.d1.get_mut(w1..),
-            st.d2.get_mut(w2..),
-            st.d3.get_mut(w3..),
-            st.d4.get_mut(w4..),
-        ) else {
+        let (Some(t1), Some(t2), Some(t3), Some(t4)) =
+            (st.d1.get_mut(w1..), st.d2.get_mut(w2..), st.d3.get_mut(w3..), st.d4.get_mut(w4..))
+        else {
             return false;
         };
 
@@ -597,11 +578,7 @@ impl HuffTable {
     /// Decode an RFC 8878 §4.2.2 4-stream Huffman literals payload directly into pre-sized `dst`
     /// using 4 independent double-symbol `HUF_4X2` streams, register-resident [`RevBitSlack8`]
     /// reloads, and `SliceWriter` 64-bit batched stores (16..32 symbols per iteration).
-    pub(crate) fn decode_4_streams_into_slice(
-        &self,
-        src: &[u8],
-        dst: &mut [u8],
-    ) -> Result<(), ZstdError> {
+    pub(crate) fn decode_4_streams_into_slice(&self, src: &[u8], dst: &mut [u8]) -> Result<(), ZstdError> {
         let shift_r = self.lookup_shift()?;
         if !self.decode_4_streams_inner(src, dst, shift_r) {
             return Err(ZstdError::CorruptHuffman);
@@ -722,19 +699,13 @@ fn decode_4_streams_fast_leaf_inner(
 
 /// Zero-call leaf fast loop specialized for 11-bit Huffman tables (`shift_r == 53`).
 #[inline(never)]
-fn decode_4_streams_fast_leaf_11(
-    table: &Pow2Array<HuffEntryX2, MAX_HUFF_TABLE_SIZE>,
-    st: &mut Huff4FastState<'_, '_>,
-) {
+fn decode_4_streams_fast_leaf_11(table: &Pow2Array<HuffEntryX2, MAX_HUFF_TABLE_SIZE>, st: &mut Huff4FastState<'_, '_>) {
     decode_4_streams_fast_leaf_inner(table, 53, st);
 }
 
 /// Zero-call leaf fast loop specialized for 10-bit Huffman tables (`shift_r == 54`).
 #[inline(never)]
-fn decode_4_streams_fast_leaf_10(
-    table: &Pow2Array<HuffEntryX2, MAX_HUFF_TABLE_SIZE>,
-    st: &mut Huff4FastState<'_, '_>,
-) {
+fn decode_4_streams_fast_leaf_10(table: &Pow2Array<HuffEntryX2, MAX_HUFF_TABLE_SIZE>, st: &mut Huff4FastState<'_, '_>) {
     decode_4_streams_fast_leaf_inner(table, 54, st);
 }
 
@@ -1030,10 +1001,7 @@ fn build_huffman_weights(counts: &[u32; 256], weights: &mut [u8; 256]) -> Option
 
 /// Write an RFC 8878 §4.2.1.1 FSE-compressed Huffman weights description into `dst`.
 /// Returns `Ok(true)` if written and `< 128` bytes payload, `Ok(false)` otherwise.
-fn encode_fse_weights<A: Allocator + Copy>(
-    explicit_weights: &[u8],
-    dst: &mut Vec<u8, A>,
-) -> Result<bool, ZstdError> {
+fn encode_fse_weights<A: Allocator + Copy>(explicit_weights: &[u8], dst: &mut Vec<u8, A>) -> Result<bool, ZstdError> {
     let n = explicit_weights.len();
     if n < 2 || n > 255 {
         return Ok(false);
@@ -1067,11 +1035,7 @@ fn encode_fse_weights<A: Allocator + Copy>(
     let &[ref prefix @ .., penultimate, last] = explicit_weights else {
         return Err(ZstdError::CorruptHuffman);
     };
-    let (last_even_w, last_odd_w) = if n % 2 == 0 {
-        (penultimate, last)
-    } else {
-        (last, penultimate)
-    };
+    let (last_even_w, last_odd_w) = if n % 2 == 0 { (penultimate, last) } else { (last, penultimate) };
 
     let Some(mut state1) = enc.init_state_biased(last_even_w) else {
         return Ok(false);
@@ -1135,9 +1099,7 @@ fn write_jump_table(
     let s1_len = payload.get(s1_start..s2_start).ok_or(ZstdError::CorruptHuffman)?.len();
     let s2_len = payload.get(s2_start..s3_start).ok_or(ZstdError::CorruptHuffman)?.len();
     let s3_len = payload.get(s3_start..s4_start).ok_or(ZstdError::CorruptHuffman)?.len();
-    let (Ok(l1), Ok(l2), Ok(l3)) =
-        (u16::try_from(s1_len), u16::try_from(s2_len), u16::try_from(s3_len))
-    else {
+    let (Ok(l1), Ok(l2), Ok(l3)) = (u16::try_from(s1_len), u16::try_from(s2_len), u16::try_from(s3_len)) else {
         return Ok(false);
     };
     let [a0, a1] = l1.to_le_bytes();
@@ -1301,11 +1263,13 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
             } else {
                 5
             };
-            let current = comp_size.widen_to::<u64>()
+            let current = comp_size
+                .widen_to::<u64>()
                 .checked_mul(u64::from(cache.prev_lit_len))
                 .and_then(|v| v.checked_mul(100))
                 .ok_or(ZstdError::CorruptLiterals)?;
-            let trained = lit_len.widen_to::<u64>()
+            let trained = lit_len
+                .widen_to::<u64>()
                 .checked_mul(u64::from(cache.prev_comp_size))
                 .and_then(|v| v.checked_mul(107))
                 .ok_or(ZstdError::CorruptLiterals)?;
@@ -1415,15 +1379,13 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
     for sym in 0..=max_sym {
         let w = weights.get(sym).copied().unwrap_or(0);
         if w > 0 {
-            let len = max_bits.checked_sub(w).and_then(|n| n.checked_add(1))
-                .ok_or(ZstdError::CorruptHuffman)?;
+            let len = max_bits.checked_sub(w).and_then(|n| n.checked_add(1)).ok_or(ZstdError::CorruptHuffman)?;
             let count = *counts.get(sym).ok_or(ZstdError::CorruptHuffman)?;
             est_bits = est_bits.saturating_add(u64::from(count) * u64::from(len));
         }
     }
     let est_hdr_bytes = if max_sym <= 128 { 1 + max_sym / 2 + max_sym % 2 } else { 48 };
-    let est_new_bytes = (est_bits >> 3).saturate::<usize>()
-        .saturating_add(est_hdr_bytes).saturating_add(12);
+    let est_new_bytes = (est_bits >> 3).saturate::<usize>().saturating_add(est_hdr_bytes).saturating_add(12);
 
     let payload_limit = lit_len.saturating_sub(8);
     if can_reuse && reuse_bytes <= est_new_bytes.saturating_add(lit_len >> 7) && reuse_bytes < payload_limit {

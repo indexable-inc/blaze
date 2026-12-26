@@ -60,12 +60,16 @@ fn sequence(name: &str, strings: Strings, max: u32, steps: &[Step<'_>]) {
     let mut encoder = Encoder::agreed(max, strings, alloc());
     let mut decoder = Decoder::new(max, alloc());
     for (k, step) in steps.iter().enumerate() {
-        let fields: Vec<Field<'_>> =
-            step.fields.iter().map(|(n, v)| Field::new(n.as_bytes(), v.as_bytes())).collect();
+        let fields: Vec<Field<'_>> = step.fields.iter().map(|(n, v)| Field::new(n.as_bytes(), v.as_bytes())).collect();
         with alloc = alloc() {
             let mut out = cap::Vec::new();
             ok(encoder.encode(fields.iter().copied(), &mut out), "encode");
-            assert_eq!(bytes(out.as_slice()), step.block, "{name} block {}: the encoder's bytes differ from the RFC's", k + 1);
+            assert_eq!(
+                bytes(out.as_slice()),
+                step.block,
+                "{name} block {}: the encoder's bytes differ from the RFC's",
+                k + 1
+            );
         }
         let mut got = Fields::new_in(alloc());
         ok(decoder.decode(&step.block, &mut got, u32::MAX), "decode");
@@ -151,12 +155,23 @@ fn c2_3_literal_never_indexed() {
 /// C.2.4: an indexed field.
 #[test]
 fn c2_4_indexed() {
-    sequence("C.2.4", Strings::Raw, 4096, &[Step { fields: &[(":method", "GET")], block: hex("82"), table: &[], size: 0 }]);
+    sequence(
+        "C.2.4",
+        Strings::Raw,
+        4096,
+        &[Step { fields: &[(":method", "GET")], block: hex("82"), table: &[], size: 0 }],
+    );
 }
 
-const R1: &[(&str, &str)] = &[(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "www.example.com")];
-const R2: &[(&str, &str)] =
-    &[(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "www.example.com"), ("cache-control", "no-cache")];
+const R1: &[(&str, &str)] =
+    &[(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "www.example.com")];
+const R2: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "http"),
+    (":path", "/"),
+    (":authority", "www.example.com"),
+    ("cache-control", "no-cache"),
+];
 const R3: &[(&str, &str)] = &[
     (":method", "GET"),
     (":scheme", "https"),
@@ -166,7 +181,8 @@ const R3: &[(&str, &str)] = &[
 ];
 const T1: &[(&str, &str)] = &[(":authority", "www.example.com")];
 const T2: &[(&str, &str)] = &[("cache-control", "no-cache"), (":authority", "www.example.com")];
-const T3: &[(&str, &str)] = &[("custom-key", "custom-value"), ("cache-control", "no-cache"), (":authority", "www.example.com")];
+const T3: &[(&str, &str)] =
+    &[("custom-key", "custom-value"), ("cache-control", "no-cache"), (":authority", "www.example.com")];
 
 /// C.3: three requests without Huffman.
 #[test]
@@ -278,21 +294,17 @@ fn c6_responses_with_huffman() {
         &[
             Step {
                 fields: S1,
-                block: hex(
-                    "4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81 66e0 82a6 2d1b ff6e
-                     919d 29ad 1718 63c7 8f0b 97c8 e9ae 82ae 43d3",
-                ),
+                block: hex("4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81 66e0 82a6 2d1b ff6e
+                     919d 29ad 1718 63c7 8f0b 97c8 e9ae 82ae 43d3"),
                 table: U1,
                 size: 222,
             },
             Step { fields: S2, block: hex("4883 640e ffc1 c0bf"), table: U2, size: 222 },
             Step {
                 fields: S3,
-                block: hex(
-                    "88c1 6196 d07a be94 1054 d444 a820 0595 040b 8166 e084 a62d 1bff c05a 839b d9ab 77ad 94e7
+                block: hex("88c1 6196 d07a be94 1054 d444 a820 0595 040b 8166 e084 a62d 1bff c05a 839b d9ab 77ad 94e7
                      821d d7f2 e6c7 b335 dfdf cd5b 3960 d5af 2708 7f36 72c1 ab27 0fb5 291f 9587 3160 65c0 03ed
-                     4ee5 b106 3d50 07",
-                ),
+                     4ee5 b106 3d50 07"),
                 table: U3,
                 size: 215,
             },
@@ -340,11 +352,9 @@ fn every_byte_round_trips_through_huffman() {
 #[test]
 fn bad_huffman_is_refused() {
     use crate::hpack::Halt;
-    let refused = |input: &[u8]| {
-        with alloc = alloc() {
-            let mut out = cap::Vec::new();
-            huffman::decode(input, &mut out).err()
-        }
+    let refused = |input: &[u8]| with alloc = alloc() {
+        let mut out = cap::Vec::new();
+        huffman::decode(input, &mut out).err()
     };
     // '0' is 00000; padded with zeros, not EOS's ones.
     assert_eq!(refused(&[0b0000_0000]), Some(Halt::Fault(HpackFault::HuffmanPadding)));
@@ -512,12 +522,6 @@ fn discarded_literals_still_validate_and_update_the_table() {
     assert!(decoded.over);
     assert_eq!(fields.iter().count(), 0);
     assert_eq!(d.table().size(), 0);
-    assert_eq!(
-        d.decode(&hex("01 81 00"), &mut fields, 0),
-        Err(Halt::Fault(HpackFault::HuffmanPadding))
-    );
-    assert_eq!(
-        d.decode(&hex("01 84 ff ff ff ff"), &mut fields, 0),
-        Err(Halt::Fault(HpackFault::HuffmanEos))
-    );
+    assert_eq!(d.decode(&hex("01 81 00"), &mut fields, 0), Err(Halt::Fault(HpackFault::HuffmanPadding)));
+    assert_eq!(d.decode(&hex("01 84 ff ff ff ff"), &mut fields, 0), Err(Halt::Fault(HpackFault::HuffmanEos)));
 }

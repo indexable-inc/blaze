@@ -1,11 +1,11 @@
 use super::{
-    CompletedMarker, PATH_NAME_REF_KINDS, Parser, Sink, TokenSet, delimited, expressions,
-    generic_args, items, name_ref_mod_path, opt_ret_type, types,
+    CompletedMarker, PATH_NAME_REF_KINDS, Parser, Sink, TokenSet, delimited, expressions, generic_args, items,
+    name_ref_mod_path, opt_ret_type, types,
 };
 use crate::SyntaxKind::{
-    AS_KW, COLON, COLON2, COMMA, CRATE_KW, DOT, DOT2, EQ, GENERIC_ARG_LIST, IDENT, L_ANGLE, L_CURLY,
-    L_PAREN, PARENTHESIZED_ARG_LIST, PATH, PATH_SEGMENT, POUND, RETURN_TYPE_SYNTAX, R_ANGLE,
-    R_BRACK, R_PAREN, SELF_KW, SELF_TYPE_KW, STAR, SUPER_KW, TYPE_ANCHOR,
+    AS_KW, COLON, COLON2, COMMA, CRATE_KW, DOT, DOT2, EQ, GENERIC_ARG_LIST, IDENT, L_ANGLE, L_CURLY, L_PAREN,
+    PARENTHESIZED_ARG_LIST, PATH, PATH_SEGMENT, POUND, R_ANGLE, R_BRACK, R_PAREN, RETURN_TYPE_SYNTAX, SELF_KW,
+    SELF_TYPE_KW, STAR, SUPER_KW, TYPE_ANCHOR,
 };
 
 pub(super) const PATH_FIRST: TokenSet =
@@ -40,10 +40,7 @@ pub(super) fn expr_path<S: Sink>(p: &mut Parser<'_, S>) {
     path(p, Mode::Expr);
 }
 
-pub(crate) fn type_path_for_qualifier<S: Sink>(
-    p: &mut Parser<'_, S>,
-    qual: CompletedMarker,
-) -> CompletedMarker {
+pub(crate) fn type_path_for_qualifier<S: Sink>(p: &mut Parser<'_, S>, qual: CompletedMarker) -> CompletedMarker {
     path_for_qualifier(p, Mode::Type, qual)
 }
 
@@ -66,11 +63,21 @@ fn path<S: Sink>(p: &mut Parser<'_, S>, mode: Mode) -> Option<CompletedMarker> {
     Some(path_for_qualifier(p, mode, qual))
 }
 
-fn path_for_qualifier<S: Sink>(
-    p: &mut Parser<'_, S>,
-    mode: Mode,
-    mut qual: CompletedMarker,
-) -> CompletedMarker {
+/// `.Name`: a member of the type that is expected here.
+pub(super) fn at_short_path<S: Sink>(p: &Parser<'_, S>) -> bool {
+    p.at(DOT) && p.nth_at(1, IDENT) && p.blaze_enabled_at(0)
+}
+
+pub(super) fn short_path<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
+    let path = p.start();
+    let segment = p.start();
+    p.bump(DOT);
+    name_ref_mod_path(p);
+    segment.complete(p, PATH_SEGMENT);
+    path.complete(p, PATH)
+}
+
+fn path_for_qualifier<S: Sink>(p: &mut Parser<'_, S>, mode: Mode, mut qual: CompletedMarker) -> CompletedMarker {
     loop {
         if p.at(COLON2) && !(mode == Mode::Use && matches!(p.nth(2), STAR | L_CURLY)) {
             let path = qual.precede(p);
@@ -78,12 +85,7 @@ fn path_for_qualifier<S: Sink>(
             path_segment(p, mode, false);
             let path = path.complete(p, PATH);
             qual = path;
-        } else if mode == Mode::Type
-            && p.blaze_comptime_enabled()
-            && p.at(DOT)
-            && !p.at(DOT2)
-            && p.nth_at(1, IDENT)
-        {
+        } else if mode == Mode::Type && p.blaze_comptime_enabled() && p.at(DOT) && !p.at(DOT2) && p.nth_at(1, IDENT) {
             // Blaze comptime field-type projection in type position (`f.ty`, `Option<f.ty>`),
             // strictly gated on Blaze editions / extensions.
             let path = qual.precede(p);
@@ -97,8 +99,7 @@ fn path_for_qualifier<S: Sink>(
     }
 }
 
-const EXPR_PATH_SEGMENT_RECOVERY_SET: TokenSet =
-    expressions::EXPR_RECOVERY_SET.union(items::ITEM_RECOVERY_SET);
+const EXPR_PATH_SEGMENT_RECOVERY_SET: TokenSet = expressions::EXPR_RECOVERY_SET.union(items::ITEM_RECOVERY_SET);
 const TYPE_PATH_SEGMENT_RECOVERY_SET: TokenSet = types::TYPE_RECOVERY_SET;
 
 fn path_segment<S: Sink>(p: &mut Parser<'_, S>, mode: Mode, first: bool) -> Option<CompletedMarker> {
@@ -137,17 +138,12 @@ fn path_segment<S: Sink>(p: &mut Parser<'_, S>, mode: Mode, first: bool) -> Opti
         } else {
             let recover_set = match mode {
                 Mode::Use => items::ITEM_RECOVERY_SET,
-                Mode::Attr => {
-                    items::ITEM_RECOVERY_SET.union(TokenSet::new(&[R_BRACK, EQ, POUND]))
-                }
+                Mode::Attr => items::ITEM_RECOVERY_SET.union(TokenSet::new(&[R_BRACK, EQ, POUND])),
                 Mode::Vis => items::ITEM_RECOVERY_SET.union(TokenSet::new(&[R_PAREN])),
                 Mode::Type => TYPE_PATH_SEGMENT_RECOVERY_SET,
                 Mode::Expr => EXPR_PATH_SEGMENT_RECOVERY_SET,
             };
-            empty &= p.err_recover(
-                "expected identifier, `self`, `super`, `crate`, or `Self`",
-                recover_set,
-            );
+            empty &= p.err_recover("expected identifier, `self`, `super`, `crate`, or `Self`", recover_set);
             if empty {
                 // test_err empty_segment
                 // use crate::;

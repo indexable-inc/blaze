@@ -92,12 +92,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         Self {
             total_items,
             default_row_h: row_height.max(8.0).min(f32::MAX),
-            rows: RowStorage {
-                alloc,
-                heights: Vec::new(),
-                fenwick: Vec::new(),
-                bound_item: Vec::new(),
-            },
+            rows: RowStorage { alloc, heights: Vec::new(), fenwick: Vec::new(), bound_item: Vec::new() },
             scroll_y: 0.0,
             pool: Vec::new(),
             action_base: 0,
@@ -254,8 +249,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         prefix: &str,
         pool_size: usize,
         action_base: u32,
-    ) -> Result<(), UiError>
-    using alloc: Alloc<'a> {
+    ) -> Result<(), UiError> using alloc: Alloc<'a> {
         if let Some(last) = pool_size.checked_sub(1) {
             let index = u32::try_from(last)?;
             action_base.checked_add(index).ok_or(UiError::CapacityExceeded)?;
@@ -430,9 +424,5 @@ fn f32_floor_usize(v: f32) -> usize {
         return usize::MAX;
     }
     let significand = blaze_int::idx((v.to_bits() & 0x7f_ffff) | 0x80_0000);
-    if exponent < 23 {
-        significand >> (23 - exponent)
-    } else {
-        significand << (exponent - 23)
-    }
+    if exponent < 23 { significand >> (23 - exponent) } else { significand << (exponent - 23) }
 }

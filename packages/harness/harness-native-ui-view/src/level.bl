@@ -41,7 +41,12 @@ pub fn show(v: View<'_>, at: usize, n: usize, words: Words<'_>) {
     if let Some(ticks) = track.part("ticks") {
         crate::for_each_of(ticks, (0..n).map(|i| (format!("t{i}"), "ui.LevelTick", ())), |_, (), _| {});
     }
-    for ([group, part], s) in [(["head", "label"], words.label), (["head", "value"], words.value), (["scale", "lo"], words.lo), (["scale", "hi"], words.hi)] {
+    for ([group, part], s) in [
+        (["head", "label"], words.label),
+        (["head", "value"], words.value),
+        (["scale", "lo"], words.lo),
+        (["scale", "hi"], words.hi),
+    ] {
         if let Some(p) = v.part(group).and_then(|h| h.part(part)) {
             p.text(s);
         }

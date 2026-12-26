@@ -4,23 +4,20 @@
 
 use core::cmp::min;
 
-use crate::ast::ExprKind as E;
 use crate::ast;
+use crate::ast::ExprKind as E;
 use crate::ast::token::Delimiter;
-use crate::span::Span;
 use crate::iter::IterExt;
+use crate::span::Span;
 use blaze_trace::debug;
 
 use crate::closures;
 use crate::config::lists::{DefinitiveListTactic, ListTactic, SeparatorTactic};
 use crate::config::{Config, StyleEdition};
 use crate::expr::{
-    can_be_overflowed_expr, is_every_expr_simple, is_method_call, is_nested_call, is_simple_expr,
-    rewrite_cond,
+    can_be_overflowed_expr, is_every_expr_simple, is_method_call, is_nested_call, is_simple_expr, rewrite_cond,
 };
-use crate::lists::{
-    ListFormatting, ListItem, Separator, definitive_tactic, itemize_list, write_list,
-};
+use crate::lists::{ListFormatting, ListItem, Separator, definitive_tactic, itemize_list, write_list};
 use crate::macros::MacroArg;
 use crate::patterns::{TuplePatField, can_be_overflowed_pat};
 use crate::rewrite::{Rewrite, RewriteContext, RewriteError, RewriteErrorExt, RewriteResult};
@@ -29,8 +26,7 @@ use crate::source_map::SpanUtils;
 use crate::spanned::Spanned;
 use crate::types::{SegmentParam, can_be_overflowed_type};
 use crate::utils::{
-    count_newlines, extra_offset, first_line_width, last_line_used_width, last_line_width, mk_sp,
-    unicode_str_width,
+    count_newlines, extra_offset, first_line_width, last_line_used_width, last_line_width, mk_sp, unicode_str_width,
 };
 
 /// A list of `format!`-like macros, that take a long format string and a list of arguments to
@@ -190,23 +186,21 @@ impl Rewrite for OverflowableItem<'_> {
                     let next = if crate::utils::last_line_contains_single_line_comment(&after) {
                         Some(next_line()?)
                     } else {
-                        let prefix_width = used(&prefix)
-                            .saturating_sub(shape.used_width())
-                            .saturating_add(1);
+                        let prefix_width = used(&prefix).saturating_sub(shape.used_width()).saturating_add(1);
                         let inline = shape.offset_left(prefix_width, item.span());
                         let inline_width = inline.as_ref().map_or(0, |s| s.width);
                         // A second traversal doubles the work at each nested named call.
-                        let nested = || matches!(&item.kind, ast::ExprKind::Call(_, args)
+                        let nested = || {
+                            matches!(&item.kind, ast::ExprKind::Call(_, args)
                             if args.iter().any(|a| a.label.is_some()))
-                            || matches!(&item.kind, ast::ExprKind::MethodCall(mc)
-                                if mc.args.iter().any(|a| a.label.is_some()));
+                                || matches!(&item.kind, ast::ExprKind::MethodCall(mc)
+                                if mc.args.iter().any(|a| a.label.is_some()))
+                        };
                         let inline_attempted = inline.is_ok();
-                        match inline
-                            .map_err(RewriteError::from)
-                            .and_then(|s| item.rewrite_result(context, s))
-                        {
+                        match inline.map_err(RewriteError::from).and_then(|s| item.rewrite_result(context, s)) {
                             Ok(rhs) => {
-                                if first_line_width(&rhs) > inline_width && !nested()
+                                if first_line_width(&rhs) > inline_width
+                                    && !nested()
                                     && let Ok(next) = next_line()
                                     && next.width > inline_width
                                 {
@@ -302,6 +296,25 @@ impl<'a> OverflowableItem<'a> {
         }
     }
 
+    /// `..EMPTY` at the end of `Group(tree: true, ..EMPTY)`, after which no comma may stand.
+    fn is_rest(&self) -> bool {
+        matches!(self, OverflowableItem::Expr(expr) if matches!(expr.kind, ast::ExprKind::Range(None, ..)))
+    }
+
+    /// `(0, 1, -1)`: a table of them fills its lines, as a table of numbers does.
+    fn is_point(&self) -> bool {
+        let OverflowableItem::Expr(expr) = self else { return false };
+        let (ast::ExprKind::Tup(parts) | ast::ExprKind::Array(parts)) = &expr.kind else { return false };
+        parts.iter().all(|part| {
+            let value = match &part.kind {
+                ast::ExprKind::Unary(_, value) => value,
+                _ => part,
+            };
+            matches!(&value.kind, ast::ExprKind::Lit(lit)
+                if matches!(lit.kind, ast::token::LitKind::Integer | ast::token::LitKind::Float))
+        })
+    }
+
     pub(crate) fn is_simple(&self) -> bool {
         match self {
             OverflowableItem::Expr(expr) => is_simple_expr(expr),
@@ -367,9 +380,7 @@ impl<'a> OverflowableItem<'a> {
                 ast::MetaItemInner::Lit(..) => false,
                 ast::MetaItemInner::MetaItem(..) => true,
             },
-            OverflowableItem::SegmentParam(SegmentParam::Type(ty)) => {
-                can_be_overflowed_type(context, ty, len)
-            }
+            OverflowableItem::SegmentParam(SegmentParam::Type(ty)) => can_be_overflowed_type(context, ty, len),
             OverflowableItem::TuplePatField(pat) => can_be_overflowed_pat(context, pat, len),
             OverflowableItem::Ty(ty) => can_be_overflowed_type(context, ty, len),
             OverflowableItem::SegmentParam(
@@ -432,19 +443,8 @@ pub(crate) fn rewrite_with_parens<'a, T: 'a + IntoOverflowableItem<'a>>(
     item_max_width: usize,
     force_separator_tactic: Option<SeparatorTactic>,
 ) -> RewriteResult {
-    Context::new(
-        context,
-        items,
-        ident,
-        shape,
-        span,
-        "(",
-        ")",
-        item_max_width,
-        force_separator_tactic,
-        None,
-    )
-    .rewrite(shape)
+    Context::new(context, items, ident, shape, span, "(", ")", item_max_width, force_separator_tactic, None)
+        .rewrite(shape)
 }
 
 pub(crate) fn rewrite_with_angle_brackets<'a, T: 'a + IntoOverflowableItem<'a>>(
@@ -454,19 +454,7 @@ pub(crate) fn rewrite_with_angle_brackets<'a, T: 'a + IntoOverflowableItem<'a>>(
     shape: Shape,
     span: Span,
 ) -> RewriteResult {
-    Context::new(
-        context,
-        items,
-        ident,
-        shape,
-        span,
-        "<",
-        ">",
-        context.config.max_width(),
-        None,
-        None,
-    )
-    .rewrite(shape)
+    Context::new(context, items, ident, shape, span, "<", ">", context.config.max_width(), None, None).rewrite(shape)
 }
 
 pub(crate) fn rewrite_with_square_brackets<'a, T: 'a + IntoOverflowableItem<'a>>(
@@ -557,23 +545,14 @@ impl<'a> Context<'a> {
     }
 
     fn items_span(&self) -> Span {
-        let span_lo = self
-            .context
-            .snippet_provider
-            .span_after(self.span, self.prefix);
+        let span_lo = self.context.snippet_provider.span_after(self.span, self.prefix);
         mk_sp(span_lo, self.span.hi())
     }
 
-    fn rewrite_last_item_with_overflow(
-        &self,
-        last_list_item: &mut ListItem,
-        shape: Shape,
-    ) -> Option<String> {
+    fn rewrite_last_item_with_overflow(&self, last_list_item: &mut ListItem, shape: Shape) -> Option<String> {
         let last_item = self.last_item()?;
         let rewrite = match last_item {
-            OverflowableItem::Expr(expr) if expr.label.is_some() => {
-                last_item.rewrite(self.context, shape)
-            }
+            OverflowableItem::Expr(expr) if expr.label.is_some() => last_item.rewrite(self.context, shape),
             OverflowableItem::Expr(expr) => {
                 match expr.kind {
                     // When overflowing the closure which consists of a single control flow
@@ -595,26 +574,55 @@ impl<'a> Context<'a> {
                     | ast::ExprKind::Loop(..)
                     | ast::ExprKind::While(..)
                     | ast::ExprKind::Match(..) => {
-                        let multi_line = rewrite_cond(self.context, expr, shape)
-                            .map_or(false, |cond| cond.contains('\n'));
+                        let multi_line =
+                            rewrite_cond(self.context, expr, shape).map_or(false, |cond| cond.contains('\n'));
 
-                        if multi_line {
-                            None
-                        } else {
-                            expr.rewrite(self.context, shape)
-                        }
+                        if multi_line { None } else { expr.rewrite(self.context, shape) }
                     }
 
-                    E::Array(..) | E::ConstBlock(..) | E::Call(..) | E::MethodCall(..)
-                    | E::Tup(..) | E::Binary(..) | E::Unary(..) | E::Move(..) | E::Lit(..)
-                    | E::Cast(..) | E::Type(..) | E::Let(..) | E::Block(..) | E::Gen(..)
-                    | E::Await(..) | E::Use(..) | E::TryBlock(..) | E::Assign(..)
-                    | E::AssignOp(..) | E::Field(..) | E::Index(..) | E::Range(..)
-                    | E::Underscore | E::Path(..) | E::AddrOf(..) | E::Break(..)
-                    | E::Continue(..) | E::Ret(..) | E::InlineAsm(..) | E::OffsetOf(..)
-                    | E::MacCall(..) | E::Struct(..) | E::Repeat(..) | E::Paren(..) | E::Try(..)
-                    | E::Yield(..) | E::Yeet(..) | E::Become(..) | E::IncludedBytes(..)
-                    | E::FormatArgs(..) | E::UnsafeBinderCast(..) | E::GcaMacro(..) | E::Err(..)
+                    E::Array(..)
+                    | E::ConstBlock(..)
+                    | E::Call(..)
+                    | E::MethodCall(..)
+                    | E::Tup(..)
+                    | E::Binary(..)
+                    | E::Unary(..)
+                    | E::Move(..)
+                    | E::Lit(..)
+                    | E::Cast(..)
+                    | E::Type(..)
+                    | E::Let(..)
+                    | E::Block(..)
+                    | E::Gen(..)
+                    | E::Await(..)
+                    | E::Use(..)
+                    | E::PrefixedBlock(..)
+                    | E::Assign(..)
+                    | E::AssignOp(..)
+                    | E::Field(..)
+                    | E::Index(..)
+                    | E::Range(..)
+                    | E::Underscore
+                    | E::Path(..)
+                    | E::AddrOf(..)
+                    | E::Break(..)
+                    | E::Continue(..)
+                    | E::Ret(..)
+                    | E::InlineAsm(..)
+                    | E::OffsetOf(..)
+                    | E::MacCall(..)
+                    | E::Struct(..)
+                    | E::Repeat(..)
+                    | E::Paren(..)
+                    | E::Try(..)
+                    | E::Yield(..)
+                    | E::Yeet(..)
+                    | E::Become(..)
+                    | E::IncludedBytes(..)
+                    | E::FormatArgs(..)
+                    | E::UnsafeBinderCast(..)
+                    | E::GcaMacro(..)
+                    | E::Err(..)
                     | E::Dummy => expr.rewrite(self.context, shape),
                 }
             }
@@ -653,9 +661,7 @@ impl<'a> Context<'a> {
         let placeholder = if overflow_last {
             let old_value = self.context.force_one_line_chain.get();
             match self.last_item() {
-                Some(OverflowableItem::Expr(expr))
-                    if !combine_arg_with_callee && is_method_call(expr) =>
-                {
+                Some(OverflowableItem::Expr(expr)) if !combine_arg_with_callee && is_method_call(expr) => {
                     self.context.force_one_line_chain.replace(true);
                 }
                 Some(OverflowableItem::MacroArg(MacroArg::Expr(expr)))
@@ -679,15 +685,8 @@ impl<'a> Context<'a> {
                 )
                 | None => (),
             }
-            let result = last_item_shape(
-                &self.items,
-                list_items,
-                self.one_line_shape,
-                self.item_max_width,
-            )
-            .and_then(|arg_shape| {
-                self.rewrite_last_item_with_overflow(list_items.last_mut()?, arg_shape)
-            });
+            let result = last_item_shape(&self.items, list_items, self.one_line_shape, self.item_max_width)
+                .and_then(|arg_shape| self.rewrite_last_item_with_overflow(list_items.last_mut()?, arg_shape));
             self.context.force_one_line_chain.replace(old_value);
             result
         } else {
@@ -702,20 +701,17 @@ impl<'a> Context<'a> {
         // Replace the stub with the full overflowing last argument if the rewrite
         // succeeded and its first line fits with the other arguments.
         match (overflow_last, tactic, placeholder) {
-            (true, DefinitiveListTactic::Horizontal, Some(ref overflowed))
-                if self.items.len() == 1 =>
-            {
+            (true, DefinitiveListTactic::Horizontal, Some(ref overflowed)) if self.items.len() == 1 => {
                 // When we are rewriting a nested function call, we restrict the
                 // budget for the inner function to avoid them being deeply nested.
                 // However, when the inner function has a prefix or a suffix
                 // (e.g., `foo() as u32`), this budget reduction may produce poorly
                 // formatted code, where a prefix or a suffix being left on its own
                 // line. Here we explicitly check those cases.
-                if count_newlines(overflowed) == 1 && !matches!(self.items.last(), Some(OverflowableItem::Expr(expr)) if expr.label.is_some()) {
-                    let rw = self
-                        .items
-                        .last()
-                        .and_then(|last_item| last_item.rewrite(self.context, self.nested_shape));
+                if count_newlines(overflowed) == 1
+                    && !matches!(self.items.last(), Some(OverflowableItem::Expr(expr)) if expr.label.is_some())
+                {
+                    let rw = self.items.last().and_then(|last_item| last_item.rewrite(self.context, self.nested_shape));
                     let no_newline = rw.as_ref().map_or(false, |s| !s.contains('\n'));
                     if no_newline {
                         last.item = rw.unknown_error();
@@ -733,9 +729,7 @@ impl<'a> Context<'a> {
             | (true, _, None)
             | (
                 true,
-                DefinitiveListTactic::Vertical
-                | DefinitiveListTactic::Mixed
-                | DefinitiveListTactic::SpecialMacro(_),
+                DefinitiveListTactic::Vertical | DefinitiveListTactic::Mixed | DefinitiveListTactic::SpecialMacro(_),
                 Some(_),
             ) => {
                 last.item = self
@@ -769,16 +763,20 @@ impl<'a> Context<'a> {
                                     self.nested_shape.width,
                                 ) == DefinitiveListTactic::Horizontal
                             };
-                            if all_simple && args_around_format(list_items, num_args_before)
-                                .is_some_and(|(before, after)| fits(before) && fits(after))
+                            if all_simple
+                                && args_around_format(list_items, num_args_before)
+                                    .is_some_and(|(before, after)| fits(before) && fits(after))
                             {
                                 tactic = DefinitiveListTactic::SpecialMacro(num_args_before);
                             }
-                        } else if is_every_expr_simple(&self.items)
-                            && no_long_items(
-                                list_items,
-                                self.context.config.short_array_element_width_threshold(),
-                            )
+                        } else if (is_every_expr_simple(&self.items)
+                            && no_long_items(list_items, self.context.config.short_array_element_width_threshold()))
+                            || (self.context.config.is_blaze()
+                                && self.items.len() > MAX_ROWS
+                                && !list_items.iter().any(ListItem::has_comment)
+                                && no_long_items(list_items, MAX_PACKED_WIDTH)
+                                && (is_every_expr_simple(&self.items)
+                                    || self.items.iter().all(OverflowableItem::is_point)))
                         {
                             tactic = DefinitiveListTactic::Mixed;
                         }
@@ -816,15 +814,15 @@ impl<'a> Context<'a> {
         let tactic = self.try_overflow_last_item(&mut list_items);
         let trailing_separator = if let Some(tactic) = self.force_separator_tactic {
             tactic
-        } else if !self.context.use_block_indent() {
+        } else if !self.context.use_block_indent()
+            || (self.context.config.is_blaze() && self.items.last().is_some_and(OverflowableItem::is_rest))
+        {
             SeparatorTactic::Never
         } else {
             self.context.config.trailing_comma()
         };
         let ends_with_newline = match tactic {
-            DefinitiveListTactic::Vertical | DefinitiveListTactic::Mixed => {
-                self.context.use_block_indent()
-            }
+            DefinitiveListTactic::Vertical | DefinitiveListTactic::Mixed => self.context.use_block_indent(),
             DefinitiveListTactic::Horizontal | DefinitiveListTactic::SpecialMacro(_) => false,
         };
 
@@ -833,16 +831,12 @@ impl<'a> Context<'a> {
             .trailing_separator(trailing_separator)
             .ends_with_newline(ends_with_newline);
 
-        write_list(&list_items, &fmt)
-            .map(|items_str| (tactic == DefinitiveListTactic::Horizontal, items_str))
+        write_list(&list_items, &fmt).map(|items_str| (tactic == DefinitiveListTactic::Horizontal, items_str))
     }
 
     fn wrap_items(&self, items_str: &str, shape: Shape, is_extendable: bool) -> String {
         let shape = Shape {
-            width: shape.width.saturating_sub(last_line_width(
-                self.ident,
-                self.context.config.tab_spaces(),
-            )),
+            width: shape.width.saturating_sub(last_line_width(self.ident, self.context.config.tab_spaces())),
             ..shape
         };
 
@@ -851,24 +845,13 @@ impl<'a> Context<'a> {
             None => (self.prefix, self.suffix),
         };
 
-        let extend_width = if items_str.is_empty() {
-            2
-        } else {
-            first_line_width(items_str) + 1
-        };
-        let nested_indent_str = self
-            .nested_shape
-            .indent
-            .to_string_with_newline(self.context.config);
-        let indent_str = shape
-            .block()
-            .indent
-            .to_string_with_newline(self.context.config);
+        let extend_width = if items_str.is_empty() { 2 } else { first_line_width(items_str) + 1 };
+        let nested_indent_str = self.nested_shape.indent.to_string_with_newline(self.context.config);
+        let indent_str = shape.block().indent.to_string_with_newline(self.context.config);
         let mut result = String::with_capacity(items_str.len().min(crate::MAX_INITIAL_CAPACITY));
         result.push_str(self.ident);
         result.push_str(prefix);
-        let force_single_line = if self.context.config.style_edition() >= StyleEdition::Edition2024
-        {
+        let force_single_line = if self.context.config.style_edition() >= StyleEdition::Edition2024 {
             !self.context.use_block_indent() || (is_extendable && extend_width <= shape.width)
         } else {
             // 2 = `()`
@@ -895,10 +878,7 @@ impl<'a> Context<'a> {
         let (extendable, items_str) = self.rewrite_items()?;
 
         // If we are using visual indent style and failed to format, retry with block indent.
-        if !self.context.use_block_indent()
-            && need_block_indent(&items_str, self.nested_shape)
-            && !extendable
-        {
+        if !self.context.use_block_indent() && need_block_indent(&items_str, self.nested_shape) && !extendable {
             self.context.use_block.replace(true);
             let result = self.rewrite(shape);
             self.context.use_block.replace(false);
@@ -910,16 +890,11 @@ impl<'a> Context<'a> {
 }
 
 fn need_block_indent(s: &str, shape: Shape) -> bool {
-    s.lines().skip(1).any(|s| {
-        s.find(|c| !char::is_whitespace(c))
-            .map_or(false, |w| w + 1 < shape.indent.width())
-    })
+    s.lines().skip(1).any(|s| s.find(|c| !char::is_whitespace(c)).map_or(false, |w| w + 1 < shape.indent.width()))
 }
 
 fn can_be_overflowed(context: &RewriteContext<'_>, items: &[OverflowableItem<'_>]) -> bool {
-    items
-        .last()
-        .map_or(false, |x| x.can_be_overflowed(context, items.len()))
+    items.last().map_or(false, |x| x.can_be_overflowed(context, items.len()))
 }
 
 /// Returns a shape for the last argument which is going to be overflowed.
@@ -932,44 +907,31 @@ fn last_item_shape(
     if items.len() == 1 && !lists.get(0)?.is_nested_call() {
         return Some(shape);
     }
-    let offset = items
-        .iter()
-        .dropping_back(1)
-        .try_fold(0usize, |offset, item| {
-            // Match the horizontal list's comment and separator budget.
-            offset.checked_add(crate::lists::total_item_width(item))?.checked_add(2)
-        })?;
-    Shape {
-        width: min(args_max_width, shape.width),
-        ..shape
-    }
-    .offset_left_opt(offset)
+    let offset = items.iter().dropping_back(1).try_fold(0usize, |offset, item| {
+        // Match the horizontal list's comment and separator budget.
+        offset.checked_add(crate::lists::total_item_width(item))?.checked_add(2)
+    })?;
+    Shape { width: min(args_max_width, shape.width), ..shape }.offset_left_opt(offset)
 }
 
-fn shape_from_indent_style(
-    context: &RewriteContext<'_>,
-    shape: Shape,
-    overhead: usize,
-    offset: usize,
-) -> Shape {
+fn shape_from_indent_style(context: &RewriteContext<'_>, shape: Shape, overhead: usize, offset: usize) -> Shape {
     let (shape, overhead) = if context.use_block_indent() {
-        let shape = shape
-            .block()
-            .block_indent(context.config.tab_spaces())
-            .with_max_width(context.config);
+        let shape = shape.block().block_indent(context.config.tab_spaces()).with_max_width(context.config);
         (shape, 1) // 1 = ","
     } else {
         (shape.visual_indent(offset), overhead)
     };
-    Shape {
-        width: shape.width.saturating_sub(overhead),
-        ..shape
-    }
+    Shape { width: shape.width.saturating_sub(overhead), ..shape }
 }
 
+/// Up to this many values can be the rows of a matrix, one on each line. A longer list fills its lines.
+const MAX_ROWS: usize = 8;
+
+/// The widest literal, name or group of numbers of which several stand on a line.
+const MAX_PACKED_WIDTH: usize = 24;
+
 fn no_long_items(list: &[ListItem], short_array_element_width_threshold: usize) -> bool {
-    list.iter()
-        .all(|item| unicode_str_width(item.inner_as_ref()) <= short_array_element_width_threshold)
+    list.iter().all(|item| unicode_str_width(item.inner_as_ref()) <= short_array_element_width_threshold)
 }
 
 #[test]
@@ -994,11 +956,7 @@ pub(crate) fn maybe_get_args_offset(
     args: &[OverflowableItem<'_>],
     config: &Config,
 ) -> Option<(bool, usize)> {
-    if let Some(&(_, num_args_before)) = args
-        .get(0)?
-        .special_cases(config)
-        .find(|&&(s, _)| s == callee_str)
-    {
+    if let Some(&(_, num_args_before)) = args.get(0)?.special_cases(config).find(|&&(s, _)| s == callee_str) {
         let all_simple = args_around_format(args, num_args_before)
             .is_some_and(|(before, after)| is_every_expr_simple(before) && is_every_expr_simple(after));
 

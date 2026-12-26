@@ -62,10 +62,7 @@ impl Abandoned {
     /// The sum of two counts, saturating each counter at `u64::MAX`.
     #[must_use]
     pub const fn plus(self, other: Abandoned) -> Abandoned {
-        Abandoned {
-            growths: self.growths.saturating_add(other.growths),
-            bytes: self.bytes.saturating_add(other.bytes),
-        }
+        Abandoned { growths: self.growths.saturating_add(other.growths), bytes: self.bytes.saturating_add(other.bytes) }
     }
 
     /// Fraction of `peak_bytes` abandoned by non-top growths/shrinks in basis points

@@ -25,8 +25,8 @@ pub use blaze_ed25519::sha512;
 pub use blaze_ids::b3::{Hasher as Blake3, OUT_LEN as BLAKE3_LEN, hash as blake3};
 pub use blaze_ids::crc32c::{crc32c, extend as crc32c_extend};
 pub use blaze_pqc::sha3::{
-    SHA3_256_LEN, SHA3_512_LEN, Sha3_256, Sha3_512, Shake128, Shake256, XofReader, sha3_256,
-    sha3_512, shake128, shake256,
+    SHA3_256_LEN, SHA3_512_LEN, Sha3_256, Sha3_512, Shake128, Shake256, XofReader, sha3_256, sha3_512, shake128,
+    shake256,
 };
 pub use blaze_sha256::{Sha256, digest as sha256};
 
@@ -224,10 +224,7 @@ fn xxh32_finish(mut h: u32, len: u64, mut rem: &[u8]) -> u32 {
         rem = tail;
     }
     while let &[b, ref tail @ ..] = rem {
-        h = h
-            .wrapping_add(u32::from(b).wrapping_mul(XXH32_P5))
-            .rotate_left(11)
-            .wrapping_mul(XXH32_P1);
+        h = h.wrapping_add(u32::from(b).wrapping_mul(XXH32_P5)).rotate_left(11).wrapping_mul(XXH32_P1);
         rem = tail;
     }
     h ^= h >> 15;
@@ -264,25 +261,19 @@ mod tests {
     fn rfc4231_hmac_sha256_vectors() {
         let k1 = [0x0bu8; 20];
         let t1 = hmac_sha256(&k1, b"Hi There");
-        let e1 = blaze_hex::decode_array::<32>(
-            b"b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
-        )
-        .expect("hex");
+        let e1 = blaze_hex::decode_array::<32>(b"b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+            .expect("hex");
         assert!(ct_eq(&t1, &e1));
 
         let t2 = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
-        let e2 = blaze_hex::decode_array::<32>(
-            b"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
-        )
-        .expect("hex");
+        let e2 = blaze_hex::decode_array::<32>(b"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+            .expect("hex");
         assert!(ct_eq(&t2, &e2));
 
         let k6 = [0xaau8; 131];
         let t6 = hmac_sha256(&k6, b"Test Using Larger Than Block-Size Key - Hash Key First");
-        let e6 = blaze_hex::decode_array::<32>(
-            b"60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
-        )
-        .expect("hex");
+        let e6 = blaze_hex::decode_array::<32>(b"60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+            .expect("hex");
         assert!(ct_eq(&t6, &e6));
 
         let mut mac = HmacSha256::new(b"Jefe");
@@ -312,8 +303,7 @@ mod tests {
             let split = if mlen == 0 {
                 0
             } else {
-                usize::try_from(tape.below(u64::try_from(mlen).unwrap_or(0) + 1, "split"))
-                    .unwrap_or(0)
+                usize::try_from(tape.below(u64::try_from(mlen).unwrap_or(0) + 1, "split")).unwrap_or(0)
             };
             let oneshot = hmac_sha256(key.as_slice(), msg.as_slice());
             let mut stream = HmacSha256::new(key.as_slice());

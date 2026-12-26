@@ -37,9 +37,7 @@ fn osc_3008_basic_end_command() {
 // context_signal.zig:308 "OSC 3008: start with metadata fields"
 #[test]
 fn osc_3008_start_with_metadata_fields() {
-    let c = ctx(
-        b"3008;start=bed86fab93af4328bbed0a1224af6d40;type=container;user=lennart;hostname=zeta",
-    );
+    let c = ctx(b"3008;start=bed86fab93af4328bbed0a1224af6d40;type=container;user=lennart;hostname=zeta");
     assert_eq!(c.action, ContextAction::Start);
     assert_eq!(c.id, b"bed86fab93af4328bbed0a1224af6d40");
     assert_eq!(c.context_type(), Some(ContextType::Container));

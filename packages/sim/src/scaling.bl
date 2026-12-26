@@ -184,19 +184,9 @@ impl fmt::Display for ScalingViolation {
         if self.small_val == 0 && self.large_val > 0 {
             f.write_str("inf")?;
         } else {
-            write!(
-                f,
-                "{}.{:02}x",
-                self.observed_ratio_x100 / 100,
-                self.observed_ratio_x100 % 100
-            )?;
+            write!(f, "{}.{:02}x", self.observed_ratio_x100 / 100, self.observed_ratio_x100 % 100)?;
         }
-        write!(
-            f,
-            " > max allowed {}.{:02}x)",
-            self.max_allowed_ratio_x100 / 100,
-            self.max_allowed_ratio_x100 % 100
-        )
+        write!(f, " > max allowed {}.{:02}x)", self.max_allowed_ratio_x100 / 100, self.max_allowed_ratio_x100 % 100)
     }
 }
 
@@ -265,10 +255,9 @@ fn theoretical_growth(bound: ScalingBound, n_small: usize, n_large: usize) -> (u
         ScalingBound::O1 => (1, 1),
         ScalingBound::OLogN => (log2_q16_clamped(n_large), log2_q16_clamped(n_small)),
         ScalingBound::ON => (large, small),
-        ScalingBound::ONLogN => (
-            large.wrapping_mul(log2_q16_clamped(n_large)),
-            small.wrapping_mul(log2_q16_clamped(n_small)),
-        ),
+        ScalingBound::ONLogN => {
+            (large.wrapping_mul(log2_q16_clamped(n_large)), small.wrapping_mul(log2_q16_clamped(n_small)))
+        }
         ScalingBound::ON2 => (large.wrapping_mul(large), small.wrapping_mul(small)),
     }
 }
@@ -325,8 +314,7 @@ pub fn check_axis(
     if n_small == 0 || n_large <= n_small {
         return Err(AxisError::InvalidSizes { n_small, n_large });
     }
-    measure_axis(axis, bound, n_small, n_large, small, large, slack_pct)
-        .map_err(AxisError::Violation)
+    measure_axis(axis, bound, n_small, n_large, small, large, slack_pct).map_err(AxisError::Violation)
 }
 
 #[blaze::limit(alloc, block)]
@@ -412,24 +400,8 @@ pub fn check_work_scaling(
     small: WorkSample,
     large: WorkSample,
 ) -> Result<(), ScalingViolation> {
-    measure_axis(
-        Axis::Time,
-        time_bound,
-        cfg.n_small,
-        cfg.n_large,
-        small.steps,
-        large.steps,
-        cfg.slack_pct,
-    )?;
-    measure_axis(
-        Axis::Space,
-        space_bound,
-        cfg.n_small,
-        cfg.n_large,
-        small.bytes,
-        large.bytes,
-        cfg.slack_pct,
-    )
+    measure_axis(Axis::Time, time_bound, cfg.n_small, cfg.n_large, small.steps, large.steps, cfg.slack_pct)?;
+    measure_axis(Axis::Space, space_bound, cfg.n_small, cfg.n_large, small.bytes, large.bytes, cfg.slack_pct)
 }
 
 /// Run `measure` at `cfg.n_small` and `cfg.n_large`, and check both `steps` (`time_bound`) and

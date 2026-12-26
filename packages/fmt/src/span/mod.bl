@@ -147,18 +147,10 @@ impl SpanData {
     }
 }
 
-pub const DUMMY_SP: Span = Span {
-    lo: BytePos(0),
-    hi: BytePos(0),
-};
+pub const DUMMY_SP: Span = Span { lo: BytePos(0), hi: BytePos(0) };
 
 impl Span {
-    pub fn new(
-        mut lo: BytePos,
-        mut hi: BytePos,
-        _ctxt: SyntaxContext,
-        _parent: Option<LocalDefId>,
-    ) -> Span {
+    pub fn new(mut lo: BytePos, mut hi: BytePos, _ctxt: SyntaxContext, _parent: Option<LocalDefId>) -> Span {
         if lo > hi {
             core::mem::swap(&mut lo, &mut hi);
         }
@@ -178,12 +170,7 @@ impl Span {
     }
 
     pub fn data(self) -> SpanData {
-        SpanData {
-            lo: self.lo,
-            hi: self.hi,
-            ctxt: SyntaxContext,
-            parent: None,
-        }
+        SpanData { lo: self.lo, hi: self.hi, ctxt: SyntaxContext, parent: None }
     }
 
     pub fn ctxt(self) -> SyntaxContext {
@@ -236,12 +223,7 @@ impl Span {
 
     /// From the start of `self` to the end of `end`, whichever order they are in.
     pub fn to(self, end: Span) -> Span {
-        Span::new(
-            cmp::min(self.lo, end.lo),
-            cmp::max(self.hi, end.hi),
-            SyntaxContext,
-            None,
-        )
+        Span::new(cmp::min(self.lo, end.lo), cmp::max(self.hi, end.hi), SyntaxContext, None)
     }
 
     /// From the end of `self` to the start of `end`.
@@ -314,9 +296,7 @@ pub struct RealFileName {
 
 impl RealFileName {
     pub fn from_path(path: impl Into<PathBuf>) -> RealFileName {
-        RealFileName {
-            local_path: path.into(),
-        }
+        RealFileName { local_path: path.into() }
     }
 
     pub fn local_path(&self) -> Option<&Path> {

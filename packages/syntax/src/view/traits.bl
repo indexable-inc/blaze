@@ -99,9 +99,7 @@ pub trait HasAttrs<'t>: AstNode<'t> {
             return body.child_where(ast::StmtList::can_cast);
         }
         // A function's block attributes belong to the function.
-        if kind == SyntaxKind::BLOCK_EXPR
-            && syntax.parent().is_some_and(|it| it.kind() == SyntaxKind::FN)
-        {
+        if kind == SyntaxKind::BLOCK_EXPR && syntax.parent().is_some_and(|it| it.kind() == SyntaxKind::FN) {
             return None;
         }
         let list = crate::ast::node_ext::inner_attr_list(kind)?;
@@ -116,9 +114,7 @@ pub trait HasAttrs<'t>: AstNode<'t> {
 pub fn block_may_start_with_inner_attr(block: &str, inner_docs: bool) -> bool {
     let Some(mut rest) = block.strip_prefix('{') else { return true };
     loop {
-        rest = rest.trim_start_matches(|c: char| {
-            matches!(c, '\t' | '\n' | '\u{0B}' | '\u{0C}' | '\r' | ' ')
-        });
+        rest = rest.trim_start_matches(|c: char| matches!(c, '\t' | '\n' | '\u{0B}' | '\u{0C}' | '\r' | ' '));
         if let Some(comment) = rest.strip_prefix("//") {
             if inner_docs && comment.starts_with('!') {
                 return true;
@@ -166,9 +162,7 @@ fn block_comment_len(text: &str) -> Option<usize> {
 }
 
 /// Every attribute of `owner` with its doc comments, the inner ones under a child included.
-pub fn attrs_with_doc_including_inner<'t, O: HasAttrs<'t>>(
-    owner: &O,
-) -> AttrsWithDocIncludingInner<'t> {
+pub fn attrs_with_doc_including_inner<'t, O: HasAttrs<'t>>(owner: &O) -> AttrsWithDocIncludingInner<'t> {
     AttrsWithDocIncludingInner {
         outer: Some(owner.attrs_with_doc()),
         inner: owner.inner_attributes_node().map(support::children),
@@ -197,9 +191,7 @@ impl<'t> Iterator for AttrsWithDocIncludingInner<'t> {
 }
 
 /// Every attribute of `owner`, the inner ones under a child included.
-pub fn attrs_including_inner<'t, O: HasAttrs<'t>>(
-    owner: &O,
-) -> AttrsIter<AttrsWithDocIncludingInner<'t>> {
+pub fn attrs_including_inner<'t, O: HasAttrs<'t>>(owner: &O) -> AttrsIter<AttrsWithDocIncludingInner<'t>> {
     AttrsIter::new(attrs_with_doc_including_inner(owner))
 }
 

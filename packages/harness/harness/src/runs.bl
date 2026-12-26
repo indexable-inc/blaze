@@ -22,11 +22,11 @@ use crate::proto::{self, H, Map, RunReq, Value};
 use crate::sync::Mutex;
 use crate::{archive, db, paths};
 use blaze_data::value;
+use blaze_tasks::sync::watch;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use blaze_tasks::sync::watch;
 
 struct Live {
     // Signalling and polling wait share the lock. Only the unreaped leader pins the group ID.
@@ -79,7 +79,9 @@ impl RunInput {
                 Ok(0) => return Err(ErrorKind::WriteZero.into()),
                 Ok(n) => bytes = bytes.get(n..).ok_or_else(|| Error::other("stdin write exceeded buffer"))?,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => wait_pipe(&self.pipe, blaze_sys::posix::io::PollEvents::OUT)?,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    wait_pipe(&self.pipe, blaze_sys::posix::io::PollEvents::OUT)?
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -92,10 +94,14 @@ struct Store {
     live: Mutex<BTreeMap<String, Arc<Live>>>,
 }
 
-fn dir() -> PathBuf { paths::home().join("runs") }
+fn dir() -> PathBuf {
+    paths::home().join("runs")
+}
 
 /// Whether any run is still going (the daemon's sweep then tells `watch` clients its stages may have moved).
-pub fn any_live() -> bool { !store().live.lock().is_empty() }
+pub fn any_live() -> bool {
+    !store().live.lock().is_empty()
+}
 
 fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
@@ -268,7 +274,7 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
             }
             b'#' if word_start && stack.is_empty() => return None,
             b'<' if stack.is_empty() && next == Some(b'<') && b.get(i + 2) != Some(&b'<') => return None, // heredoc
-            b'<' if stack.is_empty() && next == Some(b'<') => i += 2,                                       // here-string
+            b'<' if stack.is_empty() && next == Some(b'<') => i += 2,                                     // here-string
             b'|' | b'&' | b';' | b'\n' if stack.is_empty() => {
                 let (kind, len) = match (c, next) {
                     (b'|', Some(b'|')) => (Some(Op::Or), 2),
@@ -283,7 +289,7 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
                         i += 1;
                         continue;
                     }
-                    (b'&', Some(_) | None) => return None, // background job
+                    (b'&', Some(_) | None) => return None,    // background job
                     (b';', Some(b';' | b'&')) => return None, // case
                     (_, Some(_) | None) => (Some(Op::Seq), 1),
                 };
@@ -334,8 +340,8 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
     }
     // Compound commands span separators; leave those to bash whole.
     const RESERVED: &[&str] = &[
-        "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "select", "function",
-        "time", "coproc", "!", "[[", "]]",
+        "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "select",
+        "function", "time", "coproc", "!", "[[", "]]",
     ];
     for (_, st) in &out {
         for s in st {
@@ -348,7 +354,9 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
     Some(out)
 }
 
-fn shq(s: &str) -> String { format!("'{}'", s.replace('\'', r"'\''")) }
+fn shq(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
 
 /// The bash script for a split command; stage indices are global across pipelines.
 fn script(parts: &[(Op, Vec<String>)], dir: &Path, exe: &Path) -> String {
@@ -384,8 +392,16 @@ fn script(parts: &[(Op, Vec<String>)], dir: &Path, exe: &Path) -> String {
 /// Start a run as an object (object.bl): optional unique `name`, and with `live_stdin` a pipe the
 /// caller writes through `run_stdin` (else `stdin` text, or /dev/null). Call inside the runtime.
 pub fn spawn(
-    cmd: String, cwd: Option<String>, env: BTreeMap<String, String>, clear_env: bool, session: Option<u64>,
-    parent: Option<String>, stdin: Option<String>, name: Option<String>, live_stdin: bool, a: H,
+    cmd: String,
+    cwd: Option<String>,
+    env: BTreeMap<String, String>,
+    clear_env: bool,
+    session: Option<u64>,
+    parent: Option<String>,
+    stdin: Option<String>,
+    name: Option<String>,
+    live_stdin: bool,
+    a: H,
 ) -> Result<Value> {
     blaze_tasks::runtime::Handle::try_current().context("run spawn requires a task runtime")?;
     start(cmd, cwd, env, clear_env, session, parent, stdin, name, live_stdin, a)
@@ -409,7 +425,9 @@ fn write_stdin(id: &str, data: Option<&str>, close: bool, a: H) -> Result<Value>
         }
     }
     if let Some(data) = data.filter(|s| !s.is_empty()) {
-        let input = w.as_mut().ok_or_else(|| Error::msg(format!("run {id} has no open stdin (spawn it with live stdin; closed already?)")))?;
+        let input = w.as_mut().ok_or_else(|| {
+            Error::msg(format!("run {id} has no open stdin (spawn it with live stdin; closed already?)"))
+        })?;
         input.send(data.as_bytes(), &l.pid).with_context(|| format!("write stdin of {id}"))?;
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(d.join("stdin"))?;
         f.write_all(data.as_bytes())?;
@@ -434,7 +452,9 @@ fn signal_group(live: &Live, sig: i32) -> std::io::Result<bool> {
 /// Send a signal to a live run's process group.
 pub fn signal(id: &str, sig: i32, a: H) -> Result<Value> {
     run_dir(id)?;
-    let Some(l) = store().live.lock().get(id).cloned() else { return Ok(value!(in a; { "ok": true, "running": false })) };
+    let Some(l) = store().live.lock().get(id).cloned() else {
+        return Ok(value!(in a; { "ok": true, "running": false }))
+    };
     let running = signal_group(&l, sig).with_context(|| format!("signal run {id}"))?;
     Ok(value!(in a; { "ok": true, "running": running }))
 }
@@ -456,7 +476,9 @@ fn wait_pipe(pipe: &impl std::os::fd::AsRawFd, event: blaze_sys::posix::io::Poll
 // The run owns the last strong reference. Check it even on a continuously
 // readable pipe, and finish any accepted write before publishing completion.
 fn drain_stderr(
-    mut pipe: std::io::PipeReader, mut file: impl std::io::Write, active: std::sync::Weak<()>,
+    mut pipe: std::io::PipeReader,
+    mut file: impl std::io::Write,
+    active: std::sync::Weak<()>,
 ) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Read};
     let mut buf = [0; 64 * 1024];
@@ -473,8 +495,16 @@ fn drain_stderr(
 }
 
 fn start(
-    cmd: String, cwd: Option<String>, env: BTreeMap<String, String>, clear_env: bool, session: Option<u64>,
-    parent: Option<String>, stdin: Option<String>, name: Option<String>, live_stdin: bool, a: H,
+    cmd: String,
+    cwd: Option<String>,
+    env: BTreeMap<String, String>,
+    clear_env: bool,
+    session: Option<u64>,
+    parent: Option<String>,
+    stdin: Option<String>,
+    name: Option<String>,
+    live_stdin: bool,
+    a: H,
 ) -> Result<Value> {
     let st = store();
     let (id, d) = create_run_dir(st)?;
@@ -509,10 +539,16 @@ fn start(
         }
         None => std::process::Stdio::null(),
     };
-    let bash = ["/run/current-system/sw/bin/bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash", "/usr/bin/bash", "/bin/bash"]
-        .into_iter()
-        .find(|p| Path::new(p).exists())
-        .unwrap_or("bash");
+    let bash = [
+        "/run/current-system/sw/bin/bash",
+        "/opt/homebrew/bin/bash",
+        "/usr/local/bin/bash",
+        "/usr/bin/bash",
+        "/bin/bash",
+    ]
+    .into_iter()
+    .find(|p| Path::new(p).exists())
+    .unwrap_or("bash");
     use std::os::unix::process::CommandExt;
     let (err, writer) = std::io::pipe()?;
     nonblocking(&err)?;
@@ -536,7 +572,8 @@ fn start(
         if let Err(e) = drain_stderr(err, stderr_file, active) {
             eprintln!("capture {}: {e}", stderr_path.display());
         }
-    }).context("start stderr capture")?;
+    })
+    .context("start stderr capture")?;
     let child = {
         let _exec = crate::daemon::PTY_EXEC.lock();
         crate::daemon::WatchedChild(Box::new(c.spawn().with_context(|| format!("spawn {bash}"))?))
@@ -598,11 +635,16 @@ fn start(
                     }
                 }
             }
-            if blaze_tasks::scope::wait(blaze_tasks::time::sleep(Duration::from_millis(20))).is_err() { return }
+            if blaze_tasks::scope::wait(blaze_tasks::time::sleep(Duration::from_millis(20))).is_err() {
+                return
+            }
         };
         // Stage tees finish when their stage does; a stray background process holding stderr
         // shouldn't keep the run open forever.
-        let Ok(outcome) = blaze_tasks::scope::wait(blaze_tasks::time::timeout(Duration::from_secs(2), &mut capture)) else { return };
+        let Ok(outcome) = blaze_tasks::scope::wait(blaze_tasks::time::timeout(Duration::from_secs(2), &mut capture))
+        else {
+            return
+        };
         match outcome {
             Ok(Ok(())) => {}
             Ok(Err(e)) => eprintln!("capture run {id2} stderr: {e}"),
@@ -680,7 +722,9 @@ fn mtime_ms(p: &Path) -> Option<u64> {
     u64::try_from(age.as_millis()).ok()
 }
 
-fn size(p: &Path) -> u64 { std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) }
+fn size(p: &Path) -> u64 {
+    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
 
 /// Fill per-stage pid/exit/bytes/times from the stage files and the run's status.
 fn overlay(d: &Path, m: &mut Value, live: bool, a: H) {
@@ -767,8 +811,12 @@ fn status_at(id: &str, d: &Path, with_procs: bool, a: H) -> Result<Option<Value>
 pub(crate) fn capture(program: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
     let child = {
         let _exec = crate::daemon::PTY_EXEC.lock();
-        std::process::Command::new(program).args(args)
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()
+        std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
     };
     child.and_then(std::process::Child::wait_with_output)
 }
@@ -780,7 +828,9 @@ fn descendants(root: u32, a: H) -> Vec<Value> {
     let mut rows = vec![];
     for line in text.lines() {
         let mut it = line.split_whitespace();
-        let (Some(pid), Some(ppid), Some(stat), Some(etime)) = (it.next(), it.next(), it.next(), it.next()) else { continue };
+        let (Some(pid), Some(ppid), Some(stat), Some(etime)) = (it.next(), it.next(), it.next(), it.next()) else {
+            continue
+        };
         let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else { continue };
         let command: Vec<&str> = it.collect();
         rows.push((pid, ppid, stat.to_string(), etime.to_string(), command.join(" ")));
@@ -789,7 +839,9 @@ fn descendants(root: u32, a: H) -> Vec<Value> {
     let mut walk = vec![(root, 0usize)];
     while let Some((p, depth)) = walk.pop() {
         if let Some(r) = rows.iter().find(|r| r.0 == p) {
-            out.push(value!(in a; { "pid": r.0, "ppid": r.1, "depth": depth, "stat": r.2, "etime": r.3, "command": r.4 }));
+            out.push(
+                value!(in a; { "pid": r.0, "ppid": r.1, "depth": depth, "stat": r.2, "etime": r.3, "command": r.4 }),
+            );
         }
         for r in rows.iter().filter(|r| r.1 == p) {
             walk.push((r.0, depth + 1));
@@ -827,11 +879,7 @@ fn list(session: Option<u64>, limit: usize, before: Option<u64>, q: Option<&str>
                 continue;
             }
         }
-        let repl = J::of(&m)
-            .k("session")
-            .is_null()
-            .then(|| J::of(&m).k("repl").str().map(str::to_owned))
-            .flatten();
+        let repl = J::of(&m).k("session").is_null().then(|| J::of(&m).k("repl").str().map(str::to_owned)).flatten();
         if let Some(repl) = repl {
             let owner = *owners.entry(repl.clone()).or_insert_with(|| crate::db::repl_owner(&repl));
             json::set(&mut m, "owner", &owner, a);
@@ -926,7 +974,8 @@ pub fn chunks(idx: &Path) -> Option<Vec<Chunk>> {
 /// For a stage stream file: (offset, ts_ms) of each of its chunks, by offset (the archive's line timestamps).
 pub fn chunk_times(path: &Path) -> Option<Vec<(u64, u64)>> {
     let (idx, stream) = idx_of(path)?;
-    let mut v: Vec<(u64, u64)> = chunks(&idx)?.into_iter().filter(|c| u8::from(c.err) == stream).map(|c| (c.offset, c.ts_ms)).collect();
+    let mut v: Vec<(u64, u64)> =
+        chunks(&idx)?.into_iter().filter(|c| u8::from(c.err) == stream).map(|c| (c.offset, c.ts_ms)).collect();
     v.sort_unstable();
     Some(v)
 }
@@ -941,12 +990,18 @@ fn read_ordered(id: &str, stage: Option<usize>, offset: u64, max: usize, wait_ms
     let terminal: Vec<usize> = match stage {
         Some(k) if k >= n => return Err(Error::msg(format!("run {id} has {n} stages (0..{})", n.saturating_sub(1)))),
         Some(k) => vec![k],
-        None => jm.k("pipelines").items().filter_map(|p| p.k("stages").list().last()?.as_u64())
-            .map(usize::try_from).collect::<Result<Vec<_>, _>>()?,
+        None => jm
+            .k("pipelines")
+            .items()
+            .filter_map(|p| p.k("stages").list().last()?.as_u64())
+            .map(usize::try_from)
+            .collect::<Result<Vec<_>, _>>()?,
     };
     let stages: Vec<usize> = stage.map_or_else(|| (0..n).collect(), |k| vec![k]);
     if !stages.iter().any(|k| d.join(format!("s{k}.idx")).exists()) && jm.k("end_ms").u64().is_some() {
-        return Err(Error::msg(format!("run {id} has no chunk index (it ran before the index existed): read out and err")));
+        return Err(Error::msg(format!(
+            "run {id} has no chunk index (it ran before the index existed): read out and err"
+        )));
     }
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     loop {
@@ -962,7 +1017,9 @@ fn read_ordered(id: &str, stage: Option<usize>, offset: u64, max: usize, wait_ms
             }
         }
         segs.sort_unstable_by_key(|s| (s.0, s.1, s.2));
-        let total = segs.iter().try_fold(0u64, |sum, s| sum.checked_add(u64::from(s.3.len)))
+        let total = segs
+            .iter()
+            .try_fold(0u64, |sum, s| sum.checked_add(u64::from(s.3.len)))
             .context("merged run output length overflow")?;
         let mut out: Vec<(bool, Vec<u8>)> = vec![];
         let (mut pos, mut taken) = (0u64, 0usize);
@@ -1002,7 +1059,9 @@ fn read_ordered(id: &str, stage: Option<usize>, offset: u64, max: usize, wait_ms
                     value!(in a; { "err": e, "data": s })
                 })
                 .collect();
-            return Ok(value!(in a; { "chunks": chunks, "offset": offset, "next_offset": next, "size": total, "eof": eof, "done": done }));
+            return Ok(
+                value!(in a; { "chunks": chunks, "offset": offset, "next_offset": next, "size": total, "eof": eof, "done": done }),
+            );
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1055,14 +1114,18 @@ fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, w
 
 fn kill(id: &str, a: H) -> Result<Value> {
     run_dir(id)?;
-    let Some(l) = store().live.lock().get(id).cloned() else { return Ok(value!(in a; { "ok": true, "running": false })) };
+    let Some(l) = store().live.lock().get(id).cloned() else {
+        return Ok(value!(in a; { "ok": true, "running": false }))
+    };
     if !signal_group(&l, blaze_sys::posix::signal::SIGTERM).with_context(|| format!("terminate run {id}"))? {
         return Ok(value!(in a; { "ok": true, "running": false }));
     }
     let mut done = l.done.clone();
     let live = Arc::downgrade(&l);
     blaze_tasks::task::call(move || {
-        if let Ok(Err(_)) = blaze_tasks::scope::wait(blaze_tasks::time::timeout(Duration::from_secs(3), done.wait_for(|d| *d))) {
+        if let Ok(Err(_)) =
+            blaze_tasks::scope::wait(blaze_tasks::time::timeout(Duration::from_secs(3), done.wait_for(|d| *d)))
+        {
             let Some(l) = live.upgrade() else { return };
             if let Err(e) = signal_group(&l, blaze_sys::posix::signal::SIGKILL) {
                 eprintln!("kill run group: {e}");
@@ -1101,7 +1164,8 @@ pub fn handle(req: RunReq, a: H) -> Result<Map> {
 fn handle_value(req: RunReq, a: H) -> Result<Value> {
     match req {
         RunReq::Run { cmd, cwd, env, clear_env, session, parent, stdin, repl } => {
-            let mut env: BTreeMap<String, String> = env.iter().map(|(k, v)| (proto::owned(k), proto::owned(v))).collect();
+            let mut env: BTreeMap<String, String> =
+                env.iter().map(|(k, v)| (proto::owned(k), proto::owned(v))).collect();
             if let Some(r) = repl {
                 env.insert("HARNESS_REPL".into(), proto::owned(&r));
             }
@@ -1130,10 +1194,14 @@ fn handle_value(req: RunReq, a: H) -> Result<Value> {
 }
 
 /// `run_status`: the run's meta with its live processes (object.bl's `info` reads it too).
-pub fn run_status(id: &str, a: H) -> Result<Value> { status(id, true, a) }
+pub fn run_status(id: &str, a: H) -> Result<Value> {
+    status(id, true, a)
+}
 
 /// `run_stdin`: write to a live run's stdin, then close it if asked.
-pub fn run_stdin(id: &str, data: Option<&str>, close: bool, a: H) -> Result<Value> { write_stdin(id, data, close, a) }
+pub fn run_stdin(id: &str, data: Option<&str>, close: bool, a: H) -> Result<Value> {
+    write_stdin(id, data, close, a)
+}
 
 /// `run_kill`: TERM the run's process group, KILL it 3 s later if it still runs. Call inside the runtime's blocking pool.
 pub fn run_kill(id: &str, a: H) -> Result<Value> {
@@ -1150,7 +1218,15 @@ pub fn run_wait(id: &str, timeout_ms: Option<u64>, a: H) -> Result<Value> {
 
 /// `run_read`: up to `max_bytes` (1 MiB when None, at most 16 MiB) of a stream at `offset`, waiting up to `wait_ms`
 /// (at most a minute) for data.
-pub fn run_read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max_bytes: Option<usize>, wait_ms: u64, a: H) -> Result<Value> {
+pub fn run_read(
+    id: &str,
+    stage: Option<usize>,
+    stream: &str,
+    offset: u64,
+    max_bytes: Option<usize>,
+    wait_ms: u64,
+    a: H,
+) -> Result<Value> {
     read(id, stage, stream, offset, max_bytes.unwrap_or(1 << 20).min(16 << 20), wait_ms.min(60_000), a)
 }
 
@@ -1161,7 +1237,8 @@ pub fn tee(path: &str) -> Result<()> {
     let mut f = std::fs::File::create(path).with_context(|| format!("create {path}"))?;
     // A stage stream file gets its chunk index records (shared by the stage's out and err tees; O_APPEND keeps each
     // 24-byte record whole).
-    let mut idx = idx_of(Path::new(path)).and_then(|(p, s)| Some((std::fs::OpenOptions::new().create(true).append(true).open(p).ok()?, s)));
+    let mut idx = idx_of(Path::new(path))
+        .and_then(|(p, s)| Some((std::fs::OpenOptions::new().create(true).append(true).open(p).ok()?, s)));
     let mut at = 0u64;
     let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
@@ -1238,8 +1315,14 @@ mod tests {
     fn splits() {
         assert_eq!(sp("seq 1 9 | head -n3"), Some(vec![(";".into(), vec!["seq 1 9".into(), "head -n3".into()])]));
         assert_eq!(sp("false && echo no || echo yes").map(|stages| stages.len()), Some(3));
-        assert_eq!(sp("echo 'a|b' \"$(x | y)\" | wc 2>&1").as_deref().and_then(|v| v.first()).map(|s| s.1.len()), Some(2));
-        assert_eq!(sp("cd x && { a; b; } | c").and_then(|v| v.into_iter().nth(1)).map(|s| s.1), Some(vec!["{ a; b; }".to_string(), "c".into()]));
+        assert_eq!(
+            sp("echo 'a|b' \"$(x | y)\" | wc 2>&1").as_deref().and_then(|v| v.first()).map(|s| s.1.len()),
+            Some(2)
+        );
+        assert_eq!(
+            sp("cd x && { a; b; } | c").and_then(|v| v.into_iter().nth(1)).map(|s| s.1),
+            Some(vec!["{ a; b; }".to_string(), "c".into()])
+        );
         assert!(sp("sleep 1 &").is_none());
         assert!(sp("for i in 1 2; do echo $i; done").is_none());
         assert!(sp("cat <<EOF\nx\nEOF").is_none());

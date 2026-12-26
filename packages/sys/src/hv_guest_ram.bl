@@ -30,14 +30,7 @@ impl AnonymousPrivateGuestRam {
         // SAFETY: `hint = None`, `file = None`, `MAP_PRIVATE | MAP_ANONYMOUS`, `PROT_READ | PROT_WRITE`
         // allocates brand-new non-executable private anonymous pages owned exclusively by this struct.
         let base = unsafe {
-            mmap(
-                None,
-                len.get(),
-                Prot::READ.with(Prot::WRITE),
-                MapFlags::PRIVATE.with(MapFlags::ANONYMOUS),
-                None,
-                0,
-            )
+            mmap(None, len.get(), Prot::READ.with(Prot::WRITE), MapFlags::PRIVATE.with(MapFlags::ANONYMOUS), None, 0)
         }?;
         Ok(AnonymousPrivateGuestRam { base, len })
     }

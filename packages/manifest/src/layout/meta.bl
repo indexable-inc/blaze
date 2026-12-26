@@ -27,7 +27,8 @@ use super::Text;
 
 /// The `[package]` keys whose values cargo gives a crate as `CARGO_PKG_*`, in the order of
 /// [`PackageMeta`]'s values and [`PackageMetaVars::NAMES`].
-pub const META_KEYS: [&str; 8] = ["authors", "description", "homepage", "license", "license-file", "readme", "repository", "rust-version"];
+pub const META_KEYS: [&str; 8] =
+    ["authors", "description", "homepage", "license", "license-file", "readme", "repository", "rust-version"];
 
 /// The index of `license-file` in [`META_KEYS`].
 pub(super) const LICENSE_FILE: usize = 4;
@@ -118,7 +119,16 @@ impl<'s> PackageMetaVars<'s> {
 
     /// The values, in [`META_KEYS`]' order.
     pub fn values(self) -> [&'s str; 8] {
-        [self.authors, self.description, self.homepage, self.license, self.license_file, self.readme, self.repository, self.rust_version]
+        [
+            self.authors,
+            self.description,
+            self.homepage,
+            self.license,
+            self.license_file,
+            self.readme,
+            self.repository,
+            self.rust_version,
+        ]
     }
 
     /// Each variable with its value, in [`Self::NAMES`]' order.

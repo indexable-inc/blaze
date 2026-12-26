@@ -62,7 +62,8 @@ impl Drop for TempDir {
 const UNWRAP_METHOD: &str = "unwrap()";
 
 fn rust_sample() -> String {
-    format!("
+    format!(
+        "
 fn fallible() -> Result<u32, String> {{
     let n = compute().{UNWRAP_METHOD};
     Ok(n + 1)
@@ -75,7 +76,8 @@ fn infallible() -> u32 {{
 fn compute() -> Result<u32, String> {{
     Ok(41)
 }}
-")
+"
+    )
 }
 
 const UNWRAP_RULES: &str = r#"
@@ -108,12 +110,7 @@ fn write_sample(dir: &TempDir, name: &str, content: &str) -> TestResult {
     Ok(())
 }
 
-fn only_node_text(
-    name: &str,
-    source: &str,
-    rules: &str,
-    relation: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
+fn only_node_text(name: &str, source: &str, rules: &str, relation: &str) -> Result<String, Box<dyn std::error::Error>> {
     let dir = TempDir::new()?;
     write_sample(&dir, name, source)?;
     let analysis = analyze(rules, &[dir.path().to_path_buf()])?;
@@ -153,10 +150,7 @@ fn rewrite_splices_template() -> TestResult {
     let rewritten = analysis.rewritten();
     assert_eq!(rewritten.len(), 1);
     assert!(rewritten[0].content.contains("let n = compute()?;"));
-    assert!(
-        rewritten[0].content.contains(&format!("compute().{UNWRAP_METHOD}")),
-        "the infallible fn keeps its unwrap"
-    );
+    assert!(rewritten[0].content.contains(&format!("compute().{UNWRAP_METHOD}")), "the infallible fn keeps its unwrap");
     let diff = analysis.diff();
     assert!(diff.contains(&format!("-    let n = compute().{UNWRAP_METHOD};")));
     assert!(diff.contains("+    let n = compute()?;"));
@@ -221,7 +215,11 @@ fn overlapping_rewrites_report_both_ranges() -> TestResult {
         analyze(rules, &[dir.path().join("sample.rs")]),
         Err(crate::Error::Source {
             source: crate::SourceError::OverlappingEdits {
-                first_start: 3, first_end: 4, second_start: 3, second_end: 4, ..
+                first_start: 3,
+                first_end: 4,
+                second_start: 3,
+                second_end: 4,
+                ..
             }
         })
     ));
@@ -483,10 +481,7 @@ const KEPT: u32 = keep(1);
 
     for (name, source, rules, relation, expected) in cases {
         let actual = only_node_text(name, source, rules, relation)?;
-        assert!(
-            actual.contains(expected),
-            "{relation} should select source containing {expected:?}, got {actual:?}"
-        );
+        assert!(actual.contains(expected), "{relation} should select source containing {expected:?}, got {actual:?}");
     }
     Ok(())
 }
@@ -513,19 +508,13 @@ fn unsafe_negation_forms_are_rejected() {
     ];
     for (name, rules) in cases {
         let error = must_err(analyze(rules, &[]), name);
-        assert!(
-            error.to_string().contains("only inside"),
-            "{name}: expected unsafe-negation error, got {error}"
-        );
+        assert!(error.to_string().contains("only inside"), "{name}: expected unsafe-negation error, got {error}");
     }
 }
 
 #[test]
 fn analysis_preserves_parser_and_mutual_negation_errors() {
-    assert!(matches!(
-        analyze("\n)", &[]),
-        Err(crate::Error::Dsl { line: 2, .. })
-    ));
+    assert!(matches!(analyze("\n)", &[]), Err(crate::Error::Dsl { line: 2, .. })));
     let rules = r#"(rule (p x) (match rust "(identifier) @x") (not (q x)))
                    (rule (q x) (p x))"#;
     assert!(matches!(
@@ -622,9 +611,7 @@ fn scan_emits_located_findings_with_spliced_message() -> TestResult {
     assert_eq!((first.line, first.column), (3, 13));
     assert!(first.end_line == 3 && first.end_column > first.column);
     assert!(
-        findings
-            .windows(2)
-            .all(|pair| { (&pair[0].file, pair[0].line) <= (&pair[1].file, pair[1].line) }),
+        findings.windows(2).all(|pair| { (&pair[0].file, pair[0].line) <= (&pair[1].file, pair[1].line) }),
         "findings are sorted by position"
     );
     Ok(())
@@ -655,7 +642,8 @@ fn scan_requires_a_node_column() -> TestResult {
 
 #[test]
 fn suppression_filters_same_line_and_line_below() -> TestResult {
-    let source = format!("
+    let source = format!(
+        "
 fn f() -> u32 {{
     a().{UNWRAP_METHOD}; // astlog-ignore
     // astlog-ignore
@@ -663,7 +651,8 @@ fn f() -> u32 {{
     c().{UNWRAP_METHOD};
     0
 }}
-");
+"
+    );
     let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", &source)?;
     let analysis = analyze(LINT_RULES, &[dir.path().to_path_buf()])?;
@@ -681,14 +670,16 @@ fn suppressed_reports_the_originating_comment() -> TestResult {
     // omits that row and `suppressed` reports it with the comment that hid it.
     // A blank line below the suppressed site keeps the trailing comment's
     // line-below coverage off the second unwrap.
-    let source = format!("
+    let source = format!(
+        "
 fn f() -> u32 {{
     a().{UNWRAP_METHOD}; // astlog-ignore: unwrap-call (legacy, drop me)
 
     b().{UNWRAP_METHOD};
     0
 }}
-");
+"
+    );
     let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", &source)?;
     let analysis = analyze(LINT_RULES, &[dir.path().to_path_buf()])?;
@@ -711,7 +702,8 @@ fn f() -> u32 {{
 fn named_suppression_matches_only_its_rules() -> TestResult {
     // Blank lines isolate each site: a trailing suppression also covers the
     // line below it, and these cases must not bleed into each other.
-    let source = format!("
+    let source = format!(
+        "
 fn f() -> u32 {{
     a().{UNWRAP_METHOD}; // astlog-ignore: unwrap-call
 
@@ -721,7 +713,8 @@ fn f() -> u32 {{
 
     0
 }}
-");
+"
+    );
     let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", &source)?;
     let analysis = analyze(LINT_RULES, &[dir.path().to_path_buf()])?;
@@ -737,14 +730,16 @@ fn bare_suppression_reports_comment_via_all_directive() -> TestResult {
     // which records the originating comment separately from the named path.
     // `suppressed` must still report that comment so an audit shows what an
     // unscoped ignore is hiding.
-    let source = format!("
+    let source = format!(
+        "
 fn f() -> u32 {{
     a().{UNWRAP_METHOD}; // astlog-ignore
 
     b().{UNWRAP_METHOD};
     0
 }}
-");
+"
+    );
     let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", &source)?;
     let analysis = analyze(LINT_RULES, &[dir.path().to_path_buf()])?;
@@ -901,10 +896,7 @@ applied = [100000, true]
     derived.sort();
     assert_eq!(
         derived,
-        vec![
-            ("100000".to_owned(), "100_000".to_owned()),
-            ("2.5e1_0".to_owned(), "2.5e10".to_owned()),
-        ],
+        vec![("100000".to_owned(), "100_000".to_owned()), ("2.5e1_0".to_owned(), "2.5e10".to_owned()),],
         "the misgrouped exponent and the array's literal fire; the canonical exponent and the array do not"
     );
     Ok(())
@@ -954,9 +946,7 @@ fn deeply_nested_source_reports_syntax_depth() -> TestResult {
     write_sample(&dir, "deep.rs", &source)?;
     assert!(matches!(
         crate::Corpus::load(&[dir.path().join("deep.rs")]),
-        Err(crate::Error::Source {
-            source: crate::SourceError::CorpusLimit { resource: "syntax depth", .. }
-        })
+        Err(crate::Error::Source { source: crate::SourceError::CorpusLimit { resource: "syntax depth", .. } })
     ));
     Ok(())
 }

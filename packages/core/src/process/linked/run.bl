@@ -14,7 +14,11 @@
 //! - **A child never outlives its parent.** [`ParentDeath`] says how far that holds; see it.
 //!   On every path that returns or unwinds, the drop of [`LinkedChild`] kills and reaps it.
 
-use std::{ffi::OsStr, os::fd::{AsRawFd as _, OwnedFd, RawFd}, sync::atomic::Ordering};
+use std::{
+    ffi::OsStr,
+    os::fd::{AsRawFd as _, OwnedFd, RawFd},
+    sync::atomic::Ordering,
+};
 
 use super::{BorrowedFd, Exit, LinkError, LinkOp, LinkedChild, MOST_INHERITED, Started, copy_past, os_of};
 use crate::{Command, Sandbox, wait::Monotonic};
@@ -128,7 +132,9 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
     let spawned = super::super::spawn::streams::spawn_streams(&program, &start).map_err(|error| match error {
         super::super::spawn::StartError::Io(error) => refuse(LinkOp::Spawn, os_of(&error)),
         #[cfg(target_os = "linux")]
-        super::super::spawn::StartError::Confine { step, errno } => refuse(LinkOp::Confine(step), i32::from(errno.raw())),
+        super::super::spawn::StartError::Confine { step, errno } => {
+            refuse(LinkOp::Confine(step), i32::from(errno.raw()))
+        }
     })?;
     drop(copies);
     let run = super::super::RUNS.fetch_add(1, Ordering::Relaxed);
@@ -199,7 +205,9 @@ pub fn start_detached(command: &Command) -> Result<u32, LinkError> {
     let spawned = super::super::spawn::streams::spawn_streams(&program, &start).map_err(|error| match error {
         super::super::spawn::StartError::Io(error) => refuse(LinkOp::Spawn, os_of(&error)),
         #[cfg(target_os = "linux")]
-        super::super::spawn::StartError::Confine { step, errno } => refuse(LinkOp::Confine(step), i32::from(errno.raw())),
+        super::super::spawn::StartError::Confine { step, errno } => {
+            refuse(LinkOp::Confine(step), i32::from(errno.raw()))
+        }
     })?;
     Ok(u32::try_from(spawned.pid).unwrap_or(0))
 }
@@ -244,8 +252,8 @@ mod tests {
     use std::{ffi::OsString, os::fd::AsFd as _, path::PathBuf, time::Duration};
 
     use super::{
-        BorrowedFd, Command, Exit, Input, LinkOp, LinkedChild, Monotonic, Output, ParentDeath,
-        RunLink, Sandbox, Streams, start_detached, start_run,
+        BorrowedFd, Command, Exit, Input, LinkOp, LinkedChild, Monotonic, Output, ParentDeath, RunLink, Sandbox,
+        Streams, start_detached, start_run,
     };
     use crate::{
         linked::{
@@ -344,7 +352,9 @@ mod tests {
     fn open_fd_count() -> usize {
         // `F_GETFD` inspects descriptor existence without side effects; a closed number is EBADF.
         (0..1024)
-            .filter(|&fd| crate::raw::retry_intr(|| blaze_sys::posix::io::close_on_exec(blaze_sys::Fd::new(fd))).is_ok())
+            .filter(|&fd| {
+                crate::raw::retry_intr(|| blaze_sys::posix::io::close_on_exec(blaze_sys::Fd::new(fd))).is_ok()
+            })
             .count()
     }
 

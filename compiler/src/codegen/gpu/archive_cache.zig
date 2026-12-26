@@ -56,6 +56,15 @@ fn url(r: Runtime, path: msl.Str) !Obj {
 
 const Loaded = struct { state: Obj, hit: bool };
 
+fn archivePath(a: Allocator, r: Runtime, dev: Obj, source: Bytes, name: Bytes, root: Bytes) ![:0]u8 {
+    const device = r.utf8(r.send(Obj, dev, "name", .{}));
+    const info = r.send(Obj, r.class("NSProcessInfo") orelse return error.NoProcessInfo, "processInfo", .{});
+    const version = r.utf8(r.send(Obj, info, "operatingSystemVersionString", .{}));
+    const target = hash(&(hash("metal-aarch64") ++ hash(version)));
+    const key = blobKey(source, name, &target, device);
+    return fmt.allocPrintSentinel(a, "{s}/{s}.metallib", .{ root, fmt.bytesToHex(key.valId(), .lower) }, 0);
+}
+
 fn load(a: Allocator, io: Io, r: Runtime, dev: Obj, source: Bytes, name: Bytes, root: Bytes) !Loaded {
     if (std.mem.indexOfScalar(u8, source, 0) != null or std.mem.indexOfScalar(u8, name, 0) != null) {
         return error.InvalidMetalSource;
@@ -86,49 +95,70 @@ fn load(a: Allocator, io: Io, r: Runtime, dev: Obj, source: Bytes, name: Bytes, 
             return r.failure(err);
         return .{ .state = state, .hit = false };
     }
-    const device = r.utf8(r.send(Obj, dev, "name", .{}));
-    const info = r.send(Obj, r.class("NSProcessInfo") orelse return error.NoProcessInfo, "processInfo", .{});
-    const version = r.utf8(r.send(Obj, info, "operatingSystemVersionString", .{}));
-    const target = hash(&(hash("metal-aarch64") ++ hash(version)));
-    const key = blobKey(source, name, &target, device);
-    const path = try fmt.allocPrintSentinel(a, "{s}/{s}.metallib", .{ root, fmt.bytesToHex(key.valId(), .lower) }, 0);
+    const path = try archivePath(a, r, dev, source, name, root);
     defer a.free(path);
-    const hit = if (Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |stat| blk: {
+    const exists = if (Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |stat| blk: {
         if (stat.kind != .file or stat.size == 0) return error.InvalidArchive;
         break :blk true;
     } else |stat_err| switch (stat_err) {
         error.FileNotFound => false,
         else => return stat_err,
     };
+    if (exists) {
+        const prior = try openArchive(r, dev, path.ptr);
+        defer r.release(prior);
+        if (try pipelineState(r, dev, compute, prior, .probe)) |state| return .{ .state = state, .hit = true };
+    }
+    // A readable archive can lack this pipeline. Rebuild in a fresh archive
+    // and publish only after Metal accepts the pipeline for this device.
+    const archive = try openArchive(r, dev, null);
+    defer r.release(archive);
+    if (!r.send(bool, archive, "addComputePipelineFunctionsWithDescriptor:error:", .{ compute, &err })) {
+        return r.failure(err);
+    }
+    const state = try pipelineState(r, dev, compute, archive, .compile);
+    errdefer r.release(state);
+    var nonce: [16]u8 = undefined;
+    io.random(&nonce);
+    const tmp = try fmt.allocPrintSentinel(a, "{s}/{s}.tmp", .{ root, fmt.bytesToHex(nonce, .lower) }, 0);
+    defer a.free(tmp);
+    errdefer Io.Dir.cwd().deleteFile(io, tmp) catch |e| std.log.warn("archive cleanup: {s}", .{@errorName(e)});
+    if (!r.send(bool, archive, "serializeToURL:error:", .{ try url(r, tmp.ptr), &err })) return r.failure(err);
+    try Io.Dir.renameAbsolute(tmp, path, io);
+    return .{ .state = state, .hit = false };
+}
+
+fn openArchive(r: Runtime, dev: Obj, path: ?msl.Str) !Obj {
     const descriptor = try new(r, "MTLBinaryArchiveDescriptor");
     defer r.release(descriptor);
-    if (hit) r.send(void, descriptor, "setUrl:", .{try url(r, path.ptr)});
-    const archive = r.send(?Obj, dev, "newBinaryArchiveWithDescriptor:error:", .{ descriptor, &err }) orelse
+    if (path) |p| r.send(void, descriptor, "setUrl:", .{try url(r, p)});
+    var err: ?Obj = null;
+    return r.send(?Obj, dev, "newBinaryArchiveWithDescriptor:error:", .{ descriptor, &err }) orelse
         return r.failure(err);
-    defer r.release(archive);
+}
 
-    if (!hit) {
-        if (!r.send(bool, archive, "addComputePipelineFunctionsWithDescriptor:error:", .{ compute, &err })) {
-            return r.failure(err);
-        }
-        var nonce: [16]u8 = undefined;
-        io.random(&nonce);
-        const tmp = try fmt.allocPrintSentinel(a, "{s}/{s}.tmp", .{ root, fmt.bytesToHex(nonce, .lower) }, 0);
-        defer a.free(tmp);
-        errdefer Io.Dir.cwd().deleteFile(io, tmp) catch |e| std.log.warn("archive cleanup: {s}", .{@errorName(e)});
-        if (!r.send(bool, archive, "serializeToURL:error:", .{ try url(r, tmp.ptr), &err })) return r.failure(err);
-        try Io.Dir.renameAbsolute(tmp, path, io);
-    }
+fn pipelineState(
+    r: Runtime,
+    dev: Obj,
+    compute: Obj,
+    archive: Obj,
+    comptime mode: enum { probe, compile },
+) !(if (mode == .probe) ?Obj else Obj) {
     const list = r.send(Obj, r.class("NSArray") orelse return error.NoNSArray, "arrayWithObject:", .{archive});
     r.send(void, compute, "setBinaryArchives:", .{list});
-    // MTLPipelineOptionFailOnBinaryArchiveMiss prevents a hidden recompile.
+    defer r.send(void, compute, "setBinaryArchives:", .{@as(?Obj, null)});
+    // MTLPipelineOptionFailOnBinaryArchiveMiss distinguishes a genuine hit
+    // from Metal compiling on demand. Only require it on the lookup path.
+    const options: usize = if (mode == .probe) 1 << 2 else 0;
+    var err: ?Obj = null;
     const state = r.send(?Obj, dev, "newComputePipelineStateWithDescriptor:options:reflection:error:", .{
         compute,
-        @as(usize, 4),
+        options,
         @as(?Obj, null),
         &err,
-    }) orelse return r.failure(err);
-    return .{ .state = state, .hit = hit };
+    });
+    if (mode == .probe) return state;
+    return state orelse r.failure(err);
 }
 
 pub fn benchmark() !void {
@@ -182,6 +212,24 @@ pub fn benchmark() !void {
         start.durationTo(mid).toMicroseconds(),
         restart.durationTo(end).toMicroseconds(),
     });
+
+    // A valid file with a different function is a miss. Use a fresh entry
+    // so even Metal's own cache has never seen the requested pipeline.
+    const other = entry ++ "next";
+    const changed = "#include <metal_stdlib>\nusing namespace metal; kernel void " ++
+        other ++
+        "(device uint *x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] = 5u*i; }";
+    const from = try archivePath(a, r, dev, source, entry, root);
+    defer a.free(from);
+    const to = try archivePath(a, r, dev, changed, other, root);
+    defer a.free(to);
+    try Io.Dir.renameAbsolute(from, to, io);
+    const rebuilt = try load(a, io, r, dev, changed, other, root);
+    defer r.release(rebuilt.state);
+    try testing.expect(!rebuilt.hit);
+    const reused = try load(a, io, r, dev, changed, other, root);
+    defer r.release(reused.state);
+    try testing.expect(reused.hit);
 }
 
 const gpu = @import("mod.zig");

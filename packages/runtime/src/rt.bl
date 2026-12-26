@@ -19,20 +19,23 @@
 extern crate std;
 
 /// Catch unwinding at a task boundary and use the driver’s native path type.
-pub use std::{
-    panic::catch_unwind,
-    path::Path as RootPath,
-};
+pub use std::{panic::catch_unwind, path::Path as RootPath};
 
+use alloc::{
+    string::{String, ToString as _},
+    sync::Arc,
+};
+use core::{
+    fmt::{self, Write as _},
+    time::Duration,
+};
 pub(crate) use std::panic::resume_unwind;
-use alloc::{string::{String, ToString as _}, sync::Arc};
-use core::{fmt::{self, Write as _}, time::Duration};
 
 use crate::{
     cx::Cx,
-    mem::TASK_FRAME,
     io::{ArgList, Io, Limits, NativeWorld, Vars},
     mem::Heap,
+    mem::TASK_FRAME,
     task::threads::{Plants, Topology},
 };
 
@@ -300,7 +303,10 @@ pub struct TelemetryOpts {
 #[derive(Clone, Copy, Debug)]
 pub struct AtExit {
     /// Encode the reconciled report into the supplied output buffer.
-    pub encode: fn(&blaze_telemetry::Report<blaze_own::SharedAlloc<'static>>, &mut blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>) -> Result<(), String>,
+    pub encode: fn(
+        &blaze_telemetry::Report<blaze_own::SharedAlloc<'static>>,
+        &mut blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>,
+    ) -> Result<(), String>,
     /// The level selected before starting workers.
     pub level: blaze_telemetry::Level,
     /// Shared storage for worker cells and their final report.
@@ -321,7 +327,13 @@ struct Reporting {
 impl Reporting {
     fn new(at: AtExit, world: &Io) -> Reporting {
         // clone: the world kept to gather its workers' cells at the end.
-        Reporting { at, world: world.clone(), began_ns: ns_of(world.now()), begun: blaze_meter::Process::now(), armed: true }
+        Reporting {
+            at,
+            world: world.clone(),
+            began_ns: ns_of(world.now()),
+            begun: blaze_meter::Process::now(),
+            armed: true,
+        }
     }
 
     /// Gathers every worker's cell (each stopped at now) into one report, finishes it as
@@ -351,7 +363,9 @@ impl Reporting {
             .map_err(|busy| alloc::format!("runtime::rt: a worker's cell was held at the run's end: {busy:?}"))?;
         merged.map_err(|error| error.to_string())?;
         report.finish(exit).map_err(|error| error.to_string())?;
-        report.reconcile(now.saturating_sub(self.began_ns), &self.begun, &blaze_meter::Process::now()).map_err(|error| error.to_string())?;
+        report
+            .reconcile(now.saturating_sub(self.began_ns), &self.begun, &blaze_meter::Process::now())
+            .map_err(|error| error.to_string())?;
         let mut text = blaze_own::Vec::new_in(self.at.alloc);
         (self.at.encode)(&report, &mut text)?;
         write_out(crate::io::Stream::Err, &[&text[..]])
@@ -411,7 +425,11 @@ pub fn run_io<R: Outcome>(world: Result<Io, String>, main: impl FnOnce(&Cx, Io) 
 /// [`run_io`] with the run's telemetry written at its end (`run_with_heap_at`): after the
 /// drain, on every way out of `main` (returned, failed, panicked: the last by the guard's drop).
 /// A report that cannot be gathered or written fails the run, naming why.
-pub fn run_io_with<R: Outcome>(world: Result<Io, String>, at_exit: Option<AtExit>, main: impl FnOnce(&Cx, Io) -> R) -> Exit {
+pub fn run_io_with<R: Outcome>(
+    world: Result<Io, String>,
+    at_exit: Option<AtExit>,
+    main: impl FnOnce(&Cx, Io) -> R,
+) -> Exit {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let _fault_report = blaze_core::interrupt::FaultReport::install();
     // alloc: once per process, what a failure says.
@@ -440,7 +458,8 @@ pub fn run_io_with<R: Outcome>(world: Result<Io, String>, at_exit: Option<AtExit
                 let _ = write!(said, "{hung}");
                 status = Status::FAILED;
             }
-            let exit = if status.0 == Status::OK.0 { blaze_telemetry::Exit::Returned } else { blaze_telemetry::Exit::Failed };
+            let exit =
+                if status.0 == Status::OK.0 { blaze_telemetry::Exit::Returned } else { blaze_telemetry::Exit::Failed };
             match reporting.as_mut().map(|reporting| reporting.end(exit)) {
                 Some(Err(why)) => {
                     if !said.is_empty() {
@@ -661,7 +680,10 @@ pub(crate) mod pool {
 // still go through the cold table here.
 #[cfg_attr(
     target_os = "macos",
-    expect(unsafe_code, reason = "the kernel's calls that place a thread and read the machine's cores: each states its contract")
+    expect(
+        unsafe_code,
+        reason = "the kernel's calls that place a thread and read the machine's cores: each states its contract"
+    )
 )]
 mod machine {
     //! The machine's cores, and placing a worker on one (rule 45 for macOS's).
@@ -750,7 +772,8 @@ mod machine {
         let mask = blaze_sys::linux::host::sched_getaffinity(0).map_err(|errno| failed("sched_getaffinity", errno))?;
         // A core at or past the set's 1024 is in no set (`CpuSet::contains`).
         let allowed = |cpu: u32| mask.contains(blaze_int::idx(cpu));
-        let online = std::fs::read_to_string("/sys/devices/system/cpu/online").map_err(|error| failed("/sys/devices/system/cpu/online", error))?;
+        let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
+            .map_err(|error| failed("/sys/devices/system/cpu/online", error))?;
         let online = cpu_list(&online).map_err(|why| failed("/sys/devices/system/cpu/online", why))?;
         let mut groups: StdVec<StdVec<u32>> = StdVec::new();
         let mut seen = blaze_sys::linux::host::CpuSet::EMPTY;
@@ -828,7 +851,8 @@ mod machine {
                 break;
             };
             let level: u32 = level.trim().parse().map_err(|error| failed("a cache's level", error))?;
-            let shared = std::fs::read_to_string(format!("{dir}/shared_cpu_list")).map_err(|error| failed("a cache's shared_cpu_list", error))?;
+            let shared = std::fs::read_to_string(format!("{dir}/shared_cpu_list"))
+                .map_err(|error| failed("a cache's shared_cpu_list", error))?;
             if best.as_ref().map_or(true, |(kept, _)| level > *kept) {
                 best = Some((level, shared));
             }
@@ -974,11 +998,7 @@ mod machine {
             assert!(topo.groups.iter().all(|g| g.cpus.len() == MAX_GROUP_WORKERS));
 
             let mixed = made(
-                [
-                    (Class::Foreground, (0..20).collect()),
-                    (Class::Background, (20..28).collect()),
-                ]
-                .into_iter(),
+                [(Class::Foreground, (0..20).collect()), (Class::Background, (20..28).collect())].into_iter(),
                 false,
             );
             assert_eq!(mixed.workers(), 28);
@@ -1344,9 +1364,7 @@ impl blaze_error::Why for RtIgnore {
             RtIgnore::AttemptSignalPark => {
                 "attempt-signal-park: caller re-checks completion flag and deadline on next poll"
             }
-            RtIgnore::ReaperWait => {
-                "reaper-wait: re-check the ring after a failed wait"
-            }
+            RtIgnore::ReaperWait => "reaper-wait: re-check the ring after a failed wait",
             RtIgnore::ReaperUnlock => {
                 "reaper-unlock: retired lock fd already closed; unlock failure cannot be reported to dropped owner"
             }
@@ -1402,15 +1420,13 @@ impl<T> AttemptCell<T> {
     #[expect(unsafe_code, reason = "writes attempt result exclusively after winning RUNNING -> WRITING CAS")]
     fn worker_finish(&self, res: T, before_publish: impl FnOnce()) -> Option<T> {
         use core::sync::atomic::Ordering;
-        match self
-            .state
-            .compare_exchange(Self::RUNNING, Self::WRITING, Ordering::Acquire, Ordering::Acquire)
-        {
+        match self.state.compare_exchange(Self::RUNNING, Self::WRITING, Ordering::Acquire, Ordering::Acquire) {
             Ok(_) => {
                 before_publish();
                 // SAFETY: won RUNNING -> WRITING. Cancellation changes only the state.
                 unsafe { (*self.value.get()).write(res) };
-                if self.state.compare_exchange(Self::WRITING, Self::DONE, Ordering::Release, Ordering::Relaxed).is_ok() {
+                if self.state.compare_exchange(Self::WRITING, Self::DONE, Ordering::Release, Ordering::Relaxed).is_ok()
+                {
                     None
                 } else {
                     // SAFETY: the only competing transition is WRITING -> ABANDONED.
@@ -1443,10 +1459,7 @@ impl<T> AttemptCell<T> {
                     if !abandon_if_running {
                         return AttemptPoll::StillRunning;
                     }
-                    if self
-                        .state
-                        .compare_exchange(state, Self::ABANDONED, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
+                    if self.state.compare_exchange(state, Self::ABANDONED, Ordering::AcqRel, Ordering::Acquire).is_ok()
                     {
                         return AttemptPoll::Abandoned;
                     }
@@ -1558,11 +1571,7 @@ impl<T> PendingRing<T> {
             let expected = pos.wrapping_add(1);
             let diff = seq.wrapping_sub(expected);
             if diff == 0 {
-                if self
-                    .dequeue_pos
-                    .compare_exchange_weak(pos, expected, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-                {
+                if self.dequeue_pos.compare_exchange_weak(pos, expected, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                     // SAFETY: Claimed unique `pos` with `slot.seq == pos + 1` (Acquire paired with
                     // producer's Release after write); moving the value out once before recycling
                     // the slot at `pos + cap`.
@@ -1624,13 +1633,7 @@ impl ReaperCounts {
     fn unpack(bits: u64) -> Self {
         use blaze_int::Int as _;
         let field = |shift: u32| usize::from(((bits >> shift) & 0xfff).truncate_to::<u16>());
-        Self {
-            active: field(0),
-            idle: field(12),
-            spawning: field(24),
-            reserved: field(36),
-            pending: field(48),
-        }
+        Self { active: field(0), idle: field(12), spawning: field(24), reserved: field(36), pending: field(48) }
     }
 
     fn needed_standby(self, max_workers: usize) -> usize {
@@ -1773,8 +1776,8 @@ impl<T> LockFreeReaper<T> {
     }
 
     fn worker_poll(&self) -> core::task::Poll<Option<T>> {
-        use core::task::Poll;
         use core::sync::atomic::Ordering;
+        use core::task::Poll;
         let mut cur = self.state.load(Ordering::SeqCst);
         loop {
             let mut next = ReaperCounts::unpack(cur);
@@ -2062,8 +2065,7 @@ impl NativeRootDir {
 
     fn verify_unchanged_against(&self, expected: &OpenedRootDir) -> Result<(), LockFault> {
         let cstr = self.cpath()?;
-        let cur = Self::open_root(cstr)
-            .map_err(|e| lock_err_errno(LockStep::VerifyRootOpen, e))?;
+        let cur = Self::open_root(cstr).map_err(|e| lock_err_errno(LockStep::VerifyRootOpen, e))?;
         let (cur_dev, cur_ino) = fd_dev_ino(cur.fd()).map_err(|e| lock_err_errno(LockStep::VerifyRootStat, e))?;
         if cur_dev != expected.dev || cur_ino != expected.ino {
             return Err(LockFault::RootReplaced);
@@ -2080,8 +2082,7 @@ impl NativeRootDir {
             return Ok(opened);
         }
         let cstr = self.cpath()?;
-        let fd = Self::open_root(cstr)
-            .map_err(|e| lock_err_errno(LockStep::OpenRoot, e))?;
+        let fd = Self::open_root(cstr).map_err(|e| lock_err_errno(LockStep::OpenRoot, e))?;
         let (dev, ino) = fd_dev_ino(fd.fd()).map_err(|e| lock_err_errno(LockStep::StatRoot, e))?;
         // Another lock may have pinned it between the `get` and here: its pin stands, ours
         // (closed with the refused value) is compared with it.
@@ -2119,10 +2120,7 @@ pub struct AttemptSignal {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl AttemptSignal {
     pub fn new() -> Self {
-        Self {
-            done: crate::sync::Flag::new(),
-            parker: blaze_core::wait::Parker::new(),
-        }
+        Self { done: crate::sync::Flag::new(), parker: blaze_core::wait::Parker::new() }
     }
 
     fn notify(&self) {
@@ -2756,9 +2754,9 @@ impl core::fmt::Display for LockFault {
                 f.write_str("locked-I/O worker cap reached (stalled filesystem backlog full)")
             }
             LockFault::LockedIoSpawnFailed => f.write_str("locked-I/O worker spawn failed"),
-            LockFault::InFlightAfterStop => f.write_str(
-                "locked I/O worker still in flight after stop; lock release deferred until worker exits",
-            ),
+            LockFault::InFlightAfterStop => {
+                f.write_str("locked I/O worker still in flight after stop; lock release deferred until worker exits")
+            }
             LockFault::MissingRootDir => f.write_str("missing native root dir"),
             LockFault::ReadTooLong => f.write_str("locked read length overflow"),
             LockFault::TempNamesTaken => f.write_str("failed to allocate unique temp file for locked publish"),
@@ -2847,10 +2845,7 @@ fn locked_open_flags() -> blaze_sys::posix::io::OpenFlags {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn open_dir_beneath_no_symlink(
-    parent: blaze_sys::Fd,
-    part: &str,
-) -> Result<blaze_sys::posix::io::OwnedFd, LockFault> {
+fn open_dir_beneath_no_symlink(parent: blaze_sys::Fd, part: &str) -> Result<blaze_sys::posix::io::OwnedFd, LockFault> {
     use blaze_sys::posix::io::{OpenFlags, mkdirat, openat};
     let flags = locked_open_flags() | OpenFlags::DIRECTORY;
     with_component_cstr(part, |cpath| match retry_intr(|| openat(parent, cpath, flags, 0)) {
@@ -2862,15 +2857,12 @@ fn open_dir_beneath_no_symlink(
             }
             retry_intr(|| openat(parent, cpath, flags, 0)).map_err(|e| lock_err_errno(LockStep::OpenParent, e))
         }
-        Err(errno) => Err(lock_err_errno(LockStep::OpenParent,errno)),
+        Err(errno) => Err(lock_err_errno(LockStep::OpenParent, errno)),
     })
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn open_leaf_beneath_no_symlink(
-    parent: blaze_sys::Fd,
-    leaf: &str,
-) -> Result<blaze_sys::posix::io::OwnedFd, LockFault> {
+fn open_leaf_beneath_no_symlink(parent: blaze_sys::Fd, leaf: &str) -> Result<blaze_sys::posix::io::OwnedFd, LockFault> {
     use blaze_sys::posix::io::{OpenFlags, openat};
     let flags = locked_open_flags() | OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::NONBLOCK;
     with_component_cstr(leaf, |cpath| {
@@ -2981,11 +2973,7 @@ pub fn lock_exclusive_off_thread(
     );
     let backoff = core::time::Duration::from_millis(2);
     let mut is_stopped = || cx.stopped_by(cx.io().now()).err();
-    let mut sleep_backoff = || {
-        cx.io()
-            .call(cx, |tag| blaze_core::Effect::Timer { after: backoff, tag })
-            .map(|_| ())
-    };
+    let mut sleep_backoff = || cx.io().call(cx, |tag| blaze_core::Effect::Timer { after: backoff, tag }).map(|_| ());
     let fd = root_dir.locks.lock_exclusive(&backend, &mut is_stopped, &mut sleep_backoff)?;
     let locked = blaze_own::Arc::new_in(
         LockedFd {
@@ -3017,7 +3005,8 @@ pub fn unlock_off_thread(cx: &crate::cx::Cx, lock: &mut NativeLock) -> Result<()
         return Ok(());
     };
     let alloc = lock.root_dir.alloc;
-    let backend = blaze_own::Arc::new_in(RealOpBackend { root_dir: None, rel: blaze_own::String::new_in(alloc) }, alloc);
+    let backend =
+        blaze_own::Arc::new_in(RealOpBackend { root_dir: None, rel: blaze_own::String::new_in(alloc) }, alloc);
     let mut is_stopped = || cx.stopped_by(cx.io().now()).err();
     lock.root_dir.locks.unlock(fd, &backend, &mut is_stopped)
 }
@@ -3181,16 +3170,10 @@ impl<'a> IoRoot<'a> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn run_locked_io_off_thread<R, F>(
-    cx: &crate::cx::Cx,
-    root: IoRoot<'_>,
-    op: F,
-) -> Result<R, NativeLockErr>
+fn run_locked_io_off_thread<R, F>(cx: &crate::cx::Cx, root: IoRoot<'_>, op: F) -> Result<R, NativeLockErr>
 where
     R: Send + 'static,
-    F: FnOnce(&NativeRootDir, &core::sync::atomic::AtomicBool) -> Result<R, LockIoError>
-        + Send
-        + 'static,
+    F: FnOnce(&NativeRootDir, &core::sync::atomic::AtomicBool) -> Result<R, LockIoError> + Send + 'static,
 {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -3254,9 +3237,8 @@ where
     let cancelled_w = blaze_own::Share::share(&cancelled);
     let slot_w = blaze_own::Share::share(&slot);
 
-    let spawned = self::std::thread::Builder::new()
-        .name(self::std::string::String::from("runtime-locked-io"))
-        .spawn(move || {
+    let spawned =
+        self::std::thread::Builder::new().name(self::std::string::String::from("runtime-locked-io")).spawn(move || {
             let mut guards = WorkerGuards { locked: locked_w, signal: blaze_own::Share::share(&signal_w), armed: true };
             // Publish an unwind through the same handshake. Waking an empty
             // slot alone would strand a caller with no deadline.
@@ -3268,13 +3250,8 @@ where
                 signal_w.notify();
                 return;
             };
-            let handshake = LockedIoHandshake::new(
-                in_flight_w,
-                &ACTIVE_LOCKED_IO,
-                slot_w,
-                signal_w,
-                LockedIoPlant::None,
-            );
+            let handshake =
+                LockedIoHandshake::new(in_flight_w, &ACTIVE_LOCKED_IO, slot_w, signal_w, LockedIoPlant::None);
             handshake.complete_with_hook(res, || {});
         });
     if spawned.is_err() {
@@ -3405,10 +3382,7 @@ fn read_bounded_under_lock_sync(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn sync_file_for_publish(
-    fd: blaze_sys::Fd,
-    synced: bool,
-) -> Result<(), LockFault> {
+fn sync_file_for_publish(fd: blaze_sys::Fd, synced: bool) -> Result<(), LockFault> {
     if !synced {
         return Ok(());
     }
@@ -3423,10 +3397,7 @@ fn sync_file_for_publish(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn sync_dir_for_publish(
-    parent_fd: blaze_sys::Fd,
-    synced: bool,
-) -> Result<(), LockFault> {
+fn sync_dir_for_publish(parent_fd: blaze_sys::Fd, synced: bool) -> Result<(), LockFault> {
     if !synced {
         return Ok(());
     }
@@ -3436,8 +3407,7 @@ fn sync_dir_for_publish(
     }
     #[cfg(target_os = "macos")]
     {
-        retry_intr(|| blaze_sys::posix::io::full_fsync(parent_fd))
-            .map_err(|e| lock_err_errno(LockStep::SyncDir, e))
+        retry_intr(|| blaze_sys::posix::io::full_fsync(parent_fd)).map_err(|e| lock_err_errno(LockStep::SyncDir, e))
     }
 }
 
@@ -3524,8 +3494,8 @@ fn publish_under_lock_sync(
                 if n == 0 {
                     return Err(LockFault::ZeroByteWrite);
                 }
-                remaining = remaining.get(n..)
-                    .ok_or_else(|| lock_err_errno(LockStep::WriteTemp, blaze_sys::Errno::Overflow))?;
+                remaining =
+                    remaining.get(n..).ok_or_else(|| lock_err_errno(LockStep::WriteTemp, blaze_sys::Errno::Overflow))?;
             }
             sync_file_for_publish(fd.fd(), synced)?;
             drop(fd);
@@ -3628,8 +3598,8 @@ mod tests {
     #[test]
     fn reaper_restores_pending_credit_until_the_head_is_published() {
         use super::LockFreeReaper;
-        use core::task::Poll;
         use core::sync::atomic::Ordering;
+        use core::task::Poll;
 
         let pool = LockFreeReaper::new(2, 1, blaze_own::testing::heap().shared());
         for _ in 0..2 {
@@ -3691,10 +3661,7 @@ mod tests {
             Vars::given(alloc::vec::Vec::new()),
             start_dir(),
             0,
-            Some(TelemetryOpts {
-                level: blaze_telemetry::Level::Spans,
-                alloc: blaze_own::testing::heap().shared(),
-            }),
+            Some(TelemetryOpts { level: blaze_telemetry::Level::Spans, alloc: blaze_own::testing::heap().shared() }),
             crate::mem::Heap::of(blaze_own::testing::heap()),
         )
         .expect("telemetry native world");

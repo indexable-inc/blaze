@@ -19,12 +19,12 @@
 
 use blaze_own::{Alloc, AllocFailure, DropWith};
 
-use crate::{MeshLimits, slot};
 use crate::geom::{P3, plus_zeros, point_order};
 use crate::ids::{MaterialRole, PartId, TriId};
 use crate::mesh::{Column, Mesh, MeshVecs, ShapeError, built};
 use crate::shade::{ShadeError, vertex_normals};
 use crate::vecs::{V, at, counting, filled, len32, push, rows3};
+use crate::{MeshLimits, slot};
 
 /// What to do with pairs of opposite triangles on the same three vertices.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -77,8 +77,7 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
     let t = soup.corners.len();
     // Corner ids, including the exclusive end of the permutation, must fit u32.
     let most = opts.limits.most_triangles.min(u32::MAX / 3);
-    let corners = t.checked_mul(3).filter(|_| t <= at(most))
-        .ok_or(WeldError::TooManyTriangles { triangles: t, most })?;
+    let corners = t.checked_mul(3).filter(|_| t <= at(most)).ok_or(WeldError::TooManyTriangles { triangles: t, most })?;
     if soup.parts.len() != t {
         return Err(WeldError::Length { column: Column::Parts, len: soup.parts.len(), want: t });
     }
@@ -88,7 +87,13 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
     for (i, tri) in soup.corners.iter().enumerate() {
         for (k, p) in tri.iter().enumerate() {
             if !p.iter().all(|x| x.is_finite()) {
-                let corner = if k == 0 { 0 } else if k == 1 { 1 } else { 2 };
+                let corner = if k == 0 {
+                    0
+                } else if k == 1 {
+                    1
+                } else {
+                    2
+                };
                 return Err(WeldError::NonFinite { tri: TriId(len32(i)), corner, at: *p });
             }
         }

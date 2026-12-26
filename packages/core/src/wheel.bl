@@ -181,13 +181,7 @@ impl<T> Wheel<T> {
             Some(ref mut timers) => timers,
             None => self.timers.insert(Slab::new(self.max, MemTag::Io)?),
         };
-        let id = timers.try_insert(Timer {
-            deadline,
-            prev: NONE,
-            next: NONE,
-            slot: UNPLACED,
-            value,
-        })?;
+        let id = timers.try_insert(Timer { deadline, prev: NONE, next: NONE, slot: UNPLACED, value })?;
         if let Err(error) = self.place(id) {
             drop(self.timers.as_mut().and_then(|timers| timers.remove(id)));
             return Err(error);
@@ -325,11 +319,7 @@ impl<T> Wheel<T> {
         let [low, ..] = (deadline >> (BITS * level)).to_le_bytes();
         let slot = u32::from(low & mask);
         let at = (level << BITS) | slot;
-        let bad_slot = || MemError::TooLarge {
-            tag: MemTag::Io,
-            what: "timer wheel slot",
-            wanted: at.to_usize(),
-        };
+        let bad_slot = || MemError::TooLarge { tag: MemTag::Io, what: "timer wheel slot", wanted: at.to_usize() };
         let list = self.slots.get_mut(at.to_usize()).ok_or_else(bad_slot)?;
         let occupied = self.occupied.get_mut(level.to_usize()).ok_or_else(bad_slot)?;
         let tail = list.tail;

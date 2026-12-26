@@ -79,21 +79,13 @@ impl Level {
     /// Create new level, fail if number is larger than `max_depth + 1`.
     #[inline]
     pub fn new(number: u8) -> Result<Level, Error> {
-        if number <= MAX_IMPLICIT_DEPTH {
-            Ok(Level(number))
-        } else {
-            Err(Error::OutOfRangeNumber)
-        }
+        if number <= MAX_IMPLICIT_DEPTH { Ok(Level(number)) } else { Err(Error::OutOfRangeNumber) }
     }
 
     /// Create new level, fail if number is larger than `max_depth`.
     #[inline]
     pub fn new_explicit(number: u8) -> Result<Level, Error> {
-        if number <= MAX_EXPLICIT_DEPTH {
-            Ok(Level(number))
-        } else {
-            Err(Error::OutOfRangeNumber)
-        }
+        if number <= MAX_EXPLICIT_DEPTH { Ok(Level(number)) } else { Err(Error::OutOfRangeNumber) }
     }
 
     // == Inquiries ==
@@ -186,18 +178,13 @@ impl Level {
     /// Generate a character type based on a level (as specified in steps X10 and N2).
     #[inline]
     pub fn bidi_class(&self) -> BidiClass {
-        if self.is_rtl() {
-            BidiClass::R
-        } else {
-            BidiClass::L
-        }
+        if self.is_rtl() { BidiClass::R } else { BidiClass::L }
     }
 
     #[cfg(test)]
     pub fn vec(v: &[u8]) -> Vec<Level> {
         v.iter().map(|&x| x.into()).collect()
     }
-
 }
 
 /// If levels has any RTL (odd) level
@@ -344,10 +331,7 @@ mod tests {
 
     #[test]
     fn test_vec() {
-        assert_eq!(
-            Level::vec(&[0, 1, 125]),
-            vec![Level(0), Level(1), Level(125)]
-        );
+        assert_eq!(Level::vec(&[0, 1, 125]), vec![Level(0), Level(1), Level(125)]);
     }
 
     #[test]

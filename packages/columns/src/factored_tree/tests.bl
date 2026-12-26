@@ -83,11 +83,7 @@ fn decode(cursor: &mut Cursor<'_>) -> Expr {
     }
 }
 
-fn visit(
-    expr: &Expr,
-    tag: &mut impl FnMut(u8, i64),
-    literals: &mut impl FnMut(i64),
-) {
+fn visit(expr: &Expr, tag: &mut impl FnMut(u8, i64), literals: &mut impl FnMut(i64)) {
     match expr {
         Expr::Lit(value) => {
             tag(0, *value);
@@ -145,11 +141,7 @@ fn position(cursor: Cursor<'_>) -> (usize, usize, [u32; 2]) {
 
 // Compute subtree ends from the boxed structure, independently of factored skip data.
 fn check_skips(expr: &Expr, tree: &Tree) -> bool {
-    fn walk(
-        expr: &Expr,
-        cursor: &mut Cursor<'_>,
-        expected: &mut (usize, usize, [u32; 2]),
-    ) -> bool {
+    fn walk(expr: &Expr, cursor: &mut Cursor<'_>, expected: &mut (usize, usize, [u32; 2])) -> bool {
         let start = *cursor;
         expected.0 += 1;
         let matches = match expr {
@@ -163,13 +155,14 @@ fn check_skips(expr: &Expr, tree: &Tree) -> bool {
             }
             Expr::Neg(child) => {
                 expected.1 += 1;
-                cursor.peek_tag() == Some(2) && cursor.step_branch() == Some(1)
-                    && walk(child, cursor, expected)
+                cursor.peek_tag() == Some(2) && cursor.step_branch() == Some(1) && walk(child, cursor, expected)
             }
             Expr::Add { left, right } => {
                 expected.1 += 1;
-                cursor.peek_tag() == Some(3) && cursor.step_branch() == Some(2)
-                    && walk(left, cursor, expected) && walk(right, cursor, expected)
+                cursor.peek_tag() == Some(3)
+                    && cursor.step_branch() == Some(2)
+                    && walk(left, cursor, expected)
+                    && walk(right, cursor, expected)
             }
         };
         if !matches {
@@ -212,7 +205,8 @@ fn factored_construction_and_append_release_partial_buffers() {
         };
         tree.drop_with(cx);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert!(events >= 4);
 }
 
@@ -229,10 +223,7 @@ fn factored_counts_reject_overflow_before_appending() {
 
 #[test]
 fn factored_reflected_expr() {
-    let value = guarded(Expr::Add {
-        left: boxed(Expr::Name(7)),
-        right: boxed(Expr::Neg(boxed(Expr::Lit(5)))),
-    });
+    let value = guarded(Expr::Add { left: boxed(Expr::Name(7)), right: boxed(Expr::Neg(boxed(Expr::Lit(5)))) });
     let tree = encoded(&value);
     assert_eq!(variant_count::<Expr>(), 4);
     assert_eq!(variant_name::<Expr>(3), Some("Add"));
@@ -290,9 +281,12 @@ fn factored_wide_skips_across_appended_roots() {
 
     let end = tree.positions;
     let branches = tree.skips.len();
-    let mut tree = guarded(with alloc = heap().alloc() {
-        LinearGuard::dismiss(tree).encode_reflected(&value)
-    }.unwrap());
+    let mut tree = guarded(
+        with alloc = heap().alloc() {
+            LinearGuard::dismiss(tree).encode_reflected(&value)
+        }
+        .unwrap(),
+    );
     with alloc = heap().alloc() { tree.shrink_to_fit() }.unwrap();
     assert_eq!(tree.heap_bytes(), tree.payload_bytes());
     let mut cursor = tree.cursor();
@@ -314,10 +308,7 @@ fn balanced(depth: u32, seed: &mut u64) -> Expr {
     if sample & 7 == 0 {
         return Expr::Neg(boxed(balanced(depth - 1, seed)));
     }
-    Expr::Add {
-        left: boxed(balanced(depth - 1, seed)),
-        right: boxed(balanced(depth - 1, seed)),
-    }
+    Expr::Add { left: boxed(balanced(depth - 1, seed)), right: boxed(balanced(depth - 1, seed)) }
 }
 
 #[test]
@@ -332,13 +323,21 @@ fn factored_reflected_boolean_tree() {
     struct Flags(Vec<bool>);
 
     impl<'a> DropWith<Alloc<'a>> for Flags {
-        fn drop_with(self, alloc: Alloc<'a>) { self.0.drop_with(alloc); }
+        fn drop_with(self, alloc: Alloc<'a>) {
+            self.0.drop_with(alloc);
+        }
     }
 
     impl FactoredColumns<1> for Flags {
-        fn new() -> Self { Self(Vec::new()) }
-        fn payload_bytes(&self) -> usize { self.0.len() }
-        fn heap_bytes(&self) -> usize { self.0.capacity() }
+        fn new() -> Self {
+            Self(Vec::new())
+        }
+        fn payload_bytes(&self) -> usize {
+            self.0.len()
+        }
+        fn heap_bytes(&self) -> usize {
+            self.0.capacity()
+        }
         fn shrink_to_fit(&mut self) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
             compact(&mut self.0)
         }
@@ -346,17 +345,24 @@ fn factored_reflected_boolean_tree() {
 
     impl ColumnSlot<bool> for Flags {
         const SLOT: usize = 0;
-        fn column(&self) -> &Vec<bool> { &self.0 }
-        fn column_mut(&mut self) -> &mut Vec<bool> { &mut self.0 }
+        fn column(&self) -> &Vec<bool> {
+            &self.0
+        }
+        fn column_mut(&mut self) -> &mut Vec<bool> {
+            &mut self.0
+        }
     }
 
     let yes = Predicate::Const(true);
     let no = Predicate::Const(false);
     let not = Predicate::Not(RecursiveChild(&no));
     let and = Predicate::And { left: RecursiveChild(&yes), enabled: false, right: RecursiveChild(&not) };
-    let tree = guarded(with alloc = heap().alloc() {
-        FactoredTree::<_, Flags, 1>::from_reflected(&and)
-    }.unwrap());
+    let tree = guarded(
+        with alloc = heap().alloc() {
+            FactoredTree::<_, Flags, 1>::from_reflected(&and)
+        }
+        .unwrap(),
+    );
     assert_eq!(tree.tags(), &[2, 0, 1, 0]);
     assert_eq!(tree.values::<bool>(), &[false, true, false]);
     assert_eq!(tree.cursor().payload::<bool>(), &[false]);
@@ -415,37 +421,46 @@ fn factored_tree_bench_vs_boxed() {
     assert_eq!(output.as_slice(), boxed_output.as_slice());
 
     let (boxed_fold_time, column_fold_time) = time_runs(
-        || { black_box(boxed_fold(black_box(&root))); },
-        || { black_box(column_fold(black_box(&tree))); },
+        || {
+            black_box(boxed_fold(black_box(&root)));
+        },
+        || {
+            black_box(column_fold(black_box(&tree)));
+        },
     );
-    let (boxed_map_time, column_map_time) = time_runs(|| {
-        let mut i = 0;
-        visit(black_box(&root), &mut |_, _| {}, &mut |value| {
-            boxed_output[i] = transform(value);
-            i += 1;
-        });
-        black_box(boxed_output.as_slice());
-    }, || {
-        black_box(&tree).map_leaves(black_box(output.as_mut_slice()), transform);
-        black_box(output.as_slice());
-    });
+    let (boxed_map_time, column_map_time) = time_runs(
+        || {
+            let mut i = 0;
+            visit(black_box(&root), &mut |_, _| {}, &mut |value| {
+                boxed_output[i] = transform(value);
+                i += 1;
+            });
+            black_box(boxed_output.as_slice());
+        },
+        || {
+            black_box(&tree).map_leaves(black_box(output.as_mut_slice()), transform);
+            black_box(output.as_slice());
+        },
+    );
     let mut boxed_tag_sum = 0u64;
     visit(&root, &mut |tag, _| boxed_tag_sum += u64::from(tag), &mut |_| {});
     assert_eq!(boxed_tag_sum, tree.iter_tags().map(u64::from).sum());
-    let (boxed_tags_time, column_tags_time) = time_runs(|| {
-        let mut sum = 0u64;
-        visit(black_box(&root), &mut |tag, _| sum += u64::from(tag), &mut |_| {});
-        black_box(sum);
-    }, || {
-        black_box(black_box(&tree).iter_tags().map(u64::from).sum::<u64>());
-    });
+    let (boxed_tags_time, column_tags_time) = time_runs(
+        || {
+            let mut sum = 0u64;
+            visit(black_box(&root), &mut |tag, _| sum += u64::from(tag), &mut |_| {});
+            black_box(sum);
+        },
+        || {
+            black_box(black_box(&tree).iter_tags().map(u64::from).sum::<u64>());
+        },
+    );
 
-    let ratio = crate::rounded_f64(boxed_bytes.widen_to::<u64>())
-        / crate::rounded_f64(factored_bytes.widen_to::<u64>());
+    let ratio =
+        crate::rounded_f64(boxed_bytes.widen_to::<u64>()) / crate::rounded_f64(factored_bytes.widen_to::<u64>());
     let reduction = 100.0 * (1.0 - 1.0 / ratio);
     let branch_count = tree.skips.len();
-    let skip_bytes = core::mem::size_of_val(tree.skips.as_slice())
-        + core::mem::size_of_val(tree.wide_skips.as_slice());
+    let skip_bytes = core::mem::size_of_val(tree.skips.as_slice()) + core::mem::size_of_val(tree.wide_skips.as_slice());
     let scalar_bytes = tree.columns.payload_bytes();
     assert_eq!(payload_bytes, nodes + skip_bytes + scalar_bytes);
     let elapsed = started.elapsed().as_secs_f64();
@@ -460,9 +475,15 @@ fn factored_tree_bench_vs_boxed() {
          Literal map: boxed {:.9} s, factored {:.9} s, {:.6}x speedup\n\
          Tag sum: boxed {:.9} s, factored {:.9} s, {:.6}x speedup\n\
          Benchmark elapsed: {elapsed:.3} s before writing the report\n",
-        boxed_fold_time, column_fold_time, boxed_fold_time / column_fold_time,
-        boxed_map_time, column_map_time, boxed_map_time / column_map_time,
-        boxed_tags_time, column_tags_time, boxed_tags_time / column_tags_time,
+        boxed_fold_time,
+        column_fold_time,
+        boxed_fold_time / column_fold_time,
+        boxed_map_time,
+        column_map_time,
+        boxed_map_time / column_map_time,
+        boxed_tags_time,
+        column_tags_time,
+        boxed_tags_time / column_tags_time,
     );
     std::fs::write(path, report.as_bytes()).unwrap();
     assert_eq!(factored_bytes, payload_bytes);

@@ -95,9 +95,13 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
         "Loading" => {
             let label = match prop(node, "label") {
                 Value::Null => "Loading".to_owned(),
-                Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
-                    words(node, "label")
-                }
+                Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::Text(_)
+                | Value::Bytes(_)
+                | Value::List(_)
+                | Value::Map(_) => words(node, "label"),
             };
             if let Some(l) = v.part("label") {
                 l.text(&label);
@@ -110,7 +114,8 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
             }
             // The arc turns about the middle of its 16-unit box, once a second.
             let arc = v.part("spinner").and_then(|s| s.part("arc"));
-            if let Some((arc, mut vec)) = arc.and_then(|arc| arc.entity().try_cloned::<&Vector>().map(|vec| (arc, vec))) {
+            if let Some((arc, mut vec)) = arc.and_then(|arc| arc.entity().try_cloned::<&Vector>().map(|vec| (arc, vec)))
+            {
                 let turn = core::f32::consts::TAU * b.now.rem_euclid(1.0);
                 let (s, c) = turn.sin_cos();
                 let (cx, cy) = (vec.view_w * 0.5, vec.view_h * 0.5);
@@ -126,7 +131,8 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
         }
         "Skeleton" => {
             let n = prop(node, "lines").as_u64().unwrap_or(3).clamp(1, 20);
-            let bones = (0..n).map(|i| (format!("b{i}"), if n > 1 && i + 1 == n { "hn.GenBoneShort" } else { "hn.GenBone" }, ()));
+            let bones = (0..n)
+                .map(|i| (format!("b{i}"), if n > 1 && i + 1 == n { "hn.GenBoneShort" } else { "hn.GenBone" }, ()));
             // Its breath, under its wait to show: each bone fades by both.
             let breath = BREATH_FADE * 0.5 * (1.0 - (core::f32::consts::TAU * b.now / BREATH).cos());
             let shown = pending(v, b);
@@ -155,7 +161,8 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
             // What it plays is set once, as it first shows: live (its agent at work) it plays its moods in turn, from history
             // it stands in its last. A tree redrawn later keeps that, so a reply that grows does not replay it.
             let had = v.entity().try_cloned::<&Kip>();
-            let size = control::number(node, "size").filter(|s| props::KIP_SIZES.contains(s)).map_or(64.0, crate::app::scalar);
+            let size =
+                control::number(node, "size").filter(|s| props::KIP_SIZES.contains(s)).map_or(64.0, crate::app::scalar);
             let settle = had.as_ref().map_or(!b.playing, |k| k.settle);
             let kip = Kip { mood: words(node, "mood").as_str().into(), size, centre: false, settle };
             if had.as_ref() != Some(&kip) {
@@ -186,7 +193,11 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
                 i.drawing(files::drawing(kind));
             }
             let said = words(node, "name");
-            let name = if said.is_empty() { path.trim_end_matches('/').rsplit('/').next().unwrap_or(&path) } else { said.as_str() };
+            let name = if said.is_empty() {
+                path.trim_end_matches('/').rsplit('/').next().unwrap_or(&path)
+            } else {
+                said.as_str()
+            };
             if let Some(n) = v.part("name") {
                 n.text(name);
             }
@@ -233,7 +244,9 @@ fn pending(v: View<'_>, b: &mut Budget<'_, '_>) -> f32 {
     let born = *live.born.entry(v.id()).or_insert(b.now);
     // The scene is compiled in: hn.GenPending says both.
     let look = view::prefab(v.entity().world(), "hn.GenPending");
-    let (Some(ShowAfter { delay }), Some(m)) = (look.and_then(|p| p.try_cloned::<&ShowAfter>()), look.and_then(|p| p.try_cloned::<&Motion>())) else {
+    let (Some(ShowAfter { delay }), Some(m)) =
+        (look.and_then(|p| p.try_cloned::<&ShowAfter>()), look.and_then(|p| p.try_cloned::<&Motion>()))
+    else {
         return 1.0;
     };
     let tune = Tune { omega: m.omega, zeta: m.zeta };
@@ -325,13 +338,15 @@ fn image(v: View<'_>, node: &Value) {
     let Some(pic) = v.part("pic") else { return };
     let (nw, nh) = (crate::app::scalar(f64::from(nw)), crate::app::scalar(f64::from(nh)));
     let aspect = nw / nh;
-    let cap = view::prefab(v.entity().world(), "hn.GenImage").and_then(|p| p.try_cloned::<&Size>()).map_or(0.0, |s| s.h.max);
+    let cap =
+        view::prefab(v.entity().world(), "hn.GenImage").and_then(|p| p.try_cloned::<&Size>()).map_or(0.0, |s| s.h.max);
     let cover = prop(node, "fit").as_str() == Some("cover");
     let fixed = Sizing::fixed;
     let (outer, inner) = match (points(node, "width"), points(node, "height")) {
         (Some(w), Some(h)) => {
             let k = (w / nw).min(h / nh);
-            let inner = if cover { Size { w: fixed(w), h: fixed(h) } } else { Size { w: fixed(nw * k), h: fixed(nh * k) } };
+            let inner =
+                if cover { Size { w: fixed(w), h: fixed(h) } } else { Size { w: fixed(nw * k), h: fixed(nh * k) } };
             (Size { w: fixed(w), h: fixed(h) }, inner)
         }
         (Some(w), None) => (Size { w: fixed(w), h: Sizing::FIT }, Size { w: fixed(w), h: Sizing::FIT }),

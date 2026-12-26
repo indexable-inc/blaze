@@ -6,10 +6,10 @@
 //! threads).
 //! Safe code: what they promise is the memory ordering the unsafe code beside them relies on.
 
-#[cfg(any(test, target_os = "linux"))]
-use crate::sync::atomic::AtomicUsize;
 #[cfg(any(test, windows, target_os = "macos", not(blaze_check)))]
 use crate::sync::atomic::AtomicBool;
+#[cfg(any(test, target_os = "linux"))]
+use crate::sync::atomic::AtomicUsize;
 use crate::sync::atomic::Ordering;
 #[cfg(not(blaze_check))]
 use crate::{

@@ -72,8 +72,7 @@
 //! [`BIND_WAIT`], and the spawn to [`START_WAIT`].
 
 use core::{
-    fmt,
-    mem,
+    fmt, mem,
     net::{IpAddr, SocketAddr},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -518,7 +517,8 @@ impl<'a> Loop<'a> {
 
     /// The first of the client's deadline and the askers' own.
     fn due(&self) -> Option<Duration> {
-        let asked = self.running.values().chain(self.queued.iter().map(|(_, _, until)| until)).filter_map(|it| *it).min();
+        let asked =
+            self.running.values().chain(self.queued.iter().map(|(_, _, until)| until)).filter_map(|it| *it).min();
         match (self.client.next_deadline(), asked) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(due), None) | (None, Some(due)) => Some(due),
@@ -612,16 +612,25 @@ impl<'a> Loop<'a> {
     }
 
     /// The resolver's completion owns the remaining addresses. A literal has none.
-    fn connect(&mut self, conn: ConnId, at: SocketAddr, rest: std::vec::IntoIter<SocketAddr>, tried: String<SharedAlloc<'a>>) {
+    fn connect(
+        &mut self,
+        conn: ConnId,
+        at: SocketAddr,
+        rest: std::vec::IntoIter<SocketAddr>,
+        tried: String<SharedAlloc<'a>>,
+    ) {
         let Some(tag) = self.tag(Op::Connect { conn, at, rest, tried }) else { return };
         self.effects.push(Effect::Connect { at: Address::Tcp(at), options: blaze_core::sockopt::Tcp::DEFAULT, tag });
     }
 
     /// Why `what` on `conn` was not asked of the system.
     fn not_open(&self, conn: ConnId, what: &str) -> String<SharedAlloc<'a>> {
-        blaze_own::text::format(self.alloc, core::format_args!(
-            "{conn:?} is not open in blaze-http's driver: a {what} asked before its connect completed or after its close (the client's driver contract)"
-        ))
+        blaze_own::text::format(
+            self.alloc,
+            core::format_args!(
+                "{conn:?} is not open in blaze-http's driver: a {what} asked before its connect completed or after its close (the client's driver contract)"
+            ),
+        )
     }
 
     fn driver_error(&self, url: String<SharedAlloc<'a>>, why: &str) -> Error<'a> {
@@ -646,13 +655,22 @@ impl<'a> Loop<'a> {
                 }
                 match host.parse::<IpAddr>() {
                     Ok(ip) => {
-                        self.connect(conn, SocketAddr::new(ip, port), std::vec::Vec::new().into_iter(), String::new_in(self.alloc));
+                        self.connect(
+                            conn,
+                            SocketAddr::new(ip, port),
+                            std::vec::Vec::new().into_iter(),
+                            String::new_in(self.alloc),
+                        );
                     }
                     Err(_) => {
                         let Some(tag) = self.tag(Op::Resolve { conn, connect: true }) else { return };
                         // A copy into the `std` string `Effect::Resolve` carries: it goes when
                         // blaze-core's effects take a named allocator.
-                        self.effects.push(Effect::Resolve { name: std::string::String::from(host.as_str()), port, tag });
+                        self.effects.push(Effect::Resolve {
+                            name: std::string::String::from(host.as_str()),
+                            port,
+                            tag,
+                        });
                     }
                 }
             }
@@ -737,14 +755,22 @@ impl<'a> Loop<'a> {
                         }
                         self.text("the name resolved to no address")
                     }
-                    NetDone::Unresolved(unresolved) => blaze_own::text::format(self.alloc, core::format_args!("{unresolved}")),
-                    NetDone::Failed(error) => self.text(&error.0),
-                    NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
-                        | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
-                        | NetDone::Accepted(_) | NetDone::Read(_) | NetDone::Connected(_)
-                        | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp => {
-                        self.text("unexpected completion resolving HTTP connection")
+                    NetDone::Unresolved(unresolved) => {
+                        blaze_own::text::format(self.alloc, core::format_args!("{unresolved}"))
                     }
+                    NetDone::Failed(error) => self.text(&error.0),
+                    NetDone::Other(_)
+                    | NetDone::Bound { .. }
+                    | NetDone::Datagrams(_)
+                    | NetDone::SentDatagrams(_)
+                    | NetDone::DatagramsFailed { .. }
+                    | NetDone::Fired
+                    | NetDone::Accepted(_)
+                    | NetDone::Read(_)
+                    | NetDone::Connected(_)
+                    | NetDone::Sent(_)
+                    | NetDone::Broken(_)
+                    | NetDone::HungUp => self.text("unexpected completion resolving HTTP connection"),
                 };
                 self.conns.remove(&conn);
                 self.client.complete(Completion::ConnectFailed { conn, why });
@@ -770,10 +796,18 @@ impl<'a> Loop<'a> {
                         why: blaze_own::text::format(self.alloc, core::format_args!("{unresolved}")),
                     },
                     NetDone::Failed(error) => Completion::ResolveFailed { conn, why: self.text(&error.0) },
-                    NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
-                        | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
-                        | NetDone::Accepted(_) | NetDone::Read(_) | NetDone::Connected(_)
-                        | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp => {
+                    NetDone::Other(_)
+                    | NetDone::Bound { .. }
+                    | NetDone::Datagrams(_)
+                    | NetDone::SentDatagrams(_)
+                    | NetDone::DatagramsFailed { .. }
+                    | NetDone::Fired
+                    | NetDone::Accepted(_)
+                    | NetDone::Read(_)
+                    | NetDone::Connected(_)
+                    | NetDone::Sent(_)
+                    | NetDone::Broken(_)
+                    | NetDone::HungUp => {
                         Completion::ResolveFailed { conn, why: self.text("unexpected proxy resolve completion") }
                     }
                 };
@@ -806,10 +840,19 @@ impl<'a> Loop<'a> {
                         self.client.complete(Completion::ConnectFailed { conn, why: tried });
                     }
                 }
-                NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
-                    | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
-                    | NetDone::Accepted(_) | NetDone::Read(_) | NetDone::Sent(_)
-                    | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_) => {
+                NetDone::Other(_)
+                | NetDone::Bound { .. }
+                | NetDone::Datagrams(_)
+                | NetDone::SentDatagrams(_)
+                | NetDone::DatagramsFailed { .. }
+                | NetDone::Fired
+                | NetDone::Accepted(_)
+                | NetDone::Read(_)
+                | NetDone::Sent(_)
+                | NetDone::Broken(_)
+                | NetDone::HungUp
+                | NetDone::Resolved(_)
+                | NetDone::Unresolved(_) => {
                     self.conns.remove(&conn);
                     let why = self.text("unexpected HTTP connect completion");
                     self.client.complete(Completion::ConnectFailed { conn, why });
@@ -824,11 +867,21 @@ impl<'a> Loop<'a> {
                         self.keep_send(conn, spent);
                         Completion::Sent { conn }
                     }
-                    NetDone::Broken(error) | NetDone::Failed(error) => Completion::Broken { conn, why: self.text(&error.0) },
-                    NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
-                        | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
-                        | NetDone::Accepted(_) | NetDone::Read(_) | NetDone::Connected(_)
-                        | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_) => {
+                    NetDone::Broken(error) | NetDone::Failed(error) => {
+                        Completion::Broken { conn, why: self.text(&error.0) }
+                    }
+                    NetDone::Other(_)
+                    | NetDone::Bound { .. }
+                    | NetDone::Datagrams(_)
+                    | NetDone::SentDatagrams(_)
+                    | NetDone::DatagramsFailed { .. }
+                    | NetDone::Fired
+                    | NetDone::Accepted(_)
+                    | NetDone::Read(_)
+                    | NetDone::Connected(_)
+                    | NetDone::HungUp
+                    | NetDone::Resolved(_)
+                    | NetDone::Unresolved(_) => {
                         Completion::Broken { conn, why: self.text("unexpected HTTP send completion") }
                     }
                 };
@@ -853,10 +906,18 @@ impl<'a> Loop<'a> {
                         let why = self.text(&error.0);
                         self.client.complete(Completion::Broken { conn, why });
                     }
-                    NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
-                        | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
-                        | NetDone::Accepted(_) | NetDone::Sent(_) | NetDone::Connected(_)
-                        | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_) => {
+                    NetDone::Other(_)
+                    | NetDone::Bound { .. }
+                    | NetDone::Datagrams(_)
+                    | NetDone::SentDatagrams(_)
+                    | NetDone::DatagramsFailed { .. }
+                    | NetDone::Fired
+                    | NetDone::Accepted(_)
+                    | NetDone::Sent(_)
+                    | NetDone::Connected(_)
+                    | NetDone::HungUp
+                    | NetDone::Resolved(_)
+                    | NetDone::Unresolved(_) => {
                         let why = self.text("unexpected HTTP receive completion");
                         self.client.complete(Completion::Broken { conn, why });
                     }
@@ -876,15 +937,39 @@ impl<'a> Loop<'a> {
                     self.fail("HTTP driver result queue full on wake");
                 }
             }
-            (Op::Hangup, NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
-                | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
-                | NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_) | NetDone::Sent(_)
-                | NetDone::Broken(_) | NetDone::Resolved(_) | NetDone::Unresolved(_))
-            | (Op::Timer { .. } | Op::Sleep { .. },
-                NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_)
-                    | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_)
-                    | NetDone::Unresolved(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
-                    | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Failed(_)) => {
+            (
+                Op::Hangup,
+                NetDone::Other(_)
+                | NetDone::Bound { .. }
+                | NetDone::Datagrams(_)
+                | NetDone::SentDatagrams(_)
+                | NetDone::DatagramsFailed { .. }
+                | NetDone::Fired
+                | NetDone::Read(_)
+                | NetDone::Accepted(_)
+                | NetDone::Connected(_)
+                | NetDone::Sent(_)
+                | NetDone::Broken(_)
+                | NetDone::Resolved(_)
+                | NetDone::Unresolved(_),
+            )
+            | (
+                Op::Timer { .. } | Op::Sleep { .. },
+                NetDone::Other(_)
+                | NetDone::Read(_)
+                | NetDone::Accepted(_)
+                | NetDone::Connected(_)
+                | NetDone::Sent(_)
+                | NetDone::Broken(_)
+                | NetDone::HungUp
+                | NetDone::Resolved(_)
+                | NetDone::Unresolved(_)
+                | NetDone::Bound { .. }
+                | NetDone::Datagrams(_)
+                | NetDone::SentDatagrams(_)
+                | NetDone::DatagramsFailed { .. }
+                | NetDone::Failed(_),
+            ) => {
                 self.fail("unexpected HTTP timer or hangup completion");
             }
         }
@@ -922,8 +1007,11 @@ pub enum Fetched<'a> {
 impl fmt::Debug for Fetched<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Answered { status, body, .. } => f.debug_struct("Answered")
-                .field("status", status).field("body_len", &body.len()).finish_non_exhaustive(),
+            Self::Answered { status, body, .. } => f
+                .debug_struct("Answered")
+                .field("status", status)
+                .field("body_len", &body.len())
+                .finish_non_exhaustive(),
             Self::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
             Self::TimedOut => f.write_str("TimedOut"),
         }
@@ -1010,7 +1098,9 @@ impl fmt::Display for UdpBindWhy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             UdpBindWhy::Refused(error) => write!(f, "{error}"),
-            UdpBindWhy::Unanswered { within } => write!(f, "blaze-core's driver told no completion of the bind in {within:?}"),
+            UdpBindWhy::Unanswered { within } => {
+                write!(f, "blaze-core's driver told no completion of the bind in {within:?}")
+            }
         }
     }
 }
@@ -1019,8 +1109,12 @@ impl fmt::Display for SpawnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SpawnError::Thread(error) => write!(f, "starting blaze-http's driver thread: {error}"),
-            SpawnError::Driver(error) => write!(f, "making blaze-core's native driver on blaze-http's driver thread: {error}"),
-            SpawnError::NoWaker => f.write_str("blaze-core's native driver gives no waker: an asker could not end its wait"),
+            SpawnError::Driver(error) => {
+                write!(f, "making blaze-core's native driver on blaze-http's driver thread: {error}")
+            }
+            SpawnError::NoWaker => {
+                f.write_str("blaze-core's native driver gives no waker: an asker could not end its wait")
+            }
             SpawnError::Ended => f.write_str("blaze-http's driver thread ended before it made its driver"),
             SpawnError::TimedOut(unanswered) => write!(f, "{unanswered}"),
             SpawnError::UdpBind { at, why } => write!(f, "binding blaze-http's LAN probe socket at {at}: {why}"),
@@ -1284,7 +1378,9 @@ impl PeerState {
     fn new(driver: &mut impl Driver, cfg: PeerDriver, most: usize) -> Result<PeerState, SpawnError> {
         let alloc = cfg.client.alloc();
         let udp = match cfg.udp_bind {
-            Some(at) => UdpState::Ready { sock: bind_probe(driver, at).map_err(|why| SpawnError::UdpBind { at, why })? },
+            Some(at) => {
+                UdpState::Ready { sock: bind_probe(driver, at).map_err(|why| SpawnError::UdpBind { at, why })? }
+            }
             None => UdpState::Off,
         };
         Ok(PeerState {
@@ -1349,10 +1445,21 @@ impl PeerState {
             (false, NetDone::DatagramsFailed { error, .. }) => ProbeStopped::Send(*error),
             (true, NetDone::SentDatagrams(_))
             | (false, NetDone::Datagrams(_))
-            | (true | false, NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_)
-                | NetDone::Connected(_) | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp
-                | NetDone::Resolved(_) | NetDone::Unresolved(_) | NetDone::Bound { .. } | NetDone::Fired
-                | NetDone::Failed(_)) => {
+            | (
+                true | false,
+                NetDone::Other(_)
+                | NetDone::Read(_)
+                | NetDone::Accepted(_)
+                | NetDone::Connected(_)
+                | NetDone::Sent(_)
+                | NetDone::Broken(_)
+                | NetDone::HungUp
+                | NetDone::Resolved(_)
+                | NetDone::Unresolved(_)
+                | NetDone::Bound { .. }
+                | NetDone::Fired
+                | NetDone::Failed(_),
+            ) => {
                 self.probe_fault(tag == TAG_UDP_RECV, "unexpected LAN probe completion");
                 return;
             }
@@ -1405,10 +1512,19 @@ fn bind_probe(driver: &mut impl Driver, at: SocketAddr) -> Result<Dgram, UdpBind
             return match crate::NetDone::classify(completion.done) {
                 NetDone::Bound { sock, .. } => Ok(sock),
                 NetDone::Failed(error) => Err(UdpBindWhy::Refused(error)),
-                NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_)
-                    | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_)
-                    | NetDone::Unresolved(_) | NetDone::Fired | NetDone::Datagrams(_)
-                    | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } => {
+                NetDone::Other(_)
+                | NetDone::Read(_)
+                | NetDone::Accepted(_)
+                | NetDone::Connected(_)
+                | NetDone::Sent(_)
+                | NetDone::Broken(_)
+                | NetDone::HungUp
+                | NetDone::Resolved(_)
+                | NetDone::Unresolved(_)
+                | NetDone::Fired
+                | NetDone::Datagrams(_)
+                | NetDone::SentDatagrams(_)
+                | NetDone::DatagramsFailed { .. } => {
                     Err(UdpBindWhy::Refused(IoError("unexpected LAN bind completion".into())))
                 }
             };
@@ -1615,7 +1731,9 @@ fn tell(
                 Told::Event(Event::Body { bytes, .. }) => match response.as_mut() {
                     Some(Fetched::Answered { url, body, .. }) => {
                         let len = bytes.len();
-                        let fits = body.len().checked_add(len)
+                        let fits = body
+                            .len()
+                            .checked_add(len)
                             .is_some_and(|n| u64::try_from(n).is_ok_and(|n| n <= COLLECT_LIMIT));
                         if fits && body.try_extend_from_slice(&bytes).is_ok() {
                             core.consumed(id, len);
@@ -1624,13 +1742,17 @@ fn tell(
                             core.cancel(id);
                             ends = true;
                             let url = mem::replace(url, String::new_in(alloc));
-                            Some(Fetched::Failed(core.driver_error(url, "HTTP response collection exceeded available space")))
+                            Some(Fetched::Failed(
+                                core.driver_error(url, "HTTP response collection exceeded available space"),
+                            ))
                         }
                     }
                     None | Some(Fetched::Failed(_) | Fetched::TimedOut) => {
                         core.cancel(id);
                         ends = true;
-                        Some(Fetched::Failed(core.driver_error(core.text(""), "HTTP response body arrived before its head")))
+                        Some(Fetched::Failed(
+                            core.driver_error(core.text(""), "HTTP response body arrived before its head"),
+                        ))
                     }
                 },
                 Told::Event(Event::Done { .. }) => response.take().or_else(|| {

@@ -252,9 +252,7 @@ impl<const N: usize> UnionFaultCoverage<N> {
 mod tests {
     use blaze_rng::SplitMix64;
 
-    use super::{
-        ErrorVariantSet, FaultSiteId, UnionFaultCoverage, UnionFaultSpec, inject_union_error,
-    };
+    use super::{ErrorVariantSet, FaultSiteId, UnionFaultCoverage, UnionFaultSpec, inject_union_error};
     use crate::tape::{Record, Tail, Tape};
     use crate::tests::with_replay_values;
 
@@ -325,10 +323,7 @@ mod tests {
         assert_eq!(set.inject(&tape, UnionFaultSpec::Forced(0), &mut coverage), None);
         assert_eq!(coverage.next, None);
         for hits in 1..=2 {
-            assert_eq!(
-                set.inject(&tape, UnionFaultSpec::Sweep, &mut coverage),
-                Some((1, Fault::Missing))
-            );
+            assert_eq!(set.inject(&tape, UnionFaultSpec::Sweep, &mut coverage), Some((1, Fault::Missing)));
             assert_eq!(coverage.hit_count(0), u64::MAX);
             assert_eq!(coverage.hit_count(1), hits);
             assert_eq!(coverage.next, Some(2));
@@ -418,10 +413,7 @@ mod tests {
         let before = coverage.clone();
         assert_eq!(other.inject(&tape, UnionFaultSpec::Always, &mut coverage), None);
         assert_eq!(coverage, before);
-        assert_eq!(
-            first.inject(&tape, UnionFaultSpec::Sweep, &mut coverage),
-            Some((2, Fault::Denied))
-        );
+        assert_eq!(first.inject(&tape, UnionFaultSpec::Sweep, &mut coverage), Some((2, Fault::Denied)));
         let mut record = Record::new();
         tape.finish(&mut record);
         assert_eq!(record.choices.len(), 1);

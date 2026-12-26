@@ -4,10 +4,7 @@
 //! with its control. Also: a cap that no case reaches fails the run by the point's name, and a
 //! draw that never varies fails a simulation by its label.
 
-#![expect(
-    blaze::error_debug,
-    reason = "a test's failure message shows the verdict it judged as it is"
-)]
+#![expect(blaze::error_debug, reason = "a test's failure message shows the verdict it judged as it is")]
 
 use core::fmt;
 use std::panic::catch_unwind;
@@ -59,11 +56,8 @@ impl<S: Planted<LogPlant>> Log<S> {
 
     /// Takes `value`, unless the log is at its cap.
     fn push(&mut self, value: u64) -> Result<(), Full> {
-        let cap = if self.plant.has(LogPlant::OffByOne) {
-            self.limits.most_records + 1
-        } else {
-            self.limits.most_records
-        };
+        let cap =
+            if self.plant.has(LogPlant::OffByOne) { self.limits.most_records + 1 } else { self.limits.most_records };
         if self.len >= cap {
             if self.plant.has(LogPlant::ForgetsOnFull) {
                 self.len -= 1;
@@ -92,11 +86,7 @@ impl Limits for LogLimits {
 
     fn draw(tape: &Tape) -> LogLimits {
         LogLimits {
-            most_records: tape.limit(
-                LogLimits::SHIPPED.most_records,
-                LogLimits::SMALLEST.most_records,
-                "most records",
-            ),
+            most_records: tape.limit(LogLimits::SHIPPED.most_records, LogLimits::SMALLEST.most_records, "most records"),
         }
     }
 }
@@ -237,15 +227,9 @@ fn a_cap_no_case_reaches_fails_the_run_by_the_points_name() {
             }
         }
     });
-    let Verdict::Unreached { missing, .. } = verdict else {
-        panic!("a cap no case reached passed: {verdict:?}")
-    };
+    let Verdict::Unreached { missing, .. } = verdict else { panic!("a cap no case reached passed: {verdict:?}") };
     assert_eq!(missing.as_slice(), &[LogPoint::Full.id().path()]);
-    assert!(
-        LogPoint::Full.id().path().ends_with("tests::limits::LogPoint::Full"),
-        "{}",
-        LogPoint::Full.id().path()
-    );
+    assert!(LogPoint::Full.id().path().ends_with("tests::limits::LogPoint::Full"), "{}", LogPoint::Full.id().path());
 }
 
 /// The same run with the cap drawn reaches it: the limit, not the size of the input, is what
@@ -274,8 +258,7 @@ fn a_draw_that_never_varied_fails_an_enforced_run_by_its_label() {
         tape.assume(tape.below(2, "pinned") == 1);
     };
     assert_eq!(check_given(Config::cases(200), Given::NOTHING, pinned), Ok(()));
-    let Err(said) = check_given(Config::cases(200).observe(ObserveMode::Enforce), Given::NOTHING, pinned)
-    else {
+    let Err(said) = check_given(Config::cases(200).observe(ObserveMode::Enforce), Given::NOTHING, pinned) else {
         panic!("a draw that never varied fails an enforced run");
     };
     assert!(said.contains("under `ObserveMode::Enforce`"), "{said}");
@@ -287,9 +270,13 @@ fn a_draw_that_never_varied_fails_an_enforced_run_by_its_label() {
 /// than ignore it.
 #[test]
 fn search_refuses_enforce_by_name() {
-    let Err(payload) = catch_unwind(|| search(Config::cases(1).observe(ObserveMode::Enforce), |tape| {
-        let _ = tape.below(2, "n");
-    })) else { panic!("`search` refuses `Enforce`") };
+    let Err(payload) = catch_unwind(|| {
+        search(Config::cases(1).observe(ObserveMode::Enforce), |tape| {
+            let _ = tape.below(2, "n");
+        })
+    }) else {
+        panic!("`search` refuses `Enforce`")
+    };
     let said = payload.downcast_ref::<&str>().map(|said| (*said).to_owned()).unwrap_or_default();
     assert!(said.contains("`ObserveMode::Enforce` is judged by the driver"), "{said}");
 }

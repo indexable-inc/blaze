@@ -73,10 +73,7 @@ fn tertiary_custom_unit_id() {
 fn device_attributes_custom_response() {
     // stream_terminal.zig:2541 "device attributes: custom response"
     eq(bytes(|o| da1(o, Da1 { conformance: 64, features: &[22, 52] })), b"\x1b[?64;22;52c");
-    eq(
-        bytes(|o| da2(o, Da2 { device_type: 41, firmware: 100, rom_cartridge: 0 })),
-        b"\x1b[>41;100;0c",
-    );
+    eq(bytes(|o| da2(o, Da2 { device_type: 41, firmware: 100, rom_cartridge: 0 })), b"\x1b[>41;100;0c");
 }
 
 // --- device_status.zig ---
@@ -111,15 +108,9 @@ fn device_status_cursor_position() {
 fn device_status_cursor_position_with_origin_mode() {
     // stream_terminal.zig:2304 "device status: cursor position with origin mode": region rows
     // 5-20, `CSI 3;5H` in origin mode puts the cursor at row 6 (0-based), column 4.
-    eq(
-        bytes(|o| cursor_position(o, CursorReport { x: 4, y: 6, origin: true, left: 0, top: 4 })),
-        b"\x1b[3;5R",
-    );
+    eq(bytes(|o| cursor_position(o, CursorReport { x: 4, y: 6, origin: true, left: 0, top: 4 })), b"\x1b[3;5R");
     // Saturates at the region's corner (ST:388 `-|`).
-    eq(
-        bytes(|o| cursor_position(o, CursorReport { x: 0, y: 0, origin: true, left: 3, top: 4 })),
-        b"\x1b[1;1R",
-    );
+    eq(bytes(|o| cursor_position(o, CursorReport { x: 0, y: 0, origin: true, left: 3, top: 4 })), b"\x1b[1;1R");
 }
 
 // --- size_report.zig ---
@@ -153,16 +144,9 @@ fn encode_csi_18_t() {
 #[test]
 fn encode_max_values_for_all_fields() {
     // size_report.zig:124 "encode max values for all fields"
-    let max =
-        Size { rows: u16::MAX, columns: u16::MAX, cell_width: u32::MAX, cell_height: u32::MAX };
-    eq(
-        bytes(|o| size_report(o, SizeReport::Mode2048, max)),
-        b"\x1b[48;65535;65535;281470681677825;281470681677825t",
-    );
-    eq(
-        bytes(|o| size_report(o, SizeReport::Csi14, max)),
-        b"\x1b[4;281470681677825;281470681677825t",
-    );
+    let max = Size { rows: u16::MAX, columns: u16::MAX, cell_width: u32::MAX, cell_height: u32::MAX };
+    eq(bytes(|o| size_report(o, SizeReport::Mode2048, max)), b"\x1b[48;65535;65535;281470681677825;281470681677825t");
+    eq(bytes(|o| size_report(o, SizeReport::Csi14, max)), b"\x1b[4;281470681677825;281470681677825t");
     eq(bytes(|o| size_report(o, SizeReport::Csi16, max)), b"\x1b[6;4294967295;4294967295t");
     eq(bytes(|o| size_report(o, SizeReport::Csi18, max)), b"\x1b[8;65535;65535t");
 }
@@ -179,40 +163,26 @@ fn size_report_csi_21_t_title() {
 #[test]
 fn report_encode_dec_mode_set() {
     // modes.zig:356 "Report.encode DEC mode set"
-    eq(
-        bytes(|o| mode_report(o, ModeReport { mode: 1, ansi: false, state: ReportState::Set })),
-        b"\x1b[?1;1$y",
-    );
+    eq(bytes(|o| mode_report(o, ModeReport { mode: 1, ansi: false, state: ReportState::Set })), b"\x1b[?1;1$y");
 }
 
 #[test]
 fn report_encode_dec_mode_reset() {
     // modes.zig:364 "Report.encode DEC mode reset"
-    eq(
-        bytes(|o| mode_report(o, ModeReport { mode: 1, ansi: false, state: ReportState::Reset })),
-        b"\x1b[?1;2$y",
-    );
+    eq(bytes(|o| mode_report(o, ModeReport { mode: 1, ansi: false, state: ReportState::Reset })), b"\x1b[?1;2$y");
 }
 
 #[test]
 fn report_encode_ansi_mode() {
     // modes.zig:372 "Report.encode ANSI mode"
-    eq(
-        bytes(|o| mode_report(o, ModeReport { mode: 4, ansi: true, state: ReportState::Set })),
-        b"\x1b[4;1$y",
-    );
+    eq(bytes(|o| mode_report(o, ModeReport { mode: 4, ansi: true, state: ReportState::Set })), b"\x1b[4;1$y");
 }
 
 #[test]
 fn report_encode_not_recognized() {
     // modes.zig:380 "Report.encode not recognized"
     eq(
-        bytes(|o| {
-            mode_report(
-                o,
-                ModeReport { mode: 9999, ansi: false, state: ReportState::NotRecognized },
-            )
-        }),
+        bytes(|o| mode_report(o, ModeReport { mode: 9999, ansi: false, state: ReportState::NotRecognized })),
         b"\x1b[?9999;0$y",
     );
 }
@@ -221,30 +191,15 @@ fn report_encode_not_recognized() {
 fn mode_report_truncates_to_fifteen_bits() {
     // ST:535: `@truncate(mode_raw)` into the u15 tag, and the permanent states' numbers.
     eq(
-        bytes(|o| {
-            mode_report(
-                o,
-                ModeReport { mode: 40000, ansi: false, state: ReportState::NotRecognized },
-            )
-        }),
+        bytes(|o| mode_report(o, ModeReport { mode: 40000, ansi: false, state: ReportState::NotRecognized })),
         b"\x1b[?7232;0$y",
     );
     eq(
-        bytes(|o| {
-            mode_report(
-                o,
-                ModeReport { mode: 2027, ansi: false, state: ReportState::PermanentlySet },
-            )
-        }),
+        bytes(|o| mode_report(o, ModeReport { mode: 2027, ansi: false, state: ReportState::PermanentlySet })),
         b"\x1b[?2027;3$y",
     );
     eq(
-        bytes(|o| {
-            mode_report(
-                o,
-                ModeReport { mode: 3, ansi: false, state: ReportState::PermanentlyReset },
-            )
-        }),
+        bytes(|o| mode_report(o, ModeReport { mode: 3, ansi: false, state: ReportState::PermanentlyReset })),
         b"\x1b[?3;4$y",
     );
 }
@@ -298,10 +253,7 @@ fn print_attributes_palette_colours_and_what_is_not_reported() {
     let p = |s: Style| bytes(|o| sgr_payload(o, &s));
     eq(p(with(|s| (s.fg, s.bg) = (Color::Palette(1), Color::Palette(7)))), b"0;31;47");
     eq(p(with(|s| (s.fg, s.bg) = (Color::Palette(9), Color::Palette(15)))), b"0;91;107");
-    eq(
-        p(with(|s| (s.fg, s.bg) = (Color::Palette(16), Color::Palette(255)))),
-        b"0;38:5:16;48:5:255",
-    );
+    eq(p(with(|s| (s.fg, s.bg) = (Color::Palette(16), Color::Palette(255)))), b"0;38:5:16;48:5:255");
     eq(
         p(with(|s| {
             s.flags.underline = Underline::Curly;
@@ -449,11 +401,8 @@ fn inventory_12_xtgettcap_booleans_strings_and_raw_percent() {
     want.extend_from_slice(b"\x1bP1+r727331=");
     want.extend(hex(b"\x1b]\x1b\\\\\x1bc")); // rs1 = \E]\E\\\Ec
     want.extend_from_slice(b"\x1b\\");
-    let q: StdVec<u8> = [&b"Tc"[..], b"kbs", b"kcuu1", b"cr", b"Ss", b"rs1"]
-        .iter()
-        .map(|k| hex(k))
-        .collect::<StdVec<_>>()
-        .join(&b';');
+    let q: StdVec<u8> =
+        [&b"Tc"[..], b"kbs", b"kcuu1", b"cr", b"Ss", b"rs1"].iter().map(|k| hex(k)).collect::<StdVec<_>>().join(&b';');
     eq(ask(&q), &want);
 }
 
@@ -540,15 +489,7 @@ fn osc_color_query_responses() {
     // stream_terminal.zig:1273 "OSC color query responses"
     let c = |r, g, b| Rgb { r, g, b };
     eq(
-        bytes(|o| {
-            osc_color(
-                o,
-                OscColor::Palette(2),
-                c(0x12, 0x34, 0x56),
-                RgbFormat::Bits16,
-                Terminator::St,
-            )
-        }),
+        bytes(|o| osc_color(o, OscColor::Palette(2), c(0x12, 0x34, 0x56), RgbFormat::Bits16, Terminator::St)),
         b"\x1b]4;2;rgb:1212/3434/5656\x1b\\",
     );
     let alloc = testing::heap().alloc();
@@ -558,8 +499,7 @@ fn osc_color_query_responses() {
         (OscColor::Background, c(4, 5, 6)),
         (OscColor::Cursor, c(7, 8, 9)),
     ] {
-        osc_color(Out::new(&mut out, alloc), key, color, RgbFormat::Bits16, Terminator::St)
-            .unwrap();
+        osc_color(Out::new(&mut out, alloc), key, color, RgbFormat::Bits16, Terminator::St).unwrap();
     }
     eq(
         out.as_slice(),
@@ -590,13 +530,7 @@ fn inventory_12_osc_4_eight_bit_format() {
 fn kitty_color_protocol_query_responses() {
     // stream_terminal.zig:1424 "kitty color protocol query responses"
     eq(
-        bytes(|o| {
-            osc21(
-                o,
-                &[Osc21Entry { key: Osc21Key::Special("background"), color: None }],
-                Terminator::St,
-            )
-        }),
+        bytes(|o| osc21(o, &[Osc21Entry { key: Osc21Key::Special("background"), color: None }], Terminator::St)),
         b"\x1b]21;background=\x1b\\",
     );
     eq(
@@ -604,15 +538,9 @@ fn kitty_color_protocol_query_responses() {
             osc21(
                 o,
                 &[
-                    Osc21Entry {
-                        key: Osc21Key::Special("foreground"),
-                        color: Some(Rgb { r: 0x12, g: 0x34, b: 0x56 }),
-                    },
+                    Osc21Entry { key: Osc21Key::Special("foreground"), color: Some(Rgb { r: 0x12, g: 0x34, b: 0x56 }) },
                     Osc21Entry { key: Osc21Key::Special("background"), color: None },
-                    Osc21Entry {
-                        key: Osc21Key::Palette(2),
-                        color: Some(Rgb { r: 0xAA, g: 0xBB, b: 0xCC }),
-                    },
+                    Osc21Entry { key: Osc21Key::Palette(2), color: Some(Rgb { r: 0xAA, g: 0xBB, b: 0xCC }) },
                 ],
                 Terminator::St,
             )
@@ -659,12 +587,7 @@ fn inventory_12_da3_lib() {
 #[test]
 fn inventory_12_dsr_5_and_cpr() {
     eq(bytes(operating_status), b"\x1b[0n");
-    eq(
-        bytes(|o| {
-            cursor_position(o, CursorReport { x: 79, y: 23, origin: false, left: 0, top: 0 })
-        }),
-        b"\x1b[24;80R",
-    );
+    eq(bytes(|o| cursor_position(o, CursorReport { x: 79, y: 23, origin: false, left: 0, top: 0 })), b"\x1b[24;80R");
 }
 
 #[test]
@@ -675,14 +598,8 @@ fn inventory_12_color_scheme_996_and_change() {
 
 #[test]
 fn inventory_12_decrqm() {
-    eq(
-        bytes(|o| mode_report(o, ModeReport { mode: 7, ansi: false, state: ReportState::Set })),
-        b"\x1b[?7;1$y",
-    );
-    eq(
-        bytes(|o| mode_report(o, ModeReport { mode: 7, ansi: false, state: ReportState::Reset })),
-        b"\x1b[?7;2$y",
-    );
+    eq(bytes(|o| mode_report(o, ModeReport { mode: 7, ansi: false, state: ReportState::Set })), b"\x1b[?7;1$y");
+    eq(bytes(|o| mode_report(o, ModeReport { mode: 7, ansi: false, state: ReportState::Reset })), b"\x1b[?7;2$y");
 }
 
 #[test]
@@ -713,13 +630,7 @@ fn inventory_12_osc_10_11_12_and_21() {
         b"\x1b]10;rgb:0000/8080/ffff\x07",
     );
     eq(
-        bytes(|o| {
-            osc21(
-                o,
-                &[Osc21Entry { key: Osc21Key::Special("cursor"), color: Some(c) }],
-                Terminator::Bel,
-            )
-        }),
+        bytes(|o| osc21(o, &[Osc21Entry { key: Osc21Key::Special("cursor"), color: Some(c) }], Terminator::Bel)),
         b"\x1b]21;cursor=rgb:00/80/ff\x07",
     );
 }
@@ -788,8 +699,7 @@ fn decimal_and_hex_match_std() {
         eq(bytes(|o| size_report(o, SizeReport::Mode2048, s)), want.as_bytes());
         let id = tape.int_in(0..=u32::MAX, "unit");
         eq(bytes(|o| da3(o, id)), alloc::format!("\x1bP!|{id:08X}\x1b\\").as_bytes());
-        let (r, g, b) =
-            (tape.int_in(0..=255u8, "r"), tape.int_in(0..=255u8, "g"), tape.int_in(0..=255u8, "b"));
+        let (r, g, b) = (tape.int_in(0..=255u8, "r"), tape.int_in(0..=255u8, "g"), tape.int_in(0..=255u8, "b"));
         let want = alloc::format!(
             "\x1b]11;rgb:{:04x}/{:04x}/{:04x}\x1b\\",
             u16::from(r) * 257,
@@ -797,15 +707,7 @@ fn decimal_and_hex_match_std() {
             u16::from(b) * 257
         );
         eq(
-            bytes(|o| {
-                osc_color(
-                    o,
-                    OscColor::Background,
-                    Rgb { r, g, b },
-                    RgbFormat::Bits16,
-                    Terminator::St,
-                )
-            }),
+            bytes(|o| osc_color(o, OscColor::Background, Rgb { r, g, b }, RgbFormat::Bits16, Terminator::St)),
             want.as_bytes(),
         );
     });

@@ -30,12 +30,12 @@ use core::{fmt, mem::DropGuard, num::NonZeroUsize};
 
 use blaze_own::{Arc, Vec};
 
-use blaze_stop::Stopped;
 use crate::{
     Plant,
     cx::Cx,
     sync::{Lock, Signal, wait_ready},
 };
+use blaze_stop::Stopped;
 
 /// A table of keys computed once each, by their first asker. See the module's doc.
 pub struct Flight<K, V, E, A: AllocatorClone> {
@@ -235,8 +235,12 @@ impl<K: Eq + Clone, V: Clone, E: Clone, A: AllocatorClone> Flight<K, V, E, A> {
 impl<E: fmt::Display> fmt::Display for FlightError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FlightError::Failed { flight, error } => write!(f, "blaze_runtime::sync::flight {flight}: the computation failed: {error}"),
-            FlightError::Panicked { flight } => write!(f, "blaze_runtime::sync::flight {flight}: the computation panicked (rule panics-fail-one-job)"),
+            FlightError::Failed { flight, error } => {
+                write!(f, "blaze_runtime::sync::flight {flight}: the computation failed: {error}")
+            }
+            FlightError::Panicked { flight } => {
+                write!(f, "blaze_runtime::sync::flight {flight}: the computation panicked (rule panics-fail-one-job)")
+            }
             FlightError::Full { flight, capacity } => {
                 write!(f, "blaze_runtime::sync::flight {flight}: no free entry or attempt number (capacity {capacity})")
             }

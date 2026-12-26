@@ -146,10 +146,7 @@ fn fixed_decodes_require_exact_pairs_and_slice_decodes_preserve_the_tail() {
     assert_eq!(decode_lower_array::<1>(b"abcd"), Err(DecodeError::Length { expected: 2, actual: 4 }));
     let mut out = [0x55; 2];
     assert_eq!(decode_into(b"abc", &mut out), Err(DecodeError::OddLength { len: 3 }));
-    assert_eq!(
-        decode_into(b"abcdef", &mut out),
-        Err(DecodeError::OutputTooSmall(OutputTooSmall { need: 3, have: 2 }))
-    );
+    assert_eq!(decode_into(b"abcdef", &mut out), Err(DecodeError::OutputTooSmall(OutputTooSmall { need: 3, have: 2 })));
     assert_eq!(out, [0x55; 2]);
     assert_eq!(decode_into(b"aB", &mut out), Ok(1));
     assert_eq!(out, [0xab, 0x55]);
@@ -172,10 +169,7 @@ fn decoded_storage_releases_bytes() {
 #[test]
 fn every_refusal_names_its_offset() {
     assert_eq!(decode_in(b"abc", heap()).map(|_| ()), Err(DecodeError::OddLength { len: 3 }));
-    assert_eq!(
-        decode_in(b"00zz", heap()).map(|_| ()),
-        Err(DecodeError::NotADigit { at: 2, byte: b'z' })
-    );
+    assert_eq!(decode_in(b"00zz", heap()).map(|_| ()), Err(DecodeError::NotADigit { at: 2, byte: b'z' }));
     assert_eq!(decode_array::<2>(b"0a0"), Err(DecodeError::Length { expected: 4, actual: 3 }));
     assert_eq!(decode_array::<2>(b"0a0 "), Err(DecodeError::NotADigit { at: 3, byte: b' ' }));
     assert_eq!(decode_into(b"0\xff", &mut [0]), Err(DecodeError::NotADigit { at: 1, byte: 0xff }));
@@ -183,10 +177,7 @@ fn every_refusal_names_its_offset() {
     assert_eq!(decode_lower_array::<2>(b"0a0B"), Err(DecodeError::NotADigit { at: 3, byte: b'B' }));
     assert_eq!(decode_array::<2>(b"0a0B"), Ok([0x0a, 0x0b]));
     let mut small = [0u8; 1];
-    assert_eq!(
-        decode_into(b"0a0b", &mut small),
-        Err(DecodeError::OutputTooSmall(OutputTooSmall { need: 2, have: 1 }))
-    );
+    assert_eq!(decode_into(b"0a0b", &mut small), Err(DecodeError::OutputTooSmall(OutputTooSmall { need: 2, have: 1 })));
     let mut small = [0u8; 3];
     assert_eq!(encode_into(&[1, 2], &mut small), Err(OutputTooSmall { need: 4, have: 3 }));
 }

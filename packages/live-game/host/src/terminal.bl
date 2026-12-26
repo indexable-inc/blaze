@@ -21,10 +21,7 @@ unsafe extern "C" {
     fn tcsetattr(fd: i32, action: i32, settings: *const Settings) -> i32;
 }
 
-pub type Terminal(
-    keyboard: File,
-    saved: Settings,
-)
+pub type Terminal(keyboard: File, saved: Settings)
 
 impl Terminal {
     pub fn enter() -> io::Result<Self> {
@@ -32,20 +29,17 @@ impl Terminal {
             return Err(io::Error::other("use --frames N for redirected output"));
         }
         // A separate open leaves the shell's file status flags alone.
-        let keyboard = OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NONBLOCK)
-            .open("/dev/tty")?;
+        let keyboard = OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open("/dev/tty")?;
         let fd = keyboard.as_raw_fd();
         let mut saved = Settings::uninit();
         // SAFETY: saved is writable termios storage and keyboard owns fd.
-        if unsafe(ffi) { tcgetattr(fd, &mut saved) } != 0 {
+        if unsafe (ffi) { tcgetattr(fd, &mut saved) } != 0 {
             return Err(io::Error::last_os_error());
         }
         let mut raw = saved;
         let guard = Self { keyboard, saved };
         // SAFETY: tcgetattr initialized the settings copied into raw.
-        unsafe(ffi) {
+        unsafe (ffi) {
             cfmakeraw(&mut raw);
             if tcsetattr(fd, TCSANOW, &raw) != 0 {
                 return Err(io::Error::last_os_error());
@@ -58,9 +52,7 @@ impl Terminal {
     pub fn read(self, bytes: &mut [u8]) -> io::Result<usize> {
         let result = (&self.keyboard).read(mut bytes);
         match move result {
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
-                Ok(0)
-            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(0),
             Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => Ok(n),
             Err(e) => Err(e),
@@ -78,7 +70,7 @@ impl Drop for Terminal {
     fn drop(mut self) {
         // SAFETY: saved came from this still-open terminal. Restore input
         // first, even when stdout failed. Never panic during unwinding.
-        while unsafe(ffi) { tcsetattr(self.keyboard.as_raw_fd(), TCSANOW, &self.saved) } != 0 {
+        while unsafe (ffi) { tcsetattr(self.keyboard.as_raw_fd(), TCSANOW, &self.saved) } != 0 {
             if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 break;
             }

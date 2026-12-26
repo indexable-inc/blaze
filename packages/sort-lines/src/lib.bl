@@ -57,7 +57,9 @@ impl Sorter {
     /// Gives the lines of all files in order, each without its end.
     pub fn sort(self, move files: Vec<File>, mut sink: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         self.sort_batches(move files, mut |line: &[u8], copies: u32| {
-            for _ in 0..copies { sink(line)?; }
+            for _ in 0..copies {
+                sink(line)?;
+            }
             Ok(())
         })
     }
@@ -157,7 +159,9 @@ impl Sorter {
                 }
                 let mut file = self.temporary(merged.len())?;
                 let mut out = pieces::Gather::new(&mut file);
-                merge::merge(self.streams(move group)?, &self.order, self.unique, mut |line: &[u8]| out.put_ended(line, self.last))?;
+                merge::merge(self.streams(move group)?, &self.order, self.unique, mut |line: &[u8]| {
+                    out.put_ended(line, self.last)
+                })?;
                 out.finish()?;
                 file.rewind()?;
                 merged.push(move file);
@@ -212,7 +216,9 @@ impl<A: Source, B: Source> Source for Either<A, B> {
 pub fn put_copies<W: Write>(mut out: pieces::Gather<W>, line: &[u8], last: u8, copies: u32) -> Result<()> {
     const BLOCK: usize = 1024;
     if copies < 2 || line.len() >= BLOCK / 2 {
-        for _ in 0..copies { out.put_ended(line, last)?; }
+        for _ in 0..copies {
+            out.put_ended(line, last)?;
+        }
         return Ok(());
     }
     let mut block = [0u8; BLOCK];
@@ -227,8 +233,12 @@ pub fn put_copies<W: Write>(mut out: pieces::Gather<W>, line: &[u8], last: u8, c
         block.copy_within(..n, filled);
         filled += n;
     }
-    for _ in 0..copies as usize / batch { out.put(&block[..length])?; }
+    for _ in 0..copies as usize / batch {
+        out.put(&block[..length])?;
+    }
     let tail = copies as usize % batch;
-    if tail != 0 { out.put(&block[..tail * width])?; }
+    if tail != 0 {
+        out.put(&block[..tail * width])?;
+    }
     Ok(())
 }

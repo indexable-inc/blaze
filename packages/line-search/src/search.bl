@@ -11,19 +11,19 @@ use std::path::Path;
 /// What is written of a file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub type What {
-    Lines
-    | /// Only what matched, each match on a line of its own.
-      Parts
-    | /// How many lines.
-      Count
-    | /// How many matches.
-      CountParts
-    | /// The name, if there is a line.
-      With
-    | /// The name, if there is none.
-      Without
-    | /// Nothing: whether there is a line is all that counts.
-      Nothing
+    Lines |
+    /// Only what matched, each match on a line of its own.
+    Parts |
+    /// How many lines.
+    Count |
+    /// How many matches.
+    CountParts |
+    /// The name, if there is a line.
+    With |
+    /// The name, if there is none.
+    Without |
+    /// Nothing: whether there is a line is all that counts.
+    Nothing
 }
 
 pub type Asked(
@@ -111,8 +111,8 @@ impl Buffer {
                 Ok(count) => {
                     self.end += count;
                     self.ended = count == 0;
-                },
-                Err(error) if error.kind() == .Interrupted => {},
+                }
+                Err(error) if error.kind() == .Interrupted => {}
                 Err(error) => return Err(error),
             }
         }
@@ -148,7 +148,8 @@ impl<'a> Hand<'a> {
         let buffer = &mut self.buffer;
         let searcher = &mut self.searcher;
         let lists = matches!(asked.what, What::Lines | What::Parts);
-        let mut sink = Sink { asked, name, out: &mut self.out, written: 0, after: 0, any: false, number: 1, counted: 0 };
+        let mut sink =
+            Sink { asked, name, out: &mut self.out, written: 0, after: 0, any: false, number: 1, counted: 0 };
         let mut lines = 0;
         let mut parts = 0;
         let mut zero = None;
@@ -157,7 +158,10 @@ impl<'a> Hand<'a> {
         let mut done = asked.most == 0;
         buffer.clear();
         while (!done || sink.after > 0) && buffer.next(mut file, if lists { asked.before } else { 0 })? {
-            if !asked.text && zero.is_none() && let Some(at) = memchr::memchr(0, &buffer.bytes[buffer.from..buffer.end]) {
+            if !asked.text
+                && zero.is_none()
+                && let Some(at) = memchr::memchr(0, &buffer.bytes[buffer.from..buffer.end])
+            {
                 let at = buffer.from + at;
                 zero = Some(buffer.offset + at as u64);
                 if named {
@@ -261,7 +265,8 @@ fn count_in(asked: &Asked, mut searcher: Searcher<'_>, block: &[u8]) -> Result<u
     let mut search = searcher.on(block, 0)?;
     let mut lines = 0;
     let mut parts = 0;
-    let mut sink = Sink { asked, name: b"", out: &mut Vec::new(), written: 0, after: 0, any: false, number: 1, counted: 0 };
+    let mut sink =
+        Sink { asked, name: b"", out: &mut Vec::new(), written: 0, after: 0, any: false, number: 1, counted: 0 };
     let mut found = search.find(0)?;
     while let Some(first) = found {
         lines += 1;
@@ -376,7 +381,9 @@ impl Sink<'_> {
         let mut next = Some(first);
         let mut copied = line.start;
         let mut last = None;
-        while let Some(found) = next && found.start <= content {
+        while let Some(found) = next
+            && found.start <= content
+        {
             // Nothing right behind a match is no match of its own.
             if found.start < found.end || last != Some(found.end) {
                 parts += 1;
@@ -389,7 +396,7 @@ impl Sink<'_> {
                 match &self.asked.substitute {
                     Some(substitute) => substitute.put(&search, mut self.out),
                     None if self.asked.what == .Parts => self.out.extend_from_slice(&bytes[found.start..found.end]),
-                    None => {},
+                    None => {}
                 }
                 if self.asked.what == .Parts {
                     self.out.push(b'\n');
@@ -436,7 +443,9 @@ impl Sink<'_> {
             let number = self.number_at(block, start);
             self.number(number, mark);
         }
-        if asked.columns && let Some(column) = column {
+        if asked.columns
+            && let Some(column) = column
+        {
             self.number(column as u64 + 1, mark);
         }
         if asked.offsets {
@@ -478,20 +487,38 @@ impl Sink<'_> {
         let asked = self.asked;
         let skipped = zero.is_some() && !named;
         match asked.what {
-            .Lines | .Parts => if let Some(zero) = zero && lines > 0 {
-                if asked.names || !named {
-                    self.out.extend_from_slice(self.name);
-                    self.out.extend_from_slice(b": ");
+            .Lines | .Parts => {
+                if let Some(zero) = zero
+                    && lines > 0
+                {
+                    if asked.names || !named {
+                        self.out.extend_from_slice(self.name);
+                        self.out.extend_from_slice(b": ");
+                    }
+                    let what = if named {
+                        "binary file matches"
+                    } else {
+                        "WARNING: stopped searching binary file after match"
+                    };
+                    self.out
+                        .extend_from_slice(format!("{what} (found \"\\0\" byte around offset {zero})\n").as_bytes());
                 }
-                let what = if named { "binary file matches" } else { "WARNING: stopped searching binary file after match" };
-                self.out.extend_from_slice(format!("{what} (found \"\\0\" byte around offset {zero})\n").as_bytes());
             },
-            .Count | .CountParts => if !skipped {
-                write_count(asked, self.name, if asked.what == .Count || asked.others { lines } else { parts }, mut self.out);
+            .Count | .CountParts => {
+                if !skipped {
+                    write_count(
+                        asked,
+                        self.name,
+                        if asked.what == .Count || asked.others { lines } else { parts },
+                        mut self.out,
+                    );
+                }
             },
-            .With | .Without => if (lines > 0) == (asked.what == .With) && (lines > 0 || !skipped) {
-                self.out.extend_from_slice(self.name);
-                self.out.push(if asked.zero { 0 } else { b'\n' });
+            .With | .Without => {
+                if (lines > 0) == (asked.what == .With) && (lines > 0 || !skipped) {
+                    self.out.extend_from_slice(self.name);
+                    self.out.push(if asked.zero { 0 } else { b'\n' });
+                }
             },
             .Nothing => {},
         }

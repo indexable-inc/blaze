@@ -25,9 +25,8 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use crate::ast::{
-    self, Assignment, CallArgs, CaseArm, ChainLink, ChainOp, CompareOp, Delete, Expr, ExprKind,
-    Insert, Join, JoinKind, Name, OrderTerm, ResultColumn, Select, Span, Statement, TableRef,
-    UnaryOp, Update,
+    self, Assignment, CallArgs, CaseArm, ChainLink, ChainOp, CompareOp, Delete, Expr, ExprKind, Insert, Join, JoinKind,
+    Name, OrderTerm, ResultColumn, Select, Span, Statement, TableRef, UnaryOp, Update,
 };
 use crate::desc::Storage;
 use crate::lex::{Grammar, Keyword, Lexer, Punct, Tok, Token};
@@ -205,10 +204,7 @@ impl fmt::Display for SyntaxError<'_> {
                 write!(f, "` at byte {at} has no closing `\"`")
             }
             SyntaxErrorKind::EmptyName => {
-                write!(
-                    f,
-                    "quoted name `\"\"` at byte {at} is empty: a name has at least one character"
-                )
+                write!(f, "quoted name `\"\"` at byte {at} is empty: a name has at least one character")
             }
             SyntaxErrorKind::QuoteInName(text) => {
                 f.write_str("quoted name `")?;
@@ -261,21 +257,14 @@ impl fmt::Display for SyntaxError<'_> {
             }
             SyntaxErrorKind::AnonymousParameter(token)
             | SyntaxErrorKind::NumberedQuestionParameter(token)
-            | SyntaxErrorKind::NumberedDollarParameter(token) => write!(
-                f,
-                "positional parameter `{token}` at byte {at}: parameters are named, write `$name`"
-            ),
+            | SyntaxErrorKind::NumberedDollarParameter(token) => {
+                write!(f, "positional parameter `{token}` at byte {at}: parameters are named, write `$name`")
+            }
             SyntaxErrorKind::ColonParameter(token) => {
-                write!(
-                    f,
-                    "parameter `{token}` at byte {at}: parameters are written `$name`, not `:name`"
-                )
+                write!(f, "parameter `{token}` at byte {at}: parameters are written `$name`, not `:name`")
             }
             SyntaxErrorKind::AtParameter(token) => {
-                write!(
-                    f,
-                    "parameter `{token}` at byte {at}: parameters are written `$name`, not `@name`"
-                )
+                write!(f, "parameter `{token}` at byte {at}: parameters are written `$name`, not `@name`")
             }
             SyntaxErrorKind::NamelessParameter => {
                 write!(f, "`$` at byte {at} has no name: parameters are named, write `$name`")
@@ -306,10 +295,9 @@ impl fmt::Display for SyntaxError<'_> {
                 "comparison `{token}` at byte {at} follows another comparison: comparisons do not \
                  chain, parenthesize one of them"
             ),
-            SyntaxErrorKind::NestedTooDeeply => write!(
-                f,
-                "expression at byte {at} is nested too deeply: the subset allows {MAX_DEPTH} levels"
-            ),
+            SyntaxErrorKind::NestedTooDeeply => {
+                write!(f, "expression at byte {at} is nested too deeply: the subset allows {MAX_DEPTH} levels")
+            }
             SyntaxErrorKind::EmptyInList => {
                 write!(f, "`in ()` at byte {at} has no entries: an `in` list has at least one")
             }
@@ -318,10 +306,9 @@ impl fmt::Display for SyntaxError<'_> {
                 "`{name}` at byte {at} is not a type of `cast`: write `boolean`, `integer`, \
                  `real`, `text` or `blob`"
             ),
-            SyntaxErrorKind::OffsetWithoutLimit => write!(
-                f,
-                "`offset` at byte {at} has no `limit` before it: write `limit .. offset ..`"
-            ),
+            SyntaxErrorKind::OffsetWithoutLimit => {
+                write!(f, "`offset` at byte {at} has no `limit` before it: write `limit .. offset ..`")
+            }
             SyntaxErrorKind::UnterminatedComment(text) => {
                 f.write_str("comment `")?;
                 excerpt(f, text)?;
@@ -339,10 +326,7 @@ impl fmt::Display for SyntaxError<'_> {
 
 /// Parses `text` as exactly one statement of the subset.
 #[blaze::limit(alloc, block, suspend, positions, state)]
-pub fn parse<'s, A: Allocator + Copy>(
-    text: &'s str,
-    alloc: A,
-) -> Result<Statement<'s, A>, SyntaxError<'s>> {
+pub fn parse<'s, A: Allocator + Copy>(text: &'s str, alloc: A) -> Result<Statement<'s, A>, SyntaxError<'s>> {
     // Before anything else, and below `u32::MAX`, so every span fits a `u32`.
     if text.len() > TEXT_MOST {
         return Err(SyntaxError {
@@ -392,9 +376,7 @@ enum Comparison {
 impl Comparison {
     fn negated(self) -> bool {
         match self {
-            Comparison::In { negated }
-            | Comparison::Between { negated }
-            | Comparison::Like { negated } => negated,
+            Comparison::In { negated } | Comparison::Between { negated } | Comparison::Like { negated } => negated,
             Comparison::Op(
                 CompareOp::Eq
                 | CompareOp::Ne
@@ -530,10 +512,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
             if self.at_end() {
                 return Ok(());
             }
-            return Err(error(
-                SyntaxErrorKind::SecondStatement(self.source(self.tok.span)),
-                self.tok.span,
-            ));
+            return Err(error(SyntaxErrorKind::SecondStatement(self.source(self.tok.span)), self.tok.span));
         }
         if self.at_end() {
             return Ok(());
@@ -545,8 +524,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         self.bump()?;
         let distinct = self.eat_keyword(Keyword::Distinct)?.is_some();
         let columns = self.result_columns()?;
-        let from =
-            if self.eat_keyword(Keyword::From)?.is_some() { Some(self.from()?) } else { None };
+        let from = if self.eat_keyword(Keyword::From)?.is_some() { Some(self.from()?) } else { None };
         let filter = self.clause(Keyword::Where)?;
         let mut group_by = Vec::new_in(self.alloc);
         if self.eat_keyword(Keyword::Group)?.is_some() {
@@ -619,11 +597,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
             }
         }
         let expr = self.top()?;
-        let alias = if self.eat_keyword(Keyword::As)?.is_some() {
-            Some(self.name("a name after `as`")?)
-        } else {
-            None
-        };
+        let alias = if self.eat_keyword(Keyword::As)?.is_some() { Some(self.name("a name after `as`")?) } else { None };
         Ok(ResultColumn::Expr { expr, alias })
     }
 
@@ -750,12 +724,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         Node { expr: Box::new_in(Expr { kind, span }, self.alloc), height: 1 }
     }
 
-    fn compare(
-        &self,
-        op: CompareOp,
-        left: Node<'s, A>,
-        right: Node<'s, A>,
-    ) -> Parsed<'s, Node<'s, A>> {
+    fn compare(&self, op: CompareOp, left: Node<'s, A>, right: Node<'s, A>) -> Parsed<'s, Node<'s, A>> {
         let span = cover(left.expr.span, right.expr.span);
         let below = left.height.max(right.height);
         self.node(ExprKind::Compare { op, left: left.expr, right: right.expr }, span, below)
@@ -851,9 +820,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
             return Err(error(SyntaxErrorKind::ChainedComparison(self.source(span)), span));
         }
         if self.chain_op().is_some_and(|op| power(op) >= COMPARE) {
-            return Err(
-                self.expected("`and`, `or` or the end of the expression after a comparison")
-            );
+            return Err(self.expected("`and`, `or` or the end of the expression after a comparison"));
         }
         Ok(())
     }
@@ -861,8 +828,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
     /// The chain operator the current token is, if any; takes nothing. A token is either a
     /// chain operator or starts a comparison ([`Parser::comparison_start`]), never both.
     fn chain_op(&self) -> Option<ChainOp> {
-        const BY_KEYWORD: [(Keyword, ChainOp); 2] =
-            [(Keyword::Or, ChainOp::Or), (Keyword::And, ChainOp::And)];
+        const BY_KEYWORD: [(Keyword, ChainOp); 2] = [(Keyword::Or, ChainOp::Or), (Keyword::And, ChainOp::And)];
         const BY_PUNCT: [(Punct, ChainOp); 6] = [
             (Punct::Plus, ChainOp::Add),
             (Punct::Minus, ChainOp::Sub),
@@ -985,11 +951,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     /// The rest of a comparison on `left`, from its first token. Its operands bind at the
     /// `+ -` level, so `between`'s `and` is its own.
-    fn finish_comparison(
-        &mut self,
-        left: Node<'s, A>,
-        comparison: Comparison,
-    ) -> Parsed<'s, Node<'s, A>> {
+    fn finish_comparison(&mut self, left: Node<'s, A>, comparison: Comparison) -> Parsed<'s, Node<'s, A>> {
         #[cfg(all(test, target_thread_local))]
         crate::tests::stack::touch();
         let negated = comparison.negated();
@@ -1036,10 +998,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
                 if self.lex.grammar() == Grammar::Query && self.query_ahead()? {
                     return self.in_query(left, negated);
                 }
-                self.expect_punct(
-                    Punct::LParen,
-                    "`(` and a list, or a `$list` parameter, after `in`",
-                )?;
+                self.expect_punct(Punct::LParen, "`(` and a list, or a `$list` parameter, after `in`")?;
                 if self.at_punct(Punct::RParen) {
                     return Err(error(SyntaxErrorKind::EmptyInList, self.tok.span));
                 }
@@ -1063,12 +1022,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
                 let high = self.expr_at(ADD)?;
                 let span = cover(start, high.expr.span);
                 let below = left.height.max(low.height).max(high.height);
-                let kind = ExprKind::Between {
-                    operand: left.expr,
-                    low: low.expr,
-                    high: high.expr,
-                    negated,
-                };
+                let kind = ExprKind::Between { operand: left.expr, low: low.expr, high: high.expr, negated };
                 self.node(kind, span, below)
             }
             Comparison::Like { .. } => {

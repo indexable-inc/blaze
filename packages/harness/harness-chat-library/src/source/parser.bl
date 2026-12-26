@@ -6,11 +6,11 @@
 use core::alloc::Allocator;
 
 use blaze_data::Value;
-use blaze_json::{Limits, Duplicates, WriteError, WriteOptions};
+use blaze_json::{Duplicates, Limits, WriteError, WriteOptions};
 use blaze_own::{AllocFailure, String};
-use harness_proto::OwnedVec;
 use blaze_text::{Put, PutDisplay, Show, Writes, text_in};
 use blaze_time::{DateTime, TimeError};
+use harness_proto::OwnedVec;
 use harness_proto::event::{Body, Event, Kind};
 use harness_proto::frame::{FrameError, HEAD, T_EVENT};
 
@@ -70,7 +70,10 @@ impl<A: Allocator> ParseWhy<A> {
         match self {
             ParseWhy::Events(error) => _ = out.show(&at).str(": growing event list: ").put_display(error),
             ParseWhy::SnapshotTooLarge { most, .. } => {
-                _ = out.str(" exceeds the ").int(*most).str("-byte in-memory snapshot limit; use its streaming source reader");
+                _ = out
+                    .str(" exceeds the ")
+                    .int(*most)
+                    .str("-byte in-memory snapshot limit; use its streaming source reader");
             }
             ParseWhy::RecordTooLarge { len, most } => {
                 _ = out.show(&at).str(" exceeds the ").int(*most).str("-byte record limit (").int(*len).str(" bytes)");
@@ -155,7 +158,8 @@ fn set<A: Allocator>(dst: &mut String<A>, s: &str) {
 /// text ended where more was wanted, or ended inside a UTF-8 character.
 fn torn(line: &[u8], e: &blaze_json::Error) -> bool {
     matches!(e.what, blaze_json::What::End { .. })
-        || (matches!(e.what, blaze_json::What::Utf8) && core::str::from_utf8(line).err().is_some_and(|u| u.error_len().is_none()))
+        || (matches!(e.what, blaze_json::What::Utf8)
+            && core::str::from_utf8(line).err().is_some_and(|u| u.error_len().is_none()))
 }
 
 pub(super) struct State<'s, A: Allocator> {
@@ -188,8 +192,8 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 path: String::from_str_in(&source.path, alloc),
                 harness_id: source.harness_id,
             },
-            events: OwnedVec::new_in(alloc),  // the selected source's normalized events
-            text: String::new_in(alloc), // the full searchable conversation, owned by this one source parse
+            events: OwnedVec::new_in(alloc), // the selected source's normalized events
+            text: String::new_in(alloc),     // the full searchable conversation, owned by this one source parse
             title_priority: 0,
             subagent: empty(),
             at: Place::Whole,
@@ -235,7 +239,9 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
     }
 
     fn title(&mut self, title: &str, priority: u8) {
-        if (priority > self.title_priority || (priority == self.title_priority && priority >= 3)) && !title.trim().is_empty() {
+        if (priority > self.title_priority || (priority == self.title_priority && priority >= 3))
+            && !title.trim().is_empty()
+        {
             let t = &mut self.session.title;
             t.clear();
             // Bound the copy even when a single word spans the entire record.
@@ -279,9 +285,17 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 }
                 self.text.push('\n');
             }
-            Body::Session { .. } | Body::Models { .. } | Body::Choice { .. } | Body::Context(_) | Body::Plan { .. }
-            | Body::Busy { .. } | Body::BlockStart { .. } | Body::Delta { .. } | Body::ToolStart { .. }
-            | Body::ToolDelta { .. } | Body::ToolDetail(_) => {}
+            Body::Session { .. }
+            | Body::Models { .. }
+            | Body::Choice { .. }
+            | Body::Context(_)
+            | Body::Plan { .. }
+            | Body::Busy { .. }
+            | Body::BlockStart { .. }
+            | Body::Delta { .. }
+            | Body::ToolStart { .. }
+            | Body::ToolDelta { .. }
+            | Body::ToolDetail(_) => {}
         }
         self.events.try_push(Event { ts, body }).map_err(|refused| self.events_failed(refused.why))
     }
@@ -355,7 +369,10 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                                 if let Some(said) = text(b, "text") {
                                     if ty == "user" {
                                         self.title(said, 1);
-                                        self.push(ts, Body::User { text: self.s(said), images: OwnedVec::new_in(self.alloc) })?;
+                                        self.push(
+                                            ts,
+                                            Body::User { text: self.s(said), images: OwnedVec::new_in(self.alloc) },
+                                        )?;
                                     } else {
                                         self.push(ts, Body::Block { block, kind: Kind::Text, text: self.s(said) })?;
                                     }
@@ -386,7 +403,9 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                         }
                     }
                 }
-                if let Some(stop) = message.and_then(|m| text(m, "stop_reason")).filter(|s| matches!(*s, "end_turn" | "stop_sequence")) {
+                if let Some(stop) =
+                    message.and_then(|m| text(m, "stop_reason")).filter(|s| matches!(*s, "end_turn" | "stop_sequence"))
+                {
                     self.end(ts, true, stop, None, String::new_in(self.alloc))?;
                 }
             }
@@ -511,7 +530,14 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
         Ok(())
     }
 
-    fn end(&mut self, ts: u64, ok: bool, stop: &str, duration_ms: Option<u64>, text: String<A>) -> Result<(), ParseError<A>> {
+    fn end(
+        &mut self,
+        ts: u64,
+        ok: bool,
+        stop: &str,
+        duration_ms: Option<u64>,
+        text: String<A>,
+    ) -> Result<(), ParseError<A>> {
         let stop = self.s(stop);
         self.push(ts, Body::TurnEnd { ok, stop, duration_ms, cost_usd: None, usage: Value::Null, text })
     }
@@ -550,7 +576,8 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
         if ty != T_EVENT {
             return Err(self.fail(ParseWhy::NotEvent { ty }));
         }
-        let event: Event<A> = harness_proto::cbor::decode(payload, self.alloc).map_err(|e| self.fail(ParseWhy::Cbor(e)))?;
+        let event: Event<A> =
+            harness_proto::cbor::decode(payload, self.alloc).map_err(|e| self.fail(ParseWhy::Cbor(e)))?;
         match &event.body {
             Body::Session { agent, model, session_id, effort } => {
                 set(&mut self.session.agent, agent);
@@ -569,9 +596,21 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 }
             }
             Body::User { text, .. } => self.title(text, 1),
-            Body::Models { .. } | Body::Context(_) | Body::Plan { .. } | Body::Busy { .. } | Body::BlockStart { .. }
-            | Body::Delta { .. } | Body::Block { .. } | Body::ToolStart { .. } | Body::ToolDelta { .. } | Body::ToolCall { .. }
-            | Body::ToolResult { .. } | Body::ToolDetail(_) | Body::Note { .. } | Body::Error { .. } | Body::TurnEnd { .. } => {}
+            Body::Models { .. }
+            | Body::Context(_)
+            | Body::Plan { .. }
+            | Body::Busy { .. }
+            | Body::BlockStart { .. }
+            | Body::Delta { .. }
+            | Body::Block { .. }
+            | Body::ToolStart { .. }
+            | Body::ToolDelta { .. }
+            | Body::ToolCall { .. }
+            | Body::ToolResult { .. }
+            | Body::ToolDetail(_)
+            | Body::Note { .. }
+            | Body::Error { .. }
+            | Body::TurnEnd { .. } => {}
         }
         self.push(event.ts, event.body)
     }
@@ -663,6 +702,12 @@ fn content_into<A: Allocator>(v: &Value<A>, out: &mut String<A>, left: usize) {
                 content_into(inner, out, left - 1);
             }
         }
-        Value::List(_) | Value::Map(_) | Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) => {}
+        Value::List(_)
+        | Value::Map(_)
+        | Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::Bytes(_) => {}
     }
 }

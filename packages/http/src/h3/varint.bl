@@ -4,8 +4,8 @@
 #![blaze::limit(io)]
 #![deny(blaze::sans_io_core)]
 
-use blaze_quic::VarInt;
 use crate::Scratch;
+use blaze_quic::VarInt;
 
 /// The largest value a variable-length integer holds.
 pub(crate) const MAX: u64 = VarInt::MAX.into_inner();

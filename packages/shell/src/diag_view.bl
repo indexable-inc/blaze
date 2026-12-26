@@ -4,8 +4,8 @@
 use blaze_own::Alloc;
 
 pub use blaze_diag_parse::{
-    ClassifiedLine, DiagSeverity, MdInline, classify_line, looks_like_diagnostic_output,
-    looks_like_file_path, parse_inline_markdown_in, split_trailing_source_tag,
+    ClassifiedLine, DiagSeverity, MdInline, classify_line, looks_like_diagnostic_output, looks_like_file_path,
+    parse_inline_markdown_in, split_trailing_source_tag,
 };
 
 use crate::theme;
@@ -15,21 +15,15 @@ const MAX_MARKDOWN_BYTES: usize = 64 * 1024;
 
 fn copy_target(scene: &mut Scene, hit: HitRect, clip_id: u32, title: String, hint: &str) {
     scene.push_hit_clipped(hit, clip_id, HitAction::CopyText(title.clone()));
-    scene.push_hover_clipped(hit, clip_id, HoverKind::Tooltip {
-        title,
-        subtitle: Some(hint.to_owned()),
-    });
+    scene.push_hover_clipped(hit, clip_id, HoverKind::Tooltip { title, subtitle: Some(hint.to_owned()) });
 }
 
 fn severity_palette(sev: DiagSeverity) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
     // (card_bg, rail_col, badge_bg, badge_fg)
     match sev {
-        DiagSeverity::Error => (
-            theme::rgba(0xe0, 0x6c, 0x75, 0.08),
-            theme::DANGER,
-            theme::rgba(0xe0, 0x6c, 0x75, 0.18),
-            theme::DANGER,
-        ),
+        DiagSeverity::Error => {
+            (theme::rgba(0xe0, 0x6c, 0x75, 0.08), theme::DANGER, theme::rgba(0xe0, 0x6c, 0x75, 0.18), theme::DANGER)
+        }
         DiagSeverity::Warning => (
             theme::rgba(0xe5, 0xb5, 0x67, 0.075),
             theme::rgb(0xe5, 0xb5, 0x67),
@@ -42,18 +36,12 @@ fn severity_palette(sev: DiagSeverity) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4
             theme::rgba(0x58, 0x9d, 0xf6, 0.16),
             theme::SERIES_BLUE,
         ),
-        DiagSeverity::Help => (
-            theme::rgba(0x4c, 0xc3, 0x8a, 0.065),
-            theme::OK,
-            theme::rgba(0x4c, 0xc3, 0x8a, 0.16),
-            theme::OK,
-        ),
-        DiagSeverity::Info => (
-            theme::rgba(0x9a, 0xa0, 0xaa, 0.05),
-            theme::INK_4,
-            theme::rgba(0x9a, 0xa0, 0xaa, 0.14),
-            theme::INK_2,
-        ),
+        DiagSeverity::Help => {
+            (theme::rgba(0x4c, 0xc3, 0x8a, 0.065), theme::OK, theme::rgba(0x4c, 0xc3, 0x8a, 0.16), theme::OK)
+        }
+        DiagSeverity::Info => {
+            (theme::rgba(0x9a, 0xa0, 0xaa, 0.05), theme::INK_4, theme::rgba(0x9a, 0xa0, 0xaa, 0.14), theme::INK_2)
+        }
     }
 }
 
@@ -85,18 +73,8 @@ pub fn layout_inline_markdown(
     }
 
     enum Atom {
-        Word {
-            text: String,
-            color: [f32; 4],
-            bold: bool,
-            italic: bool,
-            underline: bool,
-            copy: Option<String>,
-        },
-        CodeChip {
-            text: String,
-            is_path: bool,
-        },
+        Word { text: String, color: [f32; 4], bold: bool, italic: bool, underline: bool, copy: Option<String> },
+        CodeChip { text: String, is_path: bool },
         Space,
     }
 
@@ -130,14 +108,7 @@ pub fn layout_inline_markdown(
             }
         }
         if !cur.is_empty() {
-            out.push(Atom::Word {
-                text: cur,
-                color,
-                bold,
-                italic,
-                underline,
-                copy,
-            });
+            out.push(Atom::Word { text: cur, color, bold, italic, underline, copy });
         }
     }
 
@@ -156,23 +127,12 @@ pub fn layout_inline_markdown(
                     link_bytes = left;
                     url.as_str().to_owned()
                 });
-                push_prose_words(
-                    label.as_str(),
-                    theme::SERIES_BLUE,
-                    false,
-                    false,
-                    copy.is_some(),
-                    copy,
-                    &mut atoms,
-                );
+                push_prose_words(label.as_str(), theme::SERIES_BLUE, false, false, copy.is_some(), copy, &mut atoms);
             }
             MdInline::Code(code) => {
                 let s = code.as_str();
                 let is_path = looks_like_file_path(s);
-                atoms.push(Atom::CodeChip {
-                    text: s.to_owned(),
-                    is_path,
-                });
+                atoms.push(Atom::CodeChip { text: s.to_owned(), is_path });
             }
         }
     }
@@ -213,16 +173,8 @@ pub fn layout_inline_markdown(
                     cur_y += line_h;
                     cur_x = x0;
                 }
-                let chip_bg = if is_path {
-                    theme::rgba(0x58, 0x9d, 0xf6, 0.12)
-                } else {
-                    theme::BG_CHIP
-                };
-                let chip_border = if is_path {
-                    theme::rgba(0x58, 0x9d, 0xf6, 0.34)
-                } else {
-                    theme::LINE
-                };
+                let chip_bg = if is_path { theme::rgba(0x58, 0x9d, 0xf6, 0.12) } else { theme::BG_CHIP };
+                let chip_border = if is_path { theme::rgba(0x58, 0x9d, 0xf6, 0.34) } else { theme::LINE };
                 let chip_fg = if is_path { theme::SERIES_BLUE } else { theme::INK_1 };
                 scene.round_rect(
                     cur_x,
@@ -242,10 +194,8 @@ pub fn layout_inline_markdown(
                 at_line_start = false;
             }
             Atom::Word { text, color, bold, italic, underline, copy } => {
-                let is_attached_punct = text.len() <= 2
-                    && text
-                        .chars()
-                        .all(|c| matches!(c, ':' | ',' | ';' | '.' | ')' | ']' | '!' | '?'));
+                let is_attached_punct =
+                    text.len() <= 2 && text.chars().all(|c| matches!(c, ':' | ',' | ';' | '.' | ')' | ']' | '!' | '?'));
                 let w = crate::count_f32(text.chars().count()) * m.cw;
                 if !at_line_start && !is_attached_punct && cur_x + w > line_limit(line_idx) {
                     line_idx += 1;
@@ -258,10 +208,7 @@ pub fn layout_inline_markdown(
                     while !rest.is_empty() {
                         let width = (line_limit(line_idx) - cur_x).max(40.0);
                         let avail_cols = crate::pixel_count((width / m.cw).floor()).max(1);
-                        let take_b = rest
-                            .char_indices()
-                            .nth(avail_cols)
-                            .map_or(rest.len(), |(bi, _)| bi);
+                        let take_b = rest.char_indices().nth(avail_cols).map_or(rest.len(), |(bi, _)| bi);
                         let (Some(chunk), Some(tail)) = (rest.get(..take_b), rest.get(take_b..)) else { break };
                         let cw = crate::count_f32(chunk.chars().count()) * m.cw;
                         scene.text(cur_x, cur_y, chunk, color, bold, italic, clip_id);
@@ -335,8 +282,7 @@ pub fn layout_stderr_diagnostic_group(
             return false;
         }
         let spans = with alloc = Alloc::global() { parse_inline_markdown_in(s) };
-        spans.iter()
-            .any(|sp| !matches!(sp, MdInline::Text(_)))
+        spans.iter().any(|sp| !matches!(sp, MdInline::Text(_)))
     };
 
     let mut cards: Vec<Card<'_>> = Vec::new();
@@ -350,13 +296,7 @@ pub fn layout_stderr_diagnostic_group(
                 if !body.is_empty() {
                     entries.push(CardEntry::Prose(body));
                 }
-                cards.push(Card {
-                    severity,
-                    badge: Some(badge),
-                    id,
-                    header_loc: location,
-                    entries,
-                });
+                cards.push(Card { severity, badge: Some(badge), id, header_loc: location, entries });
             }
             ClassifiedLine::SubNote { severity, badge, body } => {
                 if let Some(last) = cards.last_mut() {
@@ -513,11 +453,7 @@ pub fn layout_stderr_diagnostic_group(
 
         for (ei, entry) in card.entries.iter().enumerate() {
             let indent = if ei == 0 { badge_indent } else { 0.0 };
-            let reserve = if ei == 0 && card.id.is_none() && card.header_loc.is_none() {
-                right_reserve
-            } else {
-                0.0
-            };
+            let reserve = if ei == 0 && card.id.is_none() && card.header_loc.is_none() { right_reserve } else { 0.0 };
             match *entry {
                 CardEntry::Summary { summary, command } => {
                     let mut sx = inner_x;
@@ -557,16 +493,7 @@ pub fn layout_stderr_diagnostic_group(
                 CardEntry::Prose(txt) => {
                     let (main_txt, src_tag) = split_trailing_source_tag(txt);
                     let h = layout_inline_markdown(
-                        scene,
-                        main_txt,
-                        inner_x,
-                        cur_y,
-                        inner_w,
-                        indent,
-                        reserve,
-                        body_color,
-                        m,
-                        clip_id,
+                        scene, main_txt, inner_x, cur_y, inner_w, indent, reserve, body_color, m, clip_id,
                     );
                     cur_y += h + 3.0;
                     if let Some(tag) = src_tag {
@@ -646,8 +573,7 @@ pub fn layout_stderr_diagnostic_group(
                             false,
                             clip_id,
                         );
-                        let is_caret =
-                            code.trim_start().starts_with('^') || code.trim_start().starts_with('-');
+                        let is_caret = code.trim_start().starts_with('^') || code.trim_start().starts_with('-');
                         let code_col = if is_caret { rail_col } else { theme::INK_2 };
                         scene.text(inner_x + gw, cur_y, code, code_col, is_caret, false, clip_id);
                     } else {
@@ -680,28 +606,13 @@ mod tests {
                 "note: `crates/globset/src/serde_impl.rs`: no unit checks this file (by the `mod` in `crates/globset/src/lib.rs`) when a `#[cfg]` is false (engine_body_plan.rs)",
             ),
         ];
-        let h = layout_stderr_diagnostic_group(
-            &mut scene,
-            &lines,
-            2,
-            16.0,
-            20.0,
-            720.0,
-            90.0,
-            CellMetrics::default(),
-            0,
-        );
+        let h =
+            layout_stderr_diagnostic_group(&mut scene, &lines, 2, 16.0, 20.0, 720.0, 90.0, CellMetrics::default(), 0);
         assert!(h > 60.0);
         let copy_hits: Vec<&str> = scene
             .hit_regions
             .iter()
-            .filter_map(|r| {
-                if let HitAction::CopyText(s) = &r.action {
-                    Some(s.as_str())
-                } else {
-                    None
-                }
-            })
+            .filter_map(|r| if let HitAction::CopyText(s) = &r.action { Some(s.as_str()) } else { None })
             .collect();
         assert!(copy_hits.contains(&"crates/globset/src/serde_impl.rs"));
         assert!(copy_hits.contains(&"mod"));
@@ -721,23 +632,9 @@ mod tests {
         let mut scene = Scene::new();
         let line = " - [deleted]         (none)     -> origin/feat/branch-hover-commit-graph";
         let lines = [(1i64, "From https://github.com/indexable-inc/blaze"), (2i64, line)];
-        let h = layout_stderr_diagnostic_group(
-            &mut scene,
-            &lines,
-            0,
-            16.0,
-            20.0,
-            900.0,
-            0.0,
-            CellMetrics::default(),
-            0,
-        );
+        let h =
+            layout_stderr_diagnostic_group(&mut scene, &lines, 0, 16.0, 20.0, 900.0, 0.0, CellMetrics::default(), 0);
         assert!(h > 20.0);
-        assert!(
-            scene
-                .text_runs
-                .iter()
-                .any(|r| r.face == TextFace::Mono && r.text == line)
-        );
+        assert!(scene.text_runs.iter().any(|r| r.face == TextFace::Mono && r.text == line));
     }
 }

@@ -23,10 +23,7 @@ impl<'a> Iterator for VersionChunkIter<'a> {
         }
 
         let numeric = self.ident.chars().next()?.is_ascii_digit();
-        let end = self
-            .ident
-            .find(|c: char| c == '_' || c.is_ascii_digit() != numeric)
-            .unwrap_or(self.ident.len());
+        let end = self.ident.find(|c: char| c == '_' || c.is_ascii_digit() != numeric).unwrap_or(self.ident.len());
         let (source, rest) = self.ident.split_at(end);
         self.ident = rest;
         if !numeric {
@@ -35,11 +32,7 @@ impl<'a> Iterator for VersionChunkIter<'a> {
 
         // Compare arbitrarily long digit runs without parsing them into an integer.
         let value = source.trim_start_matches('0');
-        Some(VersionChunk::Number {
-            value,
-            zeros: source.len() - value.len(),
-            source,
-        })
+        Some(VersionChunk::Number { value, zeros: source.len() - value.len(), source })
     }
 }
 
@@ -51,11 +44,7 @@ enum VersionChunk<'a> {
     /// A &str chunk in the version sort.
     Str(&'a str),
     /// A numeric chunk in the version sort. Keeps track of the numeric value and leading zeros.
-    Number {
-        value: &'a str,
-        zeros: usize,
-        source: &'a str,
-    },
+    Number { value: &'a str, zeros: usize, source: &'a str },
 }
 
 /// Determine which side of the version-sort comparison had more leading zeros.
@@ -86,25 +75,15 @@ pub(crate) fn version_sort(a: &str, b: &str) -> core::cmp::Ordering {
                 (_, VersionChunk::Underscore) => return core::cmp::Ordering::Greater,
                 (VersionChunk::Str(ca), VersionChunk::Str(cb))
                 | (VersionChunk::Str(ca), VersionChunk::Number { source: cb, .. })
-                | (VersionChunk::Number { source: ca, .. }, VersionChunk::Str(cb)) => {
-                    match ca.cmp(&cb) {
-                        core::cmp::Ordering::Equal => {
-                            continue;
-                        }
-                        order @ (core::cmp::Ordering::Less | core::cmp::Ordering::Greater) => return order,
+                | (VersionChunk::Number { source: ca, .. }, VersionChunk::Str(cb)) => match ca.cmp(&cb) {
+                    core::cmp::Ordering::Equal => {
+                        continue;
                     }
-                }
+                    order @ (core::cmp::Ordering::Less | core::cmp::Ordering::Greater) => return order,
+                },
                 (
-                    VersionChunk::Number {
-                        value: va,
-                        zeros: lza,
-                        ..
-                    },
-                    VersionChunk::Number {
-                        value: vb,
-                        zeros: lzb,
-                        ..
-                    },
+                    VersionChunk::Number { value: va, zeros: lza, .. },
+                    VersionChunk::Number { value: vb, zeros: lzb, .. },
                 ) => match va.len().cmp(&vb.len()).then_with(|| va.cmp(vb)) {
                     core::cmp::Ordering::Equal => {
                         if lza == lzb {

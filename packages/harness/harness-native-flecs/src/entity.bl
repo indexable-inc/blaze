@@ -315,9 +315,7 @@ impl<'a> EntityView<'a> {
 
     #[must_use]
     pub fn parent(self) -> Option<EntityView<'a>> {
-        self.core.borrow()
-            .parent_of(self.id)
-            .map(|p| EntityView::new(self.core, p))
+        self.core.borrow().parent_of(self.id).map(|p| EntityView::new(self.core, p))
     }
 
     /// The `index`th target of relationship `rel` on this entity.
@@ -329,10 +327,7 @@ impl<'a> EntityView<'a> {
         }
         let rel_ent = rel.into_id(&mut self.core.borrow_mut()).as_entity()?;
         let targets = self.core.borrow().targets_of(self.id, rel_ent);
-        targets
-            .get(index)
-            .copied()
-            .map(|t| EntityView::new(self.core, t))
+        targets.get(index).copied().map(|t| EntityView::new(self.core, t))
     }
 
     /// Visit every target of relationship `rel` on this entity.
@@ -392,9 +387,7 @@ impl<'a> EntityView<'a> {
     /// Direct child named `name`, if present and alive.
     #[must_use]
     pub fn lookup_child(self, name: &str) -> Option<EntityView<'a>> {
-        self.core.borrow()
-            .lookup_child(self.id, name)
-            .map(|c| EntityView::new(self.core, c))
+        self.core.borrow().lookup_child(self.id, name).map(|c| EntityView::new(self.core, c))
     }
 
     /// Reorder children of an `OrderedChildren` parent.
@@ -420,7 +413,9 @@ impl<R> Get<R> for EntityView<'_> {
         let id = self.id.raw();
         match self.try_get::<Q>(f) {
             Some(result) => result,
-            None => crate::engine::fatal_error(&format!("entity {id} cannot borrow {}", core::any::type_name::<Q::C>())),
+            None => {
+                crate::engine::fatal_error(&format!("entity {id} cannot borrow {}", core::any::type_name::<Q::C>()))
+            }
         }
     }
 }

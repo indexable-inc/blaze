@@ -18,21 +18,13 @@ impl ScriptString {
 
 impl From<&str> for ScriptString {
     fn from(words: &str) -> Self {
-        if words.is_empty() {
-            Self(None)
-        } else {
-            Self(Some(Box::new(words.to_owned())))
-        }
+        if words.is_empty() { Self(None) } else { Self(Some(Box::new(words.to_owned()))) }
     }
 }
 
 impl From<std::string::String> for ScriptString {
     fn from(words: std::string::String) -> Self {
-        if words.is_empty() {
-            Self(None)
-        } else {
-            Self(Some(Box::new(words)))
-        }
+        if words.is_empty() { Self(None) } else { Self(Some(Box::new(words))) }
     }
 }
 
@@ -57,12 +49,8 @@ impl fmt::Debug for ScriptString {
 }
 
 impl Layout for ScriptString {
-    const RECIPE: &'static Recipe = &Recipe::Prim {
-        name: "string",
-        kind: Prim::Str,
-        size: size_of::<Self>(),
-        align: align_of::<Self>(),
-    };
+    const RECIPE: &'static Recipe =
+        &Recipe::Prim { name: "string", kind: Prim::Str, size: size_of::<Self>(), align: align_of::<Self>() };
 }
 
 // Put is infallible. Keep the first allocation error and never expose partial text.

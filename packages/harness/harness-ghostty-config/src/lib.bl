@@ -24,8 +24,8 @@ pub mod load;
 use blaze_own::{Alloc, AllocFailure, DropWith, cap, replace_linear};
 
 pub use config::{
-    BUILTIN_ANSI, BUILTIN_BG, BUILTIN_FG, Cadence, Colors, Config, Forced, Places, Rgb, Sources, Theme, Themes, builtin,
-    parse_rgb, xterm_256,
+    BUILTIN_ANSI, BUILTIN_BG, BUILTIN_FG, Cadence, Colors, Config, Forced, Places, Rgb, Sources, Theme, Themes,
+    builtin, parse_rgb, xterm_256,
 };
 #[cfg(unix)]
 pub use driver::{
@@ -82,8 +82,8 @@ impl<T: Eq> Eq for OwnedVec<'_, T> {}
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::HostPath;
     use blaze_assert::test_asserts::expect_ok;
+    use blaze_own::HostPath;
 
     use super::{Alloc, BUILTIN_ANSI, Cadence, OwnedVec, Places, Sources, builtin, config, parse_rgb};
     #[cfg(unix)]
@@ -123,7 +123,12 @@ mod tests {
     }
 
     fn sources<'a>(configs: &[&str], themes: &[&str], overrides: &[&str], alloc: Alloc<'a>) -> Sources<'a> {
-        Sources { configs: list(configs, alloc), theme_dirs: list(themes, alloc), overrides: list(overrides, alloc), home: bytes("/home/u", alloc) }
+        Sources {
+            configs: list(configs, alloc),
+            theme_dirs: list(themes, alloc),
+            overrides: list(overrides, alloc),
+            home: bytes("/home/u", alloc),
+        }
     }
 
     fn run<'a>(src: &Sources<'a>, files: &Files<'_>, alloc: Alloc<'a>) -> Loaded<'a> {
@@ -142,7 +147,10 @@ mod tests {
     fn includes_themes_palette_and_override() {
         let alloc = blaze_own::testing::heap().alloc();
         let files = Files(&[
-            ("/d/themes/dk", "background = 1e1e1e\nforeground = d4d4d4\npalette = 1=#f38ba8\npalette = 200=010203\ncursor-color = f5e0dc\n"),
+            (
+                "/d/themes/dk",
+                "background = 1e1e1e\nforeground = d4d4d4\npalette = 1=#f38ba8\npalette = 200=010203\ncursor-color = f5e0dc\n",
+            ),
             ("/d/themes/lt", "background = f9f9f9\nforeground = 2a2c33\n"),
             (
                 "/d/config",
@@ -196,18 +204,35 @@ mod tests {
         let files = Files(&[("/d/config", "config-file = gone\ntheme = nowhere\n")]);
         let src = sources(&["/d/config"], &["/d/themes"], &[], alloc);
         let warnings = run(&src, &files, alloc).warnings;
-        assert!(matches!(warnings.as_slice().first(), Some(Warning::MissingInclude { path, .. }) if path.as_slice() == b"/d/gone"));
-        assert!(matches!(warnings.as_slice().get(1), Some(Warning::ThemeNotFound { name }) if name.as_str() == "nowhere"));
-        assert_eq!(warnings.as_slice().len(), 3, "the dark and the light half each looked: {}", warnings.as_slice().len());
+        assert!(
+            matches!(warnings.as_slice().first(), Some(Warning::MissingInclude { path, .. }) if path.as_slice() == b"/d/gone")
+        );
+        assert!(
+            matches!(warnings.as_slice().get(1), Some(Warning::ThemeNotFound { name }) if name.as_str() == "nowhere")
+        );
+        assert_eq!(
+            warnings.as_slice().len(),
+            3,
+            "the dark and the light half each looked: {}",
+            warnings.as_slice().len()
+        );
     }
 
     #[test]
     fn standard_places_follow_the_environment() {
         let alloc = blaze_own::testing::heap().alloc();
-        let places = Places { home: b"/Users/u", xdg_config_home: None, harness_home: Some(b"/h"), ghostty_resources_dir: None };
+        let places =
+            Places { home: b"/Users/u", xdg_config_home: None, harness_home: Some(b"/h"), ghostty_resources_dir: None };
         let s = expect_ok(Sources::standard(&places, alloc));
-        assert!(s.configs.as_slice().first().is_some_and(|path| path.as_slice() == b"/Users/u/.config/ghostty/config.ghostty"));
-        assert!(s.configs.as_slice().get(3).is_some_and(|path| path.as_slice() == b"/Users/u/Library/Application Support/com.mitchellh.ghostty/config"));
+        assert!(
+            s.configs
+                .as_slice()
+                .first()
+                .is_some_and(|path| path.as_slice() == b"/Users/u/.config/ghostty/config.ghostty")
+        );
+        assert!(s.configs.as_slice().get(3).is_some_and(
+            |path| path.as_slice() == b"/Users/u/Library/Application Support/com.mitchellh.ghostty/config"
+        ));
         assert!(s.overrides.as_slice().first().is_some_and(|path| path.as_slice() == b"/h/theme"));
         assert_eq!(s.theme_dirs.as_slice().len(), 2);
     }
@@ -222,7 +247,10 @@ mod tests {
 
         const HOME: EnvVar<'static> = EnvVar::new("HOME");
         let shared = blaze_own::testing::heap().shared();
-        let env = Env::from_vars(Vars::from_pairs_in(&[("HOME", "/Users/u"), ("XDG_CONFIG_HOME", ""), ("HARNESS_HOME", "/h")], shared));
+        let env = Env::from_vars(Vars::from_pairs_in(
+            &[("HOME", "/Users/u"), ("XDG_CONFIG_HOME", ""), ("HARNESS_HOME", "/h")],
+            shared,
+        ));
         let places = expect_ok(places_from(&env));
         assert!(places.home == b"/Users/u");
         assert!(places.xdg_config_home.is_none(), "an empty $XDG_CONFIG_HOME is unset");

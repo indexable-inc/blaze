@@ -359,12 +359,7 @@ fn xor_range_folds_eq_zero_and_ne_zero_on_true_branch() {
 #[test]
 fn xor_range_ule_and_inverted_uge_false_branch_with_zext_fold_eq_zero() {
     let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-    let sig = b.sig(
-        Conv::C,
-        Variadic::No,
-        &[Param::of(Ty::I32), Param::of(Ty::I32)],
-        &[Param::of(Ty::I32)],
-    );
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
     b.set_signature(sig);
     let [entry, hit, miss] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
     b.begin(entry);
@@ -393,12 +388,7 @@ fn xor_range_ule_and_inverted_uge_false_branch_with_zext_fold_eq_zero() {
     let cleaned = must_ok(dead(must_ok(propagate(func.view(), TestHeap)).view(), TestHeap));
     must_ok(verify(cleaned.view()));
     assert!(!ops(cleaned.view()).contains(&Op::Select), "{}", print(cleaned.view()));
-    assert_eq!(
-        ops(cleaned.view()).iter().filter(|&&op| op == Op::Icmp).count(),
-        1,
-        "{}",
-        print(cleaned.view())
-    );
+    assert_eq!(ops(cleaned.view()).iter().filter(|&&op| op == Op::Icmp).count(), 1, "{}", print(cleaned.view()));
 
     for (av, yv) in [(0u128, 0u128), (0x40_0001, 0), (0x40_0001, 0x80_0000), (0xc0_0007, 0x80_0000)] {
         let args = [Val::Int(av), Val::Int(yv)];
@@ -466,12 +456,8 @@ fn xor_range_two_pred_merge_both_proven_nonzero_folds_param_eq_zero() {
     assert_eq!(icmps, 2, "expected merged `prev_entry == 0` to fold:\n{}", print(cleaned.view()));
     assert_eq!(brs, 2, "expected dead `cbz` in merge block to vanish:\n{}", print(cleaned.view()));
 
-    let cases: &[[u128; 4]] = &[
-        [0x40_0010, 0, 0, 0],
-        [0, 0, 0x40_0020, 0],
-        [0, 0, 0, 0],
-        [0x80_0000, 0, 0xc0_0077, 0x80_0000],
-    ];
+    let cases: &[[u128; 4]] =
+        &[[0x40_0010, 0, 0, 0], [0, 0, 0x40_0020, 0], [0, 0, 0, 0], [0x80_0000, 0, 0xc0_0077, 0x80_0000]];
     for &[a0, b0, a1, b1] in cases {
         let args = [Val::Int(a0), Val::Int(b0), Val::Int(a1), Val::Int(b1)];
         let before = must_ok(run_in(func.view(), &args, FUEL, TestHeap));
@@ -485,12 +471,7 @@ fn xor_range_two_pred_merge_both_proven_nonzero_folds_param_eq_zero() {
 #[test]
 fn xor_range_bit_below_bound_does_not_fold_eq_zero() {
     let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-    let sig = b.sig(
-        Conv::C,
-        Variadic::No,
-        &[Param::of(Ty::I32), Param::of(Ty::I32)],
-        &[Param::of(Ty::I32)],
-    );
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
     b.set_signature(sig);
     let [entry, hit, miss] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
     b.begin(entry);
@@ -539,12 +520,7 @@ fn xor_range_bit_below_bound_does_not_fold_eq_zero() {
 #[test]
 fn xor_range_two_pred_merge_with_zero_edge_does_not_fold_param_eq_zero() {
     let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-    let sig = b.sig(
-        Conv::C,
-        Variadic::No,
-        &[Param::of(Ty::I32), Param::of(Ty::I32)],
-        &[Param::of(Ty::I32)],
-    );
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
     b.set_signature(sig);
     let [entry, fallback, hit, zero_blk, ok_blk] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
     b.begin(entry);
@@ -708,12 +684,7 @@ fn prop_folds_packed_enum_tag_trunc_and_collapses_switch() {
 #[test]
 fn prop_does_not_fold_unknown_packed_enum_tag() {
     let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-    let sig = b.sig(
-        Conv::C,
-        Variadic::No,
-        &[Param::of(Ty::I8), Param::of(Ty::I1)],
-        &[Param::of(Ty::I32)],
-    );
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I8), Param::of(Ty::I1)], &[Param::of(Ty::I32)]);
     b.set_signature(sig);
     let [entry, arm0, arm1, default_blk] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
     b.begin(entry);
@@ -803,11 +774,7 @@ fn prop_folds_float_int_conversions_and_fdiv_bit_exact_against_eval() {
 
     for &(op, src_ty, dst_ty, bits) in cases {
         let cfunc = one_block(dst_ty, |b| {
-            let src = if src_ty.is_float() {
-                b.fconst(src_ty, bits)
-            } else {
-                b.iconst(src_ty, bits)
-            };
+            let src = if src_ty.is_float() { b.fconst(src_ty, bits) } else { b.iconst(src_ty, bits) };
             b.convert(op, Flags::NONE, dst_ty, src)
         });
         let cprop = must_ok(propagate(cfunc.view(), TestHeap));

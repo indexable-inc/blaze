@@ -86,15 +86,7 @@ fn sgr_style_refs_stay_exact() {
 fn osc4_query_reply() {
     let mut t = fed(10, 3, b"\x1b]4;1;?\x07");
     let c = crate::color::DEFAULT_PALETTE[1];
-    let want = alloc::format!(
-        "\x1b]4;1;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x07",
-        c.r,
-        c.r,
-        c.g,
-        c.g,
-        c.b,
-        c.b
-    );
+    let want = alloc::format!("\x1b]4;1;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x07", c.r, c.r, c.g, c.g, c.b, c.b);
     assert_eq!(replies(&mut t), want.into_bytes());
 }
 
@@ -184,19 +176,14 @@ fn kitty_color_protocol_query_responses() {
     assert_eq!(replies(&mut t), b"\x1b]21;background=\x1b\\");
     t.feed(b"\x1b]21;foreground=rgb:12/34/56;2=rgb:aa/bb/cc\x1b\\");
     t.feed(b"\x1b]21;foreground=?;background=?;2=?\x1b\\");
-    assert_eq!(
-        replies(&mut t),
-        b"\x1b]21;foreground=rgb:12/34/56;background=;2=rgb:aa/bb/cc\x1b\\"
-    );
+    assert_eq!(replies(&mut t), b"\x1b]21;foreground=rgb:12/34/56;background=;2=rgb:aa/bb/cc\x1b\\");
 }
 
 #[test]
 fn palette_dirty_flag_set_on_color_change() {
     // stream_terminal.zig:1464 "palette dirty flag set on color change"
     let mut t = term(10, 10);
-    for seq in
-        [&b"\x1b]4;0;rgb:ff/00/00\x1b\\"[..], b"\x1b]104;0\x1b\\", b"\x1b]21;1=rgb:00/ff/00\x1b\\"]
-    {
+    for seq in [&b"\x1b]4;0;rgb:ff/00/00\x1b\\"[..], b"\x1b]104;0\x1b\\", b"\x1b]21;1=rgb:00/ff/00\x1b\\"] {
         t.feed(seq);
         assert_eq!(effects(&mut t).0, [Effect::PaletteChanged], "{seq:?}");
     }
@@ -374,26 +361,19 @@ fn clipboard_write_effect_callback() {
     }
     t.feed(b"\x1B]52;s;\x1B\\");
     let (list, _) = effects(&mut t);
-    assert_eq!(
-        list,
-        [Effect::ClipboardWrite { clipboard: Clipboard::Selection, contents: Span::default() }]
-    );
+    assert_eq!(list, [Effect::ClipboardWrite { clipboard: Clipboard::Selection, contents: Span::default() }]);
     // `?` reads; not-base64 writes nothing.
     t.feed(b"\x1B]52;c;?\x1B\\\x1B]52;c;***\x1B\\");
     assert_eq!(effects(&mut t).0, [Effect::ClipboardRead(Clipboard::Standard)]);
     t.feed(b"\x1B]1337;Copy=:aVRlcm0y\x1B\\");
     let (list, fx) = effects(&mut t);
-    let [Effect::ClipboardWrite { clipboard: Clipboard::Standard, contents }] = list[..] else {
-        panic!("{list:?}")
-    };
+    let [Effect::ClipboardWrite { clipboard: Clipboard::Standard, contents }] = list[..] else { panic!("{list:?}") };
     assert_eq!(fx.bytes(contents), b"iTerm2");
     t.feed(b"\x1B]52;p;ZnJh");
     t.feed(b"Z21lbnRlZA==\x1B");
     t.feed(b"\\");
     let (list, fx) = effects(&mut t);
-    let [Effect::ClipboardWrite { clipboard: Clipboard::Primary, contents }] = list[..] else {
-        panic!("{list:?}")
-    };
+    let [Effect::ClipboardWrite { clipboard: Clipboard::Primary, contents }] = list[..] else { panic!("{list:?}") };
     assert_eq!(fx.bytes(contents), b"fragmented");
 }
 
@@ -564,10 +544,7 @@ fn osc133_command_effects_and_click() {
         ]
     );
     t.feed(b"\x1b]133;A;cl=line\x07");
-    assert_eq!(
-        t.screen().semantic_prompt.click,
-        crate::screen::PromptClick::Cl(crate::osc::Click::Line)
-    );
+    assert_eq!(t.screen().semantic_prompt.click, crate::screen::PromptClick::Cl(crate::osc::Click::Line));
 }
 
 // ---- DCS ----------------------------------------------------------------------------------
@@ -760,13 +737,8 @@ fn kitty_file_load_waits_on_host() {
     // t=f, the path base64: "/tmp/x.rgba".
     t.feed(b"\x1b_Ga=t,t=f,f=32,s=1,v=1,i=5;L3RtcC94LnJnYmE=\x1b\\");
     assert_eq!(effects(&mut t).0, [Effect::KittyIo]);
-    assert!(matches!(
-        t.kitty_pending(),
-        Some(crate::kitty::exec::Request::Resolve { path: b"/tmp/x.rgba" })
-    ));
-    assert!(
-        t.kitty_answer(crate::kitty::exec::Answer::Failed(crate::kitty::image::IoFailed)).is_ok()
-    );
+    assert!(matches!(t.kitty_pending(), Some(crate::kitty::exec::Request::Resolve { path: b"/tmp/x.rgba" })));
+    assert!(t.kitty_answer(crate::kitty::exec::Answer::Failed(crate::kitty::image::IoFailed)).is_ok());
     let r = replies(&mut t);
     assert!(r.starts_with(b"\x1b_Gi=5;EINVAL"), "{:?}", alloc::string::String::from_utf8_lossy(&r));
     assert!(t.kitty_pending().is_none());

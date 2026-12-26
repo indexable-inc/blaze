@@ -64,7 +64,14 @@ pub(in crate::process) fn spawn_streams(program: &Program<'_>, start: &Start<'_>
         // The pid the child checks `getppid` against after arming; 0: not armed.
         // No arguments; always succeeds (getpid(2)).
         let parent = if start.parent_death { blaze_sys::posix::thread::getpid() } else { 0 };
-        let child = super::ChildAsk { procs: -1, extra: start.extra, group: start.group, session: start.session, parent, confine: start.confine };
+        let child = super::ChildAsk {
+            procs: -1,
+            extra: start.extra,
+            group: start.group,
+            session: start.session,
+            parent,
+            confine: start.confine,
+        };
         match while_busy(|| super::clone(&plan, fds, &child))? {
             super::Cloned::Started { pid, pidfd } => Ok(Started { pid, pidfd, stdout, stderr }),
             super::Cloned::ConfineRefused { step, errno } => Err(StartError::Confine { step, errno }),
@@ -78,7 +85,9 @@ pub(in crate::process) fn spawn_streams(program: &Program<'_>, start: &Start<'_>
         }
         if start.confine.is_some() {
             // No value of the type exists here (`linked::run::ChildConfine`); a second guard.
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "macOS: no confinement is entered by posix_spawn").into());
+            return Err(
+                io::Error::new(io::ErrorKind::Unsupported, "macOS: no confinement is entered by posix_spawn").into()
+            );
         }
         let pid = super::posix_spawn(&plan, fds, start.extra, start.group, start.session)?;
         Ok(Started { pid, stdout, stderr })

@@ -24,16 +24,16 @@
 
 use core::fmt;
 
-use blaze_own::FixedString;
 use blaze_grant::grant::Grant;
+use blaze_own::FixedString;
 
 use blaze_runtime::{cx::Cx, io::Io};
 
-use blaze_runtime::rt::{Outcome, process_heap, run_in};
-pub use blaze_runtime::rt::{Exit, Status};
-pub use crate::launch::run_with_heap_at;
 #[cfg(target_os = "macos")]
 pub use crate::launch::run_with_argv;
+pub use crate::launch::run_with_heap_at;
+pub use blaze_runtime::rt::{Exit, Status};
+use blaze_runtime::rt::{Outcome, process_heap, run_in};
 
 /// What a `main` returns when it failed: what the failure says, from whichever error it was.
 /// `?` in `main` turns any error into it (`From` for every `core::error::Error`), so one
@@ -156,7 +156,9 @@ pub fn launch_in<R: Outcome>(
         blaze_grant::spec::RunSpec::defaults(args, env, blaze_own::String::from_str_in("/", alloc), alloc)
     };
     match blaze_grant::grant::prepare(manifest, delivered, defaults, &[], alloc) {
-        blaze_grant::grant::Prepared::Manifest(text) => match io.write_out(blaze_output::out::Stream::Out, &[text.as_bytes(), b"\n"]) {
+        blaze_grant::grant::Prepared::Manifest(text) => match io
+            .write_out(blaze_output::out::Stream::Out, &[text.as_bytes(), b"\n"])
+        {
             Ok(()) => Status::OK,
             Err(why) => {
                 let _ = write!(said, "{why}");

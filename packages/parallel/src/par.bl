@@ -47,11 +47,11 @@ use core::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use blaze_stop::Stopped;
 use blaze_runtime::{
     cx::Cx,
     task::{Class, Scope, TaskError},
 };
+use blaze_stop::Stopped;
 
 /// How finely to cut: the fewest items a chunk is worth, and the most bytes each chunk's
 /// task's frame hands out ([`Scope::may_overlap`]'s `scratch`).
@@ -252,7 +252,9 @@ pub fn for_each_weighted<D: Split + Send>(
         }
         let (head, tail) = rest.split(take);
         rest = tail;
-        with alloc = alloc { chunks.push((sum, Some(head))); }
+        with alloc = alloc {
+            chunks.push((sum, Some(head)));
+        }
         i += take;
     }
     // Longest processing time first; ties keep original order (deterministic).
@@ -316,7 +318,8 @@ pub fn for_each_dynamic<T: Sync>(
         cx.check().map_err(ParError::Stopped)?;
         return Ok(());
     }
-    let workers = usize::try_from(scope.workers()).unwrap_or(usize::MAX).max(1).min(blaze_core::chunks_for(len, min_grain.get()));
+    let workers =
+        usize::try_from(scope.workers()).unwrap_or(usize::MAX).max(1).min(blaze_core::chunks_for(len, min_grain.get()));
     let next = AtomicUsize::new(0);
     let min_g = min_grain.get();
     let run_worker = |wcx: &Cx| -> Result<(), ParError> {
@@ -415,7 +418,9 @@ fn dispatch_groups<G: Send>(
             // Reduce before narrowing so large group indices keep their cluster.
             let target_cluster = blaze_int::Cast::<usize, u32>::truncate(base % blaze_int::idx(cluster_count));
             let task = scope.may_overlap_in_group(target_cluster, "par.by_group", scratch, move |wcx| {
-                let res = match wcx.scope_with(|inner| dispatch_groups(wcx, inner, left, base, cluster_count, scratch, work)) {
+                let res = match wcx
+                    .scope_with(|inner| dispatch_groups(wcx, inner, left, base, cluster_count, scratch, work))
+                {
                     Ok(res) => res,
                     Err(failed) => Err(ParError::Task(failed)),
                 };
@@ -463,13 +468,15 @@ where
     let right_first = cx.sim_coin();
     // The left half's task cuts its own half in a scope of its own: a scope is its thread's
     // (not `Sync`), so the task, which may run on another worker, cannot spawn on `scope`.
-    let spawn_left = || scope.may_overlap("par", ops.grain.scratch, move |cx| {
-        let left = match cx.scope_with(|inner| cut(cx, inner, left, at, ops)) {
-            Ok(left) => left,
-            Err(failed) => Err(ParError::Task(failed)),
-        };
-        Ok::<_, Infallible>(left)
-    });
+    let spawn_left = || {
+        scope.may_overlap("par", ops.grain.scratch, move |cx| {
+            let left = match cx.scope_with(|inner| cut(cx, inner, left, at, ops)) {
+                Ok(left) => left,
+                Err(failed) => Err(ParError::Task(failed)),
+            };
+            Ok::<_, Infallible>(left)
+        })
+    };
     let (task, right) = if right_first {
         let result = cut(cx, scope, right, len - at, ops);
         (spawn_left(), result)
@@ -513,12 +520,8 @@ struct MutCtx<'a, 's, I, L> {
     leaf: &'a L,
 }
 
-type MutStep<T, S, E, I, L> = for<'a, 'b, 's, 'o, 'st> fn(
-    &'a MutCtx<'b, 's, I, L>,
-    usize,
-    &'o mut [T],
-    &'st mut S,
-) -> Result<(), E>;
+type MutStep<T, S, E, I, L> =
+    for<'a, 'b, 's, 'o, 'st> fn(&'a MutCtx<'b, 's, I, L>, usize, &'o mut [T], &'st mut S) -> Result<(), E>;
 
 fn mut_one_level<T, S, E, I, L>(
     ctx: &MutCtx<'_, '_, I, L>,
@@ -546,29 +549,25 @@ where
     let grain = ctx.grain;
     let init = ctx.init;
     let leaf = ctx.leaf;
-    let task = scope.may_overlap(
-        span,
-        frame_bytes,
-        move |wcx: &Cx| -> Result<Result<(), E>, Infallible> {
-            let inner = wcx.scope();
-            inner.narrow_workers(workers, Class::Foreground);
-            let sub_ctx = MutCtx { cx: wcx, scope: &inner, workers, span, frame_bytes, grain, init, leaf };
-            let res = match init() {
-                Ok(mut sub_state) => {
-                    let ran = next(&sub_ctx, base, left, &mut sub_state);
-                    drop(sub_state);
-                    ran
-                }
-                Err(error) => Err(error),
-            };
-            let join_res = inner.join(wcx).map_err(E::from);
-            Ok(match (res, join_res) {
-                (Err(error), _) => Err(error),
-                (Ok(()), Err(error)) => Err(error),
-                (Ok(()), Ok(())) => Ok(()),
-            })
-        },
-    );
+    let task = scope.may_overlap(span, frame_bytes, move |wcx: &Cx| -> Result<Result<(), E>, Infallible> {
+        let inner = wcx.scope();
+        inner.narrow_workers(workers, Class::Foreground);
+        let sub_ctx = MutCtx { cx: wcx, scope: &inner, workers, span, frame_bytes, grain, init, leaf };
+        let res = match init() {
+            Ok(mut sub_state) => {
+                let ran = next(&sub_ctx, base, left, &mut sub_state);
+                drop(sub_state);
+                ran
+            }
+            Err(error) => Err(error),
+        };
+        let join_res = inner.join(wcx).map_err(E::from);
+        Ok(match (res, join_res) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        })
+    });
     let right_res = next(ctx, base + mid, right, state);
     let left_res = match task.join(cx) {
         Ok(res) => res,
@@ -588,16 +587,146 @@ where
     (ctx.leaf)(ctx.cx, base, items, state)
 }
 
-fn mut_d1<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d0) }
-fn mut_d2<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d1) }
-fn mut_d3<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d2) }
-fn mut_d4<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d3) }
-fn mut_d5<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d4) }
-fn mut_d6<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d5) }
-fn mut_d7<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d6) }
-fn mut_d8<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d7) }
-fn mut_d9<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d8) }
-fn mut_d10<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d9) }
+fn mut_d1<
+    T: Send,
+    S,
+    E: From<TaskError> + Send,
+    I: Fn() -> Result<S, E> + Sync,
+    L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync,
+>(
+    ctx: &MutCtx<'_, '_, I, L>,
+    b: usize,
+    x: &mut [T],
+    s: &mut S,
+) -> Result<(), E> {
+    mut_one_level(ctx, b, x, s, mut_d0)
+}
+fn mut_d2<
+    T: Send,
+    S,
+    E: From<TaskError> + Send,
+    I: Fn() -> Result<S, E> + Sync,
+    L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync,
+>(
+    ctx: &MutCtx<'_, '_, I, L>,
+    b: usize,
+    x: &mut [T],
+    s: &mut S,
+) -> Result<(), E> {
+    mut_one_level(ctx, b, x, s, mut_d1)
+}
+fn mut_d3<
+    T: Send,
+    S,
+    E: From<TaskError> + Send,
+    I: Fn() -> Result<S, E> + Sync,
+    L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync,
+>(
+    ctx: &MutCtx<'_, '_, I, L>,
+    b: usize,
+    x: &mut [T],
+    s: &mut S,
+) -> Result<(), E> {
+    mut_one_level(ctx, b, x, s, mut_d2)
+}
+fn mut_d4<
+    T: Send,
+    S,
+    E: From<TaskError> + Send,
+    I: Fn() -> Result<S, E> + Sync,
+    L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync,
+>(
+    ctx: &MutCtx<'_, '_, I, L>,
+    b: usize,
+    x: &mut [T],
+    s: &mut S,
+) -> Result<(), E> {
+    mut_one_level(ctx, b, x, s, mut_d3)
+}
+fn mut_d5<
+    T: Send,
+    S,
+    E: From<TaskError> + Send,
+    I: Fn() -> Result<S, E> + Sync,
+    L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync,
+>(
+    ctx: &MutCtx<'_, '_, I, L>,
+    b: usize,
+    x: &mut [T],
+    s: &mut S,
+) -> Result<(), E> {
+    mut_one_level(ctx, b, x, s, mut_d4)
+}
+fn mut_d6<
+    T: Send,
+    S,
+    E: From<TaskError> + Send,
+    I: Fn() -> Result<S, E> + Sync,
+    L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync,
+>(
+    ctx: &MutCtx<'_, '_, I, L>,
+    b: usize,
+    x: &mut [T],
+    s: &mut S,
+) -> Result<(), E> {
+    mut_one_level(ctx, b, x, s, mut_d5)
+}
+fn mut_d7<
+    T: Send,
+    S,
+    E: From<TaskError> + Send,
+    I: Fn() -> Result<S, E> + Sync,
+    L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync,
+>(
+    ctx: &MutCtx<'_, '_, I, L>,
+    b: usize,
+    x: &mut [T],
+    s: &mut S,
+) -> Result<(), E> {
+    mut_one_level(ctx, b, x, s, mut_d6)
+}
+fn mut_d8<
+    T: Send,
+    S,
+    E: From<TaskError> + Send,
+    I: Fn() -> Result<S, E> + Sync,
+    L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync,
+>(
+    ctx: &MutCtx<'_, '_, I, L>,
+    b: usize,
+    x: &mut [T],
+    s: &mut S,
+) -> Result<(), E> {
+    mut_one_level(ctx, b, x, s, mut_d7)
+}
+fn mut_d9<
+    T: Send,
+    S,
+    E: From<TaskError> + Send,
+    I: Fn() -> Result<S, E> + Sync,
+    L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync,
+>(
+    ctx: &MutCtx<'_, '_, I, L>,
+    b: usize,
+    x: &mut [T],
+    s: &mut S,
+) -> Result<(), E> {
+    mut_one_level(ctx, b, x, s, mut_d8)
+}
+fn mut_d10<
+    T: Send,
+    S,
+    E: From<TaskError> + Send,
+    I: Fn() -> Result<S, E> + Sync,
+    L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync,
+>(
+    ctx: &MutCtx<'_, '_, I, L>,
+    b: usize,
+    x: &mut [T],
+    s: &mut S,
+) -> Result<(), E> {
+    mut_one_level(ctx, b, x, s, mut_d9)
+}
 
 /// Runs fallible `work` over disjoint `&mut [T]` sub-slices in parallel via statically unrolled
 /// `O(log W)` binary-tree splitting (zero direct self-recursion, up to 1024 leaves), initializing
@@ -656,11 +785,7 @@ struct DynCtx<'a, 's, R> {
 
 type DynStep<E, R> = for<'a, 'b, 's> fn(&'a DynCtx<'b, 's, R>, usize) -> Result<(), E>;
 
-fn dyn_one_level<E, R>(
-    ctx: &DynCtx<'_, '_, R>,
-    n: usize,
-    next: DynStep<E, R>,
-) -> Result<(), E>
+fn dyn_one_level<E, R>(ctx: &DynCtx<'_, '_, R>, n: usize, next: DynStep<E, R>) -> Result<(), E>
 where
     E: From<TaskError> + Send,
     R: Fn(&Cx) -> Result<(), E> + Sync,
@@ -676,22 +801,18 @@ where
     let span = ctx.span;
     let frame_bytes = ctx.frame_bytes;
     let run = ctx.run;
-    let task = scope.may_overlap(
-        span,
-        frame_bytes,
-        move |wcx: &Cx| -> Result<Result<(), E>, Infallible> {
-            let inner = wcx.scope();
-            inner.narrow_workers(workers, Class::Foreground);
-            let sub_ctx = DynCtx { cx: wcx, scope: &inner, workers, span, frame_bytes, run };
-            let res = next(&sub_ctx, left);
-            let join_res = inner.join(wcx).map_err(E::from);
-            Ok(match (res, join_res) {
-                (Err(error), _) => Err(error),
-                (Ok(()), Err(error)) => Err(error),
-                (Ok(()), Ok(())) => Ok(()),
-            })
-        },
-    );
+    let task = scope.may_overlap(span, frame_bytes, move |wcx: &Cx| -> Result<Result<(), E>, Infallible> {
+        let inner = wcx.scope();
+        inner.narrow_workers(workers, Class::Foreground);
+        let sub_ctx = DynCtx { cx: wcx, scope: &inner, workers, span, frame_bytes, run };
+        let res = next(&sub_ctx, left);
+        let join_res = inner.join(wcx).map_err(E::from);
+        Ok(match (res, join_res) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        })
+    });
     let right_res = next(ctx, right);
     let left_res = match task.join(cx) {
         Ok(res) => res,
@@ -709,16 +830,66 @@ where
     (ctx.run)(ctx.cx)
 }
 
-fn dyn_d1<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d0) }
-fn dyn_d2<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d1) }
-fn dyn_d3<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d2) }
-fn dyn_d4<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d3) }
-fn dyn_d5<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d4) }
-fn dyn_d6<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d5) }
-fn dyn_d7<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d6) }
-fn dyn_d8<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d7) }
-fn dyn_d9<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d8) }
-fn dyn_d10<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d9) }
+fn dyn_d1<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(
+    ctx: &DynCtx<'_, '_, R>,
+    n: usize,
+) -> Result<(), E> {
+    dyn_one_level(ctx, n, dyn_d0)
+}
+fn dyn_d2<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(
+    ctx: &DynCtx<'_, '_, R>,
+    n: usize,
+) -> Result<(), E> {
+    dyn_one_level(ctx, n, dyn_d1)
+}
+fn dyn_d3<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(
+    ctx: &DynCtx<'_, '_, R>,
+    n: usize,
+) -> Result<(), E> {
+    dyn_one_level(ctx, n, dyn_d2)
+}
+fn dyn_d4<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(
+    ctx: &DynCtx<'_, '_, R>,
+    n: usize,
+) -> Result<(), E> {
+    dyn_one_level(ctx, n, dyn_d3)
+}
+fn dyn_d5<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(
+    ctx: &DynCtx<'_, '_, R>,
+    n: usize,
+) -> Result<(), E> {
+    dyn_one_level(ctx, n, dyn_d4)
+}
+fn dyn_d6<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(
+    ctx: &DynCtx<'_, '_, R>,
+    n: usize,
+) -> Result<(), E> {
+    dyn_one_level(ctx, n, dyn_d5)
+}
+fn dyn_d7<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(
+    ctx: &DynCtx<'_, '_, R>,
+    n: usize,
+) -> Result<(), E> {
+    dyn_one_level(ctx, n, dyn_d6)
+}
+fn dyn_d8<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(
+    ctx: &DynCtx<'_, '_, R>,
+    n: usize,
+) -> Result<(), E> {
+    dyn_one_level(ctx, n, dyn_d7)
+}
+fn dyn_d9<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(
+    ctx: &DynCtx<'_, '_, R>,
+    n: usize,
+) -> Result<(), E> {
+    dyn_one_level(ctx, n, dyn_d8)
+}
+fn dyn_d10<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(
+    ctx: &DynCtx<'_, '_, R>,
+    n: usize,
+) -> Result<(), E> {
+    dyn_one_level(ctx, n, dyn_d9)
+}
 
 /// Runs fallible `work` over contiguous `Range<usize>` chunks partitioning `0..len` via **guided
 /// self-scheduling** (shared `AtomicUsize` cursor claiming `remaining / (2 * workers)` down to
@@ -802,8 +973,11 @@ mod unified_fanout_tests {
     use blaze_own::{Vec as OwnVec, testing::heap};
 
     use super::{balanced_grain, try_for_each_dynamic_with, try_for_each_mut_with};
-    use blaze_runtime::{io::{Io, Limits, SimWorld}, task::TaskError};
     use blaze_runtime::rt::BUDGET;
+    use blaze_runtime::{
+        io::{Io, Limits, SimWorld},
+        task::TaskError,
+    };
 
     #[derive(Debug, PartialEq, Eq)]
     enum TestErr {

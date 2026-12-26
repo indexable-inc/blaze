@@ -12,8 +12,9 @@ use super::{
 use crate::{
     Flags, Op, Ty, Value,
     arith::{
-        FloatOp, float_op, mask, wide_value,
+        FloatOp,
         float::{Format, float_bin, float_cmp, float_convert, float_ternary, float_to_int, float_unary, int_to_float},
+        float_op, mask, wide_value,
     },
 };
 

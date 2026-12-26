@@ -33,7 +33,13 @@ impl Output {
                     self.text.push_str(text);
                 }
             }
-            Value::Null | Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) | Value::Arr(_) | Value::Obj(_) => {
+            Value::Null
+            | Value::Bool(_)
+            | Value::Num(_)
+            | Value::Lit(_)
+            | Value::Str(_)
+            | Value::Arr(_)
+            | Value::Obj(_) => {
                 write(value, self.style, 0, mut self.text);
             }
         }
@@ -132,11 +138,15 @@ fn inner(found: Option<(&str, bool)>) -> Option<&str> {
 /// A condition that has one result.
 fn test(mut compiler: Compiler, ast: Ast, at: At) -> Compiled<Option<Test>> {
     if let Ast::And(left, right) = ast {
-        let (Some(left), Some(right)) = (test(mut compiler, left, at)?, test(mut compiler, right, at)?) else { return Ok(None) };
+        let (Some(left), Some(right)) = (test(mut compiler, left, at)?, test(mut compiler, right, at)?) else {
+            return Ok(None)
+        };
         return Ok(Some(Box::new(move |cx| Ok(left(cx)? && right(cx)?))));
     }
     if let Ast::Or(left, right) = ast {
-        let (Some(left), Some(right)) = (test(mut compiler, left, at)?, test(mut compiler, right, at)?) else { return Ok(None) };
+        let (Some(left), Some(right)) = (test(mut compiler, left, at)?, test(mut compiler, right, at)?) else {
+            return Ok(None)
+        };
         return Ok(Some(Box::new(move |cx| Ok(left(cx)? || right(cx)?))));
     }
     if let Ast::Binary { op: op @ (Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge), left, right } = ast {
@@ -216,7 +226,8 @@ fn object(move parts: Vec<(Rc<str>, Piece)>) -> Piece {
         plain.push(move text);
     }
     Box::new(move |cx, style, depth, out| {
-        if style.indent == Indent::None && !style.sorted && !style.ascii && style.colors.is_none() && !parts.is_empty() {
+        if style.indent == Indent::None && !style.sorted && !style.ascii && style.colors.is_none() && !parts.is_empty()
+        {
             for (name, (_, value)) in plain.iter().zip(parts.iter()) {
                 out.push_str(name);
                 value(cx, style, depth + 1, mut out)?;
@@ -244,7 +255,8 @@ fn is_as_written(text: &str, plain: bool) -> bool {
         Some(b'{' | b'[') | None => false,
         Some(_) => {
             let digits = text.strip_prefix('-').unwrap_or(text);
-            text.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.' || byte == b'-') && !digits.starts_with("0.00000")
+            text.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.' || byte == b'-')
+                && !digits.starts_with("0.00000")
         }
     }
 }

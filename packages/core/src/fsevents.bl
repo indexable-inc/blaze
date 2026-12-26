@@ -41,9 +41,9 @@ use std::{
     time::Duration,
 };
 
+use crate::lock::{Lock, LockGuard};
 use blaze_own::FixedVec;
 use blaze_sys::posix::{proc, thread, types::dev_t};
-use crate::lock::{Lock, LockGuard};
 
 use crate::{Completion, Cursor, DirName, Done, FileName, Journaled, Lost, Tag};
 
@@ -164,8 +164,7 @@ struct Frameworks {
     _images: [crate::raw::FrameworkImage; 2],
     /// `kCFTypeArrayCallBacks`: a constant of CoreFoundation's, never written.
     type_array_callbacks: *const CFArrayCallBacks,
-    string_create_with_file_system_representation:
-        unsafe extern "C" fn(allocator: CFRef, path: *const c_char) -> CFRef,
+    string_create_with_file_system_representation: unsafe extern "C" fn(allocator: CFRef, path: *const c_char) -> CFRef,
     array_create: unsafe extern "C" fn(
         allocator: CFRef,
         values: *const CFRef,
@@ -186,8 +185,7 @@ struct Frameworks {
     stream_set_dispatch_queue: unsafe extern "C" fn(stream: FSEventStreamRef, queue: DispatchQueue),
     /// `FSEventStreamSetExclusionPaths` (macOS 10.9+): excludes noisy subtrees (`target/`, `.git/`,
     /// non-cookie `.blaze/` subdirs, top-level `.gitignore` dirs; capped at Apple's 8-path limit).
-    stream_set_exclusion_paths:
-        Option<unsafe extern "C" fn(stream: FSEventStreamRef, paths_to_exclude: CFRef) -> u8>,
+    stream_set_exclusion_paths: Option<unsafe extern "C" fn(stream: FSEventStreamRef, paths_to_exclude: CFRef) -> u8>,
     stream_start: unsafe extern "C" fn(stream: FSEventStreamRef) -> u8,
     stream_stop: unsafe extern "C" fn(stream: FSEventStreamRef),
     stream_invalidate: unsafe extern "C" fn(stream: FSEventStreamRef),
@@ -215,13 +213,16 @@ impl Missing {
     fn to_error(self) -> io::Error {
         let framework = self.framework.to_string_lossy();
         // alloc: an error path.
-        io::Error::new(io::ErrorKind::Unsupported, match self.symbol {
-            None => format!("watching needs {framework}, which this system cannot load"),
-            Some(symbol) => format!(
-                "watching needs `{}` from {framework}, which this system's copy does not have",
-                symbol.to_string_lossy()
-            ),
-        })
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            match self.symbol {
+                None => format!("watching needs {framework}, which this system cannot load"),
+                Some(symbol) => format!(
+                    "watching needs `{}` from {framework}, which this system's copy does not have",
+                    symbol.to_string_lossy()
+                ),
+            },
+        )
     }
 }
 
@@ -259,12 +260,7 @@ impl Frameworks {
                 release: symbol(cf, CORE_FOUNDATION, c"CFRelease")?,
                 stream_create: symbol(cs, CORE_SERVICES, c"FSEventStreamCreate")?,
                 stream_set_dispatch_queue: symbol(cs, CORE_SERVICES, c"FSEventStreamSetDispatchQueue")?,
-                stream_set_exclusion_paths: symbol(
-                    cs,
-                    CORE_SERVICES,
-                    c"FSEventStreamSetExclusionPaths",
-                )
-                .ok(),
+                stream_set_exclusion_paths: symbol(cs, CORE_SERVICES, c"FSEventStreamSetExclusionPaths").ok(),
                 stream_start: symbol(cs, CORE_SERVICES, c"FSEventStreamStart")?,
                 stream_stop: symbol(cs, CORE_SERVICES, c"FSEventStreamStop")?,
                 stream_invalidate: symbol(cs, CORE_SERVICES, c"FSEventStreamInvalidate")?,
@@ -287,11 +283,7 @@ fn open(path: &'static CStr) -> Result<crate::raw::FrameworkImage, Missing> {
 ///
 /// `F` is a pointer type (a function pointer or a raw pointer) that is the symbol's type as its
 /// header declares it; a call through another would be UB.
-unsafe fn symbol<F: Copy>(
-    handle: *mut c_void,
-    framework: &'static CStr,
-    name: &'static CStr,
-) -> Result<F, Missing> {
+unsafe fn symbol<F: Copy>(handle: *mut c_void, framework: &'static CStr, name: &'static CStr) -> Result<F, Missing> {
     const {
         assert!(size_of::<F>() == size_of::<*mut c_void>(), "a symbol is one address");
         assert!(align_of::<F>() == align_of::<*mut c_void>(), "a symbol has pointer alignment");
@@ -525,7 +517,9 @@ fn cookies(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let start = match started(pid) {
         Started::At(start) => start,
         Started::NoProcess | Started::Unknown(_) => {
-            return Err(io::Error::other("proc_pid_rusage of this very process gave no start: its cookies' folder cannot be named by its owner"));
+            return Err(io::Error::other(
+                "proc_pid_rusage of this very process gave no start: its cookies' folder cannot be named by its owner",
+            ));
         }
     };
     sweep_dead(&area, started);
@@ -629,10 +623,11 @@ fn c_string(path: &Path, into: &mut Vec<u8>) -> io::Result<()> {
 /// is on an error): `realpath(3)` into a buffer on the stack, as `std::fs::canonicalize` does
 /// into one it allocates.
 fn realpath(path: &[u8], out: &mut PathBuf) -> io::Result<()> {
-    let path = CStr::from_bytes_with_nul(path)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let path = CStr::from_bytes_with_nul(path).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     // Darwin's realpath has no length argument. Keep the stack buffer tied to its ABI.
-    const { assert!(proc::PATH_MAX == 1024); }
+    const {
+        assert!(proc::PATH_MAX == 1024);
+    }
     let mut resolved = [0u8; 1024];
     // SAFETY: a NUL-terminated path, and a buffer of `PATH_MAX` bytes, the most realpath
     // writes.
@@ -666,9 +661,10 @@ fn dir_text(dir: &DirName) -> &str {
 /// fails, naming the device.
 fn store_of(fw: &Frameworks, path: &Path) -> io::Result<[u8; 16]> {
     use std::os::unix::fs::MetadataExt as _;
-    let meta = path.ancestors().find_map(|it| std::fs::metadata(it).ok()).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "none of its directories is there")
-    })?;
+    let meta = path
+        .ancestors()
+        .find_map(|it| std::fs::metadata(it).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "none of its directories is there"))?;
     // `st_dev` is an `int32_t` that `dev()` widened; narrowing gives it back.
     let [a, b, c, d, ..] = meta.dev().to_le_bytes();
     let device = dev_t::from_le_bytes([a, b, c, d]);
@@ -857,14 +853,17 @@ impl<S: Tell> Watch<S> {
             writing: Lock::new("core.fsevents.writing", cookie_buffer(&cookies)),
             // alloc: setup, once per watch: the callback's buffers at the size a batch of a
             // few names and cookies needs.
-            heard: Lock::new("core.fsevents.heard", Heard {
-                cookies: Vec::with_capacity(4),
-                told: Vec::with_capacity(4),
-                path: cookie_buffer(&cookies),
-                text: String::with_capacity(1024),
-                names: Vec::with_capacity(32),
-                lost: Vec::with_capacity(4),
-            }),
+            heard: Lock::new(
+                "core.fsevents.heard",
+                Heard {
+                    cookies: Vec::with_capacity(4),
+                    told: Vec::with_capacity(4),
+                    path: cookie_buffer(&cookies),
+                    text: String::with_capacity(1024),
+                    names: Vec::with_capacity(32),
+                    lost: Vec::with_capacity(4),
+                },
+            ),
             cookies,
             cookie_area,
             flushes: Lock::new("core.fsevents.flushes", Vec::with_capacity(4)), // alloc: setup, once per watch.
@@ -880,9 +879,8 @@ impl<S: Tell> Watch<S> {
         };
         let shared = Owned::new(shared);
         // SAFETY: a NUL-terminated path; the string is released in `Drop`.
-        let cookie_string = unsafe {
-            (fw.string_create_with_file_system_representation)(core::ptr::null(), c_path.as_ptr().cast())
-        };
+        let cookie_string =
+            unsafe { (fw.string_create_with_file_system_representation)(core::ptr::null(), c_path.as_ptr().cast()) };
         if cookie_string.is_null() {
             _ = std::fs::remove_dir_all(&shared.get().cookies);
             return Err(io::Error::other("CoreFoundation made no string of the cookies' path"));
@@ -895,14 +893,7 @@ impl<S: Tell> Watch<S> {
             _ = std::fs::remove_dir_all(&shared.get().cookies);
             return Err(io::Error::other("libdispatch made no queue"));
         }
-        Ok(Watch {
-            fw,
-            shared,
-            queue,
-            cookie_string,
-            stream: core::ptr::null_mut(),
-            c_path,
-        })
+        Ok(Watch { fw, shared, queue, cookie_string, stream: core::ptr::null_mut(), c_path })
     }
 
     pub(crate) fn is_running(&self) -> bool {
@@ -956,20 +947,17 @@ impl<S: Tell> Watch<S> {
         let (from, whole) = match since {
             Cursor::FsEvents { event, volume: of } if of == volume && event <= now => (event, None),
             Cursor::None => (now, Some(None)),
-            Cursor::FsEvents { .. } | Cursor::Usn { .. } | Cursor::Sim { .. } => {
-                (now, Some(Some(Lost::Reset)))
-            }
+            Cursor::FsEvents { .. } | Cursor::Usn { .. } | Cursor::Sim { .. } => (now, Some(Some(Lost::Reset))),
         };
         let batch = whole.map(|whole| Journaled {
             files: Vec::new(), // alloc: none, an empty vector.
-            lost: Vec::new(), // alloc: none, an empty vector.
+            lost: Vec::new(),  // alloc: none, an empty vector.
             whole,
             itself: false,
             cursor: Cursor::FsEvents { event: now, volume },
             caught_up: false,
         });
-        let journal =
-            Journal { volume, from, last: AtomicU64::new(from), caught_up: AtomicBool::new(false) };
+        let journal = Journal { volume, from, last: AtomicU64::new(from), caught_up: AtomicBool::new(false) };
         let before = || {
             if let Some(batch) = batch {
                 first(batch);
@@ -986,8 +974,7 @@ impl<S: Tell> Watch<S> {
         }
         // SAFETY: no stream runs, checked above.
         let Shared { root: real_root, real_dir, .. } = unsafe { self.shared.get_mut() };
-        let resolved =
-            c_string(root, &mut self.c_path).and_then(|()| realpath(&self.c_path, real_root));
+        let resolved = c_string(root, &mut self.c_path).and_then(|()| realpath(&self.c_path, real_root));
         resolved.map_err(|error| {
             // alloc: an error path.
             io::Error::new(error.kind(), format!("watching under {}: {error}", root.display()))
@@ -1006,14 +993,7 @@ impl<S: Tell> Watch<S> {
 
     /// The stream of `shared.real_dir` and the cookies from `since`, `before` run once it is
     /// made, just before it starts.
-    fn open(
-        &mut self,
-        dir: DirName,
-        tag: Tag,
-        since: u64,
-        mode: Mode,
-        before: impl FnOnce(),
-    ) -> io::Result<()> {
+    fn open(&mut self, dir: DirName, tag: Tag, since: u64, mode: Mode, before: impl FnOnce()) -> io::Result<()> {
         let failed = |shared: &Shared<S>, why: &str| {
             // alloc: an error path.
             io::Error::other(format!("watching {}: {why}", shared.real_dir.display()))
@@ -1037,10 +1017,7 @@ impl<S: Tell> Watch<S> {
         // SAFETY: a NUL-terminated path; the string is released below.
         let fw = self.fw;
         let dir_string = unsafe {
-            (fw.string_create_with_file_system_representation)(
-                core::ptr::null(),
-                self.c_path.as_ptr().cast(),
-            )
+            (fw.string_create_with_file_system_representation)(core::ptr::null(), self.c_path.as_ptr().cast())
         };
         if dir_string.is_null() {
             return Err(failed(self.shared.get(), "CoreFoundation made no string of the path"));
@@ -1054,21 +1031,14 @@ impl<S: Tell> Watch<S> {
         };
         // SAFETY: `count` CFStrings of `strings`, retained by the array with the callbacks of
         // CF types.
-        let paths = unsafe {
-            (fw.array_create)(core::ptr::null(), strings.as_ptr(), count, fw.type_array_callbacks)
-        };
+        let paths = unsafe { (fw.array_create)(core::ptr::null(), strings.as_ptr(), count, fw.type_array_callbacks) };
         // SAFETY: made above, released once; the array holds its own reference.
         unsafe { (fw.release)(dir_string) };
         if paths.is_null() {
             return Err(failed(self.shared.get(), "CoreFoundation made no array of the path"));
         }
-        let context = Context {
-            version: 0,
-            info: self.shared.as_ptr().cast(),
-            retain: None,
-            release: None,
-            describe: None,
-        };
+        let context =
+            Context { version: 0, info: self.shared.as_ptr().cast(), retain: None, release: None, describe: None };
         // SAFETY: the context is copied by the call; the `Shared` it names is `Owned`'s, at an
         // address of its own, freed only after `Drop` or `stop` has run the stream's last
         // callback, however the watch moves.
@@ -1093,10 +1063,7 @@ impl<S: Tell> Watch<S> {
         // The journal's first-batch callback can unwind before the watch owns the stream.
         let mut pending = PendingStream { fw, stream };
         if let Some(set_exclusions) = fw.stream_set_exclusion_paths {
-            let excluded = collect_exclusion_paths(
-                &self.shared.get().real_dir,
-                &self.shared.get().cookies,
-            );
+            let excluded = collect_exclusion_paths(&self.shared.get().real_dir, &self.shared.get().cookies);
             self.apply_exclusion_paths(set_exclusions, stream, &excluded);
         }
         before();
@@ -1148,10 +1115,7 @@ impl<S: Tell> Watch<S> {
             let Some(slot) = strings.values.get_mut(count) else { break };
             // SAFETY: `self.c_path` is NUL-terminated; the returned CFString is released below.
             let s = unsafe {
-                (self.fw.string_create_with_file_system_representation)(
-                    core::ptr::null(),
-                    self.c_path.as_ptr().cast(),
-                )
+                (self.fw.string_create_with_file_system_representation)(core::ptr::null(), self.c_path.as_ptr().cast())
             };
             if !s.is_null() {
                 *slot = s;
@@ -1162,12 +1126,7 @@ impl<S: Tell> Watch<S> {
             let Ok(count) = CFIndex::try_from(count) else { return };
             // SAFETY: `count` valid CFStrings retained by `CFArrayCreate` using `kCFTypeArrayCallBacks`.
             let array = unsafe {
-                (self.fw.array_create)(
-                    core::ptr::null(),
-                    strings.values.as_ptr(),
-                    count,
-                    self.fw.type_array_callbacks,
-                )
+                (self.fw.array_create)(core::ptr::null(), strings.values.as_ptr(), count, self.fw.type_array_callbacks)
             };
             if !array.is_null() {
                 // SAFETY: `stream` is not yet started and `array` is a valid CFArray of CFStrings.
@@ -1272,11 +1231,7 @@ const MAX_FSEVENTS_EXCLUSIONS: usize = 8;
 ///
 /// Invariant: never excludes `cookies` or any ancestor of `cookies` so sync-cookie flushes always
 /// arrive.
-fn push_exclusion_if_safe(
-    out: &mut FixedVec<PathBuf, MAX_FSEVENTS_EXCLUSIONS>,
-    cookies: &Path,
-    candidate: PathBuf,
-) {
+fn push_exclusion_if_safe(out: &mut FixedVec<PathBuf, MAX_FSEVENTS_EXCLUSIONS>, cookies: &Path, candidate: PathBuf) {
     if out.len() >= MAX_FSEVENTS_EXCLUSIONS {
         return;
     }
@@ -1476,8 +1431,7 @@ fn changed<S: Tell>(shared: &Shared<S>, flags: &[u32], paths: &[*const c_char], 
 
 /// `name` lost for `why`, once.
 fn lose(heard: &mut Heard, name: Span, why: Lost) {
-    let seen =
-        heard.lost.iter().any(|&(it, was, _)| was == why && heard.str(it) == heard.str(name));
+    let seen = heard.lost.iter().any(|&(it, was, _)| was == why && heard.str(it) == heard.str(name));
     if !seen {
         let order = heard.lost.len();
         heard.lost.push((name, why, order));
@@ -1651,12 +1605,11 @@ mod tests {
     };
 
     use super::{
-        COOKIE_AREA, CORE_FOUNDATION, Frameworks, MAX_FSEVENTS_EXCLUSIONS, Started, Traced,
-        Watch, after_place, collect_exclusion_paths, fseventsd_keeps, is_under, open,
-        owner_is_dead, started, sweep_dead, symbol,
+        COOKIE_AREA, CORE_FOUNDATION, Frameworks, MAX_FSEVENTS_EXCLUSIONS, Started, Traced, Watch, after_place,
+        collect_exclusion_paths, fseventsd_keeps, is_under, open, owner_is_dead, started, sweep_dead, symbol,
     };
-    use crate::{ok, some};
     use crate::{Completion, Cursor, DirName, Done, FileName, Journaled, Lost, Tag};
+    use crate::{ok, some};
 
     /// The sweep of dead owners' cookie folders against the real kernel: this process's folder
     /// (its pid and its start) is kept; the same pid named with another start (a reused pid's
@@ -1767,9 +1720,7 @@ mod tests {
             ok(std::fs::write(root.join(file), b"fn f() {}"));
             while let Ok(completion) = heard.recv_timeout(Duration::from_millis(100)) {
                 assert_eq!(completion.tag, tag);
-                let Done::Changed { files: batch, .. } = completion.done else {
-                    panic!("{:?}", completion.done)
-                };
+                let Done::Changed { files: batch, .. } = completion.done else { panic!("{:?}", completion.done) };
                 let unique: BTreeSet<_> = batch.iter().cloned().collect();
                 assert_eq!(unique.len(), batch.len(), "a name twice in one batch: {batch:?}");
                 let mut sorted = batch.clone();
@@ -1881,13 +1832,7 @@ mod tests {
     }
 
     /// [`Watch::journal`], with the first batch it hands over.
-    fn journal(
-        watch: &mut Watch<Sink>,
-        root: &Path,
-        dir: &FileName,
-        since: Cursor,
-        tag: Tag,
-    ) -> Option<Journaled> {
+    fn journal(watch: &mut Watch<Sink>, root: &Path, dir: &FileName, since: Cursor, tag: Tag) -> Option<Journaled> {
         let mut first = None;
         ok(watch.journal(root, DirName::Named(dir.clone()), since, tag, |it| first = Some(it)));
         first
@@ -2036,7 +1981,10 @@ mod tests {
         assert!(first.is_none(), "resumed: no first batch");
         let batches = until_caught_up(&heard, Tag(2));
         watch.stop(|_| {});
-        evidence.push_str(&format!("\n  the resumed stream heard:{}\n  its batches: {batches:?}", traced(&watch.take_trace())));
+        evidence.push_str(&format!(
+            "\n  the resumed stream heard:{}\n  its batches: {batches:?}",
+            traced(&watch.take_trace())
+        ));
         // The history, told up to and with the batch of HistoryDone, which may hold some of it.
         let (done, history) = some(batches.split_last());
         assert!(done.caught_up && history.iter().all(|it| !it.caught_up), "{evidence}");
@@ -2143,9 +2091,7 @@ mod tests {
     }
 
     fn check_resume(case: &JournalCase<'_>) {
-        blaze_sim::check(blaze_sim::Config::cases(500), |tape| {
-            model_resume(tape, case, ResumePlant::None)
-        });
+        blaze_sim::check(blaze_sim::Config::cases(500), |tape| model_resume(tape, case, ResumePlant::None));
     }
 
     mod a_journal_resumed_with_nothing_changed_beneath_it_tells_nothing_from_before_its_place {
@@ -2300,19 +2246,39 @@ mod tests {
     /// Control: FullHistory's chunk told whole is caught, on a fixed case and on drawn ones.
     #[test]
     fn the_oracle_catches_a_resume_that_tells_the_chunk_before_its_place() {
-        blaze_sim::control(blaze_sim::Config::cases(4000), ResumePlant::None, ResumePlant::Unfiltered, "told again", |tape, plant| {
-            model_resume(tape, &STILL, plant)
-        });
-        blaze_sim::control(blaze_sim::Config::cases(4000), ResumePlant::None, ResumePlant::Unfiltered, "told again", drawn_resume);
+        blaze_sim::control(
+            blaze_sim::Config::cases(4000),
+            ResumePlant::None,
+            ResumePlant::Unfiltered,
+            "told again",
+            |tape, plant| model_resume(tape, &STILL, plant),
+        );
+        blaze_sim::control(
+            blaze_sim::Config::cases(4000),
+            ResumePlant::None,
+            ResumePlant::Unfiltered,
+            "told again",
+            drawn_resume,
+        );
     }
 
     /// Control: a place read before the last write seen was heard (the lag) is caught.
     #[test]
     fn the_oracle_catches_a_place_taken_before_the_last_write_was_heard() {
-        blaze_sim::control(blaze_sim::Config::cases(4000), ResumePlant::None, ResumePlant::CursorLags, "told again", |tape, plant| {
-            model_resume(tape, &SIBLING, plant)
-        });
-        blaze_sim::control(blaze_sim::Config::cases(4000), ResumePlant::None, ResumePlant::CursorLags, "told again", drawn_resume);
+        blaze_sim::control(
+            blaze_sim::Config::cases(4000),
+            ResumePlant::None,
+            ResumePlant::CursorLags,
+            "told again",
+            |tape, plant| model_resume(tape, &SIBLING, plant),
+        );
+        blaze_sim::control(
+            blaze_sim::Config::cases(4000),
+            ResumePlant::None,
+            ResumePlant::CursorLags,
+            "told again",
+            drawn_resume,
+        );
     }
 
     #[test]

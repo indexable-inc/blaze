@@ -136,13 +136,16 @@ impl<const N: usize> ErrorTrail<N> {
         let rows = self.prefix(self.top)?;
         let entry = rows.get(index)?.as_ref()?;
         let (fields, children) = Self::ends(rows.get(..index)?);
-        Some((entry.id, TrailFrame {
-            parent: entry.parent,
-            children: self.children.get(children..entry.children_end)?,
-            location: entry.location,
-            operation: entry.operation,
-            fields: self.fields.get(fields..entry.fields_end)?,
-        }))
+        Some((
+            entry.id,
+            TrailFrame {
+                parent: entry.parent,
+                children: self.children.get(children..entry.children_end)?,
+                location: entry.location,
+                operation: entry.operation,
+                fields: self.fields.get(fields..entry.fields_end)?,
+            },
+        ))
     }
 
     pub fn frame(&self, id: TrailId) -> Option<TrailFrame<'_>> {
@@ -195,9 +198,7 @@ impl<const N: usize> ErrorTrail<N> {
             return Err(TrailError::ChildrenFull);
         }
         values.copy_from_slice(fields);
-        *slot = Some(Entry {
-            id, parent, location: Location::caller(), operation, fields_end, children_end,
-        });
+        *slot = Some(Entry { id, parent, location: Location::caller(), operation, fields_end, children_end });
         self.issued = id.0;
         self.top = TrailCheckpoint { len, last: id, ..self.top };
         Ok(id)

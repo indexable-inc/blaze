@@ -17,8 +17,7 @@ use blaze_sys::windows::{
     Bool, Handle,
     foundation::{DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle},
     threading::{
-        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
-        GetCurrentProcess, GetProcessId,
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetProcessId,
     },
 };
 
@@ -44,19 +43,12 @@ pub(super) fn launch(warm: &Confined, n: u64) -> io::Result<Launched> {
     let (control, child_control) = process::pipe(false, n, "warm-in")?;
     let (answers, child_answers) = process::pipe(true, n, "warm-out")?;
     let stderr = driver_stderr()?;
-    let inherited = [
-        handle_of(&child_control),
-        handle_of(&child_answers),
-        stderr.as_ref().map_or(Handle::NULL, handle_of),
-    ];
+    let inherited =
+        [handle_of(&child_control), handle_of(&child_answers), stderr.as_ref().map_or(Handle::NULL, handle_of)];
     let count = if stderr.is_some() { 3 } else { 2 };
     let handles = inherited.get(..count).ok_or_else(|| io::Error::other("bad handle count"))?;
-    let launch = Launch {
-        program: &warm.program,
-        args: warm.args.as_slice(),
-        env: warm.env.as_slice(),
-        dir: &warm.dir,
-    };
+    let launch =
+        Launch { program: &warm.program, args: warm.args.as_slice(), env: warm.env.as_slice(), dir: &warm.dir };
     let flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
     let (process, thread) = process::create(&launch, inherited, handles, flags)?;
     drop(thread);
@@ -78,15 +70,7 @@ fn driver_stderr() -> io::Result<Option<OwnedHandle>> {
     // SAFETY: this process's own handle of its standard error, which std keeps open for the
     // process's life, copied into this process.
     sys::check(unsafe {
-        DuplicateHandle(
-            GetCurrentProcess(),
-            own,
-            GetCurrentProcess(),
-            &mut copy,
-            0,
-            Bool::TRUE,
-            DUPLICATE_SAME_ACCESS,
-        )
+        DuplicateHandle(GetCurrentProcess(), own, GetCurrentProcess(), &mut copy, 0, Bool::TRUE, DUPLICATE_SAME_ACCESS)
     })?;
     sys::owned(copy).map(Some)
 }
@@ -225,12 +209,9 @@ pub(super) fn hand(
         )
     };
     let job = process::job(command.memory).map_err(handing)?;
-    let Standard { stdin, stdout, stderr, theirs } =
-        process::standard(&command, n).map_err(handing)?;
-    let mut remote = Remote {
-        launcher: handle_of(launcher),
-        handed: Handed { run, stdin: 0, stdout: 0, stderr: 0, job: 0 },
-    };
+    let Standard { stdin, stdout, stderr, theirs } = process::standard(&command, n).map_err(handing)?;
+    let mut remote =
+        Remote { launcher: handle_of(launcher), handed: Handed { run, stdin: 0, stdout: 0, stderr: 0, job: 0 } };
     let [child_stdin, child_stdout, child_stderr] = &theirs;
     remote.handed.stdin = remote.give(child_stdin, true).map_err(handing)?;
     remote.handed.stdout = remote.give(child_stdout, true).map_err(handing)?;
@@ -243,10 +224,7 @@ pub(super) fn hand(
     if let Err(why) = confine.hand(&command, &scratch, &remote.handed, &mut frame.0, Alloc::global()) {
         dirs.remove(scratch);
         // alloc: an error path.
-        return Err(io::Error::other(format!(
-            "{}: no sandbox can be made here: {why}",
-            command.program.display()
-        )));
+        return Err(io::Error::other(format!("{}: no sandbox can be made here: {why}", command.program.display())));
     }
     Ok(Handing {
         job,

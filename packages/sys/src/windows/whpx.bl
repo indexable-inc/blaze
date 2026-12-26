@@ -210,24 +210,13 @@ unsafe extern "system" {
     ) -> HRESULT;
 
     /// `WHvUnmapGpaRange` (`WinHvPlatform.h`).
-    pub fn WHvUnmapGpaRange(
-        partition: WHV_PARTITION_HANDLE,
-        guestaddress: u64,
-        sizeinbytes: u64,
-    ) -> HRESULT;
+    pub fn WHvUnmapGpaRange(partition: WHV_PARTITION_HANDLE, guestaddress: u64, sizeinbytes: u64) -> HRESULT;
 
     /// `WHvCreateVirtualProcessor` (`WinHvPlatform.h`).
-    pub fn WHvCreateVirtualProcessor(
-        partition: WHV_PARTITION_HANDLE,
-        vpindex: u32,
-        flags: u32,
-    ) -> HRESULT;
+    pub fn WHvCreateVirtualProcessor(partition: WHV_PARTITION_HANDLE, vpindex: u32, flags: u32) -> HRESULT;
 
     /// `WHvDeleteVirtualProcessor` (`WinHvPlatform.h`).
-    pub fn WHvDeleteVirtualProcessor(
-        partition: WHV_PARTITION_HANDLE,
-        vpindex: u32,
-    ) -> HRESULT;
+    pub fn WHvDeleteVirtualProcessor(partition: WHV_PARTITION_HANDLE, vpindex: u32) -> HRESULT;
 
     /// `WHvRunVirtualProcessor` (`WinHvPlatform.h`).
     pub fn WHvRunVirtualProcessor(
@@ -330,9 +319,7 @@ impl AnonymousPrivateGuestRam {
         }
         // SAFETY: null base address allocates a brand-new private anonymous `PAGE_READWRITE`
         // region owned exclusively by the returned `AnonymousPrivateGuestRam`.
-        let ptr = unsafe {
-            VirtualAlloc(core::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
-        };
+        let ptr = unsafe { VirtualAlloc(core::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
         let Some(base) = NonNull::new(ptr) else {
             return Err(WhvError::Os(WinError::last()));
         };
@@ -472,9 +459,7 @@ impl WhvPartition {
         // SAFETY: validation proves aligned, nonwrapping ranges inside the live
         // allocation and GPA space. The caller preserves backing and excludes
         // conflicting host borrows through unmap or partition deletion.
-        check_hr(unsafe {
-            WHvMapGpaRange(self.0, src.cast(), guest_address, size_in_bytes, flags.bits())
-        })
+        check_hr(unsafe { WHvMapGpaRange(self.0, src.cast(), guest_address, size_in_bytes, flags.bits()) })
     }
 
     /// Unmaps `[guest_address .. guest_address + size_in_bytes)` from the partition's GPA space.
@@ -535,12 +520,7 @@ impl WhvVirtualProcessor<'_> {
         // 16-aligned output spans the native context and remains exclusively
         // writable for the call. Mappers guarantee guest memory access.
         check_hr(unsafe {
-            WHvRunVirtualProcessor(
-                self.partition.0,
-                self.vp_index,
-                core::ptr::from_mut(exit).cast(),
-                size,
-            )
+            WHvRunVirtualProcessor(self.partition.0, self.vp_index, core::ptr::from_mut(exit).cast(), size)
         })
     }
 
@@ -563,13 +543,7 @@ impl WhvVirtualProcessor<'_> {
         // SAFETY: live VP, count readable names and count disjoint, exclusively
         // writable 16-aligned union slots, all borrowed for the synchronous call.
         check_hr(unsafe {
-            WHvGetVirtualProcessorRegisters(
-                self.partition.0,
-                self.vp_index,
-                names.as_ptr(),
-                count,
-                values.as_mut_ptr(),
-            )
+            WHvGetVirtualProcessorRegisters(self.partition.0, self.vp_index, names.as_ptr(), count, values.as_mut_ptr())
         })
     }
 
@@ -593,13 +567,7 @@ impl WhvVirtualProcessor<'_> {
         // for this call. All constructors initialize Reg128, so even a
         // full-width register selected by a caller has 16 initialized bytes.
         check_hr(unsafe {
-            WHvSetVirtualProcessorRegisters(
-                self.partition.0,
-                self.vp_index,
-                names.as_ptr(),
-                count,
-                values.as_ptr(),
-            )
+            WHvSetVirtualProcessorRegisters(self.partition.0, self.vp_index, names.as_ptr(), count, values.as_ptr())
         })
     }
 

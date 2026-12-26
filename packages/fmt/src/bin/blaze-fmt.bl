@@ -15,8 +15,7 @@ fn main() {
     let args = match normalize_fmt_args(std::env::args_os()) {
         Ok(args) => args,
         Err(bad) => {
-            writeln!(std::io::stderr(), "blaze-fmt: non-UTF-8 argument {bad:?}")
-                .unwrap_or_default();
+            writeln!(std::io::stderr(), "blaze-fmt: non-UTF-8 argument {bad:?}").unwrap_or_default();
             std::process::exit(2);
         }
     };
@@ -37,14 +36,8 @@ mod tests {
     #[test]
     fn direct_and_forwarded_args_agree() -> Result<(), OsString> {
         let expected = ["--check", "src/lib.rs"];
-        assert_eq!(
-            normalize(&["blaze-fmt", "--check", "src/lib.rs"])?,
-            expected
-        );
-        assert_eq!(
-            normalize(&["blaze-fmt", "fmt", "--check", "src/lib.rs"])?,
-            expected
-        );
+        assert_eq!(normalize(&["blaze-fmt", "--check", "src/lib.rs"])?, expected);
+        assert_eq!(normalize(&["blaze-fmt", "fmt", "--check", "src/lib.rs"])?, expected);
         assert!(normalize(&["blaze-fmt"])?.is_empty());
         assert!(normalize(&["blaze-fmt", "fmt"])?.is_empty());
         Ok(())
@@ -53,10 +46,7 @@ mod tests {
     #[test]
     fn only_one_leading_fmt_is_consumed() -> Result<(), OsString> {
         assert_eq!(normalize(&["blaze-fmt", "fmt", "fmt"])?, ["fmt"]);
-        assert_eq!(
-            normalize(&["blaze-fmt", "-p", "fmt", "--", "fmt"])?,
-            ["-p", "fmt", "--", "fmt"]
-        );
+        assert_eq!(normalize(&["blaze-fmt", "-p", "fmt", "--", "fmt"])?, ["-p", "fmt", "--", "fmt"]);
         Ok(())
     }
 
@@ -66,11 +56,7 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
 
         let bad = OsString::from_vec(vec![0xff]);
-        let args = [
-            OsString::from("blaze-fmt"),
-            OsString::from("fmt"),
-            bad.clone(),
-        ];
+        let args = [OsString::from("blaze-fmt"), OsString::from("fmt"), bad.clone()];
         assert_eq!(normalize_fmt_args(args.into_iter()), Err(bad));
     }
 }

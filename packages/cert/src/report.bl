@@ -5,9 +5,7 @@ use crate::guarded::{Guarded, format_into, format_scratch, guard};
 
 use crate::bv_lrat::{BvBuilder, BvCounterexample, BvOpts, BvVerdict, PredId, prove_bv};
 use crate::coind_cegis::{CoindVerdict, TransitionSystem, prove_coinductive_invariant};
-use crate::pcc::{
-    EffectManifest, VerifiedArtifact, seal_bitvec_lrat, serialize_envelope, verify_pcc_envelope,
-};
+use crate::pcc::{EffectManifest, VerifiedArtifact, seal_bitvec_lrat, serialize_envelope, verify_pcc_envelope};
 
 #[inline]
 pub(crate) fn and_all(b: &mut BvBuilder<'_>, preds: &[PredId]) -> PredId {
@@ -24,9 +22,8 @@ pub(crate) fn lookup_bv(ce: &BvCounterexample<'_>, name: &str) -> Option<u64> {
 }
 
 // These strings move directly into the report fields consumed by blaze-tool-prove.
-pub(crate) fn format_counterexample<'a>(
-    counterexample: &BvCounterexample<'_>,
-) -> Guarded<'a, String> using alloc: Alloc<'a> {
+pub(crate) fn format_counterexample<'a>(counterexample: &BvCounterexample<'_>) -> Guarded<'a, String>
+using alloc: Alloc<'a> {
     let mut out = guard(String::new(), alloc);
     for (name, width, value) in counterexample.bv_values.as_slice() {
         if !out.is_empty() {

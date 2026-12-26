@@ -103,11 +103,7 @@ pub fn mascot_vs(vid: VertexIndex, mf: &MascotFrame, verts: &[MascotVertex]) -> 
     let p = to_u32(v.pos.w.max(0.0).min(23.0));
     let q = vec4(v.pos.x, v.pos.y, v.pos.z, 1.0);
     let base = p * 3u32;
-    let c = vec3(
-        dot(mf.parts.read(base), q),
-        dot(mf.parts.read(base + 1u32), q),
-        dot(mf.parts.read(base + 2u32), q),
-    );
+    let c = vec3(dot(mf.parts.read(base), q), dot(mf.parts.read(base + 1u32), q), dot(mf.parts.read(base + 2u32), q));
     let n0 = face_normal(v.info.x.min(5u32));
     let n = vec3(
         dot(mf.normals.read(base).xyz(), n0),
@@ -171,10 +167,7 @@ pub struct QuadV {
 pub fn mascot_quad_vs(vid: VertexIndex, frame: &Frame, quad: &MascotQuad) -> QuadV {
     let c = crate::harness::corner_uv(vid.get());
     let pt = quad.rect.xy() + c * quad.rect.zw();
-    QuadV {
-        pos: Position(crate::harness::clip_pos(pt, frame)),
-        uv: c,
-    }
+    QuadV { pos: Position(crate::harness::clip_pos(pt, frame)), uv: c }
 }
 
 /// Premultiplied: the picture as it is, the shadow a soft ellipse darkest under the feet.

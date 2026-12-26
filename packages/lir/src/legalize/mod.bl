@@ -24,12 +24,12 @@
 
 use core::fmt;
 
+use crate::{GuardedVec, guard_vec};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{Alloc, AllocFailure, cap};
-use crate::{GuardedVec, guard_vec};
 
 use crate::{
-    Func, Op, Ty, View, VerifyError,
+    Func, Op, Ty, VerifyError, View,
     flags::{FloatCond, IntCond},
     func::{Block, Conv, Ext, MemAttrsRec, NONE, ParamKind, ParamRec, RefId, RefKind, RefRec, SigId, SigRec},
     op::{Field, Layout},
@@ -38,8 +38,8 @@ use crate::{
 };
 
 mod half;
-mod quad;
 mod parts;
+mod quad;
 pub use parts::VectorTarget;
 mod vector;
 
@@ -140,7 +140,9 @@ impl core::error::Error for LegalizeError {
             Self::Full { table: TableFailure::Allocation { cause, .. } } => Some(cause),
             Self::Verify(error) => Some(error),
             Self::Full { table: TableFailure::Limit(_) }
-            | Self::NoRoutine(_) | Self::Scalable | Self::Refused { .. } => None,
+            | Self::NoRoutine(_)
+            | Self::Scalable
+            | Self::Refused { .. } => None,
         }
     }
 }
@@ -616,9 +618,9 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
                                 self.push_word(value);
                             }
                         }
-                        Field::Offset | Field::Rmw | Field::Ref | Field::Sig | Field::Slot
-                        | Field::Intrinsic | Field::Asm | Field::Block | Field::Target | Field::Values
-                        | Field::Blocks | Field::Mask | Field::Const | Field::Cases => {
+                        Field::Offset | Field::Rmw | Field::Ref | Field::Sig | Field::Slot | Field::Intrinsic
+                        | Field::Asm | Field::Block | Field::Target | Field::Values | Field::Blocks | Field::Mask
+                        | Field::Const | Field::Cases => {
                             self.bad_layout = Some("unexpected plain operation operand layout");
                             return NONE;
                         }
@@ -720,7 +722,11 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
         let Ok(count) = u16::try_from(params.len()) else { return Err(full) };
         let rec = |ty: Ty| ParamRec { facts: 0, ty: ty.0, ext: Ext::None.to_byte(), kind: ParamKind::Value.to_byte() };
         for (row, have) in self.func.sigs.iter().enumerate() {
-            if have.conv != Conv::C.to_byte() || have.bits != 0 || usize::from(have.params) != params.len() || have.rets != 1 {
+            if have.conv != Conv::C.to_byte()
+                || have.bits != 0
+                || usize::from(have.params) != params.len()
+                || have.rets != 1
+            {
                 continue;
             }
             let recs = self.func.sig_params.get(crate::index(have.first)..).ok_or(full)?;
@@ -732,19 +738,14 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
             }
         }
         let Ok(row) = u32::try_from(self.func.sigs.len()) else { return Err(LegalizeError::full("signatures")) };
-        let Ok(first) = u32::try_from(self.func.sig_params.len()) else { return Err(LegalizeError::full("signature parameters")) };
+        let Ok(first) = u32::try_from(self.func.sig_params.len()) else {
+            return Err(LegalizeError::full("signature parameters"))
+        };
         for &ty in params {
             self.func.sig_params.push(rec(ty));
         }
         self.func.sig_params.push(rec(ret));
-        self.func.sigs.push(SigRec {
-            first,
-            params: count,
-            rets: 1,
-            conv: Conv::C.to_byte(),
-            bits: 0,
-            pad: [0; 2],
-        });
+        self.func.sigs.push(SigRec { first, params: count, rets: 1, conv: Conv::C.to_byte(), bits: 0, pad: [0; 2] });
         Ok(SigId(row))
     }
 
@@ -787,7 +788,10 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
         if let Form::Compound = ty.form() {
             for &member in view.members(ty) {
                 if Ty(member).is_vector() {
-                    return Err(self.refuse(inst, "a result holding a vector among several (an overflow operation on vectors, a call's results)"));
+                    return Err(self.refuse(
+                        inst,
+                        "a result holding a vector among several (an overflow operation on vectors, a call's results)",
+                    ));
                 }
             }
         }
@@ -806,13 +810,17 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
         let first = |k: usize| self.ty_of(self.word(inst, k)).is_vector();
         use vector::Lowering;
         match vector::lowering(op) {
-            Lowering::Extract | Lowering::Bitmask | Lowering::Bitcast | Lowering::Store
-            | Lowering::Conditional | Lowering::Reduce(_) => first(0),
+            Lowering::Extract
+            | Lowering::Bitmask
+            | Lowering::Bitcast
+            | Lowering::Store
+            | Lowering::Conditional
+            | Lowering::Reduce(_) => first(0),
             Lowering::Seeded(_) => first(1),
             Lowering::Asm => self.asm_reads_vector(inst),
-            Lowering::Uninit | Lowering::Vconst | Lowering::Splat | Lowering::Insert
-            | Lowering::Shuffle | Lowering::Swizzle | Lowering::Load | Lowering::Each
-            | Lowering::TargetIntrinsic | Lowering::Unsupported => false,
+            Lowering::Uninit | Lowering::Vconst | Lowering::Splat | Lowering::Insert | Lowering::Shuffle
+            | Lowering::Swizzle | Lowering::Load | Lowering::Each | Lowering::TargetIntrinsic
+            | Lowering::Unsupported => false,
         }
     }
 
@@ -847,9 +855,9 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
                     *args.get_mut(n).ok_or_else(unexpected)? = self.word(inst, k);
                     n += 1;
                 }
-                Field::Imm | Field::Offset | Field::Rmw | Field::Ref | Field::Sig | Field::Slot
-                | Field::Intrinsic | Field::Asm | Field::Block | Field::Target | Field::Values
-                | Field::Blocks | Field::Mask | Field::Const | Field::Cases => return Err(unexpected()),
+                Field::Imm | Field::Offset | Field::Rmw | Field::Ref | Field::Sig | Field::Slot | Field::Intrinsic
+                | Field::Asm | Field::Block | Field::Target | Field::Values | Field::Blocks | Field::Mask
+                | Field::Const | Field::Cases => return Err(unexpected()),
             }
         }
         if n == 0 {

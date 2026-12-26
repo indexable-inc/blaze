@@ -534,7 +534,13 @@ impl Member {
     /// One pass of a wait of `word` for `expected` in the weak world, ended also as `limit`
     /// says: `Some` where the wait returns; `None` where the step is used up and the thread
     /// sleeps still, or it was asked to look (its answer is in `looked`).
-    fn wait_weakly(&self, baton: &mut Baton, word: &dyn Real, expected: u32, limit: Limit) -> Result<Option<Woke>, Why> {
+    fn wait_weakly(
+        &self,
+        baton: &mut Baton,
+        word: &dyn Real,
+        expected: u32,
+        limit: Limit,
+    ) -> Result<Option<Woke>, Why> {
         let who = self.who;
         let Baton { ask, looked, weakly, .. } = baton;
         let Some(weakly) = weakly.as_mut() else {
@@ -651,8 +657,7 @@ impl Member {
                 let woke = weakly.step(who, word, |world, who, cell| world.wake(who, usize::from(pick), cell, false))?;
                 return Ok(woke > 0);
             }
-            let mut sleepers =
-                baton.asleep.iter().enumerate().filter(|(_, it)| it.1 == cell).map(|(at, _)| at);
+            let mut sleepers = baton.asleep.iter().enumerate().filter(|(_, it)| it.1 == cell).map(|(at, _)| at);
             let first = sleepers.clone().next();
             let Some(at) = sleepers.nth(usize::from(pick)).or(first) else {
                 return Ok(false);
@@ -761,9 +766,7 @@ fn start<'scope, 'env, T: Send + 'scope>(
         // alloc: Builder owns one std String for the thread name.
         .name(String::from(name))
         .spawn_scoped(scope, move || member.top(body))
-        .unwrap_or_else(|error| {
-            reject(format!("blaze_core::world::threads::two: starting {}: {error}", named(who)))
-        })
+        .unwrap_or_else(|error| reject(format!("blaze_core::world::threads::two: starting {}: {error}", named(who))))
 }
 
 /// The scheduler: waits for both threads to arrive, gives the steps of `schedule`, and says
@@ -1955,10 +1958,14 @@ mod tests {
     /// `Tests/Threads.lean`'s `slept`: a sleeper, and a waker that stores and then wakes.
     fn slept(schedule: &[Step]) -> (Ended<Woke>, Ended<bool>) {
         let word = AtomicU32::new(0);
-        two(schedule, || wait(&word, 0, false), || {
-            word.store(1, Ordering::SeqCst);
-            wake(&word)
-        })
+        two(
+            schedule,
+            || wait(&word, 0, false),
+            || {
+                word.store(1, Ordering::SeqCst);
+                wake(&word)
+            },
+        )
     }
 
     #[test]
@@ -1976,10 +1983,14 @@ mod tests {
     #[test]
     fn a_wake_before_the_store_is_lost() {
         let word = AtomicU32::new(0);
-        let (x, y) = two(&[B, A, B], || wait(&word, 0, false), || {
-            wake(&word);
-            word.store(1, Ordering::SeqCst);
-        });
+        let (x, y) = two(
+            &[B, A, B],
+            || wait(&word, 0, false),
+            || {
+                wake(&word);
+                word.store(1, Ordering::SeqCst);
+            },
+        );
         assert_eq!((x, y), (Ended::Asleep, Ended::Done(())));
     }
 
@@ -2069,7 +2080,9 @@ mod tests {
     /// The three clauses of `no_unpark_is_lost`, of one run's end.
     fn no_unpark_is_lost(timed: bool, parked: Ended<bool>, unparked: Ended<()>, word: u32) -> Result<(), String> {
         if matches!(unparked, Ended::Done(())) && parked == Ended::Asleep {
-            return Err(format!("{LOST}: the unparker returned and the parker sleeps with no wake coming (word {word:#x})"));
+            return Err(format!(
+                "{LOST}: the unparker returned and the parker sleeps with no wake coming (word {word:#x})"
+            ));
         }
         if let (Ended::Done(took), Ended::Done(())) = (parked, unparked) {
             let kept = (took && word == EMPTY) || (!took && timed && word == NOTIFIED);
@@ -2095,10 +2108,8 @@ mod tests {
     /// A drawn run of a park and an unpark: whether timed, and a schedule of up to 24 steps.
     fn drawn_park(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let timed = tape.coin("timed");
-        let schedule = tape.vec(0..=24, "schedule", |tape| Step {
-            second: tape.coin("second"),
-            pick: tape.int_in(0..=2u8, "pick"),
-        });
+        let schedule = tape
+            .vec(0..=24, "schedule", |tape| Step { second: tape.coin("second"), pick: tape.int_in(0..=2u8, "pick") });
         tape.note(format_args!("timed {timed} schedule {schedule:?}"));
         let parker: fn(&AtomicU32, bool) -> bool = match plant {
             Plant::None => park,
@@ -2160,10 +2171,14 @@ mod tests {
     fn a_thread_that_panics_fails_the_run() {
         let n = AtomicU32::new(0);
         let caught = catch_unwind(AssertUnwindSafe(|| {
-            two(&[B, A], || n.fetch_add(1, Ordering::SeqCst), || {
-                n.fetch_add(1, Ordering::SeqCst);
-                panic!("the second thread's own panic");
-            })
+            two(
+                &[B, A],
+                || n.fetch_add(1, Ordering::SeqCst),
+                || {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    panic!("the second thread's own panic");
+                },
+            )
         }));
         let payload = caught.expect_err("the second thread panicked");
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"the second thread's own panic"));
@@ -2281,10 +2296,14 @@ mod tests {
     fn a_wake_before_the_deadline_leaves_the_clock() {
         let word = AtomicU32::new(0);
         clock(&[ns(4)]);
-        let (x, y) = two(&[A, B, B, A], || wait_until(&word, 0, Some(ns(10))), || {
-            now();
-            wake(&word)
-        });
+        let (x, y) = two(
+            &[A, B, B, A],
+            || wait_until(&word, 0, Some(ns(10))),
+            || {
+                now();
+                wake(&word)
+            },
+        );
         assert_eq!((x, y), (Ended::Done(Woke::Woken), Ended::Done(true)));
         assert_eq!(time(), ns(4));
     }
@@ -2572,10 +2591,14 @@ mod tests {
     /// and whether it sleeps with the waker returned.
     fn slept_weakly(schedule: &[Step]) -> (bool, bool) {
         let word = AtomicU32::new(0);
-        let (x, y) = two_weak(schedule, || wait(&word, 0, false), || {
-            word.store(1, SeqCst);
-            wake(&word)
-        });
+        let (x, y) = two_weak(
+            schedule,
+            || wait(&word, 0, false),
+            || {
+                word.store(1, SeqCst);
+                wake(&word)
+            },
+        );
         (matches!(x, Ended::Done(_)), matches!((x, y), (Ended::Asleep, Ended::Done(_))))
     }
 
@@ -2593,10 +2616,14 @@ mod tests {
     #[test]
     fn a_wake_before_the_store_is_lost_weakly() {
         let word = AtomicU32::new(0);
-        let (x, y) = two_weak(&[B, A, B], || wait(&word, 0, false), || {
-            wake(&word);
-            word.store(1, SeqCst);
-        });
+        let (x, y) = two_weak(
+            &[B, A, B],
+            || wait(&word, 0, false),
+            || {
+                wake(&word);
+                word.store(1, SeqCst);
+            },
+        );
         assert_eq!((x, y), (Ended::Asleep, Ended::Done(())));
     }
 

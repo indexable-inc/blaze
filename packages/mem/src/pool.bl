@@ -33,7 +33,10 @@ use crate::{
     error::fail,
     region_column::RegionColumn,
     stack::{LinkTable, Stack},
-    sync::{abort, atomic::{AtomicU32, Ordering}},
+    sync::{
+        abort,
+        atomic::{AtomicU32, Ordering},
+    },
     tag,
 };
 
@@ -118,12 +121,11 @@ impl<T> Pool<T> {
             what: "a pool's slot reservation",
             wanted: crate::index(max),
         })?;
-        let batch_bytes =
-            crate::index(max_batches).checked_mul(mem::size_of::<Batch>()).ok_or(MemError::TooLarge {
-                tag,
-                what: "a pool's batch reservation",
-                wanted: crate::index(max_batches),
-            })?;
+        let batch_bytes = crate::index(max_batches).checked_mul(mem::size_of::<Batch>()).ok_or(MemError::TooLarge {
+            tag,
+            what: "a pool's batch reservation",
+            wanted: crate::index(max_batches),
+        })?;
         Ok(Pool {
             slots: Region::reserve(slot_bytes, tag)?,
             max,
@@ -178,11 +180,8 @@ impl<T> Pool<T> {
         let step = u32::try_from(Self::CARVE).unwrap_or_else(|_| abort());
         // SAFETY: this cursor uniquely dispenses slots in these two reservations.
         // Pool::new checked their capacities and CARVE and SIZE are positive.
-        let (start, end) = unsafe {
-            carve_committed(
-                &self.carved.0, step, self.max, &self.slots, Self::SIZE, &self.slot_links,
-            )
-        }?;
+        let (start, end) =
+            unsafe { carve_committed(&self.carved.0, step, self.max, &self.slots, Self::SIZE, &self.slot_links) }?;
         tag::allocated(self.tag, crate::index(end - start) * Self::SIZE);
         Ok((start, end - start))
     }
@@ -193,8 +192,12 @@ impl<T> Pool<T> {
         // positive step and stride and capacities checked in Pool::new.
         let (index, _) = unsafe {
             carve_committed(
-                &self.batches_carved.0, 1, self.max_batches, &self.batches,
-                mem::size_of::<Batch>(), &self.batch_links,
+                &self.batches_carved.0,
+                1,
+                self.max_batches,
+                &self.batches,
+                mem::size_of::<Batch>(),
+                &self.batch_links,
             )
         }?;
         Ok(index)
@@ -214,11 +217,7 @@ impl<T> Drop for Pool<T> {
 
 impl<T> fmt::Debug for Pool<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Pool")
-            .field("tag", &self.tag)
-            .field("max", &self.max)
-            .field("carved", &self.carved())
-            .finish()
+        f.debug_struct("Pool").field("tag", &self.tag).field("max", &self.max).field("carved", &self.carved()).finish()
     }
 }
 
@@ -439,10 +438,7 @@ impl<'p, T> Pooled<'p, T> {
     pub unsafe fn from_raw(pool: &'p Pool<T>, ptr: NonNull<T>) -> Pooled<'p, T> {
         let offset = ptr.as_ptr().addr().wrapping_sub(pool.slots.base().as_ptr().addr());
         let index = offset / Pool::<T>::SIZE;
-        assert!(
-            offset % Pool::<T>::SIZE == 0 && index < crate::index(pool.max),
-            "a pointer into another pool"
-        );
+        assert!(offset % Pool::<T>::SIZE == 0 && index < crate::index(pool.max), "a pointer into another pool");
         let index = u32::try_from(index).unwrap_or_else(|_| abort());
         Pooled { pool, index, ptr }
     }
@@ -653,9 +649,10 @@ impl<T> Clone for Shared<'_, T> {
         // Reject before incrementing: even racing clones suspended on the abort path
         // cannot wrap the count. This owner already keeps the slot alive.
         let owners = &self.counted().owners;
-        if owners.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            if n < MAX_OWNERS { Some(n + 1) } else { None }
-        }).is_err() {
+        if owners
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| if n < MAX_OWNERS { Some(n + 1) } else { None })
+            .is_err()
+        {
             abort();
         }
         Shared { pool: self.pool, index: self.index, ptr: self.ptr }
@@ -925,7 +922,9 @@ pub(crate) unsafe fn carve_committed(
 ) -> Result<(u32, u32), MemError> {
     debug_assert!(step != 0 && crate::index(max) <= slots.reserved() / stride);
     let (start, end) = claim_prepared(
-        cursor, step, max,
+        cursor,
+        step,
+        max,
         |end| {
             // The entire range fits in the reservation by construction.
             slots.ensure(crate::index(end) * stride)?;
@@ -972,9 +971,6 @@ fn claim_prepared<E>(
 
 impl<T> fmt::Debug for Limbo<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Limbo")
-            .field("tag", &self.pool.tag)
-            .field("held", &self.len())
-            .finish()
+        f.debug_struct("Limbo").field("tag", &self.pool.tag).field("held", &self.len()).finish()
     }
 }

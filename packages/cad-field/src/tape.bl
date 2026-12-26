@@ -49,12 +49,12 @@ use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::Planted;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, replace_linear};
 
-use crate::{Limits, idx, narrow, wide};
 use crate::error::{CompileError, DecodeError};
 use crate::level::Level;
 use crate::node::Digest;
 use crate::plant::CadPlant;
 use crate::profile::SEG_WIDTH;
+use crate::{Limits, idx, narrow, wide};
 
 /// An instruction's operation.
 #[repr(u8)]
@@ -208,9 +208,9 @@ impl Op {
             Op::Const | Op::PowConst => 1,
             Op::Row => 4,
             Op::BoxBound => 6,
-            Op::X | Op::Y | Op::Z | Op::Neg | Op::Abs | Op::Sqrt | Op::Square | Op::Sin | Op::Cos
-            | Op::Round | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Min | Op::Max | Op::Atan2
-            | Op::Select | Op::Path2 | Op::Grid3 => 0,
+            Op::X | Op::Y | Op::Z | Op::Neg | Op::Abs | Op::Sqrt | Op::Square | Op::Sin | Op::Cos | Op::Round
+            | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Min | Op::Max | Op::Atan2 | Op::Select | Op::Path2
+            | Op::Grid3 => 0,
         }
     }
 
@@ -438,7 +438,11 @@ impl<'a> Tape<'a> {
 
     /// The values of its `Const` instructions, in order.
     pub fn consts(&self) -> impl Iterator<Item = f64> + '_ {
-        self.buffers.instrs.iter().filter(|i| i.op == Op::Const).filter_map(|i| self.buffers.pool.get(idx(i.extra)).copied())
+        self.buffers
+            .instrs
+            .iter()
+            .filter(|i| i.op == Op::Const)
+            .filter_map(|i| self.buffers.pool.get(idx(i.extra)).copied())
     }
 
     /// Whether a `Const` instruction holds exactly `v`.
@@ -452,15 +456,19 @@ impl<'a> Tape<'a> {
     }
 
     /// [`Tape::encode`] through the plant seam.
-    pub fn encode_with(&self, out: &mut Vec<u8>, plant: impl Planted<CadPlant>) -> Result<(), blaze_own::AllocFailure> using alloc: Alloc<'_> {
+    pub fn encode_with(&self, out: &mut Vec<u8>, plant: impl Planted<CadPlant>) -> Result<(), blaze_own::AllocFailure>
+    using alloc: Alloc<'_> {
         let parts = Writes { aabb: true, pool: true, pool_as_f32: plant.has(CadPlant::EncodeConstsAsF32) };
         let start = out.len();
         let mut written = Ok(());
-        self.write(|bytes| {
-            if written.is_ok() {
-                written = with alloc = alloc { out.try_extend_from_slice(bytes) };
-            }
-        }, parts);
+        self.write(
+            |bytes| {
+                if written.is_ok() {
+                    written = with alloc = alloc { out.try_extend_from_slice(bytes) };
+                }
+            },
+            parts,
+        );
         if written.is_err() {
             out.truncate(start);
         }
@@ -478,7 +486,12 @@ impl<'a> Tape<'a> {
         };
         put(&[level, 0, 0, 0]);
         put(&self.root.to_le_bytes());
-        for n in [self.buffers.instrs.len(), self.buffers.pool.len(), self.buffers.tables.len(), self.buffers.data.len()] {
+        for n in [
+            self.buffers.instrs.len(),
+            self.buffers.pool.len(),
+            self.buffers.tables.len(),
+            self.buffers.data.len(),
+        ] {
             // Construction and decoding both limit every column to u32::MAX.
             put(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
         }
@@ -540,8 +553,12 @@ impl<'a> Tape<'a> {
         if u64::from(n) > most {
             return Err(DecodeError::TooLong { most });
         }
-        let need = wide(r.at) + 48 + u64::from(n) * wide(INSTR_BYTES)
-            + u64::from(np) * 8 + u64::from(nt) * 76 + u64::from(nd) * 8;
+        let need = wide(r.at)
+            + 48
+            + u64::from(n) * wide(INSTR_BYTES)
+            + u64::from(np) * 8
+            + u64::from(nt) * 76
+            + u64::from(nd) * 8;
         let have = wide(bytes.len());
         if need > have {
             return Err(DecodeError::Short { need, have });
@@ -593,9 +610,15 @@ impl<'a> Tape<'a> {
                 extra == 0
             };
             if !ok_extra {
-                return Err(if op.table() { DecodeError::Table { at: u64::from(at) } } else { DecodeError::Pool { at: u64::from(at) } });
+                return Err(if op.table() {
+                    DecodeError::Table { at: u64::from(at) }
+                } else {
+                    DecodeError::Pool { at: u64::from(at) }
+                });
             }
-            with alloc = alloc { instrs.try_push(Instr { op, args, extra }).map_err(|err| DecodeError::Alloc(err.why))? };
+            with alloc = alloc {
+                instrs.try_push(Instr { op, args, extra }).map_err(|err| DecodeError::Alloc(err.why))?
+            };
         }
         let pool_start = wide(r.at);
         let mut pool = with alloc = alloc { crate::work_vec::<f64>(idx(np)).map_err(DecodeError::Alloc)? };
@@ -647,7 +670,9 @@ impl<'a> Tape<'a> {
             if [p, q, s] != [0, 0, 0] || !shaped {
                 return Err(DecodeError::Table { at: u64::from(at) });
             }
-            with alloc = alloc { tables.try_push(Table { kind, head, start, len }).map_err(|err| DecodeError::Alloc(err.why))? };
+            with alloc = alloc {
+                tables.try_push(Table { kind, head, start, len }).map_err(|err| DecodeError::Alloc(err.why))?
+            };
         }
         if next_row != nd {
             return Err(DecodeError::Table { at: u64::from(nt) });
@@ -662,8 +687,8 @@ impl<'a> Tape<'a> {
             }
             // Infinite scalar constants encode empty fields and their negations.
             if i.op != Op::Const && i.op.pool() != 0 {
-                let values = pool.get(idx(i.extra)..).and_then(|tail| tail.get(..i.op.pool()))
-                    .ok_or(DecodeError::Pool { at })?;
+                let values =
+                    pool.get(idx(i.extra)..).and_then(|tail| tail.get(..i.op.pool())).ok_or(DecodeError::Pool { at })?;
                 for (j, value) in values.iter().enumerate() {
                     if !value.is_finite() {
                         return Err(DecodeError::NonFinite { at: pool_start + (u64::from(i.extra) + wide(j)) * 8 });
@@ -696,7 +721,9 @@ impl<'a> Tape<'a> {
             if table.kind == TableKind::Path2 {
                 // Keep squared distances and cross products representable in
                 // path_field. Quantized endpoints and arc centers fit easily.
-                let rows = data.get(idx(table.start)..).and_then(|tail| tail.get(..idx(table.len)))
+                let rows = data
+                    .get(idx(table.start)..)
+                    .and_then(|tail| tail.get(..idx(table.len)))
                     .ok_or(DecodeError::Table { at: wide(at) })?;
                 if rows.chunks_exact(SEG_WIDTH).any(|r| {
                     let [_, _, _, _, _, _, radius, bulge] = r else { return true };
@@ -713,13 +740,14 @@ impl<'a> Tape<'a> {
             data: LinearGuard::dismiss(data),
             root,
         };
-        with alloc = alloc { finish(parts, level, aabb, limits, blaze_own::planted::NoPlant) }
-            .map_err(|err| match err {
+        with alloc = alloc { finish(parts, level, aabb, limits, blaze_own::planted::NoPlant) }.map_err(
+            |err| match err {
                 FinishError::Operand { at, operand } => DecodeError::Operand { at, operand },
                 FinishError::Registers(most) => DecodeError::TooWide { most },
                 FinishError::Grid(at) => DecodeError::Table { at },
                 FinishError::Alloc(error) => DecodeError::Alloc(error),
-            })
+            },
+        )
     }
 }
 
@@ -902,16 +930,19 @@ fn finish<'a>(
         buffers.drop_with(alloc);
     };
     let mut tape = Tape {
-        buffers: LinearGuard::new(TapeBuffers {
-            alloc,
-            instrs,
-            pool,
-            tables,
-            data,
-            grid_blocks: LinearGuard::dismiss(grid_blocks),
-            grid_summaries: LinearGuard::dismiss(grid_summaries),
-            prog: LinearGuard::dismiss(prog),
-        }, release),
+        buffers: LinearGuard::new(
+            TapeBuffers {
+                alloc,
+                instrs,
+                pool,
+                tables,
+                data,
+                grid_blocks: LinearGuard::dismiss(grid_blocks),
+                grid_summaries: LinearGuard::dismiss(grid_summaries),
+                prog: LinearGuard::dismiss(prog),
+            },
+            release,
+        ),
         root,
         level,
         aabb,
@@ -923,7 +954,12 @@ fn finish<'a>(
     };
     let mut h = Hasher::new_derive_key("blaze-cad-field tape 1");
     let skip = plant.has(CadPlant::TapeDigestSkipsConsts);
-    tape.write(|bytes| { h.update(bytes); }, Writes { aabb: false, pool: !skip, pool_as_f32: false });
+    tape.write(
+        |bytes| {
+            h.update(bytes);
+        },
+        Writes { aabb: false, pool: !skip, pool_as_f32: false },
+    );
     tape.digest = h.finalize();
     Ok(tape)
 }
@@ -980,19 +1016,22 @@ impl<'a> DropWith<Alloc<'a>> for EmitBuffers<'a> {
 impl<'a> Emit<'a> {
     pub fn new(alloc: Alloc<'a>, limits: &Limits) -> Emit<'a> {
         Emit {
-            buffers: LinearGuard::new(EmitBuffers {
-                alloc,
-                by_instr: Map::new(),
-                by_group: Map::new(),
-                by_table: Map::new(),
-                instrs: Vec::new(),
-                pool: Vec::new(),
-                tables: Vec::new(),
-                data: Vec::new(),
-            }, |buffers| {
-                let alloc = buffers.alloc;
-                buffers.drop_with(alloc);
-            }),
+            buffers: LinearGuard::new(
+                EmitBuffers {
+                    alloc,
+                    by_instr: Map::new(),
+                    by_group: Map::new(),
+                    by_table: Map::new(),
+                    instrs: Vec::new(),
+                    pool: Vec::new(),
+                    tables: Vec::new(),
+                    data: Vec::new(),
+                },
+                |buffers| {
+                    let alloc = buffers.alloc;
+                    buffers.drop_with(alloc);
+                },
+            ),
             most: limits.most_instrs,
             orphans: false,
         }
@@ -1016,8 +1055,12 @@ impl<'a> Emit<'a> {
         if values.len() > idx(u32::MAX - i) {
             return Err(CompileError::StorageOverflow);
         }
-        with alloc = self.buffers.alloc { self.buffers.pool.try_extend_from_slice(values).map_err(CompileError::Alloc)? };
-        let _previous = with alloc = self.buffers.alloc { self.buffers.by_group.try_insert(key, i).map_err(|err| CompileError::Alloc(err.why))? };
+        with alloc = self.buffers.alloc {
+            self.buffers.pool.try_extend_from_slice(values).map_err(CompileError::Alloc)?
+        };
+        let _previous = with alloc = self.buffers.alloc {
+            self.buffers.by_group.try_insert(key, i).map_err(|err| CompileError::Alloc(err.why))?
+        };
         Ok(i)
     }
 
@@ -1036,8 +1079,12 @@ impl<'a> Emit<'a> {
             return Err(CompileError::NonFinite);
         }
         with alloc = self.buffers.alloc { self.buffers.data.try_extend_from_slice(rows).map_err(CompileError::Alloc)? };
-        with alloc = self.buffers.alloc { self.buffers.tables.try_push(Table { kind, head, start, len }).map_err(|err| CompileError::Alloc(err.why))? };
-        let _previous = with alloc = self.buffers.alloc { self.buffers.by_table.try_insert((kind.byte(), key), i).map_err(|err| CompileError::Alloc(err.why))? };
+        with alloc = self.buffers.alloc {
+            self.buffers.tables.try_push(Table { kind, head, start, len }).map_err(|err| CompileError::Alloc(err.why))?
+        };
+        let _previous = with alloc = self.buffers.alloc {
+            self.buffers.by_table.try_insert((kind.byte(), key), i).map_err(|err| CompileError::Alloc(err.why))?
+        };
         Ok(i)
     }
 
@@ -1065,10 +1112,9 @@ impl<'a> Emit<'a> {
                     return Folded::Alias(*inner);
                 }
             }
-            Op::X | Op::Y | Op::Z | Op::Const | Op::Abs | Op::Sqrt | Op::Square
-            | Op::Sin | Op::Cos | Op::Round | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Min
-            | Op::Max | Op::Atan2 | Op::PowConst | Op::Select | Op::Row | Op::BoxBound
-            | Op::Path2 | Op::Grid3 => {}
+            Op::X | Op::Y | Op::Z | Op::Const | Op::Abs | Op::Sqrt | Op::Square | Op::Sin | Op::Cos | Op::Round
+            | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Min | Op::Max | Op::Atan2 | Op::PowConst | Op::Select
+            | Op::Row | Op::BoxBound | Op::Path2 | Op::Grid3 => {}
         }
         let pure = matches!(
             op,
@@ -1131,8 +1177,14 @@ impl<'a> Emit<'a> {
                 self.orphans = true;
                 // Propagate the signed infinity of an empty field, but never
                 // manufacture an infinity from finite operands.
-                if x.is_nan() || (!x.is_finite() && !i.args.iter().take(i.op.arity())
-                    .any(|a| self.const_of(*a).is_some_and(|v| v.is_infinite()))) {
+                if x.is_nan()
+                    || (!x.is_finite()
+                        && !i
+                            .args
+                            .iter()
+                            .take(i.op.arity())
+                            .any(|a| self.const_of(*a).is_some_and(|v| v.is_infinite())))
+                {
                     return Err(CompileError::NonFinite);
                 }
                 let extra = self.group(&[x])?;
@@ -1146,8 +1198,12 @@ impl<'a> Emit<'a> {
         if v >= self.most {
             return Err(CompileError::TooLong { most: u64::from(self.most) });
         }
-        with alloc = self.buffers.alloc { self.buffers.instrs.try_push(i).map_err(|err| CompileError::Alloc(err.why))? };
-        let _previous = with alloc = self.buffers.alloc { self.buffers.by_instr.try_insert(i, v).map_err(|err| CompileError::Alloc(err.why))? };
+        with alloc = self.buffers.alloc {
+            self.buffers.instrs.try_push(i).map_err(|err| CompileError::Alloc(err.why))?
+        };
+        let _previous = with alloc = self.buffers.alloc {
+            self.buffers.by_instr.try_insert(i, v).map_err(|err| CompileError::Alloc(err.why))?
+        };
         Ok(v)
     }
 
@@ -1199,7 +1255,12 @@ const NONE: u32 = u32::MAX;
 /// Emits what `root` of `src` reaches into `out`, depth first, operands in order, each source
 /// instruction rewritten by `rewrite` (see [`Rw`]); gives the new root. Linear: each source
 /// instruction is emitted at most once and pushed once per reader.
-pub(crate) fn emit_from(src: Source<'_>, root: u32, out: &mut Emit<'_>, rewrite: impl Fn(u32, &Instr) -> Rw) -> Result<u32, CompileError> {
+pub(crate) fn emit_from(
+    src: Source<'_>,
+    root: u32,
+    out: &mut Emit<'_>,
+    rewrite: impl Fn(u32, &Instr) -> Rw,
+) -> Result<u32, CompileError> {
     let alloc = out.alloc();
     let n = src.instrs.len();
     let mut map = with alloc = alloc { crate::work_vec::<u32>(n).map_err(CompileError::Alloc)? };
@@ -1251,12 +1312,18 @@ pub(crate) fn emit_from(src: Source<'_>, root: u32, out: &mut Emit<'_>, rewrite:
                 }
                 let extra = if ins.op.pool() > 0 {
                     let e = idx(ins.extra);
-                    let constants = src.pool.get(e..).and_then(|tail| tail.get(..ins.op.pool()))
+                    let constants = src
+                        .pool
+                        .get(e..)
+                        .and_then(|tail| tail.get(..ins.op.pool()))
                         .ok_or(CompileError::StorageOverflow)?;
                     out.group(constants)?
                 } else if ins.op.table() {
                     let t = src.tables.get(idx(ins.extra)).ok_or(CompileError::StorageOverflow)?;
-                    let rows = src.data.get(idx(t.start)..).and_then(|tail| tail.get(..idx(t.len)))
+                    let rows = src
+                        .data
+                        .get(idx(t.start)..)
+                        .and_then(|tail| tail.get(..idx(t.len)))
                         .ok_or(CompileError::StorageOverflow)?;
                     out.table(t.kind, u64::from(ins.extra), t.head, rows)?
                 } else {

@@ -58,8 +58,8 @@ use crate::dbsp_impls::{DbspImplIndex, DbspPlant, ImplChange, ZSetError};
 use crate::error::{BadPred, Stop};
 use crate::eval::{Answer, Solver};
 use crate::facts::{
-    AdtDef, AssocDef, ConstHolds, Facts, Fetch, FnSigDef, ImplHeader, ImplSet, OpaqueDef, Question,
-    Read, Seal, Source, TraitDef,
+    AdtDef, AssocDef, ConstHolds, Facts, Fetch, FnSigDef, ImplHeader, ImplSet, OpaqueDef, Question, Read, Seal, Source,
+    TraitDef,
 };
 use crate::guarded::{Guarded, guard};
 use crate::term::{Certainty, Def, Lang, Shape, Ty, TypingMode};
@@ -262,7 +262,14 @@ impl<'a> DropWith<Alloc<'a>> for Taken {
 
 impl Taken {
     pub fn new() -> Self {
-        Self { ans: None, words: CapVec::new(), reads: CapVec::new(), required_depth: 0, overflow: false, reads_digest: 0 }
+        Self {
+            ans: None,
+            words: CapVec::new(),
+            reads: CapVec::new(),
+            required_depth: 0,
+            overflow: false,
+            reads_digest: 0,
+        }
     }
 
     pub fn clear(&mut self) {
@@ -328,10 +335,7 @@ struct DbspCache<'a> {
 
 impl<'a> DbspSolverState<'a> {
     pub fn new_in(storage: SharedAlloc<'a>) -> Self {
-        let cache = DbspCache {
-            index: DbspImplIndex::new(),
-            goals: DbspGoalTable { entries: OrderMap::new() },
-        };
+        let cache = DbspCache { index: DbspImplIndex::new(), goals: DbspGoalTable { entries: OrderMap::new() } };
         Self { cache: guard(cache, storage.local()), epoch: None, stats: DbspSolveStats::default() }
     }
 
@@ -455,11 +459,7 @@ impl OwnedGoal {
         }
         let words = self.words.get(self.key_len..).ok_or(ShareRefused::Collision { digest: key.digest })?;
         Ok(SharedGoal {
-            ans: self.ans.map(|(certainty, via)| SharedAns {
-                certainty,
-                via,
-                words,
-            }),
+            ans: self.ans.map(|(certainty, via)| SharedAns { certainty, via, words }),
             required_depth: self.required_depth,
             overflow: self.overflow,
             reads: self.reads.as_slice(),

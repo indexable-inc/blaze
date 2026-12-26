@@ -123,16 +123,11 @@ impl Path {
     /// Convert a span and an identifier to the corresponding
     /// one-segment path.
     pub fn from_ident(ident: Ident) -> Path {
-        Path {
-            segments: vec![PathSegment::from_ident(ident)],
-            span: ident.span,
-        }
+        Path { segments: vec![PathSegment::from_ident(ident)], span: ident.span }
     }
 
     pub fn is_global(&self) -> bool {
-        self.segments
-            .first()
-            .is_some_and(|segment| segment.ident.name == kw::PathRoot)
+        self.segments.first().is_some_and(|segment| segment.ident.name == kw::PathRoot)
     }
 
     /// Checks if this path is just a simple one-word `PATH` - i.e. the inverse of
@@ -177,11 +172,7 @@ impl PartialEq<Symbol> for PathSegment {
 
 impl PathSegment {
     pub fn from_ident(ident: Ident) -> Self {
-        PathSegment {
-            ident,
-            id: DUMMY_NODE_ID,
-            args: None,
-        }
+        PathSegment { ident, id: DUMMY_NODE_ID, args: None }
     }
 
     pub fn path_root(span: Span) -> Self {
@@ -318,16 +309,9 @@ pub struct ParenthesizedArgs {
 
 impl ParenthesizedArgs {
     pub fn as_angle_bracketed_args(&self) -> AngleBracketedArgs {
-        let args = self
-            .inputs
-            .iter()
-            .cloned()
-            .map(|input| AngleBracketedArg::Arg(GenericArg::Type(input.ty)))
-            .collect();
-        AngleBracketedArgs {
-            span: self.inputs_span,
-            args,
-        }
+        let args =
+            self.inputs.iter().cloned().map(|input| AngleBracketedArg::Arg(GenericArg::Type(input.ty))).collect();
+        AngleBracketedArgs { span: self.inputs_span, args }
     }
 }
 
@@ -342,11 +326,8 @@ pub struct TraitBoundModifiers {
 }
 
 impl TraitBoundModifiers {
-    pub const NONE: Self = Self {
-        constness: BoundConstness::Never,
-        asyncness: BoundAsyncness::Normal,
-        polarity: BoundPolarity::Positive,
-    };
+    pub const NONE: Self =
+        Self { constness: BoundConstness::Never, asyncness: BoundAsyncness::Normal, polarity: BoundPolarity::Positive };
 }
 
 #[derive(Clone, Debug)]
@@ -391,9 +372,7 @@ impl fmt::Display for ParamKindOrd {
 pub enum GenericParamKind {
     /// A lifetime definition (e.g., `'a: 'b + 'c + 'd`).
     Lifetime,
-    Type {
-        default: Option<Box<Ty>>,
-    },
+    Type { default: Option<Box<Ty>> },
     Const {
         ty: Box<Ty>,
         /// Span of the whole parameter definition, including default.
@@ -417,9 +396,7 @@ pub struct GenericParam {
 impl GenericParam {
     pub fn span(&self) -> Span {
         match &self.kind {
-            GenericParamKind::Lifetime | GenericParamKind::Type { default: None } => {
-                self.ident.span
-            }
+            GenericParamKind::Lifetime | GenericParamKind::Type { default: None } => self.ident.span,
             GenericParamKind::Type { default: Some(ty) } => self.ident.span.to(ty.span),
             GenericParamKind::Const { span, .. } => *span,
         }
@@ -470,6 +447,8 @@ pub enum WherePredicateKind {
     BoundPredicate(WhereBoundPredicate),
     /// A lifetime predicate (e.g., `'a: 'b + 'c`).
     RegionPredicate(WhereRegionPredicate),
+    /// A condition on constants: `where const { N > 0 }`.
+    ConstPredicate(Box<Expr>),
 }
 
 /// A type bound.
@@ -477,6 +456,9 @@ pub enum WherePredicateKind {
 /// E.g., `for<'c> Foo: Send + Clone + 'c`.
 #[derive(Clone, Debug)]
 pub struct WhereBoundPredicate {
+    /// What stands before the type: `each ` for every type of a list, or
+    /// `for<F in fields(T)> ` for the type of every field.
+    pub quantifier: Option<Symbol>,
     /// Any generics from a `for` binding.
     pub bound_generic_params: ThinVec<GenericParam>,
     /// The type being bounded.
@@ -594,9 +576,7 @@ impl Pat {
             // In a type expression `_` is an inference variable.
             PatKind::Wild => TyKind::Infer,
             // An IDENT pattern with no binding mode would be valid as path to a type. E.g. `u32`.
-            PatKind::Ident(BindingMode::NONE, ident, None) => {
-                TyKind::Path(None, Path::from_ident(*ident))
-            }
+            PatKind::Ident(BindingMode::NONE, ident, None) => TyKind::Path(None, Path::from_ident(*ident)),
             PatKind::Path(qself, path) => TyKind::Path(qself.clone(), path.clone()),
             PatKind::MacCall(mac) => TyKind::MacCall(mac.clone()),
             // `&mut? P` can be reinterpreted as `&mut? T` where `T` is `P` reparsed as a type.
@@ -613,10 +593,7 @@ impl Pat {
             // A tuple pattern `(P0, .., Pn)` can be reparsed as `(T0, .., Tn)`
             // assuming `T0` to `Tn` are all syntactically valid as types.
             PatKind::Tuple(pats) => {
-                let tys = pats
-                    .iter()
-                    .map(|pat| pat.to_ty())
-                    .collect::<Option<ThinVec<_>>>()?;
+                let tys = pats.iter().map(|pat| pat.to_ty()).collect::<Option<ThinVec<_>>>()?;
                 TyKind::Tup(tys)
             }
             PatKind::Ident(..)
@@ -633,11 +610,7 @@ impl Pat {
             | PatKind::Err(..) => return None,
         };
 
-        Some(Box::new(Ty {
-            kind,
-            id: self.id,
-            span: self.span,
-        }))
+        Some(Box::new(Ty { kind, id: self.id, span: self.span }))
     }
 
     /// Walk top-down and call `it` in each place where a pattern occurs
@@ -656,16 +629,12 @@ impl Pat {
             PatKind::Struct(_, _, fields, _) => fields.iter().for_each(|field| field.pat.walk(it)),
 
             // Sequence of patterns.
-            PatKind::TupleStruct(_, _, s)
-            | PatKind::Tuple(s)
-            | PatKind::Slice(s)
-            | PatKind::Or(s) => s.iter().for_each(|p| p.walk(it)),
+            PatKind::TupleStruct(_, _, s) | PatKind::Tuple(s) | PatKind::Slice(s) | PatKind::Or(s) => {
+                s.iter().for_each(|p| p.walk(it))
+            }
 
             // Trivial wrappers over inner patterns.
-            PatKind::Deref(s)
-            | PatKind::Ref(s, _, _)
-            | PatKind::Paren(s)
-            | PatKind::Guard(s, _) => s.walk(it),
+            PatKind::Deref(s) | PatKind::Ref(s, _, _) | PatKind::Paren(s) | PatKind::Guard(s, _) => s.walk(it),
 
             // These patterns do not contain subpatterns, skip.
             PatKind::Missing
@@ -789,39 +758,15 @@ pub struct BindingMode(pub ByRef, pub Mutability);
 
 impl BindingMode {
     pub const NONE: Self = Self(ByRef::No, Mutability::Not);
-    pub const REF: Self = Self(
-        ByRef::Yes(Pinnedness::Not, Mutability::Not),
-        Mutability::Not,
-    );
-    pub const REF_PIN: Self = Self(
-        ByRef::Yes(Pinnedness::Pinned, Mutability::Not),
-        Mutability::Not,
-    );
+    pub const REF: Self = Self(ByRef::Yes(Pinnedness::Not, Mutability::Not), Mutability::Not);
+    pub const REF_PIN: Self = Self(ByRef::Yes(Pinnedness::Pinned, Mutability::Not), Mutability::Not);
     pub const MUT: Self = Self(ByRef::No, Mutability::Mut);
-    pub const REF_MUT: Self = Self(
-        ByRef::Yes(Pinnedness::Not, Mutability::Mut),
-        Mutability::Not,
-    );
-    pub const REF_PIN_MUT: Self = Self(
-        ByRef::Yes(Pinnedness::Pinned, Mutability::Mut),
-        Mutability::Not,
-    );
-    pub const MUT_REF: Self = Self(
-        ByRef::Yes(Pinnedness::Not, Mutability::Not),
-        Mutability::Mut,
-    );
-    pub const MUT_REF_PIN: Self = Self(
-        ByRef::Yes(Pinnedness::Pinned, Mutability::Not),
-        Mutability::Mut,
-    );
-    pub const MUT_REF_MUT: Self = Self(
-        ByRef::Yes(Pinnedness::Not, Mutability::Mut),
-        Mutability::Mut,
-    );
-    pub const MUT_REF_PIN_MUT: Self = Self(
-        ByRef::Yes(Pinnedness::Pinned, Mutability::Mut),
-        Mutability::Mut,
-    );
+    pub const REF_MUT: Self = Self(ByRef::Yes(Pinnedness::Not, Mutability::Mut), Mutability::Not);
+    pub const REF_PIN_MUT: Self = Self(ByRef::Yes(Pinnedness::Pinned, Mutability::Mut), Mutability::Not);
+    pub const MUT_REF: Self = Self(ByRef::Yes(Pinnedness::Not, Mutability::Not), Mutability::Mut);
+    pub const MUT_REF_PIN: Self = Self(ByRef::Yes(Pinnedness::Pinned, Mutability::Not), Mutability::Mut);
+    pub const MUT_REF_MUT: Self = Self(ByRef::Yes(Pinnedness::Not, Mutability::Mut), Mutability::Mut);
+    pub const MUT_REF_PIN_MUT: Self = Self(ByRef::Yes(Pinnedness::Pinned, Mutability::Mut), Mutability::Mut);
 
     pub fn prefix_str(self) -> &'static str {
         match self {
@@ -1037,8 +982,8 @@ impl BinOpKind {
     pub fn is_comparison(self) -> bool {
         match self {
             Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge => true,
-            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Rem | Self::And
-            | Self::Or | Self::BitXor | Self::BitAnd | Self::BitOr | Self::Shl | Self::Shr => false,
+            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Rem | Self::And | Self::Or | Self::BitXor
+            | Self::BitAnd | Self::BitOr | Self::Shl | Self::Shr => false,
         }
     }
 
@@ -1123,6 +1068,12 @@ pub type AssignOp = Spanned<AssignOpKind>;
 /// Note that `&data` is not an operator, it's an `AddrOf` expression.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UnOp {
+    /// `mut x` as an argument: the call may change `x`.
+    Mut,
+    /// `move x` as an argument: the call takes `x`.
+    Move,
+    /// `move mut x` as an argument.
+    MoveMut,
     /// The `*` operator for dereferencing
     Deref,
     /// The `!` operator for logical inversion
@@ -1134,6 +1085,9 @@ pub enum UnOp {
 impl UnOp {
     pub fn as_str(&self) -> &'static str {
         match self {
+            UnOp::Mut => "mut ",
+            UnOp::Move => "move ",
+            UnOp::MoveMut => "move mut ",
             UnOp::Deref => "*",
             UnOp::Not => "!",
             UnOp::Neg => "-",
@@ -1396,10 +1350,7 @@ impl Expr {
     ///
     /// Returns the [`NodeId`] of the macro call and whether a layer of braces has been peeled
     /// either before, or part of, this function.
-    pub fn optionally_braced_mac_call(
-        &self,
-        already_stripped_block: bool,
-    ) -> Option<(bool, NodeId)> {
+    pub fn optionally_braced_mac_call(&self, already_stripped_block: bool) -> Option<(bool, NodeId)> {
         if matches!(&self.kind, ExprKind::MacCall(_)) {
             return Some((already_stripped_block, self.id));
         }
@@ -1436,8 +1387,7 @@ impl Expr {
 
     pub fn peel_parens_and_refs(&self) -> &Expr {
         let mut expr = self;
-        while let ExprKind::Paren(inner) | ExprKind::AddrOf(BorrowKind::Ref, _, inner) = &expr.kind
-        {
+        while let ExprKind::Paren(inner) | ExprKind::AddrOf(BorrowKind::Ref, _, inner) = &expr.kind {
             expr = inner;
         }
         expr
@@ -1452,13 +1402,9 @@ impl Expr {
 
             ExprKind::Paren(expr) => expr.to_ty().map(TyKind::Paren)?,
 
-            ExprKind::AddrOf(BorrowKind::Ref, mutbl, expr) => {
-                expr.to_ty().map(|ty| TyKind::Ref(None, ty, *mutbl))?
-            }
+            ExprKind::AddrOf(BorrowKind::Ref, mutbl, expr) => expr.to_ty().map(|ty| TyKind::Ref(None, ty, *mutbl))?,
 
-            ExprKind::Repeat(expr, expr_len) => {
-                expr.to_ty().map(|ty| TyKind::Array(ty, expr_len.clone()))?
-            }
+            ExprKind::Repeat(expr, expr_len) => expr.to_ty().map(|ty| TyKind::Array(ty, expr_len.clone()))?,
 
             ExprKind::Array(exprs) => {
                 let [expr] = exprs.as_slice() else { return None };
@@ -1466,10 +1412,7 @@ impl Expr {
             }
 
             ExprKind::Tup(exprs) => {
-                let tys = exprs
-                    .iter()
-                    .map(|expr| expr.to_ty())
-                    .collect::<Option<ThinVec<_>>>()?;
+                let tys = exprs.iter().map(|expr| expr.to_ty()).collect::<Option<ThinVec<_>>>()?;
                 TyKind::Tup(tys)
             }
 
@@ -1506,7 +1449,7 @@ impl Expr {
             | ExprKind::Gen(..)
             | ExprKind::Await(..)
             | ExprKind::Use(..)
-            | ExprKind::TryBlock(..)
+            | ExprKind::PrefixedBlock(..)
             | ExprKind::Assign(..)
             | ExprKind::AssignOp(..)
             | ExprKind::Field(..)
@@ -1531,11 +1474,7 @@ impl Expr {
             | ExprKind::Dummy => return None,
         };
 
-        Some(Box::new(Ty {
-            kind,
-            id: self.id,
-            span: self.span,
-        }))
+        Some(Box::new(Ty { kind, id: self.id, span: self.span }))
     }
 
     /// To a first-order approximation, is this a pattern?
@@ -1731,7 +1670,7 @@ pub enum ExprKind {
     /// syntax to avoid deciding what keyword or symbol should go there.
     /// It's that way for experimentation only; an RFC to decide the final
     /// semantics and syntax would be needed to put it on stabilization-track.
-    TryBlock(Box<Block>, Option<Box<Ty>>),
+    PrefixedBlock(BlockPrefix, Box<Block>),
 
     /// An assignment (`a = foo()`).
     /// The `Span` argument is the span of the `=` token.
@@ -1838,6 +1777,8 @@ pub enum ExprKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForLoopKind {
     For,
+    /// `inline for`, one copy of the body for each element.
+    InlineFor,
     ForAwait,
 }
 
@@ -2005,13 +1946,7 @@ impl DelimArgs {
     /// Whether a macro with these arguments needs a semicolon
     /// when used as a standalone item or statement.
     pub fn need_semicolon(&self) -> bool {
-        !matches!(
-            self,
-            DelimArgs {
-                delim: Delimiter::Brace,
-                ..
-            }
-        )
+        !matches!(self, DelimArgs { delim: Delimiter::Brace, .. })
     }
 }
 
@@ -2090,8 +2025,7 @@ impl YieldKind {
         match (self, other) {
             (YieldKind::Prefix(_), YieldKind::Prefix(_)) => true,
             (YieldKind::Postfix(_), YieldKind::Postfix(_)) => true,
-            (YieldKind::Prefix(_), YieldKind::Postfix(_))
-            | (YieldKind::Postfix(_), YieldKind::Prefix(_)) => false,
+            (YieldKind::Prefix(_), YieldKind::Postfix(_)) | (YieldKind::Postfix(_), YieldKind::Prefix(_)) => false,
         }
     }
 }
@@ -2268,18 +2202,11 @@ impl FnSig {
 
     /// The span of the header's extern, or where to insert it if empty.
     pub fn extern_span(&self) -> Span {
-        self.header
-            .ext
-            .span()
-            .unwrap_or(self.safety_span().shrink_to_hi())
+        self.header.ext.span().unwrap_or(self.safety_span().shrink_to_hi())
     }
 
     pub fn as_borrowed(&self) -> BorrowedFnSig<'_> {
-        BorrowedFnSig {
-            header: self.header,
-            decl: &self.decl,
-            span: self.span,
-        }
+        BorrowedFnSig { header: self.header, decl: &self.decl, span: self.span }
     }
 }
 
@@ -2388,6 +2315,7 @@ impl Ty {
 
 #[derive(Clone, Debug)]
 pub struct FnPtrTy {
+    pub is_pure: bool,
     pub safety: Safety,
     pub ext: Extern,
     pub generic_params: ThinVec<GenericParam>,
@@ -2400,6 +2328,8 @@ pub struct FnPtrTy {
 impl FnPtrTy {
     pub fn header(&self) -> FnHeader {
         FnHeader {
+            is_pure: self.is_pure,
+            hazards: None,
             constness: Const::No,
             coroutine_marker: None,
             safety: self.safety,
@@ -2408,11 +2338,7 @@ impl FnPtrTy {
     }
 
     pub fn as_borrowed_fn_sig<'a>(&'a self) -> BorrowedFnSig<'a> {
-        BorrowedFnSig {
-            header: self.header(),
-            decl: &self.decl,
-            span: self.decl_span,
-        }
+        BorrowedFnSig { header: self.header(), decl: &self.decl, span: self.decl_span }
     }
 }
 
@@ -2485,6 +2411,13 @@ pub enum TyKind {
     View(Box<Ty>, ThinVec<Ident>),
     /// An mGCA `gca!()` expression.
     GcaMacro(Box<Expr>),
+    /// `yields T` in place of a result: the function gives any number of them.
+    Yields(Box<Ty>),
+    /// `T?`: a value that may be missing.
+    Optional(Box<Ty>),
+    /// A type that stands as it is written, on one line: `T ! own::Error`, `0..100`,
+    /// `(width: f32, height: f32)`.
+    Written(String),
     /// Sometimes we need a dummy value when no error has occurred.
     Dummy,
     /// Placeholder for a kind that has failed to be defined.
@@ -2553,11 +2486,7 @@ pub struct TyPat {
 #[derive(Clone, Debug)]
 pub enum TyPatKind {
     /// A range pattern (e.g., `1...2`, `1..2`, `1..`, `..2`, `1..=2`, `..=2`).
-    Range(
-        Option<Box<AnonConst>>,
-        Option<Box<AnonConst>>,
-        Spanned<RangeEnd>,
-    ),
+    Range(Option<Box<AnonConst>>, Option<Box<AnonConst>>, Spanned<RangeEnd>),
 
     /// A `!null` pattern for raw pointers.
     NotNull,
@@ -2600,11 +2529,7 @@ pub struct InlineAsmOptions(u16);
 #[derive(Clone, PartialEq, Debug, Hash)]
 pub enum InlineAsmTemplatePiece {
     String(Cow<'static, str>),
-    Placeholder {
-        operand_idx: usize,
-        modifier: Option<char>,
-        span: Span,
-    },
+    Placeholder { operand_idx: usize, modifier: Option<char>, span: Span },
 }
 
 impl fmt::Display for InlineAsmTemplatePiece {
@@ -2620,24 +2545,15 @@ impl fmt::Display for InlineAsmTemplatePiece {
                 }
                 Ok(())
             }
-            Self::Placeholder {
-                operand_idx,
-                modifier: Some(modifier),
-                ..
-            } => {
+            Self::Placeholder { operand_idx, modifier: Some(modifier), .. } => {
                 write!(f, "{{{operand_idx}:{modifier}}}")
             }
-            Self::Placeholder {
-                operand_idx,
-                modifier: None,
-                ..
-            } => {
+            Self::Placeholder { operand_idx, modifier: None, .. } => {
                 write!(f, "{{{operand_idx}}}")
             }
         }
     }
 }
-
 
 /// Inline assembly symbol operands get their own AST node that is somewhat
 /// similar to `AnonConst`.
@@ -2658,44 +2574,21 @@ pub struct InlineAsmSym {
 /// E.g., `out("eax") result` as in `asm!("mov eax, 2", out("eax") result)`.
 #[derive(Clone, Debug)]
 pub enum InlineAsmOperand {
-    In {
-        reg: InlineAsmRegOrRegClass,
-        expr: Box<Expr>,
-    },
-    Out {
-        reg: InlineAsmRegOrRegClass,
-        late: bool,
-        expr: Option<Box<Expr>>,
-    },
-    InOut {
-        reg: InlineAsmRegOrRegClass,
-        late: bool,
-        expr: Box<Expr>,
-    },
-    SplitInOut {
-        reg: InlineAsmRegOrRegClass,
-        late: bool,
-        in_expr: Box<Expr>,
-        out_expr: Option<Box<Expr>>,
-    },
-    Const {
-        anon_const: AnonConst,
-    },
-    Sym {
-        sym: InlineAsmSym,
-    },
-    Label {
-        block: Box<Block>,
-    },
+    In { reg: InlineAsmRegOrRegClass, expr: Box<Expr> },
+    Out { reg: InlineAsmRegOrRegClass, late: bool, expr: Option<Box<Expr>> },
+    InOut { reg: InlineAsmRegOrRegClass, late: bool, expr: Box<Expr> },
+    SplitInOut { reg: InlineAsmRegOrRegClass, late: bool, in_expr: Box<Expr>, out_expr: Option<Box<Expr>> },
+    Const { anon_const: AnonConst },
+    Sym { sym: InlineAsmSym },
+    Label { block: Box<Block> },
 }
 
 impl InlineAsmOperand {
     pub fn reg(&self) -> Option<&InlineAsmRegOrRegClass> {
         match self {
-            Self::In { reg, .. }
-            | Self::Out { reg, .. }
-            | Self::InOut { reg, .. }
-            | Self::SplitInOut { reg, .. } => Some(reg),
+            Self::In { reg, .. } | Self::Out { reg, .. } | Self::InOut { reg, .. } | Self::SplitInOut { reg, .. } => {
+                Some(reg)
+            }
             Self::Const { .. } | Self::Sym { .. } | Self::Label { .. } => None,
         }
     }
@@ -2749,6 +2642,7 @@ pub struct Param {
     /// Records whether `const` was written before the parameter.
     /// This only tracks syntax, not whether it's a valid const generic param.
     pub has_const_keyword: bool,
+    pub passing: Option<Passing>,
 }
 
 /// Alternative representation for `Arg`s describing `self` parameter of methods.
@@ -2790,47 +2684,27 @@ impl Param {
                 return Some(respan(self.pat.span, SelfKind::Pinned(lt, mode)));
             }
         }
-        Some(respan(
-            self.pat.span.to(self.ty.span),
-            SelfKind::Explicit(self.ty.clone(), mutbl),
-        ))
+        Some(respan(self.pat.span.to(self.ty.span), SelfKind::Explicit(self.ty.clone(), mutbl)))
     }
 
     /// Returns `true` if parameter is `self`.
     pub fn is_self(&self) -> bool {
-        if let PatKind::Ident(_, ident, _) = self.pat.kind {
-            ident.name == kw::SelfLower
-        } else {
-            false
-        }
+        if let PatKind::Ident(_, ident, _) = self.pat.kind { ident.name == kw::SelfLower } else { false }
     }
 
     /// Builds a `Param` object from `ExplicitSelf`.
     pub fn from_self(attrs: AttrVec, eself: ExplicitSelf, eself_ident: Ident) -> Param {
         let span = eself.span.to(eself_ident.span);
-        let infer_ty = Box::new(Ty {
-            id: DUMMY_NODE_ID,
-            kind: TyKind::ImplicitSelf,
-            span: eself_ident.span,
-        });
+        let infer_ty = Box::new(Ty { id: DUMMY_NODE_ID, kind: TyKind::ImplicitSelf, span: eself_ident.span });
         let (mutbl, ty) = match eself.node {
             SelfKind::Explicit(ty, mutbl) => (mutbl, ty),
             SelfKind::Value(mutbl) => (mutbl, infer_ty),
-            SelfKind::Region(lt, mutbl) => (
-                Mutability::Not,
-                Box::new(Ty {
-                    id: DUMMY_NODE_ID,
-                    kind: TyKind::Ref(lt, infer_ty, mutbl),
-                    span,
-                }),
-            ),
+            SelfKind::Region(lt, mutbl) => {
+                (Mutability::Not, Box::new(Ty { id: DUMMY_NODE_ID, kind: TyKind::Ref(lt, infer_ty, mutbl), span }))
+            }
             SelfKind::Pinned(lt, mutbl) => (
                 Mutability::Not,
-                Box::new(Ty {
-                    id: DUMMY_NODE_ID,
-                    kind: TyKind::PinnedRef(lt, infer_ty, mutbl),
-                    span,
-                }),
+                Box::new(Ty { id: DUMMY_NODE_ID, kind: TyKind::PinnedRef(lt, infer_ty, mutbl), span }),
             ),
         };
         Param {
@@ -2845,6 +2719,7 @@ impl Param {
             id: DUMMY_NODE_ID,
             is_placeholder: false,
             has_const_keyword: false,
+            passing: None,
         }
     }
 
@@ -2866,10 +2741,60 @@ impl Param {
     }
 }
 
+/// The word before a parameter that says how it is passed: `move`, `move mut`, `mut` before a
+/// pattern in parentheses, `code`.
+#[derive(Clone, Debug)]
+pub struct Passing {
+    pub words: String,
+    pub span: Span,
+}
+
+/// What stands after a function's return type besides its `where`: a `using` clause, a row of
+/// effects, or both.
 #[derive(Clone, Debug)]
 pub struct EffectRow {
     pub text: String,
     pub span: Span,
+    pub has_using: bool,
+}
+
+/// The words that open a block other than those of `unsafe`, `const` and the loops.
+#[derive(Clone, Debug)]
+pub enum BlockPrefix {
+    Try,
+    TypedTry(Box<Ty>),
+    /// `with alloc = pool, mut clock = c { .. }`.
+    With(ThinVec<WithBinding>),
+}
+
+#[derive(Clone, Debug)]
+pub struct WithBinding {
+    pub mutable: bool,
+    pub name: Ident,
+    pub value: Option<Box<Expr>>,
+    pub span: Span,
+}
+
+/// The keyword that declared a struct or an enum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataKeyword {
+    /// `struct` or `enum`.
+    Classic,
+    /// `type Point(x: f64)` or `type Shape { Dot | Line(f64) }`.
+    Type,
+    /// The same after `sealed`.
+    SealedType,
+}
+
+impl DataKeyword {
+    /// The header's words, where `classic` is what Rust writes.
+    pub fn words(self, classic: &'static str) -> &'static str {
+        match self {
+            DataKeyword::Classic => classic,
+            DataKeyword::Type => "type ",
+            DataKeyword::SealedType => "sealed type ",
+        }
+    }
 }
 
 /// A signature (not the body) of a function declaration.
@@ -2891,9 +2816,7 @@ impl FnDecl {
     }
 
     pub fn c_variadic(&self) -> bool {
-        self.inputs
-            .last()
-            .is_some_and(|arg| matches!(arg.ty.kind, TyKind::CVarArgs))
+        self.inputs.last().is_some_and(|arg| matches!(arg.ty.kind, TyKind::CVarArgs))
     }
 
     /// The marker index for "no splatted arguments".
@@ -2907,14 +2830,9 @@ impl FnDecl {
 
     /// Returns a splatted argument index, if any are present.
     pub fn splatted(&self) -> Option<u8> {
-        (0..Self::NO_SPLATTED_ARG_INDEX)
-            .zip(&self.inputs)
-            .find_map(|(index, arg)| {
-                arg.attrs
-                    .iter()
-                    .any(|attr| attr.has_name(Symbol::intern("rustc_splat")))
-                    .then_some(index)
-            })
+        (0..Self::NO_SPLATTED_ARG_INDEX).zip(&self.inputs).find_map(|(index, arg)| {
+            arg.attrs.iter().any(|attr| attr.has_name(Symbol::intern("rustc_splat"))).then_some(index)
+        })
     }
 }
 
@@ -2954,12 +2872,7 @@ pub struct CoroutineMarker {
 
 impl CoroutineMarker {
     pub fn new(kind: CoroutineKind, span: Span) -> Self {
-        Self {
-            kind,
-            span,
-            closure_id: DUMMY_NODE_ID,
-            return_impl_trait_id: DUMMY_NODE_ID,
-        }
+        Self { kind, span, closure_id: DUMMY_NODE_ID, return_impl_trait_id: DUMMY_NODE_ID }
     }
 }
 
@@ -3089,9 +3002,7 @@ impl FnRetTy {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Inline {
     Yes,
-    No {
-        had_parse_error: Result<(), ErrorGuaranteed>,
-    },
+    No { had_parse_error: Result<(), ErrorGuaranteed> },
 }
 
 /// Module item kind.
@@ -3168,10 +3079,7 @@ pub enum UseTreeKind {
     /// use foo::{bar, baz};
     ///          ^^^^^^^^^^
     /// ```
-    Nested {
-        items: ThinVec<UseTreeAndId>,
-        span: Span,
-    },
+    Nested { items: ThinVec<UseTreeAndId>, span: Span },
     /// `use prefix::*`
     Glob(Span),
 }
@@ -3190,8 +3098,7 @@ impl UseTree {
         let missing = || Ident::new(Symbol::new_static(""), self.hi_span());
         match self.kind {
             UseTreeKind::Simple(Some(rename)) => rename,
-            UseTreeKind::Simple(None) => self.prefix.segments.last()
-                .map_or_else(missing, |segment| segment.ident),
+            UseTreeKind::Simple(None) => self.prefix.segments.last().map_or_else(missing, |segment| segment.ident),
             UseTreeKind::Nested { .. } | UseTreeKind::Glob(_) => missing(),
         }
     }
@@ -3421,10 +3328,7 @@ impl PolyTraitRef {
         PolyTraitRef {
             bound_generic_params: generic_params,
             modifiers,
-            trait_ref: TraitRef {
-                path,
-                ref_id: DUMMY_NODE_ID,
-            },
+            trait_ref: TraitRef { path, ref_id: DUMMY_NODE_ID },
             span,
             parens,
         }
@@ -3440,11 +3344,7 @@ pub struct Visibility {
 #[derive(Clone, Debug)]
 pub enum VisibilityKind {
     Public,
-    Restricted {
-        path: Box<Path>,
-        id: NodeId,
-        shorthand: bool,
-    },
+    Restricted { path: Box<Path>, id: NodeId, shorthand: bool },
     Inherited,
 }
 
@@ -3474,11 +3374,7 @@ pub struct MutRestriction {
 #[derive(Clone, Debug)]
 pub enum RestrictionKind {
     Unrestricted,
-    Restricted {
-        path: Box<Path>,
-        id: NodeId,
-        shorthand: bool,
-    },
+    Restricted { path: Box<Path>, id: NodeId, shorthand: bool },
 }
 
 /// Field definition in a struct, variant or union.
@@ -3509,14 +3405,9 @@ pub struct FieldDefExtras {
 
 impl FieldDef {
     pub fn mut_restriction(&self) -> &MutRestriction {
-        static DEFAULT: MutRestriction = MutRestriction {
-            kind: RestrictionKind::Unrestricted,
-            span: DUMMY_SP,
-        };
+        static DEFAULT: MutRestriction = MutRestriction { kind: RestrictionKind::Unrestricted, span: DUMMY_SP };
 
-        self.extras
-            .as_ref()
-            .map_or(&DEFAULT, |extras| &extras.mut_restriction)
+        self.extras.as_ref().map_or(&DEFAULT, |extras| &extras.mut_restriction)
     }
 
     pub fn default_value(&self) -> Option<&AnonConst> {
@@ -3524,9 +3415,7 @@ impl FieldDef {
     }
 
     pub fn safety(&self) -> Safety {
-        self.extras
-            .as_ref()
-            .map_or(Safety::Default, |extras| extras.safety)
+        self.extras.as_ref().map_or(Safety::Default, |extras| extras.safety)
     }
 }
 /// Was parsing recovery performed?
@@ -3542,10 +3431,7 @@ pub enum VariantData {
     /// Struct variant.
     ///
     /// E.g., `Bar { .. }` as in `enum Foo { Bar { .. } }`.
-    Struct {
-        fields: ThinVec<FieldDef>,
-        recovered: Recovered,
-    },
+    Struct { fields: ThinVec<FieldDef>, recovered: Recovered },
     /// Tuple variant.
     ///
     /// E.g., `Bar(..)` as in `enum Foo { Bar(..) }`.
@@ -3597,9 +3483,7 @@ pub struct Item<K = ItemKind> {
 impl Item {
     /// Return the span that encompasses the attributes.
     pub fn span_with_attributes(&self) -> Span {
-        self.attrs
-            .iter()
-            .fold(self.span, |acc, attr| acc.to(attr.span))
+        self.attrs.iter().fold(self.span, |acc, attr| acc.to(attr.span))
     }
 }
 
@@ -3644,6 +3528,9 @@ impl Extern {
 /// included in this struct (e.g., `async unsafe fn` or `const extern "C" fn`).
 #[derive(Clone, Copy, Debug)]
 pub struct FnHeader {
+    pub is_pure: bool,
+    /// `(ptr)` in `unsafe(ptr) fn`: the hazards that a caller has to rule out.
+    pub hazards: Option<Symbol>,
     /// The `const` keyword, if any
     pub constness: Const,
     /// The `async`/`gen`/`gen asyn` marker, if there is one.
@@ -3654,16 +3541,19 @@ pub struct FnHeader {
     pub ext: Extern,
 }
 
+impl FnDecl {
+    /// No parameters and no result.
+    pub fn empty(span: Span) -> FnDecl {
+        FnDecl { effects: None, inputs: ThinVec::new(), output: FnRetTy::Default(span) }
+    }
+}
+
 impl FnHeader {
     /// Does this function header have any qualifiers or is it empty?
     pub fn has_qualifiers(&self) -> bool {
-        let Self {
-            safety,
-            coroutine_marker,
-            constness,
-            ext,
-        } = self;
-        matches!(safety, Safety::Unsafe(_))
+        let Self { is_pure, hazards: _, safety, coroutine_marker, constness, ext } = self;
+        *is_pure
+            || matches!(safety, Safety::Unsafe(_))
             || coroutine_marker.is_some()
             || matches!(constness, Const::Yes(_))
             || !matches!(ext, Extern::None)
@@ -3697,6 +3587,8 @@ impl FnHeader {
 impl Default for FnHeader {
     fn default() -> FnHeader {
         FnHeader {
+            is_pure: false,
+            hazards: None,
             safety: Safety::Default,
             coroutine_marker: None,
             constness: Const::No,
@@ -3777,6 +3669,8 @@ pub struct FnContract {
 
 #[derive(Clone, Debug)]
 pub struct Fn {
+    /// `test name { .. }`.
+    pub is_test: bool,
     pub defaultness: Defaultness,
     pub ident: Ident,
     pub generics: Generics,
@@ -3900,10 +3794,7 @@ pub struct ConstBlockItem {
 }
 
 impl ConstBlockItem {
-    pub const IDENT: Ident = Ident {
-        name: kw::Underscore,
-        span: DUMMY_SP,
-    };
+    pub const IDENT: Ident = Ident { name: kw::Underscore, span: DUMMY_SP };
 }
 
 #[derive(Clone, Debug)]
@@ -3953,26 +3844,12 @@ pub struct TestBinderExists {
 
 #[derive(Clone, Debug)]
 pub enum TestBinderConstraint {
-    And {
-        items: ThinVec<TestBinderConstraint>,
-    },
-    Or {
-        items: ThinVec<TestBinderConstraint>,
-    },
-    Ambiguity {
-        span: Span,
-    },
-    Lifetime {
-        lhs: Lifetime,
-        rhs: Lifetime,
-    },
-    PlaceholderOutlives {
-        lhs: Box<Ty>,
-        rhs: Lifetime,
-    },
-    AliasOutlives {
-        bound_type_constraint: TestBinderBoundTypeConstraint,
-    },
+    And { items: ThinVec<TestBinderConstraint> },
+    Or { items: ThinVec<TestBinderConstraint> },
+    Ambiguity { span: Span },
+    Lifetime { lhs: Lifetime, rhs: Lifetime },
+    PlaceholderOutlives { lhs: Box<Ty>, rhs: Lifetime },
+    AliasOutlives { bound_type_constraint: TestBinderBoundTypeConstraint },
 }
 
 #[derive(Clone, Debug)]
@@ -4031,11 +3908,11 @@ pub enum ItemKind {
     /// An enum definition (`enum`).
     ///
     /// E.g., `enum Foo<A, B> { C<A>, D<B> }`.
-    Enum(Ident, Generics, EnumDef),
+    Enum(Ident, Generics, EnumDef, DataKeyword),
     /// A struct definition (`struct`).
     ///
     /// E.g., `struct Foo<A> { x: A }`.
-    Struct(Ident, Generics, VariantData),
+    Struct(Ident, Generics, VariantData, DataKeyword),
     /// A union definition (`union`).
     ///
     /// E.g., `union Foo<A, B> { x: A, y: B }`.
@@ -4144,9 +4021,7 @@ impl AssocItemKind {
             Self::Const(item) => item.defaultness,
             Self::Fn(item) => item.defaultness,
             Self::Type(item) => item.defaultness,
-            Self::MacCall(..) | Self::Delegation(..) | Self::DelegationMac(..) => {
-                Defaultness::Implicit
-            }
+            Self::MacCall(..) | Self::Delegation(..) | Self::DelegationMac(..) => Defaultness::Implicit,
         }
     }
 }

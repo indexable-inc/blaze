@@ -29,7 +29,9 @@ pub(crate) fn try_apply_span_edits(src: &str, mut edits: Vec<SpanEdit>) -> Optio
     }
     len = len.checked_add(src.get(cursor..)?.len())?;
     let mut out = String::new();
-    if out.try_reserve_exact(len).is_err() { return None; }
+    if out.try_reserve_exact(len).is_err() {
+        return None;
+    }
     cursor = 0;
     for edit in edits {
         out.push_str(src.get(cursor..edit.start)?);

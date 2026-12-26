@@ -257,8 +257,11 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     /// Custom readers traversing raw maps still validate their own keys.
     pub fn strict(&self) -> Cursor<'v, 'p, A> {
         Cursor {
-            value: self.value, at: self.at, alloc: self.alloc.clone(),
-            policy: FieldPolicy::RejectExtra, depth: self.depth,
+            value: self.value,
+            at: self.at,
+            alloc: self.alloc.clone(),
+            policy: FieldPolicy::RejectExtra,
+            depth: self.depth,
         }
     }
 

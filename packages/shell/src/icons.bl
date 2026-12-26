@@ -54,8 +54,7 @@ pub fn icon_for_file(name: &str, kind: Option<&str>) -> (Icon, [f32; 4]) {
     if ext.eq_ignore_ascii_case("lock") {
         return (Icon::Lock, theme::INK_3);
     }
-    if ["toml", "json", "yaml", "yml", "ini"].iter().any(|s| ext.eq_ignore_ascii_case(s))
-    {
+    if ["toml", "json", "yaml", "yml", "ini"].iter().any(|s| ext.eq_ignore_ascii_case(s)) {
         return (Icon::Config, theme::SERIES_AQUA);
     }
     if ext.eq_ignore_ascii_case("md")
@@ -90,24 +89,13 @@ pub fn icon_for_record_key(key: &str) -> Option<(Icon, [f32; 4])> {
 }
 
 /// Draw `icon` inside the square box `[x, y, x + s, y + s]` using GPU SDF primitives.
-pub fn draw_icon(
-    scene: &mut Scene,
-    icon: Icon,
-    x: f32,
-    y: f32,
-    s: f32,
-    color: [f32; 4],
-    clip_id: u32,
-) {
+pub fn draw_icon(scene: &mut Scene, icon: Icon, x: f32, y: f32, s: f32, color: [f32; 4], clip_id: u32) {
     let cx = x + s * 0.5;
     let cy = y + s * 0.5;
     let t = (s * 0.11).clamp(1.0, 1.8);
 
     let outline = |scene: &mut Scene, [x0, y0, x1, y1]: [f32; 4], radius: f32| {
-        scene.round_rect(
-            x + s * x0, y + s * y0, x + s * x1, y + s * y1,
-            s * radius, [0.0; 4], t, color, clip_id,
-        );
+        scene.round_rect(x + s * x0, y + s * y0, x + s * x1, y + s * y1, s * radius, [0.0; 4], t, color, clip_id);
     };
 
     match icon {
@@ -124,15 +112,7 @@ pub fn draw_icon(
                 color,
                 clip_id,
             );
-            scene.over_round_rect(
-                x + s * 0.06,
-                y + s * 0.30,
-                x + s * 0.94,
-                y + s * 0.86,
-                s * 0.14,
-                color,
-                clip_id,
-            );
+            scene.over_round_rect(x + s * 0.06, y + s * 0.30, x + s * 0.94, y + s * 0.86, s * 0.14, color, clip_id);
         }
         Icon::Rust => {
             // Geometric gear/cog matching ix.dev/blaze's `build.rs` icon: ring + 6 radial teeth.
@@ -150,15 +130,7 @@ pub fn draw_icon(
         Icon::Lock => {
             // Padlock: upper shackle ring + solid rounded lower body.
             scene.over_ring(cx, y + s * 0.36, s * 0.22, t, color, clip_id);
-            scene.over_round_rect(
-                x + s * 0.18,
-                y + s * 0.44,
-                x + s * 0.82,
-                y + s * 0.88,
-                s * 0.12,
-                color,
-                clip_id,
-            );
+            scene.over_round_rect(x + s * 0.18, y + s * 0.44, x + s * 0.82, y + s * 0.88, s * 0.12, color, clip_id);
         }
         Icon::Config => {
             // Minimal 2-track sliders icon for `.toml` / `.json` / `.yaml`.
@@ -214,15 +186,7 @@ pub fn draw_icon(
         Icon::Cpu => {
             // Square chip die with tiny corner pins.
             outline(scene, [0.22, 0.22, 0.78, 0.78], 0.12);
-            scene.over_round_rect(
-                x + s * 0.40,
-                y + s * 0.40,
-                x + s * 0.60,
-                y + s * 0.60,
-                s * 0.05,
-                color,
-                clip_id,
-            );
+            scene.over_round_rect(x + s * 0.40, y + s * 0.40, x + s * 0.60, y + s * 0.60, s * 0.05, color, clip_id);
             for p in [0.36f32, 0.64] {
                 scene.line(x + s * p, y + s * 0.08, x + s * p, y + s * 0.22, t, color, clip_id);
                 scene.line(x + s * p, y + s * 0.78, x + s * p, y + s * 0.92, t, color, clip_id);

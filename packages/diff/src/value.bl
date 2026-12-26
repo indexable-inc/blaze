@@ -57,11 +57,7 @@ impl fmt::Display for ValuePatchError {
 impl core::error::Error for ValuePatchError {}
 
 /// Escape a single RFC 6901 JSON Pointer segment (`~` -> `~0`, `/` -> `~1`) and append `/segment`.
-fn append_pointer_segment<A: Allocator>(
-    base: &str,
-    segment: &str,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+fn append_pointer_segment<A: Allocator>(base: &str, segment: &str, alloc: A) -> Result<String<A>, AllocFailure> {
     let mut out = String::try_with_capacity_in(base.len() + 1 + segment.len(), alloc)?;
     out.try_push_str(base)?;
     out.try_push('/')?;
@@ -75,21 +71,14 @@ fn append_pointer_segment<A: Allocator>(
     Ok(out)
 }
 
-fn append_pointer_index<A: Allocator>(
-    base: &str,
-    index: usize,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+fn append_pointer_index<A: Allocator>(base: &str, index: usize, alloc: A) -> Result<String<A>, AllocFailure> {
     let mut out = String::try_with_capacity_in(base.len() + 21, alloc)?;
     out.try_push_str(base)?;
     let _ = write!(&mut out, "/{index}");
     Ok(out)
 }
 
-fn unescape_pointer_segment<A: Allocator>(
-    seg: &str,
-    alloc: A,
-) -> Result<Option<String<A>>, AllocFailure> {
+fn unescape_pointer_segment<A: Allocator>(seg: &str, alloc: A) -> Result<Option<String<A>>, AllocFailure> {
     let mut out = String::try_with_capacity_in(seg.len(), alloc)?;
     let mut chars = seg.chars();
     while let Some(ch) = chars.next() {
@@ -135,8 +124,7 @@ pub fn diff_values<A: Allocator + Copy>(
                 for (k, _) in om.sorted() {
                     if !nm.contains_key(k) {
                         let child_path = append_pointer_segment(task.path.as_str(), k, alloc)?;
-                        ops.try_push(ValuePatchOp::Remove { path: child_path })
-                            .map_err(|r| r.why)?;
+                        ops.try_push(ValuePatchOp::Remove { path: child_path }).map_err(|r| r.why)?;
                     }
                 }
                 // Reverse only the newly appended tasks so the LIFO walk visits keys in order.
@@ -145,11 +133,8 @@ pub fn diff_values<A: Allocator + Copy>(
                     let child_path = append_pointer_segment(task.path.as_str(), k, alloc)?;
                     match om.get(k) {
                         None => {
-                            ops.try_push(ValuePatchOp::Add {
-                                path: child_path,
-                                value: nv.copy_in(alloc),
-                            })
-                            .map_err(|r| r.why)?;
+                            ops.try_push(ValuePatchOp::Add { path: child_path, value: nv.copy_in(alloc) })
+                                .map_err(|r| r.why)?;
                         }
                         Some(ov) if ov != nv => {
                             let child = DiffTask { path: child_path, old: ov, new: nv };
@@ -170,21 +155,15 @@ pub fn diff_values<A: Allocator + Copy>(
                     while idx > nl.len() {
                         idx -= 1;
                         let child_path = append_pointer_index(task.path.as_str(), idx, alloc)?;
-                        ops.try_push(ValuePatchOp::Remove { path: child_path })
-                            .map_err(|r| r.why)?;
+                        ops.try_push(ValuePatchOp::Remove { path: child_path }).map_err(|r| r.why)?;
                     }
                 }
                 // Append new elements beyond `ol.len()`.
                 if nl.len() > ol.len() {
-                    for (offset, nv) in nl.as_slice().get(ol.len()..).unwrap_or(&[]).iter().enumerate()
-                    {
-                        let child_path =
-                            append_pointer_index(task.path.as_str(), ol.len() + offset, alloc)?;
-                        ops.try_push(ValuePatchOp::Add {
-                            path: child_path,
-                            value: nv.copy_in(alloc),
-                        })
-                        .map_err(|r| r.why)?;
+                    for (offset, nv) in nl.as_slice().get(ol.len()..).unwrap_or(&[]).iter().enumerate() {
+                        let child_path = append_pointer_index(task.path.as_str(), ol.len() + offset, alloc)?;
+                        ops.try_push(ValuePatchOp::Add { path: child_path, value: nv.copy_in(alloc) })
+                            .map_err(|r| r.why)?;
                     }
                 }
                 // Diff shared index positions (push in reverse onto LIFO stack for ascending order).
@@ -200,17 +179,15 @@ pub fn diff_values<A: Allocator + Copy>(
                     }
                 }
             }
-            (Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::Text(_) | Value::Bytes(_), _)
+            (Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_), _)
             | (Value::Map(_), Value::List(_))
             | (Value::List(_), Value::Map(_))
-            | (Value::Map(_) | Value::List(_), Value::Null | Value::Bool(_) | Value::Int(_)
-            | Value::Float(_) | Value::Text(_) | Value::Bytes(_)) => {
-                ops.try_push(ValuePatchOp::Replace {
-                    path: task.path,
-                    value: task.new.copy_in(alloc),
-                })
-                .map_err(|r| r.why)?;
+            | (
+                Value::Map(_) | Value::List(_),
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_),
+            ) => {
+                ops.try_push(ValuePatchOp::Replace { path: task.path, value: task.new.copy_in(alloc) })
+                    .map_err(|r| r.why)?;
             }
         }
     }
@@ -318,9 +295,9 @@ impl<A: Allocator + Copy> PatchEdits<A> {
             [self.root, NO_SLOT]
         };
         let at = self.slots.len();
-        self.slots.try_push(PatchSlot {
-            parent: NO_SLOT, child: [left, right], count: 1, live: true, nested: NO_SLOT,
-        }).map_err(|r| ValuePatchError::Alloc(r.why))?;
+        self.slots
+            .try_push(PatchSlot { parent: NO_SLOT, child: [left, right], count: 1, live: true, nested: NO_SLOT })
+            .map_err(|r| ValuePatchError::Alloc(r.why))?;
         self.root = at;
         self.link(at, 0, left);
         self.link(at, 1, right);
@@ -397,9 +374,9 @@ pub fn apply_value_patch<A: Allocator + Copy>(
 
     for (op_index, op) in ops.iter().enumerate() {
         let path = match op {
-            ValuePatchOp::Add { path, .. }
-            | ValuePatchOp::Remove { path }
-            | ValuePatchOp::Replace { path, .. } => path.as_str(),
+            ValuePatchOp::Add { path, .. } | ValuePatchOp::Remove { path } | ValuePatchOp::Replace { path, .. } => {
+                path.as_str()
+            }
         };
 
         if path.is_empty() {
@@ -424,9 +401,7 @@ pub fn apply_value_patch<A: Allocator + Copy>(
         // Split pointer into parent segments and final target segment.
         let mut segments = LinearGuard::new(cap::Vec::<String<A>>::new(), move |v| v.drop_with(grant));
         for raw_seg in rest.split('/') {
-            let Some(unesc) =
-                unescape_pointer_segment(raw_seg, alloc).map_err(ValuePatchError::Alloc)?
-            else {
+            let Some(unesc) = unescape_pointer_segment(raw_seg, alloc).map_err(ValuePatchError::Alloc)? else {
                 return Err(ValuePatchError::InvalidPointer { op_index });
             };
             with alloc = grant { segments.try_push(unesc) }.map_err(|r| ValuePatchError::Alloc(r.why))?;
@@ -483,19 +458,15 @@ pub fn apply_value_patch<A: Allocator + Copy>(
                 edit.fields.remove(leaf.as_str());
                 match op {
                     ValuePatchOp::Add { value, .. } => {
-                        let key = String::try_from_str_in(leaf.as_str(), alloc)
-                            .map_err(ValuePatchError::Alloc)?;
+                        let key = String::try_from_str_in(leaf.as_str(), alloc).map_err(ValuePatchError::Alloc)?;
                         map.insert(key, value.copy_in(alloc));
                     }
                     ValuePatchOp::Replace { value, .. } => {
-                        let slot = map
-                            .get_mut(leaf.as_str())
-                            .ok_or(ValuePatchError::TargetNotFound { op_index })?;
+                        let slot = map.get_mut(leaf.as_str()).ok_or(ValuePatchError::TargetNotFound { op_index })?;
                         *slot = value.copy_in(alloc);
                     }
                     ValuePatchOp::Remove { .. } => {
-                        map.remove(leaf.as_str())
-                            .ok_or(ValuePatchError::TargetNotFound { op_index })?;
+                        map.remove(leaf.as_str()).ok_or(ValuePatchError::TargetNotFound { op_index })?;
                     }
                 }
             }

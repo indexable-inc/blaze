@@ -4,7 +4,7 @@
 use syntax::SyntaxKind;
 use syntax::view::{self as ra, AstNode, HasName as _};
 
-use super::Lower;
+use super::{Lower, Symbol};
 use crate::ast::{self, DUMMY_NODE_ID, ThinVec};
 use crate::span::{Ident, Span, Spanned, sym};
 
@@ -17,6 +17,7 @@ impl Lower<'_> {
         let span = self.nsp(pat.syntax());
         if matches!(pat, ra::Pat::IdentPat(_) | ra::Pat::WildcardPat(_))
             && pat.syntax().child_token(SyntaxKind::COLON).is_some()
+            && pat.syntax().children().any(|child| ra::Type::can_cast(child.kind()))
         {
             self.unsupported(span, "a typed binding pattern");
         }
@@ -24,12 +25,14 @@ impl Lower<'_> {
             ra::Pat::IdentPat(p) => {
                 let mutbl = super::mutability(p.mut_token());
                 let (by_ref, mutbl) = match p.ref_token() {
-                    Some(_) => (
-                        ast::ByRef::Yes(ast::Pinnedness::Not, mutbl),
-                        ast::Mutability::Not,
-                    ),
+                    Some(_) => (ast::ByRef::Yes(ast::Pinnedness::Not, mutbl), ast::Mutability::Not),
                     None => (ast::ByRef::No, mutbl),
                 };
+                if p.syntax().child_token(SyntaxKind::COLON).is_some() {
+                    let ident = Ident::new(Symbol::intern(&self.written(p.syntax())), span);
+                    let kind = ast::PatKind::Ident(ast::BindingMode::NONE, ident, None);
+                    return ast::Pat { id: DUMMY_NODE_ID, kind, span };
+                }
                 let ident = match p.name() {
                     Some(n) => self.name(n),
                     None => {
@@ -42,9 +45,7 @@ impl Lower<'_> {
             }
             ra::Pat::WildcardPat(_) => ast::PatKind::Wild,
             ra::Pat::RestPat(_) => ast::PatKind::Rest,
-            ra::Pat::LiteralPat(_) | ra::Pat::ConstBlockPat(_) => {
-                ast::PatKind::Expr(self.pat_expr(pat))
-            }
+            ra::Pat::LiteralPat(_) | ra::Pat::ConstBlockPat(_) => ast::PatKind::Expr(self.pat_expr(pat)),
             ra::Pat::PathPat(p) => match p.path() {
                 Some(path) => {
                     let (qself, path) = self.path(path);
@@ -64,10 +65,7 @@ impl Lower<'_> {
                 } else {
                     ast::RangeEnd::Excluded
                 };
-                let re = Spanned {
-                    node: end,
-                    span: self.tsp(op),
-                };
+                let re = Spanned { node: end, span: self.tsp(op) };
                 let start = p.start().map(|s| self.pat_expr(s));
                 let hi = p.end().map(|e| self.pat_expr(e));
                 ast::PatKind::Range(start, hi, re)
@@ -100,25 +98,15 @@ impl Lower<'_> {
             }
             ra::Pat::TupleStructPat(p) => {
                 let (qself, path) = self.opt_path(p.path(), span);
-                ast::PatKind::TupleStruct(
-                    qself,
-                    path,
-                    p.fields().map(|f| self.pat_val(f)).collect(),
-                )
+                ast::PatKind::TupleStruct(qself, path, p.fields().map(|f| self.pat_val(f)).collect())
             }
             ra::Pat::TuplePat(p) => {
                 let fields: ThinVec<ast::Pat> = p.fields().map(|f| self.pat_val(f)).collect();
                 // `(p)` is a parenthesized pattern; `(p,)` and `(..)` are tuples.
                 let trailing_comma = p.syntax().child_token(SyntaxKind::COMMA).is_some();
-                if !trailing_comma
-                    && matches!(fields.as_slice(), [field] if !matches!(field.kind, ast::PatKind::Rest))
+                if !trailing_comma && matches!(fields.as_slice(), [field] if !matches!(field.kind, ast::PatKind::Rest))
                 {
-                    ast::PatKind::Paren(Box::new(
-                        fields
-                            .into_iter()
-                            .next()
-                            .unwrap_or_else(|| self.pat_err(span)),
-                    ))
+                    ast::PatKind::Paren(Box::new(fields.into_iter().next().unwrap_or_else(|| self.pat_err(span))))
                 } else {
                     ast::PatKind::Tuple(fields)
                 }
@@ -127,9 +115,7 @@ impl Lower<'_> {
                 Some(inner) => ast::PatKind::Paren(self.pat(inner)),
                 None => self.pat_kind_err(span),
             },
-            ra::Pat::SlicePat(p) => {
-                ast::PatKind::Slice(p.pats().map(|f| self.pat_val(f)).collect())
-            }
+            ra::Pat::SlicePat(p) => ast::PatKind::Slice(p.pats().map(|f| self.pat_val(f)).collect()),
             ra::Pat::RefPat(p) => {
                 let mutbl = super::mutability(p.mut_token());
                 let pinnedness = match p.pin_token() {
@@ -143,9 +129,7 @@ impl Lower<'_> {
             }
             ra::Pat::OrPat(p) => ast::PatKind::Or(p.pats().map(|f| self.pat_val(f)).collect()),
             ra::Pat::GuardPat(p) => match (p.pat(), p.guard()) {
-                (Some(inner), Some(guard)) => {
-                    ast::PatKind::Guard(self.pat(inner), self.guard(guard, span))
-                }
+                (Some(inner), Some(guard)) => ast::PatKind::Guard(self.pat(inner), self.guard(guard, span)),
                 (None, _) | (Some(_), None) => self.pat_kind_err(span),
             },
             ra::Pat::MacroPat(p) => match p.macro_call() {
@@ -161,19 +145,11 @@ impl Lower<'_> {
                 ast::PatKind::Err(ast::ErrorGuaranteed::unchecked_error_guaranteed())
             }
         };
-        ast::Pat {
-            id: DUMMY_NODE_ID,
-            kind,
-            span,
-        }
+        ast::Pat { id: DUMMY_NODE_ID, kind, span }
     }
 
     fn pat_err(&self, span: Span) -> ast::Pat {
-        ast::Pat {
-            id: DUMMY_NODE_ID,
-            kind: self.pat_kind_err(span),
-            span,
-        }
+        ast::Pat { id: DUMMY_NODE_ID, kind: self.pat_kind_err(span), span }
     }
 
     fn pat_kind_err(&self, span: Span) -> ast::PatKind {
@@ -206,15 +182,8 @@ impl Lower<'_> {
             ra::Pat::ConstBlockPat(p) => match p.block_expr() {
                 Some(b) => {
                     let block = self.block_expr_inner(b);
-                    let value = self.mk_expr(
-                        self.nsp(b.syntax()),
-                        ast::ExprKind::Block(block, None),
-                        ThinVec::new(),
-                    );
-                    ast::ExprKind::ConstBlock(ast::AnonConst {
-                        id: DUMMY_NODE_ID,
-                        value,
-                    })
+                    let value = self.mk_expr(self.nsp(b.syntax()), ast::ExprKind::Block(block, None), ThinVec::new());
+                    ast::ExprKind::ConstBlock(ast::AnonConst { id: DUMMY_NODE_ID, value })
                 }
                 None => return self.expr_err(span),
             },
@@ -260,9 +229,7 @@ impl Lower<'_> {
         let span = self.nsp(f.syntax());
         let attrs = self.outer_attrs(f.syntax());
         let (ident, pat, is_shorthand) = match (f.name_ref(), f.pat()) {
-            (Some(name), Some(pat)) if f.colon_token().is_some() => {
-                (self.name_ref(name), self.pat(pat), false)
-            }
+            (Some(name), Some(pat)) if f.colon_token().is_some() => (self.name_ref(name), self.pat(pat), false),
             (_, Some(pat)) => {
                 let pat = self.pat(pat);
                 let ident = if let ast::PatKind::Ident(_, ident, None) = &pat.kind {
@@ -275,21 +242,9 @@ impl Lower<'_> {
             }
             (_, None) => {
                 self.unsupported(span, "a field pattern rust-analyzer did not parse");
-                (
-                    Ident::new(sym::empty, span),
-                    Box::new(self.pat_err(span)),
-                    false,
-                )
+                (Ident::new(sym::empty, span), Box::new(self.pat_err(span)), false)
             }
         };
-        ast::PatField {
-            ident,
-            pat,
-            is_shorthand,
-            attrs,
-            id: DUMMY_NODE_ID,
-            span,
-            is_placeholder: false,
-        }
+        ast::PatField { ident, pat, is_shorthand, attrs, id: DUMMY_NODE_ID, span, is_placeholder: false }
     }
 }

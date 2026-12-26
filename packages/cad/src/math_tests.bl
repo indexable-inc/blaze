@@ -16,9 +16,9 @@
 //!   at every drawn point of the interval, and the platform's within one ulp. Control: `Shrunk`
 //!   (the interval replaced by the value at its middle), caught as `NotContained`.
 
+use crate::tests::test_text;
 use core::f64::consts::FRAC_PI_2;
 use core::fmt;
-use crate::tests::test_text;
 
 use blaze_math::{Interval, TRIG_MEDIUM_BELOW, ulp_distance};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
@@ -38,7 +38,8 @@ enum F {
     Cbrt,
 }
 
-const FUNCTIONS: [F; 11] = [F::Sin, F::Cos, F::Tan, F::Asin, F::Acos, F::Atan, F::Atan2, F::Exp, F::Ln, F::Pow, F::Cbrt];
+const FUNCTIONS: [F; 11] =
+    [F::Sin, F::Cos, F::Tan, F::Asin, F::Acos, F::Atan, F::Atan2, F::Exp, F::Ln, F::Pow, F::Cbrt];
 
 #[derive(Clone, PartialEq, Debug)]
 enum MathBroken {
@@ -82,10 +83,9 @@ impl blaze_sim::Plant<MathBroken> for MathPlant {
     fn breaks(self) -> blaze_sim::Expect<MathBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::Nudge => blaze_sim::Expect::new(
-                stringify!(MathBroken::Ulps { .. }),
-                |broken| matches!(broken, MathBroken::Ulps { .. }),
-            ),
+            Self::Nudge => blaze_sim::Expect::new(stringify!(MathBroken::Ulps { .. }), |broken| {
+                matches!(broken, MathBroken::Ulps { .. })
+            }),
         }
     }
 }
@@ -113,10 +113,9 @@ impl blaze_sim::Plant<MathBroken> for HullPlant {
     fn breaks(self) -> blaze_sim::Expect<MathBroken> {
         match self {
             Self::None => blaze_sim::Expect::new("no invariant", |_| false),
-            Self::Shrunk => blaze_sim::Expect::new(
-                stringify!(MathBroken::NotContained { .. }),
-                |broken| matches!(broken, MathBroken::NotContained { .. }),
-            ),
+            Self::Shrunk => blaze_sim::Expect::new(stringify!(MathBroken::NotContained { .. }), |broken| {
+                matches!(broken, MathBroken::NotContained { .. })
+            }),
         }
     }
 }
@@ -334,7 +333,8 @@ fn interval_of(tape: &Tape, f: &'static str) -> (f64, f64) {
 }
 
 fn hull_case(tape: &Tape, plant: impl Planted<HullPlant> + Copy) -> Result<(), Broken<MathBroken>> {
-    let f = *tape.pick(&["exp", "ln", "sin", "cos", "sqrt", "atan2", "pow_const"], "interval function").unwrap_or(&"exp");
+    let f =
+        *tape.pick(&["exp", "ln", "sin", "cos", "sqrt", "atan2", "pow_const"], "interval function").unwrap_or(&"exp");
     let (lo, hi) = interval_of(tape, f);
     let x = Interval::new(lo, hi).map_err(|e| Broken::Harness(test_text(format_args!("{e:?}"))))?;
     // `pow_const` states `k > 0` (it is monotone increasing there); it does not refuse others.

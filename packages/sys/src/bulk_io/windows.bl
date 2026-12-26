@@ -3,9 +3,8 @@
 
 use super::host::{Stats, read_chunks};
 use super::{
-    BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter,
-    DisjointWrite, FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, ReadAction, ReadProgress,
-    SealedRoMap, SliceWriter,
+    BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter, DisjointWrite,
+    FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, ReadAction, ReadProgress, SealedRoMap, SliceWriter,
     validate_disjoint_fixed_writes, validate_disjoint_writes,
 };
 use crate::Errno;
@@ -13,19 +12,13 @@ use crate::windows::{
     OwnedHandle, WinError,
     foundation::{GENERIC_READ, GENERIC_WRITE},
     fs::{
-        CREATE_ALWAYS, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_CREATION_DISPOSITION,
-        FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN,
-        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING, PositionedIo, WideCStr, flush_file_buffers,
-        set_end_of_file,
+        CREATE_ALWAYS, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_CREATION_DISPOSITION, FILE_FLAG_OVERLAPPED,
+        FILE_FLAG_SEQUENTIAL_SCAN, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING, PositionedIo, WideCStr, flush_file_buffers, set_end_of_file,
     },
 };
 
-pub(super) fn wide_path<'a>(
-    path: &[u8],
-    buffer: &'a mut [u16; 1024],
-    index: usize,
-) -> Result<WideCStr<'a>, BulkError> {
+pub(super) fn wide_path<'a>(path: &[u8], buffer: &'a mut [u16; 1024], index: usize) -> Result<WideCStr<'a>, BulkError> {
     let invalid = BulkError::InvalidPath { index };
     // Like an embedded NUL, malformed UTF-8 invalidates this batch entry.
     let path = match core::str::from_utf8(path) {
@@ -105,16 +98,14 @@ impl WindowsBulkReader<'_> {
     ) -> Result<BatchReadOutcome, BulkError> {
         let slot = pool.slot_slice_mut(request.slot_index)?;
         let capacity = slot.len();
-        let buffer = slot
-            .get_mut(..request.max_bytes)
-            .ok_or(BulkError::BufferTooSmall { needed: request.max_bytes, capacity })?;
+        let buffer =
+            slot.get_mut(..request.max_bytes).ok_or(BulkError::BufferTooSmall { needed: request.max_bytes, capacity })?;
         let mut path_units = [0; 1024];
         let path = wide_path(request.path, &mut path_units, index)?;
         let file = open_input(path)?;
         let mut io = PositionedIo::new(&file).map_err(|error| os_error(BulkOp::ReadFixed, error))?;
 
-        let mut progress =
-            ReadProgress::new(buffer.len(), request.expected_len, crate::u32_to_usize(u32::MAX));
+        let mut progress = ReadProgress::new(buffer.len(), request.expected_len, crate::u32_to_usize(u32::MAX));
         let stats = self.stats.get_mut();
         loop {
             match progress.next_action() {
@@ -123,14 +114,12 @@ impl WindowsBulkReader<'_> {
                     let Some(chunk) = buffer.get_mut(offset..end) else {
                         return Err(BulkError::BufferTooSmall { needed: end, capacity: buffer.len() });
                     };
-                    let result = io.read_at(crate::usize_to_u64(offset), chunk)
-                        .map_err(WinError::to_errno);
+                    let result = io.read_at(crate::usize_to_u64(offset), chunk).map_err(WinError::to_errno);
                     progress.on_read(result, stats);
                 }
                 ReadAction::ProbeCap { offset } => {
                     let mut probe = [0u8; 1];
-                    let result = io.read_at(offset, &mut probe)
-                        .map_err(WinError::to_errno);
+                    let result = io.read_at(offset, &mut probe).map_err(WinError::to_errno);
                     progress.on_probe(result, stats);
                 }
                 ReadAction::Complete(outcome) => {
@@ -152,10 +141,7 @@ impl BulkReader for WindowsBulkReader<'_> {
         outcomes: &mut [Result<BatchReadOutcome, BulkError>],
     ) -> Result<usize, BulkError> {
         if requests.len() != outcomes.len() {
-            return Err(BulkError::OutputMismatch {
-                requests: requests.len(),
-                outcomes: outcomes.len(),
-            });
+            return Err(BulkError::OutputMismatch { requests: requests.len(), outcomes: outcomes.len() });
         }
         let mut successes = 0usize;
         let mut index = 0usize;
@@ -174,11 +160,7 @@ impl BulkReader for WindowsBulkReader<'_> {
         max_bytes: usize,
         pool: &mut FixedSlabPool,
     ) -> Result<BatchReadOutcome, BulkError> {
-        self.read_request(
-            &BatchReadReq { path, slot_index, max_bytes, expected_len: None },
-            0,
-            pool,
-        )
+        self.read_request(&BatchReadReq { path, slot_index, max_bytes, expected_len: None }, 0, pool)
     }
 
     #[blaze::limit(panic)]
@@ -213,10 +195,7 @@ impl WindowsSliceWriter<'static> {
     }
 }
 
-fn open_output(
-    path: &[u8],
-    disposition: FILE_CREATION_DISPOSITION,
-) -> Result<OwnedHandle, BulkError> {
+fn open_output(path: &[u8], disposition: FILE_CREATION_DISPOSITION) -> Result<OwnedHandle, BulkError> {
     let mut path_units = [0; 1024];
     let path = wide_path(path, &mut path_units, 0)?;
     // GENERIC_WRITE includes FILE_WRITE_DATA and is required for FlushFileBuffers.
@@ -241,12 +220,7 @@ fn prepare_len(bytes: u64) -> Result<(), BulkError> {
     Ok(())
 }
 
-fn write_all(
-    file: &OwnedHandle,
-    offset: u64,
-    bytes: &[u8],
-    stats: &mut BulkStats,
-) -> Result<(), BulkError> {
+fn write_all(file: &OwnedHandle, offset: u64, bytes: &[u8], stats: &mut BulkStats) -> Result<(), BulkError> {
     if bytes.is_empty() {
         return Ok(());
     }
@@ -311,15 +285,14 @@ impl WindowsSliceWriter<'_> {
         let mut retries = 0;
         let mut transferred = 0;
         while transferred < expected {
-            let remaining = dst.get_mut(transferred..).ok_or(BulkError::InvalidArg {
-                op: BulkOp::ReadFixed,
-                what: "output read position exceeds buffer",
-            })?;
+            let remaining = dst
+                .get_mut(transferred..)
+                .ok_or(BulkError::InvalidArg { op: BulkOp::ReadFixed, what: "output read position exceeds buffer" })?;
             let window = remaining.len().min(crate::u32_to_usize(u32::MAX));
             match io.read_at(offset + crate::usize_to_u64(transferred), remaining).map_err(WinError::to_errno) {
-                Ok(0) => return Err(BulkError::ShortIoExhausted {
-                    op: BulkOp::ReadFixed, offset, transferred, expected,
-                }),
+                Ok(0) => {
+                    return Err(BulkError::ShortIoExhausted { op: BulkOp::ReadFixed, offset, transferred, expected })
+                }
                 Ok(n) if n > window => {
                     return Err(BulkError::Os { op: BulkOp::ReadFixed, errno: Errno::Overflow });
                 }
@@ -341,8 +314,7 @@ impl WindowsSliceWriter<'_> {
 impl SliceWriter for WindowsSliceWriter<'_> {
     fn prepare_output(&mut self, total_bytes: u64) -> Result<(), BulkError> {
         prepare_len(total_bytes)?;
-        set_end_of_file(self.file.handle(), total_bytes)
-            .map_err(|error| os_error(BulkOp::Preallocate, error))
+        set_end_of_file(self.file.handle(), total_bytes).map_err(|error| os_error(BulkOp::Preallocate, error))
     }
 
     fn write_disjoint_slices(
@@ -357,11 +329,7 @@ impl SliceWriter for WindowsSliceWriter<'_> {
         Ok(total)
     }
 
-    fn write_fixed_slices(
-        &mut self,
-        pool: &FixedSlabPool,
-        slices: &[FixedSliceWrite],
-    ) -> Result<u64, BulkError> {
+    fn write_fixed_slices(&mut self, pool: &FixedSlabPool, slices: &[FixedSliceWrite]) -> Result<u64, BulkError> {
         let total = validate_disjoint_fixed_writes(pool, slices)?;
         for slice in slices {
             let slot = pool.slot_slice(slice.slot_index)?;
@@ -417,11 +385,7 @@ impl BulkIo for WindowsBulkIo {
         WindowsBulkReader { stats: Stats::Borrowed(&mut self.stats) }
     }
 
-    fn open_writer(
-        &mut self,
-        path: &[u8],
-        total_bytes: u64,
-    ) -> Result<Self::Writer<'_>, BulkError> {
+    fn open_writer(&mut self, path: &[u8], total_bytes: u64) -> Result<Self::Writer<'_>, BulkError> {
         prepare_len(total_bytes)?;
         let file = open_output(path, CREATE_ALWAYS)?;
         let mut writer = WindowsSliceWriter { file, stats: Stats::Borrowed(&mut self.stats) };

@@ -68,8 +68,7 @@ fn meeting_depth(rows: usize, cols: usize) -> Option<usize> {
 /// A minimal script, or None when the search exceeds its budget.
 fn diff(old: &[&str], new: &[&str], remaining: &mut usize) -> Option<Vec<Op>> {
     let max_d = meeting_depth(old.len(), new.len())?.checked_add(1)?;
-    let mut search =
-        Search { forward: V::new(max_d)?, backward: V::new(max_d)?, remaining: *remaining };
+    let mut search = Search { forward: V::new(max_d)?, backward: V::new(max_d)?, remaining: *remaining };
     let mut ops = Vec::new();
     let result = conquer(old, 0..old.len(), new, 0..new.len(), &mut search, &mut ops, 64);
     *remaining = search.remaining;
@@ -185,27 +184,20 @@ fn middle_snake(
             }
             search.forward.set(k, x)?;
             let other = delta.checked_sub(k)?;
-            if odd
-                && other.checked_abs()? < d
-                && x.checked_add(search.backward.get(other)?)? >= rows
-            {
+            if odd && other.checked_abs()? < d && x.checked_add(search.backward.get(other)?)? >= rows {
                 return Some((o.start.checked_add(start.0)?, n.start.checked_add(start.1)?));
             }
         }
         for k in (-d..=d).rev().step_by(2) {
             let (mut x, mut y) = search.backward.step(k, d)?;
             if x < rows && y < cols {
-                let run =
-                    search.suffix(old.get(o.start..o.end - x)?, new.get(n.start..n.end - y)?)?;
+                let run = search.suffix(old.get(o.start..o.end - x)?, new.get(n.start..n.end - y)?)?;
                 x += run;
                 y += run;
             }
             search.backward.set(k, x)?;
             let other = delta.checked_sub(k)?;
-            if !odd
-                && other.checked_abs()? <= d
-                && x.checked_add(search.forward.get(other)?)? >= rows
-            {
+            if !odd && other.checked_abs()? <= d && x.checked_add(search.forward.get(other)?)? >= rows {
                 return Some((o.end.checked_sub(x)?, n.end.checked_sub(y)?));
             }
         }
@@ -346,17 +338,9 @@ fn hunks(mut ops: Vec<Op>, context: usize) -> Vec<Vec<Op>> {
             // A long equal run ends this hunk and starts the next. Only one between two changes
             // is this long: the first and the last were trimmed to `context` above.
             let (o, n) = (op.old, op.new);
-            current.push(Op {
-                tag: Tag::Equal,
-                old: o.start..o.start + context,
-                new: n.start..n.start + context,
-            });
+            current.push(Op { tag: Tag::Equal, old: o.start..o.start + context, new: n.start..n.start + context });
             hunks.push(core::mem::take(&mut current));
-            current.push(Op {
-                tag: Tag::Equal,
-                old: o.end - context..o.end,
-                new: n.end - context..n.end,
-            });
+            current.push(Op { tag: Tag::Equal, old: o.end - context..o.end, new: n.end - context..n.end });
             continue;
         }
         current.push(op);
@@ -388,11 +372,8 @@ mod tests {
 
     #[test]
     fn comparison_budget_is_shared_across_directions() {
-        let mut search = Search {
-            forward: V { offset: 0, v: Vec::new() },
-            backward: V { offset: 0, v: Vec::new() },
-            remaining: 7,
-        };
+        let mut search =
+            Search { forward: V { offset: 0, v: Vec::new() }, backward: V { offset: 0, v: Vec::new() }, remaining: 7 };
         assert_eq!(search.prefix(&["abc"], &["abd"]), Some(0));
         assert_eq!(search.suffix(&["abc"], &["abc"]), None);
     }
@@ -436,10 +417,7 @@ mod tests {
         assert_eq!(out, "--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n a\n-b\n+x\n c\n");
         let mut out = String::new();
         unified(&mut out, "old", "new\n", "a/f", "b/f", 3, &mut (64 << 20));
-        assert_eq!(
-            out,
-            "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n"
-        );
+        assert_eq!(out, "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n");
         let mut out = String::new();
         unified(&mut out, "same\n", "same\n", "a/f", "b/f", 3, &mut (64 << 20));
         assert_eq!(out, "");

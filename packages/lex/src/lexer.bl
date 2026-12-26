@@ -213,11 +213,7 @@ fn is_emoji(c: char) -> bool {
 
 #[inline]
 pub(crate) fn find_byte(cpu: Cpu, bytes: &[u8], byte: u8) -> Option<usize> {
-    if cpu.path == Path::Scalar {
-        scalar_oracle::find_byte(bytes, byte)
-    } else {
-        simd::find_byte(bytes, byte)
-    }
+    if cpu.path == Path::Scalar { scalar_oracle::find_byte(bytes, byte) } else { simd::find_byte(bytes, byte) }
 }
 
 #[inline]
@@ -564,7 +560,9 @@ impl<'a> Cursor<'a> {
                 };
                 TokenKind::Literal { kind, suffix_start }
             }
-            (Some(b'r'), Prefix::Byte | Prefix::C) if matches!(self.text.as_bytes().get(self.pos + 1), Some(b'"' | b'#')) => {
+            (Some(b'r'), Prefix::Byte | Prefix::C)
+                if matches!(self.text.as_bytes().get(self.pos + 1), Some(b'"' | b'#')) =>
+            {
                 self.pos += 1;
                 let n_hashes = self.raw_double_quoted_string();
                 let suffix_start = self.pos_within_token();
@@ -673,7 +671,10 @@ impl<'a> Cursor<'a> {
         match self.text.as_bytes().get(self.pos) {
             Some(b'\'') => {
                 self.pos += 1;
-                TokenKind::Literal { kind: LiteralKind::Char { terminated: true }, suffix_start: self.pos_within_token() }
+                TokenKind::Literal {
+                    kind: LiteralKind::Char { terminated: true },
+                    suffix_start: self.pos_within_token(),
+                }
             }
             Some(b'#') if !starts_with_number => TokenKind::UnknownPrefixLifetime,
             Some(_) | None => TokenKind::Lifetime { starts_with_number },
@@ -902,7 +903,13 @@ const HEX_BYTE: [u8; 256] = {
     let mut rest = table.as_mut_slice();
     let mut byte = 0u8;
     while let Some((slot, tail)) = rest.split_first_mut() {
-        *slot = if byte == b'_' { 1 } else if byte.is_ascii_hexdigit() { 2 } else { 0 };
+        *slot = if byte == b'_' {
+            1
+        } else if byte.is_ascii_hexdigit() {
+            2
+        } else {
+            0
+        };
         rest = tail;
         byte = byte.wrapping_add(1);
     }

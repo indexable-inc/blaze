@@ -22,8 +22,8 @@ use blaze_sys::{
     linux::{self as sys, OpenFlags, OwnedFd},
 };
 
-use crate::raw::retry_intr;
 pub(crate) use crate::raw::INTERRUPTS_MOST;
+use crate::raw::retry_intr;
 
 /// A bug planted for a test's control.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -80,19 +80,13 @@ fn open(path: &Path, flags: OpenFlags, plant: Plant) -> io::Result<OwnedFd> {
     let flags = flags.with(OpenFlags::CLOSE_ON_EXEC);
     super::with_c_path(path, |path| {
         let path = blaze_sys::Path::new(path);
-        retry_intr(|| sys::openat(sys::CWD, path, flags, 0o666))
-            .map_err(|errno| os_error(errno, plant))
+        retry_intr(|| sys::openat(sys::CWD, path, flags, 0o666)).map_err(|errno| os_error(errno, plant))
     })
 }
 
 /// Up to `into.len()` bytes of `fd` from `at`: how many were read, fewer only at the file's
 /// end. A short read is continued.
-pub(crate) fn read_full(
-    calls: &impl Calls,
-    fd: Fd,
-    into: &mut [u8],
-    at: u64,
-) -> Result<usize, Errno> {
+pub(crate) fn read_full(calls: &impl Calls, fd: Fd, into: &mut [u8], at: u64) -> Result<usize, Errno> {
     if !crate::valid_positional_span(at, into.len()) {
         return Err(Errno::Inval);
     }
@@ -111,13 +105,7 @@ pub(crate) fn read_full(
 
 /// All of `bytes` written to `fd`: at `at`, or for `None` at the descriptor's position (its
 /// end, for an append). A short write is continued; a write of nothing is `WriteZero`.
-pub(crate) fn write_all(
-    calls: &impl Calls,
-    fd: Fd,
-    bytes: &[u8],
-    at: Option<u64>,
-    plant: Plant,
-) -> io::Result<()> {
+pub(crate) fn write_all(calls: &impl Calls, fd: Fd, bytes: &[u8], at: Option<u64>, plant: Plant) -> io::Result<()> {
     if at.is_some_and(|offset| !crate::valid_positional_span(offset, bytes.len())) {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
@@ -152,8 +140,7 @@ pub(crate) fn read(path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(len).map_err(io::Error::other)?;
     bytes.resize(len, 0);
-    let read = read_full(&Kernel, file.fd(), &mut bytes, at)
-        .map_err(|errno| os_error(errno, Plant::None))?;
+    let read = read_full(&Kernel, file.fd(), &mut bytes, at).map_err(|errno| os_error(errno, Plant::None))?;
     bytes.truncate(read);
     Ok(bytes)
 }
@@ -213,8 +200,7 @@ pub(crate) fn write_back(path: &Path) -> io::Result<()> {
     let file = open(path, OpenFlags::READ, Plant::None)?;
     let flags = sys::SyncRange::WAIT_BEFORE | sys::SyncRange::WRITE | sys::SyncRange::WAIT_AFTER;
     // A length of 0 is to the file's end.
-    retry_intr(|| sys::sync_file_range(file.fd(), 0, 0, flags))
-        .map_err(|errno| os_error(errno, Plant::None))
+    retry_intr(|| sys::sync_file_range(file.fd(), 0, 0, flags)).map_err(|errno| os_error(errno, Plant::None))
 }
 
 /// [`crate::Effect::SyncDir`]: the directory at `path` opened and synced, so the names in it
@@ -254,8 +240,8 @@ mod tests {
     use core::cell::Cell;
 
     use super::{
-        Calls, Errno, Fd, INTERRUPTS_MOST, Kernel, OpenFlags, Path, Plant, append, io, open,
-        read, read_full, retry_intr, sync, sync_dir, truncate, write_all, write_at, write_back,
+        Calls, Errno, Fd, INTERRUPTS_MOST, Kernel, OpenFlags, Path, Plant, append, io, open, read, read_full,
+        retry_intr, sync, sync_dir, truncate, write_all, write_at, write_back,
     };
     use crate::ok;
 

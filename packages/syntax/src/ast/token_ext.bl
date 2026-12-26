@@ -4,10 +4,7 @@ use core::{num::ParseIntError, ops::Range};
 use std::borrow::Cow;
 
 use parser::SyntaxKind;
-use parser::unescape::{
-    EscapeError, unescape_byte, unescape_byte_str, unescape_char,
-    unescape_str,
-};
+use parser::unescape::{EscapeError, unescape_byte, unescape_byte_str, unescape_char, unescape_str};
 
 pub(crate) use crate::c_string::c_string_value;
 use crate::{
@@ -24,11 +21,7 @@ pub(crate) fn comment_contents(text: &str) -> &str {
     }
 }
 
-pub(crate) fn marked_comment_contents(
-    text: &str,
-    prefix_len: usize,
-    followed_by_lf: impl FnOnce() -> bool,
-) -> &str {
+pub(crate) fn marked_comment_contents(text: &str, prefix_len: usize, followed_by_lf: impl FnOnce() -> bool) -> &str {
     let shape = CommentShape::from_text(text);
     let Some(text) = text.get(prefix_len..) else { return text };
     match shape {
@@ -100,10 +93,7 @@ impl AstToken for AnyComment {
     where
         Self: Sized,
     {
-        matches!(
-            kind,
-            SyntaxKind::COMMENT | SyntaxKind::INNER_DOC_COMMENT | SyntaxKind::OUTER_DOC_COMMENT
-        )
+        matches!(kind, SyntaxKind::COMMENT | SyntaxKind::INNER_DOC_COMMENT | SyntaxKind::OUTER_DOC_COMMENT)
     }
 
     fn cast(syntax: SyntaxToken) -> Option<Self>
@@ -200,10 +190,7 @@ impl QuoteOffsets {
         let left = TextSize::try_from(left + 1).ok()?;
         let right = TextSize::try_from(right).ok()?;
         Some(QuoteOffsets {
-            quotes: (
-                TextRange::new(TextSize::from(0), left),
-                TextRange::new(right, close_end),
-            ),
+            quotes: (TextRange::new(TextSize::from(0), left), TextRange::new(right, close_end)),
             contents: TextRange::new(left, right),
         })
     }
@@ -216,11 +203,7 @@ impl QuoteOffsets {
     }
 }
 
-pub(crate) fn unescape_literal(
-    prefix: &str,
-    text: &str,
-    mut cb: impl FnMut(Range<usize>, Result<char, EscapeError>),
-) {
+pub(crate) fn unescape_literal(prefix: &str, text: &str, mut cb: impl FnMut(Range<usize>, Result<char, EscapeError>)) {
     match prefix {
         "br" => unescape_byte_str(text, |r, v| cb(r, v.map(char::from))),
         "cr" => crate::c_string::unescape_c_chars(text, cb),
@@ -228,11 +211,7 @@ pub(crate) fn unescape_literal(
     }
 }
 
-pub(crate) fn check_raw_literal(
-    prefix: &str,
-    text: &str,
-    mut cb: impl FnMut(Range<usize>, Result<char, EscapeError>),
-) {
+pub(crate) fn check_raw_literal(prefix: &str, text: &str, mut cb: impl FnMut(Range<usize>, Result<char, EscapeError>)) {
     match prefix {
         "br" => parser::unescape::check_raw_byte_str(text, |r, v| cb(r, v.map(char::from))),
         "cr" => parser::unescape::check_raw_c_str(text, |r, v| cb(r, v.map(|c| c.get()))),
@@ -246,8 +225,7 @@ pub(crate) fn escape_emitter(
     mut cb: impl FnMut(TextRange, Result<char, EscapeError>),
 ) -> impl FnMut(Range<usize>, Result<char, EscapeError>) {
     move |range: Range<usize>, value| {
-        let (Ok(s), Ok(e)) = (TextSize::try_from(range.start), TextSize::try_from(range.end))
-        else { return };
+        let (Ok(s), Ok(e)) = (TextSize::try_from(range.start), TextSize::try_from(range.end)) else { return };
         let Some(range) = TextRange::checked_new(s, e) else { return };
         if let Some(escaped) = range.checked_add(start) {
             cb(escaped, value);
@@ -326,11 +304,12 @@ pub(crate) fn string_value(text: &str, raw: bool) -> Result<Cow<'_, str>, Escape
     let mut buf = String::new();
     let mut prev_end = 0;
     let mut has_error = None;
-    let emit = |char_range: Range<usize>, unescaped_char: Result<char, EscapeError>| match (unescaped_char, buf.capacity() == 0) {
+    let emit = |char_range: Range<usize>, unescaped_char: Result<char, EscapeError>| match (
+        unescaped_char,
+        buf.capacity() == 0,
+    ) {
         (Ok(c), false) => buf.push(c),
-        (Ok(c), true) if char_range.len() == c.len_utf8() && char_range.start == prev_end => {
-            prev_end = char_range.end
-        }
+        (Ok(c), true) if char_range.len() == c.len_utf8() && char_range.start == prev_end => prev_end = char_range.end,
         (Ok(c), true) => {
             let Some(prefix) = text.get(..prev_end) else {
                 has_error = Some(EscapeError::LoneSlash);
@@ -376,9 +355,7 @@ pub(crate) fn byte_string_value(text: &str, raw: bool) -> Result<Cow<'_, [u8]>, 
     let emit = |char_range: Range<usize>, unescaped_byte: Result<u8, EscapeError>| {
         match (unescaped_byte, buf.capacity() == 0) {
             (Ok(b), false) => buf.push(b),
-            (Ok(_), true) if char_range.len() == 1 && char_range.start == prev_end => {
-                prev_end = char_range.end
-            }
+            (Ok(_), true) if char_range.len() == 1 && char_range.start == prev_end => prev_end = char_range.end,
             (Ok(b), true) => {
                 let Some(prefix) = text.as_bytes().get(..prev_end) else {
                     has_error = Some(EscapeError::LoneSlash);
@@ -430,12 +407,10 @@ pub(crate) fn split_integer(text: &str) -> (&str, &str, &str) {
 pub(crate) fn split_number(text: &str) -> (&str, &str) {
     use rustc_lexer::{FrontmatterAllowed, LiteralKind, Token, TokenKind};
     let Some(Token {
-        kind: TokenKind::Literal {
-            kind: LiteralKind::Int { .. } | LiteralKind::Float { .. },
-            suffix_start,
-        },
+        kind: TokenKind::Literal { kind: LiteralKind::Int { .. } | LiteralKind::Float { .. }, suffix_start },
         len,
-    }) = rustc_lexer::tokenize(text, FrontmatterAllowed::No).next() else {
+    }) = rustc_lexer::tokenize(text, FrontmatterAllowed::No).next()
+    else {
         return (text, "");
     };
     if u32::try_from(text.len()) != Ok(len) {
@@ -495,8 +470,7 @@ pub enum Radix {
 }
 
 impl Radix {
-    pub const ALL: &'static [Radix] =
-        &[Radix::Binary, Radix::Octal, Radix::Decimal, Radix::Hexadecimal];
+    pub const ALL: &'static [Radix] = &[Radix::Binary, Radix::Octal, Radix::Decimal, Radix::Hexadecimal];
 
     pub(crate) const fn base(self) -> u32 {
         match self {
@@ -553,12 +527,8 @@ pub enum AnyString {
 
 pub(crate) fn from_utf8(s: Cow<'_, [u8]>) -> Result<Cow<'_, str>, EscapeError> {
     match s {
-        Cow::Borrowed(s) => str::from_utf8(s)
-            .map_err(|_| EscapeError::NonAsciiCharInByte)
-            .map(Cow::Borrowed),
-        Cow::Owned(s) => String::from_utf8(s)
-            .map_err(|_| EscapeError::NonAsciiCharInByte)
-            .map(Cow::Owned),
+        Cow::Borrowed(s) => str::from_utf8(s).map_err(|_| EscapeError::NonAsciiCharInByte).map(Cow::Borrowed),
+        Cow::Owned(s) => String::from_utf8(s).map_err(|_| EscapeError::NonAsciiCharInByte).map(Cow::Owned),
     }
 }
 
@@ -574,9 +544,7 @@ impl AnyString {
 
 impl ast::AstToken for AnyString {
     fn can_cast(kind: crate::SyntaxKind) -> bool {
-        ast::String::can_cast(kind)
-            || ast::ByteString::can_cast(kind)
-            || ast::CString::can_cast(kind)
+        ast::String::can_cast(kind) || ast::ByteString::can_cast(kind) || ast::CString::can_cast(kind)
     }
 
     fn cast(syntax: crate::SyntaxToken) -> Option<Self> {
@@ -697,13 +665,7 @@ mod tests {
     }
 
     fn check_string_value<'a>(lit: &str, expected: impl Into<Option<&'a str>>) {
-        assert_eq!(
-            ast::String { syntax: literal(&format!("\"{lit}\"")) }
-                .value()
-                .as_deref()
-                .ok(),
-            expected.into()
-        );
+        assert_eq!(ast::String { syntax: literal(&format!("\"{lit}\"")) }.value().as_deref().ok(), expected.into());
     }
 
     #[test]
@@ -719,15 +681,9 @@ bcde", "abcde",
         );
     }
 
-    fn check_byte_string_value<'a, const N: usize>(
-        lit: &str,
-        expected: impl Into<Option<&'a [u8; N]>>,
-    ) {
+    fn check_byte_string_value<'a, const N: usize>(lit: &str, expected: impl Into<Option<&'a [u8; N]>>) {
         assert_eq!(
-            ast::ByteString { syntax: literal(&format!("b\"{lit}\"")) }
-                .value()
-                .as_deref()
-                .ok(),
+            ast::ByteString { syntax: literal(&format!("b\"{lit}\"")) }.value().as_deref().ok(),
             expected.into().map(|value| &value[..])
         );
     }

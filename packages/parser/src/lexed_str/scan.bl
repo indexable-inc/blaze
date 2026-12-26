@@ -18,14 +18,12 @@
 //! where only Unicode's tables can say where it ends. That is dispatch by token class, not a
 //! second set of rules: the tests check both agree at every offset of every test file.
 
-use blaze_phf::{name_hash_finish, name_hash_start, name_hash_word};
 use crate::unescape::{Mode, check_for_errors, unescape_byte, unescape_char};
+use blaze_phf::{name_hash_finish, name_hash_start, name_hash_word};
 
 use super::{
     CHECKPOINT, KIND_BITS, LONG, LexedStr, can_be_raw,
-    classify::{
-        Classes, NEWLINE, QUOTE, SIMPLE_PUNCT, SLASH_STAR, SPECIAL, START, is_simple_first,
-    },
+    classify::{Classes, NEWLINE, QUOTE, SIMPLE_PUNCT, SLASH_STAR, SPECIAL, START, is_simple_first},
     err_to_msg,
 };
 use crate::{Edition, SyntaxKind, syntax_kind::keywords};
@@ -125,13 +123,7 @@ type Names = Option<crate::scratch::Lent<Vec<u64>>>;
 /// `edition` or `IDENT`, from one read of its bytes: an 8-byte window when it is 8 bytes or
 /// fewer, which with `HASH` is also its [`blaze_phf::name_hash`], pushed onto `names`.
 #[inline(always)]
-fn kind_of<const HASH: bool>(
-    text: &str,
-    p: usize,
-    len: usize,
-    edition: Edition,
-    names: &mut Names,
-) -> SyntaxKind {
+fn kind_of<const HASH: bool>(text: &str, p: usize, len: usize, edition: Edition, names: &mut Names) -> SyntaxKind {
     let bytes = text.as_bytes();
     match FIRST[usize::from(bytes[p])] {
         SyntaxKind::IDENT if len <= 8 => {
@@ -181,13 +173,7 @@ fn pack<const HASH: bool>(
 
 /// [`pack`] of a token shorter than 64 bytes: one that starts and ends in the same block.
 #[inline(always)]
-fn pack_short<const HASH: bool>(
-    text: &str,
-    p: usize,
-    e: usize,
-    edition: Edition,
-    names: &mut Names,
-) -> u32 {
+fn pack_short<const HASH: bool>(text: &str, p: usize, e: usize, edition: Edition, names: &mut Names) -> u32 {
     let len = e - p;
     debug_assert!(len < 64);
     let kind = kind_of::<HASH>(text, p, len, edition, names).bits();
@@ -279,13 +265,10 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
             }
             let e = at + crate::wide(first_hard.trailing_zeros());
             let after = bytes.get(e).copied().unwrap_or(0);
-            if STOPS[usize::from(after)] & FLAGS[usize::from(bytes[p])] != 0
-                || OUTLINE && bytes[p] == b'{'
-            {
+            if STOPS[usize::from(after)] & FLAGS[usize::from(bytes[p])] != 0 || OUTLINE && bytes[p] == b'{' {
                 break Closed::Stop;
             }
-            window[n & 63] =
-                pack::<HASH>(text, (p, e), edition, base + n, (&mut *long, &mut *names));
+            window[n & 63] = pack::<HASH>(text, (p, e), edition, base + n, (&mut *long, &mut *names));
             starts[n & 63] = super::offset(p);
             n += 1;
             p = e;
@@ -306,9 +289,7 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
                 if let Some(names) = names.as_deref_mut().filter(|_| LexedStr::has_name_hash(kind)) {
                     // A raw identifier, as `LexedStr::push` hashes it.
                     let name = &text[p..p + len];
-                    names.push(blaze_phf::name_hash(
-                        name.strip_prefix("r#").unwrap_or(name).as_bytes(),
-                    ));
+                    names.push(blaze_phf::name_hash(name.strip_prefix("r#").unwrap_or(name).as_bytes()));
                 }
                 window[n & 63] = kind.bits() | super::offset(len) << KIND_BITS;
                 starts[n & 63] = super::offset(p);
@@ -353,11 +334,7 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
 /// token start below its length), as the converter converts it, when the bytes decide it and it
 /// has no lexer error; `None` when `rustc_lexer` must lex it. The kind is final: a raw
 /// identifier is `IDENT` whatever its name.
-pub(super) fn special(
-    text: &str,
-    at: usize,
-    classes: &mut Classes<'_>,
-) -> Option<(SyntaxKind, usize)> {
+pub(super) fn special(text: &str, at: usize, classes: &mut Classes<'_>) -> Option<(SyntaxKind, usize)> {
     let bytes = text.as_bytes();
     let byte = |i: usize| bytes.get(i).copied();
     match bytes[at] {
@@ -448,9 +425,7 @@ pub(super) fn body_len(text: &str, at: usize, classes: &mut Classes<'_>) -> Opti
                 }
                 let (kind, len) = special(text, start, classes)?;
                 #[cfg(test)]
-                if kind == SyntaxKind::CHAR
-                    && &text[start..start + len] == "'}'"
-                    && plant::on(plant::Plant::CharCloses)
+                if kind == SyntaxKind::CHAR && &text[start..start + len] == "'}'" && plant::on(plant::Plant::CharCloses)
                 {
                     // The planted bug: the char's `}` taken for a close.
                     if depth.brace(b'}', start + 1).is_some() {
@@ -464,8 +439,7 @@ pub(super) fn body_len(text: &str, at: usize, classes: &mut Classes<'_>) -> Opti
                         b'{' | b'}' => return None,
                         _ => (),
                     }
-                } else if kind == SyntaxKind::OUTER_DOC_COMMENT
-                    && next_token_byte(text, start + len, classes)? == b'}'
+                } else if kind == SyntaxKind::OUTER_DOC_COMMENT && next_token_byte(text, start + len, classes)? == b'}'
                 {
                     return None;
                 }
@@ -720,11 +694,7 @@ fn clean_str(text: &str, mode: Mode) -> bool {
 }
 
 /// `rustc_lexer`'s `lifetime_or_char` at the `'` at `at`.
-fn lifetime_or_char(
-    text: &str,
-    at: usize,
-    classes: &mut Classes<'_>,
-) -> Option<(SyntaxKind, usize)> {
+fn lifetime_or_char(text: &str, at: usize, classes: &mut Classes<'_>) -> Option<(SyntaxKind, usize)> {
     let bytes = text.as_bytes();
     // A lone `'` at the end is an unterminated char.
     let first = *bytes.get(at + 1)?;
@@ -822,9 +792,7 @@ fn raw_string(
         let found = classes.next_bit(QUOTE, from);
         match bytes.get(found) {
             None => return None,
-            Some(b'"')
-                if bytes[found + 1..].iter().take(n).take_while(|&&b| b == b'#').count() == n =>
-            {
+            Some(b'"') if bytes[found + 1..].iter().take(n).take_while(|&&b| b == b'#').count() == n => {
                 break found + 1 + n;
             }
             // A `"` with too few `#`s, or a `\`, which a raw string does not escape with.

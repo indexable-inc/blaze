@@ -38,7 +38,9 @@ pub enum DiskError {
 impl Show for DiskError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
-            Self::Nul { path } => out.str("path ").show(&Lossy(path.as_os_str().as_bytes())).str(" contains a NUL byte"),
+            Self::Nul { path } => {
+                out.str("path ").show(&Lossy(path.as_os_str().as_bytes())).str(" contains a NUL byte")
+            }
             Self::NotFile { path } => out.show(&Lossy(path.as_os_str().as_bytes())).str(" is not a regular file"),
             Self::TooLarge { path, limit } => out
                 .show(&Lossy(path.as_os_str().as_bytes()))
@@ -51,8 +53,12 @@ impl Show for DiskError {
                 .str(" exceeds ")
                 .int(*limit)
                 .str(" entries"),
-            Self::Io { doing, path, error } => out.str(doing).str(" ").show(&Lossy(path.as_os_str().as_bytes())).str(": ").put_display(error),
-            Self::Alloc { path, error } => out.str("copying results for ").show(&Lossy(path.as_os_str().as_bytes())).str(": ").put_display(error),
+            Self::Io { doing, path, error } => {
+                out.str(doing).str(" ").show(&Lossy(path.as_os_str().as_bytes())).str(": ").put_display(error)
+            }
+            Self::Alloc { path, error } => {
+                out.str("copying results for ").show(&Lossy(path.as_os_str().as_bytes())).str(": ").put_display(error)
+            }
         };
     }
 }
@@ -73,7 +79,12 @@ fn failed(doing: &'static str, p: &[u8], error: std::io::Error) -> DiskError {
 }
 
 /// Read at most `limit` bytes from `reader` into `alloc`, refusing oversized inputs before allocating them.
-fn read_bounded<R: Read, A: Allocator>(reader: &mut R, p: &[u8], limit: usize, alloc: A) -> Result<OwnedVec<u8, A>, DiskError> {
+fn read_bounded<R: Read, A: Allocator>(
+    reader: &mut R,
+    p: &[u8],
+    limit: usize,
+    alloc: A,
+) -> Result<OwnedVec<u8, A>, DiskError> {
     let mut out = OwnedVec::new_in(alloc);
     let mut buf = [0u8; 8192];
     let mut eintr = 0usize;
@@ -99,8 +110,7 @@ fn read_bounded<R: Read, A: Allocator>(reader: &mut R, p: &[u8], limit: usize, a
         if out.len().checked_add(slice.len()).is_none_or(|total| total > limit) {
             return Err(DiskError::TooLarge { path: path(p).to_path_buf(), limit });
         }
-        out.try_extend_from_slice(slice)
-            .map_err(|error| DiskError::Alloc { path: path(p).to_path_buf(), error })?;
+        out.try_extend_from_slice(slice).map_err(|error| DiskError::Alloc { path: path(p).to_path_buf(), error })?;
     }
 }
 

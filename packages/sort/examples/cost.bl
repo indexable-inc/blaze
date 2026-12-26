@@ -107,10 +107,7 @@ impl Bench for Short {
     }
 }
 
-fn buffer<T: Copy>(
-    alloc: Alloc<'static>,
-    items: impl Iterator<Item = T>,
-) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>)> {
+fn buffer<T: Copy>(alloc: Alloc<'static>, items: impl Iterator<Item = T>) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>)> {
     // A later allocation or sort can panic while earlier buffers are still live.
     let mut data = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
     with alloc = alloc {
@@ -303,7 +300,10 @@ fn cmp_rows<T: Bench + Ord>(sizes: &[usize], heap: &'static blaze_own::Heap) {
 /// The sweep the thresholds were set from: each kernel at lengths around them.
 fn threshold<T: Bench>(heap: &'static blaze_own::Heap) {
     let alloc = heap.alloc();
-    println!("{:<10} {:>6} {:>10} {:>10} {:>10} {:>10} {:>10}", "type", "n", "core", "core-img", "insertion", "msd", "lsd");
+    println!(
+        "{:<10} {:>6} {:>10} {:>10} {:>10} {:>10} {:>10}",
+        "type", "n", "core", "core-img", "insertion", "msd", "lsd"
+    );
     for n in [4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 2048, 4096] {
         let mut rng = Rng::new(u64::from(count(n)));
         let src = buffer(alloc, (0..n).map(|_| T::make(&mut rng)));

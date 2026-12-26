@@ -26,11 +26,7 @@ pub type Signature = [u8; SIGNATURE_LEN];
 
 /// Public Round 1 nonce commitments `(D_i, E_i)` published by participant `identifier`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub type SigningCommitments(
-    pub identifier: ParticipantId,
-    pub hiding: GroupElement,
-    pub binding: GroupElement,
-)
+pub type SigningCommitments(pub identifier: ParticipantId, pub hiding: GroupElement, pub binding: GroupElement)
 
 /// Single-use secret signing nonces `(d_i, e_i)` generated in Round 1.
 ///
@@ -72,11 +68,7 @@ impl fmt::Debug for SigningNonces {
 
 /// Canonical, sorted, deduplicated set of Round 1 commitments bound to a message for Round 2.
 #[derive(Clone, Debug)]
-pub type SigningPackage<'a>(
-    commitments: [SigningCommitments; MAX_PARTICIPANTS],
-    len: usize,
-    message: &'a [u8],
-)
+pub type SigningPackage<'a>(commitments: [SigningCommitments; MAX_PARTICIPANTS], len: usize, message: &'a [u8])
 
 impl PartialEq for SigningPackage<'_> {
     fn eq(self, other: &Self) -> bool {
@@ -92,10 +84,7 @@ impl<'a> SigningPackage<'a> {
     /// participants. Signing and aggregation also enforce the group's specific threshold.
     pub fn new(commitments: &[SigningCommitments], message: &'a [u8]) -> Result<Self, FrostError> {
         if commitments.len() < usize::from(MIN_THRESHOLD) {
-            return Err(FrostError::InsufficientSigners {
-                required: MIN_THRESHOLD,
-                actual: commitments.len(),
-            });
+            return Err(FrostError::InsufficientSigners { required: MIN_THRESHOLD, actual: commitments.len() });
         }
         let placeholder = SigningCommitments {
             identifier: ParticipantId::from_non_zero(NonZeroU16::MIN),
@@ -129,10 +118,7 @@ impl<'a> SigningPackage<'a> {
 
 /// A participant's Round 2 signature share `z_i`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub type SignatureShare(
-    pub identifier: ParticipantId,
-    pub share: Scalar,
-)
+pub type SignatureShare(pub identifier: ParticipantId, pub share: Scalar)
 
 impl SignatureShare {
     /// Serializes `z_i` as 32 little-endian bytes (`SerializeScalar`).
@@ -142,10 +128,7 @@ impl SignatureShare {
     }
 
     /// Deserializes a canonical signature share strictly below `L`.
-    pub const fn from_bytes(
-        move identifier: ParticipantId,
-        bytes: &[u8; SCALAR_LEN],
-    ) -> Result<Self, FrostError> {
+    pub const fn from_bytes(move identifier: ParticipantId, bytes: &[u8; SCALAR_LEN]) -> Result<Self, FrostError> {
         match Scalar::from_canonical_bytes(bytes) {
             Ok(share) => Ok(Self { identifier, share }),
             Err(e) => Err(e),
@@ -161,10 +144,7 @@ impl SignatureShare {
 /// Reusing the same `entropy` with the same `key_package` across two different signing transcripts
 /// allows recovery of the participant's secret signing share. Identical 32-byte hiding and binding
 /// halves are rejected with [`FrostError::InvalidEntropy`].
-pub fn commit(
-    key_package: &KeyPackage,
-    entropy: &[u8; 64],
-) -> Result<(SigningNonces, SigningCommitments), FrostError> {
+pub fn commit(key_package: &KeyPackage, entropy: &[u8; 64]) -> Result<(SigningNonces, SigningCommitments), FrostError> {
     let (hiding_bytes, binding_bytes) = entropy.split_at(32);
     let Ok(rand_d) = <&[u8; 32]>::try_from(hiding_bytes) else { return Err(FrostError::InvalidEntropy) };
     let Ok(rand_e) = <&[u8; 32]>::try_from(binding_bytes) else { return Err(FrostError::InvalidEntropy) };
@@ -182,8 +162,7 @@ pub fn commit(
     let hiding = GroupElement::mul_base(d.as_scalar())?;
     let binding = GroupElement::mul_base(e.as_scalar())?;
 
-    let commitments =
-        SigningCommitments { identifier: key_package.identifier(), hiding, binding };
+    let commitments = SigningCommitments { identifier: key_package.identifier(), hiding, binding };
     let nonces = SigningNonces {
         identifier: key_package.identifier(),
         verifying_share: key_package.verifying_share(),
@@ -204,7 +183,10 @@ pub fn compute_binding_factors(
 ) -> [Scalar; MAX_PARTICIPANTS] {
     let commitments = signing_package.commitments();
     let mut prefix = [0u8; 160];
-    let bytes = group_public_key.as_bytes().iter().copied()
+    let bytes = group_public_key
+        .as_bytes()
+        .iter()
+        .copied()
         .chain(h4_message(signing_package.message()))
         .chain(h5_commitments(commitments));
     for (dst, byte) in prefix.iter_mut().zip(move bytes) {
@@ -225,10 +207,7 @@ pub fn compute_group_commitment(
 ) -> Result<GroupElement, FrostError> {
     let commitments = signing_package.commitments();
     if binding_factors.len() < commitments.len() {
-        return Err(FrostError::ShareCountMismatch {
-            expected: commitments.len(),
-            actual: binding_factors.len(),
-        });
+        return Err(FrostError::ShareCountMismatch { expected: commitments.len(), actual: binding_factors.len() });
     }
     let mut acc = Point::IDENTITY;
     for (item, rho) in commitments.iter().zip(binding_factors) {
@@ -259,10 +238,7 @@ pub fn sign(
 
     let commitments = signing_package.commitments();
     if commitments.len() < usize::from(key_package.min_signers()) {
-        return Err(FrostError::InsufficientSigners {
-            required: key_package.min_signers(),
-            actual: commitments.len(),
-        });
+        return Err(FrostError::InsufficientSigners { required: key_package.min_signers(), actual: commitments.len() });
     }
     if commitments.len() > usize::from(key_package.max_signers()) {
         return Err(FrostError::TooManyParticipants {
@@ -322,11 +298,7 @@ pub fn verify_signature_share(
     let lambda_c = lambda_i.mul(challenge);
     let rhs = r_i.add(&verifying_share.as_element().to_point().scalar_mul(&lambda_c));
     let lhs = Point::mul_base(&signature_share.share);
-    if lhs.equals(&rhs) {
-        Ok(())
-    } else {
-        Err(FrostError::InvalidSignatureShare { culprit: id })
-    }
+    if lhs.equals(&rhs) { Ok(()) } else { Err(FrostError::InvalidSignatureShare { culprit: id }) }
 }
 
 /// Aggregation & blame (`aggregate`): verifies every participant's signature share individually
@@ -341,22 +313,13 @@ pub fn aggregate(
     let commitments = signing_package.commitments();
     let count = commitments.len();
     if count < usize::from(pubkeys.min_signers()) {
-        return Err(FrostError::InsufficientSigners {
-            required: pubkeys.min_signers(),
-            actual: count,
-        });
+        return Err(FrostError::InsufficientSigners { required: pubkeys.min_signers(), actual: count });
     }
     if count > pubkeys.verifying_shares().len() {
-        return Err(FrostError::TooManyParticipants {
-            max: pubkeys.verifying_shares().len(),
-            actual: count,
-        });
+        return Err(FrostError::TooManyParticipants { max: pubkeys.verifying_shares().len(), actual: count });
     }
     if signature_shares.len() != count {
-        return Err(FrostError::ShareCountMismatch {
-            expected: count,
-            actual: signature_shares.len(),
-        });
+        return Err(FrostError::ShareCountMismatch { expected: count, actual: signature_shares.len() });
     }
 
     // Align incoming signature shares 1-to-1 with sorted commitments, catching unknown/duplicate IDs.
@@ -396,14 +359,7 @@ pub fn aggregate(
             None => return Err(FrostError::UnknownParticipant(id)),
         };
         let lambda_i = lagrange_coefficient(id, ids)?;
-        verify_signature_share(
-            commitment,
-            factor,
-            &lambda_i,
-            &challenge,
-            &verifying_share,
-            share,
-        )?;
+        verify_signature_share(commitment, factor, &lambda_i, &challenge, &verifying_share, share)?;
         z_sum = z_sum.add(&share.share);
     }
 

@@ -69,7 +69,12 @@ enum ArgSource {
     /// arguments after the program's name the launcher took (an ordinary start's `--grant`s).
     Process { args: &'static [&'static str], skip: usize },
     Given(Arc<[String]>),
-    Owned(blaze_own::Arc<blaze_own::Vec<blaze_own::String<SharedAlloc<'static>>, SharedAlloc<'static>>, SharedAlloc<'static>>),
+    Owned(
+        blaze_own::Arc<
+            blaze_own::Vec<blaze_own::String<SharedAlloc<'static>>, SharedAlloc<'static>>,
+            SharedAlloc<'static>,
+        >,
+    ),
 }
 
 impl ArgList {
@@ -146,7 +151,10 @@ enum VarSource {
     Owned(
         blaze_own::Arc<
             blaze_own::Vec<
-                (blaze_own::String<blaze_own::SharedAlloc<'static>>, blaze_own::String<blaze_own::SharedAlloc<'static>>),
+                (
+                    blaze_own::String<blaze_own::SharedAlloc<'static>>,
+                    blaze_own::String<blaze_own::SharedAlloc<'static>>,
+                ),
                 blaze_own::SharedAlloc<'static>,
             >,
             blaze_own::SharedAlloc<'static>,
@@ -251,9 +259,22 @@ impl Vars {
     #[blaze::limit(alloc, block)]
     pub fn each_os(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
         let (process, given, owned) = match &self.0 {
-            VarSource::Process(entries) => (Some(entries.iter().filter_map(|entry| OsStr::from_bytes(entry.to_bytes()).split_once(b'='))), None, None),
-            VarSource::Given(vars) => (None, Some(vars.iter().map(|(name, value)| (OsStr::from_text(name), OsStr::from_text(value)))), None),
-            VarSource::Owned(vars) => (None, None, Some(vars.iter().map(|(name, value)| (OsStr::from_text(name.as_str()), OsStr::from_text(value.as_str()))))),
+            VarSource::Process(entries) => (
+                Some(entries.iter().filter_map(|entry| OsStr::from_bytes(entry.to_bytes()).split_once(b'='))),
+                None,
+                None,
+            ),
+            VarSource::Given(vars) => {
+                (None, Some(vars.iter().map(|(name, value)| (OsStr::from_text(name), OsStr::from_text(value)))), None)
+            }
+            VarSource::Owned(vars) => (
+                None,
+                None,
+                Some(
+                    vars.iter()
+                        .map(|(name, value)| (OsStr::from_text(name.as_str()), OsStr::from_text(value.as_str()))),
+                ),
+            ),
         };
         process.into_iter().flatten().chain(given.into_iter().flatten()).chain(owned.into_iter().flatten())
     }
@@ -262,9 +283,15 @@ impl Vars {
     #[blaze::limit(alloc, block)]
     pub fn each(&self) -> impl Iterator<Item = (&str, &str)> {
         let (process, given, owned) = match &self.0 {
-            VarSource::Process(entries) => (Some(entries.iter().filter_map(|entry| split(entry.to_bytes()))), None, None),
-            VarSource::Given(vars) => (None, Some(vars.iter().map(|(name, value)| (name.as_str(), value.as_str()))), None),
-            VarSource::Owned(vars) => (None, None, Some(vars.iter().map(|(name, value)| (name.as_str(), value.as_str())))),
+            VarSource::Process(entries) => {
+                (Some(entries.iter().filter_map(|entry| split(entry.to_bytes()))), None, None)
+            }
+            VarSource::Given(vars) => {
+                (None, Some(vars.iter().map(|(name, value)| (name.as_str(), value.as_str()))), None)
+            }
+            VarSource::Owned(vars) => {
+                (None, None, Some(vars.iter().map(|(name, value)| (name.as_str(), value.as_str()))))
+            }
         };
         process.into_iter().flatten().chain(given.into_iter().flatten()).chain(owned.into_iter().flatten())
     }

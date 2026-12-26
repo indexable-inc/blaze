@@ -231,8 +231,7 @@ pub unsafe fn munmap(at: NonNull<u8>, len: usize) -> Result<(), Errno> {
 pub unsafe fn madvise(at: NonNull<u8>, len: usize, advice: Advice) -> Result<(), Errno> {
     // SAFETY: the caller permits any discarded contents or fork exclusions
     // for every page the advice affects.
-    raw::check(unsafe { raw::syscall3(nr::MADVISE, at.as_ptr().expose_provenance(), len, advice.raw()) })
-        .map(|_| ())
+    raw::check(unsafe { raw::syscall3(nr::MADVISE, at.as_ptr().expose_provenance(), len, advice.raw()) }).map(|_| ())
 }
 
 /// `mprotect`: the pages of `at..at + len` made usable for `prot` only. Used by a stack's
@@ -244,14 +243,7 @@ pub unsafe fn madvise(at: NonNull<u8>, len: usize, advice: Advice) -> Result<(),
 /// any affected page, including the rounded tail.
 pub unsafe fn mprotect(at: NonNull<u8>, len: usize, prot: Prot) -> Result<(), Errno> {
     // SAFETY: the caller excludes conflicting uses of every page whose permissions change.
-    raw::check(unsafe {
-        raw::syscall3(
-            nr::MPROTECT,
-            at.as_ptr().expose_provenance(),
-            len,
-            raw::unsigned(prot.bits()),
-        )
-    })
+    raw::check(unsafe { raw::syscall3(nr::MPROTECT, at.as_ptr().expose_provenance(), len, raw::unsigned(prot.bits())) })
         .map(|_| ())
 }
 
@@ -348,11 +340,11 @@ pub unsafe fn mbind(at: NonNull<u8>, len: usize, policy: MemPolicy, nodes: &[u64
 
 #[cfg(test)]
 mod advice_tests {
-    use crate::test_support::ok;
     use super::{
         Advice, MapFlags, MemPolicy, PIDFD_SELF_THREAD_GROUP, Prot, madvise, mbind, mmap, munmap, process_madvise,
     };
     use crate::Errno;
+    use crate::test_support::ok;
 
     /// The new advice and policy numbers match asm-generic/mman-common.h and linux/mempolicy.h; a populate, a batched give-back of
     /// this process's pages and a policy on node 0 each work where the kernel has them.
@@ -372,16 +364,17 @@ mod advice_tests {
         }
         const LEN: usize = 1 << 16; // whole pages on 4, 16 and 64 KiB kernels
         // SAFETY: a new anonymous mapping the kernel places; nothing else uses it.
-        let at = ok(unsafe {
-            mmap(None, LEN, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0)
-        });
+        let at =
+            ok(unsafe { mmap(None, LEN, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0) });
         // SAFETY: the mapping above, whose bytes no one needs.
         match unsafe { madvise(at, LEN, Advice::PopulateWrite) } {
             Ok(()) | Err(Errno::Inval) => {}
             Err(other) => panic!("MADV_POPULATE_WRITE: {other}"),
         }
         // SAFETY: these unused pages are disjoint from the stack iovec.
-        match unsafe { process_madvise(PIDFD_SELF_THREAD_GROUP, &[[at.as_ptr().expose_provenance(), LEN]], Advice::DontNeed) } {
+        match unsafe {
+            process_madvise(PIDFD_SELF_THREAD_GROUP, &[[at.as_ptr().expose_provenance(), LEN]], Advice::DontNeed)
+        } {
             Ok(given) => assert_eq!(given, LEN),
             // Before 6.14 (no PIDFD_SELF), before 5.10 (no call), or under a filter.
             Err(Errno::BadF | Errno::NoSys | Errno::Perm | Errno::Inval) => {}

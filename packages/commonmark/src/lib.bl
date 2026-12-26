@@ -29,8 +29,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
 
-pub mod html;
 mod escape;
+pub mod html;
 mod unicase;
 
 mod entities;
@@ -44,11 +44,8 @@ mod tree;
 
 use std::fmt::Display;
 
-pub use crate::parse::{
-    BrokenLink, BrokenLinkCallback, DefaultBrokenLinkCallback, OffsetIter, Parser, RefDefs,
-};
+pub use crate::parse::{BrokenLink, BrokenLinkCallback, DefaultBrokenLinkCallback, OffsetIter, Parser, RefDefs};
 pub use crate::strings::{CowStr, InlineStr};
-
 
 /// Codeblock kind.
 #[derive(Clone, Debug, PartialEq)]
@@ -261,19 +258,11 @@ impl<'a> Tag<'a> {
     pub fn into_static(self) -> Tag<'static> {
         match self {
             Tag::Paragraph => Tag::Paragraph,
-            Tag::Heading {
-                level,
-                id,
-                classes,
-                attrs,
-            } => Tag::Heading {
+            Tag::Heading { level, id, classes, attrs } => Tag::Heading {
                 level,
                 id: id.map(|s| s.into_static()),
                 classes: classes.into_iter().map(|s| s.into_static()).collect(),
-                attrs: attrs
-                    .into_iter()
-                    .map(|(k, v)| (k.into_static(), v.map(|s| s.into_static())))
-                    .collect(),
+                attrs: attrs.into_iter().map(|(k, v)| (k.into_static(), v.map(|s| s.into_static()))).collect(),
             },
             Tag::BlockQuote(k) => Tag::BlockQuote(k),
             Tag::CodeBlock(kb) => Tag::CodeBlock(kb.into_static()),
@@ -290,23 +279,13 @@ impl<'a> Tag<'a> {
             Tag::Strikethrough => Tag::Strikethrough,
             Tag::Superscript => Tag::Superscript,
             Tag::Subscript => Tag::Subscript,
-            Tag::Link {
-                link_type,
-                dest_url,
-                title,
-                id,
-            } => Tag::Link {
+            Tag::Link { link_type, dest_url, title, id } => Tag::Link {
                 link_type,
                 dest_url: dest_url.into_static(),
                 title: title.into_static(),
                 id: id.into_static(),
             },
-            Tag::Image {
-                link_type,
-                dest_url,
-                title,
-                id,
-            } => Tag::Image {
+            Tag::Image { link_type, dest_url, title, id } => Tag::Image {
                 link_type,
                 dest_url: dest_url.into_static(),
                 title: title.into_static(),

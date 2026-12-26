@@ -44,7 +44,13 @@ pub enum Malformed {
     /// so it is the rule's own call: alias.bl, builtin.bl, ..), or the solver's check that
     /// refused it (coherence's orphan walk); `goal` is the goal being solved (filled by the
     /// driver's loop, `eval::Search::drive`, as for `Pred`; `None` outside a goal).
-    Param { index: u32, args: u32, head: Option<ParamHead>, at: &'static core::panic::Location<'static>, goal: Option<BadPred> },
+    Param {
+        index: u32,
+        args: u32,
+        head: Option<ParamHead>,
+        at: &'static core::panic::Location<'static>,
+        goal: Option<BadPred>,
+    },
     /// Canonical words that do not decode.
     Canonical { at: u32 },
     /// A predicate that cannot be a goal where it was found (an `Eq` in an answer, say).
@@ -182,10 +188,15 @@ impl core::fmt::Display for SolveError {
             SolveError::Allocation(failure) => write!(f, "blaze-solve: allocation failed: {failure:?}"),
             SolveError::Limit(l) => write!(f, "blaze-solve: bound reached: {l:?} (rule 18)"),
             SolveError::Malformed(m) => write!(f, "blaze-solve: malformed input: {m:?}"),
-            SolveError::Unsupported(Unsupported::ClosureCaptureWitness(d)) => write!(f, "the structural trait of closure {d:?} needs its captured-place types and borrow modes"),
+            SolveError::Unsupported(Unsupported::ClosureCaptureWitness(d)) => {
+                write!(f, "the structural trait of closure {d:?} needs its captured-place types and borrow modes")
+            }
             SolveError::Unsupported(u) => write!(f, "blaze-solve: not ported: {u:?}"),
             SolveError::Steps { goal, top, depth, most } => {
-                write!(f, "blaze-solve: the goal {goal:?} took more than {most} solver steps (eval.rs `MAX_STEPS`, rule 18); at the bound, {depth} frames deep, on {top:?}")
+                write!(
+                    f,
+                    "blaze-solve: the goal {goal:?} took more than {most} solver steps (eval.rs `MAX_STEPS`, rule 18); at the bound, {depth} frames deep, on {top:?}"
+                )
             }
             SolveError::Share(e) => write!(f, "blaze-solve: shared goals (share.rs): {e:?}"),
         }

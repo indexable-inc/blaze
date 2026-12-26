@@ -111,15 +111,10 @@ impl Constraint {
     }
 
     fn inner(&self, glyph: Rect, m: &Metrics, width: u8) -> Rect {
-        let min_w = if self.size == Size::Stretch && m.face_w > 0.9 * m.face_h {
-            1
-        } else {
-            self.max_w.min(width)
-        };
+        let min_w = if self.size == Size::Stretch && m.face_w > 0.9 * m.face_h { 1 } else { self.max_w.min(width) };
         let gw = glyph.w / self.rel_w;
         let gh = glyph.h / self.rel_h;
-        let mut group =
-            Rect { w: gw, h: gh, x: glyph.x - gw * self.rel_x, y: glyph.y - gh * self.rel_y };
+        let mut group = Rect { w: gw, h: gh, x: glyph.x - gw * self.rel_x, y: glyph.y - gh * self.rel_y };
         let (fx, fy) = self.factors(group, m, min_w);
         let (cx, cy) = (group.x + group.w / 2.0, group.y + group.h / 2.0);
         group.w *= fx;
@@ -128,12 +123,7 @@ impl Constraint {
         group.y = cy - group.h / 2.0;
         group.y = self.aligned_y(group, m);
         group.x = self.aligned_x(group, m, min_w);
-        Rect {
-            w: fx * glyph.w,
-            h: fy * glyph.h,
-            x: group.x + group.w * self.rel_x,
-            y: group.y + group.h * self.rel_y,
-        }
+        Rect { w: fx * glyph.w, h: fy * glyph.h, x: group.x + group.w * self.rel_x, y: group.y + group.h * self.rel_y }
     }
 
     fn factors(&self, group: Rect, m: &Metrics, min_w: u8) -> (f64, f64) {
@@ -181,13 +171,7 @@ impl Constraint {
         let end = m.face_y + (m.face_h - group.h - self.pad_top * m.face_h);
         let center = (start + end) / 2.0;
         match self.align_y {
-            Align::None => {
-                if end < start {
-                    center
-                } else {
-                    start.max(group.y.min(end))
-                }
-            }
+            Align::None => if end < start { center } else { start.max(group.y.min(end)) },
             Align::Start => start,
             Align::End => end,
             Align::Center | Align::Center1 => center,
@@ -206,9 +190,7 @@ impl Constraint {
             Align::Start => start,
             Align::End => start.max(end),
             Align::Center => start.max((start + end) / 2.0),
-            Align::Center1 => {
-                start.max((start + (m.face_w - group.w - self.pad_right * m.face_w)) / 2.0)
-            }
+            Align::Center1 => start.max((start + (m.face_w - group.w - self.pad_right * m.face_w)) / 2.0),
         }
     }
 }
@@ -278,10 +260,7 @@ mod tests {
             (Size::FitCover1, Height::Icon, Align::Center1, Align::Center1)
         );
         let g = Rect { w: 9.015625, h: 13.015625, x: 3.015625, y: 3.76525 };
-        close(
-            c.constrain(g, &M, 1),
-            Rect { w: 7.2125, h: 10.4125, x: 0.8125, y: 5.950695224719102 },
-        );
+        close(c.constrain(g, &M, 1), Rect { w: 7.2125, h: 10.4125, x: 0.8125, y: 5.950695224719102 });
         close(c.constrain(g, &M, 2), Rect { w: g.w, h: g.h, x: 1.015625, y: 4.7483690308988775 });
         let s = nerd(0xE0C0).ok_or("missing constraint for 0xE0C0")?;
         let g = Rect { w: 16.796875, h: 16.46875, x: -0.796875, y: 1.7109375 };

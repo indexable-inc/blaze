@@ -51,12 +51,9 @@ fn a_box_writes_what_its_value_writes() {
             let text = cap::Box::new("boxed");
             assert_eq!(Value::from_in(&text, alloc), Value::from_in(&"boxed", alloc));
             text.free();
-            let mut list = LinearGuard::new(
-                cap::Box::new(cap::Vec::new()),
-                |b: cap::Box<cap::Vec<i64>>| {
-                    with alloc = alloc { b.into_inner().drop_with(alloc) }
-                },
-            );
+            let mut list = LinearGuard::new(cap::Box::new(cap::Vec::new()), |b: cap::Box<cap::Vec<i64>>| {
+                with alloc = alloc { b.into_inner().drop_with(alloc) }
+            });
             let empty = Value::from_in(&*list, alloc);
             list.extend_from_slice(&[1i64, -2]);
             assert!(empty.as_list().is_some_and(|items| items.is_empty()));

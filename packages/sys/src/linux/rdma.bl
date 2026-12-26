@@ -10,9 +10,8 @@ use super::fs::{CWD, Entries, OpenFlags, getdents64, openat, read};
 use crate::{Errno, Path};
 
 pub use crate::linux_net_abi::{
-    MLX5_BF_ALIGNMENT, MLX5_BF_MAX_INLINE_BYTES, PCI_VENDOR_AMAZON, PCI_VENDOR_MELLANOX,
-    PCI_VENDOR_MICROSOFT, RdmaDeviceCap, RdmaDeviceKind, classify_infiniband_device,
-    default_cap_for_kind, parse_hex_u16,
+    MLX5_BF_ALIGNMENT, MLX5_BF_MAX_INLINE_BYTES, PCI_VENDOR_AMAZON, PCI_VENDOR_MELLANOX, PCI_VENDOR_MICROSOFT,
+    RdmaDeviceCap, RdmaDeviceKind, classify_infiniband_device, default_cap_for_kind, parse_hex_u16,
 };
 
 fn read_sysfs_file(dir_fd: crate::Fd, rel_path: Path<'_>, buf: &mut [u8]) -> usize {
@@ -52,9 +51,7 @@ fn scan_uverbs(entries: Entries<'_>) -> UverbsBatch {
     batch
 }
 
-fn walk_uverbs<#[blaze::limit(panic, alloc)] F: FnMut() -> Result<UverbsBatch, Errno>>(
-    mut next: F,
-) -> bool {
+fn walk_uverbs<#[blaze::limit(panic, alloc)] F: FnMut() -> Result<UverbsBatch, Errno>>(mut next: F) -> bool {
     loop {
         match super::retry_intr(&mut next) {
             Ok(UverbsBatch::Found) => return true,
@@ -86,12 +83,11 @@ mod tests {
         let mut second = [0u8; 65];
         second[1..33].copy_from_slice(&record(b"umad1"));
         second[33..].copy_from_slice(&record(b"uverbs0"));
-        let mut batches = [
-            Ok(&first[..]),
-            Err(Errno::Intr),
-            Ok(&second[1..]),
-        ].into_iter();
-        assert!(walk_uverbs(|| batches.next().unwrap_or(Err(Errno::Inval)).map(|b| scan_uverbs(Entries::from_buffer(b)))));
+        let mut batches = [Ok(&first[..]), Err(Errno::Intr), Ok(&second[1..])].into_iter();
+        assert!(walk_uverbs(|| batches
+            .next()
+            .unwrap_or(Err(Errno::Inval))
+            .map(|b| scan_uverbs(Entries::from_buffer(b)))));
         assert!(batches.next().is_none());
     }
 

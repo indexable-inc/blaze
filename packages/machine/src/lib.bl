@@ -50,37 +50,34 @@ mod tests;
 use core::fmt;
 
 pub use buchi::{
-    BuchiError, BuchiPlant, FairnessRule, LassoCounterexample, LivenessProof, LivenessSpec,
-    verify_buchi_liveness, verify_buchi_liveness_with, verify_buchi_liveness_with_terminals,
-    verify_buchi_liveness_with_terminals_planted,
+    BuchiError, BuchiPlant, FairnessRule, LassoCounterexample, LivenessProof, LivenessSpec, verify_buchi_liveness,
+    verify_buchi_liveness_with, verify_buchi_liveness_with_terminals, verify_buchi_liveness_with_terminals_planted,
 };
 pub use durable::{
-    DEFAULT_JOURNAL_CAP, DEFAULT_PAYLOAD_CAP, DurableCodec, DurableError, DurableHandlerError,
-    DurableJournal, DurablePlant, DurableRecorder, DurableReplayHandler, DurableRequest,
-    HibernateOutcome, JOURNAL_MAGIC, JOURNAL_VERSION, JournalEntry, JournalKind, SchemaHash,
-    drive_and_snapshot,
+    DEFAULT_JOURNAL_CAP, DEFAULT_PAYLOAD_CAP, DurableCodec, DurableError, DurableHandlerError, DurableJournal,
+    DurablePlant, DurableRecorder, DurableReplayHandler, DurableRequest, HibernateOutcome, JOURNAL_MAGIC,
+    JOURNAL_VERSION, JournalEntry, JournalKind, SchemaHash, drive_and_snapshot,
 };
 pub use fixed::{FixedIntoIter, FixedIter, FixedVec, Full};
 pub use graph::{
-    EdgeKind, EmitLeanError, GraphEdge, GraphError, GraphPlant, HandleOp, HandleSlot, MAX_GRAPH_STATES,
-    MachineGraph, StateId, StateNode, emit_lean, verify_graph, verify_graph_with,
-    verify_graph_with_terminals, verify_graph_with_terminals_planted,
+    EdgeKind, EmitLeanError, GraphEdge, GraphError, GraphPlant, HandleOp, HandleSlot, MAX_GRAPH_STATES, MachineGraph,
+    StateId, StateNode, emit_lean, verify_graph, verify_graph_with, verify_graph_with_terminals,
+    verify_graph_with_terminals_planted,
 };
 pub use lease::{
-    Brand, BufferRing, DEFAULT_RING_WORDS, LeaseError, LeasePlant, LeasedBuf, ReturnBuf, RingBufId,
-    RingGroupId, with_brand,
+    Brand, BufferRing, DEFAULT_RING_WORDS, LeaseError, LeasePlant, LeasedBuf, ReturnBuf, RingBufId, RingGroupId,
+    with_brand,
 };
 pub use myhill_nerode::{
-    MAX_MINIMIZE_EDGES, MinimalityProof, MinimizeError, MinimizePlant, MinimizedMachine,
-    MinimizedMachineGraph, QuotientError, StateEquivalenceMap, StateMappingEntry,
-    UnverifiedMinimization, minimize_graph, minimize_graph_unverified_with,
-    minimize_graph_with_terminals, minimize_graph_with_terminals_unverified_with,
+    MAX_MINIMIZE_EDGES, MinimalityProof, MinimizeError, MinimizePlant, MinimizedMachine, MinimizedMachineGraph,
+    QuotientError, StateEquivalenceMap, StateMappingEntry, UnverifiedMinimization, minimize_graph,
+    minimize_graph_unverified_with, minimize_graph_with_terminals, minimize_graph_with_terminals_unverified_with,
     verify_minimality, verify_minimality_with_terminals,
 };
 pub use planted::{NoPlant, Plant, Planted, Plants};
 pub use race::{
-    BranchFailure, BranchStep, CancelledTransfer, RaceBranch, RacePlant, RaceProgress, RaceSlot,
-    RaceVerdict, TransferHandle, VerifiedRace,
+    BranchFailure, BranchStep, CancelledTransfer, RaceBranch, RacePlant, RaceProgress, RaceSlot, RaceVerdict,
+    TransferHandle, VerifiedRace,
 };
 pub use record::{RecordHandler, RecordableRequest, StepCopy, TranscriptEntry};
 pub use script::{DEFAULT_SCRIPT_CAP, Expect, Script, ScriptError};
@@ -511,11 +508,7 @@ pub trait Machine<Ctx = ()>: Sized {
 
     /// Notifies the paused machine of external cancellation or deadline expiry.
     #[blaze::consumes]
-    fn on_cancel(
-        self,
-        _stopped: Stopped,
-        _cx: &mut Ctx,
-    ) -> CancelAction<Turn<Self, Self::Req, Self::Out, Self::Err>> {
+    fn on_cancel(self, _stopped: Stopped, _cx: &mut Ctx) -> CancelAction<Turn<Self, Self::Req, Self::Out, Self::Err>> {
         CancelAction::Abandon
     }
 }
@@ -797,11 +790,7 @@ pub trait DoWorkflow<Ctx = ()>: Sized {
 
     /// Executes bounded cancellation cleanup (`on_cancel` / active lexical `defer` blocks) when
     /// the handler delivers [`Stopped`].
-    fn on_cancel(
-        &mut self,
-        _stopped: Stopped,
-        _cx: &mut Ctx,
-    ) -> CancelAction<DoStep<Self::Req, Self::Out>> {
+    fn on_cancel(&mut self, _stopped: Stopped, _cx: &mut Ctx) -> CancelAction<DoStep<Self::Req, Self::Out>> {
         CancelAction::Abandon
     }
 }
@@ -986,12 +975,7 @@ pub struct FnDoWorkflow<S, R, Out, Ctx, StepF, CancelF> {
 impl<S, R, Out, Ctx, StepF, CancelF> FnDoWorkflow<S, R, Out, Ctx, StepF, CancelF> {
     #[inline]
     pub const fn new(state: S, step_fn: StepF, cancel_fn: CancelF) -> Self {
-        Self {
-            state,
-            step_fn,
-            cancel_fn,
-            _marker: core::marker::PhantomData,
-        }
+        Self { state, step_fn, cancel_fn, _marker: core::marker::PhantomData }
     }
 
     #[inline]
@@ -1029,11 +1013,7 @@ where
     }
 
     #[inline]
-    fn on_cancel(
-        &mut self,
-        stopped: Stopped,
-        cx: &mut Ctx,
-    ) -> CancelAction<DoStep<Self::Req, Self::Out>> {
+    fn on_cancel(&mut self, stopped: Stopped, cx: &mut Ctx) -> CancelAction<DoStep<Self::Req, Self::Out>> {
         (self.cancel_fn)(&mut self.state, stopped, cx)
     }
 }

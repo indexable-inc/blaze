@@ -34,8 +34,8 @@ pub(super) fn blaze_nodes(text: &str, mut visit: impl FnMut(&[SyntaxKind], Synta
 #[test]
 fn result_error_arguments_and_sibling_clauses() {
     use crate::SyntaxKind::{
-        EFFECT_ROW, FN, GENERIC_ARG_LIST, INFER_TYPE, PATH, PATH_SEGMENT, PATH_TYPE, RET_TYPE,
-        TYPE_ARG, UNION_TYPE, WHERE_CLAUSE,
+        EFFECT_ROW, FN, GENERIC_ARG_LIST, INFER_TYPE, PATH, PATH_SEGMENT, PATH_TYPE, RET_TYPE, TYPE_ARG, UNION_TYPE,
+        WHERE_CLAUSE,
     };
 
     let cases: &[(&str, SyntaxKind, &[SyntaxKind])] = &[
@@ -80,25 +80,25 @@ fn unsafe_scopes_are_direct_function_and_block_children() {
     use crate::SyntaxKind::{BLOCK_EXPR, FN, IDENT};
     let mut names = Vec::new();
     let mut parents = Vec::new();
-    blaze_steps(
-        "unsafe(ffi) fn call() { unsafe(bounds | ptr) {} unsafe(ptr, ffi) {} }",
-        |step| match step {
-            StrStep::Enter { kind } => parents.push(kind),
-            StrStep::Exit => assert!(parents.pop().is_some()),
-            StrStep::Token { kind: IDENT, text } if matches!(parents.last(), Some(&FN) | Some(&BLOCK_EXPR)) => {
-                names.push((parents.last().copied(), text.to_owned()));
-            }
-            StrStep::Token { .. } => {}
-            StrStep::Error { msg, pos } => panic!("{pos}: {msg}"),
-        },
+    blaze_steps("unsafe(ffi) fn call() { unsafe(bounds | ptr) {} unsafe(ptr, ffi) {} }", |step| match step {
+        StrStep::Enter { kind } => parents.push(kind),
+        StrStep::Exit => assert!(parents.pop().is_some()),
+        StrStep::Token { kind: IDENT, text } if matches!(parents.last(), Some(&FN) | Some(&BLOCK_EXPR)) => {
+            names.push((parents.last().copied(), text.to_owned()));
+        }
+        StrStep::Token { .. } => {}
+        StrStep::Error { msg, pos } => panic!("{pos}: {msg}"),
+    });
+    assert_eq!(
+        names,
+        [
+            (Some(FN), "ffi".to_owned()),
+            (Some(BLOCK_EXPR), "bounds".to_owned()),
+            (Some(BLOCK_EXPR), "ptr".to_owned()),
+            (Some(BLOCK_EXPR), "ptr".to_owned()),
+            (Some(BLOCK_EXPR), "ffi".to_owned()),
+        ]
     );
-    assert_eq!(names, [
-        (Some(FN), "ffi".to_owned()),
-        (Some(BLOCK_EXPR), "bounds".to_owned()),
-        (Some(BLOCK_EXPR), "ptr".to_owned()),
-        (Some(BLOCK_EXPR), "ptr".to_owned()),
-        (Some(BLOCK_EXPR), "ffi".to_owned()),
-    ]);
     for src in [
         "unsafe trait T {} unsafe impl T for S {}",
         "unsafe extern \"C\" { fn foreign(); }",
@@ -168,23 +168,11 @@ fn slash_after_cast_or_signature() {
             ("fn f(x: usize, y: usize) { let _ = x as fn() -> i32 / y; }", None, true),
             ("fn f() { let _ = x as &fn() -> i32 / y; }", None, true),
             ("fn f() { let _ = x as *const fn() -> i32 / y; }", None, true),
-            (
-                "fn f() { let _ = x as *const [u8; { type F = fn() / {}; 1 }] / y; }",
-                Some(FN_PTR_TYPE),
-                true,
-            ),
+            ("fn f() { let _ = x as *const [u8; { type F = fn() / {}; 1 }] / y; }", Some(FN_PTR_TYPE), true),
             ("fn f() { let _ = x as (fn() -> i32 / e) / y; }", Some(FN_PTR_TYPE), true),
             ("fn f() { let _ = x as Box<fn() -> i32 / e> / y; }", Some(FN_PTR_TYPE), true),
-            (
-                "fn f() { let _ = x as unsafe<T = fn() / e> fn() / y; }",
-                Some(FN_PTR_TYPE),
-                true,
-            ),
-            (
-                "fn f() { let _ = x as <fn() -> i32 / e as Trait>::Output / y; }",
-                Some(FN_PTR_TYPE),
-                true,
-            ),
+            ("fn f() { let _ = x as unsafe<T = fn() / e> fn() / y; }", Some(FN_PTR_TYPE), true),
+            ("fn f() { let _ = x as <fn() -> i32 / e as Trait>::Output / y; }", Some(FN_PTR_TYPE), true),
             ("type F = fn() -> i32 / e;", Some(FN_PTR_TYPE), false),
             ("fn f<T>() where T: Copy / e {}", Some(FN), false),
         ];
@@ -281,7 +269,7 @@ fn f1_pure_fn_and_effect_rows() {
         "type A = pure fn(u32) -> u32; \
          type B = fn(u32) -> u32 ! {Alloc, Panic}; \
          type C<E> = for<'a> pure fn(&'a u8) -> u8 ! E; \
-         type D = fn() ! {Fs};"
+         type D = fn() ! {Fs};",
     );
     assert_eq!(fn_ptrs.iter().filter(|it| *it == "FN_PTR_TYPE").count(), 4, "{fn_ptrs:#?}");
     assert_eq!(fn_ptrs.iter().filter(|it| *it == "PURE_KW \"pure\"").count(), 2, "{fn_ptrs:#?}");
@@ -400,20 +388,16 @@ fn f2_inline_refinement_types() {
         "fn ret_refined(n: usize) -> (usize where self < n) { 0 } \
          struct Bounded { idx: usize where idx < 100, val: u8 } \
          struct Pos(u32 where self > 0); \
-         type Pair = (u32 where self > 0, u32 where self < 10);"
+         type Pair = (u32 where self > 0, u32 where self < 10);",
     );
-    assert_eq!(
-        paren_and_fields.iter().filter(|it| *it == "REFINED_TYPE").count(),
-        5,
-        "{paren_and_fields:#?}"
-    );
+    assert_eq!(paren_and_fields.iter().filter(|it| *it == "REFINED_TYPE").count(), 5, "{paren_and_fields:#?}");
 
     // Generic `where` trait-bound clauses remain 100% unaffected.
     let vanilla = clean(
         "fn f<T>(x: T) where T: Clone {} \
          fn g<T>(x: T) -> T where T: Copy { x } \
          type Alias<T> = T where T: Copy; \
-         struct Tup<T>(T) where T: Clone;"
+         struct Tup<T>(T) where T: Clone;",
     );
     assert_eq!(vanilla.iter().filter(|it| *it == "WHERE_CLAUSE").count(), 4, "{vanilla:#?}");
     assert!(!vanilla.iter().any(|it| it == "REFINED_TYPE"), "{vanilla:#?}");
@@ -428,10 +412,13 @@ fn f3_prefix_partial_struct_view_borrows() {
             fn read<'a>(&'a {pos, vel} self, x: &'a mut {pos} Body) {} \
             fn mixed(&{pos, mut vel} self, y: &{.. - cached} Body) {} \
             fn postfix(&self.{pos, mut vel}, z: &Body.{vel}) {} \
-         }"
+         }",
     );
     assert_eq!(tree.iter().filter(|it| *it == "SELF_PARAM").count(), 4, "{tree:#?}");
-    assert!(has_run(&tree, &["SELF_PARAM", "AMP \"&\"", "MUT_KW \"mut\"", "WHITESPACE \" \"", "L_CURLY \"{\""]), "{tree:#?}");
+    assert!(
+        has_run(&tree, &["SELF_PARAM", "AMP \"&\"", "MUT_KW \"mut\"", "WHITESPACE \" \"", "L_CURLY \"{\""]),
+        "{tree:#?}"
+    );
 }
 
 #[test]
@@ -440,7 +427,7 @@ fn f6_comptime_fns_and_params() {
         "comptime fn layout_of(comptime T: Type) -> usize { 0 } \
          pub pure comptime fn align_of(comptime T: Type) -> usize { 8 } \
          fn serialize(comptime T: Type, val: &T) {} \
-         type CtCb = fn(comptime T: Type, x: u32) -> usize;"
+         type CtCb = fn(comptime T: Type, x: u32) -> usize;",
     );
     assert_eq!(tree.iter().filter(|it| *it == "COMPTIME_KW \"comptime\"").count(), 6, "{tree:#?}");
     assert!(has_run(&tree, &["COMPTIME_KW \"comptime\"", "WHITESPACE \" \"", "FN_KW \"fn\""]), "{tree:#?}");
@@ -457,9 +444,7 @@ fn comptime_metatype_is_a_path_in_parameters_and_returns() {
     assert_eq!(tree.iter().filter(|it| *it == "COMPTIME_KW \"comptime\"").count(), 3);
     assert_eq!(tree.iter().filter(|it| *it == "RET_TYPE").count(), 2);
 
-    let nested = blaze_lines(
-        "type F = Option<comptime fn(type, Option<type>) -> type>; type R = type | Error;",
-    );
+    let nested = blaze_lines("type F = Option<comptime fn(type, Option<type>) -> type>; type R = type | Error;");
     assert!(has_run(&nested, &["FN_PTR_TYPE", "COMPTIME_KW \"comptime\""]));
     assert_eq!(nested.iter().filter(|it| *it == "IDENT \"type\"").count(), 4);
     assert!(has_run(&nested, &["UNION_TYPE", "PATH_TYPE", "PATH"]));
@@ -509,7 +494,7 @@ fn f7_verified_machine_items() {
             } \
             state Closed; \
             fn helper(&self) {} \
-         }"
+         }",
     );
     assert_eq!(tree.iter().filter(|it| *it == "MACHINE_DEF").count(), 1, "{tree:#?}");
     assert_eq!(tree.iter().filter(|it| *it == "MACHINE_STATE").count(), 3, "{tree:#?}");
@@ -547,7 +532,7 @@ fn rule4_contextual_keywords_remain_ordinary_idents() {
          fn comptime() {} \
          fn machine() {} \
          fn f<T>(x: T) where T: Copy {} \
-         type F = fn(pure, comptime, machine);"
+         type F = fn(pure, comptime, machine);",
     );
     for forbidden in [
         "PURE_KW \"pure\"",

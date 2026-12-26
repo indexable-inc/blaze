@@ -73,19 +73,16 @@ use blaze_core::wait::Clock;
 use blaze_int::Int as _;
 use blaze_own::Vec;
 
-use blaze_work_queue::{claim::Claim, ring::EndRing};
 use super::{
-    Held, Live, Pending, Scope, SupervisorScope, Task, TaskError,
-    outlast,
-    ring,
+    Held, Live, Pending, Scope, SupervisorScope, Task, TaskError, outlast, ring,
     threads::{self, Header, Pool, Ran, Seat, Tally},
 };
 use crate::cx::{Cx, Here};
+use blaze_work_queue::{claim::Claim, ring::EndRing};
 
 /// The most frames of helping on one thread's stack: a join inside a helped task inside a join
 /// counts two. At the cap a join parks instead of helping.
 pub(crate) const HELP_DEPTH: u32 = 8;
-
 
 /// A planted bug for the model's controls (rule 53).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -397,13 +394,23 @@ impl fmt::Display for BatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BatchError::NoRoom { scope, task, held } => {
-                write!(f, "blaze_runtime::task::Batch of scope {scope}: no room for the handle of task {task} after {held} (the batch's allocator refused; the task was not spawned)")
+                write!(
+                    f,
+                    "blaze_runtime::task::Batch of scope {scope}: no room for the handle of task {task} after {held} (the batch's allocator refused; the task was not spawned)"
+                )
             }
             BatchError::TooMany { scope, task } => {
-                write!(f, "blaze_runtime::task::Batch of scope {scope}: task {task} would be past the last index, {} (the task was not spawned)", u32::MAX)
+                write!(
+                    f,
+                    "blaze_runtime::task::Batch of scope {scope}: task {task} would be past the last index, {} (the task was not spawned)",
+                    u32::MAX
+                )
             }
             BatchError::PastCapacity { scope, task, capacity } => {
-                write!(f, "blaze_runtime::task::Batch of scope {scope}: task {task} would be past the capacity {capacity} the batch was made with (rule bounded-progress; the task was not spawned)")
+                write!(
+                    f,
+                    "blaze_runtime::task::Batch of scope {scope}: task {task} would be past the capacity {capacity} the batch was made with (rule bounded-progress; the task was not spawned)"
+                )
             }
         }
     }
@@ -517,11 +524,19 @@ impl<'s, 'p, T: Send, A: Allocator> Batch<'s, 'p, T, A> {
         let in_ring = ring::restore(outer);
         match &task.held {
             Held::Queued(pending) => {
-                assert!(in_ring, "blaze_runtime::task::Batch of scope {}: task {name}'s job did not take the batch's ring", live.cx.name());
+                assert!(
+                    in_ring,
+                    "blaze_runtime::task::Batch of scope {}: task {name}'s job did not take the batch's ring",
+                    live.cx.name()
+                );
                 pending.queued.set_tag(index);
             }
             Held::Ended(_) => {
-                assert!(!in_ring, "blaze_runtime::task::Batch of scope {}: task {name} ended inline but a job took the batch's ring", live.cx.name());
+                assert!(
+                    !in_ring,
+                    "blaze_runtime::task::Batch of scope {}: task {name} ended inline but a job took the batch's ring",
+                    live.cx.name()
+                );
                 self.inline.push(index);
             }
         }
@@ -582,12 +597,11 @@ impl<T, A: Allocator, F: FnMut(Joined<T>)> Run<'_, '_, T, A, F> {
     /// Hands on task `index`'s outcome: it ended.
     fn deliver(&mut self, index: u32) {
         let scope = self.live.cx.name();
-        let entry = self
-            .open
-            .get_mut(index.widen_to::<usize>())
-            .and_then(blaze_own::take_option);
+        let entry = self.open.get_mut(index.widen_to::<usize>()).and_then(blaze_own::take_option);
         let Some(Entry { index, task }) = entry else {
-            panic!("blaze_runtime::task::Batch of scope {scope}: the ring gave task {index}, which is not open in this batch");
+            panic!(
+                "blaze_runtime::task::Batch of scope {scope}: the ring gave task {index}, which is not open in this batch"
+            );
         };
         let joined = task.take_ended(index);
         self.left -= 1;
@@ -664,7 +678,11 @@ impl<T, A: Allocator, F: FnMut(Joined<T>)> Joining for Run<'_, '_, T, A, F> {
 
 impl<T, A: Allocator> fmt::Debug for Batch<'_, '_, T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Batch").field("scope", &self.live.cx.name()).field("spawned", &self.next).field("capacity", &self.ring.capacity()).finish()
+        f.debug_struct("Batch")
+            .field("scope", &self.live.cx.name())
+            .field("spawned", &self.next)
+            .field("capacity", &self.ring.capacity())
+            .finish()
     }
 }
 
@@ -843,7 +861,10 @@ mod model {
             while at < self.open.len() {
                 if self.world.claims[blaze_int::idx(self.open[at])].done() {
                     let index = self.open.remove_swap(at);
-                    assert!(self.world.claims[blaze_int::idx(index)].done(), "a result was delivered before its task ended");
+                    assert!(
+                        self.world.claims[blaze_int::idx(index)].done(),
+                        "a result was delivered before its task ended"
+                    );
                     self.delivered.push(index);
                     delivered += 1;
                 } else {
@@ -886,7 +907,10 @@ mod model {
     /// The batch joined beside one worker: how many tasks the joiner ran as a helper.
     fn batch(plant: HelpPlant, cap: u32) -> u32 {
         let claim = || Claim::new(Start::Open, ClaimPlant::None);
-        let world = Arc::new_in(World { claims: [claim(), claim()], ran: [AtomicU32::new(0), AtomicU32::new(0)], ended: AtomicU64::new(0) }, TestHeap);
+        let world = Arc::new_in(
+            World { claims: [claim(), claim()], ran: [AtomicU32::new(0), AtomicU32::new(0)], ended: AtomicU64::new(0) },
+            TestHeap,
+        );
         let joiner = thread::current();
         let worker = {
             let world = Arc::clone(&world);
@@ -904,7 +928,16 @@ mod model {
         for index in 0..TASKS {
             open.push(u32::try_from(index).expect("two tasks"));
         }
-        let mut sim = Sim { world: Arc::clone(&world), open, delivered: Vec::new_in(TestHeap), next: TASKS, depth: Depth::new(), cap, helped: 0, plant };
+        let mut sim = Sim {
+            world: Arc::clone(&world),
+            open,
+            delivered: Vec::new_in(TestHeap),
+            next: TASKS,
+            depth: Depth::new(),
+            cap,
+            helped: 0,
+            plant,
+        };
         drive(&mut sim, plant);
         worker.join().expect("the worker ends");
         for at in 0..TASKS {

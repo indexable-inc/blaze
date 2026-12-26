@@ -54,7 +54,12 @@ impl<R: Read> Source for Stream<R> {
 
 /// Gives all lines of the sources in order, without their ends. Equal lines come from the earlier source first. With `unique` only
 /// the first of equal lines comes.
-pub(crate) fn merge<S: Source>(move sources: Vec<S>, order: &Order, unique: bool, mut sink: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+pub(crate) fn merge<S: Source>(
+    move sources: Vec<S>,
+    order: &Order,
+    unique: bool,
+    mut sink: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
     let mut sources = sources;
     let mut last: Option<Vec<u8>> = None;
     let mut give = |line: &[u8]| {
@@ -77,7 +82,10 @@ pub(crate) fn merge<S: Source>(move sources: Vec<S>, order: &Order, unique: bool
         }
     }
     let before = |a: &(u64, usize), b: &(u64, usize), sources: &[S]| {
-        let lines = || match (sources.get(a.1).and_then(|source| source.line()), sources.get(b.1).and_then(|source| source.line())) {
+        let lines = || match (
+            sources.get(a.1).and_then(|source| source.line()),
+            sources.get(b.1).and_then(|source| source.line()),
+        ) {
             (Some(a), Some(b)) => order.compare(a, b),
             _ => std::cmp::Ordering::Equal,
         };
@@ -113,7 +121,7 @@ pub(crate) fn merge<S: Source>(move sources: Vec<S>, order: &Order, unique: bool
             Some(line) => heads[0].0 = order.image(line).key,
             None => {
                 heads.swap_remove(0);
-            },
+            }
         }
         sink_down(&mut heads, 0, &sources);
     }

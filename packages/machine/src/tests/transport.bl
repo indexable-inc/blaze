@@ -3,9 +3,7 @@
 use core::num::NonZeroU32;
 
 use super::{ConnToken, ExchangePlant, HttpExchange, NetErr, TransportAns, TransportReq};
-use crate::{
-    DriveError, DriveOpts, GraceBudget, RaceOutcome, Script, ScriptError, Stopped, drive, must_some,
-};
+use crate::{DriveError, DriveOpts, GraceBudget, RaceOutcome, Script, ScriptError, Stopped, drive, must_some};
 
 #[test]
 fn http_exchange_handles_partial_writes_reads_timeout_and_closes_handle() {
@@ -25,12 +23,8 @@ fn http_exchange_handles_partial_writes_reads_timeout_and_closes_handle() {
     );
     script.expect_answer(TransportReq::Close { conn }, TransportAns::Closed(Ok(())));
 
-    let res = drive(
-        &mut script,
-        &mut (),
-        HttpExchange::new(conn, 10, 8, ExchangePlant::None),
-        DriveOpts { max_steps: 16 },
-    );
+    let res =
+        drive(&mut script, &mut (), HttpExchange::new(conn, 10, 8, ExchangePlant::None), DriveOpts { max_steps: 16 });
     assert_eq!(res, Ok(8));
     assert_eq!(script.finish(), Ok(()));
 
@@ -54,10 +48,7 @@ fn http_exchange_handles_partial_writes_reads_timeout_and_closes_handle() {
 
     // External cancel runs bounded graceful cleanup (`Close`).
     let mut cancel_script = Script::new();
-    cancel_script.expect_stop(
-        TransportReq::Send { conn, offset: 0, len: 5 },
-        Stopped::cancelled(GraceBudget::DEFAULT),
-    );
+    cancel_script.expect_stop(TransportReq::Send { conn, offset: 0, len: 5 }, Stopped::cancelled(GraceBudget::DEFAULT));
     cancel_script.expect_answer(TransportReq::Close { conn }, TransportAns::Closed(Ok(())));
     let res = drive(
         &mut cancel_script,
@@ -81,10 +72,7 @@ fn the_oracle_catches_short_send_mishandling() {
         HttpExchange::new(conn, 10, 8, ExchangePlant::IgnoreShortSend),
         DriveOpts { max_steps: 16 },
     );
-    assert!(matches!(
-        res,
-        Err(DriveError::Handler(ScriptError::Mismatch { step: 1, .. }))
-    ));
+    assert!(matches!(res, Err(DriveError::Handler(ScriptError::Mismatch { step: 1, .. }))));
     assert_eq!(script.steps_run(), 1);
     assert_eq!(script.finish(), Err(ScriptError::UnconsumedSteps { step: 1, remaining: 1 }));
 }

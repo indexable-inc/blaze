@@ -71,7 +71,8 @@ impl Short {
 
     /// Fold both halves of the product into the low bits used by the table.
     fn hash(self) -> usize {
-        let mixed = (self.0 as u64 ^ 0x9e37_79b9_7f4a_7c15) as u128 * ((self.0 >> 64) as u64 ^ 0xd1b5_4a32_d192_ed03) as u128;
+        let mixed =
+            (self.0 as u64 ^ 0x9e37_79b9_7f4a_7c15) as u128 * ((self.0 >> 64) as u64 ^ 0xd1b5_4a32_d192_ed03) as u128;
         (mixed ^ (mixed >> 64)) as usize
     }
 }

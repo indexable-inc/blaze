@@ -33,12 +33,7 @@ pub struct XmlLimits {
 
 impl XmlLimits {
     /// Default bounds: 8 MiB input, 64 nesting depth, 128 attrs per element, 250,000 events.
-    pub const USUAL: Self = Self {
-        most_bytes: 8 << 20,
-        most_depth: 64,
-        most_attrs: 128,
-        most_events: 250_000,
-    };
+    pub const USUAL: Self = Self { most_bytes: 8 << 20, most_depth: 64, most_attrs: 128, most_events: 250_000 };
 
     /// Alias matching `blaze_json::Limits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
@@ -104,9 +99,7 @@ impl fmt::Display for XmlError {
             XmlError::TooManyEvents { limit, offset } => {
                 write!(f, "xml: byte {offset}: event count exceeds limit {limit}")
             }
-            XmlError::EntityDeclForbidden => {
-                f.write_str("xml: <!ENTITY declarations are forbidden")
-            }
+            XmlError::EntityDeclForbidden => f.write_str("xml: <!ENTITY declarations are forbidden"),
             XmlError::UnknownEntity { offset } => {
                 write!(f, "xml: byte {offset}: unknown named XML entity")
             }
@@ -174,10 +167,7 @@ impl<A: Allocator> Eq for XmlAttr<'_, A> {}
 
 impl<A: Allocator> fmt::Debug for XmlAttr<'_, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("XmlAttr")
-            .field("name", &self.name)
-            .field("value", &self.value.as_str())
-            .finish()
+        f.debug_struct("XmlAttr").field("name", &self.name).field("value", &self.value.as_str()).finish()
     }
 }
 
@@ -268,17 +258,13 @@ impl<A: Allocator> fmt::Debug for XmlEvent<'_, A> {
                 .field("attrs", &attrs.as_slice())
                 .field("empty", empty)
                 .finish(),
-            XmlEvent::EndElement { name } => {
-                f.debug_struct("EndElement").field("name", name).finish()
-            }
+            XmlEvent::EndElement { name } => f.debug_struct("EndElement").field("name", name).finish(),
             XmlEvent::Text(s) => f.debug_tuple("Text").field(&s.as_str()).finish(),
             XmlEvent::CData(s) => f.debug_tuple("CData").field(s).finish(),
             XmlEvent::Comment(s) => f.debug_tuple("Comment").field(s).finish(),
-            XmlEvent::ProcessingInstruction { target, data } => f
-                .debug_struct("ProcessingInstruction")
-                .field("target", target)
-                .field("data", data)
-                .finish(),
+            XmlEvent::ProcessingInstruction { target, data } => {
+                f.debug_struct("ProcessingInstruction").field("target", target).field("data", data).finish()
+            }
         }
     }
 }
@@ -289,10 +275,7 @@ pub fn escape_xml_into<W: fmt::Write>(input: &str, out: &mut W) -> fmt::Result {
 }
 
 /// Escape the 5 XML 1.0 special characters (`&`, `<`, `>`, `"`, `'`) into a new [`String`].
-pub fn escape_xml_in<A: Allocator + Copy>(
-    input: &str,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn escape_xml_in<A: Allocator + Copy>(input: &str, alloc: A) -> Result<String<A>, AllocFailure> {
     let mut buf = String::try_with_capacity_in(input.len(), alloc)?;
     escape_markup(input, EscapeMode::Xml, |s| buf.try_push_str(s))?;
     Ok(buf)
@@ -477,12 +460,8 @@ impl<'a, A: Allocator + Copy> XmlReader<'a, A> {
         if target_len == 0 {
             return Err(XmlError::InvalidPi { offset: start });
         }
-        let target = after_open
-            .get(..target_len)
-            .ok_or(XmlError::InvalidPi { offset: start })?;
-        let tail = after_open
-            .get(target_len..)
-            .ok_or(XmlError::UnexpectedEof { offset: start })?;
+        let target = after_open.get(..target_len).ok_or(XmlError::InvalidPi { offset: start })?;
+        let tail = after_open.get(target_len..).ok_or(XmlError::UnexpectedEof { offset: start })?;
         let rel_end = tail.find("?>").ok_or(XmlError::UnexpectedEof { offset: start })?;
         let raw_data = tail.get(..rel_end).ok_or(XmlError::InvalidPi { offset: start })?;
         let data = if raw_data.is_empty() {
@@ -549,25 +528,14 @@ impl<'a, A: Allocator + Copy> XmlReader<'a, A> {
                     }
                 }
                 b'<' if in_subset && !in_decl => {
-                    let sub = self
-                        .src
-                        .get(cur..)
-                        .ok_or(XmlError::UnexpectedEof { offset: cur })?;
+                    let sub = self.src.get(cur..).ok_or(XmlError::UnexpectedEof { offset: cur })?;
                     if sub.starts_with("<!--") {
-                        let body = sub
-                            .get(4..)
-                            .ok_or(XmlError::UnexpectedEof { offset: cur })?;
-                        let rel = body
-                            .find("-->")
-                            .ok_or(XmlError::UnexpectedEof { offset: cur })?;
+                        let body = sub.get(4..).ok_or(XmlError::UnexpectedEof { offset: cur })?;
+                        let rel = body.find("-->").ok_or(XmlError::UnexpectedEof { offset: cur })?;
                         cur += 4 + rel + 3;
                     } else if sub.starts_with("<?") {
-                        let body = sub
-                            .get(2..)
-                            .ok_or(XmlError::UnexpectedEof { offset: cur })?;
-                        let rel = body
-                            .find("?>")
-                            .ok_or(XmlError::UnexpectedEof { offset: cur })?;
+                        let body = sub.get(2..).ok_or(XmlError::UnexpectedEof { offset: cur })?;
+                        let rel = body.find("?>").ok_or(XmlError::UnexpectedEof { offset: cur })?;
                         cur += 2 + rel + 2;
                     } else if starts_with_entity_decl(sub) {
                         return Err(XmlError::EntityDeclForbidden);
@@ -587,17 +555,12 @@ impl<'a, A: Allocator + Copy> XmlReader<'a, A> {
 
     fn read_end_element(&mut self, start: usize) -> Result<XmlEvent<'a, A>, XmlError> {
         let mut cur = start + 2;
-        let name_rest = self
-            .src
-            .get(cur..)
-            .ok_or(XmlError::UnexpectedEof { offset: start })?;
+        let name_rest = self.src.get(cur..).ok_or(XmlError::UnexpectedEof { offset: start })?;
         let name_len = scan_xml_name(name_rest);
         if name_len == 0 {
             return Err(XmlError::InvalidName { offset: cur });
         }
-        let name = name_rest
-            .get(..name_len)
-            .ok_or(XmlError::InvalidName { offset: cur })?;
+        let name = name_rest.get(..name_len).ok_or(XmlError::InvalidName { offset: cur })?;
         cur += name_len;
         cur = skip_xml_ws(self.src.as_bytes(), cur);
         if self.src.as_bytes().get(cur) != Some(&b'>') {
@@ -625,17 +588,12 @@ impl<'a, A: Allocator + Copy> XmlReader<'a, A> {
     fn read_start_element(&mut self, start: usize) -> Result<XmlEvent<'a, A>, XmlError> {
         let bytes = self.src.as_bytes();
         let mut cur = start + 1;
-        let name_rest = self
-            .src
-            .get(cur..)
-            .ok_or(XmlError::UnexpectedEof { offset: start })?;
+        let name_rest = self.src.get(cur..).ok_or(XmlError::UnexpectedEof { offset: start })?;
         let name_len = scan_xml_name(name_rest);
         if name_len == 0 {
             return Err(XmlError::InvalidName { offset: cur });
         }
-        let name = name_rest
-            .get(..name_len)
-            .ok_or(XmlError::InvalidName { offset: cur })?;
+        let name = name_rest.get(..name_len).ok_or(XmlError::InvalidName { offset: cur })?;
         cur += name_len;
 
         let mut names = blaze_own::BTreeSet::new_in(self.alloc);
@@ -667,23 +625,15 @@ impl<'a, A: Allocator + Copy> XmlReader<'a, A> {
                         return Err(XmlError::InvalidAttr { offset: cur });
                     }
                     if attrs.len() >= self.limits.most_attrs {
-                        return Err(XmlError::TooManyAttrs {
-                            limit: self.limits.most_attrs,
-                            offset: cur,
-                        });
+                        return Err(XmlError::TooManyAttrs { limit: self.limits.most_attrs, offset: cur });
                     }
                     let attr_start = cur;
-                    let attr_rest = self
-                        .src
-                        .get(cur..)
-                        .ok_or(XmlError::UnexpectedEof { offset: attr_start })?;
+                    let attr_rest = self.src.get(cur..).ok_or(XmlError::UnexpectedEof { offset: attr_start })?;
                     let attr_name_len = scan_xml_name(attr_rest);
                     if attr_name_len == 0 {
                         return Err(XmlError::InvalidName { offset: attr_start });
                     }
-                    let attr_name = attr_rest
-                        .get(..attr_name_len)
-                        .ok_or(XmlError::InvalidName { offset: attr_start })?;
+                    let attr_name = attr_rest.get(..attr_name_len).ok_or(XmlError::InvalidName { offset: attr_start })?;
                     if !names.try_insert(attr_name).map_err(|r| XmlError::Alloc(r.why))? {
                         return Err(XmlError::DuplicateAttr { offset: attr_start });
                     }
@@ -713,26 +663,18 @@ impl<'a, A: Allocator + Copy> XmlReader<'a, A> {
                         }
                         cur += 1;
                     }
-                    let end_quote =
-                        val_end.ok_or(XmlError::UnexpectedEof { offset: attr_start })?;
-                    let raw_val = self
-                        .src
-                        .get(val_start..end_quote)
-                        .ok_or(XmlError::InvalidAttr { offset: val_start })?;
+                    let end_quote = val_end.ok_or(XmlError::UnexpectedEof { offset: attr_start })?;
+                    let raw_val =
+                        self.src.get(val_start..end_quote).ok_or(XmlError::InvalidAttr { offset: val_start })?;
                     let value = unescape_xml_in(raw_val, val_start, true, self.alloc)?;
                     cur = end_quote + 1;
-                    attrs
-                        .try_push(XmlAttr { name: attr_name, value })
-                        .map_err(|r| XmlError::Alloc(r.why))?;
+                    attrs.try_push(XmlAttr { name: attr_name, value }).map_err(|r| XmlError::Alloc(r.why))?;
                 }
             }
         }
 
         if self.stack.len() >= self.limits.most_depth {
-            return Err(XmlError::DepthLimitExceeded {
-                limit: self.limits.most_depth,
-                offset: start,
-            });
+            return Err(XmlError::DepthLimitExceeded { limit: self.limits.most_depth, offset: start });
         }
         self.count_event(start)?;
         if !empty {
@@ -752,10 +694,7 @@ pub struct XmlWriter<A: Allocator> {
 
 impl<A: Allocator> fmt::Debug for XmlWriter<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("XmlWriter")
-            .field("bytes", &self.buf.len())
-            .field("depth", &self.stack.len())
-            .finish()
+        f.debug_struct("XmlWriter").field("bytes", &self.buf.len()).field("depth", &self.stack.len()).finish()
     }
 }
 
@@ -782,9 +721,7 @@ impl<A: Allocator + Copy> XmlWriter<A> {
 
     /// Write the canonical XML 1.0 UTF-8 declaration (`<?xml version="1.0" encoding="UTF-8"?>`).
     pub fn write_decl(&mut self) -> Result<(), XmlError> {
-        self.buf
-            .try_push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
-            .map_err(XmlError::Alloc)
+        self.buf.try_push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>").map_err(XmlError::Alloc)
     }
 
     /// Write an opening element `<name k="v"...>` and push `name` onto the open-element stack.
@@ -844,20 +781,12 @@ impl<A: Allocator + Copy> XmlWriter<A> {
     /// Finalize and return the XML document, refusing any unclosed elements.
     pub fn finish(self) -> Result<String<A>, XmlError> {
         if !self.stack.is_empty() {
-            return Err(XmlError::UnclosedElement {
-                depth: self.stack.len(),
-                offset: self.buf.len(),
-            });
+            return Err(XmlError::UnclosedElement { depth: self.stack.len(), offset: self.buf.len() });
         }
         Ok(self.buf)
     }
 
-    fn write_open_tag(
-        &mut self,
-        name: &str,
-        attrs: &[(&str, &str)],
-        empty: bool,
-    ) -> Result<(), XmlError> {
+    fn write_open_tag(&mut self, name: &str, attrs: &[(&str, &str)], empty: bool) -> Result<(), XmlError> {
         self.buf.try_push('<').map_err(XmlError::Alloc)?;
         self.buf.try_push_str(name).map_err(XmlError::Alloc)?;
         for &(key, val) in attrs {
@@ -895,11 +824,7 @@ fn validate_element_head(name: &str, attrs: &[(&str, &str)], offset: usize) -> R
     Ok(())
 }
 
-fn escape_text_into_string<A: Allocator>(
-    input: &str,
-    for_attr: bool,
-    out: &mut String<A>,
-) -> Result<(), AllocFailure> {
+fn escape_text_into_string<A: Allocator>(input: &str, for_attr: bool, out: &mut String<A>) -> Result<(), AllocFailure> {
     let mode = if for_attr { EscapeMode::XmlAttr } else { EscapeMode::XmlText };
     escape_markup(input, mode, |s| out.try_push_str(s))
 }
@@ -1135,47 +1060,24 @@ mod tests {
 
         assert_eq!(
             events.first(),
-            Some(&XmlEvent::ProcessingInstruction {
-                target: "xml",
-                data: "version=\"1.0\" encoding=\"UTF-8\"",
-            })
+            Some(&XmlEvent::ProcessingInstruction { target: "xml", data: "version=\"1.0\" encoding=\"UTF-8\"" })
         );
         assert_eq!(events.get(1), Some(&XmlEvent::Comment(" lead comment ")));
 
         let mut expected_root_attrs = OwnVec::new_in(h.alloc());
-        expected_root_attrs.push(XmlAttr {
-            name: "id",
-            value: OwnString::from_str_in("a&b", h.alloc()),
-        });
-        expected_root_attrs.push(XmlAttr {
-            name: "title",
-            value: OwnString::from_str_in("it's <ok> AB", h.alloc()),
-        });
+        expected_root_attrs.push(XmlAttr { name: "id", value: OwnString::from_str_in("a&b", h.alloc()) });
+        expected_root_attrs.push(XmlAttr { name: "title", value: OwnString::from_str_in("it's <ok> AB", h.alloc()) });
         assert_eq!(
             events.get(2),
-            Some(&XmlEvent::StartElement {
-                name: "root",
-                attrs: expected_root_attrs,
-                empty: false,
-            })
+            Some(&XmlEvent::StartElement { name: "root", attrs: expected_root_attrs, empty: false })
         );
-        assert_eq!(
-            events.get(3),
-            Some(&XmlEvent::Text(OwnString::from_str_in("hello \"world\"", h.alloc())))
-        );
+        assert_eq!(events.get(3), Some(&XmlEvent::Text(OwnString::from_str_in("hello \"world\"", h.alloc()))));
 
         let mut expected_empty_attrs = OwnVec::new_in(h.alloc());
-        expected_empty_attrs.push(XmlAttr {
-            name: "k",
-            value: OwnString::from_str_in("1", h.alloc()),
-        });
+        expected_empty_attrs.push(XmlAttr { name: "k", value: OwnString::from_str_in("1", h.alloc()) });
         assert_eq!(
             events.get(4),
-            Some(&XmlEvent::StartElement {
-                name: "empty",
-                attrs: expected_empty_attrs,
-                empty: true,
-            })
+            Some(&XmlEvent::StartElement { name: "empty", attrs: expected_empty_attrs, empty: true })
         );
         assert_eq!(events.get(5), Some(&XmlEvent::CData("raw <tag> &amp; text")));
         assert_eq!(events.get(6), Some(&XmlEvent::EndElement { name: "root" }));
@@ -1186,17 +1088,10 @@ mod tests {
         let h = heap();
 
         // XXE & Billion Laughs declarations are explicitly refused.
-        let xxe_doctype =
-            "<!DOCTYPE foo [ <!ENTITY xxe SYSTEM \"file:///etc/passwd\"> ]><foo>&xxe;</foo>";
-        assert_eq!(
-            collect_events(xxe_doctype, XmlLimits::SHIPPED, h.alloc()),
-            Err(XmlError::EntityDeclForbidden)
-        );
+        let xxe_doctype = "<!DOCTYPE foo [ <!ENTITY xxe SYSTEM \"file:///etc/passwd\"> ]><foo>&xxe;</foo>";
+        assert_eq!(collect_events(xxe_doctype, XmlLimits::SHIPPED, h.alloc()), Err(XmlError::EntityDeclForbidden));
         let top_entity = "<!ENTITY lol \"lol\"><a/>";
-        assert_eq!(
-            collect_events(top_entity, XmlLimits::SHIPPED, h.alloc()),
-            Err(XmlError::EntityDeclForbidden)
-        );
+        assert_eq!(collect_events(top_entity, XmlLimits::SHIPPED, h.alloc()), Err(XmlError::EntityDeclForbidden));
 
         // Unknown named entity refused.
         assert!(matches!(
@@ -1264,10 +1159,7 @@ mod tests {
         assert!(matches!(w.comment("bad -- comment"), Err(XmlError::InvalidComment { .. })));
         assert!(matches!(w.comment("ends-"), Err(XmlError::InvalidComment { .. })));
         assert!(matches!(w.start_element("1bad", &[]), Err(XmlError::InvalidName { .. })));
-        assert!(matches!(
-            w.empty_element("e", &[("a", "1"), ("a", "2")]),
-            Err(XmlError::DuplicateAttr { .. })
-        ));
+        assert!(matches!(w.empty_element("e", &[("a", "1"), ("a", "2")]), Err(XmlError::DuplicateAttr { .. })));
 
         w.end_element().expect("end");
         assert!(matches!(w.end_element(), Err(XmlError::UnexpectedEndTag { .. })));
@@ -1300,20 +1192,8 @@ mod tests {
 
     const TAG_NAMES: &[&str] = &["root", "item", "ns:node", "entry_1", "leaf-x", "café"];
     const ATTR_NAMES: &[&str] = &["id", "class", "xml:lang", "data-v", "k_1"];
-    const TEXT_PIECES: &[&str] = &[
-        "plain",
-        "&",
-        "<",
-        ">",
-        "\"",
-        "'",
-        "a & b < c",
-        "]]>",
-        "\n\t",
-        "\r\n",
-        "日本語",
-        "🦀",
-    ];
+    const TEXT_PIECES: &[&str] =
+        &["plain", "&", "<", ">", "\"", "'", "a & b < c", "]]>", "\n\t", "\r\n", "日本語", "🦀"];
     const CDATA_SAMPLES: &[&str] = &["raw <xml> &amp;", "1 < 2 && 3 > 1", "line1\nline2"];
     const COMMENT_SAMPLES: &[&str] = &[" note ", "a - b", "xml comment 123"];
 
@@ -1329,33 +1209,21 @@ mod tests {
         s
     }
 
-    fn build_and_verify_random_tree<A: Allocator + Copy>(
-        tape: &Tape,
-        alloc: A,
-    ) -> Result<(), Broke> {
+    fn build_and_verify_random_tree<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<(), Broke> {
         let mut writer = XmlWriter::new_in(alloc);
         let mut expected = OwnVec::<ExpectedEvent<A>, A>::new_in(alloc);
         let mut open_tags = OwnVec::<&'static str, A>::new_in(alloc);
 
         if tape.coin("decl") {
-            writer
-                .write_decl()
-                .map_err(|e| Broke::Harness(format_in!(alloc, "write_decl: {e}").as_str().into()))?;
-            expected.push(ExpectedEvent::Pi {
-                target: "xml",
-                data: "version=\"1.0\" encoding=\"UTF-8\"",
-            });
+            writer.write_decl().map_err(|e| Broke::Harness(format_in!(alloc, "write_decl: {e}").as_str().into()))?;
+            expected.push(ExpectedEvent::Pi { target: "xml", data: "version=\"1.0\" encoding=\"UTF-8\"" });
         }
 
         let root_name = TAG_NAMES.get(tape.index(TAG_NAMES.len(), "root")).copied().unwrap_or("root");
         writer
             .start_element(root_name, &[])
             .map_err(|e| Broke::Harness(format_in!(alloc, "start root: {e}").as_str().into()))?;
-        expected.push(ExpectedEvent::Start {
-            name: root_name,
-            attrs: OwnVec::new_in(alloc),
-            empty: false,
-        });
+        expected.push(ExpectedEvent::Start { name: root_name, attrs: OwnVec::new_in(alloc), empty: false });
         open_tags.push(root_name);
 
         let ops = tape.int_in(0usize..=24, "ops");
@@ -1366,10 +1234,7 @@ mod tests {
             match kind {
                 // Nested start element
                 0 if open_tags.len() < 6 => {
-                    let name = TAG_NAMES
-                        .get(tape.index(TAG_NAMES.len(), "tag"))
-                        .copied()
-                        .unwrap_or("item");
+                    let name = TAG_NAMES.get(tape.index(TAG_NAMES.len(), "tag")).copied().unwrap_or("item");
                     let attr_count = tape.int_in(0usize..=3, "attrs");
                     let mut owned_attrs = OwnVec::<(&'static str, OwnString<A>), A>::new_in(alloc);
                     for a_idx in 0..attr_count {
@@ -1382,19 +1247,16 @@ mod tests {
                     for (k, v) in owned_attrs.as_slice() {
                         borrowed_attrs.push((*k, v.as_str()));
                     }
-                    writer.start_element(name, borrowed_attrs.as_slice()).map_err(|e| {
-                        Broke::Harness(format_in!(alloc, "start_element: {e}").as_str().into())
-                    })?;
+                    writer
+                        .start_element(name, borrowed_attrs.as_slice())
+                        .map_err(|e| Broke::Harness(format_in!(alloc, "start_element: {e}").as_str().into()))?;
                     expected.push(ExpectedEvent::Start { name, attrs: owned_attrs, empty: false });
                     open_tags.push(name);
                     last_was_text = false;
                 }
                 // Empty element
                 1 => {
-                    let name = TAG_NAMES
-                        .get(tape.index(TAG_NAMES.len(), "etag"))
-                        .copied()
-                        .unwrap_or("leaf-x");
+                    let name = TAG_NAMES.get(tape.index(TAG_NAMES.len(), "etag")).copied().unwrap_or("leaf-x");
                     let attr_count = tape.int_in(0usize..=2, "eattrs");
                     let mut owned_attrs = OwnVec::<(&'static str, OwnString<A>), A>::new_in(alloc);
                     for a_idx in 0..attr_count {
@@ -1407,51 +1269,44 @@ mod tests {
                     for (k, v) in owned_attrs.as_slice() {
                         borrowed_attrs.push((*k, v.as_str()));
                     }
-                    writer.empty_element(name, borrowed_attrs.as_slice()).map_err(|e| {
-                        Broke::Harness(format_in!(alloc, "empty_element: {e}").as_str().into())
-                    })?;
+                    writer
+                        .empty_element(name, borrowed_attrs.as_slice())
+                        .map_err(|e| Broke::Harness(format_in!(alloc, "empty_element: {e}").as_str().into()))?;
                     expected.push(ExpectedEvent::Start { name, attrs: owned_attrs, empty: true });
                     last_was_text = false;
                 }
                 // Text (avoid adjacent text nodes so 1-to-1 event equality holds)
                 2 if !last_was_text => {
                     let val = draw_text_value(tape, alloc);
-                    writer.text(val.as_str()).map_err(|e| {
-                        Broke::Harness(format_in!(alloc, "text: {e}").as_str().into())
-                    })?;
+                    writer
+                        .text(val.as_str())
+                        .map_err(|e| Broke::Harness(format_in!(alloc, "text: {e}").as_str().into()))?;
                     expected.push(ExpectedEvent::Text(val));
                     last_was_text = true;
                 }
                 // CDATA
                 3 => {
-                    let sample = CDATA_SAMPLES
-                        .get(tape.index(CDATA_SAMPLES.len(), "cdata"))
-                        .copied()
-                        .unwrap_or("raw");
-                    writer.cdata(sample).map_err(|e| {
-                        Broke::Harness(format_in!(alloc, "cdata: {e}").as_str().into())
-                    })?;
+                    let sample = CDATA_SAMPLES.get(tape.index(CDATA_SAMPLES.len(), "cdata")).copied().unwrap_or("raw");
+                    writer.cdata(sample).map_err(|e| Broke::Harness(format_in!(alloc, "cdata: {e}").as_str().into()))?;
                     expected.push(ExpectedEvent::CData(sample));
                     last_was_text = false;
                 }
                 // Comment
                 4 => {
-                    let sample = COMMENT_SAMPLES
-                        .get(tape.index(COMMENT_SAMPLES.len(), "comment"))
-                        .copied()
-                        .unwrap_or(" note ");
-                    writer.comment(sample).map_err(|e| {
-                        Broke::Harness(format_in!(alloc, "comment: {e}").as_str().into())
-                    })?;
+                    let sample =
+                        COMMENT_SAMPLES.get(tape.index(COMMENT_SAMPLES.len(), "comment")).copied().unwrap_or(" note ");
+                    writer
+                        .comment(sample)
+                        .map_err(|e| Broke::Harness(format_in!(alloc, "comment: {e}").as_str().into()))?;
                     expected.push(ExpectedEvent::Comment(sample));
                     last_was_text = false;
                 }
                 // Close inner element (keep root open until final unwind)
                 _ if open_tags.len() > 1 => {
                     if let Some(name) = open_tags.pop() {
-                        writer.end_element().map_err(|e| {
-                            Broke::Harness(format_in!(alloc, "end_element: {e}").as_str().into())
-                        })?;
+                        writer
+                            .end_element()
+                            .map_err(|e| Broke::Harness(format_in!(alloc, "end_element: {e}").as_str().into()))?;
                         expected.push(ExpectedEvent::End { name });
                         last_was_text = false;
                     }
@@ -1461,34 +1316,23 @@ mod tests {
         }
 
         while let Some(name) = open_tags.pop() {
-            writer.end_element().map_err(|e| {
-                Broke::Harness(format_in!(alloc, "close remaining: {e}").as_str().into())
-            })?;
+            writer
+                .end_element()
+                .map_err(|e| Broke::Harness(format_in!(alloc, "close remaining: {e}").as_str().into()))?;
             expected.push(ExpectedEvent::End { name });
         }
 
-        let doc = writer
-            .finish()
-            .map_err(|e| Broke::Harness(format_in!(alloc, "finish: {e}").as_str().into()))?;
+        let doc = writer.finish().map_err(|e| Broke::Harness(format_in!(alloc, "finish: {e}").as_str().into()))?;
 
         let parsed = collect_events(doc.as_str(), XmlLimits::SHIPPED, alloc).map_err(|e| {
-            Broke::Oracle(
-                format_in!(alloc, "round-trip parse failed ({e}) on: {:?}", doc.as_str())
-                    .as_str()
-                    .into(),
-            )
+            Broke::Oracle(format_in!(alloc, "round-trip parse failed ({e}) on: {:?}", doc.as_str()).as_str().into())
         })?;
 
         if parsed.len() != expected.len() {
             return Err(Broke::Oracle(
-                format_in!(
-                    alloc,
-                    "event count mismatch: expected {}, got {}",
-                    expected.len(),
-                    parsed.len()
-                )
-                .as_str()
-                .into(),
+                format_in!(alloc, "event count mismatch: expected {}, got {}", expected.len(), parsed.len())
+                    .as_str()
+                    .into(),
             ));
         }
 
@@ -1511,16 +1355,13 @@ mod tests {
                 (XmlEvent::Text(t), ExpectedEvent::Text(et)) => t.as_str() == et.as_str(),
                 (XmlEvent::CData(c), ExpectedEvent::CData(ec)) => *c == *ec,
                 (XmlEvent::Comment(c), ExpectedEvent::Comment(ec)) => *c == *ec,
-                (
-                    XmlEvent::ProcessingInstruction { target, data },
-                    ExpectedEvent::Pi { target: et, data: ed },
-                ) => *target == *et && *data == *ed,
+                (XmlEvent::ProcessingInstruction { target, data }, ExpectedEvent::Pi { target: et, data: ed }) => {
+                    *target == *et && *data == *ed
+                }
                 _ => false,
             };
             if !matched {
-                return Err(Broke::Oracle(
-                    format_in!(alloc, "event {idx} mismatch: got {got:?}").as_str().into(),
-                ));
+                return Err(Broke::Oracle(format_in!(alloc, "event {idx} mismatch: got {got:?}").as_str().into()));
             }
         }
         Ok(())
@@ -1588,36 +1429,25 @@ mod tests {
         doc.push_str(close_tag);
         doc.push('>');
 
-        let mut reader = XmlReader::new_in_inner(
-            doc.as_str(),
-            XmlLimits::SHIPPED,
-            alloc,
-            plant_skip_end_tag_check,
-        )
-        .map_err(|e| Broke::Harness(format_in!(alloc, "reader init: {e}").as_str().into()))?;
+        let mut reader = XmlReader::new_in_inner(doc.as_str(), XmlLimits::SHIPPED, alloc, plant_skip_end_tag_check)
+            .map_err(|e| Broke::Harness(format_in!(alloc, "reader init: {e}").as_str().into()))?;
 
         loop {
             match reader.next_event() {
                 Ok(Some(_)) => {}
                 Ok(None) => {
                     return Err(Broke::Oracle(
-                        format_in!(
-                            alloc,
-                            "reader accepted mismatched tags <{open_tag}>...</{close_tag}>"
-                        )
-                        .as_str()
-                        .into(),
+                        format_in!(alloc, "reader accepted mismatched tags <{open_tag}>...</{close_tag}>")
+                            .as_str()
+                            .into(),
                     ));
                 }
                 Err(XmlError::MismatchedEndTag { .. }) => return Ok(()),
                 Err(other) => {
                     return Err(Broke::Oracle(
-                        format_in!(
-                            alloc,
-                            "expected MismatchedEndTag for <{open_tag}>...</{close_tag}>, got {other}"
-                        )
-                        .as_str()
-                        .into(),
+                        format_in!(alloc, "expected MismatchedEndTag for <{open_tag}>...</{close_tag}>, got {other}")
+                            .as_str()
+                            .into(),
                     ));
                 }
             }

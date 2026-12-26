@@ -28,15 +28,15 @@
 
 #[cfg(blaze_check)]
 use blaze_check::sync::atomic::{AtomicBool, Ordering};
+use core::fmt;
 #[cfg(not(blaze_check))]
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::fmt;
 
-use blaze_stop::Stopped;
 use crate::{
     cx::Cx,
     sync::{Lock, PublishOnce, Signal, wait_ready},
 };
+use blaze_stop::Stopped;
 
 /// A planted bug for the model's control (rule 53).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -174,7 +174,9 @@ impl<E: fmt::Display> fmt::Display for OnceError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             OnceError::Stopped(stopped) => write!(f, "blaze_runtime::sync::Once: waiting for its maker: {stopped}"),
-            OnceError::Failed { once, error } => write!(f, "blaze_runtime::sync::Once {once}: making it failed: {error}"),
+            OnceError::Failed { once, error } => {
+                write!(f, "blaze_runtime::sync::Once {once}: making it failed: {error}")
+            }
         }
     }
 }
@@ -223,7 +225,9 @@ impl<T> Once<T> {
                 Claim::Done(value) => return Ok(value),
                 Claim::Claimed(making) => {
                     let Some(make) = make.take() else {
-                        unreachable!("blaze_runtime::sync::Once: an asker claims the making at most once: it returns after")
+                        unreachable!(
+                            "blaze_runtime::sync::Once: an asker claims the making at most once: it returns after"
+                        )
                     };
                     return match make(&cx) {
                         Ok(value) => Ok(making.publish(value)),

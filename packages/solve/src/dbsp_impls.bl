@@ -33,11 +33,28 @@ impl SelfHeadKey {
         match self.0 {
             Shape::Int(_) | Shape::Uint(_) => Some(Self(Shape::AnyInt)),
             Shape::Float(_) => Some(Self(Shape::AnyFloat)),
-            Shape::Pat | Shape::Bool | Shape::Char | Shape::Str | Shape::Never
-            | Shape::Tuple(_) | Shape::Record(..) | Shape::Union(_) | Shape::Ref(_)
-            | Shape::OutRef | Shape::Ptr(_) | Shape::Array | Shape::Slice | Shape::Adt(_)
-            | Shape::Foreign(_) | Shape::FnDef(_) | Shape::FnPtr(_) | Shape::Closure(_)
-            | Shape::Coroutine(_) | Shape::Dynamic(_) | Shape::AnyInt | Shape::AnyFloat
+            Shape::Pat
+            | Shape::Bool
+            | Shape::Char
+            | Shape::Str
+            | Shape::Never
+            | Shape::Tuple(_)
+            | Shape::Record(..)
+            | Shape::Union(_)
+            | Shape::Ref(_)
+            | Shape::OutRef
+            | Shape::Ptr(_)
+            | Shape::Array
+            | Shape::Slice
+            | Shape::Adt(_)
+            | Shape::Foreign(_)
+            | Shape::FnDef(_)
+            | Shape::FnPtr(_)
+            | Shape::Closure(_)
+            | Shape::Coroutine(_)
+            | Shape::Dynamic(_)
+            | Shape::AnyInt
+            | Shape::AnyFloat
             | Shape::Blanket => None,
         }
     }
@@ -188,8 +205,8 @@ impl<K: Copy + Eq + Hash> ZSet<K> {
         }
         for entry in delta.entries() {
             let sum = i64::from(self.weight(&entry.key)) + sign * i64::from(entry.weight);
-            let weight = ZWeight::try_from(sum)
-                .map_err(|cause| ZSetError::WeightOutOfRange { value: i128::from(sum), cause })?;
+            let weight =
+                ZWeight::try_from(sum).map_err(|cause| ZSetError::WeightOutOfRange { value: i128::from(sum), cause })?;
             self.set_weight(entry.key, weight);
         }
         Ok(())
@@ -201,9 +218,10 @@ impl<K: Copy + Eq + Hash> ZSet<K> {
 
     pub fn differentiate(previous: &Self, current: &Self) -> Result<Self, ZSetError> using alloc: Alloc<'_> {
         Self::consolidate_wide(
-            current.entries().map(|entry| (entry.key, i128::from(entry.weight))).chain(
-                previous.entries().map(|entry| (entry.key, -i128::from(entry.weight))),
-            ),
+            current
+                .entries()
+                .map(|entry| (entry.key, i128::from(entry.weight)))
+                .chain(previous.entries().map(|entry| (entry.key, -i128::from(entry.weight)))),
         )
     }
 
@@ -211,9 +229,8 @@ impl<K: Copy + Eq + Hash> ZSet<K> {
         Self::consolidate_wide(entries.into_iter().map(|entry| (entry.key, i128::from(entry.weight))))
     }
 
-    fn consolidate_wide(
-        entries: impl IntoIterator<Item = (K, i128)>,
-    ) -> Result<Self, ZSetError> using alloc: Alloc<'_> {
+    fn consolidate_wide(entries: impl IntoIterator<Item = (K, i128)>) -> Result<Self, ZSetError> using alloc: Alloc<'_>
+    {
         // Widen before consolidating so a cancelling batch has the same result
         // in every order, including a batch containing i32::MIN.
         // Narrow and validate in first-seen order, including after a key cancels
@@ -225,8 +242,7 @@ impl<K: Copy + Eq + Hash> ZSet<K> {
         Self::narrow(&wide.0)
     }
 
-    fn add_wide(wide: &mut OrderMap<K, i128>, key: K, weight: i128) -> Result<(), ZSetError>
-    using alloc: Alloc<'_> {
+    fn add_wide(wide: &mut OrderMap<K, i128>, key: K, weight: i128) -> Result<(), ZSetError> using alloc: Alloc<'_> {
         if let Some(slot) = wide.get_mut(&key) {
             *slot = slot.checked_add(weight).ok_or(ZSetError::WeightOverflow)?;
         } else {
@@ -238,7 +254,8 @@ impl<K: Copy + Eq + Hash> ZSet<K> {
     fn narrow(wide: &OrderMap<K, i128>) -> Result<Self, ZSetError> using alloc: Alloc<'_> {
         let mut result = guard(Self::new(), alloc);
         for (&key, &weight) in wide.iter() {
-            let narrow = ZWeight::try_from(weight).map_err(|cause| ZSetError::WeightOutOfRange { value: weight, cause })?;
+            let narrow =
+                ZWeight::try_from(weight).map_err(|cause| ZSetError::WeightOutOfRange { value: weight, cause })?;
             result.0.set_weight(key, narrow);
         }
         Ok(LinearGuard::dismiss(result).0)
@@ -369,12 +386,7 @@ struct TraitImpls<'storage> {
 
 impl<'storage> TraitImpls<'storage> {
     const fn new() -> Self {
-        Self {
-            rows: OrderMap::new(),
-            int_heads: OrderSet::new(),
-            blankets: Vec::new(),
-            buckets: OrderMap::new(),
-        }
+        Self { rows: OrderMap::new(), int_heads: OrderSet::new(), blankets: Vec::new(), buckets: OrderMap::new() }
     }
 
     fn set_weight(&mut self, head: SelfHeadKey, row: ImplRow, weight: ZWeight) using alloc: Alloc<'storage> {
@@ -431,11 +443,28 @@ impl<'storage> TraitImpls<'storage> {
                     self.append(SelfHeadKey(shape), rows);
                 }
             }
-            Shape::Pat | Shape::Bool | Shape::Char | Shape::Str | Shape::Never
-            | Shape::Tuple(_) | Shape::Record(..) | Shape::Union(_) | Shape::Ref(_)
-            | Shape::OutRef | Shape::Ptr(_) | Shape::Array | Shape::Slice | Shape::Adt(_)
-            | Shape::Foreign(_) | Shape::FnDef(_) | Shape::FnPtr(_) | Shape::Closure(_)
-            | Shape::Coroutine(_) | Shape::Dynamic(_) | Shape::Int(_) | Shape::Uint(_)
+            Shape::Pat
+            | Shape::Bool
+            | Shape::Char
+            | Shape::Str
+            | Shape::Never
+            | Shape::Tuple(_)
+            | Shape::Record(..)
+            | Shape::Union(_)
+            | Shape::Ref(_)
+            | Shape::OutRef
+            | Shape::Ptr(_)
+            | Shape::Array
+            | Shape::Slice
+            | Shape::Adt(_)
+            | Shape::Foreign(_)
+            | Shape::FnDef(_)
+            | Shape::FnPtr(_)
+            | Shape::Closure(_)
+            | Shape::Coroutine(_)
+            | Shape::Dynamic(_)
+            | Shape::Int(_)
+            | Shape::Uint(_)
             | Shape::Float(_) => self.append(head, rows),
             Shape::Blanket => return, // Already rebuilt before any head consumes its suffix.
         }
@@ -550,9 +579,15 @@ impl<'storage> DbspImplIndex<'storage> {
                     self.record_read(digest, Dependency::Header(a));
                     self.record_read(digest, Dependency::Header(b));
                 }
-                Question::TraitDef(_) | Question::Adt(_) | Question::FnSig(_)
-                | Question::Assoc(_) | Question::Opaque(_) | Question::Lang(_)
-                | Question::IsLocal(_) | Question::ConstHolds(..) | Question::OpaqueHidden(_)
+                Question::TraitDef(_)
+                | Question::Adt(_)
+                | Question::FnSig(_)
+                | Question::Assoc(_)
+                | Question::Opaque(_)
+                | Question::Lang(_)
+                | Question::IsLocal(_)
+                | Question::ConstHolds(..)
+                | Question::OpaqueHidden(_)
                 | Question::AdtAlwaysSized(_) => {}
             }
         }
@@ -615,8 +650,11 @@ impl<'storage> DbspImplIndex<'storage> {
         }
     }
 
-    pub fn apply_impl_delta(&mut self, delta: &[ImplChange], stats: &mut DbspSolveStats) -> Result<Set<u128>, ZSetError>
-    using alloc: Alloc<'storage> {
+    pub fn apply_impl_delta(
+        &mut self,
+        delta: &[ImplChange],
+        stats: &mut DbspSolveStats,
+    ) -> Result<Set<u128>, ZSetError> using alloc: Alloc<'storage> {
         self.apply_impl_delta_with_plant(delta, DbspPlant::None, stats)
     }
 
@@ -631,13 +669,12 @@ impl<'storage> DbspImplIndex<'storage> {
         plant: DbspPlant,
         stats: &mut DbspSolveStats,
     ) -> Result<Set<u128>, ZSetError> using alloc: Alloc<'storage> {
-        let edits = delta
-            .iter()
-            .copied()
-            .filter(|change| plant != DbspPlant::ForgetNegativeRetraction || change.weight >= 0);
+        let edits =
+            delta.iter().copied().filter(|change| plant != DbspPlant::ForgetNegativeRetraction || change.weight >= 0);
         let batch = ZSet::consolidate(edits.map(ImplChange::entry))?;
         let batch = guard(batch, alloc);
-        let applied = stats.delta_impls_applied.checked_add(crate::len64(batch.0.len())).ok_or(ZSetError::DeltaCountOverflow)?;
+        let applied =
+            stats.delta_impls_applied.checked_add(crate::len64(batch.0.len())).ok_or(ZSetError::DeltaCountOverflow)?;
         let mut changes = guard((OrderSet::<Def>::new(), OrderSet::<Def>::new()), alloc);
         let (retired, added) = &mut changes.0;
         for ZEntry { key, weight } in batch.0.entries() {

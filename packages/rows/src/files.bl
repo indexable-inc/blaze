@@ -77,18 +77,9 @@ impl fmt::Display for Size {
 }
 
 #[derive(Debug)]
-pub type File(
-    pub name: String,
-    pub path: String,
-    pub size: Size,
-    pub is_dir: bool,
-)
+pub type File(pub name: String, pub path: String, pub size: Size, pub is_dir: bool)
 
-pub type Entry<H = ()>(
-    pub name: String,
-    pub is_dir: bool,
-    pub handle: H,
-)
+pub type Entry<H = ()>(pub name: String, pub is_dir: bool, pub handle: H)
 
 pub trait Disk {
     const READ_ONLY_SCAN: bool = false;
@@ -105,19 +96,13 @@ impl Disk for RealDisk {
     type Handle = fs::DirEntry;
     fn list(self, path: &Path) -> Result<Vec<Entry<Self::Handle>>, Error> {
         if !fs::symlink_metadata(path)?.is_dir() {
-            return Err(Error::new(
-                ErrorKind::NotADirectory,
-                "expected a directory without following links",
-            ));
+            return Err(Error::new(ErrorKind::NotADirectory, "expected a directory without following links"));
         }
         fs::read_dir(path)?
             .map(|result| {
                 let entry = result?;
                 let name = entry.file_name().into_string().map_err(|name| {
-                    Error::new(
-                        ErrorKind::InvalidData,
-                        String::from("non-UTF-8 entry ") + &name.to_string_lossy(),
-                    )
+                    Error::new(ErrorKind::InvalidData, String::from("non-UTF-8 entry ") + &name.to_string_lossy())
                 })?;
                 let is_dir = entry.file_type().map_err(|error| at(&entry.path(), move error))?.is_dir();
                 Ok(Entry { name, is_dir, handle: entry })
@@ -142,11 +127,7 @@ pub fn walk(move path: impl AsRef<Path>) -> Query<Files<RealDisk>> {
     Query::new(Files::new(RealDisk(), move path, true))
 }
 
-pub type Files<D>(
-    pub(crate) disk: D,
-    root: PathBuf,
-    recursive: bool,
-)
+pub type Files<D>(pub(crate) disk: D, root: PathBuf, recursive: bool)
 
 impl<D> Files<D> {
     pub fn new(move disk: D, move path: impl AsRef<Path>, recursive: bool) -> Self {
@@ -154,13 +135,12 @@ impl<D> Files<D> {
     }
 }
 
-type Pending<H> {
-    List(PathBuf) |
-    Visit(PathBuf, Vec<Entry<H>>)
-}
+type Pending<H> { List(PathBuf) | Visit(PathBuf, Vec<Entry<H>>) }
 
 impl<D: Disk> Source for Files<D> {
-    fn previewable(self) -> bool { D::READ_ONLY_SCAN }
+    fn previewable(self) -> bool {
+        D::READ_ONLY_SCAN
+    }
     type Row = File;
     type Entry = Entry<D::Handle>;
     type Size = Size;
@@ -206,12 +186,10 @@ impl<D: Disk> Source for Files<D> {
                     }
                     let descend = self.recursive && entry.is_dir;
                     let make_path = || {
-                        dir.join(&entry.name).into_os_string().into_string().map_err(|name| {
-                            at(
-                                Path::new(&name),
-                                Error::new(ErrorKind::InvalidData, "non-UTF-8 path"),
-                            )
-                        })
+                        dir.join(&entry.name)
+                            .into_os_string()
+                            .into_string()
+                            .map_err(|name| at(Path::new(&name), Error::new(ErrorKind::InvalidData, "non-UTF-8 path")))
                     };
                     let early = descend || tests.needs_path();
                     let mut path = if early { make_path()? } else { String::new() };
@@ -221,15 +199,10 @@ impl<D: Disk> Source for Files<D> {
                         let size = if entry.is_dir {
                             Size(0)
                         } else {
-                            Size(
-                                self.disk
-                                    .stat(&entry)
-                                    .map_err(|error| at(&dir.join(&entry.name), move error))?,
-                            )
+                            Size(self.disk.stat(&entry).map_err(|error| at(&dir.join(&entry.name), move error))?)
                         };
                         // Ties lose to earlier rows. Never skip an observable check.
-                        let lost =
-                            tests.can_prune() && cutoff.get().is_some_and(|last| size <= last);
+                        let lost = tests.can_prune() && cutoff.get().is_some_and(|last| size <= last);
                         if tests.sized(&entry, &path, size) && !lost {
                             if !early {
                                 path = make_path()?;

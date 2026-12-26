@@ -32,13 +32,10 @@ use alloc::alloc::Global;
 use alloc::{borrow::Cow, format, string::String, sync::Arc, vec::Vec};
 
 pub use crate::error::Error;
-pub use crate::eval::{
-    Binding, Database, Evaluator, Facts, Limits, MAX_ROWS, Relation, Row, Value,
-};
+pub use crate::eval::{Binding, Database, Evaluator, Facts, Limits, MAX_ROWS, Relation, Row, Value};
 pub use crate::program::{
-    Action, AppAtom, BodyAtom, CountAtom, Language, Lint, Needs, Parsed, Program, Rewrite, Rule,
-    Segment, Severity, SourceAction, SourceAtom, Template, TemplateSyntax, Term, TextAction,
-    TextKind, parse_template, terms,
+    Action, AppAtom, BodyAtom, CountAtom, Language, Lint, Needs, Parsed, Program, Rewrite, Rule, Segment, Severity,
+    SourceAction, SourceAtom, Template, TemplateSyntax, Term, TextAction, TextKind, parse_template, terms,
 };
 pub use crate::sexpr::{MAX_RULE_BYTES, Sexpr};
 
@@ -94,10 +91,8 @@ pub enum PlannedAction<'p, N, X> {
 }
 
 /// The two results of one run: the derived relations and every rewrite action.
-type Ran<'p, F> = (
-    Database<<F as Facts>::Node>,
-    Vec<Planned<'p, <F as Facts>::Node, <<F as Facts>::Lang as Language>::Action>>,
-);
+type Ran<'p, F> =
+    (Database<<F as Facts>::Node>, Vec<Planned<'p, <F as Facts>::Node, <<F as Facts>::Lang as Language>::Action>>);
 
 /// Run `program` against `facts` within [`Limits::DEFAULT`]: the derived relations and every
 /// rewrite action, in rewrite order and then binding order.
@@ -149,9 +144,9 @@ fn plan<'p, F: Facts>(
 ) -> Result<Planned<'p, F::Node, <F::Lang as Language>::Action>, FError<F>> {
     let action = match action {
         Action::Text(text) => {
-            let target = binding.get(&text.target).ok_or_else(|| {
-                Error::TemplateVar { var: text.target.clone(), line: text.line }
-            })?;
+            let target = binding
+                .get(&text.target)
+                .ok_or_else(|| Error::TemplateVar { var: text.target.clone(), line: text.line })?;
             let Value::Node(node) = target else {
                 return Err(Error::ReplaceNotNode {
                     name: rewrite.name.clone(),
@@ -182,9 +177,10 @@ fn plan<'p, F: Facts>(
                 .args
                 .iter()
                 .map(|term| match term {
-                    Term::Var(var) => binding.get(var).cloned().ok_or_else(|| {
-                        Error::TemplateVar { var: var.clone(), line: source.line }
-                    }),
+                    Term::Var(var) => binding
+                        .get(var)
+                        .cloned()
+                        .ok_or_else(|| Error::TemplateVar { var: var.clone(), line: source.line }),
                     Term::Text(text) => Ok(Value::Text(Arc::from(text.as_str()))),
                     Term::Int(int) => Ok(Value::Int(*int)),
                 })
@@ -201,11 +197,7 @@ fn plan<'p, F: Facts>(
 ///
 /// [`Error::TemplateVar`] for a variable the binding lacks, or [`Error::Dsl`] if the rendered
 /// text exceeds 16 MiB or cannot fit in memory.
-pub fn render<F: Facts>(
-    facts: &F,
-    template: &Template,
-    binding: &Binding<F::Node>,
-) -> Result<String, FError<F>> {
+pub fn render<F: Facts>(facts: &F, template: &Template, binding: &Binding<F::Node>) -> Result<String, FError<F>> {
     render_with(facts, template, binding, &Budget::new())
 }
 
@@ -220,18 +212,14 @@ fn render_with<F: Facts>(
         let text = match segment {
             Segment::Lit(lit) => Cow::Borrowed(lit.as_str()),
             Segment::Var(var) => {
-                let value = binding.get(var).ok_or_else(|| {
-                    Error::TemplateVar { var: var.clone(), line: template.line }
-                })?;
+                let value =
+                    binding.get(var).ok_or_else(|| Error::TemplateVar { var: var.clone(), line: template.line })?;
                 facts.value_text(value)
             }
         };
         budget.charge(template.line, text.len())?;
         if out.len().saturating_add(text.len()) > 16 * 1024 * 1024 {
-            return Err(Error::Dsl {
-                line: template.line,
-                message: String::from("rendered text exceeds 16 MiB"),
-            });
+            return Err(Error::Dsl { line: template.line, message: String::from("rendered text exceeds 16 MiB") });
         }
         out.try_reserve(text.len()).map_err(|error| Error::Dsl {
             line: template.line,

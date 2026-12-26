@@ -159,11 +159,7 @@ pub fn normal_line_last_char(s: &str, idx: usize) -> usize {
 pub fn clamp_normal_cursor(s: &str, idx: usize) -> usize {
     let i = clamp_boundary(s, idx);
     let at_end = i == s.len() || s.as_bytes().get(i) == Some(&b'\n');
-    if at_end && i > 0 && s.as_bytes().get(i - 1) != Some(&b'\n') {
-        prev_char(s, i)
-    } else {
-        i
-    }
+    if at_end && i > 0 && s.as_bytes().get(i - 1) != Some(&b'\n') { prev_char(s, i) } else { i }
 }
 
 /// Byte offset of character column `col` within line slice `line`.

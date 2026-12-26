@@ -11,8 +11,8 @@ use core::fmt;
 
 use blaze_own::{Erased, String, cap, replace_linear};
 
-use crate::{ArrayBuilder, Map, Step, Value, path::write_step};
 use crate::map::{INITIAL_ITEMS, MapBuildError, MapBuilder};
+use crate::{ArrayBuilder, Map, Step, Value, path::write_step};
 
 /// The order a walk visits a map's entries in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -145,8 +145,9 @@ impl<'v, A: Allocator, S: Allocator + Clone> Walk<'v, A, S> {
                 }
                 Visit::StartMap(map)
             }
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::Text(_) | Value::Bytes(_) => Visit::Leaf(value),
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => {
+                Visit::Leaf(value)
+            }
         }
     }
 }
@@ -303,9 +304,8 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
 
     fn start(&mut self, frame: Result<Open<A>, blaze_own::AllocFailure>) {
         let storage = Erased::new(&self.scratch);
-        let pushed = frame.and_then(|frame| {
-            with alloc = storage.handle() { self.open.try_push(frame).map_err(|r| r.why) }
-        });
+        let pushed =
+            frame.and_then(|frame| with alloc = storage.handle() { self.open.try_push(frame).map_err(|r| r.why) });
         if pushed.is_err() {
             self.root = Root::AllocFailed;
         }

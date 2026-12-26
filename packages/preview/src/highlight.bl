@@ -64,10 +64,9 @@ enum LangStyle {
 
 fn lang_style(lang: &str) -> LangStyle {
     match lang {
-        "Python" | "Python script" | "Shell" | "Shell script" | "Nix" | "Nix flake" | "TOML"
-        | "YAML" | "Makefile" | "Justfile" | "Dockerfile" | "Clippy config" | "Rustfmt config"
-        | "Cargo manifest" | "Cargo lock" | "uv lock" | "Blaze lock" | "Python proj" | "Ruby"
-        | "Ruby script" | "Perl script" => LangStyle::HashComment,
+        "Python" | "Python script" | "Shell" | "Shell script" | "Nix" | "Nix flake" | "TOML" | "YAML" | "Makefile"
+        | "Justfile" | "Dockerfile" | "Clippy config" | "Rustfmt config" | "Cargo manifest" | "Cargo lock"
+        | "uv lock" | "Blaze lock" | "Python proj" | "Ruby" | "Ruby script" | "Perl script" => LangStyle::HashComment,
         "SQL" => LangStyle::Sql,
         "Lean 4" => LangStyle::Lean,
         _ => LangStyle::CStyle,
@@ -78,49 +77,188 @@ fn is_keyword(word: &str, lang: &str) -> bool {
     match lang {
         "Rust" => matches!(
             word,
-            "fn" | "let" | "mut" | "pub" | "struct" | "enum" | "impl" | "trait" | "for" | "in"
-                | "while" | "loop" | "if" | "else" | "match" | "return" | "use" | "mod" | "const"
-                | "static" | "type" | "where" | "as" | "ref" | "move" | "async" | "await"
-                | "unsafe" | "extern" | "crate" | "super" | "self" | "Self" | "true" | "false"
-                | "break" | "continue"
+            "fn" | "let"
+                | "mut"
+                | "pub"
+                | "struct"
+                | "enum"
+                | "impl"
+                | "trait"
+                | "for"
+                | "in"
+                | "while"
+                | "loop"
+                | "if"
+                | "else"
+                | "match"
+                | "return"
+                | "use"
+                | "mod"
+                | "const"
+                | "static"
+                | "type"
+                | "where"
+                | "as"
+                | "ref"
+                | "move"
+                | "async"
+                | "await"
+                | "unsafe"
+                | "extern"
+                | "crate"
+                | "super"
+                | "self"
+                | "Self"
+                | "true"
+                | "false"
+                | "break"
+                | "continue"
         ),
         "Python" | "Python script" => matches!(
             word,
-            "def" | "class" | "import" | "from" | "as" | "if" | "elif" | "else" | "for" | "in"
-                | "while" | "return" | "yield" | "with" | "try" | "except" | "finally" | "raise"
-                | "pass" | "break" | "continue" | "and" | "or" | "not" | "is" | "None" | "True"
-                | "False" | "async" | "await" | "lambda"
+            "def"
+                | "class"
+                | "import"
+                | "from"
+                | "as"
+                | "if"
+                | "elif"
+                | "else"
+                | "for"
+                | "in"
+                | "while"
+                | "return"
+                | "yield"
+                | "with"
+                | "try"
+                | "except"
+                | "finally"
+                | "raise"
+                | "pass"
+                | "break"
+                | "continue"
+                | "and"
+                | "or"
+                | "not"
+                | "is"
+                | "None"
+                | "True"
+                | "False"
+                | "async"
+                | "await"
+                | "lambda"
         ),
         "TypeScript" | "TSX" | "JavaScript" | "JSX" | "JS script" | "Bun script" => matches!(
             word,
-            "function" | "const" | "let" | "var" | "return" | "if" | "else" | "for" | "while"
-                | "switch" | "case" | "break" | "continue" | "import" | "export" | "from"
-                | "default" | "class" | "interface" | "type" | "enum" | "async" | "await" | "new"
-                | "try" | "catch" | "throw" | "true" | "false" | "null" | "undefined" | "as"
+            "function"
+                | "const"
+                | "let"
+                | "var"
+                | "return"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "switch"
+                | "case"
+                | "break"
+                | "continue"
+                | "import"
+                | "export"
+                | "from"
+                | "default"
+                | "class"
+                | "interface"
+                | "type"
+                | "enum"
+                | "async"
+                | "await"
+                | "new"
+                | "try"
+                | "catch"
+                | "throw"
+                | "true"
+                | "false"
+                | "null"
+                | "undefined"
+                | "as"
         ),
         "Go" => matches!(
             word,
-            "func" | "package" | "import" | "var" | "const" | "type" | "struct" | "interface"
-                | "if" | "else" | "for" | "range" | "switch" | "case" | "return" | "go" | "defer"
-                | "select" | "chan" | "map" | "true" | "false" | "nil"
+            "func"
+                | "package"
+                | "import"
+                | "var"
+                | "const"
+                | "type"
+                | "struct"
+                | "interface"
+                | "if"
+                | "else"
+                | "for"
+                | "range"
+                | "switch"
+                | "case"
+                | "return"
+                | "go"
+                | "defer"
+                | "select"
+                | "chan"
+                | "map"
+                | "true"
+                | "false"
+                | "nil"
         ),
         "Shell" | "Shell script" => matches!(
             word,
-            "if" | "then" | "else" | "elif" | "fi" | "for" | "in" | "do" | "done" | "while"
-                | "case" | "esac" | "function" | "local" | "export" | "return" | "exit" | "set"
+            "if" | "then"
+                | "else"
+                | "elif"
+                | "fi"
+                | "for"
+                | "in"
+                | "do"
+                | "done"
+                | "while"
+                | "case"
+                | "esac"
+                | "function"
+                | "local"
+                | "export"
+                | "return"
+                | "exit"
+                | "set"
         ),
         "Nix" | "Nix flake" => matches!(
             word,
-            "let" | "in" | "with" | "inherit" | "if" | "then" | "else" | "rec" | "import"
-                | "true" | "false" | "null"
+            "let" | "in" | "with" | "inherit" | "if" | "then" | "else" | "rec" | "import" | "true" | "false" | "null"
         ),
-        "TOML" | "YAML" | "JSON" | "JSONL" | "Cargo manifest" | "Clippy config"
-        | "Rustfmt config" => matches!(word, "true" | "false" | "null"),
+        "TOML" | "YAML" | "JSON" | "JSONL" | "Cargo manifest" | "Clippy config" | "Rustfmt config" => {
+            matches!(word, "true" | "false" | "null")
+        }
         _ => matches!(
             word,
-            "fn" | "def" | "func" | "let" | "const" | "var" | "if" | "else" | "for" | "while"
-                | "return" | "struct" | "enum" | "class" | "import" | "export" | "use" | "pub"
-                | "true" | "false" | "null" | "nil"
+            "fn" | "def"
+                | "func"
+                | "let"
+                | "const"
+                | "var"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "return"
+                | "struct"
+                | "enum"
+                | "class"
+                | "import"
+                | "export"
+                | "use"
+                | "pub"
+                | "true"
+                | "false"
+                | "null"
+                | "nil"
         ),
     }
 }
@@ -128,11 +266,8 @@ fn is_keyword(word: &str, lang: &str) -> bool {
 /// Tokenize up to `max_lines` of `src` into styled [`CodeLine`]s in `alloc`.
 /// On allocation failure, the error owns only the complete lines. Release either
 /// outcome's vector with `drop_with_alloc_elems` using the same allocator.
-pub fn highlight_code(
-    src: &str,
-    lang: &str,
-    max_lines: usize,
-) -> Result<Vec<CodeLine>, Refused<Vec<CodeLine>>> using alloc: Alloc<'_> {
+pub fn highlight_code(src: &str, lang: &str, max_lines: usize) -> Result<Vec<CodeLine>, Refused<Vec<CodeLine>>>
+using alloc: Alloc<'_> {
     let style = lang_style(lang);
     let mut out = LinearGuard::new(Vec::<CodeLine>::new(), |v| v.drop_with_alloc_elems(alloc));
     for (line_no, raw_line) in (1..=u32::MAX).zip(src.lines().take(max_lines)) {
@@ -148,8 +283,7 @@ pub fn highlight_code(
     Ok(LinearGuard::dismiss(out))
 }
 
-fn push_span(spans: &mut Vec<CodeSpan>, text: &str, kind: TokenKind) -> Result<(), AllocFailure>
-    using alloc: Alloc<'_>
+fn push_span(spans: &mut Vec<CodeSpan>, text: &str, kind: TokenKind) -> Result<(), AllocFailure> using alloc: Alloc<'_>
 {
     if text.is_empty() {
         return Ok(());
@@ -163,21 +297,15 @@ fn push_span(spans: &mut Vec<CodeSpan>, text: &str, kind: TokenKind) -> Result<(
     append_owned(spans, CodeSpan { text, kind })
 }
 
-fn tokenize_line(
-    mut line: &str,
-    lang: &str,
-    style: LangStyle,
-    spans: &mut Vec<CodeSpan>,
-) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+fn tokenize_line(mut line: &str, lang: &str, style: LangStyle, spans: &mut Vec<CodeSpan>) -> Result<(), AllocFailure>
+using alloc: Alloc<'_> {
     // Leading `#` Rust attribute (`#[...]`, `#![...]`) or TOML `[section]` header.
     let trimmed = line.trim_start();
     if matches!(lang, "Rust") && (trimmed.starts_with("#[") || trimmed.starts_with("#![")) {
         return push_span(spans, line, TokenKind::Attr);
     }
-    if matches!(
-        lang,
-        "TOML" | "Cargo manifest" | "Clippy config" | "Rustfmt config" | "Cargo lock" | "uv lock"
-    ) && trimmed.starts_with('[')
+    if matches!(lang, "TOML" | "Cargo manifest" | "Clippy config" | "Rustfmt config" | "Cargo lock" | "uv lock")
+        && trimmed.starts_with('[')
         && trimmed.ends_with(']')
     {
         return push_span(spans, line, TokenKind::Attr);
@@ -227,11 +355,26 @@ fn tokenize_line(
             let is_primitive_ty = lang == "Rust"
                 && matches!(
                     word,
-                    "bool" | "char" | "str" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
-                        | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64"
+                    "bool"
+                        | "char"
+                        | "str"
+                        | "u8"
+                        | "u16"
+                        | "u32"
+                        | "u64"
+                        | "u128"
+                        | "usize"
+                        | "i8"
+                        | "i16"
+                        | "i32"
+                        | "i64"
+                        | "i128"
+                        | "isize"
+                        | "f32"
+                        | "f64"
                 );
-            let is_pascal_type = ch.is_ascii_uppercase()
-                && (word.bytes().any(|c| c.is_ascii_lowercase()) || word.len() >= 2);
+            let is_pascal_type =
+                ch.is_ascii_uppercase() && (word.bytes().any(|c| c.is_ascii_lowercase()) || word.len() >= 2);
             if is_keyword(word, lang) {
                 TokenKind::Keyword
             } else if is_kv_key {

@@ -18,12 +18,16 @@ fn the_grid_finds_what_asking_each_pair_finds() {
     let points = [(); 300].map(|_| Vec3::new(one(), one(), one()));
     let mut grid = Grid::new(300, heap.alloc()).unwrap();
     let mut found = std::vec::Vec::new();
-    for pair in grid.pairs(points, 0.5) { found.push((pair.0.min(pair.1), pair.0.max(pair.1))); }
+    for pair in grid.pairs(points, 0.5) {
+        found.push((pair.0.min(pair.1), pair.0.max(pair.1)));
+    }
     found.sort();
     let mut all = std::vec::Vec::new();
     for i in 0..300 {
         for j in i + 1..300 {
-            if (points[i] - points[j]).length() <= 0.5 { all.push((i, j)); }
+            if (points[i] - points[j]).length() <= 0.5 {
+                all.push((i, j));
+            }
         }
     }
     assert!(all.len() > 100);

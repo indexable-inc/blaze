@@ -27,9 +27,12 @@
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{control_case, path, root};
+use crate::{Content, Dir, Durable, FsKind, Plant, Put, ReadWrite, Staged};
 use blaze_int::Int;
-use blaze_runtime::{Cx, io::{Io, Limits, SimWorld}};
-use crate::{Plant, Content, Dir, Durable, FsKind, Put, ReadWrite, Staged};
+use blaze_runtime::{
+    Cx,
+    io::{Io, Limits, SimWorld},
+};
 
 /// The content-named files: each one's content is a function of its index.
 const NAMED: [&str; 3] = ["0011223344556677", "8899aabbccddeeff", "deep/0123456789abcdef"];
@@ -126,7 +129,9 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let dir = fs.open_dir(&cx, &path("store"))?;
     let mut writers: Vec<Writer> = Vec::with_capacity(plan.ops.len());
     for w in 0..plan.ops.len() {
-        let peer_io = io.peer_world_for_test(Some(100 + w.widen_to::<u64>())).ok_or_else(|| Broke::Harness("the world is not simulated".to_owned()))?;
+        let peer_io = io
+            .peer_world_for_test(Some(100 + w.widen_to::<u64>()))
+            .ok_or_else(|| Broke::Harness("the world is not simulated".to_owned()))?;
         let peer_cx = root(&peer_io);
         let peer_fs = crate::Fs::need(&peer_io)?;
         let peer_dir = peer_fs.open_dir(&peer_cx, &path("store"))?;
@@ -162,7 +167,8 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
                     }
                 };
                 // Invariant 1.
-                let done = done.map_err(|error| Broke::Oracle(format!("step {at}: writer {w}'s {op:?} failed: {error}")))?;
+                let done =
+                    done.map_err(|error| Broke::Oracle(format!("step {at}: writer {w}'s {op:?} failed: {error}")))?;
                 if let Some((name, told, put)) = done {
                     // Invariant 2.
                     let got = read(&cx, &dir, NAMED[name])?;

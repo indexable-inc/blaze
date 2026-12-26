@@ -22,10 +22,10 @@ use core::alloc::{Allocator, AllocatorClone};
 
 use blaze_data::Value;
 use blaze_own::{AllocFailure, Arc, BTreeMap, CloneIn, DefaultIn, String, VecDeque};
-use harness_proto::OwnedVec;
-use blaze_text::{Put, Show, Writes};
 #[cfg(test)]
 use blaze_text::text_in;
+use blaze_text::{Put, Show, Writes};
+use harness_proto::OwnedVec;
 use harness_proto::cbor;
 use harness_proto::event::{self as ev, Body, Event, Kind};
 use harness_proto::frame::{self, FrameError};
@@ -40,7 +40,14 @@ pub enum Item<A: Allocator> {
     /// The agent's reasoning, streaming until `done`.
     Thinking { block: String<A>, text: String<A>, done: bool },
     /// A tool call: its name, its input (JSON; partial text while it streams) and, once it came, its result.
-    Tool { block: String<A>, name: String<A>, input: Value<A>, partial: String<A>, result: Option<ToolResult<A>>, done: bool },
+    Tool {
+        block: String<A>,
+        name: String<A>,
+        input: Value<A>,
+        partial: String<A>,
+        result: Option<ToolResult<A>>,
+        done: bool,
+    },
     /// Something said about the conversation (it was interrupted).
     Note { text: String<A> },
     /// The agent failed.
@@ -249,8 +256,10 @@ impl<A: Allocator + PartialEq> PartialEq for Transcript<A> {
     fn eq(&self, o: &Self) -> bool {
         (&self.models, &self.chosen_model, &self.chosen_effort, &self.context, &self.plan, self.plan_at, self.cost_usd)
             == (&o.models, &o.chosen_model, &o.chosen_effort, &o.context, &o.plan, o.plan_at, o.cost_usd)
-            && (&self.items, self.busy, &self.agent, &self.model, &self.effort, &self.session_id, &self.title, &self.details, &self.at)
-                == (&o.items, o.busy, &o.agent, &o.model, &o.effort, &o.session_id, &o.title, &o.details, &o.at)
+            && (
+                &self.items, self.busy, &self.agent, &self.model, &self.effort, &self.session_id, &self.title,
+                &self.details, &self.at,
+            ) == (&o.items, o.busy, &o.agent, &o.model, &o.effort, &o.session_id, &o.title, &o.details, &o.at)
             && self.queued == o.queued
     }
 }
@@ -269,11 +278,8 @@ pub const TITLE_CHARS: usize = 60;
 /// ellipsis (a first word longer than that is cut inside it), and no comma or colon left before the ellipsis.
 #[must_use]
 pub fn title_of<A: Allocator>(text: &str, alloc: A) -> String<A> {
-    let first = text
-        .lines()
-        .map(|l| l.trim().trim_start_matches(['#', '>']).trim())
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
+    let first =
+        text.lines().map(|l| l.trim().trim_start_matches(['#', '>']).trim()).find(|l| !l.is_empty()).unwrap_or("");
     let mut s = String::new_in(alloc);
     let mut n = 0;
     for word in first.split_whitespace() {
@@ -381,7 +387,12 @@ impl<A: Allocator + Copy> Transcript<A> {
     pub fn tool_name(&self, block: &str) -> Option<&str> {
         match self.items.get(*self.at.get(block)?)? {
             Item::Tool { name, .. } => Some(name.as_str()),
-            Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. } => None,
+            Item::User { .. }
+            | Item::Text { .. }
+            | Item::Thinking { .. }
+            | Item::Note { .. }
+            | Item::Error { .. }
+            | Item::TurnEnd { .. } => None,
         }
     }
 
@@ -545,7 +556,9 @@ impl<A: Allocator + Copy> Transcript<A> {
                 self.push(block, item);
             }
             Body::Delta { block, text: more } => {
-                if let Some(Item::Text { text, done: false, .. } | Item::Thinking { text, done: false, .. }) = self.get(block) {
+                if let Some(Item::Text { text, done: false, .. } | Item::Thinking { text, done: false, .. }) =
+                    self.get(block)
+                {
                     text.push_str(more);
                 }
             }
@@ -586,7 +599,15 @@ impl<A: Allocator + Copy> Transcript<A> {
                         partial.clear();
                         *done = true;
                     }
-                    None | Some(Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. }) => self.push(
+                    None
+                    | Some(
+                        Item::User { .. }
+                        | Item::Text { .. }
+                        | Item::Thinking { .. }
+                        | Item::Note { .. }
+                        | Item::Error { .. }
+                        | Item::TurnEnd { .. },
+                    ) => self.push(
                         block,
                         Item::Tool {
                             block: block.clone_in(a),
@@ -603,7 +624,15 @@ impl<A: Allocator + Copy> Transcript<A> {
                 let r = ToolResult { text: text.clone_in(a), error: *error };
                 match self.get(block) {
                     Some(Item::Tool { result, .. }) => *result = Some(r),
-                    None | Some(Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. }) => {
+                    None
+                    | Some(
+                        Item::User { .. }
+                        | Item::Text { .. }
+                        | Item::Thinking { .. }
+                        | Item::Note { .. }
+                        | Item::Error { .. }
+                        | Item::TurnEnd { .. },
+                    ) => {
                         self.push("", Item::Note { text: r.text });
                     }
                 }
@@ -634,10 +663,7 @@ impl<A: Allocator + Copy> Transcript<A> {
                         Item::User { .. } | Item::Note { .. } | Item::Error { .. } => {}
                     }
                 }
-                self.push(
-                    "",
-                    Item::TurnEnd { ok: *ok, stop: stop.clone_in(a), duration_ms: *duration_ms, cost_usd },
-                );
+                self.push("", Item::TurnEnd { ok: *ok, stop: stop.clone_in(a), duration_ms: *duration_ms, cost_usd });
                 // What waited is taken now: all of it by Claude, the next one by Codex (one a turn).
                 if self.agent == "codex" {
                     self.queued.pop_front();
@@ -650,7 +676,8 @@ impl<A: Allocator + Copy> Transcript<A> {
 }
 
 /// The keys a tool call's main argument is under, the one a person reads first first.
-const MAIN_KEYS: [&str; 9] = ["command", "code", "file_path", "path", "pattern", "query", "url", "prompt", "description"];
+const MAIN_KEYS: [&str; 9] =
+    ["command", "code", "file_path", "path", "pattern", "query", "url", "prompt", "description"];
 
 /// Format the tool's command, path or query directly into the caller's output.
 /// If none is present, use the first text value in map order.
@@ -675,8 +702,8 @@ pub fn main_arg<B: Allocator>(input: &Value<B>) -> impl core::fmt::Display + '_ 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_own::testing::TestHeap;
     use blaze_assert::test_asserts::expect_ok;
+    use blaze_own::testing::TestHeap;
 
     fn s(text: &str) -> String<TestHeap> {
         String::from_str_in(text, TestHeap)
@@ -783,7 +810,10 @@ mod tests {
         let fed = t.feed(&[1, 0, 0, 0, 0]);
         assert!(fed.skipped.is_empty() && fed.dropped == Some(FrameError::JsonProtocol { t: 1 }));
         let said = text_in(TestHeap, |o| o.show(&fed));
-        assert!(said.starts_with("harness-chat: frame type 1 ") && said.ends_with("; the rest of the stream is dropped\n"), "{said}");
+        assert!(
+            said.starts_with("harness-chat: frame type 1 ") && said.ends_with("; the rest of the stream is dropped\n"),
+            "{said}"
+        );
     }
 
     fn fed(parts: &[&[&str]]) -> Transcript<TestHeap> {
@@ -817,7 +847,10 @@ mod tests {
         codex[0] = r#"{"ev":"session","agent":"codex","model":"m"}"#;
         let t = fed(&[&codex, &[result]]);
         assert!(t.queued.iter().copied().eq([2]), "codex takes it only as the turn ends");
-        let t = fed(&[&codex, &[r#"{"ev":"user","text":"one more","ts":32}"#, r#"{"ev":"turn_end","ok":true,"stop":"end_turn"}"#]]);
+        let t = fed(&[
+            &codex,
+            &[r#"{"ev":"user","text":"one more","ts":32}"#, r#"{"ev":"turn_end","ok":true,"stop":"end_turn"}"#],
+        ]);
         assert!(t.queued.iter().copied().eq([3]) && t.is_queued(3) && !t.is_queued(2));
         let t = fed(&[&codex, &[r#"{"ev":"turn_end","ok":true,"stop":"end_turn"}"#, r#"{"ev":"busy","busy":false}"#]]);
         assert!(t.queued.is_empty() && t.turn_since.is_none());

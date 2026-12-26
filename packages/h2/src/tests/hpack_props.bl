@@ -22,16 +22,8 @@ use crate::{
 
 /// Names drawn from: static names (indexed by name), pseudo-headers, and new ones.
 const NAMES: [&[u8]; 10] = [
-    b":path",
-    b":status",
-    b"cache-control",
-    b"content-type",
-    b"date",
-    b"x-a",
-    b"x-record-digest",
-    b"authorization",
-    b"custom-key",
-    b"user-agent",
+    b":path", b":status", b"cache-control", b"content-type", b"date", b"x-a", b"x-record-digest", b"authorization",
+    b"custom-key", b"user-agent",
 ];
 
 /// Values drawn from: a few repeated ones (so full matches happen), and fresh ones.
@@ -78,19 +70,25 @@ fn round_trip(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let mut got = Fields::new_in(alloc());
         with alloc = alloc() {
             let mut block = cap::Vec::new();
-            encoder.encode(fields.iter().copied(), &mut block)
-                .map_err(|e| Broke::Harness(format!("encode: {e}")))?;
+            encoder.encode(fields.iter().copied(), &mut block).map_err(|e| Broke::Harness(format!("encode: {e}")))?;
             decoder
                 .decode(block.as_slice(), &mut got, u32::MAX)
                 .map_err(|e| Broke::Oracle(format!("fields differ: block {k} refused: {e:?}")))?;
         }
         let got: Vec<Field<'_>> = got.iter().collect();
         if got != fields {
-            return Err(Broke::Oracle(format!("fields differ in block {k}: {} decoded, {} sent", got.len(), fields.len())));
+            return Err(Broke::Oracle(format!(
+                "fields differ in block {k}: {} decoded, {} sent",
+                got.len(),
+                fields.len()
+            )));
         }
         let enc: Vec<_> = encoder.table().iter().collect();
         let dec: Vec<_> = decoder.table().iter().collect();
-        if enc != dec || encoder.table().max() != decoder.table().max() || encoder.table().size() != decoder.table().size() {
+        if enc != dec
+            || encoder.table().max() != decoder.table().max()
+            || encoder.table().size() != decoder.table().size()
+        {
             return Err(Broke::Oracle(format!(
                 "tables differ after block {k}: encoder {} entries ({} bytes), decoder {} ({} bytes)",
                 enc.len(),

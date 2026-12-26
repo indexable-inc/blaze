@@ -7,27 +7,38 @@
 use blaze_cad_field::{Scratch, Tape, eval_point};
 use blaze_math::{Aabb3, Vec3};
 
-use crate::{Camera, LEAST_STEP, PictureError, PictureOpts, PictureStats, RenderMode, Shading, StripLight, StudioOpts, ZebraOpts, slab};
+use crate::{
+    Camera, LEAST_STEP, PictureError, PictureOpts, PictureStats, RenderMode, Shading, StripLight, StudioOpts,
+    ZebraOpts, slab,
+};
 
 /// Validate shared shading inputs once before rendering. PBR has its own mesh validator.
 pub(super) fn validate_shading(mode: RenderMode, shading: Shading) -> Result<(), PictureError> {
     if let RenderMode::Zebra(z) = mode {
         let cycles = 0.5 * z.stripes.abs() + z.phase.abs();
-        if !(core::f64::consts::TAU * cycles).is_finite() || !z.sharpness.is_finite()
+        if !(core::f64::consts::TAU * cycles).is_finite()
+            || !z.sharpness.is_finite()
             || Vec3::from_array(z.axis).normalized().is_none()
         {
             return Err(PictureError::Unbounded);
         }
     }
     if let (RenderMode::Shaded, Shading::Studio(s)) = (mode, shading) {
-        if ![s.key, s.fill, s.rim, s.ambient, s.specular, s.shininess,
-            s.ao_strength, s.shadow_strength, s.shadow_softness].iter().all(|v| v.is_finite())
+        if ![
+            s.key, s.fill, s.rim, s.ambient, s.specular, s.shininess, s.ao_strength, s.shadow_strength,
+            s.shadow_softness,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
         {
             return Err(PictureError::Unbounded);
         }
         for light in s.strip_lights.iter().flatten() {
-            if ![light.half_length, light.half_width, light.intensity].iter()
-                .chain(light.direction.iter()).chain(light.tangent.iter()).chain(light.colour.iter())
+            if ![light.half_length, light.half_width, light.intensity]
+                .iter()
+                .chain(light.direction.iter())
+                .chain(light.tangent.iter())
+                .chain(light.colour.iter())
                 .all(|v| v.is_finite())
             {
                 return Err(PictureError::Unbounded);
@@ -39,12 +50,7 @@ pub(super) fn validate_shading(mode: RenderMode, shading: Shading) -> Result<(),
 
 /// Deterministic 2×2 rotated-grid supersampling (RGSS) offsets within `[0, 1]²`.
 /// Every coordinate is an exact dyadic fraction (`k / 8`).
-pub(crate) const RGSS_2X2: [(f64, f64); 4] = [
-    (0.375, 0.125),
-    (0.875, 0.375),
-    (0.125, 0.625),
-    (0.625, 0.875),
-];
+pub(crate) const RGSS_2X2: [(f64, f64); 4] = [(0.375, 0.125), (0.875, 0.375), (0.125, 0.625), (0.625, 0.875)];
 
 /// Precomputed camera-frame lights, albedo, and depth range shared by all pixels of a render.
 #[derive(Clone, Copy)]
@@ -145,22 +151,14 @@ pub(super) fn zip_rgb([r, g, b]: [f64; 3], [x, y, z]: [f64; 3], op: impl Fn(f64,
 #[inline]
 pub(crate) fn srgb_to_linear(u: u8) -> f64 {
     let c = f64::from(u) / 255.0;
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        blaze_math::pow((c + 0.055) / 1.055, 2.4)
-    }
+    if c <= 0.04045 { c / 12.92 } else { blaze_math::pow((c + 0.055) / 1.055, 2.4) }
 }
 
 /// Deterministic linear `[0, 1]` to sRGB `[0, 1]` using `blaze_math::pow`.
 #[inline]
 pub(crate) fn linear_to_srgb(c: f64) -> f64 {
     let c = c.clamp(0.0, 1.0);
-    if c <= 0.0031308 {
-        c * 12.92
-    } else {
-        1.055 * blaze_math::pow(c, 1.0 / 2.4) - 0.055
-    }
+    if c <= 0.0031308 { c * 12.92 } else { 1.055 * blaze_math::pow(c, 1.0 / 2.4) - 0.055 }
 }
 
 /// Quantize a normalized `[0, 1]` channel to `u8`, rounded to nearest-even.
@@ -398,23 +396,16 @@ fn shade_studio(
     let v = dir * -1.0;
     let ao = compute_ao(full_tape, p, n, eps, ctx.scene_diag, studio.ao_steps, studio.ao_strength, sc, stats)?;
     let shadow = compute_shadow(
-        full_tape,
-        &ctx.bounds,
-        p,
-        n,
-        ctx.key_dir,
-        eps,
-        ctx.scene_diag,
-        studio.shadow_steps,
-        studio.shadow_softness,
-        studio.shadow_strength,
-        sc,
-        stats,
+        full_tape, &ctx.bounds, p, n, ctx.key_dir, eps, ctx.scene_diag, studio.shadow_steps, studio.shadow_softness,
+        studio.shadow_strength, sc, stats,
     )?;
 
     let albedo = if studio.srgb { ctx.base_linear } else { ctx.base_norm };
     let light = StudioLight {
-        n, v, ao, shadow,
+        n,
+        v,
+        ao,
+        shadow,
         specular: if studio.shininess > 0.0 { studio.specular } else { 0.0 },
         shininess: studio.shininess,
     };
@@ -426,7 +417,9 @@ fn shade_studio(
     let mut out = [1.0; 4];
     let (strip_diff, strip_spec) = strip_contrib.unzip();
     let mut strips = strip_diff.iter().flatten().zip(strip_spec.iter().flatten());
-    for ((dst, base), ((diffuse, tint), rim)) in out.iter_mut().zip(albedo)
+    for ((dst, base), ((diffuse, tint), rim)) in out
+        .iter_mut()
+        .zip(albedo)
         .zip(illumination.diffuse.into_iter().zip(illumination.key_tint).zip(illumination.rim))
     {
         let mut col = base * diffuse + illumination.spec * tint + rim;
@@ -455,7 +448,12 @@ pub(super) struct Illumination {
     pub rim: [f64; 3],
 }
 
-pub(super) fn studio_lighting(cam: &Camera, ctx: &ShadeContext, studio: &StudioOpts, light: StudioLight) -> Illumination {
+pub(super) fn studio_lighting(
+    cam: &Camera,
+    ctx: &ShadeContext,
+    studio: &StudioOpts,
+    light: StudioLight,
+) -> Illumination {
     let StudioLight { n, v, ao, shadow, specular, shininess } = light;
     // Key light (warm studio softbox, upper-left front; mild area-light crevice occlusion)
     let key_ao = 0.65 + 0.35 * ao;
@@ -477,11 +475,7 @@ pub(super) fn studio_lighting(cam: &Camera, ctx: &ShadeContext, studio: &StudioO
     let spec = if specular > 0.0 && ndotl_key > 0.0 {
         let half_v = (ctx.key_dir + v).normalized().unwrap_or(ctx.key_dir);
         let ndoth = n.dot(half_v).clamp(0.0, 1.0);
-        if ndoth > 0.0 {
-            blaze_math::pow(ndoth, shininess.max(0.0)) * specular * shadow
-        } else {
-            0.0
-        }
+        if ndoth > 0.0 { blaze_math::pow(ndoth, shininess.max(0.0)) * specular * shadow } else { 0.0 }
     } else {
         0.0
     };
@@ -508,9 +502,7 @@ pub(super) fn studio_lighting(cam: &Camera, ctx: &ShadeContext, studio: &StudioO
 /// smoothstep anti-aliased contrast ramp between `zebra.dark` and `zebra.light`.
 pub(crate) fn shade_zebra(cam: &Camera, dir: Vec3, n: Vec3, zebra: &ZebraOpts) -> [f64; 4] {
     let r = (dir - n * (2.0 * dir.dot(n))).normalized().unwrap_or(n);
-    let axis = Vec3::from_array(zebra.axis)
-        .normalized()
-        .unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+    let axis = Vec3::from_array(zebra.axis).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
     let proj = if zebra.world_space {
         r.dot(axis)
     } else {
@@ -632,11 +624,7 @@ pub(super) fn shade_matcap<const EDGE_STRIP: bool>(cam: &Camera, base: [f64; 3],
 
     // Studio dome gradient (cool overhead softbox -> warm lower bounce)
     let up_t = (ny * 0.5 + 0.5).clamp(0.0, 1.0);
-    let dome = [
-        0.24 + 0.52 * up_t,
-        0.25 + 0.54 * up_t,
-        0.28 + 0.56 * up_t,
-    ];
+    let dome = [0.24 + 0.52 * up_t, 0.25 + 0.54 * up_t, 0.28 + 0.56 * up_t];
 
     // Primary overhead-left softbox reflection lobe
     let l1 = Vec3::new(-0.35, 0.58, 0.735).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));

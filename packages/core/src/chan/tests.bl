@@ -7,17 +7,12 @@
 mod threads {
     use std::{thread, time::Duration};
 
-    use super::super::{
-        RecvTimeoutError, SendTimeoutError, TryRecvError, TrySendError, bounded, never, unbounded,
-    };
+    use super::super::{RecvTimeoutError, SendTimeoutError, TryRecvError, TrySendError, bounded, never, unbounded};
 
     const SENDERS: usize = 4;
     const EACH: usize = 10_000;
 
-    fn spawn<R: Send + 'static>(
-        name: &str,
-        work: impl FnOnce() -> R + Send + 'static,
-    ) -> thread::JoinHandle<R> {
+    fn spawn<R: Send + 'static>(name: &str, work: impl FnOnce() -> R + Send + 'static) -> thread::JoinHandle<R> {
         crate::ok(thread::Builder::new().name(name.to_owned()).spawn(work))
     }
 
@@ -58,8 +53,7 @@ mod threads {
         for sender in senders {
             crate::ok(sender.join());
         }
-        let mut all: Vec<usize> =
-            receivers.into_iter().flat_map(|it| crate::ok(it.join())).collect();
+        let mut all: Vec<usize> = receivers.into_iter().flat_map(|it| crate::ok(it.join())).collect();
         all.sort_unstable();
         assert!(all.iter().copied().eq(0..SENDERS * EACH), "a value lost or received twice");
     }
@@ -90,10 +84,7 @@ mod threads {
         let (send, recv) = bounded(1);
         crate::ok(send.send(1));
         assert_eq!(send.try_send(2), Err(TrySendError::Full(2)));
-        assert_eq!(
-            send.send_timeout(3, Duration::from_millis(10)),
-            Err(SendTimeoutError::Timeout(3))
-        );
+        assert_eq!(send.send_timeout(3, Duration::from_millis(10)), Err(SendTimeoutError::Timeout(3)));
         drop(recv);
         assert_eq!(send.send(4).map_err(|it| it.0), Err(4));
     }
@@ -152,10 +143,7 @@ mod threads {
     #[test]
     fn chan_rendezvous_send_times_out_untaken() {
         let (send, _recv) = bounded::<u32>(0);
-        assert_eq!(
-            send.send_timeout(5, Duration::from_millis(5)),
-            Err(SendTimeoutError::Timeout(5))
-        );
+        assert_eq!(send.send_timeout(5, Duration::from_millis(5)), Err(SendTimeoutError::Timeout(5)));
         assert_eq!(send.try_send(6), Err(TrySendError::Full(6)));
     }
 
@@ -166,10 +154,7 @@ mod threads {
     fn chan_rendezvous_delivers_cleanly_after_timed_out_sends() {
         let (send, recv) = bounded::<u32>(0);
         assert_eq!(send.send_timeout(1, Duration::ZERO), Err(SendTimeoutError::Timeout(1)));
-        assert_eq!(
-            send.send_timeout(2, Duration::from_millis(2)),
-            Err(SendTimeoutError::Timeout(2))
-        );
+        assert_eq!(send.send_timeout(2, Duration::from_millis(2)), Err(SendTimeoutError::Timeout(2)));
 
         let receiver = spawn("chan rendezvous recv after timeout", move || {
             let first = crate::ok(recv.recv());
@@ -180,10 +165,7 @@ mod threads {
         crate::ok(send.send_timeout(10, Duration::from_secs(2)));
         crate::ok(send.send(20));
         assert_eq!(crate::ok(receiver.join()), (10, 20));
-        assert_eq!(
-            send.send_timeout(30, Duration::MAX),
-            Err(SendTimeoutError::Disconnected(30))
-        );
+        assert_eq!(send.send_timeout(30, Duration::MAX), Err(SendTimeoutError::Disconnected(30)));
     }
 }
 

@@ -123,9 +123,7 @@ fn main() -> Result<(), &'static str> {
             let one = best_ns(queries.len(), || {
                 queries
                     .iter()
-                    .filter(|&&key| {
-                        index.find(splitmix(key), |value| column[idx(value)] == key).is_some()
-                    })
+                    .filter(|&&key| index.find(splitmix(key), |value| column[idx(value)] == key).is_some())
                     .count()
             });
             let many = [

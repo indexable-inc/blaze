@@ -46,12 +46,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ArgList::r_paren_token"
         );
     }
-    assert_eq!(
-        <ast::ArrayExpr>::can_cast(handle.kind()),
-        <view::ArrayExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::ArrayExpr::cast(handle.clone()), view::ArrayExpr::cast(node))
-    {
+    assert_eq!(<ast::ArrayExpr>::can_cast(handle.kind()), <view::ArrayExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ArrayExpr::cast(handle.clone()), view::ArrayExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.expr().map(|it| range(it.syntax())),
@@ -78,23 +74,15 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ArrayExpr::semicolon_token"
         );
     }
-    assert_eq!(
-        <ast::ArrayType>::can_cast(handle.kind()),
-        <view::ArrayType<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::ArrayType::cast(handle.clone()), view::ArrayType::cast(node))
-    {
+    assert_eq!(<ast::ArrayType>::can_cast(handle.kind()), <view::ArrayType<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ArrayType::cast(handle.clone()), view::ArrayType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.const_arg().map(|it| range(it.syntax())),
             v.const_arg().map(|it| view_range(it.syntax())),
             "ArrayType::const_arg"
         );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "ArrayType::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "ArrayType::ty");
         assert_eq!(
             h.l_brack_token().map(|it| (it.kind(), it.text_range())),
             v.l_brack_token().map(|it| (it.kind(), it.text_range())),
@@ -111,13 +99,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ArrayType::semicolon_token"
         );
     }
-    assert_eq!(
-        <ast::AsmClobberAbi>::can_cast(handle.kind()),
-        <view::AsmClobberAbi<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AsmClobberAbi::cast(handle.clone()), view::AsmClobberAbi::cast(node))
-    {
+    assert_eq!(<ast::AsmClobberAbi>::can_cast(handle.kind()), <view::AsmClobberAbi<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AsmClobberAbi::cast(handle.clone()), view::AsmClobberAbi::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.l_paren_token().map(|it| (it.kind(), it.text_range())),
@@ -140,30 +123,18 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "AsmClobberAbi::string_token"
         );
     }
-    assert_eq!(
-        <ast::AsmConst>::can_cast(handle.kind()),
-        <view::AsmConst<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::AsmConst>::can_cast(handle.kind()), <view::AsmConst<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::AsmConst::cast(handle.clone()), view::AsmConst::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.expr().map(|it| range(it.syntax())),
-            v.expr().map(|it| view_range(it.syntax())),
-            "AsmConst::expr"
-        );
+        assert_eq!(h.expr().map(|it| range(it.syntax())), v.expr().map(|it| view_range(it.syntax())), "AsmConst::expr");
         assert_eq!(
             h.const_token().map(|it| (it.kind(), it.text_range())),
             v.const_token().map(|it| (it.kind(), it.text_range())),
             "AsmConst::const_token"
         );
     }
-    assert_eq!(
-        <ast::AsmDirSpec>::can_cast(handle.kind()),
-        <view::AsmDirSpec<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AsmDirSpec::cast(handle.clone()), view::AsmDirSpec::cast(node))
-    {
+    assert_eq!(<ast::AsmDirSpec>::can_cast(handle.kind()), <view::AsmDirSpec<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AsmDirSpec::cast(handle.clone()), view::AsmDirSpec::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.in_token().map(|it| (it.kind(), it.text_range())),
@@ -195,15 +166,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     if let (Some(h), Some(v)) = (ast::AsmExpr::cast(handle.clone()), view::AsmExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.asm_pieces()
-                .map(|it| range(it.syntax()))
-                .eq(v.asm_pieces().map(|it| view_range(it.syntax()))),
+            h.asm_pieces().map(|it| range(it.syntax())).eq(v.asm_pieces().map(|it| view_range(it.syntax()))),
             "AsmExpr::asm_pieces"
         );
         assert!(
-            h.template()
-                .map(|it| range(it.syntax()))
-                .eq(v.template().map(|it| view_range(it.syntax()))),
+            h.template().map(|it| range(it.syntax())).eq(v.template().map(|it| view_range(it.syntax()))),
             "AsmExpr::template"
         );
         assert_eq!(
@@ -247,10 +214,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "AsmExpr::naked_asm_token"
         );
     }
-    assert_eq!(
-        <ast::AsmLabel>::can_cast(handle.kind()),
-        <view::AsmLabel<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::AsmLabel>::can_cast(handle.kind()), <view::AsmLabel<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::AsmLabel::cast(handle.clone()), view::AsmLabel::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
@@ -264,13 +228,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "AsmLabel::label_token"
         );
     }
-    assert_eq!(
-        <ast::AsmOperandExpr>::can_cast(handle.kind()),
-        <view::AsmOperandExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AsmOperandExpr::cast(handle.clone()), view::AsmOperandExpr::cast(node))
-    {
+    assert_eq!(<ast::AsmOperandExpr>::can_cast(handle.kind()), <view::AsmOperandExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AsmOperandExpr::cast(handle.clone()), view::AsmOperandExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.in_expr().map(|it| range(it.syntax())),
@@ -288,13 +247,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "AsmOperandExpr::fat_arrow_token"
         );
     }
-    assert_eq!(
-        <ast::AsmOperandNamed>::can_cast(handle.kind()),
-        <view::AsmOperandNamed<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AsmOperandNamed::cast(handle.clone()), view::AsmOperandNamed::cast(node))
-    {
+    assert_eq!(<ast::AsmOperandNamed>::can_cast(handle.kind()), <view::AsmOperandNamed<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AsmOperandNamed::cast(handle.clone()), view::AsmOperandNamed::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.asm_operand().map(|it| range(it.syntax())),
@@ -307,12 +261,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "AsmOperandNamed::eq_token"
         );
     }
-    assert_eq!(
-        <ast::AsmOption>::can_cast(handle.kind()),
-        <view::AsmOption<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::AsmOption::cast(handle.clone()), view::AsmOption::cast(node))
-    {
+    assert_eq!(<ast::AsmOption>::can_cast(handle.kind()), <view::AsmOption<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AsmOption::cast(handle.clone()), view::AsmOption::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.att_syntax_token().map(|it| (it.kind(), it.text_range())),
@@ -360,18 +310,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "AsmOption::readonly_token"
         );
     }
-    assert_eq!(
-        <ast::AsmOptions>::can_cast(handle.kind()),
-        <view::AsmOptions<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AsmOptions::cast(handle.clone()), view::AsmOptions::cast(node))
-    {
+    assert_eq!(<ast::AsmOptions>::can_cast(handle.kind()), <view::AsmOptions<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AsmOptions::cast(handle.clone()), view::AsmOptions::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.asm_options()
-                .map(|it| range(it.syntax()))
-                .eq(v.asm_options().map(|it| view_range(it.syntax()))),
+            h.asm_options().map(|it| range(it.syntax())).eq(v.asm_options().map(|it| view_range(it.syntax()))),
             "AsmOptions::asm_options"
         );
         assert_eq!(
@@ -395,13 +338,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "AsmOptions::options_token"
         );
     }
-    assert_eq!(
-        <ast::AsmRegOperand>::can_cast(handle.kind()),
-        <view::AsmRegOperand<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AsmRegOperand::cast(handle.clone()), view::AsmRegOperand::cast(node))
-    {
+    assert_eq!(<ast::AsmRegOperand>::can_cast(handle.kind()), <view::AsmRegOperand<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AsmRegOperand::cast(handle.clone()), view::AsmRegOperand::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.asm_dir_spec().map(|it| range(it.syntax())),
@@ -429,13 +367,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "AsmRegOperand::r_paren_token"
         );
     }
-    assert_eq!(
-        <ast::AsmRegSpec>::can_cast(handle.kind()),
-        <view::AsmRegSpec<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AsmRegSpec::cast(handle.clone()), view::AsmRegSpec::cast(node))
-    {
+    assert_eq!(<ast::AsmRegSpec>::can_cast(handle.kind()), <view::AsmRegSpec<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AsmRegSpec::cast(handle.clone()), view::AsmRegSpec::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.name_ref().map(|it| range(it.syntax())),
@@ -451,29 +384,18 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::AsmSym>::can_cast(handle.kind()), <view::AsmSym<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::AsmSym::cast(handle.clone()), view::AsmSym::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.path().map(|it| range(it.syntax())),
-            v.path().map(|it| view_range(it.syntax())),
-            "AsmSym::path"
-        );
+        assert_eq!(h.path().map(|it| range(it.syntax())), v.path().map(|it| view_range(it.syntax())), "AsmSym::path");
         assert_eq!(
             h.sym_token().map(|it| (it.kind(), it.text_range())),
             v.sym_token().map(|it| (it.kind(), it.text_range())),
             "AsmSym::sym_token"
         );
     }
-    assert_eq!(
-        <ast::AssocItemList>::can_cast(handle.kind()),
-        <view::AssocItemList<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AssocItemList::cast(handle.clone()), view::AssocItemList::cast(node))
-    {
+    assert_eq!(<ast::AssocItemList>::can_cast(handle.kind()), <view::AssocItemList<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AssocItemList::cast(handle.clone()), view::AssocItemList::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.assoc_items()
-                .map(|it| range(it.syntax()))
-                .eq(v.assoc_items().map(|it| view_range(it.syntax()))),
+            h.assoc_items().map(|it| range(it.syntax())).eq(v.assoc_items().map(|it| view_range(it.syntax()))),
             "AssocItemList::assoc_items"
         );
         assert_eq!(
@@ -487,13 +409,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "AssocItemList::r_curly_token"
         );
     }
-    assert_eq!(
-        <ast::AssocTypeArg>::can_cast(handle.kind()),
-        <view::AssocTypeArg<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AssocTypeArg::cast(handle.clone()), view::AssocTypeArg::cast(node))
-    {
+    assert_eq!(<ast::AssocTypeArg>::can_cast(handle.kind()), <view::AssocTypeArg<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AssocTypeArg::cast(handle.clone()), view::AssocTypeArg::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.const_arg().map(|it| range(it.syntax())),
@@ -520,11 +437,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             v.return_type_syntax().map(|it| view_range(it.syntax())),
             "AssocTypeArg::return_type_syntax"
         );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "AssocTypeArg::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "AssocTypeArg::ty");
         assert_eq!(
             h.eq_token().map(|it| (it.kind(), it.text_range())),
             v.eq_token().map(|it| (it.kind(), it.text_range())),
@@ -534,11 +447,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::Attr>::can_cast(handle.kind()), <view::Attr<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::Attr::cast(handle.clone()), view::Attr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.meta().map(|it| range(it.syntax())),
-            v.meta().map(|it| view_range(it.syntax())),
-            "Attr::meta"
-        );
+        assert_eq!(h.meta().map(|it| range(it.syntax())), v.meta().map(|it| view_range(it.syntax())), "Attr::meta");
         assert_eq!(
             h.excl_token().map(|it| (it.kind(), it.text_range())),
             v.excl_token().map(|it| (it.kind(), it.text_range())),
@@ -560,12 +469,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Attr::r_brack_token"
         );
     }
-    assert_eq!(
-        <ast::AwaitExpr>::can_cast(handle.kind()),
-        <view::AwaitExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::AwaitExpr::cast(handle.clone()), view::AwaitExpr::cast(node))
-    {
+    assert_eq!(<ast::AwaitExpr>::can_cast(handle.kind()), <view::AwaitExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AwaitExpr::cast(handle.clone()), view::AwaitExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.expr().map(|it| range(it.syntax())),
@@ -583,13 +488,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "AwaitExpr::await_token"
         );
     }
-    assert_eq!(
-        <ast::BecomeExpr>::can_cast(handle.kind()),
-        <view::BecomeExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::BecomeExpr::cast(handle.clone()), view::BecomeExpr::cast(node))
-    {
+    assert_eq!(<ast::BecomeExpr>::can_cast(handle.kind()), <view::BecomeExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::BecomeExpr::cast(handle.clone()), view::BecomeExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.expr().map(|it| range(it.syntax())),
@@ -606,12 +506,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     if let (Some(h), Some(v)) = (ast::BinExpr::cast(handle.clone()), view::BinExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::BlockExpr>::can_cast(handle.kind()),
-        <view::BlockExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::BlockExpr::cast(handle.clone()), view::BlockExpr::cast(node))
-    {
+    assert_eq!(<ast::BlockExpr>::can_cast(handle.kind()), <view::BlockExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::BlockExpr::cast(handle.clone()), view::BlockExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.label().map(|it| range(it.syntax())),
@@ -667,23 +563,15 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::BoxPat>::can_cast(handle.kind()), <view::BoxPat<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::BoxPat::cast(handle.clone()), view::BoxPat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.pat().map(|it| range(it.syntax())),
-            v.pat().map(|it| view_range(it.syntax())),
-            "BoxPat::pat"
-        );
+        assert_eq!(h.pat().map(|it| range(it.syntax())), v.pat().map(|it| view_range(it.syntax())), "BoxPat::pat");
         assert_eq!(
             h.box_token().map(|it| (it.kind(), it.text_range())),
             v.box_token().map(|it| (it.kind(), it.text_range())),
             "BoxPat::box_token"
         );
     }
-    assert_eq!(
-        <ast::BreakExpr>::can_cast(handle.kind()),
-        <view::BreakExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::BreakExpr::cast(handle.clone()), view::BreakExpr::cast(node))
-    {
+    assert_eq!(<ast::BreakExpr>::can_cast(handle.kind()), <view::BreakExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::BreakExpr::cast(handle.clone()), view::BreakExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.expr().map(|it| range(it.syntax())),
@@ -701,34 +589,16 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "BreakExpr::break_token"
         );
     }
-    assert_eq!(
-        <ast::CallExpr>::can_cast(handle.kind()),
-        <view::CallExpr<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::CallExpr>::can_cast(handle.kind()), <view::CallExpr<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::CallExpr::cast(handle.clone()), view::CallExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.expr().map(|it| range(it.syntax())),
-            v.expr().map(|it| view_range(it.syntax())),
-            "CallExpr::expr"
-        );
+        assert_eq!(h.expr().map(|it| range(it.syntax())), v.expr().map(|it| view_range(it.syntax())), "CallExpr::expr");
     }
-    assert_eq!(
-        <ast::CastExpr>::can_cast(handle.kind()),
-        <view::CastExpr<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::CastExpr>::can_cast(handle.kind()), <view::CastExpr<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::CastExpr::cast(handle.clone()), view::CastExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.expr().map(|it| range(it.syntax())),
-            v.expr().map(|it| view_range(it.syntax())),
-            "CastExpr::expr"
-        );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "CastExpr::ty"
-        );
+        assert_eq!(h.expr().map(|it| range(it.syntax())), v.expr().map(|it| view_range(it.syntax())), "CastExpr::expr");
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "CastExpr::ty");
         assert_eq!(
             h.as_token().map(|it| (it.kind(), it.text_range())),
             v.as_token().map(|it| (it.kind(), it.text_range())),
@@ -769,13 +639,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "CfgAtom::true_token"
         );
     }
-    assert_eq!(
-        <ast::CfgAttrMeta>::can_cast(handle.kind()),
-        <view::CfgAttrMeta<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::CfgAttrMeta::cast(handle.clone()), view::CfgAttrMeta::cast(node))
-    {
+    assert_eq!(<ast::CfgAttrMeta>::can_cast(handle.kind()), <view::CfgAttrMeta<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::CfgAttrMeta::cast(handle.clone()), view::CfgAttrMeta::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.cfg_predicate().map(|it| range(it.syntax())),
@@ -807,18 +672,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "CfgAttrMeta::cfg_attr_token"
         );
     }
-    assert_eq!(
-        <ast::CfgComposite>::can_cast(handle.kind()),
-        <view::CfgComposite<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::CfgComposite::cast(handle.clone()), view::CfgComposite::cast(node))
-    {
+    assert_eq!(<ast::CfgComposite>::can_cast(handle.kind()), <view::CfgComposite<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::CfgComposite::cast(handle.clone()), view::CfgComposite::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.cfg_predicates()
-                .map(|it| range(it.syntax()))
-                .eq(v.cfg_predicates().map(|it| view_range(it.syntax()))),
+            h.cfg_predicates().map(|it| range(it.syntax())).eq(v.cfg_predicates().map(|it| view_range(it.syntax()))),
             "CfgComposite::cfg_predicates"
         );
         assert_eq!(
@@ -866,13 +724,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "CfgMeta::cfg_token"
         );
     }
-    assert_eq!(
-        <ast::CfgPredExpr>::can_cast(handle.kind()),
-        <view::CfgPredExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::CfgPredExpr::cast(handle.clone()), view::CfgPredExpr::cast(node))
-    {
+    assert_eq!(<ast::CfgPredExpr>::can_cast(handle.kind()), <view::CfgPredExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::CfgPredExpr::cast(handle.clone()), view::CfgPredExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.cfg_predicate().map(|it| range(it.syntax())),
@@ -910,13 +763,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "CfgPredExpr::cfg_token"
         );
     }
-    assert_eq!(
-        <ast::CfgPredPat>::can_cast(handle.kind()),
-        <view::CfgPredPat<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::CfgPredPat::cast(handle.clone()), view::CfgPredPat::cast(node))
-    {
+    assert_eq!(<ast::CfgPredPat>::can_cast(handle.kind()), <view::CfgPredPat<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::CfgPredPat::cast(handle.clone()), view::CfgPredPat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.cfg_predicate().map(|it| range(it.syntax())),
@@ -954,13 +802,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "CfgPredPat::cfg_token"
         );
     }
-    assert_eq!(
-        <ast::ClosureExpr>::can_cast(handle.kind()),
-        <view::ClosureExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::ClosureExpr::cast(handle.clone()), view::ClosureExpr::cast(node))
-    {
+    assert_eq!(<ast::ClosureExpr>::can_cast(handle.kind()), <view::ClosureExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ClosureExpr::cast(handle.clone()), view::ClosureExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.for_binder().map(|it| range(it.syntax())),
@@ -1006,11 +849,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::Const>::can_cast(handle.kind()), <view::Const<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::Const::cast(handle.clone()), view::Const::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "Const::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "Const::ty");
         assert_eq!(
             h.colon_token().map(|it| (it.kind(), it.text_range())),
             v.colon_token().map(|it| (it.kind(), it.text_range())),
@@ -1047,25 +886,13 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Const::type_token"
         );
     }
-    assert_eq!(
-        <ast::ConstArg>::can_cast(handle.kind()),
-        <view::ConstArg<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::ConstArg>::can_cast(handle.kind()), <view::ConstArg<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::ConstArg::cast(handle.clone()), view::ConstArg::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.expr().map(|it| range(it.syntax())),
-            v.expr().map(|it| view_range(it.syntax())),
-            "ConstArg::expr"
-        );
+        assert_eq!(h.expr().map(|it| range(it.syntax())), v.expr().map(|it| view_range(it.syntax())), "ConstArg::expr");
     }
-    assert_eq!(
-        <ast::ConstBlockPat>::can_cast(handle.kind()),
-        <view::ConstBlockPat<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::ConstBlockPat::cast(handle.clone()), view::ConstBlockPat::cast(node))
-    {
+    assert_eq!(<ast::ConstBlockPat>::can_cast(handle.kind()), <view::ConstBlockPat<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ConstBlockPat::cast(handle.clone()), view::ConstBlockPat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.block_expr().map(|it| range(it.syntax())),
@@ -1078,24 +905,15 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ConstBlockPat::const_token"
         );
     }
-    assert_eq!(
-        <ast::ConstParam>::can_cast(handle.kind()),
-        <view::ConstParam<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::ConstParam::cast(handle.clone()), view::ConstParam::cast(node))
-    {
+    assert_eq!(<ast::ConstParam>::can_cast(handle.kind()), <view::ConstParam<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ConstParam::cast(handle.clone()), view::ConstParam::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.default_val().map(|it| range(it.syntax())),
             v.default_val().map(|it| view_range(it.syntax())),
             "ConstParam::default_val"
         );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "ConstParam::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "ConstParam::ty");
         assert_eq!(
             h.colon_token().map(|it| (it.kind(), it.text_range())),
             v.colon_token().map(|it| (it.kind(), it.text_range())),
@@ -1112,13 +930,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ConstParam::const_token"
         );
     }
-    assert_eq!(
-        <ast::ContinueExpr>::can_cast(handle.kind()),
-        <view::ContinueExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::ContinueExpr::cast(handle.clone()), view::ContinueExpr::cast(node))
-    {
+    assert_eq!(<ast::ContinueExpr>::can_cast(handle.kind()), <view::ContinueExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ContinueExpr::cast(handle.clone()), view::ContinueExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.lifetime().map(|it| range(it.syntax())),
@@ -1131,17 +944,10 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ContinueExpr::continue_token"
         );
     }
-    assert_eq!(
-        <ast::DerefPat>::can_cast(handle.kind()),
-        <view::DerefPat<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::DerefPat>::can_cast(handle.kind()), <view::DerefPat<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::DerefPat::cast(handle.clone()), view::DerefPat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.pat().map(|it| range(it.syntax())),
-            v.pat().map(|it| view_range(it.syntax())),
-            "DerefPat::pat"
-        );
+        assert_eq!(h.pat().map(|it| range(it.syntax())), v.pat().map(|it| view_range(it.syntax())), "DerefPat::pat");
         assert_eq!(
             h.pound_token().map(|it| (it.kind(), it.text_range())),
             v.pound_token().map(|it| (it.kind(), it.text_range())),
@@ -1168,13 +974,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "DerefPat::deref_token"
         );
     }
-    assert_eq!(
-        <ast::DocComment>::can_cast(handle.kind()),
-        <view::DocComment<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::DocComment::cast(handle.clone()), view::DocComment::cast(node))
-    {
+    assert_eq!(<ast::DocComment>::can_cast(handle.kind()), <view::DocComment<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::DocComment::cast(handle.clone()), view::DocComment::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.inner_doc_comment_token().map(|it| (it.kind(), it.text_range())),
@@ -1187,13 +988,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "DocComment::outer_doc_comment_token"
         );
     }
-    assert_eq!(
-        <ast::DynTraitType>::can_cast(handle.kind()),
-        <view::DynTraitType<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::DynTraitType::cast(handle.clone()), view::DynTraitType::cast(node))
-    {
+    assert_eq!(<ast::DynTraitType>::can_cast(handle.kind()), <view::DynTraitType<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::DynTraitType::cast(handle.clone()), view::DynTraitType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.type_bound_list().map(|it| range(it.syntax())),
@@ -1220,36 +1016,20 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Enum::enum_token"
         );
     }
-    assert_eq!(
-        <ast::ExprStmt>::can_cast(handle.kind()),
-        <view::ExprStmt<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::ExprStmt>::can_cast(handle.kind()), <view::ExprStmt<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::ExprStmt::cast(handle.clone()), view::ExprStmt::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.expr().map(|it| range(it.syntax())),
-            v.expr().map(|it| view_range(it.syntax())),
-            "ExprStmt::expr"
-        );
+        assert_eq!(h.expr().map(|it| range(it.syntax())), v.expr().map(|it| view_range(it.syntax())), "ExprStmt::expr");
         assert_eq!(
             h.semicolon_token().map(|it| (it.kind(), it.text_range())),
             v.semicolon_token().map(|it| (it.kind(), it.text_range())),
             "ExprStmt::semicolon_token"
         );
     }
-    assert_eq!(
-        <ast::ExternBlock>::can_cast(handle.kind()),
-        <view::ExternBlock<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::ExternBlock::cast(handle.clone()), view::ExternBlock::cast(node))
-    {
+    assert_eq!(<ast::ExternBlock>::can_cast(handle.kind()), <view::ExternBlock<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ExternBlock::cast(handle.clone()), view::ExternBlock::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.abi().map(|it| range(it.syntax())),
-            v.abi().map(|it| view_range(it.syntax())),
-            "ExternBlock::abi"
-        );
+        assert_eq!(h.abi().map(|it| range(it.syntax())), v.abi().map(|it| view_range(it.syntax())), "ExternBlock::abi");
         assert_eq!(
             h.extern_item_list().map(|it| range(it.syntax())),
             v.extern_item_list().map(|it| view_range(it.syntax())),
@@ -1261,13 +1041,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ExternBlock::unsafe_token"
         );
     }
-    assert_eq!(
-        <ast::ExternCrate>::can_cast(handle.kind()),
-        <view::ExternCrate<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::ExternCrate::cast(handle.clone()), view::ExternCrate::cast(node))
-    {
+    assert_eq!(<ast::ExternCrate>::can_cast(handle.kind()), <view::ExternCrate<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ExternCrate::cast(handle.clone()), view::ExternCrate::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.name_ref().map(|it| range(it.syntax())),
@@ -1295,18 +1070,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ExternCrate::extern_token"
         );
     }
-    assert_eq!(
-        <ast::ExternItemList>::can_cast(handle.kind()),
-        <view::ExternItemList<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::ExternItemList::cast(handle.clone()), view::ExternItemList::cast(node))
-    {
+    assert_eq!(<ast::ExternItemList>::can_cast(handle.kind()), <view::ExternItemList<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ExternItemList::cast(handle.clone()), view::ExternItemList::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.extern_items()
-                .map(|it| range(it.syntax()))
-                .eq(v.extern_items().map(|it| view_range(it.syntax()))),
+            h.extern_items().map(|it| range(it.syntax())).eq(v.extern_items().map(|it| view_range(it.syntax()))),
             "ExternItemList::extern_items"
         );
         assert_eq!(
@@ -1320,12 +1088,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ExternItemList::r_curly_token"
         );
     }
-    assert_eq!(
-        <ast::FieldExpr>::can_cast(handle.kind()),
-        <view::FieldExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::FieldExpr::cast(handle.clone()), view::FieldExpr::cast(node))
-    {
+    assert_eq!(<ast::FieldExpr>::can_cast(handle.kind()), <view::FieldExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::FieldExpr::cast(handle.clone()), view::FieldExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.expr().map(|it| range(it.syntax())),
@@ -1346,11 +1110,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::Fn>::can_cast(handle.kind()), <view::Fn<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::Fn::cast(handle.clone()), view::Fn::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.abi().map(|it| range(it.syntax())),
-            v.abi().map(|it| view_range(it.syntax())),
-            "Fn::abi"
-        );
+        assert_eq!(h.abi().map(|it| range(it.syntax())), v.abi().map(|it| view_range(it.syntax())), "Fn::abi");
         assert_eq!(
             h.param_list().map(|it| range(it.syntax())),
             v.param_list().map(|it| view_range(it.syntax())),
@@ -1362,9 +1122,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Fn::ret_type"
         );
         assert!(
-            h.spec_clauses()
-                .map(|it| range(it.syntax()))
-                .eq(v.spec_clauses().map(|it| view_range(it.syntax()))),
+            h.spec_clauses().map(|it| range(it.syntax())).eq(v.spec_clauses().map(|it| view_range(it.syntax()))),
             "Fn::spec_clauses"
         );
         assert_eq!(
@@ -1423,18 +1181,10 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Fn::unsafe_token"
         );
     }
-    assert_eq!(
-        <ast::FnPtrType>::can_cast(handle.kind()),
-        <view::FnPtrType<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::FnPtrType::cast(handle.clone()), view::FnPtrType::cast(node))
-    {
+    assert_eq!(<ast::FnPtrType>::can_cast(handle.kind()), <view::FnPtrType<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::FnPtrType::cast(handle.clone()), view::FnPtrType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.abi().map(|it| range(it.syntax())),
-            v.abi().map(|it| view_range(it.syntax())),
-            "FnPtrType::abi"
-        );
+        assert_eq!(h.abi().map(|it| range(it.syntax())), v.abi().map(|it| view_range(it.syntax())), "FnPtrType::abi");
         assert_eq!(
             h.param_list().map(|it| range(it.syntax())),
             v.param_list().map(|it| view_range(it.syntax())),
@@ -1466,12 +1216,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "FnPtrType::unsafe_token"
         );
     }
-    assert_eq!(
-        <ast::ForBinder>::can_cast(handle.kind()),
-        <view::ForBinder<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::ForBinder::cast(handle.clone()), view::ForBinder::cast(node))
-    {
+    assert_eq!(<ast::ForBinder>::can_cast(handle.kind()), <view::ForBinder<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ForBinder::cast(handle.clone()), view::ForBinder::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.generic_param_list().map(|it| range(it.syntax())),
@@ -1487,11 +1233,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::ForExpr>::can_cast(handle.kind()), <view::ForExpr<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::ForExpr::cast(handle.clone()), view::ForExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.pat().map(|it| range(it.syntax())),
-            v.pat().map(|it| view_range(it.syntax())),
-            "ForExpr::pat"
-        );
+        assert_eq!(h.pat().map(|it| range(it.syntax())), v.pat().map(|it| view_range(it.syntax())), "ForExpr::pat");
         assert_eq!(
             h.const_token().map(|it| (it.kind(), it.text_range())),
             v.const_token().map(|it| (it.kind(), it.text_range())),
@@ -1516,19 +1258,10 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             v.for_binder().map(|it| view_range(it.syntax())),
             "ForType::for_binder"
         );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "ForType::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "ForType::ty");
     }
-    assert_eq!(
-        <ast::FormatArgsArg>::can_cast(handle.kind()),
-        <view::FormatArgsArg<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::FormatArgsArg::cast(handle.clone()), view::FormatArgsArg::cast(node))
-    {
+    assert_eq!(<ast::FormatArgsArg>::can_cast(handle.kind()), <view::FormatArgsArg<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::FormatArgsArg::cast(handle.clone()), view::FormatArgsArg::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.expr().map(|it| range(it.syntax())),
@@ -1541,13 +1274,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "FormatArgsArg::eq_token"
         );
     }
-    assert_eq!(
-        <ast::FormatArgsExpr>::can_cast(handle.kind()),
-        <view::FormatArgsExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::FormatArgsExpr::cast(handle.clone()), view::FormatArgsExpr::cast(node))
-    {
+    assert_eq!(<ast::FormatArgsExpr>::can_cast(handle.kind()), <view::FormatArgsExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::FormatArgsExpr::cast(handle.clone()), view::FormatArgsExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.template().map(|it| range(it.syntax())),
@@ -1585,18 +1313,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "FormatArgsExpr::format_args_token"
         );
     }
-    assert_eq!(
-        <ast::GenericArgList>::can_cast(handle.kind()),
-        <view::GenericArgList<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::GenericArgList::cast(handle.clone()), view::GenericArgList::cast(node))
-    {
+    assert_eq!(<ast::GenericArgList>::can_cast(handle.kind()), <view::GenericArgList<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::GenericArgList::cast(handle.clone()), view::GenericArgList::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.generic_args()
-                .map(|it| range(it.syntax()))
-                .eq(v.generic_args().map(|it| view_range(it.syntax()))),
+            h.generic_args().map(|it| range(it.syntax())).eq(v.generic_args().map(|it| view_range(it.syntax()))),
             "GenericArgList::generic_args"
         );
         assert_eq!(
@@ -1615,18 +1336,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "GenericArgList::r_angle_token"
         );
     }
-    assert_eq!(
-        <ast::GenericParamList>::can_cast(handle.kind()),
-        <view::GenericParamList<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::GenericParamList::cast(handle.clone()), view::GenericParamList::cast(node))
-    {
+    assert_eq!(<ast::GenericParamList>::can_cast(handle.kind()), <view::GenericParamList<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::GenericParamList::cast(handle.clone()), view::GenericParamList::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.generic_params()
-                .map(|it| range(it.syntax()))
-                .eq(v.generic_params().map(|it| view_range(it.syntax()))),
+            h.generic_params().map(|it| range(it.syntax())).eq(v.generic_params().map(|it| view_range(it.syntax()))),
             "GenericParamList::generic_params"
         );
         assert_eq!(
@@ -1640,10 +1354,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "GenericParamList::r_angle_token"
         );
     }
-    assert_eq!(
-        <ast::GuardPat>::can_cast(handle.kind()),
-        <view::GuardPat<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::GuardPat>::can_cast(handle.kind()), <view::GuardPat<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::GuardPat::cast(handle.clone()), view::GuardPat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
@@ -1651,23 +1362,12 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             v.guard().map(|it| view_range(it.syntax())),
             "GuardPat::guard"
         );
-        assert_eq!(
-            h.pat().map(|it| range(it.syntax())),
-            v.pat().map(|it| view_range(it.syntax())),
-            "GuardPat::pat"
-        );
+        assert_eq!(h.pat().map(|it| range(it.syntax())), v.pat().map(|it| view_range(it.syntax())), "GuardPat::pat");
     }
-    assert_eq!(
-        <ast::IdentPat>::can_cast(handle.kind()),
-        <view::IdentPat<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::IdentPat>::can_cast(handle.kind()), <view::IdentPat<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::IdentPat::cast(handle.clone()), view::IdentPat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.pat().map(|it| range(it.syntax())),
-            v.pat().map(|it| view_range(it.syntax())),
-            "IdentPat::pat"
-        );
+        assert_eq!(h.pat().map(|it| range(it.syntax())), v.pat().map(|it| view_range(it.syntax())), "IdentPat::pat");
         assert_eq!(
             h.at_token().map(|it| (it.kind(), it.text_range())),
             v.at_token().map(|it| (it.kind(), it.text_range())),
@@ -1737,13 +1437,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Impl::unsafe_token"
         );
     }
-    assert_eq!(
-        <ast::ImplRestriction>::can_cast(handle.kind()),
-        <view::ImplRestriction<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::ImplRestriction::cast(handle.clone()), view::ImplRestriction::cast(node))
-    {
+    assert_eq!(<ast::ImplRestriction>::can_cast(handle.kind()), <view::ImplRestriction<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ImplRestriction::cast(handle.clone()), view::ImplRestriction::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.visibility_inner().map(|it| range(it.syntax())),
@@ -1756,13 +1451,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ImplRestriction::impl_token"
         );
     }
-    assert_eq!(
-        <ast::ImplTraitType>::can_cast(handle.kind()),
-        <view::ImplTraitType<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::ImplTraitType::cast(handle.clone()), view::ImplTraitType::cast(node))
-    {
+    assert_eq!(<ast::ImplTraitType>::can_cast(handle.kind()), <view::ImplTraitType<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ImplTraitType::cast(handle.clone()), view::ImplTraitType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.type_bound_list().map(|it| range(it.syntax())),
@@ -1775,13 +1465,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ImplTraitType::impl_token"
         );
     }
-    assert_eq!(
-        <ast::IncludeBytesExpr>::can_cast(handle.kind()),
-        <view::IncludeBytesExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::IncludeBytesExpr::cast(handle.clone()), view::IncludeBytesExpr::cast(node))
-    {
+    assert_eq!(<ast::IncludeBytesExpr>::can_cast(handle.kind()), <view::IncludeBytesExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::IncludeBytesExpr::cast(handle.clone()), view::IncludeBytesExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.pound_token().map(|it| (it.kind(), it.text_range())),
@@ -1799,12 +1484,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "IncludeBytesExpr::include_bytes_token"
         );
     }
-    assert_eq!(
-        <ast::IndexExpr>::can_cast(handle.kind()),
-        <view::IndexExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::IndexExpr::cast(handle.clone()), view::IndexExpr::cast(node))
-    {
+    assert_eq!(<ast::IndexExpr>::can_cast(handle.kind()), <view::IndexExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::IndexExpr::cast(handle.clone()), view::IndexExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.dot_token().map(|it| (it.kind(), it.text_range())),
@@ -1822,12 +1503,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "IndexExpr::r_brack_token"
         );
     }
-    assert_eq!(
-        <ast::InferType>::can_cast(handle.kind()),
-        <view::InferType<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::InferType::cast(handle.clone()), view::InferType::cast(node))
-    {
+    assert_eq!(<ast::InferType>::can_cast(handle.kind()), <view::InferType<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::InferType::cast(handle.clone()), view::InferType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.underscore_token().map(|it| (it.kind(), it.text_range())),
@@ -1835,10 +1512,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "InferType::underscore_token"
         );
     }
-    assert_eq!(
-        <ast::ItemList>::can_cast(handle.kind()),
-        <view::ItemList<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::ItemList>::can_cast(handle.kind()), <view::ItemList<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::ItemList::cast(handle.clone()), view::ItemList::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
@@ -1852,13 +1526,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ItemList::r_curly_token"
         );
     }
-    assert_eq!(
-        <ast::KeyValueMeta>::can_cast(handle.kind()),
-        <view::KeyValueMeta<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::KeyValueMeta::cast(handle.clone()), view::KeyValueMeta::cast(node))
-    {
+    assert_eq!(<ast::KeyValueMeta>::can_cast(handle.kind()), <view::KeyValueMeta<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::KeyValueMeta::cast(handle.clone()), view::KeyValueMeta::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.expr().map(|it| range(it.syntax())),
@@ -1907,16 +1576,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::LetExpr>::can_cast(handle.kind()), <view::LetExpr<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::LetExpr::cast(handle.clone()), view::LetExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.expr().map(|it| range(it.syntax())),
-            v.expr().map(|it| view_range(it.syntax())),
-            "LetExpr::expr"
-        );
-        assert_eq!(
-            h.pat().map(|it| range(it.syntax())),
-            v.pat().map(|it| view_range(it.syntax())),
-            "LetExpr::pat"
-        );
+        assert_eq!(h.expr().map(|it| range(it.syntax())), v.expr().map(|it| view_range(it.syntax())), "LetExpr::expr");
+        assert_eq!(h.pat().map(|it| range(it.syntax())), v.pat().map(|it| view_range(it.syntax())), "LetExpr::pat");
         assert_eq!(
             h.eq_token().map(|it| (it.kind(), it.text_range())),
             v.eq_token().map(|it| (it.kind(), it.text_range())),
@@ -1941,16 +1602,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             v.let_else().map(|it| view_range(it.syntax())),
             "LetStmt::let_else"
         );
-        assert_eq!(
-            h.pat().map(|it| range(it.syntax())),
-            v.pat().map(|it| view_range(it.syntax())),
-            "LetStmt::pat"
-        );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "LetStmt::ty"
-        );
+        assert_eq!(h.pat().map(|it| range(it.syntax())), v.pat().map(|it| view_range(it.syntax())), "LetStmt::pat");
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "LetStmt::ty");
         assert_eq!(
             h.colon_token().map(|it| (it.kind(), it.text_range())),
             v.colon_token().map(|it| (it.kind(), it.text_range())),
@@ -1982,10 +1635,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "LetStmt::super_token"
         );
     }
-    assert_eq!(
-        <ast::Lifetime>::can_cast(handle.kind()),
-        <view::Lifetime<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::Lifetime>::can_cast(handle.kind()), <view::Lifetime<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::Lifetime::cast(handle.clone()), view::Lifetime::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
@@ -1994,13 +1644,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Lifetime::lifetime_ident_token"
         );
     }
-    assert_eq!(
-        <ast::LifetimeArg>::can_cast(handle.kind()),
-        <view::LifetimeArg<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::LifetimeArg::cast(handle.clone()), view::LifetimeArg::cast(node))
-    {
+    assert_eq!(<ast::LifetimeArg>::can_cast(handle.kind()), <view::LifetimeArg<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::LifetimeArg::cast(handle.clone()), view::LifetimeArg::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.lifetime().map(|it| range(it.syntax())),
@@ -2008,13 +1653,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "LifetimeArg::lifetime"
         );
     }
-    assert_eq!(
-        <ast::LifetimeParam>::can_cast(handle.kind()),
-        <view::LifetimeParam<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::LifetimeParam::cast(handle.clone()), view::LifetimeParam::cast(node))
-    {
+    assert_eq!(<ast::LifetimeParam>::can_cast(handle.kind()), <view::LifetimeParam<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::LifetimeParam::cast(handle.clone()), view::LifetimeParam::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.lifetime().map(|it| range(it.syntax())),
@@ -2026,13 +1666,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     if let (Some(h), Some(v)) = (ast::Literal::cast(handle.clone()), view::Literal::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::LiteralPat>::can_cast(handle.kind()),
-        <view::LiteralPat<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::LiteralPat::cast(handle.clone()), view::LiteralPat::cast(node))
-    {
+    assert_eq!(<ast::LiteralPat>::can_cast(handle.kind()), <view::LiteralPat<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::LiteralPat::cast(handle.clone()), view::LiteralPat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.literal().map(|it| range(it.syntax())),
@@ -2045,16 +1680,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "LiteralPat::minus_token"
         );
     }
-    assert_eq!(
-        <ast::LoopExpr>::can_cast(handle.kind()),
-        <view::LoopExpr<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::LoopExpr>::can_cast(handle.kind()), <view::LoopExpr<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::LoopExpr::cast(handle.clone()), view::LoopExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.spec_clauses()
-                .map(|it| range(it.syntax()))
-                .eq(v.spec_clauses().map(|it| view_range(it.syntax()))),
+            h.spec_clauses().map(|it| range(it.syntax())).eq(v.spec_clauses().map(|it| view_range(it.syntax()))),
             "LoopExpr::spec_clauses"
         );
         assert_eq!(
@@ -2063,12 +1693,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "LoopExpr::loop_token"
         );
     }
-    assert_eq!(
-        <ast::MacroCall>::can_cast(handle.kind()),
-        <view::MacroCall<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::MacroCall::cast(handle.clone()), view::MacroCall::cast(node))
-    {
+    assert_eq!(<ast::MacroCall>::can_cast(handle.kind()), <view::MacroCall<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::MacroCall::cast(handle.clone()), view::MacroCall::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.path().map(|it| range(it.syntax())),
@@ -2091,10 +1717,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "MacroCall::semicolon_token"
         );
     }
-    assert_eq!(
-        <ast::MacroDef>::can_cast(handle.kind()),
-        <view::MacroDef<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::MacroDef>::can_cast(handle.kind()), <view::MacroDef<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::MacroDef::cast(handle.clone()), view::MacroDef::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
@@ -2103,12 +1726,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "MacroDef::macro_token"
         );
     }
-    assert_eq!(
-        <ast::MacroExpr>::can_cast(handle.kind()),
-        <view::MacroExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::MacroExpr::cast(handle.clone()), view::MacroExpr::cast(node))
-    {
+    assert_eq!(<ast::MacroExpr>::can_cast(handle.kind()), <view::MacroExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::MacroExpr::cast(handle.clone()), view::MacroExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.macro_call().map(|it| range(it.syntax())),
@@ -2116,19 +1735,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "MacroExpr::macro_call"
         );
     }
-    assert_eq!(
-        <ast::MacroItems>::can_cast(handle.kind()),
-        <view::MacroItems<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::MacroItems::cast(handle.clone()), view::MacroItems::cast(node))
-    {
+    assert_eq!(<ast::MacroItems>::can_cast(handle.kind()), <view::MacroItems<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::MacroItems::cast(handle.clone()), view::MacroItems::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::MacroPat>::can_cast(handle.kind()),
-        <view::MacroPat<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::MacroPat>::can_cast(handle.kind()), <view::MacroPat<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::MacroPat::cast(handle.clone()), view::MacroPat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
@@ -2137,13 +1748,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "MacroPat::macro_call"
         );
     }
-    assert_eq!(
-        <ast::MacroRules>::can_cast(handle.kind()),
-        <view::MacroRules<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::MacroRules::cast(handle.clone()), view::MacroRules::cast(node))
-    {
+    assert_eq!(<ast::MacroRules>::can_cast(handle.kind()), <view::MacroRules<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::MacroRules::cast(handle.clone()), view::MacroRules::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.token_tree().map(|it| range(it.syntax())),
@@ -2161,13 +1767,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "MacroRules::macro_rules_token"
         );
     }
-    assert_eq!(
-        <ast::MacroStmts>::can_cast(handle.kind()),
-        <view::MacroStmts<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::MacroStmts::cast(handle.clone()), view::MacroStmts::cast(node))
-    {
+    assert_eq!(<ast::MacroStmts>::can_cast(handle.kind()), <view::MacroStmts<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::MacroStmts::cast(handle.clone()), view::MacroStmts::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.expr().map(|it| range(it.syntax())),
@@ -2175,18 +1776,12 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "MacroStmts::expr"
         );
         assert!(
-            h.statements()
-                .map(|it| range(it.syntax()))
-                .eq(v.statements().map(|it| view_range(it.syntax()))),
+            h.statements().map(|it| range(it.syntax())).eq(v.statements().map(|it| view_range(it.syntax()))),
             "MacroStmts::statements"
         );
     }
-    assert_eq!(
-        <ast::MacroType>::can_cast(handle.kind()),
-        <view::MacroType<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::MacroType::cast(handle.clone()), view::MacroType::cast(node))
-    {
+    assert_eq!(<ast::MacroType>::can_cast(handle.kind()), <view::MacroType<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::MacroType::cast(handle.clone()), view::MacroType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.macro_call().map(|it| range(it.syntax())),
@@ -2194,27 +1789,16 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "MacroType::macro_call"
         );
     }
-    assert_eq!(
-        <ast::MatchArm>::can_cast(handle.kind()),
-        <view::MatchArm<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::MatchArm>::can_cast(handle.kind()), <view::MatchArm<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::MatchArm::cast(handle.clone()), view::MatchArm::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.expr().map(|it| range(it.syntax())),
-            v.expr().map(|it| view_range(it.syntax())),
-            "MatchArm::expr"
-        );
+        assert_eq!(h.expr().map(|it| range(it.syntax())), v.expr().map(|it| view_range(it.syntax())), "MatchArm::expr");
         assert_eq!(
             h.guard().map(|it| range(it.syntax())),
             v.guard().map(|it| view_range(it.syntax())),
             "MatchArm::guard"
         );
-        assert_eq!(
-            h.pat().map(|it| range(it.syntax())),
-            v.pat().map(|it| view_range(it.syntax())),
-            "MatchArm::pat"
-        );
+        assert_eq!(h.pat().map(|it| range(it.syntax())), v.pat().map(|it| view_range(it.syntax())), "MatchArm::pat");
         assert_eq!(
             h.comma_token().map(|it| (it.kind(), it.text_range())),
             v.comma_token().map(|it| (it.kind(), it.text_range())),
@@ -2226,13 +1810,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "MatchArm::fat_arrow_token"
         );
     }
-    assert_eq!(
-        <ast::MatchArmList>::can_cast(handle.kind()),
-        <view::MatchArmList<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::MatchArmList::cast(handle.clone()), view::MatchArmList::cast(node))
-    {
+    assert_eq!(<ast::MatchArmList>::can_cast(handle.kind()), <view::MatchArmList<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::MatchArmList::cast(handle.clone()), view::MatchArmList::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
             h.arms().map(|it| range(it.syntax())).eq(v.arms().map(|it| view_range(it.syntax()))),
@@ -2249,12 +1828,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "MatchArmList::r_curly_token"
         );
     }
-    assert_eq!(
-        <ast::MatchExpr>::can_cast(handle.kind()),
-        <view::MatchExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::MatchExpr::cast(handle.clone()), view::MatchExpr::cast(node))
-    {
+    assert_eq!(<ast::MatchExpr>::can_cast(handle.kind()), <view::MatchExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::MatchExpr::cast(handle.clone()), view::MatchExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.expr().map(|it| range(it.syntax())),
@@ -2272,13 +1847,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "MatchExpr::match_token"
         );
     }
-    assert_eq!(
-        <ast::MatchGuard>::can_cast(handle.kind()),
-        <view::MatchGuard<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::MatchGuard::cast(handle.clone()), view::MatchGuard::cast(node))
-    {
+    assert_eq!(<ast::MatchGuard>::can_cast(handle.kind()), <view::MatchGuard<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::MatchGuard::cast(handle.clone()), view::MatchGuard::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.if_token().map(|it| (it.kind(), it.text_range())),
@@ -2286,13 +1856,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "MatchGuard::if_token"
         );
     }
-    assert_eq!(
-        <ast::MethodCallExpr>::can_cast(handle.kind()),
-        <view::MethodCallExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::MethodCallExpr::cast(handle.clone()), view::MethodCallExpr::cast(node))
-    {
+    assert_eq!(<ast::MethodCallExpr>::can_cast(handle.kind()), <view::MethodCallExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::MethodCallExpr::cast(handle.clone()), view::MethodCallExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.name_ref().map(|it| range(it.syntax())),
@@ -2334,13 +1899,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Module::unsafe_token"
         );
     }
-    assert_eq!(
-        <ast::MutRestriction>::can_cast(handle.kind()),
-        <view::MutRestriction<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::MutRestriction::cast(handle.clone()), view::MutRestriction::cast(node))
-    {
+    assert_eq!(<ast::MutRestriction>::can_cast(handle.kind()), <view::MutRestriction<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::MutRestriction::cast(handle.clone()), view::MutRestriction::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.visibility_inner().map(|it| range(it.syntax())),
@@ -2401,12 +1961,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "NameRef::super_token"
         );
     }
-    assert_eq!(
-        <ast::NeverType>::can_cast(handle.kind()),
-        <view::NeverType<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::NeverType::cast(handle.clone()), view::NeverType::cast(node))
-    {
+    assert_eq!(<ast::NeverType>::can_cast(handle.kind()), <view::NeverType<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::NeverType::cast(handle.clone()), view::NeverType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.excl_token().map(|it| (it.kind(), it.text_range())),
@@ -2428,25 +1984,14 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "NotNull::null_token"
         );
     }
-    assert_eq!(
-        <ast::OffsetOfExpr>::can_cast(handle.kind()),
-        <view::OffsetOfExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::OffsetOfExpr::cast(handle.clone()), view::OffsetOfExpr::cast(node))
-    {
+    assert_eq!(<ast::OffsetOfExpr>::can_cast(handle.kind()), <view::OffsetOfExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::OffsetOfExpr::cast(handle.clone()), view::OffsetOfExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.fields()
-                .map(|it| range(it.syntax()))
-                .eq(v.fields().map(|it| view_range(it.syntax()))),
+            h.fields().map(|it| range(it.syntax())).eq(v.fields().map(|it| view_range(it.syntax()))),
             "OffsetOfExpr::fields"
         );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "OffsetOfExpr::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "OffsetOfExpr::ty");
         assert_eq!(
             h.pound_token().map(|it| (it.kind(), it.text_range())),
             v.pound_token().map(|it| (it.kind(), it.text_range())),
@@ -2481,10 +2026,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::OrPat>::can_cast(handle.kind()), <view::OrPat<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::OrPat::cast(handle.clone()), view::OrPat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert!(
-            h.pats().map(|it| range(it.syntax())).eq(v.pats().map(|it| view_range(it.syntax()))),
-            "OrPat::pats"
-        );
+        assert!(h.pats().map(|it| range(it.syntax())).eq(v.pats().map(|it| view_range(it.syntax()))), "OrPat::pats");
         assert_eq!(
             h.pipe_token().map(|it| (it.kind(), it.text_range())),
             v.pipe_token().map(|it| (it.kind(), it.text_range())),
@@ -2494,16 +2036,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::Param>::can_cast(handle.kind()), <view::Param<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::Param::cast(handle.clone()), view::Param::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.pat().map(|it| range(it.syntax())),
-            v.pat().map(|it| view_range(it.syntax())),
-            "Param::pat"
-        );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "Param::ty"
-        );
+        assert_eq!(h.pat().map(|it| range(it.syntax())), v.pat().map(|it| view_range(it.syntax())), "Param::pat");
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "Param::ty");
         assert_eq!(
             h.dotdotdot_token().map(|it| (it.kind(), it.text_range())),
             v.dotdotdot_token().map(|it| (it.kind(), it.text_range())),
@@ -2515,17 +2049,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Param::colon_token"
         );
     }
-    assert_eq!(
-        <ast::ParamList>::can_cast(handle.kind()),
-        <view::ParamList<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::ParamList::cast(handle.clone()), view::ParamList::cast(node))
-    {
+    assert_eq!(<ast::ParamList>::can_cast(handle.kind()), <view::ParamList<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ParamList::cast(handle.clone()), view::ParamList::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.params()
-                .map(|it| range(it.syntax()))
-                .eq(v.params().map(|it| view_range(it.syntax()))),
+            h.params().map(|it| range(it.syntax())).eq(v.params().map(|it| view_range(it.syntax()))),
             "ParamList::params"
         );
         assert_eq!(
@@ -2554,12 +2082,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ParamList::pipe_token"
         );
     }
-    assert_eq!(
-        <ast::ParenExpr>::can_cast(handle.kind()),
-        <view::ParenExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::ParenExpr::cast(handle.clone()), view::ParenExpr::cast(node))
-    {
+    assert_eq!(<ast::ParenExpr>::can_cast(handle.kind()), <view::ParenExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ParenExpr::cast(handle.clone()), view::ParenExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.expr().map(|it| range(it.syntax())),
@@ -2577,17 +2101,10 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ParenExpr::r_paren_token"
         );
     }
-    assert_eq!(
-        <ast::ParenPat>::can_cast(handle.kind()),
-        <view::ParenPat<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::ParenPat>::can_cast(handle.kind()), <view::ParenPat<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::ParenPat::cast(handle.clone()), view::ParenPat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.pat().map(|it| range(it.syntax())),
-            v.pat().map(|it| view_range(it.syntax())),
-            "ParenPat::pat"
-        );
+        assert_eq!(h.pat().map(|it| range(it.syntax())), v.pat().map(|it| view_range(it.syntax())), "ParenPat::pat");
         assert_eq!(
             h.l_paren_token().map(|it| (it.kind(), it.text_range())),
             v.l_paren_token().map(|it| (it.kind(), it.text_range())),
@@ -2599,18 +2116,10 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ParenPat::r_paren_token"
         );
     }
-    assert_eq!(
-        <ast::ParenType>::can_cast(handle.kind()),
-        <view::ParenType<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::ParenType::cast(handle.clone()), view::ParenType::cast(node))
-    {
+    assert_eq!(<ast::ParenType>::can_cast(handle.kind()), <view::ParenType<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ParenType::cast(handle.clone()), view::ParenType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "ParenType::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "ParenType::ty");
         assert_eq!(
             h.l_paren_token().map(|it| (it.kind(), it.text_range())),
             v.l_paren_token().map(|it| (it.kind(), it.text_range())),
@@ -2631,9 +2140,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.type_args()
-                .map(|it| range(it.syntax()))
-                .eq(v.type_args().map(|it| view_range(it.syntax()))),
+            h.type_args().map(|it| range(it.syntax())).eq(v.type_args().map(|it| view_range(it.syntax()))),
             "ParenthesizedArgList::type_args"
         );
         assert_eq!(
@@ -2671,46 +2178,23 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Path::coloncolon_token"
         );
     }
-    assert_eq!(
-        <ast::PathExpr>::can_cast(handle.kind()),
-        <view::PathExpr<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::PathExpr>::can_cast(handle.kind()), <view::PathExpr<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::PathExpr::cast(handle.clone()), view::PathExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.path().map(|it| range(it.syntax())),
-            v.path().map(|it| view_range(it.syntax())),
-            "PathExpr::path"
-        );
+        assert_eq!(h.path().map(|it| range(it.syntax())), v.path().map(|it| view_range(it.syntax())), "PathExpr::path");
     }
-    assert_eq!(
-        <ast::PathMeta>::can_cast(handle.kind()),
-        <view::PathMeta<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::PathMeta>::can_cast(handle.kind()), <view::PathMeta<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::PathMeta::cast(handle.clone()), view::PathMeta::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.path().map(|it| range(it.syntax())),
-            v.path().map(|it| view_range(it.syntax())),
-            "PathMeta::path"
-        );
+        assert_eq!(h.path().map(|it| range(it.syntax())), v.path().map(|it| view_range(it.syntax())), "PathMeta::path");
     }
     assert_eq!(<ast::PathPat>::can_cast(handle.kind()), <view::PathPat<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::PathPat::cast(handle.clone()), view::PathPat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.path().map(|it| range(it.syntax())),
-            v.path().map(|it| view_range(it.syntax())),
-            "PathPat::path"
-        );
+        assert_eq!(h.path().map(|it| range(it.syntax())), v.path().map(|it| view_range(it.syntax())), "PathPat::path");
     }
-    assert_eq!(
-        <ast::PathSegment>::can_cast(handle.kind()),
-        <view::PathSegment<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::PathSegment::cast(handle.clone()), view::PathSegment::cast(node))
-    {
+    assert_eq!(<ast::PathSegment>::can_cast(handle.kind()), <view::PathSegment<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::PathSegment::cast(handle.clone()), view::PathSegment::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.name_ref().map(|it| range(it.syntax())),
@@ -2743,36 +2227,16 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "PathSegment::coloncolon_token"
         );
     }
-    assert_eq!(
-        <ast::PathType>::can_cast(handle.kind()),
-        <view::PathType<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::PathType>::can_cast(handle.kind()), <view::PathType<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::PathType::cast(handle.clone()), view::PathType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.path().map(|it| range(it.syntax())),
-            v.path().map(|it| view_range(it.syntax())),
-            "PathType::path"
-        );
+        assert_eq!(h.path().map(|it| range(it.syntax())), v.path().map(|it| view_range(it.syntax())), "PathType::path");
     }
-    assert_eq!(
-        <ast::PatternType>::can_cast(handle.kind()),
-        <view::PatternType<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::PatternType::cast(handle.clone()), view::PatternType::cast(node))
-    {
+    assert_eq!(<ast::PatternType>::can_cast(handle.kind()), <view::PatternType<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::PatternType::cast(handle.clone()), view::PatternType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.pat().map(|it| range(it.syntax())),
-            v.pat().map(|it| view_range(it.syntax())),
-            "PatternType::pat"
-        );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "PatternType::ty"
-        );
+        assert_eq!(h.pat().map(|it| range(it.syntax())), v.pat().map(|it| view_range(it.syntax())), "PatternType::pat");
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "PatternType::ty");
         assert_eq!(
             h.pound_token().map(|it| (it.kind(), it.text_range())),
             v.pound_token().map(|it| (it.kind(), it.text_range())),
@@ -2804,13 +2268,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "PatternType::pattern_type_token"
         );
     }
-    assert_eq!(
-        <ast::PrefixExpr>::can_cast(handle.kind()),
-        <view::PrefixExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::PrefixExpr::cast(handle.clone()), view::PrefixExpr::cast(node))
-    {
+    assert_eq!(<ast::PrefixExpr>::can_cast(handle.kind()), <view::PrefixExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::PrefixExpr::cast(handle.clone()), view::PrefixExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.expr().map(|it| range(it.syntax())),
@@ -2821,11 +2280,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::PtrType>::can_cast(handle.kind()), <view::PtrType<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::PtrType::cast(handle.clone()), view::PtrType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "PtrType::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "PtrType::ty");
         assert_eq!(
             h.star_token().map(|it| (it.kind(), it.text_range())),
             v.star_token().map(|it| (it.kind(), it.text_range())),
@@ -2842,28 +2297,16 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "PtrType::mut_token"
         );
     }
-    assert_eq!(
-        <ast::RangeExpr>::can_cast(handle.kind()),
-        <view::RangeExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::RangeExpr::cast(handle.clone()), view::RangeExpr::cast(node))
-    {
+    assert_eq!(<ast::RangeExpr>::can_cast(handle.kind()), <view::RangeExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::RangeExpr::cast(handle.clone()), view::RangeExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::RangePat>::can_cast(handle.kind()),
-        <view::RangePat<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::RangePat>::can_cast(handle.kind()), <view::RangePat<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::RangePat::cast(handle.clone()), view::RangePat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::RecordExpr>::can_cast(handle.kind()),
-        <view::RecordExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::RecordExpr::cast(handle.clone()), view::RecordExpr::cast(node))
-    {
+    assert_eq!(<ast::RecordExpr>::can_cast(handle.kind()), <view::RecordExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::RecordExpr::cast(handle.clone()), view::RecordExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.path().map(|it| range(it.syntax())),
@@ -2876,13 +2319,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "RecordExpr::record_expr_field_list"
         );
     }
-    assert_eq!(
-        <ast::RecordExprField>::can_cast(handle.kind()),
-        <view::RecordExprField<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::RecordExprField::cast(handle.clone()), view::RecordExprField::cast(node))
-    {
+    assert_eq!(<ast::RecordExprField>::can_cast(handle.kind()), <view::RecordExprField<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::RecordExprField::cast(handle.clone()), view::RecordExprField::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.expr().map(|it| range(it.syntax())),
@@ -2904,14 +2342,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
         <ast::RecordExprFieldList>::can_cast(handle.kind()),
         <view::RecordExprFieldList<'_>>::can_cast(node.kind())
     );
-    if let (Some(h), Some(v)) =
-        (ast::RecordExprFieldList::cast(handle.clone()), view::RecordExprFieldList::cast(node))
+    if let (Some(h), Some(v)) = (ast::RecordExprFieldList::cast(handle.clone()), view::RecordExprFieldList::cast(node))
     {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.fields()
-                .map(|it| range(it.syntax()))
-                .eq(v.fields().map(|it| view_range(it.syntax()))),
+            h.fields().map(|it| range(it.syntax())).eq(v.fields().map(|it| view_range(it.syntax()))),
             "RecordExprFieldList::fields"
         );
         assert_eq!(
@@ -2935,13 +2370,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "RecordExprFieldList::dotdot_token"
         );
     }
-    assert_eq!(
-        <ast::RecordField>::can_cast(handle.kind()),
-        <view::RecordField<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::RecordField::cast(handle.clone()), view::RecordField::cast(node))
-    {
+    assert_eq!(<ast::RecordField>::can_cast(handle.kind()), <view::RecordField<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::RecordField::cast(handle.clone()), view::RecordField::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.default_val().map(|it| range(it.syntax())),
@@ -2953,11 +2383,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             v.mut_restriction().map(|it| view_range(it.syntax())),
             "RecordField::mut_restriction"
         );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "RecordField::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "RecordField::ty");
         assert_eq!(
             h.colon_token().map(|it| (it.kind(), it.text_range())),
             v.colon_token().map(|it| (it.kind(), it.text_range())),
@@ -2974,18 +2400,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "RecordField::unsafe_token"
         );
     }
-    assert_eq!(
-        <ast::RecordFieldList>::can_cast(handle.kind()),
-        <view::RecordFieldList<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::RecordFieldList::cast(handle.clone()), view::RecordFieldList::cast(node))
-    {
+    assert_eq!(<ast::RecordFieldList>::can_cast(handle.kind()), <view::RecordFieldList<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::RecordFieldList::cast(handle.clone()), view::RecordFieldList::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.fields()
-                .map(|it| range(it.syntax()))
-                .eq(v.fields().map(|it| view_range(it.syntax()))),
+            h.fields().map(|it| range(it.syntax())).eq(v.fields().map(|it| view_range(it.syntax()))),
             "RecordFieldList::fields"
         );
         assert_eq!(
@@ -2999,12 +2418,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "RecordFieldList::r_curly_token"
         );
     }
-    assert_eq!(
-        <ast::RecordPat>::can_cast(handle.kind()),
-        <view::RecordPat<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::RecordPat::cast(handle.clone()), view::RecordPat::cast(node))
-    {
+    assert_eq!(<ast::RecordPat>::can_cast(handle.kind()), <view::RecordPat<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::RecordPat::cast(handle.clone()), view::RecordPat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.path().map(|it| range(it.syntax())),
@@ -3017,13 +2432,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "RecordPat::record_pat_field_list"
         );
     }
-    assert_eq!(
-        <ast::RecordPatField>::can_cast(handle.kind()),
-        <view::RecordPatField<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::RecordPatField::cast(handle.clone()), view::RecordPatField::cast(node))
-    {
+    assert_eq!(<ast::RecordPatField>::can_cast(handle.kind()), <view::RecordPatField<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::RecordPatField::cast(handle.clone()), view::RecordPatField::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.name_ref().map(|it| range(it.syntax())),
@@ -3045,14 +2455,10 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
         <ast::RecordPatFieldList>::can_cast(handle.kind()),
         <view::RecordPatFieldList<'_>>::can_cast(node.kind())
     );
-    if let (Some(h), Some(v)) =
-        (ast::RecordPatFieldList::cast(handle.clone()), view::RecordPatFieldList::cast(node))
-    {
+    if let (Some(h), Some(v)) = (ast::RecordPatFieldList::cast(handle.clone()), view::RecordPatFieldList::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.fields()
-                .map(|it| range(it.syntax()))
-                .eq(v.fields().map(|it| view_range(it.syntax()))),
+            h.fields().map(|it| range(it.syntax())).eq(v.fields().map(|it| view_range(it.syntax()))),
             "RecordPatFieldList::fields"
         );
         assert_eq!(
@@ -3071,13 +2477,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "RecordPatFieldList::r_curly_token"
         );
     }
-    assert_eq!(
-        <ast::RecordType>::can_cast(handle.kind()),
-        <view::RecordType<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::RecordType::cast(handle.clone()), view::RecordType::cast(node))
-    {
+    assert_eq!(<ast::RecordType>::can_cast(handle.kind()), <view::RecordType<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::RecordType::cast(handle.clone()), view::RecordType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.record_field_list().map(|it| range(it.syntax())),
@@ -3088,11 +2489,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::RefExpr>::can_cast(handle.kind()), <view::RefExpr<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::RefExpr::cast(handle.clone()), view::RefExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.expr().map(|it| range(it.syntax())),
-            v.expr().map(|it| view_range(it.syntax())),
-            "RefExpr::expr"
-        );
+        assert_eq!(h.expr().map(|it| range(it.syntax())), v.expr().map(|it| view_range(it.syntax())), "RefExpr::expr");
         assert_eq!(
             h.amp_token().map(|it| (it.kind(), it.text_range())),
             v.amp_token().map(|it| (it.kind(), it.text_range())),
@@ -3117,11 +2514,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::RefPat>::can_cast(handle.kind()), <view::RefPat<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::RefPat::cast(handle.clone()), view::RefPat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.pat().map(|it| range(it.syntax())),
-            v.pat().map(|it| view_range(it.syntax())),
-            "RefPat::pat"
-        );
+        assert_eq!(h.pat().map(|it| range(it.syntax())), v.pat().map(|it| view_range(it.syntax())), "RefPat::pat");
         assert_eq!(
             h.amp_token().map(|it| (it.kind(), it.text_range())),
             v.amp_token().map(|it| (it.kind(), it.text_range())),
@@ -3151,11 +2544,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             v.lifetime().map(|it| view_range(it.syntax())),
             "RefType::lifetime"
         );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "RefType::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "RefType::ty");
         assert_eq!(
             h.amp_token().map(|it| (it.kind(), it.text_range())),
             v.amp_token().map(|it| (it.kind(), it.text_range())),
@@ -3193,29 +2582,16 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::RetType>::can_cast(handle.kind()), <view::RetType<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::RetType::cast(handle.clone()), view::RetType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.pat().map(|it| range(it.syntax())),
-            v.pat().map(|it| view_range(it.syntax())),
-            "RetType::pat"
-        );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "RetType::ty"
-        );
+        assert_eq!(h.pat().map(|it| range(it.syntax())), v.pat().map(|it| view_range(it.syntax())), "RetType::pat");
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "RetType::ty");
         assert_eq!(
             h.thin_arrow_token().map(|it| (it.kind(), it.text_range())),
             v.thin_arrow_token().map(|it| (it.kind(), it.text_range())),
             "RetType::thin_arrow_token"
         );
     }
-    assert_eq!(
-        <ast::ReturnExpr>::can_cast(handle.kind()),
-        <view::ReturnExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::ReturnExpr::cast(handle.clone()), view::ReturnExpr::cast(node))
-    {
+    assert_eq!(<ast::ReturnExpr>::can_cast(handle.kind()), <view::ReturnExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ReturnExpr::cast(handle.clone()), view::ReturnExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.expr().map(|it| range(it.syntax())),
@@ -3228,13 +2604,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ReturnExpr::return_token"
         );
     }
-    assert_eq!(
-        <ast::ReturnTypeSyntax>::can_cast(handle.kind()),
-        <view::ReturnTypeSyntax<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::ReturnTypeSyntax::cast(handle.clone()), view::ReturnTypeSyntax::cast(node))
-    {
+    assert_eq!(<ast::ReturnTypeSyntax>::can_cast(handle.kind()), <view::ReturnTypeSyntax<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ReturnTypeSyntax::cast(handle.clone()), view::ReturnTypeSyntax::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.l_paren_token().map(|it| (it.kind(), it.text_range())),
@@ -3252,23 +2623,15 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "ReturnTypeSyntax::dotdot_token"
         );
     }
-    assert_eq!(
-        <ast::SelfParam>::can_cast(handle.kind()),
-        <view::SelfParam<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::SelfParam::cast(handle.clone()), view::SelfParam::cast(node))
-    {
+    assert_eq!(<ast::SelfParam>::can_cast(handle.kind()), <view::SelfParam<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::SelfParam::cast(handle.clone()), view::SelfParam::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.lifetime().map(|it| range(it.syntax())),
             v.lifetime().map(|it| view_range(it.syntax())),
             "SelfParam::lifetime"
         );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "SelfParam::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "SelfParam::ty");
         assert_eq!(
             h.amp_token().map(|it| (it.kind(), it.text_range())),
             v.amp_token().map(|it| (it.kind(), it.text_range())),
@@ -3285,16 +2648,10 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "SelfParam::mut_token"
         );
     }
-    assert_eq!(
-        <ast::SlicePat>::can_cast(handle.kind()),
-        <view::SlicePat<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::SlicePat>::can_cast(handle.kind()), <view::SlicePat<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::SlicePat::cast(handle.clone()), view::SlicePat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert!(
-            h.pats().map(|it| range(it.syntax())).eq(v.pats().map(|it| view_range(it.syntax()))),
-            "SlicePat::pats"
-        );
+        assert!(h.pats().map(|it| range(it.syntax())).eq(v.pats().map(|it| view_range(it.syntax()))), "SlicePat::pats");
         assert_eq!(
             h.l_brack_token().map(|it| (it.kind(), it.text_range())),
             v.l_brack_token().map(|it| (it.kind(), it.text_range())),
@@ -3306,18 +2663,10 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "SlicePat::r_brack_token"
         );
     }
-    assert_eq!(
-        <ast::SliceType>::can_cast(handle.kind()),
-        <view::SliceType<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::SliceType::cast(handle.clone()), view::SliceType::cast(node))
-    {
+    assert_eq!(<ast::SliceType>::can_cast(handle.kind()), <view::SliceType<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::SliceType::cast(handle.clone()), view::SliceType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "SliceType::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "SliceType::ty");
         assert_eq!(
             h.l_brack_token().map(|it| (it.kind(), it.text_range())),
             v.l_brack_token().map(|it| (it.kind(), it.text_range())),
@@ -3329,13 +2678,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "SliceType::r_brack_token"
         );
     }
-    assert_eq!(
-        <ast::SpecClause>::can_cast(handle.kind()),
-        <view::SpecClause<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::SpecClause::cast(handle.clone()), view::SpecClause::cast(node))
-    {
+    assert_eq!(<ast::SpecClause>::can_cast(handle.kind()), <view::SpecClause<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::SpecClause::cast(handle.clone()), view::SpecClause::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
             h.exprs().map(|it| range(it.syntax())).eq(v.exprs().map(|it| view_range(it.syntax()))),
@@ -3367,13 +2711,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "SpecClause::requires_token"
         );
     }
-    assert_eq!(
-        <ast::SourceFile>::can_cast(handle.kind()),
-        <view::SourceFile<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::SourceFile::cast(handle.clone()), view::SourceFile::cast(node))
-    {
+    assert_eq!(<ast::SourceFile>::can_cast(handle.kind()), <view::SourceFile<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::SourceFile::cast(handle.clone()), view::SourceFile::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.frontmatter_token().map(|it| (it.kind(), it.text_range())),
@@ -3389,11 +2728,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::Static>::can_cast(handle.kind()), <view::Static<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::Static::cast(handle.clone()), view::Static::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "Static::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "Static::ty");
         assert_eq!(
             h.colon_token().map(|it| (it.kind(), it.text_range())),
             v.colon_token().map(|it| (it.kind(), it.text_range())),
@@ -3430,16 +2765,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Static::unsafe_token"
         );
     }
-    assert_eq!(
-        <ast::StmtList>::can_cast(handle.kind()),
-        <view::StmtList<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::StmtList>::can_cast(handle.kind()), <view::StmtList<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::StmtList::cast(handle.clone()), view::StmtList::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.statements()
-                .map(|it| range(it.syntax()))
-                .eq(v.statements().map(|it| view_range(it.syntax()))),
+            h.statements().map(|it| range(it.syntax())).eq(v.statements().map(|it| view_range(it.syntax()))),
             "StmtList::statements"
         );
         assert_eq!(
@@ -3477,12 +2807,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Struct::struct_token"
         );
     }
-    assert_eq!(
-        <ast::TokenTree>::can_cast(handle.kind()),
-        <view::TokenTree<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::TokenTree::cast(handle.clone()), view::TokenTree::cast(node))
-    {
+    assert_eq!(<ast::TokenTree>::can_cast(handle.kind()), <view::TokenTree<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::TokenTree::cast(handle.clone()), view::TokenTree::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.l_paren_token().map(|it| (it.kind(), it.text_range())),
@@ -3515,13 +2841,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "TokenTree::r_curly_token"
         );
     }
-    assert_eq!(
-        <ast::TokenTreeMeta>::can_cast(handle.kind()),
-        <view::TokenTreeMeta<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::TokenTreeMeta::cast(handle.clone()), view::TokenTreeMeta::cast(node))
-    {
+    assert_eq!(<ast::TokenTreeMeta>::can_cast(handle.kind()), <view::TokenTreeMeta<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::TokenTreeMeta::cast(handle.clone()), view::TokenTreeMeta::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.path().map(|it| range(it.syntax())),
@@ -3573,13 +2894,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Trait::unsafe_token"
         );
     }
-    assert_eq!(
-        <ast::TryBlockModifier>::can_cast(handle.kind()),
-        <view::TryBlockModifier<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::TryBlockModifier::cast(handle.clone()), view::TryBlockModifier::cast(node))
-    {
+    assert_eq!(<ast::TryBlockModifier>::can_cast(handle.kind()), <view::TryBlockModifier<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::TryBlockModifier::cast(handle.clone()), view::TryBlockModifier::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.ty().map(|it| range(it.syntax())),
@@ -3600,28 +2916,18 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::TryExpr>::can_cast(handle.kind()), <view::TryExpr<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::TryExpr::cast(handle.clone()), view::TryExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.expr().map(|it| range(it.syntax())),
-            v.expr().map(|it| view_range(it.syntax())),
-            "TryExpr::expr"
-        );
+        assert_eq!(h.expr().map(|it| range(it.syntax())), v.expr().map(|it| view_range(it.syntax())), "TryExpr::expr");
         assert_eq!(
             h.question_mark_token().map(|it| (it.kind(), it.text_range())),
             v.question_mark_token().map(|it| (it.kind(), it.text_range())),
             "TryExpr::question_mark_token"
         );
     }
-    assert_eq!(
-        <ast::TupleExpr>::can_cast(handle.kind()),
-        <view::TupleExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::TupleExpr::cast(handle.clone()), view::TupleExpr::cast(node))
-    {
+    assert_eq!(<ast::TupleExpr>::can_cast(handle.kind()), <view::TupleExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::TupleExpr::cast(handle.clone()), view::TupleExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.fields()
-                .map(|it| range(it.syntax()))
-                .eq(v.fields().map(|it| view_range(it.syntax()))),
+            h.fields().map(|it| range(it.syntax())).eq(v.fields().map(|it| view_range(it.syntax()))),
             "TupleExpr::fields"
         );
         assert_eq!(
@@ -3635,37 +2941,21 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "TupleExpr::r_paren_token"
         );
     }
-    assert_eq!(
-        <ast::TupleField>::can_cast(handle.kind()),
-        <view::TupleField<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::TupleField::cast(handle.clone()), view::TupleField::cast(node))
-    {
+    assert_eq!(<ast::TupleField>::can_cast(handle.kind()), <view::TupleField<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::TupleField::cast(handle.clone()), view::TupleField::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.mut_restriction().map(|it| range(it.syntax())),
             v.mut_restriction().map(|it| view_range(it.syntax())),
             "TupleField::mut_restriction"
         );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "TupleField::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "TupleField::ty");
     }
-    assert_eq!(
-        <ast::TupleFieldList>::can_cast(handle.kind()),
-        <view::TupleFieldList<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::TupleFieldList::cast(handle.clone()), view::TupleFieldList::cast(node))
-    {
+    assert_eq!(<ast::TupleFieldList>::can_cast(handle.kind()), <view::TupleFieldList<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::TupleFieldList::cast(handle.clone()), view::TupleFieldList::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.fields()
-                .map(|it| range(it.syntax()))
-                .eq(v.fields().map(|it| view_range(it.syntax()))),
+            h.fields().map(|it| range(it.syntax())).eq(v.fields().map(|it| view_range(it.syntax()))),
             "TupleFieldList::fields"
         );
         assert_eq!(
@@ -3679,16 +2969,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "TupleFieldList::r_paren_token"
         );
     }
-    assert_eq!(
-        <ast::TuplePat>::can_cast(handle.kind()),
-        <view::TuplePat<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::TuplePat>::can_cast(handle.kind()), <view::TuplePat<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::TuplePat::cast(handle.clone()), view::TuplePat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.fields()
-                .map(|it| range(it.syntax()))
-                .eq(v.fields().map(|it| view_range(it.syntax()))),
+            h.fields().map(|it| range(it.syntax())).eq(v.fields().map(|it| view_range(it.syntax()))),
             "TuplePat::fields"
         );
         assert_eq!(
@@ -3702,18 +2987,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "TuplePat::r_paren_token"
         );
     }
-    assert_eq!(
-        <ast::TupleStructPat>::can_cast(handle.kind()),
-        <view::TupleStructPat<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::TupleStructPat::cast(handle.clone()), view::TupleStructPat::cast(node))
-    {
+    assert_eq!(<ast::TupleStructPat>::can_cast(handle.kind()), <view::TupleStructPat<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::TupleStructPat::cast(handle.clone()), view::TupleStructPat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.fields()
-                .map(|it| range(it.syntax()))
-                .eq(v.fields().map(|it| view_range(it.syntax()))),
+            h.fields().map(|it| range(it.syntax())).eq(v.fields().map(|it| view_range(it.syntax()))),
             "TupleStructPat::fields"
         );
         assert_eq!(
@@ -3732,17 +3010,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "TupleStructPat::r_paren_token"
         );
     }
-    assert_eq!(
-        <ast::TupleType>::can_cast(handle.kind()),
-        <view::TupleType<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::TupleType::cast(handle.clone()), view::TupleType::cast(node))
-    {
+    assert_eq!(<ast::TupleType>::can_cast(handle.kind()), <view::TupleType<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::TupleType::cast(handle.clone()), view::TupleType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.fields()
-                .map(|it| range(it.syntax()))
-                .eq(v.fields().map(|it| view_range(it.syntax()))),
+            h.fields().map(|it| range(it.syntax())).eq(v.fields().map(|it| view_range(it.syntax()))),
             "TupleType::fields"
         );
         assert_eq!(
@@ -3756,18 +3028,10 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "TupleType::r_paren_token"
         );
     }
-    assert_eq!(
-        <ast::TypeAlias>::can_cast(handle.kind()),
-        <view::TypeAlias<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::TypeAlias::cast(handle.clone()), view::TypeAlias::cast(node))
-    {
+    assert_eq!(<ast::TypeAlias>::can_cast(handle.kind()), <view::TypeAlias<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::TypeAlias::cast(handle.clone()), view::TypeAlias::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "TypeAlias::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "TypeAlias::ty");
         assert_eq!(
             h.semicolon_token().map(|it| (it.kind(), it.text_range())),
             v.semicolon_token().map(|it| (it.kind(), it.text_range())),
@@ -3789,24 +3053,15 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "TypeAlias::type_token"
         );
     }
-    assert_eq!(
-        <ast::TypeAnchor>::can_cast(handle.kind()),
-        <view::TypeAnchor<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::TypeAnchor::cast(handle.clone()), view::TypeAnchor::cast(node))
-    {
+    assert_eq!(<ast::TypeAnchor>::can_cast(handle.kind()), <view::TypeAnchor<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::TypeAnchor::cast(handle.clone()), view::TypeAnchor::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.path_type().map(|it| range(it.syntax())),
             v.path_type().map(|it| view_range(it.syntax())),
             "TypeAnchor::path_type"
         );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "TypeAnchor::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "TypeAnchor::ty");
         assert_eq!(
             h.l_angle_token().map(|it| (it.kind(), it.text_range())),
             v.l_angle_token().map(|it| (it.kind(), it.text_range())),
@@ -3826,18 +3081,10 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::TypeArg>::can_cast(handle.kind()), <view::TypeArg<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::TypeArg::cast(handle.clone()), view::TypeArg::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "TypeArg::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "TypeArg::ty");
     }
-    assert_eq!(
-        <ast::TypeBound>::can_cast(handle.kind()),
-        <view::TypeBound<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::TypeBound::cast(handle.clone()), view::TypeBound::cast(node))
-    {
+    assert_eq!(<ast::TypeBound>::can_cast(handle.kind()), <view::TypeBound<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::TypeBound::cast(handle.clone()), view::TypeBound::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.for_binder().map(|it| range(it.syntax())),
@@ -3849,11 +3096,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             v.lifetime().map(|it| view_range(it.syntax())),
             "TypeBound::lifetime"
         );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "TypeBound::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "TypeBound::ty");
         assert_eq!(
             h.use_bound_generic_args().map(|it| range(it.syntax())),
             v.use_bound_generic_args().map(|it| view_range(it.syntax())),
@@ -3900,27 +3143,16 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "TypeBound::tilde_token"
         );
     }
-    assert_eq!(
-        <ast::TypeBoundList>::can_cast(handle.kind()),
-        <view::TypeBoundList<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::TypeBoundList::cast(handle.clone()), view::TypeBoundList::cast(node))
-    {
+    assert_eq!(<ast::TypeBoundList>::can_cast(handle.kind()), <view::TypeBoundList<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::TypeBoundList::cast(handle.clone()), view::TypeBoundList::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.bounds()
-                .map(|it| range(it.syntax()))
-                .eq(v.bounds().map(|it| view_range(it.syntax()))),
+            h.bounds().map(|it| range(it.syntax())).eq(v.bounds().map(|it| view_range(it.syntax()))),
             "TypeBoundList::bounds"
         );
     }
-    assert_eq!(
-        <ast::TypeParam>::can_cast(handle.kind()),
-        <view::TypeParam<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::TypeParam::cast(handle.clone()), view::TypeParam::cast(node))
-    {
+    assert_eq!(<ast::TypeParam>::can_cast(handle.kind()), <view::TypeParam<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::TypeParam::cast(handle.clone()), view::TypeParam::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.default_type().map(|it| range(it.syntax())),
@@ -3933,13 +3165,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "TypeParam::eq_token"
         );
     }
-    assert_eq!(
-        <ast::UnderscoreExpr>::can_cast(handle.kind()),
-        <view::UnderscoreExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::UnderscoreExpr::cast(handle.clone()), view::UnderscoreExpr::cast(node))
-    {
+    assert_eq!(<ast::UnderscoreExpr>::can_cast(handle.kind()), <view::UnderscoreExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::UnderscoreExpr::cast(handle.clone()), view::UnderscoreExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.underscore_token().map(|it| (it.kind(), it.text_range())),
@@ -3961,12 +3188,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Union::union_token"
         );
     }
-    assert_eq!(
-        <ast::UnionType>::can_cast(handle.kind()),
-        <view::UnionType<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::UnionType::cast(handle.clone()), view::UnionType::cast(node))
-    {
+    assert_eq!(<ast::UnionType>::can_cast(handle.kind()), <view::UnionType<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::UnionType::cast(handle.clone()), view::UnionType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
             h.types().map(|it| range(it.syntax())).eq(v.types().map(|it| view_range(it.syntax()))),
@@ -4027,13 +3250,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "UnsafeBinderCastExpr::wrap_binder_token"
         );
     }
-    assert_eq!(
-        <ast::UnsafeBinderType>::can_cast(handle.kind()),
-        <view::UnsafeBinderType<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::UnsafeBinderType::cast(handle.clone()), view::UnsafeBinderType::cast(node))
-    {
+    assert_eq!(<ast::UnsafeBinderType>::can_cast(handle.kind()), <view::UnsafeBinderType<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::UnsafeBinderType::cast(handle.clone()), view::UnsafeBinderType::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.generic_param_list().map(|it| range(it.syntax())),
@@ -4051,13 +3269,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "UnsafeBinderType::unsafe_token"
         );
     }
-    assert_eq!(
-        <ast::UnsafeMeta>::can_cast(handle.kind()),
-        <view::UnsafeMeta<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::UnsafeMeta::cast(handle.clone()), view::UnsafeMeta::cast(node))
-    {
+    assert_eq!(<ast::UnsafeMeta>::can_cast(handle.kind()), <view::UnsafeMeta<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::UnsafeMeta::cast(handle.clone()), view::UnsafeMeta::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.meta().map(|it| range(it.syntax())),
@@ -4103,8 +3316,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
         <ast::UseBoundGenericArgs>::can_cast(handle.kind()),
         <view::UseBoundGenericArgs<'_>>::can_cast(node.kind())
     );
-    if let (Some(h), Some(v)) =
-        (ast::UseBoundGenericArgs::cast(handle.clone()), view::UseBoundGenericArgs::cast(node))
+    if let (Some(h), Some(v)) = (ast::UseBoundGenericArgs::cast(handle.clone()), view::UseBoundGenericArgs::cast(node))
     {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
@@ -4127,11 +3339,7 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     assert_eq!(<ast::UseTree>::can_cast(handle.kind()), <view::UseTree<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::UseTree::cast(handle.clone()), view::UseTree::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.path().map(|it| range(it.syntax())),
-            v.path().map(|it| view_range(it.syntax())),
-            "UseTree::path"
-        );
+        assert_eq!(h.path().map(|it| range(it.syntax())), v.path().map(|it| view_range(it.syntax())), "UseTree::path");
         assert_eq!(
             h.rename().map(|it| range(it.syntax())),
             v.rename().map(|it| view_range(it.syntax())),
@@ -4153,18 +3361,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "UseTree::coloncolon_token"
         );
     }
-    assert_eq!(
-        <ast::UseTreeList>::can_cast(handle.kind()),
-        <view::UseTreeList<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::UseTreeList::cast(handle.clone()), view::UseTreeList::cast(node))
-    {
+    assert_eq!(<ast::UseTreeList>::can_cast(handle.kind()), <view::UseTreeList<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::UseTreeList::cast(handle.clone()), view::UseTreeList::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.use_trees()
-                .map(|it| range(it.syntax()))
-                .eq(v.use_trees().map(|it| view_range(it.syntax()))),
+            h.use_trees().map(|it| range(it.syntax())).eq(v.use_trees().map(|it| view_range(it.syntax()))),
             "UseTreeList::use_trees"
         );
         assert_eq!(
@@ -4202,18 +3403,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Variant::underscore_token"
         );
     }
-    assert_eq!(
-        <ast::VariantList>::can_cast(handle.kind()),
-        <view::VariantList<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::VariantList::cast(handle.clone()), view::VariantList::cast(node))
-    {
+    assert_eq!(<ast::VariantList>::can_cast(handle.kind()), <view::VariantList<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::VariantList::cast(handle.clone()), view::VariantList::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.variants()
-                .map(|it| range(it.syntax()))
-                .eq(v.variants().map(|it| view_range(it.syntax()))),
+            h.variants().map(|it| range(it.syntax())).eq(v.variants().map(|it| view_range(it.syntax()))),
             "VariantList::variants"
         );
         assert_eq!(
@@ -4227,13 +3421,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "VariantList::r_curly_token"
         );
     }
-    assert_eq!(
-        <ast::Visibility>::can_cast(handle.kind()),
-        <view::Visibility<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::Visibility::cast(handle.clone()), view::Visibility::cast(node))
-    {
+    assert_eq!(<ast::Visibility>::can_cast(handle.kind()), <view::Visibility<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::Visibility::cast(handle.clone()), view::Visibility::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.visibility_inner().map(|it| range(it.syntax())),
@@ -4246,13 +3435,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Visibility::pub_token"
         );
     }
-    assert_eq!(
-        <ast::VisibilityInner>::can_cast(handle.kind()),
-        <view::VisibilityInner<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::VisibilityInner::cast(handle.clone()), view::VisibilityInner::cast(node))
-    {
+    assert_eq!(<ast::VisibilityInner>::can_cast(handle.kind()), <view::VisibilityInner<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::VisibilityInner::cast(handle.clone()), view::VisibilityInner::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.path().map(|it| range(it.syntax())),
@@ -4275,18 +3459,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "VisibilityInner::in_token"
         );
     }
-    assert_eq!(
-        <ast::WhereClause>::can_cast(handle.kind()),
-        <view::WhereClause<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::WhereClause::cast(handle.clone()), view::WhereClause::cast(node))
-    {
+    assert_eq!(<ast::WhereClause>::can_cast(handle.kind()), <view::WhereClause<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::WhereClause::cast(handle.clone()), view::WhereClause::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.predicates()
-                .map(|it| range(it.syntax()))
-                .eq(v.predicates().map(|it| view_range(it.syntax()))),
+            h.predicates().map(|it| range(it.syntax())).eq(v.predicates().map(|it| view_range(it.syntax()))),
             "WhereClause::predicates"
         );
         assert_eq!(
@@ -4295,12 +3472,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "WhereClause::where_token"
         );
     }
-    assert_eq!(
-        <ast::WherePred>::can_cast(handle.kind()),
-        <view::WherePred<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::WherePred::cast(handle.clone()), view::WherePred::cast(node))
-    {
+    assert_eq!(<ast::WherePred>::can_cast(handle.kind()), <view::WherePred<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::WherePred::cast(handle.clone()), view::WherePred::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.for_binder().map(|it| range(it.syntax())),
@@ -4312,23 +3485,13 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             v.lifetime().map(|it| view_range(it.syntax())),
             "WherePred::lifetime"
         );
-        assert_eq!(
-            h.ty().map(|it| range(it.syntax())),
-            v.ty().map(|it| view_range(it.syntax())),
-            "WherePred::ty"
-        );
+        assert_eq!(h.ty().map(|it| range(it.syntax())), v.ty().map(|it| view_range(it.syntax())), "WherePred::ty");
     }
-    assert_eq!(
-        <ast::WhileExpr>::can_cast(handle.kind()),
-        <view::WhileExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::WhileExpr::cast(handle.clone()), view::WhileExpr::cast(node))
-    {
+    assert_eq!(<ast::WhileExpr>::can_cast(handle.kind()), <view::WhileExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::WhileExpr::cast(handle.clone()), view::WhileExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert!(
-            h.spec_clauses()
-                .map(|it| range(it.syntax()))
-                .eq(v.spec_clauses().map(|it| view_range(it.syntax()))),
+            h.spec_clauses().map(|it| range(it.syntax())).eq(v.spec_clauses().map(|it| view_range(it.syntax()))),
             "WhileExpr::spec_clauses"
         );
         assert_eq!(
@@ -4337,13 +3500,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "WhileExpr::while_token"
         );
     }
-    assert_eq!(
-        <ast::WildcardPat>::can_cast(handle.kind()),
-        <view::WildcardPat<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::WildcardPat::cast(handle.clone()), view::WildcardPat::cast(node))
-    {
+    assert_eq!(<ast::WildcardPat>::can_cast(handle.kind()), <view::WildcardPat<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::WildcardPat::cast(handle.clone()), view::WildcardPat::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.underscore_token().map(|it| (it.kind(), it.text_range())),
@@ -4351,17 +3509,10 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "WildcardPat::underscore_token"
         );
     }
-    assert_eq!(
-        <ast::YeetExpr>::can_cast(handle.kind()),
-        <view::YeetExpr<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::YeetExpr>::can_cast(handle.kind()), <view::YeetExpr<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::YeetExpr::cast(handle.clone()), view::YeetExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
-        assert_eq!(
-            h.expr().map(|it| range(it.syntax())),
-            v.expr().map(|it| view_range(it.syntax())),
-            "YeetExpr::expr"
-        );
+        assert_eq!(h.expr().map(|it| range(it.syntax())), v.expr().map(|it| view_range(it.syntax())), "YeetExpr::expr");
         assert_eq!(
             h.do_token().map(|it| (it.kind(), it.text_range())),
             v.do_token().map(|it| (it.kind(), it.text_range())),
@@ -4373,12 +3524,8 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "YeetExpr::yeet_token"
         );
     }
-    assert_eq!(
-        <ast::YieldExpr>::can_cast(handle.kind()),
-        <view::YieldExpr<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::YieldExpr::cast(handle.clone()), view::YieldExpr::cast(node))
-    {
+    assert_eq!(<ast::YieldExpr>::can_cast(handle.kind()), <view::YieldExpr<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::YieldExpr::cast(handle.clone()), view::YieldExpr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
         assert_eq!(
             h.expr().map(|it| range(it.syntax())),
@@ -4399,76 +3546,40 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
     if let (Some(h), Some(v)) = (ast::AnyAttr::cast(handle.clone()), view::AnyAttr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::AsmOperand>::can_cast(handle.kind()),
-        <view::AsmOperand<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AsmOperand::cast(handle.clone()), view::AsmOperand::cast(node))
-    {
+    assert_eq!(<ast::AsmOperand>::can_cast(handle.kind()), <view::AsmOperand<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AsmOperand::cast(handle.clone()), view::AsmOperand::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::AsmPiece>::can_cast(handle.kind()),
-        <view::AsmPiece<'_>>::can_cast(node.kind())
-    );
+    assert_eq!(<ast::AsmPiece>::can_cast(handle.kind()), <view::AsmPiece<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::AsmPiece::cast(handle.clone()), view::AsmPiece::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::AssocItem>::can_cast(handle.kind()),
-        <view::AssocItem<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::AssocItem::cast(handle.clone()), view::AssocItem::cast(node))
-    {
+    assert_eq!(<ast::AssocItem>::can_cast(handle.kind()), <view::AssocItem<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AssocItem::cast(handle.clone()), view::AssocItem::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::CfgPredicate>::can_cast(handle.kind()),
-        <view::CfgPredicate<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::CfgPredicate::cast(handle.clone()), view::CfgPredicate::cast(node))
-    {
+    assert_eq!(<ast::CfgPredicate>::can_cast(handle.kind()), <view::CfgPredicate<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::CfgPredicate::cast(handle.clone()), view::CfgPredicate::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
     assert_eq!(<ast::Expr>::can_cast(handle.kind()), <view::Expr<'_>>::can_cast(node.kind()));
     if let (Some(h), Some(v)) = (ast::Expr::cast(handle.clone()), view::Expr::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::ExternItem>::can_cast(handle.kind()),
-        <view::ExternItem<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::ExternItem::cast(handle.clone()), view::ExternItem::cast(node))
-    {
+    assert_eq!(<ast::ExternItem>::can_cast(handle.kind()), <view::ExternItem<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::ExternItem::cast(handle.clone()), view::ExternItem::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::FieldList>::can_cast(handle.kind()),
-        <view::FieldList<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) = (ast::FieldList::cast(handle.clone()), view::FieldList::cast(node))
-    {
+    assert_eq!(<ast::FieldList>::can_cast(handle.kind()), <view::FieldList<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::FieldList::cast(handle.clone()), view::FieldList::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::GenericArg>::can_cast(handle.kind()),
-        <view::GenericArg<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::GenericArg::cast(handle.clone()), view::GenericArg::cast(node))
-    {
+    assert_eq!(<ast::GenericArg>::can_cast(handle.kind()), <view::GenericArg<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::GenericArg::cast(handle.clone()), view::GenericArg::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::GenericParam>::can_cast(handle.kind()),
-        <view::GenericParam<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::GenericParam::cast(handle.clone()), view::GenericParam::cast(node))
-    {
+    assert_eq!(<ast::GenericParam>::can_cast(handle.kind()), <view::GenericParam<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::GenericParam::cast(handle.clone()), view::GenericParam::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
     assert_eq!(<ast::Item>::can_cast(handle.kind()), <view::Item<'_>>::can_cast(node.kind()));
@@ -4495,99 +3606,51 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
         <ast::UseBoundGenericArg>::can_cast(handle.kind()),
         <view::UseBoundGenericArg<'_>>::can_cast(node.kind())
     );
-    if let (Some(h), Some(v)) =
-        (ast::UseBoundGenericArg::cast(handle.clone()), view::UseBoundGenericArg::cast(node))
-    {
+    if let (Some(h), Some(v)) = (ast::UseBoundGenericArg::cast(handle.clone()), view::UseBoundGenericArg::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::VariantDef>::can_cast(handle.kind()),
-        <view::VariantDef<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::VariantDef::cast(handle.clone()), view::VariantDef::cast(node))
-    {
+    assert_eq!(<ast::VariantDef>::can_cast(handle.kind()), <view::VariantDef<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::VariantDef::cast(handle.clone()), view::VariantDef::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::AnyHasArgList>::can_cast(handle.kind()),
-        <view::AnyHasArgList<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AnyHasArgList::cast(handle.clone()), view::AnyHasArgList::cast(node))
-    {
+    assert_eq!(<ast::AnyHasArgList>::can_cast(handle.kind()), <view::AnyHasArgList<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AnyHasArgList::cast(handle.clone()), view::AnyHasArgList::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::AnyHasAttrs>::can_cast(handle.kind()),
-        <view::AnyHasAttrs<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AnyHasAttrs::cast(handle.clone()), view::AnyHasAttrs::cast(node))
-    {
+    assert_eq!(<ast::AnyHasAttrs>::can_cast(handle.kind()), <view::AnyHasAttrs<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AnyHasAttrs::cast(handle.clone()), view::AnyHasAttrs::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::AnyHasGenericArgs>::can_cast(handle.kind()),
-        <view::AnyHasGenericArgs<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AnyHasGenericArgs::cast(handle.clone()), view::AnyHasGenericArgs::cast(node))
-    {
+    assert_eq!(<ast::AnyHasGenericArgs>::can_cast(handle.kind()), <view::AnyHasGenericArgs<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AnyHasGenericArgs::cast(handle.clone()), view::AnyHasGenericArgs::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
     assert_eq!(
         <ast::AnyHasGenericParams>::can_cast(handle.kind()),
         <view::AnyHasGenericParams<'_>>::can_cast(node.kind())
     );
-    if let (Some(h), Some(v)) =
-        (ast::AnyHasGenericParams::cast(handle.clone()), view::AnyHasGenericParams::cast(node))
+    if let (Some(h), Some(v)) = (ast::AnyHasGenericParams::cast(handle.clone()), view::AnyHasGenericParams::cast(node))
     {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::AnyHasLoopBody>::can_cast(handle.kind()),
-        <view::AnyHasLoopBody<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AnyHasLoopBody::cast(handle.clone()), view::AnyHasLoopBody::cast(node))
-    {
+    assert_eq!(<ast::AnyHasLoopBody>::can_cast(handle.kind()), <view::AnyHasLoopBody<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AnyHasLoopBody::cast(handle.clone()), view::AnyHasLoopBody::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::AnyHasModuleItem>::can_cast(handle.kind()),
-        <view::AnyHasModuleItem<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AnyHasModuleItem::cast(handle.clone()), view::AnyHasModuleItem::cast(node))
-    {
+    assert_eq!(<ast::AnyHasModuleItem>::can_cast(handle.kind()), <view::AnyHasModuleItem<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AnyHasModuleItem::cast(handle.clone()), view::AnyHasModuleItem::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::AnyHasName>::can_cast(handle.kind()),
-        <view::AnyHasName<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AnyHasName::cast(handle.clone()), view::AnyHasName::cast(node))
-    {
+    assert_eq!(<ast::AnyHasName>::can_cast(handle.kind()), <view::AnyHasName<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AnyHasName::cast(handle.clone()), view::AnyHasName::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::AnyHasTypeBounds>::can_cast(handle.kind()),
-        <view::AnyHasTypeBounds<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AnyHasTypeBounds::cast(handle.clone()), view::AnyHasTypeBounds::cast(node))
-    {
+    assert_eq!(<ast::AnyHasTypeBounds>::can_cast(handle.kind()), <view::AnyHasTypeBounds<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AnyHasTypeBounds::cast(handle.clone()), view::AnyHasTypeBounds::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
-    assert_eq!(
-        <ast::AnyHasVisibility>::can_cast(handle.kind()),
-        <view::AnyHasVisibility<'_>>::can_cast(node.kind())
-    );
-    if let (Some(h), Some(v)) =
-        (ast::AnyHasVisibility::cast(handle.clone()), view::AnyHasVisibility::cast(node))
-    {
+    assert_eq!(<ast::AnyHasVisibility>::can_cast(handle.kind()), <view::AnyHasVisibility<'_>>::can_cast(node.kind()));
+    if let (Some(h), Some(v)) = (ast::AnyHasVisibility::cast(handle.clone()), view::AnyHasVisibility::cast(node)) {
         assert_eq!(range(h.syntax()), view_range(v.syntax()));
     }
 }

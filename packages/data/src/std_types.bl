@@ -10,8 +10,8 @@
 
 extern crate std;
 
-use core::alloc::Allocator;
 use self::std::{borrow::ToOwned, string::String as StdString, vec::Vec as StdVec};
+use core::alloc::Allocator;
 
 use crate::{Cursor, FromValue, ShapeError};
 
@@ -34,12 +34,12 @@ impl<A: Allocator + Clone, T: FromValue<A>> FromValue<A> for StdVec<T> {
 
 #[cfg(unix)]
 mod path {
-    use core::alloc::Allocator;
     use super::std::{
         ffi::OsStr,
         os::unix::ffi::OsStrExt,
         path::{Path, PathBuf},
     };
+    use core::alloc::Allocator;
 
     use crate::{Cursor, FromValue, Kind, ShapeError, Value};
 
@@ -49,8 +49,9 @@ mod path {
             match c.value() {
                 Value::Text(text) => Ok(PathBuf::from(text.as_str())),
                 Value::Bytes(bytes) => Ok(PathBuf::from(OsStr::from_bytes(bytes.as_slice()))),
-                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-                | Value::List(_) | Value::Map(_) => Err(c.expected(Kind::Text)),
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::List(_) | Value::Map(_) => {
+                    Err(c.expected(Kind::Text))
+                }
             }
         }
     }
@@ -60,7 +61,10 @@ mod path {
 mod tests {
     use super::{StdString, StdVec, std::string::ToString};
     use crate::test_support::{err, ok};
-    use crate::{Cursor, Value, tests::{Heap, heap}};
+    use crate::{
+        Cursor, Value,
+        tests::{Heap, heap},
+    };
     #[cfg(unix)]
     use crate::{Kind, Shape};
 

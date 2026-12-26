@@ -13,7 +13,7 @@
 use core::cell::Cell;
 use std::thread_local;
 
-use blaze_mem::{frame, Tag};
+use blaze_mem::{Tag, frame};
 
 thread_local! {
     /// The tag the thread's trees count against while [`charging`] runs.
@@ -50,7 +50,7 @@ pub(super) fn charging<R>(tag: Tag, f: impl FnOnce() -> R) -> R {
 mod tests {
     use std::{boxed::Box, vec::Vec};
 
-    use blaze_mem::{frame, tag, Tag};
+    use blaze_mem::{Tag, frame, tag};
 
     use crate::{FlatTreeBuilder, SyntaxKind};
 
@@ -86,11 +86,7 @@ mod tests {
             let text = live(tag) - made;
             drop(probe);
             assert!(text >= 2000, "the text kept in the tag");
-            assert_eq!(
-                made,
-                before + size + text,
-                "the block's and the text's bytes, added as they were made"
-            );
+            assert_eq!(made, before + size + text, "the block's and the text's bytes, added as they were made");
             drop(tree);
             live(tag)
         });

@@ -33,13 +33,13 @@
 
 #[cfg(blaze_check)]
 use blaze_check::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::alloc::Allocator;
 #[cfg(not(blaze_check))]
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-use core::alloc::Allocator;
 use core::{fmt, ptr::NonNull};
 
-use blaze_own::Vec;
 use blaze_int::idx;
+use blaze_own::Vec;
 
 /// A planted bug for the pool model's controls (rule 53).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,7 +67,11 @@ pub struct RingFull {
 
 impl fmt::Display for RingFull {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "blaze_work_queue::ring: a task ended into a batch ring past its capacity {} (the batch refuses a spawn past it; rule bounded-progress)", self.capacity)
+        write!(
+            f,
+            "blaze_work_queue::ring: a task ended into a batch ring past its capacity {} (the batch refuses a spawn past it; rule bounded-progress)",
+            self.capacity
+        )
     }
 }
 
@@ -182,7 +186,13 @@ impl<H> RingEnd<H> {
 /// # Safety
 ///
 /// `ring`, when `Some`, came from a ring that is alive (its batch has not finished this task).
-pub unsafe fn end_task<H>(ring: Option<RingEnd<H>>, item: NonNull<H>, plant: PoolPlant, finish: impl FnOnce(), count: impl FnOnce()) {
+pub unsafe fn end_task<H>(
+    ring: Option<RingEnd<H>>,
+    item: NonNull<H>,
+    plant: PoolPlant,
+    finish: impl FnOnce(),
+    count: impl FnOnce(),
+) {
     if plant == PoolPlant::WakeBeforeRingPush {
         finish();
         count();
@@ -227,13 +237,21 @@ mod tests {
         // SAFETY: as above.
         unsafe { end.push(NonNull::from(&items[0])) }.expect("room for the second");
         // SAFETY: as above.
-        assert_eq!(unsafe { end.push(NonNull::from(&items[2])) }, Err(RingFull { capacity: 2 }), "a push past the capacity was taken");
+        assert_eq!(
+            unsafe { end.push(NonNull::from(&items[2])) },
+            Err(RingFull { capacity: 2 }),
+            "a push past the capacity was taken"
+        );
         assert!(ring.next(&mut read, |_| false).is_none(), "a slot whose task is not done was given");
         assert_eq!(read, 0, "a slot whose task is not done was passed");
         let first = ring.next(&mut read, done).expect("the first end");
         let second = ring.next(&mut read, done).expect("the second end");
         // SAFETY: pointers into `items`, alive.
-        assert_eq!(unsafe { (*first.as_ptr(), *second.as_ptr()) }, (20, 10), "ends are given in the order they were pushed");
+        assert_eq!(
+            unsafe { (*first.as_ptr(), *second.as_ptr()) },
+            (20, 10),
+            "ends are given in the order they were pushed"
+        );
         assert!(ring.next(&mut read, done).is_none(), "a ring gave more than was pushed");
         assert_eq!(ring.capacity(), 2);
     }

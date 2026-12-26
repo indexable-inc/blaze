@@ -18,12 +18,11 @@ use super::{
 use crate::{Errno, Fd};
 
 pub use crate::linux_net_abi::{
-    AF_XDP, SOCK_RAW, SOL_XDP, SockaddrXdp, XDP_COPY, XDP_MMAP_OFFSETS, XDP_PGOFF_RX_RING,
-    XDP_PGOFF_TX_RING, XDP_PKT_CONTD, XDP_RING_NEED_WAKEUP, XDP_RX_RING, XDP_SHARED_UMEM,
-    XDP_STATISTICS, XDP_TX_METADATA, XDP_TX_RING, XDP_UMEM_COMPLETION_RING, XDP_UMEM_FILL_RING,
-    XDP_UMEM_PGOFF_COMPLETION_RING, XDP_UMEM_PGOFF_FILL_RING, XDP_UMEM_REG,
-    XDP_UMEM_TX_METADATA_LEN, XDP_UMEM_TX_SW_CSUM, XDP_UMEM_UNALIGNED_CHUNK_FLAG,
-    XDP_USE_NEED_WAKEUP, XDP_USE_SG, XDP_ZEROCOPY, XDP_OPTIONS, XdpDesc, XdpMmapOffsets,
+    AF_XDP, SOCK_RAW, SOL_XDP, SockaddrXdp, XDP_COPY, XDP_MMAP_OFFSETS, XDP_OPTIONS, XDP_PGOFF_RX_RING,
+    XDP_PGOFF_TX_RING, XDP_PKT_CONTD, XDP_RING_NEED_WAKEUP, XDP_RX_RING, XDP_SHARED_UMEM, XDP_STATISTICS,
+    XDP_TX_METADATA, XDP_TX_RING, XDP_UMEM_COMPLETION_RING, XDP_UMEM_FILL_RING, XDP_UMEM_PGOFF_COMPLETION_RING,
+    XDP_UMEM_PGOFF_FILL_RING, XDP_UMEM_REG, XDP_UMEM_TX_METADATA_LEN, XDP_UMEM_TX_SW_CSUM,
+    XDP_UMEM_UNALIGNED_CHUNK_FLAG, XDP_USE_NEED_WAKEUP, XDP_USE_SG, XDP_ZEROCOPY, XdpDesc, XdpMmapOffsets,
     XdpRingOffset, XdpUmemReg,
 };
 
@@ -77,20 +76,14 @@ pub unsafe fn setsockopt_xdp(socket: Fd, opt: XdpSockOpt<'_>) -> Result<(), Errn
         }
         XdpSockOpt::UmemCompletionRing(n) => {
             count_word = n;
-            (
-                XDP_UMEM_COMPLETION_RING,
-                core::ptr::addr_of!(count_word).expose_provenance(),
-                size_of::<u32>(),
-            )
+            (XDP_UMEM_COMPLETION_RING, core::ptr::addr_of!(count_word).expose_provenance(), size_of::<u32>())
         }
     };
     // SAFETY: `ptr` names exactly `len` initialized bytes (u32 or padding-free XdpUmemReg) for the
     // duration of the syscall; for `UmemReg`, the caller guarantees the registered UMEM slab
     // remains live and synchronized through the last kernel or device access.
-    raw::check(unsafe {
-        raw::syscall5(nr::SETSOCKOPT, arg(socket), raw::signed(SOL_XDP), raw::signed(name), ptr, len)
-    })
-    .map(|_| ())
+    raw::check(unsafe { raw::syscall5(nr::SETSOCKOPT, arg(socket), raw::signed(SOL_XDP), raw::signed(name), ptr, len) })
+        .map(|_| ())
 }
 
 /// `getsockopt(socket, SOL_XDP, XDP_MMAP_OFFSETS, ...)`: reads the kernel's ring offsets for
@@ -122,12 +115,7 @@ pub fn getsockopt_xdp_mmap_offsets(socket: Fd) -> Result<XdpMmapOffsets, Errno> 
 pub fn bind_xdp(socket: Fd, addr: &SockaddrXdp) -> Result<(), Errno> {
     // SAFETY: `addr` points to `size_of::<SockaddrXdp>()` live initialized bytes read by the kernel.
     raw::check(unsafe {
-        raw::syscall3(
-            nr::BIND,
-            arg(socket),
-            core::ptr::from_ref(addr).expose_provenance(),
-            size_of::<SockaddrXdp>(),
-        )
+        raw::syscall3(nr::BIND, arg(socket), core::ptr::from_ref(addr).expose_provenance(), size_of::<SockaddrXdp>())
     })
     .map(|_| ())
 }
@@ -151,16 +139,7 @@ pub unsafe fn mmap_xdp_ring(socket: Fd, len: usize, pgoff: u64) -> Result<NonNul
     }
     // SAFETY: `hint` is `None` so the kernel chooses a fresh non-overlapping mapping of `socket`
     // at ring offset `pgoff`; the caller upholds shared-ring atomic synchronization and `munmap`.
-    unsafe {
-        mmap(
-            None,
-            len,
-            Prot::READ | Prot::WRITE,
-            MapFlags::SHARED | MapFlags::POPULATE,
-            Some(socket),
-            pgoff,
-        )
-    }
+    unsafe { mmap(None, len, Prot::READ | Prot::WRITE, MapFlags::SHARED | MapFlags::POPULATE, Some(socket), pgoff) }
 }
 
 /// Runtime kernel probe: returns `true` if `socket(AF_XDP, SOCK_RAW | SOCK_CLOEXEC, 0)` succeeds

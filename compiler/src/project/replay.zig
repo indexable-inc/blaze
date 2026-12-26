@@ -160,7 +160,7 @@ pub const Replay = struct {
             store: host.images.Store,
 
             pub fn image(s: @This(), units: []const Unit, index: usize, before: host.Cache.Before) !?host.Image {
-                return s.store.image(s.a, units, index, before.keys[index], before.outputs);
+                return s.store.image(s.a, units, index, before.keys[index], before.outputs, .{});
             }
 
             pub fn answers(s: @This(), _: []const Unit, _: usize, asks: [32]u8, _: host.Cache.Before) !?[32]u8 {

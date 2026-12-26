@@ -15,15 +15,17 @@ fn a_leaf_reaches_its_parent_and_sibling() {
     let right = tree.add(leaf()).unwrap();
     tree[root].children = Some([left, right]);
 
-    let removed = tree.keep([left], |node, link| {
-        if let Some(parent) = node.parent {
-            link(parent);
-        }
-        if let Some([a, b]) = node.children {
-            link(a);
-            link(b);
-        }
-    }).unwrap();
+    let removed = tree
+        .keep([left], |node, link| {
+            if let Some(parent) = node.parent {
+                link(parent);
+            }
+            if let Some([a, b]) = node.children {
+                link(a);
+                link(b);
+            }
+        })
+        .unwrap();
     assert_eq!(removed, 0);
     assert_eq!(tree[tree[left].parent.unwrap()].children, Some([left, right]));
     assert_eq!(tree[right].parent, Some(root));

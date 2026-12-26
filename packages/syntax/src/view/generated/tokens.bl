@@ -2,8 +2,7 @@
 
 use crate::{
     SyntaxKind::{
-        self, BYTE, BYTE_STRING, CHAR, COMMENT, C_STRING, FLOAT_NUMBER, IDENT, INT_NUMBER, STRING,
-        WHITESPACE,
+        self, BYTE, BYTE_STRING, C_STRING, CHAR, COMMENT, FLOAT_NUMBER, IDENT, INT_NUMBER, STRING, WHITESPACE,
     },
     view::{AstToken, Token},
 };

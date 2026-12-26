@@ -6,23 +6,14 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 /// One raw attribute slice parsed from a start tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub type RawAttr<'src>(
-    pub name: &'src str,
-    pub value: &'src str,
-)
+pub type RawAttr<'src>(pub name: &'src str, pub value: &'src str)
 
 /// One HTML token emitted by [`Tokenizer`].
 #[derive(Debug, PartialEq, Eq)]
 #[blaze::linear]
 pub type Token<'src> {
-    StartTag(
-        name: &'src str,
-        attrs: Vec<RawAttr<'src>>,
-        self_closing: bool,
-    ) |
-    EndTag(
-        name: &'src str,
-    ) |
+    StartTag(name: &'src str, attrs: Vec<RawAttr<'src>>, self_closing: bool) |
+    EndTag(name: &'src str) |
     Text(&'src str) |
     Comment(&'src str) |
     Doctype(&'src str)
@@ -37,11 +28,7 @@ impl<'a> DropWith<Alloc<'a>> for Token<'_> {
 }
 
 /// Incremental, zero-recursion HTML5 tokenizer over a borrowed `&'src str`.
-pub type Tokenizer<'src>(
-    src: &'src str,
-    pos: usize,
-    raw_text_end: Option<&'static str>,
-)
+pub type Tokenizer<'src>(src: &'src str, pos: usize, raw_text_end: Option<&'static str>)
 
 impl<'src> Tokenizer<'src> {
     /// Create a tokenizer over `src`.
@@ -65,7 +52,8 @@ impl<'src> Tokenizer<'src> {
         }
     }
 
-    pub(crate) fn try_next_token(mut self, max_attrs: usize) -> Result<Option<Token<'src>>, AllocFailure> using alloc: Alloc<'_> {
+    pub(crate) fn try_next_token(mut self, max_attrs: usize) -> Result<Option<Token<'src>>, AllocFailure>
+    using alloc: Alloc<'_> {
         self.next_with(max_attrs, |attrs, attr| attrs.try_push(attr).map_err(|e| e.why))
     }
 
@@ -153,9 +141,7 @@ impl<'src> Tokenizer<'src> {
         let end = rest.find('>').map_or(self.src.len(), |r| self.pos.saturating_add(r));
         self.pos = if end < self.src.len() { end.saturating_add(1) } else { end };
         let inner = self.src.get(start..end).unwrap_or("").trim();
-        if inner.len() >= 7
-            && inner.get(..7).map_or(false, |p| p.eq_ignore_ascii_case("doctype"))
-        {
+        if inner.len() >= 7 && inner.get(..7).map_or(false, |p| p.eq_ignore_ascii_case("doctype")) {
             Token::Doctype(inner)
         } else {
             Token::Comment(inner)
@@ -226,9 +212,7 @@ impl<'src> Tokenizer<'src> {
 
             // Attribute name.
             let a_start = self.pos;
-            while self.pos < len
-                && bytes.get(self.pos).copied().map_or(false, is_attr_name_byte)
-            {
+            while self.pos < len && bytes.get(self.pos).copied().map_or(false, is_attr_name_byte) {
                 self.pos = self.pos.saturating_add(1);
             }
             if self.pos == a_start {
@@ -258,9 +242,7 @@ impl<'src> Tokenizer<'src> {
                     Some(_) | None => {
                         let v_start = self.pos;
                         while self.pos < len
-                            && bytes.get(self.pos).copied().map_or(false, |c| {
-                                !c.is_ascii_whitespace() && c != b'>'
-                            })
+                            && bytes.get(self.pos).copied().map_or(false, |c| !c.is_ascii_whitespace() && c != b'>')
                         {
                             self.pos = self.pos.saturating_add(1);
                         }
@@ -286,9 +268,8 @@ impl<'src> Tokenizer<'src> {
     // The HTML tree builder also calls this when it ignores a self-closing flag.
     // Standalone XML/SVG consumers still see an empty element for `<style/>`.
     pub(crate) fn enter_text_mode(mut self, name: &str) {
-        self.raw_text_end = ["script", "style", "textarea", "title"]
-            .into_iter()
-            .find(|tag| name.eq_ignore_ascii_case(tag));
+        self.raw_text_end =
+            ["script", "style", "textarea", "title"].into_iter().find(|tag| name.eq_ignore_ascii_case(tag));
     }
 
     fn skip_ws(mut self) {
@@ -313,16 +294,11 @@ fn find_closing_raw_tag(src: &str, from: usize, tag: &str) -> Option<usize> {
     let tlen = tag.len();
     let mut i = from;
     while i < len {
-        if bytes.get(i).copied() == Some(b'<')
-            && bytes.get(i.saturating_add(1)).copied() == Some(b'/')
-        {
+        if bytes.get(i).copied() == Some(b'<') && bytes.get(i.saturating_add(1)).copied() == Some(b'/') {
             let name_start = i.saturating_add(2);
             let name_end = name_start.saturating_add(tlen);
             if src.get(name_start..name_end).map_or(false, |slice| slice.eq_ignore_ascii_case(tag))
-                && bytes
-                    .get(name_end)
-                    .copied()
-                    .map_or(false, |b| b == b'>' || b.is_ascii_whitespace() || b == b'/')
+                && bytes.get(name_end).copied().map_or(false, |b| b == b'>' || b.is_ascii_whitespace() || b == b'/')
             {
                 return Some(i);
             }

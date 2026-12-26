@@ -2,9 +2,9 @@
 //! module, or not all of it, with its cause and an item-relative place. No level: whether a
 //! finding is advice or an error is the reader's (the expansion reports each at the import).
 
+use crate::NONE;
 use crate::model::{DeclKind, Unexpressed};
 use crate::view::DeclsView;
-use crate::NONE;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub type Finding(

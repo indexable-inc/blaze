@@ -9,7 +9,11 @@ const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
     about: "Turn Markdown into HTML. HTML in the text stays as it is, so do not show the page of a stranger.",
     version: Some("0.1.0"),
     flags: &[
-        cli::FlagSpec { long: "github", help: "also tables, struck text, task lists and alerts, as GitHub has them", .. },
+        cli::FlagSpec {
+            long: "github",
+            help: "also tables, struck text, task lists and alerts, as GitHub has them",
+            ..
+        },
         cli::FlagSpec { long: "footnotes", help: "also footnotes", .. },
     ],
     positionals: &[cli::PositionalSpec { name: "FILE", help: "a file; `-`, or nothing, is the standard input", .. }],
@@ -30,7 +34,10 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
     }
     let mut options = Options::empty();
     if matches.flag("github") {
-        options |= Extension::ENABLE_TABLES | Extension::ENABLE_STRIKETHROUGH | Extension::ENABLE_TASKLISTS | Extension::ENABLE_GFM;
+        options |= Extension::ENABLE_TABLES
+            | Extension::ENABLE_STRIKETHROUGH
+            | Extension::ENABLE_TASKLISTS
+            | Extension::ENABLE_GFM;
     }
     if matches.flag("footnotes") {
         options |= Extension::ENABLE_FOOTNOTES;

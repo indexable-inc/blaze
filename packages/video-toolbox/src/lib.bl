@@ -6,22 +6,39 @@
 #![cfg(target_os = "macos")]
 #![blaze::trust(unsafe, reason = "macOS VideoToolbox, CoreMedia, CoreVideo and CoreFoundation ABI")]
 
-use core::{ffi::c_void, ptr::{NonNull, null}};
+use core::{
+    ffi::c_void,
+    ptr::{NonNull, null},
+};
 
 #[repr(C)]
-pub struct Value { _opaque: [u8; 0] }
+pub struct Value {
+    _opaque: [u8; 0],
+}
 #[repr(C)]
-pub struct CMSampleBuffer { _opaque: [u8; 0] }
+pub struct CMSampleBuffer {
+    _opaque: [u8; 0],
+}
 #[repr(C)]
-pub struct Block { _opaque: [u8; 0] }
+pub struct Block {
+    _opaque: [u8; 0],
+}
 #[repr(C)]
-pub struct Format { _opaque: [u8; 0] }
+pub struct Format {
+    _opaque: [u8; 0],
+}
 #[repr(C)]
-pub struct VTCompressionSession { _opaque: [u8; 0] }
+pub struct VTCompressionSession {
+    _opaque: [u8; 0],
+}
 #[repr(C)]
-pub struct CVPixelBuffer { _opaque: [u8; 0] }
+pub struct CVPixelBuffer {
+    _opaque: [u8; 0],
+}
 #[repr(C)]
-pub struct CVPixelBufferPool { _opaque: [u8; 0] }
+pub struct CVPixelBufferPool {
+    _opaque: [u8; 0],
+}
 
 /// One +1 reference to an object released by CFRelease.
 pub struct Owned<T>(NonNull<T>);
@@ -68,8 +85,14 @@ unsafe extern "C" {
     fn CFNumberCreate(alloc: *const c_void, kind: isize, bytes: *const c_void) -> *mut Value;
     fn CFDataCreate(alloc: *const c_void, bytes: *const u8, count: isize) -> *mut Value;
     fn CFStringCreateWithCString(alloc: *const c_void, text: *const core::ffi::c_char, encoding: u32) -> *mut Value;
-    fn CFDictionaryCreate(alloc: *const c_void, keys: *const &Value, values: *const &Value,
-        count: isize, key_callbacks: *const u8, value_callbacks: *const u8) -> *mut Value;
+    fn CFDictionaryCreate(
+        alloc: *const c_void,
+        keys: *const &Value,
+        values: *const &Value,
+        count: isize,
+        key_callbacks: *const u8,
+        value_callbacks: *const u8,
+    ) -> *mut Value;
     fn CFGetTypeID(value: &Value) -> usize;
     fn CFDictionaryGetTypeID() -> usize;
     fn CFDataGetTypeID() -> usize;
@@ -102,16 +125,25 @@ impl Value {
         // SAFETY: both arrays have count CF objects. The callbacks retain them for the
         // lifetime of the +1 dictionary. Only the addresses of the callback tables are used.
         NonNull::new(unsafe {
-            CFDictionaryCreate(null(), keys.as_ptr(), values.as_ptr(), count,
-                &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks)
-        }).map(Owned)
+            CFDictionaryCreate(
+                null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                count,
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            )
+        })
+        .map(Owned)
     }
 
     fn lookup(&self, key: &Value) -> Option<&Value> {
         // SAFETY: check the type before lookup. Our dictionaries and CoreMedia's
         // attachments and extension dictionaries contain only CF objects.
         unsafe {
-            if CFGetTypeID(self) != CFDictionaryGetTypeID() { return None; }
+            if CFGetTypeID(self) != CFDictionaryGetTypeID() {
+                return None;
+            }
             CFDictionaryGetValue(self, key)
         }
     }
@@ -120,11 +152,17 @@ impl Value {
         // SAFETY: checked CFData, immutable for the borrow. A zero-length CFData
         // may have a null byte pointer.
         unsafe {
-            if CFGetTypeID(self) != CFDataGetTypeID() { return None; }
+            if CFGetTypeID(self) != CFDataGetTypeID() {
+                return None;
+            }
             let len = usize::try_from(CFDataGetLength(self)).ok()?;
-            if len == 0 { return Some(&[]); }
+            if len == 0 {
+                return Some(&[]);
+            }
             let start = CFDataGetBytePtr(self);
-            if start.is_null() { return None; }
+            if start.is_null() {
+                return None;
+            }
             Some(core::slice::from_raw_parts(start, len))
         }
     }
@@ -170,7 +208,9 @@ impl CMSampleBuffer {
         // kCFBooleanTrue is the singleton representing a true NotSync flag.
         unsafe {
             let Some(array) = CMSampleBufferGetSampleAttachmentsArray(self, 0) else { return true };
-            if CFArrayGetCount(array) <= 0 { return true; }
+            if CFArrayGetCount(array) <= 0 {
+                return true;
+            }
             let flag = CFArrayGetValueAtIndex(array, 0).and_then(|d| d.lookup(kCMSampleAttachmentKey_NotSync));
             !flag.is_some_and(|value| core::ptr::eq(value, kCFBooleanTrue))
         }
@@ -187,7 +227,8 @@ impl Format {
         // SAFETY: the format owns its extension values. The UTF-8 key is copied
         // from a terminated string and released after lookup.
         unsafe {
-            let atoms = CMFormatDescriptionGetExtension(self, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms)?;
+            let atoms =
+                CMFormatDescriptionGetExtension(self, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms)?;
             let key = Owned(NonNull::new(CFStringCreateWithCString(null(), name.as_ptr(), 0x0800_0100))?);
             atoms.lookup(&key)?.bytes()
         }
@@ -214,7 +255,11 @@ unsafe extern "C" {
     pub static kCVPixelBufferIOSurfacePropertiesKey: &'static Value;
     pub static kCVPixelBufferPixelFormatTypeKey: &'static Value;
     pub static kCVPixelBufferWidthKey: &'static Value;
-    pub fn CVPixelBufferPoolCreatePixelBuffer(alloc: *const c_void, pool: &CVPixelBufferPool, out: *mut *mut CVPixelBuffer) -> i32;
+    pub fn CVPixelBufferPoolCreatePixelBuffer(
+        alloc: *const c_void,
+        pool: &CVPixelBufferPool,
+        out: *mut *mut CVPixelBuffer,
+    ) -> i32;
     pub fn CVPixelBufferLockBaseAddress(buffer: &CVPixelBuffer, flags: u64) -> i32;
     pub fn CVPixelBufferUnlockBaseAddress(buffer: &CVPixelBuffer, flags: u64) -> i32;
     pub fn CVPixelBufferGetBaseAddressOfPlane(buffer: &CVPixelBuffer, plane: usize) -> *mut c_void;
@@ -244,15 +289,31 @@ unsafe extern "C" {
     pub static kVTProfileLevel_HEVC_Main10_AutoLevel: &'static Value;
     pub static kVTProfileLevel_HEVC_Main_AutoLevel: &'static Value;
     pub static kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: &'static Value;
-    pub fn VTCompressionSessionCreate(alloc: *const c_void, width: i32, height: i32, codec: u32,
-        spec: &Value, attrs: &Value, pixel_alloc: *const c_void, callback: Output,
-        context: *mut c_void, out: *mut *mut VTCompressionSession) -> i32;
+    pub fn VTCompressionSessionCreate(
+        alloc: *const c_void,
+        width: i32,
+        height: i32,
+        codec: u32,
+        spec: &Value,
+        attrs: &Value,
+        pixel_alloc: *const c_void,
+        callback: Output,
+        context: *mut c_void,
+        out: *mut *mut VTCompressionSession,
+    ) -> i32;
     pub fn VTCompressionSessionInvalidate(session: &VTCompressionSession);
     pub fn VTSessionSetProperty(session: &VTCompressionSession, key: &Value, value: &Value) -> i32;
     pub fn VTCompressionSessionPrepareToEncodeFrames(session: &VTCompressionSession) -> i32;
     pub fn VTCompressionSessionGetPixelBufferPool(session: &VTCompressionSession) -> *mut CVPixelBufferPool;
-    pub fn VTCompressionSessionEncodeFrame(session: &VTCompressionSession, image: &CVPixelBuffer,
-        pts: CMTime, duration: CMTime, properties: *const Value, context: *mut c_void, flags: *mut u32) -> i32;
+    pub fn VTCompressionSessionEncodeFrame(
+        session: &VTCompressionSession,
+        image: &CVPixelBuffer,
+        pts: CMTime,
+        duration: CMTime,
+        properties: *const Value,
+        context: *mut c_void,
+        flags: *mut u32,
+    ) -> i32;
     pub fn VTCompressionSessionCompleteFrames(session: &VTCompressionSession, time: CMTime) -> i32;
 }
 

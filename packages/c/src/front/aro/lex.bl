@@ -5,15 +5,11 @@
 //! (matching C11/C23 Translation Phases 3–4, where keywords may still be `#define`d as macros),
 //! while [`Keyword::from_bytes`] classifies C11/C23/GNU (and gated C++) keywords for Phase 7.
 
-
 use crate::{CDialect, IntKind, at};
 
 /// Source language mode: C (default) or C++ (enables `::`, `->*`, `.*`, `<=>`, and C++ keywords).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub type Lang {
-    C |
-    Cxx
-}
+pub type Lang { C | Cxx }
 
 /// Bitflags attached to every lexed or preprocessed token (`1 B`).
 #[derive(Default)]
@@ -55,13 +51,7 @@ impl TokenFlags {
 /// Encoding prefix for character and string literals.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
-pub type LiteralPrefix {
-    None = 0 |
-    Utf8 = 1 |
-    Utf16 = 2 |
-    Utf32 = 3 |
-    Wide = 4
-}
+pub type LiteralPrefix { None = 0 | Utf8 = 1 | Utf16 = 2 | Utf32 = 3 | Wide = 4 }
 
 /// Preprocessing / lexical token kind (`1 B`, `#[repr(u8)]`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -187,21 +177,18 @@ impl TokenKind {
             TokenKind::U16StrLit | TokenKind::U16CharLit => Some(LiteralPrefix::Utf16),
             TokenKind::U32StrLit | TokenKind::U32CharLit => Some(LiteralPrefix::Utf32),
             TokenKind::WideStrLit | TokenKind::WideCharLit => Some(LiteralPrefix::Wide),
-            TokenKind::Eof | TokenKind::Newline | TokenKind::Ident | TokenKind::Number
-            | TokenKind::HeaderNameAngle | TokenKind::HeaderNameQuote | TokenKind::LParen
-            | TokenKind::RParen | TokenKind::LBracket | TokenKind::RBracket | TokenKind::LBrace
-            | TokenKind::RBrace | TokenKind::Dot | TokenKind::Ellipsis | TokenKind::Arrow
-            | TokenKind::Comma | TokenKind::Semi | TokenKind::Colon | TokenKind::Question
-            | TokenKind::Tilde | TokenKind::Bang | TokenKind::BangEq | TokenKind::Plus
-            | TokenKind::PlusPlus | TokenKind::PlusEq | TokenKind::Minus | TokenKind::MinusMinus
-            | TokenKind::MinusEq | TokenKind::Star | TokenKind::StarEq | TokenKind::Slash
-            | TokenKind::SlashEq | TokenKind::Percent | TokenKind::PercentEq | TokenKind::Amp
-            | TokenKind::AmpAmp | TokenKind::AmpEq | TokenKind::Pipe | TokenKind::PipePipe
-            | TokenKind::PipeEq | TokenKind::Caret | TokenKind::CaretEq | TokenKind::Eq
-            | TokenKind::EqEq | TokenKind::Lt | TokenKind::LtEq | TokenKind::LtLt
-            | TokenKind::LtLtEq | TokenKind::Gt | TokenKind::GtEq | TokenKind::GtGt
-            | TokenKind::GtGtEq | TokenKind::Hash | TokenKind::HashHash | TokenKind::ColonColon
-            | TokenKind::ArrowStar | TokenKind::DotStar | TokenKind::Spaceship
+            TokenKind::Eof | TokenKind::Newline | TokenKind::Ident | TokenKind::Number | TokenKind::HeaderNameAngle
+            | TokenKind::HeaderNameQuote | TokenKind::LParen | TokenKind::RParen | TokenKind::LBracket
+            | TokenKind::RBracket | TokenKind::LBrace | TokenKind::RBrace | TokenKind::Dot | TokenKind::Ellipsis
+            | TokenKind::Arrow | TokenKind::Comma | TokenKind::Semi | TokenKind::Colon | TokenKind::Question
+            | TokenKind::Tilde | TokenKind::Bang | TokenKind::BangEq | TokenKind::Plus | TokenKind::PlusPlus
+            | TokenKind::PlusEq | TokenKind::Minus | TokenKind::MinusMinus | TokenKind::MinusEq | TokenKind::Star
+            | TokenKind::StarEq | TokenKind::Slash | TokenKind::SlashEq | TokenKind::Percent | TokenKind::PercentEq
+            | TokenKind::Amp | TokenKind::AmpAmp | TokenKind::AmpEq | TokenKind::Pipe | TokenKind::PipePipe
+            | TokenKind::PipeEq | TokenKind::Caret | TokenKind::CaretEq | TokenKind::Eq | TokenKind::EqEq
+            | TokenKind::Lt | TokenKind::LtEq | TokenKind::LtLt | TokenKind::LtLtEq | TokenKind::Gt
+            | TokenKind::GtEq | TokenKind::GtGt | TokenKind::GtGtEq | TokenKind::Hash | TokenKind::HashHash
+            | TokenKind::ColonColon | TokenKind::ArrowStar | TokenKind::DotStar | TokenKind::Spaceship
             | TokenKind::Invalid => None,
         }
     }
@@ -261,12 +248,12 @@ impl TokenKind {
             TokenKind::ArrowStar => Some("->*"),
             TokenKind::DotStar => Some(".*"),
             TokenKind::Spaceship => Some("<=>"),
-            TokenKind::Eof | TokenKind::Newline | TokenKind::Ident | TokenKind::Number
-            | TokenKind::StrLit | TokenKind::U8StrLit | TokenKind::U16StrLit
-            | TokenKind::U32StrLit | TokenKind::WideStrLit | TokenKind::CharLit
-            | TokenKind::U8CharLit | TokenKind::U16CharLit | TokenKind::U32CharLit
-            | TokenKind::WideCharLit | TokenKind::HeaderNameAngle | TokenKind::HeaderNameQuote
-            | TokenKind::Invalid => None,
+            TokenKind::Eof | TokenKind::Newline | TokenKind::Ident | TokenKind::Number | TokenKind::StrLit
+            | TokenKind::U8StrLit | TokenKind::U16StrLit | TokenKind::U32StrLit | TokenKind::WideStrLit
+            | TokenKind::CharLit | TokenKind::U8CharLit | TokenKind::U16CharLit | TokenKind::U32CharLit
+            | TokenKind::WideCharLit | TokenKind::HeaderNameAngle | TokenKind::HeaderNameQuote | TokenKind::Invalid => {
+                None
+            }
         }
     }
 }
@@ -492,12 +479,7 @@ impl Keyword {
 }
 
 /// A compact `12 B` zero-copy token referencing a logical byte range inside the lexer's input.
-pub type RawToken(
-    pub start: u32,
-    pub len: u32,
-    pub kind: TokenKind,
-    pub flags: TokenFlags,
-)
+pub type RawToken(pub start: u32, pub len: u32, pub kind: TokenKind, pub flags: TokenFlags)
 
 impl RawToken {
     /// Exclusive logical end offset.
@@ -517,13 +499,7 @@ impl RawToken {
 
 /// Zero-copy, zero-allocation C11/C23/GNU/C++ lexer over a spliced byte slice (`24 B`).
 #[derive(Clone, Copy, Debug)]
-pub type Lexer<'src>(
-    src: &'src [u8],
-    pos: u32,
-    dialect: CDialect,
-    lang: Lang,
-    at_line_start: bool,
-)
+pub type Lexer<'src>(src: &'src [u8], pos: u32, dialect: CDialect, lang: Lang, at_line_start: bool)
 
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
 const _: () = assert!(core::mem::size_of::<Lexer<'_>>() == 24);
@@ -665,21 +641,11 @@ impl<'src> Lexer<'src> {
                 self.at_line_start = false;
                 while let Some(b) = self.peek() {
                     if b == b'\n' {
-                        return RawToken {
-                            start,
-                            len: self.pos - start,
-                            kind: TokenKind::Invalid,
-                            flags,
-                        };
+                        return RawToken { start, len: self.pos - start, kind: TokenKind::Invalid, flags };
                     }
                     self.pos += 1;
                     if b == b'>' {
-                        return RawToken {
-                            start,
-                            len: self.pos - start,
-                            kind: TokenKind::HeaderNameAngle,
-                            flags,
-                        };
+                        return RawToken { start, len: self.pos - start, kind: TokenKind::HeaderNameAngle, flags };
                     }
                 }
                 RawToken { start, len: self.pos - start, kind: TokenKind::Invalid, flags }
@@ -689,21 +655,11 @@ impl<'src> Lexer<'src> {
                 self.at_line_start = false;
                 while let Some(b) = self.peek() {
                     if b == b'\n' {
-                        return RawToken {
-                            start,
-                            len: self.pos - start,
-                            kind: TokenKind::Invalid,
-                            flags,
-                        };
+                        return RawToken { start, len: self.pos - start, kind: TokenKind::Invalid, flags };
                     }
                     self.pos += 1;
                     if b == b'"' {
-                        return RawToken {
-                            start,
-                            len: self.pos - start,
-                            kind: TokenKind::HeaderNameQuote,
-                            flags,
-                        };
+                        return RawToken { start, len: self.pos - start, kind: TokenKind::HeaderNameQuote, flags };
                     }
                 }
                 RawToken { start, len: self.pos - start, kind: TokenKind::Invalid, flags }
@@ -801,8 +757,7 @@ impl<'src> Lexer<'src> {
         }
 
         // Preprocessing numbers: `[0-9]` or `.` followed by `[0-9]`
-        if b.is_ascii_digit() || (b == b'.' && self.peek_at(1).is_some_and(|n| n.is_ascii_digit()))
-        {
+        if b.is_ascii_digit() || (b == b'.' && self.peek_at(1).is_some_and(|n| n.is_ascii_digit())) {
             return self.lex_pp_number(start, flags);
         }
 
@@ -818,12 +773,7 @@ impl<'src> Lexer<'src> {
                 let Some(consumed) = scan_ucn(self.src, at(self.pos)) else {
                     if self.pos == start {
                         self.pos += 1;
-                        return RawToken {
-                            start,
-                            len: self.pos - start,
-                            kind: TokenKind::Invalid,
-                            flags,
-                        };
+                        return RawToken { start, len: self.pos - start, kind: TokenKind::Invalid, flags };
                     }
                     break;
                 };
@@ -873,13 +823,7 @@ impl<'src> Lexer<'src> {
         RawToken { start, len: self.pos - start, kind: TokenKind::Number, flags }
     }
 
-    fn lex_quoted(
-        mut self,
-        start: u32,
-        quote: u8,
-        move kind: TokenKind,
-        move mut flags: TokenFlags,
-    ) -> RawToken {
+    fn lex_quoted(mut self, start: u32, quote: u8, move kind: TokenKind, move mut flags: TokenFlags) -> RawToken {
         // Consume opening quote.
         self.pos += 1;
         while let Some(b) = self.peek() {
@@ -919,10 +863,7 @@ impl<'src> Lexer<'src> {
                 }
             }
         }
-        RawToken {
-            start, len: self.pos - start, kind: TokenKind::Invalid,
-            flags: flags.with(TokenFlags::INCOMPLETE),
-        }
+        RawToken { start, len: self.pos - start, kind: TokenKind::Invalid, flags: flags.with(TokenFlags::INCOMPLETE) }
     }
 
     fn lex_punct(mut self, start: u32, b: u8, move flags: TokenFlags) -> RawToken {
@@ -1097,9 +1038,7 @@ impl<'src> Lexer<'src> {
                 }
                 // Digraph `<:` -> `[` (in C++ `<::` is `<` followed by `::`, not `[` `:`, unless `<:::` or `<::>`)
                 (Some(b':'), Some(_) | None)
-                    if !(is_cxx
-                        && next2 == Some(b':')
-                        && !matches!(self.peek_at(2), Some(b':' | b'>'))) =>
+                    if !(is_cxx && next2 == Some(b':') && !matches!(self.peek_at(2), Some(b':' | b'>'))) =>
                 {
                     self.pos += 1;
                     TokenKind::LBracket
@@ -1170,8 +1109,11 @@ impl IntegerLiteral {
             return None;
         }
         let wide_suffix = self.longs == 2 || (self.longs == 1 && long_is_64);
-        let unsigned = self.unsigned || (!wide_suffix && self.radix != 10
-            && needs_wide_int(self.bits, false) && !needs_wide_int(self.bits, true));
+        let unsigned = self.unsigned
+            || (!wide_suffix
+                && self.radix != 10
+                && needs_wide_int(self.bits, false)
+                && !needs_wide_int(self.bits, true));
         Some((unsigned, wide_suffix || needs_wide_int(self.bits, unsigned)))
     }
 }
@@ -1270,10 +1212,7 @@ fn decode_integer(bytes: &[u8]) -> Option<IntegerLiteral> {
             b'w' | b'W'
                 if !seen_wb
                     && longs == 0
-                    && matches!(
-                        (letter, suffix.get(j + 1)),
-                        (b'w', Some(b'b')) | (b'W', Some(b'B'))
-                    ) =>
+                    && matches!((letter, suffix.get(j + 1)), (b'w', Some(b'b')) | (b'W', Some(b'B'))) =>
             {
                 seen_wb = true;
                 j += 2;

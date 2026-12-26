@@ -1,32 +1,20 @@
 use super::{
-    CompletedMarker, Parser, Sink, SyntaxKind, TokenSet, attributes, depth_limit_error, error_block,
-    expressions, items, name_r, name_ref_or_index, paths, types, uniq,
+    CompletedMarker, Parser, Sink, SyntaxKind, TokenSet, attributes, depth_limit_error, error_block, expressions,
+    items, name_r, name_ref_or_index, paths, types, uniq,
 };
 use crate::SyntaxKind::{
-    AMP, AT, BANG, BOX_KW, BOX_PAT, BUILTIN_KW, CFG_KW, CFG_PRED_PAT, COLON, COLON2, COMMA,
-    CONST_BLOCK_PAT, CONST_KW, DEREF_KW, DEREF_PAT, DOT, DOT2, DOT2EQ, DOT3, EOF, EQ, ERROR,
-    FLOAT_NUMBER, GUARD_PAT, IDENT, IDENT_PAT, IF_KW, INT_NUMBER, LET_KW, LITERAL_PAT, LOOP_KW,
-    LTEQ, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, MACRO_CALL, MACRO_PAT, MATCH_GUARD, MATCH_KW, MINUS,
-    MUT_KW, NEQ, NOT_NULL, NULL_KW, OR_PAT, PAREN_PAT, PATH_PAT, PIN_KW, PIPE, PIPE2, PIPEEQ,
-    POUND, RANGE_PAT, RECORD_PAT, RECORD_PAT_FIELD, RECORD_PAT_FIELD_LIST, REF_KW, REF_PAT,
-    REGEX_PAT, REGEX_STRING, REST_PAT, R_BRACK, R_CURLY, R_PAREN, SHLEQ, SLICE_PAT, STRING, TUPLE_PAT,
-    TUPLE_STRUCT_PAT, UNDERSCORE, WHERE_KW, WHILE_KW, WILDCARD_PAT,
+    AMP, AT, BANG, BOX_KW, BOX_PAT, BUILTIN_KW, CFG_KW, CFG_PRED_PAT, COLON, COLON2, COMMA, CONST_BLOCK_PAT, CONST_KW,
+    DEREF_KW, DEREF_PAT, DOT, DOT2, DOT2EQ, DOT3, EOF, EQ, ERROR, FLOAT_NUMBER, GUARD_PAT, IDENT, IDENT_PAT, IF_KW,
+    INT_NUMBER, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, LET_KW, LITERAL_PAT, LOOP_KW, LTEQ, MACRO_CALL, MACRO_PAT,
+    MATCH_GUARD, MATCH_KW, MINUS, MUT_KW, NEQ, NOT_NULL, NULL_KW, OR_PAT, PAREN_PAT, PATH_PAT, PIN_KW, PIPE, PIPE2,
+    PIPEEQ, POUND, R_BRACK, R_CURLY, R_PAREN, RANGE_PAT, RECORD_PAT, RECORD_PAT_FIELD, RECORD_PAT_FIELD_LIST, REF_KW,
+    REF_PAT, REGEX_PAT, REGEX_STRING, REST_PAT, SHLEQ, SLICE_PAT, STRING, TUPLE_PAT, TUPLE_STRUCT_PAT, UNDERSCORE,
+    WHERE_KW, WHILE_KW, WILDCARD_PAT,
 };
 
-pub(super) const PATTERN_FIRST: TokenSet =
-    expressions::LITERAL_FIRST.union(paths::PATH_FIRST).union(TokenSet::new(&[
-        BOX_KW,
-        REF_KW,
-        MUT_KW,
-        CONST_KW,
-        L_PAREN,
-        L_BRACK,
-        AMP,
-        UNDERSCORE,
-        MINUS,
-        DOT,
-        BANG,
-    ]));
+pub(super) const PATTERN_FIRST: TokenSet = expressions::LITERAL_FIRST
+    .union(paths::PATH_FIRST)
+    .union(TokenSet::new(&[BOX_KW, REF_KW, MUT_KW, CONST_KW, L_PAREN, L_BRACK, AMP, UNDERSCORE, MINUS, DOT, BANG]));
 
 const PAT_TOP_FIRST: TokenSet = PATTERN_FIRST.union(TokenSet::new(&[PIPE]));
 
@@ -119,9 +107,7 @@ fn pattern_list<S: Sink>(
     context: PatternContext,
 ) -> Option<CompletedMarker> {
     let in_expr = matches!(context, PatternContext::IsExpr | PatternContext::IsCondition);
-    let at_bar = |p: &Parser<'_, S>| {
-        p.at(PIPE) && !(in_expr && (p.at(PIPE2) || p.at(PIPEEQ)))
-    };
+    let at_bar = |p: &Parser<'_, S>| p.at(PIPE) && !(in_expr && (p.at(PIPE2) || p.at(PIPEEQ)));
     let m = p.start();
     let has_leading_pipe = at_bar(p) && p.eat(PIPE);
 
@@ -307,10 +293,7 @@ fn pattern_single_r_here<S: Sink>(
             // operators, statement terminators and condition bodies to the caller.
             let open_range = (in_expr || matches!(context, PatternContext::Type)) && !at_optional_bound(p);
             let at_boundary = !p.at(COLON2)
-                && matches!(
-                    p.current(),
-                    EQ | COMMA | COLON | R_PAREN | R_CURLY | R_BRACK | IF_KW | PIPE | EOF
-                );
+                && matches!(p.current(), EQ | COMMA | COLON | R_PAREN | R_CURLY | R_BRACK | IF_KW | PIPE | EOF);
             if open_range || at_boundary {
                 // test half_open_range_pat
                 // fn f() {
@@ -338,11 +321,7 @@ fn pattern_single_r_here<S: Sink>(
     (Some(lhs), None)
 }
 
-fn inclusive_range_end<S: Sink>(
-    p: &mut Parser<'_, S>,
-    recovery_set: TokenSet,
-    context: PatternContext,
-) {
+fn inclusive_range_end<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenSet, context: PatternContext) {
     if p.at_ts(RANGE_PAT_END_FIRST) && (!p.at(COLON) || p.at(COLON2)) {
         atom_pat(p, recovery_set, context);
     } else {
@@ -385,19 +364,8 @@ fn builtin_pat<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
     }
 }
 
-const PAT_RECOVERY_SET: TokenSet = TokenSet::new(&[
-    LET_KW,
-    IF_KW,
-    WHILE_KW,
-    LOOP_KW,
-    MATCH_KW,
-    R_PAREN,
-    R_BRACK,
-    R_CURLY,
-    COMMA,
-    EQ,
-    AMP,
-]);
+const PAT_RECOVERY_SET: TokenSet =
+    TokenSet::new(&[LET_KW, IF_KW, WHILE_KW, LOOP_KW, MATCH_KW, R_PAREN, R_BRACK, R_CURLY, COMMA, EQ, AMP]);
 
 fn atom_pat<S: Sink>(
     p: &mut Parser<'_, S>,
@@ -408,8 +376,8 @@ fn atom_pat<S: Sink>(
         return builtin_pat(p);
     }
 
-    let forbid_structs = matches!(context, PatternContext::IsCondition)
-        || (matches!(context, PatternContext::Type) && p.in_ret_type());
+    let forbid_structs =
+        matches!(context, PatternContext::IsCondition) || (matches!(context, PatternContext::Type) && p.in_ret_type());
     let kind = p.current();
     let m = if kind == BOX_KW {
         box_pat(p, context)
@@ -424,7 +392,7 @@ fn atom_pat<S: Sink>(
         && !p.nth_at(1, COLON2)
     {
         ident_pat(p, true, context)
-    } else if paths::is_path_start(p) {
+    } else if paths::is_path_start(p) || paths::at_short_path(p) {
         // test type_path_in_pattern
         // fn main() { let <_>::Foo = (); }
         path_or_macro_pat(p, forbid_structs)
@@ -456,8 +424,7 @@ fn atom_pat<S: Sink>(
 }
 
 fn is_literal_pat_start<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.at(MINUS) && (p.nth(1) == INT_NUMBER || p.nth(1) == FLOAT_NUMBER)
-        || p.at_ts(expressions::LITERAL_FIRST)
+    p.at(MINUS) && (p.nth(1) == INT_NUMBER || p.nth(1) == FLOAT_NUMBER) || p.at_ts(expressions::LITERAL_FIRST)
 }
 
 // test literal_pattern
@@ -496,9 +463,12 @@ fn regex_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 //     let Bar(..) = ();
 // }
 fn path_or_macro_pat<S: Sink>(p: &mut Parser<'_, S>, forbid_structs: bool) -> CompletedMarker {
-    assert!(paths::is_path_start(p));
     let m = p.start();
-    paths::expr_path(p);
+    if paths::at_short_path(p) {
+        paths::short_path(p);
+    } else {
+        paths::expr_path(p);
+    }
     if p.at(BANG) && !p.at(NEQ) && !p.at_ret_effect_bang() {
         // test marco_pat
         // fn main() {
@@ -710,7 +680,18 @@ fn tuple_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
             break;
         }
         has_rest |= !p.at(DOT2EQ) && p.at(DOT2) && !RANGE_PAT_END_FIRST.contains(p.nth(2));
-        p.with_typed_pats(true, pattern_top_guard);
+        if p.blaze_enabled_at(0) && p.at(IDENT) && p.nth_at(1, COLON) && !p.nth_at(1, COLON2) {
+            // `(width: w, height:)`: the second binds the field to its own name.
+            let field = p.start();
+            name_r(p, TokenSet::EMPTY);
+            p.bump(COLON);
+            if !matches!(p.current(), COMMA | R_PAREN) {
+                pattern_top_guard(p);
+            }
+            field.complete(p, IDENT_PAT);
+        } else {
+            p.with_typed_pats(true, pattern_top_guard);
+        }
         if !p.at(R_PAREN) {
             has_comma = true;
             p.expect_token(COMMA);

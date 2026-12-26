@@ -3,8 +3,11 @@
 //! property test against a reference model are the front end's
 //! (`crates/hir-ty-mir/src/tests/consteval/reach.rs`), which evaluate the same text.
 
+use blaze_runtime::{
+    own::{Acyclic, NoCapability, Released, Shared, none},
+    sync::{LocalLock, LocalShared},
+};
 use blaze_secret::AnySecret;
-use blaze_runtime::{own::{Acyclic, NoCapability, Released, Shared, none}, sync::{LocalLock, LocalShared}};
 
 struct List {
     head: u32,

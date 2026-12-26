@@ -45,8 +45,10 @@ fn parse_ref(bytes: &[u8], file: GitFile) -> Result<HeadFile<'_>, GitError> {
     if trimmed.len() != 40 {
         return Err(malformed(0));
     }
-    Oid::parse_hex(trimmed.as_bytes()).filter(|oid| *oid != crate::storage::ZERO_OID)
-        .map(HeadFile::Detached).ok_or_else(|| malformed(0))
+    Oid::parse_hex(trimmed.as_bytes())
+        .filter(|oid| *oid != crate::storage::ZERO_OID)
+        .map(HeadFile::Detached)
+        .ok_or_else(|| malformed(0))
 }
 
 /// Validate Git ref syntax, including one-level names such as HEAD.
@@ -93,17 +95,18 @@ pub(crate) fn valid_ref_name(name: &[u8]) -> bool {
 
 /// Parse a `.git` file pointing to a worktree/submodule gitdir (`gitdir: <path>`).
 pub fn parse_gitdir_file(bytes: &[u8]) -> Result<&str, GitError> {
-    let text = core::str::from_utf8(bytes)
-        .map_err(|e| GitError {
-            file: GitFile::GitPointer,
-            at: crate::offset(e.valid_up_to()),
-            kind: ErrorKind::Malformed,
-        })?;
+    let text = core::str::from_utf8(bytes).map_err(|e| GitError {
+        file: GitFile::GitPointer,
+        at: crate::offset(e.valid_up_to()),
+        kind: ErrorKind::Malformed,
+    })?;
     let first = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text);
     let target = first
         .strip_prefix("gitdir:")
         .map(|s| s.trim_start_matches(|c| c == ' ' || c == '\t'))
-        .filter(|s| !s.is_empty() && s.len() <= crate::MAX_PATH_BYTES && !s.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')))
+        .filter(|s| {
+            !s.is_empty() && s.len() <= crate::MAX_PATH_BYTES && !s.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
+        })
         .ok_or(GitError { file: GitFile::GitPointer, at: 0, kind: ErrorKind::Malformed })?;
     Ok(target)
 }
@@ -125,7 +128,8 @@ pub fn lookup_packed_ref(packed_refs: &[u8], ref_name: &str) -> Option<Oid> {
     let target = ref_name.as_bytes();
     for line in crate::metadata_lines(packed_refs) {
         if !matches!(line.first().copied(), Some(b'#' | b'^'))
-            && line.get(40) == Some(&b' ') && line.get(41..) == Some(target)
+            && line.get(40) == Some(&b' ')
+            && line.get(41..) == Some(target)
         {
             return packed_record(line).map(|(oid, _)| oid);
         }
@@ -227,11 +231,7 @@ impl<'a> RepoConfig<'a> {
             if !valid_ref_name(ref_path.0.as_str().as_bytes()) {
                 return None;
             }
-            Some(UpstreamRef {
-                remote: config_string(remote),
-                branch: config_string(short_branch),
-                ref_path,
-            })
+            Some(UpstreamRef { remote: config_string(remote), branch: config_string(short_branch), ref_path })
         }
     }
 }
@@ -430,20 +430,17 @@ fn parse_u32_line(bytes: Option<&[u8]>) -> Result<Option<u32>, GitError> {
     let Some(bytes) = bytes else {
         return Ok(None);
     };
-    core::str::from_utf8(bytes)
-        .ok()
-        .and_then(|text| text.trim().parse::<u32>().ok())
-        .map(Some)
-        .ok_or(GitError { file: GitFile::RepoStateFile, at: 0, kind: ErrorKind::Malformed })
+    core::str::from_utf8(bytes).ok().and_then(|text| text.trim().parse::<u32>().ok()).map(Some).ok_or(GitError {
+        file: GitFile::RepoStateFile,
+        at: 0,
+        kind: ErrorKind::Malformed,
+    })
 }
 
 /// Determine the repository's active operation state in Git's exact precedence order. A
 /// progress counter file that exists but does not hold a number is an error.
 pub fn detect_repo_state(files: &StateFiles<'_>) -> Result<RepoState, GitError> {
-    if files.rebase_merge_msgnum.is_some()
-        || files.rebase_merge_end.is_some()
-        || files.rebase_merge_interactive
-    {
+    if files.rebase_merge_msgnum.is_some() || files.rebase_merge_end.is_some() || files.rebase_merge_interactive {
         return Ok(RepoState::Rebase {
             interactive: files.rebase_merge_interactive,
             step: parse_u32_line(files.rebase_merge_msgnum)?,
@@ -496,9 +493,8 @@ mod tests {
         }
 
         for name in [
-            "", "@", "HEAD", "a/@", "@/b", "a@{b", "x@/{y", "a/./b", "a..b",
-            "a./b", "a.lock", "a.lock/b", "a.locked", "a.LOCK/b", "a.lock.lock/x",
-            "refs/.GiT/a", "refs/.bGiT", "refs/.gitmodules/a", "refs/.hidden",
+            "", "@", "HEAD", "a/@", "@/b", "a@{b", "x@/{y", "a/./b", "a..b", "a./b", "a.lock", "a.lock/b", "a.locked",
+            "a.LOCK/b", "a.lock.lock/x", "refs/.GiT/a", "refs/.bGiT", "refs/.gitmodules/a", "refs/.hidden",
             "refs/heads/日本語", "a.\u{10437}/b", "a\u{85}b", "a.locké",
         ] {
             compare(name);
@@ -522,8 +518,8 @@ mod tests {
     #[test]
     fn ref_records_require_complete_names_and_oids() {
         for name in [
-            "/refs/a", "refs//a", "refs/a..b", "refs/a.lock/b", "refs/a.lock", "refs/a.",
-            "refs/.git/a", "refs/a\\b", "refs/a\0b", "refs/a@{b", "refs/a:b", "refs/a b",
+            "/refs/a", "refs//a", "refs/a..b", "refs/a.lock/b", "refs/a.lock", "refs/a.", "refs/.git/a", "refs/a\\b",
+            "refs/a\0b", "refs/a@{b", "refs/a:b", "refs/a b",
         ] {
             assert!(!super::ref_name_safe(name));
         }
@@ -534,7 +530,8 @@ mod tests {
         assert!(super::parse_loose_ref(b"ref: refs/heads/a\nextra").is_err());
         assert!(super::parse_gitdir_file(b"gitdir: ../repo/.git\n").is_ok());
         assert!(super::parse_gitdir_file(b"gitdir: repo\0extra").is_err());
-        let packed = b"1111111111111111111111111111111111111111 refs/tags/a\n^2222222222222222222222222222222222222222x";
+        let packed =
+            b"1111111111111111111111111111111111111111 refs/tags/a\n^2222222222222222222222222222222222222222x";
         assert_eq!(super::find_packed_tag_for_oid(packed, super::Oid([0x22; 20])), None);
         assert_eq!(super::find_packed_tag_for_oid(&packed[..packed.len() - 1], super::Oid([0x22; 20])), Some("a"));
     }
@@ -543,16 +540,11 @@ mod tests {
     /// not "absent". Removing the cause (a numeric line, or no file) removes the error.
     #[test]
     fn corrupt_rebase_counters_are_errors() {
-        let ok = StateFiles { rebase_apply_next: Some(b"3\n"), rebase_apply_last: Some(b"7\n"), ..StateFiles::default() };
-        assert_eq!(
-            detect_repo_state(&ok),
-            Ok(RepoState::AmOrRebase { step: Some(3), total: Some(7) })
-        );
+        let ok =
+            StateFiles { rebase_apply_next: Some(b"3\n"), rebase_apply_last: Some(b"7\n"), ..StateFiles::default() };
+        assert_eq!(detect_repo_state(&ok), Ok(RepoState::AmOrRebase { step: Some(3), total: Some(7) }));
         let absent = StateFiles { rebase_apply_rebasing: true, ..StateFiles::default() };
-        assert_eq!(
-            detect_repo_state(&absent),
-            Ok(RepoState::Rebase { interactive: false, step: None, total: None })
-        );
+        assert_eq!(detect_repo_state(&absent), Ok(RepoState::Rebase { interactive: false, step: None, total: None }));
         let corrupt = StateFiles { rebase_apply_next: Some(b"three\n"), ..StateFiles::default() };
         let err = detect_repo_state(&corrupt).unwrap_err();
         assert_eq!((err.file, err.kind), (GitFile::RepoStateFile, ErrorKind::Malformed));

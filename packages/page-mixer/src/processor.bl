@@ -30,7 +30,9 @@ impl Noise {
         (self.state as i32) as f64 / 2147483648.0
     }
 
-    fn chance(mut self) -> f64 { (self.next() + 1.0) / 2.0 }
+    fn chance(mut self) -> f64 {
+        (self.next() + 1.0) / 2.0
+    }
 }
 
 // The two integrators retain their state while the cutoff moves.
@@ -58,7 +60,9 @@ impl Band {
 
 pub(crate) fn tanh(x: f64) -> f64 {
     let a = math::abs(x);
-    if a < 1e-8 { return x; }
+    if a < 1e-8 {
+        return x;
+    }
     let e = math::exp(-2.0 * a);
     math::copysign((1.0 - e) / (1.0 + e), x)
 }
@@ -70,7 +74,9 @@ fn blep(p: f64, w: f64) -> f64 {
     } else if p > 1.0 - w {
         let x = (p - 1.0) / w;
         x * x + x + x + 1.0
-    } else { 0.0 }
+    } else {
+        0.0
+    }
 }
 
 fn pan(x: f64) -> (f64, f64) {
@@ -85,15 +91,35 @@ type Shot { Kick | Snare | Hat | Clap | Bass | Bell | Drop | Splash | Thunder | 
 
 #[derive(Clone, Copy)]
 type Voice(
-    kind: Shot, wait: u32, age: u32, end: u32, level: f64, hz: f64,
-    left: f64, right: f64, room: f64, phase: [f64; 6], f: Band, g: Band,
+    kind: Shot,
+    wait: u32,
+    age: u32,
+    end: u32,
+    level: f64,
+    hz: f64,
+    left: f64,
+    right: f64,
+    room: f64,
+    phase: [f64; 6],
+    f: Band,
+    g: Band,
     echoes: effects::Echoes,
 )
 
 impl Voice {
     const ZERO: Self = Self {
-        kind: Shot::Kick, wait: 0, age: 0, end: 0, level: 0.0, hz: 0.0,
-        left: 0.0, right: 0.0, room: 0.0, phase: [0.0; 6], f: Band::ZERO, g: Band::ZERO,
+        kind: Shot::Kick,
+        wait: 0,
+        age: 0,
+        end: 0,
+        level: 0.0,
+        hz: 0.0,
+        left: 0.0,
+        right: 0.0,
+        room: 0.0,
+        phase: [0.0; 6],
+        f: Band::ZERO,
+        g: Band::ZERO,
         echoes: effects::Echoes::ZERO,
     };
 
@@ -105,7 +131,9 @@ impl Voice {
                 self.g.set(900.0, 0.7, sr);
             },
             .Hat => {
-                for p in self.phase.iter_mut() { *p = noise.chance(); }
+                for p in self.phase.iter_mut() {
+                    *p = noise.chance();
+                }
                 self.f.set(9400.0, 0.9, sr);
                 self.g.set(7200.0, 0.7, sr);
             },
@@ -120,7 +148,7 @@ impl Voice {
             .Thunder => {
                 self.g.set(2400.0, 0.6, sr);
                 self.echoes.init(sr, mut noise);
-            }
+            },
         }
     }
 
@@ -132,8 +160,9 @@ impl Voice {
             .Kick => {
                 p[0] += TAU * (46.0 + 62.0 * math::exp(-t / 0.032) + 210.0 * math::exp(-t / 0.0055)) / sr;
                 let (_, bp, _) = self.f.go(noise.next());
-                (tanh(math::sin(p[0]) * 1.9 * math::exp(-t / 0.19)) * 0.80
-                    + bp * math::exp(-t / 0.0024) * 0.30) * v * (t * 2500.0).min(1.0)
+                (tanh(math::sin(p[0]) * 1.9 * math::exp(-t / 0.19)) * 0.80 + bp * math::exp(-t / 0.0024) * 0.30)
+                    * v
+                    * (t * 2500.0).min(1.0)
             },
             .Snare => {
                 let e = math::exp(-t / 0.008);
@@ -143,7 +172,9 @@ impl Voice {
                 let (_, _, h) = self.g.go(bp + hp * 0.35);
                 (math::sin(p[0]) * 0.42 * math::exp(-t / 0.075)
                     + math::sin(p[1]) * 0.24 * math::exp(-t / 0.045)
-                    + h * 0.62 * (math::exp(-t / 0.095) * 0.8 + math::exp(-t / 0.012) * 0.5)) * v * 0.9
+                    + h * 0.62 * (math::exp(-t / 0.095) * 0.8 + math::exp(-t / 0.012) * 0.5))
+                    * v
+                    * 0.9
             },
             .Hat => {
                 let mut s = 0.0;
@@ -158,9 +189,13 @@ impl Voice {
             .Clap => {
                 let mut e = 0.0f64;
                 for d in [0.0, 0.0105, 0.0205] {
-                    if t >= d { e = e.max(math::exp(-(t - d) / 0.0042)); }
+                    if t >= d {
+                        e = e.max(math::exp(-(t - d) / 0.0042));
+                    }
                 }
-                if t > 0.030 { e = e.max(math::exp(-(t - 0.030) / 0.085) * 0.85); }
+                if t > 0.030 {
+                    e = e.max(math::exp(-(t - 0.030) / 0.085) * 0.85);
+                }
                 let n = noise.next();
                 let (_, a, _) = self.f.go(n);
                 let (_, b, _) = self.g.go(n);
@@ -174,15 +209,22 @@ impl Voice {
                 self.f.set(130.0 + 1500.0 * math::exp(-t / 0.075), 1.7, sr);
                 let (low, _, _) = self.f.go(saw);
                 let tail = if t > 0.4 { (0.5 - t) * 10.0 } else { 1.0 };
-                tanh(low * 0.85 + math::sin(p[1]) * 0.55) * (t * 400.0).min(1.0)
-                    * math::exp(-t / 0.17) * tail * v * 0.55
+                tanh(low * 0.85 + math::sin(p[1]) * 0.55)
+                    * (t * 400.0).min(1.0)
+                    * math::exp(-t / 0.17)
+                    * tail
+                    * v
+                    * 0.55
             },
             .Bell => {
                 p[0] += TAU * self.hz / sr;
                 p[1] += TAU * self.hz * 3.503 / sr;
                 p[2] += TAU * self.hz * 1.0021 / sr;
                 (math::sin(p[0] + 1.5 * math::exp(-t / 0.10) * math::sin(p[1])) * math::exp(-t / 0.42)
-                    + 0.4 * math::sin(p[2]) * math::exp(-t / 0.8)) * (t * 1500.0).min(1.0) * v * 0.15
+                    + 0.4 * math::sin(p[2]) * math::exp(-t / 0.8))
+                    * (t * 1500.0).min(1.0)
+                    * v
+                    * 0.15
             },
             .Drop => self.f.go(noise.next()).1 * math::exp(-t / 0.0035) * v * 0.10,
             .Splash => {
@@ -196,8 +238,11 @@ impl Voice {
                 let e = self.echoes.envelope(t);
                 self.f.set(110.0 + 520.0 * math::exp(-t / 0.5), 0.7, sr);
                 let low = self.f.go(w).0 * e * 0.95 + self.echoes.low(w * e) * 1.6;
-                (low + self.g.go(w).1 * 0.5 * math::exp(-t / 0.045)) * v * 0.62 *
-                    (t * 900.0).min(1.0) * ((5.5 - t) * 1.2).min(1.0)
+                (low + self.g.go(w).1 * 0.5 * math::exp(-t / 0.045))
+                    * v
+                    * 0.62
+                    * (t * 900.0).min(1.0)
+                    * ((5.5 - t) * 1.2).min(1.0)
             },
             .Beep(decay) => {
                 p[0] += TAU * self.hz / sr;
@@ -205,8 +250,11 @@ impl Voice {
                 let dull = (900.0 / self.hz).min(1.0);
                 (math::sin(p[0]) * math::exp(-t / decay)
                     + 0.26 * dull * math::sin(p[1]) * math::exp(-t / (decay * 0.22))
-                    + noise.next() * 0.10 * math::exp(-t / 0.0016)) * (t * 1800.0).min(1.0) * v * 1.15
-            }
+                    + noise.next() * 0.10 * math::exp(-t / 0.0016))
+                    * (t * 1800.0).min(1.0)
+                    * v
+                    * 1.15
+            },
         }
     }
 }
@@ -220,14 +268,22 @@ impl Line {
 
 // Like the source Float32Arrays, only the delay buffers round to single precision.
 type Room(
-    data: [f32; storage()], lines: [Line; 8],
-    pre: [f32; MAX_RATE * 14 / 1000], at: usize, length: usize, low: f64,
+    data: [f32; storage()],
+    lines: [Line; 8],
+    pre: [f32; MAX_RATE * 14 / 1000],
+    at: usize,
+    length: usize,
+    low: f64,
 )
 
 impl Room {
     const ZERO: Self = Self {
-        data: [0.0; storage()], lines: [Line::ZERO; 8],
-        pre: [0.0; MAX_RATE * 14 / 1000], at: 0, length: 0, low: 0.0,
+        data: [0.0; storage()],
+        lines: [Line::ZERO; 8],
+        pre: [0.0; MAX_RATE * 14 / 1000],
+        at: 0,
+        length: 0,
+        low: 0.0,
     };
 
     fn setup(mut self, sr: f64) {
@@ -252,7 +308,9 @@ impl Room {
         self.low += (send - self.low) * 0.012;
         *tap = (send - self.low) as f32;
         self.at += 1;
-        if self.at == self.length { self.at = 0; }
+        if self.at == self.length {
+            self.at = 0;
+        }
         let mut o = [0.0; 8];
         let mut sum = 0.0;
         for (line, tap) in self.lines.iter_mut().zip(o.iter_mut()) {
@@ -267,7 +325,9 @@ impl Room {
             let Some(tap) = self.data.get_mut(line.at) else { return (0.0, 0.0) };
             *tap = (value - sum + input * polarity) as f32;
             line.at += 1;
-            if line.at == line.end { line.at = line.start; }
+            if line.at == line.end {
+                line.at = line.start;
+            }
         }
         ((o[0] + o[2] - o[5] + o[7]) * 0.9, (o[1] - o[3] + o[4] + o[6]) * 0.9)
     }
@@ -290,20 +350,17 @@ impl Dc {
 fn clip(sample: f32) -> f32 {
     let x = f64::from(sample);
     let a = math::abs(x);
-    if a <= 0.9 { return sample; }
+    if a <= 0.9 {
+        return sample;
+    }
     math::copysign(0.9 + 0.1 * tanh((a - 0.9) * 10.0), x) as f32
 }
 
-type Limiter(
-    dc: [Dc; 2], ahead: [[f32; 2]; AHEAD], at: usize,
-    gain: f64, need: f64, volume: f64, target: f64,
-)
+type Limiter(dc: [Dc; 2], ahead: [[f32; 2]; AHEAD], at: usize, gain: f64, need: f64, volume: f64, target: f64)
 
 impl Limiter {
-    const ZERO: Self = Self {
-        dc: [Dc::ZERO; 2], ahead: [[0.0; 2]; AHEAD], at: 0,
-        gain: 0.0, need: 0.0, volume: 0.0, target: 0.0,
-    };
+    const ZERO: Self =
+        Self { dc: [Dc::ZERO; 2], ahead: [[0.0; 2]; AHEAD], at: 0, gain: 0.0, need: 0.0, volume: 0.0, target: 0.0 };
 
     fn push(mut self, left: f64, right: f64) -> (f32, f32, f64) {
         self.volume += (self.target - self.volume) * 0.0012;
@@ -323,21 +380,39 @@ impl Limiter {
 }
 
 pub type Processor(
-    rate: f64, noise: Noise, voices: [Voice; VOICES], count: usize,
-    hat: [f64; 6], lap: f64, target: f64, quiet: usize,
-    room: Room, limiter: Limiter, effects: effects::Effects,
+    rate: f64,
+    noise: Noise,
+    voices: [Voice; VOICES],
+    count: usize,
+    hat: [f64; 6],
+    lap: f64,
+    target: f64,
+    quiet: usize,
+    room: Room,
+    limiter: Limiter,
+    effects: effects::Effects,
 )
 
 impl Processor {
     pub const ZERO: Self = Self {
-        rate: 0.0, noise: Noise { state: 0 }, voices: [Voice::ZERO; VOICES], count: 0,
-        hat: [0.0; 6], lap: 0.0, target: 0.0, quiet: 0,
-        room: Room::ZERO, limiter: Limiter::ZERO, effects: effects::Effects::ZERO,
+        rate: 0.0,
+        noise: Noise { state: 0 },
+        voices: [Voice::ZERO; VOICES],
+        count: 0,
+        hat: [0.0; 6],
+        lap: 0.0,
+        target: 0.0,
+        quiet: 0,
+        room: Room::ZERO,
+        limiter: Limiter::ZERO,
+        effects: effects::Effects::ZERO,
     };
 
     /// Initialize or reset a channel for a sample rate between 8 and 192 kHz.
     pub fn setup(mut self, sample_rate: f64) -> bool {
-        if !(8000.0..=MAX_RATE as f64).contains(&sample_rate) { return false; }
+        if !(8000.0..=MAX_RATE as f64).contains(&sample_rate) {
+            return false;
+        }
         self.rate = sample_rate;
         self.noise.state = 0x2545_f491;
         self.count = 0;
@@ -354,7 +429,9 @@ impl Processor {
     }
 
     pub fn volume(mut self, level: f64) {
-        if !level.is_finite() { return; }
+        if !level.is_finite() {
+            return;
+        }
         self.limiter.target = level;
         self.quiet = 0;
     }
@@ -362,7 +439,9 @@ impl Processor {
     /// Wait is relative to the next frame, in seconds. Kinds 0 through 5 are
     /// kick, snare, hat, clap, bass and bell. The last two take a frequency.
     pub fn drum(mut self, kind: u32, wait: f64, level: f64, hz: f64) -> bool {
-        if self.rate == 0.0 || !wait.is_finite() || !level.is_finite() || !hz.is_finite() { return false; }
+        if self.rate == 0.0 || !wait.is_finite() || !level.is_finite() || !hz.is_finite() {
+            return false;
+        }
         let (sound, duration, room, x) = match kind {
             0 => (Shot::Kick, 0.6, 0.035, 0.0),
             1 => (Shot::Snare, 0.5, 0.20, 0.0),
@@ -378,16 +457,16 @@ impl Processor {
     fn shot(mut self, sound: Shot, wait: f64, level: f64, hz: f64, duration: f64, room: f64, x: f64) -> bool {
         let delay = math::round(wait.max(0.0) * self.rate);
         let end = math::round(duration * self.rate);
-        if delay > f64::from(u32::MAX) || !(1.0..=f64::from(u32::MAX)).contains(&end) { return false; }
+        if delay > f64::from(u32::MAX) || !(1.0..=f64::from(u32::MAX)).contains(&end) {
+            return false;
+        }
         if self.count == VOICES {
             self.voices.copy_within(1.., 0);
             self.count -= 1;
         }
         let (left, right) = pan(x);
-        let mut voice = Voice {
-            kind: sound, wait: delay as u32, end: end as u32,
-            level, hz, left, right, room, ..Voice::ZERO
-        };
+        let mut voice =
+            Voice { kind: sound, wait: delay as u32, end: end as u32, level, hz, left, right, room, ..Voice::ZERO };
         voice.init(self.rate, mut self.noise);
         let Some(slot) = self.voices.get_mut(self.count) else { return false };
         *slot = voice;
@@ -415,7 +494,9 @@ impl Processor {
                 // The shared generator makes the order of surviving voices observable.
                 self.voices.copy_within(i + 1..self.count, i);
                 self.count -= 1;
-            } else { i += 1; }
+            } else {
+                i += 1;
+            }
         }
         let (l, r) = self.room.reflect(send);
         self.limiter.push(left + l, right + r)
@@ -436,7 +517,9 @@ impl Processor {
         for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
             // The original room's slow update consumes randomness even with the beds off.
             if i % 32 == 0 {
-                if math::abs(self.target - self.lap) < 0.04 { self.target = self.noise.chance(); }
+                if math::abs(self.target - self.lap) < 0.04 {
+                    self.target = self.noise.chance();
+                }
                 self.lap += (self.target - self.lap) * (32.0 / self.rate) * 1.3;
                 self.effects.advance(self.rate, ease, self.lap, mut self.noise);
             }
@@ -505,7 +588,9 @@ mod tests {
     fn overflow_evicts_only_the_oldest_and_sleep_preserves_the_clock() {
         let mut p = Processor::ZERO;
         assert!(p.setup(8000.0));
-        for i in 0..32 { assert!(p.drum(0, i as f64, 0.0, 0.0)); }
+        for i in 0..32 {
+            assert!(p.drum(0, i as f64, 0.0, 0.0));
+        }
         assert_eq!(p.count, 31);
         assert_eq!(p.voices[0].wait, 8000);
         assert_eq!(p.voices[30].wait, 31 * 8000);

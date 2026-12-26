@@ -134,8 +134,7 @@ impl ByteMask {
 
     #[inline]
     fn last(self, bits: u64) -> Option<usize> {
-        (bits != 0)
-            .then(|| (63 - bits.leading_zeros().widen_to::<usize>()) / usize::from(self.stride))
+        (bits != 0).then(|| (63 - bits.leading_zeros().widen_to::<usize>()) / usize::from(self.stride))
     }
 
     #[inline]
@@ -179,11 +178,7 @@ impl ByteMask {
 
     /// Visits set lanes in input order, stopping at the first error.
     #[inline]
-    pub fn try_for_each_set<E>(
-        self,
-        base: usize,
-        mut f: impl FnMut(usize) -> Result<(), E>,
-    ) -> Result<(), E> {
+    pub fn try_for_each_set<E>(self, base: usize, mut f: impl FnMut(usize) -> Result<(), E>) -> Result<(), E> {
         let mut bits = self.bits;
         while let Some(lane) = self.first(bits) {
             if let Some(at) = base.checked_add(lane) {
@@ -281,6 +276,6 @@ pub const fn is_hardware_simd_active() -> bool {
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod scan_tests;
+#[cfg(test)]
+mod tests;

@@ -94,7 +94,9 @@ pub(super) fn finish(w: WorldRef<'_>, floats: Vec<(u64, Draw)>, sc: f32) -> Vec<
     let mut out = Vec::with_capacity(floats.len().min(16)); // alloc: the frame's windowed overlays, none or one or two
     for (id, mut draw) in floats {
         let Some(l) = w.entity_from_id(id).try_cloned::<&Laid>() else {
-            eprintln!("harness-native: windowed overlay {id} was drawn but has no Laid: its window is not shown this frame");
+            eprintln!(
+                "harness-native: windowed overlay {id} was drawn but has no Laid: its window is not shown this frame"
+            );
             continue;
         };
         let (x0, y0) = ((l.x * sc).floor() / sc, (l.y * sc).floor() / sc);
@@ -111,8 +113,8 @@ pub(super) fn finish(w: WorldRef<'_>, floats: Vec<(u64, Draw)>, sc: f32) -> Vec<
             ([p.x - x0, p.y - y0, p.w * p.scale, p.h * p.scale], p.alpha.clamp(0.0, 1.0), p.scale)
         });
         let radius = node.try_cloned::<&harness_native_ui_look_api::Shape>().map_or(0.0, |s| s.radius) * scale;
-        let ignores_mouse = view::prefab(w, "hn.HoverHelp")
-            .is_some_and(|help| node.owns((flecs::IsA::ID, help.id().0)));
+        let ignores_mouse =
+            view::prefab(w, "hn.HoverHelp").is_some_and(|help| node.owns((flecs::IsA::ID, help.id().0)));
         out.push(Float { id, rect, draw, glass, radius, plate, alpha, ignores_mouse });
     }
     out

@@ -13,8 +13,8 @@ use blaze_own::{Alloc, Vec, format_in};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls};
 
 use crate::{
-    Error, Follow, H1Plant, Limits, Method, Origin, Range, Redirects, Request, Response, ResponseOpts,
-    Why, write_request,
+    Error, Follow, H1Plant, Limits, Method, Origin, Range, Redirects, Request, Response, ResponseOpts, Why,
+    write_request,
 };
 
 const LIMITS: Limits = Limits { most_head: 16 << 10, most_headers: 64, most_body: 1 << 24, most_chunk_line: 4096 };
@@ -137,8 +137,8 @@ fn every_split(tape: &Tape, plant: impl Planted<H1Plant>) -> Result<(), Broken<S
     let response = chunked(tape, &body);
     let differs = |cut, refused| Broken::Oracle(SplitBroken::Differs { cut, refused });
     for cut in 0..=response.len() {
-        let (status, got) = parse_planted(LIMITS, &response, &[cut], false, plant)
-            .map_err(|e| differs(Some(cut), Some(e)))?;
+        let (status, got) =
+            parse_planted(LIMITS, &response, &[cut], false, plant).map_err(|e| differs(Some(cut), Some(e)))?;
         if status != 200 || got.as_slice() != body.as_slice() {
             return Err(differs(Some(cut), None));
         }
@@ -364,21 +364,34 @@ fn ambiguous_framing_is_refused() {
 #[test]
 fn singleton_fields_cannot_repeat_or_move_into_trailers() {
     let singletons = [
-        ("Content-Type", "content-type"), ("Content-Location", "content-location"),
-        ("Authorization", "authorization"), ("Proxy-Authorization", "proxy-authorization"),
+        ("Content-Type", "content-type"),
+        ("Content-Location", "content-location"),
+        ("Authorization", "authorization"),
+        ("Proxy-Authorization", "proxy-authorization"),
     ];
     for (name, lower) in singletons {
         let wire = format_in!(heap(), "HTTP/1.1 200 OK\r\n{name}: one\r\n{lower}: two\r\n\r\n");
         assert_eq!(parse(wire.as_bytes(), &[], false).map_err(|e| e.why), Err(Why::HeaderLine), "{name}");
         let request = Request {
-            method: "GET", target: "/", host: "example.org", range: None, body_len: None, close: true,
+            method: "GET",
+            target: "/",
+            host: "example.org",
+            range: None,
+            body_len: None,
+            close: true,
             headers: &[(name, "one"), (lower, "two")],
         };
         let result = write_request(&request, &mut Vec::new_in(heap())).map_err(|e| e.why);
         assert_eq!(result, Err(Why::HeaderName { index: 1 }), "{lower}");
     }
     for name in singletons.into_iter().map(|(name, _)| name).chain([
-        "TE", "Expect", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since", "If-Range",
+        "TE",
+        "Expect",
+        "If-Match",
+        "If-None-Match",
+        "If-Modified-Since",
+        "If-Unmodified-Since",
+        "If-Range",
     ]) {
         let wire = format_in!(heap(), "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n{name}: x\r\n\r\n");
         assert_eq!(parse(wire.as_bytes(), &[], false).map_err(|e| e.why), Err(Why::HeaderLine), "{name}");
@@ -389,8 +402,15 @@ fn singleton_fields_cannot_repeat_or_move_into_trailers() {
 fn bodyless_transfer_codings_are_checked_in_order() {
     for (status, head) in [(200, true), (304, false)] {
         for coding in [
-            "chunked, gzip", "gzip, CHUNKED, chunked", "chunked;ext=x", ", ,", "chunked,,gzip",
-            "bad/name", "foo;a=\"open", "foo;a=", "chunked\r\nTransfer-Encoding: chunked",
+            "chunked, gzip",
+            "gzip, CHUNKED, chunked",
+            "chunked;ext=x",
+            ", ,",
+            "chunked,,gzip",
+            "bad/name",
+            "foo;a=\"open",
+            "foo;a=",
+            "chunked\r\nTransfer-Encoding: chunked",
         ] {
             let wire = format_in!(heap(), "HTTP/1.1 {status} OK\r\nTransfer-Encoding: {coding}\r\n\r\n");
             assert_eq!(parse(wire.as_bytes(), &[], head).map_err(|e| e.why), Err(Why::TransferEncoding), "{coding}");
@@ -406,7 +426,8 @@ fn bodyless_transfer_codings_are_checked_in_order() {
 
 #[test]
 fn chunk_size_width_and_trailer_bytes_have_exact_bounds() {
-    let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n00000000000000001\r\nx\r\n00000000000000000\r\n\r\n";
+    let wire =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n00000000000000001\r\nx\r\n00000000000000000\r\n\r\n";
     assert_eq!(parse(wire, &[], false).expect("leading zeroes").1.as_slice(), b"x");
     let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: 01234567890123456789\r\nY: 01234567890123456789\r\n\r\n";
     for cut in 0..=wire.len() {
@@ -470,7 +491,8 @@ fn line_and_framing_errors_survive_every_split() {
     }
     let reset = b"HTTP/1.1 205 Reset\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
     assert_eq!(parse(reset, &[], false).expect("empty reset").0, 205);
-    let chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1 ; x = \"a\\\"b\"\r\nx\r\n0\r\nX: a\r\nY: b\r\n\r\n";
+    let chunk =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1 ; x = \"a\\\"b\"\r\nx\r\n0\r\nX: a\r\nY: b\r\n\r\n";
     assert_eq!(parse(chunk, &[], false).expect("quoted extension").1.as_slice(), b"x");
     let tabs = b"HTTP/1.1 200 All\tGood\r\nTransfer-Encoding:\tchunked\t\r\n\r\n1\t;\tx\t=\ty\r\nx\r\n0\r\n\r\n";
     for cut in 0..=tabs.len() {
@@ -504,7 +526,8 @@ fn a_range_is_taken_only_as_asked() {
     let asked = Range { first: 100, last: Some(199) };
     let ok = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 100-199/1000\r\nContent-Length: 100\r\n\r\n";
     assert_eq!(ranged(ok, asked), Ok((100, 199)));
-    let repeated = b"HTTP/1.1 206 Partial\r\nContent-Range: bytes 100-199/200\r\ncontent-range: bytes 100-199/200\r\n\r\n";
+    let repeated =
+        b"HTTP/1.1 206 Partial\r\nContent-Range: bytes 100-199/200\r\ncontent-range: bytes 100-199/200\r\n\r\n";
     assert_eq!(ranged(repeated, asked), Err(Why::ContentRange));
     let overflow = b"HTTP/1.1 206 Partial\r\nContent-Range: bytes 100-199/18446744073709551616\r\n\r\n";
     assert_eq!(ranged(overflow, asked), Err(Why::ContentRange));
@@ -606,9 +629,15 @@ fn requests_are_written_in_one_order_and_checked() {
     for value in ["a\0b", "a\x0bb", "a\x7fb"] {
         assert_eq!(refuse(Request { headers: &[("X", value)], ..request }), Err(Why::HeaderValue { index: 0 }));
     }
-    assert_eq!(refuse(Request { headers: &[("X", "a\r\nInjected: 1")], ..request }), Err(Why::HeaderValue { index: 0 }));
+    assert_eq!(
+        refuse(Request { headers: &[("X", "a\r\nInjected: 1")], ..request }),
+        Err(Why::HeaderValue { index: 0 })
+    );
     assert_eq!(refuse(Request { headers: &[("Bad Name", "a")], ..request }), Err(Why::HeaderName { index: 0 }));
-    assert_eq!(refuse(Request { headers: &[("a", "b"), ("host", "evil")], ..request }), Err(Why::HeaderName { index: 1 }));
+    assert_eq!(
+        refuse(Request { headers: &[("a", "b"), ("host", "evil")], ..request }),
+        Err(Why::HeaderName { index: 1 })
+    );
     for (first, second) in [("ETag", "etag"), ("Content-Range", "content-range"), ("Location", "location")] {
         let headers = [(first, "a"), (second, "b")];
         assert_eq!(refuse(Request { headers: &headers, ..request }), Err(Why::HeaderName { index: 1 }));
@@ -630,7 +659,10 @@ fn requests_are_written_in_one_order_and_checked() {
     }
     let proxy = Request { host: "[::1]", target: "http://[::1]:80/a?q", ..request };
     write_request(&proxy, &mut out).expect("absolute proxy target");
-    assert_eq!(refuse(Request { range: Some(Range { first: 5, last: Some(4) }), ..request }), Err(Why::RangeOrder { first: 5, last: 4 }));
+    assert_eq!(
+        refuse(Request { range: Some(Range { first: 5, last: Some(4) }), ..request }),
+        Err(Why::RangeOrder { first: 5, last: 4 })
+    );
 }
 
 /// `feed_head` stops where the body starts, interim heads read past; the rest is the body's.

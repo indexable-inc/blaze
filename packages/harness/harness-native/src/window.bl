@@ -10,34 +10,33 @@ use crate::app::{App, Chrome, KeyMods, MenuLine, Outcome};
 use crate::gpu::{self, Dest, Renderer};
 use crate::single::{self, Ask};
 use crate::term::{self, Button, KeyAction};
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use harness_native_render::hdr::Headroom;
+use harness_native_ui_input_api::Pointer;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSColor, NSColorPanel, NSColorSpace, NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSPasteboard,
-    NSPasteboardTypeFileURL, NSPasteboardTypeString, NSResponder, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions,
-    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions, NSBackingStoreType, NSColor,
+    NSColorPanel, NSColorSpace, NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSMenu,
+    NSMenuItem, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSResponder, NSTextInputClient,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility,
 };
-use harness_native_render::hdr::Headroom;
-use harness_native_ui_input_api::Pointer;
 use objc2_core_foundation::CGSize;
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceExtendedSRGB};
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSNotification, NSObject,
-    NSObjectProtocol, NSPoint, NSRange, NSRangePointer, NSRect, NSRunLoop, NSRunLoopCommonModes,
-    NSSize, NSString, NSUInteger,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSNotification, NSObject, NSObjectProtocol,
+    NSPoint, NSRange, NSRangePointer, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger,
 };
 use objc2_metal::MTLCreateSystemDefaultDevice;
 use objc2_quartz_core::{
-    CAFrameRateRange, CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate,
-    CAMetalLayer, kCAGravityTopLeft,
+    CAFrameRateRange, CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate, CAMetalLayer,
+    kCAGravityTopLeft,
 };
-use core::cell::RefCell;
 use std::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const INITIAL: (f64, f64) = (1180.0, 760.0);
 /// Match harness-native-render's maximum 2D texture edge, in backing pixels.
@@ -110,17 +109,20 @@ impl Drop for State {
 /// icon) brings the window back ([`untuck`]).
 fn tuck(st: &mut State, sid: u64) {
     let Some(mtm) = MainThreadMarker::new() else { return };
-    let block = block2::RcBlock::new(move |_: core::ptr::NonNull<objc2_foundation::NSTimer>| callback(|| {
-        let now = objc2_quartz_core::CACurrentMediaTime();
-        with(|st| {
-            let Some(m) = st.mini.as_mut() else { return };
-            let (face, running) = st.app.tucked(m.sid);
-            m.step(now, face, running);
-        });
-    }));
+    let block = block2::RcBlock::new(move |_: core::ptr::NonNull<objc2_foundation::NSTimer>| {
+        callback(|| {
+            let now = objc2_quartz_core::CACurrentMediaTime();
+            with(|st| {
+                let Some(m) = st.mini.as_mut() else { return };
+                let (face, running) = st.app.tucked(m.sid);
+                m.step(now, face, running);
+            });
+        })
+    });
     // SAFETY: the block runs on the main thread (a main-run-loop timer) and touches only main-thread state.
     let timer = unsafe { objc2_foundation::NSTimer::timerWithTimeInterval_repeats_block(1.0 / 12.0, true, &block) };
-    let Some(mini) = mini::Mini::show(mtm, &st.window, sid, timer.clone(), objc2_quartz_core::CACurrentMediaTime()) else {
+    let Some(mini) = mini::Mini::show(mtm, &st.window, sid, timer.clone(), objc2_quartz_core::CACurrentMediaTime())
+    else {
         eprintln!("harness-native: mini view or backing layer unavailable, leaving the window as it was");
         return;
     };
@@ -303,7 +305,6 @@ fn step_without_drawable() {
     }
 }
 
-
 /// The display link is paused (the app went idle): the next daemon message must wake it. While it runs, each frame
 /// drains the daemon's messages itself, so the daemon's threads leave the main thread alone.
 static ASLEEP: AtomicBool = AtomicBool::new(false);
@@ -323,19 +324,19 @@ fn wake_from_any_thread() -> Arc<dyn Fn() + Send + Sync> {
             return;
         }
         // Only unpause: the frame drains the message and draws on if it changed anything (`daemon`), else sleeps again.
-        crate::main_queue::post(move || callback(|| {
-            with(|st| {
-                if let Some(log) = st.framelog.as_mut() {
-                    log.wake(
-                        st.link.isPaused(),
-                        st.window
-                            .occlusionState()
-                            .contains(objc2_app_kit::NSWindowOcclusionState::Visible),
-                    );
-                }
-                st.link.setPaused(false);
-            });
-        }));
+        crate::main_queue::post(move || {
+            callback(|| {
+                with(|st| {
+                    if let Some(log) = st.framelog.as_mut() {
+                        log.wake(
+                            st.link.isPaused(),
+                            st.window.occlusionState().contains(objc2_app_kit::NSWindowOcclusionState::Visible),
+                        );
+                    }
+                    st.link.setPaused(false);
+                });
+            })
+        });
     })
 }
 
@@ -346,30 +347,34 @@ static FRAMES_DRAWN: AtomicU64 = AtomicU64::new(0);
 /// on by the time slept (den-native's `mascot_rest`), unless a frame was drawn meanwhile (their clocks ran with it).
 fn arm_kip_nap(secs: f64) {
     let at = FRAMES_DRAWN.load(Ordering::SeqCst);
-    after(secs.clamp(0.05, 60.0), move || callback(|| {
-        if FRAMES_DRAWN.load(Ordering::SeqCst) != at {
-            return;
-        }
-        with(|st| {
-            st.app.kip_woke(secs);
-            st.link.setPaused(false);
-        });
-    }));
+    after(secs.clamp(0.05, 60.0), move || {
+        callback(|| {
+            if FRAMES_DRAWN.load(Ordering::SeqCst) != at {
+                return;
+            }
+            with(|st| {
+                st.app.kip_woke(secs);
+                st.link.setPaused(false);
+            });
+        })
+    });
 }
 
 /// The app went idle with a finished row lingering in the tree: wake in `secs`, when its linger is out and it folds
 /// away, unless a frame was drawn meanwhile (that frame armed the next wake itself, if one is still due).
 fn arm_linger(secs: f64) {
     let at = FRAMES_DRAWN.load(Ordering::SeqCst);
-    after(secs.clamp(0.02, 60.0), move || callback(|| {
-        if FRAMES_DRAWN.load(Ordering::SeqCst) != at {
-            return;
-        }
-        with(|st| {
-            st.app.linger_woke();
-            st.link.setPaused(false);
-        });
-    }));
+    after(secs.clamp(0.02, 60.0), move || {
+        callback(|| {
+            if FRAMES_DRAWN.load(Ordering::SeqCst) != at {
+                return;
+            }
+            with(|st| {
+                st.app.linger_woke();
+                st.link.setPaused(false);
+            });
+        })
+    });
 }
 
 /// The headroom of the screen `view`'s window is on (SDR when it is on none). Public NSScreen API: CoreDisplay's private
@@ -393,43 +398,51 @@ const HEADROOM_WATCH: core::time::Duration = core::time::Duration::from_millis(5
 /// only if it moved (the frame re-arms this when it idles again), unless a frame was drawn meanwhile.
 fn arm_headroom_watch() {
     let at = FRAMES_DRAWN.load(Ordering::SeqCst);
-    after(HEADROOM_WATCH.as_secs_f64(), move || callback(|| {
-        if FRAMES_DRAWN.load(Ordering::SeqCst) != at {
-            return;
-        }
-        let moved = with(|st| {
-            let h = st.window.contentView().map_or(Headroom::SDR, |v| screen_headroom(&v));
-            h != st.app.headroom
-        });
-        match moved {
-            Some(true) => {
-                with(|st| {
-                    st.app.poke();
-                    st.link.setPaused(false);
-                });
+    after(HEADROOM_WATCH.as_secs_f64(), move || {
+        callback(|| {
+            if FRAMES_DRAWN.load(Ordering::SeqCst) != at {
+                return;
             }
-            // Unchanged: keep watching while idle.
-            Some(false) => arm_headroom_watch(),
-            None => {}
-        }
-    }));
+            let moved = with(|st| {
+                let h = st.window.contentView().map_or(Headroom::SDR, |v| screen_headroom(&v));
+                h != st.app.headroom
+            });
+            match moved {
+                Some(true) => {
+                    with(|st| {
+                        st.app.poke();
+                        st.link.setPaused(false);
+                    });
+                }
+                // Unchanged: keep watching while idle.
+                Some(false) => arm_headroom_watch(),
+                None => {}
+            }
+        })
+    });
 }
 
 /// F3's overlay is shown and the app idle: wake once in its tick (about 4 Hz), no sooner.
 fn arm_stats_tick() {
-    after(crate::app::STATS_TICK.as_secs_f64(), || callback(|| {
-        with(|st| {
-            st.app.stats_wake();
-            st.link.setPaused(false);
-        });
-    }));
+    after(crate::app::STATS_TICK.as_secs_f64(), || {
+        callback(|| {
+            with(|st| {
+                st.app.stats_wake();
+                st.link.setPaused(false);
+            });
+        })
+    });
 }
 
 /// Hover help owns one short deadline while the view is idle. A generation makes a late callback inert.
 fn arm_tooltip(generation: u64, secs: f64) {
-    after(secs, move || callback(|| {
-        if with(|st| st.app.tooltip_woke(generation)).unwrap_or(false) { wake(); }
-    }));
+    after(secs, move || {
+        callback(|| {
+            if with(|st| st.app.tooltip_woke(generation)).unwrap_or(false) {
+                wake();
+            }
+        })
+    });
 }
 
 fn mods_of(flags: NSEventModifierFlags) -> KeyMods {
@@ -1096,21 +1109,13 @@ impl HarnessView {
     fn send_key(&self, event: &NSEvent, text: Option<&str>, action: KeyAction) {
         let m = mods_of(event.modifierFlags());
         let text = text.map(str::to_owned).unwrap_or_else(|| {
-            let typed =
-                if m.alt { event.charactersIgnoringModifiers() } else { event.characters() };
+            let typed = if m.alt { event.charactersIgnoringModifiers() } else { event.characters() };
             typed.map(|s| s.to_string()).unwrap_or_default()
         });
         let unshifted = event
             .charactersByApplyingModifiers(NSEventModifierFlags::empty())
             .and_then(|s| s.to_string().chars().next());
-        let k = term::KeyIn {
-            code: event.keyCode(),
-            text: &text,
-            unshifted,
-            mods: m,
-            action,
-            composing: false,
-        };
+        let k = term::KeyIn { code: event.keyCode(), text: &text, unshifted, mods: m, action, composing: false };
         // A Command key that reached keyDown (no key equivalent took it) can still be bound to a selector (`copy:`).
         if let Some(crate::app::Outcome::Selector(sel)) = with(|st| st.app.key(&k)) {
             if !send_selector(self.mtm(), &sel) {
@@ -1161,8 +1166,10 @@ impl HarnessView {
         let points = self.bounds().size;
         let pixels = self.convertSizeToBacking(points);
         let rounded = CGSize::new(pixels.width.round(), pixels.height.round());
-        if !DRAWABLE_EDGE.contains(&rounded.width) || !DRAWABLE_EDGE.contains(&rounded.height)
-            || !DRAWABLE_EDGE.contains(&points.width) || !DRAWABLE_EDGE.contains(&points.height)
+        if !DRAWABLE_EDGE.contains(&rounded.width)
+            || !DRAWABLE_EDGE.contains(&rounded.height)
+            || !DRAWABLE_EDGE.contains(&points.width)
+            || !DRAWABLE_EDGE.contains(&points.height)
         {
             return None;
         }
@@ -1208,11 +1215,7 @@ impl HarnessView {
         })
         .flatten();
         if let Some(m) = menu {
-            NSApplication::sharedApplication(self.mtm()).setMainMenu(Some(&main_menu(
-                self.mtm(),
-                &m,
-                Some(self),
-            )));
+            NSApplication::sharedApplication(self.mtm()).setMainMenu(Some(&main_menu(self.mtm(), &m, Some(self))));
         }
         let headroom = screen_headroom(self);
         with(|st| {
@@ -1223,18 +1226,15 @@ impl HarnessView {
             }
             let dt = crate::narrow(st.last.map_or(1.0 / 120.0, |l| (t - l).clamp(0.0, 0.1)));
             st.last = Some(t);
-            (st.points, st.backing) = ((crate::narrow(points.width), crate::narrow(points.height)), crate::narrow(backing));
+            (st.points, st.backing) =
+                ((crate::narrow(points.width), crate::narrow(points.height)), crate::narrow(backing));
             // The screen the windowed overlays are kept on, before layout places them.
             if let Some(room) = overlay::screen_room(&st.window, self) {
                 st.app.set_screen(room);
             }
             let renderer = &st.renderer;
-            let draw = st.app.frame(
-                st.points,
-                st.backing,
-                dt,
-                &mut |x, y, w, h, b| renderer.upload_atlas(x, y, w, h, b),
-            );
+            let draw =
+                st.app.frame(st.points, st.backing, dt, &mut |x, y, w, h, b| renderer.upload_atlas(x, y, w, h, b));
             // The live line's tuck button: the window goes away until its turn is done (mini.rs).
             if let Some(sid) = st.app.take_tuck() {
                 tuck(st, sid);
@@ -1348,42 +1348,47 @@ fn bench_clock(view: &Retained<HarnessView>, hz: f64) -> Retained<objc2_foundati
     let view = view.clone();
     let tex: RefCell<Option<gpu::Tex>> = RefCell::new(None);
     let last = core::cell::Cell::new(0.0f64);
-    let block = block2::RcBlock::new(move |_: core::ptr::NonNull<objc2_foundation::NSTimer>| callback(|| {
-        let Some((paused, texture)) = with(|st| {
-            let size = st.layer.drawableSize();
-            if !DRAWABLE_EDGE.contains(&size.width) || !DRAWABLE_EDGE.contains(&size.height) {
-                return None;
+    let block = block2::RcBlock::new(move |_: core::ptr::NonNull<objc2_foundation::NSTimer>| {
+        callback(|| {
+            let Some((paused, texture)) = with(|st| {
+                let size = st.layer.drawableSize();
+                if !DRAWABLE_EDGE.contains(&size.width) || !DRAWABLE_EDGE.contains(&size.height) {
+                    return None;
+                }
+                let (Ok(w), Ok(h)) =
+                    (usize::try_from(crate::whole(size.width)), usize::try_from(crate::whole(size.height)))
+                else {
+                    return None;
+                };
+                let Ok(mut tex) = tex.try_borrow_mut() else { return None };
+                let texture = match tex.as_ref() {
+                    Some(t)
+                        if objc2_metal::MTLTexture::width(&**t) == w && objc2_metal::MTLTexture::height(&**t) == h =>
+                    {
+                        t.clone()
+                    }
+                    Some(_) | None => tex.insert(st.renderer.offscreen(w, h)).clone(),
+                };
+                // At the rate the link is asked for (the calm rate while only a dot breathes), as the link would call.
+                let want = f64::from(st.link.preferredFrameRateRange().preferred).clamp(1.0, hz);
+                Some((
+                    st.link.isPaused() || objc2_quartz_core::CACurrentMediaTime() - last.get() < 1.0 / want - 0.5 / hz,
+                    texture,
+                ))
+            })
+            .flatten() else {
+                return;
+            };
+            if paused {
+                return;
             }
-            let (Ok(w), Ok(h)) = (usize::try_from(crate::whole(size.width)), usize::try_from(crate::whole(size.height))) else {
-                return None;
-            };
-            let Ok(mut tex) = tex.try_borrow_mut() else { return None };
-            let texture = match tex.as_ref() {
-                Some(t) if objc2_metal::MTLTexture::width(&**t) == w
-                    && objc2_metal::MTLTexture::height(&**t) == h => t.clone(),
-                Some(_) | None => tex.insert(st.renderer.offscreen(w, h)).clone(),
-            };
-            // At the rate the link is asked for (the calm rate while only a dot breathes), as the link would call.
-            let want = f64::from(st.link.preferredFrameRateRange().preferred).clamp(1.0, hz);
-            Some((
-                st.link.isPaused()
-                    || objc2_quartz_core::CACurrentMediaTime() - last.get() < 1.0 / want - 0.5 / hz,
-                texture,
-            ))
-        }).flatten() else {
-            return;
-        };
-        if paused {
-            return;
-        }
-        let now = objc2_quartz_core::CACurrentMediaTime();
-        last.set(now);
-        view.frame_into(Dest::Texture(texture), now, now + 1.0 / hz, now + 2.0 / hz);
-    }));
+            let now = objc2_quartz_core::CACurrentMediaTime();
+            last.set(now);
+            view.frame_into(Dest::Texture(texture), now, now + 1.0 / hz, now + 2.0 / hz);
+        })
+    });
     // SAFETY: the block runs on the main thread (a main-run-loop timer) and touches only main-thread state.
-    unsafe {
-        objc2_foundation::NSTimer::timerWithTimeInterval_repeats_block(1.0 / hz, true, &block)
-    }
+    unsafe { objc2_foundation::NSTimer::timerWithTimeInterval_repeats_block(1.0 / hz, true, &block) }
 }
 
 /// `HARNESS_NATIVE_FRAMELOG=<path>`: one line a display-link callback (media-time seconds: entered, target, target
@@ -1416,7 +1421,15 @@ mod framelog {
             }
         }
 
-        pub fn note(&mut self, entered: f64, target: f64, present: f64, built: f64, rendered: f64, gpu_ms: f32) -> std::io::Result<()> {
+        pub fn note(
+            &mut self,
+            entered: f64,
+            target: f64,
+            present: f64,
+            built: f64,
+            rendered: f64,
+            gpu_ms: f32,
+        ) -> std::io::Result<()> {
             let w = &mut self.file;
             writeln!(w, "{entered:.6} {target:.6} {present:.6} {built:.6} {rendered:.6} {gpu_ms:.3}")?;
             w.flush()
@@ -1486,8 +1499,7 @@ fn shift_window(st: &mut State) {
 /// felt under the finger as they happen. On a trackpad without the actuator, or a mouse, it plays nothing.
 fn play(pulses: &[crate::haptic::Haptic]) {
     use objc2_app_kit::{
-        NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime,
-        NSHapticFeedbackPerformer,
+        NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer,
     };
     for p in pulses {
         let pattern = match p {
@@ -1519,9 +1531,7 @@ fn is_dark(view: &NSView) -> bool {
 
 /// Show the traffic lights at `alpha` (they live on the sidebar: Dia's), hidden outright once they are gone.
 fn set_lights(window: &NSWindow, alpha: f32) {
-    for kind in
-        [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton]
-    {
+    for kind in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
         if let Some(b) = window.standardWindowButton(kind) {
             b.setAlphaValue(f64::from(alpha));
             b.setHidden(alpha <= 0.0);
@@ -1548,9 +1558,7 @@ fn chrome(window: &NSWindow, log: bool) -> Chrome {
     let height = window.frame().size.height;
     let strip = (height - window.contentLayoutRect().size.height).max(0.0);
     let mut right: f64 = 0.0;
-    for kind in
-        [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton]
-    {
+    for kind in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
         let Some(b) = window.standardWindowButton(kind) else { continue };
         // In window coordinates: origin at the bottom left, `height` tall.
         let r = b.convertRect_toView(b.bounds(), None);
@@ -1568,10 +1576,7 @@ fn chrome(window: &NSWindow, log: bool) -> Chrome {
     if log {
         eprintln!("harness-native: chrome strip={strip} lights_right={right}");
     }
-    Chrome {
-        strip: crate::narrow(strip),
-        title_x: if right > 0.0 { crate::narrow(right + TITLE_GAP) } else { 0.0 },
-    }
+    Chrome { strip: crate::narrow(strip), title_x: if right > 0.0 { crate::narrow(right + TITLE_GAP) } else { 0.0 } }
 }
 
 /// `HARNESS_NATIVE_CHROME_TEST`: resize this app's own window (no focus taken), logging the title bar after it, so a
@@ -1579,13 +1584,15 @@ fn chrome(window: &NSWindow, log: bool) -> Chrome {
 /// a Space (and the screen); `windowChromeChanged:` handles its exit the same way.
 fn chrome_test(_window: &NSWindow) {
     fn later(secs: f64, f: fn(&NSWindow)) {
-        after(secs, move || callback(|| {
-            let w = with(|st| (st.window.clone(), st.app.config().is_set(crate::config::Var::ChromeLog)));
-            if let Some((w, log)) = w {
-                f(&w);
-                eprintln!("harness-native: chrome test step at {secs}s: {:?}", chrome(&w, log));
-            }
-        }));
+        after(secs, move || {
+            callback(|| {
+                let w = with(|st| (st.window.clone(), st.app.config().is_set(crate::config::Var::ChromeLog)));
+                if let Some((w, log)) = w {
+                    f(&w);
+                    eprintln!("harness-native: chrome test step at {secs}s: {:?}", chrome(&w, log));
+                }
+            })
+        });
     }
     later(2.0, |w| {
         let mut f = w.frame();
@@ -1605,10 +1612,9 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
     use crate::config::Var;
     let config = &grants.config;
     let framelog = match config.get(Var::FrameLog) {
-        Some(path) => Some(
-            framelog::FrameLog::create(path)
-                .map_err(|e| format!("HARNESS_NATIVE_FRAMELOG={path}: {e}"))?,
-        ),
+        Some(path) => {
+            Some(framelog::FrameLog::create(path).map_err(|e| format!("HARNESS_NATIVE_FRAMELOG={path}: {e}"))?)
+        }
         None => None,
     };
     let no_activate = no_activate(config);
@@ -1623,14 +1629,20 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
         let mut fields = raw.split(',');
         let mut rect = [0.0; 4];
         for value in &mut rect {
-            *value = fields.next().ok_or("HARNESS_NATIVE_FRAME requires x,y,w,h")?
-                .trim().parse::<f64>().map_err(|e| format!("HARNESS_NATIVE_FRAME: {e}"))?;
+            *value = fields
+                .next()
+                .ok_or("HARNESS_NATIVE_FRAME requires x,y,w,h")?
+                .trim()
+                .parse::<f64>()
+                .map_err(|e| format!("HARNESS_NATIVE_FRAME: {e}"))?;
         }
         let [x, y, w, h] = rect;
         // Keep the origin representable in window-server coordinates and each
         // dimension within the renderer's maximum 2D texture edge even at 1x.
-        if fields.next().is_some() || ![x, y].iter().all(|v| v.abs() <= f64::from(f32::MAX))
-            || !DRAWABLE_EDGE.contains(&w) || !DRAWABLE_EDGE.contains(&h)
+        if fields.next().is_some()
+            || ![x, y].iter().all(|v| v.abs() <= f64::from(f32::MAX))
+            || !DRAWABLE_EDGE.contains(&w)
+            || !DRAWABLE_EDGE.contains(&h)
         {
             return Err("HARNESS_NATIVE_FRAME requires finite x,y and sizes in 1..=16384".into());
         }
@@ -1679,9 +1691,7 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
     // Not opaque: the drawable's alpha (premultiplied, as every pipeline blends) lets the vibrancy through.
     layer.setOpaque(false);
     // SAFETY: kCGColorSpaceExtendedSRGB is a valid static colour space name.
-    layer.setColorspace(
-        CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedSRGB })).as_deref(),
-    );
+    layer.setColorspace(CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedSRGB })).as_deref());
     // EDR: values past 1.0 in the extended sRGB target show brighter than SDR white, up to the screen's headroom
     // (`screen_headroom`); SDR content (everything at or under 1.0) is unchanged. `preferredDynamicRange` replaces the
     // deprecated `wantsExtendedDynamicRangeContent` (macOS 26).
@@ -1734,11 +1744,7 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
         app.select_session(sid);
     }
     // The menu bar, from the keys' actions and bindings (rebuilt in `frame` when they are loaded again).
-    NSApplication::sharedApplication(mtm).setMainMenu(Some(&main_menu(
-        mtm,
-        &binding_menu(&app),
-        Some(&*view),
-    )));
+    NSApplication::sharedApplication(mtm).setMainMenu(Some(&main_menu(mtm, &binding_menu(&app), Some(&*view))));
     let menu_gen = app.keys_gen();
     let overlays = overlay::Overlays::new(view.clone(), renderer.device().clone());
     STATE.with(|s| {
@@ -1858,12 +1864,7 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
             objc2_app_kit::NSWindowDidEnterFullScreenNotification,
             objc2_app_kit::NSWindowDidExitFullScreenNotification,
         ] {
-            center.addObserver_selector_name_object(
-                &view,
-                sel!(windowChromeChanged:),
-                Some(name),
-                Some(&window),
-            );
+            center.addObserver_selector_name_object(&view, sel!(windowChromeChanged:), Some(name), Some(&window));
         }
     }
     window.center();
@@ -1871,8 +1872,7 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
     // frame clock in a corner no other window covers (an occluded window's display link stops calling).
     if let Some([x, y, w, h]) = frame {
         let top = objc2_app_kit::NSScreen::mainScreen(mtm).map_or(0.0, |s| s.frame().size.height);
-        window
-            .setFrame_display(NSRect::new(NSPoint::new(x, top - y - h), NSSize::new(w, h)), false);
+        window.setFrame_display(NSRect::new(NSPoint::new(x, top - y - h), NSSize::new(w, h)), false);
     }
     window.makeFirstResponder(Some(&view));
     if no_activate {
@@ -1958,22 +1958,15 @@ struct AppDelegateIvars {
 
 impl AppDelegate {
     fn new(mtm: MainThreadMarker, launch: Launch, socket: Option<single::Socket>) -> Option<Retained<Self>> {
-        let this = Self::alloc(mtm).set_ivars(AppDelegateIvars {
-            launch: RefCell::new(Some(launch)),
-            socket: RefCell::new(socket),
-        });
+        let this = Self::alloc(mtm)
+            .set_ivars(AppDelegateIvars { launch: RefCell::new(Some(launch)), socket: RefCell::new(socket) });
         // SAFETY: NSObject's designated initializer consumes the allocated
         // subclass with initialized ivars and returns a nullable +1 object.
         unsafe { msg_send![super(this), init] }
     }
 }
 
-fn item(
-    mtm: MainThreadMarker,
-    title: &str,
-    action: objc2::runtime::Sel,
-    key: &str,
-) -> Retained<NSMenuItem> {
+fn item(mtm: MainThreadMarker, title: &str, action: objc2::runtime::Sel, key: &str) -> Retained<NSMenuItem> {
     // SAFETY: main_menu supplies only runAction: or sel_of actions, each void with one sender.
     unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -1985,11 +1978,7 @@ fn item(
     }
 }
 
-fn submenu(
-    mtm: MainThreadMarker,
-    title: &str,
-    items: &[Retained<NSMenuItem>],
-) -> Retained<NSMenuItem> {
+fn submenu(mtm: MainThreadMarker, title: &str, items: &[Retained<NSMenuItem>]) -> Retained<NSMenuItem> {
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
     for i in items {
         menu.addItem(i);
@@ -2036,21 +2025,20 @@ fn main_menu(
             if l.sep && !items.is_empty() {
                 items.push(NSMenuItem::separatorItem(mtm));
             }
-            let (key, mask) =
-                l.key.as_ref().map_or((String::new(), NSEventModifierFlags::empty()), |(k, m)| {
-                    let mut f = NSEventModifierFlags::empty();
-                    for (on, flag) in [
-                        (m.cmd, NSEventModifierFlags::Command),
-                        (m.shift, NSEventModifierFlags::Shift),
-                        (m.alt, NSEventModifierFlags::Option),
-                        (m.ctrl, NSEventModifierFlags::Control),
-                    ] {
-                        if on {
-                            f |= flag;
-                        }
+            let (key, mask) = l.key.as_ref().map_or((String::new(), NSEventModifierFlags::empty()), |(k, m)| {
+                let mut f = NSEventModifierFlags::empty();
+                for (on, flag) in [
+                    (m.cmd, NSEventModifierFlags::Command),
+                    (m.shift, NSEventModifierFlags::Shift),
+                    (m.alt, NSEventModifierFlags::Option),
+                    (m.ctrl, NSEventModifierFlags::Control),
+                ] {
+                    if on {
+                        f |= flag;
                     }
-                    (k.clone(), f)
-                });
+                }
+                (k.clone(), f)
+            });
             let it = item(mtm, &l.title, sel, &key);
             it.setKeyEquivalentModifierMask(mask);
             if l.selector.is_none() {
@@ -2094,7 +2082,12 @@ fn pasteboard_pngs(pb: &NSPasteboard) -> Vec<Vec<u8>> {
         let Some(tiff) = item.dataForType(unsafe { objc2_app_kit::NSPasteboardTypeTIFF }) else { continue };
         let Some(rep) = objc2_app_kit::NSBitmapImageRep::imageRepWithData(&tiff) else { continue };
         // SAFETY: an empty properties dictionary has the type the method takes.
-        let png = unsafe { rep.representationUsingType_properties(objc2_app_kit::NSBitmapImageFileType::PNG, &objc2_foundation::NSDictionary::new()) };
+        let png = unsafe {
+            rep.representationUsingType_properties(
+                objc2_app_kit::NSBitmapImageFileType::PNG,
+                &objc2_foundation::NSDictionary::new(),
+            )
+        };
         if let Some(png) = png {
             out.push(png.to_vec());
         }
@@ -2175,8 +2168,7 @@ pub fn dump_menu(bars: &[(String, Vec<MenuLine>)]) -> String {
                 "-" => "\u{2212}".into(),
                 k => k.to_uppercase(),
             };
-            let action =
-                it.action().map(|s| s.name().to_string_lossy().into_owned()).unwrap_or_default();
+            let action = it.action().map(|s| s.name().to_string_lossy().into_owned()).unwrap_or_default();
             out += &format!(
                 "  {:<18} {:<8} {}{}\n",
                 it.title(),
@@ -2191,21 +2183,23 @@ pub fn dump_menu(bars: &[(String, Vec<MenuLine>)]) -> String {
 
 /// Another launch asked for the window (and maybe a session): bring it forward on the main thread.
 fn asked(ask: Ask) {
-    crate::main_queue::post(move || callback(|| {
-        let Some(mtm) = MainThreadMarker::new() else { return };
-        with(|st| {
-            if let Ask::Select(sid) = ask {
-                st.app.select_session(sid);
-            }
-            st.app.poke();
-            st.link.setPaused(false);
-            if st.window.isMiniaturized() {
-                st.window.deminiaturize(None);
-            }
-            st.window.makeKeyAndOrderFront(None);
-        });
-        activate_foreground(mtm);
-    }));
+    crate::main_queue::post(move || {
+        callback(|| {
+            let Some(mtm) = MainThreadMarker::new() else { return };
+            with(|st| {
+                if let Ask::Select(sid) = ask {
+                    st.app.select_session(sid);
+                }
+                st.app.poke();
+                st.link.setPaused(false);
+                if st.window.isMiniaturized() {
+                    st.window.deminiaturize(None);
+                }
+                st.window.makeKeyAndOrderFront(None);
+            });
+            activate_foreground(mtm);
+        })
+    });
 }
 
 /// The app on `main`'s `grants`, holding the single-instance `listener` (when it has one) and showing session `select`
@@ -2251,11 +2245,17 @@ mod tests {
     fn haptic_feedback_api_exists() -> Result<(), String> {
         use objc2::runtime::{AnyClass, Sel};
         let class = AnyClass::get(c"NSHapticFeedbackManager").ok_or("AppKit has no NSHapticFeedbackManager")?;
-        assert!(class.class_method(Sel::register(c"defaultPerformer")).is_some(), "no +[NSHapticFeedbackManager defaultPerformer]");
+        assert!(
+            class.class_method(Sel::register(c"defaultPerformer")).is_some(),
+            "no +[NSHapticFeedbackManager defaultPerformer]"
+        );
         let performer = objc2_app_kit::NSHapticFeedbackManager::defaultPerformer();
         let performer: &objc2::runtime::AnyObject = performer.as_ref();
         let sel = Sel::register(c"performFeedbackPattern:performanceTime:");
-        assert!(performer.class().responds_to(sel), "the default performer does not take performFeedbackPattern:performanceTime:");
+        assert!(
+            performer.class().responds_to(sel),
+            "the default performer does not take performFeedbackPattern:performanceTime:"
+        );
         Ok(())
     }
 }

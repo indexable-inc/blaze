@@ -11,8 +11,7 @@ use core::fmt::{self, Write as _};
 use blaze_own::{AllocFailure, DropWith, Erased, LinearGuard, String, Vec, cap};
 
 use super::{
-    CommandSpec, MAX_SUBCOMMAND_DEPTH, PossibleValue, TryStringWriter, has_long, has_short,
-    has_visible_possible_values,
+    CommandSpec, MAX_SUBCOMMAND_DEPTH, PossibleValue, TryStringWriter, has_long, has_short, has_visible_possible_values,
 };
 
 /// Metadata placed into the `.TH` header and `.SH SEE ALSO` cross-references of generated man pages.
@@ -53,8 +52,7 @@ impl<A: Allocator> fmt::Debug for ManPage<A> {
 
 impl<A: Allocator> PartialEq for ManPage<A> {
     fn eq(&self, other: &Self) -> bool {
-        self.filename.as_str() == other.filename.as_str()
-            && self.content.as_str() == other.content.as_str()
+        self.filename.as_str() == other.filename.as_str() && self.content.as_str() == other.content.as_str()
     }
 }
 
@@ -97,10 +95,7 @@ pub fn escape_roff_into<W: fmt::Write>(text: &str, out: &mut W) -> fmt::Result {
 }
 
 /// Escape arbitrary UTF-8 text for roff into a freshly allocated [`String`] in `alloc`.
-pub fn escape_roff_in<A: Allocator + Copy>(
-    text: &str,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn escape_roff_in<A: Allocator + Copy>(text: &str, alloc: A) -> Result<String<A>, AllocFailure> {
     let mut buf = String::new_in(alloc);
     let mut writer = TryStringWriter { buf: &mut buf, err: None };
     if escape_roff_into(text, &mut writer).is_err() {
@@ -209,10 +204,7 @@ fn write_paragraphs_roff<W: fmt::Write>(text: &str, out: &mut W) -> fmt::Result 
     Ok(())
 }
 
-fn write_possible_values_roff<W: fmt::Write>(
-    values: &[PossibleValue<'_>],
-    out: &mut W,
-) -> fmt::Result {
+fn write_possible_values_roff<W: fmt::Write>(values: &[PossibleValue<'_>], out: &mut W) -> fmt::Result {
     out.write_str("[\\fIpossible values: \\fR")?;
     let mut first = true;
     for pv in values {
@@ -702,12 +694,7 @@ mod tests {
     #[test]
     fn renders_root_and_nested_man_pages_with_all_sections() {
         let h = heap();
-        let opts = ManOptions {
-            section: "1",
-            date: "2026-11-30",
-            source: "blaze 0.2.0",
-            manual: "Blaze Manual",
-        };
+        let opts = ManOptions { section: "1", date: "2026-11-30", source: "blaze 0.2.0", manual: "Blaze Manual" };
         let pages = render_all_man_pages_in(&ROOT_SPEC, &opts, h.alloc()).expect("all pages");
         assert_eq!(pages.len(), 3);
         assert_eq!(pages[0].filename.as_str(), "blaze.1");
@@ -734,7 +721,9 @@ mod tests {
 
         let gc = pages[2].content.as_str();
         assert!(gc.contains(".TH BLAZE-CACHE-GC 1 "));
-        assert!(gc.contains(".SH DESCRIPTION\nRemove records older than the retention window.\n.PP\nSafe to interrupt."));
+        assert!(
+            gc.contains(".SH DESCRIPTION\nRemove records older than the retention window.\n.PP\nSafe to interrupt.")
+        );
         assert!(gc.contains("[env: BLAZE_GC_DAYS]"));
         assert!(!gc.contains("secret"));
         assert!(gc.contains(".SH SEE ALSO\n\\fBblaze\\-cache\\fR(1)"));

@@ -101,7 +101,9 @@ impl<A: Allocator> Show for MetadataError<A> {
             MetadataWhy::TooLarge { most } => _ = out.str(" exceeds the ").int(*most).str("-byte limit"),
             MetadataWhy::Sql(e) => _ = out.str(": ").show(e),
             MetadataWhy::NoIdTitle => _ = out.str(": threads has no id/title columns"),
-            MetadataWhy::Json { line: Some(line), error } => _ = out.str(" line ").int(*line).str(": ").put_display(error),
+            MetadataWhy::Json { line: Some(line), error } => {
+                _ = out.str(" line ").int(*line).str(": ").put_display(error)
+            }
             MetadataWhy::Json { line: None, error } => _ = out.str(": ").put_display(error),
             MetadataWhy::ObjectMeta { id, error } => _ = out.byte(b' ').str(id).str(": ").put_display(error),
         }
@@ -136,7 +138,12 @@ pub fn apply_metadata<A: Allocator + Copy>(session: &mut Session<A>, all: &Metad
     let alloc = *session.key.allocator();
     let identity = text_in(alloc, |o| o.str(&session.agent).byte(b':').str(&session.chat_id));
     let Some(meta) = all.get(session.key.as_str()).or_else(|| all.get(identity.as_str())) else { return };
-    for (to, from) in [(&mut session.title, &meta.title), (&mut session.cwd, &meta.cwd), (&mut session.model, &meta.model), (&mut session.effort, &meta.effort)] {
+    for (to, from) in [
+        (&mut session.title, &meta.title),
+        (&mut session.cwd, &meta.cwd),
+        (&mut session.model, &meta.model),
+        (&mut session.effort, &meta.effort),
+    ] {
         if !from.is_empty() {
             to.clear();
             to.push_str(from);
@@ -211,7 +218,11 @@ fn codex_db<A: Allocator + Copy>(root: &str, alloc: A) -> Result<Option<String<A
         let name = entry.file_name();
         // A name that is not UTF-8 is no `state_<N>.sqlite`: not this file, whatever else it is.
         let Ok(name) = core::str::from_utf8(name.as_encoded_bytes()) else { continue };
-        let Some(version) = name.strip_prefix("state_").and_then(|s| s.strip_suffix(".sqlite")).and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let Some(version) =
+            name.strip_prefix("state_").and_then(|s| s.strip_suffix(".sqlite")).and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue
+        };
         if newest.as_ref().map_or(true, |(v, _)| version > *v) {
             newest = Some((version, join_in(root, name, alloc)));
         }
@@ -263,7 +274,13 @@ fn codex_sqlite<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A
     while let Some(r) = rows.next().map_err(|e| sql(e.into()))? {
         let s = |i| text_at(r, i).map(|t| String::from_str_in(t, alloc)).map_err(sql);
         let updated: i64 = r.get(5).map_err(|e| sql(e.into()))?;
-        let meta = SessionMetadata { title: s(1)?, cwd: s(2)?, model: s(3)?, effort: s(4)?, updated_ms: u64::try_from(updated).unwrap_or(0) };
+        let meta = SessionMetadata {
+            title: s(1)?,
+            cwd: s(2)?,
+            model: s(3)?,
+            effort: s(4)?,
+            updated_ms: u64::try_from(updated).unwrap_or(0),
+        };
         let id = text_at(r, 0).map_err(sql)?;
         all.insert(text_in(alloc, |o| o.str("codex:").str(id)), meta);
     }
@@ -293,8 +310,12 @@ fn codex_names<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A)
             }
             Err(error) => return Err(fail(path, MetadataWhy::Json { line: Some(i + 1), error }, alloc)),
         };
-        if let (Some(id), Some(title)) = (row.get("id").and_then(Value::as_str), row.get("thread_name").and_then(Value::as_str)) {
-            let entry = all.entry(text_in(alloc, |o| o.str("codex:").str(id))).or_insert_with(|| SessionMetadata::default_in(alloc));
+        if let (Some(id), Some(title)) =
+            (row.get("id").and_then(Value::as_str), row.get("thread_name").and_then(Value::as_str))
+        {
+            let entry = all
+                .entry(text_in(alloc, |o| o.str("codex:").str(id)))
+                .or_insert_with(|| SessionMetadata::default_in(alloc));
             entry.title.clear();
             entry.title.push_str(title);
         }
@@ -318,19 +339,26 @@ fn harness_sqlite<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc:
     }
     let sql = |e: Sql| fail(path, MetadataWhy::Sql(e), alloc);
     let db = readonly(path, alloc)?;
-    let mut stmt = db.prepare("select id, name, cwd, meta from objects where kind in ('claude', 'codex')").map_err(|e| sql(e.into()))?;
+    let mut stmt = db
+        .prepare("select id, name, cwd, meta from objects where kind in ('claude', 'codex')")
+        .map_err(|e| sql(e.into()))?;
     let mut rows = stmt.query([]).map_err(|e| sql(e.into()))?;
     while let Some(r) = rows.next().map_err(|e| sql(e.into()))? {
         let id = text_at(r, 0).map_err(sql)?;
         let name = opt_text_at(r, 1).map_err(sql)?;
         let cwd = opt_text_at(r, 2).map_err(sql)?;
         let v = match opt_text_at(r, 3).map_err(sql)? {
-            Some(body) => blaze_json::read_in(body.as_bytes(), JSON, alloc)
-                .map_err(|error| fail(path, MetadataWhy::ObjectMeta { id: String::from_str_in(id, alloc), error }, alloc))?,
+            Some(body) => blaze_json::read_in(body.as_bytes(), JSON, alloc).map_err(|error| {
+                fail(path, MetadataWhy::ObjectMeta { id: String::from_str_in(id, alloc), error }, alloc)
+            })?,
             None => Value::Null,
         };
         let field = |k: &str| v.get(k).and_then(Value::as_str);
-        let title = field("label").filter(|s| !s.is_empty()).or_else(|| field("title").filter(|s| !s.is_empty())).or(name).unwrap_or("");
+        let title = field("label")
+            .filter(|s| !s.is_empty())
+            .or_else(|| field("title").filter(|s| !s.is_empty()))
+            .or(name)
+            .unwrap_or("");
         let meta = SessionMetadata {
             title: String::from_str_in(title, alloc),
             cwd: String::from_str_in(cwd.unwrap_or(""), alloc),
@@ -363,11 +391,13 @@ fn claude_names<A: Allocator + Copy>(root: &str, all: &mut Metadata<A>, alloc: A
         let shown = join_in(&dir, "sessions-index.json", alloc);
         let erased = Erased::new(alloc);
         let Some(bytes) = optional_bytes(&path, &shown, alloc, erased.handle())? else { continue };
-        let v = blaze_json::read_in(bytes.as_slice(), JSON, alloc).map_err(|error| fail(&shown, MetadataWhy::Json { line: None, error }, alloc))?;
+        let v = blaze_json::read_in(bytes.as_slice(), JSON, alloc)
+            .map_err(|error| fail(&shown, MetadataWhy::Json { line: None, error }, alloc))?;
         for entry in v.get("entries").and_then(Value::as_list).unwrap_or(&[]) {
             let field = |k: &str| entry.get(k).and_then(Value::as_str);
             if let Some(id) = field("sessionId") {
-                let title = field("customTitle").or_else(|| field("summary")).or_else(|| field("firstPrompt")).unwrap_or("");
+                let title =
+                    field("customTitle").or_else(|| field("summary")).or_else(|| field("firstPrompt")).unwrap_or("");
                 let mut meta = SessionMetadata::default_in(alloc);
                 meta.title.push_str(title);
                 meta.cwd.push_str(field("projectPath").unwrap_or(""));
@@ -381,8 +411,8 @@ fn claude_names<A: Allocator + Copy>(root: &str, all: &mut Metadata<A>, alloc: A
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_own::testing::TestHeap;
     use blaze_assert::test_asserts::expect_ok;
+    use blaze_own::testing::TestHeap;
 
     const H: TestHeap = TestHeap;
 
@@ -425,7 +455,10 @@ mod tests {
         }
 
         let torn = dir.0.join("torn.jsonl");
-        expect_ok(std::fs::write(&torn, b"{\"id\":\"a\",\"thread_name\":\"first\"}\n{\"id\":\"b\",\"thread_name\":\"\xc3"));
+        expect_ok(std::fs::write(
+            &torn,
+            b"{\"id\":\"a\",\"thread_name\":\"first\"}\n{\"id\":\"b\",\"thread_name\":\"\xc3",
+        ));
         let torn_str = expect_ok(torn.to_str().ok_or("non-utf8 temp path"));
         expect_ok(codex_names(torn_str, &mut all, H));
         assert_eq!(all.get("codex:a").map(|m| m.title.as_str()), Some("first"));

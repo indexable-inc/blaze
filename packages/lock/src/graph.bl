@@ -261,9 +261,8 @@ fn snapshot<B>(
             }
             // A blocking acquire by the exclusive holder is a one-node
             // deadlock. Without TLS the shared mark cannot prove this.
-            row.holder = row.holder.filter(|&holder| {
-                holder != 0 && (cfg!(target_thread_local) || holder != row.thread)
-            });
+            row.holder =
+                row.holder.filter(|&holder| holder != 0 && (cfg!(target_thread_local) || holder != row.thread));
             push(into, row);
         }
         return Ok(());
@@ -335,9 +334,7 @@ mod tests {
             {
                 let meta = crate::Meta::new("graph.live", false);
                 meta.waiting.store(1, Ordering::SeqCst);
-                let row = WaitRow {
-                    thread: 1, span: 0, since_ns: 0, deadline_ns: None, on, holder: None, site: None,
-                };
+                let row = WaitRow { thread: 1, span: 0, since_ns: 0, deadline_ns: None, on, holder: None, site: None };
                 // Model an abandoned token. Only Meta::drop may retire this row.
                 let _abandoned = core::mem::ManuallyDrop::new(register_lock(&meta, row));
                 for mark in [2, 0, 3, 1] {

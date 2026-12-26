@@ -387,7 +387,12 @@ mod tests {
             match left {
                 None => assert!(!done, "seed {seed}: stored, and gone after the crash"),
                 Some(left) => {
-                    assert!(left == record, "seed {seed}: the key holds {} bytes, not the {} written", left.len(), record.len());
+                    assert!(
+                        left == record,
+                        "seed {seed}: the key holds {} bytes, not the {} written",
+                        left.len(),
+                        record.len()
+                    );
                     whole_after_crash += 1;
                 }
             }

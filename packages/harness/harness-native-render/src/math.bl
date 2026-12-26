@@ -221,7 +221,10 @@ fn build<'a>(tex: &str, display: bool, alloc: Alloc<'a>) -> Result<Typeset<'a>, 
     // RaTeX is third-party: its tree, its list and its error's words are its own (std) types, read here and dropped.
     let run = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
         let nodes = parse(tex).map_err(|e| e.message)?;
-        let options = LayoutOptions { style: if display { MathStyle::Display } else { MathStyle::Text }, ..LayoutOptions::default() };
+        let options = LayoutOptions {
+            style: if display { MathStyle::Display } else { MathStyle::Text },
+            ..LayoutOptions::default()
+        };
         Ok(to_display_list(&layout(&nodes, &options)))
     }));
     let list = run
@@ -249,11 +252,18 @@ fn build<'a>(tex: &str, display: bool, alloc: Alloc<'a>) -> Result<Typeset<'a>, 
                 let id = Katex::parse(font)
                     .filter(|f| !matches!(f, Katex::CjkRegular | Katex::CjkFallback | Katex::EmojiFallback))
                     .unwrap_or(Katex::MainRegular);
-                Item::Glyph { font: id, ch: katex_ttf_glyph_char(id, *char_code), at: [to_f32(*x), to_f32(*y)], em: to_f32(*scale), ink: ink(*color) }
+                Item::Glyph {
+                    font: id,
+                    ch: katex_ttf_glyph_char(id, *char_code),
+                    at: [to_f32(*x), to_f32(*y)],
+                    em: to_f32(*scale),
+                    ink: ink(*color),
+                }
             }
-            DisplayItem::Line { x, y, width, thickness, color, .. } => {
-                Item::Rule { rect: [to_f32(*x), to_f32(*y - *thickness * 0.5), to_f32(*width), to_f32(*thickness)], ink: ink(*color) }
-            }
+            DisplayItem::Line { x, y, width, thickness, color, .. } => Item::Rule {
+                rect: [to_f32(*x), to_f32(*y - *thickness * 0.5), to_f32(*width), to_f32(*thickness)],
+                ink: ink(*color),
+            },
             DisplayItem::Rect { x, y, width, height, color } => {
                 Item::Rule { rect: [to_f32(*x), to_f32(*y), to_f32(*width), to_f32(*height)], ink: ink(*color) }
             }
@@ -344,15 +354,22 @@ mod tests {
     #[test]
     fn a_fraction_typesets_to_glyphs_over_a_rule() -> Result<(), MathError<'static>> {
         let set = formulas().typeset("\\frac{a}{b}", true)?;
-        let rules = || set.items.iter().filter_map(|i| if let Item::Rule { rect, .. } = i { Some(*rect) } else { None });
+        let rules =
+            || set.items.iter().filter_map(|i| if let Item::Rule { rect, .. } = i { Some(*rect) } else { None });
         assert_eq!(rules().count(), 1, "one bar: {:?}", set.items);
         let at = |c: char| {
-            set.items.iter().find_map(|i| if let Item::Glyph { ch, at, .. } = i { (*ch == c).then_some(*at) } else { None })
+            set.items
+                .iter()
+                .find_map(|i| if let Item::Glyph { ch, at, .. } = i { (*ch == c).then_some(*at) } else { None })
         };
-        assert!(matches!(
-            (at('a'), rules().next(), at('b')),
-            (Some(a), Some(bar), Some(b)) if a[1] < bar[1] && bar[1] < b[1]
-        ), "a above the bar above b (y runs down): {:?}", set.items);
+        assert!(
+            matches!(
+                (at('a'), rules().next(), at('b')),
+                (Some(a), Some(bar), Some(b)) if a[1] < bar[1] && bar[1] < b[1]
+            ),
+            "a above the bar above b (y runs down): {:?}",
+            set.items
+        );
         assert!(set.width > 0.0 && set.height > 0.0 && set.depth > 0.0);
         Ok(())
     }
@@ -408,7 +425,14 @@ mod tests {
 
     #[test]
     fn every_font_a_formula_can_name_has_its_file() {
-        for f in [Katex::MainRegular, Katex::MathItalic, Katex::AmsRegular, Katex::Size4Regular, Katex::TypewriterRegular, Katex::FrakturBold] {
+        for f in [
+            Katex::MainRegular,
+            Katex::MathItalic,
+            Katex::AmsRegular,
+            Katex::Size4Regular,
+            Katex::TypewriterRegular,
+            Katex::FrakturBold,
+        ] {
             assert!(font_file(f).is_some_and(|b| b.len() > 1000), "{f:?}");
         }
         assert!(font_file(Katex::EmojiFallback).is_none());

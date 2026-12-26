@@ -26,7 +26,6 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-
 #![forbid(unsafe_code)]
 #![blaze::limit(io)]
 
@@ -149,10 +148,7 @@ impl<T: ?Sized> Deref for ModuleRef<'_, T> {
 
 impl<T: ?Sized + fmt::Debug> fmt::Debug for ModuleRef<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ModuleRef")
-            .field("scope", &self.scope)
-            .field("data", &self.data)
-            .finish()
+        f.debug_struct("ModuleRef").field("scope", &self.scope).field("data", &self.data).finish()
     }
 }
 
@@ -238,10 +234,7 @@ impl<'m, M> ModuleHandle<'m, M> {
 
     /// Projects a `'m`-branded [`ModuleRef<'m, T>`] from the loaded module.
     #[inline]
-    pub fn borrow_ref<T: ?Sized>(
-        &self,
-        project: impl FnOnce(&'m M) -> &'m T,
-    ) -> ModuleRef<'m, T> {
+    pub fn borrow_ref<T: ?Sized>(&self, project: impl FnOnce(&'m M) -> &'m T) -> ModuleRef<'m, T> {
         ModuleRef::new(self.scope, project(self.module))
     }
 
@@ -263,10 +256,7 @@ impl<M> Copy for ModuleHandle<'_, M> {}
 
 impl<M: fmt::Debug> fmt::Debug for ModuleHandle<'_, M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ModuleHandle")
-            .field("scope", &self.scope)
-            .field("module", &self.module)
-            .finish()
+        f.debug_struct("ModuleHandle").field("scope", &self.scope).field("module", &self.module).finish()
     }
 }
 
@@ -309,10 +299,7 @@ where
         L::unload(m, t);
     });
     let result = {
-        let handle = ModuleHandle {
-            scope: ModuleScope { id, _brand: PhantomData },
-            module: &guard.0,
-        };
+        let handle = ModuleHandle { scope: ModuleScope { id, _brand: PhantomData }, module: &guard.0 };
         f(handle)
     };
     drop(guard);
@@ -557,10 +544,7 @@ impl<T> Hash for RelSlice<T> {
 
 impl<T> fmt::Debug for RelSlice<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RelSlice")
-            .field("offset", &self.offset)
-            .field("len", &self.len)
-            .finish()
+        f.debug_struct("RelSlice").field("offset", &self.offset).field("len", &self.len).finish()
     }
 }
 
@@ -651,8 +635,8 @@ mod tests {
     use blaze_own::testing::heap;
 
     use super::{
-        ModuleFn, ModuleId, ModuleLoader, ModuleRef, OwnedMarker, RelPtr, RelSlice, SelfCell,
-        StableBacking, with_loaded_module, with_loaded_module_owned,
+        ModuleFn, ModuleId, ModuleLoader, ModuleRef, OwnedMarker, RelPtr, RelSlice, SelfCell, StableBacking,
+        with_loaded_module, with_loaded_module_owned,
     };
 
     struct FakePlugin {
@@ -685,10 +669,7 @@ mod tests {
                 return Err("load_failed");
             }
             self.load_count.set(self.load_count.get() + 1);
-            Ok((
-                FakePlugin { banner: "blaze-plugin-v1", add_one: plugin_add_one },
-                self.unload_count,
-            ))
+            Ok((FakePlugin { banner: "blaze-plugin-v1", add_one: plugin_add_one }, self.unload_count))
         }
 
         fn unload(_module: Self::Module, token: Self::UnloadToken) {
@@ -700,12 +681,8 @@ mod tests {
     fn with_loaded_module_reads_ref_invokes_fn_returns_owned_and_unloads() {
         let loads = Cell::new(0);
         let unloads = Cell::new(0);
-        let loader = FakeLoader {
-            id: ModuleId::new(7),
-            should_fail: false,
-            load_count: &loads,
-            unload_count: &unloads,
-        };
+        let loader =
+            FakeLoader { id: ModuleId::new(7), should_fail: false, load_count: &loads, unload_count: &unloads };
 
         let out = with_loaded_module_owned(loader, |handle| {
             assert_eq!(handle.id(), ModuleId::new(7));
@@ -730,21 +707,16 @@ mod tests {
         // Case 1: Body returns an early `Err(...)` -> unload MUST still execute exactly once.
         let loads = Cell::new(0);
         let unloads = Cell::new(0);
-        let loader = FakeLoader {
-            id: ModuleId::new(8),
-            should_fail: false,
-            load_count: &loads,
-            unload_count: &unloads,
-        };
+        let loader =
+            FakeLoader { id: ModuleId::new(8), should_fail: false, load_count: &loads, unload_count: &unloads };
 
-        let res: Result<Result<u32, &'static str>, &'static str> =
-            with_loaded_module(loader, |handle| {
-                let banner: ModuleRef<'_, str> = handle.borrow_ref(|m| m.banner);
-                if banner.starts_with("blaze") {
-                    return Err("early_abort");
-                }
-                Ok(0)
-            });
+        let res: Result<Result<u32, &'static str>, &'static str> = with_loaded_module(loader, |handle| {
+            let banner: ModuleRef<'_, str> = handle.borrow_ref(|m| m.banner);
+            if banner.starts_with("blaze") {
+                return Err("early_abort");
+            }
+            Ok(0)
+        });
 
         assert_eq!(res, Ok(Err("early_abort")));
         assert_eq!(loads.get(), 1);

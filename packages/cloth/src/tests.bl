@@ -5,7 +5,9 @@ use math::Vec2;
 fn hung<'a>(alloc: own::Alloc<'a>, pins: usize) -> Sheet<'a> {
     let mut sheet = hang(COARSE, pins, alloc).unwrap();
     let mut motion = Motion::default();
-    for _ in 0..110 { motion.settle(mut sheet); }
+    for _ in 0..110 {
+        motion.settle(mut sheet);
+    }
     sheet
 }
 
@@ -29,7 +31,9 @@ fn idle_and_visible_frames_share_one_settling_pass() {
     assert_eq!(sheet.time, rest);
     motion.frame(mut sheet, STEP * 0.5, false);
     assert_eq!(sheet.time, rest + STEP);
-    for _ in 0..240 { motion.frame(mut sheet, 12.0 * STEP, false); }
+    for _ in 0..240 {
+        motion.frame(mut sheet, 12.0 * STEP, false);
+    }
     assert!(!motion.active());
     let still = sheet.time;
     motion.frame(mut sheet, 1.0, false);
@@ -41,7 +45,9 @@ fn idle_and_visible_frames_share_one_settling_pass() {
 /// The points that hang together with the pins.
 fn held(sheet: Sheet) -> usize {
     let mut on = std::vec![false; sheet.at.len()];
-    for held in sheet.pinned.iter() { on[held.point] = true; }
+    for held in sheet.pinned.iter() {
+        on[held.point] = true;
+    }
     loop {
         let mut more = false;
         for t in sheet.threads.iter() {
@@ -51,14 +57,19 @@ fn held(sheet: Sheet) -> usize {
                 more = true;
             }
         }
-        if !more { break; }
+        if !more {
+            break;
+        }
     }
     on.iter().filter(|on| **on).count()
 }
 
 fn whole(sheet: Sheet) {
     for at in sheet.at.iter() {
-        assert!(at.x.is_finite() && at.x.abs() < 6.0 && at.y >= FLOOR && at.y < 3.0 && at.z >= 0.02 && at.z <= 1.1, "{at:?}");
+        assert!(
+            at.x.is_finite() && at.x.abs() < 6.0 && at.y >= FLOOR && at.y < 3.0 && at.z >= 0.02 && at.z <= 1.1,
+            "{at:?}"
+        );
     }
 }
 
@@ -86,7 +97,9 @@ fn it_comes_to_rest_and_is_silent_after_it_was_shaken() {
     let mut sheet = hung(heap.alloc(), 4);
     shake(mut sheet);
     assert!(sheet.rush > 0.1, "{}", sheet.rush);
-    for _ in 0..60 * 8 { sheet.step(12); }
+    for _ in 0..60 * 8 {
+        sheet.step(12);
+    }
     let fastest = sheet.speed.iter().map(|v| v.length()).fold(0.0, f64::max);
     assert!(sheet.rush < 0.004 && fastest < 0.1, "{} {fastest}", sheet.rush);
     assert!(!sheet.torn);
@@ -115,7 +128,9 @@ fn a_cut_from_side_to_side_makes_two_pieces() {
     assert!(sheet.torn && sheet.at.len() > points);
     let above = held(sheet);
     assert!(above > points / 5 && above < points * 4 / 5, "{above} of {points}");
-    for _ in 0..180 { sheet.step(12); }
+    for _ in 0..180 {
+        sheet.step(12);
+    }
     whole(sheet);
     assert!(sheet.at.iter().filter(|at| at.y < -1.5).count() > points / 5);
 }
@@ -126,10 +141,14 @@ fn a_hard_pull_tears_it_and_a_soft_one_does_not() {
     let mut sheet = hung(heap.alloc(), 4);
     sheet.grab(Vec2::new(0.0, -0.2));
     sheet.drag_to(Vec2::new(0.05, -0.25), 2.0);
-    for _ in 0..120 { sheet.step(12); }
+    for _ in 0..120 {
+        sheet.step(12);
+    }
     assert!(!sheet.torn);
     sheet.drag_to(Vec2::new(0.3, -2.4), 2.0);
-    for _ in 0..240 { sheet.step(12); }
+    for _ in 0..240 {
+        sheet.step(12);
+    }
     assert!(sheet.torn, "stretched {}", sheet.stretch);
     whole(sheet);
     sheet.again(4);
@@ -143,7 +162,9 @@ fn more_pins_can_be_had_while_it_hangs() {
     for pins in 1..=8 {
         sheet.pin(pins);
         assert_eq!(sheet.pins.len(), pins);
-        for _ in 0..30 { sheet.step(12); }
+        for _ in 0..30 {
+            sheet.step(12);
+        }
         whole(sheet);
     }
 }
@@ -156,7 +177,9 @@ fn the_same_hands_give_the_same_bits() {
         sheet.wind = 6.0;
         shake(mut sheet);
         sheet.cut(Vec2::new(-0.5, 0.2), Vec2::new(0.4, -0.3));
-        for _ in 0..60 { sheet.step(12); }
+        for _ in 0..60 {
+            sheet.step(12);
+        }
         sheet.at.iter().flat_map(|p| [p.x, p.y, p.z].map(f64::to_bits)).collect::<std::vec::Vec<u64>>()
     };
     assert_eq!(run(), run());
@@ -169,6 +192,10 @@ fn how_long_a_picture_takes() {
     let heap = own::HeapArena::new();
     let mut sheet = hang(FINE, 4, heap.alloc()).unwrap();
     sheet.wind = 3.0;
-    for _ in 0..60 { sheet.step(12); }
-    for _ in 0..300 { sheet.step(12); }
+    for _ in 0..60 {
+        sheet.step(12);
+    }
+    for _ in 0..300 {
+        sheet.step(12);
+    }
 }

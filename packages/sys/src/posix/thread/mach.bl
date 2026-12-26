@@ -111,7 +111,12 @@ unsafe extern "C" {
     ///
     /// replaces libc::thread_info
     #[blaze::limit(panic, alloc, trusted = "Mach thread_info C syscall")]
-    pub fn thread_info(thread: thread_act_t, flavor: thread_flavor_t, info: *mut c_int, count: *mut mach_msg_type_number_t) -> c_int;
+    pub fn thread_info(
+        thread: thread_act_t,
+        flavor: thread_flavor_t,
+        info: *mut c_int,
+        count: *mut mach_msg_type_number_t,
+    ) -> c_int;
 
     /// `task_info` (mach/task.h): the `flavor` answer (a `task_flavor_t`) about `task` into
     /// `info`, of `*count` `integer_t`s in and out; a `kern_return_t`.
@@ -485,9 +490,7 @@ const _: () = {
 pub fn proc_fd_list_capacity(pid: c_int) -> Result<usize, Errno> {
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: a null buffer of size 0 asks for the size alone; nothing is written.
-    let said = unsafe {
-        proc_pidinfo(pid, crate::posix::proc::PROC_PIDLISTFDS, 0, core::ptr::null_mut(), 0)
-    };
+    let said = unsafe { proc_pidinfo(pid, crate::posix::proc::PROC_PIDLISTFDS, 0, core::ptr::null_mut(), 0) };
     if said <= 0 {
         return Err(last_errno_or(Errno::Inval));
     }
@@ -515,9 +518,7 @@ pub fn proc_list_fds(pid: c_int, into: &mut [proc_fdinfo]) -> Result<usize, Errn
     // SAFETY: `into` is live and writable for `bytes` bytes (`entries <= into.len()` whole
     // `proc_fdinfo`s, all-integer `repr(C)` values any bytes make valid); the call writes at
     // most `bytes`.
-    let said = unsafe {
-        proc_pidinfo(pid, crate::posix::proc::PROC_PIDLISTFDS, 0, into.as_mut_ptr().cast(), bytes)
-    };
+    let said = unsafe { proc_pidinfo(pid, crate::posix::proc::PROC_PIDLISTFDS, 0, into.as_mut_ptr().cast(), bytes) };
     if said < 0 {
         return Err(last_errno_or(Errno::Inval));
     }
@@ -656,9 +657,8 @@ pub fn thread_basic_info_of(thread: thread_act_t) -> Result<thread_basic_info, c
     let mut count = crate::posix::proc::THREAD_BASIC_INFO_COUNT;
     // SAFETY: `info` is a live `thread_basic_info`, `count` `integer_t`s long (its size / 4,
     // asserted above), which the call writes at most `count` of; `count` is a live local.
-    let said = unsafe {
-        thread_info(thread, flavor, core::ptr::addr_of_mut!(info).cast(), core::ptr::addr_of_mut!(count))
-    };
+    let said =
+        unsafe { thread_info(thread, flavor, core::ptr::addr_of_mut!(info).cast(), core::ptr::addr_of_mut!(count)) };
     if said != KERN_SUCCESS {
         return Err(crate::macos_sample::Kern(said));
     }
@@ -688,7 +688,12 @@ pub fn task_basic_info_self() -> Result<mach_task_basic_info, crate::macos_sampl
     // SAFETY: `info` is a live `mach_task_basic_info`, `count` `natural_t`s long (its size / 4,
     // asserted above; aligned to 4 as the kernel writes it), written at most `count` of.
     let said = unsafe {
-        task_info(mach_task_self(), crate::posix::proc::MACH_TASK_BASIC_INFO, core::ptr::addr_of_mut!(info).cast(), core::ptr::addr_of_mut!(count))
+        task_info(
+            mach_task_self(),
+            crate::posix::proc::MACH_TASK_BASIC_INFO,
+            core::ptr::addr_of_mut!(info).cast(),
+            core::ptr::addr_of_mut!(count),
+        )
     };
     if said != KERN_SUCCESS {
         return Err(crate::macos_sample::Kern(said));

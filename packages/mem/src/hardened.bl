@@ -65,12 +65,7 @@ pub struct HardenedConfig {
 impl HardenedConfig {
     /// Zero-runtime-overhead default: no zeroing, no poisoning, no guard pages/redzones, and
     /// no quarantine delay.
-    pub const OFF: Self = Self {
-        zero_on_free: false,
-        poison_byte: None,
-        guard_pages: false,
-        quarantine_cap: 0,
-    };
+    pub const OFF: Self = Self { zero_on_free: false, poison_byte: None, guard_pages: false, quarantine_cap: 0 };
 
     /// Maximum-hardening profile: volatile zero-on-free, `0xFE` freed-memory poisoning,
     /// `PROT_NONE` guard pages / 16-byte software redzones, and a 64-slot FIFO quarantine ring.
@@ -85,10 +80,7 @@ impl HardenedConfig {
     #[inline]
     #[must_use]
     pub const fn is_off(self) -> bool {
-        !self.zero_on_free
-            && self.poison_byte.is_none()
-            && !self.guard_pages
-            && self.quarantine_cap == 0
+        !self.zero_on_free && self.poison_byte.is_none() && !self.guard_pages && self.quarantine_cap == 0
     }
 
     /// Byte value expected throughout a quarantined payload after [`scrub_on_free`] ran:
@@ -132,10 +124,9 @@ impl fmt::Display for HardenedError {
             Self::Overflow { bytes } => {
                 write!(f, "hardened allocator: size {bytes} overflows address space with guards")
             }
-            Self::UnalignedRange { addr, bytes, page_size } => write!(
-                f,
-                "hardened allocator: range 0x{addr:x}..+0x{bytes:x} is not aligned to {page_size}-byte pages"
-            ),
+            Self::UnalignedRange { addr, bytes, page_size } => {
+                write!(f, "hardened allocator: range 0x{addr:x}..+0x{bytes:x} is not aligned to {page_size}-byte pages")
+            }
             Self::Os(os) => write!(f, "hardened allocator: OS virtual-memory call failed: {os}"),
         }
     }
@@ -262,12 +253,7 @@ pub unsafe fn verify_fill(ptr: *const u8, len: usize, expected: u8) -> Result<()
         // SAFETY: i < len selects an initialized byte in the caller's readable range.
         let found = unsafe { core::ptr::read_volatile(ptr.wrapping_add(i)) };
         if found != expected {
-            return Err(Corruption {
-                kind: CorruptionKind::UseAfterFree,
-                offset: i,
-                expected,
-                found,
-            });
+            return Err(Corruption { kind: CorruptionKind::UseAfterFree, offset: i, expected, found });
         }
         i += 1;
     }
@@ -379,8 +365,8 @@ impl GuardedSpan {
         #[cfg(any(unix, windows))]
         {
             let page = os::page_size();
-            let usable_len = checked_align_up(usable_bytes, page)
-                .ok_or(HardenedError::Overflow { bytes: usable_bytes })?;
+            let usable_len =
+                checked_align_up(usable_bytes, page).ok_or(HardenedError::Overflow { bytes: usable_bytes })?;
             let total = usable_len
                 .checked_add(page)
                 .and_then(|n| n.checked_add(page))
@@ -523,19 +509,13 @@ impl RedzoneLayout {
     ///
     /// When `config.guard_pages` is `false` (including [`HardenedConfig::OFF`]), produces a
     /// zero-overhead passthrough layout with `redzone_len == 0` and `total_size == payload_len`.
-    pub const fn for_payload(
-        payload_len: usize,
-        config: HardenedConfig,
-    ) -> Result<Self, HardenedError> {
+    pub const fn for_payload(payload_len: usize, config: HardenedConfig) -> Result<Self, HardenedError> {
         let redzone_len = if config.guard_pages { REDZONE_BYTES } else { 0 };
         Self::with_redzone_len(payload_len, redzone_len)
     }
 
     /// Computes a redzone layout with an explicit per-side `redzone_len`.
-    pub const fn with_redzone_len(
-        payload_len: usize,
-        redzone_len: usize,
-    ) -> Result<Self, HardenedError> {
+    pub const fn with_redzone_len(payload_len: usize, redzone_len: usize) -> Result<Self, HardenedError> {
         let Some(tail_offset) = redzone_len.checked_add(payload_len) else {
             return Err(HardenedError::Overflow { bytes: payload_len });
         };
@@ -545,13 +525,7 @@ impl RedzoneLayout {
         if total_size > (usize::MAX >> 1) {
             return Err(HardenedError::Overflow { bytes: payload_len });
         }
-        Ok(Self {
-            total_size,
-            payload_offset: redzone_len,
-            payload_len,
-            tail_offset,
-            redzone_len,
-        })
+        Ok(Self { total_size, payload_offset: redzone_len, payload_len, tail_offset, redzone_len })
     }
 
     // The fields are public, so the caller's promise of total_size backing bytes
@@ -568,12 +542,7 @@ impl RedzoneLayout {
 /// accidental zero-overwrites always fail, and length/tag confusion is immediately caught.
 #[inline]
 #[must_use]
-pub const fn redzone_canary_byte(
-    tag: Tag,
-    payload_len: usize,
-    is_tail: bool,
-    offset: usize,
-) -> u8 {
+pub const fn redzone_canary_byte(tag: Tag, payload_len: usize, is_tail: bool, offset: usize) -> u8 {
     let side: u64 = if is_tail { 0xD6E8_FEB8_6659_FD93 } else { 0x9E37_79B9_7F4A_7C15 };
     let mut x = side
         ^ (crate::tag::as_u64(tag.index()).wrapping_mul(0xBF58_476D_1CE4_E5B9))
@@ -626,11 +595,7 @@ pub unsafe fn write_redzones(base: *mut u8, layout: RedzoneLayout, tag: Tag) {
 /// `[base, base + layout.total_size)` must be valid for reads and have had its redzones
 /// initialized via [`write_redzones`] with the same `layout` and `tag`. The redzones must
 /// remain initialized and free of concurrent writes throughout this call.
-pub unsafe fn check_redzones(
-    base: *const u8,
-    layout: RedzoneLayout,
-    tag: Tag,
-) -> Result<(), Corruption> {
+pub unsafe fn check_redzones(base: *const u8, layout: RedzoneLayout, tag: Tag) -> Result<(), Corruption> {
     if layout.redzone_len == 0 {
         return Ok(());
     }
@@ -641,12 +606,7 @@ pub unsafe fn check_redzones(
         // SAFETY: i is in the validated head redzone, initialized and readable by contract.
         let found = unsafe { core::ptr::read_volatile(base.wrapping_add(i)) };
         if found != expected {
-            return Err(Corruption {
-                kind: CorruptionKind::HeadRedzone,
-                offset: i,
-                expected,
-                found,
-            });
+            return Err(Corruption { kind: CorruptionKind::HeadRedzone, offset: i, expected, found });
         }
         i += 1;
     }
@@ -657,12 +617,7 @@ pub unsafe fn check_redzones(
         // SAFETY: tail_offset + j is in the validated, initialized and readable tail redzone.
         let found = unsafe { core::ptr::read_volatile(src) };
         if found != expected {
-            return Err(Corruption {
-                kind: CorruptionKind::TailRedzone,
-                offset: j,
-                expected,
-                found,
-            });
+            return Err(Corruption { kind: CorruptionKind::TailRedzone, offset: j, expected, found });
         }
         j += 1;
     }
@@ -882,10 +837,7 @@ impl<const N: usize> QuarantineRing<N> {
     /// - Keep each queued range live, exclusively owned and readable through its stored
     ///   pointer until returned. Preserve initialization of all redzones and any scrubbed
     ///   payload bytes, even if the bytes change. No concurrent access is permitted.
-    pub unsafe fn retire(
-        &mut self,
-        entry: QuarantineEntry,
-    ) -> Result<Option<QuarantineEntry>, QuarantineViolation> {
+    pub unsafe fn retire(&mut self, entry: QuarantineEntry) -> Result<Option<QuarantineEntry>, QuarantineViolation> {
         // Zero-cost passthrough when hardening is completely off and no redzones exist.
         if self.config.is_off() && entry.redzone_len() == 0 {
             return Ok(Some(entry));
@@ -896,8 +848,7 @@ impl<const N: usize> QuarantineRing<N> {
         let free_redzone_err = if entry.redzone_len() > 0 {
             // SAFETY: caller guarantees `entry` is a live allocation of `entry.len()` bytes with
             // redzones initialized via `write_redzones`.
-            unsafe { check_redzones(entry.ptr().as_ptr(), entry.redzone_layout(), entry.tag()) }
-                .err()
+            unsafe { check_redzones(entry.ptr().as_ptr(), entry.redzone_layout(), entry.tag()) }.err()
         } else {
             None
         };
@@ -999,15 +950,10 @@ impl<const N: usize> QuarantineRing<N> {
 ///
 /// `entry` must satisfy [`QuarantineRing::retire`]'s queued-entry requirements, with
 /// redzones and any bytes scrubbed under this same `config` still initialized.
-unsafe fn verify_quarantined_entry(
-    entry: QuarantineEntry,
-    config: HardenedConfig,
-) -> Result<(), QuarantineViolation> {
+unsafe fn verify_quarantined_entry(entry: QuarantineEntry, config: HardenedConfig) -> Result<(), QuarantineViolation> {
     if entry.redzone_len() > 0 {
         // SAFETY: `entry` is a live allocation of `entry.len()` bytes with initialized redzones.
-        if let Err(corruption) =
-            unsafe { check_redzones(entry.ptr().as_ptr(), entry.redzone_layout(), entry.tag()) }
-        {
+        if let Err(corruption) = unsafe { check_redzones(entry.ptr().as_ptr(), entry.redzone_layout(), entry.tag()) } {
             return Err(QuarantineViolation { entry, corruption });
         }
     }
@@ -1016,9 +962,7 @@ unsafe fn verify_quarantined_entry(
         let payload_ptr = unsafe { entry.payload_ptr() };
         // SAFETY: `[payload_ptr, payload_ptr + entry.payload_len())` is readable and was scrubbed
         // to `expected` upon quarantine entry.
-        if let Err(corruption) =
-            unsafe { verify_fill(payload_ptr.as_ptr(), entry.payload_len(), expected) }
-        {
+        if let Err(corruption) = unsafe { verify_fill(payload_ptr.as_ptr(), entry.payload_len(), expected) } {
             return Err(QuarantineViolation { entry, corruption });
         }
     }
@@ -1030,9 +974,9 @@ mod tests {
     use core::ptr::NonNull;
 
     use super::{
-        CorruptionKind, DEFAULT_POISON_BYTE, GuardedSpan, HardenedConfig, HardenedError,
-        QuarantineEntry, QuarantineRing, REDZONE_BYTES, RedzoneLayout, check_redzones,
-        scrub_on_free, validate_page_range, write_redzones, zeroize_bytes, zeroize_slice,
+        CorruptionKind, DEFAULT_POISON_BYTE, GuardedSpan, HardenedConfig, HardenedError, QuarantineEntry,
+        QuarantineRing, REDZONE_BYTES, RedzoneLayout, check_redzones, scrub_on_free, validate_page_range,
+        write_redzones, zeroize_bytes, zeroize_slice,
     };
     #[cfg(any(unix, windows))]
     use super::{protect_guard_pages, unprotect_guard_pages};
@@ -1156,12 +1100,7 @@ mod tests {
     #[test]
     fn quarantine_ring_zeroizes_on_free_and_evicts_in_fifo_order() {
         // Deliberately use `quarantine_cap < N` (3 < 8) to exercise ring wrap-around below `N`.
-        let cfg = HardenedConfig {
-            zero_on_free: true,
-            poison_byte: None,
-            guard_pages: false,
-            quarantine_cap: 3,
-        };
+        let cfg = HardenedConfig { zero_on_free: true, poison_byte: None, guard_pages: false, quarantine_cap: 3 };
         let mut ring = QuarantineRing::<8>::new(cfg);
         assert_eq!(ring.capacity(), 3);
 
@@ -1181,10 +1120,7 @@ mod tests {
             for b in 0..24 {
                 // SAFETY: `entry.ptr()` points to the live 24-byte buffer `bufs[i]`.
                 let found = unsafe { read_ptr_volatile(entry.ptr().as_ptr(), b) };
-                assert_eq!(
-                    found, 0,
-                    "buffer {i} byte {b} must be zeroized immediately on free"
-                );
+                assert_eq!(found, 0, "buffer {i} byte {b} must be zeroized immediately on free");
             }
         }
         assert!(ring.is_full());
@@ -1284,12 +1220,10 @@ mod tests {
         unsafe { write_redzones(bad_ptr.as_ptr(), layout, Tag::Io) };
         bad_buf[layout.tail_offset + 1] ^= 0x01;
         let bad_ptr = some(NonNull::new(bad_buf.as_mut_ptr()));
-        let bad_entry =
-            ok(QuarantineEntry::with_redzones(bad_ptr, 24, Tag::Io, REDZONE_BYTES));
+        let bad_entry = ok(QuarantineEntry::with_redzones(bad_ptr, 24, Tag::Io, REDZONE_BYTES));
         // SAFETY: bad_buf is disjoint and exclusive, with both guards initialized.
         // The two queued allocations retain their initialized guards and poison.
-        let rz_err = unsafe { ring.retire(bad_entry) }
-            .expect_err("tail overflow must be detected at free time");
+        let rz_err = unsafe { ring.retire(bad_entry) }.expect_err("tail overflow must be detected at free time");
         assert_eq!(rz_err.corruption.kind, CorruptionKind::TailRedzone);
         assert_eq!(rz_err.corruption.offset, 1);
         // Even on redzone failure, payload must still have been wiped/poisoned (no secret leak).
@@ -1317,12 +1251,7 @@ mod tests {
         let mut buf = [0xCCu8; 16];
         let ptr = some(NonNull::new(buf.as_mut_ptr()));
         let entry = QuarantineEntry::new(ptr, buf.len(), Tag::Other);
-        let cfg = HardenedConfig {
-            zero_on_free: true,
-            poison_byte: None,
-            guard_pages: false,
-            quarantine_cap: 16,
-        };
+        let cfg = HardenedConfig { zero_on_free: true, poison_byte: None, guard_pages: false, quarantine_cap: 16 };
         let mut ring = QuarantineRing::<0>::new(cfg);
         assert_eq!(ring.capacity(), 0);
         // SAFETY: `buf` is live and exclusively owned.
@@ -1335,10 +1264,7 @@ mod tests {
 
     #[test]
     fn guard_page_validation_rejects_zero_and_unaligned_ranges() {
-        assert!(matches!(
-            GuardedSpan::allocate(0, HardenedConfig::STRICT),
-            Err(HardenedError::ZeroSize)
-        ));
+        assert!(matches!(GuardedSpan::allocate(0, HardenedConfig::STRICT), Err(HardenedError::ZeroSize)));
         // Exercise the shared validator without promising an OS mapping for a sentinel.
         let unaligned = NonNull::<u8>::dangling();
         assert_eq!(validate_page_range(unaligned, 0), Err(HardenedError::ZeroSize));
@@ -1347,10 +1273,7 @@ mod tests {
             Err(HardenedError::UnalignedRange { .. })
         ));
         let aligned = some(NonNull::new(core::ptr::without_provenance_mut(crate::page_size())));
-        assert!(matches!(
-            validate_page_range(aligned, 1),
-            Err(HardenedError::UnalignedRange { .. })
-        ));
+        assert!(matches!(validate_page_range(aligned, 1), Err(HardenedError::UnalignedRange { .. })));
     }
 
     #[cfg(any(unix, windows))]

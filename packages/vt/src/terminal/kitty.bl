@@ -50,9 +50,7 @@ impl<P: Planted<VtPlant>> GraphicsScreen for KittyScreen<'_, '_, P> {
         let x = self.screen.cursor.x;
         match self.screen.track_pin(r, x) {
             Ok(id) => Ok(PinId(id)),
-            Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => {
-                Err(TrackFailed)
-            }
+            Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => Err(TrackFailed),
         }
     }
 

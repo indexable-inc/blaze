@@ -14,20 +14,13 @@ use blaze_own::Alloc;
 use blaze_own::cap::{String, Vec};
 
 use crate::guarded::{Guarded, format_scratch, guard};
-use crate::report::{
-    and_all, expect_step_violation, failed_report, format_counterexample, prove_invariant,
-};
+use crate::report::{and_all, expect_step_violation, failed_report, format_counterexample, prove_invariant};
 
-use crate::bv_lrat::{
-    BvBinOp, BvBuilder, BvCmp, BvId, BvOpts, BvUnOp, BvVerdict, PredId, prove_bv,
-};
+use crate::bv_lrat::{BvBinOp, BvBuilder, BvCmp, BvId, BvOpts, BvUnOp, BvVerdict, PredId, prove_bv};
 use crate::coind_cegis::{
-    CoindVerdict, LivenessSpec, LivenessVerdict, TransitionSystem, prove_coinductive_invariant,
-    prove_liveness_rank,
+    CoindVerdict, LivenessSpec, LivenessVerdict, TransitionSystem, prove_coinductive_invariant, prove_liveness_rank,
 };
-use crate::pcc::{
-    EffectManifest, VerifiedArtifact, seal_bitvec_lrat, serialize_envelope, verify_pcc_envelope,
-};
+use crate::pcc::{EffectManifest, VerifiedArtifact, seal_bitvec_lrat, serialize_envelope, verify_pcc_envelope};
 
 // =================================================================================================
 // Public Report Types
@@ -138,12 +131,7 @@ pub fn prove_arm64_subs_nzcv_flags<'a>() -> BackendRuntimeReport<'a> using alloc
             return failed_report(
                 NAME,
                 BackendRuntimeKind::Arm64FlagsSoundness,
-                format_scratch(
-                    alloc,
-                    format_args!(
-                        "ARM64 SUBS NZCV flag soundness refuted: {}", ce_str.as_str()
-                    ),
-                ),
+                format_scratch(alloc, format_args!("ARM64 SUBS NZCV flag soundness refuted: {}", ce_str.as_str())),
                 Some(ce_str),
             );
         }
@@ -151,10 +139,7 @@ pub fn prove_arm64_subs_nzcv_flags<'a>() -> BackendRuntimeReport<'a> using alloc
             return failed_report(
                 NAME,
                 BackendRuntimeKind::Arm64FlagsSoundness,
-                format_scratch(
-                    alloc,
-                    format_args!("ARM64 SUBS NZCV proof exceeded budget ({conflicts} conflicts)"),
-                ),
+                format_scratch(alloc, format_args!("ARM64 SUBS NZCV proof exceeded budget ({conflicts} conflicts)")),
                 None,
             );
         }
@@ -179,12 +164,7 @@ pub fn prove_arm64_subs_nzcv_flags<'a>() -> BackendRuntimeReport<'a> using alloc
             return failed_report(
                 NAME,
                 BackendRuntimeKind::Arm64FlagsSoundness,
-                format_scratch(
-                    alloc,
-                    format_args!(
-                        "ARM64 SUBS NZCV PCC audit failed: {}", err.as_str()
-                    ),
-                ),
+                format_scratch(alloc, format_args!("ARM64 SUBS NZCV PCC audit failed: {}", err.as_str())),
                 None,
             );
         }
@@ -194,8 +174,7 @@ pub fn prove_arm64_subs_nzcv_flags<'a>() -> BackendRuntimeReport<'a> using alloc
         alloc,
         format_args!(
             "proved ARM64 64-bit SUBS NZCV flags (EQ/NE/LO/LS/LT/LE) for all 2^128 operand pairs ({} LRAT steps, {} conflicts)",
-            cert.num_proof_steps,
-            cert.conflicts
+            cert.num_proof_steps, cert.conflicts
         ),
     );
     BackendRuntimeReport {
@@ -271,18 +250,7 @@ pub fn prove_arm64_isel_identities<'a>() -> BackendRuntimeReport<'a> using alloc
 
     let goal = and_all(
         &mut b,
-        &[
-            eq_add_lsl,
-            eq_bic,
-            eq_orn,
-            min_le_a,
-            min_le_b,
-            max_ge_a,
-            max_ge_b,
-            eq_sub_neg,
-            eq_sub_zero,
-            eq_eor_zero,
-        ],
+        &[eq_add_lsl, eq_bic, eq_orn, min_le_a, min_le_b, max_ge_a, max_ge_b, eq_sub_neg, eq_sub_zero, eq_eor_zero],
     );
     b.set_goal(goal);
 
@@ -293,12 +261,7 @@ pub fn prove_arm64_isel_identities<'a>() -> BackendRuntimeReport<'a> using alloc
             return failed_report(
                 NAME,
                 BackendRuntimeKind::Arm64InstructionSelection,
-                format_scratch(
-                    alloc,
-                    format_args!(
-                        "ARM64 ISEL peephole identities refuted: {}", ce_str.as_str()
-                    ),
-                ),
+                format_scratch(alloc, format_args!("ARM64 ISEL peephole identities refuted: {}", ce_str.as_str())),
                 Some(ce_str),
             );
         }
@@ -306,20 +269,12 @@ pub fn prove_arm64_isel_identities<'a>() -> BackendRuntimeReport<'a> using alloc
             return failed_report(
                 NAME,
                 BackendRuntimeKind::Arm64InstructionSelection,
-                format_scratch(
-                    alloc,
-                    format_args!("ARM64 ISEL proof exceeded budget ({conflicts} conflicts)"),
-                ),
+                format_scratch(alloc, format_args!("ARM64 ISEL proof exceeded budget ({conflicts} conflicts)")),
                 None,
             );
         }
         BvVerdict::Refused { reason } => {
-            return failed_report(
-                NAME,
-                BackendRuntimeKind::Arm64InstructionSelection,
-                reason,
-                None,
-            );
+            return failed_report(NAME, BackendRuntimeKind::Arm64InstructionSelection, reason, None);
         }
     };
 
@@ -339,12 +294,7 @@ pub fn prove_arm64_isel_identities<'a>() -> BackendRuntimeReport<'a> using alloc
             return failed_report(
                 NAME,
                 BackendRuntimeKind::Arm64InstructionSelection,
-                format_scratch(
-                    alloc,
-                    format_args!(
-                        "ARM64 ISEL PCC audit failed: {}", err.as_str()
-                    ),
-                ),
+                format_scratch(alloc, format_args!("ARM64 ISEL PCC audit failed: {}", err.as_str())),
                 None,
             );
         }
@@ -354,8 +304,7 @@ pub fn prove_arm64_isel_identities<'a>() -> BackendRuntimeReport<'a> using alloc
         alloc,
         format_args!(
             "proved 64-bit ARM64 ISEL identities (ADD/LSL, BIC, ORN, CSEL min/max, NEG/SUB, SUB/EOR zeroing; {} LRAT steps, {} conflicts)",
-            cert.num_proof_steps,
-            cert.conflicts
+            cert.num_proof_steps, cert.conflicts
         ),
     );
     BackendRuntimeReport {
@@ -380,13 +329,8 @@ const REGALLOC_OP_KILL_V2: u64 = 3;
 const REGALLOC_OP_WRITE_V1: u64 = 4;
 const REGALLOC_OP_WRITE_V2: u64 = 5;
 
-const REGALLOC_STATE_WIDTHS: [(&str, u8); 5] = [
-    ("v1_live", 8),
-    ("v2_live", 8),
-    ("reg1", 8),
-    ("reg2", 8),
-    ("clobbered", 8),
-];
+const REGALLOC_STATE_WIDTHS: [(&str, u8); 5] =
+    [("v1_live", 8), ("v2_live", 8), ("reg1", 8), ("reg2", 8), ("clobbered", 8)];
 const REGALLOC_EVENT_WIDTHS: [(&str, u8); 2] = [("op", 8), ("reg", 8)];
 
 /// 2-virtual-register physical register-allocator interference state machine.
@@ -459,13 +403,7 @@ impl TransitionSystem for RegAllocMachine {
         and_all(b, &[v1_bool, v2_bool, r1_valid, r2_valid, no_clobber, non_interference])
     }
 
-    fn step(
-        &self,
-        b: &mut BvBuilder<'_>,
-        state: &[BvId],
-        event: &[BvId],
-        next_state: &[BvId],
-    ) -> PredId {
+    fn step(&self, b: &mut BvBuilder<'_>, state: &[BvId], event: &[BvId], next_state: &[BvId]) -> PredId {
         let &[v1_live, v2_live, reg1, reg2, clobbered] = state else {
             return b.invalid_pred();
         };
@@ -581,23 +519,19 @@ pub fn prove_regalloc_interference_safety<'a>() -> BackendRuntimeReport<'a> usin
     prove_invariant(
         &sys,
         BackendRuntimeKind::RegAllocInterferenceSafety,
-        |init, step, _| format_scratch(
-            alloc,
-            format_args!(
-                "proved coinductive regalloc non-interference & zero-clobber safety (init={} LRAT steps, step={} LRAT steps)",
-                init, step
-            ),
-        ),
-        |phase, ce| format_scratch(
-            alloc,
-            format_args!(
-                "regalloc {phase} violated invariant: {}", ce
-            ),
-        ),
-        |phase, conflicts| format_scratch(
-            alloc,
-            format_args!("regalloc proof exceeded budget in {phase} ({conflicts} conflicts)"),
-        ),
+        |init, step, _| {
+            format_scratch(
+                alloc,
+                format_args!(
+                    "proved coinductive regalloc non-interference & zero-clobber safety (init={} LRAT steps, step={} LRAT steps)",
+                    init, step
+                ),
+            )
+        },
+        |phase, ce| format_scratch(alloc, format_args!("regalloc {phase} violated invariant: {}", ce)),
+        |phase, conflicts| {
+            format_scratch(alloc, format_args!("regalloc proof exceeded budget in {phase} ({conflicts} conflicts)"))
+        },
     )
 }
 
@@ -622,13 +556,8 @@ const STORE_OP_FSYNC_SEG: u64 = 1;
 const STORE_OP_FLIP_GEN: u64 = 2;
 const STORE_OP_POWER_LOSS: u64 = 3;
 
-const STORE_STATE_WIDTHS: [(&str, u8); 5] = [
-    ("seg_written", 8),
-    ("seg_synced", 8),
-    ("gen_committed", 8),
-    ("committed_valid", 8),
-    ("torn_exposed", 8),
-];
+const STORE_STATE_WIDTHS: [(&str, u8); 5] =
+    [("seg_written", 8), ("seg_synced", 8), ("gen_committed", 8), ("committed_valid", 8), ("torn_exposed", 8)];
 const STORE_EVENT_WIDTHS: [(&str, u8); 1] = [("op", 8)];
 
 /// Content-addressed generation-flip store crash-atomicity state machine.
@@ -701,13 +630,7 @@ impl TransitionSystem for StoreAtomicityMachine {
         and_all(b, &[sw_bool, ss_bool, gc_bool, synced_implies_written, valid_always, never_torn])
     }
 
-    fn step(
-        &self,
-        b: &mut BvBuilder<'_>,
-        state: &[BvId],
-        event: &[BvId],
-        next_state: &[BvId],
-    ) -> PredId {
+    fn step(&self, b: &mut BvBuilder<'_>, state: &[BvId], event: &[BvId], next_state: &[BvId]) -> PredId {
         let &[seg_written, seg_synced, gen_committed, committed_valid, torn_exposed] = state else {
             return b.invalid_pred();
         };
@@ -744,11 +667,7 @@ impl TransitionSystem for StoreAtomicityMachine {
         let fire_fsync = b.pred_and(is_fsync, has_written);
 
         // Op 2 = FlipGeneration: commits staged segment; requires `seg_synced == 1` when safe.
-        let flip_guard = if self.require_sync_before_flip {
-            b.pred_and(has_written, has_synced)
-        } else {
-            has_written
-        };
+        let flip_guard = if self.require_sync_before_flip { b.pred_and(has_written, has_synced) } else { has_written };
         let fire_flip = b.pred_and(is_flip, flip_guard);
 
         // Op 3 = PowerLossCrash: wipes unsynced staging writes; exposes torn data iff
@@ -797,23 +716,22 @@ pub fn prove_store_crash_recovery_atomicity<'a>() -> BackendRuntimeReport<'a> us
     prove_invariant(
         &sys,
         BackendRuntimeKind::StoreCrashRecoveryAtomicity,
-        |init, step, _| format_scratch(
-            alloc,
-            format_args!(
-                "proved coinductive store crash-recovery atomicity (committed_valid==1 && torn_exposed==0; init={} LRAT steps, step={} LRAT steps)",
-                init, step
-            ),
-        ),
-        |phase, ce| format_scratch(
-            alloc,
-            format_args!(
-                "store {phase} violated atomicity invariant: {}", ce
-            ),
-        ),
-        |phase, conflicts| format_scratch(
-            alloc,
-            format_args!("store atomicity proof exceeded budget in {phase} ({conflicts} conflicts)"),
-        ),
+        |init, step, _| {
+            format_scratch(
+                alloc,
+                format_args!(
+                    "proved coinductive store crash-recovery atomicity (committed_valid==1 && torn_exposed==0; init={} LRAT steps, step={} LRAT steps)",
+                    init, step
+                ),
+            )
+        },
+        |phase, ce| format_scratch(alloc, format_args!("store {phase} violated atomicity invariant: {}", ce)),
+        |phase, conflicts| {
+            format_scratch(
+                alloc,
+                format_args!("store atomicity proof exceeded budget in {phase} ({conflicts} conflicts)"),
+            )
+        },
     )
 }
 
@@ -833,11 +751,7 @@ pub fn verify_planted_store_unsynced_gen_flip<'a>() -> BackendRuntimeReport<'a> 
 // 5. Rule-18 Deadline-Bounded Scheduler Zero-Hang Liveness (+ Planted Control 3)
 // =================================================================================================
 
-const SCHED_STATE_WIDTHS: [(&str, u8); 3] = [
-    ("pending", 8),
-    ("ticks_left", 8),
-    ("watchdog_tripped", 8),
-];
+const SCHED_STATE_WIDTHS: [(&str, u8); 3] = [("pending", 8), ("ticks_left", 8), ("watchdog_tripped", 8)];
 const SCHED_EVENT_WIDTHS: [(&str, u8); 1] = [("work_done", 8)];
 
 /// Blaze Rule-18 (`bounded-progress`) deadline-bounded scheduler state machine.
@@ -900,13 +814,7 @@ impl TransitionSystem for SchedulerMachine {
         and_all(b, &[p_bound, t_bound, w_bool])
     }
 
-    fn step(
-        &self,
-        b: &mut BvBuilder<'_>,
-        state: &[BvId],
-        event: &[BvId],
-        next_state: &[BvId],
-    ) -> PredId {
+    fn step(&self, b: &mut BvBuilder<'_>, state: &[BvId], event: &[BvId], next_state: &[BvId]) -> PredId {
         let &[pending, ticks_left, watchdog_tripped] = state else {
             return b.invalid_pred();
         };
@@ -987,20 +895,13 @@ pub fn prove_scheduler_zero_hang_liveness<'a>() -> BackendRuntimeReport<'a> usin
 
     // Part A: Coinductive safety invariant (`pending <= 16 && ticks_left <= 16 && watchdog <= 1`).
     let (init_steps, step_steps) = match prove_coinductive_invariant(&sys, opts, alloc) {
-        CoindVerdict::Proved { init_cert, step_cert, .. } => {
-            (init_cert.num_proof_steps, step_cert.num_proof_steps)
-        }
+        CoindVerdict::Proved { init_cert, step_cert, .. } => (init_cert.num_proof_steps, step_cert.num_proof_steps),
         CoindVerdict::InitViolated(ce) => {
             let ce_str = format_counterexample(&ce);
             return failed_report(
                 name,
                 BackendRuntimeKind::SchedulerZeroHangLiveness,
-                format_scratch(
-                    alloc,
-                    format_args!(
-                        "scheduler safety init violated: {}", ce_str.as_str()
-                    ),
-                ),
+                format_scratch(alloc, format_args!("scheduler safety init violated: {}", ce_str.as_str())),
                 Some(ce_str),
             );
         }
@@ -1009,12 +910,7 @@ pub fn prove_scheduler_zero_hang_liveness<'a>() -> BackendRuntimeReport<'a> usin
             return failed_report(
                 name,
                 BackendRuntimeKind::SchedulerZeroHangLiveness,
-                format_scratch(
-                    alloc,
-                    format_args!(
-                        "scheduler safety step violated: {}", ce_str.as_str()
-                    ),
-                ),
+                format_scratch(alloc, format_args!("scheduler safety step violated: {}", ce_str.as_str())),
                 Some(ce_str),
             );
         }
@@ -1030,12 +926,7 @@ pub fn prove_scheduler_zero_hang_liveness<'a>() -> BackendRuntimeReport<'a> usin
             );
         }
         CoindVerdict::Refused { reason } => {
-            return failed_report(
-                name,
-                BackendRuntimeKind::SchedulerZeroHangLiveness,
-                reason,
-                None,
-            );
+            return failed_report(name, BackendRuntimeKind::SchedulerZeroHangLiveness, reason, None);
         }
     };
 
@@ -1067,9 +958,7 @@ pub fn prove_scheduler_zero_hang_liveness<'a>() -> BackendRuntimeReport<'a> usin
                 BackendRuntimeKind::SchedulerZeroHangLiveness,
                 format_scratch(
                     alloc,
-                    format_args!(
-                        "scheduler zero-hang liveness refuted with livelock: {}", ce_str.as_str()
-                    ),
+                    format_args!("scheduler zero-hang liveness refuted with livelock: {}", ce_str.as_str()),
                 ),
                 Some(ce_str),
             )
@@ -1077,18 +966,12 @@ pub fn prove_scheduler_zero_hang_liveness<'a>() -> BackendRuntimeReport<'a> usin
         LivenessVerdict::BudgetExceeded { conflicts } => failed_report(
             name,
             BackendRuntimeKind::SchedulerZeroHangLiveness,
-            format_scratch(
-                alloc,
-                format_args!("scheduler liveness proof exceeded budget ({conflicts} conflicts)"),
-            ),
+            format_scratch(alloc, format_args!("scheduler liveness proof exceeded budget ({conflicts} conflicts)")),
             None,
         ),
-        LivenessVerdict::Refused { reason } => failed_report(
-            name,
-            BackendRuntimeKind::SchedulerZeroHangLiveness,
-            reason,
-            None,
-        ),
+        LivenessVerdict::Refused { reason } => {
+            failed_report(name, BackendRuntimeKind::SchedulerZeroHangLiveness, reason, None)
+        }
     }
 }
 
@@ -1103,10 +986,7 @@ pub fn verify_planted_scheduler_unbounded_wait_hang<'a>() -> BackendRuntimeRepor
             let ce_str = format_counterexample(&ce);
             let summary = format_scratch(
                 alloc,
-                format_args!(
-                    "planted control caught unbounded scheduler wait via Livelock ({})",
-                    ce_str.as_str()
-                ),
+                format_args!("planted control caught unbounded scheduler wait via Livelock ({})", ce_str.as_str()),
             );
             BackendRuntimeReport {
                 name: guard(String::from_str(name), alloc),
@@ -1138,9 +1018,7 @@ pub fn verify_planted_scheduler_unbounded_wait_hang<'a>() -> BackendRuntimeRepor
 
 /// Run all 5 machine-checked backend & runtime proofs plus all 3 causal planted-bug controls,
 /// returning a structured [`BackendRuntimeReport`] for each item.
-pub fn verify_backend_and_runtime_suite<'a>() -> Guarded<'a, Vec<BackendRuntimeReport<'a>>>
-    using alloc: Alloc<'a>
-{
+pub fn verify_backend_and_runtime_suite<'a>() -> Guarded<'a, Vec<BackendRuntimeReport<'a>>> using alloc: Alloc<'a> {
     let mut reports = guard(Vec::with_capacity(8), alloc);
     reports.get_mut().push(prove_arm64_subs_nzcv_flags());
     reports.get_mut().push(prove_arm64_isel_identities());
@@ -1199,10 +1077,7 @@ mod tests {
                     "positive proof `{}` must mint a VerifiedArtifact",
                     report.name.as_str()
                 );
-                let wire = report
-                    .pcc_wire
-                    .as_ref()
-                    .expect("positive proof must carry a BLAZE-PCC-V1 wire envelope");
+                let wire = report.pcc_wire.as_ref().expect("positive proof must carry a BLAZE-PCC-V1 wire envelope");
                 let rechecked = verify_pcc_wire(wire.as_str(), &manifest, alloc)
                     .expect("BLAZE-PCC-V1 wire envelope must pass fresh zero-trust audit");
                 assert_eq!(rechecked.item(), report.name.as_str());

@@ -25,14 +25,13 @@ pub fn fresh_dir(parent: &Path, test: &str) -> PathBuf {
 
 /// The invoking user's Blaze root before the child gets its isolated environment.
 fn owner_blaze_home() -> Option<PathBuf> {
-    std::env::var_os(blaze_paths::env_vars::BLAZE_HOME)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
+    std::env::var_os(blaze_paths::env_vars::BLAZE_HOME).filter(|value| !value.is_empty()).map(PathBuf::from).or_else(
+        || {
             std::env::var_os(blaze_paths::env_vars::HOME)
                 .filter(|value| !value.is_empty())
                 .map(|home| PathBuf::from(home).join(blaze_paths::home::ROOT))
-        })
+        },
+    )
 }
 
 /// A fresh folder for one test, holding `home/` (the `HOME` the
@@ -51,11 +50,7 @@ pub fn fresh_home_guard(test: &str, with_shelf: bool) -> TempDir {
     let parent = if let Some(shelf) = &real {
         let source = shelf.metadata().unwrap_or_else(|error| panic!("stat {}: {error}", shelf.display()));
         let tmp = parent.metadata().unwrap_or_else(|error| panic!("stat {}: {error}", parent.display()));
-        if source.dev() == tmp.dev() {
-            parent
-        } else {
-            shelf.with_file_name("test-tmp")
-        }
+        if source.dev() == tmp.dev() { parent } else { shelf.with_file_name("test-tmp") }
     } else {
         parent
     };
@@ -68,7 +63,9 @@ pub fn fresh_home_guard(test: &str, with_shelf: bool) -> TempDir {
         let mut folders = vec![(real, shelf)];
         while let Some((from, to)) = folders.pop() {
             std::fs::create_dir_all(&to).unwrap_or_else(|error| panic!("making {}: {error}", to.display()));
-            for entry in std::fs::read_dir(&from).unwrap_or_else(|error| panic!("listing the shelf's {}: {error}", from.display())) {
+            for entry in std::fs::read_dir(&from)
+                .unwrap_or_else(|error| panic!("listing the shelf's {}: {error}", from.display()))
+            {
                 let entry = entry.unwrap_or_else(|error| panic!("listing {}: {error}", from.display()));
                 let kind = entry.file_type().unwrap_or_else(|error| panic!("stat {}: {error}", entry.path().display()));
                 let (path, at) = (entry.path(), to.join(entry.file_name()));
@@ -78,8 +75,10 @@ pub fn fresh_home_guard(test: &str, with_shelf: bool) -> TempDir {
                 }
                 #[cfg(unix)]
                 if kind.is_symlink() {
-                    let target = std::fs::read_link(&path).unwrap_or_else(|error| panic!("reading link {}: {error}", path.display()));
-                    std::os::unix::fs::symlink(&target, &at).unwrap_or_else(|error| panic!("linking {}: {error}", at.display()));
+                    let target = std::fs::read_link(&path)
+                        .unwrap_or_else(|error| panic!("reading link {}: {error}", path.display()));
+                    std::os::unix::fs::symlink(&target, &at)
+                        .unwrap_or_else(|error| panic!("linking {}: {error}", at.display()));
                     continue;
                 }
                 if let Err(error) = std::fs::hard_link(&path, &at) {
@@ -88,7 +87,11 @@ pub fn fresh_home_guard(test: &str, with_shelf: bool) -> TempDir {
                         panic!("hard-linking the shelf's {} at {}: {error}", path.display(), at.display());
                     }
                     std::fs::copy(&path, &at).unwrap_or_else(|copy_err| {
-                        panic!("copying {} to {} after hard-link failure ({error}): {copy_err}", path.display(), at.display())
+                        panic!(
+                            "copying {} to {} after hard-link failure ({error}): {copy_err}",
+                            path.display(),
+                            at.display()
+                        )
                     });
                 }
             }
@@ -151,7 +154,9 @@ pub fn run_with_deadline(mut command: Command, label: &str, deadline: Duration) 
     let logs = TempDir(fresh_dir(&std::env::temp_dir(), "output"));
     let stdout = logs.path().join("stdout");
     let stderr = logs.path().join("stderr");
-    let create = |path: &Path| std::fs::File::create(path).unwrap_or_else(|error| panic!("{label}: creating {}: {error}", path.display()));
+    let create = |path: &Path| {
+        std::fs::File::create(path).unwrap_or_else(|error| panic!("{label}: creating {}: {error}", path.display()))
+    };
     command.stdin(Stdio::null()).stdout(create(&stdout)).stderr(create(&stderr));
     let mut child = command.spawn().unwrap_or_else(|error| panic!("{label}: spawning: {error}"));
     drop(command);
@@ -207,6 +212,8 @@ pub fn run_with_deadline(mut command: Command, label: &str, deadline: Duration) 
         let reaped = child.wait();
         panic!("{label}: {failure}, kill: {killed:?}, wait: {reaped:?}");
     };
-    let read = |path: &Path| std::fs::read(path).unwrap_or_else(|error| panic!("{label}: reading {}: {error}", path.display()));
+    let read = |path: &Path| {
+        std::fs::read(path).unwrap_or_else(|error| panic!("{label}: reading {}: {error}", path.display()))
+    };
     Output { status, stdout: read(&stdout), stderr: read(&stderr) }
 }

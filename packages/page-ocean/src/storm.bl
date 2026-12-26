@@ -4,9 +4,18 @@ use math::{cos, sin, sqrt};
 /// CSS layout dimensions, transformed bounds and raw pointer in CSS pixels.
 /// Each lens uses its own rectangle even when it shares a ship and a clock.
 type Surface(
-    width: u32, height: u32, density: f64, limit: u32,
-    left: f64, top: f64, wide: f64, tall: f64, viewport: f64,
-    pointer: f64, dark: bool, still: bool,
+    width: u32,
+    height: u32,
+    density: f64,
+    limit: u32,
+    left: f64,
+    top: f64,
+    wide: f64,
+    tall: f64,
+    viewport: f64,
+    pointer: f64,
+    dark: bool,
+    still: bool,
 )
 
 impl Surface {
@@ -22,63 +31,122 @@ impl Surface {
     }
 
     fn mouse(self) -> f64 {
-        if !self.pointer.is_finite() || !self.tall.is_finite() || self.tall <= 0.0 { return 0.0; }
+        if !self.pointer.is_finite() || !self.tall.is_finite() || self.tall <= 0.0 {
+            return 0.0;
+        }
         (2.0 * (self.pointer - self.left) - self.wide) / self.tall
     }
 
     fn parallax(self) -> f64 {
-        if !self.viewport.is_finite() || self.viewport <= 0.0 { return 0.0; }
+        if !self.viewport.is_finite() || self.viewport <= 0.0 {
+            return 0.0;
+        }
         (2.0 * self.top + self.tall - self.viewport) / self.viewport
     }
 
-    fn draw(self, out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, wind: u32, crew: u32,
-        steer: f64, flash: f64, aboard: bool, mask: u32, print: Option<usize>) -> core::fmt::Result {
+    fn draw(
+        self,
+        out: &mut impl core::fmt::Write,
+        ship: &mut crate::Voyage<'_>,
+        t: f64,
+        wind: u32,
+        crew: u32,
+        steer: f64,
+        flash: f64,
+        aboard: bool,
+        mask: u32,
+        print: Option<usize>,
+    ) -> core::fmt::Result {
         // The small live portrait is downsampled to keep fine lines visible.
-        let [w,h] = if print.is_some() { self.scaled(2.0) } else { self.resolution() };
+        let [w, h] = if print.is_some() { self.scaled(2.0) } else { self.resolution() };
         let display = self.dark as u32 | (self.still as u32) << 1;
-        frame(mut *out, mut *ship, t, wind, crew, steer, flash, w as f64, h as f64, display,
-            self.parallax(), self.mouse(), aboard, mask, print)
+        frame(
+            mut *out,
+            mut *ship,
+            t,
+            wind,
+            crew,
+            steer,
+            flash,
+            w as f64,
+            h as f64,
+            display,
+            self.parallax(),
+            self.mouse(),
+            aboard,
+            mask,
+            print,
+        )
     }
 }
 
 fn unit(x: f64, y: f64, z: f64) -> [f64; 3] {
-    let n = sqrt(x*x + y*y + z*z);
-    [x/n, y/n, z/n]
+    let n = sqrt(x * x + y * y + z * z);
+    [x / n, y / n, z / n]
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 fn ramp(lo: f64, hi: f64, x: f64) -> f64 {
-    let a = ((x-lo)/(hi-lo)).clamp(0.0,1.0);
-    a*a*(3.0-2.0*a)
+    let a = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+    a * a * (3.0 - 2.0 * a)
 }
 
 /// A negative clock requests the static render graph. Thereafter the browser
 /// reads the uniforms and returns completed height samples from the GPU.
-fn render(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, wind: u32, crew: u32, steer: f64,
-    flash: f64, w: f64, h: f64, display: u32, parallax: f64, mouse: f64, aboard: bool,
-    mask: u32) -> core::fmt::Result {
-    frame(mut *out, mut *ship, t,wind,crew,steer,flash,w,h,display,parallax,mouse,aboard,mask,None)
+fn render(
+    out: &mut impl core::fmt::Write,
+    ship: &mut crate::Voyage<'_>,
+    t: f64,
+    wind: u32,
+    crew: u32,
+    steer: f64,
+    flash: f64,
+    w: f64,
+    h: f64,
+    display: u32,
+    parallax: f64,
+    mouse: f64,
+    aboard: bool,
+    mask: u32,
+) -> core::fmt::Result {
+    frame(mut *out, mut *ship, t, wind, crew, steer, flash, w, h, display, parallax, mouse, aboard, mask, None)
 }
 
 /// A second lens follows the selected sailor, or frames the whole frigate
 /// for the ship tag. Both lenses share the same clock, heading and sea.
-fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, wind: u32, crew: u32, steer: f64,
-    flash: f64, w: f64, h: f64, display: u32, parallax: f64, mouse: f64, aboard: bool,
-    mask: u32, print: Option<usize>) -> core::fmt::Result {
+fn frame(
+    out: &mut impl core::fmt::Write,
+    ship: &mut crate::Voyage<'_>,
+    t: f64,
+    wind: u32,
+    crew: u32,
+    steer: f64,
+    flash: f64,
+    w: f64,
+    h: f64,
+    display: u32,
+    parallax: f64,
+    mouse: f64,
+    aboard: bool,
+    mask: u32,
+    print: Option<usize>,
+) -> core::fmt::Result {
     if t < 0.0 {
         return crate::graph::write(mut *out);
     }
     let wind = if mask & 1 == 0 { wind as f64 } else { 2.5 };
     let night = display & 1;
     let repeated = ship.started && ship.last == t;
-    let saved = (ship.pan,ship.tilt,ship.board);
+    let saved = (ship.pan, ship.tilt, ship.board);
     let still = display & 2 != 0;
     let crewed = mask & 4 == 0;
-    if !crewed { ship.flood.pumps = 0; }
-    let dt = ship.advance(t,wind,steer,mask,aboard,mouse,parallax,still).map_err(|_|core::fmt::Error)?;
+    if !crewed {
+        ship.flood.pumps = 0;
+    }
+    let dt = ship.advance(t, wind, steer, mask, aboard, mouse, parallax, still).map_err(|_| core::fmt::Error)?;
     let flood = ship.flood.uniform();
     let sinking = flood[3] > 0.0;
     if sinking {
@@ -96,43 +164,63 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
     let pose = ship.pose;
     let gale = ship.gale();
     let seconds = if crewed { dt } else { 0.0 };
-    let mut turn = ship.turn_demand(steer)
-        .max(ship.watch.turn*math::exp(-seconds/5.0));
-    if turn < 0.05 { turn = 0.0; }
+    let mut turn = ship.turn_demand(steer).max(ship.watch.turn * math::exp(-seconds / 5.0));
+    if turn < 0.05 {
+        turn = 0.0;
+    }
     if (crewed && !repeated) || ship.watch.n != crew as usize || ship.watch.wind != wind {
         // Actual shipped water raises the watch's ordinary weather demand.
         ship.watch.water = ship.watch.water.max(flood[0]).max(flood[2]);
-        ship.watch.step(seconds,crew,wind,gale,turn,flash);
+        ship.watch.step(seconds, crew, wind, gale, turn, flash);
     }
-    let trim = ship.trim(dt,still);
-    let set = if still { page_ship::sails(0.0,ship.wind as f32).map(|x| x as f64) } else { ship.watch.set };
+    let trim = ship.trim(dt, still);
+    let set = if still { page_ship::sails(0.0, ship.wind as f32).map(|x| x as f64) } else { ship.watch.set };
     let axes = ship.axes();
-    let winch = ship.mooring.length/page_ship::helm::WINDING_RADIUS;
-    let sheets = crate::lightning::Canvas(trim:trim,set:set,time:(ship.seconds+46.3) as f32,
-        gale:gale as f32,wheel:ship.wheel as f32,winch:winch as f32,
-        card:[axes.rows[1][0] as f32,axes.rows[1][1] as f32]);
+    let winch = ship.mooring.length / page_ship::helm::WINDING_RADIUS;
+    let sheets = crate::lightning::Canvas(
+        trim: trim,
+        set: set,
+        time: (ship.seconds + 46.3) as f32,
+        gale: gale as f32,
+        wheel: ship.wheel as f32,
+        winch: winch as f32,
+        card: [axes.rows[1][0] as f32, axes.rows[1][1] as f32],
+    );
     // Pointer release belongs to the last main lens, even when a small
     // portrait has since drawn the same voyage through a different camera.
-    if !photo { ship.deck.sheets = sheets; }
-    ship.incidents(sheets,dt,crewed);
-    if !photo && ship.status != ship.ship_status() { ship.deck.dirty = true; }
+    if !photo {
+        ship.deck.sheets = sheets;
+    }
+    ship.incidents(sheets, dt, crewed);
+    if !photo && ship.status != ship.ship_status() {
+        ship.deck.dirty = true;
+    }
     let walking = print.is_none() && ship.deck.walk.is_some();
-    if walking { ship.deck.follow(dt,ship.watch,mut ship.cabin).map_err(|_|core::fmt::Error)?; }
-    let scale = if walking || print.is_some_and(|i| i>0) { 1.0 } else { 1.32-0.32*ship.board };
+    if walking {
+        ship.deck.follow(dt, ship.watch, mut ship.cabin).map_err(|_| core::fmt::Error)?;
+    }
+    let scale = if walking || print.is_some_and(|i| i > 0) { 1.0 } else { 1.32 - 0.32 * ship.board };
     let selected = print.unwrap_or(ship.deck.selected);
-    ship.deck.actors.focus = if selected==0 { 1 } else { selected-1 };
+    ship.deck.actors.focus = if selected == 0 { 1 } else { selected - 1 };
     ship.deck.actors.focus_at = if walking { ship.deck.walk.as_ref().map(|w| w.eye()) } else { None };
     ship.deck.actors.motion = ship.motion;
     ship.deck.actors.air = ship.air();
-    ship.deck.actors.animate(ship.watch,seconds,ship.wheel,scale);
+    ship.deck.actors.animate(ship.watch, seconds, ship.wheel, scale);
     if let Some(index) = print {
-        (ship.pan,ship.tilt,ship.board) = saved;
-        if sinking { ship.board = 0.0; }
+        (ship.pan, ship.tilt, ship.board) = saved;
+        if sinking {
+            ship.board = 0.0;
+        }
         if index > 0 {
-            let at = ship.deck.actors.station(index-1).map(|p| p.at).unwrap_or([-3.6,0.0,2.2]);
-            let blend = if ship.subject != index || display & 2 != 0 { 1.0 }
-                else { physics::response(4.0,(t-ship.exposure).max(0.0)) };
-            for i in 0..3 { ship.mark[i] += (at[i] as f64-ship.mark[i])*blend; }
+            let at = ship.deck.actors.station(index - 1).map(|p| p.at).unwrap_or([-3.6, 0.0, 2.2]);
+            let blend = if ship.subject != index || display & 2 != 0 {
+                1.0
+            } else {
+                physics::response(4.0, (t - ship.exposure).max(0.0))
+            };
+            for i in 0..3 {
+                ship.mark[i] += (at[i] as f64 - ship.mark[i]) * blend;
+            }
         }
         ship.exposure = t;
         ship.subject = index;
@@ -140,187 +228,249 @@ fn frame(out: &mut impl core::fmt::Write, ship: &mut crate::Voyage<'_>, t: f64, 
         ship.deck.check();
     }
     if aboard && print.is_none() {
-        let who = if ship.deck.selected == 0 { 1 } else { ship.deck.selected-1 };
+        let who = if ship.deck.selected == 0 { 1 } else { ship.deck.selected - 1 };
         if let Some(actor) = ship.deck.actors.station(who) {
-            let follow = if ship.board < 0.1 || dt == 0.0 { 1.0 } else { physics::response(3.2,dt) };
-            for i in 0..3 { ship.aim[i] += (actor.at[i] as f64-ship.aim[i])*follow; }
+            let follow = if ship.board < 0.1 || dt == 0.0 { 1.0 } else { physics::response(3.2, dt) };
+            for i in 0..3 {
+                ship.aim[i] += (actor.at[i] as f64 - ship.aim[i]) * follow;
+            }
         }
     }
     let wind = ship.wind;
-    let high = (0.0016 * sqrt(130000.0_f64/9.81) * wind * sqrt(1.0 + 1.6*ramp(12.0,30.0,wind))).max(0.4);
+    let high = (0.0016 * sqrt(130000.0_f64 / 9.81) * wind * sqrt(1.0 + 1.6 * ramp(12.0, 30.0, wind))).max(0.4);
     let lift = ship.lift.x;
     let ox = ship.east;
     let oy = ship.north;
     let speed = ship.speed;
     let hull = axes.rows.as_flattened();
     let columns = axes.transpose();
-    let [a,b,c] = columns.rows;
-    let body = [a[0],a[1],a[2],b[0],b[1],b[2],c[0],c[1],c[2]];
-    let sun = unit(0.96,-0.24,0.74);
-    let a = unit(-sun[1],sun[0],0.0);
-    let b = cross(sun,a);
-    let light = [a[0],b[0],-sun[0],a[1],b[1],-sun[1],a[2],b[2],-sun[2]];
-    let aspect = w.max(1.0)/h.max(1.0);
+    let [a, b, c] = columns.rows;
+    let body = [a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]];
+    let sun = unit(0.96, -0.24, 0.74);
+    let a = unit(-sun[1], sun[0], 0.0);
+    let b = cross(sun, a);
+    let light = [a[0], b[0], -sun[0], a[1], b[1], -sun[1], a[2], b[2], -sun[2]];
+    let aspect = w.max(1.0) / h.max(1.0);
     let tall = match print {
-        Some(0) => 0.315*1.55/aspect,
+        Some(0) => 0.315 * 1.55 / aspect,
         Some(_) => 0.20,
-        None => 0.315*(1.55/aspect).max(1.0),
+        None => 0.315 * (1.55 / aspect).max(1.0),
     };
-    let side = if photo { 0.0 } else { (88.0*tall*aspect/1.14-31.5).max(1.0)*0.30 };
+    let side = if photo { 0.0 } else { (88.0 * tall * aspect / 1.14 - 31.5).max(1.0) * 0.30 };
     let pan = if photo { 0.0 } else { ship.pan };
     let tilt = if photo { 0.0 } else { ship.tilt };
     // Look past the bowsprit down the face of the sails. A little extra
     // height separates the two rails without looking down the masts.
-    let az = if photo { 0.0 } else { 0.57+pan*0.35 };
-    let close = if photo || walking { 1.0 } else { ramp(0.0,1.0,ship.board) };
-    let over = (1.0-flood[3]) * if close > 0.0 { 0.42*(1.0-close*5.0).max(0.0) } else { 9.0 };
+    let az = if photo { 0.0 } else { 0.57 + pan * 0.35 };
+    let close = if photo || walking { 1.0 } else { ramp(0.0, 1.0, ship.board) };
+    let over = (1.0 - flood[3]) * if close > 0.0 { 0.42 * (1.0 - close * 5.0).max(0.0) } else { 9.0 };
     let aim = if photo { ship.mark } else { ship.aim };
-    let up = ramp(6.0,11.0,aim[2]);
+    let up = ramp(6.0, 11.0, aim[2]);
     // Frame the subject in hull space so that a change of course cannot
     // put the camera behind the helm. Keep the horizon level in world space.
-    let angle = -0.91 + up*0.42 + pan*1.1;
+    let angle = -0.91 + up * 0.42 + pan * 1.1;
     // Stand inside the shrouds to keep the person in view. A wide lens
     // preserves the framing without cutting away the near rigging.
     let distance = if photo { 2.42 } else { 2.82 };
-    let blend = |a: f64,b: f64| if print == Some(0) { a } else { a+(b-a)*close };
-    let tall = blend(tall,if photo { 0.37 } else { 0.43*(1.1/aspect).max(1.0) });
-    let local = |x: f64,y: f64,z: f64| {
-        let (a,b,c) = (aim[0]+x,aim[1]+y,aim[2]+z);
-        [a*body[0]+b*body[3]+c*body[6],a*body[1]+b*body[4]+c*body[7],
-            a*body[2]+b*body[5]+c*body[8]+lift]
+    let blend = |a: f64, b: f64| if print == Some(0) { a } else { a + (b - a) * close };
+    let tall = blend(tall, if photo { 0.37 } else { 0.43 * (1.1 / aspect).max(1.0) });
+    let local = |x: f64, y: f64, z: f64| {
+        let (a, b, c) = (aim[0] + x, aim[1] + y, aim[2] + z);
+        [
+            a * body[0] + b * body[3] + c * body[6],
+            a * body[1] + b * body[4] + c * body[7],
+            a * body[2] + b * body[5] + c * body[8] + lift,
+        ]
     };
-    let [x,y,z] = local(cos(angle)*distance,sin(angle)*distance,1.76-up*0.58);
+    let [x, y, z] = local(cos(angle) * distance, sin(angle) * distance, 1.76 - up * 0.58);
     // Orbit on approach, clearing the intervening mast before descending.
-    let arc = if photo { 0.0 } else { 19.0*close*(1.0-close) };
-    let eye = [blend(side-88.0*sin(az),x)+arc,blend(-88.0*cos(az),y),
-        blend((high*0.46+15.9).max(17.2)-tilt*3.0,z)];
-    let [x,y,z] = local(0.0,0.0,if photo { 1.43 } else { 1.24 });
-    let to = [blend(side+sin(az)*10.0,x),blend(0.0,y),
-        blend((if photo { 16.0 } else { 15.2 })+lift*0.45*(1.0-flood[3]),z)];
-    let (eye,to,tall) = if let Some(walker) = ship.deck.walk.as_ref().filter(|_| !photo) {
-        let [a,b,c] = walker.eye();
-        let (s,h) = math::sin_cos(walker.yaw);
-        let (p,v) = math::sin_cos(ship.deck.pitch);
-        let (x,y,z) = (a-aim[0],b-aim[1],c-aim[2]);
-        (local(x,y,z),local(x+h*v,y+s*v,z+p),0.62*(1.15/aspect).max(1.0))
-    } else { (eye,to,tall) };
-    let f = unit(to[0]-eye[0],to[1]-eye[1],to[2]-eye[2]);
-    let q = unit(f[1],-f[0],0.0);
-    let up = cross(q,f);
+    let arc = if photo { 0.0 } else { 19.0 * close * (1.0 - close) };
+    let eye = [
+        blend(side - 88.0 * sin(az), x) + arc,
+        blend(-88.0 * cos(az), y),
+        blend((high * 0.46 + 15.9).max(17.2) - tilt * 3.0, z),
+    ];
+    let [x, y, z] = local(0.0, 0.0, if photo { 1.43 } else { 1.24 });
+    let to = [
+        blend(side + sin(az) * 10.0, x),
+        blend(0.0, y),
+        blend((if photo { 16.0 } else { 15.2 }) + lift * 0.45 * (1.0 - flood[3]), z),
+    ];
+    let (eye, to, tall) = if let Some(walker) = ship.deck.walk.as_ref().filter(|_| !photo) {
+        let [a, b, c] = walker.eye();
+        let (s, h) = math::sin_cos(walker.yaw);
+        let (p, v) = math::sin_cos(ship.deck.pitch);
+        let (x, y, z) = (a - aim[0], b - aim[1], c - aim[2]);
+        (local(x, y, z), local(x + h * v, y + s * v, z + p), 0.62 * (1.15 / aspect).max(1.0))
+    } else {
+        (eye, to, tall)
+    };
+    let f = unit(to[0] - eye[0], to[1] - eye[1], to[2] - eye[2]);
+    let q = unit(f[1], -f[0], 0.0);
+    let up = cross(q, f);
     if !photo {
         ship.deck.lens = crate::deck::Lens { eye, forward: f, right: q, up, body, lift, tall };
-        if sinking { ship.deck.pointing = false; }
+        if sinking {
+            ship.deck.pointing = false;
+        }
         ship.deck.refresh_hover();
     }
-    let mut hot = [0,0];
+    let mut hot = [0, 0];
     if !photo && !aboard && ship.deck.hover > 0 {
-        if let Some(p) = ship.deck.actors.station(ship.deck.hover-1) {
-            hot = [p.first,p.end];
+        if let Some(p) = ship.deck.actors.station(ship.deck.hover - 1) {
+            hot = [p.first, p.end];
         }
     }
-    let grid = if w < 800.0 { [300,186] } else { [620,384] };
-    let strip = (2*grid[0]+4)*grid[1];
+    let grid = if w < 800.0 { [300, 186] } else { [620, 384] };
+    let strip = (2 * grid[0] + 4) * grid[1];
     let by = ship.displacement(dt);
-    let [x,y] = ship.origin;
-    let off = [x/397.0,y/397.0,x/61.0,y/61.0,x/9.7,y/9.7];
-    write!(out, r#"{{"eye":{:?},"F":{:?},"Q":{:?},"U":{:?},"S":{:?},"#,eye,f,q,up,sun)?;
-    write!(out, r#""A":{},"T":{},"view":[{},{}],"grid":{:?},"strip":{},"#,aspect,tall,w,h,grid,strip)?;
+    let [x, y] = ship.origin;
+    let off = [x / 397.0, y / 397.0, x / 61.0, y / 61.0, x / 9.7, y / 9.7];
+    write!(out, r#"{{"eye":{:?},"F":{:?},"Q":{:?},"U":{:?},"S":{:?},"#, eye, f, q, up, sun)?;
+    write!(out, r#""A":{},"T":{},"view":[{},{}],"grid":{:?},"strip":{},"#, aspect, tall, w, h, grid, strip)?;
     crate::graph::resized(mut *out, w as u32, h as u32)?;
-    write!(out, r#""body":{:?},"hull":{:?},"light":{:?},"lift":{},"probe":{},"#,body,hull,light,lift,ship.probe)?;
-    write!(out, r#""close":{},"bounce":{},"over":{},"night":{},"#,close,close>0.25,over,night)?;
-    write!(out, r#""time":{},"dt":{},"wind":{},"high":{},"flash":{},"#,ship.seconds+46.3,dt,wind,high,flash)?;
-    let strike = if bolt>0.0 { ship.strike_at() } else { None };
+    write!(out, r#""body":{:?},"hull":{:?},"light":{:?},"lift":{},"probe":{},"#, body, hull, light, lift, ship.probe)?;
+    write!(out, r#""close":{},"bounce":{},"over":{},"night":{},"#, close, close > 0.25, over, night)?;
+    write!(out, r#""time":{},"dt":{},"wind":{},"high":{},"flash":{},"#, ship.seconds + 46.3, dt, wind, high, flash)?;
+    let strike = if bolt > 0.0 { ship.strike_at() } else { None };
     // An empty-sky flash stays at the click. A struck triangle follows
     // the moving rig and disappears behind the camera without reseeding.
     let tip = match strike {
         Some(at) => ship.deck.lens.point(at),
-        None => Some([ship.deck.bolt,ship.deck.bolt_y]),
+        None => Some([ship.deck.bolt, ship.deck.bolt_y]),
     };
-    let count = if bolt>0.0 && tip.is_some() { 3 } else { 0 };
-    write!(out, r#""gale":{},"blow":{},"bolt":[{},{},{},{}],"bolt_count":{count},"bolt_tip":{:?},"#,gale,gale,
-        ship.deck.bolt,ship.deck.bolt_y,if still { 0 } else { 47 },bolt,tip.unwrap_or([0.0;2]))?;
-    let hit = strike.map_or([0.0;4],|[x,y,z]| [x,y,z,1.0]);
-    write!(out,r#""flood":{:?},"strike":{:?},"#,flood,hit)?;
-    incidents(mut *out,still,|i| ship.fire.site(i),
-        |i| ship.deck.actors.nozzle(ship.fire.responders(i)[0]?))?;
-    write!(out, r#""highlight":{:?},"panel":{},"#,hot,(!photo && ship.deck.pending(t)) as u32)?;
-    write!(out, r#""speed":{},"went":{},"run":[{},{}],"by":{:?},"off":{:?},"#,speed,(speed/7.0).min(1.0),ox,oy,by,off)?;
-    write!(out, r#""trim":{:?},"#,trim.as_flattened())?;
-    ship.cable(mut *out,still)?;
-    write!(out,r#""flow":{:?},"strain":[{},{},{},{}],"#,ship.rig.air.as_flattened(),
-        ship.flex.x,ship.flex.v,ship.side_load,ship.mooring.pull)?;
+    let count = if bolt > 0.0 && tip.is_some() { 3 } else { 0 };
+    write!(
+        out,
+        r#""gale":{},"blow":{},"bolt":[{},{},{},{}],"bolt_count":{count},"bolt_tip":{:?},"#,
+        gale,
+        gale,
+        ship.deck.bolt,
+        ship.deck.bolt_y,
+        if still { 0 } else { 47 },
+        bolt,
+        tip.unwrap_or([0.0; 2])
+    )?;
+    let hit = strike.map_or([0.0; 4], |[x, y, z]| [x, y, z, 1.0]);
+    write!(out, r#""flood":{:?},"strike":{:?},"#, flood, hit)?;
+    incidents(mut *out, still, |i| ship.fire.site(i), |i| ship.deck.actors.nozzle(ship.fire.responders(i)[0]?))?;
+    write!(out, r#""highlight":{:?},"panel":{},"#, hot, (!photo && ship.deck.pending(t)) as u32)?;
+    write!(
+        out,
+        r#""speed":{},"went":{},"run":[{},{}],"by":{:?},"off":{:?},"#,
+        speed,
+        (speed / 7.0).min(1.0),
+        ox,
+        oy,
+        by,
+        off
+    )?;
+    write!(out, r#""trim":{:?},"#, trim.as_flattened())?;
+    ship.cable(mut *out, still)?;
+    write!(
+        out,
+        r#""flow":{:?},"strain":[{},{},{},{}],"#,
+        ship.rig.air.as_flattened(),
+        ship.flex.x,
+        ship.flex.v,
+        ship.side_load,
+        ship.mooring.pull
+    )?;
     // Overhang ends before the contact mask fades in. Share the target
     // without drawing the distant silhouette or its blurred shadow aboard.
-    let footprints = if close>0.25 { 6 } else { 0 };
-    let page_shadow = if over>0.0 && footprints==0 { 3 } else { 0 };
-    write!(out,r#""lamps":{:?},"footprints":{footprints},"page_shadow":{page_shadow},"#,ship.lights()?)?;
-    write!(out,r#""winch":{winch},"#)?;
-    ship.spray(mut out,gale,dt > 0.0)?;
-    write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#,pose,set,ship.wheel)
+    let footprints = if close > 0.25 { 6 } else { 0 };
+    let page_shadow = if over > 0.0 && footprints == 0 { 3 } else { 0 };
+    write!(out, r#""lamps":{:?},"footprints":{footprints},"page_shadow":{page_shadow},"#, ship.lights()?)?;
+    write!(out, r#""winch":{winch},"#)?;
+    ship.spray(mut out, gale, dt > 0.0)?;
+    write!(out, r#""pose":{},"set":{:?},"helm":{}}}"#, pose, set, ship.wheel)
 }
 
 // Compact the visible sites into a single draw. Keep the simulation index
 // so a particle keeps its phase when an earlier fire goes out. Stains
 // remain in the lighting pass even when there are no particles to draw.
-fn incidents(out: &mut impl core::fmt::Write, still:bool, site:impl Fn(usize)->[f64;8],
-    nozzle:impl Fn(usize)->Option<[f32;3]>) -> core::fmt::Result {
+fn incidents(
+    out: &mut impl core::fmt::Write,
+    still: bool,
+    site: impl Fn(usize) -> [f64; 8],
+    nozzle: impl Fn(usize) -> Option<[f32; 3]>,
+) -> core::fmt::Result {
     let mut active = 0;
     let mut first = 0;
-    let mut nozzles = [[0.0f32;4];page_ship::fire::SITES];
+    let mut nozzles = [[0.0f32; 4]; page_ship::fire::SITES];
     out.write_str(r#""fires":["#)?;
     for i in 0..page_ship::fire::SITES {
         let row = site(i);
-        let [x,y,z,heat,damage,smoke,repair,water] = row;
-        if heat+damage+smoke+repair+water<=0.0 { continue; }
+        let [x, y, z, heat, damage, smoke, repair, water] = row;
+        if heat + damage + smoke + repair + water <= 0.0 {
+            continue;
+        }
         let count = if still { crate::fire::still_count(row) } else { crate::fire::count(row) };
-        let end = first+count;
-        if active>0 { out.write_str(",")?; }
-        write!(out,"{x},{y},{z},{heat},{damage},{smoke},{repair},{water},{first},{end},{i},0")?;
-        if water>0.0 {
-            if let Some([a,b,c]) = nozzle(i) {
-                *nozzles.get_mut(active).ok_or(core::fmt::Error)? = [a,b,c,1.0];
+        let end = first + count;
+        if active > 0 {
+            out.write_str(",")?;
+        }
+        write!(out, "{x},{y},{z},{heat},{damage},{smoke},{repair},{water},{first},{end},{i},0")?;
+        if water > 0.0 {
+            if let Some([a, b, c]) = nozzle(i) {
+                *nozzles.get_mut(active).ok_or(core::fmt::Error)? = [a, b, c, 1.0];
             }
         }
         active += 1;
         first = end;
     }
-    write!(out,r#"],"incidents":[{active},{first},{},0],"incident_count":{first},"nozzles":{:?},"#,
-        still as u32,nozzles[..active].as_flattened())
+    write!(
+        out,
+        r#"],"incidents":[{active},{first},{},0],"incident_count":{first},"nozzles":{:?},"#,
+        still as u32,
+        nozzles[..active].as_flattened()
+    )
 }
 
 #[test]
 fn only_live_sites_take_frame_space_and_only_particles_take_draw_space() {
     let mut out = crate::std::string::String::new();
-    incidents(mut out,false,|_| [0.0;8],|_| None).unwrap();
-    assert_eq!(out,r#""fires":[],"incidents":[0,0,0,0],"incident_count":0,"nozzles":[],"#);
+    incidents(mut out, false, |_| [0.0; 8], |_| None).unwrap();
+    assert_eq!(out, r#""fires":[],"incidents":[0,0,0,0],"incident_count":0,"nozzles":[],"#);
     out.clear();
-    incidents(mut out,false,|i| match i {
-        1 => [1.0,0.0,2.0,1.0,1.0,0.0,0.0,0.0],
-        3 => [3.0,0.0,2.0,0.0,1.0,0.0,0.0,0.0],
-        7 => [7.0,0.0,2.0,0.0,0.0,1.0,0.0,0.0],
-        _ => [0.0;8],
-    },|_| None).unwrap();
+    incidents(
+        mut out,
+        false,
+        |i| match i {
+            1 => [1.0, 0.0, 2.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+            3 => [3.0, 0.0, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            7 => [7.0, 0.0, 2.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            _ => [0.0; 8],
+        },
+        |_| None,
+    )
+    .unwrap();
     assert!(out.contains("1,0,2,1,1,0,0,0,0,64,1,0,3,0,2,0,1,0,0,0,64,64,3,0,7,0,2,0,0,1,0,0,64,84,7,0"));
     assert!(out.contains(r#""incidents":[3,84,0,0],"incident_count":84,"#));
     out.clear();
-    incidents(mut out,false,|_| [1.0;8],|_| None).unwrap();
+    incidents(mut out, false, |_| [1.0; 8], |_| None).unwrap();
     assert!(out.contains(r#""incidents":[8,1152,0,0],"incident_count":1152,"#));
     out.clear();
-    incidents(mut out,false,|i| if i==2 || i==7 { [1.0;8] } else { [0.0;8] },
-        |i| if i==7 { Some([1.0,2.0,3.0]) } else { None }).unwrap();
-    let origins = [0.0f32,0.0,0.0,0.0,1.0,2.0,3.0,1.0];
-    assert!(out.contains(&crate::std::format!(r#""nozzles":{:?},"#,origins)));
+    incidents(
+        mut out,
+        false,
+        |i| if i == 2 || i == 7 { [1.0; 8] } else { [0.0; 8] },
+        |i| if i == 7 { Some([1.0, 2.0, 3.0]) } else { None },
+    )
+    .unwrap();
+    let origins = [0.0f32, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 1.0];
+    assert!(out.contains(&crate::std::format!(r#""nozzles":{:?},"#, origins)));
 }
 
 #[test]
 fn page_and_contact_shadows_never_clear_each_other() {
     let mut ship = crate::test_voyage();
     let mut out = crate::std::string::String::new();
-    for aboard in [false,true,false] {
+    for aboard in [false, true, false] {
         out.clear();
-        render(mut out,mut ship,1.0,18,24,0.0,0.0,1200.0,600.0,2,0.0,0.0,aboard,0).unwrap();
-        assert_eq!(out.contains(r#""page_shadow":3,"#),!aboard);
-        assert_eq!(out.contains(r#""footprints":6,"#),aboard);
+        render(mut out, mut ship, 1.0, 18, 24, 0.0, 0.0, 1200.0, 600.0, 2, 0.0, 0.0, aboard, 0).unwrap();
+        assert_eq!(out.contains(r#""page_shadow":3,"#), !aboard);
+        assert_eq!(out.contains(r#""footprints":6,"#), aboard);
     }
 }
 
@@ -328,57 +478,57 @@ fn page_and_contact_shadows_never_clear_each_other() {
 fn a_click_hits_once_and_a_reduced_motion_frame_only_marks_the_bolt() {
     let mut ship = crate::test_voyage();
     let mut out = crate::std::string::String::new();
-    render(mut out,mut ship,0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
+    render(mut out, mut ship, 0.0, 18, 24, 0.0, 0.0, 1200.0, 600.0, 0, 0.0, 0.0, false, 0).unwrap();
     assert!(out.contains(r#""bolt_count":0,"#));
     // Through the fore topsail in the initial view.
-    ship.deck.pointer(1,-0.42,0.196,0.0,24,false);
-    assert!(ship.deck.pointer(2,-0.42,0.196,0.0,24,false));
+    ship.deck.pointer(1, -0.42, 0.196, 0.0, 24, false);
+    assert!(ship.deck.pointer(2, -0.42, 0.196, 0.0, 24, false));
     ship.lightning();
     let fire = ship.fire.site(0);
-    assert!(fire[3]>0.0 && fire[4]>0.0);
+    assert!(fire[3] > 0.0 && fire[4] > 0.0);
     out.clear();
-    render(mut out,mut ship,1.0,18,24,0.0,1.0,1200.0,600.0,2,0.0,0.0,false,0).unwrap();
+    render(mut out, mut ship, 1.0, 18, 24, 0.0, 1.0, 1200.0, 600.0, 2, 0.0, 0.0, false, 0).unwrap();
     // The reduced-motion rig can change the sail's trim. Fire remains
     // glued to that contact without consuming fuel or cooling down.
-    let [x,y,z] = ship.strike_at().unwrap();
+    let [x, y, z] = ship.strike_at().unwrap();
     let held = ship.fire.site(0);
-    assert_eq!(held[..3],[x,y,z]);
-    assert_eq!(held[3..],fire[3..]);
+    assert_eq!(held[..3], [x, y, z]);
+    assert_eq!(held[3..], fire[3..]);
     assert!(out.contains(r#""bolt":[-0.42,0.196,0,1]"#));
-    let tip = ship.deck.lens.point([x,y,z]).unwrap();
-    assert!(out.contains(&crate::std::format!(r#""bolt_tip":{:?},"#,tip)));
-    assert!(out.contains(&crate::std::format!(r#""strike":{:?},"#,[x,y,z,1.0])));
+    let tip = ship.deck.lens.point([x, y, z]).unwrap();
+    assert!(out.contains(&crate::std::format!(r#""bolt_tip":{:?},"#, tip)));
+    assert!(out.contains(&crate::std::format!(r#""strike":{:?},"#, [x, y, z, 1.0])));
     assert!(out.contains(r#""bolt_count":3,"#));
     assert!(out.contains(r#""flash":0,"#));
     assert!(out.contains(r#""incidents":[1,36,1,0],"incident_count":36,"#));
     assert!(out.contains(r#""panel":1"#));
     out.clear();
-    frame(mut out,mut ship,1.0,18,24,0.0,1.0,1200.0,600.0,0,0.0,0.0,false,0,Some(1)).unwrap();
+    frame(mut out, mut ship, 1.0, 18, 24, 0.0, 1.0, 1200.0, 600.0, 0, 0.0, 0.0, false, 0, Some(1)).unwrap();
     assert!(out.contains(r#""bolt_count":0,"#));
-    assert!(out.contains(&crate::std::format!(r#""strike":{:?},"#,[0.0;4])));
+    assert!(out.contains(&crate::std::format!(r#""strike":{:?},"#, [0.0; 4])));
 }
 
 #[test]
 fn fire_uses_the_voyage_clock_even_when_the_watch_is_stopped() {
     let mut ship = crate::test_voyage();
     let mut out = crate::std::string::String::new();
-    render(mut out,mut ship,0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,0).unwrap();
-    ship.fire.ignite([3.0,1.9,2.2],0.0);
+    render(mut out, mut ship, 0.0, 18, 24, 0.0, 0.0, 1200.0, 600.0, 0, 0.0, 0.0, false, 0).unwrap();
+    ship.fire.ignite([3.0, 1.9, 2.2], 0.0);
     let before = ship.fire.site(0);
     let pose = ship.pose;
     out.clear();
-    render(mut out,mut ship,0.1,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,4).unwrap();
+    render(mut out, mut ship, 0.1, 18, 24, 0.0, 0.0, 1200.0, 600.0, 0, 0.0, 0.0, false, 4).unwrap();
     let burning = ship.fire.site(0);
-    assert!(burning[4]>before[4] && burning[5]>before[5]);
-    assert_eq!(ship.pose,pose);
-    assert_eq!(ship.fire.responders(0),[None;2]);
-    assert_eq!(ship.flood.pumps,0);
+    assert!(burning[4] > before[4] && burning[5] > before[5]);
+    assert_eq!(ship.pose, pose);
+    assert_eq!(ship.fire.responders(0), [None; 2]);
+    assert_eq!(ship.flood.pumps, 0);
     out.clear();
-    frame(mut out,mut ship,0.1,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,false,4,Some(1)).unwrap();
-    assert_eq!(ship.fire.site(0),burning);
+    frame(mut out, mut ship, 0.1, 18, 24, 0.0, 0.0, 1200.0, 600.0, 0, 0.0, 0.0, false, 4, Some(1)).unwrap();
+    assert_eq!(ship.fire.site(0), burning);
     out.clear();
-    render(mut out,mut ship,0.2,18,24,0.0,0.0,1200.0,600.0,2,0.0,0.0,false,4).unwrap();
-    assert_eq!(ship.fire.site(0),burning);
+    render(mut out, mut ship, 0.2, 18, 24, 0.0, 0.0, 1200.0, 600.0, 2, 0.0, 0.0, false, 4).unwrap();
+    assert_eq!(ship.fire.site(0), burning);
 }
 
 #[test]
@@ -387,16 +537,16 @@ fn losing_buoyancy_exits_the_cabin_and_reset_releases_the_emergency() {
     let mut out = crate::std::string::String::new();
     ship.deck.explore();
     ship.deck.change_level();
-    ship.fire.ignite([3.0,1.9,2.2],0.0);
+    ship.fire.ignite([3.0, 1.9, 2.2], 0.0);
     ship.flood.ports_open = true;
     ship.flood.sunk = 1.0;
-    render(mut out,mut ship,0.0,18,24,0.0,0.0,1200.0,600.0,0,0.0,0.0,true,0).unwrap();
+    render(mut out, mut ship, 0.0, 18, 24, 0.0, 0.0, 1200.0, 600.0, 0, 0.0, 0.0, true, 0).unwrap();
     assert!(ship.deck.walk.is_none());
-    assert_eq!(ship.board,0.0);
+    assert_eq!(ship.board, 0.0);
     assert!(out.contains(r#""close":0,"bounce":false,"over":0"#));
     ship.reset_incidents();
-    assert_eq!(ship.flood.uniform(),[0.0;4]);
+    assert_eq!(ship.flood.uniform(), [0.0; 4]);
     assert!(!ship.flood.ports_open);
-    assert_eq!(ship.fire.summary(),[0.0;5]);
-    assert_eq!(ship.watch.water,0.0);
+    assert_eq!(ship.fire.summary(), [0.0; 5]);
+    assert_eq!(ship.watch.water, 0.0);
 }

@@ -27,10 +27,7 @@ pub struct SseLimits {
 
 impl SseLimits {
     /// Generous default bounds (1 MiB per line, 8 MiB per event).
-    pub const USUAL: Self = Self {
-        most_line_bytes: 1 << 20,
-        most_event_bytes: 8 << 20,
-    };
+    pub const USUAL: Self = Self { most_line_bytes: 1 << 20, most_event_bytes: 8 << 20 };
 
     /// Alias matching `blaze_json::Limits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
@@ -155,11 +152,7 @@ impl<A: Allocator + Copy> SseParser<A> {
     }
 
     /// Feed an arbitrary chunk of bytes into the parser, appending any completed events to `out`.
-    pub fn feed(
-        &mut self,
-        bytes: &[u8],
-        out: &mut Vec<SseEvent<A>, A>,
-    ) -> Result<(), SseError> {
+    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<SseEvent<A>, A>) -> Result<(), SseError> {
         self.feed_planted(bytes, out, false)
     }
 
@@ -223,11 +216,7 @@ impl<A: Allocator + Copy> SseParser<A> {
         Ok(())
     }
 
-    fn process_line(
-        &mut self,
-        out: &mut Vec<SseEvent<A>, A>,
-        plant_skip_space_strip: bool,
-    ) -> Result<(), SseError> {
+    fn process_line(&mut self, out: &mut Vec<SseEvent<A>, A>, plant_skip_space_strip: bool) -> Result<(), SseError> {
         if self.line_buf.is_empty() {
             return self.dispatch_event(out);
         }
@@ -238,8 +227,7 @@ impl<A: Allocator + Copy> SseParser<A> {
     }
 
     fn interpret_line(&mut self, plant_skip_space_strip: bool) -> Result<(), SseError> {
-        let line = core::str::from_utf8(self.line_buf.as_slice())
-            .map_err(SseError::InvalidUtf8)?;
+        let line = core::str::from_utf8(self.line_buf.as_slice()).map_err(SseError::InvalidUtf8)?;
 
         if line.starts_with(':') {
             return Ok(());
@@ -249,11 +237,7 @@ impl<A: Allocator + Copy> SseParser<A> {
             Some(colon) => {
                 let name = line.get(..colon).unwrap_or("");
                 let rest = line.get(colon + 1..).unwrap_or("");
-                let val = if !plant_skip_space_strip {
-                    rest.strip_prefix(' ').unwrap_or(rest)
-                } else {
-                    rest
-                };
+                let val = if !plant_skip_space_strip { rest.strip_prefix(' ').unwrap_or(rest) } else { rest };
                 (name, val)
             }
             None => (line, ""),
@@ -261,24 +245,20 @@ impl<A: Allocator + Copy> SseParser<A> {
 
         match field {
             "event" => {
-                let current_other = self.data_buf.len()
-                    + self.event_id.as_ref().map_or(0, String::len);
+                let current_other = self.data_buf.len() + self.event_id.as_ref().map_or(0, String::len);
                 if current_other.saturating_add(raw_value.len()) > self.limits.most_event_bytes {
                     return Err(SseError::EventTooLarge { limit: self.limits.most_event_bytes });
                 }
                 if raw_value.is_empty() {
                     self.event_buf = None;
                 } else {
-                    let s = String::try_from_str_in(raw_value, self.alloc)
-                        .map_err(SseError::Alloc)?;
+                    let s = String::try_from_str_in(raw_value, self.alloc).map_err(SseError::Alloc)?;
                     self.event_buf = Some(s);
                 }
             }
             "data" => {
                 let sep_len = if self.has_data { 1usize } else { 0usize };
-                let next_total = self.event_bytes()
-                    .saturating_add(sep_len)
-                    .saturating_add(raw_value.len());
+                let next_total = self.event_bytes().saturating_add(sep_len).saturating_add(raw_value.len());
                 if next_total > self.limits.most_event_bytes {
                     return Err(SseError::EventTooLarge { limit: self.limits.most_event_bytes });
                 }
@@ -290,15 +270,12 @@ impl<A: Allocator + Copy> SseParser<A> {
             }
             "id" => {
                 if !raw_value.as_bytes().contains(&0) {
-                    let current_other = self.data_buf.len()
-                        + self.event_buf.as_ref().map_or(0, String::len);
+                    let current_other = self.data_buf.len() + self.event_buf.as_ref().map_or(0, String::len);
                     if current_other.saturating_add(raw_value.len()) > self.limits.most_event_bytes {
                         return Err(SseError::EventTooLarge { limit: self.limits.most_event_bytes });
                     }
-                    let id_for_event = String::try_from_str_in(raw_value, self.alloc)
-                        .map_err(SseError::Alloc)?;
-                    let id_for_stream = String::try_from_str_in(raw_value, self.alloc)
-                        .map_err(SseError::Alloc)?;
+                    let id_for_event = String::try_from_str_in(raw_value, self.alloc).map_err(SseError::Alloc)?;
+                    let id_for_stream = String::try_from_str_in(raw_value, self.alloc).map_err(SseError::Alloc)?;
                     self.event_id = Some(id_for_event);
                     self.last_event_id = Some(id_for_stream);
                 }
@@ -333,8 +310,7 @@ impl<A: Allocator + Copy> SseParser<A> {
         }
         self.has_data = false;
         let data = core::mem::replace(&mut self.data_buf, String::new_in(self.alloc));
-        out.try_push(SseEvent { event, data, id, retry_ms })
-            .map_err(|r| SseError::Alloc(r.why))?;
+        out.try_push(SseEvent { event, data, id, retry_ms }).map_err(|r| SseError::Alloc(r.why))?;
         Ok(())
     }
 }
@@ -423,10 +399,7 @@ mod tests {
     fn sse_limits_and_edge_cases() {
         let h = heap();
         let alloc = h.alloc();
-        let mut parser = SseParser::new_in(
-            SseLimits { most_line_bytes: 12, most_event_bytes: 64 },
-            alloc,
-        );
+        let mut parser = SseParser::new_in(SseLimits { most_line_bytes: 12, most_event_bytes: 64 }, alloc);
         let mut out = OwnVec::new_in(alloc);
         let err = parser.feed(b"data: 1234567890\n\n", &mut out);
         assert_eq!(err, Err(SseError::LineTooLong { limit: 12 }));
@@ -438,10 +411,7 @@ mod tests {
         assert_eq!(out[0].data.as_str(), "");
     }
 
-    fn draw_events<A: Allocator + Copy>(
-        tape: &blaze_sim::Tape,
-        alloc: A,
-    ) -> OwnVec<SseEvent<A>, A> {
+    fn draw_events<A: Allocator + Copy>(tape: &blaze_sim::Tape, alloc: A) -> OwnVec<SseEvent<A>, A> {
         const EVENTS: &[&str] = &["token", "delta", "done", "status"];
         const IDS: &[&str] = &["1", "evt-42", "abc_9", ""];
         const PIECES: &[&str] = &["", "hello", " world", "a:b", "  spaced", "\n", "café", "{}"];
@@ -460,11 +430,7 @@ mod tests {
             } else {
                 None
             };
-            let retry_ms = if tape.coin("has_retry") {
-                Some(tape.int_in(0u64..=60_000, "retry"))
-            } else {
-                None
-            };
+            let retry_ms = if tape.coin("has_retry") { Some(tape.int_in(0u64..=60_000, "retry")) } else { None };
             let parts = tape.int_in(0usize..=4, "parts");
             let mut data = OwnString::new_in(alloc);
             for _ in 0..parts {
@@ -521,9 +487,7 @@ mod tests {
         for (i, (got, exp)) in decoded.iter().zip(events.iter()).enumerate() {
             if got != exp {
                 return Err(Broke::Oracle(
-                    format_in!(alloc, "event {i} mismatch: expected {exp:?}, got {got:?}")
-                        .as_str()
-                        .into(),
+                    format_in!(alloc, "event {i} mismatch: expected {exp:?}, got {got:?}").as_str().into(),
                 ));
             }
         }

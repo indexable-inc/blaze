@@ -155,11 +155,8 @@ fn main() -> std::io::Result<()> {
     assert_eq!(full.elements, outline.elements, "the trees have the same elements");
     let ms = |it: Duration| it.as_secs_f64() * 1e3;
     let mb = |bytes: i128| {
-        let magnitude = bytes
-            .unsigned_abs()
-            .to_be_bytes()
-            .into_iter()
-            .fold(0.0, |acc, byte| acc * 256.0 + f64::from(byte));
+        let magnitude =
+            bytes.unsigned_abs().to_be_bytes().into_iter().fold(0.0, |acc, byte| acc * 256.0 + f64::from(byte));
         let size = magnitude / 1_048_576.0;
         if bytes < 0 { -size } else { size }
     };

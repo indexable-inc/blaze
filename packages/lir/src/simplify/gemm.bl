@@ -25,17 +25,17 @@
 
 use core::alloc::Allocator;
 
-
 use super::{
-    counted::{CfgInfo, positive_const_bound, read_header_edge, read_loop_exit, read_pretested_back_edge_to_header},
-    decode::{BoolMode, IntMode::Narrow},
     SimplifyError,
     alias::provably_noalias_bases,
+    at,
+    counted::{CfgInfo, positive_const_bound, read_header_edge, read_loop_exit, read_pretested_back_edge_to_header},
     dce::{
-        Item, NONE, ValFixup, copy_remapped_with_fixups, each, for_each_use,
-        clear_code_columns, push_bin, push_br, push_icmp, push_iconst, push_inst,
+        Item, NONE, ValFixup, clear_code_columns, copy_remapped_with_fixups, each, for_each_use, push_bin, push_br,
+        push_icmp, push_iconst, push_inst,
     },
-    at, set_at, to_idx, to_u32, trunc_u32,
+    decode::{BoolMode, IntMode::Narrow},
+    set_at, to_idx, to_u32, trunc_u32,
 };
 use crate::{
     Block, BlockKind, Flags, FloatCond, Func, IntCond, Op, Ty, View,
@@ -94,20 +94,12 @@ pub struct GemmOpts {
 impl GemmOpts {
     /// Universal 4x16 NEON register-blocked micro-kernel (SME2 disabled).
     pub const fn neon() -> Self {
-        Self {
-            enable_sme2: false,
-            enable_neon_4x16: true,
-            min_sme2_dim: 16,
-        }
+        Self { enable_sme2: false, enable_neon_4x16: true, min_sme2_dim: 16 }
     }
 
     /// Hardware Auto-SME2 dispatch (`m >= 16 && n >= 16 && k >= 4`) with 4x16 NEON fallback.
     pub const fn sme2() -> Self {
-        Self {
-            enable_sme2: true,
-            enable_neon_4x16: true,
-            min_sme2_dim: 16,
-        }
+        Self { enable_sme2: true, enable_neon_4x16: true, min_sme2_dim: 16 }
     }
 }
 
@@ -149,8 +141,7 @@ fn is_zero_elem_const(view: &View<'_>, inst: usize, elem_ty: Ty) -> bool {
         let pos = to_idx(at(view.data, inst));
         return at(view.extra, pos) == 0 && at(view.extra, pos + 1) == 0;
     }
-    ((op == Op::Iconst && elem_ty == Ty::I32) || (op == Op::Fconst && elem_ty == Ty::F32))
-        && at(view.data, inst) == 0
+    ((op == Op::Iconst && elem_ty == Ty::I32) || (op == Op::Fconst && elem_ty == Ty::F32)) && at(view.data, inst) == 0
 }
 
 #[inline]
@@ -263,15 +254,7 @@ fn push_zero_scalar<A: Allocator>(func: &mut Func<A>, elem_ty: Ty) -> u32 {
     }
 }
 
-fn push_tern<A: Allocator>(
-    func: &mut Func<A>,
-    op: Op,
-    flags: Flags,
-    ty: Ty,
-    a: u32,
-    b: u32,
-    c: u32,
-) -> u32 {
+fn push_tern<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, a: u32, b: u32, c: u32) -> u32 {
     let pos = to_u32(func.extra.len());
     func.extra.push(a);
     func.extra.push(b);
@@ -317,11 +300,7 @@ fn push_target_intrinsic<A: Allocator>(func: &mut Func<A>, intrinsic: IntrinsicI
 /// Ensures an SME2 target intrinsic `name` with void-returning C-ABI signature `expected_tys`
 /// exists in `func.intrinsics`, preserving canonical CSR tiling of `sigs`/`sig_params` and
 /// `intrinsics`/`names`.
-fn ensure_sme2_intrinsic_sig<A: Allocator>(
-    func: &mut Func<A>,
-    name: &str,
-    expected_tys: &[u16],
-) -> IntrinsicId {
+fn ensure_sme2_intrinsic_sig<A: Allocator>(func: &mut Func<A>, name: &str, expected_tys: &[u16]) -> IntrinsicId {
     let want = name.as_bytes();
     let param_count = u16::try_from(expected_tys.len()).unwrap_or(0);
     let c_conv = Conv::C.to_byte();
@@ -356,32 +335,17 @@ fn ensure_sme2_intrinsic_sig<A: Allocator>(
         }
     }
 
-    let existing_sig = func
-        .sigs
-        .iter()
-        .enumerate()
-        .find_map(|(r, &s)| sig_matches(s, &func.sig_params).then_some(to_u32(r)));
+    let existing_sig =
+        func.sigs.iter().enumerate().find_map(|(r, &s)| sig_matches(s, &func.sig_params).then_some(to_u32(r)));
     let sig_row = match existing_sig {
         Some(row) => row,
         None => {
             let first = to_u32(func.sig_params.len());
             for &ty in expected_tys {
-                func.sig_params.push(ParamRec {
-                    facts: 0,
-                    ty,
-                    ext: no_ext,
-                    kind: val_kind,
-                });
+                func.sig_params.push(ParamRec { facts: 0, ty, ext: no_ext, kind: val_kind });
             }
             let row = to_u32(func.sigs.len());
-            func.sigs.push(SigRec {
-                first,
-                params: param_count,
-                rets: 0,
-                conv: c_conv,
-                bits: 0,
-                pad: [0; 2],
-            });
+            func.sigs.push(SigRec { first, params: param_count, rets: 0, conv: c_conv, bits: 0, pad: [0; 2] });
             row
         }
     };
@@ -389,11 +353,7 @@ fn ensure_sme2_intrinsic_sig<A: Allocator>(
     let name_first = to_u32(func.names.len());
     func.names.extend_from_slice(want);
     let id = to_u32(func.intrinsics.len());
-    func.intrinsics.push(IntrinsicRec {
-        name_first,
-        name_len: to_u32(want.len()),
-        sig: sig_row,
-    });
+    func.intrinsics.push(IntrinsicRec { name_first, name_len: to_u32(want.len()), sig: sig_row });
     IntrinsicId(id)
 }
 
@@ -401,15 +361,7 @@ fn ensure_sme2_intrinsic_sig<A: Allocator>(
 /// signature `(c: ptr, a: ptr, b: ptr, m: i64, n: i64, k: i64, flags: i64) -> ()` exists in
 /// `func.intrinsics`.
 fn ensure_sme2_intrinsic<A: Allocator>(func: &mut Func<A>, name: &str) -> IntrinsicId {
-    const GEMM_TYS: [u16; 7] = [
-        Ty::PTR.0,
-        Ty::PTR.0,
-        Ty::PTR.0,
-        Ty::I64.0,
-        Ty::I64.0,
-        Ty::I64.0,
-        Ty::I64.0,
-    ];
+    const GEMM_TYS: [u16; 7] = [Ty::PTR.0, Ty::PTR.0, Ty::PTR.0, Ty::I64.0, Ty::I64.0, Ty::I64.0, Ty::I64.0];
     ensure_sme2_intrinsic_sig(func, name, &GEMM_TYS)
 }
 
@@ -417,13 +369,7 @@ fn ensure_sme2_intrinsic<A: Allocator>(func: &mut Func<A>, name: &str) -> Intrin
 /// `(out: ptr, src: ptr, bias: ptr, len: i64, scale_bits: i32) -> ()` exists in
 /// `func.intrinsics` (matching `blaze_emit::opt::sme2::emit_sme2_epilogue_f32_kernel_words`).
 fn ensure_sme2_epilogue_intrinsic<A: Allocator>(func: &mut Func<A>, name: &str) -> IntrinsicId {
-    const EPILOGUE_TYS: [u16; 5] = [
-        Ty::PTR.0,
-        Ty::PTR.0,
-        Ty::PTR.0,
-        Ty::I64.0,
-        Ty::I32.0,
-    ];
+    const EPILOGUE_TYS: [u16; 5] = [Ty::PTR.0, Ty::PTR.0, Ty::PTR.0, Ty::I64.0, Ty::I32.0];
     ensure_sme2_intrinsic_sig(func, name, &EPILOGUE_TYS)
 }
 
@@ -591,13 +537,7 @@ fn parse_lt_cond(view: &View<'_>, cond_val: u32, iv_val: u32, stay_is_then: bool
 }
 
 /// Checks whether a rotated preheader branch guards `0 < bound` (entering `header` iff `bound > 0`).
-fn preheader_guards_positive(
-    view: &View<'_>,
-    cond_val: u32,
-    bound: u32,
-    is_signed: bool,
-    enter_is_then: bool,
-) -> bool {
+fn preheader_guards_positive(view: &View<'_>, cond_val: u32, bound: u32, is_signed: bool, enter_is_then: bool) -> bool {
     let (inner_cond, flipped) = BoolMode::Freeze.unwrap_bool_cond(view, cond_val);
     let enter = enter_is_then ^ flipped;
     let ci = to_idx(inner_cond);
@@ -616,15 +556,13 @@ fn preheader_guards_positive(
 
     if enter {
         if is_signed {
-            (lhs_zero && rhs_bound && cond == IntCond::Slt)
-                || (lhs_bound && rhs_zero && cond == IntCond::Sgt)
+            (lhs_zero && rhs_bound && cond == IntCond::Slt) || (lhs_bound && rhs_zero && cond == IntCond::Sgt)
         } else {
             (lhs_zero && rhs_bound && matches!(cond, IntCond::Ult | IntCond::Ne))
                 || (lhs_bound && rhs_zero && matches!(cond, IntCond::Ugt | IntCond::Ne))
         }
     } else if is_signed {
-        (lhs_zero && rhs_bound && cond == IntCond::Sge)
-            || (lhs_bound && rhs_zero && cond == IntCond::Sle)
+        (lhs_zero && rhs_bound && cond == IntCond::Sge) || (lhs_bound && rhs_zero && cond == IntCond::Sle)
     } else {
         (lhs_zero && rhs_bound && matches!(cond, IntCond::Uge | IntCond::Eq))
             || (lhs_bound && rhs_zero && matches!(cond, IntCond::Ule | IntCond::Eq))
@@ -668,7 +606,8 @@ fn discover_counted_loops<'a, A: Allocator + Copy>(
             continue;
         }
 
-        let Some((pre_args, pre_br_skip)) = read_header_edge(view, preheader, header, h_params.len(), wave_alloc) else {
+        let Some((pre_args, pre_br_skip)) = read_header_edge(view, preheader, header, h_params.len(), wave_alloc)
+        else {
             continue;
         };
 
@@ -720,24 +659,26 @@ fn discover_counted_loops<'a, A: Allocator + Copy>(
             let Some((iv_pos, iv_ty, bound, is_signed)) = found else {
                 continue;
             };
-            with alloc = wave_alloc { counted.push(CountedLoop {
-                header,
-                latch,
-                preheader,
-                body_entry,
-                exit,
-                is_rotated: false,
-                iv_pos,
-                iv_ty,
-                bound,
-                is_signed,
-                pre_args,
-                back_args,
-                exit_args,
-                skip_args,
-                in_loop,
-                members,
-            }) };
+            with alloc = wave_alloc {
+                counted.push(CountedLoop {
+                    header,
+                    latch,
+                    preheader,
+                    body_entry,
+                    exit,
+                    is_rotated: false,
+                    iv_pos,
+                    iv_ty,
+                    bound,
+                    is_signed,
+                    pre_args,
+                    back_args,
+                    exit_args,
+                    skip_args,
+                    in_loop,
+                    members,
+                })
+            };
         } else if let Some(l_br) = read_loop_exit(view, latch, &in_loop, wave_alloc) {
             // Post-tested / rotated loop (single block or multiple blocks with a latch test).
             if l_br.stay != header || l_br.stay_args.len() != h_params.len() {
@@ -792,24 +733,26 @@ fn discover_counted_loops<'a, A: Allocator + Copy>(
                 }
             };
 
-            with alloc = wave_alloc { counted.push(CountedLoop {
-                header,
-                latch,
-                preheader,
-                body_entry: header,
-                exit,
-                is_rotated: true,
-                iv_pos,
-                iv_ty,
-                bound,
-                is_signed,
-                pre_args,
-                back_args,
-                exit_args,
-                skip_args,
-                in_loop,
-                members,
-            }) };
+            with alloc = wave_alloc {
+                counted.push(CountedLoop {
+                    header,
+                    latch,
+                    preheader,
+                    body_entry: header,
+                    exit,
+                    is_rotated: true,
+                    iv_pos,
+                    iv_ty,
+                    bound,
+                    is_signed,
+                    pre_args,
+                    back_args,
+                    exit_args,
+                    skip_args,
+                    in_loop,
+                    members,
+                })
+            };
         }
     }
 
@@ -859,9 +802,7 @@ impl StrideTerm {
         match (self, other) {
             (Self::Zero, x) | (x, Self::Zero) => x,
             (Self::Const(a), Self::Const(b)) => a.checked_add(b).map_or(Self::Unknown, Self::Const),
-            (Self::Dyn { val: v1, scale: s1 }, Self::Dyn { val: v2, scale: s2 })
-                if same_val_or_const(view, v1, v2) =>
-            {
+            (Self::Dyn { val: v1, scale: s1 }, Self::Dyn { val: v2, scale: s2 }) if same_val_or_const(view, v1, v2) => {
                 s1.checked_add(s2).map_or(Self::Unknown, |s| Self::Dyn { val: v1, scale: s })
             }
             (Self::Unknown, Self::Unknown | Self::Const(_) | Self::Dyn { .. })
@@ -931,21 +872,11 @@ struct AffineInt {
 
 impl AffineInt {
     const fn invalid() -> Self {
-        Self {
-            coeff: [StrideTerm::Unknown; 3],
-            const_off: 0,
-            inv_term: StrideTerm::Unknown,
-            valid: false,
-        }
+        Self { coeff: [StrideTerm::Unknown; 3], const_off: 0, inv_term: StrideTerm::Unknown, valid: false }
     }
 
     const fn zero() -> Self {
-        Self {
-            coeff: [StrideTerm::Zero; 3],
-            const_off: 0,
-            inv_term: StrideTerm::Zero,
-            valid: true,
-        }
+        Self { coeff: [StrideTerm::Zero; 3], const_off: 0, inv_term: StrideTerm::Zero, valid: true }
     }
 
     const fn from_const(c: i64) -> Self {
@@ -956,12 +887,7 @@ impl AffineInt {
         } else {
             StrideTerm::Unknown
         };
-        Self {
-            coeff: [StrideTerm::Zero; 3],
-            const_off: c,
-            inv_term: inv,
-            valid: true,
-        }
+        Self { coeff: [StrideTerm::Zero; 3], const_off: c, inv_term: inv, valid: true }
     }
 
     const fn from_iv(axis: usize, stride: StrideTerm) -> Self {
@@ -981,10 +907,7 @@ impl AffineInt {
 
     const fn is_pure_inv(&self) -> bool {
         let [c0, c1, c2] = self.coeff;
-        self.valid
-            && matches!(c0, StrideTerm::Zero)
-            && matches!(c1, StrideTerm::Zero)
-            && matches!(c2, StrideTerm::Zero)
+        self.valid && matches!(c0, StrideTerm::Zero) && matches!(c1, StrideTerm::Zero) && matches!(c2, StrideTerm::Zero)
     }
 
     fn scale_const(self, k: u64) -> Self {
@@ -995,10 +918,7 @@ impl AffineInt {
         let c0 = s0.scale_const(k);
         let c1 = s1.scale_const(k);
         let c2 = s2.scale_const(k);
-        if matches!(c0, StrideTerm::Unknown)
-            || matches!(c1, StrideTerm::Unknown)
-            || matches!(c2, StrideTerm::Unknown)
-        {
+        if matches!(c0, StrideTerm::Unknown) || matches!(c1, StrideTerm::Unknown) || matches!(c2, StrideTerm::Unknown) {
             return Self::invalid();
         }
         let Some(k_i64) = i64::try_from(k).ok() else {
@@ -1011,12 +931,7 @@ impl AffineInt {
         if matches!(new_inv, StrideTerm::Unknown) {
             return Self::invalid();
         }
-        Self {
-            coeff: [c0, c1, c2],
-            const_off: new_off,
-            inv_term: new_inv,
-            valid: true,
-        }
+        Self { coeff: [c0, c1, c2], const_off: new_off, inv_term: new_inv, valid: true }
     }
 
     fn scale_term(self, term: StrideTerm) -> Self {
@@ -1036,18 +951,10 @@ impl AffineInt {
         let c0 = s0.mul_term(term);
         let c1 = s1.mul_term(term);
         let c2 = s2.mul_term(term);
-        if matches!(c0, StrideTerm::Unknown)
-            || matches!(c1, StrideTerm::Unknown)
-            || matches!(c2, StrideTerm::Unknown)
-        {
+        if matches!(c0, StrideTerm::Unknown) || matches!(c1, StrideTerm::Unknown) || matches!(c2, StrideTerm::Unknown) {
             return Self::invalid();
         }
-        Self {
-            coeff: [c0, c1, c2],
-            const_off: 0,
-            inv_term: StrideTerm::Zero,
-            valid: true,
-        }
+        Self { coeff: [c0, c1, c2], const_off: 0, inv_term: StrideTerm::Zero, valid: true }
     }
 
     fn add(self, other: Self, view: &View<'_>) -> Self {
@@ -1063,35 +970,25 @@ impl AffineInt {
         let c0 = a0.add_term(b0, view);
         let c1 = a1.add_term(b1, view);
         let c2 = a2.add_term(b2, view);
-        if matches!(c0, StrideTerm::Unknown)
-            || matches!(c1, StrideTerm::Unknown)
-            || matches!(c2, StrideTerm::Unknown)
-        {
+        if matches!(c0, StrideTerm::Unknown) || matches!(c1, StrideTerm::Unknown) || matches!(c2, StrideTerm::Unknown) {
             return Self::invalid();
         }
         let Some(const_off) = self.const_off.checked_add(other.const_off) else {
             return Self::invalid();
         };
-        let inv_term = if matches!(c0, StrideTerm::Zero)
-            && matches!(c1, StrideTerm::Zero)
-            && matches!(c2, StrideTerm::Zero)
-        {
-            if const_off == 0 {
-                StrideTerm::Zero
-            } else if const_off > 0 {
-                StrideTerm::Const(u64::from_le_bytes(const_off.to_le_bytes()))
+        let inv_term =
+            if matches!(c0, StrideTerm::Zero) && matches!(c1, StrideTerm::Zero) && matches!(c2, StrideTerm::Zero) {
+                if const_off == 0 {
+                    StrideTerm::Zero
+                } else if const_off > 0 {
+                    StrideTerm::Const(u64::from_le_bytes(const_off.to_le_bytes()))
+                } else {
+                    StrideTerm::Unknown
+                }
             } else {
-                StrideTerm::Unknown
-            }
-        } else {
-            StrideTerm::Zero
-        };
-        Self {
-            coeff: [c0, c1, c2],
-            const_off,
-            inv_term,
-            valid: true,
-        }
+                StrideTerm::Zero
+            };
+        Self { coeff: [c0, c1, c2], const_off, inv_term, valid: true }
     }
 }
 
@@ -1108,12 +1005,7 @@ struct NestRef<'a, 'scratch> {
 }
 
 /// Evaluates an expression outside `L0` as a constant or `val * scale` `StrideTerm`.
-fn eval_outside_stride(
-    view: &View<'_>,
-    mut val: u32,
-    in_outer: &[bool],
-    inst_block: &[u32],
-) -> StrideTerm {
+fn eval_outside_stride(view: &View<'_>, mut val: u32, in_outer: &[bool], inst_block: &[u32]) -> StrideTerm {
     let mut scale = 1u64;
     for _ in 0..16 {
         let vi = to_idx(val);
@@ -1232,8 +1124,7 @@ fn eval_affine_int(view: &View<'_>, root: u32, nest: &NestRef<'_, '_>) -> Affine
             }
             let vi = to_idx(cur);
             if let Some(c) = Narrow.const_u64(view, vi) {
-                res_opt =
-                    Some(i64::try_from(c).map_or(AffineInt::invalid(), AffineInt::from_const));
+                res_opt = Some(i64::try_from(c).map_or(AffineInt::invalid(), AffineInt::from_const));
                 break;
             }
             if !at(nest.in_outer, to_idx(at(nest.inst_block, vi))) {
@@ -1243,14 +1134,10 @@ fn eval_affine_int(view: &View<'_>, root: u32, nest: &NestRef<'_, '_>) -> Affine
                 res_opt = Some(match term {
                     StrideTerm::Unknown => AffineInt::invalid(),
                     StrideTerm::Zero => AffineInt::zero(),
-                    StrideTerm::Const(c) => i64::try_from(c)
-                        .map_or(AffineInt::invalid(), AffineInt::from_const),
-                    StrideTerm::Dyn { .. } => AffineInt {
-                        coeff: [StrideTerm::Zero; 3],
-                        const_off: 0,
-                        inv_term: term,
-                        valid: true,
-                    },
+                    StrideTerm::Const(c) => i64::try_from(c).map_or(AffineInt::invalid(), AffineInt::from_const),
+                    StrideTerm::Dyn { .. } => {
+                        AffineInt { coeff: [StrideTerm::Zero; 3], const_off: 0, inv_term: term, valid: true }
+                    }
                 });
                 break;
             }
@@ -1264,10 +1151,7 @@ fn eval_affine_int(view: &View<'_>, root: u32, nest: &NestRef<'_, '_>) -> Affine
             if matches!(op, Op::Zext | Op::Sext) {
                 let src = at(view.data, vi);
                 if Ty(at(view.tys, to_idx(src))) != Ty::I32
-                    || !nest
-                        .loops
-                        .iter()
-                        .any(|lp| view.params(Block(lp.header)).start + lp.iv_pos == to_idx(src))
+                    || !nest.loops.iter().any(|lp| view.params(Block(lp.header)).start + lp.iv_pos == to_idx(src))
                 {
                     return AffineInt::invalid();
                 }
@@ -1323,9 +1207,7 @@ fn eval_affine_int(view: &View<'_>, root: u32, nest: &NestRef<'_, '_>) -> Affine
             match frame {
                 AffFrame::Empty => return AffineInt::invalid(),
                 AffFrame::ShlWait { shift_val } => {
-                    res = if let Some(sh) =
-                        Narrow.const_u64(view, to_idx(shift_val)).filter(|&s| s <= 16)
-                    {
+                    res = if let Some(sh) = Narrow.const_u64(view, to_idx(shift_val)).filter(|&s| s <= 16) {
                         res.scale_const(1u64 << sh)
                     } else {
                         AffineInt::invalid()
@@ -1375,12 +1257,7 @@ fn eval_affine_int(view: &View<'_>, root: u32, nest: &NestRef<'_, '_>) -> Affine
 }
 
 /// Evaluates a pointer expression `ptr + mem_off` iteratively into `(base_outside_L0, byte_affine)`.
-fn eval_affine_ptr(
-    view: &View<'_>,
-    mut ptr: u32,
-    mem_off: i32,
-    nest: &NestRef<'_, '_>,
-) -> Option<AffinePtr> {
+fn eval_affine_ptr(view: &View<'_>, mut ptr: u32, mem_off: i32, nest: &NestRef<'_, '_>) -> Option<AffinePtr> {
     let mut acc = AffineInt::from_const(i64::from(mem_off));
     for _ in 0..16 {
         let pi = to_idx(ptr);
@@ -1523,7 +1400,6 @@ impl GemmElem {
     const fn supports_neon_4x16(self) -> bool {
         matches!(self, Self::F32 | Self::F64 | Self::I32)
     }
-
 }
 
 struct GemmKernel<'a> {
@@ -1667,9 +1543,8 @@ fn verify_nest_cfg<A: Allocator + Copy>(
     if !index.closed(l0, if l_zero.is_some() { 4 } else { 3 })
         || !l2.members.iter().all(|&b| at(&l1.in_loop, to_idx(b)))
         || !l1.members.iter().all(|&b| at(&l0.in_loop, to_idx(b)))
-        || l_zero.is_some_and(|lz| lz.members.iter().any(|&b| {
-            !at(&l0.in_loop, to_idx(b)) || at(&l1.in_loop, to_idx(b))
-        }))
+        || l_zero
+            .is_some_and(|lz| lz.members.iter().any(|&b| !at(&l0.in_loop, to_idx(b)) || at(&l1.in_loop, to_idx(b))))
     {
         return false;
     }
@@ -1683,8 +1558,8 @@ fn verify_nest_cfg<A: Allocator + Copy>(
         return false;
     }
     if let Some(lz) = l_zero {
-        let direct_lz_to_l1 = lz.exit == l1.header
-            && (l1.preheader == lz.header || (lz.is_rotated && l1.preheader == lz.latch));
+        let direct_lz_to_l1 =
+            lz.exit == l1.header && (l1.preheader == lz.header || (lz.is_rotated && l1.preheader == lz.latch));
         if (!direct_lz_to_l1 && at(&lz.in_loop, to_idx(l1.preheader)))
             || at(&lz.in_loop, to_idx(l1.exit))
             || !at(&l0.in_loop, to_idx(lz.preheader))
@@ -1713,13 +1588,10 @@ fn verify_nest_cfg<A: Allocator + Copy>(
         return false;
     }
     if let Some(lz) = l_zero {
-        let direct_lz_to_l1 = lz.exit == l1.header
-            && (l1.preheader == lz.header || (lz.is_rotated && l1.preheader == lz.latch));
-        let precedes_l1 = if direct_lz_to_l1 {
-            cfg.dominates(lz.header, l1.header)
-        } else {
-            cfg.dominates(lz.exit, l1.preheader)
-        };
+        let direct_lz_to_l1 =
+            lz.exit == l1.header && (l1.preheader == lz.header || (lz.is_rotated && l1.preheader == lz.latch));
+        let precedes_l1 =
+            if direct_lz_to_l1 { cfg.dominates(lz.header, l1.header) } else { cfg.dominates(lz.exit, l1.preheader) };
         if !cfg.dominates(l0.header, lz.header) || !precedes_l1 {
             return false;
         }
@@ -1737,10 +1609,7 @@ fn verify_nest_cfg<A: Allocator + Copy>(
             if lz.members.len() != 1 || lz.header != lz.latch {
                 return false;
             }
-        } else if lz.members.len() != 2
-            || lz.body_entry != lz.latch
-            || !view.params(Block(lz.body_entry)).is_empty()
-        {
+        } else if lz.members.len() != 2 || lz.body_entry != lz.latch || !view.params(Block(lz.body_entry)).is_empty() {
             return false;
         }
     }
@@ -1824,24 +1693,12 @@ fn match_mac(view: &View<'_>, mac: u32, elem_ty: Ty) -> Option<(u32, u32, u32, F
             if view.op(xi) == Op::Fmul {
                 let mp = to_idx(at(view.data, xi));
                 let common = Flags(fl.0 & view.flags(xi).0);
-                return Some((
-                    at(view.extra, mp),
-                    at(view.extra, mp + 1),
-                    y,
-                    common,
-                    common.contains(Flags::CONTRACT),
-                ));
+                return Some((at(view.extra, mp), at(view.extra, mp + 1), y, common, common.contains(Flags::CONTRACT)));
             }
             if view.op(yi) == Op::Fmul {
                 let mp = to_idx(at(view.data, yi));
                 let common = Flags(fl.0 & view.flags(yi).0);
-                return Some((
-                    at(view.extra, mp),
-                    at(view.extra, mp + 1),
-                    x,
-                    common,
-                    common.contains(Flags::CONTRACT),
-                ));
+                return Some((at(view.extra, mp), at(view.extra, mp + 1), x, common, common.contains(Flags::CONTRACT)));
             }
         }
         None
@@ -1875,8 +1732,7 @@ fn match_gemm_roles(
     c_str: [DimStride; 3],
 ) -> Option<(usize, usize, usize, DimVal, DimVal, DimVal)> {
     // Supported loop orders (prioritizing i-k-j and i-j-k, plus all remaining permutations).
-    const ORDERS: [(usize, usize, usize); 6] =
-        [(0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)];
+    const ORDERS: [(usize, usize, usize); 6] = [(0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)];
     for (i_ax, k_ax, j_ax) in ORDERS {
         let c_i = c_str.get(i_ax).copied().unwrap_or(DimStride::Zero);
         let c_k = c_str.get(k_ax).copied().unwrap_or(DimStride::Zero);
@@ -1918,25 +1774,14 @@ fn affine_to_elem_strides(aff: AffinePtr, elem_bytes: u64) -> Option<[DimStride;
 
 /// Matches a `bf16 -> f32` widening load sequence inside `in_outer`:
 /// `Bitcast(f32, Shl(i32, Zext|Sext(i32, Load(i16)), 16))` -> returns the `Load(i16)` SSA value.
-fn extract_bf16_load(
-    view: &View<'_>,
-    val: u32,
-    in_outer: &[bool],
-    inst_block: &[u32],
-) -> Option<u32> {
+fn extract_bf16_load(view: &View<'_>, val: u32, in_outer: &[bool], inst_block: &[u32]) -> Option<u32> {
     let vi = to_idx(val);
-    if !at(in_outer, to_idx(at(inst_block, vi)))
-        || view.op(vi) != Op::Bitcast
-        || Ty(at(view.tys, vi)) != Ty::F32
-    {
+    if !at(in_outer, to_idx(at(inst_block, vi))) || view.op(vi) != Op::Bitcast || Ty(at(view.tys, vi)) != Ty::F32 {
         return None;
     }
     let shl_v = at(view.data, vi);
     let si = to_idx(shl_v);
-    if !at(in_outer, to_idx(at(inst_block, si)))
-        || view.op(si) != Op::Shl
-        || Ty(at(view.tys, si)) != Ty::I32
-    {
+    if !at(in_outer, to_idx(at(inst_block, si))) || view.op(si) != Op::Shl || Ty(at(view.tys, si)) != Ty::I32 {
         return None;
     }
     let spos = to_idx(at(view.data, si));
@@ -1954,10 +1799,7 @@ fn extract_bf16_load(
     }
     let ld_v = at(view.data, ei);
     let li = to_idx(ld_v);
-    if at(in_outer, to_idx(at(inst_block, li)))
-        && view.op(li) == Op::Load
-        && Ty(at(view.tys, li)) == Ty::I16
-    {
+    if at(in_outer, to_idx(at(inst_block, li))) && view.op(li) == Op::Load && Ty(at(view.tys, li)) == Ty::I16 {
         Some(ld_v)
     } else {
         None
@@ -1966,17 +1808,9 @@ fn extract_bf16_load(
 
 /// Matches an `f16 -> f32` widening load sequence inside `in_outer`:
 /// either `Fpext(f32, Load(f16))` or `Fpext(f32, Bitcast(f16, Load(i16)))` -> returns the `Load`.
-fn extract_f16_load(
-    view: &View<'_>,
-    val: u32,
-    in_outer: &[bool],
-    inst_block: &[u32],
-) -> Option<u32> {
+fn extract_f16_load(view: &View<'_>, val: u32, in_outer: &[bool], inst_block: &[u32]) -> Option<u32> {
     let vi = to_idx(val);
-    if !at(in_outer, to_idx(at(inst_block, vi)))
-        || view.op(vi) != Op::Fpext
-        || Ty(at(view.tys, vi)) != Ty::F32
-    {
+    if !at(in_outer, to_idx(at(inst_block, vi))) || view.op(vi) != Op::Fpext || Ty(at(view.tys, vi)) != Ty::F32 {
         return None;
     }
     let src_v = at(view.data, vi);
@@ -1989,10 +1823,7 @@ fn extract_f16_load(
     } else if view.op(si) == Op::Bitcast {
         let ld_v = at(view.data, si);
         let li = to_idx(ld_v);
-        if at(in_outer, to_idx(at(inst_block, li)))
-            && view.op(li) == Op::Load
-            && Ty(at(view.tys, li)) == Ty::I16
-        {
+        if at(in_outer, to_idx(at(inst_block, li))) && view.op(li) == Op::Load && Ty(at(view.tys, li)) == Ty::I16 {
             Some(ld_v)
         } else {
             None
@@ -2218,11 +2049,7 @@ fn detect_gemm_nest<'a, A: Allocator + Copy>(
         return None;
     };
 
-    let nest = NestRef {
-        loops: [l0, l1, l2],
-        in_outer: &l0.in_loop,
-        inst_block: &cfg.inst_block,
-    };
+    let nest = NestRef { loops: [l0, l1, l2], in_outer: &l0.in_loop, inst_block: &cfg.inst_block };
 
     let c_aff = eval_affine_ptr(view, store_ptr, store_off, &nest)?;
     let store_blk = at(&cfg.inst_block, st_i);
@@ -2247,11 +2074,8 @@ fn detect_gemm_nest<'a, A: Allocator + Copy>(
             let (acc_pos, skip_init_opt) = if sv_i >= exit_params.start && sv_i < exit_params.end {
                 let epos = sv_i - exit_params.start;
                 let ex_v = at(&l2.exit_args, epos);
-                let skip_v = if l2.is_rotated && !l2.skip_args.is_empty() {
-                    Some(at(&l2.skip_args, epos))
-                } else {
-                    None
-                };
+                let skip_v =
+                    if l2.is_rotated && !l2.skip_args.is_empty() { Some(at(&l2.skip_args, epos)) } else { None };
                 let mut found_pos = None;
                 for p in 0..l2_params.len() {
                     if p == l2.iv_pos {
@@ -2422,11 +2246,7 @@ fn detect_gemm_nest<'a, A: Allocator + Copy>(
         if !is_zero_elem_const(view, to_idx(z_val), acc_ty) {
             return None;
         }
-        let zero_nest = NestRef {
-            loops: [l0, lz, lz],
-            in_outer: &l0.in_loop,
-            inst_block: &cfg.inst_block,
-        };
+        let zero_nest = NestRef { loops: [l0, lz, lz], in_outer: &l0.in_loop, inst_block: &cfg.inst_block };
         let z_aff = eval_affine_ptr(view, z_ptr, z_off, &zero_nest)?;
         if z_aff.base != c_aff.base || z_aff.off.const_off != c_aff.off.const_off {
             return None;
@@ -2505,11 +2325,7 @@ const fn planned_blocks(emit_sme2: bool, emit_neon: bool, needs_alias: bool) -> 
 }
 
 fn emit_i64_from_val<A: Allocator>(func: &mut Func<A>, val_remapped: u32, ty: Ty) -> u32 {
-    if ty == Ty::I64 {
-        val_remapped
-    } else {
-        push_inst(func, Op::Zext, Flags::NONE, Ty::I64, val_remapped, 0)
-    }
+    if ty == Ty::I64 { val_remapped } else { push_inst(func, Op::Zext, Flags::NONE, Ty::I64, val_remapped, 0) }
 }
 
 fn emit_i64_from_dim<A: Allocator>(func: &mut Func<A>, view: &View<'_>, dim: DimVal, val_map: &[u32]) -> u32 {
@@ -2664,9 +2480,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
             base + 15,
         )
     } else {
-        (
-            NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE,
-        )
+        (NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE)
     };
 
     let after_alias_target = if plan.emit_sme2 && plan.emit_neon {
@@ -2769,11 +2583,8 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         if plan.check_ca {
             let span = push_bin(func, Op::Umax, Flags::NONE, Ty::I64, lda64, k64);
             let a_elems = push_bin(func, Op::Mul, Flags::NONE, Ty::I64, m64, span);
-            let bytes_a = if in_shift == 0 {
-                a_elems
-            } else {
-                push_bin(func, Op::Shl, Flags::NONE, Ty::I64, a_elems, in_sh_v)
-            };
+            let bytes_a =
+                if in_shift == 0 { a_elems } else { push_bin(func, Op::Shl, Flags::NONE, Ty::I64, a_elems, in_sh_v) };
             let a_addr = push_inst(func, Op::PtrAddr, Flags::NONE, Ty::I64, a_base, 0);
             let d_ca = push_bin(func, Op::Sub, Flags::NONE, Ty::I64, c_addr, a_addr);
             let d_ac = push_inst(func, Op::Neg, Flags::NONE, Ty::I64, d_ca, 0);
@@ -2785,11 +2596,8 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         if plan.check_cb {
             let span = push_bin(func, Op::Umax, Flags::NONE, Ty::I64, ldb64, n64);
             let b_elems = push_bin(func, Op::Mul, Flags::NONE, Ty::I64, k64, span);
-            let bytes_b = if in_shift == 0 {
-                b_elems
-            } else {
-                push_bin(func, Op::Shl, Flags::NONE, Ty::I64, b_elems, in_sh_v)
-            };
+            let bytes_b =
+                if in_shift == 0 { b_elems } else { push_bin(func, Op::Shl, Flags::NONE, Ty::I64, b_elems, in_sh_v) };
             let b_addr = push_inst(func, Op::PtrAddr, Flags::NONE, Ty::I64, b_base, 0);
             let d_cb = push_bin(func, Op::Sub, Flags::NONE, Ty::I64, c_addr, b_addr);
             let d_bc = push_inst(func, Op::Neg, Flags::NONE, Ty::I64, d_cb, 0);
@@ -2797,11 +2605,8 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
             let c_lt_b = push_icmp(func, IntCond::Ult, c_addr, b_addr);
             let need_cb = push_tern(func, Op::Select, Flags::NONE, Ty::I64, c_lt_b, bytes_c, bytes_b);
             let ok_cb = push_icmp(func, IntCond::Uge, dist_cb, need_cb);
-            alias_ok = if alias_ok == NONE {
-                ok_cb
-            } else {
-                push_bin(func, Op::And, Flags::NONE, Ty::I1, alias_ok, ok_cb)
-            };
+            alias_ok =
+                if alias_ok == NONE { ok_cb } else { push_bin(func, Op::And, Flags::NONE, Ty::I1, alias_ok, ok_cb) };
         }
 
         push_br(func, alias_ok, after_alias_target, &[], kernel.outer_header, &pre_args_new);
@@ -2917,11 +2722,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         with alloc = wave_alloc { k_init_args.push(b_j) };
         for &c_ptr_r in &c_j_ptrs {
             for u in 0..4i32 {
-                let acc0 = if kernel.is_accumulate_into_c {
-                    push_load(func, vec_ty, c_ptr_r, u * 16)
-                } else {
-                    v_zero
-                };
+                let acc0 = if kernel.is_accumulate_into_c { push_load(func, vec_ty, c_ptr_r, u * 16) } else { v_zero };
                 with alloc = wave_alloc { k_init_args.push(acc0) };
             }
         }
@@ -3143,11 +2944,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         let jr = push_param(func, Ty::I64);
         let b_jr = push_param(func, Ty::PTR);
         let c_jr = push_param(func, Ty::PTR);
-        let sr_0 = if kernel.is_accumulate_into_c {
-            push_load(func, elem_ty, c_jr, 0)
-        } else {
-            s_zero
-        };
+        let sr_0 = if kernel.is_accumulate_into_c { push_load(func, elem_ty, c_jr, 0) } else { s_zero };
         push_jump(func, k_itail_loop_blk, &[a_ir, b_jr, sr_0]);
 
         // 14. `k_itail_loop_blk(pa, pb, sr)`: scalar k-loop for row `ir`, col `jr`.
@@ -3161,14 +2958,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         let r_pa_n = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, r_pa, k_elem_bytes);
         let r_pb_n = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, r_pb, ldb_bytes);
         let keep_rk = push_icmp(func, IntCond::Ult, r_pa_n, pa_ir_end);
-        push_br(
-            func,
-            keep_rk,
-            k_itail_loop_blk,
-            &[r_pa_n, r_pb_n, r_s_n],
-            j_itail_store_blk,
-            &[r_s_n],
-        );
+        push_br(func, keep_rk, k_itail_loop_blk, &[r_pa_n, r_pb_n, r_s_n], j_itail_store_blk, &[r_s_n]);
 
         // 15. `j_itail_store_blk(sr_fin)`: store `C[ir, jr]` and advance `jr += 1`.
         begin_block(func, BlockKind::Normal);
@@ -3186,14 +2976,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         let a_ir_n = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, a_ir, lda_bytes);
         let c_ir_n = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, c_ir, ldc_bytes);
         let keep_ri = push_icmp(func, IntCond::Ult, ir_n, m64);
-        push_br(
-            func,
-            keep_ri,
-            i_tail_head_blk,
-            &[ir_n, a_ir_n, c_ir_n],
-            kernel.outer_exit,
-            &exit_args_new,
-        );
+        push_br(func, keep_ri, i_tail_head_blk, &[ir_n, a_ir_n, c_ir_n], kernel.outer_exit, &exit_args_new);
     }
 
     if to_u32(func.block_starts.len()) != next_blk {
@@ -3276,10 +3059,8 @@ fn match_f32_relu(view: &View<'_>, val: u32) -> Option<u32> {
         let ca = at(view.extra, cpos + 1);
         let cb = at(view.extra, cpos + 2);
         if is_zero_elem_const(view, to_idx(cb), Ty::F32) {
-            let pick_t =
-                matches!(fcond, FloatCond::Ogt | FloatCond::Oge | FloatCond::Ugt | FloatCond::Uge);
-            let pick_f =
-                matches!(fcond, FloatCond::Olt | FloatCond::Ole | FloatCond::Ult | FloatCond::Ule);
+            let pick_t = matches!(fcond, FloatCond::Ogt | FloatCond::Oge | FloatCond::Ugt | FloatCond::Uge);
+            let pick_f = matches!(fcond, FloatCond::Olt | FloatCond::Ole | FloatCond::Ult | FloatCond::Ule);
             if pick_t && t_val == ca && is_zero_elem_const(view, to_idx(f_val), Ty::F32) {
                 return Some(ca);
             }
@@ -3287,10 +3068,8 @@ fn match_f32_relu(view: &View<'_>, val: u32) -> Option<u32> {
                 return Some(ca);
             }
         } else if is_zero_elem_const(view, to_idx(ca), Ty::F32) {
-            let pick_t =
-                matches!(fcond, FloatCond::Olt | FloatCond::Ole | FloatCond::Ult | FloatCond::Ule);
-            let pick_f =
-                matches!(fcond, FloatCond::Ogt | FloatCond::Oge | FloatCond::Ugt | FloatCond::Uge);
+            let pick_t = matches!(fcond, FloatCond::Olt | FloatCond::Ole | FloatCond::Ult | FloatCond::Ule);
+            let pick_f = matches!(fcond, FloatCond::Ogt | FloatCond::Oge | FloatCond::Ugt | FloatCond::Uge);
             if pick_t && t_val == cb && is_zero_elem_const(view, to_idx(f_val), Ty::F32) {
                 return Some(cb);
             }
@@ -3320,10 +3099,7 @@ fn detect_epilogue_loop<'a, A: Allocator + Copy>(
         if lp.members.len() != 1 || lp.header != lp.latch {
             return None;
         }
-    } else if lp.members.len() != 2
-        || lp.body_entry != lp.latch
-        || !view.params(Block(lp.body_entry)).is_empty()
-    {
+    } else if lp.members.len() != 2 || lp.body_entry != lp.latch || !view.params(Block(lp.body_entry)).is_empty() {
         return None;
     }
     if !index.closed(lp, 1) {
@@ -3424,25 +3200,18 @@ fn detect_epilogue_loop<'a, A: Allocator + Copy>(
     }
     let bias_load = add_c;
     let bi = to_idx(bias_load);
-    if !at(&lp.in_loop, to_idx(at(&cfg.inst_block, bi)))
-        || view.op(bi) != Op::Load
-        || Ty(at(view.tys, bi)) != Ty::F32
-    {
+    if !at(&lp.in_loop, to_idx(at(&cfg.inst_block, bi))) || view.op(bi) != Op::Load || Ty(at(view.tys, bi)) != Ty::F32 {
         return None;
     }
 
     let is_loop_f32_load = |v: u32| -> bool {
         let vi = to_idx(v);
-        at(&lp.in_loop, to_idx(at(&cfg.inst_block, vi)))
-            && view.op(vi) == Op::Load
-            && Ty(at(view.tys, vi)) == Ty::F32
+        at(&lp.in_loop, to_idx(at(&cfg.inst_block, vi))) && view.op(vi) == Op::Load && Ty(at(view.tys, vi)) == Ty::F32
     };
     let is_inv_f32 = |v: u32| -> bool {
         let vi = to_idx(v);
         let vb = at(&cfg.inst_block, vi);
-        Ty(at(view.tys, vi)) == Ty::F32
-            && !at(&lp.in_loop, to_idx(vb))
-            && cfg.dominates(vb, lp.preheader)
+        Ty(at(view.tys, vi)) == Ty::F32 && !at(&lp.in_loop, to_idx(vb)) && cfg.dominates(vb, lp.preheader)
     };
     let (src_load, scale_val) = if is_loop_f32_load(mul_a) && is_inv_f32(mul_b) {
         (mul_a, mul_b)
@@ -3462,8 +3231,7 @@ fn detect_epilogue_loop<'a, A: Allocator + Copy>(
     }
 
     // 5. Verify unit-stride contiguous `f32` affine addresses for `out[i]`, `src[i]`, `bias[i]`.
-    let ep_nest =
-        NestRef { loops: [lp, lp, lp], in_outer: &lp.in_loop, inst_block: &cfg.inst_block };
+    let ep_nest = NestRef { loops: [lp, lp, lp], in_outer: &lp.in_loop, inst_block: &cfg.inst_block };
     let out_aff = eval_affine_ptr(view, store_ptr, store_off, &ep_nest)?;
     let eval_ld = |ld: u32| -> Option<AffinePtr> {
         let li = to_idx(ld);
@@ -3607,11 +3375,8 @@ fn emit_epilogue_lowered<A: Allocator + Copy>(
             let d_bo = push_inst(func, Op::Neg, Flags::NONE, Ty::I64, d_ob, 0);
             let dist_ob = push_bin(func, Op::Umin, Flags::NONE, Ty::I64, d_ob, d_bo);
             let ok_ob = push_icmp(func, IntCond::Uge, dist_ob, bytes);
-            alias_ok = if alias_ok == NONE {
-                ok_ob
-            } else {
-                push_bin(func, Op::And, Flags::NONE, Ty::I1, alias_ok, ok_ob)
-            };
+            alias_ok =
+                if alias_ok == NONE { ok_ob } else { push_bin(func, Op::And, Flags::NONE, Ty::I1, alias_ok, ok_ob) };
         }
         push_br(func, alias_ok, sme2_call_blk, &[], ep.header, &pre_args_new);
     }
@@ -3653,19 +3418,13 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
         || view.blocks() < 2
         || (!opts.enable_sme2 && view.blocks() < 4)
     {
-        return Ok(GemmOutput {
-            func: view.to_func_in(alloc),
-            stats: GemmStats::default(),
-        });
+        return Ok(GemmOutput { func: view.to_func_in(alloc), stats: GemmStats::default() });
     }
 
     let cfg = CfgInfo::build(&view, alloc, wave_alloc);
     let (counted, all_natural_loops) = discover_counted_loops(&view, &cfg, wave_alloc);
     if counted.is_empty() || (!opts.enable_sme2 && counted.len() < 3) {
-        return Ok(GemmOutput {
-            func: view.to_func_in(alloc),
-            stats: GemmStats::default(),
-        });
+        return Ok(GemmOutput { func: view.to_func_in(alloc), stats: GemmStats::default() });
     }
 
     // Collect up to `MAX_GEMMS_PER_FUNC` disjoint triple-nested GEMM kernels in deterministic order.
@@ -3724,10 +3483,7 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
     }
 
     if kernels.is_empty() && epilogues.is_empty() {
-        return Ok(GemmOutput {
-            func: view.to_func_in(alloc),
-            stats: GemmStats::default(),
-        });
+        return Ok(GemmOutput { func: view.to_func_in(alloc), stats: GemmStats::default() });
     }
 
     // Plan lowering paths and compute exact appended block indices for every selected GEMM & epilogue.
@@ -3745,19 +3501,20 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
         // Widening MOPA combines pairs of products before accumulating.
         // Ordinary FMOPA and the NEON kernel retain the scalar k order.
         let paired = matches!(k.elem, GemmElem::Bf16ToF32 | GemmElem::F16ToF32);
-        let sme2_rounding_ok = !k.elem.acc_ty().is_float()
-            || (k.use_fused_fma && (!paired || k.fma_flags.contains(Flags::REASSOC)));
-        let emit_sme2 =
-            opts.enable_sme2 && k.elem.sme2_intrinsic().is_some() && compact_strides && sme2_rounding_ok;
+        let sme2_rounding_ok =
+            !k.elem.acc_ty().is_float() || (k.use_fused_fma && (!paired || k.fma_flags.contains(Flags::REASSOC)));
+        let emit_sme2 = opts.enable_sme2 && k.elem.sme2_intrinsic().is_some() && compact_strides && sme2_rounding_ok;
         let emit_neon = opts.enable_neon_4x16 && k.elem.supports_neon_4x16();
         if !emit_sme2 && !emit_neon {
-            with alloc = wave_alloc { plans.push(LowerPlan {
-                emit_sme2: false,
-                emit_neon: false,
-                check_ca: false,
-                check_cb: false,
-                dispatch_blk: NONE,
-            }) };
+            with alloc = wave_alloc {
+                plans.push(LowerPlan {
+                    emit_sme2: false,
+                    emit_neon: false,
+                    check_ca: false,
+                    check_cb: false,
+                    dispatch_blk: NONE,
+                })
+            };
             continue;
         }
         let check_ca = !provably_noalias_bases(&view, k.c_ptr, k.a_ptr);
@@ -3774,20 +3531,15 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
 
         set_at(&mut preheader_redirect, to_idx(k.outer_preheader), dispatch_blk);
         set_at(&mut preheader_old_header, to_idx(k.outer_preheader), k.outer_header);
-        with alloc = wave_alloc { plans.push(LowerPlan {
-            emit_sme2,
-            emit_neon,
-            check_ca,
-            check_cb,
-            dispatch_blk,
-        }) };
+        with alloc = wave_alloc {
+            plans.push(LowerPlan { emit_sme2, emit_neon, check_ca, check_cb, dispatch_blk })
+        };
     }
 
     let mut epilogues_planned = 0u32;
     for ep in epilogues.iter() {
         let check_out_src = !ep.in_place_src && !provably_noalias_bases(&view, ep.out_ptr, ep.src_ptr);
-        let check_out_bias =
-            !ep.in_place_bias && !provably_noalias_bases(&view, ep.out_ptr, ep.bias_ptr);
+        let check_out_bias = !ep.in_place_bias && !provably_noalias_bases(&view, ep.out_ptr, ep.bias_ptr);
         let dispatch_blk = next_blk;
         next_blk += epilogue_planned_blocks(check_out_src || check_out_bias);
         stats.sme2_lowered += 1;
@@ -3795,18 +3547,13 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
 
         set_at(&mut preheader_redirect, to_idx(ep.preheader), dispatch_blk);
         set_at(&mut preheader_old_header, to_idx(ep.preheader), ep.header);
-        with alloc = wave_alloc { ep_plans.push(EpiloguePlan {
-            check_out_src,
-            check_out_bias,
-            dispatch_blk,
-        }) };
+        with alloc = wave_alloc {
+            ep_plans.push(EpiloguePlan { check_out_src, check_out_bias, dispatch_blk })
+        };
     }
 
     if stats.gemms_detected == 0 && epilogues_planned == 0 {
-        return Ok(GemmOutput {
-            func: view.to_func_in(alloc),
-            stats,
-        });
+        return Ok(GemmOutput { func: view.to_func_in(alloc), stats });
     }
 
     // Rebuild the function: copy original blocks `0..blocks` (redirecting each GEMM preheader
@@ -3829,15 +3576,7 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
         let redir = at(&preheader_redirect, b);
         if redir != NONE {
             let old_h = at(&preheader_old_header, b);
-            let nv = copy_redirected_preheader_term(
-                &view,
-                term,
-                old_h,
-                redir,
-                &val_map,
-                &mut func,
-                &mut fixups,
-            );
+            let nv = copy_redirected_preheader_term(&view, term, old_h, redir, &val_map, &mut func, &mut fixups);
             set_at(&mut val_map, term, nv);
         } else {
             let nv = copy_remapped_with_fixups(&view, term, &val_map, None, &mut func, &mut fixups);
@@ -3884,11 +3623,10 @@ mod tests {
     use blaze_own::testing::TestHeap;
 
     use super::{
-        Block, BlockKind, Conv, Flags, FloatCond, Func, GemmOpts, IntCond, IntrinsicId, Narrow,
-        Op, SME2_EPILOGUE_F32_RELU_INTRINSIC, SME2_GEMM_BF16_F32_INTRINSIC,
-        SME2_GEMM_F16_F32_INTRINSIC, SME2_GEMM_F32_INTRINSIC, SME2_GEMM_F64_INTRINSIC,
-        SME2_GEMM_I8_I32_INTRINSIC, SME2_GEMM_U8_U32_INTRINSIC, Ty, View, optimize_gemm_loops,
-        to_idx, to_u32, verify,
+        Block, BlockKind, Conv, Flags, FloatCond, Func, GemmOpts, IntCond, IntrinsicId, Narrow, Op,
+        SME2_EPILOGUE_F32_RELU_INTRINSIC, SME2_GEMM_BF16_F32_INTRINSIC, SME2_GEMM_F16_F32_INTRINSIC,
+        SME2_GEMM_F32_INTRINSIC, SME2_GEMM_F64_INTRINSIC, SME2_GEMM_I8_I32_INTRINSIC, SME2_GEMM_U8_U32_INTRINSIC, Ty,
+        View, optimize_gemm_loops, to_idx, to_u32, verify,
     };
     use crate::tests::must_ok;
     use crate::{
@@ -3900,23 +3638,20 @@ mod tests {
     /// Builds `fn matmul_ikj(c: *mut T, a: *const T, b: *const T, n: u64)` computing
     /// `C[i*n + j] += A[i*n + k] * B[k*n + j]` in `i-k-j` order (matching `matmul_f32`).
     fn build_ikj_gemm(
-        elem_ty: Ty, use_fma: bool, add_flags: Flags, c_noalias: bool, offset_ext: Option<Op>,
+        elem_ty: Ty,
+        use_fma: bool,
+        add_flags: Flags,
+        c_noalias: bool,
+        offset_ext: Option<Op>,
     ) -> Func<TestHeap> {
         let index_ty = if offset_ext.is_some() { Ty::I32 } else { Ty::I64 };
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let mut c_param = Param::of(Ty::PTR);
         if c_noalias {
-            c_param.facts = Facts {
-                bits: ParamFactsRec::NOALIAS,
-                ..Facts::default()
-            };
+            c_param.facts = Facts { bits: ParamFactsRec::NOALIAS, ..Facts::default() };
         }
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[c_param, Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(index_ty)],
-            &[],
-        );
+        let sig =
+            b.sig(Conv::C, Variadic::No, &[c_param, Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(index_ty)], &[]);
         b.set_signature(sig);
 
         let [entry, i_hdr, i_body, k_hdr, k_body, j_hdr, j_body, k_latch, i_latch, exit] =
@@ -4108,9 +3843,7 @@ mod tests {
     fn max_vec_fmas_in_block(view: View<'_>, vec_ty: Ty) -> usize {
         (0..view.blocks())
             .map(|b| {
-                view.block(Block(to_u32(b)))
-                    .filter(|&i| view.op(i) == Op::Fma && Ty(view.tys[i]) == vec_ty)
-                    .count()
+                view.block(Block(to_u32(b))).filter(|&i| view.op(i) == Op::Fma && Ty(view.tys[i]) == vec_ty).count()
             })
             .max()
             .unwrap_or(0)
@@ -4165,13 +3898,9 @@ mod tests {
         );
         // Verify the hot k-loop block carries 5 running pointers + 16 accumulators = 21 params
         // and uses ZERO `Op::Shl` / `Op::Mul` instructions.
-        let Some(hot_blk) = (0..v.blocks())
-            .find(|&b| {
-                v.block(Block(to_u32(b)))
-                    .filter(|&i| v.op(i) == Op::Fma && Ty(v.tys[i]) == v4f32)
-                    .count()
-                    >= 16
-            }) else {
+        let Some(hot_blk) = (0..v.blocks()).find(|&b| {
+            v.block(Block(to_u32(b))).filter(|&i| v.op(i) == Op::Fma && Ty(v.tys[i]) == v4f32).count() >= 16
+        }) else {
             panic!("hot 4x16 k-loop block");
         };
         assert_eq!(v.params(Block(to_u32(hot_blk))).len(), 21);
@@ -4234,11 +3963,7 @@ mod tests {
         };
         let v = i32_out.func.view();
         let vec_muls = (0..v.blocks())
-            .map(|b| {
-                v.block(Block(to_u32(b)))
-                    .filter(|&i| v.op(i) == Op::Mul && Ty(v.tys[i]) == v4i32)
-                    .count()
-            })
+            .map(|b| v.block(Block(to_u32(b))).filter(|&i| v.op(i) == Op::Mul && Ty(v.tys[i]) == v4i32).count())
             .max()
             .unwrap_or(0);
         assert!(vec_muls >= 16, "expected >= 16 `<4 x i32>` multiplies in the k-loop");
@@ -4538,17 +4263,10 @@ mod tests {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let mut c_param = Param::of(Ty::PTR);
         if c_noalias {
-            c_param.facts = Facts {
-                bits: ParamFactsRec::NOALIAS,
-                ..Facts::default()
-            };
+            c_param.facts = Facts { bits: ParamFactsRec::NOALIAS, ..Facts::default() };
         }
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[c_param, Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)],
-            &[],
-        );
+        let sig =
+            b.sig(Conv::C, Variadic::No, &[c_param, Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)], &[]);
         b.set_signature(sig);
 
         let [entry, i_hdr, i_body, k_hdr, k_body, j_hdr, j_body, k_latch, i_latch, exit] =
@@ -4725,21 +4443,8 @@ mod tests {
         );
         b.set_signature(sig);
 
-        let [
-            entry,
-            i_hdr,
-            i_body,
-            z_hdr,
-            z_body,
-            k_pre,
-            k_hdr,
-            k_body,
-            j_hdr,
-            j_body,
-            k_latch,
-            i_latch,
-            exit,
-        ] = [(); 13].map(|_| b.create_block(BlockKind::Normal));
+        let [entry, i_hdr, i_body, z_hdr, z_body, k_pre, k_hdr, k_body, j_hdr, j_body, k_latch, i_latch, exit] =
+            [(); 13].map(|_| b.create_block(BlockKind::Normal));
         let acc_ty = if is_i8 { Ty::I32 } else { Ty::F32 };
 
         b.begin(entry);
@@ -4871,7 +4576,10 @@ mod tests {
         let noalias_out = must_ok(optimize_gemm_loops(noalias_fn.view(), GemmOpts::sme2(), TestHeap));
         must_ok(verify(noalias_out.func.view()));
         assert_eq!(noalias_out.stats.sme2_lowered, 1);
-        assert_eq!((0..noalias_out.func.view().len()).filter(|&i| noalias_out.func.view().op(i) == Op::Umin).count(), 0);
+        assert_eq!(
+            (0..noalias_out.func.view().len()).filter(|&i| noalias_out.func.view().op(i) == Op::Umin).count(),
+            0
+        );
 
         // 3. Rectangular i-j-k dot-product overwrite (`flags = 0`).
         let ijk_fn = build_ijk_dot_byte_gemm(Op::Sext);
@@ -5106,10 +4814,7 @@ mod tests {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let mut c_param = Param::of(Ty::PTR);
         if c_noalias {
-            c_param.facts = Facts {
-                bits: ParamFactsRec::NOALIAS,
-                ..Facts::default()
-            };
+            c_param.facts = Facts { bits: ParamFactsRec::NOALIAS, ..Facts::default() };
         }
         let sig = b.sig(
             Conv::C,
@@ -5218,10 +4923,7 @@ mod tests {
     fn build_ikj_f16_f32_gemm(bitcast_u16: bool, flags: Flags) -> Func<TestHeap> {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let mut c_param = Param::of(Ty::PTR);
-        c_param.facts = Facts {
-            bits: ParamFactsRec::NOALIAS,
-            ..Facts::default()
-        };
+        c_param.facts = Facts { bits: ParamFactsRec::NOALIAS, ..Facts::default() };
         let sig = b.sig(
             Conv::C,
             Variadic::No,
@@ -5333,29 +5035,15 @@ mod tests {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let mut out_param = Param::of(Ty::PTR);
         if noalias {
-            out_param.facts = Facts {
-                bits: ParamFactsRec::NOALIAS,
-                ..Facts::default()
-            };
+            out_param.facts = Facts { bits: ParamFactsRec::NOALIAS, ..Facts::default() };
         }
         let sig = if in_place {
-            b.sig(
-                Conv::C,
-                Variadic::No,
-                &[out_param, Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::F32)],
-                &[],
-            )
+            b.sig(Conv::C, Variadic::No, &[out_param, Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::F32)], &[])
         } else {
             b.sig(
                 Conv::C,
                 Variadic::No,
-                &[
-                    out_param,
-                    Param::of(Ty::PTR),
-                    Param::of(Ty::PTR),
-                    Param::of(Ty::I64),
-                    Param::of(Ty::F32),
-                ],
+                &[out_param, Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::F32)],
                 &[],
             )
         };
@@ -5491,10 +5179,7 @@ mod tests {
         assert_eq!(args1[0], args1[1], "in-place epilogue passes out == src");
         assert_eq!(Ty(out1.func.view().tys[to_idx(args1[4])]), Ty::I32);
         // Only `out` vs `bias` alias check is needed (in-place `out == src` needs no self-check).
-        assert_eq!(
-            (0..out1.func.view().len()).filter(|&i| out1.func.view().op(i) == Op::Umin).count(),
-            1
-        );
+        assert_eq!((0..out1.func.view().len()).filter(|&i| out1.func.view().op(i) == Op::Umin).count(), 1);
 
         // 2. Out-of-place `out[i] = if (src[i] * scale + bias[i]) > 0.0 { ... } else { 0.0 }` (`Fcmp + Select`).
         let oop_select = build_f32_epilogue(false, Op::Select, false, relaxed);
@@ -5517,10 +5202,7 @@ mod tests {
         let out3 = must_ok(optimize_gemm_loops(noalias_ep.view(), GemmOpts::sme2(), TestHeap));
         must_ok(verify(out3.func.view()));
         assert_eq!(out3.stats.sme2_lowered, 1);
-        assert_eq!(
-            (0..out3.func.view().len()).filter(|&i| out3.func.view().op(i) == Op::Umin).count(),
-            0
-        );
+        assert_eq!((0..out3.func.view().len()).filter(|&i| out3.func.view().op(i) == Op::Umin).count(), 0);
         let neon_only = must_ok(optimize_gemm_loops(inplace_fmax.view(), GemmOpts::neon(), TestHeap));
         assert_eq!(neon_only.stats.sme2_lowered, 0);
         assert!(find_intrinsic_call(neon_only.func.view(), SME2_EPILOGUE_F32_RELU_INTRINSIC).is_none());

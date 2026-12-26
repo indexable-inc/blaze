@@ -42,10 +42,7 @@ impl StackMonoid {
     }
 
     pub const fn from_byte(byte: u8, open: u8, close: u8) -> Self {
-        Self {
-            close: if byte != open && byte == close { 1 } else { 0 },
-            open: if byte == open { 1 } else { 0 },
-        }
+        Self { close: if byte != open && byte == close { 1 } else { 0 }, open: if byte == open { 1 } else { 0 } }
     }
 
     /// A close reaches depth zero exactly when the result is Ok(None).
@@ -81,11 +78,8 @@ pub struct MultiStackMonoid {
 }
 
 impl MultiStackMonoid {
-    pub const IDENTITY: Self = Self {
-        brace: StackMonoid::IDENTITY,
-        paren: StackMonoid::IDENTITY,
-        bracket: StackMonoid::IDENTITY,
-    };
+    pub const IDENTITY: Self =
+        Self { brace: StackMonoid::IDENTITY, paren: StackMonoid::IDENTITY, bracket: StackMonoid::IDENTITY };
 
     pub const fn combine(self, rhs: Self) -> Self {
         Self {
@@ -177,10 +171,7 @@ fn summarize_braces(chunk: &[u8; 16]) -> (ChunkBraceSummary, bool) {
 }
 
 fn fold_braces(bytes: &[u8]) -> StackMonoid {
-    bytes
-        .iter()
-        .map(|&byte| StackMonoid::from_byte(byte, b'{', b'}'))
-        .fold(StackMonoid::IDENTITY, StackMonoid::combine)
+    bytes.iter().map(|&byte| StackMonoid::from_byte(byte, b'{', b'}')).fold(StackMonoid::IDENTITY, StackMonoid::combine)
 }
 
 /// Summarize raw bytes, failing if an intermediate summary is too large.
@@ -203,10 +194,7 @@ pub fn reduce_braces_chunks(bytes: &[u8]) -> StackMonoid {
         close += closes.saturating_sub(open);
         open = open.saturating_sub(closes) + idx(summary.open);
     }
-    StackMonoid {
-        close: u32::try_from(close).unwrap_or(u32::MAX),
-        open: u32::try_from(open).unwrap_or(u32::MAX),
-    }
+    StackMonoid { close: u32::try_from(close).unwrap_or(u32::MAX), open: u32::try_from(open).unwrap_or(u32::MAX) }
 }
 
 /// The summary is meaningful when the chunk has no lexical hazard.
@@ -237,8 +225,8 @@ fn classify_bracket_lanes(chunk: &[u8; 16]) -> (bool, bool) {
     chunk
         .iter()
         .map(|&byte| {
-            let bracket = (byte == b'{') | (byte == b'}') | (byte == b'(') | (byte == b')')
-                | (byte == b'[') | (byte == b']');
+            let bracket =
+                (byte == b'{') | (byte == b'}') | (byte == b'(') | (byte == b')') | (byte == b'[') | (byte == b']');
             (hazard(byte), bracket)
         })
         .fold((false, false), |(hazard, brackets), (next_hazard, next_bracket)| {
@@ -264,9 +252,7 @@ pub(crate) fn advance_brace_chunks(bytes: &[u8], boundary: &mut usize, depth: &m
                 *depth = after;
                 last_brace_chunk = Some((at, chunk));
             } else {
-                let Some(index) = prefix_scan_braces_16(chunk)
-                    .iter()
-                    .position(|prefix| *depth <= idx(prefix.close))
+                let Some(index) = prefix_scan_braces_16(chunk).iter().position(|prefix| *depth <= idx(prefix.close))
                 else {
                     // Leave this chunk for the exact scanner.
                     break;
@@ -352,13 +338,7 @@ struct Nesting {
 const _: () = assert!(core::mem::size_of::<Nesting>() == 1040);
 
 impl Nesting {
-    fn observe(
-        &mut self,
-        scan: &mut CheckedBracketScan,
-        at: usize,
-        kind: BracketKind,
-        open: bool,
-    ) {
+    fn observe(&mut self, scan: &mut CheckedBracketScan, at: usize, kind: BracketKind, open: bool) {
         let result = &mut scan.result;
         let [brace, paren, bracket] = &mut self.depths;
         let [max_brace, max_paren, max_bracket] = &mut result.max_depths;
@@ -445,13 +425,17 @@ pub fn scan_brackets_checked(cpu: Cpu, text: &str) -> CheckedBracketScan {
             let offset = cursor.pos();
             let token = cursor.advance_token();
             if cursor.pos() > at {
-                if matches!(token.kind, TokenKind::OpenBrace | TokenKind::CloseBrace | TokenKind::OpenParen
-                    | TokenKind::CloseParen | TokenKind::OpenBracket | TokenKind::CloseBracket)
-                {
-                    if let Some((byte, (kind, open))) = bytes
-                        .get(offset)
-                        .copied()
-                        .and_then(|byte| delimiter(byte).map(|pair| (byte, pair)))
+                if matches!(
+                    token.kind,
+                    TokenKind::OpenBrace
+                        | TokenKind::CloseBrace
+                        | TokenKind::OpenParen
+                        | TokenKind::CloseParen
+                        | TokenKind::OpenBracket
+                        | TokenKind::CloseBracket
+                ) {
+                    if let Some((byte, (kind, open))) =
+                        bytes.get(offset).copied().and_then(|byte| delimiter(byte).map(|pair| (byte, pair)))
                     {
                         nesting.observe(&mut scan, offset, kind, open);
                         if scan.error.is_some() {
@@ -473,10 +457,10 @@ pub fn scan_brackets_checked(cpu: Cpu, text: &str) -> CheckedBracketScan {
 #[cfg(test)]
 mod tests {
     use super::{
-        BracketScanError, BracketScanResult, CheckedBracketScan, MultiStackMonoid, STACK_CAPACITY,
-        StackMonoid, StackOverflow, checked_reduce_braces_chunks, classify_all_brackets_16,
-        classify_brace_lanes_16, classify_brace_masks_16, classify_hazard_and_braces_16, fold_braces,
-        prefix_scan_braces_16, reduce_braces_chunks, scan_brackets, scan_brackets_checked,
+        BracketScanError, BracketScanResult, CheckedBracketScan, MultiStackMonoid, STACK_CAPACITY, StackMonoid,
+        StackOverflow, checked_reduce_braces_chunks, classify_all_brackets_16, classify_brace_lanes_16,
+        classify_brace_masks_16, classify_hazard_and_braces_16, fold_braces, prefix_scan_braces_16,
+        reduce_braces_chunks, scan_brackets, scan_brackets_checked,
     };
     use crate::classify::{Structure, select_at};
     use crate::{Cpu, SkipError, skip_body};
@@ -553,10 +537,7 @@ mod tests {
         assert_eq!(reduce_braces_chunks(bytes), full);
         assert_eq!(full.combine(StackMonoid::IDENTITY), full);
         assert_eq!(StackMonoid::IDENTITY.combine(full), full);
-        assert_eq!(
-            full.net_delta(),
-            bytes.iter().map(|&b| i64::from(b == b'{') - i64::from(b == b'}')).sum::<i64>()
-        );
+        assert_eq!(full.net_delta(), bytes.iter().map(|&b| i64::from(b == b'{') - i64::from(b == b'}')).sum::<i64>());
         for i in 0..=bytes.len() {
             for j in i..=bytes.len() {
                 let a = fold_braces(&bytes[..i]);
@@ -578,12 +559,15 @@ mod tests {
                 chunk[lane] = byte;
                 let counts = classify_brace_lanes_16(&chunk);
                 let hazardous = matches!(byte, b'/' | b'"' | b'\'' | b'#');
-                assert_eq!(counts, match byte {
-                    b'{' => 1,
-                    b'}' => 256,
-                    _ if hazardous => 65536,
-                    _ => 0,
-                });
+                assert_eq!(
+                    counts,
+                    match byte {
+                        b'{' => 1,
+                        b'}' => 256,
+                        _ if hazardous => 65536,
+                        _ => 0,
+                    }
+                );
                 assert_eq!(classify_hazard_and_braces_16(&chunk).hazard, hazardous);
                 let (hazard, summary) = classify_all_brackets_16(&chunk);
                 assert_eq!(hazard, hazardous);
@@ -704,14 +688,17 @@ mod tests {
             }
         }
         let [brace, paren, bracket] = core::array::from_fn(|i| StackMonoid { close: closes[i], open: opens[i] });
-        (BracketScanResult {
-            matched,
-            first_mismatch,
-            balanced: depth == 0 && first_mismatch.is_none(),
-            max_depths,
-            summary: MultiStackMonoid { brace, paren, bracket },
-            fast_chunks: 0,
-        }, skip)
+        (
+            BracketScanResult {
+                matched,
+                first_mismatch,
+                balanced: depth == 0 && first_mismatch.is_none(),
+                max_depths,
+                summary: MultiStackMonoid { brace, paren, bracket },
+                fast_chunks: 0,
+            },
+            skip,
+        )
     }
 
     fn assert_parity(text: &str) -> usize {

@@ -14,11 +14,11 @@ use core::cmp::Ordering;
 
 use blaze_own::{Alloc, AllocFailure};
 
-use crate::{item, slot};
-use crate::ids::{VertexPair, VertexId};
+use crate::ids::{VertexId, VertexPair};
 use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built};
 use crate::vecs::{V, at, counting, filled, len32, push};
 use crate::weld::least_first;
+use crate::{item, slot};
 
 #[blaze::args]
 #[derive(Clone, Copy, Debug)]

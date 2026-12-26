@@ -9,8 +9,8 @@
 //! has an empty `icon` (the app's globe).
 use crate::github::run_bounded;
 use crate::proto::{self, H};
-use blaze_own::DefaultIn;
 use crate::sync::Mutex;
+use blaze_own::DefaultIn;
 use std::collections::BTreeMap;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -48,7 +48,9 @@ pub fn meta(url: &str, html: &str, a: H) -> PageMeta {
             props.entry(k).or_insert_with(|| entities(&v));
         }
     }
-    let first = |keys: &[&str]| keys.iter().find_map(|k| props.get(*k).filter(|v| !v.trim().is_empty())).map(|v| v.trim().to_owned());
+    let first = |keys: &[&str]| {
+        keys.iter().find_map(|k| props.get(*k).filter(|v| !v.trim().is_empty())).map(|v| v.trim().to_owned())
+    };
     let title = first(&["og:title", "twitter:title"]).or_else(|| {
         let lower = head.to_ascii_lowercase();
         let s = lower.find("<title")?;
@@ -57,7 +59,8 @@ pub fn meta(url: &str, html: &str, a: H) -> PageMeta {
         Some(entities(head.get(open..close)?.trim()))
     });
     let description = first(&["og:description", "twitter:description", "description"]).unwrap_or_default();
-    let image = first(&["og:image", "og:image:url", "twitter:image"]).and_then(|i| absolute(url, &i)).unwrap_or_default();
+    let image =
+        first(&["og:image", "og:image:url", "twitter:image"]).and_then(|i| absolute(url, &i)).unwrap_or_default();
     PageMeta {
         url: proto::text(url, a),
         title: proto::text(&title.unwrap_or_default(), a),
@@ -166,7 +169,9 @@ fn attr(tag: &str, name: &str) -> Option<String> {
         let v = tag.get(at..)?.trim_start();
         let q = v.chars().next()?;
         if q != '"' && q != '\'' {
-            return Some(v.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or_default().to_owned());
+            return Some(
+                v.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or_default().to_owned(),
+            );
         }
         return v.strip_prefix(q)?.split_once(q).map(|(value, _)| value.to_owned());
     }
@@ -175,7 +180,12 @@ fn attr(tag: &str, name: &str) -> Option<String> {
 
 /// HTML's common character references decoded.
 fn entities(s: &str) -> String {
-    let mut out = s.replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&lt;", "<").replace("&gt;", ">");
+    let mut out = s
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">");
     out = out.replace("&nbsp;", " ").replace("&amp;", "&");
     out
 }
@@ -217,7 +227,9 @@ fn absolute(base: &str, href: &str) -> Option<String> {
 /// Whether `url` is one this fetches: http or https, no white space or control characters, not an option to curl.
 #[must_use]
 pub fn web(url: &str) -> bool {
-    (url.starts_with("https://") || url.starts_with("http://")) && url.len() <= 2048 && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && url.len() <= 2048
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 static KEPT: Mutex<BTreeMap<String, (f64, PageMeta)>> = Mutex::new(BTreeMap::new());
@@ -243,7 +255,10 @@ pub fn peek(url: &str, a: H) -> PageMeta {
 
 fn curl(url: &str, max: &str) -> Command {
     let mut c = Command::new("curl");
-    c.args(["--silent", "--show-error", "--fail", "--location", "--max-redirs", "5", "--proto", "=http,https", "--proto-redir", "=http,https"]);
+    c.args([
+        "--silent", "--show-error", "--fail", "--location", "--max-redirs", "5", "--proto", "=http,https",
+        "--proto-redir", "=http,https",
+    ]);
     c.args(["--max-time", "10", "--max-filesize", max, "--user-agent", "harness-peek/1 (link preview)", "--"]);
     c.arg(url);
     c

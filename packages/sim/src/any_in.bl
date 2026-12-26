@@ -140,18 +140,13 @@ impl<A: Allocator> AnyIn<A> for () {
 /// Tuples: each element in order, each handed its own copy of the allocator.
 impl<Al: Allocator + Clone, A: AnyIn<Al>> AnyIn<Al> for (A,) {
     fn any_in(tape: &Tape, label: &'static str, alloc: Al) -> Self {
-        (
-            A::any_in(tape, label, alloc.clone()),
-        )
+        (A::any_in(tape, label, alloc.clone()),)
     }
 }
 
 impl<Al: Allocator + Clone, A: AnyIn<Al>, B: AnyIn<Al>> AnyIn<Al> for (A, B) {
     fn any_in(tape: &Tape, label: &'static str, alloc: Al) -> Self {
-        (
-            A::any_in(tape, label, alloc.clone()),
-            B::any_in(tape, label, alloc.clone()),
-        )
+        (A::any_in(tape, label, alloc.clone()), B::any_in(tape, label, alloc.clone()))
     }
 }
 
@@ -176,7 +171,9 @@ impl<Al: Allocator + Clone, A: AnyIn<Al>, B: AnyIn<Al>, C: AnyIn<Al>, D: AnyIn<A
     }
 }
 
-impl<Al: Allocator + Clone, A: AnyIn<Al>, B: AnyIn<Al>, C: AnyIn<Al>, D: AnyIn<Al>, E: AnyIn<Al>> AnyIn<Al> for (A, B, C, D, E) {
+impl<Al: Allocator + Clone, A: AnyIn<Al>, B: AnyIn<Al>, C: AnyIn<Al>, D: AnyIn<Al>, E: AnyIn<Al>> AnyIn<Al>
+    for (A, B, C, D, E)
+{
     fn any_in(tape: &Tape, label: &'static str, alloc: Al) -> Self {
         (
             A::any_in(tape, label, alloc.clone()),
@@ -188,7 +185,9 @@ impl<Al: Allocator + Clone, A: AnyIn<Al>, B: AnyIn<Al>, C: AnyIn<Al>, D: AnyIn<A
     }
 }
 
-impl<Al: Allocator + Clone, A: AnyIn<Al>, B: AnyIn<Al>, C: AnyIn<Al>, D: AnyIn<Al>, E: AnyIn<Al>, F: AnyIn<Al>> AnyIn<Al> for (A, B, C, D, E, F) {
+impl<Al: Allocator + Clone, A: AnyIn<Al>, B: AnyIn<Al>, C: AnyIn<Al>, D: AnyIn<Al>, E: AnyIn<Al>, F: AnyIn<Al>>
+    AnyIn<Al> for (A, B, C, D, E, F)
+{
     fn any_in(tape: &Tape, label: &'static str, alloc: Al) -> Self {
         (
             A::any_in(tape, label, alloc.clone()),

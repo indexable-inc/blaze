@@ -56,8 +56,9 @@ impl CheckedLeb128 {
 fn checked<T>(result: Result<T, LebError>) -> Option<T> {
     match result {
         Ok(value) => Some(value),
-        Err(LebError::Truncated | LebError::Overflow | LebError::NotShortest { .. }
-            | LebError::PlaceTooSmall { .. }) => None,
+        Err(
+            LebError::Truncated | LebError::Overflow | LebError::NotShortest { .. } | LebError::PlaceTooSmall { .. },
+        ) => None,
     }
 }
 

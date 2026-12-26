@@ -45,8 +45,7 @@ use crate::planted::Plants;
 pub const MAX_MINIMIZE_EDGES: usize = 1024;
 
 const NONE_U16: u16 = u16::MAX;
-const INVALID_METADATA: MinimizeError =
-    MinimizeError::QuotientVerificationFailed(QuotientError::InvalidMetadata);
+const INVALID_METADATA: MinimizeError = MinimizeError::QuotientVerificationFailed(QuotientError::InvalidMetadata);
 
 /// Typed error returned when minimizing a [`MachineGraph`] fails validation or exceeds bounds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -193,9 +192,7 @@ impl StateEquivalenceMap {
 
     /// Original [`StateId`]s belonging to `class`, in declaration order.
     pub fn class_members(&self, class: StateId) -> impl Iterator<Item = StateId> + '_ {
-        self.entries().iter()
-            .filter(move |entry| entry.minimized == Some(class))
-            .map(|entry| entry.original)
+        self.entries().iter().filter(move |entry| entry.minimized == Some(class)).map(|entry| entry.original)
     }
 }
 
@@ -249,9 +246,8 @@ fn find_state_idx(states: &[StateNode], id: StateId) -> Option<usize> {
 
 #[inline]
 fn to_u16(value: usize) -> Result<u16, MinimizeError> {
-    u16::try_from(value).map_err(|cause| {
-        MinimizeError::QuotientVerificationFailed(QuotientError::IndexOverflow { value, cause })
-    })
+    u16::try_from(value)
+        .map_err(|cause| MinimizeError::QuotientVerificationFailed(QuotientError::IndexOverflow { value, cause }))
 }
 
 fn advance(cursor: &mut usize) -> Result<(), MinimizeError> {
@@ -275,10 +271,7 @@ fn validate_graph(graph: &MachineGraph<'_>) -> Result<usize, MinimizeError> {
         return Err(MinimizeError::TooManyStates { count: n, max: MAX_GRAPH_STATES });
     }
     if graph.edges.len() > MAX_MINIMIZE_EDGES {
-        return Err(MinimizeError::TooManyEdges {
-            count: graph.edges.len(),
-            max: MAX_MINIMIZE_EDGES,
-        });
+        return Err(MinimizeError::TooManyEdges { count: graph.edges.len(), max: MAX_MINIMIZE_EDGES });
     }
     let mut states = graph.states.iter();
     while let Some(state) = states.next() {
@@ -342,10 +335,9 @@ impl<'a> IndexedGraph<'a> {
             let end = u.checked_add(1).ok_or(INVALID_METADATA)?;
             advance(index.start.get_mut(end).ok_or(INVALID_METADATA)?)?;
             *index.target.get_mut(i).ok_or(INVALID_METADATA)? = match e.kind {
-                EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => Some(
-                    find_state_idx(graph.states, to)
-                        .ok_or(MinimizeError::InvalidEdgeTarget { from: e.from, to })?,
-                ),
+                EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => {
+                    Some(find_state_idx(graph.states, to).ok_or(MinimizeError::InvalidEdgeTarget { from: e.from, to })?)
+                }
                 EdgeKind::Done | EdgeKind::Fail | EdgeKind::Abandon => None,
             };
         }
@@ -405,7 +397,9 @@ impl<'a> IndexedGraph<'a> {
                     index.order.push(v).map_err(MinimizeError::states_full)?;
                 } else if *known != mask {
                     return Err(MinimizeError::HandleError(crate::graph::GraphError::HandleMaskConflict {
-                        state: graph.states.get(v).ok_or(INVALID_METADATA)?.id, a: *known, b: mask,
+                        state: graph.states.get(v).ok_or(INVALID_METADATA)?.id,
+                        a: *known,
+                        b: mask,
                     }));
                 }
             }
@@ -427,7 +421,8 @@ impl<'a> IndexedGraph<'a> {
     fn same_symbol(&self, i: usize, j: usize) -> Result<bool, MinimizeError> {
         let a = self.graph.edges.get(i).ok_or(INVALID_METADATA)?;
         let b = self.graph.edges.get(j).ok_or(INVALID_METADATA)?;
-        Ok(a.label == b.label && a.handle_op == b.handle_op
+        Ok(a.label == b.label
+            && a.handle_op == b.handle_op
             && match a.kind {
                 EdgeKind::Ask { .. } => matches!(b.kind, EdgeKind::Ask { .. }),
                 EdgeKind::CancelCleanup { .. } => matches!(b.kind, EdgeKind::CancelCleanup { .. }),
@@ -435,12 +430,7 @@ impl<'a> IndexedGraph<'a> {
             })
     }
 
-    fn same_signature(
-        &self,
-        u: usize,
-        v: usize,
-        classes: &[u16; MAX_GRAPH_STATES],
-    ) -> Result<bool, MinimizeError> {
+    fn same_signature(&self, u: usize, v: usize, classes: &[u16; MAX_GRAPH_STATES]) -> Result<bool, MinimizeError> {
         let observation = |s: usize| {
             Ok::<_, MinimizeError>((
                 self.graph.states.get(s).ok_or(INVALID_METADATA)?.loop_state,
@@ -452,7 +442,9 @@ impl<'a> IndexedGraph<'a> {
             return Ok(false);
         }
         let target_class = |i: usize| {
-            self.target.get(i).ok_or(INVALID_METADATA)?
+            self.target
+                .get(i)
+                .ok_or(INVALID_METADATA)?
                 .map(|t| classes.get(t).copied().ok_or(INVALID_METADATA))
                 .transpose()
         };

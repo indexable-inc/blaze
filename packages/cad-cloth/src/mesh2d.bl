@@ -296,8 +296,10 @@ pub fn build_cloth_mesh<'a>(
         SeamEaseFinding::Alloc(err) => Mesh2DError::Alloc(err),
         SeamEaseFinding::DuplicatePanel { panel } => Mesh2DError::DuplicatePanel { panel },
         SeamEaseFinding::InvalidEdge { panel, edge } => Mesh2DError::InvalidEdge { panel, edge },
-        SeamEaseFinding::MissingPanel { .. } | SeamEaseFinding::MissingEdge { .. }
-        | SeamEaseFinding::InvalidGeometry { .. } | SeamEaseFinding::SegmentCountMismatch { .. }
+        SeamEaseFinding::MissingPanel { .. }
+        | SeamEaseFinding::MissingEdge { .. }
+        | SeamEaseFinding::InvalidGeometry { .. }
+        | SeamEaseFinding::SegmentCountMismatch { .. }
         | SeamEaseFinding::ExcessiveEase { .. } => Mesh2DError::InvalidTopology,
     })?;
     let mut selected = Scratch::new(alloc);
@@ -334,20 +336,16 @@ pub fn build_cloth_mesh<'a>(
         let pb = resolve(seam.panel_b)?;
         let (Some(a), Some(b)) = (at(selected.as_slice(), pa)?, at(selected.as_slice(), pb)?) else { continue };
         let (pa_slice, pb_slice) = (at(&mesh.panels, a)?, at(&mesh.panels, b)?);
-        let (side_a, off_a, ea) = index.edge(pa, seam.edge_a)
-            .ok_or(Mesh2DError::MissingEdge { panel: seam.panel_a, edge: seam.edge_a })?;
-        let (side_b, off_b, eb) = index.edge(pb, seam.edge_b)
-            .ok_or(Mesh2DError::MissingEdge { panel: seam.panel_b, edge: seam.edge_b })?;
+        let (side_a, off_a, ea) =
+            index.edge(pa, seam.edge_a).ok_or(Mesh2DError::MissingEdge { panel: seam.panel_a, edge: seam.edge_a })?;
+        let (side_b, off_b, eb) =
+            index.edge(pb, seam.edge_b).ok_or(Mesh2DError::MissingEdge { panel: seam.panel_b, edge: seam.edge_b })?;
         let seam_idx = u32::try_from(seam_idx)?;
         if !seam.fold_angle_rad.is_finite() || !seam.topstitch_depth.as_m().is_finite() {
             return Err(Mesh2DError::InvalidInput { what: "seam fold or depth" });
         }
         if ea.segments != eb.segments {
-            return Err(Mesh2DError::SeamSegmentMismatch {
-                seam: seam.name,
-                segs_a: ea.segments,
-                segs_b: eb.segments,
-            });
+            return Err(Mesh2DError::SeamSegmentMismatch { seam: seam.name, segs_a: ea.segments, segs_b: eb.segments });
         }
         let segs = ea.segments;
         charge(segs, true)?;
@@ -375,14 +373,18 @@ pub fn build_cloth_mesh<'a>(
         let sub = resolve(ispec.sub_panel)?;
         let (Some(h), Some(s)) = (at(selected.as_slice(), host)?, at(selected.as_slice(), sub)?) else { continue };
         let (host_slice, sub_slice) = (at(&mesh.panels, h)?, at(&mesh.panels, s)?);
-        let (sub_side, sub_off, sub_edge) = index.edge(sub, ispec.sub_edge)
+        let (sub_side, sub_off, sub_edge) = index
+            .edge(sub, ispec.sub_edge)
             .ok_or(Mesh2DError::MissingEdge { panel: ispec.sub_panel, edge: ispec.sub_edge })?;
         let segs = sub_edge.segments;
         charge(segs, true)?;
         let depth_m = ispec.topstitch_depth.as_m();
         let off_m = ispec.normal_offset.as_m();
-        if !depth_m.is_finite() || !off_m.is_finite() || !ispec.fold_angle_rad.is_finite()
-            || [ispec.host_s0, ispec.host_s1, ispec.host_t0, ispec.host_t1].iter()
+        if !depth_m.is_finite()
+            || !off_m.is_finite()
+            || !ispec.fold_angle_rad.is_finite()
+            || [ispec.host_s0, ispec.host_s1, ispec.host_t0, ispec.host_t1]
+                .iter()
                 .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v))
         {
             return Err(Mesh2DError::InvalidInput { what: "internal stitch coordinates" });
@@ -396,7 +398,11 @@ pub fn build_cloth_mesh<'a>(
             let host_v = host_slice.grid_vertex(hi, hj);
             let sk = if ispec.reversed { segs - k } else { k };
             let sub_v = sub_slice.side_vertex(sub_side, sub_off + sk);
-            push_in(&mut mesh.internal_stitches, InternalStitch { host_vert: host_v, sub_vert: sub_v, normal_offset_m: off_m }, alloc)?;
+            push_in(
+                &mut mesh.internal_stitches,
+                InternalStitch { host_vert: host_v, sub_vert: sub_v, normal_offset_m: off_m },
+                alloc,
+            )?;
             if depth_m > 0.0 {
                 for v in [host_v, sub_v] {
                     let d = at_mut(&mut mesh.seam_depth_m, idx(v))?;
@@ -414,8 +420,8 @@ pub fn build_cloth_mesh<'a>(
         let panel = resolve(pin.panel)?;
         let Some(p) = at(selected.as_slice(), panel)? else { continue };
         let pslice = at(&mesh.panels, p)?;
-        let (side, off, edge) = index.edge(panel, pin.edge)
-            .ok_or(Mesh2DError::MissingEdge { panel: pin.panel, edge: pin.edge })?;
+        let (side, off, edge) =
+            index.edge(panel, pin.edge).ok_or(Mesh2DError::MissingEdge { panel: pin.panel, edge: pin.edge })?;
         if !(0.0..=1.0).contains(&pin.stiffness) {
             return Err(Mesh2DError::InvalidInput { what: "pin stiffness" });
         }
@@ -438,8 +444,8 @@ pub fn build_cloth_mesh<'a>(
         let panel = resolve(el.panel)?;
         let Some(p) = at(selected.as_slice(), panel)? else { continue };
         let pslice = at(&mesh.panels, p)?;
-        let (side, off, edge) = index.edge(panel, el.edge)
-            .ok_or(Mesh2DError::MissingEdge { panel: el.panel, edge: el.edge })?;
+        let (side, off, edge) =
+            index.edge(panel, el.edge).ok_or(Mesh2DError::MissingEdge { panel: el.panel, edge: el.edge })?;
         charge(edge.segments, false)?;
         for k in 0..edge.segments {
             let a = pslice.side_vertex(side, off + k);
@@ -597,33 +603,58 @@ impl ClothColumns {
     pub(crate) fn validate_topology(&self, patterns: &PatternSet<'_>) -> Result<(), Mesh2DError> {
         let n = self.pos.len();
         let m = self.triangles.len();
-        if n > MAX_ELEMENTS || m > MAX_ELEMENTS || self.seam_pairs.len() > MAX_ELEMENTS
+        if n > MAX_ELEMENTS
+            || m > MAX_ELEMENTS
+            || self.seam_pairs.len() > MAX_ELEMENTS
             || self.panels.len() > usize::from(u16::MAX) + 1
         {
             return Err(Mesh2DError::SizeOverflow);
         }
         let fabrics = patterns.get().fabrics.len();
-        if [self.init_pos.len(), self.normals.len(), self.rest_uv_m.len(), self.panel_st.len(),
-            self.vert_panel.len(), self.inv_mass.len(), self.vert_fabric.len(), self.weld_rep.len(),
-            self.seam_depth_m.len(), self.is_open_border.len()].iter().any(|&len| len != n)
-            || [self.tri_panel.len(), self.tri_fabric.len(), self.tri_dm_inv.len(),
-                self.tri_rest_area.len()].iter().any(|&len| len != m)
-            || self.panels.iter().any(|p| !p.valid_grid(n) || p.fabric_idx >= fabrics || p.fabric_idx > usize::from(u16::MAX)
-                || p.lining_fabric_idx.is_some_and(|f| f >= fabrics || f > usize::from(u16::MAX))
-                || !p.tri_start.checked_add(p.tri_count).is_some_and(|end| idx(end) <= m))
+        if [
+            self.init_pos.len(),
+            self.normals.len(),
+            self.rest_uv_m.len(),
+            self.panel_st.len(),
+            self.vert_panel.len(),
+            self.inv_mass.len(),
+            self.vert_fabric.len(),
+            self.weld_rep.len(),
+            self.seam_depth_m.len(),
+            self.is_open_border.len(),
+        ]
+        .iter()
+        .any(|&len| len != n)
+            || [self.tri_panel.len(), self.tri_fabric.len(), self.tri_dm_inv.len(), self.tri_rest_area.len()]
+                .iter()
+                .any(|&len| len != m)
+            || self.panels.iter().any(|p| {
+                !p.valid_grid(n)
+                    || p.fabric_idx >= fabrics
+                    || p.fabric_idx > usize::from(u16::MAX)
+                    || p.lining_fabric_idx.is_some_and(|f| f >= fabrics || f > usize::from(u16::MAX))
+                    || !p.tri_start.checked_add(p.tri_count).is_some_and(|end| idx(end) <= m)
+            })
             || self.vert_panel.iter().chain(self.tri_panel.iter()).any(|&p| usize::from(p) >= self.panels.len())
             || self.vert_fabric.iter().chain(self.tri_fabric.iter()).any(|&f| usize::from(f) >= fabrics)
             || self.weld_rep.iter().any(|&r| self.weld_rep.get(idx(r)) != Some(&r))
             || self.triangles.iter().any(|tri| tri.iter().any(|&v| idx(v) >= n))
-            || self.seam_pairs.iter().any(|p| idx(p.a) >= n || idx(p.b) >= n
-                || idx(p.seam_idx) >= patterns.get().seams.len())
+            || self
+                .seam_pairs
+                .iter()
+                .any(|p| idx(p.a) >= n || idx(p.b) >= n || idx(p.seam_idx) >= patterns.get().seams.len())
         {
             return Err(Mesh2DError::InvalidTopology);
         }
         Ok(())
     }
     /// Append rest data in triangle order and return each corner's mass contribution.
-    pub(crate) fn append_rest_triangle(&mut self, ti: usize, patterns: &PatternSet<'_>, alloc: Alloc<'_>) -> Result<f64, Mesh2DError> {
+    pub(crate) fn append_rest_triangle(
+        &mut self,
+        ti: usize,
+        patterns: &PatternSet<'_>,
+        alloc: Alloc<'_>,
+    ) -> Result<f64, Mesh2DError> {
         let [a, b, c] = at(&self.triangles, ti)?;
         let ua = at(&self.rest_uv_m, idx(a))?;
         let ub = at(&self.rest_uv_m, idx(b))?;
@@ -649,7 +680,11 @@ impl ClothColumns {
     }
 }
 
-fn compute_rest_mechanics(mesh: &mut ClothColumns, patterns: &PatternSet<'_>, alloc: Alloc<'_>) -> Result<(), Mesh2DError> {
+fn compute_rest_mechanics(
+    mesh: &mut ClothColumns,
+    patterns: &PatternSet<'_>,
+    alloc: Alloc<'_>,
+) -> Result<(), Mesh2DError> {
     for m in mesh.inv_mass.iter_mut() {
         *m = 0.0; // accumulate real mass first, then invert
     }
@@ -739,14 +774,16 @@ pub(crate) fn collect_half_edges<'s>(
 /// Yield only groups of exactly two in the sorted half-edge table.
 pub(crate) fn manifold_pairs(edges: &[HalfEdge]) -> impl Iterator<Item = (HalfEdge, HalfEdge)> + '_ {
     let mut rows = edges.iter().copied().peekable();
-    core::iter::from_fn(move || loop {
-        let first = rows.next()?;
-        let same = |edge: &HalfEdge| edge.lo == first.lo && edge.hi == first.hi;
-        let Some(second) = rows.next_if(same) else { continue };
-        if rows.next_if(same).is_none() {
-            return Some((first, second));
+    core::iter::from_fn(move || {
+        loop {
+            let first = rows.next()?;
+            let same = |edge: &HalfEdge| edge.lo == first.lo && edge.hi == first.hi;
+            let Some(second) = rows.next_if(same) else { continue };
+            if rows.next_if(same).is_none() {
+                return Some((first, second));
+            }
+            while rows.next_if(same).is_some() {}
         }
-        while rows.next_if(same).is_some() {}
     })
 }
 
@@ -791,7 +828,12 @@ pub fn rebuild_bending_hinges(mesh: &mut ClothMesh<'_>, patterns: &PatternSet<'_
     Ok(())
 }
 
-fn lookup_seam_fold_angle(folds: &[(u32, u32)], patterns: &PatternSet<'_>, lo: u32, hi: u32) -> Result<f64, Mesh2DError> {
+fn lookup_seam_fold_angle(
+    folds: &[(u32, u32)],
+    patterns: &PatternSet<'_>,
+    lo: u32,
+    hi: u32,
+) -> Result<f64, Mesh2DError> {
     let start = folds.partition_point(|&(v, _)| v < lo);
     for &(v, seam) in folds.iter().skip(start) {
         if v != lo {
@@ -820,7 +862,8 @@ fn checked_normals(mesh: &mut ClothColumns) -> Result<(), Mesh2DError> {
         *n = Vec3::ZERO;
     }
     let count = mesh.pos.len();
-    if mesh.normals.len() != count || mesh.weld_rep.len() != count
+    if mesh.normals.len() != count
+        || mesh.weld_rep.len() != count
         || mesh.weld_rep.iter().any(|&r| mesh.weld_rep.get(idx(r)) != Some(&r))
     {
         return Err(Mesh2DError::InvalidTopology);

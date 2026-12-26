@@ -23,7 +23,8 @@ const KIND_IDS: u8 = 3;
 
 /// Appends `rows` as a column of ids and returns the bytes written.
 /// Supply the allocator of `out` for both growth and scratch.
-pub fn encode_ids<const W: usize>(rows: &[[u8; W]], #[blaze::consumes] out: &mut Vec<u8>) -> Result<usize, EncError> using alloc: Alloc<'_> {
+pub fn encode_ids<const W: usize>(rows: &[[u8; W]], #[blaze::consumes] out: &mut Vec<u8>) -> Result<usize, EncError>
+using alloc: Alloc<'_> {
     let start = out.len();
     let Ok(width) = u8::try_from(W) else {
         return Err(EncError::TooLong { what: "an id's width", len: W });
@@ -35,9 +36,9 @@ pub fn encode_ids<const W: usize>(rows: &[[u8; W]], #[blaze::consumes] out: &mut
     }
     out.try_extend_from_slice(&[KIND_IDS, width])?;
     out.try_extend_from_slice(&len32(dict.distinct(), "an id column's table")?.to_le_bytes())?;
-    let bytes = W.checked_mul(dict.distinct()).ok_or(EncError::TooLong {
-        what: "an id column's table bytes", len: usize::MAX,
-    })?;
+    let bytes = W
+        .checked_mul(dict.distinct())
+        .ok_or(EncError::TooLong { what: "an id column's table bytes", len: usize::MAX })?;
     out.try_reserve(bytes)?;
     for id in dict.values() {
         out.try_extend_from_slice(id)?;
@@ -76,24 +77,28 @@ impl<'a, const W: usize> IdView<'a, W> {
         // Zero-width ids have one possible value and no payload. The byte
         // length alone cannot distinguish one such id from an empty table.
         let table: &'a [[u8; W]] = if W != 0 {
-            blaze_own::pod::cast_slice::<u8, [u8; W]>(table)
-                .map_err(|cause| EncError::Table { what: "id table", at: 6, cause })?
+            blaze_own::pod::cast_slice::<u8, [u8; W]>(table).map_err(|cause| EncError::Table {
+                what: "id table",
+                at: 6,
+                cause,
+            })?
         } else if distinct == 0 {
             &[]
         } else if distinct == 1 {
-            core::slice::from_ref(super::array_at::<W>(table, 0).ok_or(EncError::Corrupt {
-                what: "a missing zero-width id", at: 6,
-            })?)
+            core::slice::from_ref(
+                super::array_at::<W>(table, 0).ok_or(EncError::Corrupt { what: "a missing zero-width id", at: 6 })?,
+            )
         } else {
             return Err(EncError::Corrupt { what: "multiple distinct zero-width ids", at: 2 });
         };
-        let encoded = bytes.get(table_end..).ok_or(EncError::Corrupt {
-            what: "missing id codes", at: table_end,
-        })?;
+        let encoded = bytes.get(table_end..).ok_or(EncError::Corrupt { what: "missing id codes", at: table_end })?;
         let codes = IntView::open_record(encoded).map_err(|e| match e {
             EncError::Corrupt { what, at } => EncError::Corrupt { what, at: at.saturating_add(table_end) },
             EncError::Table { what, at, cause } => EncError::Table { what, at: at.saturating_add(table_end), cause },
-            other @ (EncError::Alloc(_) | EncError::TooLong { .. } | EncError::AddressSpace { .. } | EncError::Buffer { .. }) => other,
+            other @ (EncError::Alloc(_)
+            | EncError::TooLong { .. }
+            | EncError::AddressSpace { .. }
+            | EncError::Buffer { .. }) => other,
         })?;
         codes.check_codes(distinct, table_end)?;
         Ok(IdView { table, codes })

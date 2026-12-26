@@ -24,12 +24,11 @@ use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
 use blaze_sniff::{FileCategory, SniffResult, sniff_file};
 
-pub use blaze_html::{ColorScheme, TextAlign};
 pub use crate::highlight::{CodeLine, CodeSpan, TokenKind, highlight_code};
 pub use crate::markdown::{
-    MdAlertKind, MdBlock, MdSpan, MdStyle, MdTable, parse_html_document, parse_markdown,
-    parse_markdown_with_scheme,
+    MdAlertKind, MdBlock, MdSpan, MdStyle, MdTable, parse_html_document, parse_markdown, parse_markdown_with_scheme,
 };
+pub use blaze_html::{ColorScheme, TextAlign};
 
 /// Limits guarding preview parsing & rendering against huge files (rule 18: bounded progress).
 #[derive(Clone, Copy, Debug)]
@@ -41,12 +40,7 @@ pub struct PreviewLimits {
 }
 
 impl PreviewLimits {
-    pub const SHIPPED: Self = Self {
-        max_rows: 48,
-        max_cols: 6,
-        max_lines: 64,
-        max_cell_chars: 64,
-    };
+    pub const SHIPPED: Self = Self { max_rows: 48, max_cols: 6, max_lines: 64, max_cell_chars: 64 };
 }
 
 /// Structured tabular preview (used for `uv.lock`, `Cargo.lock`, `blaze.lock`, CSV, JSON arrays).
@@ -74,18 +68,9 @@ pub struct PreviewKv {
 pub enum PreviewBody {
     Table(PreviewTable),
     KeyValues(PreviewKv),
-    Markdown {
-        blocks: Vec<MdBlock>,
-        truncated: bool,
-    },
-    Code {
-        lang: &'static str,
-        lines: Vec<CodeLine>,
-        truncated: bool,
-    },
-    Summary {
-        pairs: Vec<(String, String)>,
-    },
+    Markdown { blocks: Vec<MdBlock>, truncated: bool },
+    Code { lang: &'static str, lines: Vec<CodeLine>, truncated: bool },
+    Summary { pairs: Vec<(String, String)> },
 }
 
 /// Complete preview document combining `blaze-sniff` analysis + best display representation.
@@ -150,10 +135,8 @@ fn append_owned<T: for<'a> DropWith<Alloc<'a>>>(
     Ok(())
 }
 
-fn append_row(
-    rows: &mut Vec<Vec<String>>,
-    #[blaze::consumes] row: Vec<String>,
-) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+fn append_row(rows: &mut Vec<Vec<String>>, #[blaze::consumes] row: Vec<String>) -> Result<(), AllocFailure>
+using alloc: Alloc<'_> {
     if let Err(refused) = rows.try_push(row) {
         refused.value.drop_with_alloc_elems(alloc);
         return Err(refused.why);
@@ -173,8 +156,7 @@ fn append_pair(
 
 /// Keep the allocator's refusal across fmt::Write's opaque error boundary.
 fn formatted(write: impl FnOnce(&mut dyn fmt::Write) -> fmt::Result) -> Result<String, AllocFailure>
-    using alloc: Alloc<'_>
-{
+using alloc: Alloc<'_> {
     struct Sink<'s, 'a> {
         text: &'s mut String,
         alloc: Alloc<'a>,
@@ -204,12 +186,8 @@ fn formatted(write: impl FnOnce(&mut dyn fmt::Write) -> fmt::Result) -> Result<S
 /// Build the richest structured preview for the supplied file bytes.
 /// Preserve complete blocks or lines on allocation failure. If a structured
 /// table or summary cannot be built, report a truncated allocation diagnostic.
-pub fn build_preview(
-    name: &str,
-    bytes: &[u8],
-    total_file_size: u64,
-    limits: PreviewLimits,
-) -> PreviewDoc using alloc: Alloc<'_> {
+pub fn build_preview(name: &str, bytes: &[u8], total_file_size: u64, limits: PreviewLimits) -> PreviewDoc
+using alloc: Alloc<'_> {
     let sniff = sniff_file(name, bytes);
     match try_build_preview(sniff, bytes, total_file_size, limits) {
         Ok(doc) => doc,
@@ -299,11 +277,7 @@ fn try_build_preview(
     // 3. Lockfiles (`uv.lock`, `Cargo.lock`, `blaze.lock`) -> crisp package table!
     if matches!(sniff.label, "Cargo lock" | "uv lock" | "Blaze lock") {
         if let Some(tbl) = preview_lockfile_packages(sniff.label, text, truncated, limits)? {
-            return Ok(PreviewDoc {
-                sniff,
-                file_size: total_file_size,
-                body: PreviewBody::Table(tbl),
-            });
+            return Ok(PreviewDoc { sniff, file_size: total_file_size, body: PreviewBody::Table(tbl) });
         }
     }
 
@@ -312,27 +286,21 @@ fn try_build_preview(
     if matches!(sniff.label, "CSV" | "TSV") && !truncated {
         let sep = if sniff.label == "TSV" { b'\t' } else { b',' };
         if let Some(tbl) = preview_delimited(sniff.label, text, sep, limits)? {
-            return Ok(PreviewDoc {
-                sniff,
-                file_size: total_file_size,
-                body: PreviewBody::Table(tbl),
-            });
+            return Ok(PreviewDoc { sniff, file_size: total_file_size, body: PreviewBody::Table(tbl) });
         }
     }
 
     // 5. TOML manifests (`Cargo.toml`, `pyproject.toml`, `.clippy.toml`, `*.toml`) -> structured view!
-    if matches!(
-        sniff.label,
-        "Cargo manifest" | "Python proj" | "TOML" | "Clippy config" | "Rustfmt config"
-    ) && !truncated {
+    if matches!(sniff.label, "Cargo manifest" | "Python proj" | "TOML" | "Clippy config" | "Rustfmt config")
+        && !truncated
+    {
         if let Some(body) = preview_toml(sniff.label, text, limits)? {
             return Ok(PreviewDoc { sniff, file_size: total_file_size, body });
         }
     }
 
     // 6. JSON / `package.json` / `flake.lock` -> structured table or key-value view!
-    if matches!(sniff.label, "JSON" | "Node manifest" | "TS config" | "Nix lock")
-        && !truncated {
+    if matches!(sniff.label, "JSON" | "Node manifest" | "TS config" | "Nix lock") && !truncated {
         if let Some(body) = preview_json(sniff.label, text, limits)? {
             return Ok(PreviewDoc { sniff, file_size: total_file_size, body });
         }
@@ -341,11 +309,7 @@ fn try_build_preview(
     // 7. JSONL -> tabular rows if objects share keys!
     if sniff.label == "JSONL" && !truncated {
         if let Some(tbl) = preview_jsonl(text, limits)? {
-            return Ok(PreviewDoc {
-                sniff,
-                file_size: total_file_size,
-                body: PreviewBody::Table(tbl),
-            });
+            return Ok(PreviewDoc { sniff, file_size: total_file_size, body: PreviewBody::Table(tbl) });
         }
     }
 
@@ -391,11 +355,13 @@ fn preview_lockfile_packages(
     let mut flush = |name: &mut Option<&str>,
                      ver: &mut Option<&str>,
                      src: &mut Option<&str>,
-                     rows: &mut Vec<Vec<String>>| -> Result<(), AllocFailure> {
+                     rows: &mut Vec<Vec<String>>|
+     -> Result<(), AllocFailure> {
         if let Some(n) = name.take() {
             total = total.saturating_add(1);
             if rows.len() < limits.max_rows {
-                let mut row = LinearGuard::new(Vec::<String>::try_with_capacity(3)?, |v| v.drop_with_alloc_elems(alloc));
+                let mut row =
+                    LinearGuard::new(Vec::<String>::try_with_capacity(3)?, |v| v.drop_with_alloc_elems(alloc));
                 let src_short = short_source(src.unwrap_or("workspace"));
                 for cell in [n, ver.unwrap_or("—"), src_short].iter().take(limits.max_cols) {
                     append_owned(&mut row, display_cell(cell, limits.max_cell_chars)?)?;
@@ -504,8 +470,7 @@ fn delimited_field(text: &str, sep: u8) -> Option<(&str, &str, bool, bool)> {
             }
         }
     } else {
-        let end = text.bytes().position(|b| b == sep || matches!(b, b'\r' | b'\n' | b'"'))
-            .unwrap_or(text.len());
+        let end = text.bytes().position(|b| b == sep || matches!(b, b'\r' | b'\n' | b'"')).unwrap_or(text.len());
         (text.get(..end)?.trim(), text.get(end..)?)
     };
     if let Some(next) = tail.strip_prefix(char::from(sep)) {
@@ -592,11 +557,8 @@ fn preview_delimited(
     }))
 }
 
-fn preview_toml(
-    label: &str,
-    text: &str,
-    limits: PreviewLimits,
-) -> Result<Option<PreviewBody>, AllocFailure> using alloc: Alloc<'_> {
+fn preview_toml(label: &str, text: &str, limits: PreviewLimits) -> Result<Option<PreviewBody>, AllocFailure>
+using alloc: Alloc<'_> {
     // Borrow the parsed fields only for the duration of the document brand.
     // Only displayed cells need owned strings.
     let parsed = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::SHIPPED, alloc, |doc| {
@@ -604,9 +566,7 @@ fn preview_toml(
             label,
             doc.root(),
             limits,
-            |item| item.is_table().then(|| {
-                (item.len(), item.children().map(|child| (child.key(), child)))
-            }),
+            |item| item.is_table().then(|| (item.len(), item.children().map(|child| (child.key(), child)))),
             |item, width| format_toml_item(item, width),
         )
     });
@@ -622,7 +582,8 @@ fn preview_toml(
     }
 }
 
-fn format_toml_item(item: blaze_toml::Item<'_, '_, '_>, max_chars: usize) -> Result<String, AllocFailure> using alloc: Alloc<'_> {
+fn format_toml_item(item: blaze_toml::Item<'_, '_, '_>, max_chars: usize) -> Result<String, AllocFailure>
+using alloc: Alloc<'_> {
     use blaze_toml::Kind;
 
     let value = match item.kind() {
@@ -663,21 +624,16 @@ fn format_toml_item(item: blaze_toml::Item<'_, '_, '_>, max_chars: usize) -> Res
     Ok(LinearGuard::dismiss(value))
 }
 
-fn preview_json(
-    label: &str,
-    text: &str,
-    limits: PreviewLimits,
-) -> Result<Option<PreviewBody>, AllocFailure> using alloc: Alloc<'_> {
+fn preview_json(label: &str, text: &str, limits: PreviewLimits) -> Result<Option<PreviewBody>, AllocFailure>
+using alloc: Alloc<'_> {
     let Ok(val) = blaze_json::read_in(text.as_bytes(), blaze_json::Limits::SHIPPED, alloc) else {
         return Ok(None);
     };
     preview_data_value(label, &val, limits)
 }
 
-fn preview_jsonl(
-    text: &str,
-    limits: PreviewLimits,
-) -> Result<Option<PreviewTable>, AllocFailure> using alloc: Alloc<'_> {
+fn preview_jsonl(text: &str, limits: PreviewLimits) -> Result<Option<PreviewTable>, AllocFailure> using alloc: Alloc<'_>
+{
     let mut headers = LinearGuard::new(Vec::<String>::new(), |v| v.drop_with_alloc_elems(alloc));
     let mut rows = LinearGuard::new(Vec::<Vec<String>>::new(), |v| {
         v.drop_with_fn(alloc, |row| row.drop_with_alloc_elems(alloc));
@@ -688,9 +644,7 @@ fn preview_jsonl(
         if t.is_empty() {
             continue;
         }
-        let Ok(DataValue::Map(ref map)) =
-            blaze_json::read_in(t.as_bytes(), blaze_json::Limits::SHIPPED, alloc)
-        else {
+        let Ok(DataValue::Map(ref map)) = blaze_json::read_in(t.as_bytes(), blaze_json::Limits::SHIPPED, alloc) else {
             // Preserve the complete source when a line isn't a JSON object.
             return Ok(None);
         };
@@ -782,8 +736,12 @@ fn preview_data_value(
             },
             |value, width| format_compact_value(value, width),
         ),
-        DataValue::Null | DataValue::Bool(_) | DataValue::Int(_)
-        | DataValue::Float(_) | DataValue::Text(_) | DataValue::Bytes(_) => Ok(None),
+        DataValue::Null
+        | DataValue::Bool(_)
+        | DataValue::Int(_)
+        | DataValue::Float(_)
+        | DataValue::Text(_)
+        | DataValue::Bytes(_) => Ok(None),
     }
 }
 
@@ -811,13 +769,16 @@ fn preview_map<'k, V: Copy, I: Iterator<Item = (&'k str, V)>>(
             {
                 let title = LinearGuard::new(String::try_from_str(key)?, |s| s.drop_with(alloc));
                 let subtitle = formatted(|out| write!(out, "{total_rows} entries"))?;
-                let mut next = LinearGuard::new(PreviewTable {
-                    title: LinearGuard::dismiss(title),
-                    subtitle,
-                    headers: Vec::new(),
-                    rows: Vec::new(),
-                    total_rows,
-                }, |t| t.drop_with(alloc));
+                let mut next = LinearGuard::new(
+                    PreviewTable {
+                        title: LinearGuard::dismiss(title),
+                        subtitle,
+                        headers: Vec::new(),
+                        rows: Vec::new(),
+                        total_rows,
+                    },
+                    |t| t.drop_with(alloc),
+                );
                 let first = if key == "nodes" { "input" } else { "dependency" };
                 append_owned(&mut next.headers, String::try_from_str(first)?)?;
                 append_owned(&mut next.headers, String::try_from_str("spec")?)?;
@@ -851,7 +812,8 @@ fn preview_map<'k, V: Copy, I: Iterator<Item = (&'k str, V)>>(
     })))
 }
 
-fn format_compact_value(val: &DataValue<Alloc<'_>>, max_chars: usize) -> Result<String, AllocFailure> using alloc: Alloc<'_> {
+fn format_compact_value(val: &DataValue<Alloc<'_>>, max_chars: usize) -> Result<String, AllocFailure>
+using alloc: Alloc<'_> {
     let s = match val {
         DataValue::Null => String::try_from_str("null"),
         DataValue::Bool(b) => String::try_from_str(if *b { "true" } else { "false" }),

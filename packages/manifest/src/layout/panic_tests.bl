@@ -20,8 +20,16 @@ fn read(text: &str, profile: BuiltinProfile) -> Result<ProfilePanic, PanicError<
 #[test]
 fn release_aborts_dev_unwinds() {
     let text = "[package]\nname = \"p\"\n\n[profile.release]\npanic = \"abort\"\n";
-    assert_eq!(read(text, BuiltinProfile::Release).ok(), Some(ProfilePanic::Abort), "release writes `panic = \"abort\"`");
-    assert_eq!(read(text, BuiltinProfile::Dev).ok(), Some(ProfilePanic::Unwind), "dev writes no `panic`: Rust's rule, unwind");
+    assert_eq!(
+        read(text, BuiltinProfile::Release).ok(),
+        Some(ProfilePanic::Abort),
+        "release writes `panic = \"abort\"`"
+    );
+    assert_eq!(
+        read(text, BuiltinProfile::Dev).ok(),
+        Some(ProfilePanic::Unwind),
+        "dev writes no `panic`: Rust's rule, unwind"
+    );
 }
 
 #[test]
@@ -36,18 +44,27 @@ fn bad_values_are_refused_by_name() {
     match read("[profile.release]\npanic = \"Abort\"\n", BuiltinProfile::Release) {
         Err(error @ PanicError::Unknown { .. }) => {
             let said = alloc::format!("{error}");
-            assert!(said.contains("Cargo.toml") && said.contains("profile.release.panic") && said.contains("\"Abort\""), "names file, profile, value: {said}");
+            assert!(
+                said.contains("Cargo.toml") && said.contains("profile.release.panic") && said.contains("\"Abort\""),
+                "names file, profile, value: {said}"
+            );
         }
         other => panic!("`panic = \"Abort\"` (the value is case-sensitive) must be refused as Unknown: {other:?}"),
     }
-    assert!(matches!(read("[profile.dev]\npanic = \"immediate-abort\"\n", BuiltinProfile::Dev), Err(PanicError::ImmediateAbort { profile: "dev", .. })));
+    assert!(matches!(
+        read("[profile.dev]\npanic = \"immediate-abort\"\n", BuiltinProfile::Dev),
+        Err(PanicError::ImmediateAbort { profile: "dev", .. })
+    ));
     assert!(matches!(read("[profile.dev]\npanic = true\n", BuiltinProfile::Dev), Err(PanicError::Layout(_))));
 }
 
 #[test]
 fn root_inherits_and_package_panic_are_refused() {
     let inherits = "[profile.dev]\npanic = \"abort\"\n\n[profile.release]\ninherits = \"dev\"\n";
-    assert!(matches!(read(inherits, BuiltinProfile::Release), Err(PanicError::InheritsInRoot { profile: "release", .. })));
+    assert!(matches!(
+        read(inherits, BuiltinProfile::Release),
+        Err(PanicError::InheritsInRoot { profile: "release", .. })
+    ));
     let package = "[profile.dev.package.serde]\npanic = \"abort\"\n";
     match read(package, BuiltinProfile::Dev) {
         Err(PanicError::InPackageOverride { package, .. }) => assert_eq!(package.as_str(), "serde"),

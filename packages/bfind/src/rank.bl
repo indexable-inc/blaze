@@ -4,16 +4,14 @@
 //! Pure `#![no_std]`, `#![blaze::limit(io)]`, zero `unsafe`, explicit allocators.
 //! 100% deterministic output: identical tie-breaking independent of parallel walk order.
 
-use blaze_int::Int as _;
 use bfind_expr::GuardedVec;
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
+use blaze_int::Int as _;
 use blaze_own::{AllocFailure, DropWith, FixedVec, LinearGuard, SharedAlloc, String as OwnString};
 use blaze_search::graph::{EntityGraph, MAX_COCHANGE_GROUP, authority_boost};
 use blaze_search::model::{DocId, Edge, EdgeKind};
 use blaze_search::normalize::{ScriptKind, dominant_script, for_each_token};
-use blaze_search::signals::{
-    DEFAULT_FRECENCY_HALF_LIFE_MS, DEFAULT_NAVBOOST_HALF_LIFE_MS, SignalLedger,
-};
+use blaze_search::signals::{DEFAULT_FRECENCY_HALF_LIFE_MS, DEFAULT_NAVBOOST_HALF_LIFE_MS, SignalLedger};
 
 use crate::ignore::FileClass;
 use crate::query::{MAX_TERMS, Query};
@@ -105,9 +103,7 @@ impl PathMatchSummary {
                     continue;
                 }
                 let sm = match_parent(seg);
-                if sm.kind > best_parent.kind
-                    || (sm.kind == best_parent.kind && sm.coverage > best_parent.coverage)
-                {
+                if sm.kind > best_parent.kind || (sm.kind == best_parent.kind && sm.coverage > best_parent.coverage) {
                     best_parent = sm;
                 }
             }
@@ -197,11 +193,7 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
     // Content-only hits must also respect path exclusions.
     for ex in query.excludes.iter() {
         if has_term_simd(rel_bytes, ex, case_sensitive) {
-            let ex_bytes = if case_sensitive || ex.is_compound_ident {
-                ex.bytes_raw()
-            } else {
-                ex.bytes_lower()
-            };
+            let ex_bytes = if case_sensitive || ex.is_compound_ident { ex.bytes_raw() } else { ex.bytes_lower() };
             let m = match_name_term_cased(rel_path, ex_bytes, case_sensitive, false);
             if m.kind >= MatchKind::ExactToken {
                 summary.excluded = true;
@@ -219,16 +211,10 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
         if (candidate_term_mask & (1u64 << ti)) == 0 {
             continue;
         }
-        let term_bytes = if case_sensitive || term.is_compound_ident {
-            term.bytes_raw()
-        } else {
-            term.bytes_lower()
-        };
+        let term_bytes = if case_sensitive || term.is_compound_ident { term.bytes_raw() } else { term.bytes_lower() };
         let bm = match_name_term_cased(basename, term_bytes, case_sensitive, allow_fuzzy);
 
-        summary.record_term(ti, term, bm, parent, |seg| {
-            match_name_term_cased(seg, term_bytes, case_sensitive, false)
-        });
+        summary.record_term(ti, term, bm, parent, |seg| match_name_term_cased(seg, term_bytes, case_sensitive, false));
     }
 
     // Check quoted phrases on path / basename (literal or identifier-style token sequence such as
@@ -329,16 +315,12 @@ fn match_segment_cross_script(seg: &str, stem: &str, needle: &str, is_cjk: bool)
             }
         } else if tok.len() > needle.len() && tok.starts_with(needle) {
             let cov = (needle.len().round_to::<f32>() / tok.len().round_to::<f32>()).clamp(0.1, 1.0);
-            if best.kind < MatchKind::PrefixToken
-                || (best.kind == MatchKind::PrefixToken && cov > best.coverage)
-            {
+            if best.kind < MatchKind::PrefixToken || (best.kind == MatchKind::PrefixToken && cov > best.coverage) {
                 best = TokenMatch { kind: MatchKind::PrefixToken, coverage: cov };
             }
         } else if tok.len() > needle.len() && tok.contains(needle) {
             let cov = (needle.len().round_to::<f32>() / tok.len().round_to::<f32>()).clamp(0.1, 1.0);
-            if best.kind < MatchKind::Substring
-                || (best.kind == MatchKind::Substring && cov > best.coverage)
-            {
+            if best.kind < MatchKind::Substring || (best.kind == MatchKind::Substring && cov > best.coverage) {
                 best = TokenMatch { kind: MatchKind::Substring, coverage: cov };
             }
         }
@@ -598,19 +580,14 @@ pub fn rank_and_diversify_with_signals<'a>(
     }
 
     let sig_clauses = f32::from(query.significant_clause_count().max(1));
-    let now_ms = if signals.now_ms > 0 {
-        signals.now_ms
-    } else {
-        cfg.now_secs.saturating_mul(1000)
-    };
+    let now_ms = if signals.now_ms > 0 { signals.now_ms } else { cfg.now_secs.saturating_mul(1000) };
 
     let has_ledger = signals.ledger.is_some_and(|l| !l.is_empty());
 
     let mut scored = GuardedVec::try_with_capacity_in(candidates.len().min(4096), alloc)?;
 
     for cand in candidates.into_iter() {
-        let mut score_res =
-            score_one(&cand, query, &idf_exact, &idf_any, avg_dl, sig_clauses, cfg.now_secs);
+        let mut score_res = score_one(&cand, query, &idf_exact, &idf_any, avg_dl, sig_clauses, cfg.now_secs);
         let (frecency, navboost_vote) = if has_ledger {
             let doc_id = doc_id_for_rel_path(signals.root_prefix, cand.rel_path.as_str());
             compute_behavioral_signals(signals, doc_id, now_ms)
@@ -659,29 +636,25 @@ pub fn rank_and_diversify_with_signals<'a>(
 
         let lexical = score_res.score;
         let prelim_total = combine_signal_total(lexical, frecency, navboost_vote, 0.0, 0.0);
-        let breakdown = ScoreBreakdown {
-            lexical,
-            frecency,
-            navboost_vote,
-            authority: 0.0,
-            rrf: 0.0,
-            total: prelim_total,
-        };
+        let breakdown =
+            ScoreBreakdown { lexical, frecency, navboost_vote, authority: 0.0, rrf: 0.0, total: prelim_total };
 
-        scored.try_push(RankedHit {
-            kind: cand.kind,
-            rel_path: cand.rel_path,
-            project_bucket,
-            canonical_stem: stem,
-            depth: cand.depth,
-            file_size: cand.file_size,
-            score: prelim_total,
-            breakdown,
-            script,
-            tags: score_res.tags,
-            snippets,
-            folded_similar: 0,
-        }).map_err(|e| e.why)?;
+        scored
+            .try_push(RankedHit {
+                kind: cand.kind,
+                rel_path: cand.rel_path,
+                project_bucket,
+                canonical_stem: stem,
+                depth: cand.depth,
+                file_size: cand.file_size,
+                score: prelim_total,
+                breakdown,
+                script,
+                tags: score_res.tags,
+                snippets,
+                folded_similar: 0,
+            })
+            .map_err(|e| e.why)?;
     }
 
     // Fuse `blaze_search::graph::EntityGraph` PageRank authority (directory/project hubs + git co-change)!
@@ -701,11 +674,7 @@ pub fn fuse_branches_rrf<'a>(
     alloc: SharedAlloc<'a>,
 ) -> Result<SearchOutcome<'a>, AllocFailure> {
     let k = if rrf_k.is_finite() && rrf_k > 0.0 { rrf_k } else { 60.0 };
-    let now_ms = if signals.now_ms > 0 {
-        signals.now_ms
-    } else {
-        cfg.now_secs.saturating_mul(1000)
-    };
+    let now_ms = if signals.now_ms > 0 { signals.now_ms } else { cfg.now_secs.saturating_mul(1000) };
 
     // Deduplicate hits across branches by `(is_dir, rel_path)` preserving best metadata/snippets.
     let mut index_by_key: Map<(bool, &str), usize, FixedState, SharedAlloc<'a>> =
@@ -736,12 +705,14 @@ pub fn fuse_branches_rrf<'a>(
                     let already = slot.snippets.iter().any(|s| s.line_no == snip.line_no);
                     if !already {
                         let text = OwnString::try_from_str_in(snip.text.as_str(), alloc)?;
-                        slot.snippets.try_push(Snippet {
-                            line_no: snip.line_no,
-                            text,
-                            distinct_clauses: snip.distinct_clauses,
-                            has_phrase: snip.has_phrase,
-                        }).map_err(|e| e.why)?;
+                        slot.snippets
+                            .try_push(Snippet {
+                                line_no: snip.line_no,
+                                text,
+                                distinct_clauses: snip.distinct_clauses,
+                                has_phrase: snip.has_phrase,
+                            })
+                            .map_err(|e| e.why)?;
                     }
                 }
             } else {
@@ -763,14 +734,7 @@ pub fn fuse_branches_rrf<'a>(
         let (frecency, navboost_vote) = compute_behavioral_signals(signals, doc_id, now_ms);
         let rrf = hit.breakdown.rrf;
         let total = combine_signal_total(lexical_norm, frecency, navboost_vote, 0.0, rrf);
-        hit.breakdown = ScoreBreakdown {
-            lexical: lexical_norm,
-            frecency,
-            navboost_vote,
-            authority: 0.0,
-            rrf,
-            total,
-        };
+        hit.breakdown = ScoreBreakdown { lexical: lexical_norm, frecency, navboost_vote, authority: 0.0, rrf, total };
         hit.score = total;
     }
 
@@ -808,13 +772,7 @@ fn compute_behavioral_signals(signals: &RankSignals<'_>, doc_id: DocId, now_ms: 
 }
 
 #[inline]
-fn combine_signal_total(
-    lexical: f32,
-    frecency: f32,
-    navboost_vote: f32,
-    authority: f32,
-    rrf: f32,
-) -> f32 {
+fn combine_signal_total(lexical: f32, frecency: f32, navboost_vote: f32, authority: f32, rrf: f32) -> f32 {
     let raw = lexical + frecency + navboost_vote + authority + rrf;
     if raw > 0.0 {
         raw
@@ -875,28 +833,13 @@ fn apply_graph_authority<'a>(
         if !parent.is_empty() {
             if let Some(&dir_idx) = dir_to_idx.get(&parent) {
                 if dir_idx != idx {
-                    graph.add_edge(Edge {
-                        src,
-                        dst: DocId(dir_idx),
-                        kind: EdgeKind::Parent,
-                        weight: 1.0,
-                    });
+                    graph.add_edge(Edge { src, dst: DocId(dir_idx), kind: EdgeKind::Parent, weight: 1.0 });
                 }
             }
             if let Some(&hub_idx) = parent_hub.get(&parent) {
                 if hub_idx != idx {
-                    graph.add_edge(Edge {
-                        src,
-                        dst: DocId(hub_idx),
-                        kind: EdgeKind::Reference,
-                        weight: 0.4,
-                    });
-                    graph.add_edge(Edge {
-                        src: DocId(hub_idx),
-                        dst: src,
-                        kind: EdgeKind::Reference,
-                        weight: 0.4,
-                    });
+                    graph.add_edge(Edge { src, dst: DocId(hub_idx), kind: EdgeKind::Reference, weight: 0.4 });
+                    graph.add_edge(Edge { src: DocId(hub_idx), dst: src, kind: EdgeKind::Reference, weight: 0.4 });
                 }
             } else {
                 parent_hub.try_get_or_insert_with(&parent, |key| (*key, idx))?;
@@ -905,12 +848,7 @@ fn apply_graph_authority<'a>(
         if !hit.project_bucket.is_empty() && hit.project_bucket.as_str() != "." {
             if let Some(&proj_idx) = dir_to_idx.get(&hit.project_bucket.as_str()) {
                 if proj_idx != idx {
-                    graph.add_edge(Edge {
-                        src,
-                        dst: DocId(proj_idx),
-                        kind: EdgeKind::Parent,
-                        weight: 0.75,
-                    });
+                    graph.add_edge(Edge { src, dst: DocId(proj_idx), kind: EdgeKind::Parent, weight: 0.75 });
                 }
             }
         }
@@ -1039,11 +977,7 @@ fn diversify_ranked_hits<'a>(
         }
 
         let sc = stem_shown.get(&hit.canonical_stem.as_str()).copied().unwrap_or(0);
-        let stem_cap = if hit.tags.prefix_only {
-            cfg.max_per_prefix_stem
-        } else {
-            cfg.max_per_exact_stem
-        };
+        let stem_cap = if hit.tags.prefix_only { cfg.max_per_prefix_stem } else { cfg.max_per_exact_stem };
         let pc = proj_shown.get(&hit.project_bucket.as_str()).copied().unwrap_or(0);
 
         if top_results.len() < cfg.display_limit {
@@ -1086,24 +1020,23 @@ fn diversify_ranked_hits<'a>(
         if omitted > 0 {
             let shown = stem_shown.get(stem).copied().unwrap_or(0);
             let label = OwnString::try_from_str_in(stem, alloc)?;
-            folded_clusters.try_push(FoldedCluster {
-                label,
-                kind: ClusterKind::Stem,
-                omitted_count: omitted,
-                shown_count: shown,
-            }).map_err(|e| e.why)?;
+            folded_clusters
+                .try_push(FoldedCluster { label, kind: ClusterKind::Stem, omitted_count: omitted, shown_count: shown })
+                .map_err(|e| e.why)?;
         }
     }
     for (proj, &omitted) in proj_omitted.iter() {
         if omitted > 0 {
             let shown = proj_shown.get(proj).copied().unwrap_or(0);
             let label = OwnString::try_from_str_in(proj, alloc)?;
-            folded_clusters.try_push(FoldedCluster {
-                label,
-                kind: ClusterKind::Project,
-                omitted_count: omitted,
-                shown_count: shown,
-            }).map_err(|e| e.why)?;
+            folded_clusters
+                .try_push(FoldedCluster {
+                    label,
+                    kind: ClusterKind::Project,
+                    omitted_count: omitted,
+                    shown_count: shown,
+                })
+                .map_err(|e| e.why)?;
         }
     }
     folded_clusters.as_mut_slice().sort_unstable_by(|a, b| {
@@ -1114,13 +1047,7 @@ fn diversify_ranked_hits<'a>(
     });
 
     drop((dir_stem_counts, stem_shown, stem_omitted, proj_shown, proj_omitted, stem_first_idx));
-    Ok(SearchOutcome {
-        top_dirs,
-        top_results,
-        all_ranked: scored,
-        folded_clusters,
-        total_projects,
-    })
+    Ok(SearchOutcome { top_dirs, top_results, all_ranked: scored, folded_clusters, total_projects })
 }
 
 struct ScoreResult {
@@ -1179,11 +1106,8 @@ fn score_one(
         let field_raw = pm.basename_weight * 3.2 * bh.name + pm.parent_weight * 1.15 * bh.path;
         // Multi-term / multi-alternative reinforcement in the same basename (e.g. `insta-story`
         // matching BOTH `insta` and `story` in `insta|story|stories`!).
-        let multi_term_bonus = if pm.distinct_basename_terms >= 2 {
-            1.0 + 0.65 * f32::from(pm.distinct_basename_terms - 1)
-        } else {
-            1.0
-        };
+        let multi_term_bonus =
+            if pm.distinct_basename_terms >= 2 { 1.0 + 0.65 * f32::from(pm.distinct_basename_terms - 1) } else { 1.0 };
         path_score = field_raw * mean_idf * multi_term_bonus;
 
         // Directory & shallow project prioritization (Andrew's #1 insight!).
@@ -1215,9 +1139,8 @@ fn score_one(
         let b = 0.75f32;
         let dl_norm = 1.0 - b + b * (c.doc_len_approx.round_to::<f32>() / avg_dl);
 
-        for ((hits, term), (&exact, &any)) in c.term_hits.iter()
-            .zip(query.terms.iter())
-            .zip(idf_exact.iter().zip(idf_any))
+        for ((hits, term), (&exact, &any)) in
+            c.term_hits.iter().zip(query.terms.iter()).zip(idf_exact.iter().zip(idf_any))
         {
             if hits.total() == 0 {
                 continue;
@@ -1328,11 +1251,7 @@ pub fn ln_f32(x: f32) -> f32 {
     }
     // Shift even the smallest subnormal into the normal range before
     // reconstructing the implicit leading bit of the significand.
-    let (bits, bias) = if x < f32::MIN_POSITIVE {
-        ((x * 8_388_608.0).to_bits(), 127 + 23)
-    } else {
-        (x.to_bits(), 127)
-    };
+    let (bits, bias) = if x < f32::MIN_POSITIVE { ((x * 8_388_608.0).to_bits(), 127 + 23) } else { (x.to_bits(), 127) };
     let [exponent, ..] = (bits >> 23).to_le_bytes();
     let exp = i16::from(exponent) - bias;
     // Normalize mantissa m into [1.0, 2.0).
@@ -1360,12 +1279,14 @@ fn clone_hit<'a>(hit: &RankedHit<'a>, alloc: SharedAlloc<'a>) -> Result<RankedHi
     let mut snippets = GuardedVec::new_in(alloc);
     for s in hit.snippets.iter() {
         let t = OwnString::try_from_str_in(s.text.as_str(), alloc)?;
-        snippets.try_push(Snippet {
-            line_no: s.line_no,
-            text: t,
-            distinct_clauses: s.distinct_clauses,
-            has_phrase: s.has_phrase,
-        }).map_err(|e| e.why)?;
+        snippets
+            .try_push(Snippet {
+                line_no: s.line_no,
+                text: t,
+                distinct_clauses: s.distinct_clauses,
+                has_phrase: s.has_phrase,
+            })
+            .map_err(|e| e.why)?;
     }
     Ok(RankedHit {
         kind: hit.kind,

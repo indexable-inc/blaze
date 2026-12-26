@@ -7,11 +7,7 @@ pub mod reader;
 /// How long a text is for the reader, in its own unit.
 pub type Count = fn(&str) -> usize;
 
-pub type View(
-    pub budget: usize,
-    pub count: Count,
-    told: Vec<problems::Key>,
-)
+pub type View(pub budget: usize, pub count: Count, told: Vec<problems::Key>)
 
 #[derive(Debug, PartialEq)]
 pub type Reply(
@@ -62,7 +58,8 @@ fn escape(input: &[u8]) -> String {
         for ch in chunk.valid().chars() {
             if ch == '\\' {
                 out.push_str("\\\\");
-            } else if ch != '\n' && (ch.is_control() || matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+            } else if ch != '\n' && (ch.is_control() || matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            {
                 out.extend(ch.escape_default());
             } else {
                 out.push(ch);
@@ -93,7 +90,13 @@ fn bordered(label: &str, data: &str) -> String {
 fn fixes(options: &[blaze_session::Fix]) -> String {
     let mut lines = Vec::new();
     for (i, fix) in options.iter().enumerate() {
-        lines.push(format!("accept({}) {} ({} left, {} new)", i.saturating_add(1), line(&fix.says), fix.leaves, fix.adds));
+        lines.push(format!(
+            "accept({}) {} ({} left, {} new)",
+            i.saturating_add(1),
+            line(&fix.says),
+            fix.leaves,
+            fix.adds
+        ));
         for edit in &fix.edits {
             lines.push(bordered(&place(&edit.at), &escape(edit.new.as_bytes())));
         }
@@ -110,18 +113,29 @@ type Parts(
 )
 
 impl Parts {
-    fn collect(events: &[blaze_session::Event], budget: usize,
-        sample: &dyn Fn(&str, &blaze_session::Ask) -> blaze_session::Sample) -> Self {
+    fn collect(
+        events: &[blaze_session::Event],
+        budget: usize,
+        sample: &dyn Fn(&str, &blaze_session::Ask) -> blaze_session::Sample,
+    ) -> Self {
         let mut parts = Self {
             cell: events.first().map_or(0, |e| e.cell),
-            required: Vec::new(), actions: Vec::new(), output: Vec::new(), values: Vec::new(),
+            required: Vec::new(),
+            actions: Vec::new(),
+            output: Vec::new(),
+            values: Vec::new(),
         };
         let mut events = events.iter().peekable();
         while let Some(event) = events.next() {
             match &event.what {
                 blaze_session::What::Started { .. } | blaze_session::What::Problem(_) => {}
                 blaze_session::What::Compiled(program) => {
-                    parts.actions.push(format!("{} {} {} bytes", line(&program.digest), line(&program.target), program.size_bytes));
+                    parts.actions.push(format!(
+                        "{} {} {} bytes",
+                        line(&program.digest),
+                        line(&program.target),
+                        program.size_bytes
+                    ));
                 }
                 blaze_session::What::Edited { behavior, edit } => {
                     let label = format!("did: {} {}", line(behavior), place(&edit.at));
@@ -140,8 +154,9 @@ impl Parts {
                     // A session can split a character or a fence across events.
                     let mut data = bytes.clone();
                     while let Some(next) = events.peek() {
-                        let blaze_session::What::Output { stream: s, at: offset, bytes: more } = &next.what
-                            else { break };
+                        let blaze_session::What::Output { stream: s, at: offset, bytes: more } = &next.what else {
+                            break
+                        };
                         if s != stream || at.checked_add(data.len() as u64) != Some(*offset) {
                             break;
                         }
@@ -152,21 +167,30 @@ impl Parts {
                 }
                 blaze_session::What::Value { name, sample: start, .. } => {
                     let ask = blaze_session::Ask {
-                        path: Vec::new(), skip: 0, items: budget.min(u32::MAX as usize) as u32,
-                        text: budget.saturating_mul(4).min(u32::MAX as usize) as u32, depth: 8,
+                        path: Vec::new(),
+                        skip: 0,
+                        items: budget.min(u32::MAX as usize) as u32,
+                        text: budget.saturating_mul(4).min(u32::MAX as usize) as u32,
+                        depth: 8,
                     };
                     let expand = match start {
                         blaze_session::Sample::Deeper { .. } => true,
-                        blaze_session::Sample::List { items, len: Some(len) } =>
-                            items.len() < budget && (items.len() as u64) < len,
-                        blaze_session::Sample::Text { start, len } =>
-                            start.len() < ask.text as usize && (start.len() as u64) < len,
-                        blaze_session::Sample::Bytes { start, len } =>
-                            start.len() < ask.text as usize && (start.len() as u64) < len,
-                        blaze_session::Sample::InvalidStep |
-                        blaze_session::Sample::Unit | blaze_session::Sample::Bool(_) |
-                        blaze_session::Sample::Number(_) | blaze_session::Sample::Opaque { .. } |
-                        blaze_session::Sample::Record { .. } | blaze_session::Sample::List { len: None, .. } => false,
+                        blaze_session::Sample::List { items, len: Some(len) } => {
+                            items.len() < budget && (items.len() as u64) < len
+                        }
+                        blaze_session::Sample::Text { start, len } => {
+                            start.len() < ask.text as usize && (start.len() as u64) < len
+                        }
+                        blaze_session::Sample::Bytes { start, len } => {
+                            start.len() < ask.text as usize && (start.len() as u64) < len
+                        }
+                        blaze_session::Sample::InvalidStep
+                        | blaze_session::Sample::Unit
+                        | blaze_session::Sample::Bool(_)
+                        | blaze_session::Sample::Number(_)
+                        | blaze_session::Sample::Opaque { .. }
+                        | blaze_session::Sample::Record { .. }
+                        | blaze_session::Sample::List { len: None, .. } => false,
                     };
                     let value = if expand { sample(name, &ask) } else { start.clone() };
                     parts.values.push((line(name), value));
@@ -208,14 +232,25 @@ impl View {
 
     /// A complete cell reports a fresh set of diagnostics, possibly empty.
     /// A stopped or crashed cell can't establish that a problem is gone.
-    pub fn show(mut self, events: &[blaze_session::Event],
+    pub fn show(
+        mut self,
+        events: &[blaze_session::Event],
         sample: &dyn Fn(&str, &blaze_session::Ask) -> blaze_session::Sample,
-        files: &dyn Fn(&str) -> Option<String>) -> Reply {
+        files: &dyn Fn(&str) -> Option<String>,
+    ) -> Reply {
         let mut parts = Parts::collect(events, self.budget, sample);
-        let complete = events.iter().any(|e| matches!(&e.what,
-            blaze_session::What::Ended { how: blaze_session::Ending::Done |
-                blaze_session::Ending::Refused | blaze_session::Ending::Panicked { .. } |
-                blaze_session::Ending::Failed { .. }, .. }));
+        let complete = events.iter().any(|e| {
+            matches!(
+                &e.what,
+                blaze_session::What::Ended {
+                    how: blaze_session::Ending::Done
+                        | blaze_session::Ending::Refused
+                        | blaze_session::Ending::Panicked { .. }
+                        | blaze_session::Ending::Failed { .. },
+                    ..
+                }
+            )
+        });
         let previous = if complete { self.told.as_slice() } else { &[] };
         let report = problems::compare(events, previous, files);
         let first = parts.actions.len();
@@ -270,7 +305,11 @@ fn largest(limit: usize, fits: &dyn Fn(usize) -> bool) -> usize {
     let mut hi = limit;
     while lo < hi {
         let mid = lo.saturating_add(hi.saturating_sub(lo).div_ceil(2));
-        if fits(mid) { lo = mid; } else { hi = mid.saturating_sub(1); }
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
     }
     lo
 }

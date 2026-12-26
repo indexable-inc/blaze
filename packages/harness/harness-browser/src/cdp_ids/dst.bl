@@ -78,8 +78,11 @@ fn id_of(text: &str) -> Result<Value<TestHeap>, std::string::String> {
 }
 
 fn cdp_error(id: &Value<TestHeap>) -> Text {
-    let id = blaze_json::to_string_in(id, WriteOptions::COMPACT, TestHeap).unwrap_or_else(|_| String::from_str_in("null", TestHeap));
-    blaze_text::text_in(TestHeap, |out| out.str("{\"error\":{\"code\":-32000,\"message\":\"refused\"},\"id\":").str(&id).str("}"))
+    let id = blaze_json::to_string_in(id, WriteOptions::COMPACT, TestHeap)
+        .unwrap_or_else(|_| String::from_str_in("null", TestHeap));
+    blaze_text::text_in(TestHeap, |out| {
+        out.str("{\"error\":{\"code\":-32000,\"message\":\"refused\"},\"id\":").str(&id).str("}")
+    })
 }
 
 impl World {
@@ -103,7 +106,9 @@ impl World {
     fn to_conn(&mut self, conn: usize, msg: Text) -> Result<(), &'static str> {
         if self.host_conns.contains(&conn) {
             let c = self.conns.get_mut(conn).ok_or("unknown connection")?;
-            with alloc = heap().alloc() { c.inbox.push_back(msg); }
+            with alloc = heap().alloc() {
+                c.inbox.push_back(msg);
+            }
         }
         Ok(())
     }
@@ -112,7 +117,8 @@ impl World {
     fn open(&mut self, slot: usize) -> Result<(), std::string::String> {
         self.next_view += 1;
         let view = self.next_view;
-        let text = self.ids.host_request(view, HostAsk::TargetInfo, "Target.getTargetInfo", Value::Map(Map::new_in(TestHeap)));
+        let text =
+            self.ids.host_request(view, HostAsk::TargetInfo, "Target.getTargetInfo", Value::Map(Map::new_in(TestHeap)));
         self.views[slot] = (view, OwnedVec::new_in(TestHeap));
         match text {
             Ok(t) => {
@@ -131,7 +137,10 @@ impl World {
         let view = self.views[slot].0;
         for a in self.ids.forget_view(view).iter() {
             if let Asker::Conn { conn, id } = *a {
-                self.to_conn(usize::try_from(conn).map_err(|error| format!("connection {conn}: {error}"))?, cdp_error(&id.value()))?;
+                self.to_conn(
+                    usize::try_from(conn).map_err(|error| format!("connection {conn}: {error}"))?,
+                    cdp_error(&id.value()),
+                )?;
             }
         }
         self.open(slot)
@@ -140,7 +149,12 @@ impl World {
     fn connect(&mut self) {
         if self.conns.len() < 4 {
             self.host_conns.insert(self.conns.len());
-            self.conns.push(Conn { live: true, next_client: 1, asked: BTreeMap::new_in(TestHeap), inbox: cap::VecDeque::new() });
+            self.conns.push(Conn {
+                live: true,
+                next_client: 1,
+                asked: BTreeMap::new_in(TestHeap),
+                inbox: cap::VecDeque::new(),
+            });
         }
     }
 
@@ -154,14 +168,18 @@ impl World {
         let text = blaze_text::text_in(TestHeap, |out| {
             out.str("{\"id\":").int(id).str(",\"method\":\"Runtime.evaluate\",\"params\":{\"t\":").int(token).str("}}")
         });
-        with alloc = heap().alloc() { self.ui.push_back(Cmd::Kernel { conn, view: self.views[slot].0, text }); }
+        with alloc = heap().alloc() {
+            self.ui.push_back(Cmd::Kernel { conn, view: self.views[slot].0, text });
+        }
     }
 
     fn drop_conn(&mut self, conn: usize) {
         let Some(c) = self.conns.get_mut(conn).filter(|c| c.live) else { return };
         c.live = false;
         c.asked = BTreeMap::new_in(TestHeap);
-        with alloc = heap().alloc() { self.ui.push_back(Cmd::Dropped { conn }); }
+        with alloc = heap().alloc() {
+            self.ui.push_back(Cmd::Dropped { conn });
+        }
     }
 
     /// The UI thread handles one command.
@@ -181,7 +199,11 @@ impl World {
                     self.to_conn(conn, cdp_error(&id))?;
                     return Ok(());
                 };
-                match self.ids.outgoing(view, u64::try_from(conn).map_err(|error| format!("connection {conn}: {error}"))?, &text) {
+                match self.ids.outgoing(
+                    view,
+                    u64::try_from(conn).map_err(|error| format!("connection {conn}: {error}"))?,
+                    &text,
+                ) {
                     Ok((id, sent)) => {
                         let v = json(&sent)?;
                         if v.get("id").and_then(Value::as_i64) != Some(i64::from(id)) {
@@ -209,14 +231,22 @@ impl World {
         let (id, token) = reqs.remove_shift(pick % reqs.len()).ok_or("chosen request is missing")?;
         let view = *view;
         let text = match token {
-            Some(t) => blaze_text::text_in(TestHeap, |out| out.str("{\"id\":").int(id).str(",\"result\":{\"t\":").int(t).str("}}")),
-            None => blaze_text::text_in(TestHeap, |out| out.str("{\"id\":").int(id).str(",\"result\":{\"targetInfo\":{\"targetId\":\"T\"}}}")),
+            Some(t) => blaze_text::text_in(TestHeap, |out| {
+                out.str("{\"id\":").int(id).str(",\"result\":{\"t\":").int(t).str("}}")
+            }),
+            None => blaze_text::text_in(TestHeap, |out| {
+                out.str("{\"id\":").int(id).str(",\"result\":{\"targetInfo\":{\"targetId\":\"T\"}}}")
+            }),
         };
         match self.ids.incoming(view, text.as_bytes()).map_err(|e| Shown(e).to_string())? {
-            Incoming::Answer { asker: Asker::Conn { conn, .. }, message, .. } => self.to_conn(usize::try_from(conn).map_err(|error| format!("connection {conn}: {error}"))?, message)?,
+            Incoming::Answer { asker: Asker::Conn { conn, .. }, message, .. } => {
+                self.to_conn(usize::try_from(conn).map_err(|error| format!("connection {conn}: {error}"))?, message)?
+            }
             Incoming::Answer { asker: Asker::Host(_), message, .. } => {
                 if token.is_some() {
-                    return Err(format!("view {view}'s answer to a connection's request {id} was taken as the host's own: {message}"));
+                    return Err(format!(
+                        "view {view}'s answer to a connection's request {id} was taken as the host's own: {message}"
+                    ));
                 }
             }
             Incoming::Event => return Err(format!("an answer {text} was taken for an event")),
@@ -231,13 +261,20 @@ impl World {
         let Some(c) = self.conns.get_mut(conn).filter(|c| c.live) else { return Ok(()) };
         let Some(msg) = c.inbox.pop_front() else { return Ok(()) };
         let v = json(&msg).map_err(|e| format!("connection {conn} read {msg}: {e}"))?;
-        let id = v.get("id").and_then(Value::as_i64).ok_or_else(|| format!("connection {conn} read an answer with no id: {msg}"))?;
+        let id = v
+            .get("id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| format!("connection {conn} read an answer with no id: {msg}"))?;
         let Some(token) = c.asked.remove(&id) else {
-            return Err(format!("connection {conn} got {msg}, an answer to id {id}, which it has not asked or already had answered"));
+            return Err(format!(
+                "connection {conn} got {msg}, an answer to id {id}, which it has not asked or already had answered"
+            ));
         };
         let got = v.get("result").and_then(|r| r.get("t")).and_then(Value::as_u64);
         if v.get("error").is_none() && got != Some(token) {
-            return Err(format!("connection {conn} got {msg} for its request {id}, which carried token {token}: another request's answer"));
+            return Err(format!(
+                "connection {conn} got {msg} for its request {id}, which carried token {token}: another request's answer"
+            ));
         }
         Ok(())
     }
@@ -248,7 +285,9 @@ impl World {
         match op % 9 {
             0 => Ok(self.connect()),
             1 | 2 => Ok(self.send(conn, slot)),
-            3 => Ok(if b % 3 == 0 { self.drop_conn(conn) }),
+            3 => Ok(if b % 3 == 0 {
+                self.drop_conn(conn)
+            }),
             4 | 5 => self.drain(),
             6 => self.answer(slot, usize::from(a)),
             7 => if a % 5 == 0 { self.close(slot) } else { Ok(()) },
@@ -306,7 +345,8 @@ fn plan(tape: &Tape) -> std::vec::Vec<(u8, u8, u8)> {
 #[test]
 fn every_cdp_answer_reaches_only_its_asker_once_and_every_live_request_is_answered() {
     blaze_sim::check(Config::DEFAULT, |tape| {
-        let ops = tape.vec(0..=150, "ops", |tape| (tape.int::<u8>("op"), tape.int::<u8>("conn"), tape.int::<u8>("view")));
+        let ops =
+            tape.vec(0..=150, "ops", |tape| (tape.int::<u8>("op"), tape.int::<u8>("conn"), tape.int::<u8>("view")));
         run(&ops, false)
     });
 }
@@ -319,5 +359,7 @@ fn seeded_plans_pass() {
 /// Any error of a planted run counts as the catch, as the seed loop this replaced accepted any.
 #[test]
 fn the_oracle_catches_a_dropped_connections_ids_freed_at_once() {
-    blaze_sim::control(Config::cases(CONTROL_SEEDS), false, true, "", |tape, plant| run(&plan(tape), plant).map_err(Broke::Oracle));
+    blaze_sim::control(Config::cases(CONTROL_SEEDS), false, true, "", |tape, plant| {
+        run(&plan(tape), plant).map_err(Broke::Oracle)
+    });
 }

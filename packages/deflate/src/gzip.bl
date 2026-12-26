@@ -131,25 +131,23 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedGzipDecoder<A, P> {
             self.header_crc.update(&[byte]);
         }
         self.head = match self.head {
-            Head::Fixed { have } => {
-                match have {
-                    0 => {
-                        self.id1 = byte;
-                        Head::Fixed { have: 1 }
-                    }
-                    1 if (self.id1, byte) != (0x1f, 0x8b) => {
-                        return Err(Why::GzipMagic { id1: self.id1, id2: byte });
-                    }
-                    2 if byte != 8 => return Err(Why::GzipMethod(byte)),
-                    3 if byte & RESERVED != 0 => return Err(Why::GzipFlags(byte)),
-                    3 => {
-                        self.flags = byte;
-                        Head::Fixed { have: 4 }
-                    }
-                    9 => self.next_part(Head::Fixed { have }),
-                    _ => Head::Fixed { have: have + 1 },
+            Head::Fixed { have } => match have {
+                0 => {
+                    self.id1 = byte;
+                    Head::Fixed { have: 1 }
                 }
-            }
+                1 if (self.id1, byte) != (0x1f, 0x8b) => {
+                    return Err(Why::GzipMagic { id1: self.id1, id2: byte });
+                }
+                2 if byte != 8 => return Err(Why::GzipMethod(byte)),
+                3 if byte & RESERVED != 0 => return Err(Why::GzipFlags(byte)),
+                3 => {
+                    self.flags = byte;
+                    Head::Fixed { have: 4 }
+                }
+                9 => self.next_part(Head::Fixed { have }),
+                _ => Head::Fixed { have: have + 1 },
+            },
             Head::ExtraLen { have: 0, .. } => Head::ExtraLen { have: 1, len: u16::from(byte) },
             Head::ExtraLen { len, .. } => {
                 let len = len | u16::from(byte) << 8;
@@ -207,8 +205,8 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedGzipDecoder<A, P> {
             let before = out.len();
             let rest = input.get(at..).ok_or_else(|| Error::new(Format::Gzip, self.taken, Why::Truncated))?;
             let fed = self.inflate.feed(rest, out).map_err(|e| e.framed(Format::Gzip, self.header_len))?;
-            let appended = out.as_slice().get(before..)
-                .ok_or_else(|| Error::new(Format::Gzip, self.taken, Why::Truncated))?;
+            let appended =
+                out.as_slice().get(before..).ok_or_else(|| Error::new(Format::Gzip, self.taken, Why::Truncated))?;
             self.crc.update(appended);
             at += fed.consumed;
             if fed.done {
@@ -249,10 +247,13 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedGzipDecoder<A, P> {
         match self.head {
             Head::Done => Ok(()),
             Head::Failed(error) => Err(error),
-            Head::Fixed { .. } | Head::ExtraLen { .. } | Head::Extra { .. } | Head::Name
-            | Head::Comment | Head::Crc { .. } | Head::Body => {
-                Err(Error::new(Format::Gzip, self.taken, Why::Truncated))
-            }
+            Head::Fixed { .. }
+            | Head::ExtraLen { .. }
+            | Head::Extra { .. }
+            | Head::Name
+            | Head::Comment
+            | Head::Crc { .. }
+            | Head::Body => Err(Error::new(Format::Gzip, self.taken, Why::Truncated)),
         }
     }
 
@@ -294,7 +295,12 @@ impl<A: Allocator> GzipEncoder<A> {
         self.process(&[], out, true)
     }
 
-    pub(crate) fn process<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>, last: bool) -> Result<(), DeflateError> {
+    pub(crate) fn process<B: Allocator>(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8, B>,
+        last: bool,
+    ) -> Result<(), DeflateError> {
         if self.head == Begun::No {
             let xfl = match self.level {
                 Level::Fast => 4,

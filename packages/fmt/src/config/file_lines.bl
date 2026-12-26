@@ -4,11 +4,11 @@
 
 use crate::iter::IterExt;
 use core::alloc::Allocator;
+use core::{cmp, fmt, iter, str};
 use std::alloc::Global;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
-use core::{cmp, fmt, iter, str};
 
 use blaze_data::{Cursor, FromValue, ShapeError};
 
@@ -93,19 +93,14 @@ impl Range {
     }
 
     fn contains(self, other: Range) -> bool {
-        if other.is_empty() {
-            true
-        } else {
-            !self.is_empty() && self.lo <= other.lo && self.hi >= other.hi
-        }
+        if other.is_empty() { true } else { !self.is_empty() && self.lo <= other.lo && self.hi >= other.hi }
     }
 
     fn intersects(self, other: Range) -> bool {
         if self.is_empty() || other.is_empty() {
             false
         } else {
-            (self.lo <= other.hi && other.hi <= self.hi)
-                || (other.lo <= self.hi && self.hi <= other.hi)
+            (self.lo <= other.hi && other.hi <= self.hi) || (other.lo <= self.hi && self.hi <= other.hi)
         }
     }
 
@@ -121,10 +116,7 @@ impl Range {
     /// intersect; returns `None` otherwise.
     fn merge(self, other: Range) -> Option<Range> {
         if self.adjacent_to(other) || self.intersects(other) {
-            Some(Range::new(
-                cmp::min(self.lo, other.lo),
-                cmp::max(self.hi, other.hi),
-            ))
+            Some(Range::new(cmp::min(self.lo, other.lo), cmp::max(self.hi, other.hi)))
         } else {
             None
         }
@@ -197,16 +189,13 @@ impl FileLines {
     /// or after `lo` can contain the query or begin its first intersection.
     fn candidate(&self, file_name: &FileName, lo: usize) -> Option<Range> {
         let map = self.0.as_ref()?;
-        let ranges = map
-            .get(file_name)
-            .or_else(|| map.get(&canonicalize_path_string(file_name)?))?;
+        let ranges = map.get(file_name).or_else(|| map.get(&canonicalize_path_string(file_name)?))?;
         ranges.get(ranges.partition_point(|r| r.hi < lo)).copied()
     }
 
     /// Returns `true` if any lines in `range` are in `self`.
     pub(crate) fn intersects(&self, range: &LineRange) -> bool {
-        self.is_all() || self.candidate(&range.file_name(), range.lo)
-            .is_some_and(|r| r.intersects(Range::from(range)))
+        self.is_all() || self.candidate(&range.file_name(), range.lo).is_some_and(|r| r.intersects(Range::from(range)))
     }
 
     /// Returns `true` if `line` from `file_name` is in `self`.
@@ -217,8 +206,8 @@ impl FileLines {
     /// Returns `true` if all the lines between `lo` and `hi` from `file_name` are in `self`.
     pub(crate) fn contains_range(&self, file_name: &FileName, lo: usize, hi: usize) -> bool {
         let query = Range::new(lo, hi);
-        self.is_all() || self.candidate(file_name, if query.is_empty() { 0 } else { lo })
-            .is_some_and(|r| r.contains(query))
+        self.is_all()
+            || self.candidate(file_name, if query.is_empty() { 0 } else { lo }).is_some_and(|r| r.contains(query))
     }
 }
 
@@ -267,8 +256,7 @@ impl str::FromStr for FileLines {
         // The crate's allocator is still the global one (config/mod.bl reads rustfmt.toml in
         // it too); `FromStr` has no allocator to take.
         let v: Vec<JsonSpan> =
-            blaze_json::from_slice_in(s.as_bytes(), blaze_json::Limits::SHIPPED, Global)
-                .map_err(FileLinesError::Json)?;
+            blaze_json::from_slice_in(s.as_bytes(), blaze_json::Limits::SHIPPED, Global).map_err(FileLinesError::Json)?;
         let mut m = HashMap::new();
         for js in v {
             let (s, r) = JsonSpan::into_tuple(js)?;
@@ -311,8 +299,7 @@ impl<A: Allocator + Clone> FromValue<A> for JsonSpan {
 impl JsonSpan {
     fn into_tuple(self) -> Result<(FileName, Range), FileLinesError> {
         let (lo, hi) = self.range;
-        let canonical = canonicalize_path_string(&self.file)
-            .ok_or(FileLinesError::CannotCanonicalize(self.file))?;
+        let canonical = canonicalize_path_string(&self.file).ok_or(FileLinesError::CannotCanonicalize(self.file))?;
         Ok((canonical, Range::new(lo, hi)))
     }
 }

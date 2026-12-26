@@ -154,11 +154,7 @@ fn check_user(user: &[u8]) -> Result<(), AuthError> {
 /// Writes the client-first-message, `n,,n=<user>,r=<nonce>`, with `=` and `,` in the user
 /// escaped (`=3D`, `=2C`). Its bare part (after `n,,`) is what [`client_final`] takes.
 #[blaze::limit(block, suspend, positions, state)]
-pub fn client_first<A: Allocator>(
-    user: &[u8],
-    nonce: &[u8],
-    out: &mut Vec<u8, A>,
-) -> Result<(), AuthError> {
+pub fn client_first<A: Allocator>(user: &[u8], nonce: &[u8], out: &mut Vec<u8, A>) -> Result<(), AuthError> {
     let head = b"n,,n=";
     let separator = b",r=";
     check_nonce(nonce)?;
@@ -202,10 +198,7 @@ pub struct ServerFirst<'a> {
 /// Reads `r=<nonce>,s=<salt>,i=<iterations>`. A mandatory extension (`m=`) or any attribute
 /// after the count is refused: none is spoken here, and none is ignored.
 #[blaze::limit(alloc, block, suspend, positions, state)]
-pub fn server_first<'a>(
-    message: &'a [u8],
-    client_nonce: &[u8],
-) -> Result<ServerFirst<'a>, AuthError> {
+pub fn server_first<'a>(message: &'a [u8], client_nonce: &[u8]) -> Result<ServerFirst<'a>, AuthError> {
     check_nonce(client_nonce)?;
     if message.len() > SERVER_MOST {
         return Err(AuthError::ServerFirst { what: "exceeds the startup packet limit" });
@@ -234,13 +227,10 @@ pub fn server_first<'a>(
         Ok(len) if len > 0 => len,
         Ok(_) => return Err(AuthError::ServerFirst { what: "has an empty salt" }),
         Err(_) => {
-            return Err(AuthError::ServerFirst {
-                what: "has a salt that is not base64 of at most 128 bytes",
-            });
+            return Err(AuthError::ServerFirst { what: "has a salt that is not base64 of at most 128 bytes" });
         }
     };
-    if count.is_empty() || count.len() > COUNT_DIGITS_MOST || !count.iter().all(u8::is_ascii_digit)
-    {
+    if count.is_empty() || count.len() > COUNT_DIGITS_MOST || !count.iter().all(u8::is_ascii_digit) {
         return Err(AuthError::ServerFirst { what: "has an iteration count that is not a number" });
     }
     if count.len() > 1 && count.first() == Some(&b'0') {
@@ -284,9 +274,7 @@ pub fn client_final<A: Allocator>(
         .ok_or(AuthError::ClientFirst { what: "does not match the client nonce" })?;
     check_user(user)?;
     if user.contains(&b',')
-        || user.split(|&b| b == b'=').skip(1).any(|part| {
-            !part.starts_with(b"2C") && !part.starts_with(b"3D")
-        })
+        || user.split(|&b| b == b'=').skip(1).any(|part| !part.starts_with(b"2C") && !part.starts_with(b"3D"))
     {
         return Err(AuthError::ClientFirst { what: "has an incorrectly escaped username" });
     }
@@ -299,9 +287,10 @@ pub fn client_final<A: Allocator>(
         return Err(AuthError::ClientFinal { what: "exceeds the startup packet limit" });
     }
     out.try_reserve(additional).map_err(|_| AuthError::OutputCapacity { additional })?;
-    let salt = first.salt.get(..first.salt_len).ok_or(AuthError::ServerFirst {
-        what: "has a salt longer than the decoded salt buffer",
-    })?;
+    let salt = first
+        .salt
+        .get(..first.salt_len)
+        .ok_or(AuthError::ServerFirst { what: "has a salt longer than the decoded salt buffer" })?;
     let salted = pbkdf2(password, salt, first.iterations);
     let salted_mac = Hmac::new(&salted);
     let client_key = salted_mac.mac(&[b"Client Key"]);
@@ -309,8 +298,7 @@ pub fn client_final<A: Allocator>(
     let server_key = salted_mac.mac(&[b"Server Key"]);
 
     // `biws` is base64 of the GS2 header `n,,`.
-    let auth_message: [&[u8]; 6] =
-        [client_first_bare, b",", server_first_message, b",", head, first.nonce];
+    let auth_message: [&[u8]; 6] = [client_first_bare, b",", server_first_message, b",", head, first.nonce];
     let client_signature = Hmac::new(&stored_key).mac(&auth_message);
     let server_signature = Hmac::new(&server_key).mac(&auth_message);
     let mut proof = client_key;
@@ -337,7 +325,9 @@ pub fn server_final(message: &[u8], expected: &[u8; 32]) -> Result<(), AuthError
     }
     let signature = match message {
         [b'e', b'=', reason @ ..] => {
-            if reason.is_empty() || reason.contains(&0) || reason.contains(&b',')
+            if reason.is_empty()
+                || reason.contains(&0)
+                || reason.contains(&b',')
                 || core::str::from_utf8(reason).is_err()
             {
                 return Err(AuthError::ServerFinal { what: "has an invalid error attribute" });
@@ -355,9 +345,7 @@ pub fn server_final(message: &[u8], expected: &[u8; 32]) -> Result<(), AuthError
     match STANDARD.decode_into(signature, &mut got) {
         Ok(DIGEST_BYTES) => {}
         Ok(_) | Err(_) => {
-            return Err(AuthError::ServerFinal {
-                what: "has a verifier that is not base64 of 32 bytes",
-            });
+            return Err(AuthError::ServerFinal { what: "has a verifier that is not base64 of 32 bytes" });
         }
     }
     // Compared without an early exit, though the signature is not a secret the client holds.
@@ -392,10 +380,7 @@ mod tests {
         let mut out = Vec::new();
         let server = b"r=ab,s=YQ==,i=1";
         for bare in [b"n=,r=x".as_slice(), b"n=un,escaped,r=a", b"n==,r=a", b"n=\0,r=a"] {
-            assert!(matches!(
-                client_final(b"p", bare, server, b"a", &mut out),
-                Err(AuthError::ClientFirst { .. })
-            ));
+            assert!(matches!(client_final(b"p", bare, server, b"a", &mut out), Err(AuthError::ClientFirst { .. })));
         }
         assert_eq!(
             client_final(b"p\0", b"n=,r=a", server, b"a", &mut out),
@@ -404,10 +389,7 @@ mod tests {
         let mut large = b"r=".to_vec();
         large.resize(SERVER_MOST - 20, b'a');
         large.extend_from_slice(b",s=YQ==,i=1");
-        assert!(matches!(
-            client_final(b"p", b"n=,r=a", &large, b"a", &mut out),
-            Err(AuthError::ClientFinal { .. })
-        ));
+        assert!(matches!(client_final(b"p", b"n=,r=a", &large, b"a", &mut out), Err(AuthError::ClientFinal { .. })));
         assert!(out.is_empty());
     }
 

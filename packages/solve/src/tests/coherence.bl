@@ -76,8 +76,11 @@ fn gat_lifetimes_share_the_items_arity_with_type_and_const_slots() -> Result<(),
             assoc: &[ImplAssoc { trait_item: Def(2), value, own_generics, is_default: false }],
             portable: Portable {
                 nodes: &[
-                    TyKind::Bool, TyKind::ReParam(0), TyKind::ReParam(1),
-                    TyKind::Param(0), TyKind::ConstParam(1),
+                    TyKind::Bool,
+                    TyKind::ReParam(0),
+                    TyKind::ReParam(1),
+                    TyKind::Param(0),
+                    TyKind::ConstParam(1),
                     TyKind::Ref(Ty(1), Ty(0), Mutbl::Not),
                     TyKind::Ref(Ty(1), Ty(3), Mutbl::Not),
                     TyKind::Array(Ty(3), Ty(4)),
@@ -88,10 +91,15 @@ fn gat_lifetimes_share_the_items_arity_with_type_and_const_slots() -> Result<(),
             digest: 0,
         };
         let fresh = fresh_for(&mut tys, &mut scratch, &h, alloc)?;
-        Ok::<Vec<VarKind>, SolveError>(fresh.iter().map(|&t| {
-            let TyKind::Infer(v) = tys.kind(t) else { panic!("expected a fresh parameter") };
-            v.kind
-        }).collect())
+        Ok::<Vec<VarKind>, SolveError>(
+            fresh
+                .iter()
+                .map(|&t| {
+                    let TyKind::Infer(v) = tys.kind(t) else { panic!("expected a fresh parameter") };
+                    v.kind
+                })
+                .collect(),
+        )
     };
     // Item<'a> = &'a bool on a concrete impl, then Item<'a> = &'a T.
     assert!(layout(0, 1, Ty(0), Ty(5))?.is_empty());

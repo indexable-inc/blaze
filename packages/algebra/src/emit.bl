@@ -17,10 +17,7 @@ enum FmtTask {
 /// Format `root` as a clean human-readable infix formula with minimal parentheses.
 /// Returns `SaturationBoundHit` if expanding shared subexpressions exceeds the
 /// repeat budget. Use [`emit_rust_fn`] for linear-size output in that case.
-pub fn format_expr<A: Allocator + Copy>(
-    g: &ExprGraph<A>,
-    root: ExprId,
-) -> Result<OwnString<A>, AlgebraError> {
+pub fn format_expr<A: Allocator + Copy>(g: &ExprGraph<A>, root: ExprId) -> Result<OwnString<A>, AlgebraError> {
     let n = g.root_len(root)?;
     let storage = Erased::new(g.alloc());
     with alloc = storage.handle() {
@@ -36,7 +33,8 @@ pub fn format_expr<A: Allocator + Copy>(
                 FmtTask::Str(s) => out.push_str(s),
                 FmtTask::Node(id, parent_prec) => {
                     let op = g.node(id)?;
-                    let visited = seen.get_mut_at(u32_to_usize(id.0))
+                    let visited = seen
+                        .get_mut_at(u32_to_usize(id.0))
                         .ok_or(AlgebraError::InvalidExpr { expr: id, node_count: n })?;
                     if *visited {
                         let mut cost = 1;
@@ -129,12 +127,8 @@ pub fn format_expr<A: Allocator + Copy>(
     }
 }
 
-fn push_call<A: Allocator + Copy>(
-    out: &mut OwnString<A>,
-    stack: &mut cap::Vec<FmtTask>,
-    name: &str,
-    arg: ExprId,
-) using alloc: Alloc<'_> {
+fn push_call<A: Allocator + Copy>(out: &mut OwnString<A>, stack: &mut cap::Vec<FmtTask>, name: &str, arg: ExprId)
+using alloc: Alloc<'_> {
     out.push_str(name);
     out.push('(');
     stack.push(FmtTask::Str(")"));
@@ -209,9 +203,9 @@ fn emit_ssa_body<A: Allocator + Copy>(
     // A temporary such as t0 can shadow a later argument read. Rename the whole
     // argument list together so a replacement cannot collide with another argument.
     let positional = g.var_names.iter().any(|name| {
-        name.as_str().strip_prefix('t').is_some_and(|suffix| {
-            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
-        })
+        name.as_str()
+            .strip_prefix('t')
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
     });
     for i in 0..g.var_count() {
         if i > 0 {
@@ -244,10 +238,7 @@ fn emit_ssa_body<A: Allocator + Copy>(
                 }
             }
             Op::Var(vid) => {
-                let vname = g.var_name(vid).ok_or(AlgebraError::UnknownVar {
-                    var: vid,
-                    env_len: g.var_count(),
-                })?;
+                let vname = g.var_name(vid).ok_or(AlgebraError::UnknownVar { var: vid, env_len: g.var_count() })?;
                 if positional {
                     format_into(&mut out, format_args!("v{}", vid.0));
                 } else {

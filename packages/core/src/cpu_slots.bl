@@ -105,16 +105,10 @@ impl CpuSlotPlanner {
         }
     }
 
-    fn step(
-        &mut self,
-        backend: &mut impl SlotBackend,
-    ) -> Result<Option<NonZero<u32>>, SlotBackendError> {
+    fn step(&mut self, backend: &mut impl SlotBackend) -> Result<Option<NonZero<u32>>, SlotBackendError> {
         if self.next_slot == self.limits.max_slots {
             if self.round == self.limits.max_poll_rounds {
-                return Err(SlotBackendError::Busy {
-                    max_slots: self.limits.max_slots,
-                    poll_rounds: self.round,
-                });
+                return Err(SlotBackendError::Busy { max_slots: self.limits.max_slots, poll_rounds: self.round });
             }
             self.round += 1;
             backend.sleep_poll(self.round);
@@ -170,8 +164,7 @@ impl MachineCpuSlots {
         let mut planner = CpuSlotPlanner::new(limits, CpuSlotPlant::None)?;
         planner.requested = requested.get().min(limits.max_slots);
         let dir = blaze_home.join(blaze_paths::home::names::SLOTS);
-        fs::create_dir_all(&dir)
-            .map_err(|source| SlotBackendError::Io { path: dir.clone(), source })?;
+        fs::create_dir_all(&dir).map_err(|source| SlotBackendError::Io { path: dir.clone(), source })?;
         let mut backend = FileBackend { dir, held: Vec::new() };
         let count = planner.acquire(&mut backend)?;
         Ok(Self { count, _held: backend.held })
@@ -197,15 +190,14 @@ impl SlotBackend for FileBackend {
             {
                 use blaze_sys::posix::io::OpenFlags;
                 use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(i32::from_ne_bytes((OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK).bits().to_ne_bytes()));
+                options.custom_flags(i32::from_ne_bytes(
+                    (OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK).bits().to_ne_bytes(),
+                ));
                 options.mode(0o600);
             }
             let file = options.open(&path)?;
             if !file.metadata()?.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "CPU slot lock is not a regular file",
-                ));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "CPU slot lock is not a regular file"));
             }
             match try_lock(&file)? {
                 SlotTry::Acquired => {
@@ -297,12 +289,12 @@ fn unlock(_file: &File) {}
 mod tests {
     use blaze_sim::{Broke, Config, Tape, check, control, points};
 
-    use super::{
-        CpuSlotPlanner, CpuSlotPlant, SlotBackend, SlotBackendError, SlotLimits, SlotTry,
-        acquire_slots_with_backend, io, PathBuf,
-    };
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     use super::MachineCpuSlots;
+    use super::{
+        CpuSlotPlanner, CpuSlotPlant, PathBuf, SlotBackend, SlotBackendError, SlotLimits, SlotTry,
+        acquire_slots_with_backend, io,
+    };
 
     #[derive(Default)]
     struct Script {
@@ -435,8 +427,7 @@ mod tests {
     const OVER_CAP: &str = "granted more CPU slots than the machine cap";
 
     fn drawn_run(tape: &Tape, plant: CpuSlotPlant) -> Result<(), Broke> {
-        let limits =
-            SlotLimits { max_slots: tape.tiny_cap(1u32, 4, "machine slots"), max_poll_rounds: 2 };
+        let limits = SlotLimits { max_slots: tape.tiny_cap(1u32, 4, "machine slots"), max_poll_rounds: 2 };
         let mut owners = [None; 4];
         let owners = &mut owners[..crate::ok(usize::try_from(limits.max_slots))];
         let mut planners: [Option<CpuSlotPlanner>; PROCESSES] =
@@ -446,10 +437,9 @@ mod tests {
         // Fill the machine and contend once before drawing an interleaved schedule. This
         // gives the control a contended acquisition even in a run with immediate crashes.
         let saturated = (0..2).flat_map(|process| (0..limits.max_slots).map(move |_| process));
-        let schedule =
-            saturated.map(|process| (process, false)).chain((0..180).map(|_| {
-                (tape.index(PROCESSES, "process to schedule"), tape.one_in(5, "SIGKILL"))
-            }));
+        let schedule = saturated
+            .map(|process| (process, false))
+            .chain((0..180).map(|_| (tape.index(PROCESSES, "process to schedule"), tape.one_in(5, "SIGKILL"))));
         for (process, killed) in schedule {
             if killed {
                 for owner in &mut *owners {
@@ -480,9 +470,7 @@ mod tests {
             for (id, &grant) in grants.iter().enumerate() {
                 let held = crate::ok(u32::try_from(owners.iter().filter(|&&owner| owner == Some(id)).count()));
                 if grant > held {
-                    return Err(Broke::oracle(
-                        "granted a CPU slot without holding its kernel lock",
-                    ));
+                    return Err(Broke::oracle("granted a CPU slot without holding its kernel lock"));
                 }
                 if grant != 0 && grant < limits.max_slots {
                     tape.reach(SlotPoint::PartialGrant);
@@ -500,12 +488,6 @@ mod tests {
 
     #[test]
     fn the_oracle_catches_ignore_lock_contention() {
-        control(
-            Config::cases(256),
-            CpuSlotPlant::None,
-            CpuSlotPlant::IgnoreLockContention,
-            OVER_CAP,
-            drawn_run,
-        );
+        control(Config::cases(256), CpuSlotPlant::None, CpuSlotPlant::IgnoreLockContention, OVER_CAP, drawn_run);
     }
 }

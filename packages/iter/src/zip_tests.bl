@@ -3,8 +3,7 @@ use core::fmt::Write;
 use blaze_own::FixedString;
 
 use crate::{
-    LengthMismatch, ZipExactError, try_zip_exact, try_zip_exact_mut, try_zip_exact_mut_left,
-    zip_exact_mut_left,
+    LengthMismatch, ZipExactError, try_zip_exact, try_zip_exact_mut, try_zip_exact_mut_left, zip_exact_mut_left,
 };
 
 #[test]
@@ -20,10 +19,7 @@ fn zip_exact_mismatch_returns_typed_error_and_formats_lengths() {
 
     let mut rendered = FixedString::<96>::new();
     assert_eq!(write!(&mut rendered, "{err_lt}"), Ok(()));
-    assert_eq!(
-        rendered.as_str(),
-        "slice length mismatch in zip_exact: left has 2 elements, right has 4 elements"
-    );
+    assert_eq!(rendered.as_str(), "slice length mismatch in zip_exact: left has 2 elements, right has 4 elements");
 
     // Verify `core::error::Error` impl is usable as a trait object.
     let _: &dyn core::error::Error = &err_lt;

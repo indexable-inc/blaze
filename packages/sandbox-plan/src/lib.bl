@@ -5,16 +5,16 @@
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
 
-use core::time::Duration;
 use blaze_core::{linked::Exit, wait::Deadline};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_roots::{Checked, Digest, Full, Mount, Mounts, Outside, RelPath, RootId, Roots, Seen, Unmounted};
+use core::time::Duration;
 
+#[cfg(target_os = "linux")]
+pub mod landlock;
 pub mod machine;
 pub mod plan;
 pub mod report;
-#[cfg(target_os = "linux")]
-pub mod landlock;
 
 pub use machine::{Effect, Event, HermeticMachine, MachineOpts, State, Stream, Usage};
 pub use plan::{Access, Plan, PlanOpts, Why};
@@ -251,8 +251,9 @@ impl<'a, E> HermeticSpec<'a, E> {
             (ClockSpec::Fixed { unix_secs }, Some(value)) if parse_u64(value) == Some(unix_secs) => {}
             (ClockSpec::NeverAsks, None) => {}
             (ClockSpec::InvalidEnv, Some(value)) if opts.level == Level::Inputs && parse_u64(value).is_none() => {}
-            (ClockSpec::Fixed { .. } | ClockSpec::InvalidEnv, Some(_) | None)
-            | (ClockSpec::NeverAsks, Some(_)) => return refuse(Fault::ClockNotInEnv),
+            (ClockSpec::Fixed { .. } | ClockSpec::InvalidEnv, Some(_) | None) | (ClockSpec::NeverAsks, Some(_)) => {
+                return refuse(Fault::ClockNotInEnv)
+            }
         }
         if opts.level == Level::Inputs && opts.budget.steps.is_some() {
             return refuse(Fault::StepsNotMetered);
@@ -394,7 +395,8 @@ pub(crate) fn mount_under<'p>(mounts: &[Mount<'_>], path: &'p [u8]) -> Option<(R
     let mut best: Option<(usize, RootId)> = None;
     for mount in mounts {
         let spelling = mount.spelling;
-        let under = path.starts_with(spelling) && (path.len() == spelling.len() || path[spelling.len()] == b'/' || spelling == b"/");
+        let under = path.starts_with(spelling)
+            && (path.len() == spelling.len() || path[spelling.len()] == b'/' || spelling == b"/");
         if under && best.map_or(true, |(len, _)| spelling.len() > len) {
             best = Some((spelling.len(), mount.root));
         }
@@ -464,7 +466,8 @@ impl Outputs {
         Outputs { text: Vec::new(), rows: Vec::new() }
     }
 
-    pub(crate) fn push(&mut self, path: RelPath<'_>, digest: Digest, len: u64, most: u32) -> Result<(), Fault> using alloc: Alloc<'_> {
+    pub(crate) fn push(&mut self, path: RelPath<'_>, digest: Digest, len: u64, most: u32) -> Result<(), Fault>
+    using alloc: Alloc<'_> {
         if self.rows.len() >= blaze_int::idx(most) {
             return Err(Fault::OutputsOver { most });
         }
@@ -477,9 +480,7 @@ impl Outputs {
 
     pub(crate) fn sort(&mut self) {
         let text = &self.text;
-        self.rows.sort_unstable_by(|a, b| {
-            text[a.0..a.1].cmp(&text[b.0..b.1])
-        });
+        self.rows.sort_unstable_by(|a, b| text[a.0..a.1].cmp(&text[b.0..b.1]));
     }
 
     pub(crate) fn clear(&mut self) {
@@ -500,7 +501,8 @@ impl Outputs {
         self.rows.iter().map(|&(at, end, digest, size)| {
             let bytes = &self.text[at..end];
             // The text was a `RelPath`'s when pushed: valid by construction.
-            let path = RelPath::from_bytes(bytes, u32::MAX).expect("blaze-runtime hermetic outputs: a row's text was a `RelPath` when pushed");
+            let path = RelPath::from_bytes(bytes, u32::MAX)
+                .expect("blaze-runtime hermetic outputs: a row's text was a `RelPath` when pushed");
             Output { path, digest, len: size }
         })
     }
@@ -638,18 +640,14 @@ impl Fault {
             | Fault::NoBackend { .. }
             | Fault::StartUnconfined
             | Fault::LandlockAbi { .. }
-            | Fault::RecordsNeedExecution => {
-                Rule::SandboxEverything
-            }
+            | Fault::RecordsNeedExecution => Rule::SandboxEverything,
             Fault::PathRefused { .. }
             | Fault::Unmounted { .. }
             | Fault::MountsRefused
             | Fault::CwdUnmounted
             | Fault::NoOutputRoot
             | Fault::HelperFolderOutside { .. }
-            | Fault::ChannelUnderRoot { .. } => {
-                Rule::SandboxEverything
-            }
+            | Fault::ChannelUnderRoot { .. } => Rule::SandboxEverything,
             Fault::EnvSpelling { .. } | Fault::EnvNotSorted { .. } => Rule::DeterministicOutput,
             Fault::ClockNotInEnv => Rule::NothingAmbient,
             Fault::StepsNotMetered
@@ -657,11 +655,11 @@ impl Fault {
             | Fault::HostStopped { .. }
             | Fault::PlanOver { .. }
             | Fault::OutputsOver { .. }
-            | Fault::ReadListFull(_) => {
-                Rule::BoundedProgress
-            }
+            | Fault::ReadListFull(_) => Rule::BoundedProgress,
             Fault::ReadUnmounted(_) | Fault::ReadOutside(_) | Fault::Report(_) => Rule::KeysCoverEveryInput,
-            Fault::Files(_) | Fault::Host { .. } | Fault::Run(_) | Fault::OutOfMemory | Fault::Machine { .. } => Rule::NoFallback,
+            Fault::Files(_) | Fault::Host { .. } | Fault::Run(_) | Fault::OutOfMemory | Fault::Machine { .. } => {
+                Rule::NoFallback
+            }
         }
     }
 }
@@ -731,7 +729,11 @@ pub struct FilesError {
 /// names files by root and relative path and never opens a host path of the caller's itself.
 pub trait RootFiles {
     /// Every file of the package root `root` its globs admit, in byte order of path.
-    fn package_files(&self, root: RootId, each: &mut dyn FnMut(RelPath<'_>, Digest, u64) -> Result<(), Fault>) -> Result<(), Fault>;
+    fn package_files(
+        &self,
+        root: RootId,
+        each: &mut dyn FnMut(RelPath<'_>, Digest, u64) -> Result<(), Fault>,
+    ) -> Result<(), Fault>;
     /// What `path` under `root` is now.
     fn seen(&self, root: RootId, path: RelPath<'_>) -> Result<Seen, Fault>;
     /// The bytes of `path` under the output root (a read report), at most `most`.
@@ -747,10 +749,17 @@ pub trait RootFiles {
 /// given; on Linux one line a Landlock rule, then the limits and whether processes may start. A
 /// failed run's error carries its [`confinement_digest`], and a test or a driver prints this
 /// text with it (rule 19: what confined a child that said nothing is part of what happened).
-pub fn confinement<'a, 's, E>(spec: &'s HermeticSpec<'s, E>, files: &'s dyn RootFiles, alloc: Alloc<'a>) -> Result<Vec<u8>, Fault> {
+pub fn confinement<'a, 's, E>(
+    spec: &'s HermeticSpec<'s, E>,
+    files: &'s dyn RootFiles,
+    alloc: Alloc<'a>,
+) -> Result<Vec<u8>, Fault> {
     #[cfg(target_os = "macos")]
     {
-        let plan = Plan::new(PlanOpts { spec, system: &blaze_roots::seatbelt::MACOS_SYSTEM, files, alloc }, blaze_own::planted::NoPlant)?;
+        let plan = Plan::new(
+            PlanOpts { spec, system: &blaze_roots::seatbelt::MACOS_SYSTEM, files, alloc },
+            blaze_own::planted::NoPlant,
+        )?;
         let plan = LinearGuard::new(plan, move |p| p.drop_with(alloc));
         let text = plan::profile(&plan, alloc)?;
         // The NUL that ends the C string (always the last byte); the text is what is before it.
@@ -761,9 +770,8 @@ pub fn confinement<'a, 's, E>(spec: &'s HermeticSpec<'s, E>, files: &'s dyn Root
         let plan = Plan::new(PlanOpts { spec, system: &landlock::SYSTEM, files, alloc }, blaze_own::planted::NoPlant)?;
         let plan = LinearGuard::new(plan, move |p| p.drop_with(alloc));
         let mut text = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
-        let mut put = |bytes: &[u8]| {
-            with alloc = alloc { text.try_extend_from_slice(bytes) }.map_err(|_| Fault::OutOfMemory)
-        };
+        let mut put =
+            |bytes: &[u8]| with alloc = alloc { text.try_extend_from_slice(bytes) }.map_err(|_| Fault::OutOfMemory);
         for rule in plan.rules() {
             let access: &[u8] = match rule.access {
                 Access::Exec => b"exec ",
@@ -785,7 +793,11 @@ pub fn confinement<'a, 's, E>(spec: &'s HermeticSpec<'s, E>, files: &'s dyn Root
         put(b" s each process; RLIMIT_AS ")?;
         put(machine::decimal(budget.memory, &mut digits).as_bytes())?;
         put(b" bytes each process; RLIMIT_CORE 0\n")?;
-        let processes: &[u8] = if spec.starts_programs() { b"processes: may start the helpers\n" } else { b"processes: none (fork and clone refused)\n" };
+        let processes: &[u8] = if spec.starts_programs() {
+            b"processes: may start the helpers\n"
+        } else {
+            b"processes: none (fork and clone refused)\n"
+        };
         put(processes)?;
         Ok(LinearGuard::dismiss(text))
     }
@@ -808,10 +820,7 @@ pub fn confinement_digest(text: &[u8]) -> Digest {
 /// authority while omitting `NET` and `PROC` unless explicitly requested.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[blaze::limit(panic, alloc)]
-pub const fn domain_mask_for_hermetic(
-    allow_net: bool,
-    allow_procs: bool,
-) -> blaze_sys::effects::DomainMask {
+pub const fn domain_mask_for_hermetic(allow_net: bool, allow_procs: bool) -> blaze_sys::effects::DomainMask {
     use blaze_sys::effects::DomainMask;
     let mut mask = DomainMask::CLOCK
         .union(DomainMask::RNG)
@@ -857,10 +866,7 @@ impl<'a, E> HermeticSpec<'a, E> {
     /// Compiles a Linux Classic-BPF seccomp filter enforcing this spec's [`Self::domain_mask`] on
     /// `arch` via [`blaze_sys::effects::compile_seccomp_bpf`] with zero heap allocation.
     #[blaze::limit(panic, alloc)]
-    pub const fn seccomp_bpf(
-        &self,
-        arch: blaze_sys::effects::SeccompArch,
-    ) -> blaze_sys::effects::BpfProgram {
+    pub const fn seccomp_bpf(&self, arch: blaze_sys::effects::SeccompArch) -> blaze_sys::effects::BpfProgram {
         blaze_sys::effects::compile_seccomp_bpf(self.domain_mask(), arch)
     }
 }
@@ -872,13 +878,11 @@ mod effect_policy_tests {
     use blaze_core::wait::Deadline;
     use blaze_own::FixedString;
     use blaze_roots::{Digest, Mount, Root, RootId, RootKind, Roots};
-    use blaze_sys::effects::{
-        BpfVerdict, DomainMask, SeccompArch, audit_arch, eval_seccomp_bpf, linux_syscall_nr,
-    };
+    use blaze_sys::effects::{BpfVerdict, DomainMask, SeccompArch, audit_arch, eval_seccomp_bpf, linux_syscall_nr};
 
     use super::{
-        Budget, Capture, ClockSpec, HermeticOpts, HermeticSpec, HermeticStreams, Level, Program,
-        ReportSpec, domain_mask_for_hermetic, render_effect_seatbelt_sbpl,
+        Budget, Capture, ClockSpec, HermeticOpts, HermeticSpec, HermeticStreams, Level, Program, ReportSpec,
+        domain_mask_for_hermetic, render_effect_seatbelt_sbpl,
     };
 
     #[test]
@@ -896,22 +900,10 @@ mod effect_policy_tests {
         let mut sbpl = FixedString::<2048>::new();
         assert_eq!(render_effect_seatbelt_sbpl(mask, &mut sbpl), Ok(()));
         let text = sbpl.text().expect("SBPL profile fits in 2048 bytes");
-        assert!(
-            text.starts_with("(version 1)\n(deny default)\n"),
-            "missing default-deny header:\n{text}"
-        );
-        assert!(
-            !text.contains("network*"),
-            "default hermetic SBPL must not permit network*:\n{text}"
-        );
-        assert!(
-            !text.contains("process-fork"),
-            "default hermetic SBPL must not permit process-fork:\n{text}"
-        );
-        assert!(
-            !text.contains("process-exec"),
-            "default hermetic SBPL must not permit process-exec:\n{text}"
-        );
+        assert!(text.starts_with("(version 1)\n(deny default)\n"), "missing default-deny header:\n{text}");
+        assert!(!text.contains("network*"), "default hermetic SBPL must not permit network*:\n{text}");
+        assert!(!text.contains("process-fork"), "default hermetic SBPL must not permit process-fork:\n{text}");
+        assert!(!text.contains("process-exec"), "default hermetic SBPL must not permit process-exec:\n{text}");
 
         let net_mask = domain_mask_for_hermetic(true, false);
         assert!(net_mask.contains(DomainMask::NET));
@@ -929,10 +921,7 @@ mod effect_policy_tests {
         assert_eq!(render_effect_seatbelt_sbpl(proc_mask, &mut proc_sbpl), Ok(()));
         let proc_text = proc_sbpl.text().expect("proc SBPL fits");
         assert!(!proc_text.contains("network*"), "unexpected network*:\n{proc_text}");
-        assert!(
-            proc_text.contains("(allow process-fork process-exec)"),
-            "missing process-fork/exec:\n{proc_text}"
-        );
+        assert!(proc_text.contains("(allow process-fork process-exec)"), "missing process-fork/exec:\n{proc_text}");
     }
 
     #[test]
@@ -943,11 +932,7 @@ mod effect_policy_tests {
 
         let make_spec = |helpers: &'static [&'static str]| {
             HermeticSpec::<()>::new(HermeticOpts {
-                program: Program::Stored {
-                    name: "cc",
-                    digest: Digest([1; 32]),
-                    path: "/t/bin/cc",
-                },
+                program: Program::Stored { name: "cc", digest: Digest([1; 32]), path: "/t/bin/cc" },
                 args: &[],
                 env: &[],
                 roots,
@@ -958,11 +943,7 @@ mod effect_policy_tests {
                 channels: &[],
                 clock: ClockSpec::NeverAsks,
                 seed: 1,
-                budget: Budget {
-                    cpu: Duration::from_secs(1),
-                    memory: 1 << 28,
-                    steps: None,
-                },
+                budget: Budget { cpu: Duration::from_secs(1), memory: 1 << 28, steps: None },
                 deadline: Deadline::at(Duration::from_secs(5)),
                 streams: HermeticStreams { stdout: Capture::Null, stderr: Capture::Null },
                 level: Level::Inputs,
@@ -994,8 +975,7 @@ mod effect_policy_tests {
                 SeccompArch::X86_64 => audit_arch(SeccompArch::Aarch64),
             };
             let sys_socket = linux_syscall_nr("socket", arch).expect("socket syscall nr");
-            let sys_clock_gettime =
-                linux_syscall_nr("clock_gettime", arch).expect("clock_gettime syscall nr");
+            let sys_clock_gettime = linux_syscall_nr("clock_gettime", arch).expect("clock_gettime syscall nr");
             let sys_execve = linux_syscall_nr("execve", arch).expect("execve syscall nr");
 
             // 1. Default hermetic spec denies NET (socket) and PROC (execve), allows CLOCK.
@@ -1072,10 +1052,16 @@ mod tests {
             report: ReportSpec::WholeRoots,
         };
         let fault = |opts| HermeticSpec::<()>::new(opts).err().map(|e| e.fault);
-        assert_eq!(fault(opts(&[("B", "1"), ("A", "2")], ClockSpec::NeverAsks, None)), Some(Fault::EnvNotSorted { at: 1 }));
+        assert_eq!(
+            fault(opts(&[("B", "1"), ("A", "2")], ClockSpec::NeverAsks, None)),
+            Some(Fault::EnvNotSorted { at: 1 })
+        );
         assert_eq!(fault(opts(&[("A=B", "1")], ClockSpec::NeverAsks, None)), Some(Fault::EnvSpelling { at: 0 }));
         assert_eq!(fault(opts(&[], ClockSpec::Fixed { unix_secs: 5 }, None)), Some(Fault::ClockNotInEnv));
-        assert_eq!(fault(opts(&[("SOURCE_DATE_EPOCH", "6")], ClockSpec::Fixed { unix_secs: 5 }, None)), Some(Fault::ClockNotInEnv));
+        assert_eq!(
+            fault(opts(&[("SOURCE_DATE_EPOCH", "6")], ClockSpec::Fixed { unix_secs: 5 }, None)),
+            Some(Fault::ClockNotInEnv)
+        );
         assert_eq!(fault(opts(&[], ClockSpec::NeverAsks, Some(1))), Some(Fault::StepsNotMetered));
         assert_eq!(fault(opts(&[("SOURCE_DATE_EPOCH", "5")], ClockSpec::Fixed { unix_secs: 5 }, None)), None);
     }

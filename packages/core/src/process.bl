@@ -33,15 +33,24 @@ use std::{
 use crate::{Tag, lock::Lock};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use blaze_sys::{Fd, posix::{io::{PollEvents, PollFd}, proc}};
+use crate::{Command, Confine, Confined, Exit, Sandbox};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use blaze_sys::{
+    Fd,
+    posix::{
+        io::{PollEvents, PollFd},
+        proc,
+    },
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{
     os::fd::OwnedFd,
     path::Path,
-    sync::{Arc, atomic::{AtomicU64, Ordering}},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::{Command, Confine, Confined, Exit, Sandbox};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 static RUNS: AtomicU64 = AtomicU64::new(0);
@@ -207,9 +216,7 @@ impl fmt::Display for Unreaped {
 pub fn unreaped() -> Result<cap::Vec<Unreaped>, AllocFailure> using alloc: Alloc<'_> {
     let now = Instant::now();
     let listed: Vec<(pid_t, PathBuf, Waiter, Duration)> = (CHILDREN.lock().iter())
-        .map(|it| {
-            (it.pid, it.program.clone(), it.waiter, now.saturating_duration_since(it.started))
-        }) // clone: the program's path, out of the lock, once per report
+        .map(|it| (it.pid, it.program.clone(), it.waiter, now.saturating_duration_since(it.started))) // clone: the program's path, out of the lock, once per report
         .collect(); // alloc: a stall report's list, once per report
     // Query the kernel and call the report allocator only after releasing the list lock.
     let mut report = cap::Vec::try_with_capacity(listed.len())?;
@@ -327,15 +334,8 @@ pub(crate) fn start(
     let sandbox = confined.as_ref().map(|_| began.elapsed());
     // What the sandbox starts, else the command itself, borrowed either way.
     let program = match &confined {
-        Some(it) => {
-            spawn::Program { program: &it.program, args: &it.args, env: &it.env, dir: &it.dir }
-        }
-        None => spawn::Program {
-            program: &command.program,
-            args: &command.args,
-            env: &command.env,
-            dir: &command.dir,
-        },
+        Some(it) => spawn::Program { program: &it.program, args: &it.args, env: &it.env, dir: &it.dir },
+        None => spawn::Program { program: &command.program, args: &command.args, env: &command.env, dir: &command.dir },
     };
     let removing = |error: io::Error| {
         if let Some(scratch) = &scratch {
@@ -349,10 +349,7 @@ pub(crate) fn start(
             removing(io::Error::new(
                 error.kind(),
                 // alloc: an error path.
-                format!(
-                    "{}: no cgroup can hold its memory to {bytes} bytes: {error}",
-                    command.program.display()
-                ),
+                format!("{}: no cgroup can hold its memory to {bytes} bytes: {error}", command.program.display()),
             ))
         })?),
         None => None,
@@ -397,16 +394,7 @@ pub(crate) fn start(
         stdin: spawned.stdin,
         stdout: spawned.stdout,
         stderr: spawned.stderr,
-        finish: Finish {
-            command,
-            confine,
-            scratch,
-            limit,
-            listed,
-            spawned: began,
-            sandbox,
-            executed,
-        },
+        finish: Finish { command, confine, scratch, limit, listed, spawned: began, sandbox, executed },
     })
 }
 
@@ -423,12 +411,7 @@ impl Finish {
     /// Reaps `pid`, which has exited (a zombie, so its pid is no one else's), and says how it
     /// ended from what `wait4` said of it and what it wrote. Asks its sandbox what it read,
     /// and removes what was made for it.
-    pub(crate) fn exited(
-        self,
-        pid: pid_t,
-        stdout: Vec<u8>,
-        stderr: Vec<u8>,
-    ) -> io::Result<Exit> {
+    pub(crate) fn exited(self, pid: pid_t, stdout: Vec<u8>, stderr: Vec<u8>) -> io::Result<Exit> {
         debug_assert_eq!(pid, self.listed.pid, "a child's `Finish` reaps that child");
         // Before the reap: the footprint watch signals the pid, which a reap frees for reuse.
         let limited = match self.limit {
@@ -441,14 +424,10 @@ impl Finish {
         // Before the reap, which unlists it: the spawn effect that waits for it, whose label
         // says what it was.
         let label = match crate::reaped::observed() {
-            true => {
-                CHILDREN.lock().iter().find(|it| it.run == self.listed.run).and_then(|it| match it
-                    .waiter
-                {
-                    Waiter::Effect(tag) => Some(tag),
-                    Waiter::Starter(_) | Waiter::Abandoned => None,
-                })
-            }
+            true => CHILDREN.lock().iter().find(|it| it.run == self.listed.run).and_then(|it| match it.waiter {
+                Waiter::Effect(tag) => Some(tag),
+                Waiter::Starter(_) | Waiter::Abandoned => None,
+            }),
             false => None,
         }
         .and_then(crate::reaped::take);
@@ -558,9 +537,7 @@ pub(crate) fn reap(pid: pid_t) -> io::Result<(core::ffi::c_int, blaze_sys::posix
         let clock = crate::wait::Monotonic::new();
         match crate::wait::reap("a child's exit, to reap it", pid, None, &clock) {
             Ok(crate::wait::Waited::Ready(reaped)) => Ok(reaped),
-            Ok(crate::wait::Waited::Deadline) => {
-                Err(io::Error::other("a reap with no deadline ended at one"))
-            }
+            Ok(crate::wait::Waited::Deadline) => Err(io::Error::other("a reap with no deadline ended at one")),
             Err(error) => Err(io::Error::from(error)),
         }
     };
@@ -578,9 +555,7 @@ pub(crate) fn reap(pid: pid_t) -> io::Result<(core::ffi::c_int, blaze_sys::posix
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 // alloc: an error path.
-                format!(
-                    "reaping process {pid}: it is no child of this process, or was reaped already ({error})"
-                ),
+                format!("reaping process {pid}: it is no child of this process, or was reaped already ({error})"),
             ));
         }
         Err(_) => {}
@@ -682,10 +657,7 @@ pub(crate) fn communicate(
                             remaining = remaining.get(wrote..).ok_or_else(invalid)?;
                             false
                         }
-                        Err(error) => !matches!(
-                            error.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ),
+                        Err(error) => !matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
                     };
                     // Done, or the process is not reading (EPIPE and the rest): its input ends.
                     if remaining.is_empty() || broken || !polled.found().contains(PollEvents::OUT) {
@@ -697,9 +669,12 @@ pub(crate) fn communicate(
                     let Some(fd) = output.as_ref() else { continue };
                     match crate::raw::read(fd.as_fd(), &mut chunk) {
                         Ok(0) => *output = None,
-                        Ok(read) => said.get_mut(at).ok_or_else(invalid)?
+                        Ok(read) => said
+                            .get_mut(at)
+                            .ok_or_else(invalid)?
                             .extend_from_slice(chunk.get(..read).ok_or_else(invalid)?),
-                        Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
+                        Err(error)
+                            if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
                         Err(_) => *output = None,
                     }
                 }

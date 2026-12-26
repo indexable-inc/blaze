@@ -5,24 +5,25 @@ use math::Vec3;
 
 /// Linear acceleration of the origin minus gravity (m/s²), angular
 /// velocity (rad/s) and angular acceleration (rad/s²).
-#[derive(Clone,Copy,Default)]
-type Frame(up:Vec3, spin:Vec3, angular:Vec3)
+#[derive(Clone, Copy, Default)]
+type Frame(up: Vec3, spin: Vec3, angular: Vec3)
 
 impl Frame {
     /// Acceleration needed to follow the platform at `point`, including
     /// the Coriolis term for a velocity relative to the platform.
-    fn support(self, point:Vec3, velocity:Vec3) -> Vec3 {
-        self.up+self.angular.cross(point)
-            +self.spin.cross(self.spin.cross(point)+velocity*2.0)
+    fn support(self, point: Vec3, velocity: Vec3) -> Vec3 {
+        self.up + self.angular.cross(point) + self.spin.cross(self.spin.cross(point) + velocity * 2.0)
     }
 }
 
 /// Unit direction of a suspended mass and its rate of change per second.
-#[derive(Clone,Copy)]
-type Pendulum(down:Vec3, speed:Vec3)
+#[derive(Clone, Copy)]
+type Pendulum(down: Vec3, speed: Vec3)
 
 impl Default for Pendulum {
-    fn default() -> Self { Self(down:Vec3::new(0.0,0.0,-1.0),speed:Vec3::ZERO) }
+    fn default() -> Self {
+        Self(down: Vec3::new(0.0, 0.0, -1.0), speed: Vec3::ZERO)
+    }
 }
 
 impl Pendulum {
@@ -30,29 +31,31 @@ impl Pendulum {
     /// the length constraint and remove radial speed at each substep.
     /// Provide apparent up at the pivot, drop in metres, damping in
     /// inverse seconds and a small positive simulation step in seconds.
-    fn advance(mut self, up:Vec3, drop:f64, damping:f64, dt:f64) {
-        if !(dt>0.0 && drop>0.0) { return; }
-        let tangent = self.down*self.down.dot(up)-up;
-        let speed = (self.speed+tangent*(dt/drop))*(1.0/(1.0+damping.max(0.0)*dt));
-        self.down = (self.down+speed*dt).normalized().unwrap_or(self.down);
-        self.speed = speed-self.down*self.down.dot(speed);
+    fn advance(mut self, up: Vec3, drop: f64, damping: f64, dt: f64) {
+        if !(dt > 0.0 && drop > 0.0) {
+            return;
+        }
+        let tangent = self.down * self.down.dot(up) - up;
+        let speed = (self.speed + tangent * (dt / drop)) * (1.0 / (1.0 + damping.max(0.0) * dt));
+        self.down = (self.down + speed * dt).normalized().unwrap_or(self.down);
+        self.speed = speed - self.down * self.down.dot(speed);
     }
 }
 
 #[test]
 fn a_turn_requires_inward_force_and_a_change_in_speed_requires_tangential_force() {
-    let f = Frame(up:Vec3::new(0.0,0.0,10.0),spin:Vec3::new(0.0,0.0,2.0),angular:Vec3::new(0.0,0.0,3.0));
-    assert_eq!(f.support(Vec3::new(2.0,0.0,0.0),Vec3::new(1.0,0.0,0.0)),Vec3::new(-8.0,10.0,10.0));
+    let f = Frame(up: Vec3::new(0.0, 0.0, 10.0), spin: Vec3::new(0.0, 0.0, 2.0), angular: Vec3::new(0.0, 0.0, 3.0));
+    assert_eq!(f.support(Vec3::new(2.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)), Vec3::new(-8.0, 10.0, 10.0));
 }
 
 #[test]
 fn a_suspended_mass_moves_opposite_the_acceleration_and_keeps_its_drop() {
     let mut light = Pendulum::default();
-    let up = Vec3::new(2.0,0.0,9.81);
+    let up = Vec3::new(2.0, 0.0, 9.81);
     for _ in 0..2400 {
-        light.advance(up,0.7,0.85,1.0/120.0);
-        assert!((light.down.length()-1.0).abs()<1e-9);
-        assert!(light.down.dot(light.speed).abs()<1e-9);
+        light.advance(up, 0.7, 0.85, 1.0 / 120.0);
+        assert!((light.down.length() - 1.0).abs() < 1e-9);
+        assert!(light.down.dot(light.speed).abs() < 1e-9);
     }
-    assert!((light.down+up.normalized().unwrap()).length()<0.001);
+    assert!((light.down + up.normalized().unwrap()).length() < 0.001);
 }

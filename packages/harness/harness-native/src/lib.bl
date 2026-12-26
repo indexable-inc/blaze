@@ -7,15 +7,17 @@
 #![cfg(target_vendor = "apple")]
 mod app;
 mod audio;
-mod main_queue;
 pub mod config;
+mod main_queue;
 mod music;
 use blaze_int::Int as _;
 use harness_native_render::{boxdraw, draw, gpu, pack, text};
+mod frame_io;
 mod gallery;
 mod haptic;
+#[cfg(target_os = "ios")]
+mod ios;
 mod keys;
-mod frame_io;
 mod link;
 mod look;
 mod open;
@@ -27,8 +29,6 @@ pub mod scene;
 mod shot;
 mod single;
 mod term;
-#[cfg(target_os = "ios")]
-mod ios;
 #[cfg(target_os = "macos")]
 mod window;
 mod world_api;

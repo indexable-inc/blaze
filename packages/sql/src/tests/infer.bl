@@ -51,10 +51,8 @@ static ORDERS_COLUMNS: [Column<'static>; 4] = [
     column("total", Storage::Real, F64, false, false),
     column("note", Storage::Text, STRING, true, false),
 ];
-static BLOBS_COLUMNS: [Column<'static>; 2] = [
-    column("id", Storage::Integer, I64, false, true),
-    column("data", Storage::Blob, BYTES, false, false),
-];
+static BLOBS_COLUMNS: [Column<'static>; 2] =
+    [column("id", Storage::Integer, I64, false, true), column("data", Storage::Blob, BYTES, false, false)];
 static PERSON: Table<'static> = Table { name: "person", columns: &PERSON_COLUMNS };
 static ORDERS: Table<'static> = Table { name: "orders", columns: &ORDERS_COLUMNS };
 static BLOBS: Table<'static> = Table { name: "blobs", columns: &BLOBS_COLUMNS };
@@ -108,10 +106,7 @@ fn an_unqualified_column_names_one_table_in_scope() {
     let d = describe("select person.id from person join orders on orders.person = person.id");
     assert_eq!(rows(&d), [col("id", ty(Storage::Integer, PERSON_ID, false))]);
     let error = refuse("select id from person join orders on orders.person = person.id");
-    assert!(matches!(
-        error.kind,
-        TypeErrorKind::AmbiguousColumn { column: "id", first: "person", second: "orders" }
-    ));
+    assert!(matches!(error.kind, TypeErrorKind::AmbiguousColumn { column: "id", first: "person", second: "orders" }));
     says(&error, &["`id`", "`person`", "`orders`"]);
 }
 
@@ -151,8 +146,7 @@ fn a_left_joins_right_side_is_nullable_and_its_left_side_is_not() {
             col("n", ty(Storage::Text, STRING, false)),
         ]
     );
-    let d =
-        describe("select orders.total as t from person join orders on orders.person = person.id");
+    let d = describe("select orders.total as t from person join orders on orders.person = person.id");
     assert_eq!(rows(&d), [col("t", ty(Storage::Real, F64, false))]);
 }
 
@@ -160,9 +154,7 @@ fn a_left_joins_right_side_is_nullable_and_its_left_side_is_not() {
 
 #[test]
 fn literals_are_their_storage_and_non_null() {
-    let d = describe(
-        "select true as b, 1 as i, 1.5 as r, 'a' as t, x'00' as x, -9223372036854775808 as m",
-    );
+    let d = describe("select true as b, 1 as i, 1.5 as r, 'a' as t, x'00' as x, -9223372036854775808 as m");
     assert_eq!(
         rows(&d),
         [
@@ -175,18 +167,15 @@ fn literals_are_their_storage_and_non_null() {
         ]
     );
     let error = refuse("select 9223372036854775808 as x");
-    assert!(matches!(
-        error.kind,
-        TypeErrorKind::IntegerTooLarge { magnitude: 9223372036854775808 }
-    ));
+    assert!(matches!(error.kind, TypeErrorKind::IntegerTooLarge { magnitude: 9223372036854775808 }));
     says(&error, &["9223372036854775808"]);
 }
 
 #[test]
 fn minimum_integer_magnitude_counts_toward_inference_depth() {
-    use alloc::boxed::Box;
     use crate::ast::{Expr, ExprKind, ResultColumn, Span, Statement, UnaryOp};
     use crate::parse::MAX_DEPTH;
+    use alloc::boxed::Box;
 
     // Build the unary chain after parsing so inference sees even the over-limit tree.
     let literal = Span { start: 7, end: 26 };
@@ -217,9 +206,8 @@ fn minimum_integer_magnitude_counts_toward_inference_depth() {
 
 #[test]
 fn neg_takes_a_number_and_not_a_boolean() {
-    let d = describe(
-        "select -age as n, -total as t, not active as a from person join orders on orders.person = person.id",
-    );
+    let d =
+        describe("select -age as n, -total as t, not active as a from person join orders on orders.person = person.id");
     assert_eq!(
         rows(&d),
         [
@@ -242,19 +230,13 @@ fn neg_takes_a_number_and_not_a_boolean() {
     let error = refuse("select not age as n from person");
     assert!(matches!(
         error.kind,
-        TypeErrorKind::WrongStorage {
-            expected: Expected::One(Storage::Boolean),
-            found: Storage::Integer,
-            ..
-        }
+        TypeErrorKind::WrongStorage { expected: Expected::One(Storage::Boolean), found: Storage::Integer, .. }
     ));
 }
 
 #[test]
 fn and_or_are_nullable_if_an_operand_is() {
-    let d = describe(
-        "select active and city = 'x' as b, active or active as c, active and $f as d from person",
-    );
+    let d = describe("select active and city = 'x' as b, active or active as c, active and $f as d from person");
     assert_eq!(
         rows(&d),
         [
@@ -311,54 +293,35 @@ fn concat_takes_two_texts() {
     let error = refuse("select name || age as x from person");
     assert!(matches!(
         error.kind,
-        TypeErrorKind::WrongStorage {
-            what: What::Column("age"),
-            expected: Expected::One(Storage::Text),
-            ..
-        }
+        TypeErrorKind::WrongStorage { what: What::Column("age"), expected: Expected::One(Storage::Text), .. }
     ));
 }
 
 #[test]
 fn a_long_chain_types_and_renders_as_one_node() {
     // 1,000 `and`-ed comparisons, each with one parameter.
-    let ands: &'static str =
-        format!("select name from person where age = $a{}", " and age = $a".repeat(999)).leak();
+    let ands: &'static str = format!("select name from person where age = $a{}", " and age = $a".repeat(999)).leak();
     let d = describe(ands);
     assert_eq!(d.params[..], [scalar("a", ty(Storage::Integer, I64, false))]);
     assert_eq!(rows(&d), [col("name", ty(Storage::Text, STRING, false))]);
     let (sqlite, slots) = text_of(ands, Backend::Sqlite, &[]);
     let terms: Vec<&str> = vec![r#"("age" = ?1)"#; 1000];
-    assert_eq!(
-        sqlite,
-        format!(r#"select "name" as "name" from "person" where {}"#, terms.join(" and "))
-    );
+    assert_eq!(sqlite, format!(r#"select "name" as "name" from "person" where {}"#, terms.join(" and ")));
     assert_eq!(slots, [Slot::Scalar { param: 0 }]);
     let (postgres, _) = text_of(ands, Backend::Postgres, &[]);
     let terms: Vec<&str> = vec![r#"("age" = $1)"#; 1000];
-    assert_eq!(
-        postgres,
-        format!(r#"select "name" as "name" from "person" where {}"#, terms.join(" and "))
-    );
+    assert_eq!(postgres, format!(r#"select "name" as "name" from "person" where {}"#, terms.join(" and ")));
     // A 1,000-term sum, a parameter among its terms.
-    let sum: &'static str =
-        format!("select age + $n{} as s from person", " + age".repeat(998)).leak();
+    let sum: &'static str = format!("select age + $n{} as s from person", " + age".repeat(998)).leak();
     let d = describe(sum);
     assert_eq!(d.params[..], [scalar("n", ty(Storage::Integer, I64, false))]);
     assert_eq!(rows(&d), [col("s", ty(Storage::Integer, I64, false))]);
     let (sqlite, _) = text_of(sum, Backend::Sqlite, &[]);
-    assert_eq!(
-        sqlite,
-        format!(r#"select "age" + ?1{} as "s" from "person""#, r#" + "age""#.repeat(998))
-    );
+    assert_eq!(sqlite, format!(r#"select "age" + ?1{} as "s" from "person""#, r#" + "age""#.repeat(998)));
     let (postgres, _) = text_of(sum, Backend::Postgres, &[]);
-    assert_eq!(
-        postgres,
-        format!(r#"select "age" + $1{} as "s" from "person""#, r#" + "age""#.repeat(998))
-    );
+    assert_eq!(postgres, format!(r#"select "age" + $1{} as "s" from "person""#, r#" + "age""#.repeat(998)));
     // A link of the wrong storage is refused, naming it, however far along the chain.
-    let bad: &'static str =
-        format!("select age{} + name as s from person", " + age".repeat(500)).leak();
+    let bad: &'static str = format!("select age{} + name as s from person", " + age".repeat(500)).leak();
     let error = refuse(bad);
     assert!(matches!(
         error.kind,
@@ -372,25 +335,16 @@ fn a_parameter_compared_with_a_newtype_column_is_that_newtype() {
     assert_eq!(d.params[..], [scalar("id", ty(Storage::Integer, PERSON_ID, false))]);
     assert_eq!(rows(&d), [col("name", ty(Storage::Text, STRING, false))]);
     let d = describe("select id = 5 as b, city = 'x' as c from person");
-    assert_eq!(
-        rows(&d),
-        [col("b", ty(Storage::Boolean, BOOL, false)), col("c", ty(Storage::Boolean, BOOL, true))]
-    );
+    assert_eq!(rows(&d), [col("b", ty(Storage::Boolean, BOOL, false)), col("c", ty(Storage::Boolean, BOOL, true))]);
 }
 
 #[test]
 fn person_id_and_order_id_do_not_compare() {
     let error = refuse("select person.name from person join orders on person.id = orders.id");
-    assert!(matches!(
-        error.kind,
-        TypeErrorKind::CompareTypes { left: "PersonId", right: "OrderId", .. }
-    ));
+    assert!(matches!(error.kind, TypeErrorKind::CompareTypes { left: "PersonId", right: "OrderId", .. }));
     says(&error, &["`PersonId`", "`OrderId`"]);
     let error = refuse("select name = 1 as b from person");
-    assert!(matches!(
-        error.kind,
-        TypeErrorKind::CompareStorage { left: Storage::Text, right: Storage::Integer, .. }
-    ));
+    assert!(matches!(error.kind, TypeErrorKind::CompareStorage { left: Storage::Text, right: Storage::Integer, .. }));
     let error = refuse("select 1 as x from person where $a = $b");
     assert!(matches!(error.kind, TypeErrorKind::ParamsBothSides { left: "a", right: "b", .. }));
     says(&error, &["$a", "$b", "cast"]);
@@ -410,10 +364,7 @@ fn a_leading_literal_cannot_erase_a_comparison_newtype() {
         "select p.name from person as p join orders as o on p.id = o.person \
          where $x in (1, p.id, o.id)",
     );
-    assert!(matches!(
-        error.kind,
-        TypeErrorKind::CompareTypes { left: "PersonId", right: "OrderId", .. }
-    ));
+    assert!(matches!(error.kind, TypeErrorKind::CompareTypes { left: "PersonId", right: "OrderId", .. }));
 }
 
 #[test]
@@ -442,26 +393,17 @@ fn ambiguous_schema_names_do_not_depend_on_declaration_order() {
 #[test]
 fn is_is_non_null_and_its_parameter_nullable() {
     let d = describe("select city is $c as m, name is not $n as k from person");
-    assert_eq!(
-        rows(&d),
-        [col("m", ty(Storage::Boolean, BOOL, false)), col("k", ty(Storage::Boolean, BOOL, false))]
-    );
+    assert_eq!(rows(&d), [col("m", ty(Storage::Boolean, BOOL, false)), col("k", ty(Storage::Boolean, BOOL, false))]);
     assert_eq!(
         d.params[..],
-        [
-            scalar("c", ty(Storage::Text, STRING, true)),
-            scalar("n", ty(Storage::Text, STRING, true))
-        ]
+        [scalar("c", ty(Storage::Text, STRING, true)), scalar("n", ty(Storage::Text, STRING, true))]
     );
 }
 
 #[test]
 fn is_null_takes_a_typed_operand() {
     let d = describe("select city is null as n, name is not null as m from person");
-    assert_eq!(
-        rows(&d),
-        [col("n", ty(Storage::Boolean, BOOL, false)), col("m", ty(Storage::Boolean, BOOL, false))]
-    );
+    assert_eq!(rows(&d), [col("n", ty(Storage::Boolean, BOOL, false)), col("m", ty(Storage::Boolean, BOOL, false))]);
     let error = refuse("select 1 as x from person where $p is null");
     assert!(matches!(error.kind, TypeErrorKind::NeedsCast { what: What::Param("p"), .. }));
     says(&error, &["$p", "cast"]);
@@ -472,25 +414,15 @@ fn in_and_between_compare_each_entry() {
     let d = describe("select name from person where id in ($a, $b, 3)");
     assert_eq!(
         d.params[..],
-        [
-            scalar("a", ty(Storage::Integer, PERSON_ID, false)),
-            scalar("b", ty(Storage::Integer, PERSON_ID, false)),
-        ]
+        [scalar("a", ty(Storage::Integer, PERSON_ID, false)), scalar("b", ty(Storage::Integer, PERSON_ID, false)),]
     );
     let d = describe("select name from person where id not in $ids");
-    assert_eq!(
-        d.params[..],
-        [Param { name: "ids", ty: ty(Storage::Integer, PERSON_ID, false), list: true }]
-    );
-    let d =
-        describe("select city in ('a', 'b') as c from person where age between $lo and $hi + 1");
+    assert_eq!(d.params[..], [Param { name: "ids", ty: ty(Storage::Integer, PERSON_ID, false), list: true }]);
+    let d = describe("select city in ('a', 'b') as c from person where age between $lo and $hi + 1");
     assert_eq!(rows(&d), [col("c", ty(Storage::Boolean, BOOL, true))]);
     assert_eq!(
         d.params[..],
-        [
-            scalar("lo", ty(Storage::Integer, I64, false)),
-            scalar("hi", ty(Storage::Integer, I64, false))
-        ]
+        [scalar("lo", ty(Storage::Integer, I64, false)), scalar("hi", ty(Storage::Integer, I64, false))]
     );
     let error = refuse("select name from person where name in (1, 2)");
     assert!(matches!(error.kind, TypeErrorKind::CompareStorage { .. }));
@@ -499,19 +431,12 @@ fn in_and_between_compare_each_entry() {
 #[test]
 fn like_takes_two_texts() {
     let d = describe("select name like $p as m, city like 'a%' as c from person");
-    assert_eq!(
-        rows(&d),
-        [col("m", ty(Storage::Boolean, BOOL, false)), col("c", ty(Storage::Boolean, BOOL, true))]
-    );
+    assert_eq!(rows(&d), [col("m", ty(Storage::Boolean, BOOL, false)), col("c", ty(Storage::Boolean, BOOL, true))]);
     assert_eq!(d.params[..], [scalar("p", ty(Storage::Text, STRING, false))]);
     let error = refuse("select age like 'a' as x from person");
     assert!(matches!(
         error.kind,
-        TypeErrorKind::WrongStorage {
-            what: What::Column("age"),
-            expected: Expected::One(Storage::Text),
-            ..
-        }
+        TypeErrorKind::WrongStorage { what: What::Column("age"), expected: Expected::One(Storage::Text), .. }
     ));
 }
 
@@ -553,10 +478,7 @@ fn cast_gives_its_type_and_a_parameter_takes_it() {
     );
     assert_eq!(
         d.params[..],
-        [
-            scalar("n", ty(Storage::Integer, I64, false)),
-            scalar("f", ty(Storage::Boolean, BOOL, false))
-        ]
+        [scalar("n", ty(Storage::Integer, I64, false)), scalar("f", ty(Storage::Boolean, BOOL, false))]
     );
 }
 
@@ -571,10 +493,7 @@ fn typed_null_takes_the_nullable_boolean_type_on_both_engines() {
 #[test]
 fn a_number_cannot_cast_to_boolean() {
     let error = refuse("select cast(age as boolean) as b from person");
-    assert!(matches!(
-        error.kind,
-        TypeErrorKind::CastToBoolean { what: What::Column("age"), found: Storage::Integer }
-    ));
+    assert!(matches!(error.kind, TypeErrorKind::CastToBoolean { what: What::Column("age"), found: Storage::Integer }));
     says(&error, &["`age`", "boolean", "<> 0"]);
 }
 
@@ -597,10 +516,7 @@ fn aggregates_have_their_types() {
         ]
     );
     let error = refuse("select max(active) as m from person");
-    assert!(matches!(
-        error.kind,
-        TypeErrorKind::WrongStorage { expected: Expected::NotBoolean, .. }
-    ));
+    assert!(matches!(error.kind, TypeErrorKind::WrongStorage { expected: Expected::NotBoolean, .. }));
     let error = refuse("select sum(name) as s from person");
     assert!(matches!(error.kind, TypeErrorKind::WrongStorage { expected: Expected::Number, .. }));
 }
@@ -654,29 +570,17 @@ fn aggregates_are_refused_in_where_on_group_by_and_each_other() {
         TypeErrorKind::AggregateNotAllowed { function: "count", place: Place::InsideAggregate }
     ));
     let error = refuse("select count(*) as n from person group by count(*)");
-    assert!(matches!(
-        error.kind,
-        TypeErrorKind::AggregateNotAllowed { place: Place::Clause("group by"), .. }
-    ));
+    assert!(matches!(error.kind, TypeErrorKind::AggregateNotAllowed { place: Place::Clause("group by"), .. }));
     let error = refuse("select person.name from person join orders on count(*) > 0");
-    assert!(matches!(
-        error.kind,
-        TypeErrorKind::AggregateNotAllowed { place: Place::Clause("on"), .. }
-    ));
+    assert!(matches!(error.kind, TypeErrorKind::AggregateNotAllowed { place: Place::Clause("on"), .. }));
     let error = refuse("update person set age = count(*)");
-    assert!(matches!(
-        error.kind,
-        TypeErrorKind::AggregateNotAllowed { place: Place::Clause("set"), .. }
-    ));
+    assert!(matches!(error.kind, TypeErrorKind::AggregateNotAllowed { place: Place::Clause("set"), .. }));
 }
 
 #[test]
 fn a_grouped_select_reads_only_grouped_columns_outside_aggregates() {
     let d = describe("select city, count(*) as n from person group by city having count(*) > 1");
-    assert_eq!(
-        rows(&d),
-        [col("city", ty(Storage::Text, STRING, true)), col("n", ty(Storage::Integer, I64, false))]
-    );
+    assert_eq!(rows(&d), [col("city", ty(Storage::Text, STRING, true)), col("n", ty(Storage::Integer, I64, false))]);
     describe("select age + 1 as a, count(*) as n from person group by age + 1");
     describe("select person.city as c from person group by city");
     let error = refuse("select name, count(*) as n from person group by city");
@@ -714,10 +618,7 @@ fn where_is_boolean_and_limit_an_integer_never_null() {
         }
     ));
     let error = refuse("select name from person limit 'a'");
-    assert!(matches!(
-        error.kind,
-        TypeErrorKind::WrongStorage { place: Place::Clause("limit"), .. }
-    ));
+    assert!(matches!(error.kind, TypeErrorKind::WrongStorage { place: Place::Clause("limit"), .. }));
     let error = refuse("select name from person limit age");
     assert!(matches!(error.kind, TypeErrorKind::ColumnNotAllowed { column: "age", .. }));
     let error = refuse("select name from person limit null");
@@ -737,8 +638,7 @@ fn result_columns_are_named_and_stars_expand() {
             col("active", ty(Storage::Boolean, BOOL, false)),
         ]
     );
-    let d =
-        describe("select o.*, p.name from person as p left join orders as o on o.person = p.id");
+    let d = describe("select o.*, p.name from person as p left join orders as o on o.person = p.id");
     assert_eq!(
         rows(&d),
         [
@@ -774,8 +674,7 @@ fn order_by_names_an_alias_or_an_expression() {
 
 #[test]
 fn insert_types_each_value_to_its_column() {
-    let d =
-        describe("insert into person (name, age, city, active) values ($name, $age, $city, true)");
+    let d = describe("insert into person (name, age, city, active) values ($name, $age, $city, true)");
     assert_eq!(
         d.params[..],
         [
@@ -788,21 +687,13 @@ fn insert_types_each_value_to_its_column() {
     let d = describe("insert into orders (person, total) values ($p, $t), ($p, 2.5)");
     assert_eq!(
         d.params[..],
-        [
-            scalar("p", ty(Storage::Integer, PERSON_ID, false)),
-            scalar("t", ty(Storage::Real, F64, false))
-        ]
+        [scalar("p", ty(Storage::Integer, PERSON_ID, false)), scalar("t", ty(Storage::Real, F64, false))]
     );
-    let d = describe(
-        "insert into person (id, name, age, active) values ($id, 'a', 1, true) returning id, name",
-    );
+    let d = describe("insert into person (id, name, age, active) values ($id, 'a', 1, true) returning id, name");
     assert_eq!(d.params[..], [scalar("id", ty(Storage::Integer, PERSON_ID, false))]);
     assert_eq!(
         rows(&d),
-        [
-            col("id", ty(Storage::Integer, PERSON_ID, false)),
-            col("name", ty(Storage::Text, STRING, false))
-        ]
+        [col("id", ty(Storage::Integer, PERSON_ID, false)), col("name", ty(Storage::Text, STRING, false))]
     );
 }
 
@@ -869,10 +760,7 @@ fn parameters_are_ordered_by_first_appearance() {
     let d = describe("select name from person where $b = age and id = $a and age < $b");
     assert_eq!(
         d.params[..],
-        [
-            scalar("b", ty(Storage::Integer, I64, false)),
-            scalar("a", ty(Storage::Integer, PERSON_ID, false))
-        ]
+        [scalar("b", ty(Storage::Integer, I64, false)), scalar("a", ty(Storage::Integer, PERSON_ID, false))]
     );
 }
 
@@ -889,10 +777,7 @@ fn one_name_at_two_types_is_refused() {
 #[test]
 fn a_parameter_no_position_types_is_refused() {
     let error = refuse("select $x as x");
-    assert!(matches!(
-        error.kind,
-        TypeErrorKind::NeedsCast { what: What::Param("x"), place: Place::Result }
-    ));
+    assert!(matches!(error.kind, TypeErrorKind::NeedsCast { what: What::Param("x"), place: Place::Result }));
     says(&error, &["$x", "cast"]);
 }
 
@@ -912,13 +797,9 @@ fn a_compared_parameter_takes_its_columns_type() {
         let table = *tape.one_of(&TABLES, "table");
         let column = &table.columns[tape.index(table.columns.len(), "column")];
         let is = tape.bool("is");
-        let text: &'static str = format!(
-            "select 1 as one from {} where {} {} $p",
-            table.name,
-            column.name,
-            if is { "is" } else { "=" }
-        )
-        .leak();
+        let text: &'static str =
+            format!("select 1 as one from {} where {} {} $p", table.name, column.name, if is { "is" } else { "=" })
+                .leak();
         let d = describe(text);
         assert!(compared_param_holds(column, is, &d.params), "{text}: {:?}", d.params);
     });
@@ -933,11 +814,7 @@ fn the_oracle_catches_a_parameter_given_the_plain_type() {
 /// The oracle: the `left join`'s right column `v` is nullable with its column's type, and the
 /// left side's `n` keeps its non-null type.
 fn left_join_holds(columns: &[ResultCol<'static>], column: &Column<'static>) -> bool {
-    columns
-        == [
-            col("v", ty(column.storage, column.rust, true)),
-            col("n", ty(Storage::Text, STRING, false)),
-        ]
+    columns == [col("v", ty(column.storage, column.rust, true)), col("n", ty(Storage::Text, STRING, false))]
 }
 
 fn left_join_text(column: &Column<'static>) -> &'static str {
@@ -968,22 +845,14 @@ fn the_oracle_catches_a_left_join_that_keeps_non_null() {
     let planted = infer_planted(&SCHEMA, &statement, Plant::LeftJoinKeepsNonNull, TestHeap).unwrap();
     assert!(!left_join_holds(rows(&planted), column));
     // The plant changes exactly the right side's nullability.
-    assert_eq!(
-        rows(&planted),
-        [col("v", ty(Storage::Real, F64, false)), col("n", ty(Storage::Text, STRING, false))]
-    );
+    assert_eq!(rows(&planted), [col("v", ty(Storage::Real, F64, false)), col("n", ty(Storage::Text, STRING, false))]);
     assert_eq!(planted.params[..], describe(text).params[..]);
 }
 
 // Rendering.
 
-fn rendered(
-    text: &'static str,
-    backend: Backend,
-    lens: &[u32],
-) -> Result<(String, Vec<Slot>), RenderError> {
-    let checked =
-        crate::check(&SCHEMA, text, TestHeap).unwrap_or_else(|error| panic!("{text}: {error}"));
+fn rendered(text: &'static str, backend: Backend, lens: &[u32]) -> Result<(String, Vec<Slot>), RenderError> {
+    let checked = crate::check(&SCHEMA, text, TestHeap).unwrap_or_else(|error| panic!("{text}: {error}"));
     let out = render(&checked, backend, lens, TestHeap)?;
     Ok((String::from_utf8(out.text.as_slice().to_vec()).unwrap(), out.slots.as_slice().to_vec()))
 }
@@ -996,16 +865,10 @@ fn text_of(text: &'static str, backend: Backend, lens: &[u32]) -> (String, Vec<S
 fn a_repeated_parameter_has_one_placeholder() {
     let text = "select name from person where age > $min and age < $min + 10";
     let (sqlite, slots) = text_of(text, Backend::Sqlite, &[]);
-    assert_eq!(
-        sqlite,
-        r#"select "name" as "name" from "person" where ("age" > ?1) and ("age" < (?1 + 10))"#
-    );
+    assert_eq!(sqlite, r#"select "name" as "name" from "person" where ("age" > ?1) and ("age" < (?1 + 10))"#);
     assert_eq!(slots, [Slot::Scalar { param: 0 }]);
     let (postgres, slots) = text_of(text, Backend::Postgres, &[]);
-    assert_eq!(
-        postgres,
-        r#"select "name" as "name" from "person" where ("age" > $1) and ("age" < ($1 + 10::bigint))"#
-    );
+    assert_eq!(postgres, r#"select "name" as "name" from "person" where ("age" > $1) and ("age" < ($1 + 10::bigint))"#);
     assert_eq!(slots, [Slot::Scalar { param: 0 }]);
 }
 
@@ -1013,10 +876,7 @@ fn a_repeated_parameter_has_one_placeholder() {
 fn a_list_parameter_is_a_placeholder_per_entry_or_an_array() {
     let text = "select name from person where id in $ids and age > $a";
     let (sqlite, slots) = text_of(text, Backend::Sqlite, &[3]);
-    assert_eq!(
-        sqlite,
-        r#"select "name" as "name" from "person" where ("id" in (?1, ?2, ?3)) and ("age" > ?4)"#
-    );
+    assert_eq!(sqlite, r#"select "name" as "name" from "person" where ("id" in (?1, ?2, ?3)) and ("age" > ?4)"#);
     assert_eq!(
         slots,
         [
@@ -1027,37 +887,24 @@ fn a_list_parameter_is_a_placeholder_per_entry_or_an_array() {
         ]
     );
     let (sqlite, slots) = text_of(text, Backend::Sqlite, &[0]);
-    assert_eq!(
-        sqlite,
-        r#"select "name" as "name" from "person" where ("id" in ()) and ("age" > ?1)"#
-    );
+    assert_eq!(sqlite, r#"select "name" as "name" from "person" where ("id" in ()) and ("age" > ?1)"#);
     assert_eq!(slots, [Slot::Scalar { param: 1 }]);
     let (postgres, slots) = text_of(text, Backend::Postgres, &[3]);
-    assert_eq!(
-        postgres,
-        r#"select "name" as "name" from "person" where ("id" = any($1)) and ("age" > $2)"#
-    );
+    assert_eq!(postgres, r#"select "name" as "name" from "person" where ("id" = any($1)) and ("age" > $2)"#);
     assert_eq!(slots, [Slot::Array { param: 0 }, Slot::Scalar { param: 1 }]);
-    let (postgres, _) =
-        text_of("select name from person where id not in $ids", Backend::Postgres, &[2]);
+    let (postgres, _) = text_of("select name from person where id not in $ids", Backend::Postgres, &[2]);
     assert_eq!(postgres, r#"select "name" as "name" from "person" where "id" <> all($1)"#);
 }
 
 #[test]
 fn a_list_parameter_is_used_once_on_sqlite_and_its_lengths_match() {
     let text = "select name from person where id in $ids or id in $ids";
-    assert!(matches!(
-        rendered(text, Backend::Sqlite, &[0]),
-        Err(RenderError::ListUsedTwice { .. })
-    ));
+    assert!(matches!(rendered(text, Backend::Sqlite, &[0]), Err(RenderError::ListUsedTwice { .. })));
     let error = rendered(text, Backend::Sqlite, &[2]).unwrap_err();
     assert!(matches!(&error, RenderError::ListUsedTwice { param, .. } if param.as_str() == "ids"));
     assert!(format!("{error}").contains("$ids"));
     let (postgres, slots) = text_of(text, Backend::Postgres, &[2]);
-    assert_eq!(
-        postgres,
-        r#"select "name" as "name" from "person" where ("id" = any($1)) or ("id" = any($1))"#
-    );
+    assert_eq!(postgres, r#"select "name" as "name" from "person" where ("id" = any($1)) or ("id" = any($1))"#);
     assert_eq!(slots, [Slot::Array { param: 0 }]);
     let error = rendered(text, Backend::Sqlite, &[]).unwrap_err();
     assert!(matches!(error, RenderError::ListLens { expected: 1, found: 0 }));
@@ -1069,26 +916,16 @@ fn a_shared_name_prefix_keeps_independent_list_lengths_and_numbers() {
     let (_, slots) = text_of(text, Backend::Sqlite, &[0, 2]);
     assert_eq!(
         slots,
-        [
-            Slot::Scalar { param: 1 },
-            Slot::ListItem { param: 2, index: 0 },
-            Slot::ListItem { param: 2, index: 1 },
-        ]
+        [Slot::Scalar { param: 1 }, Slot::ListItem { param: 2, index: 0 }, Slot::ListItem { param: 2, index: 1 },]
     );
-    assert!(matches!(
-        rendered(text, Backend::Sqlite, &[]),
-        Err(RenderError::ListLens { expected: 2, found: 0 })
-    ));
+    assert!(matches!(rendered(text, Backend::Sqlite, &[]), Err(RenderError::ListLens { expected: 2, found: 0 })));
 }
 
 #[test]
 fn is_is_null_safe_equality_on_both_engines() {
     let text = "select name from person where city is $c and city is not $c";
     let (sqlite, _) = text_of(text, Backend::Sqlite, &[]);
-    assert_eq!(
-        sqlite,
-        r#"select "name" as "name" from "person" where ("city" is ?1) and ("city" is not ?1)"#
-    );
+    assert_eq!(sqlite, r#"select "name" as "name" from "person" where ("city" is ?1) and ("city" is not ?1)"#);
     let (postgres, _) = text_of(text, Backend::Postgres, &[]);
     assert_eq!(
         postgres,
@@ -1100,15 +937,9 @@ fn is_is_null_safe_equality_on_both_engines() {
 fn zero_divisors_give_null_without_duplicating_bindings() {
     let text = "select age / $n as d, age % $n as m from person";
     let (postgres, slots) = text_of(text, Backend::Postgres, &[]);
-    assert_eq!(
-        postgres,
-        r#"select "age" / nullif($1, 0) as "d", "age" % nullif($1, 0) as "m" from "person""#
-    );
+    assert_eq!(postgres, r#"select "age" / nullif($1, 0) as "d", "age" % nullif($1, 0) as "m" from "person""#);
     assert_eq!(slots, [Slot::Scalar { param: 0 }]);
-    assert_eq!(
-        text_of(text, Backend::Sqlite, &[]).0,
-        r#"select "age" / ?1 as "d", "age" % ?1 as "m" from "person""#
-    );
+    assert_eq!(text_of(text, Backend::Sqlite, &[]).0, r#"select "age" / ?1 as "d", "age" % ?1 as "m" from "person""#);
 }
 
 #[test]
@@ -1118,10 +949,7 @@ fn postgres_text_blob_round_trip_preserves_literal_backslashes() {
         text_of(text, Backend::Postgres, &[]).0,
         r#"select cast(pg_catalog.convert_from(pg_catalog.convert_to(cast(E'\\x41' as text), 'UTF8'), 'UTF8') as text) as "t""#
     );
-    assert_eq!(
-        text_of(text, Backend::Sqlite, &[]).0,
-        r#"select cast(cast('\x41' as blob) as text) as "t""#
-    );
+    assert_eq!(text_of(text, Backend::Sqlite, &[]).0, r#"select cast(cast('\x41' as blob) as text) as "t""#);
 }
 
 #[test]
@@ -1139,8 +967,7 @@ fn postgres_integer_casts_truncate_and_return_bigint() {
 
 #[test]
 fn literals_are_written_as_each_engine_reads_them() {
-    let text =
-        "select 1 as i, 1.5 as r, 'a''b' as t, x'0aff' as b, true as y, -9223372036854775808 as m";
+    let text = "select 1 as i, 1.5 as r, 'a''b' as t, x'0aff' as b, true as y, -9223372036854775808 as m";
     let (sqlite, _) = text_of(text, Backend::Sqlite, &[]);
     assert_eq!(
         sqlite,
@@ -1232,20 +1059,14 @@ fn every_result_column_is_written_with_its_name() {
         sqlite,
         r#"select "person"."id" as "id", "person"."name" as "name", "person"."age" as "age", "person"."city" as "city", "person"."active" as "active" from "person""#
     );
-    let (sqlite, _) = text_of(
-        "select o.*, p.name from person as p join orders as o on o.person = p.id",
-        Backend::Sqlite,
-        &[],
-    );
+    let (sqlite, _) =
+        text_of("select o.*, p.name from person as p join orders as o on o.person = p.id", Backend::Sqlite, &[]);
     assert_eq!(
         sqlite,
         r#"select "o"."id" as "id", "o"."person" as "person", "o"."total" as "total", "o"."note" as "note", "p"."name" as "name" from "person" as "p" join "orders" as "o" on "o"."person" = "p"."id""#
     );
-    let (sqlite, slots) = text_of(
-        "insert into person (name, age, active) values ($n, 1, true) returning id",
-        Backend::Sqlite,
-        &[],
-    );
+    let (sqlite, slots) =
+        text_of("insert into person (name, age, active) values ($n, 1, true) returning id", Backend::Sqlite, &[]);
     assert_eq!(
         sqlite,
         r#"insert into "person" ("name", "age", "active") values (?1, 1, (1 = 1)) returning "id" as "id""#
@@ -1257,18 +1078,14 @@ fn every_result_column_is_written_with_its_name() {
 fn order_by_and_offset_mean_one_thing_on_both_engines() {
     let text = "select name from person order by age desc, name limit 10 offset 2";
     let (sqlite, _) = text_of(text, Backend::Sqlite, &[]);
-    assert_eq!(
-        sqlite,
-        r#"select "name" as "name" from "person" order by "age" desc, "name" limit 10 offset 2"#
-    );
+    assert_eq!(sqlite, r#"select "name" as "name" from "person" order by "age" desc, "name" limit 10 offset 2"#);
     let (postgres, _) = text_of(text, Backend::Postgres, &[]);
     assert_eq!(
         postgres,
         r#"select "name" as "name" from "person" order by "age" desc nulls last, "name" nulls first limit 10::bigint offset 2::bigint"#
     );
     // An `offset` without `limit` does not parse; one built by hand has no text.
-    let mut checked =
-        crate::check(&SCHEMA, "select name from person limit 1 offset 2", TestHeap).unwrap();
+    let mut checked = crate::check(&SCHEMA, "select name from person limit 1 offset 2", TestHeap).unwrap();
     let crate::ast::Statement::Select(select) = &mut checked.statement else {
         panic!("a select parsed as another statement");
     };
@@ -1293,8 +1110,7 @@ fn numbered_in_order(text: &[u8], slots: &[Slot], backend: Backend) -> bool {
             at += 1;
             continue;
         }
-        let digits: Vec<u8> =
-            text[at + 1..].iter().copied().take_while(u8::is_ascii_digit).collect();
+        let digits: Vec<u8> = text[at + 1..].iter().copied().take_while(u8::is_ascii_digit).collect();
         if digits.is_empty() {
             return false;
         }
@@ -1321,8 +1137,7 @@ fn numbered_in_order(text: &[u8], slots: &[Slot], backend: Backend) -> bool {
     })
 }
 
-const PLACEHOLDERS: &str =
-    "select name from person where id in $a and age > $x and id not in $b and age < $x";
+const PLACEHOLDERS: &str = "select name from person where id in $a and age > $x and id not in $b and age < $x";
 
 /// The invariant: placeholders are numbered from 1 in the order they first appear, each with
 /// one slot; a SQLite list of length n is n `ListItem` slots, a Postgres list one `Array`.
@@ -1337,17 +1152,9 @@ fn numbered_in_order_for_any_lists(tape: &Tape) {
     let backend = *tape.one_of(&[Backend::Sqlite, Backend::Postgres], "backend");
     let checked = crate::check(&SCHEMA, PLACEHOLDERS, TestHeap).unwrap();
     let out = render(&checked, backend, &[a, b], TestHeap).unwrap();
-    assert!(
-        numbered_in_order(&out.text, &out.slots, backend),
-        "{:?}",
-        String::from_utf8_lossy(&out.text)
-    );
-    let items = |param| {
-        out.slots
-            .iter()
-            .filter(|slot| matches!(slot, Slot::ListItem { param: p, .. } if *p == param))
-            .count()
-    };
+    assert!(numbered_in_order(&out.text, &out.slots, backend), "{:?}", String::from_utf8_lossy(&out.text));
+    let items =
+        |param| out.slots.iter().filter(|slot| matches!(slot, Slot::ListItem { param: p, .. } if *p == param)).count();
     match backend {
         Backend::Sqlite => {
             assert_eq!(u32::try_from(items(0)), Ok(a));
@@ -1394,19 +1201,10 @@ fn statements_at_the_bound() -> [(&'static str, String); 6] {
     }
     [
         ("sums", format!("select {sums} as s from person")),
-        (
-            "neg-parens",
-            format!("select {}age{} as n from person", "-(".repeat(depth), ")".repeat(depth)),
-        ),
+        ("neg-parens", format!("select {}age{} as n from person", "-(".repeat(depth), ")".repeat(depth))),
         ("nots", format!("select {}active as b from person", "not ".repeat(depth))),
         ("cases", format!("select {cases} as c from person")),
-        (
-            "long-and",
-            format!(
-                "select name from person where age = 0{}",
-                " and age = 1".repeat(LONG_CHAIN - 1)
-            ),
-        ),
+        ("long-and", format!("select name from person where age = 0{}", " and age = 1".repeat(LONG_CHAIN - 1))),
         ("long-sum", format!("select age{} as s from person", " + age".repeat(LONG_CHAIN - 1))),
     ]
 }
@@ -1420,13 +1218,9 @@ fn inferring_and_rendering_at_the_bound_use_at_most_the_stack_bound() {
     use crate::tests::stack;
     let mut failures = Vec::new();
     for (name, text) in statements_at_the_bound() {
-        let checked = stack::measure(&mut failures, name, "check", || {
-            crate::check(&SCHEMA, &text, TestHeap)
-        })
-        .unwrap_or_else(|error| panic!("{name}: `{text}` did not check: {error}"));
-        for (backend, phase) in
-            [(Backend::Sqlite, "render-sqlite"), (Backend::Postgres, "render-postgres")]
-        {
+        let checked = stack::measure(&mut failures, name, "check", || crate::check(&SCHEMA, &text, TestHeap))
+            .unwrap_or_else(|error| panic!("{name}: `{text}` did not check: {error}"));
+        for (backend, phase) in [(Backend::Sqlite, "render-sqlite"), (Backend::Postgres, "render-postgres")] {
             stack::measure(&mut failures, name, phase, || render(&checked, backend, &[], TestHeap))
                 .unwrap_or_else(|error| panic!("{name}: did not render for {backend:?}: {error}"));
         }

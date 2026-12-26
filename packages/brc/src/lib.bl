@@ -70,7 +70,11 @@ pub type BadRow(text: String)
 
 impl fmt::Display for BadRow {
     fn fmt(self, mut f: fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "this row is not a name, `;` and a number from -99.9 to 99.9 with one digit after the point: {:?}", self.text)
+        write!(
+            f,
+            "this row is not a name, `;` and a number from -99.9 to 99.9 with one digit after the point: {:?}",
+            self.text
+        )
     }
 }
 

@@ -40,12 +40,9 @@ pub fn shape(id: TypeId) -> Shape {
         return Shape::Parts;
     }
     match id.info().kind {
-        TypeKind::Bool
-        | TypeKind::Char
-        | TypeKind::Int
-        | TypeKind::Float
-        | TypeKind::Str(_)
-        | TypeKind::FnPtr => Shape::Leaf,
+        TypeKind::Bool | TypeKind::Char | TypeKind::Int | TypeKind::Float | TypeKind::Str(_) | TypeKind::FnPtr => {
+            Shape::Leaf
+        }
         TypeKind::Tuple | TypeKind::Struct | TypeKind::Enum => Shape::Parts,
         TypeKind::Array | TypeKind::Slice => Shape::Elements,
         TypeKind::Reference => Shape::Borrow,
@@ -126,11 +123,7 @@ pub fn arg(id: TypeId, at: usize) -> Option<TypeId> {
     if at >= generics.len() {
         return None;
     }
-    if let Generic::Type(it) = &generics[at] {
-        Some(it.ty)
-    } else {
-        None
-    }
+    if let Generic::Type(it) = &generics[at] { Some(it.ty) } else { None }
 }
 
 /// Whether the type implements the trait whose `dyn` type has the id `marker`. Asked of the
@@ -168,7 +161,14 @@ pub fn name(id: TypeId) -> &'static str {
 }
 
 /// The first `len` bytes as text, or a diagnostic for an invalid length or UTF-8 prefix.
-#[blaze::limit(block, io, suspend, positions, state, trusted = "split_at only reborrows the shared bytes and from_utf8 only validates the prefix")]
+#[blaze::limit(
+    block,
+    io,
+    suspend,
+    positions,
+    state,
+    trusted = "split_at only reborrows the shared bytes and from_utf8 only validates the prefix"
+)]
 #[blaze::may(panic)]
 pub const fn text(bytes: &[u8], len: usize) -> &str {
     if len > bytes.len() {

@@ -22,23 +22,64 @@ const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
         cli::FlagSpec { long: "fixed-strings", short: Some('F'), help: "PATTERN is plain text", .. },
         cli::FlagSpec { long: "glob", short: Some('g'), help: "PATTERN is one of the shell, for the whole name", .. },
         cli::FlagSpec { long: "full-path", short: Some('p'), help: "match the path from the root, not the name", .. },
-        cli::FlagSpec { long: "ignore-case", short: Some('i'), help: "a and A are the same; so too if PATTERN has no capital", .. },
+        cli::FlagSpec {
+            long: "ignore-case",
+            short: Some('i'),
+            help: "a and A are the same; so too if PATTERN has no capital",
+            ..
+        },
         cli::FlagSpec { long: "case-sensitive", short: Some('s'), help: "a and A are never the same", .. },
-        cli::FlagSpec { long: "print0", short: Some('0'), help: "a zero byte behind each path in place of a newline", .. },
+        cli::FlagSpec {
+            long: "print0",
+            short: Some('0'),
+            help: "a zero byte behind each path in place of a newline",
+            ..
+        },
         cli::FlagSpec { long: "absolute-path", short: Some('a'), help: "print paths from the root", .. },
         cli::FlagSpec { long: "quiet", short: Some('q'), help: "print nothing, and stop at the first one", .. },
     ],
     opts: &[
-        cli::OptSpec { long: "type", short: Some('t'), value_name: "TYPE", multiple: true, help: "f(ile), d(irectory), l (symlink); e(mpty) with or without one of them", .. },
-        cli::OptSpec { long: "extension", short: Some('e'), value_name: "END", multiple: true, help: "only names with a dot and this at the end", .. },
-        cli::OptSpec { long: "max-depth", short: Some('d'), value_name: "N", help: "go down N directories at most", .. },
+        cli::OptSpec {
+            long: "type",
+            short: Some('t'),
+            value_name: "TYPE",
+            multiple: true,
+            help: "f(ile), d(irectory), l (symlink); e(mpty) with or without one of them",
+            ..
+        },
+        cli::OptSpec {
+            long: "extension",
+            short: Some('e'),
+            value_name: "END",
+            multiple: true,
+            help: "only names with a dot and this at the end",
+            ..
+        },
+        cli::OptSpec {
+            long: "max-depth",
+            short: Some('d'),
+            value_name: "N",
+            help: "go down N directories at most",
+            ..
+        },
         cli::OptSpec { long: "min-depth", value_name: "N", help: "leave out what is less than N down", .. },
-        cli::OptSpec { long: "exclude", short: Some('E'), value_name: "GLOB", multiple: true, help: "leave out what matches, with all below it", .. },
+        cli::OptSpec {
+            long: "exclude",
+            short: Some('E'),
+            value_name: "GLOB",
+            multiple: true,
+            help: "leave out what matches, with all below it",
+            ..
+        },
         cli::OptSpec { long: "max-results", value_name: "N", help: "stop after N", .. },
         cli::OptSpec { long: "threads", short: Some('j'), value_name: "N", help: "how many threads look", .. },
     ],
     positionals: &[
-        cli::PositionalSpec { name: "PATTERN", help: "a regular expression for a part of the name; all names without one", .. },
+        cli::PositionalSpec {
+            name: "PATTERN",
+            help: "a regular expression for a part of the name; all names without one",
+            ..
+        },
         cli::PositionalSpec { name: "PATH", multiple: true, help: "where to look; here without one", .. },
     ],
     after_help: "The order is that in which they are found. Links are printed and not followed.\n\
@@ -106,7 +147,9 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> io::Result<u8> {
                 return .Stop;
             }
             wanted.print(&entry, mut state.out);
-            if state.out.len() >= FULL && let Err(error) = write(mut state.out) {
+            if state.out.len() >= FULL
+                && let Err(error) = write(mut state.out)
+            {
                 state.fault = Some(error);
                 return .Stop;
             }
@@ -141,9 +184,13 @@ impl Wanted {
                 None => self.pattern.is_in(entry.name()),
                 Some(root) => {
                     let path = entry.path.strip_prefix(b"./").unwrap_or(entry.path);
-                    let whole = if path.first() == Some(&b'/') { path.to_vec() } else { [root.as_bytes(), b"/", path].concat() };
+                    let whole = if path.first() == Some(&b'/') {
+                        path.to_vec()
+                    } else {
+                        [root.as_bytes(), b"/", path].concat()
+                    };
                     self.pattern.is_in(&whole)
-                },
+                }
             }
             && (!self.empty || empty(entry))
     }
@@ -184,7 +231,10 @@ fn prepare(matches: &tool::Matches<'_>, here: bool) -> Result<(Rules, Wanted), S
         Some(Err(_)) => Err(format!("--{name} is no number")),
     };
     let all = |name: &str| {
-        matches.opt_all(name, own::Alloc::global()).map(|all| all.to_vec()).map_err(|_| "there is no memory left".to_owned())
+        matches
+            .opt_all(name, own::Alloc::global())
+            .map(|all| all.to_vec())
+            .map_err(|_| "there is no memory left".to_owned())
     };
     let free = matches.flag("unrestricted");
     let threads = number("threads")?.and_then(NonZeroUsize::new);
@@ -205,7 +255,8 @@ fn prepare(matches: &tool::Matches<'_>, here: bool) -> Result<(Rules, Wanted), S
         (false, false) => How::Regex,
     };
     let text = matches.positional(0).unwrap_or("");
-    let fold = !matches.flag("case-sensitive") && (matches.flag("ignore-case") || !text.chars().any(|c| c.is_uppercase()));
+    let fold =
+        !matches.flag("case-sensitive") && (matches.flag("ignore-case") || !text.chars().any(|c| c.is_uppercase()));
     let mut kinds = Vec::new();
     let mut empty = false;
     for name in all("type")? {
@@ -231,7 +282,13 @@ fn prepare(matches: &tool::Matches<'_>, here: bool) -> Result<(Rules, Wanted), S
         least_depth: number("min-depth")?.unwrap_or(0),
         most: number("max-results")?.map_or(u64::MAX, |most| most as u64),
         // A name that starts with `-` is no option for the next program if it has `./` before it.
-        before: if absolute { place + "/" } else if here && zero { "./".to_owned() } else { String::new() },
+        before: if absolute {
+            place + "/"
+        } else if here && zero {
+            "./".to_owned()
+        } else {
+            String::new()
+        },
         cut: if here { 2 } else { 0 },
         last: if zero { 0 } else { b'\n' },
         quiet: matches.flag("quiet"),

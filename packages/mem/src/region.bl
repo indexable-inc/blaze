@@ -137,11 +137,7 @@ impl Region {
         let reserved = crate::align::checked_align_up(bytes.max(1), granule)
             .filter(|&size| size <= (usize::MAX >> 1))
             .ok_or(MemError::TooLarge { tag, what: "a reservation", wanted: bytes })?;
-        let res = os::reserve_sparse(reserved).map_err(|os| MemError::Reserve {
-            tag,
-            bytes: reserved,
-            os,
-        })?;
+        let res = os::reserve_sparse(reserved).map_err(|os| MemError::Reserve { tag, bytes: reserved, os })?;
         tag::reserved(tag, reserved);
         tag::base_pages(reserved);
         let region = Region {
@@ -267,18 +263,14 @@ impl Region {
     #[inline(always)]
     pub unsafe fn at_unchecked(&self, offset: usize) -> NonNull<u8> {
         debug_assert!(offset <= self.reserved);
-        NonNull::new(self.base().as_ptr().wrapping_add(offset))
-            .unwrap_or_else(|| self.past_reservation(offset))
+        NonNull::new(self.base().as_ptr().wrapping_add(offset)).unwrap_or_else(|| self.past_reservation(offset))
     }
 
     #[cold]
     #[inline(never)]
     #[track_caller]
     fn past_reservation(&self, offset: usize) -> ! {
-        panic!(
-            "byte {offset} of a {:?} region of {} reserved bytes: past its reservation",
-            self.tag, self.reserved,
-        )
+        panic!("byte {offset} of a {:?} region of {} reserved bytes: past its reservation", self.tag, self.reserved,)
     }
 
     pub fn reserved(&self) -> usize {
@@ -326,11 +318,7 @@ impl Region {
     /// the region stands now: for an owner that reserves the growth from a limit first.
     pub fn committed_after(&self, len: usize) -> Result<usize, MemError> {
         if len > self.reserved {
-            return Err(MemError::Exhausted {
-                tag: self.tag,
-                reserved: self.reserved,
-                wanted: len,
-            });
+            return Err(MemError::Exhausted { tag: self.tag, reserved: self.reserved, wanted: len });
         }
         let from = self.committed.load(Ordering::Acquire);
         if len <= from {
@@ -338,9 +326,7 @@ impl Region {
         }
         let step = (from / 4).clamp(self.granule, MAX_STEP.max(self.granule));
         let want = len.max(from + step);
-        Ok(crate::align::checked_align_up(want, self.unit(want))
-            .unwrap_or(self.reserved)
-            .min(self.reserved))
+        Ok(crate::align::checked_align_up(want, self.unit(want)).unwrap_or(self.reserved).min(self.reserved))
     }
 
     #[cold]
@@ -371,15 +357,16 @@ impl Region {
                 if from < reuse_end {
                     let page = os::page_size();
                     let start = crate::align::align_down(from, page);
-                    let end = crate::align::checked_align_up(reuse_end, page)
-                        .unwrap_or(self.reserved)
-                        .min(self.reserved);
+                    let end =
+                        crate::align::checked_align_up(reuse_end, page).unwrap_or(self.reserved).min(self.reserved);
                     if end > start {
                         // SAFETY: `[start, end)` is page-aligned and inside this live writable
                         // reservation; marking it reused before publishing `target` ensures no
                         // thread writes to pages the kernel still considers reusable.
-                        unsafe { os::reuse(self.at(start), end - start) }.map_err(|os| {
-                            MemError::Commit { tag: self.tag, bytes: end - start, os }
+                        unsafe { os::reuse(self.at(start), end - start) }.map_err(|os| MemError::Commit {
+                            tag: self.tag,
+                            bytes: end - start,
+                            os,
                         })?;
                     }
                 }
@@ -399,8 +386,10 @@ impl Region {
                     let start = crate::align::align_down(before, os::page_size());
                     // SAFETY: `[start, target)` is page-aligned and inside the reservation
                     // (`target <= reserved`), which lives as long as `self`.
-                    unsafe { os::commit(self.at(start), target - start) }.map_err(|os| {
-                        MemError::Commit { tag: self.tag, bytes: target - start, os }
+                    unsafe { os::commit(self.at(start), target - start) }.map_err(|os| MemError::Commit {
+                        tag: self.tag,
+                        bytes: target - start,
+                        os,
                     })?;
                     let unit = huge_unit();
                     if self.pages == Pages::Transparent && before <= unit && target > unit {
@@ -443,8 +432,11 @@ impl Region {
         if from < base_end {
             // SAFETY: even a sub-granule discard leaves a page-aligned prefix. The rest
             // up to base_end lies inside the reservation and never uses pool mappings.
-            unsafe { os::commit(self.at(from), base_end - from) }
-                .map_err(|os| MemError::Commit { tag: self.tag, bytes: base_end - from, os })?;
+            unsafe { os::commit(self.at(from), base_end - from) }.map_err(|os| MemError::Commit {
+                tag: self.tag,
+                bytes: base_end - from,
+                os,
+            })?;
         }
         let huge_from = from.max(unit);
         if target > huge_from {
@@ -475,12 +467,7 @@ impl Region {
             tag::add(self.tag, target - before);
             // Release: the commit, and the count, are ordered before a reader that sees the
             // new length.
-            match self.committed.compare_exchange_weak(
-                before,
-                target,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match self.committed.compare_exchange_weak(before, target, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     tag::committed(target - before);
                     return Some(before);
@@ -507,9 +494,7 @@ impl Region {
         if self.sparse {
             return Err(OsError::SparseDecommit { tag: self.tag, reserved: self.reserved });
         }
-        let keep = crate::align::checked_align_up(keep, self.unit(keep))
-            .unwrap_or(self.reserved)
-            .min(self.reserved);
+        let keep = crate::align::checked_align_up(keep, self.unit(keep)).unwrap_or(self.reserved).min(self.reserved);
         let committed = *self.committed.get_mut();
         if keep >= committed {
             return Ok(());
@@ -563,14 +548,8 @@ impl Region {
         if self.sparse {
             return Err(OsError::SparseDecommit { tag: self.tag, reserved: self.reserved });
         }
-        let align = if self.pages.is_huge() && keep > huge_unit() {
-            huge_unit()
-        } else {
-            os::page_size()
-        };
-        let keep = crate::align::checked_align_up(keep, align)
-            .unwrap_or(self.reserved)
-            .min(self.reserved);
+        let align = if self.pages.is_huge() && keep > huge_unit() { huge_unit() } else { os::page_size() };
+        let keep = crate::align::checked_align_up(keep, align).unwrap_or(self.reserved).min(self.reserved);
         let committed = *self.committed.get_mut();
         if keep >= committed {
             return Ok(());
@@ -624,8 +603,7 @@ impl Region {
         }
         let page = os::page_size();
         let Some(start) = crate::align::checked_align_up(from, page) else { return 0 };
-        let mut end =
-            crate::align::align_down(from.saturating_add(len), page).min(self.committed());
+        let mut end = crate::align::align_down(from.saturating_add(len), page).min(self.committed());
         if self.pages == Pages::Reserved {
             end = end.min(huge_unit());
         }
@@ -636,11 +614,7 @@ impl Region {
         self.purged_hwm.fetch_max(end, Ordering::Release);
         // SAFETY: [start, end) contains only whole committed pages of this reservation.
         // The caller excludes references and access until reuse.
-        if unsafe { os::purge(self.at(start), end - start) } {
-            end - start
-        } else {
-            0
-        }
+        if unsafe { os::purge(self.at(start), end - start) } { end - start } else { 0 }
     }
 
     /// Sorts and coalesces adjacent or overlapping page-aligned byte ranges within the committed
@@ -717,8 +691,8 @@ impl Region {
         // its lower half and finishes collecting that address window before
         // flushing. Revisit only the unprocessed suffix of the address space.
         // Clipping both ends also splits any run straddling a window boundary.
-        let ordered = ranges.len() > os::EVICT_BATCH
-            && ranges.iter().zip(ranges.iter().skip(1)).all(|(a, b)| a.start <= b.start);
+        let ordered =
+            ranges.len() > os::EVICT_BATCH && ranges.iter().zip(ranges.iter().skip(1)).all(|(a, b)| a.start <= b.start);
         let mut floor = 0;
         'windows: while floor < limit {
             let mut ceiling = limit;
@@ -737,7 +711,8 @@ impl Region {
                     if len >= os::EVICT_BATCH / 2 {
                         if ordered {
                             // Later ranges cannot start before the final run.
-                            let (last, prefix) = buf.get(..len)
+                            let (last, prefix) = buf
+                                .get(..len)
                                 .and_then(|runs| runs.split_last())
                                 .unwrap_or_else(|| crate::sync::abort());
                             floor = last.start;
@@ -749,10 +724,8 @@ impl Region {
                             len = 1;
                         } else if ranges.len() > os::EVICT_BATCH {
                             len /= 2;
-                            ceiling = buf.get(..len)
-                                .and_then(|runs| runs.last())
-                                .unwrap_or_else(|| crate::sync::abort())
-                                .end;
+                            ceiling =
+                                buf.get(..len).and_then(|runs| runs.last()).unwrap_or_else(|| crate::sync::abort()).end;
                         }
                     }
                 }
@@ -798,13 +771,10 @@ impl Region {
         }
         let page = os::page_size();
         let start = crate::align::align_down(from, page);
-        let end = from.checked_add(len)
+        let end = from
+            .checked_add(len)
             .and_then(|end| crate::align::checked_align_up(end, page))
-            .ok_or(MemError::TooLarge {
-                tag: self.tag,
-                what: "the end of a reuse range",
-                wanted: usize::MAX,
-            })?;
+            .ok_or(MemError::TooLarge { tag: self.tag, what: "the end of a reuse range", wanted: usize::MAX })?;
         let committed = self.committed();
         assert!(
             end <= committed,
@@ -851,13 +821,15 @@ impl Region {
             return Ok(());
         }
         let previous = self.claim_mode(RANGES, "reusing");
-        self.held.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-            held.checked_add(len).filter(|&sum| sum <= self.reserved)
-        }).map_err(|held| MemError::Exhausted {
-            tag: self.tag,
-            reserved: self.reserved,
-            wanted: held.saturating_add(len),
-        })?;
+        self.held
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(len).filter(|&sum| sum <= self.reserved)
+            })
+            .map_err(|held| MemError::Exhausted {
+                tag: self.tag,
+                reserved: self.reserved,
+                wanted: held.saturating_add(len),
+            })?;
         tag::add(self.tag, len);
         tag::committed(len);
         // The first claimant owns pages that have never been evicted. They
@@ -869,8 +841,7 @@ impl Region {
         let mut rollback = SparseRelease { region: self, bytes: len };
         // SAFETY: [from, end) is page-aligned inside this live sparse reservation.
         // Reuse is idempotent if the meter unwinds after a successful syscall.
-        unsafe { os::reuse(self.at(from), len) }
-            .map_err(|os| MemError::Commit { tag: self.tag, bytes: len, os })?;
+        unsafe { os::reuse(self.at(from), len) }.map_err(|os| MemError::Commit { tag: self.tag, bytes: len, os })?;
         rollback.bytes = 0;
         Ok(())
     }
@@ -992,9 +963,7 @@ impl Region {
         if self.sparse_mode.load(Ordering::Acquire) == mode {
             return mode;
         }
-        match self.sparse_mode.compare_exchange(
-            UNCLAIMED, mode, Ordering::AcqRel, Ordering::Acquire,
-        ) {
+        match self.sparse_mode.compare_exchange(UNCLAIMED, mode, Ordering::AcqRel, Ordering::Acquire) {
             Ok(previous) => previous,
             Err(chosen) if chosen == mode => chosen,
             Err(_) => self.mixed(doing),

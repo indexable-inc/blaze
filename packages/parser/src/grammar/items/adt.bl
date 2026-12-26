@@ -1,14 +1,13 @@
 use super::ITEM_RECOVERY_SET;
 use crate::SyntaxKind::{
-    COLON, COMMA, CONST_ARG, ENUM, ENUM_KW, EOF, EQ, ERROR, IDENT, L_CURLY, L_PAREN, MUT_KW,
-    MUT_RESTRICTION, RECORD_FIELD, RECORD_FIELD_LIST, R_CURLY, R_PAREN, SEMICOLON, STRUCT,
-    STRUCT_KW, TUPLE_FIELD, TUPLE_FIELD_LIST, UNDERSCORE, UNION, UNION_KW, UNSAFE_KW, VARIANT,
-    VARIANT_LIST, WHERE_KW,
+    COLON, COLON2, COMMA, CONST_ARG, ENUM, ENUM_KW, EOF, EQ, ERROR, IDENT, L_CURLY, L_PAREN, MUT_KW, MUT_RESTRICTION,
+    PIPE, R_CURLY, R_PAREN, RECORD_FIELD, RECORD_FIELD_LIST, SEMICOLON, STRUCT, STRUCT_KW, TUPLE_FIELD,
+    TUPLE_FIELD_LIST, UNDERSCORE, UNION, UNION_KW, UNSAFE_KW, VARIANT, VARIANT_LIST, WHERE_KW,
 };
 use crate::grammar::{
-    Marker, Parser, Sink, TokenSet, VISIBILITY_FIRST, attributes::{self, OUTER_ATTR_FIRST},
-    delimited, error_block, expressions, generic_params, name, name_r, opt_visibility,
-    opt_visibility_inner, types,
+    Marker, Parser, Sink, SyntaxKind, TokenSet, VISIBILITY_FIRST,
+    attributes::{self, OUTER_ATTR_FIRST},
+    delimited, error_block, expressions, generic_params, name, name_r, opt_visibility, opt_visibility_inner, types,
 };
 
 // test struct_item
@@ -69,7 +68,26 @@ pub(super) fn enum_<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     m.complete(p, ENUM);
 }
 
+/// `type Point(x: f64, y: f64)`, from its `(`: a struct whose fields stand in parentheses. Only
+/// a clause or the next item follows, never a `;`.
+pub(super) fn record_type_item<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
+    tuple_field_list(p);
+    generic_params::opt_where_clause(p);
+    m.complete(p, STRUCT);
+}
+
+/// `type Shape { Dot | Line(f64) }`, from its `{`: an enum whose variants stand between bars.
+pub(super) fn choice_type_item<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
+    separated_variant_list(p, PIPE);
+    generic_params::opt_where_clause(p);
+    m.complete(p, ENUM);
+}
+
 pub(crate) fn variant_list<S: Sink>(p: &mut Parser<'_, S>) {
+    separated_variant_list(p, COMMA);
+}
+
+fn separated_variant_list<S: Sink>(p: &mut Parser<'_, S>, separator: SyntaxKind) {
     assert!(p.at(L_CURLY));
     let m = p.start_list(VARIANT_LIST);
     p.bump(L_CURLY);
@@ -78,15 +96,15 @@ pub(crate) fn variant_list<S: Sink>(p: &mut Parser<'_, S>) {
             error_block(p, "expected enum variant");
             continue;
         }
-        variant(p);
-        if !p.at(R_CURLY) {
-            p.expect_token(COMMA);
+        variant(p, separator);
+        if !p.at(R_CURLY) && !p.expect_token(separator) && separator == PIPE {
+            break;
         }
     }
     p.expect_token(R_CURLY);
     m.complete(p, VARIANT_LIST);
 
-    fn variant<S: Sink>(p: &mut Parser<'_, S>) {
+    fn variant<S: Sink>(p: &mut Parser<'_, S>, separator: SyntaxKind) {
         let m = p.start();
         attributes::outer_attrs(p);
         if p.at(IDENT) {
@@ -114,7 +132,11 @@ pub(crate) fn variant_list<S: Sink>(p: &mut Parser<'_, S>) {
         // enum E { X(i32) = 10 }
         if p.eat(EQ) {
             let m = p.start();
-            expressions::expr(p);
+            if separator == PIPE {
+                expressions::expr_before_bar(p);
+            } else {
+                expressions::expr(p);
+            }
             m.complete(p, CONST_ARG);
         }
         m.complete(p, VARIANT);
@@ -171,17 +193,7 @@ pub(crate) fn record_field_list<S: Sink>(p: &mut Parser<'_, S>) {
         }
 
         if p.at(IDENT) {
-            name(p);
-            p.expect_token(COLON);
-            types::type_maybe_refined(p);
-            // test record_field_default_values
-            // struct S { f: f32 = 0.0 }
-            if p.eat(EQ) {
-                let m = p.start();
-                expressions::expr(p);
-                m.complete(p, CONST_ARG);
-            }
-            m.complete(p, RECORD_FIELD);
+            named_field(p, m);
         } else {
             m.abandon(p);
             // test_err record_field_attrs_without_field
@@ -196,8 +208,22 @@ pub(crate) fn record_field_list<S: Sink>(p: &mut Parser<'_, S>) {
     }
 }
 
-const TUPLE_FIELD_FIRST: TokenSet =
-    types::TYPE_FIRST.union(OUTER_ATTR_FIRST).union(VISIBILITY_FIRST);
+/// `name: T`, with an optional ` = value`, after the attributes and visibility that `m` covers.
+fn named_field<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
+    name(p);
+    p.expect_token(COLON);
+    types::type_maybe_refined(p);
+    // test record_field_default_values
+    // struct S { f: f32 = 0.0 }
+    if p.eat(EQ) {
+        let m = p.start();
+        expressions::expr(p);
+        m.complete(p, CONST_ARG);
+    }
+    m.complete(p, RECORD_FIELD);
+}
+
+const TUPLE_FIELD_FIRST: TokenSet = types::TYPE_FIRST.union(OUTER_ATTR_FIRST).union(VISIBILITY_FIRST);
 
 // test_err tuple_field_list_recovery
 // struct S(struct S;
@@ -218,6 +244,10 @@ fn tuple_field_list<S: Sink>(p: &mut Parser<'_, S>) {
             // struct S (#[attr] f32);
             attributes::outer_attrs(p);
             let has_vis = opt_visibility(p, true);
+            if p.blaze_enabled_at(0) && p.at(IDENT) && p.nth_at(1, COLON) && !p.nth_at(1, COLON2) {
+                named_field(p, m);
+                return true;
+            }
 
             if p.at(MUT_KW) && p.nth(1) == L_PAREN {
                 // test tuple_mut_restrictions

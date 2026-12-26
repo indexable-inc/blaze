@@ -38,7 +38,9 @@ impl Counts {
     /// A small sample decides whether the table is worth its space. Hashes
     /// in the sample are only estimates. Every actual hit compares the bytes.
     fn begin(mut self, text: &[u8], last: u8, limit: usize) {
-        if text.len() < PIECE as usize || limit < PIECE as usize { return; }
+        if text.len() < PIECE as usize || limit < PIECE as usize {
+            return;
+        }
         let mut recent = [0u64; 4096];
         let mut start = 0;
         let mut hits = 0;
@@ -49,7 +51,9 @@ impl Counts {
             recent[at] = hash;
             start = end + 1;
         }
-        if hits < 64 { return; }
+        if hits < 64 {
+            return;
+        }
         // Reserve at most one eighth of the budget. The extra slots at the
         // end let a probe stay contiguous even at the last bucket.
         let room = (limit / 8 / size_of::<Slot>() - (PROBES - 1)).min(1 << 18);
@@ -61,7 +65,9 @@ impl Counts {
 
     #[inline]
     fn record(mut self, text: &[u8], span: Span) -> bool {
-        if self.slots.is_empty() { return false; }
+        if self.slots.is_empty() {
+            return false;
+        }
         let (tag, hash) = identify(text, span);
         let at = hash & (self.slots.len() - PROBES);
         for slot in &mut self.slots[at..at + PROBES] {
@@ -79,11 +85,17 @@ impl Counts {
     }
 
     fn copies(self, text: &[u8], span: Span) -> u32 {
-        if self.slots.is_empty() { return 1; }
+        if self.slots.is_empty() {
+            return 1;
+        }
         let at = identify(text, span).1 & (self.slots.len() - PROBES);
         for slot in &self.slots[at..at + PROBES] {
-            if slot.count == 0 { break; }
-            if slot.start == span.start { return slot.count; }
+            if slot.count == 0 {
+                break;
+            }
+            if slot.start == span.start {
+                return slot.count;
+            }
         }
         1
     }
@@ -150,7 +162,9 @@ impl Run {
             let len = u32::try_from(line.len()).map_err(long)?;
             let span = Span { start, len };
             self.open = from + at + 1;
-            if self.counts.record(&self.text, span) { continue; }
+            if self.counts.record(&self.text, span) {
+                continue;
+            }
             // Sorting by bytes makes keys of its own.
             let key = if order.is_plain() {
                 0
@@ -175,10 +189,16 @@ impl Run {
 
     /// Sorts the lines on `threads` threads, and gives them as [`merge::merge`] does.
     pub(crate) fn give(
-        mut self, order: &Order, threads: usize, unique: bool, mut sink: impl FnMut(&[u8], u32) -> Result<()>,
+        mut self,
+        order: &Order,
+        threads: usize,
+        unique: bool,
+        mut sink: impl FnMut(&[u8], u32) -> Result<()>,
     ) -> Result<()> {
         let parts = self.sort(order, threads)?;
-        let [only] = &parts[..] else { return merge::merge(move parts, order, unique, mut |line: &[u8]| sink(line, 1)) };
+        let [only] = &parts[..] else {
+            return merge::merge(move parts, order, unique, mut |line: &[u8]| sink(line, 1))
+        };
         let mut last: Option<&[u8]> = None;
         for line in only.lines.as_slice() {
             let copies = if unique { 1 } else { only.counts.copies(only.text, line.value) };
@@ -205,7 +225,9 @@ impl Run {
             let mut parts = parts;
             // This thread does the first part itself.
             let first = parts.next();
-            let others: Vec<_> = parts.map(|(lines, spare)| scope.spawn(move || sort_lines(text, mut lines, mut spare, order, known))).collect();
+            let others: Vec<_> = parts
+                .map(|(lines, spare)| scope.spawn(move || sort_lines(text, mut lines, mut spare, order, known)))
+                .collect();
             let first = first.map_or(Ok(()), |(lines, spare)| sort_lines(text, mut lines, mut spare, order, known));
             others.into_iter().fold(first, |so_far, other| {
                 let other = other.join().unwrap_or_else(|panic| std::panic::resume_unwind(move panic));
@@ -213,12 +235,22 @@ impl Run {
             })
         });
         sorted.map_err(Error::other)?;
-        Ok(self.lines.chunks(share).map(|lines| Listed { text, lines: lines.iter(), counts: &self.counts, left: 0 }).collect())
+        Ok(self
+            .lines
+            .chunks(share)
+            .map(|lines| Listed { text, lines: lines.iter(), counts: &self.counts, left: 0 })
+            .collect())
     }
 }
 
 /// `known`: lines with the same key are equal by so many of the keys of `order`.
-fn sort_lines(text: &[u8], lines: &mut [Keyed<Span>], spare: &mut [Keyed<Span>], order: &Order, known: usize) -> core::result::Result<(), NoRoom> {
+fn sort_lines(
+    text: &[u8],
+    lines: &mut [Keyed<Span>],
+    spare: &mut [Keyed<Span>],
+    order: &Order,
+    known: usize,
+) -> core::result::Result<(), NoRoom> {
     if order.is_plain() {
         sort_spans(text, mut lines, mut spare)?;
         if order.reverse {
@@ -262,7 +294,9 @@ impl Source for Listed<'_> {
             self.left = self.counts.copies(self.text, line.value);
         }
         self.left -= 1;
-        if self.left == 0 { self.lines.next(); }
+        if self.left == 0 {
+            self.lines.next();
+        }
         Ok(())
     }
 }
@@ -283,10 +317,13 @@ fn duplicate_records_share_one_sort_key() {
             result.push(b'\n');
         }
         Ok(())
-    }).unwrap();
-    let mut expected = text[..text.len()-1].split(|byte| *byte == b'\n').collect::<Vec<_>>();
+    })
+    .unwrap();
+    let mut expected = text[..text.len() - 1].split(|byte| *byte == b'\n').collect::<Vec<_>>();
     expected.sort_unstable_by(|a, b| b.cmp(a));
-    for (a, b) in result.split(|byte| *byte == b'\n').zip(move expected) { assert_eq!(a, b); }
+    for (a, b) in result.split(|byte| *byte == b'\n').zip(move expected) {
+        assert_eq!(a, b);
+    }
     assert_eq!(result.len(), text.len());
 }
 

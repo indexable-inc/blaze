@@ -99,9 +99,7 @@ pub trait HasAttrs: AstNode {
             return body.child_where(ast::StmtList::can_cast);
         }
         // A function's block attributes belong to the function.
-        if kind == SyntaxKind::BLOCK_EXPR
-            && syntax.parent().is_some_and(|it| it.kind() == SyntaxKind::FN)
-        {
+        if kind == SyntaxKind::BLOCK_EXPR && syntax.parent().is_some_and(|it| it.kind() == SyntaxKind::FN) {
             return None;
         }
         let list = crate::ast::node_ext::inner_attr_list(kind)?;
@@ -112,7 +110,8 @@ pub trait HasAttrs: AstNode {
 /// Whether a lazy block's text may start with an inner attribute:
 /// [`crate::view::block_may_start_with_inner_attr`].
 fn may_start_with_inner_attr(block: &SyntaxNode) -> bool {
-    block.flat()
+    block
+        .flat()
         .and_then(|(tree, at)| tree.range(at).checked_slice(tree.text()))
         .map_or(true, |text| crate::view::block_may_start_with_inner_attr(text, true))
 }
@@ -189,14 +188,8 @@ impl<A: HasName, B: HasName> HasName for Either<A, B> {}
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AttrsIncludingInner, HasAttrs, attrs_including_inner, attrs_with_doc_including_inner,
-    };
-    use crate::{
-        AstNode, Edition, SourceFile, Text,
-        ast,
-        view::block_may_start_with_inner_attr,
-    };
+    use super::{AttrsIncludingInner, HasAttrs, attrs_including_inner, attrs_with_doc_including_inner};
+    use crate::{AstNode, Edition, SourceFile, Text, ast, view::block_may_start_with_inner_attr};
 
     #[test]
     fn a_block_may_start_with_an_inner_attribute() {
@@ -245,12 +238,7 @@ mod tests {
     fn inner_attributes_of_a_lazy_body() {
         let text = "fn f() { let x = 1; }\nfn g() { #![allow(unused)] let y = 2; }\n";
         let outline = SourceFile::parse_outline(Text::from(text), Edition::CURRENT);
-        let fns: Vec<ast::Fn> = outline
-            .tree()
-            .syntax()
-            .children()
-            .filter_map(ast::Fn::cast)
-            .collect();
+        let fns: Vec<ast::Fn> = outline.tree().syntax().children().filter_map(ast::Fn::cast).collect();
         let parsed = |it: &ast::Fn| {
             let Some(body) = it.body() else { panic!("missing function body") };
             !body.syntax().is_lazy()
@@ -275,14 +263,7 @@ mod tests {
             .collect();
         assert_eq!(
             with_doc,
-            [
-                (false, true),
-                (false, false),
-                (false, false),
-                (true, false),
-                (true, true),
-                (true, false)
-            ]
+            [(false, true), (false, false), (false, false), (true, false), (true, true), (true, false)]
         );
         let names = |attrs: AttrsIncludingInner| -> Vec<String> {
             attrs

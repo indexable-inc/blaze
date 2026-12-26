@@ -1,14 +1,13 @@
 use blaze_own::Alloc;
 
 use crate::{
-    AlgebraPlant, ConstExpr, ConstGraph, CostModel, DERIV_RULES, ExprGraph, ExprId, Interval,
-    NewtonOpts, Op, PatNode, Poly, PolyPlant, Rat, RewriteMode, RewriteRule,
-    STANDARD_REWRITE_RULES, SimplifyOpts, Solution, SymScope, active_vars, diff,
-    diff::diff_with_plant, emit_rust_fn, emit_rust_multi_fn, eval_dual, eval_interval, eval_newton,
+    AlgebraPlant, ConstExpr, ConstGraph, CostModel, DERIV_RULES, ExprGraph, ExprId, Interval, NewtonOpts, Op, PatNode,
+    Poly, PolyPlant, Rat, RewriteMode, RewriteRule, STANDARD_REWRITE_RULES, SimplifyOpts, Solution, SymScope,
+    active_vars, diff, diff::diff_with_plant, emit_rust_fn, emit_rust_multi_fn, eval_dual, eval_interval, eval_newton,
     export_lean_theorems, expr_cost, expr_cost_with, expr_to_poly, format_expr, grad, grad_reverse,
-    grad_reverse_with_plant, hessian, hvp, jacobian, jvp, newton_step, poly_to_expr,
-    poly::PolyError, prune_branches, simplify, simplify_poly_expr, simplify_with, simplify_with_rules, solve_for,
-    solve_linear_system, standard_rewrite_rules, taylor,
+    grad_reverse_with_plant, hessian, hvp, jacobian, jvp, newton_step, poly::PolyError, poly_to_expr, prune_branches,
+    simplify, simplify_poly_expr, simplify_with, simplify_with_rules, solve_for, solve_linear_system,
+    standard_rewrite_rules, taylor,
 };
 
 fn heap() -> Alloc<'static> {
@@ -573,12 +572,8 @@ fn reverse_mode_symbolic_grad_jacobian_and_multi_output_ssa_with_planted_bug_con
         assert!(close(test_value(graph.eval(jac[3], &env)), dual_gy.deriv, 1e-11));
 
         // Planted-bug control: overwriting instead of accumulating fan-out adjoints MUST fail the oracle!
-        let buggy = test_value(grad_reverse_with_plant(
-            &mut graph,
-            f_id,
-            &[vx, vy],
-            AlgebraPlant::WrongReverseAdjointAccum,
-        ));
+        let buggy =
+            test_value(grad_reverse_with_plant(&mut graph, f_id, &[vx, vy], AlgebraPlant::WrongReverseAdjointAccum));
         let buggy_dx = test_value(graph.eval(buggy[0], &env));
         assert!(
             !close(buggy_dx, dual_fx.deriv, 1e-6),
@@ -604,10 +599,7 @@ fn exact_poly_cancellation_gcd_rational_reduction_and_solver() {
     let s = SymScope::new_in(heap());
     let (vx, x) = s.var("x");
     let (_, y) = s.var("y");
-    let expanded = x.powf(3.0)
-        + s.lit(3.0) * x.powf(2.0) * y
-        + s.lit(3.0) * x * y.powf(2.0)
-        + y.powf(3.0);
+    let expanded = x.powf(3.0) + s.lit(3.0) * x.powf(2.0) * y + s.lit(3.0) * x * y.powf(2.0) + y.powf(3.0);
     let diff_id = ((x + y).powf(3.0) - expanded).id();
 
     // 3. Exact univariate rational-function GCD cancellation:
@@ -777,32 +769,12 @@ fn declarative_custom_rewrite_rules_simplify_domain_identities() {
     // Declarative `const` user rewrite rules (zero heap, postorder PatNode slices: root is last):
     //   1. exp(?0) * exp(?1)  =>  exp(?0 + ?1)
     //   2. ln(?0) + ln(?1)    =>  ln(?0 * ?1)
-    const EXP_MUL_LHS: &[PatNode] = &[
-        PatNode::Var(0),
-        PatNode::Var(1),
-        PatNode::Exp(0),
-        PatNode::Exp(1),
-        PatNode::Mul(2, 3),
-    ];
-    const EXP_MUL_RHS: &[PatNode] = &[
-        PatNode::Var(0),
-        PatNode::Var(1),
-        PatNode::Add(0, 1),
-        PatNode::Exp(2),
-    ];
-    const LN_ADD_LHS: &[PatNode] = &[
-        PatNode::Var(0),
-        PatNode::Var(1),
-        PatNode::Ln(0),
-        PatNode::Ln(1),
-        PatNode::Add(2, 3),
-    ];
-    const LN_ADD_RHS: &[PatNode] = &[
-        PatNode::Var(0),
-        PatNode::Var(1),
-        PatNode::Mul(0, 1),
-        PatNode::Ln(2),
-    ];
+    const EXP_MUL_LHS: &[PatNode] =
+        &[PatNode::Var(0), PatNode::Var(1), PatNode::Exp(0), PatNode::Exp(1), PatNode::Mul(2, 3)];
+    const EXP_MUL_RHS: &[PatNode] = &[PatNode::Var(0), PatNode::Var(1), PatNode::Add(0, 1), PatNode::Exp(2)];
+    const LN_ADD_LHS: &[PatNode] =
+        &[PatNode::Var(0), PatNode::Var(1), PatNode::Ln(0), PatNode::Ln(1), PatNode::Add(2, 3)];
+    const LN_ADD_RHS: &[PatNode] = &[PatNode::Var(0), PatNode::Var(1), PatNode::Mul(0, 1), PatNode::Ln(2)];
     const RULES: &[RewriteRule<'static>] = &[
         RewriteRule { name: "exp_mul", lhs: EXP_MUL_LHS, rhs: EXP_MUL_RHS },
         RewriteRule { name: "ln_add", lhs: LN_ADD_LHS, rhs: LN_ADD_RHS },
@@ -861,9 +833,15 @@ fn symbolic_linear_system_and_exact_newton_raphson_solver() {
         //   -2x + y + 2z = -3
         //    Exact solution: x = 2, y = 3, z = -1
         let mat3 = [
-            g.lit(2.0), g.lit(1.0), g.lit(-1.0),
-            g.lit(-3.0), g.lit(-1.0), g.lit(2.0),
-            g.lit(-2.0), g.lit(1.0), g.lit(2.0),
+            g.lit(2.0),
+            g.lit(1.0),
+            g.lit(-1.0),
+            g.lit(-3.0),
+            g.lit(-1.0),
+            g.lit(2.0),
+            g.lit(-2.0),
+            g.lit(1.0),
+            g.lit(2.0),
         ];
         let rhs3 = [g.lit(8.0), g.lit(-11.0), g.lit(-3.0)];
         let Some(sol3) = test_value(solve_linear_system(&mut g, &mat3, &rhs3, 3)) else {
@@ -1010,24 +988,15 @@ fn format_expr_bounds_repeated_expansion_of_shared_sums() {
     for _ in 0..21 {
         sum = g.add(sum, sum);
     }
-    assert!(matches!(
-        format_expr(&g, sum),
-        Err(crate::AlgebraError::SaturationBoundHit { .. })
-    ));
+    assert!(matches!(format_expr(&g, sum), Err(crate::AlgebraError::SaturationBoundHit { .. })));
 }
 
 #[test]
 fn lean_export_rejects_empty_and_cyclic_patterns() {
     let valid = &[PatNode::Var(0)][..];
     for (lhs, rhs) in [(&[][..], valid), (valid, &[][..]), (valid, &[PatNode::Add(0, 0)][..])] {
-        let rule = crate::AlgebraicRule {
-            name: "invalid",
-            mode: RewriteMode::FastMath,
-            requires: "",
-            doc: "",
-            lhs,
-            rhs,
-        };
+        let rule =
+            crate::AlgebraicRule { name: "invalid", mode: RewriteMode::FastMath, requires: "", doc: "", lhs, rhs };
         let lean = export_lean_theorems(&[rule], &[], heap());
         assert!(lean.as_str().contains("run_cmd Lean.throwError"));
         assert!(!lean.as_str().contains("structure AllSound"));

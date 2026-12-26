@@ -275,9 +275,9 @@ pub fn write_from_address(fd: Fd, at: usize, len: usize) -> Result<usize, Errno>
 
 #[cfg(test)]
 mod write_from_address_tests {
-    use crate::test_support::ok;
     use super::{PipeFlags, pipe2, read, write_from_address};
     use crate::Errno;
+    use crate::test_support::ok;
 
     /// A readable address is copied into the pipe; address 0 is `EFAULT`, nothing copied.
     #[test]
@@ -347,8 +347,7 @@ impl Whence {
 /// `Effect::CopyData` to copy a file's data and none of its holes.
 pub fn lseek(fd: Fd, at: u64, whence: Whence) -> Result<u64, Errno> {
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall3(nr::LSEEK, arg(fd), raw::word(at), raw::unsigned(whence.raw())) })
-        .map(raw::wide)
+    raw::check(unsafe { raw::syscall3(nr::LSEEK, arg(fd), raw::word(at), raw::unsigned(whence.raw())) }).map(raw::wide)
 }
 
 /// `copy_file_range`: up to `len` bytes of `from` at `from_at` copied by the kernel to `to`
@@ -446,13 +445,7 @@ impl RenameFlags {
 /// replaces libc::SYS_renameat2
 /// replaces libc::syscall(libc::SYS_renameat) (renameat2 with no RenameFlags is renameat)
 /// replaces libc::SYS_renameat
-pub fn renameat2(
-    from_dir: Fd,
-    from: Path<'_>,
-    to_dir: Fd,
-    to: Path<'_>,
-    flags: RenameFlags,
-) -> Result<(), Errno> {
+pub fn renameat2(from_dir: Fd, from: Path<'_>, to_dir: Fd, to: Path<'_>, flags: RenameFlags) -> Result<(), Errno> {
     // SAFETY: both paths are live NUL-terminated strings the kernel reads and does not keep.
     raw::check(unsafe {
         raw::syscall5(
@@ -483,14 +476,9 @@ pub enum Unlink {
 pub fn unlinkat(dir: Fd, path: Path<'_>, what: Unlink) -> Result<(), Errno> {
     // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
     raw::check(unsafe {
-        raw::syscall3(
-            nr::UNLINKAT,
-            arg(dir),
-            path.as_ptr().expose_provenance(),
-            raw::unsigned(what.bits()),
-        )
+        raw::syscall3(nr::UNLINKAT, arg(dir), path.as_ptr().expose_provenance(), raw::unsigned(what.bits()))
     })
-        .map(|_| ())
+    .map(|_| ())
 }
 
 impl Unlink {
@@ -631,8 +619,8 @@ pub fn open_by_handle_at(mount: Fd, handle: &FileHandle, flags: OpenFlags) -> Re
 
 #[cfg(test)]
 mod file_handle_tests {
-    use crate::test_support::ok;
     use super::{AtFlags, CWD, FileHandle, MAX_HANDLE_SZ, OpenFlags, name_to_handle_at, open_by_handle_at};
+    use crate::test_support::ok;
     use crate::{Errno, Path};
 
     #[test]
@@ -678,10 +666,8 @@ mod file_handle_tests {
 /// replaces libc::SYS_mkdirat
 pub fn mkdirat(dir: Fd, path: Path<'_>, mode: u32) -> Result<(), Errno> {
     // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
-    raw::check(unsafe {
-        raw::syscall3(nr::MKDIRAT, arg(dir), path.as_ptr().expose_provenance(), raw::unsigned(mode))
-    })
-    .map(|_| ())
+    raw::check(unsafe { raw::syscall3(nr::MKDIRAT, arg(dir), path.as_ptr().expose_provenance(), raw::unsigned(mode)) })
+        .map(|_| ())
 }
 
 #[doc(hidden)]
@@ -1000,9 +986,8 @@ pub fn getdents64(fd: Fd, into: &mut [u8]) -> Result<Entries<'_>, Errno> {
     // Linux takes an unsigned int count and rejects counts above INT_MAX.
     let count = into.len().min(raw::signed(i32::MAX));
     // SAFETY: count fits the exclusive buffer and the kernel retains no pointer.
-    let filled = raw::check(unsafe {
-        raw::syscall3(nr::GETDENTS64, arg(fd), into.as_mut_ptr().expose_provenance(), count)
-    })?;
+    let filled =
+        raw::check(unsafe { raw::syscall3(nr::GETDENTS64, arg(fd), into.as_mut_ptr().expose_provenance(), count) })?;
     Ok(Entries::from_buffer(into.get(..filled).ok_or(Errno::Overflow)?))
 }
 
@@ -1031,12 +1016,7 @@ pub fn window_size(fd: Fd) -> Result<crate::WindowSize, Errno> {
     let mut size = crate::types::Winsize::default();
     // SAFETY: TIOCGWINSZ writes one `struct winsize` into the one given.
     raw::check(unsafe {
-        raw::syscall3(
-            nr::IOCTL,
-            arg(fd),
-            TIOCGWINSZ,
-            core::ptr::addr_of_mut!(size).expose_provenance(),
-        )
+        raw::syscall3(nr::IOCTL, arg(fd), TIOCGWINSZ, core::ptr::addr_of_mut!(size).expose_provenance())
     })?;
     Ok(crate::WindowSize { cols: size.cols, rows: size.rows })
 }
@@ -1146,11 +1126,7 @@ pub fn pipe2(flags: PipeFlags) -> Result<(OwnedFd, OwnedFd), Errno> {
     let mut ends = [0i32; 2];
     // SAFETY: `ends` is two live `int`s the kernel writes.
     raw::check(unsafe {
-        raw::syscall2(
-            nr::PIPE2,
-            ends.as_mut_ptr().expose_provenance(),
-            raw::unsigned(flags.bits()),
-        )
+        raw::syscall2(nr::PIPE2, ends.as_mut_ptr().expose_provenance(), raw::unsigned(flags.bits()))
     })?;
     let [read, write] = ends;
     // Successful pipe2 transfers two distinct fresh descriptors.
@@ -1282,10 +1258,8 @@ pub fn fchmod(fd: Fd, mode: u32) -> Result<(), Errno> {
 /// replaces libc::SYS_fchmodat
 pub fn fchmodat(dir: Fd, path: Path<'_>, mode: u32) -> Result<(), Errno> {
     // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
-    raw::check(unsafe {
-        raw::syscall3(nr::FCHMODAT, arg(dir), path.as_ptr().expose_provenance(), raw::unsigned(mode))
-    })
-    .map(|_| ())
+    raw::check(unsafe { raw::syscall3(nr::FCHMODAT, arg(dir), path.as_ptr().expose_provenance(), raw::unsigned(mode)) })
+        .map(|_| ())
 }
 
 /// One of the two times a [`utimensat`] sets.

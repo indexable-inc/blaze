@@ -31,13 +31,18 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     let backing = cfg.parsed::<f32>(Var::ShotBacking).filter(|b| *b > 0.0).unwrap_or(2.0);
     let (w, h) = (1280.0_f32, 800.0_f32);
     // Reject empty or oversized Metal textures before the renderer tries to allocate them.
-    let edge = |points: f32| usize::try_from(crate::whole(f64::from(points * backing)))
-        .map_err(|e| format!("HARNESS_NATIVE_SHOT_BACKING={backing}: invalid texture edge: {e}"));
+    let edge = |points: f32| {
+        usize::try_from(crate::whole(f64::from(points * backing)))
+            .map_err(|e| format!("HARNESS_NATIVE_SHOT_BACKING={backing}: invalid texture edge: {e}"))
+    };
     let (width, height) = (edge(w)?, edge(h)?);
-    if !(1..=16_384).contains(&width) || !(1..=16_384).contains(&height)
+    if !(1..=16_384).contains(&width)
+        || !(1..=16_384).contains(&height)
         || width.checked_mul(height).map_or(true, |n| n > MAX_FRAME_PIXELS)
     {
-        return Err(format!("HARNESS_NATIVE_SHOT_BACKING={backing}: invalid texture size {width}x{height} (maximum edge 16384, {MAX_FRAME_PIXELS} pixels)"));
+        return Err(format!(
+            "HARNESS_NATIVE_SHOT_BACKING={backing}: invalid texture size {width}x{height} (maximum edge 16384, {MAX_FRAME_PIXELS} pixels)"
+        ));
     }
     let mut renderer =
         Renderer::compiled(objc2_metal::MTLCreateSystemDefaultDevice().ok_or("no Metal device")?, grants.alloc)
@@ -197,17 +202,15 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     // A Command key bound to an Edit selector (cmd+c, cmd+x, cmd+v) runs what the window's responder would (see `press`).
     // HARNESS_NATIVE_SHOT_TYPE `text,t`: `text` typed at t seconds, into this offscreen app only (the palette's query
     // when it is open, the Archive's search when it has the keyboard).
-    let mut typed = cfg.get(Var::ShotType).and_then(|s| {
-        s.rsplit_once(',').and_then(|(k, t)| Some((k.to_owned(), t.trim().parse::<f32>().ok()?)))
-    });
+    let mut typed = cfg
+        .get(Var::ShotType)
+        .and_then(|s| s.rsplit_once(',').and_then(|(k, t)| Some((k.to_owned(), t.trim().parse::<f32>().ok()?))));
     // Several as `k,t;k,t` (rapid cmd+] presses).
     let mut keys = cfg
         .get(Var::ShotKey)
         .unwrap_or_default()
         .split(';')
-        .filter_map(|s| {
-            s.split_once(',').and_then(|(k, t)| Some((k, t.trim().parse::<f32>().ok()?)))
-        })
+        .filter_map(|s| s.split_once(',').and_then(|(k, t)| Some((k, t.trim().parse::<f32>().ok()?))))
         .peekable();
     // HARNESS_NATIVE_SHOT_COPY `t`: Command-C at t seconds, as the window's copy: does, into this offscreen app only: what it
     // copies is logged, never put on the pasteboard, and what it took pulses (with HARNESS_NATIVE_SHOT_SEQ, mid-pulse).
@@ -219,9 +222,14 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     // A replay of explicit live world calls for visual checks (the same typed API as the native window).
     // HARNESS_NATIVE_SHOT_CALLS names JSON [{at: seconds, call: <world_api::Call>}]; these are never journaled.
     // Read strictly (serde's `deny_unknown_fields`); `at` a number, an integer too (serde's f32 took one).
-    struct ShotCall { at: f32, call: crate::world_api::Call }
+    struct ShotCall {
+        at: f32,
+        call: crate::world_api::Call,
+    }
     impl blaze_data::FromValue<crate::proto::H> for ShotCall {
-        fn from_value(c: &blaze_data::Cursor<'_, '_, crate::proto::H>) -> Result<Self, blaze_data::ShapeError<crate::proto::H>> {
+        fn from_value(
+            c: &blaze_data::Cursor<'_, '_, crate::proto::H>,
+        ) -> Result<Self, blaze_data::ShapeError<crate::proto::H>> {
             c.fields(|f| {
                 let seconds = f.cursor("at")?.f64_or_int()?;
                 // Keep out-of-range values invalid for the duration check below.
@@ -233,10 +241,13 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     let calls = match cfg.get(Var::ShotCalls) {
         Some(path) => {
             let size = std::fs::metadata(&path).map_err(|e| format!("shot calls {path}: {e}"))?.len();
-            if size > 1024 * 1024 { return Err(format!("shot calls {path} exceeds 1 MiB")); }
+            if size > 1024 * 1024 {
+                return Err(format!("shot calls {path} exceeds 1 MiB"));
+            }
             let source = std::fs::read(&path).map_err(|e| format!("shot calls {path}: {e}"))?;
-            let mut calls: Vec<ShotCall> = blaze_json::from_slice_in(&source, blaze_json::Limits::SHIPPED, app.shared())
-                .map_err(|e| format!("shot calls {path}: {e}"))?;
+            let mut calls: Vec<ShotCall> =
+                blaze_json::from_slice_in(&source, blaze_json::Limits::SHIPPED, app.shared())
+                    .map_err(|e| format!("shot calls {path}: {e}"))?;
             if calls.len() > 128 || calls.iter().any(|c| !c.at.is_finite() || c.at < 0.0 || c.at > secs) {
                 return Err(format!("shot calls {path}: at most 128 calls, each between 0 and {secs} seconds"));
             }
@@ -248,10 +259,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     let mut calls = calls.into_iter().peekable();
     // HARNESS_NATIVE_SHOT_WHEEL `x,y,dy,t[,dx]`: a trackpad swipe of `dy` (and `dx`) points (negative: toward the end)
     // over (x, y) from t seconds, under natural scrolling: a began, changed events over 8 frames, an ended.
-    let mut wheel = cfg
-        .get(Var::ShotWheel)
-        .and_then(quad)
-        .map(|v| (v, 0usize));
+    let mut wheel = cfg.get(Var::ShotWheel).and_then(quad).map(|v| (v, 0usize));
     // HARNESS_NATIVE_SHOT_DROP `x,y,t[,t_off]`: Finder files carried over (x, y) (window points) from t seconds, as the
     // window's dragging callbacks report them (a DropZone there lights), and carried off at t_off. No drag is made.
     let mut carried = cfg.get(Var::ShotDrop).and_then(triple);
@@ -261,10 +269,15 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     // its next, a float opening).
     let mut next = match cfg.get(Var::GenuiNext) {
         Some(v) => {
-            let (path, secs) = v.rsplit_once(',').ok_or_else(|| format!("HARNESS_NATIVE_GENUI_NEXT={v}: not <tree.json>,<secs>"))?;
+            let (path, secs) =
+                v.rsplit_once(',').ok_or_else(|| format!("HARNESS_NATIVE_GENUI_NEXT={v}: not <tree.json>,<secs>"))?;
             let secs: f32 = secs.trim().parse().map_err(|e| format!("HARNESS_NATIVE_GENUI_NEXT={v}: {secs}: {e}"))?;
             let text = std::fs::read_to_string(path).map_err(|e| format!("HARNESS_NATIVE_GENUI_NEXT {path}: {e}"))?;
-            Some((secs, crate::proto::parse_json(&text, app.shared()).map_err(|e| format!("HARNESS_NATIVE_GENUI_NEXT {path}: {e}"))?))
+            Some((
+                secs,
+                crate::proto::parse_json(&text, app.shared())
+                    .map_err(|e| format!("HARNESS_NATIVE_GENUI_NEXT {path}: {e}"))?,
+            ))
         }
         None => None,
     };
@@ -273,7 +286,8 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     let mut frame = || -> Result<bool, String> {
         // AVFoundation says its players' status and first frames through the main queue, and a shot runs no run loop.
         harness_native_render::media::Media::pump();
-        let t = if seq.is_some() { crate::unsigned_f32(u64::from(frames)) / 60.0 } else { start.elapsed().as_secs_f32() };
+        let t =
+            if seq.is_some() { crate::unsigned_f32(u64::from(frames)) / 60.0 } else { start.elapsed().as_secs_f32() };
         if next.as_ref().is_some_and(|(secs, _)| t >= *secs) {
             if let (Some((_, tree)), Some((_, now))) = (&mut genui, next.take()) {
                 *tree = now;
@@ -303,10 +317,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
                 1..=8 => (4, across.unwrap_or(0.0) / 8.0, *down / 8.0),
                 _ => (8, 0.0, 0.0),
             };
-            app.scroll_wheel(
-                crate::app::Wheel { dx, dy, precise: true, phase, momentum: 0, inverted: true },
-                none,
-            );
+            app.scroll_wheel(crate::app::Wheel { dx, dy, precise: true, phase, momentum: 0, inverted: true }, none);
             *n += 1;
             if *n > 9 {
                 wheel = None;
@@ -325,7 +336,10 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
         }
         if due(&mut copy_at, t, |c| *c).is_some() {
             let got = app.copy();
-            eprintln!("harness-native: shot copy at {t:.3}: {:?}", got.as_deref().map(|s| s.chars().take(80).collect::<String>()));
+            eprintln!(
+                "harness-native: shot copy at {t:.3}: {:?}",
+                got.as_deref().map(|s| s.chars().take(80).collect::<String>())
+            );
         }
         if let Some((text, _)) = due(&mut typed, t, |k| k.1) {
             app.commit_text(&text);
@@ -366,9 +380,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
             up_next = true;
         }
         let r = &renderer;
-        let mut draw = app.frame((w, h), backing, 1.0 / 60.0, &mut |x, y, gw, gh, b| {
-            r.upload_atlas(x, y, gw, gh, b)
-        });
+        let mut draw = app.frame((w, h), backing, 1.0 / 60.0, &mut |x, y, gw, gh, b| r.upload_atlas(x, y, gw, gh, b));
         let in_sequence = seq.is_some_and(|[from, to]| t >= from && t <= to);
         let shoot = in_sequence || t >= secs;
         if shoot && !draw.media.is_empty() {
@@ -440,7 +452,12 @@ fn floats_in_place(app: &mut App, main: &crate::draw::Draw) -> Vec<crate::draw::
 }
 
 /// The window's draw into `tex`, then each windowed overlay's over it, in one command buffer.
-fn render(renderer: &mut Renderer, draw: &crate::draw::Draw, floats: &[crate::draw::Draw], tex: &crate::gpu::Tex) -> Result<(), String> {
+fn render(
+    renderer: &mut Renderer,
+    draw: &crate::draw::Draw,
+    floats: &[crate::draw::Draw],
+    tex: &crate::gpu::Tex,
+) -> Result<(), String> {
     let mut passes = Vec::with_capacity(3); // Main picture and up to two open overlays.
     passes.push(Pass { draw, dest: Dest::Texture(tex.clone()), over: false });
     passes.extend(floats.iter().map(|f| Pass { draw: f, dest: Dest::Texture(tex.clone()), over: true }));
@@ -480,7 +497,9 @@ fn write_pfm(path: &str, px: &[f32], w: usize, h: usize) -> Result<(), String> {
 /// prepares until each visible one has its picture, for at most [`SETTLE`]. The borrow ends before `render` takes it.
 fn settle_media(renderer: &Renderer, draw: &crate::draw::Draw) {
     if !draw.media.is_empty() && !renderer.media().borrow_mut().settle(&draw.media, SETTLE) {
-        eprintln!("harness-native: shot: the cells' shaders and videos did not settle in {SETTLE:?}; drawn as they are");
+        eprintln!(
+            "harness-native: shot: the cells' shaders and videos did not settle in {SETTLE:?}; drawn as they are"
+        );
     }
 }
 

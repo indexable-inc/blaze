@@ -260,9 +260,7 @@ impl Block {
             // every column placed before and in another allocation from any slice outside the
             // block, so not overlapping `part`; the assertion bounds the offset even for an
             // empty part one past the end.
-            unsafe {
-                ptr::copy_nonoverlapping(part.as_ptr(), ptr.as_ptr().wrapping_add(at), part.len())
-            };
+            unsafe { ptr::copy_nonoverlapping(part.as_ptr(), ptr.as_ptr().wrapping_add(at), part.len()) };
             at += part.len();
         }
         assert_eq!(at, len, "parts of fewer than the values placed");
@@ -389,9 +387,9 @@ mod tests {
 
     use blaze_bytes::Bytes;
     use blaze_ids::rng::SplitMix64;
-    use blaze_mem::{frame, tag, Tag};
+    use blaze_mem::{Tag, frame, tag};
 
-    use super::{room, Block, Col};
+    use super::{Block, Col, room};
     use crate::{FlatTree, FlatTreeBuilder, SyntaxKind};
 
     /// The bytes `col` reads, as addresses.
@@ -447,9 +445,7 @@ mod tests {
     }
 
     /// Every column of `tree` copied out, the `Vec`-per-column layout the block replaced.
-    fn columns(
-        tree: &FlatTree,
-    ) -> (Vec<Vec<u32>>, Vec<Vec<u64>>, Vec<Vec<(u32, u32)>>, Vec<(u32, u16)>, Vec<u128>) {
+    fn columns(tree: &FlatTree) -> (Vec<Vec<u32>>, Vec<Vec<u64>>, Vec<Vec<(u32, u32)>>, Vec<(u32, u16)>, Vec<u128>) {
         let kept = &tree.kept;
         let words = [&tree.words, &tree.ranks, &tree.node_parents, &tree.marks];
         (
@@ -487,10 +483,7 @@ mod tests {
             assert!(pair[0].end <= pair[1].start, "seed {seed}: columns overlap: {pair:?}");
         }
         for it in &spans {
-            assert!(
-                inside.start <= it.start && it.end <= inside.end,
-                "seed {seed}: {it:?} outside"
-            );
+            assert!(inside.start <= it.start && it.end <= inside.end, "seed {seed}: {it:?} outside");
         }
         assert_eq!(block.filled, block.size(), "seed {seed}: the block is filled to the byte");
     }
@@ -529,8 +522,7 @@ mod tests {
             let words: Vec<u32> = (0..len()).map(|it| u32::from(it) ^ 0x5a5a_0000).collect();
             let wide: Vec<u64> = (0..len()).map(|it| u64::from(it) << 40 | 7).collect();
             let pairs: Vec<(u32, u32)> = (0..len()).map(u32::from).map(|it| (it, !it)).collect();
-            let kinds: Vec<(u32, u16)> =
-                (0..len()).map(|it| (u32::from(it), it ^ 0x3c3c)).collect();
+            let kinds: Vec<(u32, u16)> = (0..len()).map(|it| (u32::from(it), it ^ 0x3c3c)).collect();
             let filled = usize::from(len());
             let mut order = [0, 1, 2, 3, 4];
             for at in (1..order.len()).rev() {

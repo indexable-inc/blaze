@@ -208,11 +208,7 @@ impl Tape {
     }
 
     /// `N` elements, each one's draws a span.
-    pub fn array<T, const N: usize>(
-        &self,
-        label: &'static str,
-        mut element: impl FnMut(&Tape) -> T,
-    ) -> [T; N] {
+    pub fn array<T, const N: usize>(&self, label: &'static str, mut element: impl FnMut(&Tape) -> T) -> [T; N] {
         core::array::from_fn(|_| self.span(label, &mut element))
     }
 
@@ -228,9 +224,7 @@ impl Tape {
                 return out;
             }
         }
-        self.vec(sizes, label, |tape| {
-            u8::try_from(tape.below(BYTE_VALUES, label)).unwrap_or(u8::MAX)
-        })
+        self.vec(sizes, label, |tape| u8::try_from(tape.below(BYTE_VALUES, label)).unwrap_or(u8::MAX))
     }
 
     /// Any character: printable ASCII most often (five times in eight), then the rest of the
@@ -260,12 +254,7 @@ impl Tape {
     }
 
     /// Both string allocators must take the same edge gate and record the same choices.
-    pub(crate) fn text_into(
-        &self,
-        sizes: RangeInclusive<usize>,
-        label: &'static str,
-        out: &mut impl Extend<char>,
-    ) {
+    pub(crate) fn text_into(&self, sizes: RangeInclusive<usize>, label: &'static str, out: &mut impl Extend<char>) {
         // With `edge-first`: a gate first (calm: the draw below), then a shape of `TEXT_SHAPES`
         // of a count of characters in `sizes`.
         #[cfg(feature = "edge-first")]
@@ -283,12 +272,7 @@ impl Tape {
     /// empty alphabet panics, naming the label. With `edge-first`, about one draw in four a
     /// shape the alphabet allows (`FROM_SHAPES`: empty, one character repeated, only its first
     /// and last), never a character outside it.
-    pub fn text_from(
-        &self,
-        alphabet: &str,
-        sizes: RangeInclusive<usize>,
-        label: &'static str,
-    ) -> String {
+    pub fn text_from(&self, alphabet: &str, sizes: RangeInclusive<usize>, label: &'static str) -> String {
         let mut out = String::new();
         self.text_from_into(alphabet, sizes, label, Leak::None, &mut |c| out.push(c));
         out
@@ -300,11 +284,7 @@ impl Tape {
     /// draw in four a shape of `NAME_SHAPES` the sizes allow: `.`, `..`, a leading or trailing
     /// space or dot, `/`, `\` or a NUL inside, a name of 255 or of 256 UTF-8 bytes; always
     /// `sizes` characters.
-    pub fn name(
-        &self,
-        sizes: RangeInclusive<usize>,
-        label: &'static str,
-    ) -> cap::String using alloc: Alloc<'_> {
+    pub fn name(&self, sizes: RangeInclusive<usize>, label: &'static str) -> cap::String using alloc: Alloc<'_> {
         let mut out = LinearGuard::new(cap::String::new(), |v| v.drop_with(alloc));
         #[cfg(feature = "edge-first")]
         {
@@ -522,10 +502,7 @@ impl Tape {
     /// with a weight above 0, and an alternative of weight 0 is never the result. No weights, or
     /// all 0, panics naming the label.
     pub fn weighted(&self, weights: &[u32], label: &'static str) -> usize {
-        assert!(
-            !weights.is_empty(),
-            "`{label}`: weighted with no weights: there is no alternative to pick"
-        );
+        assert!(!weights.is_empty(), "`{label}`: weighted with no weights: there is no alternative to pick");
         // A slice may hold more than 2^32 weights. Even usize::MAX u32s fit in a u128 sum.
         let total: u128 = weights.iter().map(|&weight| u128::from(weight)).sum();
         assert!(
@@ -577,8 +554,13 @@ impl Tape {
         };
         #[cfg(feature = "edge-first")]
         crate::shape::try_shaped(
-            self, sizes, label, entry, crate::shape::Elements::Free,
-            crate::shape::Repetition::On, core::convert::identity,
+            self,
+            sizes,
+            label,
+            entry,
+            crate::shape::Elements::Free,
+            crate::shape::Repetition::On,
+            core::convert::identity,
         )?;
         #[cfg(not(feature = "edge-first"))]
         self.try_list(sizes, label, entry, core::convert::identity)?;
@@ -710,51 +692,31 @@ impl Any for () {
 /// Tuples: each element by its own rule, in order.
 impl<A: Any> Any for (A,) {
     fn any(tape: &Tape, label: &'static str) -> Self {
-        (
-            A::any(tape, label),
-        )
+        (A::any(tape, label),)
     }
 }
 
 impl<A: Any, B: Any> Any for (A, B) {
     fn any(tape: &Tape, label: &'static str) -> Self {
-        (
-            A::any(tape, label),
-            B::any(tape, label),
-        )
+        (A::any(tape, label), B::any(tape, label))
     }
 }
 
 impl<A: Any, B: Any, C: Any> Any for (A, B, C) {
     fn any(tape: &Tape, label: &'static str) -> Self {
-        (
-            A::any(tape, label),
-            B::any(tape, label),
-            C::any(tape, label),
-        )
+        (A::any(tape, label), B::any(tape, label), C::any(tape, label))
     }
 }
 
 impl<A: Any, B: Any, C: Any, D: Any> Any for (A, B, C, D) {
     fn any(tape: &Tape, label: &'static str) -> Self {
-        (
-            A::any(tape, label),
-            B::any(tape, label),
-            C::any(tape, label),
-            D::any(tape, label),
-        )
+        (A::any(tape, label), B::any(tape, label), C::any(tape, label), D::any(tape, label))
     }
 }
 
 impl<A: Any, B: Any, C: Any, D: Any, E: Any> Any for (A, B, C, D, E) {
     fn any(tape: &Tape, label: &'static str) -> Self {
-        (
-            A::any(tape, label),
-            B::any(tape, label),
-            C::any(tape, label),
-            D::any(tape, label),
-            E::any(tape, label),
-        )
+        (A::any(tape, label), B::any(tape, label), C::any(tape, label), D::any(tape, label), E::any(tape, label))
     }
 }
 

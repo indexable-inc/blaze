@@ -3,16 +3,11 @@
 
 use syntax::{Edition, LexedStr, SyntaxKind};
 
-pub(crate) const MACRO_RULES_GUIDANCE: &str =
-    "For type-generating `macro_rules!`, use `comptime fn(...) -> type`. Iterate reflected fields with `#[blaze::reflect]` and `inline for`.";
-pub(crate) const DERIVE_GUIDANCE: &str =
-    "Review `#[derive(...)]` implementations for `#[blaze::reflect]` and `inline for`. Preserve trait bounds and wire formats when generating types with `comptime fn(...) -> type`.";
-pub(crate) const VECTOR_GUIDANCE: &str =
-    "Use `blaze_own::cap::Vec<T>` with `using alloc: Alloc<'_>` for growth and `free()` or `DropWith` for teardown. For a scoped brand use `blaze_own::cap::BrandedVec<'id, T>`.";
-pub(crate) const WRITE_GUIDANCE: &str =
-    "For atomic publication replace `std::fs::write` with `blaze_file_system::write_atomic(cx, dir, path, data)` using `&Cx`, `&Dir<ReadWrite>`, `&Path` and `&[u8]`. Handle `FsError` and review replacement semantics.";
-pub(crate) const JOIN_GUIDANCE: &str =
-    "Validate the relative component with `blaze_path::RelPath::parse(name)?.join_under(root)` using a trusted `&blaze_path::Path`. Check symlink traversal separately.";
+pub(crate) const MACRO_RULES_GUIDANCE: &str = "For type-generating `macro_rules!`, use `comptime fn(...) -> type`. Iterate reflected fields with `#[blaze::reflect]` and `inline for`.";
+pub(crate) const DERIVE_GUIDANCE: &str = "Review `#[derive(...)]` implementations for `#[blaze::reflect]` and `inline for`. Preserve trait bounds and wire formats when generating types with `comptime fn(...) -> type`.";
+pub(crate) const VECTOR_GUIDANCE: &str = "Use `blaze_own::cap::Vec<T>` with `using alloc: Alloc<'_>` for growth and `free()` or `DropWith` for teardown. For a scoped brand use `blaze_own::cap::BrandedVec<'id, T>`.";
+pub(crate) const WRITE_GUIDANCE: &str = "For atomic publication replace `std::fs::write` with `blaze_file_system::write_atomic(cx, dir, path, data)` using `&Cx`, `&Dir<ReadWrite>`, `&Path` and `&[u8]`. Handle `FsError` and review replacement semantics.";
+pub(crate) const JOIN_GUIDANCE: &str = "Validate the relative component with `blaze_path::RelPath::parse(name)?.join_under(root)` using a trusted `&blaze_path::Path`. Check symlink traversal separately.";
 
 /// How a third-party crate can be handled when moving a workspace onto Blaze packages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -483,7 +478,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         // Conn is obtained from Net, not TcpStream::connect.
         path_rewrites: &[],
     },
-
     // --- Architectural decisions needed ---
     CrateMapping {
         package: "heed",
@@ -678,7 +672,6 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         summary: "Structured error provenance replaces ambient `backtrace` captures.",
         path_rewrites: &[],
     },
-
     // --- Specialized domain / legacy crypto / FFI crates (keep external or isolate behind sans-IO trait) ---
     CrateMapping {
         package: "rsa",
@@ -777,45 +770,9 @@ pub fn lookup_crate(name: &str) -> Option<&'static CrateMapping> {
 
 /// `std::` modules that move mechanically to `core::` with zero semantic change.
 pub const STD_TO_CORE_MODULES: &[&str] = &[
-    "any",
-    "arch",
-    "array",
-    "ascii",
-    "cell",
-    "char",
-    "clone",
-    "cmp",
-    "convert",
-    "default",
-    "f32",
-    "f64",
-    "future",
-    "hint",
-    "i8",
-    "i16",
-    "i32",
-    "i64",
-    "i128",
-    "isize",
-    "iter",
-    "marker",
-    "mem",
-    "num",
-    "ops",
-    "option",
-    "pin",
-    "primitive",
-    "ptr",
-    "range",
-    "result",
-    "simd",
-    "str",
-    "u8",
-    "u16",
-    "u32",
-    "u64",
-    "u128",
-    "usize",
+    "any", "arch", "array", "ascii", "cell", "char", "clone", "cmp", "convert", "default", "f32", "f64", "future",
+    "hint", "i8", "i16", "i32", "i64", "i128", "isize", "iter", "marker", "mem", "num", "ops", "option", "pin",
+    "primitive", "ptr", "range", "result", "simd", "str", "u8", "u16", "u32", "u64", "u128", "usize",
 ];
 
 /// Return true if `std::<module>` is pure `core::<module>`.
@@ -830,23 +787,79 @@ pub(crate) fn is_std_core_leaf(module: &str, rest: &str) -> bool {
     match module {
         "borrow" => matches!(item, Some("Borrow" | "BorrowMut")),
         "error" => matches!(item, Some("Error" | "Request" | "request_ref" | "request_value")),
-        "slice" => matches!(item, Some(
-            "from_ref" | "from_mut" | "from_raw_parts" | "from_raw_parts_mut" | "Iter" | "IterMut"
-            | "Chunks" | "ChunksMut" | "ChunksExact" | "ChunksExactMut" | "Windows" | "Split"
-            | "SplitMut" | "SplitN" | "SplitNMut" | "SliceIndex" | "TryFromSliceError"
-        )),
+        "slice" => matches!(
+            item,
+            Some(
+                "from_ref"
+                    | "from_mut"
+                    | "from_raw_parts"
+                    | "from_raw_parts_mut"
+                    | "Iter"
+                    | "IterMut"
+                    | "Chunks"
+                    | "ChunksMut"
+                    | "ChunksExact"
+                    | "ChunksExactMut"
+                    | "Windows"
+                    | "Split"
+                    | "SplitMut"
+                    | "SplitN"
+                    | "SplitNMut"
+                    | "SliceIndex"
+                    | "TryFromSliceError"
+            )
+        ),
         "hash" => matches!(item, Some("Hash" | "Hasher" | "BuildHasher" | "BuildHasherDefault")),
-        "ffi" => matches!(item, Some(
-            "CStr" | "FromBytesWithNulError" | "FromBytesUntilNulError" | "VaList" | "VaListImpl"
-            | "c_char" | "c_schar" | "c_uchar" | "c_short" | "c_ushort" | "c_int" | "c_uint"
-            | "c_long" | "c_ulong" | "c_longlong" | "c_ulonglong" | "c_float" | "c_double" | "c_void"
-        )),
-        "fmt" => matches!(item, Some(
-            "Arguments" | "Binary" | "Debug" | "DebugList" | "DebugMap" | "DebugSet"
-            | "DebugStruct" | "DebugTuple" | "Display" | "Error" | "Formatter" | "LowerExp"
-            | "LowerHex" | "Octal" | "Pointer" | "Result" | "UpperExp" | "UpperHex" | "Write"
-            | "Alignment" | "write"
-        )),
+        "ffi" => matches!(
+            item,
+            Some(
+                "CStr"
+                    | "FromBytesWithNulError"
+                    | "FromBytesUntilNulError"
+                    | "VaList"
+                    | "VaListImpl"
+                    | "c_char"
+                    | "c_schar"
+                    | "c_uchar"
+                    | "c_short"
+                    | "c_ushort"
+                    | "c_int"
+                    | "c_uint"
+                    | "c_long"
+                    | "c_ulong"
+                    | "c_longlong"
+                    | "c_ulonglong"
+                    | "c_float"
+                    | "c_double"
+                    | "c_void"
+            )
+        ),
+        "fmt" => matches!(
+            item,
+            Some(
+                "Arguments"
+                    | "Binary"
+                    | "Debug"
+                    | "DebugList"
+                    | "DebugMap"
+                    | "DebugSet"
+                    | "DebugStruct"
+                    | "DebugTuple"
+                    | "Display"
+                    | "Error"
+                    | "Formatter"
+                    | "LowerExp"
+                    | "LowerHex"
+                    | "Octal"
+                    | "Pointer"
+                    | "Result"
+                    | "UpperExp"
+                    | "UpperHex"
+                    | "Write"
+                    | "Alignment"
+                    | "write"
+            )
+        ),
         "task" => matches!(item, Some("Context" | "Poll" | "RawWaker" | "RawWakerVTable" | "Waker" | "ready")),
         _ => is_std_core_module(module),
     }
@@ -963,9 +976,7 @@ impl EffectKind {
         match self {
             Self::ReadFileString => "Result<String, String>",
             Self::ReadFileBytes => "Result<Vec<u8>, String>",
-            Self::WriteFile | Self::CreateDir | Self::RemoveFile | Self::RenameFile => {
-                "Result<(), String>"
-            }
+            Self::WriteFile | Self::CreateDir | Self::RemoveFile | Self::RenameFile => "Result<(), String>",
             Self::ReadDir => "Result<Vec<String>, String>",
             Self::StatFile => "Result<u64, String>",
             Self::ReadEnv => "Result<String, String>",
@@ -996,15 +1007,8 @@ impl EffectKind {
             Self::NetConnect | Self::NetListen => "u32",
             Self::NetWrite => "usize",
             Self::RunProcess => "(i32, Vec<u8>)",
-            Self::WriteFile
-            | Self::CreateDir
-            | Self::RemoveFile
-            | Self::RenameFile
-            | Self::Sleep
-            | Self::SpawnThread
-            | Self::WriteOut
-            | Self::WriteErr
-            | Self::AwaitFuture => "()",
+            Self::WriteFile | Self::CreateDir | Self::RemoveFile | Self::RenameFile | Self::Sleep
+            | Self::SpawnThread | Self::WriteOut | Self::WriteErr | Self::AwaitFuture => "()",
         }
     }
 }
@@ -1063,12 +1067,25 @@ pub fn is_io_handle_type(ty_text: &str) -> bool {
     }
     let lex = LexedStr::new(Edition::CURRENT, ty_text);
     (0..lex.len()).any(|index| {
-        lex.kind(index) == SyntaxKind::IDENT && matches!(
-            lex.text(index),
-            "TcpStream" | "TcpListener" | "UdpSocket" | "UnixStream" | "UnixListener"
-            | "File" | "BufReader" | "BufWriter" | "Instant" | "SystemTime" | "Poll"
-            | "Child" | "JoinHandle" | "Sender" | "Receiver"
-        )
+        lex.kind(index) == SyntaxKind::IDENT
+            && matches!(
+                lex.text(index),
+                "TcpStream"
+                    | "TcpListener"
+                    | "UdpSocket"
+                    | "UnixStream"
+                    | "UnixListener"
+                    | "File"
+                    | "BufReader"
+                    | "BufWriter"
+                    | "Instant"
+                    | "SystemTime"
+                    | "Poll"
+                    | "Child"
+                    | "JoinHandle"
+                    | "Sender"
+                    | "Receiver"
+            )
     })
 }
 

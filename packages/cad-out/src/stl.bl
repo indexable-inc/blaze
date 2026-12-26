@@ -166,8 +166,7 @@ pub fn stl_planted<'a>(
 
         // The normal must describe the actual rounded facet.
         let [a, b, c] = verts.map(wide);
-        let mut n = unit(tri_normal(a, b, c))
-            .ok_or(StlError::Overflow { triangle: t, corner: 2 })?;
+        let mut n = unit(tri_normal(a, b, c)).ok_or(StlError::Overflow { triangle: t, corner: 2 })?;
         if opts.unit == StlUnit::Millimetres {
             let [a, b, c] = corners.map(wide);
             let original = tri_normal(a, b, c);
@@ -195,7 +194,13 @@ pub fn stl_planted<'a>(
 }
 
 #[inline]
-fn put_f32(out: &mut Vec<u8>, alloc: Alloc<'_>, x: f32, plant_neg_zero: bool, fired: &mut bool) -> Result<(), AllocFailure> {
+fn put_f32(
+    out: &mut Vec<u8>,
+    alloc: Alloc<'_>,
+    x: f32,
+    plant_neg_zero: bool,
+    fired: &mut bool,
+) -> Result<(), AllocFailure> {
     let val = if plant_neg_zero && !*fired && x == 0.0 {
         *fired = true;
         -0.0f32

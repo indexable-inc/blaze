@@ -55,12 +55,11 @@ impl Queue {
         let mut ids = VecDeque::new();
         let mut stopping = false;
         loop {
-            if stopping && active.is_empty() { return }
-            let choice = if stopping {
-                self.ready.next(&mut ids, &mut Fifo)
-            } else {
-                self.ready.next(&mut ids, &mut order)
-            };
+            if stopping && active.is_empty() {
+                return
+            }
+            let choice =
+                if stopping { self.ready.next(&mut ids, &mut Fifo) } else { self.ready.next(&mut ids, &mut order) };
             let id = match choice {
                 Ok(id) => id,
                 Err(error) => {
@@ -87,14 +86,18 @@ impl Queue {
             let pending = lock(&self.state).pending.remove(&id);
             if let Some((signal, job)) = pending {
                 match host.start(512 << 10, job.run) {
-                    Ok(stack) => { active.insert(id, (Child { stack, signal }, job.fail)); }
+                    Ok(stack) => {
+                        active.insert(id, (Child { stack, signal }, job.fail));
+                    }
                     Err(message) => (job.fail)(JoinError::Start(io::Error::other(message))),
                 }
             }
             let Some((child, _)) = active.get_mut(&id) else { continue };
             if let Poll::Ready(result) = child.resume() {
                 if let Some((_, fail)) = active.remove(&id) {
-                    if let Err(payload) = result { fail(JoinError::Panic(payload)) }
+                    if let Err(payload) = result {
+                        fail(JoinError::Panic(payload))
+                    }
                 }
             }
         }
@@ -121,7 +124,8 @@ impl Queue {
     fn work(&self) {
         let mut state = lock(&self.state);
         while !state.closed {
-            let wait = state.timers.first_key_value().map(|(&(when, _), _)| when.saturating_duration_since(Instant::now()));
+            let wait =
+                state.timers.first_key_value().map(|(&(when, _), _)| when.saturating_duration_since(Instant::now()));
             if wait.is_some_and(|d| d.is_zero()) {
                 if let Some((_, waker)) = state.timers.pop_first() {
                     drop(state);
@@ -146,7 +150,10 @@ pub struct Handle(pub(crate) Arc<Queue>);
 
 impl Handle {
     pub fn try_current() -> io::Result<Self> {
-        CURRENT.with(|slot| slot.borrow().upgrade()).map(Self).ok_or_else(|| io::Error::other("no task runtime on this thread"))
+        CURRENT
+            .with(|slot| slot.borrow().upgrade())
+            .map(Self)
+            .ok_or_else(|| io::Error::other("no task runtime on this thread"))
     }
 
     pub fn enter<R>(&self, run: impl FnOnce() -> R) -> R {
@@ -174,7 +181,8 @@ pub(crate) fn block<F: Future>(future: F) -> F::Output {
         if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
             return output;
         }
-        let mut ready = parker.changed.wait_while(lock(&parker.ready), |ready| !*ready).unwrap_or_else(|e| e.into_inner());
+        let mut ready =
+            parker.changed.wait_while(lock(&parker.ready), |ready| !*ready).unwrap_or_else(|e| e.into_inner());
         *ready = false;
     }
 }
@@ -213,14 +221,14 @@ impl Runtime {
         runtime.workers.push(thread::Builder::new().spawn(move || worker.enter(|| worker.0.work()))?);
         let worker = Handle(runtime.handle.0.clone());
         let (started, status) = std::sync::mpsc::sync_channel(1);
-        runtime.workers.push(thread::Builder::new().spawn(move || {
-            match blaze_check::stack::Host::new() {
-                Ok(host) => {
-                    if started.send(Ok(())).is_ok() {
-                        worker.enter(|| worker.0.serve(&host, order));
-                    }
+        runtime.workers.push(thread::Builder::new().spawn(move || match blaze_check::stack::Host::new() {
+            Ok(host) => {
+                if started.send(Ok(())).is_ok() {
+                    worker.enter(|| worker.0.serve(&host, order));
                 }
-                Err(message) => { drop(started.send(Err(io::Error::other(message)))); }
+            }
+            Err(message) => {
+                drop(started.send(Err(io::Error::other(message))));
             }
         })?);
         status.recv().map_err(io::Error::other)??;
@@ -242,7 +250,9 @@ impl Runtime {
     }
 
     fn stop(&mut self) {
-        if self.workers.is_empty() { return }
+        if self.workers.is_empty() {
+            return
+        }
         let queue = &self.handle.0;
         let mut state = lock(&queue.state);
         state.closed = true;

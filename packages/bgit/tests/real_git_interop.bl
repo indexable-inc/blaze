@@ -33,10 +33,7 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn run_bgit(args: &[&str]) -> String {
-    let out = Command::new(bgit_bin())
-        .args(args)
-        .output()
-        .expect("spawn bgit");
+    let out = Command::new(bgit_bin()).args(args).output().expect("spawn bgit");
     assert!(
         out.status.success(),
         "bgit {args:?} failed:\nstdout: {}\nstderr: {}",
@@ -95,13 +92,7 @@ fn real_git_infect_merge_serve_clone_push_and_disinfect() {
     assert_eq!(bgit_mb, git_mb);
 
     // 4. `bgit merge --write-commit` performs ORT 3-way merge and commits to `.bgit`!
-    let merge_out = run_bgit(&[
-        "merge",
-        orig.to_str().unwrap(),
-        "main",
-        "feature",
-        "--write-commit",
-    ]);
+    let merge_out = run_bgit(&["merge", orig.to_str().unwrap(), "main", "feature", "--write-commit"]);
     assert!(merge_out.contains("status=MergedClean"), "merge output: {merge_out}");
     assert!(merge_out.contains("subtrees_skipped=1"), "untouched/ must be skipped in O(1): {merge_out}");
 
@@ -117,11 +108,7 @@ fn real_git_infect_merge_serve_clone_push_and_disinfect() {
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     reader.read_line(&mut line).expect("read listening line");
-    let url = line
-        .split_whitespace()
-        .find(|w| w.starts_with("http://"))
-        .expect("listening URL")
-        .to_string();
+    let url = line.split_whitespace().find(|w| w.starts_with("http://")).expect("listening URL").to_string();
 
     // 6. REAL `git clone` against `bgit serve --http` over Protocol v2!
     let clone_status = Command::new("git")
@@ -150,10 +137,7 @@ fn real_git_infect_merge_serve_clone_push_and_disinfect() {
 
     let bgit_clone_out = run_bgit(&["clone", &url, bgit_clone.to_str().unwrap()]);
     assert!(bgit_clone_out.contains("cloned"), "bgit clone output: {bgit_clone_out}");
-    assert_eq!(
-        fs::read_to_string(bgit_clone.join("from_git.txt")).unwrap(),
-        "pushed by real git!\n"
-    );
+    assert_eq!(fs::read_to_string(bgit_clone.join("from_git.txt")).unwrap(), "pushed by real git!\n");
 
     // Stop server cleanly.
     let _ = server.kill();
@@ -161,12 +145,8 @@ fn real_git_infect_merge_serve_clone_push_and_disinfect() {
 
     // 9. `bgit disinfect` exports `.bgit` back into standard `.git`, verified by `git fsck --full`!
     run_bgit(&["disinfect", orig.to_str().unwrap(), disinfected.to_str().unwrap()]);
-    let fsck = Command::new("git")
-        .arg("--git-dir")
-        .arg(&disinfected)
-        .args(["fsck", "--full"])
-        .output()
-        .expect("git fsck");
+    let fsck =
+        Command::new("git").arg("--git-dir").arg(&disinfected).args(["fsck", "--full"]).output().expect("git fsck");
     assert!(
         fsck.status.success(),
         "git fsck on disinfected repo failed:\nstdout: {}\nstderr: {}",
@@ -191,11 +171,7 @@ fn bgit_status_matches_real_git_porcelain_and_works_on_pure_bgit_repos() {
     };
     let run_bgit_raw = |args: &[&str]| -> String {
         let out = Command::new(bgit_bin()).args(args).output().unwrap();
-        assert!(
-            out.status.success(),
-            "bgit {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "bgit {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
 
@@ -244,8 +220,7 @@ fn bgit_status_matches_real_git_porcelain_and_works_on_pure_bgit_repos() {
     assert_eq!(bgit_uno, git_uno, "bgit status -uno must match git status -uno");
 
     // Also verify running from a subdirectory discovers the repo root!
-    let bgit_from_sub =
-        run_bgit_raw(&["status", repo.join("src").to_str().unwrap(), "--porcelain", "-b"]);
+    let bgit_from_sub = run_bgit_raw(&["status", repo.join("src").to_str().unwrap(), "--porcelain", "-b"]);
     assert_eq!(bgit_from_sub, git_porcelain, "bgit status from subdir must discover root");
 
     // 2. Infect the repo, verify `git status` stays clean (`.bgit/` excluded in `.git/info/exclude`),
@@ -267,11 +242,7 @@ fn bgit_status_matches_real_git_porcelain_and_works_on_pure_bgit_repos() {
     fs::remove_file(repo.join("src/wt_mod.rs")).unwrap();
     fs::write(repo.join("brand_new.txt"), "hi\n").unwrap();
     let dirty_bgit = run_bgit_raw(&["status", repo.to_str().unwrap(), "--porcelain", "-b"]);
-    assert_eq!(
-        dirty_bgit,
-        "## main\n M src/keep.rs\n D src/wt_mod.rs\n?? brand_new.txt\n",
-        "pure .bgit dirty status"
-    );
+    assert_eq!(dirty_bgit, "## main\n M src/keep.rs\n D src/wt_mod.rs\n?? brand_new.txt\n", "pure .bgit dirty status");
 
     let _ = fs::remove_dir_all(&base);
 }
@@ -327,10 +298,8 @@ fn bgit_clone_vfs_lazy_mount_cow_edits_and_o_dirty_status_on_macos() {
 
     // 1. Lazy read through macOS kernel NFSv3!
     assert_eq!(fs::read_to_string(lazy_clone.join("src/lib.rs")).unwrap(), "pub fn answer() -> u32 { 42 }\n");
-    let clean_st = Command::new(bgit_bin())
-        .args(["status", lazy_clone.to_str().unwrap(), "--porcelain", "-b"])
-        .output()
-        .unwrap();
+    let clean_st =
+        Command::new(bgit_bin()).args(["status", lazy_clone.to_str().unwrap(), "--porcelain", "-b"]).output().unwrap();
     assert!(clean_st.status.success());
     assert_eq!(String::from_utf8_lossy(&clean_st.stdout), "## main\n");
 
@@ -341,15 +310,10 @@ fn bgit_clone_vfs_lazy_mount_cow_edits_and_o_dirty_status_on_macos() {
     assert_eq!(fs::read_to_string(lazy_clone.join("src/lib.rs")).unwrap(), "pub fn answer() -> u32 { 99 }\n");
 
     // 3. O(dirty) `bgit status` must reflect all 3 overlay mutations immediately!
-    let dirty_st = Command::new(bgit_bin())
-        .args(["status", lazy_clone.to_str().unwrap(), "--porcelain", "-b"])
-        .output()
-        .unwrap();
+    let dirty_st =
+        Command::new(bgit_bin()).args(["status", lazy_clone.to_str().unwrap(), "--porcelain", "-b"]).output().unwrap();
     assert!(dirty_st.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&dirty_st.stdout),
-        "## main\n D README.md\n M src/lib.rs\n?? added.txt\n"
-    );
+    assert_eq!(String::from_utf8_lossy(&dirty_st.stdout), "## main\n D README.md\n M src/lib.rs\n?? added.txt\n");
 
     drop(_guard);
     let _ = server.kill();
@@ -383,56 +347,24 @@ fn bgit_worktree_auto_merges_tracked_updates_on_fs_and_auto_deletes_on_merge() {
     run_bgit(&["infect", repo.to_str().unwrap()]);
 
     // 2. Register two worktrees tracking `main`: `wt-feat-a` on `feat-a`, and `wt-feat-b` on new `feat-b`.
-    run_bgit(&[
-        "worktree",
-        "add",
-        repo.to_str().unwrap(),
-        wt_a.to_str().unwrap(),
-        "feat-a",
-        "--track",
-        "main",
-    ]);
-    run_bgit(&[
-        "worktree",
-        "add",
-        repo.to_str().unwrap(),
-        wt_b.to_str().unwrap(),
-        "feat-b",
-        "--track",
-        "main",
-    ]);
+    run_bgit(&["worktree", "add", repo.to_str().unwrap(), wt_a.to_str().unwrap(), "feat-a", "--track", "main"]);
+    run_bgit(&["worktree", "add", repo.to_str().unwrap(), wt_b.to_str().unwrap(), "feat-b", "--track", "main"]);
     assert!(wt_a.join("from_a.txt").is_file());
     assert!(wt_b.join("shared.txt").is_file());
     assert!(!wt_b.join("from_a.txt").exists());
 
     // 3. Make a live uncommitted edit to line 1 of `shared.txt` inside `wt-feat-b`!
-    fs::write(
-        wt_b.join("shared.txt"),
-        "line1_live_edit_in_wt_b\nline2\nline3\nline4\nline5\n",
-    )
-    .unwrap();
+    fs::write(wt_b.join("shared.txt"), "line1_live_edit_in_wt_b\nline2\nline3\nline4\nline5\n").unwrap();
 
     // 4. Merge `feat-a` into `main` with `bgit merge --write-commit`:
     //    - `wt-feat-a` MUST be auto-deleted by default!
     //    - `wt-feat-b` (tracking `main`) MUST auto-merge `main` onto its live filesystem,
     //      adding `from_a.txt` AND cleanly 3-way line-merging `shared.txt`!
-    let merge_out = run_bgit(&[
-        "merge",
-        repo.to_str().unwrap(),
-        "main",
-        "feat-a",
-        "--write-commit",
-    ]);
-    assert!(
-        merge_out.contains("Auto-deleted merged worktree"),
-        "expected auto-delete message: {merge_out}"
-    );
+    let merge_out = run_bgit(&["merge", repo.to_str().unwrap(), "main", "feat-a", "--write-commit"]);
+    assert!(merge_out.contains("Auto-deleted merged worktree"), "expected auto-delete message: {merge_out}");
     assert!(!wt_a.exists(), "merged worktree folder wt-feat-a must be deleted by default");
     assert!(wt_b.exists(), "active worktree wt-feat-b must remain");
-    assert_eq!(
-        fs::read_to_string(wt_b.join("from_a.txt")).unwrap(),
-        "hello from feat-a\n"
-    );
+    assert_eq!(fs::read_to_string(wt_b.join("from_a.txt")).unwrap(), "hello from feat-a\n");
     assert_eq!(
         fs::read_to_string(wt_b.join("shared.txt")).unwrap(),
         "line1_live_edit_in_wt_b\nline2\nline3\nline4\nline5_from_feat_a\n",
@@ -744,9 +676,7 @@ fn bgit_porcelain_commands_full_workflow_and_git_interop() {
     fs::write(repo.join("inproc.txt"), "hello in-process git\n").unwrap();
     let ga = bgit::try_run_git_via_bgit(&["add", "inproc.txt"], &repo, false, alloc).unwrap();
     assert_eq!(ga.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&ga.stderr));
-    let gc =
-        bgit::try_run_git_via_bgit(&["commit", "-m", "in-process commit"], &repo, false, alloc)
-            .unwrap();
+    let gc = bgit::try_run_git_via_bgit(&["commit", "-m", "in-process commit"], &repo, false, alloc).unwrap();
     assert_eq!(gc.exit_code, 0, "stderr: {}", String::from_utf8_lossy(&gc.stderr));
     // Interactive `git commit` (no `-m`) and `git add -p` still defer cleanly to external git.
     assert!(bgit::try_run_git_via_bgit(&["commit"], &repo, false, alloc).is_none());

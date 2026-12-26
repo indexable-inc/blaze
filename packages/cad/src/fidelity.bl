@@ -28,15 +28,15 @@
 
 #![blaze::limit(io)]
 
+use crate::VecGuard;
+use crate::region::{checked_m, checked_point};
+use crate::surface::{to_v3, triangle_values};
 use blaze_cad_field::{CadPlant, Detail, Ex, Graph, Name, Scratch, eval_box_with, eval_grad, eval_point};
 use blaze_cad_mesh::{
     CreaseProfileOpts, FeatureProtect, FeatureRegion, FeatureZone, MeshView, crease_profile, topology,
 };
-use crate::surface::{to_v3, triangle_values};
-use crate::region::{checked_m, checked_point};
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use crate::VecGuard;
 use blaze_own::{Alloc, DropWith, cap::Vec};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Length};
@@ -380,23 +380,13 @@ pub struct FidelityOpts<'s, 'f> {
 pub enum FidelityFinding {
     /// An exported triangle spans across empty space (`f(p) > tolerance`) — a bridged or missed
     /// hole, window, doorway, or recess.
-    LostHole {
-        at: [Length; 3],
-        void_depth: Length,
-        tolerance: Length,
-    },
+    LostHole { at: [Length; 3], void_depth: Length, tolerance: Length },
     /// Exact Euler-characteristic genus dropped relative to the pre-decimation mesh: at least one
     /// through-hole was lost.
-    TopologyHoleLost {
-        expected_holes: u32,
-        actual_holes: u32,
-    },
+    TopologyHoleLost { expected_holes: u32, actual_holes: u32 },
     /// Connected shell component count changed relative to the pre-decimation mesh (e.g. a small
     /// detached trim piece or internal cavity vanished).
-    ComponentCountChanged {
-        expected: u32,
-        actual: u32,
-    },
+    ComponentCountChanged { expected: u32, actual: u32 },
     /// A bevel, chamfer, or curved highlight transition was flattened or lost (either by exact
     /// CAD normal deviation `eval_grad`, or by dihedral bevel-strip length collapse vs reference).
     LostBevel {
@@ -407,11 +397,7 @@ pub enum FidelityFinding {
         bevel_retention: Option<f64>,
     },
     /// An exported triangle cuts into solid material deeper than `surface_tolerance`.
-    SurfaceClipped {
-        at: [Length; 3],
-        depth: Length,
-        tolerance: Length,
-    },
+    SurfaceClipped { at: [Length; 3], depth: Length, tolerance: Length },
     /// A user-marked critical feature (keyhole, bevel, mating surface, detail) missed its tighter
     /// local tolerance or lost its geometry.
     FeatureMissed {
@@ -693,11 +679,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
             let cur_prof = crease_profile(mesh, CreaseProfileOpts { scratch: s, .. })
                 .map_err(crate::allocation("exported crease profile"))?;
             let r_m = ref_prof.bevel_edge_length.as_m();
-            if r_m > 0.0 {
-                Some(cur_prof.bevel_edge_length.as_m() / r_m)
-            } else {
-                None
-            }
+            if r_m > 0.0 { Some(cur_prof.bevel_edge_length.as_m() / r_m) } else { None }
         } else {
             None
         }
@@ -707,9 +689,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
 
     let hole_tol = o.hole_tolerance.as_m();
     let surf_tol = o.surface_tolerance.as_m();
-    let bevel_probe = o
-        .bevel_probe_tolerance
-        .map_or((hole_tol.min(surf_tol) * 0.25).max(5e-5), |l| l.as_m().max(1e-6));
+    let bevel_probe = o.bevel_probe_tolerance.map_or((hole_tol.min(surf_tol) * 0.25).max(5e-5), |l| l.as_m().max(1e-6));
     let min_edge = o.min_hole_feature.as_m();
     let max_norm_rad = o.max_normal_error.as_radians();
     let cos_max_norm = blaze_math::cos(max_norm_rad);
@@ -780,7 +760,9 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
     let nrms = mesh.normals();
     let has_nrms = nrms.len() == pos.len();
     let invalid_feature = ModelError::Argument {
-        function: "check_mesh_fidelity", arg: "feature index", accepted: "an existing feature target",
+        function: "check_mesh_fidelity",
+        arg: "feature index",
+        accepted: "an existing feature target",
     };
     for &tri in mesh.triangles() {
         let [a, b, c] = triangle_values(pos, tri)?.map(to_v3);
@@ -817,7 +799,9 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                 let fa = feat_accs.as_mut_slice().get_mut(fi).ok_or(invalid_feature)?;
                 if fa.target.region.intersects_triangle(a, b, c) {
                     fa.triangles = fa.triangles.checked_add(1).ok_or(ModelError::Argument {
-                        function: "check_mesh_fidelity", arg: "feature triangles", accepted: "a 32-bit triangle count",
+                        function: "check_mesh_fidelity",
+                        arg: "feature triangles",
+                        accepted: "a 32-bit triangle count",
                     })?;
                     active_feats.try_push(fi).map_err(crate::push_failure("fidelity active features"))?;
                     tri_pos_bound = tri_pos_bound.min(fa.max_err_m * 0.5);
@@ -893,7 +877,11 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
         // bound! (Skip early-out only if a marked feature overlaps a large triangle needing finer
         // normal checks inside that feature.)
         let r_tri = tri_radius(a, b, c, centroid);
-        if active_feats.as_slice().is_empty() && f_c.is_finite() && f_c + r_tri <= tri_pos_bound && f_c - r_tri >= -tri_surf_bound {
+        if active_feats.as_slice().is_empty()
+            && f_c.is_finite()
+            && f_c + r_tri <= tri_pos_bound
+            && f_c - r_tri >= -tri_surf_bound
+        {
             continue;
         }
 
@@ -979,16 +967,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                             let sub_area = 0.5 * (p1 - p0).cross(p2 - p0).length();
                             if (sub_area >= min_tri_area || in_any_feat) && cos_a < sub_min_cos {
                                 let confirmed_ang = confirm_normal_mismatch(
-                                    &tape,
-                                    &shade_at,
-                                    p0,
-                                    p1,
-                                    p2,
-                                    mid,
-                                    f_m,
-                                    bevel_probe,
-                                    ang,
-                                    &mut sc,
+                                    &tape, &shade_at, p0, p1, p2, mid, f_m, bevel_probe, ang, &mut sc,
                                 )?;
                                 if f_m > bevel_probe && sub_area >= min_tri_area {
                                     max_normal_rad = max_normal_rad.max(confirmed_ang);
@@ -1065,9 +1044,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
 
     // Build per-feature reports and find the first missed critical feature.
     let mut feature_reports = VecGuard::new(alloc);
-    feature_reports
-        .try_reserve(feat_accs.as_slice().len())
-        .map_err(crate::allocation("fidelity feature reports"))?;
+    feature_reports.try_reserve(feat_accs.as_slice().len()).map_err(crate::allocation("fidelity feature reports"))?;
     let mut features_failed = 0u32;
     let mut first_feature_missed: Option<FidelityFinding> = None;
 
@@ -1140,9 +1117,13 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
         bevel_retention,
         bridged_void_samples,
         bevel_violation_samples,
-        features_checked: u32::try_from(feat_accs.as_slice().len()).map_err(crate::out_of_range(ModelError::Argument {
-            function: "check_mesh_fidelity", arg: "features", accepted: "at most u32::MAX entries",
-        }))?,
+        features_checked: u32::try_from(feat_accs.as_slice().len()).map_err(crate::out_of_range(
+            ModelError::Argument {
+                function: "check_mesh_fidelity",
+                arg: "features",
+                accepted: "at most u32::MAX entries",
+            },
+        ))?,
         features_failed,
         subdivisions,
     };
@@ -1156,8 +1137,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
     // 6. Budget exhausted -> Unknown (never falsely Pass!)
     let verdict = if let Some(finding) = first_feature_missed {
         Verdict::Found(finding)
-    } else if let Some((exp_g, act_g)) = ref_topo.and_then(|r| r.genus).zip(topo.genus).filter(|(exp, act)| act < exp)
-    {
+    } else if let Some((exp_g, act_g)) = ref_topo.and_then(|r| r.genus).zip(topo.genus).filter(|(exp, act)| act < exp) {
         Verdict::Found(FidelityFinding::TopologyHoleLost { expected_holes: exp_g, actual_holes: act_g })
     } else if let Some(rt) = ref_topo.filter(|r| topo.components != r.components) {
         Verdict::Found(FidelityFinding::ComponentCountChanged { expected: rt.components, actual: topo.components })
@@ -1258,7 +1238,9 @@ fn fidelity_gradient(
     checked_m(value)?;
     if !gradient.dot(gradient).is_finite() {
         return Err(ModelError::Argument {
-            function: "check_mesh_fidelity", arg: "field", accepted: "gradients of finite magnitude",
+            function: "check_mesh_fidelity",
+            arg: "field",
+            accepted: "gradients of finite magnitude",
         });
     }
     Ok((value, gradient))
@@ -1337,7 +1319,5 @@ pub(crate) fn check_fidelity_mesh(mesh: &MeshView<'_>) -> Result<(), ModelError>
             return Ok(());
         }
     }
-    Err(ModelError::Argument {
-        function: "fidelity", arg: "mesh", accepted: "at least one non-degenerate triangle",
-    })
+    Err(ModelError::Argument { function: "fidelity", arg: "mesh", accepted: "at least one non-degenerate triangle" })
 }

@@ -259,7 +259,12 @@ impl Tell for Blocks {
 impl<A: Allocator + Clone> FromValue<A> for Blocks {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Blocks, ShapeError<A>> {
         c.fields(|f| {
-            Ok(Blocks { all: f.take("all")?, what: f.take("what")?, count: f.take("count")?, notable: f.take("notable")? })
+            Ok(Blocks {
+                all: f.take("all")?,
+                what: f.take("what")?,
+                count: f.take("count")?,
+                notable: f.take("notable")?,
+            })
         })
     }
 }

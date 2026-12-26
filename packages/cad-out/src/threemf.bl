@@ -150,10 +150,7 @@ impl From<AllocFailure> for ThreeMfError {
 }
 
 /// Export a single [`Verified`] mesh as a 3MF OPC ZIP archive.
-pub fn threemf_mesh<'a>(
-    mesh: &Verified<'_>,
-    opts: ThreeMfOpts<'a, '_, '_>,
-) -> Result<Vec<u8>, ThreeMfError> {
+pub fn threemf_mesh<'a>(mesh: &Verified<'_>, opts: ThreeMfOpts<'a, '_, '_>) -> Result<Vec<u8>, ThreeMfError> {
     let parts = [ThreeMfPart {
         name: if opts.title.is_empty() { "part" } else { opts.title },
         mesh,
@@ -165,10 +162,7 @@ pub fn threemf_mesh<'a>(
 }
 
 /// Export a multi-part assembly as a deterministic 3MF OPC ZIP archive.
-pub fn threemf<'a>(
-    parts: &[ThreeMfPart<'_>],
-    opts: ThreeMfOpts<'a, '_, '_>,
-) -> Result<Vec<u8>, ThreeMfError> {
+pub fn threemf<'a>(parts: &[ThreeMfPart<'_>], opts: ThreeMfOpts<'a, '_, '_>) -> Result<Vec<u8>, ThreeMfError> {
     if parts.is_empty() {
         return Err(ThreeMfError::EmptyParts);
     }
@@ -258,10 +252,8 @@ fn build_model_xml(
     };
 
     let object_id = |pi: usize| -> Result<u32, ThreeMfError> {
-        let limit = ThreeMfError::TooManyParts {
-            parts: parts.len(),
-            most: if has_colors { u32::MAX - 1 } else { u32::MAX },
-        };
+        let limit =
+            ThreeMfError::TooManyParts { parts: parts.len(), most: if has_colors { u32::MAX - 1 } else { u32::MAX } };
         let offset: u32 = crate::checked_int(pi, limit)?;
         first_object_id.checked_add(offset).ok_or(limit)
     };
@@ -291,25 +283,13 @@ fn build_model_xml(
             if !(sx.is_finite() && sy.is_finite() && sz.is_finite()) {
                 return Err(ThreeMfError::NonFinite { part: pi });
             }
-            out.str("          <vertex x=\"")
-                .float(sx)
-                .str("\" y=\"")
-                .float(sy)
-                .str("\" z=\"")
-                .float(sz)
-                .str("\"/>\n");
+            out.str("          <vertex x=\"").float(sx).str("\" y=\"").float(sy).str("\" z=\"").float(sz).str("\"/>\n");
         }
         out.str("        </vertices>\n        <triangles>\n");
 
         for (&vertices, role) in view.triangles().iter().zip(view.roles()) {
             let [a, b, c] = vertices.map(|v| mesh_entry(&spots.of_vertex, v));
-            out.str("          <triangle v1=\"")
-                .int(a?)
-                .str("\" v2=\"")
-                .int(b?)
-                .str("\" v3=\"")
-                .int(c?)
-                .byte(b'"');
+            out.str("          <triangle v1=\"").int(a?).str("\" v2=\"").int(b?).str("\" v3=\"").int(c?).byte(b'"');
             let role_idx = idx(role.0);
             if let Some(&rgba) = part.role_colors.get(role_idx) {
                 out.str(" pid=\"1\" p1=\"").int(color_index(rgba)).byte(b'"');
@@ -392,10 +372,10 @@ fn write_deterministic_zip<'a>(
     for &(name, data) in entries {
         let local_offset = to_zip_u32(out.len(), max_bytes)?;
         let uncomp_len = to_zip_u32(data.len(), max_bytes)?;
-        let name_len: u16 = crate::checked_int(name.len(), ThreeMfError::TooLarge {
-            bytes: name.len().widen_to::<u64>(),
-            most: u64::from(u16::MAX),
-        })?;
+        let name_len: u16 = crate::checked_int(
+            name.len(),
+            ThreeMfError::TooLarge { bytes: name.len().widen_to::<u64>(), most: u64::from(u16::MAX) },
+        )?;
         let crc = crc32(data);
 
         let (method, payload): (u16, &[u8]) = match compression {
@@ -460,10 +440,10 @@ fn write_deterministic_zip<'a>(
 
     let cd_end = to_zip_u32(out.len(), max_bytes)?;
     let cd_size = cd_end - cd_offset;
-    let entry_count: u16 = crate::checked_int(metas.len(), ThreeMfError::TooLarge {
-        bytes: metas.len().widen_to::<u64>(),
-        most: u64::from(u16::MAX),
-    })?;
+    let entry_count: u16 = crate::checked_int(
+        metas.len(),
+        ThreeMfError::TooLarge { bytes: metas.len().widen_to::<u64>(), most: u64::from(u16::MAX) },
+    )?;
 
     // End of Central Directory Record (22 bytes).
     with alloc = alloc {

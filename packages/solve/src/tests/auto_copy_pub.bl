@@ -243,7 +243,10 @@ fn structural_defaults_require_their_lang_items() -> Result<(), crate::Stop> {
     use crate::error::{SolveError, Stop};
     use crate::eval::Solver;
     use crate::term::{List, Polarity, Pred, TyKind, TypingMode};
-    use crate::testing::{tys::TestTys, world::{World, def_of}};
+    use crate::testing::{
+        tys::TestTys,
+        world::{World, def_of},
+    };
     use crate::tys::Tys;
 
     // A unit struct has no field goals to hide a missing prerequisite.

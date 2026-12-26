@@ -2,13 +2,20 @@
 impl super::Matcher {
     /// Visit matches in input order, with the same scores as calling score on
     /// each separated record. Like split_terminator, omit a final empty record.
-    pub fn scan<'a>(mut self, terms: &[super::Term<'_>], input: &'a str, separator: char, move visit: impl FnMut(super::Hit<'a>)) {
+    pub fn scan<'a>(
+        mut self,
+        terms: &[super::Term<'_>],
+        input: &'a str,
+        separator: char,
+        move visit: impl FnMut(super::Hit<'a>),
+    ) {
         let mut visit = visit;
         let mut rest = input;
         let mut index = 0;
         let simple = |t: &super::Term<'_>| {
-            t.text.len() < 64 && t.text.is_ascii() &&
-                (t.kind == super::Kind::Fuzzy || (t.negative && t.kind == super::Kind::Exact))
+            t.text.len() < 64
+                && t.text.is_ascii()
+                && (t.kind == super::Kind::Fuzzy || (t.negative && t.kind == super::Kind::Exact))
         };
         if !terms.is_empty() && separator.is_ascii() && terms.iter().all(simple) {
             let mut rows = [0u64; 64];
@@ -41,7 +48,8 @@ impl super::Matcher {
                     }
                     let (matches, consecutive) = candidates(term, block, ends, mut rows);
                     if term.negative {
-                        found &= !(if term.kind == super::Kind::Exact { following(ends, consecutive) } else { matches });
+                        found &=
+                            !(if term.kind == super::Kind::Exact { following(ends, consecutive) } else { matches });
                         continue;
                     }
                     found &= matches;
@@ -68,11 +76,8 @@ impl super::Matcher {
                     let before = ends & ((1u64 << end) - 1);
                     let start = 64 - before.leading_zeros() as usize;
                     let text = &rest[start..end];
-                    let score = if unicode & (1 << end) != 0 {
-                        self.score(terms, text)
-                    } else {
-                        totals.get(end).copied()
-                    };
+                    let score =
+                        if unicode & (1 << end) != 0 { self.score(terms, text) } else { totals.get(end).copied() };
                     if let Some(score) = score {
                         visit(super::Hit { index: index + before.count_ones() as usize, text, score });
                     }
@@ -91,7 +96,15 @@ impl super::Matcher {
 
     // The same recurrence as subsequence, visiting only reachable cells. Keep
     // the previous and current scores in alternating halves of the scratch.
-    fn sparse(mut self, term: &super::Term<'_>, block: &[u8; 64], rows: &[u64; 64], start: usize, end: usize, consecutive: u64) -> Option<i64> {
+    fn sparse(
+        mut self,
+        term: &super::Term<'_>,
+        block: &[u8; 64],
+        rows: &[u64; 64],
+        start: usize,
+        end: usize,
+        consecutive: u64,
+    ) -> Option<i64> {
         let valid = (1u64 << end) - (1u64 << start);
         // A gap gives up 12 points and costs at least 3, recovering at most
         // 10 for a boundary. When the only contiguous hit beats that upper

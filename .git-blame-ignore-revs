@@ -1,3 +1,5 @@
 # git blame skips these: `git config blame.ignoreRevsFile .git-blame-ignore-revs`. GitHub reads the file by itself.
 # dev tidy over every Zig file
 c6ca3bfb125a3d58923cfee347e368a67d4c07ca
+# blaze-fmt over every Blaze file
+4fa3c1a6ec0df8ebe1d0a9ab8ae342323c77bbb9

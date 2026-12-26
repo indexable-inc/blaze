@@ -37,9 +37,9 @@ use blaze_json::{Duplicates, Limits as JsonLimits, What, WriteOptions};
 use blaze_own::{String, Vec};
 use blaze_text::{Put, Show, Shown, Writes as _};
 
-use blaze_path::Path;
 use blaze_env::VarName;
 use blaze_net::HostPort;
+use blaze_path::Path;
 
 /// The spec's format version: the `version` field of every spec.
 pub const VERSION: u64 = 1;
@@ -299,8 +299,10 @@ impl<A: Allocator> Show for SpecError<A> {
         out.str("runtime: the run spec: ");
         match self {
             SpecError::NoHeader => {
-                out.str("file descriptor 3 is open but does not start with `bstd spec` or `bstd manifest`: start the \
-                         program with `blaze run`, or with file descriptor 3 closed");
+                out.str(
+                    "file descriptor 3 is open but does not start with `bstd spec` or `bstd manifest`: start the \
+                         program with `blaze run`, or with file descriptor 3 closed",
+                );
             }
             SpecError::Json { error, line, col } => {
                 out.str("line ").int(*line).str(", column ").int(*col).str(": ");
@@ -366,7 +368,12 @@ impl<A: Allocator + Clone> RunSpec<A> {
     /// The spec of a program started with none: its command line, its environment and its
     /// directory as they are, no grants, the real provider, no layers, no limits, its parent's
     /// streams.
-    pub fn defaults(args: Vec<String<A>, A>, mut env: Vec<(String<A>, String<A>), A>, dir: String<A>, alloc: A) -> RunSpec<A> {
+    pub fn defaults(
+        args: Vec<String<A>, A>,
+        mut env: Vec<(String<A>, String<A>), A>,
+        dir: String<A>,
+        alloc: A,
+    ) -> RunSpec<A> {
         env.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
         RunSpec {
             args,
@@ -585,7 +592,10 @@ fn granted_value<A: Allocator + Clone>(granted: &Granted<A>, a: &A) -> Value<A> 
     Value::Map(map)
 }
 
-fn read_env<A: Allocator + Clone>(at: &Cursor<'_, '_, A>, alloc: A) -> Result<Vec<(String<A>, String<A>), A>, SpecError<A>> {
+fn read_env<A: Allocator + Clone>(
+    at: &Cursor<'_, '_, A>,
+    alloc: A,
+) -> Result<Vec<(String<A>, String<A>), A>, SpecError<A>> {
     let mut env = Vec::new_in(alloc.clone());
     at.entries(|name, value| {
         if let Err(why) = VarName::new(name) {
@@ -625,7 +635,13 @@ fn read_stream<A: Allocator + Clone>(at: &Cursor<'_, '_, A>) -> Result<Stream<A>
                 Err(why) => Err(file.invalid("path", &why)),
             }
         }),
-        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) => match at.one_of(&["inherit", "null"])? {
+        Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Float(_)
+        | Value::Text(_)
+        | Value::Bytes(_)
+        | Value::List(_) => match at.one_of(&["inherit", "null"])? {
             0 => Ok(Stream::Inherit),
             _ => Ok(Stream::Null),
         },
@@ -653,7 +669,10 @@ fn read_grants<A: Allocator + Clone>(at: &Cursor<'_, '_, A>, alloc: A) -> Result
                 }
             }
             let Some(scope) = scope else {
-                return Err(value.invalid("grant", &"a grant has a scope: one of `dir`, `net`, `env`, `whole` (a whole world cannot be granted: D104)"));
+                return Err(value.invalid(
+                    "grant",
+                    &"a grant has a scope: one of `dir`, `net`, `env`, `whole` (a whole world cannot be granted: D104)",
+                ));
             };
             let provider = match f.cursor_opt("provider")? {
                 Some(c) => Some(read_provider(&c)?),
@@ -709,24 +728,34 @@ fn read_scope<A: Allocator + Clone>(key: &str, at: &Cursor<'_, '_, A>, alloc: A)
             names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
             Ok(Scope::Env { names })
         }
-        _ if matches!(at.value(), Value::Map(_)) => at.fields(|f| {
-            let capability_at = f.cursor("capability")?;
-            let capability: String<A> = capability_at.get()?;
-            if !crate::grant::narrows_to_device(capability.as_str()) {
-                return Err(capability_at.invalid("capability", &"not one a grant narrows to a device (`blaze_grant::grant::ONE_DEVICE`)"));
-            }
-            let device_at = f.cursor("device")?;
-            let device: String<A> = device_at.get()?;
-            if blaze_name::refused(device.as_str()).is_some() {
-                return Err(device_at.invalid("device name", &"1 to 255 bytes, no control byte, no space at either end"));
-            }
-            Ok(Scope::Whole { capability, device: Some(device) })
-        }),
+        _ if matches!(at.value(), Value::Map(_)) => {
+            at.fields(|f| {
+                let capability_at = f.cursor("capability")?;
+                let capability: String<A> = capability_at.get()?;
+                if !crate::grant::narrows_to_device(capability.as_str()) {
+                    return Err(capability_at.invalid(
+                        "capability",
+                        &"not one a grant narrows to a device (`blaze_grant::grant::ONE_DEVICE`)",
+                    ));
+                }
+                let device_at = f.cursor("device")?;
+                let device: String<A> = device_at.get()?;
+                if blaze_name::refused(device.as_str()).is_some() {
+                    return Err(
+                        device_at.invalid("device name", &"1 to 255 bytes, no control byte, no space at either end")
+                    );
+                }
+                Ok(Scope::Whole { capability, device: Some(device) })
+            })
+        }
         _ => {
             let capability: String<A> = at.get()?;
             match crate::grant::is_whole_capability(capability.as_str()) {
                 true => Ok(Scope::Whole { capability, device: None }),
-                false => Err(at.invalid("capability", &"not one of runtime's capabilities (`Offers::NAMES`, `grant::BY_MACHINE`)")),
+                false => Err(at.invalid(
+                    "capability",
+                    &"not one of runtime's capabilities (`Offers::NAMES`, `grant::BY_MACHINE`)",
+                )),
             }
         }
     }
@@ -773,8 +802,11 @@ pub fn grant_arg<A: Allocator + Clone>(
     let name = GrantName::new(name, alloc.clone()).map_err(|_| GrantArgError::NoParameter)?;
     // A `OneOf`'s value names its alternative: `dir:..`, `read:..`, `net:..`, `env:..`, `fs:whole`.
     let (kind, value) = match param.form {
-        crate::grant::Form::OneOf(kinds) => crate::grant::compose_alternative(kinds, value)
-            .ok_or(GrantArgError::Value { wants: "<alternative>:<scope> (dir, read, net, env, or a capability's name)" })?,
+        crate::grant::Form::OneOf(kinds) => {
+            crate::grant::compose_alternative(kinds, value).ok_or(GrantArgError::Value {
+                wants: "<alternative>:<scope> (dir, read, net, env, or a capability's name)",
+            })?
+        }
         crate::grant::Form::One | crate::grant::Form::Optional | crate::grant::Form::Many => (param.kind, value),
     };
     let scope = crate::grant::compose_scope(kind, param.narrow, value, alloc)?;

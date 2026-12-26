@@ -9,9 +9,9 @@
 //! the two differ in how many bands a glyph is cut into (here the count that keeps the longest list short, chosen per
 //! axis; there one count from the curve count) and in how a point is narrowed to `f32`. Their one home is to be a
 //! small slug crate both call.
-use blaze_own::{Alloc, cap::Vec, replace_linear};
-use crate::vector::Scratch;
 use crate::numeric::{to_f32, to_f64, to_usize};
+use crate::vector::Scratch;
+use blaze_own::{Alloc, cap::Vec, replace_linear};
 
 /// Largest distance, in ems, a cubic's quadratic replacements may stray from it at the same parameter.
 pub const TOLERANCE: f64 = 1.0 / 1024.0;
@@ -93,9 +93,7 @@ impl Quad {
 /// Exact: a quadratic's part of the line integral is (2/3)(p1×p2 + p2×p3) + (1/3) p1×p3.
 #[must_use]
 pub fn signed_area(contour: &[Quad]) -> f64 {
-    let cross = |[ax, ay]: [f32; 2], [bx, by]: [f32; 2]| {
-        f64::from(ax) * f64::from(by) - f64::from(ay) * f64::from(bx)
-    };
+    let cross = |[ax, ay]: [f32; 2], [bx, by]: [f32; 2]| f64::from(ax) * f64::from(by) - f64::from(ay) * f64::from(bx);
     contour
         .iter()
         .map(|q| {
@@ -286,7 +284,9 @@ fn assign<'s>(curves: &[Quad], axis: usize, n: usize, lo: f32, hi: f32, scratch:
         for (b, list) in bands.lists.iter_mut().enumerate() {
             let (bl, bh) = (lo + thick * to_f32(b), lo + thick * to_f32(b + 1));
             if ch >= bl - BAND_EPS && cl <= bh + BAND_EPS {
-                with alloc = scratch { list.push(k); }
+                with alloc = scratch {
+                    list.push(k);
+                }
             }
         }
     }
@@ -327,7 +327,9 @@ pub(crate) fn pack_into(
     let empty = Packed { bbox: [0.0; 4], band: [0.0; 4], gdata: [0; 4] };
     let (Ok(curve_base), Ok(count), Ok(band_base)) =
         (u32::try_from(curves.len()), u32::try_from(o.curves.len()), u32::try_from(bands.len()))
-    else { return empty };
+    else {
+        return empty
+    };
     if count > (u32::MAX - curve_base) / CURVE_SLOTS {
         return empty;
     }
@@ -348,7 +350,9 @@ pub(crate) fn pack_into(
             bands.truncate(start);
             return empty;
         }
-        with alloc = output { bands.extend_from_slice(&[len, at]); }
+        with alloc = output {
+            bands.extend_from_slice(&[len, at]);
+        }
         at += len;
     }
     for q in o.curves.iter() {
@@ -364,17 +368,16 @@ pub(crate) fn pack_into(
         }
     }
     let (sx, sy) = (to_f32(nv) / (x1 - x0), to_f32(nh) / (y1 - y0));
-    Packed {
-        bbox: o.bbox,
-        band: [sx, sy, -x0 * sx, -y0 * sy],
-        gdata: [band_base, nv - 1, nh - 1, 0],
-    }
+    Packed { bbox: o.bbox, band: [sx, sy, -x0 * sx, -y0 * sy], gdata: [band_base, nv - 1, nh - 1, 0] }
 }
 
 #[cfg(test)]
 #[test]
 fn interrupted_path_releases_closed_and_pending_contours() {
-    use blaze_own::{Erased, testing::{Counting, TestHeap}};
+    use blaze_own::{
+        Erased,
+        testing::{Counting, TestHeap},
+    };
 
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);

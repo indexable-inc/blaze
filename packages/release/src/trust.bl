@@ -4,33 +4,20 @@
 //! Our cryptography packages have not been independently reviewed.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub type Verified(
-    pub(crate) input: crate::Digest,
-    pub(crate) output: crate::Digest,
-    pub(crate) signer: crate::Digest,
-)
+pub type Verified(pub(crate) input: crate::Digest, pub(crate) output: crate::Digest, pub(crate) signer: crate::Digest)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub type Error {
-    TooLarge |
-    Signature |
-    Certificate |
-    Statement |
-    Workflow |
-    Subject
-}
+pub type Error { TooLarge | Signature | Certificate | Statement | Workflow | Subject }
 
 /// The trusted policy names the repository URL and workflow path exactly.
-pub type Pin<'a>(
-    pub key: &'a [u8; 65],
-    pub repository: &'a str,
-    pub workflow: &'a str,
-)
+pub type Pin<'a>(pub key: &'a [u8; 65], pub repository: &'a str, pub workflow: &'a str)
 
 // DSSE pre-authentication encoding. Fix the media type in the signed
 // message so a signature for any other payload type cannot be replayed.
 fn message<'a>(payload: &[u8], move alloc: own::Alloc<'a>) -> Result<own::Vec<u8, own::Alloc<'a>>, Error> {
-    if payload.len() > 65536 { return Err(Error::TooLarge); }
+    if payload.len() > 65536 {
+        return Err(Error::TooLarge);
+    }
     let mut bytes = own::Vec::with_capacity_in(payload.len() + 64, alloc);
     bytes.extend_from_slice(b"DSSEv1 28 application/vnd.in-toto+json ");
     let mut digits = [b'0'; 5];
@@ -40,7 +27,9 @@ fn message<'a>(payload: &[u8], move alloc: own::Alloc<'a>) -> Result<own::Vec<u8
         start -= 1;
         digits[start] += (n % 10) as u8;
         n /= 10;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
     }
     bytes.extend_from_slice(&digits[start..]);
     bytes.push(b' ');
@@ -52,9 +41,14 @@ impl Pin<'_> {
     /// One store object per statement. The subject name binds the complete
     /// build input key to the SHA-256 of the tagged bytes. Derive the
     /// store digest from those same bytes rather than taking it on faith.
-    pub fn verify(self, input: crate::Digest, object: &[u8], payload: &[u8],
-        signature: &[u8], move alloc: own::Alloc<'_>) -> Result<Verified, Error>
-    {
+    pub fn verify(
+        self,
+        input: crate::Digest,
+        object: &[u8],
+        payload: &[u8],
+        signature: &[u8],
+        move alloc: own::Alloc<'_>,
+    ) -> Result<Verified, Error> {
         let signed = message(payload, alloc)?;
         if signature.len() > 72 || !pqc::nist_ecc::p256_verify_ecdsa_sha256(self.key, &signed, signature) {
             return Err(Error::Signature);
@@ -66,8 +60,11 @@ impl Pin<'_> {
         {
             return Err(Error::Statement);
         }
-        let workflow = statement.get("predicate").and_then(|v| v.get("buildDefinition"))
-            .and_then(|v| v.get("externalParameters")).and_then(|v| v.get("workflow"))
+        let workflow = statement
+            .get("predicate")
+            .and_then(|v| v.get("buildDefinition"))
+            .and_then(|v| v.get("externalParameters"))
+            .and_then(|v| v.get("workflow"))
             .ok_or(Error::Workflow)?;
         if workflow.get("repository").and_then(|v| v.as_str()) != Some(self.repository)
             || workflow.get("path").and_then(|v| v.as_str()) != Some(self.workflow)
@@ -75,7 +72,9 @@ impl Pin<'_> {
             return Err(Error::Workflow);
         }
         let subjects = statement.get("subject").and_then(|v| v.as_list()).ok_or(Error::Subject)?;
-        let [subject] = subjects else { return Err(Error::Subject); };
+        let [subject] = subjects else {
+            return Err(Error::Subject);
+        };
         let mut name = [0u8; 64];
         let mut hash = [0u8; 64];
         if subject.get("name").and_then(|v| v.as_str()) != Some(hex::encode_array_str(&input, &mut name))

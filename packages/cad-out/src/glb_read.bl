@@ -13,13 +13,13 @@ use blaze_int::{Int, idx};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 use blaze_units::Length;
 
-use crate::{Limits, guard};
 use crate::glb::{BYTE, FLOAT, MaterialField, SHORT, UNSIGNED_BYTE, UNSIGNED_INT, UNSIGNED_SHORT};
 use crate::png::{DecodedPng, PngError, PngKind, decode_png};
 use crate::scene::{
     Anisotropy, Clearcoat, MassFacts, Material, MaterialTextures, Matrix, Sheen, Transform, Transmission, Trs, Up,
     unturn, unturn_extent, unturn_rotation, unturn_tensor,
 };
+use crate::{Limits, guard};
 
 const MAX_JSON_DEPTH: u32 = 64;
 // Until individual JSON records are validated, limit speculative allocations.
@@ -318,11 +318,7 @@ fn exact_uint53(f: f64) -> Option<u64> {
     if !(0.0..2.0 * BASE).contains(&f) || round_even(f) != f {
         return None;
     }
-    Some(if f < BASE {
-        (BASE + f).to_bits() - BASE.to_bits()
-    } else {
-        (1u64 << 52) + (f.to_bits() - BASE.to_bits())
-    })
+    Some(if f < BASE { (BASE + f).to_bits() - BASE.to_bits() } else { (1u64 << 52) + (f.to_bits() - BASE.to_bits()) })
 }
 
 impl<'a> DropWith<Alloc<'a>> for JDoc {
@@ -336,12 +332,7 @@ impl<'a> DropWith<Alloc<'a>> for JDoc {
 
 impl JDoc {
     fn new() -> Self {
-        JDoc {
-            vals: cap::Vec::new(),
-            strings: cap::Vec::new(),
-            items: cap::Vec::new(),
-            entries: cap::Vec::new(),
-        }
+        JDoc { vals: cap::Vec::new(), strings: cap::Vec::new(), items: cap::Vec::new(), entries: cap::Vec::new() }
     }
 
     fn val(&self, id: u32) -> Option<JVal> {
@@ -639,9 +630,7 @@ impl<'i, 's, 'd> JParser<'i, 's, 'd> {
                                 if !(0xDC00..=0xDFFF).contains(&low) {
                                     return Err(self.err("invalid low surrogate"));
                                 }
-                                let cp = 0x10000u32
-                                    + (u32::from(code - 0xD800) << 10)
-                                    + u32::from(low - 0xDC00);
+                                let cp = 0x10000u32 + (u32::from(code - 0xD800) << 10) + u32::from(low - 0xDC00);
                                 char::from_u32(cp).ok_or_else(|| self.err("invalid unicode scalar"))?
                             } else if (0xDC00..=0xDFFF).contains(&code) {
                                 return Err(self.err("unpaired low surrogate"));
@@ -806,7 +795,12 @@ fn ref_index(index: u64, len: usize, what: &'static str) -> Result<usize, GlbRea
     if i < len { Ok(i) } else { Err(GlbReadError::OutOfRange { what, index, len }) }
 }
 
-fn fixed_f64<const N: usize>(doc: &JDoc, obj: u32, key: &str, why: &'static str) -> Result<Option<[f64; N]>, GlbReadError> {
+fn fixed_f64<const N: usize>(
+    doc: &JDoc,
+    obj: u32,
+    key: &str,
+    why: &'static str,
+) -> Result<Option<[f64; N]>, GlbReadError> {
     let Some(id) = doc.get(obj, key) else {
         return Ok(None);
     };
@@ -974,8 +968,8 @@ impl ReadCtx<'_, '_> {
             let base_vertex = count32(vecs.positions.as_slice().len())?;
             let pos = self.accessor(prim.position)?;
             let nv = pos.count;
-            let vertex_bytes = 24 + if all_uv { 8 } else { 0 } + if all_tan { 16 } else { 0 }
-                + if has_colour { 4 } else { 0 };
+            let vertex_bytes =
+                24 + if all_uv { 8 } else { 0 } + if all_tan { 16 } else { 0 } + if has_colour { 4 } else { 0 };
             budget.charge(u64::from(nv) * vertex_bytes)?;
             for p in group {
                 let count = p.indices.map(|id| self.accessor(id)).transpose()?.map_or(nv, |acc| acc.count);
@@ -984,17 +978,21 @@ impl ReadCtx<'_, '_> {
                 // Only a missing material can name the slot after the original palette.
                 // Allocate it once, when actually drawn, so collider hulls do not add roles.
                 if idx(p.material.0) == materials.len() {
-                    push_loaded(materials, LoadedMaterial {
-                        name: cap::String::new(),
-                        base_colour: [1.0; 4],
-                        metallic: 1.0,
-                        roughness: 1.0,
-                        emissive: [0.0; 3],
-                        emissive_strength: None,
-                        clearcoat: None,
-                        double_sided: false,
-                        textures: MaterialTextures::NONE,
-                    }, alloc)?;
+                    push_loaded(
+                        materials,
+                        LoadedMaterial {
+                            name: cap::String::new(),
+                            base_colour: [1.0; 4],
+                            metallic: 1.0,
+                            roughness: 1.0,
+                            emissive: [0.0; 3],
+                            emissive_strength: None,
+                            clearcoat: None,
+                            double_sided: false,
+                            textures: MaterialTextures::NONE,
+                        },
+                        alloc,
+                    )?;
                 }
             }
             // Mixed primitives append separate buffers, including for implicit triangle indices.
@@ -1060,12 +1058,17 @@ impl ReadCtx<'_, '_> {
             if let Some(id) = prim.tangent.filter(|_| all_tan) {
                 self.read_attribute(self.accessor(id)?, shared, &mut vecs.tangents, |[x, y, z, w]| {
                     if (w != 1.0 && w != -1.0) || [x, y, z] == [0.0; 3] {
-                        return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "invalid tangent direction or handedness" });
+                        return Err(GlbReadError::BadMesh {
+                            mesh: mesh_id,
+                            why: "invalid tangent direction or handedness",
+                        });
                     }
                     let xyz = if let Some((_, scale)) = dequant {
                         let [sx, sy, sz] = scale;
                         let scaled = [x * sx, y * sy, z * sz];
-                        narrow(unit(scaled).ok_or(GlbReadError::BadMesh { mesh: mesh_id, why: "bad quantized tangent" })?)
+                        narrow(
+                            unit(scaled).ok_or(GlbReadError::BadMesh { mesh: mesh_id, why: "bad quantized tangent" })?,
+                        )
                     } else {
                         narrow([x, y, z])
                     };
@@ -1088,9 +1091,10 @@ impl ReadCtx<'_, '_> {
                             }
                             let byte = exact_uint53(round_even(x * 255.0))
                                 .ok_or(GlbReadError::BadMesh { mesh: mesh_id, why: "invalid colour" })?;
-                            *channel = crate::checked_int(byte, GlbReadError::BadMesh {
-                                mesh: mesh_id, why: "colour overflow",
-                            })?;
+                            *channel = crate::checked_int(
+                                byte,
+                                GlbReadError::BadMesh { mesh: mesh_id, why: "colour overflow" },
+                            )?;
                         }
                     }
                     vecs.colours.try_push(rgba)?;
@@ -1178,7 +1182,10 @@ pub fn read_glb<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<LoadedGlb
 
 /// Like [`read_glb`], retaining anisotropy, sheen, transmission, IOR and volume factors.
 /// Release the result with `drop_with(opts.alloc)` to free both the scene and the extra factors.
-pub fn read_glb_with_materials<'a>(bytes: &[u8], opts: GlbReadOpts<'a, '_>) -> Result<GlbWithMaterials<'a>, GlbReadError> {
+pub fn read_glb_with_materials<'a>(
+    bytes: &[u8],
+    opts: GlbReadOpts<'a, '_>,
+) -> Result<GlbWithMaterials<'a>, GlbReadError> {
     let mut factors = cap::Vec::new();
     match decode_glb(bytes, opts, Some(&mut factors)) {
         Ok(scene) => Ok(GlbWithMaterials { scene, factors }),
@@ -1236,8 +1243,7 @@ fn decode_glb<'a>(
         if chunk_len % 4 != 0 || bytes.len() - at - 8 < chunk_len {
             return Err(GlbReadError::BadChunk { why: "invalid chunk length" });
         }
-        let payload = bytes.get(at + 8..at + 8 + chunk_len)
-            .ok_or(GlbReadError::BadChunk { why: "truncated chunk" })?;
+        let payload = bytes.get(at + 8..at + 8 + chunk_len).ok_or(GlbReadError::BadChunk { why: "truncated chunk" })?;
         if chunk_type == *b"BIN\0" {
             if seen_bin {
                 return Err(GlbReadError::BadChunk { why: "duplicate BIN chunk" });
@@ -1267,7 +1273,12 @@ fn decode_glb<'a>(
     // texture slots may be skipped, but a required one must never silently disappear.
     let extended = factors.is_some();
     let mut scalar_extensions: [(&str, &[&str], bool, bool); 7] = [
-        ("KHR_materials_clearcoat", &["clearcoatTexture", "clearcoatRoughnessTexture", "clearcoatNormalTexture"], true, false),
+        (
+            "KHR_materials_clearcoat",
+            &["clearcoatTexture", "clearcoatRoughnessTexture", "clearcoatNormalTexture"],
+            true,
+            false,
+        ),
         ("KHR_materials_emissive_strength", &[], true, false),
         ("KHR_materials_anisotropy", &["anisotropyTexture"], extended, false),
         ("KHR_materials_sheen", &["sheenColorTexture", "sheenRoughnessTexture"], extended, false),
@@ -1290,11 +1301,11 @@ fn decode_glb<'a>(
     let buffer_len = match buffers {
         [] => 0usize,
         [buffer] => {
-            let bl = doc.uint(*buffer, "byteLength")
+            let bl = doc
+                .uint(*buffer, "byteLength")
                 .ok_or(GlbReadError::InvalidStructure { why: "buffers[0].byteLength missing" })?;
-            let bl_usize: usize = crate::checked_int(bl, GlbReadError::InvalidStructure {
-                why: "buffers[0].byteLength out of range",
-            })?;
+            let bl_usize: usize =
+                crate::checked_int(bl, GlbReadError::InvalidStructure { why: "buffers[0].byteLength out of range" })?;
             if bl_usize > bin.len() {
                 return Err(GlbReadError::InvalidStructure { why: "buffers[0].byteLength exceeds BIN chunk" });
             }
@@ -1306,8 +1317,7 @@ fn decode_glb<'a>(
     let raw_views_json = doc.list(root, "bufferViews")?;
     let mut views = crate::work_vec::<RawView>(raw_views_json.len().min(MAX_INITIAL_ROWS), s)?;
     for &vj in raw_views_json {
-        let buf = doc.uint(vj, "buffer")
-            .ok_or(GlbReadError::InvalidStructure { why: "bufferView.buffer missing" })?;
+        let buf = doc.uint(vj, "buffer").ok_or(GlbReadError::InvalidStructure { why: "bufferView.buffer missing" })?;
         ref_index(buf, buffers.len(), "bufferView.buffer")?;
         let offset = match doc.get(vj, "byteOffset") {
             Some(v) => {
@@ -1318,9 +1328,8 @@ fn decode_glb<'a>(
         };
         let bad_length = GlbReadError::InvalidStructure { why: "bad bufferView.byteLength" };
         let length = crate::checked_int(doc.uint(vj, "byteLength").ok_or(bad_length)?, bad_length)?;
-        let end = offset
-            .checked_add(length)
-            .ok_or(GlbReadError::InvalidStructure { why: "bufferView range overflow" })?;
+        let end =
+            offset.checked_add(length).ok_or(GlbReadError::InvalidStructure { why: "bufferView range overflow" })?;
         if length == 0 || end > buffer_len {
             return Err(GlbReadError::InvalidStructure { why: "bufferView past buffer" });
         }
@@ -1351,11 +1360,8 @@ fn decode_glb<'a>(
         let view = ref_index(view_u, views.len(), "accessor.bufferView")?;
         let component = doc.uint(aj, "componentType").ok_or(bad("missing componentType"))?;
         let comp_size = component_size(component).ok_or(bad("unknown componentType"))?;
-        let comps = doc
-            .get(aj, "type")
-            .and_then(|v| doc.as_str(v))
-            .and_then(type_comps)
-            .ok_or(bad("unknown accessor type"))?;
+        let comps =
+            doc.get(aj, "type").and_then(|v| doc.as_str(v)).and_then(type_comps).ok_or(bad("unknown accessor type"))?;
         let count_u = doc.uint(aj, "count").ok_or(bad("missing count"))?;
         let count: u32 = crate::checked_int(count_u, bad("count exceeds u32"))?;
         if count == 0 {
@@ -1363,7 +1369,8 @@ fn decode_glb<'a>(
         }
         let offset = match doc.get(aj, "byteOffset") {
             Some(v) => crate::checked_int::<_, usize, _>(
-                doc.as_u64(v).ok_or(bad("bad byteOffset"))?, bad("byteOffset exceeds usize"),
+                doc.as_u64(v).ok_or(bad("bad byteOffset"))?,
+                bad("byteOffset exceeds usize"),
             )?,
             None => 0,
         };
@@ -1399,27 +1406,26 @@ fn decode_glb<'a>(
     // 5. Embedded PNG images, textures, and materials.
     let mut image_limits = opts.limits;
     let images_json = doc.list(root, "images")?;
-    let mut scene = guard(
-        LoadedGlb { parts: cap::Vec::new(), materials: cap::Vec::new(), images: cap::Vec::new() },
-        a,
-    );
+    let mut scene = guard(LoadedGlb { parts: cap::Vec::new(), materials: cap::Vec::new(), images: cap::Vec::new() }, a);
     let LoadedGlb { parts, materials, images } = &mut *scene;
     with alloc = a { images.try_reserve(images_json.len().min(MAX_INITIAL_ROWS)) }?;
     for (ii, &ij) in images_json.iter().enumerate() {
         let img_id = count32(ii)?;
         if let Some(mime) = doc.get(ij, "mimeType") {
-            let mime_str = doc.as_str(mime).ok_or(GlbReadError::InvalidStructure { why: "image.mimeType not a string" })?;
+            let mime_str =
+                doc.as_str(mime).ok_or(GlbReadError::InvalidStructure { why: "image.mimeType not a string" })?;
             if mime_str != "image/png" {
                 return Err(GlbReadError::InvalidStructure { why: "only image/png embedded images are supported" });
             }
         }
-        let bv_u = doc.uint(ij, "bufferView")
-            .ok_or(GlbReadError::InvalidStructure { why: "image missing bufferView" })?;
+        let bv_u =
+            doc.uint(ij, "bufferView").ok_or(GlbReadError::InvalidStructure { why: "image missing bufferView" })?;
         let bv = ref_index(bv_u, views.len(), "image.bufferView")?;
         let vrec = record(&views, bv, "image.bufferView")?;
-        let img_bytes = bin.get(vrec.offset..vrec.offset + vrec.length)
-            .ok_or(GlbReadError::BadChunk { why: "truncated image" })?;
-        let decoded = decode_png(img_bytes, image_limits, a, s).map_err(|error| GlbReadError::Png { image: img_id, error })?;
+        let img_bytes =
+            bin.get(vrec.offset..vrec.offset + vrec.length).ok_or(GlbReadError::BadChunk { why: "truncated image" })?;
+        let decoded =
+            decode_png(img_bytes, image_limits, a, s).map_err(|error| GlbReadError::Png { image: img_id, error })?;
         let decoded = guard(decoded, a);
         let (width, height) = (decoded.width, decoded.height);
         image_limits.most_pixels -= u64::from(width) * u64::from(height);
@@ -1429,7 +1435,10 @@ fn decode_glb<'a>(
                 push_loaded(images, LoadedImage { width, height, rgba }, a)?;
             }
             PngKind::Grey8 => {
-                let size = decoded.pixels.len().checked_mul(4)
+                let size = decoded
+                    .pixels
+                    .len()
+                    .checked_mul(4)
                     .ok_or(GlbReadError::InvalidStructure { why: "RGBA image size overflow" })?;
                 let mut expanded = crate::work_vec(size, a)?;
                 for &g in decoded.pixels.iter() {
@@ -1443,8 +1452,7 @@ fn decode_glb<'a>(
     let textures_json = doc.list(root, "textures")?;
     let mut tex_to_image = crate::work_vec::<u32>(textures_json.len().min(MAX_INITIAL_ROWS), s)?;
     for &tj in textures_json {
-        let src_u = doc.uint(tj, "source")
-            .ok_or(GlbReadError::InvalidStructure { why: "texture missing source" })?;
+        let src_u = doc.uint(tj, "source").ok_or(GlbReadError::InvalidStructure { why: "texture missing source" })?;
         let src = ref_index(src_u, images.len(), "texture.source")?;
         with alloc = s { tex_to_image.try_push(count32(src)?) }.map_err(|r| r.why)?;
     }
@@ -1453,8 +1461,7 @@ fn decode_glb<'a>(
         let Some(info) = doc.get(obj, key) else {
             return Ok(None);
         };
-        let ti = doc.uint(info, "index")
-            .ok_or(GlbReadError::InvalidStructure { why: "textureInfo missing index" })?;
+        let ti = doc.uint(info, "index").ok_or(GlbReadError::InvalidStructure { why: "textureInfo missing index" })?;
         let idx_t = ref_index(ti, tex_to_image.len(), "textureInfo.index")?;
         Ok(Some(record(&tex_to_image, idx_t, "textureInfo.index")?))
     };
@@ -1476,8 +1483,8 @@ fn decode_glb<'a>(
             textures.metallic_roughness = resolve_tex(pbr, "metallicRoughnessTexture")?;
         }
         if let Some(nt) = doc.get(mj, "normalTexture") {
-            let ti = doc.uint(nt, "index")
-                .ok_or(GlbReadError::InvalidStructure { why: "normalTexture missing index" })?;
+            let ti =
+                doc.uint(nt, "index").ok_or(GlbReadError::InvalidStructure { why: "normalTexture missing index" })?;
             let idx_t = ref_index(ti, tex_to_image.len(), "normalTexture.index")?;
             textures.normal = Some(record(&tex_to_image, idx_t, "normalTexture.index")?);
             textures.normal_scale = doc.factor(nt, "scale", textures.normal_scale, "bad normalTexture.scale")?;
@@ -1545,7 +1552,9 @@ fn decode_glb<'a>(
                         .unwrap_or(tr.attenuation_colour);
                     if let Some(distance) = doc.get(v, "attenuationDistance") {
                         // Only omission denotes infinite distance (stored internally as zero).
-                        tr.attenuation_distance = doc.as_f64(distance).filter(|&d| d > 0.0)
+                        tr.attenuation_distance = doc
+                            .as_f64(distance)
+                            .filter(|&d| d > 0.0)
                             .ok_or(GlbReadError::InvalidStructure { why: "bad attenuationDistance" })?;
                     }
                 }
@@ -1631,16 +1640,19 @@ fn decode_glb<'a>(
                 Ok(Some(i))
             };
             let normal = attribute("NORMAL", 3, "bad NORMAL", "attributes.NORMAL", "NORMAL accessor mismatch")?;
-            let texcoord = attribute(
-                "TEXCOORD_0", 2, "bad TEXCOORD_0", "attributes.TEXCOORD_0", "TEXCOORD_0 accessor mismatch",
-            )?;
+            let texcoord =
+                attribute("TEXCOORD_0", 2, "bad TEXCOORD_0", "attributes.TEXCOORD_0", "TEXCOORD_0 accessor mismatch")?;
             let tangent = attribute("TANGENT", 4, "bad TANGENT", "attributes.TANGENT", "TANGENT accessor mismatch")?;
             let colour = match doc.get(attrs, "COLOR_0") {
                 Some(v) => {
                     let i = ref_index(doc.as_u64(v).ok_or(bad("bad COLOR_0"))?, accs.len(), "attributes.COLOR_0")?;
                     let c = record(&accs, i, "attributes.COLOR_0")?;
-                    if c.count != nv || !matches!(c.comps, 3 | 4)
-                        || !matches!((c.component, c.normalized), (FLOAT, false) | (UNSIGNED_BYTE | UNSIGNED_SHORT, true))
+                    if c.count != nv
+                        || !matches!(c.comps, 3 | 4)
+                        || !matches!(
+                            (c.component, c.normalized),
+                            (FLOAT, false) | (UNSIGNED_BYTE | UNSIGNED_SHORT, true)
+                        )
                     {
                         return Err(bad("COLOR_0 accessor mismatch"));
                     }
@@ -1672,7 +1684,8 @@ fn decode_glb<'a>(
             };
             with alloc = s {
                 prims_meta.try_push(RawPrim { position, normal, texcoord, tangent, colour, indices, material })
-            }.map_err(|r| r.why)?;
+            }
+            .map_err(|r| r.why)?;
         }
         let p_end = count32(prims_meta.len())?;
         with alloc = s { meshes_meta.try_push((p_start, p_end)) }.map_err(|r| r.why)?;
@@ -1714,10 +1727,7 @@ fn decode_glb<'a>(
                 return Err(GlbReadError::InvalidStructure { why: "non-affine matrix or mixed matrix and TRS" });
             }
             has_matrix = true;
-            matrix = Matrix {
-                linear: [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]],
-                translation: [tx, ty, tz],
-            };
+            matrix = Matrix { linear: [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]], translation: [tx, ty, tz] };
         }
         let translation = fixed_f64::<3>(&doc, nj, "translation", "bad node.translation")?.unwrap_or([0.0; 3]);
         let rot_opt = fixed_f64::<4>(&doc, nj, "rotation", "bad node.rotation")?;
@@ -1736,7 +1746,8 @@ fn decode_glb<'a>(
         if let Some(ex) = doc.get(nj, "extras").filter(|&id| doc.as_obj(id).is_some()) {
             has_extras = true;
             if let Some(dq) = doc.get(ex, "dequantize") {
-                let off = fixed_f64::<3>(&doc, dq, "translation", "bad extras.dequantize.translation")?.unwrap_or([0.0; 3]);
+                let off =
+                    fixed_f64::<3>(&doc, dq, "translation", "bad extras.dequantize.translation")?.unwrap_or([0.0; 3]);
                 let sc = fixed_f64::<3>(&doc, dq, "scale", "bad extras.dequantize.scale")?.unwrap_or([1.0; 3]);
                 if sc.iter().any(|&x| x <= 0.0) {
                     return Err(GlbReadError::InvalidStructure { why: "non-positive extras.dequantize.scale" });
@@ -1747,7 +1758,9 @@ fn decode_glb<'a>(
                 let centre_gltf = fixed_f64::<3>(&doc, ex, "centre", "bad extras.centre")?.unwrap_or([0.0; 3]);
                 let mut inertia_gltf = [[0.0; 3]; 3];
                 if let Some(id) = doc.get(ex, "inertia") {
-                    let in_arr = doc.as_arr(id).filter(|rows| rows.len() == 3)
+                    let in_arr = doc
+                        .as_arr(id)
+                        .filter(|rows| rows.len() == 3)
                         .ok_or(GlbReadError::InvalidStructure { why: "bad extras.inertia" })?;
                     for (dst_row, &row_id) in inertia_gltf.iter_mut().zip(in_arr) {
                         let Some(row) = doc.as_arr(row_id) else {
@@ -1770,8 +1783,8 @@ fn decode_glb<'a>(
                 });
             }
             for &lj in doc.list(ex, "lod")? {
-                let lm_u = doc.uint(lj, "mesh")
-                    .ok_or(GlbReadError::InvalidStructure { why: "extras.lod missing mesh" })?;
+                let lm_u =
+                    doc.uint(lj, "mesh").ok_or(GlbReadError::InvalidStructure { why: "extras.lod missing mesh" })?;
                 let lm = ref_index(lm_u, meshes_meta.len(), "extras.lod.mesh")?;
                 let error_m = doc
                     .get(lj, "error")
@@ -1795,7 +1808,8 @@ fn decode_glb<'a>(
                         error: distance(error_m)?,
                         switch_distance: distance(switch_m)?,
                     })
-                }.map_err(|r| r.why)?;
+                }
+                .map_err(|r| r.why)?;
             }
         }
         let lod_end = count32(raw_lods.len())?;
@@ -1816,7 +1830,8 @@ fn decode_glb<'a>(
                 mass,
                 lods: (lod_start, lod_end),
             })
-        }.map_err(|r| r.why)?;
+        }
+        .map_err(|r| r.why)?;
     }
 
     // 8. Reconstruct scene forest in parent-before-child DFS pre-order.
@@ -1878,7 +1893,8 @@ fn decode_glb<'a>(
             return Err(GlbReadError::TooManyParts { parts: parts.len() + 1, most: opts.limits.most_parts });
         }
         let node = record(&raw_nodes, ni, "node")?;
-        let kids = node_children.get(idx(node.children.0)..idx(node.children.1))
+        let kids = node_children
+            .get(idx(node.children.0)..idx(node.children.1))
             .ok_or(GlbReadError::InvalidStructure { why: "invalid child range" })?;
 
         // Detect a quantized `.mesh` dequantization child node and fold it into this part.
@@ -1910,7 +1926,8 @@ fn decode_glb<'a>(
                     && kid.scale.iter().all(|&x| x > 0.0)
                     && kid.name.strip_suffix(".mesh") == Some(node.name);
                 if is_mesh_child {
-                    let seen = visited.get_mut(idx(kid_u))
+                    let seen = visited
+                        .get_mut(idx(kid_u))
                         .ok_or(GlbReadError::InvalidStructure { why: "invalid mesh child" })?;
                     if *seen {
                         return Err(GlbReadError::InvalidStructure { why: "shared mesh child" });
@@ -1983,7 +2000,8 @@ fn decode_glb<'a>(
             None => None,
         };
 
-        let lod_slice = raw_lods.get(idx(node.lods.0)..idx(node.lods.1))
+        let lod_slice = raw_lods
+            .get(idx(node.lods.0)..idx(node.lods.1))
             .ok_or(GlbReadError::InvalidStructure { why: "invalid LOD range" })?;
         let mut lods = crate::work_vec(lod_slice.len().min(MAX_INITIAL_ROWS), a)?;
         for &lod in lod_slice {

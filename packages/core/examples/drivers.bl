@@ -13,9 +13,7 @@
 
 use std::{io::Write, time::Instant};
 
-use blaze_core::{
-    Completion, Done, Driver, Effect, FileName, Tag, run_until_idle, threads::Threads,
-};
+use blaze_core::{Completion, Done, Driver, Effect, FileName, Tag, run_until_idle, threads::Threads};
 use blaze_own::Share;
 use blaze_rng::SplitMix64;
 
@@ -42,8 +40,7 @@ fn commit(driver: &mut impl Driver) -> Vec<f64> {
     (0..2000)
         .map(|n| {
             let began = Instant::now();
-            let mut effects =
-                vec![Effect::Append { file: file.share(), bytes: bytes.clone(), tag: Tag(n) }];
+            let mut effects = vec![Effect::Append { file: file.share(), bytes: bytes.clone(), tag: Tag(n) }];
             if let Err(error) = run_until_idle(driver, &mut effects, |done, effects| {
                 check(&done);
                 if done.done == Done::Appended {
@@ -79,10 +76,7 @@ fn batch(driver: &mut impl Driver) -> Vec<f64> {
                     };
                     left[at] -= 1;
                     if left[at] == 0 {
-                        effects.push(Effect::Sync {
-                            file: files[at].share(),
-                            tag: Tag(100 + done.tag.0 % 8),
-                        });
+                        effects.push(Effect::Sync { file: files[at].share(), tag: Tag(100 + done.tag.0 % 8) });
                     }
                 }
             }) {

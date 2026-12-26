@@ -5,7 +5,6 @@
 use core::{any::Any, str::FromStr};
 use std::{env, rc::Rc};
 
-
 use crate::{
     clock::MAX_THREADS,
     coro::{self, Coroutine, Ran},
@@ -63,9 +62,9 @@ impl Builder {
     fn from_env() -> Result<Self, String> {
         let max_preemptions = match var::<String>("CHECK_MAX_PREEMPTIONS")?.as_deref() {
             Some("none") => None,
-            Some(value) => Some(value.parse().map_err(|error| {
-                format!("blaze-check: invalid CHECK_MAX_PREEMPTIONS={value}: {error}")
-            })?),
+            Some(value) => Some(
+                value.parse().map_err(|error| format!("blaze-check: invalid CHECK_MAX_PREEMPTIONS={value}: {error}"))?,
+            ),
             None => Some(3),
         };
         Ok(Builder {
@@ -113,8 +112,9 @@ impl Builder {
             (None, None) => ("exhaustive", None),
         };
         let path = match &self.replay {
-            Some(schedule) => Path::replay(schedule, self.max_branches)
-                .map_err(|why| format!("blaze-check: CHECK_REPLAY: {why}"))?,
+            Some(schedule) => {
+                Path::replay(schedule, self.max_branches).map_err(|why| format!("blaze-check: CHECK_REPLAY: {why}"))?
+            }
             None => Path::new(Mode::Explore, self.max_preemptions, self.max_branches),
         };
         // alloc: the runtime, once per model
@@ -132,8 +132,7 @@ impl Builder {
                 let depth = self.pct_depth;
                 rt::explorer(|rt| installed(rt).path.random(run_seed, depth, steps));
             }
-            executions = executions.checked_add(1)
-                .ok_or("blaze-check: execution counter exhausted")?;
+            executions = executions.checked_add(1).ok_or("blaze-check: execution counter exhausted")?;
             let found = execute(&mut threads, coro::Job::Main(Rc::clone(&main)), self.stack_size);
             if self.replay.is_some() {
                 rt::explorer(|rt| {
@@ -141,15 +140,16 @@ impl Builder {
                     if !path.replay_complete() {
                         return Err(format!(
                             "blaze-check: CHECK_REPLAY diverged at branch {} of {}: {:?}",
-                            path.pos(), path.len(), found
+                            path.pos(),
+                            path.len(),
+                            found
                         ));
                     }
                     Ok(())
                 })?;
             }
             if let Some(found) = found {
-                let report =
-                    rt::explorer(|rt| report(installed(rt), &found, executions, mode, run_seed));
+                let report = rt::explorer(|rt| report(installed(rt), &found, executions, mode, run_seed));
                 return Err(report);
             }
             let more = rt::explorer(|rt| {
@@ -172,9 +172,7 @@ impl Builder {
                 Ok(false) if seeds.is_some() => {}
                 Ok(false) => break,
                 Err(found) => {
-                    let report = rt::explorer(|rt| {
-                        report(installed(rt), &found, executions, mode, run_seed)
-                    });
+                    let report = rt::explorer(|rt| report(installed(rt), &found, executions, mode, run_seed));
                     return Err(report);
                 }
             }
@@ -195,9 +193,11 @@ where
     T::Err: core::fmt::Display,
 {
     match env::var(name) {
-        Ok(value) => value.trim().parse::<T>().map(Some).map_err(|error| {
-            format!("blaze-check: `{name}={value}` is not a value {name} takes: {error}")
-        }),
+        Ok(value) => value
+            .trim()
+            .parse::<T>()
+            .map(Some)
+            .map_err(|error| format!("blaze-check: `{name}={value}` is not a value {name} takes: {error}")),
         Err(env::VarError::NotPresent) => Ok(None),
         Err(env::VarError::NotUnicode(_)) => Err(format!("blaze-check: `{name}` is not UTF-8")),
     }
@@ -224,9 +224,7 @@ fn start(threads: &mut Vec<Coroutine>, stack: usize, index: usize, job: coro::Jo
     while threads.len() <= index {
         threads.push(Coroutine::new(stack, threads.len())?);
     }
-    threads.get_mut(index)
-        .ok_or_else(|| format!("blaze-check: missing coroutine {index}"))?
-        .start(job)
+    threads.get_mut(index).ok_or_else(|| format!("blaze-check: missing coroutine {index}"))?.start(job)
 }
 
 /// One execution: the closure on thread 0, and every thread it spawns, each run while the
@@ -278,9 +276,7 @@ fn execute(threads: &mut Vec<Coroutine>, main: coro::Job, stack: usize) -> Optio
 fn message(panic: &(dyn Any + Send)) -> &str {
     match panic.downcast_ref::<&'static str>() {
         Some(message) => message,
-        None => {
-            panic.downcast_ref::<String>().map_or("(a panic payload not a string)", String::as_str)
-        }
+        None => panic.downcast_ref::<String>().map_or("(a panic payload not a string)", String::as_str),
     }
 }
 

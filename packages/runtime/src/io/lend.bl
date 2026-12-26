@@ -84,7 +84,8 @@ impl LentDriver {
     /// Why `effect` is not carried: the file it names outside the folder, or its kind.
     fn refusal(&self, effect: &Effect) -> Option<alloc::string::String> {
         let under = |file: &FileName| !self.fenced() || file.is_under(&self.dir);
-        let outside = |file: &FileName| Some(format!("{file} is outside {}, the folder this driver was lent for", self.dir));
+        let outside =
+            |file: &FileName| Some(format!("{file} is outside {}, the folder this driver was lent for", self.dir));
         match effect {
             Effect::ReadAll { file, .. }
             | Effect::Read { file, .. }
@@ -109,7 +110,9 @@ impl LentDriver {
             | Effect::WriteMany { file, .. }
             | Effect::Remove { file, .. }
             | Effect::Lock { file, .. } => (!under(file)).then(|| outside(file)).flatten(),
-            Effect::Rename { from, to, .. } | Effect::RenameUnsynced { from, to, .. } => [from, to].into_iter().find(|it| !under(it)).and_then(outside),
+            Effect::Rename { from, to, .. } | Effect::RenameUnsynced { from, to, .. } => {
+                [from, to].into_iter().find(|it| !under(it)).and_then(outside)
+            }
             Effect::Swap { a, b, .. } => [a, b].into_iter().find(|it| !under(it)).and_then(outside),
             Effect::Prewarm { like, file, .. } => [like, file].into_iter().find(|it| !under(it)).and_then(outside),
             Effect::MakeDir { dir, .. } => (!under(dir)).then(|| outside(dir)).flatten(),
@@ -120,7 +123,10 @@ impl LentDriver {
                 None => Some(format!("the driver's root is outside {}, the folder this driver was lent for", self.dir)),
             },
             Effect::Unlock { .. } | Effect::Timer { .. } => None,
-            other => Some(format!("a lent driver carries file effects and timers only, not the effect of tag {:#x}", other.tag().0)),
+            other => Some(format!(
+                "a lent driver carries file effects and timers only, not the effect of tag {:#x}",
+                other.tag().0
+            )),
         }
     }
 
@@ -133,7 +139,11 @@ impl LentDriver {
         if self.plant == LendPlant::ReturnsOthers {
             let mut world = self.io.lock_urgent();
             for completion in world.got.drain(..) {
-                let tag = self.flight.iter().find(|(world_tag, _)| *world_tag == completion.tag).map_or(completion.tag, |(_, own)| *own);
+                let tag = self
+                    .flight
+                    .iter()
+                    .find(|(world_tag, _)| *world_tag == completion.tag)
+                    .map_or(completion.tag, |(_, own)| *own);
                 self.flight.retain(|(world_tag, _)| *world_tag != completion.tag);
                 out.push(Completion { tag, done: completion.done });
                 moved += 1;
@@ -185,7 +195,13 @@ impl Driver for LentDriver {
                 match self.locks.iter().position(|(asked, _)| asked == lock) {
                     Some(at) => *lock = self.locks.swap_remove(at).1,
                     None => {
-                        self.refused.push(Completion { tag: own, done: Done::Failed(IoError(format!("an unlock of tag {:#x}, which no lock through this driver took", lock.0))) });
+                        self.refused.push(Completion {
+                            tag: own,
+                            done: Done::Failed(IoError(format!(
+                                "an unlock of tag {:#x}, which no lock through this driver took",
+                                lock.0
+                            ))),
+                        });
                         continue;
                     }
                 }

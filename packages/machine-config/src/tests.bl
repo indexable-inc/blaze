@@ -42,11 +42,7 @@ type State(
     running: bool,
 )
 
-type Sim(
-    state: State,
-    calls: usize,
-    cut: usize,
-)
+type Sim(state: State, calls: usize, cut: usize)
 
 impl Host for Sim {
     type Error = ();
@@ -96,7 +92,9 @@ impl Host for Sim {
         }
         // Lose the acknowledgement after the mutation, including the final start.
         self.calls += 1;
-        if self.calls == self.cut { return Err(()); }
+        if self.calls == self.cut {
+            return Err(());
+        }
         Ok(())
     }
 }
@@ -120,11 +118,20 @@ fn interrupt_every_effect() {
                     assert_eq!(host.host.state, State::default());
                 } else {
                     let linux = os == Os::Linux;
-                    assert_eq!(host.host.state, State {
-                        account: true, setting: true, running: true, service: true, link: true,
-                        executable: Some(if core::ptr::eq(target, &a) { b'o' } else { b't' }),
-                        wants: linux, sysusers: linux, sysctl: linux,
-                    });
+                    assert_eq!(
+                        host.host.state,
+                        State {
+                            account: true,
+                            setting: true,
+                            running: true,
+                            service: true,
+                            link: true,
+                            executable: Some(if core::ptr::eq(target, &a) { b'o' } else { b't' }),
+                            wants: linux,
+                            sysusers: linux,
+                            sysctl: linux,
+                        }
+                    );
                 }
             }
             if history.back(&mut host).is_err() {
@@ -134,7 +141,9 @@ fn interrupt_every_effect() {
             assert_eq!(host.host.state.executable, Some(b't'));
             assert!(host.host.state.running);
             assert!(history.previous(2).is_none());
-            if !interrupted { break; }
+            if !interrupted {
+                break;
+            }
         }
     }
 }

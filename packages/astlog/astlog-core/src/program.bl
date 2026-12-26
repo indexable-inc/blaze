@@ -51,23 +51,10 @@ impl astlog_engine::Language for TreeSitter {
             "match" => parse_match(args, line).map(Some),
             "no-descendant" | "attached-sibling" => {
                 if args.len() != 3 {
-                    return Err(Error::BuiltinArity {
-                        line,
-                        name: head.to_owned(),
-                        expected: 3usize,
-                        got: args.len(),
-                    });
+                    return Err(Error::BuiltinArity { line, name: head.to_owned(), expected: 3usize, got: args.len() });
                 }
-                let value = if head == "no-descendant" {
-                    Atom::NoDescendant
-                } else {
-                    Atom::AttachedSibling
-                };
-                Ok(Some(Parsed {
-                    value,
-                    args: astlog_engine::terms(args)?,
-                    needs: Needs::All(&[0, 1, 2]),
-                }))
+                let value = if head == "no-descendant" { Atom::NoDescendant } else { Atom::AttachedSibling };
+                Ok(Some(Parsed { value, args: astlog_engine::terms(args)?, needs: Needs::All(&[0, 1, 2]) }))
             }
             _ => Ok(None),
         }
@@ -79,27 +66,20 @@ impl astlog_engine::Language for TreeSitter {
 }
 
 fn parse_match(args: &[Sexpr], line: usize) -> Result<Parsed<Atom>, Error> {
-    let [Sexpr::Atom { text: lang_name, line: lang_line }, Sexpr::Str { text: query, .. }] = args
-    else {
+    let [Sexpr::Atom { text: lang_name, line: lang_line }, Sexpr::Str { text: query, .. }] = args else {
         let message = "match form is (match <lang> \"<query>\")".to_owned();
         return Err(Error::Dsl { line, message });
     };
     // Native query steps use 16-bit indices, including generated steps for
     // alternation and repetition. Bound the source before extracting names.
     if query.len() > 8192 || query.contains('\0') {
-        return Err(Error::Dsl {
-            line,
-            message: "tree-sitter query exceeds 8192 bytes or contains NUL".to_owned(),
-        });
+        return Err(Error::Dsl { line, message: "tree-sitter query exceeds 8192 bytes or contains NUL".to_owned() });
     }
     let mut captures: Vec<String> = Vec::new();
     for name in capture_names(query) {
         if !captures.iter().any(|seen| seen == name) {
             if captures.len() >= 128 {
-                return Err(Error::Dsl {
-                    line,
-                    message: "tree-sitter query exceeds 128 capture columns".to_owned(),
-                });
+                return Err(Error::Dsl { line, message: "tree-sitter query exceeds 128 capture columns".to_owned() });
             }
             captures.push(name.to_owned());
         }

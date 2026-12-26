@@ -14,8 +14,8 @@
 use core::fmt;
 
 use crate::ml_kem::{
-    MLKEM768_CT_LEN, MLKEM768_EK_LEN, MlKem768Ciphertext, MlKem768EncapKey, MlKem768KeyPair,
-    SharedSecret, encapsulate_768_prevalidated,
+    MLKEM768_CT_LEN, MLKEM768_EK_LEN, MlKem768Ciphertext, MlKem768EncapKey, MlKem768KeyPair, SharedSecret,
+    encapsulate_768_prevalidated,
 };
 use crate::sha3::{Sha3_256, Sha3_512, Shake256};
 use crate::slh_dsa::{SlhDsaError, SlhDsaShake128sPublicKey, SlhDsaShake128sSignature};
@@ -48,13 +48,10 @@ pub enum XWingError {
 impl fmt::Display for XWingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            XWingError::InvalidLength { expected, got } => write!(
-                f,
-                "blaze-pqc::hybrid::xwing: invalid byte length (expected {expected}, got {got})"
-            ),
-            XWingError::InvalidMlKemKey => {
-                f.write_str("blaze-pqc::hybrid::xwing: embedded ML-KEM-768 key is invalid")
+            XWingError::InvalidLength { expected, got } => {
+                write!(f, "blaze-pqc::hybrid::xwing: invalid byte length (expected {expected}, got {got})")
             }
+            XWingError::InvalidMlKemKey => f.write_str("blaze-pqc::hybrid::xwing: embedded ML-KEM-768 key is invalid"),
             XWingError::WeakClassicalShare => {
                 f.write_str("blaze-pqc::hybrid::xwing: X25519 share yielded all-zero secret")
             }
@@ -95,12 +92,7 @@ fn expand_xwing_seed(seed: &[u8; XWING_SEED_LEN], sk_x: &mut [u8; 32]) -> MlKem7
 }
 
 /// X-Wing combiner: `SHA3-256(ss_M || ss_X || ct_X || pk_X || XWING_LABEL)`.
-fn xwing_combiner(
-    ss_m: &[u8; 32],
-    ss_x: &[u8; 32],
-    ct_x: &[u8; 32],
-    pk_x: &[u8; 32],
-) -> SharedSecret {
+fn xwing_combiner(ss_m: &[u8; 32], ss_x: &[u8; 32], ct_x: &[u8; 32], pk_x: &[u8; 32]) -> SharedSecret {
     let mut h = Sha3_256::new();
     h.update(ss_m);
     h.update(ss_x);
@@ -186,12 +178,10 @@ impl XWingSecretKey {
     /// X25519 agreement.
     pub fn decapsulate(&self, ct: &XWingCiphertext) -> Result<SharedSecret, XWingError> {
         let (ct_m_slice, tail) = ct.bytes.split_at(MLKEM768_CT_LEN);
-        let ct_x = <&[u8; 32]>::try_from(tail).map_err(|_|
-            XWingError::InvalidLength { expected: XWING_CT_LEN, got: ct.bytes.len() },
-        )?;
-        let ct_m = MlKem768Ciphertext::from_bytes(ct_m_slice).map_err(|_| {
-            XWingError::InvalidLength { expected: MLKEM768_CT_LEN, got: ct_m_slice.len() }
-        })?;
+        let ct_x = <&[u8; 32]>::try_from(tail)
+            .map_err(|_| XWingError::InvalidLength { expected: XWING_CT_LEN, got: ct.bytes.len() })?;
+        let ct_m = MlKem768Ciphertext::from_bytes(ct_m_slice)
+            .map_err(|_| XWingError::InvalidLength { expected: MLKEM768_CT_LEN, got: ct_m_slice.len() })?;
         let mut sk_x = [0u8; 32];
         let kp_m = expand_xwing_seed(&self.seed, &mut sk_x);
         let pk_x = x25519_public_key(sk_x);
@@ -227,9 +217,7 @@ pub struct XWingCiphertext {
 impl XWingCiphertext {
     /// Decode the fixed-size wire representation, rejecting any other length.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, XWingError> {
-        let bytes = crate::wire_bytes(bytes, |expected, got| {
-            XWingError::InvalidLength { expected, got }
-        })?;
+        let bytes = crate::wire_bytes(bytes, |expected, got| XWingError::InvalidLength { expected, got })?;
         Ok(Self { bytes })
     }
 
@@ -278,10 +266,7 @@ impl XWingKeyPair {
 
 impl core::fmt::Debug for XWingKeyPair {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("XWingKeyPair")
-            .field("pk", &self.pk)
-            .field("sk", &"[REDACTED]")
-            .finish()
+        f.debug_struct("XWingKeyPair").field("pk", &self.pk).field("sk", &"[REDACTED]").finish()
     }
 }
 
@@ -362,9 +347,7 @@ impl From<SlhDsaError> for HybridSignError {
 impl fmt::Display for HybridSignError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            HybridSignError::Ed25519Invalid => {
-                f.write_str("blaze-pqc::hybrid: Ed25519 signature component is invalid")
-            }
+            HybridSignError::Ed25519Invalid => f.write_str("blaze-pqc::hybrid: Ed25519 signature component is invalid"),
             HybridSignError::SlhDsa(err) => {
                 write!(f, "blaze-pqc::hybrid: SLH-DSA component failed ({err})")
             }
@@ -414,12 +397,7 @@ pub struct HybridSignature {
 impl HybridVerifyingKey {
     /// Verify BOTH the Ed25519 signature over `hybrid_sign_digest(ctx, msg)` AND the
     /// `SLH-DSA-SHAKE-128s` signature over `(&digest, ctx)`. Fails if either component fails.
-    pub fn verify(
-        &self,
-        msg: &[u8],
-        ctx: &[u8],
-        sig: &HybridSignature,
-    ) -> Result<(), HybridSignError> {
+    pub fn verify(&self, msg: &[u8], ctx: &[u8], sig: &HybridSignature) -> Result<(), HybridSignError> {
         if ctx.len() > 255 {
             return Err(SlhDsaError::ContextTooLong { len: ctx.len() }.into());
         }
@@ -435,9 +413,9 @@ impl HybridVerifyingKey {
 #[cfg(test)]
 mod tests {
     use super::{
-        HybridSignError, HybridSignature, HybridVerifyingKey, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
-        Psk, SharedSecret, XWING_CT_LEN, XWING_PK_LEN, XWING_SEED_LEN, XWingCiphertext,
-        XWingError, XWingKeyPair, XWingPublicKey, XWingSecretKey, hybrid_sign_digest, mix_psk,
+        HybridSignError, HybridSignature, HybridVerifyingKey, MLKEM768_CT_LEN, MLKEM768_EK_LEN, Psk, SharedSecret,
+        XWING_CT_LEN, XWING_PK_LEN, XWING_SEED_LEN, XWingCiphertext, XWingError, XWingKeyPair, XWingPublicKey,
+        XWingSecretKey, hybrid_sign_digest, mix_psk,
     };
     use crate::slh_dsa::SlhDsaShake128sKeyPair;
 
@@ -520,10 +498,7 @@ mod tests {
         let digest = hybrid_sign_digest(ctx, msg);
         let slh_sig = crate::ok(slh_kp.secret_key().sign(&digest, ctx, None), "slh sign");
 
-        let vk = HybridVerifyingKey {
-            ed25519: [0u8; 32],
-            slh_dsa: *slh_kp.public_key(),
-        };
+        let vk = HybridVerifyingKey { ed25519: [0u8; 32], slh_dsa: *slh_kp.public_key() };
         let sig = HybridSignature { ed25519: [0u8; 64], slh_dsa: slh_sig };
         assert_eq!(vk.verify(msg, ctx, &sig), Err(HybridSignError::Ed25519Invalid));
     }

@@ -57,7 +57,16 @@ fn typed_numbers_report_the_start_or_the_bad_digit() {
 /// The same number, by the reader of values and by this one.
 #[test]
 fn numbers_are_those_of_the_other_reader() {
-    for text in ["0", "-0.0", "1e5", "1E+5", "123456789012345678901234567890", "0.1", "4.9e-324", "1.7976931348623157e308"] {
+    for text in [
+        "0",
+        "-0.0",
+        "1e5",
+        "1E+5",
+        "123456789012345678901234567890",
+        "0.1",
+        "4.9e-324",
+        "1.7976931348623157e308",
+    ] {
         let value = blaze_json::read_in(text.as_bytes(), Limits::SHIPPED, std::alloc::Global);
         let float = match value {
             Ok(blaze_data::Value::Float(x)) => Some(x),
@@ -77,8 +86,14 @@ fn decimal_tokens_in_lists_round_directly_to_f32() {
         assert_eq!(got, expected, "{token}");
     };
     for token in [
-        "1.000000059604644775", "1.000000059604644776", "-0.0000", "1e-45",
-        "7.006492321624085e-46", "7.006492321624086e-46", "3.4028235e38", "3.4028236e38",
+        "1.000000059604644775",
+        "1.000000059604644776",
+        "-0.0000",
+        "1e-45",
+        "7.006492321624085e-46",
+        "7.006492321624086e-46",
+        "3.4028235e38",
+        "3.4028236e38",
     ] {
         check(token);
     }

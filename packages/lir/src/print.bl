@@ -28,8 +28,8 @@ use core::fmt;
 use crate::{
     flags::Shown,
     func::{
-        AsmId, AsmOperandKind, AsmPieceRec, Block, Conv, DataId, Ext, FnAttrs, Inline, IntrinsicId,
-        MemAttrsRec, NONE, ParamFactsRec, ParamKind, ParamRec, RefKind, SlotKind, View, try_column_slice,
+        AsmId, AsmOperandKind, AsmPieceRec, Block, Conv, DataId, Ext, FnAttrs, Inline, IntrinsicId, MemAttrsRec, NONE,
+        ParamFactsRec, ParamKind, ParamRec, RefKind, SlotKind, View, try_column_slice,
     },
     op::Field,
     ty::Ty,
@@ -251,7 +251,8 @@ fn tables(view: &View<'_>, out: &mut impl fmt::Write) -> fmt::Result {
                 if i > 0 {
                     out.write_str(", ")?;
                 }
-                let field = crate::func::PositionField::from_word(position.field).map_or("?", crate::func::PositionField::name);
+                let field =
+                    crate::func::PositionField::from_word(position.field).map_or("?", crate::func::PositionField::name);
                 write!(out, "{} {field} 0x{:032x} {}", position.offset, position.item_key(), position.site)?;
             }
             out.write_char(']')?;

@@ -7,8 +7,8 @@ mod mapped;
 
 pub(crate) mod beneath;
 
-pub(crate) use mapped::{map, map_extent, map_write};
 pub use mapped::{Advice, MapOptions, Mapped, MappedWrite, granularity};
+pub(crate) use mapped::{map, map_extent, map_write};
 
 mod private;
 
@@ -35,17 +35,20 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-use blaze_own::Share;
-use crate::{FileName, Meta};
 #[cfg(test)]
 use crate::ok;
 #[cfg(all(test, unix))]
 use crate::some;
 use crate::threads::inline::LentRead;
+use crate::{FileName, Meta};
 #[cfg(unix)]
 use crate::{Names, Stamp};
+use blaze_own::Share;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use blaze_sys::{Errno, Fd, posix::{io as sys_io, proc as sys_proc}};
+use blaze_sys::{
+    Errno, Fd,
+    posix::{io as sys_io, proc as sys_proc},
+};
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
@@ -101,11 +104,7 @@ fn with_c_path<R>(path: &Path, f: impl FnOnce(&core::ffi::CStr) -> io::Result<R>
 /// The [`FileName`] `{dir}/{name}`, or an error naming `path` where `name` is not UTF-8 or
 /// makes no name. The name is joined in the thread's string buffer, so only the `FileName` is
 /// made.
-fn child_name(
-    dir: &FileName,
-    name: &std::ffi::OsStr,
-    path: impl FnOnce() -> PathBuf,
-) -> io::Result<FileName> {
+fn child_name(dir: &FileName, name: &std::ffi::OsStr, path: impl FnOnce() -> PathBuf) -> io::Result<FileName> {
     use core::fmt::Write as _;
     let file = blaze_mem::scratch::with_string(|joined| {
         let name = name.to_str()?;
@@ -164,8 +163,7 @@ pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
         }
     }
     for depth in (0..missing).rev() {
-        let dir = parent.ancestors().nth(depth)
-            .ok_or_else(|| io::Error::other("missing directory ancestor"))?;
+        let dir = parent.ancestors().nth(depth).ok_or_else(|| io::Error::other("missing directory ancestor"))?;
         match std::fs::create_dir(dir) {
             Ok(()) => {}
             // Made by another effect meanwhile: still synced below so this effect's durability
@@ -198,8 +196,7 @@ pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
         }
     }
     for depth in (0..missing).rev() {
-        let dir = parent.ancestors().nth(depth)
-            .ok_or_else(|| io::Error::other("missing directory ancestor"))?;
+        let dir = parent.ancestors().nth(depth).ok_or_else(|| io::Error::other("missing directory ancestor"))?;
         match std::fs::create_dir(dir) {
             Ok(()) => {}
             // Made by another effect meanwhile: it is there, and its name is synced below
@@ -221,10 +218,7 @@ pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
 
 /// What `make` makes at `path`, asked again once `path`'s directories are made (unsynced) where
 /// it failed for want of one: they are looked up only when missing, not before every call.
-pub(crate) fn making_parent_unsynced<T>(
-    path: &Path,
-    mut make: impl FnMut() -> io::Result<T>,
-) -> io::Result<T> {
+pub(crate) fn making_parent_unsynced<T>(path: &Path, mut make: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     match make() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             make_parent_unsynced(path)?;
@@ -237,10 +231,7 @@ pub(crate) fn making_parent_unsynced<T>(
 /// What `make` makes at `path`, asked again once `path`'s directories are made durably where it
 /// failed for want of one: they are looked up only when missing, not before every call.
 #[cfg(unix)]
-pub(crate) fn making_parent_synced<T>(
-    path: &Path,
-    mut make: impl FnMut() -> io::Result<T>,
-) -> io::Result<T> {
+pub(crate) fn making_parent_synced<T>(path: &Path, mut make: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     match make() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             make_parent_synced(path)?;
@@ -276,12 +267,7 @@ pub(crate) fn truncate(path: &Path, len: u64) -> io::Result<()> {
     };
     cut
         // alloc: an error path.
-        .map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("cutting {} to {len} bytes: {error}", path.display()),
-            )
-        })
+        .map_err(|error| io::Error::new(error.kind(), format!("cutting {} to {len} bytes: {error}", path.display())))
 }
 
 /// Resize the file opened by name, leaving a missing file or parent missing.
@@ -495,8 +481,8 @@ impl Source<'_> {
     /// Append to already reserved room. Errors leave the old length intact.
     #[inline]
     pub(crate) fn append(self, into: &mut Vec<u8>, most: usize) -> io::Result<usize> {
-        let spare = into.spare_capacity_mut().get_mut(..most)
-            .ok_or_else(|| io::Error::other("insufficient read capacity"))?;
+        let spare =
+            into.spare_capacity_mut().get_mut(..most).ok_or_else(|| io::Error::other("insufficient read capacity"))?;
         let filled = match self {
             Self::File(file, at) => read_spare_at(file, spare, at)?,
             #[cfg(target_os = "macos")]
@@ -600,11 +586,8 @@ fn whole_read_probes_after_the_syscall_limit() {
             Ok(extra)
         }));
         assert_eq!(calls, 2);
-        let expected = if extra == 0 {
-            LentRead::Read { len: stated }
-        } else {
-            LentRead::Moved { stated, read: stated + 1 }
-        };
+        let expected =
+            if extra == 0 { LentRead::Read { len: stated } } else { LentRead::Moved { stated, read: stated + 1 } };
         assert_eq!(outcome, expected);
     }
 }
@@ -633,11 +616,8 @@ fn whole_read_probes_after_exact_and_short_chunks() {
                 Ok(n)
             }));
             assert_eq!(probes, 1);
-            let expected = if extra == 0 {
-                LentRead::Read { len: stated }
-            } else {
-                LentRead::Moved { stated, read: stated + 1 }
-            };
+            let expected =
+                if extra == 0 { LentRead::Read { len: stated } } else { LentRead::Moved { stated, read: stated + 1 } };
             assert_eq!(outcome, expected);
         }
     }
@@ -854,8 +834,8 @@ pub(crate) fn prewarm(like: &Path, file: &Path, most: u64) -> io::Result<u64> {
     let asked = unsafe { sys_io::mincore(at, len, &mut held) }
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())));
     // SAFETY: the mapping made above, whole, used by nothing after this.
-    let unmapped = unsafe { sys_io::munmap(at, len) }
-        .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())));
+    let unmapped =
+        unsafe { sys_io::munmap(at, len) }.map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())));
     asked.and(unmapped)?;
     // Each run of pages the cache holds, asked for in `file`, inside `like`'s data extents
     // only: a hole of `like` is a hole of its clone, which reads as zeros with no read of the
@@ -953,10 +933,7 @@ pub(crate) fn allocate_fd(file: &File, len: u64) -> io::Result<()> {
     if len > cur_len {
         let add = len - cur_len;
         let Ok(length) = i64::try_from(add) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "allocate length exceeds i64::MAX",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "allocate length exceeds i64::MAX"));
         };
         let mut store = sys_io::Fstore {
             flags: sys_io::AllocateFlags::ALL | sys_io::AllocateFlags::PERSIST,
@@ -1053,9 +1030,9 @@ pub(crate) fn read_advise_fd(file: &File, offset: u64, len: u64) -> io::Result<(
     let mut done = 0u64;
     while done < len {
         let chunk = u32::try_from((len - done).min(1 << 30)).map_err(io::Error::other)?;
-        let at = offset.checked_add(done).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "read_advise offset overflow")
-        })?;
+        let at = offset
+            .checked_add(done)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read_advise offset overflow"))?;
         crate::raw::retry_intr(|| sys_io::read_advise(fd, at, chunk))
             .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
         done += u64::from(chunk);
@@ -1069,16 +1046,10 @@ pub(crate) fn read_advise_fd(file: &File, offset: u64, len: u64) -> io::Result<(
 pub(crate) fn read_advise_fd(file: &File, offset: u64, len: u64) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
     let Ok(at) = i64::try_from(offset) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "read_advise offset exceeds i64::MAX",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "read_advise offset exceeds i64::MAX"));
     };
     let Ok(count) = i64::try_from(len) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "read_advise length exceeds i64::MAX",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "read_advise length exceeds i64::MAX"));
     };
     blaze_sys::linux::task::fadvise64(
         Fd::new(file.as_raw_fd()),
@@ -1137,11 +1108,7 @@ pub(crate) fn swap(a: &Path, b: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         // alloc: an error path.
-        format!(
-            "swapping {} and {}: Effect::Swap is not supported on this platform",
-            a.display(),
-            b.display()
-        ),
+        format!("swapping {} and {}: Effect::Swap is not supported on this platform", a.display(), b.display()),
     ))
 }
 
@@ -1181,9 +1148,9 @@ pub(crate) fn write_many_fd(file: &File, at: u64, chunks: &[Vec<u8>]) -> io::Res
                 }
             }
         }
-        let pos = at.checked_add(total).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "write_many offset overflow")
-        })?;
+        let pos = at
+            .checked_add(total)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "write_many offset overflow"))?;
         let batch = iov.get(..count).ok_or_else(|| io::Error::other("invalid write batch"))?;
         match sys_io::pwritev(fd, batch, pos) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
@@ -1191,7 +1158,9 @@ pub(crate) fn write_many_fd(file: &File, at: u64, chunks: &[Vec<u8>]) -> io::Res
                 interrupted = 0;
                 total += crate::wide_len(wrote);
                 while wrote > 0 {
-                    let rem = chunks.get(chunk_idx).and_then(|chunk| chunk.len().checked_sub(chunk_off))
+                    let rem = chunks
+                        .get(chunk_idx)
+                        .and_then(|chunk| chunk.len().checked_sub(chunk_off))
                         .ok_or_else(|| io::Error::other("pwritev exceeded source"))?;
                     if wrote < rem {
                         chunk_off += wrote;
@@ -1273,12 +1242,7 @@ pub(crate) const INTERRUPTS: u32 = 64;
 /// `into` filled from `at` of `file` (opened by [`open_positional`]): how many bytes were read,
 /// fewer than `into` only at the end of the file. Around the page cache, a read that ends short
 /// of a whole block is at the end, and none follows it (one at an unaligned offset is refused).
-pub(crate) fn read_into(
-    file: &std::fs::File,
-    into: &mut [u8],
-    at: u64,
-    cache: crate::Cache,
-) -> io::Result<usize> {
+pub(crate) fn read_into(file: &std::fs::File, into: &mut [u8], at: u64, cache: crate::Cache) -> io::Result<usize> {
     if !crate::valid_positional_span(at, into.len()) {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
@@ -1361,14 +1325,8 @@ pub(crate) fn seal(path: &Path, mode: u32) -> io::Result<()> {
     let flags = i32::from_ne_bytes(sys_io::OpenFlags::NO_FOLLOW.with(sys_io::OpenFlags::NONBLOCK).bits().to_ne_bytes());
     let loop_code = i32::from(Errno::Loop.raw());
     // alloc: an error path.
-    let named = |error: io::Error| {
-        io::Error::new(error.kind(), format!("{}: sealing it: {error}", path.display()))
-    };
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)
-    {
+    let named = |error: io::Error| io::Error::new(error.kind(), format!("{}: sealing it: {error}", path.display()));
+    let file = match OpenOptions::new().read(true).custom_flags(flags).open(path) {
         Ok(file) => file,
         Err(error) if error.raw_os_error() == Some(loop_code) => {
             return Err(io::Error::new(
@@ -1393,10 +1351,7 @@ pub(crate) fn seal(path: &Path, mode: u32) -> io::Result<()> {
 #[cfg(unix)]
 fn not_sealed(path: &Path, kind: &str) -> io::Error {
     // alloc: an error path.
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!("{} ({kind}) {}", path.display(), crate::SEAL_OF_NO_FILE),
-    )
+    io::Error::new(io::ErrorKind::InvalidInput, format!("{} ({kind}) {}", path.display(), crate::SEAL_OF_NO_FILE))
 }
 
 /// The access and modification times of `path` (through a symbolic link) both `modified_ns`
@@ -1409,10 +1364,7 @@ pub(crate) fn set_times(path: &Path, modified_ns: u64) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             // alloc: an error path.
-            format!(
-                "{}: {modified_ns} ns since the epoch is past what this system's time_t holds",
-                path.display()
-            ),
+            format!("{}: {modified_ns} ns since the epoch is past what this system's time_t holds", path.display()),
         ));
     };
     let time = crate::raw::timespec(seconds, u32::try_from(modified_ns % 1_000_000_000).map_err(io::Error::other)?);
@@ -1422,11 +1374,9 @@ pub(crate) fn set_times(path: &Path, modified_ns: u64) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub(crate) use crate::iocp::files::{
-    clone, rename, rename_unsynced, seal, set_mode, set_times, write_atomically,
-};
-#[cfg(windows)]
 pub use crate::iocp::files::write_unsynced;
+#[cfg(windows)]
+pub(crate) use crate::iocp::files::{clone, rename, rename_unsynced, seal, set_mode, set_times, write_atomically};
 
 #[cfg(unix)]
 pub(crate) fn sync_dir_of(path: &Path) -> io::Result<()> {
@@ -1482,11 +1432,7 @@ fn meta_of(meta: &std::fs::Metadata) -> Meta {
 }
 
 /// The name of the entry `leaf` directly in `parent`, the root's or a directory's.
-fn name_under(
-    parent: &crate::DirName,
-    leaf: &std::ffi::OsStr,
-    path: impl FnOnce() -> PathBuf,
-) -> io::Result<FileName> {
+fn name_under(parent: &crate::DirName, leaf: &std::ffi::OsStr, path: impl FnOnce() -> PathBuf) -> io::Result<FileName> {
     match parent {
         crate::DirName::Named(dir) => child_name(dir, leaf, path),
         crate::DirName::Root => root_child(leaf, path),
@@ -1517,8 +1463,8 @@ pub(crate) fn list(dir: &Path, name: &crate::DirName) -> io::Result<Vec<(FileNam
         blaze_mem::scratch::with_path(|path| {
             path.push(dir);
             if let (crate::DirName::Named(inner), Some(_)) = (&parent, at) {
-                let relative = inner.as_str().get(name.start()..)
-                    .ok_or_else(|| io::Error::other("invalid directory prefix"))?;
+                let relative =
+                    inner.as_str().get(name.start()..).ok_or_else(|| io::Error::other("invalid directory prefix"))?;
                 path.push(relative);
             }
             listed(path, &parent, &mut found)
@@ -1543,8 +1489,9 @@ use bulk::listed;
 /// asked; a folder name that is not UTF-8 is refused, naming the root.
 pub(crate) fn ancestors(root: &Path, most: u8) -> io::Result<crate::Ancestors> {
     // alloc: the root's real path, once per ask.
-    let real = std::fs::canonicalize(root)
-        .map_err(|error| io::Error::new(error.kind(), format!("{}: the start folder's path: {error}", root.display())))?;
+    let real = std::fs::canonicalize(root).map_err(|error| {
+        io::Error::new(error.kind(), format!("{}: the start folder's path: {error}", root.display()))
+    })?;
     // alloc: the names, the answer's payload.
     let mut toward: Vec<std::sync::Arc<str>> = Vec::new();
     for part in real.components().rev() {
@@ -1592,8 +1539,8 @@ fn listed(dir: &Path, parent: &crate::DirName, out: &mut Vec<(FileName, Meta)>) 
     use std::os::fd::AsFd as _;
     let fd = open_dir(dir)?;
     // alloc: once per directory, std's handle of it.
-    let read = std::fs::read_dir(dir)
-        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", dir.display())))?;
+    let read =
+        std::fs::read_dir(dir).map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", dir.display())))?;
     for entry in read {
         let entry = entry?;
         // alloc: std's copy of the entry's name.
@@ -1618,8 +1565,8 @@ fn listed(dir: &Path, parent: &crate::DirName, out: &mut Vec<(FileName, Meta)>) 
 #[cfg(not(unix))]
 fn listed(dir: &Path, parent: &crate::DirName, out: &mut Vec<(FileName, Meta)>) -> io::Result<()> {
     // alloc: once per directory, std's handle of it.
-    let read = std::fs::read_dir(dir)
-        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", dir.display())))?;
+    let read =
+        std::fs::read_dir(dir).map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", dir.display())))?;
     for entry in read {
         let entry = entry?;
         // Of the entry itself, not followed through a symlink.
@@ -1635,12 +1582,10 @@ fn listed(dir: &Path, parent: &crate::DirName, out: &mut Vec<(FileName, Meta)>) 
 /// file, the directory looked up only once its unlink fails.
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
     let removed = match std::fs::remove_file(path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            match std::fs::symlink_metadata(path) {
-                Ok(meta) if meta.is_dir() => std::fs::remove_dir(path),
-                Ok(_) | Err(_) => Err(error),
-            }
-        }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir(path),
+            Ok(_) | Err(_) => Err(error),
+        },
         other => other,
     };
     match removed {
@@ -1716,10 +1661,7 @@ pub(crate) fn copy_data(from: &Path, to: &Path) -> io::Result<u64> {
             drop(target);
             _ = std::fs::remove_file(to);
             // alloc: an error path.
-            io::Error::new(
-                error.kind(),
-                format!("copying the data of {} to {}: {error}", from.display(), to.display()),
-            )
+            io::Error::new(error.kind(), format!("copying the data of {} to {}: {error}", from.display(), to.display()))
         })
     })
 }
@@ -1758,8 +1700,8 @@ fn data_extents(file: &File, len: u64, mut each: impl FnMut(u64, u64) -> io::Res
 /// is none (`ENXIO`: `at` is at or past the end, or only a hole is left).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn seek_extent(file: &File, at: u64, data: bool) -> io::Result<Option<u64>> {
-    use sys_io::{Whence, lseek};
     use std::os::fd::AsRawFd as _;
+    use sys_io::{Whence, lseek};
     #[cfg(target_os = "macos")]
     if blaze_sys::posix::types::off_t::try_from(at).is_err() {
         return Err(io::Error::other("an offset past what the system's offsets hold"));
@@ -1803,13 +1745,7 @@ fn copy_extent(from: &File, to: &File, data: u64, hole: u64) -> io::Result<u64> 
 /// through one reused scratch buffer of at most [`COPY_BUFFER`] bytes (`pread`, `pwrite`);
 /// the bytes copied.
 #[cfg(target_os = "macos")]
-fn copy_extent(
-    from: &File,
-    to: &File,
-    data: u64,
-    hole: u64,
-    scratch: &mut Vec<u8>,
-) -> io::Result<u64> {
+fn copy_extent(from: &File, to: &File, data: u64, hole: u64, scratch: &mut Vec<u8>) -> io::Result<u64> {
     use std::os::unix::fs::FileExt as _;
     let need = usize::try_from(hole - data).unwrap_or(usize::MAX).min(COPY_BUFFER);
     if scratch.capacity() < need {
@@ -1882,7 +1818,8 @@ pub(crate) fn volume_of(path: &Path) -> String {
 #[cfg(target_os = "macos")]
 fn file_system(stat: &sys_proc::statfs) -> String {
     let text = |chars: &[blaze_sys::posix::types::c_char]| {
-        let bytes: Vec<u8> = chars.iter().take_while(|&&c| c != 0).map(|&c| u8::from_ne_bytes(c.to_ne_bytes())).collect(); // alloc: an error path.
+        let bytes: Vec<u8> =
+            chars.iter().take_while(|&&c| c != 0).map(|&c| u8::from_ne_bytes(c.to_ne_bytes())).collect(); // alloc: an error path.
         String::from_utf8_lossy(&bytes).into_owned()
     };
     // alloc: an error path.
@@ -1931,7 +1868,9 @@ fn open_source(from: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(i32::from_ne_bytes(sys_io::OpenFlags::NO_FOLLOW.with(sys_io::OpenFlags::NONBLOCK).bits().to_ne_bytes()))
+        .custom_flags(i32::from_ne_bytes(
+            sys_io::OpenFlags::NO_FOLLOW.with(sys_io::OpenFlags::NONBLOCK).bits().to_ne_bytes(),
+        ))
         .open(from)
         .map_err(|error| match error.raw_os_error() {
             // alloc: an error path.
@@ -1952,9 +1891,7 @@ fn open_source(from: &Path) -> io::Result<File> {
     let kind = file
         .metadata()
         // alloc: an error path.
-        .map_err(|error| {
-            io::Error::new(error.kind(), format!("{}: reading what it is: {error}", from.display()))
-        })?
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: reading what it is: {error}", from.display())))?
         .file_type();
     match kind.is_file() {
         true => Ok(file),
@@ -2061,22 +1998,15 @@ fn created_mode() -> io::Result<u32> {
         return Ok(mode);
     }
     let probe = temporary_next_to(&crate::temp::base().join("blaze-umask"));
-    let made = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .and_then(|file| {
-            let metadata = file.metadata();
-            std::fs::remove_file(&probe)?;
-            metadata
-        });
+    let made = OpenOptions::new().write(true).create_new(true).open(&probe).and_then(|file| {
+        let metadata = file.metadata();
+        std::fs::remove_file(&probe)?;
+        metadata
+    });
     let mode = made
         .map_err(|error| {
             // alloc: an error path.
-            io::Error::new(
-                error.kind(),
-                format!("reading the umask from {}: {error}", probe.display()),
-            )
+            io::Error::new(error.kind(), format!("reading the umask from {}: {error}", probe.display()))
         })?
         .permissions()
         .mode()
@@ -2118,7 +2048,9 @@ pub(crate) fn stamp_at(dir: std::os::fd::BorrowedFd<'_>, name: &core::ffi::CStr)
     match crate::raw::stat_at(dir, name) {
         Ok(stat) => stamp_of(&stat),
         Err(error) => match error.raw_os_error() {
-            Some(code) if code == i32::from(Errno::NoEnt.raw()) || code == i32::from(Errno::NotDir.raw()) => Stamp::GONE,
+            Some(code) if code == i32::from(Errno::NoEnt.raw()) || code == i32::from(Errno::NotDir.raw()) => {
+                Stamp::GONE
+            }
             Some(_) | None => Stamp::UNKNOWN,
         },
     }
@@ -2147,8 +2079,7 @@ pub(crate) fn stamps(root: &Path, names: &Names) -> io::Result<Vec<Stamp>> {
     let dir = dir.as_fd();
     // alloc: the batch's payload.
     let mut out = vec![Stamp::GONE; names.len()];
-    let threads =
-        sweepers(names.len(), std::thread::available_parallelism().map_or(1, |it| it.get()));
+    let threads = sweepers(names.len(), std::thread::available_parallelism().map_or(1, |it| it.get()));
     if threads == 1 {
         for (at, stamp) in out.iter_mut().enumerate() {
             *stamp = stamp_at(dir, names.c_str(at));
@@ -2178,8 +2109,8 @@ pub(crate) fn entries(dir: &Path, name: &crate::DirName) -> io::Result<crate::Li
     // clone: the listing's directory, a refcount.
     let mut found = crate::ListingBuilder::new(name.share());
     // alloc: once per listing, std's handle of the directory.
-    let read = std::fs::read_dir(dir)
-        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", dir.display())));
+    let read =
+        std::fs::read_dir(dir).map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", dir.display())));
     for entry in read? {
         let entry = entry?;
         // alloc: std's copy of the entry's name.
@@ -2204,9 +2135,7 @@ pub(crate) fn assert_syncs_a_sealed_file(driver: &mut impl crate::Driver, root: 
     let name = |it: &str| some(FileName::new(it));
     let mut one = |effect: Effect| {
         let mut seen = Vec::new();
-        if let Err(error) = crate::run_until_idle(&mut *driver, &mut vec![effect], |done, _| {
-            seen.push(done.done)
-        }) {
+        if let Err(error) = crate::run_until_idle(&mut *driver, &mut vec![effect], |done, _| seen.push(done.done)) {
             panic!("the effect ends: {error:?}");
         }
         let [done] = &seen[..] else { panic!("{seen:?}") };
@@ -2266,10 +2195,9 @@ pub(crate) fn assert_syncs_a_sealed_file(driver: &mut impl crate::Driver, root: 
 #[cfg(all(test, unix))]
 mod tests {
     use super::{
-        Names, OpenOptions, SWEEP_CHUNK, Stamp, barrier, io, link, making_parent_unsynced,
-        open_dir, remove, rename, seal, set_mode, stamp_at, stamps, stat, sweepers, sync,
-        sync_existing, truncate_existing, write_atomically, write_back, write_unsynced_via_temporary,
-        write_via_temporary,
+        Names, OpenOptions, SWEEP_CHUNK, Stamp, barrier, io, link, making_parent_unsynced, open_dir, remove, rename,
+        seal, set_mode, stamp_at, stamps, stat, sweepers, sync, sync_existing, truncate_existing, write_atomically,
+        write_back, write_unsynced_via_temporary, write_via_temporary,
     };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use super::{open_source, prewarm};
@@ -2397,10 +2325,7 @@ mod tests {
         // std's `mkfifo` is unstable, and this module makes no raw calls.
         assert!(ok(std::process::Command::new("mkfifo").arg(&fifo).status()).success());
         let refused = seal(&fifo, 0o444).unwrap_err().to_string();
-        assert!(
-            refused.contains(crate::SEAL_OF_NO_FILE) && refused.contains("a FIFO"),
-            "{refused}"
-        );
+        assert!(refused.contains(crate::SEAL_OF_NO_FILE) && refused.contains("a FIFO"), "{refused}");
         ok(std::fs::remove_dir_all(root));
     }
 
@@ -2414,15 +2339,9 @@ mod tests {
         let socket = root.join("sock");
         let _listener = ok(std::os::unix::net::UnixListener::bind(&socket));
         let refused = open_source(&socket).unwrap_err().to_string();
-        assert!(
-            refused.contains(crate::CLONE_OF_NO_FILE) && refused.contains("a socket"),
-            "{refused}"
-        );
+        assert!(refused.contains(crate::CLONE_OF_NO_FILE) && refused.contains("a socket"), "{refused}");
         let refused = seal(&socket, 0o444).unwrap_err().to_string();
-        assert!(
-            refused.contains(crate::SEAL_OF_NO_FILE) && refused.contains("a socket"),
-            "{refused}"
-        );
+        assert!(refused.contains(crate::SEAL_OF_NO_FILE) && refused.contains("a socket"), "{refused}");
         ok(std::fs::remove_dir_all(root));
     }
 
@@ -2461,9 +2380,7 @@ mod tests {
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
         assert!(!root.join("f").exists(), "a rename of nothing made its target's directory");
         let appended = root.join("g/h");
-        let opened = making_parent_unsynced(&appended, || {
-            OpenOptions::new().create(true).append(true).open(&appended)
-        });
+        let opened = making_parent_unsynced(&appended, || OpenOptions::new().create(true).append(true).open(&appended));
         ok(std::io::Write::write_all(&mut ok(opened), b"line"));
         assert_eq!(ok(std::fs::read(root.join("g/h"))), b"line");
         let under_a_file = write_atomically(&root.join("e/linked/under"), b"x").unwrap_err();
