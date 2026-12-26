@@ -1159,16 +1159,46 @@ test "x86 encoded 128-bit SSE ops lower, verify under baseline/AVX2/AVX-512/spil
             defer compiled.deinit(a);
             const bytes = compiled.functionBytes(fn_id);
             const spill_bytes = compiled.functionBytes(spill_id);
+            // SHA-NI instructions have no VEX encoding and always emit legacy `0F 38 CB/CC/CD`.
             try expect(has(bytes, &.{ 0x0f, 0x38, 0xcb }));
             try expect(has(bytes, &.{ 0x0f, 0x38, 0xcc }));
             try expect(has(bytes, &.{ 0x0f, 0x38, 0xcd }));
-            try expect(has(bytes, &.{ 0x0f, 0x38, 0xdc }));
-            try expect(has(bytes, &.{ 0x0f, 0x38, 0xdb }));
-            try expect(has(bytes, &.{ 0x0f, 0x38, 0x00 }));
-            try expect(has(bytes, &.{ 0x0f, 0x6b }));
-            try expect(has(bytes, &.{ 0x0f, 0xe0 }));
-            try expect(has(spill_bytes, &.{ 0x0f, 0x38, 0xdb }));
             try expect(has(spill_bytes, &.{ 0x0f, 0x38, 0xcb }));
+            if (cpu.avx) {
+                // Under AVX, `66 0F 38` and `66 0F` ops emit 128-bit VEX
+                // (`vaesenc`/`vaesimc`/`vpshufb`/`vpackssdw`/`vpavgb`) with zero legacy SSE fallback for those opcodes.
+                try expect(!has(bytes, &.{ 0x0f, 0x38, 0xdc }));
+                try expect(!has(bytes, &.{ 0x0f, 0x38, 0xdb }));
+                try expect(!has(bytes, &.{ 0x0f, 0x38, 0x00 }));
+                try expect(!has(bytes, &.{ 0x0f, 0x6b }));
+                try expect(!has(bytes, &.{ 0x0f, 0xe0 }));
+                try expect(!has(spill_bytes, &.{ 0x0f, 0x38, 0xdb }));
+                const dec = x86_decode.Decoder{ .code = bytes };
+                for ([_]struct { ssa.Encoded, u8 }{
+                    .{ aesenc, 1 },
+                    .{ aesimc, 1 },
+                    .{ pshufb, 1 },
+                    .{ packssdw, 1 },
+                    .{ pavgb, 1 },
+                }) |wanted| {
+                    var found_vex = false;
+                    for (0..bytes.len) |off| {
+                        if (bytes[off] != 0xc4 and bytes[off] != 0xc5) continue;
+                        if (dec.given(@intCast(off), wanted[0], wanted[1], false) != null) {
+                            found_vex = true;
+                            break;
+                        }
+                    }
+                    try expect(found_vex);
+                }
+            } else {
+                try expect(has(bytes, &.{ 0x0f, 0x38, 0xdc }));
+                try expect(has(bytes, &.{ 0x0f, 0x38, 0xdb }));
+                try expect(has(bytes, &.{ 0x0f, 0x38, 0x00 }));
+                try expect(has(bytes, &.{ 0x0f, 0x6b }));
+                try expect(has(bytes, &.{ 0x0f, 0xe0 }));
+                try expect(has(spill_bytes, &.{ 0x0f, 0x38, 0xdb }));
+            }
             // Confirm AVX-512 actually allocates xmm16..31 and emits decoded EVEX staging moves to/from xmm0..2.
             if (cpu.avx512vl) {
                 const dec = x86_decode.Decoder{ .code = bytes };
@@ -1253,5 +1283,312 @@ test "x86 encoded 128-bit SSE ops lower, verify under baseline/AVX2/AVX-512/spil
                 out_buf[48..64],
             );
         }
+    }
+}
+
+const ShuffleCounts = struct {
+    sse_pshufd: usize = 0,
+    vex_vpshufd: usize = 0,
+    evex_vpshufd_hi: usize = 0,
+    sse_palignr: usize = 0,
+    vex_vpalignr: usize = 0,
+    evex_vpalignr: usize = 0,
+    evex_vpalignr_hi: usize = 0,
+    sse2_psrldq: usize = 0,
+};
+
+fn scanShuffleWindowInsns(bytes: []const u8) !ShuffleCounts {
+    const x86_decode = @import("../x86_64/regalloc_decode.zig");
+    const FP = @import("../regalloc_check.zig").FP;
+    const dec = x86_decode.Decoder{ .code = bytes };
+    var out: ShuffleCounts = .{};
+    var pos: u32 = 0;
+    while (pos < bytes.len) {
+        const s = dec.decode(pos) orelse return error.UndecodableInstruction;
+        const insn = bytes[pos..s.next];
+        const uses_hi = (s.rd >= FP + 16 and s.rd < FP + 32) or
+            (s.a >= FP + 16 and s.a < FP + 32) or
+            (s.b >= FP + 16 and s.b < FP + 32);
+        if (insn[0] == 0x62 and insn.len >= 6) {
+            const map = insn[1] & 3;
+            const pp = insn[2] & 3;
+            const op = insn[4];
+            if (map == 1 and pp == 1 and op == 0x70 and uses_hi) out.evex_vpshufd_hi += 1;
+            if (map == 3 and pp == 1 and op == 0x0f) {
+                out.evex_vpalignr += 1;
+                if (uses_hi) out.evex_vpalignr_hi += 1;
+            }
+        } else if (insn[0] == 0xc4 and insn.len >= 5) {
+            const map = insn[1] & 0x1f;
+            const pp = insn[2] & 3;
+            const op = insn[3];
+            if (map == 1 and pp == 1 and op == 0x70) out.vex_vpshufd += 1;
+            if (map == 3 and pp == 1 and op == 0x0f) out.vex_vpalignr += 1;
+        } else if (insn[0] == 0xc5 and insn.len >= 4) {
+            if ((insn[1] & 3) == 1 and insn[2] == 0x70) out.vex_vpshufd += 1;
+        } else if (insn[0] == 0x66 and insn.len >= 4) {
+            const off: usize = if ((insn[1] & 0xf0) == 0x40) 2 else 1;
+            if (off + 2 <= insn.len and insn[off] == 0x0f) {
+                if (insn[off + 1] == 0x70) out.sse_pshufd += 1;
+                if (insn[off + 1] == 0x73 and off + 3 <= insn.len and ((insn[off + 2] >> 3) & 7) == 3) {
+                    out.sse2_psrldq += 1;
+                }
+                if (insn[off + 1] == 0x3a and off + 3 <= insn.len and insn[off + 2] == 0x0f) out.sse_palignr += 1;
+            }
+        }
+        pos = s.next;
+    }
+    return out;
+}
+
+test "x86 vshuf_u32x4 and vwindow validate immediates and lower across SSE2/SSSE3/AVX2/AVX-512" {
+    const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
+
+    // Reject malformed `vwindow` width (!= 16) and dynamic or out-of-range `vshuf_u32x4` immediates.
+    try testing.expectEqual(
+        @as(?ssa.VectorOp, null),
+        ssa.VectorOp.decode((ssa.VectorOp.Turn{ .width = 32, .by = 17 }).encode(.vwindow)),
+    );
+    {
+        var b = try Builder.init(a, "bad_imm", &.{ .ptr, .u64 }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const v = try b.load128(.u8x16, try b.param(0), 0);
+        try testing.expectError(error.InvalidNeonOperands, b.v128(.vshuf_u32x4, v, try b.param(1)));
+        try testing.expectError(error.InvalidNeonOperands, b.v128(.vshuf_u32x4, v, try b.constU64(256)));
+    }
+    {
+        // Construct malformed IR directly and verify `validateFunc` rejects dynamic / >255 `vshuf_u32x4` immediates.
+        var b = try Builder.init(a, "bad_val", &.{ .ptr, .u64 }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p = try b.param(0);
+        const dyn = try b.param(1);
+        const v = try b.load128(.u8x16, p, 0);
+        const s = try b.v128(.vshuf_u32x4, v, try b.constU64(0x0e));
+        try b.store128(p, s, 0);
+        try b.ret(null);
+        var f = try b.finish();
+        defer f.deinit(a);
+        f.insts.items(.rhs)[s] = dyn;
+        try testing.expectError(error.TypeMismatch, ssa.validateFunc(a, &f, null));
+    }
+
+    const cpus = [_]CpuFeatures{
+        .{}, // baseline SSE2
+        .{ .ssse3 = true }, // SSSE3 only (legacy palignr + pshufd)
+        .{ .ssse3 = true, .sse4_1 = true, .avx = true, .avx2 = true }, // AVX2 (VEX vpalignr + vpshufd)
+        .{ .ssse3 = true, .sse4_1 = true, .avx = true, .avx2 = true, .avx512f = true, .avx512vl = true }, // EVEX no BW
+        .{
+            .ssse3 = true,
+            .sse4_1 = true,
+            .avx = true,
+            .avx2 = true,
+            .avx512f = true,
+            .avx512bw = true,
+            .avx512vl = true,
+        }, // EVEX + BW
+    };
+    for (cpus) |cpu| {
+        for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+            var m: ssa.Module = .{};
+            defer m.deinit(a);
+            var nop_fn = try Builder.init(a, "clobber", &.{}, .void);
+            defer nop_fn.deinit();
+            nop_fn.switchToBlock(try nop_fn.createBlock());
+            try nop_fn.ret(null);
+            const clobber_id = try m.addFunction(a, try nop_fn.finish());
+
+            var b = try Builder.init(a, "shuf_win_all", &.{ .ptr, .ptr }, .void);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const sp = try b.param(0);
+            const dp = try b.param(1);
+            var vs: [18]ssa.ValueId = undefined;
+            for (&vs, 0..) |*v, idx| v.* = try b.load128(.u8x16, sp, @intCast(idx * 16));
+            var sh: [18]ssa.ValueId = undefined;
+            for (&sh, 0..) |*s, idx| {
+                const imm: u64 = if (idx == 0) 0x0e else (@as(u64, idx * 17) & 0xff);
+                s.* = try b.v128(.vshuf_u32x4, vs[idx], try b.constU64(imm));
+            }
+            var acc = try b.window(sh[0], sh[1], 4);
+            acc = try b.window(acc, acc, 8);
+            for (2..18) |idx| {
+                acc = try b.window(acc, sh[idx], @intCast((idx % 15) + 1));
+            }
+            try b.store128(dp, acc, 0);
+            try b.ret(null);
+            const fn_id = try m.addFunction(a, try b.finish());
+
+            // Spilled operands live across a call.
+            var sb = try Builder.init(a, "shuf_win_spill", &.{ .ptr, .ptr }, .void);
+            defer sb.deinit();
+            sb.switchToBlock(try sb.createBlock());
+            const ssp = try sb.param(0);
+            const sdp = try sb.param(1);
+            const sv0 = try sb.load128(.u8x16, ssp, 0);
+            const sv1 = try sb.load128(.u8x16, ssp, 16);
+            _ = try sb.call(clobber_id, .void, &.{});
+            const s0 = try sb.v128(.vshuf_u32x4, sv0, try sb.constU64(0xb1));
+            const s1 = try sb.window(s0, sv1, 4);
+            try sb.store128(sdp, s1, 0);
+            try sb.ret(null);
+            _ = try m.addFunction(a, try sb.finish());
+
+            var compiled = try x.compileModuleFor(a, &m, mode, cpu);
+            defer compiled.deinit(a);
+            const counts = try scanShuffleWindowInsns(compiled.functionBytes(fn_id));
+            if (cpu.avx) {
+                try testing.expectEqual(@as(usize, 0), counts.sse_palignr);
+                try testing.expectEqual(@as(usize, 0), counts.sse_pshufd);
+                try testing.expectEqual(@as(usize, 0), counts.sse2_psrldq);
+                try expect(counts.vex_vpshufd > 0 or counts.evex_vpshufd_hi > 0);
+                if (cpu.avx512vl) {
+                    try expect(counts.evex_vpshufd_hi > 0);
+                    if (cpu.avx512bw) {
+                        try expect(counts.evex_vpalignr_hi > 0);
+                    } else {
+                        try testing.expectEqual(@as(usize, 0), counts.evex_vpalignr);
+                        try expect(counts.vex_vpalignr > 0);
+                    }
+                } else {
+                    try expect(counts.vex_vpalignr > 0);
+                }
+            } else if (cpu.ssse3) {
+                try expect(counts.sse_palignr > 0);
+                try expect(counts.sse_pshufd > 0);
+                try testing.expectEqual(@as(usize, 0), counts.sse2_psrldq);
+            } else {
+                try expect(counts.sse_pshufd > 0);
+                try expect(counts.sse2_psrldq > 0);
+                try testing.expectEqual(@as(usize, 0), counts.sse_palignr);
+            }
+        }
+    }
+}
+
+test "x86 vwindow palignr/vpalignr catches swapped lo/hi operands in regalloc_check" {
+    const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
+    const x86_decode = @import("../x86_64/regalloc_decode.zig");
+    const regalloc_check = @import("../regalloc_check.zig");
+
+    for ([_]CpuFeatures{ .{ .ssse3 = true }, .{ .ssse3 = true, .avx = true } }) |cpu| {
+        const SwapWitness = struct {
+            w: x86_decode.Witness = .{ .see = see },
+            caught: bool = false,
+
+            fn see(w: *x86_decode.Witness, in: regalloc_check.Input, isa: x86_decode.Decoder) void {
+                const self: *@This() = @fieldParentPtr("w", w);
+                const Mut = struct {
+                    base: x86_decode.Decoder,
+
+                    pub fn decode(d: @This(), pos: u32) ?regalloc_check.Step {
+                        var s = d.base.decode(pos) orelse return null;
+                        if (s.order == .arith and s.a >= regalloc_check.FP and s.b >= regalloc_check.FP) {
+                            mem.swap(u8, &s.a, &s.b);
+                        }
+                        return s;
+                    }
+                };
+                var arena = std.heap.ArenaAllocator.init(a);
+                defer arena.deinit();
+                const res = regalloc_check.For(Mut).prove(arena.allocator(), in, .{ .base = isa });
+                if (res == error.WrongAllocation) self.caught = true;
+            }
+        };
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try Builder.init(a, "win_swap", &.{ .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const sp = try b.param(0);
+        const dp = try b.param(1);
+        const v0 = try b.load128(.u8x16, sp, 0);
+        const v1 = try b.load128(.u8x16, sp, 16);
+        try b.store128(dp, try b.window(v0, v1, 4), 0);
+        try b.ret(null);
+        _ = try m.addFunction(a, try b.finish());
+
+        var sw: SwapWitness = .{};
+        x86_decode.witness = &sw.w;
+        defer x86_decode.witness = null;
+        var compiled = try x.compileModuleFor(a, &m, .native, cpu);
+        compiled.deinit(a);
+        try expect(sw.caught);
+    }
+}
+
+test "x86 vshuf_u32x4 and vwindow live JIT execution matches reference semantics" {
+    const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
+    const builtin = @import("builtin");
+    if (comptime builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux) return;
+
+    const host = CpuFeatures.native();
+    const shuf_imms = [_]u8{ 0x00, 0x0e, 0x1b, 0x4e, 0xb1, 0xe4, 0xee, 0xff };
+    const win_bys = [_]u4{ 1, 4, 8, 12, 15 };
+    var exec_cpus_buf: [3]CpuFeatures = undefined;
+    var n_cpus: usize = 0;
+    exec_cpus_buf[n_cpus] = .{};
+    n_cpus += 1;
+    if (host.ssse3) {
+        exec_cpus_buf[n_cpus] = .{ .ssse3 = true };
+        n_cpus += 1;
+    }
+    if (host.avx) {
+        exec_cpus_buf[n_cpus] = host;
+        n_cpus += 1;
+    }
+
+    const in_x = [2]u64{ 0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908 };
+    const in_y = [2]u64{ 0x1716_1514_1312_1110, 0x1f1e_1d1c_1b1a_1918 };
+    for (exec_cpus_buf[0..n_cpus]) |cpu| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try Builder.init(a, "exec_shuf_win", &.{ .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const px = try b.param(0);
+        const py = try b.param(1);
+        const po = try b.param(2);
+        const vx = try b.load128(.u8x16, px, 0);
+        const vy = try b.load128(.u8x16, py, 0);
+        var off: u32 = 0;
+        for (shuf_imms) |imm| {
+            const r = try b.v128(.vshuf_u32x4, vx, try b.constU64(imm));
+            try b.store128(po, r, off);
+            off += 16;
+        }
+        for (win_bys) |by| {
+            const r = try b.window(vx, vy, by);
+            try b.store128(po, r, off);
+            off += 16;
+        }
+        try b.store128(po, try b.window(vx, vx, 4), off);
+        try b.ret(null);
+        const exec_id = try m.addFunction(a, try b.finish());
+
+        var compiled = try x.compileModuleFor(a, &m, .native, cpu);
+        defer compiled.deinit(a);
+        var arena = try JitArena.load(a, &compiled);
+        defer arena.deinit();
+        const run = try arena.getFn(*const fn ([*]const u8, [*]const u8, [*]u8) callconv(.c) void, exec_id);
+
+        var out_buf: [(shuf_imms.len + win_bys.len + 1) * 16]u8 align(16) = @splat(0);
+        run(mem.asBytes(&in_x), mem.asBytes(&in_y), &out_buf);
+        var slot: usize = 0;
+        for (shuf_imms) |imm| {
+            const want = ssa.meaning.packet(ssa.VectorOp.vshuf_u32x4.encode(), in_x, .{ imm, 0 }).?;
+            try testing.expectEqualSlices(u8, mem.asBytes(&want), out_buf[slot .. slot + 16]);
+            slot += 16;
+        }
+        for (win_bys) |by| {
+            const aux = (ssa.VectorOp.Turn{ .width = 16, .by = by }).encode(.vwindow);
+            const want = ssa.meaning.packet(aux, in_x, in_y).?;
+            try testing.expectEqualSlices(u8, mem.asBytes(&want), out_buf[slot .. slot + 16]);
+            slot += 16;
+        }
+        const self_aux = (ssa.VectorOp.Turn{ .width = 16, .by = 4 }).encode(.vwindow);
+        const want_self = ssa.meaning.packet(self_aux, in_x, in_x).?;
+        try testing.expectEqualSlices(u8, mem.asBytes(&want_self), out_buf[slot .. slot + 16]);
     }
 }

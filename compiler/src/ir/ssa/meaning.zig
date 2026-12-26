@@ -260,6 +260,17 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
             const by: @Vector(8, u4) = @splat(@intCast(y[0]));
             break :blk .{ @bitCast(@as(@Vector(8, u8), @truncate(split(u16, x) >> by))), 0 };
         },
+        .vshuf_u32x4 => if (y[0] > 255) null else blk: {
+            const in_lanes: [4]u32 = @bitCast(x);
+            const imm: u8 = @intCast(y[0]);
+            const out_lanes: [4]u32 = .{
+                in_lanes[imm & 3],
+                in_lanes[(imm >> 2) & 3],
+                in_lanes[(imm >> 4) & 3],
+                in_lanes[(imm >> 6) & 3],
+            };
+            break :blk @bitCast(out_lanes);
+        },
         .vwords => .{ x[0], y[0] },
         .vword0 => .{ x[0], 0 },
         .vword1 => .{ x[1], 0 },

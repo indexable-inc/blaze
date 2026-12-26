@@ -527,7 +527,12 @@ fn around(
         in.params[0] = try b.select(.u64, in.params[1], in.params[0], in.params[2]);
     }
     const v = if (vector) |lanes| blk: {
-        const second = if (lanes == .shrn) try b.constU64(4) else if (lanes.binary()) try in.p(1) else ssa.NONE;
+        const second = if (lanes.hasConstArg())
+            try b.constU64(if (lanes == .shrn) 4 else 0x0e)
+        else if (lanes.binary())
+            try in.p(1)
+        else
+            ssa.NONE;
         const to = if (lanes.vectorResult()) try in.p(2) else ssa.NONE;
         const out = if (lanes.immediate()) turned: {
             if (lanes == .vwindow) {

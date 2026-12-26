@@ -523,6 +523,8 @@ pub const VectorOp = enum(u8) {
     vmul_u8x16,
     /// The 16 bytes that begin `by` bytes into the first input, with the second behind it. The width is 16.
     vwindow,
+    /// Four 32-bit lanes picked from the first input by the 2-bit indices in the low byte of the second operand.
+    vshuf_u32x4,
     /// Add double lanes zero and one in that order.
     vsum_f64x2,
     /// Pack two 128-bit vectors into a 256-bit vector (`(lo, hi, dst256)`).
@@ -739,12 +741,26 @@ pub const VectorOp = enum(u8) {
         } else byte;
     }
 
+    /// Whether the second operand is a scalar compile-time immediate (`shrn`, `vshuf_u32x4`).
+    pub fn hasConstArg(self: VectorOp) bool {
+        return self == .shrn or self == .vshuf_u32x4;
+    }
+
+    /// Whether `v` is in range for a compile-time immediate operand (`shrn`: 1..8, `vshuf_u32x4`: 0..255).
+    pub fn validConstArg(self: VectorOp, v: u64) bool {
+        return switch (self) {
+            .shrn => v >= 1 and v <= 8,
+            .vshuf_u32x4 => v <= 255,
+            else => false,
+        };
+    }
+
     /// Whether operand `i` is a scalar. Every other operand is a vector.
     pub fn scalarInput(self: VectorOp, i: usize) bool {
         if (self.sources()) |n| return i == n;
         return switch (self) {
             .splat, .vsplat64, .vsplat32, .viota64 => i == 0,
-            .shrn => i == 1,
+            .shrn, .vshuf_u32x4 => i == 1,
             .vwords => true,
             else => false,
         };
@@ -869,6 +885,7 @@ pub const VectorOp = enum(u8) {
             .max,
             .min,
             .shrn,
+            .vshuf_u32x4,
             .tbl,
             .sum,
             .pmax,
@@ -986,6 +1003,7 @@ pub const VectorOp = enum(u8) {
             .max,
             .min,
             .shrn,
+            .vshuf_u32x4,
             .sum,
             .pmax,
             .rev16,
@@ -1045,12 +1063,19 @@ pub const VectorOp = enum(u8) {
         const at = raw & 0xff;
         if (raw & ~@as(u32, 0xffff) != base or at >= @typeInfo(VectorOp).@"enum".field_names.len) return null;
         const op: VectorOp = @fromBackingInt(@intCast(at));
-        return if (op.immediate() == (turn(raw) != null) and (op.immediate() or (raw >> 8) & 0x7f == 0)) op else null;
+        if (op.immediate()) {
+            const t = turn(raw) orelse return null;
+            if (op == .vwindow and t.width != 16) return null;
+            return op;
+        }
+        return if ((raw >> 8) & 0x7f == 0) op else null;
     }
 
     pub fn arity(self: VectorOp) u32 {
         if (self.sources()) |n| return n + 2;
-        return 1 + @as(u32, @intFromBool(self.binary() or self == .shrn)) + @as(u32, @intFromBool(self.vectorResult()));
+        return 1 +
+            @as(u32, @intFromBool(self.binary() or self.hasConstArg())) +
+            @as(u32, @intFromBool(self.vectorResult()));
     }
 
     pub fn resultType(self: VectorOp) IrType {
@@ -1100,6 +1125,7 @@ pub const VectorOp = enum(u8) {
             .max,
             .min,
             .shrn,
+            .vshuf_u32x4,
             .sum,
             .rev16,
             .vload128,
@@ -1150,6 +1176,7 @@ pub const VectorOp = enum(u8) {
             .or_,
             .xor,
             .tbl,
+            .vshuf_u32x4,
             .pmax,
             .rev16,
             .vload128,

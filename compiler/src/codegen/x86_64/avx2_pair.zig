@@ -1557,7 +1557,7 @@ fn countVectorUses(a: Allocator, an: *const Analyzer) ![]u32 {
             .v128 => {
                 uses[l] += 1;
                 if (ssa.VectorOp.decode(f.insts.items(.aux)[i])) |vop| {
-                    if (vop.binary() or vop == .shrn) uses[r] += 1;
+                    if (vop.binary() or vop.hasConstArg()) uses[r] += 1;
                 }
             },
             .encoded => for (f.callArgsOf(@intCast(i))) |v| {
