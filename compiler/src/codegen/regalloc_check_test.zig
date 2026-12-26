@@ -459,7 +459,7 @@ const Flipper = struct {
                 self.tried += 1;
                 var fault: proof.Fault = .{};
                 if (proof.run(self.a, bad, &fault)) |_| {
-                    if (@import("aarch64/tests/peephole.zig").harmless(word, @intCast(bit))) continue;
+                    if (@import("aarch64/tests/peephole_check.zig").harmless(word, @intCast(bit))) continue;
                     self.passed += 1;
                     debug.print("word {d} 0x{x} passed as 0x{x}\n", .{ k, word, words[k] });
                 } else |err| if (err != error.WrongPeephole) return err;

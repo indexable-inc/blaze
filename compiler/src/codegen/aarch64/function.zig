@@ -28,6 +28,7 @@ const mir = @import("../mfunc.zig");
 const selection = @import("selection.zig");
 const arithmetic = @import("arithmetic.zig");
 const emit = @import("emit.zig");
+const peephole = @import("peephole.zig");
 const dstRegOr = emit.dstRegOr;
 const emitFuelCheck = emit.emitFuelCheck;
 const emitImm64 = emit.emitImm64;
@@ -45,7 +46,6 @@ const DomInfo = ssa.DomInfo;
 const opt = @import("../../ir/opt.zig");
 const ArrayListUnmanaged = std.ArrayListUnmanaged;
 const assert = std.debug.assert;
-const math = std.math;
 
 fn emitPrecompiled(
     allocator: Allocator,
@@ -299,7 +299,7 @@ const Emitter = struct {
                 const a = try emitLoadFromLoc(e.allocator, e.code, e.func, e.mode, locs[lhss[i]], SCR0);
                 const lo = dstRegOr(dst, SCR0);
                 const b = locs[rhss[i]];
-                const small: ?u12 = if (b.tag == .remat) math.cast(u12, e.func.constValueAt(b.val)) else null;
+                const small: ?u12 = if (b.tag == .remat) std.math.cast(u12, e.func.constValueAt(b.val)) else null;
                 if (small) |c| {
                     try e.code.append(e.allocator, if (sub) enc.subsImm(lo, a, c) else enc.addsImm(lo, a, c, false));
                 } else {
@@ -942,7 +942,7 @@ const Emitter = struct {
         const placed = if (trace) |t| t.loops != null else false;
         const cuts: []u32 = if (check.on or placed) try e.scratch.alloc(u32, e.code.items.len) else &.{};
         if (e.cold.len != 0) @import("branch.zig").hintCold(e.cold, e.code.items, e.branch_patches.items);
-        const relocations: @import("peephole.zig").Patches = .{
+        const relocations: peephole.Patches = .{
             .last_use = e.last_use.items,
             .calls = e.call_patches.items,
             .functions = e.fn_addr_patches.items,
@@ -953,7 +953,7 @@ const Emitter = struct {
             .cuts = cuts,
             .literals = &e.literals,
         };
-        e.code.items.len = try @import("peephole.zig").optimize(e.scratch, e.code.items, .strict, relocations);
+        e.code.items.len = try peephole.optimize(e.scratch, e.code.items, .strict, relocations);
         const patches = if (check.on) try check.relocations(e.scratch, relocations) else {};
         if (check.on) try check.peephole_check.prove(e.scratch, .{
             .old = .{ .words = old, .patches = proved.patches, .landings = old_landings },
@@ -977,9 +977,9 @@ const Emitter = struct {
         var k = before.len;
         while (k != 0) {
             k -= 1;
-            // A word that the peephole took out or drew into another one has no place. The next one that is left has.
+            // A word that a rewrite moved or took along has no place. The next one that has one stands for it.
             var at = before[k];
-            while (at < cuts.len and cuts[at] == math.maxInt(u32)) at += 1;
+            while (at < cuts.len and cuts[at] == NONE) at += 1;
             starts[k] = if (at < cuts.len) @min(cuts[at], starts[k + 1]) else starts[k + 1];
         }
         var out: std.Io.Writer.Allocating = .init(t.arena.allocator());
@@ -1100,8 +1100,8 @@ pub fn compileFunction(
     // Leave room for all four pairs, including the signed offset of the last store.
     const saved_bytes = 8 * @sizeOf(f64);
     const last_pair = allocation.outgoing_bytes + allocation.vectorsAt() + saved_bytes - 2 * @sizeOf(f64);
-    const extra = if (mode == .native and last_pair <= @sizeOf(f64) * @as(u32, math.maxInt(i7)) and
-        allocation.frame_size <= math.maxInt(u24) - saved_bytes)
+    const extra = if (mode == .native and last_pair <= @sizeOf(f64) * @as(u32, std.math.maxInt(i7)) and
+        allocation.frame_size <= std.math.maxInt(u24) - saved_bytes)
         @import("../regalloc.zig").savedInputs(&machine, func, allocation.use_count, split.plan.depth, &vectors)
     else
         0;
