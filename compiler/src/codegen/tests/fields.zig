@@ -183,7 +183,7 @@ const Generator = struct {
             },
             10 => if (g.r.uintLessThan(u32, 6) == 0) {
                 try g.setVector(try b.window(try g.vector(), try g.vector(), g.r.intRangeAtMost(u4, 1, 15)));
-            } else if (@import("builtin").cpu.arch == .aarch64 and g.r.uintLessThan(u32, 4) == 0)
+            } else if (g.r.uintLessThan(u32, 4) == 0)
                 try g.setVector(try shift(g))
             else if (g.r.boolean())
                 try g.setVector(try b.v128(

@@ -47,10 +47,18 @@ pub const Op = struct {
 
     /// Whether every step has an instruction, which a dry run finds out. Only the kinds that follow a recipe ask.
     pub fn formed(op: Op, ts: ty.Types, target: ssa.convention.Target) bool {
-        const m: registers.Machine = .{ .ts = ts, .b = null, .shifts = switch (target) {
-            .apple_arm64, .aapcs64 => true,
-            .sysv, .win64, .wasm32 => false,
-        } };
+        const m: registers.Machine = .{
+            .ts = ts,
+            .b = null,
+            .shifts = switch (target) {
+                .apple_arm64, .aapcs64, .sysv, .win64 => true,
+                .wasm32 => false,
+            },
+            .narrowing = switch (target) {
+                .apple_arm64, .aapcs64 => true,
+                .sysv, .win64, .wasm32 => false,
+            },
+        };
         op.dry(m) catch return false;
         return true;
     }
