@@ -2402,7 +2402,11 @@ pub fn Constraints(comptime Q: type) type {
                 if (s.thorough) try s.proveHiddenAuto(tr, t, depth);
                 return;
             }
-            if (try s.hasAutoImpl(tr, t)) return error.GapOutlives;
+            const erased = try s.ts.list(&.{.of(.ty, try s.erase(t))});
+            if (try s.auto().envShadows(try s.ts.traitGoal(tr, erased))) return error.GapOutlives;
+            if (try s.hasAutoImpl(tr, t)) {
+                return if (s.paid != null and try s.autoRefuted(tr, t)) {} else error.GapOutlives;
+            }
             switch (s.ts.get(t)) {
                 .tuple => |v| for (s.ts.items(v.elems)) |elem| {
                     try s.heldAutoTerm(tr, elem.term(), depth + 1, false);
@@ -2422,8 +2426,18 @@ pub fn Constraints(comptime Q: type) type {
                         }
                     }
                 },
-                else => return error.GapOutlives,
+                else => return if (s.paid != null and try s.autoRefuted(tr, t)) {} else error.GapOutlives,
             }
+        }
+
+        /// Whether `tr` is already refuted for `t` with erased lifetimes (so `sends` will report E0277).
+        fn autoRefuted(s: *S, tr: Def, t: T) !bool {
+            const snap = s.table.snapshot();
+            defer s.table.rollback(snap);
+            var solver = Solver.init(s.q, &s.table, s.cache, s.erased_env);
+            solver.ts = s.ts;
+            const goal = try s.ts.traitGoal(tr, try s.ts.list(&.{.of(.ty, try s.erase(t))}));
+            return (try solver.prove(goal)).status == .no;
         }
 
         /// Whether `tr` has any matching or ambiguous explicit impl for `t`.

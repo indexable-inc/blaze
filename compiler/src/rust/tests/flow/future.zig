@@ -1119,6 +1119,153 @@ test "rust.flow deep async chains, combinators, sequential awaits and recursive 
     try @import("../flow.zig").sources(false, rows.items);
 }
 
+const hrtb_items =
+    \\ trait Source:Send+'static{type Item:Send+'static; fn next(&mut self)->impl Future<Output=Self::Item>+Send;}
+    \\ struct Wrap<'a,L:Source>(&'a L::Item);
+    \\ trait Maker<A>{type Out; type Fut:Future<Output=Self::Out>; fn call(&mut self,a:A)->Self::Fut;}
+    \\ trait SendFut:Future+Send{}
+    \\ struct Runner<L,M,S>{l:L,m:M,s:fn()->S}
+    \\ fn spawn<F:Future+Send+'static>(_:F){}
+    \\ fn mk<T>()->T{loop{}}
+    \\ struct Pair<'a,'b>(N,fn(&'a u8)->&'a u8,fn(&'b u8)->&'b u8);
+    \\ struct FnWrap<F:?S>(N,F); fn mk_fn<'r>(_:&'r u8)->FnWrap<for<'b> fn(&'r u8,&'b u8)>{loop{}}
+    \\ struct Hold<M,A>(<M as Maker<A>>::Out) where M:Maker<A>;
+    \\ trait Tag<'a>{} struct Gate<T>(*const T); unsafe impl<T> Send for Gate<T> where for<'a> T:Tag<'a>{}
+    \\ trait Base<'a,'b>{} trait Sub<'a>:for<'b> Base<'a,'b>{}
+    \\ struct Gate2<T>(*const T); unsafe impl<T> Send for Gate2<T> where for<'a,'b> T:Base<'a,'b>{}
+    \\ struct Ck<X,Y>(X,Y); trait Sv{type V;} impl<X,T:'static> Sv for Ck<X,T>{type V=T;}
+    \\ struct Hc<X:Sv>(X::V); struct Owned(Hc<Ck<u8,&'static u8>>);
+    \\ async fn step<L:Source,M,S>(m:&mut M,io:L::Item)
+    \\ where M:for<'a> Maker<Wrap<'a,L>,Out=S>+Send+'static,
+    \\   for<'a> <M as Maker<Wrap<'a,L>>>::Fut:Send, S:Send+'static
+    \\ { let _=m.call(Wrap(&io)).await; }
+    \\ async fn run_one<L:Source,M,S>(mut r:Runner<L,M,S>)
+    \\ where M:for<'a> Maker<Wrap<'a,L>,Out=S>+Send+'static,
+    \\   for<'a> <M as Maker<Wrap<'a,L>>>::Fut:Send, S:Send+'static
+    \\ { let io=r.l.next().await; step::<L,M,S>(&mut r.m,io).await; }
+    \\ async fn run_stop<L:Source,M,S,F>(mut r:Runner<L,M,S>,sig:F)
+    \\ where M:for<'a> Maker<Wrap<'a,L>,Out=S>+Send+'static,
+    \\   for<'a> <M as Maker<Wrap<'a,L>>>::Fut:Send, S:Send+'static, F:Future<Output=()>+Send+'static
+    \\ { spawn(async move{sig.await;}); let io=r.l.next().await; step::<L,M,S>(&mut r.m,io).await; }
+;
+
+test "rust.flow higher-ranked bounds in scope prove coroutine Send" {
+    const base = tasks ++ kinds ++ hrtb_items;
+    const h = "where M:for<'a> Maker<Wrap<'a,L>,Out=S>+Send+'static, for<'a> <M as Maker<Wrap<'a,L>>>::Fut:";
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<L:Source,M,S>(r:Runner<L,M,S>) " ++ h ++ "Send, S:Send+'static " ++
+            "{spawn(async move{run_one(r).await})}" ++ base, 0 },
+        .{ "fn f<L:Source,M,S,F>(r:Runner<L,M,S>,sig:F) " ++ h ++
+            "Send, S:Send+'static, F:Future<Output=()>+Send+'static " ++
+            "{spawn(async move{run_stop(r,sig).await;})}" ++ base, 0 },
+        .{ "fn f<L:Source,M,S>(mut m:M,io:L::Item) " ++ h ++ "SendFut, S:Send+'static " ++
+            "{spawn(async move{let _=m.call(Wrap(&io)).await;})}" ++ base, 0 },
+        .{ "fn f<L:Source,M,S>(r:Runner<L,M,S>) " ++ h ++ "Send, S:Send+'static " ++
+            "{spawn(async move{let o=mk::<Owned>(); run_one(r).await; use_(o)})}" ++ base, 0 },
+        .{ "fn f() where for<'a,'b> Pair<'a,'b>:Send " ++
+            "{send(async{let a=1u8; let b=2u8; let p:Pair<'_,'_>=mk(); tick().await; use_((p,&a,&b))})}" ++ base, 0 },
+        .{ "fn f() where for<'a> FnWrap<for<'b> fn(&'a u8,&'b u8)>:Send " ++
+            "{send(async{let n=1u8; let w=mk_fn(&n); tick().await; use_(w)})}" ++ base, 0 },
+        .{ "fn f() where for<'a,'c,'d> FnWrap<&'d (dyn for<'b> Base<'a,'b>+'c)>:Send " ++
+            "{send(async{let n=1u8; let w:FnWrap<&(dyn for<'b> Base<'_,'b>+'_)>=mk(); " ++
+            "tick().await; use_((w,&n))})}" ++ base, 0 },
+        .{ "fn f<T>() where for<'a> T:Tag<'a> {send(async{let g=mk::<Gate<T>>(); tick().await; use_(g)})}" ++
+            base, 0 },
+        .{ "fn f<T>() where for<'a> T:Sub<'a> {send(async{let g=mk::<Gate2<T>>(); tick().await; use_(g)})}" ++
+            base, 0 },
+        .{ "fn f<L:Source,M,S>(io:L::Item) where M:for<'a> Maker<Wrap<'a,L>,Out=S>+Send+'static, S:Send+'static " ++
+            "{send(async move{let h:Hold<M,Wrap<'_,L>>=mk(); tick().await; use_((h,&io))})}" ++ base, 0 },
+        .{ "fn f<L:Source,M,S>(mut m:M,io:L::Item) where M:for<'a> Maker<Wrap<'a,L>,Out=S>+Send+'static, " ++
+            "S:Send+'static {spawn(async move{let _=m.call(Wrap(&io)).await;})}" ++ base, 277 },
+        .{ "fn f<L:Source,M,S>(io:L::Item) where M:for<'a> Maker<Wrap<'a,L>,Out=S>+Send+'static, S:'static " ++
+            "{send(async move{let h:Hold<M,Wrap<'_,L>>=mk(); tick().await; use_((h,&io))})}" ++ base, 277 },
+        .{ "fn f<L:Source,M,S>(mut m:M,io:L::Item) where M:Maker<Wrap<'static,L>,Out=S>+Send+'static, " ++
+            "<M as Maker<Wrap<'static,L>>>::Fut:Send, S:Send+'static " ++
+            "{spawn(async move{let _=m.call(Wrap(&io)).await;})}" ++ base, 597 },
+    });
+}
+
+test "rust.flow higher-ranked bounds reject lifetime-specific and shadowed cases" {
+    const extra =
+        \\ trait Has{type A;} struct PairT<'a,'b,T>(N,fn(&'a u8)->&'a u8,fn(&'b u8)->&'b u8,T);
+        \\ struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{}
+        \\ async fn run_mix<T>(a:T) { let n=1u8; let t=(a,N(1),&n); tick().await; use_(t) }
+        \\ async fn hold_op<'b,L:Source,M,S>(io:L::Item) where M:for<'a> Maker<Wrap<'a,L>>, M:Maker<Wrap<'b,L>,Out=S>
+        \\ { let h:Hold<M,Wrap<'_,L>>=mk(); tick().await; use_((h,&io)) }
+    ;
+    const base = tasks ++ kinds ++ hrtb_items ++ extra;
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'r>(x:Pair<'r,'r>) where for<'a> Pair<'a,'a>:Send {send(async move{tick().await; use_(x)})}" ++
+            base, 0 },
+        .{ "fn f(x:Pair<'static,'static>) where for<'a> Pair<'a,'a>:Send {send(async move{tick().await; use_(x)})}" ++
+            base, 0 },
+        .{ "fn f<'r1,'r2>(x:Pair<'r1,'r2>) where for<'a> Pair<'a,'a>:Send {send(async move{tick().await; use_(x)})}" ++
+            base, 1 },
+        .{ "fn f<'r>(x:Pair<'static,'r>) where for<'a> Pair<'a,'a>:Send {send(async move{tick().await; use_(x)})}" ++
+            base, 1 },
+        .{ "fn f<'r>(x:Pair<'r,'static>) where for<'a> Pair<'a,'a>:Send {send(async move{tick().await; use_(x)})}" ++
+            base, 1 },
+        .{ "fn f<'b,'r1,'r2>(x:Pair<'r1,'r2>) where for<'a> Pair<'a,'b>:Send " ++
+            "{send(async move{tick().await; use_(x)})}" ++ base, 1 },
+        .{ "fn f<'b,'c,L:Source,M,S>(x:<M as Maker<Wrap<'c,L>>>::Fut) " ++
+            "where M:for<'a> Maker<Wrap<'a,L>,Out=S>, <M as Maker<Wrap<'b,L>>>::Fut:Send " ++
+            "{send(async move{tick().await; use_(x)})}" ++ base, 1 },
+        .{ "fn f<'r>(b:Bs<'r>) {send(async move{run_mix(b).await})}" ++ base, 1 },
+        .{ "fn f(b:Bs<'static>) {send(async move{run_mix(b).await})}" ++ base, 277 },
+        .{ "fn f(d:V) {let _=async move{let n=1u8; let r:&'static u8=&n; tick().await; use_(r)}; " ++
+            "use_(d); use_(d)}" ++ base, 382 },
+    });
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const markers = @import("../flow.zig").markers;
+    const reject_cases = .{
+        "fn f<'b,L:Source,M,S>(mut m:M,io:L::Item) where M:for<'a> Maker<Wrap<'a,L>,Out=S>+Send+'static, " ++
+            "<M as Maker<Wrap<'b,L>>>::Fut:Send, S:Send+'static " ++
+            "{send(async move{let _=m.call(Wrap(&io)).await;})}" ++ base ++ markers,
+        "fn f() where for<'a> Pair<'a,'a>:Send " ++
+            "{send(async{let a=1u8; let b=2u8; let p:Pair<'_,'_>=mk(); tick().await; use_((p,&a,&b))})}" ++
+            base ++ markers,
+        "fn f<'b>() where for<'a> Pair<'a,'b>:Send " ++
+            "{send(async{let a=1u8; let b=2u8; let p:Pair<'_,'_>=mk(); tick().await; use_((p,&a,&b))})}" ++
+            base ++ markers,
+        "fn f<'b,T:Has<A=u8>>() where PairT<'b,'b,T::A>:Send " ++
+            "{send(async{let a=1u8; let b=2u8; let p:PairT<'_,'_,u8>=mk(); tick().await; use_((p,&a,&b))})}" ++
+            base ++ markers,
+        "fn f<'b,T:Has<A=u8>>() where PairT<'b,'b,u8>:Send " ++
+            "{send(async{let a=1u8; let b=2u8; let p:PairT<'_,'_,T::A>=mk(); tick().await; use_((p,&a,&b))})}" ++
+            base ++ markers,
+        "fn f<'b,L:Source,M,S>(io:L::Item) where M:for<'a> Maker<Wrap<'a,L>>, M:Maker<Wrap<'b,L>,Out=S>, S:Send " ++
+            "{send(hold_op::<'b,L,M,S>(io))}" ++ base ++ markers,
+    };
+    inline for (reject_cases) |src| {
+        const res = try @import("../flow.zig").single(a, src);
+        try testing.expectError(error.GapOutlives, res.out);
+    }
+    var multi_src: ArrayList(u8) = .empty;
+    const limit = ty.nesting_limit;
+    try multi_src.appendSlice(a, try fmt.allocPrint(a, "#![recursion_limit=\"{d}\"] ", .{limit + 44}));
+    try multi_src.appendSlice(
+        a,
+        "fn f<'b>() where for<'a> Pair<'a,'b>:Send {" ++
+            "let _=async{let n=1u8; let r:&'static u8=&n; tick().await; use_(r)}; " ++
+            "let _=async{send(wrap_bs(hold_bs()))}; " ++
+            "send(async{let a=1u8; let b=2u8; let p:Pair<'_,'_>=mk(); tick().await; use_((p,&a,&b))})" ++
+            "} async fn hold_bs(){let n=1u8; let b=Bs(&n); tick().await; use_(b)} " ++
+            "fn wrap_bs<T>(_:T)->W0<T>{loop{}} ",
+    );
+    for (0..limit + 1) |i| {
+        if (i == limit) {
+            try multi_src.appendSlice(a, try fmt.allocPrint(a, "struct W{d}<T>(T); ", .{limit}));
+        } else {
+            try multi_src.appendSlice(a, try fmt.allocPrint(a, "struct W{d}<T>(W{d}<T>); ", .{ i, i + 1 }));
+        }
+    }
+    try multi_src.appendSlice(a, base ++ markers);
+    const multi_child = try @import("../flow.zig").single(a, multi_src.items);
+    try testing.expectError(error.GapRegionDepth, multi_child.out);
+}
+
 const calls =
     \\ #[lang="async_fn_once"] #[rustc_paren_sugar] trait AsyncFnOnce<A>{#[lang="call_once_future"] type CallOnceFuture:Future<Output=Self::Output>; #[lang="async_fn_once_output"] type Output; fn async_call_once(self,a:A)->Self::CallOnceFuture;}
     \\ #[lang="async_fn_mut"] #[rustc_paren_sugar] trait AsyncFnMut<A>:AsyncFnOnce<A>{#[lang="call_ref_future"] type CallRefFuture<'a>:Future<Output=Self::Output> where Self:'a; fn async_call_mut(&mut self,a:A)->Self::CallRefFuture<'_>;}

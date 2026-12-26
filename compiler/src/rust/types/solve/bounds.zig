@@ -230,6 +230,8 @@ fn valued(solver: anytype, t: *Term) anyerror!bool {
     return r.status == .yes or r.status == .ambiguous;
 }
 
+pub const max_binder_regions = 256;
+
 // Keep both binders closed until a matching goal is probed. Parent
 // regions follow the supertrait's own regions in the combined binder.
 pub fn implied(ts: ty.Types, parent: @FieldType(ty.Kind, "is_trait"), sup: Term) !Term {
@@ -239,7 +241,7 @@ pub fn implied(ts: ty.Types, parent: @FieldType(ty.Kind, "is_trait"), sup: Term)
     if (parent.regions == 0) return fold.subst(ts, try ts.make(k), parent.args);
     switch (k) {
         inline .is_trait, .is_projection => |*p| {
-            var buf: [256]ty.Arg = undefined;
+            var buf: [max_binder_regions]ty.Arg = undefined;
             if (parent.regions > buf.len or p.regions > buf.len - parent.regions) return error.BinderOverflow;
             var args = parent.args;
             if (p.regions != 0) {
