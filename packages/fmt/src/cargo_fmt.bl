@@ -7,9 +7,9 @@
 // Inspired by Paul Woolcock's cargo-fmt (https://github.com/pwoolcoc/cargo-fmt/).
 
 use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
-use core::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -25,11 +25,7 @@ const fn is_nightly() -> bool {
     }
 }
 
-const MESSAGE_FORMATS: &str = if is_nightly() {
-    "short|json|human"
-} else {
-    "short|human"
-};
+const MESSAGE_FORMATS: &str = if is_nightly() { "short|json|human" } else { "short|human" };
 
 #[derive(Default)]
 pub struct Opts {
@@ -115,7 +111,9 @@ fn parse_opts(args: Vec<String>) -> Parsed {
             return Parsed::Error(format!("unexpected argument '{arg}' found"));
         }
         let mut value = |what: &str| {
-            attached.take().map(str::to_owned)
+            attached
+                .take()
+                .map(str::to_owned)
                 .or_else(|| args.next_if(|a| !is_flag(a)))
                 .ok_or_else(|| format!("a value is required for '{what}' but none was supplied"))
         };
@@ -210,8 +208,7 @@ fn execute(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
     if opts.version {
         return crate::cli::main(vec![String::from("--version")], alloc);
     }
-    let separator = opts.rustfmt_options.iter().position(|s| s == "--")
-        .unwrap_or(opts.rustfmt_options.len());
+    let separator = opts.rustfmt_options.iter().position(|s| s == "--").unwrap_or(opts.rustfmt_options.len());
     let strategy = CargoFmtStrategy::from_opts(&opts);
     let mut rustfmt_args = opts.rustfmt_options;
     // Inject options before rustfmt's own --. After it, even --check is a filename.
@@ -223,8 +220,7 @@ fn execute(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
         }
     }
     if let Some(message_format) = opts.message_format {
-        if let Err(msg) = convert_message_format_to_rustfmt_args(&message_format, &mut rustfmt_args)
-        {
+        if let Err(msg) = convert_message_format_to_rustfmt_args(&message_format, &mut rustfmt_args) {
             print_usage_to_stderr(&msg);
             return FAILURE;
         }
@@ -237,9 +233,7 @@ fn execute(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
     });
     rustfmt_args.extend(positional);
     if direct {
-        return crate::cli::grouped(
-            rustfmt_args, crate::cli::Sources::Direct, verbosity == Verbosity::Quiet, alloc,
-        );
+        return crate::cli::grouped(rustfmt_args, crate::cli::Sources::Direct, verbosity == Verbosity::Quiet, alloc);
     }
     if opts.manifest_path.as_ref().is_some_and(|path| !Path::new(path).ends_with("Cargo.toml")) {
         print_usage_to_stderr("the manifest-path must be a path to a Cargo.toml file");
@@ -255,10 +249,7 @@ fn execute(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
     }
 }
 
-fn convert_message_format_to_rustfmt_args(
-    message_format: &str,
-    rustfmt_args: &mut Vec<String>,
-) -> Result<(), String> {
+fn convert_message_format_to_rustfmt_args(message_format: &str, rustfmt_args: &mut Vec<String>) -> Result<(), String> {
     let mut contains_emit_mode = false;
     let mut contains_check = false;
     let mut contains_list_files = false;
@@ -282,19 +273,13 @@ fn convert_message_format_to_rustfmt_args(
         }
         "json" => {
             if !is_nightly() {
-                return Err(String::from(
-                    "--message-format json is only supported in nightly builds",
-                ));
+                return Err(String::from("--message-format json is only supported in nightly builds"));
             }
             if contains_emit_mode {
-                return Err(String::from(
-                    "cannot include --emit arg when --message-format is set to json",
-                ));
+                return Err(String::from("cannot include --emit arg when --message-format is set to json"));
             }
             if contains_check {
-                return Err(String::from(
-                    "cannot include --check arg when --message-format is set to json",
-                ));
+                return Err(String::from("cannot include --check arg when --message-format is set to json"));
             }
             rustfmt_args.push(String::from("--emit"));
             rustfmt_args.push(String::from("json"));
@@ -413,26 +398,14 @@ fn get_targets(
 
     match *strategy {
         CargoFmtStrategy::Root => get_targets_root_only(&manifest, &mut targets, alloc)?,
-        CargoFmtStrategy::All => {
-            get_all_targets(manifest, &mut targets, alloc)?
-        }
-        CargoFmtStrategy::Some(ref hitlist) => {
-            get_targets_with_hitlist(&manifest, hitlist, &mut targets, alloc)?
-        }
+        CargoFmtStrategy::All => get_all_targets(manifest, &mut targets, alloc)?,
+        CargoFmtStrategy::Some(ref hitlist) => get_targets_with_hitlist(&manifest, hitlist, &mut targets, alloc)?,
     }
 
-    if targets.is_empty() {
-        Err(io::Error::other("Failed to find targets".to_owned()))
-    } else {
-        Ok(targets)
-    }
+    if targets.is_empty() { Err(io::Error::other("Failed to find targets".to_owned())) } else { Ok(targets) }
 }
 
-fn get_targets_root_only(
-    manifest: &Path,
-    targets: &mut BTreeSet<Target>,
-    alloc: Alloc<'_>,
-) -> Result<(), io::Error> {
+fn get_targets_root_only(manifest: &Path, targets: &mut BTreeSet<Target>, alloc: Alloc<'_>) -> Result<(), io::Error> {
     let (root, packages) = workspace::read(manifest, alloc).map_err(io::Error::other)?;
     let in_workspace_root = canonical_input(&root.join("Cargo.toml"))? == manifest;
 
@@ -445,11 +418,7 @@ fn get_targets_root_only(
     Ok(())
 }
 
-fn get_all_targets(
-    manifest: PathBuf,
-    targets: &mut BTreeSet<Target>,
-    alloc: Alloc<'_>,
-) -> Result<(), io::Error> {
+fn get_all_targets(manifest: PathBuf, targets: &mut BTreeSet<Target>, alloc: Alloc<'_>) -> Result<(), io::Error> {
     // Names are local aliases. Canonical manifests identify dependencies across
     // workspaces, including cycles through symlinks. Process each workspace once.
     let mut visited = HashSet::new();
@@ -501,12 +470,7 @@ fn get_targets_with_hitlist(
     Ok(())
 }
 
-fn run_rustfmt(
-    targets: BTreeSet<Target>,
-    fmt_args: Vec<String>,
-    verbosity: Verbosity,
-    alloc: Alloc<'_>,
-) -> i32 {
+fn run_rustfmt(targets: BTreeSet<Target>, fmt_args: Vec<String>, verbosity: Verbosity, alloc: Alloc<'_>) -> i32 {
     let mut groups = BTreeMap::new();
     for target in targets {
         if verbosity == Verbosity::Verbose {
@@ -521,7 +485,5 @@ fn run_rustfmt(
         };
         groups.entry(Some(target.edition)).or_insert_with(Vec::new).push(path);
     }
-    crate::cli::grouped(
-        fmt_args, crate::cli::Sources::Workspace(groups), verbosity == Verbosity::Quiet, alloc,
-    )
+    crate::cli::grouped(fmt_args, crate::cli::Sources::Workspace(groups), verbosity == Verbosity::Quiet, alloc)
 }

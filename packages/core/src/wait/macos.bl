@@ -90,10 +90,7 @@ fn timebase() -> io::Result<(u32, u32)> {
     let got = unsafe { mach_timebase_info(&mut base) };
     if got != 0 || base.numer == 0 || base.denom == 0 {
         // alloc: an error.
-        return Err(io::Error::other(format!(
-            "mach_timebase_info returned {got} with {}/{}",
-            base.numer, base.denom
-        )));
+        return Err(io::Error::other(format!("mach_timebase_info returned {got} with {}/{}", base.numer, base.denom)));
     }
     TIMEBASE.store((u64::from(base.numer) << 32) | u64::from(base.denom), Ordering::Relaxed);
     Ok((base.numer, base.denom))
@@ -111,9 +108,7 @@ pub(crate) fn process_age() -> io::Result<Duration> {
     let mut info = core::mem::MaybeUninit::<thread::rusage_info_v4>::zeroed();
     // SAFETY: the flavour says the buffer is a `rusage_info_v4`, which `info` is, for the
     // kernel to fill; this process's own id needs no right.
-    let got = unsafe {
-        thread::proc_pid_rusage(thread::getpid(), thread::RUSAGE_INFO_V4, info.as_mut_ptr().cast())
-    };
+    let got = unsafe { thread::proc_pid_rusage(thread::getpid(), thread::RUSAGE_INFO_V4, info.as_mut_ptr().cast()) };
     if got != 0 {
         let error = io::Error::last_os_error();
         // alloc: an error.
@@ -209,14 +204,7 @@ fn address_once(word: &AtomicU32, expected: u32, left: Option<Duration>) -> io::
             // SAFETY: `word` is alive and aligned for the call, which only reads it; the thread
             // blocks until a wake of the address, a signal or `at`.
             unsafe {
-                os_sync_wait_on_address_with_deadline(
-                    addr,
-                    value,
-                    WORD,
-                    PRIVATE,
-                    OS_CLOCK_MACH_ABSOLUTE_TIME,
-                    at,
-                )
+                os_sync_wait_on_address_with_deadline(addr, value, WORD, PRIVATE, OS_CLOCK_MACH_ABSOLUTE_TIME, at)
             }
         }
         // wakes: the parker's `unpark` or a lock's release, an `os_sync_wake_by_address_*` of
@@ -235,12 +223,11 @@ fn address_once(word: &AtomicU32, expected: u32, left: Option<Duration>) -> io::
         // The header's two transient returns under low memory (the kernel could not allocate,
         // or could not page the word in to read it; the word is a live reference, so `EFAULT`
         // is never a bad address): waited for again.
-        Some(code) if code == i32::from(Errno::NoMem.raw()) || code == i32::from(Errno::Fault.raw()) => Ok(Once::Spurious),
+        Some(code) if code == i32::from(Errno::NoMem.raw()) || code == i32::from(Errno::Fault.raw()) => {
+            Ok(Once::Spurious)
+        }
         // alloc: an error.
-        Some(_) | None => Err(io::Error::new(
-            error.kind(),
-            format!("os_sync_wait_on_address_with_deadline: {error}"),
-        )),
+        Some(_) | None => Err(io::Error::new(error.kind(), format!("os_sync_wait_on_address_with_deadline: {error}"))),
     }
 }
 
@@ -288,12 +275,13 @@ pub(crate) fn wait_shared(
             Some(code) if code == i32::from(Errno::Intr.raw()) => Ok(Once::Interrupted),
             Some(code) if code == i32::from(Errno::TimedOut.raw()) => Ok(Once::TimedOut),
             // The header's transient returns under low memory: waited for again.
-            Some(code) if code == i32::from(Errno::NoMem.raw()) || code == i32::from(Errno::Fault.raw()) => Ok(Once::Spurious),
+            Some(code) if code == i32::from(Errno::NoMem.raw()) || code == i32::from(Errno::Fault.raw()) => {
+                Ok(Once::Spurious)
+            }
             // alloc: an error.
-            Some(_) | None => Err(io::Error::new(
-                error.kind(),
-                format!("os_sync_wait_on_address_with_deadline, shared: {error}"),
-            )),
+            Some(_) | None => {
+                Err(io::Error::new(error.kind(), format!("os_sync_wait_on_address_with_deadline, shared: {error}")))
+            }
         }
     })
 }
@@ -327,8 +315,7 @@ pub(crate) unsafe fn kevent(
     deadline: Option<Deadline>,
     clock: &impl Clock,
 ) -> Result<Waited<usize>, WaitError> {
-    let too_many =
-        || WaitError::io(what, io::Error::new(io::ErrorKind::InvalidInput, "too many kevents"));
+    let too_many = || WaitError::io(what, io::Error::new(io::ErrorKind::InvalidInput, "too many kevents"));
     c_int::try_from(nchanges).map_err(|_| too_many())?;
     c_int::try_from(room).map_err(|_| too_many())?;
     let mut nchanges = nchanges;
@@ -378,11 +365,7 @@ unsafe fn kevent_once(
 /// Sleeps until `deadline` on `clock`. Each call is a `mach_wait_until` to what is left on
 /// `clock` from Mach's now, an absolute time the kernel holds, so an interrupted sleep sleeps
 /// again for only what is left.
-pub fn sleep_until(
-    what: &'static str,
-    deadline: Deadline,
-    clock: &impl Clock,
-) -> Result<(), WaitError> {
+pub fn sleep_until(what: &'static str, deadline: Deadline, clock: &impl Clock) -> Result<(), WaitError> {
     let waited = until(what, clock, Some(deadline), |left| -> io::Result<Once<Infallible>> {
         let at = mach_after(left.unwrap_or_default())?;
         // SAFETY: blocks this thread until `at`; no memory is passed.
@@ -402,7 +385,10 @@ pub fn sleep_until(
 #[cfg(test)]
 mod tests {
     use crate::ok;
-    use blaze_sys::{Errno, posix::thread::{RTLD_DEFAULT, symbol}};
+    use blaze_sys::{
+        Errno,
+        posix::thread::{RTLD_DEFAULT, symbol},
+    };
     use std::{
         sync::{Arc, atomic::Ordering},
         time::Duration,
@@ -422,10 +408,7 @@ mod tests {
         for name in [c"mach_wait_until", c"mach_absolute_time", c"mach_timebase_info"] {
             // SAFETY: RTLD_DEFAULT is the loader's handle for every loaded image.
             let found = unsafe { symbol(RTLD_DEFAULT, name) };
-            assert!(
-                found.is_some(),
-                "{name:?} is gone from this macOS: wait::sleep_until needs it"
-            );
+            assert!(found.is_some(), "{name:?} is gone from this macOS: wait::sleep_until needs it");
         }
     }
 
@@ -511,7 +494,8 @@ mod tests {
         let clock = Monotonic::new();
         let word = AtomicU32::new(parking::NOTIFIED);
         let deadline = Deadline::after(clock.now(), Duration::from_secs(60));
-        let waited = ok(Addresses.wait("a test's wait on a moved word", &word, parking::PARKED, Some(deadline), &clock));
+        let waited =
+            ok(Addresses.wait("a test's wait on a moved word", &word, parking::PARKED, Some(deadline), &clock));
         assert_eq!(waited, Waited::Ready(()));
         assert!(clock.now() < Duration::from_secs(20), "it waited for its deadline");
     }
@@ -540,9 +524,9 @@ mod tests {
                 let word = word.clone();
                 move || {
                     let clock = Monotonic::new();
-                    let deadline =
-                        limited.then(|| Deadline::after(clock.now(), Duration::from_secs(120)));
-                    let waited = ok(Addresses.wait("a test's wait for a wake", &word, parking::PARKED, deadline, &clock));
+                    let deadline = limited.then(|| Deadline::after(clock.now(), Duration::from_secs(120)));
+                    let waited =
+                        ok(Addresses.wait("a test's wait for a wake", &word, parking::PARKED, deadline, &clock));
                     (waited, clock.now())
                 }
             });

@@ -34,11 +34,7 @@ pub struct DustLimits {
 
 impl DustLimits {
     /// Fast interactive limits tuned for live `ll` folder-size streaming (~150k entries cap).
-    pub const INTERACTIVE: Self = Self {
-        max_entries: 150_000,
-        max_depth: 32,
-        max_queued_dirs: 32_768,
-    };
+    pub const INTERACTIVE: Self = Self { max_entries: 150_000, max_depth: 32, max_queued_dirs: 32_768 };
 }
 
 /// Kind of filesystem entry reported by the driver for a directory read.
@@ -127,10 +123,8 @@ impl DustMachine {
     /// Start a scan rooted at `root_path`. Use the same allocator for all steps.
     /// Paths longer than 128 KiB are skipped and mark the result capped.
     /// Dropping the guard also releases any unread paths after cancellation.
-    pub fn new_in<'a>(
-        root_path: &str,
-        limits: DustLimits,
-    ) -> LinearGuard<Self, impl FnOnce(Self) + 'a> using alloc: Alloc<'a> {
+    pub fn new_in<'a>(root_path: &str, limits: DustLimits) -> LinearGuard<Self, impl FnOnce(Self) + 'a>
+    using alloc: Alloc<'a> {
         let machine = Self {
             limits,
             queue: Vec::new(),
@@ -175,10 +169,7 @@ impl DustMachine {
             self.progress.done = true;
             return DustNeed::Done(self.progress);
         };
-        DustNeed::ReadDir {
-            path: cur.path.as_str(),
-            depth: cur.depth,
-        }
+        DustNeed::ReadDir { path: cur.path.as_str(), depth: cur.depth }
     }
 
     /// Feed one entry discovered inside the currently active directory.
@@ -385,9 +376,7 @@ pub fn recency_heat(age_secs: u64) -> f32 {
 
 /// Format `bytes` in IEC binary units (`8 B`, `44.9 KiB`, `43.9 MiB`, `2.1 GiB`, `1.4 TiB`) into `alloc`.
 /// Returns an empty string if the allocator refuses the result.
-pub fn format_iec_bytes_in<'a>(
-    bytes: u64,
-) -> LinearGuard<String, impl FnOnce(String) + 'a> using alloc: Alloc<'a> {
+pub fn format_iec_bytes_in<'a>(bytes: u64) -> LinearGuard<String, impl FnOnce(String) + 'a> using alloc: Alloc<'a> {
     use core::fmt::Write as _;
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * 1024;
@@ -496,11 +485,7 @@ mod tests {
     #[test]
     fn sans_io_dust_respects_entry_cap() {
         with alloc = blaze_own::testing::heap().alloc() {
-            let limits = DustLimits {
-                max_entries: 2,
-                max_depth: 4,
-                max_queued_dirs: 16,
-            };
+            let limits = DustLimits { max_entries: 2, max_depth: 4, max_queued_dirs: 16 };
             let mut m = DustMachine::new_in("/huge", limits);
             assert!(matches!(m.next_need(), DustNeed::ReadDir { .. }));
             assert!(m.feed_entry(DirEntryMeta {
@@ -540,10 +525,7 @@ mod tests {
     #[test]
     fn visits_include_duplicates_and_special_files() {
         with alloc = blaze_own::testing::heap().alloc() {
-            let mut m = DustMachine::new_in(".", DustLimits {
-                max_entries: 3,
-                ..DustLimits::INTERACTIVE
-            });
+            let mut m = DustMachine::new_in(".", DustLimits { max_entries: 3, ..DustLimits::INTERACTIVE });
             let file = DirEntryMeta {
                 name: "first",
                 kind: EntryKind::File,
@@ -596,11 +578,7 @@ mod tests {
                 (".. ", 1, 1, cfg!(windows)),
                 ("alias.", 1, 1, cfg!(windows)),
             ] {
-                let mut m = DustMachine::new_in(".", DustLimits {
-                    max_entries: 8,
-                    max_depth,
-                    max_queued_dirs,
-                });
+                let mut m = DustMachine::new_in(".", DustLimits { max_entries: 8, max_depth, max_queued_dirs });
                 assert!(matches!(m.next_need(), DustNeed::ReadDir { .. }));
                 assert!(m.feed_entry(DirEntryMeta {
                     name,

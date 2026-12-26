@@ -52,10 +52,9 @@ pub use conn::{Chunk, Chunks, Connection, Datagrams, RecvStream, SendStream, Str
 pub use endpoint::Endpoint;
 pub use types::{
     ApplicationClose, Buffer, CloseReason, ClosedStream, ConnectError, ConnectionClose, ConnectionError,
-    ConnectionEvent, ConnectionHandle, ConnectionId, ConnectionRefused, DEFAULT_CID_LEN,
-    DatagramEvent, Dir, EndpointEvent, Event, FinishError, Incoming, MAX_CID_LEN,
-    MAX_CLOSE_REASON_LEN, ReadError, SendDatagramError, SessionTicket, Side, StreamEvent, StreamId, Transmit,
-    TransportError, TransportErrorCode, WriteError,
+    ConnectionEvent, ConnectionHandle, ConnectionId, ConnectionRefused, DEFAULT_CID_LEN, DatagramEvent, Dir,
+    EndpointEvent, Event, FinishError, Incoming, MAX_CID_LEN, MAX_CLOSE_REASON_LEN, ReadError, SendDatagramError,
+    SessionTicket, Side, StreamEvent, StreamId, Transmit, TransportError, TransportErrorCode, WriteError,
 };
 pub use varint::{VARINT_MAX, VarInt, VarIntBoundsExceeded};
 pub use wire::{LongPacketType, QUIC_VERSION_1, TransportParams};

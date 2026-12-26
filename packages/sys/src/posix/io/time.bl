@@ -311,8 +311,19 @@ const _: () = {
 #[cfg(target_os = "macos")]
 impl Tm {
     /// All zero, the zone null: what `localtime_r` fills.
-    pub const ZERO: Tm =
-        Tm { sec: 0, min: 0, hour: 0, mday: 0, mon: 0, year: 0, wday: 0, yday: 0, isdst: 0, gmtoff: 0, zone: core::ptr::null() };
+    pub const ZERO: Tm = Tm {
+        sec: 0,
+        min: 0,
+        hour: 0,
+        mday: 0,
+        mon: 0,
+        year: 0,
+        wday: 0,
+        yday: 0,
+        isdst: 0,
+        gmtoff: 0,
+        zone: core::ptr::null(),
+    };
 }
 
 /// `localtime_r`: `at` (seconds since 1970, UTC) as the local time of the system's time zone.

@@ -86,10 +86,8 @@ pub fn probe_dir_caps(dir_path: &str) -> Result<FsCaps, FsProbeError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let mut path_buf = [0u8; PROBE_PATH_BUF_BYTES];
-        let sys_path =
-            blaze_sys::Path::in_buffer(dir_path.as_bytes(), &mut path_buf).map_err(map_errno)?;
-        let flags = blaze_sys::posix::io::OpenFlags::DIRECTORY
-            | blaze_sys::posix::io::OpenFlags::CLOSE_ON_EXEC;
+        let sys_path = blaze_sys::Path::in_buffer(dir_path.as_bytes(), &mut path_buf).map_err(map_errno)?;
+        let flags = blaze_sys::posix::io::OpenFlags::DIRECTORY | blaze_sys::posix::io::OpenFlags::CLOSE_ON_EXEC;
         let owned = blaze_sys::posix::io::open(sys_path, flags, 0).map_err(map_errno)?;
         probe_fd_caps(owned.fd())
     }
@@ -104,18 +102,13 @@ pub fn probe_dir_caps(dir_path: &str) -> Result<FsCaps, FsProbeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::opts::{
-        CopyPlan, CopyPolicy, DirScanPlan, FileLen, FsKind, SyncPlan,
-    };
+    use crate::opts::{CopyPlan, CopyPolicy, DirScanPlan, FileLen, FsKind, SyncPlan};
 
     #[test]
     fn probe_dir_caps_refuses_invalid_and_missing_paths() {
         assert_eq!(probe_dir_caps(""), Err(FsProbeError::InvalidPath));
         assert_eq!(probe_dir_caps("/tmp\0bad"), Err(FsProbeError::InvalidPath));
-        assert_eq!(
-            probe_dir_caps("/nonexistent-blaze-fs-opts-probe-dir-99999"),
-            Err(FsProbeError::NotFound)
-        );
+        assert_eq!(probe_dir_caps("/nonexistent-blaze-fs-opts-probe-dir-99999"), Err(FsProbeError::NotFound));
     }
 
     #[cfg(target_os = "macos")]
@@ -130,10 +123,7 @@ mod tests {
         assert!(caps.supports_preallocate());
         assert!(caps.supports_bulk_dir_scan());
         assert!(caps.supports_direct_io());
-        assert_eq!(
-            caps.plan_copy(FileLen(65536), CopyPolicy::RequireReflinkCow),
-            Ok(CopyPlan::ReflinkCow)
-        );
+        assert_eq!(caps.plan_copy(FileLen(65536), CopyPolicy::RequireReflinkCow), Ok(CopyPlan::ReflinkCow));
         assert_eq!(caps.plan_cow_commit_sync().phase1_data_pages, SyncPlan::BarrierOrdered);
         assert_eq!(caps.plan_cow_commit_sync().phase2_superblock, SyncPlan::FullDurable);
         assert!(matches!(caps.plan_dir_scan(), DirScanPlan::BulkAttr { .. }));

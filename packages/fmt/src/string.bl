@@ -28,15 +28,7 @@ pub(crate) struct StringFormat<'a> {
 
 impl<'a> StringFormat<'a> {
     pub(crate) fn new(shape: Shape, config: &'a Config) -> StringFormat<'a> {
-        StringFormat {
-            opener: "\"",
-            closer: "\"",
-            line_start: " ",
-            line_end: "\\",
-            shape,
-            trim_end: false,
-            config,
-        }
+        StringFormat { opener: "\"", closer: "\"", line_start: " ", line_end: "\\", shape, trim_end: false, config }
     }
 
     /// Returns the maximum number of graphemes that is possible on a line while taking the
@@ -44,12 +36,7 @@ impl<'a> StringFormat<'a> {
     ///
     /// If we cannot put at least a single character per line, the rewrite won't succeed.
     fn max_width_with_indent(&self) -> Option<usize> {
-        Some(
-            self.shape
-                .width
-                .checked_sub(self.opener.len() + self.line_end.len() + 1)?
-                + 1,
-        )
+        Some(self.shape.width.checked_sub(self.opener.len() + self.line_end.len() + 1)? + 1)
     }
 
     /// Like max_width_with_indent but the indentation is not subtracted.
@@ -60,11 +47,7 @@ impl<'a> StringFormat<'a> {
     }
 }
 
-pub(crate) fn rewrite_string<'a>(
-    orig: &str,
-    fmt: &StringFormat<'a>,
-    newline_max_chars: usize,
-) -> Option<String> {
+pub(crate) fn rewrite_string<'a>(orig: &str, fmt: &StringFormat<'a>, newline_max_chars: usize) -> Option<String> {
     let max_width_with_indent = fmt.max_width_with_indent()?;
     let max_width_without_indent = fmt.max_width_without_indent()?;
     let indent_with_newline = fmt.shape.indent.to_string_with_newline(fmt.config);
@@ -113,14 +96,7 @@ pub(crate) fn rewrite_string<'a>(
         }
 
         // The input starting at cur_start needs to be broken
-        let consumed = match break_string(
-            cur_max_width,
-            fmt.trim_end,
-            fmt.line_end,
-            remaining,
-            cur_start,
-            &urls,
-        )? {
+        let consumed = match break_string(cur_max_width, fmt.trim_end, fmt.line_end, remaining, cur_start, &urls)? {
             SnippetState::LineEnd(line, len) => {
                 result.push_str(&line);
                 result.push_str(fmt.line_end);
@@ -160,12 +136,7 @@ pub(crate) fn rewrite_string<'a>(
     }
 
     result.push_str(fmt.closer);
-    wrap_str(
-        result,
-        fmt.config.max_width(),
-        fmt.config.tab_spaces(),
-        fmt.shape,
-    )
+    wrap_str(result, fmt.config.max_width(), fmt.config.tab_spaces(), fmt.shape)
 }
 
 pub(crate) fn contains_url_scheme(s: &str) -> bool {
@@ -238,10 +209,8 @@ fn break_string(
         let prefix = input.get(..=index)?;
         // Take in any whitespaces to the left/right of `input[index]` while
         // preserving line feeds
-        let index_minus_ws = prefix
-            .iter()
-            .rposition(|grapheme| not_whitespace_except_line_feed(grapheme))
-            .unwrap_or(index);
+        let index_minus_ws =
+            prefix.iter().rposition(|grapheme| not_whitespace_except_line_feed(grapheme)).unwrap_or(index);
         // Take into account newlines occurring in input[0..=index], i.e., the possible next new
         // line. If there is one, then text after it could be rewritten in a way that the available
         // space is fully used.
@@ -320,10 +289,7 @@ fn break_string(
         return break_at(url.end.checked_sub(start)?.checked_sub(1)?);
     }
 
-    match input.get(..max_width_index_in_input)?
-        .iter()
-        .rposition(|grapheme| is_whitespace(grapheme))
-    {
+    match input.get(..max_width_index_in_input)?.iter().rposition(|grapheme| is_whitespace(grapheme)) {
         // Found a whitespace and what is on its left side is big enough.
         Some(index) if index >= MIN_STRING => break_at(index),
         // No whitespace found, try looking for a punctuation instead
@@ -357,8 +323,7 @@ fn is_valid_linebreak(input: &[&str], pos: usize) -> bool {
 }
 
 fn is_part_of_type(input: &[&str], pos: usize) -> bool {
-    input.get(pos..=pos + 1) == Some(&[":", ":"])
-        || input.get(pos.saturating_sub(1)..=pos) == Some(&[":", ":"])
+    input.get(pos..=pos + 1) == Some(&[":", ":"]) || input.get(pos.saturating_sub(1)..=pos) == Some(&[":", ":"])
 }
 
 fn is_new_line(grapheme: &str) -> bool {
@@ -374,15 +339,11 @@ fn is_whitespace(grapheme: &str) -> bool {
     // (form feed) are included here because the Rust language defines them
     // as whitespace, but is_ascii_whitespace excludes them.
 
-    grapheme
-        .chars()
-        .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C'))
+    grapheme.chars().all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C'))
 }
 
 fn is_punctuation(grapheme: &str) -> bool {
-    grapheme
-        .chars()
-        .all(blaze_unicode::is_other_punctuation)
+    grapheme.chars().all(blaze_unicode::is_other_punctuation)
 }
 
 fn graphemes_width(graphemes: &[&str]) -> usize {

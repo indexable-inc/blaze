@@ -66,11 +66,8 @@ pub fn set_status_flags(fd: Fd, flags: OpenFlags) -> Result<(), Errno> {
 /// libc::fcntl(fd, libc::F_GETFL) and libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK).
 pub fn set_nonblocking(fd: Fd, on: bool) -> Result<(), Errno> {
     let now = status_flags(fd)?;
-    let then = if on {
-        now.with(OpenFlags::NONBLOCK)
-    } else {
-        OpenFlags::from_bits(now.bits() & !OpenFlags::NONBLOCK.bits())
-    };
+    let then =
+        if on { now.with(OpenFlags::NONBLOCK) } else { OpenFlags::from_bits(now.bits() & !OpenFlags::NONBLOCK.bits()) };
     if then == now {
         return Ok(());
     }
@@ -185,14 +182,8 @@ pub unsafe fn ioctl(fd: Fd, request: c_ulong, arg_ptr: *mut c_void) -> Result<c_
     let request = u32::try_from(request).map_err(raw::invalid)?;
     // SAFETY: the command fits cmd exactly. The caller guarantees its device,
     // argument layout and buffer lifetimes, including asynchronous use.
-    let result = raw::check(unsafe {
-        raw::syscall3(
-            nr::IOCTL,
-            arg(fd),
-            raw::unsigned(request),
-            arg_ptr.expose_provenance(),
-        )
-    })?;
+    let result =
+        raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), raw::unsigned(request), arg_ptr.expose_provenance()) })?;
     // Drivers return signed long, while this interface returns int.
     c_int::try_from(isize::from_ne_bytes(result.to_ne_bytes())).map_err(raw::overflow)
 }
@@ -203,13 +194,9 @@ pub fn fionbio(fd: Fd, on: bool) -> Result<(), Errno> {
     let mut on = c_int::from(on);
     // SAFETY: `FIONBIO` reads one `int`, a live local, and keeps no pointer to it.
     raw::check(unsafe {
-        raw::syscall3(
-            nr::IOCTL,
-            arg(fd),
-            raw::word(FIONBIO),
-            core::ptr::addr_of_mut!(on).expose_provenance(),
-        )
-    }).map(|_| ())
+        raw::syscall3(nr::IOCTL, arg(fd), raw::word(FIONBIO), core::ptr::addr_of_mut!(on).expose_provenance())
+    })
+    .map(|_| ())
 }
 
 // ---- preadv ----
@@ -232,14 +219,7 @@ pub fn preadv(fd: Fd, into: &mut [IoSliceMut<'_>], at: u64) -> Result<usize, Err
     // each over live memory of its length the kernel writes at most that many bytes of;
     // nothing is kept after the call.
     raw::check(unsafe {
-        raw::syscall5(
-            nr::PREADV,
-            arg(fd),
-            into.as_mut_ptr().expose_provenance(),
-            usize::from(count.get()),
-            low,
-            high,
-        )
+        raw::syscall5(nr::PREADV, arg(fd), into.as_mut_ptr().expose_provenance(), usize::from(count.get()), low, high)
     })
 }
 
@@ -257,14 +237,7 @@ pub fn pwritev(fd: Fd, from: &[IoSlice<'_>], at: u64) -> Result<usize, Errno> {
     // SAFETY: `from` is `from.len()` live `struct iovec`s (`IoSlice` is laid out as one),
     // each over live memory of its length the kernel only reads; nothing is kept after the call.
     raw::check(unsafe {
-        raw::syscall5(
-            nr::PWRITEV,
-            arg(fd),
-            from.as_ptr().expose_provenance(),
-            usize::from(count.get()),
-            low,
-            high,
-        )
+        raw::syscall5(nr::PWRITEV, arg(fd), from.as_ptr().expose_provenance(), usize::from(count.get()), low, high)
     })
 }
 
@@ -300,15 +273,9 @@ pub fn fallocate(fd: Fd, flags: FallocateFlags, at: u64, len: u64) -> Result<(),
     // SAFETY: the call takes numbers and no memory; a 64-bit `loff_t` is one register on both
     // architectures.
     raw::check(unsafe {
-        raw::syscall4(
-            nr::FALLOCATE,
-            arg(fd),
-            raw::unsigned(flags.bits()),
-            raw::word(at),
-            raw::word(len),
-        )
+        raw::syscall4(nr::FALLOCATE, arg(fd), raw::unsigned(flags.bits()), raw::word(at), raw::word(len))
     })
-        .map(|_| ())
+    .map(|_| ())
 }
 
 // ---- memfd ----
@@ -403,14 +370,8 @@ impl MsyncFlags {
 pub unsafe fn msync(at: NonNull<u8>, len: usize, flags: MsyncFlags) -> Result<(), Errno> {
     // SAFETY: the kernel reads the page tables of the range and writes back its pages; the
     // caller answers for the range.
-    raw::check(unsafe {
-        raw::syscall3(
-            nr::MSYNC,
-            at.as_ptr().expose_provenance(),
-            len,
-            raw::unsigned(flags.bits()),
-        )
-    }).map(|_| ())
+    raw::check(unsafe { raw::syscall3(nr::MSYNC, at.as_ptr().expose_provenance(), len, raw::unsigned(flags.bits())) })
+        .map(|_| ())
 }
 
 /// `mincore`: which pages of `at..at + len` are resident, one byte a page into `held` (bit 0
@@ -425,11 +386,7 @@ pub unsafe fn mincore(at: NonNull<u8>, len: usize, held: &mut [u8]) -> Result<()
     // SAFETY: the kernel reads the page tables of the range and writes one byte a page into
     // `held`, which the caller sized; it keeps no pointer.
     raw::check(unsafe {
-        raw::syscall3(
-            nr::MINCORE,
-            at.as_ptr().expose_provenance(),
-            len,
-            held.as_mut_ptr().expose_provenance(),
-        )
-    }).map(|_| ())
+        raw::syscall3(nr::MINCORE, at.as_ptr().expose_provenance(), len, held.as_mut_ptr().expose_provenance())
+    })
+    .map(|_| ())
 }

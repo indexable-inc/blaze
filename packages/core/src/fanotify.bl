@@ -66,7 +66,10 @@ use std::{
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_mem::Tag as MemTag;
-use blaze_own::{blaze_int::{Cast, idx}, cap};
+use blaze_own::{
+    blaze_int::{Cast, idx},
+    cap,
+};
 use blaze_sys::{
     Errno, Fd, Path as SysPath,
     linux::{self, FileHandle},
@@ -304,8 +307,8 @@ impl<V: Copy> Dirs<V> {
                 at
             }
             at => {
-                let slot = self.entries.get_mut(idx(at))
-                    .ok_or_else(|| io::Error::other("invalid free directory slot"))?;
+                let slot =
+                    self.entries.get_mut(idx(at)).ok_or_else(|| io::Error::other("invalid free directory slot"))?;
                 self.free = slot.next;
                 *slot = entry;
                 at
@@ -431,12 +434,7 @@ impl Room {
 impl Fanotify {
     /// Watches `dir` under `root` and everything under it, into `room`'s tables.
     #[expect(unsafe_code, reason = "transfer the new fanotify descriptor into std's OwnedFd")]
-    pub(crate) fn new(
-        root: &Path,
-        dir: &FileName,
-        nonblocking: bool,
-        room: Option<Room>,
-    ) -> io::Result<Fanotify> {
+    pub(crate) fn new(root: &Path, dir: &FileName, nonblocking: bool, room: Option<Room>) -> io::Result<Fanotify> {
         let flags = linux::FanInit::CLASS_NOTIF
             | linux::FanInit::CLOSE_ON_EXEC
             | linux::FanInit::REPORT_DIR_FID
@@ -468,8 +466,7 @@ impl Fanotify {
             None => Room::new()?,
         };
         room.calls = 1;
-        canonical(root, &mut room.root)
-            .map_err(|error| named(&error, &format!("resolving {}", root.display())))?;
+        canonical(root, &mut room.root).map_err(|error| named(&error, &format!("resolving {}", root.display())))?;
         room.calls += 1;
         room.dir.clear();
         room.dir.push_str(dir.as_str());
@@ -484,18 +481,16 @@ impl Fanotify {
     /// mountinfo, whatever is under the watched directory (the module's floor).
     fn start(&mut self) -> io::Result<()> {
         let fanotify = self.fd.as_raw_fd();
-        let Room { root, dir, mounts, known, mountinfo, top, path, point, calls, .. } =
-            &mut self.room;
+        let Room { root, dir, mounts, known, mountinfo, top, path, point, calls, .. } = &mut self.room;
         // The watched directory, its file system marked first: a failure of its is the watch's.
         path.clear();
         join(path, root.as_os_str().as_bytes(), dir.as_bytes());
-        canonical(Path::new(OsStr::from_bytes(path)), top).map_err(|error| {
-            named(&error, &format!("resolving {}", String::from_utf8_lossy(path)))
-        })?;
+        canonical(Path::new(OsStr::from_bytes(path)), top)
+            .map_err(|error| named(&error, &format!("resolving {}", String::from_utf8_lossy(path))))?;
         *calls += 1;
         let c = c_path(path, top.as_os_str().as_bytes())?;
-        let opened = crate::raw::open_dir(c)
-            .map_err(|error| keep_eperm(error, &format!("opening {}", c.to_string_lossy())))?;
+        let opened =
+            crate::raw::open_dir(c).map_err(|error| keep_eperm(error, &format!("opening {}", c.to_string_lossy())))?;
         *calls += 1;
         let (fsid, handle) = mark(fanotify, mounts, c, opened, calls)?;
         known.insert(Key::of(&fsid, handle.handle_type, handle.bytes()).bytes(), (), dir)?;
@@ -506,9 +501,7 @@ impl Fanotify {
             point.clear();
             join(point, root.as_os_str().as_bytes(), above.as_bytes());
             let c = c_path(path, point)?;
-            let fsid = fsid_at(c).map_err(|error| {
-                named(&error, &format!("statfs of {}", c.to_string_lossy()))
-            })?;
+            let fsid = fsid_at(c).map_err(|error| named(&error, &format!("statfs of {}", c.to_string_lossy())))?;
             let handle = handle_at(c).map_err(|error| HandleProbe::Name.failure(error, c))?;
             *calls += 2;
             // One on a file system not marked sends nothing to place.
@@ -550,10 +543,7 @@ impl Fanotify {
                 // watch of this tree could name. Any other failure is the watch's.
                 Err(error) if gone(&error) => return Ok(()),
                 Err(error) => {
-                    let what = format!(
-                        "opening {}, mounted under the watched directory",
-                        c.to_string_lossy()
-                    );
+                    let what = format!("opening {}, mounted under the watched directory", c.to_string_lossy());
                     return Err(keep_eperm(error, &what));
                 }
             };
@@ -661,25 +651,16 @@ impl Fanotify {
     /// Where the directory of `handle` (whose [`Key`] is `key`) is now, its name relative to the
     /// root written to `rel`: outside the root, or a directory gone that was not learned at the
     /// start, is [`Kind::Outside`]. An error where it cannot be said.
-    fn resolve(
-        &mut self,
-        fsid: &[u8],
-        key: &[u8],
-        kind: i32,
-        handle: &[u8],
-        rel: &mut String,
-    ) -> io::Result<Kind> {
+    fn resolve(&mut self, fsid: &[u8], key: &[u8], kind: i32, handle: &[u8], rel: &mut String) -> io::Result<Kind> {
         let Room { root, dir, mounts, known, link, .. } = &mut self.room;
         let Some(mount) = mounts.iter().find(|it| it.fsid.as_slice() == fsid) else {
             return Ok(Kind::Outside);
         };
-        let found =
-            open_by_handle(mount.fd.as_raw_fd(), kind, handle).and_then(|fd| path_of(&fd, link));
+        let found = open_by_handle(mount.fd.as_raw_fd(), kind, handle).and_then(|fd| path_of(&fd, link));
         match found {
             Ok(len) => {
                 let path = link.get(..len).ok_or_else(|| io::Error::other("invalid readlink length"))?;
-                let Ok(under) = Path::new(OsStr::from_bytes(path)).strip_prefix(&*root)
-                else {
+                let Ok(under) = Path::new(OsStr::from_bytes(path)).strip_prefix(&*root) else {
                     return Ok(Kind::Outside);
                 };
                 push_lossy(rel, under.as_os_str().as_bytes());
@@ -692,10 +673,12 @@ impl Fanotify {
             // directory and those above it are learned at the start, so the end of the watched
             // directory is placed even where its parent went too. So a directory gone that was
             // never learned is dropped as outside, and its place is cached so (`place`).
-            Err(error) if matches!(
-                error.raw_os_error().and_then(|code| u16::try_from(code).ok()).map(Errno::from_raw),
-                Some(Errno::Stale | Errno::NoEnt)
-            ) => {
+            Err(error)
+                if matches!(
+                    error.raw_os_error().and_then(|code| u16::try_from(code).ok()).map(Errno::from_raw),
+                    Some(Errno::Stale | Errno::NoEnt)
+                ) =>
+            {
                 let Some(((), name)) = known.get(key) else {
                     GONE.fetch_add(1, Ordering::Relaxed);
                     return Ok(Kind::Outside);
@@ -719,8 +702,7 @@ fn mark<A: Allocator>(
     calls: &mut u32,
 ) -> io::Result<([u8; 8], FileHandle)> {
     let raw = opened.as_raw_fd();
-    let fsid = fsid(raw)
-        .map_err(|error| named(&error, &format!("statfs of {}", path.to_string_lossy())))?;
+    let fsid = fsid(raw).map_err(|error| named(&error, &format!("statfs of {}", path.to_string_lossy())))?;
     let handle = handle_of(raw).map_err(|error| HandleProbe::Name.failure(error, path))?;
     *calls += 2;
     if mounts.iter().any(|it| it.fsid == fsid) {
@@ -743,8 +725,7 @@ fn mark<A: Allocator>(
     // Opening a handle needs CAP_DAC_READ_SEARCH, which marking did not: asked here, once per
     // file system, so a process without it fails the start (and watches with inotify) rather
     // than fail each event.
-    open_by_handle(raw, handle.handle_type, handle.bytes())
-        .map_err(|error| HandleProbe::Open.failure(error, path))?;
+    open_by_handle(raw, handle.handle_type, handle.bytes()).map_err(|error| HandleProbe::Open.failure(error, path))?;
     *calls += 2;
     mounts.push(Mount { fsid, fd: opened });
     Ok((fsid, handle))
@@ -806,10 +787,7 @@ fn c_path<'a, A: Allocator>(into: &'a mut Vec<u8, A>, bytes: &[u8]) -> io::Resul
     into.extend_from_slice(bytes);
     into.push(0);
     CStr::from_bytes_with_nul(into.as_slice()).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{}: {error}", String::from_utf8_lossy(bytes)),
-        )
+        io::Error::new(io::ErrorKind::InvalidInput, format!("{}: {error}", String::from_utf8_lossy(bytes)))
     })
 }
 
@@ -860,10 +838,7 @@ fn mount_points<A: Allocator>(
         let Some(field) = line.split(|&it| it == b' ').nth(4) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "a line of /proc/self/mountinfo with no mount point: {}",
-                    String::from_utf8_lossy(line)
-                ),
+                format!("a line of /proc/self/mountinfo with no mount point: {}", String::from_utf8_lossy(line)),
             ));
         };
         point.clear();
@@ -931,9 +906,9 @@ fn parse<'a>(bytes: &'a [u8], mut each: impl FnMut(u64, Record<'a>)) -> bool {
     let mut lost = false;
     let mut remaining = bytes;
     while !remaining.is_empty() {
-        let Some(&[a, b, c, d, _, _, lo, hi, m0, m1, m2, m3, m4, m5, m6, m7, ..]) =
-            remaining.get(..METADATA)
-        else { return true };
+        let Some(&[a, b, c, d, _, _, lo, hi, m0, m1, m2, m3, m4, m5, m6, m7, ..]) = remaining.get(..METADATA) else {
+            return true
+        };
         let Ok(len) = usize::try_from(u32::from_ne_bytes([a, b, c, d])) else { return true };
         let metadata_len = usize::from(u16::from_ne_bytes([lo, hi]));
         let mask = u64::from_ne_bytes([m0, m1, m2, m3, m4, m5, m6, m7]);
@@ -1061,14 +1036,9 @@ fn name_to_handle(fd: Fd, path: SysPath<'_>, flags: linux::AtFlags) -> io::Resul
 /// The file of a handle, opened as a path only, against the file system of `mount`.
 #[expect(unsafe_code, reason = "transfer the open_by_handle_at descriptor into std's OwnedFd")]
 fn open_by_handle(mount: RawFd, kind: i32, bytes: &[u8]) -> io::Result<OwnedFd> {
-    let handle = FileHandle::new(kind, bytes)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let handle = FileHandle::new(kind, bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let opened = crate::raw::retry_intr(|| {
-        linux::open_by_handle_at(
-            Fd::new(mount),
-            &handle,
-            linux::OpenFlags::PATH.with(linux::OpenFlags::CLOSE_ON_EXEC),
-        )
+        linux::open_by_handle_at(Fd::new(mount), &handle, linux::OpenFlags::PATH.with(linux::OpenFlags::CLOSE_ON_EXEC))
     })
     .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
     // SAFETY: `open_by_handle_at` returned a newly opened descriptor owned exclusively by `opened`.
@@ -1139,15 +1109,10 @@ mod tests {
     use blaze_sys::{Errno, Fd, Path as SysPath, linux};
 
     use super::{
-        CLOSE_WRITE, CREATE, DELETE, Dirs, Fanotify, INFO_DFID_NAME, Key, Kind, METADATA, MODIFY,
-        MOVED_TO, ONDIR, PLANT, Plant, Q_OVERFLOW, Record, Room, classify, is_under_bytes,
-        mount_points, parse,
+        CLOSE_WRITE, CREATE, DELETE, Dirs, Fanotify, INFO_DFID_NAME, Key, Kind, METADATA, MODIFY, MOVED_TO, ONDIR,
+        PLANT, Plant, Q_OVERFLOW, Record, Room, classify, is_under_bytes, mount_points, parse,
     };
-    use crate::{
-        Done, FileName,
-        ok, some,
-        wait::Clock as _,
-    };
+    use crate::{Done, FileName, ok, some, wait::Clock as _};
 
     fn event(mask: u64, info: &[u8]) -> Vec<u8> {
         let len = METADATA + info.len();
@@ -1195,26 +1160,8 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                (
-                    CREATE,
-                    Record {
-                        fsid: &fsid,
-                        key: file.bytes(),
-                        kind: 1,
-                        handle: &[9; 8],
-                        name: b"lib.rs"
-                    }
-                ),
-                (
-                    DELETE | ONDIR,
-                    Record {
-                        fsid: &fsid,
-                        key: dir.bytes(),
-                        kind: 1,
-                        handle: &[7; 12],
-                        name: b"sub"
-                    }
-                ),
+                (CREATE, Record { fsid: &fsid, key: file.bytes(), kind: 1, handle: &[9; 8], name: b"lib.rs" }),
+                (DELETE | ONDIR, Record { fsid: &fsid, key: dir.bytes(), kind: 1, handle: &[7; 12], name: b"sub" }),
             ]
         );
     }
@@ -1255,10 +1202,7 @@ mod tests {
                     }
                 }
                 assert_eq!(ours.len(), theirs.len());
-                assert_eq!(
-                    ours.get(key.bytes()),
-                    theirs.get(key.bytes()).map(|(at, name)| (*at, name.as_str()))
-                );
+                assert_eq!(ours.get(key.bytes()), theirs.get(key.bytes()).map(|(at, name)| (*at, name.as_str())));
             }
             for (key, (at, name)) in &theirs {
                 assert_eq!(ours.get(key), Some((*at, name.as_str())));
@@ -1304,10 +1248,7 @@ mod tests {
         let names: Vec<&str> = files.iter().map(FileName::as_str).collect();
         assert_eq!(names, ["src", "src/a/moved", "src/a/x.rs"]);
         assert_eq!(watch.room.seen.len(), 1);
-        assert_eq!(
-            watch.room.seen.get(Key::of(&fsid, 1, &under).bytes()),
-            Some((Kind::Outside, ""))
-        );
+        assert_eq!(watch.room.seen.get(Key::of(&fsid, 1, &under).bytes()), Some((Kind::Outside, "")));
         drop(watch);
         ok(std::fs::remove_dir_all(root));
     }
@@ -1342,13 +1283,9 @@ mod tests {
             points.push(ok(String::from_utf8(it.to_vec())));
             Ok(())
         }));
-        assert_eq!(
-            points,
-            ["/", "/root/my tree", "/root/my tree/sub\ttab\\x", "/root/my treeish", "/root/odd\\9"]
-        );
+        assert_eq!(points, ["/", "/root/my tree", "/root/my tree/sub\ttab\\x", "/root/my treeish", "/root/odd\\9"]);
         let top = b"/root/my tree";
-        let under: Vec<&String> =
-            points.iter().filter(|it| is_under_bytes(it.as_bytes(), top)).collect();
+        let under: Vec<&String> = points.iter().filter(|it| is_under_bytes(it.as_bytes(), top)).collect();
         assert_eq!(under, ["/root/my tree/sub\ttab\\x"]);
         assert!(is_under_bytes(b"/root", b"/") && !is_under_bytes(b"/", b"/"));
         let broken = mount_points(b"22 1 8:1 /\n", &mut point, |_| Ok(()));
@@ -1378,12 +1315,7 @@ mod tests {
         let deadline = crate::wait::Deadline::after(clock.now(), Duration::from_secs(10));
         while !heard.contains(until) && !deadline.passed(clock.now()) {
             let mut fds = [linux::PollFd::new(Fd::new(watch.raw()), linux::PollEvents::IN)];
-            let waited = ok(crate::wait::readable(
-                "a test's fanotify events",
-                &mut fds,
-                Some(deadline),
-                &clock,
-            ));
+            let waited = ok(crate::wait::readable("a test's fanotify events", &mut fds, Some(deadline), &clock));
             if matches!(waited, crate::wait::Waited::Deadline) {
                 break;
             }
@@ -1393,9 +1325,7 @@ mod tests {
                 Err(Errno::Again) => continue,
                 Err(error) => panic!("reading fanotify events: {error:?}"),
             };
-            let Done::Changed { files, .. } = watch.take(&buffer[..n]) else {
-                unreachable!()
-            };
+            let Done::Changed { files, .. } = watch.take(&buffer[..n]) else { unreachable!() };
             heard.extend(files);
         }
         assert!(heard.contains(until), "{until} never heard: {heard:?}");
@@ -1442,13 +1372,9 @@ mod tests {
             ok(std::fs::create_dir_all(root.join("src/sub")));
             let sub = ok(std::ffi::CString::new(root.join("src/sub").as_os_str().as_bytes()));
             let tmpfs = SysPath::new(c"tmpfs");
-            if let Err(error) = linux::task::mount(
-                Some(tmpfs),
-                SysPath::new(&sub),
-                Some(tmpfs),
-                linux::task::MountFlags::NONE,
-                None,
-            ) {
+            if let Err(error) =
+                linux::task::mount(Some(tmpfs), SysPath::new(&sub), Some(tmpfs), linux::task::MountFlags::NONE, None)
+            {
                 let error = io::Error::from_raw_os_error(i32::from(error.raw()));
                 eprintln!("skipped: mounting a tmpfs: {error}");
                 return None;
@@ -1458,16 +1384,14 @@ mod tests {
             let watch = Fanotify::new(&root, &src, true, None);
             PLANT.set(Plant::None);
             let unmount = || {
-                let unmounted =
-                    linux::task::umount2(SysPath::new(&sub), linux::task::UnmountFlags::DETACH);
+                let unmounted = linux::task::umount2(SysPath::new(&sub), linux::task::UnmountFlags::DETACH);
                 assert_eq!(unmounted.map_or(-1, |()| 0), 0);
             };
             let mut watch = match watch {
                 Ok(it) => it,
                 Err(error) => {
                     unmount();
-                    match super::use_inotify(&error) || error.kind() == io::ErrorKind::Unsupported
-                    {
+                    match super::use_inotify(&error) || error.kind() == io::ErrorKind::Unsupported {
                         // A kernel whose tmpfs has no fsid fanotify takes (before 6.7) cannot
                         // be marked, which fails the watch; said, and passed over here.
                         true => {

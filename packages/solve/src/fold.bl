@@ -134,7 +134,8 @@ impl<'a> TermMemo<'a> {
     fn grow(&mut self) -> Result<(), SolveError> {
         let cap = self.slots.len().checked_mul(2).ok_or(SolveError::Limit(Limit::Table))?.max(64);
         let alloc = self.alloc;
-        let slots = with alloc = alloc { cap::Vec::try_from_elem(MemoSlot::EMPTY, cap).map_err(SolveError::Allocation)? };
+        let slots =
+            with alloc = alloc { cap::Vec::try_from_elem(MemoSlot::EMPTY, cap).map_err(SolveError::Allocation)? };
         let old = core::mem::replace(self, Self { alloc, slots, gen_now: 1, len: 0 });
         let mask = cap - 1;
         for s in old.slots.iter() {
@@ -305,7 +306,12 @@ impl<'a> Scratch<'a> {
         self.masks.get(&(impl_, digest)).copied()
     }
 
-    pub(crate) fn keep_param_layout(&mut self, impl_: crate::term::Def, digest: u64, layout: (u64, u32)) -> Result<(), SolveError> {
+    pub(crate) fn keep_param_layout(
+        &mut self,
+        impl_: crate::term::Def,
+        digest: u64,
+        layout: (u64, u32),
+    ) -> Result<(), SolveError> {
         self.masks.try_reserve(1).map_err(SolveError::Allocation)?;
         self.masks.insert((impl_, digest), layout);
         Ok(())
@@ -338,21 +344,9 @@ pub(crate) fn child(c: Children, i: u32, get: impl Fn(List, u32) -> Ty) -> Ty {
     match c {
         Children::None => Ty::NONE,
         Children::One(a) => a,
-        Children::Two(a, b) => {
-            if i == 0 {
-                a
-            } else {
-                b
-            }
-        }
+        Children::Two(a, b) => if i == 0 { a } else { b },
         Children::List(l) => get(l, i),
-        Children::ListThen(l, t) => {
-            if i < l.len {
-                get(l, i)
-            } else {
-                t
-            }
-        }
+        Children::ListThen(l, t) => if i < l.len { get(l, i) } else { t },
     }
 }
 
@@ -394,11 +388,28 @@ pub fn rebuild<T: Tys>(tys: &mut T, k: TyKind, kids: &[Ty]) -> Result<Ty, SolveE
             let (&term, args) = kids.split_last().ok_or_else(malformed)?;
             TyKind::ExProj(d, tys.mk_list(args)?, term)
         }
-        TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
-        | TyKind::Str | TyKind::Never | TyKind::Foreign(_) | TyKind::Param(_) | TyKind::Placeholder(..)
-        | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Infer(_) | TyKind::Error | TyKind::ReStatic
-        | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..) | TyKind::RePlaceholder(..)
-        | TyKind::ConstValue(..) | TyKind::ConstParam(_) | TyKind::ExAuto(_) => k,
+        TyKind::Bool
+        | TyKind::Char
+        | TyKind::Int(_)
+        | TyKind::Uint(_)
+        | TyKind::Float(_)
+        | TyKind::Str
+        | TyKind::Never
+        | TyKind::Foreign(_)
+        | TyKind::Param(_)
+        | TyKind::Placeholder(..)
+        | TyKind::Bound(..)
+        | TyKind::Canonical(_)
+        | TyKind::Infer(_)
+        | TyKind::Error
+        | TyKind::ReStatic
+        | TyKind::ReParam(_)
+        | TyKind::ReErased
+        | TyKind::ReBound(..)
+        | TyKind::RePlaceholder(..)
+        | TyKind::ConstValue(..)
+        | TyKind::ConstParam(_)
+        | TyKind::ExAuto(_) => k,
     };
     tys.mk(k2)
 }
@@ -448,7 +459,9 @@ fn fold_walk<const RESOLVE: bool, T: Tys>(
 ) -> Result<Ty, SolveError> {
     let mut fuel = WalkFuel(MAX_WALK);
     fuel.charge(1)?;
-    with alloc = s.memo.alloc { s.stacks.work.try_push((root, 0, u32::MAX)).map_err(|e| SolveError::Allocation(e.why))?; }
+    with alloc = s.memo.alloc {
+        s.stacks.work.try_push((root, 0, u32::MAX)).map_err(|e| SolveError::Allocation(e.why))?;
+    }
     while s.stacks.work.len() > base_work {
         let (t, depth, state) = *s.stacks.work.last().ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
         if state == u32::MAX {
@@ -456,7 +469,9 @@ fn fold_walk<const RESOLVE: bool, T: Tys>(
                 let resolved = tys.shallow_resolve(t);
                 if let Some(result) = s.resolved.get(resolved, 0) {
                     s.stacks.work.pop();
-                    with alloc = s.memo.alloc { s.stacks.out.try_push(result).map_err(|e| SolveError::Allocation(e.why))?; }
+                    with alloc = s.memo.alloc {
+                        s.stacks.out.try_push(result).map_err(|e| SolveError::Allocation(e.why))?;
+                    }
                     continue;
                 }
                 resolved
@@ -465,7 +480,9 @@ fn fold_walk<const RESOLVE: bool, T: Tys>(
             };
             if let Some(r) = replace(tys, s, t, depth)? {
                 s.stacks.work.pop();
-                with alloc = s.memo.alloc { s.stacks.out.try_push(r).map_err(|e| SolveError::Allocation(e.why))?; }
+                with alloc = s.memo.alloc {
+                    s.stacks.out.try_push(r).map_err(|e| SolveError::Allocation(e.why))?;
+                }
                 continue;
             }
             let k = tys.kind(t);
@@ -474,7 +491,9 @@ fn fold_walk<const RESOLVE: bool, T: Tys>(
             fuel.charge(crate::index(n))?;
             if n == 0 {
                 s.stacks.work.pop();
-                with alloc = s.memo.alloc { s.stacks.out.try_push(t).map_err(|e| SolveError::Allocation(e.why))?; }
+                with alloc = s.memo.alloc {
+                    s.stacks.out.try_push(t).map_err(|e| SolveError::Allocation(e.why))?;
+                }
                 continue;
             }
             let start = crate::error::row(s.stacks.out.len())?;
@@ -483,7 +502,9 @@ fn fold_walk<const RESOLVE: bool, T: Tys>(
             let next_depth = child_depth(k, depth)?;
             for i in (0..n).rev() {
                 let ch = child(c, i, |l, j| tys.list_get(l, j));
-                with alloc = s.memo.alloc { s.stacks.work.try_push((ch, next_depth, u32::MAX)).map_err(|e| SolveError::Allocation(e.why))?; }
+                with alloc = s.memo.alloc {
+                    s.stacks.work.try_push((ch, next_depth, u32::MAX)).map_err(|e| SolveError::Allocation(e.why))?;
+                }
             }
         } else {
             s.stacks.work.pop();
@@ -491,11 +512,13 @@ fn fold_walk<const RESOLVE: bool, T: Tys>(
             let k = tys.kind(t);
             let c = children(k);
             let n = arity(c);
-            let kids = s.stacks.out.get(start..).filter(|tail| tail.len() == crate::index(n))
+            let kids = s
+                .stacks
+                .out
+                .get(start..)
+                .filter(|tail| tail.len() == crate::index(n))
                 .ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
-            let same = (0..n).zip(kids).all(|(i, &kid)| {
-                kid == child(c, i, |l, j| tys.list_get(l, j))
-            });
+            let same = (0..n).zip(kids).all(|(i, &kid)| kid == child(c, i, |l, j| tys.list_get(l, j)));
             let r = if same {
                 t
             } else if let TyKind::FnPtr(_, h) = k {
@@ -509,7 +532,9 @@ fn fold_walk<const RESOLVE: bool, T: Tys>(
             if RESOLVE {
                 s.resolved.insert(t, 0, r)?;
             }
-            with alloc = s.memo.alloc { s.stacks.out.try_push(r).map_err(|e| SolveError::Allocation(e.why))?; }
+            with alloc = s.memo.alloc {
+                s.stacks.out.try_push(r).map_err(|e| SolveError::Allocation(e.why))?;
+            }
         }
     }
     s.stacks.out.get(base_out).copied().ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))
@@ -528,7 +553,13 @@ pub struct Inst<'i> {
 /// The portable term `root` of `p` in the arena, its parameters instantiated by `inst`.
 /// A parameter past `inst` is `Malformed::Param` naming the caller's line.
 #[track_caller]
-pub fn import<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, p: Portable<'_>, root: Ty, inst: Inst<'_>) -> Result<Ty, SolveError> {
+pub fn import<T: Tys>(
+    tys: &mut T,
+    s: &mut Scratch<'_>,
+    p: Portable<'_>,
+    root: Ty,
+    inst: Inst<'_>,
+) -> Result<Ty, SolveError> {
     import_at(tys, s, p, root, inst, core::panic::Location::caller())
 }
 
@@ -563,7 +594,9 @@ struct ImportArgs<'i> {
 }
 
 fn import_args<'i, T: Tys>(
-    tys: &T, inst: Inst<'i>, ordered: &'i mut cap::Vec<Ty>,
+    tys: &T,
+    inst: Inst<'i>,
+    ordered: &'i mut cap::Vec<Ty>,
 ) -> Result<ImportArgs<'i>, SolveError> using alloc: Alloc<'_> {
     let args = inst.args;
     if args.len() > MAX_WALK {
@@ -603,20 +636,22 @@ fn import_zero_arity<T: Tys>(
     inst: ImportArgs<'_>,
     at: &'static core::panic::Location<'static>,
 ) -> Result<Ty, SolveError> {
-    let missing = |index, args| SolveError::Malformed(Malformed::Param {
-        index, args, at, goal: None, head: None,
-    });
+    let missing = |index, args| SolveError::Malformed(Malformed::Param { index, args, at, goal: None, head: None });
     if matches!(k, TyKind::FnPtr(..)) {
         // This path has no children. Even a nullary signature needs an output.
         return Err(SolveError::Malformed(Malformed::Pred { at, goal: None, asked_by: None }));
     }
     if let TyKind::Param(i) | TyKind::ConstParam(i) | TyKind::ReParam(i) = k {
         let slots = if is_region(k) { inst.regions } else { inst.values };
-        let arg = *slots.get(crate::index(i)).ok_or_else(|| missing(i, u32::try_from(slots.len()).unwrap_or(u32::MAX)))?;
+        let arg =
+            *slots.get(crate::index(i)).ok_or_else(|| missing(i, u32::try_from(slots.len()).unwrap_or(u32::MAX)))?;
         let actual = tys.kind(arg);
         if actual != TyKind::Error && argument_sort(actual) != argument_sort(k) {
             return Err(SolveError::Malformed(Malformed::Sort {
-                term: arg.0, met: argument_sort(actual), at, goal: None,
+                term: arg.0,
+                met: argument_sort(actual),
+                at,
+                goal: None,
             }));
         }
         return land(tys, s, arg, depth);
@@ -625,7 +660,10 @@ fn import_zero_arity<T: Tys>(
         if !inst.bound.is_empty() {
             if d == depth {
                 let index = if is_const(k) { x & !CONST_SLOT } else { x };
-                let arg = *inst.bound.get(crate::index(index)).ok_or_else(|| missing(index, u32::try_from(inst.bound.len()).unwrap_or(u32::MAX)))?;
+                let arg = *inst
+                    .bound
+                    .get(crate::index(index))
+                    .ok_or_else(|| missing(index, u32::try_from(inst.bound.len()).unwrap_or(u32::MAX)))?;
                 return land_slot(tys, s, arg, depth, k, at);
             }
             // Removing the enclosing binder moves outer variables one level closer.
@@ -672,9 +710,12 @@ pub fn import_at<T: Tys>(
     inst: Inst<'_>,
     at: &'static core::panic::Location<'static>,
 ) -> Result<Ty, SolveError> {
-    let k = *p.nodes.get(crate::index(root.0)).ok_or_else(|| SolveError::Malformed(Malformed::PortableIndex {
-        node: root.0, len: u32::try_from(p.nodes.len()).unwrap_or(u32::MAX),
-    }))?;
+    let k = *p.nodes.get(crate::index(root.0)).ok_or_else(|| {
+        SolveError::Malformed(Malformed::PortableIndex {
+            node: root.0,
+            len: u32::try_from(p.nodes.len()).unwrap_or(u32::MAX),
+        })
+    })?;
     let mut ordered = guard(cap::Vec::new(), s.memo.alloc);
     let inst = with alloc = s.memo.alloc { import_args(tys, inst, &mut ordered.0)? };
     if let Some(r) = import_leaf(tys, s, k, inst, at) {
@@ -732,7 +773,9 @@ fn import_slice_inner<T: Tys>(
 ) -> Result<(), SolveError> {
     let len = u32::try_from(p.nodes.len()).unwrap_or(u32::MAX);
     for (dst, &root) in out.iter_mut().zip(roots.iter()) {
-        let k = *p.nodes.get(crate::index(root.0))
+        let k = *p
+            .nodes
+            .get(crate::index(root.0))
             .ok_or(SolveError::Malformed(Malformed::PortableIndex { node: root.0, len }))?;
         if let Some(res) = import_leaf(tys, s, k, inst, at) {
             *dst = res?;
@@ -797,15 +840,20 @@ fn import_walk<T: Tys>(
     let base = s.stacks.work.len();
     let mut fuel = WalkFuel(MAX_WALK);
     fuel.charge(1)?;
-    with alloc = s.memo.alloc { s.stacks.work.try_push((root, 0, 0)).map_err(|e| SolveError::Allocation(e.why))?; }
+    with alloc = s.memo.alloc {
+        s.stacks.work.try_push((root, 0, 0)).map_err(|e| SolveError::Allocation(e.why))?;
+    }
     while s.stacks.work.len() > base {
         let (t, depth, exit) = s.stacks.work.pop().ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
         if exit == 0 && s.memo.get(t, depth).is_some() {
             continue;
         }
-        let k = *p.nodes.get(crate::index(t.0)).ok_or_else(|| SolveError::Malformed(Malformed::PortableIndex {
-            node: t.0, len: u32::try_from(p.nodes.len()).unwrap_or(u32::MAX),
-        }))?;
+        let k = *p.nodes.get(crate::index(t.0)).ok_or_else(|| {
+            SolveError::Malformed(Malformed::PortableIndex {
+                node: t.0,
+                len: u32::try_from(p.nodes.len()).unwrap_or(u32::MAX),
+            })
+        })?;
         let c = children(k);
         let n = arity(c);
         let next_depth = child_depth(k, depth)?;
@@ -827,7 +875,9 @@ fn import_walk<T: Tys>(
             // The exit also costs a step. Memo hits still require reading each edge.
             fuel.charge(1)?;
             fuel.charge(crate::index(n))?;
-            with alloc = s.memo.alloc { s.stacks.work.try_push((t, depth, 1)).map_err(|e| SolveError::Allocation(e.why))?; }
+            with alloc = s.memo.alloc {
+                s.stacks.work.try_push((t, depth, 1)).map_err(|e| SolveError::Allocation(e.why))?;
+            }
             for j in (0..n).rev() {
                 let ch = child(c, j, get);
                 if ch.0 >= t.0 {
@@ -835,7 +885,9 @@ fn import_walk<T: Tys>(
                     return Err(SolveError::Malformed(Malformed::PortableIndex { node: ch.0, len: t.0 }));
                 }
                 if s.memo.get(ch, next_depth).is_none() {
-                    with alloc = s.memo.alloc { s.stacks.work.try_push((ch, next_depth, 0)).map_err(|e| SolveError::Allocation(e.why))?; }
+                    with alloc = s.memo.alloc {
+                        s.stacks.work.try_push((ch, next_depth, 0)).map_err(|e| SolveError::Allocation(e.why))?;
+                    }
                 }
             }
             continue;
@@ -857,7 +909,9 @@ fn import_walk<T: Tys>(
         } else {
             s.stacks.kids.clear();
             for j in 0..n {
-                with alloc = s.memo.alloc { s.stacks.kids.try_push(memo_child(j)?).map_err(|e| SolveError::Allocation(e.why))?; }
+                with alloc = s.memo.alloc {
+                    s.stacks.kids.try_push(memo_child(j)?).map_err(|e| SolveError::Allocation(e.why))?;
+                }
             }
             rebuild(tys, k, &s.stacks.kids)?
         };
@@ -876,13 +930,23 @@ pub(crate) fn land<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, arg: Ty, depth: u32
 }
 
 fn argument_sort(k: TyKind) -> Met {
-    if is_region(k) { Met::Region } else if is_const(k) { Met::Const } else { Met::Ty }
+    if is_region(k) {
+        Met::Region
+    } else if is_const(k) {
+        Met::Const
+    } else {
+        Met::Ty
+    }
 }
 
 /// The slot's sort comes from its use. Only the generic seeds created by
 /// `Cx::placeholders` and `Cx::fresh_args` may be specialized to another sort.
 fn land_slot<T: Tys>(
-    tys: &mut T, s: &mut Scratch<'_>, arg: Ty, depth: u32, slot: TyKind,
+    tys: &mut T,
+    s: &mut Scratch<'_>,
+    arg: Ty,
+    depth: u32,
+    slot: TyKind,
     at: &'static core::panic::Location<'static>,
 ) -> Result<Ty, SolveError> {
     let k = tys.kind(arg);
@@ -895,7 +959,11 @@ fn land_slot<T: Tys>(
             // Solver-created placeholders are dense. Never reinterpret an
             // indirect arena row as a direct slot of a different sort.
             if i < crate::canon::MAX_VARS {
-                return tys.mk(if is_region(slot) { TyKind::RePlaceholder(u, i) } else { TyKind::Placeholder(u, CONST_SLOT | i) });
+                return tys.mk(if is_region(slot) {
+                    TyKind::RePlaceholder(u, i)
+                } else {
+                    TyKind::Placeholder(u, CONST_SLOT | i)
+                });
             }
         }
         if let TyKind::Infer(v) = k {
@@ -941,7 +1009,12 @@ pub(crate) fn bound_width<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, root: Ty) ->
 
 /// Instantiates the binder enclosing an arena term, including its uses under other binders.
 #[track_caller]
-pub(crate) fn instantiate_bound<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, root: Ty, with: List) -> Result<Ty, SolveError> {
+pub(crate) fn instantiate_bound<T: Tys>(
+    tys: &mut T,
+    s: &mut Scratch<'_>,
+    root: Ty,
+    with: List,
+) -> Result<Ty, SolveError> {
     if !tys.flags(root).has(crate::term::Flags::HAS_BOUND) {
         return Ok(root);
     }
@@ -956,7 +1029,11 @@ pub(crate) fn instantiate_bound<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, root: 
                 let i = if is_region(k) { slot } else { tys.slot_index(t, slot) };
                 if i >= with.len {
                     return Err(SolveError::Malformed(Malformed::Param {
-                        index: i, args: with.len, at, goal: None, head: None,
+                        index: i,
+                        args: with.len,
+                        at,
+                        goal: None,
+                        head: None,
                     }));
                 }
                 let arg = tys.list_get(with, i);
@@ -988,8 +1065,12 @@ impl<T: Copy> WorkBuffer<T> for cap::Vec<T> {
         cap::Vec::push(self, item);
     }
 
-    fn pop(&mut self) -> Option<T> { cap::Vec::pop(self) }
-    fn truncate(&mut self, len: usize) { cap::Vec::truncate(self, len); }
+    fn pop(&mut self) -> Option<T> {
+        cap::Vec::pop(self)
+    }
+    fn truncate(&mut self, len: usize) {
+        cap::Vec::truncate(self, len);
+    }
 }
 
 impl<T: Copy> WorkBuffer<T> for Vec<T, Alloc<'_>> {
@@ -1001,8 +1082,12 @@ impl<T: Copy> WorkBuffer<T> for Vec<T, Alloc<'_>> {
         Vec::push(self, item);
     }
 
-    fn pop(&mut self) -> Option<T> { Vec::pop(self) }
-    fn truncate(&mut self, len: usize) { Vec::truncate(self, len); }
+    fn pop(&mut self) -> Option<T> {
+        Vec::pop(self)
+    }
+    fn truncate(&mut self, len: usize) {
+        Vec::truncate(self, len);
+    }
 }
 
 /// For idempotent checks over several roots in the same inference state.
@@ -1028,7 +1113,12 @@ impl<'a> VisitDag<'a> {
         self.seen.clear();
     }
 
-    pub(crate) fn visit<T: Tys>(&mut self, tys: &T, root: Ty, mut f: impl FnMut(TyKind) -> bool) -> Result<(), SolveError> {
+    pub(crate) fn visit<T: Tys>(
+        &mut self,
+        tys: &T,
+        root: Ty,
+        mut f: impl FnMut(TyKind) -> bool,
+    ) -> Result<(), SolveError> {
         let seen = &mut self.seen;
         with alloc = seen.alloc {
             visit_with_fuel(tys, &mut self.work, root, &mut WalkFuel(MAX_WALK), |t, k, _| {
@@ -1084,7 +1174,9 @@ pub(crate) fn visit_with_fuel<T: Tys, #[blaze::linear] W: WorkBuffer<(Ty, u32)>>
         }
         let c = children(k);
         let width = arity(c);
-        let next = remaining.charge(crate::index(width)).and_then(|()| child_depth(k, depth))
+        let next = remaining
+            .charge(crate::index(width))
+            .and_then(|()| child_depth(k, depth))
             .and_then(|next| {
                 work.try_reserve(crate::index(width)).map_err(SolveError::Allocation)?;
                 Ok(next)
@@ -1125,7 +1217,9 @@ fn visit_charges_pending_siblings_and_preserves_occurrences() -> Result<(), Solv
     let root = tys.mk(TyKind::Tuple(roots))?;
     let alloc = blaze_own::testing::heap().alloc();
     let mut work = guard(cap::Vec::new(), alloc);
-    with alloc = alloc { work.0.push((leaf, 17)); }
+    with alloc = alloc {
+        work.0.push((leaf, 17));
+    }
     let mut visits = 0;
     let failed = with alloc = alloc {
         visit_with_fuel(&tys, &mut work.0, root, &mut WalkFuel(4), |_, _, _| {
@@ -1171,9 +1265,7 @@ pub fn resolve<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, root: Ty) -> Result<Ty,
     // Enter the resolved node before scheduling children. Each ancestor is
     // rebuilt once, even when every level exposes another bound variable.
     s.resolved.clear();
-    fold_mapped::<true, T>(tys, s, root, |tys, _, t, _| {
-        Ok(tys.flags(t).no_infer().then_some(t))
-    })
+    fold_mapped::<true, T>(tys, s, root, |tys, _, t, _| Ok(tys.flags(t).no_infer().then_some(t)))
 }
 
 #[cfg(test)]
@@ -1324,6 +1416,6 @@ fn resolve_descends_through_composite_bindings_in_one_walk() -> Result<(), Solve
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod list_index_tests;
+#[cfg(test)]
+mod tests;

@@ -237,10 +237,7 @@ fn span<'s>(range: Range<usize>) -> Result<Span, SyntaxError<'s>> {
         kind: SyntaxErrorKind::TextTooLong { bytes: range.end.max(range.start) },
         span: Span { start: 0, end: 0 },
     };
-    Ok(Span {
-        start: u32::try_from(range.start).map_err(too_long)?,
-        end: u32::try_from(range.end).map_err(too_long)?,
-    })
+    Ok(Span { start: u32::try_from(range.start).map_err(too_long)?, end: u32::try_from(range.end).map_err(too_long)? })
 }
 
 /// A refusal of the bytes `range`.
@@ -297,13 +294,9 @@ impl<'s> Lexer<'s> {
             if opener == (Some(b'-'), Some(b'-')) {
                 at = self.find(at, b'\n').unwrap_or(self.text.len());
             } else if opener == (Some(b'/'), Some(b'*')) {
-                let Some(close) = self.text.get(at + PAIR..).and_then(|rest| rest.find("*/"))
-                else {
+                let Some(close) = self.text.get(at + PAIR..).and_then(|rest| rest.find("*/")) else {
                     let len = self.text.len();
-                    return Err(error(
-                        SyntaxErrorKind::UnterminatedComment(self.slice(at..len)),
-                        at..len,
-                    ));
+                    return Err(error(SyntaxErrorKind::UnterminatedComment(self.slice(at..len)), at..len));
                 };
                 at += PAIR + close + PAIR;
             } else {
@@ -351,12 +344,8 @@ impl<'s> Lexer<'s> {
             return Ok(Token { tok: Tok::End, span: span(start..start)? });
         };
         let second = self.byte(start + 1);
-        let one = |punct: Punct| -> Result<(Tok<'s>, usize), SyntaxError<'s>> {
-            Ok((Tok::Punct(punct), start + 1))
-        };
-        let two = |punct: Punct| -> Result<(Tok<'s>, usize), SyntaxError<'s>> {
-            Ok((Tok::Punct(punct), start + PAIR))
-        };
+        let one = |punct: Punct| -> Result<(Tok<'s>, usize), SyntaxError<'s>> { Ok((Tok::Punct(punct), start + 1)) };
+        let two = |punct: Punct| -> Result<(Tok<'s>, usize), SyntaxError<'s>> { Ok((Tok::Punct(punct), start + PAIR)) };
         let comment = || -> Result<(Tok<'s>, usize), SyntaxError<'s>> {
             let opener = start..start + PAIR;
             Err(error(SyntaxErrorKind::Comment(self.slice(opener.clone())), opener))
@@ -415,8 +404,7 @@ impl<'s> Lexer<'s> {
             byte if is_name_start(byte) => {
                 let end = self.scan(start, is_name_byte);
                 let word = self.slice(start..end);
-                let reserved = keyword(word)
-                    .filter(|keyword| !(query && NOT_RESERVED_IN_QUERIES.contains(keyword)));
+                let reserved = keyword(word).filter(|keyword| !(query && NOT_RESERVED_IN_QUERIES.contains(keyword)));
                 Ok((reserved.map_or(Tok::Ident(word), Tok::Keyword), end))
             }
             byte => {
@@ -436,11 +424,7 @@ impl<'s> Lexer<'s> {
     }
 
     /// `$name`; `$1` and a bare `$` are refused.
-    fn dollar(
-        &self,
-        start: usize,
-        second: Option<u8>,
-    ) -> Result<(Tok<'s>, usize), SyntaxError<'s>> {
+    fn dollar(&self, start: usize, second: Option<u8>) -> Result<(Tok<'s>, usize), SyntaxError<'s>> {
         match second {
             Some(byte) if is_name_start(byte) => {
                 let end = self.scan(start + 1, is_name_byte);
@@ -448,10 +432,7 @@ impl<'s> Lexer<'s> {
             }
             Some(byte) if is_digit(byte) => {
                 let end = self.scan(start + 1, is_name_byte);
-                Err(error(
-                    SyntaxErrorKind::NumberedDollarParameter(self.slice(start..end)),
-                    start..end,
-                ))
+                Err(error(SyntaxErrorKind::NumberedDollarParameter(self.slice(start..end)), start..end))
             }
             Some(_) | None => Err(error(SyntaxErrorKind::NamelessParameter, start..start + 1)),
         }
@@ -476,29 +457,20 @@ impl<'s> Lexer<'s> {
             let after = self.scan(digits, is_digit);
             if after == digits {
                 let bad = self.scan(digits, is_name_byte);
-                return Err(error(
-                    SyntaxErrorKind::MalformedNumber(self.slice(start..bad)),
-                    start..bad,
-                ));
+                return Err(error(SyntaxErrorKind::MalformedNumber(self.slice(start..bad)), start..bad));
             }
             end = after;
         }
         if self.byte(end).is_some_and(|byte| is_name_byte(byte) || byte == b'.') {
             let bad = self.scan(end, |byte| is_name_byte(byte) || byte == b'.');
-            return Err(error(
-                SyntaxErrorKind::MalformedNumber(self.slice(start..bad)),
-                start..bad,
-            ));
+            return Err(error(SyntaxErrorKind::MalformedNumber(self.slice(start..bad)), start..bad));
         }
         let token = self.slice(start..end);
         if real {
             return match token.parse::<f64>() {
                 Ok(value) if value.is_finite() => Ok((Tok::Real(value), end)),
                 Ok(_) => Err(error(SyntaxErrorKind::RealNotFinite(token), start..end)),
-                Err(unread) => Err(error(
-                    SyntaxErrorKind::RealUnreadable { text: token, error: unread },
-                    start..end,
-                )),
+                Err(unread) => Err(error(SyntaxErrorKind::RealUnreadable { text: token, error: unread }, start..end)),
             };
         }
         let mut value: u64 = 0;
@@ -518,10 +490,7 @@ impl<'s> Lexer<'s> {
         loop {
             let Some(quote) = self.find(at, b'\'') else {
                 let len = self.text.len();
-                return Err(error(
-                    SyntaxErrorKind::UnterminatedText(self.slice(start..len)),
-                    start..len,
-                ));
+                return Err(error(SyntaxErrorKind::UnterminatedText(self.slice(start..len)), start..len));
             };
             if self.byte(quote + 1) == Some(b'\'') {
                 at = quote + DOUBLED_QUOTE;
@@ -536,10 +505,7 @@ impl<'s> Lexer<'s> {
         let body = start + BLOB_OPEN.len();
         let Some(quote) = self.find(body, b'\'') else {
             let len = self.text.len();
-            return Err(error(
-                SyntaxErrorKind::UnterminatedBlob(self.slice(start..len)),
-                start..len,
-            ));
+            return Err(error(SyntaxErrorKind::UnterminatedBlob(self.slice(start..len)), start..len));
         };
         let token = self.slice(start..quote + 1);
         let digits = self.slice(body..quote);
@@ -557,10 +523,7 @@ impl<'s> Lexer<'s> {
         let body = start + 1;
         let Some(quote) = self.find(body, b'"') else {
             let len = self.text.len();
-            return Err(error(
-                SyntaxErrorKind::UnterminatedName(self.slice(start..len)),
-                start..len,
-            ));
+            return Err(error(SyntaxErrorKind::UnterminatedName(self.slice(start..len)), start..len));
         };
         if self.byte(quote + 1) == Some(b'"') {
             let after = quote + DOUBLED_QUOTE;

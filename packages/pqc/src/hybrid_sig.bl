@@ -25,9 +25,8 @@ use crate::ct::zeroize_bytes;
 use crate::ed25519_sign::Ed25519SigningKey;
 use crate::hybrid::{join_components, signature_prefix};
 use crate::mldsa65::{
-    ML_DSA_65_PK_LEN, ML_DSA_65_RND_LEN, ML_DSA_65_SEED_LEN, ML_DSA_65_SIG_LEN, MlDsa65PublicKey,
-    MlDsa65SecretKey, MlDsa65Signature, MlDsaError, ml_dsa_65_keygen, ml_dsa_65_sign,
-    ml_dsa_65_verify,
+    ML_DSA_65_PK_LEN, ML_DSA_65_RND_LEN, ML_DSA_65_SEED_LEN, ML_DSA_65_SIG_LEN, MlDsa65PublicKey, MlDsa65SecretKey,
+    MlDsa65Signature, MlDsaError, ml_dsa_65_keygen, ml_dsa_65_sign, ml_dsa_65_verify,
 };
 use crate::sha3::Shake256;
 
@@ -73,10 +72,9 @@ impl From<MlDsaError> for HybridSigError {
 impl fmt::Display for HybridSigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            HybridSigError::InvalidLength { expected, got } => write!(
-                f,
-                "blaze-pqc::hybrid_sig: invalid byte length (expected {expected}, got {got})"
-            ),
+            HybridSigError::InvalidLength { expected, got } => {
+                write!(f, "blaze-pqc::hybrid_sig: invalid byte length (expected {expected}, got {got})")
+            }
             HybridSigError::Ed25519Invalid => {
                 f.write_str("blaze-pqc::hybrid_sig: Ed25519 signature component is invalid")
             }
@@ -119,10 +117,7 @@ impl HybridVerifyingKey {
     /// Decode a 1984-byte wire-encoded hybrid verifying key (`ed25519 (32) || mldsa65 (1952)`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, HybridSigError> {
         if bytes.len() != HYBRID_SIG_PK_LEN {
-            return Err(HybridSigError::InvalidLength {
-                expected: HYBRID_SIG_PK_LEN,
-                got: bytes.len(),
-            });
+            return Err(HybridSigError::InvalidLength { expected: HYBRID_SIG_PK_LEN, got: bytes.len() });
         }
         let (classical, pq_slice) = bytes.split_at(ED25519_PK_LEN);
         let mut ed25519 = [0; ED25519_PK_LEN];
@@ -156,19 +151,13 @@ impl HybridVerifyingKey {
     /// signature over the domain-separated `"blaze-hybrid-sig-v1"` transcript.
     ///
     /// Fails loudly if either component fails.
-    pub fn verify(
-        &self,
-        msg: &[u8],
-        ctx: &[u8],
-        sig: &HybridSignature,
-    ) -> Result<(), HybridSigError> {
+    pub fn verify(&self, msg: &[u8], ctx: &[u8], sig: &HybridSignature) -> Result<(), HybridSigError> {
         let mut transcript = hybrid_sig_transcript(self, ctx, msg);
         let result = blaze_ed25519::verify(&self.ed25519, &transcript, &sig.ed25519_bytes())
             .map_err(|_| HybridSigError::Ed25519Invalid)
             .and_then(|()| {
                 let pq_sig = sig.mldsa65()?;
-                ml_dsa_65_verify(&self.mldsa65, &transcript, HYBRID_SIG_DOMAIN, &pq_sig)
-                    .map_err(HybridSigError::from)
+                ml_dsa_65_verify(&self.mldsa65, &transcript, HYBRID_SIG_DOMAIN, &pq_sig).map_err(HybridSigError::from)
             });
         zeroize_bytes(&mut transcript);
         result
@@ -184,10 +173,8 @@ pub struct HybridSignature {
 impl HybridSignature {
     /// Decode a 3373-byte hybrid signature and check ML-DSA response canonicality.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, HybridSigError> {
-        let bytes = bytes.try_into().map_err(|_| HybridSigError::InvalidLength {
-            expected: HYBRID_SIG_LEN,
-            got: bytes.len(),
-        })?;
+        let bytes =
+            bytes.try_into().map_err(|_| HybridSigError::InvalidLength { expected: HYBRID_SIG_LEN, got: bytes.len() })?;
         let sig = Self { bytes };
         sig.mldsa65()?;
         Ok(sig)
@@ -217,9 +204,10 @@ impl HybridSignature {
 
     /// Extract the 3309-byte post-quantum `ML-DSA-65` signature component.
     pub fn mldsa65(&self) -> Result<MlDsa65Signature, HybridSigError> {
-        let pq_slice = self.bytes.get(ED25519_SIG_LEN..HYBRID_SIG_LEN).ok_or(
-            HybridSigError::InvalidLength { expected: HYBRID_SIG_LEN, got: self.bytes.len() },
-        )?;
+        let pq_slice = self
+            .bytes
+            .get(ED25519_SIG_LEN..HYBRID_SIG_LEN)
+            .ok_or(HybridSigError::InvalidLength { expected: HYBRID_SIG_LEN, got: self.bytes.len() })?;
         MlDsa65Signature::from_bytes(pq_slice).map_err(HybridSigError::from)
     }
 }
@@ -302,11 +290,7 @@ impl HybridSigningKey {
     }
 
     /// Deterministically sign `(msg, ctx)` (FIPS 204 deterministic mode `rnd = [0u8; 32]`).
-    pub fn sign_deterministic(
-        &self,
-        msg: &[u8],
-        ctx: &[u8],
-    ) -> Result<HybridSignature, HybridSigError> {
+    pub fn sign_deterministic(&self, msg: &[u8], ctx: &[u8]) -> Result<HybridSignature, HybridSigError> {
         self.sign(msg, ctx, &[0u8; ML_DSA_65_RND_LEN])
     }
 }
@@ -325,8 +309,8 @@ mod tests {
     use std::format;
 
     use super::{
-        ED25519_SIG_LEN, HYBRID_SIG_LEN, HYBRID_SIG_PK_LEN, HybridSigError, HybridSignature,
-        HybridSigningKey, HybridVerifyingKey, hybrid_sig_transcript,
+        ED25519_SIG_LEN, HYBRID_SIG_LEN, HYBRID_SIG_PK_LEN, HybridSigError, HybridSignature, HybridSigningKey,
+        HybridVerifyingKey, hybrid_sig_transcript,
     };
     use crate::mldsa65::{MlDsaError, ml_dsa_65_keygen, ml_dsa_65_sign};
 
@@ -347,10 +331,7 @@ mod tests {
 
     #[test]
     fn hybrid_rejects_low_order_ed25519_key() {
-        assert_eq!(
-            HybridVerifyingKey::from_bytes(&[0; HYBRID_SIG_PK_LEN]),
-            Err(HybridSigError::Ed25519Invalid)
-        );
+        assert_eq!(HybridVerifyingKey::from_bytes(&[0; HYBRID_SIG_PK_LEN]), Err(HybridSigError::Ed25519Invalid));
     }
 
     #[test]
@@ -385,10 +366,7 @@ mod tests {
             vk_rt.verify(b"blaze transparency log signed tree head v2", ctx, &sig_det),
             Err(HybridSigError::Ed25519Invalid)
         );
-        assert_eq!(
-            vk_rt.verify(msg, b"blaze-hop-chain", &sig_det),
-            Err(HybridSigError::Ed25519Invalid)
-        );
+        assert_eq!(vk_rt.verify(msg, b"blaze-hop-chain", &sig_det), Err(HybridSigError::Ed25519Invalid));
     }
 
     #[test]
@@ -413,18 +391,11 @@ mod tests {
         let mut bad_pq = *sig_a.as_bytes();
         bad_pq[ED25519_SIG_LEN] ^= 0x01;
         let bad_pq_sig = crate::ok(HybridSignature::from_bytes(&bad_pq), "len");
-        assert_eq!(
-            vk_a.verify(msg, ctx, &bad_pq_sig),
-            Err(HybridSigError::MlDsa(MlDsaError::VerificationFailed))
-        );
+        assert_eq!(vk_a.verify(msg, ctx, &bad_pq_sig), Err(HybridSigError::MlDsa(MlDsaError::VerificationFailed)));
 
         // 3) Cross-component splice: Ed25519 half from A + ML-DSA-65 half from B -> rejected.
-        let spliced_ab =
-            HybridSignature::from_parts(&sig_a.ed25519_bytes(), &crate::ok(sig_b.mldsa65(), "pq b"));
-        assert_eq!(
-            vk_a.verify(msg, ctx, &spliced_ab),
-            Err(HybridSigError::MlDsa(MlDsaError::VerificationFailed))
-        );
+        let spliced_ab = HybridSignature::from_parts(&sig_a.ed25519_bytes(), &crate::ok(sig_b.mldsa65(), "pq b"));
+        assert_eq!(vk_a.verify(msg, ctx, &spliced_ab), Err(HybridSigError::MlDsa(MlDsaError::VerificationFailed)));
 
         // 4) Key-substitution splice: mixed verifying key (ed25519 from A, mldsa65 from B)
         // rejects spliced_ab because BOTH public keys are bound into the transcript.
@@ -437,8 +408,7 @@ mod tests {
         let sk_c = HybridSigningKey::from_seeds(&[0xd4u8; 32], &[0xc3u8; 32]);
         let sig_c = crate::ok(sk_c.sign_deterministic(msg, ctx), "sign c");
         let transcript_c = hybrid_sig_transcript(sk_c.verifying_key(), ctx, msg);
-        let raw_pq_sig =
-            crate::ok(ml_dsa_65_sign(&pq_sk, &transcript_c, b"", &[0u8; 32]), "raw pq sign");
+        let raw_pq_sig = crate::ok(ml_dsa_65_sign(&pq_sk, &transcript_c, b"", &[0u8; 32]), "raw pq sign");
         let domain_stripped = HybridSignature::from_parts(&sig_c.ed25519_bytes(), &raw_pq_sig);
         assert_eq!(
             sk_c.verifying_key().verify(msg, ctx, &domain_stripped),

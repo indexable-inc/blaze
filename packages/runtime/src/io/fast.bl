@@ -44,10 +44,10 @@ pub enum ReadAllLent {
 }
 
 use super::{Backend, Ends, Io, Reach, World, change, touch};
+use crate::cx::Cx;
 #[cfg(target_os = "linux")]
 use crate::rt::retry_intr;
 use blaze_stop::Stopped;
-use crate::cx::Cx;
 
 /// Where a world's clock is read.
 #[derive(Clone, Copy, Debug)]
@@ -213,16 +213,15 @@ impl Beside {
     pub(super) fn of(
         driver: &Backend,
         trace_most: usize,
-        #[cfg(target_os = "linux")] linux_root: Option<blaze_own::Arc<crate::rt::NativeRootDir, blaze_own::SharedAlloc<'static>>>,
+        #[cfg(target_os = "linux")] linux_root: Option<
+            blaze_own::Arc<crate::rt::NativeRootDir, blaze_own::SharedAlloc<'static>>,
+        >,
     ) -> Beside {
         let (time, files, poll_wake, has_disk) = match driver {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Backend::Native(native) => (
-                Time::Native(native.clock()),
-                native.inline_files(),
-                Some(PollWake::new(native.waker())),
-                false,
-            ),
+            Backend::Native(native) => {
+                (Time::Native(native.clock()), native.inline_files(), Some(PollWake::new(native.waker())), false)
+            }
             Backend::Sim(_) => (Time::Locked, None, None, true),
             Backend::Guest(_) => (Time::Locked, None, None, false),
         };
@@ -455,7 +454,12 @@ impl Io {
     /// [`Io::call`] on a native world with inline calls: read-only inline effects bypass the
     /// global `world` lock completely when not recording; mutating or non-inline effects stamp
     /// under one short lock hold as before.
-    pub(super) fn call_inline(&self, cx: &Cx, files: &Inline, effect: impl FnOnce(Tag) -> Effect) -> Result<Done, Stopped> {
+    pub(super) fn call_inline(
+        &self,
+        cx: &Cx,
+        files: &Inline,
+        effect: impl FnOnce(Tag) -> Effect,
+    ) -> Result<Done, Stopped> {
         if !self.is_recording() {
             let built = effect(Tag(0));
             if is_readonly_inline(&built) {
@@ -594,14 +598,24 @@ impl Io {
     /// The whole of `file` read straight into `into`'s uninitialized spare capacity (zero
     /// `memset(0)`, zero intermediate `Vec`, zero copy, zero global `world` lock when not
     /// recording). On every outcome but `Read`, `into` is untouched.
-    pub fn read_all_lent(&self, cx: &Cx, file: &FileName, into: &mut crate::mem::Bytes<'_>) -> Option<Result<ReadAllLent, Stopped>> {
+    pub fn read_all_lent(
+        &self,
+        cx: &Cx,
+        file: &FileName,
+        into: &mut crate::mem::Bytes<'_>,
+    ) -> Option<Result<ReadAllLent, Stopped>> {
         self.read_all_inline(cx, file, into, false)
     }
 
     /// Kernel-confined, zero-memset whole-file read: opens `file` strictly beneath this world's
     /// root `dirfd` via `openat`/`O_NOFOLLOW` (Linux: `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`),
     /// rejecting any symlink at any component with `ELOOP`.
-    pub fn read_all_confined(&self, cx: &Cx, file: &FileName, into: &mut crate::mem::Bytes<'_>) -> Option<Result<ReadAllLent, Stopped>> {
+    pub fn read_all_confined(
+        &self,
+        cx: &Cx,
+        file: &FileName,
+        into: &mut crate::mem::Bytes<'_>,
+    ) -> Option<Result<ReadAllLent, Stopped>> {
         self.read_all_inline(cx, file, into, true)
     }
 
@@ -802,9 +816,7 @@ fn linux_statx_at(dir: blaze_sys::Fd, leaf_with_nul: &[u8]) -> blaze_core::Stamp
         return blaze_core::Stamp::UNKNOWN;
     }
     let ns = |t: &linux::StatxTime| {
-        u64::from_ne_bytes(t.sec.to_ne_bytes())
-            .wrapping_mul(1_000_000_000)
-            .wrapping_add(u64::from(t.nsec))
+        u64::from_ne_bytes(t.sec.to_ne_bytes()).wrapping_mul(1_000_000_000).wrapping_add(u64::from(t.nsec))
     };
     blaze_core::Stamp {
         ino: stat.ino,
@@ -842,8 +854,7 @@ fn linux_stamp_into(root: blaze_sys::Fd, names: &blaze_core::Names, mut put: imp
             if up.is_empty() {
                 parent_len = 0;
                 dir = Ok(None);
-            } else if let Some((nul, head)) = parent_buf.get_mut(..=up.len()).and_then(|buf| buf.split_last_mut())
-            {
+            } else if let Some((nul, head)) = parent_buf.get_mut(..=up.len()).and_then(|buf| buf.split_last_mut()) {
                 head.copy_from_slice(up);
                 *nul = 0;
                 parent_len = up.len();
@@ -937,12 +948,5 @@ fn linux_stat(root: blaze_sys::Fd, file: &FileName, follow: bool) -> Done {
     let changed_ns = time(&stat.ctime, LINUX_STATX_CTIME);
     let ino = if stat.mask & LINUX_STATX_INO != 0 { stat.ino } else { 0 };
     let dev = blaze_sys::posix::proc::makedev(stat.dev_major, stat.dev_minor);
-    Done::Stat(Some(blaze_core::Meta {
-        len: stat.size,
-        dir: stat.is_dir(),
-        modified_ns,
-        changed_ns,
-        ino,
-        dev,
-    }))
+    Done::Stat(Some(blaze_core::Meta { len: stat.size, dir: stat.is_dir(), modified_ns, changed_ns, ino, dev }))
 }

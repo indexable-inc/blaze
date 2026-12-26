@@ -1,42 +1,60 @@
 //! Check swept distance independently of the solver. The closest points
 //! on two upright 1.1 m segments are either at a common height or a pair
 //! of opposite ends. Minimise each quadratic over the frame.
-use crate::{deck,watch::{Footing,FREE,PUMP,Sailor,Step,Watch}};
+use crate::{
+    deck,
+    watch::{FREE, Footing, PUMP, Sailor, Step, Watch},
+};
 use math::Vec3;
 
-fn gap(a:Vec3,b:Vec3) -> f64 {
-    let v = b-a;
-    let xy = v.x*v.x+v.y*v.y;
-    let dot = a.x*v.x+a.y*v.y;
+fn gap(a: Vec3, b: Vec3) -> f64 {
+    let v = b - a;
+    let xy = v.x * v.x + v.y * v.y;
+    let dot = a.x * v.x + a.y * v.y;
     let mut closest = f64::INFINITY;
-    for t in [-dot/xy.max(1e-12),(-dot-(a.z-1.10)*v.z)/v.dot(v).max(1e-12),
-        (-dot-(a.z+1.10)*v.z)/v.dot(v).max(1e-12)] {
-        let p = a+v*t.clamp(0.0,1.0);
-        let dz = (p.z.abs()-1.10).max(0.0);
-        closest = closest.min(p.x*p.x+p.y*p.y+dz*dz);
+    for t in [
+        -dot / xy.max(1e-12),
+        (-dot - (a.z - 1.10) * v.z) / v.dot(v).max(1e-12),
+        (-dot - (a.z + 1.10) * v.z) / v.dot(v).max(1e-12),
+    ] {
+        let p = a + v * t.clamp(0.0, 1.0);
+        let dz = (p.z.abs() - 1.10).max(0.0);
+        closest = closest.min(p.x * p.x + p.y * p.y + dz * dz);
     }
     math::sqrt(closest)
 }
 
 #[test]
 fn a_crossing_inside_one_frame_is_not_a_clear_path() {
-    let foot = |x:f64| Footing(at:[x,1.8,2.18],offset:[0.0;2],moving:true,stair:false,
-        aloft:false,old:Some([-x,1.8,2.18]),reach:0.72,limit:2.0);
+    let foot = |x: f64| {
+        Footing(
+            at: [x, 1.8, 2.18],
+            offset: [0.0; 2],
+            moving: true,
+            stair: false,
+            aloft: false,
+            old: Some([-x, 1.8, 2.18]),
+            reach: 0.72,
+            limit: 2.0,
+        )
+    };
     let mut a = foot(0.4);
     let mut b = foot(-0.4);
     assert!(a.separate(mut b));
-    let p = |q:Footing| Vec3::new(q.at[0]+q.offset[0],q.at[1]+q.offset[1],q.at[2]);
-    assert!(gap(Vec3::new(-0.8,0.0,0.0),p(a)-p(b))>0.61);
-    assert!((a.offset[1]+b.offset[1]).abs()<1e-8);
+    let p = |q: Footing| Vec3::new(q.at[0] + q.offset[0], q.at[1] + q.offset[1], q.at[2]);
+    assert!(gap(Vec3::new(-0.8, 0.0, 0.0), p(a) - p(b)) > 0.61);
+    assert!((a.offset[1] + b.offset[1]).abs() < 1e-8);
     let mut above = foot(0.4);
     above.at[2] += 2.0;
-    above.old = Some([-0.4,1.8,4.18]);
+    above.old = Some([-0.4, 1.8, 4.18]);
     assert!(!above.separate(mut b));
 }
 
-fn place(q:Sailor) -> Option<Vec3> {
-    if q.hidden || q.away { return None; }
-    Some(Vec3::from_array(q.path.at)+Vec3::new(q.offset[0],q.offset[1],0.0))
+fn place(q: Sailor) -> Option<Vec3> {
+    if q.hidden || q.away {
+        return None;
+    }
+    Some(Vec3::from_array(q.path.at) + Vec3::new(q.offset[0], q.offset[1], 0.0))
 }
 
 test the_mast_platform_passes_above_the_pumps_and_around_the_lookout {
@@ -44,47 +62,51 @@ test the_mast_platform_passes_above_the_pumps_and_around_the_lookout {
     crossing.slot = FREE;
     crossing.path.n = 318;
     crossing.path.at = deck::node(318);
-    crossing.path.push(deck::Leg(n:353,mode:2,spot:None)).unwrap();
-    crossing.path.push(deck::Leg(n:352,mode:0,spot:None)).unwrap();
+    crossing.path.push(deck::Leg(n: 353, mode: 2, spot: None)).unwrap();
+    crossing.path.push(deck::Leg(n: 352, mode: 0, spot: None)).unwrap();
     let mut lookout = Sailor::default();
     lookout.slot = 1;
     lookout.path.n = 352;
     lookout.path.at = deck::node(352);
     let mut beside = crossing;
     beside.path.at = lookout.path.at;
-    beside.offset = [-0.6,0.0];
+    beside.offset = [-0.6, 0.0];
     let p = place(beside).unwrap();
-    assert!(!crate::obstacles::clear(p.x,p.y));
-    let support = Footing::new(beside,Some(p.to_array()),0.1);
-    assert_eq!(support.offset,beside.offset);
+    assert!(!crate::obstacles::clear(p.x, p.y));
+    let support = Footing::new(beside, Some(p.to_array()), 0.1);
+    assert_eq!(support.offset, beside.offset);
 
-    pass_lookout(crossing,lookout);
+    pass_lookout(crossing, lookout);
 }
 
-fn pass_lookout(crossing:Sailor,lookout:Sailor) {
+fn pass_lookout(crossing: Sailor, lookout: Sailor) {
     let post = place(lookout).unwrap();
-    for hz in [24,30,60] {
-        let dt = 1.0/hz as f64;
+    for hz in [24, 30, 60] {
+        let dt = 1.0 / hz as f64;
         let mut crew = Watch::default();
-        for hand in &mut crew.hands { hand.away = true; }
+        for hand in &mut crew.hands {
+            hand.away = true;
+        }
         crew.hands[0] = crossing;
         crew.hands[1] = lookout;
-        for _ in 0..5*hz {
+        for _ in 0..5 * hz {
             let mut q = crew.hands[0];
             let before = place(q).unwrap();
-            let mut previous = [None;40];
+            let mut previous = [None; 40];
             previous[0] = Some(Step::new(q));
             previous[1] = Some(Step::new(lookout));
-            crew.walk(mut q,0,dt,false);
+            crew.walk(mut q, 0, dt, false);
             crew.hands[0] = q;
-            crew.separate(previous,dt);
+            crew.separate(previous, dt);
             let hand = crew.hands[0];
             let after = place(hand).unwrap();
-            assert!((after-before).length()<=deck::run_speed(0)*dt+1e-6);
-            assert!(gap(before-post,after-post)>=crate::watch::CORE-1e-5);
-            if hand.path.n==lookout.path.n { break; }
+            assert!((after - before).length() <= deck::run_speed(0) * dt + 1e-6);
+            assert!(gap(before - post, after - post) >= crate::watch::CORE - 1e-5);
+            if hand.path.n == lookout.path.n {
+                break;
+            }
         }
-        assert_eq!(crew.hands[0].path.n,lookout.path.n,"{hz} Hz");
+        assert_eq!(crew.hands[0].path.n, lookout.path.n, "{hz} Hz");
     }
 }
 
@@ -100,58 +122,71 @@ test a_climber_moves_along_the_rung_before_descending_past_a_lookout {
     // The climber's boots just clear the upper cap of the lookout.
     // Taking another rung straight down would overlap that cap.
     let top = Vec3::from_array(deck::node(climber.path.n));
-    climber.path.at = (post+(top-post)*(1.559/(top.z-post.z))).to_array();
-    climber.offset = [-0.159,-0.015];
-    climber.path.push(deck::Leg(n:318,mode:0,spot:None)).unwrap();
-    climber.path.push(deck::Leg(n:352,mode:2,spot:None)).unwrap();
-    pass_lookout(climber,lookout);
+    climber.path.at = (post + (top - post) * (1.559 / (top.z - post.z))).to_array();
+    climber.offset = [-0.159, -0.015];
+    climber.path.push(deck::Leg(n: 318, mode: 0, spot: None)).unwrap();
+    climber.path.push(deck::Leg(n: 352, mode: 2, spot: None)).unwrap();
+    pass_lookout(climber, lookout);
 }
 
 #[test]
 fn a_recall_and_a_lightning_strike_keep_everyone_clear() {
     let mut crew = Watch::default();
     let mut fire = crate::fire::Fire::default();
-    crew.step(0.0,24,18.0,0.60,0.0,0.0);
-    let mut closest = [10.0_f64;5];
-    let mut moment = [(0,0,0);5];
+    crew.step(0.0, 24, 18.0, 0.60, 0.0, 0.0);
+    let mut closest = [10.0_f64; 5];
+    let mut moment = [(0, 0, 0); 5];
     let mut emergency = false;
-    let mut previous:[Option<Vec3>;40] = [None;40];
+    let mut previous: [Option<Vec3>; 40] = [None; 40];
     for tick in 0..1500 {
-        let dt = if tick%37==0 { 0.10 } else { 1.0/30.0 };
-        let size = if tick<40 { 24 } else if tick<900 { 40 } else { 12 };
-        let (wind,gale) = if (75..700).contains(&tick) { (32.0,1.0) } else { (18.0,0.6) };
-        if tick==105 { fire.ignite([-16.0,1.0,4.7],0.0); }
-        crew.step(dt,size,wind,gale,0.0,if tick==105 { 1.0 } else { 0.0 });
-        fire.advance(mut crew,0.0,dt);
-        emergency |= fire.summary()[4]>0.0;
-        for (i,q) in crew.hands.iter().enumerate() {
-            let Some(a) = place(*q) else { continue; };
+        let dt = if tick % 37 == 0 { 0.10 } else { 1.0 / 30.0 };
+        let size = if tick < 40 {
+            24
+        } else if tick < 900 {
+            40
+        } else {
+            12
+        };
+        let (wind, gale) = if (75..700).contains(&tick) { (32.0, 1.0) } else { (18.0, 0.6) };
+        if tick == 105 {
+            fire.ignite([-16.0, 1.0, 4.7], 0.0);
+        }
+        crew.step(dt, size, wind, gale, 0.0, if tick == 105 { 1.0 } else { 0.0 });
+        fire.advance(mut crew, 0.0, dt);
+        emergency |= fire.summary()[4] > 0.0;
+        for (i, q) in crew.hands.iter().enumerate() {
+            let Some(a) = place(*q) else {
+                continue;
+            };
             if let Some(Some(old)) = previous.get(i) {
-                let moved = (a-*old).length();
-                assert!(moved<=5.5*dt+1e-5,"sailor {i} moved {moved} m at tick {tick}");
+                let moved = (a - *old).length();
+                assert!(moved <= 5.5 * dt + 1e-5, "sailor {i} moved {moved} m at tick {tick}");
             }
-            for (j,o) in crew.hands[..i].iter().enumerate() {
-                let Some(b) = place(*o) else { continue; };
-                let end = a-b;
-                let start = match (*previous.get(i).unwrap(),*previous.get(j).unwrap()) {
-                    (Some(x),Some(y)) => x-y,
+            for (j, o) in crew.hands[..i].iter().enumerate() {
+                let Some(b) = place(*o) else {
+                    continue;
+                };
+                let end = a - b;
+                let start = match (*previous.get(i).unwrap(), *previous.get(j).unwrap()) {
+                    (Some(x), Some(y)) => x - y,
                     _ => end,
                 };
-                let mode = |q:Sailor| q.path.next().map_or(0,|l|l.mode);
-                let k = if q.path.left==0 && o.path.left==0 { 4 }
-                    else { mode(*q).max(mode(*o)) as usize };
-                assert!(k<5);
-                let d = gap(start,end);
-                if d<closest[k] {
-                    moment[k] = (tick,i,j);
+                let mode = |q: Sailor| q.path.next().map_or(0, |l| l.mode);
+                let k = if q.path.left == 0 && o.path.left == 0 { 4 } else { mode(*q).max(mode(*o)) as usize };
+                assert!(k < 5);
+                let d = gap(start, end);
+                if d < closest[k] {
+                    moment[k] = (tick, i, j);
                     closest[k] = d;
                 }
             }
         }
-        for (p,q) in previous.iter_mut().zip(crew.hands.iter()) { *p = place(*q); }
+        for (p, q) in previous.iter_mut().zip(crew.hands.iter()) {
+            *p = place(*q);
+        }
     }
     assert!(emergency);
-    assert!(closest.iter().all(|&d| d>=0.489 && d<10.0),"{closest:?} {moment:?}");
+    assert!(closest.iter().all(|&d| d >= 0.489 && d < 10.0), "{closest:?} {moment:?}");
 }
 
 #[test]
@@ -164,65 +199,73 @@ fn a_new_job_cannot_move_the_start_of_the_sweep() {
     q.path.at[0] += 0.8;
     q.path.at[2] += 0.04;
     q.path.left = 1;
-    q.path.legs[0] = crate::deck::Leg(n:253,mode:2,spot:None);
+    q.path.legs[0] = crate::deck::Leg(n: 253, mode: 2, spot: None);
     assert!(q.path.landing().is_some());
     let before = q.path.at;
     let step = crate::watch::Step::new(q);
-    assert_eq!(step.point(),before);
-    q.path.walk(1.0/30.0,0,true,1.0);
+    assert_eq!(step.point(), before);
+    q.path.walk(1.0 / 30.0, 0, true, 1.0);
     step.wait(mut q);
-    assert_eq!(q.path.at,before);
-    assert_eq!(q.path.left,1);
+    assert_eq!(q.path.at, before);
+    assert_eq!(q.path.left, 1);
 }
 
 #[test]
 fn a_turn_takes_the_short_arc_at_the_same_rate_across_frame_sizes() {
     let crew = Watch::default();
     let pi = core::f64::consts::PI;
-    let turn = |frames:usize| {
+    let turn = |frames: usize| {
         let mut q = Sailor::default();
         q.slot = FREE;
         q.path.facing = 1.2;
         q.path.target = -2.6;
-        let dt = 0.4/frames as f64;
+        let dt = 0.4 / frames as f64;
         for _ in 0..frames {
             let before = q.path.facing;
-            crew.walk(mut q,0,dt,false);
-            let angle = (q.path.facing-before+3.0*pi)%(2.0*pi)-pi;
-            assert!(angle>0.0 && angle<=2.0*pi*dt+1e-9);
+            crew.walk(mut q, 0, dt, false);
+            let angle = (q.path.facing - before + 3.0 * pi) % (2.0 * pi) - pi;
+            assert!(angle > 0.0 && angle <= 2.0 * pi * dt + 1e-9);
         }
         q.path.facing
     };
     let angle = turn(4);
-    assert!(angle< -2.6 && angle> -pi);
-    assert!((angle-turn(24)).abs()<1e-8);
+    assert!(angle < -2.6 && angle > -pi);
+    assert!((angle - turn(24)).abs() < 1e-8);
 }
 
 #[test]
 fn opposing_traffic_waits_at_the_ends_of_the_channel() {
     let mut crew = Watch::default();
-    for q in &mut crew.hands { q.away = true; }
+    for q in &mut crew.hands {
+        q.away = true;
+    }
     for i in 0..2 {
         let q = &mut crew.hands[i];
         q.slot = FREE;
         q.away = false;
-        q.path.n = if i==0 { 210 } else { 253 };
-        q.path.legs[0] = deck::Leg(n:if i==0 { 253 } else { 210 },mode:2,spot:None);
+        q.path.n = if i == 0 { 210 } else { 253 };
+        q.path.legs[0] = deck::Leg(n: if i == 0 { 253 } else { 210 }, mode: 2, spot: None);
         q.path.left = 1;
     }
     // First sailor has rounded the gate, has yet to enter it, or
     // can set off again after the descending sailor clears it.
-    for (outward,inward,moving) in [(0.7,0.95,[true,false]),(0.15,0.95,[false,true]),(0.15,0.1,[true,true])] {
+    for (outward, inward, moving) in [
+        (0.7, 0.95, [true, false]),
+        (0.15, 0.95, [false, true]),
+        (0.15, 0.1, [true, true]),
+    ] {
         for i in 0..2 {
             let q = &mut crew.hands[i];
             let l = q.path.transfer().unwrap();
-            let t = if i==0 { outward } else { inward };
-            for k in 0..3 { q.path.at[k] = l.inside[k]+(l.foot[k]-l.inside[k])*t; }
+            let t = if i == 0 { outward } else { inward };
+            for k in 0..3 {
+                q.path.at[k] = l.inside[k] + (l.foot[k] - l.inside[k]) * t;
+            }
         }
         for i in 0..2 {
             let mut q = crew.hands[i];
-            crew.walk(mut q,i,1.0/30.0,true);
-            assert_eq!(q.path.speed>0.0,moving[i]);
+            crew.walk(mut q, i, 1.0 / 30.0, true);
+            assert_eq!(q.path.speed > 0.0, moving[i]);
         }
     }
 }
@@ -235,16 +278,18 @@ fn the_turn_onto_a_flight_begins_before_the_last_short_link() {
     q.path.at = deck::node(102);
     q.path.at[0] += 1.0;
     q.path.left = 3;
-    q.path.legs[2] = deck::Leg(n:102,mode:0,spot:None);
-    q.path.legs[1] = deck::Leg(n:245,mode:0,spot:None);
-    q.path.legs[0] = deck::Leg(n:246,mode:1,spot:None);
+    q.path.legs[2] = deck::Leg(n: 102, mode: 0, spot: None);
+    q.path.legs[1] = deck::Leg(n: 245, mode: 0, spot: None);
+    q.path.legs[0] = deck::Leg(n: 246, mode: 1, spot: None);
     q.path.facing = core::f64::consts::PI;
     for _ in 0..60 {
-        crew.walk(mut q,0,1.0/30.0,true);
-        assert!(math::cos(q.path.facing)< -0.99);
-        if q.path.left==1 { break; }
+        crew.walk(mut q, 0, 1.0 / 30.0, true);
+        assert!(math::cos(q.path.facing) < -0.99);
+        if q.path.left == 1 {
+            break;
+        }
     }
-    assert_eq!(q.path.left,1);
+    assert_eq!(q.path.left, 1);
 }
 
 #[test]
@@ -254,18 +299,22 @@ fn the_pump_approach_starts_turning_before_the_hands_take_the_bar() {
     q.slot = PUMP;
     q.spot = deck::spots(PUMP).start;
     q.path.arrive(q.spot);
-    q.path.legs[0] = deck::Leg(n:q.path.n,mode:0,spot:Some(q.spot as u8));
+    q.path.legs[0] = deck::Leg(n: q.path.n, mode: 0, spot: Some(q.spot as u8));
     q.path.left = 1;
     q.path.speed = 3.35;
     q.path.at[1] += 1.0;
     q.path.facing = 0.0;
     for _ in 0..60 {
-        crew.walk(mut q,4,1.0/60.0,true);
-        if q.path.left==0 { break; }
+        crew.walk(mut q, 4, 1.0 / 60.0, true);
+        if q.path.left == 0 {
+            break;
+        }
     }
-    assert_eq!(q.path.at,deck::station(q.spot));
-    for _ in 0..14 { crew.walk(mut q,4,1.0/60.0,true); }
-    assert!(math::cos(q.path.facing-deck::facing(q.spot))>0.965);
+    assert_eq!(q.path.at, deck::station(q.spot));
+    for _ in 0..14 {
+        crew.walk(mut q, 4, 1.0 / 60.0, true);
+    }
+    assert!(math::cos(q.path.facing - deck::facing(q.spot)) > 0.965);
 }
 
 #[test]
@@ -276,22 +325,22 @@ fn a_held_turn_starts_only_when_the_last_step_is_accepted() {
     q.spot = deck::spots(PUMP).start;
     q.path.arrive(q.spot);
     q.path.at[0] += 0.0005;
-    q.path.legs[0] = deck::Leg(n:q.path.n,mode:0,spot:Some(q.spot as u8));
+    q.path.legs[0] = deck::Leg(n: q.path.n, mode: 0, spot: Some(q.spot as u8));
     q.path.left = 1;
     q.path.facing = 0.47;
     q.path.target = 0.61;
     let start = Step::new(q);
     for _ in 0..30 {
-        crew.walk(mut q,0,1.0/30.0,true);
-        assert_eq!(q.path.left,0);
+        crew.walk(mut q, 0, 1.0 / 30.0, true);
+        assert_eq!(q.path.left, 0);
         start.wait(mut q);
-        assert_eq!(q.path.facing,0.47);
-        assert_eq!(q.path.target,0.61);
+        assert_eq!(q.path.facing, 0.47);
+        assert_eq!(q.path.target, 0.61);
     }
-    crew.walk(mut q,0,1.0/30.0,true);
-    let turn = (q.path.facing-0.47).abs();
-    assert!(turn>0.0 && turn<0.21);
-    assert_eq!(q.path.at,deck::station(q.spot));
+    crew.walk(mut q, 0, 1.0 / 30.0, true);
+    let turn = (q.path.facing - 0.47).abs();
+    assert!(turn > 0.0 && turn < 0.21);
+    assert_eq!(q.path.at, deck::station(q.spot));
 }
 
 #[test]
@@ -300,38 +349,38 @@ fn the_last_step_slides_along_the_pump_and_settles_at_the_handle() {
     q.slot = PUMP;
     q.spot = deck::spots(PUMP).start;
     q.path.arrive(q.spot);
-    let mut old = [-1.60,1.35,2.18];
+    let mut old = [-1.60, 1.35, 2.18];
     for _ in 0..16 {
-        let foot = Footing::new(q,Some(old),0.10);
-        assert!(foot.distance()<=0.100001);
+        let foot = Footing::new(q, Some(old), 0.10);
+        assert!(foot.distance() <= 0.100001);
         q.offset = foot.offset;
         old = Step::new(q).point();
-        assert!(old[0]>= -1.350001 || old[1]>=1.349999);
+        assert!(old[0] >= -1.350001 || old[1] >= 1.349999);
     }
-    assert!(deck::distance(old,deck::station(q.spot))<1e-6);
+    assert!(deck::distance(old, deck::station(q.spot)) < 1e-6);
 }
 
 #[test]
 fn a_change_of_lane_can_take_more_than_one_step() {
     // A deck approach can leave a hand inside the stair stringer.
     // It takes several short steps to get the torso into the lane.
-    for start in [245,247,249,251] {
+    for start in [245, 247, 249, 251] {
         let mut q = Sailor::default();
         q.path.n = start;
         q.path.at = crate::deck::node(start);
         q.path.left = 1;
-        q.path.legs[0] = crate::deck::Leg(n:start+1,mode:1,spot:None);
+        q.path.legs[0] = crate::deck::Leg(n: start + 1, mode: 1, spot: None);
         let y = q.path.at[1];
-        q.offset = [0.0,-0.64*y.signum()];
+        q.offset = [0.0, -0.64 * y.signum()];
         let mut previous = place(q).unwrap();
         for _ in 0..5 {
-            let mut foot = Footing::new(q,Some(previous.to_array()),0.10);
+            let mut foot = Footing::new(q, Some(previous.to_array()), 0.10);
             foot.limit_step();
             q.offset = foot.offset;
             let at = place(q).unwrap();
-            assert!((at-previous).length()<=0.100001);
+            assert!((at - previous).length() <= 0.100001);
             previous = at;
         }
-        assert!((previous.y-y).abs()<=0.320001);
+        assert!((previous.y - y).abs() <= 0.320001);
     }
 }

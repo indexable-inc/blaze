@@ -22,21 +22,12 @@ pub(crate) struct BoundedSink<'a, P: Put + ?Sized> {
 impl<'a, P: Put + ?Sized> BoundedSink<'a, P> {
     #[inline]
     pub(crate) fn new(inner: &'a mut P, limit: usize) -> BoundedSink<'a, P> {
-        BoundedSink {
-            inner,
-            written: 0,
-            limit,
-            overflowed: false,
-        }
+        BoundedSink { inner, written: 0, limit, overflowed: false }
     }
 
     #[inline]
     pub(crate) fn check(&self) -> Result<(), JsEmitError> {
-        if self.overflowed {
-            Err(JsEmitError::OutputLimitExceeded { limit: self.limit })
-        } else {
-            Ok(())
-        }
+        if self.overflowed { Err(JsEmitError::OutputLimitExceeded { limit: self.limit }) } else { Ok(()) }
     }
 
     #[inline]
@@ -230,16 +221,10 @@ pub(crate) fn emit_ts_type<P: Put + ?Sized>(
     max_depth: u32,
 ) -> Result<(), JsEmitError> {
     if depth > max_depth {
-        return Err(JsEmitError::DepthExceeded {
-            depth,
-            limit: max_depth,
-        });
+        return Err(JsEmitError::DepthExceeded { depth, limit: max_depth });
     }
 
-    let next_depth = depth.checked_add(1).ok_or(JsEmitError::DepthExceeded {
-        depth,
-        limit: max_depth,
-    })?;
+    let next_depth = depth.checked_add(1).ok_or(JsEmitError::DepthExceeded { depth, limit: max_depth })?;
     let kind = cst.kind(node);
     if kind == SyntaxKind::REF_TYPE {
         // `&str` / `&'a str` -> `string`; `&[u8]` -> `Uint8Array`; `&T` -> `T`.
@@ -424,8 +409,7 @@ fn emit_path_ts_type<P: Put + ?Sized>(
             out.put_str("boolean");
             return Ok(());
         }
-        "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize"
-        | "f32" | "f64" => {
+        "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" | "f32" | "f64" => {
             out.put_str("number");
             return Ok(());
         }
@@ -433,8 +417,7 @@ fn emit_path_ts_type<P: Put + ?Sized>(
             out.put_str("bigint");
             return Ok(());
         }
-        "str" | "String" | "CompactString" | "char"
-        | "EdgeSecret" | "Secret" => {
+        "str" | "String" | "CompactString" | "char" | "EdgeSecret" | "Secret" => {
             out.put_str("string");
             return Ok(());
         }
@@ -450,9 +433,8 @@ fn emit_path_ts_type<P: Put + ?Sized>(
             out.put_str("KVNamespace");
             return Ok(());
         }
-        "R2Bucket" | "R2Object" | "R2ObjectBody" | "Request" | "Response" | "Headers" | "URL"
-        | "Cache" | "KVNamespace" | "D1Database" | "DurableObjectNamespace" | "Fetcher"
-        | "Queue" | "ExecutionContext" => {
+        "R2Bucket" | "R2Object" | "R2ObjectBody" | "Request" | "Response" | "Headers" | "URL" | "Cache"
+        | "KVNamespace" | "D1Database" | "DurableObjectNamespace" | "Fetcher" | "Queue" | "ExecutionContext" => {
             out.put_str(name);
             return Ok(());
         }

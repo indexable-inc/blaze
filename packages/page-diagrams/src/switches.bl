@@ -1,17 +1,21 @@
 //! One bit per switch. The example, results and warning all use the same bits.
 const PARAMETERS: [(&str, &str); 4] = [("photos", "Dir"), ("home", "Dir"), ("net", "Net"), ("mic", "Mic")];
-const TRIES: [(&str, u32); 4] = [
-    ("Read your photos", 0), ("Read your home folder", 1),
-    ("Record audio", 3), ("Send data online", 2),
-];
+const TRIES: [(&str, u32); 4] =
+    [("Read your photos", 0), ("Read your home folder", 1), ("Record audio", 3), ("Send data online", 2)];
 
 fn arguments(out: &mut impl core::fmt::Write, grants: u32, typed: bool) -> core::fmt::Result {
     let mut comma = false;
     for (i, (name, ty)) in PARAMETERS.iter().enumerate() {
-        if grants & (1 << i) == 0 { continue; }
-        if comma { out.write_str(r#"<span class="q">,</span> "#)?; }
+        if grants & (1 << i) == 0 {
+            continue;
+        }
+        if comma {
+            out.write_str(r#"<span class="q">,</span> "#)?;
+        }
         out.write_str(name)?;
-        if typed { write!(out, r#"<span class="q">:</span> {ty}"#)?; }
+        if typed {
+            write!(out, r#"<span class="q">:</span> {ty}"#)?;
+        }
         comma = true;
     }
     Ok(())
@@ -24,12 +28,16 @@ fn explain(out: &mut impl core::fmt::Write, grants: u32) -> core::fmt::Result {
     <a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a> "#)?;
         arguments(mut *out, grants, true)?;
     }
-    out.write_str(r#"
+    out.write_str(
+        r#"
 <span class="q">{</span>
-    <span class="p">thumbs</span><span class="q">::</span>make<span class="q">(</span>"#)?;
+    <span class="p">thumbs</span><span class="q">::</span>make<span class="q">(</span>"#,
+    )?;
     arguments(mut *out, grants, false)?;
-    out.write_str(r##"<span class="q">)</span>
-<span class="q">}</span></template><template data-target="#grants ul">"##)?;
+    out.write_str(
+        r##"<span class="q">)</span>
+<span class="q">}</span></template><template data-target="#grants ul">"##,
+    )?;
     for (name, i) in TRIES {
         if grants & (1 << i) != 0 {
             write!(out, "<li>{name}<span>allowed</span></li>")?;
@@ -40,7 +48,11 @@ fn explain(out: &mut impl core::fmt::Write, grants: u32) -> core::fmt::Result {
     out.write_str("</template>")?;
     for i in 0..4 {
         let pressed = grants & (1 << i) != 0;
-        write!(out, r##"<template data-target="#grants .tags button:nth-child({})" data-attr="aria-pressed">{pressed}</template>"##, i + 1)?;
+        write!(
+            out,
+            r##"<template data-target="#grants .tags button:nth-child({})" data-attr="aria-pressed">{pressed}</template>"##,
+            i + 1
+        )?;
     }
     let risk = grants & 4 != 0 && grants & 10 != 0;
     let status = if grants & 1 == 0 {
@@ -85,7 +97,13 @@ fn draw(out: &mut impl core::fmt::Write, s: &mut super::State, t: f64) -> core::
         let dx = x + (*at * 2.0 - 1.0) * 0.27 * scale;
         b.add([dx, 0.0, 0.15 * scale], [0.29 * scale, 0.29 * scale, 0.12 * scale], 0.10 * scale, slider, 0.0)?;
         for d in [-1.0, 0.0, 1.0] {
-            b.add([dx + d * 0.07 * scale, 0.0, 0.268 * scale], [0.014 * scale, 0.15 * scale, 0.012 * scale], 0.01 * scale, grip, 0.0)?;
+            b.add(
+                [dx + d * 0.07 * scale, 0.0, 0.268 * scale],
+                [0.014 * scale, 0.15 * scale, 0.012 * scale],
+                0.01 * scale,
+                grip,
+                0.0,
+            )?;
         }
     }
     explain(mut *out, s.grants)

@@ -40,12 +40,18 @@ fn whole(high: u16, low: u16) -> u32 {
 }
 
 impl Bitmap {
-    pub fn new() -> Bitmap { Bitmap::default() }
+    pub fn new() -> Bitmap {
+        Bitmap::default()
+    }
 
-    pub fn is_empty(self) -> bool { self.parts.is_empty() }
+    pub fn is_empty(self) -> bool {
+        self.parts.is_empty()
+    }
 
     /// How many numbers there are.
-    pub fn len(self) -> u64 { self.parts.iter().map(|(_, part)| u64::from(part.count())).sum() }
+    pub fn len(self) -> u64 {
+        self.parts.iter().map(|(_, part)| u64::from(part.count())).sum()
+    }
 
     fn find(self, high: u16) -> Result<usize, usize> {
         self.parts.binary_search_by_key(&high, |(high, _)| *high)
@@ -70,7 +76,7 @@ impl Bitmap {
             Err(at) => {
                 self.parts.insert(at, (high, Part::Few(vec![low])));
                 true
-            },
+            }
         }
     }
 
@@ -96,7 +102,8 @@ impl Bitmap {
     /// How many numbers are at most `number`.
     pub fn rank(self, number: u32) -> u64 {
         let (high, low) = halves(number);
-        let before = self.parts.iter().take_while(|(at, _)| *at < high).map(|(_, part)| u64::from(part.count())).sum::<u64>();
+        let before =
+            self.parts.iter().take_while(|(at, _)| *at < high).map(|(_, part)| u64::from(part.count())).sum::<u64>();
         before + self.find(high).map_or(0, |at| u64::from(self.parts[at].1.rank(low)))
     }
 
@@ -109,7 +116,8 @@ impl Bitmap {
 
     fn combine(self, other: &Bitmap, op: Op) -> Bitmap {
         let (mut left, mut right) = (self.parts.as_slice(), other.parts.as_slice());
-        let mut parts = Vec::with_capacity(if op == .And { left.len().min(right.len()) } else { left.len() + right.len() });
+        let mut parts =
+            Vec::with_capacity(if op == .And { left.len().min(right.len()) } else { left.len() + right.len() });
         loop {
             match (left, right) {
                 ([(high, a), rest @ ..], [(other, b), others @ ..]) if high == other => {
@@ -117,19 +125,19 @@ impl Bitmap {
                         parts.push((*high, part));
                     }
                     (left, right) = (rest, others);
-                },
+                }
                 ([first @ (high, _), rest @ ..], [(other, _), ..]) if high < other => {
                     if op != .And {
                         parts.push(first.clone());
                     }
                     left = rest;
-                },
+                }
                 ([_, ..], [first, others @ ..]) => {
                     if op.keeps_right() {
                         parts.push(first.clone());
                     }
                     right = others;
-                },
+                }
                 (left, right) => {
                     if op != .And {
                         parts.extend_from_slice(left);
@@ -138,7 +146,7 @@ impl Bitmap {
                         parts.extend_from_slice(right);
                     }
                     return Bitmap { parts };
-                },
+                }
             }
         }
     }
@@ -146,23 +154,31 @@ impl Bitmap {
 
 impl BitAnd for &Bitmap {
     type Output = Bitmap;
-    fn bitand(move self, move other: &Bitmap) -> Bitmap { self.combine(other, .And) }
+    fn bitand(move self, move other: &Bitmap) -> Bitmap {
+        self.combine(other, .And)
+    }
 }
 
 impl BitOr for &Bitmap {
     type Output = Bitmap;
-    fn bitor(move self, move other: &Bitmap) -> Bitmap { self.combine(other, .Or) }
+    fn bitor(move self, move other: &Bitmap) -> Bitmap {
+        self.combine(other, .Or)
+    }
 }
 
 impl BitXor for &Bitmap {
     type Output = Bitmap;
-    fn bitxor(move self, move other: &Bitmap) -> Bitmap { self.combine(other, .Xor) }
+    fn bitxor(move self, move other: &Bitmap) -> Bitmap {
+        self.combine(other, .Xor)
+    }
 }
 
 /// The numbers that the other set does not have.
 impl Sub for &Bitmap {
     type Output = Bitmap;
-    fn sub(move self, move other: &Bitmap) -> Bitmap { self.combine(other, .Less) }
+    fn sub(move self, move other: &Bitmap) -> Bitmap {
+        self.combine(other, .Less)
+    }
 }
 
 impl PartialEq for Bitmap {
@@ -203,7 +219,8 @@ impl From<RangeInclusive<u32>> for Bitmap {
         }
         let ((from, first), (to, last)) = (halves(*range.start()), halves(*range.end()));
         let part = |high: u16| {
-            let run = Run { first: if high == from { first } else { 0 }, last: if high == to { last } else { u16::MAX } };
+            let run =
+                Run { first: if high == from { first } else { 0 }, last: if high == to { last } else { u16::MAX } };
             (high, Part::Runs(vec![run]))
         };
         Bitmap { parts: (from..=to).map(part).collect() }

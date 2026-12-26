@@ -13,8 +13,8 @@ use core::alloc::Allocator;
 use super::{
     SimplifyError,
     dce::{
-        Item, NONE, clear_code_columns, constant_of, copy_remapped_checked, each,
-        for_each_use, scratch_owners, push_iconst_at, push_inst_at,
+        Item, NONE, clear_code_columns, constant_of, copy_remapped_checked, each, for_each_use, push_iconst_at,
+        push_inst_at, scratch_owners,
     },
     escape::AllocRole,
     to_idx, to_u32,
@@ -66,13 +66,7 @@ fn layout_word(view: &View<'_>, value: u32) -> Option<u128> {
     constant_of(view, value)
 }
 
-fn layout(
-    view: &View<'_>,
-    args: &[u32],
-    size_arg: usize,
-    align_arg: Option<usize>,
-    zeroed: bool,
-) -> Option<Edit> {
+fn layout(view: &View<'_>, args: &[u32], size_arg: usize, align_arg: Option<usize>, zeroed: bool) -> Option<Edit> {
     let size = layout_word(view, *args.get(size_arg)?)?;
     let align = match align_arg {
         Some(index) if index != size_arg => layout_word(view, *args.get(index)?)?,
@@ -103,7 +97,8 @@ fn matching_free(view: &View<'_>, args: &[u32], ptr_arg: usize, edits: &[Edit]) 
     if !sized_free {
         return (args.len() == 1).then_some(base);
     }
-    if ptr_arg == 0 && args.len() == 3
+    if ptr_arg == 0
+        && args.len() == 3
         && layout_word(view, *args.get(1)?) == Some(u128::from(size))
         && layout_word(view, *args.get(2)?) == Some(1u128 << align)
     {
@@ -155,7 +150,9 @@ fn analyze<A: Allocator + Copy>(
                     *reason = Refusal::Loop;
                 }
             });
-            if !complete { return None; }
+            if !complete {
+                return None;
+            }
         }
     }
     // Verification skips dominance checks in unreachable blocks. Treat any
@@ -172,7 +169,9 @@ fn analyze<A: Allocator + Copy>(
                         complete = false;
                     }
                 });
-                if !complete { return None; }
+                if !complete {
+                    return None;
+                }
             }
         }
     }
@@ -213,13 +212,12 @@ fn analyze<A: Allocator + Copy>(
                         let mut call = view.operands(p);
                         let _ = call.reference();
                         let sig = view.sig(call.sig());
-                        sig.rets.first().and_then(|ret| view.facts(ret)).is_some_and(|facts| {
-                            facts.bits & ParamFactsRec::NONNULL != 0
-                        })
+                        sig.rets
+                            .first()
+                            .and_then(|ret| view.facts(ret))
+                            .is_some_and(|facts| facts.bits & ParamFactsRec::NONNULL != 0)
                     };
-                    if !matches!(cond, IntCond::Eq | IntCond::Ne)
-                        || !(null_check(a, b) || null_check(b, a))
-                    {
+                    if !matches!(cond, IntCond::Eq | IntCond::Ne) || !(null_check(a, b) || null_check(b, a)) {
                         reject(to_u32(a), Refusal::Escape);
                         reject(to_u32(b), Refusal::Escape);
                     }
@@ -260,36 +258,35 @@ fn analyze<A: Allocator + Copy>(
                 // LIR disallows pointer bitcasts. Exposure, address observations,
                 // indirect and opaque calls (even pure calls may return aliases),
                 // volatile accesses and all unsupported uses disqualify a root.
-                Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst
-                | Op::Null | Op::Uninit | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
-                | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
-                | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat
-                | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax
-                | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
-                | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap
-                | Op::Bitrev | Op::Fcmp | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc
-                | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub
-                | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum
-                | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil
-                | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume
-                | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr
-                | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load
-                | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad
-                | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract
-                | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
-                | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
-                | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
-                | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call
-                | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress
-                | Op::ReturnAddress | Op::StackPointer | Op::Return | Op::Unreachable | Op::Trap
-                | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect
-                | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier
-                | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample
+                Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
+                | Op::Uninit | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
+                | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr
+                | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin
+                | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow
+                | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt
+                | Op::Bswap | Op::Bitrev | Op::Fcmp | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc
+                | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul
+                | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign
+                | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround
+                | Op::Fma | Op::Fmuladd | Op::Assume | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr
+                | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load
+                | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore
+                | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle
+                | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
+                | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
+                | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore
+                | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm
+                | Op::Project | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Return
+                | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall
+                | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast
+                | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample
                 | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => {
                     for_each_use(view, inst, |v| reject(v, Refusal::Escape));
                 }
             }
-            if !complete { return None; }
+            if !complete {
+                return None;
+            }
         }
     }
     Some(())
@@ -302,9 +299,7 @@ pub fn stack_promo<A: Allocator + Copy>(
     classify: impl Fn(u32, usize) -> StackAllocRole,
     alloc: A,
 ) -> Result<StackPromoOutput<A>, SimplifyError> {
-    let invalid = |inst| SimplifyError::Refused {
-        inst, what: "stack promotion index outside its column",
-    };
+    let invalid = |inst| SimplifyError::Refused { inst, what: "stack promotion index outside its column" };
     let mut stats = StackPromoStats::default();
     let allocator = blaze_own::Erased::new(alloc);
     let scratch = allocator.handle();
@@ -318,9 +313,7 @@ pub fn stack_promo<A: Allocator + Copy>(
         let sig = view.sig(operands.sig());
         let args = operands.values().0;
         let (size, align, zeroed) = match classify(callee, args.len()) {
-            StackAllocRole::Ordinary(AllocRole::Alloc { size_arg, align_arg }) => {
-                (size_arg, align_arg, false)
-            }
+            StackAllocRole::Ordinary(AllocRole::Alloc { size_arg, align_arg }) => (size_arg, align_arg, false),
             StackAllocRole::Zeroed { size_arg, align_arg } => (size_arg, align_arg, true),
             StackAllocRole::Ordinary(
                 AllocRole::Dealloc { .. } | AllocRole::EscapingCall | AllocRole::NonEscapingCall,
@@ -333,12 +326,13 @@ pub fn stack_promo<A: Allocator + Copy>(
             || sig.params.iter().chain(sig.rets).any(|p| p.kind != ParamKind::Value.to_byte())
         {
             stats.refused_escape += 1;
-        } else if let Some(edit @ Edit::Slot { size, align, .. }) =
-            layout(&view, args, size, align, zeroed)
-        {
-            if sig.rets.first().and_then(|ret| view.facts(ret)).is_some_and(|facts| {
-                facts.align > align || facts.deref > u64::from(size) || facts.range != 0
-            }) {
+        } else if let Some(edit @ Edit::Slot { size, align, .. }) = layout(&view, args, size, align, zeroed) {
+            if sig
+                .rets
+                .first()
+                .and_then(|ret| view.facts(ret))
+                .is_some_and(|facts| facts.align > align || facts.deref > u64::from(size) || facts.range != 0)
+            {
                 stats.refused_escape += 1;
                 continue;
             }
@@ -397,9 +391,7 @@ pub fn stack_promo<A: Allocator + Copy>(
     let mut next = 0u32;
     for (inst, edit) in edits.iter_mut().enumerate() {
         let width = match *edit {
-            Edit::Slot { zeroed, .. } if refused.get(inst) == Some(&Refusal::None) => {
-                if zeroed { 4 } else { 1 }
-            }
+            Edit::Slot { zeroed, .. } if refused.get(inst) == Some(&Refusal::None) => if zeroed { 4 } else { 1 },
             Edit::Free(base) if refused.get(to_idx(base)) == Some(&Refusal::None) => {
                 stats.deallocs_elided += 1;
                 continue;
@@ -410,9 +402,9 @@ pub fn stack_promo<A: Allocator + Copy>(
             }
         };
         *values.get_mut(inst).ok_or_else(|| invalid(inst))? = next;
-        next = next.checked_add(width).ok_or(SimplifyError::Refused {
-            inst, what: "too many values after stack promotion",
-        })?;
+        next = next
+            .checked_add(width)
+            .ok_or(SimplifyError::Refused { inst, what: "too many values after stack promotion" })?;
     }
     let mut func = view.to_func_in(alloc);
     clear_code_columns(&mut func);
@@ -458,11 +450,11 @@ mod tests {
 
     use super::{StackAllocRole, stack_promo};
     use crate::{
-        simplify::sound_tests::{must_ok, must_some},
         BlockKind, Builder, Flags, Func, IntCond, Op, Ty, View,
         builder::{MemAttrs, Param, Variadic},
         func::{Conv, ParamFactsRec, RefId, RefKind},
         interp::{self, CalleeProvider, EvalMem, EvalOutcome, SimVal},
+        simplify::sound_tests::{must_ok, must_some},
         simplify::{escape::AllocRole, sroa},
         verify,
     };
@@ -727,9 +719,10 @@ mod tests {
         let after = out.func.view();
         must_ok(verify::verify_in(after, TestHeap));
         assert!(after.slots.is_empty());
-        assert!((0..after.len()).any(|i| {
-            after.op(i) == Op::Call && after.reference(after.operands(i).reference()).place == 0
-        }));
+        assert!(
+            (0..after.len())
+                .any(|i| { after.op(i) == Op::Call && after.reference(after.operands(i).reference()).place == 0 })
+        );
     }
 
     #[test]
@@ -807,8 +800,13 @@ mod tests {
     #[test]
     fn layout_must_be_constant_bounded_and_aligned() {
         for (size, alignment) in [
-            (Some(257), 8), (Some(32), 32), (None, 8), (Some(u128::from(u64::MAX)), 8),
-            (Some(0), 8), (Some(32), 0), (Some(32), 3),
+            (Some(257), 8),
+            (Some(32), 32),
+            (None, 8),
+            (Some(u128::from(u64::MAX)), 8),
+            (Some(0), 8),
+            (Some(32), 0),
+            (Some(32), 3),
         ] {
             refused(Case::Layout(size, alignment));
         }
@@ -861,9 +859,7 @@ mod tests {
         must_ok(verify::verify_in(out.func.view(), TestHeap));
         let alloc = heap().alloc();
         let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
-        let result = interp::eval(
-            out.func.view(), &[SimVal::Scalar(73)], &mut mem, &interp::NoCallees, alloc,
-        );
+        let result = interp::eval(out.func.view(), &[SimVal::Scalar(73)], &mut mem, &interp::NoCallees, alloc);
         assert_eq!(result.outcome, EvalOutcome::Returned([73, 0], 1));
     }
 
@@ -878,11 +874,7 @@ mod tests {
         for (size, expected) in [(256, 1), (257, 0)] {
             let input = program(Case::Layout(Some(size), 16));
             let view = input.view();
-            let out = must_ok(crate::simplify::escape::promote_heap_to_stack(
-                view,
-                |id| role(view, id),
-                TestHeap,
-            ));
+            let out = must_ok(crate::simplify::escape::promote_heap_to_stack(view, |id| role(view, id), TestHeap));
             assert_eq!(out.stats.promoted_to_stack, expected);
             assert_eq!(out.stats.deallocs_elided, expected);
         }

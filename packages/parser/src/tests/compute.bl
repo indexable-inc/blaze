@@ -95,16 +95,9 @@ fn dot(x: f32, y: f32) -> f32 {
     for ext in [Extensions::NUMERIC, Extensions::BLAZE_2027] {
         let tree = clean_with(contract, ext);
         assert_eq!(tree.iter().filter(|it| *it == "WITH_EXPR").count(), 1, "{ext:?}: {tree:#?}");
-        assert_eq!(
-            tree.iter().filter(|it| *it == "WITH_BINDING").count(),
-            3,
-            "{ext:?}: {tree:#?}"
-        );
+        assert_eq!(tree.iter().filter(|it| *it == "WITH_BINDING").count(), 3, "{ext:?}: {tree:#?}");
         assert!(
-            has_run(
-                &tree,
-                &["WITH_EXPR", "WITH_KW \"with\"", "WHITESPACE \" \"", "NAME", "IDENT \"numeric\""]
-            ),
+            has_run(&tree, &["WITH_EXPR", "WITH_KW \"with\"", "WHITESPACE \" \"", "NAME", "IDENT \"numeric\""]),
             "{ext:?}: {tree:#?}"
         );
     }
@@ -185,21 +178,13 @@ fn plain_rust_unchanged_and_extensions_strictly_gated() {
     }
 
     // Cross-gating: `COMPUTE` alone rejects `with numeric`, and `NUMERIC` alone rejects `for [i: N]` / `sum[k: K]`.
-    let (_, numeric_err_under_compute) = parse_with_extensions(
-        "fn f() { with numeric(acc = f32, reassociate) { x } }",
-        Extensions::COMPUTE,
-    );
-    assert!(
-        !numeric_err_under_compute.is_empty(),
-        "with numeric(...) must be gated on Extensions::NUMERIC"
-    );
+    let (_, numeric_err_under_compute) =
+        parse_with_extensions("fn f() { with numeric(acc = f32, reassociate) { x } }", Extensions::COMPUTE);
+    assert!(!numeric_err_under_compute.is_empty(), "with numeric(...) must be gated on Extensions::NUMERIC");
 
     let (_, compute_err_under_numeric) =
         parse_with_extensions("fn f() { for [i: N] { sum[k: K](a[i, k]) } }", Extensions::NUMERIC);
-    assert!(
-        !compute_err_under_numeric.is_empty(),
-        "for [i: N] / sum[k: K] must be gated on Extensions::COMPUTE"
-    );
+    assert!(!compute_err_under_numeric.is_empty(), "for [i: N] / sum[k: K] must be gated on Extensions::COMPUTE");
 }
 
 #[test]
@@ -231,30 +216,13 @@ fn ocean_step<const W: usize, const H: usize>(
         assert!(
             has_run(
                 &tree,
-                &[
-                    "FOR_EXPR",
-                    "INDEX_EXPR",
-                    "PATH_EXPR",
-                    "PATH",
-                    "PATH_SEGMENT",
-                    "NAME_REF",
-                    "IDENT \"stencil\""
-                ]
+                &["FOR_EXPR", "INDEX_EXPR", "PATH_EXPR", "PATH", "PATH_SEGMENT", "NAME_REF", "IDENT \"stencil\""]
             ),
             "{ext:?}: {tree:#?}"
         );
-        assert!(
-            has_run(&tree, &["IDENT \"grad\"", "L_BRACK \"[\""]),
-            "{ext:?}: {tree:#?}"
-        );
-        assert!(
-            has_run(&tree, &["IDENT \"vjp\"", "L_BRACK \"[\""]),
-            "{ext:?}: {tree:#?}"
-        );
-        assert!(
-            has_run(&tree, &["IDENT \"jvp\"", "L_BRACK \"[\""]),
-            "{ext:?}: {tree:#?}"
-        );
+        assert!(has_run(&tree, &["IDENT \"grad\"", "L_BRACK \"[\""]), "{ext:?}: {tree:#?}");
+        assert!(has_run(&tree, &["IDENT \"vjp\"", "L_BRACK \"[\""]), "{ext:?}: {tree:#?}");
+        assert!(has_run(&tree, &["IDENT \"jvp\"", "L_BRACK \"[\""]), "{ext:?}: {tree:#?}");
     }
 
     // Additional forms: statement-position stencil without semicolon, trailing commas, nested
@@ -285,10 +253,7 @@ fn ocean_step<const W: usize, const H: usize>(
         let (_, none_errs) = parse_with_extensions(gated, Extensions::NONE);
         assert!(!none_errs.is_empty(), "expected syntax error under Extensions::NONE for: {gated}");
         let (_, numeric_errs) = parse_with_extensions(gated, Extensions::NUMERIC);
-        assert!(
-            !numeric_errs.is_empty(),
-            "expected syntax error under Extensions::NUMERIC for: {gated}"
-        );
+        assert!(!numeric_errs.is_empty(), "expected syntax error under Extensions::NUMERIC for: {gated}");
     }
 
     // Plain Rust single-index call expressions (`arr[i](arg)`) remain byte-for-byte identical
@@ -307,10 +272,7 @@ fn ocean_step<const W: usize, const H: usize>(
 #[test]
 fn with_assignment_calls_require_a_following_block_to_be_bindings() {
     for ext in [Extensions::NONE, Extensions::BLAZE_2027] {
-        let tree = clean_with(
-            "fn f() { with(x = 1); with(a = with(b = 1)); with(c = with(d = 1)) { work(); } }",
-            ext,
-        );
+        let tree = clean_with("fn f() { with(x = 1); with(a = with(b = 1)); with(c = with(d = 1)) { work(); } }", ext);
         assert_eq!(tree.iter().filter(|it| *it == "CALL_EXPR").count(), 5, "{tree:?}");
         assert_eq!(tree.iter().filter(|it| *it == "WITH_EXPR").count(), 1, "{tree:?}");
     }

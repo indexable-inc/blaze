@@ -234,7 +234,10 @@ mod tests {
         let topics = crate::profiles::SYSTEM_NOTE_PARTS.len();
         assert_eq!(ids[0], "system_prompt");
         assert!(ids[1..=topics].iter().all(|i| i.starts_with("note.")));
-        assert!(p.iter().any(|p| p.id == "note.goals" && p.tokens > 0), "the always-on objective policy is visible in launch context accounting");
+        assert!(
+            p.iter().any(|p| p.id == "note.goals" && p.tokens > 0),
+            "the always-on objective policy is visible in launch context accounting"
+        );
         assert_eq!(&ids[topics + 1..], ["mcp_tools", "messages", "messages.user", "messages.assistant"]);
         assert_eq!(p.iter().find(|p| p.id == "messages").map(|p| p.tokens), Some(22));
         assert!(p.iter().filter(|p| !p.id.starts_with("note.")).all(|p| p.estimate.is_empty()));
@@ -255,7 +258,8 @@ mod tests {
                 "assistantMessageTokens": 300, "userMessageTokens": 400},
         });
         let p = claude_parts(J::of(&a), h());
-        let under: Vec<(&str, u64)> = p.iter().filter(|p| p.of == "messages").map(|p| (p.id.as_str(), p.tokens)).collect();
+        let under: Vec<(&str, u64)> =
+            p.iter().filter(|p| p.of == "messages").map(|p| (p.id.as_str(), p.tokens)).collect();
         assert_eq!(
             under,
             [
@@ -276,7 +280,10 @@ mod tests {
         let mut l = Ledger::default();
         l.user("count the files in src", h());
         let (a, t) = (h(), |s: &str| proto::text(s, h()));
-        l.see(&Body::ToolCall { block: t("c"), name: t("ts"), input: value!(in a; {"code": "await glob('src/*')"}) }, a);
+        l.see(
+            &Body::ToolCall { block: t("c"), name: t("ts"), input: value!(in a; {"code": "await glob('src/*')"}) },
+            a,
+        );
         l.see(&Body::ToolResult { block: t("c"), text: t("a.rs\nb.rs\nc.rs"), error: false }, a);
         l.see(&Body::Block { block: t("m"), kind: Kind::Text, text: t("3 files.") }, a);
         let used = 20_000;

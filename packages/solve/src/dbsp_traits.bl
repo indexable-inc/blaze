@@ -30,8 +30,8 @@ use blaze_hash::cap::{OrderMap, OrderSet, Set};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 
-pub use crate::dbsp_impls::SelfHeadKey;
 use crate::coherence::Permit;
+pub use crate::dbsp_impls::SelfHeadKey;
 use crate::eval::Answer;
 use crate::facts::{ImplFlags, ImplHeader, ImplPolarity, TraitDef, TraitFlags};
 use crate::guarded::guard;
@@ -111,9 +111,8 @@ impl<K: Copy + Ord> ZSet<K> {
     ///
     /// Widens weights to `i128` while accumulating duplicates so cancelling batches produce the
     /// exact same result in every input order.
-    pub fn from_entries(
-        entries: impl IntoIterator<Item = (K, ZWeight)>,
-    ) -> Result<Self, TraitDbspError> using alloc: Alloc<'_> {
+    pub fn from_entries(entries: impl IntoIterator<Item = (K, ZWeight)>) -> Result<Self, TraitDbspError>
+    using alloc: Alloc<'_> {
         Self::from_wide_unsorted(|wide| {
             for (k, w) in entries {
                 if w != 0 {
@@ -185,8 +184,7 @@ impl<K: Copy + Ord> ZSet<K> {
     }
 
     /// DBSP differentiation operator `D`: returns `current - previous` in linear merge time.
-    pub fn differentiate(previous: &Self, current: &Self) -> Result<Self, TraitDbspError>
-    using alloc: Alloc<'_> {
+    pub fn differentiate(previous: &Self, current: &Self) -> Result<Self, TraitDbspError> using alloc: Alloc<'_> {
         Self::merge_signed(current.as_slice(), previous.as_slice(), -1)
     }
 
@@ -202,11 +200,8 @@ impl<K: Copy + Ord> ZSet<K> {
         Self { entries: out }
     }
 
-    fn merge_signed(
-        lhs: &[(K, ZWeight)],
-        rhs: &[(K, ZWeight)],
-        rhs_sign: i64,
-    ) -> Result<Self, TraitDbspError> using alloc: Alloc<'_> {
+    fn merge_signed(lhs: &[(K, ZWeight)], rhs: &[(K, ZWeight)], rhs_sign: i64) -> Result<Self, TraitDbspError>
+    using alloc: Alloc<'_> {
         let mut out = guard(Vec::<(K, ZWeight)>::with_capacity(lhs.len().saturating_add(rhs.len()).min(4096)), alloc);
         let (mut left, mut right) = (lhs, rhs);
         while let (Some((&(lk, lw), ls)), Some((&(rk, rw), rs))) = (left.split_first(), right.split_first()) {
@@ -247,9 +242,8 @@ impl<K: Copy + Ord> ZSet<K> {
         Ok(Self { entries: LinearGuard::dismiss(out).0 })
     }
 
-    fn from_wide_unsorted(
-        build: impl FnOnce(&mut Vec<(K, i128)>),
-    ) -> Result<Self, TraitDbspError> using alloc: Alloc<'_> {
+    fn from_wide_unsorted(build: impl FnOnce(&mut Vec<(K, i128)>)) -> Result<Self, TraitDbspError>
+    using alloc: Alloc<'_> {
         let mut wide = guard(Vec::<(K, i128)>::new(), alloc);
         build(&mut wide.0);
         wide.0.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -353,8 +347,8 @@ fn append_join_product<K1, K2, Out, P, F>(
     rhs: &ZSet<K2>,
     matches: &P,
     project: &F,
-) using alloc: Alloc<'_>
-where
+)
+using alloc: Alloc<'_> where
     K1: Copy + Ord,
     K2: Copy + Ord,
     Out: Copy + Ord,
@@ -395,14 +389,9 @@ impl TraitMeta {
 
     /// Derives [`TraitMeta`] directly from a solver [`TraitDef`].
     pub const fn from_trait_def(trait_id: TraitId, def: &TraitDef<'_>) -> Self {
-        let intrinsic_inherited = matches!(
-            def.lang,
-            Some(Lang::Copy | Lang::Drop | Lang::Destruct | Lang::Send | Lang::Sync | Lang::Unpin)
-        );
-        let intrinsic_root_only = matches!(
-            def.lang,
-            Some(Lang::Sized | Lang::MetaSized | Lang::PointeeSized)
-        );
+        let intrinsic_inherited =
+            matches!(def.lang, Some(Lang::Copy | Lang::Drop | Lang::Destruct | Lang::Send | Lang::Sync | Lang::Unpin));
+        let intrinsic_root_only = matches!(def.lang, Some(Lang::Sized | Lang::MetaSized | Lang::PointeeSized));
         Self { trait_id, flags: def.flags, intrinsic_inherited, intrinsic_root_only }
     }
 
@@ -585,8 +574,9 @@ impl CoherenceConflict {
 
     const fn impl_ids(self) -> (ImplId, Option<ImplId>) {
         match self {
-            Self::OverlappingImpls { impl_a, impl_b, .. }
-            | Self::PolarityConflict { impl_a, impl_b, .. } => (impl_a, Some(impl_b)),
+            Self::OverlappingImpls { impl_a, impl_b, .. } | Self::PolarityConflict { impl_a, impl_b, .. } => {
+                (impl_a, Some(impl_b))
+            }
             Self::ScopedCoherentTrait { impl_id, .. } => (impl_id, None),
         }
     }
@@ -678,12 +668,7 @@ pub struct DeltaReport {
 
 impl DeltaReport {
     const fn empty(goals_untouched: usize) -> Self {
-        Self {
-            goals_recomputed: 0,
-            goals_untouched,
-            coherence_conflicts: Vec::new(),
-            dirty_answers: Vec::new(),
-        }
+        Self { goals_recomputed: 0, goals_untouched, coherence_conflicts: Vec::new(), dirty_answers: Vec::new() }
     }
 }
 
@@ -734,10 +719,8 @@ const fn permit_classes(
 ) -> Option<Permit> {
     match (a.0, b.0) {
         (ImplPolarity::Reservation, _) | (_, ImplPolarity::Reservation) => Some(Permit::Reservation),
-        (ImplPolarity::Positive, ImplPolarity::Negative)
-        | (ImplPolarity::Negative, ImplPolarity::Positive) => None,
-        (ImplPolarity::Positive, ImplPolarity::Positive)
-        | (ImplPolarity::Negative, ImplPolarity::Negative) => {
+        (ImplPolarity::Positive, ImplPolarity::Negative) | (ImplPolarity::Negative, ImplPolarity::Positive) => None,
+        (ImplPolarity::Positive, ImplPolarity::Positive) | (ImplPolarity::Negative, ImplPolarity::Negative) => {
             if (a.1 || b.1) && !trait_is_coherent {
                 Some(Permit::ScopedImpl)
             } else if trait_flags.has(TraitFlags::MARKER) {
@@ -760,13 +743,13 @@ pub const fn classify_overlap_conflict(
         return None;
     }
     match (a.polarity, b.polarity) {
-        (ImplPolarity::Positive, ImplPolarity::Negative)
-        | (ImplPolarity::Negative, ImplPolarity::Positive) => {
+        (ImplPolarity::Positive, ImplPolarity::Negative) | (ImplPolarity::Negative, ImplPolarity::Positive) => {
             Some(CoherenceConflict::polarity(a.trait_id, a.impl_id, b.impl_id))
         }
         (ImplPolarity::Reservation, _) | (_, ImplPolarity::Reservation) => None,
-        (ImplPolarity::Positive, ImplPolarity::Positive)
-        | (ImplPolarity::Negative, ImplPolarity::Negative) => Some(CoherenceConflict::overlapping(a.trait_id, a.impl_id, b.impl_id)),
+        (ImplPolarity::Positive, ImplPolarity::Positive) | (ImplPolarity::Negative, ImplPolarity::Negative) => {
+            Some(CoherenceConflict::overlapping(a.trait_id, a.impl_id, b.impl_id))
+        }
     }
 }
 
@@ -774,11 +757,28 @@ const fn numeric_family(head: SelfHeadKey) -> Option<SelfHeadKey> {
     match head.0 {
         Shape::Int(_) | Shape::Uint(_) => Some(SelfHeadKey(Shape::AnyInt)),
         Shape::Float(_) => Some(SelfHeadKey(Shape::AnyFloat)),
-        Shape::Pat | Shape::Bool | Shape::Char | Shape::Str | Shape::Never
-        | Shape::Tuple(_) | Shape::Record(_, _) | Shape::Union(_) | Shape::Ref(_)
-        | Shape::OutRef | Shape::Ptr(_) | Shape::Array | Shape::Slice | Shape::Adt(_)
-        | Shape::Foreign(_) | Shape::FnDef(_) | Shape::FnPtr(_) | Shape::Closure(_)
-        | Shape::Coroutine(_) | Shape::Dynamic(_) | Shape::AnyInt | Shape::AnyFloat
+        Shape::Pat
+        | Shape::Bool
+        | Shape::Char
+        | Shape::Str
+        | Shape::Never
+        | Shape::Tuple(_)
+        | Shape::Record(_, _)
+        | Shape::Union(_)
+        | Shape::Ref(_)
+        | Shape::OutRef
+        | Shape::Ptr(_)
+        | Shape::Array
+        | Shape::Slice
+        | Shape::Adt(_)
+        | Shape::Foreign(_)
+        | Shape::FnDef(_)
+        | Shape::FnPtr(_)
+        | Shape::Closure(_)
+        | Shape::Coroutine(_)
+        | Shape::Dynamic(_)
+        | Shape::AnyInt
+        | Shape::AnyFloat
         | Shape::Blanket => None,
     }
 }
@@ -875,11 +875,7 @@ struct TraitImplBucket<'storage> {
 
 impl<'storage> TraitImplBucket<'storage> {
     const fn new() -> Self {
-        Self {
-            by_head: OrderMap::new(),
-            int_heads: OrderSet::new(),
-            float_heads: OrderSet::new(),
-        }
+        Self { by_head: OrderMap::new(), int_heads: OrderSet::new(), float_heads: OrderSet::new() }
     }
 
     fn is_empty(&self) -> bool {
@@ -1074,8 +1070,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
     }
 
     /// Exports the current integrated `SuperTraitTable` relation as a canonical sorted [`ZSet`].
-    pub fn supertrait_zset(&self) -> Result<ZSet<SuperTraitEdge>, TraitDbspError>
-    using alloc: Alloc<'_> {
+    pub fn supertrait_zset(&self) -> Result<ZSet<SuperTraitEdge>, TraitDbspError> using alloc: Alloc<'_> {
         ZSet::from_entries(self.super_weights.iter().map(|(&k, &w)| (k, w)))
     }
 
@@ -1100,12 +1095,9 @@ impl<'storage> IncrementalTraitSolver<'storage> {
         }
         let _previous: Option<_> = self.bind_storage(alloc).insert(meta.trait_id, meta);
 
-        let marker_changed =
-            prev.flags.has(TraitFlags::MARKER) != meta.flags.has(TraitFlags::MARKER);
-        let inherited_coherence_changed =
-            prev.is_coherent_for_subtrait() != meta.is_coherent_for_subtrait();
-        let root_coherence_changed =
-            prev.is_directly_coherent_as_root() != meta.is_directly_coherent_as_root();
+        let marker_changed = prev.flags.has(TraitFlags::MARKER) != meta.flags.has(TraitFlags::MARKER);
+        let inherited_coherence_changed = prev.is_coherent_for_subtrait() != meta.is_coherent_for_subtrait();
+        let root_coherence_changed = prev.is_directly_coherent_as_root() != meta.is_directly_coherent_as_root();
 
         if !marker_changed && !inherited_coherence_changed && !root_coherence_changed {
             return Ok(DeltaReport::empty(self.active_goals.len()));
@@ -1129,11 +1121,8 @@ impl<'storage> IncrementalTraitSolver<'storage> {
             let _inserted: bool = selection_traits.insert(meta.trait_id);
             self.propagate_subtraits(selection_traits, plant);
         }
-        let selection: &OrderSet<TraitId> = if marker_changed && inherited_coherence_changed {
-            coherence_traits
-        } else {
-            selection_traits
-        };
+        let selection: &OrderSet<TraitId> =
+            if marker_changed && inherited_coherence_changed { coherence_traits } else { selection_traits };
         let report = self.recompute_affected_goals(
             selection,
             core::iter::empty(),
@@ -1154,7 +1143,9 @@ impl<'storage> IncrementalTraitSolver<'storage> {
         with alloc = storage {
             self.bind_storage(storage);
             let pair = (goal.trait_id, goal.self_head);
-            let outcome = self.goal_deps.get(&pair)
+            let outcome = self
+                .goal_deps
+                .get(&pair)
                 .and_then(|goals| goals.0.iter().next())
                 .and_then(|first| self.active_goals.get(first))
                 .copied()
@@ -1213,10 +1204,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
         let mut duplicate: Option<ImplId> = None;
         for &(entry, weight) in batch.0.as_slice() {
             if is_query_only_head(entry.self_head) {
-                return Err(TraitDbspError::InvalidImplHead {
-                    impl_id: entry.impl_id,
-                    head: entry.self_head,
-                });
+                return Err(TraitDbspError::InvalidImplHead { impl_id: entry.impl_id, head: entry.self_head });
             }
             let old = self.impl_weight(&entry);
             let next = old.checked_add(weight).ok_or(TraitDbspError::WeightOverflow)?;
@@ -1232,7 +1220,9 @@ impl<'storage> IncrementalTraitSolver<'storage> {
                 let _inserted: bool = retiring.insert(entry.impl_id);
             }
         }
-        if let Some(impl_id) = activating.keys().copied()
+        if let Some(impl_id) = activating
+            .keys()
+            .copied()
             .filter(|id| self.active_impls.contains_key(id) && !retiring.contains(id))
             .chain(duplicate)
             .min()
@@ -1305,10 +1295,8 @@ impl<'storage> IncrementalTraitSolver<'storage> {
     /// Propagates affected traits through `SuperTraitTable`, refreshes coherence for only those
     /// traits (since `TraitFlags::COHERENT` is inherited across supertraits), and re-evaluates
     /// only active goals on those traits.
-    pub fn apply_supertrait_delta(
-        &mut self,
-        delta: SuperTraitDelta<'_>,
-    ) -> Result<DeltaReport, TraitDbspError> using alloc: Alloc<'storage> {
+    pub fn apply_supertrait_delta(&mut self, delta: SuperTraitDelta<'_>) -> Result<DeltaReport, TraitDbspError>
+    using alloc: Alloc<'storage> {
         self.apply_supertrait_delta_with_plant(delta, TraitDbspPlant::None)
     }
 
@@ -1344,12 +1332,8 @@ impl<'storage> IncrementalTraitSolver<'storage> {
                 let _previous: Option<_> = self.super_weights.insert(edge, next);
             }
             if old == 0 && next > 0 {
-                update_owned_set(&mut self.supers_of, edge.sub_trait, |supers| {
-                    supers.insert(edge.super_trait)
-                });
-                update_owned_set(&mut self.subs_of, edge.super_trait, |subs| {
-                    subs.insert(edge.sub_trait)
-                });
+                update_owned_set(&mut self.supers_of, edge.sub_trait, |supers| supers.insert(edge.super_trait));
+                update_owned_set(&mut self.subs_of, edge.super_trait, |subs| subs.insert(edge.sub_trait));
                 let _inserted: bool = seed_traits.0.insert(edge.sub_trait);
             } else if old > 0 && next == 0 {
                 let remove_sub = self.supers_of.get_mut(&edge.sub_trait).is_some_and(|supers| {
@@ -1391,10 +1375,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
     }
 
     fn trait_meta_of(&self, trait_id: TraitId) -> TraitMeta {
-        self.trait_meta
-            .get(&trait_id)
-            .copied()
-            .unwrap_or_else(|| TraitMeta::new(trait_id, TraitFlags(0)))
+        self.trait_meta.get(&trait_id).copied().unwrap_or_else(|| TraitMeta::new(trait_id, TraitFlags(0)))
     }
 
     /// Whether `trait_id` (or any transitive supertrait) is coherent or an intrinsic soundness
@@ -1512,8 +1493,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
         }
     }
 
-    fn check_coherence_for_impl(&mut self, entry: ImplEntry, coherent: bool)
-    using alloc: Alloc<'storage> {
+    fn check_coherence_for_impl(&mut self, entry: ImplEntry, coherent: bool) using alloc: Alloc<'storage> {
         // Both endpoints must be live before indexing a conflict by its head.
         let _previous: Option<_> = self.active_impls.insert(entry.impl_id, entry);
         let flags = self.trait_meta_of(entry.trait_id).flags;
@@ -1537,10 +1517,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
     ) using alloc: Alloc<'_> {
         let class = impl_class(entry);
         if class.1 && coherent {
-            out.push(CoherenceConflict::ScopedCoherentTrait {
-                trait_id: entry.trait_id,
-                impl_id: entry.impl_id,
-            });
+            out.push(CoherenceConflict::ScopedCoherentTrait { trait_id: entry.trait_id, impl_id: entry.impl_id });
         }
         for (&other_class, rows) in classes.iter() {
             if permit_classes(class, other_class, flags, coherent).is_none() {
@@ -1599,11 +1576,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
 
     /// Each insertion appends a new work item. No removals occur during propagation,
     /// so the unread suffix of the ordered set is the entire pending frontier.
-    fn propagate_subtraits(
-        &self,
-        visited: &mut OrderSet<TraitId>,
-        plant: TraitDbspPlant,
-    ) using alloc: Alloc<'_> {
+    fn propagate_subtraits(&self, visited: &mut OrderSet<TraitId>, plant: TraitDbspPlant) using alloc: Alloc<'_> {
         if plant == TraitDbspPlant::SkipSuperTraitDelta {
             return;
         }
@@ -1651,7 +1624,8 @@ impl<'storage> IncrementalTraitSolver<'storage> {
         touched_whole_traits: &OrderSet<TraitId>,
         touched_impl_heads: impl Iterator<Item = (TraitId, SelfHeadKey)>,
     ) -> DeltaReport using alloc: Alloc<'storage> {
-        let mut work = guard((OrderSet::<GoalKey>::new(), OrderMap::<(TraitId, SelfHeadKey), SolveOutcome>::new()), alloc);
+        let mut work =
+            guard((OrderSet::<GoalKey>::new(), OrderMap::<(TraitId, SelfHeadKey), SolveOutcome>::new()), alloc);
         let (affected_goals, outcomes) = &mut work.0;
         for &tr in affected_blankets.iter() {
             if let Some(goals) = self.trait_goals.get(&tr) {
@@ -1743,17 +1717,15 @@ impl<'storage> IncrementalTraitSolver<'storage> {
 
         for (&(polarity, scoped), rows) in bucket.0.iter() {
             if !scoped && polarity != ImplPolarity::Reservation {
-                rows.0.visit_matching_head(self_head, |entry| {
-                    match polarity {
-                        ImplPolarity::Positive => {
-                            pos_count += 1;
-                            min_pos = Some(min_pos.map_or(entry.impl_id, |id| id.min(entry.impl_id)));
-                        }
-                        ImplPolarity::Negative => {
-                            min_neg = Some(min_neg.map_or(entry.impl_id, |id| id.min(entry.impl_id)));
-                        }
-                        ImplPolarity::Reservation => {}
+                rows.0.visit_matching_head(self_head, |entry| match polarity {
+                    ImplPolarity::Positive => {
+                        pos_count += 1;
+                        min_pos = Some(min_pos.map_or(entry.impl_id, |id| id.min(entry.impl_id)));
                     }
+                    ImplPolarity::Negative => {
+                        min_neg = Some(min_neg.map_or(entry.impl_id, |id| id.min(entry.impl_id)));
+                    }
+                    ImplPolarity::Reservation => {}
                 });
             }
         }
@@ -1884,8 +1856,8 @@ impl<'a> DropWith<Alloc<'a>> for IncrementalTraitSolver<'_> {
 #[cfg(test)]
 mod delta_tests {
     use super::{
-        Def, DropWith, GoalKey, ImplDelta, ImplEntry, ImplFlags, ImplPolarity, IncrementalTraitSolver,
-        SelfHeadKey, Shape, SolveOutcome, TraitDbspError, TraitFlags, TraitMeta, guard,
+        Def, DropWith, GoalKey, ImplDelta, ImplEntry, ImplFlags, ImplPolarity, IncrementalTraitSolver, SelfHeadKey,
+        Shape, SolveOutcome, TraitDbspError, TraitFlags, TraitMeta, guard,
     };
 
     #[test]
@@ -1905,12 +1877,10 @@ mod delta_tests {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut solver = guard(IncrementalTraitSolver::new(), alloc);
-            let high = ImplEntry::new(
-                Def(9), Def(1), SelfHeadKey(Shape::Bool), ImplPolarity::Positive, ImplFlags(0), 1,
-            );
+            let high =
+                ImplEntry::new(Def(9), Def(1), SelfHeadKey(Shape::Bool), ImplPolarity::Positive, ImplFlags(0), 1);
             let low = ImplEntry { impl_id: Def(2), trait_id: Def(3), ..high };
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(high, 1), (low, 1)]))?
-                .drop_with(alloc);
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(high, 1), (low, 1)]))?.drop_with(alloc);
             let edits = [
                 (ImplEntry { header_digest: 2, ..high }, 1),
                 (ImplEntry { header_digest: 3, ..high }, 1),
@@ -1937,37 +1907,27 @@ mod delta_tests {
             let mut solver = guard(IncrementalTraitSolver::new(), alloc);
             let tr = Def(1);
             let head = SelfHeadKey(Shape::Bool);
-            let blanket = ImplEntry::new(
-                Def(2), tr, SelfHeadKey::BLANKET, ImplPolarity::Positive, ImplFlags(0), 1,
-            );
+            let blanket = ImplEntry::new(Def(2), tr, SelfHeadKey::BLANKET, ImplPolarity::Positive, ImplFlags(0), 1);
             let exact = ImplEntry { impl_id: Def(3), self_head: head, ..blanket };
             let other = ImplEntry { impl_id: Def(4), self_head: SelfHeadKey(Shape::Char), ..blanket };
             let first = GoalKey::new(9, tr, head);
             let second = GoalKey::new(8, tr, head);
             solver.0.register_goal(first);
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(exact, 1), (blanket, 1), (other, 1)]))?
-                .drop_with(alloc);
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(exact, 1), (blanket, 1), (other, 1)]))?.drop_with(alloc);
             assert_eq!(solver.0.register_goal(second), SolveOutcome::Ambiguous);
             assert_eq!(solver.0.coherence_conflicts().len(), 2);
             assert!(!solver.0.head_conflicts.contains_key(&(tr, SelfHeadKey::BLANKET)));
-            let report = guard(
-                solver.0.register_trait(TraitMeta::new(tr, TraitFlags(TraitFlags::MARKER)))?,
-                alloc,
-            );
+            let report = guard(solver.0.register_trait(TraitMeta::new(tr, TraitFlags(TraitFlags::MARKER)))?, alloc);
             assert!(report.0.coherence_conflicts.is_empty());
             assert_eq!(report.0.dirty_answers.len(), 2);
             assert_eq!(report.0.dirty_answers.as_slice()[0].goal, second);
             assert_eq!(solver.0.cached_answer(first), Some(SolveOutcome::Proven { impl_id: Def(2) }));
             solver.0.register_trait(TraitMeta::new(tr, TraitFlags(0)))?.drop_with(alloc);
-            let report = guard(
-                solver.0.apply_impl_delta(ImplDelta::from_slice(&[(exact, -1)]))?,
-                alloc,
-            );
+            let report = guard(solver.0.apply_impl_delta(ImplDelta::from_slice(&[(exact, -1)]))?, alloc);
             assert!(report.0.coherence_conflicts.is_empty());
             assert_eq!(solver.0.coherence_conflicts().len(), 1);
             assert_eq!(report.0.dirty_answers.len(), 2);
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(blanket, -1), (other, -1)]))?
-                .drop_with(alloc);
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(blanket, -1), (other, -1)]))?.drop_with(alloc);
             assert!(solver.0.head_conflicts.is_empty());
             assert_eq!(solver.0.cached_answer(second), Some(SolveOutcome::Unsatisfied));
         }

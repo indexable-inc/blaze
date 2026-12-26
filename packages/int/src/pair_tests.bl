@@ -10,8 +10,15 @@ impl Primitive for u8 {
     const MAX: Self = u8::MAX;
     const ZERO: Self = 0;
     const CASES: [Self; 9] = [
-        Self::MIN, Self::MIN + 1, Self::MAX - 1, Self::MAX,
-        0, 1, Self::wrapping_sub(0, 1), Self::MAX / 2, Self::MAX / 2 + 1,
+        Self::MIN,
+        Self::MIN + 1,
+        Self::MAX - 1,
+        Self::MAX,
+        0,
+        1,
+        Self::wrapping_sub(0, 1),
+        Self::MAX / 2,
+        Self::MAX / 2 + 1,
     ];
 
     fn big_endian(self) -> Self::Bytes {
@@ -30,8 +37,15 @@ impl Primitive for u16 {
     const MAX: Self = u16::MAX;
     const ZERO: Self = 0;
     const CASES: [Self; 9] = [
-        Self::MIN, Self::MIN + 1, Self::MAX - 1, Self::MAX,
-        0, 1, Self::wrapping_sub(0, 1), Self::MAX / 2, Self::MAX / 2 + 1,
+        Self::MIN,
+        Self::MIN + 1,
+        Self::MAX - 1,
+        Self::MAX,
+        0,
+        1,
+        Self::wrapping_sub(0, 1),
+        Self::MAX / 2,
+        Self::MAX / 2 + 1,
     ];
 
     fn big_endian(self) -> Self::Bytes {
@@ -50,8 +64,15 @@ impl Primitive for u32 {
     const MAX: Self = u32::MAX;
     const ZERO: Self = 0;
     const CASES: [Self; 9] = [
-        Self::MIN, Self::MIN + 1, Self::MAX - 1, Self::MAX,
-        0, 1, Self::wrapping_sub(0, 1), Self::MAX / 2, Self::MAX / 2 + 1,
+        Self::MIN,
+        Self::MIN + 1,
+        Self::MAX - 1,
+        Self::MAX,
+        0,
+        1,
+        Self::wrapping_sub(0, 1),
+        Self::MAX / 2,
+        Self::MAX / 2 + 1,
     ];
 
     fn big_endian(self) -> Self::Bytes {
@@ -70,8 +91,15 @@ impl Primitive for u64 {
     const MAX: Self = u64::MAX;
     const ZERO: Self = 0;
     const CASES: [Self; 9] = [
-        Self::MIN, Self::MIN + 1, Self::MAX - 1, Self::MAX,
-        0, 1, Self::wrapping_sub(0, 1), Self::MAX / 2, Self::MAX / 2 + 1,
+        Self::MIN,
+        Self::MIN + 1,
+        Self::MAX - 1,
+        Self::MAX,
+        0,
+        1,
+        Self::wrapping_sub(0, 1),
+        Self::MAX / 2,
+        Self::MAX / 2 + 1,
     ];
 
     fn big_endian(self) -> Self::Bytes {
@@ -90,8 +118,15 @@ impl Primitive for u128 {
     const MAX: Self = u128::MAX;
     const ZERO: Self = 0;
     const CASES: [Self; 9] = [
-        Self::MIN, Self::MIN + 1, Self::MAX - 1, Self::MAX,
-        0, 1, Self::wrapping_sub(0, 1), Self::MAX / 2, Self::MAX / 2 + 1,
+        Self::MIN,
+        Self::MIN + 1,
+        Self::MAX - 1,
+        Self::MAX,
+        0,
+        1,
+        Self::wrapping_sub(0, 1),
+        Self::MAX / 2,
+        Self::MAX / 2 + 1,
     ];
 
     fn big_endian(self) -> Self::Bytes {
@@ -110,8 +145,15 @@ impl Primitive for usize {
     const MAX: Self = usize::MAX;
     const ZERO: Self = 0;
     const CASES: [Self; 9] = [
-        Self::MIN, Self::MIN + 1, Self::MAX - 1, Self::MAX,
-        0, 1, Self::wrapping_sub(0, 1), Self::MAX / 2, Self::MAX / 2 + 1,
+        Self::MIN,
+        Self::MIN + 1,
+        Self::MAX - 1,
+        Self::MAX,
+        0,
+        1,
+        Self::wrapping_sub(0, 1),
+        Self::MAX / 2,
+        Self::MAX / 2 + 1,
     ];
 
     fn big_endian(self) -> Self::Bytes {
@@ -130,8 +172,15 @@ impl Primitive for i8 {
     const MAX: Self = i8::MAX;
     const ZERO: Self = 0;
     const CASES: [Self; 9] = [
-        Self::MIN, Self::MIN + 1, Self::MAX - 1, Self::MAX,
-        0, 1, Self::wrapping_sub(0, 1), Self::MAX / 2, Self::MAX / 2 + 1,
+        Self::MIN,
+        Self::MIN + 1,
+        Self::MAX - 1,
+        Self::MAX,
+        0,
+        1,
+        Self::wrapping_sub(0, 1),
+        Self::MAX / 2,
+        Self::MAX / 2 + 1,
     ];
 
     fn big_endian(self) -> Self::Bytes {
@@ -150,8 +199,15 @@ impl Primitive for i16 {
     const MAX: Self = i16::MAX;
     const ZERO: Self = 0;
     const CASES: [Self; 9] = [
-        Self::MIN, Self::MIN + 1, Self::MAX - 1, Self::MAX,
-        0, 1, Self::wrapping_sub(0, 1), Self::MAX / 2, Self::MAX / 2 + 1,
+        Self::MIN,
+        Self::MIN + 1,
+        Self::MAX - 1,
+        Self::MAX,
+        0,
+        1,
+        Self::wrapping_sub(0, 1),
+        Self::MAX / 2,
+        Self::MAX / 2 + 1,
     ];
 
     fn big_endian(self) -> Self::Bytes {
@@ -170,8 +226,15 @@ impl Primitive for i32 {
     const MAX: Self = i32::MAX;
     const ZERO: Self = 0;
     const CASES: [Self; 9] = [
-        Self::MIN, Self::MIN + 1, Self::MAX - 1, Self::MAX,
-        0, 1, Self::wrapping_sub(0, 1), Self::MAX / 2, Self::MAX / 2 + 1,
+        Self::MIN,
+        Self::MIN + 1,
+        Self::MAX - 1,
+        Self::MAX,
+        0,
+        1,
+        Self::wrapping_sub(0, 1),
+        Self::MAX / 2,
+        Self::MAX / 2 + 1,
     ];
 
     fn big_endian(self) -> Self::Bytes {
@@ -190,8 +253,15 @@ impl Primitive for i64 {
     const MAX: Self = i64::MAX;
     const ZERO: Self = 0;
     const CASES: [Self; 9] = [
-        Self::MIN, Self::MIN + 1, Self::MAX - 1, Self::MAX,
-        0, 1, Self::wrapping_sub(0, 1), Self::MAX / 2, Self::MAX / 2 + 1,
+        Self::MIN,
+        Self::MIN + 1,
+        Self::MAX - 1,
+        Self::MAX,
+        0,
+        1,
+        Self::wrapping_sub(0, 1),
+        Self::MAX / 2,
+        Self::MAX / 2 + 1,
     ];
 
     fn big_endian(self) -> Self::Bytes {
@@ -210,8 +280,15 @@ impl Primitive for i128 {
     const MAX: Self = i128::MAX;
     const ZERO: Self = 0;
     const CASES: [Self; 9] = [
-        Self::MIN, Self::MIN + 1, Self::MAX - 1, Self::MAX,
-        0, 1, Self::wrapping_sub(0, 1), Self::MAX / 2, Self::MAX / 2 + 1,
+        Self::MIN,
+        Self::MIN + 1,
+        Self::MAX - 1,
+        Self::MAX,
+        0,
+        1,
+        Self::wrapping_sub(0, 1),
+        Self::MAX / 2,
+        Self::MAX / 2 + 1,
     ];
 
     fn big_endian(self) -> Self::Bytes {
@@ -230,8 +307,15 @@ impl Primitive for isize {
     const MAX: Self = isize::MAX;
     const ZERO: Self = 0;
     const CASES: [Self; 9] = [
-        Self::MIN, Self::MIN + 1, Self::MAX - 1, Self::MAX,
-        0, 1, Self::wrapping_sub(0, 1), Self::MAX / 2, Self::MAX / 2 + 1,
+        Self::MIN,
+        Self::MIN + 1,
+        Self::MAX - 1,
+        Self::MAX,
+        0,
+        1,
+        Self::wrapping_sub(0, 1),
+        Self::MAX / 2,
+        Self::MAX / 2 + 1,
     ];
 
     fn big_endian(self) -> Self::Bytes {
@@ -257,9 +341,7 @@ fn every_pair_at_its_edges() {
         check_widen(Cast::<u8, i128>::widen),
         check_widen(Cast::<u8, isize>::widen),
     ];
-    let narrowed = [
-        check_narrow(Cast::<u8, i8>::narrow, Cast::<u8, i8>::saturate, Cast::<u8, i8>::narrow_or_stop),
-    ];
+    let narrowed = [check_narrow(Cast::<u8, i8>::narrow, Cast::<u8, i8>::saturate, Cast::<u8, i8>::narrow_or_stop)];
     let truncated = [];
     each_other_once("u8", &widened, &narrowed, &truncated);
 
@@ -281,10 +363,7 @@ fn every_pair_at_its_edges() {
         check_narrow(Cast::<u16, i8>::narrow, Cast::<u16, i8>::saturate, Cast::<u16, i8>::narrow_or_stop),
         check_narrow(Cast::<u16, i16>::narrow, Cast::<u16, i16>::saturate, Cast::<u16, i16>::narrow_or_stop),
     ];
-    let truncated = [
-        check_truncate(Cast::<u16, u8>::truncate),
-        check_truncate(Cast::<u16, i8>::truncate),
-    ];
+    let truncated = [check_truncate(Cast::<u16, u8>::truncate), check_truncate(Cast::<u16, i8>::truncate)];
     each_other_once("u16", &widened, &narrowed, &truncated);
 
     let widened = [
@@ -313,10 +392,7 @@ fn every_pair_at_its_edges() {
     ];
     each_other_once("u32", &widened, &narrowed, &truncated);
 
-    let widened = [
-        check_widen(Cast::<u64, u128>::widen),
-        check_widen(Cast::<u64, i128>::widen),
-    ];
+    let widened = [check_widen(Cast::<u64, u128>::widen), check_widen(Cast::<u64, i128>::widen)];
     let narrowed = [
         check_narrow(Cast::<u64, u8>::narrow, Cast::<u64, u8>::saturate, Cast::<u64, u8>::narrow_or_stop),
         check_narrow(Cast::<u64, u16>::narrow, Cast::<u64, u16>::saturate, Cast::<u64, u16>::narrow_or_stop),
@@ -381,7 +457,11 @@ fn every_pair_at_its_edges() {
         check_narrow(Cast::<usize, i16>::narrow, Cast::<usize, i16>::saturate, Cast::<usize, i16>::narrow_or_stop),
         check_narrow(Cast::<usize, i32>::narrow, Cast::<usize, i32>::saturate, Cast::<usize, i32>::narrow_or_stop),
         check_narrow(Cast::<usize, i64>::narrow, Cast::<usize, i64>::saturate, Cast::<usize, i64>::narrow_or_stop),
-        check_narrow(Cast::<usize, isize>::narrow, Cast::<usize, isize>::saturate, Cast::<usize, isize>::narrow_or_stop),
+        check_narrow(
+            Cast::<usize, isize>::narrow,
+            Cast::<usize, isize>::saturate,
+            Cast::<usize, isize>::narrow_or_stop,
+        ),
     ];
     let truncated = [
         check_truncate(Cast::<usize, u8>::truncate),
@@ -426,10 +506,7 @@ fn every_pair_at_its_edges() {
         check_narrow(Cast::<i16, usize>::narrow, Cast::<i16, usize>::saturate, Cast::<i16, usize>::narrow_or_stop),
         check_narrow(Cast::<i16, i8>::narrow, Cast::<i16, i8>::saturate, Cast::<i16, i8>::narrow_or_stop),
     ];
-    let truncated = [
-        check_truncate(Cast::<i16, u8>::truncate),
-        check_truncate(Cast::<i16, i8>::truncate),
-    ];
+    let truncated = [check_truncate(Cast::<i16, u8>::truncate), check_truncate(Cast::<i16, i8>::truncate)];
     each_other_once("i16", &widened, &narrowed, &truncated);
 
     let widened = [
@@ -458,9 +535,7 @@ fn every_pair_at_its_edges() {
     ];
     each_other_once("i32", &widened, &narrowed, &truncated);
 
-    let widened = [
-        check_widen(Cast::<i64, i128>::widen),
-    ];
+    let widened = [check_widen(Cast::<i64, i128>::widen)];
     let narrowed = [
         check_narrow(Cast::<i64, u8>::narrow, Cast::<i64, u8>::saturate, Cast::<i64, u8>::narrow_or_stop),
         check_narrow(Cast::<i64, u16>::narrow, Cast::<i64, u16>::saturate, Cast::<i64, u16>::narrow_or_stop),
@@ -513,17 +588,18 @@ fn every_pair_at_its_edges() {
     ];
     each_other_once("i128", &widened, &narrowed, &truncated);
 
-    let widened = [
-        check_widen(Cast::<isize, i64>::widen),
-        check_widen(Cast::<isize, i128>::widen),
-    ];
+    let widened = [check_widen(Cast::<isize, i64>::widen), check_widen(Cast::<isize, i128>::widen)];
     let narrowed = [
         check_narrow(Cast::<isize, u8>::narrow, Cast::<isize, u8>::saturate, Cast::<isize, u8>::narrow_or_stop),
         check_narrow(Cast::<isize, u16>::narrow, Cast::<isize, u16>::saturate, Cast::<isize, u16>::narrow_or_stop),
         check_narrow(Cast::<isize, u32>::narrow, Cast::<isize, u32>::saturate, Cast::<isize, u32>::narrow_or_stop),
         check_narrow(Cast::<isize, u64>::narrow, Cast::<isize, u64>::saturate, Cast::<isize, u64>::narrow_or_stop),
         check_narrow(Cast::<isize, u128>::narrow, Cast::<isize, u128>::saturate, Cast::<isize, u128>::narrow_or_stop),
-        check_narrow(Cast::<isize, usize>::narrow, Cast::<isize, usize>::saturate, Cast::<isize, usize>::narrow_or_stop),
+        check_narrow(
+            Cast::<isize, usize>::narrow,
+            Cast::<isize, usize>::saturate,
+            Cast::<isize, usize>::narrow_or_stop,
+        ),
         check_narrow(Cast::<isize, i8>::narrow, Cast::<isize, i8>::saturate, Cast::<isize, i8>::narrow_or_stop),
         check_narrow(Cast::<isize, i16>::narrow, Cast::<isize, i16>::saturate, Cast::<isize, i16>::narrow_or_stop),
         check_narrow(Cast::<isize, i32>::narrow, Cast::<isize, i32>::saturate, Cast::<isize, i32>::narrow_or_stop),

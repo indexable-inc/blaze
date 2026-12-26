@@ -10,21 +10,19 @@ pub const HUNG: [f64; 3] = [14.16, 4.04, 4.23];
 // The fish tackle lowers the crown first, then the cat releases the ring.
 // Both phases follow the length on the windlass, so reversing it at any
 // point retraces the same motion. The free anchor follows the tether.
-pub fn handling(length: f64) -> (f64,f64) {
-    (crate::storm::ramp(1.5,4.4,length),crate::storm::ramp(4.0,7.0,length))
+pub fn handling(length: f64) -> (f64, f64) {
+    (crate::storm::ramp(1.5, 4.4, length), crate::storm::ramp(4.0, 7.0, length))
 }
 
 // Axial position and radius of each shoulder. The stock is mirrored about
 // the shank. Each raised band is flanked by a pair of narrow bevels.
 const SHANK: [[f64; 2]; 11] = [
-    [0.25,0.04], [0.29,0.118], [0.36,0.118], [0.40,0.092],
-    [0.54,0.092], [0.56,0.119], [0.62,0.119], [0.65,0.085],
-    [2.27,0.105], [2.55,0.148], [2.66,0.085],
+    [0.25, 0.04], [0.29, 0.118], [0.36, 0.118], [0.40, 0.092], [0.54, 0.092], [0.56, 0.119], [0.62, 0.119],
+    [0.65, 0.085], [2.27, 0.105], [2.55, 0.148], [2.66, 0.085],
 ];
 const STOCK: [[f64; 2]; 13] = [
-    [0.0,0.135], [0.13,0.135], [0.14,0.155], [0.21,0.155],
-    [0.22,0.133], [0.65,0.109], [0.66,0.126], [0.72,0.126],
-    [0.73,0.104], [1.00,0.084], [1.01,0.097], [1.06,0.097], [1.07,0.0],
+    [0.0, 0.135], [0.13, 0.135], [0.14, 0.155], [0.21, 0.155], [0.22, 0.133], [0.65, 0.109], [0.66, 0.126],
+    [0.72, 0.126], [0.73, 0.104], [1.00, 0.084], [1.01, 0.097], [1.06, 0.097], [1.07, 0.0],
 ];
 
 const EYE: u32 = 16 * 8 * 6;
@@ -34,29 +32,31 @@ const BEAM: u32 = PALMS + 2 * 8 * 3;
 const GEAR: u32 = BEAM + 2 * (STOCK.len() as u32 - 1) * 8 * 6;
 const SPAR: u32 = 8 * 12; // Eight sides with two capped ends.
 const BENDS: u32 = 10;
-const BIGHT: u32 = (2+BENDS) * 8 * 6; // Two straight runs and the turn.
+const BIGHT: u32 = (2 + BENDS) * 8 * 6; // Two straight runs and the turn.
 pub const BODY: u32 = GEAR + 9 * SPAR + 2 * BIGHT;
 pub const LINK: u32 = 10 * 5 * 6;
 
 fn profile(out: &mut impl core::fmt::Write, name: &str, rings: &[[f64; 2]]) -> core::fmt::Result {
     write!(out, "const {name}=array<vec2f,{}>(", rings.len())?;
-    for [at,r] in rings.iter().copied() { write!(out, "vec2f({at},{r}),")?; }
+    for [at, r] in rings.iter().copied() {
+        write!(out, "vec2f({at},{r}),")?;
+    }
     out.write_str(");\n")
 }
 
 /// One triangle list, followed by one section for each paid-out link.
 /// The three views share the ship's depth, reflection and hull materials.
 pub fn wgsl(out: &mut impl core::fmt::Write) -> core::fmt::Result {
-    let [x,y,z] = CATHEAD;
+    let [x, y, z] = CATHEAD;
     writeln!(out, "const cathead=vec3f({x},{y},{z});")?;
-    let [x,y,z] = HUNG;
+    let [x, y, z] = HUNG;
     writeln!(out, "const hungEye=vec3f({x},{y},{z});")?;
     writeln!(out, "const gearAt={GEAR}u; const sparSize={SPAR}u;")?;
     writeln!(out, "const bightSize={BIGHT}u; const bends={BENDS}u;")?;
     writeln!(out, "const shaftAt={EYE}u; const armsAt={CROWN}u; const palmsAt={PALMS}u;")?;
     writeln!(out, "const stockAt={BEAM}u; const linksAt={BODY}u; const linkSize={LINK}u;")?;
-    profile(mut *out,"shaftRings",&SHANK)?;
-    profile(mut *out,"stockRings",&STOCK)?;
+    profile(mut *out, "shaftRings", &SHANK)?;
+    profile(mut *out, "stockRings", &STOCK)?;
     out.write_str(SOURCE)
 }
 
@@ -324,28 +324,28 @@ fn the_stowed_chain_matches_both_ends_of_the_original_strop() {
 #[test]
 fn the_raised_eye_clears_the_bow_and_stock() {
     let ship = crate::test_voyage();
-    for still in [false,true] {
+    for still in [false, true] {
         let mut out = std::string::String::new();
-        ship.cable(mut out,still).unwrap();
-        let mut coords = out.split('[').nth(1).unwrap().split(',').map(|s|s.parse::<f64>().unwrap());
+        ship.cable(mut out, still).unwrap();
+        let mut coords = out.split('[').nth(1).unwrap().split(',').map(|s| s.parse::<f64>().unwrap());
         let x = coords.next().unwrap();
         let y = coords.next().unwrap();
         let z = coords.next().unwrap();
         // Port cap rail at the inboard end of the stock is 2.7 m off centre.
-        assert!(x>14.0 && y>2.7+1.07 && z>4.0);
+        assert!(x > 14.0 && y > 2.7 + 1.07 && z > 4.0);
     }
 }
 
 #[test]
 fn the_crown_swings_clear_before_pay_out_and_returns_last() {
-    assert_eq!(handling(0.0),(0.0,0.0));
-    assert_eq!(handling(7.0),(1.0,1.0));
-    let mut last = (0.0,0.0);
+    assert_eq!(handling(0.0), (0.0, 0.0));
+    assert_eq!(handling(7.0), (1.0, 1.0));
+    let mut last = (0.0, 0.0);
     for step in 0..=700 {
-        let (swing,payout) = handling(step as f64*0.01);
-        assert!(swing>=last.0 && payout>=last.1);
-        assert!(swing-last.0<0.006 && payout-last.1<0.006);
-        assert!(payout==0.0 || swing>0.94);
-        last = (swing,payout);
+        let (swing, payout) = handling(step as f64 * 0.01);
+        assert!(swing >= last.0 && payout >= last.1);
+        assert!(swing - last.0 < 0.006 && payout - last.1 < 0.006);
+        assert!(payout == 0.0 || swing > 0.94);
+        last = (swing, payout);
     }
 }

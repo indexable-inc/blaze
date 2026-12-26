@@ -11,11 +11,11 @@ pub mod blocks;
 pub mod cli_spec_driver;
 pub mod config;
 pub mod diag_view;
-pub mod help_view;
 pub mod dust_driver;
 pub mod editor;
 pub mod find;
 pub mod git_meta_driver;
+pub mod help_view;
 pub mod host;
 pub mod icons;
 pub mod image_atlas;
@@ -60,11 +60,7 @@ pub(crate) fn pixel_count(value: impl Into<f64>) -> usize {
     }
     // Restore the implicit one and shift the binary point to discard the fraction.
     let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
-    let count = if exponent >= 52 {
-        significand << (exponent - 52)
-    } else {
-        significand >> (52 - exponent)
-    };
+    let count = if exponent >= 52 { significand << (exponent - 52) } else { significand >> (52 - exponent) };
     usize::try_from(count).unwrap_or(usize::MAX)
 }
 
@@ -124,10 +120,7 @@ fn signal_group(pid: u32, signal: i32) -> Result<(), blaze_sys::Errno> {
 }
 
 impl PendingChild {
-    fn wait_call<T>(
-        &mut self,
-        call: impl Fn(i32) -> Result<T, blaze_sys::Errno>,
-    ) -> std::io::Result<T> {
+    fn wait_call<T>(&mut self, call: impl Fn(i32) -> Result<T, blaze_sys::Errno>) -> std::io::Result<T> {
         let Some(child) = &self.0 else {
             return Err(std::io::Error::other("child already reaped"));
         };
@@ -156,9 +149,9 @@ impl PendingChild {
         };
         match status.ended {
             Ended::Exited(_) | Ended::Signaled(_) => Ok(()),
-            Ended::Other(code, status) => Err(std::io::Error::other(
-                format!("unexpected waitid event {code} with status {status}"),
-            )),
+            Ended::Other(code, status) => {
+                Err(std::io::Error::other(format!("unexpected waitid event {code} with status {status}")))
+            }
         }
     }
 
@@ -274,9 +267,9 @@ fn capture_command(
                             CaptureLimit::Prefix(max) => max,
                         };
                         let keep = n.min(max.saturating_sub(bytes.len()));
-                        let chunk = buf.get(..keep).ok_or_else(|| {
-                            io::Error::new(ErrorKind::InvalidData, "invalid child output read length")
-                        })?;
+                        let chunk = buf
+                            .get(..keep)
+                            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid child output read length"))?;
                         bytes.extend_from_slice(chunk);
                     }
                     Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
@@ -318,10 +311,7 @@ fn capture_command(
 }
 
 /// Stable sorting preserves every owner, even if the comparator panics.
-fn sort_owned_rows<T>(
-    #[blaze::consumes] rows: &mut [T],
-    compare: impl FnMut(&T, &T) -> core::cmp::Ordering,
-) {
+fn sort_owned_rows<T>(#[blaze::consumes] rows: &mut [T], compare: impl FnMut(&T, &T) -> core::cmp::Ordering) {
     rows.sort_by(compare);
 }
 
@@ -357,11 +347,11 @@ mod tests {
         for script in ["printf abc", "printf abc >&2"] {
             let mut command = std::process::Command::new("/bin/sh");
             command.args(["-c", script]);
-            let Err(error) = super::capture_command(
-                command,
-                std::time::Duration::from_secs(2),
-                super::CaptureLimit::Complete(2),
-            ) else { panic!("expected output overflow") };
+            let Err(error) =
+                super::capture_command(command, std::time::Duration::from_secs(2), super::CaptureLimit::Complete(2))
+            else {
+                panic!("expected output overflow")
+            };
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         }
     }
@@ -370,11 +360,11 @@ mod tests {
     fn inherited_output_descriptor_cannot_extend_deadline() {
         let mut command = std::process::Command::new("/bin/sh");
         command.args(["-c", "sleep 1 & exit 0"]);
-        let Err(error) = super::capture_command(
-            command,
-            std::time::Duration::from_millis(100),
-            super::CaptureLimit::Complete(32),
-        ) else { panic!("expected capture timeout") };
+        let Err(error) =
+            super::capture_command(command, std::time::Duration::from_millis(100), super::CaptureLimit::Complete(32))
+        else {
+            panic!("expected capture timeout")
+        };
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 
@@ -408,10 +398,7 @@ mod tests {
     }
 
     fn make_temp_dir(tag: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let dir = std::env::temp_dir().join(format!("blaze-shell-test-{tag}-{nanos}"));
         if let Err(error) = fs::create_dir_all(&dir) {
             panic!("create test directory: {error}");
@@ -467,68 +454,41 @@ mod tests {
 
         // 3. Add an Error block with an exact span into the command line.
         let err_src = "ls | get missing_col".to_owned();
-        let err = ShellError::new(
-            ErrorKind::MissingColumn,
-            Span::new(9, 20),
-            "table has no column `missing_col`",
-            alloc,
-        )
-        .with_help("use `select` or inspect columns with `describe`", alloc);
-        store.record_block(
-            err_src,
-            prompt.clone(),
-            state.fork(),
-            state.fork(),
-            20,
-            1,
-            1,
-            BlockBody::Error { err },
-        );
+        let err =
+            ShellError::new(ErrorKind::MissingColumn, Span::new(9, 20), "table has no column `missing_col`", alloc)
+                .with_help("use `select` or inspect columns with `describe`", alloc);
+        store.record_block(err_src, prompt.clone(), state.fork(), state.fork(), 20, 1, 1, BlockBody::Error { err });
 
         let editor = Editor::new();
         let scene_folded = build_scene(&layout_input(&store, &editor, &prompt, 1000.0, 1600.0));
 
         // Fold toggle hit region must be present, and every block must have a ForkBlock hit target.
         assert!(
-            scene_folded
-                .hit_regions
-                .iter()
-                .any(|h| h.action == HitAction::ToggleFold(tbl_id)),
+            scene_folded.hit_regions.iter().any(|h| h.action == HitAction::ToggleFold(tbl_id)),
             "expected ToggleFold hit region for >{TABLE_FOLD_ROWS} row table"
         );
         assert!(
-            scene_folded
-                .hit_regions
-                .iter()
-                .any(|h| h.action == HitAction::ForkBlock(tbl_id)),
+            scene_folded.hit_regions.iter().any(|h| h.action == HitAction::ForkBlock(tbl_id)),
             "expected ForkBlock hit region on block header"
         );
         assert!(
-            scene_folded.hit_regions.iter().any(|h| {
-                h.action == HitAction::ToggleExpandCell { block: tbl_id, row: 0, col: 2 }
-            }),
+            scene_folded
+                .hit_regions
+                .iter()
+                .any(|h| { h.action == HitAction::ToggleExpandCell { block: tbl_id, row: 0, col: 2 } }),
             "expected ToggleExpandCell hit region on nested record cell"
         );
         assert!(
-            scene_folded
-                .text_runs
-                .iter()
-                .any(|t| t.text.contains("missing_column")),
+            scene_folded.text_runs.iter().any(|t| t.text.contains("missing_column")),
             "expected error kind label in scene"
         );
-        assert!(
-            !scene_folded.over_rects.is_empty(),
-            "expected span underline over_rect for error"
-        );
+        assert!(!scene_folded.over_rects.is_empty(), "expected span underline over_rect for error");
 
         // Expanding the table fold must increase total layout height.
         let h_folded = scene_folded.total_content_height;
         assert!(store.toggle_fold(tbl_id));
         let scene_unfolded = build_scene(&layout_input(&store, &editor, &prompt, 1000.0, 800.0));
-        assert!(
-            scene_unfolded.total_content_height > h_folded,
-            "unfolding 30-row table must increase content height"
-        );
+        assert!(scene_unfolded.total_content_height > h_folded, "unfolding 30-row table must increase content height");
 
         // Expanding nested cell (0, 2) must increase height further and show inline drawer.
         let h_before_expand = scene_unfolded.total_content_height;
@@ -576,8 +536,7 @@ mod tests {
         store.set_active_state(s2.fork());
 
         // Fork from historical block `b1`: should have only [b1], `x == 10`, and no `y`!
-        let Some(fork_branch) = store
-            .fork_from_block(b1, Some("exp")) else {
+        let Some(fork_branch) = store.fork_from_block(b1, Some("exp")) else {
             panic!("fork from block 1");
         };
         assert_eq!(store.active_branch_id(), fork_branch);
@@ -633,10 +592,7 @@ mod tests {
         ed.reverse_search_push('o');
         ed.reverse_search_push('r');
         ed.reverse_search_push('t');
-        assert_eq!(
-            ed.reverse_search.as_ref().and_then(|r| r.matched_text.as_deref()),
-            Some("ls | sort-by")
-        );
+        assert_eq!(ed.reverse_search.as_ref().and_then(|r| r.matched_text.as_deref()), Some("ls | sort-by"));
         assert!(ed.accept_reverse_search());
         assert_eq!(ed.text, "ls | sort-by");
 
@@ -694,10 +650,7 @@ mod tests {
             panic!("write test fixture: {error}");
         }
         let wt_root = make_temp_dir("git-wt-root");
-        if let Err(error) = fs::write(
-            wt_root.join(".git"),
-            format!("gitdir: {}\n", wt_gitdir.display()),
-        ) {
+        if let Err(error) = fs::write(wt_root.join(".git"), format!("gitdir: {}\n", wt_gitdir.display())) {
             panic!("write test fixture: {error}");
         }
         let Some(wt_path) = wt_root.to_str() else { panic!("non-UTF-8 worktree path") };
@@ -730,8 +683,8 @@ mod tests {
 
     #[test]
     fn vendored_svg_icons_parse_and_grid_toggles_to_table() {
-        use blaze_sh::ColDisplay;
         use crate::svg_icons::{SVG_SOURCES, icon_name_for_file, parse_vendored_svg};
+        use blaze_sh::ColDisplay;
 
         // Every embedded macOS folder + IntelliJ New UI dark SVG must parse into non-empty geometry.
         assert!(SVG_SOURCES.len() >= 35);
@@ -777,10 +730,7 @@ mod tests {
                 Value::string(name, alloc),
                 Value::string(kind, alloc),
                 Value::Size(Bytes(sz)),
-                Value::Date(blaze_sh::DateTime {
-                    utc_ns: 1_732_500_000_000_000_000,
-                    offset_secs: 0,
-                }),
+                Value::Date(blaze_sh::DateTime { utc_ns: 1_732_500_000_000_000_000, offset_secs: 0 }),
             ]);
         }
         let bid = store.record_block(
@@ -797,20 +747,14 @@ mod tests {
         let editor = Editor::new();
         let grid_scene = build_scene(&layout_input(&store, &editor, &prompt, 1000.0, 800.0));
         assert!(
-            grid_scene
-                .hit_regions
-                .iter()
-                .any(|h| h.action == HitAction::ToggleTableView(bid)),
+            grid_scene.hit_regions.iter().any(|h| h.action == HitAction::ToggleTableView(bid)),
             "expected ToggleTableView hit region for file table"
         );
         assert!(
             grid_scene.icon_quads.iter().any(|q| q.name == "folder_macos"),
             "expected macOS folder SVG icon in grid"
         );
-        assert!(
-            grid_scene.icon_quads.iter().any(|q| q.name == "rust_dark"),
-            "expected IntelliJ Rust SVG icon in grid"
-        );
+        assert!(grid_scene.icon_quads.iter().any(|q| q.name == "rust_dark"), "expected IntelliJ Rust SVG icon in grid");
         assert!(
             grid_scene
                 .drag_sources
@@ -832,10 +776,7 @@ mod tests {
             "detailed table view should render column headers"
         );
         assert!(
-            table_scene
-                .drag_sources
-                .iter()
-                .any(|d| d.payload.insert_text == "Cargo.lock"),
+            table_scene.drag_sources.iter().any(|d| d.payload.insert_text == "Cargo.lock"),
             "expected Cargo.lock to be draggable from ls table"
         );
     }
@@ -889,10 +830,7 @@ mod tests {
         ed.push_history("ls packages/sh/src | sort-by size -r".to_owned());
         ed.set_text("ls cra".to_owned());
         ed.refresh_assist(&state, &[], false);
-        assert_eq!(
-            ed.ghost.as_deref(),
-            Some("tes/blaze-sh/src | sort-by size -r")
-        );
+        assert_eq!(ed.ghost.as_deref(), Some("tes/blaze-sh/src | sort-by size -r"));
         assert!(ed.accept_ghost_word());
         assert_eq!(ed.text, "ls crates");
         assert!(ed.accept_ghost_full());
@@ -902,17 +840,15 @@ mod tests {
         ed.set_text("ls | sort-by ".to_owned());
         ed.refresh_assist(&state, &[], true);
         assert!(
-            ed.completions
-                .iter()
-                .any(|c| c.label == "modified" && c.kind == CompletionKind::Column),
+            ed.completions.iter().any(|c| c.label == "modified" && c.kind == CompletionKind::Column),
             "expected column-aware completion for `ls | sort-by `"
         );
     }
 
     #[test]
     fn vim_modal_editing_auto_pairs_tab_out_and_atuin_history() {
-        use blaze_vim::{KeyCode as VK, KeyEvent as VE, Mode as VM};
         use crate::editor::{HistoryEntry, HistoryScope};
+        use blaze_vim::{KeyCode as VK, KeyEvent as VE, Mode as VM};
 
         let mut ed = Editor::new();
 
@@ -992,10 +928,7 @@ mod tests {
         ed.reverse_search_push('v');
         ed.reverse_search_push('i');
         ed.reverse_search_push('m');
-        assert_eq!(
-            ed.reverse_search.as_ref().and_then(|r| r.matched_text.as_deref()),
-            Some("blaze test -p blaze-vim")
-        );
+        assert_eq!(ed.reverse_search.as_ref().and_then(|r| r.matched_text.as_deref()), Some("blaze test -p blaze-vim"));
         ed.reverse_search_cycle_scope();
         assert_eq!(ed.reverse_search.as_ref().map(|search| search.scope), Some(HistoryScope::Host));
         ed.reverse_search_cycle_scope();
@@ -1006,8 +939,8 @@ mod tests {
 
     #[test]
     fn path_value_renders_folder_chip_and_text_selection_extracts_lines() {
-        use blaze_sh::PathKind;
         use crate::view::{TextSelection, compute_text_selection};
+        use blaze_sh::PathKind;
 
         let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/Volumes/Projects/blaze", &[], alloc);
@@ -1028,10 +961,7 @@ mod tests {
 
         let editor = Editor::new();
         let m = CellMetrics::default();
-        let scene = build_scene(&LayoutInput {
-            metrics: m,
-            ..layout_input(&store, &editor, &prompt, 960.0, 640.0)
-        });
+        let scene = build_scene(&LayoutInput { metrics: m, ..layout_input(&store, &editor, &prompt, 960.0, 640.0) });
 
         assert!(
             scene.icon_quads.iter().any(|q| q.name == "folder_macos"),
@@ -1075,10 +1005,9 @@ mod tests {
         if let Err(error) = fs::create_dir_all(home.join(".ssh")) {
             panic!("create test directory: {error}");
         }
-        if let Err(error) = fs::write(
-            home.join(".ssh/config"),
-            "Host blaze-vm\n  HostName 10.0.0.42\n  User builder\n  Port 2222\n",
-        ) {
+        if let Err(error) =
+            fs::write(home.join(".ssh/config"), "Host blaze-vm\n  HostName 10.0.0.42\n  User builder\n  Port 2222\n")
+        {
             panic!("write test fixture: {error}");
         }
         let alloc = blaze_own::testing::heap().alloc();
@@ -1094,10 +1023,7 @@ mod tests {
         let prompt = PromptInfo::from_cwd("/tmp", "/tmp", 0, 1);
         let mut t = Table::from_col_names(&["name", "size"], alloc);
         for i in 0..24 {
-            t.push_row_values(&[
-                Value::string(&format!("f{i:02}.rs"), alloc),
-                Value::Size(Bytes((i + 1) * 100)),
-            ]);
+            t.push_row_values(&[Value::string(&format!("f{i:02}.rs"), alloc), Value::Size(Bytes((i + 1) * 100))]);
         }
         let bid = store.record_block(
             "ls -l".to_owned(),
@@ -1112,9 +1038,7 @@ mod tests {
         let s1 = build_scene(&layout_input(&store, &ed, &prompt, 960.0, 800.0));
         assert!(!s1.scroll_regions.is_empty(), "expected scrollable table region");
         assert!(
-            s1.hit_regions
-                .iter()
-                .any(|h| h.action == HitAction::SortTableColumn { block: bid, col: 1 }),
+            s1.hit_regions.iter().any(|h| h.action == HitAction::SortTableColumn { block: bid, col: 1 }),
             "expected clickable sort header for `size`"
         );
         assert!(store.toggle_table_sort(bid, 1));
@@ -1125,10 +1049,10 @@ mod tests {
 
     #[test]
     fn zoxide_crdt_semilattice_and_fullscreen_block_sdf_and_ghost_predictor() {
-        use blaze_vt::terminal::{Opts as VtOpts, Terminal};
         use crate::layout::layout_fullscreen_terminal;
         use crate::view::{OutputNav, OutputVisualMode, extract_visual_lines, output_nav_geometry};
         use crate::zoxide::{FrecencyEntry, FrecencyStore};
+        use blaze_vt::terminal::{Opts as VtOpts, Terminal};
 
         // 1. Cross-host Zoxide CRDT semilattice merge laws (commutative & idempotent).
         let mut a = FrecencyStore::new();
@@ -1189,25 +1113,13 @@ mod tests {
             panic!("terminal allocation failed");
         };
         term.feed("█▛▜▙▟─│┌┐└┘".as_bytes());
-        let scene = layout_fullscreen_terminal(
-            &term,
-            &store,
-            &prompt,
-            960.0,
-            640.0,
-            CellMetrics::default(),
-            true,
-            100,
-            true,
-        );
+        let scene =
+            layout_fullscreen_terminal(&term, &store, &prompt, 960.0, 640.0, CellMetrics::default(), true, 100, true);
         assert!(
             scene.hit_regions.iter().any(|h| matches!(h.action, HitAction::SwitchBranch(_))),
             "fullscreen terminal must keep clickable session tabs in top bar"
         );
-        assert!(
-            !scene.over_rects.is_empty(),
-            "block elements & box drawing must render via custom GPU SDF quads"
-        );
+        assert!(!scene.over_rects.is_empty(), "block elements & box drawing must render via custom GPU SDF quads");
         assert!(
             !scene.text_runs.iter().any(|t| t.text.contains('█') || t.text.contains('▛')),
             "block elements must NOT fall back to CoreText font glyphs"
@@ -1226,12 +1138,7 @@ mod tests {
         let (cur, vis, text) = output_nav_geometry(
             &vlines,
             CellMetrics::default(),
-            OutputNav {
-                line: 0,
-                col: 0,
-                visual: Some((0, 0, OutputVisualMode::Line)),
-                pending_g: false,
-            },
+            OutputNav { line: 0, col: 0, visual: Some((0, 0, OutputVisualMode::Line)), pending_g: false },
         );
         assert!(cur.is_some());
         assert!(!vis.is_empty());
@@ -1242,10 +1149,9 @@ mod tests {
     fn narrow_viewport_layouts_never_panic() {
         let alloc = blaze_own::testing::heap().alloc();
         let dir = make_temp_dir("narrow-vp");
-        if let Err(error) = fs::write(
-            dir.join("Cargo.lock"),
-            "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        ) {
+        if let Err(error) =
+            fs::write(dir.join("Cargo.lock"), "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n")
+        {
             panic!("write test fixture: {error}");
         }
         let Some(cwd) = dir.to_str() else { panic!("non-UTF-8 viewport path") };
@@ -1424,16 +1330,14 @@ mod tests {
                     let _ = wm.select_tab_slot(slot);
                 }
                 4 => {
-                    let dir = [FocusDir::Left, FocusDir::Right, FocusDir::Up, FocusDir::Down]
-                        [next_index() % 4];
+                    let dir = [FocusDir::Left, FocusDir::Right, FocusDir::Up, FocusDir::Down][next_index() % 4];
                     let _ = wm.focus_direction(dir, area.into(), 2.0);
                 }
                 5 => {
                     let _ = wm.toggle_zoom();
                 }
                 6 => {
-                    let dir = [FocusDir::Left, FocusDir::Right, FocusDir::Up, FocusDir::Down]
-                        [next_index() % 4];
+                    let dir = [FocusDir::Left, FocusDir::Right, FocusDir::Up, FocusDir::Down][next_index() % 4];
                     let _ = wm.nudge_focused_split(dir, 0.08);
                 }
                 7 => wm.equalize_splits(),
@@ -1477,7 +1381,17 @@ mod tests {
                 inline_titlebar: false,
                 ..layout_input(&store, &editor, &prompt, content.x1 - content.x0, (content.y1 - content.y0) + TOP_BAR_H)
             });
-            master.composite_pane(sub, crate::view::FontSetId::WINDOW, content, TOP_BAR_H, pl.focused, 1200.0, 800.0, content, 0.0);
+            master.composite_pane(
+                sub,
+                crate::view::FontSetId::WINDOW,
+                content,
+                TOP_BAR_H,
+                pl.focused,
+                1200.0,
+                800.0,
+                content,
+                0.0,
+            );
         }
         draw_split_dividers(&mut master, &l.handles, None, 0);
         let tabs = [TabBarItem {
@@ -1520,12 +1434,7 @@ mod tests {
         assert!(docked.content(1200.0, 800.0).x0 >= docked.sidebar_w);
         assert!(master.hit_regions.iter().any(|h| h.action == HitAction::ToggleSidebar));
         assert!(master.hit_regions.iter().any(|h| h.action == HitAction::NewTab));
-        assert!(
-            master
-                .hit_regions
-                .iter()
-                .any(|h| h.action == HitAction::SplitPane(SplitAxis::Vertical))
-        );
+        assert!(master.hit_regions.iter().any(|h| h.action == HitAction::SplitPane(SplitAxis::Vertical)));
 
         // Verify collapsible workspace sidebar renders nested fork hierarchy with SwitchTabBranch hits.
         let st0 = EngineState::new("/tmp", &[], blaze_own::testing::heap().alloc());
@@ -1585,7 +1494,12 @@ mod tests {
             None,
         );
         assert!(sb_scene.hit_regions.iter().any(|h| h.action == HitAction::SwitchTab(wm.active_tab().id)));
-        assert!(sb_scene.hit_regions.iter().any(|h| h.action == HitAction::SwitchTabBranch { tab: wm.active_tab().id, branch: f2 }));
+        assert!(
+            sb_scene
+                .hit_regions
+                .iter()
+                .any(|h| h.action == HitAction::SwitchTabBranch { tab: wm.active_tab().id, branch: f2 })
+        );
     }
 
     #[test]
@@ -1735,14 +1649,10 @@ mod tests {
             "expected git subfolder `.rs` completion for `vim .r`, got {labels:?}"
         );
         // Any direct cwd match (without `/`) must appear before subfolder matches (with `/`).
-        if let (Some(last_direct), Some(first_sub)) = (
-            labels.iter().rposition(|l| !l.contains('/')),
-            labels.iter().position(|l| l.contains('/')),
-        ) {
-            assert!(
-                last_direct < first_sub,
-                "direct cwd matches should outrank subfolder matches: {labels:?}"
-            );
+        if let (Some(last_direct), Some(first_sub)) =
+            (labels.iter().rposition(|l| !l.contains('/')), labels.iter().position(|l| l.contains('/')))
+        {
+            assert!(last_direct < first_sub, "direct cwd matches should outrank subfolder matches: {labels:?}");
         }
     }
 
@@ -1780,20 +1690,17 @@ symbol = "👋🌎"
         assert_eq!(h_prod.label_str(), Some("prod-gpu"));
 
         // Exact match AND nested subdir prefix match both inherit `👋🌎`!
-        let Some(p_exact) = cfg
-            .resolve_project("/Volumes/Projects/tmp/hello-world", "/Users/test") else {
+        let Some(p_exact) = cfg.resolve_project("/Volumes/Projects/tmp/hello-world", "/Users/test") else {
             panic!("exact project match");
         };
         assert_eq!(p_exact.symbol_str(), Some("👋🌎"));
-        let Some(p_sub) = cfg
-            .resolve_project("/Volumes/Projects/tmp/hello-world/src", "/Users/test") else {
+        let Some(p_sub) = cfg.resolve_project("/Volumes/Projects/tmp/hello-world/src", "/Users/test") else {
             panic!("subdir prefix match");
         };
         assert_eq!(p_sub.symbol_str(), Some("👋🌎"));
 
         // Tilde shorthand rule works too!
-        let Some(p_tilde) = cfg
-            .resolve_project("/Users/test/Projects/blaze/crates", "/Users/test") else {
+        let Some(p_tilde) = cfg.resolve_project("/Users/test/Projects/blaze/crates", "/Users/test") else {
             panic!("tilde shorthand match");
         };
         assert_eq!(p_tilde.symbol_str(), Some("🔥"));
@@ -1817,9 +1724,7 @@ symbol = "👋🌎"
         ed.cursor = ed.text.len();
         ed.refresh_assist(&state, &[], true);
         assert!(
-            ed.completions
-                .iter()
-                .any(|c| c.label == "--dangerously-skip-permissions"),
+            ed.completions.iter().any(|c| c.label == "--dangerously-skip-permissions"),
             "expected --dangerously-skip-permissions in {:?}",
             ed.completions.iter().map(|c| &c.label).collect::<Vec<_>>()
         );

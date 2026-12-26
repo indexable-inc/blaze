@@ -79,19 +79,32 @@ fn lists_are_offsets_into_their_elements() {
     .unwrap();
     assert_eq!(column.ty(), Type::List(Scalar::U64));
     let lists = column.lists().unwrap();
-    assert_eq!((lists.slice::<u64>(0), lists.slice::<u64>(1), lists.slice::<u64>(2)), (Some(&[1, 2][..]), None, Some(&[3][..])));
-    let bad = Column::list(Vec::from_slice_in(&[0, 2, 1], TestHeap), None, Values::U64(Vec::from_slice_in(&[1, 2], TestHeap)));
+    assert_eq!(
+        (lists.slice::<u64>(0), lists.slice::<u64>(1), lists.slice::<u64>(2)),
+        (Some(&[1, 2][..]), None, Some(&[3][..]))
+    );
+    let bad = Column::list(
+        Vec::from_slice_in(&[0, 2, 1], TestHeap),
+        None,
+        Values::U64(Vec::from_slice_in(&[1, 2], TestHeap)),
+    );
     assert!(matches!(bad, Err(ColumnError::Offsets { .. })));
 }
 
 #[test]
 fn a_batch_checks_its_columns_against_its_fields() {
     let fields = || {
-        Vec::from_iter_in([Field::new("a", Type::One(Scalar::U32), false), Field::new("b", Type::One(Scalar::Text), true)], TestHeap)
+        Vec::from_iter_in(
+            [Field::new("a", Type::One(Scalar::U32), false), Field::new("b", Type::One(Scalar::Text), true)],
+            TestHeap,
+        )
     };
     let ok = Batch::try_new(
         fields(),
-        Vec::from_iter_in([Column::values([1u32, 2], TestHeap), Column::opt_texts(&[Some("x"), None], TestHeap)], TestHeap),
+        Vec::from_iter_in(
+            [Column::values([1u32, 2], TestHeap), Column::opt_texts(&[Some("x"), None], TestHeap)],
+            TestHeap,
+        ),
     )
     .unwrap();
     assert_eq!((ok.num_rows(), ok.index_of("b")), (2, Some(1)));
@@ -99,12 +112,18 @@ fn a_batch_checks_its_columns_against_its_fields() {
     assert!(ok.field(2).is_none());
     let rows = Batch::try_new(
         fields(),
-        Vec::from_iter_in([Column::values([1u32], TestHeap), Column::opt_texts(&[Some("x"), None], TestHeap)], TestHeap),
+        Vec::from_iter_in(
+            [Column::values([1u32], TestHeap), Column::opt_texts(&[Some("x"), None], TestHeap)],
+            TestHeap,
+        ),
     );
     assert!(matches!(rows, Err(ColumnError::Rows { .. })), "{rows:?}");
     let null = Batch::try_new(
         fields(),
-        Vec::from_iter_in([Column::options([Some(1u32), None], TestHeap), Column::texts(&["x", "y"], TestHeap)], TestHeap),
+        Vec::from_iter_in(
+            [Column::options([Some(1u32), None], TestHeap), Column::texts(&["x", "y"], TestHeap)],
+            TestHeap,
+        ),
     );
     assert!(matches!(null, Err(ColumnError::Null { at: 0, row: 1 })), "{null:?}");
     let ty = Batch::try_new(
@@ -135,10 +154,7 @@ fn point_reads_preserve_nulls_empty_strings_and_dictionary_order() {
     let nulls = Column::nulls(Type::One(Scalar::Dict), 1, TestHeap).unwrap();
     assert_eq!(nulls.strs().unwrap().get(0), None);
     assert_eq!(nulls.buffer().strs().unwrap().get(0), None);
-    let raw = Values::Dict {
-        keys: Vec::from_slice_in(&[u32::MAX, 0], TestHeap),
-        values: texts(&["x"]),
-    };
+    let raw = Values::Dict { keys: Vec::from_slice_in(&[u32::MAX, 0], TestHeap), values: texts(&["x"]) };
     assert!(raw.strs().unwrap().iter().eq([None, Some("x")]));
 }
 
@@ -186,7 +202,9 @@ mod offsets {
         let alloc = blaze_own::testing::heap().alloc();
         let mut out = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc));
         // An unaligned section in a larger record, including the empty case.
-        with alloc = alloc { out.push(0xa5); }
+        with alloc = alloc {
+            out.push(0xa5);
+        }
         let written = with alloc = alloc { encode_u64_to(values, &mut out) }.unwrap();
         assert_eq!(out[0], 0xa5);
         assert_eq!(out.len(), written + 1);

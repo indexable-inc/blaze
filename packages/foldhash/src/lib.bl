@@ -32,10 +32,7 @@ const fn folded_multiply(x: u64, y: u64) -> u64 {
     // 64-bit to 128-bit widening multiplication with the `wide-arithmetic`
     // proposal.
     #[cfg(any(
-        all(
-            target_pointer_width = "64",
-            not(any(target_arch = "sparc64", target_arch = "wasm64")),
-        ),
+        all(target_pointer_width = "64", not(any(target_arch = "sparc64", target_arch = "wasm64")),),
         target_arch = "aarch64",
         target_arch = "x86_64",
         all(target_family = "wasm", target_feature = "wide-arithmetic"),
@@ -55,10 +52,7 @@ const fn folded_multiply(x: u64, y: u64) -> u64 {
     }
 
     #[cfg(not(any(
-        all(
-            target_pointer_width = "64",
-            not(any(target_arch = "sparc64", target_arch = "wasm64")),
-        ),
+        all(target_pointer_width = "64", not(any(target_arch = "sparc64", target_arch = "wasm64")),),
         target_arch = "aarch64",
         target_arch = "x86_64",
         all(target_family = "wasm", target_feature = "wide-arithmetic"),
@@ -89,12 +83,7 @@ const fn folded_multiply(x: u64, y: u64) -> u64 {
 
 #[inline(always)]
 const fn rotate_right(x: u64, r: u32) -> u64 {
-    #[cfg(any(
-        target_pointer_width = "64",
-        target_arch = "aarch64",
-        target_arch = "x86_64",
-        target_family = "wasm",
-    ))]
+    #[cfg(any(target_pointer_width = "64", target_arch = "aarch64", target_arch = "x86_64", target_family = "wasm",))]
     {
         x.rotate_right(r)
     }

@@ -139,12 +139,7 @@ impl<T, A: Allocator> Vec<T, A> {
     /// As [`RawBuf::from_raw_parts_in`] for `ptr`, `capacity` and `alloc`, and the first
     /// `length <= capacity` slots hold values that the vector now owns.
     #[inline]
-    pub unsafe fn from_raw_parts_in(
-        ptr: NonNull<T>,
-        length: usize,
-        capacity: usize,
-        alloc: A,
-    ) -> Vec<T, A> {
+    pub unsafe fn from_raw_parts_in(ptr: NonNull<T>, length: usize, capacity: usize, alloc: A) -> Vec<T, A> {
         // SAFETY: the caller's contract is `RawBuf::from_raw_parts_in`'s.
         let buf = unsafe { RawBuf::from_raw_parts_in(ptr, capacity, alloc) };
         Vec { buf, len: length }
@@ -191,7 +186,14 @@ impl<T, A: Allocator> Vec<T, A> {
     }
 
     #[inline]
-    #[blaze::limit(block, io, suspend, positions, state, trusted = "core::slice::raw::from_raw_parts constructs a shared slice without mutating state")]
+    #[blaze::limit(
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "core::slice::raw::from_raw_parts constructs a shared slice without mutating state"
+    )]
     #[blaze::limit(panic, alloc, block)]
     pub fn as_slice(&self) -> &[T] {
         // SAFETY: the first `len` slots hold values (the invariant); the pointer is aligned and
@@ -220,10 +222,7 @@ impl<T, A: Allocator> Vec<T, A> {
 
     /// Mutable reference to an element or subslice (preserves linear elements).
     #[inline]
-    pub fn get_mut<I: SliceIndex<[T]>>(
-        #[blaze::consumes] &mut self,
-        index: I,
-    ) -> Option<&mut I::Output> {
+    pub fn get_mut<I: SliceIndex<[T]>>(#[blaze::consumes] &mut self, index: I) -> Option<&mut I::Output> {
         self.as_mut_slice().get_mut(index)
     }
 
@@ -235,10 +234,7 @@ impl<T, A: Allocator> Vec<T, A> {
 
     /// Sorts elements in place by key without dropping any element.
     #[inline]
-    pub fn sort_unstable_by_key<K: Ord>(
-        #[blaze::consumes] &mut self,
-        #[blaze::consumes] f: impl FnMut(&T) -> K,
-    ) {
+    pub fn sort_unstable_by_key<K: Ord>(#[blaze::consumes] &mut self, #[blaze::consumes] f: impl FnMut(&T) -> K) {
         self.as_mut_slice().sort_unstable_by_key(f);
     }
 
@@ -351,7 +347,6 @@ impl<A: Allocator> Vec<u8, A> {
 }
 
 impl<T, A: Allocator> Vec<T, A> {
-
     /// Room for at least `additional` more values, growing by at least twice its capacity.
     #[inline]
     pub fn reserve(#[blaze::consumes] &mut self, additional: usize) {
@@ -1094,7 +1089,10 @@ impl<T, A: Allocator> Vec<T, A> {
 
 /// Copies of `values` in a vector of exactly their length in `alloc`. A refusal drops
 /// the initialized prefix.
-pub(crate) fn clone_slice_in<T: CloneIn<B>, B: Allocator + Clone>(values: &[T], alloc: B) -> Result<Vec<T::In, B>, AllocFailure> {
+pub(crate) fn clone_slice_in<T: CloneIn<B>, B: Allocator + Clone>(
+    values: &[T],
+    alloc: B,
+) -> Result<Vec<T::In, B>, AllocFailure> {
     let mut out = Vec::try_with_capacity_in(values.len(), alloc.clone())?;
     let base = out.buf.ptr();
     // SAFETY: `out` has room for `values.len()` values and holds none; it is a new block, apart
@@ -1179,7 +1177,9 @@ impl<T, B: Allocator, A: Allocator> SpecExtend<T, IntoIter<T, B>> for Vec<T, A> 
         // SAFETY: the iterator's slots `remaining` hold its values, which move bitwise into
         // reserved room in another buffer; `remaining.start` then passes them, so the iterator's drop
         // drops none of them and frees its block.
-        unsafe { ptr::copy_nonoverlapping(iter.buf.ptr().add(iter.remaining.start), self.buf.ptr().add(self.len), left) };
+        unsafe {
+            ptr::copy_nonoverlapping(iter.buf.ptr().add(iter.remaining.start), self.buf.ptr().add(self.len), left)
+        };
         iter.remaining.start = iter.remaining.end;
         self.len += left;
     }
@@ -1225,7 +1225,9 @@ impl<'a, T, I: Allocator> IntoIterator for &'a Vec<T, I> {
     type IntoIter = slice::Iter<'a, T>;
 
     #[inline]
-    fn into_iter(self) -> Self::IntoIter { self.as_slice().iter() }
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
 }
 
 impl<'a, T, I: Allocator> IntoIterator for &'a mut Vec<T, I> {
@@ -1233,7 +1235,9 @@ impl<'a, T, I: Allocator> IntoIterator for &'a mut Vec<T, I> {
     type IntoIter = slice::IterMut<'a, T>;
 
     #[inline]
-    fn into_iter(self) -> Self::IntoIter { self.as_mut_slice().iter_mut() }
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_mut_slice().iter_mut()
+    }
 }
 
 /// A vector's values by value ([`Vec::into_iter`]).
@@ -1261,9 +1265,7 @@ impl<T, A: Allocator> IntoIter<T, A> {
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         // SAFETY: `remaining` is the initialized, unconsumed range in the aligned
         // buffer. The exclusive borrow prevents iteration while the slice is live.
-        unsafe {
-            slice::from_raw_parts_mut(self.buf.ptr().add(self.remaining.start), self.remaining.len())
-        }
+        unsafe { slice::from_raw_parts_mut(self.buf.ptr().add(self.remaining.start), self.remaining.len()) }
     }
 
     pub fn allocator(&self) -> &A {
@@ -1283,7 +1285,9 @@ impl<T, A: Allocator> Iterator for IntoIter<T, A> {
     }
 
     #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) { self.remaining.size_hint() }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.remaining.size_hint()
+    }
 }
 
 impl<T, A: Allocator> DoubleEndedIterator for IntoIter<T, A> {
@@ -1379,7 +1383,9 @@ impl<T, A: Allocator> Iterator for Drain<'_, T, A> {
     }
 
     #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) { self.remaining.size_hint() }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.remaining.size_hint()
+    }
 }
 
 impl<T, A: Allocator> DoubleEndedIterator for Drain<'_, T, A> {
@@ -1430,7 +1436,8 @@ fn build_and_extend_transfer_only_complete_prefixes() {
                 panic!("stop halfway");
             }
             Job(i, &drops)
-        }).unwrap();
+        })
+        .unwrap();
     }));
     assert!(failed.is_err());
     assert_eq!((jobs.len(), drops.get()), (2, 2));

@@ -4,10 +4,8 @@ const fn blaze_code_of<F>() -> &'static str;
 
 pub const LIMIT: usize = 256;
 pub const NONE: usize = usize::MAX;
-pub const EFFECTS: [&str; 10] = [
-    "panic", "alloc", "block", "diverge", "io", "suspend", "positions", "unbounded", "state",
-    "given",
-];
+pub const EFFECTS: [&str; 10] =
+    ["panic", "alloc", "block", "diverge", "io", "suspend", "positions", "unbounded", "state", "given"];
 
 #[derive(Clone, Copy)]
 pub type Kind {
@@ -34,18 +32,10 @@ pub type Node(
     pub next: usize,
 )
 
-const EMPTY: Node = Node {
-    start: 0, end: 0, tag: "", kind: Kind::Other, effects: 0, first: NONE, next: NONE,
-};
+const EMPTY: Node = Node { start: 0, end: 0, tag: "", kind: Kind::Other, effects: 0, first: NONE, next: NONE };
 
 #[derive(Clone, Copy)]
-pub type Code(
-    pub text: &'static str,
-    pub params: usize,
-    pub root: usize,
-    nodes: [Node; LIMIT],
-    len: usize,
-)
+pub type Code(pub text: &'static str, pub params: usize, pub root: usize, nodes: [Node; LIMIT], len: usize)
 
 impl Code {
     pub const fn node(self, id: usize) -> Node {
@@ -95,10 +85,7 @@ pub const fn parse(text: &'static str) -> Code {
     code
 }
 
-type Reader(
-    text: &'static str,
-    pos: usize,
-)
+type Reader(text: &'static str, pos: usize)
 
 impl Reader {
     const fn byte(self) -> u8 {
@@ -275,14 +262,26 @@ impl Reader {
         } else if eq(tag, "and") {
             n.kind = Kind::And;
             arity = 2;
-        } else if eq(tag, "add") || eq(tag, "sub") || eq(tag, "mul") || eq(tag, "div")
-            || eq(tag, "rem") || eq(tag, "shl") || eq(tag, "shr")
+        } else if eq(tag, "add")
+            || eq(tag, "sub")
+            || eq(tag, "mul")
+            || eq(tag, "div")
+            || eq(tag, "rem")
+            || eq(tag, "shl")
+            || eq(tag, "shr")
         {
             n.effects = 1;
             arity = 2;
-        } else if eq(tag, "or") || eq(tag, "bitand") || eq(tag, "bitor") || eq(tag, "bitxor")
-            || eq(tag, "eq") || eq(tag, "ne") || eq(tag, "lt") || eq(tag, "le")
-            || eq(tag, "gt") || eq(tag, "ge")
+        } else if eq(tag, "or")
+            || eq(tag, "bitand")
+            || eq(tag, "bitor")
+            || eq(tag, "bitxor")
+            || eq(tag, "eq")
+            || eq(tag, "ne")
+            || eq(tag, "lt")
+            || eq(tag, "le")
+            || eq(tag, "gt")
+            || eq(tag, "ge")
         {
             arity = 2;
         } else {
@@ -327,7 +326,9 @@ mod tests {
 
     #[test]
     fn spans_and_instance_rows() {
-        const C: Code = parse(r#"(code 2 1 (and (call 0 "m::f" (panic alloc) (field (arg 0) "x" 0) (str "λ\"\u{0}")) (opaque "loop" (diverge io unbounded))))"#);
+        const C: Code = parse(
+            r#"(code 2 1 (and (call 0 "m::f" (panic alloc) (field (arg 0) "x" 0) (str "λ\"\u{0}")) (opaque "loop" (diverge io unbounded))))"#,
+        );
         let call = C.node(C.node(C.root).first);
         let field = C.node(call.first);
         assert_eq!(call.effects, 3);

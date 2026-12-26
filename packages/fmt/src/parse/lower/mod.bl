@@ -37,21 +37,16 @@ pub(super) fn unsupported_syntax(kind: SyntaxKind) -> bool {
     matches!(
         kind,
         SyntaxKind::SPEC_CLAUSE
-            | SyntaxKind::USING_CLAUSE
             | SyntaxKind::IMPL_DELEGATE
             | SyntaxKind::MACHINE_DEF
             | SyntaxKind::REGION_STMT
             | SyntaxKind::DEFER_EXPR
             | SyntaxKind::ERRDEFER_EXPR
             | SyntaxKind::DO_EXPR
-            | SyntaxKind::WITH_EXPR
             | SyntaxKind::IN_REGION_TYPE
             | SyntaxKind::REFINED_TYPE
-            | SyntaxKind::UNION_TYPE
-            | SyntaxKind::RECORD_TYPE
             | SyntaxKind::REGEX_PAT
             | SyntaxKind::COMPTIME_KW
-            | SyntaxKind::INLINE_KW
             | SyntaxKind::SPEC_KW
             | SyntaxKind::PROOF_KW
             | SyntaxKind::GHOST_KW
@@ -87,11 +82,7 @@ impl DelimIndex {
             if let TokenTree::Delimited(dspan, _, delim, inner) = tt {
                 self.by_open.insert(
                     dspan.open.lo(),
-                    Delimited {
-                        dspan: *dspan,
-                        delim: *delim,
-                        tokens: blaze_own::Share::share(inner),
-                    },
+                    Delimited { dspan: *dspan, delim: *delim, tokens: blaze_own::Share::share(inner) },
                 );
                 self.add(inner);
             }
@@ -122,12 +113,7 @@ pub(crate) struct Lower<'a> {
 
 impl<'a> Lower<'a> {
     pub(crate) fn new(base: BytePos, edition: Edition, delims: &'a DelimIndex) -> Lower<'a> {
-        Lower {
-            base,
-            edition,
-            delims,
-            error: RefCell::new(None),
-        }
+        Lower { base, edition, delims, error: RefCell::new(None) }
     }
 
     pub(crate) fn finish(self) -> Result<(), Unsupported> {
@@ -149,11 +135,7 @@ impl<'a> Lower<'a> {
     fn fail(&self, span: Span, message: String, rustc_rejects: bool) {
         let mut error = self.error.borrow_mut();
         if error.is_none() {
-            *error = Some(Unsupported {
-                span,
-                message,
-                rustc_rejects,
-            });
+            *error = Some(Unsupported { span, message, rustc_rejects });
         }
     }
 
@@ -205,6 +187,17 @@ impl<'a> Lower<'a> {
         self.name_ident(name.syntax())
     }
 
+    /// `name:` alone, a label whose value has the same name, as one word.
+    pub(crate) fn own_label(&self, name: ra::Node<'_>, field: ra::Node<'_>) -> Ident {
+        let name = self.name_ident(name);
+        let Some(colon) = field.child_token(SyntaxKind::COLON) else {
+            return name;
+        };
+        // alloc: the text of the label
+        let text = format!("{}:", name.name.as_str());
+        Ident::new(Symbol::intern(&text), name.span.to(self.tsp(colon)))
+    }
+
     fn name_ident(&self, node: ra::Node<'_>) -> Ident {
         match node.first_token() {
             Some(token) => self.ident(token),
@@ -233,10 +226,7 @@ impl<'a> Lower<'a> {
                 Ident::new(sym::empty, span)
             }
         };
-        ast::Lifetime {
-            id: DUMMY_NODE_ID,
-            ident,
-        }
+        ast::Lifetime { id: DUMMY_NODE_ID, ident }
     }
 
     /// A literal token as rustc's lexer cooks it.
@@ -250,13 +240,7 @@ impl<'a> Lower<'a> {
         let span = self.tsp(token);
         match lexer::lex_token_trees(text, span.lo(), self.edition, StripTokens::Nothing) {
             Ok(stream) => match stream.iter().next() {
-                Some(TokenTree::Token(
-                    Token {
-                        kind: TokenKind::Literal(lit),
-                        ..
-                    },
-                    _,
-                )) if stream.len() == 1 => *lit,
+                Some(TokenTree::Token(Token { kind: TokenKind::Literal(lit), .. }, _)) if stream.len() == 1 => *lit,
                 Some(TokenTree::Token(..) | TokenTree::Delimited(..)) | None => {
                     self.unsupported(span, "a literal rustc lexes as several tokens");
                     token::Lit::new(
@@ -289,11 +273,7 @@ impl<'a> Lower<'a> {
     pub(crate) fn delim_args(&self, tt: ra::TokenTree<'_>) -> ast::DelimArgs {
         let open = tt.syntax().first_token();
         match open.and_then(|open| self.delimited(open)) {
-            Some(d) => ast::DelimArgs {
-                dspan: d.dspan,
-                delim: d.delim,
-                tokens: d.tokens,
-            },
+            Some(d) => ast::DelimArgs { dspan: d.dspan, delim: d.delim, tokens: d.tokens },
             None => {
                 let span = self.sp(tt.syntax().text_range());
                 self.unsupported(span, "a token tree without a paired opening delimiter");
@@ -346,18 +326,10 @@ impl<'a> Lower<'a> {
                 } else if let Some(rest) = text.strip_prefix("//!") {
                     (token::CommentKind::Line, AttrStyle::Inner, rest)
                 } else if let Some(rest) = text.strip_prefix("/**") {
-                    (
-                        token::CommentKind::Block,
-                        AttrStyle::Outer,
-                        rest.strip_suffix("*/")?,
-                    )
+                    (token::CommentKind::Block, AttrStyle::Outer, rest.strip_suffix("*/")?)
                 } else {
                     let rest = text.strip_prefix("/*!")?;
-                    (
-                        token::CommentKind::Block,
-                        AttrStyle::Inner,
-                        rest.strip_suffix("*/")?,
-                    )
+                    (token::CommentKind::Block, AttrStyle::Inner, rest.strip_suffix("*/")?)
                 };
                 Some(ast::Attribute {
                     kind: ast::AttrKind::DocComment(kind, Symbol::intern(content)),
@@ -375,11 +347,7 @@ impl<'a> Lower<'a> {
     /// from rust-analyzer's tree.
     fn normal_attr(&self, attr: ra::Attr<'_>) -> Option<ast::Attribute> {
         let node = attr.syntax();
-        let style = if attr.excl_token().is_some() {
-            AttrStyle::Inner
-        } else {
-            AttrStyle::Outer
-        };
+        let style = if attr.excl_token().is_some() { AttrStyle::Inner } else { AttrStyle::Outer };
         let span = self.sp(node.text_range());
         let Some(open) = node.child_token(SyntaxKind::L_BRACK) else {
             self.unsupported(span, "an attribute without brackets");
@@ -395,19 +363,13 @@ impl<'a> Lower<'a> {
         })
     }
 
-    fn attr_item(
-        &self,
-        tokens: &TokenStream,
-        attr: ra::Attr<'_>,
-        span: Span,
-    ) -> Option<ast::AttrItem> {
+    fn attr_item(&self, tokens: &TokenStream, attr: ra::Attr<'_>, span: Span) -> Option<ast::AttrItem> {
         let mut i = 0;
         let first = tokens.get(0)?;
         let lo = first.span();
         let (unsafety, inner) = match first {
             TokenTree::Token(t, _) if t.is_keyword(kw::Unsafe) => {
-                let Some(TokenTree::Delimited(_, _, Delimiter::Parenthesis, stream)) = tokens.get(1)
-                else {
+                let Some(TokenTree::Delimited(_, _, Delimiter::Parenthesis, stream)) = tokens.get(1) else {
                     self.unsupported(span, "an unsafe attribute without parentheses");
                     return None;
                 };
@@ -435,26 +397,18 @@ impl<'a> Lower<'a> {
             }
             Some(TokenTree::Token(t, _)) if t.kind == token::Eq => {
                 let eq_span = t.span;
-                let expr = attr
-                    .syntax()
-                    .descendants()
-                    .find_map(ra::KeyValueMeta::cast)
-                    .and_then(|kv| kv.expr());
+                let expr = attr.syntax().descendants().find_map(ra::KeyValueMeta::cast).and_then(|kv| kv.expr());
                 let Some(expr) = expr else {
                     self.unsupported(span, "an attribute value rust-analyzer did not parse");
                     return None;
                 };
                 let value = self.nsp_with_attrs(expr.syntax());
-                if inner.get(i + 1)?.span().lo() != value.lo()
-                    || inner.get(inner.len() - 1)?.span().hi() != value.hi()
+                if inner.get(i + 1)?.span().lo() != value.lo() || inner.get(inner.len() - 1)?.span().hi() != value.hi()
                 {
                     self.unsupported(span, "an attribute value with unmatched tokens");
                     return None;
                 }
-                ast::AttrArgs::Eq {
-                    eq_span,
-                    expr: self.expr(expr),
-                }
+                ast::AttrArgs::Eq { eq_span, expr: self.expr(expr) }
             }
             Some(tt) => {
                 self.unsupported(tt.span(), "an attribute rustc would reject");
@@ -462,12 +416,7 @@ impl<'a> Lower<'a> {
             }
         };
         let hi = tokens.get(tokens.len() - 1)?.span();
-        Some(ast::AttrItem {
-            unsafety,
-            path,
-            args,
-            span: lo.to(hi),
-        })
+        Some(ast::AttrItem { unsafety, path, args, span: lo.to(hi) })
     }
 
     /// A module-style path read from tokens, as attribute and macro paths are.
@@ -498,10 +447,7 @@ impl<'a> Lower<'a> {
         }
         let lo = tts.get(start)?.span();
         let hi = tts.get(*i - 1)?.span();
-        Some(ast::Path {
-            span: lo.to(hi),
-            segments,
-        })
+        Some(ast::Path { span: lo.to(hi), segments })
     }
 
     // ---- paths ----
@@ -523,11 +469,7 @@ impl<'a> Lower<'a> {
         }
         // A qualifier is a child of the path it qualifies, so its parent is the next segment out.
         let chain = core::iter::successors(Some(innermost), |p| {
-            if *p == path {
-                None
-            } else {
-                p.syntax().parent().and_then(ra::Path::cast)
-            }
+            if *p == path { None } else { p.syntax().parent().and_then(ra::Path::cast) }
         });
         let span = self.nsp(path.syntax());
         let mut segments = ThinVec::new();
@@ -558,10 +500,7 @@ impl<'a> Lower<'a> {
                 let trait_path = match types.next() {
                     Some(ra::Type::PathType(pt)) => pt.path(),
                     Some(other) => {
-                        self.unsupported(
-                            self.nsp(other.syntax()),
-                            "a qualified path whose trait is not a path",
-                        );
+                        self.unsupported(self.nsp(other.syntax()), "a qualified path whose trait is not a path");
                         None
                     }
                     None => None,
@@ -578,11 +517,7 @@ impl<'a> Lower<'a> {
                         None => span,
                     },
                 };
-                qself = Some(Box::new(ast::QSelf {
-                    ty,
-                    path_span,
-                    position: segments.len(),
-                }));
+                qself = Some(Box::new(ast::QSelf { ty, path_span, position: segments.len() }));
                 continue;
             }
             segments.push(self.path_segment(seg));
@@ -592,7 +527,15 @@ impl<'a> Lower<'a> {
 
     pub(crate) fn path_segment(&self, seg: ra::PathSegment<'_>) -> ast::PathSegment {
         let ident = match seg.name_ref() {
-            Some(name) => self.name_ref(name),
+            Some(name) => match seg.syntax().child_token(SyntaxKind::DOT) {
+                Some(dot) => {
+                    let name = self.name_ref(name);
+                    // alloc: the text of `.Name`, which is one word to the formatter
+                    let text = format!(".{}", name.name.as_str());
+                    Ident::new(Symbol::intern(&text), self.tsp(dot).to(name.span))
+                }
+                None => self.name_ref(name),
+            },
             None => {
                 let span = self.nsp(seg.syntax());
                 self.unsupported(span, "a path segment without a name");
@@ -609,11 +552,7 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        ast::PathSegment {
-            ident,
-            id: DUMMY_NODE_ID,
-            args,
-        }
+        ast::PathSegment { ident, id: DUMMY_NODE_ID, args }
     }
 
     /// `<..>` with its span from `<` to `>`, leaving out a turbofish's `::`.
@@ -635,18 +574,14 @@ impl<'a> Lower<'a> {
                 None => self.missing_arg(t.syntax()),
             },
             ra::GenericArg::LifetimeArg(l) => match l.lifetime() {
-                Some(lt) => {
-                    ast::AngleBracketedArg::Arg(ast::GenericArg::Lifetime(self.lifetime(lt)))
-                }
+                Some(lt) => ast::AngleBracketedArg::Arg(ast::GenericArg::Lifetime(self.lifetime(lt))),
                 None => self.missing_arg(l.syntax()),
             },
             ra::GenericArg::ConstArg(c) => match c.expr() {
                 Some(e) => ast::AngleBracketedArg::Arg(ast::GenericArg::Const(self.anon_const(e))),
                 None => self.missing_arg(c.syntax()),
             },
-            ra::GenericArg::AssocTypeArg(a) => {
-                ast::AngleBracketedArg::Constraint(self.assoc_constraint(a))
-            }
+            ra::GenericArg::AssocTypeArg(a) => ast::AngleBracketedArg::Constraint(self.assoc_constraint(a)),
         }
     }
 
@@ -674,41 +609,21 @@ impl<'a> Lower<'a> {
             let effects = a.syntax().children().find_map(ra::EffectRow::cast);
             Some(self.paren_args(ident, list, a.ret_type(), effects))
         } else {
-            a.return_type_syntax()
-                .map(|rts| ast::GenericArgs::ParenthesizedElided(self.nsp(rts.syntax())))
+            a.return_type_syntax().map(|rts| ast::GenericArgs::ParenthesizedElided(self.nsp(rts.syntax())))
         };
         let kind = if let Some(bounds) = a.type_bound_list() {
-            ast::AssocItemConstraintKind::Bound {
-                bounds: self.bounds(bounds),
-            }
+            ast::AssocItemConstraintKind::Bound { bounds: self.bounds(bounds) }
         } else if let Some(ty) = a.ty() {
-            ast::AssocItemConstraintKind::Equality {
-                term: ast::Term::Ty(self.ty(ty)),
-            }
+            ast::AssocItemConstraintKind::Equality { term: ast::Term::Ty(self.ty(ty)) }
         } else if let Some(c) = a.const_arg().and_then(|c| c.expr()) {
-            ast::AssocItemConstraintKind::Equality {
-                term: ast::Term::Const(self.anon_const(c)),
-            }
+            ast::AssocItemConstraintKind::Equality { term: ast::Term::Const(self.anon_const(c)) }
         } else if a.colon_token().is_some() {
-            ast::AssocItemConstraintKind::Bound {
-                bounds: ThinVec::new(),
-            }
+            ast::AssocItemConstraintKind::Bound { bounds: ThinVec::new() }
         } else {
-            self.unsupported(
-                span,
-                "an associated item constraint rust-analyzer did not parse",
-            );
-            ast::AssocItemConstraintKind::Bound {
-                bounds: ThinVec::new(),
-            }
+            self.unsupported(span, "an associated item constraint rust-analyzer did not parse");
+            ast::AssocItemConstraintKind::Bound { bounds: ThinVec::new() }
         };
-        ast::AssocItemConstraint {
-            id: DUMMY_NODE_ID,
-            ident,
-            gen_args,
-            kind,
-            span,
-        }
+        ast::AssocItemConstraint { id: DUMMY_NODE_ID, ident, gen_args, kind, span }
     }
 
     /// `Fn(A, B) -> C`: `span` from the name to the end of the output, `inputs_span` the
@@ -756,13 +671,23 @@ impl<'a> Lower<'a> {
             self.unsupported(self.nsp(pat.syntax()), "a named return value");
         }
         match ret.and_then(|r| r.ty()) {
-            Some(ty) => ast::FnRetTy::Ty(self.ty(ty)),
+            Some(ty) => {
+                let ty = self.ty(ty);
+                let word = ret.and_then(|ret| ret.syntax().child_token(SyntaxKind::IDENT));
+                ast::FnRetTy::Ty(match word {
+                    Some(word) => {
+                        if word.text() != "yields" {
+                            self.unsupported(self.tsp(word), "a result without its `->`");
+                        }
+                        let span = self.tsp(word).to(ty.span);
+                        Box::new(ast::Ty { id: DUMMY_NODE_ID, kind: ast::TyKind::Yields(ty), span })
+                    }
+                    None => ty,
+                })
+            }
             None => {
                 if let Some(ret) = ret {
-                    self.unsupported(
-                        self.nsp(ret.syntax()),
-                        "a return type rust-analyzer did not parse",
-                    );
+                    self.unsupported(self.nsp(ret.syntax()), "a return type rust-analyzer did not parse");
                 }
                 ast::FnRetTy::Default(params_span.shrink_to_hi())
             }
@@ -770,29 +695,19 @@ impl<'a> Lower<'a> {
     }
 
     pub(crate) fn anon_const(&self, expr: ra::Expr<'_>) -> ast::AnonConst {
-        ast::AnonConst {
-            id: DUMMY_NODE_ID,
-            value: self.expr(expr),
-        }
+        ast::AnonConst { id: DUMMY_NODE_ID, value: self.expr(expr) }
     }
 
     // ---- visibility ----
 
     /// rustc's `parse_visibility`: `pub` alone, `pub(..)` through the parenthesis, or an empty
     /// span at the item's first token when there is none.
-    pub(crate) fn visibility(
-        &self,
-        vis: Option<ra::Visibility<'_>>,
-        owner: ra::Node<'_>,
-    ) -> ast::Visibility {
+    pub(crate) fn visibility(&self, vis: Option<ra::Visibility<'_>>, owner: ra::Node<'_>) -> ast::Visibility {
         let Some(vis) = vis else {
             let at = first_token_after_attrs(owner)
                 .map(|t| self.tsp(t).shrink_to_lo())
                 .unwrap_or_else(|| self.sp(TextRange::empty(owner.text_range().start())));
-            return ast::Visibility {
-                kind: ast::VisibilityKind::Inherited,
-                span: at,
-            };
+            return ast::Visibility { kind: ast::VisibilityKind::Inherited, span: at };
         };
         let span = self.nsp(vis.syntax());
         let kind = match vis.visibility_inner() {
@@ -801,11 +716,7 @@ impl<'a> Lower<'a> {
                 Some(path) => {
                     let shorthand = inner.in_token().is_none();
                     let path = self.plain_path(path);
-                    ast::VisibilityKind::Restricted {
-                        path: Box::new(path),
-                        id: DUMMY_NODE_ID,
-                        shorthand,
-                    }
+                    ast::VisibilityKind::Restricted { path: Box::new(path), id: DUMMY_NODE_ID, shorthand }
                 }
                 None => {
                     self.unsupported(span, "a visibility rust-analyzer did not parse");
@@ -828,34 +739,19 @@ impl<'a> Lower<'a> {
     ) -> ast::Generics {
         let (params, span) = match list {
             Some(list) => {
-                let params = list
-                    .generic_params()
-                    .map(|p| self.generic_param(p))
-                    .collect();
+                let params = list.generic_params().map(|p| self.generic_param(p)).collect();
                 (params, self.nsp(list.syntax()))
             }
             None => (ThinVec::new(), after.shrink_to_hi()),
         };
-        ast::Generics {
-            params,
-            where_clause: self.where_clause(where_clause, where_after),
-            span,
-        }
+        ast::Generics { params, where_clause: self.where_clause(where_clause, where_after), span }
     }
 
     /// rustc's `parse_where_clause`: `where` through the last predicate (or its trailing comma),
     /// or empty right after what precedes it.
-    pub(crate) fn where_clause(
-        &self,
-        wc: Option<ra::WhereClause<'_>>,
-        after: Span,
-    ) -> ast::WhereClause {
+    pub(crate) fn where_clause(&self, wc: Option<ra::WhereClause<'_>>, after: Span) -> ast::WhereClause {
         match wc {
-            None => ast::WhereClause {
-                has_where_token: false,
-                predicates: ThinVec::new(),
-                span: after.shrink_to_hi(),
-            },
+            None => ast::WhereClause { has_where_token: false, predicates: ThinVec::new(), span: after.shrink_to_hi() },
             Some(wc) => ast::WhereClause {
                 has_where_token: true,
                 predicates: wc.predicates().map(|p| self.where_pred(p)).collect(),
@@ -867,16 +763,24 @@ impl<'a> Lower<'a> {
     fn where_pred(&self, p: ra::WherePred<'_>) -> ast::WherePredicate {
         let span = self.nsp(p.syntax());
         let attrs = self.outer_attrs(p.syntax());
-        let bounds = p
-            .type_bound_list()
-            .map(|b| self.bounds(b))
-            .unwrap_or_default();
+        let bounds = p.type_bound_list().map(|b| self.bounds(b)).unwrap_or_default();
         let kind = if let Some(lt) = p.lifetime() {
-            ast::WherePredicateKind::RegionPredicate(ast::WhereRegionPredicate {
-                lifetime: self.lifetime(lt),
-                bounds,
-            })
+            ast::WherePredicateKind::RegionPredicate(ast::WhereRegionPredicate { lifetime: self.lifetime(lt), bounds })
+        } else if let Some(condition) = p.syntax().children().find_map(ra::Expr::cast) {
+            ast::WherePredicateKind::ConstPredicate(self.expr(condition))
         } else {
+            let each = p.syntax().child_token(SyntaxKind::IDENT);
+            if each.is_some_and(|word| word.text() != "each") {
+                self.unsupported(span, "a where predicate that starts with an unknown word");
+            }
+            let quantifier = match p.for_binder() {
+                // alloc: the text of the binder
+                Some(binder) if binder.syntax().child_token(SyntaxKind::IN_KW).is_some() => {
+                    Some(Symbol::intern(&format!("{} ", self.written(binder.syntax()))))
+                }
+                Some(_) => None,
+                None => each.map(|_| Symbol::intern("each ")),
+            };
             let bounded_ty = match p.ty() {
                 Some(ty) => self.ty(ty),
                 None => {
@@ -890,18 +794,13 @@ impl<'a> Lower<'a> {
                 .map(|l| l.generic_params().map(|g| self.generic_param(g)).collect())
                 .unwrap_or_default();
             ast::WherePredicateKind::BoundPredicate(ast::WhereBoundPredicate {
+                quantifier,
                 bound_generic_params,
                 bounded_ty,
                 bounds,
             })
         };
-        ast::WherePredicate {
-            attrs,
-            kind,
-            id: DUMMY_NODE_ID,
-            span,
-            is_placeholder: false,
-        }
+        ast::WherePredicate { attrs, kind, id: DUMMY_NODE_ID, span, is_placeholder: false }
     }
 
     pub(crate) fn generic_param(&self, p: ra::GenericParam<'_>) -> ast::GenericParam {
@@ -913,17 +812,11 @@ impl<'a> Lower<'a> {
                     None => {
                         let span = self.nsp(lp.syntax());
                         self.unsupported(span, "a lifetime parameter without a name");
-                        ast::Lifetime {
-                            id: DUMMY_NODE_ID,
-                            ident: Ident::new(sym::empty, span),
-                        }
+                        ast::Lifetime { id: DUMMY_NODE_ID, ident: Ident::new(sym::empty, span) }
                     }
                 };
                 let colon_span = lp.colon_token().map(|t| self.tsp(t));
-                let bounds = lp
-                    .type_bound_list()
-                    .map(|b| self.bounds(b))
-                    .unwrap_or_default();
+                let bounds = lp.type_bound_list().map(|b| self.bounds(b)).unwrap_or_default();
                 ast::GenericParam {
                     id: DUMMY_NODE_ID,
                     ident: lifetime.ident,
@@ -944,10 +837,7 @@ impl<'a> Lower<'a> {
                     }
                 };
                 let colon_span = tp.colon_token().map(|t| self.tsp(t));
-                let bounds = tp
-                    .type_bound_list()
-                    .map(|b| self.bounds(b))
-                    .unwrap_or_default();
+                let bounds = tp.type_bound_list().map(|b| self.bounds(b)).unwrap_or_default();
                 let default = tp.default_type().map(|t| self.ty(t));
                 ast::GenericParam {
                     id: DUMMY_NODE_ID,
@@ -975,10 +865,7 @@ impl<'a> Lower<'a> {
                         self.ty_err(span_all)
                     }
                 };
-                let default = cp
-                    .default_val()
-                    .and_then(|c| c.expr())
-                    .map(|e| self.anon_const(e));
+                let default = cp.default_val().and_then(|c| c.expr()).map(|e| self.anon_const(e));
                 // rustc's `parse_const_param`: `const` through the type, or the default.
                 let span = span_all;
                 ast::GenericParam {
@@ -1003,15 +890,8 @@ impl<'a> Lower<'a> {
         owner: Span,
     ) -> ast::FnDecl {
         let Some(params) = params else {
-            self.unsupported(
-                owner,
-                "a function without parameters rust-analyzer could parse",
-            );
-            return ast::FnDecl {
-                effects: None,
-                inputs: ThinVec::new(),
-                output: ast::FnRetTy::Default(owner),
-            };
+            self.unsupported(owner, "a function without parameters rust-analyzer could parse");
+            return ast::FnDecl::empty(owner);
         };
         // The grammar can abandon its first parameter marker at ')', leaving
         // attributes directly on the list where params() would skip them.
@@ -1039,11 +919,7 @@ impl<'a> Lower<'a> {
         let attrs = self.outer_attrs(p.syntax());
         let (ty, has_const_keyword) = match (p.dotdotdot_token(), p.ty()) {
             (Some(dots), None) => {
-                let ty = Box::new(ast::Ty {
-                    id: DUMMY_NODE_ID,
-                    kind: ast::TyKind::CVarArgs,
-                    span: self.tsp(dots),
-                });
+                let ty = Box::new(ast::Ty { id: DUMMY_NODE_ID, kind: ast::TyKind::CVarArgs, span: self.tsp(dots) });
                 (ty, false)
             }
             (_, ty) => {
@@ -1057,7 +933,36 @@ impl<'a> Lower<'a> {
                 (ty, p.syntax().child_token(SyntaxKind::CONST_KW).is_some())
             }
         };
-        self.typed_param(p.pat(), attrs, span, ty, has_const_keyword)
+        let mut param = self.typed_param(p.pat(), attrs, span, ty, has_const_keyword);
+        param.passing = self.passing(p.syntax());
+        param
+    }
+
+    /// The words of `param` that say how it is passed.
+    fn passing(&self, param: ra::Node<'_>) -> Option<ast::Passing> {
+        let mut passing: Option<ast::Passing> = None;
+        for child in param.children_with_tokens() {
+            let NodeOrToken::Token(token) = child else {
+                if super::lower::is_attr_node(child.kind()) {
+                    continue;
+                }
+                break;
+            };
+            match token.kind() {
+                SyntaxKind::MOVE_KW | SyntaxKind::MUT_KW => {}
+                SyntaxKind::IDENT if token.text() == "code" => {}
+                SyntaxKind::WHITESPACE => continue,
+                _ => break,
+            }
+            let span = self.tsp(token);
+            passing = Some(match passing {
+                None => ast::Passing { words: format!("{} ", token.text()), span },
+                Some(first) => {
+                    ast::Passing { words: format!("{}{} ", first.words, token.text()), span: first.span.to(span) }
+                }
+            });
+        }
+        passing
     }
 
     fn typed_param(
@@ -1070,21 +975,9 @@ impl<'a> Lower<'a> {
     ) -> ast::Param {
         let pat = match pat {
             Some(pat) => self.pat(pat),
-            None => Box::new(ast::Pat {
-                id: DUMMY_NODE_ID,
-                kind: ast::PatKind::Missing,
-                span: ty.span,
-            }),
+            None => Box::new(ast::Pat { id: DUMMY_NODE_ID, kind: ast::PatKind::Missing, span: ty.span }),
         };
-        ast::Param {
-            attrs,
-            ty,
-            pat,
-            id: DUMMY_NODE_ID,
-            span,
-            is_placeholder: false,
-            has_const_keyword,
-        }
+        ast::Param { attrs, ty, pat, id: DUMMY_NODE_ID, span, is_placeholder: false, has_const_keyword, passing: None }
     }
 
     /// rustc's `parse_self_param` and `Param::from_self`: the span runs from the first token
@@ -1112,14 +1005,14 @@ impl<'a> Lower<'a> {
         } else {
             ast::SelfKind::Value(mutbl)
         };
-        let lo = first_token_after_attrs(sp.syntax())
-            .map(|t| self.tsp(t))
-            .unwrap_or(all);
-        let eself = ast::ExplicitSelf {
-            node: kind,
-            span: lo.to(eself_ident.span),
-        };
-        ast::Param::from_self(attrs, eself, eself_ident)
+        let lo = first_token_after_attrs(sp.syntax()).map(|t| self.tsp(t)).unwrap_or(all);
+        let eself = ast::ExplicitSelf { node: kind, span: lo.to(eself_ident.span) };
+        let mut param = ast::Param::from_self(attrs, eself, eself_ident);
+        param.passing = sp
+            .syntax()
+            .child_token(SyntaxKind::MOVE_KW)
+            .map(|token| ast::Passing { words: "move ".to_owned(), span: self.tsp(token) });
+        param
     }
 
     // ---- bounds ----
@@ -1137,9 +1030,7 @@ impl<'a> Lower<'a> {
             let args = args
                 .use_bound_generic_args()
                 .map(|a| match a {
-                    ra::UseBoundGenericArg::Lifetime(lt) => {
-                        ast::PreciseCapturingArg::Lifetime(self.lifetime(lt))
-                    }
+                    ra::UseBoundGenericArg::Lifetime(lt) => ast::PreciseCapturingArg::Lifetime(self.lifetime(lt)),
                     ra::UseBoundGenericArg::NameRef(n) => {
                         let ident = self.name_ref(n);
                         ast::PreciseCapturingArg::Arg(ast::Path::from_ident(ident), DUMMY_NODE_ID)
@@ -1148,11 +1039,8 @@ impl<'a> Lower<'a> {
                 .collect();
             return ast::GenericBound::Use(args, span);
         }
-        let parens = if b.syntax().child_token(SyntaxKind::L_PAREN).is_some() {
-            ast::Parens::Yes
-        } else {
-            ast::Parens::No
-        };
+        let parens =
+            if b.syntax().child_token(SyntaxKind::L_PAREN).is_some() { ast::Parens::Yes } else { ast::Parens::No };
         let bound_generic_params = b
             .for_binder()
             .and_then(|f| f.generic_param_list())
@@ -1162,10 +1050,7 @@ impl<'a> Lower<'a> {
             let c = b.const_token().map(|c| self.tsp(c)).unwrap_or(self.tsp(t));
             ast::BoundConstness::Maybe(self.tsp(t).to(c))
         } else if let Some(l) = b.l_brack_token() {
-            let r = b
-                .r_brack_token()
-                .map(|r| self.tsp(r))
-                .unwrap_or(self.tsp(l));
+            let r = b.r_brack_token().map(|r| self.tsp(r)).unwrap_or(self.tsp(l));
             ast::BoundConstness::Maybe(self.tsp(l).to(r))
         } else if let Some(c) = b.const_token() {
             ast::BoundConstness::Always(self.tsp(c))
@@ -1196,25 +1081,14 @@ impl<'a> Lower<'a> {
         };
         ast::GenericBound::Trait(ast::PolyTraitRef {
             bound_generic_params,
-            modifiers: ast::TraitBoundModifiers {
-                constness,
-                asyncness,
-                polarity,
-            },
-            trait_ref: ast::TraitRef {
-                path,
-                ref_id: DUMMY_NODE_ID,
-            },
+            modifiers: ast::TraitBoundModifiers { constness, asyncness, polarity },
+            trait_ref: ast::TraitRef { path, ref_id: DUMMY_NODE_ID },
             span,
             parens,
         })
     }
 
-    fn opt_path(
-        &self,
-        path: Option<ra::Path<'_>>,
-        span: Span,
-    ) -> (Option<Box<ast::QSelf>>, ast::Path) {
+    fn opt_path(&self, path: Option<ra::Path<'_>>, span: Span) -> (Option<Box<ast::QSelf>>, ast::Path) {
         match path {
             Some(p) => self.path(p),
             None => (None, self.err_path(span)),
@@ -1223,10 +1097,7 @@ impl<'a> Lower<'a> {
 
     pub(crate) fn err_path(&self, span: Span) -> ast::Path {
         self.unsupported(span, "a path rust-analyzer did not parse");
-        ast::Path {
-            span,
-            segments: ThinVec::new(),
-        }
+        ast::Path { span, segments: ThinVec::new() }
     }
 
     pub(crate) fn ty_err(&self, span: Span) -> Box<ast::Ty> {
@@ -1266,11 +1137,7 @@ impl<'a> Lower<'a> {
 // ---- token helpers ----
 
 fn mutability(token: Option<ra::Token<'_>>) -> ast::Mutability {
-    if token.is_some() {
-        ast::Mutability::Mut
-    } else {
-        ast::Mutability::Not
-    }
+    if token.is_some() { ast::Mutability::Mut } else { ast::Mutability::Not }
 }
 
 pub(crate) fn is_trivia(kind: SyntaxKind) -> bool {
@@ -1282,9 +1149,7 @@ fn is_attr_node(kind: SyntaxKind) -> bool {
 }
 
 pub(crate) fn first_token(node: ra::Node<'_>) -> Option<ra::Token<'_>> {
-    node.descendants_with_tokens()
-        .filter_map(NodeOrToken::into_token)
-        .find(|t| !is_trivia(t.kind()))
+    node.descendants_with_tokens().filter_map(NodeOrToken::into_token).find(|t| !is_trivia(t.kind()))
 }
 
 pub(crate) fn last_token(node: ra::Node<'_>) -> Option<ra::Token<'_>> {

@@ -210,7 +210,9 @@ impl fmt::Display for Rule {
             Rule::ContinuationExpected => f.write_str("a frame other than CONTINUATION inside a field block"),
             Rule::ContinuationUnexpected => f.write_str("a CONTINUATION with no field block open"),
             Rule::SettingsValue { id, value } => write!(f, "setting {id:#x} = {value}, outside its range"),
-            Rule::SettingsAckUnasked => f.write_str("a SETTINGS ACK without a fully transmitted SETTINGS awaiting acknowledgment"),
+            Rule::SettingsAckUnasked => {
+                f.write_str("a SETTINGS ACK without a fully transmitted SETTINGS awaiting acknowledgment")
+            }
             Rule::PushRefused => f.write_str("a PUSH_PROMISE after we sent SETTINGS_ENABLE_PUSH = 0"),
             Rule::WindowIncrementZero => f.write_str("a WINDOW_UPDATE of 0"),
             Rule::WindowOverflow => f.write_str("a WINDOW_UPDATE that takes the window past 2^31-1"),
@@ -226,8 +228,10 @@ impl fmt::Display for Rule {
             Rule::GoAwayLastIncreased { before, now } => write!(f, "GOAWAY's last stream rose from {before} to {now}"),
             Rule::StreamsOverCap { most } => write!(f, "past the {most} concurrent streams we allow"),
             Rule::HeaderListOverCap { most } => write!(
-                f, "field list exceeds {most} bytes, {} fields or {} bytes per field including 32 bytes of overhead",
-                crate::hpack::MAX_FIELDS, crate::hpack::MAX_FIELD_SIZE,
+                f,
+                "field list exceeds {most} bytes, {} fields or {} bytes per field including 32 bytes of overhead",
+                crate::hpack::MAX_FIELDS,
+                crate::hpack::MAX_FIELD_SIZE,
             ),
             Rule::HeaderBlockOverCap { most } => write!(f, "a field block past the {most} encoded bytes we allow"),
             Rule::ContinuationsOverCap { most } => write!(f, "more than {most} CONTINUATION frames in one block"),

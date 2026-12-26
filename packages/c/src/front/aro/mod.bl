@@ -16,7 +16,6 @@
 //! Pure `#![no_std]`, `#![blaze::limit(io)]`, `#![forbid(unsafe_code)]`, **zero stored allocators**
 //! (compact buffers grow through the allocator capability and release via [`DropWith`]).
 
-
 use blaze_own::{Alloc, DropWith};
 
 use crate::{CDialect, CTarget, FrontEffect, FrontState, PlaceError, RelPath, SearchList};
@@ -31,19 +30,16 @@ pub mod source;
 mod tests;
 
 pub use ast::{
-    Ast, AstError, BinaryOp, BuiltinTyKind, ExtraIdx, MOST_DEPTH, NodeId, NodeKind, NodeRange,
-    NodeRow, UnaryOp,
+    Ast, AstError, BinaryOp, BuiltinTyKind, ExtraIdx, MOST_DEPTH, NodeId, NodeKind, NodeRange, NodeRow, UnaryOp,
 };
 pub use lex::{
-    Keyword, Lang, Lexer, LiteralPrefix, RawToken, TokenFlags, TokenKind, parse_char_literal,
-    parse_int_literal,
+    Keyword, Lang, Lexer, LiteralPrefix, RawToken, TokenFlags, TokenKind, parse_char_literal, parse_int_literal,
 };
 pub use parser::{FrontParseError, ParseError, parse_tokens};
 pub use pp::{
-    BuiltinMacro, FIXED_DATE, FIXED_TIME, FIXED_TIMESTAMP, HideSetId, Interner, MAX_COND_DEPTH,
-    MAX_EXPANDED_TOKENS, MAX_EXPANSION_DEPTH, MAX_EXPR_DEPTH, MAX_INCLUDE_DEPTH, MAX_PACK_STACK,
-    MacroDef, MacroKind, MacroTable, PackEvent, PendingRead, PpError, PpInput, PpToken, PpValue,
-    PpWarning, Preprocessor, Sym, is_valid_c_ident,
+    BuiltinMacro, FIXED_DATE, FIXED_TIME, FIXED_TIMESTAMP, HideSetId, Interner, MAX_COND_DEPTH, MAX_EXPANDED_TOKENS,
+    MAX_EXPANSION_DEPTH, MAX_EXPR_DEPTH, MAX_INCLUDE_DEPTH, MAX_PACK_STACK, MacroDef, MacroKind, MacroTable, PackEvent,
+    PendingRead, PpError, PpInput, PpToken, PpValue, PpWarning, Preprocessor, Sym, is_valid_c_ident,
 };
 pub use source::{MAX_SOURCE_BYTES, SourceError, SourceFile, SourceMap, Span, SpliceEntry};
 
@@ -51,10 +47,7 @@ pub use source::{MAX_SOURCE_BYTES, SourceError, SourceFile, SourceMap, Span, Spl
 ///
 /// Stores **zero** allocators; free via [`AroFrontEnd::free`] or [`DropWith::drop_with`].
 #[blaze::linear]
-pub type AroFrontEnd(
-    pp: Preprocessor,
-    ast: Ast,
-)
+pub type AroFrontEnd(pp: Preprocessor, ast: Ast)
 
 impl AroFrontEnd {
     /// Creates a fresh idle frontend with zero allocations.
@@ -95,10 +88,7 @@ impl AroFrontEnd {
 
     /// Steps the frontend state machine with `input`.
     #[inline]
-    pub fn step(
-        mut self,
-        move input: PpInput<'_>,
-    ) -> Result<FrontState, PpError> using alloc: Alloc<'_> {
+    pub fn step(mut self, move input: PpInput<'_>) -> Result<FrontState, PpError> using alloc: Alloc<'_> {
         self.pp.step(input)
     }
 
@@ -144,8 +134,7 @@ impl AroFrontEnd {
         move filename: RelPath<'_>,
         source: &[u8],
     ) -> Result<NodeId, FrontParseError> using alloc: Alloc<'_> {
-        self.preprocess_buffer(target, dialect, lang, filename, source)
-            .map_err(FrontParseError::Pp)?;
+        self.preprocess_buffer(target, dialect, lang, filename, source).map_err(FrontParseError::Pp)?;
         self.parse_preprocessed().map_err(FrontParseError::Parse)
     }
 

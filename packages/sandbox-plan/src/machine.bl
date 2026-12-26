@@ -16,9 +16,7 @@ use blaze_core::wait::Deadline;
 use blaze_own::{Alloc, DropWith, cap::Vec, planted::Planted, replace_linear};
 use blaze_roots::{Digest, Limits, ReadList, ReadListOpts, RelPath, RootId, RootsPlant, Seen};
 
-use super::{
-    Budget, Capture, Fault, HermeticPlant, HermeticRun, HermeticSpec, Over, Outputs, Reads, ReportSpec, Stop,
-};
+use super::{Budget, Capture, Fault, HermeticPlant, HermeticRun, HermeticSpec, Outputs, Over, Reads, ReportSpec, Stop};
 use blaze_core::linked::Exit;
 
 /// How often a running child's use is metered against its budget.
@@ -381,7 +379,10 @@ impl<'a, P: Planted<HermeticPlant>, E> HermeticMachine<'a, P, E> {
                 self.begin_reads()
             }
             (State::Collecting, Event::Read { root, path, seen }) if self.phase == Phase::Report => {
-                let list = self.reads.as_mut().ok_or(Fault::Machine { state: State::Collecting, event: "read before the list" })?;
+                let list = self
+                    .reads
+                    .as_mut()
+                    .ok_or(Fault::Machine { state: State::Collecting, event: "read before the list" })?;
                 list.push(root, path, seen).map_err(Fault::ReadListFull)
             }
             (State::Collecting, Event::ReadUnmounted(why)) if self.phase == Phase::Report => {
@@ -391,7 +392,8 @@ impl<'a, P: Planted<HermeticPlant>, E> HermeticMachine<'a, P, E> {
                 Err(Fault::ReadUnmounted(why))
             }
             (State::Collecting, Event::ReportEnd) if self.phase == Phase::Report => {
-                let list = self.reads.take().ok_or(Fault::Machine { state: State::Collecting, event: "report end twice" })?;
+                let list =
+                    self.reads.take().ok_or(Fault::Machine { state: State::Collecting, event: "report end twice" })?;
                 let list = if self.plant.has(HermeticPlant::ReadDropped) { drop_last(list, self.alloc)? } else { list };
                 let checked = if self.plant.has(HermeticPlant::ReportUnchecked) {
                     list.under_planted(&self.spec.roots(), RootsPlant::GlobsIgnored)
@@ -442,7 +444,10 @@ impl<'a, P: Planted<HermeticPlant>, E> HermeticMachine<'a, P, E> {
     fn timers(&mut self, now: Duration) -> Result<(), Fault> {
         if self.killed {
             if now >= self.kill_by {
-                return Err(Fault::Host { call: "kill: the child's group was not reaped within the kill's grace", code: 0 });
+                return Err(Fault::Host {
+                    call: "kill: the child's group was not reaped within the kill's grace",
+                    code: 0,
+                });
             }
             return Ok(());
         }
@@ -464,15 +469,13 @@ impl<'a, P: Planted<HermeticPlant>, E> HermeticMachine<'a, P, E> {
             return Err(fault);
         }
         match (self.state, self.exit, self.checked.take()) {
-            (State::Ended, Some(exit), Some(reads)) => {
-                Ok(HermeticRun {
-                    exit,
-                    outputs: replace_linear(&mut self.outputs, Outputs::new()),
-                    stdout: replace_linear(&mut self.stdout, Vec::new()),
-                    stderr: replace_linear(&mut self.stderr, Vec::new()),
-                    reads,
-                })
-            }
+            (State::Ended, Some(exit), Some(reads)) => Ok(HermeticRun {
+                exit,
+                outputs: replace_linear(&mut self.outputs, Outputs::new()),
+                stdout: replace_linear(&mut self.stdout, Vec::new()),
+                stderr: replace_linear(&mut self.stderr, Vec::new()),
+                reads,
+            }),
             (state, _, _) => Err(Fault::Machine { state, event: "finish" }),
         }
     }

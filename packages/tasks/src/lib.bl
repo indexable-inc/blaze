@@ -31,9 +31,9 @@ mod tests {
     }
 }
 
+use Winner::{First, Second};
 use core::future::poll_fn;
 use core::task::Poll;
-use Winner::{First, Second};
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Winner<A, B> {
@@ -74,8 +74,8 @@ impl Turn {
     }
 }
 
-pub mod sync;
 pub mod runtime;
+pub mod sync;
 pub mod task;
 pub mod time;
 pub use task::spawn;

@@ -50,27 +50,16 @@ impl Locks {
     /// The lock of `file` under `root` taken in `mode` without waiting, kept under `tag`:
     /// [`Done::Locked`], or [`Done::Contended`] when another holder excludes it and nothing is
     /// held. An error names the file (and the tag, when it holds a lock already).
-    pub(crate) fn lock(
-        &mut self,
-        root: &Path,
-        file: &FileName,
-        mode: LockMode,
-        tag: Tag,
-    ) -> io::Result<Done> {
+    pub(crate) fn lock(&mut self, root: &Path, file: &FileName, mode: LockMode, tag: Tag) -> io::Result<Done> {
         if self.held.contains_key(&tag) {
             // alloc: an error path.
-            return Err(io::Error::other(format!(
-                "{file}: lock {} asked under a tag that holds a lock already",
-                tag.0
-            )));
+            return Err(io::Error::other(format!("{file}: lock {} asked under a tag that holds a lock already", tag.0)));
         }
         let opened = blaze_mem::scratch::with_path(|path| {
             path.push(root);
             path.push(file.as_str());
             let path: &Path = path;
-            let open = || {
-                OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
-            };
+            let open = || OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path);
             fs::making_parent_unsynced(path, open)
         });
         // alloc: an error path.
@@ -106,9 +95,8 @@ impl Locks {
             // would stand, held by no one who knows of it, and the next taker would contend.
             Some(file) => {
                 // alloc: an error path.
-                file.unlock().map_err(|error| {
-                    io::Error::new(error.kind(), format!("unlock of lock {}: {error}", lock.0))
-                })?;
+                file.unlock()
+                    .map_err(|error| io::Error::new(error.kind(), format!("unlock of lock {}: {error}", lock.0)))?;
                 drop(file);
                 Ok(Done::Unlocked)
             }

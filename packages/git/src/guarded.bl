@@ -52,10 +52,7 @@ impl<'a, T: PartialEq + DropWith<Alloc<'a>>> PartialEq for Guarded<'a, T> {
 
 impl<'a, T: Eq + DropWith<Alloc<'a>>> Eq for Guarded<'a, T> {}
 
-pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(
-    #[blaze::consumes] value: T,
-    alloc: Alloc<'a>,
-) -> Guarded<'a, T> {
+pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Guarded<'a, T> {
     Guarded { inner: LinearGuard::new((value, alloc), Release) }
 }
 
@@ -216,10 +213,7 @@ pub(crate) fn format_into(out: &mut String, args: fmt::Arguments<'_>) using allo
 }
 
 #[cfg(test)]
-pub(crate) fn format_scratch<'a>(
-    alloc: Alloc<'a>,
-    args: fmt::Arguments<'_>,
-) -> Guarded<'a, String> {
+pub(crate) fn format_scratch<'a>(alloc: Alloc<'a>, args: fmt::Arguments<'_>) -> Guarded<'a, String> {
     let mut buffer = guard(String::new(), alloc);
     with alloc = alloc {
         format_into(&mut buffer.0, args);

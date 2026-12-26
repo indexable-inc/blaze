@@ -25,22 +25,22 @@
 use core::cell::{Cell, RefCell};
 use core::fmt;
 
-use blaze_own::{Erased, Vec as OwnVec, testing::{TestHeap, heap}};
+use blaze_own::{
+    Erased, Vec as OwnVec,
+    testing::{TestHeap, heap},
+};
 use blaze_sim::{Broken, Config, Point, PointId, Tape, check, controls};
 
 use super::{
-    AegraphOpts, AllocRole, AmacOpts, BceHoistOpts, GemmOpts, IndirectTarget, MachEGraphOpts,
-    ModuloSchedOpts, Plant, PortCostModel, SimdIdiomOpts, SimplifyError, SuperoptCache,
-    SuperoptOpts, aegraph_optimize, apply_semantic_proofs, auto_vectorize_loops,
-    auto_vectorize_loops_with_width, co_optimize_regions, coalesce_cfg, dead, dead_strip_assumes,
-    eliminate_redundant_checks, fuse_adjacent_loops, hoist_loop_bounds_checks,
-    hoist_loop_invariants, if_convert, insert_software_prefetch, interchange_and_tile_loops,
-    interleave_amac_loops, lower_byte_lut_loops, lower_crc32_table_loops, lower_dotprod_loops,
-    lower_simd_idioms, lower_sorting_networks, optimize_gemm_loops, optimize_mach_egraph,
-    optimize_memssa, partition_cold_blocks, promote_heap_to_stack, propagate,
-    propagate_planted, reorder_blocks_rpo, rotate_loops, scalar_replace, schedule_dag, simplify,
-    slp_vectorize, speculative_devirt, superopt_a64, swing_modulo_schedule,
-    tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops, unswitch_loops,
+    AegraphOpts, AllocRole, AmacOpts, BceHoistOpts, GemmOpts, IndirectTarget, MachEGraphOpts, ModuloSchedOpts, Plant,
+    PortCostModel, SimdIdiomOpts, SimplifyError, SuperoptCache, SuperoptOpts, aegraph_optimize, apply_semantic_proofs,
+    auto_vectorize_loops, auto_vectorize_loops_with_width, co_optimize_regions, coalesce_cfg, dead, dead_strip_assumes,
+    eliminate_redundant_checks, fuse_adjacent_loops, hoist_loop_bounds_checks, hoist_loop_invariants, if_convert,
+    insert_software_prefetch, interchange_and_tile_loops, interleave_amac_loops, lower_byte_lut_loops,
+    lower_crc32_table_loops, lower_dotprod_loops, lower_simd_idioms, lower_sorting_networks, optimize_gemm_loops,
+    optimize_mach_egraph, optimize_memssa, partition_cold_blocks, promote_heap_to_stack, propagate, propagate_planted,
+    reorder_blocks_rpo, rotate_loops, scalar_replace, schedule_dag, simplify, slp_vectorize, speculative_devirt,
+    superopt_a64, swing_modulo_schedule, tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops, unswitch_loops,
     vectorize_iv_div_loops, vectorize_memchr_loops,
 };
 use crate::{
@@ -104,7 +104,10 @@ impl fmt::Display for Unsound {
                 write!(f, "pass `{pass}` failed: {error}\n--- before\n{before}")
             }
             Unsound::NotLir { pass, error, before, after } => {
-                write!(f, "pass `{pass}` made a function that is not LIR: {error}\n--- before\n{before}\n--- after\n{after}")
+                write!(
+                    f,
+                    "pass `{pass}` made a function that is not LIR: {error}\n--- before\n{before}\n--- after\n{after}"
+                )
             }
             Unsound::Differs { pass, args, before_run, after_run, before, after } => write!(
                 f,
@@ -547,9 +550,7 @@ fn aegraph_passes_are_sound() {
             aegraph_optimize(v, opts, erased.handle()).map(|out| out.func.view().to_func_in(TestHeap))
         });
     }
-    pass_is_sound("hoist_loop_invariants", RUNS, |v, _| {
-        hoist_loop_invariants(v, TestHeap).map(|(func, _)| func)
-    });
+    pass_is_sound("hoist_loop_invariants", RUNS, |v, _| hoist_loop_invariants(v, TestHeap).map(|(func, _)| func));
 }
 
 #[test]
@@ -558,12 +559,8 @@ fn eliminate_partial_redundancies_is_sound() {
         eliminate_partial_redundancies(v, TestHeap).map(|(func, _)| func)
     });
     pass_is_sound("eliminate_partial_redundancies(verify_output=false)", RUNS, |v, _| {
-        eliminate_partial_redundancies_with_opts(
-            v,
-            PreOpts { verify_output: false, ..PreOpts::default() },
-            TestHeap,
-        )
-        .map(|(func, _)| func)
+        eliminate_partial_redundancies_with_opts(v, PreOpts { verify_output: false, ..PreOpts::default() }, TestHeap)
+            .map(|(func, _)| func)
     });
 }
 
@@ -737,13 +734,10 @@ fn egraph_strength_reduction_preserves_i1_self_add() {
     let func = must_ok_msg(b.finish_checked(), "valid i1 self-add function");
 
     let erased = Erased::new(TestHeap);
-    let ae_func = must_ok_msg(aegraph_optimize(func.view(), AegraphOpts::new(true), erased.handle()), "aegraph_optimize")
-        .func;
+    let ae_func =
+        must_ok_msg(aegraph_optimize(func.view(), AegraphOpts::new(true), erased.handle()), "aegraph_optimize").func;
 
-    for (name, after) in [
-        ("original", func.view()),
-        ("aegraph_optimize", ae_func.view()),
-    ] {
+    for (name, after) in [("original", func.view()), ("aegraph_optimize", ae_func.view())] {
         verify(after).unwrap_or_else(|e| panic!("{name} failed verify: {e}\n{}", print(after)));
         for bit in [0u128, 1u128] {
             let out = eval::run_in(after, &[Val::Int(bit)], BEFORE_FUEL, TestHeap)
@@ -914,19 +908,34 @@ fn non_rpo_layout_survives_full_opt_pipeline() {
         }),
         ("eliminate_partial_redundancies", must_ok_msg(eliminate_partial_redundancies(v, TestHeap), "pre").0),
         ("schedule_dag", must_ok_msg(schedule_dag(v, TestHeap), "schedule_dag").func),
-        ("optimize_mach_egraph", must_ok_msg(optimize_mach_egraph(v, MachEGraphOpts::apple_m5(), None, TestHeap), "mach_egraph").func),
-        ("superopt_a64", must_ok_msg(superopt_a64(v, SuperoptOpts::apple_silicon(), |_| true, TestHeap), "superopt_a64").func),
+        (
+            "optimize_mach_egraph",
+            must_ok_msg(optimize_mach_egraph(v, MachEGraphOpts::apple_m5(), None, TestHeap), "mach_egraph").func,
+        ),
+        (
+            "superopt_a64",
+            must_ok_msg(superopt_a64(v, SuperoptOpts::apple_silicon(), |_| true, TestHeap), "superopt_a64").func,
+        ),
         ("if_convert", must_ok_msg(if_convert(v, 4, TestHeap), "if_convert").func),
         ("tail_duplicate_dispatch", must_ok_msg(tail_duplicate_dispatch(v, TestHeap), "taildup").func),
         ("speculative_devirt", must_ok_msg(speculative_devirt(v, &devirt_targets, 50, TestHeap), "devirt").func),
         ("rotate_loops", must_ok_msg(rotate_loops(v, TestHeap), "rotate_loops").func),
         ("unroll_scalar_loops", must_ok_msg(unroll_scalar_loops(v, TestHeap), "unroll").func),
-        ("swing_modulo_schedule", must_ok_msg(swing_modulo_schedule(v, ModuloSchedOpts::apple_m5(), TestHeap), "modulo_sched").func),
+        (
+            "swing_modulo_schedule",
+            must_ok_msg(swing_modulo_schedule(v, ModuloSchedOpts::apple_m5(), TestHeap), "modulo_sched").func,
+        ),
         ("auto_vectorize_loops", must_ok_msg(auto_vectorize_loops(v, TestHeap), "vectorize").func),
         ("unswitch_loops", must_ok_msg(unswitch_loops(v, 4, TestHeap), "unswitch").func),
         ("insert_software_prefetch", must_ok_msg(insert_software_prefetch(v, 8, TestHeap), "prefetch").func),
-        ("lower_simd_idioms", must_ok_msg(lower_simd_idioms(v, SimdIdiomOpts::apple_silicon(), TestHeap), "simd_idioms").func),
-        ("interleave_amac_loops", must_ok_msg(interleave_amac_loops(v, AmacOpts::apple_silicon(), TestHeap), "amac").func),
+        (
+            "lower_simd_idioms",
+            must_ok_msg(lower_simd_idioms(v, SimdIdiomOpts::apple_silicon(), TestHeap), "simd_idioms").func,
+        ),
+        (
+            "interleave_amac_loops",
+            must_ok_msg(interleave_amac_loops(v, AmacOpts::apple_silicon(), TestHeap), "amac").func,
+        ),
         ("fuse_and_tile", {
             let f1 = must_ok_msg(fuse_adjacent_loops(v, TestHeap), "fuse").func;
             must_ok_msg(interchange_and_tile_loops(f1.view(), 8, TestHeap), "tile").func

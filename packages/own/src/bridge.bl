@@ -13,9 +13,7 @@ use core::{
     ptr::NonNull,
 };
 
-use crate::{
-    Alloc, AllocFailure, DropWith, Erased, LinearGuard, Provide, SharedAlloc, String as OwnString, cap::Vec,
-};
+use crate::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, Provide, SharedAlloc, String as OwnString, cap::Vec};
 
 /// Zero-sized `Copy` allocator capability for ordinary `std` crates, delegating directly to
 /// `std::alloc::Global`.
@@ -93,10 +91,7 @@ impl<'a> Provide<'a, SharedAlloc<'static>> for StdHeap {
 // unchanged, preserving `Allocator`'s safety and validity invariants. `StdHeap` is a ZST whose
 // every value refers to the one global allocator, so blocks allocated through any copy may be
 // resized or deallocated through any other copy.
-#[expect(
-    unsafe_code,
-    reason = "forwarding `core::alloc::Allocator` directly to `std::alloc::Global`, with its SAFETY"
-)]
+#[expect(unsafe_code, reason = "forwarding `core::alloc::Allocator` directly to `std::alloc::Global`, with its SAFETY")]
 unsafe impl Allocator for StdHeap {
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
@@ -151,18 +146,12 @@ unsafe impl Allocator for StdHeap {
 // SAFETY: `StdHeap` is a zero-sized handle to `std::alloc::Global`; every copy names the same
 // allocator, so cloning/copying/dropping never invalidates any live allocation and blocks may be
 // freed through any copy.
-#[expect(
-    unsafe_code,
-    reason = "`StdHeap` copies all name `std::alloc::Global`, with its SAFETY"
-)]
+#[expect(unsafe_code, reason = "`StdHeap` copies all name `std::alloc::Global`, with its SAFETY")]
 unsafe impl AllocatorClone for StdHeap {}
 
 // SAFETY: `std::alloc::Global` never reuses a live allocation until it is explicitly deallocated,
 // grown, or shrunk; `StdHeap` has no `Drop`, no reset, and no safe bulk-free operation.
-#[expect(
-    unsafe_code,
-    reason = "`std::alloc::Global` never reuses live blocks, with its SAFETY"
-)]
+#[expect(unsafe_code, reason = "`std::alloc::Global` never reuses live blocks, with its SAFETY")]
 unsafe impl StaticAllocator for StdHeap {}
 
 /// Move the elements into a standard vector and free the source in its original allocator.
@@ -213,10 +202,7 @@ mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc as StdArc;
 
-    use super::{
-        STD_HEAP, StdHeap, from_std_slice, from_std_str, from_std_vec, into_std_string,
-        into_std_vec,
-    };
+    use super::{STD_HEAP, StdHeap, from_std_slice, from_std_str, from_std_vec, into_std_string, into_std_vec};
     use crate::{Vec as OwnVec, cap::Vec as CapVec};
 
     #[test]
@@ -236,9 +222,7 @@ mod tests {
         // Thread-safe `SharedAlloc` crosses OS threads cleanly.
         let mut cross = OwnVec::new_in(STD_HEAP.shared());
         cross.extend_from_slice(&[1u32, 2, 3, 4]);
-        let sum = std::thread::spawn(move || cross.iter().sum::<u32>())
-            .join()
-            .expect("worker thread joined");
+        let sum = std::thread::spawn(move || cross.iter().sum::<u32>()).join().expect("worker thread joined");
         assert_eq!(sum, 10);
 
         // `Provide` + `From` conversions.
@@ -307,9 +291,8 @@ mod tests {
 
         let drops = StdArc::new(AtomicUsize::new(0));
         let count = 64;
-        let std_in: std::vec::Vec<Tracked> = (0..count)
-            .map(|id| Tracked { id, drops: StdArc::clone(&drops) })
-            .collect();
+        let std_in: std::vec::Vec<Tracked> =
+            (0..count).map(|id| Tracked { id, drops: StdArc::clone(&drops) }).collect();
 
         let own = with alloc = STD_HEAP.alloc() { from_std_vec(std_in) }.expect("from_std_vec tracked");
         assert_eq!(drops.load(Ordering::Relaxed), 0, "move must not drop elements");
@@ -323,10 +306,6 @@ mod tests {
         assert_eq!(std_out[count - 1].id, count - 1);
 
         drop(std_out);
-        assert_eq!(
-            drops.load(Ordering::Relaxed),
-            count,
-            "every element must be dropped exactly once"
-        );
+        assert_eq!(drops.load(Ordering::Relaxed), count, "every element must be dropped exactly once");
     }
 }

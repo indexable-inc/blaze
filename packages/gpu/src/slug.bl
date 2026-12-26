@@ -19,8 +19,8 @@ use core::fmt;
 use crate as gpu;
 use crate::emit::{ShaderModule, emit_msl, emit_wgsl_pipeline};
 use crate::prelude::{
-    Flat, InstanceIndex, Position, Sampler, Texture2d, UVec4, Vec2, Vec3, Vec4, VertexIndex, abs,
-    at, floor, length, mix, pow, saturate, smoothstep, sqrt, to_f32, to_u32, vec2, vec4,
+    Flat, InstanceIndex, Position, Sampler, Texture2d, UVec4, Vec2, Vec3, Vec4, VertexIndex, abs, at, floor, length,
+    mix, pow, saturate, smoothstep, sqrt, to_f32, to_u32, vec2, vec4,
 };
 
 /// Primitive kind constants packed in [`SiteInst::fx`]`[0]`.
@@ -130,10 +130,7 @@ pub fn slug_solve_horiz(p12: Vec4, p3: Vec2) -> Vec2 {
     let ra: f32 = 1.0 / a.y;
     let t1: f32 = (b.y - d) * ra;
     let t2: f32 = (b.y + d) * ra;
-    vec2(
-        (a.x * t1 - b.x * 2.0) * t1 + p12.x,
-        (a.x * t2 - b.x * 2.0) * t2 + p12.x,
-    )
+    vec2((a.x * t1 - b.x * 2.0) * t1 + p12.x, (a.x * t2 - b.x * 2.0) * t2 + p12.x)
 }
 
 /// Guarded quadratic root solver along `x = 0` (`SolveVertPoly`) in plain Rust.
@@ -154,20 +151,12 @@ pub fn slug_solve_vert(p12: Vec4, p3: Vec2) -> Vec2 {
     let ra: f32 = 1.0 / a.x;
     let t1: f32 = (b.x - d) * ra;
     let t2: f32 = (b.x + d) * ra;
-    vec2(
-        (a.y * t1 - b.y * 2.0) * t1 + p12.y,
-        (a.y * t2 - b.y * 2.0) * t2 + p12.y,
-    )
+    vec2((a.y * t1 - b.y * 2.0) * t1 + p12.y, (a.y * t2 - b.y * 2.0) * t2 + p12.y)
 }
 
 /// Unified vertex stage written in real Rust -> lowers directly to WGSL & MSL 2.4.
 #[gpu::vertex(ir)]
-pub fn slug_site_vs(
-    vi: VertexIndex,
-    ii: InstanceIndex,
-    u: &SiteUniform,
-    insts: &[SiteInst],
-) -> SlugSiteVaryings {
+pub fn slug_site_vs(vi: VertexIndex, ii: InstanceIndex, u: &SiteUniform, insts: &[SiteInst]) -> SlugSiteVaryings {
     let inst = at(insts, ii.get());
     let mut cx: f32 = 0.0;
     let mut cy: f32 = 0.0;
@@ -422,10 +411,12 @@ pub fn emit_slug_site_msl(out: &mut dyn fmt::Write) -> fmt::Result {
 #[test]
 fn raster_entries_follow_buffer_element_types() {
     use crate::emit::IrTy;
-    assert_eq!(slug_site_vs::IR.param_types, &[
-        IrTy::Void, IrTy::Void, IrTy::Struct(SiteUniform::IR.name), IrTy::Struct(SiteInst::IR.name),
-    ]);
-    assert_eq!(slug_site_fs::IR.param_types, &[
-        IrTy::Void, IrTy::Struct(SiteUniform::IR.name), IrTy::Vec4, IrTy::U32, IrTy::Void, IrTy::Void,
-    ]);
+    assert_eq!(
+        slug_site_vs::IR.param_types,
+        &[IrTy::Void, IrTy::Void, IrTy::Struct(SiteUniform::IR.name), IrTy::Struct(SiteInst::IR.name),]
+    );
+    assert_eq!(
+        slug_site_fs::IR.param_types,
+        &[IrTy::Void, IrTy::Struct(SiteUniform::IR.name), IrTy::Vec4, IrTy::U32, IrTy::Void, IrTy::Void,]
+    );
 }

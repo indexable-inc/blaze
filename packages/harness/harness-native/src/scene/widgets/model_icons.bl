@@ -65,9 +65,7 @@ pub fn build(w: WorldRef<'_>) {
     w.prefab("hn::ModelIconCodexBalanced")
         .is_a(model_icon)
         .set(codex_stroke)
-        .set(vec_icon(
-            "M5 2 H11 L14 5 V11 L11 14 H5 L2 11 V5 Z M6 5 H10 L11 6 V10 L10 11 H6 L5 10 V6 Z",
-        ));
+        .set(vec_icon("M5 2 H11 L14 5 V11 L11 14 H5 L2 11 V5 Z M6 5 H10 L11 6 V10 L10 11 H6 L5 10 V6 Z"));
 
     w.prefab("hn::ModelIconClaudeAdvanced")
         .is_a(model_icon)

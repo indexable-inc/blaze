@@ -102,7 +102,10 @@ pub fn wanted(world: WorldRef<'_>) -> Vec<Wanted> {
             style: e.try_cloned::<&TextStyle>().unwrap_or_default(),
             at: e.try_cloned::<&Laid>().filter(|l| l.w > 0.0).map(|l| (l.w - pad).max(0.0)),
             now: *now,
-            truncate: e.try_cloned::<&Truncate>().map(|t| t.mode).or_else(|| e.has(OneLine::id()).then_some(TruncateMode::Tail)),
+            truncate: e
+                .try_cloned::<&Truncate>()
+                .map(|t| t.mode)
+                .or_else(|| e.has(OneLine::id()).then_some(TruncateMode::Tail)),
             one_line: one,
             markdown: e.has(MarkdownText::id()),
         });

@@ -180,76 +180,33 @@ pub enum ExprKind<'s, A: Allocator> {
     /// The hex digits of `x'..'`.
     Blob(&'s str),
     /// `column` or `table.column`
-    Column {
-        table: Option<Name<'s>>,
-        column: Name<'s>,
-    },
+    Column { table: Option<Name<'s>>, column: Name<'s> },
     /// `$name`
     Param(Name<'s>),
-    Unary {
-        op: UnaryOp,
-        operand: Box<Expr<'s, A>, A>,
-    },
+    Unary { op: UnaryOp, operand: Box<Expr<'s, A>, A> },
     /// `first op operand op operand ..`: a run of left-associative operators of one precedence
     /// level, flat, so a long run is one node and costs no nesting. `rest` has at least one
     /// link, and every link's operator is of one [`ChainOp::level`]. It means the left-nested
     /// tree, `((first op a) op b) ..`.
-    Chain {
-        first: Box<Expr<'s, A>, A>,
-        rest: Vec<ChainLink<'s, A>, A>,
-    },
+    Chain { first: Box<Expr<'s, A>, A>, rest: Vec<ChainLink<'s, A>, A> },
     /// `left op right`: a comparison or `is`, which never chains.
-    Compare {
-        op: CompareOp,
-        left: Box<Expr<'s, A>, A>,
-        right: Box<Expr<'s, A>, A>,
-    },
+    Compare { op: CompareOp, left: Box<Expr<'s, A>, A>, right: Box<Expr<'s, A>, A> },
     /// `operand is [not] null`
-    IsNull {
-        operand: Box<Expr<'s, A>, A>,
-        negated: bool,
-    },
+    IsNull { operand: Box<Expr<'s, A>, A>, negated: bool },
     /// `operand [not] in (list)`; the list has at least one entry.
-    InList {
-        operand: Box<Expr<'s, A>, A>,
-        list: Vec<Expr<'s, A>, A>,
-        negated: bool,
-    },
+    InList { operand: Box<Expr<'s, A>, A>, list: Vec<Expr<'s, A>, A>, negated: bool },
     /// `operand [not] in $list`
-    InParam {
-        operand: Box<Expr<'s, A>, A>,
-        list: Name<'s>,
-        negated: bool,
-    },
+    InParam { operand: Box<Expr<'s, A>, A>, list: Name<'s>, negated: bool },
     /// `operand [not] between low and high`
-    Between {
-        operand: Box<Expr<'s, A>, A>,
-        low: Box<Expr<'s, A>, A>,
-        high: Box<Expr<'s, A>, A>,
-        negated: bool,
-    },
+    Between { operand: Box<Expr<'s, A>, A>, low: Box<Expr<'s, A>, A>, high: Box<Expr<'s, A>, A>, negated: bool },
     /// `operand [not] like pattern`
-    Like {
-        operand: Box<Expr<'s, A>, A>,
-        pattern: Box<Expr<'s, A>, A>,
-        negated: bool,
-    },
+    Like { operand: Box<Expr<'s, A>, A>, pattern: Box<Expr<'s, A>, A>, negated: bool },
     /// `case [operand] when .. then .. [else ..] end`; at least one arm.
-    Case {
-        operand: Option<Box<Expr<'s, A>, A>>,
-        arms: Vec<CaseArm<'s, A>, A>,
-        otherwise: Option<Box<Expr<'s, A>, A>>,
-    },
+    Case { operand: Option<Box<Expr<'s, A>, A>>, arms: Vec<CaseArm<'s, A>, A>, otherwise: Option<Box<Expr<'s, A>, A>> },
     /// `cast(operand as type)`
-    Cast {
-        operand: Box<Expr<'s, A>, A>,
-        to: Storage,
-    },
+    Cast { operand: Box<Expr<'s, A>, A>, to: Storage },
     /// `function(args)`
-    Call {
-        function: Name<'s>,
-        args: CallArgs<'s, A>,
-    },
+    Call { function: Name<'s>, args: CallArgs<'s, A> },
     /// A form only the query grammar ([`crate::parse::parse_script`]) makes: a subquery,
     /// `exists`, an aggregate with `filter` or an inner `order by`, a window, `::`. The typed
     /// subset refuses it ([`crate::infer::TypeErrorKind::NotInSubset`]).

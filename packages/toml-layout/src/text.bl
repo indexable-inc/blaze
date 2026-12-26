@@ -8,15 +8,25 @@ pub type Text<'t>(text: &'t str, at: usize)
 pub type Seen(pub line: bool, pub comment: bool)
 
 impl<'t> Text<'t> {
-    pub fn new(text: &'t str) -> Text<'t> { Text { text, at: 0 } }
+    pub fn new(text: &'t str) -> Text<'t> {
+        Text { text, at: 0 }
+    }
 
-    pub fn peek(self) -> Option<u8> { self.text.as_bytes().get(self.at).copied() }
+    pub fn peek(self) -> Option<u8> {
+        self.text.as_bytes().get(self.at).copied()
+    }
 
-    pub fn stands(self, what: &str) -> bool { self.rest().starts_with(what.as_bytes()) }
+    pub fn stands(self, what: &str) -> bool {
+        self.rest().starts_with(what.as_bytes())
+    }
 
-    fn rest(self) -> &'t [u8] { self.text.as_bytes().get(self.at..).unwrap_or_default() }
+    fn rest(self) -> &'t [u8] {
+        self.text.as_bytes().get(self.at..).unwrap_or_default()
+    }
 
-    pub fn skip(mut self, bytes: usize) { self.at += bytes; }
+    pub fn skip(mut self, bytes: usize) {
+        self.at += bytes;
+    }
 
     /// What the next `bytes` bytes are.
     fn take(mut self, bytes: usize) -> &'t str {
@@ -33,7 +43,13 @@ impl<'t> Text<'t> {
 
     /// Go past the end of the line if it is here.
     pub fn line_end(mut self) -> bool {
-        let long = if self.stands("\n") { 1 } else if self.stands("\r\n") { 2 } else { 0 };
+        let long = if self.stands("\n") {
+            1
+        } else if self.stands("\r\n") {
+            2
+        } else {
+            0
+        };
         self.at += long;
         long != 0
     }
@@ -47,7 +63,7 @@ impl<'t> Text<'t> {
             Some(text) if self.stands("\n") => {
                 self.at -= 1;
                 text
-            },
+            }
             Some(_) | None => text,
         };
         text.trim_end_matches([' ', '\t'])
@@ -74,7 +90,8 @@ impl<'t> Text<'t> {
         if let Some(b'"' | b'\'') = self.peek() {
             return self.string();
         }
-        let long = self.rest().iter().take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')).count();
+        let long =
+            self.rest().iter().take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')).count();
         self.take(long)
     }
 
@@ -97,7 +114,8 @@ impl<'t> Text<'t> {
         if let Some(b'"' | b'\'') = self.peek() {
             return self.string();
         }
-        let long = self.rest().iter().take_while(|byte| !matches!(byte, b',' | b']' | b'}' | b'#' | b'\n' | b'\r')).count();
+        let long =
+            self.rest().iter().take_while(|byte| !matches!(byte, b',' | b']' | b'}' | b'#' | b'\n' | b'\r')).count();
         let text = self.take(long).trim_end_matches([' ', '\t']);
         self.at -= long - text.len();
         text

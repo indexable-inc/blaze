@@ -30,7 +30,7 @@ const WATCHED: [bool; SyntaxKind::__LAST.index() + 1] = {
         SyntaxKind::POUND,
         SyntaxKind::L_ANGLE,
         OUTER_DOC_COMMENT,
-        IDENT
+        IDENT,
     ];
     let mut i = 0;
     while i < kinds.len() {
@@ -112,10 +112,7 @@ pub fn lazy_block_len<'t>(input: impl Into<Tokens<'t>>, start: usize) -> Option<
             return None;
         } else if kind == OUTER_DOC_COMMENT {
             after_attribute = true;
-        } else if kind == IDENT
-            && input.contextual_kind(at) == SyntaxKind::BUILTIN_KW
-            && next == SyntaxKind::POUND
-        {
+        } else if kind == IDENT && input.contextual_kind(at) == SyntaxKind::BUILTIN_KW && next == SyntaxKind::POUND {
             return None;
         }
         at += 1;
@@ -137,10 +134,7 @@ mod tests {
     fn a_nested_lazy_body_does_not_take_its_parents_close() {
         let mut input = Input::with_capacity(4);
         input.push(SyntaxKind::L_CURLY, Edition::CURRENT);
-        input.push_word(
-            crate::word(SyntaxKind::L_CURLY, SyntaxKind::LAZY_BODY, Edition::CURRENT),
-            false
-        );
+        input.push_word(crate::word(SyntaxKind::L_CURLY, SyntaxKind::LAZY_BODY, Edition::CURRENT), false);
         input.push(SyntaxKind::R_CURLY, Edition::CURRENT);
         input.push(SyntaxKind::R_CURLY, Edition::CURRENT);
         assert_eq!(lazy_block_len(&input, 1), Some(1));
@@ -189,9 +183,7 @@ mod tests {
                 return None;
             } else if kind == OUTER_DOC_COMMENT {
                 after_attribute = true;
-            } else if kind == IDENT
-                && input.contextual_kind(at) == SyntaxKind::BUILTIN_KW
-                && next == SyntaxKind::POUND
+            } else if kind == IDENT && input.contextual_kind(at) == SyntaxKind::BUILTIN_KW && next == SyntaxKind::POUND
             {
                 return None;
             }
@@ -242,8 +234,7 @@ mod tests {
             let mut input = Input::with_capacity(40);
             for _ in 0..rng.index(40) {
                 match kinds[rng.index(kinds.len())] {
-                    IDENT if rng.index(4) == 0 =>
-                        input.push_ident(SyntaxKind::BUILTIN_KW, Edition::CURRENT),
+                    IDENT if rng.index(4) == 0 => input.push_ident(SyntaxKind::BUILTIN_KW, Edition::CURRENT),
                     IDENT => input.push_ident(IDENT, Edition::CURRENT),
                     kind => input.push(kind, Edition::CURRENT),
                 }

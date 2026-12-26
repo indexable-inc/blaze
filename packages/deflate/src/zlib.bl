@@ -84,12 +84,8 @@ struct Frame {
 }
 
 impl Frame {
-    const NEW: Frame = Frame {
-        stage: Stage::Header { cmf: None },
-        adler: Adler32::new(),
-        trailer: Trailer::EMPTY,
-        taken: 0,
-    };
+    const NEW: Frame =
+        Frame { stage: Stage::Header { cmf: None }, adler: Adler32::new(), trailer: Trailer::EMPTY, taken: 0 };
 
     /// Return the advertised window only after validating CMF and FLG.
     fn head(&mut self, input: &[u8], at: &mut usize) -> Result<Option<usize>, Error> {

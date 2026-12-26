@@ -6,15 +6,14 @@ use core::ops::Range;
 use blaze_own::{Alloc, Erased, cap::Vec};
 
 use crate::func::{
-    AsmOperandKind, AsmOperandRec, AsmPieceRec, AsmRec, CompoundRec, FnAttrs, Head, IntrinsicRec,
-    LirTablesView, NONE, ParamRec, RefRec, SigRec, SlotRec,
+    AsmOperandKind, AsmOperandRec, AsmPieceRec, AsmRec, CompoundRec, FnAttrs, Head, IntrinsicRec, LirTablesView, NONE,
+    ParamRec, RefRec, SigRec, SlotRec,
 };
 
 use super::{
-    At, Block, BlockKind, CfgAnalysis, Conv, EdgeKind, Field, Flags, Layout, MemoryFact, Op, Operands,
-    Result, SigId, Ty, Value, VerifyError, View, WalkError, Word, block, check_memory,
-    check_op_result, check_ty, func, index, inline_word, memory_fact, operand_edges, optional,
-    structure_debug, structure_tables, types, walk, within,
+    At, Block, BlockKind, CfgAnalysis, Conv, EdgeKind, Field, Flags, Layout, MemoryFact, Op, Operands, Result, SigId,
+    Ty, Value, VerifyError, View, WalkError, Word, block, check_memory, check_op_result, check_ty, func, index,
+    inline_word, memory_fact, operand_edges, optional, structure_debug, structure_tables, types, walk, within,
 };
 
 struct BlockFacts {
@@ -177,10 +176,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
     }
 
     // Instructions are discarded after checking, so later callbacks may only append rows.
-    fn check_table_prefixes(
-        &self,
-        tables: &LirTablesView<'_>,
-    ) -> core::result::Result<(), &'static str> {
+    fn check_table_prefixes(&self, tables: &LirTablesView<'_>) -> core::result::Result<(), &'static str> {
         if !tables.slots.starts_with(self.checked_slots.as_slice()) {
             return Err("slot table changed after entry");
         }
@@ -209,10 +205,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         Ok(())
     }
 
-    fn record_tables_fast(
-        &mut self,
-        tables: &LirTablesView<'_>,
-    ) -> core::result::Result<(), &'static str> {
+    fn record_tables_fast(&mut self, tables: &LirTablesView<'_>) -> core::result::Result<(), &'static str> {
         let sigs = self.checked_sigs.len();
         let compounds = self.checked_compounds.len();
         with alloc = self.alloc.handle() {
@@ -257,10 +250,8 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             return Err(block(ordinal - 1, "a block whose last instruction is not a terminator"));
         }
         let first = self.value_count();
-        let facts = self
-            .blocks
-            .get_mut(id.index())
-            .ok_or_else(|| block(ordinal, "a block begun without being declared"))?;
+        let facts =
+            self.blocks.get_mut(id.index()).ok_or_else(|| block(ordinal, "a block begun without being declared"))?;
         if facts.first_value != NONE {
             return Err(block(ordinal, "a block begun twice"));
         }
@@ -293,10 +284,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "verify a LIR sink callback without copying its payload"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "verify a LIR sink callback without copying its payload")]
     pub fn push_op(
         &mut self,
         val: Value,
@@ -329,10 +317,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         with alloc = self.alloc.handle() { self.tys.push(ty.0) };
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "check the borrowed instruction and its metadata"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "check the borrowed instruction and its metadata")]
     fn check_instruction(
         &mut self,
         val: Value,
@@ -438,10 +423,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                 if value_ty == Ty::NONE {
                     return Err("a use of an instruction that makes no value");
                 }
-                let edge_definition = match self
-                    .edge_definitions
-                    .binary_search_by_key(&value, |(val, _)| val.0)
-                {
+                let edge_definition = match self.edge_definitions.binary_search_by_key(&value, |(val, _)| val.0) {
                     Ok(i) => Some(self.edge_definitions.get(i).ok_or("a missing edge definition")?.1),
                     Err(_) => None,
                 };
@@ -453,7 +435,10 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                     let ordinal = self.layout.partition_point(|id| {
                         self.blocks.get(id.index()).is_some_and(|facts| facts.first_value <= value)
                     });
-                    *self.layout.get(..ordinal).and_then(|prefix| prefix.last())
+                    *self
+                        .layout
+                        .get(..ordinal)
+                        .and_then(|prefix| prefix.last())
                         .ok_or("a value without a defining block")?
                 };
                 if defining != current {
@@ -466,12 +451,11 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             Layout::None => {}
             Layout::Data(field) => visit(inline_word(field, *words.first().ok_or("missing inline operand")?))?,
             Layout::Extra(fields) => {
-                let taken =
-                    walk(words, fields, ty, view.tys, &mut visit).map_err(|error| match error {
-                        WalkError::Short => "operands past the end of the instruction",
-                        WalkError::NoScrutinee => "cases with no scrutinee before them",
-                        WalkError::Visit(rule) => rule,
-                    })?;
+                let taken = walk(words, fields, ty, view.tys, &mut visit).map_err(|error| match error {
+                    WalkError::Short => "operands past the end of the instruction",
+                    WalkError::NoScrutinee => "cases with no scrutinee before them",
+                    WalkError::Visit(rule) => rule,
+                })?;
                 if taken != words.len() {
                     return Err("operand words the instruction does not take");
                 }
@@ -575,8 +559,8 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                 }
             });
             result?;
-            self.blocks.get_mut(current.index()).ok_or("an undeclared current block")?
-                .successors.end = u32::try_from(self.successors.len()).map_err(|_| TOO_MANY_EDGES)?;
+            self.blocks.get_mut(current.index()).ok_or("an undeclared current block")?.successors.end =
+                u32::try_from(self.successors.len()).map_err(|_| TOO_MANY_EDGES)?;
             self.ended = true;
         }
         Ok(())
@@ -596,10 +580,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             return Err(func("no blocks: a function has an entry block"));
         };
         if !self.ended {
-            return Err(block(
-                self.layout.len() - 1,
-                "a block whose last instruction is not a terminator",
-            ));
+            return Err(block(self.layout.len() - 1, "a block whose last instruction is not a terminator"));
         }
         if self.head != Some(tables.head) {
             return Err(func("function metadata changed after entry"));
@@ -613,15 +594,16 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             let facts = self.blocks.get(id.index()).ok_or_else(|| block(ordinal, "an undeclared block"))?;
             let start = offset(facts.first_value).map_err(func)?;
             let count = offset(facts.parameters).map_err(func)?;
-            let params = self.tys.get(start..).and_then(|tys| tys.get(..count))
+            let params = self
+                .tys
+                .get(start..)
+                .and_then(|tys| tys.get(..count))
                 .ok_or_else(|| block(ordinal, "parameters past the value table"))?;
             if facts.kind.is_landing() && params != [Ty::PTR.0] {
-                return Err(block(
-                    ordinal,
-                    "a landing block whose parameters are not the one exception pointer",
-                ));
+                return Err(block(ordinal, "a landing block whose parameters are not the one exception pointer"));
             }
-            if !facts.kind.is_landing() && facts.predecessor_count != 0
+            if !facts.kind.is_landing()
+                && facts.predecessor_count != 0
                 && self.argument_types.get(facts.first_arguments.clone()) != Some(params)
             {
                 return Err(block(ordinal, "arguments that are not their block's parameters"));
@@ -662,10 +644,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             }
             for use_ in self.cross_block_uses.iter() {
                 if cfg.is_reachable(use_.user.0) && !cfg.dominates(use_.defining.0, use_.user.0) {
-                    return Err(VerifyError {
-                        at: use_.at,
-                        rule: "a use its value does not dominate",
-                    });
+                    return Err(VerifyError { at: use_.at, rule: "a use its value does not dominate" });
                 }
             }
         }
@@ -691,12 +670,7 @@ fn record_suffix<T: Copy>(
 }
 
 // Use the saved row for the bounds. A temporary edit must never redirect a read.
-fn check_span<'a, T: PartialEq>(
-    saved: &'a [T],
-    live: &[T],
-    first: u32,
-    len: u32,
-) -> Option<&'a [T]> {
+fn check_span<'a, T: PartialEq>(saved: &'a [T], live: &[T], first: u32, len: u32) -> Option<&'a [T]> {
     let (Ok(start), Ok(len)) = (offset(first), offset(len)) else { return None };
     let range = start..start.checked_add(len)?;
     let expected = saved.get(range.clone())?;
@@ -705,11 +679,7 @@ fn check_span<'a, T: PartialEq>(
 
 const SIG_CHANGED: &str = "signature tables changed after entry";
 
-fn check_compound_use(
-    saved: &View<'_>,
-    live: &LirTablesView<'_>,
-    ty: Ty,
-) -> core::result::Result<(), &'static str> {
+fn check_compound_use(saved: &View<'_>, live: &LirTablesView<'_>, ty: Ty) -> core::result::Result<(), &'static str> {
     if let Some(row) = ty.compound_row() {
         let row = offset(row)?;
         let rec = saved.compounds.get(row).ok_or("a compound type past `compounds`")?;
@@ -721,11 +691,7 @@ fn check_compound_use(
     Ok(())
 }
 
-fn check_signature_use(
-    saved: &View<'_>,
-    live: &LirTablesView<'_>,
-    row: u32,
-) -> core::result::Result<(), &'static str> {
+fn check_signature_use(saved: &View<'_>, live: &LirTablesView<'_>, row: u32) -> core::result::Result<(), &'static str> {
     let row = offset(row)?;
     let rec = saved.sigs.get(row).ok_or("a signature past `sigs`")?;
     if live.sigs.get(row) != Some(rec) {
@@ -739,19 +705,14 @@ fn check_signature_use(
     Ok(())
 }
 
-fn check_asm_use(
-    saved: &View<'_>,
-    live: &LirTablesView<'_>,
-    row: u32,
-) -> core::result::Result<(), &'static str> {
+fn check_asm_use(saved: &View<'_>, live: &LirTablesView<'_>, row: u32) -> core::result::Result<(), &'static str> {
     let row = offset(row)?;
     let rec = saved.asms.get(row).ok_or("an asm block past `asms`")?;
     if live.asms.get(row) != Some(rec) {
         return Err("assembly tables changed after entry");
     }
     let text = |first, len| {
-        check_span(saved.asm_text, live.asm_text, first, len)
-            .ok_or("assembly text changed or past `asm_text`")
+        check_span(saved.asm_text, live.asm_text, first, len).ok_or("assembly text changed or past `asm_text`")
     };
     text(rec.clobbers_first, rec.clobbers_len)?;
     let pieces = check_span(saved.asm_pieces, live.asm_pieces, rec.pieces_first, rec.pieces_len)
@@ -761,9 +722,8 @@ fn check_asm_use(
             text(piece.a, piece.b)?;
         }
     }
-    let operands = check_span(
-        saved.asm_operands, live.asm_operands, rec.operands_first, rec.operands_len,
-    ).ok_or("assembly operands changed or past `asm_operands`")?;
+    let operands = check_span(saved.asm_operands, live.asm_operands, rec.operands_first, rec.operands_len)
+        .ok_or("assembly operands changed or past `asm_operands`")?;
     for operand in operands {
         text(operand.reg_first, operand.reg_len)?;
         if AsmOperandKind::from_byte(operand.kind) == Some(AsmOperandKind::Sym) {
@@ -807,9 +767,8 @@ mod tests {
     use crate::func::{LirTables, RefKind};
 
     use super::{
-        AsmOperandKind, AsmOperandRec, AsmRec, BlockKind, CompoundRec, Conv, Flags, Head,
-        IntrinsicRec, Op, ParamRec, RefRec, Result, SIG_CHANGED, SigRec, SlotRec, StreamVerifier,
-        Ty, Value,
+        AsmOperandKind, AsmOperandRec, AsmRec, BlockKind, CompoundRec, Conv, Flags, Head, IntrinsicRec, Op, ParamRec,
+        RefRec, Result, SIG_CHANGED, SigRec, SlotRec, StreamVerifier, Ty, Value,
     };
     use crate::tests::{must_err, must_ok, must_some};
 
@@ -886,15 +845,11 @@ mod tests {
             let entry = verifier.create_block(BlockKind::Normal);
             verifier.begin_block(entry, &tables.view());
             tables.refs.push(RefRec { place: 0, kind: RefKind::Func.to_word() });
-            verifier.push_op(
-                Value(0), Op::Call, Flags::NONE, Ty::NONE, 0, &[0, 0, 0], 0, 0, &tables.view(),
-            );
+            verifier.push_op(Value(0), Op::Call, Flags::NONE, Ty::NONE, 0, &[0, 0, 0], 0, 0, &tables.view());
             assert!(verifier.is_valid());
             if temporary {
                 tables.refs[0].place = 1;
-                verifier.push_op(
-                    Value(1), Op::Call, Flags::NONE, Ty::NONE, 0, &[0, 0, 0], 0, 0, &tables.view(),
-                );
+                verifier.push_op(Value(1), Op::Call, Flags::NONE, Ty::NONE, 0, &[0, 0, 0], 0, 0, &tables.view());
                 tables.refs[0].place = 0;
             }
             let ret = Value(verifier.value_count());
@@ -902,10 +857,7 @@ mod tests {
             if !temporary {
                 tables.refs[0].kind = RefKind::Static.to_word();
             }
-            assert_eq!(
-                must_err(verifier.finish(&tables.view())).rule,
-                "reference table changed after entry",
-            );
+            assert_eq!(must_err(verifier.finish(&tables.view())).rule, "reference table changed after entry",);
         }
     }
 
@@ -926,9 +878,7 @@ mod tests {
             } else {
                 tables.sig_params[0].ty = Ty::I64.0;
             }
-            verifier.push_op(
-                Value(1), Op::Call, Flags::NONE, Ty::NONE, 0, &[0, 1, 1, 0], 0, 0, &tables.view(),
-            );
+            verifier.push_op(Value(1), Op::Call, Flags::NONE, Ty::NONE, 0, &[0, 1, 1, 0], 0, 0, &tables.view());
             tables.sigs[1].params = 1;
             tables.sig_params[0].ty = Ty::I32.0;
             assert_eq!(must_err(verifier.finish(&tables.view())).rule, SIG_CHANGED);
@@ -944,17 +894,13 @@ mod tests {
                 tables.intrinsics.push(IntrinsicRec { name_len: 1, ..IntrinsicRec::default() });
                 tables.names.push(b'x');
                 tables.asms.push(AsmRec { operands_len: 1, ..AsmRec::default() });
-                tables.asm_operands.push(AsmOperandRec {
-                    kind: AsmOperandKind::Out.to_byte(), ..AsmOperandRec::default()
-                });
+                tables
+                    .asm_operands
+                    .push(AsmOperandRec { kind: AsmOperandKind::Out.to_byte(), ..AsmOperandRec::default() });
                 let mut verifier = StreamVerifier::new(Global);
                 let entry = verifier.create_block(BlockKind::Normal);
                 verifier.begin_block(entry, &tables.view());
-                let (op, ty) = if intrinsic {
-                    (Op::TargetIntrinsic, Ty::NONE)
-                } else {
-                    (Op::Asm, Ty::I32)
-                };
+                let (op, ty) = if intrinsic { (Op::TargetIntrinsic, Ty::NONE) } else { (Op::Asm, Ty::I32) };
                 let change = |tables: &mut LirTables<Global>| {
                     if intrinsic {
                         tables.intrinsics[0].name_len = 0;
@@ -969,9 +915,7 @@ mod tests {
                 assert_eq!(verifier.is_valid(), !temporary);
                 tables.intrinsics[0].name_len = 1;
                 tables.asm_operands[0].kind = AsmOperandKind::Out.to_byte();
-                verifier.push_op(
-                    Value(1), Op::Return, Flags::NONE, Ty::NONE, 0, &[0], 0, 0, &tables.view(),
-                );
+                verifier.push_op(Value(1), Op::Return, Flags::NONE, Ty::NONE, 0, &[0], 0, 0, &tables.view());
                 if !temporary {
                     change(&mut tables);
                 }
@@ -999,10 +943,7 @@ mod tests {
             } else {
                 tables.sig_params[0].ty = Ty::I64.0;
             }
-            assert_eq!(
-                must_err(verifier.finish(&tables.view())).rule,
-                "signature tables changed after entry",
-            );
+            assert_eq!(must_err(verifier.finish(&tables.view())).rule, "signature tables changed after entry",);
         }
     }
 
@@ -1035,18 +976,12 @@ mod tests {
     #[test]
     fn stream_verifies_types_edges_and_cross_block_uses() {
         assert!(branch(Value(1), Ty::I32, Ty::I32, 0).is_ok());
-        assert_eq!(
-            must_err(branch(Value(1), Ty::I16, Ty::I32, 0)).rule,
-            "an integer operand not of its result's type",
-        );
+        assert_eq!(must_err(branch(Value(1), Ty::I16, Ty::I32, 0)).rule, "an integer operand not of its result's type",);
         assert_eq!(
             must_err(branch(Value(1), Ty::I32, Ty::I16, 0)).rule,
             "arguments that are not their block's parameters",
         );
-        assert_eq!(
-            must_err(branch(Value(3), Ty::I32, Ty::I32, 0)).rule,
-            "a use its value does not dominate",
-        );
+        assert_eq!(must_err(branch(Value(3), Ty::I32, Ty::I32, 0)).rule, "a use its value does not dominate",);
         assert_eq!(
             must_err(branch(Value(1), Ty::I32, Ty::I32, 1)).rule,
             "a `data` word where its operation has no operand",

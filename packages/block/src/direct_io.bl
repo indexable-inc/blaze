@@ -83,14 +83,7 @@ impl RingMap {
     fn map(fd: Fd, len: usize, offset: u64, device: &DirName) -> Result<Self, BlockError> {
         // SAFETY: `None` hint lets the kernel choose a fresh shared mapping of the io_uring fd.
         let ptr = unsafe {
-            mmap(
-                None,
-                len,
-                Prot::READ | Prot::WRITE,
-                MapFlags::SHARED | MapFlags::POPULATE,
-                Some(fd),
-                offset,
-            )
+            mmap(None, len, Prot::READ | Prot::WRITE, MapFlags::SHARED | MapFlags::POPULATE, Some(fd), offset)
         }
         .map_err(|e| sys_err(device, BlockOp::Open, None, "io_uring mmap", e))?;
         Ok(Self { ptr, len })
@@ -135,9 +128,7 @@ pub struct DirectIo {
 /// Unwinding would free/reuse the borrowed buffer while the kernel still holds its DMA address.
 #[inline(never)]
 extern "C" fn abort_dma_inflight(raw_errno: u16) -> ! {
-    panic!(
-        "block::DirectIo: unrecoverable io_uring_enter error (errno={raw_errno}) while DMA SQE is still in flight"
-    );
+    panic!("block::DirectIo: unrecoverable io_uring_enter error (errno={raw_errno}) while DMA SQE is still in flight");
 }
 
 /// Probes optional kernel `STATX_WRITE_ATOMIC` bounds without swallowing unexpected I/O errors.
@@ -307,12 +298,7 @@ impl DirectIo {
         let sq_len = idx(params.sq_off.array) + idx(params.sq_entries) * size_of::<u32>();
         let cq_len = idx(params.cq_off.cqes) + idx(params.cq_entries) * size_of::<Cqe>();
         let rings_map = RingMap::map(ring_fd.fd(), sq_len.max(cq_len), IORING_OFF_SQ_RING, &device)?;
-        let sqes_map = RingMap::map(
-            ring_fd.fd(),
-            idx(params.sq_entries) * size_of::<Sqe>(),
-            IORING_OFF_SQES,
-            &device,
-        )?;
+        let sqes_map = RingMap::map(ring_fd.fd(), idx(params.sq_entries) * size_of::<Sqe>(), IORING_OFF_SQES, &device)?;
 
         let array: *mut u32 = rings_map.ptr_at(idx(params.sq_off.array));
         for i in 0..params.sq_entries {
@@ -537,11 +523,11 @@ impl BlockIoExt for DirectIo {
 }
 
 fn query_raw_facts(fd: Fd) -> Result<(RawFacts, Option<(u32, u32)>), BlockError> {
-    let logical = retry_intr(|| block_logical(fd))
-        .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "BLKSSZGET", e))?;
+    let logical =
+        retry_intr(|| block_logical(fd)).map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "BLKSSZGET", e))?;
     let physical = retry_intr(|| block_physical(fd)).ok();
-    let bytes = retry_intr(|| block_size(fd))
-        .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "BLKGETSIZE64", e))?;
+    let bytes =
+        retry_intr(|| block_size(fd)).map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "BLKGETSIZE64", e))?;
     let atomic_bounds: Option<(u32, u32)> = probe_atomic_bounds(fd, &DirName::Root)?;
     let atomic_max: Option<u32> = atomic_bounds.map(|(_, max)| max);
 
@@ -578,19 +564,8 @@ fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
     any.then_some(val)
 }
 
-fn sys_err(
-    device: &DirName,
-    op: BlockOp,
-    range: Option<Range>,
-    call: &'static str,
-    errno: Errno,
-) -> BlockError {
-    BlockError {
-        device: device.clone(),
-        range,
-        op,
-        kind: BlockKind::Errno { call, code: errno.raw() },
-    }
+fn sys_err(device: &DirName, op: BlockOp, range: Option<Range>, call: &'static str, errno: Errno) -> BlockError {
+    BlockError { device: device.clone(), range, op, kind: BlockKind::Errno { call, code: errno.raw() } }
 }
 
 #[cfg(test)]

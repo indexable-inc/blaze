@@ -183,7 +183,8 @@ impl LiveFace {
 /// The tucked-away window's item (harness_native_render::block::item) of the step the turn in front is on, as its live
 /// line last showed it.
 pub(in crate::app) fn live_item(w: WorldRef<'_>) -> &'static str {
-    w.try_get::<&LiveFace>(|f| harness_native_render::block::item(f.0.as_str())).unwrap_or_else(|| harness_native_render::block::item(LiveFace::FIRST))
+    w.try_get::<&LiveFace>(|f| harness_native_render::block::item(f.0.as_str()))
+        .unwrap_or_else(|| harness_native_render::block::item(LiveFace::FIRST))
 }
 
 /// The kind of step `calls` are on now: the newest step of the newest call still running; `think` when none runs (the
@@ -202,17 +203,36 @@ fn doing(d: &Detail) -> Option<String> {
     if d.status != "running" {
         return None;
     }
-    Some(d.effects.iter().rev().find(|e| e.status == "running").map_or_else(|| "Running code\u{2026}".to_owned(), |e| format!("{}\u{2026}", e.doing)))
+    Some(
+        d.effects
+            .iter()
+            .rev()
+            .find(|e| e.status == "running")
+            .map_or_else(|| "Running code\u{2026}".to_owned(), |e| format!("{}\u{2026}", e.doing)),
+    )
 }
 
 /// A turn's one line, all its steps folded under it (only its last answer shows beside it): what one of its `calls` is
 /// doing now while it runs (`live`), else what they did, named ("Edited chat.rs, ran cargo test"), failures marked;
 /// how long the turn took (`ms`) its tooltip.
-pub(super) fn turn_line(key: &str, calls: &[wire::Call], t: &Transcript, ms: Option<u64>, live: bool, open: bool) -> Line {
-    let now = if live { calls.iter().rev().filter(|c| c.running).find_map(|c| t.details.get(&c.block).and_then(doing)) } else { None };
+pub(super) fn turn_line(
+    key: &str,
+    calls: &[wire::Call],
+    t: &Transcript,
+    ms: Option<u64>,
+    live: bool,
+    open: bool,
+) -> Line {
+    let now = if live {
+        calls.iter().rev().filter(|c| c.running).find_map(|c| t.details.get(&c.block).and_then(doing))
+    } else {
+        None
+    };
     let names = calls.iter().flat_map(|c| c.names.iter().map(|(a, n)| (*a, n.as_str())));
     let acts = calls.iter().flat_map(|c| c.acts.iter().copied());
-    let did = group::told_named(acts, names, calls.iter().flat_map(|c| c.fails.iter().copied()), t.allocator()).as_str().to_owned();
+    let did = group::told_named(acts, names, calls.iter().flat_map(|c| c.fails.iter().copied()), t.allocator())
+        .as_str()
+        .to_owned();
     let words = match now {
         Some(n) => n,
         None if live && did.is_empty() => "Working\u{2026}".to_owned(),
@@ -227,7 +247,15 @@ pub(super) fn turn_line(key: &str, calls: &[wire::Call], t: &Transcript, ms: Opt
         }
     }
     let tip = ms.map(|ms| format!("Worked {}", secs(ms))).unwrap_or_default();
-    Line { key: key.to_owned(), tally: tally(calls), live: live.then(|| now_kind(calls.iter())), words, why: why.join("\n"), tip, open }
+    Line {
+        key: key.to_owned(),
+        tally: tally(calls),
+        live: live.then(|| now_kind(calls.iter())),
+        words,
+        why: why.join("\n"),
+        tip,
+        open,
+    }
 }
 
 /// A lone cell's line: what it is doing now, else what it did ([`group::Call::summary`]).
@@ -235,7 +263,15 @@ pub(super) fn call_line(key: &str, c: &wire::Call, d: &Detail, open: bool) -> Li
     let words = doing(d).unwrap_or_else(|| c.summary(*c.block.allocator()).as_str().to_owned());
     let tip = if d.status == "running" { String::new() } else { took(d.ms) };
     let why = c.why.iter().map(|w| w.as_str()).collect::<Vec<_>>().join("\n");
-    Line { key: key.to_owned(), tally: tally([c]), live: c.running.then(|| now_kind([c].into_iter())), words, why, tip, open }
+    Line {
+        key: key.to_owned(),
+        tally: tally([c]),
+        live: c.running.then(|| now_kind([c].into_iter())),
+        words,
+        why,
+        tip,
+        open,
+    }
 }
 
 /// A run's line: what its running call is doing now, else what its calls did ([`group::Run::summary`]), how long they
@@ -247,7 +283,15 @@ pub(super) fn run_line(key: &str, run: &wire::Run, t: &Transcript, open: bool) -
     let ms: Vec<u64> = details().filter_map(|d| d.ms).collect();
     let tip = if run.running() || ms.is_empty() { String::new() } else { took(Some(ms.iter().sum())) };
     let why = run.why(t.allocator()).as_slice().join("\n");
-    Line { key: key.to_owned(), tally: tally(run.calls.iter().map(|(_, c)| c)), live: run.running().then(|| now_kind(run.calls.iter().map(|(_, c)| c))), words, why, tip, open }
+    Line {
+        key: key.to_owned(),
+        tally: tally(run.calls.iter().map(|(_, c)| c)),
+        live: run.running().then(|| now_kind(run.calls.iter().map(|(_, c)| c))),
+        words,
+        why,
+        tip,
+        open,
+    }
 }
 
 /// What a failed step could not do, from its words while it ran ("Searching Google for x" → "Couldn't search Google
@@ -340,9 +384,17 @@ pub(super) fn pane_view(v: &wire::Value) -> Option<u64> {
 /// One step's rows: its head (a page's host, a file's chip, or its words), then its output.
 fn effect_outs(key: &str, e: &wire::Effect, fold: &HashMap<String, bool>, out: &mut Vec<Row>) {
     let kind = kind_of(Act::of_effect(&e.kind));
-    let mut tip = [step_detail(&e.detail), e.ms.map(secs).unwrap_or_default()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>();
+    let mut tip = [step_detail(&e.detail), e.ms.map(secs).unwrap_or_default()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
     if e.status == "running" {
-        out.push(Row::Out(Out::Head { kind, words: format!("{}\u{2026}", e.doing), why: String::new(), tip: String::new() }));
+        out.push(Row::Out(Out::Head {
+            kind,
+            words: format!("{}\u{2026}", e.doing),
+            why: String::new(),
+            tip: String::new(),
+        }));
         return;
     }
     if e.status == "error" {
@@ -358,7 +410,12 @@ fn effect_outs(key: &str, e: &wire::Effect, fold: &HashMap<String, bool>, out: &
         "wait" => {}
         // A fetched page is its host and path; its body is the agent's to read, not the person's.
         "net" if e.target.starts_with("http://") || e.target.starts_with("https://") => {
-            out.push(Row::Out(Out::Page { verb: verb(), url: e.target.as_str().to_owned(), tip, view: pane_view(&e.value) }));
+            out.push(Row::Out(Out::Page {
+                verb: verb(),
+                url: e.target.as_str().to_owned(),
+                tip,
+                view: pane_view(&e.value),
+            }));
             return;
         }
         "read" | "write" | "delete" if is_path(&e.target) && empty_value(&e.value) => {
@@ -384,19 +441,33 @@ fn step_detail(d: &str) -> String {
 
 /// The rows a shown value (mcp/src/shown.ts) is drawn as, by its kind: search results as links, words as words, an
 /// error as its sentence, anything else as one line of it that opens (by `key`) to its table.
-fn value_outs(key: &str, v: &blaze_own::Arc<Value, wire::Al>, al: wire::Al, fold: &HashMap<String, bool>, out: &mut Vec<Row>) {
+fn value_outs(
+    key: &str,
+    v: &blaze_own::Arc<Value, wire::Al>,
+    al: wire::Al,
+    fold: &HashMap<String, bool>,
+    out: &mut Vec<Row>,
+) {
     if empty_value(v) {
         return;
     }
     if field(v, "kind") == "search" {
-        out.extend(results(v).into_iter().map(|(query, items, more)| Row::Out(Out::Results { query, items: Rc::new(items), more })));
+        out.extend(
+            results(v)
+                .into_iter()
+                .map(|(query, items, more)| Row::Out(Out::Results { query, items: Rc::new(items), more })),
+        );
         return;
     }
     match field(v, "t") {
         "text" => {
             let s = field(v, "v").trim_end();
             // Lines of it are a file's or a program's: the code face; a sentence reads as words.
-            out.push(Row::Out(if s.lines().count() > 1 { Out::Code(head_lines(s, OUTPUT_LINES)) } else { Out::Text(s.to_owned()) }));
+            out.push(Row::Out(if s.lines().count() > 1 {
+                Out::Code(head_lines(s, OUTPUT_LINES))
+            } else {
+                Out::Text(s.to_owned())
+            }));
         }
         "scalar" => out.push(Row::Out(Out::Text(cell_text(v.get("v").unwrap_or(&Value::Null))))),
         "error" => out.push(Row::Out(Out::Fail(plain(field(v, "message"), al)))),
@@ -429,7 +500,9 @@ fn preview(v: &Value) -> String {
             let fields: Vec<String> = rows
                 .iter()
                 .take(4)
-                .map(|r| format!("{}: {}", cell_text(r.at(0).unwrap_or(&Value::Null)), one(r.at(1).unwrap_or(&Value::Null))))
+                .map(|r| {
+                    format!("{}: {}", cell_text(r.at(0).unwrap_or(&Value::Null)), one(r.at(1).unwrap_or(&Value::Null)))
+                })
                 .collect();
             format!("{}{}", fields.join(" \u{00B7} "), more(fields.len()))
         }
@@ -447,11 +520,14 @@ fn preview(v: &Value) -> String {
 /// Search results (title, url, site, an optional query) grouped by their query in the order each first came: each
 /// group's first [`RESULTS`], and how many more it had.
 fn results(v: &Value) -> Vec<(String, Vec<view::table::Result>, usize)> {
-    let cols: Vec<&str> = v.get("cols").and_then(Value::as_list).into_iter().flatten().map(|c| field(c, "name")).collect();
+    let cols: Vec<&str> =
+        v.get("cols").and_then(Value::as_list).into_iter().flatten().map(|c| field(c, "name")).collect();
     let at = |name: &str| cols.iter().position(|c| *c == name);
     let (title, url, site, query) = (at("title"), at("url"), at("site"), at("query"));
     let rows: &[Value] = v.get("rows").and_then(Value::as_list).unwrap_or(&[]);
-    let get = |r: &Value, c: Option<usize>| c.map(|c| cell_text(r.at(c).unwrap_or(&Value::Null))).filter(|s| s != "null").unwrap_or_default();
+    let get = |r: &Value, c: Option<usize>| {
+        c.map(|c| cell_text(r.at(c).unwrap_or(&Value::Null))).filter(|s| s != "null").unwrap_or_default()
+    };
     let mut groups: Vec<(String, Vec<view::table::Result>, usize)> = Vec::new();
     for r in rows {
         let q = get(r, query);
@@ -557,7 +633,16 @@ pub(super) fn fill_line(row: View<'_>, l: &Line) {
     }
     chevron(h, l.open);
     // While it runs its card says it (chat.rs fill_activity_pop): no tooltip beside the card.
-    let tip = if l.live.is_some() { String::new() } else { [l.words.as_str(), l.tip.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" \u{b7} ") };
+    let tip = if l.live.is_some() {
+        String::new()
+    } else {
+        [l.words.as_str(), l.tip.as_str()]
+            .iter()
+            .filter(|s| !s.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" \u{b7} ")
+    };
     tooltip(h, &tip);
     if let Some(m) = h.part("mark") {
         tooltip(m, &l.why);
@@ -596,7 +681,13 @@ pub(super) fn fill(row: View<'_>, o: &Out) {
         }
         Out::File { verb, path, tip } => {
             if let Some(l) = row.part("line") {
-                let kind = if verb == "Read" { "read" } else if verb == "Deleted" { "delete" } else { "write" };
+                let kind = if verb == "Read" {
+                    "read"
+                } else if verb == "Deleted" {
+                    "delete"
+                } else {
+                    "write"
+                };
                 look(l, kind, verb);
                 tooltip(l, tip);
                 if let Some(c) = l.part("chip") {
@@ -660,7 +751,10 @@ mod tests {
     #[test]
     fn steps_say_outcomes_and_values_in_a_line() {
         let a = wire::test_al();
-        assert_eq!(tried("Searching Google for \"x\"", "Searched Google for \"x\""), "Couldn't search Google for \"x\"");
+        assert_eq!(
+            tried("Searching Google for \"x\"", "Searched Google for \"x\""),
+            "Couldn't search Google for \"x\""
+        );
         assert_eq!(tried("Frobbing", "Frobbed"), "Frobbed");
         let list = blaze_data::value!(in a; {"t": "list", "total": 1, "rows": [["WebSocket"]], "cols": [{"name": "value", "type": "string"}]});
         assert_eq!(preview(&list), "WebSocket");

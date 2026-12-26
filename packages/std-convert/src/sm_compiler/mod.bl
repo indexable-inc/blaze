@@ -20,7 +20,10 @@ use alloc::{
     string::{String, ToString},
 };
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
-use syntax::{AstNode, Edition, SourceFile, ast::{self, HasGenericParams, HasName}};
+use syntax::{
+    AstNode, Edition, SourceFile,
+    ast::{self, HasGenericParams, HasName},
+};
 
 use crate::{analyze::LineIndex, catalog::EffectKind};
 use cfg::{emission_plan, open_block_reached};
@@ -31,8 +34,8 @@ use lower::lower_fn_to_cfg;
 pub use ir::{BasicBlock, BlockId, EffectCall, PureStmt, SmCfg, Terminator, UnwrapMode};
 pub use liveness::{LivenessInfo, compute_liveness};
 pub use scaffold::{
-    compile_struct_sm, generate_blaze_c_toml_section, generate_c_interop_scaffold,
-    generate_comptime_scaffold, write_newtypes_scaffold,
+    compile_struct_sm, generate_blaze_c_toml_section, generate_c_interop_scaffold, generate_comptime_scaffold,
+    write_newtypes_scaffold,
 };
 
 /// Output of compiling one Rust function into an explicit sans-IO state machine.
@@ -156,17 +159,21 @@ using alloc: Alloc<'a> {
             }
             if let Some(compiled) = compile_fn_with_context(&lines, &func, &fn_sigs, name_prefix, alloc_mode)? {
                 if !names.insert(compiled.machine_name.clone()) {
-                    return Err(SmRefusal::unsupported(name, func.ret_type().and_then(|t| t.ty())
-                        .map(|t| t.syntax().text().to_string()).unwrap_or_else(|| "()".to_owned())));
+                    return Err(SmRefusal::unsupported(
+                        name,
+                        func.ret_type()
+                            .and_then(|t| t.ty())
+                            .map(|t| t.syntax().text().to_string())
+                            .unwrap_or_else(|| "()".to_owned()),
+                    ));
                 }
                 for code in [&compiled.sans_io_code, &compiled.runtime_driver_code, &compiled.sim_test_code] {
-                    remaining = remaining.checked_sub(code.len())
+                    remaining = remaining
+                        .checked_sub(code.len())
                         .ok_or_else(|| SmRefusal::unsupported(name.clone(), String::new()))?;
                 }
-                out.try_push(compiled).map_err(|failure| SmRefusal {
-                    fn_name: name,
-                    kind: SmRefusalKind::Allocation(failure.why),
-                })?;
+                out.try_push(compiled)
+                    .map_err(|failure| SmRefusal { fn_name: name, kind: SmRefusalKind::Allocation(failure.why) })?;
             }
         }
     }
@@ -181,16 +188,23 @@ pub fn compile_fn(source: &str, func: &ast::Fn) -> Result<Option<CompiledStateMa
     }
     let parse = SourceFile::parse(source, Edition::CURRENT);
     let range = func.syntax().text_range();
-    if !parse.errors_with_bodies().is_empty() ||
-        source.get(usize::from(range.start())..usize::from(range.end())) != Some(func.syntax().text().to_string().as_str())
+    if !parse.errors_with_bodies().is_empty()
+        || source.get(usize::from(range.start())..usize::from(range.end()))
+            != Some(func.syntax().text().to_string().as_str())
     {
-        return Err(SmRefusal::unsupported(func.name().map(|n| n.text().to_string()).unwrap_or_default(), String::new()));
+        return Err(SmRefusal::unsupported(
+            func.name().map(|n| n.text().to_string()).unwrap_or_default(),
+            String::new(),
+        ));
     }
     let root = SourceFile::cast(parse.syntax_node())
         .ok_or_else(|| SmRefusal::unsupported("<file>".to_owned(), String::new()))?;
     // A caller can supply a node built from a different parse. Only lower a
     // matching function in the validated tree.
-    let validated = root.syntax().descendants().filter_map(ast::Fn::cast)
+    let validated = root
+        .syntax()
+        .descendants()
+        .filter_map(ast::Fn::cast)
         .find(|candidate| candidate.syntax().text_range() == range)
         .ok_or_else(|| SmRefusal::unsupported("<file>".to_owned(), String::new()))?;
     let fn_sigs = collect_file_fn_signatures(&root);
@@ -211,29 +225,35 @@ fn compile_fn_with_context(
 
     // Bound recursive lowering before descending, including malformed or
     // extremely deep expression trees.
-    let unsupported = || SmRefusal::unsupported(
-        func.name().map(|n| n.text().to_string()).unwrap_or_default(),
-        func.ret_type().and_then(|t| t.ty()).map(|t| t.syntax().text().to_string()).unwrap_or_else(|| "()".to_owned()),
-    );
+    let unsupported = || {
+        SmRefusal::unsupported(
+            func.name().map(|n| n.text().to_string()).unwrap_or_default(),
+            func.ret_type()
+                .and_then(|t| t.ty())
+                .map(|t| t.syntax().text().to_string())
+                .unwrap_or_else(|| "()".to_owned()),
+        )
+    };
     if body.syntax().descendants().any(|node| node.ancestors().nth(128).is_some()) {
         return Err(unsupported());
     }
     let cfg = lower_fn_to_cfg(source, func, &body, fn_sigs, name_prefix).ok_or_else(unsupported)?;
-    let unsupported_params = func.param_list().is_some_and(|p| {
-        p.self_param().is_some() || p.params().count() != cfg.params.len()
-    });
+    let unsupported_params =
+        func.param_list().is_some_and(|p| p.self_param().is_some() || p.params().count() != cfg.params.len());
     // The generated items declare only the allocator lifetime. A source
     // generic would be unbound, and a local named alloc would shadow the grant.
-    let shadows_generated = func.syntax().descendants().filter_map(ast::IdentPat::cast)
-        .any(|pat| pat.name().is_some_and(|name| {
+    let shadows_generated = func.syntax().descendants().filter_map(ast::IdentPat::cast).any(|pat| {
+        pat.name().is_some_and(|name| {
             let text = name.text();
             let ident = text.trim_start_matches("r#");
             (alloc_mode == SmAllocMode::ExplicitAlloc && ident == "alloc")
                 || matches!(ident, "__res" | "__effect")
                 || ident.starts_with("__for_item_")
                 || ident.starts_with("__for_items_")
-        }));
-    if unsupported_params || func.generic_param_list().is_some() || shadows_generated || !supported_effects(&body, &cfg) {
+        })
+    });
+    if unsupported_params || func.generic_param_list().is_some() || shadows_generated || !supported_effects(&body, &cfg)
+    {
         return Err(SmRefusal::unsupported(cfg.fn_name, cfg.return_type));
     }
     if let Some(open) = open_block_reached(&cfg) {
@@ -257,8 +277,8 @@ fn compile_fn_with_context(
         }
     }
 
-    let sans_io_code = emit_sans_io_machine(&cfg, &liveness, &effect_kinds, alloc_mode, &loops)
-        .ok_or_else(unsupported)?;
+    let sans_io_code =
+        emit_sans_io_machine(&cfg, &liveness, &effect_kinds, alloc_mode, &loops).ok_or_else(unsupported)?;
     let runtime_driver_code = emit_runtime_driver(&cfg, &effect_kinds, alloc_mode).ok_or_else(unsupported)?;
     let sim_test_code = emit_sim_test(&cfg, &effect_kinds, alloc_mode);
     for code in [&sans_io_code, &runtime_driver_code, &sim_test_code] {
@@ -309,11 +329,7 @@ pub fn to_pascal_case(s: &str) -> String {
     if out.starts_with(|c: char| c.is_ascii_digit()) {
         out.insert_str(0, "N");
     }
-    if out.is_empty() {
-        "Machine".to_owned()
-    } else {
-        out
-    }
+    if out.is_empty() { "Machine".to_owned() } else { out }
 }
 
 #[cfg(test)]
@@ -331,7 +347,8 @@ fn log(live: &str, dead: &str) {
 "###;
         let machines = with alloc = blaze_own::testing::heap().alloc() {
             compile_file_functions(source, None)
-        }.expect("lift log");
+        }
+        .expect("lift log");
         let machine = machines.iter().next().expect("log");
         let saved = &machine.liveness.saved_at_suspend;
         assert_eq!(saved.get(&0).expect("before format"), &vec!["live".to_owned()]);

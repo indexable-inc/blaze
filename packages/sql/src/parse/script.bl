@@ -17,42 +17,21 @@ use alloc::vec::Vec;
 use core::alloc::Allocator;
 
 use super::{
-    ADD, MAX_DEPTH, MAX_STATEMENTS, NEG, NOT, Node, OR, Parsed, Parser, SyntaxError,
-    SyntaxErrorKind, TEXT_MOST, cover, error,
+    ADD, MAX_DEPTH, MAX_STATEMENTS, NEG, NOT, Node, OR, Parsed, Parser, SyntaxError, SyntaxErrorKind, TEXT_MOST, cover,
+    error,
 };
 use crate::ast::{CallArgs, ExprKind, Name, ResultColumn, Span, UnaryOp};
 use crate::lex::{Keyword, Lexer, Punct, Tok};
 use crate::query::{
-    Aggregate, Analytic, Bound, Constraint, Core, Cte, Frame, FrameUnits, FromItem, GroupBy, Join,
-    JoinKind, Order, Query, SetExpr, SetOp, Statement, TypeName, Window, With,
+    Aggregate, Analytic, Bound, Constraint, Core, Cte, Frame, FrameUnits, FromItem, GroupBy, Join, JoinKind, Order,
+    Query, SetExpr, SetOp, Statement, TypeName, Window, With,
 };
 
 /// Words of the query grammar that are names to the lexer and are never an implicit alias:
 /// after a table or a result column, each starts the next clause or join.
 const CONTEXTUAL: [&str; 24] = [
-    "with",
-    "recursive",
-    "union",
-    "except",
-    "intersect",
-    "all",
-    "qualify",
-    "window",
-    "using",
-    "asof",
-    "cross",
-    "full",
-    "right",
-    "natural",
-    "lateral",
-    "positional",
-    "semi",
-    "anti",
-    "filter",
-    "over",
-    "partition",
-    "rows",
-    "range",
+    "with", "recursive", "union", "except", "intersect", "all", "qualify", "window", "using", "asof", "cross", "full",
+    "right", "natural", "lateral", "positional", "semi", "anti", "filter", "over", "partition", "rows", "range",
     "exclude",
 ];
 
@@ -83,10 +62,7 @@ pub fn parse_script<'s, A: Allocator + Copy>(
 
 /// Parses `text` as exactly one statement of the query grammar, with at most one `;` after it.
 #[blaze::limit(alloc, block, suspend, positions, state)]
-pub fn parse_query<'s, A: Allocator + Copy>(
-    text: &'s str,
-    alloc: A,
-) -> Result<Statement<'s, A>, SyntaxError<'s>> {
+pub fn parse_query<'s, A: Allocator + Copy>(text: &'s str, alloc: A) -> Result<Statement<'s, A>, SyntaxError<'s>> {
     let mut parser = Parser::for_queries(text, alloc)?;
     let statement = parser.query_statement()?;
     parser.end()?;
@@ -96,10 +72,7 @@ pub fn parse_query<'s, A: Allocator + Copy>(
 impl<'s, A: Allocator + Copy> Parser<'s, A> {
     fn for_queries(text: &'s str, alloc: A) -> Parsed<'s, Parser<'s, A>> {
         if text.len() > TEXT_MOST {
-            return Err(error(
-                SyntaxErrorKind::TextTooLong { bytes: text.len() },
-                Span { start: 0, end: 0 },
-            ));
+            return Err(error(SyntaxErrorKind::TextTooLong { bytes: text.len() }, Span { start: 0, end: 0 }));
         }
         let mut lex = Lexer::for_queries(text);
         let tok = lex.next_token()?;
@@ -330,16 +303,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         };
         let having = self.clause(Keyword::Having)?;
         let qualify = if self.eat_word("qualify")?.is_some() { Some(self.top()?) } else { None };
-        Ok(Core {
-            distinct,
-            columns,
-            from,
-            filter,
-            group_by,
-            having,
-            qualify,
-            span: self.since(start),
-        })
+        Ok(Core { distinct, columns, from, filter, group_by, having, qualify, span: self.since(start) })
     }
 
     /// `*`, `t.*`, or an expression with an optional alias, `as` or not.
@@ -495,12 +459,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         Ok((query, below))
     }
 
-    fn analytic(
-        &self,
-        analytic: Analytic<'s, A>,
-        span: Span,
-        below: u32,
-    ) -> Parsed<'s, Node<'s, A>> {
+    fn analytic(&self, analytic: Analytic<'s, A>, span: Span, below: u32) -> Parsed<'s, Node<'s, A>> {
         self.node(ExprKind::Analytic(Box::new_in(analytic, self.alloc)), span, below)
     }
 
@@ -622,11 +581,8 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         } else {
             Vec::new_in(self.alloc)
         };
-        let mut close =
-            self.expect_punct(Punct::RParen, "`,`, `order by` or `)` in the arguments of a call")?;
-        let filter = if self.at_word("filter")
-            && matches!(self.peek()?.tok, Tok::Punct(Punct::LParen))
-        {
+        let mut close = self.expect_punct(Punct::RParen, "`,`, `order by` or `)` in the arguments of a call")?;
+        let filter = if self.at_word("filter") && matches!(self.peek()?.tok, Tok::Punct(Punct::LParen)) {
             self.bump()?;
             self.bump()?;
             self.expect_keyword(Keyword::Where, "`where` in `filter (..)`")?;
@@ -717,11 +673,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
     }
 
     /// `left [not] in (query)`, from the `(`.
-    pub(super) fn in_query(
-        &mut self,
-        left: Node<'s, A>,
-        negated: bool,
-    ) -> Parsed<'s, Node<'s, A>> {
+    pub(super) fn in_query(&mut self, left: Node<'s, A>, negated: bool) -> Parsed<'s, Node<'s, A>> {
         self.bump()?;
         let (query, below) = self.expression_query()?;
         let close = self.expect_punct(Punct::RParen, "`)` to close the `in` query")?;

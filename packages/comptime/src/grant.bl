@@ -123,8 +123,10 @@ pub struct OutputCaps {
 }
 
 impl OutputCaps {
-    pub const MACRO: OutputCaps = OutputCaps { most_out: 1 << 28, most_log: 64 << 10, most_files: 0, most_file_bytes: 0 };
-    pub const SCRIPT: OutputCaps = OutputCaps { most_out: 16 << 20, most_log: 64 << 10, most_files: 4096, most_file_bytes: 64 << 20 };
+    pub const MACRO: OutputCaps =
+        OutputCaps { most_out: 1 << 28, most_log: 64 << 10, most_files: 0, most_file_bytes: 0 };
+    pub const SCRIPT: OutputCaps =
+        OutputCaps { most_out: 16 << 20, most_log: 64 << 10, most_files: 4096, most_file_bytes: 64 << 20 };
 }
 
 /// What the run is.
@@ -305,7 +307,14 @@ mod tests {
         let roots = Roots::new(&[]).unwrap();
         let mounts = Mounts::new(&[Mount { spelling: b"/out", root: RootId(0) }], None, &larger).unwrap();
         let result = Grants::proc_macro(ProcMacroOpts {
-            key: CallKey([0; 32]), name: b"m", input: b"", attr: None, roots, mounts, env: &[], ..
+            key: CallKey([0; 32]),
+            name: b"m",
+            input: b"",
+            attr: None,
+            roots,
+            mounts,
+            env: &[],
+            ..
         });
         assert_eq!(result, Err(GrantsError::NoMountRoot { at: 0, root: RootId(0) }));
     }

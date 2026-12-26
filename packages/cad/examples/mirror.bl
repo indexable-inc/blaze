@@ -29,29 +29,11 @@ use blaze_math::{Aabb3, Vec3};
 
 const MATERIALS: [Material<'static>; 3] = [
     // 0: Warm beveled oak frame
-    Material {
-        name: "oak_frame",
-        base_colour: [0.38, 0.22, 0.10, 1.0],
-        metallic: 0.0,
-        roughness: 0.55,
-        ..
-    },
+    Material { name: "oak_frame", base_colour: [0.38, 0.22, 0.10, 1.0], metallic: 0.0, roughness: 0.55, .. },
     // 1: Brushed backing / silvered mirror panel
-    Material {
-        name: "mirror_panel",
-        base_colour: [0.76, 0.80, 0.84, 1.0],
-        metallic: 0.85,
-        roughness: 0.14,
-        ..
-    },
+    Material { name: "mirror_panel", base_colour: [0.76, 0.80, 0.84, 1.0], metallic: 0.85, roughness: 0.14, .. },
     // 2: Machined hardwood/aluminum French cleats
-    Material {
-        name: "french_cleat",
-        base_colour: [0.56, 0.52, 0.44, 1.0],
-        metallic: 0.20,
-        roughness: 0.48,
-        ..
-    },
+    Material { name: "french_cleat", base_colour: [0.56, 0.52, 0.44, 1.0], metallic: 0.20, roughness: 0.48, .. },
 ];
 
 fn box_region([x0, y0, z0]: [f64; 3], [x1, y1, z1]: [f64; 3]) -> FeatureRegion {
@@ -63,7 +45,12 @@ fn box_region([x0, y0, z0]: [f64; 3], [x1, y1, z1]: [f64; 3]) -> FeatureRegion {
 
 /// Build a 45° French cleat rail along X (`width × depth × height`), beveled on its top-rear
 /// mating face (`+Y / +Z`) with two countersunk mounting holes along Y.
-fn make_french_cleat(g: &mut Graph<'_, blaze_own::planted::NoPlant>, width_mm: f64, depth_mm: f64, height_mm: f64) -> Result<Solid<Bound>, String> {
+fn make_french_cleat(
+    g: &mut Graph<'_, blaze_own::planted::NoPlant>,
+    width_mm: f64,
+    depth_mm: f64,
+    height_mm: f64,
+) -> Result<Solid<Bound>, String> {
     let raw = g
         .cuboid(BoxOpts { size: mm3(width_mm, depth_mm, height_mm), .. })
         .map_err(|err| format!("cleat body: {err:?}"))?;
@@ -100,8 +87,7 @@ fn make_french_cleat(g: &mut Graph<'_, blaze_own::planted::NoPlant>, width_mm: f
 
 fn main() -> Result<(), String> {
     let out_dir = PathBuf::from(std::env::args_os().nth(1).unwrap_or_else(|| "target/mirror".into()));
-    std::fs::create_dir_all(&out_dir)
-        .map_err(|err| format!("create output dir: {err}"))?;
+    std::fs::create_dir_all(&out_dir).map_err(|err| format!("create output dir: {err}"))?;
 
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
@@ -124,12 +110,12 @@ fn main() -> Result<(), String> {
         .graph()
         .place(rabbet_cut, Placement::shift(Length::ZERO, Length::mm(12.0), Length::ZERO))
         .map_err(|err| format!("place rabbet: {err:?}"))?;
-    let frame_hollow = model.graph().difference(frame_outer, window_cut)
-        .map_err(|err| format!("hollow frame: {err:?}"))?;
-    let frame_solid = model.graph().difference(frame_hollow, rabbet_cut)
-        .map_err(|err| format!("rabbet frame: {err:?}"))?;
-    let (frame_id, _) = model.add(PartOpts { solid: frame_solid, name: "frame" })
-        .map_err(|err| format!("add frame: {err:?}"))?;
+    let frame_hollow =
+        model.graph().difference(frame_outer, window_cut).map_err(|err| format!("hollow frame: {err:?}"))?;
+    let frame_solid =
+        model.graph().difference(frame_hollow, rabbet_cut).map_err(|err| format!("rabbet frame: {err:?}"))?;
+    let (frame_id, _) =
+        model.add(PartOpts { solid: frame_solid, name: "frame" }).map_err(|err| format!("add frame: {err:?}"))?;
     model.set_material(frame_id, MaterialRole(0)).map_err(|err| format!("frame mat: {err:?}"))?;
 
     // Mark the front outer top bevel edge of the frame as a critical Bevel feature.
@@ -189,14 +175,18 @@ fn main() -> Result<(), String> {
             .place(slot, Placement::shift(Length::mm(kx), Length::ZERO, Length::mm(kz + 10.0)))
             .map_err(|err| format!("place keyhole slot: {err:?}"))?;
         let keyhole = model.graph().union(bore, slot).map_err(|err| format!("keyhole shape: {err:?}"))?;
-        panel_solid = model.graph().difference(panel_solid, keyhole)
-            .map_err(|err| format!("cut keyhole: {err:?}"))?.weaken::<Bound>();
+        panel_solid = model
+            .graph()
+            .difference(panel_solid, keyhole)
+            .map_err(|err| format!("cut keyhole: {err:?}"))?
+            .weaken::<Bound>();
     }
     let panel_placed = model
         .graph()
         .place(panel_solid, Placement::shift(Length::ZERO, Length::mm(8.0), Length::ZERO))
         .map_err(|err| format!("place panel: {err:?}"))?;
-    let (panel_id, _) = model.add(PartOpts { solid: panel_placed, name: "mirror_panel" })
+    let (panel_id, _) = model
+        .add(PartOpts { solid: panel_placed, name: "mirror_panel" })
         .map_err(|err| format!("add mirror panel: {err:?}"))?;
     model.set_material(panel_id, MaterialRole(1)).map_err(|err| format!("panel mat: {err:?}"))?;
 
@@ -223,7 +213,8 @@ fn main() -> Result<(), String> {
         .graph()
         .place(cleat_raw, Placement::shift(Length::ZERO, Length::mm(28.0), Length::mm(260.0)))
         .map_err(|err| format!("place upper cleat: {err:?}"))?;
-    let (cleat_top_id, _) = model.add(PartOpts { solid: cleat_top, name: "cleat_upper" })
+    let (cleat_top_id, _) = model
+        .add(PartOpts { solid: cleat_top, name: "cleat_upper" })
         .map_err(|err| format!("add cleat_upper: {err:?}"))?;
     model.set_material(cleat_top_id, MaterialRole(2)).map_err(|err| format!("cleat mat: {err:?}"))?;
     model
@@ -245,7 +236,8 @@ fn main() -> Result<(), String> {
         .graph()
         .place(cleat_raw, Placement::shift(Length::ZERO, Length::mm(28.0), Length::mm(-260.0)))
         .map_err(|err| format!("place lower cleat: {err:?}"))?;
-    let (cleat_bot_id, _) = model.add(PartOpts { solid: cleat_bot, name: "cleat_lower" })
+    let (cleat_bot_id, _) = model
+        .add(PartOpts { solid: cleat_bot, name: "cleat_lower" })
         .map_err(|err| format!("add cleat_lower: {err:?}"))?;
     model.set_material(cleat_bot_id, MaterialRole(2)).map_err(|err| format!("cleat mat: {err:?}"))?;
 
@@ -315,8 +307,7 @@ fn main() -> Result<(), String> {
         .preview(&MATERIALS, front_view, MeshPictureOpts { alloc, scratch: alloc, supersample: 2, .. })
         .map_err(|err| format!("render front: {err:?}"))?;
     let png = pic_front.png(png_opts).map_err(|err| format!("encode mirror_front.png: {err:?}"))?;
-    std::fs::write(out_dir.join("mirror_front.png"), png.as_slice())
-        .map_err(|err| format!("write front: {err}"))?;
+    std::fs::write(out_dir.join("mirror_front.png"), png.as_slice()).map_err(|err| format!("write front: {err}"))?;
 
     let pic_back_fid = asset
         .preview_fidelity(&MATERIALS, back_view, MeshPictureOpts { alloc, scratch: alloc, supersample: 2, .. })

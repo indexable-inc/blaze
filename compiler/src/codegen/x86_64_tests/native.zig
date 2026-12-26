@@ -220,7 +220,27 @@ test "x86 parallel layout preserves function order and fuses single-use comparis
         try expect(p.word_idx >= c.fn_byte_offsets.items[i]);
         try expect(p.word_idx + 4 <= c.fn_byte_offsets.items[i + 1]);
     }
-    try expect(has(c.functionBytes(loop), "\x4c\x39\xd0\x0f\x84"));
+    const loop_bytes = c.functionBytes(loop);
+    const decoder = @import("../x86_64/regalloc_decode.zig").Decoder{ .code = loop_bytes };
+    const no_reg = @import("../regalloc_check.zig").NO;
+    var fused_cmp = false;
+    var saw_test = false;
+    var pos: u32 = 0;
+    while (pos < loop_bytes.len) {
+        const step = decoder.decode(pos).?;
+        if (step.kind == .op and step.flags_out and step.rd == no_reg) {
+            // `test r, r` decodes with `order == .none` and `b != NO`; fused `cmp` has `.compare` or `b == NO`.
+            if (step.order == .none and step.b != no_reg) saw_test = true;
+            if ((step.order == .compare or step.b == no_reg) and step.next < loop_bytes.len) {
+                const next = decoder.decode(step.next).?;
+                if (next.kind == .cond and next.flags_in) fused_cmp = true;
+            }
+        }
+        pos = step.next;
+    }
+    try expect(fused_cmp and !saw_test);
+    // Direct ALU + rematerialized constants keep the whole loop well under the old rax/r10-staged size.
+    try expect(loop_bytes.len <= 64);
 }
 
 const JitArena = @import("../jit.zig").JitArena;

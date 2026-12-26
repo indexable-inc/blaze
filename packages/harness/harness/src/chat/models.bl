@@ -42,8 +42,16 @@ impl Cache {
                 Err(e) => {
                     let aside = path.with_extension(format!("cbor.corrupt-{}", super::now_ms()));
                     match std::fs::rename(&path, &aside) {
-                        Ok(()) => eprintln!("models cache {}: {e:#}; moved to {}, starting with no models listed", path.display(), aside.display()),
-                        Err(r) => eprintln!("models cache {}: {e:#}; moving it to {} failed too ({r})", path.display(), aside.display()),
+                        Ok(()) => eprintln!(
+                            "models cache {}: {e:#}; moved to {}, starting with no models listed",
+                            path.display(),
+                            aside.display()
+                        ),
+                        Err(r) => eprintln!(
+                            "models cache {}: {e:#}; moving it to {} failed too ({r})",
+                            path.display(),
+                            aside.display()
+                        ),
                     }
                     ByKind::new_in(a)
                 }
@@ -81,7 +89,8 @@ impl Cache {
 fn same(x: &[ModelChoice], y: &[ModelChoice]) -> bool {
     x.len() == y.len()
         && x.iter().zip(y).all(|(m, n)| {
-            (&m.id, &m.model, &m.name, &m.about, &m.efforts, &m.effort) == (&n.id, &n.model, &n.name, &n.about, &n.efforts, &n.effort)
+            (&m.id, &m.model, &m.name, &m.about, &m.efforts, &m.effort)
+                == (&n.id, &n.model, &n.name, &n.about, &n.efforts, &n.effort)
         })
 }
 
@@ -151,17 +160,25 @@ pub fn check(kind: &str, model: Option<&str>, effort: Option<&str>) -> Result<()
     let all = snapshot();
     let Some(list) = all.get(kind) else {
         if effort.is_some() {
-            return Err(Error::msg(format!("{kind} has listed no models, so effort {effort:?} is not known to be one it takes")));
+            return Err(Error::msg(format!(
+                "{kind} has listed no models, so effort {effort:?} is not known to be one it takes"
+            )));
         }
         return Ok(());
     };
     let ids = || list.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", ");
     let entry = match model {
-        Some(m) => Some(list.iter().find(|c| c.is(m)).ok_or_else(|| Error::msg(format!("{kind} does not offer model {m:?} (it lists {})", ids())))?),
+        Some(m) => Some(
+            list.iter()
+                .find(|c| c.is(m))
+                .ok_or_else(|| Error::msg(format!("{kind} does not offer model {m:?} (it lists {})", ids())))?,
+        ),
         None => None,
     };
     if let Some(e) = effort {
-        let Some(c) = entry else { return Err(Error::msg(format!("effort {e:?} for {kind} names no model, so it is not known to take it"))) };
+        let Some(c) = entry else {
+            return Err(Error::msg(format!("effort {e:?} for {kind} names no model, so it is not known to take it")))
+        };
         if !c.efforts.iter().any(|x| x == e) {
             return Err(Error::msg(format!("{kind}'s {} takes efforts {:?}, not {e:?}", c.id, c.efforts)));
         }
@@ -213,7 +230,10 @@ mod tests {
     }
 
     fn opus() -> Vec<ModelChoice> {
-        vec![choice("opus", "claude-opus-5-5", "Opus 5.5", &["low", "high"], None), choice("haiku", "claude-haiku-5", "Haiku 5", &[], None)]
+        vec![
+            choice("opus", "claude-opus-5-5", "Opus 5.5", &["low", "high"], None),
+            choice("haiku", "claude-haiku-5", "Haiku 5", &[], None),
+        ]
     }
 
     /// persisted-state-round-trips: what a daemon learned, a fresh daemon restores equal, and its file is byte for byte
@@ -230,7 +250,10 @@ mod tests {
         let back = Cache::restore(path.clone(), h());
         let (kept, restored) = (c.snapshot(), back.snapshot());
         assert_eq!(restored.len(), kept.len());
-        assert!(kept.iter().all(|(k, l)| restored.get(k.as_str()).is_some_and(|r| same(r.as_slice(), l.as_slice()))), "restored equal");
+        assert!(
+            kept.iter().all(|(k, l)| restored.get(k.as_str()).is_some_and(|r| same(r.as_slice(), l.as_slice()))),
+            "restored equal"
+        );
         let bytes = std::fs::read(&path)?;
         assert_eq!(bytes, encode(&restored, h()).as_slice(), "the file is the restored lists' encoding");
         let fresh = d.join("fresh.cbor");

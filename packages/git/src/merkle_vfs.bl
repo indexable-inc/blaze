@@ -20,9 +20,8 @@ use crate::{
     guarded::{Guarded, Scratch, Text, guard},
     merge::{BlobMerge, ConflictKind, MergeOpts, copy_bytes, merge_blobs},
     merkle::{
-        B3CommitInput, B3Id, B3TreeBuildEntry, B3TreeEntry, DualId, DualObjectStore, MAX_TREE_ENTRIES,
-        already_stored, empty_tree_b3, read_verified_b3,
-        empty_tree_dual, encode_b3_tree_into_planted, tree_name_valid,
+        B3CommitInput, B3Id, B3TreeBuildEntry, B3TreeEntry, DualId, DualObjectStore, MAX_TREE_ENTRIES, already_stored,
+        empty_tree_b3, empty_tree_dual, encode_b3_tree_into_planted, read_verified_b3, tree_name_valid,
     },
     plant::GitEnginePlant,
     slab::{MAX_OBJECT_BYTES, SlabPayload},
@@ -102,7 +101,8 @@ impl Eq for MerkleMergeConflict<'_> {}
 
 impl fmt::Debug for MerkleMergeConflict<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("MerkleMergeConflict")
+        formatter
+            .debug_struct("MerkleMergeConflict")
             .field("path", &self.path())
             .field("kind", &self.kind)
             .field("base", &self.base)
@@ -235,11 +235,7 @@ fn load_tree_entries<'a>(
     }
     let mut buf = Scratch::new();
     let Some(view) = store.read_tree_b3_into(&tree_b3, &mut buf)? else {
-        return Err(VfsError::Io(GitError {
-            file: GitFile::MerkleTree,
-            at: 0,
-            kind: ErrorKind::Missing,
-        }));
+        return Err(VfsError::Io(GitError { file: GitFile::MerkleTree, at: 0, kind: ErrorKind::Missing }));
     };
     out.reserve(crate::index32(view.len()).min(65_536));
     let mut child_buf = Scratch::new();
@@ -253,11 +249,7 @@ fn load_tree_entries<'a>(
             } else if let Some(sub_view) = store.read_tree_b3_into(&e.child_b3, &mut child_buf)? {
                 (sub_view.subtree_files(), sub_view.subtree_bytes())
             } else {
-                return Err(VfsError::Io(GitError {
-                    file: GitFile::MerkleTree,
-                    at: 0,
-                    kind: ErrorKind::Missing,
-                }));
+                return Err(VfsError::Io(GitError { file: GitFile::MerkleTree, at: 0, kind: ErrorKind::Missing }));
             }
         } else if e.mode == 0o160000 {
             (1, 0)
@@ -278,9 +270,7 @@ fn load_tree_entries<'a>(
     }
     // Native and Git tree hashes cover edges, not the cached subtree counters.
     if totals != (view.subtree_files(), view.subtree_bytes()) {
-        return Err(VfsError::Io(GitError {
-            file: GitFile::MerkleTree, at: 0, kind: ErrorKind::ChecksumMismatch,
-        }));
+        return Err(VfsError::Io(GitError { file: GitFile::MerkleTree, at: 0, kind: ErrorKind::ChecksumMismatch }));
     }
     Ok(out)
 }
@@ -395,11 +385,7 @@ impl MerkleVfs {
                         subtree_bytes: sub_bytes,
                     }));
                 } else {
-                    let size = if mode == 0o160000 {
-                        0
-                    } else {
-                        store.blob_len_b3(&b3).ok_or_else(missing_object)?
-                    };
+                    let size = if mode == 0o160000 { 0 } else { store.blob_len_b3(&b3).ok_or_else(missing_object)? };
                     return Ok(Some(MerkleVfsEntry {
                         name,
                         mode,
@@ -470,7 +456,9 @@ impl MerkleVfs {
         let depth = if dir.is_empty() { 0 } else { dir.split('/').count() };
         for i in 0..view.len() {
             let e = view.entry(i)?;
-            if depth >= crate::MAX_PATH_DEPTH || dir.len() + usize::from(depth != 0) + e.name.len() > crate::MAX_PATH_BYTES {
+            if depth >= crate::MAX_PATH_DEPTH
+                || dir.len() + usize::from(depth != 0) + e.name.len() > crate::MAX_PATH_BYTES
+            {
                 return Err(VfsError::NameTooLong);
             }
             verify_child(store, e)?;
@@ -484,7 +472,8 @@ impl MerkleVfs {
                     return Err(missing_object());
                 }
             } else {
-                let sz = if e.mode == 0o160000 { 0 } else { store.blob_len_b3(&e.child_b3).ok_or_else(missing_object)? };
+                let sz =
+                    if e.mode == 0o160000 { 0 } else { store.blob_len_b3(&e.child_b3).ok_or_else(missing_object)? };
                 (sz, 1, sz)
             };
             out.push(MerkleVfsEntry {
@@ -791,11 +780,8 @@ impl MerkleVfs {
     /// Emits standard 512-byte ustar headers (regular files, executable bits, symlinks,
     /// directories), 512-byte-padded file bodies, and the standard 1024-byte EOF trailer.
     /// Returns the number of archive entries written.
-    pub fn export_tar<'a>(
-        store: &impl DualObjectStore<'a>,
-        root: B3Id,
-        out: &mut CapVec<u8>,
-    ) -> Result<u32, VfsError> using alloc: Alloc<'a> {
+    pub fn export_tar<'a>(store: &impl DualObjectStore<'a>, root: B3Id, out: &mut CapVec<u8>) -> Result<u32, VfsError>
+    using alloc: Alloc<'a> {
         out.clear();
         let mut count = 0u32;
         export_tar_rec(store, root, "", 0, out, &mut count)?;
@@ -872,19 +858,8 @@ pub struct VfsTx<'a> {
 
 impl<'a> VfsTx<'a> {
     /// Begins a new linear VFS transaction rooted at `(base_commit, base_tree)` on `head_ref`.
-    pub fn begin(
-        base_commit: DualId,
-        base_tree: DualId,
-        head_ref: &str,
-        alloc: Alloc<'a>,
-    ) -> VfsTx<'a> {
-        VfsTx {
-            base_commit,
-            base_tree,
-            staged_tree: base_tree,
-            head_ref: Text::from_str_in(head_ref, alloc),
-            edits: 0,
-        }
+    pub fn begin(base_commit: DualId, base_tree: DualId, head_ref: &str, alloc: Alloc<'a>) -> VfsTx<'a> {
+        VfsTx { base_commit, base_tree, staged_tree: base_tree, head_ref: Text::from_str_in(head_ref, alloc), edits: 0 }
     }
 
     /// Resumes a persisted in-progress transaction (e.g. across CLI `bgit tx write` / `bgit tx commit` steps).
@@ -896,13 +871,7 @@ impl<'a> VfsTx<'a> {
         edits: u32,
         alloc: Alloc<'a>,
     ) -> VfsTx<'a> {
-        VfsTx {
-            base_commit,
-            base_tree,
-            staged_tree,
-            head_ref: Text::from_str_in(head_ref, alloc),
-            edits,
-        }
+        VfsTx { base_commit, base_tree, staged_tree, head_ref: Text::from_str_in(head_ref, alloc), edits }
     }
 
     #[inline]
@@ -1014,9 +983,7 @@ impl<'a> VfsTx<'a> {
             return Err(VfsError::Inval);
         }
         if self.staged_tree.sha1 != tree_sha1(store, self.staged_tree.b3)? {
-            return Err(VfsError::Io(GitError {
-                file: GitFile::MerkleTree, at: 0, kind: ErrorKind::ChecksumMismatch,
-            }));
+            return Err(VfsError::Io(GitError { file: GitFile::MerkleTree, at: 0, kind: ErrorKind::ChecksumMismatch }));
         }
         let clean_tree = MerkleVfs::prune_empty_dirs(store, self.staged_tree.b3, alloc)?;
         let parent_arr: [DualId; 1];
@@ -1027,15 +994,7 @@ impl<'a> VfsTx<'a> {
             &parent_arr
         };
         let commit = with alloc = alloc {
-            write_signed_or_unsigned_commit(
-                store,
-                clean_tree,
-                parents,
-                author,
-                committer,
-                message,
-                signing_key,
-            )
+            write_signed_or_unsigned_commit(store, clean_tree, parents, author, committer, message, signing_key)
         }?;
         Ok(CommittedTx {
             commit,
@@ -1072,7 +1031,9 @@ fn write_signed_or_unsigned_commit<'a>(
     for p in parents {
         if !already_stored(store, *p)? {
             return Err(VfsError::Io(GitError {
-                file: GitFile::CommitObject(p.sha1), at: 0, kind: ErrorKind::ObjectMissing(p.sha1),
+                file: GitFile::CommitObject(p.sha1),
+                at: 0,
+                kind: ErrorKind::ObjectMissing(p.sha1),
             }));
         }
         parent_sha1s.push(p.sha1);
@@ -1084,14 +1045,12 @@ fn write_signed_or_unsigned_commit<'a>(
     let mut signed_commit = Scratch::new();
     let final_body: &[u8] = if let Some(key) = signing_key {
         sign_git_commit_ssh(&raw_commit, key, &mut signed_commit).map_err(|error| match error {
-            SshKeyError::Allocation(why) => VfsError::Io(GitError::allocation(
-                GitFile::CommitObject(tree.sha1), 0, why,
-            )),
-            SshKeyError::Encoding(_) | SshKeyError::Malformed => VfsError::Io(GitError {
-                file: GitFile::CommitObject(tree.sha1),
-                at: 0,
-                kind: ErrorKind::Malformed,
-            }),
+            SshKeyError::Allocation(why) => {
+                VfsError::Io(GitError::allocation(GitFile::CommitObject(tree.sha1), 0, why))
+            }
+            SshKeyError::Encoding(_) | SshKeyError::Malformed => {
+                VfsError::Io(GitError { file: GitFile::CommitObject(tree.sha1), at: 0, kind: ErrorKind::Malformed })
+            }
             SshKeyError::EncryptedPassphraseRequired
             | SshKeyError::HardwareKeyRequiresTouch
             | SshKeyError::UnsupportedAlgorithm
@@ -1102,11 +1061,7 @@ fn write_signed_or_unsigned_commit<'a>(
         &raw_commit
     };
 
-    let input = B3CommitInput {
-        tree_b3: tree.b3,
-        parent_b3s: &parent_b3s,
-        raw_git_commit: final_body,
-    };
+    let input = B3CommitInput { tree_b3: tree.b3, parent_b3s: &parent_b3s, raw_git_commit: final_body };
     Ok(store.write_commit(&input, alloc)?)
 }
 
@@ -1163,15 +1118,15 @@ fn insert_rec_planted<'a, P: Planted<GitEnginePlant>>(
         }
         if !replaced {
             with alloc = alloc {
-            let name = copy_bytes(comp);
-            entries.push(OwnedB3Entry {
-                mode: leaf.mode,
-                name,
-                child_b3: leaf.child_b3,
-                child_sha1: leaf.child_sha1,
-                subtree_files: leaf.subtree_files,
-                subtree_bytes: leaf.subtree_bytes,
-            });
+                let name = copy_bytes(comp);
+                entries.push(OwnedB3Entry {
+                    mode: leaf.mode,
+                    name,
+                    child_b3: leaf.child_b3,
+                    child_sha1: leaf.child_sha1,
+                    subtree_files: leaf.subtree_files,
+                    subtree_bytes: leaf.subtree_bytes,
+                });
             }
         }
         return (with alloc = alloc { write_owned_tree_planted(store, &entries, old_sha1, plant) });
@@ -1184,21 +1139,14 @@ fn insert_rec_planted<'a, P: Planted<GitEnginePlant>>(
         Some(_) => return Err(VfsError::NotDir),
         None => empty_tree_b3(),
     };
-    let new_child = insert_rec_planted(
-        store,
-        child_root,
-        tail,
-        leaf,
-        replace_subtree,
-        alloc,
-        plant,
-    )?;
+    let new_child = insert_rec_planted(store, child_root, tail, leaf, replace_subtree, alloc, plant)?;
     let mut sub_buf = with alloc = alloc { Scratch::new() };
-    let (sub_files, sub_bytes) = if let Some(sv) = (with alloc = alloc { store.read_tree_b3_into(&new_child.b3, &mut sub_buf) })? {
-        (sv.subtree_files(), sv.subtree_bytes())
-    } else {
-        return Err(missing_object());
-    };
+    let (sub_files, sub_bytes) =
+        if let Some(sv) = (with alloc = alloc { store.read_tree_b3_into(&new_child.b3, &mut sub_buf) })? {
+            (sv.subtree_files(), sv.subtree_bytes())
+        } else {
+            return Err(missing_object());
+        };
     match existing {
         Some(entry) => {
             entry.child_b3 = new_child.b3;
@@ -1208,15 +1156,15 @@ fn insert_rec_planted<'a, P: Planted<GitEnginePlant>>(
         }
         None => {
             with alloc = alloc {
-            let name = copy_bytes(comp);
-            entries.push(OwnedB3Entry {
-                mode: 0o040000,
-                name,
-                child_b3: new_child.b3,
-                child_sha1: new_child.sha1,
-                subtree_files: sub_files,
-                subtree_bytes: sub_bytes,
-            });
+                let name = copy_bytes(comp);
+                entries.push(OwnedB3Entry {
+                    mode: 0o040000,
+                    name,
+                    child_b3: new_child.b3,
+                    child_sha1: new_child.sha1,
+                    subtree_files: sub_files,
+                    subtree_bytes: sub_bytes,
+                });
             }
         }
     }
@@ -1235,9 +1183,8 @@ fn remove_rec<'a>(
     }
     let mut entries = (with alloc = alloc { load_tree_entries(store, cur_tree) })?;
     let (name, tail) = parts.split_first().ok_or(VfsError::Inval)?;
-    let (idx, entry) = entries.iter_mut().enumerate()
-        .find(|(_, e)| e.name.as_slice() == name.as_bytes())
-        .ok_or(VfsError::NoEnt)?;
+    let (idx, entry) =
+        entries.iter_mut().enumerate().find(|(_, e)| e.name.as_slice() == name.as_bytes()).ok_or(VfsError::NoEnt)?;
 
     if tail.is_empty() {
         if entry.is_dir() && entry.subtree_files > 0 && !recursive {
@@ -1251,11 +1198,12 @@ fn remove_rec<'a>(
         match remove_rec(store, entry.child_b3, tail, recursive, alloc)? {
             Some(new_child) => {
                 let mut sub_buf = with alloc = alloc { Scratch::new() };
-                let (sf, sb) = if let Some(sv) = (with alloc = alloc { store.read_tree_b3_into(&new_child.b3, &mut sub_buf) })? {
-                    (sv.subtree_files(), sv.subtree_bytes())
-                } else {
-                    return Err(missing_object());
-                };
+                let (sf, sb) =
+                    if let Some(sv) = (with alloc = alloc { store.read_tree_b3_into(&new_child.b3, &mut sub_buf) })? {
+                        (sv.subtree_files(), sv.subtree_bytes())
+                    } else {
+                        return Err(missing_object());
+                    };
                 entry.child_b3 = new_child.b3;
                 entry.child_sha1 = new_child.sha1;
                 entry.subtree_files = sf;
@@ -1337,9 +1285,7 @@ fn prune_empty_rec<'a>(
     Ok(Some(dual))
 }
 
-fn join_rel_path<'a>(prefix: &str, name: &[u8]) -> Result<Guarded<'a, CapString>, VfsError>
-    using alloc: Alloc<'a>
-{
+fn join_rel_path<'a>(prefix: &str, name: &[u8]) -> Result<Guarded<'a, CapString>, VfsError> using alloc: Alloc<'a> {
     let name_str = crate::vfs::component_str(name)?;
     let len = prefix.len() + usize::from(!prefix.is_empty()) + name_str.len();
     if len > crate::MAX_PATH_BYTES {
@@ -1458,11 +1404,8 @@ fn diff_trees_rec<'a, P: Planted<GitEnginePlant>>(
     Ok(())
 }
 
-fn read_blob_into<'a>(
-    store: &impl DualObjectStore<'a>,
-    id: &B3Id,
-    out: &mut CapVec<u8>,
-) -> Result<(), VfsError> using alloc: Alloc<'a> {
+fn read_blob_into<'a>(store: &impl DualObjectStore<'a>, id: &B3Id, out: &mut CapVec<u8>) -> Result<(), VfsError>
+using alloc: Alloc<'a> {
     // A missing object may leave the previous file's bytes in the scratch buffer.
     out.clear();
     let kind = match store.read_canonical_into(id, out)? {
@@ -1562,9 +1505,7 @@ fn merge_trees_rec<'a>(
         }
 
         let path = join_rel_path(prefix, name_sl)?;
-        let stage = |e: Option<&OwnedB3Entry<'a>>| {
-            e.map(|x| (x.mode, DualId { b3: x.child_b3, sha1: x.child_sha1 }))
-        };
+        let stage = |e: Option<&OwnedB3Entry<'a>>| e.map(|x| (x.mode, DualId { b3: x.child_b3, sha1: x.child_sha1 }));
 
         let any_dir = [base_entry, oe, te].iter().any(|x| x.is_some_and(|e| e.is_dir()));
         let any_non_dir = [base_entry, oe, te].iter().any(|x| x.is_some_and(|e| !e.is_dir()));
@@ -1605,13 +1546,8 @@ fn merge_trees_rec<'a>(
             continue;
         }
 
-        let conflict = |kind| MerkleMergeConflict {
-            path,
-            kind,
-            base: stage(base_entry),
-            ours: stage(oe),
-            theirs: stage(te),
-        };
+        let conflict =
+            |kind| MerkleMergeConflict { path, kind, base: stage(base_entry), ours: stage(oe), theirs: stage(te) };
         if any_dir && any_non_dir {
             conflicts.push(conflict(ConflictKind::DirectoryFile));
             if let Some(keep) = oe.or(te) {
@@ -1675,8 +1611,7 @@ fn merge_trees_rec<'a>(
                     subtree_bytes: crate::offset(merged.len()),
                 });
             }
-            (None, None, Some(_)) | (None, Some(_), None)
-            | (Some(_), None, None) | (None, None, None) => {}
+            (None, None, Some(_)) | (None, Some(_), None) | (Some(_), None, None) | (None, None, None) => {}
         }
     }
 
@@ -1804,8 +1739,7 @@ fn write_ustar_header(
         (b"".as_slice(), path)
     } else {
         let (_, before_last) = path.split_last().ok_or(VfsError::NameTooLong)?;
-        let pos = before_last.iter().take(156).rposition(|&b| b == b'/')
-            .ok_or(VfsError::NameTooLong)?;
+        let pos = before_last.iter().take(156).rposition(|&b| b == b'/').ok_or(VfsError::NameTooLong)?;
         (path.get(..pos).ok_or(VfsError::NameTooLong)?, path.get(pos + 1..).ok_or(VfsError::NameTooLong)?)
     };
     if name.len() > 100 || linkname.len() > 100 {

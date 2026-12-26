@@ -19,11 +19,7 @@ use crate::rewrite::RewriteContext;
 use crate::shape::Shape;
 use crate::utils::rewrite_ident;
 
-pub(crate) fn format_header(
-    context: &RewriteContext<'_>,
-    shape: Shape,
-    parts: Vec<HeaderPart<'_>>,
-) -> String {
+pub(crate) fn format_header(context: &RewriteContext<'_>, shape: Shape, parts: Vec<HeaderPart<'_>>) -> String {
     debug!(?parts, "format_header");
     let shape = shape.infinite_width();
 
@@ -45,15 +41,8 @@ pub(crate) fn format_header(
             // them. Revisit this once we have a strategy for properly dealing with them.
             format!("{result}{comments_snippet}{}", part.snippet)
         } else {
-            combine_strs_with_missing_comments(
-                context,
-                &result,
-                &part.snippet,
-                comments_span,
-                shape,
-                true,
-            )
-            .unwrap_or_else(|_| format!("{} {}", result, part.snippet))
+            combine_strs_with_missing_comments(context, &result, &part.snippet, comments_span, shape, true)
+                .unwrap_or_else(|_| format!("{} {}", result, part.snippet))
         };
         debug!(?result);
         span = part.span;
@@ -71,10 +60,7 @@ pub(crate) struct HeaderPart<'a> {
 
 impl<'a> HeaderPart<'a> {
     pub(crate) fn new(snippet: impl Into<Cow<'a, str>>, span: Span) -> Self {
-        Self {
-            snippet: snippet.into(),
-            span,
-        }
+        Self { snippet: snippet.into(), span }
     }
 
     pub(crate) fn ident(context: &'a RewriteContext<'_>, ident: Ident) -> Self {
@@ -87,10 +73,8 @@ impl<'a> HeaderPart<'a> {
             ast::VisibilityKind::Inherited => Cow::from(""),
             ast::VisibilityKind::Restricted { ref path, .. } => {
                 let ast::Path { ref segments, .. } = **path;
-                let segments_iter = segments
-                    .iter()
-                    .skip(usize::from(path.is_global()))
-                    .map(|seg| rewrite_ident(context, seg.ident));
+                let segments_iter =
+                    segments.iter().skip(usize::from(path.is_global())).map(|seg| rewrite_ident(context, seg.ident));
                 let is_keyword = |s: &str| s == "crate" || s == "self" || s == "super";
                 let path = segments_iter.collect::<Vec<_>>().join("::");
                 let in_str = if is_keyword(&path) { "" } else { "in " };

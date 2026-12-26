@@ -22,15 +22,11 @@ use blaze_int::{idx, len32};
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
-use crate::report::{
-    and_all, failed_report, format_counterexample, lookup_bv, seal_and_audit_bv_proof,
-};
+use crate::report::{and_all, failed_report, format_counterexample, lookup_bv, seal_and_audit_bv_proof};
 
 use crate::guarded::{Guarded, format_scratch, guard};
 
-use crate::bv_lrat::{
-    BvBinOp, BvBuilder, BvCmp, BvId, BvOpts, BvVerdict, prove_bv,
-};
+use crate::bv_lrat::{BvBinOp, BvBuilder, BvCmp, BvId, BvOpts, BvVerdict, prove_bv};
 use crate::pcc::VerifiedArtifact;
 
 // =================================================================================================
@@ -54,10 +50,7 @@ struct BaseArray<'a> {
 }
 
 // Bind the element's allocator lifetime in the teardown callback as well.
-type BaseArrays<'a> = LinearGuard<
-    (Vec<BaseArray<'a>>, Alloc<'a>),
-    for<'b> fn((Vec<BaseArray<'b>>, Alloc<'b>)),
->;
+type BaseArrays<'a> = LinearGuard<(Vec<BaseArray<'a>>, Alloc<'a>), for<'b> fn((Vec<BaseArray<'b>>, Alloc<'b>))>;
 
 fn release_bases<'a>(#[blaze::consumes] (bases, alloc): (Vec<BaseArray<'a>>, Alloc<'a>)) {
     bases.drop_with(alloc);
@@ -188,8 +181,9 @@ impl<'a> ArrayTheory<'a> {
             return (0, 0);
         };
         match node {
-            ArrayNode::Base { idx_width, elem_width, .. }
-            | ArrayNode::Store { idx_width, elem_width, .. } => (idx_width, elem_width),
+            ArrayNode::Base { idx_width, elem_width, .. } | ArrayNode::Store { idx_width, elem_width, .. } => {
+                (idx_width, elem_width)
+            }
         }
     }
 
@@ -209,10 +203,7 @@ impl<'a> ArrayTheory<'a> {
         let Ok(read_ordinal) = len32(base.reads.len()) else {
             return bv.invalid_term();
         };
-        let var_name = format_scratch(
-            self.alloc,
-            format_args!("{}__read_{}", base.name.as_str(), read_ordinal),
-        );
+        let var_name = format_scratch(self.alloc, format_args!("{}__read_{}", base.name.as_str(), read_ordinal));
         let fresh_val = bv.add_bv_var(var_name.as_str(), base.elem_width);
 
         for &(prev_idx, prev_val) in base.reads.as_slice() {
@@ -260,13 +251,7 @@ pub struct MemoryArrayReport<'a> {
 // Internal Helpers
 // =================================================================================================
 
-fn swap_array(
-    arrs: &mut ArrayTheory<'_>,
-    bv: &mut BvBuilder<'_>,
-    arr: ArrId,
-    i: BvId,
-    j: BvId,
-) -> ArrId {
+fn swap_array(arrs: &mut ArrayTheory<'_>, bv: &mut BvBuilder<'_>, arr: ArrId, i: BvId, j: BvId) -> ArrId {
     let vi = arrs.select(bv, arr, i);
     let vj = arrs.select(bv, arr, j);
     let after_i = arrs.store(arr, i, vj);
@@ -564,15 +549,10 @@ pub fn verify_planted_oob_control<'a>() -> MemoryArrayReport<'a> using alloc: Al
         BvVerdict::BudgetExceeded { conflicts } => failed_report(
             NAME,
             MemoryArrayKind::PlantedOobControl,
-            format_scratch(
-                alloc,
-                format_args!("planted OOB control exceeded budget ({conflicts} conflicts)"),
-            ),
+            format_scratch(alloc, format_args!("planted OOB control exceeded budget ({conflicts} conflicts)")),
             None,
         ),
-        BvVerdict::Refused { reason } => {
-            failed_report(NAME, MemoryArrayKind::PlantedOobControl, reason, None)
-        }
+        BvVerdict::Refused { reason } => failed_report(NAME, MemoryArrayKind::PlantedOobControl, reason, None),
     }
 }
 
@@ -582,9 +562,7 @@ pub fn verify_planted_oob_control<'a>() -> MemoryArrayReport<'a> using alloc: Al
 
 /// Execute all 4 `QF_ABV` memory/array proofs and the planted out-of-bounds off-by-one control,
 /// returning a structured [`MemoryArrayReport`] for each item.
-pub fn verify_memory_and_array_suite<'a>() -> Guarded<'a, Vec<MemoryArrayReport<'a>>>
-    using alloc: Alloc<'a>
-{
+pub fn verify_memory_and_array_suite<'a>() -> Guarded<'a, Vec<MemoryArrayReport<'a>>> using alloc: Alloc<'a> {
     let mut reports = guard(Vec::with_capacity(5), alloc);
     reports.get_mut().push(prove_mccarthy_read_over_write());
     reports.get_mut().push(prove_swap_involution_with_aliasing());
@@ -603,9 +581,7 @@ mod tests {
     use blaze_own::Alloc;
 
     use crate::bv_lrat::{BvBuilder, BvCmp, BvOpts, BvVerdict, prove_bv};
-    use crate::memory_and_array_proofs::{
-        ArrayTheory, MemoryArrayKind, verify_memory_and_array_suite,
-    };
+    use crate::memory_and_array_proofs::{ArrayTheory, MemoryArrayKind, verify_memory_and_array_suite};
     use crate::pcc::{EffectManifest, verify_pcc_wire};
 
     fn test_alloc() -> Alloc<'static> {
@@ -623,12 +599,7 @@ mod tests {
         let mut control_count = 0usize;
 
         for report in reports.as_slice() {
-            assert!(
-                report.passed,
-                "memory/array proof `{}` failed: {}",
-                report.name.as_str(),
-                report.summary.as_str()
-            );
+            assert!(report.passed, "memory/array proof `{}` failed: {}", report.name.as_str(), report.summary.as_str());
 
             if report.kind == MemoryArrayKind::PlantedOobControl {
                 control_count += 1;
@@ -649,20 +620,15 @@ mod tests {
                 );
             } else {
                 positive_count += 1;
-                let verified = report
-                    .verified
-                    .as_ref()
-                    .expect("positive QF_ABV proof must mint a VerifiedArtifact");
+                let verified = report.verified.as_ref().expect("positive QF_ABV proof must mint a VerifiedArtifact");
                 assert_eq!(verified.item(), report.name.as_str());
                 assert!(
                     verified.checked_steps() >= 1,
                     "positive QF_ABV proof `{}` must record verified LRAT steps",
                     report.name.as_str()
                 );
-                let wire = report
-                    .pcc_wire
-                    .as_ref()
-                    .expect("positive QF_ABV proof must carry a BLAZE-PCC-V1 wire envelope");
+                let wire =
+                    report.pcc_wire.as_ref().expect("positive QF_ABV proof must carry a BLAZE-PCC-V1 wire envelope");
                 let rechecked = verify_pcc_wire(wire.as_str(), &manifest, alloc)
                     .expect("BLAZE-PCC-V1 wire envelope must pass fresh zero-trust audit");
                 assert_eq!(rechecked.item(), report.name.as_str());

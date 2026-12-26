@@ -174,11 +174,8 @@ pub fn decode(input: &[u8], out: &mut Vec<u8>) -> Result<(), super::Halt> using 
 }
 
 /// Count and validate every symbol, retaining only the prefix within the caller's budget.
-pub(super) fn decode_bounded(
-    input: &[u8],
-    out: &mut Vec<u8>,
-    budget: u64,
-) -> Result<u64, super::Halt> using alloc: Alloc<'_> {
+pub(super) fn decode_bounded(input: &[u8], out: &mut Vec<u8>, budget: u64) -> Result<u64, super::Halt>
+using alloc: Alloc<'_> {
     let mut decoded = 0u64;
     let mut acc: u64 = 0;
     let mut bits: u32 = 0;

@@ -1,6 +1,40 @@
 //! The sky and the reflection map share one cloud field and sun direction.
 //! Keep the map linear. Only the screen pass applies the display curve.
 
+// Centre texels stay 24 m wide. Compress each axis of the 192-square
+// shadow field towards its edge to cover the whole visible ocean.
+const SHADOW_RADIUS: f32 = 2304.0;
+const COMPRESSION: f32 = 0.90;
+
+pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    writeln!(out, "const shadowRadius: f32 = {};", SHADOW_RADIUS)?;
+    writeln!(out, "const shadowCompression: f32 = {};", COMPRESSION)
+}
+
+test shadow_projection_preserves_deck_resolution_and_reaches_the_horizon {
+    let step = SHADOW_RADIUS * gpu::volume::compress_distance(2.0 / 192.0, -COMPRESSION);
+    assert!(step >= 24.0 && step < 25.0);
+    let mut previous = -1.0;
+    for metres in [-21000.0, -4100.0, -10.0, 0.0, 10.0, 4100.0, 21000.0] {
+        let x = gpu::volume::compress_distance(metres / SHADOW_RADIUS, COMPRESSION);
+        assert!(x > previous && x < 1.0);
+        assert!((SHADOW_RADIUS * gpu::volume::compress_distance(x, -COMPRESSION) - metres).abs() < 0.05);
+        previous = x;
+    }
+}
+
+test cloud_shader_uses_one_volume_library_with_a_fixed_ray_budget {
+    let mut out = std::string::String::new();
+    crate::wgsl(mut out).unwrap();
+    assert_eq!(out.matches("fn compress_distance(").count(), 1);
+    assert_eq!(out.matches("fn filter_width(").count(), 1);
+    assert!(out.contains("max(filter_width("));
+    assert!(out.contains("densityAt(column,point,h,storm,lod,(hi-lo)*inverseDepth)"));
+    assert!(out.contains("compress_distance(axis.x,-shadowCompression)"));
+    assert!(out.contains("compress_distance(axis.x,shadowCompression)"));
+    assert!(out.contains("let steps = select(8,14,fine>.5);"));
+}
+
 pub const SOURCE: &str = r#"
 fn rnd(p: vec2f) -> f32 {
     let a = fract(p * vec2f(.1031, .1030));
@@ -38,6 +72,7 @@ fn edge(d: vec2f) -> vec3f {
 const bankHeight = 920.;
 const bankTop = 1.68;
 const bankScale = .046;
+const baseSlope = 2.7;
 const earthRadius = 6371000.;
 
 fn cloudBillow(uv: vec2f, count: f32) -> f32 {
@@ -83,21 +118,26 @@ fn cloudBillow(uv: vec2f, count: f32) -> f32 {
 // A cone towards the sun sees only this low-frequency envelope.
 fn cloudEnvelope(q: vec4f, h: f32, storm: f32) -> f32 {
     let top = (q.r-.36)/.56+storm*.48-h;
-    let floorGap = (h-.061)*2.7+.14*(q.g-.53);
+    let floorGap = (h-.061)*baseSlope+.14*(q.g-.53);
     return min(top,floorGap);
 }
 
-fn densityAt(q: vec4f, p: vec2f, h: f32, storm: f32, lod: f32) -> f32 {
+fn densityAt(q: vec4f, p: vec2f, h: f32, storm: f32, lod: f32, dh: f32) -> f32 {
     let gap = cloudEnvelope(q,h,storm);
-    let width = .060+.026*lod;
+    // Filter both across the footprint and along the segment. The
+    // base crosses 2.7 density units per unit height. A transition
+    // narrower than a segment reveals the separate distance shells.
+    let slope = mix(baseSlope,1.,smoothstep(.07,.21,h));
+    let width = max(filter_width(lod,.060,.026),.72*dh*slope);
     let ceiling = 1.-smoothstep(.89,1.,h);
     // The secondary field cannot move a sample by more than .20.
     // Cells wholly inside or outside the cloud need no second fetch.
     if abs(gap)>width+.20 { return select(0.,ceiling,gap>0.); }
-    // An integer rotation and scale keep the second section seamless
-    // under a whole-tile translation, even at the top of a column.
-    let xy = vec2f(p.x-p.y,p.x+p.y)+h*vec2f(.032,-.041);
-    let curl = textureSampleLevel(weatherMap,tileSampler,xy,lod+.25);
+    // Keep the folds smaller than the lobes and the shear within a
+    // single lobe. Integer coefficients preserve both tile seams.
+    let xy = vec2f(2.*p.x-p.y,p.x+2.*p.y)+h*vec2f(.009,-.012);
+    // The rotated second section stretches lengths by sqrt(5).
+    let curl = textureSampleLevel(weatherMap,tileSampler,xy,lod+1.161);
     let erosion = .25*(curl.g-.53)+.12*(q.g-.53);
     return smoothstep(-width,width,gap+erosion)*ceiling;
 }
@@ -112,7 +152,6 @@ fn cloudOcclusion(p: vec2f, h: f32, storm: f32, lod: f32) -> f32 {
 // All rays share the same slanted cloud columns. The sea plane is the
 // reference for the low-resolution map of transmitted direct sunlight.
 const shear = vec2f(.004,.002);
-const shadowSpan = 4608.;
 fn weatherOrigin() -> vec2f {
     return vec2f(.12,.15)+.00125*u.time*vec2f(.61,-.82)+u.run*(bankScale/bankHeight);
 }
@@ -132,23 +171,33 @@ fn cloudStep(dir: vec2f, distance: vec2f) -> vec2f {
     let distance = cloudShell(u.S.z);
     let slope = u.S.xy*(bankScale*distance.x);
     let stepXY = cloudStep(u.S.xy,distance);
-    let origin = weatherOrigin()+slope+(q.v-.5)*(shadowSpan*bankScale/bankHeight);
+    let axis = q.v*2.-1.;
+    let offset = vec2f(compress_distance(axis.x,-shadowCompression),compress_distance(axis.y,-shadowCompression));
+    let origin = weatherOrigin()+slope+offset*(shadowRadius*bankScale/bankHeight);
+    // Widen the filter with the projected area of one shadow texel.
+    // Otherwise the far corners sparkle as small clouds cross them.
+    let span = vec2f(dpdx(origin.x),dpdy(origin.y))*vec2f(textureDimensions(weatherMap));
+    let lod = max(1.2,.5*log2(abs(span.x*span.y)));
     let storm = smoothstep(.54,1.,u.gale);
     var mass = 0.;
     for (var j=0; j<8; j++) {
         let h = (f32(j)+.5)*.125;
         let point = origin+h*stepXY;
-        let column = textureSampleLevel(weatherMap,tileSampler,point,1.2);
-        mass += densityAt(column,point,h,storm,1.2);
+        let column = textureSampleLevel(weatherMap,tileSampler,point,lod);
+        mass += densityAt(column,point,h,storm,lod,.125);
     }
     let beam = transmittance(mass*(.4275/(u.S.z+.19)));
     return vec4f(beam,0.,0.,1.);
 }
 @group(0) @binding(21) var sunMap: texture_2d<f32>;
-fn sunAt(p: vec3f) -> vec3f {
-    let uv = .5+(p.xy-p.z*u.S.xy/max(.25,u.S.z))/shadowSpan;
+fn sunTransmission(p: vec3f) -> f32 {
+    let axis = (p.xy-p.z*u.S.xy/max(.25,u.S.z))/shadowRadius;
+    let uv = .5+.5*vec2f(compress_distance(axis.x,shadowCompression),compress_distance(axis.y,shadowCompression));
     let beam = textureSampleLevel(sunMap,smoothSampler,saturate(uv),0.).r;
-    return sunColor()*mix(.28,1.,beam);
+    return mix(.28,1.,beam);
+}
+fn sunAt(p: vec3f) -> vec3f {
+    return sunColor()*sunTransmission(p);
 }
 
 fn sky(d: vec3f, fine: f32) -> vec3f {
@@ -215,7 +264,7 @@ fn sky(d: vec3f, fine: f32) -> vec3f {
             let h = (.5*(lo+hi)-distance.x)*inverseDepth;
             let point = origin+h*stepXY;
             let column = textureSampleLevel(weatherMap,tileSampler,point,lod);
-            let density = densityAt(column,point,h,storm,lod);
+            let density = densityAt(column,point,h,storm,lod,(hi-lo)*inverseDepth);
             if density<.003 { continue; }
             // Aperture grows with the distance travelled towards the
             // sun, independently of the view ray's slant through the bank.

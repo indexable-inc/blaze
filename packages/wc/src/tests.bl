@@ -48,8 +48,22 @@ fn counts_a_text() {
 #[test]
 fn every_piece_size_gives_the_same_counts() {
     let words: [&[u8]; 16] = [
-        b"a", b"word", b" ", b"\n", b"\t", b"\r\n", b"\x0b", b"\0", "é".as_bytes(), "日本".as_bytes(),
-        "\u{3000}".as_bytes(), "\u{a0}".as_bytes(), "\u{2003}".as_bytes(), "🦀".as_bytes(), b"\xE2\x80", b"\xFF\x80",
+        b"a",
+        b"word",
+        b" ",
+        b"\n",
+        b"\t",
+        b"\r\n",
+        b"\x0b",
+        b"\0",
+        "é".as_bytes(),
+        "日本".as_bytes(),
+        "\u{3000}".as_bytes(),
+        "\u{a0}".as_bytes(),
+        "\u{2003}".as_bytes(),
+        "🦀".as_bytes(),
+        b"\xE2\x80",
+        b"\xFF\x80",
     ];
     let mut state = 88172645463325252u64;
     for round in (0..300).chain([20_000, 20_001]) {
@@ -72,7 +86,10 @@ fn every_piece_size_gives_the_same_counts() {
 #[test]
 fn bytes_are_characters_in_the_c_locale() {
     let mut counter = Counter::new(Want::ALL, .Bytes);
-    let counts = { counter.feed("é b\u{a0}c".as_bytes()); counter.end(b"") };
+    let counts = {
+        counter.feed("é b\u{a0}c".as_bytes());
+        counter.end(b"")
+    };
     assert_eq!((counts.words, counts.chars, counts.width), (3, 7, 3));
 }
 

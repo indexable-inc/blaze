@@ -169,12 +169,9 @@ impl Texture2d {
             return Vec4::splat(0.0);
         }
         let (w, h, data) = self.mip_slice(level);
-        let (Ok(width), Ok(height), Ok(x), Ok(y)) = (
-            usize::try_from(w),
-            usize::try_from(h),
-            usize::try_from(at.x),
-            usize::try_from(at.y),
-        ) else {
+        let (Ok(width), Ok(height), Ok(x), Ok(y)) =
+            (usize::try_from(w), usize::try_from(h), usize::try_from(at.x), usize::try_from(at.y))
+        else {
             return Vec4::splat(0.0);
         };
         if x >= width || y >= height {

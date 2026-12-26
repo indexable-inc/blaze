@@ -34,7 +34,9 @@ fn main() -> ExitCode {
                 let Some(count) = count else { return usage("--threads needs a number from 1") };
                 threads = count;
             }
-            Some(option) if option.len() > 1 && option.starts_with('-') => return usage(&format!("unknown option {option}")),
+            Some(option) if option.len() > 1 && option.starts_with('-') => {
+                return usage(&format!("unknown option {option}"))
+            }
             Some(_) | None if file.is_some() => return usage("more than one file"),
             Some(_) | None => file = Some(move arg),
         }

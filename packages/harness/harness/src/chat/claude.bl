@@ -41,7 +41,9 @@ fn image_block(path: &str, remaining: &mut u64, a: H) -> Value {
         base64(&bytes).map(|data| (media, data))
     });
     match image {
-        Ok((media, data)) => value!(in a; {"type": "image", "source": {"type": "base64", "media_type": media, "data": data}}),
+        Ok((media, data)) => {
+            value!(in a; {"type": "image", "source": {"type": "base64", "media_type": media, "data": data}})
+        }
         Err(e) => value!(in a; {"type": "text", "text": format!("[the picture at {path} could not be sent: {e}]")}),
     }
 }
@@ -59,8 +61,15 @@ fn base64(bytes: &[u8]) -> Result<String, String> {
 }
 
 /// What `claude` needs, before the profile's flags, to speak stream-json on stdin and stdout.
-pub const ARGS: &[&str] =
-    &["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"];
+pub const ARGS: &[&str] = &[
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+];
 
 pub struct Claude {
     /// What the lines it writes are built in.
@@ -170,20 +179,25 @@ impl Claude {
     /// The answer to a control request of ours, as events in `a`.
     fn answered(&mut self, r: J<'_>, a: H) -> Vec<Body> {
         let Some(what) = r.k("request_id").str().and_then(|id| self.asked.remove(id)) else { return vec![] };
-        let refused = (!r.k("subtype").is("success")).then(|| r.k("error").str().map_or_else(|| r.text(a), str::to_owned));
+        let refused =
+            (!r.k("subtype").is("success")).then(|| r.k("error").str().map_or_else(|| r.text(a), str::to_owned));
         let resp = r.k("response");
         match (what, refused) {
             (Asked::Interrupt, None) => vec![],
             (Asked::Interrupt, Some(e)) => vec![error(&format!("claude refused the interrupt: {e}"), a)],
             (Asked::ListModels, Some(e)) => {
-                vec![error(&format!("claude refused list_models, so its picker offers the models the last claude listed: {e}"), a)]
+                vec![error(
+                    &format!("claude refused list_models, so its picker offers the models the last claude listed: {e}"),
+                    a,
+                )]
             }
             (Asked::ListModels, None) => {
                 let mut out = vec![Body::Models { models: models(resp, a) }];
                 // Claude says the model it runs only in its init, which waits for the first message: until then it is
                 // what its own list resolves the launch's model to.
                 let wanted = self.launched.clone().unwrap_or_else(|| "default".to_owned());
-                let resolved = resp.k("models").items().find(|m| m.k("value").is(&wanted) || m.k("resolvedModel").is(&wanted));
+                let resolved =
+                    resp.k("models").items().find(|m| m.k("value").is(&wanted) || m.k("resolvedModel").is(&wanted));
                 if self.model.is_empty() {
                     if let Some(r) = resolved.and_then(|m| m.k("resolvedModel").str()).filter(|r| !r.is_empty()) {
                         self.model = r.to_owned();
@@ -197,14 +211,19 @@ impl Claude {
                 self.model = resp.k("model").str().filter(|r| !r.is_empty()).unwrap_or(&m).to_owned();
                 vec![self.session(a)]
             }
-            (Asked::Effort(l), Some(e)) => vec![error(&format!("claude refused effort {l} (apply_flag_settings): {e}"), a)],
+            (Asked::Effort(l), Some(e)) => {
+                vec![error(&format!("claude refused effort {l} (apply_flag_settings): {e}"), a)]
+            }
             (Asked::Effort(l), None) => {
                 let line = self.ask(value!(in a; {"subtype": "get_settings"}), Asked::ReadEffort(l));
                 self.out.push(line);
                 vec![]
             }
             (Asked::ReadEffort(l), Some(e)) => {
-                vec![error(&format!("claude took effort {l} but refused get_settings, so it is not known to run with it: {e}"), a)]
+                vec![error(
+                    &format!("claude took effort {l} but refused get_settings, so it is not known to run with it: {e}"),
+                    a,
+                )]
             }
             (Asked::ReadEffort(l), None) => match resp.k("effective").k("effortLevel").str() {
                 Some(now) if now == l => {
@@ -213,11 +232,21 @@ impl Claude {
                 }
                 now => {
                     let now = now.unwrap_or("none");
-                    vec![error(&format!("claude took effort {l} (apply_flag_settings) but its settings say it runs with {now}"), a)]
+                    vec![error(
+                        &format!(
+                            "claude took effort {l} (apply_flag_settings) but its settings say it runs with {now}"
+                        ),
+                        a,
+                    )]
                 }
             },
             (Asked::ContextUsage { used, window, last }, None) => {
-                vec![Body::Context(ContextUse { used, window, last: Some(last), parts: context::claude_parts(resp, a) })]
+                vec![Body::Context(ContextUse {
+                    used,
+                    window,
+                    last: Some(last),
+                    parts: context::claude_parts(resp, a),
+                })]
             }
             // The meter still has the turn's exact figures; only the popover's parts are missing, and the error says so.
             (Asked::ContextUsage { used, window, last }, Some(e)) => vec![
@@ -246,7 +275,10 @@ impl Claude {
                     }
                     "tool_use" => {
                         let block = b.k("id").str().unwrap_or("").to_owned();
-                        let ev = Body::ToolStart { block: proto::text(&block, a), name: tool_name(b.k("name").str().unwrap_or(""), a) };
+                        let ev = Body::ToolStart {
+                            block: proto::text(&block, a),
+                            name: tool_name(b.k("name").str().unwrap_or(""), a),
+                        };
                         self.at.insert(i, block);
                         vec![ev]
                     }
@@ -365,7 +397,8 @@ impl Claude {
         }
         // The `context` event comes with claude's answer to get_context_usage (its parts), a moment after the turn's end.
         if let Some((used, last)) = self.filled.take() {
-            let last = ContextCall { thinking: v.k("usage").k("output_tokens_details").k("thinking_tokens").u64(), ..last };
+            let last =
+                ContextCall { thinking: v.k("usage").k("output_tokens_details").k("thinking_tokens").u64(), ..last };
             let ask = value!(in a; {"subtype": "get_context_usage", "detail": "full"});
             let line = self.ask(ask, Asked::ContextUsage { used, window: window(v, &self.model), last });
             self.out.push(line);
@@ -410,7 +443,9 @@ fn models(answer: J<'_>, a: H) -> List<ModelChoice> {
         })
         .filter(|m| !m.id.is_empty())
         .collect();
-    let aliased = |m: &ModelChoice| m.id == "default" && all.iter().any(|o| o.id != "default" && !m.model.is_empty() && o.model == m.model);
+    let aliased = |m: &ModelChoice| {
+        m.id == "default" && all.iter().any(|o| o.id != "default" && !m.model.is_empty() && o.model == m.model)
+    };
     let mut kept = List::with_capacity_in(all.len().min(256) + OFFERED.len(), a);
     kept.extend(all.iter().filter(|m| !aliased(m)).cloned());
     for &(model, name, about) in OFFERED {
@@ -431,8 +466,7 @@ fn models(answer: J<'_>, a: H) -> List<ModelChoice> {
 /// Models the picker and `spawn` offer for claude whether or not this Claude Code lists them yet (model id, name, line):
 /// a model released after the installed Claude Code, which `set_model` and `--model` take by its full id all the same.
 /// Once Claude Code lists one itself, its own entry is the one kept; drop it from here then.
-const OFFERED: &[(&str, &str, &str)] =
-    &[("claude-fable-5-2", "Fable 5.2", "The most capable; the default")];
+const OFFERED: &[(&str, &str, &str)] = &[("claude-fable-5-2", "Fable 5.2", "The most capable; the default")];
 
 /// The context window a turn's `result` says its model has (den-claude's reading): `modelUsage[model].contextWindow`,
 /// else the widest window it names; 0 when it names none. What the turn filled is its last main-loop assistant message's
@@ -588,7 +622,10 @@ impl super::Adapter for Claude {
             lines.push(self.ask(value!(in a; {"subtype": "set_model", "model": m}), Asked::SetModel(m.to_owned())));
         }
         if let Some(e) = effort {
-            lines.push(self.ask(value!(in a; {"subtype": "apply_flag_settings", "settings": {"effortLevel": e}}), Asked::Effort(e.to_owned())));
+            lines.push(self.ask(
+                value!(in a; {"subtype": "apply_flag_settings", "settings": {"effortLevel": e}}),
+                Asked::Effort(e.to_owned()),
+            ));
         }
         Ok(lines)
     }
@@ -618,14 +655,21 @@ mod tests {
         let allowed = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1793884800,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.01,"resetsAt":1793884800,"status":"allowed"},"seven_day":{"utilization":0,"resetsAt":1794470400,"status":"allowed"}}},"uuid":"fc0a6cc1-c225-4c68-935e-0271756090f5","session_id":"fe41695e-d6e4-4b78-ab47-6e966dfd33f6"}"#;
         let out = Claude::blank(h()).events(allowed, h());
         let [Body::Plan { windows }] = out.as_slice() else { return Err("not one plan event") };
-        assert_eq!(windows.iter().map(|w| (w.name.as_str(), w.used, w.warn)).collect::<Vec<_>>(), [("5h", 0.01, false), ("week", 0.0, false)]);
+        assert_eq!(
+            windows.iter().map(|w| (w.name.as_str(), w.used, w.warn)).collect::<Vec<_>>(),
+            [("5h", 0.01, false), ("week", 0.0, false)]
+        );
         // Without windows, the one it is about; with no use named, nothing.
         let one = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1794253800,"rateLimitType":"five_hour","utilization":1.0}}"#;
         let out = Claude::blank(h()).events(one, h());
         let [Body::Plan { windows }] = out.as_slice() else { return Err("not one plan event") };
         let [window] = windows.as_slice() else { return Err("not one plan window") };
         assert_eq!((window.name.as_str(), window.limited, window.warn), ("5h", true, true));
-        assert!(Claude::blank(h()).events(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#, h()).is_empty());
+        assert!(
+            Claude::blank(h())
+                .events(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#, h())
+                .is_empty()
+        );
         assert_eq!(window_name("seven_day_opus"), "Opus week");
         Ok(())
     }

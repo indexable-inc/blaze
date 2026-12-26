@@ -16,7 +16,9 @@ use super::{Roster, SamplerError, SamplerRow, Stopped};
 
 fn linux(worker: u32, why: SampleError) -> SamplerError {
     match why {
-        SampleError::Call { call, errno } => SamplerError::Linux { worker, call, errno: errno.raw(), name: errno.name() },
+        SampleError::Call { call, errno } => {
+            SamplerError::Linux { worker, call, errno: errno.raw(), name: errno.name() }
+        }
         SampleError::Entered | SampleError::Full | SampleError::NotInstalled => SamplerError::Enter { worker },
         SampleError::NoStack => SamplerError::NoStack { worker },
     }

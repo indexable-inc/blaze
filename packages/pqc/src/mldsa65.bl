@@ -31,8 +31,8 @@ use core::fmt;
 use core::hint::black_box;
 
 use crate::ct::{Choice, ct_eq_bytes, zeroize_bytes};
-use crate::sha3::{Shake128, Shake256, shake256};
 use crate::ct_eq;
+use crate::sha3::{Shake128, Shake256, shake256};
 
 /// `ML-DSA-65` public key length in bytes (`32 + 6 * 320 = 1952`).
 pub const ML_DSA_65_PK_LEN: usize = 1952;
@@ -109,23 +109,15 @@ pub enum MlDsaError {
 impl fmt::Display for MlDsaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            MlDsaError::InvalidLength { expected, got } => write!(
-                f,
-                "blaze-pqc::mldsa65: invalid byte length (expected {expected}, got {got})"
-            ),
-            MlDsaError::InvalidSecretKey => {
-                f.write_str("blaze-pqc::mldsa65: secret key encoding is invalid")
+            MlDsaError::InvalidLength { expected, got } => {
+                write!(f, "blaze-pqc::mldsa65: invalid byte length (expected {expected}, got {got})")
             }
-            MlDsaError::ContextTooLong { len } => write!(
-                f,
-                "blaze-pqc::mldsa65: context length {len} exceeds FIPS 204 maximum of 255 bytes"
-            ),
-            MlDsaError::SigningFailed => {
-                f.write_str("blaze-pqc::mldsa65: signing rejection loop exhausted")
+            MlDsaError::InvalidSecretKey => f.write_str("blaze-pqc::mldsa65: secret key encoding is invalid"),
+            MlDsaError::ContextTooLong { len } => {
+                write!(f, "blaze-pqc::mldsa65: context length {len} exceeds FIPS 204 maximum of 255 bytes")
             }
-            MlDsaError::VerificationFailed => {
-                f.write_str("blaze-pqc::mldsa65: signature verification failed")
-            }
+            MlDsaError::SigningFailed => f.write_str("blaze-pqc::mldsa65: signing rejection loop exhausted"),
+            MlDsaError::VerificationFailed => f.write_str("blaze-pqc::mldsa65: signature verification failed"),
         }
     }
 }
@@ -161,11 +153,7 @@ const fn i32_to_u32_bits(x: i32) -> u32 {
 
 #[inline]
 const fn to_centered_const(r: u64) -> i32 {
-    if r > HALF_Q_U64 {
-        u64_low_i32(r) - Q
-    } else {
-        u64_low_i32(r)
-    }
+    if r > HALF_Q_U64 { u64_low_i32(r) - Q } else { u64_low_i32(r) }
 }
 
 const fn pow_mod_const(mut base: u64, mut exp: u32) -> u64 {
@@ -320,16 +308,8 @@ fn use_hint(h: u8, r: i32) -> i32 {
     let r0_pos = Choice::from_u32_nz(i32_to_u32_bits((-r0) >> 31));
     let up = (r1 + 1) & 15;
     let down = (r1 - 1) & 15;
-    let shifted = i32::from_le_bytes(
-        r0_pos
-            .select_u32(i32_to_u32_bits(up), i32_to_u32_bits(down))
-            .to_le_bytes(),
-    );
-    i32::from_le_bytes(
-        use_h
-            .select_u32(i32_to_u32_bits(shifted), i32_to_u32_bits(r1))
-            .to_le_bytes(),
-    )
+    let shifted = i32::from_le_bytes(r0_pos.select_u32(i32_to_u32_bits(up), i32_to_u32_bits(down)).to_le_bytes());
+    i32::from_le_bytes(use_h.select_u32(i32_to_u32_bits(shifted), i32_to_u32_bits(r1)).to_le_bytes())
 }
 
 // ---------------------------------------------------------------------------
@@ -647,13 +627,9 @@ fn pack_t1(poly: &Poly, out: &mut [u8]) {
         let mut src = [0i32; 4];
         src.copy_from_slice(chunk);
         let [c0, c1, c2, c3] = src.map(|c| i32_to_u32_bits(c) & 0x3ff);
-        dst.copy_from_slice(&[
-            c0,
-            (c0 >> 8) | (c1 << 2),
-            (c1 >> 6) | (c2 << 4),
-            (c2 >> 4) | (c3 << 6),
-            c3 >> 2,
-        ].map(u32_low_u8));
+        dst.copy_from_slice(
+            &[c0, (c0 >> 8) | (c1 << 2), (c1 >> 6) | (c2 << 4), (c2 >> 4) | (c3 << 6), c3 >> 2].map(u32_low_u8),
+        );
     }
 }
 
@@ -680,8 +656,7 @@ fn pack_t0(poly: &Poly, out: &mut [u8]) {
     for (chunk, dst) in poly.0.chunks_exact(8).zip(out.chunks_exact_mut(13)) {
         let mut src = [0i32; 8];
         src.copy_from_slice(chunk);
-        let [t0, t1, t2, t3, t4, t5, t6, t7] =
-            src.map(|c| i32_to_u32_bits(HALF_TWO_D - c) & 0x1fff);
+        let [t0, t1, t2, t3, t4, t5, t6, t7] = src.map(|c| i32_to_u32_bits(HALF_TWO_D - c) & 0x1fff);
 
         packed = [
             u32_low_u8(t0),
@@ -877,9 +852,7 @@ impl PartialEq for MlDsa65PublicKey {
 impl MlDsa65PublicKey {
     /// Decode the fixed-size wire representation, rejecting any other length.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlDsaError> {
-        let bytes = crate::wire_bytes(bytes, |expected, got| {
-            MlDsaError::InvalidLength { expected, got }
-        })?;
+        let bytes = crate::wire_bytes(bytes, |expected, got| MlDsaError::InvalidLength { expected, got })?;
         Ok(Self { bytes })
     }
 
@@ -891,12 +864,7 @@ impl MlDsa65PublicKey {
     }
 
     /// Verify a pure FIPS 204 `ML-DSA-65` signature over `(msg, ctx)` (`ctx.len() <= 255`).
-    pub fn verify(
-        &self,
-        msg: &[u8],
-        ctx: &[u8],
-        sig: &MlDsa65Signature,
-    ) -> Result<(), MlDsaError> {
+    pub fn verify(&self, msg: &[u8], ctx: &[u8], sig: &MlDsa65Signature) -> Result<(), MlDsaError> {
         ml_dsa_65_verify(self, msg, ctx, sig)
     }
 
@@ -918,10 +886,7 @@ impl MlDsa65SecretKey {
     /// (`<= 2 * eta`), the packed low bits `t0`, and `tr == SHAKE256(pk, 64)`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlDsaError> {
         let encoded: &[u8; ML_DSA_65_SK_LEN] =
-            bytes.try_into().map_err(|_| MlDsaError::InvalidLength {
-                expected: ML_DSA_65_SK_LEN,
-                got: bytes.len(),
-            })?;
+            bytes.try_into().map_err(|_| MlDsaError::InvalidLength { expected: ML_DSA_65_SK_LEN, got: bytes.len() })?;
         let eta_slice = encoded.get(S1_OFFSET..T0_OFFSET).ok_or(MlDsaError::InvalidSecretKey)?;
         // Even invalid nibbles decode into [-11, 4], within the NTT input bound.
         let eta_valid = validate_eta_packed_ct(eta_slice);
@@ -978,21 +943,12 @@ impl MlDsa65SecretKey {
     /// Sign `(msg, ctx)` using pure FIPS 204 `ML-DSA-65` (`ctx.len() <= 255`).
     /// Pass `rnd = &[0u8; 32]` for FIPS 204 deterministic mode or caller-supplied 32-byte entropy
     /// for hedged mode.
-    pub fn sign(
-        &self,
-        msg: &[u8],
-        ctx: &[u8],
-        rnd: &[u8; ML_DSA_65_RND_LEN],
-    ) -> Result<MlDsa65Signature, MlDsaError> {
+    pub fn sign(&self, msg: &[u8], ctx: &[u8], rnd: &[u8; ML_DSA_65_RND_LEN]) -> Result<MlDsa65Signature, MlDsaError> {
         ml_dsa_65_sign(self, msg, ctx, rnd)
     }
 
     /// Sign pre-formatted `msg` using FIPS 204 `ML-DSA.Sign_internal`.
-    pub fn sign_internal(
-        &self,
-        msg: &[u8],
-        rnd: &[u8; ML_DSA_65_RND_LEN],
-    ) -> Result<MlDsa65Signature, MlDsaError> {
+    pub fn sign_internal(&self, msg: &[u8], rnd: &[u8; ML_DSA_65_RND_LEN]) -> Result<MlDsa65Signature, MlDsaError> {
         ml_dsa_65_sign_internal(self, msg, rnd)
     }
 }
@@ -1019,10 +975,8 @@ impl MlDsa65Signature {
     /// Reject malformed hints and out-of-bound responses before exposing a signature.
     /// Authenticity still requires verification with the public key and message.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlDsaError> {
-        let bytes = bytes.try_into().map_err(|_| MlDsaError::InvalidLength {
-            expected: ML_DSA_65_SIG_LEN,
-            got: bytes.len(),
-        })?;
+        let bytes =
+            bytes.try_into().map_err(|_| MlDsaError::InvalidLength { expected: ML_DSA_65_SIG_LEN, got: bytes.len() })?;
         let sig = Self { bytes };
         sig.decode_response(&mut [Poly::ZERO; L])?;
         Ok(sig)
@@ -1088,10 +1042,7 @@ impl MlDsa65KeyPair {
 
 impl core::fmt::Debug for MlDsa65KeyPair {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("MlDsa65KeyPair")
-            .field("pk", &self.pk)
-            .field("sk", &"[REDACTED]")
-            .finish()
+        f.debug_struct("MlDsa65KeyPair").field("pk", &self.pk).field("sk", &"[REDACTED]").finish()
     }
 }
 
@@ -1318,12 +1269,8 @@ fn sign_internal_parts(
 
         // r0 = LowBits(w - INTT(c_hat * s2_hat))
         let mut r0_bad = Choice::FALSE;
-        for ((((cs2_i, wm_i), r0_i), w_i), s2_i) in cs2
-            .iter_mut()
-            .zip(w_minus_cs2.iter_mut())
-            .zip(r0.iter_mut())
-            .zip(w.iter())
-            .zip(s2_hat.iter())
+        for ((((cs2_i, wm_i), r0_i), w_i), s2_i) in
+            cs2.iter_mut().zip(w_minus_cs2.iter_mut()).zip(r0.iter_mut()).zip(w.iter()).zip(s2_hat.iter())
         {
             poly_pointwise_montgomery(&c_hat, s2_i, cs2_i);
             cs2_i.inv_ntt_from_mont();
@@ -1341,20 +1288,15 @@ fn sign_internal_parts(
         // distinguish which norm/hint bound rejected a candidate.
         let mut ct0_bad = Choice::FALSE;
         let mut hint_count = 0u32;
-        for (((ct0_i, t0_i), wm_i), h_i) in ct0
-            .iter_mut()
-            .zip(t0_hat.iter())
-            .zip(w_minus_cs2.iter())
-            .zip(hints.iter_mut())
+        for (((ct0_i, t0_i), wm_i), h_i) in
+            ct0.iter_mut().zip(t0_hat.iter()).zip(w_minus_cs2.iter()).zip(hints.iter_mut())
         {
             poly_pointwise_montgomery(&c_hat, t0_i, ct0_i);
             ct0_i.inv_ntt_from_mont();
             ct0_i.center_in_place();
             ct0_bad = ct0_bad.or(poly_check_norm_exceeded(ct0_i, GAMMA2));
 
-            for ((h_slot, &wm_coeff), &ct0_coeff) in
-                h_i.iter_mut().zip(wm_i.0.iter()).zip(ct0_i.0.iter())
-            {
+            for ((h_slot, &wm_coeff), &ct0_coeff) in h_i.iter_mut().zip(wm_i.0.iter()).zip(ct0_i.0.iter()) {
                 let bit = make_hint(-ct0_coeff, wm_coeff + ct0_coeff);
                 *h_slot = bit;
                 hint_count += u32::from(bit);
@@ -1407,11 +1349,7 @@ fn sign_internal_parts(
 }
 
 /// Core FIPS 204 Algorithm 8 (`ML-DSA.Verify_internal`) accepting zero-copy message parts.
-fn verify_internal_parts(
-    pk: &MlDsa65PublicKey,
-    msg_parts: &[&[u8]],
-    sig: &MlDsa65Signature,
-) -> Result<(), MlDsaError> {
+fn verify_internal_parts(pk: &MlDsa65PublicKey, msg_parts: &[&[u8]], sig: &MlDsa65Signature) -> Result<(), MlDsaError> {
     let mut rho = [0u8; 32];
     if let Some(src) = pk.bytes.get(0..32) {
         rho.copy_from_slice(src);
@@ -1449,10 +1387,7 @@ fn verify_internal_parts(
         }
 
         let t1_off = 32 + r * POLY_T1_PACKED_LEN;
-        let t1_src = pk
-            .bytes
-            .get(t1_off..t1_off + POLY_T1_PACKED_LEN)
-            .ok_or(MlDsaError::VerificationFailed)?;
+        let t1_src = pk.bytes.get(t1_off..t1_off + POLY_T1_PACKED_LEN).ok_or(MlDsaError::VerificationFailed)?;
         unpack_t1(t1_src, &mut t1_i);
         for coeff in &mut t1_i.0 {
             *coeff <<= D;
@@ -1463,9 +1398,7 @@ fn verify_internal_parts(
         w_approx.sub_assign(&ct1_i);
         w_approx.inv_ntt_from_mont();
 
-        for ((dst, &h_bit), &w_coeff) in
-            w1_r.0.iter_mut().zip(h_r.iter()).zip(w_approx.0.iter())
-        {
+        for ((dst, &h_bit), &w_coeff) in w1_r.0.iter_mut().zip(h_r.iter()).zip(w_approx.0.iter()) {
             *dst = use_hint(h_bit, w_coeff);
         }
     }
@@ -1487,11 +1420,7 @@ fn verify_internal_parts(
 
     let valid = ct_eq(&c_tilde, &c_tilde_prime);
     zeroize_bytes(&mut c_tilde_prime);
-    if valid {
-        Ok(())
-    } else {
-        Err(MlDsaError::VerificationFailed)
-    }
+    if valid { Ok(()) } else { Err(MlDsaError::VerificationFailed) }
 }
 
 /// FIPS 204 Algorithm 7 (`ML-DSA.Sign_internal`): sign raw/pre-formatted `msg` with explicit
@@ -1505,11 +1434,7 @@ pub fn ml_dsa_65_sign_internal(
 }
 
 /// FIPS 204 Algorithm 8 (`ML-DSA.Verify_internal`): verify raw/pre-formatted `msg`.
-pub fn ml_dsa_65_verify_internal(
-    pk: &MlDsa65PublicKey,
-    msg: &[u8],
-    sig: &MlDsa65Signature,
-) -> Result<(), MlDsaError> {
+pub fn ml_dsa_65_verify_internal(pk: &MlDsa65PublicKey, msg: &[u8], sig: &MlDsa65Signature) -> Result<(), MlDsaError> {
     verify_internal_parts(pk, &[msg], sig)
 }
 
@@ -1551,14 +1476,13 @@ mod tests {
     }
 
     use super::{
-        BETA, D, GAMMA1, GAMMA2, ML_DSA_65_PK_LEN, ML_DSA_65_SIG_LEN, ML_DSA_65_SK_LEN,
-        MlDsa65KeyPair, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, MlDsaError, N,
-        OMEGA, POLY_ETA_PACKED_LEN, POLY_T0_PACKED_LEN, POLY_T1_PACKED_LEN, POLY_Z_PACKED_LEN,
-        Poly, Q, Q_I64, SIG_HINT_OFFSET, center_mod_q, decompose, freeze, high_bits, make_hint,
-        ml_dsa_65_keygen, ml_dsa_65_sign, ml_dsa_65_sign_internal, ml_dsa_65_verify,
-        ml_dsa_65_verify_internal, pack_eta, pack_hints, pack_t0, pack_t1, pack_z,
-        poly_check_norm_exceeded, poly_pointwise_montgomery, power2round, unpack_eta, unpack_hints,
-        unpack_t0, unpack_t1, unpack_z, use_hint, zeroize_polys,
+        BETA, D, GAMMA1, GAMMA2, ML_DSA_65_PK_LEN, ML_DSA_65_SIG_LEN, ML_DSA_65_SK_LEN, MlDsa65KeyPair,
+        MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, MlDsaError, N, OMEGA, POLY_ETA_PACKED_LEN,
+        POLY_T0_PACKED_LEN, POLY_T1_PACKED_LEN, POLY_Z_PACKED_LEN, Poly, Q, Q_I64, SIG_HINT_OFFSET, center_mod_q,
+        decompose, freeze, high_bits, make_hint, ml_dsa_65_keygen, ml_dsa_65_sign, ml_dsa_65_sign_internal,
+        ml_dsa_65_verify, ml_dsa_65_verify_internal, pack_eta, pack_hints, pack_t0, pack_t1, pack_z,
+        poly_check_norm_exceeded, poly_pointwise_montgomery, power2round, unpack_eta, unpack_hints, unpack_t0,
+        unpack_t1, unpack_z, use_hint, zeroize_polys,
     };
 
     #[test]
@@ -1662,13 +1586,8 @@ mod tests {
         let mut p_t0 = Poly::ZERO;
         let mut p_eta = Poly::ZERO;
         let mut p_z = Poly::ZERO;
-        for (i, (((s_t1, s_t0), s_eta), s_z)) in p_t1
-            .0
-            .iter_mut()
-            .zip(p_t0.0.iter_mut())
-            .zip(p_eta.0.iter_mut())
-            .zip(p_z.0.iter_mut())
-            .enumerate()
+        for (i, (((s_t1, s_t0), s_eta), s_z)) in
+            p_t1.0.iter_mut().zip(p_t0.0.iter_mut()).zip(p_eta.0.iter_mut()).zip(p_z.0.iter_mut()).enumerate()
         {
             let idx = i32::try_from(i).unwrap_or(0);
             *s_t1 = (idx * 17) & 0x3ff;
@@ -1802,42 +1721,24 @@ mod tests {
         assert_eq!(ml_dsa_65_verify(&pk, msg, ctx, &sig), Ok(()));
 
         // Wrong context rejected.
-        assert_eq!(
-            ml_dsa_65_verify(&pk, msg, b"blaze-tlog-v2", &sig),
-            Err(MlDsaError::VerificationFailed)
-        );
-        assert_eq!(
-            ml_dsa_65_verify(&pk, msg, b"", &sig),
-            Err(MlDsaError::VerificationFailed)
-        );
+        assert_eq!(ml_dsa_65_verify(&pk, msg, b"blaze-tlog-v2", &sig), Err(MlDsaError::VerificationFailed));
+        assert_eq!(ml_dsa_65_verify(&pk, msg, b"", &sig), Err(MlDsaError::VerificationFailed));
 
         // Context > 255 bytes rejected loudly.
         let long_ctx = [b'x'; 256];
-        assert_eq!(
-            ml_dsa_65_sign(&sk, msg, &long_ctx, &det_rnd),
-            Err(MlDsaError::ContextTooLong { len: 256 })
-        );
-        assert_eq!(
-            ml_dsa_65_verify(&pk, msg, &long_ctx, &sig),
-            Err(MlDsaError::ContextTooLong { len: 256 })
-        );
+        assert_eq!(ml_dsa_65_sign(&sk, msg, &long_ctx, &det_rnd), Err(MlDsaError::ContextTooLong { len: 256 }));
+        assert_eq!(ml_dsa_65_verify(&pk, msg, &long_ctx, &sig), Err(MlDsaError::ContextTooLong { len: 256 }));
 
         // 1-bit tamper on message rejected.
         let mut bad_msg = *msg;
         bad_msg[0] ^= 0x01;
-        assert_eq!(
-            ml_dsa_65_verify(&pk, &bad_msg, ctx, &sig),
-            Err(MlDsaError::VerificationFailed)
-        );
+        assert_eq!(ml_dsa_65_verify(&pk, &bad_msg, ctx, &sig), Err(MlDsaError::VerificationFailed));
 
         // 1-bit tamper on public key rejected.
         let mut bad_pk_bytes = *pk.as_bytes();
         bad_pk_bytes[40] ^= 0x01;
         let bad_pk = crate::ok(MlDsa65PublicKey::from_bytes(&bad_pk_bytes), "pk len");
-        assert_eq!(
-            ml_dsa_65_verify(&bad_pk, msg, ctx, &sig),
-            Err(MlDsaError::VerificationFailed)
-        );
+        assert_eq!(ml_dsa_65_verify(&bad_pk, msg, ctx, &sig), Err(MlDsaError::VerificationFailed));
 
         // 1-bit tamper on signature (c_tilde, z, and hint regions) rejected.
         for flip_pos in [0usize, 24, 48, 500, SIG_HINT_OFFSET + OMEGA] {
@@ -1845,42 +1746,26 @@ mod tests {
             bad_sig_bytes[flip_pos] ^= 0x01;
             let result = MlDsa65Signature::from_bytes(&bad_sig_bytes)
                 .and_then(|bad_sig| ml_dsa_65_verify(&pk, msg, ctx, &bad_sig));
-            assert_eq!(
-                result,
-                Err(MlDsaError::VerificationFailed),
-                "tamper at byte {flip_pos} must fail verification"
-            );
+            assert_eq!(result, Err(MlDsaError::VerificationFailed), "tamper at byte {flip_pos} must fail verification");
         }
 
         // Cross-key verification rejected.
         let kp_other = MlDsa65KeyPair::generate(&[0x43u8; 32]);
-        assert_eq!(
-            kp_other.public_key().verify(msg, ctx, &sig),
-            Err(MlDsaError::VerificationFailed)
-        );
+        assert_eq!(kp_other.public_key().verify(msg, ctx, &sig), Err(MlDsaError::VerificationFailed));
 
         // Invalid secret key nibble (> 8) rejected in from_bytes.
         let mut bad_sk_bytes = *sk.as_bytes();
         bad_sk_bytes[128] = 0x99;
-        assert_eq!(
-            MlDsa65SecretKey::from_bytes(&bad_sk_bytes).err(),
-            Some(MlDsaError::InvalidSecretKey)
-        );
+        assert_eq!(MlDsa65SecretKey::from_bytes(&bad_sk_bytes).err(), Some(MlDsaError::InvalidSecretKey));
 
         // Corrupted tr digest in secret key rejected in from_bytes.
         let mut bad_tr_bytes = *sk.as_bytes();
         bad_tr_bytes[64] ^= 0x01;
-        assert_eq!(
-            MlDsa65SecretKey::from_bytes(&bad_tr_bytes).err(),
-            Some(MlDsaError::InvalidSecretKey)
-        );
+        assert_eq!(MlDsa65SecretKey::from_bytes(&bad_tr_bytes).err(), Some(MlDsaError::InvalidSecretKey));
 
         // Changing t0 leaves the derived public key and its digest unchanged.
         let mut bad_t0_bytes = *sk.as_bytes();
         bad_t0_bytes[super::T0_OFFSET] ^= 1;
-        assert_eq!(
-            MlDsa65SecretKey::from_bytes(&bad_t0_bytes).err(),
-            Some(MlDsaError::InvalidSecretKey)
-        );
+        assert_eq!(MlDsa65SecretKey::from_bytes(&bad_t0_bytes).err(), Some(MlDsaError::InvalidSecretKey));
     }
 }

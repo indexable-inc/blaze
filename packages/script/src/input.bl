@@ -49,8 +49,10 @@ pub fn read(text: &str) -> Result<Value, InputError> {
     // Read one byte past the parser's limit so a valid prefix cannot hide a longer input.
     // Apply the bound before buffering, even for a pipe or a file with no reported size.
     let limit = blaze_json::Limits::SHIPPED.most_bytes;
-    let probe = u64::try_from(limit).map_err(|e| InputError(format!("JSON byte limit: {e}")))?
-        .checked_add(1).ok_or_else(|| InputError("JSON byte limit leaves no room for lookahead".to_owned()))?;
+    let probe = u64::try_from(limit)
+        .map_err(|e| InputError(format!("JSON byte limit: {e}")))?
+        .checked_add(1)
+        .ok_or_else(|| InputError("JSON byte limit leaves no room for lookahead".to_owned()))?;
     let mut held = Vec::new();
     let bytes = if text == "-" {
         std::io::stdin().take(probe).read_to_end(&mut held).map_err(|e| InputError(e.to_string()))?;
@@ -93,11 +95,7 @@ pub fn of<T: Input>(value: &Value, where_: &str) -> Result<T, InputError> {
         let names: Vec<String> = unknown.iter().map(|it| format!("{prefix}{it}")).collect();
         let mut fields = T::FIELDS.to_vec();
         fields.sort_unstable();
-        return Err(InputError(format!(
-            "no field {} (the fields are {})",
-            names.join(", "),
-            fields.join(", ")
-        )));
+        return Err(InputError(format!("no field {} (the fields are {})", names.join(", "), fields.join(", "))));
     }
     T::parse(&Fields { given, prefix })
 }
@@ -329,7 +327,8 @@ mod tests {
     // Each expected line is what tools/typed-input printed for the same value (2026-11-11).
     #[test]
     fn an_input_is_read_or_refused_naming_the_field() {
-        let run = of::<Run>(&json::parse(r#"{"suite": "uv", "ids": ["a"], "engine": {"blaze": "b"}}"#).unwrap(), "").unwrap();
+        let run =
+            of::<Run>(&json::parse(r#"{"suite": "uv", "ids": ["a"], "engine": {"blaze": "b"}}"#).unwrap(), "").unwrap();
         assert_eq!(
             run,
             Run {
@@ -346,9 +345,18 @@ mod tests {
             "no field alpha, zeta (the fields are engine, ids, only, suite, timeout_minutes)"
         );
         assert_eq!(refused(&json::parse(r#"{}"#).unwrap()), "field suite is required");
-        assert_eq!(refused(&json::parse(r#"{"suite": "pip"}"#).unwrap()), r#"suite is one of "ruff-and-ty", "uv", not "pip""#);
-        assert_eq!(refused(&json::parse(r#"{"suite": "uv", "timeout_minutes": true}"#).unwrap()), "timeout_minutes is a int, not true");
-        assert_eq!(refused(&json::parse(r#"{"suite": "uv", "timeout_minutes": 1.5}"#).unwrap()), "timeout_minutes is a int, not 1.5");
+        assert_eq!(
+            refused(&json::parse(r#"{"suite": "pip"}"#).unwrap()),
+            r#"suite is one of "ruff-and-ty", "uv", not "pip""#
+        );
+        assert_eq!(
+            refused(&json::parse(r#"{"suite": "uv", "timeout_minutes": true}"#).unwrap()),
+            "timeout_minutes is a int, not true"
+        );
+        assert_eq!(
+            refused(&json::parse(r#"{"suite": "uv", "timeout_minutes": 1.5}"#).unwrap()),
+            "timeout_minutes is a int, not 1.5"
+        );
         assert_eq!(refused(&json::parse(r#"{"suite": "uv", "ids": "a"}"#).unwrap()), r#"ids is a list, not "a""#);
         assert_eq!(refused(&json::parse(r#"{"suite": "uv", "ids": ["a", 2]}"#).unwrap()), "ids[1] is a str, not 2");
         assert_eq!(
@@ -359,9 +367,15 @@ mod tests {
             refused(&json::parse(r#"{"suite": "uv", "engine": {"x": 1}}"#).unwrap()),
             r#"no field engine.x (the fields are blaze) or engine is null, not {"x": 1}"#
         );
-        assert_eq!(refused(&json::parse(r#"{"suite": "uv", "only": 3}"#).unwrap()), "only is a str, not 3 or only is null, not 3");
         assert_eq!(
-            refused(&json::object([("suite", json::text("uv")), ("timeout_minutes", json::of(&9_223_372_036_854_775_808u64))])),
+            refused(&json::parse(r#"{"suite": "uv", "only": 3}"#).unwrap()),
+            "only is a str, not 3 or only is null, not 3"
+        );
+        assert_eq!(
+            refused(&json::object([
+                ("suite", json::text("uv")),
+                ("timeout_minutes", json::of(&9_223_372_036_854_775_808u64))
+            ])),
             "timeout_minutes is a int, not 9223372036854775808"
         );
     }

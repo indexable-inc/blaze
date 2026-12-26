@@ -18,8 +18,8 @@ use blaze_own::{ARc, Alloc, DropWith, Rc, Share};
 use crate::{MAX_BYTES, MAX_DEPTH, MAX_ITEMS, Scoped, int_float};
 
 use crate::ast::{
-    AssignOp, AssignTarget, BinaryOp, Block, CallArg, CallExpr, Expr, ExprKind, InterpPart,
-    ParamKind, PathKey, PathStep, Pattern, Stmt, TypeAnn, UnaryOp,
+    AssignOp, AssignTarget, BinaryOp, Block, CallArg, CallExpr, Expr, ExprKind, InterpPart, ParamKind, PathKey,
+    PathStep, Pattern, Stmt, TypeAnn, UnaryOp,
 };
 use crate::builtins::{
     dispatch_builtin, f64_floor, f64_powf, f64_powi, from_json_bytes, integer_result, path_steps_to_members,
@@ -31,8 +31,8 @@ use crate::protocol::{Answer, EvalOutcome, ExternalMode, ExternalResult, FsOp, R
 use crate::span::Span;
 use crate::state::{DefData, EngineState, VarSlot};
 use crate::value::{
-    Bytes, ClosureData, CommandOutput, DateTime, Nanos, OutputChunk, OutputStream, PathMember,
-    RangeVal, Record, Table, VALUE_SLOT, Value,
+    Bytes, ClosureData, CommandOutput, DateTime, Nanos, OutputChunk, OutputStream, PathMember, RangeVal, Record, Table,
+    VALUE_SLOT, Value,
 };
 
 /// Default execution fuel per `Machine::step` evaluation pass (rule 18: bounded progress).
@@ -56,7 +56,11 @@ pub(crate) enum Control<'a> {
 
 impl<'a> Control<'a> {
     pub(crate) fn integer<T, U>(
-        value: U, kind: ErrorKind, context: &str, span: Span, alloc: Alloc<'a>,
+        value: U,
+        kind: ErrorKind,
+        context: &str,
+        span: Span,
+        alloc: Alloc<'a>,
     ) -> Result<T, Self>
     where
         U: Copy + core::fmt::Display,
@@ -81,9 +85,10 @@ impl<'a> ExternalResult<'a> {
     /// Preserve ordered capture chunks or synthesize them from buffered output.
     pub fn into_output(self, alloc: Alloc<'a>) -> Value<'a> {
         if self.capture_bytes() > MAX_BYTES {
-            return Value::error(ShellError::new(
-                ErrorKind::Budget, Span::ZERO, "external capture limit exceeded", alloc,
-            ), alloc);
+            return Value::error(
+                ShellError::new(ErrorKind::Budget, Span::ZERO, "external capture limit exceeded", alloc),
+                alloc,
+            );
         }
         let mut chunks = PVec::new(alloc);
         if !self.chunks.as_slice().is_empty() {
@@ -108,11 +113,7 @@ impl<'a> ExternalResult<'a> {
         }
 
         Value::Output(Rc::new_in(
-            CommandOutput {
-                exit_code: self.exit_code,
-                duration: Nanos(self.duration_ns.max(0)),
-                chunks,
-            },
+            CommandOutput { exit_code: self.exit_code, duration: Nanos(self.duration_ns.max(0)), chunks },
             alloc,
         ))
     }
@@ -127,7 +128,8 @@ fn answer_bytes(answer: &Answer<'_>) -> usize {
                 return usize::MAX;
             }
             entries.as_slice().iter().fold(core::mem::size_of_val(entries.as_slice()), |n, e| {
-                n.saturating_add(e.name.as_str().len()).saturating_add(e.analysis.as_ref().map_or(0, |s| s.as_str().len()))
+                n.saturating_add(e.name.as_str().len())
+                    .saturating_add(e.analysis.as_ref().map_or(0, |s| s.as_str().len()))
             })
         }
         Answer::Stat(e) => e.name.as_str().len().saturating_add(e.analysis.as_ref().map_or(0, |s| s.as_str().len())),
@@ -142,11 +144,19 @@ fn answer_bytes(answer: &Answer<'_>) -> usize {
         Answer::FileBytes(bytes) => bytes.as_slice().len(),
         Answer::Ok | Answer::Now(_) | Answer::FoundPath(None) => 0,
         Answer::ChangedDir(s) | Answer::FoundPath(Some(s)) | Answer::Forked(s) => s.as_str().len(),
-        Answer::Sys(s) => s.host.as_str().len().saturating_add(s.os.as_str().len()).saturating_add(s.arch.as_str().len()),
+        Answer::Sys(s) => {
+            s.host.as_str().len().saturating_add(s.os.as_str().len()).saturating_add(s.arch.as_str().len())
+        }
         Answer::External(res) => res.capture_bytes().saturating_add(core::mem::size_of_val(res.chunks.as_slice())),
-        Answer::Rust(res) => res.stdout.as_str().len().saturating_add(res.stderr.as_str().len())
+        Answer::Rust(res) => res
+            .stdout
+            .as_str()
+            .len()
+            .saturating_add(res.stderr.as_str().len())
             .saturating_add(res.output_json.as_ref().map_or(0, |s| s.as_str().len())),
-        Answer::Err(err) => err.message.as_str().len().saturating_add(err.help.as_ref().map_or(0, |s| s.as_str().len())),
+        Answer::Err(err) => {
+            err.message.as_str().len().saturating_add(err.help.as_ref().map_or(0, |s| s.as_str().len()))
+        }
     }
 }
 
@@ -229,7 +239,9 @@ impl<'a> Machine<'a> {
                 let err = ShellError::new(ErrorKind::Budget, Span::ZERO, "host reply budget exceeded", alloc);
                 (Answer::Err(err), 1, 0)
             };
-            with alloc = alloc { self.answers.inner_mut().push(entry); }
+            with alloc = alloc {
+                self.answers.inner_mut().push(entry);
+            }
         }
     }
 
@@ -323,7 +335,10 @@ impl<'a> Machine<'a> {
                 self.replay_remaining -= spent;
             } else {
                 result = Err(Control::Error(ShellError::new(
-                    ErrorKind::Budget, Span::ZERO, "effect replay budget exhausted", alloc,
+                    ErrorKind::Budget,
+                    Span::ZERO,
+                    "effect replay budget exhausted",
+                    alloc,
                 )));
             }
         }
@@ -344,12 +359,7 @@ impl<'a> Machine<'a> {
                     eval_state.last_exit = 0;
                 }
                 let exit_code = eval_state.last_exit;
-                Step::Done(EvalOutcome {
-                    value,
-                    state: eval_state,
-                    exit_code,
-                    terminal_passthrough,
-                })
+                Step::Done(EvalOutcome { value, state: eval_state, exit_code, terminal_passthrough })
             }
             Err(Control::Need(req)) => {
                 if self.answers.as_slice().len() >= MAX_ANSWERS {
@@ -373,7 +383,9 @@ impl<'a> Machine<'a> {
                 Step::Need(req)
             }
             Err(Control::Stream(chunk)) => {
-                with alloc = alloc { self.emitted_streams.inner_mut().push(stream_cursor); }
+                with alloc = alloc {
+                    self.emitted_streams.inner_mut().push(stream_cursor);
+                }
                 Step::Stream(chunk)
             }
             Err(Control::Break(span)) => {
@@ -402,11 +414,7 @@ impl<'a> Machine<'a> {
             }
             Err(Control::Error(err)) => {
                 self.done = true;
-                let exit_code = if external_exit_set && eval_state.last_exit != 0 {
-                    eval_state.last_exit
-                } else {
-                    1
-                };
+                let exit_code = if external_exit_set && eval_state.last_exit != 0 { eval_state.last_exit } else { 1 };
                 let mut st = self.initial_state.fork();
                 st.last_exit = exit_code;
                 Step::Done(EvalOutcome {
@@ -485,7 +493,11 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             Control::Error(ShellError::new(ErrorKind::Budget, span, "copy budget exceeded", self.alloc))
         })?;
         let cost: u32 = Control::integer(
-            bytes / 64 + usize::from(bytes % 64 != 0), ErrorKind::Budget, "output exceeds execution fuel", span, self.alloc,
+            bytes / 64 + usize::from(bytes % 64 != 0),
+            ErrorKind::Budget,
+            "output exceeds execution fuel",
+            span,
+            self.alloc,
         )?;
         self.charge(cost, span)
     }
@@ -493,7 +505,12 @@ impl<'a, 'm> Evaluator<'a, 'm> {
     pub(crate) fn charge_cells(&mut self, columns: usize, rows: usize, span: Span) -> Result<(), Control<'a>> {
         let count = columns.saturating_mul(rows);
         if count > MAX_ITEMS || columns > MAX_ITEMS || rows > MAX_ITEMS {
-            return Err(Control::Error(ShellError::new(ErrorKind::Budget, span, "collection limit exceeded", self.alloc)));
+            return Err(Control::Error(ShellError::new(
+                ErrorKind::Budget,
+                span,
+                "collection limit exceeded",
+                self.alloc,
+            )));
         }
         self.cells_left = self.cells_left.checked_sub(count).ok_or_else(|| {
             Control::Error(ShellError::new(ErrorKind::Budget, span, "cell budget exceeded", self.alloc))
@@ -504,31 +521,32 @@ impl<'a, 'm> Evaluator<'a, 'm> {
 
     pub(crate) fn check_request_batch(&mut self, count: usize, span: Span) -> Result<(), Control<'a>> {
         match u32::try_from(count) {
-            Ok(cost) if cost > 0 && cost <= self.fuel
-                && count <= MAX_ANSWERS.saturating_sub(self.answer_cursor) => {
+            Ok(cost) if cost > 0 && cost <= self.fuel && count <= MAX_ANSWERS.saturating_sub(self.answer_cursor) => {
                 if self.answer_cursor == self.answers.len() {
                     self.pending_requests = cost;
                 }
                 Ok(())
             }
             Ok(_) | Err(_) => Err(Control::Error(ShellError::new(
-                ErrorKind::Budget, span, "filesystem batch exceeds request or fuel limit", self.alloc,
+                ErrorKind::Budget,
+                span,
+                "filesystem batch exceeds request or fuel limit",
+                self.alloc,
             ))),
         }
     }
 
-    pub(crate) fn request(
-        &mut self,
-        req: Request<'a>,
-        span: Span,
-    ) -> Result<Answer<'a>, Control<'a>> {
+    pub(crate) fn request(&mut self, req: Request<'a>, span: Span) -> Result<Answer<'a>, Control<'a>> {
         self.charge(1, span)?;
         // Validate the final OS strings, including interpolations and inherited
         // state. Binary stdin and file contents may contain arbitrary bytes.
         let invalid = match &req {
-            Request::ReadDir { path, .. } | Request::Stat { path }
-            | Request::ReadFile { path } | Request::WriteFile { path, .. }
-            | Request::ChangeDir { path } | Request::Which { name: path }
+            Request::ReadDir { path, .. }
+            | Request::Stat { path }
+            | Request::ReadFile { path }
+            | Request::WriteFile { path, .. }
+            | Request::ChangeDir { path }
+            | Request::Which { name: path }
             | Request::EvalRust { cwd: path, .. }
             | Request::FsOp(FsOp::Rm { path, .. } | FsOp::Mkdir { path, .. } | FsOp::Touch { path }) => {
                 path.as_str().contains('\0')
@@ -537,16 +555,23 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 src.as_str().contains('\0') || dst.as_str().contains('\0')
             }
             Request::SpawnExternal { program, args, cwd, env, .. } => {
-                program.as_str().contains('\0') || cwd.as_str().contains('\0')
+                program.as_str().contains('\0')
+                    || cwd.as_str().contains('\0')
                     || args.as_slice().iter().any(|arg| arg.as_str().contains('\0'))
                     || env.as_slice().iter().any(|(key, value)| invalid_env_pair(key.as_ref(), value.as_ref()))
             }
-            Request::Now | Request::Sleep { .. } | Request::SysInfo
-            | Request::ProcessList | Request::ForkSession { .. } => false,
+            Request::Now
+            | Request::Sleep { .. }
+            | Request::SysInfo
+            | Request::ProcessList
+            | Request::ForkSession { .. } => false,
         };
         if invalid {
             return Err(Control::Error(ShellError::new(
-                ErrorKind::Format, span, "embedded NUL in OS string or invalid environment name", self.alloc,
+                ErrorKind::Format,
+                span,
+                "embedded NUL in OS string or invalid environment name",
+                self.alloc,
             )));
         }
         let answers = self.answers;
@@ -556,7 +581,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             if let Answer::ChangedDir(path) | Answer::FoundPath(Some(path)) = answer {
                 if path.as_str().is_empty() || path.as_str().contains('\0') {
                     return Err(Control::Error(ShellError::new(
-                        ErrorKind::Io, span, "empty path or embedded NUL in host reply", self.alloc,
+                        ErrorKind::Io,
+                        span,
+                        "empty path or embedded NUL in host reply",
+                        self.alloc,
                     )));
                 }
             }
@@ -610,7 +638,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
     fn enter_eval(&mut self, span: Span) -> Result<(), Control<'a>> {
         if self.eval_depth >= MAX_DEPTH {
             return Err(Control::Error(ShellError::new(
-                ErrorKind::Budget, span, "maximum evaluation depth exceeded", self.alloc,
+                ErrorKind::Budget,
+                span,
+                "maximum evaluation depth exceeded",
+                self.alloc,
             )));
         }
         self.eval_depth += 1;
@@ -692,12 +723,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             Stmt::Def { name, params, body, span } => {
                 self.charge(1, *span)?;
                 let def = Rc::new_in(
-                    DefData {
-                        name: name.share(),
-                        params: params.clone(),
-                        body: body.share(),
-                        span: *span,
-                    },
+                    DefData { name: name.share(), params: params.clone(), body: body.share(), span: *span },
                     self.alloc,
                 );
                 self.state.defs.insert(name.share(), def);
@@ -758,13 +784,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         }
     }
 
-    fn eval_for(
-        &mut self,
-        var: &str,
-        iterable: Value<'a>,
-        body: &Block<'a>,
-        span: Span,
-    ) -> Result<(), Control<'a>> {
+    fn eval_for(&mut self, var: &str, iterable: Value<'a>, body: &Block<'a>, span: Span) -> Result<(), Control<'a>> {
         match iterable {
             Value::Nothing => Ok(()),
             Value::List(items) => {
@@ -831,11 +851,12 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 }
                 Ok(())
             }
-            other => {
-                Err(Control::Error(ShellError::formatted(
-                    ErrorKind::Type, span, format_args!("cannot iterate over {} in `for` loop", other.type_name()), self.alloc,
-                )))
-            }
+            other => Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type,
+                span,
+                format_args!("cannot iterate over {} in `for` loop", other.type_name()),
+                self.alloc,
+            ))),
         }
     }
 
@@ -852,7 +873,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             if let [PathStep { key: PathKey::Field(key), .. }] = target.path.as_slice() {
                 if matches!(key.as_ref(), "PWD" | "LAST_EXIT") {
                     return Err(Control::Error(ShellError::formatted(
-                        ErrorKind::Immutable, span, format_args!("the shell manages `$env.{}`", key.as_ref()), alloc,
+                        ErrorKind::Immutable,
+                        span,
+                        format_args!("the shell manages `$env.{}`", key.as_ref()),
+                        alloc,
                     )));
                 }
                 let new_text = match op {
@@ -861,7 +885,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         let current = self.state.get_env(key.as_ref()).unwrap_or("");
                         let mut s = Scoped::new(with alloc = alloc { String::from_str(current) }, alloc);
                         let suffix = rhs.try_display_string(span, alloc).map_err(Control::Error)?;
-                        with alloc = alloc { s.inner_mut().push_str(suffix.as_str()); }
+                        with alloc = alloc {
+                            s.inner_mut().push_str(suffix.as_str());
+                        }
                         s
                     }
                     AssignOp::SubSet | AssignOp::MulSet | AssignOp::DivSet => {
@@ -876,7 +902,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 self.charge_bytes(new_text.as_str().len(), span)?;
                 if invalid_env_pair(key.as_ref(), new_text.as_str()) {
                     return Err(Control::Error(ShellError::new(
-                        ErrorKind::Format, span, "invalid environment name or value", alloc,
+                        ErrorKind::Format,
+                        span,
+                        "invalid environment name or value",
+                        alloc,
                     )));
                 }
                 self.state.set_env(key.as_ref(), new_text.as_str());
@@ -886,13 +915,19 @@ impl<'a, 'm> Evaluator<'a, 'm> {
 
         let Some(slot) = self.state.get_var(target.var.as_ref()) else {
             return Err(Control::Error(ShellError::formatted(
-                ErrorKind::Undefined, target.span, format_args!("undefined variable `${}`", target.var.as_ref()), alloc,
+                ErrorKind::Undefined,
+                target.span,
+                format_args!("undefined variable `${}`", target.var.as_ref()),
+                alloc,
             )));
         };
         if !slot.mutable {
             return Err(Control::Error(
                 ShellError::formatted(
-                    ErrorKind::Immutable, target.span, format_args!("cannot assign to immutable variable `${}`", target.var.as_ref()), alloc,
+                    ErrorKind::Immutable,
+                    target.span,
+                    format_args!("cannot assign to immutable variable `${}`", target.var.as_ref()),
+                    alloc,
                 )
                 .with_help("declare with `mut` instead of `let`", alloc),
             ));
@@ -903,9 +938,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             self.apply_assign_op(op, root, rhs, span)?
         } else {
             if target.path.as_slice().len() > MAX_DEPTH.saturating_sub(self.eval_depth) {
-                return Err(Control::Error(ShellError::new(
-                    ErrorKind::Budget, span, "assignment path too deep", alloc,
-                )));
+                return Err(Control::Error(ShellError::new(ErrorKind::Budget, span, "assignment path too deep", alloc)));
             }
             self.assign_at_path(root, target.path.as_slice(), op, rhs, span)?
         };
@@ -954,7 +987,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     } else {
                         let old = rec.get(name.as_ref()).map(Share::share).ok_or_else(|| {
                             Control::Error(ShellError::formatted(
-                                ErrorKind::MissingColumn, first.span, format_args!("record has no field `{}`", name.as_ref()), alloc,
+                                ErrorKind::MissingColumn,
+                                first.span,
+                                format_args!("record has no field `{}`", name.as_ref()),
+                                alloc,
                             ))
                         })?;
                         self.apply_assign_op(op, old, rhs, span)?
@@ -963,7 +999,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 } else {
                     let child = rec.get(name.as_ref()).map(Share::share).ok_or_else(|| {
                         Control::Error(ShellError::formatted(
-                            ErrorKind::MissingColumn, first.span, format_args!("record has no field `{}`", name.as_ref()), alloc,
+                            ErrorKind::MissingColumn,
+                            first.span,
+                            format_args!("record has no field `{}`", name.as_ref()),
+                            alloc,
                         ))
                     })?;
                     let updated_child = self.assign_at_path(child, rest, op, rhs, span)?;
@@ -974,7 +1013,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             (PathKey::Index(idx), Value::List(mut items)) => {
                 let Some(old) = items.get(*idx).map(Share::share) else {
                     return Err(Control::Error(ShellError::formatted(
-                        ErrorKind::IndexOutOfBounds, first.span, format_args!("index {} out of bounds for list of length {}", idx, items.len()), alloc,
+                        ErrorKind::IndexOutOfBounds,
+                        first.span,
+                        format_args!("index {} out of bounds for list of length {}", idx, items.len()),
+                        alloc,
                     )));
                 };
                 let updated_elem = if rest.is_empty() {
@@ -1006,45 +1048,59 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     let cell = new_rec.get(cname).map(Share::share).unwrap_or(Value::Nothing);
                     let Some(mut col) = table.cols.get(c).map(Share::share) else {
                         return Err(Control::Error(ShellError::formatted(
-                            ErrorKind::MissingColumn, first.span, format_args!("missing table column `{cname}`"), alloc,
+                            ErrorKind::MissingColumn,
+                            first.span,
+                            format_args!("missing table column `{cname}`"),
+                            alloc,
                         )));
                     };
                     if col.set(*row, cell).is_none() {
                         return Err(Control::Error(ShellError::formatted(
-                            ErrorKind::IndexOutOfBounds, first.span, format_args!("missing row {row} in column `{cname}`"), alloc,
+                            ErrorKind::IndexOutOfBounds,
+                            first.span,
+                            format_args!("missing row {row} in column `{cname}`"),
+                            alloc,
                         )));
                     }
                     table.cols.set(c, col);
                 }
                 Ok(Value::Table(table))
             }
-            (PathKey::Field(_) | PathKey::Index(_),
-            other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
-            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
-            | Value::CellPath(_) | Value::Error(_))) => {
-                Err(Control::Error(ShellError::formatted(
-                    ErrorKind::Type, first.span, format_args!("cannot assign through path on {}", other.type_name()), alloc,
-                )))
-            }
+            (
+                PathKey::Field(_) | PathKey::Index(_),
+                other @ (Value::Nothing
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::String(_)
+                | Value::Path { .. }
+                | Value::Size(_)
+                | Value::Duration(_)
+                | Value::Date(_)
+                | Value::Range(_)
+                | Value::Binary(_)
+                | Value::Output(_)
+                | Value::List(_)
+                | Value::Record(_)
+                | Value::Table(_)
+                | Value::Closure(_)
+                | Value::CellPath(_)
+                | Value::Error(_)),
+            ) => Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type,
+                first.span,
+                format_args!("cannot assign through path on {}", other.type_name()),
+                alloc,
+            ))),
         }
     }
 
-    pub(crate) fn eval_expr(
-        &mut self,
-        expr: &Expr<'a>,
-        input: Value<'a>,
-    ) -> Result<Value<'a>, Control<'a>> {
+    pub(crate) fn eval_expr(&mut self, expr: &Expr<'a>, input: Value<'a>) -> Result<Value<'a>, Control<'a>> {
         let input = if matches!(input, Value::Nothing) { None } else { Some(input) };
         self.eval_expr_inner(expr, input, false)
     }
 
-    pub(crate) fn eval_expr_with_row(
-        &mut self,
-        expr: &Expr<'a>,
-        row: Value<'a>,
-    ) -> Result<Value<'a>, Control<'a>> {
+    pub(crate) fn eval_expr_with_row(&mut self, expr: &Expr<'a>, row: Value<'a>) -> Result<Value<'a>, Control<'a>> {
         let prev_row = core::mem::replace(&mut self.row_ctx, Some(row.share()));
         let prev_in = core::mem::replace(&mut self.current_input, row.share());
         let res = self.eval_expr_inner(expr, Some(row), false);
@@ -1066,13 +1122,22 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         let value = result?;
         // A shallow loop can construct arbitrarily deep or highly shared trees.
         // Check newly composed results, leaving plain variable reads constant-time.
-        if matches!(&expr.kind,
-            ExprKind::List(_) | ExprKind::Record(_) | ExprKind::Table { .. }
-            | ExprKind::Closure { .. } | ExprKind::Project { .. } | ExprKind::Call(_)
-            | ExprKind::Flatten { .. } | ExprKind::RustCell { .. } | ExprKind::Interpolated(_)
-            | ExprKind::CellPath { .. } | ExprKind::BarePath(_) | ExprKind::IndexSlice { .. }
-            | ExprKind::Filter { .. }
-            | ExprKind::Binary { op: BinaryOp::Add | BinaryOp::Append, .. }
+        if matches!(
+            &expr.kind,
+            ExprKind::List(_)
+                | ExprKind::Record(_)
+                | ExprKind::Table { .. }
+                | ExprKind::Closure { .. }
+                | ExprKind::Project { .. }
+                | ExprKind::Call(_)
+                | ExprKind::Flatten { .. }
+                | ExprKind::RustCell { .. }
+                | ExprKind::Interpolated(_)
+                | ExprKind::CellPath { .. }
+                | ExprKind::BarePath(_)
+                | ExprKind::IndexSlice { .. }
+                | ExprKind::Filter { .. }
+                | ExprKind::Binary { op: BinaryOp::Add | BinaryOp::Append, .. }
         ) {
             let bytes = value.structure_bytes(expr.span, self.alloc).map_err(Control::Error)?;
             // A small loop can retain many fresh builtin results (for example
@@ -1109,12 +1174,17 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         InterpPart::Expr(e) => {
                             let v = self.eval_expr_inner(e, None, false)?;
                             let text = v.try_display_string(e.span, alloc).map_err(Control::Error)?;
-                            with alloc = alloc { out.inner_mut().push_str(text.as_str()); }
+                            with alloc = alloc {
+                                out.inner_mut().push_str(text.as_str());
+                            }
                         }
                     }
                     if out.as_str().len() > MAX_BYTES {
                         return Err(Control::Error(ShellError::new(
-                            ErrorKind::Budget, expr.span, "interpolated string too large", alloc,
+                            ErrorKind::Budget,
+                            expr.span,
+                            "interpolated string too large",
+                            alloc,
                         )));
                     }
                     self.charge_bytes(out.as_str().len().saturating_sub(before), expr.span)?;
@@ -1146,10 +1216,15 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 let mut table = Table::new(cols, alloc);
                 for row_exprs in rows {
                     self.charge_cells(row_exprs.as_slice().len(), 1, expr.span)?;
-                    let mut vals = Scoped::new(with alloc = alloc { Vec::with_capacity(row_exprs.as_slice().len().min(MAX_ITEMS)) }, alloc);
+                    let mut vals = Scoped::new(
+                        with alloc = alloc { Vec::with_capacity(row_exprs.as_slice().len().min(MAX_ITEMS)) },
+                        alloc,
+                    );
                     for cell in row_exprs {
                         let value = self.eval_expr_inner(cell, None, false)?;
-                        with alloc = alloc { vals.inner_mut().push(value); }
+                        with alloc = alloc {
+                            vals.inner_mut().push(value);
+                        }
                     }
                     table.push_row_values(vals.as_slice());
                 }
@@ -1158,12 +1233,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             ExprKind::Closure { params, body } => {
                 self.charge_cells(self.state.vars.len(), 1, expr.span)?;
                 let captured = self.state.capture_vars();
-                let data = ClosureData {
-                    params: params.clone(),
-                    body: body.share(),
-                    captured,
-                    span: expr.span,
-                };
+                let data = ClosureData { params: params.clone(), body: body.share(), captured, span: expr.span };
                 Ok(Value::Closure(Rc::new_in(data, alloc)))
             }
             ExprKind::Var(name) => self.eval_var(name.as_ref(), expr.span),
@@ -1187,12 +1257,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 let mut cur = self.eval_expr_inner(base.inner(), input, false)?;
                 for step in steps {
                     let member = match &step.key {
-                        PathKey::Field(name) => {
-                            PathMember::Field { name: name.share(), optional: step.optional }
-                        }
-                        PathKey::Index(index) => {
-                            PathMember::Index { index: *index, optional: step.optional }
-                        }
+                        PathKey::Field(name) => PathMember::Field { name: name.share(), optional: step.optional },
+                        PathKey::Index(index) => PathMember::Index { index: *index, optional: step.optional },
                     };
                     cur = self.eval_member(&cur, &member, step.span)?;
                 }
@@ -1221,12 +1287,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     let mut cur = row;
                     for step in steps {
                         let member = match &step.key {
-                            PathKey::Field(name) => {
-                                PathMember::Field { name: name.share(), optional: step.optional }
-                            }
-                            PathKey::Index(index) => {
-                                PathMember::Index { index: *index, optional: step.optional }
-                            }
+                            PathKey::Field(name) => PathMember::Field { name: name.share(), optional: step.optional },
+                            PathKey::Index(index) => PathMember::Index { index: *index, optional: step.optional },
                         };
                         cur = self.eval_member(&cur, &member, step.span)?;
                     }
@@ -1267,7 +1329,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         Value::Int(n) => n,
                         other => {
                             return Err(Control::Error(ShellError::formatted(
-                                ErrorKind::Type, e.inner().span, format_args!("range start must be int, got {}", other.type_name()), alloc,
+                                ErrorKind::Type,
+                                e.inner().span,
+                                format_args!("range start must be int, got {}", other.type_name()),
+                                alloc,
                             )));
                         }
                     },
@@ -1285,7 +1350,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         })?,
                         other => {
                             return Err(Control::Error(ShellError::formatted(
-                                ErrorKind::Type, e.inner().span, format_args!("range step must be int, got {}", other.type_name()), alloc,
+                                ErrorKind::Type,
+                                e.inner().span,
+                                format_args!("range step must be int, got {}", other.type_name()),
+                                alloc,
                             )));
                         }
                     },
@@ -1296,7 +1364,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         Value::Int(n) => Some(n),
                         other => {
                             return Err(Control::Error(ShellError::formatted(
-                                ErrorKind::Type, e.inner().span, format_args!("range end must be int, got {}", other.type_name()), alloc,
+                                ErrorKind::Type,
+                                e.inner().span,
+                                format_args!("range end must be int, got {}", other.type_name()),
+                                alloc,
                             )));
                         }
                     },
@@ -1383,11 +1454,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         if let Some(cb) = catch_block {
                             let err_rec = error_to_record(&err, alloc);
                             if let Some(cv) = catch_var {
-                                self.eval_block_scoped(
-                                    cb,
-                                    err_rec.share(),
-                                    &[(cv.as_ref(), err_rec)],
-                                )
+                                self.eval_block_scoped(cb, err_rec.share(), &[(cv.as_ref(), err_rec)])
                             } else {
                                 self.eval_block_scoped(cb, err_rec, &[])
                             }
@@ -1399,7 +1466,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 }
             }
             ExprKind::Block(block) => self.eval_block_scoped(block, input.unwrap_or(Value::Nothing), &[]),
-            ExprKind::RustCell { code } => self.eval_rust_cell(code.as_str(), input.unwrap_or(Value::Nothing), expr.span),
+            ExprKind::RustCell { code } => {
+                self.eval_rust_cell(code.as_str(), input.unwrap_or(Value::Nothing), expr.span)
+            }
         }
     }
 
@@ -1449,7 +1518,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             return Ok(slot.value.share());
         }
         Err(Control::Error(ShellError::formatted(
-            ErrorKind::Undefined, span, format_args!("undefined variable `${}`", name), self.alloc,
+            ErrorKind::Undefined,
+            span,
+            format_args!("undefined variable `${}`", name),
+            self.alloc,
         )))
     }
 
@@ -1511,25 +1583,20 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 }
                 Ok(Value::List(out))
             }
-            other => {
-                Err(Control::Error(ShellError::formatted(
-                    ErrorKind::Type, span, format_args!("cannot flatten {} with `[]`", other.type_name()), alloc,
-                )))
-            }
+            other => Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type,
+                span,
+                format_args!("cannot flatten {} with `[]`", other.type_name()),
+                alloc,
+            ))),
         }
     }
 
     /// `base[idx]` / `base[-1]` / `base[a..b]` / `base["key"]`.
-    fn eval_index_slice(
-        &mut self,
-        val: Value<'a>,
-        index: Value<'a>,
-        span: Span,
-    ) -> Result<Value<'a>, Control<'a>> {
+    fn eval_index_slice(&mut self, val: Value<'a>, index: Value<'a>, span: Span) -> Result<Value<'a>, Control<'a>> {
         let alloc = self.alloc;
-        let out_of_bounds = || Control::Error(ShellError::new(
-            ErrorKind::IndexOutOfBounds, span, "index out of bounds", alloc,
-        ));
+        let out_of_bounds =
+            || Control::Error(ShellError::new(ErrorKind::IndexOutOfBounds, span, "index out of bounds", alloc));
         match index {
             Value::String(k) => {
                 let member = PathMember::Field { name: k, optional: false };
@@ -1538,7 +1605,11 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             Value::Int(i) => {
                 let resolve_idx = |len: usize| -> Result<usize, Control<'a>> {
                     let distance = Control::integer::<usize, _>(
-                        i.unsigned_abs(), ErrorKind::IndexOutOfBounds, "index out of bounds", span, alloc,
+                        i.unsigned_abs(),
+                        ErrorKind::IndexOutOfBounds,
+                        "index out of bounds",
+                        span,
+                        alloc,
                     )?;
                     let pos = if i < 0 { len.checked_sub(distance) } else { Some(distance) };
                     match pos {
@@ -1564,11 +1635,12 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         let mut buf = [0u8; 4];
                         Ok(Value::string(ch.encode_utf8(&mut buf), alloc))
                     }
-                    other => {
-                        Err(Control::Error(ShellError::formatted(
-                            ErrorKind::Type, span, format_args!("cannot index {}", other.type_name()), alloc,
-                        )))
-                    }
+                    other => Err(Control::Error(ShellError::formatted(
+                        ErrorKind::Type,
+                        span,
+                        format_args!("cannot index {}", other.type_name()),
+                        alloc,
+                    ))),
                 }
             }
             Value::Range(r) => {
@@ -1617,28 +1689,25 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         let width = tail.chars().take(e.saturating_sub(s)).map(char::len_utf8).sum::<usize>();
                         Ok(Value::string(tail.get(..width).ok_or_else(out_of_bounds)?, alloc))
                     }
-                    other => {
-                        Err(Control::Error(ShellError::formatted(
-                            ErrorKind::Type, span, format_args!("cannot slice {}", other.type_name()), alloc,
-                        )))
-                    }
+                    other => Err(Control::Error(ShellError::formatted(
+                        ErrorKind::Type,
+                        span,
+                        format_args!("cannot slice {}", other.type_name()),
+                        alloc,
+                    ))),
                 }
             }
-            other => {
-                Err(Control::Error(ShellError::formatted(
-                    ErrorKind::Type, span, format_args!("invalid index type {}", other.type_name()), alloc,
-                )))
-            }
+            other => Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type,
+                span,
+                format_args!("invalid index type {}", other.type_name()),
+                alloc,
+            ))),
         }
     }
 
     /// `base[source == null]` inline row/item filter predicate.
-    fn eval_filter(
-        &mut self,
-        val: Value<'a>,
-        pred: &Expr<'a>,
-        span: Span,
-    ) -> Result<Value<'a>, Control<'a>> {
+    fn eval_filter(&mut self, val: Value<'a>, pred: &Expr<'a>, span: Span) -> Result<Value<'a>, Control<'a>> {
         let alloc = self.alloc;
         match val {
             Value::Table(t) => {
@@ -1666,11 +1735,12 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 }
                 Ok(Value::List(out))
             }
-            other => {
-                Err(Control::Error(ShellError::formatted(
-                    ErrorKind::Type, span, format_args!("cannot filter {} with `[...]`", other.type_name()), alloc,
-                )))
-            }
+            other => Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type,
+                span,
+                format_args!("cannot filter {} with `[...]`", other.type_name()),
+                alloc,
+            ))),
         }
     }
 
@@ -1731,11 +1801,12 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 }
                 Ok(Value::Table(out))
             }
-            other => {
-                Err(Control::Error(ShellError::formatted(
-                    ErrorKind::Type, span, format_args!("cannot project {} with `.{{...}}`", other.type_name()), alloc,
-                )))
-            }
+            other => Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type,
+                span,
+                format_args!("cannot project {} with `.{{...}}`", other.type_name()),
+                alloc,
+            ))),
         }
     }
 
@@ -1754,11 +1825,12 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 Value::Duration(Nanos(n)) => n.checked_neg().map(|x| Value::Duration(Nanos(x))).ok_or_else(|| {
                     Control::Error(ShellError::new(ErrorKind::Overflow, span, "duration negation overflow", alloc))
                 }),
-                other => {
-                    Err(Control::Error(ShellError::formatted(
-                        ErrorKind::Type, span, format_args!("cannot negate {}", other.type_name()), alloc,
-                    )))
-                }
+                other => Err(Control::Error(ShellError::formatted(
+                    ErrorKind::Type,
+                    span,
+                    format_args!("cannot negate {}", other.type_name()),
+                    alloc,
+                ))),
             },
         }
     }
@@ -1797,8 +1869,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         Control::Error(ShellError::new(ErrorKind::Overflow, span, "duration addition overflow", alloc))
                     })
                 }
-                (Value::Date(dt), Value::Duration(Nanos(d)))
-                | (Value::Duration(Nanos(d)), Value::Date(dt)) => dt
+                (Value::Date(dt), Value::Duration(Nanos(d))) | (Value::Duration(Nanos(d)), Value::Date(dt)) => dt
                     .utc_ns
                     .checked_add(d)
                     .map(|ns| Value::Date(DateTime { utc_ns: ns, offset_secs: dt.offset_secs }))
@@ -1826,7 +1897,12 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 }
                 (Value::Duration(Nanos(a)), Value::Duration(Nanos(b))) => {
                     a.checked_sub(b).map(|x| Value::Duration(Nanos(x))).ok_or_else(|| {
-                        Control::Error(ShellError::new(ErrorKind::Overflow, span, "duration subtraction overflow", alloc))
+                        Control::Error(ShellError::new(
+                            ErrorKind::Overflow,
+                            span,
+                            "duration subtraction overflow",
+                            alloc,
+                        ))
                     })
                 }
                 (Value::Date(dt), Value::Duration(Nanos(d))) => dt
@@ -1836,13 +1912,11 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     .ok_or_else(|| {
                         Control::Error(ShellError::new(ErrorKind::Overflow, span, "datetime overflow", alloc))
                     }),
-                (Value::Date(a), Value::Date(b)) => a
-                    .utc_ns
-                    .checked_sub(b.utc_ns)
-                    .map(|ns| Value::Duration(Nanos(ns)))
-                    .ok_or_else(|| {
+                (Value::Date(a), Value::Date(b)) => {
+                    a.utc_ns.checked_sub(b.utc_ns).map(|ns| Value::Duration(Nanos(ns))).ok_or_else(|| {
                         Control::Error(ShellError::new(ErrorKind::Overflow, span, "duration overflow", alloc))
-                    }),
+                    })
+                }
                 (a, b) => binary_type_err("-", &a, &b, span, alloc),
             },
             BinaryOp::Mul => match (lhs, rhs) {
@@ -1854,22 +1928,29 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a * int_float(b))),
                 (Value::Size(Bytes(a)), Value::Int(b)) | (Value::Int(b), Value::Size(Bytes(a))) => {
                     a.checked_mul(b).map(|x| Value::Size(Bytes(x))).ok_or_else(|| {
-                        Control::Error(ShellError::new(ErrorKind::Overflow, span, "size multiplication overflow", alloc))
+                        Control::Error(ShellError::new(
+                            ErrorKind::Overflow,
+                            span,
+                            "size multiplication overflow",
+                            alloc,
+                        ))
                     })
                 }
-                (Value::Size(Bytes(a)), Value::Float(b))
-                | (Value::Float(b), Value::Size(Bytes(a))) => {
+                (Value::Size(Bytes(a)), Value::Float(b)) | (Value::Float(b), Value::Size(Bytes(a))) => {
                     let n = scale_unit(a, b, span, alloc, |x, y| x * y)?;
                     Ok(Value::Size(Bytes(n)))
                 }
-                (Value::Duration(Nanos(a)), Value::Int(b))
-                | (Value::Int(b), Value::Duration(Nanos(a))) => {
+                (Value::Duration(Nanos(a)), Value::Int(b)) | (Value::Int(b), Value::Duration(Nanos(a))) => {
                     a.checked_mul(b).map(|x| Value::Duration(Nanos(x))).ok_or_else(|| {
-                        Control::Error(ShellError::new(ErrorKind::Overflow, span, "duration multiplication overflow", alloc))
+                        Control::Error(ShellError::new(
+                            ErrorKind::Overflow,
+                            span,
+                            "duration multiplication overflow",
+                            alloc,
+                        ))
                     })
                 }
-                (Value::Duration(Nanos(a)), Value::Float(b))
-                | (Value::Float(b), Value::Duration(Nanos(a))) => {
+                (Value::Duration(Nanos(a)), Value::Float(b)) | (Value::Float(b), Value::Duration(Nanos(a))) => {
                     let n = scale_unit(a, b, span, alloc, |x, y| x * y)?;
                     Ok(Value::Duration(Nanos(n)))
                 }
@@ -1888,10 +1969,13 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         )));
                     }
                     self.charge_bytes(total, span)?;
-                    let mut out = Scoped::new(with alloc = alloc { String::with_capacity(total.min(MAX_STRING_REPEAT)) }, alloc);
+                    let mut out =
+                        Scoped::new(with alloc = alloc { String::with_capacity(total.min(MAX_STRING_REPEAT)) }, alloc);
                     for _ in 0..count {
                         self.charge(1, span)?;
-                        with alloc = alloc { out.inner_mut().push_str(s.as_ref()); }
+                        with alloc = alloc {
+                            out.inner_mut().push_str(s.as_ref());
+                        }
                     }
                     Ok(Value::string(out.as_str(), alloc))
                 }
@@ -2154,9 +2238,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 // A byte of pattern can become a full regex term, even on empty
                 // text. Bound the compiled representation separately from DP work.
                 if pat.len() > MAX_ITEMS {
-                    return Err(Control::Error(ShellError::new(
-                        ErrorKind::Budget, span, "pattern too large", alloc,
-                    )));
+                    return Err(Control::Error(ShellError::new(ErrorKind::Budget, span, "pattern too large", alloc)));
                 }
                 self.charge_bytes(text.len().max(1).saturating_mul(pat.len().max(1)), span)?;
                 let matched = with alloc = alloc { match_pattern_str(text, pat, span) }?;
@@ -2193,10 +2275,22 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             }
                             hit
                         }
-                        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-                        | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
-                        | Value::Range(_) | Value::Binary(_) | Value::Output(_) | Value::List(_)
-                        | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => false,
+                        Value::Nothing
+                        | Value::Bool(_)
+                        | Value::Int(_)
+                        | Value::Float(_)
+                        | Value::Path { .. }
+                        | Value::Size(_)
+                        | Value::Duration(_)
+                        | Value::Date(_)
+                        | Value::Range(_)
+                        | Value::Binary(_)
+                        | Value::Output(_)
+                        | Value::List(_)
+                        | Value::Table(_)
+                        | Value::Closure(_)
+                        | Value::CellPath(_)
+                        | Value::Error(_) => false,
                     },
                     Value::String(haystack) => match lhs.as_str() {
                         Some(needle) => haystack.as_ref().contains(needle),
@@ -2224,9 +2318,18 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         }
                         None => false,
                     },
-                    Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-                    | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
-                    | Value::Binary(_) | Value::Output(_) | Value::Closure(_) | Value::CellPath(_)
+                    Value::Nothing
+                    | Value::Bool(_)
+                    | Value::Int(_)
+                    | Value::Float(_)
+                    | Value::Path { .. }
+                    | Value::Size(_)
+                    | Value::Duration(_)
+                    | Value::Date(_)
+                    | Value::Binary(_)
+                    | Value::Output(_)
+                    | Value::Closure(_)
+                    | Value::CellPath(_)
                     | Value::Error(_) => return binary_type_err("in", &lhs, &rhs, span, alloc),
                 };
                 Ok(Value::Bool(if op == BinaryOp::In { found } else { !found }))
@@ -2323,13 +2426,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             }
             Pattern::Range { start, end, inclusive } => {
                 let matched = match val.as_int() {
-                    Some(n) => {
-                        if *inclusive {
-                            n >= *start && n <= *end
-                        } else {
-                            n >= *start && n < *end
-                        }
-                    }
+                    Some(n) => if *inclusive { n >= *start && n <= *end } else { n >= *start && n < *end },
                     None => false,
                 };
                 if matched { Ok(Some(None)) } else { Ok(None) }
@@ -2423,14 +2520,17 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         }
 
         // 4. External process execution via `Request::SpawnExternal`.
-        let mut ext_args = Scoped::new(with alloc = alloc { Vec::with_capacity(call.args.as_slice().len().min(MAX_ITEMS)) }, alloc);
+        let mut ext_args =
+            Scoped::new(with alloc = alloc { Vec::with_capacity(call.args.as_slice().len().min(MAX_ITEMS)) }, alloc);
         for arg in &call.args {
             match arg {
                 CallArg::Positional(e) => {
                     let v = self.eval_expr_inner(e, None, false)?;
                     let arg = with alloc = alloc { value_to_ext_arg(&v, e.span) }?;
                     self.charge_bytes(arg.as_str().len(), e.span)?;
-                    with alloc = alloc { ext_args.inner_mut().push(arg); }
+                    with alloc = alloc {
+                        ext_args.inner_mut().push(arg);
+                    }
                 }
                 CallArg::Flag { name, short, value, .. } => {
                     let prefix = if *short { "-" } else { "--" };
@@ -2454,7 +2554,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             flag.inner_mut().push_str(arg.as_str());
                         }
                     }
-                    with alloc = alloc { ext_args.inner_mut().push(flag); }
+                    with alloc = alloc {
+                        ext_args.inner_mut().push(flag);
+                    }
                 }
             }
         }
@@ -2483,21 +2585,21 @@ impl<'a, 'm> Evaluator<'a, 'm> {
 
         self.charge_bytes(call.head.len().saturating_add(self.state.cwd.len()), call.head_span)?;
         self.charge_cells(self.state.env.len(), 1, call.head_span)?;
-        let mut env_pairs = Scoped::new(with alloc = alloc { Vec::with_capacity(self.state.env.len().min(MAX_ITEMS)) }, alloc);
-        with alloc = alloc { self.state.env.collect_entries(env_pairs.inner_mut()); }
-        let env_bytes = env_pairs.as_slice().iter().fold(0usize, |n, (key, value)| {
-            n.saturating_add(key.len()).saturating_add(value.len())
-        });
+        let mut env_pairs =
+            Scoped::new(with alloc = alloc { Vec::with_capacity(self.state.env.len().min(MAX_ITEMS)) }, alloc);
+        with alloc = alloc {
+            self.state.env.collect_entries(env_pairs.inner_mut());
+        }
+        let env_bytes = env_pairs
+            .as_slice()
+            .iter()
+            .fold(0usize, |n, (key, value)| n.saturating_add(key.len()).saturating_add(value.len()));
         self.charge_bytes(env_bytes, call.head_span)?;
         env_pairs.as_mut_slice().sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
 
         // The PTY consumes terminal input. A pipeline must deliver its own stdin,
         // even when it supplies zero bytes to the final stage.
-        let mode = if interactive_tail && stdin.is_none() {
-            ExternalMode::Interactive
-        } else {
-            ExternalMode::Capture
-        };
+        let mode = if interactive_tail && stdin.is_none() { ExternalMode::Interactive } else { ExternalMode::Capture };
 
         let req = Request::SpawnExternal {
             program: Scoped::new(with alloc = alloc { String::from_str(call.head.as_ref()) }, alloc),
@@ -2548,9 +2650,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             n.saturating_add(usize::try_from(span.len()).unwrap_or(usize::MAX).max(1))
         });
         self.alias_bytes_left = self.alias_bytes_left.checked_sub(bytes).ok_or_else(|| {
-            Control::Error(ShellError::new(
-                ErrorKind::Budget, call.head_span, "alias expansion budget exceeded", alloc,
-            ))
+            Control::Error(ShellError::new(ErrorKind::Budget, call.head_span, "alias expansion budget exceeded", alloc))
         })?;
         self.charge_bytes(bytes, call.head_span)?;
         let mut parsed = crate::parse::parse(expansion, alloc).map_err(Control::Error)?;
@@ -2559,13 +2659,17 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             if let [Stmt::Expr(expr)] = parsed.stmts.as_mut_slice() {
                 if let ExprKind::Call(target) = &mut expr.kind {
                     for arg in &call.args {
-                        with alloc = alloc { target.args.inner_mut().push(arg.clone()); }
+                        with alloc = alloc {
+                            target.args.inner_mut().push(arg.clone());
+                        }
                     }
                 } else if let ExprKind::Pipeline(stages) = &mut expr.kind {
                     if let Some(first) = stages.as_mut_slice().first_mut() {
                         if let ExprKind::Call(target) = &mut first.kind {
                             for arg in &call.args {
-                                with alloc = alloc { target.args.inner_mut().push(arg.clone()); }
+                                with alloc = alloc {
+                                    target.args.inner_mut().push(arg.clone());
+                                }
                             }
                         }
                     }
@@ -2581,9 +2685,16 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     if i == 0 { input.as_ref().map(Share::share) } else { None },
                     interactive_tail && i + 1 == n,
                 ),
-                other @ (Stmt::Let { .. } | Stmt::Assign { .. } | Stmt::Def { .. }
-                | Stmt::Alias { .. } | Stmt::For { .. } | Stmt::While { .. } | Stmt::Loop { .. }
-                | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return { .. }) => self.eval_stmt(other, false, None),
+                other @ (Stmt::Let { .. }
+                | Stmt::Assign { .. }
+                | Stmt::Def { .. }
+                | Stmt::Alias { .. }
+                | Stmt::For { .. }
+                | Stmt::While { .. }
+                | Stmt::Loop { .. }
+                | Stmt::Break(_)
+                | Stmt::Continue(_)
+                | Stmt::Return { .. }) => self.eval_stmt(other, false, None),
             }?;
         }
         Ok(last)
@@ -2605,7 +2716,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             match arg {
                 CallArg::Positional(e) => {
                     let v = self.eval_expr_inner(e, None, false)?;
-                    with alloc = alloc { pos_vals.inner_mut().push((v, e.span)); }
+                    with alloc = alloc {
+                        pos_vals.inner_mut().push((v, e.span));
+                    }
                     arg_i += 1;
                 }
                 CallArg::Flag { name, short, value, span } => {
@@ -2632,7 +2745,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         }
                         None => None,
                     };
-                    with alloc = alloc { flag_vals.inner_mut().push((name.share(), *short, v, *span)); }
+                    with alloc = alloc {
+                        flag_vals.inner_mut().push((name.share(), *short, v, *span));
+                    }
                     arg_i += 1;
                 }
             }
@@ -2650,7 +2765,14 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         self.eval_expr_inner(default_expr, None, false)?
                     } else {
                         return Err(Control::Error(ShellError::formatted(
-                            ErrorKind::Arity, call.head_span, format_args!("missing required argument `{}` for `{}`", param.name.as_ref(), def.name.as_ref()), alloc,
+                            ErrorKind::Arity,
+                            call.head_span,
+                            format_args!(
+                                "missing required argument `{}` for `{}`",
+                                param.name.as_ref(),
+                                def.name.as_ref()
+                            ),
+                            alloc,
                         )));
                     }
                 }
@@ -2725,20 +2847,18 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         res
     }
 
-    fn eval_rust_cell(
-        &mut self,
-        code: &str,
-        input: Value<'a>,
-        span: Span,
-    ) -> Result<Value<'a>, Control<'a>> {
+    fn eval_rust_cell(&mut self, code: &str, input: Value<'a>, span: Span) -> Result<Value<'a>, Control<'a>> {
         let alloc = self.alloc;
         let input_json = to_json_string(&input, true, span, alloc).map_err(Control::Error)?;
         self.charge_bytes(input_json.as_str().len(), span)?;
         self.charge_bytes(code.len().saturating_add(self.state.cwd.len()), span)?;
         self.charge_cells(self.state.rust_cells.len(), 1, span)?;
-        let mut prior_cells = Scoped::new(with alloc = alloc { Vec::with_capacity(self.state.rust_cells.len().min(MAX_ITEMS)) }, alloc);
+        let mut prior_cells =
+            Scoped::new(with alloc = alloc { Vec::with_capacity(self.state.rust_cells.len().min(MAX_ITEMS)) }, alloc);
         for cell in self.state.rust_cells.iter() {
-            with alloc = alloc { prior_cells.inner_mut().push(cell.code.share()); }
+            with alloc = alloc {
+                prior_cells.inner_mut().push(cell.code.share());
+            }
         }
         let req = Request::EvalRust {
             prior_cells,
@@ -2756,11 +2876,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             )));
         };
         if !res.ok {
-            let msg = if !res.stderr.as_str().is_empty() {
-                res.stderr.as_str()
-            } else {
-                "rust cell failed"
-            };
+            let msg = if !res.stderr.as_str().is_empty() { res.stderr.as_str() } else { "rust cell failed" };
             return Err(Control::Error(ShellError::new(ErrorKind::RustCell, span, msg, alloc)));
         }
         let value = if let Some(json_out) = &res.output_json {
@@ -2779,13 +2895,11 @@ impl<'a, 'm> Evaluator<'a, 'm> {
 
 fn floor_quotient<'a>(a: i64, b: i64, span: Span, alloc: Alloc<'a>) -> Result<i64, Control<'a>> {
     if b == 0 {
-        return Err(Control::Error(ShellError::new(
-            ErrorKind::DivisionByZero, span, "division by zero", alloc,
-        )));
+        return Err(Control::Error(ShellError::new(ErrorKind::DivisionByZero, span, "division by zero", alloc)));
     }
-    let q = a.checked_div(b).ok_or_else(|| {
-        Control::Error(ShellError::new(ErrorKind::Overflow, span, "division overflow", alloc))
-    })?;
+    let q = a
+        .checked_div(b)
+        .ok_or_else(|| Control::Error(ShellError::new(ErrorKind::Overflow, span, "division overflow", alloc)))?;
     // A nonzero remainder excludes i64::MIN as the truncated quotient.
     let r = a % b;
     Ok(if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q })
@@ -2802,9 +2916,9 @@ fn scale_unit<'a>(
     if factor == 1.0 {
         Ok(value)
     } else if factor == -1.0 {
-        value.checked_neg().ok_or_else(|| {
-            Control::Error(ShellError::new(ErrorKind::Overflow, span, "unit overflow", alloc))
-        })
+        value
+            .checked_neg()
+            .ok_or_else(|| Control::Error(ShellError::new(ErrorKind::Overflow, span, "unit overflow", alloc)))
     } else {
         integer_result(scale(int_float(value), factor), span, alloc)
     }
@@ -2823,10 +2937,7 @@ fn invalid_env_pair(key: &str, value: &str) -> bool {
     key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0')
 }
 
-fn value_to_ext_arg<'a>(
-    v: &Value<'a>,
-    span: Span,
-) -> Result<Scoped<'a, String>, Control<'a>> using alloc: Alloc<'a> {
+fn value_to_ext_arg<'a>(v: &Value<'a>, span: Span) -> Result<Scoped<'a, String>, Control<'a>> using alloc: Alloc<'a> {
     match v {
         Value::CellPath(_) => crate::builtins::require_string(v, "argument", span, alloc).map_err(Control::Error),
         other => other.try_display_string(span, alloc).map_err(Control::Error),
@@ -2848,12 +2959,7 @@ fn error_to_record<'a>(err: &ShellError<'a>, alloc: Alloc<'a>) -> Value<'a> {
     Value::Record(rec)
 }
 
-fn check_type_ann<'a>(
-    val: &Value<'a>,
-    ty: TypeAnn,
-    span: Span,
-    alloc: Alloc<'a>,
-) -> Result<(), Control<'a>> {
+fn check_type_ann<'a>(val: &Value<'a>, ty: TypeAnn, span: Span, alloc: Alloc<'a>) -> Result<(), Control<'a>> {
     let ok = match ty {
         TypeAnn::Any => true,
         TypeAnn::Nothing => matches!(val, Value::Nothing),
@@ -2876,7 +2982,10 @@ fn check_type_ann<'a>(
         Ok(())
     } else {
         Err(Control::Error(ShellError::formatted(
-            ErrorKind::Type, span, format_args!("type mismatch: expected {:?}, got {}", ty, val.type_name()), alloc,
+            ErrorKind::Type,
+            span,
+            format_args!("type mismatch: expected {:?}, got {}", ty, val.type_name()),
+            alloc,
         )))
     }
 }
@@ -2889,7 +2998,10 @@ fn binary_type_err<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Value<'a>, Control<'a>> {
     Err(Control::Error(ShellError::formatted(
-        ErrorKind::Type, span, format_args!("cannot apply `{op}` to {} and {}", lhs.type_name(), rhs.type_name()), alloc,
+        ErrorKind::Type,
+        span,
+        format_args!("cannot apply `{op}` to {} and {}", lhs.type_name(), rhs.type_name()),
+        alloc,
     )))
 }
 
@@ -2942,16 +3054,15 @@ struct RegexTerm<'a> {
     quant: Quant,
 }
 
-fn match_pattern_str<'a>(
-    text: &str,
-    pat: &str,
-    span: Span,
-) -> Result<bool, Control<'a>> using alloc: Alloc<'a> {
+fn match_pattern_str<'a>(text: &str, pat: &str, span: Span) -> Result<bool, Control<'a>> using alloc: Alloc<'a> {
     // Support glob syntax when the pattern starts with `*` (e.g. `*.rs`).
     if pat.starts_with('*') {
         let glob = blaze_glob::Pattern::new_in(pat, alloc).map_err(|e| {
             Control::Error(ShellError::formatted(
-                ErrorKind::Format, span, format_args!("invalid pattern `{pat}`: {e}"), alloc,
+                ErrorKind::Format,
+                span,
+                format_args!("invalid pattern `{pat}`: {e}"),
+                alloc,
             ))
         })?;
         return Ok(glob.matches(text));
@@ -2971,17 +3082,14 @@ fn match_pattern_str<'a>(
         if used == rest.len() {
             return Ok(matched);
         }
-        rest = rest.get(used.saturating_add(1)..).ok_or_else(|| {
-            Control::Error(ShellError::new(ErrorKind::Format, span, "invalid regex branch", alloc))
-        })?;
+        rest = rest
+            .get(used.saturating_add(1)..)
+            .ok_or_else(|| Control::Error(ShellError::new(ErrorKind::Format, span, "invalid regex branch", alloc)))?;
     }
 }
 
-fn match_regex_branch<'a>(
-    text: &[char],
-    bchars: &[char],
-    span: Span,
-) -> Result<(bool, usize), Control<'a>> using alloc: Alloc<'a> {
+fn match_regex_branch<'a>(text: &[char], bchars: &[char], span: Span) -> Result<(bool, usize), Control<'a>>
+using alloc: Alloc<'a> {
     let anchored_start = bchars.first() == Some(&'^');
     let mut at = if anchored_start { 1 } else { 0 };
     let mut anchored_end = false;
@@ -3036,7 +3144,10 @@ fn match_regex_branch<'a>(
                 let endpoint = |pos: &mut usize| -> Result<char, Control<'a>> {
                     let Some(&c) = bchars.get(*pos) else {
                         return Err(Control::Error(ShellError::new(
-                            ErrorKind::Format, span, "missing character class endpoint", alloc,
+                            ErrorKind::Format,
+                            span,
+                            "missing character class endpoint",
+                            alloc,
                         )));
                     };
                     *pos += 1;
@@ -3045,7 +3156,10 @@ fn match_regex_branch<'a>(
                     }
                     let Some(&escaped) = bchars.get(*pos) else {
                         return Err(Control::Error(ShellError::new(
-                            ErrorKind::Format, span, "trailing backslash in character class", alloc,
+                            ErrorKind::Format,
+                            span,
+                            "trailing backslash in character class",
+                            alloc,
                         )));
                     };
                     *pos += 1;
@@ -3069,7 +3183,10 @@ fn match_regex_branch<'a>(
                         let hi = endpoint(&mut at)?;
                         if lo > hi {
                             return Err(Control::Error(ShellError::new(
-                                ErrorKind::Format, span, "reversed range in character class", alloc,
+                                ErrorKind::Format,
+                                span,
+                                "reversed range in character class",
+                                alloc,
                             )));
                         }
                         ranges.inner_mut().push((lo, hi));
@@ -3120,12 +3237,8 @@ fn match_regex_branch<'a>(
 
 /// Each slot records reachability before its term. Carry the previous row's
 /// diagonal through the scan so nullable terms can advance in the same pass.
-fn dp_match(
-    text: &[char],
-    terms: &[RegexTerm<'_>],
-    anchored_start: bool,
-    anchored_end: bool,
-) -> bool using alloc: Alloc<'_> {
+fn dp_match(text: &[char], terms: &[RegexTerm<'_>], anchored_start: bool, anchored_end: bool) -> bool
+using alloc: Alloc<'_> {
     let mut row = Vec::from_elem(false, terms.len());
     let mut accepted = true;
     for (slot, term) in row.as_mut_slice().iter_mut().zip(terms) {

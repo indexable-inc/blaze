@@ -1,9 +1,6 @@
 //! Strict DER decoding. EC keys and signatures admit at most two length octets, RSA three.
 
-pub(crate) fn read_der_tlv<const MAX: usize>(
-    input: &[u8],
-    expected_tag: u8,
-) -> Option<(&[u8], &[u8])> {
+pub(crate) fn read_der_tlv<const MAX: usize>(input: &[u8], expected_tag: u8) -> Option<(&[u8], &[u8])> {
     let (&tag, rest) = input.split_first()?;
     if tag != expected_tag {
         return None;

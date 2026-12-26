@@ -2,10 +2,7 @@
 //! comparisons, which plain random search misses, the guided phase finds, and a guided phase
 //! that ignores the coverage signal (the planted bug) misses; and the corpus's form.
 
-#![expect(
-    blaze::error_debug,
-    reason = "a test's failure message shows the values it compared as they are"
-)]
+#![expect(blaze::error_debug, reason = "a test's failure message shows the values it compared as they are")]
 
 use super::{CORPUS_FORM, CorpusError, Guided, GuidedConfig, GuidedError, Plant};
 use crate::check::{check, search};
@@ -77,10 +74,7 @@ struct Run {
 
 /// Runs `guided` over `body`, the case's coverage cleared before each case and handed back after
 /// it. The bodies here do not panic, so none is caught.
-fn drive(
-    guided: &mut Guided<'_>,
-    mut body: impl FnMut(&Tape, &mut [u64]) -> Result<(), String>,
-) -> Run {
+fn drive(guided: &mut Guided<'_>, mut body: impl FnMut(&Tape, &mut [u64]) -> Result<(), String>) -> Run {
     let tape = Tape::new(&[], Tail::Calm, guided.most_choices());
     let mut record = Record::new();
     let mut coverage = [0u64; WORDS];
@@ -130,18 +124,14 @@ fn needle_config(seed: u64) -> GuidedConfig {
 /// N at most 10000, about 2,200 expected; to verify by this test):
 /// `guided phase, seed S: the needle at case N of 10000 (corpus K tapes); plain search: none in 10000 cases; coverage-blind phase: none in 10000 cases`
 #[test]
-#[expect(
-    clippy::print_stdout,
-    reason = "the test prints the cases each search needed, which is what it measures"
-)]
+#[expect(clippy::print_stdout, reason = "the test prints the cases each search needed, which is what it measures")]
 fn guided_phase_finds_a_needle_that_plain_and_coverage_blind_search_miss() {
     check(Config::cases(3).shrink_runs(0), |tape: &Tape| {
         let seed = tape.next_u64("guided seed");
 
         // Plain random search: seeds `seed..seed + BUDGET`.
-        let plain = search(Config::cases(BUDGET).first(seed).shrink_runs(0), |tape: &Tape| {
-            needle(tape, &mut [0u64; WORDS])
-        });
+        let plain =
+            search(Config::cases(BUDGET).first(seed).shrink_runs(0), |tape: &Tape| needle(tape, &mut [0u64; WORDS]));
         let Verdict::Passed(plain) = &plain else {
             return Err(format!(
                 "plain random search from seed {seed} found the needle, which it meets once in 2^24 cases: {plain:?}"
@@ -172,9 +162,7 @@ fn guided_phase_finds_a_needle_that_plain_and_coverage_blind_search_miss() {
         }
         let least: Vec<u64> = failed.least.choices.iter().map(|choice| choice.value).collect();
         if least != NEEDLE {
-            return Err(format!(
-                "the guided failure shrank to {least:?}, not the needle's bytes {NEEDLE:?}"
-            ));
+            return Err(format!("the guided failure shrank to {least:?}, not the needle's bytes {NEEDLE:?}"));
         }
 
         // The same seed and the same coverage answers: the same tapes.
@@ -270,11 +258,7 @@ fn a_corpus_round_trips_and_a_cut_or_other_form_is_refused() {
     }
 
     // Refused by name.
-    let refused = |bytes: &[u8], memory: &mut [u64]| match Guided::with_corpus(
-        config.clone(),
-        memory,
-        bytes,
-    ) {
+    let refused = |bytes: &[u8], memory: &mut [u64]| match Guided::with_corpus(config.clone(), memory, bytes) {
         Ok(_) => panic!("{} bytes read as a corpus", bytes.len()),
         Err(error) => error,
     };
@@ -283,10 +267,7 @@ fn a_corpus_round_trips_and_a_cut_or_other_form_is_refused() {
         refused(&bytes[..len - 8], &mut memory),
         GuidedError::Corpus(CorpusError::Cut { at: len - 8, len: len - 8 })
     );
-    assert_eq!(
-        refused(&bytes[..len - 3], &mut memory),
-        GuidedError::Corpus(CorpusError::NotWords { len: len - 3 })
-    );
+    assert_eq!(refused(&bytes[..len - 3], &mut memory), GuidedError::Corpus(CorpusError::NotWords { len: len - 3 }));
     let mut other = bytes.clone();
     other[7] = 2;
     let Ok(word) = other[..8].try_into() else {
@@ -296,16 +277,10 @@ fn a_corpus_round_trips_and_a_cut_or_other_form_is_refused() {
     assert_eq!(refused(&other, &mut memory), GuidedError::Corpus(CorpusError::Form { found }));
     let mut trailing = bytes.clone();
     trailing.extend_from_slice(&[0u8; 8]);
-    assert_eq!(
-        refused(&trailing, &mut memory),
-        GuidedError::Corpus(CorpusError::Trailing { bytes: 8 })
-    );
+    assert_eq!(refused(&trailing, &mut memory), GuidedError::Corpus(CorpusError::Trailing { bytes: 8 }));
     let mut too_many = bytes.clone();
     too_many[8..16].copy_from_slice(&33u64.to_le_bytes());
-    assert_eq!(
-        refused(&too_many, &mut memory),
-        GuidedError::Corpus(CorpusError::TooManyTapes { count: 33, cap: 32 })
-    );
+    assert_eq!(refused(&too_many, &mut memory), GuidedError::Corpus(CorpusError::TooManyTapes { count: 33, cap: 32 }));
 
     // A coverage of the wrong width is refused, naming both.
     let Ok(mut guided) = Guided::new(config, &mut memory) else {

@@ -10,7 +10,7 @@ use blaze_own::{Alloc, AllocFailure, DropWith, cap::Vec, replace_linear};
 
 use crate::check::{CheckOpts, Defect, Proof, check};
 use crate::geom::P3;
-use crate::ids::{VertexPair, MaterialRole, PartId, TriId, VertexId};
+use crate::ids::{MaterialRole, PartId, TriId, VertexId, VertexPair};
 use crate::item;
 use crate::vecs::append;
 
@@ -107,7 +107,13 @@ impl<'a> MeshView<'a> {
                 if index >= vertices {
                     return Err(ShapeError::IndexRange {
                         tri: TriId(crate::vecs::len32(i)),
-                        corner: if corner == 0 { 0 } else if corner == 1 { 1 } else { 2 },
+                        corner: if corner == 0 {
+                            0
+                        } else if corner == 1 {
+                            1
+                        } else {
+                            2
+                        },
                         index,
                         vertices,
                     });
@@ -115,7 +121,11 @@ impl<'a> MeshView<'a> {
             }
         }
         if columns.creases.len() > MOST_VERTICES {
-            return Err(ShapeError::TooMany { column: Column::Creases, len: columns.creases.len(), most: MOST_VERTICES });
+            return Err(ShapeError::TooMany {
+                column: Column::Creases,
+                len: columns.creases.len(),
+                most: MOST_VERTICES,
+            });
         }
         let mut last: Option<VertexPair> = None;
         for (i, &edge) in columns.creases.iter().enumerate() {

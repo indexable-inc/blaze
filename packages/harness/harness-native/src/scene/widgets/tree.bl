@@ -41,16 +41,20 @@ pub fn build(w: WorldRef<'_>) {
         .set(Padding { l: 0.0, r: tree_kind_gap, t: 0.0, b: 0.0 });
 
     // hn::tree::CmdKind
-    w.prefab("hn::tree::CmdKind")
-        .is_a(kind)
-        .set(Icon { glyph: ScriptString::from("\u{EA85}") })
-        .set(tone_ink_faint);
+    w.prefab("hn::tree::CmdKind").is_a(kind).set(Icon { glyph: ScriptString::from("\u{EA85}") }).set(tone_ink_faint);
 
     // hn::tree::Head
     w.prefab("hn::tree::Head")
         .is_a(ui_lead)
         .set(tone_ink)
-        .set(TextStyle { size: size_row, line: line_row, role: 0, bold: 0, weight: weight_tree, ..TextStyle::default() })
+        .set(TextStyle {
+            size: size_row,
+            line: line_row,
+            role: 0,
+            bold: 0,
+            weight: weight_tree,
+            ..TextStyle::default()
+        })
         .set(TextEdit {
             caret: 0,
             anchor: 0,
@@ -64,10 +68,14 @@ pub fn build(w: WorldRef<'_>) {
         });
 
     // hn::tree::Cmd
-    w.prefab("hn::tree::Cmd")
-        .is_a(ui_lead)
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_run, line: 15.0, role: 0, bold: 0, weight: weight_tree, ..TextStyle::default() });
+    w.prefab("hn::tree::Cmd").is_a(ui_lead).set(tone_ink_muted).set(TextStyle {
+        size: size_run,
+        line: 15.0,
+        role: 0,
+        bold: 0,
+        weight: weight_tree,
+        ..TextStyle::default()
+    });
 
     // hn::tree::Trail
     w.prefab("hn::tree::Trail")

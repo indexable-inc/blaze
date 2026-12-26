@@ -41,8 +41,8 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-use core::fmt;
 use blaze_own::Int;
+use core::fmt;
 
 mod event;
 mod plant;

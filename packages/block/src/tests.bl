@@ -21,16 +21,16 @@
 
 use std::{alloc::System, fmt, time::Duration};
 
-use blaze_core::sim::block::{BlockModelPlant, History, Seen, Shape, SimBlock};
 use blaze_core::FileName;
+use blaze_core::sim::block::{BlockModelPlant, History, Seen, Shape, SimBlock};
 use blaze_sim::{Broken, Config, Context, Tape, check, controls};
 
 use super::{
     Aligned, AlignedMut, Block, BlockKind, BlockPlant, BlockSize, Blocks, Device, Durable, Lba, OverFile, OverSim,
 };
+use blaze_file_system::{Dir, Fs, ReadWrite};
 use blaze_path::Path;
 use blaze_runtime::{cx::Cx, io::Io};
-use blaze_file_system::{Dir, Fs, ReadWrite};
 
 blaze_sim::trace_failures!();
 
@@ -145,7 +145,12 @@ impl Room {
 }
 
 /// The whole device read unit by unit, and the unit a latent error kept unread.
-fn image<#[blaze::linear] R: Rig>(rig: &mut R, cx: &Cx, unit_blocks: u64, bad: Option<u64>) -> Result<(Vec<u8>, Option<u64>), Broken<Conform>> {
+fn image<#[blaze::linear] R: Rig>(
+    rig: &mut R,
+    cx: &Cx,
+    unit_blocks: u64,
+    bad: Option<u64>,
+) -> Result<(Vec<u8>, Option<u64>), Broken<Conform>> {
     let facts = rig.block().facts();
     let unit = usize::try_from(unit_blocks * facts.logical.bytes()).expect("test unit fits");
     let units = facts.size.0 / unit_blocks;
@@ -192,17 +197,7 @@ fn run<#[blaze::linear] R: Rig>(plan: &Plan, mut rig: R, cx: &Cx, plant: BlockPl
             }
             other => {
                 if let Err(err) = step_non_crash(
-                    other,
-                    &mut rig,
-                    cx,
-                    plant,
-                    logical,
-                    unit,
-                    unit_blocks,
-                    units,
-                    &mut history,
-                    &mut bad,
-                    &mut stamp,
+                    other, &mut rig, cx, plant, logical, unit, unit_blocks, units, &mut history, &mut bad, &mut stamp,
                 ) {
                     rig.finish(cx);
                     return Err(err);
@@ -281,7 +276,9 @@ fn step_non_crash<#[blaze::linear] R: Rig>(
             match (discarded, rig.discards()) {
                 (Ok(()), true) => {
                     let zeros = vec![0u8; usize::try_from(count * unit).expect("test range fits")];
-                    history.write(first * unit, &zeros, false).map_err(|e| harness("the oracle's discard", format!("{e:?}")))?;
+                    history
+                        .write(first * unit, &zeros, false)
+                        .map_err(|e| harness("the oracle's discard", format!("{e:?}")))?;
                     clears(bad, first, count);
                 }
                 (Err(error), false) if matches!(error.kind, BlockKind::Unbuilt { .. }) => {}
@@ -419,7 +416,9 @@ enum RigIgnore {
 impl blaze_error::Why for RigIgnore {
     fn id(self) -> &'static str {
         match self {
-            RigIgnore::ScratchClose => "scratch-close: the rig's device is a scratch file closed after the run; a failed close loses nothing the oracle judged",
+            RigIgnore::ScratchClose => {
+                "scratch-close: the rig's device is a scratch file closed after the run; a failed close loses nothing the oracle judged"
+            }
         }
     }
 }

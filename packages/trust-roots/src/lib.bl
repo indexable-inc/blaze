@@ -17,7 +17,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::fmt;
 
 use blaze_name::Authority;
-use blaze_runtime::{narrow::Plant, narrow::Allowed};
+use blaze_runtime::{narrow::Allowed, narrow::Plant};
 
 pub use blaze_runtime::io::Anchor;
 

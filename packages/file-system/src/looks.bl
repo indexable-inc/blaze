@@ -30,9 +30,9 @@ use blaze_own::{Alloc, DropWith, LinearGuard, Share as _, Vec as OwnVec, cap::Ve
 
 use super::{Arc, Dir, EntryKind, FsError, FsKind, FsOp, Meta, Rights, Vec, call, scratch_oom, unexpected};
 use blaze_int::idx;
-use blaze_stop::Stopped;
 use blaze_path::Path;
 use blaze_runtime::{cx::Cx, io::Ends, mem::Bytes, safety::IntNarrowExt as _};
+use blaze_stop::Stopped;
 
 /// What one path is now, from a batched look ([`Dir::looks`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -139,7 +139,8 @@ impl<P: Rights> Dir<P> {
             DirName::Named(base) => {
                 // The joined name of each path, in one buffer of the task's frame reused for
                 // every path: no `format!` and no `FileName` made a path, as `beneath` makes.
-                let mut joined = Bytes::new_in(cx.frame(), "blaze_file_system looks: a name joined beneath its directory");
+                let mut joined =
+                    Bytes::new_in(cx.frame(), "blaze_file_system looks: a name joined beneath its directory");
                 let stopped = |stopped| FsError::new(FsOp::Stat, &self.base, FsKind::Stopped(stopped));
                 for path in paths {
                     joined.truncate(0);
@@ -262,7 +263,10 @@ impl fmt::Display for FactsError {
                 at - 1
             ),
             FactsError::TooMany { asked, most } => {
-                write!(f, "blaze_file_system facts_of of {asked} paths: at most {most} (blaze-core's STAMP_MOST) in one ask; split the column")
+                write!(
+                    f,
+                    "blaze_file_system facts_of of {asked} paths: at most {most} (blaze-core's STAMP_MOST) in one ask; split the column"
+                )
             }
             FactsError::OutOfMemory(stopped) => write!(f, "blaze_file_system facts_of: {stopped}"),
             FactsError::Fs(error) => write!(f, "blaze_file_system facts_of: {error}"),
@@ -381,7 +385,12 @@ impl<P: Rights> Dir<P> {
     /// known only once it is listed, and no record keeps it. Each wait is [`Io::wait`], the
     /// one wait (the task's deadline and span); a stop forgets every effect not yet waited
     /// for, so nothing of this call lands after it returns.
-    pub fn facts_of_by<'f, S: Strategy>(&self, cx: &Cx, paths: &[Path], frame: &'f Frame) -> Result<Facts<'f>, FactsError> {
+    pub fn facts_of_by<'f, S: Strategy>(
+        &self,
+        cx: &Cx,
+        paths: &[Path],
+        frame: &'f Frame,
+    ) -> Result<Facts<'f>, FactsError> {
         if paths.len() > STAMP_MOST {
             return Err(FactsError::TooMany { asked: paths.len(), most: STAMP_MOST });
         }
@@ -420,9 +429,7 @@ impl<P: Rights> Dir<P> {
                 order.push(row.trunc_u32());
             }
         }
-        order.sort_unstable_by(|a, b| {
-            folder_of(&paths[idx(*a)]).cmp(folder_of(&paths[idx(*b)])).then(a.cmp(b))
-        });
+        order.sort_unstable_by(|a, b| folder_of(&paths[idx(*a)]).cmp(folder_of(&paths[idx(*b)])).then(a.cmp(b)));
         let mut groups = LinearGuard::new(CapVec::<Group>::new(), move |v| v.drop_with(alloc));
         let mut from = 0;
         while from < n {
@@ -433,7 +440,13 @@ impl<P: Rights> Dir<P> {
             }
             with alloc = alloc {
                 groups.try_reserve(1).map_err(no_room)?;
-                groups.push(Group { from: from.trunc_u32(), to: to.trunc_u32(), folder_at: FOLDER, dir: None, tag: None });
+                groups.push(Group {
+                    from: from.trunc_u32(),
+                    to: to.trunc_u32(),
+                    folder_at: FOLDER,
+                    dir: None,
+                    tag: None,
+                });
             }
             from = to;
         }
@@ -463,10 +476,16 @@ impl<P: Rights> Dir<P> {
                 }
                 continue;
             }
-            with alloc = alloc { batch.try_reserve(rows.len()).map_err(no_room)?; }
+            with alloc = alloc {
+                batch.try_reserve(rows.len()).map_err(no_room)?;
+            }
             for &row in rows {
-                names.push_checked(beneath(&self.base, &mut joined, paths[idx(row)].as_str()).map_err(FactsError::OutOfMemory)?);
-                with alloc = alloc { batch.push(row); }
+                names.push_checked(
+                    beneath(&self.base, &mut joined, paths[idx(row)].as_str()).map_err(FactsError::OutOfMemory)?,
+                );
+                with alloc = alloc {
+                    batch.push(row);
+                }
             }
         }
 
@@ -480,7 +499,9 @@ impl<P: Rights> Dir<P> {
         facts.stamped = asked.trunc_u32();
         let mut frame_stamps = LinearGuard::new(CapVec::<Stamped>::new(), move |v| v.drop_with(alloc));
         let linux_done = if asked > 0 {
-            with alloc = alloc { frame_stamps.try_reserve(asked).map_err(no_room)?; }
+            with alloc = alloc {
+                frame_stamps.try_reserve(asked).map_err(no_room)?;
+            }
             match self.io.linux_stamp_each(cx, &names, |_, stamp| with alloc = alloc { frame_stamps.push(stamp) }) {
                 Some(Ok(())) => true,
                 Some(Err(stopped)) => return Err(stop(FsOp::Stat, stopped)),
@@ -536,7 +557,8 @@ impl<P: Rights> Dir<P> {
                 }
             },
         };
-        let stamps_slice: Option<&[Stamped]> = if linux_done { Some(frame_stamps.as_slice()) } else { stamps.as_deref() };
+        let stamps_slice: Option<&[Stamped]> =
+            if linux_done { Some(frame_stamps.as_slice()) } else { stamps.as_deref() };
         if let Some(stamps) = stamps_slice {
             for (at, &row) in batch.iter().enumerate() {
                 if row != FOLDER {
@@ -580,7 +602,9 @@ impl<P: Rights> Dir<P> {
                     }
                 }
                 Ok(done) => failed = Some(FactsError::Fs(unexpected(FsOp::Entries, dir, done))),
-                Err(stopped) => failed = Some(FactsError::Fs(FsError::new(FsOp::Entries, dir, FsKind::Stopped(stopped)))),
+                Err(stopped) => {
+                    failed = Some(FactsError::Fs(FsError::new(FsOp::Entries, dir, FsKind::Stopped(stopped))))
+                }
             }
         }
         if let Some(failed) = failed {
@@ -593,9 +617,7 @@ impl<P: Rights> Dir<P> {
 
 /// Room for `more` values in `column`, or [`FactsError::OutOfMemory`] naming the column.
 fn room<T>(column: &mut OwnVec<T, &Frame>, more: usize) -> Result<(), FactsError> {
-    column
-        .try_reserve(more)
-        .map_err(|error| FactsError::OutOfMemory(scratch_oom(error, COLUMNS)))
+    column.try_reserve(more).map_err(|error| FactsError::OutOfMemory(scratch_oom(error, COLUMNS)))
 }
 
 /// The text of `path` beneath `base`, joined in `joined` (the task's frame, reused for every

@@ -16,8 +16,8 @@
 //! compare ([`crate::differ`]). [`ModelFrontEnd`] is the third, for tests: its declarations are
 //! given as data, and it asks for the files a test names.
 
-use blaze_own::{Alloc, DropWith, replace_linear};
 use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, replace_linear};
 
 use crate::grammar::Request;
 use crate::key::{CAbi, CDialect, CTarget, Endian};
@@ -47,19 +47,12 @@ pub type FrontState {
 
 /// Folders to search, in order, as a view a front end hands out with its ask.
 #[derive(Clone, Copy, Debug)]
-pub type Search<'m>(
-    text: &'m str,
-    dirs: &'m [SearchDir],
-)
+pub type Search<'m>(text: &'m str, dirs: &'m [SearchDir])
 
 /// One folder of a [`Search`]: its root and its path's bytes in the search's text (an empty
 /// range is the root itself).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub type SearchDir(
-    pub root: Root,
-    pub start: u32,
-    pub end: u32,
-)
+pub type SearchDir(pub root: Root, pub start: u32, pub end: u32)
 
 impl SearchDir {
     /// Decode a directory from the search's shared path buffer.
@@ -90,11 +83,7 @@ impl<'m> Search<'m> {
 }
 
 /// An owned list of folders to search, which a front end keeps and lends out as a [`Search`].
-pub type SearchList<'a>(
-    alloc: Alloc<'a>,
-    text: String,
-    dirs: Vec<SearchDir>,
-)
+pub type SearchList<'a>(alloc: Alloc<'a>, text: String, dirs: Vec<SearchDir>)
 
 impl Drop for SearchList<'_> {
     #[blaze::consumes]
@@ -137,16 +126,16 @@ impl<'a> SearchList<'a> {
 #[derive(Clone, Copy, Debug)]
 pub type FrontEffect<'m> {
     /// The first of `search`'s folders that holds `name`, and its text.
-    Read( name: RelPath<'m>, search: Search<'m> )
+    Read(name: RelPath<'m>, search: Search<'m>)
 }
 
 /// What a front end is stepped with.
 #[derive(Clone, Copy, Debug)]
 pub type FrontInput<'e> {
     /// The request, the target and the dialect: the front end copies what it keeps.
-    Begin( request: &'e Request<'e>, target: CTarget<'e>, dialect: CDialect ) |
+    Begin(request: &'e Request<'e>, target: CTarget<'e>, dialect: CDialect) |
     /// The answer to the ask out: the file found, as the `file`-th answered.
-    File( file: FileNo, place: Place<'e>, text: &'e [u8] ) |
+    File(file: FileNo, place: Place<'e>, text: &'e [u8]) |
     /// The answer to the ask out: no folder holds the name.
     Missing |
     /// Time passed, with no answer: for a front end that works between asks.
@@ -157,20 +146,20 @@ pub type FrontInput<'e> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub type FrontFault {
     NoRootHeader |
-    UnexpectedFile( file: FileNo ) |
+    UnexpectedFile(file: FileNo) |
     /// An `#include` (or a root header) no folder holds.
     NotFound |
     /// A C error, by the front end's diagnostic code.
-    Diagnostic( code: u32 ) |
+    Diagnostic(code: u32) |
     /// A model the builder refused.
     Model(ModelError) |
     /// A path of the request or of an `#include` that is not a relative path under its root.
     Path(PlaceError) |
     /// Stepped with an input its state does not take.
-    OutOfState( state: FrontState ) |
+    OutOfState(state: FrontState) |
     /// The front end's process ended without an answer (a crash: rule 20 fails this task alone),
     /// with its exit status.
-    Ended( status: i32 ) |
+    Ended(status: i32) |
     /// Its deadline passed (rule 18).
     Deadline
 }
@@ -178,11 +167,7 @@ pub type FrontFault {
 /// A front end's error: the file it is in (`None` before the first, or for the request as a
 /// whole), the byte in that file, and the fault.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub type FrontError(
-    pub file: Option<FileNo>,
-    pub at: u32,
-    pub fault: FrontFault,
-)
+pub type FrontError(pub file: Option<FileNo>, pub at: u32, pub fault: FrontFault)
 
 /// A C front end, a machine on D170 C5's shape.
 pub trait CFrontEnd<'a> {
@@ -211,10 +196,7 @@ pub fn abi_row(abi: &CAbi) -> AbiRow {
 /// whether in `<>` (searched in the include folders, then the shelf) or `""` (the first root
 /// header's folder first).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub type ModelInclude<'t>(
-    pub name: &'t str,
-    pub angled: bool,
-)
+pub type ModelInclude<'t>(pub name: &'t str, pub angled: bool)
 
 /// The front end for tests: it asks for each root header and then each of `includes`, and on
 /// the last answer builds its model by `build`, which is the test's data. A missing file stops
@@ -338,8 +320,10 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> CFrontEnd<'
                 let file = (self.next >= self.headers).then_some(FileNo(0));
                 self.fail(FrontError { file, at: 0, fault: FrontFault::NotFound })
             }
-            (FrontState::Working | FrontState::Done | FrontState::Failed,
-                FrontInput::Begin { .. } | FrontInput::File { .. } | FrontInput::Missing | FrontInput::Tick)
+            (
+                FrontState::Working | FrontState::Done | FrontState::Failed,
+                FrontInput::Begin { .. } | FrontInput::File { .. } | FrontInput::Missing | FrontInput::Tick,
+            )
             | (FrontState::Begin, FrontInput::File { .. } | FrontInput::Missing | FrontInput::Tick)
             | (FrontState::Reading, FrontInput::Begin { .. } | FrontInput::Tick) => {
                 let error = self.error(0, FrontFault::OutOfState { state: self.state });

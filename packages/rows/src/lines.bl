@@ -8,16 +8,9 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::rc::Rc;
 
-pub type Line(
-    pub path: String,
-    pub number: usize,
-    pub text: String,
-)
+pub type Line(pub path: String, pub number: usize, pub text: String)
 
-pub type Scan<S, P>(
-    input: Query<S, P>,
-    skipped: Rc<Cell<usize>>,
-)
+pub type Scan<S, P>(input: Query<S, P>, skipped: Rc<Cell<usize>>)
 
 impl<S: FileSource, P: Checks<S>> Query<S, P>
 where
@@ -62,7 +55,9 @@ where
     S::Disk: Storage,
 {
     type Row = Line;
-    fn previewable(self) -> bool { self.input.previewable() }
+    fn previewable(self) -> bool {
+        self.input.previewable()
+    }
     type Entry = ();
     type Size = ();
     fn size(_: &Line) {}
@@ -90,18 +85,14 @@ where
 }
 
 pub type Lines<S, P = All>(Query<S, P>, Rc<Cell<usize>>)
-pub type Collected(
-    pub rows: Vec<Line>,
-    pub skipped: usize,
-)
+pub type Collected(pub rows: Vec<Line>, pub skipped: usize)
 
-pub type Count(
-    pub rows: usize,
-    pub skipped: usize,
-)
+pub type Count(pub rows: usize, pub skipped: usize)
 
 impl<S: Source<Row = Line>, P: Checks<S>> Lines<S, P> {
-    pub fn query(self) -> &Query<S, P> { &self.0 }
+    pub fn query(self) -> &Query<S, P> {
+        &self.0
+    }
     pub fn r#where<F: Fn(&Line) -> bool>(move self, move f: F) -> Lines<S, Then<P, F>> {
         Lines(self.0.r#where(move f), self.1)
     }

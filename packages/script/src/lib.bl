@@ -95,9 +95,9 @@ pub fn fan_out<T: Sync, R: Send>(jobs: usize, items: &[T], f: impl Fn(&T) -> R +
             let tx = tx.clone();
             let worker = move || {
                 // Only index ownership is shared here. The channel publishes each result.
-                while let Ok(i) = next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |i| {
-                    (i < items.len()).then(|| i + 1)
-                }) {
+                while let Ok(i) =
+                    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |i| (i < items.len()).then(|| i + 1))
+                {
                     if tx.send((i, f(&items[i]))).is_err() {
                         break;
                     }
@@ -189,7 +189,8 @@ impl Ran {
 /// Capture both pipes without a deadline, sharing the caller's foreground signals.
 /// Report start, read and wait errors separately.
 pub fn run(argv: &[&str], cwd: &Path) -> Result<Ran, String> {
-    run_captured(argv, cwd, Duration::MAX, child::GroupMode::Inherited)?.ok_or_else(|| "capture exceeded Duration::MAX".to_owned())
+    run_captured(argv, cwd, Duration::MAX, child::GroupMode::Inherited)?
+        .ok_or_else(|| "capture exceeded Duration::MAX".to_owned())
 }
 
 /// Runs `argv` in `cwd` with this process's standard input, output and error, as Python's

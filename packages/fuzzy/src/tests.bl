@@ -92,9 +92,10 @@ fn a_long_window_considers_the_last_possible_start() {
 fn check_scan<const N: usize>(tokens: [&str; N], text: &str, separator: char) {
     let terms = tokens.map(|t| super::Term::parse(t, super::Case::Smart, false).unwrap());
     let mut reference = super::Matcher::new();
-    let mut expected = text.split_terminator(separator).enumerate().filter_map(|(index, line)| {
-        Some((index, line, reference.score(&terms, line)?))
-    });
+    let mut expected = text
+        .split_terminator(separator)
+        .enumerate()
+        .filter_map(|(index, line)| Some((index, line, reference.score(&terms, line)?)));
     super::Matcher::new().scan(&terms, text, separator, |hit| {
         assert_eq!(expected.next(), Some((hit.index, hit.text, hit.score)));
     });

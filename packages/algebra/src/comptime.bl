@@ -138,14 +138,30 @@ impl<const N: usize> ConstGraph<N> {
             | (Op::Mul(a1, a2), Op::Mul(b1, b2))
             | (Op::Div(a1, a2), Op::Div(b1, b2))
             | (Op::Pow(a1, a2), Op::Pow(b1, b2)) => a1.0 == b1.0 && a2.0 == b2.0,
-            (Op::Select(c1, t1, e1), Op::Select(c2, t2, e2))
-            | (Op::Fma(c1, t1, e1), Op::Fma(c2, t2, e2)) => {
+            (Op::Select(c1, t1, e1), Op::Select(c2, t2, e2)) | (Op::Fma(c1, t1, e1), Op::Fma(c2, t2, e2)) => {
                 c1.0 == c2.0 && t1.0 == t2.0 && e1.0 == e2.0
             }
-            (Op::Const(_) | Op::Var(_) | Op::Neg(_) | Op::Sin(_) | Op::Cos(_) | Op::Tan(_)
-            | Op::Exp(_) | Op::Ln(_) | Op::Sqrt(_) | Op::Tanh(_) | Op::Abs(_)
-            | Op::Add(..) | Op::Sub(..) | Op::Mul(..) | Op::Div(..) | Op::Pow(..)
-            | Op::Select(..) | Op::Fma(..), _) => false,
+            (
+                Op::Const(_)
+                | Op::Var(_)
+                | Op::Neg(_)
+                | Op::Sin(_)
+                | Op::Cos(_)
+                | Op::Tan(_)
+                | Op::Exp(_)
+                | Op::Ln(_)
+                | Op::Sqrt(_)
+                | Op::Tanh(_)
+                | Op::Abs(_)
+                | Op::Add(..)
+                | Op::Sub(..)
+                | Op::Mul(..)
+                | Op::Div(..)
+                | Op::Pow(..)
+                | Op::Select(..)
+                | Op::Fma(..),
+                _,
+            ) => false,
         }
     }
 
@@ -253,16 +269,20 @@ impl<const N: usize> ConstGraph<N> {
                     return self.node(ConstExpr(t.0));
                 }
                 if let Some(cv) = self.const_of(ConstExpr(c.0)) {
-                    return if cv > 0.0 {
-                        self.node(ConstExpr(t.0))
-                    } else {
-                        self.node(ConstExpr(e.0))
-                    };
+                    return if cv > 0.0 { self.node(ConstExpr(t.0)) } else { self.node(ConstExpr(e.0)) };
                 }
                 Op::Select(c, t, e)
             }
-            Op::Var(_) | Op::Sin(_) | Op::Cos(_) | Op::Tan(_) | Op::Exp(_) | Op::Ln(_)
-            | Op::Sqrt(_) | Op::Tanh(_) | Op::Abs(_) | Op::Fma(..) => op,
+            Op::Var(_)
+            | Op::Sin(_)
+            | Op::Cos(_)
+            | Op::Tan(_)
+            | Op::Exp(_)
+            | Op::Ln(_)
+            | Op::Sqrt(_)
+            | Op::Tanh(_)
+            | Op::Abs(_)
+            | Op::Fma(..) => op,
         }
     }
 
@@ -375,11 +395,7 @@ impl<const N: usize> ConstGraph<N> {
                 | Op::Abs(a) => {
                     set_slice(&mut needed, idx_u32(a.0), true);
                 }
-                Op::Add(a, b)
-                | Op::Sub(a, b)
-                | Op::Mul(a, b)
-                | Op::Div(a, b)
-                | Op::Pow(a, b) => {
+                Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
                     set_slice(&mut needed, idx_u32(a.0), true);
                     set_slice(&mut needed, idx_u32(b.0), true);
                 }
@@ -406,13 +422,7 @@ impl<const N: usize> ConstGraph<N> {
         matches!(self.const_of(d), Some(x) if x == 0.0)
     }
 
-    const fn product_derivative(
-        &mut self,
-        u: ExprId,
-        v: ExprId,
-        du: ConstExpr,
-        dv: ConstExpr,
-    ) -> ConstExpr {
+    const fn product_derivative(&mut self, u: ExprId, v: ExprId, du: ConstExpr, dv: ConstExpr) -> ConstExpr {
         match (self.inactive(du), self.inactive(dv)) {
             (true, true) => du,
             (true, false) => self.mul(ConstExpr(u.0), dv),
@@ -441,8 +451,15 @@ impl<const N: usize> ConstGraph<N> {
                 let out = match op {
                     Op::Const(_) => self.lit(0.0),
                     Op::Var(v) => self.lit(if v.0 == wrt_var { 1.0 } else { 0.0 }),
-                    Op::Neg(u) | Op::Sin(u) | Op::Cos(u) | Op::Tan(u) | Op::Exp(u)
-                    | Op::Ln(u) | Op::Sqrt(u) | Op::Tanh(u) | Op::Abs(u)
+                    Op::Neg(u)
+                    | Op::Sin(u)
+                    | Op::Cos(u)
+                    | Op::Tan(u)
+                    | Op::Exp(u)
+                    | Op::Ln(u)
+                    | Op::Sqrt(u)
+                    | Op::Tanh(u)
+                    | Op::Abs(u)
                         if self.inactive(ConstExpr(get_u32(&cache, idx_u32(u.0), u32::MAX))) =>
                     {
                         self.lit(0.0)
@@ -630,8 +647,9 @@ impl<const N: usize> ConstGraph<N> {
                         get_f64(&vals, idx_u32(c.0), f64::NAN),
                     ),
                     Op::Abs(a) => get_f64(&vals, idx_u32(a.0), f64::NAN).abs(),
-                    Op::Sin(_) | Op::Cos(_) | Op::Tan(_) | Op::Exp(_) | Op::Ln(_)
-                    | Op::Sqrt(_) | Op::Tanh(_) => f64::NAN,
+                    Op::Sin(_) | Op::Cos(_) | Op::Tan(_) | Op::Exp(_) | Op::Ln(_) | Op::Sqrt(_) | Op::Tanh(_) => {
+                        f64::NAN
+                    }
                 };
                 set_slice(&mut vals, i, val);
             }
@@ -663,10 +681,9 @@ impl<const N: usize> ConstGraph<N> {
                     Op::Sub(a, b) => get_f64(&vals, idx_u32(a.0), f64::NAN) - get_f64(&vals, idx_u32(b.0), f64::NAN),
                     Op::Mul(a, b) => get_f64(&vals, idx_u32(a.0), f64::NAN) * get_f64(&vals, idx_u32(b.0), f64::NAN),
                     Op::Div(a, b) => get_f64(&vals, idx_u32(a.0), f64::NAN) / get_f64(&vals, idx_u32(b.0), f64::NAN),
-                    Op::Pow(a, b) => blaze_math::pow(
-                        get_f64(&vals, idx_u32(a.0), f64::NAN),
-                        get_f64(&vals, idx_u32(b.0), f64::NAN),
-                    ),
+                    Op::Pow(a, b) => {
+                        blaze_math::pow(get_f64(&vals, idx_u32(a.0), f64::NAN), get_f64(&vals, idx_u32(b.0), f64::NAN))
+                    }
                     Op::Sin(a) => blaze_math::sin(get_f64(&vals, idx_u32(a.0), f64::NAN)),
                     Op::Cos(a) => blaze_math::cos(get_f64(&vals, idx_u32(a.0), f64::NAN)),
                     Op::Tan(a) => blaze_math::tan(get_f64(&vals, idx_u32(a.0), f64::NAN)),

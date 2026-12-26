@@ -4,9 +4,12 @@ use std::{
     time::Instant,
 };
 
-use blaze_runtime::{Plant, test::{root, world}};
-use blaze_runtime::{Cx, io::Io, mem::TASK_FRAME, task::Class};
 use crate::par::{self, Grain, ParError};
+use blaze_runtime::{Cx, io::Io, mem::TASK_FRAME, task::Class};
+use blaze_runtime::{
+    Plant,
+    test::{root, world},
+};
 
 #[test]
 fn par_weighted_and_dynamic_visit_every_item_exactly_once() {
@@ -17,19 +20,11 @@ fn par_weighted_and_dynamic_visit_every_item_exactly_once() {
     // 1. `for_each_weighted` with skewed item weights visits every item exactly once.
     let weights: Vec<u64> = (0..64).map(|i| if i % 13 == 0 { 1000 } else { 10 }).collect();
     let mut visits = vec![0u32; weights.len()];
-    let res = par::for_each_weighted(
-        &cx,
-        &scope,
-        &mut visits[..],
-        &weights,
-        50,
-        64 * 1024,
-        |chunk: &mut [u32]| {
-            for v in chunk {
-                *v += 1;
-            }
-        },
-    );
+    let res = par::for_each_weighted(&cx, &scope, &mut visits[..], &weights, 50, 64 * 1024, |chunk: &mut [u32]| {
+        for v in chunk {
+            *v += 1;
+        }
+    });
     assert!(res.is_ok(), "for_each_weighted failed: {res:?}");
     assert!(visits.iter().all(|&v| v == 1), "every weighted item must be visited once");
 
@@ -132,7 +127,8 @@ fn float_sum(cx: &Cx) -> f64 {
     let xs: Vec<f64> = (0..10_000).map(|i| 1.0 / (1.0 + f64::from(i))).collect();
     let scope = cx.scope();
     let grain = Grain::new(NonZeroUsize::new(64).expect("64"), TASK_FRAME);
-    let sum = par::reduce(cx, &scope, &xs[..], grain, || 0.0, |sum, xs: &[f64]| sum + xs.iter().sum::<f64>(), |a, b| a + b);
+    let sum =
+        par::reduce(cx, &scope, &xs[..], grain, || 0.0, |sum, xs: &[f64]| sum + xs.iter().sum::<f64>(), |a, b| a + b);
     let joined = scope.join(cx);
     joined.expect("the par scope");
     sum.expect("the reduce")

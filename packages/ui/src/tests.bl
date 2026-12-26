@@ -11,14 +11,15 @@ use core::fmt::Write as _;
 
 use blaze_ecs::IncrementalCount;
 use blaze_ecs::guarded::{guard, guard_in};
-use blaze_own::{FixedString, String as OwnString, cap::Vec};
 use blaze_own::testing::heap;
+use blaze_own::{FixedString, String as OwnString, cap::Vec};
 use gpu::emit::StackWriter;
 use gpu::prelude::{Position, Vec2 as GVec2, Vec4 as GVec4, vec2 as gvec2, vec4 as gvec4};
 
+use crate::UiError;
 use crate::components::{
-    BadgeTone, ComputedRect, Focused, Hovered, Inspects, LabelText, SliderState, TextInputState,
-    ToggleState, TreeRowState, WidgetKind,
+    BadgeTone, ComputedRect, Focused, Hovered, Inspects, LabelText, SliderState, TextInputState, ToggleState,
+    TreeRowState, WidgetKind,
 };
 use crate::dock::{DropZone, SplitDir};
 use crate::input::{InputEvent, Key, UiEvent};
@@ -28,7 +29,6 @@ use crate::types::{Edges, Rect, ThemeKind};
 use crate::ui::UiContext;
 use crate::virtual_list::VirtualList;
 use crate::workbench::WorkbenchApp;
-use crate::UiError;
 
 fn test_alloc() -> blaze_own::Alloc<'static> {
     heap().alloc()
@@ -85,14 +85,8 @@ fn cpu_software_rasterizer_verifies_sdf_rounded_rect_and_clip_math() {
     }
 
     let mut fb = [GVec4::splat(0.0); 16 * 16];
-    let quad: [GVec2; 6] = [
-        gvec2(-1.0, -1.0),
-        gvec2(1.0, -1.0),
-        gvec2(1.0, 1.0),
-        gvec2(-1.0, -1.0),
-        gvec2(1.0, 1.0),
-        gvec2(-1.0, 1.0),
-    ];
+    let quad: [GVec2; 6] =
+        [gvec2(-1.0, -1.0), gvec2(1.0, -1.0), gvec2(1.0, 1.0), gvec2(-1.0, -1.0), gvec2(1.0, 1.0), gvec2(-1.0, 1.0)];
     gpu::cpu::rasterize_triangles(
         16,
         16,
@@ -163,17 +157,15 @@ fn two_pass_layout_flex_clip_and_input_interaction_work_end_to_end() -> Result<(
         let ui = &mut owner.0;
         let bar = ui.spawn_toolbar(ui.root, "Bar", 40.0)?;
         let btn = ui.spawn_button(bar, "RunBtn", "Run", 77, true)?;
-        let body = ui
-            .spawn_container(
-                ui.root,
-                "Body",
-                crate::WidgetKind::Panel,
-                LayoutStyle::column().fill().pad(Edges::all(10.0)).gap(8.0).clip(true),
-                Some(ui.prefabs.panel),
-            )?;
+        let body = ui.spawn_container(
+            ui.root,
+            "Body",
+            crate::WidgetKind::Panel,
+            LayoutStyle::column().fill().pad(Edges::all(10.0)).gap(8.0).clip(true),
+            Some(ui.prefabs.panel),
+        )?;
         let tog = ui.spawn_toggle(body, "FlagToggle", "Enable LTO", false, 88)?;
-        let sld = ui
-            .spawn_slider(body, "ScaleSlider", "Scale", SliderState::new(0.5, 0.0, 1.0, 0.1, 1), 89)?;
+        let sld = ui.spawn_slider(body, "ScaleSlider", "Scale", SliderState::new(0.5, 0.0, 1.0, 0.1, 1), 89)?;
         let inp = ui.spawn_text_input(body, "QueryInput", "", "Search...", 90)?;
 
         ui.render_frame((width: 800.0, height: 600.0, dpr: 2.0, time: 0.0), None)?;
@@ -278,9 +270,7 @@ fn flex_row_subtext_resizes_its_auto_parent() -> Result<(), UiError> {
         let mut owner = guard_in(UiContext::new_in(alloc)?, alloc);
         let ui = &mut owner.0;
         let bar = ui.spawn_toolbar(ui.root, "Bar", 40.0)?;
-        let group = ui.spawn_container(
-            bar, "Group", WidgetKind::Container, LayoutStyle::column(), None,
-        )?;
+        let group = ui.spawn_container(bar, "Group", WidgetKind::Container, LayoutStyle::column(), None)?;
         let row = ui.spawn_property_row(group, "Row", "Key", "1")?;
         ui.render_frame((width: 500.0, height: 100.0, dpr: 1.0, time: 0.0), None)?;
         let before = ui.world.get::<ComputedRect>(group)?.ok_or(UiError::InvalidEntity(group))?.rect.w;
@@ -305,22 +295,18 @@ fn focused_input_only_reports_committed_utf8_edits() -> Result<(), UiError> {
         }
         ui.input.events.clear();
         ui.handle_input(InputEvent::TextChar('é'))?;
-        ui.handle_input(InputEvent::KeyDown {
-            key: Key::Char('a'), shift: false, ctrl_or_meta: true,
-        })?;
+        ui.handle_input(InputEvent::KeyDown { key: Key::Char('a'), shift: false, ctrl_or_meta: true })?;
         assert!(ui.input.events.is_empty());
         ui.handle_input(InputEvent::TextChar('x'))?;
         ui.handle_input(InputEvent::TextChar('y'))?;
         assert_eq!(ui.input.events.len(), 1);
         ui.input.events.clear();
         ui.world.add_tag_typed::<crate::Disabled>(field)?;
-        ui.handle_input(InputEvent::KeyDown {
-            key: Key::Backspace, shift: false, ctrl_or_meta: false,
-        })?;
+        ui.handle_input(InputEvent::KeyDown { key: Key::Backspace, shift: false, ctrl_or_meta: false })?;
         ui.handle_input(InputEvent::TextChar('z'))?;
         assert!(ui.input.events.is_empty());
-        let st = ui.world.get::<TextInputState<blaze_own::Alloc<'static>>>(field)?
-            .ok_or(UiError::InvalidEntity(field))?;
+        let st =
+            ui.world.get::<TextInputState<blaze_own::Alloc<'static>>>(field)?.ok_or(UiError::InvalidEntity(field))?;
         assert_eq!(st.cursor, 128);
         assert!(st.text.as_str().ends_with('x'));
     }
@@ -355,9 +341,7 @@ fn ecs_dock_workspace_splits_drags_maximizes_and_prunes_empty_leaves() -> Result
         ui.handle_input(InputEvent::DoubleClick { x: header.x, y: header.y })?;
         ui.render_frame((width: bounds.w, height: bounds.h, dpr: 1.0, time: 0.0), Some(bounds))?;
         assert_eq!(ui.dock.leaves.len(), 1);
-        ui.handle_input(InputEvent::KeyDown {
-            key: Key::Escape, shift: false, ctrl_or_meta: false,
-        })?;
+        ui.handle_input(InputEvent::KeyDown { key: Key::Escape, shift: false, ctrl_or_meta: false })?;
         ui.render_frame((width: bounds.w, height: bounds.h, dpr: 1.0, time: 0.0), Some(bounds))?;
         assert_eq!(ui.dock.leaves.len(), 2);
 
@@ -423,28 +407,25 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() -> Resul
         // Top bar with a fixed-width reactive `unread` badge + a fixed-size sibling card (layout boundary!).
         let bar = ui.spawn_toolbar(ui.root, "BenchBar", 36.0)?;
         let unread_badge = ui.spawn_badge(bar, "UnreadBadge", "0 unread", BadgeTone::Fire)?;
-        ui.world
-            .set_copy(unread_badge, LayoutStyle::row().width(Sizing::Fixed(110.0)).height(Sizing::Fixed(20.0)))?;
+        ui.world.set_copy(unread_badge, LayoutStyle::row().width(Sizing::Fixed(110.0)).height(Sizing::Fixed(20.0)))?;
 
-        let card = ui
-            .spawn_container(
-                ui.root,
-                "SiblingCard",
-                WidgetKind::Card,
-                LayoutStyle::row().width(Sizing::Fixed(320.0)).height(Sizing::Fixed(32.0)).pad(Edges::all(4.0)),
-                Some(ui.prefabs.card),
-            )?;
+        let card = ui.spawn_container(
+            ui.root,
+            "SiblingCard",
+            WidgetKind::Card,
+            LayoutStyle::row().width(Sizing::Fixed(320.0)).height(Sizing::Fixed(32.0)).pad(Edges::all(4.0)),
+            Some(ui.prefabs.card),
+        )?;
         let auto_lbl = ui.spawn_label(card, "AutoCardLabel", "Ready", false)?;
 
         // Scrollable 3,000-row list mirroring zortax's "A Critique of GPUI" sparse-update benchmark.
-        let list = ui
-            .spawn_container(
-                ui.root,
-                "List3000",
-                WidgetKind::Panel,
-                LayoutStyle::column().fill().scrollable(true).clip(true),
-                Some(ui.prefabs.panel),
-            )?;
+        let list = ui.spawn_container(
+            ui.root,
+            "List3000",
+            WidgetKind::Panel,
+            LayoutStyle::column().fill().scrollable(true).clip(true),
+            Some(ui.prefabs.panel),
+        )?;
 
         let mut count = guard(IncrementalCount::<u32>::new(&mut ui.reactive)?, alloc);
         let unread = &mut count.0;
@@ -458,15 +439,14 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() -> Resul
             lbl_buf.clear();
             write!(name_buf, "Row{i}")?;
             write!(lbl_buf, "Thread #{i:04}")?;
-            let e = ui
-                .spawn_tree_row(
-                    list,
-                    name_buf.as_str(),
-                    lbl_buf.as_str(),
-                    "meta",
-                    TreeRowState { depth: 0, has_children: false, expanded: false, target: None },
-                    10_000 + i,
-                )?;
+            let e = ui.spawn_tree_row(
+                list,
+                name_buf.as_str(),
+                lbl_buf.as_str(),
+                "meta",
+                TreeRowState { depth: 0, has_children: false, expanded: false, target: None },
+                10_000 + i,
+            )?;
             rows.try_push(e).map_err(|r| r.why)?;
             let _ = unread.upsert(&mut ui.reactive, i, i % 10 == 0)?;
         }
@@ -484,8 +464,11 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() -> Resul
         assert!(ui.last_stats.layout_nodes_visited >= 3000);
         assert!(ui.last_stats.paint_nodes_visited >= 3000);
         assert_eq!(
-            ui.world.get::<LabelText<blaze_own::Alloc<'static>>>(unread_badge)?
-                .ok_or(UiError::InvalidEntity(unread_badge))?.0.as_str(),
+            ui.world
+                .get::<LabelText<blaze_own::Alloc<'static>>>(unread_badge)?
+                .ok_or(UiError::InvalidEntity(unread_badge))?
+                .0
+                .as_str(),
             "300 unread"
         );
 
@@ -537,8 +520,11 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() -> Resul
         assert_eq!(ui.last_stats.paint_nodes_visited, 1);
         assert!(ui.last_stats.reactive_evals >= 1);
         assert_eq!(
-            ui.world.get::<LabelText<blaze_own::Alloc<'static>>>(unread_badge)?
-                .ok_or(UiError::InvalidEntity(unread_badge))?.0.as_str(),
+            ui.world
+                .get::<LabelText<blaze_own::Alloc<'static>>>(unread_badge)?
+                .ok_or(UiError::InvalidEntity(unread_badge))?
+                .0
+                .as_str(),
             "299 unread"
         );
 
@@ -561,14 +547,13 @@ fn virtual_list_100k_rows_fixed_and_variable_heights() -> Result<(), UiError> {
     with alloc = alloc {
         let mut owner = guard_in(UiContext::new_in(alloc)?, alloc);
         let ui = &mut owner.0;
-        let container = ui
-            .spawn_container(
-                ui.root,
-                "VListHost",
-                WidgetKind::Panel,
-                LayoutStyle::column().fill().clip(true),
-                Some(ui.prefabs.panel),
-            )?;
+        let container = ui.spawn_container(
+            ui.root,
+            "VListHost",
+            WidgetKind::Panel,
+            LayoutStyle::column().fill().clip(true),
+            Some(ui.prefabs.panel),
+        )?;
 
         // 1. Fixed-height VirtualList over 100,000 items backed by a fixed 30-entity pool.
         let mut vlist = VirtualList::new_fixed_in(100_000, 24.0, alloc);
@@ -593,8 +578,11 @@ fn virtual_list_100k_rows_fixed_and_variable_heights() -> Result<(), UiError> {
         assert_eq!(vis_mid.first_row, 50_000);
         assert_eq!(ui.world.live_count(), entities_after_mount);
         assert_eq!(
-            ui.world.get::<LabelText<blaze_own::Alloc<'static>>>(vlist.pool[0])?
-                .ok_or(UiError::InvalidEntity(vlist.pool[0]))?.0.as_str(),
+            ui.world
+                .get::<LabelText<blaze_own::Alloc<'static>>>(vlist.pool[0])?
+                .ok_or(UiError::InvalidEntity(vlist.pool[0]))?
+                .0
+                .as_str(),
             "Item #050000"
         );
         ui.render_frame((width: 800.0, height: 600.0, dpr: 2.0, time: 0.016), None)?;
@@ -692,9 +680,7 @@ fn workbench_100k_lab_actions_patch_incrementally() -> Result<(), UiError> {
 #[test]
 fn rust_gpu_slug_shader_emits_wgsl_and_msl_and_evaluates_on_cpu_at_any_zoom() -> Result<(), UiError> {
     use crate::slug::{PathBuilder, pack_outline_into, slug_render_cpu};
-    use crate::slug_shader::{
-        SiteUniform, SlugSiteVaryings, emit_slug_site_msl, emit_slug_site_wgsl, slug_site_fs,
-    };
+    use crate::slug_shader::{SiteUniform, SlugSiteVaryings, emit_slug_site_msl, emit_slug_site_wgsl, slug_site_fs};
 
     // 1. Verify real Rust `#[gpu::vertex(ir)]` + `#[gpu::fragment(ir)]` + `#[gpu::helper]`
     //    emits linked WebGPU WGSL and Metal MSL 2.4 cleanly!
@@ -755,8 +741,24 @@ fn rust_gpu_slug_shader_emits_wgsl_and_msl_and_evaluates_on_cpu_at_any_zoom() ->
     };
 
     for ppem in [16.0f32, 256.0f32] {
-        let cov_in = slug_render_cpu(curves.as_slice(), bands.as_slice(), [0.5, 0.4], meta.band_tf, meta.gdata, [ppem, ppem], 0.0);
-        let cov_out = slug_render_cpu(curves.as_slice(), bands.as_slice(), [0.02, 0.4], meta.band_tf, meta.gdata, [ppem, ppem], 0.0);
+        let cov_in = slug_render_cpu(
+            curves.as_slice(),
+            bands.as_slice(),
+            [0.5, 0.4],
+            meta.band_tf,
+            meta.gdata,
+            [ppem, ppem],
+            0.0,
+        );
+        let cov_out = slug_render_cpu(
+            curves.as_slice(),
+            bands.as_slice(),
+            [0.02, 0.4],
+            meta.band_tf,
+            meta.gdata,
+            [ppem, ppem],
+            0.0,
+        );
         assert!(cov_in > 0.99, "interior must be filled at {ppem} ppem (got {cov_in})");
         assert!(cov_out < 0.01, "exterior must be empty at {ppem} ppem (got {cov_out})");
 

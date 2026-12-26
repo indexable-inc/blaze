@@ -3,7 +3,11 @@
 use core::{marker::PhantomData, mem::size_of};
 
 use blaze_int::idx;
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::{Box, Vec}, replace_linear};
+use blaze_own::{
+    Alloc, AllocFailure, DropWith, LinearGuard,
+    cap::{Box, Vec},
+    replace_linear,
+};
 
 /// A tree that cannot be represented, or storage that could not be allocated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +21,9 @@ pub enum TreeError {
 }
 
 impl From<AllocFailure> for TreeError {
-    fn from(error: AllocFailure) -> Self { Self::Alloc(error) }
+    fn from(error: AllocFailure) -> Self {
+        Self::Alloc(error)
+    }
 }
 
 // cap::Vec supports exact reservation but has no in-place shrink operation.
@@ -56,7 +62,8 @@ pub trait FactoredField<E, C, const N: usize>
 where
     C: FactoredColumns<N>,
 {
-    fn encode_scalar(&self, tree: &mut FactoredTree<E, C, N>, shape: &mut Shape<N>) -> Result<(), TreeError> using alloc: Alloc<'_>;
+    fn encode_scalar(&self, tree: &mut FactoredTree<E, C, N>, shape: &mut Shape<N>) -> Result<(), TreeError>
+    using alloc: Alloc<'_>;
     fn encode_child(&self, tree: &mut FactoredTree<E, C, N>) -> Result<(), TreeError> using alloc: Alloc<'_>;
 }
 
@@ -130,7 +137,9 @@ fn encode<E: core::reflect::Enum, C: FactoredColumns<N>, const N: usize>(
         let branch = tree.skips.len();
         let positions = tree.positions;
         let mut shape = Shape::EMPTY;
-        if let Err(err) = tree.tags.try_push(tag) { return Err(TreeError::Alloc(err.why)) }
+        if let Err(err) = tree.tags.try_push(tag) {
+            return Err(TreeError::Alloc(err.why))
+        }
         inline for field in payload {
             field.encode_scalar(tree, &mut shape)?;
         }
@@ -141,7 +150,9 @@ fn encode<E: core::reflect::Enum, C: FactoredColumns<N>, const N: usize>(
             for (total, count) in tree.branch_scalars.iter_mut().zip(shape.scalars) {
                 *total = total.saturating_add(count);
             }
-            if let Err(err) = tree.skips.try_push(Skip { nodes: 0, branches: 0, scalars: [0; N] }) { return Err(TreeError::Alloc(err.why)) }
+            if let Err(err) = tree.skips.try_push(Skip { nodes: 0, branches: 0, scalars: [0; N] }) {
+                return Err(TreeError::Alloc(err.why))
+            }
             inline for field in payload {
                 field.encode_child(tree)?;
             }
@@ -149,11 +160,14 @@ fn encode<E: core::reflect::Enum, C: FactoredColumns<N>, const N: usize>(
             for (delta, start) in deltas.iter_mut().zip(positions) {
                 *delta = delta.saturating_sub(start);
             }
-            tree.finish_skip(branch, Skip {
-                nodes: tree.tags.len().saturating_sub(node),
-                branches: tree.skips.len().saturating_sub(branch),
-                scalars: deltas,
-            })?;
+            tree.finish_skip(
+                branch,
+                Skip {
+                    nodes: tree.tags.len().saturating_sub(node),
+                    branches: tree.skips.len().saturating_sub(branch),
+                    scalars: deltas,
+                },
+            )?;
         }
     }
     Ok(())
@@ -191,8 +205,7 @@ impl<E: core::reflect::Enum, C: FactoredColumns<N>, const N: usize> FactoredTree
 }
 
 impl<E, C: FactoredColumns<N>, const N: usize> FactoredTree<E, C, N> {
-    fn finish_skip(&mut self, branch: usize, skip: Skip<usize, N, u32>) -> Result<(), TreeError>
-    using alloc: Alloc<'_>
+    fn finish_skip(&mut self, branch: usize, skip: Skip<usize, N, u32>) -> Result<(), TreeError> using alloc: Alloc<'_>
     {
         let narrow = || {
             let nodes = u16::try_from(skip.nodes)?;
@@ -215,14 +228,17 @@ impl<E, C: FactoredColumns<N>, const N: usize> FactoredTree<E, C, N> {
 
     /// Append a root, consuming the old tree so a partial subtree cannot escape on error.
     #[blaze::consumes]
-    pub fn encode_reflected(self, value: &E) -> Result<Self, TreeError> using alloc: Alloc<'_>
+    pub fn encode_reflected(self, value: &E) -> Result<Self, TreeError>
+    using alloc: Alloc<'_>
     where
         E: core::reflect::Enum,
     {
         let mut tree = LinearGuard::new(self, move |t| t.drop_with(alloc));
         let start = tree.wide_skips.len();
         encode(value, &mut *tree)?;
-        tree.wide_skips.get_mut(start..).ok_or(TreeError::MissingBranch { branch: start })?
+        tree.wide_skips
+            .get_mut(start..)
+            .ok_or(TreeError::MissingBranch { branch: start })?
             .sort_unstable_by_key(|entry| entry.0);
         Ok(LinearGuard::dismiss(tree))
     }
@@ -258,7 +274,8 @@ impl<E, C: FactoredColumns<N>, const N: usize> FactoredTree<E, C, N> {
 
     /// Allocated buffer capacity in bytes, excluding allocator bookkeeping.
     pub fn heap_bytes(&self) -> usize {
-        self.tags.capacity()
+        self.tags
+            .capacity()
             .saturating_add(self.skips.capacity().saturating_mul(size_of::<Skip<u16, N>>()))
             .saturating_add(self.wide_skips.capacity().saturating_mul(size_of::<(usize, Skip<usize, N, u32>)>()))
             .saturating_add(self.columns.heap_bytes())
@@ -266,7 +283,8 @@ impl<E, C: FactoredColumns<N>, const N: usize> FactoredTree<E, C, N> {
 
     /// Bytes occupied by entries in the heap buffers.
     pub fn payload_bytes(&self) -> usize {
-        self.tags.len()
+        self.tags
+            .len()
             .saturating_add(self.skips.len().saturating_mul(size_of::<Skip<u16, N>>()))
             .saturating_add(self.wide_skips.len().saturating_mul(size_of::<(usize, Skip<usize, N, u32>)>()))
             .saturating_add(self.columns.payload_bytes())
@@ -347,11 +365,7 @@ impl<E, C: FactoredColumns<N>, const N: usize> FactoredTree<E, C, N> {
     /// Fold the preorder tag stream. Capture typed slices from [Self::values]
     /// and advance each stream according to the variant's direct payloads.
     #[inline(always)]
-    pub fn fold_preorder<R>(
-        &self,
-        init: R,
-        fold: impl FnMut(R, u8) -> R,
-    ) -> R {
+    pub fn fold_preorder<R>(&self, init: R, fold: impl FnMut(R, u8) -> R) -> R {
         self.iter_tags().fold(init, fold)
     }
 }
@@ -367,16 +381,28 @@ pub struct FactoredCursor<'a, E, C, const N: usize> {
 impl<E, C, const N: usize> Copy for FactoredCursor<'_, E, C, N> {}
 
 impl<E, C, const N: usize> Clone for FactoredCursor<'_, E, C, N> {
-    fn clone(&self) -> Self { *self }
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<'a, E, C: FactoredColumns<N>, const N: usize> FactoredCursor<'a, E, C, N> {
     #[inline]
-    pub fn peek_tag(&self) -> Option<u8> { self.tree.tags.get(self.node).copied() }
-    pub fn node_index(&self) -> usize { self.node }
-    pub fn branch_index(&self) -> usize { self.branch }
-    pub fn column_indices(&self) -> [u32; N] { self.scalars }
-    pub fn is_at_end(&self) -> bool { self.node == self.tree.tags.len() }
+    pub fn peek_tag(&self) -> Option<u8> {
+        self.tree.tags.get(self.node).copied()
+    }
+    pub fn node_index(&self) -> usize {
+        self.node
+    }
+    pub fn branch_index(&self) -> usize {
+        self.branch
+    }
+    pub fn column_indices(&self) -> [u32; N] {
+        self.scalars
+    }
+    pub fn is_at_end(&self) -> bool {
+        self.node == self.tree.tags.len()
+    }
 
     #[inline]
     pub fn payload<T>(&self) -> &'a [T]
@@ -398,7 +424,9 @@ impl<'a, E, C: FactoredColumns<N>, const N: usize> FactoredCursor<'a, E, C, N> {
     pub fn step_leaf(&mut self) -> bool {
         let Some(tag) = self.peek_tag() else { return false };
         let Some(shape) = self.tree.shapes.get(usize::from(tag)) else { return false };
-        if shape.children != 0 { return false }
+        if shape.children != 0 {
+            return false
+        }
         self.advance(shape);
         true
     }
@@ -407,7 +435,9 @@ impl<'a, E, C: FactoredColumns<N>, const N: usize> FactoredCursor<'a, E, C, N> {
         let tag = self.peek_tag()?;
         let shape = self.tree.shapes.get(usize::from(tag))?;
         let children = shape.children;
-        if children == 0 { return None }
+        if children == 0 {
+            return None
+        }
         self.advance(shape);
         Some(children)
     }
@@ -448,10 +478,9 @@ impl<'a, E, C: FactoredColumns<N>, const N: usize> FactoredCursor<'a, E, C, N> {
     }
 }
 
-impl<E: core::reflect::Enum, C: FactoredColumns<N>, const N: usize> FactoredField<E, C, N>
-    for RecursiveChild<'_, E>
-{
-    fn encode_scalar(&self, _: &mut FactoredTree<E, C, N>, shape: &mut Shape<N>) -> Result<(), TreeError> using alloc: Alloc<'_> {
+impl<E: core::reflect::Enum, C: FactoredColumns<N>, const N: usize> FactoredField<E, C, N> for RecursiveChild<'_, E> {
+    fn encode_scalar(&self, _: &mut FactoredTree<E, C, N>, shape: &mut Shape<N>) -> Result<(), TreeError>
+    using alloc: Alloc<'_> {
         shape.add_child()
     }
 
@@ -464,17 +493,19 @@ impl<T: crate::Native, E, C, const N: usize> FactoredField<E, C, N> for T
 where
     C: FactoredColumns<N> + ColumnSlot<T>,
 {
-    fn encode_scalar(&self, tree: &mut FactoredTree<E, C, N>, shape: &mut Shape<N>) -> Result<(), TreeError> using alloc: Alloc<'_> {
+    fn encode_scalar(&self, tree: &mut FactoredTree<E, C, N>, shape: &mut Shape<N>) -> Result<(), TreeError>
+    using alloc: Alloc<'_> {
         tree.push_scalar(shape, *self)
     }
 
-    fn encode_child(&self, _: &mut FactoredTree<E, C, N>) -> Result<(), TreeError> using alloc: Alloc<'_> { Ok(()) }
+    fn encode_child(&self, _: &mut FactoredTree<E, C, N>) -> Result<(), TreeError> using alloc: Alloc<'_> {
+        Ok(())
+    }
 }
 
-impl<E: core::reflect::Enum, C: FactoredColumns<N>, const N: usize>
-    FactoredField<E, C, N> for Box<E>
-{
-    fn encode_scalar(&self, _: &mut FactoredTree<E, C, N>, shape: &mut Shape<N>) -> Result<(), TreeError> using alloc: Alloc<'_> {
+impl<E: core::reflect::Enum, C: FactoredColumns<N>, const N: usize> FactoredField<E, C, N> for Box<E> {
+    fn encode_scalar(&self, _: &mut FactoredTree<E, C, N>, shape: &mut Shape<N>) -> Result<(), TreeError>
+    using alloc: Alloc<'_> {
         shape.add_child()
     }
 
@@ -503,12 +534,16 @@ impl FactoredColumns<2> for ExprColumns {
     }
 
     fn heap_bytes(&self) -> usize {
-        self.literals.capacity().saturating_mul(size_of::<i64>())
+        self.literals
+            .capacity()
+            .saturating_mul(size_of::<i64>())
             .saturating_add(self.names.capacity().saturating_mul(size_of::<u32>()))
     }
 
     fn payload_bytes(&self) -> usize {
-        self.literals.len().saturating_mul(size_of::<i64>())
+        self.literals
+            .len()
+            .saturating_mul(size_of::<i64>())
             .saturating_add(self.names.len().saturating_mul(size_of::<u32>()))
     }
 
@@ -520,14 +555,22 @@ impl FactoredColumns<2> for ExprColumns {
 
 impl ColumnSlot<i64> for ExprColumns {
     const SLOT: usize = 0;
-    fn column(&self) -> &Vec<i64> { &self.literals }
-    fn column_mut(&mut self) -> &mut Vec<i64> { &mut self.literals }
+    fn column(&self) -> &Vec<i64> {
+        &self.literals
+    }
+    fn column_mut(&mut self) -> &mut Vec<i64> {
+        &mut self.literals
+    }
 }
 
 impl ColumnSlot<u32> for ExprColumns {
     const SLOT: usize = 1;
-    fn column(&self) -> &Vec<u32> { &self.names }
-    fn column_mut(&mut self) -> &mut Vec<u32> { &mut self.names }
+    fn column(&self) -> &Vec<u32> {
+        &self.names
+    }
+    fn column_mut(&mut self) -> &mut Vec<u32> {
+        &mut self.names
+    }
 }
 
 #[cfg(test)]

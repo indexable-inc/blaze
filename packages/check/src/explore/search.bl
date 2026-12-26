@@ -226,11 +226,7 @@ impl fmt::Display for Searched {
         }
         write!(f, "{} schedules", self.executions)?;
         if let Some(budget) = &self.priority {
-            write!(
-                f,
-                " ({} threads, {} steps, budget {} runs)",
-                budget.threads, budget.steps, budget.runs
-            )?;
+            write!(f, " ({} threads, {} steps, budget {} runs)", budget.threads, budget.steps, budget.runs)?;
         }
         match &self.found {
             Some(found) => write!(f, ", found at schedule {}: {}", found.execution, found.what),
@@ -260,8 +256,7 @@ fn parse_line(line: &str) -> Result<&str, Refused> {
     let line = line.trim();
     // alloc: a refusal's text, made once
     let not_a_line = || Refused::NotAScheduleLine { line: line.to_owned() };
-    let rest =
-        line.strip_prefix(SCHEDULE_LINE).and_then(|rest| rest.strip_prefix(' ')).ok_or_else(not_a_line)?;
+    let rest = line.strip_prefix(SCHEDULE_LINE).and_then(|rest| rest.strip_prefix(' ')).ok_or_else(not_a_line)?;
     let (version, trail) = rest.split_once(' ').unwrap_or((rest, ""));
     if version != SCHEDULE_VERSION {
         // alloc: a refusal's text, made once
@@ -297,8 +292,7 @@ impl Builder {
         if !trail.contains(':') {
             return Err(Refused::BadSchedule { why: String::from("missing schedule questions") });
         }
-        let path =
-            Path::replay(trail, self.max_branches).map_err(|why| Refused::BadSchedule { why })?;
+        let path = Path::replay(trail, self.max_branches).map_err(|why| Refused::BadSchedule { why })?;
         drive(self, None, Plan::Replay, path, f)
     }
 
@@ -337,9 +331,7 @@ fn drive<F: Fn() + 'static>(
     f: F,
 ) -> Result<Searched, Refused> {
     if coro::inside() || rt::explorer(|rt| rt.is_some()) {
-        return Err(Refused::BadSchedule {
-            why: String::from("blaze-check: `search` called inside a model"),
-        });
+        return Err(Refused::BadSchedule { why: String::from("blaze-check: `search` called inside a model") });
     }
     let _one = MODELS.lock();
     // dyn: the test's closure, once per model (`coro::Job::Main`).
@@ -373,9 +365,9 @@ fn drive<F: Fn() + 'static>(
             let depth = if executions == 0 { 1 } else { *depth };
             rt::explorer(|rt| installed(rt).path.random(run_seed, crate::index(depth), steps));
         }
-        executions = executions.checked_add(1).ok_or_else(|| Refused::BadSchedule {
-            why: String::from("execution counter exhausted"),
-        })?;
+        executions = executions
+            .checked_add(1)
+            .ok_or_else(|| Refused::BadSchedule { why: String::from("execution counter exhausted") })?;
         let found = execute(&mut threads, coro::Job::Main(Rc::clone(&main)), builder.stack_size);
         if matches!(plan, Plan::Replay) {
             rt::explorer(|rt| {
@@ -423,8 +415,7 @@ fn drive<F: Fn() + 'static>(
                         let runs = match *runs {
                             Runs::Fixed(runs) => runs,
                             Runs::Chance { nines, cap } => {
-                                let needed =
-                                    priority_runs(threads_run, steps, *depth, nines);
+                                let needed = priority_runs(threads_run, steps, *depth, nines);
                                 // MAX is also the public estimator's overflow sentinel.
                                 if needed == u64::MAX || needed > cap {
                                     return Err(Refused::PriorityBudget { needed, cap });

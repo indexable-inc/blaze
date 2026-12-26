@@ -6,39 +6,43 @@ use math::Vec2;
 
 /// Planform area (m²) and normal force coefficient per sine of incidence.
 /// Use a measured coefficient for a particular blade.
-#[derive(Clone,Copy,Debug,Default,PartialEq)]
-type Blade(area:f64, slope:f64)
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+type Blade(area: f64, slope: f64)
 
 /// Force on the blade (N), signed moment about the pivot (N·m), and the
 /// force resolved along the incoming flow and to its left (N).
-#[derive(Clone,Copy,Debug,Default,PartialEq)]
-type Load(force:Vec2, moment:f64, drag:f64, lift:f64)
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+type Load(force: Vec2, moment: f64, drag: f64, lift: f64)
 
 impl Blade {
     /// Rudder area (m²) and effective aspect ratio. For an isolated
     /// rectangle this ratio is span / chord. Fujii's lift gradient,
     /// as used by Liu et al., Ocean Engineering 124 (2016).
-    fn rudder(area:f64, aspect:f64) -> Self {
-        if area<=0.0 || aspect<=0.0 { return Self::default(); }
-        Self(area:area,slope:6.13*aspect/(aspect+2.25))
+    fn rudder(area: f64, aspect: f64) -> Self {
+        if area <= 0.0 || aspect <= 0.0 {
+            return Self::default();
+        }
+        Self(area: area, slope: 6.13 * aspect / (aspect + 2.25))
     }
 
     /// Wet area fraction, fluid density (kg/m³), fluid velocity minus pivot
     /// velocity (m/s), and arm from pivot to centre of pressure (m). Rate
     /// rotates the arm (rad/s). Angle turns the chord from +x (rad). Both
     /// are positive counterclockwise. Supply finite values in one frame.
-    fn sample(self, wet:f64, density:f64, flow:Vec2, arm:Vec2, rate:f64, angle:f64) -> Load {
-        let area = self.area * wet.clamp(0.0,1.0);
-        if area<=0.0 || density<=0.0 || self.slope<=0.0 { return Load::default(); }
-        let v = flow - Vec2::new(-arm.y,arm.x)*rate;
-        let (s,c) = math::sin_cos(angle);
-        let normal = Vec2::new(-s,c);
+    fn sample(self, wet: f64, density: f64, flow: Vec2, arm: Vec2, rate: f64, angle: f64) -> Load {
+        let area = self.area * wet.clamp(0.0, 1.0);
+        if area <= 0.0 || density <= 0.0 || self.slope <= 0.0 {
+            return Load::default();
+        }
+        let v = flow - Vec2::new(-arm.y, arm.x) * rate;
+        let (s, c) = math::sin_cos(angle);
+        let normal = Vec2::new(-s, c);
         // F_n = ½ ρ A |v|² slope sin(α). Cancel |v| in the projections
         // so the load goes to zero continuously without a unit flow vector.
         let across = v.dot(normal);
-        let scale = 0.5*density*area*self.slope*across;
-        let force = normal*(scale*v.length());
-        Load(force:force,moment:arm.cross(force),drag:scale*across,lift:scale*v.cross(normal))
+        let scale = 0.5 * density * area * self.slope * across;
+        let force = normal * (scale * v.length());
+        Load(force: force, moment: arm.cross(force), drag: scale * across, lift: scale * v.cross(normal))
     }
 }
 
@@ -48,57 +52,57 @@ mod tests {
 
     #[test]
     fn rowing_against_still_water_loads_the_lock() {
-        let oar = Blade(area:0.1,slope:1.6);
-        let lock = Vec2::new(2.0,0.0);
+        let oar = Blade(area: 0.1, slope: 1.6);
+        let lock = Vec2::new(2.0, 0.0);
         // One radian per second about a two metre arm, half a blade wet.
-        let load = oar.sample(0.5,1000.0,Vec2::ZERO,lock,1.0,0.0);
-        assert_eq!(load.force,Vec2::new(0.0,-160.0));
-        assert_eq!(load.drag,160.0);
-        assert_eq!(load.lift,0.0);
-        assert_eq!(load.moment,-320.0);
+        let load = oar.sample(0.5, 1000.0, Vec2::ZERO, lock, 1.0, 0.0);
+        assert_eq!(load.force, Vec2::new(0.0, -160.0));
+        assert_eq!(load.drag, 160.0);
+        assert_eq!(load.lift, 0.0);
+        assert_eq!(load.moment, -320.0);
     }
 
     #[test]
     fn oblique_flow_splits_into_lift_and_drag() {
-        let fin = Blade(area:0.2,slope:1.5);
-        let flow = Vec2::new(3.0,4.0);
-        let load = fin.sample(1.0,1000.0,flow,Vec2::new(-2.0,1.0),0.0,0.0);
-        assert_eq!(load.force,Vec2::new(0.0,3000.0));
-        assert_eq!((load.lift,load.drag,load.moment),(1800.0,2400.0,-6000.0));
-        let half = fin.sample(0.5,1000.0,flow*2.0,Vec2::ZERO,0.0,0.0);
-        assert_eq!(half.force,load.force*2.0);
-        assert_eq!(half.moment,0.0);
+        let fin = Blade(area: 0.2, slope: 1.5);
+        let flow = Vec2::new(3.0, 4.0);
+        let load = fin.sample(1.0, 1000.0, flow, Vec2::new(-2.0, 1.0), 0.0, 0.0);
+        assert_eq!(load.force, Vec2::new(0.0, 3000.0));
+        assert_eq!((load.lift, load.drag, load.moment), (1800.0, 2400.0, -6000.0));
+        let half = fin.sample(0.5, 1000.0, flow * 2.0, Vec2::ZERO, 0.0, 0.0);
+        assert_eq!(half.force, load.force * 2.0);
+        assert_eq!(half.moment, 0.0);
     }
 
     #[test]
     fn dry_feathered_and_comoving_blades_are_unloaded() {
-        let fin = Blade::rudder(6.0,1.5);
-        let arm = Vec2::new(1.0,-2.0);
-        let load = |wet,flow,rate| fin.sample(wet,1025.0,flow,arm,rate,0.0);
-        assert_eq!(load(-0.1,arm,0.0),Load::default());
-        assert_eq!(load(1.0,Vec2::new(3.0,0.0),0.0),Load::default());
-        assert_eq!(load(1.0,Vec2::new(4.0,2.0),2.0),Load::default());
-        assert_eq!(load(1.2,arm,0.0),load(1.0,arm,0.0));
-        assert_eq!(Blade::rudder(0.0,0.0),Blade::default());
+        let fin = Blade::rudder(6.0, 1.5);
+        let arm = Vec2::new(1.0, -2.0);
+        let load = |wet, flow, rate| fin.sample(wet, 1025.0, flow, arm, rate, 0.0);
+        assert_eq!(load(-0.1, arm, 0.0), Load::default());
+        assert_eq!(load(1.0, Vec2::new(3.0, 0.0), 0.0), Load::default());
+        assert_eq!(load(1.0, Vec2::new(4.0, 2.0), 2.0), Load::default());
+        assert_eq!(load(1.2, arm, 0.0), load(1.0, arm, 0.0));
+        assert_eq!(Blade::rudder(0.0, 0.0), Blade::default());
     }
 
     #[test]
     fn rudder_opposes_slip_and_reverses_its_turn_astern() {
-        let rudder = Blade::rudder(6.0,1.5);
-        assert!((rudder.slope-2.452).abs()<1e-12);
-        let arm = Vec2::new(-8.0,0.5);
-        let flow = Vec2::new(-4.0,0.0);
-        let ahead = rudder.sample(1.0,1025.0,flow,arm,0.0,-0.3);
-        let astern = rudder.sample(1.0,1025.0,-flow,arm,0.0,-0.3);
-        assert!(ahead.moment>0.0 && ahead.force.x<0.0);
-        assert_eq!(ahead.moment,-astern.moment);
+        let rudder = Blade::rudder(6.0, 1.5);
+        assert!((rudder.slope - 2.452).abs() < 1e-12);
+        let arm = Vec2::new(-8.0, 0.5);
+        let flow = Vec2::new(-4.0, 0.0);
+        let ahead = rudder.sample(1.0, 1025.0, flow, arm, 0.0, -0.3);
+        let astern = rudder.sample(1.0, 1025.0, -flow, arm, 0.0, -0.3);
+        assert!(ahead.moment > 0.0 && ahead.force.x < 0.0);
+        assert_eq!(ahead.moment, -astern.moment);
         for i in -32..=32 {
-            let angle = i as f64*0.1;
-            let load = rudder.sample(1.0,1025.0,flow,arm,0.25,angle);
-            let slip = flow - Vec2::new(-arm.y,arm.x)*0.25;
-            let power = load.force.dot(flow)-load.moment*0.25;
-            assert!(load.drag>=0.0);
-            assert!((power-load.drag*slip.length()).abs()<1e-8);
+            let angle = i as f64 * 0.1;
+            let load = rudder.sample(1.0, 1025.0, flow, arm, 0.25, angle);
+            let slip = flow - Vec2::new(-arm.y, arm.x) * 0.25;
+            let power = load.force.dot(flow) - load.moment * 0.25;
+            assert!(load.drag >= 0.0);
+            assert!((power - load.drag * slip.length()).abs() < 1e-8);
         }
     }
 }

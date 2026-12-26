@@ -12,9 +12,9 @@
 //! `getloadavg`, `__error`).
 
 use core::ffi::{CStr, c_int, c_void};
-use core::mem::{MaybeUninit, align_of, size_of};
 #[cfg(test)]
 use core::mem::offset_of;
+use core::mem::{MaybeUninit, align_of, size_of};
 
 use crate::Errno;
 use crate::posix::signal::last_errno_or;
@@ -441,13 +441,7 @@ fn sysctl_pod(output: SysctlOutput<'_>) -> Result<(), Errno> {
     // SAFETY: Each C string is paired with an exclusively borrowed output of its ABI
     // size. All fields accept arbitrary bits, including on a short or failed write.
     let rc = unsafe {
-        crate::macos::cold::sysctlbyname(
-            name.as_ptr(),
-            ptr,
-            core::ptr::addr_of_mut!(size),
-            core::ptr::null_mut(),
-            0,
-        )
+        crate::macos::cold::sysctlbyname(name.as_ptr(), ptr, core::ptr::addr_of_mut!(size), core::ptr::null_mut(), 0)
     };
     if rc != 0 {
         return Err(last_errno_or(Errno::Inval));
@@ -575,7 +569,12 @@ pub fn vm_mem_info() -> Result<VmMemInfo, Errno> {
     // SAFETY: `RawVmStatistics64Rev1` is 152 bytes = 38 `u32` words matching
     // `HOST_VM_INFO64_REV1_COUNT`; `count` is a live local updated by the call.
     let vm_kr = unsafe {
-        ffi::host_statistics64(host.0, HOST_VM_INFO64, core::ptr::addr_of_mut!(vm).cast::<c_int>(), core::ptr::addr_of_mut!(count))
+        ffi::host_statistics64(
+            host.0,
+            HOST_VM_INFO64,
+            core::ptr::addr_of_mut!(vm).cast::<c_int>(),
+            core::ptr::addr_of_mut!(count),
+        )
     };
     if vm_kr != KERN_SUCCESS {
         return Err(mach_kern_to_errno(vm_kr));
@@ -729,7 +728,13 @@ pub fn proc_bsd_info(pid: i32) -> Result<ProcBsdInfo, Errno> {
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `raw` points to 136 writable bytes matching `PROC_PIDTBSDINFO`.
     let said = unsafe {
-        crate::posix::thread::proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, core::ptr::addr_of_mut!(raw).cast::<c_void>(), size)
+        crate::posix::thread::proc_pidinfo(
+            pid,
+            PROC_PIDTBSDINFO,
+            0,
+            core::ptr::addr_of_mut!(raw).cast::<c_void>(),
+            size,
+        )
     };
     if said <= 0 {
         return Err(last_errno_or(Errno::Inval));
@@ -826,7 +831,13 @@ pub fn proc_task_info(pid: i32) -> Result<ProcTaskInfo, Errno> {
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `raw` is a live 96-byte `RawProcTaskInfo` matching `PROC_PIDTASKINFO`.
     let said = unsafe {
-        crate::posix::thread::proc_pidinfo(pid, PROC_PIDTASKINFO, 0, core::ptr::addr_of_mut!(raw).cast::<c_void>(), size)
+        crate::posix::thread::proc_pidinfo(
+            pid,
+            PROC_PIDTASKINFO,
+            0,
+            core::ptr::addr_of_mut!(raw).cast::<c_void>(),
+            size,
+        )
     };
     if said <= 0 {
         return Err(last_errno_or(Errno::Inval));
@@ -858,7 +869,9 @@ pub fn proc_rusage_v4(pid: i32) -> Result<ProcRusage, Errno> {
     let mut raw = RawRusageInfoV4::default();
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `raw` points to 296 writable bytes matching `RUSAGE_INFO_V4`.
-    let rc = unsafe { crate::macos::cold::proc_pid_rusage(pid, RUSAGE_INFO_V4, core::ptr::addr_of_mut!(raw).cast::<c_void>()) };
+    let rc = unsafe {
+        crate::macos::cold::proc_pid_rusage(pid, RUSAGE_INFO_V4, core::ptr::addr_of_mut!(raw).cast::<c_void>())
+    };
     if rc != 0 {
         return Err(last_errno_or(Errno::Inval));
     }
@@ -909,7 +922,13 @@ pub fn proc_cwd(pid: i32, buf: &mut [u8]) -> Result<usize, Errno> {
     // SAFETY: The exclusive output matches PROC_PIDVNODEPATHINFO in size and alignment.
     // Only the preinitialized path is read. Opaque vnode bytes may contain padding.
     let said = unsafe {
-        crate::posix::thread::proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, core::ptr::addr_of_mut!(raw).cast::<c_void>(), size)
+        crate::posix::thread::proc_pidinfo(
+            pid,
+            PROC_PIDVNODEPATHINFO,
+            0,
+            core::ptr::addr_of_mut!(raw).cast::<c_void>(),
+            size,
+        )
     };
     if said <= 0 {
         return Err(last_errno_or(Errno::Inval));
@@ -1010,12 +1029,11 @@ pub fn kill_pid(pid: i32, sig: i32) -> Result<(), Errno> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CpuCoreTicks, Errno, MachTimebase, RawKinfoProc, RawMachTimebaseInfo, RawProcBsdInfo,
-        RawProcTaskInfo, RawProcVnodePathInfo, RawRusageInfoV4, RawTimeval, RawVmStatistics64Rev1,
-        RawVnodeInfoPath, RawXswUsage, align_of, boot_time_secs, count_all_pids, cpu_core_ticks,
-        kill_pid, list_all_pids, load_average, mach_timebase, offset_of, proc_args2, proc_args2_len,
-        proc_bsd_info, proc_cwd, proc_exe_path, proc_kinfo_basic, proc_rusage_v4, proc_task_info,
-        size_of, ticks_to_ns, vm_mem_info,
+        CpuCoreTicks, Errno, MachTimebase, RawKinfoProc, RawMachTimebaseInfo, RawProcBsdInfo, RawProcTaskInfo,
+        RawProcVnodePathInfo, RawRusageInfoV4, RawTimeval, RawVmStatistics64Rev1, RawVnodeInfoPath, RawXswUsage,
+        align_of, boot_time_secs, count_all_pids, cpu_core_ticks, kill_pid, list_all_pids, load_average, mach_timebase,
+        offset_of, proc_args2, proc_args2_len, proc_bsd_info, proc_cwd, proc_exe_path, proc_kinfo_basic,
+        proc_rusage_v4, proc_task_info, size_of, ticks_to_ns, vm_mem_info,
     };
     use crate::test_support::ok;
 

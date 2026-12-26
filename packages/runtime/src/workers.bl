@@ -161,9 +161,9 @@ use blaze_own::{
 };
 use blaze_rng::SplitMix64;
 
+use crate::trace::{Record, RecordKind};
 use blaze_int::idx;
 use blaze_work_queue::LINE;
-use crate::trace::{Record, RecordKind};
 
 #[cfg(test)]
 mod tests;
@@ -289,14 +289,20 @@ impl core::fmt::Display for WorkersError {
                 "runtime::workers: slot {slot}'s cell is {bytes} bytes, past the most a cell takes, {most}: keep its bulk in the slot's allocator"
             ),
             WorkersError::CellTooAligned { slot, align, most } => {
-                write!(f, "runtime::workers: slot {slot}'s value needs an alignment of {align}, past the cache line's, {most}")
+                write!(
+                    f,
+                    "runtime::workers: slot {slot}'s value needs an alignment of {align}, past the cache line's, {most}"
+                )
             }
             WorkersError::MakerTooLarge { slot, bytes, align } => write!(
                 f,
                 "runtime::workers: slot {slot}'s make captures {bytes} bytes aligned to {align}, past {MAKER_MOST} bytes aligned to 16"
             ),
             WorkersError::CallersTaken { most } => {
-                write!(f, "runtime::workers: all {most} caller cells are leased (Limits::callers): a thread outside the pool found none")
+                write!(
+                    f,
+                    "runtime::workers: all {most} caller cells are leased (Limits::callers): a thread outside the pool found none"
+                )
             }
             WorkersError::CallersContended { attempts } => {
                 write!(f, "runtime::workers: caller cell lease did not settle within {attempts} attempts (contention)")
@@ -349,9 +355,21 @@ pub(crate) enum WorkersPlant {
 /// that worker's. A task's stretch read as two snapshots on one worker sees its waits whole;
 /// a task that moved is summed over the workers it ran on, as a stage's [`blaze_meter::Spread`]
 /// does, and no nanosecond is charged twice or to nobody.
-#[blaze::limit(alloc, trusted = "Planted::has and blaze_meter::Tally::waited update a fixed inline array without allocating")]
-#[blaze::limit(block, trusted = "Planted::has and blaze_meter::Tally::waited update a fixed inline array without blocking")]
-pub(crate) fn charge_wait(w: &mut Worker<'_>, on: &'static str, id: Option<u64>, ns: u64, plant: impl Planted<WorkersPlant>) {
+#[blaze::limit(
+    alloc,
+    trusted = "Planted::has and blaze_meter::Tally::waited update a fixed inline array without allocating"
+)]
+#[blaze::limit(
+    block,
+    trusted = "Planted::has and blaze_meter::Tally::waited update a fixed inline array without blocking"
+)]
+pub(crate) fn charge_wait(
+    w: &mut Worker<'_>,
+    on: &'static str,
+    id: Option<u64>,
+    ns: u64,
+    plant: impl Planted<WorkersPlant>,
+) {
     if plant.has(WorkersPlant::WaitUncharged) {
         return;
     }
@@ -362,13 +380,26 @@ pub(crate) fn charge_wait(w: &mut Worker<'_>, on: &'static str, id: Option<u64>,
 /// worker's telemetry cell, its record names the worker's current task (decision 2 of the
 /// telemetry doc: read from the cell, no parameter at the wait sites) and the cell charges
 /// the tally; without one, as `charge_wait`.
-pub(crate) fn charge_wait_at(w: &mut Worker<'_>, on: &'static str, id: Option<u64>, start: u64, end: u64, plant: impl Planted<WorkersPlant>) {
+pub(crate) fn charge_wait_at(
+    w: &mut Worker<'_>,
+    on: &'static str,
+    id: Option<u64>,
+    start: u64,
+    end: u64,
+    plant: impl Planted<WorkersPlant>,
+) {
     if plant.has(WorkersPlant::WaitUncharged) {
         return;
     }
     match w.telemetry() {
         Some((tally, cell)) => {
-            let rec = blaze_telemetry::WaitRec { task: cell.current_task(), on, target: blaze_telemetry::Target::Thing { id }, start, end };
+            let rec = blaze_telemetry::WaitRec {
+                task: cell.current_task(),
+                on,
+                target: blaze_telemetry::Target::Thing { id },
+                start,
+                end,
+            };
             cell.wait_ended(tally, rec, NoPlant);
         }
         None => charge_wait(w, on, id, end.saturating_sub(start), NoPlant),
@@ -434,7 +465,12 @@ struct Maker([MaybeUninit<u8>; MAKER_MOST]);
 /// # Safety
 ///
 /// `maker` points at an `F`, `out` at a cell of `T`'s column, unwritten.
-unsafe fn make_cell<T, F: Fn(WorkerId, Alloc<'_>) -> T>(maker: *const u8, worker: WorkerId, alloc: Alloc<'_>, out: *mut u8) {
+unsafe fn make_cell<T, F: Fn(WorkerId, Alloc<'_>) -> T>(
+    maker: *const u8,
+    worker: WorkerId,
+    alloc: Alloc<'_>,
+    out: *mut u8,
+) {
     // SAFETY: the caller's contract.
     let make = unsafe { &*maker.cast::<F>() };
     let value = make(worker, alloc);
@@ -564,7 +600,10 @@ impl Core {
             Ok(frame) => frame,
             Err(error) => panic!("runtime::workers: worker {}'s scratch frame could not be made: {error}", id.0),
         };
-        let rng = self.setup.seed.map(|seed| SplitMix64::new(SplitMix64::new(seed ^ (u64::from(id.0) << 32 | 0x5EED)).next_u64()));
+        let rng = self
+            .setup
+            .seed
+            .map(|seed| SplitMix64::new(SplitMix64::new(seed ^ (u64::from(id.0) << 32 | 0x5EED)).next_u64()));
         let telemetry = self.telemetry.map(|(level, alloc)| {
             match blaze_telemetry::Cell::new(blaze_telemetry::CellOpts { worker: id.0, level }, alloc) {
                 Ok(made) => made,
@@ -572,7 +611,9 @@ impl Core {
             }
         });
         // SAFETY: held by this thread (the caller's CAS), unmade: nothing else reads it.
-        unsafe { (*cell.own.get()).write(Own { meter: Tally::ZERO, rng, scratch, trace: TraceSink::new(), telemetry }) };
+        unsafe {
+            (*cell.own.get()).write(Own { meter: Tally::ZERO, rng, scratch, trace: TraceSink::new(), telemetry })
+        };
         // Release: the own fields before any reader of `made`.
         cell.made.store(1, Ordering::Release);
         for index in 0..self.slots {
@@ -643,10 +684,9 @@ impl WorkersOpts {
         if callers == 0 {
             return Err(WorkersError::LimitZero { limit: "Limits::callers" });
         }
-        let cells = most_workers
-            .checked_add(setup.models)
-            .and_then(|it| it.checked_add(callers))
-            .ok_or(WorkersError::LimitTooLarge { limit: "most_workers", wanted: most_workers, most: u32::MAX - callers })?;
+        let cells = most_workers.checked_add(setup.models).and_then(|it| it.checked_add(callers)).ok_or(
+            WorkersError::LimitTooLarge { limit: "most_workers", wanted: most_workers, most: u32::MAX - callers },
+        )?;
         let bytes = reserved_bytes(cells, most_slots).ok_or(WorkersError::Reserve(MemError::TooLarge {
             tag: Tag::Plane,
             what: "a Workers' cells",
@@ -655,13 +695,14 @@ impl WorkersOpts {
         // A Copy key can outlive the mapping, whose address the OS can reuse for
         // a different slot type. Only uniqueness matters, no data is published here.
         static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(0);
-        let registration = NEXT_REGISTRATION
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| WorkersError::Reserve(MemError::TooLarge {
-                tag: Tag::Plane,
-                what: "worker registration IDs",
-                wanted: usize::MAX,
-            }))?;
+        let registration =
+            NEXT_REGISTRATION.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).map_err(|_| {
+                WorkersError::Reserve(MemError::TooLarge {
+                    tag: Tag::Plane,
+                    what: "worker registration IDs",
+                    wanted: usize::MAX,
+                })
+            })?;
         let region = Region::reserve_sparse(bytes, Tag::Plane).map_err(WorkersError::Reserve)?;
         let base = region.base().cast::<Core>();
         let core = Core {
@@ -894,7 +935,12 @@ impl Workers {
                         break;
                     }
                     let offset = free.trailing_zeros();
-                    match word.compare_exchange_weak(seen, seen | (1u64 << offset), Ordering::Acquire, Ordering::Relaxed) {
+                    match word.compare_exchange_weak(
+                        seen,
+                        seen | (1u64 << offset),
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    ) {
                         Ok(_) => {
                             let clear_word = if plant.has(WorkersPlant::CallerBitLeaked) {
                                 CALLER_WORDS
@@ -1022,7 +1068,10 @@ fn refused(busy: Busy) -> ! {
 }
 
 #[cold]
-#[blaze::limit(panic, trusted = "abort_immediate traps on refcount overflow without invoking a panic handler or unwinding")]
+#[blaze::limit(
+    panic,
+    trusted = "abort_immediate traps on refcount overflow without invoking a panic handler or unwinding"
+)]
 fn refcount_overflow() -> ! {
     core::intrinsics::abort_immediate()
 }
@@ -1059,7 +1108,11 @@ impl Drop for Workers {
 impl core::fmt::Debug for Workers {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let core = self.core();
-        f.debug_struct("Workers").field("setup", &core.setup).field("cells", &core.cells).field("slots", &core.slots).finish()
+        f.debug_struct("Workers")
+            .field("setup", &core.setup)
+            .field("cells", &core.cells)
+            .field("slots", &core.slots)
+            .finish()
     }
 }
 
@@ -1182,7 +1235,10 @@ impl Worker<'_> {
     pub fn rng(&mut self) -> &mut SplitMix64 {
         match &mut self.own.rng {
             Some(rng) => rng,
-            None => panic!("runtime::workers: worker {}'s random stream: its Workers was made with no seed (WorkersSetup::seed)", self.id.0),
+            None => panic!(
+                "runtime::workers: worker {}'s random stream: its Workers was made with no seed (WorkersSetup::seed)",
+                self.id.0
+            ),
         }
     }
 }
@@ -1190,7 +1246,9 @@ impl Worker<'_> {
 #[cold]
 #[track_caller]
 fn other_workers(index: u32) -> ! {
-    panic!("runtime::workers: the key of slot {index} is another Workers': a key is used only with the Workers its registration made")
+    panic!(
+        "runtime::workers: the key of slot {index} is another Workers': a key is used only with the Workers its registration made"
+    )
 }
 
 /// One worker's trace rows, bounded: the newest [`TRACE_ROWS`] are kept, each one overwritten

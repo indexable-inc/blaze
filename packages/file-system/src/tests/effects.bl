@@ -147,7 +147,8 @@ fn prewarm_and_read_advise_via_runtime_fs() {
     let warmed = ro.prewarm(&cx, &super::path("new.bin"), &super::path("old.bin")).expect("prewarm");
     assert_eq!(warmed, 0);
     assert_eq!(ro.prewarm(&cx, &super::path("new.bin"), &super::path("absent.bin")).expect("prewarm missing like"), 0);
-    let missing_prewarm = ro.prewarm(&cx, &super::path("missing.bin"), &super::path("old.bin")).expect_err("missing target");
+    let missing_prewarm =
+        ro.prewarm(&cx, &super::path("missing.bin"), &super::path("old.bin")).expect_err("missing target");
     assert_eq!(missing_prewarm.op, FsOp::Prewarm);
 
     ro.read_advise(&cx, &super::path("new.bin"), 0, 9).expect("dir read_advise");
@@ -262,12 +263,7 @@ fn write_many_at_gathers_chunks_and_respects_durability_and_quota() {
         Err(e) => panic!("create: {e}"),
     };
     let before = io.disk().expect("sim disk");
-    let n1 = file.write_many_at_unsynced(
-        &cx,
-        0,
-        vec![b"head-".to_vec(), Vec::new(), b"mid-".to_vec()],
-        Unsynced::No,
-    );
+    let n1 = file.write_many_at_unsynced(&cx, 0, vec![b"head-".to_vec(), Vec::new(), b"mid-".to_vec()], Unsynced::No);
     let n2 = file.write_many_at(&cx, 9, vec![b"tail!".to_vec()], Durable::Barrier);
     let closed = file.close_barrier(&cx);
     assert_eq!(n1.expect("write_many_at_unsynced"), 9);

@@ -2,110 +2,136 @@
 //! invalidates that observation, even when the old result happens to fit.
 pub type World<'a>(arena: own::Arena<'a>)
 
-pub type Named<'a,S,C = NoClaims>(
-    identity: &'a &'a str,
-    head: S,
-    history: crate::List<'a,S>,
-    claims: C,
-)
+pub type Named<'a, S, C = NoClaims>(identity: &'a &'a str, head: S, history: crate::List<'a, S>, claims: C)
 
-pub type Preview<'a,S,F,T>(
-    identity: &'a &'a str,
-    revision: usize,
-    before: S,
-    after: S,
-    body: F,
-    pub output: T,
-)
+pub type Preview<'a, S, F, T>(identity: &'a &'a str, revision: usize, before: S, after: S, body: F, pub output: T)
 
 type LandError<E> = crate::LandError<E>;
 
 impl<'a> World<'a> {
-    pub fn new(arena: own::Arena<'a>) -> Self { Self { arena } }
+    pub fn new(arena: own::Arena<'a>) -> Self {
+        Self { arena }
+    }
 
-    pub fn name<S: Copy>(self, label: &'a str, state: S) -> Result<Named<'a,S>,own::AllocFailure> {
+    pub fn name<S: Copy>(self, label: &'a str, state: S) -> Result<Named<'a, S>, own::AllocFailure> {
         let identity = self.arena.try_put(label).map_err(|e| e.why)?;
         Ok(Named { identity, head: state, history: crate::List::new(self.arena), claims: NoClaims() })
     }
 }
 
-impl<'a,S:Copy,F,T> Preview<'a,S,F,T> {
-    pub fn changes<K: Ord + Copy + 'a, V: Eq + Copy + 'a>(self, field: impl Fn(S) -> crate::Map<'a,K,V>)
-        -> impl Iterator<Item=crate::Change<K,V>> + 'a
-    {
+impl<'a, S: Copy, F, T> Preview<'a, S, F, T> {
+    pub fn changes<K: Ord + Copy + 'a, V: Eq + Copy + 'a>(
+        self,
+        field: impl Fn(S) -> crate::Map<'a, K, V>,
+    ) -> impl Iterator<Item = crate::Change<K, V>> + 'a {
         field(self.before).changes(field(self.after))
     }
 }
 
 pub type NoClaims()
-pub type Also<C,F>(prior: C, claim: &'static str, holds: F)
+pub type Also<C, F>(prior: C, claim: &'static str, holds: F)
 
 pub trait Claims<S> {
     fn broken(self, before: &S, state: &S) -> Option<&'static str>;
 }
 
 impl<S> Claims<S> for NoClaims {
-    fn broken(self, _: &S, _: &S) -> Option<&'static str> { None }
+    fn broken(self, _: &S, _: &S) -> Option<&'static str> {
+        None
+    }
 }
 
-impl<S,C: Claims<S>,F: Fn(&S) -> bool> Claims<S> for Also<C,F> {
+impl<S, C: Claims<S>, F: Fn(&S) -> bool> Claims<S> for Also<C, F> {
     fn broken(self, before: &S, state: &S) -> Option<&'static str> {
-        if let Some(name) = self.prior.broken(before, state) { return Some(name); }
+        if let Some(name) = self.prior.broken(before, state) {
+            return Some(name);
+        }
         if (self.holds)(state) { None } else { Some(self.claim) }
     }
 }
 
-pub type Sum<'a,C,F,K,V>(
+pub type Sum<'a, C, F, K, V>(
     prior: C,
     claim: &'static str,
     field: F,
-    types: core::marker::PhantomData<crate::Map<'a,K,V>>,
+    types: core::marker::PhantomData<crate::Map<'a, K, V>>,
 )
 
-impl<'a,S,C: Claims<S>,K: Copy + Ord,V: Copy + Eq + Into<u64>,
-    F: Fn(&S) -> crate::Map<'a,K,V>> Claims<S> for Sum<'a,C,F,K,V>
+impl<'a, S, C: Claims<S>, K: Copy + Ord, V: Copy + Eq + Into<u64>, F: Fn(&S) -> crate::Map<'a, K, V>> Claims<S>
+    for Sum<'a, C, F, K, V>
 {
     fn broken(self, before: &S, state: &S) -> Option<&'static str> {
-        if let Some(name) = self.prior.broken(before, state) { return Some(name); }
+        if let Some(name) = self.prior.broken(before, state) {
+            return Some(name);
+        }
         // At most usize::MAX rows of at most u64::MAX on a 64-bit target.
         let mut removed = 0u128;
         let mut added = 0u128;
         for edit in (self.field)(before).changes((self.field)(state)) {
-            if let Some(v) = edit.before { removed += u128::from(Into::<u64>::into(v)); }
-            if let Some(v) = edit.after { added += u128::from(Into::<u64>::into(v)); }
+            if let Some(v) = edit.before {
+                removed += u128::from(Into::<u64>::into(v));
+            }
+            if let Some(v) = edit.after {
+                added += u128::from(Into::<u64>::into(v));
+            }
         }
         if removed == added { None } else { Some(self.claim) }
     }
 }
 
-impl<'a,S:Copy,C:Claims<S>> Named<'a,S,C> {
-    pub fn read(self) -> S { self.head }
+impl<'a, S: Copy, C: Claims<S>> Named<'a, S, C> {
+    pub fn read(self) -> S {
+        self.head
+    }
 
-    pub fn always<F: Fn(&S) -> bool>(move self, claim: &'static str, move holds: F)
-        -> Result<Named<'a,S,Also<C,F>>,LandError<()>>
-    {
-        if !holds(&self.head) { return Err(LandError::Broken(claim)); }
-        Ok(Named { identity: self.identity, head: self.head, history: self.history,
-            claims: Also { prior: self.claims, claim, holds } })
+    pub fn always<F: Fn(&S) -> bool>(
+        move self,
+        claim: &'static str,
+        move holds: F,
+    ) -> Result<Named<'a, S, Also<C, F>>, LandError<()>> {
+        if !holds(&self.head) {
+            return Err(LandError::Broken(claim));
+        }
+        Ok(Named {
+            identity: self.identity,
+            head: self.head,
+            history: self.history,
+            claims: Also { prior: self.claims, claim, holds },
+        })
     }
 
     /// Establish the total once, then compare only changed amounts.
-    pub fn always_sum<K: Copy + Ord, V: Copy + Eq + Into<u64>, F: Fn(&S) -> crate::Map<'a,K,V>>(
-        move self, claim: &'static str, move field: F, total: u128,
-    ) -> Result<Named<'a,S,Sum<'a,C,F,K,V>>,LandError<()>> {
+    pub fn always_sum<K: Copy + Ord, V: Copy + Eq + Into<u64>, F: Fn(&S) -> crate::Map<'a, K, V>>(
+        move self,
+        claim: &'static str,
+        move field: F,
+        total: u128,
+    ) -> Result<Named<'a, S, Sum<'a, C, F, K, V>>, LandError<()>> {
         let mut actual = 0u128;
-        for value in field(&self.head).values() { actual += u128::from(Into::<u64>::into(value)); }
-        if actual != total { return Err(LandError::Broken(claim)); }
-        Ok(Named { identity: self.identity, head: self.head, history: self.history,
-            claims: Sum { prior: self.claims, claim, field, types: core::marker::PhantomData } })
+        for value in field(&self.head).values() {
+            actual += u128::from(Into::<u64>::into(value));
+        }
+        if actual != total {
+            return Err(LandError::Broken(claim));
+        }
+        Ok(Named {
+            identity: self.identity,
+            head: self.head,
+            history: self.history,
+            claims: Sum { prior: self.claims, claim, field, types: core::marker::PhantomData },
+        })
     }
 
-    fn check<E>(self, state: S) -> Result<(),LandError<E>> {
-        if let Some(claim) = self.claims.broken(&self.head, &state) { return Err(LandError::Broken(claim)); }
+    fn check<E>(self, state: S) -> Result<(), LandError<E>> {
+        if let Some(claim) = self.claims.broken(&self.head, &state) {
+            return Err(LandError::Broken(claim));
+        }
         Ok(())
     }
 
-    pub fn revision(self) -> usize { self.history.len() }
+    pub fn revision(self) -> usize {
+        self.history.len()
+    }
 
     /// Revision zero is the initial state. Undo appends a revision, so a
     /// reader can keep using the same number after another publication.
@@ -114,47 +140,54 @@ impl<'a,S:Copy,C:Claims<S>> Named<'a,S,C> {
     }
 
     /// Every subsequent opaque transaction may have observed the target.
-    pub fn undo(mut self, index: usize) -> Result<(),LandError<()>> {
+    pub fn undo(mut self, index: usize) -> Result<(), LandError<()>> {
         let prior = self.history.get(index).ok_or(LandError::Missing(index))?;
-        if index + 1 != self.revision() { return Err(LandError::Dependent(index + 1)); }
+        if index + 1 != self.revision() {
+            return Err(LandError::Dependent(index + 1));
+        }
         self.check(prior)?;
         self.history.push(self.head).map_err(LandError::Allocation)?;
         self.head = prior;
         Ok(())
     }
 
-    pub fn preview<T,E,F: Fn(&mut S) -> Result<T,E>>(self, move body: F)
-        -> Result<Preview<'a,S,F,T>,LandError<E>>
-    {
+    pub fn preview<T, E, F: Fn(&mut S) -> Result<T, E>>(
+        self,
+        move body: F,
+    ) -> Result<Preview<'a, S, F, T>, LandError<E>> {
         let mut after = self.head;
         let output = body(&mut after).map_err(LandError::Body)?;
         self.check(after)?;
-        Ok(Preview { identity: self.identity, revision: self.history.len(),
-            before: self.head, after, body, output })
+        Ok(Preview { identity: self.identity, revision: self.history.len(), before: self.head, after, body, output })
     }
 
-    pub fn commit<T,E,F: Fn(&mut S) -> Result<T,E>>(mut self, move p: Preview<'a,S,F,T>)
-        -> Result<T,LandError<E>>
-    {
-        if !core::ptr::eq(self.identity, p.identity) { return Err(LandError::WrongName); }
-        if self.history.len() != p.revision { return self.land(move p.body); }
+    pub fn commit<T, E, F: Fn(&mut S) -> Result<T, E>>(
+        mut self,
+        move p: Preview<'a, S, F, T>,
+    ) -> Result<T, LandError<E>> {
+        if !core::ptr::eq(self.identity, p.identity) {
+            return Err(LandError::WrongName);
+        }
+        if self.history.len() != p.revision {
+            return self.land(move p.body);
+        }
         self.check(p.after)?;
         self.publish(move p)
     }
 
-    fn publish<T,E,F>(mut self, move p: Preview<'a,S,F,T>) -> Result<T,LandError<E>> {
+    fn publish<T, E, F>(mut self, move p: Preview<'a, S, F, T>) -> Result<T, LandError<E>> {
         self.history.push(self.head).map_err(LandError::Allocation)?;
         self.head = p.after;
         Ok(p.output)
     }
 
-    pub fn land<T,E,F: Fn(&mut S) -> Result<T,E>>(mut self, move body: F) -> Result<T,LandError<E>> {
+    pub fn land<T, E, F: Fn(&mut S) -> Result<T, E>>(mut self, move body: F) -> Result<T, LandError<E>> {
         let p = self.preview(move body)?;
         self.publish(move p)
     }
 }
 
-pub fn part<S:Copy,T,E>(state: &mut S, move body: impl FnOnce(&mut S) -> Result<T,E>) -> Result<T,E> {
+pub fn part<S: Copy, T, E>(state: &mut S, move body: impl FnOnce(&mut S) -> Result<T, E>) -> Result<T, E> {
     let mut candidate = *state;
     let value = body(&mut candidate)?;
     *state = candidate;

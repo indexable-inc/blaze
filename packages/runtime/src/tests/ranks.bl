@@ -67,9 +67,13 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
                 (Some(given), false) => token = Some(given),
                 (None, true) => {}
                 (Some(_second), true) => {
-                    return Err(Broke::Oracle(format!("step {step}: a second lock-order token was given while one is out")));
+                    return Err(Broke::Oracle(format!(
+                        "step {step}: a second lock-order token was given while one is out"
+                    )));
                 }
-                (None, false) => return Err(Broke::Oracle(format!("step {step}: no token was given though none is out"))),
+                (None, false) => {
+                    return Err(Broke::Oracle(format!("step {step}: no token was given though none is out")))
+                }
             },
             Op::Give => drop(token.take()),
             Op::Both(add) => {
@@ -80,7 +84,10 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
                     *high += add;
                     sum += add;
                     if *high != sum {
-                        return Err(Broke::Oracle(format!("step {step}: the index lock holds {}, the adds {sum}", *high)));
+                        return Err(Broke::Oracle(format!(
+                            "step {step}: the index lock holds {}, the adds {sum}",
+                            *high
+                        )));
                     }
                 }
             }

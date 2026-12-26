@@ -8,6 +8,6 @@
 pub mod req;
 
 pub use req::{
-    NextChangeReq, SimWatchHandler, SimWatchHandlerError, SimWatchOpts, UnwatchReq, WatchAns,
-    WatchChange, WatchChangeKind, WatchDirOpts, WatchDirReq, WatchError, WatchHandle, WatchReq,
+    NextChangeReq, SimWatchHandler, SimWatchHandlerError, SimWatchOpts, UnwatchReq, WatchAns, WatchChange,
+    WatchChangeKind, WatchDirOpts, WatchDirReq, WatchError, WatchHandle, WatchReq,
 };

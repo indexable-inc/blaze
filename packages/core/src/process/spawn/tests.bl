@@ -30,12 +30,8 @@ mod path {
     }
 
     fn resolved(program: &str, env: &[(OsString, OsString)], dir: &Path) -> io::Result<PathBuf> {
-        let plan = super::super::Plan::new(&super::super::Program {
-            program: Path::new(program),
-            args: &[],
-            env,
-            dir,
-        })?;
+        let plan =
+            super::super::Plan::new(&super::super::Program { program: Path::new(program), args: &[], env, dir })?;
         // SAFETY: the plan owns the NUL-terminated program its pointer names.
         let path = unsafe { CStr::from_ptr(plan.program) };
         Ok(OsString::from_vec(path.to_bytes().to_vec()).into())
@@ -60,10 +56,7 @@ mod path {
     fn an_unset_path_never_uses_the_daemons_environment() {
         let error = resolved("sh", &[], Path::new("/")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        assert!(
-            error.to_string().contains("PATH is not set in the command's environment"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("PATH is not set in the command's environment"), "{error}");
         assert_eq!(crate::ok(resolved("/bin/sh", &[], Path::new("/"))), Path::new("/bin/sh"));
     }
 

@@ -1,9 +1,9 @@
 //! Batch, chain and join requests driven through scripts and sub-machines.
 
 use crate::{
-    Batch, BatchReady, CancelAction, CancelReason, Chain, ChainOutcome, DoStep, DriveError, DriveOpts,
-    FixedVec, FnDoWorkflow, GraceBudget, Handler, Join, Machine, Perform, Race, Request, ScopeBudget,
-    Script, ScriptError, Stopped, Turn, drive, drive_do, must_ok, run_sub,
+    Batch, BatchReady, CancelAction, CancelReason, Chain, ChainOutcome, DoStep, DriveError, DriveOpts, FixedVec,
+    FnDoWorkflow, GraceBudget, Handler, Join, Machine, Perform, Race, Request, ScopeBudget, Script, ScriptError,
+    Stopped, Turn, drive, drive_do, must_ok, run_sub,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,9 +21,7 @@ fn cleanup_cannot_restart_on_a_fresh_stop() {
     script.expect_stop(StatReq(1), Stopped::cancelled(GraceBudget::DEFAULT));
     let workflow: FnDoWorkflow<(), StatReq, (), u32, _, _> = FnDoWorkflow::new(
         (),
-        |_: &mut (), _: Option<u64>, _: &mut u32| -> DoStep<StatReq, ()> {
-            DoStep::ask(StatReq(0), 0)
-        },
+        |_: &mut (), _: Option<u64>, _: &mut u32| -> DoStep<StatReq, ()> { DoStep::ask(StatReq(0), 0) },
         |_: &mut (), stopped: Stopped, callbacks: &mut u32| {
             let reason = if *callbacks == 0 { CancelReason::Deadline } else { CancelReason::Cancelled };
             assert_eq!(stopped.reason, reason);
@@ -95,11 +93,7 @@ impl Machine for StatBatchMachine {
         Turn::Ask { request: batch, next: StatBatchMachine::Waiting }
     }
 
-    fn resume(
-        self,
-        answer: FixedVec<BatchReady<u64>, 4>,
-        _cx: &mut (),
-    ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+    fn resume(self, answer: FixedVec<BatchReady<u64>, 4>, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
         let sum: u64 = answer.iter().map(|r| r.answer).sum();
         Turn::Done(sum)
     }
@@ -158,9 +152,7 @@ fn zero_time_cleanup_discards_pending_request_before_finalizing() {
     let workflow: FnDoWorkflow<(), StatReq, (), (), _, _> = FnDoWorkflow::new(
         (),
         |_: &mut (), _: Option<u64>, _: &mut ()| DoStep::<StatReq, ()>::ask(StatReq(0), 0),
-        |_: &mut (), _: Stopped, _: &mut ()| {
-            CancelAction::Cleanup(DoStep::<StatReq, ()>::ask(StatReq(1), 1))
-        },
+        |_: &mut (), _: Stopped, _: &mut ()| CancelAction::Cleanup(DoStep::<StatReq, ()>::ask(StatReq(1), 1)),
     );
     let result = drive_do(&mut handler, &mut (), workflow, DriveOpts { max_steps: 1 });
     assert_eq!(result, Err(DriveError::Stopped(stop)));
@@ -220,9 +212,9 @@ impl Machine for DurableWriteMachine {
     ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
         match answer {
             ChainOutcome::Both(Ok(n), Ok(())) => Turn::Done(n),
-            ChainOutcome::Both(Ok(_), Err(e))
-            | ChainOutcome::Both(Err(e), _)
-            | ChainOutcome::FirstOnly(Err(e)) => Turn::Fail(e),
+            ChainOutcome::Both(Ok(_), Err(e)) | ChainOutcome::Both(Err(e), _) | ChainOutcome::FirstOnly(Err(e)) => {
+                Turn::Fail(e)
+            }
             ChainOutcome::FirstOnly(Ok(_)) => Turn::Fail(DiskErr::ShortCircuited),
         }
     }
@@ -243,8 +235,9 @@ fn consume_chain_drive(
             let _ = actual.split();
             panic!("chain request mismatch")
         }
-        Err(DriveError::Handler(ScriptError::CapacityExceeded { .. }
-            | ScriptError::UnconsumedSteps { .. })) => panic!("chain script error"),
+        Err(DriveError::Handler(ScriptError::CapacityExceeded { .. } | ScriptError::UnconsumedSteps { .. })) => {
+            panic!("chain script error")
+        }
         Err(DriveError::Stopped(_)) => panic!("chain stopped"),
         Err(DriveError::StepBudgetExhausted { .. }) => panic!("chain step budget exhausted"),
     }
@@ -271,7 +264,12 @@ fn chain_request_handles_both_and_first_only_short_circuit_over_script() {
         DriveOpts { max_steps: 4 },
     ));
     assert_eq!(res, Ok(128));
-    assert_eq!(ok_script.finish_with(|c| { let _ = c.split(); }), Ok(()));
+    assert_eq!(
+        ok_script.finish_with(|c| {
+            let _ = c.split();
+        }),
+        Ok(())
+    );
 
     // Short-circuit path: `WriteReq` fails with `NoSpace`, so `FlushReq` is skipped/ECANCELED
     // and the driver delivers `ChainOutcome::FirstOnly`.
@@ -287,7 +285,12 @@ fn chain_request_handles_both_and_first_only_short_circuit_over_script() {
         DriveOpts { max_steps: 4 },
     ));
     assert_eq!(res, Err(DiskErr::NoSpace));
-    assert_eq!(fail_script.finish_with(|c| { let _ = c.split(); }), Ok(()));
+    assert_eq!(
+        fail_script.finish_with(|c| {
+            let _ = c.split();
+        }),
+        Ok(())
+    );
 
     // Second linked op fails after first succeeds.
     let mut flush_err_script = Script::new();
@@ -302,7 +305,12 @@ fn chain_request_handles_both_and_first_only_short_circuit_over_script() {
         DriveOpts { max_steps: 4 },
     ));
     assert_eq!(res, Err(DiskErr::FlushFailed));
-    assert_eq!(flush_err_script.finish_with(|c| { let _ = c.split(); }), Ok(()));
+    assert_eq!(
+        flush_err_script.finish_with(|c| {
+            let _ = c.split();
+        }),
+        Ok(())
+    );
 }
 
 enum JoinWorkMachine {
@@ -352,8 +360,9 @@ fn consume_join_drive(
             let _ = actual.split();
             panic!("join request mismatch")
         }
-        Err(DriveError::Handler(ScriptError::CapacityExceeded { .. }
-            | ScriptError::UnconsumedSteps { .. })) => panic!("join script error"),
+        Err(DriveError::Handler(ScriptError::CapacityExceeded { .. } | ScriptError::UnconsumedSteps { .. })) => {
+            panic!("join script error")
+        }
         Err(DriveError::Stopped(_)) => panic!("join stopped"),
         Err(DriveError::StepBudgetExhausted { .. }) => panic!("join step budget exhausted"),
     }
@@ -373,10 +382,7 @@ fn join_request_drives_both_arms_through_script() {
 
     // Happy path: both arms complete and both answers are delivered together as a tuple.
     let mut ok_script = Script::new();
-    ok_script.expect_answer(
-        Join::new(StatReq(7), WriteReq { fd: 2, bytes: 64 }),
-        (4096u64, Ok(64usize)),
-    );
+    ok_script.expect_answer(Join::new(StatReq(7), WriteReq { fd: 2, bytes: 64 }), (4096u64, Ok(64usize)));
     let res = consume_join_drive(drive(
         &mut ok_script,
         &mut (),
@@ -384,14 +390,16 @@ fn join_request_drives_both_arms_through_script() {
         DriveOpts { max_steps: 4 },
     ));
     assert_eq!(res, Ok((4096, 64)));
-    assert_eq!(ok_script.finish_with(|j| { let _ = j.split(); }), Ok(()));
+    assert_eq!(
+        ok_script.finish_with(|j| {
+            let _ = j.split();
+        }),
+        Ok(())
+    );
 
     // Second arm fails while first succeeded: machine sees both and fails cleanly.
     let mut err_script = Script::new();
-    err_script.expect_answer(
-        Join::new(StatReq(7), WriteReq { fd: 2, bytes: 64 }),
-        (4096u64, Err(DiskErr::NoSpace)),
-    );
+    err_script.expect_answer(Join::new(StatReq(7), WriteReq { fd: 2, bytes: 64 }), (4096u64, Err(DiskErr::NoSpace)));
     let res = consume_join_drive(drive(
         &mut err_script,
         &mut (),
@@ -399,5 +407,10 @@ fn join_request_drives_both_arms_through_script() {
         DriveOpts { max_steps: 4 },
     ));
     assert_eq!(res, Err(DiskErr::NoSpace));
-    assert_eq!(err_script.finish_with(|j| { let _ = j.split(); }), Ok(()));
+    assert_eq!(
+        err_script.finish_with(|j| {
+            let _ = j.split();
+        }),
+        Ok(())
+    );
 }

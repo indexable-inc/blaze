@@ -165,9 +165,9 @@ Every check's `id` is short and unique in the lesson. Do not use tools; answer f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_own::String;
     use crate::OwnedVec;
     use blaze_assert::test_asserts::expect_ok;
+    use blaze_own::String;
     use blaze_own::testing::TestHeap;
 
     const H: TestHeap = TestHeap;
@@ -178,10 +178,22 @@ mod tests {
 
     #[test]
     fn a_lessons_prompt_names_what_came_before_and_what_was_missed() -> Result<(), &'static str> {
-        let fill = Step::Fill { id: s("f"), prompt: s("A value has one ___"), answer: s("owner"), accept: OwnedVec::new_in(H), why: s("w") };
-        let first = Lesson { id: s("a"), title: s("Owning"), about: s("One owner"), steps: OwnedVec::from_array_in([fill], H) };
+        let fill = Step::Fill {
+            id: s("f"),
+            prompt: s("A value has one ___"),
+            answer: s("owner"),
+            accept: OwnedVec::new_in(H),
+            why: s("w"),
+        };
+        let first =
+            Lesson { id: s("a"), title: s("Owning"), about: s("One owner"), steps: OwnedVec::from_array_in([fill], H) };
         let second = Lesson { id: s("b"), title: s("Borrowing"), about: s("References"), steps: OwnedVec::new_in(H) };
-        let c = Course { id: s("c"), title: s("Ownership"), goal: s("Read errors"), lessons: OwnedVec::from_array_in([first, second], H) };
+        let c = Course {
+            id: s("c"),
+            title: s("Ownership"),
+            goal: s("Read errors"),
+            lessons: OwnedVec::from_array_in([first, second], H),
+        };
         let heap = blaze_own::testing::heap().alloc();
         let lesson = c.lessons.get(1).ok_or("missing lesson")?;
         let p = with alloc = heap { expect_ok(steps(&c, lesson, &[("a", "f")])) };
@@ -198,7 +210,12 @@ mod tests {
     #[test]
     fn the_first_lessons_prompt_has_no_lessons_before_and_names_the_limits() -> Result<(), &'static str> {
         let first = Lesson { id: s("a"), title: s("Owning"), about: s("One owner"), steps: OwnedVec::new_in(H) };
-        let c = Course { id: s("c"), title: s("Ownership"), goal: s("Read errors"), lessons: OwnedVec::from_array_in([first], H) };
+        let c = Course {
+            id: s("c"),
+            title: s("Ownership"),
+            goal: s("Read errors"),
+            lessons: OwnedVec::from_array_in([first], H),
+        };
         let heap = blaze_own::testing::heap().alloc();
         let lesson = c.lessons.get(0).ok_or("missing lesson")?;
         let p = with alloc = heap { expect_ok(steps(&c, lesson, &[])) };

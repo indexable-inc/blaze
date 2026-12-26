@@ -12,18 +12,20 @@
 
 #![blaze::limit(io)]
 
+use crate::ClothError;
+use crate::ClothError::Invalid;
+use crate::skin::{check_merge, check_skin, clearance_failure, clearance_length, finite, unchecked_clearance};
 use blaze_int::idx;
 use blaze_math::{Vec3, sqrt};
 use blaze_own::{Alloc, LinearGuard, cap};
-use crate::ClothError;
-use crate::ClothError::Invalid;
-use crate::skin::{check_merge, check_skin, finite, clearance_failure, unchecked_clearance, clearance_length};
 
 use crate::collider::MeshCollider;
 use crate::detail::GarmentMesh;
 use crate::gltf_io::LoadedGlb;
 use crate::pose_sweep::{JointRot, rifle_aim_rotations};
-use crate::skin::{PoseMode, PosedMannequin, SkinnedWeights, blended_mat4, invert_affine_point, mul_point, pose_joints};
+use crate::skin::{
+    PoseMode, PosedMannequin, SkinnedWeights, blended_mat4, invert_affine_point, mul_point, pose_joints,
+};
 use crate::{Scratch, at, at_mut, push, trunc_i64};
 
 /// Canonical gameplay articulation poses used to generate pose-space corrective morph targets.
@@ -82,8 +84,7 @@ fn pose_head<'a>(
     out: &mut Scratch<'a, Vec3>,
 ) -> Result<(), ClothError> {
     let rigid = if !head.get().positions.is_empty() && head.get().joints_0.is_empty() {
-        let j = body.get().joints.iter().position(|j| j.name() == b"head")
-            .ok_or(Invalid("missing head joint"))?;
+        let j = body.get().joints.iter().position(|j| j.name() == b"head").ok_or(Invalid("missing head joint"))?;
         Some(at(&posed.get().skin_mats, j)?)
     } else {
         None
@@ -94,7 +95,9 @@ fn pose_head<'a>(
             None => blended_mat4(at(&head.get().joints_0, i)?, at(&head.get().weights_0, i)?, &posed.get().skin_mats)?,
         };
         let hp = mul_point(m, p);
-        if !finite(hp) { return Err(Invalid("PSD head transform")); }
+        if !finite(hp) {
+            return Err(Invalid("PSD head transform"));
+        }
         push(out, hp)?;
     }
     Ok(())
@@ -104,10 +107,19 @@ fn pose_head<'a>(
 /// and when trapped in a concave fold (armpit between upper arm & ribcage, bent knee between thigh
 /// & calf, or groin crease where `prev_n · n < 0.25`), escapes along the outward bisector `(prev_n + n)`
 /// instead of ping-ponging between opposing walls!
-fn project_out_of_body(col: &MeshCollider<'_>, mut p: Vec3, target_clear: f64, max_total_push: f64) -> Result<(Vec3, f64), ClothError> {
-    if !finite(p) { return Err(Invalid("PSD prediction")); }
+fn project_out_of_body(
+    col: &MeshCollider<'_>,
+    mut p: Vec3,
+    target_clear: f64,
+    max_total_push: f64,
+) -> Result<(Vec3, f64), ClothError> {
+    if !finite(p) {
+        return Err(Invalid("PSD prediction"));
+    }
     let mut q = col.query(p);
-    if !q.signed_dist.is_finite() || q.signed_dist == f64::MAX { return Err(Invalid("PSD distance")); }
+    if !q.signed_dist.is_finite() || q.signed_dist == f64::MAX {
+        return Err(Invalid("PSD distance"));
+    }
     if q.signed_dist >= target_clear {
         return Ok((p, q.signed_dist));
     }
@@ -124,7 +136,9 @@ fn project_out_of_body(col: &MeshCollider<'_>, mut p: Vec3, target_clear: f64, m
         } else if prev_n.dot(q.normal) < 0.25 {
             let bis = prev_n + q.normal;
             let bl = bis.length();
-            if !bl.is_finite() { return Err(Invalid("PSD contact bisector")); }
+            if !bl.is_finite() {
+                return Err(Invalid("PSD contact bisector"));
+            }
             if bl > 0.10 {
                 bis * (1.0 / bl)
             } else {
@@ -138,9 +152,13 @@ fn project_out_of_body(col: &MeshCollider<'_>, mut p: Vec3, target_clear: f64, m
         p = p + dir * step_d;
         total_pushed += step_d;
         prev_n = q.normal;
-        if !finite(p) { return Err(Invalid("PSD contact projection")); }
+        if !finite(p) {
+            return Err(Invalid("PSD contact projection"));
+        }
         q = col.query(p);
-        if !q.signed_dist.is_finite() || q.signed_dist == f64::MAX { return Err(Invalid("PSD distance")); }
+        if !q.signed_dist.is_finite() || q.signed_dist == f64::MAX {
+            return Err(Invalid("PSD distance"));
+        }
     }
     Ok((p, q.signed_dist))
 }
@@ -160,8 +178,11 @@ pub fn compute_psd_corrective_deltas<'a>(
 ) -> Result<(LinearGuard<cap::Vec<Vec3>, impl FnOnce(cap::Vec<Vec3>) + use<'a>>, PsdReport), ClothError> {
     check_merge(body_glb, head_glb)?;
     let geometry = bind_garment.get();
-    if !bind_garment.valid_topology() || geometry.tri_layer.len() != geometry.triangles.len()
-        || geometry.rigid_anchor.len() != geometry.positions.len() || body_glb.get().triangles.is_empty() {
+    if !bind_garment.valid_topology()
+        || geometry.tri_layer.len() != geometry.triangles.len()
+        || geometry.rigid_anchor.len() != geometry.positions.len()
+        || body_glb.get().triangles.is_empty()
+    {
         return Err(Invalid("PSD mesh dimensions"));
     }
     // Validate before allocating the solver arrays. Leave one cell on each side
@@ -174,7 +195,12 @@ pub fn compute_psd_corrective_deltas<'a>(
             return Err(Invalid("PSD grid coordinate"));
         }
     }
-    check_skin(geometry.positions.len(), &weights.get().joints_0, &weights.get().weights_0, body_glb.get().joints.len())?;
+    check_skin(
+        geometry.positions.len(),
+        &weights.get().joints_0,
+        &weights.get().weights_0,
+        body_glb.get().joints.len(),
+    )?;
     let posed = pose_body_canonical(body_glb, pose, scratch)?;
     let n_verts = geometry.positions.len();
 
@@ -222,9 +248,12 @@ pub fn compute_psd_corrective_deltas<'a>(
     let mut is_patch_root = Scratch::new(scratch);
     for i in 0..n_verts {
         let r = idx(bind_garment.weld_of(crate::checked_int::<u32, _>(i, Invalid("PSD vertex index"))?));
-        let m = blended_mat4(at(&weights.get().joints_0, r)?, at(&weights.get().weights_0, r)?, &posed.get().skin_mats)?;
+        let m =
+            blended_mat4(at(&weights.get().joints_0, r)?, at(&weights.get().weights_0, r)?, &posed.get().skin_mats)?;
         let p = mul_point(m, at(&geometry.positions, r)?);
-        if !finite(p) { return Err(Invalid("PSD garment transform")); }
+        if !finite(p) {
+            return Err(Invalid("PSD garment transform"));
+        }
         let free = r == i && at(&geometry.rigid_anchor, r)?.is_none();
         push(&mut posed_pos, p)?;
         push(&mut prev_pos, p)?;
@@ -271,14 +300,18 @@ pub fn compute_psd_corrective_deltas<'a>(
             nonmanifold = true;
         }
         let rl = (at(&geometry.positions, idx(hi))? - at(&geometry.positions, idx(lo))?).length();
-        if !rl.is_finite() { return Err(Invalid("PSD stretch length")); }
+        if !rl.is_finite() {
+            return Err(Invalid("PSD stretch length"));
+        }
         if rl > 1e-5 {
             push(&mut edges, EdgeRest { a: lo, b: hi, rest_len: rl })?;
         }
         if let Some((_, _, opp1)) = second {
             if !nonmanifold && opp0 != opp1 {
                 let bl = (at(&geometry.positions, idx(opp1))? - at(&geometry.positions, idx(opp0))?).length();
-                if !bl.is_finite() { return Err(Invalid("PSD bend length")); }
+                if !bl.is_finite() {
+                    return Err(Invalid("PSD bend length"));
+                }
                 if bl > 1e-5 {
                     push(&mut bend_edges, EdgeRest { a: opp0, b: opp1, rest_len: bl })?;
                 }
@@ -305,13 +338,17 @@ pub fn compute_psd_corrective_deltas<'a>(
         if at(is_cloth_root.as_slice(), i)? {
             let q = posed_col.query(at(posed_pos.as_slice(), i)?);
             sd = q.signed_dist;
-            if !sd.is_finite() || sd == f64::MAX { return Err(Invalid("PSD initial clearance")); }
+            if !sd.is_finite() || sd == f64::MAX {
+                return Err(Invalid("PSD initial clearance"));
+            }
             if sd < min_clear {
                 initial_pen += 1;
                 act = 1.0;
             }
             let moved = (at(lbs_pos.as_slice(), i)? - at(&geometry.positions, i)?).length();
-            if !moved.is_finite() { return Err(Invalid("PSD motion overflow")); }
+            if !moved.is_finite() {
+                return Err(Invalid("PSD motion overflow"));
+            }
             if moved > 0.003 {
                 act = act.max(((moved - 0.003) / 0.025).clamp(0.0, 1.0));
             }
@@ -377,7 +414,9 @@ pub fn compute_psd_corrective_deltas<'a>(
             let pb = at(posed_pos.as_slice(), ib)?;
             let diff = pb - pa;
             let d2 = diff.dot(diff);
-            if !d2.is_finite() { return Err(Invalid("PSD edge overflow")); }
+            if !d2.is_finite() {
+                return Err(Invalid("PSD edge overflow"));
+            }
             if d2 <= 1e-12 {
                 continue;
             }
@@ -401,7 +440,9 @@ pub fn compute_psd_corrective_deltas<'a>(
             let pb = at(posed_pos.as_slice(), ib)?;
             let diff = pb - pa;
             let d2 = diff.dot(diff);
-            if !d2.is_finite() { return Err(Invalid("PSD edge overflow")); }
+            if !d2.is_finite() {
+                return Err(Invalid("PSD edge overflow"));
+            }
             if d2 <= 1e-12 {
                 continue;
             }
@@ -493,7 +534,9 @@ pub fn compute_psd_corrective_deltas<'a>(
                 let pb = at(posed_pos.as_slice(), ib)?;
                 let diff = pb - pa;
                 let d2 = diff.dot(diff);
-                if !d2.is_finite() { return Err(Invalid("PSD edge overflow")); }
+                if !d2.is_finite() {
+                    return Err(Invalid("PSD edge overflow"));
+                }
                 if d2 <= 1e-12 {
                     continue;
                 }
@@ -527,15 +570,21 @@ pub fn compute_psd_corrective_deltas<'a>(
         let p_bind_relaxed = invert_affine_point(at(vert_mats.as_slice(), i)?, at(posed_pos.as_slice(), i)?)?;
         let mut d = p_bind_relaxed - at(&geometry.positions, i)?;
         let dl = d.length();
-        if !dl.is_finite() { return Err(Invalid("PSD delta overflow")); }
+        if !dl.is_finite() {
+            return Err(Invalid("PSD delta overflow"));
+        }
         if dl > max_delta {
             d = d * (max_delta / dl);
         }
         let final_d = if dl > 0.00015 { d } else { Vec3::ZERO };
         let final_posed = mul_point(at(vert_mats.as_slice(), i)?, at(&geometry.positions, i)? + final_d);
-        if !finite(final_posed) { return Err(Invalid("PSD final transform")); }
+        if !finite(final_posed) {
+            return Err(Invalid("PSD final transform"));
+        }
         let q = posed_col.query(final_posed);
-        if !q.signed_dist.is_finite() || q.signed_dist == f64::MAX { return Err(Invalid("PSD final clearance")); }
+        if !q.signed_dist.is_finite() || q.signed_dist == f64::MAX {
+            return Err(Invalid("PSD final clearance"));
+        }
         if q.signed_dist < min_clear {
             rem_pen += 1;
         }
@@ -591,8 +640,7 @@ pub fn compute_psd_corrective_deltas<'a>(
                         if candidate != key {
                             break;
                         }
-                        pair_budget = pair_budget.checked_sub(1)
-                            .ok_or(Invalid("PSD patch candidate budget"))?;
+                        pair_budget = pair_budget.checked_sub(1).ok_or(Invalid("PSD patch candidate budget"))?;
                         let ci = idx(vertex);
                         let diff = at(&geometry.positions, ci)? - bp;
                         let d2 = diff.dot(diff);
@@ -607,16 +655,22 @@ pub fn compute_psd_corrective_deltas<'a>(
         }
         let mut d = if w_sum > 1e-12 { d_acc * (1.0 / w_sum) } else { Vec3::ZERO };
         let mut p_posed = mul_point(at(vert_mats.as_slice(), i)?, bp + d);
-        if !finite(p_posed) { return Err(Invalid("PSD patch transform")); }
+        if !finite(p_posed) {
+            return Err(Invalid("PSD patch transform"));
+        }
         let q = posed_col.query(p_posed);
-        if !q.signed_dist.is_finite() || q.signed_dist == f64::MAX { return Err(Invalid("PSD patch clearance")); }
+        if !q.signed_dist.is_finite() || q.signed_dist == f64::MAX {
+            return Err(Invalid("PSD patch clearance"));
+        }
         if q.signed_dist < min_clear {
             let push_d = (min_clear - q.signed_dist).min(0.036);
             p_posed = p_posed + q.normal * push_d;
             d = invert_affine_point(at(vert_mats.as_slice(), i)?, p_posed)? - bp;
         }
         let dl = d.length();
-        if !dl.is_finite() { return Err(Invalid("PSD delta overflow")); }
+        if !dl.is_finite() {
+            return Err(Invalid("PSD delta overflow"));
+        }
         if dl > max_delta {
             d = d * (max_delta / dl);
         }
@@ -661,18 +715,28 @@ pub fn verify_posed_collar_clearance(
     scratch: Alloc<'_>,
 ) -> Result<f64, crate::skin::ClearanceFinding> {
     let geometry = bind_garment.get();
-    if !min_clear_m.is_finite() || !bind_garment.valid_topology()
-        || geometry.tri_layer.len() != geometry.triangles.len() || head_glb.get().triangles.is_empty()
-        || psd_deltas.len() != geometry.positions.len() || !psd_deltas.iter().all(|&v| finite(v)) {
+    if !min_clear_m.is_finite()
+        || !bind_garment.valid_topology()
+        || geometry.tri_layer.len() != geometry.triangles.len()
+        || head_glb.get().triangles.is_empty()
+        || psd_deltas.len() != geometry.positions.len()
+        || !psd_deltas.iter().all(|&v| finite(v))
+    {
         return Err(unchecked_clearance());
     }
     check_merge(body_glb, head_glb).map_err(clearance_failure)?;
-    check_skin(geometry.positions.len(), &weights.get().joints_0, &weights.get().weights_0, body_glb.get().joints.len())
-        .map_err(clearance_failure)?;
+    check_skin(
+        geometry.positions.len(),
+        &weights.get().joints_0,
+        &weights.get().weights_0,
+        body_glb.get().joints.len(),
+    )
+    .map_err(clearance_failure)?;
     let posed = pose_body_canonical(body_glb, pose, scratch).map_err(clearance_failure)?;
     let mut head_pos = Scratch::new(scratch);
     pose_head(body_glb, head_glb, &posed, &mut head_pos).map_err(clearance_failure)?;
-    let head_col = MeshCollider::build(head_pos.as_slice(), &head_glb.get().triangles, false, scratch).map_err(clearance_failure)?;
+    let head_col =
+        MeshCollider::build(head_pos.as_slice(), &head_glb.get().triangles, false, scratch).map_err(clearance_failure)?;
 
     let mut worst_d = f64::INFINITY;
     let mut worst_v = 0u32;
@@ -694,11 +758,16 @@ pub fn verify_posed_collar_clearance(
                 at(&weights.get().joints_0, vi).map_err(clearance_failure)?,
                 at(&weights.get().weights_0, vi).map_err(clearance_failure)?,
                 &posed.get().skin_mats,
-            ).map_err(clearance_failure)?;
+            )
+            .map_err(clearance_failure)?;
             let p_posed = mul_point(m, bp + d);
-            if !finite(p_posed) { return Err(unchecked_clearance()); }
+            if !finite(p_posed) {
+                return Err(unchecked_clearance());
+            }
             let q = head_col.query(p_posed);
-            if !q.signed_dist.is_finite() || q.signed_dist == f64::MAX { return Err(unchecked_clearance()); }
+            if !q.signed_dist.is_finite() || q.signed_dist == f64::MAX {
+                return Err(unchecked_clearance());
+            }
             if q.signed_dist < min_clear_m {
                 violating = violating.saturating_add(1);
             }
@@ -719,7 +788,9 @@ pub fn verify_posed_collar_clearance(
             violating_vertices: violating,
         })
     } else {
-        if !worst_d.is_finite() { return Err(unchecked_clearance()); }
+        if !worst_d.is_finite() {
+            return Err(unchecked_clearance());
+        }
         Ok(worst_d)
     }
 }

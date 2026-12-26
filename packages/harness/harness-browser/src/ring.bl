@@ -24,8 +24,9 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSError;
 use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLOrigin,
-    MTLPixelFormat, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLOrigin, MTLPixelFormat, MTLSize, MTLStorageMode, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage,
 };
 
 pub type Tex = Retained<ProtocolObject<dyn MTLTexture>>;
@@ -56,7 +57,12 @@ unsafe extern "C" {
     static CF_TYPE_DICTIONARY_KEY_CALLBACKS: c_void;
     #[link_name = "kCFTypeDictionaryValueCallBacks"]
     static CF_TYPE_DICTIONARY_VALUE_CALLBACKS: c_void;
-    fn CFDictionaryCreateMutable(alloc: *const c_void, capacity: isize, keys: *const c_void, values: *const c_void) -> *mut c_void;
+    fn CFDictionaryCreateMutable(
+        alloc: *const c_void,
+        capacity: isize,
+        keys: *const c_void,
+        values: *const c_void,
+    ) -> *mut c_void;
     fn CFDictionarySetValue(dict: *mut c_void, key: *const c_void, value: *const c_void);
     fn CFNumberCreate(alloc: *const c_void, the_type: isize, value: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
@@ -94,7 +100,9 @@ fn bgra_size<T: TryFrom<u32>>(w: u32, h: u32) -> Result<(T, T), GpuError> {
         return Err(GpuError::BadSurface { w, h, at: 0 });
     };
     if usize::try_from(pixels).map_or(true, |n| n > harness_mach::iosurface::MAX_FRAME_PIXELS)
-        || i32::try_from(w).is_err() || i32::try_from(h).is_err() || !isize::try_from(pixels).is_ok_and(|n| n <= isize::MAX / 4)
+        || i32::try_from(w).is_err()
+        || i32::try_from(h).is_err()
+        || !isize::try_from(pixels).is_ok_and(|n| n <= isize::MAX / 4)
     {
         return Err(GpuError::BadSurface { w, h, at: 0 });
     }
@@ -122,14 +130,24 @@ impl Show for GpuError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
             Self::NoDictionary => out.str("CFDictionaryCreateMutable returned NULL"),
-            Self::NoNumber { value } => out.str("CFNumberCreate returned NULL for IOSurface property value ").int(*value),
-            Self::NoSurface { w, h } => out.str("IOSurfaceCreate(").int(*w).str("x").int(*h).str(" BGRA8) returned NULL"),
+            Self::NoNumber { value } => {
+                out.str("CFNumberCreate returned NULL for IOSurface property value ").int(*value)
+            }
+            Self::NoSurface { w, h } => {
+                out.str("IOSurfaceCreate(").int(*w).str("x").int(*h).str(" BGRA8) returned NULL")
+            }
             Self::NoDevice => out.str("MTLCreateSystemDefaultDevice returned nil (no Metal device)"),
             Self::NoQueue => out.str("the Metal device gave no command queue"),
-            Self::BadSurface { w, h, at } => out.str("an IOSurface ").int(*w).str("x").int(*h).str(" at 0x").hex(*at).str(" cannot back a texture"),
-            Self::WrapRefused { w, h } => out.str("newTextureWithDescriptor:iosurface:plane: refused an IOSurface ").int(*w).str("x").int(*h),
+            Self::BadSurface { w, h, at } => {
+                out.str("an IOSurface ").int(*w).str("x").int(*h).str(" at 0x").hex(*at).str(" cannot back a texture")
+            }
+            Self::WrapRefused { w, h } => {
+                out.str("newTextureWithDescriptor:iosurface:plane: refused an IOSurface ").int(*w).str("x").int(*h)
+            }
             Self::Empty { w, h } => out.str("a ").int(*w).str("x").int(*h).str(" texture is empty"),
-            Self::PrivateRefused { w, h } => out.str("newTextureWithDescriptor refused a private ").int(*w).str("x").int(*h).str(" texture"),
+            Self::PrivateRefused { w, h } => {
+                out.str("newTextureWithDescriptor refused a private ").int(*w).str("x").int(*h).str(" texture")
+            }
             Self::NoCommandBuffer => out.str("the Metal queue gave no command buffer"),
             Self::NoEncoder => out.str("the command buffer gave no blit encoder"),
             Self::Blit { status, error } => {
@@ -149,12 +167,22 @@ fn create_surface(w: u32, h: u32) -> Result<Surface, GpuError> {
     // SAFETY: framework keys and callbacks are static. CFNumber copies a live i32, the
     // dictionary retains each number, and Surface takes the checked IOSurfaceCreate +1.
     unsafe {
-        let dict = CFDictionaryCreateMutable(core::ptr::null(), 4, &raw const CF_TYPE_DICTIONARY_KEY_CALLBACKS, &raw const CF_TYPE_DICTIONARY_VALUE_CALLBACKS);
+        let dict = CFDictionaryCreateMutable(
+            core::ptr::null(),
+            4,
+            &raw const CF_TYPE_DICTIONARY_KEY_CALLBACKS,
+            &raw const CF_TYPE_DICTIONARY_VALUE_CALLBACKS,
+        );
         if dict.is_null() {
             return Err(GpuError::NoDictionary);
         }
         let _dictionary = CreatedCf(dict);
-        for (key, v) in [(IO_SURFACE_WIDTH, width), (IO_SURFACE_HEIGHT, height), (IO_SURFACE_BYTES_PER_ELEMENT, 4), (IO_SURFACE_PIXEL_FORMAT, BGRA)] {
+        for (key, v) in [
+            (IO_SURFACE_WIDTH, width),
+            (IO_SURFACE_HEIGHT, height),
+            (IO_SURFACE_BYTES_PER_ELEMENT, 4),
+            (IO_SURFACE_PIXEL_FORMAT, BGRA),
+        ] {
             let n = CFNumberCreate(core::ptr::null(), K_CF_NUMBER_SINT32, (&raw const v).cast());
             if n.is_null() {
                 return Err(GpuError::NoNumber { value: v });
@@ -194,7 +222,14 @@ impl Gpu {
 
     fn descriptor(w: usize, h: usize, storage: MTLStorageMode) -> Retained<MTLTextureDescriptor> {
         // SAFETY: a plain 2D descriptor; w and h are checked non-zero by the callers.
-        let d = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::BGRA8Unorm, w, h, false) };
+        let d = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::BGRA8Unorm,
+                w,
+                h,
+                false,
+            )
+        };
         d.setUsage(MTLTextureUsage::ShaderRead);
         d.setStorageMode(storage);
         d
@@ -218,7 +253,9 @@ impl Gpu {
     /// A private texture `w` by `h` (a popup's pixels).
     pub fn private(&self, w: u32, h: u32) -> Result<Tex, GpuError> {
         let (width, height) = bgra_size(w, h)?;
-        self.device.newTextureWithDescriptor(&Self::descriptor(width, height, MTLStorageMode::Private)).ok_or(GpuError::PrivateRefused { w, h })
+        self.device
+            .newTextureWithDescriptor(&Self::descriptor(width, height, MTLStorageMode::Private))
+            .ok_or(GpuError::PrivateRefused { w, h })
     }
 
     /// Run `copies` in one command buffer and wait for it: well under a millisecond, and required, since a CEF surface

@@ -10,11 +10,7 @@ fn check(ok: bool) {
 }
 
 #[derive(Default)]
-type Table(
-    lists: Cell<usize>,
-    stats: Cell<usize>,
-    broken: bool,
-)
+type Table(lists: Cell<usize>, stats: Cell<usize>, broken: bool)
 
 impl Disk for &Table {
     type Handle = ();
@@ -27,10 +23,7 @@ impl Disk for &Table {
         } else {
             return Err(io::ErrorKind::NotFound.into());
         };
-        Ok(names
-            .iter()
-            .map(|&(name, is_dir)| Entry { name: name.into(), is_dir, handle: () })
-            .collect())
+        Ok(names.iter().map(|&(name, is_dir)| Entry { name: name.into(), is_dir, handle: () }).collect())
     }
 
     fn stat(self, entry: &Entry) -> io::Result<u64> {
@@ -75,9 +68,7 @@ fn captures_across_predicates() {
     let disk = Table::default();
     let name = String::from("b.rs");
     let minimum = 100u64;
-    let query = Query::new(Files::new(&disk, "src", false))
-        .r#where(|f| minimum < f.size)
-        .r#where(|f| f.name == name);
+    let query = Query::new(Files::new(&disk, "src", false)).r#where(|f| minimum < f.size).r#where(|f| f.name == name);
     check(query.explain().starts_with("list src\nkeep name"));
     check(query.count().unwrap() == 1);
     check(disk.lists.get() == 1 && disk.stats.get() == 1);
@@ -148,8 +139,7 @@ fn where_after_take_or_sort_stays_in_place() {
 #[test]
 fn recursion_visits_filtered_directories() {
     let disk = Table::default();
-    let query = Query::new(Files::new(&disk, "src", true))
-        .r#where(|f| !f.is_dir && f.path.contains("e.rs"));
+    let query = Query::new(Files::new(&disk, "src", true)).r#where(|f| !f.is_dir && f.path.contains("e.rs"));
     check(names(query.run().unwrap()) == ["e.rs"]);
     check(disk.stats.get() == 1 && disk.lists.get() == 2);
     let query = Query::new(Files::new(&disk, "src", false)).r#where(|f| f.is_dir);
@@ -237,8 +227,7 @@ fn is_new(path: &String) -> bool {
 #[test]
 fn a_user_call_can_cross_a_size_test() {
     let disk = Table::default();
-    let query =
-        Query::new(Files::new(&disk, "src", false)).r#where(|f| f.size < 100 && is_new(&f.path));
+    let query = Query::new(Files::new(&disk, "src", false)).r#where(|f| f.size < 100 && is_new(&f.path));
     check(names(query.run().unwrap()) == ["a"]);
     check(disk.lists.get() == 1 && disk.stats.get() == 1);
 }
@@ -270,8 +259,7 @@ fn indirect_write_neither_moves_nor_allows_other_tests_to_cross() {
     check(plan.contains("record(") && plan.contains("after size") && plan.contains("do what it was handed can do"));
     check(together.count().unwrap() == 0);
     check(calls.get() == 2 && disk.lists.get() == 1 && disk.stats.get() == 4);
-    let separate =
-        list().r#where(|f| f.size > 100).r#where(|f| record(out, &f.path)).r#where(|f| f.is_dir);
+    let separate = list().r#where(|f| f.size > 100).r#where(|f| record(out, &f.path)).r#where(|f| f.is_dir);
     check(separate.count().unwrap() == 0);
     check(calls.get() == 4 && disk.lists.get() == 2 && disk.stats.get() == 8);
 }
@@ -281,10 +269,7 @@ type Generated(u64)
 impl Disk for Generated {
     type Handle = ();
     fn list(self, _: &Path) -> io::Result<Vec<Entry>> {
-        Ok((0..41)
-            .rev()
-            .map(|i| Entry { name: format!("{i:02}"), is_dir: i % 7 == 0, handle: () })
-            .collect())
+        Ok((0..41).rev().map(|i| Entry { name: format!("{i:02}"), is_dir: i % 7 == 0, handle: () }).collect())
     }
 
     fn stat(self, entry: &Entry) -> io::Result<u64> {

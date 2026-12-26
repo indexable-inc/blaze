@@ -440,7 +440,9 @@ pub fn panel_fs(v: PanelV, frame: &Frame, insts: &[PanelInst]) -> Vec4 {
     let p = at(insts, v.inst.0);
     let y = p.rect.y + p.rect.w * 0.5 + v.local.y;
     let x = p.rect.x + p.rect.z * 0.5 + v.local.x;
-    panel_shade_ir(v.local, frame, p) * in_band(y, p.clip, p.clip.zw(), frame.scale) * in_band(x, p.clipx, p.clipx.zw(), frame.scale)
+    panel_shade_ir(v.local, frame, p)
+        * in_band(y, p.clip, p.clip.zw(), frame.scale)
+        * in_band(x, p.clipx, p.clipx.zw(), frame.scale)
 }
 
 // ---- lines ----------------------------------------------------------------------------------------------------
@@ -752,7 +754,8 @@ pub fn image_fs(v: ImageV, frame: &Frame, insts: &[ImageInst], tex: &Texture2d, 
     let size = m.size.xy().max(vec2(1.0, 1.0)).min(vec2(16777216.0, 16777216.0));
     let texel_at = (v.uv * size).floor().max(vec2(0.0, 0.0)).min(size - vec2(1.0, 1.0)).as_ivec2();
     let t = if m.size.w > 0.5 { tex.sample_level(smp, v.uv, 0.0) } else { tex.load(texel_at, 0u32) };
-    let cover = m.size.z * in_band(v.y, m.clip, m.clip.zw(), frame.scale) * in_band(v.x, m.clipx, m.clipx.zw(), frame.scale);
+    let cover =
+        m.size.z * in_band(v.y, m.clip, m.clip.zw(), frame.scale) * in_band(v.x, m.clipx, m.clipx.zw(), frame.scale);
     if m.hdr.x > 0.5 {
         // An HDR photo: premultiplied linear light, 1.0 SDR white. Straight, rolled off to the display,
         // then encoded as the target is; SDR colours under the knee come out as an SDR photo's would.
@@ -832,7 +835,10 @@ pub fn surface_fs(v: SurfaceV, frame: &Frame, insts: &[SurfaceInst], tex: &Textu
     let r = m.shape.x.min(half_size.x.min(half_size.y));
     let d = sd_squircle(v.local, half_size, r.max(1e-3), m.shape.y.max(2.0));
     let cover = saturate(0.5 - d * frame.scale);
-    let a = cover * m.shape.z * in_band(v.y, m.clip, m.clip.zw(), frame.scale) * in_band(v.x, m.clipx, m.clipx.zw(), frame.scale);
+    let a = cover
+        * m.shape.z
+        * in_band(v.y, m.clip, m.clip.zw(), frame.scale)
+        * in_band(v.x, m.clipx, m.clipx.zw(), frame.scale);
     let mut t = tex.sample_level(smp, v.uv, 0.0);
     if m.hdr.x > 0.5 {
         let mut lin = if m.hdr.x > 1.5 { hlg_linear(t.xyz()) } else { pq_linear(t.xyz()) };
@@ -997,7 +1003,9 @@ pub fn sp_lines(p: IVec2, cell_w: i32, cell_h: i32, t: i32, arms: u32) -> bool {
     if up == 3u32 {
         let lb = if left == 3u32 { h_light_top } else { up_bottom };
         let rb = if right == 3u32 { h_light_top } else { up_bottom };
-        on = on || sp_box(p, v_double_left, 0i32, v_light_left, lb) || sp_box(p, v_light_right, 0i32, v_double_right, rb);
+        on = on
+            || sp_box(p, v_double_left, 0i32, v_light_left, lb)
+            || sp_box(p, v_light_right, 0i32, v_double_right, rb);
     }
     if right == 1u32 {
         on = on || sp_box(p, right_left, h_light_top, cell_w, h_light_bottom);
@@ -1008,7 +1016,9 @@ pub fn sp_lines(p: IVec2, cell_w: i32, cell_h: i32, t: i32, arms: u32) -> bool {
     if right == 3u32 {
         let tl = if up == 3u32 { v_light_right } else { right_left };
         let bl = if down == 3u32 { v_light_right } else { right_left };
-        on = on || sp_box(p, tl, h_double_top, cell_w, h_light_top) || sp_box(p, bl, h_light_bottom, cell_w, h_double_bottom);
+        on = on
+            || sp_box(p, tl, h_double_top, cell_w, h_light_top)
+            || sp_box(p, bl, h_light_bottom, cell_w, h_double_bottom);
     }
     if down == 1u32 {
         on = on || sp_box(p, v_light_left, down_top, v_light_right, cell_h);
@@ -1019,7 +1029,9 @@ pub fn sp_lines(p: IVec2, cell_w: i32, cell_h: i32, t: i32, arms: u32) -> bool {
     if down == 3u32 {
         let lt2 = if left == 3u32 { h_light_bottom } else { down_top };
         let rt2 = if right == 3u32 { h_light_bottom } else { down_top };
-        on = on || sp_box(p, v_double_left, lt2, v_light_left, cell_h) || sp_box(p, v_light_right, rt2, v_double_right, cell_h);
+        on = on
+            || sp_box(p, v_double_left, lt2, v_light_left, cell_h)
+            || sp_box(p, v_light_right, rt2, v_double_right, cell_h);
     }
     if left == 1u32 {
         on = on || sp_box(p, 0i32, h_light_top, left_right, h_light_bottom);
@@ -1030,7 +1042,9 @@ pub fn sp_lines(p: IVec2, cell_w: i32, cell_h: i32, t: i32, arms: u32) -> bool {
     if left == 3u32 {
         let tr = if up == 3u32 { v_light_left } else { left_right };
         let br = if down == 3u32 { v_light_left } else { left_right };
-        on = on || sp_box(p, 0i32, h_double_top, tr, h_light_top) || sp_box(p, 0i32, h_light_bottom, br, h_double_bottom);
+        on = on
+            || sp_box(p, 0i32, h_double_top, tr, h_light_top)
+            || sp_box(p, 0i32, h_light_bottom, br, h_double_bottom);
     }
     on
 }
@@ -1253,7 +1267,10 @@ pub fn sprite_cov(s: SpriteInst, ip: IVec2) -> f32 {
             return sp_aa(sd_quad(q, vec2(0.0, 0.0), vec2(fw, fh * 0.5), vec2(0.0, fh), vec2(0.0, 0.0)));
         }
         if a == 1u32 {
-            return sp_aa(sd_stub(q, vec2(0.0, 0.0), vec2(fw, fh * 0.5)).min(sd_stub(q, vec2(fw, fh * 0.5), vec2(0.0, fh))) - ft * 0.5);
+            return sp_aa(
+                sd_stub(q, vec2(0.0, 0.0), vec2(fw, fh * 0.5)).min(sd_stub(q, vec2(fw, fh * 0.5), vec2(0.0, fh)))
+                    - ft * 0.5,
+            );
         }
         let r = fw.min(fh * 0.5);
         let d = sd_stub(q, vec2(0.0, r), vec2(0.0, fh - r)) - r;
@@ -1502,7 +1519,15 @@ fn slug_band(render: Vec2, band_tf: Vec4, gd: UVec4) -> UVec2 {
 /// the left of every edge), so a root of the first kind is a left edge going down (horizontal ray) or a top
 /// edge going left (vertical ray), the second kind the opposite sides: `embolden` pixels moves each edge
 /// that far out, as the font smoothing of the system's bitmaps does at small sizes.
-pub fn slug_render(curves: &[Vec4], bands: &[u32], render: Vec2, band_tf: Vec4, gd: UVec4, ppem: Vec2, embolden: f32) -> f32 {
+pub fn slug_render(
+    curves: &[Vec4],
+    bands: &[u32],
+    render: Vec2,
+    band_tf: Vec4,
+    gd: UVec4,
+    ppem: Vec2,
+    embolden: f32,
+) -> f32 {
     let e = embolden;
     let band_ix = slug_band(render, band_tf, gd);
     let band_base = gd.x;
@@ -1569,7 +1594,8 @@ pub fn slug_render(curves: &[Vec4], bands: &[u32], render: Vec2, band_tf: Vec4, 
     }
 
     // Absolute values make either winding convention work (CalcCoverage; nonzero fill).
-    let coverage = ((xcov * xwgt + ycov * ywgt).abs() / (xwgt + ywgt).max(1.0 / 65536.0)).max(xcov.abs().min(ycov.abs()));
+    let coverage =
+        ((xcov * xwgt + ycov * ywgt).abs() / (xwgt + ywgt).max(1.0 / 65536.0)).max(xcov.abs().min(ycov.abs()));
     saturate(coverage)
 }
 
@@ -1643,11 +1669,16 @@ pub fn glyph_fs(v: GlyphV, frame: &Frame, atlas: &Texture2d, smp: &Sampler, curv
             }
         }
 
-        let cov = saturate(((xcov * xwgt + ycov * ywgt).abs() / (xwgt + ywgt).max(1.0 / 65536.0)).max(xcov.abs().min(ycov.abs())));
+        let cov = saturate(
+            ((xcov * xwgt + ycov * ywgt).abs() / (xwgt + ywgt).max(1.0 / 65536.0)).max(xcov.abs().min(ycov.abs())),
+        );
         // Gamma on the coverage per appearance, its own: this is exact geometric coverage, not the platform's smoothing.
         let go = if v.dark > 0.5 { frame.slug.y } else { frame.slug.z };
-        let ao = pow(cov * in_band(v.y, v.clip.0, v.fade.0, live_px(frame)) * in_band(v.x, v.clipx.0, v.clipx.0.zw(), live_px(frame)), go)
-            * v.color.w;
+        let ao = pow(
+            cov * in_band(v.y, v.clip.0, v.fade.0, live_px(frame))
+                * in_band(v.x, v.clipx.0, v.clipx.0.zw(), live_px(frame)),
+            go,
+        ) * v.color.w;
         let c = v.color.xyz() * ao;
         return vec4(c.x, c.y, c.z, ao);
     }

@@ -5,7 +5,7 @@
 use blaze_own::{Alloc, Vec};
 
 use crate::error::SolveError;
-use crate::term::{Def, FnPtrHeader, Flags, List, Markers, Ty, TyKind, VarKind};
+use crate::term::{Def, Flags, FnPtrHeader, List, Markers, Ty, TyKind, VarKind};
 
 /// How `Tys::unify` treats an alias.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,7 +137,8 @@ pub trait Tys {
     /// Relates `a` and `b` (see the trait's contracts). With `Relate::Structural` an alias is
     /// related to another term by its structure like any other term, and nothing is deferred
     /// (the reference's `StructurallyRelateAliases::Yes`, used to apply a response).
-    fn unify(&mut self, a: Ty, b: Ty, how: Relate, deferred: &mut Vec<(Ty, Ty), Alloc<'_>>) -> Result<bool, SolveError>;
+    fn unify(&mut self, a: Ty, b: Ty, how: Relate, deferred: &mut Vec<(Ty, Ty), Alloc<'_>>)
+    -> Result<bool, SolveError>;
 
     fn snapshot(&mut self) -> Self::Snapshot;
     fn rollback_to(&mut self, s: Self::Snapshot);

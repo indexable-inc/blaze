@@ -2,10 +2,7 @@
 //! to a GPUI scroll container (geometry, commands, frame demand, the clock).
 //! Pure `f64` code with no GPUI types, so its tests run anywhere; the GPUI
 //! adapter is `scroll_physics.rs`.
-use super::animator::{
-    AxisModePolicy, Geometry, Phase, Rect, ScrollAnimator, State, Vec2,
-    WheelEvent,
-};
+use super::animator::{AxisModePolicy, Geometry, Phase, Rect, ScrollAnimator, State, Vec2, WheelEvent};
 use super::momentum::CatesCalculator;
 
 /// One configuration of a scroll container, in AppKit's flipped clip
@@ -65,11 +62,7 @@ fn geometry(config: &SurfaceConfig) -> Geometry {
     // way (`contentSize = horizontal ? contentWidth : width`).
     let [horizontal, vertical] = config.axes;
     let extent = |enabled: bool, viewport: f64, content: f64| {
-        if enabled {
-            content.max(viewport)
-        } else {
-            viewport
-        }
+        if enabled { content.max(viewport) } else { viewport }
     };
     Geometry {
         scrollable_frame: Rect {
@@ -89,11 +82,7 @@ fn geometry(config: &SurfaceConfig) -> Geometry {
         allows_horizontal_stretching: horizontal,
         allows_vertical_stretching: vertical,
         line_scroll: Vec2::new(10., 10.),
-        axis_mode: if config.predominant_axis {
-            AxisModePolicy::Predominant
-        } else {
-            AxisModePolicy::Free
-        },
+        axis_mode: if config.predominant_axis { AxisModePolicy::Predominant } else { AxisModePolicy::Free },
         dynamic_dampening_threshold: 0.,
     }
 }
@@ -194,10 +183,7 @@ impl Engine {
             self.animator.set_geometry(geometry);
         }
         self.period = config.frame_interval;
-        if matches!(
-            self.animator.state(),
-            State::Idle | State::MayBegin | State::PhysicalDiscrete
-        ) {
+        if matches!(self.animator.state(), State::Idle | State::MayBegin | State::PhysicalDiscrete) {
             let origin = self.animator.origin();
             let bounded = self.bounded(origin);
             if bounded != origin {
@@ -206,8 +192,7 @@ impl Engine {
         }
         let requested = self.bounded(config.origin);
         let bounded = self.bounded(self.reported);
-        let drift =
-            (bounded.x - requested.x).abs() > 0.01 || (bounded.y - requested.y).abs() > 0.01;
+        let drift = (bounded.x - requested.x).abs() > 0.01 || (bounded.y - requested.y).abs() > 0.01;
         if config.command_revision != self.command_revision || drift {
             self.command_revision = config.command_revision;
             self.animator = new_animator(self.geometry, requested);
@@ -220,8 +205,7 @@ impl Engine {
     /// tracking and momentum start with it). Its effect lands at the next
     /// [`Self::advance`].
     pub fn wheel(&mut self, input: Input, now: f64) {
-        if !now.is_finite() || !input.timestamp.is_finite()
-            || !input.delta.x.is_finite() || !input.delta.y.is_finite()
+        if !now.is_finite() || !input.timestamp.is_finite() || !input.delta.x.is_finite() || !input.delta.y.is_finite()
         {
             return;
         }

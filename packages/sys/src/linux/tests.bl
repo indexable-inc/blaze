@@ -10,26 +10,23 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use std::{ffi::CString, string::String, sync::Arc, time::Duration, vec::Vec};
 
 use super::{
-    AccessFs, Advice, Arg, Args, AtFlags, CWD, Children, ClockId, CloneArgs, CloneFlags, CloneRange,
-    Cloned, Disposition, ETIME, Ended, EnterFlags, EnterWait, EntryKind, EventFlags,
-    FAN_METADATA_VERSION, FUTEX_ANY, Family, FanEvent, FanEventMetadata, FanEvents, FanInit,
-    FanMark, FanMask, FileTime, INOTIFY_EVENT_HEADER, InotifyEvent, InotifyEvents, InotifyFlags,
-    InotifyMask, IoSlice, IoSliceMut, LockOp, MapFlags, MaskHow, MsgFlags, NetPort, OpenFlags,
-    OpenHow, OwnedFd, PathBeneath, PipeFlags, PollEvents, PollFd, Prctl, Prot, RandomFlags,
-    Register, RenameFlags, Resolve, RulesetAttr, Rusage, SeccompFlags, Shutdown, SigSet, SockAddr,
-    SockFilter, SockFlags, SockKind, SockOpt, Statfs, Statx, StatxMask, SyncRange, UnixAddr, Unlink,
-    UringParams, V4Addr, V6Addr, WaitOptions, Waited, Watch, Whence, Who, accept4,
-    atomic_write_bounds, bind, clock_gettime, clock_nanosleep_until, clone3_process, close, connect,
-    copy_file_range, eventfd2, execveat, exit_group, fanotify_init, fanotify_mark, fchmod,
-    fdatasync, fdctl, ficlone, ficlonerange, flock, fstatfs, fsync, ftruncate, futex_wait_bitset,
-    futex_wake, getdents64, getpid, getrandom, getrusage, host, inotify_add_watch, inotify_init1,
-    inotify_rm_watch, io_uring_enter, io_uring_register, io_uring_setup, is_terminal, kill,
-    kill_group, landlock_abi, landlock_add_rule_path, landlock_create_ruleset, linkat, listen,
-    lseek, madvise, mkdirat, mmap, mprotect, munmap, nr, open_beneath, openat, perf_counters_open,
-    perf_counters_read, pidfd_open, pidfd_send_signal, pipe2, ppoll, prctl, pread, pwrite, raw,
-    read, readlinkat, recvmsg, renameat2, retry_intr, rt_sigaction, rt_sigprocmask, sched_yield,
-    seccomp_filter, sendmsg, setsockopt, shutdown, slot, socket, statx, symlinkat, sync_file_range,
-    unlinkat, utimensat, wait4_now, waitid, window_size, write,
+    AccessFs, Advice, Arg, Args, AtFlags, CWD, Children, ClockId, CloneArgs, CloneFlags, CloneRange, Cloned,
+    Disposition, ETIME, Ended, EnterFlags, EnterWait, EntryKind, EventFlags, FAN_METADATA_VERSION, FUTEX_ANY, Family,
+    FanEvent, FanEventMetadata, FanEvents, FanInit, FanMark, FanMask, FileTime, INOTIFY_EVENT_HEADER, InotifyEvent,
+    InotifyEvents, InotifyFlags, InotifyMask, IoSlice, IoSliceMut, LockOp, MapFlags, MaskHow, MsgFlags, NetPort,
+    OpenFlags, OpenHow, OwnedFd, PathBeneath, PipeFlags, PollEvents, PollFd, Prctl, Prot, RandomFlags, Register,
+    RenameFlags, Resolve, RulesetAttr, Rusage, SeccompFlags, Shutdown, SigSet, SockAddr, SockFilter, SockFlags,
+    SockKind, SockOpt, Statfs, Statx, StatxMask, SyncRange, UnixAddr, Unlink, UringParams, V4Addr, V6Addr, WaitOptions,
+    Waited, Watch, Whence, Who, accept4, atomic_write_bounds, bind, clock_gettime, clock_nanosleep_until,
+    clone3_process, close, connect, copy_file_range, eventfd2, execveat, exit_group, fanotify_init, fanotify_mark,
+    fchmod, fdatasync, fdctl, ficlone, ficlonerange, flock, fstatfs, fsync, ftruncate, futex_wait_bitset, futex_wake,
+    getdents64, getpid, getrandom, getrusage, host, inotify_add_watch, inotify_init1, inotify_rm_watch, io_uring_enter,
+    io_uring_register, io_uring_setup, is_terminal, kill, kill_group, landlock_abi, landlock_add_rule_path,
+    landlock_create_ruleset, linkat, listen, lseek, madvise, mkdirat, mmap, mprotect, munmap, nr, open_beneath, openat,
+    perf_counters_open, perf_counters_read, pidfd_open, pidfd_send_signal, pipe2, ppoll, prctl, pread, pwrite, raw,
+    read, readlinkat, recvmsg, renameat2, retry_intr, rt_sigaction, rt_sigprocmask, sched_yield, seccomp_filter,
+    sendmsg, setsockopt, shutdown, slot, socket, statx, symlinkat, sync_file_range, unlinkat, utimensat, wait4_now,
+    waitid, window_size, write,
 };
 use crate::test_support::{ok, some};
 use crate::{Errno, Fd, Path, Timespec};
@@ -501,19 +498,15 @@ fn a_file_is_written_read_renamed_and_removed() {
         renameat2(scratch.fd(), Path::new(c"a"), scratch.fd(), Path::new(c"d/b"), RenameFlags::NO_REPLACE),
         Ok(())
     );
-    assert_eq!(
-        statx(scratch.fd(), Path::new(c"a"), AtFlags::NONE, StatxMask::BASIC).map(|_| ()),
-        Err(Errno::NoEnt)
-    );
+    assert_eq!(statx(scratch.fd(), Path::new(c"a"), AtFlags::NONE, StatxMask::BASIC).map(|_| ()), Err(Errno::NoEnt));
     assert_eq!(ok(statx(scratch.fd(), Path::new(c"d/b"), AtFlags::NONE, StatxMask::SIZE)).size, 5);
     assert!(ok(statx(scratch.fd(), Path::new(c"d"), AtFlags::NONE, StatxMask::BASIC)).is_dir());
 
     // The listing is what std's is.
     let dir = ok(openat(scratch.fd(), Path::new(c"d"), OpenFlags::READ | OpenFlags::DIRECTORY, 0));
     let mut buffer = [0u8; 4096];
-    let mut names: Vec<(Vec<u8>, EntryKind)> = ok(getdents64(dir.fd(), &mut buffer))
-        .map(|entry| (entry.name.to_vec(), entry.kind))
-        .collect();
+    let mut names: Vec<(Vec<u8>, EntryKind)> =
+        ok(getdents64(dir.fd(), &mut buffer)).map(|entry| (entry.name.to_vec(), entry.kind)).collect();
     names.sort_by(|(a, _), (b, _)| a.cmp(b));
     assert_eq!(names.iter().map(|(name, _)| name.as_slice()).collect::<Vec<_>>(), [&b"."[..], b"..", b"b"]);
     assert!(matches!(names[2].1, EntryKind::Regular | EntryKind::Unknown));
@@ -572,7 +565,10 @@ fn a_files_data_is_found_and_copied_in_the_kernel() {
     assert_eq!(pwrite(from.fd(), &[7u8; 4096], AT), Ok(4096));
     // SAFETY: both calls take numbers and no memory.
     let (data, hole) = unsafe {
-        (headers::lseek(from.fd().raw(), 0, headers::SEEK_DATA), headers::lseek(from.fd().raw(), i64::from_ne_bytes(AT.to_ne_bytes()), headers::SEEK_HOLE))
+        (
+            headers::lseek(from.fd().raw(), 0, headers::SEEK_DATA),
+            headers::lseek(from.fd().raw(), i64::from_ne_bytes(AT.to_ne_bytes()), headers::SEEK_HOLE),
+        )
     };
     let first = ok(lseek(from.fd(), 0, Whence::Data));
     assert_eq!(i64::from_ne_bytes(first.to_ne_bytes()), data, "the first data is where libc finds it");
@@ -905,7 +901,10 @@ fn a_signal_mask_and_a_disposition_are_set_and_read_back() {
         0
     });
     assert_eq!(status, 0, "SIGUSR1 disposition check {status} failed");
-    assert_eq!(rt_sigaction(u32::from_ne_bytes(headers::SIGKILL.to_ne_bytes()), Disposition::Ignore), Err(Errno::Inval));
+    assert_eq!(
+        rt_sigaction(u32::from_ne_bytes(headers::SIGKILL.to_ne_bytes()), Disposition::Ignore),
+        Err(Errno::Inval)
+    );
 }
 
 #[test]
@@ -914,7 +913,9 @@ fn a_thread_is_named() {
         assert_eq!(prctl(Prctl::Name(c"blaze-sys-test")), Ok(()));
         let mut name = [0u8; 16];
         // SAFETY: PR_GET_NAME writes at most 16 bytes. Supply all four unsigned long slots.
-        let result = unsafe { headers::prctl(headers::PR_GET_NAME, name.as_mut_ptr().expose_provenance(), 0usize, 0usize, 0usize) };
+        let result = unsafe {
+            headers::prctl(headers::PR_GET_NAME, name.as_mut_ptr().expose_provenance(), 0usize, 0usize, 0usize)
+        };
         assert_eq!(result, 0);
         assert_eq!(&name[..15], b"blaze-sys-test\0");
         assert_eq!(super::thread_name().map(|ours| ours == name), Ok(true));
@@ -948,8 +949,8 @@ fn io_uring_setup_refused_by_a_filter_is_the_typed_errno() {
     fn in_child(filtered: bool) -> i32 {
         in_fresh_child(|| {
             if filtered {
-                let installed = prctl(Prctl::NoNewPrivs)
-                    .and_then(|()| seccomp_filter(&refuse_io_uring(), SeccompFlags::NONE));
+                let installed =
+                    prctl(Prctl::NoNewPrivs).and_then(|()| seccomp_filter(&refuse_io_uring(), SeccompFlags::NONE));
                 if installed.is_err() {
                     return 250;
                 }
@@ -1022,7 +1023,10 @@ fn the_meters_counters_are_this_threads() {
     let after = ok(getrusage(Who::Thread));
     let micros = |t: [i64; 2]| t[0] * 1_000_000 + t[1];
     assert!(micros(busy.user) + micros(busy.system) >= 40_000, "the busy thread ran 50 ms");
-    assert!(micros(after.user) + micros(after.system) - (micros(mine.user) + micros(mine.system)) < 40_000, "its time is not this thread's");
+    assert!(
+        micros(after.user) + micros(after.system) - (micros(mine.user) + micros(mine.system)) < 40_000,
+        "its time is not this thread's"
+    );
     let all = ok(getrusage(Who::Process));
     assert!(micros(all.user) + micros(all.system) >= micros(busy.user) + micros(busy.system));
     match perf_counters_open() {
@@ -1242,11 +1246,7 @@ fn links_modes_times_and_locks_are_set_and_read_back() {
     assert_eq!(unsafe { headers::fstatfs(file.fd().raw(), &mut theirs) }, 0);
     assert_eq!(
         (ours.kind, ours.block_size, ours.name_max),
-        (
-            ok(i64::try_from(theirs.f_type)),
-            ok(i64::try_from(theirs.f_bsize)),
-            ok(i64::try_from(theirs.f_namelen)),
-        ),
+        (ok(i64::try_from(theirs.f_type)), ok(i64::try_from(theirs.f_bsize)), ok(i64::try_from(theirs.f_namelen)),),
     );
     assert_eq!(fstatfs(Fd::new(-1)), Err(Errno::BadF));
 }
@@ -1268,7 +1268,10 @@ fn an_inotify_watch_reports_a_created_child() {
     assert_eq!((got[0].watch, got[0].name), (watch, &b"child"[..]));
     assert!(got[0].mask.contains(InotifyMask::CREATE));
     assert_eq!(inotify_rm_watch(inotify.fd(), watch), Ok(()));
-    assert_eq!(inotify_add_watch(inotify.fd(), Path::new(c"/no/such/blaze/dir"), InotifyMask::CREATE), Err(Errno::NoEnt));
+    assert_eq!(
+        inotify_add_watch(inotify.fd(), Path::new(c"/no/such/blaze/dir"), InotifyMask::CREATE),
+        Err(Errno::NoEnt)
+    );
 
     // A synthetic read: one event with a name padded to 8, then a header cut short.
     let mut bytes = std::vec::Vec::new();
@@ -1408,7 +1411,9 @@ fn yield_group_signals_and_a_refused_exec() {
 fn landlock_answers_as_the_raw_call_and_takes_a_rule() {
     // SAFETY: VERSION with a null attribute and zero size reads no memory. Fill all six
     // machine-word argument slots consumed by the libc syscall trampoline.
-    let libcs = unsafe { headers::syscall(header_nr::SYS_landlock_create_ruleset, 0usize, 0usize, 1usize, 0usize, 0usize, 0usize) };
+    let libcs = unsafe {
+        headers::syscall(header_nr::SYS_landlock_create_ruleset, 0usize, 0usize, 1usize, 0usize, 0usize, 0usize)
+    };
     let libcs = if libcs < 0 { Err(libc_errno()) } else { Ok(ok(u32::try_from(libcs))) };
     assert_eq!(landlock_abi(), libcs);
     let Ok(abi) = libcs else {
@@ -1417,13 +1422,23 @@ fn landlock_answers_as_the_raw_call_and_takes_a_rule() {
     };
     assert!(abi >= 1);
     let handled = AccessFs::READ_FILE | AccessFs::READ_DIR | AccessFs::WRITE_FILE;
-    let ruleset =
-        ok(landlock_create_ruleset(&RulesetAttr { handled_access_fs: handled.bits(), handled_access_net: 0, scoped: 0 }));
+    let ruleset = ok(landlock_create_ruleset(&RulesetAttr {
+        handled_access_fs: handled.bits(),
+        handled_access_net: 0,
+        scoped: 0,
+    }));
     let scratch = Scratch::new("landlock");
-    let rule = PathBeneath { allowed_access: (AccessFs::READ_FILE | AccessFs::READ_DIR).bits(), parent_fd: scratch.fd().raw() };
+    let rule = PathBeneath {
+        allowed_access: (AccessFs::READ_FILE | AccessFs::READ_DIR).bits(),
+        parent_fd: scratch.fd().raw(),
+    };
     assert_eq!(landlock_add_rule_path(ruleset.fd(), &rule), Ok(()));
     let unhandled = PathBeneath { allowed_access: AccessFs::EXECUTE.bits(), parent_fd: scratch.fd().raw() };
-    assert_eq!(landlock_add_rule_path(ruleset.fd(), &unhandled), Err(Errno::Inval), "a right the ruleset does not handle");
+    assert_eq!(
+        landlock_add_rule_path(ruleset.fd(), &unhandled),
+        Err(Errno::Inval),
+        "a right the ruleset does not handle"
+    );
 }
 
 // The slots' conformance (D185, rule 78): every form this kernel has, run on the same input,
@@ -1457,7 +1472,11 @@ fn every_wait_many_form_answers_alike() {
         let words = Arc::new([AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)]);
         let watched = [Watched { word: &words[0], expected: 0 }, Watched { word: &words[1], expected: 0 }];
         assert_eq!(form.wait(&[], &words[2], None), Err(Errno::Inval), "{form:?}: no words");
-        assert_eq!(form.wait(&watched, &words[2], Some(Timespec::ZERO)), Err(Errno::TimedOut), "{form:?}: past deadline");
+        assert_eq!(
+            form.wait(&watched, &words[2], Some(Timespec::ZERO)),
+            Err(Errno::TimedOut),
+            "{form:?}: past deadline"
+        );
         words[1].store(1, Ordering::Release);
         assert_eq!(form.wait(&watched, &words[2], None), Err(Errno::Again), "{form:?}: changed word");
         words[1].store(0, Ordering::Release);
@@ -1491,7 +1510,8 @@ fn every_close_range_form_answers_alike() {
         let first = above.into_raw();
         let last = higher.into_raw();
         form.close_from(u32::from_ne_bytes(first.to_ne_bytes()), &mut [0u8; 4096])?;
-        if fdctl::close_on_exec(base.fd())? && fdctl::close_on_exec(kept.fd())?
+        if fdctl::close_on_exec(base.fd())?
+            && fdctl::close_on_exec(kept.fd())?
             && fdctl::close_on_exec(Fd::new(first)) == Err(Errno::BadF)
             && fdctl::close_on_exec(Fd::new(last)) == Err(Errno::BadF)
         {
@@ -1542,8 +1562,14 @@ fn every_file_facts_form_answers_alike() {
     let scratch = Scratch::new("slot-stat");
     drop(scratch_file(&scratch, "f", b"some bytes"));
     ok(std::os::unix::fs::symlink("f", scratch.path.join("l")));
-    for (path, flags) in [(c"f", AtFlags::NONE), (c".", AtFlags::NONE), (c"l", AtFlags::NO_FOLLOW), (c"none", AtFlags::NONE)] {
-        let answers = FileFacts::ALL.map(|form| form.available(&facts).then(|| form.stat(scratch.fd(), Path::new(path), flags)));
+    for (path, flags) in [
+        (c"f", AtFlags::NONE),
+        (c".", AtFlags::NONE),
+        (c"l", AtFlags::NO_FOLLOW),
+        (c"none", AtFlags::NONE),
+    ] {
+        let answers =
+            FileFacts::ALL.map(|form| form.available(&facts).then(|| form.stat(scratch.fd(), Path::new(path), flags)));
         let mut present = answers.iter().flatten();
         let first = some(present.next());
         for other in present {
@@ -1572,9 +1598,10 @@ fn every_open_beneath_form_answers_alike() {
                 continue;
             }
             let mut buffer = [0u8; 256];
-            *answer = Some(form.open(scratch.fd(), path, OpenFlags::READ, 0, &mut buffer).map(|opened| {
-                ok(FileFacts::Fstatat.stat(opened.fd(), Path::EMPTY, AtFlags::EMPTY_PATH)).ino
-            }));
+            *answer = Some(
+                form.open(scratch.fd(), path, OpenFlags::READ, 0, &mut buffer)
+                    .map(|opened| ok(FileFacts::Fstatat.stat(opened.fd(), Path::EMPTY, AtFlags::EMPTY_PATH)).ino),
+            );
         }
         let shown = String::from_utf8_lossy(path);
         if let [Some(one), Some(two)] = &answers {
@@ -1607,7 +1634,11 @@ fn every_signal_form_answers_alike() {
             Started::Parent { pid, pidfd } => (pid, pidfd),
         };
         let present = form.send(pid, pidfd.fd(), 0);
-        assert_eq!(form.send(pid, pidfd.fd(), u32::from_ne_bytes(headers::SIGKILL.to_ne_bytes())), Ok(()), "{form:?}: kill");
+        assert_eq!(
+            form.send(pid, pidfd.fd(), u32::from_ne_bytes(headers::SIGKILL.to_ne_bytes())),
+            Ok(()),
+            "{form:?}: kill"
+        );
         let reaped = waitid(Children::Pidfd(pidfd.fd()), WaitOptions::EXITED);
         assert_eq!(present, Ok(()), "{form:?}: is there");
         assert_eq!(reaped, Ok(Some(Waited { pid, ended: Ended::Signaled(headers::SIGKILL) })), "{form:?}");
@@ -1685,8 +1716,8 @@ fn every_resident_pages_form_answers_alike() {
     let file = scratch_file(&scratch, "f", &vec![7u8; page.get() * 3]);
     let len = some(NonZeroUsize::new(page.get() * 3));
     let mut held = [0u8; 3];
-    let counts = ResidentPages::ALL
-        .map(|form| form.available(&facts).then(|| form.count(file.fd(), 0, len, page, &mut held)));
+    let counts =
+        ResidentPages::ALL.map(|form| form.available(&facts).then(|| form.count(file.fd(), 0, len, page, &mut held)));
     let mut present = counts.iter().flatten();
     let first = some(present.next());
     assert_eq!(*first, Ok(3), "a file just written is in the cache");
@@ -1712,9 +1743,7 @@ fn the_one_form_slots_answer_or_refuse_by_name() {
         Ok(form) => {
             let page = ok(crate::facts::Aux::from_proc()).page_size();
             // SAFETY: non-fixed, private anonymous page at a kernel-chosen address.
-            let at = ok(unsafe {
-                mmap(None, page, Prot::READ, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0)
-            });
+            let at = ok(unsafe { mmap(None, page, Prot::READ, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0) });
             // SAFETY: the page is this test's, and kept for the life of the process.
             assert_eq!(unsafe { form.seal(at, page) }, Ok(()));
             // SAFETY: the page is exclusively owned and unused after this call, even on success.
@@ -1864,10 +1893,14 @@ fn every_wait_form_parks_and_wakes_a_word() {
                         // Woken (0), or the word had changed before the wait was queued.
                         assert!(
                             matches!(done.answer(), Answer::Value(0) | Answer::Errno(Errno::Again)),
-                            "the ring wait ended with {}", done.res
+                            "the ring wait ended with {}",
+                            done.res
                         );
                     } else {
-                        panic!("the ring wait took 5 s with no completion and the word {}", word.load(Ordering::Acquire));
+                        panic!(
+                            "the ring wait took 5 s with no completion and the word {}",
+                            word.load(Ordering::Acquire)
+                        );
                     }
                     assert!(monotonic() < deadline, "the ring wait passed its deadline");
                 }
@@ -1940,7 +1973,8 @@ fn a_denied_probe_reads_denied() {
     use super::probe::{Fact, KernelFacts, Presence, RingFutex, RingState};
     use super::slot::{Refused, Slot, Wait, WaitStartError};
     fn probe_denied() -> i32 {
-        let installed = prctl(Prctl::NoNewPrivs).and_then(|()| seccomp_filter(&deny_pidfd_and_ring(), SeccompFlags::NONE));
+        let installed =
+            prctl(Prctl::NoNewPrivs).and_then(|()| seccomp_filter(&deny_pidfd_and_ring(), SeccompFlags::NONE));
         if installed.is_err() {
             return 250;
         }
@@ -1968,7 +2002,10 @@ fn a_denied_probe_reads_denied() {
         0 => {}
         250 => panic!("the filter could not be installed"),
         2 => panic!("a denied probe answered a ProbeError"),
-        failed => panic!("denied check {} failed (0: pidfd_open, 1: ring, 2: wait flags and region, 3: ring futex, 4: wait slot)", failed - 10),
+        failed => panic!(
+            "denied check {} failed (0: pidfd_open, 1: ring, 2: wait flags and region, 3: ring futex, 4: wait slot)",
+            failed - 10
+        ),
     }
     let facts = kernel_facts();
     assert_ne!(facts.presence(Fact::PidfdOpen), Presence::Denied, "the control: unfiltered");

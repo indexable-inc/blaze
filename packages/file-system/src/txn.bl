@@ -8,13 +8,13 @@ use alloc::vec::Vec;
 use blaze_core::{DirName, Done, Effect, FileName};
 
 use super::{
-    Content, Dir, FsError, FsOp, How, ReadWrite, Unsynced, Written, call, remove, rename_unsynced,
-    started, sync_dir, unexpected,
+    Content, Dir, FsError, FsOp, How, ReadWrite, Unsynced, Written, call, remove, rename_unsynced, started, sync_dir,
+    unexpected,
 };
-use blaze_stop::Unfinished;
-use blaze_path::Path;
 use blaze_disk_ledger::dir_of;
+use blaze_path::Path;
 use blaze_runtime::cx::Cx;
+use blaze_stop::Unfinished;
 
 /// What a committed [`Txn`] applied.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -54,7 +54,10 @@ impl Dir<ReadWrite> {
             dir: self,
             // alloc: none until the first staged op.
             steps: Vec::new(),
-            unfinished: Unfinished::new("fs::Txn", "commit_synced(cx), commit_barrier(cx), commit_unsynced(cx, unsynced) or abort(cx)"),
+            unfinished: Unfinished::new(
+                "fs::Txn",
+                "commit_synced(cx), commit_barrier(cx), commit_unsynced(cx, unsynced) or abort(cx)",
+            ),
         }
     }
 }

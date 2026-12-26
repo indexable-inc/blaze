@@ -47,10 +47,10 @@ pub use wire::{opt_text, text, texts};
 /// logs at start, as [`migrate`] does for NDJSON).
 pub const SCHEMA: u32 = 1;
 
-use core::alloc::Allocator;
-use core::slice::{Iter, IterMut, SliceIndex};
 use blaze_data::{Cursor, FromValue, ShapeError, Sink, Tell, Value};
 use blaze_own::{AllocFailure, CloneIn, DefaultIn, DropWith, Erased, Refused, cap, replace_linear};
+use core::alloc::Allocator;
+use core::slice::{Iter, IterMut, SliceIndex};
 
 /// A protocol list that can outlive the decoding scope or cross a thread boundary.
 /// Its grant travels with it. Only this owner can grow or free the underlying buffer.
@@ -282,9 +282,7 @@ impl<A: Allocator + Clone, T: FromValue<A>> FromValue<A> for OwnedVec<T, A> {
         let capacity = c.list()?.len().min(wire::INITIAL_ENTRIES);
         let mut out = Self::try_with_capacity_in(capacity, c.alloc().clone())
             .map_err(|error| c.invalid("protocol list", &error))?;
-        c.each(|item| {
-            out.try_push(item.get()?).map_err(|refused| item.invalid("protocol list entry", &refused.why))
-        })?;
+        c.each(|item| out.try_push(item.get()?).map_err(|refused| item.invalid("protocol list entry", &refused.why)))?;
         Ok(out)
     }
 }

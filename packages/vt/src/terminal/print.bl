@@ -78,7 +78,8 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
     /// Decode straight into a blank row suffix. The parser owns the first byte we cannot
     /// commit, including anything incomplete, malformed, wrapped or joined to a prior cell.
     pub(super) fn append_text(&mut self, bytes: &[u8]) -> usize {
-        if self.status_display != StatusDisplay::Main || self.modes.get(Mode::Insert)
+        if self.status_display != StatusDisplay::Main
+            || self.modes.get(Mode::Insert)
             || self.modes.get(Mode::GraphemeCluster)
         {
             return 0;
@@ -108,7 +109,9 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             }
             rest = tail;
             Some((cp, width == 2))
-        }) else { return 0 };
+        }) else {
+            return 0
+        };
         s.cursor.advance(n, limit);
         self.previous_char = Some(last);
         bytes.len() - rest.len()
@@ -195,11 +198,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         }
         let has_base = s.cursor.x > 0 || s.cursor.pending_wrap;
 
-        if c > 255
-            && self.modes.get(Mode::GraphemeCluster)
-            && has_base
-            && self.print_grapheme(c, right_limit)
-        {
+        if c > 255 && self.modes.get(Mode::GraphemeCluster) && has_base && self.print_grapheme(c, right_limit) {
             return;
         }
 
@@ -225,9 +224,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             if !prev.has_text() {
                 return;
             }
-            if (c == 0xFE0F || c == 0xFE0E)
-                && !char::from_u32(prev.codepoint()).is_some_and(blaze_unicode::is_emoji)
-            {
+            if (c == 0xFE0F || c == 0xFE0E) && !char::from_u32(prev.codepoint()).is_some_and(blaze_unicode::is_emoji) {
                 return;
             }
             // Match mode 2027's 32-codepoint per-cell cap so combining-mark floods

@@ -19,31 +19,27 @@ pub type Named(pub name: String, pub array: bool = false, pub value: bool = fals
 
 pub type Rule(pub when: When, pub body: Option<Vec<Stmt>>)
 
-pub type When {
-    Always
-    | If(Expr)
-    | Between(Expr, Expr)
-}
+pub type When { Always | If(Expr) | Between(Expr, Expr) }
 
 pub type Function(pub name: String, pub owned: Vec<Named>, pub body: Vec<Stmt>, pub known: bool)
 
 pub type Stmt {
-    Expr(Expr)
-    | Print(Vec<Expr>, Option<To>)
-    | Printf(Vec<Expr>, Option<To>)
-    | If(Expr, Vec<Stmt>, Vec<Stmt>)
-    | While(Expr, Vec<Stmt>)
-    | /// The body comes first.
-      Until(Vec<Stmt>, Expr)
-    | For(Vec<Stmt>, Option<Expr>, Vec<Stmt>, Vec<Stmt>)
-    | ForIn(Place, Array, Vec<Stmt>)
-    | Break
-    | Continue
-    | Next
-    | NextFile
-    | Exit(Option<Expr>)
-    | Return(Option<Expr>)
-    | Delete(Array, Vec<Expr>)
+    Expr(Expr) |
+    Print(Vec<Expr>, Option<To>) |
+    Printf(Vec<Expr>, Option<To>) |
+    If(Expr, Vec<Stmt>, Vec<Stmt>) |
+    While(Expr, Vec<Stmt>) |
+    /// The body comes first.
+    Until(Vec<Stmt>, Expr) |
+    For(Vec<Stmt>, Option<Expr>, Vec<Stmt>, Vec<Stmt>) |
+    ForIn(Place, Array, Vec<Stmt>) |
+    Break |
+    Continue |
+    Next |
+    NextFile |
+    Exit(Option<Expr>) |
+    Return(Option<Expr>) |
+    Delete(Array, Vec<Expr>)
 }
 
 /// Where `print` writes.
@@ -53,35 +49,35 @@ pub type To(pub how: How, pub name: Expr)
 pub type How { File | More | Command }
 
 pub type Expr {
-    Number(f64)
-    | Text(Rc<Vec<u8>>)
-    | Get(Place)
-    | Set(Place, Box<Expr>)
-    | Change(Place, Op, Box<Expr>)
-    | /// `x++` and its like: by how much, and whether the old number is the value.
-      Step(Place, f64, bool)
-    | Binary(Op, Box<Expr>, Box<Expr>)
-    | Compare(Order, Box<Expr>, Box<Expr>)
-    | Match(Box<Expr>, Pattern, bool)
-    | /// The parts one behind the other.
-      Join(Vec<Expr>)
-    | And(Box<Expr>, Box<Expr>)
-    | Or(Box<Expr>, Box<Expr>)
-    | If(Box<Expr>, Box<Expr>, Box<Expr>)
-    | Not(Box<Expr>)
-    | Minus(Box<Expr>)
-    | Plus(Box<Expr>)
-    | In(Vec<Expr>, Array)
-    | Call(usize, Vec<Expr>)
-    | Builtin(Builtin, Vec<Expr>)
-    | /// `split`, with what stands between the parts.
-      Split(Box<Expr>, Array, Option<Pattern>)
-    | /// `sub`, or `gsub`: the pattern, the new text, where, and whether all.
-      Replace(Pattern, Box<Expr>, Place, bool)
-    | Find(Box<Expr>, Pattern)
-    | GetLine(From, Option<Place>)
-    | /// Texts in parentheses, which only `print` and `in` take.
-      List(Vec<Expr>)
+    Number(f64) |
+    Text(Rc<Vec<u8>>) |
+    Get(Place) |
+    Set(Place, Box<Expr>) |
+    Change(Place, Op, Box<Expr>) |
+    /// `x++` and its like: by how much, and whether the old number is the value.
+    Step(Place, f64, bool) |
+    Binary(Op, Box<Expr>, Box<Expr>) |
+    Compare(Order, Box<Expr>, Box<Expr>) |
+    Match(Box<Expr>, Pattern, bool) |
+    /// The parts one behind the other.
+    Join(Vec<Expr>) |
+    And(Box<Expr>, Box<Expr>) |
+    Or(Box<Expr>, Box<Expr>) |
+    If(Box<Expr>, Box<Expr>, Box<Expr>) |
+    Not(Box<Expr>) |
+    Minus(Box<Expr>) |
+    Plus(Box<Expr>) |
+    In(Vec<Expr>, Array) |
+    Call(usize, Vec<Expr>) |
+    Builtin(Builtin, Vec<Expr>) |
+    /// `split`, with what stands between the parts.
+    Split(Box<Expr>, Array, Option<Pattern>) |
+    /// `sub`, or `gsub`: the pattern, the new text, where, and whether all.
+    Replace(Pattern, Box<Expr>, Place, bool) |
+    Find(Box<Expr>, Pattern) |
+    GetLine(From, Option<Place>) |
+    /// Texts in parentheses, which only `print` and `in` take.
+    List(Vec<Expr>)
 }
 
 pub type From { Main | File(Box<Expr>) | Command(Box<Expr>) }
@@ -93,19 +89,30 @@ pub type Pattern { Known(usize) | Made(Box<Expr>) }
 pub type Array { Global(usize) | Own(usize) }
 
 pub type Place {
-    Global(usize)
-    | /// A variable of the function.
-      Own(usize)
-    | Special(Special)
-    | Field(usize)
-    | FieldAt(Box<Expr>)
-    | Item(Array, Vec<Expr>)
+    Global(usize) |
+    /// A variable of the function.
+    Own(usize) |
+    Special(Special) |
+    Field(usize) |
+    FieldAt(Box<Expr>) |
+    Item(Array, Vec<Expr>)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub type Special {
-    Fields | Records | FileRecords | Separator | OutSeparator | OutEnd | End | Subscript | Convert | OutNumber | Start | Length
-    | Name
+    Fields |
+    Records |
+    FileRecords |
+    Separator |
+    OutSeparator |
+    OutEnd |
+    End |
+    Subscript |
+    Convert |
+    OutNumber |
+    Start |
+    Length |
+    Name
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -115,7 +122,17 @@ pub type Op { Add | Subtract | Multiply | Divide | Rest | Power }
 pub type Order { Less | AtMost | Equal | Other | AtLeast | More }
 
 pub const SPECIALS: [(&str, Special); 13] = [
-    ("NF", .Fields), ("NR", .Records), ("FNR", .FileRecords), ("FS", .Separator), ("OFS", .OutSeparator), ("ORS", .OutEnd),
-    ("RS", .End), ("SUBSEP", .Subscript), ("CONVFMT", .Convert), ("OFMT", .OutNumber), ("RSTART", .Start), ("RLENGTH", .Length),
+    ("NF", .Fields),
+    ("NR", .Records),
+    ("FNR", .FileRecords),
+    ("FS", .Separator),
+    ("OFS", .OutSeparator),
+    ("ORS", .OutEnd),
+    ("RS", .End),
+    ("SUBSEP", .Subscript),
+    ("CONVFMT", .Convert),
+    ("OFMT", .OutNumber),
+    ("RSTART", .Start),
+    ("RLENGTH", .Length),
     ("FILENAME", .Name),
 ];

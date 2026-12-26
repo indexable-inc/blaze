@@ -57,47 +57,16 @@ const P_DIV_SELF_L: &[PatNode] = &[PatNode::Var(0), PatNode::Div(0, 0)];
 const P_NEG_NEG_L: &[PatNode] = &[PatNode::Var(0), PatNode::Neg(0), PatNode::Neg(1)];
 
 const P_ADD_NEG_L: &[PatNode] = &[PatNode::Var(0), PatNode::Neg(0), PatNode::Add(0, 1)];
-const P_EXP_MUL_L: &[PatNode] = &[
-    PatNode::Var(0),
-    PatNode::Var(1),
-    PatNode::Exp(0),
-    PatNode::Exp(1),
-    PatNode::Mul(2, 3),
-];
-const P_EXP_MUL_R: &[PatNode] = &[
-    PatNode::Var(0),
-    PatNode::Var(1),
-    PatNode::Add(0, 1),
-    PatNode::Exp(2),
-];
-const P_LN_ADD_L: &[PatNode] = &[
-    PatNode::Var(0),
-    PatNode::Var(1),
-    PatNode::Ln(0),
-    PatNode::Ln(1),
-    PatNode::Add(2, 3),
-];
-const P_LN_ADD_R: &[PatNode] = &[
-    PatNode::Var(0),
-    PatNode::Var(1),
-    PatNode::Mul(0, 1),
-    PatNode::Ln(2),
-];
+const P_EXP_MUL_L: &[PatNode] =
+    &[PatNode::Var(0), PatNode::Var(1), PatNode::Exp(0), PatNode::Exp(1), PatNode::Mul(2, 3)];
+const P_EXP_MUL_R: &[PatNode] = &[PatNode::Var(0), PatNode::Var(1), PatNode::Add(0, 1), PatNode::Exp(2)];
+const P_LN_ADD_L: &[PatNode] = &[PatNode::Var(0), PatNode::Var(1), PatNode::Ln(0), PatNode::Ln(1), PatNode::Add(2, 3)];
+const P_LN_ADD_R: &[PatNode] = &[PatNode::Var(0), PatNode::Var(1), PatNode::Mul(0, 1), PatNode::Ln(2)];
 const P_LN_EXP_L: &[PatNode] = &[PatNode::Var(0), PatNode::Exp(0), PatNode::Ln(1)];
 const P_EXP_LN_L: &[PatNode] = &[PatNode::Var(0), PatNode::Ln(0), PatNode::Exp(1)];
-const P_FMA_ADD_L: &[PatNode] = &[
-    PatNode::Var(0),
-    PatNode::Var(1),
-    PatNode::Var(2),
-    PatNode::Mul(0, 1),
-    PatNode::Add(3, 2),
-];
-const P_FMA_ADD_R: &[PatNode] = &[
-    PatNode::Var(0),
-    PatNode::Var(1),
-    PatNode::Var(2),
-    PatNode::Fma(0, 1, 2),
-];
+const P_FMA_ADD_L: &[PatNode] =
+    &[PatNode::Var(0), PatNode::Var(1), PatNode::Var(2), PatNode::Mul(0, 1), PatNode::Add(3, 2)];
+const P_FMA_ADD_R: &[PatNode] = &[PatNode::Var(0), PatNode::Var(1), PatNode::Var(2), PatNode::Fma(0, 1, 2)];
 const P_PYTHAG_L: &[PatNode] = &[
     PatNode::Var(0),
     PatNode::Sin(0),
@@ -296,9 +265,8 @@ pub const DERIV_RULES: &[DerivRule] = &[
 
 /// Filter [`STANDARD_REWRITE_RULES`] by [`RewriteMode`] into a `cap::Vec<RewriteRule>`
 /// ready to pass directly to [`crate::simplify_with_rules`].
-pub fn standard_rewrite_rules(
-    mode: RewriteMode,
-) -> Result<cap::Vec<RewriteRule<'static>>, AllocFailure> using alloc: Alloc<'_> {
+pub fn standard_rewrite_rules(mode: RewriteMode) -> Result<cap::Vec<RewriteRule<'static>>, AllocFailure>
+using alloc: Alloc<'_> {
     let mut out = cap::Vec::try_with_capacity(STANDARD_REWRITE_RULES.len())?;
     for rule in STANDARD_REWRITE_RULES {
         if mode == RewriteMode::FastMath || rule.mode == RewriteMode::IeeeExact {
@@ -327,11 +295,8 @@ enum LeanFmtStep {
     Str(&'static str),
 }
 
-fn fmt_pat_lean<A: Allocator + Copy>(
-    pat: &[PatNode],
-    root: usize,
-    out: &mut OwnString<A>,
-) -> Option<()> using alloc: Alloc<'_> {
+fn fmt_pat_lean<A: Allocator + Copy>(pat: &[PatNode], root: usize, out: &mut OwnString<A>) -> Option<()>
+using alloc: Alloc<'_> {
     // A shared subterm can have exponentially many paths from the root. Bind each
     // repeated non-leaf once, in postorder. Names are local to this side of the
     // equality and disjoint from pattern variables x0, x1, ...
@@ -524,9 +489,7 @@ pub fn export_lean_theorems<A: Allocator + Copy>(
             error.push_str("run_cmd Lean.throwError \"Empty pattern or forward or cyclic reference\"\n");
             error
         };
-        if r.lhs.is_empty() || r.rhs.is_empty()
-            || !PatNode::is_postorder(r.lhs) || !PatNode::is_postorder(r.rhs)
-        {
+        if r.lhs.is_empty() || r.rhs.is_empty() || !PatNode::is_postorder(r.lhs) || !PatNode::is_postorder(r.rhs) {
             return invalid_pattern();
         }
         out.push_str("/-- `");

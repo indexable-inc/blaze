@@ -6,7 +6,9 @@ const COUNT: usize = {
     let mut n = 0;
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\n' { n += 1; }
+        if bytes[i] == b'\n' {
+            n += 1;
+        }
         i += 1;
     }
     n
@@ -19,9 +21,13 @@ fn numeric(field: &str) -> Option<usize> {
 
 fn number(src: &str) -> Option<u32> {
     let s = src.trim();
-    if let Some(k) = s.strip_suffix('k') { k.parse::<u32>().ok()?.checked_mul(1000) }
-    else if let Some(m) = s.strip_suffix('M') { m.parse::<u32>().ok()?.checked_mul(1_000_000) }
-    else { s.parse::<u32>().ok() }
+    if let Some(k) = s.strip_suffix('k') {
+        k.parse::<u32>().ok()?.checked_mul(1000)
+    } else if let Some(m) = s.strip_suffix('M') {
+        m.parse::<u32>().ok()?.checked_mul(1_000_000)
+    } else {
+        s.parse::<u32>().ok()
+    }
 }
 
 fn value(row: &str, i: usize) -> Option<u32> {
@@ -32,13 +38,28 @@ fn value(row: &str, i: usize) -> Option<u32> {
 /// The figures are the same source counts as the interactive query.
 fn hint(out: &mut impl core::fmt::Write, word: &str) -> core::fmt::Result {
     let language = match word {
-        "using" => Some(("What the caller supplies", "A function lists the resources it needs, such as a directory, a network connection or a clock.", "effects")),
-        "never" => Some(("Forbidden effects", "The compiler checks that neither this function nor its callees can perform the listed actions, such as blocking or allocating memory.", "effects")),
-        "ensures" => Some(("Postcondition", "Every result must satisfy this condition. Blaze checks it at compile time when possible and at runtime otherwise.", "contracts")),
+        "using" => Some((
+            "What the caller supplies",
+            "A function lists the resources it needs, such as a directory, a network connection or a clock.",
+            "effects",
+        )),
+        "never" => Some((
+            "Forbidden effects",
+            "The compiler checks that neither this function nor its callees can perform the listed actions, such as blocking or allocating memory.",
+            "effects",
+        )),
+        "ensures" => Some((
+            "Postcondition",
+            "Every result must satisfy this condition. Blaze checks it at compile time when possible and at runtime otherwise.",
+            "contracts",
+        )),
         _ => None,
     };
     if let Some((title, body, guide)) = language {
-        return write!(out, r#"<b>{title}</b><span>{body}</span><a href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/{guide}.md">Read more</a>"#);
+        return write!(
+            out,
+            r#"<b>{title}</b><span>{body}</span><a href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/{guide}.md">Read more</a>"#
+        );
     }
     let about = match word {
         "physics" => "Model motion with acceleration, damping and springs.",
@@ -55,12 +76,18 @@ fn hint(out: &mut impl core::fmt::Write, word: &str) -> core::fmt::Result {
     let tests = value(row, 3).ok_or(core::fmt::Error)?;
     let unchecked = value(row, 4).ok_or(core::fmt::Error)?;
     write!(out, "<b><i>packages/</i>{word}</b><span>{about}</span><i>")?;
-    if lines >= 1000 { write!(out, "{} {:03}", lines/1000, lines%1000)?; }
-    else { write!(out, "{lines}")?; }
+    if lines >= 1000 {
+        write!(out, "{} {:03}", lines / 1000, lines % 1000)?;
+    } else {
+        write!(out, "{lines}")?;
+    }
     let unit = if tests == 1 { "test" } else { "tests" };
     write!(out, " lines, {tests} {unit}, ")?;
-    if unchecked == 0 { out.write_str("no unsafe")?; }
-    else { write!(out, "{unchecked} unsafe")?; }
+    if unchecked == 0 {
+        out.write_str("no unsafe")?;
+    } else {
+        write!(out, "{unchecked} unsafe")?;
+    }
     write!(out, r#"</i><a href="https://github.com/indexable-inc/blaze/tree/main/packages/{word}">Read the source</a>"#)
 }
 
@@ -70,8 +97,12 @@ fn compare(row: &str, condition: &str) -> Option<bool> {
             let a = value(row, numeric(field)?)?;
             let b = number(arg)?;
             return Some(match op {
-                ">" => a > b, "<" => a < b, "==" => a == b,
-                ">=" => a >= b, "<=" => a <= b, _ => a != b,
+                ">" => a > b,
+                "<" => a < b,
+                "==" => a == b,
+                ">=" => a >= b,
+                "<=" => a <= b,
+                _ => a != b,
             });
         }
     }
@@ -82,7 +113,9 @@ fn matches(row: &str, condition: &str) -> Option<bool> {
     let mut any = false;
     for branch in condition.split("||") {
         let mut all = true;
-        for c in branch.split("&&") { all &= compare(row, c)?; }
+        for c in branch.split("&&") {
+            all &= compare(row, c)?;
+        }
         any |= all;
     }
     Some(any)
@@ -125,7 +158,9 @@ fn run(rows: &mut [&'static str], text: &str) -> Option<Selection> {
                     while j > 0 {
                         let prev = *rows.get(j - 1)?;
                         let k = value(prev, field)?;
-                        if if descending { k >= key } else { k <= key } { break; }
+                        if if descending { k >= key } else { k <= key } {
+                            break;
+                        }
                         *rows.get_mut(j)? = prev;
                         j -= 1;
                     }
@@ -137,7 +172,9 @@ fn run(rows: &mut [&'static str], text: &str) -> Option<Selection> {
             "sum" if rest.is_empty() => {
                 let field = numeric(arg)?;
                 let mut total = 0u32;
-                for row in rows.iter().take(n) { total = total.checked_add(value(row, field)?)?; }
+                for row in rows.iter().take(n) {
+                    total = total.checked_add(value(row, field)?)?;
+                }
                 return Some(Selection { n, count: false, sum: Some(total) });
             }
             _ => return None,
@@ -150,7 +187,12 @@ fn query(out: &mut impl core::fmt::Write, text: &str, mut effects: super::Effect
     let mut rows = [""; COUNT];
     let Some(selection) = run(&mut rows, text) else {
         effects.strike(super::WOOD, 0.5, 0.7);
-        return super::say(mut *out, "ask", false, format_args!("error: Try packages.where(.tests &gt; 100).sort(-.lines).take(5)"));
+        return super::say(
+            mut *out,
+            "ask",
+            false,
+            format_args!("error: Try packages.where(.tests &gt; 100).sort(-.lines).take(5)"),
+        );
     };
     effects.strike(super::KEY, 0.5, 1.4);
     out.write_str("<template data-target=\"#ask .acts\"></template><template data-target=\"#ask .view\">")?;

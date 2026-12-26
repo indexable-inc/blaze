@@ -119,9 +119,8 @@ mod tests {
     #[test]
     fn chain_fork_and_merge() {
         let id = Identity::from_seed([2; 32]);
-        let make = |seq, parents: &[ValId], value| {
-            Envelope::sign_new(&id, [4; 32], seq, parents, KIND_MESSAGE, vec![value])
-        };
+        let make =
+            |seq, parents: &[ValId], value| Envelope::sign_new(&id, [4; 32], seq, parents, KIND_MESSAGE, vec![value]);
         let root = make(1, &[], 0);
         let left = make(2, &[root.val_id()], 1);
         let right = make(2, &[root.val_id()], 2);

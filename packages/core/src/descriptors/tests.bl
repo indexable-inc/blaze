@@ -84,7 +84,14 @@ mod drawn {
     }
 
     /// The invariant, read after every step.
-    fn holds(table: &Table<Handle>, bound: usize, ledger: &Ledger, made: &[Made], readers: &[Reader], forgotten: &[u64; NAMES.len()]) -> Result<(), Broke> {
+    fn holds(
+        table: &Table<Handle>,
+        bound: usize,
+        ledger: &Ledger,
+        made: &[Made],
+        readers: &[Reader],
+        forgotten: &[u64; NAMES.len()],
+    ) -> Result<(), Broke> {
         let mut kept = std::vec::Vec::new_in(Global);
         let found = table.each_kept(|key, file| kept.push((key.clone(), file.id))); // clone: a refcount
         if kept.len() > bound {
@@ -98,7 +105,10 @@ mod drawn {
                 return Err(Broke::Oracle(format!("{} is kept under {:?}, opened as {:?}", id, key, made[*id].key)));
             }
             if made[*id].forgotten_at_open != forgotten_of(forgotten, key) {
-                return Err(Broke::Oracle(format!("open {id} of {} was kept after a forget of its name that ended after its open began", key.0)));
+                return Err(Broke::Oracle(format!(
+                    "open {id} of {} was kept after a forget of its name that ended after its open began",
+                    key.0
+                )));
             }
         }
         for reader in readers {
@@ -113,7 +123,10 @@ mod drawn {
                 continue;
             }
             let is_kept = kept.iter().any(|(_, it)| *it == id);
-            let is_held = readers.iter().any(|reader| reader.holds.iter().any(|it| it.id == id) || reader.opening.as_ref().is_some_and(|it| it.handle.id == id));
+            let is_held = readers.iter().any(|reader| {
+                reader.holds.iter().any(|it| it.id == id)
+                    || reader.opening.as_ref().is_some_and(|it| it.handle.id == id)
+            });
             if !is_kept && !is_held {
                 return Err(Broke::Oracle(format!("open {id} is open but kept by nothing: not the table's, no read's")));
             }
@@ -156,7 +169,8 @@ mod drawn {
                         let cache = if tape.coin("around the cache") { Cache::Bypassed } else { Cache::Kept };
                         let access = if tape.coin("for writing") { Access::Write } else { Access::Read };
                         let key = key(tape.index(NAMES.len(), "which name"), cache, access);
-                        let other = (key.0.clone(), cache, if access == Access::Read { Access::Write } else { Access::Read }); // clone: a refcount
+                        let other =
+                            (key.0.clone(), cache, if access == Access::Read { Access::Write } else { Access::Read }); // clone: a refcount
                         let mut both = false;
                         table.each_kept(|it, _| both |= *it == other);
                         match table.get(&key) {
@@ -166,7 +180,10 @@ mod drawn {
                                     tape.reached("one file kept for reading and for writing at once");
                                 }
                                 if made[file.id].key != key {
-                                    return Err(Broke::Oracle(format!("a read of {} found open {}, of {}", key.0, file.id, made[file.id].key.0)));
+                                    return Err(Broke::Oracle(format!(
+                                        "a read of {} found open {}, of {}",
+                                        key.0, file.id, made[file.id].key.0
+                                    )));
                                 }
                                 reader.holds.push(file);
                             }
@@ -189,7 +206,8 @@ mod drawn {
                         }
                     }
                     _ => {
-                        let name = crate::some(FileName::new(FORGETS[tape.index(FORGETS.len(), "what a forget names")]));
+                        let name =
+                            crate::some(FileName::new(FORGETS[tape.index(FORGETS.len(), "what a forget names")]));
                         table.forget(&name);
                         for (at, it) in NAMES.iter().enumerate() {
                             if crate::some(FileName::new(it)).is_under(&name) {

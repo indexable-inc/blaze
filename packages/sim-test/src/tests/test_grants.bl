@@ -13,17 +13,15 @@
 
 use core::{cell::Cell, time::Duration};
 
-use blaze_path::Path;
-use blaze_runtime::Cx;
+use crate::test::{ALL_FAULTS, Fault, Given as SeedsGiven, Planned, Setup, Test, bit, report, simulated};
 use blaze_args::Args;
 use blaze_clock::Clock;
 use blaze_env::{Env, VarName};
-use blaze_grant::grant::{Given, Kind, LaunchAlloc, Manifest, Param, Refused};
-use crate::{
-    test::{ALL_FAULTS, Fault, Given as SeedsGiven, Planned, Setup, Test, bit, report, simulated},
-};
 use blaze_file_system::{Dir, FsError, FsKind, ReadOnly};
+use blaze_grant::grant::{Given, Kind, LaunchAlloc, Manifest, Param, Refused};
 use blaze_output::out::Out;
+use blaze_path::Path;
+use blaze_runtime::Cx;
 
 /// The test entry's heap, as a test hands it (D102).
 fn alloc() -> LaunchAlloc {
@@ -83,7 +81,8 @@ fn the_faults_a_seed_explores_are_those_its_parameters_meet() {
     const WRITES: [Param; 1] = [Param::new("data", Kind::Dir { write: true })];
     const READS: [Param; 1] = [Param::new("data", Kind::Dir { write: false })];
     const CLOCK: [Param; 1] = [Param::new("clock", Kind::Clock)];
-    const QUIET: [Param; 3] = [Param::new("out", Kind::Out), Param::new("args", Kind::Args), Param::new("env", Kind::Env)];
+    const QUIET: [Param; 3] =
+        [Param::new("out", Kind::Out), Param::new("args", Kind::Args), Param::new("env", Kind::Env)];
     let writes = Planned::of(&Setup::DEFAULT, &WRITES);
     assert_eq!((writes.faults, writes.once), (ALL_FAULTS, false));
     let reads = Planned::of(&Setup::DEFAULT, &READS);
@@ -191,7 +190,9 @@ fn the_failure_report_is_one_block_with_one_replay_line() {
     let seed = run.plan.seed;
     assert_eq!(
         last,
-        alloc::format!("replay: BLAZE_SIM_SEED={seed} blaze test -p blaze-sim-test tests::test_grants::report -- --exact")
+        alloc::format!(
+            "replay: BLAZE_SIM_SEED={seed} blaze test -p blaze-sim-test tests::test_grants::report -- --exact"
+        )
     );
     assert_eq!(text.matches("replay: ").count(), 1, "one replay line: {text}");
 }

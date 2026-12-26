@@ -3,20 +3,20 @@
 //! Queries `SiteWorld` (`blaze-ecs` `Parent` hierarchy, `DependsOn`, `Cites`, `Status`, `NavGroup`)
 //! directly — zero external Flecs WASM runtime!
 
+use crate::RenderBuffer;
 use blaze_ecs::Entity;
 use blaze_own::cap::Vec;
 use blaze_own::text::format_into;
 use blaze_own::{Alloc, DropWith as _, LinearGuard};
-use crate::RenderBuffer;
 
+use crate::SiteGenError;
 use crate::highlight::highlight_into;
 use crate::html::{Citations, HtmlDoc, render_inline, write_escaped, write_href};
 use crate::schema::{
-    Block, Cites, CodeLang, DependsOn, Description, NavGroup, NavItem, NavLink, PageRoute,
-    RefEntry, RfcNumber, Served, Status, StatusKind, TabTitle, Title,
+    Block, Cites, CodeLang, DependsOn, Description, NavGroup, NavItem, NavLink, PageRoute, RefEntry, RfcNumber, Served,
+    Status, StatusKind, TabTitle, Title,
 };
 use crate::world::{ALL_REFS, SiteWorld};
-use crate::SiteGenError;
 
 /// Render one documentation or RFC page from its `blaze-ecs` entity.
 pub(crate) fn render_doc_page<'a>(
@@ -26,11 +26,7 @@ pub(crate) fn render_doc_page<'a>(
     assets_hash: &str,
     alloc: Alloc<'a>,
 ) -> Result<RenderBuffer<'a>, SiteGenError> {
-    let route = sw
-        .world
-        .get::<PageRoute>(page_ent)?
-        .copied()
-        .ok_or(SiteGenError::MissingEntity { path: "PageRoute" })?;
+    let route = sw.world.get::<PageRoute>(page_ent)?.copied().ok_or(SiteGenError::MissingEntity { path: "PageRoute" })?;
     let title = sw.world.get::<Title>(page_ent)?.map(|t| t.text).unwrap_or("blaze");
     let tab_title = sw.world.get::<TabTitle>(page_ent)?.map(|t| t.text);
     let desc = sw.world.get::<Description>(page_ent)?.map(|d| d.text).unwrap_or("");
@@ -64,7 +60,9 @@ pub(crate) fn render_doc_page<'a>(
 
     // Mobile bar + scrim
     doc.raw("<div class=\"scrim\" data-drawer-close></div>\n<div class=\"pane\">\n");
-    doc.raw("<div class=\"mbar\"><a class=\"menubtn\" href=\"#menu\" data-drawer-open>Menu</a><a class=\"mbrand\" href=\"");
+    doc.raw(
+        "<div class=\"mbar\"><a class=\"menubtn\" href=\"#menu\" data-drawer-open>Menu</a><a class=\"mbrand\" href=\"",
+    );
     write_href(&mut doc.buf, served, "/");
     doc.raw("\"><span class=\"logo\"><img src=\"");
     write_href(&mut doc.buf, served, "/brand/lockup-dark.png");
@@ -137,9 +135,7 @@ fn render_sidebar<'a>(
         out.push_str("</span></summary><div>\n");
 
         // Collect pages in this group (`InGroup` relation) sorted by `NavItem.order`
-        let mut items = LinearGuard::new(Vec::new(), move |v: Vec<(u32, Entity, &'static str)>| {
-            v.drop_with(alloc)
-        });
+        let mut items = LinearGuard::new(Vec::new(), move |v: Vec<(u32, Entity, &'static str)>| v.drop_with(alloc));
         for page_ent in sw.all_pages() {
             if sw.world.has_relation::<crate::schema::InGroup>(page_ent, group_ent)? {
                 if let Some(nav) = sw.world.get::<NavItem>(page_ent)? {
@@ -152,11 +148,7 @@ fn render_sidebar<'a>(
         items.as_mut_slice().sort_unstable_by_key(|x| x.0);
 
         for &(_, page_ent, label) in items.as_slice() {
-            let route = sw
-                .world
-                .get::<PageRoute>(page_ent)?
-                .map(|r| r.url)
-                .unwrap_or("/");
+            let route = sw.world.get::<PageRoute>(page_ent)?.map(|r| r.url).unwrap_or("/");
             out.push_str("<div class=\"rowwrap\"><a class=\"row\" href=\"");
             write_href(out, served, route);
             out.push('"');
@@ -218,11 +210,9 @@ fn collect_sorted_rfcs<'a>(
 ) -> Result<LinearGuard<Vec<RfcRow>, impl FnOnce(Vec<RfcRow>) + 'a>, SiteGenError> {
     let mut out = LinearGuard::new(Vec::new(), move |v: Vec<RfcRow>| v.drop_with(alloc));
     for &rfc_ent in sw.world.parent_children_slice(sw.page_rfcs) {
-        if let (Some(num), Some(title), Some(route)) = (
-            sw.world.get::<RfcNumber>(rfc_ent)?,
-            sw.world.get::<Title>(rfc_ent)?,
-            sw.world.get::<PageRoute>(rfc_ent)?,
-        ) {
+        if let (Some(num), Some(title), Some(route)) =
+            (sw.world.get::<RfcNumber>(rfc_ent)?, sw.world.get::<Title>(rfc_ent)?, sw.world.get::<PageRoute>(rfc_ent)?)
+        {
             with alloc = alloc {
                 out.try_push((num.value, rfc_ent, title.text, route.url)).map_err(|r| r.why)?;
             }
@@ -299,11 +289,7 @@ fn section_id(out: &mut RenderBuffer<'_>, id: &str) {
     }
 }
 
-fn render_toc<'a>(
-    sw: &SiteWorld<'a>,
-    page_ent: Entity,
-    out: &mut RenderBuffer<'a>,
-) -> Result<(), SiteGenError> {
+fn render_toc<'a>(sw: &SiteWorld<'a>, page_ent: Entity, out: &mut RenderBuffer<'a>) -> Result<(), SiteGenError> {
     let mut has_sections = false;
     for &child in sw.world.parent_children_slice(page_ent) {
         if matches!(sw.world.get::<Block>(child)?, Some(Block::Section { .. })) {
@@ -490,7 +476,13 @@ fn render_block<'a>(
             for (idx, &kid) in kids.iter().enumerate() {
                 if let Some(Block::Pick { label: p_label, picked }) = sw.world.get::<Block>(kid)? {
                     let checked = *picked || (idx == 0 && !has_selection);
-                    format_into(out, format_args!("<label><input type=\"radio\" name=\"pick-{group_id}\"{} /><span>", if checked { " checked" } else { "" }));
+                    format_into(
+                        out,
+                        format_args!(
+                            "<label><input type=\"radio\" name=\"pick-{group_id}\"{} /><span>",
+                            if checked { " checked" } else { "" }
+                        ),
+                    );
                     write_escaped(out, p_label);
                     out.push_str("</span></label>");
                 }

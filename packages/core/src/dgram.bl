@@ -196,15 +196,18 @@ impl Batch {
     /// Each complete run in order, stopping at the first incomplete run.
     pub fn runs(&self) -> impl Iterator<Item = (&Head, &[u8])> + '_ {
         let mut remaining = self.bytes.as_slice();
-        self.heads.iter().map_while(move |head| {
-            let len = head.len.to_usize();
-            if len > remaining.len() {
-                return None;
-            }
-            let (bytes, rest) = remaining.split_at(len);
-            remaining = rest;
-            Some((head, bytes))
-        }).fuse()
+        self.heads
+            .iter()
+            .map_while(move |head| {
+                let len = head.len.to_usize();
+                if len > remaining.len() {
+                    return None;
+                }
+                let (bytes, rest) = remaining.split_at(len);
+                remaining = rest;
+                Some((head, bytes))
+            })
+            .fuse()
     }
 
     /// Each datagram's head and bytes, in order, a run's cut at its segment length.
@@ -300,14 +303,10 @@ impl Slots {
     pub fn refused(&self, coalesce: bool) -> Option<String> {
         let (most, size) = (usize::from(self.most), self.size.to_usize());
         if most == 0 || most > BATCH_MOST {
-            return Some(format!(
-                "a receive of {most} slots: one has 1 to BATCH_MOST ({BATCH_MOST})"
-            ));
+            return Some(format!("a receive of {most} slots: one has 1 to BATCH_MOST ({BATCH_MOST})"));
         }
         if size == 0 || size > RUN_MOST {
-            return Some(format!(
-                "a receive into slots of {size} bytes: a slot is 1 to RUN_MOST ({RUN_MOST})"
-            ));
+            return Some(format!("a receive into slots of {size} bytes: a slot is 1 to RUN_MOST ({RUN_MOST})"));
         }
         if coalesce && size < RUN_MOST {
             return Some(format!(
@@ -383,14 +382,7 @@ mod tests {
         let mut batch = Batch::new();
         batch.push(peer, Ecn::Ect0, b"one");
         batch.bytes.extend_from_slice(b"aabbc");
-        batch.heads.push(Head {
-            peer,
-            local: None,
-            ecn: Ecn::NotEct,
-            len: 5,
-            segment: 2,
-            truncated: false,
-        });
+        batch.heads.push(Head { peer, local: None, ecn: Ecn::NotEct, len: 5, segment: 2, truncated: false });
         let each: Vec<&[u8]> = batch.each().map(|(_, it)| it).collect();
         assert_eq!(each, [&b"one"[..], b"aa", b"bb", b"c"]);
         assert_eq!(batch.datagrams(), 4);

@@ -19,13 +19,12 @@ use blaze_sys::windows::{
     Bool, Socket,
     io::OVERLAPPED,
     net::{
-        AF_INET, AF_INET6, AF_UNIX, AcceptEx, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0,
-        IPPROTO_TCP, LPFN_CONNECTEX, SD_BOTH, SIO_GET_EXTENSION_FUNCTION_POINTER,
-        SO_UPDATE_ACCEPT_CONTEXT, SO_UPDATE_CONNECT_CONTEXT, SOCK_STREAM, SOCKADDR, SOCKADDR_IN,
-        SOCKADDR_IN6, SOCKADDR_IN6_0, SOCKADDR_STORAGE, SOCKADDR_UN, SOL_SOCKET, TCP_NODELAY,
-        WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSA_IO_PENDING, WSABUF, WSADATA,
-        WSAENOTCONN, WSAGetLastError, WSAID_CONNECTEX, WSAIoctl, WSARecv, WSASend, WSASocketW,
-        WSAStartup, bind, connect, getsockname, setsockopt, shutdown,
+        AF_INET, AF_INET6, AF_UNIX, AcceptEx, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, IPPROTO_TCP, LPFN_CONNECTEX,
+        SD_BOTH, SIO_GET_EXTENSION_FUNCTION_POINTER, SO_UPDATE_ACCEPT_CONTEXT, SO_UPDATE_CONNECT_CONTEXT, SOCK_STREAM,
+        SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, SOCKADDR_STORAGE, SOCKADDR_UN, SOL_SOCKET, TCP_NODELAY,
+        WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSA_IO_PENDING, WSABUF, WSADATA, WSAENOTCONN, WSAGetLastError,
+        WSAID_CONNECTEX, WSAIoctl, WSARecv, WSASend, WSASocketW, WSAStartup, bind, connect, getsockname, setsockopt,
+        shutdown,
     },
 };
 
@@ -105,10 +104,7 @@ fn sockaddr(root: &Path, at: &Address) -> io::Result<SockAddr> {
             let path = std::path::absolute(root.join(name.as_str()))?;
             let text = path.to_str().ok_or_else(|| {
                 // alloc: an error path.
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{}: not Unicode", path.display()),
-                )
+                io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not Unicode", path.display()))
             })?;
             // SAFETY: `SOCKADDR_STORAGE` is large and aligned enough for any address.
             let un = unsafe { &mut *(&raw mut storage).cast::<SOCKADDR_UN>() };
@@ -139,8 +135,7 @@ fn sockaddr(root: &Path, at: &Address) -> io::Result<SockAddr> {
             let in4 = unsafe { &mut *(&raw mut storage).cast::<SOCKADDR_IN>() };
             in4.sin_family = AF_INET;
             in4.sin_port = address.port().to_be();
-            in4.sin_addr =
-                IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from_ne_bytes(address.ip().octets()) } };
+            in4.sin_addr = IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from_ne_bytes(address.ip().octets()) } };
             (size_of::<SOCKADDR_IN>(), AF_INET)
         }
         Address::Tcp(SocketAddr::V6(address)) => {
@@ -238,9 +233,7 @@ pub(super) fn listen(root: &Path, at: &Address) -> io::Result<Listener> {
     // The most Winsock takes (`SOMAXCONN` of winsock2.h).
     // SAFETY: a bound socket.
     // Winsock's `listen`, by path: this module's own `listen` above takes the name.
-    if unsafe { blaze_sys::windows::net::listen(raw(&listener.socket), i32::MAX) }
-        != 0
-    {
+    if unsafe { blaze_sys::windows::net::listen(raw(&listener.socket), i32::MAX) } != 0 {
         return Err(last());
     }
     Ok(listener)
@@ -258,12 +251,7 @@ pub(super) struct Accepting {
 
 impl Accepting {
     pub(super) fn new(listener: Listener) -> Accepting {
-        Accepting {
-            listener,
-            accepted: None,
-            addresses: UnsafeCell::new([0; 2 * ADDRESS]),
-            stopping: false,
-        }
+        Accepting { listener, accepted: None, addresses: UnsafeCell::new([0; 2 * ADDRESS]), stopping: false }
     }
 
     /// Asks for the next connection, completing through `overlapped`.
@@ -326,9 +314,7 @@ fn pending(ok: bool) -> io::Result<()> {
 fn set<T>(socket: &OwnedSocket, level: i32, name: i32, value: &T) -> io::Result<()> {
     let len = i32::try_from(size_of::<T>()).map_err(io::Error::other)?;
     // SAFETY: an open socket and a value of the size given.
-    let set = unsafe {
-        setsockopt(raw(socket), level, name, (&raw const *value).cast(), len)
-    };
+    let set = unsafe { setsockopt(raw(socket), level, name, (&raw const *value).cast(), len) };
     match set {
         0 => Ok(()),
         _ => Err(last()),
@@ -406,10 +392,7 @@ impl Connecting {
         let socket = self.socket.ok_or_else(|| io::Error::other("no connecting socket"))?;
         // So the socket is connected in every call that asks (shutdown, its names).
         // SAFETY: a connected socket; the option takes no value.
-        if unsafe {
-            setsockopt(raw(&socket), SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, core::ptr::null(), 0)
-        } != 0
-        {
+        if unsafe { setsockopt(raw(&socket), SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, core::ptr::null(), 0) } != 0 {
             return Err(last());
         }
         nodelay(&socket)?;
@@ -503,13 +486,8 @@ pub(super) unsafe fn recv(
 /// `bytes` and `overlapped` (the request's head, made ready for this step) stay where they
 /// are, alive and unwritten, until the completion is dequeued: Winsock reads the bytes after
 /// this returns, past the borrow. `socket` is open.
-pub(super) unsafe fn send(
-    socket: Socket,
-    bytes: &[u8],
-    overlapped: *mut OVERLAPPED,
-) -> io::Result<()> {
-    let buffer =
-        WSABUF { len: u32::try_from(bytes.len()).unwrap_or(u32::MAX), buf: bytes.as_ptr().cast_mut() };
+pub(super) unsafe fn send(socket: Socket, bytes: &[u8], overlapped: *mut OVERLAPPED) -> io::Result<()> {
+    let buffer = WSABUF { len: u32::try_from(bytes.len()).unwrap_or(u32::MAX), buf: bytes.as_ptr().cast_mut() };
     // SAFETY: as in `recv`; the bytes are only read.
     let ok = unsafe { WSASend(socket, &buffer, 1, core::ptr::null_mut(), 0, overlapped, None) };
     pending(ok == 0)

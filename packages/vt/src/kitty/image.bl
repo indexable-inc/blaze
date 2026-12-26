@@ -350,9 +350,9 @@ impl<'a> LoadingImage<'a> {
                 }
                 available.get(..len).ok_or(ImageError::InvalidData)?
             }
-            (None, Compression::None)
-            | (Some(_), Compression::ZlibDeflate)
-            | (None, Compression::ZlibDeflate) => available,
+            (None, Compression::None) | (Some(_), Compression::ZlibDeflate) | (None, Compression::ZlibDeflate) => {
+                available
+            }
         };
         if bytes.is_empty() || bytes.len() > MAX_SIZE {
             return Err(ImageError::InvalidData);
@@ -377,11 +377,7 @@ impl<'a> LoadingImage<'a> {
         self.complete_with_limit(png, MAX_SIZE)
     }
 
-    pub(super) fn complete_with_limit(
-        self,
-        png: Option<DecodePng>,
-        limit: usize,
-    ) -> Result<Image<'a>, ImageError> {
+    pub(super) fn complete_with_limit(self, png: Option<DecodePng>, limit: usize) -> Result<Image<'a>, ImageError> {
         let mut img = self.image;
         let expected = match img.format.bpp() {
             Some(bpp) => {
@@ -419,10 +415,7 @@ impl<'a> LoadingImage<'a> {
                 PngError::InvalidData => ImageError::InvalidData,
                 PngError::OutOfMemory => ImageError::OutOfMemory,
             })?;
-            if decoded.width != width
-                || decoded.height != height
-                || decoded.rgba.as_slice().len() != rgba_len
-            {
+            if decoded.width != width || decoded.height != height || decoded.rgba.as_slice().len() != rgba_len {
                 return Err(ImageError::InvalidData);
             }
             img.data = decoded.rgba;
@@ -453,11 +446,7 @@ fn pixel_bytes(width: u32, height: u32, bpp: u32) -> Result<usize, ImageError> {
 
 /// Kitty accepts a zlib prefix, including when a PNG's inflated size is unknown.
 /// Grow the output geometrically on a short slice, never from unchecked dimensions.
-fn inflate_payload<'a>(
-    input: &[u8],
-    max_out: usize,
-    alloc: Alloc<'a>,
-) -> Result<Payload<'a>, ImageError> {
+fn inflate_payload<'a>(input: &[u8], max_out: usize, alloc: Alloc<'a>) -> Result<Payload<'a>, ImageError> {
     let Ok(most_out) = u64::try_from(max_out) else { return Err(ImageError::DimensionsTooLarge) };
     let limits = InflateLimits { most_out, most_ratio: MAX_RATIO, most_header: 0 };
     let mut out = Payload::new(alloc);
@@ -491,8 +480,7 @@ fn in_temp_dir(at: Resolved<'_>) -> bool {
         let dir = dir.strip_suffix(b"/").unwrap_or(dir);
         !dir.is_empty() && path.strip_prefix(dir).is_some_and(|rest| rest.starts_with(b"/"))
     };
-    under(b"/tmp") || under(b"/dev/shm") || at.temp_dir.is_some_and(under)
-        || at.temp_dir_real.is_some_and(under)
+    under(b"/tmp") || under(b"/dev/shm") || at.temp_dir.is_some_and(under) || at.temp_dir_real.is_some_and(under)
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -543,8 +531,7 @@ mod tests {
     }
 
     const RGB_RAW: &[u8] = include_bytes!("testdata/image-rgb-none-20x15-2147483647-raw.data");
-    const RGB_ZLIB: &[u8] =
-        include_bytes!("testdata/image-rgb-zlib_deflate-128x96-2147483647-raw.data");
+    const RGB_ZLIB: &[u8] = include_bytes!("testdata/image-rgb-zlib_deflate-128x96-2147483647-raw.data");
     const PNG_RAW: &[u8] = include_bytes!("testdata/image-png-none-50x76-2147483647-raw.data");
 
     // ghostty graphics_image.zig:565 "image load with invalid RGB data"
@@ -666,8 +653,7 @@ mod tests {
         let path = b"/home/u/image.data";
         let cmd = temp_path_cmd(b'f', path);
         let (mut loading, _) = waits(LoadingImage::init(&cmd, Media::ALL, None, alloc()));
-        let read =
-            loading.resolved(Resolved { real: path, temp_dir: None, temp_dir_real: None }).unwrap();
+        let read = loading.resolved(Resolved { real: path, temp_dir: None, temp_dir_real: None }).unwrap();
         assert_eq!(read.unlink, Unlink::No);
         loading.file_read(read, RGB_RAW).unwrap();
         assert_eq!(loading.complete(None).unwrap().data.as_slice(), RGB_RAW);
@@ -679,12 +665,9 @@ mod tests {
             return Err(PngError::InvalidData);
         }
         let mut rgba = Payload::new(alloc);
-        rgba.try_extend_from_slice(&alloc::vec![7u8; 50 * 76 * 4])
-            .map_err(|error| match error {
-                AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. } => {
-                    PngError::OutOfMemory
-                }
-            })?;
+        rgba.try_extend_from_slice(&alloc::vec![7u8; 50 * 76 * 4]).map_err(|error| match error {
+            AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. } => PngError::OutOfMemory,
+        })?;
         Ok(DecodedPng { width: 50, height: 76, rgba })
     }
 
@@ -694,13 +677,9 @@ mod tests {
         let path = b"/home/u/image.png";
         let cmd = with_payload(b"a=t,f=100,t=f,i=31", path);
         // Without a decoder a PNG file is refused before it is read.
-        assert_eq!(
-            LoadingImage::init(&cmd, Media::ALL, None, alloc()).unwrap_err(),
-            ImageError::UnsupportedMedium
-        );
+        assert_eq!(LoadingImage::init(&cmd, Media::ALL, None, alloc()).unwrap_err(), ImageError::UnsupportedMedium);
         let (mut loading, _) = waits(LoadingImage::init(&cmd, Media::ALL, Some(fake_png), alloc()));
-        let read =
-            loading.resolved(Resolved { real: path, temp_dir: None, temp_dir_real: None }).unwrap();
+        let read = loading.resolved(Resolved { real: path, temp_dir: None, temp_dir_real: None }).unwrap();
         loading.file_read(read, PNG_RAW).unwrap();
         let img = loading.complete(Some(fake_png)).unwrap();
         assert_eq!((img.width, img.height, img.format), (50, 76, Format::Rgba));
@@ -725,10 +704,7 @@ mod tests {
     #[test]
     fn limits_file_medium_blocked_by_limits() {
         let cmd = temp_path_cmd(b'f', b"/home/u/image.data");
-        assert_eq!(
-            LoadingImage::init(&cmd, Media::DIRECT, None, alloc()).unwrap_err(),
-            ImageError::UnsupportedMedium
-        );
+        assert_eq!(LoadingImage::init(&cmd, Media::DIRECT, None, alloc()).unwrap_err(), ImageError::UnsupportedMedium);
     }
 
     // ghostty graphics_image.zig:945 "limits: file medium allowed by limits"
@@ -745,10 +721,7 @@ mod tests {
     fn limits_temporary_file_medium_blocked_by_limits() {
         let cmd = temp_path_cmd(b't', b"/tmp/tty-graphics-protocol-x");
         let media = Media { file: true, temporary_file: false, shared_memory: true };
-        assert_eq!(
-            LoadingImage::init(&cmd, media, None, alloc()).unwrap_err(),
-            ImageError::UnsupportedMedium
-        );
+        assert_eq!(LoadingImage::init(&cmd, media, None, alloc()).unwrap_err(), ImageError::UnsupportedMedium);
     }
 
     // ghostty graphics_image.zig:1017 "limits: temporary file medium allowed by limits"
@@ -790,21 +763,14 @@ mod tests {
         assert_eq!(loading.resolved(at).unwrap().unlink, Unlink::Yes);
         // A NUL in the path is refused before any IO.
         let cmd = temp_path_cmd(b'f', b"/a\0b");
-        assert_eq!(
-            LoadingImage::init(&cmd, Media::ALL, None, alloc()).unwrap_err(),
-            ImageError::InvalidData
-        );
+        assert_eq!(LoadingImage::init(&cmd, Media::ALL, None, alloc()).unwrap_err(), ImageError::InvalidData);
     }
 
     #[test]
     fn temporary_unlink_requires_directory_boundary_and_marked_basename() {
         let cmd = temp_path_cmd(b't', b"x");
         let (loading, _) = waits(LoadingImage::init(&cmd, Media::ALL, None, alloc()));
-        let at = Resolved {
-            real: b"/tmp-other/tty-graphics-protocol-x",
-            temp_dir: Some(b""),
-            temp_dir_real: None,
-        };
+        let at = Resolved { real: b"/tmp-other/tty-graphics-protocol-x", temp_dir: Some(b""), temp_dir_real: None };
         assert_eq!(loading.resolved(at), Err(ImageError::TemporaryFileNotInTempDir));
         let at = Resolved { real: b"/tmp/tty-graphics-protocol-x/other", ..at };
         assert_eq!(loading.resolved(at), Err(ImageError::TemporaryFileNotNamedCorrectly));
@@ -879,10 +845,7 @@ mod tests {
     fn shm_and_resolved_paths_reject_traversal() {
         for bad_shm in [&b"/"[..], b"/..", b"/.", b"/../etc/passwd", b"/a/b"] {
             let cmd = with_payload(b"a=t,f=24,t=s,s=1,v=1", bad_shm);
-            assert_eq!(
-                LoadingImage::init(&cmd, Media::ALL, None, alloc()).unwrap_err(),
-                ImageError::InvalidData
-            );
+            assert_eq!(LoadingImage::init(&cmd, Media::ALL, None, alloc()).unwrap_err(), ImageError::InvalidData);
         }
         let cmd = temp_path_cmd(b't', b"x");
         let (loading, _) = waits(LoadingImage::init(&cmd, Media::ALL, None, alloc()));

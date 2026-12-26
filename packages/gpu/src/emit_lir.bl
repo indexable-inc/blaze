@@ -8,14 +8,14 @@
 use core::fmt;
 
 use blaze_gpu_emit::gpu::{
-    AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, CuteLayoutAnnotation,
-    CuteSwizzleAnnotation, CuteTileAnnotation, EffectMask, GpuBuiltinKind, NodeId, NodeKind,
-    NumericPolicy, RegionKind, ScalarTy, Uniformity, ValId,
+    AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, CuteLayoutAnnotation, CuteSwizzleAnnotation,
+    CuteTileAnnotation, EffectMask, GpuBuiltinKind, NodeId, NodeKind, NumericPolicy, RegionKind, ScalarTy, Uniformity,
+    ValId,
 };
 use blaze_gpu_emit::{
-    AirGpuSafetyCert, GpuAirVerifyError, GpuEmitOpts, GpuSafetyPolicy, MslTargetVersion,
-    PtxEmitOpts, PtxTarget, SpirvModule, SpirvStats, SpirvValidationError, emit_msl, emit_ptx,
-    emit_spirv, emit_wgsl, validate_spirv, verify_module, verify_safe_gpu_air,
+    AirGpuSafetyCert, GpuAirVerifyError, GpuEmitOpts, GpuSafetyPolicy, MslTargetVersion, PtxEmitOpts, PtxTarget,
+    SpirvModule, SpirvStats, SpirvValidationError, emit_msl, emit_ptx, emit_spirv, emit_wgsl, validate_spirv,
+    verify_module, verify_safe_gpu_air,
 };
 use blaze_own::cap::String;
 use blaze_own::{Alloc, DropWith, FixedVec, LinearGuard, replace_linear};
@@ -145,16 +145,11 @@ impl<'a> DropWith<Alloc<'a>> for CompiledGpuKernel {
     }
 }
 
-fn tile_annotation(
-    layout: CuteLayout,
-    elem_bytes: u32,
-) -> Result<CuteTileAnnotation, LowerGpuError> {
+fn tile_annotation(layout: CuteLayout, elem_bytes: u32) -> Result<CuteTileAnnotation, LowerGpuError> {
     let Ok(span) = u32::try_from(layout.span_elems()) else {
         return Err(LowerGpuError::InvalidKernel);
     };
-    let shared_bytes = span
-        .checked_mul(elem_bytes)
-        .ok_or(LowerGpuError::InvalidKernel)?;
+    let shared_bytes = span.checked_mul(elem_bytes).ok_or(LowerGpuError::InvalidKernel)?;
     let mut annotation = CuteLayoutAnnotation { rank: layout.rank, shape: [1; 4], stride: [0; 4] };
     if usize::from(layout.rank) > annotation.shape.len() {
         return Err(LowerGpuError::InvalidKernel);
@@ -167,11 +162,7 @@ fn tile_annotation(
     let swizzle = layout.swizzle;
     Ok(CuteTileAnnotation {
         layout: annotation,
-        swizzle: (!swizzle.is_none()).then_some(CuteSwizzleAnnotation::new(
-            swizzle.bits,
-            swizzle.base,
-            swizzle.shift,
-        )),
+        swizzle: (!swizzle.is_none()).then_some(CuteSwizzleAnnotation::new(swizzle.bits, swizzle.base, swizzle.shift)),
         shared_bytes,
     })
 }
@@ -254,11 +245,7 @@ pub fn lower_bound_kernel_to_gpu_air(
     validate_entry_name(entry_name)?;
     let cfg = kernel.config();
     let target = kernel.target();
-    if cfg.tile_m == 0
-        || cfg.tile_n == 0
-        || cfg.tile_k == 0
-        || cfg.elem_bytes != ScalarTy::F32.byte_width()
-    {
+    if cfg.tile_m == 0 || cfg.tile_n == 0 || cfg.tile_k == 0 || cfg.elem_bytes != ScalarTy::F32.byte_width() {
         return Err(LowerGpuError::InvalidKernel);
     }
 
@@ -275,12 +262,7 @@ pub fn lower_bound_kernel_to_gpu_air(
     // Each X lane stages one element into each operand tile. The K loop reads only these
     // initialized elements. A multidimensional group would stage the same X index twice.
     let [x, y, z] = wg;
-    if y != 1
-        || z != 1
-        || cfg.tile_k > x
-        || x > layout_a.size()
-        || x > layout_b.size()
-    {
+    if y != 1 || z != 1 || cfg.tile_k > x || x > layout_a.size() || x > layout_b.size() {
         return Err(LowerGpuError::InvalidKernel);
     }
     let swizzle_bits = if let Some(swizzle) = tile_a.swizzle {
@@ -298,41 +280,18 @@ pub fn lower_bound_kernel_to_gpu_air(
     let root = m.create_region(
         RegionKind::FuncRoot,
         &[
-            (
-                AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Global },
-                Uniformity::Uniform,
-                EffectMask::PURE,
-            ),
-            (
-                AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Global },
-                Uniformity::Uniform,
-                EffectMask::PURE,
-            ),
-            (
-                AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Global },
-                Uniformity::Uniform,
-                EffectMask::PURE,
-            ),
-            (
-                AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Constant },
-                Uniformity::Uniform,
-                EffectMask::PURE,
-            ),
-            (
-                AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Shared },
-                Uniformity::Uniform,
-                EffectMask::PURE,
-            ),
-            (
-                AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Shared },
-                Uniformity::Uniform,
-                EffectMask::PURE,
-            ),
+            (AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Global }, Uniformity::Uniform, EffectMask::PURE),
+            (AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Global }, Uniformity::Uniform, EffectMask::PURE),
+            (AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Global }, Uniformity::Uniform, EffectMask::PURE),
+            (AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Constant }, Uniformity::Uniform, EffectMask::PURE),
+            (AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Shared }, Uniformity::Uniform, EffectMask::PURE),
+            (AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Shared }, Uniformity::Uniform, EffectMask::PURE),
             (AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE),
         ],
     );
     let [p_a, p_b, p_c, p_dims, sh_a, sh_b, s0] = air_values::<7>(m.region_params(root))?;
-    m.shared_tiles.try_extend_from_slice(&[(sh_a, tile_a), (sh_b, tile_b)])
+    m.shared_tiles
+        .try_extend_from_slice(&[(sh_a, tile_a), (sh_b, tile_b)])
         .map_err(|error| LowerGpuError::Safety(GpuAirVerifyError::ScratchAllocation(error)))?;
 
     // Both verified operand layouts are dense row-major with the same swizzle. The root
@@ -540,8 +499,8 @@ pub fn lower_bound_kernel_to_gpu_air(
     let [acc_next] = air_values::<1>(m.node_outputs(acc_next_n))?;
 
     let mut body_nodes = FixedVec::<NodeId, 7>::new();
-    let Ok(()) = body_nodes
-        .try_extend(read_swizzle_nodes.into_iter().flatten().chain([ld_ka, ld_kb, prod_n, acc_next_n]))
+    let Ok(()) =
+        body_nodes.try_extend(read_swizzle_nodes.into_iter().flatten().chain([ld_ka, ld_kb, prod_n, acc_next_n]))
     else {
         return Err(LowerGpuError::InvalidKernel);
     };
@@ -606,18 +565,15 @@ pub fn lower_bound_kernel_to_gpu_air(
     let [s9] = air_values::<1>(m.node_outputs(st_c))?;
 
     let mut root_nodes = FixedVec::<NodeId, 21>::new();
-    let Ok(()) = root_nodes
-        .try_extend(
-            [gid_n, lid_n]
-                .into_iter()
-                .chain(swizzle.into_iter().flat_map(|(_, nodes)| nodes))
-                .chain(stage_swizzle_nodes.into_iter().flatten())
-                .chain([
-                    c0_n, c1_n, ck_n, czf_n, ld_scale, ld_a, ld_b, st_sh_a, st_sh_b, bar1, for_n,
-                    bar2, scaled_n, st_c,
-                ]),
-        )
-    else {
+    let Ok(()) = root_nodes.try_extend(
+        [gid_n, lid_n]
+            .into_iter()
+            .chain(swizzle.into_iter().flat_map(|(_, nodes)| nodes))
+            .chain(stage_swizzle_nodes.into_iter().flatten())
+            .chain([
+                c0_n, c1_n, ck_n, czf_n, ld_scale, ld_a, ld_b, st_sh_a, st_sh_b, bar1, for_n, bar2, scaled_n, st_c,
+            ]),
+    ) else {
         return Err(LowerGpuError::InvalidKernel);
     };
     m.seal_region(root, root_nodes.as_slice(), &[s9]);
@@ -645,18 +601,12 @@ pub fn compile_bound_kernel_verified(
     entry_name: &'static str,
     target_backend: GpuBackendTarget,
 ) -> Result<CompiledGpuKernel, LowerGpuError> using alloc: Alloc<'_> {
-    let module = LinearGuard::new(
-        lower_bound_kernel_to_gpu_air(kernel, entry_name)?,
-        |m: AirGpuModule| m.drop_with(alloc),
-    );
+    let module =
+        LinearGuard::new(lower_bound_kernel_to_gpu_air(kernel, entry_name)?, |m: AirGpuModule| m.drop_with(alloc));
     let verified = verify_module(&module).map_err(LowerGpuError::Safety)?;
 
-    let policy = GpuSafetyPolicy {
-        max_shared_bytes: kernel.target().shared_mem_bytes,
-        ..GpuSafetyPolicy::default()
-    };
-    let safe =
-        verify_safe_gpu_air(&module, &verified, 0, policy).map_err(LowerGpuError::Safety)?;
+    let policy = GpuSafetyPolicy { max_shared_bytes: kernel.target().shared_mem_bytes, ..GpuSafetyPolicy::default() };
+    let safe = verify_safe_gpu_air(&module, &verified, 0, policy).map_err(LowerGpuError::Safety)?;
     let safety_cert = *safe.cert();
     let wg @ [x, y, z] = kernel.workgroup_size();
     let emit_opts = GpuEmitOpts::new()
@@ -700,8 +650,7 @@ pub fn compile_bound_kernel_verified(
     }
 
     if want_spirv {
-        let spv = emit_spirv(&module, safe.verified(), safe.func_idx(), emit_opts)
-            .map_err(LowerGpuError::Emit)?;
+        let spv = emit_spirv(&module, safe.verified(), safe.func_idx(), emit_opts).map_err(LowerGpuError::Emit)?;
         let stats = validate_spirv(spv.as_words());
         // Give the guard ownership before propagating a validation failure.
         replace_linear(&mut output.spirv, Some(spv)).drop_with(alloc);
@@ -713,10 +662,7 @@ pub fn compile_bound_kernel_verified(
             &module,
             safe.verified(),
             safe.func_idx(),
-            PtxEmitOpts::new()
-                .with_entry_name(entry_name)
-                .with_target(PtxTarget::Sm90a)
-                .with_workgroup_size(x, y, z),
+            PtxEmitOpts::new().with_entry_name(entry_name).with_target(PtxTarget::Sm90a).with_workgroup_size(x, y, z),
         )
         .map_err(LowerGpuError::Emit)?;
         replace_linear(&mut output.ptx, Some(ptx)).drop_with(alloc);

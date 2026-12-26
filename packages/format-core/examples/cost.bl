@@ -186,13 +186,18 @@ struct Names {
 /// `n` identifier-like names over three namespaces, many sharing a common head.
 fn names(n: usize, seed: u64) -> Names {
     const HEADS: [&str; 10] = ["from_", "try_", "into_", "as_", "is_", "with_", "new", "get_", "Block", "u"];
-    const TAILS: [&str; 12] = ["str", "bytes", "number", "hash", "header", "u64", "slice", "Receipt", "inner", "mut", "vec", "len"];
+    const TAILS: [&str; 12] =
+        ["str", "bytes", "number", "hash", "header", "u64", "slice", "Receipt", "inner", "mut", "vec", "len"];
     let mut drawn: Vec<(u8, String)> = (0..usize_to_u64(n))
         .map(|i| {
             let r = mix(seed, i);
             let head = HEADS[index(r % 10)];
             let tail = TAILS[index((r >> 8) % 12)];
-            let name = if (r >> 16) % 3 == 0 { head.trim_end_matches('_').to_string() } else { format!("{head}{tail}{}", (r >> 24) % 7) };
+            let name = if (r >> 16) % 3 == 0 {
+                head.trim_end_matches('_').to_string()
+            } else {
+                format!("{head}{tail}{}", (r >> 24) % 7)
+            };
             let namespace = match u8::try_from((r >> 40) % 3) {
                 Ok(ns) => ns,
                 Err(e) => panic!("namespace exceeds u8: {e}"),
@@ -227,7 +232,8 @@ fn main() {
         // `find_keyed`'s path for a table whose first and last rows share the key's head.
         let new = ns_a_call(&queries, |key| {
             let shared = bytes[..8] == key[..8] && bytes[bytes.len() - 80..bytes.len() - 72] == key[..8];
-            let found = if shared { rows::find_row(&bytes, 80, 8, &key[8..]) } else { rows::find_row(&bytes, 80, 0, key) };
+            let found =
+                if shared { rows::find_row(&bytes, 80, 8, &key[8..]) } else { rows::find_row(&bytes, 80, 0, key) };
             found.unwrap_or(0)
         });
         let blind = ns_a_call(&queries, |key| rows::find_row(&bytes, 80, 0, key).unwrap_or(0));
@@ -244,7 +250,10 @@ fn main() {
         let queries = sought(&keys, 1_000_000, 17);
         let old = ns_a_call(&queries, |key| seek_whole_compare(&bytes, 48, key).unwrap_or(0));
         let new = ns_a_call(&queries, |key| rows::find_row(&bytes, 48, 0, key).unwrap_or(0));
-        println!("  rows {n:>7}: old cmp each probe {old:>6.1} ns, new prefix first {new:>6.1} ns, ratio {:.2}", old / new);
+        println!(
+            "  rows {n:>7}: old cmp each probe {old:>6.1} ns, new prefix first {new:>6.1} ns, ratio {:.2}",
+            old / new
+        );
     }
 
     println!("names: ScopeView::get's probe over a scope's names, bound names sought");
@@ -274,11 +283,20 @@ fn main() {
                 .binary_search_by(|&(row_ns, at, len)| {
                     row_ns.cmp(ns).then_with(|| {
                         let (start, len) = (index(at), index(len));
-                        rows::order_by_prefix(rows::prefix_in(bytes, start, len), &bytes[start..start + len], want, name)
+                        rows::order_by_prefix(
+                            rows::prefix_in(bytes, start, len),
+                            &bytes[start..start + len],
+                            want,
+                            name,
+                        )
                     })
                 })
                 .unwrap_or(0)
         });
-        println!("  bindings {:>5}: old whole names {old:>6.1} ns, new prefix first {new:>6.1} ns, ratio {:.2}", found.len(), old / new);
+        println!(
+            "  bindings {:>5}: old whole names {old:>6.1} ns, new prefix first {new:>6.1} ns, ratio {:.2}",
+            found.len(),
+            old / new
+        );
     }
 }

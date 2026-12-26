@@ -30,10 +30,7 @@
     unsafe,
     reason = "a parallel scatter: jobs write disjoint ranges of one buffer at once (`Parts`), which the `unsafe trait Workers` promises run exactly once each before `run` returns; and a CSR's items set to their length once every place is written"
 )]
-#![expect(
-    unsafe_code,
-    reason = "Workers provide disjoint parallel writes and join before scratch publication"
-)]
+#![expect(unsafe_code, reason = "Workers provide disjoint parallel writes and join before scratch publication")]
 
 // Not yet `#![no_std]`: the scratch of `sort`, `sort_pairs`, `sort_by_key` and the parallel
 // counters are `Vec`s on the global heap (`Vec::new()`, `try_reserve_exact`), the public scratch
@@ -41,8 +38,8 @@
 // buffers first (`catch_unwind`, std's), and the deprecated `set_ambient` keeps its `OnceLock`.
 // Each goes as one port with this crate's thirteen users (wave-1124-sansio, W1 group a's
 // report).
-use core::{ops::Range, panic::AssertUnwindSafe};
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::{ops::Range, panic::AssertUnwindSafe};
 use std::{
     panic::{catch_unwind, resume_unwind},
     sync::OnceLock,
@@ -358,10 +355,7 @@ pub fn sort_by_key<T, K: Key>(items: &mut [T], key: impl FnMut(&T) -> K) {
 
 /// Sorts `items` by `key` stably, calling `key` once per item and pass: for small `Copy` items
 /// whose key is a field or a cheap packing of fields. Deprecated as [`sort`] is.
-pub fn sort_copy_by_key<T: Copy + Send + Sync, K: Key>(
-    items: &mut [T],
-    key: impl Fn(&T) -> K + Sync,
-) {
+pub fn sort_copy_by_key<T: Copy + Send + Sync, K: Key>(items: &mut [T], key: impl Fn(&T) -> K + Sync) {
     if let Err(error) = Radix::AMBIENT.sort_copy_by_key(items, key) {
         panic!("ambient radix sort failed: {error:?}");
     }
@@ -391,11 +385,7 @@ impl Radix<'_> {
     }
 
     /// Cache exactly one key per item.
-    pub fn sort_by_key<T, K: Key>(
-        self,
-        items: &mut [T],
-        mut key: impl FnMut(&T) -> K,
-    ) -> Result<(), RadixError> {
+    pub fn sort_by_key<T, K: Key>(self, items: &mut [T], mut key: impl FnMut(&T) -> K) -> Result<(), RadixError> {
         let n = items.len();
         if n < 2 || core::mem::size_of::<T>() == 0 {
             for item in items.iter() {
@@ -512,10 +502,7 @@ impl Radix<'_> {
 
 // Keep the array out of the caller's frame. Only tuples up to 32 bytes use this path.
 #[inline(never)]
-fn small_cached<T, K: Key>(
-    items: &mut [T],
-    mut key: impl FnMut(&T) -> K,
-) -> Result<(), RadixError> {
+fn small_cached<T, K: Key>(items: &mut [T], mut key: impl FnMut(&T) -> K) -> Result<(), RadixError> {
     let mut small = [(K::ZERO, 0u32); SMALL];
     // sort_by_key checks items.len() <= SMALL before selecting this path.
     let small = small.get_mut(..items.len()).ok_or(RadixError::IncompleteCount)?;
@@ -528,10 +515,7 @@ fn small_cached<T, K: Key>(
 
 /// Stable: an item moves left only past greater keys. Each place is found before anything
 /// moves, so a panicking key leaves a permutation.
-fn insertion<E, K: Key>(
-    items: &mut [E],
-    mut key: impl FnMut(&E) -> K,
-) -> Result<(), RadixError> {
+fn insertion<E, K: Key>(items: &mut [E], mut key: impl FnMut(&E) -> K) -> Result<(), RadixError> {
     for at in 1..items.len() {
         let prefix = items.get_mut(..=at).ok_or(RadixError::IncompleteCount)?;
         let (last, earlier) = prefix.split_last().ok_or(RadixError::IncompleteCount)?;
@@ -546,10 +530,7 @@ fn insertion<E, K: Key>(
 
 /// Puts the item at `order[at].1` at `at`, for each `at`, by following each cycle of the
 /// permutation once; `order`'s indices are spent as it goes (each set to its own place).
-fn permute<T, K, I: Count>(
-    items: &mut [T],
-    order: &mut [(K, I)],
-) -> Result<(), RadixError> {
+fn permute<T, K, I: Count>(items: &mut [T], order: &mut [(K, I)]) -> Result<(), RadixError> {
     for start in 0..items.len() {
         let mut at = start;
         loop {
@@ -707,11 +688,7 @@ fn counters(len: usize) -> Result<Vec<usize>, RadixError> {
     Ok(counts)
 }
 
-fn serial<E: Copy, K: Key>(
-    items: &mut [E],
-    key: &impl Fn(&E) -> K,
-    scratch: &mut Vec<E>,
-) -> Result<(), RadixError> {
+fn serial<E: Copy, K: Key>(items: &mut [E], key: &impl Fn(&E) -> K, scratch: &mut Vec<E>) -> Result<(), RadixError> {
     let n = items.len();
     let Some(all) = survey(items, key) else { return Ok(()) };
     if all.sorted {
@@ -768,8 +745,7 @@ fn passes<E: Copy, K: Key, C: Count>(
     scratch.try_reserve_exact(items.len()).map_err(RadixError::Reserve)?;
     scratch.extend_from_slice(items);
     let (mut src, mut dst) = (&mut *items, scratch.as_mut_slice());
-    for (pass, (starts, &shift)) in counts.chunks_exact_mut(buckets).zip(plan.shifts()).enumerate()
-    {
+    for (pass, (starts, &shift)) in counts.chunks_exact_mut(buckets).zip(plan.shifts()).enumerate() {
         let mut sum = 0;
         for (start, end) in starts.iter_mut().zip(ends.iter_mut()) {
             let count = start.get();
@@ -901,11 +877,8 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
     scratch.clear();
     scratch.try_reserve_exact(n).map_err(RadixError::Reserve)?;
     for (pass, &shift) in plan.shifts().enumerate() {
-        let (src, to) = if pass % 2 == 0 {
-            (&*items, scratch.as_mut_ptr())
-        } else {
-            (scratch.as_slice(), items.as_mut_ptr())
-        };
+        let (src, to) =
+            if pass % 2 == 0 { (&*items, scratch.as_mut_ptr()) } else { (scratch.as_slice(), items.as_mut_ptr()) };
         let to = Parts { at: to, len: n };
         {
             let counts = Parts::new(&mut starts);
@@ -931,8 +904,8 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
         // chunks', so the pass is stable.
         let mut sum = 0;
         for bucket in 0..buckets {
-            for (start, end) in starts.iter_mut().skip(bucket).step_by(buckets)
-                .zip(ends.iter_mut().skip(bucket).step_by(buckets))
+            for (start, end) in
+                starts.iter_mut().skip(bucket).step_by(buckets).zip(ends.iter_mut().skip(bucket).step_by(buckets))
             {
                 let count = *start;
                 *start = sum;

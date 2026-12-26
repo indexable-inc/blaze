@@ -146,23 +146,20 @@ impl TreeFold {
             let old: HashSet<&str> = self.prev.iter().map(|r| r.0.as_str()).collect();
             keys.iter().filter(|k| !old.contains(*k)).map(|k| (*k).to_owned()).collect()
         };
-        let alive = |r: &model::Row| {
-            w.entity_from_id(r.e).is_alive() && !w.entity_from_id(r.e).has(model::Archived::id())
-        };
+        let alive =
+            |r: &model::Row| w.entity_from_id(r.e).is_alive() && !w.entity_from_id(r.e).has(model::Archived::id());
         for r in &self.prev {
             if !still && !keys.contains(r.0.as_str()) && !self.done.contains(&r.0) && alive(&r.2) {
                 self.leaving.entry(r.0.clone()).or_insert_with(|| r.clone());
             }
         }
-        self.leaving
-            .retain(|k, r| !keys.contains(k.as_str()) && !self.done.contains(k) && alive(&r.2));
+        self.leaving.retain(|k, r| !keys.contains(k.as_str()) && !self.done.contains(k) && alive(&r.2));
         self.done.clear();
         let mut out = now;
         // Each leaving row goes back after the row it followed last frame.
         for (i, r) in self.prev.iter().enumerate() {
             if let Some(l) = self.leaving.get(&r.0) {
-                let after =
-                    self.prev.iter().take(i).rev().find_map(|p| out.iter().position(|o| o.0 == p.0));
+                let after = self.prev.iter().take(i).rev().find_map(|p| out.iter().position(|o| o.0 == p.0));
                 let at = after.map_or(0, |a| a + 1);
                 if !out.iter().any(|o| o.0 == l.0) {
                     out.insert(at, l.clone());
@@ -229,9 +226,7 @@ impl App {
         for id in fresh {
             let e = w.entity_from_id(id);
             e.add(FoldRead::id());
-            if let Some(folded) =
-                fold_key(e).and_then(|k| saved.get(&k)).and_then(crate::proto::Value::as_bool)
-            {
+            if let Some(folded) = fold_key(e).and_then(|k| saved.get(&k)).and_then(crate::proto::Value::as_bool) {
                 model::set_folded(w, id, folded);
             }
         }
@@ -325,7 +320,8 @@ mod tests {
         harness_native_ui_motion::install(w);
         world.set(Viewport { w: 400.0, h: 600.0 });
         let dt = 1.0 / 60.0;
-        let column = |axis: FlexAxis, align: Align| Flex { axis, gap: 0.0, align, justify: Justify::Start, wrap: false };
+        let column =
+            |axis: FlexAxis, align: Align| Flex { axis, gap: 0.0, align, justify: Justify::Start, wrap: false };
         let tree = View::root(w, "ui.Column")
             .set(Size { w: Sizing::fixed(240.0), h: Sizing::fixed(400.0) })
             .set(column(FlexAxis::Column, Align::Stretch));
@@ -357,7 +353,10 @@ mod tests {
             world.progress_time(dt);
             let (d, t) = (plate(sel)?, words(sel)?);
             if seen(sel)? {
-                assert!(d.y <= t.y && d.y + d.h >= t.y + t.h, "the pill {d:?} shows without holding its row's words {t:?}");
+                assert!(
+                    d.y <= t.y && d.y + d.h >= t.y + t.h,
+                    "the pill {d:?} shows without holding its row's words {t:?}"
+                );
             }
             Ok(folding)
         };
@@ -387,7 +386,10 @@ mod tests {
         select(run);
         frame(run)?;
         let (d, t) = (plate(run)?, words(run)?);
-        assert!(seen(run)? && d.y <= t.y && d.y + d.h >= t.y + t.h, "the pill is not on the run's row at once: {d:?} {t:?}");
+        assert!(
+            seen(run)? && d.y <= t.y && d.y + d.h >= t.y + t.h,
+            "the pill is not on the run's row at once: {d:?} {t:?}"
+        );
         Ok(())
     }
 }

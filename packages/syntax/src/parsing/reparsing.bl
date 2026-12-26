@@ -24,7 +24,7 @@ use syntax_tree::{FlatTree, Language, Splice, Text};
 use crate::{
     AstNode, SyntaxError,
     SyntaxKind::{
-        self, BLOCK_EXPR, BYTE_STRING, COMMENT, C_STRING, FN, IDENT, INT_NUMBER, MATCH_ARM_LIST,
+        self, BLOCK_EXPR, BYTE_STRING, C_STRING, COMMENT, FN, IDENT, INT_NUMBER, MATCH_ARM_LIST,
         RECORD_EXPR_FIELD_LIST, SOURCE_FILE, STRING, WHITESPACE,
     },
     SyntaxTreeBuilder, TextRange, TextSize, ast,
@@ -65,9 +65,7 @@ pub(crate) fn incremental_reparse_onto(
     if !new_source.starts_with(before) || !new_source.ends_with(after) {
         return None;
     }
-    incremental_reparse(
-        tree, delete, insert, new_source, errors, edition, extensions, verification, outline,
-    )
+    incremental_reparse(tree, delete, insert, new_source, errors, edition, extensions, verification, outline)
 }
 
 /// A script fence may acquire a closing line anywhere, even inside what
@@ -114,9 +112,8 @@ pub(crate) fn incremental_reparse(
     }
     let Ok(end) = TextSize::of(&**tree.source()) else { return None };
     let group = Group::default().following((delete, insert))?;
-    let edit = group.edit(
-        tree, new_source, TextRange::up_to(end), edition, extensions, verification, outline.is_some(),
-    )?;
+    let edit =
+        group.edit(tree, new_source, TextRange::up_to(end), edition, extensions, verification, outline.is_some())?;
     let mut remaining = 4 * (reparse_bytes(tree.source())? + reparse_bytes(new_source)?);
     let mut unit = edit.unit(&mut remaining)?;
     let merged = merge_errors(errors, core::slice::from_mut(&mut unit))?;
@@ -146,9 +143,7 @@ pub(crate) fn reparse_all(
     }
     // raw::spliced has already established ordered, disjoint edits on character
     // boundaries. Both texts fit TextSize.
-    if TextSize::try_from(new_source.len()).is_err()
-        || !local_lexing(tree.text(), new_source)
-    {
+    if TextSize::try_from(new_source.len()).is_err() || !local_lexing(tree.text(), new_source) {
         return None;
     }
     let Ok(end) = TextSize::of(&**tree.source()) else { return None };
@@ -171,14 +166,11 @@ pub(crate) fn reparse_all(
             let after = groups.last().map_or(TextSize::new(0), |it: &Group| it.delete.end());
             let before = edits.get(next).map_or(end, |it| it.0.start());
             let bounds = TextRange::checked_new(after, before)?;
-            let attempt = group.edit(
-                tree, new_source, bounds, edition, extensions, verification, outline.is_some(),
-            )?;
+            let attempt = group.edit(tree, new_source, bounds, edition, extensions, verification, outline.is_some())?;
             let unit = attempt.unit(&mut remaining);
             let reach = attempt.reach.get();
-            remaining = remaining.checked_sub(
-                u64::from(u32::from(reach.len())) + u64::from(u32::from(group.insert.len())),
-            )?;
+            remaining =
+                remaining.checked_sub(u64::from(u32::from(reach.len())) + u64::from(u32::from(group.insert.len())))?;
             if units.last().map_or(false, |it: &Unit| it.reach.end() >= reach.start()) {
                 units.pop();
                 group = groups.pop()?.joined(group);
@@ -303,9 +295,7 @@ pub(crate) fn edit_between(old: &str, new: &str) -> (TextRange, usize) {
     let most = len - prefix;
     let (a_end, b_end) = (a.len(), b.len());
     let mut suffix = 0;
-    while suffix + BIG <= most
-        && a[a_end - suffix - BIG..a_end - suffix] == b[b_end - suffix - BIG..b_end - suffix]
-    {
+    while suffix + BIG <= most && a[a_end - suffix - BIG..a_end - suffix] == b[b_end - suffix - BIG..b_end - suffix] {
         suffix += BIG;
     }
     while suffix + BLOCK <= most
@@ -319,8 +309,7 @@ pub(crate) fn edit_between(old: &str, new: &str) -> (TextRange, usize) {
     while !old.is_char_boundary(a_end - suffix) {
         suffix -= 1;
     }
-    let (Ok(start), Ok(end)) = (TextSize::try_from(prefix), TextSize::try_from(a_end - suffix))
-    else {
+    let (Ok(start), Ok(end)) = (TextSize::try_from(prefix), TextSize::try_from(a_end - suffix)) else {
         panic!("edit range exceeds TextSize");
     };
     let delete = TextRange::new(start, end);
@@ -418,9 +407,9 @@ impl Edit<'_> {
         }
         let new_text = self.new_text(range)?;
         let lexed = LexedStr::new(self.edition, new_text);
-        let contextual =
-            |text: &str| SyntaxKind::from_contextual_keyword(text, self.edition).is_some();
-        if lexed.len() != 1 || lexed.kind(0) != kind
+        let contextual = |text: &str| SyntaxKind::from_contextual_keyword(text, self.edition).is_some();
+        if lexed.len() != 1
+            || lexed.kind(0) != kind
             || (kind == IDENT && (contextual(old_text) || contextual(new_text)))
         {
             return None;
@@ -476,8 +465,7 @@ impl Edit<'_> {
             }
             // A broken delimiter may reject every enclosing block. Charge
             // each candidate, including repeated scans of inserted bytes.
-            let cost = u64::from(u32::from(tree.range(at).len()))
-                + u64::from(u32::from(self.insert.len()));
+            let cost = u64::from(u32::from(tree.range(at).len())) + u64::from(u32::from(self.insert.len()));
             *remaining = (*remaining).checked_sub(cost)?;
             if body {
                 // An eager body may be inside Parser::in_full (e.g. a contract).
@@ -500,17 +488,13 @@ impl Edit<'_> {
         let range = self.new_range(self.tree.range(at))?;
         let text = range.checked_slice(self.new_source)?;
         let lexed = LexedStr::new(self.edition, text);
-        if !braced(&lexed, self.edition)
-            || !self.same_start(at, &lexed, false)
-            || !self.lexes_alone(at, &lexed)
-        {
+        if !braced(&lexed, self.edition) || !self.same_start(at, &lexed, false) || !self.lexes_alone(at, &lexed) {
             return None;
         }
         // clone: a count of the new text, which the node's tree shares
         let mut builder = SyntaxTreeBuilder::sourced_range(self.new_source.clone(), range);
         builder.lazy(BLOCK_EXPR, range.len());
-        let (with, _no_errors) =
-            builder.finish_raw(self.edition, self.extensions, self.verification);
+        let (with, _no_errors) = builder.finish_raw(self.edition, self.extensions, self.verification);
         self.parsed(at, Some(with), lexer_errors(&lexed, TextSize::new(0)).collect())
     }
 
@@ -523,26 +507,14 @@ impl Edit<'_> {
         // variants is its parent's last part.
         let looked_into = matches!(kind, BLOCK_EXPR | RECORD_EXPR_FIELD_LIST | MATCH_ARM_LIST);
         let input = braced_input(&lexed, self.edition)?;
-        if (looked_into && !self.same_start(at, &lexed, false))
-            || !self.lexes_alone(at, &lexed)
-        {
+        if (looked_into && !self.same_start(at, &lexed, false)) || !self.lexes_alone(at, &lexed) {
             return None;
         }
-        let tokens =
-            input.tokens().with_extensions(self.extensions).with_verification(self.verification);
+        let tokens = input.tokens().with_extensions(self.extensions).with_verification(self.verification);
         // clone: a count of the new text, which the node's tree shares
         let source = self.new_source.clone();
-        let (with, errors) = reparse_node(
-            source,
-            range,
-            &lexed,
-            reparser,
-            tokens,
-            !in_full,
-            self.edition,
-            self.extensions,
-            kind,
-        )?;
+        let (with, errors) =
+            reparse_node(source, range, &lexed, reparser, tokens, !in_full, self.edition, self.extensions, kind)?;
         // A block parsed in isolation has lost its enclosing Parser::in_full scope.
         // An old lazy descendant proves this block was in outline mode. Otherwise
         // let the enclosing item decide before introducing the first lazy body.
@@ -593,8 +565,7 @@ impl Edit<'_> {
         // `lexes_alone` showed the lexer ends a token where the item ends.
         let ahead = LexedStr::new(self.edition, tree.source().get(usize::from(range.end())..ahead)?);
         let input = lexed.to_input_followed_by(&ahead, self.edition);
-        let tokens =
-            input.tokens().with_extensions(self.extensions).with_verification(self.verification);
+        let tokens = input.tokens().with_extensions(self.extensions).with_verification(self.verification);
         let output = match in_full {
             true => Reparser::top_level_item().parse(tokens),
             false => Reparser::top_level_item().parse_outline(tokens),
@@ -607,8 +578,7 @@ impl Edit<'_> {
         // text) is entered past the trivia after the item in the file, and takes them.
         let enters_after_tokens = output.steps().fold(false, |entered, step| match step {
             OutlineStep::Step(Step::Enter { .. }) => true,
-            OutlineStep::Step(Step::Token { .. } | Step::FloatSplit { .. })
-            | OutlineStep::Lazy { .. } => false,
+            OutlineStep::Step(Step::Token { .. } | Step::FloatSplit { .. }) | OutlineStep::Lazy { .. } => false,
             OutlineStep::Step(Step::Exit | Step::Error { .. }) => entered,
         });
         if enters_after_tokens {
@@ -616,9 +586,8 @@ impl Edit<'_> {
         }
         // clone: a count of the new text, which the node's tree shares
         let source = self.new_source.clone();
-        let (with, errors) = build_node(
-            source, new, &lexed, &output, self.edition, self.extensions, self.verification, kind,
-        )?;
+        let (with, errors) =
+            build_node(source, new, &lexed, &output, self.edition, self.extensions, self.verification, kind)?;
         self.parsed(at, Some(with), errors)
     }
 
@@ -630,10 +599,8 @@ impl Edit<'_> {
         let range = self.tree.range(at);
         let edit = usize::from(self.delete.start() - range.start());
         let last = (0..new.len()).filter(|&it| !new.kind(it).is_trivia()).nth(LOOKAHEAD - 1);
-        let unchanged =
-            last.map_or(false, |i| i + 2 < new.len() && new.text_range(i + 2).end <= edit);
-        let check_trivia =
-            item && (new.kind(0).is_trivia() || self.tree.source()[range].starts_with('/'));
+        let unchanged = last.map_or(false, |i| i + 2 < new.len() && new.text_range(i + 2).end <= edit);
+        let check_trivia = item && (new.kind(0).is_trivia() || self.tree.source()[range].starts_with('/'));
         if unchanged && !check_trivia {
             return true;
         }
@@ -650,25 +617,24 @@ impl Edit<'_> {
     fn lexes_alone(&self, at: u32, new: &LexedStr<'_>) -> bool {
         let (tree, source) = (self.tree, self.tree.source());
         let range = tree.range(at);
-        let bound =
-            |it: &u32| !matches!(self.kind(*it), INT_NUMBER | SyntaxKind::DOT | SyntaxKind::POUND | SyntaxKind::MINUS | WHITESPACE);
+        let bound = |it: &u32| {
+            !matches!(self.kind(*it), INT_NUMBER | SyntaxKind::DOT | SyntaxKind::POUND | SyntaxKind::MINUS | WHITESPACE)
+        };
         // A lazy node bounds at its last token, a `}`, or its first, a `{`: its body is not
         // lexed again.
-        let before = (0..at).rev().filter(|&it| self.is_leaf(it)).find(bound).map_or(
-            TextSize::new(0),
-            |it| match tree.is_lazy(it) {
-                true => tree.range(it).end() - TextSize::new(1),
-                false => tree.range(it).start(),
-            },
-        );
+        let before = (0..at).rev().filter(|&it| self.is_leaf(it)).find(bound).map_or(TextSize::new(0), |it| match tree
+            .is_lazy(it)
+        {
+            true => tree.range(it).end() - TextSize::new(1),
+            false => tree.range(it).start(),
+        });
         let Ok(end) = TextSize::of(&**source) else { return false };
-        let after = (tree.end(at)..tree.len()).filter(|&it| self.is_leaf(it)).find(bound).map_or(
-            end,
-            |it| match tree.is_lazy(it) {
-                true => tree.range(it).start() + TextSize::new(1),
-                false => tree.range(it).end(),
-            },
-        );
+        let after = (tree.end(at)..tree.len()).filter(|&it| self.is_leaf(it)).find(bound).map_or(end, |it| match tree
+            .is_lazy(it)
+        {
+            true => tree.range(it).start() + TextSize::new(1),
+            false => tree.range(it).end(),
+        });
         let context = TextRange::new(before, after);
         self.reads(context);
         let Some(joint) = self.new_text(context) else { return false };
@@ -701,16 +667,12 @@ impl Edit<'_> {
     }
 }
 
-fn token_signatures<'a>(
-    lexed: &'a LexedStr<'_>,
-) -> impl Iterator<Item = (SyntaxKind, usize)> + 'a {
+fn token_signatures<'a>(lexed: &'a LexedStr<'_>) -> impl Iterator<Item = (SyntaxKind, usize)> + 'a {
     (0..lexed.len()).map(move |it| (lexed.kind(it), lexed.text_len(it)))
 }
 
 /// The first [`LOOKAHEAD`] tokens of `lexed` that are not trivia.
-fn first_tokens<'a>(
-    lexed: &'a LexedStr<'_>,
-) -> impl Iterator<Item = (SyntaxKind, &'a str, bool)> + 'a {
+fn first_tokens<'a>(lexed: &'a LexedStr<'_>) -> impl Iterator<Item = (SyntaxKind, &'a str, bool)> + 'a {
     (0..lexed.len())
         .filter(move |&it| !lexed.kind(it).is_trivia())
         .take(LOOKAHEAD)
@@ -722,12 +684,8 @@ fn first_tokens<'a>(
 }
 
 /// Comment style and whitespace both determine attachment to the following item.
-fn leading_trivia<'a>(
-    lexed: &'a LexedStr<'_>,
-) -> impl Iterator<Item = (SyntaxKind, &'a str)> + 'a {
-    (0..lexed.len())
-        .take_while(move |&it| lexed.kind(it).is_trivia())
-        .map(move |it| (lexed.kind(it), lexed.text(it)))
+fn leading_trivia<'a>(lexed: &'a LexedStr<'_>) -> impl Iterator<Item = (SyntaxKind, &'a str)> + 'a {
+    (0..lexed.len()).take_while(move |&it| lexed.kind(it).is_trivia()).map(move |it| (lexed.kind(it), lexed.text(it)))
 }
 
 /// Whether `lexed` is a `{ ... }` that parses to its last `}`: its braces balance and it holds
@@ -803,23 +761,17 @@ fn covering(tree: &FlatTree, range: TextRange) -> Option<u32> {
 /// unit runs to), which its new errors have again, or its neighbour's, and its place can't tell
 /// which. A token's unit makes no empty error (a lexer error spans its token), so one at its
 /// edge is the parse around it (`let x = foo + bar` missing its `;` after `bar`), and kept.
-fn merge_errors(
-    old_errors: impl IntoIterator<Item = SyntaxError>,
-    units: &mut [Unit],
-) -> Option<Vec<SyntaxError>> {
+fn merge_errors(old_errors: impl IntoIterator<Item = SyntaxError>, units: &mut [Unit]) -> Option<Vec<SyntaxError>> {
     let mut res = Vec::new();
     for old_err in old_errors {
         let range = old_err.range();
         let before = units.partition_point(|it| it.range.end() <= range.start());
         let at_edge = |unit: Option<&Unit>| {
             unit.map_or(false, |it| {
-                it.with.is_some()
-                    && (it.range.start() == range.start() || it.range.end() == range.start())
+                it.with.is_some() && (it.range.start() == range.start() || it.range.end() == range.start())
             })
         };
-        if range.is_empty()
-            && (at_edge(units.get(before)) || at_edge(before.checked_sub(1).map(|it| &units[it])))
-        {
+        if range.is_empty() && (at_edge(units.get(before)) || at_edge(before.checked_sub(1).map(|it| &units[it]))) {
             return None;
         }
         if let Some(unit) = units.get(before).filter(|it| it.range.start() < range.end()) {
@@ -854,11 +806,11 @@ fn merge_errors(
 mod tests {
     use core::ops::Range;
 
+    use blaze_fixture_range::extract_range;
     use blaze_ids::rng::SplitMix64;
+    use blaze_snapshot::assert_eq_text;
     use parser::{Edition, Extensions, VerificationEnabled};
     use syntax_tree::Text;
-    use blaze_snapshot::assert_eq_text;
-    use blaze_fixture_range::extract_range;
 
     use super::{edit_between, incremental_reparse};
     use crate::{AstNode, Parse, SourceFile, TextRange, TextSize, Tree, tests::rust_files_under};
@@ -912,10 +864,7 @@ mod tests {
             tree.lazies().map(|it| tree.range(it)).collect::<Vec<_>>()
         };
         assert_eq!(lazies(reparsed), lazies(parsed), "different lazy nodes");
-        assert_eq_text!(
-            &format!("{:#?}", parsed.tree().syntax()),
-            &format!("{:#?}", reparsed.tree().syntax()),
-        );
+        assert_eq_text!(&format!("{:#?}", parsed.tree().syntax()), &format!("{:#?}", reparsed.tree().syntax()),);
         let errors = |parse: &Parse<SourceFile>| {
             let mut errors: Vec<_> = parse
                 .errors_with_bodies()
@@ -934,8 +883,7 @@ mod tests {
     fn large(parse: &Parse<SourceFile>) -> impl Iterator<Item = u32> + '_ {
         let tree = parse.syntax_tree().flat();
         (0..tree.len()).filter(move |&it| {
-            !tree.is_token(it)
-                && (tree.end(it) - it >= 64 || tree.range(it).len() >= TextSize::new(1024))
+            !tree.is_token(it) && (tree.end(it) - it >= 64 || tree.range(it).len() >= TextSize::new(1024))
         })
     }
 
@@ -1187,9 +1135,14 @@ enum Foo {
     #[test]
     fn reparse_keeps_contract_functions_eager() -> Result<(), crate::EditError> {
         let edition = Edition::CURRENT;
-        let parse = |text: &str| SourceFile::parse_outline_with_verification(
-            text, edition, Extensions::ALL_BLAZE, VerificationEnabled::Enabled,
-        );
+        let parse = |text: &str| {
+            SourceFile::parse_outline_with_verification(
+                text,
+                edition,
+                Extensions::ALL_BLAZE,
+                VerificationEnabled::Enabled,
+            )
+        };
         let (range, text) = extract_range("fn f() requires ({ fn g() { let y = $01$0; } true }) {}");
         let edited = parse(&text).reparse(range, ".Some(2)", edition)?;
         let fresh = parse("fn f() requires ({ fn g() { let y = .Some(2); } true }) {}");
@@ -1235,46 +1188,9 @@ enum Foo {
     }
 
     const INSERTS: &[&str] = &[
-        "",
-        " ",
-        "\n",
-        "\n\n",
-        "{",
-        "}",
-        "(",
-        ")",
-        "[",
-        "]",
-        ";",
-        ",",
-        "x",
-        "_",
-        "#",
-        "#[a]",
-        "<",
-        ">",
-        "1.0",
-        ".0",
-        "0",
-        "\"",
-        "'",
-        "r#",
-        "//",
-        "/// d\n",
-        "/*",
-        "*/",
-        "let x = 1;",
-        "fn f() {}",
-        "fn g() { 1 }",
-        "impl S {}",
-        "struct S { a: u8 }",
-        "mod m {}",
-        "=>",
-        "::",
-        "unsafe",
-        "async",
-        "union",
-        "macro_rules! m {}",
+        "", " ", "\n", "\n\n", "{", "}", "(", ")", "[", "]", ";", ",", "x", "_", "#", "#[a]", "<", ">", "1.0", ".0",
+        "0", "\"", "'", "r#", "//", "/// d\n", "/*", "*/", "let x = 1;", "fn f() {}", "fn g() { 1 }", "impl S {}",
+        "struct S { a: u8 }", "mod m {}", "=>", "::", "unsafe", "async", "union", "macro_rules! m {}",
     ];
 
     /// Random edits of real files, each reparse the parse of the edited text: in full and as an
@@ -1316,8 +1232,7 @@ enum Foo {
                     let Ok(reparsed) = outline.reparse(delete, &insert, Edition::CURRENT) else {
                         panic!("outline rejected random edit");
                     };
-                    let parsed =
-                        SourceFile::parse_outline(Text::from(after.as_str()), Edition::CURRENT);
+                    let parsed = SourceFile::parse_outline(Text::from(after.as_str()), Edition::CURRENT);
                     check_same(&reparsed, &parsed);
                 };
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).is_err() {
@@ -1389,8 +1304,7 @@ enum Foo {
             hash_large(&full);
             hash_large(&outline);
             for count in 1..8 {
-                let mut owned: Vec<(TextRange, String)> =
-                    (0..count).map(|_| random_edit(&mut rng, &text)).collect();
+                let mut owned: Vec<(TextRange, String)> = (0..count).map(|_| random_edit(&mut rng, &text)).collect();
                 owned.sort_by_key(|it| (it.0.start(), it.0.end()));
                 let mut end = TextSize::new(0);
                 owned.retain(|it| {
@@ -1425,10 +1339,7 @@ enum Foo {
                         };
                         check_same(&at_once, &parsed);
                         check_same(&at_once, &one_by_one);
-                        assert!(
-                            at_once.syntax_tree().flat() == one_by_one.syntax_tree().flat(),
-                            "the same tree"
-                        );
+                        assert!(at_once.syntax_tree().flat() == one_by_one.syntax_tree().flat(), "the same tree");
                     }
                 };
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).is_err() {
@@ -1460,10 +1371,7 @@ enum Foo {
         let before = "// comment\r\nfn f() {}";
         let after = "// comment\r\n\r\nfn f() {}";
         let parse = SourceFile::parse(before, Edition::CURRENT);
-        check_same(
-            &parse.reparse_to(after, Edition::CURRENT),
-            &SourceFile::parse(after, Edition::CURRENT),
-        );
+        check_same(&parse.reparse_to(after, Edition::CURRENT), &SourceFile::parse(after, Edition::CURRENT));
     }
 
     /// The edit between two texts is the one that makes the first the second, at character
@@ -1482,23 +1390,16 @@ enum Foo {
             ("é", "è"),
             ("ü", "u"),
         ];
-        let mut all: Vec<(String, String)> =
-            cases.iter().map(|&(a, b)| (a.to_owned(), b.to_owned())).collect();
+        let mut all: Vec<(String, String)> = cases.iter().map(|&(a, b)| (a.to_owned(), b.to_owned())).collect();
         all.push((format!("{long}a{long}"), format!("{long}bb{long}")));
         let huge = "y".repeat(9000);
         all.push((format!("{huge}a{huge}"), format!("{huge}bb{huge}")));
         all.push((format!("{huge}é{long}"), format!("{huge}è{long}")));
         for (old, new) in &all {
             let (old, new) = (old.as_str(), new.as_str());
-            let (delete, insert) =
-                blaze_alloc_count::assert_at_most(0, "finding an edit", || edit_between(old, new));
+            let (delete, insert) = blaze_alloc_count::assert_at_most(0, "finding an edit", || edit_between(old, new));
             let start = usize::from(delete.start());
-            let made = format!(
-                "{}{}{}",
-                &old[..start],
-                &new[start..start + insert],
-                &old[usize::from(delete.end())..]
-            );
+            let made = format!("{}{}{}", &old[..start], &new[start..start + insert], &old[usize::from(delete.end())..]);
             assert_eq!(made, new, "{old:?} to {new:?}");
             let suffix = old.len() - usize::from(delete.end());
             assert_eq!(new.len() - suffix - start, insert);
@@ -1507,8 +1408,7 @@ enum Foo {
             if let (Some(a), Some(b)) = (deleted.chars().next(), inserted.chars().next()) {
                 assert_ne!(a, b, "{old:?} to {new:?}: a shared start");
             }
-            if let (Some(a), Some(b)) = (deleted.chars().next_back(), inserted.chars().next_back())
-            {
+            if let (Some(a), Some(b)) = (deleted.chars().next_back(), inserted.chars().next_back()) {
                 assert_ne!(a, b, "{old:?} to {new:?}: a shared end");
             }
         }
@@ -1559,9 +1459,8 @@ enum Foo {
         for (after, budget, what) in edits {
             let after = Text::from(after);
             let cold = parse.reparse_to(after.clone(), Edition::CURRENT);
-            let warm = blaze_alloc_count::assert_at_most(budget, what, || {
-                parse.reparse_to(after.clone(), Edition::CURRENT)
-            });
+            let warm =
+                blaze_alloc_count::assert_at_most(budget, what, || parse.reparse_to(after.clone(), Edition::CURRENT));
             let whole = SourceFile::parse(&after, Edition::CURRENT);
             let shown = format!("{:#?}", warm.tree().syntax());
             assert_eq!(shown, format!("{:#?}", cold.tree().syntax()));

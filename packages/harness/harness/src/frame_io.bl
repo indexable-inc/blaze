@@ -1,14 +1,14 @@
 //! Waiting driver for [`harness_proto::frame`]. Each write flushes before returning.
 
+use blaze_tasks::scope::wait;
 use std::io;
 use std::time::Instant;
-use blaze_tasks::scope::wait;
 
-use harness_proto::frame::{self, HEAD};
 use blaze_tasks::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use harness_proto::frame::{self, HEAD};
 
-use blaze_own::{DropWith, cap::Vec, replace_linear};
 use crate::proto::H;
+use blaze_own::{DropWith, cap::Vec, replace_linear};
 
 /// A frame can cross threads or be cancelled during a read. Keep the shared grant
 /// for teardown and borrow its local form only while growing or freeing the bytes.
@@ -36,7 +36,11 @@ impl Drop for Payload {
 /// The writer's, or `InvalidInput` if the payload exceeds the frame limit.
 pub fn write<W: AsyncWrite>(w: &mut W, t: u8, payload: &[u8], alloc: H) -> io::Result<()> {
     let bytes = frame::frame(t, payload, alloc).map_err(|e| {
-        let kind = if matches!(e, frame::FrameError::Allocation(_)) { io::ErrorKind::OutOfMemory } else { io::ErrorKind::InvalidInput };
+        let kind = if matches!(e, frame::FrameError::Allocation(_)) {
+            io::ErrorKind::OutOfMemory
+        } else {
+            io::ErrorKind::InvalidInput
+        };
         io::Error::new(kind, e)
     })?;
     write_frames(w, bytes.as_slice())
@@ -56,7 +60,8 @@ fn part<R: AsyncRead>(r: &mut R, buf: &mut [u8], until: Option<Instant>) -> io::
     match until {
         None => wait(read).map_err(io::Error::other)?,
         Some(end) => wait(blaze_tasks::time::timeout(end.saturating_duration_since(Instant::now()), read))
-            .map_err(io::Error::other)?.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
+            .map_err(io::Error::other)?
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
     }
 }
 
@@ -97,19 +102,27 @@ pub fn read_until<R: AsyncRead>(r: &mut R, alloc: H, until: Option<Instant>) -> 
     if n == 0 {
         return Ok(None);
     }
-    let rest = h.get_mut(n..).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid frame header read length"))?;
+    let rest =
+        h.get_mut(n..).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid frame header read length"))?;
     read_exact_retry(r, rest, until)?;
     let (t, len) = frame::check(&h).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     // A peer can send a valid header and then stall. Grow only as the body arrives.
     let mut payload = Payload { bytes: Vec::new(), alloc };
     while payload.bytes.len() < len {
         let start = payload.bytes.len();
-        let remaining = len.checked_sub(start).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame length underflow"))?;
+        let remaining =
+            len.checked_sub(start).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame length underflow"))?;
         let chunk = remaining.min(64 * 1024);
-        let next_len = start.checked_add(chunk).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame length overflow"))?;
+        let next_len = start
+            .checked_add(chunk)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame length overflow"))?;
         with alloc = alloc.local() { payload.bytes.try_resize(next_len, 0) }
             .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
-        let body = payload.bytes.as_mut_slice().get_mut(start..).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid frame payload offset"))?;
+        let body = payload
+            .bytes
+            .as_mut_slice()
+            .get_mut(start..)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid frame payload offset"))?;
         read_exact_retry(r, body, until)?;
     }
     Ok(Some((t, payload)))
@@ -118,10 +131,10 @@ pub fn read_until<R: AsyncRead>(r: &mut R, alloc: H, until: Option<Instant>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::{Body, Bytes, Event};
+    use blaze_tasks::io::ReadBuf;
     use core::task::{Context, Poll};
     use harness_proto::frame::{MAX_FRAME, T_CBOR, T_DATA};
-    use blaze_tasks::io::ReadBuf;
-    use crate::proto::{Body, Bytes, Event};
 
     /// The peer accepts exactly a prefix of a batch of frames, then closes its socket.
     struct Disconnect {

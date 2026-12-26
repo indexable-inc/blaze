@@ -120,7 +120,12 @@ impl Folder {
 
     /// Gives `each` every entry with the facts about it, and `.` and `..` never. Each entry comes once.
     #[cfg(target_os = "macos")]
-    pub fn each(self, clock: Clock, room: &mut [u8], mut each: impl FnMut(&[u8], Result<Facts>) -> Result<()>) -> Result<()> {
+    pub fn each(
+        self,
+        clock: Clock,
+        room: &mut [u8],
+        mut each: impl FnMut(&[u8], Result<Facts>) -> Result<()>,
+    ) -> Result<()> {
         let time = match clock {
             .Written => proc::ATTR_CMN_MODTIME,
             .Changed => proc::ATTR_CMN_CHGTIME,
@@ -140,9 +145,9 @@ impl Folder {
             for _ in 0..count {
                 let len = rest.first_chunk().map_or(0, |len| u32::from_ne_bytes(*len) as usize);
                 let entry = rest.split_at_checked(len);
-                let Some((name, known, after)) = entry.and_then(|(entry, after)| {
-                    packed(entry, wanted).map(|(name, known)| (name, known, after))
-                }) else {
+                let Some((name, known, after)) =
+                    entry.and_then(|(entry, after)| packed(entry, wanted).map(|(name, known)| (name, known, after)))
+                else {
                     return Err(Error::other("the system gave an entry that cannot be read"));
                 };
                 rest = after;
@@ -158,7 +163,12 @@ impl Folder {
 
     /// Gives `each` every entry with the facts about it, and `.` and `..` never. Each entry comes once.
     #[cfg(target_os = "linux")]
-    pub fn each(self, clock: Clock, room: &mut [u8], mut each: impl FnMut(&[u8], Result<Facts>) -> Result<()>) -> Result<()> {
+    pub fn each(
+        self,
+        clock: Clock,
+        room: &mut [u8],
+        mut each: impl FnMut(&[u8], Result<Facts>) -> Result<()>,
+    ) -> Result<()> {
         loop {
             let mut any = false;
             for entry in sys::linux::getdents64(self.file.fd(), mut room).map_err(|errno| failed(errno))? {

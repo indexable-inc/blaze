@@ -5,16 +5,12 @@ mod frame;
 mod storage;
 
 pub use codec::{Borrowed, Codec, Encode, Owned, RowType, row_type};
-pub use storage::{Disk, Storage};
 use frame::{invalid, parse, seal};
 use std::io::{Error, ErrorKind, Result};
 use std::marker::PhantomData;
+pub use storage::{Disk, Storage};
 
-pub type Channel<T, S = Disk>(
-    store: S,
-    key: String,
-    row: PhantomData<T>,
-)
+pub type Channel<T, S = Disk>(store: S, key: String, row: PhantomData<T>)
 
 fn next(n: u64) -> Result<u64> {
     n.checked_add(1).ok_or_else(invalid)
@@ -32,7 +28,9 @@ fn last(store: &impl Storage, key: &str) -> Result<u64> {
     let mut high = 1u64;
     while store.exists(&row_key(key, high))? {
         low = high;
-        if high == u64::MAX { return Ok(high); }
+        if high == u64::MAX {
+            return Ok(high);
+        }
         high = high.saturating_mul(2);
     }
     while high - low > 1 {
@@ -104,10 +102,7 @@ impl<T: Codec, S: Storage> Channel<T, S> {
     }
 }
 
-pub type Reader<'a, T, S>(
-    channel: &'a Channel<T, S>,
-    key: String,
-)
+pub type Reader<'a, T, S>(channel: &'a Channel<T, S>, key: String)
 
 impl<T: Codec, S: Storage> Reader<'_, T, S> {
     /// Acknowledge exactly one delivery on callback success. Concurrent
@@ -147,11 +142,7 @@ fn shape_at(store: &impl Storage, key: &str) -> Result<Option<String>> {
     Ok(Some(schema_text(&bytes)?.to_string()))
 }
 
-pub type ChannelInfo(
-    pub name: String,
-    pub shape: String,
-    pub rows: u64,
-)
+pub type ChannelInfo(pub name: String, pub shape: String, pub rows: u64)
 
 impl Disk {
     pub fn channels(self) -> Result<Vec<ChannelInfo>> {

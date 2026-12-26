@@ -24,12 +24,15 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{Alloc, DropWith, Erased, cap, replace_linear};
 use crate::{GuardedVec, guard_vec};
+use blaze_own::{Alloc, DropWith, Erased, cap, replace_linear};
 
 use crate::{
     Block, Func, Op, Scalar, Ty, Value, View,
-    coroutine::{CoroutineError, OwnedLayout, Panics, Plant, Saved, Shape, Split, StateLayout, SuspendPointId, index_word, reach, successors, try_filled, try_scratch_vec},
+    coroutine::{
+        CoroutineError, OwnedLayout, Panics, Plant, Saved, Shape, Split, StateLayout, SuspendPointId, index_word,
+        reach, successors, try_filled, try_scratch_vec,
+    },
     func::{NONE, SlotId},
 };
 
@@ -111,34 +114,28 @@ impl fmt::Display for DurableViolation {
                 f,
                 "durable frame contains pinned stack slot {slot} at offset {offset} ({size} bytes): cannot relocate across scale-to-zero"
             ),
-            DurableViolation::RawPointerAcrossSuspend { value, offset, ty } => write!(
-                f,
-                "durable frame spills raw pointer {value} ({ty}) at offset {offset} across suspend boundary"
-            ),
+            DurableViolation::RawPointerAcrossSuspend { value, offset, ty } => {
+                write!(f, "durable frame spills raw pointer {value} ({ty}) at offset {offset} across suspend boundary")
+            }
             DurableViolation::OpaqueHandleAcrossSuspend { value, offset, ty } => write!(
                 f,
                 "durable frame spills non-serializable opaque handle {value} ({ty}) at offset {offset} across suspend boundary"
             ),
-            DurableViolation::EphemeralHandleAcrossSuspend { count } => write!(
-                f,
-                "durable frame carries {count} ephemeral Handle<'io, K> value(s) across suspend boundary"
-            ),
-            DurableViolation::MissingSuspendPointId { point } => write!(
-                f,
-                "suspend point {point} is missing its deterministic SuspendPointId stamp"
-            ),
-            DurableViolation::ExtraSuspendPointId { point } => write!(
-                f,
-                "unexpected SuspendPointId stamp at ordinal {point}"
-            ),
-            DurableViolation::MismatchedSuspendPointId { point, expected, actual } => write!(
-                f,
-                "suspend point {point} has stamp {actual}, expected {expected}"
-            ),
-            DurableViolation::DuplicateSuspendPointId { point, id } => write!(
-                f,
-                "suspend point {point} shares duplicate SuspendPointId {id}"
-            ),
+            DurableViolation::EphemeralHandleAcrossSuspend { count } => {
+                write!(f, "durable frame carries {count} ephemeral Handle<'io, K> value(s) across suspend boundary")
+            }
+            DurableViolation::MissingSuspendPointId { point } => {
+                write!(f, "suspend point {point} is missing its deterministic SuspendPointId stamp")
+            }
+            DurableViolation::ExtraSuspendPointId { point } => {
+                write!(f, "unexpected SuspendPointId stamp at ordinal {point}")
+            }
+            DurableViolation::MismatchedSuspendPointId { point, expected, actual } => {
+                write!(f, "suspend point {point} has stamp {actual}, expected {expected}")
+            }
+            DurableViolation::DuplicateSuspendPointId { point, id } => {
+                write!(f, "suspend point {point} shares duplicate SuspendPointId {id}")
+            }
         }
     }
 }
@@ -147,10 +144,7 @@ impl core::error::Error for DurableViolation {}
 
 /// Verifies that `layout` contains zero pinned stack slots, zero raw/ephemeral pointer SSA
 /// values, and unique [`SuspendPointId`] stamps for every reachable suspend point.
-pub fn check_durable_frame(
-    layout: &StateLayout,
-    alloc: Alloc<'_>,
-) -> Result<DurableFrameProof, DurableViolation> {
+pub fn check_durable_frame(layout: &StateLayout, alloc: Alloc<'_>) -> Result<DurableFrameProof, DurableViolation> {
     check_durable_frame_with_handles(layout, 0, alloc)
 }
 
@@ -162,26 +156,16 @@ pub fn check_durable_frame_with_handles(
     alloc: Alloc<'_>,
 ) -> Result<DurableFrameProof, DurableViolation> {
     if ephemeral_handles_across_suspend != 0 {
-        return Err(DurableViolation::EphemeralHandleAcrossSuspend {
-            count: ephemeral_handles_across_suspend,
-        });
+        return Err(DurableViolation::EphemeralHandleAcrossSuspend { count: ephemeral_handles_across_suspend });
     }
     for field in layout.fields.iter() {
         match field.what {
             Saved::Slot(slot) => {
-                return Err(DurableViolation::PinnedSlotInState {
-                    slot,
-                    offset: field.offset,
-                    size: field.size,
-                });
+                return Err(DurableViolation::PinnedSlotInState { slot, offset: field.offset, size: field.size });
             }
             Saved::Value(value) => {
                 if field.ty.is_ptr() {
-                    return Err(DurableViolation::RawPointerAcrossSuspend {
-                        value,
-                        offset: field.offset,
-                        ty: field.ty,
-                    });
+                    return Err(DurableViolation::RawPointerAcrossSuspend { value, offset: field.offset, ty: field.ty });
                 }
                 if matches!(field.ty.elem(), Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas) {
                     return Err(DurableViolation::OpaqueHandleAcrossSuspend {
@@ -381,9 +365,7 @@ impl DropWith<Alloc<'_>> for MachineGraphSummary {
 impl MachineGraphSummary {
     /// Returns `true` if suspend point `point` has a reachable `Cancel` transition edge.
     pub fn has_cancel_edge(&self, point: u32) -> bool {
-        self.edges
-            .iter()
-            .any(|e| e.from_point == Some(point) && e.kind == MachineEdgeKind::Cancel)
+        self.edges.iter().any(|e| e.from_point == Some(point) && e.kind == MachineEdgeKind::Cancel)
     }
 
     /// Returns `true` if any reachable state in the machine transitions to `Return`.
@@ -469,19 +451,8 @@ pub fn split_machine_bounded<A: Allocator + Copy>(
         return Ok(split);
     };
     if split.layout().size > max && plant != MachinePlant::SkipStateSizeCheck {
-        let largest_field_size = split
-            .layout()
-            .fields
-            .iter()
-            .map(|f| f.size)
-            .max()
-            .unwrap_or(0)
-            .max(shape.prefix_size);
-        return Err(MachineError::StateSizeExceeded {
-            actual: split.layout().size,
-            max,
-            largest_field_size,
-        });
+        let largest_field_size = split.layout().fields.iter().map(|f| f.size).max().unwrap_or(0).max(shape.prefix_size);
+        return Err(MachineError::StateSizeExceeded { actual: split.layout().size, max, largest_field_size });
     }
     Ok(split)
 }
@@ -526,19 +497,12 @@ pub fn split_machine_with_plant<A: Allocator + Copy>(
     // 3. Reuse coroutine.bl for SSA splitting, slot packing, unwind poisoning, and LIR output
     //    verification.
     let coro_plant = match plant {
-        MachinePlant::None
-        | MachinePlant::AllowEscapedSlotAddr
-        | MachinePlant::SkipStateSizeCheck => Plant::None,
+        MachinePlant::None | MachinePlant::AllowEscapedSlotAddr | MachinePlant::SkipStateSizeCheck => Plant::None,
         MachinePlant::SkipTagStore => Plant::TagAfterReturn,
         MachinePlant::WrongResumeTarget => Plant::ResumeNext,
     };
-    let split = crate::coroutine::split_planted_with(
-        body,
-        shape.to_coroutine_shape(),
-        Panics::NONE,
-        coro_plant,
-        alloc,
-    )?;
+    let split =
+        crate::coroutine::split_planted_with(body, shape.to_coroutine_shape(), Panics::NONE, coro_plant, alloc)?;
 
     // Reject any dead Op::Suspend whose resume block is unreachable from entry.
     let roots = suspends.len().checked_add(1).ok_or(CoroutineError::TooLarge)?;
@@ -848,12 +812,11 @@ fn check_no_slot_addr_ssa_crossing<'s>(
             let mut result = Ok(());
             view.try_each_value(at, |val| {
                 let v_idx = crate::index(val);
-                if result.is_ok() && view.op(v_idx) == Op::SlotAddr
-                    && block_of.get(v_idx).copied() != Some(b_u32)
-                {
+                if result.is_ok() && view.op(v_idx) == Op::SlotAddr && block_of.get(v_idx).copied() != Some(b_u32) {
                     result = uses.try_push((val, b_u32)).map_err(|e| CoroutineError::Allocation(e.why));
                 }
-            }).ok_or(CoroutineError::TooLarge)?;
+            })
+            .ok_or(CoroutineError::TooLarge)?;
             result?;
         }
     }
@@ -974,9 +937,7 @@ fn walk_edges(
                     None
                 }
             }
-            Path::Cancel => {
-                (view.op(term) == Op::Cancelled).then_some((MachineEdgeKind::Cancel, None))
-            }
+            Path::Cancel => (view.op(term) == Op::Cancelled).then_some((MachineEdgeKind::Cancel, None)),
         };
         if let Some((kind, to_point)) = edge {
             edges.try_push(MachineEdge { from_point, to_point, kind }).map_err(|e| CoroutineError::Allocation(e.why))?;

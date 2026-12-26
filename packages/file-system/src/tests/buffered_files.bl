@@ -4,9 +4,12 @@
 
 use core::time::Duration;
 
-use blaze_runtime::io::{BufError, BufReader, BufReaderOpts, ReadSome, Until, WriteAll};
 use crate::{Content, Durable, FileAppend, FileCursor, Unsynced, test_path as path};
-use blaze_runtime::{io::Io, mem::{Bytes, TASK_FRAME}};
+use blaze_runtime::io::{BufError, BufReader, BufReaderOpts, ReadSome, Until, WriteAll};
+use blaze_runtime::{
+    io::Io,
+    mem::{Bytes, TASK_FRAME},
+};
 
 const TEXT: &[u8] = b"first line\n\nthird, longer than any buffer here\nlast, no feed";
 
@@ -23,7 +26,9 @@ fn a_buffered_file_reads_back_whole_and_by_line() {
     let Ok(file) = dir.open_read(&cx, &at) else { panic!("the published file opens") };
     for size in 1..=7usize {
         let mut lent = [0u8; 7];
-        let Ok(mut reader) = BufReader::try_new(BufReaderOpts { inner: FileCursor::at(&file, 0), buf: &mut lent[..size] }) else {
+        let Ok(mut reader) =
+            BufReader::try_new(BufReaderOpts { inner: FileCursor::at(&file, 0), buf: &mut lent[..size] })
+        else {
             panic!("a lent buffer of {size} bytes");
         };
         let mut lines = Bytes::new_in(cx.frame(), "blaze_runtime::io read_write test lines");
@@ -37,7 +42,8 @@ fn a_buffered_file_reads_back_whole_and_by_line() {
             }
         }
         assert_eq!(lines.as_slice(), TEXT, "buffer of {size}: the lines are the file");
-        let want: std::vec::Vec<std::vec::Vec<u8>> = TEXT.split_inclusive(|&b| b == b'\n').map(<[u8]>::to_vec).collect();
+        let want: std::vec::Vec<std::vec::Vec<u8>> =
+            TEXT.split_inclusive(|&b| b == b'\n').map(<[u8]>::to_vec).collect();
         assert_eq!(each, want, "buffer of {size}: each line once, its feed kept");
         assert_eq!(reader.into_parts().inner.position(), blaze_int::Cast::<usize, u64>::widen(TEXT.len()));
     }
@@ -59,15 +65,18 @@ fn a_line_past_its_bound_is_refused_and_the_rest_is_held() {
         panic!("a lent buffer");
     };
     let mut into = Bytes::new_in(cx.frame(), "blaze_runtime::io read_write test bound");
-    assert!(matches!(
-        reader.read_until(&cx, Until { byte: b'\n', most: 5 }, &mut into),
-        Err(BufError::TooLong { most: 5 })
-    ), "a line of 11 bytes under a bound of 5 is refused, naming the bound");
+    assert!(
+        matches!(reader.read_until(&cx, Until { byte: b'\n', most: 5 }, &mut into), Err(BufError::TooLong { most: 5 })),
+        "a line of 11 bytes under a bound of 5 is refused, naming the bound"
+    );
     assert_eq!(into.as_slice(), b"first", "what was appended stays");
     let mut rest = [0u8; 16];
     let Ok(n) = reader.read_some(&cx, &mut rest) else { panic!("the reader goes on") };
     assert!(n > 0 && TEXT[5..].starts_with(&rest[..n]), "the bytes after the bound come next");
-    assert!(BufReader::try_new(BufReaderOpts { inner: FileCursor::at(&file, 0), buf: &mut [] }).is_err(), "an empty buffer is refused");
+    assert!(
+        BufReader::try_new(BufReaderOpts { inner: FileCursor::at(&file, 0), buf: &mut [] }).is_err(),
+        "an empty buffer is refused"
+    );
 }
 
 #[test]
@@ -79,7 +88,10 @@ fn an_appender_writes_in_order_at_the_end() {
     let at = path("log.txt");
     let Ok(file) = dir.create(&cx, &at) else { panic!("a file is made") };
     let mut append = FileAppend::to(&file, Unsynced::No);
-    let wrote = append.write_all(&cx, b"one ").and_then(|()| append.write_all(&cx, b"two")).and_then(|()| append.flush_held(&cx));
+    let wrote = append
+        .write_all(&cx, b"one ")
+        .and_then(|()| append.write_all(&cx, b"two"))
+        .and_then(|()| append.flush_held(&cx));
     assert!(wrote.is_ok(), "the simulated disk takes appends");
     if file.close(&cx, Durable::No).is_err() {
         panic!("the file closes");

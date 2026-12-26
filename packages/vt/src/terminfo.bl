@@ -105,9 +105,7 @@ pub static GHOSTTY: [(&str, Cap); 271] = [
     ("indn", Cap::Str(r"\E[%p1%dS")),
     (
         "initc",
-        Cap::Str(
-            r"\E]4;%p1%d;rgb\:%p2%{255}%*%{1000}%/%2.2X/%p3%{255}%*%{1000}%/%2.2X/%p4%{255}%*%{1000}%/%2.2X\E\\",
-        ),
+        Cap::Str(r"\E]4;%p1%d;rgb\:%p2%{255}%*%{1000}%/%2.2X/%p3%{255}%*%{1000}%/%2.2X/%p4%{255}%*%{1000}%/%2.2X\E\\"),
     ),
     ("invis", Cap::Str(r"\E[8m")),
     ("it", Cap::Num(8)),
@@ -284,9 +282,7 @@ pub static GHOSTTY: [(&str, Cap); 271] = [
     ("setrgbf", Cap::Str(r"\E[38:2:%p1%d:%p2%d:%p3%dm")),
     (
         "sgr",
-        Cap::Str(
-            r"%?%p9%t\E(0%e\E(B%;\E[0%?%p6%t;1%;%?%p5%t;2%;%?%p2%t;4%;%?%p1%p3%|%t;7%;%?%p4%t;5%;%?%p7%t;8%;m",
-        ),
+        Cap::Str(r"%?%p9%t\E(0%e\E(B%;\E[0%?%p6%t;1%;%?%p5%t;2%;%?%p2%t;4%;%?%p1%p3%|%t;7%;%?%p4%t;5%;%?%p7%t;8%;m"),
     ),
     ("sgr0", Cap::Str(r"\E(B\E[m")),
     ("sitm", Cap::Str(r"\E[3m")),

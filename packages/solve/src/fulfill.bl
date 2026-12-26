@@ -141,7 +141,10 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
 
     /// The goal and state columns must still match the registered IDs.
     fn validate_columns(&self) -> Result<(), SolveError> {
-        if self.goal.len() != self.stamp.len() || self.state.len() != self.stamp.len() || self.queued.len() != self.stamp.len() {
+        if self.goal.len() != self.stamp.len()
+            || self.state.len() != self.stamp.len()
+            || self.queued.len() != self.stamp.len()
+        {
             return Err(SolveError::Malformed(crate::error::bad_pred()));
         }
         Ok(())
@@ -175,16 +178,22 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
         self.seen_terms.clear();
         let (work, seen, vars) = (&mut self.work, &mut self.seen_terms, &mut self.vars);
         let mut each = |t: Ty| with alloc = self.alloc {
-            crate::fold::visit_with_fuel(tys, work, t, &mut crate::fold::WalkFuel(crate::fold::MAX_WALK), |term, kind, _| {
-                if tys.flags(term).no_infer() || !seen.insert((term, term))? {
-                    return Ok(false);
-                }
-                if let TyKind::Infer(v) = kind {
-                    vars.try_push(v.index).map_err(|e| SolveError::Allocation(e.why))?;
-                    return Ok(false);
-                }
-                Ok(true)
-            })
+            crate::fold::visit_with_fuel(
+                tys,
+                work,
+                t,
+                &mut crate::fold::WalkFuel(crate::fold::MAX_WALK),
+                |term, kind, _| {
+                    if tys.flags(term).no_infer() || !seen.insert((term, term))? {
+                        return Ok(false);
+                    }
+                    if let TyKind::Infer(v) = kind {
+                        vars.try_push(v.index).map_err(|e| SolveError::Allocation(e.why))?;
+                        return Ok(false);
+                    }
+                    Ok(true)
+                },
+            )
         };
         match g.pred {
             Pred::Trait { args, .. } | Pred::HostEffect { args, .. } | Pred::ConstHolds { args, .. } => {
@@ -227,7 +236,9 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
         for &v in self.vars.iter() {
             let e = crate::error::row(self.wait_entries.len())?;
             let prev = self.wait_head.insert(v, e).unwrap_or(NONE);
-            with alloc = self.alloc { self.wait_entries.push((ob, stamp, prev)); }
+            with alloc = self.alloc {
+                self.wait_entries.push((ob, stamp, prev));
+            }
         }
         Ok(())
     }
@@ -241,7 +252,9 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
             // changed.
             for (i, (&state, queued)) in self.state.iter().zip(self.queued.iter_mut()).enumerate() {
                 if state == State::Pending && !*queued {
-                    with alloc = self.alloc { self.ready.try_push(crate::error::row(i)?).map_err(|e| SolveError::Allocation(e.why))?; }
+                    with alloc = self.alloc {
+                        self.ready.try_push(crate::error::row(i)?).map_err(|e| SolveError::Allocation(e.why))?;
+                    }
                     *queued = true;
                 }
             }
@@ -314,7 +327,9 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
                 self.next_ready = 0;
                 for (i, &state) in self.state.iter().enumerate() {
                     if state == State::Pending {
-                        with alloc = self.alloc { self.ready.try_push(crate::error::row(i)?).map_err(|e| SolveError::Allocation(e.why))?; }
+                        with alloc = self.alloc {
+                            self.ready.try_push(crate::error::row(i)?).map_err(|e| SolveError::Allocation(e.why))?;
+                        }
                     }
                 }
             }
@@ -328,9 +343,7 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
                 let g = *self.goal.get(index).ok_or_else(bad)?;
                 self.evaluations = self.evaluations.saturating_add(1);
                 let stamp = self.stamp.get_mut(index).ok_or_else(bad)?;
-                *stamp = stamp
-                    .checked_add(1)
-                    .ok_or(SolveError::Limit(crate::error::Limit::Rounds))?;
+                *stamp = stamp.checked_add(1).ok_or(SolveError::Limit(crate::error::Limit::Rounds))?;
                 self.resolved.try_reserve(1).map_err(SolveError::Allocation)?;
                 let a = match reads.as_deref_mut() {
                     Some(r) => solver.evaluate_from(tys, src, mode, g, r)?,

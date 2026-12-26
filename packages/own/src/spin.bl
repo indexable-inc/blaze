@@ -331,13 +331,7 @@ impl<T, Y: Yield> OnceCell<T, Y> {
         let opts = MaybeUninit::new(opts);
         // SAFETY: the initialized yielder moves out once. MaybeUninit never drops the contents.
         let yielder = unsafe { (&raw const (*opts.as_ptr()).yielder).read() };
-        OnceCell {
-            state: AtomicU8::new(EMPTY),
-            name,
-            rounds,
-            yielder,
-            value: UnsafeCell::new(MaybeUninit::uninit()),
-        }
+        OnceCell { state: AtomicU8::new(EMPTY), name, rounds, yielder, value: UnsafeCell::new(MaybeUninit::uninit()) }
     }
 
     /// Its name.
@@ -478,11 +472,8 @@ mod tests {
         });
         **lock.get_mut() = 1;
         *lock.yielder.0 = 2;
-        let cell = OnceCell::<(), _>::new(OnceCellOpts {
-            name: "test.once.borrow",
-            yielder: Borrowed(&mut second),
-            ..
-        });
+        let cell =
+            OnceCell::<(), _>::new(OnceCellOpts { name: "test.once.borrow", yielder: Borrowed(&mut second), .. });
         *cell.yielder.0 = 3;
         drop(cell);
         assert_eq!((value, first, second), (1, 2, 3));
@@ -509,7 +500,10 @@ mod tests {
             assert_eq!(cell.name(), "test.once.fresh");
             assert!(cell.get().is_none(), "a constant-made cell holds a value");
         }
-        assert!(FRESH[0].get_or_try_init(|| Ok::<u32, ()>(7)).ok().copied() == Some(7), "one asker, no other: made, not stuck");
+        assert!(
+            FRESH[0].get_or_try_init(|| Ok::<u32, ()>(7)).ok().copied() == Some(7),
+            "one asker, no other: made, not stuck"
+        );
         assert_eq!(FRESH[0].get().copied(), Some(7));
         assert_eq!(FRESH[1].get(), None, "the other element was written too");
     }

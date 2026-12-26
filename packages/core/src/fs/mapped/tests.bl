@@ -26,9 +26,7 @@ const ADVICE: [Advice; 4] = [Advice::Normal, Advice::Sequential, Advice::Random,
 fn every_option() -> impl Iterator<Item = MapOptions> {
     [false, true].into_iter().flat_map(|populate| {
         [false, true].into_iter().flat_map(move |huge| {
-            ADVICE.into_iter().map(move |advice| {
-                MapOptions::new().populate(populate).huge_pages(huge).advise(advice)
-            })
+            ADVICE.into_iter().map(move |advice| MapOptions::new().populate(populate).huge_pages(huge).advise(advice))
         })
     })
 }
@@ -191,11 +189,10 @@ fn a_range_maps_its_bytes_and_nothing_past_its_length() {
     let bytes = pattern(len, 7);
     ok(std::fs::write(&path, &bytes));
     let file = ok(std::fs::File::open(&path));
-    for (at, take) in [(0, 1), (1, 10), (granule - 1, 2), (granule, granule), (granule + 77, 2 * granule), (len - 5, 5)] {
+    for (at, take) in [(0, 1), (1, 10), (granule - 1, 2), (granule, granule), (granule + 77, 2 * granule), (len - 5, 5)]
+    {
         // SAFETY: the test's own file, never written again.
-        let mapped = ok(unsafe {
-            MapOptions::new().map_range(&file, ok(u64::try_from(at)), ok(u64::try_from(take)))
-        });
+        let mapped = ok(unsafe { MapOptions::new().map_range(&file, ok(u64::try_from(at)), ok(u64::try_from(take))) });
         assert_eq!(mapped.bytes(), &bytes[at..at + take], "{take} bytes at {at}");
         assert_eq!(mapped.len(), take, "nothing past the range's length is shown");
         assert_eq!(mapped.slack(), at % granule, "the slack is the offset past the granularity");
@@ -219,13 +216,8 @@ fn mapping_advise_handles_all_advice_variants() {
     ok(std::fs::write(&path, &payload));
 
     let file_map = ok(Mapping::map_file(&path));
-    for advice in [
-        MapAdvice::Normal,
-        MapAdvice::Random,
-        MapAdvice::Sequential,
-        MapAdvice::WillNeed,
-        MapAdvice::PageOut,
-    ] {
+    for advice in [MapAdvice::Normal, MapAdvice::Random, MapAdvice::Sequential, MapAdvice::WillNeed, MapAdvice::PageOut]
+    {
         ok(file_map.advise(advice));
     }
     // Even after PageOut, reading the file-backed mapping re-faults the exact bytes cleanly.
@@ -233,13 +225,8 @@ fn mapping_advise_handles_all_advice_variants() {
 
     // In-memory / simulated mappings accept all advice variants as no-ops.
     let mem_map = Mapping::copy(&payload);
-    for advice in [
-        MapAdvice::Normal,
-        MapAdvice::Random,
-        MapAdvice::Sequential,
-        MapAdvice::WillNeed,
-        MapAdvice::PageOut,
-    ] {
+    for advice in [MapAdvice::Normal, MapAdvice::Random, MapAdvice::Sequential, MapAdvice::WillNeed, MapAdvice::PageOut]
+    {
         ok(mem_map.advise(advice));
     }
     assert_eq!(mem_map.bytes(), &payload[..]);

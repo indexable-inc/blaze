@@ -24,8 +24,8 @@ use crate::{
     pre::eliminate_partial_redundancies,
     print,
     simplify::{
-        AegraphOpts, AllocRole, aegraph_optimize, apply_semantic_proofs_auto, auto_vectorize_loops,
-        dead, fuse_streams, hoist_loop_invariants, promote_heap_to_stack, rewrite_local_aos_to_soa,
+        AegraphOpts, AllocRole, aegraph_optimize, apply_semantic_proofs_auto, auto_vectorize_loops, dead, fuse_streams,
+        hoist_loop_invariants, promote_heap_to_stack, rewrite_local_aos_to_soa,
     },
     summary::FnSummary,
     verify,
@@ -72,12 +72,7 @@ impl Bodies for PureBank<'_> {
 /// Builds a `#[blaze::pure]` (`FnAttrs::PURE`, `Inline::Never`) function: `fn(a: i64, b: i64) -> i64 { (a * 3) ^ (b + 7) }`.
 fn build_pure_math_fn() -> Func<TestHeap> {
     let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-    let sig = b.sig(
-        Conv::C,
-        Variadic::No,
-        &[Param::of(Ty::I64), Param::of(Ty::I64)],
-        &[Param::of(Ty::I64)],
-    );
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
     b.set_signature(sig);
     b.set_attrs(FnAttrs::default().with_pure().with_inline(Inline::Never));
     let entry = b.create_block(BlockKind::Normal);
@@ -134,12 +129,7 @@ fn pure_proof_to_lir_attrs_hoists_cse_pre_dce_across_stores() {
             &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
             &[Param::of(Ty::I64)],
         );
-        let pure_sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let pure_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let pure_ref = b.reference(RefKind::Func, 0);
         let scratch = b.slot(8, 3, SlotKind::Named);
@@ -207,7 +197,10 @@ fn pure_proof_to_lir_attrs_hoists_cse_pre_dce_across_stores() {
     // 2b. `semproof::apply_semantic_proofs_auto` deduplicates across stores AND hoists OUT of the loop body (`2 -> 0` in loop)!
     let after_sem = must_ok(apply_semantic_proofs_auto(after_dce.view(), TestHeap));
     assert_eq!(after_sem.stats.pure_calls_deduped, 1, "semproof must CSE duplicate Flags::PURE call across store");
-    assert_eq!(after_sem.stats.pure_calls_hoisted, 1, "semproof must hoist Flags::PURE call out of loop body across store");
+    assert_eq!(
+        after_sem.stats.pure_calls_hoisted, 1,
+        "semproof must hoist Flags::PURE call out of loop body across store"
+    );
     assert_eq!(count_op(after_sem.func.view(), Op::Call), 1);
     assert_eq!(count_op_in_block(after_sem.func.view(), 0, Op::Call), 1, "hoisted call must live in entry preheader");
     assert_eq!(count_op_in_block(after_sem.func.view(), 2, Op::Call), 0, "loop body must contain 0 calls");
@@ -215,10 +208,18 @@ fn pure_proof_to_lir_attrs_hoists_cse_pre_dce_across_stores() {
     // 2c. `licm::hoist_loop_invariants` and `aegraph_optimize` ALSO hoist & CSE `Flags::PURE` out of the loop across stores!
     let (after_licm, licm_hoisted) = must_ok(hoist_loop_invariants(after_dce.view(), TestHeap));
     assert!(licm_hoisted >= 1, "hoist_loop_invariants must hoist Flags::PURE call out of loop across stores");
-    assert_eq!(count_op_in_block(after_licm.view(), 2, Op::Call), 0, "hoist_loop_invariants must leave 0 calls in loop body");
+    assert_eq!(
+        count_op_in_block(after_licm.view(), 2, Op::Call),
+        0,
+        "hoist_loop_invariants must leave 0 calls in loop body"
+    );
     let erased = Erased::new(TestHeap);
     let after_eg = must_ok(aegraph_optimize(after_licm.view(), AegraphOpts::new(true), erased.handle()));
-    assert_eq!(count_op(after_eg.func.view(), Op::Call), 1, "aegraph + LICM must collapse 2 pure calls across stores to 1");
+    assert_eq!(
+        count_op(after_eg.func.view(), Op::Call),
+        1,
+        "aegraph + LICM must collapse 2 pure calls across stores to 1"
+    );
     assert_eq!(
         count_op_in_block(after_eg.func.view(), 0, Op::Call),
         1,
@@ -227,10 +228,7 @@ fn pure_proof_to_lir_attrs_hoists_cse_pre_dce_across_stores() {
 
     // 2d. `pre::eliminate_partial_redundancies` ALSO eliminates redundant `Flags::PURE` calls across stores!
     let (after_pre, pre_stats) = must_ok(eliminate_partial_redundancies(after_dce.view(), TestHeap));
-    assert!(
-        pre_stats.redundancies_eliminated >= 1,
-        "pre must eliminate duplicate Flags::PURE call across store"
-    );
+    assert!(pre_stats.redundancies_eliminated >= 1, "pre must eliminate duplicate Flags::PURE call across store");
     assert!(count_op(after_pre.view(), Op::Call) < count_op(after_dce.view(), Op::Call));
 
     // Bit-exact `eval::run_calls_in` equivalence across ALL 4 transformed IRs!
@@ -271,8 +269,7 @@ fn pure_proof_to_lir_attrs_hoists_cse_pre_dce_across_stores() {
     };
     let want_ptr = must_ok(eval::run_calls_in(ptr_pure_fn.view(), root_id, &[Val::Int(10)], FUEL, &bank, TestHeap));
     let sem_ptr = must_ok(apply_semantic_proofs_auto(ptr_pure_fn.view(), TestHeap)).func;
-    let eg_ptr = must_ok(aegraph_optimize(ptr_pure_fn.view(), AegraphOpts::new(true), erased.handle()))
-        .func;
+    let eg_ptr = must_ok(aegraph_optimize(ptr_pure_fn.view(), AegraphOpts::new(true), erased.handle())).func;
     let (pre_ptr, _) = must_ok(eliminate_partial_redundancies(ptr_pure_fn.view(), TestHeap));
     assert_eq!(must_ok(eval::run_calls_in(sem_ptr.view(), root_id, &[Val::Int(10)], FUEL, &bank, TestHeap)), want_ptr);
     assert_eq!(must_ok(eval::run_calls_in(eg_ptr.view(), root_id, &[Val::Int(10)], FUEL, &bank, TestHeap)), want_ptr);
@@ -288,12 +285,7 @@ fn pure_proof_to_lir_attrs_hoists_cse_pre_dce_across_stores() {
             &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
             &[Param::of(Ty::I64)],
         );
-        let pure_sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let pure_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let pure_ref = b.reference(RefKind::Func, 0);
         let scratch = b.slot(8, 3, SlotKind::Named);
@@ -433,12 +425,7 @@ fn whole_program_defunc_collapses_higher_order_combinator_to_zero_indirect_calls
     // Higher-order combinator: `fn apply_twice(f: fn(i64) -> i64, x: i64) -> i64 { f(f(x)) }`.
     let apply_twice = {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         let fn_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let e = b.create_block(BlockKind::Normal);
@@ -453,18 +440,8 @@ fn whole_program_defunc_collapses_higher_order_combinator_to_zero_indirect_calls
     // Driver passing closed closure choice `select(flag, inc_fn, mul_fn)` into `apply_twice`!
     let driver = {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I1), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
-        let apply_sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        let apply_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let apply_ref = b.reference(RefKind::Func, 0);
         let inc_ref = b.reference(RefKind::Func, 1);
@@ -576,15 +553,9 @@ fn stream_fusion_collapses_option_iterator_and_filter_map_fold_to_4x_simd() {
     //     return acc
     let iter_fn = {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::I64)],
-            &[Param::of(Ty::I32)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I32)]);
         b.set_signature(sig);
-        let [entry, header, body, take, skip, exit] =
-            [(); 6].map(|_| b.create_block(BlockKind::Normal));
+        let [entry, header, body, take, skip, exit] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
 
         b.begin(entry);
         let ptr = b.param(Ty::PTR);
@@ -655,22 +626,14 @@ fn stream_fusion_collapses_option_iterator_and_filter_map_fold_to_4x_simd() {
         (0..vv.len()).any(|i| vv.op(i) == Op::Load && Ty(vv.tys[i]).is_vector()),
         "vectorized stream loop must emit SIMD vector loads"
     );
-    assert!(
-        (0..vv.len()).any(|i| vv.op(i) == Op::ReduceAdd),
-        "vectorized stream loop must emit horizontal ReduceAdd"
-    );
+    assert!((0..vv.len()).any(|i| vv.op(i) == Op::ReduceAdd), "vectorized stream loop must emit horizontal ReduceAdd");
 
     // Build an in-LIR harness allocating a 32-element i32 array with mixed positive/zero/negative
     // values and calling `callee(arr, n)` to prove bit-exact `eval` equivalence across all lengths!
     let harness = {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let h_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I32)]);
-        let k_sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::I64)],
-            &[Param::of(Ty::I32)],
-        );
+        let k_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I32)]);
         b.set_signature(h_sig);
         let k_ref = b.reference(RefKind::Func, 0);
         let arr = b.slot(4 * 32, 2, SlotKind::Named);
@@ -708,8 +671,7 @@ fn stream_fusion_collapses_option_iterator_and_filter_map_fold_to_4x_simd() {
     struct OneCallee<'a>(View<'a>);
     impl Bodies for OneCallee<'_> {
         fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
-            (from == BodyId([0x77; 32]) && reference == RefId(0))
-                .then_some((BodyId([0x88; 32]), self.0))
+            (from == BodyId([0x77; 32]) && reference == RefId(0)).then_some((BodyId([0x88; 32]), self.0))
         }
     }
 
@@ -744,12 +706,7 @@ fn local_aos_to_soa_splits_heap_promoted_buffer_and_unlocks_simd() {
     let heap_aos = {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
-        let alloc_sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64)],
-            &[Param::of(Ty::PTR)],
-        );
+        let alloc_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::PTR)]);
         let dealloc_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
         b.set_signature(sig);
         let alloc_ref = b.reference(RefKind::Func, 0);

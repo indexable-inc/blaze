@@ -270,9 +270,7 @@ impl<A: Allocator> fmt::Debug for Question<A> {
 
 impl<A: Allocator> PartialEq for Question<A> {
     fn eq(&self, other: &Self) -> bool {
-        self.name.as_str() == other.name.as_str()
-            && self.qtype == other.qtype
-            && self.qclass == other.qclass
+        self.name.as_str() == other.name.as_str() && self.qtype == other.qtype && self.qclass == other.qclass
     }
 }
 
@@ -297,15 +295,7 @@ pub enum RData<A: Allocator> {
     /// Service location (`SRV`, RFC 2782).
     Srv { priority: u16, weight: u16, port: u16, target: String<A> },
     /// Start of authority (`SOA`, RFC 1035 §3.3.13).
-    Soa {
-        mname: String<A>,
-        rname: String<A>,
-        serial: u32,
-        refresh: u32,
-        retry: u32,
-        expire: u32,
-        minimum: u32,
-    },
+    Soa { mname: String<A>, rname: String<A>, serial: u32, refresh: u32, retry: u32, expire: u32, minimum: u32 },
     /// Raw opaque RDATA for `OPT` or unrecognized record types.
     Unknown { rtype: u16, raw: Vec<u8, A> },
 }
@@ -330,14 +320,10 @@ impl<A: Allocator> fmt::Debug for RData<A> {
             RData::Cname(name) => f.debug_tuple("Cname").field(&name.as_str()).finish(),
             RData::Ns(name) => f.debug_tuple("Ns").field(&name.as_str()).finish(),
             RData::Ptr(name) => f.debug_tuple("Ptr").field(&name.as_str()).finish(),
-            RData::Mx { preference, exchange } => f
-                .debug_struct("Mx")
-                .field("preference", preference)
-                .field("exchange", &exchange.as_str())
-                .finish(),
-            RData::Txt(chunks) => {
-                f.debug_tuple("Txt").field(&TxtChunksDebug(chunks.as_slice())).finish()
+            RData::Mx { preference, exchange } => {
+                f.debug_struct("Mx").field("preference", preference).field("exchange", &exchange.as_str()).finish()
             }
+            RData::Txt(chunks) => f.debug_tuple("Txt").field(&TxtChunksDebug(chunks.as_slice())).finish(),
             RData::Srv { priority, weight, port, target } => f
                 .debug_struct("Srv")
                 .field("priority", priority)
@@ -355,11 +341,9 @@ impl<A: Allocator> fmt::Debug for RData<A> {
                 .field("expire", expire)
                 .field("minimum", minimum)
                 .finish(),
-            RData::Unknown { rtype, raw } => f
-                .debug_struct("Unknown")
-                .field("rtype", rtype)
-                .field("raw", &raw.as_slice())
-                .finish(),
+            RData::Unknown { rtype, raw } => {
+                f.debug_struct("Unknown").field("rtype", rtype).field("raw", &raw.as_slice()).finish()
+            }
         }
     }
 }
@@ -407,8 +391,7 @@ impl<A: Allocator> PartialEq for RData<A> {
                 let RData::Txt(b) = other else {
                     return false;
                 };
-                a.len() == b.len()
-                    && a.iter().zip(b.iter()).all(|(x, y)| x.as_slice() == y.as_slice())
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.as_slice() == y.as_slice())
             }
             RData::Srv { priority: pa, weight: wa, port: poa, target: ta } => {
                 let RData::Srv { priority: pb, weight: wb, port: pob, target: tb } = other else {
@@ -416,24 +399,9 @@ impl<A: Allocator> PartialEq for RData<A> {
                 };
                 pa == pb && wa == wb && poa == pob && ta.as_str() == tb.as_str()
             }
-            RData::Soa {
-                mname: ma,
-                rname: ra,
-                serial: sa,
-                refresh: rfa,
-                retry: rta,
-                expire: ea,
-                minimum: mna,
-            } => {
-                let RData::Soa {
-                    mname: mb,
-                    rname: rb,
-                    serial: sb,
-                    refresh: rfb,
-                    retry: rtb,
-                    expire: eb,
-                    minimum: mnb,
-                } = other
+            RData::Soa { mname: ma, rname: ra, serial: sa, refresh: rfa, retry: rta, expire: ea, minimum: mna } => {
+                let RData::Soa { mname: mb, rname: rb, serial: sb, refresh: rfb, retry: rtb, expire: eb, minimum: mnb } =
+                    other
                 else {
                     return false;
                 };
@@ -536,11 +504,7 @@ pub struct DnsLimits {
 
 impl DnsLimits {
     /// Default bounds: 65,535 bytes (maximum DNS TCP message), 512 records, 16 pointer jumps.
-    pub const USUAL: Self = Self {
-        most_packet_bytes: 65_535,
-        most_records: 512,
-        most_name_jumps: 16,
-    };
+    pub const USUAL: Self = Self { most_packet_bytes: 65_535, most_records: 512, most_name_jumps: 16 };
 
     /// Alias matching `blaze_json::Limits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
@@ -598,12 +562,8 @@ impl fmt::Display for DnsError {
             DnsError::TooManyRecords { count, limit } => {
                 write!(f, "dns: record count {count} exceeds limit {limit}")
             }
-            DnsError::InvalidHeaderField => {
-                f.write_str("dns: header opcode or rcode exceeds 4-bit range (0..=15)")
-            }
-            DnsError::InvalidName => {
-                f.write_str("dns: invalid domain name (empty label, NUL, or non-UTF-8)")
-            }
+            DnsError::InvalidHeaderField => f.write_str("dns: header opcode or rcode exceeds 4-bit range (0..=15)"),
+            DnsError::InvalidName => f.write_str("dns: invalid domain name (empty label, NUL, or non-UTF-8)"),
             DnsError::LabelTooLong { len } => {
                 write!(f, "dns: label length {len} exceeds RFC 1035 limit of 63 octets")
             }
@@ -671,12 +631,8 @@ pub fn encode_query_into(
     result
 }
 
-fn encode_query_inner(
-    header: Header,
-    name: &str,
-    qtype: RecordType,
-    out: &mut cap::Vec<u8>,
-) -> Result<(), DnsError> using alloc: Alloc<'_> {
+fn encode_query_inner(header: Header, name: &str, qtype: RecordType, out: &mut cap::Vec<u8>) -> Result<(), DnsError>
+using alloc: Alloc<'_> {
     encode_header_into(header, 1, 0, 0, 0, out)?;
     encode_name_into(name, out)?;
     out.try_extend_from_slice(&qtype.to_u16().to_be_bytes())?;
@@ -688,26 +644,16 @@ fn encode_query_inner(
 ///
 /// Validates header fields, label lengths (`1..=63`), wire name lengths (`<= 255`), TXT chunk
 /// lengths (`<= 255`), and `RDLENGTH` (`<= 65535`). Leaves `out` unchanged on error.
-pub fn encode_message_into<A: Allocator>(
-    msg: &Message<A>,
-    out: &mut cap::Vec<u8>,
-) -> Result<(), DnsError> using alloc: Alloc<'_> {
-    let qdcount = u16::try_from(msg.questions.len()).map_err(|_| DnsError::TooManyRecords {
-        count: msg.questions.len(),
-        limit: usize::from(u16::MAX),
-    })?;
-    let ancount = u16::try_from(msg.answers.len()).map_err(|_| DnsError::TooManyRecords {
-        count: msg.answers.len(),
-        limit: usize::from(u16::MAX),
-    })?;
-    let nscount = u16::try_from(msg.authorities.len()).map_err(|_| DnsError::TooManyRecords {
-        count: msg.authorities.len(),
-        limit: usize::from(u16::MAX),
-    })?;
-    let arcount = u16::try_from(msg.additionals.len()).map_err(|_| DnsError::TooManyRecords {
-        count: msg.additionals.len(),
-        limit: usize::from(u16::MAX),
-    })?;
+pub fn encode_message_into<A: Allocator>(msg: &Message<A>, out: &mut cap::Vec<u8>) -> Result<(), DnsError>
+using alloc: Alloc<'_> {
+    let qdcount = u16::try_from(msg.questions.len())
+        .map_err(|_| DnsError::TooManyRecords { count: msg.questions.len(), limit: usize::from(u16::MAX) })?;
+    let ancount = u16::try_from(msg.answers.len())
+        .map_err(|_| DnsError::TooManyRecords { count: msg.answers.len(), limit: usize::from(u16::MAX) })?;
+    let nscount = u16::try_from(msg.authorities.len())
+        .map_err(|_| DnsError::TooManyRecords { count: msg.authorities.len(), limit: usize::from(u16::MAX) })?;
+    let arcount = u16::try_from(msg.additionals.len())
+        .map_err(|_| DnsError::TooManyRecords { count: msg.additionals.len(), limit: usize::from(u16::MAX) })?;
 
     let start_len = out.len();
     let result = encode_message_inner(msg, qdcount, ancount, nscount, arcount, out);
@@ -759,10 +705,7 @@ fn decode_message_in_planted<A: Allocator + Copy>(
     plant_skip_loop_check: bool,
 ) -> Result<Message<A>, DnsError> {
     if packet.len() > limits.most_packet_bytes {
-        return Err(DnsError::PacketTooLarge {
-            bytes: packet.len(),
-            limit: limits.most_packet_bytes,
-        });
+        return Err(DnsError::PacketTooLarge { bytes: packet.len(), limit: limits.most_packet_bytes });
     }
     if packet.len() < HEADER_LEN {
         return Err(DnsError::Truncated);
@@ -776,15 +719,9 @@ fn decode_message_in_planted<A: Allocator + Copy>(
     let nscount = usize::from(read_u16(packet, 8)?);
     let arcount = usize::from(read_u16(packet, 10)?);
 
-    let total_records = qdcount
-        .saturating_add(ancount)
-        .saturating_add(nscount)
-        .saturating_add(arcount);
+    let total_records = qdcount.saturating_add(ancount).saturating_add(nscount).saturating_add(arcount);
     if total_records > limits.most_records {
-        return Err(DnsError::TooManyRecords {
-            count: total_records,
-            limit: limits.most_records,
-        });
+        return Err(DnsError::TooManyRecords { count: total_records, limit: limits.most_records });
     }
 
     let header = Header {
@@ -803,8 +740,7 @@ fn decode_message_in_planted<A: Allocator + Copy>(
     let rem_q = packet.len().saturating_sub(pos);
     let mut questions = Vec::try_with_capacity_in(qdcount.min(rem_q / 5), alloc)?;
     for _ in 0..qdcount {
-        let (name, next_pos) =
-            decode_name_in_planted(packet, pos, limits, alloc, plant_skip_loop_check)?;
+        let (name, next_pos) = decode_name_in_planted(packet, pos, limits, alloc, plant_skip_loop_check)?;
         let qtype = RecordType::from_u16(read_u16(packet, next_pos)?);
         let qclass = RecordClass::from_u16(read_u16(packet, next_pos + 2)?);
         pos = next_pos + 4;
@@ -813,30 +749,9 @@ fn decode_message_in_planted<A: Allocator + Copy>(
         }
     }
 
-    let answers = decode_records_section(
-        packet,
-        &mut pos,
-        ancount,
-        limits,
-        alloc,
-        plant_skip_loop_check,
-    )?;
-    let authorities = decode_records_section(
-        packet,
-        &mut pos,
-        nscount,
-        limits,
-        alloc,
-        plant_skip_loop_check,
-    )?;
-    let additionals = decode_records_section(
-        packet,
-        &mut pos,
-        arcount,
-        limits,
-        alloc,
-        plant_skip_loop_check,
-    )?;
+    let answers = decode_records_section(packet, &mut pos, ancount, limits, alloc, plant_skip_loop_check)?;
+    let authorities = decode_records_section(packet, &mut pos, nscount, limits, alloc, plant_skip_loop_check)?;
+    let additionals = decode_records_section(packet, &mut pos, arcount, limits, alloc, plant_skip_loop_check)?;
 
     Ok(Message { header, questions, answers, authorities, additionals })
 }
@@ -852,8 +767,7 @@ fn decode_records_section<A: Allocator + Copy>(
     let rem = packet.len().saturating_sub(*pos);
     let mut records = Vec::try_with_capacity_in(count.min(rem / 11), alloc)?;
     for _ in 0..count {
-        let (name, after_name) =
-            decode_name_in_planted(packet, *pos, limits, alloc, plant_skip_loop_check)?;
+        let (name, after_name) = decode_name_in_planted(packet, *pos, limits, alloc, plant_skip_loop_check)?;
         let rtype = RecordType::from_u16(read_u16(packet, after_name)?);
         let rclass = RecordClass::from_u16(read_u16(packet, after_name + 2)?);
         let ttl = read_u32(packet, after_name + 4)?;
@@ -865,15 +779,7 @@ fn decode_records_section<A: Allocator + Copy>(
         if rdata_end > packet.len() {
             return Err(DnsError::Truncated);
         }
-        let rdata = decode_rdata(
-            packet,
-            rtype,
-            rdata_start,
-            rdata_end,
-            limits,
-            alloc,
-            plant_skip_loop_check,
-        )?;
+        let rdata = decode_rdata(packet, rtype, rdata_start, rdata_end, limits, alloc, plant_skip_loop_check)?;
         *pos = rdata_end;
         if let Err(refused) = records.try_push(Record { name, rtype, rclass, ttl, rdata }) {
             return Err(DnsError::Alloc(refused.why));
@@ -916,24 +822,21 @@ fn decode_rdata<A: Allocator + Copy>(
             Ok(RData::Aaaa(Ipv6Addr::from(octets)))
         }
         RecordType::Cname => {
-            let (name, end) =
-                decode_name_in_planted(packet, rdata_start, limits, alloc, plant_skip_loop_check)?;
+            let (name, end) = decode_name_in_planted(packet, rdata_start, limits, alloc, plant_skip_loop_check)?;
             if end != rdata_end {
                 return Err(DnsError::InvalidRData { rtype });
             }
             Ok(RData::Cname(name))
         }
         RecordType::Ns => {
-            let (name, end) =
-                decode_name_in_planted(packet, rdata_start, limits, alloc, plant_skip_loop_check)?;
+            let (name, end) = decode_name_in_planted(packet, rdata_start, limits, alloc, plant_skip_loop_check)?;
             if end != rdata_end {
                 return Err(DnsError::InvalidRData { rtype });
             }
             Ok(RData::Ns(name))
         }
         RecordType::Ptr => {
-            let (name, end) =
-                decode_name_in_planted(packet, rdata_start, limits, alloc, plant_skip_loop_check)?;
+            let (name, end) = decode_name_in_planted(packet, rdata_start, limits, alloc, plant_skip_loop_check)?;
             if end != rdata_end {
                 return Err(DnsError::InvalidRData { rtype });
             }
@@ -944,13 +847,8 @@ fn decode_rdata<A: Allocator + Copy>(
                 return Err(DnsError::InvalidRData { rtype });
             }
             let preference = read_u16(packet, rdata_start)?;
-            let (exchange, end) = decode_name_in_planted(
-                packet,
-                rdata_start + 2,
-                limits,
-                alloc,
-                plant_skip_loop_check,
-            )?;
+            let (exchange, end) =
+                decode_name_in_planted(packet, rdata_start + 2, limits, alloc, plant_skip_loop_check)?;
             if end != rdata_end {
                 return Err(DnsError::InvalidRData { rtype });
             }
@@ -987,13 +885,7 @@ fn decode_rdata<A: Allocator + Copy>(
             let priority = read_u16(packet, rdata_start)?;
             let weight = read_u16(packet, rdata_start + 2)?;
             let port = read_u16(packet, rdata_start + 4)?;
-            let (target, end) = decode_name_in_planted(
-                packet,
-                rdata_start + 6,
-                limits,
-                alloc,
-                plant_skip_loop_check,
-            )?;
+            let (target, end) = decode_name_in_planted(packet, rdata_start + 6, limits, alloc, plant_skip_loop_check)?;
             if end != rdata_end {
                 return Err(DnsError::InvalidRData { rtype });
             }
@@ -1110,10 +1002,8 @@ fn encode_name_into(name: &str, out: &mut cap::Vec<u8>) -> Result<(), DnsError> 
     Ok(())
 }
 
-fn encode_record_into<A: Allocator>(
-    record: &Record<A>,
-    out: &mut cap::Vec<u8>,
-) -> Result<(), DnsError> using alloc: Alloc<'_> {
+fn encode_record_into<A: Allocator>(record: &Record<A>, out: &mut cap::Vec<u8>) -> Result<(), DnsError>
+using alloc: Alloc<'_> {
     validate_rdata_matches_type(record.rtype, &record.rdata)?;
     encode_name_into(record.name.as_str(), out)?;
     out.try_extend_from_slice(&record.rtype.to_u16().to_be_bytes())?;
@@ -1180,10 +1070,7 @@ fn encode_record_into<A: Allocator>(
     Ok(())
 }
 
-fn validate_rdata_matches_type<A: Allocator>(
-    rtype: RecordType,
-    rdata: &RData<A>,
-) -> Result<(), DnsError> {
+fn validate_rdata_matches_type<A: Allocator>(rtype: RecordType, rdata: &RData<A>) -> Result<(), DnsError> {
     let matches = match rdata {
         RData::A(_) => rtype == RecordType::A,
         RData::Aaaa(_) => rtype == RecordType::Aaaa,
@@ -1196,15 +1083,8 @@ fn validate_rdata_matches_type<A: Allocator>(
         RData::Soa { .. } => rtype == RecordType::Soa,
         RData::Unknown { rtype: raw_code, .. } => match rtype {
             RecordType::Opt | RecordType::Other(_) => rtype.to_u16() == *raw_code,
-            RecordType::A
-            | RecordType::Ns
-            | RecordType::Cname
-            | RecordType::Soa
-            | RecordType::Ptr
-            | RecordType::Mx
-            | RecordType::Txt
-            | RecordType::Aaaa
-            | RecordType::Srv => false,
+            RecordType::A | RecordType::Ns | RecordType::Cname | RecordType::Soa | RecordType::Ptr | RecordType::Mx
+            | RecordType::Txt | RecordType::Aaaa | RecordType::Srv => false,
         },
     };
     if matches { Ok(()) } else { Err(DnsError::InvalidRData { rtype }) }
@@ -1351,9 +1231,8 @@ mod tests {
     use blaze_sim::{Broke, Config, Tape, check, control};
 
     use super::{
-        DnsError, DnsLimits, Header, Message, Question, RData, Record, RecordClass, RecordType,
-        ResponseCode, decode_message_in, decode_message_in_planted, encode_message_into,
-        encode_query_into,
+        DnsError, DnsLimits, Header, Message, Question, RData, Record, RecordClass, RecordType, ResponseCode,
+        decode_message_in, decode_message_in_planted, encode_message_into, encode_query_into,
     };
 
     #[test]
@@ -1361,7 +1240,10 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
         let mut wire = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
-        assert_eq!(with alloc = alloc { encode_query_into(0x1234, "example.com", RecordType::A, true, &mut wire) }, Ok(()));
+        assert_eq!(
+            with alloc = alloc { encode_query_into(0x1234, "example.com", RecordType::A, true, &mut wire) },
+            Ok(())
+        );
 
         let decoded = match decode_message_in(wire.as_slice(), DnsLimits::USUAL, alloc) {
             Ok(m) => m,
@@ -1434,10 +1316,7 @@ mod tests {
             rtype: RecordType::Mx,
             rclass: RecordClass::In,
             ttl: 3600,
-            rdata: RData::Mx {
-                preference: 10,
-                exchange: OwnString::from_str_in("mail.example.com", alloc),
-            },
+            rdata: RData::Mx { preference: 10, exchange: OwnString::from_str_in("mail.example.com", alloc) },
         });
         answers.push(Record {
             name: OwnString::from_str_in("example.com", alloc),
@@ -1545,14 +1424,11 @@ mod tests {
             // Header (0..12)
             0x00, 0x42, 0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
             // Question (12..33): "www.example.com"
-            3, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm',
-            0, 0x00, 0x01, 0x00, 0x01,
-            // Answer 1 (33..51): pointer to 12 ("www.example.com") -> CNAME "cdn" + ptr to 16
-            0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x06,
-            3, b'c', b'd', b'n', 0xC0, 0x10,
+            3, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0x00, 0x01, 0x00,
+            0x01, // Answer 1 (33..51): pointer to 12 ("www.example.com") -> CNAME "cdn" + ptr to 16
+            0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x06, 3, b'c', b'd', b'n', 0xC0, 0x10,
             // Answer 2 (51..67): pointer to 45 ("cdn.example.com") -> A 1.2.3.4
-            0xC0, 0x2D, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04,
-            1, 2, 3, 4,
+            0xC0, 0x2D, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 1, 2, 3, 4,
         ];
 
         let decoded = match decode_message_in(packet, DnsLimits::USUAL, alloc) {
@@ -1584,8 +1460,7 @@ mod tests {
 
         // Self-loop compression pointer at offset 12: 0xC0 0x0C.
         let self_loop: &[u8] = &[
-            0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01,
+            0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01,
         ];
         assert_eq!(
             decode_message_in(self_loop, DnsLimits::USUAL, alloc),
@@ -1594,8 +1469,8 @@ mod tests {
 
         // Two-node mutual cycle: offset 12 -> offset 14 -> offset 12.
         let two_cycle: &[u8] = &[
-            0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0xC0, 0x0E, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01,
+            0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x0E, 0xC0, 0x0C, 0x00, 0x01,
+            0x00, 0x01,
         ];
         assert_eq!(
             decode_message_in(two_cycle, DnsLimits::USUAL, alloc),
@@ -1604,8 +1479,8 @@ mod tests {
 
         // Label followed by backward pointer into itself: offset 12 has 1,'a',0xC0,0x0C.
         let label_cycle: &[u8] = &[
-            0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            1, b'a', 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01,
+            0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 1, b'a', 0xC0, 0x0C, 0x00, 0x01,
+            0x00, 0x01,
         ];
         assert_eq!(
             decode_message_in(label_cycle, DnsLimits::USUAL, alloc),
@@ -1617,13 +1492,10 @@ mod tests {
 
         // Truncated RDLENGTH beyond packet bounds.
         let truncated_rdata: &[u8] = &[
-            0x00, 0x01, 0x81, 0x80, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x04, 1, 2,
+            0x00, 0x01, 0x81, 0x80, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+            0x00, 0x00, 0x10, 0x00, 0x04, 1, 2,
         ];
-        assert_eq!(
-            decode_message_in(truncated_rdata, DnsLimits::USUAL, alloc),
-            Err(DnsError::Truncated)
-        );
+        assert_eq!(decode_message_in(truncated_rdata, DnsLimits::USUAL, alloc), Err(DnsError::Truncated));
 
         // Label > 63 bytes refused on encode.
         let mut wire = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
@@ -1656,19 +1528,7 @@ mod tests {
     }
 
     fn draw_name<A: Allocator + Copy>(tape: &Tape, alloc: A) -> OwnString<A> {
-        const LABELS: &[&str] = &[
-            "a",
-            "www",
-            "api",
-            "example",
-            "com",
-            "org",
-            "edge-01",
-            "_srv",
-            "_tcp",
-            "mail",
-            "ns1",
-        ];
+        const LABELS: &[&str] = &["a", "www", "api", "example", "com", "org", "edge-01", "_srv", "_tcp", "mail", "ns1"];
         let count = tape.int_in(0usize..=4, "label_count");
         let mut s = OwnString::new_in(alloc);
         for i in 0..count {
@@ -1708,10 +1568,7 @@ mod tests {
             4 => (RecordType::Ptr, RData::Ptr(draw_name(tape, alloc))),
             5 => (
                 RecordType::Mx,
-                RData::Mx {
-                    preference: tape.int_in(0u16..=65_535, "mx_pref"),
-                    exchange: draw_name(tape, alloc),
-                },
+                RData::Mx { preference: tape.int_in(0u16..=65_535, "mx_pref"), exchange: draw_name(tape, alloc) },
             ),
             6 => {
                 let chunk_count = tape.int_in(0usize..=3, "txt_chunks");
@@ -1794,18 +1651,11 @@ mod tests {
             }
         }
 
-        match decode_message_in_planted(
-            pkt.as_slice(),
-            DnsLimits::USUAL,
-            alloc,
-            plant_skip_loop_check,
-        ) {
+        match decode_message_in_planted(pkt.as_slice(), DnsLimits::USUAL, alloc, plant_skip_loop_check) {
             Err(DnsError::CompressionLoop { .. }) => Ok(()),
             Ok(_) => Err(Broke::Oracle("cyclic pointer accepted as valid message".into())),
             Err(other) => Err(Broke::Oracle(
-                format_in!(alloc, "cyclic pointer not refused as CompressionLoop: {other}")
-                    .as_str()
-                    .into(),
+                format_in!(alloc, "cyclic pointer not refused as CompressionLoop: {other}").as_str().into(),
             )),
         }
     }
@@ -1857,15 +1707,10 @@ mod tests {
 
             let original = Message { header, questions, answers, authorities, additionals };
             let mut wire = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
-            with alloc = alloc { encode_message_into(&original, &mut wire) }.map_err(|e| {
-                Broke::Oracle(format_in!(alloc, "encode_message_into failed: {e}").as_str().into())
-            })?;
-            let decoded =
-                decode_message_in(wire.as_slice(), DnsLimits::USUAL, alloc).map_err(|e| {
-                    Broke::Oracle(
-                        format_in!(alloc, "decode_message_in failed: {e}").as_str().into(),
-                    )
-                })?;
+            with alloc = alloc { encode_message_into(&original, &mut wire) }
+                .map_err(|e| Broke::Oracle(format_in!(alloc, "encode_message_into failed: {e}").as_str().into()))?;
+            let decoded = decode_message_in(wire.as_slice(), DnsLimits::USUAL, alloc)
+                .map_err(|e| Broke::Oracle(format_in!(alloc, "decode_message_in failed: {e}").as_str().into()))?;
             if decoded != original {
                 return Err(Broke::Oracle("DNS message round-trip mismatch".into()));
             }
@@ -1892,12 +1737,8 @@ mod tests {
     fn the_oracle_catches_pointer_loop_miss() {
         let h = heap();
         let alloc = h.alloc();
-        control(
-            Config::cases(64),
-            false,
-            true,
-            "cyclic pointer not refused as CompressionLoop",
-            |tape, plant| run_pointer_loop_oracle(tape, plant, alloc),
-        );
+        control(Config::cases(64), false, true, "cyclic pointer not refused as CompressionLoop", |tape, plant| {
+            run_pointer_loop_oracle(tape, plant, alloc)
+        });
     }
 }

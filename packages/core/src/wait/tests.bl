@@ -50,14 +50,7 @@
 //! `ETIMEDOUT`). The same oracles hold, and the same plants are caught through it.
 
 use crate::{ok, some};
-use std::{
-    cell::Cell,
-    convert::Infallible,
-    fmt::Write as _,
-    io,
-    sync::atomic::Ordering,
-    time::Duration,
-};
+use std::{cell::Cell, convert::Infallible, fmt::Write as _, io, sync::atomic::Ordering, time::Duration};
 
 #[cfg(target_os = "linux")]
 use blaze_sim::Broke;
@@ -386,16 +379,10 @@ impl FutexSim<'_> {
     }
 
     /// One wait call on `word` for `expected`, given `left`.
-    fn call(
-        &self,
-        word: &AtomicU32,
-        expected: u32,
-        left: Option<Duration>,
-    ) -> io::Result<Once<()>> {
+    fn call(&self, word: &AtomicU32, expected: u32, left: Option<Duration>) -> io::Result<Once<()>> {
         let t0 = self.now.get();
-        let latency = Duration::from_nanos(
-            1 + self.tape.below(crate::wheel::ticks(self.faults.max_latency) + 1, "latency ns"),
-        );
+        let latency =
+            Duration::from_nanos(1 + self.tape.below(crate::wheel::ticks(self.faults.max_latency) + 1, "latency ns"));
         let eintr = self.fault_at(self.faults.eintr_one_in, t0, "eintr");
         let spurious = self.fault_at(self.faults.spurious_one_in, t0, "spurious");
         // The kernel's compare: a word that changed is `EAGAIN`, at once.
@@ -403,8 +390,7 @@ impl FutexSim<'_> {
             self.now.set(t0 + latency);
             return Ok(Once::Ready(()));
         }
-        let mut end: Option<(Duration, Once<()>)> =
-            left.map(|it| (t0.saturating_add(it), Once::TimedOut));
+        let mut end: Option<(Duration, Once<()>)> = left.map(|it| (t0.saturating_add(it), Once::TimedOut));
         for (at, why) in [(eintr, Once::Interrupted), (spurious, Once::Spurious)] {
             if let Some(at) = at.filter(|at| end.as_ref().map_or(true, |(e, _)| at < e)) {
                 end = Some((at, why));
@@ -427,9 +413,7 @@ impl FutexSim<'_> {
         }
         self.waiting.set(false);
         let Some((at, outcome)) = end else {
-            return Err(io::Error::other(
-                "a futex wait with no deadline that nothing will wake: a lost wakeup",
-            ));
+            return Err(io::Error::other("a futex wait with no deadline that nothing will wake: a lost wakeup"));
         };
         self.now.set(at.max(t0) + latency);
         Ok(outcome)
@@ -568,9 +552,7 @@ fn run_parks(tape: &Tape, plan: &ParkPlan, plant: ParkPlant) -> Result<(), Strin
         }
         let left = word.load(Ordering::SeqCst);
         if (left == parking::NOTIFIED) != token {
-            return Err(said(&format!(
-                "the word is {left} after it, with a token waiting {token}"
-            )));
+            return Err(said(&format!("the word is {left} after it, with a token waiting {token}")));
         }
     }
     Ok(())
@@ -690,13 +672,9 @@ impl ChildSim<'_> {
         };
         let mut end = (exits, Once::Ready(()));
         let timeout = left.map(|it| (t0.saturating_add(it), Once::TimedOut));
-        for (at, why) in [
-            timeout,
-            eintr.map(|it| (it, Once::Interrupted)),
-            spurious.map(|it| (it, Once::Spurious)),
-        ]
-        .into_iter()
-        .flatten()
+        for (at, why) in [timeout, eintr.map(|it| (it, Once::Interrupted)), spurious.map(|it| (it, Once::Spurious))]
+            .into_iter()
+            .flatten()
         {
             if at < end.0 {
                 end = (at, why);
@@ -792,21 +770,14 @@ fn drawn_reaps(tape: &Tape, plant: ReapPlant) -> Result<(), Broke> {
 fn run_reaps(tape: &Tape, plan: &ReapPlan, plant: ReapPlant) -> Result<(), String> {
     let now = Cell::new(Duration::ZERO);
     let clock = Virtual(&now);
-    let sim = ChildSim {
-        now: &now,
-        tape,
-        faults: plan.faults,
-        kids: RefCell::new(BTreeMap::new()),
-    };
+    let sim = ChildSim { now: &now, tape, faults: plan.faults, kids: RefCell::new(BTreeMap::new()) };
     let bound = plan.faults.bound();
     let what = "a simulated child's exit";
     for (n, kid) in plan.kids.iter().enumerate() {
         let pid = 100 + ok(i32::try_from(n));
         let start = now.get();
         let exits = start + kid.exits;
-        sim.kids
-            .borrow_mut()
-            .insert(pid, SimChild { exits, status: kid.status, life: Life::Running });
+        sim.kids.borrow_mut().insert(pid, SimChild { exits, status: kid.status, life: Life::Running });
         let deadline = kid.deadline.map(|it| Deadline::after(start, it));
         let reap = |deadline| reaping::reap(what, &mut Direct(&sim), pid, deadline, &clock, plant);
         let reaped = reap(deadline);
@@ -853,8 +824,7 @@ fn run_reaps(tape: &Tape, plan: &ReapPlan, plant: ReapPlant) -> Result<(), Strin
                 }
                 // No zombie is left: a reap with no deadline reports it.
                 match reap(None) {
-                    Ok(Waited::Ready(status))
-                        if status == kid.status && sim.life(pid) == Some(Life::Reaped) => {}
+                    Ok(Waited::Ready(status)) if status == kid.status && sim.life(pid) == Some(Life::Reaped) => {}
                     other => {
                         return Err(said(&format!(
                             "reaped again with no deadline it said {other:?}, its life then {:?}: \
@@ -892,13 +862,7 @@ fn no_unpark_is_lost_through_the_direct_driver() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_oracle_catches_a_lost_wakeup_through_the_direct_driver() {
-    blaze_sim::control(
-        Config::cases(CONTROL_SEEDS),
-        ParkPlant::None,
-        ParkPlant::CheckThenStore,
-        LOST,
-        drawn_parks,
-    );
+    blaze_sim::control(Config::cases(CONTROL_SEEDS), ParkPlant::None, ParkPlant::CheckThenStore, LOST, drawn_parks);
 }
 
 /// The invariant: on the direct driver (a look with `waitid`, a poll of the child's pidfd, the
@@ -966,24 +930,22 @@ fn block_on_ends_a_woken_future_and_times_out_one_never_woken() {
     left.lock().take();
 
     let (setter_set, setter_left, setter_told) = (Arc::clone(&set), Arc::clone(&left), Arc::clone(&told));
-    let setter = ok(std::thread::Builder::new()
-        .name("test: wakes block_on's future".to_owned())
-        .spawn(move || {
-            let clock = Monotonic::new();
-            let deadline = Deadline::after(clock.now(), Duration::from_secs(10));
-            // Each turn parks until a poll or the deadline, which ends it.
-            loop {
-                if let Some(waker) = setter_left.lock().take() {
-                    setter_set.store(true, Ordering::Release);
-                    waker.wake();
-                    return true;
-                }
-                match setter_told.park("block_on's future to leave its waker", Some(deadline), &clock) {
-                    Ok(Waited::Ready(())) => {}
-                    Ok(Waited::Deadline) | Err(_) => return false,
-                }
+    let setter = ok(std::thread::Builder::new().name("test: wakes block_on's future".to_owned()).spawn(move || {
+        let clock = Monotonic::new();
+        let deadline = Deadline::after(clock.now(), Duration::from_secs(10));
+        // Each turn parks until a poll or the deadline, which ends it.
+        loop {
+            if let Some(waker) = setter_left.lock().take() {
+                setter_set.store(true, Ordering::Release);
+                waker.wake();
+                return true;
             }
-        }));
+            match setter_told.park("block_on's future to leave its waker", Some(deadline), &clock) {
+                Ok(Waited::Ready(())) => {}
+                Ok(Waited::Deadline) | Err(_) => return false,
+            }
+        }
+    }));
     let woken = block_on("a future another thread wakes", Some(Duration::from_secs(10)), future(set, left, told));
     assert_eq!(ok(woken), 7);
     assert!(ok(setter.join()), "the setter found the future's waker");

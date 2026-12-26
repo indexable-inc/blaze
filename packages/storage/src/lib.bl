@@ -30,7 +30,6 @@
 
 #![blaze::limit(io)]
 #![forbid(unsafe_code)]
-
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
@@ -43,8 +42,7 @@ use blaze_int::Int;
 use blaze_machine::Request;
 
 use blaze_block::{
-    Aligned, AlignedMut, BlockError, BlockIo, BlockIoExt, BlockKind, BlockOp, BlockSize,
-    Lba as BlockLba,
+    Aligned, AlignedMut, BlockError, BlockIo, BlockIoExt, BlockKind, BlockOp, BlockSize, Lba as BlockLba,
 };
 use blaze_digest::Blake3;
 use blaze_enum_int::DiscriminantInt;
@@ -53,12 +51,11 @@ use blaze_runtime::own::Capability;
 pub mod time_travel;
 
 pub use self::time_travel::{
-    DELTA_MAGIC, DeltaApplyReport, DeltaSink, DeltaSummary, HostAdminGrant, HostRetentionAdmin,
-    MAX_BITMAP_PAGES, MAX_LOGICAL_BLOCKS, MAX_SNAP_LABEL_LEN, MAX_SNAPSHOTS, NANOS_PER_DAY,
-    NANOS_PER_HOUR, NANOS_PER_WEEK, PruneReport, RADIX_FANOUT, ReadOnlySnapshot, RetentionPolicy,
-    SUPERBLOCK_MAGIC, SliceDeltaSink, SnapId, SnapshotControl, SnapshotMeta, TimeTravelCommitPhase,
-    TimeTravelError, TimeTravelPlant, TimeTravelSuperblock, TimeTravelVolume, VerifiedSuperblock,
-    VolumeWriter,
+    DELTA_MAGIC, DeltaApplyReport, DeltaSink, DeltaSummary, HostAdminGrant, HostRetentionAdmin, MAX_BITMAP_PAGES,
+    MAX_LOGICAL_BLOCKS, MAX_SNAP_LABEL_LEN, MAX_SNAPSHOTS, NANOS_PER_DAY, NANOS_PER_HOUR, NANOS_PER_WEEK, PruneReport,
+    RADIX_FANOUT, ReadOnlySnapshot, RetentionPolicy, SUPERBLOCK_MAGIC, SliceDeltaSink, SnapId, SnapshotControl,
+    SnapshotMeta, TimeTravelCommitPhase, TimeTravelError, TimeTravelPlant, TimeTravelSuperblock, TimeTravelVolume,
+    VerifiedSuperblock, VolumeWriter,
 };
 
 // ============================================================================
@@ -601,9 +598,7 @@ fn map_block_error(lba: Lba, err: BlockError) -> StorageError {
     match err.kind {
         BlockKind::Past { .. } => StorageError::OutOfBounds,
         BlockKind::NoHead => StorageError::NoValidSuperblock,
-        BlockKind::Corrupt { .. } => {
-            StorageError::CorruptPage { lba, expected_lba: lba, checksum_mismatch: true }
-        }
+        BlockKind::Corrupt { .. } => StorageError::CorruptPage { lba, expected_lba: lba, checksum_mismatch: true },
         BlockKind::Errno { code, .. } => StorageError::IoError { lba, op: err.op, errno: code },
         BlockKind::OtherBlock { .. }
         | BlockKind::NotAtomic { .. }
@@ -634,8 +629,11 @@ impl<B: BlockIo> BlockDriver for BlockIoDriver<B> {
         let Ok(mut io) = self.inner.try_borrow_mut() else {
             return Err(StorageError::IoError { lba, op: BlockOp::Read, errno: 0 });
         };
-        let aligned = AlignedMut::new(dst.as_bytes_mut(), BlockSize::PAGE)
-            .map_err(|_| StorageError::IoError { lba, op: BlockOp::Read, errno: 0 })?;
+        let aligned = AlignedMut::new(dst.as_bytes_mut(), BlockSize::PAGE).map_err(|_| StorageError::IoError {
+            lba,
+            op: BlockOp::Read,
+            errno: 0,
+        })?;
         io.read_blocks(BlockLba(lba.as_u64()), aligned).map_err(|e| map_block_error(lba, e))
     }
 
@@ -659,8 +657,7 @@ impl<B: BlockIo> BlockDriver for BlockIoDriver<B> {
                     };
                     let aligned = AlignedMut::new(buf.as_bytes_mut(), BlockSize::PAGE)
                         .map_err(|_| StorageError::IoError { lba, op: BlockOp::Read, errno: 0 })?;
-                    io.read_blocks(BlockLba(lba.as_u64()), aligned)
-                        .map_err(|e| map_block_error(lba, e))?;
+                    io.read_blocks(BlockLba(lba.as_u64()), aligned).map_err(|e| map_block_error(lba, e))?;
                 }
                 IoOp::Write { lba, slot } => {
                     if lba.as_u64() >= self.capacity_blocks {
@@ -670,10 +667,12 @@ impl<B: BlockIo> BlockDriver for BlockIoDriver<B> {
                     let Some(buf) = slots.get(slot_idx) else {
                         return Err(StorageError::InvalidSlot { slot, slots: slots.len() });
                     };
-                    let aligned = Aligned::new(buf.as_bytes(), BlockSize::PAGE)
-                        .map_err(|_| StorageError::IoError { lba, op: BlockOp::Write, errno: 0 })?;
-                    io.write_blocks(BlockLba(lba.as_u64()), aligned)
-                        .map_err(|e| map_block_error(lba, e))?;
+                    let aligned = Aligned::new(buf.as_bytes(), BlockSize::PAGE).map_err(|_| StorageError::IoError {
+                        lba,
+                        op: BlockOp::Write,
+                        errno: 0,
+                    })?;
+                    io.write_blocks(BlockLba(lba.as_u64()), aligned).map_err(|e| map_block_error(lba, e))?;
                 }
                 IoOp::Trim { start, count } => {
                     let Some(end) = start.as_u64().checked_add(u64::from(count)) else {
@@ -840,12 +839,7 @@ pub struct CheckedPage;
 
 impl CheckedPage {
     /// Encodes `(kind, lba, generation, payload)` into a freshly constructed 4 KiB block.
-    pub fn encode(
-        kind: PageKind,
-        lba: Lba,
-        generation: u64,
-        payload: &[u8],
-    ) -> Result<Block4K, StorageError> {
+    pub fn encode(kind: PageKind, lba: Lba, generation: u64, payload: &[u8]) -> Result<Block4K, StorageError> {
         let mut block = Block4K::ZERO;
         Self::encode_into(kind, lba, generation, payload, &mut block)?;
         Ok(block)
@@ -923,11 +917,7 @@ impl CheckedPage {
         }
         if magic != PAGE_MAGIC {
             if header_checksum == trailer_checksum {
-                return Err(StorageError::CorruptPage {
-                    lba: page_lba,
-                    expected_lba,
-                    checksum_mismatch: true,
-                });
+                return Err(StorageError::CorruptPage { lba: page_lba, expected_lba, checksum_mismatch: true });
             }
             return Err(StorageError::TornWrite { lba: expected_lba });
         }
@@ -935,11 +925,7 @@ impl CheckedPage {
             // Single-region corruption in header checksum leaves `actual == trailer`; any partial
             // overwrite across payload/trailer is a torn write.
             if actual_checksum == trailer_checksum {
-                return Err(StorageError::CorruptPage {
-                    lba: page_lba,
-                    expected_lba,
-                    checksum_mismatch: true,
-                });
+                return Err(StorageError::CorruptPage { lba: page_lba, expected_lba, checksum_mismatch: true });
             }
             return Err(StorageError::TornWrite { lba: expected_lba });
         }
@@ -947,52 +933,25 @@ impl CheckedPage {
         // 2. Misdirected write and payload/header bit-flip checks.
         let checksum_mismatch = actual_checksum != header_checksum;
         if page_lba != expected_lba {
-            return Err(StorageError::CorruptPage {
-                lba: page_lba,
-                expected_lba,
-                checksum_mismatch,
-            });
+            return Err(StorageError::CorruptPage { lba: page_lba, expected_lba, checksum_mismatch });
         }
         if checksum_mismatch {
-            return Err(StorageError::CorruptPage {
-                lba: page_lba,
-                expected_lba,
-                checksum_mismatch: true,
-            });
+            return Err(StorageError::CorruptPage { lba: page_lba, expected_lba, checksum_mismatch: true });
         }
 
         // 3. Kind and payload length bounds checks.
         let Some(kind) = PageKind::from_u8(kind_raw) else {
-            return Err(StorageError::CorruptPage {
-                lba: page_lba,
-                expected_lba,
-                checksum_mismatch: true,
-            });
+            return Err(StorageError::CorruptPage { lba: page_lba, expected_lba, checksum_mismatch: true });
         };
         let payload_len = usize::from(payload_len_u16);
         if payload_len > PAGE_MAX_PAYLOAD {
-            return Err(StorageError::CorruptPage {
-                lba: page_lba,
-                expected_lba,
-                checksum_mismatch: true,
-            });
+            return Err(StorageError::CorruptPage { lba: page_lba, expected_lba, checksum_mismatch: true });
         }
         let Some(payload) = raw.get(PAGE_HEADER_LEN..PAGE_HEADER_LEN + payload_len) else {
-            return Err(StorageError::CorruptPage {
-                lba: page_lba,
-                expected_lba,
-                checksum_mismatch: true,
-            });
+            return Err(StorageError::CorruptPage { lba: page_lba, expected_lba, checksum_mismatch: true });
         };
 
-        Ok(VerifiedPage {
-            kind,
-            flags,
-            lba: page_lba,
-            generation: header_gen,
-            checksum: header_checksum,
-            payload,
-        })
+        Ok(VerifiedPage { kind, flags, lba: page_lba, generation: header_gen, checksum: header_checksum, payload })
     }
 }
 
@@ -1162,13 +1121,7 @@ impl CowBlockStore {
         bitmap_set(&mut bitmap, root_lba);
         bitmap_set(&mut bitmap, free_bitmap_lba);
 
-        let sb = Superblock {
-            generation,
-            root_lba,
-            live_blocks: 4,
-            total_commits: 0,
-            free_bitmap_lba,
-        };
+        let sb = Superblock { generation, root_lba, live_blocks: 4, total_commits: 0, free_bitmap_lba };
 
         let mut dir_wire = [0u8; DIR_HEADER_LEN];
         write_u16_le(&mut dir_wire, 0, 0);
@@ -1181,20 +1134,8 @@ impl CowBlockStore {
         sb.encode_payload(&mut sb_wire);
 
         let mut slots = [Block4K::ZERO; 2];
-        CheckedPage::encode_into(
-            PageKind::Directory,
-            root_lba,
-            generation,
-            &dir_wire,
-            &mut slots[0],
-        )?;
-        CheckedPage::encode_into(
-            PageKind::FreeBitmap,
-            free_bitmap_lba,
-            generation,
-            &bm_wire,
-            &mut slots[1],
-        )?;
+        CheckedPage::encode_into(PageKind::Directory, root_lba, generation, &dir_wire, &mut slots[0])?;
+        CheckedPage::encode_into(PageKind::FreeBitmap, free_bitmap_lba, generation, &bm_wire, &mut slots[1])?;
 
         let mut batch = IoBatch::<2>::new();
         {
@@ -1207,13 +1148,7 @@ impl CowBlockStore {
 
         let sb_lba = Lba::superblock_for_gen(generation);
         let mut sb_slot = [Block4K::ZERO; 1];
-        CheckedPage::encode_into(
-            PageKind::Superblock,
-            sb_lba,
-            generation,
-            &sb_wire,
-            &mut sb_slot[0],
-        )?;
+        CheckedPage::encode_into(PageKind::Superblock, sb_lba, generation, &sb_wire, &mut sb_slot[0])?;
         let mut sb_batch = IoBatch::<1>::new();
         sb_batch.writer().push_write(sb_lba, 0)?;
         let _ = driver.execute_batch(vol.submit_batch(&sb_batch), &mut sb_slot)?;
@@ -1243,10 +1178,7 @@ impl CowBlockStore {
     }
 
     /// Recovers with an explicit [`CowPlant`] (testing seam).
-    pub fn recover_with_plant(
-        driver: &impl BlockDriver,
-        plant: CowPlant,
-    ) -> Result<Self, StorageError> {
+    pub fn recover_with_plant(driver: &impl BlockDriver, plant: CowPlant) -> Result<Self, StorageError> {
         let capacity = driver.capacity_blocks();
         if capacity < 4 {
             return Err(StorageError::OutOfSpace);
@@ -1260,8 +1192,7 @@ impl CowBlockStore {
         driver.read_block(Lba::SUPERBLOCK_A, &mut blk_a)?;
         driver.read_block(Lba::SUPERBLOCK_B, &mut blk_b)?;
 
-        let sb_a = match CheckedPage::verify(Lba::SUPERBLOCK_A, &blk_a)
-            .and_then(|vp| Superblock::decode_verified(&vp))
+        let sb_a = match CheckedPage::verify(Lba::SUPERBLOCK_A, &blk_a).and_then(|vp| Superblock::decode_verified(&vp))
         {
             Ok(sb) => Some(sb),
             Err(
@@ -1271,8 +1202,7 @@ impl CowBlockStore {
             ) => None,
             Err(other) => return Err(other),
         };
-        let sb_b = match CheckedPage::verify(Lba::SUPERBLOCK_B, &blk_b)
-            .and_then(|vp| Superblock::decode_verified(&vp))
+        let sb_b = match CheckedPage::verify(Lba::SUPERBLOCK_B, &blk_b).and_then(|vp| Superblock::decode_verified(&vp))
         {
             Ok(sb) => Some(sb),
             Err(
@@ -1284,13 +1214,7 @@ impl CowBlockStore {
         };
 
         let winning = match (sb_a, sb_b) {
-            (Some(a), Some(b)) => {
-                if a.generation >= b.generation {
-                    a
-                } else {
-                    b
-                }
-            }
+            (Some(a), Some(b)) => if a.generation >= b.generation { a } else { b },
             (Some(a), None) => a,
             (None, Some(b)) => b,
             (None, None) => return Err(StorageError::NoValidSuperblock),
@@ -1470,9 +1394,7 @@ impl CowBlockStore {
                 }
             } else {
                 let mut insert_at = self.dirty_len;
-                while insert_at > 0
-                    && self.dirty_lbas.get(insert_at - 1).is_some_and(|it| it.as_u64() < 2)
-                {
+                while insert_at > 0 && self.dirty_lbas.get(insert_at - 1).is_some_and(|it| it.as_u64() < 2) {
                     if let Some(prev) = self.dirty_lbas.get(insert_at - 1).copied() {
                         if let Some(dst) = self.dirty_lbas.get_mut(insert_at) {
                             *dst = prev;
@@ -1556,13 +1478,8 @@ struct StagedOp {
 }
 
 impl StagedOp {
-    const EMPTY: Self = Self {
-        kind: StagedKind::Empty,
-        key: [0u8; MAX_KEY_LEN],
-        key_len: 0,
-        val: [0u8; MAX_KV_VAL_LEN],
-        val_len: 0,
-    };
+    const EMPTY: Self =
+        Self { kind: StagedKind::Empty, key: [0u8; MAX_KEY_LEN], key_len: 0, val: [0u8; MAX_KV_VAL_LEN], val_len: 0 };
 
     fn key_slice(&self) -> &[u8] {
         let len = usize::from(self.key_len);
@@ -1707,10 +1624,7 @@ impl CowKv {
     }
 
     /// Recovers a [`CowKv`] with an explicit [`CowPlant`].
-    pub fn recover_with_plant(
-        driver: &impl BlockDriver,
-        plant: CowPlant,
-    ) -> Result<Self, StorageError> {
+    pub fn recover_with_plant(driver: &impl BlockDriver, plant: CowPlant) -> Result<Self, StorageError> {
         let store = CowBlockStore::recover_with_plant(driver, plant)?;
         let mut root_blk = Block4K::ZERO;
         driver.read_block(store.root_lba(), &mut root_blk)?;
@@ -1740,13 +1654,7 @@ impl CowKv {
             }
         }
 
-        Ok(Self {
-            store,
-            entries,
-            entry_count,
-            staged: [StagedOp::EMPTY; MAX_STAGED_OPS],
-            staged_len: 0,
-        })
+        Ok(Self { store, entries, entry_count, staged: [StagedOp::EMPTY; MAX_STAGED_OPS], staged_len: 0 })
     }
 
     /// Underlying [`CowBlockStore`] metadata and accounting.
@@ -1836,11 +1744,7 @@ impl CowKv {
     #[inline]
     #[must_use]
     pub fn key_at(&self, idx: usize) -> Option<&[u8]> {
-        if idx < self.entry_count {
-            self.entries.get(idx).map(DirEntry::key_slice)
-        } else {
-            None
-        }
+        if idx < self.entry_count { self.entries.get(idx).map(DirEntry::key_slice) } else { None }
     }
 
     /// Reads the value for `key`, checking staged writes first and otherwise reading & verifying
@@ -1868,11 +1772,7 @@ impl CowKv {
     }
 
     /// Reads and verifies the committed value for `key` directly from `driver`.
-    pub fn get_committed(
-        &self,
-        driver: &impl BlockDriver,
-        key: &[u8],
-    ) -> Result<KvValue, StorageError> {
+    pub fn get_committed(&self, driver: &impl BlockDriver, key: &[u8]) -> Result<KvValue, StorageError> {
         validate_key(key)?;
         let Some(idx) = self.find_committed(key) else {
             return Err(StorageError::KeyNotFound);
@@ -2036,13 +1936,7 @@ impl CowKv {
                     let Some(page_dst) = data_pages.get_mut(data_page_count) else {
                         return Err(StorageError::BatchFull);
                     };
-                    CheckedPage::encode_into(
-                        PageKind::Data,
-                        new_lba,
-                        next_gen,
-                        op.val_slice(),
-                        page_dst,
-                    )?;
+                    CheckedPage::encode_into(PageKind::Data, new_lba, next_gen, op.val_slice(), page_dst)?;
                     data_batch.writer().push_write(new_lba, slot)?;
                     data_page_count += 1;
                     push_lba(&mut dirty_lbas, &mut dirty_len, new_lba)?;
@@ -2131,13 +2025,7 @@ impl CowKv {
         let Some(bm_page_dst) = data_pages.get_mut(data_page_count) else {
             return Err(StorageError::BatchFull);
         };
-        CheckedPage::encode_into(
-            PageKind::FreeBitmap,
-            new_bitmap_lba,
-            next_gen,
-            &bm_wire,
-            bm_page_dst,
-        )?;
+        CheckedPage::encode_into(PageKind::FreeBitmap, new_bitmap_lba, next_gen, &bm_wire, bm_page_dst)?;
         data_batch.writer().push_write(new_bitmap_lba, bm_slot)?;
         data_page_count += 1;
         push_lba(&mut dirty_lbas, &mut dirty_len, new_bitmap_lba)?;
@@ -2154,8 +2042,7 @@ impl CowKv {
         let superblock_lba = Lba::superblock_for_gen(next_gen);
         let mut sb_wire = [0u8; SUPERBLOCK_PAYLOAD_LEN];
         next_superblock.encode_payload(&mut sb_wire);
-        let superblock_page =
-            CheckedPage::encode(PageKind::Superblock, superblock_lba, next_gen, &sb_wire)?;
+        let superblock_page = CheckedPage::encode(PageKind::Superblock, superblock_lba, next_gen, &sb_wire)?;
         push_lba(&mut dirty_lbas, &mut dirty_len, superblock_lba)?;
 
         Ok(Some(PreparedCommit {
@@ -2186,8 +2073,7 @@ impl CowKv {
     ) -> Result<CommitPhase, StorageError> {
         match prepared.phase {
             CommitPhase::WriteDataPages => {
-                let slice =
-                    prepared.data_pages.get_mut(..prepared.data_page_count).unwrap_or(&mut []);
+                let slice = prepared.data_pages.get_mut(..prepared.data_page_count).unwrap_or(&mut []);
                 let _ = driver.execute_batch(vol.submit_batch(&prepared.data_batch), slice)?;
                 prepared.phase = match self.store.plant {
                     CowPlant::None => CommitPhase::SyncDataBarrier,
@@ -2224,8 +2110,7 @@ impl CowKv {
                     reclaimed = reclaimed.saturating_add(driver.execute_trim(vol.trim(old_lba, 1))?);
                 }
                 prepared.trimmed_blocks = reclaimed;
-                self.store.trimmed_blocks_total =
-                    self.store.trimmed_blocks_total.saturating_add(u64::from(reclaimed));
+                self.store.trimmed_blocks_total = self.store.trimmed_blocks_total.saturating_add(u64::from(reclaimed));
                 prepared.phase = CommitPhase::Committed;
             }
             CommitPhase::Committed => {}
@@ -2398,10 +2283,9 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
             }
             idx += 1;
         }
-        let (Some(lba_slot), Some(data_slot)) = (
-            self.unsynced_lba.get_mut(self.unsynced_len),
-            self.unsynced_data.get_mut(self.unsynced_len),
-        ) else {
+        let (Some(lba_slot), Some(data_slot)) =
+            (self.unsynced_lba.get_mut(self.unsynced_len), self.unsynced_data.get_mut(self.unsynced_len))
+        else {
             return Err(StorageError::BatchFull);
         };
         *lba_slot = lba;
@@ -2496,9 +2380,7 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
                     let tear_len = tear_u64.saturate::<usize>();
                     if let Some(dst_blk) = self.platter.get_mut(idx) {
                         if let Some(src_blk) = self.unsynced_data.get(i) {
-                            if let (Some(dst), Some(src)) =
-                                (dst_blk.0.get_mut(..tear_len), src_blk.0.get(..tear_len))
-                            {
+                            if let (Some(dst), Some(src)) = (dst_blk.0.get_mut(..tear_len), src_blk.0.get(..tear_len)) {
                                 dst.copy_from_slice(src);
                             }
                         }
@@ -2541,11 +2423,7 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
     }
 
     /// Injects a misdirected write by copying the durable page at `src_lba` onto `dst_lba`.
-    pub fn inject_misdirected_write(
-        &mut self,
-        src_lba: Lba,
-        dst_lba: Lba,
-    ) -> Result<(), StorageError> {
+    pub fn inject_misdirected_write(&mut self, src_lba: Lba, dst_lba: Lba) -> Result<(), StorageError> {
         let src_idx = lba_to_index(src_lba, BLOCKS)?;
         let dst_idx = lba_to_index(dst_lba, BLOCKS)?;
         let Some(&src_blk) = self.platter.get(src_idx) else {
@@ -2588,9 +2466,7 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
     }
 }
 
-impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> BlockDriver
-    for SimBlockVol<BLOCKS, UNSYNCED_CAP>
-{
+impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> BlockDriver for SimBlockVol<BLOCKS, UNSYNCED_CAP> {
     fn capacity_blocks(&self) -> u64 {
         BLOCKS.widen_to::<u64>()
     }
@@ -2761,10 +2637,7 @@ fn bitmap_count_ones(bitmap: &[u64; BITMAP_WORDS]) -> u64 {
     total
 }
 
-fn alloc_free_lba(
-    bitmap: &mut [u64; BITMAP_WORDS],
-    capacity_blocks: u64,
-) -> Result<Lba, StorageError> {
+fn alloc_free_lba(bitmap: &mut [u64; BITMAP_WORDS], capacity_blocks: u64) -> Result<Lba, StorageError> {
     let mut cand = Lba::FIRST_DATA.as_u64();
     while cand < capacity_blocks {
         let lba = Lba(cand);
@@ -2777,20 +2650,14 @@ fn alloc_free_lba(
     Err(StorageError::OutOfSpace)
 }
 
-fn encode_bitmap_payload(
-    capacity_blocks: u64,
-    bitmap: &[u64; BITMAP_WORDS],
-    dst: &mut [u8; BITMAP_PAYLOAD_LEN],
-) {
+fn encode_bitmap_payload(capacity_blocks: u64, bitmap: &[u64; BITMAP_WORDS], dst: &mut [u8; BITMAP_PAYLOAD_LEN]) {
     write_u64_le(dst, 0, capacity_blocks);
     for (i, &word) in bitmap.iter().enumerate() {
         write_u64_le(dst, 8 + i * 8, word);
     }
 }
 
-fn decode_bitmap_verified(
-    page: &VerifiedPage<'_>,
-) -> Result<(u64, [u64; BITMAP_WORDS]), StorageError> {
+fn decode_bitmap_verified(page: &VerifiedPage<'_>) -> Result<(u64, [u64; BITMAP_WORDS]), StorageError> {
     if page.kind() != PageKind::FreeBitmap {
         return Err(StorageError::UnexpectedPageKind {
             lba: page.lba(),
@@ -2800,11 +2667,7 @@ fn decode_bitmap_verified(
     }
     let p = page.payload();
     if p.len() != BITMAP_PAYLOAD_LEN {
-        return Err(StorageError::CorruptPage {
-            lba: page.lba(),
-            expected_lba: page.lba(),
-            checksum_mismatch: true,
-        });
+        return Err(StorageError::CorruptPage { lba: page.lba(), expected_lba: page.lba(), checksum_mismatch: true });
     }
     let capacity = le::get_u64(p, 0).unwrap_or(0);
     let mut bitmap = [0u64; BITMAP_WORDS];
@@ -2853,20 +2716,12 @@ fn decode_directory_verified(
     }
     let p = page.payload();
     if p.len() < DIR_HEADER_LEN {
-        return Err(StorageError::CorruptPage {
-            lba: page.lba(),
-            expected_lba: page.lba(),
-            checksum_mismatch: true,
-        });
+        return Err(StorageError::CorruptPage { lba: page.lba(), expected_lba: page.lba(), checksum_mismatch: true });
     }
     let count = usize::from(le::get_u16(p, 0).unwrap_or(u16::MAX));
     let expected_len = DIR_HEADER_LEN + count * DIR_ENTRY_WIRE_LEN;
     if count > MAX_KV_ENTRIES || p.len() != expected_len {
-        return Err(StorageError::CorruptPage {
-            lba: page.lba(),
-            expected_lba: page.lba(),
-            checksum_mismatch: true,
-        });
+        return Err(StorageError::CorruptPage { lba: page.lba(), expected_lba: page.lba(), checksum_mismatch: true });
     }
     let mut off = DIR_HEADER_LEN;
     for slot in out.get_mut(..count).unwrap_or(&mut []) {
@@ -2941,9 +2796,9 @@ mod tests {
     use core::mem::size_of;
 
     use super::{
-        BLOCK_SIZE, BLOCK_SIZE_U64, BatchFull, Block4K, BlockDriver, BlockVol, CheckedPage,
-        CommitPhase, CowBlockStore, CowKv, CowPlant, IoBatch, Lba, MAX_KV_VAL_LEN,
-        PAGE_HEADER_LEN, PAGE_TRAILER_OFFSET, PageKind, SimBlockVol, SplitMix64, StorageError,
+        BLOCK_SIZE, BLOCK_SIZE_U64, BatchFull, Block4K, BlockDriver, BlockVol, CheckedPage, CommitPhase, CowBlockStore,
+        CowKv, CowPlant, IoBatch, Lba, MAX_KV_VAL_LEN, PAGE_HEADER_LEN, PAGE_TRAILER_OFFSET, PageKind, SimBlockVol,
+        SplitMix64, StorageError,
     };
 
     impl fmt::Debug for Lba {
@@ -2994,9 +2849,7 @@ mod tests {
                     .field("expected_lba", expected_lba)
                     .field("checksum_mismatch", checksum_mismatch)
                     .finish(),
-                StorageError::TornWrite { lba } => {
-                    f.debug_struct("TornWrite").field("lba", lba).finish()
-                }
+                StorageError::TornWrite { lba } => f.debug_struct("TornWrite").field("lba", lba).finish(),
                 StorageError::NoValidSuperblock => f.write_str("NoValidSuperblock"),
                 StorageError::KeyNotFound => f.write_str("KeyNotFound"),
                 StorageError::TableFull => f.write_str("TableFull"),
@@ -3016,12 +2869,9 @@ mod tests {
                     .field("found", found)
                     .finish(),
                 StorageError::ReadOnly => f.write_str("ReadOnly"),
-                StorageError::IoError { lba, op, errno } => f
-                    .debug_struct("IoError")
-                    .field("lba", lba)
-                    .field("op", op)
-                    .field("errno", errno)
-                    .finish(),
+                StorageError::IoError { lba, op, errno } => {
+                    f.debug_struct("IoError").field("lba", lba).field("op", op).field("errno", errno).finish()
+                }
             }
         }
     }
@@ -3038,12 +2888,7 @@ mod tests {
 
     impl ShadowOracle {
         const fn new(generation: u64) -> Self {
-            Self {
-                generation,
-                present: [false; ORACLE_KEYS],
-                vals: [[0u8; 64]; ORACLE_KEYS],
-                lens: [0; ORACLE_KEYS],
-            }
+            Self { generation, present: [false; ORACLE_KEYS], vals: [[0u8; 64]; ORACLE_KEYS], lens: [0; ORACLE_KEYS] }
         }
 
         fn put(&mut self, key_id: usize, data: &[u8]) {
@@ -3121,16 +2966,11 @@ mod tests {
         len
     }
 
-    fn stage_random_tx(
-        rng: &mut SplitMix64,
-        kv: &mut CowKv,
-        oracle_next: &mut ShadowOracle,
-    ) -> bool {
+    fn stage_random_tx(rng: &mut SplitMix64, kv: &mut CowKv, oracle_next: &mut ShadowOracle) -> bool {
         let ops_u64 = 1 + (rng.next_u64() % 4);
         let ops = usize::try_from(ops_u64).unwrap_or(1);
         for _ in 0..ops {
-            let key_id = usize::try_from(rng.next_u64() % u64::try_from(ORACLE_KEYS).unwrap_or(1))
-                .unwrap_or(0);
+            let key_id = usize::try_from(rng.next_u64() % u64::try_from(ORACLE_KEYS).unwrap_or(1)).unwrap_or(0);
             let key = make_key(key_id);
             let do_delete = (rng.next_u64() % 4) == 0 && oracle_next.present[key_id];
             if do_delete {
@@ -3193,10 +3033,7 @@ mod tests {
                     1 => {
                         // Crash Phase A: Mid-data-batch (submit only a partial prefix of Phase 1
                         // data writes, then sudden power loss).
-                        let prepared = kv
-                            .prepare_commit()
-                            .expect("prepare_commit")
-                            .expect("non-empty staged tx");
+                        let prepared = kv.prepare_commit().expect("prepare_commit").expect("non-empty staged tx");
                         let batch_slice = prepared.data_batch().as_slice();
                         let prefix_u64 = 1 + (rng.next_u64() % u64::try_from(batch_slice.len()).unwrap_or(1));
                         let prefix = usize::try_from(prefix_u64).unwrap_or(1);
@@ -3222,13 +3059,8 @@ mod tests {
                     2 => {
                         // Crash Phase B: Pre-barrier (full data/dir/bitmap batch written to
                         // volatile cache, NO sync() barrier yet, then power loss).
-                        let mut prepared = kv
-                            .prepare_commit()
-                            .expect("prepare_commit")
-                            .expect("non-empty staged tx");
-                        let phase = kv
-                            .step_commit_phase(&mut prepared, vol, &mut sim)
-                            .expect("phase 1 write data");
+                        let mut prepared = kv.prepare_commit().expect("prepare_commit").expect("non-empty staged tx");
+                        let phase = kv.step_commit_phase(&mut prepared, vol, &mut sim).expect("phase 1 write data");
                         assert_eq!(phase, CommitPhase::SyncDataBarrier);
                         let cr = sim.crash(crash_seed);
                         total_dropped += cr.dropped;
@@ -3245,10 +3077,7 @@ mod tests {
                     3 => {
                         // Crash Phase C: Mid-superblock-write (data/dir/bitmap synced on platter,
                         // alternating superblock staged in volatile buffer, crash before sync).
-                        let mut prepared = kv
-                            .prepare_commit()
-                            .expect("prepare_commit")
-                            .expect("non-empty staged tx");
+                        let mut prepared = kv.prepare_commit().expect("prepare_commit").expect("non-empty staged tx");
                         assert_eq!(
                             kv.step_commit_phase(&mut prepared, vol, &mut sim).expect("p1"),
                             CommitPhase::SyncDataBarrier
@@ -3284,10 +3113,7 @@ mod tests {
                     _ => {
                         // Crash Phase D: Post-commit-pre-trim (superblock synced -> acknowledged!
                         // Crash before Phase 5 trim executes: MUST equal exact gen + 1!).
-                        let mut prepared = kv
-                            .prepare_commit()
-                            .expect("prepare_commit")
-                            .expect("non-empty staged tx");
+                        let mut prepared = kv.prepare_commit().expect("prepare_commit").expect("non-empty staged tx");
                         assert_eq!(
                             kv.step_commit_phase(&mut prepared, vol, &mut sim).expect("p1"),
                             CommitPhase::SyncDataBarrier
@@ -3337,9 +3163,7 @@ mod tests {
 
         for seed in 0u64..128 {
             let mut sim = SimBlockVol::<64, 24>::new();
-            let mut kv =
-                CowKv::format_with_plant(vol, &mut sim, CowPlant::SkipPreSuperblockBarrier)
-                    .expect("format");
+            let mut kv = CowKv::format_with_plant(vol, &mut sim, CowPlant::SkipPreSuperblockBarrier).expect("format");
             let mut oracle_prev = ShadowOracle::new(1);
             let mut oracle_next = ShadowOracle::new(2);
 
@@ -3354,14 +3178,8 @@ mod tests {
 
             let mut prepared = kv.prepare_commit().expect("prepare").expect("staged");
             // With `SkipPreSuperblockBarrier`, Phase 1 jumps straight to `WriteSuperblock`!
-            assert_eq!(
-                kv.step_commit_phase(&mut prepared, vol, &mut sim).expect("p1"),
-                CommitPhase::WriteSuperblock
-            );
-            assert_eq!(
-                kv.step_commit_phase(&mut prepared, vol, &mut sim).expect("p3"),
-                CommitPhase::SyncSuperblock
-            );
+            assert_eq!(kv.step_commit_phase(&mut prepared, vol, &mut sim).expect("p1"), CommitPhase::WriteSuperblock);
+            assert_eq!(kv.step_commit_phase(&mut prepared, vol, &mut sim).expect("p3"), CommitPhase::SyncSuperblock);
 
             // Both data/dir/bitmap pages AND the new superblock sit in `unsynced` concurrently!
             let _ = sim.crash(seed.wrapping_mul(31_337).wrapping_add(7));
@@ -3388,10 +3206,7 @@ mod tests {
             }
         }
 
-        assert!(
-            caught_corrupt_or_torn > 0,
-            "DST oracle MUST catch missing pre-superblock sync() barrier"
-        );
+        assert!(caught_corrupt_or_torn > 0, "DST oracle MUST catch missing pre-superblock sync() barrier");
     }
 
     #[test]
@@ -3416,10 +3231,8 @@ mod tests {
         let lba_b = Lba(6);
         let payload_v1 = b"alpha-generation-one-payload";
         let payload_v2 = b"beta-generation-two-payload-extended";
-        let page_v1 =
-            CheckedPage::encode(PageKind::Data, lba_a, 1, payload_v1).expect("encode v1");
-        let page_v2 =
-            CheckedPage::encode(PageKind::Data, lba_a, 2, payload_v2).expect("encode v2");
+        let page_v1 = CheckedPage::encode(PageKind::Data, lba_a, 1, payload_v1).expect("encode v1");
+        let page_v2 = CheckedPage::encode(PageKind::Data, lba_a, 2, payload_v2).expect("encode v2");
 
         // Sanity: valid page verifies once into VerifiedPage proof token.
         let verified = CheckedPage::verify(lba_a, &page_v1).expect("valid v1");
@@ -3442,11 +3255,7 @@ mod tests {
             let err = CheckedPage::verify(lba_a, &blk).err();
             assert_eq!(
                 err,
-                Some(StorageError::CorruptPage {
-                    lba: lba_a,
-                    expected_lba: lba_a,
-                    checksum_mismatch: true,
-                }),
+                Some(StorageError::CorruptPage { lba: lba_a, expected_lba: lba_a, checksum_mismatch: true }),
                 "bitflip at byte {byte_idx} must fail with CorruptPage(checksum_mismatch: true)"
             );
         }
@@ -3480,11 +3289,7 @@ mod tests {
         misdirected_sim.read_block(lba_b, &mut dst_blk).expect("read dst");
         assert_eq!(
             CheckedPage::verify(lba_b, &dst_blk).err(),
-            Some(StorageError::CorruptPage {
-                lba: lba_a,
-                expected_lba: lba_b,
-                checksum_mismatch: false,
-            })
+            Some(StorageError::CorruptPage { lba: lba_a, expected_lba: lba_b, checksum_mismatch: false })
         );
 
         // Oversized payload fails loudly with PayloadTooLarge.
@@ -3495,10 +3300,7 @@ mod tests {
         ));
         let mut kv_tmp = CowKv::format(BlockVol::<16>::grant_for_host(), &mut sim).expect("fmt");
         let too_big_val = [0u8; MAX_KV_VAL_LEN + 1];
-        assert!(matches!(
-            kv_tmp.put(b"k", &too_big_val),
-            Err(StorageError::PayloadTooLarge { .. })
-        ));
+        assert!(matches!(kv_tmp.put(b"k", &too_big_val), Err(StorageError::PayloadTooLarge { .. })));
     }
 
     #[test]
@@ -3614,12 +3416,8 @@ mod tests {
 
     #[test]
     fn block_io_driver_bridges_sim_block_io_to_cow_kv() {
-        let sim_io = blaze_block::SimBlockIo::new_4k(
-            blaze_block::Blocks(32),
-            12345,
-            std::alloc::System,
-        )
-        .expect("sim block io");
+        let sim_io =
+            blaze_block::SimBlockIo::new_4k(blaze_block::Blocks(32), 12345, std::alloc::System).expect("sim block io");
         let mut drv = super::BlockIoDriver::from_ext(sim_io);
         assert_eq!(drv.capacity_blocks(), 32);
 

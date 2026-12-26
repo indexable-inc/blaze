@@ -866,9 +866,8 @@ pub fn create_file(
 ) -> Result<Handle, WinError> {
     // SAFETY: `path` is NUL-terminated within its slice (`WideCStr`); a null security pointer
     // and a null template are documented as "none"; the other arguments are numbers.
-    let handle = unsafe {
-        CreateFileW(path.as_ptr(), access, share, core::ptr::null(), disposition, flags, Handle::NULL)
-    };
+    let handle =
+        unsafe { CreateFileW(path.as_ptr(), access, share, core::ptr::null(), disposition, flags, Handle::NULL) };
     if handle.is_invalid() { Err(WinError::last()) } else { Ok(handle) }
 }
 
@@ -935,10 +934,7 @@ pub fn get_file_information<T: FileInformation>(file: Handle) -> Result<T, WinEr
     let mut info = MaybeUninit::<T>::zeroed();
     // SAFETY: FileInformation pairs the class with this aligned fixed-size record.
     // The synchronous query has exclusive access to its full checked byte size.
-    unsafe {
-        GetFileInformationByHandleEx(file, T::CLASS, info.as_mut_ptr().cast(), size)
-    }
-    .ok()?;
+    unsafe { GetFileInformationByHandleEx(file, T::CLASS, info.as_mut_ptr().cast(), size) }.ok()?;
     // SAFETY: the call succeeded. All fields started zeroed, including any left
     // untouched by the filesystem, and FileInformation permits every bit pattern.
     Ok(unsafe { info.assume_init() })
@@ -949,25 +945,14 @@ pub fn set_file_information<T: FileInformation>(file: Handle, info: &T) -> Resul
     let size = information_size::<T>()?;
     // SAFETY: FileInformation matches the class to this fixed, pointer-free record.
     // The setter only reads it during the call, within the checked byte count.
-    unsafe {
-        SetFileInformationByHandle(
-            file,
-            T::CLASS,
-            core::ptr::from_ref(info).cast(),
-            size,
-        )
-    }
-    .ok()
+    unsafe { SetFileInformationByHandle(file, T::CLASS, core::ptr::from_ref(info).cast(), size) }.ok()
 }
 
 /// `MoveFileExW`: atomically replaces `to` with `from` (`MOVEFILE_REPLACE_EXISTING`, optionally
 /// with `MOVEFILE_WRITE_THROUGH`).
 pub fn move_file_replace(from: WideCStr<'_>, to: WideCStr<'_>, write_through: bool) -> Result<(), WinError> {
-    let flags = if write_through {
-        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
-    } else {
-        MOVEFILE_REPLACE_EXISTING
-    };
+    let flags =
+        if write_through { MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH } else { MOVEFILE_REPLACE_EXISTING };
     // SAFETY: both `from` and `to` are NUL-terminated UTF-16 slices (`WideCStr`).
     unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) }.ok()
 }
@@ -1089,10 +1074,8 @@ pub fn read_file_sync(file: Handle, dst: &mut [u8]) -> Result<usize, WinError> {
     let mut got = 0u32;
     // SAFETY: the checked synchronous duplicate cannot retain the writable prefix
     // of dst or the separate count output after this call with null OVERLAPPED.
-    unsafe {
-        ReadFile(owned.handle(), dst.as_mut_ptr(), want, core::ptr::addr_of_mut!(got), core::ptr::null_mut())
-    }
-    .ok()?;
+    unsafe { ReadFile(owned.handle(), dst.as_mut_ptr(), want, core::ptr::addr_of_mut!(got), core::ptr::null_mut()) }
+        .ok()?;
     checked_count(got, want)
 }
 
@@ -1103,10 +1086,8 @@ pub fn write_file_sync(file: Handle, src: &[u8]) -> Result<usize, WinError> {
     let mut wrote = 0u32;
     // SAFETY: the checked synchronous duplicate cannot retain the readable prefix
     // of src or the separate count output after this call with null OVERLAPPED.
-    unsafe {
-        WriteFile(owned.handle(), src.as_ptr(), want, core::ptr::addr_of_mut!(wrote), core::ptr::null_mut())
-    }
-    .ok()?;
+    unsafe { WriteFile(owned.handle(), src.as_ptr(), want, core::ptr::addr_of_mut!(wrote), core::ptr::null_mut()) }
+        .ok()?;
     checked_count(wrote, want)
 }
 
@@ -1236,9 +1217,8 @@ enum Transfer<'a> {
 
 fn private_event() -> Result<super::OwnedHandle, WinError> {
     // SAFETY: null name and attributes request a private event with default security.
-    let event = unsafe {
-        super::threading::CreateEventW(core::ptr::null(), Bool::TRUE, Bool::FALSE, core::ptr::null())
-    };
+    let event =
+        unsafe { super::threading::CreateEventW(core::ptr::null(), Bool::TRUE, Bool::FALSE, core::ptr::null()) };
     if event.is_null() {
         return Err(WinError::last());
     }
@@ -1317,13 +1297,7 @@ pub fn flush_data_sync(file: Handle) -> Result<(), WinError> {
     // SAFETY: NtFlushBuffersFileEx is synchronous even for overlapped files.
     // iosb is a live exclusive output and the reserved parameters are null/zero.
     let status = unsafe {
-        NtFlushBuffersFileEx(
-            file,
-            FLUSH_FLAGS_FILE_DATA_SYNC_ONLY,
-            core::ptr::null(),
-            0,
-            core::ptr::addr_of_mut!(iosb),
-        )
+        NtFlushBuffersFileEx(file, FLUSH_FLAGS_FILE_DATA_SYNC_ONLY, core::ptr::null(), 0, core::ptr::addr_of_mut!(iosb))
     };
     super::foundation::check_ntstatus(status)
 }
@@ -1353,9 +1327,7 @@ pub fn remove_directory(path: WideCStr<'_>) -> Result<(), WinError> {
 /// `SetFileInformationByHandle(FileDispositionInfoEx)`: marks an open handle (opened with `DELETE`)
 /// for POSIX-semantics unlink immediately on close.
 pub fn dispose_posix(file: Handle) -> Result<(), WinError> {
-    let info = FILE_DISPOSITION_INFO_EX {
-        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    };
+    let info = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS };
     set_file_information(file, &info)
 }
 
@@ -1423,11 +1395,7 @@ pub fn open_null_device(writable: bool, inheritable: bool) -> Result<super::Owne
         lpSecurityDescriptor: core::ptr::null_mut(),
         bInheritHandle: Bool::from(inheritable),
     };
-    let access = if writable {
-        super::foundation::GENERIC_WRITE
-    } else {
-        super::foundation::GENERIC_READ
-    };
+    let access = if writable { super::foundation::GENERIC_WRITE } else { super::foundation::GENERIC_READ };
     // SAFETY: `nul_w` is a NUL-terminated UTF-16 device name and `sa` is live for the call.
     let handle = unsafe {
         CreateFileW(

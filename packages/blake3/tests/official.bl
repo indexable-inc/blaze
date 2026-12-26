@@ -87,11 +87,8 @@ fn length(tape: &Tape) -> usize {
 fn agrees(tape: &Tape) {
     let mut key = [0u8; 32];
     tape.fill(&mut key, "key");
-    let contexts = [
-        "",
-        "blaze v2 file 1",
-        "a context longer than one block of sixty-four bytes, so its key takes two blocks",
-    ];
+    let contexts =
+        ["", "blaze v2 file 1", "a context longer than one block of sixty-four bytes, so its key takes two blocks"];
     let context = contexts[tape.index(contexts.len(), "context")];
     let context_key = blake3::hazmat::hash_derive_key_context(context);
     assert_eq!(blaze_blake3::context_key(context), context_key, "the context key of {context:?}");
@@ -159,8 +156,7 @@ fn official_blake3_agrees() {
 /// each leaf and tree shape the hasher makes, without the search.
 #[test]
 fn every_length_to_nineteen_chunks() {
-    let input: Vec<u8> =
-        (0..19 * 1024 + 1).map(|at: u32| at.wrapping_mul(2_654_435_761).to_be_bytes()[0]).collect();
+    let input: Vec<u8> = (0..19 * 1024 + 1).map(|at: u32| at.wrapping_mul(2_654_435_761).to_be_bytes()[0]).collect();
     // Under Miri, the lengths at each block, chunk and batch boundary only.
     let lens: Vec<usize> = if cfg!(miri) {
         [0, 1, 63, 64, 65, 1023, 1024, 1025, 2048, 2049, 8 * 1024, 8 * 1024 + 1]

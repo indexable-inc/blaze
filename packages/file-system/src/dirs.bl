@@ -29,7 +29,9 @@ use core::fmt::Write as _;
 
 use blaze_core::{Done, Effect, FileName, IoError};
 
-use super::{Dir, Durable, FsError, FsKind, FsOp, ReadWrite, Unsynced, call, names_started, stat, sync_names, unexpected};
+use super::{
+    Dir, Durable, FsError, FsKind, FsOp, ReadWrite, Unsynced, call, names_started, stat, sync_names, unexpected,
+};
 use blaze_path::Path;
 use blaze_runtime::cx::Cx;
 
@@ -93,7 +95,13 @@ impl Dir<ReadWrite> {
     }
 
     /// [`Dir::remove_dir`], with the test's planted bug when `plant` says so.
-    pub(crate) fn remove_dir_in(&self, cx: &Cx, path: &Path, durable: Durable, plant: DirsPlant) -> Result<(), FsError> {
+    pub(crate) fn remove_dir_in(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        durable: Durable,
+        plant: DirsPlant,
+    ) -> Result<(), FsError> {
         let name = self.beneath(path);
         // clone: the effect's name, a refcount.
         let dir = name.clone();

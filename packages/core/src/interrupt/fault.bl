@@ -32,11 +32,7 @@ pub const TRAP_UNREACHABLE: u32 = 0xff02;
 
 /// Decodes an AArch64 `brk #imm16` instruction word (`0xd420_0000 | (imm16 << 5)`).
 pub const fn decode_aarch64_brk(word: u32) -> Option<u32> {
-    if (word & 0xffe0_001f) == 0xd420_0000 {
-        Some((word >> 5) & 0xffff)
-    } else {
-        None
-    }
+    if (word & 0xffe0_001f) == 0xd420_0000 { Some((word >> 5) & 0xffff) } else { None }
 }
 
 /// Blaze trap reasons, preserving the raw immediate for unassigned codes.
@@ -350,10 +346,7 @@ struct FaultGlobal {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl FaultGlobal {
     const fn new() -> FaultGlobal {
-        FaultGlobal {
-            installed: AtomicBool::new(false),
-            in_handler: AtomicBool::new(false),
-        }
+        FaultGlobal { installed: AtomicBool::new(false), in_handler: AtomicBool::new(false) }
     }
 }
 
@@ -369,16 +362,13 @@ mod native {
     use core::ffi::{c_int, c_void};
     use core::sync::atomic::Ordering;
 
-    use blaze_sys::{
-        Fd,
-        posix::signal as sig,
-    };
+    use blaze_sys::{Fd, posix::signal as sig};
 
-    #[cfg(target_arch = "aarch64")]
-    use super::{decode_aarch64_brk, trap_reason_name};
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     use super::decode_x86_signal_trap;
     use super::{DecodedTrap, FAULT, FaultContext, FaultLine, format_fault_line, walk_fault_frames};
+    #[cfg(target_arch = "aarch64")]
+    use super::{decode_aarch64_brk, trap_reason_name};
     use crate::interrupt::native::{reraise_default, write_all_async_safe};
 
     const FAULT_SIGNALS: [c_int; 4] = [sig::SIGTRAP, sig::SIGSEGV, sig::SIGBUS, sig::SIGILL];
@@ -419,13 +409,7 @@ mod native {
             }
             // SAFETY: `mc` is non-null and saved on the signal frame by XNU.
             let ss = unsafe { &(*mc).__ss };
-            RegSnapshot {
-                pc: ss.__pc,
-                lr: ss.__lr,
-                sp: ss.__sp,
-                x0: ss.__x.first().copied().unwrap_or(0),
-                fp: ss.__fp,
-            }
+            RegSnapshot { pc: ss.__pc, lr: ss.__lr, sp: ss.__sp, x0: ss.__x.first().copied().unwrap_or(0), fp: ss.__fp }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
@@ -445,14 +429,9 @@ mod native {
             let mc = unsafe { &(*ctx.cast::<sig::ucontext_t>()).uc_mcontext };
             // `gregs` indices per arch/x86/include/uapi/asm/sigcontext.h:
             // REG_RBP = 10, REG_RAX = 13, REG_RSP = 15, REG_RIP = 16.
-            let reg = |idx: usize| mc.gregs.get(idx).copied().map_or(0, |value| u64::from_ne_bytes(value.to_ne_bytes()));
-            RegSnapshot {
-                pc: reg(16),
-                lr: 0,
-                sp: reg(15),
-                x0: reg(13),
-                fp: reg(10),
-            }
+            let reg =
+                |idx: usize| mc.gregs.get(idx).copied().map_or(0, |value| u64::from_ne_bytes(value.to_ne_bytes()));
+            RegSnapshot { pc: reg(16), lr: 0, sp: reg(15), x0: reg(13), fp: reg(10) }
         }
         #[cfg(not(any(
             all(target_os = "macos", target_arch = "aarch64"),
@@ -532,10 +511,7 @@ mod native {
                 unsafe { core::ptr::read_volatile(ptr) }
             };
             let code = decode_aarch64_brk(word)?;
-            Some(DecodedTrap::Aarch64Brk {
-                code,
-                reason: trap_reason_name(code),
-            })
+            Some(DecodedTrap::Aarch64Brk { code, reason: trap_reason_name(code) })
         }
         #[cfg(target_arch = "x86_64")]
         {
@@ -545,13 +521,9 @@ mod native {
             #[cfg(target_os = "linux")]
             {
                 let is_sigtrap = signal == sig::SIGTRAP;
-                let prev_byte = if is_sigtrap && pc >= 0x1001 {
-                    safe_read_bytes::<1>(pc - 1).map(|[byte]| byte)
-                } else {
-                    None
-                };
-                decode_x86_signal_trap(is_sigtrap, prev_byte, || safe_read_bytes::<2>(pc))
-                    .map(DecodedTrap::X86)
+                let prev_byte =
+                    if is_sigtrap && pc >= 0x1001 { safe_read_bytes::<1>(pc - 1).map(|[byte]| byte) } else { None };
+                decode_x86_signal_trap(is_sigtrap, prev_byte, || safe_read_bytes::<2>(pc)).map(DecodedTrap::X86)
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -609,11 +581,7 @@ mod native {
         /// Installs the fatal signal self-report handler if not already installed in this process.
         /// Idempotent and infallible: nested calls return an inert no-op guard.
         pub fn install() -> FaultReport {
-            if FAULT
-                .installed
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
+            if FAULT.installed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
                 return FaultReport { installed: false, prev: [None; 4] };
             }
             FAULT.in_handler.store(false, Ordering::Release);
@@ -638,10 +606,7 @@ mod native {
             // SAFETY: an `extern "C"` function pointer has the same representation as `*const ()`,
             // and POSIX `sa_sigaction` expects its exposed address as `sighandler_t`.
             ours.sa_sigaction = unsafe {
-                core::mem::transmute::<
-                    extern "C" fn(c_int, *mut sig::siginfo_t, *mut c_void),
-                    *const (),
-                >(handler)
+                core::mem::transmute::<extern "C" fn(c_int, *mut sig::siginfo_t, *mut c_void), *const ()>(handler)
             }
             .expose_provenance();
             ours.sa_flags = sig::SA_SIGINFO | sig::SA_RESETHAND | sig::SA_ONSTACK;
@@ -689,9 +654,9 @@ impl FaultReport {
 #[cfg(test)]
 mod tests {
     use super::{
-        DecodedTrap, FaultContext, FaultLine, MAX_FAULT_FRAMES, TRAP_OUT_OF_FUEL, TRAP_UNREACHABLE,
-        TrapCode, X86Trap, decode_aarch64_brk, decode_x86_signal_trap, decode_x86_trap,
-        format_fault_line, trap_reason_name, walk_fault_frames,
+        DecodedTrap, FaultContext, FaultLine, MAX_FAULT_FRAMES, TRAP_OUT_OF_FUEL, TRAP_UNREACHABLE, TrapCode, X86Trap,
+        decode_aarch64_brk, decode_x86_signal_trap, decode_x86_trap, format_fault_line, trap_reason_name,
+        walk_fault_frames,
     };
 
     #[cfg(target_os = "macos")]
@@ -771,10 +736,7 @@ mod tests {
         assert_eq!(decode_x86_signal_trap(true, None, ud2), None);
         assert_eq!(decode_x86_signal_trap(false, None, int3), None);
         assert_eq!(decode_x86_signal_trap(true, None, int3), Some(X86Trap::Int3));
-        assert_eq!(
-            decode_x86_signal_trap(true, Some(0xcc), || panic!("unexpected RIP read")),
-            Some(X86Trap::Int3)
-        );
+        assert_eq!(decode_x86_signal_trap(true, Some(0xcc), || panic!("unexpected RIP read")), Some(X86Trap::Int3));
     }
 
     #[test]
@@ -789,10 +751,7 @@ mod tests {
             sp: 0x1_6fd0_0000,
             x0: 0x2a,
             si_addr: 0x1_0000_1234,
-            trap: Some(DecodedTrap::Aarch64Brk {
-                code: TRAP_UNREACHABLE,
-                reason: trap_reason_name(TRAP_UNREACHABLE),
-            }),
+            trap: Some(DecodedTrap::Aarch64Brk { code: TRAP_UNREACHABLE, reason: trap_reason_name(TRAP_UNREACHABLE) }),
             frame_count: 2,
             frames,
         };
@@ -804,10 +763,7 @@ mod tests {
             "blaze fatal signal SIGTRAP pc=0x100001234 lr=0x100004200 sp=0x16fd00000 x0=0x2a si_addr=0x100001234 [brk #0xff02 UNREACHABLE] frames=[0x100004200, 0x100008800]\n"
         );
         let fuel = FaultContext {
-            trap: Some(DecodedTrap::Aarch64Brk {
-                code: TRAP_OUT_OF_FUEL,
-                reason: trap_reason_name(TRAP_OUT_OF_FUEL),
-            }),
+            trap: Some(DecodedTrap::Aarch64Brk { code: TRAP_OUT_OF_FUEL, reason: trap_reason_name(TRAP_OUT_OF_FUEL) }),
             ..ctx
         };
         let mut line = FaultLine::new();

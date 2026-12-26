@@ -162,7 +162,10 @@ impl Outcome {
     /// The line `Report.add` prints: `PASS       name  k=v  first line of the detail`.
     pub fn line(&self) -> String {
         let shown: Vec<String> = self.numbers.iter().map(|(k, v)| format!("{k}={}", v.shown())).collect();
-        let first = pystr::splitlines(&self.detail).first().map(|it| crate::engine::first_chars(it, 220).to_owned()).unwrap_or_default();
+        let first = pystr::splitlines(&self.detail)
+            .first()
+            .map(|it| crate::engine::first_chars(it, 220).to_owned())
+            .unwrap_or_default();
         let verdict = self.verdict.name().to_uppercase();
         pystr::rstrip(&format!("{verdict:10} {}  {}  {first}", self.name, shown.join("  "))).to_owned()
     }
@@ -172,9 +175,7 @@ impl Outcome {
 /// never an empty string, a `null` or a number that reads as a value (rule 61: a measurement
 /// rests on the facts its report states).
 pub fn unreadable(cause: String) -> Value {
-    json::object([
-        ("unreadable", json::of(&cause)),
-    ])
+    json::object([("unreadable", json::of(&cause))])
 }
 
 /// A fact read, or [`unreadable`] with why.
@@ -356,7 +357,10 @@ impl Report {
     }
 
     pub fn failing(&self) -> Vec<&Outcome> {
-        self.outcomes.iter().filter(|o| matches!(o.verdict, Verdict::Fail | Verdict::Error | Verdict::Unmeasured)).collect()
+        self.outcomes
+            .iter()
+            .filter(|o| matches!(o.verdict, Verdict::Fail | Verdict::Error | Verdict::Unmeasured))
+            .collect()
     }
 
     /// The counts by verdict, in the order each was first seen (`Counter`'s).
@@ -420,7 +424,12 @@ mod tests {
     use super::*;
 
     fn spec() -> EngineSpec {
-        EngineSpec { kind: "v2".to_owned(), blaze: "b".to_owned(), backend: "cranelift".to_owned(), dev_backend: "default".to_owned() }
+        EngineSpec {
+            kind: "v2".to_owned(),
+            blaze: "b".to_owned(),
+            backend: "cranelift".to_owned(),
+            dev_backend: "default".to_owned(),
+        }
     }
 
     #[test]
@@ -444,7 +453,10 @@ mod tests {
         rep.add("a", Verdict::Error, "d", vec![("x", Number::Float(2.0))]);
         rep.add("b", Verdict::Pass, "", vec![]);
         rep.extra.put("work", json::text("/w"));
-        let said = dumps_indent(&rep.result(Value::Map(json::map()), Err("no checkout".to_owned()), "2026-11-11T00:00:01Z"), 1);
+        let said = dumps_indent(
+            &rep.result(Value::Map(json::map()), Err("no checkout".to_owned()), "2026-11-11T00:00:01Z"),
+            1,
+        );
         // json.dumps(result, indent=1) of report.py's dict, by Python 3.13, but for a commit
         // that could not be read: `{"unreadable": why}` (report.py wrote `null`).
         let want = "{\n \"script\": \"s.py\",\n \"engine\": {\n  \"kind\": \"v2\",\n  \"blaze\": \"b\",\n  \"backend\": \"cranelift\",\n  \"dev_backend\": \"default\"\n },\n \"host\": {},\n \"commit\": {\n  \"unreadable\": \"no checkout\"\n },\n \"started\": \"2026-11-11T00:00:00Z\",\n \"ended\": \"2026-11-11T00:00:01Z\",\n \"outcomes\": [\n  {\n   \"name\": \"a\",\n   \"verdict\": \"error\",\n   \"detail\": \"d\",\n   \"numbers\": {\n    \"x\": 2.0\n   }\n  },\n  {\n   \"name\": \"b\",\n   \"verdict\": \"pass\",\n   \"detail\": \"\",\n   \"numbers\": {}\n  }\n ],\n \"counts\": {\n  \"error\": 1,\n  \"pass\": 1\n },\n \"extra\": {\n  \"work\": \"/w\"\n }\n}";

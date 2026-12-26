@@ -6,7 +6,10 @@
 
 use blaze_own::spin::{SPIN_ROUNDS, SpinMutex, SpinMutexOpts};
 
-use crate::sync::{OsYield, atomic::{AtomicU32, Ordering}};
+use crate::sync::{
+    OsYield,
+    atomic::{AtomicU32, Ordering},
+};
 
 mod links;
 
@@ -80,12 +83,7 @@ impl Stack {
         loop {
             link.store(head, Ordering::Relaxed);
             // Release publishes the links and payloads of the entire chain.
-            match self.head.compare_exchange_weak(
-                head,
-                first,
-                Ordering::Release,
-                Ordering::Relaxed,
-            ) {
+            match self.head.compare_exchange_weak(head, first, Ordering::Release, Ordering::Relaxed) {
                 Ok(_) => return,
                 Err(now) => head = now,
             }
@@ -96,9 +94,8 @@ impl Stack {
     /// the caller then holds alone. How many it popped.
     pub(crate) fn pop_some(&self, links: &impl Links, out: &mut [u32]) -> usize {
         let Some((first, rest)) = out.split_first_mut() else { return 0 };
-        let _popper = self.popper.lock().unwrap_or_else(|stuck| {
-            panic!("{} stalled after {} yields", stuck.name, stuck.rounds)
-        });
+        let _popper =
+            self.popper.lock().unwrap_or_else(|stuck| panic!("{} stalled after {} yields", stuck.name, stuck.rounds));
         let mut head = self.head.load(Ordering::Acquire);
         loop {
             if head == NONE {
@@ -115,12 +112,7 @@ impl Stack {
                 taken += 1;
                 next = links.link(next).load(Ordering::Relaxed);
             }
-            match self.head.compare_exchange_weak(
-                head,
-                next,
-                Ordering::Acquire,
-                Ordering::Acquire,
-            ) {
+            match self.head.compare_exchange_weak(head, next, Ordering::Acquire, Ordering::Acquire) {
                 Ok(_) => return taken,
                 Err(now) => head = now,
             }

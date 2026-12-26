@@ -16,11 +16,7 @@ pub(crate) fn frame_size(width: u32, height: u32, available: usize) -> Result<(u
     // A u32 can fail this conversion only if the named axis exceeds usize::MAX.
     let dimension = |value: u32, what: &'static str| match usize::try_from(value) {
         Ok(size) => Ok(size),
-        Err(_) => Err(AllocFailure::CapacityOverflow {
-            what,
-            len: 0,
-            additional: usize::MAX,
-        }),
+        Err(_) => Err(AllocFailure::CapacityOverflow { what, len: 0, additional: usize::MAX }),
     };
     let w = dimension(width, "HDR width exceeds usize")?;
     let h = dimension(height, "HDR height exceeds usize")?;
@@ -100,10 +96,8 @@ pub fn post_process_hdr(
     if n == 0 {
         return Ok(cap::Vec::new());
     }
-    let mut out = LinearGuard::new(
-        with alloc = alloc { cap::Vec::<u8>::try_with_capacity(n * 4) }?,
-        move |v| v.drop_with(alloc),
-    );
+    let mut out =
+        LinearGuard::new(with alloc = alloc { cap::Vec::<u8>::try_with_capacity(n * 4) }?, move |v| v.drop_with(alloc));
     let short = || AllocFailure::CapacityOverflow {
         what: "HDR frame or bloom buffer too short",
         len: hdr.len(),
@@ -118,10 +112,10 @@ pub fn post_process_hdr(
         let bw = w / 2;
         let bh = h / 2;
         let bn = bw * bh;
-        let mut bright = LinearGuard::new(
-            with alloc = scratch { cap::Vec::<[f64; 3]>::try_with_capacity(bn) }?,
-            move |v| v.drop_with(scratch),
-        );
+        let mut bright =
+            LinearGuard::new(with alloc = scratch { cap::Vec::<[f64; 3]>::try_with_capacity(bn) }?, move |v| {
+                v.drop_with(scratch)
+            });
         let thresh = opts.bloom_threshold.max(0.05).min(f64::from(f32::MAX));
         let knee = thresh * 0.5;
 
@@ -140,22 +134,19 @@ pub fn post_process_hdr(
                     let luma = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
                     // Soft quadratic knee around `thresh` prevents harsh threshold pops.
                     let soft = (luma - thresh + knee).clamp(0.0, 2.0 * knee);
-                    let contrib =
-                        ((luma - thresh).max(0.0) + (soft * soft) / (4.0 * knee + 1e-6)) / luma.max(1e-6);
+                    let contrib = ((luma - thresh).max(0.0) + (soft * soft) / (4.0 * knee + 1e-6)) / luma.max(1e-6);
                     let scale = contrib.clamp(0.0, 4.0);
                     with alloc = scratch { bright.try_push(avg.map(|v| v * scale)) }.map_err(|r| r.why)?;
                 }
             }
         }
 
-        let mut tmp = LinearGuard::new(
-            with alloc = scratch { cap::Vec::try_from_elem([0.0; 3], bn) }?,
-            move |v| v.drop_with(scratch),
-        );
-        let mut tight = LinearGuard::new(
-            with alloc = scratch { cap::Vec::try_from_elem([0.0; 3], bn) }?,
-            move |v| v.drop_with(scratch),
-        );
+        let mut tmp = LinearGuard::new(with alloc = scratch { cap::Vec::try_from_elem([0.0; 3], bn) }?, move |v| {
+            v.drop_with(scratch)
+        });
+        let mut tight = LinearGuard::new(with alloc = scratch { cap::Vec::try_from_elem([0.0; 3], bn) }?, move |v| {
+            v.drop_with(scratch)
+        });
 
         // Pass 1: tight crisp glow (radius 3).
         blur_separable(&bright, &mut tmp, &mut tight, bw, bh, 3);
@@ -197,7 +188,9 @@ pub fn post_process_hdr(
                     }
                     Ok(left)
                 };
-                for (v, (top, bot)) in core::iter::zip(&mut col, core::iter::zip(interpolate(row0)?, interpolate(row1)?)) {
+                for (v, (top, bot)) in
+                    core::iter::zip(&mut col, core::iter::zip(interpolate(row0)?, interpolate(row1)?))
+                {
                     *v += (top + (bot - top) * ty) * strength;
                 }
             }
@@ -206,8 +199,8 @@ pub fn post_process_hdr(
                 let vig = (1.0 - vignette * r2).clamp(0.55, 1.0);
                 col = col.map(|v| v * vig);
             }
-            let [r, g, b] = apply_tonemap(col, opts.exposure, opts.tonemap)
-                .map(|channel| quantize_u8(linear_to_srgb(channel)));
+            let [r, g, b] =
+                apply_tonemap(col, opts.exposure, opts.tonemap).map(|channel| quantize_u8(linear_to_srgb(channel)));
             with alloc = alloc { out.try_extend_from_slice(&[r, g, b, 255]) }?;
         }
     }

@@ -64,10 +64,7 @@ impl<'a> Stmt<'a> {
         let mut result = vec![];
         let mut iter = iter.peekable();
         while let Some(inner) = iter.next() {
-            result.push(Stmt {
-                inner,
-                is_last: iter.peek().is_none(),
-            });
+            result.push(Stmt { inner, is_last: iter.peek().is_none() });
         }
         result
     }
@@ -82,10 +79,9 @@ impl<'a> Stmt<'a> {
         }
 
         match self.as_ast_node().kind {
-            ast::StmtKind::Expr(ref expr) => !matches!(
-                expr.kind,
-                ast::ExprKind::Ret(..) | ast::ExprKind::Continue(..) | ast::ExprKind::Break(..)
-            ),
+            ast::StmtKind::Expr(ref expr) => {
+                !matches!(expr.kind, ast::ExprKind::Ret(..) | ast::ExprKind::Continue(..) | ast::ExprKind::Break(..))
+            }
             ast::StmtKind::Let(..)
             | ast::StmtKind::Item(..)
             | ast::StmtKind::Semi(..)
@@ -96,24 +92,13 @@ impl<'a> Stmt<'a> {
 }
 
 impl<'a> Rewrite for Stmt<'a> {
-    fn rewrite_result(
-        &self,
-        context: &RewriteContext<'_>,
-        shape: Shape,
-    ) -> crate::rewrite::RewriteResult {
-        let expr_type =
-            if context.config.style_edition() >= StyleEdition::Edition2024 && self.is_last_expr() {
-                ExprType::SubExpression
-            } else {
-                ExprType::Statement
-            };
-        format_stmt(
-            context,
-            shape,
-            self.as_ast_node(),
-            expr_type,
-            self.is_last_expr(),
-        )
+    fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> crate::rewrite::RewriteResult {
+        let expr_type = if context.config.style_edition() >= StyleEdition::Edition2024 && self.is_last_expr() {
+            ExprType::SubExpression
+        } else {
+            ExprType::Statement
+        };
+        format_stmt(context, shape, self.as_ast_node(), expr_type, self.is_last_expr())
     }
 }
 
@@ -129,11 +114,7 @@ fn format_stmt(
     let result = match stmt.kind {
         ast::StmtKind::Let(ref local) => local.rewrite_result(context, shape),
         ast::StmtKind::Expr(ref ex) | ast::StmtKind::Semi(ref ex) => {
-            let suffix = if semicolon_for_stmt(context, stmt, is_last_expr) {
-                ";"
-            } else {
-                ""
-            };
+            let suffix = if semicolon_for_stmt(context, stmt, is_last_expr) { ";" } else { "" };
 
             // `format_expr` already keeps a column for the `;` of a statement-position
             // `return`, `break` or `continue` (for a match arm's body, wrapped in a block with
@@ -141,16 +122,10 @@ fn format_stmt(
             // `max_width` wide was broken while the arm body that became it was not, and a
             // second run changed the first's output. (Upstream rustfmt counts it twice.)
             let reserved = expr_type == ExprType::Statement && semicolon_for_expr(context, ex);
-            let shape = if reserved {
-                shape
-            } else {
-                shape.sub_width(suffix.len(), ex.span())?
-            };
+            let shape = if reserved { shape } else { shape.sub_width(suffix.len(), ex.span())? };
             format_expr(ex, expr_type, context, shape).map(|s| s + suffix)
         }
-        ast::StmtKind::MacCall(..) | ast::StmtKind::Item(..) | ast::StmtKind::Empty => {
-            Err(RewriteError::Unknown)
-        }
+        ast::StmtKind::MacCall(..) | ast::StmtKind::Item(..) | ast::StmtKind::Empty => Err(RewriteError::Unknown),
     };
     result.map(|res| recover_comment_removed(res, stmt.span(), context))
 }

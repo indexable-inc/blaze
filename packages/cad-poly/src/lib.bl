@@ -42,7 +42,10 @@ pub use ops::{
 pub use selector::{Axis, EdgeSelector, FaceSelector, count_selected_faces, select_edges, select_faces};
 
 /// Ends `value` with `alloc` on every way out, a panic included.
-pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(move value: T, move alloc: Alloc<'a>) -> LinearGuard<T, impl FnOnce(T) + 'a> {
+pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(
+    move value: T,
+    move alloc: Alloc<'a>,
+) -> LinearGuard<T, impl FnOnce(T) + 'a> {
     LinearGuard::new(move value, move |owned| owned.drop_with(alloc))
 }
 

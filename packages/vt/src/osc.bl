@@ -141,12 +141,8 @@ fn kind(number: &[u8]) -> Option<Kind> {
         b"3008" => K::Context,
         b"5522" => K::KittyClipboard,
         b"7770" => K::BlazeTermApi,
-        [b'1', d @ b'0'..=b'9'] => {
-            K::Color(Operation::Dynamic(Dynamic::from_code(10 + (d - b'0'))?))
-        }
-        [b'1', b'1', d @ b'0'..=b'9'] => {
-            K::Color(Operation::ResetDynamic(Dynamic::from_code(10 + (d - b'0'))?))
-        }
+        [b'1', d @ b'0'..=b'9'] => K::Color(Operation::Dynamic(Dynamic::from_code(10 + (d - b'0'))?)),
+        [b'1', b'1', d @ b'0'..=b'9'] => K::Color(Operation::ResetDynamic(Dynamic::from_code(10 + (d - b'0'))?)),
         _ => return None,
     })
 }
@@ -159,31 +155,14 @@ pub fn parse(payload: &[u8], terminator: Terminator) -> Option<Command<'_>> {
     let Some(data) = data else {
         // No `;`: only the colour operations run, on no data.
         return match kind {
-            Kind::Color(op) => {
-                Some(Command::ColorOperation(ColorOperation { op, data: b"", terminator }))
-            }
-            Kind::Title
-            | Kind::Icon
-            | Kind::Pwd
-            | Kind::Hyperlink
-            | Kind::Osc9
-            | Kind::KittyColor
-            | Kind::Mouse
-            | Kind::Clipboard
-            | Kind::Context
-            | Kind::TextSizing
-            | Kind::Dnd
-            | Kind::Prompt
-            | Kind::Rxvt
-            | Kind::Iterm2
-            | Kind::KittyClipboard
-            | Kind::BlazeTermApi => None,
+            Kind::Color(op) => Some(Command::ColorOperation(ColorOperation { op, data: b"", terminator })),
+            Kind::Title | Kind::Icon | Kind::Pwd | Kind::Hyperlink | Kind::Osc9 | Kind::KittyColor | Kind::Mouse
+            | Kind::Clipboard | Kind::Context | Kind::TextSizing | Kind::Dnd | Kind::Prompt | Kind::Rxvt
+            | Kind::Iterm2 | Kind::KittyClipboard | Kind::BlazeTermApi => None,
         };
     };
-    let bounded = !matches!(
-        kind,
-        Kind::Clipboard | Kind::TextSizing | Kind::Dnd | Kind::KittyClipboard | Kind::BlazeTermApi
-    );
+    let bounded =
+        !matches!(kind, Kind::Clipboard | Kind::TextSizing | Kind::Dnd | Kind::KittyClipboard | Kind::BlazeTermApi);
     if bounded && data.len() > MAX_BUF {
         return None;
     }
@@ -339,16 +318,12 @@ fn conemu<'a>(data: &'a [u8], room: bool) -> Option<Option<Command<'a>>> {
     match *data.first()? {
         b'1' => match *data.get(1)? {
             b';' => {
-                let ms = zig_parse_unsigned(value, 10, u64::from(u16::MAX))
-                    .map_or(100, |n| n.min(10_000));
+                let ms = zig_parse_unsigned(value, 10, u64::from(u16::MAX)).map_or(100, |n| n.min(10_000));
                 Some(Some(Command::ConemuSleep { duration_ms: u16::try_from(ms).ok()? }))
             }
             b'0' => {
                 if data.len() == 2 {
-                    return Some(Some(Command::ConemuXtermEmulation {
-                        keyboard: Some(true),
-                        output: Some(true),
-                    }));
+                    return Some(Some(Command::ConemuXtermEmulation { keyboard: Some(true), output: Some(true) }));
                 }
                 if data.get(2) != Some(&b';') {
                     return None;
@@ -389,8 +364,7 @@ fn conemu<'a>(data: &'a [u8], room: bool) -> Option<Option<Command<'a>>> {
             if matches!(state, ProgressState::Set | ProgressState::Error | ProgressState::Pause)
                 && data.get(3) == Some(&b';')
             {
-                progress = zig_parse_unsigned(data.get(4..)?, 10, u64::MAX)
-                    .and_then(|n| u8::try_from(n.min(100)).ok());
+                progress = zig_parse_unsigned(data.get(4..)?, 10, u64::MAX).and_then(|n| u8::try_from(n.min(100)).ok());
             }
             Some(Some(Command::ConemuProgressReport(ProgressReport { state, progress })))
         }
@@ -495,10 +469,7 @@ pub enum Target {
 /// One colour request (color.zig `Request`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Request {
-    Set {
-        target: Target,
-        color: Rgb,
-    },
+    Set { target: Target, color: Rgb },
     Query(Target),
     Reset(Target),
     /// OSC 104 with no index.
@@ -526,13 +497,7 @@ impl<'a> ColorOperation<'a> {
             | Operation::ResetDynamic(_) => None,
         };
         let separator: fn(&u8) -> bool = semi;
-        Requests {
-            op: self.op,
-            tokens: self.data.split(separator),
-            emitted: false,
-            done: false,
-            dynamic: start,
-        }
+        Requests { op: self.op, tokens: self.data.split(separator), emitted: false, done: false, dynamic: start }
     }
 }
 
@@ -568,9 +533,7 @@ impl<'a> Requests<'a> {
     fn target(&self, token: &[u8]) -> Option<Target> {
         let n = zig_parse_int(token, 0, 511)?.unsigned_abs();
         match self.op {
-            Operation::Special | Operation::ResetSpecial => {
-                Special::from_index(n).map(Target::Special)
-            }
+            Operation::Special | Operation::ResetSpecial => Special::from_index(n).map(Target::Special),
             Operation::Palette | Operation::ResetPalette => osc4_target(n),
             Operation::Dynamic(_) | Operation::ResetDynamic(_) => None,
         }
@@ -715,9 +678,7 @@ impl KittyKey {
         matches!(
             self,
             KittyKey::Palette(_)
-                | KittyKey::Special(
-                    KittySpecial::Foreground | KittySpecial::Background | KittySpecial::Cursor
-                )
+                | KittyKey::Special(KittySpecial::Foreground | KittySpecial::Background | KittySpecial::Cursor)
         )
     }
 
@@ -835,11 +796,7 @@ pub struct ColorEffect {
 /// sees the sets before it). Any other command does nothing. As ghostty's handler: special
 /// colours and the dynamic colours past the cursor are parsed and ignored; OSC 104 with no
 /// index resets the entries the palette's mask names.
-pub fn run_colors(
-    cmd: &Command<'_>,
-    colors: &mut Colors,
-    reply: &mut impl FnMut(&[u8]),
-) -> ColorEffect {
+pub fn run_colors(cmd: &Command<'_>, colors: &mut Colors, reply: &mut impl FnMut(&[u8])) -> ColorEffect {
     let mut fx = ColorEffect::default();
     match cmd {
         Command::ColorOperation(op) => {
@@ -1254,8 +1211,7 @@ impl<'a> SemanticPrompt<'a> {
             return None;
         }
         let first = self.options.split(|&b| b == b';').next()?;
-        zig_parse_int(first, i64::from(i32::MIN), i64::from(i32::MAX))
-            .and_then(|n| i32::try_from(n).ok())
+        zig_parse_int(first, i64::from(i32::MIN), i64::from(i32::MAX)).and_then(|n| i32::try_from(n).ok())
     }
 
     /// The command line, decoded (semantic_prompt.zig:50 `writeCommandLine`): `cmdline` as
@@ -1358,15 +1314,8 @@ impl<'a> TextSizing<'a> {
         if text.len() > MAX_TEXT_SIZING_PAYLOAD || !is_safe_utf8(text) {
             return None;
         }
-        let mut cmd = Self {
-            scale: 1,
-            width: 0,
-            numerator: 0,
-            denominator: 0,
-            valign: VAlign::Top,
-            halign: HAlign::Left,
-            text,
-        };
+        let mut cmd =
+            Self { scale: 1, width: 0, numerator: 0, denominator: 0, valign: VAlign::Top, halign: HAlign::Left, text };
         if !fields.is_empty() {
             for kv in fields.split(|&b| b == b':') {
                 let mut it = kv.split(|&b| b == b'=');
@@ -1406,9 +1355,7 @@ impl<'a> TextSizing<'a> {
 /// kitty's "escape code safe UTF-8" (osc/encoding.zig:11 `isSafeUtf8`): valid UTF-8 with no C0,
 /// DEL or C1 code point.
 pub fn is_safe_utf8(s: &[u8]) -> bool {
-    core::str::from_utf8(s).is_ok_and(|s| {
-        s.chars().all(|c| !matches!(c, '\0'..='\x1f' | '\x7f' | '\u{80}'..='\u{9f}'))
-    })
+    core::str::from_utf8(s).is_ok_and(|s| s.chars().all(|c| !matches!(c, '\0'..='\x1f' | '\x7f' | '\u{80}'..='\u{9f}')))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1505,8 +1452,7 @@ impl<'a> KittyDnd<'a> {
 
     pub fn int(&self, key: DndInt) -> Option<i32> {
         let v = kitty_option(self.metadata, key.name())?;
-        zig_parse_int(v, i64::from(i32::MIN), i64::from(i32::MAX))
-            .and_then(|n| i32::try_from(n).ok())
+        zig_parse_int(v, i64::from(i32::MIN), i64::from(i32::MAX)).and_then(|n| i32::try_from(n).ok())
     }
 }
 
@@ -1558,9 +1504,8 @@ pub struct KittyClipboard<'a> {
 impl<'a> KittyClipboard<'a> {
     /// `id=`, when it is a valid identifier (`[a-zA-Z0-9_+.-]+`).
     pub fn id(&self) -> Option<&'a [u8]> {
-        kitty_option(self.metadata, b"id").filter(|v| {
-            !v.is_empty() && v.iter().all(|&c| c.is_ascii_alphanumeric() || b"-_+.".contains(&c))
-        })
+        kitty_option(self.metadata, b"id")
+            .filter(|v| !v.is_empty() && v.iter().all(|&c| c.is_ascii_alphanumeric() || b"-_+.".contains(&c)))
     }
 
     pub fn loc(&self) -> Option<ClipboardLocation> {

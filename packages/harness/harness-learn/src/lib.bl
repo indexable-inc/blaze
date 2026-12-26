@@ -29,13 +29,13 @@ pub mod memory;
 pub mod run;
 pub mod tutor;
 
-pub use intent::Intent;
 pub use course::{Course, CourseError, Lesson, Step};
+pub use intent::Intent;
 pub use memory::{Day, Memory, Progress, Streak, Unread, UnreadEntries};
 pub use run::{Input, Mark, Run, Summary, View};
 
-use core::alloc::Allocator;
 use blaze_own::{AllocFailure, CloneIn, DropWith, Erased, cap, replace_linear};
+use core::alloc::Allocator;
 
 /// Independently movable course and progress lists. The owner releases partial
 /// lists when an element fails to decode or clone.

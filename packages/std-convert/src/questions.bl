@@ -7,14 +7,7 @@
 //! deterministic list of [`Question`]s and records answers in a [`Decisions`] value serialized as
 //! strict RFC 8259 JSON via `blaze-json`.
 
-use alloc::{
-    borrow::ToOwned,
-    collections::BTreeMap,
-    format,
-    string::String,
-    vec,
-    vec::Vec,
-};
+use alloc::{borrow::ToOwned, collections::BTreeMap, format, string::String, vec, vec::Vec};
 
 use blaze_data::{Map, Value};
 use blaze_json::{KeyOrder, Limits, Style, WriteOptions, read_in, to_string_in};
@@ -115,10 +108,7 @@ impl Decisions {
     pub fn validate_conversion(&self) -> Result<(), crate::ConvertError> {
         for (field, supported) in [("map:hasher", "fixed_state"), ("sync:locks", "named_runtime_lock")] {
             if self.get(field).is_some_and(|choice| choice != supported) {
-                return Err(crate::ConvertError::InvalidDecisionsField {
-                    field: field.to_owned(),
-                    expected: supported,
-                });
+                return Err(crate::ConvertError::InvalidDecisionsField { field: field.to_owned(), expected: supported });
             }
         }
         Ok(())
@@ -193,16 +183,10 @@ impl Decisions {
     /// The JSON tree is built in `alloc` (scratch: nothing made in it outlives the call).
     pub fn to_json(&self, alloc: Alloc<'_>) -> Result<String, crate::ConvertError> {
         let mut root = Map::new_in(alloc);
-        root.insert(
-            OwnString::from_str_in("version", alloc),
-            Value::Int(blaze_data::Int::from_u64(1)),
-        );
+        root.insert(OwnString::from_str_in("version", alloc), Value::Int(blaze_data::Int::from_u64(1)));
         let mut ans = Map::new_in(alloc);
         for (k, v) in &self.answers {
-            ans.insert(
-                OwnString::from_str_in(k, alloc),
-                Value::Text(OwnString::from_str_in(v, alloc)),
-            );
+            ans.insert(OwnString::from_str_in(k, alloc), Value::Text(OwnString::from_str_in(v, alloc)));
         }
         root.insert(OwnString::from_str_in("answers", alloc), Value::Map(ans));
 
@@ -350,7 +334,18 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
         let sample: Vec<String> = analysis
             .crates
             .iter()
-            .flat_map(|c| c.functions.iter().filter(|f| f.is_sm_candidate()).map(move |f| format!("{}::{} ({}:{}, {} IO sites)", c.name, f.qualified_name, f.file, f.line, f.direct_effects.len())))
+            .flat_map(|c| {
+                c.functions.iter().filter(|f| f.is_sm_candidate()).map(move |f| {
+                    format!(
+                        "{}::{} ({}:{}, {} IO sites)",
+                        c.name,
+                        f.qualified_name,
+                        f.file,
+                        f.line,
+                        f.direct_effects.len()
+                    )
+                })
+            })
             .take(12)
             .collect();
         questions.push(Question {
@@ -384,9 +379,9 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
             .crates
             .iter()
             .flat_map(|c| {
-                c.struct_sm_candidates.iter().map(move |s| {
-                    format!("{}::{} ({}:{}) — {}", c.name, s.name, s.file, s.line, s.reason())
-                })
+                c.struct_sm_candidates
+                    .iter()
+                    .map(move |s| format!("{}::{} ({}:{}) — {}", c.name, s.name, s.file, s.line, s.reason()))
             })
             .take(10)
             .collect();
@@ -636,7 +631,9 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
                 QuestionOption {
                     key: "replace_package".to_owned(),
                     label: format!("Replace with `{target_desc}` (drives external deps toward 0)"),
-                    impact: format!("Attempt supported path rewrites for `{pkg}`. Unresolved uses require manual migration."),
+                    impact: format!(
+                        "Attempt supported path rewrites for `{pkg}`. Unresolved uses require manual migration."
+                    ),
                     recommended: recommend_replace,
                 },
                 QuestionOption {

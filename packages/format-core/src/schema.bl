@@ -3,8 +3,8 @@
 //! [`SCHEMA_DOMAIN`], which the tests check against the `blake3` crate.
 #![blaze::limit(io)]
 
-use blaze_own::blaze_int::Cast;
 use blaze_ids::ContentId;
+use blaze_own::blaze_int::Cast;
 
 use crate::SchemaHash;
 
@@ -72,9 +72,7 @@ pub const fn schema_tag_of<T: 'static>(prefix: [u8; 4]) -> [u8; 8] {
     [a, b, c, d, e, f, g, h]
 }
 
-const IV: [u32; 8] = [
-    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
-];
+const IV: [u32; 8] = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19];
 const CHUNK_START: u32 = 1;
 const CHUNK_END: u32 = 2;
 const PARENT: u32 = 4;
@@ -151,19 +149,27 @@ const fn g(a: &mut u32, b: &mut u32, c: &mut u32, d: &mut u32, x: u32, y: u32) {
     *b = (*b ^ *c).rotate_right(7);
 }
 
-const fn compress(
-    cv: &[u32; 8],
-    block: &[u32; 16],
-    counter: u64,
-    len: u32,
-    flags: u32,
-) -> [u32; 8] {
+const fn compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, len: u32, flags: u32) -> [u32; 8] {
     let [v0, v1, v2, v3, v4, v5, v6, v7] = *cv;
     let [i0, i1, i2, i3, ..] = IV;
     let [a, b, c, d, e, f, g0, h] = counter.to_le_bytes();
     let mut state = [
-        v0, v1, v2, v3, v4, v5, v6, v7, i0, i1, i2, i3,
-        u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g0, h]), len, flags,
+        v0,
+        v1,
+        v2,
+        v3,
+        v4,
+        v5,
+        v6,
+        v7,
+        i0,
+        i1,
+        i2,
+        i3,
+        u32::from_le_bytes([a, b, c, d]),
+        u32::from_le_bytes([e, f, g0, h]),
+        len,
+        flags,
     ];
     let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15] = &mut state;
     let mut message = *block;
@@ -182,8 +188,7 @@ const fn compress(
         round += 1;
     }
     // Only the first eight output words are used by this 32-byte digest.
-    [*s0 ^ *s8, *s1 ^ *s9, *s2 ^ *s10, *s3 ^ *s11,
-     *s4 ^ *s12, *s5 ^ *s13, *s6 ^ *s14, *s7 ^ *s15]
+    [*s0 ^ *s8, *s1 ^ *s9, *s2 ^ *s10, *s3 ^ *s11, *s4 ^ *s12, *s5 ^ *s13, *s6 ^ *s14, *s7 ^ *s15]
 }
 
 /// A compression not yet run: the last one of a chunk or a parent, which is the root's when
@@ -302,9 +307,7 @@ const fn derive_key(context: &str, material: Input<'_>) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Input, Part, SCHEMA_DOMAIN, derive_key, schema, schema_hash_of, schema_of, schema_tag_of,
-    };
+    use super::{Input, Part, SCHEMA_DOMAIN, derive_key, schema, schema_hash_of, schema_of, schema_tag_of};
     use crate::{SchemaHash, must_ok};
     use blaze_ids::ContentId;
 
@@ -315,22 +318,17 @@ mod tests {
     #[test]
     fn const_blake3_is_blake3() {
         let lens = [
-            0, 1, 2, 3, 63, 64, 65, 127, 128, 129, 1023, 1024, 1025, 2047, 2048, 2049, 3072, 3073,
-            4096, 4097, 5000, 8192, 8193, 16_385, 31_744, 65_537,
+            0, 1, 2, 3, 63, 64, 65, 127, 128, 129, 1023, 1024, 1025, 2047, 2048, 2049, 3072, 3073, 4096, 4097, 5000,
+            8192, 8193, 16_385, 31_744, 65_537,
         ];
         let bytes: [u8; 65_537] = core::array::from_fn(|i| must_ok(u8::try_from(i % 251), "below 251"));
         for len in lens {
             let input = &bytes[..len];
-            assert_eq!(
-                derive_key(SCHEMA_DOMAIN, Input::Bytes(input)),
-                runtime(input),
-                "{len} bytes"
-            );
+            assert_eq!(derive_key(SCHEMA_DOMAIN, Input::Bytes(input)), runtime(input), "{len} bytes");
         }
         let long = "a context longer than one block of sixty-four bytes, so the key takes two";
         let input = &bytes[..3000];
-        let expected =
-            blaze_ids::b3::Hasher::new_derive_key(long).update(input).finalize();
+        let expected = blaze_ids::b3::Hasher::new_derive_key(long).update(input).finalize();
         assert_eq!(derive_key(long, Input::Bytes(input)), expected);
     }
 
@@ -356,10 +354,7 @@ mod tests {
         }
         assert!(rest.is_empty());
         assert_eq!(schema_of(&parts).0.0, runtime(&framed));
-        assert_ne!(
-            schema_of(&[Part::Str("ab"), Part::Str("c")]),
-            schema_of(&[Part::Str("a"), Part::Str("bc")])
-        );
+        assert_ne!(schema_of(&[Part::Str("ab"), Part::Str("c")]), schema_of(&[Part::Str("a"), Part::Str("bc")]));
         assert_eq!(schema_of(&[]).0.0, runtime(&[]));
         let many: [Part<'_>; 200] = core::array::from_fn(|n| Part::U64(crate::wire_size(n)));
         let mut framed = [0u8; 200 * 16];

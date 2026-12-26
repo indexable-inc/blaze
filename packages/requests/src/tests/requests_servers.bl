@@ -14,12 +14,12 @@ use blaze_h1::{ContentRange, Range, Why};
 use blaze_sim::{Broke, Config, Context, Tape};
 
 use super::requests::WIRE;
+use crate::{Finished, Http, HttpError, HttpKind, Request, Response, Wire, plant};
+use blaze_net::{Addr, Conn, HostPort, Listener};
 use blaze_runtime::test::{root, world};
-use blaze_url::Url;
 use blaze_runtime::{Cx, Plant};
 use blaze_trust_roots::Roots;
-use blaze_net::{Addr, Conn, HostPort, Listener};
-use crate::{Finished, Http, HttpError, HttpKind, Request, Response, Wire, plant};
+use blaze_url::Url;
 
 const AT: &str = "127.0.0.1:8003";
 
@@ -141,7 +141,9 @@ fn answer(server: Server, first: u64, last: u64) -> Vec<u8> {
             wire.extend_from_slice(b"and more");
             wire
         }
-        Server::Redirects => format!("HTTP/1.1 302 Found\r\nlocation: http://{AT}/elsewhere\r\ncontent-length: 0\r\n\r\n").into_bytes(),
+        Server::Redirects => {
+            format!("HTTP/1.1 302 Found\r\nlocation: http://{AT}/elsewhere\r\ncontent-length: 0\r\n\r\n").into_bytes()
+        }
         Server::Missing => b"HTTP/1.1 404 Not Found\r\ncontent-length: 7\r\n\r\nmissing".to_vec(),
     }
 }
@@ -150,7 +152,10 @@ fn answer(server: Server, first: u64, last: u64) -> Vec<u8> {
 fn serve(cx: &Cx, conn: &Conn, plan: &Plan) -> Result<(), Broke> {
     let (first, last) = asked(cx, conn)?;
     if (first, last) != (plan.first, plan.last) {
-        return Err(Broke::Harness(format!("the client asked {first}-{last}, not the plan's {}-{}", plan.first, plan.last)));
+        return Err(Broke::Harness(format!(
+            "the client asked {first}-{last}, not the plan's {}-{}",
+            plan.first, plan.last
+        )));
     }
     let wire = answer(plan.server, first, last);
     let mut cuts: Vec<usize> = plan.cuts.iter().map(|&cut| (cut * wire.len()) / 1000).collect();
@@ -169,7 +174,11 @@ fn serve(cx: &Cx, conn: &Conn, plan: &Plan) -> Result<(), Broke> {
 fn judge(plan: &Plan, answered: &Result<Response, HttpError>, got: &[u8]) -> Result<(), Broke> {
     let refused = |want: fn(&HttpKind) -> bool| match answered {
         Err(error) if want(&error.kind) && got.is_empty() && error.to_string().contains(AT) => Ok(()),
-        _ => Err(Broke::Oracle(format!("the {:?} server: the client said {answered:?} with {} bytes", plan.server, got.len()))),
+        _ => Err(Broke::Oracle(format!(
+            "the {:?} server: the client said {answered:?} with {} bytes",
+            plan.server,
+            got.len()
+        ))),
     };
     fn why(kind: &HttpKind) -> Option<Why> {
         match kind {
@@ -180,15 +189,25 @@ fn judge(plan: &Plan, answered: &Result<Response, HttpError>, got: &[u8]) -> Res
     match plan.server {
         Server::Honest => {
             let range = ContentRange { first: plan.first, last: plan.last, complete: Some(OBJECT) };
-            let want = Response { status: 206, body: usize::try_from(plan.last - plan.first + 1).expect("small response"), range: Some(range), hops: 0 };
+            let want = Response {
+                status: 206,
+                body: usize::try_from(plan.last - plan.first + 1).expect("small response"),
+                range: Some(range),
+                hops: 0,
+            };
             match answered {
                 Ok(response) if *response == want && got == bytes(plan.first, plan.last) => Ok(()),
-                _ => Err(Broke::Oracle(format!("the honest server: the client said {answered:?} with {} bytes", got.len()))),
+                _ => Err(Broke::Oracle(format!(
+                    "the honest server: the client said {answered:?} with {} bytes",
+                    got.len()
+                ))),
             }
         }
         Server::Stalls => refused(|kind| matches!(kind, HttpKind::Silent { .. })),
         Server::ClosesEarly => refused(|kind| matches!(why(kind), Some(Why::Truncated { .. }))),
-        Server::WrongRange | Server::WrongLength => refused(|kind| matches!(why(kind), Some(Why::RangeMismatch { .. }))),
+        Server::WrongRange | Server::WrongLength => {
+            refused(|kind| matches!(why(kind), Some(Why::RangeMismatch { .. })))
+        }
         Server::Longer => refused(|kind| matches!(why(kind), Some(Why::AfterEnd))),
         Server::Redirects => refused(|kind| matches!(kind, HttpKind::Redirect(Why::RedirectsOver { most: 0 }))),
         Server::Missing => refused(|kind| matches!(why(kind), Some(Why::RangeStatus { status: 404 }))),

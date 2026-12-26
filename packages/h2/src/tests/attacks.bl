@@ -13,8 +13,8 @@
 //!
 //! The message and stream tests also check what remains usable after an error.
 
-use core::time::Duration;
 use alloc::{vec, vec::Vec};
+use core::time::Duration;
 
 use blaze_own::cap;
 
@@ -330,10 +330,16 @@ fn malformed_fields_are_not_sent() {
             other @ (Ok(_)
             | Err(H2Error::Connection(_) | H2Error::Closed | H2Error::Alloc(_))
             | Err(H2Error::Refused(
-                Refusal::WrongRole { .. } | Refusal::StreamsFull { .. } | Refusal::IdsExhausted
-                | Refusal::GoingAway | Refusal::NoSuchStream { .. } | Refusal::NotSendable { .. }
-                | Refusal::HeadFirst { .. } | Refusal::HeadOverPeerLimit { .. }
-                | Refusal::PingsFull { .. } | Refusal::Limits(_),
+                Refusal::WrongRole { .. }
+                | Refusal::StreamsFull { .. }
+                | Refusal::IdsExhausted
+                | Refusal::GoingAway
+                | Refusal::NoSuchStream { .. }
+                | Refusal::NotSendable { .. }
+                | Refusal::HeadFirst { .. }
+                | Refusal::HeadOverPeerLimit { .. }
+                | Refusal::PingsFull { .. }
+                | Refusal::Limits(_),
             ))) => panic!("wanted {why:?}, got {other:?}"),
         }
     }
@@ -415,7 +421,10 @@ fn the_local_stream_limit_applies_even_without_a_peer_limit() {
 #[test]
 fn unread_closed_requests_do_not_consume_concurrency() {
     let mut server = server_ready(Limits { concurrent_streams: 1, ..Limits::DEFAULT });
-    ok(server.received(&hex("000006 01 04 00000001 828784 01 01 61 000001 00 01 00000001 78"), Instant::ZERO), "server receive");
+    ok(
+        server.received(&hex("000006 01 04 00000001 828784 01 01 61 000001 00 01 00000001 78"), Instant::ZERO),
+        "server receive",
+    );
     ok(server.respond(StreamId(1), &ResponseHead { status: 200, fields: &[] }, true), "server respond");
     assert_eq!(server.stream_state(StreamId(1)), Some(crate::State::Closed));
     ok(server.received(&hex("000006 01 05 00000003 828784 01 01 61"), Instant::ZERO), "server receive");
@@ -441,7 +450,10 @@ fn in_flight_trailers_after_refusal_or_goaway_still_update_hpack() {
             assert_eq!(drain(&mut server), hex("000004 03 00 00000003 00000007"));
         }
         // Insert x: y on ignored stream 3, then reference it in stream 1's trailers.
-        ok(server.received(&hex("000005 01 05 00000003 40 01 78 01 79 000001 01 05 00000001 be"), Instant::ZERO), "server receive");
+        ok(
+            server.received(&hex("000005 01 05 00000003 40 01 78 01 79 000001 01 05 00000001 be"), Instant::ZERO),
+            "server receive",
+        );
         assert_eq!(server.stream_state(StreamId(3)), None);
         assert_eq!(server.stream_state(StreamId(1)), Some(crate::State::HalfClosedRemote));
         assert_eq!(server.pending_out(), 0);
@@ -733,7 +745,8 @@ fn only_a_matching_transmitted_ping_releases_quota() {
 #[test]
 fn control_replies_share_the_byte_budget() {
     for frame in ["000000 04 00 00000000", "000008 06 00 00000000 0000000000000000", "000004 08 00 00000001 00000000"] {
-        let mut server = server_ready(Limits { out_buffer: 1, conn_window: 65_535, header_block: 6, ..Limits::DEFAULT });
+        let mut server =
+            server_ready(Limits { out_buffer: 1, conn_window: 65_535, header_block: 6, ..Limits::DEFAULT });
         ok(server.received(&hex("000006 01 04 00000001 828784 01 01 61"), Instant::ZERO), "server receive");
         drain(&mut server);
         for _ in 0..(65_542 / 17) {

@@ -96,13 +96,16 @@ impl<'a> Summaries<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Summaries<'a> {
         Summaries {
             by: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            columns: guard(SummaryColumns {
-                rows: CompactVec::new(),
-                params: CompactVec::new(),
-                opaque: CompactVec::new(),
-                reads: CompactVec::new(),
-                stack: SmallVec::new(),
-            }, alloc),
+            columns: guard(
+                SummaryColumns {
+                    rows: CompactVec::new(),
+                    params: CompactVec::new(),
+                    opaque: CompactVec::new(),
+                    reads: CompactVec::new(),
+                    stack: SmallVec::new(),
+                },
+                alloc,
+            ),
         }
     }
 
@@ -299,12 +302,21 @@ fn walk_field<T: Tys, F: Facts>(
                 // `str` is `[u8]`: those two shapes too.
                 if k == TyKind::Str
                     && (crate::structural::possible_impl(cx, trait_, crate::term::Shape::Slice, None)?
-                        || crate::structural::possible_impl(cx, trait_, crate::term::Shape::Uint(crate::term::UintTy::U8), None)?)
+                        || crate::structural::possible_impl(
+                            cx,
+                            trait_,
+                            crate::term::Shape::Uint(crate::term::UintTy::U8),
+                            None,
+                        )?)
                 {
                     return Ok(false);
                 }
             }
-            TyKind::Ref(_, e, _) | TyKind::OutRef(_, e) | TyKind::RawPtr(e, _) | TyKind::Array(e, _) | TyKind::Slice(e) => {
+            TyKind::Ref(_, e, _)
+            | TyKind::OutRef(_, e)
+            | TyKind::RawPtr(e, _)
+            | TyKind::Array(e, _)
+            | TyKind::Slice(e) => {
                 // Summaries express only same-trait obligations. Preserve the actual
                 // pointer goal for assembly's exclusions and cross-trait requirements.
                 if crate::structural::pointer_rule(k, lang).is_some() {
@@ -349,12 +361,28 @@ fn walk_field<T: Tys, F: Facts>(
                     work.push(x)?;
                 }
             }
-            TyKind::Param(_) | TyKind::Foreign(_) | TyKind::Pat(..) | TyKind::Dynamic(..)
-            | TyKind::Alias(..) | TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::Placeholder(..)
-            | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Infer(_) | TyKind::Error
-            | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
-            | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_)
-            | TyKind::ExAuto(_) | TyKind::ExTrait(..) | TyKind::ExProj(..) => return Ok(false),
+            TyKind::Param(_)
+            | TyKind::Foreign(_)
+            | TyKind::Pat(..)
+            | TyKind::Dynamic(..)
+            | TyKind::Alias(..)
+            | TyKind::Closure(..)
+            | TyKind::Coroutine(..)
+            | TyKind::Placeholder(..)
+            | TyKind::Bound(..)
+            | TyKind::Canonical(_)
+            | TyKind::Infer(_)
+            | TyKind::Error
+            | TyKind::ReStatic
+            | TyKind::ReParam(_)
+            | TyKind::ReErased
+            | TyKind::ReBound(..)
+            | TyKind::RePlaceholder(..)
+            | TyKind::ConstValue(..)
+            | TyKind::ConstParam(_)
+            | TyKind::ExAuto(_)
+            | TyKind::ExTrait(..)
+            | TyKind::ExProj(..) => return Ok(false),
         }
     }
     Ok(true)

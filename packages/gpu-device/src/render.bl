@@ -14,24 +14,15 @@ impl Gpu {
         if width == 0 || height == 0 {
             return Err(GpuError::InvalidDimensions { width, height });
         }
-        let pixel_count = int::idx(width)
-            .checked_mul(int::idx(height))
-            .ok_or(GpuError::InvalidDimensions { width, height })?;
-        let byte_len_usize = pixel_count
-            .checked_mul(4)
-            .ok_or(GpuError::InvalidDimensions { width, height })?;
+        let pixel_count =
+            int::idx(width).checked_mul(int::idx(height)).ok_or(GpuError::InvalidDimensions { width, height })?;
+        let byte_len_usize = pixel_count.checked_mul(4).ok_or(GpuError::InvalidDimensions { width, height })?;
         let byte_len = Cast::<usize, u64>::widen(byte_len_usize);
         let lease = BudgetLease::acquire(&self.budget, byte_len)?;
-        let mut pixels = OwnVec::try_with_capacity_in(byte_len_usize, alloc)
-            .map_err(|_| GpuError::OutOfMemory { asked: byte_len })?;
+        let mut pixels =
+            OwnVec::try_with_capacity_in(byte_len_usize, alloc).map_err(|_| GpuError::OutOfMemory { asked: byte_len })?;
         pixels.resize(byte_len_usize, 0);
-        Ok(RenderTarget {
-            width,
-            height,
-            pixels,
-            memory_kind: self.memory_kind,
-            _lease: lease,
-        })
+        Ok(RenderTarget { width, height, pixels, memory_kind: self.memory_kind, _lease: lease })
     }
 }
 
@@ -126,10 +117,7 @@ impl<A: Allocator> RenderTarget<A> {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let idx = int::idx(y)
-            .checked_mul(int::idx(self.width))?
-            .checked_add(int::idx(x))?
-            .checked_mul(4)?;
+        let idx = int::idx(y).checked_mul(int::idx(self.width))?.checked_add(int::idx(x))?.checked_mul(4)?;
         let end = idx.checked_add(4)?;
         let Ok(pixel) = self.pixels.as_slice().get(idx..end)?.try_into() else { return None };
         Some(pixel)

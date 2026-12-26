@@ -216,7 +216,8 @@ mod tests {
             let child = spawn(std::future::poll_fn(move |_| {
                 let _keep = &sender;
                 Poll::<()>::Pending
-            })).abort_on_drop();
+            }))
+            .abort_on_drop();
             let owner = spawn(child);
             owner.abort();
             assert!(wait_future(owner).unwrap_err().is_cancelled());

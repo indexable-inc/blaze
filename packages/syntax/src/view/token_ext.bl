@@ -17,9 +17,9 @@ pub use crate::ast::{CommentKind, CommentShape, QuoteOffsets, Radix};
 use crate::ast::{
     AttrKind,
     token_ext::{
-        byte_string_value, c_string_value, character_contents, check_raw_literal, comment_contents,
-        escape_emitter, from_utf8, marked_comment_contents, split_integer, split_number,
-        string_contents, string_value, unescape_literal,
+        byte_string_value, c_string_value, character_contents, check_raw_literal, comment_contents, escape_emitter,
+        from_utf8, marked_comment_contents, split_integer, split_number, string_contents, string_value,
+        unescape_literal,
     },
 };
 
@@ -41,10 +41,7 @@ pub struct AnyComment<'t> {
 
 impl<'t> AstToken<'t> for AnyComment<'t> {
     fn can_cast(kind: SyntaxKind) -> bool {
-        matches!(
-            kind,
-            SyntaxKind::COMMENT | SyntaxKind::INNER_DOC_COMMENT | SyntaxKind::OUTER_DOC_COMMENT
-        )
+        matches!(kind, SyntaxKind::COMMENT | SyntaxKind::INNER_DOC_COMMENT | SyntaxKind::OUTER_DOC_COMMENT)
     }
 
     fn cast(syntax: Token<'t>) -> Option<Self> {
@@ -238,10 +235,7 @@ pub(super) fn digits_value(text: &str, radix: u32) -> Result<u128, ParseIntError
         let Some(digit) = char::from(byte).to_digit(radix) else {
             return "z".parse();
         };
-        let Some(next) = value
-            .checked_mul(u128::from(radix))
-            .and_then(|it| it.checked_add(u128::from(digit)))
-        else {
+        let Some(next) = value.checked_mul(u128::from(radix)).and_then(|it| it.checked_add(u128::from(digit))) else {
             // Parse 2^128 to obtain the standard positive overflow error.
             return "340282366920938463463374607431768211456".parse();
         };
@@ -298,9 +292,7 @@ impl<'t> AnyString<'t> {
 
 impl<'t> AstToken<'t> for AnyString<'t> {
     fn can_cast(kind: SyntaxKind) -> bool {
-        ast::String::can_cast(kind)
-            || ast::ByteString::can_cast(kind)
-            || ast::CString::can_cast(kind)
+        ast::String::can_cast(kind) || ast::ByteString::can_cast(kind) || ast::CString::can_cast(kind)
     }
 
     fn cast(syntax: Token<'t>) -> Option<Self> {

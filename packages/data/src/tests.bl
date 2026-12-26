@@ -8,8 +8,8 @@ use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Tape, controls};
 
 use crate::test_support::{err, ok, some};
 use crate::{
-    ArrayBuilder, Cursor, DataPlant, Field, FromValue, Int, Kind, Map, RecordBuilder, Shape, ShapeError,
-    Sink, Tell, Value,
+    ArrayBuilder, Cursor, DataPlant, Field, FromValue, Int, Kind, Map, RecordBuilder, Shape, ShapeError, Sink, Tell,
+    Value,
 };
 
 /// The tests' allocator: blaze-own's test heap.
@@ -68,10 +68,8 @@ fn builders_cover_the_shapes_the_tree_uses() {
         .value(Value::empty_array(heap()))
         .value(Value::empty_object(heap()))
         .build();
-    let nested = at_a_b_value(Value::array_from(
-        [Value::Bool(false), Value::object_from([("c", Value::Null)], heap())],
-        heap(),
-    ));
+    let nested =
+        at_a_b_value(Value::array_from([Value::Bool(false), Value::object_from([("c", Value::Null)], heap())], heap()));
     let v = Value::record(heap())
         .field("ph", "X")
         .field("pid", &pid)
@@ -101,7 +99,7 @@ fn builders_cover_the_shapes_the_tree_uses() {
     assert!(map.iter().map(|(k, _)| k).eq(keys), "insertion order");
     assert!(map.sorted().map(|(k, _)| k).eq(["args", "dynamic", "name", "nested", "none", "op", "ph", "pid"]));
     assert!(Value::<Heap>::Null.is_null());
-    let pair = Value::array_from([1, 2,].map(|n| Value::from_in(&n, heap())), heap());
+    let pair = Value::array_from([1, 2].map(|n| Value::from_in(&n, heap())), heap());
     assert_eq!(pair.as_list().map(<[_]>::len), Some(2), "a trailing comma");
     let duplicate = Value::object_from(
         [("a", Value::from_in(&1i64, heap())), ("b", Value::Null), ("a", Value::from_in(&2i64, heap()))],
@@ -110,10 +108,8 @@ fn builders_cover_the_shapes_the_tree_uses() {
     assert_eq!(some(duplicate.get("a")), &2u64, "the later key wins");
     assert!(some(duplicate.as_map()).iter().map(|(k, _)| k).eq(["a", "b"]));
     let inner = Value::record(heap()).field("k", &[1]).build();
-    let outer = Value::object_from_fields(
-        [Field::new("inner", inner.clone()), Field::of("again", &inner, heap())],
-        heap(),
-    );
+    let outer =
+        Value::object_from_fields([Field::new("inner", inner.clone()), Field::of("again", &inner, heap())], heap());
     assert_eq!(some(outer.get("again")), &inner);
 }
 
@@ -183,7 +179,9 @@ impl FromValue<Heap> for Run {
                 if !field.is_null() {
                     field.each(|item| {
                         let id = item.get::<String<Heap>>()?;
-                        with alloc = heap() { ids.push(id); }
+                        with alloc = heap() {
+                            ids.push(id);
+                        }
                         Ok::<(), ShapeError<Heap>>(())
                     })?;
                 }
@@ -299,10 +297,7 @@ fn reading_is_strict_by_default() {
         r#"a.b: unknown fields "colour" (did you mean "color"?), "zzz"; known: "color", "size""#
     );
     let typo = at_a_b_value(Value::record(heap()).field("colour", "red").build());
-    assert_eq!(
-        err(at_a_b::<Pen<Heap>>(&typo)),
-        r#"a.b.color: missing (found unknown field "colour")"#
-    );
+    assert_eq!(err(at_a_b::<Pen<Heap>>(&typo)), r#"a.b.color: missing (found unknown field "colour")"#);
     let written = Value::from_in(&Paint::<Heap> { color: None, size: Some(2) }, heap());
     assert_eq!(written, Value::record(heap()).field("size", &2).build(), "`None` is left out");
 
@@ -322,14 +317,8 @@ fn reading_is_strict_by_default() {
         "a number in a string is text"
     );
     let float_one = Value::from_in(&1.0, heap());
-    assert_eq!(
-        shown(err(Cursor::root(&float_one, heap()).get::<i64>())),
-        "the value: expected integer, found float"
-    );
-    assert_eq!(
-        shown(err(Cursor::root(&one, heap()).get::<f64>())),
-        "the value: expected float, found integer"
-    );
+    assert_eq!(shown(err(Cursor::root(&float_one, heap()).get::<i64>())), "the value: expected integer, found float");
+    assert_eq!(shown(err(Cursor::root(&one, heap()).get::<f64>())), "the value: expected float, found integer");
     assert_eq!(ok(Cursor::root(&one, heap()).f64_or_int()), 1.0, "only when asked by name");
     let big = Value::from_in(&300, heap());
     assert_eq!(shown(err(Cursor::root(&big, heap()).get::<u8>())), "the value: out of range for u8");
@@ -384,10 +373,7 @@ fn strict_cursor_keeps_the_depth_limit() {
 #[test]
 fn length_first_paths_follow_the_open_maps() {
     let child = Value::record(heap()).field("long", &1).field("b", &2).build();
-    let doc = Value::record(heap())
-        .field("last", &3)
-        .entry("a", Value::array_from([child], heap()))
-        .build();
+    let doc = Value::record(heap()).field("last", &3).entry("a", Value::array_from([child], heap())).build();
     let mut walk = crate::Walk::new_in(&doc, crate::Order::LengthFirst, heap());
     with alloc = heap() {
         let mut paths = cap::Vec::new();

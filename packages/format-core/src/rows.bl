@@ -107,9 +107,7 @@ pub fn interpolated_offset(distance: u64, span: u64, n: u32) -> u64 {
 /// a multiple of `width` and `key_at + key.len() <= width`, which the record's one check
 /// established. Two rows of one key: either is found. Invalid layouts return `Err(0)`.
 pub fn find_row(rows: &[u8], width: usize, key_at: usize, key: &[u8]) -> Result<usize, usize> {
-    if width == 0 || rows.len() % width != 0
-        || key_at.checked_add(key.len()).map_or(true, |end| end > width)
-    {
+    if width == 0 || rows.len() % width != 0 || key_at.checked_add(key.len()).map_or(true, |end| end > width) {
         return Err(0);
     }
     let n = rows.len() / width;
@@ -231,9 +229,7 @@ mod tests {
 
     use blaze_sim::Config;
 
-    use super::{
-        INTERPOLATIONS, Seeker, find_row, most_probes, order_by_prefix, prefix, prefix_in, seek_from,
-    };
+    use super::{INTERPOLATIONS, Seeker, find_row, most_probes, order_by_prefix, prefix, prefix_in, seek_from};
     use crate::must_ok;
     use core::cmp::Ordering;
 
@@ -327,7 +323,8 @@ mod tests {
         blaze_sim::check(Config::DEFAULT, |tape| {
             let shape = tape.index(3, "shape");
             let base = tape.next_u64("base");
-            let set: BTreeSet<[u8; KEY]> = tape.vec(0..=300, "rows", |tape| draw_key(tape, shape, base)).into_iter().collect();
+            let set: BTreeSet<[u8; KEY]> =
+                tape.vec(0..=300, "rows", |tape| draw_key(tape, shape, base)).into_iter().collect();
             let keys: Vec<[u8; KEY]> = set.into_iter().collect();
             let rows = rows_of(&keys);
             let mut sought: Vec<[u8; KEY]> = tape.vec(0..=60, "sought", |tape| draw_key(tape, shape, base));
@@ -401,8 +398,14 @@ mod tests {
         std::println!(
             "held: {held_probes:.2} probes, {held_pages:.2} pages a lookup; absent: {absent_probes:.2} probes, {absent_pages:.2} pages a lookup"
         );
-        assert!(held_pages < 3.0 && absent_pages < 3.0, "pages a lookup: {held_pages:.2} held, {absent_pages:.2} absent");
-        assert!(held_probes < 8.0 && absent_probes < 8.0, "probes a lookup: {held_probes:.2} held, {absent_probes:.2} absent");
+        assert!(
+            held_pages < 3.0 && absent_pages < 3.0,
+            "pages a lookup: {held_pages:.2} held, {absent_pages:.2} absent"
+        );
+        assert!(
+            held_probes < 8.0 && absent_probes < 8.0,
+            "probes a lookup: {held_probes:.2} held, {absent_probes:.2} absent"
+        );
     }
 
     /// A byte of a drawn key: few values, zero among them, so keys share prefixes, one ends
@@ -434,7 +437,11 @@ mod tests {
             let buffer: Vec<u8> = tape.vec(0..=24, "buffer", key_byte);
             for start in 0..=buffer.len() {
                 for len in 0..=buffer.len() - start {
-                    assert_eq!(prefix_in(&buffer, start, len), prefix(&buffer[start..start + len]), "{start}+{len} of {buffer:x?}");
+                    assert_eq!(
+                        prefix_in(&buffer, start, len),
+                        prefix(&buffer[start..start + len]),
+                        "{start}+{len} of {buffer:x?}"
+                    );
                 }
             }
         });

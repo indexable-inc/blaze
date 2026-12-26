@@ -54,7 +54,7 @@ impl<'a> Look<'a> {
                     hash = mix(hash ^ u64::from_le_bytes(word), 0xA076_1D64_78BD_642F);
                 }
                 hash
-            },
+            }
         };
         (mixed ^ mixed >> 32) as u32
     }
@@ -145,7 +145,7 @@ impl Table {
                 self.entries.push(Entry { key: look.owned(), hash, value: Value::Unset, live: true });
                 self.place(self.entries.len() - 1);
                 self.entries.len() - 1
-            },
+            }
         };
         &mut self.entries[at].value
     }
@@ -205,7 +205,11 @@ fn keys_come_go_and_keep_their_order() {
     }
     assert_eq!(table.len(), 50);
     assert!(!table.has(Look::Whole(5)) && table.has(Look::Whole(95)));
-    assert!(matches!(Look::of(b"007"), Look::Text(_)) && matches!(Look::of(b"-0"), Look::Text(_)) && matches!(Look::of(b"-12"), Look::Whole(-12)));
+    assert!(
+        matches!(Look::of(b"007"), Look::Text(_))
+            && matches!(Look::of(b"-0"), Look::Text(_))
+            && matches!(Look::of(b"-12"), Look::Whole(-12))
+    );
     for number in 200..300 {
         *table.at(Look::Whole(number)) = Value::Unset;
     }

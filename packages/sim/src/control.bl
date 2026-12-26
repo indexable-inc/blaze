@@ -38,9 +38,7 @@ use core::cell::Cell;
 use core::fmt::{self, Debug, Display};
 use core::panic::Location;
 
-use crate::check::{
-    enforced, observed_lines, place, report_here, say_observed, search_observing, with_test_name,
-};
+use crate::check::{enforced, observed_lines, place, report_here, say_observed, search_observing, with_test_name};
 use crate::observe::{Caught, plant_lines_into};
 use crate::search::{Broke, Broken, Config, Failure, Origin, Verdict};
 use crate::tape::Tape;
@@ -220,7 +218,6 @@ pub trait Plant<E>: Plants + Debug {
     /// The invariant this plant must trip. Asked of the plants of `ALL` alone.
     fn breaks(self) -> Expect<E>;
 }
-
 
 /// Declares a component's plants as an enum and implements [`Plant`] for it: the first variant
 /// is `None` (the code as it is), and each other variant names, after `=>`, the pattern over the

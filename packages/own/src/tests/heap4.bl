@@ -87,7 +87,10 @@ fn heap4_matches_a_sorted_vec() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "a control tests the oracle, not the unsafe code; its clean half is `heap4_matches_a_sorted_vec`")]
+#[cfg_attr(
+    miri,
+    ignore = "a control tests the oracle, not the unsafe code; its clean half is `heap4_matches_a_sorted_vec`"
+)]
 fn the_oracle_catches_a_sift_that_skips_the_fourth_child() {
     controls(cases(400), |tape, plant: Heap4Plant| heap_case(tape, plant));
 }

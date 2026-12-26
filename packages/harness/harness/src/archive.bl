@@ -6,14 +6,17 @@
 //! Lines follow one rule shared with the REPL's live reader (src/sql.ts): split on '\n' (dropped),
 //! a trailing piece without '\n' is a line when non-empty, bytes decoded as lossy UTF-8.
 use crate::db;
-use crate::proto::{H, Str};
 use crate::err::{Context, Error, Result};
+use crate::proto::{H, Str};
 use blaze_parquet::{Column, Type, Writer};
 use std::io::{BufRead, Read, Write};
 
 const SCHEMA: &[(&str, Type)] = &[
-    ("object", Type::Utf8), ("stream", Type::Utf8), ("line_no", Type::Integer),
-    ("ts_ms", Type::OptionalInteger), ("text", Type::Utf8),
+    ("object", Type::Utf8),
+    ("stream", Type::Utf8),
+    ("line_no", Type::Integer),
+    ("ts_ms", Type::OptionalInteger),
+    ("text", Type::Utf8),
 ];
 
 const GROUP_ROWS: usize = 128 * 1024;
@@ -30,8 +33,12 @@ struct Rows {
 impl Rows {
     fn new(a: H) -> Self {
         Self {
-            text_bytes: 0, object: blaze_own::Vec::new_in(a), stream: blaze_own::Vec::new_in(a), text: blaze_own::Vec::new_in(a),
-            line_no: blaze_own::Vec::new_in(a), ts_ms: blaze_own::Vec::new_in(a),
+            text_bytes: 0,
+            object: blaze_own::Vec::new_in(a),
+            stream: blaze_own::Vec::new_in(a),
+            text: blaze_own::Vec::new_in(a),
+            line_no: blaze_own::Vec::new_in(a),
+            ts_ms: blaze_own::Vec::new_in(a),
         }
     }
 }
@@ -74,7 +81,10 @@ pub fn compact(root: &str, a: H) -> Result<()> {
         loop {
             buf.clear();
             let limit = harness_proto::frame::MAX_FRAME;
-            let got = (&mut r).take(u64::try_from(limit)? + 1).read_until(b'\n', &mut buf).with_context(|| format!("read {}", path.display()))?;
+            let got = (&mut r)
+                .take(u64::try_from(limit)? + 1)
+                .read_until(b'\n', &mut buf)
+                .with_context(|| format!("read {}", path.display()))?;
             if got > limit {
                 return Err(Error::msg(format!("{} at byte {at}: stream line exceeds {limit} bytes", path.display())));
             }
@@ -85,7 +95,11 @@ pub fn compact(root: &str, a: H) -> Result<()> {
             while times.get(ti + 1).is_some_and(|t| t.0 <= at) {
                 ti += 1;
             }
-            let ts = times.get(ti).filter(|t| t.0 <= at).map(|t| i64::try_from(t.1)).transpose()
+            let ts = times
+                .get(ti)
+                .filter(|t| t.0 <= at)
+                .map(|t| i64::try_from(t.1))
+                .transpose()
                 .with_context(|| format!("{} at byte {at}: invalid chunk timestamp", path.display()))?;
             at = at.checked_add(u64::try_from(got)?).context("archive stream offset overflow")?;
             if buf.last() == Some(&b'\n') {

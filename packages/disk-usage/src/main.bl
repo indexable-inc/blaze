@@ -12,7 +12,12 @@ const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
     flags: &[
         cli::FlagSpec { long: "null", short: Some('0'), help: "end each line with a zero byte", .. },
         cli::FlagSpec { long: "all", short: Some('a'), help: "a line for every file too", .. },
-        cli::FlagSpec { long: "apparent-size", short: Some('A'), help: "the lengths of files, not what they hold on disk", .. },
+        cli::FlagSpec {
+            long: "apparent-size",
+            short: Some('A'),
+            help: "the lengths of files, not what they hold on disk",
+            ..
+        },
         cli::FlagSpec { long: "bytes", short: Some('b'), help: "--apparent-size in bytes", .. },
         cli::FlagSpec { long: "total", short: Some('c'), help: "a line for all together", .. },
         cli::FlagSpec { long: "dereference-args", short: Some('D'), help: "follow the links that are named here", .. },
@@ -25,25 +30,64 @@ const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
         cli::FlagSpec { long: "dereference", short: Some('L'), help: "follow all links", .. },
         cli::FlagSpec { long: "no-dereference", short: Some('P'), help: "follow no links; this is the default", .. },
         cli::FlagSpec { long: "count-links", short: Some('l'), help: "count a file once for each of its names", .. },
-        cli::FlagSpec { long: "separate-dirs", short: Some('S'), help: "leave out of a directory what its directories hold", .. },
+        cli::FlagSpec {
+            long: "separate-dirs",
+            short: Some('S'),
+            help: "leave out of a directory what its directories hold",
+            ..
+        },
         cli::FlagSpec { long: "summarize", short: Some('s'), help: "one line for each name given", .. },
         cli::FlagSpec { long: "one-file-system", short: Some('x'), help: "skip what is on another file system", .. },
     ],
     opts: &[
-        cli::OptSpec { long: "block-size", short: Some('B'), value_name: "SIZE", multiple: true, help: "in blocks of this size", .. },
-        cli::OptSpec { long: "max-depth", short: Some('d'), value_name: "N", multiple: true, help: "lines for N directories down at most", .. },
         cli::OptSpec {
-            long: "threshold", short: Some('t'), value_name: "SIZE", multiple: true,
-            help: "leave out lines under SIZE, or over it if it is negative", ..
+            long: "block-size",
+            short: Some('B'),
+            value_name: "SIZE",
+            multiple: true,
+            help: "in blocks of this size",
+            ..
         },
         cli::OptSpec {
-            long: "time", value_name: "WORD", multiple: true, default_missing_value: Some("mtime"),
-            help: "the last change of anything inside; or atime, access, use, ctime, status", ..
+            long: "max-depth",
+            short: Some('d'),
+            value_name: "N",
+            multiple: true,
+            help: "lines for N directories down at most",
+            ..
+        },
+        cli::OptSpec {
+            long: "threshold",
+            short: Some('t'),
+            value_name: "SIZE",
+            multiple: true,
+            help: "leave out lines under SIZE, or over it if it is negative",
+            ..
+        },
+        cli::OptSpec {
+            long: "time",
+            value_name: "WORD",
+            multiple: true,
+            default_missing_value: Some("mtime"),
+            help: "the last change of anything inside; or atime, access, use, ctime, status",
+            ..
         },
         cli::OptSpec { long: "time-style", value_name: "STYLE", multiple: true, help: "full-iso, long-iso or iso", .. },
         cli::OptSpec { long: "exclude", value_name: "PATTERN", multiple: true, help: "leave out what matches", .. },
-        cli::OptSpec { long: "exclude-from", short: Some('X'), value_name: "FILE", multiple: true, help: "the same for each line of FILE", .. },
-        cli::OptSpec { long: "files0-from", value_name: "FILE", help: "read the names from FILE, each with a zero byte at its end", .. },
+        cli::OptSpec {
+            long: "exclude-from",
+            short: Some('X'),
+            value_name: "FILE",
+            multiple: true,
+            help: "the same for each line of FILE",
+            ..
+        },
+        cli::OptSpec {
+            long: "files0-from",
+            value_name: "FILE",
+            help: "read the names from FILE, each with a zero byte at its end",
+            ..
+        },
     ],
     positionals: &[cli::PositionalSpec { name: "FILE", multiple: true, help: "a file or directory", .. }],
     after_help: "SIZE is a number, a unit or both: K, M, G and so on are powers of 1024, KB, MB and GB of 1000.\n\
@@ -79,7 +123,7 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> Result<u8> {
         Some(_) => {
             let name = std::env::var("TZ").ok();
             std::fs::read(blaze_time::zone::place(name.as_deref()).concat()).unwrap_or_default()
-        },
+        }
         None => Vec::new(),
     };
     let mut out = pieces::Gather::new(std::io::stdout().lock());
@@ -133,7 +177,8 @@ fn prepare(matches: &tool::Matches<'_>) -> core::result::Result<(Rules, Lines, V
         if let Some(extra) = names.first() {
             return Err(format!("extra operand '{extra}'\nfile operands cannot be combined with --files0-from"));
         }
-        let text = tool::open(Some(from)).and_then(|file| std::io::read_to_string(move file))
+        let text = tool::open(Some(from))
+            .and_then(|file| std::io::read_to_string(move file))
             .map_err(|error| format!("cannot open '{from}' for reading: {}", tool::why(&error)))?;
         names = text.strip_suffix('\0').unwrap_or(&text).split('\0').map(|name| name.to_owned()).collect();
         if text.is_empty() {
@@ -148,7 +193,8 @@ fn prepare(matches: &tool::Matches<'_>) -> core::result::Result<(Rules, Lines, V
         without.push(Pattern::new(pattern.as_bytes()));
     }
     for from in every(matches, "exclude-from")? {
-        let text = tool::open(Some(from)).and_then(|file| std::io::read_to_string(move file))
+        let text = tool::open(Some(from))
+            .and_then(|file| std::io::read_to_string(move file))
             .map_err(|error| format!("{from}: {}", tool::why(&error)))?;
         without.extend(text.lines().filter(|line| !line.is_empty()).map(|line| Pattern::new(line.as_bytes())));
     }
@@ -231,11 +277,11 @@ fn unit(matches: &tool::Matches<'_>, inodes: bool) -> core::result::Result<Unit,
         Some(_) => {
             let text = matches.opt("block-size").unwrap_or_default();
             Unit::parse(text).ok_or_else(|| format!("invalid --block-size argument '{text}'"))?
-        },
+        }
         None => {
             let chosen = ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"].iter().find_map(|name| std::env::var(name).ok());
             chosen.and_then(|text| Unit::parse(&text)).unwrap_or(Unit::blocks(1 << 10))
-        },
+        }
     };
     // Entries are counted one by one.
     Ok(if inodes && !matches!(unit, Unit::Fitting(_)) { Unit::blocks(1) } else { unit })
@@ -244,7 +290,8 @@ fn unit(matches: &tool::Matches<'_>, inodes: bool) -> core::result::Result<Unit,
 /// A moment in local time.
 fn moment(at: Moment, style: Style, zone: &[u8]) -> String {
     let ahead = blaze_time::zone::offset_at(zone, at.seconds).map_or(0, |(offset, _)| offset.whole_seconds());
-    let Some(local) = at.seconds.checked_add(i64::from(ahead)).and_then(|at| blaze_time::DateTime::from_unix_secs(at)) else {
+    let Some(local) = at.seconds.checked_add(i64::from(ahead)).and_then(|at| blaze_time::DateTime::from_unix_secs(at))
+    else {
         return at.seconds.to_string();
     };
     let (date, time) = (local.date, local.time);
@@ -257,7 +304,12 @@ fn moment(at: Moment, style: Style, zone: &[u8]) -> String {
             let ahead = ahead.unsigned_abs() / 60;
             format!(
                 "{day} {:02}:{:02}:{:02}.{:09} {sign}{:02}{:02}",
-                time.hour(), time.minute(), time.second(), at.nanos, ahead / 60, ahead % 60,
+                time.hour(),
+                time.minute(),
+                time.second(),
+                at.nanos,
+                ahead / 60,
+                ahead % 60,
             )
         },
     }

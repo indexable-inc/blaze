@@ -12,7 +12,9 @@ impl<T: Copy> Bank<T> {
 
     fn next(mut self) -> Option<&mut T> {
         let i = self.cursor;
-        if i >= SLOTS { return None; }
+        if i >= SLOTS {
+            return None;
+        }
         self.cursor = (i + 1) % SLOTS;
         let word = self.live.get_mut(i / 32)?;
         *word |= 1 << (i % 32);
@@ -25,7 +27,9 @@ impl<T: Copy> Bank<T> {
             while bits != 0 {
                 let bit = bits.trailing_zeros();
                 let i = group * 32 + bit as usize;
-                if i < self.slots.len() && !update(&mut self.slots[i]) { *mask &= !(1 << bit); }
+                if i < self.slots.len() && !update(&mut self.slots[i]) {
+                    *mask &= !(1 << bit);
+                }
                 bits &= bits - 1;
             }
         }
@@ -36,45 +40,129 @@ type Material(hz: f64, brightness: f64, hit: f64, room: f64, modes: [(f64, f64, 
 
 // Glass, stone, wood, metal, key and tick. Each mode holds ratio, lifetime and gain.
 const MATERIALS: [Material; 6] = [
-    Material { hz: 2900.0, brightness: 1.0, hit: 0.30, room: 0.10, modes: [
-        (1.0,0.030,1.0), (1.52,0.024,0.8), (1.97,0.018,0.6),
-        (2.44,0.014,0.5), (3.02,0.010,0.35), (3.71,0.008,0.25),
-    ] },
-    Material { hz: 230.0, brightness: 0.32, hit: 0.25, room: 0.16, modes: [
-        (1.0,0.055,1.0), (1.83,0.042,0.75), (2.91,0.030,0.55),
-        (4.37,0.020,0.35), (6.2,0.013,0.22), (8.9,0.008,0.14),
-    ] },
-    Material { hz: 420.0, brightness: 0.32, hit: 0.20, room: 0.18, modes: [
-        (1.0,0.075,1.0), (2.57,0.040,0.55), (4.65,0.022,0.34),
-        (6.98,0.014,0.2), (9.1,0.010,0.12), (11.6,0.007,0.08),
-    ] },
-    Material { hz: 610.0, brightness: 0.5, hit: 0.07, room: 0.30, modes: [
-        (1.0,1.9,0.8), (1.594,1.5,1.0), (2.136,1.15,0.7),
-        (2.653,0.85,0.55), (3.598,0.5,0.36), (4.903,0.3,0.22),
-    ] },
-    Material { hz: 1150.0, brightness: 1.0, hit: 0.50, room: 0.07, modes: [
-        (1.0,0.016,1.0), (1.71,0.012,0.8), (2.63,0.009,0.7),
-        (3.9,0.006,0.5), (5.2,0.004,0.4), (7.1,0.003,0.3),
-    ] },
-    Material { hz: 2300.0, brightness: 1.0, hit: 0.22, room: 0.05, modes: [
-        (1.0,0.009,1.0), (2.31,0.006,0.5), (3.6,0.004,0.3),
-        (0.0,0.0,0.0), (0.0,0.0,0.0), (0.0,0.0,0.0),
-    ] },
+    Material {
+        hz: 2900.0,
+        brightness: 1.0,
+        hit: 0.30,
+        room: 0.10,
+        modes: [
+            (1.0, 0.030, 1.0),
+            (1.52, 0.024, 0.8),
+            (1.97, 0.018, 0.6),
+            (2.44, 0.014, 0.5),
+            (3.02, 0.010, 0.35),
+            (3.71, 0.008, 0.25),
+        ],
+    },
+    Material {
+        hz: 230.0,
+        brightness: 0.32,
+        hit: 0.25,
+        room: 0.16,
+        modes: [
+            (1.0, 0.055, 1.0),
+            (1.83, 0.042, 0.75),
+            (2.91, 0.030, 0.55),
+            (4.37, 0.020, 0.35),
+            (6.2, 0.013, 0.22),
+            (8.9, 0.008, 0.14),
+        ],
+    },
+    Material {
+        hz: 420.0,
+        brightness: 0.32,
+        hit: 0.20,
+        room: 0.18,
+        modes: [
+            (1.0, 0.075, 1.0),
+            (2.57, 0.040, 0.55),
+            (4.65, 0.022, 0.34),
+            (6.98, 0.014, 0.2),
+            (9.1, 0.010, 0.12),
+            (11.6, 0.007, 0.08),
+        ],
+    },
+    Material {
+        hz: 610.0,
+        brightness: 0.5,
+        hit: 0.07,
+        room: 0.30,
+        modes: [
+            (1.0, 1.9, 0.8),
+            (1.594, 1.5, 1.0),
+            (2.136, 1.15, 0.7),
+            (2.653, 0.85, 0.55),
+            (3.598, 0.5, 0.36),
+            (4.903, 0.3, 0.22),
+        ],
+    },
+    Material {
+        hz: 1150.0,
+        brightness: 1.0,
+        hit: 0.50,
+        room: 0.07,
+        modes: [
+            (1.0, 0.016, 1.0),
+            (1.71, 0.012, 0.8),
+            (2.63, 0.009, 0.7),
+            (3.9, 0.006, 0.5),
+            (5.2, 0.004, 0.4),
+            (7.1, 0.003, 0.3),
+        ],
+    },
+    Material {
+        hz: 2300.0,
+        brightness: 1.0,
+        hit: 0.22,
+        room: 0.05,
+        modes: [
+            (1.0, 0.009, 1.0),
+            (2.31, 0.006, 0.5),
+            (3.6, 0.004, 0.3),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+        ],
+    },
 ];
 
 #[derive(Clone, Copy)]
 type Strike(
-    modes: [[f64; 4]; 6], wait: u32, remaining: u32, hit: f64, fall: f64,
-    left: f64, right: f64, room: f64, filter: Band,
+    modes: [[f64; 4]; 6],
+    wait: u32,
+    remaining: u32,
+    hit: f64,
+    fall: f64,
+    left: f64,
+    right: f64,
+    room: f64,
+    filter: Band,
 )
 
 impl Strike {
     const ZERO: Self = Self {
-        modes: [[0.0; 4]; 6], wait: 0, remaining: 0, hit: 0.0, fall: 0.0,
-        left: 0.0, right: 0.0, room: 0.0, filter: Band::ZERO,
+        modes: [[0.0; 4]; 6],
+        wait: 0,
+        remaining: 0,
+        hit: 0.0,
+        fall: 0.0,
+        left: 0.0,
+        right: 0.0,
+        room: 0.0,
+        filter: Band::ZERO,
     };
 
-    fn start(mut self, material: &Material, stone: bool, v: f64, size: f64, x: f64, wait: f64, sr: f64, mut noise: Noise) {
+    fn start(
+        mut self,
+        material: &Material,
+        stone: bool,
+        v: f64,
+        size: f64,
+        x: f64,
+        wait: f64,
+        sr: f64,
+        mut noise: Noise,
+    ) {
         let hz = material.hz / size * (1.0 + noise.next() * 0.012);
         let top = (1600.0 + 15000.0 * math::pow(v, 0.7)) * material.brightness;
         let amp = math::pow(v, 1.25);
@@ -82,9 +170,13 @@ impl Strike {
         let scale = math::pow(size, 0.6);
         for (mode, (ratio, lifetime, gain)) in self.modes.iter_mut().zip(material.modes) {
             *mode = [0.0; 4];
-            if ratio == 0.0 { continue; }
+            if ratio == 0.0 {
+                continue;
+            }
             let f = hz * ratio * (1.0 + noise.next() * 0.004);
-            if f > sr * 0.45 { continue; }
+            if f > sr * 0.45 {
+                continue;
+            }
             let t = lifetime * scale;
             let (sin, cos) = math::sin_cos(TAU * f / sr);
             let r = math::exp(-1.0 / (t * sr));
@@ -126,10 +218,8 @@ impl Strike {
 type Bubble(wait: u32, phase: f64, step: f64, up: f64, level: f64, rise: f64, fall: f64, left: f64, right: f64)
 
 impl Bubble {
-    const ZERO: Self = Self {
-        wait: 0, phase: 0.0, step: 0.0, up: 0.0, level: 0.0,
-        rise: 0.0, fall: 0.0, left: 0.0, right: 0.0,
-    };
+    const ZERO: Self =
+        Self { wait: 0, phase: 0.0, step: 0.0, up: 0.0, level: 0.0, rise: 0.0, fall: 0.0, left: 0.0, right: 0.0 };
 
     fn sample(mut self) -> f64 {
         self.phase += self.step;
@@ -160,29 +250,38 @@ impl Echoes {
     pub(super) fn envelope(self, t: f64) -> f64 {
         let mut sum = 0.0;
         for &(at, weight) in &self.far {
-            if t > at { sum += weight; }
+            if t > at {
+                sum += weight;
+            }
         }
         sum * math::exp(-t / 0.34)
     }
 
-    pub(super) fn low(mut self, value: f64) -> f64 { self.low.go(value).0 }
+    pub(super) fn low(mut self, value: f64) -> f64 {
+        self.low.go(value).0
+    }
 }
 
 pub(super) type Effects(beds: Beds, strikes: Bank<Strike>, bubbles: Bank<Bubble>)
 
 impl Effects {
-    pub(super) const ZERO: Self = Self {
-        beds: Beds::ZERO, strikes: Bank::new(Strike::ZERO), bubbles: Bank::new(Bubble::ZERO),
-    };
+    pub(super) const ZERO: Self =
+        Self { beds: Beds::ZERO, strikes: Bank::new(Strike::ZERO), bubbles: Bank::new(Bubble::ZERO) };
 
     fn bubble(mut self, sr: f64, hz: f64, level: f64, pan_x: f64, wait: f64) {
         let Some(slot) = self.bubbles.next() else { return };
         let d = 0.043 * hz + 0.0014 * math::pow(hz, 1.5);
         let (left, right) = pan(pan_x);
         *slot = Bubble {
-            wait: math::round(wait * sr) as u32, phase: 0.0, step: TAU * hz / sr,
-            up: 1.0 + 0.12 * d / sr, level, rise: 0.0, fall: math::exp(-d * 0.42 / sr),
-            left, right,
+            wait: math::round(wait * sr) as u32,
+            phase: 0.0,
+            step: TAU * hz / sr,
+            up: 1.0 + 0.12 * d / sr,
+            level,
+            rise: 0.0,
+            fall: math::exp(-d * 0.42 / sr),
+            left,
+            right,
         };
     }
 
@@ -190,12 +289,22 @@ impl Effects {
         let hz = 1500.0 - 950.0 * v + 500.0 * noise.chance();
         self.bubble(sr, hz, 0.16 + 0.22 * v, x, 0.016 + noise.chance() * 0.02);
         if noise.chance() < 0.5 + v * 0.5 {
-            self.bubble(sr, hz * (1.35 + noise.chance() * 0.9), 0.07 + 0.10 * v,
-                x + noise.next() * 0.1, 0.05 + noise.chance() * 0.06);
+            self.bubble(
+                sr,
+                hz * (1.35 + noise.chance() * 0.9),
+                0.07 + 0.10 * v,
+                x + noise.next() * 0.1,
+                0.05 + noise.chance() * 0.06,
+            );
         }
         for _ in 0..math::round(v * 9.0) as usize {
-            self.bubble(sr, 900.0 + 2800.0 * math::pow(noise.chance(), 1.5),
-                0.02 + 0.05 * v * noise.chance(), x + noise.next() * 0.2, 0.04 + noise.chance() * 0.22);
+            self.bubble(
+                sr,
+                900.0 + 2800.0 * math::pow(noise.chance(), 1.5),
+                0.02 + 0.05 * v * noise.chance(),
+                x + noise.next() * 0.2,
+                0.04 + noise.chance() * 0.22,
+            );
         }
     }
 
@@ -204,15 +313,21 @@ impl Effects {
             let t = noise.chance();
             let pitch = noise.chance();
             let level = noise.chance();
-            self.bubble(sr, 320.0 + 2700.0 * (pitch * pitch) + 500.0 * t,
-                (0.03 + 0.13 * (level * level)) * v * (1.0 - t * 0.6), x + noise.next() * 0.3,
-                0.03 + t * t * 0.62);
+            self.bubble(
+                sr,
+                320.0 + 2700.0 * (pitch * pitch) + 500.0 * t,
+                (0.03 + 0.13 * (level * level)) * v * (1.0 - t * 0.6),
+                x + noise.next() * 0.3,
+                0.03 + t * t * 0.62,
+            );
         }
     }
 
     pub(super) fn advance(mut self, sr: f64, ease: f64, lap: f64, mut noise: Noise) {
         for request in self.beds.advance(sr, ease, lap, mut noise) {
-            if let Some((hz, level, x)) = request { self.bubble(sr, hz, level, x, 0.0); }
+            if let Some((hz, level, x)) = request {
+                self.bubble(sr, hz, level, x, 0.0);
+            }
         }
     }
 
@@ -220,7 +335,10 @@ impl Effects {
         let level = self.beds.sample(sr, mut noise);
         let (mut left, mut right, mut send) = (level, level, level * 0.10);
         self.strikes.retain(|s| {
-            if s.wait > 0 { s.wait -= 1; return true; }
+            if s.wait > 0 {
+                s.wait -= 1;
+                return true;
+            }
             let y = s.sample(mut noise);
             left += y * s.left;
             right += y * s.right;
@@ -228,7 +346,10 @@ impl Effects {
             s.remaining > 0
         });
         self.bubbles.retain(|b| {
-            if b.wait > 0 { b.wait -= 1; return true; }
+            if b.wait > 0 {
+                b.wait -= 1;
+                return true;
+            }
             let y = b.sample();
             left += y * b.left;
             right += y * b.right;
@@ -244,7 +365,9 @@ impl Processor {
     /// three take level and pan. Beds 10 to 17 take level, parameter and pan.
     /// Hush fades those beds. The game and drum messages keep their own delays.
     pub fn effect(mut self, kind: u32, a: f64, b: f64, c: f64, d: f64) -> bool {
-        if self.rate == 0.0 || ![a,b,c,d].iter().all(|x| (*x as f32).is_finite()) { return false; }
+        if self.rate == 0.0 || ![a, b, c, d].iter().all(|x| (*x as f32).is_finite()) {
+            return false;
+        }
         let sr = self.rate;
         match kind {
             1..=6 if a >= 0.0 && b > 0.0 => {
@@ -253,11 +376,15 @@ impl Processor {
                 slot.start(material, kind == 2, a, b, c, d, sr, mut self.noise);
             }
             7 if (0.0..=1.0).contains(&a) => {
-                if !self.shot(Shot::Drop, 0.0, a, 0.0, 0.03, 0.2, b) { return false; }
+                if !self.shot(Shot::Drop, 0.0, a, 0.0, 0.03, 0.2, b) {
+                    return false;
+                }
                 self.effects.drop(sr, a, b, mut self.noise);
             }
             8 if (0.0..=1.0).contains(&a) => {
-                if !self.shot(Shot::Splash, 0.0, a, 0.0, 0.9, 0.35, b) { return false; }
+                if !self.shot(Shot::Splash, 0.0, a, 0.0, 0.9, 0.35, b) {
+                    return false;
+                }
                 self.effects.splash(sr, a, b, mut self.noise);
             }
             9 => return self.shot(Shot::Thunder, 0.0, a, 0.0, 5.5, 0.30, b),
@@ -290,7 +417,10 @@ mod tests {
             (684000, 0.05240777928304121, 1.9936884714626166),
             (5760, 0.10510423526567647, 1.9751020707646116),
             (3240, 0.10510423526567647, 1.9067813983852544),
-        ].into_iter().enumerate() {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(p.setup(48000.0));
             assert!(p.effect(i as u32 + 1, 0.0, 1.0, 0.0, 0.018));
             let s = &p.effects.strikes.slots[0];
@@ -313,7 +443,9 @@ mod tests {
             let bank = &p.effects.bubbles;
             assert_eq!(bank.cursor, count);
             assert_eq!(bank.slots[0].wait, first);
-            if count > 0 && count <= SLOTS { assert_eq!(bank.slots[count - 1].wait, last); }
+            if count > 0 && count <= SLOTS {
+                assert_eq!(bank.slots[count - 1].wait, last);
+            }
             assert_eq!(p.count, 1);
             assert_eq!(p.voices[0].end, end);
         }
@@ -331,7 +463,9 @@ mod tests {
             for i in 0..16 {
                 let at = 0.02 + i as f64 * 0.16 + source.chance() * 0.22;
                 let gain = (0.35 + 0.65 * source.chance()) * math::exp(-(i as f64) / 6.5);
-                if t > at { level += gain * math::exp(-(t - at) / 0.34); }
+                if t > at {
+                    level += gain * math::exp(-(t - at) / 0.34);
+                }
             }
             assert!((echoes.envelope(t) - level).abs() < 1e-13);
         }
@@ -340,7 +474,9 @@ mod tests {
     #[test]
     fn the_bank_overwrites_in_a_ring_and_retires_in_storage_order() {
         let mut slots = Bank::new(0usize);
-        for i in 0..SLOTS + 3 { *slots.next().unwrap() = i; }
+        for i in 0..SLOTS + 3 {
+            *slots.next().unwrap() = i;
+        }
         assert_eq!(slots.cursor, 3);
         let mut index = 0;
         slots.retain(|n| {
@@ -360,11 +496,20 @@ mod tests {
         let mut p = Processor::ZERO;
         assert!(!p.effect(18, 0.0, 0.0, 0.0, 0.0));
         assert!(p.setup(48000.0));
-        for (id, a, b) in [(0,0.0,0.0),(1,0.5,0.0),(7,f64::INFINITY,0.0),(8,-1.0,0.0),(20,0.1,0.0),(21,0.0,0.0)] {
+        for (id, a, b) in [
+            (0, 0.0, 0.0),
+            (1, 0.5, 0.0),
+            (7, f64::INFINITY, 0.0),
+            (8, -1.0, 0.0),
+            (20, 0.1, 0.0),
+            (21, 0.0, 0.0),
+        ] {
             assert!(!p.effect(id, a, b, 0.0, 0.0));
         }
         assert_eq!(p.noise.state, 0x2545_f491);
-        for id in 10..=18 { assert!(p.effect(id, 0.0, 0.0, 0.0, 0.0)); }
+        for id in 10..=18 {
+            assert!(p.effect(id, 0.0, 0.0, 0.0, 0.0));
+        }
         assert!(p.effect(6, 0.0, 1.0, 0.0, 0.0));
         assert!(p.effect(8, 0.0, 0.0, 0.0, 0.0));
         assert!(p.effect(19, 1.0, 0.0, 0.1, 0.01));

@@ -98,7 +98,10 @@ fn lossless_round_trip_all_value_variants() {
     root.insert(String::from_str_in("text_reserved_absent", a), V::Text(String::from_str_in("_", a)));
     root.insert(String::from_str_in("text_hex_lookalike", a), V::Text(String::from_str_in("0x[deadbeef]", a)));
     root.insert(String::from_str_in("text_date_like", a), V::Text(String::from_str_in("2026-11-23", a)));
-    root.insert(String::from_str_in("text_escapes", a), V::Text(String::from_str_in("\"\\\n\r\t\0\u{8}\u{c}\u{1b}é😀", a)));
+    root.insert(
+        String::from_str_in("text_escapes", a),
+        V::Text(String::from_str_in("\"\\\n\r\t\0\u{8}\u{c}\u{1b}é😀", a)),
+    );
     root.insert(String::from_str_in("key:with:colon", a), V::Int(Int::from_u64(7)));
     root.insert(String::from_str_in("null", a), V::Text(String::from_str_in("key_named_null", a)));
     root.insert(String::from_str_in("_", a), V::Text(String::from_str_in("key_named_underscore", a)));
@@ -218,10 +221,7 @@ fn sparse_union_schema_table_distinguishes_absent_from_null_and_underscore_text(
     );
 
     let compact = round_trip(&v);
-    assert_eq!(
-        compact.as_str(),
-        "[[id msg note];[1 ok _] [2 warn null] [3 fix \"use &str\"] [4 literal \"_\"]]"
-    );
+    assert_eq!(compact.as_str(), "[[id msg note];[1 ok _] [2 warn null] [3 fix \"use &str\"] [4 literal \"_\"]]");
 
     let parsed = parse(compact.as_str());
     let Some([first, second, third, fourth]) = parsed.as_list() else {
@@ -243,13 +243,7 @@ fn sparse_union_schema_table_distinguishes_absent_from_null_and_underscore_text(
     assert_eq!(parse(nuon_style.as_str()), v);
 
     // Completely disjoint schemas (0 shared keys) stay as maps even under TableMode::Auto.
-    let disjoint = V::array_from(
-        [
-            V::record(a).field("a", &1).build(),
-            V::record(a).field("b", &2).build(),
-        ],
-        a,
-    );
+    let disjoint = V::array_from([V::record(a).field("a", &1).build(), V::record(a).field("b", &2).build()], a);
     let disjoint_text = round_trip(&disjoint);
     assert_eq!(disjoint_text.as_str(), "[{a:1} {b:2}]");
 
@@ -294,10 +288,7 @@ fn nested_tables_in_tables_and_nested_lists() {
     );
     let v = V::array_from(
         [
-            V::record(a)
-                .field("order", "ord-1")
-                .entry("items", items)
-                .build(),
+            V::record(a).field("order", "ord-1").entry("items", items).build(),
             V::record(a).field("order", "ord-2").build(),
         ],
         a,
@@ -308,13 +299,8 @@ fn nested_tables_in_tables_and_nested_lists() {
     assert!(compact.as_str().contains("[_ ord-2]"));
 
     // Nested regular lists `[[a b] [c d]]` and `[[] []]` are NOT mistaken for tables.
-    let nested_lists = V::array_from(
-        [
-            V::array(a).item("a").item("b").build(),
-            V::array(a).item("c").item("d").build(),
-        ],
-        a,
-    );
+    let nested_lists =
+        V::array_from([V::array(a).item("a").item("b").build(), V::array(a).item("c").item("d").build()], a);
     let nl_text = round_trip(&nested_lists);
     assert_eq!(nl_text.as_str(), "[[a b] [c d]]");
 
@@ -344,10 +330,7 @@ fn comments_and_optional_commas_everywhere() {
     let v = parse(input);
     let a = heap();
     let rows = V::array_from(
-        [
-            V::record(a).field("id", &1).field("name", "alice").build(),
-            V::record(a).field("id", &2).build(),
-        ],
+        [V::record(a).field("id", &1).field("name", "alice").build(), V::record(a).field("id", &2).build()],
         a,
     );
     assert_eq!(
@@ -500,11 +483,7 @@ fn adversarial_errors_report_offset_line_col_and_path() {
     assert!(rendered.as_str().contains("4:5") && rendered.as_str().contains("outer.k"));
 
     // Duplicates::LastWins accepts duplicate keys.
-    let last_wins = ok(read(
-        b"{a: 1 a: 2}",
-        Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED },
-        heap(),
-    ));
+    let last_wins = ok(read(b"{a: 1 a: 2}", Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED }, heap()));
     assert_eq!(last_wins.get("a").and_then(Value::as_u64), Some(2));
 
     // Duplicate table column
@@ -659,13 +638,7 @@ fn depth_limits_enforced_iteratively_without_stack_overflow() {
 fn benchmark_50_ci_diagnostics_at_least_40_percent_smaller_than_compact_json() {
     let a = heap();
     let packages = ["blaze-typeck", "blaze-solve", "blaze-zir", "blaze-emit", "blaze-cli"];
-    let files = [
-        "src/infer.rs",
-        "src/canonical.rs",
-        "src/body.rs",
-        "src/aarch64.rs",
-        "src/main.rs",
-    ];
+    let files = ["src/infer.rs", "src/canonical.rs", "src/body.rs", "src/aarch64.rs", "src/main.rs"];
     let rules = ["type_mismatch", "borrow_conflict", "missing_trait", "unused_var", "non_exhaustive"];
     let messages = [
         "mismatched types",
@@ -746,10 +719,7 @@ fn edge_cases_empty_table_quoted_headers_and_smallest_limits() {
 
     // KeyOrder::Insertion preserves first-seen column order on sparse tables.
     let sparse = V::array_from(
-        [
-            V::record(a).field("z", &1).field("a", &2).build(),
-            V::record(a).field("a", &3).field("m", &4).build(),
-        ],
+        [V::record(a).field("z", &1).field("a", &2).build(), V::record(a).field("a", &3).field("m", &4).build()],
         a,
     );
     let ins = ok(write_with(&sparse, WriteOptions { keys: KeyOrder::Insertion, ..WriteOptions::COMPACT }, a));
@@ -775,10 +745,7 @@ fn edge_cases_empty_table_quoted_headers_and_smallest_limits() {
 
     // Limits::SMALLEST accepts a 1-byte scalar and refuses 2-byte inputs.
     assert_eq!(ok(read(b"7", Limits::SMALLEST, a)).as_u64(), Some(7));
-    assert_eq!(
-        failure(read(b"12", Limits::SMALLEST, a)).what,
-        What::TooLarge { len: 2, most: 1 }
-    );
+    assert_eq!(failure(read(b"12", Limits::SMALLEST, a)).what, What::TooLarge { len: 2, most: 1 });
 }
 
 #[test]
@@ -927,8 +894,8 @@ fn oversized_headers_are_refused_and_wide_maps_stay_maps() {
 #[test]
 fn controls_cannot_hide_in_comments_strings_or_continuations() {
     for bad in [
-        "1 #\0ignored", "#bad\u{1f}\n1", "1 #bad\r2", "[1\r2]", "0x[ab\rcd]",
-        "\"a\u{7f}\"", "\"\"\"a\rb\"\"\"", "\"a\\\r\n\rb\"", "[[\"a\0\"];[1]]",
+        "1 #\0ignored", "#bad\u{1f}\n1", "1 #bad\r2", "[1\r2]", "0x[ab\rcd]", "\"a\u{7f}\"", "\"\"\"a\rb\"\"\"",
+        "\"a\\\r\n\rb\"", "[[\"a\0\"];[1]]",
     ] {
         assert!(read(bad.as_bytes(), Limits::SHIPPED, heap()).is_err(), "{bad:?}");
     }

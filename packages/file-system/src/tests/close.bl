@@ -8,9 +8,9 @@
 use blaze_sim::{Broke, Config, Context, Tape};
 
 use super::{control_case, path, root};
+use crate::{File, FsKind, FsOp, Plant, ReadWrite, Unsynced};
 use blaze_int::Int;
 use blaze_runtime::Cx;
-use crate::{Plant, File, FsKind, FsOp, ReadWrite, Unsynced};
 
 #[derive(Debug)]
 struct Plan {
@@ -54,7 +54,9 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
     let written = written?;
     match (plan.fail, closed) {
         (true, Err(error)) if error.op == FsOp::Close && matches!(error.kind, FsKind::Driver(_)) => Ok(()),
-        (true, got) => Err(Broke::Oracle(format!("a close whose sync failed returned {got:?}, not the sync's failure"))),
+        (true, got) => {
+            Err(Broke::Oracle(format!("a close whose sync failed returned {got:?}, not the sync's failure")))
+        }
         (false, Err(error)) => Err(error.into()),
         (false, Ok(())) => {
             if !io.crash() {

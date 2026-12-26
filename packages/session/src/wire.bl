@@ -1,8 +1,8 @@
 //! Compact JSON. Unit variants are strings. A payload is under its variant name.
 //! A single unnamed field is bare. Bytes are unsigned integers, even for valid UTF-8.
 
-use blaze_own::Alloc;
 use blaze_data::Value;
+use blaze_own::Alloc;
 
 pub(crate) type Json<'a> = Value<Alloc<'a>>;
 
@@ -43,7 +43,9 @@ impl Wire for String {
 }
 
 impl Wire for bool {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { Value::Bool(self) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        Value::Bool(self)
+    }
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         value.as_bool().ok_or(WireError::Expected("bool"))
     }
@@ -55,8 +57,7 @@ impl Wire for u8 {
     }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
-        value.as_u64().and_then(|n| Self::try_from(n).ok())
-            .ok_or(WireError::Expected("u8"))
+        value.as_u64().and_then(|n| Self::try_from(n).ok()).ok_or(WireError::Expected("u8"))
     }
 }
 
@@ -66,8 +67,7 @@ impl Wire for u32 {
     }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
-        value.as_u64().and_then(|n| Self::try_from(n).ok())
-            .ok_or(WireError::Expected("u32"))
+        value.as_u64().and_then(|n| Self::try_from(n).ok()).ok_or(WireError::Expected("u32"))
     }
 }
 
@@ -77,8 +77,7 @@ impl Wire for u64 {
     }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
-        value.as_u64().and_then(|n| Self::try_from(n).ok())
-            .ok_or(WireError::Expected("u64"))
+        value.as_u64().and_then(|n| Self::try_from(n).ok()).ok_or(WireError::Expected("u64"))
     }
 }
 
@@ -97,7 +96,9 @@ impl<T: Wire> Wire for Option<T> {
 impl<T: Wire> Wire for Vec<T> {
     fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
         let mut items = blaze_own::Vec::new_in(alloc);
-        for item in self.iter() { items.push(item.json(alloc)); }
+        for item in self.iter() {
+            items.push(item.json(alloc));
+        }
         Value::List(items)
     }
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
@@ -115,10 +116,14 @@ pub(crate) fn field<T: Wire>(value: &Json<'_>, name: &'static str) -> Result<T, 
 }
 
 pub(crate) fn variant<'v, 'a>(value: &'v Json<'a>) -> Result<(&'v str, Option<&'v Json<'a>>), WireError> {
-    if let Some(name) = value.as_str() { return Ok((name, None)); }
+    if let Some(name) = value.as_str() {
+        return Ok((name, None));
+    }
     if let Some(map) = value.as_map() {
         if map.len() == 1 {
-            if let Some((name, body)) = map.iter().next() { return Ok((name, Some(body))); }
+            if let Some((name, body)) = map.iter().next() {
+                return Ok((name, Some(body)));
+            }
         }
     }
     Err(WireError::Expected("one variant"))
@@ -131,14 +136,21 @@ pub(crate) fn tagged<'a>(name: &str, move body: Json<'a>, move alloc: Alloc<'a>)
 }
 
 pub(crate) fn payload<'a>(name: &str, move mut map: blaze_data::Map<Alloc<'a>>, move alloc: Alloc<'a>) -> Json<'a> {
-    if map.is_empty() { return Value::Text(blaze_own::String::from_str_in(name, alloc)); }
+    if map.is_empty() {
+        return Value::Text(blaze_own::String::from_str_in(name, alloc));
+    }
     if map.len() == 1 {
-        if let Some(item) = map.remove("0") { return tagged(name, move item, alloc); }
+        if let Some(item) = map.remove("0") {
+            return tagged(name, move item, alloc);
+        }
     }
     tagged(name, Value::Map(map), alloc)
 }
 
-fn record<'a, T: core::reflect::Struct>(item: &T, move alloc: Alloc<'a>) -> Json<'a> where each T: Wire {
+fn record<'a, T: core::reflect::Struct>(item: &T, move alloc: Alloc<'a>) -> Json<'a>
+where
+    each T: Wire,
+{
     let mut map = blaze_data::Map::new_in(alloc);
     inline for f in fields::<T>() {
         map.insert(blaze_own::String::from_str_in(f.name, alloc), Wire::json(&item.[f], alloc));
@@ -172,7 +184,9 @@ fn unit(body: Option<&Json<'_>>) -> Result<(), WireError> {
 // constructors here so the embedded declarations have no wire dependencies.
 
 impl Wire for crate::Ask {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        record(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         Ok(Self {
@@ -186,7 +200,9 @@ impl Wire for crate::Ask {
 }
 
 impl Wire for crate::Step {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { enumeration(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        enumeration(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         let (name, body) = variant(value)?;
@@ -199,35 +215,34 @@ impl Wire for crate::Step {
 }
 
 impl Wire for crate::Sample {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { enumeration(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        enumeration(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         let (name, body) = variant(value)?;
         match name {
-            "InvalidStep" => { unit(body)?; Ok(Self::InvalidStep) }
-            "Unit" => { unit(body)?; Ok(Self::Unit) }
+            "InvalidStep" => {
+                unit(body)?;
+                Ok(Self::InvalidStep)
+            }
+            "Unit" => {
+                unit(body)?;
+                Ok(Self::Unit)
+            }
             "Bool" => Ok(Self::Bool(single(body)?)),
             "Number" => Ok(Self::Number(single(body)?)),
             "Text" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Text {
-                    start: field(value, "start")?,
-                    len: field(value, "len")?,
-                })
+                Ok(Self::Text { start: field(value, "start")?, len: field(value, "len")? })
             }
             "Bytes" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Bytes {
-                    start: field(value, "start")?,
-                    len: field(value, "len")?,
-                })
+                Ok(Self::Bytes { start: field(value, "start")?, len: field(value, "len")? })
             }
             "List" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::List {
-                    items: field(value, "items")?,
-                    len: field(value, "len")?,
-                })
+                Ok(Self::List { items: field(value, "items")?, len: field(value, "len")? })
             }
             "Record" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
@@ -240,15 +255,11 @@ impl Wire for crate::Sample {
             }
             "Opaque" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Opaque {
-                    ty: field(value, "ty")?,
-                })
+                Ok(Self::Opaque { ty: field(value, "ty")? })
             }
             "Deeper" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Deeper {
-                    ty: field(value, "ty")?,
-                })
+                Ok(Self::Deeper { ty: field(value, "ty")? })
             }
             _ => Err(WireError::UnknownVariant(name.to_string())),
         }
@@ -256,30 +267,29 @@ impl Wire for crate::Sample {
 }
 
 impl Wire for crate::Field {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        record(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            name: field(value, "name")?,
-            value: field(value, "value")?,
-        })
+        Ok(Self { name: field(value, "name")?, value: field(value, "value")? })
     }
 }
 
 impl Wire for crate::Event {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        record(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            seq: field(value, "seq")?,
-            cell: field(value, "cell")?,
-            what: field(value, "what")?,
-        })
+        Ok(Self { seq: field(value, "seq")?, cell: field(value, "cell")?, what: field(value, "what")? })
     }
 }
 
 impl Wire for crate::FunctionRef {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        record(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         Ok(Self { digest: field(value, "digest")?, path: field(value, "path")? })
@@ -287,7 +297,9 @@ impl Wire for crate::FunctionRef {
 }
 
 impl Wire for crate::FunctionCode {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        record(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         Ok(Self {
@@ -299,7 +311,9 @@ impl Wire for crate::FunctionCode {
 }
 
 impl Wire for crate::Program {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        record(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         Ok(Self {
@@ -313,7 +327,9 @@ impl Wire for crate::Program {
 }
 
 impl Wire for crate::What {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { enumeration(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        enumeration(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         let (name, body) = variant(value)?;
@@ -321,24 +337,15 @@ impl Wire for crate::What {
             "Compiled" => Ok(Self::Compiled(single(body)?)),
             "Started" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Started {
-                    by: field(value, "by")?,
-                    source: field(value, "source")?,
-                })
+                Ok(Self::Started { by: field(value, "by")?, source: field(value, "source")? })
             }
             "Edited" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Edited {
-                    behavior: field(value, "behavior")?,
-                    edit: field(value, "edit")?,
-                })
+                Ok(Self::Edited { behavior: field(value, "behavior")?, edit: field(value, "edit")? })
             }
             "Choice" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Choice {
-                    behavior: field(value, "behavior")?,
-                    options: field(value, "options")?,
-                })
+                Ok(Self::Choice { behavior: field(value, "behavior")?, options: field(value, "options")? })
             }
             "Problem" => Ok(Self::Problem(single(body)?)),
             "Output" => {
@@ -352,10 +359,7 @@ impl Wire for crate::What {
             "Touched" => Ok(Self::Touched(single(body)?)),
             "Refused" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Refused {
-                    touch: field(value, "touch")?,
-                    grant: field(value, "grant")?,
-                })
+                Ok(Self::Refused { touch: field(value, "touch")?, grant: field(value, "grant")? })
             }
             "Value" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
@@ -367,10 +371,7 @@ impl Wire for crate::What {
             }
             "Ended" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Ended {
-                    how: field(value, "how")?,
-                    micros: field(value, "micros")?,
-                })
+                Ok(Self::Ended { how: field(value, "how")?, micros: field(value, "micros")? })
             }
             _ => Err(WireError::UnknownVariant(name.to_string())),
         }
@@ -378,38 +379,36 @@ impl Wire for crate::What {
 }
 
 impl Wire for crate::Ending {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { enumeration(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        enumeration(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         let (name, body) = variant(value)?;
         match name {
-            "Done" => { unit(body)?; Ok(Self::Done) }
-            "Refused" => { unit(body)?; Ok(Self::Refused) }
+            "Done" => {
+                unit(body)?;
+                Ok(Self::Done)
+            }
+            "Refused" => {
+                unit(body)?;
+                Ok(Self::Refused)
+            }
             "Failed" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Failed {
-                    ty: field(value, "ty")?,
-                    message: field(value, "message")?,
-                })
+                Ok(Self::Failed { ty: field(value, "ty")?, message: field(value, "message")? })
             }
             "Panicked" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Panicked {
-                    message: field(value, "message")?,
-                    at: field(value, "at")?,
-                })
+                Ok(Self::Panicked { message: field(value, "message")?, at: field(value, "at")? })
             }
             "Stopped" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Stopped {
-                    limit: field(value, "limit")?,
-                })
+                Ok(Self::Stopped { limit: field(value, "limit")? })
             }
             "Crashed" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Crashed {
-                    signal: field(value, "signal")?,
-                })
+                Ok(Self::Crashed { signal: field(value, "signal")? })
             }
             _ => Err(WireError::UnknownVariant(name.to_string())),
         }
@@ -417,22 +416,38 @@ impl Wire for crate::Ending {
 }
 
 impl Wire for crate::Limit {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { enumeration(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        enumeration(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         let (name, body) = variant(value)?;
         match name {
-            "Time" => { unit(body)?; Ok(Self::Time) }
-            "Memory" => { unit(body)?; Ok(Self::Memory) }
-            "Output" => { unit(body)?; Ok(Self::Output) }
-            "Asked" => { unit(body)?; Ok(Self::Asked) }
+            "Time" => {
+                unit(body)?;
+                Ok(Self::Time)
+            }
+            "Memory" => {
+                unit(body)?;
+                Ok(Self::Memory)
+            }
+            "Output" => {
+                unit(body)?;
+                Ok(Self::Output)
+            }
+            "Asked" => {
+                unit(body)?;
+                Ok(Self::Asked)
+            }
             _ => Err(WireError::UnknownVariant(name.to_string())),
         }
     }
 }
 
 impl Wire for crate::Problem {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        record(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         Ok(Self {
@@ -448,31 +463,40 @@ impl Wire for crate::Problem {
 }
 
 impl Wire for crate::Level {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { enumeration(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        enumeration(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         let (name, body) = variant(value)?;
         match name {
-            "Error" => { unit(body)?; Ok(Self::Error) }
-            "Warning" => { unit(body)?; Ok(Self::Warning) }
+            "Error" => {
+                unit(body)?;
+                Ok(Self::Error)
+            }
+            "Warning" => {
+                unit(body)?;
+                Ok(Self::Warning)
+            }
             _ => Err(WireError::UnknownVariant(name.to_string())),
         }
     }
 }
 
 impl Wire for crate::Note {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        record(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            at: field(value, "at")?,
-            text: field(value, "text")?,
-        })
+        Ok(Self { at: field(value, "at")?, text: field(value, "text")? })
     }
 }
 
 impl Wire for crate::Fix {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        record(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         Ok(Self {
@@ -485,18 +509,19 @@ impl Wire for crate::Fix {
 }
 
 impl Wire for crate::Edit {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        record(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            at: field(value, "at")?,
-            new: field(value, "new")?,
-        })
+        Ok(Self { at: field(value, "at")?, new: field(value, "new")? })
     }
 }
 
 impl Wire for crate::Place {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        record(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         Ok(Self {
@@ -509,7 +534,9 @@ impl Wire for crate::Place {
 }
 
 impl Wire for crate::Source {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { enumeration(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        enumeration(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         let (name, body) = variant(value)?;
@@ -522,60 +549,92 @@ impl Wire for crate::Source {
 }
 
 impl Wire for crate::Stream {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { enumeration(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        enumeration(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         let (name, body) = variant(value)?;
         match name {
-            "Out" => { unit(body)?; Ok(Self::Out) }
-            "Err" => { unit(body)?; Ok(Self::Err) }
+            "Out" => {
+                unit(body)?;
+                Ok(Self::Out)
+            }
+            "Err" => {
+                unit(body)?;
+                Ok(Self::Err)
+            }
             _ => Err(WireError::UnknownVariant(name.to_string())),
         }
     }
 }
 
 impl Wire for crate::Touch {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { record(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        record(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            act: field(value, "act")?,
-            target: field(value, "target")?,
-        })
+        Ok(Self { act: field(value, "act")?, target: field(value, "target")? })
     }
 }
 
 impl Wire for crate::Act {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { enumeration(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        enumeration(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         let (name, body) = variant(value)?;
         match name {
-            "Read" => { unit(body)?; Ok(Self::Read) }
-            "Write" => { unit(body)?; Ok(Self::Write) }
-            "Create" => { unit(body)?; Ok(Self::Create) }
-            "Remove" => { unit(body)?; Ok(Self::Remove) }
-            "Connect" => { unit(body)?; Ok(Self::Connect) }
-            "Listen" => { unit(body)?; Ok(Self::Listen) }
-            "Start" => { unit(body)?; Ok(Self::Start) }
-            "Env" => { unit(body)?; Ok(Self::Env) }
+            "Read" => {
+                unit(body)?;
+                Ok(Self::Read)
+            }
+            "Write" => {
+                unit(body)?;
+                Ok(Self::Write)
+            }
+            "Create" => {
+                unit(body)?;
+                Ok(Self::Create)
+            }
+            "Remove" => {
+                unit(body)?;
+                Ok(Self::Remove)
+            }
+            "Connect" => {
+                unit(body)?;
+                Ok(Self::Connect)
+            }
+            "Listen" => {
+                unit(body)?;
+                Ok(Self::Listen)
+            }
+            "Start" => {
+                unit(body)?;
+                Ok(Self::Start)
+            }
+            "Env" => {
+                unit(body)?;
+                Ok(Self::Env)
+            }
             _ => Err(WireError::UnknownVariant(name.to_string())),
         }
     }
 }
 
 impl Wire for crate::Request {
-    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> { enumeration(&self, alloc) }
+    fn json<'a>(self, move alloc: Alloc<'a>) -> Json<'a> {
+        enumeration(&self, alloc)
+    }
 
     fn parse(value: &Json<'_>) -> Result<Self, WireError> {
         let (name, body) = variant(value)?;
         match name {
             "Cell" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Cell {
-                    by: field(value, "by")?,
-                    source: field(value, "source")?,
-                })
+                Ok(Self::Cell { by: field(value, "by")?, source: field(value, "source")? })
             }
             "Compile" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
@@ -591,22 +650,15 @@ impl Wire for crate::Request {
             }
             "Sample" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Sample {
-                    cell: field(value, "cell")?,
-                    ask: field(value, "ask")?,
-                })
+                Ok(Self::Sample { cell: field(value, "cell")?, ask: field(value, "ask")? })
             }
             "Undo" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Undo {
-                    cell: field(value, "cell")?,
-                })
+                Ok(Self::Undo { cell: field(value, "cell")? })
             }
             "Stop" => {
                 let value = body.ok_or(WireError::Expected("record"))?;
-                Ok(Self::Stop {
-                    cell: field(value, "cell")?,
-                })
+                Ok(Self::Stop { cell: field(value, "cell")? })
             }
             _ => Err(WireError::UnknownVariant(name.to_string())),
         }

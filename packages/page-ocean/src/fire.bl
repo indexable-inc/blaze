@@ -3,42 +3,54 @@
 //! of its position in the draw. The GPU sees no vertices for idle scars.
 pub fn count(state: [f64; 8]) -> u32 {
     let [_, _, _, heat, _, smoke, repair, water] = state;
-    if water > 0.0 { 144 }
-    else if repair > 0.0 { 80 }
-    else if heat > 0.0 { 64 }
-    else if smoke > 0.0 { 20 }
-    else { 0 }
+    if water > 0.0 {
+        144
+    } else if repair > 0.0 {
+        80
+    } else if heat > 0.0 {
+        64
+    } else if smoke > 0.0 {
+        20
+    } else {
+        0
+    }
 }
 
-pub fn still_count(state:[f64;8]) -> u32 {
-    if state[3]>0.0 { 36 } else if state[5]>0.0 { 20 } else { 0 }
+pub fn still_count(state: [f64; 8]) -> u32 {
+    if state[3] > 0.0 {
+        36
+    } else if state[5] > 0.0 {
+        20
+    } else {
+        0
+    }
 }
 
 // Relative wind first accelerates hot gas away from the sheltered base.
 // A constant rise speed gives a quadratic horizontal displacement.
-fn flame_drift(rise:f32) -> f32 {
-    0.03*rise*rise
+fn flame_drift(rise: f32) -> f32 {
+    0.03 * rise * rise
 }
 
 // Exact integral of a parabolic density along a chord through an
 // ellipsoid, in metres. Only the breakup of the edge is sampled.
-fn plume_depth(radius_squared:f32, half_chord:f32) -> f32 {
-    let density:f32 = (1.0-radius_squared).max(0.0);
-    (4.0/3.0)*density*half_chord
+fn plume_depth(radius_squared: f32, half_chord: f32) -> f32 {
+    let density: f32 = (1.0 - radius_squared).max(0.0);
+    (4.0 / 3.0) * density * half_chord
 }
 
 // Vertical correction for a ballistic throw between two moving stations.
 // The normalised age runs from release to impact, with no frame history.
-fn throw_lift(duration:f32, age:f32) -> f32 {
-    4.905*duration*duration*age*(1.0-age)
+fn throw_lift(duration: f32, age: f32) -> f32 {
+    4.905 * duration * duration * age * (1.0 - age)
 }
 
 pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
     // Evaluate the unit plume, central chord and peak lift once per
     // shader. The GPU scales them by each particle's extent and age.
-    writeln!(out,"const driftFactor: f32 = {};",flame_drift(1.0))?;
-    writeln!(out,"const chordFactor: f32 = {};",plume_depth(0.0,1.0))?;
-    writeln!(out,"const halfGravity: f32 = {};",4.0*throw_lift(1.0,0.5))
+    writeln!(out, "const driftFactor: f32 = {};", flame_drift(1.0))?;
+    writeln!(out, "const chordFactor: f32 = {};", plume_depth(0.0, 1.0))?;
+    writeln!(out, "const halfGravity: f32 = {};", 4.0 * throw_lift(1.0, 0.5))
 }
 
 pub const SOURCE: &str = r#"
@@ -320,31 +332,31 @@ fn plumePixel(i: Incident, ray: vec3f) -> IncidentPixel {
 "#;
 
 test idle_marks_need_no_particles {
-    assert_eq!(count([0.0;8]),0);
-    let mut state = [2.0,1.0,3.0,0.0,0.8,0.0,0.0,0.0];
-    assert_eq!(count(state),0);
+    assert_eq!(count([0.0; 8]), 0);
+    let mut state = [2.0, 1.0, 3.0, 0.0, 0.8, 0.0, 0.0, 0.0];
+    assert_eq!(count(state), 0);
     state[5] = 1.0;
-    assert_eq!(count(state),20);
-    assert_eq!(still_count(state),20);
+    assert_eq!(count(state), 20);
+    assert_eq!(still_count(state), 20);
     state[3] = 1.0;
-    assert_eq!(count(state),64);
+    assert_eq!(count(state), 64);
     state[6] = 1.0;
-    assert_eq!(count(state),80);
+    assert_eq!(count(state), 80);
     state[7] = 1.0;
-    assert_eq!(count(state),144);
-    assert_eq!(still_count(state),36);
+    assert_eq!(count(state), 144);
+    assert_eq!(still_count(state), 36);
     state[3] = 0.0;
     state[5] = 0.0;
-    assert_eq!(still_count(state),0);
+    assert_eq!(still_count(state), 0);
 }
 
 test volume_density_and_motion_have_physical_endpoints {
-    assert_eq!(plume_depth(1.0,2.0),0.0);
-    assert!((plume_depth(0.0,0.75)-1.0).abs()<1e-6);
-    assert!(plume_depth(0.5,1.0)<plume_depth(0.0,1.0));
-    assert_eq!(flame_drift(0.0),0.0);
-    assert_eq!(flame_drift(2.0),4.0*flame_drift(1.0));
-    assert_eq!(throw_lift(0.5,0.0),0.0);
-    assert_eq!(throw_lift(0.5,1.0),0.0);
-    assert!((throw_lift(0.5,0.5)-0.3065625).abs()<1e-5);
+    assert_eq!(plume_depth(1.0, 2.0), 0.0);
+    assert!((plume_depth(0.0, 0.75) - 1.0).abs() < 1e-6);
+    assert!(plume_depth(0.5, 1.0) < plume_depth(0.0, 1.0));
+    assert_eq!(flame_drift(0.0), 0.0);
+    assert_eq!(flame_drift(2.0), 4.0 * flame_drift(1.0));
+    assert_eq!(throw_lift(0.5, 0.0), 0.0);
+    assert_eq!(throw_lift(0.5, 1.0), 0.0);
+    assert!((throw_lift(0.5, 0.5) - 0.3065625).abs() < 1e-5);
 }

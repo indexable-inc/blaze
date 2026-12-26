@@ -5,8 +5,8 @@
 
 pub use blaze_core::handle::{Conn, Listener, Socket};
 pub use blaze_core::request::{
-    Accept, BufError, ByteLen, CloseConn, Connect, ConnectOpts, DmaBuf, FilledBuf, Listen,
-    ListenOpts, NetError, RecvInto, RecvIntoOpts, SendFrom, SendFromOpts, Unlisten,
+    Accept, BufError, ByteLen, CloseConn, Connect, ConnectOpts, DmaBuf, FilledBuf, Listen, ListenOpts, NetError,
+    RecvInto, RecvIntoOpts, SendFrom, SendFromOpts, Unlisten,
 };
 
 #[cfg(test)]

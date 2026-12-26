@@ -193,7 +193,9 @@ fn float(bytes: &[u8]) -> Option<f64> {
         f64::INFINITY
     } else if begins("nan") {
         f64::NAN
-    } else if begins("0x") && let Some(size) = hexadecimal(&rest[2..]) {
+    } else if begins("0x")
+        && let Some(size) = hexadecimal(&rest[2..])
+    {
         size
     } else {
         let (whole, after) = digits(rest);

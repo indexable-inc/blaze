@@ -20,8 +20,7 @@ fn any_in_takes_the_choices_any_takes() {
         let a: (Vec<Vec<u32>>, Option<(u8, bool)>, [i16; 3]) = Any::any(&tape, "x");
         tape.finish(&mut by_any);
         tape.reset(&[], Tail::Seeded(SplitMix64::new(seed)));
-        let b: (Vec<Vec<u32, TestHeap>, TestHeap>, Option<(u8, bool)>, [i16; 3]) =
-            AnyIn::any_in(&tape, "x", TestHeap);
+        let b: (Vec<Vec<u32, TestHeap>, TestHeap>, Option<(u8, bool)>, [i16; 3]) = AnyIn::any_in(&tape, "x", TestHeap);
         tape.finish(&mut by_any_in);
         // A tuple compares only with its own type; `Vec`s compare across allocators.
         assert_eq!(a.0, b.0, "seed {seed}: the lists differ");

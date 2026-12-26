@@ -67,7 +67,9 @@ fn indices(n: usize, count: usize) -> std::vec::Vec<usize> {
 fn deflated(bytes: &[u8], heap: &'static blaze_own::Heap) -> String {
     let mut out = Vec::new_in(heap.alloc());
     match blaze_deflate::deflate(bytes, blaze_deflate::Level::Default, heap.alloc(), &mut out) {
-        Ok(()) => format!("{} bytes (ratio {:.2}, reference only)", out.len(), bytes.len() as f64 / out.len().max(1) as f64),
+        Ok(()) => {
+            format!("{} bytes (ratio {:.2}, reference only)", out.len(), bytes.len() as f64 / out.len().max(1) as f64)
+        }
         Err(e) => format!("refused: {e}"),
     }
 }
@@ -309,7 +311,8 @@ fn scope_ids(heap: &'static blaze_own::Heap) {
         for _ in 0..rows {
             // 15% a def bound before in another namespace (a unit or tuple struct's type and
             // constructor, a fn and its macro), else a new def.
-            let def = if !defs.is_empty() && rng.below(100) < 15 { defs[rng.below(defs.len())] } else { random_id(&mut rng) };
+            let def =
+                if !defs.is_empty() && rng.below(100) < 15 { defs[rng.below(defs.len())] } else { random_id(&mut rng) };
             defs.push(def);
             // `pub` (the zero key) half the time, `pub(crate)` a fifth, private a quarter,
             // `pub(super)` the rest.

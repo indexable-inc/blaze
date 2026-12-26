@@ -9,9 +9,9 @@
 
 use core::alloc::Allocator;
 
+use crate::OwnedVec;
 use blaze_data::{Cursor, Decoded, Fields, FromValue, FromValueLossy, Shape, ShapeError, Sink, Tell, Value};
 use blaze_own::{Alloc, AllocFailure, BTreeMap, DefaultIn, DropWith, FixedString, LinearGuard, String, Vec, cap};
-use crate::OwnedVec;
 use blaze_text::{Writes, parse_all, text_in};
 
 use crate::course::{Course, Lesson, check_key};
@@ -231,16 +231,21 @@ impl<A: Allocator + Copy> Progress<A> {
         let total: f32 = course
             .lessons
             .iter()
-            .map(|l| if self.finished(&course.id, &l.id) { 0.5 + 0.5 * self.lesson_mastery(&course.id, l) } else { 0.0 })
+            .map(
+                |l| if self.finished(&course.id, &l.id) { 0.5 + 0.5 * self.lesson_mastery(&course.id, l) } else { 0.0 },
+            )
             .sum();
         total / count_f32(course.lessons.len())
     }
 
     /// Count due checks without building or sorting a queue for each UI refresh.
     pub fn due_count(&self, course: &Course<A>, today: Day) -> usize {
-        course.lessons.iter().filter(|l| self.finished(&course.id, &l.id)).map(|l| {
-            l.checks().filter(|id| self.memory(&course.id, &l.id, id).is_some_and(|m| m.due <= today)).count()
-        }).sum()
+        course
+            .lessons
+            .iter()
+            .filter(|l| self.finished(&course.id, &l.id))
+            .map(|l| l.checks().filter(|id| self.memory(&course.id, &l.id, id).is_some_and(|m| m.due <= today)).count())
+            .sum()
     }
 
     /// Finished lessons' due checks, most overdue first, as (lesson id, check id).
@@ -252,9 +257,11 @@ impl<A: Allocator + Copy> Progress<A> {
     /// Earlier checks missed at least as often as recalled, weakest first.
     pub fn shaky<'c>(&self, course: &'c Course<A>) -> Result<cap::Vec<(&'c str, &'c str)>, AllocFailure>
     using alloc: Alloc<'_> {
-        self.ranked_checks(course, |_| true, |m| {
-            (m.missed > 0 && m.missed >= m.recalled).then_some(i64::from(m.recalled) - i64::from(m.missed))
-        })
+        self.ranked_checks(
+            course,
+            |_| true,
+            |m| (m.missed > 0 && m.missed >= m.recalled).then_some(i64::from(m.recalled) - i64::from(m.missed)),
+        )
     }
 
     fn ranked_checks<'c, K: Ord>(
@@ -370,7 +377,11 @@ impl<T: FromValue<A>, A: Allocator + Copy> FromValue<A> for Isolated<T, A> {
             match entry.get::<T>() {
                 Ok(value) => _ = out.ok.insert(String::from_str_in(key, alloc), value),
                 Err(error) => {
-                    out.unread.push(Unread { key: String::from_str_in(key, alloc), raw: entry.value().copy_in(alloc), error });
+                    out.unread.push(Unread {
+                        key: String::from_str_in(key, alloc),
+                        raw: entry.value().copy_in(alloc),
+                        error,
+                    });
                 }
             }
             Ok::<(), ShapeError<A>>(())
@@ -450,10 +461,10 @@ impl<A: Allocator + Copy> FromValue<A> for Progress<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_assert::test_asserts::expect_ok;
     use blaze_data::decode_lossy;
     use blaze_json::{KeyOrder, Limits, Style, WriteOptions};
     use blaze_own::testing::TestHeap;
-    use blaze_assert::test_asserts::expect_ok;
 
     const H: TestHeap = TestHeap;
 
@@ -527,7 +538,8 @@ mod tests {
     #[test]
     fn empty_progress_writes_as_the_old_pretty_writer_wrote_it() {
         let p = Progress::default_in(H);
-        let want = "{\n  \"checks\": {},\n  \"finished\": {},\n  \"streak\": {\n    \"days\": 0,\n    \"last\": null\n  }\n}";
+        let want =
+            "{\n  \"checks\": {},\n  \"finished\": {},\n  \"streak\": {\n    \"days\": 0,\n    \"last\": null\n  }\n}";
         assert!(write(&p, Style::Pretty { indent: 2 }) == want);
     }
 
@@ -539,7 +551,9 @@ mod tests {
         assert!(d.defaulted.len() == 1 && d.defaulted[0] == "streak");
         let mut p = d.value;
         assert!(p.checks.get("a/b/d").is_some_and(|m| m.gap == 1.0), "an integer gap reads as the float it is");
-        assert!(matches!(p.unread.checks.as_slice(), [check] if check.key == "a/b/c" && check.error.path == "checks.\"a/b/c\".gap"));
+        assert!(
+            matches!(p.unread.checks.as_slice(), [check] if check.key == "a/b/c" && check.error.path == "checks.\"a/b/c\".gap")
+        );
         assert!(matches!(p.unread.finished.as_slice(), [entry] if entry.key == "a/b") && p.finished("a", "x"));
         // Written back, the bad entries are there as they were, in key order.
         let want = r#"{"checks":{"a/b/c":{"gap":"soon","due":1,"recalled":0,"missed":0},"a/b/d":{"gap":1.0,"due":2,"recalled":1,"missed":0}},"finished":{"a/b":-1,"a/x":4},"streak":{"days":0,"last":null}}"#;

@@ -13,23 +13,39 @@ const FLAGS: &[cli::FlagSpec<'static>] = &[
 ];
 
 const DIALECT: [cli::OptSpec<'static>; 3] = [
-    cli::OptSpec { long: "delimiter", short: Some('d'), value_name: "BYTE", help: "what is between the fields: a comma, if nothing is said", .. },
+    cli::OptSpec {
+        long: "delimiter",
+        short: Some('d'),
+        value_name: "BYTE",
+        help: "what is between the fields: a comma, if nothing is said",
+        ..
+    },
     cli::OptSpec { long: "quote", short: Some('q'), value_name: "BYTE", help: "what is around a field", .. },
     cli::OptSpec { long: "comment", value_name: "BYTE", help: "skip lines that start with this", .. },
 ];
 
-const FILE: cli::PositionalSpec<'static> = cli::PositionalSpec { name: "FILE", help: "a file; without one, or for `-`, the standard input", .. };
-const COLUMN: cli::PositionalSpec<'static> = cli::PositionalSpec { name: "COLUMN", required: true, help: "a name, or a number from 1 on", .. };
+const FILE: cli::PositionalSpec<'static> =
+    cli::PositionalSpec { name: "FILE", help: "a file; without one, or for `-`, the standard input", .. };
+const COLUMN: cli::PositionalSpec<'static> =
+    cli::PositionalSpec { name: "COLUMN", required: true, help: "a name, or a number from 1 on", .. };
 
-const COMMON: cli::CommandSpec<'static> = cli::CommandSpec { name: "csv", flags: FLAGS, opts: &DIALECT, positionals: &[FILE], .. };
+const COMMON: cli::CommandSpec<'static> =
+    cli::CommandSpec { name: "csv", flags: FLAGS, opts: &DIALECT, positionals: &[FILE], .. };
 
-const COUNT: cli::CommandSpec<'static> = cli::CommandSpec { name: "count", about: "Count the rows, and the columns of the first one", ..COMMON };
-const NAMES: cli::CommandSpec<'static> = cli::CommandSpec { name: "headers", about: "List the names of the columns with their numbers", ..COMMON };
+const COUNT: cli::CommandSpec<'static> =
+    cli::CommandSpec { name: "count", about: "Count the rows, and the columns of the first one", ..COMMON };
+const NAMES: cli::CommandSpec<'static> =
+    cli::CommandSpec { name: "headers", about: "List the names of the columns with their numbers", ..COMMON };
 const SELECT: cli::CommandSpec<'static> = cli::CommandSpec {
     name: "select",
     about: "Keep some columns, in the order named",
     positionals: &[
-        cli::PositionalSpec { name: "COLUMNS", required: true, help: "names and numbers with commas between them, as a row of CSV", .. },
+        cli::PositionalSpec {
+            name: "COLUMNS",
+            required: true,
+            help: "names and numbers with commas between them, as a row of CSV",
+            ..
+        },
         FILE,
     ],
     ..COMMON
@@ -64,8 +80,13 @@ const STATS: cli::CommandSpec<'static> = cli::CommandSpec {
     positionals: &[COLUMN, FILE],
     ..COMMON
 };
-const TO_TSV: cli::CommandSpec<'static> = cli::CommandSpec { name: "to-tsv", about: "Write tabs between the fields", ..COMMON };
-const TO_JSON: cli::CommandSpec<'static> = cli::CommandSpec { name: "to-json", about: "Write each row as a JSON object, or without names as an array", ..COMMON };
+const TO_TSV: cli::CommandSpec<'static> =
+    cli::CommandSpec { name: "to-tsv", about: "Write tabs between the fields", ..COMMON };
+const TO_JSON: cli::CommandSpec<'static> = cli::CommandSpec {
+    name: "to-json",
+    about: "Write each row as a JSON object, or without names as an array",
+    ..COMMON
+};
 
 const SPEC: cli::CommandSpec<'static> = cli::CommandSpec {
     name: "csv",
@@ -91,9 +112,9 @@ fn main() -> std::process::ExitCode {
 /// Why the program stops.
 type Stop {
     /// Of no use to the reader of the output: the table or the command line is at fault.
-    Said(String)
-    | /// The output cannot be written.
-      Output(io::Error)
+    Said(String) |
+    /// The output cannot be written.
+    Output(io::Error)
 }
 
 impl From<Fault> for Stop {
@@ -123,7 +144,7 @@ fn run(tool: &tool::Tool<'_>, matches: &tool::Matches<'_>) -> io::Result<u8> {
         Err(.Said(text)) => {
             tool.complain(&text);
             Ok(2)
-        },
+        }
         Err(.Output(error)) => Err(error),
     }
 }
@@ -150,14 +171,14 @@ fn work(matches: &tool::Matches<'_>, mut out: Out<'_>) -> Result<(), Stop> {
             let rows = table.count()? + u64::from(!named && first.is_some());
             let columns = first.map_or(0, |first| first.len());
             out.put(format!("{rows}\t{columns}\n").as_bytes())?;
-        },
+        }
         "headers" => {
             for (at, name) in first.unwrap_or_default().iter().enumerate() {
                 let name = String::from_utf8_lossy(name);
                 let shown = name.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r");
                 out.put(format!("{}\t{shown}\n", at + 1).as_bytes())?;
             }
-        },
+        }
         "select" => {
             let columns = columns(words.first().copied().unwrap_or(""), first.as_deref(), named)?;
             all(mut table, first.as_deref(), |row: Row<'_>| {
@@ -165,7 +186,7 @@ fn work(matches: &tool::Matches<'_>, mut out: Out<'_>) -> Result<(), Stop> {
                 out.put(b"\n")?;
                 Ok(true)
             })?;
-        },
+        }
         "filter" => {
             let &[name, operator, value, ..] = matches.positionals() else { return Ok(()) };
             let column = column(name.as_bytes(), first.as_deref(), named)?;
@@ -178,14 +199,17 @@ fn work(matches: &tool::Matches<'_>, mut out: Out<'_>) -> Result<(), Stop> {
                 }
                 Ok(true)
             })?;
-        },
+        }
         "slice" => slice(matches, mut table, first.as_deref(), named, mut out)?,
         "stats" => {
             let column = column(words.first().copied().unwrap_or("").as_bytes(), first.as_deref(), named)?;
             let mut summary = Summary::default();
             let mut names = named;
             all(mut table, first.as_deref(), |row: Row<'_>| {
-                if !std::mem::take(&mut names) && let Some(text) = row.get(column) && let Some(number) = Number::read(&text) {
+                if !std::mem::take(&mut names)
+                    && let Some(text) = row.get(column)
+                    && let Some(number) = Number::read(&text)
+                {
                     summary.add(number.real());
                 }
                 Ok(true)
@@ -194,10 +218,12 @@ fn work(matches: &tool::Matches<'_>, mut out: Out<'_>) -> Result<(), Stop> {
             out.put(b"count,sum,min,max,mean,stddev\n")?;
             let line = match s.count {
                 0 => "0,0,,,,\n".to_owned(),
-                _ => format!("{},{:?},{:?},{:?},{:?},{:?}\n", s.count, s.sum(), s.least, s.most, s.mean(), s.deviation()),
+                _ => {
+                    format!("{},{:?},{:?},{:?},{:?},{:?}\n", s.count, s.sum(), s.least, s.most, s.mean(), s.deviation())
+                }
             };
             out.put(line.as_bytes())?;
-        },
+        }
         "to-tsv" => all(mut table, first.as_deref(), |row: Row<'_>| {
             row.put_as(Dialect::TSV, mut out)?;
             out.put(b"\n")?;
@@ -240,7 +266,11 @@ fn first(mut table: Table) -> Result<Option<Vec<Vec<u8>>>, Stop> {
 }
 
 /// Gives the first row, which was taken already, and all others to `f`.
-fn all(mut table: Table, first: Option<&[Vec<u8>]>, move mut f: impl FnMut(Row<'_>) -> Result<bool, Stop>) -> Result<(), Stop> {
+fn all(
+    mut table: Table,
+    first: Option<&[Vec<u8>]>,
+    move mut f: impl FnMut(Row<'_>) -> Result<bool, Stop>,
+) -> Result<(), Stop> {
     let Some(first) = first else { return Ok(()) };
     let mut again = pieces::Gather::new(Vec::new());
     csv_rows::put_fields(first.iter().map(|field| Cow::Borrowed(field.as_slice())), Dialect::CSV, mut again)?;
@@ -311,7 +341,13 @@ impl<'a> Test<'a> {
     }
 }
 
-fn slice(matches: &tool::Matches<'_>, mut table: Table, first: Option<&[Vec<u8>]>, named: bool, mut out: Out<'_>) -> Result<(), Stop> {
+fn slice(
+    matches: &tool::Matches<'_>,
+    mut table: Table,
+    first: Option<&[Vec<u8>]>,
+    named: bool,
+    mut out: Out<'_>,
+) -> Result<(), Stop> {
     let number = |name: &str| match matches.opt(name).map(|text| text.parse::<u64>()) {
         None => Ok(None),
         Some(Ok(number)) => Ok(Some(number)),
@@ -356,7 +392,9 @@ fn quoted_fields_reuse_storage_and_match_json() {
     }
     out.clear();
     out.push('[');
-    assert!(matches!(quote(&[0xff], 7, mut out), Err(Stop::Said(text)) if text == "row 7 has a field that is not UTF-8"));
+    assert!(
+        matches!(quote(&[0xff], 7, mut out), Err(Stop::Said(text)) if text == "row 7 has a field that is not UTF-8")
+    );
     assert_eq!(out.as_str(), "[");
 }
 

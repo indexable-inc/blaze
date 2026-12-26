@@ -210,13 +210,7 @@ pub fn lookup(orig: char) -> Fold {
                 0x52 => return Fold::Three('\u{03c5}', '\u{0313}', '\u{0300}'),
                 0x54 => return Fold::Three('\u{03c5}', '\u{0313}', '\u{0301}'),
                 0x56 => return Fold::Three('\u{03c5}', '\u{0313}', '\u{0342}'),
-                x @ _ if 0x59 <= x && x <= 0x5f => {
-                    if (from & 1) == 1 {
-                        from.wrapping_sub(0x0008)
-                    } else {
-                        from
-                    }
-                }
+                x @ _ if 0x59 <= x && x <= 0x5f => if (from & 1) == 1 { from.wrapping_sub(0x0008) } else { from },
                 x @ _ if 0x68 <= x && x <= 0x6f => from.wrapping_sub(0x0008),
                 0x80 => return Fold::Two('\u{1f00}', '\u{03b9}'),
                 0x81 => return Fold::Two('\u{1f01}', '\u{03b9}'),

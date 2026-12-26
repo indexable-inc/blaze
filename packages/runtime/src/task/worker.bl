@@ -39,7 +39,10 @@ impl PoolWorker {
 
     /// The name its thread is started with ([`THREAD_PREFIX`] and its index): a few bytes
     /// written inline, no allocation; it always fits, so nothing is refused.
-    #[blaze::limit(panic, trusted = "FixedString<NAME_MOST> holds THREAD_PREFIX plus up to 10 u32 digits; copy_from_slice only copies equal-length slices")]
+    #[blaze::limit(
+        panic,
+        trusted = "FixedString<NAME_MOST> holds THREAD_PREFIX plus up to 10 u32 digits; copy_from_slice only copies equal-length slices"
+    )]
     #[blaze::limit(alloc, trusted = "FixedString<NAME_MOST> writes inline to a stack buffer without allocating")]
     #[blaze::limit(block, trusted = "FixedString<NAME_MOST> writes inline to a stack buffer without blocking")]
     pub fn thread_name(self) -> ThreadName {

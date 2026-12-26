@@ -35,12 +35,17 @@ fn said(verdict: Result<(), Refused>) -> String {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "Wycheproof's 210 vectors are hours under Miri; the paper's 12 run there in the_papers_cases_by_number")]
+#[cfg_attr(
+    miri,
+    ignore = "Wycheproof's 210 vectors are hours under Miri; the paper's 12 run there in the_papers_cases_by_number"
+)]
 fn the_published_vectors() {
     let (mut speccheck, mut valid, mut invalid, mut acceptable, mut by_length) = (0, 0, 0, 0, 0);
     for line in PUBLISHED.lines() {
         let fields: Vec<&str> = line.split(' ').collect();
-        let [source, id, label, key, message, signature, want] = fields[..] else { panic!("a line of seven fields: {line}") };
+        let [source, id, label, key, message, signature, want] = fields[..] else {
+            panic!("a line of seven fields: {line}")
+        };
         let name = format!("{source} {id} ({label})");
         let key: [u8; 32] = bytes(key).try_into().unwrap_or_else(|_| panic!("{name}: a key of 32 bytes"));
         let message = bytes(message);
@@ -103,7 +108,8 @@ fn the_papers_cases_by_number() {
         assert_eq!(fields[1], number.to_string(), "in the paper's order");
         assert_eq!(fields[6], want[number], "case {number}");
         let key: [u8; 32] = bytes(fields[3]).try_into().unwrap_or_else(|_| panic!("case {number}: a key of 32 bytes"));
-        let signature: [u8; 64] = bytes(fields[5]).try_into().unwrap_or_else(|_| panic!("case {number}: a signature of 64 bytes"));
+        let signature: [u8; 64] =
+            bytes(fields[5]).try_into().unwrap_or_else(|_| panic!("case {number}: a signature of 64 bytes"));
         assert_eq!(said(verify(&key, &bytes(fields[4]), &signature)), want[number], "case {number}, verified");
     }
 }

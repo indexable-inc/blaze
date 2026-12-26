@@ -191,12 +191,7 @@ impl<'a> ArenaBorrowBuf<'a> {
 
     /// Returns `input` verbatim when `escape` does not appear (zero copies, zero arena bytes);
     /// otherwise decodes escape sequences into `self.arena` and returns the plain `&'a str`.
-    pub fn borrow_or_unescape<F>(
-        self,
-        input: &'a str,
-        escape: char,
-        mut decode: F,
-    ) -> Result<&'a str, AllocFailure>
+    pub fn borrow_or_unescape<F>(self, input: &'a str, escape: char, mut decode: F) -> Result<&'a str, AllocFailure>
     where
         F: FnMut(char) -> Option<char>,
     {
@@ -242,9 +237,7 @@ impl<'a> ArenaBorrowBuf<'a> {
     }
 
     fn join_copy(self, parts: &[&str], sep: &str) -> Result<&'a str, AllocFailure> {
-        let pieces = parts.iter().enumerate().flat_map(|(i, &part)| {
-            [if i == 0 { "" } else { sep }, part]
-        });
+        let pieces = parts.iter().enumerate().flat_map(|(i, &part)| [if i == 0 { "" } else { sep }, part]);
         let mut total = 0usize;
         for piece in pieces.clone() {
             total = total.checked_add(piece.len()).ok_or(AllocFailure::CapacityOverflow {
@@ -255,9 +248,8 @@ impl<'a> ArenaBorrowBuf<'a> {
         }
         // The range supplies the exact length required for a single arena allocation.
         let mut source = pieces.flat_map(str::bytes);
-        let bytes = self.arena.try_put_iter(
-            (0..total).map(|_| source.next().expect("counted each part and separator")),
-        )?;
+        let bytes =
+            self.arena.try_put_iter((0..total).map(|_| source.next().expect("counted each part and separator")))?;
         Ok(core::str::from_utf8(bytes).expect("joining UTF-8 strings preserves UTF-8"))
     }
 
@@ -578,9 +570,7 @@ mod tests {
 
         // 6. Slice borrow-or-alloc borrows untouched slice verbatim and allocates on transform.
         let nums = [1u32, 2, 3];
-        let borrowed_nums = scratch
-            .borrow_or_alloc_slice(&nums, false, |_, _| Ok(()))
-            .expect("borrow slice");
+        let borrowed_nums = scratch.borrow_or_alloc_slice(&nums, false, |_, _| Ok(())).expect("borrow slice");
         assert!(ptr::eq(borrowed_nums.as_ptr(), nums.as_ptr()));
 
         let doubled = scratch
@@ -606,10 +596,10 @@ mod tests {
             assert_eq!(owned_s.as_borrowed(), "blaze-zero-cow");
 
             let slice: &[u32] = &[10, 20, 30];
-            let owned_v = LinearGuard::new(
-                slice.materialize_owned().expect("materialize slice"),
-                move |v: CapVec<u32>| v.drop_with(alloc),
-            );
+            let owned_v =
+                LinearGuard::new(slice.materialize_owned().expect("materialize slice"), move |v: CapVec<u32>| {
+                    v.drop_with(alloc)
+                });
             assert_eq!(owned_v.as_borrowed(), &[10, 20, 30]);
         }
     }

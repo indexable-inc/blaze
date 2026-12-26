@@ -6,12 +6,12 @@
 
 use blaze_int::{Int as _, idx};
 
+use crate::Writes;
 use crate::ascii::Ascii;
 use crate::big::Big;
 use crate::float::{Float, fields};
 use crate::int::{Decimal, u64_into, u128_into};
 use crate::put::Put;
-use crate::Writes;
 
 static POW10_U128: [u128; 18] = {
     let mut out = [1u128; 18];

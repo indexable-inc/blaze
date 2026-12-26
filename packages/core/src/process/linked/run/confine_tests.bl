@@ -33,7 +33,14 @@ fn sh(script: &str, dir: &std::path::Path) -> Command {
 
 fn exit_of(command: &Command, confine: &ChildConfine<'_>) -> Result<Exit, LinkError> {
     let null = Streams { stdin: Input::Null, stdout: Output::Null, stderr: Output::Null };
-    let link = RunLink { inherit: &[], own_group: true, streams: null, arg0: None, parent_death: ParentDeath::Kernel, confine: Some(confine) };
+    let link = RunLink {
+        inherit: &[],
+        own_group: true,
+        streams: null,
+        arg0: None,
+        parent_death: ParentDeath::Kernel,
+        confine: Some(confine),
+    };
     let started = start_run(command, &link)?;
     match started.child.wait_until(Deadline::at(Duration::from_secs(20)))? {
         Waited::Ended(exit) => Ok(exit),
@@ -57,7 +64,9 @@ fn the_child_enters_its_confinement_before_its_program() {
     let mut held = Vec::new();
     for path in SYSTEM.iter().copied().chain([inside.as_c_str()]) {
         // A folder the host lacks (`/lib64` on aarch64) is no rule.
-        let Ok(fd) = openat(CWD, blaze_sys::Path::new(path), OpenFlags::PATH.with(OpenFlags::CLOSE_ON_EXEC), 0) else { continue };
+        let Ok(fd) = openat(CWD, blaze_sys::Path::new(path), OpenFlags::PATH.with(OpenFlags::CLOSE_ON_EXEC), 0) else {
+            continue
+        };
         let rule = PathBeneath { allowed_access: AccessFs::READ_FILE.bits(), parent_fd: fd.fd().raw() };
         crate::ok(landlock_add_rule_path(ruleset.fd(), &rule));
         held.push(fd);

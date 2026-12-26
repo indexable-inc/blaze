@@ -383,7 +383,14 @@ pub fn overflows(view: [f32; 2], extent: [f32; 2], axis: ScrollAxis) -> bool {
 /// scrolls too; the knob is as long as the share of the content in view (at least `min`), shortened by the part a rubber
 /// band holds past an end (down to its thickness).
 #[must_use]
-pub fn scroller_axis(c: &Scroller, laid: [f32; 4], extent: [f32; 2], scroll: [f32; 2], wide: f32, axis: ScrollAxis) -> Option<ScrollerAxis> {
+pub fn scroller_axis(
+    c: &Scroller,
+    laid: [f32; 4],
+    extent: [f32; 2],
+    scroll: [f32; 2],
+    wide: f32,
+    axis: ScrollAxis,
+) -> Option<ScrollerAxis> {
     let [x, y, w, h] = laid;
     let view = [w, h];
     if !overflows(view, extent, axis) {
@@ -414,8 +421,12 @@ pub fn scroller_axis(c: &Scroller, laid: [f32; 4], extent: [f32; 2], scroll: [f3
         s / max * travel
     };
     let (track, knob) = match axis {
-        ScrollAxis::Y => ([x + w - strip, y, strip, h - corner], [x + w - c.inset - thick, start + at, thick, knob_len]),
-        ScrollAxis::X => ([x, y + h - strip, w - corner, strip], [start + at, y + h - c.inset - thick, knob_len, thick]),
+        ScrollAxis::Y => {
+            ([x + w - strip, y, strip, h - corner], [x + w - c.inset - thick, start + at, thick, knob_len])
+        }
+        ScrollAxis::X => {
+            ([x, y + h - strip, w - corner, strip], [start + at, y + h - c.inset - thick, knob_len, thick])
+        }
     };
     Some(ScrollerAxis { track, knob, start, travel, max, view: len })
 }
@@ -427,7 +438,9 @@ pub fn scroll_quietly(e: EntityView<'_>, s: ScrollState) {
     if e.try_cloned::<&ScrollState>() != Some(s) {
         e.set(s);
     }
-    if let Some(mut st) = e.try_cloned::<&ScrollerState>().filter(|st| st.started && (st.seen_x != s.x || st.seen_y != s.y)) {
+    if let Some(mut st) =
+        e.try_cloned::<&ScrollerState>().filter(|st| st.started && (st.seen_x != s.x || st.seen_y != s.y))
+    {
         st.seen_x = s.x;
         st.seen_y = s.y;
         e.set(st);

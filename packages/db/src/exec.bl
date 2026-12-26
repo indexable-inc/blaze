@@ -13,29 +13,28 @@ use core::cmp::Ordering;
 use core::fmt::Write as _;
 use core::str;
 
-use blaze_own::{Alloc, DropWith, Erased, FixedString, LinearGuard, String, ThinArcSlice, cap::Vec as CapVec, replace_linear};
+use blaze_hash::HashMap;
+use blaze_hash::HashSet;
+use blaze_own::{
+    Alloc, DropWith, Erased, FixedString, LinearGuard, String, ThinArcSlice, cap::Vec as CapVec, replace_linear,
+};
 use blaze_sql::Checked;
 use blaze_sql::ast::{
-    CallArgs, ChainOp, CompareOp, Delete, Expr, ExprKind, Insert, JoinKind, OrderTerm,
-    ResultColumn, Select, Statement, UnaryOp, Update,
+    CallArgs, ChainOp, CompareOp, Delete, Expr, ExprKind, Insert, JoinKind, OrderTerm, ResultColumn, Select, Statement,
+    UnaryOp, Update,
 };
 use blaze_sql::desc::{Description, Returns, Storage, ValueRef};
 use blaze_sql::funcs;
-use blaze_hash::HashMap;
-use blaze_hash::HashSet;
 use blaze_storage::BlockDriver;
 
 use crate::btree::{self, KeyBound};
 use crate::catalog::{Catalog, CatalogTable};
 use crate::error::DbError;
 use crate::pager::{PageRef, Pager};
-use crate::plan::{
-    self, BoundExpr, ExecStats, JoinStrategy, PhysicalAccess, QueryPlan,
-};
+use crate::plan::{self, BoundExpr, ExecStats, JoinStrategy, PhysicalAccess, QueryPlan};
 use crate::record::{
-    self, Value, cmp_value_ref_total, encode_index_with_pk, encode_row,
-    encode_sort_key, f64_to_i64, i64_to_f64, next_prefix_upper_bound, normalize_f64,
-    split_composite_index_key, validate_value_for_column,
+    self, Value, cmp_value_ref_total, encode_index_with_pk, encode_row, encode_sort_key, f64_to_i64, i64_to_f64,
+    next_prefix_upper_bound, normalize_f64, split_composite_index_key, validate_value_for_column,
 };
 
 // Join buckets and ORDER BY keys move into containers whose element cleanup
@@ -105,7 +104,9 @@ impl<A: Allocator> Row<A> {
 
     pub(crate) fn try_push(&mut self, value: Value<A>) -> Result<(), DbError> {
         let owner = Erased::new(&self.alloc);
-        with alloc = owner.handle() { self.values.try_push(value)?; }
+        with alloc = owner.handle() {
+            self.values.try_push(value)?;
+        }
         Ok(())
     }
 
@@ -138,8 +139,7 @@ impl<A: Allocator> Row<A> {
 
 impl<A: Allocator, B: Allocator> PartialEq<Row<B>> for Row<A> {
     fn eq(&self, other: &Row<B>) -> bool {
-        self.values.len() == other.values.len()
-            && self.values.iter().zip(other.values.iter()).all(|(a, b)| a == b)
+        self.values.len() == other.values.len() && self.values.iter().zip(other.values.iter()).all(|(a, b)| a == b)
     }
 }
 
@@ -216,20 +216,13 @@ impl<A: Allocator + Copy> RowScope<A> {
         Self { tables: CapVec::new(), alloc }
     }
 
-    fn push_table(
-        &mut self,
-        table: &CatalogTable<A>,
-        alias: Option<&str>,
-    ) -> Result<(), DbError> {
+    fn push_table(&mut self, table: &CatalogTable<A>, alias: Option<&str>) -> Result<(), DbError> {
         // Each table's end is checked before insertion, including the final table.
         let offset = self.tables.as_slice().last().map_or(0, |st| st.offset + st.col_names.len());
         offset.checked_add(table.columns.len()).ok_or(DbError::IntegerOverflow)?;
         let qual = alias.unwrap_or(table.name.as_str());
-        let mut slot = ScopeTable {
-            qualifier: String::try_from_str_in(qual, self.alloc)?,
-            col_names: CapVec::new(),
-            offset,
-        };
+        let mut slot =
+            ScopeTable { qualifier: String::try_from_str_in(qual, self.alloc)?, col_names: CapVec::new(), offset };
         let owner = Erased::new(&self.alloc);
         with alloc = owner.handle() {
             slot.col_names.try_reserve_exact(table.columns.len())?;
@@ -271,51 +264,34 @@ impl<A: Allocator + Copy> RowScope<A> {
 }
 
 /// Validates bound parameters against [`blaze_sql::desc::Description::params`].
-fn validate_params<A: Allocator>(
-    desc: &Description<'_, A>,
-    params: &[ParamBind<'_>],
-) -> Result<(), DbError> {
+fn validate_params<A: Allocator>(desc: &Description<'_, A>, params: &[ParamBind<'_>]) -> Result<(), DbError> {
     for (idx, p) in desc.params.iter().enumerate() {
         let Some(bound) = params.iter().find(|b| b.name == p.name) else {
             return Err(DbError::MissingParameter { index: idx });
         };
         match (p.list, bound.value) {
             (false, ParamValue::Scalar(v)) => {
-                validate_value_for_column(v, p.ty.storage, p.ty.nullable, 0).map_err(|err| {
-                    match err {
-                        DbError::TypeMismatch { expected, found } => {
-                            DbError::ParameterTypeMismatch { expected, found }
-                        }
-                        DbError::NullConstraintViolation { .. } => {
-                            DbError::ParameterTypeMismatch { expected: p.ty.storage, found: None }
-                        }
-                        other => other,
+                validate_value_for_column(v, p.ty.storage, p.ty.nullable, 0).map_err(|err| match err {
+                    DbError::TypeMismatch { expected, found } => DbError::ParameterTypeMismatch { expected, found },
+                    DbError::NullConstraintViolation { .. } => {
+                        DbError::ParameterTypeMismatch { expected: p.ty.storage, found: None }
                     }
+                    other => other,
                 })?;
             }
             (true, ParamValue::List(list)) => {
                 for &v in list {
-                    validate_value_for_column(v, p.ty.storage, p.ty.nullable, 0).map_err(|err| {
-                        match err {
-                            DbError::TypeMismatch { expected, found } => {
-                                DbError::ParameterTypeMismatch { expected, found }
-                            }
-                            DbError::NullConstraintViolation { .. } => {
-                                DbError::ParameterTypeMismatch {
-                                    expected: p.ty.storage,
-                                    found: None,
-                                }
-                            }
-                            other => other,
+                    validate_value_for_column(v, p.ty.storage, p.ty.nullable, 0).map_err(|err| match err {
+                        DbError::TypeMismatch { expected, found } => DbError::ParameterTypeMismatch { expected, found },
+                        DbError::NullConstraintViolation { .. } => {
+                            DbError::ParameterTypeMismatch { expected: p.ty.storage, found: None }
                         }
+                        other => other,
                     })?;
                 }
             }
             (false, ParamValue::List(_)) | (true, ParamValue::Scalar(_)) => {
-                return Err(DbError::ParameterTypeMismatch {
-                    expected: p.ty.storage,
-                    found: None,
-                });
+                return Err(DbError::ParameterTypeMismatch { expected: p.ty.storage, found: None });
             }
         }
     }
@@ -372,18 +348,10 @@ pub(crate) fn execute_statement<D: BlockDriver, A: Allocator + Copy, B: Allocato
 
     let mut result = with alloc = owner.handle() {
         match checked.statement() {
-            Statement::Select(select) => {
-                exec_select(pager, catalog, select, checked.description(), params, provider)?
-            }
-            Statement::Insert(insert) => {
-                exec_insert(pager, catalog, insert, checked.description(), params, provider)?
-            }
-            Statement::Update(update) => {
-                exec_update(pager, catalog, update, checked.description(), params, provider)?
-            }
-            Statement::Delete(delete) => {
-                exec_delete(pager, catalog, delete, checked.description(), params, provider)?
-            }
+            Statement::Select(select) => exec_select(pager, catalog, select, checked.description(), params, provider)?,
+            Statement::Insert(insert) => exec_insert(pager, catalog, insert, checked.description(), params, provider)?,
+            Statement::Update(update) => exec_update(pager, catalog, update, checked.description(), params, provider)?,
+            Statement::Delete(delete) => exec_delete(pager, catalog, delete, checked.description(), params, provider)?,
         }
     };
 
@@ -429,7 +397,9 @@ fn decode_table_row<A: Allocator + Copy>(
 ) -> Result<Row<A>, DbError> using alloc: Alloc<'_> {
     let values = record::VerifiedRecord::parse(raw, provider, Some(table))?;
     if let Some(column) = table.pk_col_index {
-        let pk = values.as_slice().get(usize::try_from(column)?)
+        let pk = values
+            .as_slice()
+            .get(usize::try_from(column)?)
             .ok_or(DbError::CorruptCatalog { reason: "primary key column out of range" })?;
         let encoded = encode_sort_key(pk.as_value_ref())?;
         if encoded.as_slice() != key {
@@ -475,11 +445,11 @@ fn fetch_index_row<'k, D: BlockDriver, A: Allocator + Copy>(
 ) -> Result<(&'k [u8], Row<A>), DbError> using alloc: Alloc<'_> {
     validate_index_payload(payload)?;
     let (prefix, suffix) = split_composite_index_key(key)?;
-    let raw = btree::get(pager, table.root_pba, suffix)?.ok_or(DbError::CorruptRecord {
-        reason: "secondary index references a missing primary key",
-    })?;
+    let raw = btree::get(pager, table.root_pba, suffix)?
+        .ok_or(DbError::CorruptRecord { reason: "secondary index references a missing primary key" })?;
     let values = decode_table_row(table, suffix, raw.as_slice(), provider)?;
-    let indexed = values.get(usize::try_from(ix.column_index)?)
+    let indexed = values
+        .get(usize::try_from(ix.column_index)?)
         .ok_or(DbError::CorruptRecord { reason: "indexed column missing from row" })?;
     let encoded = encode_sort_key(indexed.as_value_ref())?;
     if encoded.as_slice() != prefix {
@@ -561,15 +531,18 @@ fn scan_with_access<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
                 None => KeyBound::Unbounded,
             };
             let mut idx_entries = btree::scan_buffer(pager.allocator());
-            btree::scan_into(
-                pager, ix.root_pba, KeyBound::Included(prefix.as_slice()), end, &mut idx_entries,
-            )?;
+            btree::scan_into(pager, ix.root_pba, KeyBound::Included(prefix.as_slice()), end, &mut idx_entries)?;
             let mut previous_unique = None;
             for (idx_key, payload) in idx_entries.as_slice() {
                 stats.index_entries_scanned = stats.index_entries_scanned.saturating_add(1);
                 let (key, row) = fetch_index_row(
-                    pager, table, ix, idx_key.as_slice(), payload.as_slice(),
-                    &mut previous_unique, provider,
+                    pager,
+                    table,
+                    ix,
+                    idx_key.as_slice(),
+                    payload.as_slice(),
+                    &mut previous_unique,
+                    provider,
                 )?;
                 stats.rows_scanned = stats.rows_scanned.saturating_add(1);
                 out.push(key, row)?;
@@ -615,15 +588,18 @@ fn scan_with_access<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
                 (None, _, _) => KeyBound::Unbounded,
             };
             let mut idx_entries = btree::scan_buffer(pager.allocator());
-            btree::scan_into(
-                pager, ix.root_pba, start, end, &mut idx_entries,
-            )?;
+            btree::scan_into(pager, ix.root_pba, start, end, &mut idx_entries)?;
             let mut previous_unique = None;
             for (idx_key, payload) in idx_entries.as_slice() {
                 stats.index_entries_scanned = stats.index_entries_scanned.saturating_add(1);
                 let (key, row) = fetch_index_row(
-                    pager, table, ix, idx_key.as_slice(), payload.as_slice(),
-                    &mut previous_unique, provider,
+                    pager,
+                    table,
+                    ix,
+                    idx_key.as_slice(),
+                    payload.as_slice(),
+                    &mut previous_unique,
+                    provider,
                 )?;
                 stats.rows_scanned = stats.rows_scanned.saturating_add(1);
                 out.push(key, row)?;
@@ -710,22 +686,16 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
     let mut plan = QueryPlan::no_table();
 
     if let Some(from) = &select.from {
-        let (first_idx, first_table) =
-            catalog.find_table(from.first.table.text).ok_or(DbError::TableNotFound)?;
+        let (first_idx, first_table) = catalog.find_table(from.first.table.text).ok_or(DbError::TableNotFound)?;
         let first_alias = from.first.alias.map(|n| n.text);
-        let access =
-            plan::plan_table_access(catalog, first_idx, first_alias, select.filter.as_ref(), provider);
+        let access = plan::plan_table_access(catalog, first_idx, first_alias, select.filter.as_ref(), provider);
         scope.push_table(first_table, first_alias)?;
 
-        scan_with_access(
-            pager, catalog, &access, params, &mut stats, provider,
-            ScanOutput::Read(&mut combined_rows),
-        )?;
+        scan_with_access(pager, catalog, &access, params, &mut stats, provider, ScanOutput::Read(&mut combined_rows))?;
 
         let mut join_strategy = JoinStrategy::None;
         for join in from.joins.iter() {
-            let (_, right_table) =
-                catalog.find_table(join.table.table.text).ok_or(DbError::TableNotFound)?;
+            let (_, right_table) = catalog.find_table(join.table.table.text).ok_or(DbError::TableNotFound)?;
             let right_alias = join.table.alias.map(|n| n.text);
             let right_qual = right_alias.unwrap_or(right_table.name.as_str());
 
@@ -746,7 +716,11 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             }
 
             let equi = plan::extract_equi_join_with_columns(
-                join, left_quals.as_slice(), right_qual, Some(right_table), provider,
+                join,
+                left_quals.as_slice(),
+                right_qual,
+                Some(right_table),
+                provider,
             );
             left_quals.drop_with(alloc);
             let mut right_scope = RowScope::empty(provider);
@@ -761,13 +735,7 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
                 // A join expression need not fit in a persisted B+Tree key.
                 let mut buckets: HashMap<Value<A>, _, A> = HashMap::new_in(provider);
                 for rrow in right_rows.as_slice() {
-                    let rkey_val = eval_expr(
-                        equi_keys.right_expr,
-                        &right_scope,
-                        rrow.as_slice(),
-                        params,
-                        provider,
-                    )?;
+                    let rkey_val = eval_expr(equi_keys.right_expr, &right_scope, rrow.as_slice(), params, provider)?;
                     if rkey_val.is_null() {
                         continue;
                     }
@@ -778,14 +746,12 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
 
                 for lrow in combined_rows.as_slice() {
                     let mut matched_any = false;
-                    let lkey_val =
-                        eval_expr(equi_keys.left_expr, &scope, lrow.as_slice(), params, provider)?;
+                    let lkey_val = eval_expr(equi_keys.left_expr, &scope, lrow.as_slice(), params, provider)?;
                     if !lkey_val.is_null() {
                         if let Some(bucket) = buckets.get(&lkey_val) {
                             for &rrow in bucket.as_slice() {
                                 let merged = concat_rows(lrow.as_slice(), rrow, provider)?;
-                                if eval_predicate(&join.on, &scope, merged.as_slice(), params, provider)?
-                                {
+                                if eval_predicate(&join.on, &scope, merged.as_slice(), params, provider)? {
                                     matched_any = true;
                                     next_rows.try_push(merged)?;
                                 }
@@ -828,9 +794,7 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
 
     let mut filtered_rows = combined_rows;
     if let Some(filter) = &select.filter {
-        retain_matching(&mut filtered_rows, |row| {
-            eval_predicate(filter, &scope, row.as_slice(), params, provider)
-        })?;
+        retain_matching(&mut filtered_rows, |row| eval_predicate(filter, &scope, row.as_slice(), params, provider))?;
     }
 
     // Determine whether this query performs aggregation (`GROUP BY`, `HAVING`, or aggregate call).
@@ -852,17 +816,8 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
     let mut output_items = CapVec::new();
 
     if has_aggregates {
-        let mut groups = LinearGuard::new(CapVec::new(), |v: CapVec<CapVec<usize>>| {
-            v.drop_with_alloc_elems(alloc)
-        });
-        build_groups(
-            &filtered_rows,
-            select.group_by.as_slice(),
-            &scope,
-            params,
-            &mut groups,
-            provider,
-        )?;
+        let mut groups = LinearGuard::new(CapVec::new(), |v: CapVec<CapVec<usize>>| v.drop_with_alloc_elems(alloc));
+        build_groups(&filtered_rows, select.group_by.as_slice(), &scope, params, &mut groups, provider)?;
         for group_indices in groups.as_slice() {
             if let Some(having) = &select.having {
                 let hv = eval_group_expr(
@@ -890,11 +845,16 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             for (term, alias) in select.order_by.iter().zip(order_aliases.iter()) {
                 let kv = match *alias {
                     Some(pos) => Value::from_value_ref(
-                        projected.get(pos).ok_or(DbError::ColumnNotFound)?.as_value_ref(), provider,
+                        projected.get(pos).ok_or(DbError::ColumnNotFound)?.as_value_ref(),
+                        provider,
                     )?,
                     None => eval_group_expr(
-                        &term.expr, &scope, filtered_rows.as_slice(), group_indices.as_slice(),
-                        params, provider,
+                        &term.expr,
+                        &scope,
+                        filtered_rows.as_slice(),
+                        group_indices.as_slice(),
+                        params,
+                        provider,
                     )?,
                 };
                 order_keys.try_push(kv)?;
@@ -904,14 +864,14 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
         }
     } else {
         for row in filtered_rows.as_slice() {
-            let projected =
-                project_row(select.columns.as_slice(), &scope, row.as_slice(), params, provider)?;
+            let projected = project_row(select.columns.as_slice(), &scope, row.as_slice(), params, provider)?;
             let mut order_keys = nested_buffer(alloc);
             order_keys.try_reserve_exact(select.order_by.len())?;
             for (term, alias) in select.order_by.iter().zip(order_aliases.iter()) {
                 let kv = match *alias {
                     Some(pos) => Value::from_value_ref(
-                        projected.get(pos).ok_or(DbError::ColumnNotFound)?.as_value_ref(), provider,
+                        projected.get(pos).ok_or(DbError::ColumnNotFound)?.as_value_ref(),
+                        provider,
                     )?,
                     None => eval_expr(&term.expr, &scope, row.as_slice(), params, provider)?,
                 };
@@ -1063,14 +1023,7 @@ fn exec_insert<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
         validate_row_against_catalog(table, row_vals.as_slice())?;
 
         // Check unique secondary index constraints BEFORE mutating.
-        check_unique_indexes(
-            pager,
-            catalog,
-            table_name_owned.as_str(),
-            row_vals.as_slice(),
-            None,
-            provider,
-        )?;
+        check_unique_indexes(pager, catalog, table_name_owned.as_str(), row_vals.as_slice(), None, provider)?;
 
         // Encode packed row & insert into primary B+Tree.
         let encoded_row = encode_row(row_vals.as_slice())?;
@@ -1083,19 +1036,12 @@ fn exec_insert<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
         table.next_rowid = next;
 
         // Insert into every secondary index for this table.
-        insert_secondary_indexes(
-            pager,
-            catalog,
-            table_name_owned.as_str(),
-            row_vals.as_slice(),
-            pk_key.as_slice(),
-        )?;
+        insert_secondary_indexes(pager, catalog, table_name_owned.as_str(), row_vals.as_slice(), pk_key.as_slice())?;
 
         changed = changed.saturating_add(1);
 
         if !insert.returning.is_empty() {
-            let proj =
-                project_row(insert.returning.as_slice(), &ret_scope, row_vals.as_slice(), params, provider)?;
+            let proj = project_row(insert.returning.as_slice(), &ret_scope, row_vals.as_slice(), params, provider)?;
             result.rows.try_push(proj)?;
         }
     }
@@ -1135,10 +1081,7 @@ fn exec_update<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
     };
 
     let mut candidates = CapVec::new();
-    scan_with_access(
-        pager, catalog, &access, params, &mut stats, provider,
-        ScanOutput::Edit(&mut candidates),
-    )?;
+    scan_with_access(pager, catalog, &access, params, &mut stats, provider, ScanOutput::Edit(&mut candidates))?;
     if let Some(filter) = &update.filter {
         retain_matching(&mut candidates, |cand| {
             eval_predicate(filter, &scope, cand.values.as_slice(), params, provider)
@@ -1199,13 +1142,7 @@ fn exec_update<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
         )?;
 
         // Delete old secondary index entries.
-        delete_secondary_indexes(
-            pager,
-            catalog,
-            table_name_owned.as_str(),
-            old.values.as_slice(),
-            old.pk_key.slice(),
-        )?;
+        delete_secondary_indexes(pager, catalog, table_name_owned.as_str(), old.values.as_slice(), old.pk_key.slice())?;
 
         // Update primary B+Tree.
         let mut root = current_root;
@@ -1228,19 +1165,12 @@ fn exec_update<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
         }
 
         // Insert new secondary index entries.
-        insert_secondary_indexes(
-            pager,
-            catalog,
-            table_name_owned.as_str(),
-            new_vals.as_slice(),
-            new_pk_key,
-        )?;
+        insert_secondary_indexes(pager, catalog, table_name_owned.as_str(), new_vals.as_slice(), new_pk_key)?;
 
         changed = changed.saturating_add(1);
 
         if !update.returning.is_empty() {
-            let proj =
-                project_row(update.returning.as_slice(), &scope, new_vals.as_slice(), params, provider)?;
+            let proj = project_row(update.returning.as_slice(), &scope, new_vals.as_slice(), params, provider)?;
             result.rows.try_push(proj)?;
         }
     }
@@ -1275,10 +1205,7 @@ fn exec_delete<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
     };
 
     let mut candidates = CapVec::new();
-    scan_with_access(
-        pager, catalog, &access, params, &mut stats, provider,
-        ScanOutput::Edit(&mut candidates),
-    )?;
+    scan_with_access(pager, catalog, &access, params, &mut stats, provider, ScanOutput::Edit(&mut candidates))?;
     if let Some(filter) = &delete.filter {
         retain_matching(&mut candidates, |cand| {
             eval_predicate(filter, &scope, cand.values.as_slice(), params, provider)
@@ -1289,13 +1216,7 @@ fn exec_delete<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
     let mut changed = 0u64;
 
     for old in candidates.as_slice() {
-        delete_secondary_indexes(
-            pager,
-            catalog,
-            table_name_owned.as_str(),
-            old.values.as_slice(),
-            old.pk_key.slice(),
-        )?;
+        delete_secondary_indexes(pager, catalog, table_name_owned.as_str(), old.values.as_slice(), old.pk_key.slice())?;
         let current_root = catalog.tables.get(table_idx).ok_or(DbError::TableNotFound)?.root_pba;
         let del = btree::delete(pager, current_root, old.pk_key.slice())?;
         if !del.deleted {
@@ -1305,13 +1226,7 @@ fn exec_delete<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
         changed = changed.saturating_add(1);
 
         if !delete.returning.is_empty() {
-            let proj = project_row(
-                delete.returning.as_slice(),
-                &scope,
-                old.values.as_slice(),
-                params,
-                provider,
-            )?;
+            let proj = project_row(delete.returning.as_slice(), &scope, old.values.as_slice(), params, provider)?;
             result.rows.try_push(proj)?;
         }
     }
@@ -1329,21 +1244,13 @@ fn exec_delete<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
 // Secondary Index Maintenance
 // ============================================================================
 
-fn validate_row_against_catalog<A: Allocator>(
-    table: &CatalogTable<A>,
-    values: &[Value<A>],
-) -> Result<(), DbError> {
+fn validate_row_against_catalog<A: Allocator>(table: &CatalogTable<A>, values: &[Value<A>]) -> Result<(), DbError> {
     if values.len() != table.columns.len() {
         return Err(DbError::SchemaMismatch { reason: "row column count mismatch" });
     }
     for (idx, (col, val)) in table.columns.as_slice().iter().zip(values.iter()).enumerate() {
         let col_idx = u32::try_from(idx)?;
-        validate_value_for_column(
-            val.as_value_ref(),
-            col.storage,
-            col.nullable && !col.primary_key,
-            col_idx,
-        )?;
+        validate_value_for_column(val.as_value_ref(), col.storage, col.nullable && !col.primary_key, col_idx)?;
     }
     Ok(())
 }
@@ -1360,9 +1267,7 @@ fn with_unique_entry<D: BlockDriver, A: Allocator + Copy, R>(
         None => KeyBound::Unbounded,
     };
     let mut matches = btree::scan_buffer(pager.allocator());
-    btree::scan_into(
-        pager, root, KeyBound::Included(prefix), end, &mut matches,
-    )?;
+    btree::scan_into(pager, root, KeyBound::Included(prefix), end, &mut matches)?;
     if matches.len() > 1 {
         return Err(DbError::CorruptRecord { reason: "duplicate unique index prefix" });
     }
@@ -1392,16 +1297,13 @@ fn check_unique_indexes<D: BlockDriver, A: Allocator + Copy>(
             continue;
         }
         let prefix = encode_sort_key(val.as_value_ref())?;
-        let duplicate = with_unique_entry(
-            pager, ix.root_pba, prefix.as_slice(),
-            |pager, existing_key, payload| with alloc = alloc {
+        let duplicate = with_unique_entry(pager, ix.root_pba, prefix.as_slice(), |pager, existing_key, payload| {
+            with alloc = alloc {
                 let (_, table) = catalog.find_table(table_name).ok_or(DbError::TableNotFound)?;
-                let (pk, _) = fetch_index_row(
-                    pager, table, ix, existing_key, payload, &mut None, provider,
-                )?;
+                let (pk, _) = fetch_index_row(pager, table, ix, existing_key, payload, &mut None, provider)?;
                 Ok(ignore_pk_key != Some(pk))
-            },
-        )?;
+            }
+        })?;
         if duplicate == Some(true) {
             return Err(DbError::DuplicateUniqueIndex);
         }
@@ -1459,7 +1361,8 @@ fn delete_secondary_indexes<D: BlockDriver, A: Allocator + Copy>(
                     return Err(missing);
                 }
                 validate_index_payload(payload)
-            })?.ok_or(missing)?;
+            })?
+            .ok_or(missing)?;
         } else {
             let payload = btree::get(pager, ix.root_pba, key.as_slice())?.ok_or(missing)?;
             validate_index_payload(payload.as_slice())?;
@@ -1500,17 +1403,11 @@ fn backfill_active<D: BlockDriver, A: Allocator + Copy>(
         if ix.root_pba != PageRef::EMPTY {
             return Err(DbError::IndexAlreadyExists);
         }
-        (
-            String::try_from_str_in(ix.table_name.as_str(), provider)?,
-            usize::try_from(ix.column_index)?,
-            ix.unique,
-        )
+        (String::try_from_str_in(ix.table_name.as_str(), provider)?, usize::try_from(ix.column_index)?, ix.unique)
     };
     let (_, table) = catalog.find_table(table_name.as_str()).ok_or(DbError::TableNotFound)?;
     let mut rows = btree::scan_buffer(pager.allocator());
-    btree::scan_into(
-        pager, table.root_pba, KeyBound::Unbounded, KeyBound::Unbounded, &mut rows,
-    )?;
+    btree::scan_into(pager, table.root_pba, KeyBound::Unbounded, KeyBound::Unbounded, &mut rows)?;
     let mut ix_root = PageRef::EMPTY;
     for (pk_bytes, raw_row) in rows.as_slice() {
         let vals = decode_table_row(table, pk_bytes.as_slice(), raw_row.as_slice(), provider)?;
@@ -1522,9 +1419,7 @@ fn backfill_active<D: BlockDriver, A: Allocator + Copy>(
                 Some(u) => KeyBound::Excluded(u.as_slice()),
                 None => KeyBound::Unbounded,
             };
-            if !btree::scan_range(pager, ix_root, KeyBound::Included(prefix.as_slice()), end)?
-                .is_empty()
-            {
+            if !btree::scan_range(pager, ix_root, KeyBound::Included(prefix.as_slice()), end)?.is_empty() {
                 return Err(DbError::DuplicateUniqueIndex);
             }
         }
@@ -1544,10 +1439,7 @@ fn backfill_active<D: BlockDriver, A: Allocator + Copy>(
 // ============================================================================
 
 // Apply the entire predicate before mutating the database. Compact in scan order.
-fn retain_matching<T>(
-    rows: &mut CapVec<T>,
-    mut keep: impl FnMut(&T) -> Result<bool, DbError>,
-) -> Result<(), DbError> {
+fn retain_matching<T>(rows: &mut CapVec<T>, mut keep: impl FnMut(&T) -> Result<bool, DbError>) -> Result<(), DbError> {
     let mut kept = 0;
     for i in 0..rows.len() {
         let row = rows.get(i).ok_or(DbError::CorruptRecord { reason: "missing input row" })?;
@@ -1594,9 +1486,7 @@ fn build_groups<A: Allocator + Copy, B: Allocator>(
     if group_by.is_empty() {
         groups.try_reserve_exact(1)?;
         groups.push(CapVec::new());
-        let group = groups.first_mut().ok_or(DbError::CorruptRecord {
-            reason: "missing implicit group",
-        })?;
+        let group = groups.first_mut().ok_or(DbError::CorruptRecord { reason: "missing implicit group" })?;
         group.try_extend_from_iter(0..rows.len())?;
         return Ok(());
     }
@@ -1626,9 +1516,7 @@ fn build_groups<A: Allocator + Copy, B: Allocator>(
             }
             next
         };
-        let group = groups.get_mut(pos).ok_or(DbError::CorruptRecord {
-            reason: "group position out of range",
-        })?;
+        let group = groups.get_mut(pos).ok_or(DbError::CorruptRecord { reason: "group position out of range" })?;
         group.try_push(ri)?;
     }
 
@@ -1680,11 +1568,7 @@ fn project_group_row<A: Allocator + Copy, B: Allocator>(
     alloc: A,
 ) -> Result<Row<A>, DbError> {
     let mut out = Row::new(alloc);
-    let rep_row = group_indices
-        .first()
-        .and_then(|&i| rows.get(i))
-        .map(Row::as_slice)
-        .unwrap_or(&[]);
+    let rep_row = group_indices.first().and_then(|&i| rows.get(i)).map(Row::as_slice).unwrap_or(&[]);
     for col in cols {
         match col {
             ResultColumn::Star { .. } => {
@@ -1740,12 +1624,7 @@ fn order_alias_position<A: Allocator, B: Allocator>(
 
 /// Compares two values for `ORDER BY` respecting `ASC`/`DESC` and `NullsOrder`.
 #[must_use]
-pub fn compare_for_order_by(
-    a: ValueRef<'_>,
-    b: ValueRef<'_>,
-    descending: bool,
-    nulls: NullsOrder,
-) -> Ordering {
+pub fn compare_for_order_by(a: ValueRef<'_>, b: ValueRef<'_>, descending: bool, nulls: NullsOrder) -> Ordering {
     let a_null = matches!(a, ValueRef::Null);
     let b_null = matches!(b, ValueRef::Null);
     if a_null && b_null {
@@ -1815,15 +1694,9 @@ fn eval_in_param<A: Allocator + Copy>(
     params: &[ParamBind<'_>],
     alloc: A,
 ) -> Result<Value<A>, DbError> {
-    let bound = params
-        .iter()
-        .find(|b| b.name == name)
-        .ok_or(DbError::MissingParameter { index: 0 })?;
+    let bound = params.iter().find(|b| b.name == name).ok_or(DbError::MissingParameter { index: 0 })?;
     let ParamValue::List(items) = bound.value else {
-        return Err(DbError::ParameterTypeMismatch {
-            expected: Storage::Integer,
-            found: None,
-        });
+        return Err(DbError::ParameterTypeMismatch { expected: Storage::Integer, found: None });
     };
     if items.is_empty() {
         return Ok(Value::Bool(negated));
@@ -1840,11 +1713,7 @@ fn eval_in_param<A: Allocator + Copy>(
             return Ok(Value::Bool(!negated));
         }
     }
-    if saw_null {
-        Ok(Value::Null)
-    } else {
-        Ok(Value::Bool(negated))
-    }
+    if saw_null { Ok(Value::Null) } else { Ok(Value::Bool(negated)) }
 }
 
 fn eval_expr<A: Allocator + Copy, B: Allocator>(
@@ -1879,23 +1748,15 @@ fn eval_expr<A: Allocator + Copy, B: Allocator>(
             Value::from_value_ref(val.as_value_ref(), alloc)
         }
         ExprKind::Param(name) => {
-            let bound = params
-                .iter()
-                .find(|b| b.name == name.text)
-                .ok_or(DbError::MissingParameter { index: 0 })?;
+            let bound = params.iter().find(|b| b.name == name.text).ok_or(DbError::MissingParameter { index: 0 })?;
             match bound.value {
                 ParamValue::Scalar(vr) => Value::from_value_ref(vr, alloc),
-                ParamValue::List(_) => Err(DbError::ParameterTypeMismatch {
-                    expected: Storage::Integer,
-                    found: None,
-                }),
+                ParamValue::List(_) => Err(DbError::ParameterTypeMismatch { expected: Storage::Integer, found: None }),
             }
         }
         ExprKind::Unary { op, operand } => {
             // Special case: `-9223372036854775808` (`i64::MIN`).
-            if *op == UnaryOp::Neg
-                && matches!(operand.kind, ExprKind::Integer(9_223_372_036_854_775_808u64))
-            {
+            if *op == UnaryOp::Neg && matches!(operand.kind, ExprKind::Integer(9_223_372_036_854_775_808u64)) {
                 return Ok(Value::Int(i64::MIN));
             }
             let v = eval_expr(operand, scope, row, params, alloc)?;
@@ -1933,11 +1794,7 @@ fn eval_expr<A: Allocator + Copy, B: Allocator>(
                     return Ok(Value::Bool(!*negated));
                 }
             }
-            if saw_null {
-                Ok(Value::Null)
-            } else {
-                Ok(Value::Bool(*negated))
-            }
+            if saw_null { Ok(Value::Null) } else { Ok(Value::Bool(*negated)) }
         }
         ExprKind::InParam { operand, list, negated } => {
             let lv = eval_expr(operand, scope, row, params, alloc)?;
@@ -1950,11 +1807,7 @@ fn eval_expr<A: Allocator + Copy, B: Allocator>(
             let ge_lo = eval_compare_op(CompareOp::Ge, &v, &lo)?;
             let le_hi = eval_compare_op(CompareOp::Le, &v, &hi)?;
             let in_range = eval_chain_op(ChainOp::And, ge_lo, le_hi)?;
-            if *negated {
-                eval_unary_op(UnaryOp::Not, in_range)
-            } else {
-                Ok(in_range)
-            }
+            if *negated { eval_unary_op(UnaryOp::Not, in_range) } else { Ok(in_range) }
         }
         ExprKind::Like { operand, pattern, negated } => {
             let v = eval_expr(operand, scope, row, params, alloc)?;
@@ -1965,9 +1818,7 @@ fn eval_expr<A: Allocator + Copy, B: Allocator>(
                     let matched = sql_like_match(s.as_str(), pat.as_str());
                     Ok(Value::Bool(if *negated { !matched } else { matched }))
                 }
-                (other, _) => {
-                    Err(DbError::TypeMismatch { expected: Storage::Text, found: other.storage() })
-                }
+                (other, _) => Err(DbError::TypeMismatch { expected: Storage::Text, found: other.storage() }),
             }
         }
         ExprKind::Case { operand, arms, otherwise } => {
@@ -1997,13 +1848,9 @@ fn eval_expr<A: Allocator + Copy, B: Allocator>(
             eval_cast(v, *to, alloc)
         }
         ExprKind::Call { function, args } => {
-            let func = funcs::lookup(function).ok_or(DbError::UnsupportedSql {
-                feature: "unknown SQL function",
-            })?;
+            let func = funcs::lookup(function).ok_or(DbError::UnsupportedSql { feature: "unknown SQL function" })?;
             if func.aggregate {
-                return Err(DbError::UnsupportedSql {
-                    feature: "aggregate function in scalar context",
-                });
+                return Err(DbError::UnsupportedSql { feature: "aggregate function in scalar context" });
             }
             let CallArgs::List { args: arg_exprs, .. } = args else {
                 return Err(DbError::UnsupportedSql { feature: "star argument in scalar function" });
@@ -2027,9 +1874,7 @@ fn eval_expr<A: Allocator + Copy, B: Allocator>(
             }
             eval_scalar_function(func.name, arg, alloc)
         }
-        ExprKind::Analytic(_) => {
-            Err(DbError::UnsupportedSql { feature: "analytic query grammar" })
-        }
+        ExprKind::Analytic(_) => Err(DbError::UnsupportedSql { feature: "analytic query grammar" }),
     }
 }
 
@@ -2045,9 +1890,7 @@ fn eval_group_expr<A: Allocator + Copy, B: Allocator>(
 ) -> Result<Value<A>, DbError> {
     match &expr.kind {
         ExprKind::Call { function, args } => {
-            let func = funcs::lookup(function).ok_or(DbError::UnsupportedSql {
-                feature: "unknown SQL function",
-            })?;
+            let func = funcs::lookup(function).ok_or(DbError::UnsupportedSql { feature: "unknown SQL function" })?;
             if func.aggregate {
                 let provider = alloc;
                 let owner = Erased::new(provider);
@@ -2077,9 +1920,7 @@ fn eval_group_expr<A: Allocator + Copy, B: Allocator>(
             eval_scalar_function(func.name, arg, alloc)
         }
         ExprKind::Unary { op, operand } => {
-            if *op == UnaryOp::Neg
-                && matches!(operand.kind, ExprKind::Integer(9_223_372_036_854_775_808u64))
-            {
+            if *op == UnaryOp::Neg && matches!(operand.kind, ExprKind::Integer(9_223_372_036_854_775_808u64)) {
                 return Ok(Value::Int(i64::MIN));
             }
             let v = eval_group_expr(operand, scope, rows, group_indices, params, alloc)?;
@@ -2110,11 +1951,7 @@ fn eval_group_expr<A: Allocator + Copy, B: Allocator>(
             let ge_lo = eval_compare_op(CompareOp::Ge, &v, &lo)?;
             let le_hi = eval_compare_op(CompareOp::Le, &v, &hi)?;
             let in_range = eval_chain_op(ChainOp::And, ge_lo, le_hi)?;
-            if *negated {
-                eval_unary_op(UnaryOp::Not, in_range)
-            } else {
-                Ok(in_range)
-            }
+            if *negated { eval_unary_op(UnaryOp::Not, in_range) } else { Ok(in_range) }
         }
         ExprKind::Cast { operand, to } => {
             let v = eval_group_expr(operand, scope, rows, group_indices, params, alloc)?;
@@ -2131,8 +1968,7 @@ fn eval_group_expr<A: Allocator + Copy, B: Allocator>(
                 }
             } else {
                 for arm in arms.iter() {
-                    let cond =
-                        eval_group_expr(&arm.when, scope, rows, group_indices, params, alloc)?;
+                    let cond = eval_group_expr(&arm.when, scope, rows, group_indices, params, alloc)?;
                     if value_is_truthy(&cond) {
                         return eval_group_expr(&arm.then, scope, rows, group_indices, params, alloc);
                     }
@@ -2157,11 +1993,7 @@ fn eval_group_expr<A: Allocator + Copy, B: Allocator>(
                     return Ok(Value::Bool(!*negated));
                 }
             }
-            if saw_null {
-                Ok(Value::Null)
-            } else {
-                Ok(Value::Bool(*negated))
-            }
+            if saw_null { Ok(Value::Null) } else { Ok(Value::Bool(*negated)) }
         }
         ExprKind::InParam { operand, list, negated } => {
             let lv = eval_group_expr(operand, scope, rows, group_indices, params, alloc)?;
@@ -2176,9 +2008,7 @@ fn eval_group_expr<A: Allocator + Copy, B: Allocator>(
                     let matched = sql_like_match(s.as_str(), pat.as_str());
                     Ok(Value::Bool(if *negated { !matched } else { matched }))
                 }
-                (other, _) => {
-                    Err(DbError::TypeMismatch { expected: Storage::Text, found: other.storage() })
-                }
+                (other, _) => Err(DbError::TypeMismatch { expected: Storage::Text, found: other.storage() }),
             }
         }
         ExprKind::Null
@@ -2190,11 +2020,7 @@ fn eval_group_expr<A: Allocator + Copy, B: Allocator>(
         | ExprKind::Column { .. }
         | ExprKind::Param(_)
         | ExprKind::Analytic(_) => {
-            let rep = group_indices
-                .first()
-                .and_then(|&i| rows.get(i))
-                .map(Row::as_slice)
-                .unwrap_or(&[]);
+            let rep = group_indices.first().and_then(|&i| rows.get(i)).map(Row::as_slice).unwrap_or(&[]);
             eval_expr(expr, scope, rep, params, alloc)
         }
     }
@@ -2248,10 +2074,7 @@ fn eval_aggregate<A: Allocator + Copy, B: Allocator>(
                         Value::Real(r) => *r,
                         Value::Int(i) => i64_to_f64(*i),
                         Value::Null | Value::Bool(_) | Value::Text(_) | Value::Blob(_) => {
-                            return Err(DbError::TypeMismatch {
-                                expected: Storage::Real,
-                                found: v.storage(),
-                            });
+                            return Err(DbError::TypeMismatch { expected: Storage::Real, found: v.storage() });
                         }
                     };
                     acc += x;
@@ -2267,15 +2090,8 @@ fn eval_aggregate<A: Allocator + Copy, B: Allocator>(
                         Value::Int(i) => {
                             acc = acc.checked_add(*i).ok_or(DbError::IntegerOverflow)?;
                         }
-                        Value::Null
-                        | Value::Bool(_)
-                        | Value::Real(_)
-                        | Value::Text(_)
-                        | Value::Blob(_) => {
-                            return Err(DbError::TypeMismatch {
-                                expected: Storage::Integer,
-                                found: v.storage(),
-                            });
+                        Value::Null | Value::Bool(_) | Value::Real(_) | Value::Text(_) | Value::Blob(_) => {
+                            return Err(DbError::TypeMismatch { expected: Storage::Integer, found: v.storage() });
                         }
                     }
                 }
@@ -2292,10 +2108,7 @@ fn eval_aggregate<A: Allocator + Copy, B: Allocator>(
                     Value::Real(r) => *r,
                     Value::Int(i) => i64_to_f64(*i),
                     Value::Null | Value::Bool(_) | Value::Text(_) | Value::Blob(_) => {
-                        return Err(DbError::TypeMismatch {
-                            expected: Storage::Real,
-                            found: v.storage(),
-                        });
+                        return Err(DbError::TypeMismatch { expected: Storage::Real, found: v.storage() });
                     }
                 };
                 sum += x;
@@ -2313,13 +2126,7 @@ fn eval_aggregate<A: Allocator + Copy, B: Allocator>(
             while let Some(v) = non_null.pop() {
                 best = match best {
                     None => Some(v),
-                    Some(cur) => {
-                        if v.cmp_total(&cur) == Ordering::Less {
-                            Some(v)
-                        } else {
-                            Some(cur)
-                        }
-                    }
+                    Some(cur) => if v.cmp_total(&cur) == Ordering::Less { Some(v) } else { Some(cur) },
                 };
             }
             Ok(best.unwrap_or(Value::Null))
@@ -2330,13 +2137,7 @@ fn eval_aggregate<A: Allocator + Copy, B: Allocator>(
             while let Some(v) = non_null.pop() {
                 best = match best {
                     None => Some(v),
-                    Some(cur) => {
-                        if v.cmp_total(&cur) == Ordering::Greater {
-                            Some(v)
-                        } else {
-                            Some(cur)
-                        }
-                    }
+                    Some(cur) => if v.cmp_total(&cur) == Ordering::Greater { Some(v) } else { Some(cur) },
                 };
             }
             Ok(best.unwrap_or(Value::Null))
@@ -2355,47 +2156,33 @@ fn eval_unary_op<A: Allocator>(op: UnaryOp, v: Value<A>) -> Result<Value<A>, DbE
             Value::Null => Ok(Value::Null),
             Value::Int(i) => Ok(Value::Int(i.checked_neg().ok_or(DbError::IntegerOverflow)?)),
             Value::Real(r) => Ok(Value::Real(normalize_f64(-r))),
-            other => {
-                Err(DbError::TypeMismatch { expected: Storage::Integer, found: other.storage() })
-            }
+            other => Err(DbError::TypeMismatch { expected: Storage::Integer, found: other.storage() }),
         },
         UnaryOp::Not => match v {
             Value::Null => Ok(Value::Null),
             Value::Bool(b) => Ok(Value::Bool(!b)),
-            other => {
-                Err(DbError::TypeMismatch { expected: Storage::Boolean, found: other.storage() })
-            }
+            other => Err(DbError::TypeMismatch { expected: Storage::Boolean, found: other.storage() }),
         },
     }
 }
 
-fn eval_chain_op<A: Allocator + Copy>(
-    op: ChainOp,
-    lhs: Value<A>,
-    rhs: Value<A>,
-) -> Result<Value<A>, DbError> {
+fn eval_chain_op<A: Allocator + Copy>(op: ChainOp, lhs: Value<A>, rhs: Value<A>) -> Result<Value<A>, DbError> {
     match op {
         ChainOp::And => match (lhs, rhs) {
             (Value::Bool(false), _) | (_, Value::Bool(false)) => Ok(Value::Bool(false)),
             (Value::Bool(true), Value::Bool(true)) => Ok(Value::Bool(true)),
-            (Value::Null, Value::Bool(true))
-            | (Value::Bool(true), Value::Null)
-            | (Value::Null, Value::Null) => Ok(Value::Null),
-            (a, b) => Err(DbError::TypeMismatch {
-                expected: Storage::Boolean,
-                found: a.storage().or(b.storage()),
-            }),
+            (Value::Null, Value::Bool(true)) | (Value::Bool(true), Value::Null) | (Value::Null, Value::Null) => {
+                Ok(Value::Null)
+            }
+            (a, b) => Err(DbError::TypeMismatch { expected: Storage::Boolean, found: a.storage().or(b.storage()) }),
         },
         ChainOp::Or => match (lhs, rhs) {
             (Value::Bool(true), _) | (_, Value::Bool(true)) => Ok(Value::Bool(true)),
             (Value::Bool(false), Value::Bool(false)) => Ok(Value::Bool(false)),
-            (Value::Null, Value::Bool(false))
-            | (Value::Bool(false), Value::Null)
-            | (Value::Null, Value::Null) => Ok(Value::Null),
-            (a, b) => Err(DbError::TypeMismatch {
-                expected: Storage::Boolean,
-                found: a.storage().or(b.storage()),
-            }),
+            (Value::Null, Value::Bool(false)) | (Value::Bool(false), Value::Null) | (Value::Null, Value::Null) => {
+                Ok(Value::Null)
+            }
+            (a, b) => Err(DbError::TypeMismatch { expected: Storage::Boolean, found: a.storage().or(b.storage()) }),
         },
         ChainOp::Concat => match (lhs, rhs) {
             (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
@@ -2403,10 +2190,7 @@ fn eval_chain_op<A: Allocator + Copy>(
                 a.try_push_str(b.as_str())?;
                 Ok(Value::Text(a))
             }
-            (a, b) => Err(DbError::TypeMismatch {
-                expected: Storage::Text,
-                found: a.storage().or(b.storage()),
-            }),
+            (a, b) => Err(DbError::TypeMismatch { expected: Storage::Text, found: a.storage().or(b.storage()) }),
         },
         ChainOp::Add | ChainOp::Sub | ChainOp::Mul | ChainOp::Div | ChainOp::Rem => {
             if lhs.is_null() || rhs.is_null() {
@@ -2437,9 +2221,7 @@ fn eval_chain_op<A: Allocator + Copy>(
                 (Value::Real(a), Value::Real(b)) => eval_float_arith(op, a, b),
                 (Value::Int(a), Value::Real(b)) => eval_float_arith(op, i64_to_f64(a), b),
                 (Value::Real(a), Value::Int(b)) => eval_float_arith(op, a, i64_to_f64(b)),
-                (a, _) => {
-                    Err(DbError::TypeMismatch { expected: Storage::Integer, found: a.storage() })
-                }
+                (a, _) => Err(DbError::TypeMismatch { expected: Storage::Integer, found: a.storage() }),
             }
         }
     }
@@ -2470,20 +2252,11 @@ fn eval_float_arith<A: Allocator>(op: ChainOp, a: f64, b: f64) -> Result<Value<A
     Ok(Value::Real(normalize_f64(res)))
 }
 
-fn eval_compare_op<A: Allocator>(
-    op: CompareOp,
-    lhs: &Value<A>,
-    rhs: &Value<A>,
-) -> Result<Value<A>, DbError> {
+fn eval_compare_op<A: Allocator>(op: CompareOp, lhs: &Value<A>, rhs: &Value<A>) -> Result<Value<A>, DbError> {
     match op {
         CompareOp::Is => Ok(Value::Bool(values_is_equal(lhs, rhs))),
         CompareOp::IsNot => Ok(Value::Bool(!values_is_equal(lhs, rhs))),
-        CompareOp::Eq
-        | CompareOp::Ne
-        | CompareOp::Lt
-        | CompareOp::Le
-        | CompareOp::Gt
-        | CompareOp::Ge => {
+        CompareOp::Eq | CompareOp::Ne | CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
             if lhs.is_null() || rhs.is_null() {
                 return Ok(Value::Null);
             }
@@ -2554,11 +2327,7 @@ fn cmp_values_sql<A: Allocator>(a: &Value<A>, b: &Value<A>) -> Ordering {
     a.cmp_total(b)
 }
 
-fn eval_cast<A: Allocator + Copy>(
-    v: Value<A>,
-    to: Storage,
-    alloc: A,
-) -> Result<Value<A>, DbError> {
+fn eval_cast<A: Allocator + Copy>(v: Value<A>, to: Storage, alloc: A) -> Result<Value<A>, DbError> {
     if v.is_null() {
         return Ok(Value::Null);
     }
@@ -2574,9 +2343,7 @@ fn eval_cast<A: Allocator + Copy>(
         (Value::Bool(b), Storage::Text) => {
             Ok(Value::Text(String::try_from_str_in(if b { "true" } else { "false" }, alloc)?))
         }
-        (Value::Bool(_), Storage::Blob) => {
-            Err(DbError::InvalidCast { from: Storage::Boolean, to: Storage::Blob })
-        }
+        (Value::Bool(_), Storage::Blob) => Err(DbError::InvalidCast { from: Storage::Boolean, to: Storage::Blob }),
 
         (Value::Int(i), Storage::Boolean) => Ok(Value::Bool(i != 0)),
         (Value::Int(i), Storage::Real) => Ok(Value::Real(i64_to_f64(i))),
@@ -2585,9 +2352,7 @@ fn eval_cast<A: Allocator + Copy>(
             write!(s, "{i}")?;
             Ok(Value::Text(s))
         }
-        (Value::Int(_), Storage::Blob) => {
-            Err(DbError::InvalidCast { from: Storage::Integer, to: Storage::Blob })
-        }
+        (Value::Int(_), Storage::Blob) => Err(DbError::InvalidCast { from: Storage::Integer, to: Storage::Blob }),
 
         (Value::Real(r), Storage::Boolean) => Ok(Value::Bool(r != 0.0)),
         (Value::Real(r), Storage::Integer) => Ok(Value::Int(f64_to_i64(r)?)),
@@ -2597,9 +2362,7 @@ fn eval_cast<A: Allocator + Copy>(
             write!(s, "{r}")?;
             Ok(Value::Text(String::try_from_str_in(s.as_str(), alloc)?))
         }
-        (Value::Real(_), Storage::Blob) => {
-            Err(DbError::InvalidCast { from: Storage::Real, to: Storage::Blob })
-        }
+        (Value::Real(_), Storage::Blob) => Err(DbError::InvalidCast { from: Storage::Real, to: Storage::Blob }),
 
         (Value::Text(s), Storage::Boolean) => match s.as_str().trim() {
             "true" | "TRUE" | "1" => Ok(Value::Bool(true)),
@@ -2607,11 +2370,7 @@ fn eval_cast<A: Allocator + Copy>(
             _ => Err(DbError::InvalidCast { from: Storage::Text, to: Storage::Boolean }),
         },
         (Value::Text(s), Storage::Integer) => {
-            let i = s
-                .as_str()
-                .trim()
-                .parse::<i64>()
-                .map_err(|source| DbError::ParseInteger(*source.kind()))?;
+            let i = s.as_str().trim().parse::<i64>().map_err(|source| DbError::ParseInteger(*source.kind()))?;
             Ok(Value::Int(i))
         }
         (Value::Text(s), Storage::Real) => {
@@ -2631,8 +2390,7 @@ fn eval_cast<A: Allocator + Copy>(
         }
 
         (Value::Blob(b), Storage::Text) => {
-            let s = str::from_utf8(b.slice())
-                .map_err(DbError::BlobUtf8)?;
+            let s = str::from_utf8(b.slice()).map_err(DbError::BlobUtf8)?;
             Ok(Value::Text(String::try_from_str_in(s, alloc)?))
         }
         (Value::Blob(_), to @ (Storage::Boolean | Storage::Integer | Storage::Real)) => {
@@ -2642,11 +2400,7 @@ fn eval_cast<A: Allocator + Copy>(
     }
 }
 
-fn eval_scalar_function<A: Allocator + Copy>(
-    name: &str,
-    arg: Option<Value<A>>,
-    alloc: A,
-) -> Result<Value<A>, DbError> {
+fn eval_scalar_function<A: Allocator + Copy>(name: &str, arg: Option<Value<A>>, alloc: A) -> Result<Value<A>, DbError> {
     match name {
         "lower" => match arg {
             Some(Value::Null) | None => Ok(Value::Null),
@@ -2659,9 +2413,7 @@ fn eval_scalar_function<A: Allocator + Copy>(
                 }
                 Ok(Value::Text(out))
             }
-            Some(other) => {
-                Err(DbError::TypeMismatch { expected: Storage::Text, found: other.storage() })
-            }
+            Some(other) => Err(DbError::TypeMismatch { expected: Storage::Text, found: other.storage() }),
         },
         "upper" => match arg {
             Some(Value::Null) | None => Ok(Value::Null),
@@ -2674,9 +2426,7 @@ fn eval_scalar_function<A: Allocator + Copy>(
                 }
                 Ok(Value::Text(out))
             }
-            Some(other) => {
-                Err(DbError::TypeMismatch { expected: Storage::Text, found: other.storage() })
-            }
+            Some(other) => Err(DbError::TypeMismatch { expected: Storage::Text, found: other.storage() }),
         },
         "length" => match arg {
             Some(Value::Null) | None => Ok(Value::Null),
@@ -2688,19 +2438,13 @@ fn eval_scalar_function<A: Allocator + Copy>(
                 let len = i64::try_from(b.len())?;
                 Ok(Value::Int(len))
             }
-            Some(other) => {
-                Err(DbError::TypeMismatch { expected: Storage::Text, found: other.storage() })
-            }
+            Some(other) => Err(DbError::TypeMismatch { expected: Storage::Text, found: other.storage() }),
         },
         "abs" => match arg {
             Some(Value::Null) | None => Ok(Value::Null),
-            Some(Value::Int(i)) => {
-                Ok(Value::Int(i.checked_abs().ok_or(DbError::IntegerOverflow)?))
-            }
+            Some(Value::Int(i)) => Ok(Value::Int(i.checked_abs().ok_or(DbError::IntegerOverflow)?)),
             Some(Value::Real(r)) => Ok(Value::Real(normalize_f64(r.abs()))),
-            Some(other) => {
-                Err(DbError::TypeMismatch { expected: Storage::Integer, found: other.storage() })
-            }
+            Some(other) => Err(DbError::TypeMismatch { expected: Storage::Integer, found: other.storage() }),
         },
         _ => Err(DbError::UnsupportedSql { feature: "unknown scalar function" }),
     }
@@ -2752,7 +2496,8 @@ fn unescape_sql_text<A: Allocator + Copy>(raw: &str, alloc: A) -> Result<String<
 }
 
 /// Decodes even-length hex digits from a `blaze-sql` `x'..'` blob literal.
-fn decode_hex_blob<A: Allocator + Copy>(hex: &str, provider: A) -> Result<ThinArcSlice<u8, A>, DbError> using alloc: Alloc<'_> {
+fn decode_hex_blob<A: Allocator + Copy>(hex: &str, provider: A) -> Result<ThinArcSlice<u8, A>, DbError>
+using alloc: Alloc<'_> {
     let mut bytes = hex.as_bytes();
     if bytes.len() % 2 != 0 {
         return Err(DbError::CorruptRecord { reason: "odd-length hex blob literal" });
@@ -2783,14 +2528,7 @@ fn result_set<A: Allocator + Copy, B: Allocator>(
     stats: ExecStats,
     alloc: A,
 ) -> Result<ResultSet<A>, DbError> {
-    let mut result = ResultSet {
-        columns: CapVec::new(),
-        rows: CapVec::new(),
-        alloc,
-        changed_rows: 0,
-        plan,
-        stats,
-    };
+    let mut result = ResultSet { columns: CapVec::new(), rows: CapVec::new(), alloc, changed_rows: 0, plan, stats };
     if let Returns::Rows(cols) = &desc.returns {
         let owner = Erased::new(alloc);
         with alloc = owner.handle() {
@@ -2827,23 +2565,15 @@ fn expr_has_aggregate<A: Allocator>(expr: &Expr<'_, A>) -> bool {
         ExprKind::Chain { first, rest } => {
             expr_has_aggregate(first) || rest.iter().any(|l| expr_has_aggregate(&l.operand))
         }
-        ExprKind::Compare { left, right, .. } => {
-            expr_has_aggregate(left) || expr_has_aggregate(right)
-        }
-        ExprKind::InList { operand, list, .. } => {
-            expr_has_aggregate(operand) || list.iter().any(expr_has_aggregate)
-        }
+        ExprKind::Compare { left, right, .. } => expr_has_aggregate(left) || expr_has_aggregate(right),
+        ExprKind::InList { operand, list, .. } => expr_has_aggregate(operand) || list.iter().any(expr_has_aggregate),
         ExprKind::Between { operand, low, high, .. } => {
             expr_has_aggregate(operand) || expr_has_aggregate(low) || expr_has_aggregate(high)
         }
-        ExprKind::Like { operand, pattern, .. } => {
-            expr_has_aggregate(operand) || expr_has_aggregate(pattern)
-        }
+        ExprKind::Like { operand, pattern, .. } => expr_has_aggregate(operand) || expr_has_aggregate(pattern),
         ExprKind::Case { operand, arms, otherwise } => {
             operand.as_deref().is_some_and(expr_has_aggregate)
-                || arms
-                    .iter()
-                    .any(|a| expr_has_aggregate(&a.when) || expr_has_aggregate(&a.then))
+                || arms.iter().any(|a| expr_has_aggregate(&a.when) || expr_has_aggregate(&a.then))
                 || otherwise.as_deref().is_some_and(expr_has_aggregate)
         }
         ExprKind::Call { function, args } => {
@@ -2859,15 +2589,13 @@ fn expr_has_aggregate<A: Allocator>(expr: &Expr<'_, A>) -> bool {
     }
 }
 
-fn concat_rows<A: Allocator + Copy>(
-    left: &[Value<A>],
-    right: &[Value<A>],
-    alloc: A,
-) -> Result<Row<A>, DbError> {
+fn concat_rows<A: Allocator + Copy>(left: &[Value<A>], right: &[Value<A>], alloc: A) -> Result<Row<A>, DbError> {
     let width = left.len().checked_add(right.len()).ok_or(DbError::IntegerOverflow)?;
     let mut out = Row::new(alloc);
     let owner = Erased::new(alloc);
-    with alloc = owner.handle() { out.values.try_reserve_exact(width)?; }
+    with alloc = owner.handle() {
+        out.values.try_reserve_exact(width)?;
+    }
     for v in left {
         out.try_push(Value::from_value_ref(v.as_value_ref(), alloc)?)?;
     }
@@ -2877,15 +2605,13 @@ fn concat_rows<A: Allocator + Copy>(
     Ok(out)
 }
 
-fn pad_null_row<A: Allocator + Copy>(
-    left: &[Value<A>],
-    nulls: usize,
-    alloc: A,
-) -> Result<Row<A>, DbError> {
+fn pad_null_row<A: Allocator + Copy>(left: &[Value<A>], nulls: usize, alloc: A) -> Result<Row<A>, DbError> {
     let width = left.len().checked_add(nulls).ok_or(DbError::IntegerOverflow)?;
     let mut out = Row::new(alloc);
     let owner = Erased::new(alloc);
-    with alloc = owner.handle() { out.values.try_reserve_exact(width)?; }
+    with alloc = owner.handle() {
+        out.values.try_reserve_exact(width)?;
+    }
     for v in left {
         out.try_push(Value::from_value_ref(v.as_value_ref(), alloc)?)?;
     }

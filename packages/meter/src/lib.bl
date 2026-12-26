@@ -287,7 +287,9 @@ impl Cells {
     /// copied and started again at the same address).
     pub fn since(&self, before: &Cells) -> Result<Cells, Unpaired> {
         let mut out = Cells::ZERO;
-        for (((group, now), (_, then)), (_, into)) in self.groups().into_iter().zip(before.groups()).zip(out.groups_mut()) {
+        for (((group, now), (_, then)), (_, into)) in
+            self.groups().into_iter().zip(before.groups()).zip(out.groups_mut())
+        {
             for (index, ((now, then), into)) in now.iter().zip(then).zip(into.iter_mut()).enumerate() {
                 *into = match now.checked_sub(*then) {
                     Some(grew) => grew,
@@ -320,7 +322,8 @@ pub struct Field {
 
 impl Field {
     fn is_lock_count(self) -> bool {
-        self.group == Group::Counts && (self.index == Count::LockWaits.index() || self.index == Count::LockWaitNs.index())
+        self.group == Group::Counts
+            && (self.index == Count::LockWaits.index() || self.index == Count::LockWaitNs.index())
     }
 }
 
@@ -427,7 +430,12 @@ pub struct Waited {
 
 // Both fixed tables evict the first minimum only for a strictly longer wait.
 // Return the row to fold into the unnamed totals.
-fn evict<T, const N: usize>(rows: &mut [Option<T>; N], generations: &mut [u64; N], incoming: T, ns: impl Fn(&T) -> u64) -> T {
+fn evict<T, const N: usize>(
+    rows: &mut [Option<T>; N],
+    generations: &mut [u64; N],
+    incoming: T,
+    ns: impl Fn(&T) -> u64,
+) -> T {
     let least = rows
         .iter_mut()
         .zip(generations)
@@ -443,7 +451,8 @@ fn evict<T, const N: usize>(rows: &mut [Option<T>; N], generations: &mut [u64; N
 }
 
 impl Waited {
-    pub const ZERO: Waited = Waited { rows: [None; WAIT_ROWS], other_count: 0, other_ns: 0, generations: [0; WAIT_ROWS] };
+    pub const ZERO: Waited =
+        Waited { rows: [None; WAIT_ROWS], other_count: 0, other_ns: 0, generations: [0; WAIT_ROWS] };
 
     /// `count` waits of `ns` in all on `on` (`id`).
     pub fn charge(&mut self, on: &'static str, id: Option<u64>, count: u64, ns: u64) {
@@ -696,7 +705,8 @@ impl Locks {
             unseen_holder: u64::from(holder.is_none()),
             top: None,
         };
-        row.top = holder.map(|it| HolderRow { doing: it.doing, caused_ns: ns, longest_hold_ns: it.hold_ns, whole: it.whole });
+        row.top =
+            holder.map(|it| HolderRow { doing: it.doing, caused_ns: ns, longest_hold_ns: it.hold_ns, whole: it.whole });
         self.merge(row);
     }
 
@@ -754,7 +764,9 @@ impl Locks {
         let current = self.rows.iter().zip(&self.generations);
         let prior = before.rows.iter().zip(&before.generations);
         let holders = self.holder_generations.iter().zip(&before.holder_generations);
-        for (((row, generation), (old, prior_generation)), ((holder, prior_holder), slot)) in current.zip(prior).zip(holders.zip(&mut out.rows)) {
+        for (((row, generation), (old, prior_generation)), ((holder, prior_holder), slot)) in
+            current.zip(prior).zip(holders.zip(&mut out.rows))
+        {
             let Some(row) = row else { continue };
             let mut got = *row;
             let retained = old.as_ref().filter(|it| it.lock == row.lock && generation == prior_generation);
@@ -790,10 +802,13 @@ impl Locks {
     pub fn plus(&self, other: &Locks) -> Locks {
         let mut out = *self;
         // Detect saturation before merging can hide it inside a single slot.
-        out.overflowed |= other.overflowed || match (self.checked_total(), other.checked_total()) {
-            (Some((count, ns)), Some((more, time))) => count.checked_add(more).is_none() || ns.checked_add(time).is_none(),
-            (None, _) | (Some(_), None) => true,
-        };
+        out.overflowed |= other.overflowed
+            || match (self.checked_total(), other.checked_total()) {
+                (Some((count, ns)), Some((more, time))) => {
+                    count.checked_add(more).is_none() || ns.checked_add(time).is_none()
+                }
+                (None, _) | (Some(_), None) => true,
+            };
         for row in other.rows.iter().flatten() {
             out.accumulate(*row, u64::saturating_add);
         }
@@ -822,7 +837,12 @@ impl Locks {
 }
 
 /// The holder that caused more, or the two's sum when they are one.
-fn top_of(have: Option<HolderRow>, new: Option<HolderRow>, add: fn(u64, u64) -> u64, generation: &mut u64) -> Option<HolderRow> {
+fn top_of(
+    have: Option<HolderRow>,
+    new: Option<HolderRow>,
+    add: fn(u64, u64) -> u64,
+    generation: &mut u64,
+) -> Option<HolderRow> {
     match (have, new) {
         (Some(have), Some(new)) if have.doing == new.doing => {
             let (longest_hold_ns, whole) = (new.longest_hold_ns, new.whole).max((have.longest_hold_ns, have.whole));
@@ -1119,7 +1139,9 @@ impl Reading {
     pub const fn since(self, before: Reading) -> Reading {
         match (self, before) {
             (Reading::Got(now), Reading::Got(then)) => Reading::Got(now.saturating_sub(then)),
-            (Reading::Unavailable(why), Reading::Got(_)) | (Reading::Unavailable(why), Reading::Unavailable(_)) => Reading::Unavailable(why),
+            (Reading::Unavailable(why), Reading::Got(_)) | (Reading::Unavailable(why), Reading::Unavailable(_)) => {
+                Reading::Unavailable(why)
+            }
             (Reading::Got(_), Reading::Unavailable(why)) => Reading::Unavailable(why),
         }
     }
@@ -1128,7 +1150,9 @@ impl Reading {
     pub const fn plus(self, other: Reading) -> Reading {
         match (self, other) {
             (Reading::Got(a), Reading::Got(b)) => Reading::Got(a.saturating_add(b)),
-            (Reading::Unavailable(why), Reading::Got(_)) | (Reading::Unavailable(why), Reading::Unavailable(_)) => Reading::Unavailable(why),
+            (Reading::Unavailable(why), Reading::Got(_)) | (Reading::Unavailable(why), Reading::Unavailable(_)) => {
+                Reading::Unavailable(why)
+            }
             (Reading::Got(_), Reading::Unavailable(why)) => Reading::Unavailable(why),
         }
     }
@@ -1137,7 +1161,9 @@ impl Reading {
     pub const fn most(self, other: Reading) -> Reading {
         match (self, other) {
             (Reading::Got(a), Reading::Got(b)) => Reading::Got(if a > b { a } else { b }),
-            (Reading::Unavailable(why), Reading::Got(_)) | (Reading::Unavailable(why), Reading::Unavailable(_)) => Reading::Unavailable(why),
+            (Reading::Unavailable(why), Reading::Got(_)) | (Reading::Unavailable(why), Reading::Unavailable(_)) => {
+                Reading::Unavailable(why)
+            }
             (Reading::Got(_), Reading::Unavailable(why)) => Reading::Unavailable(why),
         }
     }
@@ -1165,7 +1191,14 @@ pub struct System {
 impl System {
     pub const fn none(why: Why) -> System {
         let none = Reading::Unavailable(why);
-        System { instructions: none, cycles: none, user_ns: none, system_ns: none, minor_faults: none, major_faults: none }
+        System {
+            instructions: none,
+            cycles: none,
+            user_ns: none,
+            system_ns: none,
+            minor_faults: none,
+            major_faults: none,
+        }
     }
 
     /// Zero of each reading this one has, the rest unavailable as here: the identity of
@@ -1266,9 +1299,16 @@ impl Meter {
     /// snapshot is stopped or not as its epoch says), then the system, then the cells.
     fn read(tally: Option<&Tally>) -> Meter {
         let (stopped, epoch) = testing::state();
-        let whose = Whose { thread: thread_serial(), tally: tally.map_or(0, |tally| core::ptr::from_ref(tally).addr()), epoch };
+        let whose =
+            Whose { thread: thread_serial(), tally: tally.map_or(0, |tally| core::ptr::from_ref(tally).addr()), epoch };
         if stopped {
-            return Meter { whose, cells: Cells::ZERO, system: System::none(Why::Stopped), waited: Waited::ZERO, locks: Locks::ZERO };
+            return Meter {
+                whose,
+                cells: Cells::ZERO,
+                system: System::none(Why::Stopped),
+                waited: Waited::ZERO,
+                locks: Locks::ZERO,
+            };
         }
         // The system first, then the cells: what a first read on a thread may do (macOS finds
         // its calls by `dlsym` at their first use) is before this snapshot's cells, never
@@ -1365,7 +1405,13 @@ impl Used {
 
     /// Zero counts, and `self`'s system readings zeroed where it has them.
     pub const fn zero_like(&self) -> Used {
-        Used { cells: Cells::ZERO, system: self.system.zero_like(), waited: Waited::ZERO, locks: Locks::ZERO, overflowed: None }
+        Used {
+            cells: Cells::ZERO,
+            system: self.system.zero_like(),
+            waited: Waited::ZERO,
+            locks: Locks::ZERO,
+            overflowed: None,
+        }
     }
 
     // Stage 0 cannot call slice::get in a const fn.
@@ -1425,8 +1471,14 @@ impl Used {
     /// Lock waits and parks together, and their nanoseconds.
     pub fn waits(&self) -> Result<(u64, u64), Overflow> {
         let field = |count: Count| Field { group: Group::Counts, index: count.index() };
-        let waits = self.count(Count::LockWaits).checked_add(self.count(Count::Parks)).ok_or(Overflow { sum: "waits (lock waits and parks)", at: field(Count::Parks) })?;
-        let ns = self.count(Count::LockWaitNs).checked_add(self.count(Count::ParkNs)).ok_or(Overflow { sum: "wait time (lock waits' and parks')", at: field(Count::ParkNs) })?;
+        let waits = self
+            .count(Count::LockWaits)
+            .checked_add(self.count(Count::Parks))
+            .ok_or(Overflow { sum: "waits (lock waits and parks)", at: field(Count::Parks) })?;
+        let ns = self
+            .count(Count::LockWaitNs)
+            .checked_add(self.count(Count::ParkNs))
+            .ok_or(Overflow { sum: "wait time (lock waits' and parks')", at: field(Count::ParkNs) })?;
         Ok((waits, ns))
     }
 

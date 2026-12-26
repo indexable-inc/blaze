@@ -138,11 +138,7 @@ impl<'a> ClientConfig<'a> {
 
 impl<'a> Clone for ClientConfig<'a> {
     fn clone(&self) -> Self {
-        Self {
-            tls: self.tls.clone(),
-            verifier: Arc::clone(&self.verifier),
-            transport: self.transport,
-        }
+        Self { tls: self.tls.clone(), verifier: Arc::clone(&self.verifier), transport: self.transport }
     }
 }
 

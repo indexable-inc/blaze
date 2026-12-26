@@ -2,12 +2,12 @@
 //! lowered into one portable table and the records `Facts` answers with, and the lowering of a
 //! case's goals into the arena.
 
-use blaze_own::Int as _;
 use alloc::collections::BTreeMap;
-use std::collections::{HashMap, HashSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use blaze_own::Int as _;
+use std::collections::{HashMap, HashSet};
 
 use blaze_own::{DropWith, cap, replace_linear};
 
@@ -15,8 +15,8 @@ use super::parse::{BoundA, CaseError, DeclA, Lt, ParamA, Parsed, PredA, TyA};
 use crate::assembly::Clause;
 use crate::error::SolveError;
 use crate::facts::{
-    AdtDef, AdtFlags, AssocDef, AssocKind, AssocTy, Facts, Fetch, FnSigDef, ImplAssoc, ImplFlags, ImplHeader, ImplPolarity, ImplSet,
-    Missing, OpaqueDef, Portable, Seal, TraitDef, TraitFlags,
+    AdtDef, AdtFlags, AssocDef, AssocKind, AssocTy, Facts, Fetch, FnSigDef, ImplAssoc, ImplFlags, ImplHeader,
+    ImplPolarity, ImplSet, Missing, OpaqueDef, Portable, Seal, TraitDef, TraitFlags,
 };
 use crate::prefilter::{self, Columns};
 use crate::term::{AliasKind, Def, Lang, List, Polarity, Pred, Rigid, Shape, Ty, TyKind, VarKind};
@@ -292,10 +292,8 @@ impl Names {
             let Some(item) = work.get_mut(wp).and_then(Option::take) else { break };
             match item {
                 Work::EvalConstVar(v) => {
-                    let ty = s
-                        .var(v, VarKind::Const)
-                        .map_err(e)?
-                        .ok_or_else(|| err(line, "a variable outside a case"))?;
+                    let ty =
+                        s.var(v, VarKind::Const).map_err(e)?.ok_or_else(|| err(line, "a variable outside a case"))?;
                     push_v(&mut vals, &mut vp, ty)?;
                 }
                 Work::Eval(node) => match node {
@@ -308,7 +306,11 @@ impl Names {
                     TyA::Never => push_v(&mut vals, &mut vp, s.node(TyKind::Never).map_err(e)?)?,
                     TyA::Error => push_v(&mut vals, &mut vp, s.node(TyKind::Error).map_err(e)?)?,
                     TyA::Const(n) | TyA::Kind(n) => {
-                        push_v(&mut vals, &mut vp, s.node(TyKind::ConstValue(crate::term::ValTy::USIZE, u128::from(*n))).map_err(e)?)?;
+                        push_v(
+                            &mut vals,
+                            &mut vp,
+                            s.node(TyKind::ConstValue(crate::term::ValTy::USIZE, u128::from(*n))).map_err(e)?,
+                        )?;
                     }
                     TyA::Placeholder(i) => push_v(&mut vals, &mut vp, s.node(TyKind::Placeholder(1, *i)).map_err(e)?)?,
                     TyA::Region(lt) => push_v(&mut vals, &mut vp, self.region(s, line, lt)?)?,
@@ -338,12 +340,14 @@ impl Names {
                     TyA::Path(name, args) => {
                         if args.is_empty() {
                             if let Some(&i) = sc.bound.and_then(|bound| bound.get(name.as_str())) {
-                                let idx = u32::try_from(i).map_err(|cause| err(line, format!("bound index overflow: {i}: {cause}")))?;
+                                let idx = u32::try_from(i)
+                                    .map_err(|cause| err(line, format!("bound index overflow: {i}: {cause}")))?;
                                 push_v(&mut vals, &mut vp, s.node(TyKind::Bound(0, idx)).map_err(e)?)?;
                                 continue;
                             }
                             if let Some(&i) = sc.params.get(name.as_str()) {
-                                let idx = u32::try_from(i).map_err(|cause| err(line, format!("param index overflow: {i}: {cause}")))?;
+                                let idx = u32::try_from(i)
+                                    .map_err(|cause| err(line, format!("param index overflow: {i}: {cause}")))?;
                                 push_v(&mut vals, &mut vp, s.node(TyKind::Param(idx)).map_err(e)?)?;
                                 continue;
                             }
@@ -410,7 +414,14 @@ impl Names {
                         push_w(
                             &mut work,
                             &mut wp,
-                            Work::Proj { item, kind, generics, total_args: 1 + args.len(), own_len: own.len(), rigid: *rigid },
+                            Work::Proj {
+                                item,
+                                kind,
+                                generics,
+                                total_args: 1 + args.len(),
+                                own_len: own.len(),
+                                rigid: *rigid,
+                            },
                         )?;
                         for a in own.iter().rev() {
                             push_w(&mut work, &mut wp, Work::Eval(a))?;
@@ -429,8 +440,12 @@ impl Names {
                     }
                     TyA::Var(name) => {
                         let kind = match name.as_bytes() {
-                            [b'i', rest @ ..] if !rest.is_empty() && rest.iter().all(u8::is_ascii_digit) => VarKind::Int,
-                            [b'f', rest @ ..] if !rest.is_empty() && rest.iter().all(u8::is_ascii_digit) => VarKind::Float,
+                            [b'i', rest @ ..] if !rest.is_empty() && rest.iter().all(u8::is_ascii_digit) => {
+                                VarKind::Int
+                            }
+                            [b'f', rest @ ..] if !rest.is_empty() && rest.iter().all(u8::is_ascii_digit) => {
+                                VarKind::Float
+                            }
                             _ => VarKind::Ty,
                         };
                         let ty = s
@@ -494,7 +509,11 @@ impl Names {
                     let sig = pop_v(&vals, &mut vp)?;
                     let k = pop_v(&vals, &mut vp)?;
                     let l = s.list(&[k, sig, ups]).map_err(e)?;
-                    push_v(&mut vals, &mut vp, s.node(TyKind::Closure(def_of("closure", &n.to_string()), l)).map_err(e)?)?;
+                    push_v(
+                        &mut vals,
+                        &mut vp,
+                        s.node(TyKind::Closure(def_of("closure", &n.to_string()), l)).map_err(e)?,
+                    )?;
                 }
                 Work::Dyn { bounds, lt } => {
                     let mut total = 0usize;
@@ -520,7 +539,8 @@ impl Names {
                         principal.push(s.node(TyKind::ExTrait(tn.def, args)).map_err(e)?);
                         for (name, _) in &b.assoc {
                             let (item, _, _) = self.item(line, &b.trait_, name)?;
-                            let v = vals.get(cursor).copied().ok_or_else(|| err(line, "dyn value stack out of bounds"))?;
+                            let v =
+                                vals.get(cursor).copied().ok_or_else(|| err(line, "dyn value stack out of bounds"))?;
                             cursor += 1;
                             projs.push((item, s.node(TyKind::ExProj(item, args, v)).map_err(e)?));
                         }
@@ -550,15 +570,25 @@ impl Names {
                         return Err(err(line, "too many projection arguments"));
                     };
                     own_dst.copy_from_slice(slice_v(line, &vals, vp + total_args, own_len)?);
-                    let all_slice = buf.get(..keep + own_len).ok_or_else(|| err(line, "too many projection arguments"))?;
+                    let all_slice =
+                        buf.get(..keep + own_len).ok_or_else(|| err(line, "too many projection arguments"))?;
                     let l = s.list(all_slice).map_err(e)?;
                     let ak = if kind == AssocKind::Const { AliasKind::Const } else { AliasKind::Projection };
-                    push_v(&mut vals, &mut vp, s.node(TyKind::Alias(if rigid { Rigid::Yes } else { Rigid::No }, ak, item, l)).map_err(e)?)?;
+                    push_v(
+                        &mut vals,
+                        &mut vp,
+                        s.node(TyKind::Alias(if rigid { Rigid::Yes } else { Rigid::No }, ak, item, l)).map_err(e)?,
+                    )?;
                 }
                 Work::Opaque(d, rigid, n) => {
                     vp = vp.saturating_sub(n);
                     let l = s.list(slice_v(line, &vals, vp, n)?).map_err(e)?;
-                    push_v(&mut vals, &mut vp, s.node(TyKind::Alias(if rigid { Rigid::Yes } else { Rigid::No }, AliasKind::Opaque, d, l)).map_err(e)?)?;
+                    push_v(
+                        &mut vals,
+                        &mut vp,
+                        s.node(TyKind::Alias(if rigid { Rigid::Yes } else { Rigid::No }, AliasKind::Opaque, d, l))
+                            .map_err(e)?,
+                    )?;
                 }
             }
         }
@@ -574,7 +604,8 @@ impl Names {
                 let slot = if let Some(&slot) = regions.get(n) {
                     slot
                 } else {
-                    let next = u32::try_from(regions.len()).map_err(|cause| err(line, format!("too many named lifetimes: {cause}")))?;
+                    let next = u32::try_from(regions.len())
+                        .map_err(|cause| err(line, format!("too many named lifetimes: {cause}")))?;
                     regions.insert(n.clone(), next);
                     next
                 };
@@ -593,7 +624,15 @@ impl Names {
     }
 
     /// `self_ty: b` as predicates: the trait predicate, then one projection per binding.
-    fn bound<S: Sink>(&self, s: &mut S, sc: ScopeLookup<'_>, line: u32, self_ty: Ty, b: &BoundA, out: &mut Vec<Pred>) -> Parsed<()> {
+    fn bound<S: Sink>(
+        &self,
+        s: &mut S,
+        sc: ScopeLookup<'_>,
+        line: u32,
+        self_ty: Ty,
+        b: &BoundA,
+        out: &mut Vec<Pred>,
+    ) -> Parsed<()> {
         let e = |x: SolveError| solve_err(line, x);
         let mut stack = [(self_ty, b); 64];
         let mut sp = 1usize;
@@ -656,15 +695,30 @@ impl Names {
         self.pred_with_lookup(s, lookup, line, p, out)
     }
 
-    pub(super) fn pred_with_lookup<S: Sink>(&self, s: &mut S, sc: ScopeLookup<'_>, line: u32, p: &PredA, out: &mut Vec<Clause>) -> Parsed<()> {
+    pub(super) fn pred_with_lookup<S: Sink>(
+        &self,
+        s: &mut S,
+        sc: ScopeLookup<'_>,
+        line: u32,
+        p: &PredA,
+        out: &mut Vec<Clause>,
+    ) -> Parsed<()> {
         let e = |x: SolveError| solve_err(line, x);
         let bound_indices;
         let (sc, bound, p) = match p {
             PredA::ForAll(names, inner) => {
                 bound_indices = name_indices(names);
-                (ScopeLookup { params: sc.params, bound: Some(&bound_indices) }, names.len().truncate_to::<u32>(), &**inner)
+                (
+                    ScopeLookup { params: sc.params, bound: Some(&bound_indices) },
+                    names.len().truncate_to::<u32>(),
+                    &**inner,
+                )
             }
-            PredA::Bound(..) | PredA::Eq(..) | PredA::Normalizes(..) | PredA::Wf(_) | PredA::Sub(..)
+            PredA::Bound(..)
+            | PredA::Eq(..)
+            | PredA::Normalizes(..)
+            | PredA::Wf(_)
+            | PredA::Sub(..)
             | PredA::Const(..) => (sc, 0, p),
         };
         let mut preds = Vec::new();
@@ -708,7 +762,15 @@ impl Names {
     }
 
     /// The where-clauses of generic parameters: their bounds, and `P: Sized` unless `?Sized`.
-    fn param_clauses<S: Sink>(&self, s: &mut S, sc: ScopeLookup<'_>, line: u32, first: u32, params: &[ParamA], out: &mut Vec<Pred>) -> Parsed<()> {
+    fn param_clauses<S: Sink>(
+        &self,
+        s: &mut S,
+        sc: ScopeLookup<'_>,
+        line: u32,
+        first: u32,
+        params: &[ParamA],
+        out: &mut Vec<Pred>,
+    ) -> Parsed<()> {
         for (i, p) in params.iter().enumerate() {
             let t = s.node(TyKind::Param(first + i.truncate_to::<u32>())).map_err(|x| solve_err(line, x))?;
             self.sized(s, line, t, &p.bounds, out)?;
@@ -731,7 +793,13 @@ impl Names {
     }
 
     /// `P: Sized` for every case parameter (a case's params are a fn's).
-    pub fn case_sized<T: Tys>(&self, s: &mut Arena<'_, T>, line: u32, unsized_: &[bool], out: &mut Vec<Clause>) -> Parsed<()> {
+    pub fn case_sized<T: Tys>(
+        &self,
+        s: &mut Arena<'_, T>,
+        line: u32,
+        unsized_: &[bool],
+        out: &mut Vec<Clause>,
+    ) -> Parsed<()> {
         let mut preds = Vec::new();
         for (i, &u) in unsized_.iter().enumerate() {
             if u {
@@ -848,7 +916,9 @@ impl World {
                     }
                     for it in items {
                         let k = if it.is_const { AssocKind::Const } else { AssocKind::Type };
-                        names.assoc.insert((def, it.name.clone()), (def_of("assoc", &format!("{name}::{}", it.name)), k));
+                        names
+                            .assoc
+                            .insert((def, it.name.clone()), (def_of("assoc", &format!("{name}::{}", it.name)), k));
                     }
                 }
                 DeclA::Adt { name, .. } => {
@@ -985,7 +1055,8 @@ impl World {
                         self.langs.insert(l, idef);
                     }
                 }
-                let mut flags = if attrs.dyn_undecided { TraitFlags::DYN_UNDECIDED } else { TraitFlags::DYN_COMPATIBLE };
+                let mut flags =
+                    if attrs.dyn_undecided { TraitFlags::DYN_UNDECIDED } else { TraitFlags::DYN_COMPATIBLE };
                 for (on, bit) in [
                     (attrs.auto, TraitFlags::AUTO),
                     (attrs.marker, TraitFlags::MARKER),
@@ -1132,7 +1203,12 @@ impl World {
                     if it.is_default {
                         fl |= ImplFlags::DEFAULT;
                     }
-                    assoc.push(ImplAssoc { trait_item: item, value, own_generics: it.params.len().truncate_to::<u32>(), is_default: it.is_default });
+                    assoc.push(ImplAssoc {
+                        trait_item: item,
+                        value,
+                        own_generics: it.params.len().truncate_to::<u32>(),
+                        is_default: it.is_default,
+                    });
                 }
                 if attrs.const_ {
                     fl |= ImplFlags::CONST;
@@ -1152,9 +1228,12 @@ impl World {
                 }
                 // Parameter indices are local to their sort. Instantiation
                 // puts these region slots before the type/const slots.
-                let total = pn.len().checked_add(names.regions.borrow().len())
+                let total = pn
+                    .len()
+                    .checked_add(names.regions.borrow().len())
                     .ok_or_else(|| err(line, "too many impl parameters"))?;
-                let generics = u32::try_from(total).map_err(|cause| err(line, format!("impl parameters exceed u32: {cause}")))?;
+                let generics =
+                    u32::try_from(total).map_err(|cause| err(line, format!("impl parameters exceed u32: {cause}")))?;
                 self.impls.insert(
                     def,
                     ImplRec {
@@ -1190,7 +1269,10 @@ impl World {
                 if !attrs.extern_ {
                     self.local.insert(def);
                 }
-                self.fns.insert(def, FnRec { generics: pn.len().truncate_to::<u32>(), io, flags, digest: digest_of(d, def) });
+                self.fns.insert(
+                    def,
+                    FnRec { generics: pn.len().truncate_to::<u32>(), io, flags, digest: digest_of(d, def) },
+                );
             }
             DeclA::Opaque { name, params, bounds, hidden } => {
                 let def = names.opaques[name];
@@ -1212,7 +1294,15 @@ impl World {
                     None => None,
                 };
                 self.local.insert(def);
-                self.opaques.insert(def, OpaqueRec { generics: pn.len().truncate_to::<u32>(), bounds: bs, hidden, digest: digest_of(d, def) });
+                self.opaques.insert(
+                    def,
+                    OpaqueRec {
+                        generics: pn.len().truncate_to::<u32>(),
+                        bounds: bs,
+                        hidden,
+                        digest: digest_of(d, def),
+                    },
+                );
             }
             DeclA::Foreign { attrs, name } => {
                 let def = names.foreign[name];
@@ -1244,7 +1334,8 @@ impl World {
             }
             // Filed as the solver asks (object_shape.bl): an object by its principal.
             let (nodes, lists) = (&self.table.nodes, &self.table.lists);
-            let first = |l: List| if l.len > 0 { Some(nodes[crate::index(lists[crate::index(l.start)].0)]) } else { None };
+            let first =
+                |l: List| if l.len > 0 { Some(nodes[crate::index(lists[crate::index(l.start)].0)]) } else { None };
             let shape = crate::object_shape::shape_with_principal(kind, first).unwrap_or(Shape::Blanket);
             by_trait.entry(i.trait_).or_default().push((d, shape));
         }
@@ -1273,7 +1364,8 @@ impl World {
                 let portable = Portable { nodes: &self.table.nodes, lists: &self.table.lists };
                 let fps: Vec<prefilter::Fingerprint> =
                     list.iter().map(|d| prefilter::fingerprint_impl(portable, self.impls[d].args)).collect();
-                let digest = prefilter::bucket_digest(list.iter().zip(&fps).map(|(&d, fp)| (d, self.impls[&d].digest, fp)));
+                let digest =
+                    prefilter::bucket_digest(list.iter().zip(&fps).map(|(&d, fp)| (d, self.impls[&d].digest, fp)));
                 let mut bucket = Bucket { impls: list, columns: cap::Vec::new(), stride: 0, digest };
                 bucket.stride = with alloc = blaze_own::testing::heap().alloc() {
                     prefilter::columns_into(&fps, &mut bucket.columns)
@@ -1431,7 +1523,13 @@ impl Facts for World {
     fn fn_sig(&self, _: Seal, d: Def) -> Fetch<FnSigDef<'_>> {
         self.ask();
         let r = self.fns.get(&d).ok_or(Missing)?;
-        Ok(FnSigDef { generics: r.generics, inputs_output: r.io, flags: r.flags, portable: self.portable(), digest: r.digest })
+        Ok(FnSigDef {
+            generics: r.generics,
+            inputs_output: r.io,
+            flags: r.flags,
+            portable: self.portable(),
+            digest: r.digest,
+        })
     }
 
     fn assoc(&self, _: Seal, d: Def) -> Fetch<AssocDef> {
@@ -1442,7 +1540,13 @@ impl Facts for World {
     fn opaque(&self, _: Seal, d: Def) -> Fetch<OpaqueDef<'_>> {
         self.ask();
         let r = self.opaques.get(&d).ok_or(Missing)?;
-        Ok(OpaqueDef { generics: r.generics, bounds: &r.bounds, hidden: r.hidden, portable: self.portable(), digest: r.digest })
+        Ok(OpaqueDef {
+            generics: r.generics,
+            bounds: &r.bounds,
+            hidden: r.hidden,
+            portable: self.portable(),
+            digest: r.digest,
+        })
     }
 
     fn lang(&self, _: Seal, l: Lang) -> Fetch<Option<Def>> {

@@ -43,27 +43,30 @@ impl Aligned {
     }
 }
 
-#[cfg(unix)]
-pub(crate) use unix::{
-    INTERRUPTS_MOST, euid, has_exited, kill, nofile, open_dir, pipe, poll, preadv, read, retry_intr,
-    retry_io, set_nonblocking, stat_at, timespec, utimens, write,
-};
 #[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) use unix::wait4;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use unix::{idle_io, own_footprint, statfs};
-#[cfg(target_os = "linux")]
-pub(crate) use unix::{eventfd, ficlone, uname};
 #[cfg(target_os = "macos")]
 pub(crate) use unix::{
     FrameworkImage, attrs_bulk, chmod_no_follow, fclonefileat, footprint, no_cache, touch, wait_exited,
 };
+#[cfg(unix)]
+pub(crate) use unix::{
+    INTERRUPTS_MOST, euid, has_exited, kill, nofile, open_dir, pipe, poll, preadv, read, retry_intr, retry_io,
+    set_nonblocking, stat_at, timespec, utimens, write,
+};
+#[cfg(target_os = "linux")]
+pub(crate) use unix::{eventfd, ficlone, uname};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use unix::{idle_io, own_footprint, statfs};
 
 #[cfg(unix)]
 mod unix {
     use blaze_sys::{
         Fd,
-        posix::{io as sys_io, proc, signal, types::{nfds_t, pid_t, uid_t}},
+        posix::{
+            io as sys_io, proc, signal,
+            types::{nfds_t, pid_t, uid_t},
+        },
     };
     use core::ffi::c_int;
     use std::{
@@ -75,10 +78,7 @@ mod unix {
     /// Preserve the filesystem driver's bound on consecutive interruptions.
     pub(crate) const INTERRUPTS_MOST: u32 = 64;
 
-    fn retry<T, E>(
-        mut call: impl FnMut() -> Result<T, E>,
-        interrupted: impl Fn(&E) -> bool,
-    ) -> Result<T, E> {
+    fn retry<T, E>(mut call: impl FnMut() -> Result<T, E>, interrupted: impl Fn(&E) -> bool) -> Result<T, E> {
         for _ in 0..INTERRUPTS_MOST {
             match call() {
                 Err(error) if interrupted(&error) => {}
@@ -89,9 +89,7 @@ mod unix {
     }
 
     /// For restartable calls only. Never replay close, a partial transfer or a timed wait.
-    pub(crate) fn retry_intr<T>(
-        call: impl FnMut() -> Result<T, blaze_sys::Errno>,
-    ) -> Result<T, blaze_sys::Errno> {
+    pub(crate) fn retry_intr<T>(call: impl FnMut() -> Result<T, blaze_sys::Errno>) -> Result<T, blaze_sys::Errno> {
         retry(call, |error| *error == blaze_sys::Errno::Intr)
     }
 
@@ -202,9 +200,8 @@ mod unix {
             return ready_now(fds);
         }
         let clock = Monotonic::new();
-        let deadline = u64::try_from(ms)
-            .ok()
-            .map(|ms| Deadline::after(clock.now(), core::time::Duration::from_millis(ms)));
+        let deadline =
+            u64::try_from(ms).ok().map(|ms| Deadline::after(clock.now(), core::time::Duration::from_millis(ms)));
         match wait::readable("the descriptors of a blaze-core poll", fds, deadline, &clock) {
             Ok(Waited::Ready(ready)) => Ok(ready),
             Ok(Waited::Deadline) => Ok(0),
@@ -214,8 +211,7 @@ mod unix {
 
     /// Which of `fds` are ready now: one `poll` with a timeout of 0, which never blocks.
     fn ready_now(fds: &mut [sys_io::PollFd]) -> io::Result<usize> {
-        nfds_t::try_from(fds.len())
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        nfds_t::try_from(fds.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         retry_intr(|| sys_io::poll(fds, Some(blaze_sys::Timespec::ZERO)))
             .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
     }
@@ -228,21 +224,14 @@ mod unix {
 
     /// One `preadv` of `fd` at `at` into `into`, in order: how many bytes, fewer at the file's
     /// end. A run of adjacent ranges of one file is one call.
-    pub(crate) fn preadv(
-        fd: BorrowedFd<'_>,
-        into: &mut [io::IoSliceMut<'_>],
-        at: u64,
-    ) -> io::Result<usize> {
-        core::ffi::c_int::try_from(into.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "a preadv of more buffers than an int counts")
-        })?;
-        blaze_sys::posix::types::off_t::try_from(at).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "a preadv at an offset past off_t")
-        })?;
+    pub(crate) fn preadv(fd: BorrowedFd<'_>, into: &mut [io::IoSliceMut<'_>], at: u64) -> io::Result<usize> {
+        core::ffi::c_int::try_from(into.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a preadv of more buffers than an int counts"))?;
+        blaze_sys::posix::types::off_t::try_from(at)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a preadv at an offset past off_t"))?;
         // SAFETY: both IoSliceMut types have the Unix iovec ABI. The exclusive borrow covers
         // every descriptor and its writable buffer for this call, which retains neither.
-        let slices =
-            unsafe { core::slice::from_raw_parts_mut(into.as_mut_ptr().cast(), into.len()) };
+        let slices = unsafe { core::slice::from_raw_parts_mut(into.as_mut_ptr().cast(), into.len()) };
         retry_intr(|| blaze_sys::posix::io::preadv(blaze_sys::Fd::new(fd.as_raw_fd()), slices, at))
             .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
     }
@@ -285,19 +274,21 @@ mod unix {
         {
             use blaze_sys::linux::{AtFlags, CWD, FileTime};
             let [access, modified] = times.map(FileTime::At);
-            blaze_sys::linux::utimensat(
-                CWD, blaze_sys::Path::new(path), access, modified, AtFlags::NONE,
-            )
-            .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
+            blaze_sys::linux::utimensat(CWD, blaze_sys::Path::new(path), access, modified, AtFlags::NONE)
+                .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
         }
         #[cfg(target_os = "macos")]
         {
             // SAFETY: the path and both C timespecs are live and readable for the call.
             checked(unsafe {
                 blaze_sys::posix::proc::utimensat(
-                    blaze_sys::posix::thread::AT_FDCWD, path.as_ptr(), times.as_ptr().cast(), 0,
+                    blaze_sys::posix::thread::AT_FDCWD,
+                    path.as_ptr(),
+                    times.as_ptr().cast(),
+                    0,
                 )
-            }).map(drop)
+            })
+            .map(drop)
         }
     }
 
@@ -319,19 +310,15 @@ mod unix {
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         #[cfg(target_os = "macos")]
         let flags = blaze_sys::posix::thread::AT_SYMLINK_NOFOLLOW;
-        retry_intr(|| proc::stat_at(
-            blaze_sys::Fd::new(dir.as_raw_fd()), blaze_sys::Path::new(name), flags,
-        ))
-        .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
+        retry_intr(|| proc::stat_at(blaze_sys::Fd::new(dir.as_raw_fd()), blaze_sys::Path::new(name), flags))
+            .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
     }
 
     /// `target`, a new empty file, made to share `source`'s blocks: `FICLONE`.
     #[cfg(target_os = "linux")]
     pub(crate) fn ficlone(target: BorrowedFd<'_>, source: BorrowedFd<'_>) -> io::Result<()> {
-        blaze_sys::linux::ficlone(
-            blaze_sys::Fd::new(target.as_raw_fd()), blaze_sys::Fd::new(source.as_raw_fd()),
-        )
-        .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
+        blaze_sys::linux::ficlone(blaze_sys::Fd::new(target.as_raw_fd()), blaze_sys::Fd::new(source.as_raw_fd()))
+            .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
     }
 
     /// The `statfs` of the file system that holds `path`.
@@ -354,13 +341,8 @@ mod unix {
     /// `to` made a clone of the open file `from` (`fclonefileat`, no flags).
     #[cfg(target_os = "macos")]
     pub(crate) fn fclonefileat(from: BorrowedFd<'_>, to: &CStr) -> io::Result<()> {
-        proc::fclonefile_at(
-            Fd::new(from.as_raw_fd()),
-            sys_io::CWD,
-            blaze_sys::Path::new(to),
-            proc::CloneFlags::NONE,
-        )
-        .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
+        proc::fclonefile_at(Fd::new(from.as_raw_fd()), sys_io::CWD, blaze_sys::Path::new(to), proc::CloneFlags::NONE)
+            .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
     }
 
     /// `path`'s permission bits set to `mode`, a symbolic link not followed (`fchmodat` with
@@ -368,12 +350,14 @@ mod unix {
     /// `fchmodat2`, which some seccomp filters refuse.
     #[cfg(target_os = "macos")]
     pub(crate) fn chmod_no_follow(path: &CStr, mode: u32) -> io::Result<()> {
-        let mode = blaze_sys::posix::types::mode_t::try_from(mode)
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mode =
+            blaze_sys::posix::types::mode_t::try_from(mode).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         // SAFETY: a NUL-terminated path borrowed across the call.
         checked(unsafe {
             blaze_sys::posix::proc::fchmodat(
-                blaze_sys::posix::thread::AT_FDCWD, path.as_ptr(), mode,
+                blaze_sys::posix::thread::AT_FDCWD,
+                path.as_ptr(),
+                mode,
                 blaze_sys::posix::thread::AT_SYMLINK_NOFOLLOW,
             )
         })
@@ -387,7 +371,9 @@ mod unix {
         // SAFETY: a NUL-terminated path borrowed across the call; a null `times` means now.
         checked(unsafe {
             blaze_sys::posix::proc::utimensat(
-                blaze_sys::posix::thread::AT_FDCWD, path.as_ptr(), core::ptr::null(),
+                blaze_sys::posix::thread::AT_FDCWD,
+                path.as_ptr(),
+                core::ptr::null(),
                 blaze_sys::posix::thread::AT_SYMLINK_NOFOLLOW,
             )
         })
@@ -401,11 +387,7 @@ mod unix {
     /// entries where those are one per name. blaze-sys resolves the libSystem symbol on its
     /// first call. The test below checks the symbol at run time.
     #[cfg(target_os = "macos")]
-    pub(crate) fn attrs_bulk(
-        dir: BorrowedFd<'_>,
-        common: u32,
-        into: &mut [u8],
-    ) -> io::Result<usize> {
+    pub(crate) fn attrs_bulk(dir: BorrowedFd<'_>, common: u32, into: &mut [u8]) -> io::Result<usize> {
         use blaze_sys::posix::proc;
         let mut list = proc::attrlist {
             bitmapcount: proc::ATTR_BIT_MAP_COUNT,
@@ -419,11 +401,11 @@ mod unix {
         // SAFETY: `dir` is borrowed open, `list` a live `attrlist` the call reads, and `into`
         // room for `into.len()` bytes the call writes and does not keep. No option is set:
         // an entry holds only the attributes its returned set names.
-        let count = retry_io(|| checked(unsafe {
-            proc::getattrlistbulk(
-                dir.as_raw_fd(), (&raw mut list).cast(), into.as_mut_ptr().cast(), into.len(), 0,
-            )
-        }))?;
+        let count = retry_io(|| {
+            checked(unsafe {
+                proc::getattrlistbulk(dir.as_raw_fd(), (&raw mut list).cast(), into.as_mut_ptr().cast(), into.len(), 0)
+            })
+        })?;
         usize::try_from(count).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
     }
 
@@ -496,8 +478,7 @@ mod unix {
     /// The running kernel's `uname`.
     #[cfg(target_os = "linux")]
     pub(crate) fn uname() -> io::Result<blaze_sys::linux::host::Utsname> {
-        blaze_sys::linux::host::uname()
-            .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
+        blaze_sys::linux::host::uname().map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
     }
 
     /// `pid`'s physical footprint now and the most it has been: `proc_pid_rusage`'s
@@ -533,8 +514,12 @@ mod unix {
         let read = retry_io(|| file.read(&mut bytes))?;
         let text = core::str::from_utf8(bytes.get(..read).ok_or_else(invalid)?)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let pages: u64 = text.split_ascii_whitespace().nth(1).ok_or_else(invalid)?
-            .parse::<u64>().map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let pages: u64 = text
+            .split_ascii_whitespace()
+            .nth(1)
+            .ok_or_else(invalid)?
+            .parse::<u64>()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let page = crate::wide_len(blaze_mem::page_size());
         let usage = blaze_sys::linux::getrusage(blaze_sys::linux::Who::Process)
             .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))?;

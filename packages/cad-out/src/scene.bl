@@ -79,10 +79,8 @@ pub struct Matrix {
 }
 
 impl Matrix {
-    pub const IDENTITY: Matrix = Matrix {
-        linear: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        translation: [0.0; 3],
-    };
+    pub const IDENTITY: Matrix =
+        Matrix { linear: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], translation: [0.0; 3] };
 
     /// The 16 numbers glTF writes, column by column.
     pub fn column_major(&self) -> [f64; 16] {
@@ -287,13 +285,8 @@ pub struct PbrTextures {
 }
 
 impl PbrTextures {
-    pub const NONE: PbrTextures = PbrTextures {
-        base_colour: None,
-        metallic_roughness: None,
-        normal: None,
-        occlusion: None,
-        emissive: None,
-    };
+    pub const NONE: PbrTextures =
+        PbrTextures { base_colour: None, metallic_roughness: None, normal: None, occlusion: None, emissive: None };
 
     #[inline]
     pub const fn is_empty(&self) -> bool {
@@ -420,10 +413,7 @@ impl Children {
                 *kids.get_mut(idx(*end)).ok_or(overflow)? = i;
             }
         }
-        let children = Self {
-            start: LinearGuard::dismiss(start),
-            kids: LinearGuard::dismiss(kids),
-        };
+        let children = Self { start: LinearGuard::dismiss(start), kids: LinearGuard::dismiss(kids) };
         Ok(crate::guard(children, scratch))
     }
 

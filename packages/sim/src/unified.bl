@@ -72,11 +72,7 @@ impl UnifiedCheckPlan {
     }
 
     pub const fn fault_spec(&self) -> UnionFaultSpec {
-        if self.sweep_union_errors() {
-            UnionFaultSpec::Sweep
-        } else {
-            UnionFaultSpec::Disabled
-        }
+        if self.sweep_union_errors() { UnionFaultSpec::Sweep } else { UnionFaultSpec::Disabled }
     }
 
     /// Budget at least one case per slot, rejecting unrepresentable sweeps.
@@ -86,18 +82,15 @@ impl UnifiedCheckPlan {
 
     fn config_and_slots(&self) -> Result<(Config, u32), UnifiedCoverageError> {
         let count = self.error_union_variants;
-        let slots = u32::try_from(count)
-            .map_err(|source| UnifiedCoverageError::VariantCountOverflow { count, source })?;
+        let slots =
+            u32::try_from(count).map_err(|source| UnifiedCoverageError::VariantCountOverflow { count, source })?;
         let config = Config::cases(self.cases.max(slots)).first(self.seed).shrink_runs(self.shrink_runs);
         Ok((config, slots))
     }
 
     fn validate<const N: usize>(&self) -> Result<(), UnifiedCoverageError> {
         if self.error_union_variants() != N {
-            return Err(UnifiedCoverageError::VariantCountMismatch {
-                planned: self.error_union_variants(),
-                actual: N,
-            });
+            return Err(UnifiedCoverageError::VariantCountMismatch { planned: self.error_union_variants(), actual: N });
         }
         Ok(())
     }
@@ -107,22 +100,10 @@ impl UnifiedCheckPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnifiedCoverageError {
     VariantCountOverflow { count: usize, source: core::num::TryFromIntError },
-    VariantCountMismatch {
-        planned: usize,
-        actual: usize,
-    },
+    VariantCountMismatch { planned: usize, actual: usize },
     InvalidVariant { index: usize, total: usize },
-    MissingFaultInjection {
-        first_missing_variant: usize,
-        missing_variants: usize,
-        covered: usize,
-        total: usize,
-    },
-    MissingFaultRecovery {
-        first_unrecovered_variant: usize,
-        unrecovered_variants: usize,
-        total: usize,
-    },
+    MissingFaultInjection { first_missing_variant: usize, missing_variants: usize, covered: usize, total: usize },
+    MissingFaultRecovery { first_unrecovered_variant: usize, unrecovered_variants: usize, total: usize },
 }
 
 impl fmt::Display for UnifiedCoverageError {
@@ -138,10 +119,16 @@ impl fmt::Display for UnifiedCoverageError {
                 write!(f, "cannot replay slot {index} of {total} variants")
             }
             Self::MissingFaultInjection { first_missing_variant, missing_variants, covered, total } => {
-                write!(f, "injected {covered}/{total} variants, missing {missing_variants} starting at slot {first_missing_variant}")
+                write!(
+                    f,
+                    "injected {covered}/{total} variants, missing {missing_variants} starting at slot {first_missing_variant}"
+                )
             }
             Self::MissingFaultRecovery { first_unrecovered_variant, unrecovered_variants, total } => {
-                write!(f, "incomplete recovery for {unrecovered_variants}/{total} variants starting at slot {first_unrecovered_variant}")
+                write!(
+                    f,
+                    "incomplete recovery for {unrecovered_variants}/{total} variants starting at slot {first_unrecovered_variant}"
+                )
             }
         }
     }
@@ -310,9 +297,8 @@ where
     O: Outcome,
     F: FnMut(&Tape, Option<(usize, E)>) -> O,
 {
-    let replay = run_variant_seed_with_recovery(plan, variants, variant_idx, seed, |tape, injected, _| {
-        body(tape, injected)
-    })?;
+    let replay =
+        run_variant_seed_with_recovery(plan, variants, variant_idx, seed, |tape, injected, _| body(tape, injected))?;
     Ok(replay.verdict)
 }
 
@@ -361,7 +347,12 @@ where
     if slots == 0 {
         let verdict = search(config, |tape| body(tape, None, &mut CaseFaultRecovery::new()));
         return Ok(UnifiedSimReport {
-            plan, verdict, failed_variant: None, first_unrecovered, coverage, coverage_check: Ok(()),
+            plan,
+            verdict,
+            failed_variant: None,
+            first_unrecovered,
+            coverage,
+            coverage_check: Ok(()),
         });
     }
 
@@ -403,13 +394,23 @@ where
             | Verdict::Misfit { .. } => {
                 let coverage_check = evaluate_fault_coverage(plan, &coverage);
                 return Ok(UnifiedSimReport {
-                    plan, verdict, failed_variant: Some(slot), first_unrecovered, coverage, coverage_check,
+                    plan,
+                    verdict,
+                    failed_variant: Some(slot),
+                    first_unrecovered,
+                    coverage,
+                    coverage_check,
                 });
             }
         }
     }
     let coverage_check = evaluate_fault_coverage(plan, &coverage);
     Ok(UnifiedSimReport {
-        plan, verdict: Verdict::Passed(total), failed_variant: None, first_unrecovered, coverage, coverage_check,
+        plan,
+        verdict: Verdict::Passed(total),
+        failed_variant: None,
+        first_unrecovered,
+        coverage,
+        coverage_check,
     })
 }

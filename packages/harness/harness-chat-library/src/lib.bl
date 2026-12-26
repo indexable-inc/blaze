@@ -10,8 +10,8 @@ mod source;
 pub use index::{Doing, Failed, Hit, Index, IndexError, IndexWhy};
 pub use metadata::{Metadata, MetadataError, MetadataWhy, SessionMetadata, Sql, apply_metadata, metadata};
 pub use source::{
-    Os, ParseError, ParseWhy, Parsed, Place, Provider, RootVars, Roots, RootsError, Session, Source, SourceError, SourceWhy, discover, parse,
-    read, read_session,
+    Os, ParseError, ParseWhy, Parsed, Place, Provider, RootVars, Roots, RootsError, Session, Source, SourceError,
+    SourceWhy, discover, parse, read, read_session,
 };
 
 use blaze_own::{Alloc, DropWith, cap, replace_linear};

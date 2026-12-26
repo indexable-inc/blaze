@@ -3,8 +3,8 @@
 //! reads the files as bytes the driver hands in.
 #![blaze::limit(io)]
 
-use blaze_own::{Alloc, AllocFailure, DropWith, HostPath, cap, replace_linear};
 use crate::OwnedVec;
+use blaze_own::{Alloc, AllocFailure, DropWith, HostPath, cap, replace_linear};
 
 pub type Rgb = [u8; 3];
 
@@ -112,21 +112,9 @@ pub const BUILTIN_FG: Rgb = [0xdc, 0xdc, 0xe0];
 /// The blaze site's --bg (#101011), as the scene's tone_term_ground is.
 pub const BUILTIN_BG: Rgb = [0x10, 0x10, 0x11];
 pub const BUILTIN_ANSI: [Rgb; 16] = [
-    [0x2a, 0x2a, 0x2e],
-    [0xeb, 0x6b, 0x6b],
-    [0x4c, 0xb7, 0x82],
-    [0xf2, 0xbb, 0x52],
-    [0x6e, 0x8c, 0xff],
-    [0xc4, 0x8c, 0xff],
-    [0x5e, 0xc4, 0xd6],
-    [0xc9, 0xc9, 0xcf],
-    [0x5c, 0x5c, 0x64],
-    [0xff, 0x8a, 0x8a],
-    [0x6f, 0xd6, 0xa0],
-    [0xff, 0xd2, 0x7a],
-    [0x93, 0xa9, 0xff],
-    [0xd7, 0xaa, 0xff],
-    [0x86, 0xdb, 0xe8],
+    [0x2a, 0x2a, 0x2e], [0xeb, 0x6b, 0x6b], [0x4c, 0xb7, 0x82], [0xf2, 0xbb, 0x52], [0x6e, 0x8c, 0xff],
+    [0xc4, 0x8c, 0xff], [0x5e, 0xc4, 0xd6], [0xc9, 0xc9, 0xcf], [0x5c, 0x5c, 0x64], [0xff, 0x8a, 0x8a],
+    [0x6f, 0xd6, 0xa0], [0xff, 0xd2, 0x7a], [0x93, 0xa9, 0xff], [0xd7, 0xaa, 0xff], [0x86, 0xdb, 0xe8],
     [0xed, 0xed, 0xf0],
 ];
 
@@ -279,7 +267,13 @@ impl<'a> Config<'a> {
     }
 
     /// One `key = value` line of a layer.
-    pub(crate) fn apply(&mut self, layer: &mut Layer<'a>, k: &str, v: &str, alloc: Alloc<'a>) -> Result<(), AllocFailure> {
+    pub(crate) fn apply(
+        &mut self,
+        layer: &mut Layer<'a>,
+        k: &str,
+        v: &str,
+        alloc: Alloc<'a>,
+    ) -> Result<(), AllocFailure> {
         if layer.colors.set(k, v) {
             return Ok(());
         }
@@ -406,7 +400,12 @@ pub(crate) fn join_in<'a>(base: &[u8], rest: &[u8], alloc: Alloc<'a>) -> Result<
 }
 
 /// `p` as a path: `~/` from `home`, relative to `base` when there is one, else as written.
-pub(crate) fn expand<'a>(p: &str, base: Option<&HostPath>, home: &[u8], alloc: Alloc<'a>) -> Result<PathBytes<'a>, AllocFailure> {
+pub(crate) fn expand<'a>(
+    p: &str,
+    base: Option<&HostPath>,
+    home: &[u8],
+    alloc: Alloc<'a>,
+) -> Result<PathBytes<'a>, AllocFailure> {
     let p = p.trim();
     if let Some(rest) = p.strip_prefix("~/") {
         return join_in(home, rest.as_bytes(), alloc);

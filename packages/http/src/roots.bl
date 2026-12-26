@@ -63,11 +63,7 @@ impl RootCertStore {
     /// Create an empty root store that refuses every TLS server certificate.
     #[must_use]
     pub fn empty() -> Self {
-        Self {
-            bytes: std::vec::Vec::new(),
-            anchors: std::vec::Vec::new(),
-            remaining_der: blaze_core::trust::MOST_FILE,
-        }
+        Self { bytes: std::vec::Vec::new(), anchors: std::vec::Vec::new(), remaining_der: blaze_core::trust::MOST_FILE }
     }
 
     /// Validate and append a single DER-encoded X.509 root certificate.
@@ -82,10 +78,9 @@ impl RootCertStore {
         if !u32::try_from(self.anchors.len()).is_ok_and(|n| n < MOST_ROOTS) {
             return Err(RootError::Certificate(X509Error::RootStoreFull));
         }
-        let len = u64::try_from(der.len())
-            .map_err(|_| RootError::Certificate(X509Error::InvalidDerLength))?;
-        let remaining_der = self.remaining_der.checked_sub(len)
-            .ok_or(RootError::Certificate(X509Error::RootStoreFull))?;
+        let len = u64::try_from(der.len()).map_err(|_| RootError::Certificate(X509Error::InvalidDerLength))?;
+        let remaining_der =
+            self.remaining_der.checked_sub(len).ok_or(RootError::Certificate(X509Error::RootStoreFull))?;
         let anchor = parse_trust_anchor(der).map_err(RootError::Certificate)?;
         // The leaf verifier's fixed-size RSA buffer is narrower than parse_trust_anchor.
         // Keep the parsed bytes so adding a root preserves the parser's acceptance set.
@@ -93,8 +88,8 @@ impl RootCertStore {
             PublicKey::Ed25519(_) => &[],
             PublicKey::EcdsaP256(k) | PublicKey::EcdsaP384(k) | PublicKey::Rsa(k) => k,
         };
-        let extra = anchor.subject_raw.len().checked_add(key.len())
-            .ok_or(RootError::Certificate(X509Error::RootStoreFull))?;
+        let extra =
+            anchor.subject_raw.len().checked_add(key.len()).ok_or(RootError::Certificate(X509Error::RootStoreFull))?;
         if extra > der.len() {
             return Err(RootError::Certificate(X509Error::InvalidDerLength));
         }
@@ -200,10 +195,14 @@ pub fn system(places: blaze_core::trust::Places<'_>, alloc: Alloc<'_>) -> Result
     for (at, der) in roots.each().enumerate() {
         match store.add_der(der) {
             Ok(()) => {}
-            Err(why @ RootError::Certificate(X509Error::UnsupportedSignatureAlgorithm
-                | X509Error::UnsupportedPublicKey
-                | X509Error::UnsupportedVersion(_)
-                | X509Error::UnsupportedCriticalExtension)) => last_err = TlsSetup::BadRoot { at, why },
+            Err(
+                why @ RootError::Certificate(
+                    X509Error::UnsupportedSignatureAlgorithm
+                    | X509Error::UnsupportedPublicKey
+                    | X509Error::UnsupportedVersion(_)
+                    | X509Error::UnsupportedCriticalExtension,
+                ),
+            ) => last_err = TlsSetup::BadRoot { at, why },
             Err(why) => return Err(TlsSetup::BadRoot { at, why }),
         }
     }
@@ -245,8 +244,7 @@ pub fn with_roots_policy(roots: RootCertStore, policy: TlsPolicy) -> Result<Tls,
     let mut client = TlsClientConfig::with_policy(policy);
     // TlsSetup describes trust roots only. Carry ALPN errors to session startup,
     // where they can be reported as handshake errors before sending any bytes.
-    let alpn = client.alpn.push(crate::tls::HTTP_11)
-        .then_some(()).ok_or(blaze_tls::HandshakeError::InvalidAlpn);
+    let alpn = client.alpn.push(crate::tls::HTTP_11).then_some(()).ok_or(blaze_tls::HandshakeError::InvalidAlpn);
     Ok(Tls(std::sync::Arc::new(TlsInner { roots, client, alpn })))
 }
 
@@ -277,10 +275,7 @@ mod tests {
         assert!(roots.add_der(&der).is_ok());
         assert_eq!(roots.remaining_der, 0);
         let stored = roots.bytes.len();
-        assert!(matches!(
-            roots.add_der(&der),
-            Err(RootError::Certificate(X509Error::RootStoreFull))
-        ));
+        assert!(matches!(roots.add_der(&der), Err(RootError::Certificate(X509Error::RootStoreFull))));
         assert_eq!(roots.len(), 1);
         assert_eq!(roots.bytes.len(), stored);
     }

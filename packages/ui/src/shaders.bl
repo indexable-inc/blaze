@@ -14,12 +14,10 @@ use core::fmt;
 use gpu::Varyings;
 
 use gpu::emit::{
-    IrBinOp, IrEntry, IrExpr, IrField, IrFn, IrFnParam, IrStmt, IrStruct, IrTy, IrUnaryOp,
-    ShaderModule, emit_msl, emit_wgsl_pipeline,
+    IrBinOp, IrEntry, IrExpr, IrField, IrFn, IrFnParam, IrStmt, IrStruct, IrTy, IrUnaryOp, ShaderModule, emit_msl,
+    emit_wgsl_pipeline,
 };
-use gpu::prelude::{
-    Flat, InstanceIndex, Position, Sampler, Texture2d, Vec2, Vec4, VertexIndex, vec2, vec4,
-};
+use gpu::prelude::{Flat, InstanceIndex, Position, Sampler, Texture2d, Vec2, Vec4, VertexIndex, vec2, vec4};
 
 // =============================================================================
 // Shared 16-Byte Aligned GPU Instance & Clip Structs (`#[repr(C)]`)
@@ -126,12 +124,7 @@ pub struct GlyphVaryings {
     pub clip_id: Flat<u32>,
 }
 
-pub fn ui_sdf_vs(
-    vi: VertexIndex,
-    ii: InstanceIndex,
-    vp: &Pod16,
-    insts: &[Pod80],
-) -> SdfVaryings {
+pub fn ui_sdf_vs(vi: VertexIndex, ii: InstanceIndex, vp: &Pod16, insts: &[Pod80]) -> SdfVaryings {
     let _ = (vi, ii, vp, insts);
     SdfVaryings {
         pos: Position(vec4(0.0, 0.0, 0.0, 1.0)),
@@ -149,12 +142,7 @@ pub fn ui_sdf_fs(v: SdfVaryings, clips: &[Pod32]) -> Vec4 {
     v.color
 }
 
-pub fn ui_glyph_vs(
-    vi: VertexIndex,
-    ii: InstanceIndex,
-    vp: &Pod16,
-    glyphs: &[Pod64],
-) -> GlyphVaryings {
+pub fn ui_glyph_vs(vi: VertexIndex, ii: InstanceIndex, vp: &Pod16, glyphs: &[Pod64]) -> GlyphVaryings {
     let _ = (vi, ii, vp, glyphs);
     GlyphVaryings {
         pos: Position(vec4(0.0, 0.0, 0.0, 1.0)),
@@ -165,12 +153,7 @@ pub fn ui_glyph_vs(
     }
 }
 
-pub fn ui_glyph_fs(
-    v: GlyphVaryings,
-    clips: &[Pod32],
-    atlas_samp: &Sampler,
-    atlas_tex: &Texture2d,
-) -> Vec4 {
+pub fn ui_glyph_fs(v: GlyphVaryings, clips: &[Pod32], atlas_samp: &Sampler, atlas_tex: &Texture2d) -> Vec4 {
     let _ = (clips, atlas_samp, atlas_tex);
     v.color
 }
@@ -182,10 +165,7 @@ impl gpu::Varyings for SdfVaryings {
         use gpu::Varying;
         &match gpu::layout_fields(
             ["pos", "px", "rect", "color", "border_color", "params", "clip_id"],
-            [
-                Position::KIND, Vec2::KIND, Vec4::KIND, Vec4::KIND,
-                Vec4::KIND, Vec4::KIND, Flat::<u32>::KIND,
-            ],
+            [Position::KIND, Vec2::KIND, Vec4::KIND, Vec4::KIND, Vec4::KIND, Vec4::KIND, Flat::<u32>::KIND],
         ) {
             Ok(items) => items,
             Err(reason) => core::panic!("{}", reason),
@@ -248,16 +228,28 @@ pub mod ui_sdf_vs {
     };
     pub const ENTRY: gpu::EntryDesc = entry("ui_sdf_vs", gpu::Stage::Vertex, &PARAMS, SdfVaryings::OUT);
 
-    pub const VI: gpu::Slot = { let [p, _, _, _] = PARAMS; p.slot };
-    pub const II: gpu::Slot = { let [_, p, _, _] = PARAMS; p.slot };
-    pub const VP: gpu::Slot = { let [_, _, p, _] = PARAMS; p.slot };
-    pub const INSTS: gpu::Slot = { let [_, _, _, p] = PARAMS; p.slot };
-    pub use self::{VI as vi, II as ii, VP as vp, INSTS as insts};
+    pub const VI: gpu::Slot = {
+        let [p, _, _, _] = PARAMS;
+        p.slot
+    };
+    pub const II: gpu::Slot = {
+        let [_, p, _, _] = PARAMS;
+        p.slot
+    };
+    pub const VP: gpu::Slot = {
+        let [_, _, p, _] = PARAMS;
+        p.slot
+    };
+    pub const INSTS: gpu::Slot = {
+        let [_, _, _, p] = PARAMS;
+        p.slot
+    };
+    pub use self::{II as ii, INSTS as insts, VI as vi, VP as vp};
 
     pub mod typed {
         pub const VP: gpu::TypedSlot<super::Pod16, gpu::UniformAccess> = gpu::TypedSlot::new(super::VP);
         pub const INSTS: gpu::TypedSlot<[super::Pod80], gpu::ReadOnly> = gpu::TypedSlot::new(super::INSTS);
-        pub use self::{VP as vp, INSTS as insts};
+        pub use self::{INSTS as insts, VP as vp};
     }
 }
 
@@ -265,22 +257,25 @@ pub mod ui_sdf_fs {
     use super::{Pod32, SdfVaryings, Vec4, entry};
     use gpu::{Output, Param};
 
-    pub const PARAMS: [gpu::ParamDesc; 2] = match gpu::layout(
-        ["v", "clips"],
-        [SdfVaryings::KIND, <&[Pod32]>::KIND],
-    ) {
+    pub const PARAMS: [gpu::ParamDesc; 2] = match gpu::layout(["v", "clips"], [SdfVaryings::KIND, <&[Pod32]>::KIND]) {
         Ok(items) => items,
         Err(reason) => core::panic!("{}", reason),
     };
     pub const ENTRY: gpu::EntryDesc = entry("ui_sdf_fs", gpu::Stage::Fragment, &PARAMS, Vec4::OUT);
 
-    pub const V: gpu::Slot = { let [p, _] = PARAMS; p.slot };
-    pub const CLIPS: gpu::Slot = { let [_, p] = PARAMS; p.slot };
-    pub use self::{V as v, CLIPS as clips};
+    pub const V: gpu::Slot = {
+        let [p, _] = PARAMS;
+        p.slot
+    };
+    pub const CLIPS: gpu::Slot = {
+        let [_, p] = PARAMS;
+        p.slot
+    };
+    pub use self::{CLIPS as clips, V as v};
 
     pub mod typed {
         pub const CLIPS: gpu::TypedSlot<[super::Pod32], gpu::ReadOnly> = gpu::TypedSlot::new(super::CLIPS);
-        pub use self::{CLIPS as clips};
+        pub use self::CLIPS as clips;
     }
 }
 
@@ -297,16 +292,28 @@ pub mod ui_glyph_vs {
     };
     pub const ENTRY: gpu::EntryDesc = entry("ui_glyph_vs", gpu::Stage::Vertex, &PARAMS, GlyphVaryings::OUT);
 
-    pub const VI: gpu::Slot = { let [p, _, _, _] = PARAMS; p.slot };
-    pub const II: gpu::Slot = { let [_, p, _, _] = PARAMS; p.slot };
-    pub const VP: gpu::Slot = { let [_, _, p, _] = PARAMS; p.slot };
-    pub const GLYPHS: gpu::Slot = { let [_, _, _, p] = PARAMS; p.slot };
-    pub use self::{VI as vi, II as ii, VP as vp, GLYPHS as glyphs};
+    pub const VI: gpu::Slot = {
+        let [p, _, _, _] = PARAMS;
+        p.slot
+    };
+    pub const II: gpu::Slot = {
+        let [_, p, _, _] = PARAMS;
+        p.slot
+    };
+    pub const VP: gpu::Slot = {
+        let [_, _, p, _] = PARAMS;
+        p.slot
+    };
+    pub const GLYPHS: gpu::Slot = {
+        let [_, _, _, p] = PARAMS;
+        p.slot
+    };
+    pub use self::{GLYPHS as glyphs, II as ii, VI as vi, VP as vp};
 
     pub mod typed {
         pub const VP: gpu::TypedSlot<super::Pod16, gpu::UniformAccess> = gpu::TypedSlot::new(super::VP);
         pub const GLYPHS: gpu::TypedSlot<[super::Pod64], gpu::ReadOnly> = gpu::TypedSlot::new(super::GLYPHS);
-        pub use self::{VP as vp, GLYPHS as glyphs};
+        pub use self::{GLYPHS as glyphs, VP as vp};
     }
 }
 
@@ -323,17 +330,30 @@ pub mod ui_glyph_fs {
     };
     pub const ENTRY: gpu::EntryDesc = entry("ui_glyph_fs", gpu::Stage::Fragment, &PARAMS, Vec4::OUT);
 
-    pub const V: gpu::Slot = { let [p, _, _, _] = PARAMS; p.slot };
-    pub const CLIPS: gpu::Slot = { let [_, p, _, _] = PARAMS; p.slot };
-    pub const ATLAS_SAMP: gpu::Slot = { let [_, _, p, _] = PARAMS; p.slot };
-    pub const ATLAS_TEX: gpu::Slot = { let [_, _, _, p] = PARAMS; p.slot };
-    pub use self::{V as v, CLIPS as clips, ATLAS_SAMP as atlas_samp, ATLAS_TEX as atlas_tex};
+    pub const V: gpu::Slot = {
+        let [p, _, _, _] = PARAMS;
+        p.slot
+    };
+    pub const CLIPS: gpu::Slot = {
+        let [_, p, _, _] = PARAMS;
+        p.slot
+    };
+    pub const ATLAS_SAMP: gpu::Slot = {
+        let [_, _, p, _] = PARAMS;
+        p.slot
+    };
+    pub const ATLAS_TEX: gpu::Slot = {
+        let [_, _, _, p] = PARAMS;
+        p.slot
+    };
+    pub use self::{ATLAS_SAMP as atlas_samp, ATLAS_TEX as atlas_tex, CLIPS as clips, V as v};
 
     pub mod typed {
         pub const CLIPS: gpu::TypedSlot<[super::Pod32], gpu::ReadOnly> = gpu::TypedSlot::new(super::CLIPS);
-        pub const ATLAS_SAMP: gpu::TypedSlot<super::Sampler, gpu::SamplerAccess> = gpu::TypedSlot::new(super::ATLAS_SAMP);
+        pub const ATLAS_SAMP: gpu::TypedSlot<super::Sampler, gpu::SamplerAccess> =
+            gpu::TypedSlot::new(super::ATLAS_SAMP);
         pub const ATLAS_TEX: gpu::TypedSlot<super::Texture2d, gpu::TextureRead> = gpu::TypedSlot::new(super::ATLAS_TEX);
-        pub use self::{CLIPS as clips, ATLAS_SAMP as atlas_samp, ATLAS_TEX as atlas_tex};
+        pub use self::{ATLAS_SAMP as atlas_samp, ATLAS_TEX as atlas_tex, CLIPS as clips};
     }
 }
 
@@ -347,10 +367,8 @@ const VIEWPORT_FIELDS: [IrField; 3] = [
     IrField { name: "time", ty: IrTy::F32 },
 ];
 
-const CLIP_FIELDS: [IrField; 2] = [
-    IrField { name: "rect", ty: IrTy::Vec4 },
-    IrField { name: "params", ty: IrTy::Vec4 },
-];
+const CLIP_FIELDS: [IrField; 2] =
+    [IrField { name: "rect", ty: IrTy::Vec4 }, IrField { name: "params", ty: IrTy::Vec4 }];
 
 const RECT_INST_FIELDS: [IrField; 5] = [
     IrField { name: "rect", ty: IrTy::Vec4 },
@@ -404,33 +422,22 @@ const SD_ROUND_BOX: IrFn<'static> = {
     const C_VAR: IrExpr<'static> = IrExpr::Var("center");
     const HE_VAR: IrExpr<'static> = IrExpr::Var("half_ext");
     const R_VAR: IrExpr<'static> = IrExpr::Var("r");
-    const R_CLAMPED_INIT: IrExpr<'static> = IrExpr::Call(
-        "min",
-        &[R_VAR, IrExpr::Call("min", &[IrExpr::Field(&HE_VAR, "x"), IrExpr::Field(&HE_VAR, "y")])],
-    );
+    const R_CLAMPED_INIT: IrExpr<'static> =
+        IrExpr::Call("min", &[R_VAR, IrExpr::Call("min", &[IrExpr::Field(&HE_VAR, "x"), IrExpr::Field(&HE_VAR, "y")])]);
     const RC_VAR: IrExpr<'static> = IrExpr::Var("rc");
     const RC_VEC: IrExpr<'static> = IrExpr::Construct(IrTy::Vec2, &[RC_VAR, RC_VAR]);
     const ABS_DIFF: IrExpr<'static> = IrExpr::Call("abs", &[IrExpr::Binary(IrBinOp::Sub, &P_VAR, &C_VAR)]);
-    const Q_INIT: IrExpr<'static> = IrExpr::Binary(
-        IrBinOp::Add,
-        &IrExpr::Binary(IrBinOp::Sub, &ABS_DIFF, &HE_VAR),
-        &RC_VEC,
-    );
+    const Q_INIT: IrExpr<'static> =
+        IrExpr::Binary(IrBinOp::Add, &IrExpr::Binary(IrBinOp::Sub, &ABS_DIFF, &HE_VAR), &RC_VEC);
     const Q_VAR: IrExpr<'static> = IrExpr::Var("q");
     const ZERO2: IrExpr<'static> = IrExpr::Construct(IrTy::Vec2, &[IrExpr::LitF32(0.0), IrExpr::LitF32(0.0)]);
     const OUTSIDE: IrExpr<'static> = IrExpr::Call("length", &[IrExpr::Call("max", &[Q_VAR, ZERO2])]);
     const INSIDE: IrExpr<'static> = IrExpr::Call(
         "min",
-        &[
-            IrExpr::Call("max", &[IrExpr::Field(&Q_VAR, "x"), IrExpr::Field(&Q_VAR, "y")]),
-            IrExpr::LitF32(0.0),
-        ],
+        &[IrExpr::Call("max", &[IrExpr::Field(&Q_VAR, "x"), IrExpr::Field(&Q_VAR, "y")]), IrExpr::LitF32(0.0)],
     );
-    const SD_BOX_RET: IrExpr<'static> = IrExpr::Binary(
-        IrBinOp::Sub,
-        &IrExpr::Binary(IrBinOp::Add, &OUTSIDE, &INSIDE),
-        &RC_VAR,
-    );
+    const SD_BOX_RET: IrExpr<'static> =
+        IrExpr::Binary(IrBinOp::Sub, &IrExpr::Binary(IrBinOp::Add, &OUTSIDE, &INSIDE), &RC_VAR);
     const SD_BOX_BODY: [IrStmt<'static>; 3] = [
         IrStmt::Let { name: "rc", ty: None, mutable: false, init: R_CLAMPED_INIT },
         IrStmt::Let { name: "q", ty: None, mutable: false, init: Q_INIT },
@@ -470,10 +477,8 @@ fn emit_sdf_shader(lang: TargetLang, out: &mut dyn fmt::Write) -> fmt::Result {
         IrStmt::Return(Some(seg_ret)),
     ];
 
-    let helpers = [
-        SD_ROUND_BOX,
-        IrFn { name: "sd_segment", params: &SD_SEGMENT_PARAMS, ret: IrTy::F32, body: &sd_seg_body },
-    ];
+    let helpers =
+        [SD_ROUND_BOX, IrFn { name: "sd_segment", params: &SD_SEGMENT_PARAMS, ret: IrTy::F32, body: &sd_seg_body }];
 
     // Vertex shader: expand quad by kind-specific AA/shadow pad and map CSS px -> NDC.
     let vi = IrExpr::Var("vi");
@@ -768,7 +773,10 @@ fn emit_sdf_shader(lang: TargetLang, out: &mut dyn fmt::Write) -> fmt::Result {
         target: d_var,
         value: IrExpr::Binary(
             IrBinOp::Sub,
-            &IrExpr::Call("abs", &[IrExpr::Binary(IrBinOp::Add, &d_var, &IrExpr::Binary(IrBinOp::Mul, &rw_var, &half))]),
+            &IrExpr::Call(
+                "abs",
+                &[IrExpr::Binary(IrBinOp::Add, &d_var, &IrExpr::Binary(IrBinOp::Mul, &rw_var, &half))],
+            ),
             &IrExpr::Binary(IrBinOp::Mul, &rw_var, &half),
         ),
     }];
@@ -874,10 +882,7 @@ fn emit_sdf_shader(lang: TargetLang, out: &mut dyn fmt::Write) -> fmt::Result {
             then_body: &clip_discard,
             else_body: &[],
         },
-        IrStmt::Return(Some(IrExpr::Construct(
-            IrTy::Vec4,
-            &[IrExpr::Field(&out_col_var, "rgb"), final_a_var],
-        ))),
+        IrStmt::Return(Some(IrExpr::Construct(IrTy::Vec4, &[IrExpr::Field(&out_col_var, "rgb"), final_a_var]))),
     ];
 
     let entries = [
@@ -886,11 +891,7 @@ fn emit_sdf_shader(lang: TargetLang, out: &mut dyn fmt::Write) -> fmt::Result {
             param_types: &[IrTy::Void, IrTy::Void, IrTy::Struct("Viewport"), IrTy::Struct("RectInst")],
             body: &vs_body,
         },
-        IrEntry {
-            desc: &ui_sdf_fs::ENTRY,
-            param_types: &[IrTy::Void, IrTy::Struct("ClipRect")],
-            body: &fs_body,
-        },
+        IrEntry { desc: &ui_sdf_fs::ENTRY, param_types: &[IrTy::Void, IrTy::Struct("ClipRect")], body: &fs_body },
     ];
     let module = ShaderModule { structs: &SDF_STRUCTS, helpers: &helpers, entries: &entries };
     match lang {
@@ -1002,11 +1003,7 @@ fn emit_glyph_shader(lang: TargetLang, rgba_texture: bool, out: &mut dyn fmt::Wr
     );
     let final_a_var = IrExpr::Var("final_a");
     let discard_stmt = [IrStmt::Discard];
-    let out_rgb_rgba = IrExpr::Binary(
-        IrBinOp::Mul,
-        &IrExpr::Field(&tex_var, "rgb"),
-        &IrExpr::Field(&v_col, "rgb"),
-    );
+    let out_rgb_rgba = IrExpr::Binary(IrBinOp::Mul, &IrExpr::Field(&tex_var, "rgb"), &IrExpr::Field(&v_col, "rgb"));
     let out_rgb = if rgba_texture { out_rgb_rgba } else { IrExpr::Field(&v_col, "rgb") };
 
     let fs_body = [

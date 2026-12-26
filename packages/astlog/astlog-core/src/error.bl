@@ -42,13 +42,7 @@ pub enum SourceError {
 
     NotNode { line: usize, name: &'static str, arg: &'static str, what: &'static str },
 
-    OverlappingEdits {
-        path: PathBuf,
-        first_start: usize,
-        first_end: usize,
-        second_start: usize,
-        second_end: usize,
-    },
+    OverlappingEdits { path: PathBuf, first_start: usize, first_end: usize, second_start: usize, second_end: usize },
 }
 
 impl fmt::Display for SourceError {
@@ -73,9 +67,9 @@ impl fmt::Display for SourceError {
                 write!(f, "rules:{line}: unknown language `{name}`")
             }
             Self::Query { line, .. } => write!(f, "rules:{line}: invalid tree-sitter query"),
-            Self::QueryLimit { line, path, resource, cap } => write!(
-                f, "rules:{line}: {resource} limit exceeded in {} (cap {cap})", path.display()
-            ),
+            Self::QueryLimit { line, path, resource, cap } => {
+                write!(f, "rules:{line}: {resource} limit exceeded in {} (cap {cap})", path.display())
+            }
             Self::PredicateUnsupported { line } => write!(
                 f,
                 "rules:{line}: `#` predicates are not supported in match queries; constrain with \

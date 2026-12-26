@@ -10,11 +10,11 @@
 use core::alloc::Allocator;
 use core::str;
 
+use blaze_digest::Blake3;
 use blaze_int::Int;
 use blaze_own::{Alloc, Erased, String, cap};
 use blaze_sql::desc::Storage;
 use blaze_sql::schema::{Schema, Table};
-use blaze_digest::Blake3;
 use blaze_storage::{BLOCK_SIZE, Block4K, BlockDriver};
 
 use crate::bytes::{copy_into, page_tag, read_u64_or_zero};
@@ -79,7 +79,9 @@ impl<A: Allocator> Drop for CatalogTable<A> {
     #[blaze::consumes]
     fn drop(&mut self) {
         let heap = Erased::new(self.name.allocator());
-        with alloc = heap.handle() { self.columns.clear_and_free(); }
+        with alloc = heap.handle() {
+            self.columns.clear_and_free();
+        }
     }
 }
 
@@ -93,10 +95,14 @@ impl<A: Allocator + Copy> CatalogTable<A> {
             pk_col_index: self.pk_col_index,
         };
         let heap = Erased::new(alloc);
-        with alloc = heap.handle() { table.columns.reserve_exact(self.columns.len()); }
+        with alloc = heap.handle() {
+            table.columns.reserve_exact(self.columns.len());
+        }
         for c in self.columns.as_slice() {
             let column = c.clone_in(alloc);
-            with alloc = heap.handle() { table.columns.push(column); }
+            with alloc = heap.handle() {
+                table.columns.push(column);
+            }
         }
         table
     }
@@ -104,11 +110,7 @@ impl<A: Allocator + Copy> CatalogTable<A> {
     /// Finds a column by ASCII case-insensitive name, returning `(column_index, &CatalogColumn)`.
     #[must_use]
     pub fn find_column(&self, name: &str) -> Option<(usize, &CatalogColumn<A>)> {
-        self.columns
-            .as_slice()
-            .iter()
-            .enumerate()
-            .find(|(_, c)| c.name.as_str().eq_ignore_ascii_case(name))
+        self.columns.as_slice().iter().enumerate().find(|(_, c)| c.name.as_str().eq_ignore_ascii_case(name))
     }
 }
 
@@ -221,20 +223,12 @@ impl<A: Allocator + Copy> Catalog<A> {
     /// Finds a table index and reference by ASCII case-insensitive name.
     #[must_use]
     pub fn find_table(&self, name: &str) -> Option<(usize, &CatalogTable<A>)> {
-        self.tables
-            .as_slice()
-            .iter()
-            .enumerate()
-            .find(|(_, t)| t.name.as_str().eq_ignore_ascii_case(name))
+        self.tables.as_slice().iter().enumerate().find(|(_, t)| t.name.as_str().eq_ignore_ascii_case(name))
     }
 
     /// Finds a mutable table reference by ASCII case-insensitive name.
     pub fn find_table_mut(&mut self, name: &str) -> Option<(usize, &mut CatalogTable<A>)> {
-        self.tables
-            .as_mut_slice()
-            .iter_mut()
-            .enumerate()
-            .find(|(_, t)| t.name.as_str().eq_ignore_ascii_case(name))
+        self.tables.as_mut_slice().iter_mut().enumerate().find(|(_, t)| t.name.as_str().eq_ignore_ascii_case(name))
     }
 
     /// Registers a new table from a [`blaze_sql::schema::Table`].
@@ -250,7 +244,9 @@ impl<A: Allocator + Copy> Catalog<A> {
             pk_col_index: None,
         };
         let heap = Erased::new(alloc);
-        with alloc = heap.handle() { entry.columns.try_reserve_exact(table.columns.len())?; }
+        with alloc = heap.handle() {
+            entry.columns.try_reserve_exact(table.columns.len())?;
+        }
         for (i, col) in table.columns.iter().enumerate() {
             if col.primary_key {
                 if entry.pk_col_index.is_some() {
@@ -266,7 +262,9 @@ impl<A: Allocator + Copy> Catalog<A> {
                 nullable: col.nullable,
                 primary_key: col.primary_key,
             };
-            with alloc = heap.handle() { entry.columns.try_push(column)?; }
+            with alloc = heap.handle() {
+                entry.columns.try_push(column)?;
+            }
         }
         // Reject ambiguous lookups before create_schema loses its rollback point.
         with alloc = heap.handle() {
@@ -274,7 +272,9 @@ impl<A: Allocator + Copy> Catalog<A> {
         }
         let idx = self.tables.len();
         let owner = Erased::new(self.alloc);
-        with alloc = owner.handle() { self.tables.try_push(entry)?; }
+        with alloc = owner.handle() {
+            self.tables.try_push(entry)?;
+        }
         Ok(idx)
     }
 
@@ -299,12 +299,7 @@ impl<A: Allocator + Copy> Catalog<A> {
         unique: bool,
         alloc: A,
     ) -> Result<usize, DbError> {
-        if self
-            .indexes
-            .as_slice()
-            .iter()
-            .any(|ix| ix.name.as_str().eq_ignore_ascii_case(index_name))
-        {
+        if self.indexes.as_slice().iter().any(|ix| ix.name.as_str().eq_ignore_ascii_case(index_name)) {
             return Err(DbError::IndexAlreadyExists);
         }
         let (_, table) = self.find_table(table_name).ok_or(DbError::TableNotFound)?;
@@ -320,7 +315,9 @@ impl<A: Allocator + Copy> Catalog<A> {
             root_pba: PageRef::EMPTY,
         };
         let owner = Erased::new(self.alloc);
-        with alloc = owner.handle() { self.indexes.try_push(index)?; }
+        with alloc = owner.handle() {
+            self.indexes.try_push(index)?;
+        }
         Ok(idx)
     }
 
@@ -328,22 +325,14 @@ impl<A: Allocator + Copy> Catalog<A> {
     pub fn verify_schema(&self, schema: &Schema<'_>) -> Result<(), DbError> {
         for expected_table in schema.tables {
             let Some((_, actual_table)) = self.find_table(expected_table.name) else {
-                return Err(DbError::SchemaMismatch {
-                    reason: "table in Schema is missing from database catalog",
-                });
+                return Err(DbError::SchemaMismatch { reason: "table in Schema is missing from database catalog" });
             };
             if actual_table.columns.len() != expected_table.columns.len() {
-                return Err(DbError::SchemaMismatch {
-                    reason: "column count mismatch between Schema and catalog",
-                });
+                return Err(DbError::SchemaMismatch { reason: "column count mismatch between Schema and catalog" });
             }
-            for (exp_col, act_col) in
-                expected_table.columns.iter().zip(actual_table.columns.as_slice().iter())
-            {
+            for (exp_col, act_col) in expected_table.columns.iter().zip(actual_table.columns.as_slice().iter()) {
                 if !act_col.name.as_str().eq_ignore_ascii_case(exp_col.name) {
-                    return Err(DbError::SchemaMismatch {
-                        reason: "column name mismatch between Schema and catalog",
-                    });
+                    return Err(DbError::SchemaMismatch { reason: "column name mismatch between Schema and catalog" });
                 }
                 if act_col.storage != exp_col.storage {
                     return Err(DbError::SchemaMismatch {
@@ -378,11 +367,7 @@ impl<A: Allocator + Copy> Catalog<A> {
             for c in t.columns.as_slice() {
                 hasher.update(&c.name.len().widen_to::<u64>().to_le_bytes());
                 hasher.update(c.name.as_str().as_bytes());
-                hasher.update(&[
-                    storage_to_u8(c.storage),
-                    u8::from(c.nullable),
-                    u8::from(c.primary_key),
-                ]);
+                hasher.update(&[storage_to_u8(c.storage), u8::from(c.nullable), u8::from(c.primary_key)]);
             }
         }
         hasher.update(&self.indexes.len().widen_to::<u64>().to_le_bytes());
@@ -398,11 +383,7 @@ impl<A: Allocator + Copy> Catalog<A> {
     }
 
     /// Loads the catalog selected by the pager, including every authenticated continuation.
-    pub fn load<D: BlockDriver>(
-        pager: &mut Pager<D, A>,
-        root_pba: PageRef,
-        owner: A,
-    ) -> Result<Self, DbError> {
+    pub fn load<D: BlockDriver>(pager: &mut Pager<D, A>, root_pba: PageRef, owner: A) -> Result<Self, DbError> {
         let heap = Erased::new(owner);
         with alloc = heap.handle() {
             let mut stream = cap::Vec::new();
@@ -434,10 +415,8 @@ impl<A: Allocator + Copy> Catalog<A> {
 
     // Catalog fields are mutable. Apply the same routing invariants before
     // publication and after decoding, even for fields excluded from schema_hash.
-    fn validate_metadata(
-        &self,
-        mut verify_root: impl FnMut(PageRef) -> Result<(), DbError>,
-    ) -> Result<(), DbError> using alloc: Alloc<'_> {
+    fn validate_metadata(&self, mut verify_root: impl FnMut(PageRef) -> Result<(), DbError>) -> Result<(), DbError>
+    using alloc: Alloc<'_> {
         let tables = unique_names(self.tables.as_slice(), |t| t.name.as_str())?;
         for table in self.tables.as_slice() {
             if table.next_rowid < 1 {
@@ -458,14 +437,12 @@ impl<A: Allocator + Copy> Catalog<A> {
             let _indexes = unique_names(self.indexes.as_slice(), |ix| ix.name.as_str())?;
         }
         for ix in self.indexes.as_slice() {
-            let Ok(pos) = tables.as_slice()
-                .binary_search_by(|table| compare_names(table.name.as_str(), ix.table_name.as_str()))
+            let Ok(pos) =
+                tables.as_slice().binary_search_by(|table| compare_names(table.name.as_str(), ix.table_name.as_str()))
             else {
                 return Err(DbError::CorruptCatalog { reason: "unknown index table" });
             };
-            let table = tables.get(pos).ok_or(DbError::CorruptCatalog {
-                reason: "index table position out of range",
-            })?;
+            let table = tables.get(pos).ok_or(DbError::CorruptCatalog { reason: "index table position out of range" })?;
             if ix.column_index.widen_to::<usize>() >= table.columns.len() {
                 return Err(DbError::CorruptCatalog { reason: "index column out of bounds" });
             }
@@ -548,19 +525,15 @@ fn compare_names(left: &str, right: &str) -> core::cmp::Ordering {
 }
 
 // Bound work on untrusted counts without changing the persisted column order.
-fn unique_names<'a, T>(
-    items: &'a [T],
-    name: impl Fn(&T) -> &str,
-) -> Result<cap::Vec<&'a T>, DbError> using alloc: Alloc<'_> {
+fn unique_names<'a, T>(items: &'a [T], name: impl Fn(&T) -> &str) -> Result<cap::Vec<&'a T>, DbError>
+using alloc: Alloc<'_> {
     let mut sorted = cap::Vec::new();
     sorted.try_reserve_exact(items.len())?;
     for item in items {
         sorted.try_push(item)?;
     }
     sorted.as_mut_slice().sort_unstable_by(|a, b| compare_names(name(a), name(b)));
-    if sorted.as_slice().windows(2).any(|pair| {
-        matches!(pair, [a, b] if name(*a).eq_ignore_ascii_case(name(*b)))
-    }) {
+    if sorted.as_slice().windows(2).any(|pair| matches!(pair, [a, b] if name(*a).eq_ignore_ascii_case(name(*b)))) {
         return Err(DbError::CorruptCatalog { reason: "duplicate catalog name" });
     }
     Ok(sorted)
@@ -599,9 +572,8 @@ fn walk_catalog<D: BlockDriver, A: Allocator + Copy>(
     Ok(pages)
 }
 
-fn encode_catalog_stream<A: Allocator + Copy>(
-    catalog: &Catalog<A>,
-) -> Result<cap::Vec<u8>, DbError> using alloc: Alloc<'_> {
+fn encode_catalog_stream<A: Allocator + Copy>(catalog: &Catalog<A>) -> Result<cap::Vec<u8>, DbError>
+using alloc: Alloc<'_> {
     let mut out = cap::Vec::new();
     out.try_reserve_exact(256)?;
     out.try_extend_from_slice(&CAT_STREAM_MAGIC)?;
@@ -674,7 +646,9 @@ fn decode_catalog_stream<A: Allocator + Copy>(
 
     let heap = Erased::new(alloc);
     let mut catalog = Catalog::empty(alloc);
-    with alloc = heap.handle() { catalog.tables.try_reserve_exact(t_count)?; }
+    with alloc = heap.handle() {
+        catalog.tables.try_reserve_exact(t_count)?;
+    }
     for _ in 0..t_count {
         tail_min -= TABLE_MIN;
         // Leave enough room for later tables and indexes, including when
@@ -684,9 +658,7 @@ fn decode_catalog_stream<A: Allocator + Copy>(
         let root_pba = read_tree_root(bytes, &mut cursor, catalog_txg)?;
         let next_rowid = i64::from_le_bytes(read_u64_le(bytes, cursor)?.to_le_bytes());
         cursor += 8;
-        let has_pk = *bytes
-            .get(cursor)
-            .ok_or(DbError::CorruptCatalog { reason: "truncated pk flag" })?;
+        let has_pk = *bytes.get(cursor).ok_or(DbError::CorruptCatalog { reason: "truncated pk flag" })?;
         cursor += 1;
         let pk_idx_raw = read_u32_le(bytes, cursor)?;
         cursor += 4;
@@ -700,59 +672,57 @@ fn decode_catalog_stream<A: Allocator + Copy>(
         cursor += 4;
         // Minimum encoded column is 7 bytes (4 name len + 3 flags).
         if col_count > bytes.len().saturating_sub(cursor) / 7 {
-            return Err(DbError::CorruptCatalog {
-                reason: "column count exceeds remaining catalog bytes",
-            });
+            return Err(DbError::CorruptCatalog { reason: "column count exceeds remaining catalog bytes" });
         }
-        let mut table = CatalogTable {
-            name,
-            columns: cap::Vec::new(),
-            root_pba,
-            next_rowid,
-            pk_col_index,
-        };
-        with alloc = heap.handle() { table.columns.try_reserve_exact(col_count)?; }
+        let mut table = CatalogTable { name, columns: cap::Vec::new(), root_pba, next_rowid, pk_col_index };
+        with alloc = heap.handle() {
+            table.columns.try_reserve_exact(col_count)?;
+        }
         for _ in 0..col_count {
             let col_name = read_str(bytes, &mut cursor, alloc)?;
-            let storage_byte = *bytes
-                .get(cursor)
-                .ok_or(DbError::CorruptCatalog { reason: "truncated storage tag" })?;
-            let nullable_byte = *bytes
-                .get(cursor + 1)
-                .ok_or(DbError::CorruptCatalog { reason: "truncated nullable flag" })?;
-            let pk_byte = *bytes
-                .get(cursor + 2)
-                .ok_or(DbError::CorruptCatalog { reason: "truncated primary_key flag" })?;
+            let storage_byte = *bytes.get(cursor).ok_or(DbError::CorruptCatalog { reason: "truncated storage tag" })?;
+            let nullable_byte =
+                *bytes.get(cursor + 1).ok_or(DbError::CorruptCatalog { reason: "truncated nullable flag" })?;
+            let pk_byte =
+                *bytes.get(cursor + 2).ok_or(DbError::CorruptCatalog { reason: "truncated primary_key flag" })?;
             cursor += 3;
             let storage = storage_from_u8(storage_byte)?;
             let nullable = byte_to_bool(nullable_byte)?;
             let primary_key = byte_to_bool(pk_byte)?;
             let column = CatalogColumn { name: col_name, storage, nullable, primary_key };
-            with alloc = heap.handle() { table.columns.try_push(column)?; }
+            with alloc = heap.handle() {
+                table.columns.try_push(column)?;
+            }
         }
-        with alloc = heap.handle() { catalog.tables.try_push(table)?; }
+        with alloc = heap.handle() {
+            catalog.tables.try_push(table)?;
+        }
     }
 
-    with alloc = heap.handle() { catalog.indexes.try_reserve_exact(i_count)?; }
+    with alloc = heap.handle() {
+        catalog.indexes.try_reserve_exact(i_count)?;
+    }
     for _ in 0..i_count {
         let name = read_str(bytes, &mut cursor, alloc)?;
         let table_name = read_str(bytes, &mut cursor, alloc)?;
         let column_index = read_u32_le(bytes, cursor)?;
         cursor += 4;
-        let unique_byte = *bytes
-            .get(cursor)
-            .ok_or(DbError::CorruptCatalog { reason: "truncated unique flag" })?;
+        let unique_byte = *bytes.get(cursor).ok_or(DbError::CorruptCatalog { reason: "truncated unique flag" })?;
         cursor += 1;
         let unique = byte_to_bool(unique_byte)?;
         let root_pba = read_tree_root(bytes, &mut cursor, catalog_txg)?;
         let index = CatalogIndex { name, table_name, column_index, unique, root_pba };
-        with alloc = heap.handle() { catalog.indexes.try_push(index)?; }
+        with alloc = heap.handle() {
+            catalog.indexes.try_push(index)?;
+        }
     }
 
     if cursor != bytes.len() {
         return Err(DbError::CorruptCatalog { reason: "trailing bytes in catalog stream" });
     }
-    with alloc = heap.handle() { catalog.validate_metadata(verify_root)?; }
+    with alloc = heap.handle() {
+        catalog.validate_metadata(verify_root)?;
+    }
     Ok(catalog)
 }
 
@@ -765,12 +735,7 @@ fn read_tree_root(bytes: &[u8], cursor: &mut usize, catalog_txg: u64) -> Result<
     Ok(root)
 }
 
-fn encode_catalog_page(
-    pba: u64,
-    next: PageRef,
-    txg: u64,
-    chunk: &[u8],
-) -> (PageRef, Block4K) {
+fn encode_catalog_page(pba: u64, next: PageRef, txg: u64, chunk: &[u8]) -> (PageRef, Block4K) {
     let mut block = Block4K::ZERO;
     let raw = block.as_bytes_mut();
     copy_into(raw, 0, &CATALOG_PAGE_MAGIC);
@@ -798,10 +763,7 @@ struct VerifiedCatalogPage<'a> {
     chunk: &'a [u8],
 }
 
-fn verify_catalog_page(
-    expected_pba: u64,
-    block: &Block4K,
-) -> Result<VerifiedCatalogPage<'_>, DbError> {
+fn verify_catalog_page(expected_pba: u64, block: &Block4K) -> Result<VerifiedCatalogPage<'_>, DbError> {
     let raw = block.as_bytes();
     if raw.get(0..8).unwrap_or(&[]) != CATALOG_PAGE_MAGIC {
         return Err(DbError::CorruptPage { page: expected_pba, reason: "invalid catalog magic" });
@@ -812,10 +774,7 @@ fn verify_catalog_page(
     let stored_tag = read_u64_or_zero(raw, 24);
     let trailer_tag = read_u64_or_zero(raw, 4088);
     if stored_tag != trailer_tag {
-        return Err(DbError::CorruptPage {
-            page: expected_pba,
-            reason: "torn catalog checksum mirror",
-        });
+        return Err(DbError::CorruptPage { page: expected_pba, reason: "torn catalog checksum mirror" });
     }
     let actual_tag = page_tag(
         CATALOG_HASH_DOMAIN,
@@ -823,27 +782,16 @@ fn verify_catalog_page(
         raw.get(32..CAT_HEADER_LEN + CAT_CHUNK_CAP).unwrap_or(&[]),
     );
     if stored_tag != actual_tag {
-        return Err(DbError::CorruptPage {
-            page: expected_pba,
-            reason: "catalog BLAKE3 checksum mismatch",
-        });
+        return Err(DbError::CorruptPage { page: expected_pba, reason: "catalog BLAKE3 checksum mismatch" });
     }
     let next = PageRef::decode(raw.get(32..CAT_LENGTH_OFFSET).unwrap_or(&[]))?;
     let chunk_len = read_u32_le(raw, CAT_LENGTH_OFFSET)?.widen_to::<usize>();
-    if chunk_len == 0 || chunk_len > CAT_CHUNK_CAP
-        || (next != PageRef::EMPTY && chunk_len != CAT_CHUNK_CAP)
-    {
-        return Err(DbError::CorruptPage {
-            page: expected_pba,
-            reason: "catalog chunk length out of bounds",
-        });
+    if chunk_len == 0 || chunk_len > CAT_CHUNK_CAP || (next != PageRef::EMPTY && chunk_len != CAT_CHUNK_CAP) {
+        return Err(DbError::CorruptPage { page: expected_pba, reason: "catalog chunk length out of bounds" });
     }
     let payload = raw
         .get(CAT_HEADER_LEN..BLOCK_SIZE - CAT_TRAILER_LEN)
-        .ok_or(DbError::CorruptPage {
-            page: expected_pba,
-            reason: "catalog chunk slice out of bounds",
-        })?;
+        .ok_or(DbError::CorruptPage { page: expected_pba, reason: "catalog chunk slice out of bounds" })?;
     // The range above has exactly CAT_CHUNK_CAP bytes, checked against chunk_len.
     let (chunk, padding) = payload.split_at(chunk_len);
     if padding.iter().any(|&b| b != 0) {
@@ -888,47 +836,38 @@ fn write_str(out: &mut cap::Vec<u8>, s: &str) -> Result<(), DbError> using alloc
     Ok(())
 }
 
-fn read_str<A: Allocator + Copy>(
-    bytes: &[u8],
-    cursor: &mut usize,
-    alloc: A,
-) -> Result<String<A>, DbError> {
+fn read_str<A: Allocator + Copy>(bytes: &[u8], cursor: &mut usize, alloc: A) -> Result<String<A>, DbError> {
     let len = read_u32_le(bytes, *cursor)?.widen_to::<usize>();
     *cursor += 4;
-    let end = cursor
-        .checked_add(len)
-        .ok_or(DbError::CorruptCatalog { reason: "string length overflow" })?;
-    let slice = bytes
-        .get(*cursor..end)
-        .ok_or(DbError::CorruptCatalog { reason: "truncated catalog string" })?;
+    let end = cursor.checked_add(len).ok_or(DbError::CorruptCatalog { reason: "string length overflow" })?;
+    let slice = bytes.get(*cursor..end).ok_or(DbError::CorruptCatalog { reason: "truncated catalog string" })?;
     *cursor = end;
-    let s = str::from_utf8(slice)
-        .map_err(|source| DbError::InvalidUtf8 { field: "catalog string", source })?;
+    let s = str::from_utf8(slice).map_err(|source| DbError::InvalidUtf8 { field: "catalog string", source })?;
     Ok(String::try_from_str_in(s, alloc)?)
 }
 
 fn read_u32_le(src: &[u8], off: usize) -> Result<u32, DbError> {
-    let arr = src.get(off..).and_then(|s| s.first_chunk::<4>())
-        .ok_or(DbError::CorruptCatalog { reason: "truncated u32" })?;
+    let arr =
+        src.get(off..).and_then(|s| s.first_chunk::<4>()).ok_or(DbError::CorruptCatalog { reason: "truncated u32" })?;
     Ok(u32::from_le_bytes(*arr))
 }
 
 fn read_u64_le(src: &[u8], off: usize) -> Result<u64, DbError> {
-    let arr = src.get(off..).and_then(|s| s.first_chunk::<8>())
-        .ok_or(DbError::CorruptCatalog { reason: "truncated u64" })?;
+    let arr =
+        src.get(off..).and_then(|s| s.first_chunk::<8>()).ok_or(DbError::CorruptCatalog { reason: "truncated u64" })?;
     Ok(u64::from_le_bytes(*arr))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CATALOG_HASH_DOMAIN, CAT_HEADER_LEN, Catalog, copy_into, decode_catalog_stream, page_tag,
-        encode_catalog_page, encode_catalog_stream, verify_catalog_page,
+        CAT_HEADER_LEN, CATALOG_HASH_DOMAIN, Catalog, copy_into, decode_catalog_stream, encode_catalog_page,
+        encode_catalog_stream, page_tag, verify_catalog_page,
     };
+    use crate::{DbError, PageRef, Pager, must_ok};
     use blaze_own::{Erased, String, testing::TestHeap};
     use blaze_sql::desc::Storage;
     use blaze_sql::schema::{Column, Schema, Table};
-    use crate::{DbError, PageRef, Pager, must_ok};
 
     #[test]
     fn ambiguous_columns_roll_back_schema_registration() {
@@ -936,8 +875,11 @@ mod tests {
         let existing = Table { name: "existing", columns: &[] };
         must_ok(cat.create_table(&existing, TestHeap), "create table");
         let column = Column {
-            name: "id", storage: Storage::Integer, rust: Storage::Integer.plain(),
-            nullable: false, primary_key: false,
+            name: "id",
+            storage: Storage::Integer,
+            rust: Storage::Integer.plain(),
+            nullable: false,
+            primary_key: false,
         };
         let good = Table { name: "good", columns: &[column] };
         let bad = Table { name: "bad", columns: &[column, Column { name: "ID", ..column }] };
@@ -960,15 +902,16 @@ mod tests {
             let mut stream = must_ok(encode_catalog_stream(&cat), "encode catalog stream");
             let first_column_count = 14 + 4 + 1 + PageRef::LEN + 8 + 5;
             stream[first_column_count] = 1;
-            assert!(matches!(decode_catalog_stream(stream.as_slice(), 1, TestHeap, |_| Ok(())),
-                Err(DbError::CorruptCatalog { reason: "column count exceeds remaining catalog bytes" })));
+            assert!(matches!(
+                decode_catalog_stream(stream.as_slice(), 1, TestHeap, |_| Ok(())),
+                Err(DbError::CorruptCatalog { reason: "column count exceeds remaining catalog bytes" })
+            ));
         }
     }
 
     #[test]
     fn catalog_refuses_tree_roots_on_metadata_or_free_pages() {
-        let mut pager =
-            must_ok(Pager::format(blaze_storage::SimBlockVol::<8, 8>::new(), TestHeap), "format");
+        let mut pager = must_ok(Pager::format(blaze_storage::SimBlockVol::<8, 8>::new(), TestHeap), "format");
         let mut cat = Catalog::empty(TestHeap);
         must_ok(cat.create_table(&Table { name: "t", columns: &[] }, TestHeap), "create table");
         for target in [0, 1, 2] {
@@ -1000,8 +943,10 @@ mod tests {
         with alloc = heap.handle() {
             let mut stream = must_ok(encode_catalog_stream(&cat), "encode catalog stream");
             stream[10] = 1;
-            assert!(matches!(decode_catalog_stream(stream.as_slice(), 1, TestHeap, |_| Ok(())),
-                Err(DbError::CorruptCatalog { reason: "index count exceeds remaining catalog bytes" })));
+            assert!(matches!(
+                decode_catalog_stream(stream.as_slice(), 1, TestHeap, |_| Ok(())),
+                Err(DbError::CorruptCatalog { reason: "index count exceeds remaining catalog bytes" })
+            ));
         }
     }
 
@@ -1013,8 +958,10 @@ mod tests {
         let tag = page_tag(CATALOG_HASH_DOMAIN, &raw[..24], &raw[32..4080]);
         copy_into(raw, 24, &tag.to_le_bytes());
         copy_into(raw, 4088, &tag.to_le_bytes());
-        assert!(matches!(verify_catalog_page(3, &page),
-            Err(DbError::CorruptPage { reason: "nonzero catalog padding", .. })));
+        assert!(matches!(
+            verify_catalog_page(3, &page),
+            Err(DbError::CorruptPage { reason: "nonzero catalog padding", .. })
+        ));
 
         let mut cat = Catalog::empty(TestHeap);
         must_ok(cat.create_table(&Table { name: "t", columns: &[] }, TestHeap), "create table");
@@ -1023,8 +970,10 @@ mod tests {
             let mut stream = must_ok(encode_catalog_stream(&cat), "encode catalog stream");
             let unused_index = 14 + 4 + 1 + PageRef::LEN + 8 + 1;
             stream[unused_index] = 1;
-            assert!(matches!(decode_catalog_stream(stream.as_slice(), 1, TestHeap, |_| Ok(())),
-                Err(DbError::CorruptCatalog { reason: "nonzero absent primary key index" })));
+            assert!(matches!(
+                decode_catalog_stream(stream.as_slice(), 1, TestHeap, |_| Ok(())),
+                Err(DbError::CorruptCatalog { reason: "nonzero absent primary key index" })
+            ));
         }
     }
 
@@ -1032,8 +981,11 @@ mod tests {
     fn catalog_refuses_ambiguous_names_and_inconsistent_routing() {
         let mut cat = Catalog::empty(TestHeap);
         let column = Column {
-            name: "id", storage: Storage::Integer, rust: Storage::Integer.plain(),
-            nullable: false, primary_key: true,
+            name: "id",
+            storage: Storage::Integer,
+            rust: Storage::Integer.plain(),
+            nullable: false,
+            primary_key: true,
         };
         must_ok(cat.create_table(&Table { name: "t", columns: &[column] }, TestHeap), "create table");
         must_ok(cat.create_index("ix", "T", "ID", false, TestHeap), "create index");

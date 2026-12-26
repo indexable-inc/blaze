@@ -455,12 +455,7 @@ impl<'b> Plan<'b> {
         if sum != u64::from(shape.given_values) {
             return Err(BoardError::GivenSum { said: shape.given_values, sum });
         }
-        Ok(Plan {
-            lengths,
-            values: byte_range(front, shape.values_at(), end)?,
-            tapes: shape.given_tapes,
-            longest,
-        })
+        Ok(Plan { lengths, values: byte_range(front, shape.values_at(), end)?, tapes: shape.given_tapes, longest })
     }
 
     /// How many tapes the plan gives.
@@ -599,9 +594,8 @@ impl<'b> CaseRecord<'b> {
     /// Each span's `(start, end)`, positions in `values`.
     #[blaze::may(alloc, block)]
     pub fn spans(&self) -> impl Iterator<Item = (u32, u32)> + 'b {
-        words(self.spans).map(|[a, b, c, d, e, f, g, h]| {
-            (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))
-        })
+        words(self.spans)
+            .map(|[a, b, c, d, e, f, g, h]| (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h])))
     }
 }
 
@@ -802,7 +796,11 @@ fn progress<'b>(shape: &Shape, board: &'b [u8], opens_torn: bool) -> Result<Prog
     }
     if state == STATE_FRESH {
         if case != 0 {
-            return Err(BoardError::Bound { what: "the case of a board with none started", value: u64::from(case), bound: 0 });
+            return Err(BoardError::Bound {
+                what: "the case of a board with none started",
+                value: u64::from(case),
+                bound: 0,
+            });
         }
         if check == 0 {
             let progress = byte_range(board, PROGRESS_AT, PLAN_AT)?;
@@ -896,11 +894,7 @@ fn failed_end<'b>(shape: &Shape, board: &'b [u8], origin: u8) -> Result<End<'b>,
     let spans_len = le32(board, RECORD_SPANS)?;
     for (what, value) in [("a record's values", record_len), ("a record's spans", spans_len)] {
         if value > shape.record_cap {
-            return Err(BoardError::Bound {
-                what,
-                value: u64::from(value),
-                bound: u64::from(shape.record_cap),
-            });
+            return Err(BoardError::Bound { what, value: u64::from(value), bound: u64::from(shape.record_cap) });
         }
     }
     let values = byte_range(board, shape.record_at(), shape.record_at() + 8 * at(record_len))?;
@@ -916,12 +910,7 @@ fn failed_end<'b>(shape: &Shape, board: &'b [u8], origin: u8) -> Result<End<'b>,
         }
     }
     let (text, text_cut) = text(shape, board)?;
-    Ok(End::Failed {
-        origin,
-        record: CaseRecord { values, spans, cut: cuts & CUT_RECORD != 0 },
-        text,
-        text_cut,
-    })
+    Ok(End::Failed { origin, record: CaseRecord { values, spans, cut: cuts & CUT_RECORD != 0 }, text, text_cut })
 }
 
 /// The text area's text and whether it was cut, its length checked and its bytes UTF-8.
@@ -929,11 +918,7 @@ fn failed_end<'b>(shape: &Shape, board: &'b [u8], origin: u8) -> Result<End<'b>,
 fn text<'b>(shape: &Shape, board: &'b [u8]) -> Result<(&'b str, bool), BoardError> {
     let len = le32(board, TEXT_LEN)?;
     if at(len) > TEXT_CAP {
-        return Err(BoardError::Bound {
-            what: "a text",
-            value: u64::from(len),
-            bound: u64::from(TEXT_CAP_WORD),
-        });
+        return Err(BoardError::Bound { what: "a text", value: u64::from(len), bound: u64::from(TEXT_CAP_WORD) });
     }
     let bytes = byte_range(board, shape.text_at(), shape.text_at() + at(len))?;
     let Ok(text) = core::str::from_utf8(bytes) else { return Err(BoardError::NotText) };
@@ -1081,11 +1066,7 @@ impl<P: Page> Writer<P> {
             return Err(BoardError::Bound { what: "the running case (from 1)", value: 0, bound: 1 });
         }
         let Ok(prefix_len) = capped("a case's prefix", prefix.len(), self.shape.record_cap) else {
-            return Err(BoardError::GivenTooLong {
-                tape: case,
-                len: u64_of(prefix.len()),
-                cap: self.shape.record_cap,
-            });
+            return Err(BoardError::GivenTooLong { tape: case, len: u64_of(prefix.len()), cap: self.shape.record_cap });
         };
         #[cfg(test)]
         let tail = match (self.plant, tail) {
@@ -1307,24 +1288,34 @@ impl fmt::Display for BoardError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("the case board (test.md, \"The case board\") is refused: ")?;
         match self {
-            BoardError::Short { len, need } => write!(f, "{len} bytes, where it needs {need}: a cut board is never read"),
+            BoardError::Short { len, need } => {
+                write!(f, "{len} bytes, where it needs {need}: a cut board is never read")
+            }
             BoardError::Foreign { magic: [a, b, c, d] } => {
                 write!(f, "it starts with bytes {a} {b} {c} {d}, not `BZSB`: not a case board")
             }
             BoardError::Version { found } => write!(f, "version {found}, where this blaze-sim reads {VERSION} alone"),
             BoardError::Reserved { at } => write!(f, "byte {at}, which the form keeps zero, is not"),
-            BoardError::Misshapen { said, shape } => write!(f, "its header says {said} bytes and its counts give {shape}"),
+            BoardError::Misshapen { said, shape } => {
+                write!(f, "its header says {said} bytes and its counts give {shape}")
+            }
             BoardError::OverCap { what, value, cap } => write!(f, "{what}: {value}, over the cap of {cap}"),
-            BoardError::GivenTooLong { tape, len, cap } => write!(f, "tape {tape} has {len} values, over the record capacity of {cap}"),
-            BoardError::GivenSum { said, sum } => write!(f, "the header says {said} given values and the tapes' lengths add up to {sum}"),
+            BoardError::GivenTooLong { tape, len, cap } => {
+                write!(f, "tape {tape} has {len} values, over the record capacity of {cap}")
+            }
+            BoardError::GivenSum { said, sum } => {
+                write!(f, "the header says {said} given values and the tapes' lengths add up to {sum}")
+            }
             BoardError::Tag { what, value } => write!(f, "{what}: tag {value} has no meaning in version {VERSION}"),
             BoardError::Torn { case, state } => write!(f, "torn: the child ended {state} for case {case}"),
             BoardError::Bound { what, value, bound } => write!(f, "{what}: {value}, out of its bound {bound}"),
             BoardError::NotText => f.write_str("its text area is not UTF-8"),
-            BoardError::PanicReturned => f.write_str("a failure with a panic's origin was returned: on a board a panic ends the child"),
-            BoardError::NotAFunction => f.write_str(
-                "a search with no shrink runs said \"not a function\", which only a final run says",
-            ),
+            BoardError::PanicReturned => {
+                f.write_str("a failure with a panic's origin was returned: on a board a panic ends the child")
+            }
+            BoardError::NotAFunction => {
+                f.write_str("a search with no shrink runs said \"not a function\", which only a final run says")
+            }
             BoardError::Coverage { given, shape } => write!(f, "{given} coverage bytes for a board of {shape}"),
             BoardError::Page(error) => write!(f, "{error}"),
         }

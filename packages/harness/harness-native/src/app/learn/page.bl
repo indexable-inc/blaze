@@ -17,7 +17,9 @@ fn page_url(config: &crate::config::Config) -> Result<String, String> {
     let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../web/dist/index.html");
     match std::fs::canonicalize(built) {
         Ok(p) => Ok(super::super::browser::file_url(&p.to_string_lossy())),
-        Err(e) => Err(format!("cannot resolve the app's page {built} ({e}): cd packages/harness/web && bun install && bun run build")),
+        Err(e) => Err(format!(
+            "cannot resolve the app's page {built} ({e}): cd packages/harness/web && bun install && bun run build"
+        )),
     }
 }
 
@@ -72,24 +74,29 @@ fn step(l: &Learn, run: &Run) -> Value {
     let a = l.saved.a;
     let Some(s) = run.view() else { return value!(in a; {"kind": "start", "note": "", "continue": []}) };
     let course = l.course(run.course_id());
-    let lesson = run.lesson_id().and_then(|id| course.and_then(|c| c.lesson(id))).map_or("Review", |x| x.title.as_str());
+    let lesson =
+        run.lesson_id().and_then(|id| course.and_then(|c| c.lesson(id))).map_or("Review", |x| x.title.as_str());
     // A fn, not a closure: its result borrows its argument, which a closure's inferred return type cannot name
     // (rustc refuses the closure form too).
     fn words(v: &[crate::proto::Str]) -> Vec<&str> {
         v.iter().map(|w| w.as_str()).collect::<Vec<&str>>() // alloc: one step's options, for its JSON
     }
     let (shown, answer) = match s.step {
-        Step::Read { title, body, code } => {
-            (value!(in a; {"kind": "read", "title": title.as_str(), "body": body.as_str(), "code": code.as_str()}), String::new())
-        }
+        Step::Read { title, body, code } => (
+            value!(in a; {"kind": "read", "title": title.as_str(), "body": body.as_str(), "code": code.as_str()}),
+            String::new(),
+        ),
         Step::Choice { prompt, code, options, answer, .. } => (
             value!(in a; {"kind": "choice", "prompt": prompt.as_str(), "code": code.as_str(), "options": words(options.as_slice())}),
             options.get(*answer).map(|o| o.as_str().to_owned()).unwrap_or_default(),
         ),
-        Step::Fill { prompt, answer, .. } => (value!(in a; {"kind": "fill", "prompt": prompt.as_str()}), answer.as_str().to_owned()),
-        Step::Order { prompt, items, .. } => {
-            (value!(in a; {"kind": "order", "prompt": prompt.as_str(), "items": words(items.as_slice())}), words(items.as_slice()).join(" \u{2192} "))
+        Step::Fill { prompt, answer, .. } => {
+            (value!(in a; {"kind": "fill", "prompt": prompt.as_str()}), answer.as_str().to_owned())
         }
+        Step::Order { prompt, items, .. } => (
+            value!(in a; {"kind": "order", "prompt": prompt.as_str(), "items": words(items.as_slice())}),
+            words(items.as_slice()).join(" \u{2192} "),
+        ),
     };
     let mark = s.mark.map(|m| value!(in a; {"right": (m == Mark::Right), "answer": answer, "why": s.step.why()}));
     value!(in a; {"kind": "step", "course": course.map_or("", |c| c.title.as_str()), "lesson": lesson,
@@ -176,7 +183,9 @@ impl App {
             }
             match blaze_json::from_slice_in::<Up, H>(msg.as_bytes(), blaze_json::Limits::SHIPPED, self.shared) {
                 Ok(up) => self.learn_up(up),
-                Err(e) => eprintln!("harness-native: learn: the page sent {msg:?}, which is not a message of web/README.md: {e}"),
+                Err(e) => eprintln!(
+                    "harness-native: learn: the page sent {msg:?}, which is not a message of web/README.md: {e}"
+                ),
             }
         }
         if pane_focused {
@@ -213,17 +222,27 @@ impl App {
             Up::Type { text } => self.learn_input(Input::Type(&text)),
             Up::Order { order } => {
                 // The new order as moves: each place in turn takes the item the page put there.
-                let now = self.learn.borrow().run.as_ref().and_then(|r| r.view().map(|v| v.order.to_vec())).unwrap_or_default();
+                let now = self
+                    .learn
+                    .borrow()
+                    .run
+                    .as_ref()
+                    .and_then(|r| r.view().map(|v| v.order.to_vec()))
+                    .unwrap_or_default();
                 // Reject malformed orders before applying even the first move.
                 let mut seen = vec![false; now.len()];
-                if order.len() != now.len() || order.iter().any(|&i| seen.get_mut(i).map_or(true, |slot| core::mem::replace(slot, true))) {
+                if order.len() != now.len()
+                    || order.iter().any(|&i| seen.get_mut(i).map_or(true, |slot| core::mem::replace(slot, true)))
+                {
                     eprintln!("harness-native: learn: the page's order {order:?} is not a permutation of {now:?}");
                     return;
                 }
                 let mut now = now;
                 for (to, want) in order.iter().enumerate() {
                     let Some(from) = now.iter().position(|x| x == want) else {
-                        eprintln!("harness-native: learn: the page's order {order:?} names item {want}, not in {now:?}");
+                        eprintln!(
+                            "harness-native: learn: the page's order {order:?} names item {want}, not in {now:?}"
+                        );
                         return;
                     };
                     if from != to {

@@ -40,7 +40,10 @@ impl Cpu {
     /// after thread migration. This includes OS support for saving YMM state, as
     /// checked by `is_x86_feature_detected!("avx2")`.
     #[cfg(target_arch = "x86_64")]
-    #[expect(blaze::forbid_unsafe_by_default, reason = "The caller guarantees AVX2 and OS support for every use of this Cpu")]
+    #[expect(
+        blaze::forbid_unsafe_by_default,
+        reason = "The caller guarantees AVX2 and OS support for every use of this Cpu"
+    )]
     // SAFETY: only the caller can establish this machine-wide guarantee in no_std.
     pub const unsafe fn avx2_unchecked() -> Cpu {
         // SAFETY: this function's caller promised the CPU has AVX2, which is `Avx2`'s contract.

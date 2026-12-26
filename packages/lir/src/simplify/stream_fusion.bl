@@ -25,16 +25,13 @@
 
 use core::alloc::Allocator;
 
-
 use super::{
-    SimplifyError,
+    SimplifyError, at,
     dce::{
-        EmitVal, Item, NONE, ValFixup, apply_val_fixups, coalesce_cfg, copy_remapped_with_fixups,
-        dead, each, for_each_operand_use, for_each_use, push_emit_val,
-        push_inst_at, push_unary_emit,
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, coalesce_cfg, copy_remapped_with_fixups, dead, each,
+        for_each_operand_use, for_each_use, push_emit_val, push_inst_at, push_unary_emit,
     },
-    propagate,
-    at, set_at, to_idx, to_u32,
+    propagate, set_at, to_idx, to_u32,
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
@@ -113,11 +110,7 @@ fn match_bool_tag(view: &View<'_>, tag_inst: u32) -> Option<(u32, u128, u128)> {
     }
     if view.op(ti) == Op::Zext {
         let src = at(view.data, ti);
-        if Ty(at(view.tys, to_idx(src))) == Ty::I1 {
-            Some((src, 1, 0))
-        } else {
-            None
-        }
+        if Ty(at(view.tys, to_idx(src))) == Ty::I1 { Some((src, 1, 0)) } else { None }
     } else if view.op(ti) == Op::Select {
         let start = to_idx(at(view.data, ti));
         let cond = *view.extra.get(start)?;
@@ -149,8 +142,7 @@ fn match_bool_not(view: &View<'_>, val: u32) -> Option<u32> {
         let b = *view.extra.get(start.checked_add(1)?)?;
         if const_int(view, to_idx(b)) == Some(1) && Ty(at(view.tys, to_idx(a))) == Ty::I1 {
             Some(a)
-        } else if const_int(view, to_idx(a)) == Some(1) && Ty(at(view.tys, to_idx(b))) == Ty::I1
-        {
+        } else if const_int(view, to_idx(a)) == Some(1) && Ty(at(view.tys, to_idx(b))) == Ty::I1 {
             Some(b)
         } else {
             None
@@ -301,10 +293,9 @@ fn fold_option_tags_and_branches<A: Allocator + Copy>(
     let mut stable = |v: u32| {
         let i = to_idx(v);
         let op = view.op(i);
-        strict_op(op) || op == Op::Freeze || at(
-            defined.get_or_insert_with(|| known_defined(&view, |_| false, wave_alloc)),
-            i,
-        )
+        strict_op(op)
+            || op == Op::Freeze
+            || at(defined.get_or_insert_with(|| known_defined(&view, |_| false, wave_alloc)), i)
     };
 
     for inst in 0..len {
@@ -320,9 +311,7 @@ fn fold_option_tags_and_branches<A: Allocator + Copy>(
             if !matches!(cc, IntCond::Eq | IntCond::Ne) {
                 continue;
             }
-            let (Some(&lhs), Some(&rhs)) =
-                (view.extra.get(start + 1), view.extra.get(start + 2))
-            else {
+            let (Some(&lhs), Some(&rhs)) = (view.extra.get(start + 1), view.extra.get(start + 2)) else {
                 continue;
             };
             let matched = if let Some(k) = const_int(&view, to_idx(rhs)) {
@@ -360,28 +349,15 @@ fn fold_option_tags_and_branches<A: Allocator + Copy>(
             if !stable(cond) {
                 continue;
             }
-            let (
-                Some((t_blk, t_args_start, t_argc)),
-                Some((f_blk, f_args_start, f_argc)),
-            ) = (
-                resolve_switch_target(&view, inst, kt),
-                resolve_switch_target(&view, inst, kf),
-            )
+            let (Some((t_blk, t_args_start, t_argc)), Some((f_blk, f_args_start, f_argc))) =
+                (resolve_switch_target(&view, inst, kt), resolve_switch_target(&view, inst, kf))
             else {
                 continue;
             };
             set_at(
                 &mut rewrites,
                 inst,
-                TagRewrite::SwitchToBr {
-                    cond,
-                    t_blk,
-                    t_args_start,
-                    t_argc,
-                    f_blk,
-                    f_args_start,
-                    f_argc,
-                },
+                TagRewrite::SwitchToBr { cond, t_blk, t_args_start, t_argc, f_blk, f_args_start, f_argc },
             );
             tag_folds = tag_folds.saturating_add(1);
         } else if op == Op::Br {
@@ -423,8 +399,7 @@ fn fold_option_tags_and_branches<A: Allocator + Copy>(
             let rw = rewrites.get(inst).copied().unwrap_or(TagRewrite::None);
             match rw {
                 TagRewrite::None => {
-                    let mapped =
-                        copy_remapped_with_fixups(&view, inst, &val_map, None, &mut func, &mut fixups);
+                    let mapped = copy_remapped_with_fixups(&view, inst, &val_map, None, &mut func, &mut fixups);
                     set_at(&mut val_map, inst, mapped);
                 }
                 TagRewrite::ConstBool(val) => {
@@ -455,15 +430,7 @@ fn fold_option_tags_and_branches<A: Allocator + Copy>(
                     let inv = push_inst_at(&mut func, Op::Xor, Flags::NONE, Ty::I1, x_at, 0, loc);
                     set_at(&mut val_map, inst, inv);
                 }
-                TagRewrite::SwitchToBr {
-                    cond,
-                    t_blk,
-                    t_args_start,
-                    t_argc,
-                    f_blk,
-                    f_args_start,
-                    f_argc,
-                } => {
+                TagRewrite::SwitchToBr { cond, t_blk, t_args_start, t_argc, f_blk, f_args_start, f_argc } => {
                     let br_at = to_u32(func.extra.len());
                     push_emit_val(&mut func, EmitVal::resolve(&val_map, cond), &mut fixups);
                     func.extra.push(t_blk);
@@ -539,12 +506,33 @@ fn strict_op(op: Op) -> bool {
     (is_stream_pure_op(op) && op != Op::Select)
         || matches!(
             op,
-            Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::Fdiv | Op::Frem
-                | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow
-                | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow
-                | Op::FptoUi | Op::FptoSi | Op::Fma | Op::Fmuladd | Op::Sqrt
-                | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround
-                | Op::PtrAdd | Op::PtrAddr | Op::PtrWithAddr | Op::FromExposed | Op::Expose
+            Op::Udiv
+                | Op::Sdiv
+                | Op::Urem
+                | Op::Srem
+                | Op::Fdiv
+                | Op::Frem
+                | Op::UaddOverflow
+                | Op::SaddOverflow
+                | Op::UsubOverflow
+                | Op::SsubOverflow
+                | Op::UmulOverflow
+                | Op::SmulOverflow
+                | Op::FptoUi
+                | Op::FptoSi
+                | Op::Fma
+                | Op::Fmuladd
+                | Op::Sqrt
+                | Op::Floor
+                | Op::Ceil
+                | Op::Ftrunc
+                | Op::Nearest
+                | Op::Fround
+                | Op::PtrAdd
+                | Op::PtrAddr
+                | Op::PtrWithAddr
+                | Op::FromExposed
+                | Op::Expose
                 | Op::DynAlloca
         )
 }
@@ -587,19 +575,19 @@ pub(crate) fn known_defined<'a>(
         for inst in view.block(block) {
             let op = view.op(inst);
             // Entry parameters start at instruction zero and may carry Uninit from a caller.
-            let defined_param = op == Op::Param && if b == 0 {
-                view.facts(&at(entry, inst)).is_some_and(|f| f.bits & ParamFactsRec::NOUNDEF != 0)
-            } else {
-                normal_params
-            };
+            let defined_param = op == Op::Param
+                && if b == 0 {
+                    view.facts(&at(entry, inst)).is_some_and(|f| f.bits & ParamFactsRec::NOUNDEF != 0)
+                } else {
+                    normal_params
+                };
             if op == Op::Select {
                 let start = to_idx(at(view.data, inst));
                 forwards(at(view.extra, start + 1), inst);
                 forwards(at(view.extra, start + 2), inst);
             } else if !(strict_op(op)
                 || defined_param
-                || matches!(op, Op::Freeze | Op::Vconst | Op::SlotAddr | Op::FuncAddr
-                    | Op::DataAddr | Op::TlsAddr))
+                || matches!(op, Op::Freeze | Op::Vconst | Op::SlotAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr))
             {
                 set_at(&mut defined, inst, false);
                 if !Ty(at(view.tys, inst)).is_none() {
@@ -835,10 +823,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
             if argc != 0 {
                 return None;
             }
-            check_pure_arm(
-                &view, blk, b32, &pred_count, &sole_pred, &used_outside_block,
-                &defined, &mut observed,
-            )
+            check_pure_arm(&view, blk, b32, &pred_count, &sole_pred, &used_outside_block, &defined, &mut observed)
         };
         let then_arm = arm(t_blk, t_argc);
         let else_arm = arm(f_blk, f_argc);
@@ -855,8 +840,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
                 f_args_start,
                 argc,
             }
-        } else if let Some((_, start, argc, _)) =
-            else_arm.filter(|&(dst, _, count, _)| dst == t_blk && count == t_argc)
+        } else if let Some((_, start, argc, _)) = else_arm.filter(|&(dst, _, count, _)| dst == t_blk && count == t_argc)
         {
             DiamondPlan {
                 br_blk: b32,
@@ -869,13 +853,10 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
                 argc,
             }
         } else {
-            let (Some((tj, ts, tc, tn)), Some((fj, fs, fc, fn_count))) = (then_arm, else_arm)
-            else {
+            let (Some((tj, ts, tc, tn)), Some((fj, fs, fc, fn_count))) = (then_arm, else_arm) else {
                 continue;
             };
-            if tj != fj || tj == b32 || tc != fc
-                || tn.saturating_add(fn_count) > MAX_DIAMOND_INSTS
-            {
+            if tj != fj || tj == b32 || tc != fc || tn.saturating_add(fn_count) > MAX_DIAMOND_INSTS {
                 continue;
             }
             DiamondPlan {
@@ -936,19 +917,15 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
     let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
     let mut fixups: crate::GuardedVec<'_, ValFixup> = crate::scratch_vec(0, wave_alloc);
 
-    let copy_pure_stripped = |v: &View<'_>,
-                              inst: usize,
-                              vmap: &[u32],
-                              f: &mut Func<A>,
-                              fx: &mut crate::GuardedVec<'_, ValFixup>|
-     -> u32 {
-        let mapped = copy_remapped_with_fixups(v, inst, vmap, None, f, fx);
-        // Drop any UB promise flags (`nsw`/`nuw`/`exact`/`in_range`/fast-math) when speculating!
-        if let Some(fl) = f.flags.get_mut(to_idx(mapped)) {
-            *fl = Flags::NONE.0;
-        }
-        mapped
-    };
+    let copy_pure_stripped =
+        |v: &View<'_>, inst: usize, vmap: &[u32], f: &mut Func<A>, fx: &mut crate::GuardedVec<'_, ValFixup>| -> u32 {
+            let mapped = copy_remapped_with_fixups(v, inst, vmap, None, f, fx);
+            // Drop any UB promise flags (`nsw`/`nuw`/`exact`/`in_range`/fast-math) when speculating!
+            if let Some(fl) = f.flags.get_mut(to_idx(mapped)) {
+                *fl = Flags::NONE.0;
+            }
+            mapped
+        };
 
     for b in 0..blocks {
         let b32 = to_u32(b);
@@ -963,8 +940,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
                 continue;
             }
             for inst in range {
-                let mapped =
-                    copy_remapped_with_fixups(&view, inst, &val_map, None, &mut func, &mut fixups);
+                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, None, &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
             continue;
@@ -973,8 +949,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
         let term = range.end - 1;
         let loc = at(view.locs, term);
         for inst in range.start..term {
-            let mapped =
-                copy_remapped_with_fixups(&view, inst, &val_map, None, &mut func, &mut fixups);
+            let mapped = copy_remapped_with_fixups(&view, inst, &val_map, None, &mut func, &mut fixups);
             set_at(&mut val_map, inst, mapped);
         }
 
@@ -1065,10 +1040,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
 
 /// Runs algebraic stream / iterator canonicalization and pure filter-diamond fusion on `view`
 /// until fixed point (bounded by `MAX_ROUNDS`), returning verified LIR and [`StreamFusionStats`].
-pub fn fuse_streams<A: Allocator + Copy>(
-    view: View<'_>,
-    alloc: A,
-) -> Result<StreamFusionOutput<A>, SimplifyError> {
+pub fn fuse_streams<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<StreamFusionOutput<A>, SimplifyError> {
     verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
     let init_blocks = view.blocks();
     if init_blocks == 0
@@ -1078,10 +1050,7 @@ pub fn fuse_streams<A: Allocator + Copy>(
         // NOUNDEF guarantees a defined argument within a poll. The next poll can replace it.
         || view.has_suspend()
     {
-        return Ok(StreamFusionOutput {
-            func: view.to_func_in(alloc),
-            stats: StreamFusionStats::default(),
-        });
+        return Ok(StreamFusionOutput { func: view.to_func_in(alloc), stats: StreamFusionStats::default() });
     }
 
     let mut cur = view.to_func_in(alloc);
@@ -1091,8 +1060,7 @@ pub fn fuse_streams<A: Allocator + Copy>(
     for _ in 0..MAX_ROUNDS {
         let mut round_changed = false;
 
-        let (after_tags, tag_folds, br_flips, tags_changed) =
-            fold_option_tags_and_branches(cur.view(), alloc)?;
+        let (after_tags, tag_folds, br_flips, tags_changed) = fold_option_tags_and_branches(cur.view(), alloc)?;
         if tags_changed {
             stats.tag_checks_folded = stats.tag_checks_folded.saturating_add(tag_folds);
             stats.branches_canonicalized = stats.branches_canonicalized.saturating_add(br_flips);
@@ -1251,31 +1219,18 @@ mod tests {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
             let mut input_param = Param::of(Ty::I32);
             input_param.facts.bits = ParamFactsRec::NOUNDEF;
-            let sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I1), input_param],
-                &[Param::of(Ty::I32)],
-            );
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1), input_param], &[Param::of(Ty::I32)]);
             b.set_signature(sig);
             let [entry, take, join] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
             b.begin(entry);
             let c = b.param(Ty::I1);
             let x = b.param(Ty::I32);
             let unknown = b.uninit(Ty::I32);
-            let input = if select_in_arm {
-                x
-            } else {
-                b.select(Flags::NONE, c, x, unknown)
-            };
+            let input = if select_in_arm { x } else { b.select(Flags::NONE, c, x, unknown) };
             b.br(Flags::NONE, c, (take, &[]), (join, &[x]));
 
             b.begin(take);
-            let value = if select_in_arm {
-                b.select(Flags::NONE, c, x, unknown)
-            } else {
-                input
-            };
+            let value = if select_in_arm { b.select(Flags::NONE, c, x, unknown) } else { input };
             let inverted = b.unary(Op::Not, Flags::NONE, value);
             b.jump((join, &[inverted]));
 
@@ -1334,8 +1289,7 @@ mod tests {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
             let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
             b.set_signature(sig);
-            let [entry, header, take, join, exit] =
-                [(); 5].map(|_| b.create_block(BlockKind::Normal));
+            let [entry, header, take, join, exit] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
             b.begin(entry);
             let yes = b.iconst(Ty::I1, 1);
             let no = b.iconst(Ty::I1, 0);

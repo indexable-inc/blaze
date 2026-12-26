@@ -190,6 +190,8 @@ fn madeBy(store: host.images.Store, native: [32]u8) host.images.Store {
 /// The outputs for a command, which makes what is missing.
 pub const Command = struct {
     script_inputs: ?*@import("../rust/host/script_inputs.zig").Report = null,
+    /// Target build configuration for non-host build scripts.
+    build: host.images.Build = .{},
     /// Of published packages.
     published: Replay,
     own: ?Place = null,
@@ -343,15 +345,16 @@ pub const Command = struct {
             own: ?Place,
             base: S,
             units: []const Unit,
+            build: host.images.Build,
             w: *Io.Writer,
 
             pub fn image(s: @This(), units: []const Unit, index: usize, before: host.Cache.Before) !?host.Image {
                 const id = before.keys[index];
                 if (isPublished(s.store, s.base, units[index])) {
-                    return s.store.image(s.a, units, index, id, before.outputs);
+                    return s.store.image(s.a, units, index, id, before.outputs, s.build);
                 }
                 const own = s.own orelse return null;
-                var result = try own.store.image(s.a, units, index, id, before.outputs) orelse return null;
+                var result = try own.store.image(s.a, units, index, id, before.outputs, s.build) orelse return null;
                 result.place = try own.ofImage(s.a);
                 return result;
             }
@@ -385,9 +388,17 @@ pub const Command = struct {
         self.published.cache.script_inputs = self.script_inputs;
         if (self.own) |*own| own.store.known = known;
         const base = try session.pinned(a);
+        var effective_build = self.build;
+        var rerun_scopes: ?[]const ?[32]u8 = null;
+        if (effective_build.goal != .build) {
+            const reached = try host.images.targetReachable(a, plan.units, plan.needed);
+            effective_build.target_units = reached;
+            rerun_scopes = try host.images.targetScriptScopes(a, plan.units, reached, effective_build);
+        }
         var found = collect: {
             const reruns = if (self.own) |own| try own.reruns(a, self.published.store, base) else null;
             defer if (reruns) |r| r.dir.close(r.io);
+            if (reruns) |r| r.scopes = rerun_scopes;
             self.published.cache.reruns = reruns;
             defer self.published.cache.reruns = null;
             break :collect try self.published.cache.collect(a, plan.units, plan.needed, Supply{
@@ -396,6 +407,7 @@ pub const Command = struct {
                 .own = self.own,
                 .base = base,
                 .units = plan.units,
+                .build = effective_build,
                 .w = self.making.w,
             });
         };
@@ -439,9 +451,14 @@ pub const Command = struct {
                 making.loaded = lib;
                 break :blk lib;
             };
-            if (mine) making.cache.reruns = try self.own.?.reruns(a, self.published.store, base);
+            if (mine) {
+                const live_reruns = try self.own.?.reruns(a, self.published.store, base);
+                live_reruns.scopes = rerun_scopes;
+                making.cache.reruns = live_reruns;
+            }
             defer if (making.cache.reruns) |r| r.dir.close(r.io);
             live.probes = true;
+            live.build = effective_build;
             // Trees that the first look hashed.
             making.cache.hashes = hashes;
             making.cache.script_inputs = self.script_inputs;
@@ -526,6 +543,8 @@ pub const Live = struct {
     of_library: Arena = .init(heap.smp_allocator),
     /// Of the library's own scripts. None while those run.
     outputs: []const ?host.Output = &.{},
+    /// Target build configuration for non-host build scripts.
+    build: host.images.Build = .{},
     /// Whether the library has `outputs`, so that a source can be checked.
     probes: bool = false,
     /// By the other systems that `prepare` met.
@@ -640,10 +659,11 @@ pub const Live = struct {
         if (!try l.begin(units, index, id)) return null;
         const place = l.at(units[index]);
         const builder: host.images.Builder = .{ .store = place.store };
-        var result = try builder.image(l.a, units, index, id, before.outputs) orelse made: {
+        var result = try builder.image(l.a, units, index, id, before.outputs, l.build) orelse made: {
             // One that calls macros was made to know its answers.
             _ = try l.compile(units, index, id, null, before.macros, before.outputs, try l.script(units[index]));
-            break :made try builder.image(l.a, units, index, id, before.outputs) orelse return error.MissingHostProgram;
+            break :made try builder.image(l.a, units, index, id, before.outputs, l.build) orelse
+                return error.MissingHostProgram;
         };
         result.place = try place.ofImage(l.a);
         l.out_dir = result.runtime.out_dir;
@@ -903,6 +923,7 @@ pub const Live = struct {
     }
 
     fn libraryScriptsFor(l: *Live, options: Options) ![]const ?host.Output {
+        std.debug.assert(l.build.goal == .build);
         const plan = try library.plan(l.keep, l.io, l.base, options);
         return (try l.replay(
             l.keep,
@@ -1012,10 +1033,12 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     };
     var new_parts = old_parts;
     new_parts.worker = try at(a, base, "worker2");
-    var making: Making = .{ .a = a, .io = t.io, .w = undefined, .workers = undefined, .home = base };
+    var out_buf: Io.Writer.Allocating = .init(a);
+    var making: Making = .{ .a = a, .io = t.io, .w = &out_buf.writer, .workers = undefined, .home = base };
 
     // 1. Committed ordinary store (`roots == 0`): upgrades in place and commits the new `ready` record.
-    var ordinary = try making.installParts(try at(a, base, "ordinary/host"), old_parts, null);
+    const ordinary_dir = try at(a, base, "ordinary");
+    var ordinary = try making.installParts(try at(a, ordinary_dir, "host"), old_parts, null);
     ordinary.count = 4;
     try making.commit(ordinary);
     const opened_ordinary = (try host.images.Store.open(a, t.io, ordinary.home)).?;
@@ -1049,10 +1072,21 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     try making.commit(racing_populated);
     const after_corpus = (try host.images.Store.open(a, t.io, corpus.home)).?;
     try t.expectEqualStrings(ready_before, try after_corpus.readyText(a));
-    // `replacePublished` swaps the replay handle in memory to the new tools while keeping `ready` untouched on disk.
+    // Exercise both provisioning outcomes on every host, including those without a pinned Zig.
+    const Fixture = struct {
+        fn absent(_: A, _: Io, _: host.images.Parts, _: *Io.Writer) !?host.images.Parts {
+            return null;
+        }
+
+        fn present(_: A, _: Io, parts: host.images.Parts, _: *Io.Writer) !?host.images.Parts {
+            return parts;
+        }
+    };
     var replayed_corpus: Replay = .{ .store = opened_corpus, .cache = try opened_corpus.cached(a, true) };
     defer replayed_corpus.close();
-    try Command.replacePublished(&making, &replayed_corpus, new_parts, null);
+    try Command.prepareLive(&making, &replayed_corpus, new_parts, null, Fixture.absent);
+    try t.expectEqualStrings(opened_corpus.tools, replayed_corpus.store.tools);
+    try Command.prepareLive(&making, &replayed_corpus, new_parts, null, Fixture.present);
     try t.expectEqualStrings(upgraded_corpus.tools, replayed_corpus.store.tools);
     try t.expectEqual(@as(usize, 300), replayed_corpus.store.roots);
     try t.expectEqualStrings(ready_before, try (try host.images.Store.open(a, t.io, corpus.home)).?.readyText(a));
@@ -1075,7 +1109,7 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     // live execution.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "ordinary/src/demo/build.rs", .data = "fn main() {}\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "ordinary/src/demo/lib.rs", .data = "" });
-    const demo_dir = try at(a, base, "ordinary/src/demo");
+    const demo_dir = try path.join(a, &.{ ordinary_dir, "src", "demo" });
     const script_unit = Unit{
         .package = .{ .dir = demo_dir, .name = "demo", .version = "1.0.0" },
         .target = .{ .kind = .build, .name = "build", .path = "build.rs" },
@@ -1085,7 +1119,10 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
         .features = &.{},
         .cfgs = &.{},
         .env = &.{},
-        .run_env = &.{},
+        .run_env = &.{
+            .{ .name = "HOST", .value = machine },
+            .{ .name = "TARGET", .value = machine },
+        },
         .dependencies = &.{},
         .build_script = null,
         .host = true,
@@ -1095,6 +1132,8 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     lib_unit.target = .{ .kind = .lib, .name = "demo", .path = "lib.rs" };
     lib_unit.root = try at(a, demo_dir, "lib.rs");
     lib_unit.crate_name = "demo";
+    lib_unit.cfgs = try @import("../rust/package/cfg.zig").flags(machine, .target);
+    lib_unit.run_env = &.{};
     lib_unit.build_script = 0;
     lib_unit.host = false;
 
@@ -1118,7 +1157,7 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = dummy_bin, .data = "script-bin" });
     const builder: host.images.Builder = .{ .store = reopened_ordinary };
     try builder.adopt(a, script_id, reopened_ordinary.native.?, dummy_bin);
-    const seeded_image = (try builder.image(a, &units, 0, script_id, &.{ null, null })).?;
+    const seeded_image = (try builder.image(a, &units, 0, script_id, &.{ null, null }, .{})).?;
     const seeded_cache = @import("../rust/host/cache.zig");
     const generated = try seeded_cache.snapshot(
         a,
@@ -1163,8 +1202,6 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
 
     try tmp.dir.deleteTree(t.io, "zig");
     try t.expect(!try Command.staleOrdinary(a, reopened_ordinary, new_parts));
-    var out_buf: Io.Writer.Allocating = .init(a);
-    making.w = &out_buf.writer;
     var command: Command = .{
         .published = .{ .store = reopened_ordinary, .cache = try reopened_ordinary.cached(a, true) },
         .making = &making,
@@ -1188,6 +1225,20 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     Spy.ensure_calls = 0;
 
     // Cache hit (`build_script == 0` with valid transcript): `outputs` replays offline with zero provisioning calls.
+    try command.outputsWith(a, &plan, Spy.findBeside, Spy.ensure);
+    try t.expectEqual(@as(usize, 0), Spy.ensure_calls);
+    try t.expectEqualStrings("cargo:rustc-cfg=cached_demo\n", plan.scripts[0].?.stdout);
+
+    // A speed build must not reuse the `.build` transcript: distinct run key triggers live execution.
+    command.build = .{ .goal = .speed, .profile = .optimized };
+    command.published.cache.records.clearRetainingCapacity();
+    try t.expectError(error.ProvisionTriggered, command.outputsWith(a, &plan, Spy.findBeside, Spy.ensure));
+    try t.expectEqual(@as(usize, 1), Spy.ensure_calls);
+
+    // Switching back to `.build` still replays offline from the intact `.build` transcript.
+    command.build = .{};
+    Spy.ensure_calls = 0;
+    command.published.cache.records.clearRetainingCapacity();
     try command.outputsWith(a, &plan, Spy.findBeside, Spy.ensure);
     try t.expectEqual(@as(usize, 0), Spy.ensure_calls);
     try t.expectEqualStrings("cargo:rustc-cfg=cached_demo\n", plan.scripts[0].?.stdout);

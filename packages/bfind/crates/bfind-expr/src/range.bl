@@ -171,28 +171,43 @@ fn parse_generic_range<T: Copy + Ord>(
 
     // Comparison prefix operators: `>=`, `<=`, `>`, `<`, `=`.
     if let Some(rest) = s.strip_prefix(">=") {
-        let v = parse_atom(rest.trim())
-            .ok_or(ParseError::InvalidRange { offset, field, reason: "invalid lower bound after '>='" })?;
+        let v = parse_atom(rest.trim()).ok_or(ParseError::InvalidRange {
+            offset,
+            field,
+            reason: "invalid lower bound after '>='",
+        })?;
         return Ok(NumRange::gte(v));
     }
     if let Some(rest) = s.strip_prefix("<=") {
-        let v = parse_atom(rest.trim())
-            .ok_or(ParseError::InvalidRange { offset, field, reason: "invalid upper bound after '<='" })?;
+        let v = parse_atom(rest.trim()).ok_or(ParseError::InvalidRange {
+            offset,
+            field,
+            reason: "invalid upper bound after '<='",
+        })?;
         return Ok(NumRange::lte(v));
     }
     if let Some(rest) = s.strip_prefix('>') {
-        let v = parse_atom(rest.trim())
-            .ok_or(ParseError::InvalidRange { offset, field, reason: "invalid lower bound after '>'" })?;
+        let v = parse_atom(rest.trim()).ok_or(ParseError::InvalidRange {
+            offset,
+            field,
+            reason: "invalid lower bound after '>'",
+        })?;
         return Ok(NumRange::gt(v));
     }
     if let Some(rest) = s.strip_prefix('<') {
-        let v = parse_atom(rest.trim())
-            .ok_or(ParseError::InvalidRange { offset, field, reason: "invalid upper bound after '<'" })?;
+        let v = parse_atom(rest.trim()).ok_or(ParseError::InvalidRange {
+            offset,
+            field,
+            reason: "invalid upper bound after '<'",
+        })?;
         return Ok(NumRange::lt(v));
     }
     if let Some(rest) = s.strip_prefix('=') {
-        let v = parse_atom(rest.trim())
-            .ok_or(ParseError::InvalidRange { offset, field, reason: "invalid value after '='" })?;
+        let v = parse_atom(rest.trim()).ok_or(ParseError::InvalidRange {
+            offset,
+            field,
+            reason: "invalid value after '='",
+        })?;
         return Ok(NumRange::exact(v));
     }
 
@@ -209,49 +224,29 @@ fn parse_generic_range<T: Copy + Ord>(
         let min = if left.is_empty() {
             None
         } else {
-            Some(parse_atom(left).ok_or(ParseError::InvalidRange {
-                offset,
-                field,
-                reason: "invalid range start",
-            })?)
+            Some(parse_atom(left).ok_or(ParseError::InvalidRange { offset, field, reason: "invalid range start" })?)
         };
         let max = if right.is_empty() {
             None
         } else {
-            Some(parse_atom(right).ok_or(ParseError::InvalidRange {
-                offset,
-                field,
-                reason: "invalid range end",
-            })?)
+            Some(parse_atom(right).ok_or(ParseError::InvalidRange { offset, field, reason: "invalid range end" })?)
         };
-        let range = NumRange {
-            min,
-            max,
-            min_inclusive: min.is_some(),
-            max_inclusive: max.is_some(),
-        };
+        let range = NumRange { min, max, min_inclusive: min.is_some(), max_inclusive: max.is_some() };
         if range.is_contradictory() {
-            return Err(ParseError::InvalidRange {
-                offset,
-                field,
-                reason: "range minimum exceeds maximum",
-            });
+            return Err(ParseError::InvalidRange { offset, field, reason: "range minimum exceeds maximum" });
         }
         return Ok(range);
     }
 
     // Bare exact value.
-    let v = parse_atom(s)
-        .ok_or(ParseError::InvalidRange { offset, field, reason: "unrecognized value or unit" })?;
+    let v = parse_atom(s).ok_or(ParseError::InvalidRange { offset, field, reason: "unrecognized value or unit" })?;
     Ok(NumRange::exact(v))
 }
 
 /// Splits `s` into a leading numeric prefix (`[0-9._]`) and a trailing unit suffix.
 fn split_number_and_unit(s: &str) -> Option<(&str, &str)> {
-    let idx = s
-        .char_indices()
-        .find(|&(_, ch)| !(ch.is_ascii_digit() || ch == '.' || ch == '_'))
-        .map_or(s.len(), |(i, _)| i);
+    let idx =
+        s.char_indices().find(|&(_, ch)| !(ch.is_ascii_digit() || ch == '.' || ch == '_')).map_or(s.len(), |(i, _)| i);
     s.split_at_checked(idx)
 }
 
@@ -271,11 +266,7 @@ fn parse_scaled_u64(num_str: &str, unit_scale: u64) -> Option<u64> {
         return None;
     }
 
-    let whole: u64 = if int_part.is_empty() {
-        0
-    } else {
-        parse_u64_digits(int_part)?
-    };
+    let whole: u64 = if int_part.is_empty() { 0 } else { parse_u64_digits(int_part)? };
     let whole_scaled = whole.checked_mul(unit_scale)?;
 
     let frac_scaled: u64 = match frac_part {
@@ -298,7 +289,10 @@ fn parse_scaled_u64(num_str: &str, unit_scale: u64) -> Option<u64> {
 }
 
 fn valid_digits(s: &str) -> bool {
-    !s.is_empty() && !s.starts_with('_') && !s.ends_with('_') && !s.contains("__")
+    !s.is_empty()
+        && !s.starts_with('_')
+        && !s.ends_with('_')
+        && !s.contains("__")
         && s.bytes().all(|b| b.is_ascii_digit() || b == b'_')
 }
 
@@ -385,11 +379,17 @@ pub fn parse_seconds_atom(raw: &str, allow_calendar_units: bool) -> Option<u64> 
         3600
     } else if allow_calendar_units && (eq_ci(unit, "d") || eq_ci(unit, "day") || eq_ci(unit, "days")) {
         86_400
-    } else if allow_calendar_units && (eq_ci(unit, "w") || eq_ci(unit, "wk") || eq_ci(unit, "week") || eq_ci(unit, "weeks")) {
+    } else if allow_calendar_units
+        && (eq_ci(unit, "w") || eq_ci(unit, "wk") || eq_ci(unit, "week") || eq_ci(unit, "weeks"))
+    {
         7 * 86_400
-    } else if allow_calendar_units && (eq_ci(unit, "mo") || eq_ci(unit, "mon") || eq_ci(unit, "month") || eq_ci(unit, "months")) {
+    } else if allow_calendar_units
+        && (eq_ci(unit, "mo") || eq_ci(unit, "mon") || eq_ci(unit, "month") || eq_ci(unit, "months"))
+    {
         30 * 86_400
-    } else if allow_calendar_units && (eq_ci(unit, "y") || eq_ci(unit, "yr") || eq_ci(unit, "year") || eq_ci(unit, "years")) {
+    } else if allow_calendar_units
+        && (eq_ci(unit, "y") || eq_ci(unit, "yr") || eq_ci(unit, "year") || eq_ci(unit, "years"))
+    {
         365 * 86_400
     } else {
         return None;
@@ -431,11 +431,7 @@ pub fn parse_resolution_atom(raw: &str) -> Option<u32> {
 /// Parses a pixel dimension atom (`1920`, `1920px`, `1080p`).
 fn parse_dimension_atom(raw: &str) -> Option<u32> {
     let (num, unit) = split_number_and_unit(raw.trim())?;
-    if unit.is_empty() || eq_ci(unit, "px") || eq_ci(unit, "p") {
-        parse_u32_digits(num)
-    } else {
-        None
-    }
+    if unit.is_empty() || eq_ci(unit, "px") || eq_ci(unit, "p") { parse_u32_digits(num) } else { None }
 }
 
 /// Parses `size:` range (`>1mb`, `10kb..2mb`, `<500b`).
@@ -465,11 +461,7 @@ pub fn parse_resolution_range(raw: &str, offset: usize) -> Result<NumRange<u32>,
 }
 
 /// Parses `width:` or `height:` range (`>=1920`, `1080..2160`).
-pub fn parse_dimension_range(
-    raw: &str,
-    offset: usize,
-    field: &'static str,
-) -> Result<NumRange<u32>, ParseError> {
+pub fn parse_dimension_range(raw: &str, offset: usize, field: &'static str) -> Result<NumRange<u32>, ParseError> {
     parse_generic_range(raw, offset, field, parse_dimension_atom)
 }
 

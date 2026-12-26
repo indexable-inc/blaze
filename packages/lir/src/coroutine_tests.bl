@@ -166,7 +166,9 @@ impl World {
                 Byte::Uninit => Err(UNINIT),
                 Byte::Int(_) => Err("a pointer loaded from integer bytes"),
                 Byte::Ptr { region, at, .. } => {
-                    let whole = bytes.iter().enumerate().all(|(i, &byte)| byte == Byte::Ptr { region, at, part: must_ok_msg(u8::try_from(i), "pointer byte") });
+                    let whole = bytes.iter().enumerate().all(|(i, &byte)| {
+                        byte == Byte::Ptr { region, at, part: must_ok_msg(u8::try_from(i), "pointer byte") }
+                    });
                     if whole { Ok(Val::Ptr { region, at }) } else { Err("a pointer loaded from parts of two") }
                 }
             };
@@ -223,10 +225,9 @@ fn mask(value: u64, ty: Ty) -> u64 {
 
 /// The target's parameters take its arguments, all read before any is written.
 fn enter(frame: &mut Frame, view: View<'_>, to: Target<'_>) -> Result<Block, Fault> {
-    let mut args = blaze_own::LinearGuard::new(
-        blaze_own::cap::Vec::new(),
-        move |v: blaze_own::cap::Vec<Val>| with alloc = blaze_own::testing::heap().alloc() { v.free() },
-    );
+    let mut args = blaze_own::LinearGuard::new(blaze_own::cap::Vec::new(), move |v: blaze_own::cap::Vec<Val>| {
+        with alloc = blaze_own::testing::heap().alloc() { v.free() }
+    });
     for value in to.args.iter() {
         with alloc = blaze_own::testing::heap().alloc() { args.push(get(frame, value)?) };
     }
@@ -252,7 +253,11 @@ fn run(world: &mut World, view: View<'_>, frame: &mut Frame, mut block: Block) -
             let made = match op {
                 Op::Iconst => {
                     let word = o.imm();
-                    Some(Val::Int(if ty.bits(64) > 32 { u64::from_ne_bytes(i64::from(i32::from_ne_bytes(word.to_ne_bytes())).to_ne_bytes()) } else { u64::from(word) }))
+                    Some(Val::Int(if ty.bits(64) > 32 {
+                        u64::from_ne_bytes(i64::from(i32::from_ne_bytes(word.to_ne_bytes())).to_ne_bytes())
+                    } else {
+                        u64::from(word)
+                    }))
                 }
                 Op::IconstWide => {
                     let words = o.constant();
@@ -272,8 +277,13 @@ fn run(world: &mut World, view: View<'_>, frame: &mut Frame, mut block: Block) -
                         IntCond::Eq => a == b,
                         IntCond::Ne => a != b,
                         IntCond::Ult => a < b,
-                        IntCond::Ule | IntCond::Ugt | IntCond::Uge
-                        | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => {
+                        IntCond::Ule
+                        | IntCond::Ugt
+                        | IntCond::Uge
+                        | IntCond::Slt
+                        | IntCond::Sle
+                        | IntCond::Sgt
+                        | IntCond::Sge => {
                             return Err("a condition the test's interpreter has not");
                         }
                     };
@@ -291,7 +301,9 @@ fn run(world: &mut World, view: View<'_>, frame: &mut Frame, mut block: Block) -
                     let ptr = get(frame, o.value())?;
                     let by = int(frame, o.value())?;
                     match ptr {
-                        Val::Ptr { region, at } => Some(Val::Ptr { region, at: at.wrapping_add(i64::from_ne_bytes(by.to_ne_bytes())) }),
+                        Val::Ptr { region, at } => {
+                            Some(Val::Ptr { region, at: at.wrapping_add(i64::from_ne_bytes(by.to_ne_bytes())) })
+                        }
                         Val::Undef => return Err(UNDEF),
                         Val::Int(_) => return Err("an integer used as a pointer"),
                     }
@@ -329,7 +341,8 @@ fn run(world: &mut World, view: View<'_>, frame: &mut Frame, mut block: Block) -
                     let scrutinee = o.value();
                     let on = int(frame, scrutinee)?;
                     let default = o.target();
-                    let to = o.cases(scrutinee).find(|(words, _)| u64::from(words[0]) == on).map_or(default, |(_, to)| to);
+                    let to =
+                        o.cases(scrutinee).find(|(words, _)| u64::from(words[0]) == on).map_or(default, |(_, to)| to);
                     next = Some(enter(frame, view, to)?);
                     None
                 }
@@ -363,30 +376,27 @@ fn run(world: &mut World, view: View<'_>, frame: &mut Frame, mut block: Block) -
                         return Err("a `resume` of something not the exception");
                     }
                 },
-                Op::Param | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Mul | Op::Neg
-                | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not
-                | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
-                | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin
-                | Op::Smax | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
-                | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap
-                | Op::Bitrev | Op::Fcmp | Op::Select | Op::Sext | Op::Fpext | Op::Fptrunc | Op::FptoUi
-                | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul
-                | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
-                | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
-                | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze | Op::Assume
-                | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr
-                | Op::DataAddr | Op::TlsAddr | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
-                | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat
-                | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul
-                | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax
-                | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin
-                | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather
-                | Op::Scatter | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project
-                | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Unreachable
-                | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr
-                | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard
-                | Op::GpuDeriv | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave
-                | Op::StackRestore => {
+                Op::Param | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Mul | Op::Neg | Op::Udiv
+                | Op::Sdiv | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
+                | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat
+                | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow
+                | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow
+                | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Fcmp | Op::Select | Op::Sext
+                | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast
+                | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum
+                | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
+                | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze | Op::Assume | Op::PtrAddr
+                | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr
+                | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore
+                | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle
+                | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
+                | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
+                | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore
+                | Op::Gather | Op::Scatter | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project
+                | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Unreachable | Op::InvokeIndirect
+                | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::AddrSpaceCast | Op::GpuBarrier
+                | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery
+                | Op::DynAlloca | Op::StackSave | Op::StackRestore => {
                     return Err("an operation the test's interpreter has not");
                 }
             };
@@ -458,7 +468,12 @@ fn direct(view: View<'_>, shape: Shape, upvars: [u64; 2], cancel: Option<u32>) -
 
 /// The pass's outputs, driven as a state machine: `poll` until it is not Pending, or `drop`
 /// where `cancel` says; a state that returned is dropped too, which must do nothing.
-fn machine<A: Allocator>(split: &Split<A>, upvars: [u64; 2], cancel: Option<u32>, most_polls: u64) -> Result<Vec<Event>, Fault> {
+fn machine<A: Allocator>(
+    split: &Split<A>,
+    upvars: [u64; 2],
+    cancel: Option<u32>,
+    most_polls: u64,
+) -> Result<Vec<Event>, Fault> {
     let (poll, glue) = (split.poll().view(), split.drop_fn().view());
     let layout = split.layout();
     let mut world = World::new(crate::index(layout.size), upvars);
@@ -521,7 +536,9 @@ fn machine<A: Allocator>(split: &Split<A>, upvars: [u64; 2], cancel: Option<u32>
             // future while the panic passes, and that drop must do nothing.
             Stop::Unwound => {
                 world.trace.push(Event::Unwound);
-                if world.load(state, must_ok_msg(i32::try_from(layout.tag_offset), "tag offset"), layout.tag_ty)? != Val::Int(u64::from(PANICKED)) {
+                if world.load(state, must_ok_msg(i32::try_from(layout.tag_offset), "tag offset"), layout.tag_ty)?
+                    != Val::Int(u64::from(PANICKED))
+                {
                     return Err(POISONED);
                 }
                 dropped(&mut world)?;
@@ -535,20 +552,23 @@ fn machine<A: Allocator>(split: &Split<A>, upvars: [u64; 2], cancel: Option<u32>
 
 /// Whether the body and its split agree on every schedule.
 fn agree<A: Allocator>(view: View<'_>, shape: Shape, split: &Split<A>, upvars: [u64; 2]) -> Result<(), Broke> {
-    let texts = || format!("{}\npoll:\n{}\ndrop:\n{}", print(view), print(split.poll().view()), print(split.drop_fn().view()));
+    let texts =
+        || format!("{}\npoll:\n{}\ndrop:\n{}", print(view), print(split.poll().view()), print(split.drop_fn().view()));
     for (name, func) in [("poll", split.poll()), ("drop", split.drop_fn())] {
         verify(func.view()).map_err(|e| Broke::Oracle(format!("the {name} is not LIR: {e}\n{}", texts())))?;
         if func.view().has_suspend() || func.ops.contains(&Op::Cancelled.to_byte()) {
             return Err(Broke::Oracle(format!("a `suspend` or `cancelled` left in the {name}\n{}", texts())));
         }
     }
-    let full = direct(view, shape, upvars, None).map_err(|f| Broke::Harness(format!("the direct run: {f}\n{}", texts())))?;
-    let yields = full.iter().filter(|event| matches!(event, Event::Out(values) if values.first() == Some(&PENDING))).count();
+    let full =
+        direct(view, shape, upvars, None).map_err(|f| Broke::Harness(format!("the direct run: {f}\n{}", texts())))?;
+    let yields =
+        full.iter().filter(|event| matches!(event, Event::Out(values) if values.first() == Some(&PENDING))).count();
     let yields = must_ok_msg(u32::try_from(yields), "yield count bounded by test fuel");
-    let mut schedules = blaze_own::LinearGuard::new(
-        blaze_own::cap::Vec::new(),
-        move |v: blaze_own::cap::Vec<Option<u32>>| with alloc = blaze_own::testing::heap().alloc() { v.free() },
-    );
+    let mut schedules =
+        blaze_own::LinearGuard::new(blaze_own::cap::Vec::new(), move |v: blaze_own::cap::Vec<Option<u32>>| {
+            with alloc = blaze_own::testing::heap().alloc() { v.free() }
+        });
     with alloc = blaze_own::testing::heap().alloc() { schedules.push(None) };
     for k in 0..=yields.min(4) {
         with alloc = blaze_own::testing::heap().alloc() { schedules.push(Some(k)) };
@@ -604,12 +624,14 @@ struct Gen<'t> {
 
 impl Gen<'_> {
     fn int(&self) -> Value {
-        self.ints[must_ok_msg(usize::try_from(self.t.below(crate::size64(self.ints.len()), "an integer")), "test index")]
+        self.ints
+            [must_ok_msg(usize::try_from(self.t.below(crate::size64(self.ints.len()), "an integer")), "test index")]
     }
 
     /// The address of a slot, made here, and a cell's offset in it.
     fn cell(&mut self) -> (Value, i32) {
-        let slot = self.slots[must_ok_msg(usize::try_from(self.t.below(crate::size64(self.slots.len()), "a slot")), "test index")];
+        let slot = self.slots
+            [must_ok_msg(usize::try_from(self.t.below(crate::size64(self.slots.len()), "a slot")), "test index")];
         let cell = must_ok_msg(i32::try_from(self.t.below(u64::from(CELLS), "a cell")), "test cell");
         (self.b.slot_addr(slot), 8 * cell)
     }
@@ -648,7 +670,10 @@ impl Gen<'_> {
                 self.load(slot, at)
             }
             2 if !self.ptrs.is_empty() => {
-                let ptr = self.ptrs[must_ok_msg(usize::try_from(self.t.below(crate::size64(self.ptrs.len()), "a pointer")), "test index")];
+                let ptr = self.ptrs[must_ok_msg(
+                    usize::try_from(self.t.below(crate::size64(self.ptrs.len()), "a pointer")),
+                    "test index",
+                )];
                 self.load(ptr, 0)
             }
             _ => {
@@ -784,7 +809,10 @@ impl Gen<'_> {
             }
             7 => {
                 if !self.ptrs.is_empty() {
-                    let ptr = self.ptrs[must_ok_msg(usize::try_from(self.t.below(crate::size64(self.ptrs.len()), "a pointer")), "test index")];
+                    let ptr = self.ptrs[must_ok_msg(
+                        usize::try_from(self.t.below(crate::size64(self.ptrs.len()), "a pointer")),
+                        "test index",
+                    )];
                     let value = self.int();
                     self.store(value, ptr, 0);
                 }
@@ -900,16 +928,30 @@ fn split_error(e: CoroutineError, view: View<'_>) -> Broke {
     use crate::coroutine::CoroutineError as Error;
     match e {
         Error::Output(..) => Broke::Oracle(format!("{e}\n{}", print(view))),
-        Error::Allocation(_) | Error::StampStorage { .. } | Error::FramePacking { .. }
-        | Error::Verify(_) | Error::State { .. } | Error::Shape { .. } | Error::Refused { .. }
-        | Error::PointTwice { .. } | Error::PointRange { .. } | Error::CancelledOnResume { .. }
-        | Error::SuspendOnCancel { .. } | Error::ReturnOnCancel { .. } | Error::Spill { .. }
-        | Error::NotCarried { .. } | Error::TooLarge | Error::PastRegion { .. }
-        | Error::ValueAcrossSuspend { .. } | Error::RegionTag { .. } | Error::RegionAlign { .. }
-        | Error::UnnamedAcrossSuspend { .. } | Error::SlotName { .. } | Error::NameOutside { .. }
-        | Error::NamesOverlap { .. } | Error::Panics { .. } => {
-            Broke::Harness(format!("the pass refused: {e}\n{}", print(view)))
-        }
+        Error::Allocation(_)
+        | Error::StampStorage { .. }
+        | Error::FramePacking { .. }
+        | Error::Verify(_)
+        | Error::State { .. }
+        | Error::Shape { .. }
+        | Error::Refused { .. }
+        | Error::PointTwice { .. }
+        | Error::PointRange { .. }
+        | Error::CancelledOnResume { .. }
+        | Error::SuspendOnCancel { .. }
+        | Error::ReturnOnCancel { .. }
+        | Error::Spill { .. }
+        | Error::NotCarried { .. }
+        | Error::TooLarge
+        | Error::PastRegion { .. }
+        | Error::ValueAcrossSuspend { .. }
+        | Error::RegionTag { .. }
+        | Error::RegionAlign { .. }
+        | Error::UnnamedAcrossSuspend { .. }
+        | Error::SlotName { .. }
+        | Error::NameOutside { .. }
+        | Error::NamesOverlap { .. }
+        | Error::Panics { .. } => Broke::Harness(format!("the pass refused: {e}\n{}", print(view))),
     }
 }
 
@@ -917,8 +959,7 @@ fn case(t: &Tape, plant: Plant) -> Result<(), Broke> {
     let made = random_body(t).map_err(|e| Broke::Harness(format!("the generator: {e}")))?;
     let view = made.func.view();
     let upvars = [t.below(50, "an upvar"), t.below(50, "an upvar")];
-    let split = split_planted(view, made.shape, plant, TestHeap)
-        .map_err(|e| split_error(e, view))?;
+    let split = split_planted(view, made.shape, plant, TestHeap).map_err(|e| split_error(e, view))?;
     for field in split.layout().fields.iter() {
         if let Saved::Slot(slot) = field.what {
             if made.temps.contains(&slot) {
@@ -1132,7 +1173,13 @@ fn eval_split_polls(split: &Split<TestHeap>, upvars: [u64; 2], contexts: &[u64])
     b.store(Flags::NONE, u0, state, 0, MemAttrs::default());
     b.store(Flags::NONE, u1, state, 8, MemAttrs::default());
     let zero_tag = b.iconst(layout.tag_ty, 0);
-    b.store(Flags::NONE, zero_tag, state, must_ok_msg(i32::try_from(layout.tag_offset), "tag offset"), MemAttrs::default());
+    b.store(
+        Flags::NONE,
+        zero_tag,
+        state,
+        must_ok_msg(i32::try_from(layout.tag_offset), "tag offset"),
+        MemAttrs::default(),
+    );
 
     let mut outs = Vec::with_capacity(contexts.len() * 2);
     for &cx_val in contexts {
@@ -1146,7 +1193,10 @@ fn eval_split_polls(split: &Split<TestHeap>, upvars: [u64; 2], contexts: &[u64])
 
     let driver = must_ok_msg(b.finish_checked(), "eval driver is valid LIR");
     let bodies = SplitBodies { poll: split.poll().view(), drop: split.drop_fn().view() };
-    let outcome = must_ok_msg(run_calls_in(driver.view(), DRIVER_ID, &[], FUEL, &bodies, TestHeap), "blaze_lir::eval must run split poll/drop");
+    let outcome = must_ok_msg(
+        run_calls_in(driver.view(), DRIVER_ID, &[], FUEL, &bodies, TestHeap),
+        "blaze_lir::eval must run split poll/drop",
+    );
     let Outcome::Returned(vals) = outcome else {
         panic!("expected Outcome::Returned from split coroutine eval, got {outcome:?}");
     };
@@ -1453,10 +1503,7 @@ fn same_block_and_def_before_use_values_never_clobber_each_other() {
     //   poll 1: w0 = 5 + 1 = 6             -> (PENDING, 6)
     //   poll 2: w1 = 2 + 100 = 102, sum = 6 + 102 = 108 -> (PENDING, 108)
     //   poll 3: out = 102 + 3 = 105        -> (READY, 105)
-    assert_eq!(
-        eval_split_polls(&split2, [5, 0], &[1, 2, 3]),
-        vec![(PENDING, 6), (PENDING, 108), (READY, 105)]
-    );
+    assert_eq!(eval_split_polls(&split2, [5, 0], &[1, 2, 3]), vec![(PENDING, 6), (PENDING, 108), (READY, 105)]);
     if let Err(broke) = agree(func2.view(), shape2, &split2, [5, 0]) {
         panic!("{broke}");
     }
@@ -1513,7 +1560,8 @@ fn mixed_type_disjoint_values_preserve_alignment_and_eval_bit_exact() {
         unresumed: Block(must_ok_msg(u32::try_from(func.block_starts.len()), "LIR block count") - 1),
     };
     let colored = must_ok_msg(split(func.view(), shape, TestHeap), "mixed-type colored split succeeds");
-    let naive = must_ok_msg(split_planted(func.view(), shape, Plant::NoOverlap, TestHeap), "mixed-type naive split succeeds");
+    let naive =
+        must_ok_msg(split_planted(func.view(), shape, Plant::NoOverlap, TestHeap), "mixed-type naive split succeeds");
 
     let r_a = value_range_of(&colored, v_i64);
     let r_32 = value_range_of(&colored, v_i32);

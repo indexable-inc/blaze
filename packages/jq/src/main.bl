@@ -120,11 +120,19 @@ fn start() -> u8 {
         }
     };
     let plain = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
-    let colors: Option<&'static Colors> = if options.colors.unwrap_or(terminal && !plain) { Some(colors()) } else { None };
+    let colors: Option<&'static Colors> =
+        if options.colors.unwrap_or(terminal && !plain) { Some(colors()) } else { None };
     let style = Style { indent: options.indent, sorted: options.sorted, ascii: options.ascii, colors };
-    let mut out = Output { text: String::new(), style, raw: options.raw, end: options.end, seq: options.seq, last: None };
+    let mut out =
+        Output { text: String::new(), style, raw: options.raw, end: options.end, seq: options.seq, last: None };
     let input = Input::new(&options.files, options.mode, options.seq);
-    let feed = if options.null { Feed::Null } else if options.slurp { Feed::Slurped } else { Feed::Each };
+    let feed = if options.null {
+        Feed::Null
+    } else if options.slurp {
+        Feed::Slurped
+    } else {
+        Feed::Each
+    };
     match run(&filter, move input, feed, mut out, options.unbuffered || terminal) {
         Ended::Halted(code) => code as u8,
         Ended::Unread => 2,
@@ -166,14 +174,18 @@ fn globals(options: Options) -> Map {
     args.insert("positional".into(), Value::list(options.positional.clone()));
     args.insert("named".into(), Value::map(options.named.clone()));
     globals.insert("ARGS".into(), Value::map(move args));
-    let env: Map = std::env::vars_os().map(|(name, value)| (name.to_string_lossy().into(), Value::text(&value.to_string_lossy()))).collect();
+    let env: Map = std::env::vars_os()
+        .map(|(name, value)| (name.to_string_lossy().into(), Value::text(&value.to_string_lossy())))
+        .collect();
     globals.insert("ENV".into(), Value::map(move env));
     globals
 }
 
 /// Wrong use, with where to read more.
 fn usage(what: String) -> Early {
-    Early::Wrong(format!("{what}\nUse jq --help for help with command-line options,\nor see the jq manpage, or online docs at https://jqlang.org"))
+    Early::Wrong(format!(
+        "{what}\nUse jq --help for help with command-line options,\nor see the jq manpage, or online docs at https://jqlang.org"
+    ))
 }
 
 type Rest { Files | Texts | Values }
@@ -307,9 +319,15 @@ fn read_options(args: [String]) -> Result<Options, Early> {
             "slurpfile" | "rawfile" => {
                 let what = format!("--{long} takes two parameters (e.g. --{long} varname filename)");
                 let (name, path) = (next(&what)?, next(&what)?);
-                let bytes = std::fs::read(&path).map_err(|error| wrong(format!("Bad JSON in --{long} {name} {path}: Could not open {path}: {}", why(&error))))?;
+                let bytes = std::fs::read(&path).map_err(|error| {
+                    wrong(format!("Bad JSON in --{long} {name} {path}: Could not open {path}: {}", why(&error)))
+                })?;
                 let text = String::from_utf8_lossy(&bytes);
-                let value = if long == "rawfile" { Value::text(&text) } else { all(&path).map_err(|what| wrong(format!("Bad JSON in --{long} {name} {path}: {what}")))? };
+                let value = if long == "rawfile" {
+                    Value::text(&text)
+                } else {
+                    all(&path).map_err(|what| wrong(format!("Bad JSON in --{long} {name} {path}: {what}")))?
+                };
                 named(mut options, name, move value);
             }
             "version" => return Err(Early::Said(format!("{VERSION}\n"))),

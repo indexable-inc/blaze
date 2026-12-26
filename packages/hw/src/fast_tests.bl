@@ -1,12 +1,11 @@
 use super::*;
 use crate::{
-    BypassPolicy, DmaAddr, MrKey, MrRegion, MrRegionSpec, NetWorkload, NumaNode, QpNum, RdmaFence,
-    RdmaOp, RdmaReadArgs, RdmaSendArgs, RdmaSqBatch, SignaledMode, WrId,
+    BypassPolicy, DmaAddr, MrKey, MrRegion, MrRegionSpec, NetWorkload, NumaNode, QpNum, RdmaFence, RdmaOp,
+    RdmaReadArgs, RdmaSendArgs, RdmaSqBatch, SignaledMode, WrId,
 };
 use blaze_sys::linux_net_abi::{
-    AF_XDP, IORING_OP_RECV_ZC, IORING_RECV_MULTISHOT, MLX5_BF_ALIGNMENT, OP_RECVMSG_MULTISHOT,
-    OP_SEND_ZC, RdmaDeviceKind, SOL_UDP, UDP_SEGMENT, XDP_COPY, XDP_USE_NEED_WAKEUP, XDP_ZEROCOPY,
-    XdpDesc, default_cap_for_kind,
+    AF_XDP, IORING_OP_RECV_ZC, IORING_RECV_MULTISHOT, MLX5_BF_ALIGNMENT, OP_RECVMSG_MULTISHOT, OP_SEND_ZC,
+    RdmaDeviceKind, SOL_UDP, UDP_SEGMENT, XDP_COPY, XDP_USE_NEED_WAKEUP, XDP_ZEROCOPY, XdpDesc, default_cap_for_kind,
 };
 
 #[test]
@@ -90,13 +89,7 @@ fn ladder_probing_ranks_every_silicon_floor_tier_in_exact_order() {
     });
     assert_eq!(
         uring.tier,
-        FastDatapathTier::IoUringZeroCopy {
-            send_zc: true,
-            udp_gso: true,
-            udp_gro: true,
-            sq_poll: true,
-            zc_rx: true,
-        }
+        FastDatapathTier::IoUringZeroCopy { send_zc: true, udp_gso: true, udp_gro: true, sq_poll: true, zc_rx: true }
     );
     assert!(!uring.is_kernel_bypass());
 
@@ -122,14 +115,8 @@ fn af_xdp_ring_wraparound_full_empty_and_need_wakeup() {
     assert_eq!(reg.headroom, 256);
 
     // Start cursors 3 slots before `u32::MAX` to exercise exact 32-bit wrap-around!
-    let mut ring = AfXdpRingState::<8>::try_new_at_cursor(
-        umem,
-        7,
-        3,
-        XDP_ZEROCOPY | XDP_USE_NEED_WAKEUP,
-        u32::MAX - 2,
-    )
-    .unwrap();
+    let mut ring =
+        AfXdpRingState::<8>::try_new_at_cursor(umem, 7, 3, XDP_ZEROCOPY | XDP_USE_NEED_WAKEUP, u32::MAX - 2).unwrap();
 
     let sa = ring.sockaddr();
     assert_eq!(sa.sxdp_family, u16::try_from(AF_XDP).unwrap());
@@ -197,14 +184,9 @@ fn dst_af_xdp_zero_copy_frame_conservation_10k_ops() {
     const RING_CAP: usize = 16;
 
     let umem = UmemSlabSpec::try_new(0x2000_0000, u32::try_from(FRAMES).unwrap(), 2048, 128, 0, false).unwrap();
-    let mut ring = AfXdpRingState::<RING_CAP>::try_new_at_cursor(
-        umem,
-        1,
-        0,
-        XDP_ZEROCOPY | XDP_USE_NEED_WAKEUP,
-        u32::MAX - 7,
-    )
-    .unwrap();
+    let mut ring =
+        AfXdpRingState::<RING_CAP>::try_new_at_cursor(umem, 1, 0, XDP_ZEROCOPY | XDP_USE_NEED_WAKEUP, u32::MAX - 7)
+            .unwrap();
 
     let mut owner = [FrameOwner::UserFree; FRAMES];
     // Track user-held queues in fixed ring buffers (zero heap).
@@ -385,10 +367,7 @@ fn io_uring_udp_config_zcrx_and_gso_gro_batching() {
     assert!(batch.use_gso_cmsg);
 
     // Exceeding 64 segments is refused cleanly.
-    assert_eq!(
-        cfg.plan_gso_batch(65 * 1200),
-        Err(FastNetError::GsoTooManySegments { segments: 65, max_segments: 64 })
-    );
+    assert_eq!(cfg.plan_gso_batch(65 * 1200), Err(FastNetError::GsoTooManySegments { segments: 65, max_segments: 64 }));
 
     // UDP_GRO zero-copy coalesced slice iteration.
     let coalesced = [0xABu8; 4100];
@@ -427,20 +406,14 @@ fn rdma_native_escape_bridges_bstd_hw_and_blueflame() {
     let Ok(mut batch) = RdmaSqBatch::<16>::try_new(QpNum(42), &nic) else {
         panic!("ConnectX NicCaps must construct RdmaSqBatch");
     };
-    let Ok(op1) = escape.stage_send(
-        &mut batch,
-        &mr,
-        RdmaSendArgs { wr_id: WrId(1), local_offset: 0, byte_len: 128 },
-    ) else {
+    let Ok(op1) = escape.stage_send(&mut batch, &mr, RdmaSendArgs { wr_id: WrId(1), local_offset: 0, byte_len: 128 })
+    else {
         panic!("stage_send 128B must succeed");
     };
     assert!(op1 == RdmaOp::SendInline);
 
-    let Ok(op2) = escape.stage_send(
-        &mut batch,
-        &mr,
-        RdmaSendArgs { wr_id: WrId(2), local_offset: 256, byte_len: 256 },
-    ) else {
+    let Ok(op2) = escape.stage_send(&mut batch, &mr, RdmaSendArgs { wr_id: WrId(2), local_offset: 256, byte_len: 256 })
+    else {
         panic!("stage_send 256B must succeed");
     };
     assert!(op2 == RdmaOp::SendInline);
@@ -454,12 +427,7 @@ fn rdma_native_escape_bridges_bstd_hw_and_blueflame() {
     assert_eq!(bf.doorbell.signaled_count, 1);
     assert_eq!(bf.doorbell.mmio_doorbell_writes, 1);
     assert_eq!(
-        u32::from_le_bytes([
-            bf.wqe_ctrl_bytes[0],
-            bf.wqe_ctrl_bytes[1],
-            bf.wqe_ctrl_bytes[2],
-            bf.wqe_ctrl_bytes[3],
-        ]),
+        u32::from_le_bytes([bf.wqe_ctrl_bytes[0], bf.wqe_ctrl_bytes[1], bf.wqe_ctrl_bytes[2], bf.wqe_ctrl_bytes[3],]),
         42
     );
 
@@ -482,9 +450,7 @@ fn rdma_native_escape_bridges_bstd_hw_and_blueflame() {
             )
             .is_ok()
     );
-    let Ok(read_bf) =
-        read_escape.seal_blueflame_doorbell(&mut batch, SignaledMode::LastInBatch)
-    else {
+    let Ok(read_bf) = read_escape.seal_blueflame_doorbell(&mut batch, SignaledMode::LastInBatch) else {
         panic!("seal_blueflame_doorbell for RDMA_READ must succeed");
     };
     assert!(!read_bf.all_inline);
@@ -510,33 +476,15 @@ fn rdma_native_escape_bridges_bstd_hw_and_blueflame() {
 fn toeplitz_rss_matches_microsoft_ndis_reference_vectors() {
     // Official Microsoft NDIS 6.0 / Intel RSS IPv4 4-tuple verification vectors (40-byte key):
     assert_eq!(
-        toeplitz_rss_hash_v4(
-            [66, 9, 149, 187],
-            [161, 142, 100, 80],
-            2794,
-            1766,
-            &DEFAULT_TOEPLITZ_RSS_KEY,
-        ),
+        toeplitz_rss_hash_v4([66, 9, 149, 187], [161, 142, 100, 80], 2794, 1766, &DEFAULT_TOEPLITZ_RSS_KEY,),
         0x51cc_c178
     );
     assert_eq!(
-        toeplitz_rss_hash_v4(
-            [199, 92, 111, 2],
-            [65, 69, 140, 83],
-            14230,
-            4739,
-            &DEFAULT_TOEPLITZ_RSS_KEY,
-        ),
+        toeplitz_rss_hash_v4([199, 92, 111, 2], [65, 69, 140, 83], 14230, 4739, &DEFAULT_TOEPLITZ_RSS_KEY,),
         0xc626_b0ea
     );
     assert_eq!(
-        toeplitz_rss_hash_v4(
-            [24, 19, 198, 95],
-            [12, 22, 207, 184],
-            12898,
-            38024,
-            &DEFAULT_TOEPLITZ_RSS_KEY,
-        ),
+        toeplitz_rss_hash_v4([24, 19, 198, 95], [12, 22, 207, 184], 12898, 38024, &DEFAULT_TOEPLITZ_RSS_KEY,),
         0x5c2b_394a
     );
 }
@@ -561,13 +509,7 @@ fn solve_rss_src_port_steers_exact_queue_across_1_to_64_queues_and_ecmp_stripes(
             )
             .unwrap();
             assert!(port >= EPHEMERAL_PORT_MIN);
-            let hash = toeplitz_rss_hash_v4(
-                src_ip,
-                dst_ip,
-                port,
-                dst_port,
-                &DEFAULT_TOEPLITZ_RSS_KEY,
-            );
+            let hash = toeplitz_rss_hash_v4(src_ip, dst_ip, port, dst_port, &DEFAULT_TOEPLITZ_RSS_KEY);
             assert_eq!(
                 hash % u32::from(num_queues),
                 u32::from(target_q),
@@ -580,28 +522,16 @@ fn solve_rss_src_port_steers_exact_queue_across_1_to_64_queues_and_ecmp_stripes(
     // the exact same hardware NIC RX queue / actor shard!
     let mut stripe_ports = [0u16; 8];
     for stripe in 0..8u16 {
-        let (port, q) = steer_actor_shard_port(
-            src_ip,
-            dst_ip,
-            dst_port,
-            19,
-            16,
-            stripe,
-            &DEFAULT_TOEPLITZ_RSS_KEY,
-        )
-        .unwrap();
+        let (port, q) =
+            steer_actor_shard_port(src_ip, dst_ip, dst_port, 19, 16, stripe, &DEFAULT_TOEPLITZ_RSS_KEY).unwrap();
         assert_eq!(q, 3);
-        let hash =
-            toeplitz_rss_hash_v4(src_ip, dst_ip, port, dst_port, &DEFAULT_TOEPLITZ_RSS_KEY);
+        let hash = toeplitz_rss_hash_v4(src_ip, dst_ip, port, dst_port, &DEFAULT_TOEPLITZ_RSS_KEY);
         assert_eq!(hash % 16, 3);
         stripe_ports[usize::from(stripe)] = port;
     }
     for i in 0..8 {
         for j in (i + 1)..8 {
-            assert_ne!(
-                stripe_ports[i], stripe_ports[j],
-                "ECMP stripes {i} and {j} must yield distinct UDP src_ports"
-            );
+            assert_ne!(stripe_ports[i], stripe_ports[j], "ECMP stripes {i} and {j} must yield distinct UDP src_ports");
         }
     }
 
@@ -657,11 +587,7 @@ fn io_uring_path_policy_measured_1kib_and_13kib_crossovers() {
     }
 
     // 2. 1 KiB .. 13 KiB (1024, 4096, 13311 B): SEND_ZC + registered buffers + zcrx multishot.
-    for payload in [
-        IOURING_ZC_CROSSOVER_BYTES,
-        4096,
-        IOURING_ZCRX_SINGLESHOT_MIN_BYTES - 1,
-    ] {
+    for payload in [IOURING_ZC_CROSSOVER_BYTES, 4096, IOURING_ZCRX_SINGLESHOT_MIN_BYTES - 1] {
         let p = IoUringPathPolicy::select(payload, &cap);
         assert_eq!(p, cfg.route_payload(payload));
         assert_eq!(p.payload_tier, IoUringPayloadTier::MediumZeroCopyMultishot);
@@ -706,13 +632,7 @@ fn af_xdp_zerocopy_requires_verified_hw_flow_steering_and_refuses_cloud_vnic_cop
     });
     assert_eq!(
         cloud_vnic.tier,
-        FastDatapathTier::IoUringZeroCopy {
-            send_zc: true,
-            udp_gso: true,
-            udp_gro: true,
-            sq_poll: false,
-            zc_rx: true,
-        }
+        FastDatapathTier::IoUringZeroCopy { send_zc: true, udp_gso: true, udp_gro: true, sq_poll: false, zc_rx: true }
     );
     assert!(!cloud_vnic.is_kernel_bypass());
     assert!(!cloud_vnic.to_nic_caps(100, 1500, 8, NumaNode(0)).af_xdp_zerocopy);
@@ -800,13 +720,8 @@ fn af_xdp_zerocopy_requires_verified_hw_flow_steering_and_refuses_cloud_vnic_cop
         AfXdpRingState::<8>::try_new_verified(umem, proof, 16, XDP_ZEROCOPY),
         Err(FastNetError::InvalidRssTargetQueue { target_rx_queue: 16, num_rx_queues: 16 })
     );
-    let verified_ring = AfXdpRingState::<8>::try_new_verified(
-        umem,
-        proof,
-        3,
-        XDP_ZEROCOPY | XDP_USE_NEED_WAKEUP,
-    )
-    .unwrap();
+    let verified_ring =
+        AfXdpRingState::<8>::try_new_verified(umem, proof, 3, XDP_ZEROCOPY | XDP_USE_NEED_WAKEUP).unwrap();
     assert_eq!(verified_ring.sockaddr().sxdp_ifindex, 7);
     assert_eq!(verified_ring.sockaddr().sxdp_queue_id, 3);
 }
@@ -879,32 +794,11 @@ fn mlx5_smart_policy_per_thread_doorbells_over_32_cores_and_blueflame_256b_thres
     // 4. All-MMIO BlueFlame inline <= 256 B (CAS digest lookups) vs Registered DMA > 256 B.
     assert_eq!(BLUEFLAME_INLINE_MAX_BYTES, 256);
     assert_eq!(policy_64.classify_wqe(0), Err(FastNetError::ZeroLengthPayload));
-    assert_eq!(
-        policy_64.classify_wqe(32),
-        Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: 32 })
-    );
-    assert_eq!(
-        policy_64.classify_wqe(64),
-        Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: 64 })
-    );
-    assert_eq!(
-        policy_64.classify_wqe(256),
-        Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: 256 })
-    );
-    assert_eq!(
-        escape.classify_send_transport(256),
-        Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: 256 })
-    );
-    assert_eq!(
-        policy_64.classify_wqe(257),
-        Ok(Mlx5WqeTransport::RegisteredDma { payload_bytes: 257 })
-    );
-    assert_eq!(
-        escape.classify_send_transport(257),
-        Ok(Mlx5WqeTransport::RegisteredDma { payload_bytes: 257 })
-    );
-    assert_eq!(
-        policy_64.classify_wqe(4096),
-        Ok(Mlx5WqeTransport::RegisteredDma { payload_bytes: 4096 })
-    );
+    assert_eq!(policy_64.classify_wqe(32), Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: 32 }));
+    assert_eq!(policy_64.classify_wqe(64), Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: 64 }));
+    assert_eq!(policy_64.classify_wqe(256), Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: 256 }));
+    assert_eq!(escape.classify_send_transport(256), Ok(Mlx5WqeTransport::BlueFlameInlineMmio { payload_bytes: 256 }));
+    assert_eq!(policy_64.classify_wqe(257), Ok(Mlx5WqeTransport::RegisteredDma { payload_bytes: 257 }));
+    assert_eq!(escape.classify_send_transport(257), Ok(Mlx5WqeTransport::RegisteredDma { payload_bytes: 257 }));
+    assert_eq!(policy_64.classify_wqe(4096), Ok(Mlx5WqeTransport::RegisteredDma { payload_bytes: 4096 }));
 }

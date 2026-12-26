@@ -107,9 +107,7 @@ fn row_item_and_end_refusals_roll_back_before_scatter() {
         let erased = Erased::new(failing);
         let handle = erased.handle();
         with alloc = handle {
-            let mut lists = LinearGuard::new(cap::Lists::<usize>::try_with_capacity(1, 1)?, |l| {
-                l.drop_with(handle)
-            });
+            let mut lists = LinearGuard::new(cap::Lists::<usize>::try_with_capacity(1, 1)?, |l| l.drop_with(handle));
             for i in 0..19usize {
                 // Open directly so publishing the end can fail after both items were written.
                 let result = {

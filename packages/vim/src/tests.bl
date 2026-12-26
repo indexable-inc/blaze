@@ -4,20 +4,15 @@ use blaze_own::Alloc;
 use blaze_sim::{Broken, Config, check};
 
 use crate::{
-    BuiltinObjects, ChainObjects, CursorShape, KeyCode, KeyEvent, Mode, MotionKind, ObjectScope,
-    OwnedBuf, ShellObjects, Span, TextBuffer, TextObjectResolver, VimMachine, VimOpts,
+    BuiltinObjects, ChainObjects, CursorShape, KeyCode, KeyEvent, Mode, MotionKind, ObjectScope, OwnedBuf,
+    ShellObjects, Span, TextBuffer, TextObjectResolver, VimMachine, VimOpts,
 };
 
 fn test_alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-fn feed_str<B: TextBuffer, O: TextObjectResolver>(
-    vim: &mut VimMachine<'_>,
-    buf: &mut B,
-    objs: &O,
-    seq: &str,
-) {
+fn feed_str<B: TextBuffer, O: TextObjectResolver>(vim: &mut VimMachine<'_>, buf: &mut B, objs: &O, seq: &str) {
     let mut chars = seq.chars();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
@@ -178,7 +173,8 @@ fn pluggable_shell_and_custom_text_objects() {
     let alloc = test_alloc();
 
     // 1. Shell pipeline stage object (`di|`, `ci|`, `da|`).
-    let mut buf = OwnedBuf::try_from_str_in("ls | where size > 1KB | sort-by size -r", alloc).expect("buffer allocation");
+    let mut buf =
+        OwnedBuf::try_from_str_in("ls | where size > 1KB | sort-by size -r", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
     // Jump into second stage (`where size > 1KB`) and delete inner pipeline stage.
     feed_str(&mut vim, &mut buf, &ShellObjects, "fwci|take 5\x1b");
@@ -289,9 +285,7 @@ fn edits_follow_unicode_case_and_late_quote_boundaries() {
     feed_str(&mut vim, &mut buf, &BuiltinObjects, "~x");
     assert_eq!(buf.text(), "Sb");
 
-    let line = concat!(
-        "''''''''''''''''", "''''''''''''''''", "''''''''''''''''", "''''''''''''''''", "'猫'",
-    );
+    let line = concat!("''''''''''''''''", "''''''''''''''''", "''''''''''''''''", "''''''''''''''''", "'猫'",);
     let mut quoted = OwnedBuf::try_from_str_in(line, alloc).expect("buffer allocation");
     feed_str(&mut vim, &mut quoted, &BuiltinObjects, "$di'");
     assert_eq!(quoted.text().len(), line.len() - '猫'.len_utf8());
@@ -407,10 +401,9 @@ fn normal_edit_reclamps_after_host_truncation() {
 #[test]
 fn sim_random_vim_keystreams_preserve_utf8_invariants_and_bounds() {
     const KEYS: &[char] = &[
-        'h', 'j', 'k', 'l', 'w', 'b', 'e', 'W', 'B', 'E', '0', '^', '$', '%', '{', '}', 'g', 'G',
-        'd', 'c', 'y', 'x', 'X', 's', 'S', 'D', 'C', 'Y', 'p', 'P', 'u', '.', 'v', 'V', 'i', 'a',
-        'I', 'A', 'o', 'O', 'r', 'f', 'F', 't', 'T', ';', ',', '~', 'J', '>', '<', '"', '(', '[',
-        '{', '|', '/', '1', '2', '3', '\x1b', '\x12',
+        'h', 'j', 'k', 'l', 'w', 'b', 'e', 'W', 'B', 'E', '0', '^', '$', '%', '{', '}', 'g', 'G', 'd', 'c', 'y', 'x',
+        'X', 's', 'S', 'D', 'C', 'Y', 'p', 'P', 'u', '.', 'v', 'V', 'i', 'a', 'I', 'A', 'o', 'O', 'r', 'f', 'F', 't',
+        'T', ';', ',', '~', 'J', '>', '<', '"', '(', '[', '{', '|', '/', '1', '2', '3', '\x1b', '\x12',
     ];
 
     check(Config::cases(160), |tape| {
@@ -422,10 +415,7 @@ fn sim_random_vim_keystreams_preserve_utf8_invariants_and_bounds() {
             _ => "",
         };
         let mut buf = OwnedBuf::try_from_str_in(initial, alloc).expect("buffer allocation");
-        let mut vim = VimMachine::new(
-            VimOpts { initial_mode: Mode::Normal, max_undo: 32, max_count: 64 },
-            alloc,
-        );
+        let mut vim = VimMachine::new(VimOpts { initial_mode: Mode::Normal, max_undo: 32, max_count: 64 }, alloc);
 
         let steps = tape.int_in(16..=80usize, "steps");
         for _ in 0..steps {
@@ -455,9 +445,7 @@ fn sim_random_vim_keystreams_preserve_utf8_invariants_and_bounds() {
             if !t.is_char_boundary(vim.cursor()) {
                 return Err(Broken::Oracle("cursor landed off UTF-8 char boundary"));
             }
-            if vim.mode() == Mode::Normal
-                && crate::buffer::clamp_normal_cursor(t, vim.cursor()) != vim.cursor()
-            {
+            if vim.mode() == Mode::Normal && crate::buffer::clamp_normal_cursor(t, vim.cursor()) != vim.cursor() {
                 return Err(Broken::Oracle("normal cursor passed last character of nonempty line"));
             }
             if let Some(vis) = vim.visual_selection(t) {

@@ -60,12 +60,13 @@ use std::{
 };
 
 use blaze_ids::{
-    bits::{rank_in, words_for, BitSlice, BitSliceMut},
-    radix, Domain,
+    Domain,
+    bits::{BitSlice, BitSliceMut, rank_in, words_for},
+    radix,
 };
 
 use self::block::{Block, Col};
-pub use self::image::{ImageError, IMAGE_LAYOUT};
+pub use self::image::{IMAGE_LAYOUT, ImageError};
 use crate::{SyntaxKind, Text, TextRange, TextSize};
 
 /// Packed tree offsets fit every host index.
@@ -99,9 +100,7 @@ const UP: u32 = 22;
 const FAR: u32 = (1 << 10) - 1;
 /// The size of a node whose size is in [`FlatTree::big`].
 const HUGE: u32 = (1 << 20) - 1;
-const _: () = assert!(
-    FAR_KIND & TAG == 0 && (LONG << VALUE) & (FAR << UP) == 0 && UP + 10 == 32 && VALUE + 20 == 32
-);
+const _: () = assert!(FAR_KIND & TAG == 0 && (LONG << VALUE) & (FAR << UP) == 0 && UP + 10 == 32 && VALUE + 20 == 32);
 
 /// How many bytes [`FlatTree::hash_subtree`] writes of a node, about, from which the node
 /// keeps its hash ([`keeps`]). Under it the hash is at most four BLAKE3 chunks, about 2 µs,
@@ -190,10 +189,7 @@ impl Kept {
     fn between(&self, lo: u32, hi: u32) -> impl Iterator<Item = (u32, u128)> + '_ {
         let from = self.elements.partition_point(|&it| it < lo);
         let to = self.elements.partition_point(|&it| it < hi);
-        self.elements[from..to]
-            .iter()
-            .zip(&self.hashes[from..to])
-            .map(|(&it, slot)| (it, slot.value()))
+        self.elements[from..to].iter().zip(&self.hashes[from..to]).map(|(&it, slot)| (it, slot.value()))
     }
 }
 
@@ -201,12 +197,8 @@ impl Kept {
 /// in it and the tree's `data`, it gives a tree over that source whose root is a node of that
 /// kind and range ([`FlatTreeBuilder::sourced_range`] makes one without copying the text), and
 /// the errors parsing it found, their ranges in the source.
-pub type Expand = fn(
-    kind: SyntaxKind,
-    source: &Text,
-    range: TextRange,
-    data: u32,
-) -> (FlatTree, Vec<(TextRange, Box<str>)>);
+pub type Expand =
+    fn(kind: SyntaxKind, source: &Text, range: TextRange, data: u32) -> (FlatTree, Vec<(TextRange, Box<str>)>);
 
 pub struct FlatTree {
     source: Text,
@@ -246,9 +238,7 @@ impl Clone for FlatTree {
         let lazy = self.lazy.clone();
         // clone: a count of the shared text
         let source = self.source.clone();
-        FlatTree::pack(source, self.columns(), lazy, elements.len(), |n| {
-            (elements[n], hashes[n].value())
-        })
+        FlatTree::pack(source, self.columns(), lazy, elements.len(), |n| (elements[n], hashes[n].value()))
     }
 }
 
@@ -889,20 +879,7 @@ impl FlatTree {
         });
         let elements = block.fill(kept, |n| kept_at(n).0);
         let kept = Kept { elements, bits, ranks: kept_ranks, hashes };
-        FlatTree {
-            source,
-            words,
-            nodes,
-            ranks,
-            node_parents,
-            far,
-            kinds,
-            big,
-            marks,
-            lazy,
-            kept,
-            block,
-        }
+        FlatTree { source, words, nodes, ranks, node_parents, far, kinds, big, marks, lazy, kept, block }
     }
 
     /// The tree's columns, to pack into another block.
@@ -1342,10 +1319,7 @@ impl FlatTree {
                 // alloc: an outline's lazy nodes in the copy, once per copy
                 Box::new(Lazy {
                     // alloc: as the `Lazy`
-                    nodes: lazy.nodes[indices.start..indices.end]
-                        .iter()
-                        .map(|it| it - at)
-                        .collect(),
+                    nodes: lazy.nodes[indices.start..indices.end].iter().map(|it| it - at).collect(),
                     parts: lazy.parts[indices]
                         .iter()
                         .map(|part| moved_part(part, &source, range.start().into(), 0))
@@ -1367,12 +1341,7 @@ impl FlatTree {
     /// parts. Lazy nodes outside them stay lazy with their parsed parts moved, and the kept
     /// hashes outside them are carried but for their ancestors', which are made again when
     /// asked. With one `placeholder` kind, what an elided node was is nowhere in the copy.
-    pub(crate) fn subtree_without(
-        &self,
-        at: u32,
-        elided: &[u32],
-        placeholder: Option<SyntaxKind>,
-    ) -> FlatTree {
+    pub(crate) fn subtree_without(&self, at: u32, elided: &[u32], placeholder: Option<SyntaxKind>) -> FlatTree {
         let (lo, hi) = (at, self.end(at));
         assert!(!self.is_token(at), "element {at} ({:?}) is not a node", self.kind(at));
         let mut from = lo + 1;
@@ -1398,13 +1367,7 @@ impl FlatTree {
         // The copy's text, kept with the copy's tree under its tag.
         let source = Text::copy_kept(budget::now(), text.as_str());
 
-        fn close(
-            top: &Open,
-            open: &mut [Open],
-            packer: &mut Packer,
-            kept: &mut Vec<(u32, u128)>,
-            offset: u32,
-        ) {
+        fn close(top: &Open, open: &mut [Open], packer: &mut Packer, kept: &mut Vec<(u32, u128)>, offset: u32) {
             let size = low_word(packer.words.len()) - top.new;
             packer.set_size(top.new, size);
             if let Some(parent) = open.last_mut() {
@@ -1472,12 +1435,7 @@ impl FlatTree {
         radix::sort_copy_by_key_in(kept, |it| it.0, &mut spare.hashes);
         let lazy = self.lazy.as_deref().filter(|_| !lazy_nodes.is_empty()).map(|lazy| {
             // alloc: the copy's lazy nodes, once per copy
-            Box::new(Lazy {
-                nodes: lazy_nodes.into(),
-                parts: lazy_parts.into(),
-                expand: lazy.expand,
-                data: lazy.data,
-            })
+            Box::new(Lazy { nodes: lazy_nodes.into(), parts: lazy_parts.into(), expand: lazy.expand, data: lazy.data })
         });
         let tree = packer.finish(source, 0, marks, spare, lazy, kept);
         buffers.give();
@@ -1528,12 +1486,7 @@ impl FlatTree {
 
     /// Pushes to `placed`, empty, where each of `splices` is in this tree and in the one they
     /// make. Return the new element count only after checking the final gap as well.
-    fn place(
-        &self,
-        splices: &[(u32, Splice<'_>)],
-        placed: &mut Vec<Placed>,
-        source: &str,
-    ) -> Option<u32> {
+    fn place(&self, splices: &[(u32, Splice<'_>)], placed: &mut Vec<Placed>, source: &str) -> Option<u32> {
         if splices.is_empty() || splices.len() > self.words.len() {
             return None;
         }
@@ -1604,9 +1557,7 @@ impl FlatTree {
                 Splice::Subtree(with) => &with.source[with.range(0)],
                 Splice::Token(text) => text,
             };
-            if !same(new, old, p.start)
-                || bytes(source, p.new_start, p.new_end) != Some(theirs.as_bytes())
-            {
+            if !same(new, old, p.start) || bytes(source, p.new_start, p.new_end) != Some(theirs.as_bytes()) {
                 return false;
             }
             (old, new) = (p.end, p.new_end);
@@ -1680,9 +1631,7 @@ impl FlatTree {
             let ours = self.kept.between(from, to).filter(|&(it, _)| self.end(it) <= to);
             kept.extend(ours.map(|(it, hash)| (moved(placed, g, it), hash)));
             if let (Some(it), Some((_, Splice::Subtree(with)))) = (placed.get(g), splices.get(g)) {
-                kept.extend(
-                    with.kept.between(0, with.len()).map(|(at, hash)| (at + it.new_lo, hash)),
-                );
+                kept.extend(with.kept.between(0, with.len()).map(|(at, hash)| (at + it.new_lo, hash)));
             }
         }
         for &(at, _) in ancestors {
@@ -1703,11 +1652,7 @@ impl FlatTree {
 
     /// The kinds of splice `it`, `with` for a subtree, and the number of the first element
     /// they are numbered from.
-    fn spliced_kinds<'a>(
-        &'a self,
-        it: &Placed,
-        with: Option<&'a FlatTree>,
-    ) -> (&'a [(u32, u16)], u32) {
+    fn spliced_kinds<'a>(&'a self, it: &Placed, with: Option<&'a FlatTree>) -> (&'a [(u32, u16)], u32) {
         match with {
             Some(with) => (&with.kinds[..], 0),
             None => (in_range(&self.kinds, it.lo, it.hi), it.lo),
@@ -1717,14 +1662,8 @@ impl FlatTree {
     /// [`Self::try_splice_all`] of tokens alone (`buffers.splicing.placed`): no element but the tokens
     /// changes, so the tree's columns are copied as they are, and only the tokens' words and
     /// the starts kept after the first are written.
-    fn splice_tokens(
-        &self,
-        splices: &[(u32, Splice<'_>)],
-        buffers: &mut Buffers,
-        source: Text,
-    ) -> FlatTree {
-        let Buffers { packer, splicing: Splicing { placed, ancestors, .. }, kept, spare, .. } =
-            buffers;
+    fn splice_tokens(&self, splices: &[(u32, Splice<'_>)], buffers: &mut Buffers, source: Text) -> FlatTree {
+        let Buffers { packer, splicing: Splicing { placed, ancestors, .. }, kept, spare, .. } = buffers;
         let (placed, big) = (&placed[..], &mut packer.big);
         big.reserve(self.big.len() + placed.len());
         for g in 0..=placed.len() {
@@ -1796,9 +1735,7 @@ impl FlatTree {
             let sized = in_range(&self.big, from, to).iter().filter(|&&(it, _)| self.end(it) <= to);
             big.extend(sized.map(|&(it, value)| (moved(placed, g, it), value)));
             if let (Some(it), Some(with)) = (placed.get(g), subtree(g)) {
-                far.extend(
-                    with.far.iter().map(|&(at, parent)| (at + it.new_lo, parent + it.new_lo)),
-                );
+                far.extend(with.far.iter().map(|&(at, parent)| (at + it.new_lo, parent + it.new_lo)));
                 big.extend(with.big.iter().map(|&(at, value)| (at + it.new_lo, value)));
             }
         }
@@ -1843,12 +1780,10 @@ impl FlatTree {
         }
 
         let ours = self.lazy.as_deref();
-        let kept_ours: usize =
-            ours.map_or(0, |lazy| splices_and_gaps().map(|g| lazy.indices(gaps(g)).len()).sum());
+        let kept_ours: usize = ours.map_or(0, |lazy| splices_and_gaps().map(|g| lazy.indices(gaps(g)).len()).sum());
         let mut expander = ours.filter(|_| kept_ours > 0).map(|it| (it.expand, it.data));
         for g in 0..placed.len() {
-            let theirs =
-                subtree(g).and_then(|with| with.lazy.as_ref()).filter(|it| !it.nodes.is_empty());
+            let theirs = subtree(g).and_then(|with| with.lazy.as_ref()).filter(|it| !it.nodes.is_empty());
             match (expander, theirs) {
                 (Some((expand, data)), Some(theirs)) => {
                     if data != theirs.data || !PartialEq::eq(&expand, &theirs.expand) {
@@ -1866,17 +1801,12 @@ impl FlatTree {
                 if let Some(ours) = ours {
                     let range = ours.indices(gaps(g));
                     let (from, to) = text_shift(placed, g);
-                    for (&it, part) in
-                        ours.nodes[range.start..range.end].iter().zip(&ours.parts[range])
-                    {
+                    for (&it, part) in ours.nodes[range.start..range.end].iter().zip(&ours.parts[range]) {
                         nodes.push(moved(placed, g, it));
                         parts.push(moved_part(part, &source, from, to));
                     }
                 }
-                let theirs = placed
-                    .get(g)
-                    .zip(subtree(g))
-                    .and_then(|(it, with)| Some((it, with, with.lazy.as_ref()?)));
+                let theirs = placed.get(g).zip(subtree(g)).and_then(|(it, with)| Some((it, with, with.lazy.as_ref()?)));
                 if let Some((it, with, theirs)) = theirs {
                     let start = u32::from(with.range(0).start());
                     for (&at, part) in theirs.nodes.iter().zip(theirs.parts.iter()) {
@@ -1902,8 +1832,7 @@ impl FlatTree {
         });
         let parents = splices_and_gaps().map(|g| {
             let (from, to) = gaps(g);
-            self.nodes_before(to) - self.nodes_before(from)
-                + subtree(g).map_or(0, |it| it.node_parents.len())
+            self.nodes_before(to) - self.nodes_before(from) + subtree(g).map_or(0, |it| it.node_parents.len())
         });
         let node_parents = splices_and_gaps().flat_map(move |g| {
             let (from, to) = gaps(g);
@@ -1914,8 +1843,7 @@ impl FlatTree {
                 it => moved(placed, gap(placed, it), it),
             });
             let theirs = placed.get(g).zip(subtree(g)).into_iter().flat_map(move |(it, with)| {
-                let up =
-                    self.parent(it.lo).map_or(NO_PARENT, |up| moved(placed, gap(placed, up), up));
+                let up = self.parent(it.lo).map_or(NO_PARENT, |up| moved(placed, gap(placed, up), up));
                 with.node_parents.iter().map(move |&at| match at {
                     NO_PARENT => up,
                     at => at + it.new_lo,
@@ -1935,9 +1863,9 @@ impl FlatTree {
         let kinds = splices_and_gaps().flat_map(move |g| {
             let (ours, spliced) = kinds_of(g);
             let ours = ours.iter().map(move |&(it, kind)| (moved(placed, g, it), kind));
-            let theirs = spliced.into_iter().flat_map(|(it, (theirs, base))| {
-                theirs.iter().map(move |&(at, kind)| (at - base + it.new_lo, kind))
-            });
+            let theirs = spliced
+                .into_iter()
+                .flat_map(|(it, (theirs, base))| theirs.iter().map(move |&(at, kind)| (at - base + it.new_lo, kind)));
             ours.chain(theirs)
         });
         // A start is a splice's, from its own tree's, or that of the element it was in the
@@ -1946,9 +1874,7 @@ impl FlatTree {
             let at = mark * MARK;
             let g = placed.partition_point(|it| it.new_lo + it.added <= at);
             match (placed.get(g).filter(|it| it.new_lo <= at), subtree(g)) {
-                (Some(it), Some(with)) => {
-                    with.offset(at - it.new_lo) - u32::from(with.range(0).start()) + it.new_start
-                }
+                (Some(it), Some(with)) => with.offset(at - it.new_lo) - u32::from(with.range(0).start()) + it.new_start,
                 (Some(it), None) => it.new_start,
                 (None, Some(_) | None) => {
                     let old = match g {
@@ -2038,9 +1964,7 @@ impl FlatTree {
             panic!("a lazy node's tree has an expander");
         };
         let (kind, range) = (self.kind(at), self.range(at));
-        let (part, errors) = budget::charging(self.block.tag(), || {
-            (lazy.expand)(kind, &self.source, range, lazy.data)
-        });
+        let (part, errors) = budget::charging(self.block.tag(), || (lazy.expand)(kind, &self.source, range, lazy.data));
         let root = part.range(0);
         // Over the same source at the same range, the part's text is the node's: no compare.
         assert!(
@@ -2058,9 +1982,7 @@ impl FlatTree {
                 || !self.source.is_char_boundary(usize::from(it.0.start()))
                 || !self.source.is_char_boundary(usize::from(it.0.end()))
         }) {
-            panic!(
-                "the part of the lazy {kind:?} at {range:?} has an invalid error range {error:?}"
-            );
+            panic!("the part of the lazy {kind:?} at {range:?} has an invalid error range {error:?}");
         }
         // alloc: once per lazy node, when its part is first parsed; shared by its cursors
         Part { tree: Arc::new(part), errors: errors.into() }
@@ -2104,8 +2026,7 @@ impl Default for FlatTreeBuilder {
 
 impl FlatTreeBuilder {
     pub fn new() -> FlatTreeBuilder {
-        let Buffers { packer, marks, open, starts, lazies, kept, text, opened, spare, splicing } =
-            Buffers::take();
+        let Buffers { packer, marks, open, starts, lazies, kept, text, opened, spare, splicing } = Buffers::take();
         FlatTreeBuilder {
             text,
             source: None,
@@ -2218,8 +2139,7 @@ impl FlatTreeBuilder {
             // token copied from another text has its bytes compared.
             let here = text.as_ptr() == source.as_ptr().wrapping_add(self.next);
             assert!(
-                end <= self.end
-                    && (here || source.as_bytes().get(self.next..end) == Some(text.as_bytes())),
+                end <= self.end && (here || source.as_bytes().get(self.next..end) == Some(text.as_bytes())),
                 "the {kind:?} {text:?} is not the source's next bytes, at {}",
                 self.next,
             );
@@ -2288,19 +2208,7 @@ impl FlatTreeBuilder {
     }
 
     fn return_buffers(self) {
-        let FlatTreeBuilder {
-            text,
-            packer,
-            marks,
-            open,
-            starts,
-            lazies,
-            kept,
-            opened,
-            spare,
-            splicing,
-            ..
-        } = self;
+        let FlatTreeBuilder { text, packer, marks, open, starts, lazies, kept, opened, spare, splicing, .. } = self;
         Buffers { packer, marks, open, starts, lazies, kept, text, opened, spare, splicing }.give();
     }
 
@@ -2345,8 +2253,7 @@ impl FlatTreeBuilder {
         if self.kept.len() > 1 {
             radix::sort_copy_by_key_in(&mut self.kept, |it| it.0, &mut self.spare.hashes);
         }
-        let tree =
-            self.packer.tree_with_nodes(source, &self.marks, &mut self.spare, lazy, &self.kept);
+        let tree = self.packer.tree_with_nodes(source, &self.marks, &mut self.spare, lazy, &self.kept);
         self.return_buffers();
         tree
     }
@@ -2414,27 +2321,26 @@ mod tests {
     use std::{
         borrow::ToOwned,
         boxed::Box,
-        collections::{hash_map::DefaultHasher, BTreeMap},
+        collections::{BTreeMap, hash_map::DefaultHasher},
         format,
         hash::{Hash, Hasher},
         ops::Range,
         string::{String, ToString},
         sync::{
-            atomic::{AtomicU32, AtomicUsize, Ordering},
             Arc, Barrier,
+            atomic::{AtomicU32, AtomicUsize, Ordering},
         },
         vec,
         vec::Vec,
     };
 
-    use blaze_ids::rng::SplitMix64;
     use blaze_core::lock::Lock;
+    use blaze_ids::rng::SplitMix64;
 
-    use super::{keeps, wide, Expand, FlatTree, Splice, HUGE, LONG};
+    use super::{Expand, FlatTree, HUGE, LONG, Splice, keeps, wide};
     use crate::{
+        FlatTreeBuilder, NodeOrToken, SyntaxKind, Text, TextRange, TextSize, TokenAtOffset, WalkEvent,
         cursor::{SyntaxElement, SyntaxNode},
-        FlatTreeBuilder, NodeOrToken, SyntaxKind, Text, TextRange, TextSize, TokenAtOffset,
-        WalkEvent,
     };
 
     /// A tree to build each way: a node is its kind, its children and, when it is lazy in an
@@ -2463,9 +2369,7 @@ mod tests {
         let mut open = vec![(SyntaxKind(100), Vec::new())];
         for _ in 0..rng.below(60) {
             match rng.below(4) {
-                0 if open.len() < 5 => {
-                    open.push((random_kind(&mut rng, 100, 5), Vec::new()))
-                }
+                0 if open.len() < 5 => open.push((random_kind(&mut rng, 100, 5), Vec::new())),
                 1 if open.len() > 1 => close(&mut open),
                 _ => {
                     let kind = random_kind(&mut rng, 0, 5);
@@ -2512,8 +2416,7 @@ mod tests {
 
     /// The parts of the lazy nodes of every outline the tests build, by the number in their
     /// first token.
-    static PARTS: Lock<BTreeMap<usize, FlatTree>> =
-        Lock::new("test.syntax.flat_parts", BTreeMap::new());
+    static PARTS: Lock<BTreeMap<usize, FlatTree>> = Lock::new("test.syntax.flat_parts", BTreeMap::new());
     static NEXT_PART: AtomicUsize = AtomicUsize::new(0);
     const DATA: u32 = 0x5eed;
 
@@ -2701,12 +2604,10 @@ mod tests {
                 let of = range_of(it);
                 of.end() > range.start() && range.end() > of.start()
             };
-            let overlapping: Vec<usize> =
-                children.iter().copied().filter(|&it| overlaps(it)).collect();
+            let overlapping: Vec<usize> = children.iter().copied().filter(|&it| overlaps(it)).collect();
             let found = match overlapping[..] {
                 [] => {
-                    let before =
-                        children.iter().filter(|&&it| range_of(it).end() <= range.start()).count();
+                    let before = children.iter().filter(|&&it| range_of(it).end() <= range.start()).count();
                     children.get(before.saturating_sub(1)).copied()
                 }
                 [one] => Some(one),
@@ -2734,10 +2635,7 @@ mod tests {
             (at..self.elements[at].end)
                 .filter(|&it| {
                     let range = self.elements[it].range;
-                    self.is_token(it)
-                        && !range.is_empty()
-                        && range.start() <= offset
-                        && offset <= range.end()
+                    self.is_token(it) && !range.is_empty() && range.start() <= offset && offset <= range.end()
                 })
                 .collect()
         }
@@ -2767,12 +2665,7 @@ mod tests {
 
     /// Builds `shape`, its lazy nodes lazy when `outline`, keeping their parts in [`PARTS`].
     fn to_flat(shape: &Shape, builder: &mut FlatTreeBuilder, outline: bool) {
-        fn node(
-            kind: SyntaxKind,
-            children: &[Shape],
-            builder: &mut FlatTreeBuilder,
-            outline: bool,
-        ) {
+        fn node(kind: SyntaxKind, children: &[Shape], builder: &mut FlatTreeBuilder, outline: bool) {
             builder.start_node(kind);
             children.iter().for_each(|it| to_flat(it, builder, outline));
             builder.finish_node();
@@ -2882,18 +2775,9 @@ mod tests {
             assert_eq!(element.index, f.index());
             assert_eq!(model.describe(element.parent), describe(f.parent().map(Into::into)));
             assert_eq!(model.describe(model.sibling(m, true)), describe(f.next_sibling_or_token()));
-            assert_eq!(
-                model.describe(model.sibling(m, false)),
-                describe(f.prev_sibling_or_token())
-            );
-            assert_eq!(
-                model.describe(model.first_token(m)),
-                describe(f.first_token().map(Into::into))
-            );
-            assert_eq!(
-                model.describe(model.last_token(m)),
-                describe(f.last_token().map(Into::into))
-            );
+            assert_eq!(model.describe(model.sibling(m, false)), describe(f.prev_sibling_or_token()));
+            assert_eq!(model.describe(model.first_token(m)), describe(f.first_token().map(Into::into)));
+            assert_eq!(model.describe(model.last_token(m)), describe(f.last_token().map(Into::into)));
             match f {
                 NodeOrToken::Node(f) => {
                     let node = |it: Option<SyntaxNode>| describe(it.map(Into::into));
@@ -2903,29 +2787,17 @@ mod tests {
                     assert_eq!(model.describe(first), node(f.first_child()));
                     assert_eq!(model.describe(last), node(f.last_child()));
                     assert_eq!(model.describe(model.node_sibling(m, true)), node(f.next_sibling()));
-                    assert_eq!(
-                        model.describe(model.node_sibling(m, false)),
-                        node(f.prev_sibling())
-                    );
-                    assert_eq!(
-                        model.describe(children.first().copied()),
-                        describe(f.first_child_or_token())
-                    );
-                    assert_eq!(
-                        model.describe(children.last().copied()),
-                        describe(f.last_child_or_token())
-                    );
+                    assert_eq!(model.describe(model.node_sibling(m, false)), node(f.prev_sibling()));
+                    assert_eq!(model.describe(children.first().copied()), describe(f.first_child_or_token()));
+                    assert_eq!(model.describe(children.last().copied()), describe(f.last_child_or_token()));
                     assert_eq!(model.text(m), f.text().to_string());
-                    let first_text =
-                        children.first().and_then(|&it| model.elements[it].text.as_deref());
+                    let first_text = children.first().and_then(|&it| model.elements[it].text.as_deref());
                     assert_eq!(first_text, f.first_child_token_text());
                     let range = element.range;
                     let (start, end) = (u32::from(range.start()), u32::from(range.end()));
                     let ranges: Vec<TextRange> = match exhaustive {
                         true => (start..=end)
-                            .flat_map(|from| {
-                                (from..=end).map(move |to| TextRange::new(from.into(), to.into()))
-                            })
+                            .flat_map(|from| (from..=end).map(move |to| TextRange::new(from.into(), to.into())))
                             .collect(),
                         false => around(model, m),
                     };
@@ -2935,10 +2807,7 @@ mod tests {
                             describe(f.child_or_token_at_range(at)),
                             "seed {seed}, {at:?} in {range:?}"
                         );
-                        assert_eq!(
-                            model.describe(Some(model.covering(m, at))),
-                            describe(Some(f.covering_element(at)))
-                        );
+                        assert_eq!(model.describe(Some(model.covering(m, at))), describe(Some(f.covering_element(at))));
                         for kind in (0..5).chain(100..105).map(SyntaxKind) {
                             let stepped = |from: &SyntaxNode| {
                                 core::iter::successors(Some(from.clone()), |it| {
@@ -2946,8 +2815,7 @@ mod tests {
                                 })
                                 .find(|it| it.text_range() == at && it.kind() == kind)
                             };
-                            let found =
-                                f.flat_node_at_range(at, kind).unwrap_or_else(|| stepped(f));
+                            let found = f.flat_node_at_range(at, kind).unwrap_or_else(|| stepped(f));
                             assert_eq!(
                                 model.describe(model.stepped(m, at, kind)),
                                 found.and_then(|it| describe(Some(it.into()))),
@@ -2961,25 +2829,15 @@ mod tests {
                     };
                     for offset in offsets {
                         let offset = TextSize::from(offset);
-                        let expected: Vec<Described> = model
-                            .tokens_at(m, offset)
-                            .into_iter()
-                            .map(|it| model.describe(Some(it)))
-                            .collect();
+                        let expected: Vec<Described> =
+                            model.tokens_at(m, offset).into_iter().map(|it| model.describe(Some(it))).collect();
                         let found = f.token_at_offset(offset);
-                        assert_eq!(
-                            found.clone().count(),
-                            expected.len(),
-                            "seed {seed}, {offset:?}"
-                        );
+                        assert_eq!(found.clone().count(), expected.len(), "seed {seed}, {offset:?}");
                         assert!(matches!(
                             (&found, expected.len()),
-                            (TokenAtOffset::None, 0)
-                                | (TokenAtOffset::Single(_), 1)
-                                | (TokenAtOffset::Between(..), 2)
+                            (TokenAtOffset::None, 0) | (TokenAtOffset::Single(_), 1) | (TokenAtOffset::Between(..), 2)
                         ));
-                        let found: Vec<Described> =
-                            found.map(|it| describe(Some(NodeOrToken::Token(it)))).collect();
+                        let found: Vec<Described> = found.map(|it| describe(Some(NodeOrToken::Token(it)))).collect();
                         assert_eq!(found, expected, "seed {seed}, {offset:?}");
                     }
                 }
@@ -3007,14 +2865,9 @@ mod tests {
             let alone = f.clone_subtree();
             assert_eq!(alone.to_string(), model.text(m));
             let start = element.range.start();
-            let copied: Vec<Described> =
-                elements(&alone).into_iter().map(|it| describe(Some(it))).collect();
+            let copied: Vec<Described> = elements(&alone).into_iter().map(|it| describe(Some(it))).collect();
             let expected: Vec<Described> = (m..element.end)
-                .map(|it| {
-                    model
-                        .describe(Some(it))
-                        .map(|(kind, range, token)| (kind, range - start, token))
-                })
+                .map(|it| model.describe(Some(it)).map(|(kind, range, token)| (kind, range - start, token)))
                 .collect();
             assert_eq!(copied, expected, "seed {seed}");
             assert!(alone.parent().is_none());
@@ -3030,11 +2883,9 @@ mod tests {
                 let ancestor = model.ancestors(Some(m)).find(|it| of_kind(it, kind));
                 let node = |it: Option<SyntaxNode>| describe(it.map(Into::into));
                 assert_eq!(model.describe(ancestor), node(f.ancestor_where(|it| it == kind)));
-                let child =
-                    element.children.iter().find(|&it| !model.is_token(*it) && of_kind(it, kind));
+                let child = element.children.iter().find(|&it| !model.is_token(*it) && of_kind(it, kind));
                 assert_eq!(model.describe(child.copied()), node(f.child_where(|it| it == kind)));
-                let token =
-                    element.children.iter().find(|&it| model.is_token(*it) && of_kind(it, kind));
+                let token = element.children.iter().find(|&it| model.is_token(*it) && of_kind(it, kind));
                 let found = f.child_token(kind).map(NodeOrToken::Token);
                 assert_eq!(model.describe(token.copied()), describe(found));
             }
@@ -3054,9 +2905,7 @@ mod tests {
             }
             if full(f) {
                 let descendants = f.descendants().map(|it| (it.kind(), it.text_range()));
-                assert!(
-                    descendants.eq(tree.descendants(at).map(|it| (tree.kind(it), tree.range(it))))
-                );
+                assert!(descendants.eq(tree.descendants(at).map(|it| (tree.kind(it), tree.range(it)))));
             }
         }
     }
@@ -3101,27 +2950,17 @@ mod tests {
         builder.finish_node();
         let tree = builder.finish();
         assert_eq!(tree.len(), 1 + ROWS * 100 + 1);
-        assert!(
-            tree.len() > HUGE && tree.big.iter().any(|&(it, _)| it == 0),
-            "a size past the word"
-        );
+        assert!(tree.len() > HUGE && tree.big.iter().any(|&(it, _)| it == 0), "a size past the word");
         assert_eq!(tree.end(0), tree.len());
         assert_eq!(tree.parent(tree.len() - 1), Some(0));
         assert_eq!(tree.far.len(), 1, "only the last token is far from its parent");
         let (nodes, tokens) = (wide(ROWS) + 1, wide(tree.len()) - wide(ROWS) - 1);
         let budget = tokens * 4 + nodes * 8 + wide(tree.len()) * 3 / 4 + 64;
         // The block's own bytes: what the columns take, before its `Kept` class rounds it up.
-        assert!(
-            tree.block.size() <= budget,
-            "{} bytes, past the budget of {budget}",
-            tree.block.size()
-        );
+        assert!(tree.block.size() <= budget, "{} bytes, past the budget of {budget}", tree.block.size());
         for row in [0, 1, 7, 12_345, ROWS - 1] {
             let at = 1 + row * 100;
-            assert_eq!(
-                (tree.kind(at), tree.end(at), tree.parent(at)),
-                (SyntaxKind(101), at + 100, Some(0))
-            );
+            assert_eq!((tree.kind(at), tree.end(at), tree.parent(at)), (SyntaxKind(101), at + 100, Some(0)));
             assert_eq!(tree.range(at), range(row * 198, 198));
             assert_eq!(tree.parent(at + 99), Some(at));
             assert_eq!(tree.range(at + 99), range(row * 198 + 196, 2));
@@ -3218,8 +3057,7 @@ mod tests {
             Shape::Node(SyntaxKind(102), vec![Shape::Token(SyntaxKind(3), "x".into())], None),
             Shape::Token(SyntaxKind(2), "}".into()),
         ];
-        let children =
-            vec![Shape::Token(SyntaxKind(1), "fn".into()), lazy_node(SyntaxKind(101), body)];
+        let children = vec![Shape::Token(SyntaxKind(1), "fn".into()), lazy_node(SyntaxKind(101), body)];
         let tree = build_outline(&Shape::Node(SyntaxKind(100), children.clone(), None), counting);
         let Some(at) = tree.lazies().next() else { panic!("missing lazy node") };
         let barrier = Barrier::new(4);
@@ -3263,8 +3101,7 @@ mod tests {
             Shape::Token(SyntaxKind(3), "body".into()),
             Shape::Token(SyntaxKind(2), " }".into()),
         ];
-        let children =
-            vec![Shape::Token(SyntaxKind(1), "fn f() ".into()), lazy_node(SyntaxKind(101), body)];
+        let children = vec![Shape::Token(SyntaxKind(1), "fn f() ".into()), lazy_node(SyntaxKind(101), body)];
         let shape = Shape::Node(SyntaxKind(100), children, None);
         let mut text = String::new();
         text_of(&shape, &mut text);
@@ -3325,8 +3162,7 @@ mod tests {
     #[should_panic(expected = "the tree ends at byte 9")]
     fn a_tree_over_a_range_reaches_its_end() {
         let source = Text::from("fn f() { body }");
-        let mut builder =
-            FlatTreeBuilder::sourced_range(source.clone(), TextRange::new(7.into(), 15.into()));
+        let mut builder = FlatTreeBuilder::sourced_range(source.clone(), TextRange::new(7.into(), 15.into()));
         builder.start_node(SyntaxKind(101));
         builder.token(SyntaxKind(2), &source[7..9]);
         builder.finish_node();
@@ -3337,8 +3173,7 @@ mod tests {
     #[should_panic(expected = "is not the source's next bytes")]
     fn a_tree_over_a_range_stays_in_it() {
         let source = Text::from("fn f() { body }");
-        let mut builder =
-            FlatTreeBuilder::sourced_range(source.clone(), TextRange::new(7.into(), 9.into()));
+        let mut builder = FlatTreeBuilder::sourced_range(source.clone(), TextRange::new(7.into(), 9.into()));
         builder.start_node(SyntaxKind(101));
         builder.token(SyntaxKind(2), &source[7..10]);
     }
@@ -3346,12 +3181,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "the part of the lazy")]
     fn a_part_must_be_its_lazy_node_over_its_text() {
-        fn short(
-            kind: SyntaxKind,
-            source: &Text,
-            range: TextRange,
-            _: u32,
-        ) -> (FlatTree, Vec<(TextRange, Box<str>)>) {
+        fn short(kind: SyntaxKind, source: &Text, range: TextRange, _: u32) -> (FlatTree, Vec<(TextRange, Box<str>)>) {
             let range = TextRange::new(range.start() + TextSize::from(1), range.end());
             let mut builder = FlatTreeBuilder::sourced_range(source.clone(), range);
             builder.start_node(kind);
@@ -3417,10 +3247,8 @@ mod tests {
             let mut text = String::new();
             text_of(&edited, &mut text);
             let (lo, hi) = (at, tree.end(at));
-            let carried =
-                tree.lazies().filter(|&it| (it < lo || it >= hi) && tree.is_parsed(it)).count();
-            let Some(spliced) = tree.replace_subtree(at, &build_outline(&with, expand), text.into())
-            else {
+            let carried = tree.lazies().filter(|&it| (it < lo || it >= hi) && tree.is_parsed(it)).count();
+            let Some(spliced) = tree.replace_subtree(at, &build_outline(&with, expand), text.into()) else {
                 panic!("seed {seed} rejected subtree at {at}");
             };
             let built = build_outline(&edited, expand);
@@ -3446,12 +3274,7 @@ mod tests {
                 assert!(copy.is_parsed(it), "seed {seed}");
                 assert_eq!(copy.part_errors(it), &expanded_errors(&copy, it)[..], "seed {seed}");
             }
-            compare(
-                &Model::new(&edited),
-                &SyntaxNode::new_flat_root(Arc::new(spliced)),
-                true,
-                seed,
-            );
+            compare(&Model::new(&edited), &SyntaxNode::new_flat_root(Arc::new(spliced)), true, seed);
         }
     }
 
@@ -3498,8 +3321,7 @@ mod tests {
                     3 => "y".repeat(wide(LONG) + rng.index(3)),
                     _ => "é".into(),
                 };
-                let edited =
-                    replaced(&shape, at, &Shape::Token(tree.kind(at), text.clone()), &mut 0);
+                let edited = replaced(&shape, at, &Shape::Token(tree.kind(at), text.clone()), &mut 0);
                 let mut source = String::new();
                 text_of(&edited, &mut source);
                 let parsed: Vec<u32> = tree.lazies().filter(|&it| tree.is_parsed(it)).collect();
@@ -3525,16 +3347,8 @@ mod tests {
                     assert_eq!(new.part_errors(it), &expanded_errors(&new, it)[..]);
                     assert!(new.part(it).source().ptr_eq(new.source()));
                 }
-                compare(
-                    &Model::new(&edited),
-                    &SyntaxNode::new_flat_root(Arc::new(new.clone())),
-                    false,
-                    seed,
-                );
-                assert!(new
-                    .lazies()
-                    .filter(|&it| !parsed.contains(&it))
-                    .all(|it| !new.is_parsed(it)));
+                compare(&Model::new(&edited), &SyntaxNode::new_flat_root(Arc::new(new.clone())), false, seed);
+                assert!(new.lazies().filter(|&it| !parsed.contains(&it)).all(|it| !new.is_parsed(it)));
                 (shape, tree) = (edited, Arc::new(new));
             }
         }
@@ -3560,27 +3374,17 @@ mod tests {
             let Ok(index) = usize::try_from(seed * 40) else { panic!("invalid seed {seed}") };
             let Some(rows) = tree.first_child(0) else { panic!("missing rows") };
             let Some(row) = tree.children(rows).nth(index) else { panic!("missing row {index}") };
-            let with = Shape::Node(
-                tree.kind(row),
-                vec![Shape::Token(SyntaxKind(3), "z".repeat(wide(LONG) + 5))],
-                None,
-            );
+            let with = Shape::Node(tree.kind(row), vec![Shape::Token(SyntaxKind(3), "z".repeat(wide(LONG) + 5))], None);
             let edited = replaced(&shape, row, &with, &mut 0);
             let mut text = String::new();
             text_of(&edited, &mut text);
-            let Some(spliced) = tree.replace_subtree(row, &build_flat(&with, false), text.into())
-            else {
+            let Some(spliced) = tree.replace_subtree(row, &build_flat(&with, false), text.into()) else {
                 panic!("seed {seed} rejected row {row}");
             };
             let built = build_flat(&edited, true);
             same_arrays(&spliced, &built, seed);
             assert!((0..built.len()).all(|it| spliced.parent(it) == built.parent(it)));
-            compare(
-                &Model::new(&edited),
-                &SyntaxNode::new_flat_root(Arc::new(spliced)),
-                false,
-                seed,
-            );
+            compare(&Model::new(&edited), &SyntaxNode::new_flat_root(Arc::new(spliced)), false, seed);
         }
     }
 
@@ -3687,12 +3491,7 @@ mod tests {
                 stepped = Arc::new(next);
             }
             same_arrays(&at_once, &stepped, seed);
-            compare(
-                &Model::new(&edited),
-                &SyntaxNode::new_flat_root(Arc::new(at_once)),
-                false,
-                seed,
-            );
+            compare(&Model::new(&edited), &SyntaxNode::new_flat_root(Arc::new(at_once)), false, seed);
         }
     }
 
@@ -3719,19 +3518,12 @@ mod tests {
 
     /// `shape` in full with the children `range` of its element `at` replaced by `with`,
     /// `next` the number of `shape` in it.
-    fn spliced(
-        shape: &Shape,
-        at: usize,
-        range: &Range<usize>,
-        with: &[Shape],
-        next: &mut usize,
-    ) -> Shape {
+    fn spliced(shape: &Shape, at: usize, range: &Range<usize>, with: &[Shape], next: &mut usize) -> Shape {
         let here = *next;
         *next += 1;
         match shape {
             Shape::Node(kind, children, _) => {
-                let mut children: Vec<Shape> =
-                    children.iter().map(|it| spliced(it, at, range, with, next)).collect();
+                let mut children: Vec<Shape> = children.iter().map(|it| spliced(it, at, range, with, next)).collect();
                 if here == at {
                     children.splice(range.clone(), with.iter().cloned());
                 }
@@ -3755,8 +3547,7 @@ mod tests {
                 false => SyntaxNode::new_flat_root(Arc::new(build_flat(&shape, seed % 4 == 2))),
             };
             let all = elements(&root);
-            let nodes: Vec<usize> =
-                (0..all.len()).filter(|&it| all[it].as_node().is_some()).collect();
+            let nodes: Vec<usize> = (0..all.len()).filter(|&it| all[it].as_node().is_some()).collect();
             let at = nodes[rng.index(nodes.len())];
             let Some(node) = all[at].as_node().cloned() else { panic!("missing node at {at}") };
             let n = node.children_with_tokens().count();
@@ -3769,8 +3560,7 @@ mod tests {
             pool.extend(elements(&other));
             preorder(&shape, &mut shapes);
             preorder(&other_shape, &mut shapes);
-            let picks: Vec<usize> =
-                (0..rng.below(4)).map(|_| rng.index(pool.len())).collect();
+            let picks: Vec<usize> = (0..rng.below(4)).map(|_| rng.index(pool.len())).collect();
             let with: Vec<SyntaxElement> = picks.iter().map(|&it| pool[it].clone()).collect();
             let with_shapes: Vec<Shape> = picks.iter().map(|&it| shapes[it].clone()).collect();
             let new = node.splice_children(from..to, &with);
@@ -3842,11 +3632,7 @@ mod tests {
         assert_eq!(&*tree.kept.elements, &kept[..], "seed {seed}");
         for _ in 0..2 {
             for at in 0..tree.len() {
-                assert_eq!(
-                    tree.subtree_hash(at),
-                    fresh_hash(tree, at),
-                    "seed {seed}, element {at}"
-                );
+                assert_eq!(tree.subtree_hash(at), fresh_hash(tree, at), "seed {seed}, element {at}");
             }
         }
         assert!(kept.iter().all(|&it| made(tree, it)), "seed {seed}");
@@ -3885,11 +3671,7 @@ mod tests {
         assert_eq!(spliced.kept.elements, built.kept.elements, "seed {seed}");
         check_hashes(spliced, seed);
         for at in 0..built.len() {
-            assert_eq!(
-                spliced.subtree_hash(at),
-                built.subtree_hash(at),
-                "seed {seed}, element {at}"
-            );
+            assert_eq!(spliced.subtree_hash(at), built.subtree_hash(at), "seed {seed}, element {at}");
         }
     }
 
@@ -3937,8 +3719,7 @@ mod tests {
 
             // Tokens replaced, one making its ancestors keep their hashes and one not again.
             for step in 0..3 {
-                let tokens: Vec<u32> =
-                    (0..spliced.len()).filter(|&it| spliced.is_token(it)).collect();
+                let tokens: Vec<u32> = (0..spliced.len()).filter(|&it| spliced.is_token(it)).collect();
                 if tokens.is_empty() {
                     break;
                 }
@@ -3953,8 +3734,7 @@ mod tests {
                     (_, 1) => String::new(),
                     _ => "xyz".into(),
                 };
-                edited =
-                    replaced(&edited, at, &Shape::Token(spliced.kind(at), text.clone()), &mut 0);
+                edited = replaced(&edited, at, &Shape::Token(spliced.kind(at), text.clone()), &mut 0);
                 let mut source = String::new();
                 text_of(&edited, &mut source);
                 let ancestors = ancestors_in(&spliced, at);
@@ -4016,11 +3796,7 @@ mod tests {
             empty.finish_node();
             let range = copy.range(it);
             let text = copy.text();
-            let text = format!(
-                "{}{}",
-                &text[..usize::from(range.start())],
-                &text[usize::from(range.end())..]
-            );
+            let text = format!("{}{}", &text[..usize::from(range.start())], &text[usize::from(range.end())..]);
             let Some(next) = copy.replace_subtree(it, &empty.finish(), text.into()) else {
                 panic!("could not elide subtree at {it}");
             };
@@ -4057,14 +3833,11 @@ mod tests {
             }
             let nodes: Vec<u32> = (0..tree.len()).filter(|&it| !tree.is_token(it)).collect();
             let ats: Vec<u32> = match nested {
-                true => core::iter::once(0)
-                    .chain((0..6).map(|_| nodes[rng.index(nodes.len())]))
-                    .collect(),
+                true => core::iter::once(0).chain((0..6).map(|_| nodes[rng.index(nodes.len())])).collect(),
                 false => nodes,
             };
             for at in ats {
-                let under: Vec<u32> =
-                    (at + 1..tree.end(at)).filter(|&it| !tree.is_token(it)).collect();
+                let under: Vec<u32> = (at + 1..tree.end(at)).filter(|&it| !tree.is_token(it)).collect();
                 let mut lists = vec![Vec::new()];
                 for _ in 0..under.len().min(4) {
                     lists.push(vec![under[rng.index(under.len())]]);
@@ -4110,8 +3883,7 @@ mod tests {
         }
         // Where each element outside the elided nodes is in the copy.
         let moved = |it: u32| {
-            let removed: u32 =
-                elided.iter().filter(|&&e| tree.end(e) <= it).map(|&e| tree.end(e) - e - 1).sum();
+            let removed: u32 = elided.iter().filter(|&&e| tree.end(e) <= it).map(|&e| tree.end(e) - e - 1).sum();
             it - at - removed
         };
         let inside = |it: u32| elided.iter().any(|&e| e <= it && it < tree.end(e));
@@ -4177,10 +3949,7 @@ mod tests {
             };
             let copy = tree.subtree(at);
             let (again, used) = blaze_alloc_count::measure(|| tree.subtree(at));
-            assert_eq!(
-                used.allocations, 0,
-                "seed {seed}: a warm copy (its block and text are `Kept`)"
-            );
+            assert_eq!(used.allocations, 0, "seed {seed}: a warm copy (its block and text are `Kept`)");
             same_arrays(&again, &copy, seed);
 
             let splice = || {
@@ -4197,8 +3966,7 @@ mod tests {
 
             if let Some(token) = (0..tree.len()).find(|&it| tree.is_token(it)) {
                 let replace = || {
-                    let Some(tree) = tree.replace_token(token, tree.token_text(token), source.clone())
-                    else {
+                    let Some(tree) = tree.replace_token(token, tree.token_text(token), source.clone()) else {
                         panic!("seed {seed} rejected token at {token}");
                     };
                     tree
@@ -4221,8 +3989,7 @@ mod tests {
         let clone = tree.clone();
         same_arrays(&clone, &tree, 5);
         assert_eq!(clone.kept.elements, tree.kept.elements);
-        let hashes =
-            |tree: &FlatTree| tree.kept.hashes.iter().map(|it| it.value()).collect::<Vec<_>>();
+        let hashes = |tree: &FlatTree| tree.kept.hashes.iter().map(|it| it.value()).collect::<Vec<_>>();
         assert_eq!(hashes(&clone), hashes(&tree));
         assert!(!core::ptr::eq(clone.words.as_ptr(), tree.words.as_ptr()));
     }

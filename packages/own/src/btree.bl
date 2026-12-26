@@ -89,7 +89,9 @@ struct Node<K, V>(NonNull<Leaf<K, V>>);
 impl<K, V> Copy for Node<K, V> {}
 impl<K, V> Clone for Node<K, V> {
     #[inline]
-    fn clone(&self) -> Self { *self }
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<K, V> PartialEq for Node<K, V> {
@@ -492,12 +494,8 @@ impl<K, V> Internal<K, V> {
         debug_assert_ne!(left_ptr, right_ptr);
         // SAFETY: `left_ptr` and `right_ptr` are distinct internal children owned by `self`,
         // disjoint from `self` and from each other, with borrows bounded by `&mut self`.
-        let (left, right) = unsafe {
-            (
-                left_ptr.0.cast::<Internal<K, V>>().as_mut(),
-                right_ptr.0.cast::<Internal<K, V>>().as_mut(),
-            )
-        };
+        let (left, right) =
+            unsafe { (left_ptr.0.cast::<Internal<K, V>>().as_mut(), right_ptr.0.cast::<Internal<K, V>>().as_mut()) };
         (&mut self.leaf, left, right, left_ptr, right_ptr)
     }
 
@@ -585,11 +583,8 @@ impl<K, V> Internal<K, V> {
             // to the map so its length stays the count of what it holds.
             #[cfg(test)]
             let keep = if rn > 0 && plant::on(Plant::BTreeMergeForgetsChild) {
-                let lost_child: NodeRef<'_, K, V> = NodeRef {
-                    ptr: right.edge(rn),
-                    height: child_height - 1,
-                    _borrow: PhantomData,
-                };
+                let lost_child: NodeRef<'_, K, V> =
+                    NodeRef { ptr: right.edge(rn), height: child_height - 1, _borrow: PhantomData };
                 plant::lose(1 + lost_child.node_lengths().sum::<usize>());
                 rn - 1
             } else {
@@ -701,10 +696,7 @@ impl<K, V> Node<K, V> {
         // SAFETY: `self` points to a live node and `parent`/`parent_idx` are initialized and
         // disjoint from `vals`.
         let (up, at) = unsafe {
-            (
-                (&raw const (*self.0.as_ptr()).parent).read(),
-                (&raw const (*self.0.as_ptr()).parent_idx).read(),
-            )
+            ((&raw const (*self.0.as_ptr()).parent).read(), (&raw const (*self.0.as_ptr()).parent_idx).read())
         };
         up.map(|up| (up, usize::from(at)))
     }
@@ -760,7 +752,9 @@ struct NodeRef<'a, K, V> {
 impl<K, V> Copy for NodeRef<'_, K, V> {}
 impl<K, V> Clone for NodeRef<'_, K, V> {
     #[inline]
-    fn clone(&self) -> Self { *self }
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<'a, K, V> NodeRef<'a, K, V> {
@@ -785,9 +779,7 @@ impl<'a, K, V> NodeRef<'a, K, V> {
 
     #[inline]
     fn parent(self) -> Option<(NodeRef<'a, K, V>, usize)> {
-        self.leaf()
-            .parent()
-            .map(|(up, idx)| (NodeRef { ptr: up, height: self.height + 1, _borrow: PhantomData }, idx))
+        self.leaf().parent().map(|(up, idx)| (NodeRef { ptr: up, height: self.height + 1, _borrow: PhantomData }, idx))
     }
 
     fn first_gap(self) -> Gap<K, V> {
@@ -951,9 +943,7 @@ impl<'a, K, V> NodeMut<'a, K, V> {
 
     #[inline]
     fn into_parent(self) -> Option<(NodeMut<'a, K, V>, usize)> {
-        self.leaf()
-            .parent()
-            .map(|(up, idx)| (NodeMut { ptr: up, height: self.height + 1, _borrow: PhantomData }, idx))
+        self.leaf().parent().map(|(up, idx)| (NodeMut { ptr: up, height: self.height + 1, _borrow: PhantomData }, idx))
     }
 
     /// Puts `(key, value)` in at `idx` of a node with room; for an internal node, `right` becomes
@@ -1014,7 +1004,9 @@ struct At<K, V> {
 impl<K, V> Copy for At<K, V> {}
 impl<K, V> Clone for At<K, V> {
     #[inline]
-    fn clone(&self) -> Self { *self }
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 /// A place between two entries in order: edge `idx` of a leaf. Each place has exactly one gap,
@@ -1027,7 +1019,9 @@ struct Gap<K, V> {
 impl<K, V> Copy for Gap<K, V> {}
 impl<K, V> Clone for Gap<K, V> {
     #[inline]
-    fn clone(&self) -> Self { *self }
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<K, V> PartialEq for Gap<K, V> {
@@ -1088,7 +1082,9 @@ struct SpanRef<'a, K, V> {
 impl<K, V> Copy for SpanRef<'_, K, V> {}
 impl<K, V> Clone for SpanRef<'_, K, V> {
     #[inline]
-    fn clone(&self) -> Self { *self }
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<'a, K, V> SpanRef<'a, K, V> {
@@ -1324,9 +1320,11 @@ fn clone_tree<K, V, K2, V2, B: Allocator>(
     let mut cur_src = root;
     loop {
         while cur_src.height > 0 {
-            stack
-                .push(Frame { src: cur_src, state: FrameState::First })
-                .map_err(|_| AllocFailure::CapacityOverflow { what: WHAT, len: MOST_NODES, additional: 1 })?;
+            stack.push(Frame { src: cur_src, state: FrameState::First }).map_err(|_| AllocFailure::CapacityOverflow {
+                what: WHAT,
+                len: MOST_NODES,
+                additional: 1,
+            })?;
             cur_src = cur_src.child(0);
         }
         let src_leaf = cur_src.leaf();
@@ -1830,7 +1828,11 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
 
     /// Puts `value` under `key`, giving back the value it replaced (the key already there is
     /// kept); or, when a node could not be had, the pair, with the map as it was.
-    pub fn try_insert(#[blaze::consumes] &mut self, key: K, #[blaze::consumes] value: V) -> Result<Option<V>, Refused<(K, V)>> {
+    pub fn try_insert(
+        #[blaze::consumes] &mut self,
+        key: K,
+        #[blaze::consumes] value: V,
+    ) -> Result<Option<V>, Refused<(K, V)>> {
         let Some(root) = self.root_ref() else {
             return self.try_insert_first(key, value).map(|_| None);
         };
@@ -2078,7 +2080,13 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     }
 
     /// [`Self::insert_at`] for a full leaf.
-    fn split_and_insert_at(&mut self, leaf: Node<K, V>, idx: usize, key: K, value: V) -> Result<At<K, V>, Refused<(K, V)>> {
+    fn split_and_insert_at(
+        &mut self,
+        leaf: Node<K, V>,
+        idx: usize,
+        key: K,
+        value: V,
+    ) -> Result<At<K, V>, Refused<(K, V)>> {
         // Count the splits: every full node from the leaf up, and a new root when all are.
         let (mut splits_leaf, mut internals) = (false, 0usize);
         let mut probe = self.node_ref(leaf, 0);
@@ -2444,7 +2452,9 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
         self.span.as_mut()?.step()
     }
 
-    fn size_hint(&self) -> (usize, Option<usize>) { (self.left, Some(self.left)) }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
 }
 
 // Both iterators hold the gaps bounding the remaining entries. Walk straight to
@@ -2462,7 +2472,9 @@ macro_rules! walk_entries {
                     for here in leaf.keys_init()[idx..end].iter().zip(&leaf.vals_init()[idx..end]) {
                         yield here;
                     }
-                    if last { return; }
+                    if last {
+                        return;
+                    }
                     let Some(above) = span.climb() else { return };
                     yield above;
                 }
@@ -2505,7 +2517,9 @@ impl<'a, K, V> Iterator for IterMut<'a, K, V> {
         self.span.as_mut()?.next()
     }
 
-    fn size_hint(&self) -> (usize, Option<usize>) { (self.left, Some(self.left)) }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
 }
 
 /// A leaf at a time.
@@ -2559,8 +2573,12 @@ impl<K, V> Clone for Keys<'_, K, V> {
 impl<'a, K, V> Iterator for Keys<'a, K, V> {
     type Item = &'a K;
 
-    fn next(&mut self) -> Option<Self::Item> { self.inner.next().map(|(k, _)| k) }
-    fn size_hint(&self) -> (usize, Option<usize>) { self.inner.size_hint() }
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|(k, _)| k)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
 }
 
 impl<'a, K, V> Walk for Keys<'a, K, V> {
@@ -2572,7 +2590,9 @@ impl<'a, K, V> Walk for Keys<'a, K, V> {
 }
 
 impl<K, V> DoubleEndedIterator for Keys<'_, K, V> {
-    fn next_back(&mut self) -> Option<Self::Item> { self.inner.next_back().map(|(k, _)| k) }
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.inner.next_back().map(|(k, _)| k)
+    }
 }
 
 impl<K, V> ExactSizeIterator for Keys<'_, K, V> {}
@@ -2594,8 +2614,12 @@ impl<K, V> Clone for Values<'_, K, V> {
 impl<'a, K, V> Iterator for Values<'a, K, V> {
     type Item = &'a V;
 
-    fn next(&mut self) -> Option<Self::Item> { self.inner.next().map(|(_, v)| v) }
-    fn size_hint(&self) -> (usize, Option<usize>) { self.inner.size_hint() }
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|(_, v)| v)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
 }
 
 impl<'a, K, V> Walk for Values<'a, K, V> {
@@ -2607,7 +2631,9 @@ impl<'a, K, V> Walk for Values<'a, K, V> {
 }
 
 impl<K, V> DoubleEndedIterator for Values<'_, K, V> {
-    fn next_back(&mut self) -> Option<Self::Item> { self.inner.next_back().map(|(_, v)| v) }
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.inner.next_back().map(|(_, v)| v)
+    }
 }
 
 impl<K, V> ExactSizeIterator for Values<'_, K, V> {}
@@ -2623,8 +2649,12 @@ pub struct ValuesMut<'a, K, V> {
 impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
     type Item = &'a mut V;
 
-    fn next(&mut self) -> Option<Self::Item> { self.inner.next().map(|(_, v)| v) }
-    fn size_hint(&self) -> (usize, Option<usize>) { self.inner.size_hint() }
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|(_, v)| v)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
 }
 
 impl<'a, K, V> Walk for ValuesMut<'a, K, V> {
@@ -2636,7 +2666,9 @@ impl<'a, K, V> Walk for ValuesMut<'a, K, V> {
 }
 
 impl<K, V> DoubleEndedIterator for ValuesMut<'_, K, V> {
-    fn next_back(&mut self) -> Option<Self::Item> { self.inner.next_back().map(|(_, v)| v) }
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.inner.next_back().map(|(_, v)| v)
+    }
 }
 
 impl<K, V> ExactSizeIterator for ValuesMut<'_, K, V> {}
@@ -2663,13 +2695,17 @@ impl<K, V> Clone for Range<'_, K, V> {
 impl<'a, K, V> Iterator for Range<'a, K, V> {
     type Item = (&'a K, &'a V);
 
-    fn next(&mut self) -> Option<Self::Item> { self.span.as_mut()?.next() }
+    fn next(&mut self) -> Option<Self::Item> {
+        self.span.as_mut()?.next()
+    }
 }
 
 walk_entries!(Range);
 
 impl<K, V> DoubleEndedIterator for Range<'_, K, V> {
-    fn next_back(&mut self) -> Option<Self::Item> { self.span.as_mut()?.next_back() }
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.span.as_mut()?.next_back()
+    }
 }
 
 impl<K, V> FusedIterator for Range<'_, K, V> {}
@@ -2687,11 +2723,15 @@ unsafe impl<K: Sync, V: Sync> Sync for RangeMut<'_, K, V> {}
 impl<'a, K, V> Iterator for RangeMut<'a, K, V> {
     type Item = (&'a K, &'a mut V);
 
-    fn next(&mut self) -> Option<Self::Item> { self.span.as_mut()?.next() }
+    fn next(&mut self) -> Option<Self::Item> {
+        self.span.as_mut()?.next()
+    }
 }
 
 impl<K, V> DoubleEndedIterator for RangeMut<'_, K, V> {
-    fn next_back(&mut self) -> Option<Self::Item> { self.span.as_mut()?.next_back() }
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.span.as_mut()?.next_back()
+    }
 }
 
 impl<K, V> FusedIterator for RangeMut<'_, K, V> {}
@@ -3300,11 +3340,7 @@ impl<K: Ord, V> RawBTree<K, V> {
     }
 
     #[inline]
-    pub(crate) fn remove_entry_in<Q: Ord + ?Sized, A: Allocator>(
-        &mut self,
-        alloc: &A,
-        key: &Q,
-    ) -> Option<(K, V)>
+    pub(crate) fn remove_entry_in<Q: Ord + ?Sized, A: Allocator>(&mut self, alloc: &A, key: &Q) -> Option<(K, V)>
     where
         K: Borrow<Q>,
     {
@@ -3321,9 +3357,7 @@ impl<K: Ord, V> RawBTree<K, V> {
         K: Borrow<Q>,
     {
         let (start, end) = (range.start_bound(), range.end_bound());
-        if let (Bound::Included(s) | Bound::Excluded(s), Bound::Included(e) | Bound::Excluded(e)) =
-            (start, end)
-        {
+        if let (Bound::Included(s) | Bound::Excluded(s), Bound::Included(e) | Bound::Excluded(e)) = (start, end) {
             match s.cmp(e) {
                 Ordering::Greater => panic!("blaze_own::cap::BTreeMap::range: start > end"),
                 Ordering::Equal if matches!((start, end), (Bound::Excluded(_), Bound::Excluded(_))) => {

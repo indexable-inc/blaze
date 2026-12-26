@@ -152,7 +152,9 @@ impl SoftFloat {
     pub const fn signature(self) -> (&'static [Ty], Ty) {
         const Q: Ty = Ty::F128;
         match self {
-            SoftFloat::AddTf3 | SoftFloat::SubTf3 | SoftFloat::MulTf3 | SoftFloat::DivTf3 | SoftFloat::FmodF128 => (&[Q, Q], Q),
+            SoftFloat::AddTf3 | SoftFloat::SubTf3 | SoftFloat::MulTf3 | SoftFloat::DivTf3 | SoftFloat::FmodF128 => {
+                (&[Q, Q], Q)
+            }
             SoftFloat::ExtendHfTf2 => (&[Ty::F16], Q),
             SoftFloat::ExtendSfTf2 => (&[Ty::F32], Q),
             SoftFloat::ExtendDfTf2 => (&[Ty::F64], Q),
@@ -243,20 +245,30 @@ impl Out<'_, '_, '_> {
             FloatOp::FptoSi | FloatOp::FptoUi => self.to_int(inst, op == Op::FptoSi, ty, first()?)?,
             FloatOp::SitoFp | FloatOp::UitoFp => self.from_int(inst, op == Op::SitoFp, src, first()?)?,
             FloatOp::Unary(FloatUnary::Sqrt) => {
-                return Err(self.refuse(inst, "an `f128` square root (no compiler_builtins routine; libm's `sqrtf128` is not bound)"));
+                return Err(self.refuse(
+                    inst,
+                    "an `f128` square root (no compiler_builtins routine; libm's `sqrtf128` is not bound)",
+                ));
             }
             FloatOp::Fma => {
-                return Err(self.refuse(inst, "an `f128` fused multiply-add (no compiler_builtins routine; libm's `fmaf128` is not bound)"));
+                return Err(self.refuse(
+                    inst,
+                    "an `f128` fused multiply-add (no compiler_builtins routine; libm's `fmaf128` is not bound)",
+                ));
             }
             FloatOp::Unary(
                 FloatUnary::Floor | FloatUnary::Ceil | FloatUnary::Ftrunc | FloatUnary::Nearest | FloatUnary::Fround,
             ) => {
-                return Err(self.refuse(inst, "an `f128` rounding to an integer (no compiler_builtins routine; libm's is not bound)"));
+                return Err(self.refuse(
+                    inst,
+                    "an `f128` rounding to an integer (no compiler_builtins routine; libm's is not bound)",
+                ));
             }
             FloatOp::Binary(
                 FloatBinary::FminNum | FloatBinary::FmaxNum | FloatBinary::Fminimum | FloatBinary::Fmaximum,
             ) => {
-                return Err(self.refuse(inst, "an `f128` minimum or maximum (no compiler_builtins routine; libm's is not bound)"));
+                return Err(self
+                    .refuse(inst, "an `f128` minimum or maximum (no compiler_builtins routine; libm's is not bound)"));
             }
             FloatOp::Fconst | FloatOp::FconstWide | FloatOp::Bitcast => return Ok(None),
         };

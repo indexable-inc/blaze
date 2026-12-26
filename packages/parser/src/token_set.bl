@@ -21,10 +21,7 @@ impl TokenSet {
         let mut i = 0;
         while i < kinds.len() {
             let discriminant = kinds[i].index();
-            debug_assert!(
-                discriminant <= LAST_TOKEN_KIND_DISCRIMINANT,
-                "Expected a token `SyntaxKind`"
-            );
+            debug_assert!(discriminant <= LAST_TOKEN_KIND_DISCRIMINANT, "Expected a token `SyntaxKind`");
             res = res.with_bit(discriminant);
             i += 1;
         }

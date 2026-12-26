@@ -14,8 +14,7 @@ use gpu::emit::{IrBinOp, IrEntry, IrExpr, IrStmt, IrTy, ShaderModule, emit_msl, 
 
 use crate::bloom::MAX_BLOOM_CLAUSES;
 use crate::kernels::{
-    BM25_LEN_NORM_EPS, COSINE_NORM_SQ_EPS, bm25_batch_score, cosine_similarity_64,
-    trigram_bloom_filter,
+    BM25_LEN_NORM_EPS, COSINE_NORM_SQ_EPS, bm25_batch_score, cosine_similarity_64, trigram_bloom_filter,
 };
 
 /// Identifies one of the three `bfind-gpu` compute kernels for shader emission.
@@ -28,11 +27,7 @@ pub enum KernelId {
 
 impl KernelId {
     /// All three kernels in registration order.
-    pub const ALL: [Self; 3] = [
-        Self::CosineSimilarity64,
-        Self::TrigramBloomFilter,
-        Self::Bm25BatchScore,
-    ];
+    pub const ALL: [Self; 3] = [Self::CosineSimilarity64, Self::TrigramBloomFilter, Self::Bm25BatchScore];
 
     /// The macro-generated [`gpu::EntryDesc`] for this kernel.
     #[inline]
@@ -54,10 +49,10 @@ enum TargetLang {
 static VEC4_TY: IrTy = IrTy::Vec4;
 
 const COSINE_PARAM_TYPES: [IrTy; 4] = [
-    IrTy::Void,                  // t: Thread
-    IrTy::Array(&VEC4_TY, 16),   // query: &[Vec4; 16]
-    IrTy::Vec4,                  // docs: &[Vec4]
-    IrTy::F32,                   // scores: &RawOut<f32>
+    IrTy::Void,                // t: Thread
+    IrTy::Array(&VEC4_TY, 16), // query: &[Vec4; 16]
+    IrTy::Vec4,                // docs: &[Vec4]
+    IrTy::F32,                 // scores: &RawOut<f32>
 ];
 
 const BLOOM_PARAM_TYPES: [IrTy; 5] = [
@@ -117,18 +112,9 @@ fn with_cosine_entry<R>(f: impl FnOnce(&IrEntry<'_>) -> R) -> R {
     let loop_body = [
         IrStmt::Let { name: "q", ty: Some(IrTy::Vec4), mutable: false, init: q_init },
         IrStmt::Let { name: "d", ty: Some(IrTy::Vec4), mutable: false, init: d_init },
-        IrStmt::Assign {
-            target: dot_qd,
-            value: IrExpr::Binary(IrBinOp::Add, &dot_qd, &dot_qd_call),
-        },
-        IrStmt::Assign {
-            target: norm_q_sq,
-            value: IrExpr::Binary(IrBinOp::Add, &norm_q_sq, &dot_qq_call),
-        },
-        IrStmt::Assign {
-            target: norm_d_sq,
-            value: IrExpr::Binary(IrBinOp::Add, &norm_d_sq, &dot_dd_call),
-        },
+        IrStmt::Assign { target: dot_qd, value: IrExpr::Binary(IrBinOp::Add, &dot_qd, &dot_qd_call) },
+        IrStmt::Assign { target: norm_q_sq, value: IrExpr::Binary(IrBinOp::Add, &norm_q_sq, &dot_qq_call) },
+        IrStmt::Assign { target: norm_d_sq, value: IrExpr::Binary(IrBinOp::Add, &norm_d_sq, &dot_dd_call) },
     ];
 
     let eps = IrExpr::LitF32(COSINE_NORM_SQ_EPS);
@@ -147,47 +133,18 @@ fn with_cosine_entry<R>(f: impl FnOnce(&IrEntry<'_>) -> R) -> R {
 
     let body = [
         IrStmt::Let { name: "doc_idx", ty: Some(IrTy::U32), mutable: false, init: doc_idx_init },
-        IrStmt::Let {
-            name: "out_len",
-            ty: Some(IrTy::U32),
-            mutable: false,
-            init: IrExpr::BufferLen("scores"),
-        },
-        IrStmt::Let {
-            name: "doc_count",
-            ty: Some(IrTy::U32),
-            mutable: false,
-            init: doc_count_init,
-        },
+        IrStmt::Let { name: "out_len", ty: Some(IrTy::U32), mutable: false, init: IrExpr::BufferLen("scores") },
+        IrStmt::Let { name: "doc_count", ty: Some(IrTy::U32), mutable: false, init: doc_count_init },
         IrStmt::If { cond: oob_cond, then_body: &early_ret, else_body: &[] },
         IrStmt::Let { name: "base", ty: Some(IrTy::U32), mutable: false, init: base_init },
         IrStmt::Let { name: "dot_qd", ty: Some(IrTy::F32), mutable: true, init: IrExpr::LitF32(0.0) },
-        IrStmt::Let {
-            name: "norm_q_sq",
-            ty: Some(IrTy::F32),
-            mutable: true,
-            init: IrExpr::LitF32(0.0),
-        },
-        IrStmt::Let {
-            name: "norm_d_sq",
-            ty: Some(IrTy::F32),
-            mutable: true,
-            init: IrExpr::LitF32(0.0),
-        },
-        IrStmt::ForRange {
-            var: "lane",
-            start: IrExpr::LitU32(0),
-            end: IrExpr::LitU32(16),
-            body: &loop_body,
-        },
+        IrStmt::Let { name: "norm_q_sq", ty: Some(IrTy::F32), mutable: true, init: IrExpr::LitF32(0.0) },
+        IrStmt::Let { name: "norm_d_sq", ty: Some(IrTy::F32), mutable: true, init: IrExpr::LitF32(0.0) },
+        IrStmt::ForRange { var: "lane", start: IrExpr::LitU32(0), end: IrExpr::LitU32(16), body: &loop_body },
         IrStmt::If { cond: both_ok, then_body: &write_score, else_body: &write_zero },
     ];
 
-    let entry = IrEntry {
-        desc: &cosine_similarity_64::ENTRY,
-        param_types: &COSINE_PARAM_TYPES,
-        body: &body,
-    };
+    let entry = IrEntry { desc: &cosine_similarity_64::ENTRY, param_types: &COSINE_PARAM_TYPES, body: &body };
     f(&entry)
 }
 
@@ -281,50 +238,21 @@ fn with_bloom_entry<R>(f: impl FnOnce(&IrEntry<'_>) -> R) -> R {
     let out_elem = IrExpr::Index(&matches, &doc_idx);
     let body = [
         IrStmt::Let { name: "doc_idx", ty: Some(IrTy::U32), mutable: false, init: doc_idx_init },
-        IrStmt::Let {
-            name: "out_len",
-            ty: Some(IrTy::U32),
-            mutable: false,
-            init: IrExpr::BufferLen("matches"),
-        },
+        IrStmt::Let { name: "out_len", ty: Some(IrTy::U32), mutable: false, init: IrExpr::BufferLen("matches") },
         IrStmt::Let { name: "doc_cap", ty: Some(IrTy::U32), mutable: false, init: doc_cap_init },
-        IrStmt::Let {
-            name: "doc_limit",
-            ty: Some(IrTy::U32),
-            mutable: false,
-            init: doc_limit_init,
-        },
+        IrStmt::Let { name: "doc_limit", ty: Some(IrTy::U32), mutable: false, init: doc_limit_init },
         IrStmt::If { cond: oob_cond, then_body: &early_ret, else_body: &[] },
-        IrStmt::Let {
-            name: "clause_cap",
-            ty: Some(IrTy::U32),
-            mutable: false,
-            init: clause_cap_init,
-        },
-        IrStmt::Let {
-            name: "clause_count",
-            ty: Some(IrTy::U32),
-            mutable: false,
-            init: clause_count_init,
-        },
+        IrStmt::Let { name: "clause_cap", ty: Some(IrTy::U32), mutable: false, init: clause_cap_init },
+        IrStmt::Let { name: "clause_count", ty: Some(IrTy::U32), mutable: false, init: clause_count_init },
         IrStmt::Let { name: "d_base", ty: Some(IrTy::U32), mutable: false, init: d_base_init },
         IrStmt::Let { name: "d0", ty: Some(IrTy::UVec4), mutable: false, init: d0_init },
         IrStmt::Let { name: "d1", ty: Some(IrTy::UVec4), mutable: false, init: d1_init },
         IrStmt::Let { name: "hit_mask", ty: Some(IrTy::U32), mutable: true, init: IrExpr::LitU32(0) },
-        IrStmt::ForRange {
-            var: "c",
-            start: IrExpr::LitU32(0),
-            end: clause_count,
-            body: &loop_body,
-        },
+        IrStmt::ForRange { var: "c", start: IrExpr::LitU32(0), end: clause_count, body: &loop_body },
         IrStmt::Assign { target: out_elem, value: hit_mask },
     ];
 
-    let entry = IrEntry {
-        desc: &trigram_bloom_filter::ENTRY,
-        param_types: &BLOOM_PARAM_TYPES,
-        body: &body,
-    };
+    let entry = IrEntry { desc: &trigram_bloom_filter::ENTRY, param_types: &BLOOM_PARAM_TYPES, body: &body };
     f(&entry)
 }
 
@@ -378,10 +306,7 @@ fn with_bm25_entry<R>(f: impl FnOnce(&IrEntry<'_>) -> R) -> R {
     let exact_nonzero = IrExpr::Binary(IrBinOp::Ne, &exact_den, &IrExpr::LitF32(0.0));
     let exact_cond = IrExpr::Binary(IrBinOp::And, &exact_positive, &exact_nonzero);
     let exact_term = IrExpr::Binary(IrBinOp::Div, &exact_num, &exact_den);
-    let add_exact = [IrStmt::Assign {
-        target: score,
-        value: IrExpr::Binary(IrBinOp::Add, &score, &exact_term),
-    }];
+    let add_exact = [IrStmt::Assign { target: score, value: IrExpr::Binary(IrBinOp::Add, &score, &exact_term) }];
 
     let prefix_positive = IrExpr::Binary(IrBinOp::Gt, &tf_prefix, &IrExpr::LitF32(0.0));
     let prefix_tf_k = IrExpr::Binary(IrBinOp::Mul, &tf_prefix, &k1_plus_1);
@@ -390,10 +315,7 @@ fn with_bm25_entry<R>(f: impl FnOnce(&IrEntry<'_>) -> R) -> R {
     let prefix_nonzero = IrExpr::Binary(IrBinOp::Ne, &prefix_den, &IrExpr::LitF32(0.0));
     let prefix_cond = IrExpr::Binary(IrBinOp::And, &prefix_positive, &prefix_nonzero);
     let prefix_term = IrExpr::Binary(IrBinOp::Div, &prefix_num, &prefix_den);
-    let add_prefix = [IrStmt::Assign {
-        target: score,
-        value: IrExpr::Binary(IrBinOp::Add, &score, &prefix_term),
-    }];
+    let add_prefix = [IrStmt::Assign { target: score, value: IrExpr::Binary(IrBinOp::Add, &score, &prefix_term) }];
 
     let out_elem = IrExpr::Index(&scores, &doc_idx);
 
@@ -403,38 +325,13 @@ fn with_bm25_entry<R>(f: impl FnOnce(&IrEntry<'_>) -> R) -> R {
         IrStmt::If { cond: oob_cond, then_body: &early_ret, else_body: &[] },
         IrStmt::Let { name: "s", ty: Some(IrTy::Vec4), mutable: false, init: s_init },
         IrStmt::Let { name: "tf_exact", ty: Some(IrTy::F32), mutable: false, init: tf_exact_init },
-        IrStmt::Let {
-            name: "tf_prefix",
-            ty: Some(IrTy::F32),
-            mutable: false,
-            init: tf_prefix_init,
-        },
+        IrStmt::Let { name: "tf_prefix", ty: Some(IrTy::F32), mutable: false, init: tf_prefix_init },
         IrStmt::Let { name: "len_norm", ty: Some(IrTy::F32), mutable: false, init: len_norm_init },
-        IrStmt::Let {
-            name: "path_prior",
-            ty: Some(IrTy::F32),
-            mutable: false,
-            init: path_prior_init,
-        },
-        IrStmt::Let {
-            name: "idf_exact",
-            ty: Some(IrTy::F32),
-            mutable: false,
-            init: idf_exact_init,
-        },
-        IrStmt::Let {
-            name: "idf_prefix",
-            ty: Some(IrTy::F32),
-            mutable: false,
-            init: idf_prefix_init,
-        },
+        IrStmt::Let { name: "path_prior", ty: Some(IrTy::F32), mutable: false, init: path_prior_init },
+        IrStmt::Let { name: "idf_exact", ty: Some(IrTy::F32), mutable: false, init: idf_exact_init },
+        IrStmt::Let { name: "idf_prefix", ty: Some(IrTy::F32), mutable: false, init: idf_prefix_init },
         IrStmt::Let { name: "k1", ty: Some(IrTy::F32), mutable: false, init: k1_init },
-        IrStmt::Let {
-            name: "k1_plus_1",
-            ty: Some(IrTy::F32),
-            mutable: false,
-            init: k1_plus_1_init,
-        },
+        IrStmt::Let { name: "k1_plus_1", ty: Some(IrTy::F32), mutable: false, init: k1_plus_1_init },
         IrStmt::Let { name: "k1_norm", ty: Some(IrTy::F32), mutable: false, init: k1_norm_init },
         IrStmt::Let { name: "score", ty: Some(IrTy::F32), mutable: true, init: path_prior },
         IrStmt::If { cond: exact_cond, then_body: &add_exact, else_body: &[] },
@@ -442,11 +339,7 @@ fn with_bm25_entry<R>(f: impl FnOnce(&IrEntry<'_>) -> R) -> R {
         IrStmt::Assign { target: out_elem, value: score },
     ];
 
-    let entry = IrEntry {
-        desc: &bm25_batch_score::ENTRY,
-        param_types: &BM25_PARAM_TYPES,
-        body: &body,
-    };
+    let entry = IrEntry { desc: &bm25_batch_score::ENTRY, param_types: &BM25_PARAM_TYPES, body: &body };
     f(&entry)
 }
 
@@ -555,8 +448,5 @@ pub fn emit_all_msl_in<A: Allocator>(alloc: A) -> Result<String<A>, ShaderError>
 #[test]
 fn shader_emission_preserves_allocator_refusal() {
     let alloc = blaze_own::testing::FailAt::at(blaze_own::testing::heap().alloc(), 0);
-    assert!(matches!(
-        emit_all_msl_in(alloc),
-        Err(ShaderError::Allocation(AllocFailure::Refused { .. }))
-    ));
+    assert!(matches!(emit_all_msl_in(alloc), Err(ShaderError::Allocation(AllocFailure::Refused { .. }))));
 }

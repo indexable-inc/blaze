@@ -1,5 +1,5 @@
-use crate::{Filter, Key, Kind, Order, Ordering, Place, Sorter, key};
 use crate::number::{Number, numeric_image};
+use crate::{Filter, Key, Kind, Order, Ordering, Place, Sorter, key};
 use std::fs::File;
 use std::io::{Seek, Write};
 
@@ -24,11 +24,13 @@ fn order(options: &str) -> Order {
 
 fn sorted(sorter: &Sorter, texts: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
-    sorter.sort(texts.iter().map(|text| file(text)).collect(), mut |line: &[u8]| {
-        out.extend_from_slice(line);
-        out.push(b'\n');
-        Ok(())
-    }).unwrap();
+    sorter
+        .sort(texts.iter().map(|text| file(text)).collect(), mut |line: &[u8]| {
+            out.extend_from_slice(line);
+            out.push(b'\n');
+            Ok(())
+        })
+        .unwrap();
     out
 }
 
@@ -53,9 +55,10 @@ fn numbers_are_ordered_by_their_keys_as_by_their_digits() {
     let nines = "9".repeat(17);
     let long = ["9".repeat(62), "9".repeat(63), "1".to_owned() + &"0".repeat(63), "9".repeat(100)];
     let short = [
-        "", "x", "-", "-x", "0", "-0", "00", "-0.0", ".", "-.", ".5", "0.5", "-.5", "0.05", "1", "01", "1.", "1.0", "1.5", "1.50", "1.5.7",
-        "10", "9", "12", "123456", "100000000000000000", "100000000000000001", "0.00000000000000001", "0.000000000000000001",
-        "0.0000000000000000010", "12345678901234567", "12345678901234567.0", "12345678901234567.1", "123456789012345678", "1-2", "--1",
+        "", "x", "-", "-x", "0", "-0", "00", "-0.0", ".", "-.", ".5", "0.5", "-.5", "0.05", "1", "01", "1.", "1.0",
+        "1.5", "1.50", "1.5.7", "10", "9", "12", "123456", "100000000000000000", "100000000000000001",
+        "0.00000000000000001", "0.000000000000000001", "0.0000000000000000010", "12345678901234567",
+        "12345678901234567.0", "12345678901234567.1", "123456789012345678", "1-2", "--1",
     ];
     let mut texts: Vec<String> = short.iter().map(|text| text.to_string()).collect();
     texts.extend([format!("{nines}.0"), format!("{nines}.000001")]);
@@ -70,7 +73,10 @@ fn numbers_are_ordered_by_their_keys_as_by_their_digits() {
             let order = Number::read(a.as_bytes()).0.compare(&Number::read(b.as_bytes()).0);
             let keys = left.key.cmp(&right.key);
             assert!(keys == .Equal || keys == order, "{a} and {b}: the keys say {keys:?}, the digits {order:?}");
-            assert!(keys != .Equal || order == .Equal || !(left.exact && right.exact), "{a} and {b} have one key and are not equal");
+            assert!(
+                keys != .Equal || order == .Equal || !(left.exact && right.exact),
+                "{a} and {b} have one key and are not equal"
+            );
         }
     }
     assert!(numeric_image(b"-12345678901234567").exact && !numeric_image(b"123456789012345678").exact);
@@ -94,11 +100,16 @@ fn what_is_no_key_is_refused() {
 
 /// Lines from few words, so that many are equal or have equal keys.
 fn lines(count: usize, seed: u64) -> Vec<Vec<u8>> {
-    let words = [&b"a"[..], b"B", b"b", b"-3", b"12", b"7.5", b" ", b"\t", b"x9", b"x10", b"2K", b"\0", b"\xff", b"mar"];
+    let words =
+        [&b"a"[..], b"B", b"b", b"-3", b"12", b"7.5", b" ", b"\t", b"x9", b"x10", b"2K", b"\0", b"\xff", b"mar"];
     let mut rng = rng::SplitMix64::new(seed);
-    (0..count).map(|_| {
-        (0..rng.next_u64() % 5).flat_map(|_| words[(rng.next_u64() % words.len() as u64) as usize].to_vec()).collect()
-    }).collect()
+    (0..count)
+        .map(|_| {
+            (0..rng.next_u64() % 5)
+                .flat_map(|_| words[(rng.next_u64() % words.len() as u64) as usize].to_vec())
+                .collect()
+        })
+        .collect()
 }
 
 #[test]

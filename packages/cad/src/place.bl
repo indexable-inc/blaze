@@ -12,13 +12,13 @@
 
 #![blaze::limit(io)]
 
+use crate::VecGuard;
 use blaze_cad_field::{
-    CadPlant, CompileOpts, Detail, Ex, Graph, InspectError, Lanes, Name, Placement, Points, Scratch, Solid, Tape, compile,
-    eval_box_with, eval_grad, eval_point, eval_points, section, simplify,
+    CadPlant, CompileOpts, Detail, Ex, Graph, InspectError, Lanes, Name, Placement, Points, Scratch, Solid, Tape,
+    compile, eval_box_with, eval_grad, eval_point, eval_points, section, simplify,
 };
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted};
-use crate::VecGuard;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::Length;
@@ -109,8 +109,11 @@ fn with_min_heap<T: Copy, R>(
 fn min_heap_push<T>(h: &mut Vec<MinEntry<T>>, entry: MinEntry<T>, alloc: Alloc<'_>) -> Result<(), ModelError> {
     if entry.key.is_nan() {
         return Err(InspectError::Argument {
-            arg: "branch-and-bound key", value: entry.key, accepted: "an ordered bound",
-        }.into());
+            arg: "branch-and-bound key",
+            value: entry.key,
+            accepted: "an ordered bound",
+        }
+        .into());
     }
     with alloc = alloc { h.try_push(entry) }.map_err(crate::push_failure("branch-and-bound heap"))?;
     let mut i = h.as_slice().len().saturating_sub(1);
@@ -176,9 +179,7 @@ fn exact_axis_extent(
     sc: &mut Scratch<'_>,
 ) -> Result<Option<f64>, ModelError> {
     let alloc = sc.alloc();
-    let key_of = |b: &Aabb3| -> f64 {
-        if find_max { -axis_val(b.hi, axis) } else { axis_val(b.lo, axis) }
-    };
+    let key_of = |b: &Aabb3| -> f64 { if find_max { -axis_val(b.hi, axis) } else { axis_val(b.lo, axis) } };
     with_min_heap(alloc, MinEntry { key: key_of(root), cell: *root }, |heap| {
         let mut best = if find_max { f64::NEG_INFINITY } else { f64::INFINITY };
         let mut found_any = false;
@@ -237,12 +238,7 @@ fn exact_axis_extent(
 }
 
 /// Computes the tight exact axis-aligned bounding box of `tape` to within `tol` on every face.
-pub fn exact_bounds(
-    tape: &Tape<'_>,
-    tol: Length,
-    most_boxes: u32,
-    sc: &mut Scratch<'_>,
-) -> Result<Aabb3, ModelError> {
+pub fn exact_bounds(tape: &Tape<'_>, tol: Length, most_boxes: u32, sc: &mut Scratch<'_>) -> Result<Aabb3, ModelError> {
     positive_length("exact_bounds", "tol", tol)?;
     let root = tape.aabb();
     if root.is_empty() {
@@ -456,7 +452,8 @@ struct ContactBudget {
 
 impl ContactBudget {
     fn spend_box(&mut self, what: &'static str) -> Result<(), InspectError> {
-        self.remaining = self.remaining.checked_sub(1).ok_or(InspectError::Budget { what, most: u64::from(self.most) })?;
+        self.remaining =
+            self.remaining.checked_sub(1).ok_or(InspectError::Budget { what, most: u64::from(self.most) })?;
         Ok(())
     }
 }
@@ -526,7 +523,13 @@ fn closest_points_between(
         let mut best_a = ba0.center();
         let mut best_b = bb0.center();
 
-        let try_witness = |pa: Vec3, pb: Vec3, best_d: &mut f64, best_a: &mut Vec3, best_b: &mut Vec3, sc: &mut Scratch<'_>| -> Result<(), ModelError> {
+        let try_witness = |pa: Vec3,
+                           pb: Vec3,
+                           best_d: &mut f64,
+                           best_a: &mut Vec3,
+                           best_b: &mut Vec3,
+                           sc: &mut Scratch<'_>|
+         -> Result<(), ModelError> {
             if eval_point(ta, pa, sc)? <= 1e-6 && eval_point(tb, pb, sc)? <= 1e-6 {
                 let d = (pa - pb).length();
                 if d < *best_d {
@@ -680,19 +683,16 @@ pub fn contact_graph<'a, P: Planted<CadPlant>>(
         return Err(InspectError::Budget { what: "contact_graph result bytes", most: 128 << 20 }.into());
     }
     crate::part_number(n)?;
-    let mut out = VecGuard::try_with_capacity(pair_cap, alloc)
-        .map_err(crate::allocation("contact_graph pairs"))?;
+    let mut out = VecGuard::try_with_capacity(pair_cap, alloc).map_err(crate::allocation("contact_graph pairs"))?;
     if n < 2 {
         return Ok(out.into_vec());
     }
 
-    let mut tapes: VecGuard<'_, Tape<'_>> = VecGuard::try_with_capacity(n, scratch)
-        .map_err(crate::allocation("contact_graph tapes"))?;
+    let mut tapes: VecGuard<'_, Tape<'_>> =
+        VecGuard::try_with_capacity(n, scratch).map_err(crate::allocation("contact_graph tapes"))?;
     for part in parts {
         let t = placed_tape(g, part, Detail::Shape, scratch)?;
-        tapes
-            .try_push(t)
-            .map_err(crate::push_failure("contact_graph tapes"))?;
+        tapes.try_push(t).map_err(crate::push_failure("contact_graph tapes"))?;
     }
 
     let mut sc = Scratch::new(scratch);
@@ -735,12 +735,7 @@ pub struct SectionReport {
 }
 
 impl SectionReport {
-    const EMPTY: Self = Self {
-        loop_count: 0,
-        area_mm2: 0.0,
-        perimeter_mm: 0.0,
-        bounds_xy: [Length::ZERO; 4],
-    };
+    const EMPTY: Self = Self { loop_count: 0, area_mm2: 0.0, perimeter_mm: 0.0, bounds_xy: [Length::ZERO; 4] };
 }
 
 impl Show for SectionReport {
@@ -755,16 +750,7 @@ impl Show for SectionReport {
     }
 }
 
-fn edge_interp(
-    edge: u8,
-    x0: f64,
-    y0: f64,
-    step: f64,
-    v00: f64,
-    v10: f64,
-    v11: f64,
-    v01: f64,
-) -> (f64, f64) {
+fn edge_interp(edge: u8, x0: f64, y0: f64, step: f64, v00: f64, v10: f64, v11: f64, v01: f64) -> (f64, f64) {
     let frac = |a: f64, b: f64| -> f64 {
         // Samples are finite. Handle exact hits before scaling so the divisor is nonzero.
         if a == 0.0 {
@@ -831,7 +817,8 @@ fn uf_union(parent: &mut [usize], rank: &mut [u8], a: usize, b: usize) -> Result
     } else {
         *parent.get_mut(rb).ok_or(INVALID_COMPONENT)? = ra;
     }
-    *rank.get_mut(ra).ok_or(INVALID_COMPONENT)? = a_rank.checked_add(u8::from(a_rank == b_rank)).ok_or(INVALID_COMPONENT)?;
+    *rank.get_mut(ra).ok_or(INVALID_COMPONENT)? =
+        a_rank.checked_add(u8::from(a_rank == b_rank)).ok_or(INVALID_COMPONENT)?;
     *rank.get_mut(rb).ok_or(INVALID_COMPONENT)? = b_rank;
     Ok(())
 }
@@ -846,8 +833,7 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     scratch: Alloc<'_>,
 ) -> Result<SectionReport, ModelError> {
     positive_length("section_metrics", "step", o.step)?;
-    let t3 = compile(g, solid.id(), CompileOpts { alloc: scratch, detail: o.detail, .. })
-        .map_err(ModelError::Compile)?;
+    let t3 = compile(g, solid.id(), CompileOpts { alloc: scratch, detail: o.detail, .. }).map_err(ModelError::Compile)?;
     let b3 = t3.aabb();
     if b3.is_empty() {
         return Ok(SectionReport::EMPTY);
@@ -904,9 +890,7 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     }))?;
     let nx_us = usize::try_from(nx).map_err(crate::out_of_range(ModelError::Alloc { what: "section grid width" }))?;
     let ny_us = usize::try_from(ny).map_err(crate::out_of_range(ModelError::Alloc { what: "section grid height" }))?;
-    let total_samples = nx_us
-        .checked_mul(ny_us)
-        .ok_or(ModelError::Alloc { what: "section sample grid" })?;
+    let total_samples = nx_us.checked_mul(ny_us).ok_or(ModelError::Alloc { what: "section sample grid" })?;
 
     // Horizontal and vertical IDs each occupy one full grid. Validate before allocating either.
     let edge_table_len = total_samples
@@ -931,21 +915,20 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     };
     let eval_tape = simplified.as_ref().unwrap_or(&t2);
 
-    let mut xs: VecGuard<'_, f64> = VecGuard::try_with_capacity(nx_us, scratch)
-        .map_err(crate::allocation("section x coords"))?;
-    let mut ys: VecGuard<'_, f64> = VecGuard::try_with_capacity(nx_us, scratch)
-        .map_err(crate::allocation("section y coords"))?;
-    let mut zs: VecGuard<'_, f64> = VecGuard::try_with_capacity(nx_us, scratch)
-        .map_err(crate::allocation("section z coords"))?;
+    let mut xs: VecGuard<'_, f64> =
+        VecGuard::try_with_capacity(nx_us, scratch).map_err(crate::allocation("section x coords"))?;
+    let mut ys: VecGuard<'_, f64> =
+        VecGuard::try_with_capacity(nx_us, scratch).map_err(crate::allocation("section y coords"))?;
+    let mut zs: VecGuard<'_, f64> =
+        VecGuard::try_with_capacity(nx_us, scratch).map_err(crate::allocation("section z coords"))?;
     for ix in 0..nx {
-        xs.try_push(origin_x + f64::from(ix) * step_m)
-            .map_err(crate::push_failure("section x coords"))?;
+        xs.try_push(origin_x + f64::from(ix) * step_m).map_err(crate::push_failure("section x coords"))?;
         ys.try_push(0.0).map_err(crate::push_failure("section y coords"))?;
         zs.try_push(0.0).map_err(crate::push_failure("section z coords"))?;
     }
 
-    let mut values: VecGuard<'_, f64> = VecGuard::try_with_capacity(total_samples, scratch)
-        .map_err(crate::allocation("section sample grid"))?;
+    let mut values: VecGuard<'_, f64> =
+        VecGuard::try_with_capacity(total_samples, scratch).map_err(crate::allocation("section sample grid"))?;
     for _ in 0..total_samples {
         values.try_push(0.0).map_err(crate::push_failure("section sample grid"))?;
     }
@@ -953,18 +936,26 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     for (iy, row) in (0..ny).zip(values.as_mut_slice().chunks_exact_mut(nx_us)) {
         let y = origin_y + f64::from(iy) * step_m;
         ys.as_mut_slice().fill(y);
-        eval_points(eval_tape, Points { x: xs.as_slice(), y: ys.as_slice(), z: zs.as_slice() }, row, Lanes::Eight, &mut sc)?;
+        eval_points(
+            eval_tape,
+            Points { x: xs.as_slice(), y: ys.as_slice(), z: zs.as_slice() },
+            row,
+            Lanes::Eight,
+            &mut sc,
+        )?;
         if row.iter().any(|v| !v.is_finite()) {
             return Err(ModelError::Argument {
-                function: "section_metrics", arg: "solid", accepted: "finite section samples",
+                function: "section_metrics",
+                arg: "solid",
+                accepted: "finite section samples",
             });
         }
     }
 
-    let mut parent: VecGuard<'_, usize> = VecGuard::try_with_capacity(edge_table_len, scratch)
-        .map_err(crate::allocation("section union-find"))?;
-    let mut rank: VecGuard<'_, u8> = VecGuard::try_with_capacity(edge_table_len, scratch)
-        .map_err(crate::allocation("section active edges"))?;
+    let mut parent: VecGuard<'_, usize> =
+        VecGuard::try_with_capacity(edge_table_len, scratch).map_err(crate::allocation("section union-find"))?;
+    let mut rank: VecGuard<'_, u8> =
+        VecGuard::try_with_capacity(edge_table_len, scratch).map_err(crate::allocation("section active edges"))?;
     for k in 0..edge_table_len {
         parent.try_push(k).map_err(crate::push_failure("section union-find"))?;
         rank.try_push(0).map_err(crate::push_failure("section active edges"))?;
@@ -983,7 +974,8 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
         let row1 = row0 + nx_us;
         let y0 = origin_y + f64::from(iy) * step_m;
         for (ix_us, ix) in (0..nx - 1).enumerate() {
-            let invalid = ModelError::Argument { function: "section_metrics", arg: "grid", accepted: "four samples per cell" };
+            let invalid =
+                ModelError::Argument { function: "section_metrics", arg: "grid", accepted: "four samples per cell" };
             let v00 = *values.as_slice().get(row0 + ix_us).ok_or(invalid)?;
             let v10 = *values.as_slice().get(row0 + ix_us + 1).ok_or(invalid)?;
             let v11 = *values.as_slice().get(row1 + ix_us + 1).ok_or(invalid)?;
@@ -1004,24 +996,12 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
                 2 => [(1, 0), (255, 255)],
                 3 => [(1, 3), (255, 255)],
                 4 => [(2, 1), (255, 255)],
-                5 => {
-                    if center_in {
-                        [(2, 3), (0, 1)]
-                    } else {
-                        [(0, 3), (2, 1)]
-                    }
-                }
+                5 => if center_in { [(2, 3), (0, 1)] } else { [(0, 3), (2, 1)] },
                 6 => [(2, 0), (255, 255)],
                 7 => [(2, 3), (255, 255)],
                 8 => [(3, 2), (255, 255)],
                 9 => [(0, 2), (255, 255)],
-                10 => {
-                    if center_in {
-                        [(1, 2), (3, 0)]
-                    } else {
-                        [(1, 0), (3, 2)]
-                    }
-                }
+                10 => if center_in { [(1, 2), (3, 0)] } else { [(1, 0), (3, 2)] },
                 11 => [(1, 2), (255, 255)],
                 12 => [(3, 1), (255, 255)],
                 13 => [(0, 1), (255, 255)],

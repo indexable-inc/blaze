@@ -8,10 +8,10 @@ use std::{format, vec::Vec as StdVec};
 
 use blaze_sim::{Broke, Config, Tape};
 
+use crate::{Timer, TimerWheel};
 use blaze_collection_check::plant::Plant;
 use blaze_collection_check::{Failing, Why, counted, ensure, no_leaks, planted, step, under_every_failure};
 use blaze_own::Heap4;
-use crate::{Timer, TimerWheel};
 
 /// A span of ticks of any scale: below `2^k` for a drawn `k`.
 fn ticks(tape: &Tape, label: &'static str) -> u64 {
@@ -47,9 +47,13 @@ fn wheel_case(tape: &Tape) -> Result<(), Broke> {
                     now += ticks(tape, "advance");
                     let lower = wheel.next_deadline();
                     let least = model.iter().filter(|t| t.2).map(|t| t.1).min();
-                    ensure(lower.is_some() == least.is_some(), || format!("next_deadline {lower:?} with the least {least:?}"))?;
+                    ensure(lower.is_some() == least.is_some(), || {
+                        format!("next_deadline {lower:?} with the least {least:?}")
+                    })?;
                     if let (Some(lower), Some(least)) = (lower, least) {
-                        ensure(lower <= least.max(wheel.elapsed()), || format!("next_deadline {lower} is past the least {least}"))?;
+                        ensure(lower <= least.max(wheel.elapsed()), || {
+                            format!("next_deadline {lower} is past the least {least}")
+                        })?;
                     }
                     while let Some((timer, tag)) = wheel.poll(now) {
                         let k = blaze_int::idx(tag);
@@ -61,7 +65,10 @@ fn wheel_case(tape: &Tape) -> Result<(), Broke> {
                         entry.2 = false;
                     }
                     if let Some(late) = model.iter().position(|t| t.2 && t.1 <= now) {
-                        return Err(Broke::Oracle(format!("timer {late} due at {} still waits at {now}", model[late].1)));
+                        return Err(Broke::Oracle(format!(
+                            "timer {late} due at {} still waits at {now}",
+                            model[late].1
+                        )));
                     }
                 }
             }
@@ -119,7 +126,9 @@ fn heap_and_wheel_try_forms_fail_cleanly_at_every_allocation() -> Result<(), Bro
         };
         for n in [5u64, 3, 9, 1, 7, 2, 8] {
             step(&mut heap, look, |h| {
-                h.try_push(n).map_err(|r| if r.value == n { Why::from(r) } else { Why::Changed(format!("{} came back", r.value)) })
+                h.try_push(n).map_err(|r| {
+                    if r.value == n { Why::from(r) } else { Why::Changed(format!("{} came back", r.value)) }
+                })
             })?;
         }
         step(&mut heap, look, |h| h.try_reserve(30))?;
@@ -130,7 +139,9 @@ fn heap_and_wheel_try_forms_fail_cleanly_at_every_allocation() -> Result<(), Bro
         let look = |w: &TimerWheel<u64, &Failing>| (w.len(), w.next_deadline());
         for n in 0..6u64 {
             step(&mut wheel, look, |w| {
-                w.try_insert(n * 1000, n).map_err(|r| if r.value == n { Why::from(r) } else { Why::Changed(format!("{} came back", r.value)) })
+                w.try_insert(n * 1000, n).map_err(|r| {
+                    if r.value == n { Why::from(r) } else { Why::Changed(format!("{} came back", r.value)) }
+                })
             })?;
         }
         step(&mut wheel, look, |w| w.try_reserve(20))?;

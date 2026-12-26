@@ -13,12 +13,7 @@ impl Gpu {
         f: impl FnOnce(&mut GpuScope<'g, 'check>) -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
         check_stop(check)?;
-        let mut scope = GpuScope {
-            gpu: self,
-            check,
-            dispatches: 0,
-            threads_executed: 0,
-        };
+        let mut scope = GpuScope { gpu: self, check, dispatches: 0, threads_executed: 0 };
         f(&mut scope)
     }
 }
@@ -46,10 +41,7 @@ impl Grid {
     #[blaze::limit(io)]
     pub fn cover_1d(count: u32, threads_x: u32) -> Result<Grid, GpuError> {
         if count == 0 || threads_x == 0 {
-            return Err(GpuError::InvalidGrid {
-                groups: [0, 1, 1],
-                threads: [threads_x, 1, 1],
-            });
+            return Err(GpuError::InvalidGrid { groups: [0, 1, 1], threads: [threads_x, 1, 1] });
         }
         let groups_x = count.saturating_sub(1).checked_div(threads_x).unwrap_or(0).saturating_add(1);
         Grid::new([groups_x, 1, 1], [threads_x, 1, 1])
@@ -58,17 +50,9 @@ impl Grid {
     /// 2D grid covering at least `width` × `height` invocations with `threads_x` × `threads_y`
     /// threads per workgroup.
     #[blaze::limit(io)]
-    pub fn cover_2d(
-        width: u32,
-        height: u32,
-        threads_x: u32,
-        threads_y: u32,
-    ) -> Result<Grid, GpuError> {
+    pub fn cover_2d(width: u32, height: u32, threads_x: u32, threads_y: u32) -> Result<Grid, GpuError> {
         if width == 0 || height == 0 || threads_x == 0 || threads_y == 0 {
-            return Err(GpuError::InvalidGrid {
-                groups: [0, 0, 1],
-                threads: [threads_x, threads_y, 1],
-            });
+            return Err(GpuError::InvalidGrid { groups: [0, 0, 1], threads: [threads_x, threads_y, 1] });
         }
         let groups_x = width.saturating_sub(1).checked_div(threads_x).unwrap_or(0).saturating_add(1);
         let groups_y = height.saturating_sub(1).checked_div(threads_y).unwrap_or(0).saturating_add(1);
@@ -79,10 +63,7 @@ impl Grid {
     /// overflows.
     #[blaze::limit(io)]
     pub fn validate(&self) -> Result<(), GpuError> {
-        let err = || GpuError::InvalidGrid {
-            groups: self.groups,
-            threads: self.threads,
-        };
+        let err = || GpuError::InvalidGrid { groups: self.groups, threads: self.threads };
         let [gx, gy, gz] = self.groups;
         let [tx, ty, tz] = self.threads;
         let mut total: u64 = 1;
@@ -184,11 +165,7 @@ impl<'g, 'check> GpuScope<'g, 'check> {
     /// run before the dispatch and before every workgroup, aborting with
     /// [`GpuError::Cancelled`] or [`GpuError::Deadline`] if tripped.
     #[blaze::may(panic, alloc, block, suspend, positions, state)]
-    pub fn dispatch(
-        &mut self,
-        grid: Grid,
-        mut kernel: impl FnMut(ThreadId),
-    ) -> Result<DispatchStats, GpuError> {
+    pub fn dispatch(&mut self, grid: Grid, mut kernel: impl FnMut(ThreadId)) -> Result<DispatchStats, GpuError> {
         grid.validate()?;
         check_stop(self.check)?;
 
@@ -228,10 +205,6 @@ impl<'g, 'check> GpuScope<'g, 'check> {
         self.dispatches += 1;
         self.threads_executed += threads_executed;
 
-        Ok(DispatchStats {
-            groups_executed,
-            threads_executed,
-            backend: self.gpu.backend,
-        })
+        Ok(DispatchStats { groups_executed, threads_executed, backend: self.gpu.backend })
     }
 }

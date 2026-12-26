@@ -92,7 +92,11 @@ impl<'s> TermChild<'s> {
         } else {
             PREFIX
         };
-        Err(RunError { step: RunStep::Recv, proc: Some(self.id), fault: RunFault::Channel(ChannelError::Torn { have: into.len(), want }) })
+        Err(RunError {
+            step: RunStep::Recv,
+            proc: Some(self.id),
+            fault: RunFault::Channel(ChannelError::Torn { have: into.len(), want }),
+        })
     }
 }
 
@@ -133,7 +137,12 @@ impl RunChild for &mut TermChild<'_> {
         self.inner.now()
     }
 
-    fn recv_message<A: Allocator>(&mut self, into: &mut blaze_own::Vec<u8, A>, most: u32, deadline: Deadline) -> Result<Message, RunError> {
+    fn recv_message<A: Allocator>(
+        &mut self,
+        into: &mut blaze_own::Vec<u8, A>,
+        most: u32,
+        deadline: Deadline,
+    ) -> Result<Message, RunError> {
         if self.ended.is_some() {
             return self.closed(into);
         }
@@ -149,7 +158,11 @@ impl RunChild for &mut TermChild<'_> {
 
     fn send(&mut self, bytes: &[u8], deadline: Deadline) -> Result<(), RunError> {
         if self.ended.is_some() {
-            return Err(RunError { step: RunStep::Send, proc: Some(self.id), fault: RunFault::Channel(ChannelError::Hangup) });
+            return Err(RunError {
+                step: RunStep::Send,
+                proc: Some(self.id),
+                fault: RunFault::Channel(ChannelError::Hangup),
+            });
         }
         self.inner.send_in(bytes, deadline)
     }

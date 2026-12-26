@@ -25,8 +25,8 @@ use blaze_int::{Int, idx};
 use blaze_own::{Alloc, AllocFailure, LinearGuard, cap::Vec};
 use blaze_text::Writes;
 
-use crate::{Limits, MM_PER_INCH};
 use crate::sink::{Bytes, canon, xml_escape};
+use crate::{Limits, MM_PER_INCH};
 
 /// Fixed SVG canvas width in user units (pixels).
 pub const BLUEPRINT_WIDTH: u32 = 1200;
@@ -134,10 +134,7 @@ impl From<AllocFailure> for BlueprintError {
 }
 
 /// Render a 1200×900 4-view dimensioned engineering blueprint SVG for `mesh`.
-pub fn blueprint<'a>(
-    mesh: &Verified<'_>,
-    opts: BlueprintOpts<'a, '_, '_>,
-) -> Result<Vec<u8>, BlueprintError> {
+pub fn blueprint<'a>(mesh: &Verified<'_>, opts: BlueprintOpts<'a, '_, '_>) -> Result<Vec<u8>, BlueprintError> {
     if !(opts.crease_cos.is_finite() && opts.crease_cos >= -1.0 && opts.crease_cos <= 1.0) {
         return Err(BlueprintError::BadCreaseThreshold);
     }
@@ -166,8 +163,7 @@ pub fn blueprint<'a>(
     let mut half_edges = crate::work_vec::<HalfEdge>(edge_count, s)?;
     for t in 0..n_tris {
         let [a, b, c] = view.corners(TriId(t)).map(wide);
-        let n = unit(tri_normal(a, b, c))
-            .ok_or(BlueprintError::DegenerateTriangle { triangle: t })?;
+        let n = unit(tri_normal(a, b, c)).ok_or(BlueprintError::DegenerateTriangle { triangle: t })?;
         with alloc = s { tri_normals.try_push(n) }.map_err(|r| r.why)?;
         let &[i, j, k] = view.triangles().get(idx(t)).ok_or(BlueprintError::CountOverflow)?;
         let spot = |v| spot_of.get(idx(v)).copied().ok_or(BlueprintError::CountOverflow);
@@ -725,15 +721,13 @@ fn put_coord(out: &mut Bytes<'_, '_>, v: f64) {
 #[cfg(test)]
 mod tests {
     use super::{BlueprintOpts, BlueprintUnit, Limits, blueprint};
+    use crate::tests::heap;
     use blaze_cad_mesh::{CheckOpts, Columns, MaterialRole, MeshLimits, MeshView, PartId, check};
     use blaze_own::DropWith;
-    use crate::tests::heap;
 
     #[test]
     fn unused_vertex_cannot_change_dimensions_or_any_projection() {
-        let positions = [
-            [0.0; 3], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0], [1000.0, -4000.0, 500.0],
-        ];
+        let positions = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0], [1000.0, -4000.0, 500.0]];
         let normals = [[0.0, 0.0, 1.0]; 5];
         let draw = |count: usize| {
             let view = match MeshView::new(Columns {
@@ -754,14 +748,17 @@ mod tests {
                 Ok(solid) => solid,
                 Err(err) => panic!("tetrahedron verification failed: {err:?}"),
             };
-            match blueprint(&solid, BlueprintOpts {
-                part_name: "tetrahedron",
-                unit: BlueprintUnit::Meter,
-                limits: Limits::SHIPPED,
-                alloc: heap(),
-                scratch: heap(),
-                ..
-            }) {
+            match blueprint(
+                &solid,
+                BlueprintOpts {
+                    part_name: "tetrahedron",
+                    unit: BlueprintUnit::Meter,
+                    limits: Limits::SHIPPED,
+                    alloc: heap(),
+                    scratch: heap(),
+                    ..
+                },
+            ) {
                 Ok(bytes) => bytes,
                 Err(err) => panic!("tetrahedron blueprint failed: {err:?}"),
             }

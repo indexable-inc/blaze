@@ -3,24 +3,13 @@ use alloc::{vec, vec::Vec};
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::simd::{
-    count_newlines_with_stats, find_byte4, find_json_string_special, for_each_newline,
-    is_all_ascii, is_hardware_simd_active, scalar_oracle, scan_ascii_ident_continue,
-    simd_backend_name, simd_width, skip_ascii_whitespace, skip_json_whitespace,
+    count_newlines_with_stats, find_byte4, find_json_string_special, for_each_newline, is_all_ascii,
+    is_hardware_simd_active, scalar_oracle, scan_ascii_ident_continue, simd_backend_name, simd_width,
+    skip_ascii_whitespace, skip_json_whitespace,
 };
 
-const TOKENS: &[&[u8]] = &[
-    b"x_9",
-    b" \t\r\n",
-    b"\x0b\x0c",
-    b"let ",
-    b"r###\"",
-    b"\\n",
-    b"//",
-    b"/* */",
-    b"{}",
-    "é中🦀".as_bytes(),
-    b"\0",
-];
+const TOKENS: &[&[u8]] =
+    &[b"x_9", b" \t\r\n", b"\x0b\x0c", b"let ", b"r###\"", b"\\n", b"//", b"/* */", b"{}", "é中🦀".as_bytes(), b"\0"];
 
 #[derive(Clone, Copy, Debug)]
 enum Plant {
@@ -60,9 +49,7 @@ fn scan_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         return Err(Broke::Oracle("ASCII identifier stops at UTF-8".into()));
     }
 
-    let atoms = tape.vec(0..=96, "source fragments", |tape| {
-        TOKENS[tape.index(TOKENS.len(), "source fragment")]
-    });
+    let atoms = tape.vec(0..=96, "source fragments", |tape| TOKENS[tape.index(TOKENS.len(), "source fragment")]);
     let offset = tape.index(64, "byte alignment");
     let mut input = vec![0; offset];
     for atom in atoms {
@@ -76,8 +63,7 @@ fn scan_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     if newlines != reference || count_newlines_with_stats(bytes).count != reference.len() {
         return Err(Broke::Oracle("newline offsets and count equal the scalar scan".into()));
     }
-    if find_byte4(bytes, b'{', b'}', b'\n', b'\\')
-        != scalar_oracle::find_byte4(bytes, b'{', b'}', b'\n', b'\\')
+    if find_byte4(bytes, b'{', b'}', b'\n', b'\\') != scalar_oracle::find_byte4(bytes, b'{', b'}', b'\n', b'\\')
         || find_json_string_special(bytes) != scalar_oracle::find_json_string_special(bytes)
         || scan_ascii_ident_continue(bytes) != scalar_oracle::scan_ascii_ident_continue(bytes)
         || skip_ascii_whitespace(bytes) != scalar_oracle::skip_ascii_whitespace(bytes)
@@ -131,8 +117,7 @@ fn the_bstd_scan_oracle_catches_both_plants() {
 
 #[test]
 fn newline_count_enters_the_target_backend_through_bstd() {
-    let neon =
-        cfg!(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"));
+    let neon = cfg!(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"));
     let avx2 = cfg!(all(target_arch = "x86_64", target_feature = "avx2"));
     let sse2 = cfg!(all(target_arch = "x86_64", target_feature = "sse2"));
     let (backend, width) = if neon {

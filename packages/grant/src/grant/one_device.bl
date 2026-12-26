@@ -36,12 +36,10 @@
 //! capability's name: "this host offers no `audio_in`". The simulation offers each.
 
 use super::{Grant, Granting, Kind, Want};
-use blaze_name::DeviceName;
+use crate::spec::Scope;
 use blaze_audio::{AudioIn, AudioOut};
 use blaze_device::{Bluetooth, Camera, Serial, Usb};
-use crate::{
-    spec::Scope,
-};
+use blaze_name::DeviceName;
 
 /// The root capabilities a grant may narrow to one device, by their names in
 /// [`blaze_runtime::io::Offers::NAMES`]. The spec's reader and `--grant`'s refuse a device for any other.
@@ -143,4 +141,3 @@ impl Grant for Serial {
         grant_one(from, blaze_device::Serial::need, Self::only)
     }
 }
-

@@ -19,10 +19,7 @@ type Env<N> = HashMap<String, Value<N>, Global>;
 /// Every relation's rows as a set.
 pub(crate) type Sets<N> = BTreeMap<String, BTreeSet<Row<N>>>;
 
-pub(crate) fn fixpoint<F: Facts>(
-    program: &Program<F::Lang>,
-    facts: &F,
-) -> Result<Sets<F::Node>, FError<F>> {
+pub(crate) fn fixpoint<F: Facts>(program: &Program<F::Lang>, facts: &F) -> Result<Sets<F::Node>, FError<F>> {
     let budget = Budget::new();
     let mut db: Sets<F::Node> = BTreeMap::new();
     let mut held = 0usize;
@@ -34,15 +31,12 @@ pub(crate) fn fixpoint<F: Facts>(
         loop {
             let mut staged = Vec::new();
             for &index in &stratum {
-                let rule = program.rules.get(index).ok_or_else(|| Error::Internal {
-                    what: String::from("missing rule in naive stratum"),
-                })?;
+                let rule = program
+                    .rules
+                    .get(index)
+                    .ok_or_else(|| Error::Internal { what: String::from("missing rule in naive stratum") })?;
                 if rounds == 0 {
-                    return Err(Error::Limit {
-                        line: rule.line,
-                        resource: "fixpoint rounds",
-                        cap: MAX_ROUNDS,
-                    });
+                    return Err(Error::Limit { line: rule.line, resource: "fixpoint rounds", cap: MAX_ROUNDS });
                 }
                 budget.charge(rule.line, 64)?;
                 let mut envs = std::vec![Env::new_in(Global)];
@@ -55,20 +49,15 @@ pub(crate) fn fixpoint<F: Facts>(
                 }
                 for env in envs {
                     if staged.len() >= MAX_ROWS.saturating_sub(held) {
-                        return Err(Error::TooManyRows {
-                            relation: rule.name.clone(),
-                            line: rule.line,
-                            cap: MAX_ROWS,
-                        });
+                        return Err(Error::TooManyRows { relation: rule.name.clone(), line: rule.line, cap: MAX_ROWS });
                     }
                     let row = rule
                         .head_vars
                         .iter()
                         .map(|var| {
-                            env.get(var).cloned().ok_or_else(|| Error::UnboundHeadVar {
-                                line: rule.line,
-                                var: var.clone(),
-                            })
+                            env.get(var)
+                                .cloned()
+                                .ok_or_else(|| Error::UnboundHeadVar { line: rule.line, var: var.clone() })
                         })
                         .collect::<Result<Row<F::Node>, FError<F>>>()?;
                     budget.charge(rule.line, row_cost(&row).saturating_add(128))?;
@@ -77,9 +66,9 @@ pub(crate) fn fixpoint<F: Facts>(
             }
             let before = held;
             for (name, row) in staged {
-                let relation = db.get_mut(name).ok_or_else(|| Error::Internal {
-                    what: String::from("missing naive head relation"),
-                })?;
+                let relation = db
+                    .get_mut(name)
+                    .ok_or_else(|| Error::Internal { what: String::from("missing naive head relation") })?;
                 held += usize::from(relation.insert(row));
             }
             if held == before {
@@ -160,14 +149,10 @@ fn solve<F: Facts>(
                 out.push(env);
             }
         }
-        BodyAtom::App(app)
-        | BodyAtom::Negation(app)
-        | BodyAtom::Count(crate::CountAtom { inner: app, .. }) => {
+        BodyAtom::App(app) | BodyAtom::Negation(app) | BodyAtom::Count(crate::CountAtom { inner: app, .. }) => {
             budget.charge(app.line, app.name.len())?;
-            let rows = db.get(&app.name).ok_or_else(|| Error::UnknownRelation {
-                line: app.line,
-                name: app.name.clone(),
-            })?;
+            let rows =
+                db.get(&app.name).ok_or_else(|| Error::UnknownRelation { line: app.line, name: app.name.clone() })?;
             let mut count = 0i64;
             for row in rows {
                 if let Some(next) = unify_all(&env, &app.args, row, app.line, budget)? {
@@ -213,9 +198,9 @@ fn unify_all<N: Clone + PartialEq, S: core::error::Error + 'static>(
         return Err(Error::Internal { what: std::format!("invalid row width at rules:{line}") });
     }
     // Charge even a failed match, before copying the environment.
-    let cost = env.keys().fold(row_cost(row).saturating_add(64), |cost, name| {
-        cost.saturating_add(96).saturating_add(name.len())
-    });
+    let cost = env
+        .keys()
+        .fold(row_cost(row).saturating_add(64), |cost, name| cost.saturating_add(96).saturating_add(name.len()));
     budget.charge(line, cost)?;
     let mut next = env.clone();
     for (term, value) in terms.iter().zip(row) {

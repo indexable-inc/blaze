@@ -5,31 +5,68 @@ const R: [f64; 9] = [0.40, 0.56, 0.76, 0.98, 1.22, 1.50, 1.82, 2.18, 2.6];
 
 #[derive(Default, Clone, Copy)]
 type Ball(x: f64, y: f64, ox: f64, oy: f64, kind: usize, age: f64, tilt: f64, size: f64, blink: f64)
-type Balls(all: [Ball; 92], len: usize, next: usize, after: usize, wait: f64, high: f64, at: f64, aim: f64, chain: u32, sparks: Sparks)
+type Balls(
+    all: [Ball; 92],
+    len: usize,
+    next: usize,
+    after: usize,
+    wait: f64,
+    high: f64,
+    at: f64,
+    aim: f64,
+    chain: u32,
+    sparks: Sparks,
+)
 
 impl Default for Balls {
     fn default() -> Self {
-        Balls { all: [Ball::default(); 92], len: 0, next: 0, after: 0, wait: 0.0, high: 0.0, at: 0.0, aim: 0.0, chain: 0, sparks: Sparks::default() }
+        Balls {
+            all: [Ball::default(); 92],
+            len: 0,
+            next: 0,
+            after: 0,
+            wait: 0.0,
+            high: 0.0,
+            at: 0.0,
+            aim: 0.0,
+            chain: 0,
+            sparks: Sparks::default(),
+        }
     }
 }
 
-fn face(out: &mut impl core::fmt::Write, x: f64, y: f64, n: usize, r: f64, tilt: f64, blink: bool, look: (f64,f64)) -> core::fmt::Result {
-    let angle = tilt.clamp(-9.0,9.0)*360.0/TAU;
+fn face(
+    out: &mut impl core::fmt::Write,
+    x: f64,
+    y: f64,
+    n: usize,
+    r: f64,
+    tilt: f64,
+    blink: bool,
+    look: (f64, f64),
+) -> core::fmt::Result {
+    let angle = tilt.clamp(-9.0, 9.0) * 360.0 / TAU;
     let ink = if n == 5 || n >= 7 { "white" } else { INK };
     let eye = if blink { 0.015 } else { 0.13 };
-    write!(out, r#"<g transform="translate({x:.2} {y:.2}) rotate({angle:.1}) scale({r:.3})" fill="{ink}"><circle r="1" fill="{}"/><g transform="translate({:.3} {:.3})"><ellipse cx="-.3" cy="-.06" rx=".085" ry="{eye}"/><ellipse cx=".3" cy="-.06" rx=".085" ry="{eye}"/><path d="M-.141 .191A.15 .15 0 0 0 .141 .191" fill="none" stroke="{ink}" stroke-width=".07" stroke-linecap="round"/></g></g>"#, PAINT[n%9],look.0*0.1,look.1*0.1)
+    write!(
+        out,
+        r#"<g transform="translate({x:.2} {y:.2}) rotate({angle:.1}) scale({r:.3})" fill="{ink}"><circle r="1" fill="{}"/><g transform="translate({:.3} {:.3})"><ellipse cx="-.3" cy="-.06" rx=".085" ry="{eye}"/><ellipse cx=".3" cy="-.06" rx=".085" ry="{eye}"/><path d="M-.141 .191A.15 .15 0 0 0 .141 .191" fill="none" stroke="{ink}" stroke-width=".07" stroke-linecap="round"/></g></g>"#,
+        PAINT[n % 9],
+        look.0 * 0.1,
+        look.1 * 0.1
+    )
 }
 
 impl Balls {
     fn add(mut self, x: f64, y: f64, kind: usize, blink: f64) {
-        self.all[self.len%92] = Ball { x, y, ox: x, oy: y, kind, blink, size: 1.0, ..Ball::default() };
+        self.all[self.len % 92] = Ball { x, y, ox: x, oy: y, kind, blink, size: 1.0, ..Ball::default() };
         self.len += 1;
     }
 
     fn aim(self) -> f64 {
         let mut best = -100.0;
         let mut at = 0.0;
-        let left = R[self.next%9] - 5.0;
+        let left = R[self.next % 9] - 5.0;
         let right = -left;
         for i in 0..21 {
             // Interpolate from the two edges in the same order as the canvas.
@@ -39,117 +76,136 @@ impl Balls {
             let mut bonus = 0.0;
             for b in &self.all[..self.len] {
                 let dx = x - b.x;
-                let r = R[b.kind%9] + R[self.next%9];
-                if dx.abs() >= R[b.kind%9]+R[self.next%9]*0.6 { continue; }
-                let y = b.y - math::sqrt(r*r - dx*dx);
+                let r = R[b.kind % 9] + R[self.next % 9];
+                if dx.abs() >= R[b.kind % 9] + R[self.next % 9] * 0.6 {
+                    continue;
+                }
+                let y = b.y - math::sqrt(r * r - dx * dx);
                 if y < top {
                     top = y;
-                    bonus = if b.kind == self.next { 5.0 } else if b.kind < self.next { -1.5 } else { 0.0 };
+                    bonus = if b.kind == self.next {
+                        5.0
+                    } else if b.kind < self.next {
+                        -1.5
+                    } else {
+                        0.0
+                    };
                 }
             }
-            let value = top + bonus + x.abs()*0.06;
-            if value > best { best = value; at = x; }
+            let value = top + bonus + x.abs() * 0.06;
+            if value > best {
+                best = value;
+                at = x;
+            }
         }
         at
     }
 
     fn settle(mut self, mut s: Turn, h: f64, mut effects: Effects) {
         for b in &mut self.all[..self.len] {
-            let vx = (b.x-b.ox)*0.9985;
-            let vy = (b.y-b.oy)*0.9985;
+            let vx = (b.x - b.ox) * 0.9985;
+            let vy = (b.y - b.oy) * 0.9985;
             b.ox = b.x;
             b.oy = b.y;
             b.x += vx;
-            b.y += vy+42.0*h*h;
+            b.y += vy + 42.0 * h * h;
             b.age += h;
-            b.size += (1.0-b.size)*h*14.0;
+            b.size += (1.0 - b.size) * h * 14.0;
         }
         for _ in 0..3 {
             let mut i = 0;
             while i < self.len {
                 let mut merged = false;
-                for j in i+1..self.len {
-                    let mut a = self.all[i%92];
-                    let mut b = self.all[j%92];
-                    let dx = b.x-a.x;
-                    let dy = b.y-a.y;
-                    let distance = norm(dx,dy);
+                for j in i + 1..self.len {
+                    let mut a = self.all[i % 92];
+                    let mut b = self.all[j % 92];
+                    let dx = b.x - a.x;
+                    let dy = b.y - a.y;
+                    let distance = norm(dx, dy);
                     let d = if distance == 0.0 { 0.001 } else { distance };
-                    let r = R[a.kind%9]*(a.size+0.15).min(1.0) + R[b.kind%9]*(b.size+0.15).min(1.0);
-                    if d >= r { continue; }
+                    let r = R[a.kind % 9] * (a.size + 0.15).min(1.0) + R[b.kind % 9] * (b.size + 0.15).min(1.0);
+                    if d >= r {
+                        continue;
+                    }
                     if a.kind == b.kind && a.kind < 8 && a.age > 0.06 && b.age > 0.06 {
                         a.kind += 1;
-                        let vx = (a.x-a.ox+b.x-b.ox)/3.0;
-                        let vy = (a.y-a.oy+b.y-b.oy)/3.0;
-                        a.x = (a.x+b.x)*0.5;
-                        a.y = (a.y+b.y)*0.5;
-                        a.ox = a.x-vx;
-                        a.oy = a.y-vy;
+                        let vx = (a.x - a.ox + b.x - b.ox) / 3.0;
+                        let vy = (a.y - a.oy + b.y - b.oy) / 3.0;
+                        a.x = (a.x + b.x) * 0.5;
+                        a.y = (a.y + b.y) * 0.5;
+                        a.ox = a.x - vx;
+                        a.oy = a.y - vy;
                         a.age = 0.0;
                         a.size = 0.72;
-                        a.blink = s.random()*4.0;
+                        a.blink = s.random() * 4.0;
                         a.tilt = 0.0;
-                        self.sparks.burst(mut s,a.x,a.y,a.kind-1,9,true);
+                        self.sparks.burst(mut s, a.x, a.y, a.kind - 1, 9, true);
                         // Compact both holes in order. The new face goes on
                         // top, and may touch a ball we already visited.
-                        self.all.copy_within(i+1..j,i);
-                        self.all.copy_within(j+1..self.len,j-1);
+                        self.all.copy_within(i + 1..j, i);
+                        self.all.copy_within(j + 1..self.len, j - 1);
                         self.len -= 1;
-                        self.all[(self.len-1)%92] = a;
+                        self.all[(self.len - 1) % 92] = a;
                         merged = true;
                         self.chain += 1;
                         s.points += a.kind as u32 * self.chain;
-                        let steps=(a.kind-1) as f64*2.0+self.chain as f64;
-                        effects.beep(220.0*math::pow(2.0,steps/6.0),0.2,0.16);
+                        let steps = (a.kind - 1) as f64 * 2.0 + self.chain as f64;
+                        effects.beep(220.0 * math::pow(2.0, steps / 6.0), 0.2, 0.16);
                         break;
                     }
-                    let (nx, ny) = (dx/d, dy/d);
-                    let ra = R[a.kind%9];
-                    let rb = R[b.kind%9];
-                    let mb = ra*ra/(ra*ra+rb*rb);
-                    let ma = 1.0-mb;
-                    let push = (r-d)*0.8;
+                    let (nx, ny) = (dx / d, dy / d);
+                    let ra = R[a.kind % 9];
+                    let rb = R[b.kind % 9];
+                    let mb = ra * ra / (ra * ra + rb * rb);
+                    let ma = 1.0 - mb;
+                    let push = (r - d) * 0.8;
                     // Move previous and present positions together. Separation
                     // alone must not add momentum.
-                    a.x -= nx*push*ma;
-                    a.ox -= nx*push*ma;
-                    a.y -= ny*push*ma;
-                    a.oy -= ny*push*ma;
-                    b.x += nx*push*mb;
-                    b.ox += nx*push*mb;
-                    b.y += ny*push*mb;
-                    b.oy += ny*push*mb;
-                    let speed = ((b.x-b.ox-a.x+a.ox)*nx+(b.y-b.oy-a.y+a.oy)*ny).min(0.0);
-                    a.ox -= nx*speed*ma;
-                    a.oy -= ny*speed*ma;
-                    b.ox += nx*speed*mb;
-                    b.oy += ny*speed*mb;
-                    let slip = ((b.y-b.oy-a.y+a.oy)*nx-(b.x-b.ox-a.x+a.ox)*ny)*0.05;
-                    a.ox += ny*slip;
-                    a.oy -= nx*slip;
-                    b.ox -= ny*slip;
-                    b.oy += nx*slip;
-                    a.tilt += slip/ra;
-                    b.tilt += slip/rb;
-                    self.all[i%92] = a;
-                    self.all[j%92] = b;
+                    a.x -= nx * push * ma;
+                    a.ox -= nx * push * ma;
+                    a.y -= ny * push * ma;
+                    a.oy -= ny * push * ma;
+                    b.x += nx * push * mb;
+                    b.ox += nx * push * mb;
+                    b.y += ny * push * mb;
+                    b.oy += ny * push * mb;
+                    let speed = ((b.x - b.ox - a.x + a.ox) * nx + (b.y - b.oy - a.y + a.oy) * ny).min(0.0);
+                    a.ox -= nx * speed * ma;
+                    a.oy -= ny * speed * ma;
+                    b.ox += nx * speed * mb;
+                    b.oy += ny * speed * mb;
+                    let slip = ((b.y - b.oy - a.y + a.oy) * nx - (b.x - b.ox - a.x + a.ox) * ny) * 0.05;
+                    a.ox += ny * slip;
+                    a.oy -= nx * slip;
+                    b.ox -= ny * slip;
+                    b.oy += nx * slip;
+                    a.tilt += slip / ra;
+                    b.tilt += slip / rb;
+                    self.all[i % 92] = a;
+                    self.all[j % 92] = b;
                 }
-                i = if merged { 0 } else { i+1 };
+                i = if merged { 0 } else { i + 1 };
             }
             for b in &mut self.all[..self.len] {
-                let r = R[b.kind%9];
-                b.x = b.x.clamp(r-5.0,5.0-r);
-                if b.y > 6.6-r {
-                    b.y = 6.6-r;
-                    let v = b.x-b.ox;
-                    b.ox += v*0.04;
-                    b.tilt += v/r*0.3;
+                let r = R[b.kind % 9];
+                b.x = b.x.clamp(r - 5.0, 5.0 - r);
+                if b.y > 6.6 - r {
+                    b.y = 6.6 - r;
+                    let v = b.x - b.ox;
+                    b.ox += v * 0.04;
+                    b.tilt += v / r * 0.3;
                 }
             }
         }
     }
 
-    fn run(mut self, mut s: Turn, f: Frame, mut effects: Effects, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    fn run(
+        mut self,
+        mut s: Turn,
+        f: Frame,
+        mut effects: Effects,
+        out: &mut impl core::fmt::Write,
+    ) -> core::fmt::Result {
         if f.first {
             self.len = 0;
             self.next = 0;
@@ -163,174 +219,289 @@ impl Balls {
         if s.over == 0.0 {
             self.wait -= f.dt;
             if f.demo {
-                if self.wait < 0.1 && self.aim == 0.0 { self.aim = self.aim(); }
-                if self.aim != 0.0 { self.at += (self.aim-self.at)*physics::response(7.0,f.dt); }
+                if self.wait < 0.1 && self.aim == 0.0 {
+                    self.aim = self.aim();
+                }
+                if self.aim != 0.0 {
+                    self.at += (self.aim - self.at) * physics::response(7.0, f.dt);
+                }
+            } else if s.keys & 6 != 0 {
+                self.at += s.horizontal() * f.dt * 9.0;
+            } else if s.moved || s.held {
+                self.at = f.x;
             }
-            else if s.keys & 6 != 0 { self.at += s.horizontal()*f.dt*9.0; }
-            else if s.moved || s.held { self.at = f.x; }
-            let r = R[self.next%9];
-            self.at = self.at.clamp(r-5.0,5.0-r);
+            let r = R[self.next % 9];
+            self.at = self.at.clamp(r - 5.0, 5.0 - r);
             if self.wait <= 0.0 && (if f.demo { self.wait < -0.35 } else { s.up }) {
-                self.add(self.at, -5.7, self.next, s.random()*4.0);
+                self.add(self.at, -5.7, self.next, s.random() * 4.0);
                 self.aim = 0.0;
                 self.next = self.after;
-                self.after = (math::pow(s.random(),1.4)*4.4) as usize;
+                self.after = (math::pow(s.random(), 1.4) * 4.4) as usize;
                 self.chain = 0;
                 self.wait = 0.5;
-                effects.beep(180.0,0.12,0.07);
+                effects.beep(180.0, 0.12, 0.07);
             }
             // Verlet carries the last displacement even when gravity is zero.
             // A repaint with no elapsed time must not advance the pile.
             if f.dt > 0.0 {
-                for _ in 0..5 { self.settle(mut s, f.dt/5.0, mut effects); }
+                for _ in 0..5 {
+                    self.settle(mut s, f.dt / 5.0, mut effects);
+                }
             }
-            self.sparks.tick(f.dt,true);
-            let high = self.all[..self.len].iter().any(|b| b.age > 1.2 && b.y-R[b.kind%9] < -4.6);
+            self.sparks.tick(f.dt, true);
+            let high = self.all[..self.len].iter().any(|b| b.age > 1.2 && b.y - R[b.kind % 9] < -4.6);
             self.high = if high { self.high + f.dt } else { 0.0 };
-            if self.high > 1.6 || self.len > 90 { s.over = 0.001; effects.beep(70.0,0.3,0.6); }
-        }
-        if f.skip { return Ok(()); }
-        out.write_str(r##"<rect x="-5.28" y="-4.8" width="10.56" height="11.7" rx=".7" fill="#00000014"/><path d="M-5.1-4.8V6.1Q-5.1 6.7-4.5 6.7H4.5Q5.1 6.7 5.1 6.1V-4.8" fill="none" stroke="#151515" stroke-width=".16" stroke-linecap="round"/>"##)?;
-        if self.high > 0.2 { write!(out,r##"<path d="M-5-4.6H5" stroke="#151515" opacity="{:.2}" stroke-width=".06" stroke-linecap="round" stroke-dasharray=".3 .3"/>"##,0.5+0.5*math::sin(self.high*20.0))?; }
-        if s.over == 0.0 {
-            write!(out, r##"<path d="M{:.2}-5.6V6.6" stroke="#15151530" stroke-width=".05" stroke-linecap="round"/>"##, self.at)?;
-            face(mut out, self.at, -5.7, self.next, r_scaled(self.next,self.wait), 0.0, false, (0.0,1.0))?;
-        }
-        for (i,b) in self.all[..self.len].iter().enumerate() {
-            let mut look = (0.0,0.0);
-            let mut nearest = 1.0e9;
-            for (j,o) in self.all[..self.len].iter().enumerate() {
-                if i == j || o.kind != b.kind { continue; }
-                let d = norm(o.x-b.x,o.y-b.y);
-                if d > 0.0 && d < nearest { nearest = d; look = ((o.x-b.x)/d,(o.y-b.y)/d); }
+            if self.high > 1.6 || self.len > 90 {
+                s.over = 0.001;
+                effects.beep(70.0, 0.3, 0.6);
             }
-            face(mut out, b.x, b.y, b.kind, R[b.kind%9]*b.size, b.tilt, (s.last+b.blink)%4.0 < 0.12, look)?;
         }
-        self.sparks.paint(mut out,0.0,0.0,0.3)
+        if f.skip {
+            return Ok(());
+        }
+        out.write_str(r##"<rect x="-5.28" y="-4.8" width="10.56" height="11.7" rx=".7" fill="#00000014"/><path d="M-5.1-4.8V6.1Q-5.1 6.7-4.5 6.7H4.5Q5.1 6.7 5.1 6.1V-4.8" fill="none" stroke="#151515" stroke-width=".16" stroke-linecap="round"/>"##)?;
+        if self.high > 0.2 {
+            write!(
+                out,
+                r##"<path d="M-5-4.6H5" stroke="#151515" opacity="{:.2}" stroke-width=".06" stroke-linecap="round" stroke-dasharray=".3 .3"/>"##,
+                0.5 + 0.5 * math::sin(self.high * 20.0)
+            )?;
+        }
+        if s.over == 0.0 {
+            write!(
+                out,
+                r##"<path d="M{:.2}-5.6V6.6" stroke="#15151530" stroke-width=".05" stroke-linecap="round"/>"##,
+                self.at
+            )?;
+            face(mut out, self.at, -5.7, self.next, r_scaled(self.next, self.wait), 0.0, false, (0.0, 1.0))?;
+        }
+        for (i, b) in self.all[..self.len].iter().enumerate() {
+            let mut look = (0.0, 0.0);
+            let mut nearest = 1.0e9;
+            for (j, o) in self.all[..self.len].iter().enumerate() {
+                if i == j || o.kind != b.kind {
+                    continue;
+                }
+                let d = norm(o.x - b.x, o.y - b.y);
+                if d > 0.0 && d < nearest {
+                    nearest = d;
+                    look = ((o.x - b.x) / d, (o.y - b.y) / d);
+                }
+            }
+            face(mut out, b.x, b.y, b.kind, R[b.kind % 9] * b.size, b.tilt, (s.last + b.blink) % 4.0 < 0.12, look)?;
+        }
+        self.sparks.paint(mut out, 0.0, 0.0, 0.3)
     }
 }
 
-fn r_scaled(index: usize, wait: f64) -> f64 { R[index%9]*(1.0-wait*2.0).clamp(0.1,1.0) }
+fn r_scaled(index: usize, wait: f64) -> f64 {
+    R[index % 9] * (1.0 - wait * 2.0).clamp(0.1, 1.0)
+}
 
-#[derive(Clone,Copy,Default)]
+#[derive(Clone, Copy, Default)]
 type Slab(x: f64, z: f64, w: f64, d: f64)
 #[derive(Clone, Copy, Default)]
 type Fall(block: Slab, height: physics::Motion, layer: u32)
 
 #[derive(Default)]
 type Pile(
-    blocks: [Slab; 32], phase: f64, camera: f64, falls: [Fall; 8], count: usize,
-    streak: u32, glow: f64, target: f64,
+    blocks: [Slab; 32],
+    phase: f64,
+    camera: f64,
+    falls: [Fall; 8],
+    count: usize,
+    streak: u32,
+    glow: f64,
+    target: f64,
 )
 
 fn slab(out: &mut impl core::fmt::Write, b: Slab, y: f64, n: u32, light: f64) -> core::fmt::Result {
-    let colors = [[239,235,226],[255,185,138],[255,106,0],[194,67,90],[91,42,134],[51,48,122],[15,74,90],[142,211,224]];
-    let k = n as usize/5%8;
-    let mix = n as usize%5;
+    let colors = [
+        [239, 235, 226],
+        [255, 185, 138],
+        [255, 106, 0],
+        [194, 67, 90],
+        [91, 42, 134],
+        [51, 48, 122],
+        [15, 74, 90],
+        [142, 211, 224],
+    ];
+    let k = n as usize / 5 % 8;
+    let mix = n as usize % 5;
     let color = |i: usize, shade: f64| {
-        let value = (colors[k%8][i%3]*(5-mix) + colors[(k+1)%8][i%3]*mix) as f64/5.0;
-        (value*shade+light*90.0).min(255.0) as u8
+        let value = (colors[k % 8][i % 3] * (5 - mix) + colors[(k + 1) % 8][i % 3] * mix) as f64 / 5.0;
+        (value * shade + light * 90.0).min(255.0) as u8
     };
-    let (x,z) = ((b.x-b.z)*0.866, (b.x+b.z)*0.5-y-0.5);
-    let (u,v) = (b.w*0.433,b.d*0.433);
-    let (w,d) = (b.w*0.25,b.d*0.25);
-    write!(out,r#"<g transform="translate({x:.3} {z:.3})" stroke-width=".015" stroke="currentColor" fill="currentColor">"#)?;
-    for (a,b,dx,dy,shade) in [(-u-v,d-w,2.0*u,2.0*w,0.62),(u+v,w-d,-2.0*v,2.0*d,0.80)] {
-        write!(out,r#"<path color="rgb({},{},{})" d="M{a:.3} {b:.3}l{dx:.3} {dy:.3}v.5l{:.3} {:.3}Z"/>"#,
-               color(0,shade),color(1,shade),color(2,shade),-dx,-dy)?;
+    let (x, z) = ((b.x - b.z) * 0.866, (b.x + b.z) * 0.5 - y - 0.5);
+    let (u, v) = (b.w * 0.433, b.d * 0.433);
+    let (w, d) = (b.w * 0.25, b.d * 0.25);
+    write!(
+        out,
+        r#"<g transform="translate({x:.3} {z:.3})" stroke-width=".015" stroke="currentColor" fill="currentColor">"#
+    )?;
+    for (a, b, dx, dy, shade) in [(-u - v, d - w, 2.0 * u, 2.0 * w, 0.62), (u + v, w - d, -2.0 * v, 2.0 * d, 0.80)] {
+        write!(
+            out,
+            r#"<path color="rgb({},{},{})" d="M{a:.3} {b:.3}l{dx:.3} {dy:.3}v.5l{:.3} {:.3}Z"/>"#,
+            color(0, shade),
+            color(1, shade),
+            color(2, shade),
+            -dx,
+            -dy
+        )?;
     }
-    write!(out,r#"<path color="rgb({},{},{})" d="M{:.3} {:.3}l{:.3} {:.3} {:.3} {:.3} {:.3} {:.3}Z"/></g>"#,
-           color(0,1.04),color(1,1.04),color(2,1.04),v-u,-w-d,2.0*u,2.0*w,-2.0*v,2.0*d,-2.0*u,-2.0*w)
+    write!(
+        out,
+        r#"<path color="rgb({},{},{})" d="M{:.3} {:.3}l{:.3} {:.3} {:.3} {:.3} {:.3} {:.3}Z"/></g>"#,
+        color(0, 1.04),
+        color(1, 1.04),
+        color(2, 1.04),
+        v - u,
+        -w - d,
+        2.0 * u,
+        2.0 * w,
+        -2.0 * v,
+        2.0 * d,
+        -2.0 * u,
+        -2.0 * w
+    )
 }
 
 impl Pile {
     fn next(mut self, mut s: Turn) {
         self.phase = -1.6;
-        self.target = if s.random() < 0.5 { 0.0 } else { (s.random()-0.5)*0.68 };
+        self.target = if s.random() < 0.5 { 0.0 } else { (s.random() - 0.5) * 0.68 };
     }
 
     fn release(mut self, b: Slab, layer: u32) {
-        self.falls[self.count%8] = Fall(block:b, layer:layer, height:physics::Motion(x:layer as f64*0.5, v:0.0));
-        self.count = (self.count+1)%8;
+        self.falls[self.count % 8] =
+            Fall(block: b, layer: layer, height: physics::Motion(x: layer as f64 * 0.5, v: 0.0));
+        self.count = (self.count + 1) % 8;
     }
 
-    fn run(mut self, mut s: Turn, f: Frame, mut effects: Effects, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    fn run(
+        mut self,
+        mut s: Turn,
+        f: Frame,
+        mut effects: Effects,
+        out: &mut impl core::fmt::Write,
+    ) -> core::fmt::Result {
         if f.first {
             self = Self::default();
-            self.blocks[0] = Slab(x:0.0,z:0.0,w:4.0,d:4.0);
+            self.blocks[0] = Slab(x: 0.0, z: 0.0, w: 4.0, d: 4.0);
             self.next(mut s);
         }
-        let n = s.points+1;
-        let mut b = self.blocks[(n-1) as usize%32];
-        let z = n%2 == 1;
-        let y = n as f64*0.5;
-        let ease = math::exp(-f.dt*5.0);
-        self.camera += (y-self.camera)*(1.0-ease);
+        let n = s.points + 1;
+        let mut b = self.blocks[(n - 1) as usize % 32];
+        let z = n % 2 == 1;
+        let y = n as f64 * 0.5;
+        let ease = math::exp(-f.dt * 5.0);
+        self.camera += (y - self.camera) * (1.0 - ease);
         self.glow *= ease;
         for fall in &mut self.falls {
-            if fall.layer == 0 { continue; }
+            if fall.layer == 0 {
+                continue;
+            }
             fall.height.accelerate(-22.0, f.dt);
-            if fall.height.x <= self.camera-16.0 { fall.layer = 0; }
+            if fall.height.x <= self.camera - 16.0 {
+                fall.layer = 0;
+            }
         }
-        let before = math::sin(self.phase)*5.4;
-        if s.over == 0.0 { self.phase += f.dt*(3.6+(n as f64*0.06).min(4.0))/3.2; }
-        let mut off = math::sin(self.phase)*5.4;
-        let dropping = if f.demo { self.phase > -1.0 && (before-self.target).signum() != (off-self.target).signum() } else { s.tap() };
-        if f.demo && dropping { off = self.target + if n > 34 { 9.0 } else { 0.0 }; }
+        let before = math::sin(self.phase) * 5.4;
+        if s.over == 0.0 {
+            self.phase += f.dt * (3.6 + (n as f64 * 0.06).min(4.0)) / 3.2;
+        }
+        let mut off = math::sin(self.phase) * 5.4;
+        let dropping = if f.demo {
+            self.phase > -1.0 && (before - self.target).signum() != (off - self.target).signum()
+        } else {
+            s.tap()
+        };
+        if f.demo && dropping {
+            off = self.target + if n > 34 { 9.0 } else { 0.0 };
+        }
         let mut moving = b;
-        if z { moving.z += off; } else { moving.x += off; }
+        if z {
+            moving.z += off;
+        } else {
+            moving.x += off;
+        }
         if dropping && s.over == 0.0 {
             let width = if z { b.d } else { b.w };
             if off.abs() >= width {
                 s.over = 0.001;
-                self.release(moving,n);
-                effects.beep(80.0,0.3,0.6);
+                self.release(moving, n);
+                effects.beep(80.0, 0.3, 0.6);
             } else {
                 if off.abs() < 0.16 {
                     self.streak += 1;
                     self.glow = 1.0;
-                    effects.beep(330.0*math::pow(2.0,self.streak.min(12) as f64/6.0),0.2,0.25);
+                    effects.beep(330.0 * math::pow(2.0, self.streak.min(12) as f64 / 6.0), 0.2, 0.25);
                     if self.streak > 2 {
-                        if z { b.d = (b.d+0.25).min(4.0); } else { b.w = (b.w+0.25).min(4.0); }
+                        if z {
+                            b.d = (b.d + 0.25).min(4.0);
+                        } else {
+                            b.w = (b.w + 0.25).min(4.0);
+                        }
                     }
                 } else {
                     self.streak = 0;
-                    let shift = off.signum()*(width-off.abs())*0.5;
-                    if z { moving.z += shift; moving.d = off.abs(); b.z += off*0.5; b.d -= off.abs(); }
-                    else { moving.x += shift; moving.w = off.abs(); b.x += off*0.5; b.w -= off.abs(); }
-                    self.release(moving,n);
-                    effects.beep(200.0,0.15,0.09);
+                    let shift = off.signum() * (width - off.abs()) * 0.5;
+                    if z {
+                        moving.z += shift;
+                        moving.d = off.abs();
+                        b.z += off * 0.5;
+                        b.d -= off.abs();
+                    } else {
+                        moving.x += shift;
+                        moving.w = off.abs();
+                        b.x += off * 0.5;
+                        b.w -= off.abs();
+                    }
+                    self.release(moving, n);
+                    effects.beep(200.0, 0.15, 0.09);
                 }
                 s.points = n;
-                self.blocks[n as usize%32] = b;
+                self.blocks[n as usize % 32] = b;
                 self.next(mut s);
             }
         }
-        if f.skip { return Ok(()); }
-        write!(out,r#"<g transform="translate(0 {:.3})">"#,self.camera+1.6)?;
-        for behind in [true,false] {
+        if f.skip {
+            return Ok(());
+        }
+        write!(out, r#"<g transform="translate(0 {:.3})">"#, self.camera + 1.6)?;
+        for behind in [true, false] {
             for fall in &self.falls {
-                if fall.layer == 0 || (fall.block.x < -1.0 || fall.block.z < -1.0) != behind { continue; }
-                slab(mut out,fall.block,fall.height.x,fall.layer,0.0)?;
+                if fall.layer == 0 || (fall.block.x < -1.0 || fall.block.z < -1.0) != behind {
+                    continue;
+                }
+                slab(mut out, fall.block, fall.height.x, fall.layer, 0.0)?;
             }
             if behind {
                 for level in -26..0 {
-                    let h = level as f64*0.5;
-                    if h > self.camera-14.0 { slab(mut out,self.blocks[0],h,0,0.0)?; }
+                    let h = level as f64 * 0.5;
+                    if h > self.camera - 14.0 {
+                        slab(mut out, self.blocks[0], h, 0, 0.0)?;
+                    }
                 }
                 for level in s.points.saturating_sub(31)..=s.points {
-                    let h = level as f64*0.5;
-                    if h <= self.camera-13.0 { continue; }
+                    let h = level as f64 * 0.5;
+                    if h <= self.camera - 13.0 {
+                        continue;
+                    }
                     let glow = if level == s.points { self.glow } else { 0.0 };
-                    slab(mut out,self.blocks[level as usize%32],h,level,glow)?;
+                    slab(mut out, self.blocks[level as usize % 32], h, level, glow)?;
                 }
             }
         }
         if s.over == 0.0 {
             // On a successful drop the next slab starts directly above the
             // clipped top. Its sideways motion begins on the following tick.
-            if dropping { slab(mut out,b,y+0.5,n+1,0.0)?; }
-            else { slab(mut out,moving,y,n,0.0)?; }
+            if dropping {
+                slab(mut out, b, y + 0.5, n + 1, 0.0)?;
+            } else {
+                slab(mut out, moving, y, n, 0.0)?;
+            }
         }
         out.write_str("</g>")
     }

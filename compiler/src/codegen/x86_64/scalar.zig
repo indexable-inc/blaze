@@ -303,11 +303,20 @@ test "rust.code x86 mixed scalar arguments, word memory and SSE on both ABIs" {
         for ([_][]const u8{
             "\x48\x0f\xbf\xc0",
             "\x48\xc1\xf8\x01",
-            "\x66\x41\x89\x42\x02",
-            "\x41\x0f\xb7\x42\x02",
             "\x66\xf0\x41\x0f\xc1\x02",
             "\xf3\x0f\x58",
         }) |bytes| try testing.expect(mem.count(u8, code, bytes) > 0);
+        const decoder = @import("regalloc_decode.zig").Decoder{ .code = code };
+        var saw_store16 = false;
+        var saw_load16 = false;
+        var pos: u32 = 0;
+        while (pos < code.len) {
+            const step = decoder.decode(pos).?;
+            if (step.kind == .store and step.width == 2 and step.disp == 2) saw_store16 = true;
+            if (step.kind == .load and step.width == 2 and step.disp == 2) saw_load16 = true;
+            pos = step.next;
+        }
+        try testing.expect(saw_store16 and saw_load16);
         // Scalar f32 arguments stay in XMM registers without GPR<->XMM movd bounces.
         try testing.expectEqual(@as(usize, 0), mem.count(u8, code, "\x66\x0f\x6e"));
         try testing.expectEqual(@as(usize, 0), mem.count(u8, code, "\x66\x0f\x7e"));

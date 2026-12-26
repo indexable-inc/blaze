@@ -79,16 +79,13 @@ fn f64_to_f32(value: f64) -> f32 {
 mod tests;
 
 pub use engine::{
-    FacetCount, IndexError, QueryBranch, ScoreBreakdown, SearchEngine, SearchFacets, SearchHit,
-    SearchQuery, SearchResponse, SignalWeights,
+    FacetCount, IndexError, QueryBranch, ScoreBreakdown, SearchEngine, SearchFacets, SearchHit, SearchQuery,
+    SearchResponse, SignalWeights,
 };
 pub use graph::{EntityGraph, MAX_COCHANGE_GROUP, authority_boost};
-pub use model::{
-    ActorKind, DocId, DocInput, DocKind, Edge, EdgeKind, EventKind, FieldKind, FieldSlice,
-    SignalEvent,
-};
+pub use model::{ActorKind, DocId, DocInput, DocKind, Edge, EdgeKind, EventKind, FieldKind, FieldSlice, SignalEvent};
 pub use normalize::{ScriptKind, dominant_script, fold_text_in, for_each_token};
 pub use signals::{
-    BSG1_MAGIC, BSG1_VERSION, DEFAULT_FRECENCY_HALF_LIFE_MS, DEFAULT_NAVBOOST_HALF_LIFE_MS,
-    LedgerError, SignalLedger, decay_factor, query_signature,
+    BSG1_MAGIC, BSG1_VERSION, DEFAULT_FRECENCY_HALF_LIFE_MS, DEFAULT_NAVBOOST_HALF_LIFE_MS, LedgerError, SignalLedger,
+    decay_factor, query_signature,
 };

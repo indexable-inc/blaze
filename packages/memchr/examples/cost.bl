@@ -48,12 +48,12 @@ fn haystack<const N: usize>() -> [u8; N] {
 }
 
 fn main() {
-    let searches: [(&str, fn(u8, &[u8]) -> Option<usize>); 3] = [
-        (simd::simd_backend_name(), paths::native),
-        ("word (swar)", paths::word),
-        ("naive loop", naive),
-    ];
-    println!("{:<16} {:>12} {:>12} {:>12}   (bytes per ns, needle at the last byte)", "search", "16 B", "256 B", "64 KiB");
+    let searches: [(&str, fn(u8, &[u8]) -> Option<usize>); 3] =
+        [(simd::simd_backend_name(), paths::native), ("word (swar)", paths::word), ("naive loop", naive)];
+    println!(
+        "{:<16} {:>12} {:>12} {:>12}   (bytes per ns, needle at the last byte)",
+        "search", "16 B", "256 B", "64 KiB"
+    );
     let (small, middle, large) = (haystack::<16>(), haystack::<256>(), haystack::<65_536>());
     let haystacks: [&[u8]; 3] = [&small, &middle, &large];
     for (name, search) in searches {

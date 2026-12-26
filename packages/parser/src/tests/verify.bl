@@ -23,10 +23,7 @@ fn a_named_return_type_is_a_pattern_and_a_type() {
     let (tree, errors) = parse_lines(text, Edition::CURRENT);
     assert_eq!(errors, Vec::<String>::new(), "{text}: {tree:#?}");
     assert!(
-        has_run(
-            &tree,
-            &["RET_TYPE", "THIN_ARROW \"->\"", "WHITESPACE \" \"", "L_PAREN \"(\"", "IDENT_PAT"]
-        ),
+        has_run(&tree, &["RET_TYPE", "THIN_ARROW \"->\"", "WHITESPACE \" \"", "L_PAREN \"(\"", "IDENT_PAT"]),
         "{tree:#?}"
     );
     let (tree, errors) = parse_lines("fn f() -> (a::B) {}", Edition::CURRENT);
@@ -74,10 +71,7 @@ fn inline_param_and_return_refinement_predicates() {
         2,
         "expected one SPEC_CLAUSE on the param and one on the named return: {tree:#?}"
     );
-    assert!(
-        has_run(&tree, &["SPEC_CLAUSE", "WHERE_KW \"where\"", "WHITESPACE \" \"", "BIN_EXPR"]),
-        "{tree:#?}"
-    );
+    assert!(has_run(&tree, &["SPEC_CLAUSE", "WHERE_KW \"where\"", "WHITESPACE \" \"", "BIN_EXPR"]), "{tree:#?}");
 }
 
 /// `T is where <expr>` parses inside `PATTERN_TYPE` in type aliases and parameter types.
@@ -92,10 +86,7 @@ fn bare_pattern_type_where_predicate() {
         assert_eq!(errors, Vec::<String>::new(), "{text}: {tree:#?}");
         assert!(tree.iter().any(|it| it == "PATTERN_TYPE"), "{text}: {tree:#?}");
         assert!(
-            has_run(
-                &tree,
-                &["IS_KW \"is\"", "WHITESPACE \" \"", "WHERE_KW \"where\"", "WHITESPACE \" \""]
-            ),
+            has_run(&tree, &["IS_KW \"is\"", "WHITESPACE \" \"", "WHERE_KW \"where\"", "WHITESPACE \" \""]),
             "{text}: {tree:#?}"
         );
     }
@@ -104,8 +95,7 @@ fn bare_pattern_type_where_predicate() {
 /// Multiple comma-separated refined parameters and a refined named return type parse cleanly.
 #[test]
 fn multiple_refined_params_and_named_return() {
-    let text =
-        "fn safe_add(a: u32 where a < 100, b: u32 where b < 100) -> (r: u32 where r == a + b) { a + b }";
+    let text = "fn safe_add(a: u32 where a < 100, b: u32 where b < 100) -> (r: u32 where r == a + b) { a + b }";
     let (tree, errors) = parse_lines(text, Edition::CURRENT);
     assert_eq!(errors, Vec::<String>::new(), "{text}: {tree:#?}");
     assert_eq!(
@@ -131,19 +121,8 @@ fn generic_fn_where_clause_remains_unambiguous() {
 fn verification_qualifiers_compose_with_function_modifiers() {
     for qualifier in ["ghost", "spec", "proof"] {
         for prefix in [
-            "",
-            "pub ",
-            "const ",
-            "default ",
-            "default const ",
-            "pure ",
-            "pure comptime ",
-            "final gen ",
-            "gen unsafe ",
-            "async gen unsafe ",
-            "default const unsafe ",
-            "default extern \"C\" ",
-            "default gen ",
+            "", "pub ", "const ", "default ", "default const ", "pure ", "pure comptime ", "final gen ", "gen unsafe ",
+            "async gen unsafe ", "default const unsafe ", "default extern \"C\" ", "default gen ",
         ] {
             let text = format!("{prefix}{qualifier} fn f() {{}}");
             let (tree, errors) = parse_lines(&text, Edition::CURRENT);
@@ -164,28 +143,20 @@ fn verification_qualifiers_compose_with_function_modifiers() {
             "<T>(x: T) where T: Copy",
             "<T>(x: T) -> (r: T) where T: Copy,",
         ] {
-            let text = format!(
-                "{qualifier} fn f{signature} requires true recommends true ensures true decreases x {{ x }}"
-            );
+            let text =
+                format!("{qualifier} fn f{signature} requires true recommends true ensures true decreases x {{ x }}");
             let (tree, errors) = parse_lines(&text, Edition::CURRENT);
             assert!(errors.is_empty(), "{text}: {errors:?}");
             assert_eq!(tree.iter().filter(|line| line.as_str() == "SPEC_CLAUSE").count(), 4);
         }
     }
-    let (_, errors) = parse_lines(
-        "fn f<T>() where T: Copy, requires<T>: Clone, ensures: Copy {}",
-        Edition::CURRENT,
-    );
+    let (_, errors) = parse_lines("fn f<T>() where T: Copy, requires<T>: Clone, ensures: Copy {}", Edition::CURRENT);
     assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
 fn duplicate_default_modifiers_are_rejected() {
-    for text in [
-        "default default fn f() {}",
-        "default const default fn f() {}",
-        "const default fn f() {}",
-    ] {
+    for text in ["default default fn f() {}", "default const default fn f() {}", "const default fn f() {}"] {
         let (tree, errors) = parse_lines(text, Edition::CURRENT);
         assert!(!errors.is_empty(), "{text}: {tree:#?}");
     }
@@ -217,8 +188,7 @@ fn comptime_for_item_preserves_interpolation_and_verification_context() {
     let edition = Edition::Edition2024;
     let text = "#[cfg_attr(any(), marker(fn))] ghost fn get_{f.name}() { proof { } }";
     let input = LexedStr::new(edition, text).to_input(edition);
-    let tokens = input.tokens().with_extensions(Extensions::ALL_BLAZE)
-        .with_verification(VerificationEnabled::Enabled);
+    let tokens = input.tokens().with_extensions(Extensions::ALL_BLAZE).with_verification(VerificationEnabled::Enabled);
     let output = Reparser::comptime_for_item().parse(tokens);
     assert!(!output.iter().any(|step| matches!(step, Step::Error { .. })));
     assert!(output.iter().any(|step| matches!(step, Step::Token { kind: SyntaxKind::PROOF_KW, .. })));
@@ -243,15 +213,10 @@ fn comptime_for_item_reparses_nested_loops_as_associated_items() {
     let output = Reparser::comptime_for_item().parse(tokens);
     assert!(!output.iter().any(|step| matches!(step, Step::Error { .. })));
     for expected in [SyntaxKind::FOR_EXPR, SyntaxKind::ASSOC_ITEM_LIST, SyntaxKind::FN] {
-        let count = output.iter().filter(|step| {
-            matches!(step, Step::Enter { kind } if *kind == expected)
-        }).count();
+        let count = output.iter().filter(|step| matches!(step, Step::Enter { kind } if *kind == expected)).count();
         assert_eq!(count, 2, "{expected:?}");
     }
-    assert_eq!(
-        output.into_first_node().map(|(_, kind, len)| (kind, len)),
-        Some((SyntaxKind::FOR_EXPR, tokens.len())),
-    );
+    assert_eq!(output.into_first_node().map(|(_, kind, len)| (kind, len)), Some((SyntaxKind::FOR_EXPR, tokens.len())),);
 }
 
 #[test]
@@ -354,23 +319,30 @@ fn folded_header_requires_an_abi_node_for_extern() {
 
 #[test]
 fn qualifier_events_stop_at_the_direct_keyword_or_reject_an_incomplete_header() {
-    use crate::SyntaxKind::{ABI, ATTR, ERROR, EXTERN_KW, FIELD_EXPR, FN, FN_KW, GHOST_KW, STRING, STRUCT_KW, TOKEN_TREE};
+    use crate::SyntaxKind::{
+        ABI, ATTR, ERROR, EXTERN_KW, FIELD_EXPR, FN, FN_KW, GHOST_KW, STRING, STRUCT_KW, TOKEN_TREE,
+    };
     use crate::{FnQualifier, Step};
 
     let enter = |kind| Step::Enter { kind };
     let zero = |kind| Step::Token { kind, n_input_tokens: 0 };
     let token = |kind| Step::Token { kind, n_input_tokens: 1 };
     let mut steps = [
-        enter(FN), enter(ATTR), enter(TOKEN_TREE), token(GHOST_KW), token(FN_KW),
-        Step::Exit, Step::Exit, token(FN_KW), token(GHOST_KW),
-    ].into_iter();
+        enter(FN),
+        enter(ATTR),
+        enter(TOKEN_TREE),
+        token(GHOST_KW),
+        token(FN_KW),
+        Step::Exit,
+        Step::Exit,
+        token(FN_KW),
+        token(GHOST_KW),
+    ]
+    .into_iter();
     assert_eq!(FnQualifier::fold_steps(&mut steps, None, |_, q| Some(q)), Some(None));
     assert_eq!(steps.next(), Some(token(GHOST_KW)));
     let bare_extern = [enter(FN), enter(ABI), token(EXTERN_KW), Step::Exit, token(FN_KW)];
-    assert_eq!(
-        FnQualifier::fold_steps(bare_extern.into_iter(), None, |_, q| Some(q)),
-        Some(Some(FnQualifier::Extern))
-    );
+    assert_eq!(FnQualifier::fold_steps(bare_extern.into_iter(), None, |_, q| Some(q)), Some(Some(FnQualifier::Extern)));
 
     for invalid in [ERROR, TOKEN_TREE] {
         let children = [GHOST_KW, invalid, FN_KW];
@@ -445,9 +417,7 @@ fn extra_qualifiers_are_errors_inside_the_recovered_function() {
             assert_eq!(
                 tree.iter()
                     .filter(|line| {
-                        line.starts_with("SPEC_KW")
-                            || line.starts_with("PROOF_KW")
-                            || line.starts_with("GHOST_KW")
+                        line.starts_with("SPEC_KW") || line.starts_with("PROOF_KW") || line.starts_with("GHOST_KW")
                     })
                     .count(),
                 1
@@ -607,10 +577,7 @@ fn verification_blocks_are_block_like_except_in_conditions() {
     }
     for (kind, expected) in [(SyntaxKind::GHOST_KW, 2), (SyntaxKind::PROOF_KW, 3)] {
         assert_eq!(
-            kinds
-                .windows(2)
-                .filter(|pair| pair[0] == SyntaxKind::BLOCK_EXPR && pair[1] == kind)
-                .count(),
+            kinds.windows(2).filter(|pair| pair[0] == SyntaxKind::BLOCK_EXPR && pair[1] == kind).count(),
             expected
         );
     }
@@ -621,10 +588,7 @@ fn verification_blocks_are_block_like_except_in_conditions() {
 
 #[test]
 fn delegation_paths_follow_a_completed_where_predicate() {
-    for text in [
-        "impl T for S where U: Copy by ::module::value;",
-        "impl T for S where U: Copy by <S as A>::VALUE;",
-    ] {
+    for text in ["impl T for S where U: Copy by ::module::value;", "impl T for S where U: Copy by <S as A>::VALUE;"] {
         let (tree, errors) = parse_lines(text, Edition::CURRENT);
         assert!(errors.is_empty(), "{text}: {errors:?}");
         assert!(has_run(&tree, &["IMPL_DELEGATE", "BY_KW \"by\""]), "{tree:?}");
@@ -651,10 +615,7 @@ fn comma_before_a_clause_preserves_predicate_starters() {
 
 #[test]
 fn comma_before_a_clause_accepts_path_predicates() {
-    for text in [
-        "fn f() requires true, ensures ::flags::OK {}",
-        "fn f() requires true, ensures <S as T>::OK {}",
-    ] {
+    for text in ["fn f() requires true, ensures ::flags::OK {}", "fn f() requires true, ensures <S as T>::OK {}"] {
         let (tree, errors) = parse_lines(text, Edition::CURRENT);
         assert!(errors.is_empty(), "{text}: {errors:?}");
         assert_eq!(tree.iter().filter(|line| line.as_str() == "SPEC_CLAUSE").count(), 2, "{text}");

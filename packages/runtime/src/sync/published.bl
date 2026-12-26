@@ -35,16 +35,16 @@
 
 #[cfg(blaze_check)]
 use blaze_check::sync::atomic::{AtomicBool, Ordering};
+use core::fmt;
 #[cfg(not(blaze_check))]
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::fmt;
 
 use super::once::Wake;
-use blaze_stop::Stopped;
 use crate::{
     cx::Cx,
     sync::{Lock, PublishOnce, Signal, wait_ready},
 };
+use blaze_stop::Stopped;
 
 /// A planted bug for the simulation's control (rule 53).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -77,7 +77,12 @@ pub(crate) struct PublishedCore<T> {
 
 impl<T> PublishedCore<T> {
     pub(crate) fn new(plant: PublishedPlant) -> PublishedCore<T> {
-        PublishedCore { value: PublishOnce::new(), handed: AtomicBool::new(false), abandoned: AtomicBool::new(false), plant }
+        PublishedCore {
+            value: PublishOnce::new(),
+            handed: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
+            plant,
+        }
     }
 
     /// The value, once published: one acquire load.
@@ -109,7 +114,9 @@ impl<T> PublishedCore<T> {
             wake.wake();
         }
         if self.value.set(value).is_err() {
-            unreachable!("blaze_runtime::sync::Published: a second value published: its one publisher is linear and consumed by its publish");
+            unreachable!(
+                "blaze_runtime::sync::Published: a second value published: its one publisher is linear and consumed by its publish"
+            );
         }
         if self.plant != PublishedPlant::WakeBeforeSet {
             wake.wake();
@@ -159,7 +166,9 @@ pub enum PublishedError {
 impl fmt::Display for PublishedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            PublishedError::Stopped(stopped) => write!(f, "blaze_runtime::sync::Published: waiting for its publish: {stopped}"),
+            PublishedError::Stopped(stopped) => {
+                write!(f, "blaze_runtime::sync::Published: waiting for its publish: {stopped}")
+            }
             PublishedError::Abandoned { published } => {
                 write!(f, "blaze_runtime::sync::Published {published}: its publisher was dropped without publishing")
             }
@@ -185,7 +194,10 @@ impl<T> Published<T> {
     }
 
     pub(crate) fn planted(name: &'static str, plant: PublishedPlant) -> Published<T> {
-        Published { core: PublishedCore::new(plant), park: Park { lock: Lock::new(name, ()), ended: Signal::new(name) } }
+        Published {
+            core: PublishedCore::new(plant),
+            park: Park { lock: Lock::new(name, ()), ended: Signal::new(name) },
+        }
     }
 
     pub fn name(&self) -> &'static str {

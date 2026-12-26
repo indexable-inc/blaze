@@ -7,20 +7,13 @@
 //! [`crate::Map`] and [`crate::FrameMap`] identically, while storing zero allocator handle and
 //! freeing replaced/dropped slabs back to the branded allocator.
 
-use core::{
-    alloc::Allocator,
-    fmt,
-    iter::FusedIterator,
-    mem,
-    ptr::NonNull,
-};
+use core::{alloc::Allocator, fmt, iter::FusedIterator, mem, ptr::NonNull};
 
 use blaze_own::{AllocFailure, Brand, BrandedAlloc, DropWith, Refused};
 
 use crate::{
+    DropGuard, Equivalent, FixedState, KeyHash,
     cap::Compact,
-    DropGuard,
-    Equivalent, FixedState, KeyHash,
     raw::{self, SLOTS, WHAT, fail},
 };
 
@@ -80,10 +73,7 @@ impl<'id, K, V, S> UnmanagedMap<'id, K, V, S> {
     /// An empty map on `hasher`: no allocation, no allocator needed.
     #[inline]
     pub const fn with_hasher(hasher: S) -> UnmanagedMap<'id, K, V, S> {
-        UnmanagedMap {
-            table: Compact::new(hasher),
-            _brand: Brand::PHANTOM,
-        }
+        UnmanagedMap { table: Compact::new(hasher), _brand: Brand::PHANTOM }
     }
 
     #[inline]
@@ -156,9 +146,7 @@ impl<'id, K, V, S> UnmanagedMap<'id, K, V, S> {
     }
 }
 
-impl<'a, 'id, K, V, S, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
-    for UnmanagedMap<'id, K, V, S>
-{
+impl<'a, 'id, K, V, S, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for UnmanagedMap<'id, K, V, S> {
     #[inline]
     fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
         self.free(alloc);
@@ -245,11 +233,7 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
 
     #[cold]
     #[inline(never)]
-    fn try_resize<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        capacity: usize,
-    ) -> Result<(), AllocFailure> {
+    fn try_resize<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, capacity: usize) -> Result<(), AllocFailure> {
         let overflow = AllocFailure::CapacityOverflow {
             what: WHAT,
             len: self.len(),
@@ -275,12 +259,9 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         // SAFETY: `self.table.parts()` holds `self.len()` live values; fresh block has `limit(groups) >= capacity > len`
         // and does not overlap `self`.
         unsafe {
-            raw::rehash(
-                self.table.parts(),
-                self.len(),
-                raw::Parts { ctrl, slots, groups },
-                |entry: &(K, V)| self.table.hash_of(&entry.0),
-            );
+            raw::rehash(self.table.parts(), self.len(), raw::Parts { ctrl, slots, groups }, |entry: &(K, V)| {
+                self.table.hash_of(&entry.0)
+            });
         }
         let _ = DropGuard::dismiss(fresh_guard);
         let old_ctrl = self.table.ctrl;
@@ -330,12 +311,7 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
 
     /// [`Self::try_insert`], panicking on allocation failure.
     #[track_caller]
-    pub fn insert<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        key: K,
-        value: V,
-    ) -> Option<V> {
+    pub fn insert<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, key: K, value: V) -> Option<V> {
         match self.try_insert(alloc, key, value) {
             Ok(old) => old,
             Err(refused) => fail(refused.why),

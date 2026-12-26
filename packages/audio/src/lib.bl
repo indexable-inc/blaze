@@ -181,9 +181,7 @@ impl AudioOut {
         if let Some(why) = pcm.refused() {
             return Err(refuse(why));
         }
-        let played = periods
-            .checked_mul(PERIOD)
-            .ok_or_else(|| refuse(Refused::Host("play sample count overflow")))?;
+        let played = periods.checked_mul(PERIOD).ok_or_else(|| refuse(Refused::Host("play sample count overflow")))?;
         let cx = cx.span("blaze_audio play");
         for _ in 0..periods {
             let mut period = [0i16; PERIOD];
@@ -194,8 +192,7 @@ impl AudioOut {
                 if !script.outputs.contains(device) {
                     return Err(Refused::NotFound);
                 }
-                script.played.try_reserve(PERIOD)
-                    .map_err(|_| Refused::Host("cannot grow the playback buffer"))?;
+                script.played.try_reserve(PERIOD).map_err(|_| Refused::Host("cannot grow the playback buffer"))?;
                 script.played.extend_from_slice(&period);
                 Ok(())
             })
@@ -243,9 +240,8 @@ impl AudioIn {
         if let Some(why) = pcm.refused() {
             return Err(refuse(why));
         }
-        let recorded = periods
-            .checked_mul(PERIOD)
-            .ok_or_else(|| refuse(Refused::Host("record sample count overflow")))?;
+        let recorded =
+            periods.checked_mul(PERIOD).ok_or_else(|| refuse(Refused::Host("record sample count overflow")))?;
         let cx = cx.span("blaze_audio record");
         for _ in 0..periods {
             let mut period = [0i16; PERIOD];

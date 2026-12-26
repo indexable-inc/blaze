@@ -13,8 +13,8 @@ use crate::{
     builder::{MemAttrs, Param, Variadic},
     coroutine::{FIRST_POINT, RETURNED, Saved},
     coroutine_machine::{
-        MachineBudget, MachineEdge, MachineEdgeKind, MachineError, MachinePlant, MachineShape,
-        split_machine, split_machine_bounded, split_machine_with_plant,
+        MachineBudget, MachineEdge, MachineEdgeKind, MachineError, MachinePlant, MachineShape, split_machine,
+        split_machine_bounded, split_machine_with_plant,
     },
     func::{Conv, RefKind, SlotId, SlotKind},
     verify,
@@ -44,8 +44,7 @@ fn build_two_suspend_body<'a>(alloc: Alloc<'a>) -> (Func<Alloc<'a>>, MachineShap
     let observe_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
     let observe = b.reference(RefKind::Func, 0);
 
-    let [entry, resume0, resume1, cancel0, cancel1, unresumed] =
-        [(); 6].map(|_| b.create_block(BlockKind::Normal));
+    let [entry, resume0, resume1, cancel0, cancel1, unresumed] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
 
     b.begin(entry);
     let (state, cx) = (b.param(Ty::PTR), b.param(Ty::I64));
@@ -315,10 +314,8 @@ fn partial_path_slot_addr_across_suspend_is_rejected() {
         grace_max_steps: 0,
     };
 
-    let err = must_err_msg(
-        split_machine(func.view(), shape, alloc),
-        "slot live on one path into Suspend must be rejected",
-    );
+    let err =
+        must_err_msg(split_machine(func.view(), shape, alloc), "slot live on one path into Suspend must be rejected");
     assert!(
         matches!(err, MachineError::LocalSlotAddrAcrossSuspend { slot: found, point: 0, .. } if found == slot),
         "unexpected error: {err:?}"
@@ -329,12 +326,10 @@ fn partial_path_slot_addr_across_suspend_is_rejected() {
 fn control_allow_escaped_slot_addr_plant_bypasses_zero_pin_check() {
     let alloc = blaze_own::testing::heap().alloc();
     let (func, shape, slot) = build_escaping_slot_body(alloc);
-    let split = must_ok_msg(split_machine_with_plant(
-        func.view(),
-        shape,
-        MachinePlant::AllowEscapedSlotAddr,
-        alloc,
-    ), "AllowEscapedSlotAddr plant must let escaping-slot body pass");
+    let split = must_ok_msg(
+        split_machine_with_plant(func.view(), shape, MachinePlant::AllowEscapedSlotAddr, alloc),
+        "AllowEscapedSlotAddr plant must let escaping-slot body pass",
+    );
 
     assert!(!split.graph().zero_pin_proven, "planted bypass must report zero_pin_proven == false");
     assert!(
@@ -366,17 +361,17 @@ fn control_skip_tag_store_and_wrong_resume_target_diverge_in_emitted_lir() {
     assert!(clean_tags.as_slice().contains(&RETURNED));
     assert!(
         !skipped_tags.as_slice().contains(&FIRST_POINT) && !skipped_tags.as_slice().contains(&(FIRST_POINT + 1)),
-        "SkipTagStore must omit suspend tag stores; got {:?}", skipped_tags.as_slice()
+        "SkipTagStore must omit suspend tag stores; got {:?}",
+        skipped_tags.as_slice()
     );
     assert!(skipped_tags.as_slice().contains(&RETURNED));
 
     // Control 2: WrongResumeTarget swaps the entry Switch targets for tags FIRST_POINT and
     // FIRST_POINT + 1.
-    let wrong_resume =
-        must_ok_msg(
-            split_machine_with_plant(func.view(), shape, MachinePlant::WrongResumeTarget, alloc),
-            "WrongResumeTarget plant lowers",
-        );
+    let wrong_resume = must_ok_msg(
+        split_machine_with_plant(func.view(), shape, MachinePlant::WrongResumeTarget, alloc),
+        "WrongResumeTarget plant lowers",
+    );
     must_ok_msg(
         verify::verify_in(wrong_resume.step().view(), alloc),
         "WrongResumeTarget step is still structurally valid LIR",
@@ -404,8 +399,7 @@ fn unreachable_suspend_block_reports_unreachable_resume() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut b = Builder::<Alloc<'_>, Full>::new_in(64, alloc);
     set_machine_sig(&mut b);
-    let [entry, dead_suspend, dead_resume, dead_cancel, unresumed] =
-        [(); 5].map(|_| b.create_block(BlockKind::Normal));
+    let [entry, dead_suspend, dead_resume, dead_cancel, unresumed] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
 
     b.begin(entry);
     let (_state, cx) = (b.param(Ty::PTR), b.param(Ty::I64));
@@ -468,13 +462,10 @@ fn state_size_budget_accepts_compact_machine_and_rejects_oversized_state() {
     let alloc = arena.handle();
 
     // Tight 8-byte cap must reject the two-suspend machine whose prefix + live SSA values exceed 8 bytes.
-    let err = must_err_msg(split_machine_bounded(
-        func.view(),
-        shape,
-        MachineBudget::max_bytes(8),
-        MachinePlant::None,
-        alloc,
-    ), "oversized suspended state must be rejected by tight MachineBudget");
+    let err = must_err_msg(
+        split_machine_bounded(func.view(), shape, MachineBudget::max_bytes(8), MachinePlant::None, alloc),
+        "oversized suspended state must be rejected by tight MachineBudget",
+    );
 
     must_ok_msg(counts.check(), "budget rejection releases the graph and layout");
     let MachineError::StateSizeExceeded { actual, max, largest_field_size } = err else {
@@ -497,19 +488,13 @@ fn state_size_budget_accepts_compact_machine_and_rejects_oversized_state() {
     assert!(write!(&mut largest_s, "{largest_field_size}").is_ok());
     assert!(msg.contains(actual_s.text().unwrap_or("")), "display must name actual size: {msg}");
     assert!(msg.contains("8"), "display must name budget cap: {msg}");
-    assert!(
-        msg.contains(largest_s.text().unwrap_or("")),
-        "display must name largest spilled field: {msg}"
-    );
+    assert!(msg.contains(largest_s.text().unwrap_or("")), "display must name largest spilled field: {msg}");
 
     // Exact budget of `actual` bytes (and UNBOUNDED) must accept the same machine.
-    let split = must_ok_msg(split_machine_bounded(
-        func.view(),
-        shape,
-        MachineBudget::max_bytes(actual),
-        MachinePlant::None,
-        alloc,
-    ), "exact MachineBudget::max_bytes(actual) must succeed");
+    let split = must_ok_msg(
+        split_machine_bounded(func.view(), shape, MachineBudget::max_bytes(actual), MachinePlant::None, alloc),
+        "exact MachineBudget::max_bytes(actual) must succeed",
+    );
 
     assert_eq!(split.layout().size, actual);
     assert!(split.graph().zero_pin_proven);
@@ -519,13 +504,10 @@ fn state_size_budget_accepts_compact_machine_and_rejects_oversized_state() {
     assert!(!split.graph().has_cancel_edge(2));
 
     {
-        let unbounded = must_ok_msg(split_machine_bounded(
-            func.view(),
-            shape,
-            MachineBudget::UNBOUNDED,
-            MachinePlant::None,
-            alloc,
-        ), "MachineBudget::UNBOUNDED must succeed");
+        let unbounded = must_ok_msg(
+            split_machine_bounded(func.view(), shape, MachineBudget::UNBOUNDED, MachinePlant::None, alloc),
+            "MachineBudget::UNBOUNDED must succeed",
+        );
         assert_eq!(unbounded.layout().size, actual);
     }
     {
@@ -542,13 +524,10 @@ fn control_skip_state_size_check_plant_bypasses_budget() {
 
     // Planted-bug control: the same oversized body slips past the 8-byte budget when
     // SkipStateSizeCheck is selected.
-    let split = must_ok_msg(split_machine_bounded(
-        func.view(),
-        shape,
-        MachineBudget::max_bytes(8),
-        MachinePlant::SkipStateSizeCheck,
-        alloc,
-    ), "SkipStateSizeCheck plant must bypass tight MachineBudget");
+    let split = must_ok_msg(
+        split_machine_bounded(func.view(), shape, MachineBudget::max_bytes(8), MachinePlant::SkipStateSizeCheck, alloc),
+        "SkipStateSizeCheck plant must bypass tight MachineBudget",
+    );
 
     assert!(split.layout().size > 8);
     assert!(split.graph().reaches_return());
@@ -561,8 +540,7 @@ fn control_skip_state_size_check_plant_bypasses_budget() {
 fn durable_suspend_point_ids_are_deterministic_and_frame_verifies() {
     use crate::coroutine::SuspendPointId;
     use crate::coroutine_machine::{
-        DurableViolation, check_durable_frame, check_durable_frame_with_handles,
-        split_machine_stamped,
+        DurableViolation, check_durable_frame, check_durable_frame_with_handles, split_machine_stamped,
     };
 
     let alloc = blaze_own::testing::heap().alloc();
@@ -570,22 +548,14 @@ fn durable_suspend_point_ids_are_deterministic_and_frame_verifies() {
     let (func_b, shape_b) = build_two_suspend_body(alloc);
     let fn_id = blaze_ids::ContentId::of("test fn id", b"tenant::order_workflow");
 
-    let split_a = must_ok_msg(split_machine_stamped(
-        func_a.view(),
-        shape_a,
-        MachineBudget::UNBOUNDED,
-        fn_id,
-        MachinePlant::None,
-        alloc,
-    ), "first split");
-    let mut split_b = must_ok_msg(split_machine_stamped(
-        func_b.view(),
-        shape_b,
-        MachineBudget::UNBOUNDED,
-        fn_id,
-        MachinePlant::None,
-        alloc,
-    ), "second split");
+    let split_a = must_ok_msg(
+        split_machine_stamped(func_a.view(), shape_a, MachineBudget::UNBOUNDED, fn_id, MachinePlant::None, alloc),
+        "first split",
+    );
+    let mut split_b = must_ok_msg(
+        split_machine_stamped(func_b.view(), shape_b, MachineBudget::UNBOUNDED, fn_id, MachinePlant::None, alloc),
+        "second split",
+    );
 
     // SuspendPointIds are deterministic across distinct allocations/builds and unique per ordinal.
     assert_eq!(split_a.layout().suspend_point_ids.len(), 2);
@@ -594,14 +564,10 @@ fn durable_suspend_point_ids_are_deterministic_and_frame_verifies() {
 
     // Changing function identity changes the stamped SuspendPointIds.
     let other_id = blaze_ids::ContentId::of("test fn id", b"tenant::other_workflow");
-    let mut split_other = must_ok_msg(split_machine_stamped(
-        func_a.view(),
-        shape_a,
-        MachineBudget::UNBOUNDED,
-        other_id,
-        MachinePlant::None,
-        alloc,
-    ), "other split");
+    let mut split_other = must_ok_msg(
+        split_machine_stamped(func_a.view(), shape_a, MachineBudget::UNBOUNDED, other_id, MachinePlant::None, alloc),
+        "other split",
+    );
     assert_ne!(split_a.layout().suspend_point_ids, split_other.layout().suspend_point_ids);
 
     // Durable frame verifier accepts the pure-value two-suspend machine.
@@ -611,35 +577,29 @@ fn durable_suspend_point_ids_are_deterministic_and_frame_verifies() {
     assert_eq!(proof.layout_digest(), split_a.layout().layout_digest());
 
     // Rejects ephemeral Handle<'io, K> crossing suspend.
-    let err = must_err_msg(check_durable_frame_with_handles(split_a.layout(), 1, alloc), "ephemeral handles must be rejected");
+    let err = must_err_msg(
+        check_durable_frame_with_handles(split_a.layout(), 1, alloc),
+        "ephemeral handles must be rejected",
+    );
     assert_eq!(err, DurableViolation::EphemeralHandleAcrossSuspend { count: 1 });
 
     // A valid prefix cannot justify an extra stamp.
     let extra_stamp = split_b.split.test_layout_mut();
     extra_stamp.points = 1;
-    assert_eq!(
-        check_durable_frame(extra_stamp, alloc),
-        Err(DurableViolation::ExtraSuspendPointId { point: 1 })
-    );
+    assert_eq!(check_durable_frame(extra_stamp, alloc), Err(DurableViolation::ExtraSuspendPointId { point: 1 }));
     extra_stamp.points = 2;
 
     // Rejects missing SuspendPointId stamp.
     let missing_stamp = split_b.split.test_layout_mut();
     missing_stamp.suspend_point_ids.pop();
-    assert_eq!(
-        check_durable_frame(missing_stamp, alloc),
-        Err(DurableViolation::MissingSuspendPointId { point: 1 })
-    );
+    assert_eq!(check_durable_frame(missing_stamp, alloc), Err(DurableViolation::MissingSuspendPointId { point: 1 }));
 
     // Rejects duplicate SuspendPointId stamp.
     let dup_stamp = split_other.split.test_layout_mut();
     dup_stamp.suspend_point_ids[1] = SuspendPointId(dup_stamp.suspend_point_ids[0].0);
     assert_eq!(
         check_durable_frame(dup_stamp, alloc),
-        Err(DurableViolation::DuplicateSuspendPointId {
-            point: 1,
-            id: dup_stamp.suspend_point_ids[0],
-        })
+        Err(DurableViolation::DuplicateSuspendPointId { point: 1, id: dup_stamp.suspend_point_ids[0] })
     );
 }
 
@@ -651,12 +611,10 @@ fn check_durable_frame_rejects_pinned_slot_and_raw_pointer_across_suspend() {
 
     // 1. Pinned slot (via AllowEscapedSlotAddr plant) is caught by check_durable_frame.
     let (escaping_fn, escaping_shape, slot) = build_escaping_slot_body(alloc);
-    let planted = must_ok_msg(split_machine_with_plant(
-        escaping_fn.view(),
-        escaping_shape,
-        MachinePlant::AllowEscapedSlotAddr,
-        alloc,
-    ), "plant bypasses zero-pin");
+    let planted = must_ok_msg(
+        split_machine_with_plant(escaping_fn.view(), escaping_shape, MachinePlant::AllowEscapedSlotAddr, alloc),
+        "plant bypasses zero-pin",
+    );
     let checked = check_durable_frame(planted.layout(), alloc);
     let Err(DurableViolation::PinnedSlotInState { slot: found, .. }) = checked else {
         panic!("expected PinnedSlotInState({slot}), got {checked:?}");

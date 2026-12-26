@@ -283,20 +283,26 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "assertion `left == right` failed\n  left: Opaque { id: 1, name: \"a\" }\n right: Opaque { id: 2, name: \"a\" }")]
+    #[should_panic(
+        expected = "assertion `left == right` failed\n  left: Opaque { id: 1, name: \"a\" }\n right: Opaque { id: 2, name: \"a\" }"
+    )]
     fn unequal_values_print_both_sides_with_no_debug_impl() {
         assert_eq!(a(), b());
     }
 
     #[test]
-    #[should_panic(expected = "assertion `left == right` failed: lesson 3\n  left: Opaque { id: 1, name: \"a\" }\n right: Opaque { id: 2, name: \"a\" }")]
+    #[should_panic(
+        expected = "assertion `left == right` failed: lesson 3\n  left: Opaque { id: 1, name: \"a\" }\n right: Opaque { id: 2, name: \"a\" }"
+    )]
     fn a_failed_assert_eq_prints_its_shown_message() {
         let n = 3u32;
         assert_eq!(a(), b(), show_with(|o| _ = o.str("lesson ").int(n)));
     }
 
     #[test]
-    #[should_panic(expected = "assertion `left != right` failed: same twice\n  left: Opaque { id: 1, name: \"a\" }\n right: Opaque { id: 1, name: \"a\" }")]
+    #[should_panic(
+        expected = "assertion `left != right` failed: same twice\n  left: Opaque { id: 1, name: \"a\" }\n right: Opaque { id: 1, name: \"a\" }"
+    )]
     fn equal_values_fail_assert_ne_printing_both() {
         assert_ne!(a(), a(), "same twice");
     }

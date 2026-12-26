@@ -11,24 +11,17 @@ type Rows<'a> = transact::Map<'a, Id, Value>;
 pub type Error = transact::LandError<Problem>;
 
 #[derive(Debug)]
-pub type Problem {
-    Store(code_store::Error) |
-    Allocation(own::AllocFailure) |
-    Conflict(Id) |
-    Invalid(Id)
-}
+pub type Problem { Store(code_store::Error) | Allocation(own::AllocFailure) | Conflict(Id) | Invalid(Id) }
 
 #[derive(Clone, Copy)]
-pub type State<'a>(
-    rows: Rows<'a>,
-    root: code_store::Root,
-    published: bool,
-)
+pub type State<'a>(rows: Rows<'a>, root: code_store::Root, published: bool)
 
 impl<'a> State<'a> {
-    pub fn get(self, id: Id) -> Option<Value> { self.rows.get(id) }
+    pub fn get(self, id: Id) -> Option<Value> {
+        self.rows.get(id)
+    }
 
-    pub fn changes(self, after: Self) -> impl Iterator<Item=Change> + 'a {
+    pub fn changes(self, after: Self) -> impl Iterator<Item = Change> + 'a {
         self.rows.changes(after.rows).map(|c| Change {
             id: c.key,
             edit: match c.after {
@@ -39,12 +32,10 @@ impl<'a> State<'a> {
     }
 
     /// Use the store's edit semantics even for a sequence on one identity.
-    fn apply(mut self, change: Change) -> Result<(),Problem> {
+    fn apply(mut self, change: Change) -> Result<(), Problem> {
         let old = [Row { id: change.id, value: self.get(change.id) }];
         let snapshot = code_store::Snapshot { head: self.root, read: self.root, rows: &old, concurrent: 0 };
-        let tx = code_store::Transaction {
-            read: self.root, changes: &[change], author: [0;32], message: [0;32],
-        };
+        let tx = code_store::Transaction { read: self.root, changes: &[change], author: [0; 32], message: [0; 32] };
         let mut out = old;
         let delta = snapshot.prepare(&tx, mut out).map_err(Problem::Store)?;
         let row = delta.first().ok_or(Problem::Invalid(change.id))?;
@@ -54,19 +45,18 @@ impl<'a> State<'a> {
     }
 }
 
-pub type Branch<'a>(
-    imported: State<'a>,
-    family: &'a u8,
-    base: State<'a>,
-    name: transact::Named<'a, State<'a>>,
-)
+pub type Branch<'a>(imported: State<'a>, family: &'a u8, base: State<'a>, name: transact::Named<'a, State<'a>>)
 
-pub fn open<'a>(arena: own::Arena<'a>, label: &'a str, snapshot: &code_store::Snapshot<'_>)
-    -> Result<Branch<'a>, own::AllocFailure>
-{
+pub fn open<'a>(
+    arena: own::Arena<'a>,
+    label: &'a str,
+    snapshot: &code_store::Snapshot<'_>,
+) -> Result<Branch<'a>, own::AllocFailure> {
     let mut rows = Rows::new(arena);
     for row in snapshot.rows {
-        if let Some(value) = row.value { rows.insert(row.id, value)?; }
+        if let Some(value) = row.value {
+            rows.insert(row.id, value)?;
+        }
     }
     let base = State { rows, root: snapshot.head, published: true };
     let family = arena.try_put(0u8).map_err(|e| e.why)?;
@@ -74,46 +64,58 @@ pub fn open<'a>(arena: own::Arena<'a>, label: &'a str, snapshot: &code_store::Sn
 }
 
 impl<'a> Branch<'a> {
-    pub fn branch(self, label: &'a str) -> Result<Self,own::AllocFailure> {
+    pub fn branch(self, label: &'a str) -> Result<Self, own::AllocFailure> {
         let base = self.read();
-        Ok(Self { imported: self.imported, family: self.family, base,
-            name: transact::World::new(base.rows.arena()).name(label, base)? })
+        Ok(Self {
+            imported: self.imported,
+            family: self.family,
+            base,
+            name: transact::World::new(base.rows.arena()).name(label, base)?,
+        })
     }
 
-    pub fn read(self) -> State<'a> { self.name.read() }
-    pub fn time(self) -> usize { self.name.revision() }
-    pub fn at(self, time: usize) -> Option<State<'a>> { self.name.at(time) }
-    pub fn undo(mut self, revision: usize) -> Result<(),transact::LandError<()>> {
+    pub fn read(self) -> State<'a> {
+        self.name.read()
+    }
+    pub fn time(self) -> usize {
+        self.name.revision()
+    }
+    pub fn at(self, time: usize) -> Option<State<'a>> {
+        self.name.at(time)
+    }
+    pub fn undo(mut self, revision: usize) -> Result<(), transact::LandError<()>> {
         self.name.undo(revision)
     }
 
     /// A signature and its callers belong in one batch. A failed check
     /// leaves every row, including the history, as it was.
-    pub fn edit(mut self, changes: &[Change], check: impl Fn(State<'a>) -> Result<(),Problem>)
-        -> Result<(),Error>
-    {
+    pub fn edit(mut self, changes: &[Change], check: impl Fn(State<'a>) -> Result<(), Problem>) -> Result<(), Error> {
         self.name.land(|s| {
-            for c in changes { s.apply(*c)?; }
+            for c in changes {
+                s.apply(*c)?;
+            }
             check(*s)
         })
     }
 
-    pub fn rename(mut self, id: Id, label: Digest) -> Result<(),Error> {
+    pub fn rename(mut self, id: Id, label: Digest) -> Result<(), Error> {
         self.edit(&[code_store::rename(id, label)], |_| Ok(()))
     }
 
-    pub fn r#move(mut self, id: Id, owner: Digest, place: u64) -> Result<(),Error> {
+    pub fn r#move(mut self, id: Id, owner: Digest, place: u64) -> Result<(), Error> {
         self.edit(&[code_store::relocate(id, owner, place)], |_| Ok(()))
     }
 
     /// Validate the combined state, including any new callers on this side.
-    pub fn land(mut self, child: &Self, check: impl Fn(State<'a>) -> Result<(),Problem>)
-        -> Result<(),Error>
-    {
-        if !core::ptr::eq(self.family, child.family) { return Err(Error::WrongName); }
+    pub fn land(mut self, child: &Self, check: impl Fn(State<'a>) -> Result<(), Problem>) -> Result<(), Error> {
+        if !core::ptr::eq(self.family, child.family) {
+            return Err(Error::WrongName);
+        }
         self.name.land(|s| {
             for c in child.base.rows.changes(child.read().rows) {
-                if s.get(c.key) != c.before { return Err(Problem::Conflict(c.key)); }
+                if s.get(c.key) != c.before {
+                    return Err(Problem::Conflict(c.key));
+                }
                 s.rows.put(c.key, c.after).map_err(Problem::Allocation)?;
                 s.published = false;
             }
@@ -121,31 +123,28 @@ impl<'a> Branch<'a> {
         })
     }
 
-    pub fn definition(self, id: Id) -> Definition<'_,'a> {
+    pub fn definition(self, id: Id) -> Definition<'_, 'a> {
         Definition { branch: &self, id }
     }
 }
 
-pub type Definition<'b,'a>(
-    branch: &'b Branch<'a>,
-    id: Id,
-)
+pub type Definition<'b, 'a>(branch: &'b Branch<'a>, id: Id)
 
-impl<'b,'a> Definition<'b,'a> {
+impl<'b, 'a> Definition<'b, 'a> {
     /// Revision zero is the fork. Return changes including deletions.
-    pub fn history(self) -> impl Iterator<Item=(usize,Option<Value>)> + 'b {
+    pub fn history(self) -> impl Iterator<Item = (usize, Option<Value>)> + 'b {
         let branch = self.branch;
         let id = self.id;
         (0..=branch.time()).filter_map(move |i| {
             let value = branch.at(i)?.get(id);
             let old = i.checked_sub(1).and_then(|t| branch.at(t)).and_then(|s| s.get(id));
-            if old == value { None } else { Some((i,value)) }
+            if old == value { None } else { Some((i, value)) }
         })
     }
 }
 
+pub mod disk;
+pub mod measure;
 #[cfg(test)]
 mod tests;
 pub mod view;
-pub mod disk;
-pub mod measure;

@@ -32,9 +32,7 @@ pub fn same<A: Allocator, B: Allocator>(a: &Statement<'_, A>, b: &Statement<'_, 
                 && option(a.filter.as_ref(), b.filter.as_ref(), same_expr)
                 && list(&a.group_by, &b.group_by, same_expr)
                 && option(a.having.as_ref(), b.having.as_ref(), same_expr)
-                && list(&a.order_by, &b.order_by, |a, b| {
-                    a.descending == b.descending && same_expr(&a.expr, &b.expr)
-                })
+                && list(&a.order_by, &b.order_by, |a, b| a.descending == b.descending && same_expr(&a.expr, &b.expr))
                 && option(a.limit.as_ref(), b.limit.as_ref(), same_expr)
                 && option(a.offset.as_ref(), b.offset.as_ref(), same_expr)
         }
@@ -52,9 +50,7 @@ pub fn same<A: Allocator, B: Allocator>(a: &Statement<'_, A>, b: &Statement<'_, 
                 return false;
             };
             name(&a.table, &b.table)
-                && list(&a.sets, &b.sets, |a, b| {
-                    name(&a.column, &b.column) && same_expr(&a.value, &b.value)
-                })
+                && list(&a.sets, &b.sets, |a, b| name(&a.column, &b.column) && same_expr(&a.value, &b.value))
                 && option(a.filter.as_ref(), b.filter.as_ref(), same_expr)
                 && result_columns(&a.returning, &b.returning)
         }
@@ -78,10 +74,7 @@ pub fn same_expr<A: Allocator, B: Allocator>(a: &Expr<'_, A>, b: &Expr<'_, B>) -
 
 /// Structural order for the already typed subset. Truncated subtrees tie for
 /// sorting, but can never establish public equality (see the completion flag).
-pub(crate) fn compare_expr<A: Allocator, B: Allocator>(
-    a: &Expr<'_, A>,
-    b: &Expr<'_, B>,
-) -> Ordering {
+pub(crate) fn compare_expr<A: Allocator, B: Allocator>(a: &Expr<'_, A>, b: &Expr<'_, B>) -> Ordering {
     expr(a, b, 1, &Cell::new(true))
 }
 
@@ -90,9 +83,7 @@ fn folded(a: &str, b: &str) -> Ordering {
 }
 
 fn compare_name(a: &Name<'_>, b: &Name<'_>) -> Ordering {
-    a.quoted.cmp(&b.quoted).then_with(|| {
-        if a.quoted { a.text.cmp(b.text) } else { folded(a.text, b.text) }
-    })
+    a.quoted.cmp(&b.quoted).then_with(|| if a.quoted { a.text.cmp(b.text) } else { folded(a.text, b.text) })
 }
 
 fn name(a: &Name<'_>, b: &Name<'_>) -> bool {
@@ -103,11 +94,7 @@ fn param(a: &Name<'_>, b: &Name<'_>) -> Ordering {
     (a.quoted, a.text).cmp(&(b.quoted, b.text))
 }
 
-fn compare_option<T, U>(
-    a: Option<&T>,
-    b: Option<&U>,
-    compare: impl Fn(&T, &U) -> Ordering,
-) -> Ordering {
+fn compare_option<T, U>(a: Option<&T>, b: Option<&U>, compare: impl Fn(&T, &U) -> Ordering) -> Ordering {
     match (a, b) {
         (Some(a), Some(b)) => compare(a, b),
         (None, None) => Ordering::Equal,
@@ -152,15 +139,10 @@ fn table_ref(a: &TableRef<'_>, b: &TableRef<'_>) -> bool {
 
 fn from<A: Allocator, B: Allocator>(a: &From<'_, A>, b: &From<'_, B>) -> bool {
     table_ref(&a.first, &b.first)
-        && list(&a.joins, &b.joins, |a, b| {
-            a.kind == b.kind && table_ref(&a.table, &b.table) && same_expr(&a.on, &b.on)
-        })
+        && list(&a.joins, &b.joins, |a, b| a.kind == b.kind && table_ref(&a.table, &b.table) && same_expr(&a.on, &b.on))
 }
 
-fn result_columns<A: Allocator, B: Allocator>(
-    a: &[ResultColumn<'_, A>],
-    b: &[ResultColumn<'_, B>],
-) -> bool {
+fn result_columns<A: Allocator, B: Allocator>(a: &[ResultColumn<'_, A>], b: &[ResultColumn<'_, B>]) -> bool {
     list(a, b, |a, b| match a {
         ResultColumn::Star { .. } => matches!(b, ResultColumn::Star { .. }),
         ResultColumn::TableStar { table: a } => {
@@ -211,12 +193,7 @@ fn unary_rank(op: UnaryOp) -> u8 {
 }
 
 /// `a` and `b`, `depth` levels down their expressions (the top is 1).
-fn expr<A: Allocator, B: Allocator>(
-    a: &Expr<'_, A>,
-    b: &Expr<'_, B>,
-    depth: u32,
-    complete: &Cell<bool>,
-) -> Ordering {
+fn expr<A: Allocator, B: Allocator>(a: &Expr<'_, A>, b: &Expr<'_, B>, depth: u32, complete: &Cell<bool>) -> Ordering {
     #[cfg(all(test, target_thread_local))]
     crate::tests::stack::touch();
     if depth > MAX_DEPTH {
@@ -279,20 +256,14 @@ fn expr<A: Allocator, B: Allocator>(
             param(a, b)
         }
         ExprKind::Unary { .. } => {
-            let (
-                ExprKind::Unary { op: a_op, operand: a },
-                ExprKind::Unary { op: b_op, operand: b },
-            ) = pair
-            else {
+            let (ExprKind::Unary { op: a_op, operand: a }, ExprKind::Unary { op: b_op, operand: b }) = pair else {
                 return different();
             };
             unary_rank(*a_op).cmp(&unary_rank(*b_op)).then_with(|| sub(a, b))
         }
         ExprKind::Chain { .. } => {
-            let (
-                ExprKind::Chain { first: a_first, rest: a_rest },
-                ExprKind::Chain { first: b_first, rest: b_rest },
-            ) = pair
+            let (ExprKind::Chain { first: a_first, rest: a_rest }, ExprKind::Chain { first: b_first, rest: b_rest }) =
+                pair
             else {
                 return different();
             };
@@ -310,7 +281,8 @@ fn expr<A: Allocator, B: Allocator>(
             else {
                 return different();
             };
-            compare_text(*a_op).cmp(compare_text(*b_op))
+            compare_text(*a_op)
+                .cmp(compare_text(*b_op))
                 .then_with(|| sub(a_left, b_left))
                 .then_with(|| sub(a_right, b_right))
         }
@@ -332,8 +304,7 @@ fn expr<A: Allocator, B: Allocator>(
             else {
                 return different();
             };
-            a_negated.cmp(b_negated).then_with(|| sub(a, b))
-                .then_with(|| compare_list(a_list, b_list, sub))
+            a_negated.cmp(b_negated).then_with(|| sub(a, b)).then_with(|| compare_list(a_list, b_list, sub))
         }
         ExprKind::InParam { .. } => {
             let (
@@ -343,8 +314,7 @@ fn expr<A: Allocator, B: Allocator>(
             else {
                 return different();
             };
-            a_negated.cmp(b_negated).then_with(|| sub(a, b))
-                .then_with(|| param(a_list, b_list))
+            a_negated.cmp(b_negated).then_with(|| sub(a, b)).then_with(|| param(a_list, b_list))
         }
         ExprKind::Between { .. } => {
             let (
@@ -354,7 +324,9 @@ fn expr<A: Allocator, B: Allocator>(
             else {
                 return different();
             };
-            a_negated.cmp(b_negated).then_with(|| sub(a, b))
+            a_negated
+                .cmp(b_negated)
+                .then_with(|| sub(a, b))
                 .then_with(|| sub(a_low, b_low))
                 .then_with(|| sub(a_high, b_high))
         }
@@ -366,8 +338,7 @@ fn expr<A: Allocator, B: Allocator>(
             else {
                 return different();
             };
-            a_negated.cmp(b_negated).then_with(|| sub(a, b))
-                .then_with(|| sub(a_pattern, b_pattern))
+            a_negated.cmp(b_negated).then_with(|| sub(a, b)).then_with(|| sub(a_pattern, b_pattern))
         }
         ExprKind::Case { .. } => {
             let (
@@ -378,15 +349,13 @@ fn expr<A: Allocator, B: Allocator>(
                 return different();
             };
             compare_option(a_operand.as_deref(), b_operand.as_deref(), sub)
-                .then_with(|| compare_list(a_arms, b_arms, |a, b| {
-                    sub(&a.when, &b.when).then_with(|| sub(&a.then, &b.then))
-                }))
+                .then_with(|| {
+                    compare_list(a_arms, b_arms, |a, b| sub(&a.when, &b.when).then_with(|| sub(&a.then, &b.then)))
+                })
                 .then_with(|| compare_option(a_otherwise.as_deref(), b_otherwise.as_deref(), sub))
         }
         ExprKind::Cast { .. } => {
-            let (ExprKind::Cast { operand: a, to: a_to }, ExprKind::Cast { operand: b, to: b_to }) =
-                pair
-            else {
+            let (ExprKind::Cast { operand: a, to: a_to }, ExprKind::Cast { operand: b, to: b_to }) = pair else {
                 return different();
             };
             a_to.name().cmp(&b_to.name()).then_with(|| sub(a, b))
@@ -399,8 +368,7 @@ fn expr<A: Allocator, B: Allocator>(
             else {
                 return different();
             };
-            compare_name(a_function, b_function)
-                .then_with(|| call_args(a_args, b_args, below, complete))
+            compare_name(a_function, b_function).then_with(|| call_args(a_args, b_args, below, complete))
         }
         // The subset's comparison: a query-grammar form is never the same as anything, itself
         // included, so no subset rule (`group by` cover, `distinct` order) ever matches one.
@@ -425,8 +393,6 @@ fn call_args<A: Allocator, B: Allocator>(
         (
             CallArgs::List { distinct: a_distinct, args: a_args },
             CallArgs::List { distinct: b_distinct, args: b_args },
-        ) => a_distinct.cmp(b_distinct).then_with(|| {
-            compare_list(a_args, b_args, |a, b| expr(a, b, depth, complete))
-        }),
+        ) => a_distinct.cmp(b_distinct).then_with(|| compare_list(a_args, b_args, |a, b| expr(a, b, depth, complete))),
     }
 }

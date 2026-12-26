@@ -37,16 +37,16 @@ use core::{
 
 use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
 
-use blaze_work_queue::CachePadded;
 use super::{
     TaskError, TaskWhy, outlast, said,
     threads::{self, Full, Ran, Tally},
 };
-use blaze_int::idx;
 use crate::{
     cx::{Cx, Here},
     rt::catch_unwind,
 };
+use blaze_int::idx;
+use blaze_work_queue::CachePadded;
 
 /// The form whose owner writes through `&mut T` ([`PerWorker::new_in`]).
 pub enum Exclusive {}
@@ -346,16 +346,21 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
             };
             // SAFETY: the visit borrows `self` and `visit`, and this call waits for every
             // visit to end (`outlast` below) before it returns.
-            let (queued, job) = unsafe { threads::job("runtime.per_worker.fold", &tally, blaze_work_queue::claim::Start::Open, body) };
+            let (queued, job) =
+                unsafe { threads::job("runtime.per_worker.fold", &tally, blaze_work_queue::claim::Start::Open, body) };
             if let Err(Full(job)) = pool.spawn_on(at, job) {
                 pool.run_now(cx.here(), job);
             }
-            with alloc = alloc { visits.push(queued); }
+            with alloc = alloc {
+                visits.push(queued);
+            }
         }
         // Both scratch vectors were reserved before publishing the first borrowed visit.
         for queued in visits.as_slice() {
             outlast(cx, pool, &tally, "runtime.per_worker.fold", cx.deadline(), || queued.done());
-            with alloc = alloc { read.push(queued.take()); }
+            with alloc = alloc {
+                read.push(queued.take());
+            }
         }
         if let Some((_, error)) = tally.take_failed() {
             return Err(FoldError::Visit(error));

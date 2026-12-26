@@ -46,9 +46,7 @@ struct Slot<T> {
 
 impl<T> Slot<T> {
     fn wait_write(&self) {
-        SpinWait::until("a value a SegQueue push is writing", || {
-            self.state.load(Ordering::Acquire) & WRITE != 0
-        });
+        SpinWait::until("a value a SegQueue push is writing", || self.state.load(Ordering::Acquire) & WRITE != 0);
     }
 }
 
@@ -105,12 +103,7 @@ impl<T, const CAP: usize> Block<T, CAP> {
     /// The last slot and all slots below `start` have completed their reads,
     /// with `start < slots.len()`. Other slots may still have a reader. Each reader
     /// must publish READ after its last access and resume if it saw DESTROY.
-    unsafe fn destroy<A: Allocator>(
-        this: *mut Block<T, CAP>,
-        start: usize,
-        alloc: A,
-        plant: impl Planted<QueuePlant>,
-    ) {
+    unsafe fn destroy<A: Allocator>(this: *mut Block<T, CAP>, start: usize, alloc: A, plant: impl Planted<QueuePlant>) {
         // SAFETY: this call owns reclamation until it hands off via DESTROY.
         // Readers access only atomics and UnsafeCell through shared references.
         let slots = unsafe { &(*this).slots };
@@ -209,11 +202,7 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
     const STEPS: usize = ((usize::MAX >> SHIFT) + 1) / Self::LAP * Self::LAP;
 
     fn advance(index: usize) -> usize {
-        if index >> SHIFT == Self::STEPS - 1 {
-            index & HAS_NEXT
-        } else {
-            index + (1 << SHIFT)
-        }
+        if index >> SHIFT == Self::STEPS - 1 { index & HAS_NEXT } else { index + (1 << SHIFT) }
     }
 
     // At a sentinel the last slot is already counted, just as at the
@@ -243,14 +232,8 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
             if block.is_null() {
                 drop(pin);
                 // The first push: install the first block.
-                let (new, _) =
-                    Box::into_raw_with_allocator(Block::<T, CAP>::new_in(&self.alloc));
-                if self
-                    .tail
-                    .block
-                    .compare_exchange(block, new, Ordering::Release, Ordering::Relaxed)
-                    .is_ok()
-                {
+                let (new, _) = Box::into_raw_with_allocator(Block::<T, CAP>::new_in(&self.alloc));
+                if self.tail.block.compare_exchange(block, new, Ordering::Release, Ordering::Relaxed).is_ok() {
                     self.head.block.store(new, Ordering::Release);
                 } else {
                     // SAFETY: `new` is this push's, published nowhere: keep it for the next.
@@ -275,12 +258,7 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
                 next_block = install;
                 continue;
             }
-            match self.tail.index.compare_exchange_weak(
-                tail,
-                new_tail,
-                Ordering::SeqCst,
-                Ordering::Acquire,
-            ) {
+            match self.tail.index.compare_exchange_weak(tail, new_tail, Ordering::SeqCst, Ordering::Acquire) {
                 Ok(_) => {
                     // SAFETY: the pinned tail cannot repeat across a successful
                     // CAS. Its acquired block remains live until our slot is
@@ -343,9 +321,7 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
             if block.is_null() {
                 // The first push has taken the tail but not yet published its block.
                 drop(pin);
-                SpinWait::until("the first block of a SegQueue", || {
-                    !self.head.block.load(Ordering::Acquire).is_null()
-                });
+                SpinWait::until("the first block of a SegQueue", || !self.head.block.load(Ordering::Acquire).is_null());
                 continue;
             }
             // Wait before claiming anything to keep the item reachable and
@@ -364,12 +340,7 @@ impl<T, A: Allocator, const CAP: usize> SegQueue<T, A, CAP> {
             } else {
                 ptr::null_mut()
             };
-            match self.head.index.compare_exchange_weak(
-                head,
-                new_head,
-                Ordering::SeqCst,
-                Ordering::Acquire,
-            ) {
+            match self.head.index.compare_exchange_weak(head, new_head, Ordering::SeqCst, Ordering::Acquire) {
                 Ok(_) => {
                     if offset + 1 == CAP {
                         let mut next_index = Self::advance(new_head & !HAS_NEXT);

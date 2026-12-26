@@ -7,9 +7,9 @@
 
 #![forbid(unsafe_code)]
 
-use core::fmt;
 #[cfg(blaze_check)]
 use blaze_check::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::fmt;
 #[cfg(not(blaze_check))]
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 

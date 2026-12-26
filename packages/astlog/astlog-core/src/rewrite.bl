@@ -56,15 +56,13 @@ pub(crate) fn collect(
     edits.sort_by_key(|edit| (edit.file, edit.start, edit.end));
     let paths: Vec<PathBuf> = corpus.files.iter().map(|file| file.path.clone()).collect();
     edit_applier::check_overlaps(&paths, &edits).map_err(|error| {
-        Error::from(
-            SourceError::OverlappingEdits {
-                path: error.path,
-                first_start: error.first_start,
-                first_end: error.first_end,
-                second_start: error.second_start,
-                second_end: error.second_end,
-            },
-        )
+        Error::from(SourceError::OverlappingEdits {
+            path: error.path,
+            first_start: error.first_start,
+            first_end: error.first_end,
+            second_start: error.second_start,
+            second_end: error.second_end,
+        })
     })?;
     Ok(edits)
 }

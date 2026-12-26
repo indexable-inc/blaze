@@ -23,9 +23,7 @@ fn allocation(why: blaze_own::AllocFailure) -> io::Error {
 pub fn command_line<'a>(
     program: &std::path::Path,
     args: &[std::ffi::OsString],
-) -> io::Result<LinearGuard<cap::Vec<u16>, impl FnOnce(cap::Vec<u16>) + 'a>>
-using alloc: Alloc<'a>
-{
+) -> io::Result<LinearGuard<cap::Vec<u16>, impl FnOnce(cap::Vec<u16>) + 'a>> using alloc: Alloc<'a> {
     use std::os::windows::ffi::OsStrExt;
     // alloc: once per process spawned, which a CreateProcessW call dwarfs
     let program: Vec<u16> = program.as_os_str().encode_wide().collect();
@@ -39,25 +37,18 @@ using alloc: Alloc<'a>
 #[cfg(windows)]
 pub fn environment<'a>(
     env: &[(std::ffi::OsString, std::ffi::OsString)],
-) -> io::Result<LinearGuard<cap::Vec<u16>, impl FnOnce(cap::Vec<u16>) + 'a>>
-using alloc: Alloc<'a>
-{
+) -> io::Result<LinearGuard<cap::Vec<u16>, impl FnOnce(cap::Vec<u16>) + 'a>> using alloc: Alloc<'a> {
     use std::os::windows::ffi::OsStrExt;
     // alloc: once per process spawned, which a CreateProcessW call dwarfs
-    let units: Vec<(Vec<u16>, Vec<u16>)> = env.iter()
-        .map(|(name, value)| (name.encode_wide().collect(), value.encode_wide().collect()))
-        .collect();
+    let units: Vec<(Vec<u16>, Vec<u16>)> =
+        env.iter().map(|(name, value)| (name.encode_wide().collect(), value.encode_wide().collect())).collect();
     let block = wide_environment(&units)?;
     Ok(LinearGuard::new(block, move |v| v.drop_with(alloc)))
 }
 
 /// [`command_line`] of a program and arguments in code units.
-pub fn wide_command_line(
-    program: &[u16],
-    args: &[impl AsRef<[u16]>],
-) -> io::Result<cap::Vec<u16>>
-using alloc: Alloc<'_>
-{
+pub fn wide_command_line(program: &[u16], args: &[impl AsRef<[u16]>]) -> io::Result<cap::Vec<u16>>
+using alloc: Alloc<'_> {
     if program.iter().any(|&it| it == 0 || it == QUOTE) {
         // alloc: the error's message
         return Err(invalid(format!(
@@ -66,8 +57,7 @@ using alloc: Alloc<'_>
             String::from_utf16_lossy(program)
         )));
     }
-    let units = cap::Vec::try_with_capacity(program.len().saturating_add(3).min(4096))
-        .map_err(allocation)?;
+    let units = cap::Vec::try_with_capacity(program.len().saturating_add(3).min(4096)).map_err(allocation)?;
     let mut line = LinearGuard::new(units, move |v| v.drop_with(alloc));
     line.try_push(QUOTE).map_err(|r| allocation(r.why))?;
     line.try_extend_from_slice(program).map_err(allocation)?;
@@ -80,9 +70,7 @@ using alloc: Alloc<'_>
     Ok(LinearGuard::dismiss(line))
 }
 
-fn push_arg(line: &mut cap::Vec<u16>, arg: &[u16]) -> io::Result<()>
-using alloc: Alloc<'_>
-{
+fn push_arg(line: &mut cap::Vec<u16>, arg: &[u16]) -> io::Result<()> using alloc: Alloc<'_> {
     if arg.contains(&0) {
         // alloc: the error's message
         return Err(invalid(format!(
@@ -91,8 +79,7 @@ using alloc: Alloc<'_>
             String::from_utf16_lossy(arg)
         )));
     }
-    let quoted =
-        arg.is_empty() || arg.iter().any(|&it| it == u16::from(b' ') || it == u16::from(b'\t'));
+    let quoted = arg.is_empty() || arg.iter().any(|&it| it == u16::from(b' ') || it == u16::from(b'\t'));
     if quoted {
         line.try_push(QUOTE).map_err(|r| allocation(r.why))?;
     }
@@ -102,25 +89,21 @@ using alloc: Alloc<'_>
             slashes += 1;
         } else {
             if unit == QUOTE {
-                line.try_extend_from_iter(core::iter::repeat(SLASH).take(slashes + 1))
-                    .map_err(allocation)?;
+                line.try_extend_from_iter(core::iter::repeat(SLASH).take(slashes + 1)).map_err(allocation)?;
             }
             slashes = 0;
         }
         line.try_push(unit).map_err(|r| allocation(r.why))?;
     }
     if quoted {
-        line.try_extend_from_iter(core::iter::repeat(SLASH).take(slashes))
-            .map_err(allocation)?;
+        line.try_extend_from_iter(core::iter::repeat(SLASH).take(slashes)).map_err(allocation)?;
         line.try_push(QUOTE).map_err(|r| allocation(r.why))?;
     }
     Ok(())
 }
 
 /// [`environment`] of names and values in code units.
-pub fn wide_environment<T: AsRef<[u16]>>(env: &[(T, T)]) -> io::Result<cap::Vec<u16>>
-using alloc: Alloc<'_>
-{
+pub fn wide_environment<T: AsRef<[u16]>>(env: &[(T, T)]) -> io::Result<cap::Vec<u16>> using alloc: Alloc<'_> {
     let mut by_name = Vec::with_capacity(env.len().min(512));
     for (given, (name, value)) in env.iter().enumerate() {
         let (name, value) = (name.as_ref(), value.as_ref());
@@ -215,8 +198,7 @@ mod tests {
         assert_eq!(line[0], QUOTE);
         let end = 2 + crate::some(line[1..].iter().position(|&it| it == QUOTE));
         let rest = &line[end..];
-        let (mut args, mut arg, mut quoted, mut started, mut at) =
-            (Vec::new(), Vec::new(), false, false, 0);
+        let (mut args, mut arg, mut quoted, mut started, mut at) = (Vec::new(), Vec::new(), false, false, 0);
         while at < rest.len() {
             let unit = rest[at];
             if unit == SLASH {
@@ -317,28 +299,11 @@ mod tests {
 
     #[test]
     fn arguments_are_quoted_as_the_msvc_runtime_splits_them() {
-        let args = [
-            "",
-            "plain",
-            "a b",
-            "tab\there",
-            r#"say "hi""#,
-            r"tail\",
-            r"tail dir\",
-            r#"a\\"b"#,
-            r"\\host\share",
-        ];
+        let args =
+            ["", "plain", "a b", "tab\there", r#"say "hi""#, r"tail\", r"tail dir\", r#"a\\"b"#, r"\\host\share"];
         let expected = [
-            r#""C:\p q\a.exe""#,
-            r#""""#,
-            "plain",
-            r#""a b""#,
-            "\"tab\there\"",
-            r#""say \"hi\"""#,
-            r"tail\",
-            r#""tail dir\\""#,
-            r#"a\\\\\"b"#,
-            r"\\host\share",
+            r#""C:\p q\a.exe""#, r#""""#, "plain", r#""a b""#, "\"tab\there\"", r#""say \"hi\"""#, r"tail\",
+            r#""tail dir\\""#, r#"a\\\\\"b"#, r"\\host\share",
         ]
         .join(" ");
         assert_eq!(crate::ok(line(r"C:\p q\a.exe", &args)), expected);
@@ -351,14 +316,8 @@ mod tests {
     fn arguments_are_quoted_as_the_runtime_reads_them() {
         let program = r"C:\Program Files\x.exe";
         assert_eq!(crate::ok(line(program, &["plain", ""])), r#""C:\Program Files\x.exe" plain """#);
-        assert_eq!(
-            crate::ok(line(program, &["a b", r#"say "hi""#])),
-            r#""C:\Program Files\x.exe" "a b" "say \"hi\"""#
-        );
-        assert_eq!(
-            crate::ok(line(program, &[r"dir\", r"a\\b c\"])),
-            r#""C:\Program Files\x.exe" dir\ "a\\b c\\""#
-        );
+        assert_eq!(crate::ok(line(program, &["a b", r#"say "hi""#])), r#""C:\Program Files\x.exe" "a b" "say \"hi\"""#);
+        assert_eq!(crate::ok(line(program, &[r"dir\", r"a\\b c\"])), r#""C:\Program Files\x.exe" dir\ "a\\b c\\""#);
         assert_eq!(crate::ok(line(program, &[r#"\"x"#])), r#""C:\Program Files\x.exe" \\\"x"#);
     }
 
@@ -385,12 +344,7 @@ mod tests {
     }
 
     /// UTF-16 units from `alphabet`'s, `len.start` to `len.end - 1` of them.
-    fn units(
-        tape: &Tape,
-        alphabet: &'static str,
-        len: core::ops::Range<usize>,
-        label: &'static str,
-    ) -> Vec<u16> {
+    fn units(tape: &Tape, alphabet: &'static str, len: core::ops::Range<usize>, label: &'static str) -> Vec<u16> {
         let alphabet: Vec<u16> = alphabet.encode_utf16().collect();
         tape.vec(len.start..=len.end - 1, label, |tape| *tape.one_of(&alphabet, label))
     }

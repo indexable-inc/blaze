@@ -18,12 +18,10 @@
 
 use core::fmt;
 
-use blaze_pqc::ml_kem::{
-    MLKEM768_CT_LEN, MLKEM768_EK_LEN, MlKem768Ciphertext, MlKem768DecapKey, MlKem768KeyPair,
-};
+use blaze_pqc::ml_kem::{MLKEM768_CT_LEN, MLKEM768_EK_LEN, MlKem768Ciphertext, MlKem768DecapKey, MlKem768KeyPair};
 use blaze_pqc::nist_ecc::{
-    p256_ecdh, p256_public_key, p256_scalar_from_random, p256_verify_ecdsa_sha256, p384_ecdh,
-    p384_public_key, p384_scalar_from_random, p384_verify_ecdsa_sha384,
+    p256_ecdh, p256_public_key, p256_scalar_from_random, p256_verify_ecdsa_sha256, p384_ecdh, p384_public_key,
+    p384_scalar_from_random, p384_verify_ecdsa_sha384,
 };
 use blaze_pqc::rsa::{RsaHash, rsa_verify_pss};
 use blaze_pqc::x25519::{x25519_checked, x25519_public_key};
@@ -32,12 +30,12 @@ use blaze_pqc::zeroize_bytes;
 use crate::ZeroizeArray;
 use crate::error::{HandshakeError, TlsError, X509Error};
 use crate::key_schedule::{
-    Digest, KeySchedule, SecretBytes, TranscriptHash, compute_finished_verify_data,
-    update_traffic_secret, verify_finished_mac,
+    Digest, KeySchedule, SecretBytes, TranscriptHash, compute_finished_verify_data, update_traffic_secret,
+    verify_finished_mac,
 };
 use crate::record::{
-    CipherSuite, ContentType, LEGACY_VERSION_TLS10, LEGACY_VERSION_TLS12, MIDDLEBOX_CCS_RECORD,
-    RecordCipher, write_plaintext_record,
+    CipherSuite, ContentType, LEGACY_VERSION_TLS10, LEGACY_VERSION_TLS12, MIDDLEBOX_CCS_RECORD, RecordCipher,
+    write_plaintext_record,
 };
 use crate::x509::{CertVerifier, MAX_CHAIN_DEPTH, OwnedPublicKey, ServerName};
 
@@ -58,8 +56,8 @@ const MAX_CLIENT_HELLO_LEN: usize = 2_400;
 
 /// RFC 8446 §4.1.3 special `ServerHello.random` sentinel identifying a `HelloRetryRequest`.
 pub const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
-    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
-    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11,
+    0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
 ];
 
 // Handshake message types (RFC 8446 §4).
@@ -339,7 +337,8 @@ pub(crate) fn x25519_secret(sk: &[u8; 32], peer: &[u8]) -> Result<ZeroizeArray<3
     let Ok(pk) = <[u8; 32]>::try_from(peer) else {
         return Err(HandshakeError::InvalidKeyShare);
     };
-    x25519_checked(*sk, pk).map(ZeroizeArray)
+    x25519_checked(*sk, pk)
+        .map(ZeroizeArray)
         .map_err(|blaze_pqc::x25519::WeakSharedSecret| HandshakeError::InvalidKeyShare)
 }
 
@@ -463,8 +462,7 @@ impl<'a> Writer<'a> {
 
     pub(crate) fn push_slice(&mut self, src: &[u8]) -> Result<(), HandshakeError> {
         let end = self.pos.checked_add(src.len()).ok_or(HandshakeError::BufferTooSmall)?;
-        self.buf.get_mut(self.pos..end).ok_or(HandshakeError::BufferTooSmall)?
-            .copy_from_slice(src);
+        self.buf.get_mut(self.pos..end).ok_or(HandshakeError::BufferTooSmall)?.copy_from_slice(src);
         self.pos = end;
         Ok(())
     }
@@ -485,16 +483,14 @@ impl<'a> Writer<'a> {
         let end = at.checked_add(2).ok_or(HandshakeError::BufferTooSmall)?;
         let len = self.pos.checked_sub(end).ok_or(HandshakeError::BufferTooSmall)?;
         let len_u16 = u16::try_from(len)?;
-        self.buf.get_mut(at..end).ok_or(HandshakeError::BufferTooSmall)?
-            .copy_from_slice(&len_u16.to_be_bytes());
+        self.buf.get_mut(at..end).ok_or(HandshakeError::BufferTooSmall)?.copy_from_slice(&len_u16.to_be_bytes());
         Ok(())
     }
 
     pub(crate) fn patch_u24(&mut self, at: usize) -> Result<(), HandshakeError> {
         let end = at.checked_add(3).ok_or(HandshakeError::BufferTooSmall)?;
         let len = self.pos.checked_sub(end).ok_or(HandshakeError::BufferTooSmall)?;
-        self.buf.get_mut(at..end).ok_or(HandshakeError::BufferTooSmall)?
-            .copy_from_slice(&u24_bytes(len)?);
+        self.buf.get_mut(at..end).ok_or(HandshakeError::BufferTooSmall)?.copy_from_slice(&u24_bytes(len)?);
         Ok(())
     }
 
@@ -616,10 +612,22 @@ pub(crate) fn check_certificate_extensions(exts: &[u8]) -> Result<(), HandshakeE
 fn hello_extension(ty: u16) -> bool {
     matches!(
         ty,
-        EXT_SERVER_NAME | EXT_SUPPORTED_GROUPS | EXT_ALPN | EXT_PRE_SHARED_KEY
-            | EXT_SUPPORTED_VERSIONS | EXT_COOKIE | EXT_PSK_KEY_EXCHANGE_MODES
-            | EXT_POST_HANDSHAKE_AUTH | EXT_KEY_SHARE | EXT_QUIC_TRANSPORT_PARAMETERS
-            | 1 | 14 | 15 | 19 | 20 | 21 // MFL, SRTP, heartbeat, certificate types, padding
+        EXT_SERVER_NAME
+            | EXT_SUPPORTED_GROUPS
+            | EXT_ALPN
+            | EXT_PRE_SHARED_KEY
+            | EXT_SUPPORTED_VERSIONS
+            | EXT_COOKIE
+            | EXT_PSK_KEY_EXCHANGE_MODES
+            | EXT_POST_HANDSHAKE_AUTH
+            | EXT_KEY_SHARE
+            | EXT_QUIC_TRANSPORT_PARAMETERS
+            | 1
+            | 14
+            | 15
+            | 19
+            | 20
+            | 21 // MFL, SRTP, heartbeat, certificate types, padding
     )
 }
 
@@ -652,8 +660,12 @@ pub(crate) fn ticket_early_data(exts: &[u8]) -> Result<Option<u32>, HandshakeErr
                 limit = Some(value.read_u32("NewSessionTicket early_data")?);
                 value.expect_empty("NewSessionTicket early_data trailing")?;
             }
-            EXT_SIGNATURE_ALGORITHMS | EXT_SIGNATURE_ALGORITHMS_CERT
-            | EXT_CERTIFICATE_AUTHORITIES | EXT_OID_FILTERS | 5 | 18 => {
+            EXT_SIGNATURE_ALGORITHMS
+            | EXT_SIGNATURE_ALGORITHMS_CERT
+            | EXT_CERTIFICATE_AUTHORITIES
+            | EXT_OID_FILTERS
+            | 5
+            | 18 => {
                 return Err(HandshakeError::UnexpectedExtension(ty));
             }
             other if hello_extension(other) => return Err(HandshakeError::UnexpectedExtension(ty)),
@@ -752,15 +764,10 @@ impl Drop for HandshakeMachine {
 /// `blaze-pqc` uses software bitsliced AES-GCM without hardware AES-NI or PMULL.
 pub(crate) fn cipher_suites_for_policy(policy: TlsPolicy) -> &'static [CipherSuite] {
     match policy {
-        TlsPolicy::PostQuantumRequired => &[
-            CipherSuite::TlsChacha20Poly1305Sha256,
-            CipherSuite::TlsAes256GcmSha384,
-        ],
-        TlsPolicy::HybridPostQuantumPreferred | TlsPolicy::ClassicalOnly => &[
-            CipherSuite::TlsChacha20Poly1305Sha256,
-            CipherSuite::TlsAes256GcmSha384,
-            CipherSuite::TlsAes128GcmSha256,
-        ],
+        TlsPolicy::PostQuantumRequired => &[CipherSuite::TlsChacha20Poly1305Sha256, CipherSuite::TlsAes256GcmSha384],
+        TlsPolicy::HybridPostQuantumPreferred | TlsPolicy::ClassicalOnly => {
+            &[CipherSuite::TlsChacha20Poly1305Sha256, CipherSuite::TlsAes256GcmSha384, CipherSuite::TlsAes128GcmSha256]
+        }
     }
 }
 
@@ -851,17 +858,12 @@ impl HandshakeMachine {
         let ch_msg = ch_buf.get(..ch_len).ok_or(HandshakeError::BufferTooSmall)?;
         machine.transcript.update(ch_msg);
 
-        let record_len =
-            write_plaintext_record(ContentType::Handshake, LEGACY_VERSION_TLS10, ch_msg, wire_out)?;
+        let record_len = write_plaintext_record(ContentType::Handshake, LEGACY_VERSION_TLS10, ch_msg, wire_out)?;
         Ok((machine, record_len))
     }
 
     pub(crate) fn negotiated_alpn(&self) -> Option<&[u8]> {
-        if self.negotiated_alpn_len == 0 {
-            None
-        } else {
-            self.negotiated_alpn_buf.get(..self.negotiated_alpn_len)
-        }
+        if self.negotiated_alpn_len == 0 { None } else { self.negotiated_alpn_buf.get(..self.negotiated_alpn_len) }
     }
 
     fn cipher_suites_for_policy(&self) -> &'static [CipherSuite] {
@@ -870,16 +872,11 @@ impl HandshakeMachine {
 
     fn groups_for_policy(&self) -> &'static [NamedGroup] {
         match self.policy {
-            TlsPolicy::HybridPostQuantumPreferred => &[
-                NamedGroup::X25519MlKem768,
-                NamedGroup::X25519,
-                NamedGroup::Secp256r1,
-                NamedGroup::Secp384r1,
-            ],
-            TlsPolicy::PostQuantumRequired => &[NamedGroup::X25519MlKem768],
-            TlsPolicy::ClassicalOnly => {
-                &[NamedGroup::X25519, NamedGroup::Secp256r1, NamedGroup::Secp384r1]
+            TlsPolicy::HybridPostQuantumPreferred => {
+                &[NamedGroup::X25519MlKem768, NamedGroup::X25519, NamedGroup::Secp256r1, NamedGroup::Secp384r1]
             }
+            TlsPolicy::PostQuantumRequired => &[NamedGroup::X25519MlKem768],
+            TlsPolicy::ClassicalOnly => &[NamedGroup::X25519, NamedGroup::Secp256r1, NamedGroup::Secp384r1],
         }
     }
 
@@ -1040,69 +1037,45 @@ impl HandshakeMachine {
         match self.phase {
             Phase::ExpectServerHello => {
                 if msg_type != HT_SERVER_HELLO {
-                    return Err(HandshakeError::UnexpectedMessage {
-                        expected: "ServerHello",
-                        got: msg_type,
-                    }
-                    .into());
+                    return Err(HandshakeError::UnexpectedMessage { expected: "ServerHello", got: msg_type }.into());
                 }
                 self.handle_server_hello(raw_msg, body, send_cipher, recv_cipher, wire_out)
             }
             Phase::ExpectEncryptedExtensions => {
                 if msg_type != HT_ENCRYPTED_EXTENSIONS {
-                    return Err(HandshakeError::UnexpectedMessage {
-                        expected: "EncryptedExtensions",
-                        got: msg_type,
-                    }
-                    .into());
+                    return Err(
+                        HandshakeError::UnexpectedMessage { expected: "EncryptedExtensions", got: msg_type }.into()
+                    );
                 }
                 self.handle_encrypted_extensions(raw_msg, body)
             }
             Phase::ExpectCertificateOrRequest => match msg_type {
                 HT_CERTIFICATE_REQUEST => self.handle_certificate_request(raw_msg, body),
                 HT_CERTIFICATE => self.handle_certificate(raw_msg, body, verifier),
-                other => Err(HandshakeError::UnexpectedMessage {
-                    expected: "Certificate or CertificateRequest",
-                    got: other,
+                other => {
+                    Err(HandshakeError::UnexpectedMessage { expected: "Certificate or CertificateRequest", got: other }
+                        .into())
                 }
-                .into()),
             },
             Phase::ExpectCertificate => {
                 if msg_type != HT_CERTIFICATE {
-                    return Err(HandshakeError::UnexpectedMessage {
-                        expected: "Certificate",
-                        got: msg_type,
-                    }
-                    .into());
+                    return Err(HandshakeError::UnexpectedMessage { expected: "Certificate", got: msg_type }.into());
                 }
                 self.handle_certificate(raw_msg, body, verifier)
             }
             Phase::ExpectCertificateVerify => {
                 if msg_type != HT_CERTIFICATE_VERIFY {
-                    return Err(HandshakeError::UnexpectedMessage {
-                        expected: "CertificateVerify",
-                        got: msg_type,
-                    }
-                    .into());
+                    return Err(
+                        HandshakeError::UnexpectedMessage { expected: "CertificateVerify", got: msg_type }.into()
+                    );
                 }
                 self.handle_certificate_verify(raw_msg, body)
             }
             Phase::ExpectServerFinished => {
                 if msg_type != HT_FINISHED {
-                    return Err(HandshakeError::UnexpectedMessage {
-                        expected: "Finished",
-                        got: msg_type,
-                    }
-                    .into());
+                    return Err(HandshakeError::UnexpectedMessage { expected: "Finished", got: msg_type }.into());
                 }
-                self.handle_server_finished(
-                    raw_msg,
-                    body,
-                    send_cipher,
-                    recv_cipher,
-                    max_plaintext,
-                    wire_out,
-                )
+                self.handle_server_finished(raw_msg, body, send_cipher, recv_cipher, max_plaintext, wire_out)
             }
             Phase::Connected => {
                 self.handle_post_handshake(msg_type, body, send_cipher, recv_cipher, max_plaintext, wire_out)
@@ -1134,8 +1107,7 @@ impl HandshakeMachine {
             return Err(HandshakeError::InvalidServerHello("session_id_echo mismatch").into());
         }
         let suite_code = r.read_u16("ServerHello.cipher_suite")?;
-        let suite = CipherSuite::from_wire(suite_code)
-            .ok_or(HandshakeError::UnsupportedCipherSuite(suite_code))?;
+        let suite = CipherSuite::from_wire(suite_code).ok_or(HandshakeError::UnsupportedCipherSuite(suite_code))?;
         if !self.is_suite_allowed(suite) {
             return Err(HandshakeError::PolicyViolation("server chose unoffered cipher suite").into());
         }
@@ -1201,9 +1173,7 @@ impl HandshakeMachine {
         // If HRR occurred earlier, ServerHello MUST select the same cipher suite (RFC 8446 §4.1.4).
         if let Some(prev_suite) = self.hrr_cipher_suite {
             if prev_suite != suite {
-                return Err(
-                    HandshakeError::InvalidServerHello("cipher suite changed after HRR").into()
-                );
+                return Err(HandshakeError::InvalidServerHello("cipher suite changed after HRR").into());
             }
         }
 
@@ -1213,14 +1183,10 @@ impl HandshakeMachine {
         let peer_share = kr.read_vec_u16("ServerHello.key_share.key_exchange")?;
         kr.expect_empty("ServerHello.key_share trailing")?;
 
-        let group = NamedGroup::from_wire(group_code)
-            .ok_or(HandshakeError::UnsupportedGroup(group_code))?;
+        let group = NamedGroup::from_wire(group_code).ok_or(HandshakeError::UnsupportedGroup(group_code))?;
         if let Some(expected_group) = self.hrr_selected_group {
             if group != expected_group {
-                return Err(HandshakeError::InvalidServerHello(
-                    "key_share group changed after HRR",
-                )
-                .into());
+                return Err(HandshakeError::InvalidServerHello("key_share group changed after HRR").into());
             }
         }
         if !self.is_group_allowed(group) {
@@ -1272,9 +1238,7 @@ impl HandshakeMachine {
 
         // RFC 8446 §4.1.4: HRR MUST cause a change in ClientHello (cookie or new key_share group).
         if key_share_ext.is_none() && cookie_ext.is_none() {
-            return Err(
-                HandshakeError::InvalidHelloRetryRequest("no key_share or cookie in HRR").into()
-            );
+            return Err(HandshakeError::InvalidHelloRetryRequest("no key_share or cookie in HRR").into());
         }
 
         // Transform transcript: replace CH1 with synthetic message_hash, then feed HRR.
@@ -1290,12 +1254,9 @@ impl HandshakeMachine {
             };
             let bytes = [hi, lo];
             let group_code = u16::from_be_bytes(bytes);
-            let group = NamedGroup::from_wire(group_code)
-                .ok_or(HandshakeError::UnsupportedGroup(group_code))?;
+            let group = NamedGroup::from_wire(group_code).ok_or(HandshakeError::UnsupportedGroup(group_code))?;
             if !self.is_group_allowed(group) {
-                return Err(
-                    HandshakeError::PolicyViolation("HRR requested disallowed group").into()
-                );
+                return Err(HandshakeError::PolicyViolation("HRR requested disallowed group").into());
             }
             let share_len = self.generate_hrr_key_share(group, &mut share_buf)?;
             self.hrr_selected_group = Some(group);
@@ -1345,11 +1306,7 @@ impl HandshakeMachine {
         Ok(pos)
     }
 
-    fn generate_hrr_key_share(
-        &mut self,
-        group: NamedGroup,
-        out: &mut [u8; 97],
-    ) -> Result<usize, HandshakeError> {
+    fn generate_hrr_key_share(&mut self, group: NamedGroup, out: &mut [u8; 97]) -> Result<usize, HandshakeError> {
         self.ephemeral.wipe_shares();
         let derive32 = |tag: &[u8]| {
             let mut h = blaze_sha256::Sha256::new();
@@ -1414,22 +1371,14 @@ impl HandshakeMachine {
             }
             NamedGroup::X25519MlKem768 => {
                 let dk = self.ephemeral.mlkem_dk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
-                let x_sk = self
-                    .ephemeral
-                    .hybrid_x25519_sk
-                    .as_ref()
-                    .ok_or(HandshakeError::InvalidKeyShare)?;
+                let x_sk = self.ephemeral.hybrid_x25519_sk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
 
                 hybrid_client_secret(dk, x_sk, peer_share, out)
             }
         }
     }
 
-    fn handle_encrypted_extensions(
-        &mut self,
-        raw_msg: &[u8],
-        body: &[u8],
-    ) -> Result<usize, TlsError> {
+    fn handle_encrypted_extensions(&mut self, raw_msg: &[u8], body: &[u8]) -> Result<usize, TlsError> {
         let mut r = Reader::new(body);
         let exts = r.read_vec_u16("EncryptedExtensions.extensions")?;
         r.expect_empty("EncryptedExtensions trailing")?;
@@ -1484,11 +1433,7 @@ impl HandshakeMachine {
         Ok(0)
     }
 
-    fn handle_certificate_request(
-        &mut self,
-        raw_msg: &[u8],
-        body: &[u8],
-    ) -> Result<usize, TlsError> {
+    fn handle_certificate_request(&mut self, raw_msg: &[u8], body: &[u8]) -> Result<usize, TlsError> {
         let mut r = Reader::new(body);
         let ctx = r.read_vec_u8("CertificateRequest.context")?;
         if !ctx.is_empty() {
@@ -1545,9 +1490,7 @@ impl HandshakeMachine {
         let ctx = r.read_vec_u8("Certificate.request_context")?;
         // RFC 8446 §4.4.2: server Certificate MUST have empty certificate_request_context.
         if !ctx.is_empty() {
-            return Err(
-                HandshakeError::MalformedMessage("non-empty server certificate context").into()
-            );
+            return Err(HandshakeError::MalformedMessage("non-empty server certificate context").into());
         }
         let list_bytes = r.read_vec_u24("Certificate.certificate_list")?;
         r.expect_empty("Certificate trailing")?;
@@ -1585,11 +1528,7 @@ impl HandshakeMachine {
         Ok(0)
     }
 
-    fn handle_certificate_verify(
-        &mut self,
-        raw_msg: &[u8],
-        body: &[u8],
-    ) -> Result<usize, TlsError> {
+    fn handle_certificate_verify(&mut self, raw_msg: &[u8], body: &[u8]) -> Result<usize, TlsError> {
         let mut r = Reader::new(body);
         let scheme_code = r.read_u16("CertificateVerify.algorithm")?;
         let sig = r.read_vec_u16("CertificateVerify.signature")?;
@@ -1597,13 +1536,8 @@ impl HandshakeMachine {
 
         let scheme = SignatureScheme::from_wire_tls13(scheme_code)
             .ok_or(HandshakeError::UnsupportedSignatureScheme(scheme_code))?;
-        let suite = self
-            .negotiated_suite
-            .ok_or(HandshakeError::MalformedMessage("missing suite"))?;
-        let leaf_pk = self
-            .leaf_public_key
-            .as_ref()
-            .ok_or(HandshakeError::MalformedMessage("missing leaf public key"))?;
+        let suite = self.negotiated_suite.ok_or(HandshakeError::MalformedMessage("missing suite"))?;
+        let leaf_pk = self.leaf_public_key.as_ref().ok_or(HandshakeError::MalformedMessage("missing leaf public key"))?;
 
         // Transcript hash BEFORE CertificateVerify is added (RFC 8446 §4.4.3).
         let transcript_hash = self.transcript.current_hash(suite.hash_algorithm());
@@ -1628,9 +1562,7 @@ impl HandshakeMachine {
         max_plaintext: usize,
         wire_out: &mut [u8],
     ) -> Result<usize, TlsError> {
-        let suite = self
-            .negotiated_suite
-            .ok_or(HandshakeError::MalformedMessage("missing suite"))?;
+        let suite = self.negotiated_suite.ok_or(HandshakeError::MalformedMessage("missing suite"))?;
         let alg = suite.hash_algorithm();
         if body.len() != alg.hash_len() {
             return Err(HandshakeError::InvalidFinishedMac.into());
@@ -1638,10 +1570,8 @@ impl HandshakeMachine {
 
         // Verify Server Finished MAC in constant time over transcript BEFORE Server Finished.
         let before_sf_hash = self.transcript.current_hash(alg);
-        let server_hs = self
-            .server_hs_secret
-            .as_ref()
-            .ok_or(HandshakeError::MalformedMessage("missing server_hs_secret"))?;
+        let server_hs =
+            self.server_hs_secret.as_ref().ok_or(HandshakeError::MalformedMessage("missing server_hs_secret"))?;
         if !verify_finished_mac(alg, server_hs, &before_sf_hash, body) {
             return Err(HandshakeError::InvalidFinishedMac.into());
         }
@@ -1650,10 +1580,7 @@ impl HandshakeMachine {
         self.transcript.update(raw_msg);
         let ch_to_sf = self.transcript.current_hash(alg);
 
-        let ks = self
-            .key_schedule
-            .take()
-            .ok_or(HandshakeError::MalformedMessage("missing key schedule"))?;
+        let ks = self.key_schedule.take().ok_or(HandshakeError::MalformedMessage("missing key schedule"))?;
         let (client_app, server_app) = ks.derive_application_traffic_secrets(&ch_to_sf);
 
         // Emit middlebox CCS (if not already sent on HRR), optional empty Client Certificate,
@@ -1665,9 +1592,7 @@ impl HandshakeMachine {
             self.ccs_sent = true;
         }
 
-        let hs_send = send_cipher
-            .as_mut()
-            .ok_or(HandshakeError::MalformedMessage("missing client hs cipher"))?;
+        let hs_send = send_cipher.as_mut().ok_or(HandshakeError::MalformedMessage("missing client hs cipher"))?;
 
         // If server sent CertificateRequest, emit an empty Client Certificate message first
         // (RFC 8446 §4.4.2) and include it in the transcript before Client Finished.
@@ -1686,10 +1611,8 @@ impl HandshakeMachine {
 
         // Compute Client Finished over transcript up to Server Finished (+ empty Client Cert if sent).
         let before_cf_hash = self.transcript.current_hash(alg);
-        let client_hs = self
-            .client_hs_secret
-            .take()
-            .ok_or(HandshakeError::MalformedMessage("missing client_hs_secret"))?;
+        let client_hs =
+            self.client_hs_secret.take().ok_or(HandshakeError::MalformedMessage("missing client_hs_secret"))?;
         let verify_data = compute_finished_verify_data(alg, &client_hs, &before_cf_hash);
         drop(client_hs);
         self.server_hs_secret = None;
@@ -1751,9 +1674,7 @@ impl HandshakeMachine {
                 if request > 1 {
                     return Err(HandshakeError::MalformedMessage("KeyUpdate").into());
                 }
-                let suite = self
-                    .negotiated_suite
-                    .ok_or(HandshakeError::MalformedMessage("missing suite"))?;
+                let suite = self.negotiated_suite.ok_or(HandshakeError::MalformedMessage("missing suite"))?;
                 let alg = suite.hash_algorithm();
 
                 let cur_server = self
@@ -1769,15 +1690,9 @@ impl HandshakeMachine {
                     // Reply with KeyUpdate(update_not_requested = 0) under OLD client key,
                     // then rotate client send key!
                     let ku_msg = [HT_KEY_UPDATE, 0, 0, 1, 0];
-                    let sender = send_cipher
-                        .as_mut()
-                        .ok_or(HandshakeError::MalformedMessage("missing client app cipher"))?;
-                    emit_len = sender.seal_record(
-                        ContentType::Handshake,
-                        &ku_msg,
-                        max_plaintext,
-                        wire_out,
-                    )?;
+                    let sender =
+                        send_cipher.as_mut().ok_or(HandshakeError::MalformedMessage("missing client app cipher"))?;
+                    emit_len = sender.seal_record(ContentType::Handshake, &ku_msg, max_plaintext, wire_out)?;
                     let cur_client = self
                         .client_app_secret
                         .as_ref()
@@ -1788,11 +1703,9 @@ impl HandshakeMachine {
                 }
                 Ok(emit_len)
             }
-            other => Err(HandshakeError::UnexpectedMessage {
-                expected: "NewSessionTicket or KeyUpdate",
-                got: other,
+            other => {
+                Err(HandshakeError::UnexpectedMessage { expected: "NewSessionTicket or KeyUpdate", got: other }.into())
             }
-            .into()),
         }
     }
 }
@@ -1855,9 +1768,7 @@ pub fn verify_certificate_verify_sig(
         )
         | (
             OwnedPublicKey::Ed25519(_) | OwnedPublicKey::EcdsaP256(_) | OwnedPublicKey::EcdsaP384(_),
-            SignatureScheme::RsaPssRsaeSha256
-            | SignatureScheme::RsaPssRsaeSha384
-            | SignatureScheme::RsaPssRsaeSha512,
+            SignatureScheme::RsaPssRsaeSha256 | SignatureScheme::RsaPssRsaeSha384 | SignatureScheme::RsaPssRsaeSha512,
         ) => false,
     }
 }

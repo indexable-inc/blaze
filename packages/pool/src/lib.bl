@@ -49,9 +49,10 @@ pub enum Error {
 }
 
 fn issue(counter: &AtomicU32) -> Result<u32, Error> {
-    counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-        (n < LAST_POOL).then_some(n + 1)
-    }).map(|n| n + 1).map_err(|_| Error::PoolsFull)
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < LAST_POOL).then_some(n + 1))
+        .map(|n| n + 1)
+        .map_err(|_| Error::PoolsFull)
 }
 
 /// A link owns no T and can cross threads independently of T.
@@ -60,10 +61,14 @@ pub struct Id<T>(NonZeroU64, PhantomData<fn() -> T>);
 
 impl<T> Copy for Id<T> {}
 impl<T> Clone for Id<T> {
-    fn clone(&self) -> Self { Self(self.0, PhantomData) }
+    fn clone(&self) -> Self {
+        Self(self.0, PhantomData)
+    }
 }
 impl<T> PartialEq for Id<T> {
-    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
 }
 impl<T> Eq for Id<T> {}
 impl<T> fmt::Debug for Id<T> {
@@ -73,8 +78,12 @@ impl<T> fmt::Debug for Id<T> {
 }
 
 impl<T> Id<T> {
-    fn slot(&self) -> u32 { raw::slot(self.0.get()) }
-    fn stamp(&self) -> u32 { raw::stamp(self.0.get()) }
+    fn slot(&self) -> u32 {
+        raw::slot(self.0.get())
+    }
+    fn stamp(&self) -> u32 {
+        raw::stamp(self.0.get())
+    }
 }
 
 struct Slot<T> {
@@ -101,15 +110,15 @@ fn index(slot: u32) -> usize {
 
 impl<'a, T> Pool<'a, T> {
     pub fn new(alloc: Alloc<'a>) -> Result<Self, Error> {
-        Ok(Self {
-            slots: Vec::new_in(alloc),
-            number: issue(&LAST_ISSUED)?,
-            free: END, first: END, last: END, len: 0,
-        })
+        Ok(Self { slots: Vec::new_in(alloc), number: issue(&LAST_ISSUED)?, free: END, first: END, last: END, len: 0 })
     }
 
-    pub fn len(&self) -> usize { self.len }
-    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 
     pub fn add(&mut self, value: T) -> Result<Id<T>, Error> {
         self.insert(value, END)
@@ -118,7 +127,9 @@ impl<'a, T> Pool<'a, T> {
     fn insert(&mut self, value: T, limit: u32) -> Result<Id<T>, Error> {
         let (slot, stamp) = if self.free == END {
             let slot = u32::try_from(self.slots.len()).map_err(|_| Error::SlotsFull)?;
-            if slot >= limit { return Err(Error::SlotsFull); }
+            if slot >= limit {
+                return Err(Error::SlotsFull);
+            }
             (slot, self.number * GENERATIONS)
         } else {
             let old = &self.slots[index(self.free)];
@@ -171,13 +182,20 @@ impl<'a, T> Pool<'a, T> {
         let (prev, next) = (entry.prev, entry.next);
         let value = entry.value.take();
         if let Some(next_stamp) = raw::next(id.stamp(), GENERATIONS - 1) {
-            entry.id.0 = NonZeroU64::new(raw::pack(id.slot(), next_stamp))
-                .expect("a successor stamp is positive");
+            entry.id.0 = NonZeroU64::new(raw::pack(id.slot(), next_stamp)).expect("a successor stamp is positive");
             entry.next = self.free;
             self.free = id.slot();
         }
-        if prev == END { self.first = next; } else { self.slots[index(prev)].next = next; }
-        if next == END { self.last = prev; } else { self.slots[index(next)].prev = prev; }
+        if prev == END {
+            self.first = next;
+        } else {
+            self.slots[index(prev)].next = next;
+        }
+        if next == END {
+            self.last = prev;
+        } else {
+            self.slots[index(next)].prev = prev;
+        }
         self.len -= 1;
         value
     }
@@ -185,7 +203,9 @@ impl<'a, T> Pool<'a, T> {
     pub fn iter(&self) -> impl Iterator<Item = (Id<T>, &T)> {
         let mut cursor = self.first;
         core::iter::from_fn(move || {
-            if cursor == END { return None; }
+            if cursor == END {
+                return None;
+            }
             let entry = &self.slots[index(cursor)];
             cursor = entry.next;
             Some((entry.id, entry.value.as_ref()?))
@@ -199,9 +219,11 @@ impl<'a, T> Pool<'a, T> {
         mut links: impl FnMut(&T, &mut dyn FnMut(Id<T>)),
     ) -> Result<usize, Error> {
         // Each mark doubles as a stack link. The bottom points to itself.
-        let mut marks = Vec::try_with_capacity_in(self.slots.len(), *self.slots.allocator())
-            .map_err(Error::Allocation)?;
-        for _ in 0..self.slots.len() { marks.push(END); }
+        let mut marks =
+            Vec::try_with_capacity_in(self.slots.len(), *self.slots.allocator()).map_err(Error::Allocation)?;
+        for _ in 0..self.slots.len() {
+            marks.push(END);
+        }
         let mut top = END;
         let enqueue = |id: Id<T>, marks: &mut [u32], top: &mut u32| {
             if let Some(i) = self.live(&id) {
@@ -211,7 +233,9 @@ impl<'a, T> Pool<'a, T> {
                 }
             }
         };
-        for root in roots { enqueue(root, &mut marks, &mut top); }
+        for root in roots {
+            enqueue(root, &mut marks, &mut top);
+        }
         while top != END {
             let i = index(top);
             top = if marks[i] == top { END } else { marks[i] };

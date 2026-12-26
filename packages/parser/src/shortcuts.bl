@@ -14,9 +14,8 @@ use core::mem;
 use crate::{
     Edition, LexedStr, Message, OutlineStep, Step,
     SyntaxKind::{
-        self, COMMENT, CONST, ENUM, ERROR, EXTERN_CRATE, FN, IMPL, MACRO_CALL, MACRO_DEF,
-        MACRO_RULES, MODULE, RECORD_FIELD, STATIC, STRUCT, TRAIT, TUPLE_FIELD, TYPE_ALIAS, UNION,
-        USE, VARIANT, WHITESPACE,
+        self, COMMENT, CONST, ENUM, ERROR, EXTERN_CRATE, FN, IMPL, MACRO_CALL, MACRO_DEF, MACRO_RULES, MODULE,
+        RECORD_FIELD, STATIC, STRUCT, TRAIT, TUPLE_FIELD, TYPE_ALIAS, UNION, USE, VARIANT, WHITESPACE,
     },
     event::EventDrive,
 };
@@ -50,10 +49,7 @@ pub enum OutlineStrStep<'a> {
     Step(StrStep<'a>),
     /// A lazy node of `kind` over `text`, its tokens not parsed. It starts and ends with a token
     /// that is not trivia: the trivia around it are its parent's, as in a full parse.
-    Lazy {
-        kind: SyntaxKind,
-        text: &'a str,
-    },
+    Lazy { kind: SyntaxKind, text: &'a str },
 }
 
 /// Which tokens of a text are joint ([`crate::JOINT`]), from where each stands in it: the one
@@ -186,12 +182,7 @@ impl LexedStr<'_> {
                 // contextual kind saying it is the whole body (`Parser::lazy_body`): every
                 // question the grammar asks of the token there is answered as of the `{`.
                 let (kind, contextual) = if kind == SyntaxKind::IDENT {
-                    let contextual = SyntaxKind::from_contextual_keyword_in(
-                        text.as_bytes(),
-                        start,
-                        len,
-                        edition,
-                    );
+                    let contextual = SyntaxKind::from_contextual_keyword_in(text.as_bytes(), start, len, edition);
                     (kind, contextual.unwrap_or(SyntaxKind::IDENT))
                 } else if kind == SyntaxKind::LAZY_BODY {
                     (SyntaxKind::L_CURLY, kind)
@@ -201,9 +192,8 @@ impl LexedStr<'_> {
                     (kind, SyntaxKind::EOF)
                 };
                 // A float is never empty, and a UTF-8 continuation byte is never `.`.
-                let joins = joiner.token(kind, || {
-                    text.as_bytes().get(start..end).and_then(|s| s.last()) == Some(&b'.')
-                });
+                let joins =
+                    joiner.token(kind, || text.as_bytes().get(start..end).and_then(|s| s.last()) == Some(&b'.'));
                 token(joins.marked(crate::word(kind, contextual, edition)), start..end, joins.before);
             }
         }
@@ -214,11 +204,7 @@ impl LexedStr<'_> {
     ///
     /// The sink is generic, not `dyn`: it runs once per token and node, and inlined it is the
     /// tree builder's push.
-    pub fn intersperse_trivia<F: FnMut(StrStep<'_>) + ?Sized>(
-        &self,
-        output: &crate::Output,
-        sink: &mut F,
-    ) -> bool {
+    pub fn intersperse_trivia<F: FnMut(StrStep<'_>) + ?Sized>(&self, output: &crate::Output, sink: &mut F) -> bool {
         let mut full = true;
         let complete = self.intersperse_trivia_outline(output, &mut |step| match step {
             OutlineStrStep::Step(step) => sink(step),
@@ -528,13 +514,12 @@ impl<S: TreeSink> EventDrive for TriviaDrive<'_, '_, S> {
         }
         let leading_trivias = self.pos..self.pos + n_trivias;
         let end = self.offset + trivia_bytes;
-        let n_attached_trivias =
-            n_attached_trivias(leading_trivias.rev().scan(end, |end, it| {
-                let len = lexed.token_len(it);
-                let stop = *end;
-                *end = stop.checked_sub(len)?;
-                Some((lexed.kind(it), lexed.as_str().get(*end..stop)?))
-            }));
+        let n_attached_trivias = n_attached_trivias(leading_trivias.rev().scan(end, |end, it| {
+            let len = lexed.token_len(it);
+            let stop = *end;
+            *end = stop.checked_sub(len)?;
+            Some((lexed.kind(it), lexed.as_str().get(*end..stop)?))
+        }));
         self.eat_n_trivias(n_trivias - n_attached_trivias);
         self.sink.start_node(kind);
         self.eat_n_trivias(n_attached_trivias);

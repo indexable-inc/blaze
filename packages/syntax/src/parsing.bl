@@ -154,10 +154,7 @@ impl TreeSink for DirectSink {
             Ok(relative) if relative <= self.range.len() => self.range.start().checked_add(relative),
             Ok(_) | Err(_) => None,
         };
-        self.errors.push(SyntaxError::new_at_offset(
-            msg.into_owned(),
-            offset.unwrap_or(self.range.end()),
-        ));
+        self.errors.push(SyntaxError::new_at_offset(msg.into_owned(), offset.unwrap_or(self.range.end())));
     }
 }
 
@@ -198,11 +195,8 @@ pub(crate) fn parse_text_at(
     verification: VerificationEnabled,
 ) -> (Tree, Vec<SyntaxError>) {
     let _p = blaze_trace::info_span!(target: "blaze", "parse_text_at").entered();
-    let error_root = if entry == parser::TopEntryPoint::MacroStmts {
-        SyntaxKind::MACRO_STMTS
-    } else {
-        SyntaxKind::ERROR
-    };
+    let error_root =
+        if entry == parser::TopEntryPoint::MacroStmts { SyntaxKind::MACRO_STMTS } else { SyntaxKind::ERROR };
     let Ok(len) = TextSize::try_from(text.len()) else {
         return oversized_source(error_root);
     };
@@ -305,8 +299,7 @@ pub(crate) fn lexer_errors<'a>(
     lexed.errors().map(move |(i, err)| {
         let text_range = lexed.text_range(i);
         let range = match (TextSize::try_from(text_range.start), TextSize::try_from(text_range.end)) {
-            (Ok(start), Ok(end)) => TextRange::checked_new(start, end)
-                .and_then(|range| range.checked_add(offset)),
+            (Ok(start), Ok(end)) => TextRange::checked_new(start, end).and_then(|range| range.checked_add(offset)),
             (Err(_), _) | (Ok(_), Err(_)) => None,
         };
         SyntaxError::new(err, range.unwrap_or(TextRange::empty(offset)))
@@ -324,13 +317,8 @@ fn edition_code(edition: Edition) -> u32 {
 
 /// The `data` of an outline's lazy nodes ([`expand_lazy`]): the file's edition in the low
 /// byte, its syntax extensions in the next and verification in bit 16.
-pub(crate) fn lazy_data(
-    edition: Edition,
-    extensions: Extensions,
-    verification: VerificationEnabled,
-) -> u32 {
-    edition_code(edition) | u32::from(extensions.bits()) << 8
-        | u32::from(verification.is_enabled()) << 16
+pub(crate) fn lazy_data(edition: Edition, extensions: Extensions, verification: VerificationEnabled) -> u32 {
+    edition_code(edition) | u32::from(extensions.bits()) << 8 | u32::from(verification.is_enabled()) << 16
 }
 
 /// What parses an outline's lazy node: the body block of a `fn`, its text parsed alone as a

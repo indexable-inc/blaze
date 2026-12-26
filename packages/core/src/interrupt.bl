@@ -453,10 +453,7 @@ pub struct CancelToken {
 
 impl CancelToken {
     /// Inert token that is never cancelled (for pure sans-IO tests without signal installation).
-    pub const NONE: CancelToken = CancelToken {
-        active: false,
-        wake_generation: 0,
-    };
+    pub const NONE: CancelToken = CancelToken { active: false, wake_generation: 0 };
 
     /// Returns a token wired to the process's active [`CommandInterrupt`], or [`CancelToken::NONE`]
     /// if no [`CommandInterrupt`] is installed.
@@ -469,19 +466,13 @@ impl CancelToken {
         if wake_generation != INTERRUPT.wake_generation.load(Ordering::SeqCst) {
             return Self::NONE;
         }
-        CancelToken {
-            active: true,
-            wake_generation,
-        }
+        CancelToken { active: true, wake_generation }
     }
 
     /// Returns a token bound to the process-wide interrupt state regardless of installation state.
     #[inline]
     pub const fn global() -> CancelToken {
-        CancelToken {
-            active: true,
-            wake_generation: 0,
-        }
+        CancelToken { active: true, wake_generation: 0 }
     }
 
     #[inline]
@@ -532,9 +523,7 @@ impl CancelToken {
     #[inline]
     pub fn pin_wake_fd(self) -> Option<WakeFdGuard> {
         let reading = INTERRUPT.wake_readers.enter();
-        if !self.is_current_generation()
-            || (self.wake_generation == 0 && !INTERRUPT.installed.load(Ordering::SeqCst))
-        {
+        if !self.is_current_generation() || (self.wake_generation == 0 && !INTERRUPT.installed.load(Ordering::SeqCst)) {
             return None;
         }
         let fd = INTERRUPT.wake_read_fd.load(Ordering::SeqCst);
@@ -622,13 +611,10 @@ mod native {
     use core::time::Duration;
     use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 
-    use blaze_sys::{
-        Errno, Fd,
-        posix::signal as sig,
-    };
+    use blaze_sys::{Errno, Fd, posix::signal as sig};
 
     use super::{
-        CancelToken, CommandInterruptOpts, COMMAND_MODE, EMERGENCY_TTY_RESTORE, FOREGROUND_MODE, INTERRUPT, SignalMode,
+        COMMAND_MODE, CancelToken, CommandInterruptOpts, EMERGENCY_TTY_RESTORE, FOREGROUND_MODE, INTERRUPT, SignalMode,
     };
     use crate::run_signals::{self, By, Held, ParentSignals, Requests, SignalError, catch, put_back};
 
@@ -805,20 +791,14 @@ mod native {
                 Ok(pair) => pair,
                 Err(err) => {
                     run_signals::release_holder();
-                    return Err(SignalError::Sigaction {
-                        signal: sig::SIGINT,
-                        os: err.raw_os_error().unwrap_or(0),
-                    });
+                    return Err(SignalError::Sigaction { signal: sig::SIGINT, os: err.raw_os_error().unwrap_or(0) });
                 }
             };
             for end in [&read_fd, &write_fd] {
                 let fd = Fd::new(end.as_raw_fd());
                 if let Err(errno) = crate::raw::retry_intr(|| blaze_sys::posix::io::set_nonblocking(fd, true)) {
                     run_signals::release_holder();
-                    return Err(SignalError::Sigaction {
-                        signal: sig::SIGINT,
-                        os: i32::from(errno.raw()),
-                    });
+                    return Err(SignalError::Sigaction { signal: sig::SIGINT, os: i32::from(errno.raw()) });
                 }
             }
 
@@ -933,22 +913,15 @@ mod native {
     }
 
     enum ForegroundKind {
-        Unified {
-            saved_quit: Option<Action>,
-            saved_winch: Option<Action>,
-        },
+        Unified { saved_quit: Option<Action>, saved_winch: Option<Action> },
         Standalone(Held),
     }
 
     impl ForegroundGuard {
         pub fn enter() -> Result<ForegroundGuard, SignalError> {
             if INTERRUPT.installed.load(Ordering::SeqCst) {
-                let prev = INTERRUPT.mode.compare_exchange(
-                    COMMAND_MODE,
-                    FOREGROUND_MODE,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                );
+                let prev =
+                    INTERRUPT.mode.compare_exchange(COMMAND_MODE, FOREGROUND_MODE, Ordering::SeqCst, Ordering::SeqCst);
                 if prev.is_err() {
                     return Err(SignalError::AlreadyHeld);
                 }
@@ -1038,7 +1011,7 @@ mod fallback {
     use core::sync::atomic::Ordering;
     use core::time::Duration;
 
-    use super::{CancelToken, CommandInterruptOpts, COMMAND_MODE, FOREGROUND_MODE, INTERRUPT};
+    use super::{COMMAND_MODE, CancelToken, CommandInterruptOpts, FOREGROUND_MODE, INTERRUPT};
     use crate::run_signals::{ParentSignals, Requests, SignalError};
 
     pub struct CommandInterrupt(());
@@ -1107,11 +1080,10 @@ pub use self::fallback::{CommandInterrupt, ForegroundGuard};
 
 mod fault;
 pub use self::fault::{
-    DecodedTrap, FaultContext, FaultLine, FaultReport, MAX_FAULT_FRAMES, TRAP_ABORT,
-    TRAP_ASYNC_RESUMED, TRAP_BAD_ROW, TRAP_DIV_OVERFLOW, TRAP_DIV_ZERO, TRAP_KEY_CREATE_FAILED,
-    TRAP_NO_MEMORY, TRAP_NO_STATE, TRAP_OUT_OF_FUEL, TRAP_SET_FAILED, TRAP_UNREACHABLE, TrapCode,
-    X86Trap, decode_aarch64_brk,
-    decode_x86_trap, format_fault_line, trap_reason_name, walk_fault_frames,
+    DecodedTrap, FaultContext, FaultLine, FaultReport, MAX_FAULT_FRAMES, TRAP_ABORT, TRAP_ASYNC_RESUMED, TRAP_BAD_ROW,
+    TRAP_DIV_OVERFLOW, TRAP_DIV_ZERO, TRAP_KEY_CREATE_FAILED, TRAP_NO_MEMORY, TRAP_NO_STATE, TRAP_OUT_OF_FUEL,
+    TRAP_SET_FAILED, TRAP_UNREACHABLE, TrapCode, X86Trap, decode_aarch64_brk, decode_x86_trap, format_fault_line,
+    trap_reason_name, walk_fault_frames,
 };
 
 #[cfg(test)]
@@ -1121,23 +1093,23 @@ mod tests {
     use super::{COMMAND_MODE, FOREGROUND_MODE, Readers};
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use super::{
-        CommandInterrupt, CommandInterruptOpts, EMERGENCY_TTY_RESTORE, ForegroundGuard, INTERRUPT,
-        Requests, native, pin_active_wake_fd,
+        CommandInterrupt, CommandInterruptOpts, EMERGENCY_TTY_RESTORE, ForegroundGuard, INTERRUPT, Requests, native,
+        pin_active_wake_fd,
     };
     #[cfg(unix)]
-    use core::sync::atomic::{AtomicU64, Ordering};
-    #[cfg(unix)]
-    use std::os::fd::AsRawFd;
-    #[cfg(unix)]
     use crate::ok;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    use std::os::fd::AsFd;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    use crate::some;
     #[cfg(unix)]
     use crate::raw::retry_intr;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use crate::run_signals::{ParentSignals, SignalError};
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use crate::some;
+    #[cfg(unix)]
+    use core::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use std::os::fd::AsFd;
+    #[cfg(unix)]
+    use std::os::fd::AsRawFd;
 
     #[test]
     fn fuel_trap_is_exported() {
@@ -1167,8 +1139,8 @@ mod tests {
     // so separate tests cannot race to own the same signal dispositions.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn wake_pin_expires_at_reinstall() {
-        use blaze_sys::posix::io::{self, PollEvents, PollFd};
         use blaze_sys::Fd;
+        use blaze_sys::posix::io::{self, PollEvents, PollFd};
 
         let command = ok(CommandInterrupt::install());
         let token = command.token();
@@ -1209,7 +1181,10 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn signal_restores_errno_after_failed_wake() {
-        use blaze_sys::{Errno, Fd, posix::{io, signal as sig}};
+        use blaze_sys::{
+            Errno, Fd,
+            posix::{io, signal as sig},
+        };
 
         let _command = ok(CommandInterrupt::install());
         let mut foreground = ok(ForegroundGuard::enter());
@@ -1300,10 +1275,7 @@ mod tests {
 
         // Back to Command mode: 1st SIGINT cancels gracefully, 2nd SIGINT force-aborts.
         core.set_mode(SignalMode::Command);
-        assert_eq!(
-            core.on_signal(SignalEvent::Interrupt),
-            SignalDecision::CancelGraceful { by: By::Interrupt }
-        );
+        assert_eq!(core.on_signal(SignalEvent::Interrupt), SignalDecision::CancelGraceful { by: By::Interrupt });
         assert_eq!(core.stop(), Some(By::Interrupt));
         assert_eq!(core.sigint_count(), 1);
         assert_eq!(core.on_signal(SignalEvent::Interrupt), SignalDecision::ForceAbort);
@@ -1311,15 +1283,9 @@ mod tests {
 
         // First stop wins if SIGTERM arrived first, then SIGINT still force-aborts on 2nd SIGINT.
         let mut term_first = InterruptCore::new();
-        assert_eq!(
-            term_first.on_signal(SignalEvent::Terminate),
-            SignalDecision::CancelGraceful { by: By::Terminate }
-        );
+        assert_eq!(term_first.on_signal(SignalEvent::Terminate), SignalDecision::CancelGraceful { by: By::Terminate });
         assert_eq!(term_first.stop(), Some(By::Terminate));
-        assert_eq!(
-            term_first.on_signal(SignalEvent::Interrupt),
-            SignalDecision::CancelGraceful { by: By::Interrupt }
-        );
+        assert_eq!(term_first.on_signal(SignalEvent::Interrupt), SignalDecision::CancelGraceful { by: By::Interrupt });
         assert_eq!(term_first.stop(), Some(By::Terminate), "first stop reason is preserved");
         assert_eq!(term_first.on_signal(SignalEvent::Interrupt), SignalDecision::ForceAbort);
     }
@@ -1432,9 +1398,7 @@ mod tests {
             token.drain_wake();
 
             // Child PGID must have received SIGTERM from the 1st SIGINT handler and exited!
-            let child_exit = ok(started
-                .child
-                .wait_until(Deadline::after(clock.now(), Duration::from_secs(2))));
+            let child_exit = ok(started.child.wait_until(Deadline::after(clock.now(), Duration::from_secs(2))));
             match child_exit {
                 Waited::Ended(Exit::Signaled(s)) => assert_eq!(s, sig::SIGTERM, "child must end via SIGTERM"),
                 Waited::Ended(exit) => panic!("expected child PGID terminated by SIGTERM, got {exit:?}"),
@@ -1503,7 +1467,10 @@ mod tests {
                     Deadline::after(clock.now(), Duration::from_millis(100)).finite(),
                     &clock,
                 ));
-                assert!(matches!(waited, crate::wait::Waited::Ready(_)), "SIGTERM in foreground mode must ring wake_fd");
+                assert!(
+                    matches!(waited, crate::wait::Waited::Ready(_)),
+                    "SIGTERM in foreground mode must ring wake_fd"
+                );
                 assert!(fg.take_terminate(Duration::ZERO), "foreground SIGTERM taken");
                 assert!(!fg.take_terminate(Duration::ZERO), "foreground SIGTERM cleared");
             }
@@ -1633,10 +1600,7 @@ mod tests {
                 blaze_sys::posix::proc::wait_pid(forked_pid, blaze_sys::posix::proc::WaitFlags::NONE)
             })));
             let abort_elapsed = t_abort.elapsed();
-            assert!(
-                abort_elapsed < Duration::from_secs(2),
-                "2nd SIGINT force-abort took too long: {abort_elapsed:?}"
-            );
+            assert!(abort_elapsed < Duration::from_secs(2), "2nd SIGINT force-abort took too long: {abort_elapsed:?}");
             // Read stderr pipe BEFORE asserting so any child diagnostic is visible on failure.
             let mut err_buf = [0u8; 512];
             let n = ok(retry_intr(|| blaze_sys::posix::io::read(Fd::new(err_r.as_raw_fd()), &mut err_buf)));
@@ -1655,8 +1619,7 @@ mod tests {
 
             // Verify SIGTERM-trapping grandchild was SIGKILLed by the 2nd SIGINT handler!
             let gc_clock = Monotonic::new();
-            let gc_exit = ok(grandchild
-                .wait_until(Deadline::after(gc_clock.now(), Duration::from_secs(2))));
+            let gc_exit = ok(grandchild.wait_until(Deadline::after(gc_clock.now(), Duration::from_secs(2))));
             match gc_exit {
                 Waited::Ended(Exit::Signaled(s)) => assert_eq!(s, sig::SIGKILL, "grandchild must die from SIGKILL"),
                 Waited::Ended(exit) => panic!("expected grandchild SIGKILLed on 2nd SIGINT, got {exit:?}"),

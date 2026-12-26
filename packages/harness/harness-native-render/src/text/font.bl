@@ -108,7 +108,8 @@ impl Bitmap {
         let fits = 1.0..=f64::from(limit.min(crate::draw::ATLAS_SIZE));
         if !scale.iter().all(|s| s.is_finite() && *s > 0.0)
             || ![x0, y0, x1, y1].iter().all(|v| range.contains(v))
-            || !fits.contains(&(x1 - x0)) || !fits.contains(&(y1 - y0))
+            || !fits.contains(&(x1 - x0))
+            || !fits.contains(&(y1 - y0))
         {
             return None;
         }
@@ -135,9 +136,8 @@ pub fn raster_glyph(font: &Font, glyph: u16, scale: f32, subx: f64) -> Bitmap {
     let colour = font.colour();
     let s = f64::from(scale);
     let bounds = [bx * s + subx, by * s, (bx + bw) * s + subx, (by + bh) * s];
-    Bitmap::raster(bounds, [s; 2], [subx, 0.0], crate::draw::ATLAS_SIZE, colour, |target| {
-        font.draw(glyph, target)
-    }).unwrap_or(Bitmap::EMPTY)
+    Bitmap::raster(bounds, [s; 2], [subx, 0.0], crate::draw::ATLAS_SIZE, colour, |target| font.draw(glyph, target))
+        .unwrap_or(Bitmap::EMPTY)
 }
 
 /// A formula's outline (`segs`, in ems from its origin, y down) at `scale` pixels to the em, `subx` of a pixel right
@@ -173,5 +173,6 @@ pub fn raster_outline(segs: &[PathSeg], fill: bool, stroke: f32, scale: f32, sub
     ];
     Bitmap::raster(bounds, [s; 2], [subx, 0.0], crate::draw::ATLAS_SIZE, false, |target| {
         fill_outline(segs, fill, stroke, target)
-    }).unwrap_or(Bitmap::EMPTY)
+    })
+    .unwrap_or(Bitmap::EMPTY)
 }

@@ -16,8 +16,13 @@ extern crate alloc;
 use core::fmt;
 
 use blaze_name::AppName;
-use blaze_runtime::{cx::Cx, hosted::{self, Refused}, io::Io, narrow::Allowed};
 use blaze_output::term::KeyEvent;
+use blaze_runtime::{
+    cx::Cx,
+    hosted::{self, Refused},
+    io::Io,
+    narrow::Allowed,
+};
 
 /// An automation call that failed: the call (a key pressed), the application and how.
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: an error

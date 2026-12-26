@@ -93,12 +93,7 @@ pub fn sniff_dir(name: &str, markers: DirMarkers) -> SniffResult {
         _ if markers.has_git => "Git repo",
         _ => "Folder",
     };
-    SniffResult {
-        category: FileCategory::Directory,
-        label,
-        dims: None,
-        is_binary: false,
-    }
+    SniffResult { category: FileCategory::Directory, label, dims: None, is_binary: false }
 }
 
 /// True when `label` is a directory classification produced by [`sniff_dir`] or `"dir"`.
@@ -133,12 +128,7 @@ pub fn is_dir_label(label: &str) -> bool {
 
 /// Classify a symlink entry.
 pub fn sniff_symlink() -> SniffResult {
-    SniffResult {
-        category: FileCategory::Symlink,
-        label: "Symlink",
-        dims: None,
-        is_binary: false,
-    }
+    SniffResult { category: FileCategory::Symlink, label: "Symlink", dims: None, is_binary: false }
 }
 
 /// Classify a regular file from its filename and up to [`SNIFF_HEAD_BYTES`] of header bytes.
@@ -157,22 +147,12 @@ pub fn sniff_file(name: &str, head: &[u8]) -> SniffResult {
         if let Some(binary) = sniff_extension(base).filter(|hint| hint.is_binary) {
             return binary;
         }
-        return SniffResult {
-            category: FileCategory::Binary,
-            label: "Binary",
-            dims: None,
-            is_binary: true,
-        };
+        return SniffResult { category: FileCategory::Binary, label: "Binary", dims: None, is_binary: true };
     }
 
     // 2. Git worktree link file (`.git` regular file starting with `gitdir:`).
     if base == ".git" && head.starts_with(b"gitdir:") {
-        return SniffResult {
-            category: FileCategory::Config,
-            label: "Git worktree",
-            dims: None,
-            is_binary: false,
-        };
+        return SniffResult { category: FileCategory::Config, label: "Git worktree", dims: None, is_binary: false };
     }
 
     // 3. Exact semantic filenames (dotfiles, manifests, lockfiles, licenses, build scripts).
@@ -192,27 +172,12 @@ pub fn sniff_file(name: &str, head: &[u8]) -> SniffResult {
 
     // 6. Text fallback.
     if head.is_empty() {
-        return SniffResult {
-            category: FileCategory::Text,
-            label: "Empty",
-            dims: None,
-            is_binary: false,
-        };
+        return SniffResult { category: FileCategory::Text, label: "Empty", dims: None, is_binary: false };
     }
     if head.starts_with(b"{") || head.starts_with(b"[") {
-        SniffResult {
-            category: FileCategory::Data,
-            label: "JSON",
-            dims: None,
-            is_binary: false,
-        }
+        SniffResult { category: FileCategory::Data, label: "JSON", dims: None, is_binary: false }
     } else {
-        SniffResult {
-            category: FileCategory::Text,
-            label: "Plain text",
-            dims: None,
-            is_binary: false,
-        }
+        SniffResult { category: FileCategory::Text, label: "Plain text", dims: None, is_binary: false }
     }
 }
 
@@ -222,11 +187,7 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
         [0xCF, 0xFA, 0xED, 0xFE] | [0xFE, 0xED, 0xFA, 0xCF] => {
             let cpu = if let Some([a, b, c, d]) = head.get(4..8) {
                 let bytes = [*a, *b, *c, *d];
-                if head.first() == Some(&0xCF) {
-                    u32::from_le_bytes(bytes)
-                } else {
-                    u32::from_be_bytes(bytes)
-                }
+                if head.first() == Some(&0xCF) { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) }
             } else {
                 0
             };
@@ -235,12 +196,7 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
                 0x0100_0007 => "Mach-O x86_64",
                 _ => "Mach-O 64",
             };
-            return Some(SniffResult {
-                category: FileCategory::Executable,
-                label,
-                dims: None,
-                is_binary: true,
-            });
+            return Some(SniffResult { category: FileCategory::Executable, label, dims: None, is_binary: true });
         }
         [0xCA, 0xFE, 0xBA, 0xBE] | [0xBE, 0xBA, 0xFE, 0xCA] => {
             // Distinguish Mach-O fat binary from Java `.class`.
@@ -255,11 +211,8 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
         // ELF binary (`\x7FELF`)
         [0x7F, b'E', b'L', b'F'] => {
             let label = if let Some([a, b]) = head.get(18..20) {
-                let mach = if head.get(5) == Some(&1) {
-                    u16::from_le_bytes([*a, *b])
-                } else {
-                    u16::from_be_bytes([*a, *b])
-                };
+                let mach =
+                    if head.get(5) == Some(&1) { u16::from_le_bytes([*a, *b]) } else { u16::from_be_bytes([*a, *b]) };
                 match mach {
                     183 => "ELF arm64",
                     62 => "ELF x86_64",
@@ -269,12 +222,7 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
             } else {
                 "ELF binary"
             };
-            return Some(SniffResult {
-                category: FileCategory::Executable,
-                label,
-                dims: None,
-                is_binary: true,
-            });
+            return Some(SniffResult { category: FileCategory::Executable, label, dims: None, is_binary: true });
         }
         // WebAssembly (`\0asm`)
         [0x00, b'a', b's', b'm'] => {
@@ -295,21 +243,11 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
                 let height = u32::from_be_bytes([*e, *f, *g, *h]);
                 Some((width, height))
             });
-            return Some(SniffResult {
-                category: FileCategory::Image,
-                label: "PNG",
-                dims,
-                is_binary: true,
-            });
+            return Some(SniffResult { category: FileCategory::Image, label: "PNG", dims, is_binary: true });
         }
         // JPEG (`FF D8 FF`)
         [0xFF, 0xD8, 0xFF, _] => {
-            return Some(SniffResult {
-                category: FileCategory::Image,
-                label: "JPEG",
-                dims: None,
-                is_binary: true,
-            });
+            return Some(SniffResult { category: FileCategory::Image, label: "JPEG", dims: None, is_binary: true });
         }
         // GIF87a / GIF89a + width/height!
         [b'G', b'I', b'F', b'8'] if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") => {
@@ -319,23 +257,13 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
                 let h = u16::from_le_bytes([*c, *d]);
                 Some((u32::from(w), u32::from(h)))
             });
-            return Some(SniffResult {
-                category: FileCategory::Image,
-                label: "GIF",
-                dims,
-                is_binary: true,
-            });
+            return Some(SniffResult { category: FileCategory::Image, label: "GIF", dims, is_binary: true });
         }
         // RIFF (WebP / WAV)
         [b'R', b'I', b'F', b'F'] => {
             let format = head.get(8..12)?;
             if format == b"WEBP" {
-                return Some(SniffResult {
-                    category: FileCategory::Image,
-                    label: "WebP",
-                    dims: None,
-                    is_binary: true,
-                });
+                return Some(SniffResult { category: FileCategory::Image, label: "WebP", dims: None, is_binary: true });
             }
             if format == b"WAVE" {
                 return Some(SniffResult {
@@ -348,21 +276,11 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
         }
         // PDF (`%PDF`)
         [b'%', b'P', b'D', b'F'] => {
-            return Some(SniffResult {
-                category: FileCategory::Document,
-                label: "PDF",
-                dims: None,
-                is_binary: true,
-            });
+            return Some(SniffResult { category: FileCategory::Document, label: "PDF", dims: None, is_binary: true });
         }
         // Zstandard (`28 B5 2F FD`)
         [0x28, 0xB5, 0x2F, 0xFD] => {
-            return Some(SniffResult {
-                category: FileCategory::Archive,
-                label: "Zstd",
-                dims: None,
-                is_binary: true,
-            });
+            return Some(SniffResult { category: FileCategory::Archive, label: "Zstd", dims: None, is_binary: true });
         }
         // Zip / JAR / DOCX (`PK\x03\x04`)
         [b'P', b'K', 0x03, 0x04] | [b'P', b'K', 0x05, 0x06] => {
@@ -375,30 +293,15 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
             } else {
                 "Zip archive"
             };
-            return Some(SniffResult {
-                category: FileCategory::Archive,
-                label,
-                dims: None,
-                is_binary: true,
-            });
+            return Some(SniffResult { category: FileCategory::Archive, label, dims: None, is_binary: true });
         }
         // Apache Parquet (`PAR1`)
         [b'P', b'A', b'R', b'1'] => {
-            return Some(SniffResult {
-                category: FileCategory::Data,
-                label: "Parquet",
-                dims: None,
-                is_binary: true,
-            });
+            return Some(SniffResult { category: FileCategory::Data, label: "Parquet", dims: None, is_binary: true });
         }
         // Blaze PGO profile (`BPG1`)
         [b'B', b'P', b'G', b'1'] => {
-            return Some(SniffResult {
-                category: FileCategory::Data,
-                label: "Blaze PGO",
-                dims: None,
-                is_binary: true,
-            });
+            return Some(SniffResult { category: FileCategory::Data, label: "Blaze PGO", dims: None, is_binary: true });
         }
         // WOFF2 font
         [b'w', b'O', b'F', b'2'] => {
@@ -423,63 +326,34 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
 
     // Gzip (`1F 8B`)
     if head.starts_with(b"\x1F\x8B") {
-        let label = if ends_with_ignore_ascii_case(base, ".tar.gz")
-            || ends_with_ignore_ascii_case(base, ".tgz")
-        {
+        let label = if ends_with_ignore_ascii_case(base, ".tar.gz") || ends_with_ignore_ascii_case(base, ".tgz") {
             "Tarball (gz)"
         } else {
             "Gzip"
         };
-        return Some(SniffResult {
-            category: FileCategory::Archive,
-            label,
-            dims: None,
-            is_binary: true,
-        });
+        return Some(SniffResult { category: FileCategory::Archive, label, dims: None, is_binary: true });
     }
     // XZ (`FD 37 7A 58 5A 00`)
     if head.len() >= 6 && head.starts_with(&[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]) {
-        return Some(SniffResult {
-            category: FileCategory::Archive,
-            label: "XZ archive",
-            dims: None,
-            is_binary: true,
-        });
+        return Some(SniffResult { category: FileCategory::Archive, label: "XZ archive", dims: None, is_binary: true });
     }
     // SQLite 3 (`SQLite format 3\0`)
     if head.starts_with(b"SQLite format 3\0") {
-        return Some(SniffResult {
-            category: FileCategory::Data,
-            label: "SQLite DB",
-            dims: None,
-            is_binary: true,
-        });
+        return Some(SniffResult { category: FileCategory::Data, label: "SQLite DB", dims: None, is_binary: true });
     }
     // POSIX tar (`ustar` at offset 257)
     if head.get(257..262) == Some(b"ustar".as_slice()) {
-        return Some(SniffResult {
-            category: FileCategory::Archive,
-            label: "Tar archive",
-            dims: None,
-            is_binary: true,
-        });
+        return Some(SniffResult { category: FileCategory::Archive, label: "Tar archive", dims: None, is_binary: true });
     }
     // Unix `ar` archive (`.a` / `.rlib`)
     if head.starts_with(b"!<arch>\n") {
-        let label = if ends_with_ignore_ascii_case(base, ".rlib") {
-            "Rust rlib"
-        } else {
-            "Static lib"
-        };
-        return Some(SniffResult {
-            category: FileCategory::Executable,
-            label,
-            dims: None,
-            is_binary: true,
-        });
+        let label = if ends_with_ignore_ascii_case(base, ".rlib") { "Rust rlib" } else { "Static lib" };
+        return Some(SniffResult { category: FileCategory::Executable, label, dims: None, is_binary: true });
     }
     // Windows PE (`MZ`)
-    if head.starts_with(b"MZ") && (ends_with_ignore_ascii_case(base, ".exe") || ends_with_ignore_ascii_case(base, ".dll")) {
+    if head.starts_with(b"MZ")
+        && (ends_with_ignore_ascii_case(base, ".exe") || ends_with_ignore_ascii_case(base, ".dll"))
+    {
         return Some(SniffResult {
             category: FileCategory::Executable,
             label: "PE binary",
@@ -522,22 +396,13 @@ fn sniff_exact_filename(base: &str) -> Option<SniffResult> {
         "go.sum" => (FileCategory::Data, "Go checksums"),
         "BUILD" | "BUILD.bazel" | "WORKSPACE" => (FileCategory::Config, "Bazel"),
         "rust-toolchain" | "rust-toolchain.toml" => (FileCategory::Config, "Rust pin"),
-        _ if starts_with_ignore_ascii_case(base, "license")
-            || starts_with_ignore_ascii_case(base, "copying") =>
-        {
+        _ if starts_with_ignore_ascii_case(base, "license") || starts_with_ignore_ascii_case(base, "copying") => {
             (FileCategory::Document, "License")
         }
-        _ if starts_with_ignore_ascii_case(base, "dockerfile.") => {
-            (FileCategory::Config, "Dockerfile")
-        }
+        _ if starts_with_ignore_ascii_case(base, "dockerfile.") => (FileCategory::Config, "Dockerfile"),
         _ => return None,
     };
-    Some(SniffResult {
-        category: cat,
-        label,
-        dims: None,
-        is_binary: false,
-    })
+    Some(SniffResult { category: cat, label, dims: None, is_binary: false })
 }
 
 fn sniff_shebang(head: &[u8]) -> Option<SniffResult> {
@@ -557,7 +422,12 @@ fn sniff_shebang(head: &[u8]) -> Option<SniffResult> {
         "Bun script"
     } else if line.contains("node") || line.contains("deno") {
         "JS script"
-    } else if line.contains("bash") || line.contains("zsh") || line.contains("fish") || line.ends_with("/sh") || line.ends_with(" sh") {
+    } else if line.contains("bash")
+        || line.contains("zsh")
+        || line.contains("fish")
+        || line.ends_with("/sh")
+        || line.ends_with(" sh")
+    {
         "Shell script"
     } else if line.contains("ruby") {
         "Ruby script"
@@ -568,12 +438,7 @@ fn sniff_shebang(head: &[u8]) -> Option<SniffResult> {
     } else {
         "Script"
     };
-    Some(SniffResult {
-        category: FileCategory::Code,
-        label,
-        dims: None,
-        is_binary: false,
-    })
+    Some(SniffResult { category: FileCategory::Code, label, dims: None, is_binary: false })
 }
 
 fn sniff_extension(base: &str) -> Option<SniffResult> {
@@ -639,9 +504,7 @@ fn sniff_extension(base: &str) -> Option<SniffResult> {
         "pdf" => (FileCategory::Document, "PDF", true),
         "lock" => (FileCategory::Data, "Lockfile", false),
         "log" => (FileCategory::Document, "Log", false),
-        "bak" | "backup" | "orig" | "old" | "swp" | "swo" | "tmp" => {
-            (FileCategory::Document, "Backup", false)
-        }
+        "bak" | "backup" | "orig" | "old" | "swp" | "swo" | "tmp" => (FileCategory::Document, "Backup", false),
         "patch" | "diff" => (FileCategory::Document, "Patch", false),
         "wasm" => (FileCategory::Executable, "WebAssembly", true),
         "dylib" | "so" => (FileCategory::Executable, "Shared lib", true),
@@ -653,12 +516,7 @@ fn sniff_extension(base: &str) -> Option<SniffResult> {
         "mp3" | "wav" | "flac" | "ogg" => (FileCategory::Media, "Audio", true),
         _ => return None,
     };
-    Some(SniffResult {
-        category: cat,
-        label,
-        dims: None,
-        is_binary: is_bin,
-    })
+    Some(SniffResult { category: cat, label, dims: None, is_binary: is_bin })
 }
 
 fn looks_binary(head: &[u8]) -> bool {
@@ -684,7 +542,8 @@ fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
 }
 
 fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
-    s.as_bytes().get(s.len().saturating_sub(suffix.len())..)
+    s.as_bytes()
+        .get(s.len().saturating_sub(suffix.len())..)
         .is_some_and(|end| end.eq_ignore_ascii_case(suffix.as_bytes()))
 }
 

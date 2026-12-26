@@ -24,8 +24,8 @@ use blaze_swiss::{
     },
 };
 
-use blaze_int::Int;
 use crate::b3::ContextKey;
+use blaze_int::Int;
 
 pub mod b3;
 pub mod bits;
@@ -163,10 +163,7 @@ pub struct Hasher(b3::Hasher);
 /// 22); and unknown until they are all chosen, so none can be chosen to collide under it. Every
 /// persisted index of keys an attacker may pick (the interner's, the VFS's names) takes its
 /// key here, each in a domain of its own.
-pub fn index_key<'a>(
-    domain: &'static str,
-    values: impl IntoIterator<Item = &'a [u8]>,
-) -> blaze_hash::SipKey {
+pub fn index_key<'a>(domain: &'static str, values: impl IntoIterator<Item = &'a [u8]>) -> blaze_hash::SipKey {
     let mut hasher = Hasher::new(domain);
     for value in values {
         hasher.part(value);
@@ -226,7 +223,12 @@ fn home(name: &str) -> usize {
 }
 
 /// [`b3::context_key`]`(domain)`, memoized while there is space in its probe window.
-#[blaze::limit(block, io, suspend, positions, state,
+#[blaze::limit(
+    block,
+    io,
+    suspend,
+    positions,
+    state,
     trusted = "DOMAIN_KEYS memoizes b3::context_key of the domain's text: a slot once set never changes, and a lookup compares the text, so the key is the text's whatever the table holds"
 )]
 fn context_key(domain: &'static str) -> ContextKey {
@@ -488,7 +490,7 @@ impl Shards {
     /// Shards per worker: four times as many shards as writers, so two writers rarely want
     /// one shard at once, as in `blaze-hashcons`. Not measured yet: change 8's bench in
     /// compiler/src/rust/parallel.md decides it.
-        pub const PER_WORKER: usize = 4;
+    pub const PER_WORKER: usize = 4;
 
     /// `workers` (the scheduler's worker count) rounded up to a power of two, times
     /// [`Shards::PER_WORKER`]: at least 4. Panics if the count cannot fit in a `u32`.
@@ -531,7 +533,7 @@ struct Line<T>(T);
 struct Shard<A: Allocator + Clone> {
     /// The one lock of `Sharded`, held only to probe again, insert into the index and claim a
     /// block of indices: O(1), never the copy of a growth, never across a call, and a find never takes it. A spin lock, as
-        /// nothing below this crate parks a thread.
+    /// nothing below this crate parks a thread.
     lock: Line<Spin<Claimed>>,
     /// How many values the shard has, written under `lock`.
     len: AtomicU32,
@@ -563,10 +565,7 @@ fn boxed_table<T, A: Allocator>(len: usize, alloc: A, init: impl Fn() -> T) -> b
 
     let erased = Erased::new(&alloc);
     let cx = erased.handle();
-    let mut table = LinearGuard::new(
-        with alloc = cx { CapVec::<T>::with_capacity(len) },
-        |v| v.drop_with(cx),
-    );
+    let mut table = LinearGuard::new(with alloc = cx { CapVec::<T>::with_capacity(len) }, |v| v.drop_with(cx));
     with alloc = cx {
         for _ in 0..len {
             table.push(init());
@@ -613,7 +612,9 @@ impl<T: Send + Sync, A: Allocator + Clone> Sharded<T, A> {
     #[track_caller]
     fn slot(&self, raw: u32) -> &(ContentId, T) {
         let (chunk, at) = chunk_of(raw);
-        let Some(value) = self.slots.get(chunk)
+        let Some(value) = self
+            .slots
+            .get(chunk)
             .and_then(|slot| slot.get())
             .and_then(|slots| slots.get(at))
             .and_then(|slot| slot.get())
@@ -641,12 +642,7 @@ impl<T: Send + Sync, A: Allocator + Clone> Sharded<T, A> {
 
 impl<A: Allocator + Clone> Shard<A> {
     /// Outside the writer lock, do one round before retrying the insertion.
-    fn on_full(
-        &self,
-        full: blaze_swiss::Full<'_, A>,
-        hash_of: impl Fn(u32) -> u64,
-        wait: &mut Backoff,
-    ) {
+    fn on_full(&self, full: blaze_swiss::Full<'_, A>, hash_of: impl Fn(u32) -> u64, wait: &mut Backoff) {
         match full.grow {
             Some(grow) => {
                 let built = grow.build(&hash_of);
@@ -690,9 +686,8 @@ impl<T: Send + Sync, A: Allocator + Clone + Send + Sync> Interner<T> for Sharded
                 }
             };
             if claimed.next == claimed.end {
-                let start = match self.next.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
-                    n.checked_add(BLOCK)
-                }) {
+                let start = match self.next.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_add(BLOCK))
+                {
                     Ok(start) => start,
                     Err(at) => panic!("interner exhausted its u32 index blocks: {at}"),
                 };
@@ -793,13 +788,8 @@ mod tests {
         assert_eq!(ContentId::of("blaze v2 a 1", b"x"), ContentId::of("blaze v2 a 1", b"x"));
     }
 
-    const DOMAINS: [&str; 5] = [
-        "blaze v2 a 1",
-        "blaze v2 b 1",
-        "",
-        "blaze v2 key 1",
-        "blaze v2 a domain of some length 7",
-    ];
+    const DOMAINS: [&str; 5] =
+        ["blaze v2 a 1", "blaze v2 b 1", "", "blaze v2 key 1", "blaze v2 a domain of some length 7"];
 
     #[test]
     fn a_hasher_derives_its_domain_key() {
@@ -827,8 +817,7 @@ mod tests {
             .collect();
         let inputs: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
         for domain in DOMAINS {
-            let expected: Vec<ContentId> =
-                inputs.iter().map(|it| ContentId::of(domain, it)).collect();
+            let expected: Vec<ContentId> = inputs.iter().map(|it| ContentId::of(domain, it)).collect();
             assert_eq!(&*of_many(domain, &inputs), expected.as_slice(), "{domain:?}");
         }
         assert!(of_many("blaze v2 a 1", &[]).is_empty());
@@ -883,8 +872,7 @@ mod tests {
 
     #[test]
     fn of_many_is_the_hasher_at_every_length_and_group_size() {
-        let bytes: Vec<u8> =
-            (0..2100u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 24).truncate_to::<u8>()).collect();
+        let bytes: Vec<u8> = (0..2100u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 24).truncate_to::<u8>()).collect();
         for copies in [1, 2, 3, 4, 5, 8, 16, 17, 33] {
             let inputs: Vec<&[u8]> = (0..=1100)
                 .flat_map(|len| (0..copies).map(move |copy| (len, copy)))
@@ -894,12 +882,7 @@ mod tests {
             for (input, id) in inputs.iter().zip(many.iter()) {
                 let mut expected = blaze_blake3::Hasher::new_derive_key("blaze v2 a 1");
                 expected.update(input);
-                assert_eq!(
-                    *id,
-                    ContentId(expected.finalize()),
-                    "{} bytes",
-                    input.len()
-                );
+                assert_eq!(*id, ContentId(expected.finalize()), "{} bytes", input.len());
             }
         }
     }
@@ -915,8 +898,7 @@ mod tests {
             bytes[16..20].copy_from_slice(&n.to_le_bytes());
             ids.push(ContentId(bytes));
         }
-        let indices: Vec<_> =
-            ids.iter().zip(0..).map(|(&id, n)| interner.intern(id, || n)).collect();
+        let indices: Vec<_> = ids.iter().zip(0..).map(|(&id, n)| interner.intern(id, || n)).collect();
         for (n, (id, &idx)) in ids.iter().zip(&indices).enumerate() {
             assert_eq!(interner.find(id), Some(idx));
             assert_eq!(*interner.get(idx), n.narrow_or_stop::<u32>());
@@ -934,17 +916,12 @@ mod tests {
     #[cfg(not(blaze_check))]
     #[test]
     fn many_domains_keep_their_own_keys() {
-        let names: Vec<&'static str> = (0..600)
-            .map(|n| &*Box::leak(format!("blaze v2 test domain {n}").into_boxed_str()))
-            .collect();
+        let names: Vec<&'static str> =
+            (0..600).map(|n| &*Box::leak(format!("blaze v2 test domain {n}").into_boxed_str())).collect();
         let first: Vec<ContentId> = names.iter().map(|&name| ContentId::of(name, b"x")).collect();
         let threads: Vec<Vec<ContentId>> = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..4)
-                .map(|_| {
-                    scope.spawn(|| {
-                        names.iter().map(|&name| ContentId::of(name, b"x")).collect::<Vec<_>>()
-                    })
-                })
+                .map(|_| scope.spawn(|| names.iter().map(|&name| ContentId::of(name, b"x")).collect::<Vec<_>>()))
                 .collect();
             workers.into_iter().map(|it| it.join().unwrap()).collect()
         });
@@ -1029,8 +1006,7 @@ mod tests {
                 workers.into_iter().map(|it| it.join().unwrap()).collect()
             });
             assert_eq!(interner.len(), KEYS.narrow_or_stop::<usize>(), "{threads} threads: keys claimed");
-            let mut raws: Vec<u32> =
-                (0..KEYS).map(|key| interner.find(&id(key)).unwrap().raw()).collect();
+            let mut raws: Vec<u32> = (0..KEYS).map(|key| interner.find(&id(key)).unwrap().raw()).collect();
             raws.sort_unstable();
             raws.dedup();
             assert_eq!(raws.len(), KEYS.narrow_or_stop::<usize>(), "{threads} threads: one index per key");
@@ -1080,7 +1056,8 @@ mod tests {
     /// updates did, at every length across the fold's edge and after held bytes of every count.
     #[test]
     fn a_folded_part_is_its_two_updates() {
-        let bytes: Vec<u8> = (0..16 * 1024 + 200u32).map(|at| (at.wrapping_mul(2_654_435_761) >> 24).truncate_to::<u8>()).collect();
+        let bytes: Vec<u8> =
+            (0..16 * 1024 + 200u32).map(|at| (at.wrapping_mul(2_654_435_761) >> 24).truncate_to::<u8>()).collect();
         // Held counts at block edges, and at 1, 2, 4, 8 and 16 chunks and a byte either side,
         // so the part lands on a lazily merged stack and straddles a block and a chunk edge.
         let mut helds = vec![0, 1, 7, 55, 56, 63, 64, 1000, 1023];
@@ -1099,7 +1076,11 @@ mod tests {
                 let mut fed = bytes[..held].to_vec();
                 fed.extend_from_slice(&len.widen_to::<u64>().to_le_bytes());
                 fed.extend_from_slice(part);
-                assert_eq!(folded, ContentId(blaze_blake3::derive_key(domain, &fed)), "{held} held, a part of {len}, one-shot");
+                assert_eq!(
+                    folded,
+                    ContentId(blaze_blake3::derive_key(domain, &fed)),
+                    "{held} held, a part of {len}, one-shot"
+                );
             }
         }
     }
@@ -1128,10 +1109,7 @@ mod tests {
 
         let interner = sharded::<u32>();
         let shard = &interner.shards[0];
-        let mut wait = Backoff::limited(
-            "ids.sharded.growth",
-            BackoffLimits { spin_steps: 0, most_rounds: 2 },
-        );
+        let mut wait = Backoff::limited("ids.sharded.growth", BackoffLimits { spin_steps: 0, most_rounds: 2 });
         // Stop the owner at the first growth, when five of six slots are full.
         let (owner, waiting) = {
             let _claimed = shard.lock.0.lock();
@@ -1214,8 +1192,7 @@ mod tests {
             workers.into_iter().map(|it| it.join().unwrap()).collect()
         });
         assert_eq!(interner.len(), 10_000);
-        let mut raws: Vec<u32> =
-            (0..10_000).map(|n| interner.find(&id(n)).unwrap().raw()).collect();
+        let mut raws: Vec<u32> = (0..10_000).map(|n| interner.find(&id(n)).unwrap().raw()).collect();
         raws.sort_unstable();
         raws.dedup();
         assert_eq!(raws.len(), 10_000);
@@ -1313,8 +1290,7 @@ mod model {
     impl Model {
         /// Key `k` is `id(shard, tag, k)` for the `k`th of `keys`.
         fn new(keys: impl IntoIterator<Item = (u32, u32)>) -> Arc<Model> {
-            let ids =
-                keys.into_iter().zip(0..).map(|((shard, tag), key)| id(shard, tag, key)).collect();
+            let ids = keys.into_iter().zip(0..).map(|((shard, tag), key)| id(shard, tag, key)).collect();
             Arc::new(Model {
                 interner: Sharded::new_in(SHARDS, blaze_own::testing::TestHeap),
                 ids,
@@ -1354,20 +1330,14 @@ mod model {
 
         fn reads_back(&self, key: u8, idx: Idx<Counted>) {
             assert_eq!(self.interner.get(idx).key, key, "an index reads back its value");
-            assert_eq!(
-                self.interner.content(idx),
-                self.ids[usize::from(key)],
-                "an index reads back its ID"
-            );
+            assert_eq!(self.interner.content(idx), self.ids[usize::from(key)], "an index reads back its ID");
             assert!(idx.raw().widen_to::<usize>() < self.interner.end(), "an index is below `end`");
         }
 
         /// Checks the history, then drops the interner: every value made is dropped once.
         fn finish(model: Arc<Model>) {
             model.history.check(Set::default());
-            let Ok(model) = Arc::try_unwrap(model) else {
-                panic!("a model thread outlived its join")
-            };
+            let Ok(model) = Arc::try_unwrap(model) else { panic!("a model thread outlived its join") };
             let made = model.made.into_inner();
             drop(model.interner);
             assert!(made.iter().all(|it| it.load(Relaxed)), "every value made is dropped once");
@@ -1435,8 +1405,7 @@ mod model {
     fn model_growth_keeps_every_index() {
         blaze_check::model(|| {
             let model = Model::new((0..11).map(|tag| (0, tag)));
-            let before: Vec<Option<Idx<Counted>>> =
-                (0..9).map(|key| model.run(Op::Intern(key))).collect();
+            let before: Vec<Option<Idx<Counted>>> = (0..9).map(|key| model.run(Op::Intern(key))).collect();
             let other = {
                 let model = model.clone();
                 thread::spawn(move || [Op::Intern(9), Op::Intern(10)].map(|op| model.run(op)))
@@ -1450,14 +1419,9 @@ mod model {
             if nine.is_some() {
                 assert_eq!(nine, nine_at, "key 9 found at its index");
             }
-            let all: Vec<Option<Idx<Counted>>> =
-                before.iter().copied().chain([nine_at, ten_at]).collect();
+            let all: Vec<Option<Idx<Counted>>> = before.iter().copied().chain([nine_at, ten_at]).collect();
             for (key, &idx) in all.iter().enumerate() {
-                assert_eq!(
-                    model.interner.find(&model.ids[key]),
-                    idx,
-                    "key {key} kept across the growth"
-                );
+                assert_eq!(model.interner.find(&model.ids[key]), idx, "key {key} kept across the growth");
             }
             assert_eq!(model.interner.len(), 11);
             Model::finish(model);

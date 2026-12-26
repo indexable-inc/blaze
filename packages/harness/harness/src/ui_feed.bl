@@ -190,14 +190,22 @@ mod tests {
                     match (&out, want) {
                         (Ok(()), Some(c)) => {
                             if c.borrow().got.last() != Some(&ev) {
-                                return Err(format!("event {sent} accepted but not with the newest listener of {}", repls[r]));
+                                return Err(format!(
+                                    "event {sent} accepted but not with the newest listener of {}",
+                                    repls[r]
+                                ));
                             }
                         }
-                        (Ok(()), None) => return Err(format!("event {sent} accepted with no listener for {}", repls[r])),
+                        (Ok(()), None) => {
+                            return Err(format!("event {sent} accepted with no listener for {}", repls[r]))
+                        }
                         (Err(e), Some(c)) => {
                             let c = c.borrow();
                             if c.got.len() < c.room {
-                                return Err(format!("event {sent} refused ({e}) though {} had a listener with room", repls[r]));
+                                return Err(format!(
+                                    "event {sent} refused ({e}) though {} had a listener with room",
+                                    repls[r]
+                                ));
                             }
                             if !e.contains(ev.cell.as_str()) {
                                 return Err(format!("refusal {e:?} does not name the cell"));

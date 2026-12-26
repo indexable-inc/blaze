@@ -19,7 +19,8 @@ mod imp {
 
     /// Path to macOS's system `WebCore` framework in the dyld shared cache, which exports the
     /// ABI-stable `dav1d` 1.x C API (major version 7) used by Safari for AVIF/AV1 playback.
-    const WEBCORE_DYLIB: &CStr = c"/System/Library/Frameworks/WebKit.framework/Versions/A/Frameworks/WebCore.framework/Versions/A/WebCore";
+    const WEBCORE_DYLIB: &CStr =
+        c"/System/Library/Frameworks/WebKit.framework/Versions/A/Frameworks/WebCore.framework/Versions/A/WebCore";
 
     const RTLD_LAZY: c_int = 0x1;
     const EAGAIN: c_int = 35; // macOS EAGAIN
@@ -201,9 +202,7 @@ mod imp {
     }
 
     fn find_box(data: &[u8], start: usize, end: usize, tag: &[u8; 4]) -> Option<(usize, usize)> {
-        iter_boxes(data, start, end)
-            .find(|(t, _, _)| t == tag)
-            .map(|(_, s, e)| (s, e))
+        iter_boxes(data, start, end).find(|(t, _, _)| t == tag).map(|(_, s, e)| (s, e))
     }
 
     /// Parse an ISOBMFF AVIF image sequence (`avis`) into its raw `av01` sample table + timing.
@@ -268,11 +267,7 @@ mod imp {
             let timescale = if let Some((mdhd_s, mdhd_e)) = find_box(data, mdia_s, mdia_e, b"mdhd") {
                 let ver = data.get(mdhd_s).copied().unwrap_or(0);
                 let ts_off = if ver == 1 { mdhd_s + 20 } else { mdhd_s + 12 };
-                if ts_off + 4 <= mdhd_e {
-                    be_u32(data, ts_off).unwrap_or(1000).max(1)
-                } else {
-                    1000
-                }
+                if ts_off + 4 <= mdhd_e { be_u32(data, ts_off).unwrap_or(1000).max(1) } else { 1000 }
             } else {
                 1000
             };
@@ -387,11 +382,7 @@ mod imp {
                     if sz == 0 || cur_off.checked_add(sz)? > data.len() {
                         return None;
                     }
-                    samples.push(AvifSample {
-                        offset: cur_off,
-                        size: sz,
-                        delay_ms: *delays_ms.get(sample_idx)?,
-                    });
+                    samples.push(AvifSample { offset: cur_off, size: sz, delay_ms: *delays_ms.get(sample_idx)? });
                     cur_off += sz;
                     sample_idx += 1;
                 }
@@ -487,13 +478,8 @@ mod imp {
                 // SAFETY: get_picture succeeded. The guard keeps all planes alive
                 // until conversion returns, including on unwinding.
                 unsafe {
-                    let picture = Dav1dRef {
-                        value: storage.assume_init_mut(),
-                        release: self.api.picture_unref,
-                    };
-                    if !convert_dav1d_picture(
-                        picture.value, dst_w, dst_h, x_map, y_map, full_range, bt709, dst_rgba,
-                    ) {
+                    let picture = Dav1dRef { value: storage.assume_init_mut(), release: self.api.picture_unref };
+                    if !convert_dav1d_picture(picture.value, dst_w, dst_h, x_map, y_map, full_range, bt709, dst_rgba) {
                         return -1;
                     }
                 }
@@ -528,9 +514,12 @@ mod imp {
             return false;
         };
         let pitch = stride.unsigned_abs();
-        rows > 0 && pitch >= row && pitch.checked_mul(rows - 1)
-            .and_then(|offset| offset.checked_add(row))
-            .is_some_and(|span| isize::try_from(span).is_ok())
+        rows > 0
+            && pitch >= row
+            && pitch
+                .checked_mul(rows - 1)
+                .and_then(|offset| offset.checked_add(row))
+                .is_some_and(|span| isize::try_from(span).is_ok())
     }
 
     /// Fast fixed-point BT.709 / BT.601 YUV (`I444`/`I422`/`I420`/`I400`, 8/10/12-bit) -> RGBA8
@@ -552,10 +541,14 @@ mod imp {
         let [y_stride, uv_stride] = pic.strides;
         let layout = pic.layout; // 0=I400, 1=I420, 2=I422, 3=I444
         let bpc = pic.bpc;
-        if !(1..=8192).contains(&pic.width) || !(1..=8192).contains(&pic.height)
+        if !(1..=8192).contains(&pic.width)
+            || !(1..=8192).contains(&pic.height)
             || !(0..=3).contains(&layout)
-            || !matches!(bpc, 8 | 10 | 12) || dst_w == 0 || dst_h == 0
-            || dst_w > x_map.len() || dst_h > y_map.len()
+            || !matches!(bpc, 8 | 10 | 12)
+            || dst_w == 0
+            || dst_h == 0
+            || dst_w > x_map.len()
+            || dst_h > y_map.len()
             || dst_w > dst_rgba.len() / 4 / dst_h
         {
             return false;
@@ -569,9 +562,12 @@ mod imp {
         let ss_x = usize::from(layout == 1 || layout == 2);
         let ss_y = usize::from(layout == 1);
         let mono = layout == 0;
-        if y_ptr.is_null() || !valid_plane(y_stride, w, h, bytes)
-            || (!mono && (u_ptr.is_null() || v_ptr.is_null()
-                || !valid_plane(uv_stride, (w + ss_x) >> ss_x, (h + ss_y) >> ss_y, bytes)))
+        if y_ptr.is_null()
+            || !valid_plane(y_stride, w, h, bytes)
+            || (!mono
+                && (u_ptr.is_null()
+                    || v_ptr.is_null()
+                    || !valid_plane(uv_stride, (w + ss_x) >> ss_x, (h + ss_y) >> ss_y, bytes)))
         {
             return false;
         }
@@ -676,16 +672,14 @@ mod imp {
     impl AvifStreamer {
         /// Decode frame 0 synchronously for instant first paint, then start the sequential 60fps
         /// background streamer for all remaining frames!
-        pub(crate) fn start(
-            bytes: Vec<u8>,
-            seq: AvifSequence,
-            dst_w: usize,
-            dst_h: usize,
-        ) -> Option<(Vec<u8>, Self)> {
+        pub(crate) fn start(bytes: Vec<u8>, seq: AvifSequence, dst_w: usize, dst_h: usize) -> Option<(Vec<u8>, Self)> {
             // Bound the maps and buffers by the same dimensions as the sequence parser.
-            if !(1..=8192).contains(&dst_w) || !(1..=8192).contains(&dst_h)
-                || !(1..=8192).contains(&seq.width) || !(1..=8192).contains(&seq.height)
-                || bytes.len() > 32 * 1024 * 1024 || seq.samples.len() > 20_000
+            if !(1..=8192).contains(&dst_w)
+                || !(1..=8192).contains(&dst_h)
+                || !(1..=8192).contains(&seq.width)
+                || !(1..=8192).contains(&seq.height)
+                || bytes.len() > 32 * 1024 * 1024
+                || seq.samples.len() > 20_000
             {
                 return None;
             }
@@ -700,12 +694,8 @@ mod imp {
                 sample.payload(&bytes)?;
             }
             let mut dec = Dav1dDecoder::new(4)?;
-            let x_map: Vec<usize> = (0..dst_w)
-                .map(|x| (x * src_w) / dst_w.max(1))
-                .collect();
-            let y_map: Vec<usize> = (0..dst_h)
-                .map(|y| (y * src_h) / dst_h.max(1))
-                .collect();
+            let x_map: Vec<usize> = (0..dst_w).map(|x| (x * src_w) / dst_w.max(1)).collect();
+            let y_map: Vec<usize> = (0..dst_h).map(|y| (y * src_h) / dst_h.max(1)).collect();
 
             let mut first = vec![0u8; frame_bytes];
             if !dec.decode_into_rgba(
@@ -722,11 +712,7 @@ mod imp {
             }
 
             let shared = Arc::new((
-                Mutex::new(StreamShared {
-                    ready_frame: None,
-                    recycle_buf: Some(vec![0u8; frame_bytes]),
-                    stop: false,
-                }),
+                Mutex::new(StreamShared { ready_frame: None, recycle_buf: Some(vec![0u8; frame_bytes]), stop: false }),
                 Condvar::new(),
             ));
             let started_at = Instant::now();
@@ -736,95 +722,93 @@ mod imp {
             let t_shared = Arc::clone(&shared);
             let t_seen = Arc::clone(&last_seen_ms);
             let t_ready = Arc::clone(&has_new_frame);
-            let worker = std::thread::Builder::new()
-                .name("blaze-shell-avif-dav1d".to_owned())
-                .spawn(move || {
-                    let mut idx = 1usize % seq.samples.len();
-                    let mut work_buf = vec![0u8; frame_bytes];
-                    let start = started_at;
-                    let mut next_deadline = Instant::now() + Duration::from_millis(u64::from(s0.delay_ms));
+            let worker = std::thread::Builder::new().name("blaze-shell-avif-dav1d".to_owned()).spawn(move || {
+                let mut idx = 1usize % seq.samples.len();
+                let mut work_buf = vec![0u8; frame_bytes];
+                let start = started_at;
+                let mut next_deadline = Instant::now() + Duration::from_millis(u64::from(s0.delay_ms));
 
-                    loop {
-                        let (lock, cv) = &*t_shared;
-                        let now_rel = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        // Sleep cleanly with 0% CPU whenever the image has been off-screen for >250ms.
-                        {
-                            let mut g = match lock.lock() {
-                                Ok(g) => g,
-                                Err(_) => break,
-                            };
-                            while !g.stop {
-                                let seen = t_seen.load(Ordering::Relaxed);
-                                if seen > 0 && now_rel.saturating_sub(seen) > 250 {
-                                    let (ng, _) = match cv.wait_timeout(g, Duration::from_millis(120)) {
-                                        Ok(pair) => pair,
-                                        Err(_) => return,
-                                    };
-                                    g = ng;
-                                    next_deadline = Instant::now();
-                                    let fresh_now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                                    let fresh_seen = t_seen.load(Ordering::Relaxed);
-                                    if fresh_seen == 0 || fresh_now.saturating_sub(fresh_seen) <= 250 {
-                                        break;
-                                    }
-                                } else {
+                loop {
+                    let (lock, cv) = &*t_shared;
+                    let now_rel = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    // Sleep cleanly with 0% CPU whenever the image has been off-screen for >250ms.
+                    {
+                        let mut g = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        while !g.stop {
+                            let seen = t_seen.load(Ordering::Relaxed);
+                            if seen > 0 && now_rel.saturating_sub(seen) > 250 {
+                                let (ng, _) = match cv.wait_timeout(g, Duration::from_millis(120)) {
+                                    Ok(pair) => pair,
+                                    Err(_) => return,
+                                };
+                                g = ng;
+                                next_deadline = Instant::now();
+                                let fresh_now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                                let fresh_seen = t_seen.load(Ordering::Relaxed);
+                                if fresh_seen == 0 || fresh_now.saturating_sub(fresh_seen) <= 250 {
                                     break;
                                 }
-                            }
-                            // Wait for the presentation timestamp or shutdown, even on spurious wakes.
-                            let now = Instant::now();
-                            if next_deadline > now {
-                                let Ok((ready, _)) = cv.wait_timeout_while(g, next_deadline - now, |s| !s.stop) else {
-                                    break;
-                                };
-                                g = ready;
-                            }
-                            if g.stop {
+                            } else {
                                 break;
                             }
-                            if let Some(recycled) = g.recycle_buf.take().filter(|b| b.len() == frame_bytes) {
-                                work_buf = recycled;
-                            }
                         }
-
-                        let Some(sample) = seq.samples.get(idx) else {
+                        // Wait for the presentation timestamp or shutdown, even on spurious wakes.
+                        let now = Instant::now();
+                        if next_deadline > now {
+                            let Ok((ready, _)) = cv.wait_timeout_while(g, next_deadline - now, |s| !s.stop) else {
+                                break;
+                            };
+                            g = ready;
+                        }
+                        if g.stop {
                             break;
-                        };
-                        let Some(payload) = sample.payload(&bytes) else {
-                            break;
-                        };
-                        let ok = dec.decode_into_rgba(
-                            payload,
-                            dst_w,
-                            dst_h,
-                            &x_map,
-                            &y_map,
-                            seq.full_range,
-                            seq.bt709,
-                            &mut work_buf,
-                        );
-                        if ok {
-                            let (lock, _) = &*t_shared;
-                            if let Ok(mut g) = lock.lock() {
-                                let prev = g.ready_frame.replace((idx, work_buf));
-                                work_buf = prev
-                                    .map(|(_, b)| b)
-                                    .or_else(|| g.recycle_buf.take())
-                                    .filter(|b| b.len() == frame_bytes)
-                                    .unwrap_or_else(|| vec![0u8; frame_bytes]);
-                                t_ready.store(true, Ordering::Release);
-                            }
                         }
-
-                        idx += 1;
-                        if idx >= seq.samples.len() {
-                            idx = 0;
-                            dec.flush();
+                        if let Some(recycled) = g.recycle_buf.take().filter(|b| b.len() == frame_bytes) {
+                            work_buf = recycled;
                         }
-                        let step = Duration::from_millis(u64::from(sample.delay_ms));
-                        next_deadline = (next_deadline + step).max(Instant::now());
                     }
-                });
+
+                    let Some(sample) = seq.samples.get(idx) else {
+                        break;
+                    };
+                    let Some(payload) = sample.payload(&bytes) else {
+                        break;
+                    };
+                    let ok = dec.decode_into_rgba(
+                        payload,
+                        dst_w,
+                        dst_h,
+                        &x_map,
+                        &y_map,
+                        seq.full_range,
+                        seq.bt709,
+                        &mut work_buf,
+                    );
+                    if ok {
+                        let (lock, _) = &*t_shared;
+                        if let Ok(mut g) = lock.lock() {
+                            let prev = g.ready_frame.replace((idx, work_buf));
+                            work_buf = prev
+                                .map(|(_, b)| b)
+                                .or_else(|| g.recycle_buf.take())
+                                .filter(|b| b.len() == frame_bytes)
+                                .unwrap_or_else(|| vec![0u8; frame_bytes]);
+                            t_ready.store(true, Ordering::Release);
+                        }
+                    }
+
+                    idx += 1;
+                    if idx >= seq.samples.len() {
+                        idx = 0;
+                        dec.flush();
+                    }
+                    let step = Duration::from_millis(u64::from(sample.delay_ms));
+                    next_deadline = (next_deadline + step).max(Instant::now());
+                }
+            });
             if let Err(err) = worker {
                 use std::io::Write;
                 let _ = writeln!(std::io::stderr(), "blaze-shell: could not start AVIF decoder thread: {err}");
@@ -837,9 +821,7 @@ mod imp {
         /// Mark this animation visible in the current frame and take the newest decoded RGBA8
         /// buffer (if any) without ever blocking the Metal UI thread.
         pub(crate) fn poll_visible(&self) -> Option<(usize, Vec<u8>)> {
-            let now_rel = u64::try_from(self.started_at.elapsed().as_millis())
-                .unwrap_or(u64::MAX)
-                .saturating_add(1);
+            let now_rel = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX).saturating_add(1);
             let prev = self.last_seen_ms.swap(now_rel, Ordering::Relaxed);
             if prev == 0 || now_rel.saturating_sub(prev) > 200 {
                 self.shared.1.notify_one();
@@ -912,16 +894,7 @@ mod tests {
         let t0 = Instant::now();
         for s in seq.samples.iter().take(usize::from(n)) {
             let Some(payload) = s.payload(&bytes) else { panic!("AVIF sample outside file") };
-            let ok = dec.decode_into_rgba(
-                payload,
-                dst_w,
-                dst_h,
-                &x_map,
-                &y_map,
-                seq.full_range,
-                seq.bt709,
-                &mut rgba,
-            );
+            let ok = dec.decode_into_rgba(payload, dst_w, dst_h, &x_map, &y_map, seq.full_range, seq.bt709, &mut rgba);
             assert!(ok, "dav1d frame decode failed");
         }
         let ms_per_frame = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(n);

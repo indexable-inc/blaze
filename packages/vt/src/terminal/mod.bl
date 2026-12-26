@@ -16,8 +16,8 @@ mod ops;
 mod osc;
 mod print;
 
-use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::cap::Vec;
+use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec as ReplyVec, replace_linear};
 
 use crate::color::Colors;
@@ -202,11 +202,8 @@ pub struct DeviceAttributes<'a> {
 
 impl DeviceAttributes<'static> {
     /// libghostty's defaults: `\x1b[?62;22c`, `\x1b[>1;0;0c`, `\x1bP!|00000000\x1b\\`.
-    pub const LIB: DeviceAttributes<'static> = DeviceAttributes {
-        primary: crate::reply::Da1::LIB,
-        secondary: crate::reply::Da2::LIB,
-        tertiary: Some(0),
-    };
+    pub const LIB: DeviceAttributes<'static> =
+        DeviceAttributes { primary: crate::reply::Da1::LIB, secondary: crate::reply::Da2::LIB, tertiary: Some(0) };
 }
 
 /// Byte and entry caps on what the terminal keeps (AGENTS.md: every table has a cap).
@@ -385,12 +382,16 @@ impl<'a> StringBuf<'a> {
 
     fn mark_overflow(&mut self) {
         self.overflow = true;
-        with alloc = self.alloc { self.bytes.clear_and_free(); };
+        with alloc = self.alloc {
+            self.bytes.clear_and_free();
+        };
     }
 
     fn release_if_oversized(&mut self) {
         if self.bytes.capacity() > crate::osc::MAX_BUF * 2 {
-            with alloc = self.alloc { self.bytes.clear_and_free(); };
+            with alloc = self.alloc {
+                self.bytes.clear_and_free();
+            };
         } else {
             self.bytes.clear();
         }
@@ -465,11 +466,7 @@ impl<'a> Terminal<'a, NoPlant> {
 
 impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     /// [`Terminal::new_in`] with its plant seam (D165): `NoPlant` where it ships.
-    pub fn new_planted(
-        opts: Opts<'a>,
-        alloc: Alloc<'a>,
-        plant: P,
-    ) -> Result<Terminal<'a, P>, AllocFailure> {
+    pub fn new_planted(opts: Opts<'a>, alloc: Alloc<'a>, plant: P) -> Result<Terminal<'a, P>, AllocFailure> {
         // A caller may raise the defaults, but even usize::MAX must leave finite budgets.
         let mut opts = opts;
         opts.caps.osc = opts.caps.osc.min(64 << 20);
@@ -481,15 +478,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         opts.caps.pwd = opts.caps.pwd.min(Caps::DEFAULT.pwd);
         let cols = usize::from(opts.cols.max(1));
         let rows = usize::from(opts.rows.max(1));
-        let primary = Screen::new(
-            cols,
-            rows,
-            opts.page_rows.max(1),
-            opts.scrollback_bytes,
-            false,
-            alloc,
-            plant,
-        )?;
+        let primary = Screen::new(cols, rows, opts.page_rows.max(1), opts.scrollback_bytes, false, alloc, plant)?;
         let mut t = Terminal {
             alloc,
             opts,
@@ -524,7 +513,9 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             stats: Stats::default(),
             plant,
         };
-        with alloc = alloc { t.tabstops.try_resize(cols, false)?; };
+        with alloc = alloc {
+            t.tabstops.try_resize(cols, false)?;
+        };
         t.tab_reset();
         Ok(t)
     }
@@ -532,8 +523,11 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     /// A host can edit the cursor or resize a screen directly via screen_mut.
     pub(crate) fn valid_geometry(&self) -> bool {
         let invalid = |s: &Screen<'a, P>| {
-            s.cols() != self.cols || s.rows() != self.rows || s.pages.total() < self.rows
-                || s.cursor.x >= self.cols || s.cursor.y >= self.rows
+            s.cols() != self.cols
+                || s.rows() != self.rows
+                || s.pages.total() < self.rows
+                || s.cursor.x >= self.cols
+                || s.cursor.y >= self.rows
         };
         !invalid(&self.primary) && !self.alternate.as_ref().is_some_and(invalid)
     }
@@ -620,15 +614,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     /// copying cursors, or mutating mode bits.
     pub(crate) fn switch_screen_for_restore(&mut self, to: Which) -> Result<(), AllocFailure> {
         if to == Which::Alternate && self.alternate.is_none() {
-            let alt = Screen::new(
-                self.cols,
-                self.rows,
-                self.opts.page_rows.max(1),
-                0,
-                true,
-                self.alloc,
-                self.plant,
-            )?;
+            let alt = Screen::new(self.cols, self.rows, self.opts.page_rows.max(1), 0, true, self.alloc, self.plant)?;
             self.alternate = Some(alt);
         }
         self.active = to;
@@ -793,7 +779,9 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             return;
         }
         self.title.clear();
-        with alloc = self.alloc { self.title.extend_from_slice(title); };
+        with alloc = self.alloc {
+            self.title.extend_from_slice(title);
+        };
         self.effect(Effect::TitleChanged);
     }
 
@@ -808,7 +796,9 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             return;
         }
         self.pwd.clear();
-        with alloc = self.alloc { self.pwd.extend_from_slice(pwd); };
+        with alloc = self.alloc {
+            self.pwd.extend_from_slice(pwd);
+        };
     }
 
     /// The host's color scheme, for CSI ? 996 n; `None`: no reply.
@@ -998,11 +988,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     }
 
     /// Queues an effect made from text copied into the effect buffer, whole or not at all.
-    fn effect_with<const N: usize>(
-        &mut self,
-        parts: [&[u8]; N],
-        make: impl FnOnce([Span; N]) -> Effect,
-    ) {
+    fn effect_with<const N: usize>(&mut self, parts: [&[u8]; N], make: impl FnOnce([Span; N]) -> Effect) {
         let caps = self.opts.caps;
         let mark = self.effects.bytes.len();
         let mut spans = [Span::default(); N];
@@ -1024,10 +1010,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
 
     /// Writes a reply with one of [`crate::reply`]'s encoders, whole or not at all: refused by
     /// the allocator or past the cap, it is dropped and counted.
-    fn reply(
-        &mut self,
-        encode: impl FnOnce(crate::reply::Out<'_, 'a>) -> Result<(), AllocFailure>,
-    ) {
+    fn reply(&mut self, encode: impl FnOnce(crate::reply::Out<'_, 'a>) -> Result<(), AllocFailure>) {
         let start = self.replies.len();
         if encode(crate::reply::Out::terminal(&mut self.replies)).is_err()
             || self.replies.len() > self.opts.caps.replies

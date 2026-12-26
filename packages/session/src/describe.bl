@@ -3,7 +3,13 @@ use crate::{Ask, Describe, Field, Sample, Step};
 
 impl Ask {
     pub(crate) fn tail(self) -> Ask {
-        Ask { path: self.path.iter().skip(1).cloned().collect(), skip: self.skip, items: self.items, text: self.text, depth: self.depth }
+        Ask {
+            path: self.path.iter().skip(1).cloned().collect(),
+            skip: self.skip,
+            items: self.items,
+            text: self.text,
+            depth: self.depth,
+        }
     }
 
     pub(crate) fn child(self) -> Ask {
@@ -19,56 +25,88 @@ impl Ask {
 }
 
 fn opaque(ask: Ask, ty: &str) -> Sample {
-    if !ask.path.is_empty() { return Sample::InvalidStep; }
+    if !ask.path.is_empty() {
+        return Sample::InvalidStep;
+    }
     Sample::Opaque { ty: ty.to_string() }
 }
 
 fn number(value: impl ToString, ask: Ask) -> Sample {
-    if !ask.path.is_empty() { return Sample::InvalidStep; }
+    if !ask.path.is_empty() {
+        return Sample::InvalidStep;
+    }
     Sample::Number(value.to_string())
 }
 
 impl Describe for u8 {
-    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        number(self, ask)
+    }
 }
 impl Describe for u16 {
-    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        number(self, ask)
+    }
 }
 impl Describe for u32 {
-    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        number(self, ask)
+    }
 }
 impl Describe for u64 {
-    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        number(self, ask)
+    }
 }
 impl Describe for u128 {
-    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        number(self, ask)
+    }
 }
 impl Describe for usize {
-    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        number(self, ask)
+    }
 }
 impl Describe for i8 {
-    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        number(self, ask)
+    }
 }
 impl Describe for i16 {
-    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        number(self, ask)
+    }
 }
 impl Describe for i32 {
-    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        number(self, ask)
+    }
 }
 impl Describe for i64 {
-    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        number(self, ask)
+    }
 }
 impl Describe for i128 {
-    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        number(self, ask)
+    }
 }
 impl Describe for isize {
-    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        number(self, ask)
+    }
 }
 impl Describe for f32 {
-    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        number(self, ask)
+    }
 }
 impl Describe for f64 {
-    fn describe(self, ask: Ask) -> Sample { number(self, ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        number(self, ask)
+    }
 }
 
 impl Describe for () {
@@ -90,7 +128,9 @@ impl Describe for char {
 }
 
 impl Describe for String {
-    fn describe(self, ask: Ask) -> Sample { self.as_str().describe(ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        self.as_str().describe(ask)
+    }
 }
 
 fn offset(skip: u64, len: usize) -> usize {
@@ -99,7 +139,9 @@ fn offset(skip: u64, len: usize) -> usize {
 
 impl Describe for str {
     fn describe(self, ask: Ask) -> Sample {
-        if !ask.path.is_empty() { return Sample::InvalidStep; }
+        if !ask.path.is_empty() {
+            return Sample::InvalidStep;
+        }
         let begin = self.ceil_char_boundary(offset(ask.skip, self.len()));
         let end = self.floor_char_boundary(begin.saturating_add(ask.text as usize).min(self.len()));
         Sample::Text { start: self[begin..end].to_string(), len: self.len() as u64 }
@@ -108,7 +150,9 @@ impl Describe for str {
 
 impl Describe for [u8] {
     fn describe(self, ask: Ask) -> Sample {
-        if !ask.path.is_empty() { return indexed(self, ask); }
+        if !ask.path.is_empty() {
+            return indexed(self, ask);
+        }
         let begin = offset(ask.skip, self.len());
         let end = begin.saturating_add(ask.text as usize).min(self.len());
         Sample::Bytes { start: self[begin..end].to_vec(), len: self.len() as u64 }
@@ -117,20 +161,36 @@ impl Describe for [u8] {
 
 /// The callback seeks directly to an index. None ends the page without probing further.
 /// Pass no length when counting would run a query.
-pub fn sample_list(ask: Ask, ty: &str, move len: Option<u64>,
-    move mut at: impl FnMut(u64, &Ask) -> Option<Sample>) -> Sample {
+pub fn sample_list(
+    ask: Ask,
+    ty: &str,
+    move len: Option<u64>,
+    move mut at: impl FnMut(u64, &Ask) -> Option<Sample>,
+) -> Sample {
     if let Some(step) = ask.path.first() {
-        let Step::Item(index) = step else { return Sample::InvalidStep; };
-        if len.is_some_and(|n| index >= n) { return Sample::InvalidStep; }
+        let Step::Item(index) = step else {
+            return Sample::InvalidStep;
+        };
+        if len.is_some_and(|n| index >= n) {
+            return Sample::InvalidStep;
+        }
         return at(index, &ask.tail()).unwrap_or(Sample::InvalidStep);
     }
-    if let Some(stop) = ask.stop(ty) { return stop; }
+    if let Some(stop) = ask.stop(ty) {
+        return stop;
+    }
     let child = ask.child();
     let mut items = Vec::new();
     for i in 0..ask.items {
-        let Some(index) = ask.skip.checked_add(i as u64) else { break; };
-        if len.is_some_and(|n| index >= n) { break; }
-        let Some(item) = at(index, &child) else { break; };
+        let Some(index) = ask.skip.checked_add(i as u64) else {
+            break;
+        };
+        if len.is_some_and(|n| index >= n) {
+            break;
+        }
+        let Some(item) = at(index, &child) else {
+            break;
+        };
         items.push(move item);
     }
     Sample::List { items, len }
@@ -143,36 +203,52 @@ fn indexed<T: Describe>(values: &[T], ask: Ask) -> Sample {
 }
 
 impl<T: Describe> Describe for [T] {
-    default fn describe(self, ask: Ask) -> Sample { indexed(&self, ask) }
+    default fn describe(self, ask: Ask) -> Sample {
+        indexed(&self, ask)
+    }
 }
 
 impl<T: Describe, const N: usize> Describe for [T; N] {
-    fn describe(self, ask: Ask) -> Sample { self.as_slice().describe(ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        self.as_slice().describe(ask)
+    }
 }
 
 impl<T: Describe> Describe for Vec<T> {
-    fn describe(self, ask: Ask) -> Sample { self.as_slice().describe(ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        self.as_slice().describe(ask)
+    }
 }
 
 impl<T: Describe + ?Sized> Describe for &T {
-    fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        (*self).describe(ask)
+    }
 }
 
 impl<T: Describe + ?Sized> Describe for &mut T {
-    fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        (*self).describe(ask)
+    }
 }
 
 impl<T: Describe + ?Sized> Describe for Box<T> {
-    fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        (*self).describe(ask)
+    }
 }
 
 // Keep specialization on one axis at a time. An explicit Describe always wins.
 impl<T: core::marker::PointeeSized> Describe for T {
-    default fn describe(self, ask: Ask) -> Sample { opaque(ask, "opaque") }
+    default fn describe(self, ask: Ask) -> Sample {
+        opaque(ask, "opaque")
+    }
 }
 
 impl<T> Describe for T {
-    default fn describe(self, ask: Ask) -> Sample { self.structure(ask) }
+    default fn describe(self, ask: Ask) -> Sample {
+        self.structure(ask)
+    }
 }
 
 trait Structure {
@@ -180,7 +256,9 @@ trait Structure {
 }
 
 impl<T> Structure for T {
-    default fn structure(self, ask: Ask) -> Sample { self.enumeration(ask) }
+    default fn structure(self, ask: Ask) -> Sample {
+        self.enumeration(ask)
+    }
 }
 
 trait Enumeration {
@@ -193,15 +271,19 @@ impl<T> Enumeration for T {
         // A sealed struct has no Struct witness. Read only its field count.
         let hidden = const {
             let id = core::mem::type_info::of::<T>();
-            if let core::mem::type_info::TypeKind::Struct = &id.info().kind {
-                Some(id.fields(0))
-            } else { None }
+            if let core::mem::type_info::TypeKind::Struct = &id.info().kind { Some(id.fields(0)) } else { None }
         };
         if let Some(count) = hidden {
-            if !ask.path.is_empty() { return Sample::InvalidStep; }
-            if let Some(stop) = ask.stop(name) { return stop; }
+            if !ask.path.is_empty() {
+                return Sample::InvalidStep;
+            }
+            if let Some(stop) = ask.stop(name) {
+                return stop;
+            }
             return Sample::Record {
-                name: name.to_string(), variant: None, fields: Vec::new(),
+                name: name.to_string(),
+                variant: None,
+                fields: Vec::new(),
                 private: u32::try_from(count).unwrap_or(u32::MAX),
             };
         }
@@ -212,7 +294,9 @@ impl<T> Enumeration for T {
 fn member<T: core::marker::PointeeSized>(mut out: Vec<Field>, ask: Ask, name: &str, value: &T) -> Option<Sample> {
     if let Some(step) = ask.path.first() {
         if let Step::Field(key) = step {
-            if key.as_str() == name { return Some(Describe::describe(value, ask.tail())); }
+            if key.as_str() == name {
+                return Some(Describe::describe(value, ask.tail()));
+            }
         }
     } else {
         out.push(Field { name: name.to_string(), value: Describe::describe(value, ask.child()) });
@@ -223,13 +307,19 @@ fn member<T: core::marker::PointeeSized>(mut out: Vec<Field>, ask: Ask, name: &s
 impl<T: core::reflect::Struct> Structure for T {
     fn structure(self, ask: Ask) -> Sample {
         let name = label::<T>();
-        if let Some(stop) = ask.stop(name) { return stop; }
+        if let Some(stop) = ask.stop(name) {
+            return stop;
+        }
         let mut out = Vec::new();
         inline for f in fields::<T>() {
             let item = &self.[f];
-            if let Some(value) = member(mut out, ask, f.name, item) { return value; }
+            if let Some(value) = member(mut out, ask, f.name, item) {
+                return value;
+            }
         }
-        if !ask.path.is_empty() { return Sample::InvalidStep; }
+        if !ask.path.is_empty() {
+            return Sample::InvalidStep;
+        }
         Sample::Record { name: name.to_string(), variant: None, fields: out, private: 0 }
     }
 }
@@ -237,16 +327,25 @@ impl<T: core::reflect::Struct> Structure for T {
 impl<T: core::reflect::Enum> Enumeration for T {
     fn enumeration(self, ask: Ask) -> Sample {
         let name = label::<T>();
-        if let Some(stop) = ask.stop(name) { return stop; }
+        if let Some(stop) = ask.stop(name) {
+            return stop;
+        }
         inline for v in &self {
             let payload = v.payload;
             let mut out = Vec::new();
             inline for f in payload {
-                if let Some(value) = member(mut out, ask, f.name, f) { return value; }
+                if let Some(value) = member(mut out, ask, f.name, f) {
+                    return value;
+                }
             }
-            if !ask.path.is_empty() { return Sample::InvalidStep; }
+            if !ask.path.is_empty() {
+                return Sample::InvalidStep;
+            }
             return Sample::Record {
-                name: name.to_string(), variant: Some(v.name.to_string()), fields: out, private: 0,
+                name: name.to_string(),
+                variant: Some(v.name.to_string()),
+                fields: out,
+                private: 0,
             };
         }
         Sample::InvalidStep
@@ -254,7 +353,9 @@ impl<T: core::reflect::Enum> Enumeration for T {
 }
 
 impl<T: Describe + ?Sized> Describe for alloc::rc::Rc<T> {
-    fn describe(self, ask: Ask) -> Sample { (*self).describe(ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        (*self).describe(ask)
+    }
 }
 
 // A busy cell, like a lock or channel with hidden fields, needs no wait.
@@ -268,20 +369,33 @@ impl<T: Describe> Describe for core::cell::RefCell<T> {
 }
 
 impl<T> Describe for core::cell::Cell<T> {
-    fn describe(self, ask: Ask) -> Sample { opaque(ask, label::<Self>()) }
+    fn describe(self, ask: Ask) -> Sample {
+        opaque(ask, label::<Self>())
+    }
 }
 
 fn entry<K: Describe, V: Describe>(key: &K, value: &V, ask: Ask) -> Sample {
-    if let Some(stop) = ask.stop("Entry") { return stop; }
+    if let Some(stop) = ask.stop("Entry") {
+        return stop;
+    }
     let mut fields = Vec::new();
-    if let Some(hit) = member(mut fields, ask, "key", key) { return hit; }
-    if let Some(hit) = member(mut fields, ask, "value", value) { return hit; }
-    if !ask.path.is_empty() { return Sample::InvalidStep; }
+    if let Some(hit) = member(mut fields, ask, "key", key) {
+        return hit;
+    }
+    if let Some(hit) = member(mut fields, ask, "value", value) {
+        return hit;
+    }
+    if !ask.path.is_empty() {
+        return Sample::InvalidStep;
+    }
     Sample::Record { name: "Entry".to_string(), variant: None, fields, private: 0 }
 }
 
 pub(crate) fn entries<'a, K: Describe + 'a, V: Describe + 'a>(
-    ask: Ask, name: &str, len: usize, move mut pairs: impl Iterator<Item = (&'a K, &'a V)>,
+    ask: Ask,
+    name: &str,
+    len: usize,
+    move mut pairs: impl Iterator<Item = (&'a K, &'a V)>,
 ) -> Sample {
     // Map iterators can seek only forward. Skip once, without describing skipped entries.
     let mut next = 0;

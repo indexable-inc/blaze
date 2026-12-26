@@ -147,16 +147,10 @@ impl<'f, T> FrameTable<'f, T> {
         let [a, b, c, d, ..] = self.frame.id.to_le_bytes();
         let frame = u32::from_le_bytes([a, b, c, d]);
         match error {
-            None | Some(MemError::Exhausted { .. }) => TableRefused::Full {
-                tag: self.rows.tag(),
-                frame,
-                asked,
-                peak: self.peak(),
-                reserve: self.reserve(),
-            },
-            Some(error) => {
-                TableRefused::Memory { frame, asked, peak: self.peak(), error }
+            None | Some(MemError::Exhausted { .. }) => {
+                TableRefused::Full { tag: self.rows.tag(), frame, asked, peak: self.peak(), reserve: self.reserve() }
             }
+            Some(error) => TableRefused::Memory { frame, asked, peak: self.peak(), error },
         }
     }
 

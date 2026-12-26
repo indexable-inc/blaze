@@ -4,11 +4,7 @@
 //! `pread` directly into a caller's `blaze_own::Vec<u8, A>`.
 
 use core::{alloc::Allocator, mem::MaybeUninit};
-use std::{
-    fs::File,
-    io,
-    path::Path,
-};
+use std::{fs::File, io, path::Path};
 
 #[cfg(unix)]
 use blaze_own::Share as _;
@@ -63,7 +59,10 @@ fn open_dir_fd(path: &Path) -> io::Result<OwnedFd> {
         loop {
             match sys_io::open(SysPath::new(cpath), flags, 0) {
                 Ok(fd) => {
-                    #[expect(unsafe_code, reason = "transferring sole ownership of freshly opened directory fd from blaze-sys")]
+                    #[expect(
+                        unsafe_code,
+                        reason = "transferring sole ownership of freshly opened directory fd from blaze-sys"
+                    )]
                     // SAFETY: `sys_io::open` returned a freshly opened descriptor owned exclusively by `fd`.
                     return Ok(unsafe { OwnedFd::from_raw_fd(fd.into_raw()) });
                 }
@@ -300,11 +299,7 @@ fn open_beneath(root_dir: &RootDir, root: &Path, rel: &FileName, leaf: Leaf) -> 
 /// one `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`. Every answer but `EINTR` is the
 /// error, `ENOSYS` and `EPERM` too: the route was chosen from the facts before the call.
 #[cfg(target_os = "linux")]
-fn openat2_beneath(
-    base_fd: BorrowedFd<'_>,
-    rel: &FileName,
-    flags: blaze_sys::linux::OpenFlags,
-) -> io::Result<OwnedFd> {
+fn openat2_beneath(base_fd: BorrowedFd<'_>, rel: &FileName, flags: blaze_sys::linux::OpenFlags) -> io::Result<OwnedFd> {
     use blaze_sys::{
         Errno,
         linux::{OpenFlags, OpenHow, Resolve},
@@ -313,13 +308,13 @@ fn openat2_beneath(
     super::with_c_path(Path::new(rel.as_str()), |cpath| {
         let mut interrupted = 0;
         loop {
-            let opened = blaze_sys::linux::openat2(
-                blaze_sys::Fd::new(base_fd.as_raw_fd()),
-                blaze_sys::Path::new(cpath),
-                &how,
-            );
+            let opened =
+                blaze_sys::linux::openat2(blaze_sys::Fd::new(base_fd.as_raw_fd()), blaze_sys::Path::new(cpath), &how);
             match opened {
-                #[expect(unsafe_code, reason = "a freshly opened kernel file descriptor, handed from blaze-sys's owner")]
+                #[expect(
+                    unsafe_code,
+                    reason = "a freshly opened kernel file descriptor, handed from blaze-sys's owner"
+                )]
                 // SAFETY: the call opened it for this caller alone; owned once from here.
                 Ok(fd) => return Ok(unsafe { OwnedFd::from_raw_fd(fd.into_raw()) }),
                 Err(Errno::Intr) if interrupted < INTERRUPTS_MOST => {
@@ -404,8 +399,7 @@ pub(crate) fn read_at_uninit(file: &File, into: &mut [MaybeUninit<u8>], at: u64)
         return Ok(0);
     }
     let count = into.len().min(usize::try_from(i32::MAX).unwrap_or(usize::MAX));
-    off_t::try_from(at)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset exceeds off_t"))?;
+    off_t::try_from(at).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset exceeds off_t"))?;
     let mut interrupted = 0;
     loop {
         let dst = into.get_mut(..count).ok_or_else(|| io::Error::other("short pread buffer"))?;
@@ -448,9 +442,7 @@ pub(crate) fn read_open_into_vec<A: Allocator>(file: &File, into: &mut blaze_own
         return Ok(LentRead::NoRoom { len: stated });
     }
     let start = into.len();
-    let outcome = super::read_stated(stated, into.spare_capacity_mut(), |dst, at| {
-        read_at_uninit(file, dst, at)
-    })?;
+    let outcome = super::read_stated(stated, into.spare_capacity_mut(), |dst, at| read_at_uninit(file, dst, at))?;
     if matches!(outcome, LentRead::Read { .. }) {
         // SAFETY: try_reserve guaranteed start + asked fits. Read proves pread
         // initialized exactly the first asked - 1 spare bytes before EOF.
@@ -508,7 +500,10 @@ pub(crate) fn read_confined_into_vec<A: Allocator>(
     };
     let filled = super::read_spare_at(&file, spare, at)?;
     // SAFETY: each read initialized its returned prefix of the remaining reserved bytes.
-    #[expect(unsafe_code, reason = "pread initialized exactly `filled` bytes at `start..start + filled` within reserved capacity")]
+    #[expect(
+        unsafe_code,
+        reason = "pread initialized exactly `filled` bytes at `start..start + filled` within reserved capacity"
+    )]
     unsafe {
         into.set_len(start + filled);
     }
@@ -552,9 +547,9 @@ fn for_each_entry(
             if bytes == b"." || bytes == b".." {
                 continue;
             }
-            let name = cbuf.get_mut(..=bytes.len()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "directory entry name exceeds NAME_MAX")
-            })?;
+            let name = cbuf
+                .get_mut(..=bytes.len())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "directory entry name exceeds NAME_MAX"))?;
             let (nul, payload) = name.split_last_mut().ok_or_else(|| io::Error::other("missing NUL slot"))?;
             payload.copy_from_slice(bytes);
             *nul = 0;
@@ -594,9 +589,7 @@ fn for_each_entry(
     let base = layout.as_ptr();
     #[expect(unsafe_code, reason = "checking the Darwin dirent layout without reading it")]
     // SAFETY: both pointers are in the same allocation. No field is read or referenced.
-    let offset = unsafe {
-        core::ptr::addr_of!((*base).d_name).cast::<u8>().offset_from(base.cast::<u8>())
-    };
+    let offset = unsafe { core::ptr::addr_of!((*base).d_name).cast::<u8>().offset_from(base.cast::<u8>()) };
     if offset != 21 {
         return Err(io::Error::other("unexpected Darwin dirent name offset"));
     }
@@ -808,9 +801,9 @@ fn confined_operations_refuse_unprotected_path_lookup() {
 mod tests {
     use std::io;
 
+    use super::{BeneathRoute, Openat2Fact, WalkWhy, beneath_route, choose_route, refused};
     use crate::FileName;
     use crate::{ok, some};
-    use super::{BeneathRoute, Openat2Fact, WalkWhy, beneath_route, choose_route, refused};
 
     /// The route is decided from the stated fact of `openat2`, never from a failed open:
     /// `openat2` where it is present and allowed, the walk where it is absent (`ENOSYS`) or
@@ -874,8 +867,8 @@ mod tests {
     /// skips `.` and `..`, and returns entries sorted by name.
     #[test]
     fn entries_confined_matches_lstat_for_files_dirs_and_symlinks() {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         use crate::{DirName, Stamp};
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
         let root = crate::temp::TempDir::for_test("blaze-beneath-entries-");
         let sub = root.join("sub");

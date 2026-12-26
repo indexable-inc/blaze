@@ -44,7 +44,12 @@ pub(super) const FLOAT_RANGE: &str = "a float-to-integer conversion outside its 
 /// A scalar operation or one vector lane. Strict overflow traps are a simulator
 /// option, never part of the reference semantics.
 pub(super) fn integer<A: Allocator>(
-    inst: usize, op: Op, flags: Flags, a: u128, b: Option<u128>, width: u32,
+    inst: usize,
+    op: Op,
+    flags: Flags,
+    a: u128,
+    b: Option<u128>,
+    width: u32,
 ) -> Result<Result<u128, Outcome<A>>, EvalError> {
     let value = match b {
         Some(b) => int_bin(op, flags, a, b, width, false),
@@ -67,10 +72,11 @@ pub(super) fn integer<A: Allocator>(
                 UbKind::ZeroViolation => "zero operand with `nonzero`",
                 UbKind::ShiftOutOfRange => "shift outside its promised range",
                 UbKind::DisjointViolation => "overlapping bits with `disjoint`",
-                UbKind::DanglingPointer | UbKind::Uninitialized | UbKind::PoisonedByte
-                | UbKind::OutOfBoundsPtrAdd | UbKind::FloatToIntOutOfRange | UbKind::OverlappingMemcpy
-                | UbKind::OverlappingSliceAlias | UbKind::AssumedFalse | UbKind::MisalignedAccess
-                | UbKind::ReadonlyWrite | UbKind::Unreachable => return Err(unsupported("a noninteger promise")),
+                UbKind::DanglingPointer | UbKind::Uninitialized | UbKind::PoisonedByte | UbKind::OutOfBoundsPtrAdd
+                | UbKind::FloatToIntOutOfRange | UbKind::OverlappingMemcpy | UbKind::OverlappingSliceAlias
+                | UbKind::AssumedFalse | UbKind::MisalignedAccess | UbKind::ReadonlyWrite | UbKind::Unreachable => {
+                    return Err(unsupported("a noninteger promise"))
+                }
             };
             Outcome::Undefined { inst, why }
         }
@@ -92,14 +98,28 @@ pub(super) fn unmodelled(op: Op, flags: Flags) -> Option<&'static str> {
     let modelled = match op.call_kind() {
         // Div and Rem share their tables across signed and unsigned ops.
         // The MIN / -1 overflow promise is vacuous for unsigned operations.
-        CallKind::None if matches!(
-            op.info().flags,
-            FlagClass::Wrap | FlagClass::Neg | FlagClass::Div | FlagClass::Rem | FlagClass::Or
-            | FlagClass::Shl | FlagClass::Shr | FlagClass::Count | FlagClass::Cvt
-        ) => op.info().flags.of_kind(FlagKind::Promise),
+        CallKind::None
+            if matches!(
+                op.info().flags,
+                FlagClass::Wrap
+                    | FlagClass::Neg
+                    | FlagClass::Div
+                    | FlagClass::Rem
+                    | FlagClass::Or
+                    | FlagClass::Shl
+                    | FlagClass::Shr
+                    | FlagClass::Count
+                    | FlagClass::Cvt
+            ) =>
+        {
+            op.info().flags.of_kind(FlagKind::Promise)
+        }
         CallKind::None if matches!(op, Op::PtrAdd | Op::Load | Op::Store) => Flags::INBOUNDS,
-        CallKind::DirectCall | CallKind::IndirectCall | CallKind::DirectInvoke
-        | CallKind::DirectTailCall | CallKind::IndirectTailCall => Flags::PURE,
+        CallKind::DirectCall
+        | CallKind::IndirectCall
+        | CallKind::DirectInvoke
+        | CallKind::DirectTailCall
+        | CallKind::IndirectTailCall => Flags::PURE,
         CallKind::None | CallKind::IndirectInvoke => Flags::NONE,
     };
     (flags.without(modelled) != Flags::NONE).then_some("an instruction with flags")

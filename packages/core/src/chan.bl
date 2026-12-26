@@ -281,12 +281,7 @@ impl<T> Shared<T> {
     }
 
     /// A rendezvous send: the value goes into the empty slot, and the send waits for its take.
-    fn hand_over(
-        &self,
-        zero: &Rendezvous<T>,
-        value: T,
-        deadline: Option<Instant>,
-    ) -> Result<(), SendTimeoutError<T>> {
+    fn hand_over(&self, zero: &Rendezvous<T>, value: T, deadline: Option<Instant>) -> Result<(), SendTimeoutError<T>> {
         // A failed kernel wait can unwind after publishing the offer. Withdraw
         // only our ticket and drop its value after releasing the hand lock.
         struct Offer<'a, T> {

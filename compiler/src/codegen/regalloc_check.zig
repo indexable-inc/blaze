@@ -816,13 +816,31 @@ pub fn For(comptime Isa: type) type {
             return if (offset >> 24 != 0) offset else null;
         }
 
-        /// SSE2 widens with a zero vector and counts bits with broadcast masks.
+        /// SSE2 widens with a zero vector and counts bits or masks byte shifts with broadcast masks.
         /// Neither can supply an address or stand in for a missing vector load.
         fn reductionConstant(c: *const Self, r: u8, bits: u64) bool {
             if (!c.in.abi.x86 or r < FP or r >= FLAGS or !c.inlineCall(c.first)) return false;
-            return switch (ssa.VectorOp.decode(c.aux[c.first]) orelse return false) {
+            const op = ssa.VectorOp.decode(c.aux[c.first]) orelse return false;
+            return switch (op) {
                 .sum, .vsum_u8x16, .vsum_u32x4 => bits == 0,
                 .vpopcnt128, .vcnt128 => bits == 0 or bits == 0x5555_5555 or bits == 0x3333_3333 or bits == 0x0f0f_0f0f,
+                .vshli, .vshri, .vroli => if (ssa.VectorOp.turn(c.aux[c.first])) |t| blk: {
+                    if (t.width != 8) break :blk false;
+                    const lane: u8 = if (op == .vshri)
+                        @as(u8, 0xff) >> @intCast(t.by)
+                    else
+                        @truncate(@as(u16, 0xff) << @intCast(t.by));
+                    break :blk bits == @as(u32, lane) * 0x0101_0101;
+                } else false,
+                .vsari => if (ssa.VectorOp.turn(c.aux[c.first])) |t|
+                    t.width == 8 and t.by == 7 and bits == 0
+                else
+                    false,
+                .vshl_u8x16 => bits == 0xf0f0_f0f0 or bits == 0xfcfc_fcfc or bits == 0xfefe_fefe,
+                .vshr_u8x16 => bits == 0x0f0f_0f0f or bits == 0x3f3f_3f3f or bits == 0x7f7f_7f7f,
+                .vshl_u32x4, .vshr_u32x4, .vshr_i32x4 => bits == 31,
+                .vshl_u64x2, .vshr_u64x2 => bits == 63,
+                .tbl => bits == 0 or bits == 0x7070_7070 or (bits <= 0x0f0f_0f0f and bits % 0x0101_0101 == 0),
                 else => false,
             };
         }
@@ -1128,7 +1146,7 @@ pub fn For(comptime Isa: type) type {
                 .move => {
                     var val = if (s.a >= FP and s.a < FLAGS and c.ops[c.first] == .memchr)
                         c.temp(0, 0)
-                    else if (s.rd < FP and c.holdsSlot(s.a))
+                    else if (c.holdsSlot(s.a))
                         c.temp(try c.read(s.a), 0)
                     else if (s.rd < FP)
                         c.word(s.a, 0) orelse try c.settled(s.a)
@@ -1935,6 +1953,14 @@ pub fn For(comptime Isa: type) type {
                 .atomic_fence => return if (c.aux[first] != @as(u32, @bitCast(ssa.Barrier{ .kind = .compiler })))
                     c.fail(.operand_not_read, NONE, first, .junk),
                 .copy, .reinterpret, .jump, .branch, .unwind, .caught => {},
+                .shl, .lsr, .asr, .ror => if (!(c.ops[c.rhs[first]] == .const_u64 and
+                    c.in.f.constValueAt(c.rhs[first]) &
+                        (if (c.in.f.insts.items(.ty)[first] == .u16) @as(u64, 15) else 63) == 0))
+                {
+                    if (last != first + 1) return c.fail(.operand_not_read, NONE, first, .junk);
+                    c.deferred[first] = true;
+                    return;
+                },
                 else => {
                     // A private broadcast may fold into the product. Defer the
                     // freshly allocated slot so any ordinary use still fails.
@@ -2149,12 +2175,16 @@ pub fn For(comptime Isa: type) type {
             var written: u28 = 0;
             if (c.in.vectors.len != 0) {
                 for (c.ids[0..c.n], 0..) |v, k| {
-                    if (c.in.vectors[v] == 0 or !c.fills(v)) continue;
+                    if (c.in.vectors[v] == 0) continue;
+                    const bit = @as(u28, 1) << @intCast(k);
+                    const required = c.filledDeps(v, bit) orelse continue;
                     const r = FP + @as(u8, c.in.vectors[v]);
                     const cell = c.s.regs[r];
-                    if (cell.tag != .temp or cell.val < c.begin * 2) continue;
+                    if (cell.tag != .temp or cell.val < c.begin * 2 or cell.deps & required != required) {
+                        return c.fail(.result_not_in_home, r, v, cell);
+                    }
                     c.write(r, .{ .tag = .object, .val = v });
-                    written |= @as(u28, 1) << @intCast(k);
+                    written |= bit;
                 }
             }
 
@@ -2233,21 +2263,31 @@ pub fn For(comptime Isa: type) type {
             return true;
         }
 
-        /// Whether a vector operation of the group writes slot `v`. Its register may be that of an operand.
-        fn fills(c: *const Self, v: u32) bool {
-            return for (c.first..c.last) |i| {
+        /// The input dependencies required in a promoted vector slot `v` written by this group, or null if none.
+        fn filledDeps(c: *const Self, v: u32, dst_bit: u28) ?u28 {
+            var found = false;
+            var required: u28 = 0;
+            for (c.first..c.last) |i| {
                 if (!c.inlineCall(@intCast(i))) continue;
                 const op = c.vectorOp(@intCast(i)) orelse continue;
                 const args = c.in.f.callArgsOf(@intCast(i));
-                if ((op.vectorResult() or op == .vstore128) and args[args.len - 1] == v) break true;
-            } else false;
+                if (!(op.vectorResult() or op == .vstore128) or args[args.len - 1] != v) continue;
+                found = true;
+                var deps = c.group_deps[i] & ~c.const_leaves;
+                const also_read = op.updates() or for (args[0 .. args.len - 1]) |arg| {
+                    if (arg == v) break true;
+                } else false;
+                if (!also_read) deps &= ~dst_bit;
+                required = deps;
+            }
+            return if (found) required else null;
         }
 
         /// The source and the destination of a vector copy whose slots share a register.
         fn copied(c: *const Self) ?[2]u32 {
             if (c.in.vectors.len == 0 or c.ops[c.first] != .vector) return null;
             const op = ssa.VectorOp.decode(c.aux[c.first]) orelse return null;
-            if (op != .vload128 and op != .vstore128) return null;
+            if (op != .load and op != .vload128 and op != .vstore128) return null;
             const args = c.in.f.callArgsOf(c.first);
             const r = c.in.vectors[args[0]];
             return if (r != 0 and r == c.in.vectors[args[1]]) .{ args[0], args[1] } else null;

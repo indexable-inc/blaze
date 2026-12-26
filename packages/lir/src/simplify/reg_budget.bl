@@ -84,11 +84,7 @@ pub const fn op_latency_cycles(op: Op) -> u32 {
 
 /// Estimates register pressure using SSA intervals in reverse postorder. A single
 /// interval per value may span holes where the value is dead on another path.
-pub fn plan_ssa_regalloc<A: Allocator + Copy>(
-    view: View<'_>,
-    budget: RegBudget,
-    alloc: A,
-) -> SsaRegPlan {
+pub fn plan_ssa_regalloc<A: Allocator + Copy>(view: View<'_>, budget: RegBudget, alloc: A) -> SsaRegPlan {
     let len = view.len();
     let blocks = view.blocks();
     if len == 0 || blocks == 0 {
@@ -263,8 +259,7 @@ pub fn visit_opportunistic_inline_sites<A: Allocator + Copy>(
                 24
             };
             let allowed = (base_budget.saturating_mul(pressure_scale_pct) / 100).max(8);
-            let speculative_devirt =
-                matches!(op, Op::CallIndirect | Op::InvokeIndirect) && (depth > 0 || pgo_w >= 16);
+            let speculative_devirt = matches!(op, Op::CallIndirect | Op::InvokeIndirect) && (depth > 0 || pgo_w >= 16);
 
             visit(OpportunisticInlineSite {
                 call_inst: usize_u32(inst),
@@ -397,15 +392,9 @@ block2 normal:
     fn plan_ssa_regalloc_matches_reference_oracle_on_overlapping_and_nested_loops() {
         let alloc = TestHeap;
         let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::F64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::F64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
-        let [entry, outer, mid, inner, tail, exit] =
-            [(); 6].map(|_| b.create_block(BlockKind::Normal));
+        let [entry, outer, mid, inner, tail, exit] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
 
         b.begin(entry);
         let n = b.param(Ty::I64);

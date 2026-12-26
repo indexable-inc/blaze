@@ -17,8 +17,7 @@ use crate::fold::{ends, folded_multiply, halves, take_block};
 const MULTIPLE: u64 = 6_364_136_223_846_793_005;
 const ROTATE: u32 = 23;
 /// Digits of pi that the crate mixes into the seeds a caller gives.
-const PI: [u64; 4] =
-    [0x4528_21e6_38d0_1377, 0xbe54_66cf_34e9_0c6c, 0xc0ac_29b7_c97c_50dd, 0x3f84_d5b5_b547_0917];
+const PI: [u64; 4] = [0x4528_21e6_38d0_1377, 0xbe54_66cf_34e9_0c6c, 0xc0ac_29b7_c97c_50dd, 0x3f84_d5b5_b547_0917];
 
 /// `ahash::RandomState::with_seeds`: makes an [`AHasher`] for each value.
 #[derive(Clone, Copy, Debug)]
@@ -91,11 +90,15 @@ impl Hasher for AHasher {
                 self.block(last);
             }
             let mut rest = bytes;
-            while rest.len() > 16 && let Some((block, after)) = take_block::<16>(rest) {
+            while rest.len() > 16
+                && let Some((block, after)) = take_block::<16>(rest)
+            {
                 self.block(block);
                 rest = after;
             }
-        } else if bytes.len() > 8 && let Some((first, last)) = ends::<8>(bytes) {
+        } else if bytes.len() > 8
+            && let Some((first, last)) = ends::<8>(bytes)
+        {
             self.pair(u64::from_le_bytes(first), u64::from_le_bytes(last));
         } else if let Some((first, last)) = ends::<4>(bytes) {
             self.pair(u64::from(u32::from_le_bytes(first)), u64::from(u32::from_le_bytes(last)));

@@ -343,14 +343,7 @@ impl Tlas {
     /// Executes on CPU via [`Tlas::trace`] and lowers directly to Apple Silicon hardware
     /// `metal::raytracing::intersector<triangle_data, instancing>` on GPU.
     #[inline]
-    pub fn trace_closest(
-        &self,
-        origin: Vec3,
-        dir: Vec3,
-        t_min: f32,
-        t_max: f32,
-        mask: u32,
-    ) -> RtHit {
+    pub fn trace_closest(&self, origin: Vec3, dir: Vec3, t_min: f32, t_max: f32, mask: u32) -> RtHit {
         match self.trace(Ray { origin, tmin: t_min, dir, tmax: t_max }, mask) {
             Some(h) => RtHit {
                 hit: 1,
@@ -359,13 +352,7 @@ impl Tlas {
                 primitive_id: h.primitive_index,
                 bary: h.barycentrics,
             },
-            None => RtHit {
-                hit: 0,
-                t: t_max,
-                instance_id: 0,
-                primitive_id: 0,
-                bary: vec2(0.0, 0.0),
-            },
+            None => RtHit { hit: 0, t: t_max, instance_id: 0, primitive_id: 0, bary: vec2(0.0, 0.0) },
         }
     }
 
@@ -374,14 +361,7 @@ impl Tlas {
     /// Executes on CPU via [`Tlas::occluded`] and lowers directly to hardware
     /// `accept_any_intersection(true)` on GPU.
     #[inline]
-    pub fn trace_occluded(
-        &self,
-        origin: Vec3,
-        dir: Vec3,
-        t_min: f32,
-        t_max: f32,
-        mask: u32,
-    ) -> bool {
+    pub fn trace_occluded(&self, origin: Vec3, dir: Vec3, t_min: f32, t_max: f32, mask: u32) -> bool {
         self.occluded(Ray { origin, tmin: t_min, dir, tmax: t_max }, mask)
     }
 
@@ -579,7 +559,8 @@ impl<'a> RayQuery<'a> {
             primitive_index,
             tmin,
             tmax,
-        }) = self.pending {
+        }) = self.pending
+        {
             if self.phase == Traversal::Done || !t.is_finite() || t < tmin || t > tmax || t > self.tmax() {
                 return;
             }
@@ -606,13 +587,7 @@ impl<'a> RayQuery<'a> {
 }
 
 /// Möller–Trumbore ray-triangle intersection returning `(t, barycentrics(u, v), front_face)`.
-fn intersect_triangle(
-    origin: Vec3,
-    dir: Vec3,
-    tmin: f32,
-    tmax: f32,
-    tri: &Triangle,
-) -> Option<(f32, Vec2, bool)> {
+fn intersect_triangle(origin: Vec3, dir: Vec3, tmin: f32, tmax: f32, tri: &Triangle) -> Option<(f32, Vec2, bool)> {
     const EPS: f32 = 1e-8;
     let e1 = tri.v1 - tri.v0;
     let e2 = tri.v2 - tri.v0;
@@ -641,13 +616,7 @@ fn intersect_triangle(
 }
 
 /// Slab ray-AABB intersection returning `(t_enter, t_exit)` clamped to `[tmin, tmax]`.
-fn intersect_aabb(
-    origin: Vec3,
-    dir: Vec3,
-    mut tmin: f32,
-    mut tmax: f32,
-    aabb: &ProceduralAabb,
-) -> Option<(f32, f32)> {
+fn intersect_aabb(origin: Vec3, dir: Vec3, mut tmin: f32, mut tmax: f32, aabb: &ProceduralAabb) -> Option<(f32, f32)> {
     let axes = [
         (origin.x, dir.x, aabb.min.x, aabb.max.x),
         (origin.y, dir.y, aabb.min.y, aabb.max.y),

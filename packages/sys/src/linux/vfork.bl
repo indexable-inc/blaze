@@ -200,8 +200,14 @@ unsafe extern "C" fn launch<T>(frame: *const u8) -> i32 {
 /// shared-memory contract above and the kernel must have an exclusive pidfd slot.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
-#[blaze::limit(alloc, trusted = "raw vfork/clone system call trampoline: kernel runs on its own stack and invokes the caller-provided noalloc child entry")]
-#[blaze::limit(panic, trusted = "raw vfork/clone system call trampoline: returns a register value to parent or exits child via exit_group, never panicking")]
+#[blaze::limit(
+    alloc,
+    trusted = "raw vfork/clone system call trampoline: kernel runs on its own stack and invokes the caller-provided noalloc child entry"
+)]
+#[blaze::limit(
+    panic,
+    trusted = "raw vfork/clone system call trampoline: returns a register value to parent or exits child via exit_group, never panicking"
+)]
 unsafe extern "C" fn vfork_call(_a0: usize, _a1: usize, _a2: usize, _a3: usize, _a4: usize, _nr: usize) -> usize {
     // SAFETY: the parent path clobbers only SysV caller-saved registers. The child
     // calls the shim from the supplied aligned rsp and cannot return to the parent.
@@ -233,8 +239,14 @@ unsafe extern "C" fn vfork_call(_a0: usize, _a1: usize, _a2: usize, _a3: usize, 
 /// and CLONE_VM | CLONE_VFORK lifetime documented by start_on_stack.
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
-#[blaze::limit(alloc, trusted = "raw vfork/clone system call trampoline: kernel runs on its own stack and invokes the caller-provided noalloc child entry")]
-#[blaze::limit(panic, trusted = "raw vfork/clone system call trampoline: returns a register value to parent or exits child via exit_group, never panicking")]
+#[blaze::limit(
+    alloc,
+    trusted = "raw vfork/clone system call trampoline: kernel runs on its own stack and invokes the caller-provided noalloc child entry"
+)]
+#[blaze::limit(
+    panic,
+    trusted = "raw vfork/clone system call trampoline: returns a register value to parent or exits child via exit_group, never panicking"
+)]
 unsafe extern "C" fn vfork_call(_a0: usize, _a1: usize, _a2: usize, _a3: usize, _a4: usize, _nr: usize) -> usize {
     // SAFETY: the parent retains its link register and callee-saved registers.
     // The child calls the shim with aligned sp and exits without using parent frames.
@@ -292,7 +304,8 @@ pub unsafe fn start_on_stack<T>(
     // It grows down from its end, which both ABIs want on 16 bytes; `FRAME` bytes below that
     // end are the trampoline's words, and the child's `sp` is their start.
     let end = base.addr().checked_add(len).ok_or(StartFailed::StackTooSmall { len })?;
-    let stack_size = len.checked_sub(end & 15)
+    let stack_size = len
+        .checked_sub(end & 15)
         .and_then(|aligned| aligned.checked_sub(FRAME))
         .ok_or(StartFailed::StackTooSmall { len })?;
     let sp = base.wrapping_add(stack_size);
@@ -326,14 +339,7 @@ pub unsafe fn start_on_stack<T>(
             // with CLONE_VFORK this thread waits until it no longer uses `stack`, `arg` or
             // `args`. The caller keeps `entry`'s contract.
             unsafe {
-                vfork_call(
-                    core::ptr::addr_of!(args).expose_provenance(),
-                    size_of::<CloneArgs>(),
-                    0,
-                    0,
-                    0,
-                    nr::CLONE3,
-                )
+                vfork_call(core::ptr::addr_of!(args).expose_provenance(), size_of::<CloneArgs>(), 0, 0, 0, nr::CLONE3)
             }
         }
         StartProcess::Clone => {
@@ -376,16 +382,16 @@ mod tests {
     use core::mem::MaybeUninit;
     use std::vec::Vec;
 
-    use crate::test_support::ok;
     use super::{ChildEntry, MIN_STACK, StartFailed, start_on_stack};
     use crate::Path;
     use crate::linux::probe::KernelFacts;
     use crate::linux::slot::StartProcess;
     use crate::linux::wait::SigSet;
     use crate::linux::{
-        Arg, Args, AtFlags, CWD, Children, Ended, MaskHow, WaitOptions, Waited, execveat, exit_group,
-        rt_sigprocmask, waitid,
+        Arg, Args, AtFlags, CWD, Children, Ended, MaskHow, WaitOptions, Waited, execveat, exit_group, rt_sigprocmask,
+        waitid,
     };
+    use crate::test_support::ok;
 
     /// What the child writes, for the parent to read after the call.
     struct Record {

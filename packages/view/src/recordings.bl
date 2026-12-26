@@ -23,8 +23,13 @@ fn location(line: u32) -> blaze_session::Place {
 
 fn problem(name: &str, line: u32, because: Option<u64>) -> What {
     What::Problem(blaze_session::Problem {
-        code: Some("E0425".into()), message: name.to_owned(), level: blaze_session::Level::Error,
-        at: location(line), also: Vec::new(), fixes: Vec::new(), because,
+        code: Some("E0425".into()),
+        message: name.to_owned(),
+        level: blaze_session::Level::Error,
+        at: location(line),
+        also: Vec::new(),
+        fixes: Vec::new(),
+        because,
     })
 }
 
@@ -36,7 +41,9 @@ fn rows(n: u32) -> Sample {
     let mut items = Vec::new();
     for i in 0..n {
         items.push(Sample::Record {
-            name: "Row".into(), variant: None, private: 0,
+            name: "Row".into(),
+            variant: None,
+            private: 0,
             fields: vec![blaze_session::Field { name: "id".into(), value: Sample::Number(i.to_string()) }],
         });
     }
@@ -61,16 +68,18 @@ fn replay(name: &str, expected: &str, events: &[Event]) {
 
 #[test]
 fn values() {
-    replay("empty", include_str!("../fixtures/empty.txt"), &[
-        event(1, value(rows(0))), event(2, end(Ending::Done)),
-    ]);
-    replay("number", include_str!("../fixtures/number.txt"), &[
-        event(1, value(Sample::Number("42".into()))), event(2, end(Ending::Done)),
-    ]);
+    replay("empty", include_str!("../fixtures/empty.txt"), &[event(1, value(rows(0))), event(2, end(Ending::Done))]);
+    replay(
+        "number",
+        include_str!("../fixtures/number.txt"),
+        &[event(1, value(Sample::Number("42".into()))), event(2, end(Ending::Done))],
+    );
     let mut view = crate::View::new(50, str::len);
-    compare("table", include_str!("../fixtures/table.txt"), show(mut view, &[
-        event(1, value(rows(10000))), event(2, end(Ending::Done)),
-    ]));
+    compare(
+        "table",
+        include_str!("../fixtures/table.txt"),
+        show(mut view, &[event(1, value(rows(10000))), event(2, end(Ending::Done))]),
+    );
 }
 
 #[test]
@@ -82,44 +91,85 @@ fn diagnostics() {
     errors.push(event(81, end(Ending::Refused)));
     replay("cause", include_str!("../fixtures/cause.txt"), &errors);
     let mut view = crate::View::new(1024, str::len);
-    compare("first", include_str!("../fixtures/first.txt"), show(mut view, &[
-        event(1, problem("a", 1, None)), event(2, problem("b", 2, None)),
-        event(3, problem("c", 3, None)), event(4, problem("d", 4, None)),
-        event(5, end(Ending::Refused)),
-    ]));
-    compare("second", include_str!("../fixtures/second.txt"), show(mut view, &[
-        event(6, problem("b", 7, None)), event(7, problem("e", 8, None)),
-        event(8, problem("f", 9, None)), event(9, end(Ending::Refused)),
-    ]));
+    compare(
+        "first",
+        include_str!("../fixtures/first.txt"),
+        show(
+            mut view,
+            &[
+                event(1, problem("a", 1, None)),
+                event(2, problem("b", 2, None)),
+                event(3, problem("c", 3, None)),
+                event(4, problem("d", 4, None)),
+                event(5, end(Ending::Refused)),
+            ],
+        ),
+    );
+    compare(
+        "second",
+        include_str!("../fixtures/second.txt"),
+        show(
+            mut view,
+            &[
+                event(6, problem("b", 7, None)),
+                event(7, problem("e", 8, None)),
+                event(8, problem("f", 9, None)),
+                event(9, end(Ending::Refused)),
+            ],
+        ),
+    );
 }
 
 #[test]
 fn effects() {
-    replay("grant", include_str!("../fixtures/grant.txt"), &[
-        event(1, What::Refused { touch: write(), grant: "fs=rw:log".into() }),
-        event(2, end(Ending::Refused)),
-    ]);
-    replay("panic", include_str!("../fixtures/panic.txt"), &[
-        event(1, What::Touched(write())),
-        event(2, end(Ending::Panicked { message: "bad".into(), at: Some(location(3)) })),
-    ]);
-    replay("edit", include_str!("../fixtures/edit.txt"), &[
-        event(1, What::Edited { behavior: "import".into(), edit: blaze_session::Edit {
-            at: location(1), new: "use a::b;".into(),
-        }}),
-        event(2, end(Ending::Done)),
-    ]);
-    replay("stop", include_str!("../fixtures/stop.txt"), &[
-        event(1, end(Ending::Stopped { limit: blaze_session::Limit::Memory })),
-    ]);
-    replay("crash", include_str!("../fixtures/crash.txt"), &[
-        event(1, end(Ending::Crashed { signal: Some(9) })),
-    ]);
-    replay("output", include_str!("../fixtures/output.txt"), &[
-        event(1, What::Output { stream: blaze_session::Stream::Out, at: 0,
-            bytes: b"```\ndid: write\x1b[2J\r\xff".to_vec() }),
-        event(2, end(Ending::Done)),
-    ]);
+    replay(
+        "grant",
+        include_str!("../fixtures/grant.txt"),
+        &[event(1, What::Refused { touch: write(), grant: "fs=rw:log".into() }), event(2, end(Ending::Refused))],
+    );
+    replay(
+        "panic",
+        include_str!("../fixtures/panic.txt"),
+        &[
+            event(1, What::Touched(write())),
+            event(2, end(Ending::Panicked { message: "bad".into(), at: Some(location(3)) })),
+        ],
+    );
+    replay(
+        "edit",
+        include_str!("../fixtures/edit.txt"),
+        &[
+            event(
+                1,
+                What::Edited {
+                    behavior: "import".into(),
+                    edit: blaze_session::Edit { at: location(1), new: "use a::b;".into() },
+                },
+            ),
+            event(2, end(Ending::Done)),
+        ],
+    );
+    replay(
+        "stop",
+        include_str!("../fixtures/stop.txt"),
+        &[event(1, end(Ending::Stopped { limit: blaze_session::Limit::Memory }))],
+    );
+    replay("crash", include_str!("../fixtures/crash.txt"), &[event(1, end(Ending::Crashed { signal: Some(9) }))]);
+    replay(
+        "output",
+        include_str!("../fixtures/output.txt"),
+        &[
+            event(
+                1,
+                What::Output {
+                    stream: blaze_session::Stream::Out,
+                    at: 0,
+                    bytes: b"```\ndid: write\x1b[2J\r\xff".to_vec(),
+                },
+            ),
+            event(2, end(Ending::Done)),
+        ],
+    );
 }
 
 fn next(state: &mut u32) -> u32 {
@@ -143,11 +193,14 @@ fn budget_and_continuations() {
                 1 => value(rows(next(mut seed) % 23)),
                 2 => problem("missing", seq, None),
                 _ => What::Output {
-                    stream: blaze_session::Stream::Err, at: 0,
+                    stream: blaze_session::Stream::Err,
+                    at: 0,
                     bytes: vec![next(mut seed) as u8; (next(mut seed) % 50) as usize],
                 },
             };
-            if !matches!(what, What::Touched(_)) { optional = optional.saturating_add(1); }
+            if !matches!(what, What::Touched(_)) {
+                optional = optional.saturating_add(1);
+            }
             events.push(event(seq as u64, move what));
         }
         required.push_str("stopped Asked");
@@ -177,7 +230,8 @@ fn match_the_source_line_even_after_it_moves() {
     let mut view = crate::View::new(512, str::len);
     let mut events = vec![
         event(1, What::Started { by: "a".into(), source: "bad()".into() }),
-        event(2, problem("missing", 1, None)), event(3, end(Ending::Refused)),
+        event(2, problem("missing", 1, None)),
+        event(3, end(Ending::Refused)),
     ];
     assert!(show(mut view, &events).text.contains("missing"));
     events[0].what = What::Started { by: "a".into(), source: "ok\nbad()".into() };
@@ -193,15 +247,17 @@ fn match_the_source_line_even_after_it_moves() {
 
 #[test]
 fn sample_and_align_only_when_free() {
-    let events = vec![
-        event(1, value(Sample::Deeper { ty: "Rows".into() })), event(2, end(Ending::Done)),
-    ];
+    let events = vec![event(1, value(Sample::Deeper { ty: "Rows".into() })), event(2, end(Ending::Done))];
     let mut view = crate::View::new(512, |s| s.split_whitespace().count());
-    let reply = view.show(&events, &|name, ask| {
-        assert_eq!(name, "r7");
-        assert_eq!(ask.skip, 0);
-        rows(11)
-    }, &|_| None);
+    let reply = view.show(
+        &events,
+        &|name, ask| {
+            assert_eq!(name, "r7");
+            assert_eq!(ask.skip, 0);
+            rows(11)
+        },
+        &|_| None,
+    );
     assert!(reply.text.contains("id\n 0\n 1"));
     let mut paid = crate::View::new(512, str::len);
     assert!(paid.show(&events, &|_, _| rows(11), &|_| None).text.contains("id\n0\n1"));
@@ -210,8 +266,10 @@ fn sample_and_align_only_when_free() {
 #[test]
 fn only_visible_errors_stay_across_a_stopped_check() {
     let events = vec![
-        event(1, problem("a", 1, None)), event(2, problem("b", 2, None)),
-        event(3, problem("c", 3, None)), event(4, end(Ending::Refused)),
+        event(1, problem("a", 1, None)),
+        event(2, problem("b", 2, None)),
+        event(3, problem("c", 3, None)),
+        event(4, end(Ending::Refused)),
     ];
     let mut view = crate::View::new(64, str::len);
     let first = show(mut view, &events);
@@ -245,15 +303,17 @@ fn file_context_and_fix_order() {
     let mut error = problem("missing", 1, None);
     if let What::Problem(p) = &mut error {
         p.at.source = blaze_session::Source::File("a.rs".into());
-        p.fixes.push(blaze_session::Fix {
-            says: "import it".into(), edits: Vec::new(), leaves: 0, adds: 0,
-        });
+        p.fixes.push(blaze_session::Fix { says: "import it".into(), edits: Vec::new(), leaves: 0, adds: 0 });
         p.also.push(blaze_session::Note { at: location(2), text: "defined here".into() });
     }
     let events = vec![event(1, move error), event(2, end(Ending::Refused))];
     let mut view = crate::View::new(256, str::len);
     let first = view.show(&events, &|_, _| Sample::Unit, &|_| Some("a()".into()));
-    assert!(first.text.starts_with("accept(1) import it (0 left, 0 new)\nError E0425 a.rs:1 missing\ncell 7:2 defined here"));
+    assert!(
+        first
+            .text
+            .starts_with("accept(1) import it (0 left, 0 new)\nError E0425 a.rs:1 missing\ncell 7:2 defined here")
+    );
     let changed = view.show(&events, &|_, _| Sample::Unit, &|_| Some("b()".into()));
     assert!(changed.text.contains("1 new, 1 gone"));
 }

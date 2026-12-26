@@ -32,7 +32,10 @@ fn best(mut run: impl FnMut()) -> f64 {
 }
 
 fn main() {
-    println!("{:>6} {:>12} {:>12} {:>8} {:>14} {:>8}", "bytes", "of ns", "of_each ns", "ratio", "of_array<3> ns", "ratio");
+    println!(
+        "{:>6} {:>12} {:>12} {:>8} {:>14} {:>8}",
+        "bytes", "of ns", "of_each ns", "ratio", "of_array<3> ns", "ratio"
+    );
     for len in [16usize, 64, 256, 1024] {
         let bytes: Vec<u8> = (0u8..251).cycle().take(len * COUNT).collect();
         let inputs: Vec<&[u8]> = bytes.chunks(len).collect();

@@ -302,11 +302,7 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         let cap = self.vec.capacity();
         let after_lit = len.saturating_add(lit_len);
         let next_out = after_lit.saturating_add(match_len);
-        let max_off = if full_window {
-            after_lit
-        } else {
-            after_lit.saturating_sub(frame_start).min(win_usize)
-        };
+        let max_off = if full_window { after_lit } else { after_lit.saturating_sub(frame_start).min(win_usize) };
         if lit_len > 32
             || literals.len() < 32
             || lit_pos > literals.len() - 32
@@ -329,11 +325,8 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
             if exact_next_out > block_out_limit {
                 return SeqLeafResult::OutOverflow;
             }
-            let exact_max_off = if full_window {
-                exact_after_lit
-            } else {
-                exact_after_lit.saturating_sub(frame_start).min(win_usize)
-            };
+            let exact_max_off =
+                if full_window { exact_after_lit } else { exact_after_lit.saturating_sub(frame_start).min(win_usize) };
             if offset.wrapping_sub(1) >= exact_max_off {
                 return SeqLeafResult::BadOffset;
             }
@@ -360,12 +353,7 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
     ///
     /// Returns `false` if any sequence violates `literals`, `self.spare()`, or `offset` bounds.
     #[inline(never)]
-    pub fn exec_seq_batch(
-        &mut self,
-        literals: &[u8],
-        lit_pos: &mut usize,
-        seqs: &[SeqOp],
-    ) -> bool {
+    pub fn exec_seq_batch(&mut self, literals: &[u8], lit_pos: &mut usize, seqs: &[SeqOp]) -> bool {
         let lit_total = literals.len();
         let mut lp = *lit_pos;
         if lp > lit_total {
@@ -440,32 +428,16 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         let window_ok = !WINDOW_FULL || cur_len - window_base >= max_window;
         let out_limit = if window_ok && cap >= 48 {
             let safe_idx = block_out_limit.min(cap - 48);
-            if cur_len <= safe_idx {
-                safe_idx + 1
-            } else {
-                cur_len
-            }
+            if cur_len <= safe_idx { safe_idx + 1 } else { cur_len }
         } else {
             cur_len
         };
 
         let lit_total = literals.len();
         let clamped_lit = lit_pos.min(lit_total);
-        let lit_limit = if lit_total >= 32 && clamped_lit <= lit_total - 32 {
-            lit_total - 31
-        } else {
-            clamped_lit
-        };
+        let lit_limit = if lit_total >= 32 && clamped_lit <= lit_total - 32 { lit_total - 31 } else { clamped_lit };
 
-        SeqExecCtx {
-            cursor: self,
-            literals,
-            lit_pos: clamped_lit,
-            lit_limit,
-            out_limit,
-            window_base,
-            max_window,
-        }
+        SeqExecCtx { cursor: self, literals, lit_pos: clamped_lit, lit_limit, out_limit, window_base, max_window }
     }
 
     /// Commit the written length back into the underlying [`Vec<u8, A>`].
@@ -544,11 +516,7 @@ impl<A: Allocator, const WINDOW_FULL: bool> SeqExecCtx<'_, '_, A, WINDOW_FULL> {
         let off = offset.widen_to::<usize>();
 
         let after_lit = cur_len + ll;
-        let max_off = if WINDOW_FULL {
-            self.max_window
-        } else {
-            after_lit.saturating_sub(self.window_base)
-        };
+        let max_off = if WINDOW_FULL { self.max_window } else { after_lit.saturating_sub(self.window_base) };
         if off.wrapping_sub(1) >= max_off {
             return false;
         }
@@ -608,12 +576,7 @@ impl<'a> RevBitCursor<'a> {
         let leading = last.leading_zeros();
         let n = bytes.len();
         if n >= 8 {
-            Some(Self {
-                bytes,
-                pos: n - 8,
-                container: read_u64_le_at(bytes, n - 8)?,
-                bits_consumed: leading + 1,
-            })
+            Some(Self { bytes, pos: n - 8, container: read_u64_le_at(bytes, n - 8)?, bits_consumed: leading + 1 })
         } else {
             let mut buf = [0u8; 8];
             buf.get_mut(..n)?.copy_from_slice(bytes);
@@ -982,22 +945,34 @@ impl<'a> SliceWriter<'a> {
 
     /// Write a big-endian `u16`, returning `false` if fewer than 2 bytes remain.
     #[inline(always)]
-    pub fn write_u16_be(&mut self, v: u16) -> bool { self.write_array(v.to_be_bytes()) }
+    pub fn write_u16_be(&mut self, v: u16) -> bool {
+        self.write_array(v.to_be_bytes())
+    }
     /// Write a little-endian `u16`, returning `false` if fewer than 2 bytes remain.
     #[inline(always)]
-    pub fn write_u16_le(&mut self, v: u16) -> bool { self.write_array(v.to_le_bytes()) }
+    pub fn write_u16_le(&mut self, v: u16) -> bool {
+        self.write_array(v.to_le_bytes())
+    }
     /// Write a big-endian `u32`, returning `false` if fewer than 4 bytes remain.
     #[inline(always)]
-    pub fn write_u32_be(&mut self, v: u32) -> bool { self.write_array(v.to_be_bytes()) }
+    pub fn write_u32_be(&mut self, v: u32) -> bool {
+        self.write_array(v.to_be_bytes())
+    }
     /// Write a little-endian `u32`, returning `false` if fewer than 4 bytes remain.
     #[inline(always)]
-    pub fn write_u32_le(&mut self, v: u32) -> bool { self.write_array(v.to_le_bytes()) }
+    pub fn write_u32_le(&mut self, v: u32) -> bool {
+        self.write_array(v.to_le_bytes())
+    }
     /// Write a big-endian `u64`, returning `false` if fewer than 8 bytes remain.
     #[inline(always)]
-    pub fn write_u64_be(&mut self, v: u64) -> bool { self.write_array(v.to_be_bytes()) }
+    pub fn write_u64_be(&mut self, v: u64) -> bool {
+        self.write_array(v.to_be_bytes())
+    }
     /// Write a little-endian `u64`, returning `false` if fewer than 8 bytes remain.
     #[inline(always)]
-    pub fn write_u64_le(&mut self, v: u64) -> bool { self.write_array(v.to_le_bytes()) }
+    pub fn write_u64_le(&mut self, v: u64) -> bool {
+        self.write_array(v.to_le_bytes())
+    }
 
     /// Consume the writer and return the remaining unwritten tail slice.
     #[inline(always)]
@@ -1184,37 +1159,59 @@ impl<'a> ScratchBuf<'a> {
 
     /// Appends a big-endian `u16`.
     #[inline(always)]
-    pub fn try_write_u16_be(&mut self, v: u16) -> Result<(), ScratchFull> { self.try_write_array(v.to_be_bytes()) }
+    pub fn try_write_u16_be(&mut self, v: u16) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_be_bytes())
+    }
     /// Appends a little-endian `u16`.
     #[inline(always)]
-    pub fn try_write_u16_le(&mut self, v: u16) -> Result<(), ScratchFull> { self.try_write_array(v.to_le_bytes()) }
+    pub fn try_write_u16_le(&mut self, v: u16) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_le_bytes())
+    }
     /// Appends a big-endian `i16`.
     #[inline(always)]
-    pub fn try_write_i16_be(&mut self, v: i16) -> Result<(), ScratchFull> { self.try_write_array(v.to_be_bytes()) }
+    pub fn try_write_i16_be(&mut self, v: i16) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_be_bytes())
+    }
     /// Appends a big-endian `u32`.
     #[inline(always)]
-    pub fn try_write_u32_be(&mut self, v: u32) -> Result<(), ScratchFull> { self.try_write_array(v.to_be_bytes()) }
+    pub fn try_write_u32_be(&mut self, v: u32) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_be_bytes())
+    }
     /// Appends a little-endian `u32`.
     #[inline(always)]
-    pub fn try_write_u32_le(&mut self, v: u32) -> Result<(), ScratchFull> { self.try_write_array(v.to_le_bytes()) }
+    pub fn try_write_u32_le(&mut self, v: u32) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_le_bytes())
+    }
     /// Appends a big-endian `i32`.
     #[inline(always)]
-    pub fn try_write_i32_be(&mut self, v: i32) -> Result<(), ScratchFull> { self.try_write_array(v.to_be_bytes()) }
+    pub fn try_write_i32_be(&mut self, v: i32) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_be_bytes())
+    }
     /// Appends a big-endian `u64`.
     #[inline(always)]
-    pub fn try_write_u64_be(&mut self, v: u64) -> Result<(), ScratchFull> { self.try_write_array(v.to_be_bytes()) }
+    pub fn try_write_u64_be(&mut self, v: u64) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_be_bytes())
+    }
     /// Appends a little-endian `u64`.
     #[inline(always)]
-    pub fn try_write_u64_le(&mut self, v: u64) -> Result<(), ScratchFull> { self.try_write_array(v.to_le_bytes()) }
+    pub fn try_write_u64_le(&mut self, v: u64) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_le_bytes())
+    }
     /// Appends a big-endian `i64`.
     #[inline(always)]
-    pub fn try_write_i64_be(&mut self, v: i64) -> Result<(), ScratchFull> { self.try_write_array(v.to_be_bytes()) }
+    pub fn try_write_i64_be(&mut self, v: i64) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_be_bytes())
+    }
     /// Appends a big-endian `f32`.
     #[inline(always)]
-    pub fn try_write_f32_be(&mut self, v: f32) -> Result<(), ScratchFull> { self.try_write_array(v.to_be_bytes()) }
+    pub fn try_write_f32_be(&mut self, v: f32) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_be_bytes())
+    }
     /// Appends a big-endian `f64`.
     #[inline(always)]
-    pub fn try_write_f64_be(&mut self, v: f64) -> Result<(), ScratchFull> { self.try_write_array(v.to_be_bytes()) }
+    pub fn try_write_f64_be(&mut self, v: f64) -> Result<(), ScratchFull> {
+        self.try_write_array(v.to_be_bytes())
+    }
 
     // Keep the native shift width and the exact stack buffer size for each integer.
     #[inline]
@@ -1556,8 +1553,7 @@ mod tests {
             assert_eq!(cur.len(), saved_len);
             cur.finish();
         }
-        for &(lp, ll, off, ml) in &[(0usize, 20usize, 20usize, 20usize), (20, 5, 25, 40), (25, 18, 10, 13)]
-        {
+        for &(lp, ll, off, ml) in &[(0usize, 20usize, 20usize, 20usize), (20, 5, 25, 40), (25, 18, 10, 13)] {
             expected.extend_from_slice(&lits[lp..lp + ll]);
             for _ in 0..ml {
                 let b = expected[expected.len() - off];
@@ -1580,11 +1576,7 @@ mod tests {
             // Tail path (<32B literal slack remaining):
             let tail_start = lits.len() - 12;
             lp = tail_start;
-            assert!(cur.exec_seq_batch(
-                lits,
-                &mut lp,
-                &[SeqOp { lit_len: 12, match_len: 6, offset: 3 }],
-            ));
+            assert!(cur.exec_seq_batch(lits, &mut lp, &[SeqOp { lit_len: 12, match_len: 6, offset: 3 }],));
             assert_eq!(lp, lits.len());
             cur.finish();
         }
@@ -1597,8 +1589,8 @@ mod tests {
 
         // 3. `RevBitCursor::reload_if_slack8`, `bits_window`, and `reload_fast`.
         let stream: [u8; 20] = [
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
-            0x0F, 0x10, 0x11, 0x12, 0x13, 0x80,
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12,
+            0x13, 0x80,
         ];
         let mut rbc = RevBitCursor::new(&stream).expect("valid");
         assert_eq!(rbc.avail_bytes(), 12);
@@ -1630,10 +1622,7 @@ mod tests {
             let mut cur = out.byte_cursor();
             let block_limit = 300;
             // 1. <=16B lits + <=16B match (u128 fast path)
-            assert_eq!(
-                cur.exec_seq_leaf_checked(lits, 0, 16, 16, 12, block_limit, 0, 1024, true),
-                SeqLeafResult::Done
-            );
+            assert_eq!(cur.exec_seq_leaf_checked(lits, 0, 16, 16, 12, block_limit, 0, 1024, true), SeqLeafResult::Done);
             // 2. 17..=32B lits + >32B match (2x u128 + wildcopy loop)
             assert_eq!(
                 cur.exec_seq_leaf_checked(lits, 16, 20, 20, 40, block_limit, 0, 1024, true),
@@ -1663,10 +1652,7 @@ mod tests {
                 cur.exec_seq_leaf_checked(lits, lits.len() - 10, 4, 16, 4, block_limit, 0, 1024, true),
                 SeqLeafResult::Pending
             );
-            assert_eq!(
-                cur.exec_seq_leaf_checked(b"", 0, 0, 16, 4, block_limit, 0, 1024, true),
-                SeqLeafResult::Pending
-            );
+            assert_eq!(cur.exec_seq_leaf_checked(b"", 0, 0, 16, 4, block_limit, 0, 1024, true), SeqLeafResult::Pending);
 
             // 5. Typed error classifications
             assert_eq!(
@@ -1698,8 +1684,7 @@ mod tests {
             cur.finish();
         }
 
-        for &(lp, ll, off, ml) in &[(0usize, 16usize, 16usize, 12usize), (16, 20, 20, 40), (36, 18, 10, 13)]
-        {
+        for &(lp, ll, off, ml) in &[(0usize, 16usize, 16usize, 12usize), (16, 20, 20, 40), (36, 18, 10, 13)] {
             expected.extend_from_slice(&lits[lp..lp + ll]);
             for _ in 0..ml {
                 let b = expected[expected.len() - off];
@@ -1891,8 +1876,8 @@ mod tests {
 
         // RevBitSlack8 round-trip with commit_to and exact tail handoff.
         let stream: [u8; 20] = [
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
-            0x0F, 0x10, 0x11, 0x12, 0x13, 0x80,
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12,
+            0x13, 0x80,
         ];
         let mut rbc = RevBitCursor::new(&stream).expect("valid");
         assert!(rbc.has_slack8());
@@ -1913,10 +1898,8 @@ mod tests {
         assert_eq!(rbc.read_bits(8), Some(0x0E));
 
         // Exact `avail == 8` boundary (16-byte stream): `ptr == limit` reloads once cleanly.
-        let exact16: [u8; 16] = [
-            0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0,
-            0xF0, 0x80,
-        ];
+        let exact16: [u8; 16] =
+            [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0x80];
         let mut rbc16 = RevBitCursor::new(&exact16).expect("valid16");
         assert!(rbc16.has_slack8());
         let mut bf16 = rbc16.open_slack8();
@@ -1951,8 +1934,8 @@ mod tests {
 
         // Exact `avail == 16` boundary (24-byte stream) for `reload_window_slack16`.
         let exact24: [u8; 24] = [
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
-            0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x80,
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12,
+            0x13, 0x14, 0x15, 0x16, 0x17, 0x80,
         ];
         let mut rbc24 = RevBitCursor::new(&exact24).expect("valid24");
         assert!(rbc24.has_slack16());
@@ -2037,14 +2020,8 @@ mod tests {
                     };
 
                     if lit_len > 32 && ll_u > lit_slack {
-                        assert!(
-                            !grow_ok,
-                            "grow should bail for off={offset}, ll={lit_len}, ml={match_len}"
-                        );
-                        assert!(
-                            !full_ok,
-                            "full should bail for off={offset}, ll={lit_len}, ml={match_len}"
-                        );
+                        assert!(!grow_ok, "grow should bail for off={offset}, ll={lit_len}, ml={match_len}");
+                        assert!(!full_ok, "full should bail for off={offset}, ll={lit_len}, ml={match_len}");
                         assert_eq!(grow_len, seed.len());
                         assert_eq!(full_len, seed.len());
                         assert_eq!(grow_lit, 7);
@@ -2109,11 +2086,7 @@ mod tests {
                     let b = expected[expected.len() - off_u];
                     expected.push(b);
                 }
-                assert_eq!(
-                    out_cold.as_slice(),
-                    expected.as_slice(),
-                    "cold mismatch for off={offset}, ml={match_len}"
-                );
+                assert_eq!(out_cold.as_slice(), expected.as_slice(), "cold mismatch for off={offset}, ml={match_len}");
             }
         }
     }

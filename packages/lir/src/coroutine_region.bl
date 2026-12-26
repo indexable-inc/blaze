@@ -26,11 +26,11 @@
 //! it may be read back from memory or a callee after the resume), is never read after a
 //! suspension, so its bytes need not outlive the poll that wrote them.
 
+use crate::{GuardedVec, guard_vec};
 use blaze_own::{Alloc, cap};
-use crate::{guard_vec, GuardedVec};
 use core::alloc::Allocator;
 
-use super::{Body, CoroutineError, Panics, Plant, Shape, Split, View, try_filled, index_word, successors, zero_words};
+use super::{Body, CoroutineError, Panics, Plant, Shape, Split, View, index_word, successors, try_filled, zero_words};
 use crate::func::{NONE, SlotId};
 use crate::op::MemoryRole;
 use crate::{Block, Op, Ty};
@@ -53,7 +53,13 @@ pub struct Region {
 impl Region {
     /// Named fields are bounded by `end` in `kept_by_name`. Keep the entire tag
     /// after that interval, including any fields without a corresponding LIR slot.
-    pub(super) fn validate_tag(self, prefix_size: u32, ty: Ty, tag_align: u8, points: u32) -> Result<(), CoroutineError> {
+    pub(super) fn validate_tag(
+        self,
+        prefix_size: u32,
+        ty: Ty,
+        tag_align: u8,
+        points: u32,
+    ) -> Result<(), CoroutineError> {
         let bytes = 1u32.checked_shl(u32::from(tag_align)).ok_or(CoroutineError::RegionTag { points })?;
         if self.tag_ty != ty
             || prefix_size > self.start
@@ -181,7 +187,8 @@ pub(super) fn reached_after<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result
                     }
                 }
                 k = k.saturating_add(1);
-            }).ok_or(CoroutineError::TooLarge)?;
+            })
+            .ok_or(CoroutineError::TooLarge)?;
             escape?;
         }
     }
@@ -218,8 +225,12 @@ pub(super) fn reached_after<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result
     };
     let mut queued = try_filled(blocks, false, alloc)?;
     let mut work: GuardedVec<'s, Block> = guard_vec(cap::Vec::new(), alloc);
-    let enqueue = |b: Block, src: &[u64], live_in: &mut [u64], queued: &mut [bool],
-                   work: &mut GuardedVec<'s, Block>| -> Result<(), CoroutineError> {
+    let enqueue = |b: Block,
+                   src: &[u64],
+                   live_in: &mut [u64],
+                   queued: &mut [bool],
+                   work: &mut GuardedVec<'s, Block>|
+     -> Result<(), CoroutineError> {
         let bi = b.index();
         if held(bi)? {
             let row = live_in.get_mut(row_range(bi)?).ok_or(CoroutineError::TooLarge)?;
@@ -265,9 +276,7 @@ pub(super) fn reached_after<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result
     let slot_size = |s: usize| -> Option<u32> { view.slots.get(s).map(|slot| slot.size) };
     let iconst_u32 = |v: crate::Value| -> Option<u32> {
         let ix = v.index();
-        (view.op(ix) == Op::Iconst)
-            .then(|| view.data.get(ix).copied().filter(|&n| i32::try_from(n).is_ok()))
-            .flatten()
+        (view.op(ix) == Op::Iconst).then(|| view.data.get(ix).copied().filter(|&n| i32::try_from(n).is_ok())).flatten()
     };
     let mark_read = |out: &mut [bool], cur: &[u64], s: usize| -> Result<(), CoroutineError> {
         let word = *cur.get(s / 64).ok_or(CoroutineError::TooLarge)?;
@@ -330,18 +339,9 @@ pub(super) fn reached_after<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result
                         bit_clear(&mut cur, crate::index(*view.data.get(at).ok_or(CoroutineError::TooLarge)?))?;
                     }
                 }
-                MemoryRole::None
-                | MemoryRole::MaskedLoad
-                | MemoryRole::MaskedStore
-                | MemoryRole::Gather
-                | MemoryRole::Scatter
-                | MemoryRole::AtomicLoad
-                | MemoryRole::AtomicStore
-                | MemoryRole::AtomicRmw
-                | MemoryRole::Cmpxchg
-                | MemoryRole::Fence
-                | MemoryRole::GpuBarrier
-                | MemoryRole::FrameAlloc
+                MemoryRole::None | MemoryRole::MaskedLoad | MemoryRole::MaskedStore | MemoryRole::Gather
+                | MemoryRole::Scatter | MemoryRole::AtomicLoad | MemoryRole::AtomicStore | MemoryRole::AtomicRmw
+                | MemoryRole::Cmpxchg | MemoryRole::Fence | MemoryRole::GpuBarrier | MemoryRole::FrameAlloc
                 | MemoryRole::CallOrOpaque => {}
             }
         }

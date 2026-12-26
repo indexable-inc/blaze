@@ -33,8 +33,13 @@ fn size(cx: &blaze_runtime::Cx, dir: &Dir) -> Result<u64, Error> {
 const EMPTY: super::Row = super::Row { id: 0, value: None };
 
 pub fn run(
-    cx: &blaze_runtime::Cx, clock: &blaze_clock::Clock,
-    source: &Dir, paths: &[Path], parent: &Dir, folder: &Path, transactions: u32,
+    cx: &blaze_runtime::Cx,
+    clock: &blaze_clock::Clock,
+    source: &Dir,
+    paths: &[Path],
+    parent: &Dir,
+    folder: &Path,
+    transactions: u32,
 ) -> Result<Report, Error> {
     if parent.stat(cx, folder).map_err(Error::Fs)?.is_some() {
         return Err(Error::Name);
@@ -47,8 +52,8 @@ pub fn run(
         for (i, path) in paths.iter().enumerate() {
             data.clear();
             let n = source.read_all(cx, path, &mut data).map_err(Error::Fs)?;
-            source_bytes = source_bytes.checked_add(u64::try_from(n).map_err(|_| Error::Scratch)?)
-                .ok_or(Error::Scratch)?;
+            source_bytes =
+                source_bytes.checked_add(u64::try_from(n).map_err(|_| Error::Scratch)?).ok_or(Error::Scratch)?;
             let file = super::disk::intern(store, path.as_str().as_bytes(), None, 0, data.as_slice(), 0o100644)?;
             let id = u128::try_from(i).map_err(|_| Error::Scratch)?;
             changes.try_push(super::Change { id, edit: super::Edit::Put(file) }).map_err(|_| Error::Scratch)?;
@@ -80,11 +85,9 @@ pub fn run(
     })?;
     let open = clock.elapsed(start).ok_or(Error::Corrupt)?;
     let start = clock.now();
-    blaze_store::with_store(cx, parent, folder, |store| {
-        match super::disk::branch(store, "bench", initial)? {
-            super::Landing::Published(_) => Ok(()),
-            super::Landing::Retry(_) => Err(Error::Name),
-        }
+    blaze_store::with_store(cx, parent, folder, |store| match super::disk::branch(store, "bench", initial)? {
+        super::Landing::Published(_) => Ok(()),
+        super::Landing::Retry(_) => Err(Error::Name),
     })?;
     let branch = clock.elapsed(start).ok_or(Error::Corrupt)?;
     let start = clock.now();
@@ -109,8 +112,14 @@ pub fn run(
     }
     let elapsed = clock.elapsed(start).ok_or(Error::Corrupt)?;
     Ok(Report {
-        files: paths.len(), source_bytes, copies_693: source_bytes.checked_mul(693).ok_or(Error::Scratch)?,
-        stored_bytes, open, branch, transactions, elapsed,
+        files: paths.len(),
+        source_bytes,
+        copies_693: source_bytes.checked_mul(693).ok_or(Error::Scratch)?,
+        stored_bytes,
+        open,
+        branch,
+        transactions,
+        elapsed,
     })
 }
 
@@ -119,16 +128,17 @@ pub fn run(
 /// exactly one new split above it. Rewrites reuse the same split points.
 /// Counts exclude decoding the row and its numeric fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub type Reads(
-    pub changes: u64,
-    pub index_pages: u32,
-)
+pub type Reads(pub changes: u64, pub index_pages: u32)
 
 pub fn simulate(changes: u64, capacity: core::num::NonZeroU64) -> Reads {
     let mut pages = 0u32;
     for step in 0..changes {
-        if step >= capacity.get() { break; }
-        if step == 0 || step.is_power_of_two() { pages += 1; }
+        if step >= capacity.get() {
+            break;
+        }
+        if step == 0 || step.is_power_of_two() {
+            pages += 1;
+        }
     }
     Reads { changes, index_pages: pages }
 }

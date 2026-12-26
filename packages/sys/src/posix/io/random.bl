@@ -14,10 +14,7 @@ pub const GETENTROPY_MAX: usize = 256;
 
 /// Fill an arbitrary-length slice from the kernel's CSPRNG in [`GETENTROPY_MAX`]-byte chunks.
 /// Retry an interrupted chunk without repeating any completed chunks.
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 pub fn fill_os_random(into: &mut [u8]) -> Result<(), Errno> {
     let mut offset = 0;
     while offset < into.len() {
@@ -30,10 +27,7 @@ pub fn fill_os_random(into: &mut [u8]) -> Result<(), Errno> {
 }
 
 /// This target has no supported kernel random generator.
-#[cfg(not(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-)))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))))]
 pub fn fill_os_random(_into: &mut [u8]) -> Result<(), Errno> {
     Err(Errno::NoSys)
 }

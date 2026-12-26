@@ -44,8 +44,7 @@ pub struct HeaderWithLength<H> {
     pub(crate) length: usize,
 }
 
-type Pointee<T> =
-    crate::typed::Pointee<<T as SliceInternable>::Header, <T as SliceInternable>::SliceType>;
+type Pointee<T> = crate::typed::Pointee<<T as SliceInternable>::Header, <T as SliceInternable>::SliceType>;
 
 type Ptr<T> = SlicePtr<<T as SliceInternable>::Header, <T as SliceInternable>::SliceType>;
 
@@ -58,10 +57,7 @@ pub struct InternedSlice<T: SliceInternable> {
 
 impl<T: SliceInternable> InternedSlice<T> {
     #[inline]
-    pub fn from_header_and_slice<'a>(
-        header: T::Header,
-        slice: &[T::SliceType],
-    ) -> InternedSliceRef<'a, T> {
+    pub fn from_header_and_slice<'a>(header: T::Header, slice: &[T::SliceType]) -> InternedSliceRef<'a, T> {
         Self::new_in(T::storage(), header, slice)
     }
 
@@ -344,8 +340,7 @@ mod tests {
                         (0..VALUES)
                             .map(|n| {
                                 let n = (n + worker * 331) % VALUES;
-                                InternedSlice::<Racing>::from_header_and_slice((), &slice(n))
-                                    .to_owned()
+                                InternedSlice::<Racing>::from_header_and_slice((), &slice(n)).to_owned()
                             })
                             .collect::<Vec<_>>()
                     })
@@ -360,10 +355,7 @@ mod tests {
             for (i, handle) in handles.iter().enumerate() {
                 let n = (u64::try_from(i).unwrap() + u64::try_from(worker).unwrap() * 331) % VALUES;
                 assert_eq!(handle.as_ref().get().slice, slice(n)[..]);
-                assert_eq!(
-                    handle.as_ref(),
-                    InternedSlice::<Racing>::from_header_and_slice((), &slice(n))
-                );
+                assert_eq!(handle.as_ref(), InternedSlice::<Racing>::from_header_and_slice((), &slice(n)));
             }
         }
     }
@@ -386,17 +378,12 @@ mod tests {
     #[test]
     fn slice_handles_stay_valid() {
         let early: Vec<_> = (0..256u16)
-            .map(|n| {
-                InternedSlice::<Kept>::from_header_and_slice(format!("early {n}"), &[n, n + 1])
-                    .to_owned()
-            })
+            .map(|n| InternedSlice::<Kept>::from_header_and_slice(format!("early {n}"), &[n, n + 1]).to_owned())
             .collect();
         for n in 0..100_000u32 {
             let [lo, hi, ..] = n.to_le_bytes();
-            let _ = InternedSlice::<Kept>::from_header_and_slice(
-                format!("later {n}"),
-                &[u16::from_le_bytes([lo, hi]); 5],
-            );
+            let _ =
+                InternedSlice::<Kept>::from_header_and_slice(format!("later {n}"), &[u16::from_le_bytes([lo, hi]); 5]);
         }
         for (n, handle) in (0..256u16).zip(&early) {
             assert_eq!(handle.as_ref().get().header().header, format!("early {n}"));
@@ -495,11 +482,7 @@ mod model {
         }
     }
 
-    fn intern(
-        storage: &InternSliceStorage<Modeled>,
-        history: &History<Set>,
-        value: u64,
-    ) -> InternedSlice<Modeled> {
+    fn intern(storage: &InternSliceStorage<Modeled>, history: &History<Set>, value: u64) -> InternedSlice<Modeled> {
         let mut handle = None;
         history.record(value, |&value| {
             let (header, dropped) = Counted::new(value);

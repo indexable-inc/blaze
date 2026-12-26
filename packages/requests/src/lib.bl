@@ -52,19 +52,18 @@ use blaze_text::Writes as _;
 /// [`blaze_h1`].
 pub mod machine;
 pub use machine::{
-    BorrowedConnHttpHandler, ConnHandle, HttpExchangeError, HttpExchangeMachine, HttpExchangeOpts,
-    HttpExchangeOut, HttpExchangePlant, HttpScriptAns, HttpStepAns, HttpStepReq, NetExchangeError,
-    NetHttpHandler, NetHttpHandlerError, TransportError, drive_exchange_over_net,
-    encode_request_in,
+    BorrowedConnHttpHandler, ConnHandle, HttpExchangeError, HttpExchangeMachine, HttpExchangeOpts, HttpExchangeOut,
+    HttpExchangePlant, HttpScriptAns, HttpStepAns, HttpStepReq, NetExchangeError, NetHttpHandler, NetHttpHandlerError,
+    TransportError, drive_exchange_over_net, encode_request_in,
 };
 
-use blaze_url::{Origin, Url, UrlError};
-use blaze_stop::Stopped;
-use blaze_stop::Unfinished;
 use blaze_clock::Clock;
-use blaze_trust_roots::Roots;
 use blaze_net::{Addr, Conn, Net, NetError, NetKind};
 use blaze_runtime::{cx::Cx, io::Io, mem::Bytes, narrow::Allowed};
+use blaze_stop::Stopped;
+use blaze_stop::Unfinished;
+use blaze_trust_roots::Roots;
+use blaze_url::{Origin, Url, UrlError};
 
 /// The redirect policy that follows none: a redirect is [`HttpKind::Redirect`] with
 /// [`blaze_h1::Why::RedirectsOver`].
@@ -143,7 +142,9 @@ impl blaze_text::Show for HeaderError<'_> {
     fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
         let why = match self.fault {
             HeaderFault::NotToken => "is no header name",
-            HeaderFault::Owned => "is the client's to say: it frames the body, keeps the connection or is a field of the request",
+            HeaderFault::Owned => {
+                "is the client's to say: it frames the body, keeps the connection or is a field of the request"
+            }
             HeaderFault::ControlByte => "has a line break, a NUL or another control byte in its value",
         };
         out.str("header ").debug(self.name).str(": ").str(why);
@@ -160,7 +161,10 @@ impl fmt::Display for HeaderError<'_> {
 impl core::error::Error for HeaderError<'_> {}
 
 impl<'a> Header<'a> {
-    #[blaze::limit(panic, trusted = "blaze_h1::check_header only scans name/value bytes via Iterator::all/any without panicking")]
+    #[blaze::limit(
+        panic,
+        trusted = "blaze_h1::check_header only scans name/value bytes via Iterator::all/any without panicking"
+    )]
     #[blaze::limit(alloc, trusted = "blaze_h1::check_header only scans name/value bytes without allocating")]
     #[blaze::limit(block, trusted = "blaze_h1::check_header only scans name/value bytes without blocking")]
     pub fn new(name: &'a str, value: &'a str) -> Result<Header<'a>, HeaderError<'a>> {
@@ -391,7 +395,14 @@ impl Http {
 
     /// Requests answered by `handler`: a fake for a test, a cache, a proxy. The handler is kept
     /// in `alloc` (a `Heap`'s `shared()`), shared by every clone of the capability.
-    #[blaze::limit(block, io, suspend, positions, state, trusted = "allocates the handler once in the caller's SharedAlloc")]
+    #[blaze::limit(
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "allocates the handler once in the caller's SharedAlloc"
+    )]
     #[blaze::limit(block, trusted = "SharedAlloc::allocate is non-blocking")]
     pub fn handler(
         handler: impl Fn(&Cx, &Request<'_>, &mut Bytes<'_>) -> Result<u16, Stopped> + Send + Sync + 'static,
@@ -399,7 +410,12 @@ impl Http {
     ) -> Http {
         // alloc: once per capability, its handler, in the maker's allocator.
         let kept: Handled = blaze_own::Arc::new_in(handler, alloc);
-        Http { provider: Provider::Handler(kept), allowed: Allowed::Any, plant: Plant::None, narrowing: blaze_runtime::narrow::Plant::None }
+        Http {
+            provider: Provider::Handler(kept),
+            allowed: Allowed::Any,
+            plant: Plant::None,
+            narrowing: blaze_runtime::narrow::Plant::None,
+        }
     }
 
     /// Requests the host makes for the program.
@@ -416,7 +432,12 @@ impl Http {
             return self.clone();
         }
         // clone: authority held, narrowed: refcounts.
-        Http { provider: self.provider.clone(), allowed: self.allowed.one(origin, self.narrowing), plant: self.plant, narrowing: self.narrowing }
+        Http {
+            provider: self.provider.clone(),
+            allowed: self.allowed.one(origin, self.narrowing),
+            plant: self.plant,
+            narrowing: self.narrowing,
+        }
     }
 
     /// `request` sent: its answer is read with [`Exchange::finish`].
@@ -436,7 +457,9 @@ impl Http {
         let url = request.url.clone();
         let line = match &self.provider {
             // clone: the handler, a refcount.
-            Provider::Handler(handler) => return Ok(Exchange::made(*request, url, State::Handler(blaze_own::Arc::clone(handler)))),
+            Provider::Handler(handler) => {
+                return Ok(Exchange::made(*request, url, State::Handler(blaze_own::Arc::clone(handler))))
+            }
             // clone: the world, a refcount.
             Provider::Host(io) => return Ok(Exchange::made(*request, url, State::Host(io.clone()))),
             // clone: authority held for the hops, refcounts.
@@ -649,17 +672,21 @@ impl<'a> Exchange<'a> {
                     };
                     if !blaze_h1::is_redirect(answer.status) {
                         let body = into.len() - start;
-                        let response = Response { status: answer.status, body, range: answer.range, hops: follow.hops() };
+                        let response =
+                            Response { status: answer.status, body, range: answer.range, hops: follow.hops() };
                         return Ok(Finished::Answered(response));
                     }
                     into.truncate(start);
-                    match hop(cx.frame(), &url, &mut follow, request.method, answer.status, answer.location.as_deref()) {
+                    match hop(cx.frame(), &url, &mut follow, request.method, answer.status, answer.location.as_deref())
+                    {
                         Ok(next) => next,
                         Err(kind) => return Err(HttpError { op: HttpOp::Finish, url, kind }),
                     }
                 };
                 return match send(cx, &line, &request, &next) {
-                    Ok(conn) => Ok(Finished::Redirected(Exchange::made(request, next, State::Wire { conn, line, follow }))),
+                    Ok(conn) => {
+                        Ok(Finished::Redirected(Exchange::made(request, next, State::Wire { conn, line, follow })))
+                    }
                     Err(kind) => Err(HttpError { op: HttpOp::Begin, url: next, kind }),
                 };
             }
@@ -683,7 +710,14 @@ impl fmt::Debug for Exchange<'_> {
 /// Where a `status` redirect to `location` of a `method` request sent to `url` goes, if
 /// `follow`'s policy takes it there (blaze-h1's [`Follow`] judges; nothing is parsed here).
 /// The two texts it makes are scratch in `frame`, the task's.
-fn hop(frame: &Frame, url: &Url, follow: &mut Follow, method: Method, status: u16, location: Option<&[u8]>) -> Result<Url, HttpKind> {
+fn hop(
+    frame: &Frame,
+    url: &Url,
+    follow: &mut Follow,
+    method: Method,
+    status: u16,
+    location: Option<&[u8]>,
+) -> Result<Url, HttpKind> {
     if !matches!(method, Method::Get | Method::Head) && !matches!(status, 307 | 308) {
         return Err(HttpKind::MethodRedirect { status });
     }
@@ -825,22 +859,14 @@ fn map_exchange_error(
         }),
         Ok(()) => HttpKind::Stopped(match stopped.reason {
             blaze_machine::CancelReason::Cancelled => Stopped::Cancelled { span: cx.name() },
-            blaze_machine::CancelReason::Deadline => {
-                Stopped::Deadline { span: cx.name(), at: cx.deadline().get() }
-            }
+            blaze_machine::CancelReason::Deadline => Stopped::Deadline { span: cx.name(), at: cx.deadline().get() },
         }),
     };
     match err {
         blaze_machine::DriveError::Machine(HttpExchangeError::Protocol(e)) => HttpKind::Protocol(e),
-        blaze_machine::DriveError::Machine(HttpExchangeError::TooBig { most }) => {
-            HttpKind::TooBig { most }
-        }
-        blaze_machine::DriveError::Machine(HttpExchangeError::Unending { reads }) => {
-            HttpKind::Unending { reads }
-        }
-        blaze_machine::DriveError::Machine(HttpExchangeError::Silent { waited }) => {
-            HttpKind::Silent { waited }
-        }
+        blaze_machine::DriveError::Machine(HttpExchangeError::TooBig { most }) => HttpKind::TooBig { most },
+        blaze_machine::DriveError::Machine(HttpExchangeError::Unending { reads }) => HttpKind::Unending { reads },
+        blaze_machine::DriveError::Machine(HttpExchangeError::Silent { waited }) => HttpKind::Silent { waited },
         blaze_machine::DriveError::Machine(HttpExchangeError::Transport(transport_err)) => {
             match handler.take_net_error() {
                 Some(net_err) => HttpKind::Net(net_err),
@@ -852,12 +878,8 @@ fn map_exchange_error(
         blaze_machine::DriveError::Machine(HttpExchangeError::Alloc(failure)) => {
             HttpKind::Protocol(blaze_h1::Error { at: 0, why: blaze_h1::Why::Alloc(failure) })
         }
-        blaze_machine::DriveError::Machine(HttpExchangeError::InvalidState) => {
-            HttpKind::InvalidState
-        }
-        blaze_machine::DriveError::StepBudgetExhausted { .. } => {
-            HttpKind::Unending { reads: wire.reads_most }
-        }
+        blaze_machine::DriveError::Machine(HttpExchangeError::InvalidState) => HttpKind::InvalidState,
+        blaze_machine::DriveError::StepBudgetExhausted { .. } => HttpKind::Unending { reads: wire.reads_most },
         blaze_machine::DriveError::Handler(herr) => HttpKind::Handler(herr),
     }
 }

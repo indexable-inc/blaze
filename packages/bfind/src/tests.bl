@@ -17,32 +17,29 @@ use crate::expr_bridge::{
     CompiledQuery, DocEvalContext, eval_query_on_doc, extract_source_line, find_matching_symbols,
 };
 use crate::format::{
-    ANSI_MATCH_RED, ANSI_RESET, ColorSupport, IndexFreshness, OutputFormat, RenderMeta,
-    collect_highlight_spans, match_highlight_rgb, try_render_output, try_render_spill_file, score_to_heat,
-    try_spill_filename,
+    ANSI_MATCH_RED, ANSI_RESET, ColorSupport, IndexFreshness, OutputFormat, RenderMeta, collect_highlight_spans,
+    match_highlight_rgb, score_to_heat, try_render_output, try_render_spill_file, try_spill_filename,
 };
 use crate::gpu_search::{
-    extract_visual_descriptor, try_format_gpu_info, rank_similar_via_gpu,
-    score_bm25_batch_via_gpu, screen_trigram_bloom_via_gpu,
+    extract_visual_descriptor, rank_similar_via_gpu, score_bm25_batch_via_gpu, screen_trigram_bloom_via_gpu,
+    try_format_gpu_info,
 };
 use crate::ignore::{FileClass, IgnoreStack, classify_file, is_default_noise_dir};
 use crate::index::{
     CHECKSUM_CHUNK_SIZE, ChangedFileInput, DirInput, ExtractOutcome, FileInput, INDEX_VERSION, IndexBuilder,
-    IndexConfig, IndexError, IndexView, KeptFileInput, MAX_TRIGRAMS_PER_FILE,
-    REFRESH_LOCK_EMPTY_GRACE_SECS, REFRESH_LOCK_MAX_AGE_SECS, RefreshLockPayload, TrigramExtractor,
-    combine_chunk_hashes, compute_index_checksum, format_refresh_lock_payload, hash_root_path,
-    try_index_filename_for_hash, is_refresh_lock_stale, parse_refresh_lock_payload, query_candidates,
-    update_index_incremental,
+    IndexConfig, IndexError, IndexView, KeptFileInput, MAX_TRIGRAMS_PER_FILE, REFRESH_LOCK_EMPTY_GRACE_SECS,
+    REFRESH_LOCK_MAX_AGE_SECS, RefreshLockPayload, TrigramExtractor, combine_chunk_hashes, compute_index_checksum,
+    format_refresh_lock_payload, hash_root_path, is_refresh_lock_stale, parse_refresh_lock_payload, query_candidates,
+    try_index_filename_for_hash, update_index_incremental,
 };
 use crate::query::Query;
 use crate::rank::{
-    Candidate, CorpusStats, EntryKind, PathMatchSummary, RankConfig, RankSignals, bm25_idf,
-    fuse_branches_rrf, ln_f32, rank_and_diversify, rank_and_diversify_with_signals,
-    score_path_against_query,
+    Candidate, CorpusStats, EntryKind, PathMatchSummary, RankConfig, RankSignals, bm25_idf, fuse_branches_rrf, ln_f32,
+    rank_and_diversify, rank_and_diversify_with_signals, score_path_against_query,
 };
 use crate::signals::{
-    ActorKind, EventKind, LedgerError, SignalEvent, SignalLedger, collect_positive_navboost_docs,
-    doc_id_for_path, doc_id_for_rel_path, query_signature,
+    ActorKind, EventKind, LedgerError, SignalEvent, SignalLedger, collect_positive_navboost_docs, doc_id_for_path,
+    doc_id_for_rel_path, query_signature,
 };
 use crate::simd_scan::{is_likely_binary, scan_content};
 use crate::tokenize::{MatchKind, TokenIter, canonical_stem_into, match_name_term};
@@ -245,7 +242,9 @@ fn insta_query_beats_25_install_files_and_folds_them() {
     }
 
     // The actual target directory and file!
-    if let Some(d) = make_dir_cand("andrewgazelka/insta-story", "andrewgazelka/insta-story", 2, true, &query, &mut stats, alloc) {
+    if let Some(d) =
+        make_dir_cand("andrewgazelka/insta-story", "andrewgazelka/insta-story", 2, true, &query, &mut stats, alloc)
+    {
         must_ok(cands.try_push(d).map_err(|e| e.why), "test allocation");
     }
     if let Some(f) = make_file_cand(
@@ -260,10 +259,8 @@ fn insta_query_beats_25_install_files_and_folds_them() {
         must_ok(cands.try_push(f).map_err(|e| e.why), "test allocation");
     }
 
-    let outcome = must_ok(
-        rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc),
-        "rank search results",
-    );
+    let outcome =
+        must_ok(rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc), "rank search results");
 
     // 1. `andrewgazelka/insta-story` is #1 in top_dirs!
     assert_eq!(outcome.top_dirs.len(), 1);
@@ -273,17 +270,10 @@ fn insta_query_beats_25_install_files_and_folds_them() {
     assert_eq!(outcome.top_results[0].rel_path.as_str(), "andrewgazelka/insta-story/story.mjs");
 
     // 3. The 25 `install.sh` prefix-only hits are collapsed into ONE single representative (+24 folded)!
-    let install_shown: usize = outcome
-        .top_results
-        .iter()
-        .filter(|h| h.canonical_stem.as_str() == "install")
-        .count();
+    let install_shown: usize = outcome.top_results.iter().filter(|h| h.canonical_stem.as_str() == "install").count();
     assert_eq!(install_shown, 1, "expected only 1 install* representative, got {install_shown}");
     let rep = must_some(
-        outcome
-            .top_results
-            .iter()
-            .find(|h| h.canonical_stem.as_str() == "install"),
+        outcome.top_results.iter().find(|h| h.canonical_stem.as_str() == "install"),
         "install representative",
     );
     assert_eq!(rep.folded_similar, 24);
@@ -303,7 +293,9 @@ fn or_query_insta_story_stories_ranks_insta_story_first() {
             must_ok(cands.try_push(c).map_err(|e| e.why), "test allocation");
         }
     }
-    if let Some(d) = make_dir_cand("andrewgazelka/insta-story", "andrewgazelka/insta-story", 2, true, &query, &mut stats, alloc) {
+    if let Some(d) =
+        make_dir_cand("andrewgazelka/insta-story", "andrewgazelka/insta-story", 2, true, &query, &mut stats, alloc)
+    {
         must_ok(cands.try_push(d).map_err(|e| e.why), "test allocation");
     }
     if let Some(f) = make_file_cand(
@@ -318,10 +310,8 @@ fn or_query_insta_story_stories_ranks_insta_story_first() {
         must_ok(cands.try_push(f).map_err(|e| e.why), "test allocation");
     }
 
-    let outcome = must_ok(
-        rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc),
-        "rank search results",
-    );
+    let outcome =
+        must_ok(rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc), "rank search results");
     assert_eq!(outcome.top_dirs[0].rel_path.as_str(), "andrewgazelka/insta-story");
     assert_eq!(outcome.top_results[0].rel_path.as_str(), "andrewgazelka/insta-story/story.mjs");
 }
@@ -355,19 +345,13 @@ fn post_instagram_story_not_buried_by_25_os_files() {
         must_ok(cands.try_push(f).map_err(|e| e.why), "test allocation");
     }
 
-    let outcome = must_ok(
-        rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc),
-        "rank search results",
-    );
+    let outcome =
+        must_ok(rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc), "rank search results");
     assert_eq!(outcome.top_results[0].rel_path.as_str(), "andrewgazelka/insta-story/story.mjs");
     assert_eq!(outcome.top_results[0].snippets[0].line_no, 1);
 
     // `os/` is capped at `max_per_project = 3` in the diversified top view!
-    let os_count = outcome
-        .top_results
-        .iter()
-        .filter(|h| h.project_bucket.as_str() == "os")
-        .count();
+    let os_count = outcome.top_results.iter().filter(|h| h.project_bucket.as_str() == "os").count();
     assert_eq!(os_count, 3);
     // And the overflow spill banner reports all 26 matches cleanly!
     let meta = RenderMeta {
@@ -382,10 +366,7 @@ fn post_instagram_story_not_buried_by_25_os_files() {
         show_explain: false,
     };
     stats.hit_limit = Some("max-files");
-    let pretty = must_ok(
-        try_render_output(&outcome, &stats, OutputFormat::Pretty, meta, alloc),
-        "test output",
-    );
+    let pretty = must_ok(try_render_output(&outcome, &stats, OutputFormat::Pretty, meta, alloc), "test output");
     assert!(pretty.as_str().contains("walk stopped at bound (max-files); raise"));
     assert!(pretty.as_str().contains("TRUNCATED"));
     assert!(pretty.as_str().contains("/tmp/bfind-post-instagram-story-12345678.txt"));
@@ -402,10 +383,7 @@ fn simd_scanner_handles_binary_exclusions_phrases_and_lines() {
 
     let q = must_ok(Query::parse("\"instagram story\" -deprecated", false, alloc), "test allocation");
     let good = b"line 1\nline 2\n// Post an Instagram story from the Mac\nline 4\n";
-    let scan = must_some(
-        must_ok(scan_content(good, &q, 2, alloc), "test allocation"),
-        "should match phrase",
-    );
+    let scan = must_some(must_ok(scan_content(good, &q, 2, alloc), "test allocation"), "should match phrase");
     assert_eq!(scan.phrase_hits, 1);
     assert_eq!(scan.snippets[0].line_no, 3);
     assert!(scan.snippets[0].has_phrase);
@@ -449,14 +427,9 @@ fn ranking_is_100_percent_deterministic_under_reversed_input_order() {
                 must_ok(cands.try_push(c).map_err(|e| e.why), "test allocation");
             }
         }
-        let out = must_ok(
-            rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc),
-            "rank search results",
-        );
-        out.all_ranked
-            .iter()
-            .map(|h| std::string::String::from(h.rel_path.as_str()))
-            .collect()
+        let out =
+            must_ok(rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc), "rank search results");
+        out.all_ranked.iter().map(|h| std::string::String::from(h.rel_path.as_str())).collect()
     };
 
     assert_eq!(run(false), run(true));
@@ -543,7 +516,8 @@ fn structured_tab_json_and_cli_parsing() {
     assert!(sf.as_str().starts_with("bfind-post-instagram-story-"));
     assert!(sf.as_str().ends_with(".txt"));
 
-    let args = ["post", "instagram", "story", "/Volumes/Projects", "-n", "15", "-f", "tab", "-e", ".JS, ,TS", "--ext=mjs"];
+    let args =
+        ["post", "instagram", "story", "/Volumes/Projects", "-n", "15", "-f", "tab", "-e", ".JS, ,TS", "--ext=mjs"];
     match must_ok(parse_args(&args, alloc), "parse args") {
         CliOutcome::Run(a) => {
             assert_eq!(a.query.as_str(), "post instagram story");
@@ -571,10 +545,7 @@ fn structured_tab_json_and_cli_parsing() {
     if let Some(c) = make_file_cand("insta-story/story.mjs", "insta-story", 2, b"story\n", &q, &mut stats, alloc) {
         must_ok(cands.try_push(c).map_err(|e| e.why), "test allocation");
     }
-    let out = must_ok(
-        rank_and_diversify(cands, &stats, &q, RankConfig::default(), alloc),
-        "rank search results",
-    );
+    let out = must_ok(rank_and_diversify(cands, &stats, &q, RankConfig::default(), alloc), "rank search results");
     let meta = RenderMeta {
         query: "story",
         root_display: ".",
@@ -597,12 +568,7 @@ fn code_input<'a>(rel_path: &'a str, project_bucket: &'a str, size: u64, mtime_s
 }
 
 fn default_test_index_cfg() -> IndexConfig {
-    IndexConfig {
-        include_hidden: false,
-        no_ignore: false,
-        max_depth: 64,
-        max_file_size: 2 * 1024 * 1024,
-    }
+    IndexConfig { include_hidden: false, no_ignore: false, max_depth: 64, max_file_size: 2 * 1024 * 1024 }
 }
 
 #[test]
@@ -676,14 +642,7 @@ fn index_roundtrip_determinism_and_always_scan_overflow() {
                 FileClass::Code,
                 Some(b"pub mod index;\npub fn search_trigrams() {}\n"),
             ),
-            (
-                "assets/logo.png",
-                "assets",
-                2,
-                1_750_000_070,
-                FileClass::Binary,
-                None,
-            ),
+            ("assets/logo.png", "assets", 2, 1_750_000_070, FileClass::Binary, None),
             (
                 "dist/minified.bundle.js",
                 "dist",
@@ -754,8 +713,8 @@ fn postings_decode_adjacent_ids_and_reject_invalid_varints() {
     assert!(IndexView::decode_postings(&[1, 2], 1).eq([1u32]));
 
     let malformed: &[&[u8]] = &[
-        &[0x80],                         // truncated
-        &[0x80, 0, 1],                   // redundant high zero
+        &[0x80],                            // truncated
+        &[0x80, 0, 1],                      // redundant high zero
         &[0xff, 0xff, 0xff, 0xff, 0x10, 1], // exceeds u32
         &[0x80, 0x80, 0x80, 0x80, 0x80, 1], // sixth byte
     ];
@@ -797,10 +756,7 @@ fn index_rejects_corrupt_truncated_bad_magic_version_and_root_loudly() {
     // 2. Bad magic
     let mut bad_magic = bytes.as_slice().to_vec();
     bad_magic[0] = b'X';
-    assert_eq!(
-        must_err(IndexView::open(&bad_magic, Some(root_hash)), "open index"),
-        IndexError::BadMagic(*b"XFX1")
-    );
+    assert_eq!(must_err(IndexView::open(&bad_magic, Some(root_hash)), "open index"), IndexError::BadMagic(*b"XFX1"));
 
     // 3. Reject both the previous format and an unknown future version.
     let mut bad_ver = bytes.as_slice().to_vec();
@@ -816,19 +772,13 @@ fn index_rejects_corrupt_truncated_bad_magic_version_and_root_loudly() {
     let mut flipped = bytes.as_slice().to_vec();
     let mid = flipped.len() / 2;
     flipped[mid] ^= 0x01;
-    assert_eq!(
-        must_err(IndexView::open(&flipped, Some(root_hash)), "open index"),
-        IndexError::ChecksumMismatch
-    );
+    assert_eq!(must_err(IndexView::open(&flipped, Some(root_hash)), "open index"), IndexError::ChecksumMismatch);
 
     // 5. Flipped checksum byte -> BLAKE3 checksum mismatch!
     let mut bad_sum = bytes.as_slice().to_vec();
     let last = bad_sum.len() - 1;
     bad_sum[last] ^= 0x80;
-    assert_eq!(
-        must_err(IndexView::open(&bad_sum, Some(root_hash)), "open index"),
-        IndexError::ChecksumMismatch
-    );
+    assert_eq!(must_err(IndexView::open(&bad_sum, Some(root_hash)), "open index"), IndexError::ChecksumMismatch);
 
     // 6. Wrong root hash -> RootHashMismatch!
     let other_root = hash_root_path(b"/Volumes/Projects/other");
@@ -1015,11 +965,7 @@ fn index_incremental_update_handles_modify_add_delete_byte_identically() {
         Some(b"fn unchanged_alpha() {}"),
         &mut extractor,
     );
-    b1.add_file_with_bytes(
-        code_input("src/modify.rs", "demo", 18, 100),
-        Some(b"fn old_version() {}"),
-        &mut extractor,
-    );
+    b1.add_file_with_bytes(code_input("src/modify.rs", "demo", 18, 100), Some(b"fn old_version() {}"), &mut extractor);
     let (bytes1, _) = must_ok(b1.finish_to_bytes(), "serialize index");
     let view1 = must_ok(IndexView::open(bytes1.as_slice(), Some(root_hash)), "open index");
 
@@ -1030,13 +976,15 @@ fn index_incremental_update_handles_modify_add_delete_byte_identically() {
     // - ADD `src/added.rs` -> `fn added_gamma() {}`
     let mut new_dirs = GuardedVec::new_in(alloc);
     must_ok(
-        new_dirs.try_push(DirInput {
-            rel_path: s("src", alloc),
-            project_bucket: s("demo", alloc),
-            depth: 1,
-            is_project_root: true,
-            dir_mtime_secs: 2000,
-        }).map_err(|e| e.why),
+        new_dirs
+            .try_push(DirInput {
+                rel_path: s("src", alloc),
+                project_bucket: s("demo", alloc),
+                depth: 1,
+                is_project_root: true,
+                dir_mtime_secs: 2000,
+            })
+            .map_err(|e| e.why),
         "test allocation",
     );
 
@@ -1054,7 +1002,8 @@ fn index_incremental_update_handles_modify_add_delete_byte_identically() {
             doc_len_approx: keep_old.doc_len_approx,
             always_scan: keep_old.always_scan,
             content_indexed: keep_old.content_indexed,
-        }).map_err(|e| e.why),
+        })
+        .map_err(|e| e.why),
         "test allocation",
     );
 
@@ -1068,40 +1017,42 @@ fn index_incremental_update_handles_modify_add_delete_byte_identically() {
 
     let mut changed = GuardedVec::new_in(alloc);
     must_ok(
-        changed.try_push(ChangedFileInput {
-            rel_path: s("src/modify.rs", alloc),
-            project_bucket: s("demo", alloc),
-            depth: 2,
-            size: len_u64(mod_body.len()),
-            mtime_secs: 2000,
-            file_class: FileClass::Code,
-            doc_len_approx: must_ok(u32::try_from((mod_body.len() / 5).max(1)), "doc length fits u32"),
-            always_scan: false,
-            content_indexed: true,
-            trigrams: mod_tris,
-        }).map_err(|e| e.why),
+        changed
+            .try_push(ChangedFileInput {
+                rel_path: s("src/modify.rs", alloc),
+                project_bucket: s("demo", alloc),
+                depth: 2,
+                size: len_u64(mod_body.len()),
+                mtime_secs: 2000,
+                file_class: FileClass::Code,
+                doc_len_approx: must_ok(u32::try_from((mod_body.len() / 5).max(1)), "doc length fits u32"),
+                always_scan: false,
+                content_indexed: true,
+                trigrams: mod_tris,
+            })
+            .map_err(|e| e.why),
         "test allocation",
     );
     must_ok(
-        changed.try_push(ChangedFileInput {
-            rel_path: s("src/added.rs", alloc),
-            project_bucket: s("demo", alloc),
-            depth: 2,
-            size: len_u64(add_body.len()),
-            mtime_secs: 2000,
-            file_class: FileClass::Code,
-            doc_len_approx: must_ok(u32::try_from((add_body.len() / 5).max(1)), "doc length fits u32"),
-            always_scan: false,
-            content_indexed: true,
-            trigrams: add_tris,
-        }).map_err(|e| e.why),
+        changed
+            .try_push(ChangedFileInput {
+                rel_path: s("src/added.rs", alloc),
+                project_bucket: s("demo", alloc),
+                depth: 2,
+                size: len_u64(add_body.len()),
+                mtime_secs: 2000,
+                file_class: FileClass::Code,
+                doc_len_approx: must_ok(u32::try_from((add_body.len() / 5).max(1)), "doc length fits u32"),
+                always_scan: false,
+                content_indexed: true,
+                trigrams: add_tris,
+            })
+            .map_err(|e| e.why),
         "test allocation",
     );
 
-    let (incr_bytes, _) = must_ok(
-        update_index_incremental(&view1, 2000, new_dirs, kept, changed, alloc),
-        "update index incremental",
-    );
+    let (incr_bytes, _) =
+        must_ok(update_index_incremental(&view1, 2000, new_dirs, kept, changed, alloc), "update index incremental");
     let view2 = must_ok(IndexView::open(incr_bytes.as_slice(), Some(root_hash)), "open index");
 
     // 1. Deleted file is gone and its unique token no longer matches!
@@ -1206,10 +1157,7 @@ fn cli_parses_index_flags() {
         big.push((i.wrapping_mul(31) ^ (i >> 8)).to_le_bytes()[0]);
     }
     let serial = compute_index_checksum(&big);
-    let chunk_hashes: std::vec::Vec<[u8; 32]> = big
-        .chunks(CHECKSUM_CHUNK_SIZE)
-        .map(blaze_blake3::hash)
-        .collect();
+    let chunk_hashes: std::vec::Vec<[u8; 32]> = big.chunks(CHECKSUM_CHUNK_SIZE).map(blaze_blake3::hash).collect();
     assert_eq!(chunk_hashes.len(), 3);
     assert_eq!(serial, combine_chunk_hashes(&chunk_hashes));
 }
@@ -1248,10 +1196,7 @@ fn expressive_queries_tab_json_explain_and_boolean_eval() {
     };
     assert!(eval_query_on_doc(&cq, &ctx_hit));
 
-    let ctx_excl = DocEvalContext {
-        content_bytes: Some(b"Install Instagram story helper"),
-        ..ctx_hit
-    };
+    let ctx_excl = DocEvalContext { content_bytes: Some(b"Install Instagram story helper"), ..ctx_hit };
     assert!(!eval_query_on_doc(&cq, &ctx_excl), "!install must exclude matching doc");
 
     let content_only = DocEvalContext {
@@ -1266,10 +1211,7 @@ fn expressive_queries_tab_json_explain_and_boolean_eval() {
     assert!(!eval_query_on_doc(&cq, &excluded_body));
 
     // Proximity phrase `"post story"~5` matches within 5 words, rejects beyond 5 words!
-    let cq_prox = must_ok(
-        CompiledQuery::from_cli_str("\"post story\"~3", false, &[], alloc),
-        "compile query",
-    );
+    let cq_prox = must_ok(CompiledQuery::from_cli_str("\"post story\"~3", false, &[], alloc), "compile query");
     let ctx_near = DocEvalContext { content_bytes: Some(b"post an instagram story today"), ..ctx_hit };
     let ctx_far = DocEvalContext { content_bytes: Some(b"post one two three four five story"), ..ctx_hit };
     assert!(eval_query_on_doc(&cq_prox, &ctx_near));
@@ -1277,12 +1219,7 @@ fn expressive_queries_tab_json_explain_and_boolean_eval() {
 
     // `--query-tab` & `--query-json` LLM structured queries!
     let tab_cq = must_ok(
-        CompiledQuery::from_tab(
-            "{must: [\"instagram\" \"story\"] must_not: [\"install\"]}",
-            false,
-            &[],
-            alloc,
-        ),
+        CompiledQuery::from_tab("{must: [\"instagram\" \"story\"] must_not: [\"install\"]}", false, &[], alloc),
         "parse tab query",
     );
     assert!(tab_cq.strict_boolean);
@@ -1290,33 +1227,19 @@ fn expressive_queries_tab_json_explain_and_boolean_eval() {
     assert!(!eval_query_on_doc(&tab_cq, &ctx_excl));
 
     let json_cq = must_ok(
-        CompiledQuery::from_json(
-            r#"{"must":["instagram","story"],"must_not":["install"]}"#,
-            false,
-            &[],
-            alloc,
-        ),
+        CompiledQuery::from_json(r#"{"must":["instagram","story"],"must_not":["install"]}"#, false, &[], alloc),
         "parse json query",
     );
     assert!(eval_query_on_doc(&json_cq, &ctx_hit));
     assert!(!eval_query_on_doc(&json_cq, &ctx_excl));
 
     // Boost multiplier `story^3` propagates into `legacy.terms`!
-    let cq_boost = must_ok(
-        CompiledQuery::from_cli_str("insta story^3", false, &[], alloc),
-        "compile query",
-    );
-    let story_term = must_some(
-        cq_boost.legacy.terms.iter().find(|t| t.lower.as_str() == "story"),
-        "story term",
-    );
+    let cq_boost = must_ok(CompiledQuery::from_cli_str("insta story^3", false, &[], alloc), "compile query");
+    let story_term = must_some(cq_boost.legacy.terms.iter().find(|t| t.lower.as_str() == "story"), "story term");
     assert!((story_term.boost - 3.0).abs() < 1e-4);
 
     // CLI parsing for all new flags!
-    match must_ok(
-        parse_args(&["--explain", "(insta OR instagram) AND story !install"], alloc),
-        "parse args",
-    ) {
+    match must_ok(parse_args(&["--explain", "(insta OR instagram) AND story !install"], alloc), "parse args") {
         CliOutcome::Run(a) => {
             assert!(a.explain);
             assert_eq!(a.query.as_str(), "(insta OR instagram) AND story !install");
@@ -1356,10 +1279,7 @@ fn multimodal_code_symbols_pdf_and_subtitles_evaluation() {
     // 1. Code symbols (`fn:rank_and_diversify`) matches definition line ONLY, not call sites!
     let src = b"// header\nfn helper() { rank_and_diversify(); }\npub fn rank_and_diversify(x: u32) {}\n";
     let syms = bfind_extract::extract_code_symbols(src, bfind_extract::CodeLang::Rust, 256, alloc);
-    let cq_fn = must_ok(
-        CompiledQuery::from_cli_str("fn:rank_and_diversify", false, &[], alloc),
-        "compile query",
-    );
+    let cq_fn = must_ok(CompiledQuery::from_cli_str("fn:rank_and_diversify", false, &[], alloc), "compile query");
     assert!(cq_fn.needs_code_symbols);
 
     let ctx_def = DocEvalContext {
@@ -1391,16 +1311,14 @@ fn multimodal_code_symbols_pdf_and_subtitles_evaluation() {
     // Call-site-only file MUST NOT match `fn:rank_and_diversify`!
     let call_only = b"fn caller() { rank_and_diversify(); }\n";
     let call_syms = bfind_extract::extract_code_symbols(call_only, bfind_extract::CodeLang::Rust, 256, alloc);
-    let ctx_call = DocEvalContext { content_bytes: Some(call_only), code_symbols: Some(call_syms.as_slice()), ..ctx_def };
+    let ctx_call =
+        DocEvalContext { content_bytes: Some(call_only), code_symbols: Some(call_syms.as_slice()), ..ctx_def };
     assert!(!eval_query_on_doc(&cq_fn, &ctx_call));
 
     // 2. Compressed PDF extraction (`blaze-deflate` /FlateDecode) + `kind:pdf pages:>=1`!
     let stream_body = b"BT /F1 12 Tf (Attention Is All You Need) Tj ET";
     let mut compressed = blaze_own::Vec::new_in(alloc);
-    must_ok(
-        blaze_deflate::zlib(stream_body, blaze_deflate::Level::Default, alloc, &mut compressed),
-        "compress stream",
-    );
+    must_ok(blaze_deflate::zlib(stream_body, blaze_deflate::Level::Default, alloc, &mut compressed), "compress stream");
     let mut pdf_bytes = std::vec::Vec::new();
     pdf_bytes.extend_from_slice(b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n2 0 obj << /Title (Attention Paper) >> endobj\n3 0 obj << /Filter /FlateDecode /Length ");
     pdf_bytes.extend_from_slice(std::format!("{}", compressed.len()).as_bytes());
@@ -1412,10 +1330,8 @@ fn multimodal_code_symbols_pdf_and_subtitles_evaluation() {
     assert_eq!(pdf_doc.page_count, 1);
     assert!(pdf_doc.text.as_str().contains("Attention Is All You Need"));
 
-    let cq_pdf = must_ok(
-        CompiledQuery::from_cli_str("attention kind:pdf pages:>=1", false, &[], alloc),
-        "compile query",
-    );
+    let cq_pdf =
+        must_ok(CompiledQuery::from_cli_str("attention kind:pdf pages:>=1", false, &[], alloc), "compile query");
     assert!(cq_pdf.needs_pdf);
     let ctx_pdf = DocEvalContext {
         is_dir: false,
@@ -1498,7 +1414,10 @@ fn bfind_gpu_kernels_cosine_bloom_bm25_and_msl_end_to_end() {
     let alloc = test_alloc();
 
     // 1. Unsupported non-PNG bytes must return None (never fabricate synthetic pixel data!).
-    assert!(extract_visual_descriptor(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1], alloc).is_none());
+    assert!(
+        extract_visual_descriptor(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1], alloc)
+            .is_none()
+    );
 
     // Real 8-bit RGB PNG perceptual visual descriptor + GPU `cosine_similarity_64` dispatch!
     let descriptor = |r, g, b| {
@@ -1546,19 +1465,13 @@ fn llm_facets_emitted_in_tab_and_json_formats() {
     let query = must_ok(Query::parse("story", false, alloc), "test allocation");
     let mut stats = CorpusStats::default();
     let mut cands = GuardedVec::new_in(alloc);
-    for (p, proj) in [
-        ("proj_a/story.mjs", "proj_a"),
-        ("proj_a/story.rs", "proj_a"),
-        ("proj_b/story.rs", "proj_b"),
-    ] {
+    for (p, proj) in [("proj_a/story.mjs", "proj_a"), ("proj_a/story.rs", "proj_a"), ("proj_b/story.rs", "proj_b")] {
         if let Some(c) = make_file_cand(p, proj, 2, b"story\n", &query, &mut stats, alloc) {
             must_ok(cands.try_push(c).map_err(|e| e.why), "test allocation");
         }
     }
-    let outcome = must_ok(
-        rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc),
-        "rank search results",
-    );
+    let outcome =
+        must_ok(rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc), "rank search results");
     let meta = RenderMeta {
         query: "story",
         root_display: ".",
@@ -1659,10 +1572,8 @@ fn on_demand_per_chunk_merkle_verification_catches_corrupt_touched_chunk() {
     let corrupt_pos = payload_end - 1; // inside the last posting chunk!
     corrupt[corrupt_pos] ^= 0x01;
 
-    let corrupt_view = must_ok(
-        IndexView::open_lazy(&corrupt, Some(root_hash)),
-        "open_lazy skips untouched tail posting chunk",
-    );
+    let corrupt_view =
+        must_ok(IndexView::open_lazy(&corrupt, Some(root_hash)), "open_lazy skips untouched tail posting chunk");
     assert!(corrupt_view.trigram_entry(corrupt_view.trigram_count() - 1).is_none());
     assert_eq!(
         must_err(query_candidates(&corrupt_view, &q_hi, usize::MAX, &[], alloc), "query candidates"),
@@ -1684,21 +1595,9 @@ fn refresh_lock_payload_and_staleness_rules() {
     assert_eq!(parsed, RefreshLockPayload { pid: 42_123, created_at_secs: 1_750_000_999 });
 
     // Live PID within TTL -> NOT stale.
-    assert!(!is_refresh_lock_stale(
-        Some(parsed),
-        true,
-        1_750_001_050,
-        51,
-        REFRESH_LOCK_MAX_AGE_SECS,
-    ));
+    assert!(!is_refresh_lock_stale(Some(parsed), true, 1_750_001_050, 51, REFRESH_LOCK_MAX_AGE_SECS,));
     // Dead PID -> IMMEDIATELY stale (even 0s old!).
-    assert!(is_refresh_lock_stale(
-        Some(parsed),
-        false,
-        1_750_000_999,
-        0,
-        REFRESH_LOCK_MAX_AGE_SECS,
-    ));
+    assert!(is_refresh_lock_stale(Some(parsed), false, 1_750_000_999, 0, REFRESH_LOCK_MAX_AGE_SECS,));
     // Live PID beyond max age -> stale (guards against PID reuse / hung refresh).
     assert!(is_refresh_lock_stale(
         Some(parsed),
@@ -1710,19 +1609,10 @@ fn refresh_lock_payload_and_staleness_rules() {
     // Empty/corrupt payload inside creation grace window -> NOT stale yet (avoid sibling race).
     assert!(!is_refresh_lock_stale(None, false, 100, 1, REFRESH_LOCK_MAX_AGE_SECS));
     // Empty/corrupt payload past creation grace window -> stale!
-    assert!(is_refresh_lock_stale(
-        None,
-        false,
-        100,
-        REFRESH_LOCK_EMPTY_GRACE_SECS,
-        REFRESH_LOCK_MAX_AGE_SECS,
-    ));
+    assert!(is_refresh_lock_stale(None, false, 100, REFRESH_LOCK_EMPTY_GRACE_SECS, REFRESH_LOCK_MAX_AGE_SECS,));
 }
 
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 #[test]
 fn refresh_lock_atomic_excl_and_stale_pid_reaping() {
     use blaze_sys::posix::io::{CWD, OpenFlags, close, openat, pwrite};
@@ -1757,16 +1647,9 @@ fn refresh_lock_atomic_excl_and_stale_pid_reaping() {
     assert!(!is_refresh_lock_stale(Some(parsed), alive, 1_750_000_010, 10, REFRESH_LOCK_MAX_AGE_SECS));
 
     // 3. Overwrite lockfile with a dead PID (probe downward from 999_999 to guarantee ESRCH).
-    let dead_pid = must_some(
-        (900_000u32..=999_999u32)
-            .rev()
-            .find(|&p| probe(p) == Err(Errno::Srch)),
-        "find unused PID",
-    );
-    must_ok(
-        std::fs::write(&lock_path, format_refresh_lock_payload(dead_pid, 1_750_000_000)),
-        "write stale lock",
-    );
+    let dead_pid =
+        must_some((900_000u32..=999_999u32).rev().find(|&p| probe(p) == Err(Errno::Srch)), "find unused PID");
+    must_ok(std::fs::write(&lock_path, format_refresh_lock_payload(dead_pid, 1_750_000_000)), "write stale lock");
 
     let err2 = must_err(openat(CWD, sys_path, flags, 0o600), "openat");
     assert_eq!(err2, Errno::Exist);
@@ -1774,13 +1657,7 @@ fn refresh_lock_atomic_excl_and_stale_pid_reaping() {
     let stale_parsed = must_some(parse_refresh_lock_payload(&stale_bytes), "parse stale lock");
     let stale_alive = matches!(probe(stale_parsed.pid), Ok(()) | Err(Errno::Perm));
     assert!(!stale_alive);
-    assert!(is_refresh_lock_stale(
-        Some(stale_parsed),
-        stale_alive,
-        1_750_000_001,
-        1,
-        REFRESH_LOCK_MAX_AGE_SECS,
-    ));
+    assert!(is_refresh_lock_stale(Some(stale_parsed), stale_alive, 1_750_000_001, 1, REFRESH_LOCK_MAX_AGE_SECS,));
 
     // Reap stale lockfile and re-acquire atomically!
     must_ok(std::fs::remove_file(&lock_path), "reap stale lock");
@@ -1792,7 +1669,8 @@ fn refresh_lock_atomic_excl_and_stale_pid_reaping() {
         must_some(
             parse_refresh_lock_payload(&must_ok(std::fs::read(&lock_path), "read lock")),
             "parse refresh lock payload",
-        ).pid,
+        )
+        .pid,
         my_pid
     );
 
@@ -1820,11 +1698,7 @@ fn multi_term_candidate_cap_prioritizes_full_quorum() {
     // 400 noisy files match ONLY single term `post`.
     for i in 0..400 {
         let p = std::format!("src/noise_post_{i:03}.rs");
-        builder.add_file_with_bytes(
-            code_input(&p, "demo", 24, 100),
-            Some(b"http post handler body\n"),
-            &mut extractor,
-        );
+        builder.add_file_with_bytes(code_input(&p, "demo", 24, 100), Some(b"http post handler body\n"), &mut extractor);
     }
 
     let (bytes, _) = must_ok(builder.finish_to_bytes(), "serialize index");
@@ -1841,10 +1715,7 @@ fn multi_term_candidate_cap_prioritizes_full_quorum() {
     let quorum_found = plan
         .file_ids
         .iter()
-        .filter(|&&fid| {
-            view.file(fid)
-                .is_some_and(|rec| rec.rel_path.starts_with("src/quorum_"))
-        })
+        .filter(|&&fid| view.file(fid).is_some_and(|rec| rec.rel_path.starts_with("src/quorum_")))
         .count();
     assert_eq!(quorum_found, 20, "all 20 full-quorum files must be preserved");
 }
@@ -1855,12 +1726,7 @@ fn pretty_color_highlights_paths_snippets_stems_and_merges_overlaps() {
 
     // 1. Overlapping + case-insensitive terms merge cleanly into ONE non-nested span!
     let merged = must_ok(
-        collect_highlight_spans(
-            "Instagram story — 孫 志邈 🚀",
-            &["insta", "instagram", "gram", "story"],
-            false,
-            alloc,
-        ),
+        collect_highlight_spans("Instagram story — 孫 志邈 🚀", &["insta", "instagram", "gram", "story"], false, alloc),
         "test allocation",
     );
     assert_eq!(merged.as_slice(), [(0, 9), (10, 15)]);
@@ -1882,7 +1748,9 @@ fn pretty_color_highlights_paths_snippets_stems_and_merges_overlaps() {
     let query = must_ok(Query::parse("post instagram story", false, alloc), "test allocation");
     let mut stats = CorpusStats::default();
     let mut cands = GuardedVec::new_in(alloc);
-    if let Some(d) = make_dir_cand("andrewgazelka/insta-story", "andrewgazelka/insta-story", 2, true, &query, &mut stats, alloc) {
+    if let Some(d) =
+        make_dir_cand("andrewgazelka/insta-story", "andrewgazelka/insta-story", 2, true, &query, &mut stats, alloc)
+    {
         must_ok(cands.try_push(d).map_err(|e| e.why), "test allocation");
     }
     if let Some(f) = make_file_cand(
@@ -1896,10 +1764,8 @@ fn pretty_color_highlights_paths_snippets_stems_and_merges_overlaps() {
     ) {
         must_ok(cands.try_push(f).map_err(|e| e.why), "test allocation");
     }
-    let outcome = must_ok(
-        rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc),
-        "rank search results",
-    );
+    let outcome =
+        must_ok(rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc), "rank search results");
     let meta = RenderMeta {
         query: "post instagram story",
         root_display: "/Volumes/Projects",
@@ -1911,10 +1777,7 @@ fn pretty_color_highlights_paths_snippets_stems_and_merges_overlaps() {
         index_freshness: IndexFreshness::ServingCachedBgRefreshing,
         show_explain: false,
     };
-    let colored = must_ok(
-        try_render_output(&outcome, &stats, OutputFormat::Pretty, meta, alloc),
-        "test output",
-    );
+    let colored = must_ok(try_render_output(&outcome, &stats, OutputFormat::Pretty, meta, alloc), "test output");
     let s = colored.as_str();
 
     // Top hit burns at peak crimson (`ANSI_MATCH_RED`) for stem `insta`, `story`, `Post`, and `Instagram`!
@@ -1994,10 +1857,8 @@ fn pretty_logarithmic_heat_grading_truecolor_ansi16_and_fading() {
     ) {
         must_ok(cands.try_push(cold).map_err(|e| e.why), "test allocation");
     }
-    let outcome = must_ok(
-        rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc),
-        "rank search results",
-    );
+    let outcome =
+        must_ok(rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc), "rank search results");
     assert_eq!(outcome.top_results.len(), 2);
     let hot_score = outcome.top_results[0].score;
     let cold_score = outcome.top_results[1].score;
@@ -2016,16 +1877,10 @@ fn pretty_logarithmic_heat_grading_truecolor_ansi16_and_fading() {
         index_freshness: IndexFreshness::Fresh,
         show_explain: false,
     };
-    let tc = must_ok(
-        try_render_output(&outcome, &stats, OutputFormat::Pretty, meta_tc, alloc),
-        "test output",
-    );
+    let tc = must_ok(try_render_output(&outcome, &stats, OutputFormat::Pretty, meta_tc, alloc), "test output");
     let tc_str = tc.as_str();
     let results_lines: std::vec::Vec<&str> = tc_str.lines().collect();
-    let hot_line = must_some(
-        results_lines.iter().find(|l| l.contains("alpha") && l.contains(".rs")),
-        "hot row",
-    );
+    let hot_line = must_some(results_lines.iter().find(|l| l.contains("alpha") && l.contains(".rs")), "hot row");
     let cold_line = must_some(results_lines.iter().find(|l| l.contains("misc_99.txt")), "cold row");
     assert!(hot_line.contains(ANSI_MATCH_RED), "hot row should use peak bold crimson:\n{hot_line}");
     assert!(hot_line.contains("┃"), "hot row should use heavy rail:\n{hot_line}");
@@ -2034,10 +1889,7 @@ fn pretty_logarithmic_heat_grading_truecolor_ansi16_and_fading() {
 
     // 4. Ansi16 fallback: zero 24-bit `38;2;` sequences, bold bright red on hot row, dim `\x1b[2m` on cold row.
     let meta_16 = RenderMeta { color: ColorSupport::Ansi16, ..meta_tc };
-    let a16 = must_ok(
-        try_render_output(&outcome, &stats, OutputFormat::Pretty, meta_16, alloc),
-        "test output",
-    );
+    let a16 = must_ok(try_render_output(&outcome, &stats, OutputFormat::Pretty, meta_16, alloc), "test output");
     let a16_str = a16.as_str();
     assert!(!a16_str.contains("38;2;"), "Ansi16 must never emit 24-bit TrueColor escapes:\n{a16_str}");
     assert!(a16_str.contains("\x1b[1;91m"), "Ansi16 hot hit must use bold bright red:\n{a16_str}");
@@ -2046,15 +1898,36 @@ fn pretty_logarithmic_heat_grading_truecolor_ansi16_and_fading() {
 
 #[test]
 fn color_support_detects_truecolor_ansi16_and_none() {
-    assert_eq!(ColorSupport::detect(false, false, Some("truecolor"), Some("ghostty"), Some("xterm-256color"), true), ColorSupport::None);
-    assert_eq!(ColorSupport::detect(true, true, Some("truecolor"), Some("ghostty"), Some("xterm-256color"), true), ColorSupport::None);
+    assert_eq!(
+        ColorSupport::detect(false, false, Some("truecolor"), Some("ghostty"), Some("xterm-256color"), true),
+        ColorSupport::None
+    );
+    assert_eq!(
+        ColorSupport::detect(true, true, Some("truecolor"), Some("ghostty"), Some("xterm-256color"), true),
+        ColorSupport::None
+    );
     assert_eq!(ColorSupport::detect(true, false, None, None, Some("dumb"), false), ColorSupport::None);
-    assert_eq!(ColorSupport::detect(true, false, Some("truecolor"), None, Some("xterm-256color"), false), ColorSupport::TrueColor);
-    assert_eq!(ColorSupport::detect(true, false, Some("24bit"), None, Some("xterm-256color"), false), ColorSupport::TrueColor);
-    assert_eq!(ColorSupport::detect(true, false, None, Some("ghostty"), Some("xterm-256color"), false), ColorSupport::TrueColor);
-    assert_eq!(ColorSupport::detect(true, false, None, Some("iTerm.app"), Some("xterm-256color"), false), ColorSupport::TrueColor);
+    assert_eq!(
+        ColorSupport::detect(true, false, Some("truecolor"), None, Some("xterm-256color"), false),
+        ColorSupport::TrueColor
+    );
+    assert_eq!(
+        ColorSupport::detect(true, false, Some("24bit"), None, Some("xterm-256color"), false),
+        ColorSupport::TrueColor
+    );
+    assert_eq!(
+        ColorSupport::detect(true, false, None, Some("ghostty"), Some("xterm-256color"), false),
+        ColorSupport::TrueColor
+    );
+    assert_eq!(
+        ColorSupport::detect(true, false, None, Some("iTerm.app"), Some("xterm-256color"), false),
+        ColorSupport::TrueColor
+    );
     assert_eq!(ColorSupport::detect(true, false, None, None, Some("tmux-direct"), false), ColorSupport::TrueColor);
-    assert_eq!(ColorSupport::detect(true, false, None, Some("Apple_Terminal"), Some("xterm-256color"), false), ColorSupport::Ansi16);
+    assert_eq!(
+        ColorSupport::detect(true, false, None, Some("Apple_Terminal"), Some("xterm-256color"), false),
+        ColorSupport::Ansi16
+    );
     assert_eq!(ColorSupport::detect(true, false, None, None, Some("xterm-256color"), false), ColorSupport::Ansi16);
 }
 
@@ -2075,10 +1948,8 @@ fn color_strictly_off_when_disabled_or_structured_and_freshness_emitted() {
     ) {
         must_ok(cands.try_push(f).map_err(|e| e.why), "test allocation");
     }
-    let outcome = must_ok(
-        rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc),
-        "rank search results",
-    );
+    let outcome =
+        must_ok(rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc), "rank search results");
 
     // 1. Pretty with `ColorSupport::None` -> strictly ZERO `\x1b` bytes!
     let meta_plain = RenderMeta {
@@ -2092,10 +1963,7 @@ fn color_strictly_off_when_disabled_or_structured_and_freshness_emitted() {
         index_freshness: IndexFreshness::Fresh,
         show_explain: false,
     };
-    let plain = must_ok(
-        try_render_output(&outcome, &stats, OutputFormat::Pretty, meta_plain, alloc),
-        "test output",
-    );
+    let plain = must_ok(try_render_output(&outcome, &stats, OutputFormat::Pretty, meta_plain, alloc), "test output");
     assert!(!plain.as_str().contains('\x1b'), "plain pretty output must contain 0 ESC bytes");
 
     // 2. Even if `ColorSupport::TrueColor`, Tab / Json / Paths / Spill MUST emit ZERO `\x1b` bytes!
@@ -2104,18 +1972,9 @@ fn color_strictly_off_when_disabled_or_structured_and_freshness_emitted() {
         index_freshness: IndexFreshness::ServingCachedBgRefreshing,
         ..meta_plain
     };
-    let tab = must_ok(
-        try_render_output(&outcome, &stats, OutputFormat::Tab, meta_colored, alloc),
-        "test output",
-    );
-    let json = must_ok(
-        try_render_output(&outcome, &stats, OutputFormat::Json, meta_colored, alloc),
-        "test output",
-    );
-    let paths = must_ok(
-        try_render_output(&outcome, &stats, OutputFormat::Paths, meta_colored, alloc),
-        "test output",
-    );
+    let tab = must_ok(try_render_output(&outcome, &stats, OutputFormat::Tab, meta_colored, alloc), "test output");
+    let json = must_ok(try_render_output(&outcome, &stats, OutputFormat::Json, meta_colored, alloc), "test output");
+    let paths = must_ok(try_render_output(&outcome, &stats, OutputFormat::Paths, meta_colored, alloc), "test output");
     let spill = must_ok(try_render_spill_file(&outcome, &stats, meta_colored, alloc), "test output");
 
     assert!(!tab.as_str().contains('\x1b'), "tab output must contain 0 ESC bytes");
@@ -2135,10 +1994,8 @@ fn control_characters_in_paths_cannot_create_output_records() {
     let query = must_ok(Query::parse("story", false, alloc), "parse query");
     let mut stats = CorpusStats::default();
     let mut cands = GuardedVec::new_in(alloc);
-    let file = must_some(
-        make_file_cand("界\n\x1bstory.rs", "demo", 1, b"story", &query, &mut stats, alloc),
-        "matching file",
-    );
+    let file =
+        must_some(make_file_cand("界\n\x1bstory.rs", "demo", 1, b"story", &query, &mut stats, alloc), "matching file");
     must_ok(cands.try_push(file).map_err(|e| e.why), "test allocation");
     let outcome = must_ok(rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc), "rank");
     let meta = RenderMeta {
@@ -2169,20 +2026,14 @@ fn cross_script_folding_diacritics_kana_and_cjk_bigrams() {
     let q_accent = must_ok(Query::parse("café", false, alloc), "test allocation");
     assert_eq!(q_accent.terms[0].lower.as_str(), "cafe");
     let scan1 = must_some(
-        must_ok(
-            scan_content(b"Best cafe espresso in town\n", &q_accent, 1, alloc),
-            "test allocation",
-        ),
+        must_ok(scan_content(b"Best cafe espresso in town\n", &q_accent, 1, alloc), "test allocation"),
         "query `café` must match ASCII `cafe`",
     );
     assert_eq!(scan1.term_hits[0].exact_word, 1);
 
     let q_plain = must_ok(Query::parse("cafe", false, alloc), "test allocation");
     let scan2 = must_some(
-        must_ok(
-            scan_content("Best café espresso in town\n".as_bytes(), &q_plain, 1, alloc),
-            "test allocation",
-        ),
+        must_ok(scan_content("Best café espresso in town\n".as_bytes(), &q_plain, 1, alloc), "test allocation"),
         "query `cafe` must match accented `café`",
     );
     assert_eq!(scan2.term_hits[0].exact_word, 1);
@@ -2193,10 +2044,7 @@ fn cross_script_folding_diacritics_kana_and_cjk_bigrams() {
     // 2. Katakana <-> Hiragana folding: `インスタ` matches `いんすた`!
     let q_kata = must_ok(Query::parse("インスタ", false, alloc), "test allocation");
     let scan_kana = must_some(
-        must_ok(
-            scan_content("いんすた ストーリー 投稿ガイド\n".as_bytes(), &q_kata, 1, alloc),
-            "test allocation",
-        ),
+        must_ok(scan_content("いんすた ストーリー 投稿ガイド\n".as_bytes(), &q_kata, 1, alloc), "test allocation"),
         "Katakana `インスタ` must match Hiragana `いんすた`",
     );
     assert!(scan_kana.term_hits[0].exact_word >= 1);
@@ -2251,19 +2099,13 @@ fn persistent_bsg1_navboost_voting_lifts_oov_codename_and_rejects_corruption() {
 
     // Corruption control: flipping 1 byte MUST fail loudly with ChecksumMismatch!
     encoded.as_mut_slice()[16] ^= 0xff;
-    assert_eq!(
-        SignalLedger::decode_bsg1(encoded.as_slice(), alloc).err(),
-        Some(LedgerError::ChecksumMismatch)
-    );
+    assert_eq!(SignalLedger::decode_bsg1(encoded.as_slice(), alloc).err(), Some(LedgerError::ChecksumMismatch));
 
     // Now search for `"xyzzynova"`: `other/xyzzynova_mention.txt` matches lexically, while
     // `projects/secret_launch.md` is a ZERO-lexical-overlap OOV codename doc lifted by Navboost!
     let query = must_ok(Query::parse("xyzzynova", false, alloc), "test allocation");
     let q_sigs = [query_signature("xyzzynova")];
-    let nav_docs = must_ok(
-        collect_positive_navboost_docs(&restored, &q_sigs, now_ms, alloc),
-        "test allocation",
-    );
+    let nav_docs = must_ok(collect_positive_navboost_docs(&restored, &q_sigs, now_ms, alloc), "test allocation");
     assert_eq!(nav_docs.as_slice(), &[oov_doc_id]);
 
     let mut stats = CorpusStats::default();
@@ -2282,21 +2124,23 @@ fn persistent_bsg1_navboost_voting_lifts_oov_codename_and_rejects_corruption() {
     // OOV codename doc has empty `path_match` and `content: None` (zero lexical hits!).
     stats.total_files_scanned += 1;
     must_ok(
-        cands.try_push(Candidate {
-            kind: EntryKind::File,
-            rel_path: s("projects/secret_launch.md", alloc),
-            project_bucket: s("projects", alloc),
-            depth: 2,
-            is_project_root: false,
-            mtime_secs: 1_750_000_000,
-            file_size: 128,
-            file_class: FileClass::Doc,
-            path_match: PathMatchSummary::empty(),
-            content: None,
-            extra_score: 0.0,
-            extra_boost: 1.0,
-            meta_snippets: GuardedVec::new_in(alloc),
-        }).map_err(|e| e.why),
+        cands
+            .try_push(Candidate {
+                kind: EntryKind::File,
+                rel_path: s("projects/secret_launch.md", alloc),
+                project_bucket: s("projects", alloc),
+                depth: 2,
+                is_project_root: false,
+                mtime_secs: 1_750_000_000,
+                file_size: 128,
+                file_class: FileClass::Doc,
+                path_match: PathMatchSummary::empty(),
+                content: None,
+                extra_score: 0.0,
+                extra_boost: 1.0,
+                meta_snippets: GuardedVec::new_in(alloc),
+            })
+            .map_err(|e| e.why),
         "test allocation",
     );
 
@@ -2307,11 +2151,10 @@ fn persistent_bsg1_navboost_voting_lifts_oov_codename_and_rejects_corruption() {
         now_ms,
         cochange_groups: &[],
     };
-    let outcome =
-        must_ok(
-            rank_and_diversify_with_signals(cands, &stats, &query, &signals, RankConfig::default(), alloc),
-            "rank search results",
-        );
+    let outcome = must_ok(
+        rank_and_diversify_with_signals(cands, &stats, &query, &signals, RankConfig::default(), alloc),
+        "rank search results",
+    );
     assert_eq!(outcome.top_results.len(), 2);
     assert_eq!(
         outcome.top_results[0].rel_path.as_str(),
@@ -2326,10 +2169,8 @@ fn persistent_bsg1_navboost_voting_lifts_oov_codename_and_rejects_corruption() {
 fn multi_branch_cross_language_rrf_tab_and_top_scripts_facet() {
     let alloc = test_alloc();
     let tab_query = r#"{branches: [{terms: "instagram story", lang: "en", weight: 1.0}, {terms: "インスタ ストーリー", lang: "ja", weight: 0.9}]}"#;
-    let cq = must_ok(
-        CompiledQuery::from_tab(tab_query, false, &[], alloc),
-        "multi-branch --query-tab must parse cleanly",
-    );
+    let cq =
+        must_ok(CompiledQuery::from_tab(tab_query, false, &[], alloc), "multi-branch --query-tab must parse cleanly");
     assert_eq!(cq.branches.len(), 2);
     assert!((cq.rrf_k - 60.0).abs() < 1e-4);
 
@@ -2355,9 +2196,7 @@ fn multi_branch_cross_language_rrf_tab_and_top_scripts_facet() {
         let mut st = CorpusStats::default();
         let mut cands = GuardedVec::new_in(alloc);
         for &(path, proj, body) in &corpus {
-            if let Some(c) =
-                make_file_cand(path, proj, 2, body, &branch.compiled.legacy, &mut st, alloc)
-            {
+            if let Some(c) = make_file_cand(path, proj, 2, body, &branch.compiled.legacy, &mut st, alloc) {
                 must_ok(cands.try_push(c).map_err(|e| e.why), "test allocation");
             }
         }
@@ -2371,13 +2210,7 @@ fn multi_branch_cross_language_rrf_tab_and_top_scripts_facet() {
     }
 
     let fused = must_ok(
-        fuse_branches_rrf(
-            branch_outcomes.as_slice(),
-            cq.rrf_k,
-            &RankSignals::default(),
-            RankConfig::default(),
-            alloc,
-        ),
+        fuse_branches_rrf(branch_outcomes.as_slice(), cq.rrf_k, &RankSignals::default(), RankConfig::default(), alloc),
         "rank search results",
     );
 
@@ -2400,18 +2233,9 @@ fn multi_branch_cross_language_rrf_tab_and_top_scripts_facet() {
         index_freshness: IndexFreshness::Unindexed,
         show_explain: true,
     };
-    let tab_out = must_ok(
-        try_render_output(&fused, &total_stats, OutputFormat::Tab, meta, alloc),
-        "test output",
-    );
-    let json_out = must_ok(
-        try_render_output(&fused, &total_stats, OutputFormat::Json, meta, alloc),
-        "test output",
-    );
-    let pretty_out = must_ok(
-        try_render_output(&fused, &total_stats, OutputFormat::Pretty, meta, alloc),
-        "test output",
-    );
+    let tab_out = must_ok(try_render_output(&fused, &total_stats, OutputFormat::Tab, meta, alloc), "test output");
+    let json_out = must_ok(try_render_output(&fused, &total_stats, OutputFormat::Json, meta, alloc), "test output");
+    let pretty_out = must_ok(try_render_output(&fused, &total_stats, OutputFormat::Pretty, meta, alloc), "test output");
 
     // Verify `top_scripts` facet + transparent 5-signal breakdown fields across Tab, JSON, and Pretty!
     assert!(tab_out.as_str().contains("top_scripts"));
@@ -2451,26 +2275,15 @@ fn graph_authority_cochange_and_cli_vote_touch_signal_parsing() {
         doc_id_for_rel_path("", "core/worker.rs"),
     ];
     let groups: [&[blaze_search::model::DocId]; 1] = [&g1];
-    let signals = RankSignals {
-        ledger: None,
-        query_sigs: &[],
-        root_prefix: "",
-        now_ms: 0,
-        cochange_groups: &groups,
-    };
-    let outcome =
-        must_ok(
-            rank_and_diversify_with_signals(cands, &stats, &query, &signals, RankConfig::default(), alloc),
-            "rank search results",
-        );
-    let core_hit = must_some(
-        outcome.all_ranked.iter().find(|h| h.rel_path.as_str() == "core/scheduler.rs"),
-        "scheduler hit",
+    let signals = RankSignals { ledger: None, query_sigs: &[], root_prefix: "", now_ms: 0, cochange_groups: &groups };
+    let outcome = must_ok(
+        rank_and_diversify_with_signals(cands, &stats, &query, &signals, RankConfig::default(), alloc),
+        "rank search results",
     );
-    let misc_hit = must_some(
-        outcome.all_ranked.iter().find(|h| h.rel_path.as_str() == "misc/scheduler.rs"),
-        "scheduler hit",
-    );
+    let core_hit =
+        must_some(outcome.all_ranked.iter().find(|h| h.rel_path.as_str() == "core/scheduler.rs"), "scheduler hit");
+    let misc_hit =
+        must_some(outcome.all_ranked.iter().find(|h| h.rel_path.as_str() == "misc/scheduler.rs"), "scheduler hit");
     assert!(
         core_hit.breakdown.authority > misc_hit.breakdown.authority,
         "co-changed hub `core/scheduler.rs` ({:.3}) must exceed isolated `misc/scheduler.rs` ({:.3})",
@@ -2556,22 +2369,13 @@ fn codex_review_regressions_fuzzy_case_filter_author_termless() {
 
     // 3. Negative-only OR branch (`foo OR NOT bar`) marks `has_termless_branch = true`;
     //    `foo AND NOT bar` keeps `has_termless_branch = false`.
-    let cq_or_not = must_ok(
-        CompiledQuery::from_cli_str("foo OR NOT bar", false, &[], alloc),
-        "foo OR NOT bar",
-    );
+    let cq_or_not = must_ok(CompiledQuery::from_cli_str("foo OR NOT bar", false, &[], alloc), "foo OR NOT bar");
     assert!(cq_or_not.has_termless_branch);
-    let cq_and_not = must_ok(
-        CompiledQuery::from_cli_str("foo AND NOT bar", false, &[], alloc),
-        "foo AND NOT bar",
-    );
+    let cq_and_not = must_ok(CompiledQuery::from_cli_str("foo AND NOT bar", false, &[], alloc), "foo AND NOT bar");
     assert!(!cq_and_not.has_termless_branch);
 
     // 4. Quoted `author:"Jane Doe"` evaluates against PDF author metadata, NOT document body text!
-    let cq_auth = must_ok(
-        CompiledQuery::from_cli_str(r#"author:"Jane Doe""#, false, &[], alloc),
-        "author phrase",
-    );
+    let cq_auth = must_ok(CompiledQuery::from_cli_str(r#"author:"Jane Doe""#, false, &[], alloc), "author phrase");
     let author_jane = s("Jane Doe", alloc);
     let author_other = s("John Smith", alloc);
     let empty_txt = s("unrelated body text", alloc);
@@ -2613,11 +2417,7 @@ fn codex_review_regressions_fuzzy_case_filter_author_termless() {
         subtitle_text: None,
         case_sensitive: false,
     };
-    let ctx_no = DocEvalContext {
-        pdf: Some(&pdf_nonmatch),
-        content_bytes: Some(b"body mentions Jane Doe"),
-        ..ctx_yes
-    };
+    let ctx_no = DocEvalContext { pdf: Some(&pdf_nonmatch), content_bytes: Some(b"body mentions Jane Doe"), ..ctx_yes };
     assert!(eval_query_on_doc(&cq_auth, &ctx_yes));
     assert!(!eval_query_on_doc(&cq_auth, &ctx_no));
 
@@ -2625,10 +2425,7 @@ fn codex_review_regressions_fuzzy_case_filter_author_termless() {
     let mut builder = IndexBuilder::new([7u8; 32], default_test_index_cfg(), 1000, alloc);
     let mut ext = TrigramExtractor::new();
     let mut tris = GuardedVec::new_in(alloc);
-    assert!(matches!(
-        ext.extract_into(b"this file contains mesage typo", &mut tris),
-        ExtractOutcome::Indexed(_)
-    ));
+    assert!(matches!(ext.extract_into(b"this file contains mesage typo", &mut tris), ExtractOutcome::Indexed(_)));
     builder.add_file_with_trigrams(
         FileInput {
             rel_path: "notes.txt",
@@ -2664,10 +2461,8 @@ fn quoted_phrases_preserve_case_in_content_and_paths() {
     for query in [&parsed, &compiled.legacy] {
         // Both inputs match the second word. Only the first matches the entire phrase.
         for (text, expected) in [("Foo bar", 1), ("foo bar", 0)] {
-            let scan = must_some(
-                must_ok(scan_content(text.as_bytes(), query, 0, alloc), "scan allocation"),
-                "bar matches",
-            );
+            let scan =
+                must_some(must_ok(scan_content(text.as_bytes(), query, 0, alloc), "scan allocation"), "bar matches");
             assert_eq!(scan.phrase_hits, expected, "content {text}");
             let path = score_path_against_query(text, query, false);
             assert_eq!(path.phrase_hits, expected, "path {text}");
@@ -2678,10 +2473,7 @@ fn quoted_phrases_preserve_case_in_content_and_paths() {
 #[test]
 fn identifier_styles_match_this_is_cool_phrase_content_path_and_rank() {
     let alloc = test_alloc();
-    let cq_phrase = must_ok(
-        CompiledQuery::from_cli_str("\"this is cool\"", false, &[], alloc),
-        "compile query",
-    );
+    let cq_phrase = must_ok(CompiledQuery::from_cli_str("\"this is cool\"", false, &[], alloc), "compile query");
     let q_phrase = &cq_phrase.legacy;
 
     // 1. Content scanning: every identifier style (including CamelCase/PascalCase!) gets exact
@@ -2716,16 +2508,11 @@ fn identifier_styles_match_this_is_cool_phrase_content_path_and_rank() {
 
     // Negative controls: scattered words & cross-statement newlines must NOT trigger phrase_hits!
     let scattered = b"let this = 1;\nlet is = 2;\nlet cool = 3;\n";
-    let scan_scattered = must_some(
-        must_ok(scan_content(scattered, q_phrase, 2, alloc), "test allocation"),
-        "content match",
-    );
+    let scan_scattered =
+        must_some(must_ok(scan_content(scattered, q_phrase, 2, alloc), "test allocation"), "content match");
     assert_eq!(scan_scattered.phrase_hits, 0, "scattered lines must not match phrase");
     let semi_nl = b"this;\nis;\ncool;\n";
-    let scan_semi = must_some(
-        must_ok(scan_content(semi_nl, q_phrase, 2, alloc), "test allocation"),
-        "content match",
-    );
+    let scan_semi = must_some(must_ok(scan_content(semi_nl, q_phrase, 2, alloc), "test allocation"), "content match");
     assert_eq!(scan_semi.phrase_hits, 0, "newline/semicolon separation must not match phrase");
 
     if let Some(c) = make_file_cand("src/noise_cool.rs", "demo", 2, b"let cool = 42;\n", q_phrase, &mut stats, alloc) {
@@ -2736,13 +2523,7 @@ fn identifier_styles_match_this_is_cool_phrase_content_path_and_rank() {
     }
 
     let outcome = must_ok(
-        rank_and_diversify(
-            cands,
-            &stats,
-            q_phrase,
-            RankConfig { max_per_project: 20, ..RankConfig::default() },
-            alloc,
-        ),
+        rank_and_diversify(cands, &stats, q_phrase, RankConfig { max_per_project: 20, ..RankConfig::default() }, alloc),
         "rank search results",
     );
     // All 6 identifier-style files must have `has_phrase == true`, `has_exact_token == true`,
@@ -2778,10 +2559,8 @@ fn identifier_styles_match_this_is_cool_phrase_content_path_and_rank() {
     assert_eq!(scan_http.term_hits[1].exact_word, 1);
 
     let q_v2 = must_ok(Query::parse("\"v2 api\"", false, alloc), "test allocation");
-    let scan_v2 = must_some(
-        must_ok(scan_content(b"fn call_v2Api() {}\n", &q_v2, 1, alloc), "test allocation"),
-        "content match",
-    );
+    let scan_v2 =
+        must_some(must_ok(scan_content(b"fn call_v2Api() {}\n", &q_v2, 1, alloc), "test allocation"), "content match");
     assert_eq!(scan_v2.phrase_hits, 1);
     assert_eq!(scan_v2.term_hits[0].exact_word, 1);
     assert_eq!(scan_v2.term_hits[1].exact_word, 1);
@@ -2827,10 +2606,7 @@ fn cross_style_compound_identifier_queries_trigrams_symbols_and_highlights() {
         "HTTPServer",
         "http_server",
     ] {
-        let cq = must_ok(
-            CompiledQuery::from_cli_str(q_str, false, &[], alloc),
-            "compile query",
-        );
+        let cq = must_ok(CompiledQuery::from_cli_str(q_str, false, &[], alloc), "compile query");
         let plan = must_ok(query_candidates(&view, &cq.legacy, usize::MAX, &[], alloc), "query candidates");
         for &(path, body) in corpus.iter() {
             if must_ok(scan_content(body, &cq.legacy, 0, alloc), "test allocation").is_some() {
@@ -2893,10 +2669,7 @@ fn cross_style_compound_identifier_queries_trigrams_symbols_and_highlights() {
     assert!(!score_path_against_query("b/this_is_cool.rs", &q_cs, false).any_hit());
 
     // 4. Strict boolean & code-symbol queries cross-match (`fn:ThisIsCool` -> `fn this_is_cool`)!
-    let cq_fn = must_ok(
-        CompiledQuery::from_cli_str("fn:ThisIsCool", false, &[], alloc),
-        "compile query",
-    );
+    let cq_fn = must_ok(CompiledQuery::from_cli_str("fn:ThisIsCool", false, &[], alloc), "compile query");
     let syms_snake = bfind_extract::extract_code_symbols(
         b"pub fn this_is_cool() {}\n",
         bfind_extract::CodeLang::Rust,
@@ -2923,17 +2696,11 @@ fn cross_style_compound_identifier_queries_trigrams_symbols_and_highlights() {
         case_sensitive: false,
     };
     assert!(eval_query_on_doc(&cq_fn, &ctx_fn));
-    assert_eq!(
-        must_ok(find_matching_symbols(&cq_fn, syms_snake.as_slice(), 4, alloc), "test allocation").len(),
-        1,
-    );
+    assert_eq!(must_ok(find_matching_symbols(&cq_fn, syms_snake.as_slice(), 4, alloc), "test allocation").len(), 1,);
 
     // 5. Highlighting spans cover the full cross-style identifier!
     for sample in ["struct ThisIsCool {}", "fn this_is_cool() {}", "const THIS_IS_COOL = 1;"] {
-        let spans_phrase = must_ok(
-            collect_highlight_spans(sample, &["this is cool"], false, alloc),
-            "test allocation",
-        );
+        let spans_phrase = must_ok(collect_highlight_spans(sample, &["this is cool"], false, alloc), "test allocation");
         assert_eq!(spans_phrase.len(), 1, "expected 1 merged highlight span for phrase on `{sample}`");
         let (s, e) = spans_phrase[0];
         let highlighted = &sample[s..e];
@@ -2942,10 +2709,7 @@ fn cross_style_compound_identifier_queries_trigrams_symbols_and_highlights() {
             "unexpected highlighted slice `{highlighted}` in `{sample}`"
         );
 
-        let spans_camel = must_ok(
-            collect_highlight_spans(sample, &["ThisIsCool"], false, alloc),
-            "test allocation",
-        );
+        let spans_camel = must_ok(collect_highlight_spans(sample, &["ThisIsCool"], false, alloc), "test allocation");
         assert_eq!(spans_camel.len(), 1, "expected 1 highlight span for `ThisIsCool` on `{sample}`");
     }
 
@@ -2955,11 +2719,7 @@ fn cross_style_compound_identifier_queries_trigrams_symbols_and_highlights() {
     let mut b_cap = IndexBuilder::new([9u8; 32], default_test_index_cfg(), 1_750_000_000, alloc);
     for i in 0..500u32 {
         let p = std::format!("z/noise_{i:04}.rs");
-        b_cap.add_file_with_bytes(
-            code_input(&p, "proj", 16, 1_750_000_000),
-            Some(b"let cool = 1;\n"),
-            &mut extractor,
-        );
+        b_cap.add_file_with_bytes(code_input(&p, "proj", 16, 1_750_000_000), Some(b"let cool = 1;\n"), &mut extractor);
     }
     b_cap.add_file_with_bytes(
         code_input("z/target_camel.rs", "proj", 24, 1_750_000_000),
@@ -2978,10 +2738,7 @@ fn cross_style_compound_identifier_queries_trigrams_symbols_and_highlights() {
     );
     let (cap_bytes, _) = must_ok(b_cap.finish_to_bytes(), "serialize index");
     let cap_view = must_ok(IndexView::open(cap_bytes.as_slice(), Some([9u8; 32])), "open index");
-    let cq_p = must_ok(
-        CompiledQuery::from_cli_str("\"this is cool\"", false, &[], alloc),
-        "compile query",
-    );
+    let cq_p = must_ok(CompiledQuery::from_cli_str("\"this is cool\"", false, &[], alloc), "compile query");
     let cap_plan = must_ok(query_candidates(&cap_view, &cq_p.legacy, 50, &[], alloc), "query candidates");
     for target in ["z/target_camel.rs", "z/target_snake.rs", "z/target_upper.rs"] {
         let fid = must_some(cap_view.find_file_by_path(target), "indexed file").file_id;

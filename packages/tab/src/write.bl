@@ -173,14 +173,8 @@ impl<A: Allocator> Drop for Columns<'_, '_, A> {
 }
 
 enum WriteFrame<'v, 'a, A: Allocator> {
-    List {
-        items: &'v [Value<A>],
-        next: usize,
-    },
-    Map {
-        map: &'v Map<A>,
-        next: usize,
-    },
+    List { items: &'v [Value<A>], next: usize },
+    Map { map: &'v Map<A>, next: usize },
     Table {
         rows: core::iter::Enumerate<core::slice::Iter<'v, Value<A>>>,
         cols: Columns<'v, 'a, A>,
@@ -265,9 +259,8 @@ fn render<'a, A: Allocator>(
     out: &mut impl Output,
     options: WriteOptions,
 ) -> Result<(), WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
-    let mut frames = LinearGuard::new(cap::Vec::<WriteFrame<'_, 'a, A>>::new(), move |frames| {
-        frames.drop_with_fn(alloc, drop)
-    });
+    let mut frames =
+        LinearGuard::new(cap::Vec::<WriteFrame<'_, 'a, A>>::new(), move |frames| frames.drop_with_fn(alloc, drop));
     let stack = &mut *frames;
     let mut pending: Option<&Value<A>> = Some(value);
     let mut depth: usize = 0;
@@ -305,7 +298,11 @@ fn render<'a, A: Allocator>(
                         }
                         out.push_str("];");
                         stack.push(WriteFrame::Table {
-                            rows: items.iter().enumerate(), cols, row: 0, col: 0, in_row: false,
+                            rows: items.iter().enumerate(),
+                            cols,
+                            row: 0,
+                            col: 0,
+                            in_row: false,
                         });
                         depth += 1;
                     } else {
@@ -549,10 +546,8 @@ pub(super) fn meets_coverage(total_present: usize, total_cells: usize, min_cover
     (present_hi, present) >= (required_hi, required)
 }
 
-fn too_deep<'v, 'a, A: Allocator>(
-    stack: &[WriteFrame<'v, 'a, A>],
-    options: WriteOptions,
-) -> WriteError<Alloc<'a>> using alloc: Alloc<'a> {
+fn too_deep<'v, 'a, A: Allocator>(stack: &[WriteFrame<'v, 'a, A>], options: WriteOptions) -> WriteError<Alloc<'a>>
+using alloc: Alloc<'a> {
     WriteError {
         path: format_write_path(stack, options.keys),
         storage: alloc,
@@ -560,10 +555,8 @@ fn too_deep<'v, 'a, A: Allocator>(
     }
 }
 
-fn format_write_path<'v, 'a, A: Allocator>(
-    stack: &[WriteFrame<'v, 'a, A>],
-    keys: KeyOrder,
-) -> cap::String using alloc: Alloc<'a> {
+fn format_write_path<'v, 'a, A: Allocator>(stack: &[WriteFrame<'v, 'a, A>], keys: KeyOrder) -> cap::String
+using alloc: Alloc<'a> {
     let mut path = cap::String::new();
     let mut out = CapOutput { text: &mut path, alloc };
     for frame in stack.iter() {

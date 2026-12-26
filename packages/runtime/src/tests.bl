@@ -1,4 +1,7 @@
-use crate::{Plant, test::{CONTROL_SEEDS, control_case, root, world}};
+use crate::{
+    Plant,
+    test::{CONTROL_SEEDS, control_case, root, world},
+};
 
 mod arena;
 mod cell;

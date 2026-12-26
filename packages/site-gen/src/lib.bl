@@ -154,14 +154,9 @@ pub struct BuildInputs<'a> {
 /// One complete pure sans-IO site build: constructs the `blaze-ecs` site world, renders all HTML
 /// pages, typed CSS stylesheets, `search.json`, `sitemap.xml`, and `.gen/` metadata.
 /// Release the result with `files.drop_with_alloc_elems(alloc)`.
-pub fn generate_site<'a>(
-    inputs: &BuildInputs<'_>,
-    alloc: Alloc<'a>,
-) -> Result<Vec<GeneratedFile>, SiteGenError> {
+pub fn generate_site<'a>(inputs: &BuildInputs<'_>, alloc: Alloc<'a>) -> Result<Vec<GeneratedFile>, SiteGenError> {
     with alloc = alloc {
-        let site_world = LinearGuard::new(world::build_site_world()?, |site| {
-            site.world.drop_with(alloc)
-        });
+        let site_world = LinearGuard::new(world::build_site_world()?, |site| site.world.drop_with(alloc));
         pages::render_all(&site_world, inputs, alloc)
     }
 }

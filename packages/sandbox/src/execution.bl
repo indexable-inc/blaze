@@ -14,8 +14,8 @@
 
 use blaze_own::Alloc;
 
-use blaze_sandbox_plan::{Absent, HermeticError, HermeticRun, HermeticSpec, RootFiles};
 use blaze_runtime::cx::Cx;
+use blaze_sandbox_plan::{Absent, HermeticError, HermeticRun, HermeticSpec, RootFiles};
 
 /// A backend of [`blaze_sandbox_plan::Level::Execution`].
 pub trait ExecutionBackend: Sync {
@@ -24,7 +24,13 @@ pub trait ExecutionBackend: Sync {
     /// Why it cannot run today, or `None` when it can.
     fn absent(&self) -> Option<Absent>;
     /// `spec` run, determined.
-    fn run<'a>(&self, cx: &Cx, spec: &'a HermeticSpec<'a, super::VerifiedExec>, files: &dyn RootFiles, alloc: Alloc<'a>) -> Result<HermeticRun<'a>, HermeticError<'a>>;
+    fn run<'a>(
+        &self,
+        cx: &Cx,
+        spec: &'a HermeticSpec<'a, super::VerifiedExec>,
+        files: &dyn RootFiles,
+        alloc: Alloc<'a>,
+    ) -> Result<HermeticRun<'a>, HermeticError<'a>>;
 }
 
 /// D175's backend: blaze's launcher against a host-call system layer.
@@ -42,7 +48,13 @@ impl ExecutionBackend for BlazeLauncher {
         Some(LAUNCHER_ABSENT)
     }
 
-    fn run<'a>(&self, _cx: &Cx, spec: &'a HermeticSpec<'a, super::VerifiedExec>, _files: &dyn RootFiles, _alloc: Alloc<'a>) -> Result<HermeticRun<'a>, HermeticError<'a>> {
+    fn run<'a>(
+        &self,
+        _cx: &Cx,
+        spec: &'a HermeticSpec<'a, super::VerifiedExec>,
+        _files: &dyn RootFiles,
+        _alloc: Alloc<'a>,
+    ) -> Result<HermeticRun<'a>, HermeticError<'a>> {
         Err(refusal(self, LAUNCHER_ABSENT, spec))
     }
 }
@@ -56,7 +68,13 @@ impl ExecutionBackend for HypervisorSandbox {
         Some(Absent::OwnerHasNotAllowed)
     }
 
-    fn run<'a>(&self, _cx: &Cx, spec: &'a HermeticSpec<'a, super::VerifiedExec>, _files: &dyn RootFiles, _alloc: Alloc<'a>) -> Result<HermeticRun<'a>, HermeticError<'a>> {
+    fn run<'a>(
+        &self,
+        _cx: &Cx,
+        spec: &'a HermeticSpec<'a, super::VerifiedExec>,
+        _files: &dyn RootFiles,
+        _alloc: Alloc<'a>,
+    ) -> Result<HermeticRun<'a>, HermeticError<'a>> {
         Err(refusal(self, Absent::OwnerHasNotAllowed, spec))
     }
 }
@@ -64,8 +82,19 @@ impl ExecutionBackend for HypervisorSandbox {
 const LAUNCHER_ABSENT: Absent =
     Absent::NotBuilt { piece: "packages/comptime: the host-call system layer D175 runs code records against" };
 
-fn refusal<'a>(backend: &dyn ExecutionBackend, why: Absent, spec: &HermeticSpec<'a, super::VerifiedExec>) -> HermeticError<'a> {
-    HermeticError::new(spec.program().name(), blaze_sandbox_plan::Fault::LevelUnavailable { level: blaze_sandbox_plan::Level::Execution, backend: backend.name(), why })
+fn refusal<'a>(
+    backend: &dyn ExecutionBackend,
+    why: Absent,
+    spec: &HermeticSpec<'a, super::VerifiedExec>,
+) -> HermeticError<'a> {
+    HermeticError::new(
+        spec.program().name(),
+        blaze_sandbox_plan::Fault::LevelUnavailable {
+            level: blaze_sandbox_plan::Level::Execution,
+            backend: backend.name(),
+            why,
+        },
+    )
 }
 
 /// Every backend of the level, in the order they are tried for a program: blaze's own first.

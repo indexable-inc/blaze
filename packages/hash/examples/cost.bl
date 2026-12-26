@@ -31,8 +31,7 @@ use std::{
 };
 
 use blaze_hash::{
-    DigestKey, DigestState, FixedState, KeyHash, Map, MapOpts, OrderMap, OrderMapOpts, PlainKey,
-    digest_word, fold_part,
+    DigestKey, DigestState, FixedState, KeyHash, Map, MapOpts, OrderMap, OrderMapOpts, PlainKey, digest_word, fold_part,
 };
 use blaze_own::{Alloc, DropWith, Heap, cap::Vec};
 
@@ -176,32 +175,34 @@ fn main() {
             by_word.insert(id, at);
         }
 
-        let rows = with_probes(len, alloc, |ask_digests, ask_ids| [
-            (
-                "Digest",
-                "FixedState, by bytes",
-                ns_each(ask_digests, |key| plain.get(key).is_some()),
-                ns_each(ask_digests, |key| KeyHash::<Digest>::hash_key(&FixedState, key) & 1 == 0),
-            ),
-            (
-                "Digest",
-                "FixedState, by Hash (before)",
-                ns_each(ask_digests, |key| opaque.get(&Opaque(*key)).is_some()),
-                ns_each(ask_digests, |key| FixedState.hash_one(Opaque(*key)) & 1 == 0),
-            ),
-            (
-                "Id",
-                "FixedState, by Hash (today)",
-                ns_each(ask_ids, |key| by_hash.get(key).is_some()),
-                ns_each(ask_ids, |key| FixedState.hash_one(key) & 1 == 0),
-            ),
-            (
-                "Id",
-                "DigestState, by word",
-                ns_each(ask_ids, |key| by_word.get(key).is_some()),
-                ns_each(ask_ids, |key| KeyHash::<Id>::hash_key(&DigestState, key) & 1 == 0),
-            ),
-        ]);
+        let rows = with_probes(len, alloc, |ask_digests, ask_ids| {
+            [
+                (
+                    "Digest",
+                    "FixedState, by bytes",
+                    ns_each(ask_digests, |key| plain.get(key).is_some()),
+                    ns_each(ask_digests, |key| KeyHash::<Digest>::hash_key(&FixedState, key) & 1 == 0),
+                ),
+                (
+                    "Digest",
+                    "FixedState, by Hash (before)",
+                    ns_each(ask_digests, |key| opaque.get(&Opaque(*key)).is_some()),
+                    ns_each(ask_digests, |key| FixedState.hash_one(Opaque(*key)) & 1 == 0),
+                ),
+                (
+                    "Id",
+                    "FixedState, by Hash (today)",
+                    ns_each(ask_ids, |key| by_hash.get(key).is_some()),
+                    ns_each(ask_ids, |key| FixedState.hash_one(key) & 1 == 0),
+                ),
+                (
+                    "Id",
+                    "DigestState, by word",
+                    ns_each(ask_ids, |key| by_word.get(key).is_some()),
+                    ns_each(ask_ids, |key| KeyHash::<Id>::hash_key(&DigestState, key) & 1 == 0),
+                ),
+            ]
+        });
         for (key, table, hit, hash) in rows {
             println!("{len:>9} | {key:<6} | {table:<28} | {hit:>7.2} | {hash:>6.2}");
         }

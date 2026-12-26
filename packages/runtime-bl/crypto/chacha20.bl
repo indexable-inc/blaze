@@ -1,5 +1,5 @@
 //! RFC 8439 ChaCha20-Poly1305 with a 96-bit nonce and a full 128-bit tag.
-use super::{ct_eq, CryptoError};
+use super::{CryptoError, ct_eq};
 
 fn quarter(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
     s[a] = s[a].wrapping_add(s[b]);
@@ -150,12 +150,7 @@ fn tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 
 }
 
 /// Never reuse a nonce with the same key. Returns an empty vector on counter exhaustion.
-pub fn chacha20_poly1305_seal(
-    key: &[u8; 32],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    plaintext: &[u8],
-) -> Vec<u8> {
+pub fn chacha20_poly1305_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
     if plaintext.len() as u64 > MAX_BYTES {
         return Vec::new();
     }
@@ -185,8 +180,8 @@ pub fn chacha20_poly1305_open(
 
 #[cfg(test)]
 mod tests {
-    use super::{chacha20_poly1305_open, chacha20_poly1305_seal, CryptoError};
     use super::super::{from_hex, from_hex_32};
+    use super::{CryptoError, chacha20_poly1305_open, chacha20_poly1305_seal};
 
     #[test]
     fn rfc8439_sunscreen() -> Result<(), CryptoError> {
@@ -195,7 +190,9 @@ mod tests {
         let mut aad = from_hex("50515253c0c1c2c3c4c5c6c7")?;
         let msg = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
         let mut sealed = chacha20_poly1305_seal(&key, &nonce, &aad, msg);
-        let expected = from_hex("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691")?;
+        let expected = from_hex(
+            "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691",
+        )?;
         assert_eq!(sealed, expected);
         assert_eq!(chacha20_poly1305_open(&key, &nonce, &aad, &sealed)?.as_slice(), msg);
         for i in [0, msg.len()] {

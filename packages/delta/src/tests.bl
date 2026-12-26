@@ -1,8 +1,12 @@
 use super::*;
 
-fn law<T: Clone + Eq, A: core::alloc::Allocator + Copy,
-    F: Fn(&Bag<i64, A>, &Bag<i64, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>>(
-    move a: A, move q: Plan<i64, T, A, F>,
+fn law<
+    T: Clone + Eq,
+    A: core::alloc::Allocator + Copy,
+    F: Fn(&Bag<i64, A>, &Bag<i64, A>, Option<&Bag<T, A>>) -> Result<Bag<T, A>, Error>,
+>(
+    move a: A,
+    move q: Plan<i64, T, A, F>,
     move direct: impl Fn(&Bag<i64, A>) -> Result<Bag<T, A>, Error>,
 ) -> Result<(), Error> {
     let mut kept = q.keep(a);
@@ -45,15 +49,19 @@ fn compare_plans() -> Result<(), Error> {
     law(a, input().join(input(), pair), |b| b.join(b, pair))?;
     law(a, input().group(key, |x| *x), |b| b.group(key, |x| *x))?;
     law(a, input().distinct(), |b| b.distinct())?;
-    law(a, input().fix(16, |facts, reach: &Reach<i64, _>| {
-        facts.union(&reach.filter(|x| *x > 0)?.map(|x| x - 1)?)
-    }), |b| {
-        let mut out = Bag::new(a);
-        for c in b.rows() {
-            for n in 0..=c.row { out.add(n, 1)?; }
-        }
-        out.distinct()
-    })
+    law(
+        a,
+        input().fix(16, |facts, reach: &Reach<i64, _>| facts.union(&reach.filter(|x| *x > 0)?.map(|x| x - 1)?)),
+        |b| {
+            let mut out = Bag::new(a);
+            for c in b.rows() {
+                for n in 0..=c.row {
+                    out.add(n, 1)?;
+                }
+            }
+            out.distinct()
+        },
+    )
 }
 
 #[test]
@@ -64,14 +72,13 @@ fn deleting_the_only_exit_retracts_a_cycle() {
 fn cycle() -> Result<(), Error> {
     type Call = (u8, u8);
     let a = blaze_own::testing::TestHeap;
-    let mut q = input::<Call, _>().fix(6, |calls, reach: &Reach<u8, _>| {
-        let direct = calls.filter(|e| e.1 == 0)?.map(|e| e.0)?;
-        direct.union(&calls.join(reach, |e, f| (e.1 == *f).then_some(e.0))?)
-    }).keep(a);
-    let cycle = [
-        Change { row: (1, 2), count: 1 },
-        Change { row: (2, 1), count: 1 },
-    ];
+    let mut q = input::<Call, _>()
+        .fix(6, |calls, reach: &Reach<u8, _>| {
+            let direct = calls.filter(|e| e.1 == 0)?.map(|e| e.0)?;
+            direct.union(&calls.join(reach, |e, f| (e.1 == *f).then_some(e.0))?)
+        })
+        .keep(a);
+    let cycle = [Change { row: (1, 2), count: 1 }, Change { row: (2, 1), count: 1 }];
     assert!(q.apply(&cycle)?.rows().is_empty());
     let mut exit = Change { row: (2, 0), count: 1 };
     let added = q.apply(&[exit])?;

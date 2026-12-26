@@ -72,11 +72,7 @@ impl<'a, K: Ord, V> SortedSlice<'a, K, V> {
     #[blaze::cost(O(n), space = O(1))]
     #[inline]
     pub fn try_from_sorted(slice: &'a [(K, V)]) -> Option<Self> {
-        if slice.iter().zip(slice.iter().skip(1)).all(|(a, b)| a.0 <= b.0) {
-            Some(Self(slice))
-        } else {
-            None
-        }
+        if slice.iter().zip(slice.iter().skip(1)).all(|(a, b)| a.0 <= b.0) { Some(Self(slice)) } else { None }
     }
 
     /// Sorts `slice` in place ascending by key and returns the proof wrapper.

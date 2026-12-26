@@ -24,7 +24,6 @@
 
 #![blaze::limit(io)]
 #![forbid(unsafe_code)]
-
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
@@ -134,27 +133,14 @@ impl FieldSpec {
     /// Constructs a required field descriptor with static metadata (zero allocation).
     #[inline]
     #[must_use]
-    pub const fn required(
-        name: &'static str,
-        type_name: &'static str,
-        doc: &'static str,
-    ) -> Self {
-        Self {
-            name: Cow::Borrowed(name),
-            type_name: Cow::Borrowed(type_name),
-            required: true,
-            doc: Cow::Borrowed(doc),
-        }
+    pub const fn required(name: &'static str, type_name: &'static str, doc: &'static str) -> Self {
+        Self { name: Cow::Borrowed(name), type_name: Cow::Borrowed(type_name), required: true, doc: Cow::Borrowed(doc) }
     }
 
     /// Constructs an optional field descriptor with static metadata (zero allocation).
     #[inline]
     #[must_use]
-    pub const fn optional(
-        name: &'static str,
-        type_name: &'static str,
-        doc: &'static str,
-    ) -> Self {
+    pub const fn optional(name: &'static str, type_name: &'static str, doc: &'static str) -> Self {
         Self {
             name: Cow::Borrowed(name),
             type_name: Cow::Borrowed(type_name),
@@ -250,10 +236,7 @@ impl ProgramOptFacts {
     /// This compares bounds only. It cannot establish that the next stage will succeed.
     #[must_use]
     pub fn output_within_input_of(&self, next: &Self) -> Option<bool> {
-        Some(IntIntervalDomain::is_subset(
-            self.output_value_bounds.as_ref()?,
-            next.input_value_bounds.as_ref()?,
-        ))
+        Some(IntIntervalDomain::is_subset(self.output_value_bounds.as_ref()?, next.input_value_bounds.as_ref()?))
     }
 
     /// Associative sequential composition: guarantees require evidence from every stage;
@@ -362,9 +345,7 @@ impl ProgramSchema {
                         if index != 0 {
                             out.push(if json { ',' } else { ' ' });
                         }
-                        out.push_str(&format!(
-                            "[{}{}{}]", interval.lo, if json { "," } else { " " }, interval.hi
-                        ));
+                        out.push_str(&format!("[{}{}{}]", interval.lo, if json { "," } else { " " }, interval.hi));
                     }
                     out.push(']');
                 }
@@ -428,8 +409,7 @@ impl ProgramSchema {
         outputs: &'static [FieldSpec],
         capabilities: &[CapabilityKind],
     ) -> Self {
-        let specs: Vec<CapabilitySpec> =
-            capabilities.iter().copied().map(CapabilitySpec::new).collect();
+        let specs: Vec<CapabilitySpec> = capabilities.iter().copied().map(CapabilitySpec::new).collect();
         Self {
             name: Cow::Borrowed(name),
             doc: Cow::Borrowed(doc),
@@ -1049,11 +1029,7 @@ where
 }
 
 /// Convenience form of [`run_edge`] using the same [`EdgeFormat`] for both input and output.
-pub fn run_edge_same<P>(
-    program: &mut P,
-    stdin: &[u8],
-    format: EdgeFormat,
-) -> Result<String, EdgeError<P::Error>>
+pub fn run_edge_same<P>(program: &mut P, stdin: &[u8], format: EdgeFormat) -> Result<String, EdgeError<P::Error>>
 where
     P: TypedProgram,
     P::Input: EdgeDecode,
@@ -1100,9 +1076,7 @@ impl EdgeDecode for String {
                 let val = cur.parse_json_string()?;
                 cur.skip_ws();
                 if !cur.is_eof() {
-                    return Err(EdgeDecodeError::Syntax(String::from(
-                        "trailing characters after JSON string",
-                    )));
+                    return Err(EdgeDecodeError::Syntax(String::from("trailing characters after JSON string")));
                 }
                 Ok(val)
             }
@@ -1112,9 +1086,7 @@ impl EdgeDecode for String {
                 let val = cur.parse_tab_scalar()?;
                 cur.skip_tab_ws();
                 if !cur.is_eof() {
-                    return Err(EdgeDecodeError::Syntax(String::from(
-                        "trailing characters after blaze-tab string",
-                    )));
+                    return Err(EdgeDecodeError::Syntax(String::from("trailing characters after blaze-tab string")));
                 }
                 Ok(val)
             }
@@ -1187,9 +1159,7 @@ impl EdgeEncode for ProgramSchema {
     }
 }
 
-const HEX_LOWER: [char; 16] = [
-    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-];
+const HEX_LOWER: [char; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'];
 
 fn hex_nibble(nibble: u8) -> char {
     HEX_LOWER.get(usize::from(nibble & 0x0F)).copied().unwrap_or('0')
@@ -1331,10 +1301,7 @@ pub fn render_plain_table(headers: &[&str], rows: &[Vec<String>]) -> String {
 /// - [`EdgeFormat::BlazeTab`]: `{key: val key2: "quoted"}` (optional commas, `#` comments)
 /// - [`EdgeFormat::Json`]: `{"key": "val", "key2": 123}`
 /// - [`EdgeFormat::Plain`]: line-oriented `key=val` (blank lines and `#` comments ignored)
-pub fn parse_flat_record(
-    bytes: &[u8],
-    format: EdgeFormat,
-) -> Result<BTreeMap<String, String>, EdgeDecodeError> {
+pub fn parse_flat_record(bytes: &[u8], format: EdgeFormat) -> Result<BTreeMap<String, String>, EdgeDecodeError> {
     let text = core::str::from_utf8(bytes).map_err(|_| EdgeDecodeError::InvalidUtf8)?;
     match format {
         EdgeFormat::Plain => parse_plain_kv(text),
@@ -1351,17 +1318,11 @@ fn parse_plain_kv(text: &str) -> Result<BTreeMap<String, String>, EdgeDecodeErro
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
-            return Err(EdgeDecodeError::Syntax(format!(
-                "plain line {} missing `=` separator",
-                idx + 1
-            )));
+            return Err(EdgeDecodeError::Syntax(format!("plain line {} missing `=` separator", idx + 1)));
         };
         let key = k.trim();
         if key.is_empty() {
-            return Err(EdgeDecodeError::Syntax(format!(
-                "plain line {} has empty key before `=`",
-                idx + 1
-            )));
+            return Err(EdgeDecodeError::Syntax(format!("plain line {} has empty key before `=`", idx + 1)));
         }
         if map.insert(String::from(key), String::from(v.trim())).is_some() {
             return Err(EdgeDecodeError::Syntax(format!("duplicate key `{key}` in plain input")));
@@ -1380,9 +1341,7 @@ fn parse_json_flat_object(text: &str) -> Result<BTreeMap<String, String>, EdgeDe
     if cur.consume_char('}') {
         cur.skip_ws();
         if !cur.is_eof() {
-            return Err(EdgeDecodeError::Syntax(String::from(
-                "trailing characters after JSON object",
-            )));
+            return Err(EdgeDecodeError::Syntax(String::from("trailing characters after JSON object")));
         }
         return Ok(map);
     }
@@ -1405,9 +1364,7 @@ fn parse_json_flat_object(text: &str) -> Result<BTreeMap<String, String>, EdgeDe
         if cur.consume_char('}') {
             break;
         }
-        return Err(EdgeDecodeError::Syntax(String::from(
-            "expected `,` or `}` in JSON object",
-        )));
+        return Err(EdgeDecodeError::Syntax(String::from("expected `,` or `}` in JSON object")));
     }
 
     cur.skip_ws();
@@ -1426,9 +1383,7 @@ fn parse_tab_flat_map(text: &str) -> Result<BTreeMap<String, String>, EdgeDecode
     let mut map = BTreeMap::new();
     while !cur.consume_char('}') {
         if cur.is_eof() {
-            return Err(EdgeDecodeError::Syntax(String::from(
-                "unterminated blaze-tab map (missing `}`)",
-            )));
+            return Err(EdgeDecodeError::Syntax(String::from("unterminated blaze-tab map (missing `}`)")));
         }
         let key = cur.parse_tab_key()?;
         cur.skip_tab_ws();
@@ -1444,17 +1399,13 @@ fn parse_tab_flat_map(text: &str) -> Result<BTreeMap<String, String>, EdgeDecode
         let had_comma = cur.consume_char(',');
         cur.skip_tab_ws();
         if !had_comma && cur.pos == sep_start && cur.peek() != Some('}') {
-            return Err(EdgeDecodeError::Syntax(String::from(
-                "expected whitespace, `,`, or `}` after blaze-tab value",
-            )));
+            return Err(EdgeDecodeError::Syntax(String::from("expected whitespace, `,`, or `}` after blaze-tab value")));
         }
     }
 
     cur.skip_tab_ws();
     if !cur.is_eof() {
-        return Err(EdgeDecodeError::Syntax(String::from(
-            "trailing characters after blaze-tab map",
-        )));
+        return Err(EdgeDecodeError::Syntax(String::from("trailing characters after blaze-tab map")));
     }
     Ok(map)
 }
@@ -1503,11 +1454,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn expect_char(&mut self, expected: char, msg: &str) -> Result<(), EdgeDecodeError> {
-        if self.consume_char(expected) {
-            Ok(())
-        } else {
-            Err(EdgeDecodeError::Syntax(String::from(msg)))
-        }
+        if self.consume_char(expected) { Ok(()) } else { Err(EdgeDecodeError::Syntax(String::from(msg))) }
     }
 
     fn skip_ws(&mut self) {
@@ -1542,9 +1489,9 @@ impl<'a> Cursor<'a> {
             match ch {
                 '"' => return Ok(out),
                 '\\' => {
-                    let esc = self.next_char().ok_or_else(|| {
-                        EdgeDecodeError::Syntax(String::from("unterminated JSON string escape"))
-                    })?;
+                    let esc = self
+                        .next_char()
+                        .ok_or_else(|| EdgeDecodeError::Syntax(String::from("unterminated JSON string escape")))?;
                     match esc {
                         '"' => out.push('"'),
                         '\\' => out.push('\\'),
@@ -1557,19 +1504,13 @@ impl<'a> Cursor<'a> {
                         'u' => {
                             let hex = self.take_exact_chars(4)?;
                             if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                                return Err(EdgeDecodeError::Syntax(format!(
-                                    "invalid JSON \\u escape `{hex}`"
-                                )));
+                                return Err(EdgeDecodeError::Syntax(format!("invalid JSON \\u escape `{hex}`")));
                             }
-                            let code = u32::from_str_radix(hex, 16).map_err(|_| {
-                                EdgeDecodeError::Syntax(format!("invalid JSON \\u escape `{hex}`"))
-                            })?;
+                            let code = u32::from_str_radix(hex, 16)
+                                .map_err(|_| EdgeDecodeError::Syntax(format!("invalid JSON \\u escape `{hex}`")))?;
                             let decoded = if (0xD800..=0xDBFF).contains(&code) {
                                 // RFC 8259 UTF-16 surrogate pair: must be followed by `\uDC00..\uDFFF`.
-                                self.expect_char(
-                                    '\\',
-                                    "unpaired high surrogate in JSON string",
-                                )?;
+                                self.expect_char('\\', "unpaired high surrogate in JSON string")?;
                                 self.expect_char(
                                     'u',
                                     "expected `\\u` low surrogate after high surrogate in JSON string",
@@ -1581,9 +1522,7 @@ impl<'a> Cursor<'a> {
                                     )));
                                 }
                                 let low = u32::from_str_radix(low_hex, 16).map_err(|_| {
-                                    EdgeDecodeError::Syntax(format!(
-                                        "invalid JSON low surrogate escape `{low_hex}`"
-                                    ))
+                                    EdgeDecodeError::Syntax(format!("invalid JSON low surrogate escape `{low_hex}`"))
                                 })?;
                                 if !(0xDC00..=0xDFFF).contains(&low) {
                                     return Err(EdgeDecodeError::Syntax(format!(
@@ -1606,16 +1545,12 @@ impl<'a> Cursor<'a> {
                             out.push(decoded);
                         }
                         other => {
-                            return Err(EdgeDecodeError::Syntax(format!(
-                                "unknown JSON string escape `\\{other}`"
-                            )));
+                            return Err(EdgeDecodeError::Syntax(format!("unknown JSON string escape `\\{other}`")));
                         }
                     }
                 }
                 c if u32::from(c) < 0x20 => {
-                    return Err(EdgeDecodeError::Syntax(String::from(
-                        "unescaped control character in JSON string",
-                    )));
+                    return Err(EdgeDecodeError::Syntax(String::from("unescaped control character in JSON string")));
                 }
                 c => out.push(c),
             }
@@ -1652,9 +1587,9 @@ impl<'a> Cursor<'a> {
             match ch {
                 '"' => return Ok(out),
                 '\\' => {
-                    let esc = self.next_char().ok_or_else(|| {
-                        EdgeDecodeError::Syntax(String::from("unterminated blaze-tab escape"))
-                    })?;
+                    let esc = self
+                        .next_char()
+                        .ok_or_else(|| EdgeDecodeError::Syntax(String::from("unterminated blaze-tab escape")))?;
                     match esc {
                         '"' => out.push('"'),
                         '\\' => out.push('\\'),
@@ -1673,30 +1608,18 @@ impl<'a> Cursor<'a> {
                             }
                             let hex = self.src.get(hex_start..self.pos).unwrap_or("");
                             self.expect_char('}', "expected `}` to close `\\u{...}` escape")?;
-                            if hex.is_empty()
-                                || hex.len() > 6
-                                || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-                            {
-                                return Err(EdgeDecodeError::Syntax(format!(
-                                    "invalid blaze-tab \\u escape `{hex}`"
-                                )));
+                            if hex.is_empty() || hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                return Err(EdgeDecodeError::Syntax(format!("invalid blaze-tab \\u escape `{hex}`")));
                             }
-                            let code = u32::from_str_radix(hex, 16).map_err(|_| {
-                                EdgeDecodeError::Syntax(format!(
-                                    "invalid blaze-tab hex escape `{hex}`"
-                                ))
-                            })?;
+                            let code = u32::from_str_radix(hex, 16)
+                                .map_err(|_| EdgeDecodeError::Syntax(format!("invalid blaze-tab hex escape `{hex}`")))?;
                             let decoded = char::from_u32(code).ok_or_else(|| {
-                                EdgeDecodeError::Syntax(format!(
-                                    "invalid unicode scalar `\\u{{{hex}}}`"
-                                ))
+                                EdgeDecodeError::Syntax(format!("invalid unicode scalar `\\u{{{hex}}}`"))
                             })?;
                             out.push(decoded);
                         }
                         other => {
-                            return Err(EdgeDecodeError::Syntax(format!(
-                                "unknown blaze-tab escape `\\{other}`"
-                            )));
+                            return Err(EdgeDecodeError::Syntax(format!("unknown blaze-tab escape `\\{other}`")));
                         }
                     }
                 }
@@ -1739,9 +1662,7 @@ impl<'a> Cursor<'a> {
                 break;
             }
             if matches!(ch, '"' | '{' | '[') {
-                return Err(EdgeDecodeError::Syntax(format!(
-                    "unexpected delimiter `{ch}` inside bare blaze-tab value"
-                )));
+                return Err(EdgeDecodeError::Syntax(format!("unexpected delimiter `{ch}` inside bare blaze-tab value")));
             }
             self.pos += ch.len_utf8();
         }
@@ -1756,9 +1677,7 @@ impl<'a> Cursor<'a> {
         let start = self.pos;
         for _ in 0..count {
             if self.next_char().is_none() {
-                return Err(EdgeDecodeError::Syntax(String::from(
-                    "unexpected end of input in escape sequence",
-                )));
+                return Err(EdgeDecodeError::Syntax(String::from("unexpected end of input in escape sequence")));
             }
         }
         Ok(self.src.get(start..self.pos).unwrap_or(""))
@@ -1823,16 +1742,15 @@ mod tests {
     use core::convert::Infallible;
     use core::iter::FusedIterator;
 
+    use crate::{
+        CapabilityKind, CapabilitySpec, EdgeDecode, EdgeDecodeError, EdgeEncode, EdgeEncodeError, EdgeFormat,
+        FieldSpec, OptEvidence, Pipeline, PipelineError, ProgramOptFacts, ProgramSchema, TypedProgram,
+        parse_flat_record, render_plain_table, run_edge, run_edge_same, write_json_str, write_tab_value_str,
+    };
+    use blaze_pattern_domain::{IntInterval, IntIntervalPat};
+    use blaze_storage::SimBlockVol;
     use blaze_vfs::block_fs::BlockFs;
     use blaze_vfs::namespace::{MountTable, SyntheticFs};
-    use blaze_pattern_domain::{IntInterval, IntIntervalPat};
-    use crate::{
-        CapabilityKind, CapabilitySpec, EdgeDecode, EdgeDecodeError, EdgeEncode, EdgeEncodeError,
-        EdgeFormat, FieldSpec, OptEvidence, Pipeline, PipelineError, ProgramOptFacts, ProgramSchema,
-        TypedProgram, parse_flat_record, render_plain_table, run_edge, run_edge_same, write_json_str,
-        write_tab_value_str,
-    };
-    use blaze_storage::SimBlockVol;
     use blaze_vfs::{FileKind, FileSystem, FsError, ReadOnlyFileSystem, VfsPath, VfsPathBuf};
 
     // Deliberately neither Clone nor Copy: streaming must transfer ownership exactly once.
@@ -1874,10 +1792,7 @@ mod tests {
         let drops = Cell::new(0);
         let source = (0..).map(|value| {
             assert!(value < 3, "stream prefetched beyond the requested inputs");
-            assert_eq!(
-                events.borrow().len(),
-                usize::try_from(value * 3).expect("small event count"),
-            );
+            assert_eq!(events.borrow().len(), usize::try_from(value * 3).expect("small event count"),);
             assert_eq!(drops.get(), usize::try_from(value).expect("small value"));
             pulls.set(pulls.get() + 1);
             StreamItem { value, drops: &drops }
@@ -1895,11 +1810,11 @@ mod tests {
                 assert_eq!(item.value, value);
                 assert_eq!(pulls.get(), value + 1);
                 assert_eq!(drops.get(), usize::try_from(value).expect("small value"));
-                assert_eq!(events.borrow().as_slice(), &[
-                    (1, 0), (2, 0), (3, 0),
-                    (1, 1), (2, 1), (3, 1),
-                    (1, 2), (2, 2), (3, 2),
-                ][..usize::try_from((value + 1) * 3).expect("small event count")]);
+                assert_eq!(
+                    events.borrow().as_slice(),
+                    &[(1, 0), (2, 0), (3, 0), (1, 1), (2, 1), (3, 1), (1, 2), (2, 2), (3, 2),]
+                        [..usize::try_from((value + 1) * 3).expect("small event count")]
+                );
                 drop(item);
             }
         }
@@ -1940,10 +1855,10 @@ mod tests {
         assert!(stream.next().is_none());
         assert_eq!(pulls.get(), 5, "the exhausted source is never polled again");
         assert_eq!(drops.get(), 4);
-        assert_eq!(events.borrow().as_slice(), &[
-            (1, 0), (1, 1), (2, 1), (1, 2), (2, 2), (3, 2),
-            (1, 3), (2, 3), (3, 3),
-        ]);
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[(1, 0), (1, 1), (2, 1), (1, 2), (2, 2), (3, 2), (1, 3), (2, 3), (3, 3),]
+        );
         drop(stream);
         let mut empty = program.stream(core::iter::empty());
         assert_eq!(empty.size_hint(), (0, Some(0)));
@@ -1980,17 +1895,11 @@ mod tests {
         type Error = &'static str;
 
         fn schema() -> ProgramSchema {
-            const WORK: &[CapabilitySpec] = &[
-                CapabilitySpec::scoped(CapabilityKind::FsRead, "work/"),
-            ];
-            const PROC: &[CapabilitySpec] = &[
-                CapabilitySpec::new(CapabilityKind::Pure),
-                CapabilitySpec::scoped(CapabilityKind::FsRead, "proc/"),
-            ];
-            const CLOCK: &[CapabilitySpec] = &[
-                CapabilitySpec::new(CapabilityKind::Clock),
-                CapabilitySpec::scoped(CapabilityKind::FsRead, "work/"),
-            ];
+            const WORK: &[CapabilitySpec] = &[CapabilitySpec::scoped(CapabilityKind::FsRead, "work/")];
+            const PROC: &[CapabilitySpec] =
+                &[CapabilitySpec::new(CapabilityKind::Pure), CapabilitySpec::scoped(CapabilityKind::FsRead, "proc/")];
+            const CLOCK: &[CapabilitySpec] =
+                &[CapabilitySpec::new(CapabilityKind::Clock), CapabilitySpec::scoped(CapabilityKind::FsRead, "work/")];
             let mut facts = declared_facts();
             let start = (i64::from(N) - 1) * 10;
             facts.input_value_bounds = Some(bounds(start, start + 9));
@@ -2000,8 +1909,12 @@ mod tests {
                 2 => PROC,
                 _ => CLOCK,
             };
-            if N == 2 { facts.memo_safe = OptEvidence::Unknown; }
-            if N == 3 { facts.machine_resumable = OptEvidence::Unknown; }
+            if N == 2 {
+                facts.memo_safe = OptEvidence::Unknown;
+            }
+            if N == 3 {
+                facts.machine_resumable = OptEvidence::Unknown;
+            }
             ProgramSchema {
                 opt_facts: facts,
                 ..ProgramSchema::static_schema("step", "Adds ten to an accepted value", &[], &[], caps)
@@ -2030,11 +1943,14 @@ mod tests {
         assert_eq!(left.opt_facts.linear_transfer, OptEvidence::Declared);
         assert_eq!(left.opt_facts.region_scoped, OptEvidence::Declared);
         assert_eq!(left.capabilities, right.capabilities);
-        assert_eq!(left.capabilities.as_ref(), &[
-            CapabilitySpec::scoped(CapabilityKind::FsRead, "proc/"),
-            CapabilitySpec::scoped(CapabilityKind::FsRead, "work/"),
-            CapabilitySpec::new(CapabilityKind::Clock),
-        ]);
+        assert_eq!(
+            left.capabilities.as_ref(),
+            &[
+                CapabilitySpec::scoped(CapabilityKind::FsRead, "proc/"),
+                CapabilitySpec::scoped(CapabilityKind::FsRead, "work/"),
+                CapabilitySpec::new(CapabilityKind::Clock),
+            ]
+        );
         assert!(left.replay_eligible());
         assert!(!left.memo_eligible());
         assert!(left.can_elide_context(CapabilityKind::Net));
@@ -2049,9 +1965,8 @@ mod tests {
         assert_eq!(program.stream([0, 9]).collect::<Vec<_>>(), vec![Ok(30), Ok(39)]);
         let pulls = Cell::new(0);
         let records = ["0", "bad", "10", "9"].into_iter().inspect(|_| pulls.set(pulls.get() + 1));
-        let mut results = records.map(|record| {
-            run_edge(&mut program, record.as_bytes(), EdgeFormat::Json, EdgeFormat::Plain)
-        });
+        let mut results =
+            records.map(|record| run_edge(&mut program, record.as_bytes(), EdgeFormat::Json, EdgeFormat::Plain));
         assert_eq!(pulls.get(), 0);
         assert_eq!(results.next(), Some(Ok(String::from("30"))));
         assert_eq!(pulls.get(), 1);
@@ -2061,19 +1976,22 @@ mod tests {
         assert_eq!(results.next(), None);
 
         // Reuse the canonical pattern algebra; preserve disjoint bounds, unknown, and empty.
-        let disjoint = IntIntervalPat::from_intervals(&[
-            IntInterval { lo: -9, hi: -2 }, IntInterval { lo: 4, hi: 7 },
-        ]).expect("disjoint bounds");
+        let disjoint = IntIntervalPat::from_intervals(&[IntInterval { lo: -9, hi: -2 }, IntInterval { lo: 4, hi: 7 }])
+            .expect("disjoint bounds");
         let mut schema = left;
         schema.opt_facts.input_value_bounds = Some(disjoint);
         schema.opt_facts.output_value_bounds = Some(IntIntervalPat::EMPTY);
         let alloc = blaze_own::testing::heap().alloc();
-        assert_eq!(blaze_json::read_in(
-            schema.render_json().as_bytes(), blaze_json::Limits::SHIPPED, alloc,
-        ).expect("facts JSON"), schema.to_value(alloc));
-        assert_eq!(blaze_tab::read(
-            schema.render_blaze_tab().as_bytes(), blaze_tab::Limits::SHIPPED, alloc,
-        ).expect("facts TAB"), schema.to_value(alloc));
+        assert_eq!(
+            blaze_json::read_in(schema.render_json().as_bytes(), blaze_json::Limits::SHIPPED, alloc,)
+                .expect("facts JSON"),
+            schema.to_value(alloc)
+        );
+        assert_eq!(
+            blaze_tab::read(schema.render_blaze_tab().as_bytes(), blaze_tab::Limits::SHIPPED, alloc,)
+                .expect("facts TAB"),
+            schema.to_value(alloc)
+        );
         assert!(schema.render_plain().contains("opt_facts:"));
         let json = schema.render_json();
         assert!(json.contains("\"can_elide_net\":true"));
@@ -2084,9 +2002,7 @@ mod tests {
 
     #[test]
     fn unknown_facts_never_become_optimization_evidence() {
-        const PURE: &[CapabilitySpec] = &[
-            CapabilitySpec::new(CapabilityKind::Pure),
-        ];
+        const PURE: &[CapabilitySpec] = &[CapabilitySpec::new(CapabilityKind::Pure)];
         let pure = ProgramSchema::static_schema("pure", "", &[], &[], PURE);
         assert_eq!(pure.opt_facts, ProgramOptFacts::UNKNOWN);
         assert_eq!(ProgramOptFacts::default(), ProgramOptFacts::UNKNOWN);
@@ -2164,18 +2080,14 @@ mod tests {
     impl EdgeDecode for FilterRequest {
         fn decode_edge(bytes: &[u8], format: EdgeFormat) -> Result<Self, EdgeDecodeError> {
             let map = parse_flat_record(bytes, format)?;
-            let min_raw = map
-                .get("min_bytes")
-                .ok_or(EdgeDecodeError::MissingField("min_bytes"))?;
+            let min_raw = map.get("min_bytes").ok_or(EdgeDecodeError::MissingField("min_bytes"))?;
             let min_bytes = min_raw.parse::<u64>().map_err(|_| EdgeDecodeError::InvalidField {
                 field: "min_bytes",
                 detail: format!("invalid u64 `{min_raw}`"),
             })?;
             let root_raw = map.get("root").map(String::as_str).unwrap_or("");
-            let root = VfsPathBuf::parse(root_raw).map_err(|err| EdgeDecodeError::InvalidField {
-                field: "root",
-                detail: format!("{err}"),
-            })?;
+            let root = VfsPathBuf::parse(root_raw)
+                .map_err(|err| EdgeDecodeError::InvalidField { field: "root", detail: format!("{err}") })?;
             Ok(Self { root, min_bytes })
         }
     }
@@ -2221,10 +2133,7 @@ mod tests {
                         String::from(largest),
                         format!("{}", self.largest_bytes),
                     ]];
-                    render_plain_table(
-                        &["file_count", "total_bytes", "largest_path", "largest_bytes"],
-                        &rows,
-                    )
+                    render_plain_table(&["file_count", "total_bytes", "largest_path", "largest_bytes"], &rows)
                 }
             };
             Ok(out)
@@ -2237,11 +2146,8 @@ mod tests {
         FieldSpec::optional("root", "VfsPath", "Subtree root to scan (defaults to namespace root)"),
         FieldSpec::required("min_bytes", "u64", "Minimum file size in bytes (inclusive)"),
     ];
-    const FILTER_OUTPUTS: &[FieldSpec] = &[FieldSpec::required(
-        "entries",
-        "Vec<FileSizeEntry>",
-        "Sorted list of matching files and sizes",
-    )];
+    const FILTER_OUTPUTS: &[FieldSpec] =
+        &[FieldSpec::required("entries", "Vec<FileSizeEntry>", "Sorted list of matching files and sizes")];
     const FILTER_CAPS: &[CapabilitySpec] = &[CapabilitySpec::new(CapabilityKind::FsRead)];
 
     struct FilterLargeFiles<'a, F: ReadOnlyFileSystem> {
@@ -2292,11 +2198,7 @@ mod tests {
 
     // ---- Stage 2: Pure SummarizeSizes ----
 
-    const SUM_INPUTS: &[FieldSpec] = &[FieldSpec::required(
-        "entries",
-        "Vec<FileSizeEntry>",
-        "Files to summarize",
-    )];
+    const SUM_INPUTS: &[FieldSpec] = &[FieldSpec::required("entries", "Vec<FileSizeEntry>", "Files to summarize")];
     const SUM_OUTPUTS: &[FieldSpec] = &[
         FieldSpec::required("file_count", "u64", "Number of matched files"),
         FieldSpec::required("total_bytes", "u64", "Sum of matched file sizes in bytes"),
@@ -2342,17 +2244,14 @@ mod tests {
     #[test]
     fn composed_typed_pipeline_runs_zero_copy_and_via_edge_over_block_fs_and_synthetic_fs() {
         // Mount a real CoW `BlockFs` at `work` and a live `SyntheticFs` at `proc`.
-        let mut block_fs =
-            BlockFs::format(SimBlockVol::<128, 48>::new()).expect("format BlockFs");
+        let mut block_fs = BlockFs::format(SimBlockVol::<128, 48>::new()).expect("format BlockFs");
         block_fs.write_all(p("small.txt"), b"tiny!").expect("write small");
         block_fs.write_all(p("large.bin"), &[0xABu8; 250]).expect("write large");
         block_fs.create_dir(p("nested")).expect("mkdir nested");
         block_fs.write_all(p("nested/huge.bin"), &[0xCDu8; 1000]).expect("write huge");
 
         let mut proc_fs = SyntheticFs::new();
-        proc_fs
-            .register_generator(p("metrics.tab"), || Ok(vec![b'x'; 150]))
-            .expect("register live metrics");
+        proc_fs.register_generator(p("metrics.tab"), || Ok(vec![b'x'; 150])).expect("register live metrics");
         proc_fs.register_str(p("flag"), "ok").expect("register small flag");
 
         let mut ns = MountTable::new();
@@ -2368,22 +2267,19 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let tab_schema = schema.render_blaze_tab();
-        let parsed_tab_schema =
-            blaze_tab::read(tab_schema.as_bytes(), blaze_tab::Limits::SHIPPED, alloc)
-                .expect("schema renders valid blaze-tab");
+        let parsed_tab_schema = blaze_tab::read(tab_schema.as_bytes(), blaze_tab::Limits::SHIPPED, alloc)
+            .expect("schema renders valid blaze-tab");
         assert_eq!(parsed_tab_schema, schema.to_value(alloc));
 
         let json_schema = schema.render_json();
-        let parsed_json_schema =
-            blaze_json::read_in(json_schema.as_bytes(), blaze_json::Limits::SHIPPED, alloc)
-                .expect("schema renders valid RFC 8259 JSON");
+        let parsed_json_schema = blaze_json::read_in(json_schema.as_bytes(), blaze_json::Limits::SHIPPED, alloc)
+            .expect("schema renders valid RFC 8259 JSON");
         assert_eq!(parsed_json_schema, schema.to_value(alloc));
 
         // 2. Direct zero-copy typed composition (`TypedProgram::run`, zero serialization).
         let mut pipeline = FilterLargeFiles::new(&ns).pipe(SummarizeSizes);
-        let typed_summary = pipeline
-            .run(FilterRequest { root: VfsPathBuf::root(), min_bytes: 100 })
-            .expect("zero-copy pipeline run");
+        let typed_summary =
+            pipeline.run(FilterRequest { root: VfsPathBuf::root(), min_bytes: 100 }).expect("zero-copy pipeline run");
         assert_eq!(
             typed_summary,
             SizeSummary {
@@ -2395,40 +2291,26 @@ mod tests {
         );
 
         // 3. Dual-mode CLI edge execution (`run_edge`) across `BlazeTab`, `Json`, and `Plain`!
-        let tab_out = run_edge_same(
-            &mut pipeline,
-            b"{root: \"\" min_bytes: 100}",
-            EdgeFormat::BlazeTab,
-        )
-        .expect("run_edge BlazeTab");
+        let tab_out = run_edge_same(&mut pipeline, b"{root: \"\" min_bytes: 100}", EdgeFormat::BlazeTab)
+            .expect("run_edge BlazeTab");
         let parsed_tab_out =
-            blaze_tab::read(tab_out.as_bytes(), blaze_tab::Limits::SHIPPED, alloc)
-                .expect("valid blaze-tab output");
+            blaze_tab::read(tab_out.as_bytes(), blaze_tab::Limits::SHIPPED, alloc).expect("valid blaze-tab output");
         assert!(tab_out.contains("work/nested/huge.bin"));
         assert!(tab_out.contains("total_bytes: 1400"));
         assert!(matches!(parsed_tab_out, blaze_data::Value::Map(_)));
 
-        let json_out = run_edge_same(
-            &mut pipeline,
-            br#"{"root":"","min_bytes":100}"#,
-            EdgeFormat::Json,
-        )
-        .expect("run_edge Json");
+        let json_out =
+            run_edge_same(&mut pipeline, br#"{"root":"","min_bytes":100}"#, EdgeFormat::Json).expect("run_edge Json");
         let parsed_json_out =
-            blaze_json::read_in(json_out.as_bytes(), blaze_json::Limits::SHIPPED, alloc)
-                .expect("valid JSON output");
+            blaze_json::read_in(json_out.as_bytes(), blaze_json::Limits::SHIPPED, alloc).expect("valid JSON output");
         assert!(json_out.contains("\"total_bytes\":1400"));
         assert!(json_out.contains("\"largest_path\":\"work/nested/huge.bin\""));
         assert!(matches!(parsed_json_out, blaze_data::Value::Map(_)));
 
         // Asymmetric edge formats: JSON stdin -> Plain human table stdout!
-        let plain_out = run_edge(
-            &mut pipeline,
-            br#"{"root":"work","min_bytes":200}"#,
-            EdgeFormat::Json,
-            EdgeFormat::Plain,
-        )
-        .expect("run_edge Json -> Plain");
+        let plain_out =
+            run_edge(&mut pipeline, br#"{"root":"work","min_bytes":200}"#, EdgeFormat::Json, EdgeFormat::Plain)
+                .expect("run_edge Json -> Plain");
         assert!(plain_out.contains("file_count"));
         assert!(plain_out.contains("1250"));
         assert!(plain_out.contains("work/nested/huge.bin"));

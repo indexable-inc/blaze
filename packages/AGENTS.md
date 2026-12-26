@@ -10,6 +10,7 @@ A package may have its own `AGENTS.md`. Read it as well.
 - A session answers with data. [Text is made by a view, one for each reader](session/session-layers.md).
 - Give each concept one home and one unique name that a model would guess. Check [homes](/compiler/tools/dev/homes.txt) first.
 - New code is `blaze-2027`, the last Blaze edition ([then there is one Blaze](/compiler/design/one-blaze.md)): omit `use` and write `http::Server` for what another package owns. Frozen Rust editions match rustc. Break things only in the [Blaze edition](/compiler/design/edition.md), and move all our callers together.
+- Format `.bl` files with our own formatter, which has one style and no options: `blaze build packages/fmt --opt speed`, then `packages/fmt/target/blaze/blaze-fmt PATH...`. A directory ends in `/`. It leaves a file alone when the result would say something else. Run `blaze check` afterwards.
 
 ## Errors and limits
 

@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -36,20 +36,20 @@ pub(crate) struct Signal {
 
 impl Ready {
     pub(crate) fn signal(self: &Arc<Self>, id: usize) -> Arc<Signal> {
-        Arc::new(Signal {
-            id, ready: self.clone(), queued: AtomicBool::new(false), cancelled: AtomicBool::new(false),
-        })
+        Arc::new(Signal { id, ready: self.clone(), queued: AtomicBool::new(false), cancelled: AtomicBool::new(false) })
     }
 
     pub(crate) fn next(&self, ids: &mut VecDeque<usize>, order: &mut impl Order) -> Result<usize, Failure> {
         {
-            let mut incoming = self.changed.wait_while(lock(&self.ids), |new| ids.is_empty() && new.is_empty())
+            let mut incoming = self
+                .changed
+                .wait_while(lock(&self.ids), |new| ids.is_empty() && new.is_empty())
                 .unwrap_or_else(|e| e.into_inner());
             ids.append(&mut incoming);
         }
         // Run user code outside the queue lock, including replay callbacks.
-        let position = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| order.choose(ids)))
-            .map_err(Failure::Panic)?;
+        let position =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| order.choose(ids))).map_err(Failure::Panic)?;
         ids.remove(position).ok_or(Failure::InvalidChoice(position))
     }
 }
@@ -110,7 +110,9 @@ fn drive<F: Future, R>(future: F, done: impl FnOnce(F::Output) -> R, cancelled: 
     let mut future = core::pin::pin!(future);
     loop {
         if signal.cancelled.load(Ordering::Acquire) {
-            if let Some(error) = cancelled { return error }
+            if let Some(error) = cancelled {
+                return error
+            }
         }
         if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
             return done(output);
@@ -143,25 +145,25 @@ pub trait Order {
 pub struct Fifo;
 
 impl Order for Fifo {
-    fn choose(&mut self, _: &VecDeque<usize>) -> usize { 0 }
+    fn choose(&mut self, _: &VecDeque<usize>) -> usize {
+        0
+    }
 }
 
-pub fn all<T: 'static, F: FnOnce() -> T + 'static>(
-    jobs: impl IntoIterator<Item = F>,
-) -> Result<Vec<T>, Failure> {
+pub fn all<T: 'static, F: FnOnce() -> T + 'static>(jobs: impl IntoIterator<Item = F>) -> Result<Vec<T>, Failure> {
     run(jobs, |_| false, &mut Fifo)
 }
 
 /// Cancel every sibling at its next fallible wait, then drain before returning.
-pub fn first<T: 'static, F: FnOnce() -> T + 'static>(
-    jobs: impl IntoIterator<Item = F>,
-) -> Result<Option<T>, Failure> {
+pub fn first<T: 'static, F: FnOnce() -> T + 'static>(jobs: impl IntoIterator<Item = F>) -> Result<Option<T>, Failure> {
     run(jobs, |_| true, &mut Fifo).map(|mut values| values.pop())
 }
 
 /// Return the first result matching stop, or every result in spawn order.
 pub fn run<T: 'static, F: FnOnce() -> T + 'static>(
-    jobs: impl IntoIterator<Item = F>, stop: fn(&T) -> bool, order: &mut impl Order,
+    jobs: impl IntoIterator<Item = F>,
+    stop: fn(&T) -> bool,
+    order: &mut impl Order,
 ) -> Result<Vec<T>, Failure> {
     let host = stack::Host::new().map_err(Failure::Start)?;
     let ready = Arc::new(Ready::default());
@@ -171,13 +173,15 @@ pub fn run<T: 'static, F: FnOnce() -> T + 'static>(
     for (id, job) in jobs.into_iter().enumerate() {
         let outputs = results.clone();
         let chosen = winner.clone();
-        let stack = host.start(64 << 10, move || {
-            let value = job();
-            if chosen.get().is_none() && stop(&value) {
-                chosen.set(Some(id));
-            }
-            outputs.borrow_mut().push((id, value));
-        }).map_err(Failure::Start)?;
+        let stack = host
+            .start(64 << 10, move || {
+                let value = job();
+                if chosen.get().is_none() && stop(&value) {
+                    chosen.set(Some(id));
+                }
+                outputs.borrow_mut().push((id, value));
+            })
+            .map_err(Failure::Start)?;
         let signal = ready.signal(id);
         signal.wake_by_ref();
         children.push(Some(Child { stack, signal }));
@@ -207,7 +211,9 @@ pub fn run<T: 'static, F: FnOnce() -> T + 'static>(
             }
         }
     }
-    if let Some(error) = failure { return Err(error) }
+    if let Some(error) = failure {
+        return Err(error)
+    }
     let mut outputs = core::mem::take(&mut *results.borrow_mut());
     if let Some(id) = winner.get() {
         outputs.retain(|(index, _)| *index == id);
@@ -226,7 +232,9 @@ mod tests {
     fn replay_can_choose_the_second_ready_job() {
         struct Last;
         impl Order for Last {
-            fn choose(&mut self, ready: &VecDeque<usize>) -> usize { ready.len() - 1 }
+            fn choose(&mut self, ready: &VecDeque<usize>) -> usize {
+                ready.len() - 1
+            }
         }
         let jobs = (0..2).map(|id| move || id);
         assert_eq!(run(jobs, |_| true, &mut Last).unwrap(), [1]);
@@ -250,16 +258,18 @@ mod tests {
 
     #[test]
     fn wake_during_poll_survives_suspension() {
-        let jobs = (0..4).map(|i| move || {
-            let mut pending = true;
-            wait(core::future::poll_fn(|cx| {
-                if core::mem::take(&mut pending) {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                } else {
-                    Poll::Ready(i)
-                }
-            }))
+        let jobs = (0..4).map(|i| {
+            move || {
+                let mut pending = true;
+                wait(core::future::poll_fn(|cx| {
+                    if core::mem::take(&mut pending) {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(i)
+                    }
+                }))
+            }
         });
         assert_eq!(all(jobs).unwrap(), [Ok(0), Ok(1), Ok(2), Ok(3)]);
     }

@@ -269,10 +269,7 @@ mod tests {
         let zipped = Uniform::new(2u32).zip(Uniform::new(5u32)).map(|(a, b)| a + b);
         assert_eq!(zipped.into_inner(), 7);
 
-        let sg_zip = Uniform::new(3u32)
-            .widen_subgroup()
-            .zip(Uniform::new(4u32).widen_subgroup())
-            .map(|(a, b)| a * b);
+        let sg_zip = Uniform::new(3u32).widen_subgroup().zip(Uniform::new(4u32).widen_subgroup()).map(|(a, b)| a * b);
         assert_eq!(sg_zip.into_inner(), 12);
 
         let v_zip = Varying::new(10u32).zip(Varying::new(20u32)).map(|(a, b)| b - a);
@@ -305,10 +302,7 @@ mod tests {
             Varying::new(AddU32(4)),
             Varying::new(AddU32(5)),
         ];
-        assert_eq!(
-            Varying::subgroup_reduce_lanes(&varying_lanes).into_inner(),
-            reduce_tree(&raw_lanes)
-        );
+        assert_eq!(Varying::subgroup_reduce_lanes(&varying_lanes).into_inner(), reduce_tree(&raw_lanes));
         assert_eq!(Varying::<AddU32>::subgroup_reduce_lanes(&[]).into_inner(), AddU32(0));
 
         Uniform::<()>::workgroup_barrier();

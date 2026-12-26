@@ -2,13 +2,7 @@
 use crate::{Ask, Describe, Sample, Step};
 use blaze_rows::{Query, Source, query::Checks};
 
-type Window(
-    index: u64,
-    begin: u64,
-    count: u32,
-    child: Ask,
-    items: Vec<Sample>,
-)
+type Window(index: u64, begin: u64, count: u32, child: Ask, items: Vec<Sample>)
 
 impl Window {
     fn push<T: Describe>(mut self, row: &T) -> bool {
@@ -21,34 +15,46 @@ impl Window {
 }
 
 fn scan(ask: Ask, move run: impl FnOnce(&mut Window) -> Result<(), blaze_rows::Error>) -> Sample {
-    if let Some(stop) = ask.stop("rows") { return stop; }
+    if let Some(stop) = ask.stop("rows") {
+        return stop;
+    }
     let (begin, count, child) = match ask.path.first() {
         Some(Step::Item(i)) => (*i, 1, ask.tail()),
         Some(Step::Field(_)) => return Sample::InvalidStep,
         None => (ask.skip, ask.items, ask.child()),
     };
-    if count == 0 { return Sample::List { items: Vec::new(), len: None }; }
+    if count == 0 {
+        return Sample::List { items: Vec::new(), len: None };
+    }
     let mut window = Window { index: 0, begin, count, child, items: Vec::new() };
     if let Err(error) = run(&mut window) {
         return error.to_string().describe(ask);
     }
-    if !ask.path.is_empty() { return window.items.pop().unwrap_or(Sample::InvalidStep); }
+    if !ask.path.is_empty() {
+        return window.items.pop().unwrap_or(Sample::InvalidStep);
+    }
     Sample::List { items: window.items, len: Some(window.index) }
 }
 
 impl<S: Source, P: Checks<S>> Describe for Query<S, P> {
     fn describe(self, ask: Ask) -> Sample {
-        if !self.previewable() { return Sample::Opaque { ty: "query (use .run())".to_string() }; }
+        if !self.previewable() {
+            return Sample::Opaque { ty: "query (use .run())".to_string() };
+        }
         scan(ask, |window| self.drive(|row| window.push(&row)))
     }
 }
 
 impl<S: Source<Row = blaze_rows::lines::Line>, P: Checks<S>> Describe for blaze_rows::lines::Lines<S, P> {
-    fn describe(self, ask: Ask) -> Sample { self.query().describe(ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        self.query().describe(ask)
+    }
 }
 
 impl Describe for blaze_rows::files::Size {
-    fn describe(self, ask: Ask) -> Sample { self.0.describe(ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        self.0.describe(ask)
+    }
 }
 
 impl<D> Describe for blaze_rows::edit::Edit<D> {
@@ -58,5 +64,7 @@ impl<D> Describe for blaze_rows::edit::Edit<D> {
 }
 
 impl Describe for blaze_rows::project::Plan<'_> {
-    fn describe(self, ask: Ask) -> Sample { self.preview().describe(ask) }
+    fn describe(self, ask: Ask) -> Sample {
+        self.preview().describe(ask)
+    }
 }

@@ -11,49 +11,51 @@ const SAMPLE: Plate = Plate {
 
 #[test]
 fn closed_plate_with_three_open_bores() {
-    let mut vertices = [Vec3::ZERO;SAMPLE.vertices().unwrap()];
+    let mut vertices = [Vec3::ZERO; SAMPLE.vertices().unwrap()];
     let mut n = 0;
     let mut bores = 0;
     let mut a = Vec3::ZERO;
     let mut b = Vec3::ZERO;
-    let count = SAMPLE.triangles(|p,normal,surface| {
-        assert!((normal.length()-1.0).abs()<1e-12);
-        if surface==Surface::Bore {
-            bores+=1;
-            let xy = Vec3::new(p.x,p.y,0.0);
-            assert!((0..SAMPLE.holes).any(|i| {
-                let center = SAMPLE.center(i).unwrap();
-                (center-xy-normal*SAMPLE.bore.as_m()).length()<1e-12
-            }));
-        }
-        match n%3 {
-            0=>a=p,
-            1=>b=p,
-            _=>assert!((b-a).cross(p-a).dot(normal)>0.0),
-        }
-        vertices[n]=p;
-        n+=1;
-    }).unwrap();
-    assert_eq!(count,vertices.len());
-    assert_eq!(n,count);
-    assert_eq!(bores,3*6*6);
+    let count = SAMPLE
+        .triangles(|p, normal, surface| {
+            assert!((normal.length() - 1.0).abs() < 1e-12);
+            if surface == Surface::Bore {
+                bores += 1;
+                let xy = Vec3::new(p.x, p.y, 0.0);
+                assert!((0..SAMPLE.holes).any(|i| {
+                    let center = SAMPLE.center(i).unwrap();
+                    (center - xy - normal * SAMPLE.bore.as_m()).length() < 1e-12
+                }));
+            }
+            match n % 3 {
+                0 => a = p,
+                1 => b = p,
+                _ => assert!((b - a).cross(p - a).dot(normal) > 0.0),
+            }
+            vertices[n] = p;
+            n += 1;
+        })
+        .unwrap();
+    assert_eq!(count, vertices.len());
+    assert_eq!(n, count);
+    assert_eq!(bores, 3 * 6 * 6);
     // Every directed edge has exactly one opposite. Test the seam at
     // the last sector with exact equality, just as a mesh weld does.
-    let next = |i:usize| if i%3==2 { i-2 } else { i+1 };
+    let next = |i: usize| if i % 3 == 2 { i - 2 } else { i + 1 };
     for i in 0..n {
-        assert_eq!((0..n).filter(|&j| vertices[i]==vertices[next(j)] && vertices[next(i)]==vertices[j]).count(),1);
+        assert_eq!((0..n).filter(|&j| vertices[i] == vertices[next(j)] && vertices[next(i)] == vertices[j]).count(), 1);
     }
 }
 
 #[test]
 fn invalid_drilling_never_writes_a_partial_plate() {
-    for (plate,error) in [
-        (Plate { pitch:Length::mm(10.0), ..SAMPLE },Error::OverlappingBores),
-        (Plate { pitch:Length::mm(90.0), ..SAMPLE },Error::RimBreakout),
-        (Plate { thickness:Length::ZERO, ..SAMPLE },Error::NonPositive),
-        (Plate { holes:usize::MAX, ..SAMPLE },Error::CountOverflow),
-        (Plate { sides:1, ..SAMPLE },Error::TooFewSides),
+    for (plate, error) in [
+        (Plate { pitch: Length::mm(10.0), ..SAMPLE }, Error::OverlappingBores),
+        (Plate { pitch: Length::mm(90.0), ..SAMPLE }, Error::RimBreakout),
+        (Plate { thickness: Length::ZERO, ..SAMPLE }, Error::NonPositive),
+        (Plate { holes: usize::MAX, ..SAMPLE }, Error::CountOverflow),
+        (Plate { sides: 1, ..SAMPLE }, Error::TooFewSides),
     ] {
-        assert_eq!(plate.triangles(|_,_,_|panic!()),Err(error));
+        assert_eq!(plate.triangles(|_, _, _| panic!()), Err(error));
     }
 }

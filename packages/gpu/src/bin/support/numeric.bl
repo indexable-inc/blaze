@@ -33,9 +33,5 @@ pub fn u64_from_f64(value: f64) -> u64 {
         return u64::MAX;
     }
     let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
-    if exponent >= 52 {
-        significand << (exponent - 52)
-    } else {
-        significand >> (52 - exponent)
-    }
+    if exponent >= 52 { significand << (exponent - 52) } else { significand >> (52 - exponent) }
 }

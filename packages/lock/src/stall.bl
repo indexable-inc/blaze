@@ -142,10 +142,9 @@ pub enum StallError {
 impl fmt::Display for StallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StallError::Memory { rows, cause } => write!(
-                f,
-                "lock::stall::analyze_in: cannot analyze {rows} waits in progress: {cause}"
-            ),
+            StallError::Memory { rows, cause } => {
+                write!(f, "lock::stall::analyze_in: cannot analyze {rows} waits in progress: {cause}")
+            }
         }
     }
 }
@@ -189,10 +188,8 @@ pub fn analyze_in<A: Allocator + Clone>(
         waiters: usize,
     }
     let mut convoys: Map<u64, Convoy<'_>, FixedState, A> =
-        Map::try_new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: Some(n) })
-            .map_err(refused)?;
-    let mut stalls: Vec<Stall<A>, A> =
-        Vec::try_with_capacity_in(n, alloc.clone()).map_err(refused)?;
+        Map::try_new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: Some(n) }).map_err(refused)?;
+    let mut stalls: Vec<Stall<A>, A> = Vec::try_with_capacity_in(n, alloc.clone()).map_err(refused)?;
     // Each outgoing edge is walked once. A completed path either feeds a cycle or
     // shares its direct waiter with every later path joining it.
     #[derive(Clone, Copy)]
@@ -204,8 +201,7 @@ pub fn analyze_in<A: Allocator + Clone>(
     // Once populated the map stays fixed, so each path can borrow its visit
     // cells directly. Ambiguous marks have no outgoing edge or visit state.
     let mut by_thread: Map<u64, Option<(Cell<Visit<'_>>, &WaitRow)>, FixedState, A> =
-        Map::try_new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: Some(n) })
-            .map_err(refused)?;
+        Map::try_new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: Some(n) }).map_err(refused)?;
     for row in waits {
         match by_thread.get_mut(&row.thread) {
             Some(slot) => *slot = None,
@@ -219,8 +215,7 @@ pub fn analyze_in<A: Allocator + Clone>(
     let output = alloc;
     let scratch = Erased::new(&output);
     with alloc = scratch.handle() {
-        let mut path = cap::Vec::<&(Cell<Visit<'_>>, &WaitRow)>::try_with_capacity(n)
-            .map_err(refused)?;
+        let mut path = cap::Vec::<&(Cell<Visit<'_>>, &WaitRow)>::try_with_capacity(n).map_err(refused)?;
         for row in waits {
             let Some(Some(seed)) = by_thread.get(&row.thread) else {
                 continue;
@@ -234,12 +229,9 @@ pub fn analyze_in<A: Allocator + Clone>(
                         // Only this walk has Walking entries. Each recorded the length
                         // immediately before pushing its row, and the path only grows.
                         let members = path.as_slice().iter().skip(start).map(|entry| entry.1);
-                        if members.clone().all(|member| member.deadline_ns.is_none())
-                            && members.clone().any(old)
-                        {
+                        if members.clone().all(|member| member.deadline_ns.is_none()) && members.clone().any(old) {
                             let mut cycle: Vec<WaitRow, A> =
-                                Vec::try_with_capacity_in(members.len(), output.clone())
-                                    .map_err(refused)?;
+                                Vec::try_with_capacity_in(members.len(), output.clone()).map_err(refused)?;
                             let mut least = 0;
                             let mut least_thread = u64::MAX;
                             for (index, member) in members.enumerate() {
@@ -320,25 +312,12 @@ mod tests {
     use super::{AllocFailure, Blocked, Stall, StallError, WaitRow, analyze_in, cap};
 
     fn row(thread: u64, since_ns: u64, holder: Option<u64>) -> WaitRow {
-        WaitRow {
-            thread,
-            span: thread,
-            since_ns,
-            deadline_ns: None,
-            on: Blocked::Wait("test"),
-            holder,
-            site: None,
-        }
+        WaitRow { thread, span: thread, since_ns, deadline_ns: None, on: Blocked::Wait("test"), holder, site: None }
     }
 
     #[test]
     fn convoy_counts_young_waiters_on_shared_paths_at_threshold() -> Result<(), StallError> {
-        let mut rows = [
-            row(1, 0, Some(3)),
-            row(2, 9, Some(3)),
-            row(3, 8, Some(4)),
-            row(4, 7, None),
-        ];
+        let mut rows = [row(1, 0, Some(3)), row(2, 9, Some(3)), row(3, 8, Some(4)), row(4, 7, None)];
         assert!(analyze_in(&rows, 9, 10, TestHeap)?.is_empty());
         let stalls = analyze_in(&rows, 10, 10, TestHeap)?;
         let [Stall::Convoy { head: 4, head_wait, oldest, waiters: 3, .. }] = stalls.as_slice() else {

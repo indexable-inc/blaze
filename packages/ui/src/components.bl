@@ -290,11 +290,7 @@ impl SliderState {
         }
         let clamped = t.clamp(0.0, 1.0);
         // Subtracting unlike magnitudes can round away the upper endpoint.
-        let mut v = if clamped == 1.0 {
-            self.max
-        } else {
-            (self.min + span * clamped).clamp(self.min, self.max)
-        };
+        let mut v = if clamped == 1.0 { self.max } else { (self.min + span * clamped).clamp(self.min, self.max) };
         if self.step > 0.0 {
             let steps = gpu::math::round((v - self.min) / self.step);
             if !steps.is_finite() {
@@ -375,12 +371,7 @@ impl<A: Allocator + Copy> CanvasBatch<A> {
 
 impl<A: Allocator + Copy> CanvasBatch<A> {
     pub fn new_in(alloc: A) -> Self {
-        Self {
-            alloc,
-            rects: Vec::new(),
-            glyphs: Vec::new(),
-            local_space: true,
-        }
+        Self { alloc, rects: Vec::new(), glyphs: Vec::new(), local_space: true }
     }
 
     pub fn replace(&mut self, rects: &[RectInst], glyphs: &[GlyphInst]) -> Result<(), UiError> {
@@ -402,9 +393,7 @@ impl<A: Allocator + Copy> CanvasBatch<A> {
 }
 
 /// Register all canonical `blaze-ui` components, relations, and tags in `world`.
-pub fn register_ui_schema<'a, A: Allocator + Copy + 'static>(
-    world: &mut World<'a>,
-) -> Result<(), UiError>
+pub fn register_ui_schema<'a, A: Allocator + Copy + 'static>(world: &mut World<'a>) -> Result<(), UiError>
 using alloc: Alloc<'a> {
     let _ = world.register_copy::<LayoutStyle>()?;
     let _ = world.register_copy::<PaintStyle>()?;

@@ -74,8 +74,7 @@ pub fn run_calls_in<A: Allocator + Clone>(
     bodies: &dyn Bodies,
     alloc: A,
 ) -> Result<Outcome<A>, EvalError> {
-    let proof = crate::verify_in(view, &alloc)
-        .map_err(|error| EvalError::InvalidBody { body: root, error })?;
+    let proof = crate::verify_in(view, &alloc).map_err(|error| EvalError::InvalidBody { body: root, error })?;
     let view = proof.view();
     let entry = view.params(Block(0));
     if entry.len() != args.len() {
@@ -88,13 +87,17 @@ pub fn run_calls_in<A: Allocator + Clone>(
         // The verifier checks the function, not these external values. Arithmetic relies
         // on zero high bits and tuple indices can only originate in this run.
         let ty = view.tys.get(inst).copied().map(crate::Ty).ok_or(EvalError::Unsupported {
-            inst, op: Op::Param, what: "a missing parameter type",
+            inst,
+            op: Op::Param,
+            what: "a missing parameter type",
         })?;
         let valid = match arg {
             Val::Int(bits) => {
                 let width = ty.bits(view.head.ptr_bits);
-                (ty.is_scalar() || ty.form() == Form::Vector) && (ty.is_int() || ty.is_float())
-                    && width <= 128 && bits & !mask(width) == 0
+                (ty.is_scalar() || ty.form() == Form::Vector)
+                    && (ty.is_int() || ty.is_float())
+                    && width <= 128
+                    && bits & !mask(width) == 0
             }
             Val::Ptr { .. } => ty.is_scalar() && ty.is_ptr(),
             Val::Uninit => ty.is_scalar(),
@@ -105,7 +108,9 @@ pub fn run_calls_in<A: Allocator + Clone>(
         }
         // Use the same canonical representation as a pointer load or wrapping add.
         *values.get_mut(inst).ok_or(EvalError::Unsupported {
-            inst, op: Op::Param, what: "a parameter outside its frame",
+            inst,
+            op: Op::Param,
+            what: "a parameter outside its frame",
         })? = Some(match arg {
             Val::Ptr { slot, offset } => {
                 let width = view.head.ptr_bits;
@@ -121,16 +126,21 @@ pub fn run_calls_in<A: Allocator + Clone>(
     }
     let mut memory = Memory::new_in(alloc.clone(), grant);
     memory.reserve_inputs(args).ok_or_else(|| EvalError::Unsupported {
-        inst: 0, op: view.op(0), what: "input provenance beyond the evaluator's capacity",
+        inst: 0,
+        op: view.op(0),
+        what: "input provenance beyond the evaluator's capacity",
     })?;
     let Some(base) = memory.open(view) else {
-        return Err(EvalError::Unsupported { inst: 0, op: view.op(0), what: "stack slots beyond the evaluator's capacity" });
+        return Err(EvalError::Unsupported {
+            inst: 0,
+            op: view.op(0),
+            what: "stack slots beyond the evaluator's capacity",
+        });
     };
     let frames = crate::guard_vec(blaze_own::cap::Vec::new(), grant);
     let tuples = crate::guard_vec(blaze_own::cap::Vec::new(), grant);
     let mut verified = crate::guard_vec(blaze_own::cap::Vec::new(), grant);
-    verified.try_reserve_exact(1)
-        .map_err(|cause| EvalError::Allocation { inst: 0, op: view.op(0), cause })?;
+    verified.try_reserve_exact(1).map_err(|cause| EvalError::Allocation { inst: 0, op: view.op(0), cause })?;
     verified.push((root, proof));
     let mut run = Run { view, values, memory, base, tuples, alloc, body: root, verified, frames, bodies };
     run.go(Block(0), fuel)
@@ -139,29 +149,31 @@ pub fn run_calls_in<A: Allocator + Clone>(
 /// A body's values, none set. Its stack slots are opened in the run's memory.
 fn fresh<'s>(view: View<'_>, grant: blaze_own::Alloc<'s>) -> Result<crate::GuardedVec<'s, Option<Val>>, EvalError> {
     let mut values = crate::guard_vec(blaze_own::cap::Vec::new(), grant);
-    values.try_reserve_exact(view.len())
-        .map_err(|cause| EvalError::Allocation { inst: 0, op: view.op(0), cause })?;
+    values.try_reserve_exact(view.len()).map_err(|cause| EvalError::Allocation { inst: 0, op: view.op(0), cause })?;
     values.resize(view.len(), None);
     Ok(values)
 }
 
 impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
     /// Direct and indirect calls share a proof, never applying it to fresh bytes.
-    pub(super) fn verified_callee(
-        &mut self,
-        inst: usize,
-        body: BodyId,
-        view: View<'a>,
-    ) -> Result<View<'a>, EvalError> {
+    pub(super) fn verified_callee(&mut self, inst: usize, body: BodyId, view: View<'a>) -> Result<View<'a>, EvalError> {
         match self.verified.binary_search_by_key(&body, |entry| entry.0) {
-            Ok(at) => self.verified.get(at).map(|entry| entry.1.view())
+            Ok(at) => self
+                .verified
+                .get(at)
+                .map(|entry| entry.1.view())
                 .ok_or_else(|| self.refuse(inst, "a missing verification record")),
             Err(at) => {
-                let proof = crate::verify_in(view, &self.alloc)
-                    .map_err(|error| EvalError::InvalidBody { body, error })?;
-                self.verified.try_reserve(1)
-                    .map_err(|cause| EvalError::Allocation { inst, op: self.view.op(inst), cause })?;
-                with alloc = self.memory.grant { self.verified.insert_shift(at, (body, proof)); }
+                let proof =
+                    crate::verify_in(view, &self.alloc).map_err(|error| EvalError::InvalidBody { body, error })?;
+                self.verified.try_reserve(1).map_err(|cause| EvalError::Allocation {
+                    inst,
+                    op: self.view.op(inst),
+                    cause,
+                })?;
+                with alloc = self.memory.grant {
+                    self.verified.insert_shift(at, (body, proof));
+                }
                 Ok(proof.view())
             }
         }
@@ -219,8 +231,8 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
         }
         let mut values = fresh(view, self.memory.grant)?;
         for (param, value) in entry.zip(args.iter()) {
-            *values.get_mut(param).ok_or_else(|| self.refuse(inst, "a parameter outside its frame"))?
-                = Some(self.get(inst, value)?);
+            *values.get_mut(param).ok_or_else(|| self.refuse(inst, "a parameter outside its frame"))? =
+                Some(self.get(inst, value)?);
         }
         self.frames.try_reserve(1).map_err(|cause| EvalError::Allocation { inst, op, cause })?;
         let Some(base) = self.memory.open(view) else {
@@ -254,8 +266,11 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
         let Ok(len) = u32::try_from(members.len()) else {
             return Err(self.refuse(inst, "a tuple length beyond u32"));
         };
-        self.tuples.try_reserve(members.len())
-            .map_err(|cause| EvalError::Allocation { inst, op: self.view.op(inst), cause })?;
+        self.tuples.try_reserve(members.len()).map_err(|cause| EvalError::Allocation {
+            inst,
+            op: self.view.op(inst),
+            cause,
+        })?;
         self.tuples.extend_from_slice(members);
         Ok(Val::Tuple { at, len })
     }
@@ -279,9 +294,16 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
             CallKind::DirectCall => {
                 let _reference = o.reference();
             }
-            CallKind::None | CallKind::DirectInvoke | CallKind::IndirectInvoke
-            | CallKind::DirectTailCall | CallKind::IndirectTailCall => {
-                return Err(EvalError::Unsupported { inst: call, op, what: "a caller waiting at a non-call instruction" });
+            CallKind::None
+            | CallKind::DirectInvoke
+            | CallKind::IndirectInvoke
+            | CallKind::DirectTailCall
+            | CallKind::IndirectTailCall => {
+                return Err(EvalError::Unsupported {
+                    inst: call,
+                    op,
+                    what: "a caller waiting at a non-call instruction",
+                });
             }
         }
         let want = self.view.sig(o.sig()).rets.len();

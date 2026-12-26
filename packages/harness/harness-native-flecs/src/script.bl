@@ -208,11 +208,7 @@ pub enum SetPropsError<'p> {
     /// The target entity is not a registered native template.
     NotTemplate,
     /// Props the template does not declare or whose type refused the value.
-    Refused {
-        props: &'p [(&'p str, Prop<'p>)],
-        refused: u64,
-        more: bool,
-    },
+    Refused { props: &'p [(&'p str, Prop<'p>)], refused: u64, more: bool },
 }
 
 impl Show for SetPropsError<'_> {

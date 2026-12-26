@@ -137,12 +137,8 @@ fn synced_name(ask: &Ask) -> Option<u64> {
 /// write or a removal of it, a rename from it or to it.
 fn renames(ask: &Ask, name: u64) -> bool {
     match ask {
-        Ask::Write { file, .. } | Ask::WriteUnsynced { file, .. } | Ask::Remove { file } => {
-            *file == name
-        }
-        Ask::Rename { from, to } | Ask::RenameUnsynced { from, to } => {
-            *from == name || *to == name
-        }
+        Ask::Write { file, .. } | Ask::WriteUnsynced { file, .. } | Ask::Remove { file } => *file == name,
+        Ask::Rename { from, to } | Ask::RenameUnsynced { from, to } => *from == name || *to == name,
         Ask::Append { .. }
         | Ask::WriteAt { .. }
         | Ask::WriteFrom { .. }
@@ -173,30 +169,12 @@ fn count(landed: &[bool]) -> usize {
 fn added(ask: &Ask, told: &Told, name: u64, had: bool) -> usize {
     match ask {
         Ask::Append { file, .. } | Ask::Truncate { file, .. } => match told {
-            Told::Done | Told::FailedAfter(_) => {
-                if *file == name {
-                    1
-                } else {
-                    0
-                }
-            }
+            Told::Done | Told::FailedAfter(_) => if *file == name { 1 } else { 0 },
             Told::Covered(_) | Told::Missing | Told::Failed | Told::FailedLanding(_) => 0,
         },
         Ask::WriteAt { file, .. } | Ask::WriteFrom { file, .. } => match told {
-            Told::Done => {
-                if *file == name && had {
-                    1
-                } else {
-                    0
-                }
-            }
-            Told::FailedLanding(landed) => {
-                if *file == name && had {
-                    count(landed)
-                } else {
-                    0
-                }
-            }
+            Told::Done => if *file == name && had { 1 } else { 0 },
+            Told::FailedLanding(landed) => if *file == name && had { count(landed) } else { 0 },
             Told::Covered(_) | Told::Missing | Told::Failed | Told::FailedAfter(_) => 0,
         },
         Ask::Sync { .. }
@@ -214,11 +192,7 @@ fn added(ask: &Ask, told: &Told, name: u64, had: bool) -> usize {
 fn done(told: &Told) -> bool {
     match told {
         Told::Done => true,
-        Told::Covered(_)
-        | Told::Missing
-        | Told::Failed
-        | Told::FailedAfter(_)
-        | Told::FailedLanding(_) => false,
+        Told::Covered(_) | Told::Missing | Told::Failed | Told::FailedAfter(_) | Told::FailedLanding(_) => false,
     }
 }
 
@@ -361,22 +335,14 @@ impl World {
                 Told::Done => there(&self.disk, *file),
                 Told::Missing => !there(&self.disk, *file),
                 Told::Failed => true,
-                Told::FailedLanding(landed) => {
-                    there(&self.disk, *file) && landed.len() == sectors(bytes.len())
-                }
+                Told::FailedLanding(landed) => there(&self.disk, *file) && landed.len() == sectors(bytes.len()),
                 Told::Covered(_) | Told::FailedAfter(_) => false,
             },
-            Ask::Truncate { .. } | Ask::Write { .. } | Ask::WriteUnsynced { .. } | Ask::SyncDir => {
-                done_or_failed(told)
-            }
+            Ask::Truncate { .. } | Ask::Write { .. } | Ask::WriteUnsynced { .. } | Ask::SyncDir => done_or_failed(told),
             Ask::Sync { file } | Ask::Barrier { file } => match told {
-                Told::Covered(covers) => {
-                    asked.owed <= *covers && *covers <= unsynced(&self.disk, *file)
-                }
+                Told::Covered(covers) => asked.owed <= *covers && *covers <= unsynced(&self.disk, *file),
                 Told::Failed => true,
-                Told::Done | Told::Missing | Told::FailedAfter(_) | Told::FailedLanding(_) => {
-                    false
-                }
+                Told::Done | Told::Missing | Told::FailedAfter(_) | Told::FailedLanding(_) => false,
             },
             Ask::Rename { from, .. } | Ask::RenameUnsynced { from, .. } => match told {
                 Told::Done => there(&self.disk, *from),
@@ -758,8 +724,7 @@ mod tests {
     use blaze_sim::{Broke, Config, Tape, check};
 
     use super::{
-        Ask, Between, Global, Landing, Told, World, a_synced_append_survives_a_crash, copy_disk,
-        synced_append,
+        Ask, Between, Global, Landing, Told, World, a_synced_append_survives_a_crash, copy_disk, synced_append,
     };
     use crate::world::disk::{Crash, Disk, Kept, Torn, tests as disks};
 
@@ -813,10 +778,7 @@ mod tests {
                 && between.iter().all(|it| match it {
                     Between::Append { bytes, failed_after } => {
                         world.ask(2, Ask::Append { file, bytes: bytes.clone() })
-                            && world.tell(
-                                2,
-                                &failed_after.map_or(Told::Done, Told::FailedAfter),
-                            )
+                            && world.tell(2, &failed_after.map_or(Told::Done, Told::FailedAfter))
                     }
                     Between::Sync { covers } => {
                         world.ask(2, Ask::Sync { file }) && world.tell(2, &Told::Covered(*covers))
@@ -844,7 +806,15 @@ mod tests {
                     }
                 }
             }
-            match a_synced_append_survives_a_crash(disk.clone(), file, bytes, between.clone(), covers, landings, cut.clone()) {
+            match a_synced_append_survives_a_crash(
+                disk.clone(),
+                file,
+                bytes,
+                between.clone(),
+                covers,
+                landings,
+                cut.clone(),
+            ) {
                 true => Ok(()),
                 false => Err(Broke::Oracle(format!(
                     "an append told done before a sync that was told did not survive: {disk:?} file {file} between {between:?} covers {covers} cut {cut:?}"

@@ -39,10 +39,7 @@ pub(crate) fn model_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
 }
 
 /// Every outcome `f` returns over the model's executions.
-fn outcomes<T: Ord + Clone + 'static>(
-    builder: &Builder,
-    f: impl Fn() -> T + 'static,
-) -> BTreeSet<T> {
+fn outcomes<T: Ord + Clone + 'static>(builder: &Builder, f: impl Fn() -> T + 'static) -> BTreeSet<T> {
     let seen = StdArc::new(crate::held::Mutex::new(BTreeSet::new()));
     let into = StdArc::clone(&seen);
     builder.check(move || {
@@ -686,11 +683,7 @@ fn a_finding_replays_from_its_schedule() {
         model_ok(writer.join());
     }
     let report = finding(&builder(), racy);
-    let Some(schedule) = report
-        .split("CHECK_REPLAY=")
-        .nth(1)
-        .and_then(|rest| rest.split_whitespace().next())
-    else {
+    let Some(schedule) = report.split("CHECK_REPLAY=").nth(1).and_then(|rest| rest.split_whitespace().next()) else {
         panic!("missing schedule in {report}");
     };
     let schedule = schedule.to_owned();
@@ -1061,10 +1054,13 @@ fn one_execution(rt: &mut Runtime, ids: &[Id; 3]) {
         point(rt, x, Kind::Load);
         assert!(rt.load(x, Acquire, at, Bits(0)).is_ok());
         point(rt, x, Kind::Rmw);
-        assert!(rt.rmw(x, AcqRel, Acquire, at, Bits(0), |old| {
-            let Bits(old) = old else { unreachable!("numeric store") };
-            Some(Bits(old + 1))
-        }).is_ok());
+        assert!(
+            rt.rmw(x, AcqRel, Acquire, at, Bits(0), |old| {
+                let Bits(old) = old else { unreachable!("numeric store") };
+                Some(Bits(old + 1))
+            })
+            .is_ok()
+        );
         point(rt, FENCE, Kind::Rmw);
         rt.fence(SeqCst);
         point(rt, lock, Kind::Write);
@@ -1450,9 +1446,7 @@ fn cloning_once_lock_observes_publication() {
 fn timed_waits_need_no_notifier() {
     let seen = outcomes(&builder(), || {
         let lock = Mutex::new(());
-        let (guard, result) = model_ok(
-            Condvar::new().wait_timeout(model_ok(lock.lock()), Duration::from_secs(1)),
-        );
+        let (guard, result) = model_ok(Condvar::new().wait_timeout(model_ok(lock.lock()), Duration::from_secs(1)));
         drop(guard);
         result.timed_out()
     });
@@ -1477,7 +1471,9 @@ fn notify_one_can_select_either_waiter() {
             rt.active = Some(0);
             model_ok(rt.condvar_notify(c, false));
             !rt.condvar_timeout(c)
-        }) else { panic!("missing model runtime") };
+        }) else {
+            panic!("missing model runtime")
+        };
         model_ok(child.join());
         first
     });
@@ -1536,8 +1532,7 @@ fn first_set_skips_tls_initializer() {
         static NATIVE_B: core::cell::RefCell<u32> = unexpected();
     }
     static A: crate::thread::LocalKey<StdCell<u32>> = crate::thread_local_slot(&NATIVE_A, unexpected);
-    static B: crate::thread::LocalKey<core::cell::RefCell<u32>> =
-        crate::thread_local_slot(&NATIVE_B, unexpected);
+    static B: crate::thread::LocalKey<core::cell::RefCell<u32>> = crate::thread_local_slot(&NATIVE_B, unexpected);
     builder().check(|| {
         A.set(3);
         B.set(4);
@@ -1759,7 +1754,9 @@ fn a_later_store_cannot_hide_an_unordered_writer_from_into_inner() {
                 panic!("plain read missed the data race");
             };
             assert!(error.contains("data race"), "{error}");
-        }) else { panic!("missing model runtime") };
+        }) else {
+            panic!("missing model runtime")
+        };
         model_ok(child.join());
     });
 }

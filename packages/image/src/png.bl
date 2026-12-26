@@ -209,8 +209,19 @@ fn data<'a>(bytes: &'a [u8], from: usize, h: &Header) -> Result<Data<'a>, ImageE
     Ok(Data { idats: &bytes[idats], palette, transparency })
 }
 
-#[blaze::limit(block, io, suspend, positions, trusted = "blaze_deflate::ZlibInto::feed is deterministic pure inflation; only Huffman::build's Iterator::sum lacks an expect row")]
-pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits, rgba: Option<u64>) -> Result<Image<A>, ImageError> {
+#[blaze::limit(
+    block,
+    io,
+    suspend,
+    positions,
+    trusted = "blaze_deflate::ZlibInto::feed is deterministic pure inflation; only Huffman::build's Iterator::sum lacks an expect row"
+)]
+pub(crate) fn decode<A: Allocator>(
+    bytes: &[u8],
+    alloc: A,
+    limits: Limits,
+    rgba: Option<u64>,
+) -> Result<Image<A>, ImageError> {
     if bytes.get(..8) != Some(SIGNATURE.as_slice()) {
         return Err(ImageError::NotPng);
     }
@@ -290,7 +301,10 @@ pub(crate) fn decode<A: Allocator>(bytes: &[u8], alloc: A, limits: Limits, rgba:
             let (dest, remaining) = buf.split_at_mut(start);
             let row = &remaining[..stride];
             let y = int::idx(pass.y) + r * int::idx(pass.dy);
-            if pass.dx == 1 && size == 4 && h.whole_row(&data, row, &mut dest[y * int::idx(width) * 4..][..int::idx(width) * 4]) {
+            if pass.dx == 1
+                && size == 4
+                && h.whole_row(&data, row, &mut dest[y * int::idx(width) * 4..][..int::idx(width) * 4])
+            {
                 continue;
             }
             for (i, x) in (int::idx(pass.x)..int::idx(width)).step_by(int::idx(pass.dx)).enumerate() {
@@ -383,24 +397,27 @@ impl Header {
         } else {
             for c in 0..channels {
                 let j = i * channels + c;
-                samples[c] = if bits == 8 {
-                    u16::from(row[j])
-                } else {
-                    u16::from_be_bytes([row[j * 2], row[j * 2 + 1]])
-                };
+                samples[c] =
+                    if bits == 8 { u16::from(row[j]) } else { u16::from_be_bytes([row[j * 2], row[j * 2 + 1]]) };
             }
         }
         if self.indexed {
             let index = usize::from(samples[0]);
-            let rgb = data.palette.get(index * 3..index * 3 + 3)
+            let rgb = data
+                .palette
+                .get(index * 3..index * 3 + 3)
                 .ok_or(ImageError::PaletteIndex { index, entries: data.palette.len() / 3 })?;
             out[..3].copy_from_slice(rgb);
             out[3] = data.transparency.get(index).copied().unwrap_or(255);
             return Ok(());
         }
         // Compare transparency at source precision, before scaling or stripping low bytes.
-        let transparent = !data.transparency.is_empty() && data.transparency.chunks_exact(2)
-            .zip(samples.iter()).all(|(key, sample)| u16::from_be_bytes([key[0], key[1]]) == *sample);
+        let transparent = !data.transparency.is_empty()
+            && data
+                .transparency
+                .chunks_exact(2)
+                .zip(samples.iter())
+                .all(|(key, sample)| u16::from_be_bytes([key[0], key[1]]) == *sample);
         let max = u16::MAX >> (16 - bits);
         let alpha = if transparent { 0 } else { max };
         let [a, b, c, d] = samples;
@@ -417,8 +434,11 @@ impl Header {
             match depth {
                 Depth::Sixteen => dest.copy_from_slice(&sample.to_be_bytes()),
                 Depth::Eight => {
-                    dest[0] = if bits == 16 { sample.to_be_bytes()[0] }
-                        else { Cast::<u16, u8>::truncate(sample * (255 / max)) };
+                    dest[0] = if bits == 16 {
+                        sample.to_be_bytes()[0]
+                    } else {
+                        Cast::<u16, u8>::truncate(sample * (255 / max))
+                    };
                 }
             }
         }
@@ -447,8 +467,12 @@ fn inflate_rows(data: &Data<'_>, buf: &mut [u8]) -> Result<(), ImageError> {
 /// The closest of a, b, c to a+b-c. When c is in the middle third of
 /// [lo, hi] it wins. Outside it the opposite endpoint wins, including ties.
 pub(super) fn paeth(a: u8, b: u8, c: u8) -> u8 {
-    if b == c { return a; }
-    if a == c { return b; }
+    if b == c {
+        return a;
+    }
+    if a == c {
+        return b;
+    }
     let (lo, hi) = (a.min(b), a.max(b));
     let t = 3 * i16::from(c) - i16::from(a) - i16::from(b);
     let upper = if t >= i16::from(hi) { lo } else { c };
@@ -536,8 +560,9 @@ fn filtered(kind: u8, row: &[u8], up: Option<&[u8]>, i: usize, bpp: usize) -> u8
 fn pick_filter(row: &[u8], up: Option<&[u8]>, bpp: usize) -> u8 {
     let mut best = (u64::MAX, 0u8);
     for kind in 0..5u8 {
-        let cost: u64 =
-            (0..row.len()).map(|i| u64::from(i8::from_ne_bytes([filtered(kind, row, up, i, bpp)]).unsigned_abs())).sum();
+        let cost: u64 = (0..row.len())
+            .map(|i| u64::from(i8::from_ne_bytes([filtered(kind, row, up, i, bpp)]).unsigned_abs()))
+            .sum();
         if cost < best.0 {
             best = (cost, kind);
         }
@@ -556,7 +581,8 @@ fn color_type(color: Color) -> u8 {
 
 /// `len` zeroed bytes in `alloc`, its failure named `what`.
 fn zeroed<A: Allocator>(len: usize, alloc: A, what: &'static str) -> Result<Vec<u8, A>, ImageError> {
-    Vec::try_zeroed_in(len, alloc).map_err(|error| ImageError::OutOfMemory { what, asked: blaze_own::allocation_bytes::<u8>(error) })
+    Vec::try_zeroed_in(len, alloc)
+        .map_err(|error| ImageError::OutOfMemory { what, asked: blaze_own::allocation_bytes::<u8>(error) })
 }
 
 /// A chunk: its length, name, data and CRC, onto `out` (whose room is reserved).
@@ -570,22 +596,27 @@ pub(super) fn chunk<A: Allocator>(out: &mut Vec<u8, A>, name: ChunkName, data: &
     out.extend_from_slice(&sum.finish().to_be_bytes());
 }
 
-#[blaze::limit(block, io, suspend, positions, trusted = "Allocator::clone copies an allocator handle without side effects")]
+#[blaze::limit(
+    block,
+    io,
+    suspend,
+    positions,
+    trusted = "Allocator::clone copies an allocator handle without side effects"
+)]
 #[blaze::limit(block, trusted = "Allocator::clone copies an allocator handle without blocking")]
 pub(crate) fn encode<A: Allocator + Clone, B: Allocator>(image: &Image<B>, alloc: A) -> Result<Vec<u8, A>, ImageError> {
     let (width, height) = (image.width(), image.height());
     let stride = image.stride();
     let bpp = int::idx(image.color().channels() * image.depth().bytes());
     let rows = int::idx(height);
-    let raw_len = rows.checked_mul(stride + 1).ok_or(ImageError::OutOfMemory {
-        what: "the filtered rows",
-        asked: usize::MAX,
-    })?;
+    let raw_len =
+        rows.checked_mul(stride + 1).ok_or(ImageError::OutOfMemory { what: "the filtered rows", asked: usize::MAX })?;
     let z = {
         let erased = Erased::new(&alloc);
         let scratch = erased.handle();
-        let raw = with alloc = scratch { cap::Vec::<u8>::try_with_capacity(raw_len) }
-            .map_err(|error| ImageError::OutOfMemory { what: "the filtered rows", asked: blaze_own::allocation_bytes::<u8>(error) })?;
+        let raw = with alloc = scratch { cap::Vec::<u8>::try_with_capacity(raw_len) }.map_err(|error| {
+            ImageError::OutOfMemory { what: "the filtered rows", asked: blaze_own::allocation_bytes::<u8>(error) }
+        })?;
         let mut raw = LinearGuard::new(raw, move |v| v.drop_with(scratch));
         let pixels = image.pixels();
         with alloc = scratch {
@@ -600,15 +631,15 @@ pub(crate) fn encode<A: Allocator + Clone, B: Allocator>(image: &Image<B>, alloc
             }
         };
         let mut z = Vec::new_in(alloc.clone());
-        blaze_deflate::zlib(raw.as_slice(), Level::Fast, alloc.clone(), &mut z)
-            .map_err(ImageError::Deflate)?;
+        blaze_deflate::zlib(raw.as_slice(), Level::Fast, alloc.clone(), &mut z).map_err(ImageError::Deflate)?;
         z
     };
 
     let idats = z.len().div_ceil(IDAT_MOST).max(1);
     let most = 8 + 25 + z.len() + 12 * idats + 12;
     let mut out = Vec::new_in(alloc);
-    out.try_reserve_exact(most).map_err(|error| ImageError::OutOfMemory { what: "the PNG", asked: blaze_own::allocation_bytes::<u8>(error) })?;
+    out.try_reserve_exact(most)
+        .map_err(|error| ImageError::OutOfMemory { what: "the PNG", asked: blaze_own::allocation_bytes::<u8>(error) })?;
     out.extend_from_slice(&SIGNATURE);
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&width.to_be_bytes());

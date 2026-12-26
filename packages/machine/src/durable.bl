@@ -137,12 +137,8 @@ impl fmt::Display for DurableError {
             DurableError::InvalidKind { raw } => {
                 write!(f, "invalid durable journal entry kind {raw}")
             }
-            DurableError::IntegrityMismatch => {
-                f.write_str("durable journal SHA-256 integrity digest mismatch")
-            }
-            DurableError::SchemaMismatch { .. } => {
-                f.write_str("durable journal schema hash mismatch")
-            }
+            DurableError::IntegrityMismatch => f.write_str("durable journal SHA-256 integrity digest mismatch"),
+            DurableError::SchemaMismatch { .. } => f.write_str("durable journal schema hash mismatch"),
             DurableError::ReplayDivergence { seq } => {
                 write!(f, "non-deterministic machine divergence during replay at seq {seq}")
             }
@@ -179,10 +175,7 @@ pub trait DurableRequest: Request {
 
     fn encode_request(&self, out: &mut [u8]) -> Result<usize, DurableError>;
     fn encode_answer(answer: &Self::Answer<'_>, out: &mut [u8]) -> Result<usize, DurableError>;
-    fn deliver_owned<Out>(
-        owned: Self::OwnedAnswer,
-        deliver: impl FnOnce(Perform<Self::Answer<'_>>) -> Out,
-    ) -> Out;
+    fn deliver_owned<Out>(owned: Self::OwnedAnswer, deliver: impl FnOnce(Perform<Self::Answer<'_>>) -> Out) -> Out;
 }
 
 /// Error returned by [`DurableRecorder`] or [`DurableReplayHandler`].

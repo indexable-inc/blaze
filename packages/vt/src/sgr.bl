@@ -17,10 +17,7 @@ pub enum Attribute<'a> {
     Unset,
     /// A code ghostty does not act on, or a malformed group. `full` is every parameter, and
     /// `partial` the ones this attribute covers (ghostty logs them).
-    Unknown {
-        full: &'a [u16],
-        partial: &'a [u16],
-    },
+    Unknown { full: &'a [u16], partial: &'a [u16] },
     Bold,
     /// 22: bold and faint off (they share the code).
     ResetBold,
@@ -470,10 +467,7 @@ mod tests {
     #[test]
     fn sgr_8_color() {
         // red, yellow, bright_black, bright_yellow
-        assert_eq!(
-            all(&[31, 43, 90, 103], &[]),
-            [A::Fg8(1), A::Bg8(3), A::BrightFg8(8), A::BrightBg8(11)]
-        );
+        assert_eq!(all(&[31, 43, 90, 103], &[]), [A::Fg8(1), A::Bg8(3), A::BrightFg8(8), A::BrightBg8(11)]);
     }
 
     // sgr.zig:778 "sgr: 256 color"
@@ -561,26 +555,19 @@ mod tests {
     // sgr.zig:943 "sgr: direct fg colon with colorspace and extra param"
     #[test]
     fn sgr_direct_fg_colon_with_colorspace_and_extra_param() {
-        assert_eq!(
-            all(&[38, 2, 0, 1, 2, 3, 1], &[0, 1, 2, 3, 4]),
-            [A::DirectColorFg(rgb(1, 2, 3)), A::Bold]
-        );
+        assert_eq!(all(&[38, 2, 0, 1, 2, 3, 1], &[0, 1, 2, 3, 4]), [A::DirectColorFg(rgb(1, 2, 3)), A::Bold]);
     }
 
     // sgr.zig:965 "sgr: direct fg colon no colorspace and extra param"
     #[test]
     fn sgr_direct_fg_colon_no_colorspace_and_extra_param() {
-        assert_eq!(
-            all(&[38, 2, 1, 2, 3, 1], &[0, 1, 2, 3]),
-            [A::DirectColorFg(rgb(1, 2, 3)), A::Bold]
-        );
+        assert_eq!(all(&[38, 2, 1, 2, 3, 1], &[0, 1, 2, 3]), [A::DirectColorFg(rgb(1, 2, 3)), A::Bold]);
     }
 
     // sgr.zig:988 "sgr: kakoune input"
     #[test]
     fn sgr_kakoune_input() {
-        let got =
-            all(&[0, 4, 3, 38, 2, 175, 175, 215, 58, 2, 0, 190, 80, 70], &[1, 8, 9, 10, 11, 12]);
+        let got = all(&[0, 4, 3, 38, 2, 175, 175, 215, 58, 2, 0, 190, 80, 70], &[1, 8, 9, 10, 11, 12]);
         assert_eq!(
             got[..4],
             [
@@ -726,13 +713,7 @@ mod tests {
         // More than 16 parameters all apply (ghostty stream "SGR 17+ params").
         let many = [1, 2, 3, 4, 5, 7, 8, 9, 53, 31, 41, 0, 1, 3, 4, 7, 9, 53, 32];
         let s = styled(&many, &[]);
-        assert!(
-            s.flags.bold
-                && s.flags.italic
-                && s.flags.inverse
-                && s.flags.strikethrough
-                && s.flags.overline
-        );
+        assert!(s.flags.bold && s.flags.italic && s.flags.inverse && s.flags.strikethrough && s.flags.overline);
         assert!(!s.flags.faint && !s.flags.blink);
         assert_eq!(s.fg, Color::Palette(2));
         assert_eq!(s.bg, Color::None);

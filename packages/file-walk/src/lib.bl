@@ -16,8 +16,8 @@ use std::fs::FileType;
 use std::io::Error;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 pub mod ignored;
 
@@ -89,19 +89,19 @@ impl<'a> Entry<'a> {
 }
 
 pub type Found<'a> {
-    Entry(Entry<'a>)
-    | /// The path cannot be read.
-      Unread(&'a [u8], Error)
+    Entry(Entry<'a>) |
+    /// The path cannot be read.
+    Unread(&'a [u8], Error)
 }
 
 /// What comes next.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub type Next {
-    On
-    | /// Leave out what is in this directory.
-      Past
-    | /// No thread gets anything more, but for what it has already.
-      Stop
+    On |
+    /// Leave out what is in this directory.
+    Past |
+    /// No thread gets anything more, but for what it has already.
+    Stop
 }
 
 /// A directory that nobody looked into yet.
@@ -142,7 +142,7 @@ pub fn walk<S: Send>(
                     tasks.push(Task { path: path.to_vec(), depth: 0, levels: Arc::new(Levels::above(start, rules)) });
                 }
                 next
-            },
+            }
             Err(error) => each(&mut state, Found::Unread(path, move error)),
         };
         if next == .Stop {
@@ -246,7 +246,7 @@ fn look<S>(
                     return true;
                 }
                 break;
-            },
+            }
         };
         let whole = entry.file_name();
         let name = whole.as_encoded_bytes();
@@ -280,7 +280,7 @@ fn look<S>(
                     below.push(Task { path: path.clone(), depth, levels: levels.clone() });
                 }
                 next
-            },
+            }
             Err(error) => each(&mut state, Found::Unread(&path, move error)),
         };
         // Another thread may have said so.

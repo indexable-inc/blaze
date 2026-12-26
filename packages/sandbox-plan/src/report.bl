@@ -20,7 +20,9 @@ use core::time::Duration;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, planted::Planted};
 use blaze_roots::{Limits, RelPath, Unmounted};
 
-use super::{Event, Fault, HermeticMachine, HermeticPlant, HermeticSpec, MOST_REPORT, ReportSpec, RootFiles, mount_under};
+use super::{
+    Event, Fault, HermeticMachine, HermeticPlant, HermeticSpec, MOST_REPORT, ReportSpec, RootFiles, mount_under,
+};
 
 /// Why a report could not be read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,7 +66,8 @@ pub fn read<'a, P: Planted<HermeticPlant>, E>(
         if let Err(why) = blaze_roots::normalize_into(rest, Limits::SHIPPED.most_path, &mut rel) {
             return machine.step(now, Event::ReadUnmounted(Unmounted::Path(why)));
         }
-        let path = RelPath::from_bytes(&rel, Limits::SHIPPED.most_path).map_err(|why| Fault::ReadUnmounted(Unmounted::Path(why)))?;
+        let path = RelPath::from_bytes(&rel, Limits::SHIPPED.most_path)
+            .map_err(|why| Fault::ReadUnmounted(Unmounted::Path(why)))?;
         let seen = files.seen(root, path)?;
         machine.step(now, Event::Read { root, path, seen })
     })?;

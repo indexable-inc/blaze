@@ -206,12 +206,17 @@ pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(),
     // Each (node, member) in turn, its cues by start, then by entity id: ids are unique, so the order is total and equal
     // starts settle the same way every run.
     found.as_mut_slice().sort_unstable_by(|a, b| {
-        a.node.cmp(&b.node).then_with(|| a.parts().cmp(&b.parts())).then(a.c.at.total_cmp(&b.c.at)).then(a.cue.cmp(&b.cue))
+        a.node
+            .cmp(&b.node)
+            .then_with(|| a.parts().cmp(&b.parts()))
+            .then(a.c.at.total_cmp(&b.c.at))
+            .then(a.cue.cmp(&b.cue))
     });
     let mut cues = found.as_slice().iter().peekable();
     while let Some(first) = cues.next() {
         let mut active = (first.c.at <= time).then_some(first);
-        while let Some(next) = cues.next_if(|f| f.node == first.node && f.c.member.as_str() == first.c.member.as_str()) {
+        while let Some(next) = cues.next_if(|f| f.node == first.node && f.c.member.as_str() == first.c.member.as_str())
+        {
             if next.c.at <= time {
                 active = Some(next);
             }
@@ -226,7 +231,9 @@ pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(),
             }
             None => first.c.from,
         };
-        let result = first.parts().ok_or(Refused::NotDotted)
+        let result = first
+            .parts()
+            .ok_or(Refused::NotDotted)
             .and_then(|(component, path)| set(world, first.node, component, path, value));
         if let Err(refused) = result {
             errors.record(world.entity_from_id(first.cue), first.c.member.as_str(), refused);

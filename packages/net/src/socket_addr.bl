@@ -30,7 +30,11 @@ impl Show for AddrOfError {
         out.str("blaze_net Addr from a SocketAddr: ");
         match self {
             AddrOfError::Scoped { scope_id, flowinfo } => {
-                out.str("an IPv6 address with scope id ").int(*scope_id).str(" and flow label ").int(*flowinfo).str(", which a HostPort cannot hold");
+                out.str("an IPv6 address with scope id ")
+                    .int(*scope_id)
+                    .str(" and flow label ")
+                    .int(*flowinfo)
+                    .str(", which a HostPort cannot hold");
             }
             AddrOfError::Port => {
                 out.str("port 0, which names no address to reach");
@@ -211,7 +215,11 @@ mod tests {
         assert_eq!(tcp("[::ffff:192.0.2.1]:53").0, "[::ffff:192.0.2.1]");
         for at in ["[2001:DB8::ABCD]:1", "[fe80::1:2:3:4]:9"] {
             let (host, parsed) = tcp(at);
-            assert_eq!(std::format!("{}", parsed.ip()).to_lowercase(), host.trim_matches(['[', ']']), "core's form, lowercase");
+            assert_eq!(
+                std::format!("{}", parsed.ip()).to_lowercase(),
+                host.trim_matches(['[', ']']),
+                "core's form, lowercase"
+            );
         }
     }
 

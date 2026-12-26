@@ -22,9 +22,7 @@ pub fn build(world: &World, scene: &str) -> Result<(), std::string::String> {
             build_launch(world.world_ref());
             Ok(())
         }
-        other => Err(format!(
-            "unknown video scene `{other}` (available native blaze-ecs video scenes: launch)"
-        )),
+        other => Err(format!("unknown video scene `{other}` (available native blaze-ecs video scenes: launch)")),
     }
 }
 
@@ -63,30 +61,20 @@ pub fn build_launch(w: WorldRef<'_>) {
     let layer_pf = w
         .prefab("launch_part::Layer")
         .is_a(ui_col)
-        .set(Flex {
-            axis: FlexAxis::Column,
-            gap: 0.0,
-            align: Align::Center,
-            justify: Justify::Center,
-            wrap: false,
-        })
+        .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Size {
             w: Sizing { kind: SizeKind::Percent, value: 1.0, min: 0.0, max: 0.0 },
             h: Sizing { kind: SizeKind::Percent, value: 1.0, min: 0.0, max: 0.0 },
         });
 
-    let lead_pf = w
-        .prefab("launch_part::Lead")
-        .is_a(ui_words)
-        .set(tone_ink)
-        .set(TextStyle {
-            size: size_lead,
-            line: line_lead,
-            code_line: 0.0,
-            role: 9,
-            bold: 0,
-            weight: 0,
-        });
+    let lead_pf = w.prefab("launch_part::Lead").is_a(ui_words).set(tone_ink).set(TextStyle {
+        size: size_lead,
+        line: line_lead,
+        code_line: 0.0,
+        role: 9,
+        bold: 0,
+        weight: 0,
+    });
 
     let drop_at: f32 = 0.35;
     let burn_at: f32 = 3.8;
@@ -99,61 +87,40 @@ pub fn build_launch(w: WorldRef<'_>) {
         .is_a(ui_zstack)
         .set(Video { width: 960.0, height: 540.0, fps: 60.0, seconds: 10.0, scale: 8.0 })
         .set(tone_ground)
-        .set(Flex {
-            axis: FlexAxis::Z,
-            gap: 0.0,
-            align: Align::Center,
-            justify: Justify::Center,
-            wrap: false,
-        })
+        .set(Flex { axis: FlexAxis::Z, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Size {
             w: Sizing { kind: SizeKind::Fixed, value: 960.0, min: 0.0, max: 0.0 },
             h: Sizing { kind: SizeKind::Fixed, value: 540.0, min: 0.0, max: 0.0 },
         });
 
     let stage = launch.child("stage").is_a(layer_pf);
-    let mark = stage
-        .child("mark")
-        .is_a(ui_node)
-        .set(BlazeMark { start: drop_at, exit: burn_at, glow })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Fixed, value: 43.0 * mark_cell, min: 0.0, max: 0.0 },
-            h: Sizing { kind: SizeKind::Fixed, value: 23.0 * mark_cell, min: 0.0, max: 0.0 },
-        });
+    let mark = stage.child("mark").is_a(ui_node).set(BlazeMark { start: drop_at, exit: burn_at, glow }).set(Size {
+        w: Sizing { kind: SizeKind::Fixed, value: 43.0 * mark_cell, min: 0.0, max: 0.0 },
+        h: Sizing { kind: SizeKind::Fixed, value: 23.0 * mark_cell, min: 0.0, max: 0.0 },
+    });
     harness_native_ui_prims::scene::cue::push_in(mark, "push", 1.6, 3.6, 0.05);
 
     let outro = launch.child("outro").is_a(layer_pf);
-    let url = outro
-        .child("url")
-        .is_a(ui_row)
-        .set(Flex {
-            axis: FlexAxis::Row,
-            gap: 0.0,
-            align: Align::Center,
-            justify: Justify::Center,
-            wrap: false,
-        });
+    let url = outro.child("url").is_a(ui_row).set(Flex {
+        axis: FlexAxis::Row,
+        gap: 0.0,
+        align: Align::Center,
+        justify: Justify::Center,
+        wrap: false,
+    });
 
-    let scheme = url
-        .child("scheme")
-        .is_a(lead_pf)
-        .set(Text { s: ScriptString::from("https://") })
-        .set(tone_ink_muted);
+    let scheme = url.child("scheme").is_a(lead_pf).set(Text { s: ScriptString::from("https://") }).set(tone_ink_muted);
     harness_native_ui_prims::scene::cue::fade_in(scheme, "arrive", home - 0.3, 0.6);
 
-    let _name = url
-        .child("name")
-        .is_a(lead_pf)
-        .set(Text { s: ScriptString::from("ix.dev/blaze") })
-        .set(GlyphsIn {
-            at: home,
-            per: 0.045,
-            dur: 0.5,
-            by: 0.0,
-            ease: Ease::Out,
-            cool: 1.1,
-            hot: fire_3,
-        });
+    let _name = url.child("name").is_a(lead_pf).set(Text { s: ScriptString::from("ix.dev/blaze") }).set(GlyphsIn {
+        at: home,
+        per: 0.045,
+        dur: 0.5,
+        by: 0.0,
+        ease: Ease::Out,
+        cool: 1.1,
+        hot: fire_3,
+    });
 
     harness_native_ui_prims::scene::cue::fade_out(url, "leave", 8.5, 1.4);
 }

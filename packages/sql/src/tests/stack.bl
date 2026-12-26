@@ -22,12 +22,7 @@ pub(crate) fn touch() {
 
 /// Record all missed probes and budget overruns so one failure shows every affected phase.
 #[inline(never)]
-pub(crate) fn measure<R>(
-    failures: &mut Vec<String>,
-    name: &str,
-    phase: &str,
-    f: impl FnOnce() -> R,
-) -> R {
+pub(crate) fn measure<R>(failures: &mut Vec<String>, name: &str, phase: &str, f: impl FnOnce() -> R) -> R {
     let here = 0u8;
     let top = core::ptr::addr_of!(here).addr();
     LOW.set(usize::MAX);

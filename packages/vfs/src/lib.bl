@@ -14,7 +14,6 @@
 //! making capability-root escape impossible by construction.
 
 #![forbid(unsafe_code)]
-
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
@@ -32,13 +31,12 @@ use core::fmt;
 
 use blaze_int::Int as _;
 
-use blaze_runtime::cx::Cx;
 use blaze_file_system::{
-    Content, Dir, EntryKind, FsError as DirFsError, FsKind, ReadWrite, RemoveAllOpts, Unsynced,
-    WalkError, WalkLimits,
+    Content, Dir, EntryKind, FsError as DirFsError, FsKind, ReadWrite, RemoveAllOpts, Unsynced, WalkError, WalkLimits,
 };
-use blaze_runtime::mem::Bytes;
 use blaze_path::Path as RelPath;
+use blaze_runtime::cx::Cx;
+use blaze_runtime::mem::Bytes;
 
 /// Maximum UTF-8 byte length of any validated [`VfsPath`].
 pub const MAX_PATH_LEN: usize = 4096;
@@ -74,18 +72,10 @@ pub enum VfsPathError {
 impl fmt::Display for VfsPathError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            VfsPathError::AbsolutePath => {
-                f.write_str("vfs: absolute or drive-prefixed path escapes capability root")
-            }
-            VfsPathError::ParentTraversal => {
-                f.write_str("vfs: `..` segment cannot escape capability root")
-            }
-            VfsPathError::DotSegment => {
-                f.write_str("vfs: non-canonical `.` segment in VfsPath")
-            }
-            VfsPathError::EmptySegment => {
-                f.write_str("vfs: empty segment (trailing `/` or `//`) in VfsPath")
-            }
+            VfsPathError::AbsolutePath => f.write_str("vfs: absolute or drive-prefixed path escapes capability root"),
+            VfsPathError::ParentTraversal => f.write_str("vfs: `..` segment cannot escape capability root"),
+            VfsPathError::DotSegment => f.write_str("vfs: non-canonical `.` segment in VfsPath"),
+            VfsPathError::EmptySegment => f.write_str("vfs: empty segment (trailing `/` or `//`) in VfsPath"),
             VfsPathError::NulByte => f.write_str("vfs: NUL byte forbidden in VfsPath"),
             VfsPathError::Backslash => f.write_str("vfs: backslash forbidden in VfsPath"),
             VfsPathError::SegmentTooLong { len, max } => {
@@ -238,11 +228,7 @@ impl<'a> VfsPath<'a> {
 
 impl fmt::Display for VfsPath<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.is_empty() {
-            f.write_str(".")
-        } else {
-            f.write_str(self.0)
-        }
+        if self.0.is_empty() { f.write_str(".") } else { f.write_str(self.0) }
     }
 }
 
@@ -609,8 +595,7 @@ pub trait ReadOnlyFileSystem {
 pub trait FileSystem: ReadOnlyFileSystem {
     /// Writes `data` into `path` at `offset`, creating the file if absent and zero-filling any
     /// gap between previous EOF and `offset` when `!data.is_empty()`. Returns bytes written.
-    fn write_file(&mut self, path: VfsPath<'_>, offset: u64, data: &[u8])
-    -> Result<usize, FsError>;
+    fn write_file(&mut self, path: VfsPath<'_>, offset: u64, data: &[u8]) -> Result<usize, FsError>;
 
     /// Atomically creates or replaces `path` with the exact byte contents `data`.
     fn write_all(&mut self, path: VfsPath<'_>, data: &[u8]) -> Result<(), FsError>;
@@ -979,13 +964,7 @@ impl ReadOnlyFileSystem for OsFs {
     fn stat(&self, path: VfsPath<'_>) -> Result<FileMeta, FsError> {
         if path.is_root() {
             // Root capability always represents the granted anchor directory.
-            return Ok(FileMeta {
-                kind: FileKind::Dir,
-                size: 0,
-                created_ns: 0,
-                modified_ns: 0,
-                ino: 0,
-            });
+            return Ok(FileMeta { kind: FileKind::Dir, size: 0, created_ns: 0, modified_ns: 0, ino: 0 });
         }
         let rel = Self::to_rel(path)?;
         // `Dir::look` uses `lstat` (never follows symbolic links out of the capability root).
@@ -996,9 +975,7 @@ impl ReadOnlyFileSystem for OsFs {
             EntryKind::Dir => FileKind::Dir,
             EntryKind::Gone => return Err(FsError::NotFound),
             EntryKind::Link => {
-                return Err(FsError::InvalidOperation(
-                    "symbolic links are not traversable in capability-rooted OsFs",
-                ));
+                return Err(FsError::InvalidOperation("symbolic links are not traversable in capability-rooted OsFs"));
             }
             EntryKind::Other | EntryKind::Unknown => {
                 return Err(FsError::InvalidOperation("unsupported filesystem entry kind"));
@@ -1086,12 +1063,7 @@ impl ReadOnlyFileSystem for OsFs {
 }
 
 impl FileSystem for OsFs {
-    fn write_file(
-        &mut self,
-        path: VfsPath<'_>,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<usize, FsError> {
+    fn write_file(&mut self, path: VfsPath<'_>, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         if path.is_root() {
             return Err(FsError::IsADirectory);
         }
@@ -1109,8 +1081,7 @@ impl FileSystem for OsFs {
         let write_res = if data.is_empty() {
             Ok(())
         } else {
-            file.write_at_unsynced(&self.cx, offset, data, Unsynced::No)
-                .map_err(|e| Self::map_dir_err(&e))
+            file.write_at_unsynced(&self.cx, offset, data, Unsynced::No).map_err(|e| Self::map_dir_err(&e))
         };
         // Linearly consume `File<ReadWrite>` on every path (both Ok and Err).
         let close_res = file.close_unsynced(Unsynced::No).map_err(|e| Self::map_dir_err(&e));
@@ -1149,8 +1120,7 @@ impl FileSystem for OsFs {
         self.check_no_symlink_components(path)?;
         let rel = Self::to_rel(path)?;
         let file = self.dir.open(&self.cx, &rel).map_err(|e| Self::map_dir_err(&e))?;
-        let set_res =
-            file.set_len_unsynced(&self.cx, len, Unsynced::No).map_err(|e| Self::map_dir_err(&e));
+        let set_res = file.set_len_unsynced(&self.cx, len, Unsynced::No).map_err(|e| Self::map_dir_err(&e));
         // Linearly consume `File<ReadWrite>` on every path.
         let close_res = file.close_unsynced(Unsynced::No).map_err(|e| Self::map_dir_err(&e));
         set_res?;
@@ -1165,10 +1135,7 @@ impl FileSystem for OsFs {
         }
         self.ensure_parent_dir(path)?;
         let rel = Self::to_rel(path)?;
-        let _sub = self
-            .dir
-            .make_dir_unsynced(&self.cx, &rel, Unsynced::No)
-            .map_err(|e| Self::map_dir_err(&e))?;
+        let _sub = self.dir.make_dir_unsynced(&self.cx, &rel, Unsynced::No).map_err(|e| Self::map_dir_err(&e))?;
         self.mark_dirty_parent(path);
         Ok(())
     }
@@ -1182,9 +1149,7 @@ impl FileSystem for OsFs {
             return Err(FsError::IsADirectory);
         }
         let rel = Self::to_rel(path)?;
-        self.dir
-            .remove_unsynced(&self.cx, &rel, Unsynced::No)
-            .map_err(|e| Self::map_dir_err(&e))?;
+        self.dir.remove_unsynced(&self.cx, &rel, Unsynced::No).map_err(|e| Self::map_dir_err(&e))?;
         self.dirty_files.remove(&path.to_owned_buf());
         self.mark_dirty_parent(path);
         Ok(())
@@ -1202,9 +1167,7 @@ impl FileSystem for OsFs {
             return Err(FsError::DirectoryNotEmpty);
         }
         let rel = Self::to_rel(path)?;
-        self.dir
-            .remove_dir_unsynced(&self.cx, &rel, Unsynced::No)
-            .map_err(|e| Self::map_dir_err(&e))?;
+        self.dir.remove_dir_unsynced(&self.cx, &rel, Unsynced::No).map_err(|e| Self::map_dir_err(&e))?;
         self.dirty_dirs.remove(&path.to_owned_buf());
         self.mark_dirty_parent(path);
         Ok(())
@@ -1223,12 +1186,7 @@ impl FileSystem for OsFs {
         let res = self
             .cx
             .scratch(256 * 1024, |scx| {
-                self.dir.remove_dir_all_unsynced(
-                    scx,
-                    &rel,
-                    RemoveAllOpts { limits, frame: scx.frame() },
-                    Unsynced::No,
-                )
+                self.dir.remove_dir_all_unsynced(scx, &rel, RemoveAllOpts { limits, frame: scx.frame() }, Unsynced::No)
             })
             .map_err(|s| FsError::Io(format!("{s}")))?;
         match res {
@@ -1254,9 +1212,7 @@ impl FileSystem for OsFs {
             return Err(FsError::InvalidOperation("cannot rename root directory"));
         }
         if to.is_descendant_of(from) {
-            return Err(FsError::InvalidOperation(
-                "cannot rename directory into its own descendant",
-            ));
+            return Err(FsError::InvalidOperation("cannot rename directory into its own descendant"));
         }
         let from_meta = self.stat(from)?;
         if from == to {
@@ -1287,10 +1243,8 @@ impl FileSystem for OsFs {
                 if item.as_path() == from {
                     updated.insert(to.to_owned_buf());
                 } else if item.is_descendant_of(from) {
-                    let suffix = item
-                        .as_str()
-                        .strip_prefix(from.as_str())
-                        .ok_or(FsError::Corrupt("missing ancestor prefix"))?;
+                    let suffix =
+                        item.as_str().strip_prefix(from.as_str()).ok_or(FsError::Corrupt("missing ancestor prefix"))?;
                     let mut joined = String::from(to.as_str());
                     joined.push_str(suffix);
                     VfsPath::parse(&joined)?;
@@ -1325,13 +1279,11 @@ impl FileSystem for OsFs {
                 match self.dir.open(&self.cx, &rel) {
                     Ok(f) => {
                         let flush_res = f.flush(&self.cx).map_err(|e| Self::map_dir_err(&e));
-                        let close_res =
-                            f.close_unsynced(Unsynced::No).map_err(|e| Self::map_dir_err(&e));
+                        let close_res = f.close_unsynced(Unsynced::No).map_err(|e| Self::map_dir_err(&e));
                         flush_res?;
                         let _written = close_res?;
                     }
-                    Err(ref err) if matches!(err.kind, FsKind::NotFound | FsKind::IsADirectory) => {
-                    }
+                    Err(ref err) if matches!(err.kind, FsKind::NotFound | FsKind::IsADirectory) => {}
                     Err(err) => return Err(Self::map_dir_err(&err)),
                 }
             }
@@ -1739,12 +1691,7 @@ impl<U: ReadOnlyFileSystem, L: ReadOnlyFileSystem> ReadOnlyFileSystem for Overla
 }
 
 impl<U: FileSystem, L: ReadOnlyFileSystem> FileSystem for OverlayFs<U, L> {
-    fn write_file(
-        &mut self,
-        path: VfsPath<'_>,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<usize, FsError> {
+    fn write_file(&mut self, path: VfsPath<'_>, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         if path.is_root() {
             return Err(FsError::IsADirectory);
         }
@@ -1888,9 +1835,7 @@ impl<U: FileSystem, L: ReadOnlyFileSystem> FileSystem for OverlayFs<U, L> {
             return Err(FsError::InvalidOperation("cannot rename root directory"));
         }
         if to.is_descendant_of(from) {
-            return Err(FsError::InvalidOperation(
-                "cannot rename directory into its own descendant",
-            ));
+            return Err(FsError::InvalidOperation("cannot rename directory into its own descendant"));
         }
         let from_meta = self.stat(from)?;
         if from == to {
@@ -2039,12 +1984,7 @@ impl MemFs {
         let mut nodes = BTreeMap::new();
         nodes.insert(
             Self::ROOT_INO,
-            MemNode {
-                ino: Self::ROOT_INO,
-                created_ns: 1,
-                modified_ns: 1,
-                kind: MemNodeKind::Dir(BTreeMap::new()),
-            },
+            MemNode { ino: Self::ROOT_INO, created_ns: 1, modified_ns: 1, kind: MemNodeKind::Dir(BTreeMap::new()) },
         );
         Self { nodes, next_ino: 2, clock_ns: 1 }
     }
@@ -2105,8 +2045,7 @@ impl MemFs {
         let mut stack = Vec::new();
         stack.push(root_ino);
         while let Some(ino) = stack.pop() {
-            if let Some(MemNode { kind: MemNodeKind::Dir(children), .. }) = self.nodes.remove(&ino)
-            {
+            if let Some(MemNode { kind: MemNodeKind::Dir(children), .. }) = self.nodes.remove(&ino) {
                 for &child_ino in children.values() {
                     stack.push(child_ino);
                 }
@@ -2125,13 +2064,7 @@ impl ReadOnlyFileSystem for MemFs {
             MemNodeKind::File(bytes) => (FileKind::File, bytes.len().widen_to::<u64>()),
             MemNodeKind::Dir(_) => (FileKind::Dir, 0),
         };
-        Ok(FileMeta {
-            kind,
-            size,
-            created_ns: node.created_ns,
-            modified_ns: node.modified_ns,
-            ino: node.ino,
-        })
+        Ok(FileMeta { kind, size, created_ns: node.created_ns, modified_ns: node.modified_ns, ino: node.ino })
     }
 
     fn read_file(&self, path: VfsPath<'_>, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -2150,8 +2083,7 @@ impl ReadOnlyFileSystem for MemFs {
         }
         let avail = bytes.len() - start;
         let to_read = avail.min(buf.len());
-        if let (Some(dst), Some(src)) = (buf.get_mut(..to_read), bytes.get(start..start + to_read))
-        {
+        if let (Some(dst), Some(src)) = (buf.get_mut(..to_read), bytes.get(start..start + to_read)) {
             dst.copy_from_slice(src);
         }
         Ok(to_read)
@@ -2181,12 +2113,7 @@ impl ReadOnlyFileSystem for MemFs {
 }
 
 impl FileSystem for MemFs {
-    fn write_file(
-        &mut self,
-        path: VfsPath<'_>,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<usize, FsError> {
+    fn write_file(&mut self, path: VfsPath<'_>, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         if path.is_root() {
             return Err(FsError::IsADirectory);
         }
@@ -2230,15 +2157,8 @@ impl FileSystem for MemFs {
                     }
                 }
                 let ino = self.alloc_ino()?;
-                self.nodes.insert(
-                    ino,
-                    MemNode {
-                        ino,
-                        created_ns: now,
-                        modified_ns: now,
-                        kind: MemNodeKind::File(bytes),
-                    },
-                );
+                self.nodes
+                    .insert(ino, MemNode { ino, created_ns: now, modified_ns: now, kind: MemNodeKind::File(bytes) });
                 if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) =
                     self.nodes.get_mut(&parent_ino)
                 {
@@ -2256,10 +2176,8 @@ impl FileSystem for MemFs {
         }
         let (parent_ino, name) = self.resolve_parent(path)?;
         let existing_ino = self.dir_children(parent_ino)?.get(name).copied();
-        if matches!(
-            existing_ino.and_then(|ino| self.nodes.get(&ino)),
-            Some(MemNode { kind: MemNodeKind::Dir(_), .. })
-        ) {
+        if matches!(existing_ino.and_then(|ino| self.nodes.get(&ino)), Some(MemNode { kind: MemNodeKind::Dir(_), .. }))
+        {
             return Err(FsError::IsADirectory);
         }
 
@@ -2267,16 +2185,9 @@ impl FileSystem for MemFs {
         let new_ino = self.alloc_ino()?;
         self.nodes.insert(
             new_ino,
-            MemNode {
-                ino: new_ino,
-                created_ns: now,
-                modified_ns: now,
-                kind: MemNodeKind::File(data.to_vec()),
-            },
+            MemNode { ino: new_ino, created_ns: now, modified_ns: now, kind: MemNodeKind::File(data.to_vec()) },
         );
-        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) =
-            self.nodes.get_mut(&parent_ino)
-        {
+        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) = self.nodes.get_mut(&parent_ino) {
             let old = children.insert(String::from(name), new_ino);
             *modified_ns = now;
             if let Some(old_ino) = old {
@@ -2317,18 +2228,9 @@ impl FileSystem for MemFs {
         }
         let now = self.tick();
         let ino = self.alloc_ino()?;
-        self.nodes.insert(
-            ino,
-            MemNode {
-                ino,
-                created_ns: now,
-                modified_ns: now,
-                kind: MemNodeKind::Dir(BTreeMap::new()),
-            },
-        );
-        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) =
-            self.nodes.get_mut(&parent_ino)
-        {
+        self.nodes
+            .insert(ino, MemNode { ino, created_ns: now, modified_ns: now, kind: MemNodeKind::Dir(BTreeMap::new()) });
+        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) = self.nodes.get_mut(&parent_ino) {
             children.insert(String::from(name), ino);
             *modified_ns = now;
         }
@@ -2347,9 +2249,7 @@ impl FileSystem for MemFs {
             None => return Err(FsError::Corrupt("missing target inode in MemFs")),
         }
         let now = self.tick();
-        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) =
-            self.nodes.get_mut(&parent_ino)
-        {
+        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) = self.nodes.get_mut(&parent_ino) {
             children.remove(name);
             *modified_ns = now;
         }
@@ -2375,9 +2275,7 @@ impl FileSystem for MemFs {
             None => return Err(FsError::Corrupt("missing target inode in MemFs")),
         }
         let now = self.tick();
-        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) =
-            self.nodes.get_mut(&parent_ino)
-        {
+        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) = self.nodes.get_mut(&parent_ino) {
             children.remove(name);
             *modified_ns = now;
         }
@@ -2399,9 +2297,7 @@ impl FileSystem for MemFs {
             None => return Err(FsError::Corrupt("missing target inode in MemFs")),
         }
         let now = self.tick();
-        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) =
-            self.nodes.get_mut(&parent_ino)
-        {
+        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) = self.nodes.get_mut(&parent_ino) {
             children.remove(name);
             *modified_ns = now;
         }
@@ -2414,23 +2310,17 @@ impl FileSystem for MemFs {
             return Err(FsError::InvalidOperation("cannot rename root directory"));
         }
         if to.is_descendant_of(from) {
-            return Err(FsError::InvalidOperation(
-                "cannot rename directory into its own descendant",
-            ));
+            return Err(FsError::InvalidOperation("cannot rename directory into its own descendant"));
         }
         let (from_parent_ino, from_name) = self.resolve_parent(from)?;
-        let from_ino =
-            *self.dir_children(from_parent_ino)?.get(from_name).ok_or(FsError::NotFound)?;
+        let from_ino = *self.dir_children(from_parent_ino)?.get(from_name).ok_or(FsError::NotFound)?;
         if from == to {
             return Ok(());
         }
         let (to_parent_ino, to_name) = self.resolve_parent(to)?;
         let existing_to = self.dir_children(to_parent_ino)?.get(to_name).copied();
 
-        let from_is_dir = matches!(
-            self.nodes.get(&from_ino),
-            Some(MemNode { kind: MemNodeKind::Dir(_), .. })
-        );
+        let from_is_dir = matches!(self.nodes.get(&from_ino), Some(MemNode { kind: MemNodeKind::Dir(_), .. }));
         if let Some(to_ino) = existing_to {
             match self.nodes.get(&to_ino) {
                 Some(MemNode { kind: MemNodeKind::Dir(children), .. }) => {
@@ -2457,8 +2347,7 @@ impl FileSystem for MemFs {
             children.remove(from_name);
             *modified_ns = now;
         }
-        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) =
-            self.nodes.get_mut(&to_parent_ino)
+        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) = self.nodes.get_mut(&to_parent_ino)
         {
             children.insert(String::from(to_name), from_ino);
             *modified_ns = now;

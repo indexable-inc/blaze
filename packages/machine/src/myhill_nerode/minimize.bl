@@ -2,8 +2,8 @@
 
 use super::{
     INVALID_METADATA, IndexedGraph, MAX_MINIMIZE_EDGES, MinimizeError, MinimizePlant, MinimizedMachine,
-    MinimizedMachineGraph, NONE_U16, StateEquivalenceMap, StateMappingEntry,
-    UnverifiedMinimization, advance, to_u16, verify_minimality_with_terminals,
+    MinimizedMachineGraph, NONE_U16, StateEquivalenceMap, StateMappingEntry, UnverifiedMinimization, advance, to_u16,
+    verify_minimality_with_terminals,
 };
 use crate::fixed::FixedVec;
 use crate::graph::{EdgeKind, GraphEdge, HandleOp, MAX_GRAPH_STATES, MachineGraph, StateId, StateNode};
@@ -246,8 +246,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
                 let head = sym_head.get_mut(usize::from(sym)).ok_or(INVALID_METADATA)?;
                 let mut cur = core::mem::replace(head, NONE_U16);
                 while cur != NONE_U16 {
-                    let &(source, next) =
-                        nodes.as_slice().get(usize::from(cur)).ok_or(INVALID_METADATA)?;
+                    let &(source, next) = nodes.as_slice().get(usize::from(cur)).ok_or(INVALID_METADATA)?;
                     cur = next;
                     let u = usize::from(source);
                     let seen = seen_epoch.get_mut(u).ok_or(INVALID_METADATA)?;
@@ -353,8 +352,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     if plant.has(MinimizePlant::SplitEquivalent) && reps.len() < MAX_GRAPH_STATES {
         for c in 0..reps.len() {
             let id = to_u16(c)?;
-            let mut members = classes.iter_mut().zip(reach_to_orig)
-                .filter(|(class, _)| **class == id);
+            let mut members = classes.iter_mut().zip(reach_to_orig).filter(|(class, _)| **class == id);
             if let Some((class, &orig)) = members.nth(1) {
                 *class = to_u16(reps.len())?;
                 reps.push(orig).map_err(MinimizeError::states_full)?;
@@ -399,7 +397,11 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
             let edge = *graph.edges.get(i).ok_or(INVALID_METADATA)?;
             let kind = match edge.kind {
                 EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => {
-                    let v = index.target.get(i).copied().flatten()
+                    let v = index
+                        .target
+                        .get(i)
+                        .copied()
+                        .flatten()
                         .ok_or(MinimizeError::InvalidEdgeTarget { from: edge.from, to })?;
                     let rank = *index.rank.get(v).ok_or(INVALID_METADATA)?;
                     let target = StateId(*classes.get(usize::from(rank)).ok_or(INVALID_METADATA)?);
@@ -427,10 +429,5 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
         edges: min_edges,
     };
 
-    Ok(UnverifiedMinimization {
-        graph: minimized_graph,
-        map,
-        refinement_splits,
-        deterministic,
-    })
+    Ok(UnverifiedMinimization { graph: minimized_graph, map, refinement_splits, deterministic })
 }

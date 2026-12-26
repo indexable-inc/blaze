@@ -18,8 +18,7 @@ mod threads {
         let last = Arc::new(AtomicUsize::new(0));
         let threads: Vec<_> = (0..8)
             .map(|_| {
-                let (claims, taken, last) =
-                    (Arc::clone(&claims), Arc::clone(&taken), Arc::clone(&last));
+                let (claims, taken, last) = (Arc::clone(&claims), Arc::clone(&taken), Arc::clone(&last));
                 std::thread::spawn(move || {
                     while let Some(chunk) = claims.claim() {
                         taken[chunk].fetch_add(1, Ordering::Relaxed);
@@ -91,10 +90,8 @@ mod theorems {
     /// and flags, reached with both orders of the two swaps.
     #[test]
     fn no_hand_back_is_missed_where_it_is_run() {
-        let config = Config {
-            must_reach: &["the sender swapped first", "the driver swapped first"],
-            ..Config::cases(2_000)
-        };
+        let config =
+            Config { must_reach: &["the sender swapped first", "the driver swapped first"], ..Config::cases(2_000) };
         check(config, |tape| {
             let schedule = drawn(tape);
             let flagged = tape.coin("the flag is set");
@@ -121,9 +118,9 @@ mod theorems {
             }
             match no_hand_back_is_missed(&schedule, flagged) {
                 true => Ok(()),
-                false => Err(Broke::Oracle(format!(
-                    "a hand-back was missed: schedule {schedule:?}, the flag set {flagged}"
-                ))),
+                false => {
+                    Err(Broke::Oracle(format!("a hand-back was missed: schedule {schedule:?}, the flag set {flagged}")))
+                }
             }
         });
     }

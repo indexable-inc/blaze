@@ -167,9 +167,8 @@ mod tests {
             let mut bytes = [0u8; 32];
             tape.fill(&mut bytes, "digest");
             let digest = Digest(bytes);
-            let first = u64::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ]);
+            let first =
+                u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
             assert_eq!(KeyHash::<Digest>::hash_key(&DigestState, &digest), first);
             assert_eq!(KeyHash::<Digest>::hash_key(&FixedState, &digest), first);
             assert_eq!(hash_plain(&digest), first);
@@ -256,11 +255,7 @@ mod tests {
             Family::Low => Id { kind: 1, subject, cell: cell_of(at, 0) },
             Family::High => Id { kind: 1, subject, cell: cell_of(0, at) },
             Family::Subjects => Id { kind: 1, subject: digest_of(seed, at), cell: cell_of(7, 0) },
-            Family::Kinds => Id {
-                kind: at.to_le_bytes()[0],
-                subject,
-                cell: cell_of(at / 256, 0),
-            },
+            Family::Kinds => Id { kind: at.to_le_bytes()[0], subject, cell: cell_of(at / 256, 0) },
         }
     }
 
@@ -276,14 +271,12 @@ mod tests {
     impl fmt::Display for WordBroken {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
-                WordBroken::Crowded { family, most } => write!(
-                    f,
-                    "{family:?}: {most} of {IDS} ids in one of {BUCKETS} buckets (at most {MOST_IN_BUCKET})"
-                ),
-                WordBroken::Tagged { family, most } => write!(
-                    f,
-                    "{family:?}: {most} of {IDS} ids under one of 128 tags (at most {MOST_IN_TAG})"
-                ),
+                WordBroken::Crowded { family, most } => {
+                    write!(f, "{family:?}: {most} of {IDS} ids in one of {BUCKETS} buckets (at most {MOST_IN_BUCKET})")
+                }
+                WordBroken::Tagged { family, most } => {
+                    write!(f, "{family:?}: {most} of {IDS} ids under one of 128 tags (at most {MOST_IN_TAG})")
+                }
             }
         }
     }

@@ -54,10 +54,7 @@ impl Store {
 
     /// A load that happens before `clock` read it. Every lane is compared (a vector compare).
     fn read_before(&self, clock: &Clock) -> bool {
-        self.loaded
-            .iter()
-            .zip(clock.0)
-            .fold(false, |any, (&at, now)| any | ((at != UNSEEN) & (at <= now)))
+        self.loaded.iter().zip(clock.0).fold(false, |any, (&at, now)| any | ((at != UNSEEN) & (at <= now)))
     }
 }
 
@@ -113,9 +110,7 @@ fn restart(histories: &mut Vec<VecDeque<Store>>, index: usize, value: Value) {
     if histories.len() <= index {
         histories.resize_with(index + 1, VecDeque::new);
     }
-    let Some(stores) = histories.get_mut(index) else {
-        crate::fail("blaze-check: missing history after resize")
-    };
+    let Some(stores) = histories.get_mut(index) else { crate::fail("blaze-check: missing history after resize") };
     stores.clear();
     stores.push_back(Store::initial(value));
 }
@@ -174,13 +169,7 @@ impl Runtime {
     }
 
     /// An atomic load: which store it reads is a branch (Miri's `fetch_store`).
-    pub(crate) fn load(
-        &mut self,
-        obj: u32,
-        ord: Ordering,
-        at: At,
-        real: Value,
-    ) -> Result<Value, String> {
+    pub(crate) fn load(&mut self, obj: u32, ord: Ordering, at: At, real: Value) -> Result<Value, String> {
         let thread = self.current();
         self.atomic_access(obj, thread, at, real)?;
         let index = self.choose_read(obj, ord, None)?.ok_or("a load has no success branch")?;
@@ -205,7 +194,10 @@ impl Runtime {
         if let Some(index) = self.choose_read(obj, failure, Some((current, weak)))? {
             let old = self.observe(obj, index, failure)?;
             if old == current {
-                let store = self.histories.get_mut(crate::index(obj)).and_then(|stores| stores.get_mut(index))
+                let store = self
+                    .histories
+                    .get_mut(crate::index(obj))
+                    .and_then(|stores| stores.get_mut(index))
                     .ok_or("missing CAS store")?;
                 store.spurious |= 1 << thread;
             }
@@ -215,12 +207,7 @@ impl Runtime {
     }
 
     /// None selects a successful CAS, the first branch when available.
-    fn choose_read(
-        &mut self,
-        obj: u32,
-        ord: Ordering,
-        cas: Option<(Value, bool)>,
-    ) -> Result<Option<usize>, String> {
+    fn choose_read(&mut self, obj: u32, ord: Ordering, cas: Option<(Value, bool)>) -> Result<Option<usize>, String> {
         let thread = self.current();
         let th = self.threads.get(thread).ok_or("invalid load thread")?;
         let stores = self.histories.get(crate::index(obj)).ok_or("missing atomic history")?;
@@ -232,14 +219,11 @@ impl Runtime {
             // Bound retries to one spurious failure per source store and thread.
             let include = match cas {
                 None => true,
-                Some((expected, weak)) => {
-                    store.value != expected || (weak && store.spurious & (1 << thread) == 0)
-                }
+                Some((expected, weak)) => store.value != expected || (weak && store.spurious & (1 << thread) == 0),
             };
             // A yielding spin loop must eventually see a newer store.
             let seen = *store.loaded.get(thread).ok_or("invalid load lane")?;
-            let stale =
-                index != newest && seen != UNSEEN && th.last_yield.is_some_and(|it| seen <= it);
+            let stale = index != newest && seen != UNSEEN && th.last_yield.is_some_and(|it| seen <= it);
             if include && !stale {
                 self.candidates.push(index);
             }
@@ -257,12 +241,15 @@ impl Runtime {
         if len == 0 {
             return Err(format!("atomic {obj} has no coherent read choice"));
         }
-        let len = u16::try_from(len).map_err(|error| {
-            format!("atomic {obj} has {len} read choices, exceeding the replay format: {error}")
-        })?;
+        let len = u16::try_from(len)
+            .map_err(|error| format!("atomic {obj} has {len} read choices, exceeding the replay format: {error}"))?;
         let choice = self.path.branch_load(len).map_err(|stuck| self.stuck(stuck))?;
         match choice.checked_sub(success) {
-            Some(index) => self.candidates.get(index).copied().map(Some)
+            Some(index) => self
+                .candidates
+                .get(index)
+                .copied()
+                .map(Some)
                 .ok_or_else(|| format!("atomic {obj} has no read choice {choice}")),
             None => Ok(None),
         }
@@ -271,7 +258,10 @@ impl Runtime {
     fn observe(&mut self, obj: u32, index: usize, ord: Ordering) -> Result<Value, String> {
         let thread = self.current();
         let th = self.threads.get_mut(thread).ok_or("invalid load thread")?;
-        let store = self.histories.get_mut(crate::index(obj)).and_then(|stores| stores.get_mut(index))
+        let store = self
+            .histories
+            .get_mut(crate::index(obj))
+            .and_then(|stores| stores.get_mut(index))
             .ok_or("missing observed store")?;
         let loaded = store.loaded.get_mut(thread).ok_or("invalid load lane")?;
         if *loaded == UNSEEN {
@@ -286,14 +276,7 @@ impl Runtime {
     }
 
     /// An atomic store, last in modification order (Miri's `store_impl`).
-    pub(crate) fn store(
-        &mut self,
-        obj: u32,
-        value: Value,
-        ord: Ordering,
-        at: At,
-        real: Value,
-    ) -> Result<(), String> {
+    pub(crate) fn store(&mut self, obj: u32, value: Value, ord: Ordering, at: At, real: Value) -> Result<(), String> {
         let thread = self.current();
         self.atomic_access(obj, thread, at, real)?;
         self.push_store(obj, thread, value, ord, false)
@@ -389,10 +372,7 @@ impl Runtime {
         let clock = self.thread(thread)?.clock;
         let atomic = self.atomic_mut(obj)?;
         if !atomic.plain.before(&clock) {
-            return Err(format!(
-                "data race: get_mut at {at} races with get_mut at {}",
-                place(atomic.plain_at)
-            ));
+            return Err(format!("data race: get_mut at {at} races with get_mut at {}", place(atomic.plain_at)));
         }
         if let Some(other) = clock.behind(&atomic.accessed) {
             // alloc: a finding's or an error's text, made once, when the model stops
@@ -407,8 +387,11 @@ impl Runtime {
         if core::mem::replace(&mut atomic.dirty, true) {
             return Ok(real);
         }
-        self.histories.get(crate::index(obj)).and_then(|stores| stores.back())
-            .map(|store| store.value).ok_or_else(|| format!("atomic {obj} has no store"))
+        self.histories
+            .get(crate::index(obj))
+            .and_then(|stores| stores.back())
+            .map(|store| store.value)
+            .ok_or_else(|| format!("atomic {obj} has no store"))
     }
 
     /// `into_inner`: a non-atomic read of the newest value, which every store must happen
@@ -418,10 +401,7 @@ impl Runtime {
         let clock = self.thread(thread)?.clock;
         let atomic = self.atomic_mut(obj)?;
         if !atomic.plain.before(&clock) {
-            return Err(format!(
-                "data race: into_inner at {at} races with get_mut at {}",
-                place(atomic.plain_at)
-            ));
+            return Err(format!("data race: into_inner at {at} races with get_mut at {}", place(atomic.plain_at)));
         }
         if let Some(writer) = clock.behind(&atomic.written) {
             return Err(format!(
@@ -432,8 +412,11 @@ impl Runtime {
         if atomic.dirty {
             return Ok(real);
         }
-        self.histories.get(crate::index(obj)).and_then(|stores| stores.back())
-            .map(|store| store.value).ok_or_else(|| format!("atomic {obj} has no store"))
+        self.histories
+            .get(crate::index(obj))
+            .and_then(|stores| stores.back())
+            .map(|store| store.value)
+            .ok_or_else(|| format!("atomic {obj} has no store"))
     }
 
     pub(crate) fn cell_mut(&mut self, obj: u32) -> Result<&mut Cell, String> {
@@ -467,18 +450,10 @@ impl Runtime {
 
     /// A non-atomic access of the bytes `addr..addr + len` (`cell::read`, `write`, `free`),
     /// checked as a cell's against every span of them, to the byte.
-    pub(crate) fn bytes_access(
-        &mut self,
-        addr: usize,
-        len: usize,
-        at: At,
-        kind: Bytes,
-    ) -> Result<(), String> {
+    pub(crate) fn bytes_access(&mut self, addr: usize, len: usize, at: At, kind: Bytes) -> Result<(), String> {
         let Some(end) = addr.checked_add(len) else {
             // alloc: a finding's or an error's text, made once, when the model stops
-            return Err(format!(
-                "`cell::{kind:?}` at {at} of {len} bytes wraps the address space"
-            ));
+            return Err(format!("`cell::{kind:?}` at {at} of {len} bytes wraps the address space"));
         };
         if len == 0 {
             return Ok(());
@@ -522,11 +497,7 @@ impl Runtime {
                 let mut shadow = Cell::new();
                 shadow.write = Stamp { thread: super::thread_id(thread), at: clock.get(thread) };
                 shadow.write_at = Some(at);
-                self.bytes.replace(
-                    addr,
-                    end,
-                    Span { start: addr, end, shadow, freed: kind == Bytes::Free },
-                )?;
+                self.bytes.replace(addr, end, Span { start: addr, end, shadow, freed: kind == Bytes::Free })?;
             }
         }
         Ok(())
@@ -534,13 +505,7 @@ impl Runtime {
 }
 
 impl Cell {
-    fn read(
-        &mut self,
-        thread: Tid,
-        clock: &Clock,
-        at: At,
-        what: &impl Fn() -> String,
-    ) -> Result<(), String> {
+    fn read(&mut self, thread: Tid, clock: &Clock, at: At, what: &impl Fn() -> String) -> Result<(), String> {
         if !self.write.before(clock) {
             // alloc: a finding's or an error's text, made once, when the model stops
             return Err(format!(
@@ -683,10 +648,7 @@ impl ByteMap {
         }
         for &(gap, gap_end) in &self.scratch {
             let index = self.spans.partition_point(|it| it.start < gap);
-            self.spans.insert(
-                index,
-                Span { start: gap, end: gap_end, shadow: Cell::new(), freed: false },
-            );
+            self.spans.insert(index, Span { start: gap, end: gap_end, shadow: Cell::new(), freed: false });
         }
         let (from, to) = self.range(start, end);
         for span in self.spans.get_mut(from..to).ok_or("invalid shadow range")? {
@@ -724,9 +686,7 @@ mod tests {
                 let end = start + 1 + rng.index(64 - start);
                 let write = rng.coin();
                 let kind = if write { Bytes::Write } else { Bytes::Read };
-                assert!(
-                    rt.bytes_access(BASE + start, end - start, Location::caller(), kind).is_ok()
-                );
+                assert!(rt.bytes_access(BASE + start, end - start, Location::caller(), kind).is_ok());
                 let now = rt.threads[0].clock.get(0);
                 for byte in &mut bytes[start..end] {
                     *byte = match (write, *byte) {

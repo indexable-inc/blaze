@@ -266,9 +266,7 @@ pub(crate) fn a_reaped_child_is_reported(
 mod theorems {
     use blaze_sim::{Broke, Config, check};
 
-    use super::{
-        Deadline, Duration, Life, ReapPlant, WaitError, Waited, a_reaped_child_is_reported, reaps, run,
-    };
+    use super::{Deadline, Duration, Life, ReapPlant, WaitError, Waited, a_reaped_child_is_reported, reaps, run};
 
     /// The theorem's function holds where it is run, on drawn lives, exits, choices and
     /// deadlines, and the draws reach each way a reap ends.
@@ -300,8 +298,7 @@ mod theorems {
                 true => Life::Running,
                 false => Life::Exited(exited),
             };
-            let (script, reaped) =
-                run(ReapPlant::None, life, between, during, told, deadline.map(Deadline::at));
+            let (script, reaped) = run(ReapPlant::None, life, between, during, told, deadline.map(Deadline::at));
             match (script.stopped, &reaped, script.child.life) {
                 (true, _, _) => tape.reached("a run that stopped"),
                 (false, Ok(Waited::Ready(_)), _) if !running => tape.reached("reaped at the first look"),
@@ -316,10 +313,9 @@ mod theorems {
             }
             match a_reaped_child_is_reported(running, exited, between, during, told, deadline) {
                 true => Ok(()),
-                false => Err(Broke::Oracle(format!(
-                    "the reap ended {reaped:?}, the child then {:?}",
-                    script.child.life
-                ))),
+                false => {
+                    Err(Broke::Oracle(format!("the reap ended {reaped:?}, the child then {:?}", script.child.life)))
+                }
             }
         });
     }

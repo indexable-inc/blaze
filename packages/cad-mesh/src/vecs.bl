@@ -7,8 +7,8 @@
 
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};
 
-use crate::{item, slot};
 use crate::geom::{P3, plus_zeros, point_order};
+use crate::{item, slot};
 
 /// Tie an owned result to the capability that supplied its backing storage.
 pub(crate) fn guard<'a, T: DropWith<Alloc<'a>> + 'a>(
@@ -84,7 +84,10 @@ impl<'a, T> V<'a, T> {
 }
 
 impl<T: Copy> V<'_, T> {
-    pub(crate) fn dedup(&mut self) where T: PartialEq {
+    pub(crate) fn dedup(&mut self)
+    where
+        T: PartialEq,
+    {
         self.data.dedup();
     }
 
@@ -219,9 +222,7 @@ impl Spots {
 
 pub(crate) fn spots<'s>(positions: &[P3], scratch: Alloc<'s>) -> Result<Spots, AllocFailure> {
     let Ok(n) = u32::try_from(positions.len()) else {
-        return Err(AllocFailure::CapacityOverflow {
-            what: "mesh spot indices", len: positions.len(), additional: 0,
-        });
+        return Err(AllocFailure::CapacityOverflow { what: "mesh spot indices", len: positions.len(), additional: 0 });
     };
     let mut order = counting(n, scratch)?;
     order.as_mut_slice().sort_unstable_by(|&a, &b| {
@@ -260,7 +261,11 @@ pub(crate) struct Half {
 
 /// Every half-edge of `triangles` over `spot`, sorted by edge then triangle; a triangle side whose
 /// two ends are one spot is left out (the verifier names such a triangle before it asks).
-pub(crate) fn halves<'s>(triangles: &[[u32; 3]], spot: &[u32], scratch: Alloc<'s>) -> Result<V<'s, Half>, AllocFailure> {
+pub(crate) fn halves<'s>(
+    triangles: &[[u32; 3]],
+    spot: &[u32],
+    scratch: Alloc<'s>,
+) -> Result<V<'s, Half>, AllocFailure> {
     // Three corners per triangle fit in usize because the slice holds 12 bytes per triangle.
     let mut out: V<'s, Half> = V::try_with_capacity_in(triangles.len() * 3, scratch)?;
     for (t, tri) in triangles.iter().enumerate() {
@@ -342,12 +347,22 @@ impl Adjacency<'_> {
     }
 }
 
-pub(crate) fn adjacency<'s>(triangles: &[[u32; 3]], vertices: u32, scratch: Alloc<'s>) -> Result<Adjacency<'s>, AllocFailure> {
+pub(crate) fn adjacency<'s>(
+    triangles: &[[u32; 3]],
+    vertices: u32,
+    scratch: Alloc<'s>,
+) -> Result<Adjacency<'s>, AllocFailure> {
     let rows = at(vertices).checked_add(1).ok_or(AllocFailure::CapacityOverflow {
-        what: "mesh adjacency rows", len: at(vertices), additional: 1,
+        what: "mesh adjacency rows",
+        len: at(vertices),
+        additional: 1,
     })?;
     if triangles.len() > at(u32::MAX / 3) {
-        return Err(AllocFailure::CapacityOverflow { what: "mesh adjacency corners", len: triangles.len(), additional: 0 });
+        return Err(AllocFailure::CapacityOverflow {
+            what: "mesh adjacency corners",
+            len: triangles.len(),
+            additional: 0,
+        });
     }
     let mut start = filled(rows, 0u32, scratch)?;
     for &v in triangles.iter().flatten() {

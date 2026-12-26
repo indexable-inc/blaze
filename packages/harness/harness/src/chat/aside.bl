@@ -26,7 +26,9 @@ impl Turn {
             }
             Body::TurnEnd { ok: true, text, .. } if !text.trim().is_empty() => Some(Ok(proto::owned(&text))),
             Body::TurnEnd { ok: true, stop, .. } => Some(Err(format!("its turn ended ({stop}) without a word"))),
-            Body::TurnEnd { stop, .. } => Some(Err(self.error.take().unwrap_or_else(|| format!("its turn ended {stop}, saying no more")))),
+            Body::TurnEnd { stop, .. } => {
+                Some(Err(self.error.take().unwrap_or_else(|| format!("its turn ended {stop}, saying no more"))))
+            }
             Body::Session { .. }
             | Body::Models { .. }
             | Body::Choice { .. }
@@ -113,9 +115,15 @@ mod tests {
         assert_eq!((params.k("model").str(), params.k("effort").str()), (Some("gpt-5.6"), Some("high")));
         feed(&mut a, value!(in h(); {"id": at(start, "id"), "result": {"turn": {"id": "tu1"}}}))?;
         feed(&mut a, value!(in h(); {"method": "turn/started", "params": {"turn": {"id": "tu1"}}}))?;
-        let (_, none) = feed(&mut a, value!(in h(); {"method": "item/completed", "params": {"item": {"id": "m1", "type": "agentMessage", "text": "4."}}}))?;
+        let (_, none) = feed(
+            &mut a,
+            value!(in h(); {"method": "item/completed", "params": {"item": {"id": "m1", "type": "agentMessage", "text": "4."}}}),
+        )?;
         assert!(none.is_none(), "no answer before the turn ends");
-        let (_, answer) = feed(&mut a, value!(in h(); {"method": "turn/completed", "params": {"turn": {"status": "completed", "durationMs": 9}}}))?;
+        let (_, answer) = feed(
+            &mut a,
+            value!(in h(); {"method": "turn/completed", "params": {"turn": {"status": "completed", "durationMs": 9}}}),
+        )?;
         assert_eq!(answer, Some(Ok("4.".to_owned())));
         Ok(())
     }

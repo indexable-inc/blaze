@@ -9,8 +9,7 @@
 use core::fmt;
 
 use blaze_pqc::aes_gcm::{
-    AES_GCM_TAG_LEN, AES128_KEY_LEN, AES256_KEY_LEN, Aes128Gcm, Aes256Gcm, CHACHA20_KEY_LEN,
-    ChaCha20Poly1305,
+    AES_GCM_TAG_LEN, AES128_KEY_LEN, AES256_KEY_LEN, Aes128Gcm, Aes256Gcm, CHACHA20_KEY_LEN, ChaCha20Poly1305,
 };
 use blaze_pqc::zeroize_bytes;
 
@@ -186,10 +185,7 @@ fn check_ciphertext_len(len: usize) -> Result<(), RecordError> {
 /// For encrypted records, check the authenticated inner type.
 pub(crate) fn check_handshake_fragment(ct: ContentType, pending: bool) -> Result<(), HandshakeError> {
     if pending && ct != ContentType::Handshake {
-        return Err(HandshakeError::UnexpectedMessage {
-            expected: "handshake continuation",
-            got: ct.to_u8(),
-        });
+        return Err(HandshakeError::UnexpectedMessage { expected: "handshake continuation", got: ct.to_u8() });
     }
     Ok(())
 }
@@ -263,8 +259,7 @@ impl RecordCipher {
     /// Construct a directional record cipher from a TLS 1.3 traffic secret (RFC 8446 §7.3).
     #[must_use]
     pub fn from_traffic_secret(suite: CipherSuite, traffic_secret: &SecretBytes) -> Self {
-        let (key, iv) =
-            derive_traffic_key_and_iv(suite.hash_algorithm(), traffic_secret, suite.key_len());
+        let (key, iv) = derive_traffic_key_and_iv(suite.hash_algorithm(), traffic_secret, suite.key_len());
         let engine = AeadEngine::new(suite, key.as_bytes());
         Self { engine, iv, seq: 0 }
     }
@@ -313,9 +308,7 @@ impl RecordCipher {
         let engine = self.engine.as_ref().ok_or(RecordError::DecryptionFailed)?;
         let (nonce, next_seq) = self.next_nonce()?;
         let wire = out.get_mut(..total_len).ok_or(RecordError::OutputBufferFull)?;
-        wire.get_mut(..RECORD_HEADER_LEN)
-            .ok_or(RecordError::OutputBufferFull)?
-            .copy_from_slice(&header);
+        wire.get_mut(..RECORD_HEADER_LEN).ok_or(RecordError::OutputBufferFull)?.copy_from_slice(&header);
         let payload = wire.get_mut(RECORD_HEADER_LEN..).ok_or(RecordError::OutputBufferFull)?;
         let body = payload.get_mut(..inner_len).ok_or(RecordError::OutputBufferFull)?;
         let (kind, content) = body.split_last_mut().ok_or(RecordError::OutputBufferFull)?;
@@ -325,9 +318,7 @@ impl RecordCipher {
         content.copy_from_slice(plaintext);
         *kind = content_type.to_u8();
         let tag = engine.seal_in_place(nonce, &header, body);
-        payload.get_mut(inner_len..)
-            .ok_or(RecordError::OutputBufferFull)?
-            .copy_from_slice(&tag);
+        payload.get_mut(inner_len..).ok_or(RecordError::OutputBufferFull)?.copy_from_slice(&tag);
         self.seq = next_seq;
         Ok(total_len)
     }
@@ -359,8 +350,7 @@ impl RecordCipher {
         if declared != len {
             return Err(RecordError::DecryptionFailed);
         }
-        let body_len = len.checked_sub(AEAD_TAG_LEN)
-            .ok_or(RecordError::TruncatedCiphertext { len })?;
+        let body_len = len.checked_sub(AEAD_TAG_LEN).ok_or(RecordError::TruncatedCiphertext { len })?;
         let mut tag = [0; AEAD_TAG_LEN];
         tag.copy_from_slice(payload.get(body_len..).ok_or(RecordError::TruncatedCiphertext { len })?);
         let body = payload.get_mut(..body_len).ok_or(RecordError::TruncatedCiphertext { len })?;
@@ -416,10 +406,7 @@ pub fn write_plaintext_record(
     out: &mut [u8],
 ) -> Result<usize, RecordError> {
     if payload.len() > MAX_PLAINTEXT_LEN {
-        return Err(RecordError::OversizedPlaintext {
-            len: payload.len(),
-            max: MAX_PLAINTEXT_LEN,
-        });
+        return Err(RecordError::OversizedPlaintext { len: payload.len(), max: MAX_PLAINTEXT_LEN });
     }
     check_fragment(content_type, payload.len(), false)?;
     if content_type == ContentType::ChangeCipherSpec && payload != [1] {
@@ -442,9 +429,13 @@ pub fn write_plaintext_record(
         return Err(RecordError::OutputBufferFull);
     }
     content.copy_from_slice(payload);
-    wire.get_mut(..RECORD_HEADER_LEN)
-        .ok_or(RecordError::OutputBufferFull)?
-        .copy_from_slice(&[content_type.to_u8(), v_hi, v_lo, l_hi, l_lo]);
+    wire.get_mut(..RECORD_HEADER_LEN).ok_or(RecordError::OutputBufferFull)?.copy_from_slice(&[
+        content_type.to_u8(),
+        v_hi,
+        v_lo,
+        l_hi,
+        l_lo,
+    ]);
     Ok(total)
 }
 
@@ -505,10 +496,7 @@ fn record_fragment_lengths_and_types() {
     ] {
         let len = crate::must_ok(u8::try_from(fragment.len()), "fragment length");
         let header = [ct.to_u8(), 3, 3, 0, len];
-        assert_eq!(
-            inspect_record(&header, false, 32),
-            Err(RecordError::InvalidContentType(ct.to_u8()))
-        );
+        assert_eq!(inspect_record(&header, false, 32), Err(RecordError::InvalidContentType(ct.to_u8())));
         assert!(write_plaintext_record(ct, LEGACY_VERSION_TLS12, fragment, &mut out).is_err());
         assert!(cipher.seal_record(ct, fragment, 32, &mut out).is_err());
     }
@@ -568,8 +556,7 @@ fn record_inner_limit_includes_padding() {
         let [hi, lo] = crate::must_ok(u16::try_from(wire_len), "record length").to_be_bytes();
         let header = [23, 3, 3, hi, lo];
         let (body, tag) = payload.split_at_mut(len);
-        *crate::must_some(body.first_mut(), "inner content type") =
-            ContentType::ApplicationData.to_u8();
+        *crate::must_some(body.first_mut(), "inner content type") = ContentType::ApplicationData.to_u8();
         tag.copy_from_slice(&Aes128Gcm::new([1; 16]).seal_in_place([2; 12], &header, body));
         let result = cipher.open_record(header, payload, MAX_PLAINTEXT_LEN);
         if len == MAX_INNER_LEN {

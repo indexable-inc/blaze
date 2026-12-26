@@ -171,10 +171,7 @@ fn batcher_is_one_shot_whatever_the_flush_points() {
 fn a_count_mismatch_is_a_typed_error() {
     let inputs: [&[u8]; 2] = [b"a", b"b"];
     let mut out = [[0x55; 32]; 3];
-    assert_eq!(
-        many_checked(Mode::Hash, &inputs, &mut out),
-        Err(CountMismatch { inputs: 2, digests: 3 })
-    );
+    assert_eq!(many_checked(Mode::Hash, &inputs, &mut out), Err(CountMismatch { inputs: 2, digests: 3 }));
     assert_eq!(out, [[0x55; 32]; 3], "nothing written on a refusal");
     let message = many_checked(Mode::Hash, &inputs, &mut out[..1]).expect_err("1 slot, 2 inputs").to_string();
     assert!(message.contains("2 inputs but 1 digest slots"), "{message}");

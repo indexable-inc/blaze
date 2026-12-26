@@ -1,11 +1,13 @@
 //! Driving atomic publication through a task context.
-use core::fmt;
 use blaze_core::{
     FileName,
     handle::{ExitKind, TaskId},
-    request::{DirectFsBackend, DirectFsHandler, DirectFsHandlerError, DmaBuf, FsAnswer, FsError, FsRequest, OpenWrite},
+    request::{
+        DirectFsBackend, DirectFsHandler, DirectFsHandlerError, DmaBuf, FsAnswer, FsError, FsRequest, OpenWrite,
+    },
 };
 use blaze_file_effects::{AtomicPublishError, AtomicPublishMachine, AtomicPublishOpts};
+use core::fmt;
 
 /// Options for [`publish_atomic_direct`] (`#[blaze::args]`, rule 83).
 #[blaze::args]
@@ -75,16 +77,46 @@ impl<'io, 'a, 'b, 'h, B: DirectFsBackend> blaze_machine::Handler<FsRequest<'io, 
                 req.into_parts().2.release();
                 Ok(())
             }
-            FsRequest::Read(req) => { let _ = req.into_parts(); Ok(()) }
-            FsRequest::RenameUnsynced(req) => { let _ = req.into_parts(); Ok(()) }
-            FsRequest::List(req) => { let _ = req.into_parts(); Ok(()) }
-            FsRequest::Remove(req) => { let _ = req.into_parts(); Ok(()) }
-            FsRequest::MakeDir(req) => { let _ = req.into_parts(); Ok(()) }
-            FsRequest::RemoveDir(req) => { let _ = req.into_parts(); Ok(()) }
-            FsRequest::Truncate(req) => { let _ = req.into_parts(); Ok(()) }
-            FsRequest::Lock(req) => { let _ = req.into_parts(); Ok(()) }
-            FsRequest::Unlock(req) => { let _ = req.into_lock(); Ok(()) }
-            FsRequest::CopyData(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::Read(req) => {
+                let _ = req.into_parts();
+                Ok(())
+            }
+            FsRequest::RenameUnsynced(req) => {
+                let _ = req.into_parts();
+                Ok(())
+            }
+            FsRequest::List(req) => {
+                let _ = req.into_parts();
+                Ok(())
+            }
+            FsRequest::Remove(req) => {
+                let _ = req.into_parts();
+                Ok(())
+            }
+            FsRequest::MakeDir(req) => {
+                let _ = req.into_parts();
+                Ok(())
+            }
+            FsRequest::RemoveDir(req) => {
+                let _ = req.into_parts();
+                Ok(())
+            }
+            FsRequest::Truncate(req) => {
+                let _ = req.into_parts();
+                Ok(())
+            }
+            FsRequest::Lock(req) => {
+                let _ = req.into_parts();
+                Ok(())
+            }
+            FsRequest::Unlock(req) => {
+                let _ = req.into_lock();
+                Ok(())
+            }
+            FsRequest::CopyData(req) => {
+                let _ = req.into_parts();
+                Ok(())
+            }
         }
     }
 
@@ -111,9 +143,7 @@ impl<'io, 'a, 'b, 'h, B: DirectFsBackend> blaze_machine::Handler<FsRequest<'io, 
         }
 
         fn unsupported() -> DirectFsHandlerError {
-            DirectFsHandlerError::TableFull(
-                blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
-            )
+            DirectFsHandlerError::TableFull(blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX })
         }
 
         match request {
@@ -125,16 +155,24 @@ impl<'io, 'a, 'b, 'h, B: DirectFsBackend> blaze_machine::Handler<FsRequest<'io, 
             FsRequest::SyncDir(req) => self.handler.perform(req, |p| deliver(forward(p, FsAnswer::SyncedDir))),
             FsRequest::Remove(req) => {
                 let _ = req.into_parts();
-                Ok(deliver(Perform::Answered(FsAnswer::Removed(Err(
-                    FsError::StaleHandle(blaze_core::handle::HandleError::InvalidSlot {
-                        slot: u32::MAX,
-                    }),
-                )))))
+                Ok(deliver(Perform::Answered(FsAnswer::Removed(Err(FsError::StaleHandle(
+                    blaze_core::handle::HandleError::InvalidSlot { slot: u32::MAX },
+                ))))))
             }
-            unsupported_req @ (FsRequest::ReadInto(_) | FsRequest::ReadAll(_) | FsRequest::WriteDurable(_)
-                | FsRequest::OpenRead(_) | FsRequest::Read(_) | FsRequest::RenameUnsynced(_)
-                | FsRequest::Stat(_) | FsRequest::List(_) | FsRequest::MakeDir(_) | FsRequest::RemoveDir(_)
-                | FsRequest::Truncate(_) | FsRequest::Lock(_) | FsRequest::Unlock(_) | FsRequest::CopyData(_)) => {
+            unsupported_req @ (FsRequest::ReadInto(_)
+            | FsRequest::ReadAll(_)
+            | FsRequest::WriteDurable(_)
+            | FsRequest::OpenRead(_)
+            | FsRequest::Read(_)
+            | FsRequest::RenameUnsynced(_)
+            | FsRequest::Stat(_)
+            | FsRequest::List(_)
+            | FsRequest::MakeDir(_)
+            | FsRequest::RemoveDir(_)
+            | FsRequest::Truncate(_)
+            | FsRequest::Lock(_)
+            | FsRequest::Unlock(_)
+            | FsRequest::CopyData(_)) => {
                 self.discard(unsupported_req)?;
                 Err(unsupported())
             }
@@ -170,8 +208,7 @@ pub fn publish_atomic_direct<B: DirectFsBackend>(
         let dir = handler.root();
         let buf = DmaBuf::from_slice_in(bytes, alloc);
         let machine = AtomicPublishMachine::new(AtomicPublishOpts { dir, tmp, target, buf });
-        let driven =
-            publish_atomic_machine(cx, &mut handler, machine, blaze_machine::DriveOpts { max_steps: 16 });
+        let driven = publish_atomic_machine(cx, &mut handler, machine, blaze_machine::DriveOpts { max_steps: 16 });
         let exit = if driven.is_ok() { ExitKind::Normal } else { ExitKind::Cancelled };
         let finish = handler.finish_task(exit);
         match driven {
@@ -194,8 +231,8 @@ mod tests {
     use blaze_machine::DriveOpts;
     use blaze_own::{testing::heap, with_brand};
 
-    use blaze_file_effects::{AtomicPublishMachine, AtomicPublishOpts};
     use blaze_core::request::DmaBuf;
+    use blaze_file_effects::{AtomicPublishMachine, AtomicPublishOpts};
     use blaze_runtime::{
         io::{Io, Limits, SimWorld},
         mem::TASK_FRAME,
@@ -216,20 +253,11 @@ mod tests {
             let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, h.alloc());
             let dir = handler.root();
             let buf = DmaBuf::from_slice_in(payload, h.alloc());
-            let machine = AtomicPublishMachine::new(AtomicPublishOpts {
-                dir,
-                tmp: tmp.clone(),
-                target: target.clone(),
-                buf,
-            });
+            let machine =
+                AtomicPublishMachine::new(AtomicPublishOpts { dir, tmp: tmp.clone(), target: target.clone(), buf });
 
-            let res = cx.drive_machine(
-                "fs.atomic_publish",
-                &mut handler,
-                &mut (),
-                machine,
-                DriveOpts { max_steps: 16 },
-            );
+            let res =
+                cx.drive_machine("fs.atomic_publish", &mut handler, &mut (), machine, DriveOpts { max_steps: 16 });
             assert_eq!(res, Ok(()));
             assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
         });
@@ -249,11 +277,8 @@ mod tests {
         };
         use blaze_machine::{Handler, Perform};
 
+        use super::{DirectAtomicPublishOpts, publish_atomic_direct, publish_atomic_machine};
         use blaze_core::request::{ByteLen, ByteOffset, DirectFsBackend};
-        use super::{
-            DirectAtomicPublishOpts, publish_atomic_direct,
-            publish_atomic_machine,
-        };
 
         fn readback_direct<B: DirectFsBackend>(
             backend: &mut B,
@@ -327,10 +352,7 @@ mod tests {
                     target: target.clone(),
                     buf,
                 });
-                assert_eq!(
-                    publish_atomic_machine(cx, &mut handler, machine, DriveOpts { max_steps: 16 }),
-                    Ok(())
-                );
+                assert_eq!(publish_atomic_machine(cx, &mut handler, machine, DriveOpts { max_steps: 16 }), Ok(()));
 
                 let ro = root.narrow_read_only();
                 let file = match handler.perform(ro.open_read(target.clone()), |p| match p {

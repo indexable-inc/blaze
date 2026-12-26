@@ -72,9 +72,7 @@ pub fn socket(family: Family, kind: SockKind, flags: SockFlags) -> Result<OwnedF
         SockKind::SeqPacket => 5,
     };
     // SAFETY: the call takes numbers and no memory.
-    owned(unsafe {
-        raw::syscall3(nr::SOCKET, usize::from(family.raw()), raw::unsigned(kind | flags.bits()), 0)
-    })
+    owned(unsafe { raw::syscall3(nr::SOCKET, usize::from(family.raw()), raw::unsigned(kind | flags.bits()), 0) })
 }
 
 /// `struct sockaddr_un`: a path of up to 107 bytes and its NUL.
@@ -230,13 +228,13 @@ impl MsgFlags {
 // A borrowed send has no completion token to keep payloads alive past the syscall.
 pub(super) const MSG_ZEROCOPY: u32 = 0x0400_0000;
 
-pub use crate::iovec::{IoSlice, IoSliceMut};
 pub(super) use crate::iovec::IovecCount;
+pub use crate::iovec::{IoSlice, IoSliceMut};
 
 #[cfg(test)]
 mod uninit_tests {
-    use crate::test_support::ok;
     use super::{IoSliceMut, MsgFlags, recvmsg};
+    use crate::test_support::ok;
     use core::mem::MaybeUninit;
 
     /// A receive into uninitialized room fills its start with the bytes sent, and the slice
@@ -297,7 +295,12 @@ pub fn sendmsg(socket: Fd, parts: &[IoSlice<'_>], flags: MsgFlags) -> Result<usi
     // SAFETY: the initialized header points at parts.len() live iovecs of borrowed bytes.
     // No name/control pointers or deferred MSG_ZEROCOPY reads.
     raw::check(unsafe {
-        raw::syscall3(nr::SENDMSG, arg(socket), core::ptr::addr_of!(message).expose_provenance(), raw::unsigned(flags.bits()))
+        raw::syscall3(
+            nr::SENDMSG,
+            arg(socket),
+            core::ptr::addr_of!(message).expose_provenance(),
+            raw::unsigned(flags.bits()),
+        )
     })
 }
 
@@ -324,7 +327,12 @@ pub fn recvmsg(socket: Fd, parts: &mut [IoSliceMut<'_>], flags: MsgFlags) -> Res
     // memory this call holds exclusively and the kernel writes at most its length of; no
     // name and no control (null); nothing is kept.
     raw::check(unsafe {
-        raw::syscall3(nr::RECVMSG, arg(socket), core::ptr::addr_of_mut!(message).expose_provenance(), raw::unsigned(flags.bits()))
+        raw::syscall3(
+            nr::RECVMSG,
+            arg(socket),
+            core::ptr::addr_of_mut!(message).expose_provenance(),
+            raw::unsigned(flags.bits()),
+        )
     })
 }
 
@@ -430,18 +438,10 @@ impl SockOpt {
             SockOpt::KeepInterval(secs) => (IPPROTO_TCP, 5, count(secs), INT),
             SockOpt::KeepCount(n) => (IPPROTO_TCP, 6, count(n), INT),
             SockOpt::V6Only(on) => (IPPROTO_IPV6, 26, flag(on), INT),
-            SockOpt::UdpSegment(seg) => (
-                SOL_UDP,
-                raw::signed(crate::linux_net_abi::UDP_SEGMENT),
-                Ok([i32::from(seg), 0]),
-                INT,
-            ),
-            SockOpt::UdpGro(on) => (
-                SOL_UDP,
-                raw::signed(crate::linux_net_abi::UDP_GRO),
-                flag(on),
-                INT,
-            ),
+            SockOpt::UdpSegment(seg) => {
+                (SOL_UDP, raw::signed(crate::linux_net_abi::UDP_SEGMENT), Ok([i32::from(seg), 0]), INT)
+            }
+            SockOpt::UdpGro(on) => (SOL_UDP, raw::signed(crate::linux_net_abi::UDP_GRO), flag(on), INT),
         };
         match value {
             Ok(value) => Ok((level, name, value, len)),
@@ -458,6 +458,8 @@ pub fn setsockopt(socket: Fd, option: SockOpt) -> Result<(), Errno> {
     let (level, name, value, len) = option.raw()?;
     // SAFETY: `value` is live memory of at least `len` bytes (an `int`, or `struct linger`'s
     // two `int`s) the kernel reads and does not keep.
-    raw::check(unsafe { raw::syscall5(nr::SETSOCKOPT, arg(socket), level, name, value.as_ptr().expose_provenance(), len) })
-        .map(|_| ())
+    raw::check(unsafe {
+        raw::syscall5(nr::SETSOCKOPT, arg(socket), level, name, value.as_ptr().expose_provenance(), len)
+    })
+    .map(|_| ())
 }

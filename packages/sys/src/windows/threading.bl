@@ -574,8 +574,7 @@ pub struct CONDITION_VARIABLE {
 }
 
 /// Zero-initializer for [`CONDITION_VARIABLE`] (`CONDITION_VARIABLE_INIT`).
-pub const CONDITION_VARIABLE_INIT: CONDITION_VARIABLE =
-    CONDITION_VARIABLE { Ptr: core::ptr::null_mut() };
+pub const CONDITION_VARIABLE_INIT: CONDITION_VARIABLE = CONDITION_VARIABLE { Ptr: core::ptr::null_mut() };
 
 /// `GetCurrentThreadStackLimits`: returns `(low, high)` stack bounds for the calling thread.
 pub fn current_thread_stack_limits() -> (usize, usize) {
@@ -617,11 +616,7 @@ unsafe extern "system" {
     /// `OpenProcessToken` (processthreadsapi.h; advapi32 per the API reference).
     ///
     /// replaces windows_sys::Win32::System::Threading::OpenProcessToken
-    pub fn OpenProcessToken(
-        processhandle: Handle,
-        desiredaccess: TOKEN_ACCESS_MASK,
-        tokenhandle: *mut Handle,
-    ) -> Bool;
+    pub fn OpenProcessToken(processhandle: Handle, desiredaccess: TOKEN_ACCESS_MASK, tokenhandle: *mut Handle) -> Bool;
 }
 
 /// How a [`wait_for_single_object`] ended.
@@ -839,9 +834,8 @@ pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, W
         flags |= EXTENDED_STARTUPINFO_PRESENT;
         let mut needed = 0usize;
         // SAFETY: the null-list size probe writes only to the live SIZE_T output.
-        let probe = unsafe {
-            InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, core::ptr::addr_of_mut!(needed))
-        };
+        let probe =
+            unsafe { InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, core::ptr::addr_of_mut!(needed)) };
         if !probe.is_true() {
             let err = WinError::last();
             if err.code() != super::foundation::ERROR_INSUFFICIENT_BUFFER {
@@ -910,12 +904,7 @@ pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, W
         },
         lpAttributeList: attr_list,
     };
-    let mut pi = PROCESS_INFORMATION {
-        hProcess: Handle::NULL,
-        hThread: Handle::NULL,
-        dwProcessId: 0,
-        dwThreadId: 0,
-    };
+    let mut pi = PROCESS_INFORMATION { hProcess: Handle::NULL, hThread: Handle::NULL, dwProcessId: 0, dwThreadId: 0 };
     // SAFETY: optional paths are WideCStr, the exclusive command line is bounded and
     // terminated, and any UTF-16 environment ends in two NULs. The pointer covers the
     // entire repr(C) record. Its cb and flags select the same prefix or guarded extended

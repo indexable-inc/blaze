@@ -95,7 +95,9 @@ impl<const N: usize> Default for Slots<N> {
 impl<const N: usize> Slots<N> {
     /// The current occupant, if any.
     pub fn id(&self, i: usize) -> Option<Entity> {
-        if !*self.live.get(i)? { return None; }
+        if !*self.live.get(i)? {
+            return None;
+        }
         Some(Entity::from_parts(usize_to_u32(i)?, *self.generation.get(i)?))
     }
 
@@ -103,7 +105,9 @@ impl<const N: usize> Slots<N> {
     pub fn spawn(&mut self, i: usize) -> Option<Entity> {
         let slot = usize_to_u32(i)?;
         let live = self.live.get_mut(i)?;
-        if *live { return None; }
+        if *live {
+            return None;
+        }
         let generation = self.generation.get_mut(i)?;
         *generation = blaze_pool::raw::next(*generation, u32::MAX)?;
         *live = true;
@@ -113,8 +117,12 @@ impl<const N: usize> Slots<N> {
     /// A stale handle cannot release the next occupant.
     pub fn release(&mut self, id: Entity) -> bool {
         let i = u32_to_usize(id.slot());
-        if self.id(i) != Some(id) { return false; }
-        let Some(live) = self.live.get_mut(i) else { return false; };
+        if self.id(i) != Some(id) {
+            return false;
+        }
+        let Some(live) = self.live.get_mut(i) else {
+            return false;
+        };
         *live = false;
         true
     }
@@ -288,7 +296,9 @@ impl Id {
                 let tgt_ok = pt == wildcard || pt == any || pt == t;
                 rel_ok && tgt_ok
             }
-            (Self::Component(_), _) | (Self::Tag(_), _) | (Self::Pair(_, _), Self::Component(_) | Self::Tag(_)) => false,
+            (Self::Component(_), _) | (Self::Tag(_), _) | (Self::Pair(_, _), Self::Component(_) | Self::Tag(_)) => {
+                false
+            }
         }
     }
 
@@ -362,33 +372,9 @@ pub struct Builtins {
 impl Builtins {
     /// Canonical names of the built-in relation/trait entities created by `World::new`.
     pub const NAMES: &'static [&'static str] = &[
-        "ChildOf",
-        "IsA",
-        "Prefab",
-        "Wildcard",
-        "Any",
-        "Exclusive",
-        "Symmetric",
-        "Transitive",
-        "OnDeleteCascade",
-        "DontFragment",
-        "OrderedChildren",
-        "Traversable",
-        "Acyclic",
-        "SlotOf",
-        "Sparse",
-        "CanToggle",
-        "OneOf",
-        "Union",
-        "With",
-        "OnDeleteTarget",
-        "Remove",
-        "Delete",
-        "Panic",
-        "OnInstantiate",
-        "Copy",
-        "Inherit",
-        "DontInherit",
+        "ChildOf", "IsA", "Prefab", "Wildcard", "Any", "Exclusive", "Symmetric", "Transitive", "OnDeleteCascade",
+        "DontFragment", "OrderedChildren", "Traversable", "Acyclic", "SlotOf", "Sparse", "CanToggle", "OneOf", "Union",
+        "With", "OnDeleteTarget", "Remove", "Delete", "Panic", "OnInstantiate", "Copy", "Inherit", "DontInherit",
     ];
 
     /// Whether `name` matches one of the built-in ECS entities.

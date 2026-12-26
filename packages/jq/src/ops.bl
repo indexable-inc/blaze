@@ -30,7 +30,9 @@ fn is_ordered(op: Op, order: std::cmp::Ordering) -> bool {
 }
 
 fn compute(op: Op, move left: Value, move right: Value) -> Result<Value, Stop> {
-    let refused = |left: &Value, right: &Value, what: &str| Err(fail(format!("{} and {} cannot be {what}", left.said(), right.said())));
+    let refused = |left: &Value, right: &Value, what: &str| {
+        Err(fail(format!("{} and {} cannot be {what}", left.said(), right.said())))
+    };
     match op {
         Op::Add => match (left, right) {
             (Value::Null, other) | (other, Value::Null) => Ok(other),
@@ -66,23 +68,26 @@ fn compute(op: Op, move left: Value, move right: Value) -> Result<Value, Stop> {
                 (Some(_) | None, Some(_) | None) => refused(&left, &right, "subtracted"),
             },
         },
-        Op::Mul => { let both = (left, right); match move both {
-            (Value::Obj(left), Value::Obj(right)) => Ok(Value::Obj(merge(move left, &right))),
-            (Value::Str(text), times) | (times, Value::Str(text)) if times.number().is_some() => {
-                let times = times.number().unwrap_or(0.0);
-                if times.is_nan() || times < 0.0 {
-                    return Ok(Value::Null);
+        Op::Mul => {
+            let both = (left, right);
+            match move both {
+                (Value::Obj(left), Value::Obj(right)) => Ok(Value::Obj(merge(move left, &right))),
+                (Value::Str(text), times) | (times, Value::Str(text)) if times.number().is_some() => {
+                    let times = times.number().unwrap_or(0.0);
+                    if times.is_nan() || times < 0.0 {
+                        return Ok(Value::Null);
+                    }
+                    if text.len() as f64 * times > 2_147_483_647.0 {
+                        return Err(fail("Repeat string result too long".to_string()));
+                    }
+                    Ok(Value::Str(Rc::from(text.repeat(times as usize))))
                 }
-                if text.len() as f64 * times > 2_147_483_647.0 {
-                    return Err(fail("Repeat string result too long".to_string()));
-                }
-                Ok(Value::Str(Rc::from(text.repeat(times as usize))))
+                (left, right) => match (left.number(), right.number()) {
+                    (Some(left), Some(right)) => Ok(Value::Num(left * right)),
+                    (Some(_) | None, Some(_) | None) => refused(&left, &right, "multiplied"),
+                },
             }
-            (left, right) => match (left.number(), right.number()) {
-                (Some(left), Some(right)) => Ok(Value::Num(left * right)),
-                (Some(_) | None, Some(_) | None) => refused(&left, &right, "multiplied"),
-            },
-        } }
+        }
         Op::Div => match (left, right) {
             (Value::Str(left), Value::Str(right)) => Ok(split(&left, &right)),
             (left, right) => match (left.number(), right.number()) {
@@ -153,8 +158,14 @@ fn negate(value: Value) -> Result<Value, Stop> {
 fn index(value: Value, key: Value) -> Result<Value, Stop> {
     match (&value, &key) {
         (Value::Obj(map), Value::Str(key)) => Ok(map.get(key).cloned().unwrap_or_default()),
-        (Value::Arr(items), Value::Num(_) | Value::Lit(_)) => Ok(place_in(items.len(), key).and_then(|at| items.get(at)).cloned().unwrap_or_default()),
-        (Value::Arr(_) | Value::Str(_) | Value::Null, Value::Obj(bounds)) if bounds.get("start").is_some() || bounds.get("end").is_some() => slice(value, key),
+        (Value::Arr(items), Value::Num(_) | Value::Lit(_)) => {
+            Ok(place_in(items.len(), key).and_then(|at| items.get(at)).cloned().unwrap_or_default())
+        }
+        (Value::Arr(_) | Value::Str(_) | Value::Null, Value::Obj(bounds))
+            if bounds.get("start").is_some() || bounds.get("end").is_some() =>
+        {
+            slice(value, key)
+        }
         (Value::Arr(items), Value::Arr(wanted)) => Ok(places_of(items, wanted)),
         (Value::Null, Value::Str(_) | Value::Num(_) | Value::Lit(_)) => Ok(Value::Null),
         (_, _) => Err(no_index(value, key)),
@@ -166,7 +177,9 @@ fn field(move value: Value, key: Rc<str>) -> Result<Value, Stop> {
     match &value {
         Value::Obj(map) => Ok(map.get(key).cloned().unwrap_or_default()),
         Value::Null => Ok(Value::Null),
-        Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) | Value::Arr(_) => Err(no_index(&value, &Value::Str(key.clone()))),
+        Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) | Value::Arr(_) => {
+            Err(no_index(&value, &Value::Str(key.clone())))
+        }
     }
 }
 
@@ -186,7 +199,10 @@ fn places_of(items: [Value], wanted: [Value]) -> Value {
     if wanted.is_empty() {
         return Value::Null;
     }
-    let found = items.windows(wanted.len()).enumerate().filter(|(_, part)| part.iter().zip(wanted.iter()).all(|(a, b)| equal(a, b)));
+    let found = items
+        .windows(wanted.len())
+        .enumerate()
+        .filter(|(_, part)| part.iter().zip(wanted.iter()).all(|(a, b)| equal(a, b)));
     Value::list(found.map(|(at, _)| Value::count(at)).collect())
 }
 
@@ -278,7 +294,9 @@ fn put(value: &mut Value, key: Value, move new: Value) -> Result<(), Stop> {
             Ok(())
         }
         (Value::Arr(items), Value::Obj(_)) => {
-            let Value::Arr(new) = new else { return Err(fail("A slice of an array can only be assigned another array".to_string())) };
+            let Value::Arr(new) = new else {
+                return Err(fail("A slice of an array can only be assigned another array".to_string()))
+            };
             let range = bounds(items.len(), key)?;
             Rc::make_mut(mut items).splice(move range, new.iter().cloned());
             Ok(())
@@ -289,7 +307,11 @@ fn put(value: &mut Value, key: Value, move new: Value) -> Result<(), Stop> {
 }
 
 /// `value` with what is at `path` replaced by what `change` makes of it.
-fn change_at(move value: Value, path: [Value], change: &mut dyn FnMut(Value) -> Result<Value, Stop>) -> Result<Value, Stop> {
+fn change_at(
+    move value: Value,
+    path: [Value],
+    change: &mut dyn FnMut(Value) -> Result<Value, Stop>,
+) -> Result<Value, Stop> {
     let Some((key, rest)) = path.split_first() else { return change(move value) };
     let mut value = value;
     let old = take(&mut value, key)?;
@@ -375,6 +397,8 @@ fn each(value: Value, out: &mut dyn FnMut(Value, Value) -> Result<(), Stop>) -> 
             }
             Ok(())
         }
-        Value::Null | Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) => Err(fail(format!("Cannot iterate over {}", value.said()))),
+        Value::Null | Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) => {
+            Err(fail(format!("Cannot iterate over {}", value.said())))
+        }
     }
 }

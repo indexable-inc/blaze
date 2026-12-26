@@ -22,17 +22,18 @@ use std::str::Chars;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub type Dialect {
     /// `\(`, `\{` and `\|` are special, and `(`, `{` and `|` are not.
-    Basic
-    | /// The other way round.
-      Extended
-    | /// The extended kind, with escapes in brackets.
-      Awk
+    Basic |
+    /// The other way round.
+    Extended |
+    /// The extended kind, with escapes in brackets.
+    Awk
 }
 
 /// `pattern` as [`regex`] reads it. Where each line stands for a text of its own `` \` `` and `\'` are the ends of a
 /// line.
 pub fn translated(pattern: &str, dialect: Dialect, with: With) -> Result<String, String> {
-    let mut reader = Reader { rest: pattern.chars().peekable(), dialect, with, out: String::new(), fresh: true, open: 0 };
+    let mut reader =
+        Reader { rest: pattern.chars().peekable(), dialect, with, out: String::new(), fresh: true, open: 0 };
     while let Some(c) = reader.rest.next() {
         reader.one(c)?;
     }
@@ -72,8 +73,10 @@ impl Reader<'_> {
                 match next {
                     '(' | ')' | '{' | '|' | '+' | '?' if basic => self.special(next)?,
                     '1'..='9' if self.dialect != .Awk => {
-                        return Err(format!("\\{next} in a pattern refers to what a group matched, and that is not supported"));
-                    },
+                        return Err(format!(
+                            "\\{next} in a pattern refers to what a group matched, and that is not supported"
+                        ));
+                    }
                     'w' | 'W' | 's' | 'S' | 'B' => self.put_all(&['\\', next]),
                     'b' if self.dialect != .Awk => self.put_all(&['\\', 'b']),
                     'y' if self.dialect == .Awk => self.put_all(&['\\', 'b']),
@@ -84,20 +87,20 @@ impl Reader<'_> {
                     _ => {
                         let c = self.escaped(next)?.unwrap_or(next);
                         self.literal(c);
-                    },
+                    }
                 }
-            },
+            }
             '[' => self.set()?,
             '.' => self.put_all(&['.']),
             '*' => self.repeat("*"),
             '^' if !basic || self.fresh => {
                 self.out.push('^');
                 self.fresh = true;
-            },
+            }
             '$' if !basic || self.at_end() => {
                 self.out.push('$');
                 self.fresh = false;
-            },
+            }
             '(' | ')' | '{' | '|' | '+' | '?' if !basic => self.special(c)?,
             _ => self.literal(c),
         }
@@ -120,7 +123,7 @@ impl Reader<'_> {
                 self.out.push('(');
                 self.open += 1;
                 self.fresh = true;
-            },
+            }
             ')' => {
                 if self.open == 0 {
                     return Err("a group ends that did not begin".to_owned());
@@ -128,11 +131,11 @@ impl Reader<'_> {
                 self.open -= 1;
                 self.out.push(')');
                 self.fresh = false;
-            },
+            }
             '|' => {
                 self.out.push('|');
                 self.fresh = true;
-            },
+            }
             '{' => self.count()?,
             '+' => self.repeat("+"),
             _ => self.repeat("?"),
@@ -187,8 +190,8 @@ impl Reader<'_> {
                         if depth == 0 {
                             return at;
                         }
-                    },
-                    _ => {},
+                    }
+                    _ => {}
                 }
             }
         }
@@ -210,11 +213,11 @@ impl Reader<'_> {
                 '\\' if self.dialect == .Basic && ahead.next() == Some('}') => {
                     closed = true;
                     break;
-                },
+                }
                 '}' if self.dialect != .Basic => {
                     closed = true;
                     break;
-                },
+                }
                 _ => break,
             }
         }
@@ -261,7 +264,7 @@ impl Reader<'_> {
                     self.rest.next();
                 }
                 return Ok(char::from_u32(value));
-            },
+            }
             _ => return Ok(None),
         };
         let mut value = 0;
@@ -334,7 +337,10 @@ impl Reader<'_> {
 
     /// One character of a set. `[.x.]` and `[=x=]` are x.
     fn member(mut self, c: char) -> Result<char, String> {
-        if c == '[' && let Some(&mark) = self.rest.peek() && (mark == '.' || mark == '=') {
+        if c == '['
+            && let Some(&mark) = self.rest.peek()
+            && (mark == '.' || mark == '=')
+        {
             self.rest.next();
             let inner = (self.rest.next(), self.rest.next(), self.rest.next());
             return match inner {

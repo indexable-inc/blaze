@@ -14,7 +14,6 @@
 //!   `cursor()` / `rewind_to(seq)` for time-travel reverse-step debugging.
 #![cfg_attr(not(test), no_std)]
 #![warn(blaze::default_policy)]
-
 #![forbid(unsafe_code)]
 #![blaze::limit(io)]
 
@@ -145,17 +144,9 @@ pub enum ReplayError {
     /// Replay requested another capability event after the end of the trace.
     UnexpectedEof { expected_seq: u64, total_events: u64 },
     /// Replayed program issued a different capability kind than recorded at `seq`.
-    KindMismatch {
-        seq: u64,
-        expected: CapabilityEventKind,
-        recorded: CapabilityEventKind,
-    },
+    KindMismatch { seq: u64, expected: CapabilityEventKind, recorded: CapabilityEventKind },
     /// Replayed program passed different capability inputs than recorded at `seq`.
-    InputHashMismatch {
-        seq: u64,
-        expected: [u8; 32],
-        recorded: [u8; 32],
-    },
+    InputHashMismatch { seq: u64, expected: [u8; 32], recorded: [u8; 32] },
     /// `rewind_to(seq)` requested a sequence index past `event_count`.
     RewindOutOfBounds { requested: u64, total_events: u64 },
     /// Allocator refused allocating the verify-once event offset index.
@@ -165,10 +156,9 @@ pub enum ReplayError {
 impl fmt::Display for ReplayError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::TruncatedHeader { actual_len } => write!(
-                f,
-                "truncated BZTR01 trace header: got {actual_len} bytes, need {TRACE_HEADER_LEN}"
-            ),
+            Self::TruncatedHeader { actual_len } => {
+                write!(f, "truncated BZTR01 trace header: got {actual_len} bytes, need {TRACE_HEADER_LEN}")
+            }
             Self::InvalidMagic { .. } => write!(f, "invalid BZTR01 trace magic"),
             Self::DigestMismatch { .. } => {
                 write!(f, "BZTR01 trace BLAKE3 digest mismatch (corrupt or tampered bytes)")
@@ -182,10 +172,9 @@ impl fmt::Display for ReplayError {
             Self::PayloadTooLarge { seq, len } => {
                 write!(f, "BZTR01 event payload length {len} at seq {seq} exceeds limit")
             }
-            Self::SequenceMismatch { expected, recorded } => write!(
-                f,
-                "BZTR01 event sequence mismatch: expected seq {expected}, found {recorded}"
-            ),
+            Self::SequenceMismatch { expected, recorded } => {
+                write!(f, "BZTR01 event sequence mismatch: expected seq {expected}, found {recorded}")
+            }
             Self::TrailingBytes { remaining } => {
                 write!(f, "BZTR01 trace has {remaining} unexpected trailing bytes")
             }
@@ -193,17 +182,15 @@ impl fmt::Display for ReplayError {
                 f,
                 "capability replay hit unexpected EOF at seq {expected_seq} (trace has {total_events} events)"
             ),
-            Self::KindMismatch { seq, expected, recorded } => write!(
-                f,
-                "capability replay divergence at seq {seq}: expected {expected:?}, recorded {recorded:?}"
-            ),
+            Self::KindMismatch { seq, expected, recorded } => {
+                write!(f, "capability replay divergence at seq {seq}: expected {expected:?}, recorded {recorded:?}")
+            }
             Self::InputHashMismatch { seq, .. } => {
                 write!(f, "capability replay input_hash divergence at seq {seq}")
             }
-            Self::RewindOutOfBounds { requested, total_events } => write!(
-                f,
-                "cannot rewind capability replay to seq {requested} (trace has {total_events} events)"
-            ),
+            Self::RewindOutOfBounds { requested, total_events } => {
+                write!(f, "cannot rewind capability replay to seq {requested} (trace has {total_events} events)")
+            }
             Self::Alloc(failure) => write!(f, "capability replayer allocation failed: {failure}"),
         }
     }
@@ -276,8 +263,7 @@ impl CapabilityRecorder {
     }
 
     /// Creates a recorder with pre-reserved body byte capacity.
-    pub fn try_with_capacity(code_id: [u8; 32], body_bytes: usize) -> Result<Self, AllocFailure>
-    using alloc: Alloc<'_>
+    pub fn try_with_capacity(code_id: [u8; 32], body_bytes: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'_>
     {
         let body = Vec::try_with_capacity(body_bytes)?;
         Ok(Self { code_id, event_count: 0, body })
@@ -304,29 +290,18 @@ impl CapabilityRecorder {
         kind: CapabilityEventKind,
         input_hash: [u8; 32],
         payload: &[u8],
-    ) -> Result<u64, RecordError>
-    using alloc: Alloc<'_>
-    {
+    ) -> Result<u64, RecordError> using alloc: Alloc<'_> {
         if payload.len() > MAX_EVENT_PAYLOAD_BYTES {
-            return Err(RecordError::PayloadTooLarge {
-                len: payload.len(),
-                max: MAX_EVENT_PAYLOAD_BYTES,
-            });
+            return Err(RecordError::PayloadTooLarge { len: payload.len(), max: MAX_EVENT_PAYLOAD_BYTES });
         }
         let Ok(payload_len_u32) = u32::try_from(payload.len()) else {
-            return Err(RecordError::PayloadTooLarge {
-                len: payload.len(),
-                max: MAX_EVENT_PAYLOAD_BYTES,
-            });
+            return Err(RecordError::PayloadTooLarge { len: payload.len(), max: MAX_EVENT_PAYLOAD_BYTES });
         };
         let Some(next_count) = self.event_count.checked_add(1) else {
             return Err(RecordError::SequenceOverflow);
         };
         let Some(frame_len) = EVENT_HEADER_LEN.checked_add(payload.len()) else {
-            return Err(RecordError::PayloadTooLarge {
-                len: payload.len(),
-                max: MAX_EVENT_PAYLOAD_BYTES,
-            });
+            return Err(RecordError::PayloadTooLarge { len: payload.len(), max: MAX_EVENT_PAYLOAD_BYTES });
         };
         self.body.try_reserve(frame_len).map_err(RecordError::Alloc)?;
 
@@ -394,10 +369,7 @@ impl DropWith<Alloc<'_>> for CapabilityReplayer<'_> {
 
 impl fmt::Debug for CapabilityReplayer<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CapabilityReplayer")
-            .field("header", &self.header)
-            .field("cursor", &self.cursor)
-            .finish()
+        f.debug_struct("CapabilityReplayer").field("header", &self.header).field("cursor", &self.cursor).finish()
     }
 }
 
@@ -410,21 +382,13 @@ impl<'a> CapabilityReplayer<'a> {
 
     /// Opens a `BZTR01` trace and verifies `header.code_id == expected_code_id` **before**
     /// allocating or indexing the event table.
-    pub fn open_for_code(
-        bytes: &'a [u8],
-        expected_code_id: &[u8; 32],
-    ) -> Result<Self, ReplayError>
-    using alloc: Alloc<'_>
-    {
+    pub fn open_for_code(bytes: &'a [u8], expected_code_id: &[u8; 32]) -> Result<Self, ReplayError>
+    using alloc: Alloc<'_> {
         Self::open_inner(bytes, Some(expected_code_id))
     }
 
-    fn open_inner(
-        bytes: &'a [u8],
-        expected_code_id: Option<&[u8; 32]>,
-    ) -> Result<Self, ReplayError>
-    using alloc: Alloc<'_>
-    {
+    fn open_inner(bytes: &'a [u8], expected_code_id: Option<&[u8; 32]>) -> Result<Self, ReplayError>
+    using alloc: Alloc<'_> {
         let Some(hdr) = bytes.get(..TRACE_HEADER_LEN) else {
             return Err(ReplayError::TruncatedHeader { actual_len: bytes.len() });
         };
@@ -450,10 +414,7 @@ impl<'a> CapabilityReplayer<'a> {
         };
         let actual_digest = compute_trace_blake3(&code_id, event_count, body);
         if !ct_eq(&actual_digest, &trace_blake3) {
-            return Err(ReplayError::DigestMismatch {
-                expected: trace_blake3,
-                actual: actual_digest,
-            });
+            return Err(ReplayError::DigestMismatch { expected: trace_blake3, actual: actual_digest });
         }
         if let Some(expected) = expected_code_id {
             if !ct_eq(&code_id, expected) {
@@ -464,14 +425,10 @@ impl<'a> CapabilityReplayer<'a> {
         // Bound allocation against actual byte length before reserving the index vector.
         let max_possible = body.len() / EVENT_HEADER_LEN;
         let Ok(event_count_usize) = usize::try_from(event_count) else {
-            return Err(ReplayError::TruncatedEvent {
-                seq: u64::try_from(max_possible).unwrap_or(u64::MAX),
-            });
+            return Err(ReplayError::TruncatedEvent { seq: u64::try_from(max_possible).unwrap_or(u64::MAX) });
         };
         if event_count_usize > max_possible {
-            return Err(ReplayError::TruncatedEvent {
-                seq: u64::try_from(max_possible).unwrap_or(u64::MAX),
-            });
+            return Err(ReplayError::TruncatedEvent { seq: u64::try_from(max_possible).unwrap_or(u64::MAX) });
         }
 
         let mut index = LinearGuard::new(
@@ -492,10 +449,7 @@ impl<'a> CapabilityReplayer<'a> {
             };
             let recorded_seq = u64::from_le_bytes(seq_bytes);
             if recorded_seq != expected_seq {
-                return Err(ReplayError::SequenceMismatch {
-                    expected: expected_seq,
-                    recorded: recorded_seq,
-                });
+                return Err(ReplayError::SequenceMismatch { expected: expected_seq, recorded: recorded_seq });
             }
             let Some(&tag) = ehdr.get(8) else {
                 return Err(ReplayError::TruncatedEvent { seq: expected_seq });
@@ -514,16 +468,10 @@ impl<'a> CapabilityReplayer<'a> {
             };
             let payload_len_u32 = u32::from_le_bytes(len_bytes);
             let Ok(payload_len) = usize::try_from(payload_len_u32) else {
-                return Err(ReplayError::PayloadTooLarge {
-                    seq: expected_seq,
-                    len: payload_len_u32,
-                });
+                return Err(ReplayError::PayloadTooLarge { seq: expected_seq, len: payload_len_u32 });
             };
             if payload_len > MAX_EVENT_PAYLOAD_BYTES {
-                return Err(ReplayError::PayloadTooLarge {
-                    seq: expected_seq,
-                    len: payload_len_u32,
-                });
+                return Err(ReplayError::PayloadTooLarge { seq: expected_seq, len: payload_len_u32 });
             }
 
             let Some(input_hash) = read_array::<32>(ehdr, 16) else {
@@ -592,23 +540,13 @@ impl<'a> CapabilityReplayer<'a> {
         input_hash: [u8; 32],
     ) -> Result<&'a [u8], ReplayError> {
         let Ok(idx) = usize::try_from(self.cursor) else {
-            return Err(ReplayError::UnexpectedEof {
-                expected_seq: self.cursor,
-                total_events: self.header.event_count,
-            });
+            return Err(ReplayError::UnexpectedEof { expected_seq: self.cursor, total_events: self.header.event_count });
         };
         let Some(&entry) = self.index.as_slice().get(idx) else {
-            return Err(ReplayError::UnexpectedEof {
-                expected_seq: self.cursor,
-                total_events: self.header.event_count,
-            });
+            return Err(ReplayError::UnexpectedEof { expected_seq: self.cursor, total_events: self.header.event_count });
         };
         if entry.kind != expected_kind {
-            return Err(ReplayError::KindMismatch {
-                seq: self.cursor,
-                expected: expected_kind,
-                recorded: entry.kind,
-            });
+            return Err(ReplayError::KindMismatch { seq: self.cursor, expected: expected_kind, recorded: entry.kind });
         }
         if !ct_eq(&entry.input_hash, &input_hash) {
             return Err(ReplayError::InputHashMismatch {
@@ -628,10 +566,7 @@ impl<'a> CapabilityReplayer<'a> {
     /// reverse-step debugging.
     pub fn rewind_to(&mut self, seq: u64) -> Result<(), ReplayError> {
         if seq > self.header.event_count {
-            return Err(ReplayError::RewindOutOfBounds {
-                requested: seq,
-                total_events: self.header.event_count,
-            });
+            return Err(ReplayError::RewindOutOfBounds { requested: seq, total_events: self.header.event_count });
         }
         self.cursor = seq;
         Ok(())
@@ -645,8 +580,8 @@ mod tests {
     use blaze_own::{DropWith, LinearGuard};
 
     use super::{
-        CapabilityEventKind, CapabilityRecorder, CapabilityReplayer, ReplayError, TRACE_HEADER_LEN,
-        TRACE_MAGIC, compute_trace_blake3, hash_capability_input,
+        CapabilityEventKind, CapabilityRecorder, CapabilityReplayer, ReplayError, TRACE_HEADER_LEN, TRACE_MAGIC,
+        compute_trace_blake3, hash_capability_input,
     };
 
     #[test]
@@ -687,28 +622,14 @@ mod tests {
                     r.drop_with(alloc);
                 });
                 assert_eq!(
-                    rec.record_event(CapabilityEventKind::ClockNowNs, clock_in, &clock_ans)
-                        .expect("record clock"),
+                    rec.record_event(CapabilityEventKind::ClockNowNs, clock_in, &clock_ans).expect("record clock"),
                     0
                 );
+                assert_eq!(rec.record_event(CapabilityEventKind::RngBytes, rng_in, &rng_ans).expect("record rng"), 1);
+                assert_eq!(rec.record_event(CapabilityEventKind::FsRead, fs_in, fs_ans).expect("record fs"), 2);
+                assert_eq!(rec.record_event(CapabilityEventKind::NetRecv, net_in, net_ans).expect("record net"), 3);
                 assert_eq!(
-                    rec.record_event(CapabilityEventKind::RngBytes, rng_in, &rng_ans)
-                        .expect("record rng"),
-                    1
-                );
-                assert_eq!(
-                    rec.record_event(CapabilityEventKind::FsRead, fs_in, fs_ans)
-                        .expect("record fs"),
-                    2
-                );
-                assert_eq!(
-                    rec.record_event(CapabilityEventKind::NetRecv, net_in, net_ans)
-                        .expect("record net"),
-                    3
-                );
-                assert_eq!(
-                    rec.record_event(CapabilityEventKind::Custom(9), custom_in, &custom_ans)
-                        .expect("record custom"),
+                    rec.record_event(CapabilityEventKind::Custom(9), custom_in, &custom_ans).expect("record custom"),
                     4
                 );
                 assert_eq!(rec.event_count(), 5);
@@ -722,8 +643,7 @@ mod tests {
         // 2. Verify-once open and replay all 5 events deterministically.
         let mut replayer = LinearGuard::new(
             with alloc = alloc {
-                CapabilityReplayer::open_for_code(sealed.as_slice(), &code_id)
-                    .expect("valid BZTR01 trace")
+                CapabilityReplayer::open_for_code(sealed.as_slice(), &code_id).expect("valid BZTR01 trace")
             },
             |r: CapabilityReplayer<'_>| r.drop_with(alloc),
         );
@@ -732,33 +652,14 @@ mod tests {
         assert_eq!(replayer.remaining(), 5);
 
         assert_eq!(
-            replayer
-                .next_event(CapabilityEventKind::ClockNowNs, clock_in)
-                .expect("replay clock"),
+            replayer.next_event(CapabilityEventKind::ClockNowNs, clock_in).expect("replay clock"),
             clock_ans.as_slice()
         );
+        assert_eq!(replayer.next_event(CapabilityEventKind::RngBytes, rng_in).expect("replay rng"), rng_ans.as_slice());
+        assert_eq!(replayer.next_event(CapabilityEventKind::FsRead, fs_in).expect("replay fs"), fs_ans.as_slice());
+        assert_eq!(replayer.next_event(CapabilityEventKind::NetRecv, net_in).expect("replay net"), net_ans.as_slice());
         assert_eq!(
-            replayer
-                .next_event(CapabilityEventKind::RngBytes, rng_in)
-                .expect("replay rng"),
-            rng_ans.as_slice()
-        );
-        assert_eq!(
-            replayer
-                .next_event(CapabilityEventKind::FsRead, fs_in)
-                .expect("replay fs"),
-            fs_ans.as_slice()
-        );
-        assert_eq!(
-            replayer
-                .next_event(CapabilityEventKind::NetRecv, net_in)
-                .expect("replay net"),
-            net_ans.as_slice()
-        );
-        assert_eq!(
-            replayer
-                .next_event(CapabilityEventKind::Custom(9), custom_in)
-                .expect("replay custom"),
+            replayer.next_event(CapabilityEventKind::Custom(9), custom_in).expect("replay custom"),
             custom_ans.as_slice()
         );
         assert_eq!(replayer.cursor(), 5);
@@ -775,15 +676,11 @@ mod tests {
         assert_eq!(replayer.cursor(), 2);
         assert_eq!(replayer.peek_kind(), Some(CapabilityEventKind::FsRead));
         assert_eq!(
-            replayer
-                .next_event(CapabilityEventKind::FsRead, fs_in)
-                .expect("replayed fs after rewind"),
+            replayer.next_event(CapabilityEventKind::FsRead, fs_in).expect("replayed fs after rewind"),
             fs_ans.as_slice()
         );
         assert_eq!(
-            replayer
-                .next_event(CapabilityEventKind::NetRecv, net_in)
-                .expect("replayed net after rewind"),
+            replayer.next_event(CapabilityEventKind::NetRecv, net_in).expect("replayed net after rewind"),
             net_ans.as_slice()
         );
 
@@ -802,24 +699,15 @@ mod tests {
         let wrong_in = hash_capability_input(b"rng", b"len=16");
         assert_eq!(
             replayer.next_event(CapabilityEventKind::RngBytes, wrong_in),
-            Err(ReplayError::InputHashMismatch {
-                seq: 1,
-                expected: wrong_in,
-                recorded: rng_in,
-            })
+            Err(ReplayError::InputHashMismatch { seq: 1, expected: wrong_in, recorded: rng_in })
         );
         assert_eq!(replayer.cursor(), 1, "failed input_hash check must not advance cursor");
 
-        assert_eq!(
-            replayer.rewind_to(6),
-            Err(ReplayError::RewindOutOfBounds { requested: 6, total_events: 5 })
-        );
+        assert_eq!(replayer.rewind_to(6), Err(ReplayError::RewindOutOfBounds { requested: 6, total_events: 5 }));
 
         // 6. Any tampered byte (payload, header code_id, or magic) is refused on open.
-        let mut tampered_payload = LinearGuard::new(
-            with alloc = alloc { sealed.clone_in() },
-            |v: Vec<u8>| v.drop_with(alloc),
-        );
+        let mut tampered_payload =
+            LinearGuard::new(with alloc = alloc { sealed.clone_in() }, |v: Vec<u8>| v.drop_with(alloc));
         let last_idx = tampered_payload.len() - 1;
         tampered_payload.as_mut_slice()[last_idx] ^= 0x01;
         let payload_err = with alloc = alloc {
@@ -827,20 +715,15 @@ mod tests {
         };
         assert!(matches!(payload_err, ReplayError::DigestMismatch { .. }));
 
-        let mut tampered_header = LinearGuard::new(
-            with alloc = alloc { sealed.clone_in() },
-            |v: Vec<u8>| v.drop_with(alloc),
-        );
+        let mut tampered_header =
+            LinearGuard::new(with alloc = alloc { sealed.clone_in() }, |v: Vec<u8>| v.drop_with(alloc));
         tampered_header.as_mut_slice()[8] ^= 0x80;
         let header_err = with alloc = alloc {
             CapabilityReplayer::open(tampered_header.as_slice()).unwrap_err()
         };
         assert!(matches!(header_err, ReplayError::DigestMismatch { .. }));
 
-        let mut bad_magic = LinearGuard::new(
-            with alloc = alloc { sealed.clone_in() },
-            |v: Vec<u8>| v.drop_with(alloc),
-        );
+        let mut bad_magic = LinearGuard::new(with alloc = alloc { sealed.clone_in() }, |v: Vec<u8>| v.drop_with(alloc));
         bad_magic.as_mut_slice()[0] = b'X';
         let magic_err = with alloc = alloc {
             CapabilityReplayer::open(bad_magic.as_slice()).unwrap_err()
@@ -851,17 +734,11 @@ mod tests {
         let code_err = with alloc = alloc {
             CapabilityReplayer::open_for_code(sealed.as_slice(), &wrong_code).unwrap_err()
         };
-        assert_eq!(
-            code_err,
-            ReplayError::CodeIdMismatch { expected: wrong_code, recorded: code_id }
-        );
+        assert_eq!(code_err, ReplayError::CodeIdMismatch { expected: wrong_code, recorded: code_id });
 
         let short_err = with alloc = alloc {
             CapabilityReplayer::open(&sealed.as_slice()[..TRACE_HEADER_LEN - 1]).unwrap_err()
         };
-        assert_eq!(
-            short_err,
-            ReplayError::TruncatedHeader { actual_len: TRACE_HEADER_LEN - 1 }
-        );
+        assert_eq!(short_err, ReplayError::TruncatedHeader { actual_len: TRACE_HEADER_LEN - 1 });
     }
 }

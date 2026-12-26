@@ -176,11 +176,7 @@ const fn normalize_block_size(raw: u32) -> BlockSize {
 #[must_use]
 const fn dio_align_for_block_size(block_size: BlockSize) -> AlignBytes {
     let bs = block_size.bytes();
-    if bs < DEFAULT_BLOCK_SIZE {
-        AlignBytes(bs)
-    } else {
-        AlignBytes::PAGE_4K
-    }
+    if bs < DEFAULT_BLOCK_SIZE { AlignBytes(bs) } else { AlignBytes::PAGE_4K }
 }
 
 #[inline]
@@ -541,9 +537,7 @@ impl FsKind {
             FsKind::Zfs
         } else if trimmed_ascii_eq_ignore_case(name, b"tmpfs") {
             FsKind::Tmpfs
-        } else if trimmed_ascii_eq_ignore_case(name, b"ntfs")
-            || trimmed_ascii_eq_ignore_case(name, b"ntfs3")
-        {
+        } else if trimmed_ascii_eq_ignore_case(name, b"ntfs") || trimmed_ascii_eq_ignore_case(name, b"ntfs3") {
             FsKind::Ntfs
         } else if trimmed_ascii_eq_ignore_case(name, b"refs") {
             FsKind::Refs
@@ -684,19 +678,17 @@ impl FsCaps {
         let preallocated = direct.with(FsCapFlags::PREALLOCATE);
         let swappable = preallocated.with(FsCapFlags::ATOMIC_SWAP);
         let (flags, case_sensitivity) = match kind {
-            FsKind::Apfs => (
-                swappable.with(FsCapFlags::REFLINK_COW).with(FsCapFlags::BARRIER_SYNC),
-                CaseSensitivity::Insensitive,
-            ),
+            FsKind::Apfs => {
+                (swappable.with(FsCapFlags::REFLINK_COW).with(FsCapFlags::BARRIER_SYNC), CaseSensitivity::Insensitive)
+            }
             FsKind::Ext4 => (swappable.with(FsCapFlags::KERNEL_COPY_RANGE), CaseSensitivity::Sensitive),
             FsKind::Xfs | FsKind::Btrfs => (
                 swappable.with(FsCapFlags::KERNEL_COPY_RANGE).with(FsCapFlags::REFLINK_COW),
                 CaseSensitivity::Sensitive,
             ),
-            FsKind::Zfs => (
-                direct.with(FsCapFlags::KERNEL_COPY_RANGE).with(FsCapFlags::REFLINK_COW),
-                CaseSensitivity::Sensitive,
-            ),
+            FsKind::Zfs => {
+                (direct.with(FsCapFlags::KERNEL_COPY_RANGE).with(FsCapFlags::REFLINK_COW), CaseSensitivity::Sensitive)
+            }
             FsKind::Tmpfs => (
                 sparse.with(FsCapFlags::PREALLOCATE).with(FsCapFlags::ATOMIC_SWAP).with(FsCapFlags::KERNEL_COPY_RANGE),
                 CaseSensitivity::Sensitive,
@@ -745,13 +737,8 @@ impl FsCaps {
     /// Explicit verified constructor validating all structural invariants once (Rules 74 & 83).
     #[inline]
     pub const fn try_new(opts: FsCapsOpts) -> Result<Self, FsOptError> {
-        if opts.dio_align.bytes() < MIN_BLOCK_SIZE
-            || opts.dio_align.bytes() > opts.block_size.bytes()
-        {
-            return Err(FsOptError::InvalidDioAlign {
-                dio_align: opts.dio_align,
-                block_size: opts.block_size,
-            });
+        if opts.dio_align.bytes() < MIN_BLOCK_SIZE || opts.dio_align.bytes() > opts.block_size.bytes() {
+            return Err(FsOptError::InvalidDioAlign { dio_align: opts.dio_align, block_size: opts.block_size });
         }
         if opts.max_name_bytes == 0 {
             return Err(FsOptError::InvalidMaxNameBytes);
@@ -908,14 +895,16 @@ impl FsCaps {
         let bs = self.block_size.bytes();
         let min_page = match self.kind {
             FsKind::Apfs => AlignBytes::PAGE_16K.bytes(),
-            FsKind::Ext4 | FsKind::Xfs | FsKind::Btrfs | FsKind::Zfs | FsKind::Tmpfs
-            | FsKind::Ntfs | FsKind::Refs | FsKind::Unknown => AlignBytes::PAGE_4K.bytes(),
+            FsKind::Ext4
+            | FsKind::Xfs
+            | FsKind::Btrfs
+            | FsKind::Zfs
+            | FsKind::Tmpfs
+            | FsKind::Ntfs
+            | FsKind::Refs
+            | FsKind::Unknown => AlignBytes::PAGE_4K.bytes(),
         };
-        if bs > min_page {
-            AlignBytes(bs)
-        } else {
-            AlignBytes(min_page)
-        }
+        if bs > min_page { AlignBytes(bs) } else { AlignBytes(min_page) }
     }
 
     // ========================================================================
@@ -929,27 +918,17 @@ impl FsCaps {
     /// - [`CopyPolicy::BestAvailable`]: selects `ReflinkCow` -> `KernelCopyRange` (bounded to
     ///   [`KERNEL_COPY_CHUNK_MAX`]) -> `BufferedCopy` (aligned power-of-two buffer).
     #[inline]
-    pub const fn plan_copy(
-        self,
-        len: FileLen,
-        policy: CopyPolicy,
-    ) -> Result<CopyPlan, FsOptError> {
+    pub const fn plan_copy(self, len: FileLen, policy: CopyPolicy) -> Result<CopyPlan, FsOptError> {
         if self.supports_reflink_cow() {
             return Ok(CopyPlan::ReflinkCow);
         }
         match policy {
-            CopyPolicy::RequireReflinkCow => {
-                Err(FsOptError::ReflinkUnsupported { kind: self.kind })
-            }
+            CopyPolicy::RequireReflinkCow => Err(FsOptError::ReflinkUnsupported { kind: self.kind }),
             CopyPolicy::BestAvailable => {
                 let bs = self.block_size.bytes();
                 let bs_u64 = self.block_size.bytes_u64();
                 if self.supports_kernel_copy_range() {
-                    let max_chunk = if bs > KERNEL_COPY_CHUNK_MAX {
-                        bs
-                    } else {
-                        KERNEL_COPY_CHUNK_MAX
-                    };
+                    let max_chunk = if bs > KERNEL_COPY_CHUNK_MAX { bs } else { KERNEL_COPY_CHUNK_MAX };
                     let max_chunk_u64 = u32_to_u64(max_chunk);
                     let chunk_bytes = if len.is_zero() {
                         bs
@@ -957,12 +936,10 @@ impl FsCaps {
                         max_chunk
                     } else {
                         match align_up_u64(len.as_u64(), bs_u64) {
-                            Some(aligned) if aligned <= max_chunk_u64 => {
-                                match u64_to_u32_checked(aligned) {
-                                    Some(v) => v,
-                                    None => max_chunk,
-                                }
-                            }
+                            Some(aligned) if aligned <= max_chunk_u64 => match u64_to_u32_checked(aligned) {
+                                Some(v) => v,
+                                None => max_chunk,
+                            },
                             Some(_) | None => max_chunk,
                         }
                     };
@@ -994,11 +971,7 @@ impl FsCaps {
     /// - [`ReadAccess::TaskFrameOnce`]: always reads into the caller's task frame without creating
     ///   a VMA.
     #[inline]
-    pub const fn plan_read(
-        self,
-        len: FileLen,
-        access: ReadAccess,
-    ) -> Result<ReadPlan, FsOptError> {
+    pub const fn plan_read(self, len: FileLen, access: ReadAccess) -> Result<ReadPlan, FsOptError> {
         match access {
             ReadAccess::ImmutableRecord => {
                 if len.as_u64() < MMAP_READ_THRESHOLD_BYTES {
@@ -1018,14 +991,9 @@ impl FsCaps {
                 if !self.supports_direct_io() {
                     return Err(FsOptError::DirectIoUnsupported { kind: self.kind });
                 }
-                Ok(ReadPlan::DirectAligned {
-                    align: self.dio_align,
-                    sector_bytes: self.block_size,
-                })
+                Ok(ReadPlan::DirectAligned { align: self.dio_align, sector_bytes: self.block_size })
             }
-            ReadAccess::TaskFrameOnce => {
-                Ok(ReadPlan::PreadIntoFrame { align: AlignBytes::CACHE_LINE })
-            }
+            ReadAccess::TaskFrameOnce => Ok(ReadPlan::PreadIntoFrame { align: AlignBytes::CACHE_LINE }),
         }
     }
 
@@ -1044,15 +1012,10 @@ impl FsCaps {
         } else {
             match self.kind {
                 FsKind::Ext4 | FsKind::Xfs | FsKind::Btrfs | FsKind::Zfs => SyncPlan::DataOnly,
-                FsKind::Apfs | FsKind::Tmpfs | FsKind::Ntfs | FsKind::Refs | FsKind::Unknown => {
-                    SyncPlan::FullDurable
-                }
+                FsKind::Apfs | FsKind::Tmpfs | FsKind::Ntfs | FsKind::Refs | FsKind::Unknown => SyncPlan::FullDurable,
             }
         };
-        CowCommitSyncPlan {
-            phase1_data_pages,
-            phase2_superblock: SyncPlan::FullDurable,
-        }
+        CowCommitSyncPlan { phase1_data_pages, phase2_superblock: SyncPlan::FullDurable }
     }
 
     /// Plans sparse hole punching for `range` under an explicit [`TrimPolicy`].
@@ -1068,23 +1031,14 @@ impl FsCaps {
     ///   [`FsOptError::PunchHoleUnsupported`] if hole punching is unsupported, or
     ///   [`FsOptError::UnalignedTrim`] if `range` is empty or not strictly block-aligned.
     #[inline]
-    pub const fn plan_trim(
-        self,
-        range: ByteRange,
-        policy: TrimPolicy,
-    ) -> Result<TrimPlan, FsOptError> {
+    pub const fn plan_trim(self, range: ByteRange, policy: TrimPolicy) -> Result<TrimPlan, FsOptError> {
         let Some(end) = range.checked_end() else {
-            return Err(FsOptError::LengthOverflow {
-                offset: range.offset,
-                len: range.len,
-            });
+            return Err(FsOptError::LengthOverflow { offset: range.offset, len: range.len });
         };
         if !self.supports_punch_hole() {
             return match policy {
                 TrimPolicy::AlignInward => Ok(TrimPlan::Unsupported),
-                TrimPolicy::RequireExactBlockAligned => {
-                    Err(FsOptError::PunchHoleUnsupported { kind: self.kind })
-                }
+                TrimPolicy::RequireExactBlockAligned => Err(FsOptError::PunchHoleUnsupported { kind: self.kind }),
             };
         }
 
@@ -1101,10 +1055,7 @@ impl FsCaps {
                         block_size: self.block_size,
                     });
                 }
-                Ok(TrimPlan::PunchHole {
-                    aligned_offset: range.offset,
-                    aligned_len: range.len,
-                })
+                Ok(TrimPlan::PunchHole { aligned_offset: range.offset, aligned_len: range.len })
             }
             TrimPolicy::AlignInward => {
                 let Some(aligned_start) = align_up_u64(range.offset.as_u64(), bs) else {
@@ -1130,9 +1081,7 @@ impl FsCaps {
             return DirScanPlan::BasicReadDir;
         }
         match self.kind {
-            FsKind::Apfs | FsKind::Ntfs | FsKind::Refs => {
-                DirScanPlan::BulkAttr { batch_bytes: BULK_ATTR_BATCH_BYTES }
-            }
+            FsKind::Apfs | FsKind::Ntfs | FsKind::Refs => DirScanPlan::BulkAttr { batch_bytes: BULK_ATTR_BATCH_BYTES },
             FsKind::Ext4 | FsKind::Xfs | FsKind::Btrfs | FsKind::Zfs | FsKind::Tmpfs => {
                 DirScanPlan::GetdentsTyped { buf_bytes: GETDENTS_BUF_BYTES }
             }
@@ -1142,17 +1091,11 @@ impl FsCaps {
 
     /// Plans extent preallocation for `len` bytes under an explicit [`PreallocPolicy`].
     #[inline]
-    pub const fn plan_prealloc(
-        self,
-        len: FileLen,
-        policy: PreallocPolicy,
-    ) -> Result<PreallocPlan, FsOptError> {
+    pub const fn plan_prealloc(self, len: FileLen, policy: PreallocPolicy) -> Result<PreallocPlan, FsOptError> {
         if !self.supports_preallocate() {
             return match policy {
                 PreallocPolicy::AlignUpToBlock => Ok(PreallocPlan::None),
-                PreallocPolicy::RequireSupported => {
-                    Err(FsOptError::PreallocUnsupported { kind: self.kind })
-                }
+                PreallocPolicy::RequireSupported => Err(FsOptError::PreallocUnsupported { kind: self.kind }),
             };
         }
         if len.is_zero() {
@@ -1160,13 +1103,8 @@ impl FsCaps {
         }
         let bs = self.block_size.bytes_u64();
         match align_up_u64(len.as_u64(), bs) {
-            Some(aligned_len) => Ok(PreallocPlan::ExtentPrealloc {
-                aligned_len: FileLen(aligned_len),
-            }),
-            None => Err(FsOptError::LengthOverflow {
-                offset: FileOffset::ZERO,
-                len,
-            }),
+            Some(aligned_len) => Ok(PreallocPlan::ExtentPrealloc { aligned_len: FileLen(aligned_len) }),
+            None => Err(FsOptError::LengthOverflow { offset: FileOffset::ZERO, len }),
         }
     }
 
@@ -1179,33 +1117,20 @@ impl FsCaps {
     ///   minimal `dio_align`-aligned covering range (never overflows `u64`), returning an error if
     ///   `range` is empty or alignment overflows `u64`.
     #[inline]
-    pub const fn plan_direct_io(
-        self,
-        range: ByteRange,
-        policy: DirectIoPolicy,
-    ) -> Result<DioRange, FsOptError> {
+    pub const fn plan_direct_io(self, range: ByteRange, policy: DirectIoPolicy) -> Result<DioRange, FsOptError> {
         if !self.supports_direct_io() {
             return Err(FsOptError::DirectIoUnsupported { kind: self.kind });
         }
         let Some(end) = range.checked_end() else {
-            return Err(FsOptError::LengthOverflow {
-                offset: range.offset,
-                len: range.len,
-            });
+            return Err(FsOptError::LengthOverflow { offset: range.offset, len: range.len });
         };
         if range.len.is_zero() {
-            return Err(FsOptError::UnalignedDirectIo {
-                offset: range.offset,
-                len: range.len,
-                align: self.dio_align,
-            });
+            return Err(FsOptError::UnalignedDirectIo { offset: range.offset, len: range.len, align: self.dio_align });
         }
         let align_u64 = self.dio_align.bytes_u64();
         match policy {
             DirectIoPolicy::RequireExactAligned => {
-                if !range.offset.is_aligned_to(self.dio_align)
-                    || !range.len.is_aligned_to(self.dio_align)
-                {
+                if !range.offset.is_aligned_to(self.dio_align) || !range.len.is_aligned_to(self.dio_align) {
                     return Err(FsOptError::UnalignedDirectIo {
                         offset: range.offset,
                         len: range.len,
@@ -1222,10 +1147,7 @@ impl FsCaps {
             DirectIoPolicy::AlignOutwardCover => {
                 let aligned_start = align_down_u64(range.offset.as_u64(), align_u64);
                 let Some(aligned_end) = align_up_u64(end.as_u64(), align_u64) else {
-                    return Err(FsOptError::LengthOverflow {
-                        offset: range.offset,
-                        len: range.len,
-                    });
+                    return Err(FsOptError::LengthOverflow { offset: range.offset, len: range.len });
                 };
                 Ok(DioRange {
                     offset: FileOffset(aligned_start),
@@ -1335,10 +1257,7 @@ pub enum TrimPolicy {
 pub enum TrimPlan {
     /// Deallocate `[aligned_offset, aligned_offset + aligned_len)`, strictly aligned to
     /// [`FsCaps::block_size`].
-    PunchHole {
-        aligned_offset: FileOffset,
-        aligned_len: FileLen,
-    },
+    PunchHole { aligned_offset: FileOffset, aligned_len: FileLen },
     /// Filesystem lacks hole punching or the inward-aligned range contains no full block.
     Unsupported,
 }
@@ -1536,14 +1455,8 @@ mod tests {
         let unknown = FsCaps::for_kind(FsKind::Unknown);
 
         // Copy planner: RequireReflinkCow NEVER degrades silently.
-        assert_eq!(
-            apfs.plan_copy(FileLen(1024), CopyPolicy::RequireReflinkCow),
-            Ok(CopyPlan::ReflinkCow)
-        );
-        assert_eq!(
-            refs.plan_copy(FileLen(1024), CopyPolicy::RequireReflinkCow),
-            Ok(CopyPlan::ReflinkCow)
-        );
+        assert_eq!(apfs.plan_copy(FileLen(1024), CopyPolicy::RequireReflinkCow), Ok(CopyPlan::ReflinkCow));
+        assert_eq!(refs.plan_copy(FileLen(1024), CopyPolicy::RequireReflinkCow), Ok(CopyPlan::ReflinkCow));
         assert_eq!(
             ext4.plan_copy(FileLen(1024), CopyPolicy::RequireReflinkCow),
             Err(FsOptError::ReflinkUnsupported { kind: FsKind::Ext4 })
@@ -1581,10 +1494,7 @@ mod tests {
         );
         assert_eq!(
             apfs.plan_read(FileLen(4096), ReadAccess::DirectBlockVol),
-            Ok(ReadPlan::DirectAligned {
-                align: AlignBytes::PAGE_4K,
-                sector_bytes: BlockSize::DEFAULT_4K,
-            })
+            Ok(ReadPlan::DirectAligned { align: AlignBytes::PAGE_4K, sector_bytes: BlockSize::DEFAULT_4K })
         );
         assert_eq!(
             tmpfs.plan_read(FileLen(4096), ReadAccess::DirectBlockVol),
@@ -1598,34 +1508,22 @@ mod tests {
         // CoW commit sync planner: APFS uses fast F_BARRIERFSYNC for Phase-1 + FullDurable Phase-2.
         assert_eq!(
             apfs.plan_cow_commit_sync(),
-            CowCommitSyncPlan {
-                phase1_data_pages: SyncPlan::BarrierOrdered,
-                phase2_superblock: SyncPlan::FullDurable,
-            }
+            CowCommitSyncPlan { phase1_data_pages: SyncPlan::BarrierOrdered, phase2_superblock: SyncPlan::FullDurable }
         );
         assert_eq!(
             ext4.plan_cow_commit_sync(),
-            CowCommitSyncPlan {
-                phase1_data_pages: SyncPlan::DataOnly,
-                phase2_superblock: SyncPlan::FullDurable,
-            }
+            CowCommitSyncPlan { phase1_data_pages: SyncPlan::DataOnly, phase2_superblock: SyncPlan::FullDurable }
         );
         assert_eq!(
             ntfs.plan_cow_commit_sync(),
-            CowCommitSyncPlan {
-                phase1_data_pages: SyncPlan::FullDurable,
-                phase2_superblock: SyncPlan::FullDurable,
-            }
+            CowCommitSyncPlan { phase1_data_pages: SyncPlan::FullDurable, phase2_superblock: SyncPlan::FullDurable }
         );
 
         // Trim planner: inward alignment vs strict exact refusal.
         let unaligned = ByteRange { offset: FileOffset(100), len: FileLen(10_000) };
         assert_eq!(
             apfs.plan_trim(unaligned, TrimPolicy::AlignInward),
-            Ok(TrimPlan::PunchHole {
-                aligned_offset: FileOffset(4096),
-                aligned_len: FileLen(4096),
-            })
+            Ok(TrimPlan::PunchHole { aligned_offset: FileOffset(4096), aligned_len: FileLen(4096) })
         );
         assert_eq!(
             apfs.plan_trim(unaligned, TrimPolicy::RequireExactBlockAligned),
@@ -1636,10 +1534,7 @@ mod tests {
             })
         );
         let sub_block = ByteRange { offset: FileOffset(1000), len: FileLen(6000) };
-        assert_eq!(
-            apfs.plan_trim(sub_block, TrimPolicy::AlignInward),
-            Ok(TrimPlan::Unsupported)
-        );
+        assert_eq!(apfs.plan_trim(sub_block, TrimPolicy::AlignInward), Ok(TrimPlan::Unsupported));
         assert_eq!(
             unknown.plan_trim(
                 ByteRange { offset: FileOffset(4096), len: FileLen(4096) },
@@ -1649,18 +1544,9 @@ mod tests {
         );
 
         // DirScan planner.
-        assert_eq!(
-            apfs.plan_dir_scan(),
-            DirScanPlan::BulkAttr { batch_bytes: BULK_ATTR_BATCH_BYTES }
-        );
-        assert_eq!(
-            ntfs.plan_dir_scan(),
-            DirScanPlan::BulkAttr { batch_bytes: BULK_ATTR_BATCH_BYTES }
-        );
-        assert_eq!(
-            ext4.plan_dir_scan(),
-            DirScanPlan::GetdentsTyped { buf_bytes: GETDENTS_BUF_BYTES }
-        );
+        assert_eq!(apfs.plan_dir_scan(), DirScanPlan::BulkAttr { batch_bytes: BULK_ATTR_BATCH_BYTES });
+        assert_eq!(ntfs.plan_dir_scan(), DirScanPlan::BulkAttr { batch_bytes: BULK_ATTR_BATCH_BYTES });
+        assert_eq!(ext4.plan_dir_scan(), DirScanPlan::GetdentsTyped { buf_bytes: GETDENTS_BUF_BYTES });
         assert_eq!(unknown.plan_dir_scan(), DirScanPlan::BasicReadDir);
 
         // Prealloc planner.
@@ -1668,10 +1554,7 @@ mod tests {
             apfs.plan_prealloc(FileLen(5000), PreallocPolicy::AlignUpToBlock),
             Ok(PreallocPlan::ExtentPrealloc { aligned_len: FileLen(8192) })
         );
-        assert_eq!(
-            zfs.plan_prealloc(FileLen(5000), PreallocPolicy::AlignUpToBlock),
-            Ok(PreallocPlan::None)
-        );
+        assert_eq!(zfs.plan_prealloc(FileLen(5000), PreallocPolicy::AlignUpToBlock), Ok(PreallocPlan::None));
         assert_eq!(
             zfs.plan_prealloc(FileLen(5000), PreallocPolicy::RequireSupported),
             Err(FsOptError::PreallocUnsupported { kind: FsKind::Zfs })
@@ -1712,10 +1595,7 @@ mod tests {
         // Proof-type validation refuses invalid block sizes & alignments.
         assert_eq!(BlockSize::try_new(0), Err(FsOptError::InvalidBlockSize { block_size: 0 }));
         assert_eq!(BlockSize::try_new(256), Err(FsOptError::InvalidBlockSize { block_size: 256 }));
-        assert_eq!(
-            BlockSize::try_new(3000),
-            Err(FsOptError::InvalidBlockSize { block_size: 3000 })
-        );
+        assert_eq!(BlockSize::try_new(3000), Err(FsOptError::InvalidBlockSize { block_size: 3000 }));
         assert_eq!(AlignBytes::try_new(0), Err(FsOptError::InvalidAlignment { align: 0 }));
         assert_eq!(AlignBytes::try_new(12), Err(FsOptError::InvalidAlignment { align: 12 }));
         assert_eq!(
@@ -1727,10 +1607,7 @@ mod tests {
                 flags: FsCapFlags::DIRECT_IO,
                 case_sensitivity: CaseSensitivity::Sensitive,
             }),
-            Err(FsOptError::InvalidDioAlign {
-                dio_align: AlignBytes::PAGE_4K,
-                block_size: BlockSize::SECTOR_512,
-            })
+            Err(FsOptError::InvalidDioAlign { dio_align: AlignBytes::PAGE_4K, block_size: BlockSize::SECTOR_512 })
         );
     }
 
@@ -1826,10 +1703,7 @@ mod tests {
                 }
             }
             Ok(ReadPlan::MmapReadOnly { page_bytes }) => {
-                if len < MMAP_READ_THRESHOLD_BYTES
-                    || !page_bytes.bytes().is_power_of_two()
-                    || page_bytes.bytes() < bs
-                {
+                if len < MMAP_READ_THRESHOLD_BYTES || !page_bytes.bytes().is_power_of_two() || page_bytes.bytes() < bs {
                     return Err("ImmutableRecord chose MmapReadOnly below threshold or bad page");
                 }
             }
@@ -1880,10 +1754,7 @@ mod tests {
         {
             // Buggy outward rounding: can underflow below `offset`!
             let bad_start = align_down_u64(offset, bs_u64);
-            Ok(TrimPlan::PunchHole {
-                aligned_offset: FileOffset(bad_start),
-                aligned_len: FileLen(bs_u64),
-            })
+            Ok(TrimPlan::PunchHole { aligned_offset: FileOffset(bad_start), aligned_len: FileLen(bs_u64) })
         } else {
             caps.plan_trim(range, TrimPolicy::AlignInward)
         };
@@ -1936,17 +1807,9 @@ mod tests {
         // Strict trim policy must refuse any unaligned / empty / unsupported input loudly.
         let trim_strict = caps.plan_trim(range, TrimPolicy::RequireExactBlockAligned);
         if offset.checked_add(len).is_some() {
-            let exact_ok = caps.supports_punch_hole()
-                && len > 0
-                && (offset % bs_u64) == 0
-                && (len % bs_u64) == 0;
+            let exact_ok = caps.supports_punch_hole() && len > 0 && (offset % bs_u64) == 0 && (len % bs_u64) == 0;
             if exact_ok {
-                if trim_strict
-                    != Ok(TrimPlan::PunchHole {
-                        aligned_offset: file_offset,
-                        aligned_len: file_len,
-                    })
-                {
+                if trim_strict != Ok(TrimPlan::PunchHole { aligned_offset: file_offset, aligned_len: file_len }) {
                     return Err("exact block-aligned trim failed");
                 }
             } else if trim_strict.is_ok() {
@@ -2050,9 +1913,7 @@ mod tests {
     }
 
     fn assert_oracle_catches(plant: OptsPlant, expected_fragment: &str) {
-        match search(Config::cases(256).shrink_runs(0), |tape| {
-            run_multi_fs_case(tape, plant)
-        }) {
+        match search(Config::cases(256).shrink_runs(0), |tape| run_multi_fs_case(tape, plant)) {
             Verdict::Failed(failed) => {
                 assert!(
                     failed.failure.text.contains(expected_fragment),
@@ -2067,10 +1928,7 @@ mod tests {
     /// Planted-bug control: the 256-seed oracle catches silent `RequireReflinkCow` degradation.
     #[test]
     fn the_oracle_catches_silent_reflink_fallback() {
-        assert_oracle_catches(
-            OptsPlant::SilentReflinkFallback,
-            "non-reflink FS silently degraded RequireReflinkCow",
-        );
+        assert_oracle_catches(OptsPlant::SilentReflinkFallback, "non-reflink FS silently degraded RequireReflinkCow");
     }
 
     /// Planted-bug control: the 256-seed oracle catches partial-sector hole punching.
@@ -2082,18 +1940,12 @@ mod tests {
     /// Planted-bug control: the 256-seed oracle catches weakened Phase-2 superblock sync.
     #[test]
     fn the_oracle_catches_weak_superblock_sync() {
-        assert_oracle_catches(
-            OptsPlant::WeakSuperblockSync,
-            "phase2_superblock weakened below FullDurable",
-        );
+        assert_oracle_catches(OptsPlant::WeakSuperblockSync, "phase2_superblock weakened below FullDurable");
     }
 
     /// Planted-bug control: the 256-seed oracle catches silent `DirectBlockVol` fallback on `tmpfs`.
     #[test]
     fn the_oracle_catches_silent_direct_io_fallback() {
-        assert_oracle_catches(
-            OptsPlant::SilentDirectIoFallback,
-            "non-direct-io FS silently degraded DirectBlockVol",
-        );
+        assert_oracle_catches(OptsPlant::SilentDirectIoFallback, "non-direct-io FS silently degraded DirectBlockVol");
     }
 }

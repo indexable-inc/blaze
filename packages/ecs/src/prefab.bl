@@ -7,9 +7,7 @@ use blaze_own::cap::{self, FlatMap as CapFlatMap, String as CapString};
 use blaze_own::{Alloc, Box as OwnBox, DropWith};
 
 use super::error::EcsError;
-use super::guarded::{
-    dismiss, guard, push_linear_in,
-};
+use super::guarded::{dismiss, guard, push_linear_in};
 use super::id::{ComponentId, Entity};
 use super::world::World;
 
@@ -144,13 +142,7 @@ impl<C: crate::guarded::Release> DropWith<C> for TreeInstance {
 
 /// Type-erased reactive template computation (`Prop -> TargetComp`) registered on a template prefab.
 pub(crate) trait AnyTemplateApply<'a> {
-    fn apply(
-        &self,
-        world: &mut World<'a>,
-        root: Entity,
-        target: Entity,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a>;
+    fn apply(&self, world: &mut World<'a>, root: Entity, target: Entity) -> Result<(), EcsError> using alloc: Alloc<'a>;
 }
 
 struct TypedTemplateApply<Prop: 'static, Out: 'static, F: Fn(&Prop) -> Out> {
@@ -158,16 +150,9 @@ struct TypedTemplateApply<Prop: 'static, Out: 'static, F: Fn(&Prop) -> Out> {
     _marker: PhantomData<fn(&Prop) -> Out>,
 }
 
-impl<'a, Prop: 'static, Out: 'static, F: Fn(&Prop) -> Out> AnyTemplateApply<'a>
-    for TypedTemplateApply<Prop, Out, F>
-{
-    fn apply(
-        &self,
-        world: &mut World<'a>,
-        root: Entity,
-        target: Entity,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
+impl<'a, Prop: 'static, Out: 'static, F: Fn(&Prop) -> Out> AnyTemplateApply<'a> for TypedTemplateApply<Prop, Out, F> {
+    fn apply(&self, world: &mut World<'a>, root: Entity, target: Entity) -> Result<(), EcsError> using alloc: Alloc<'a>
+    {
         let Some(prop_ref) = world.get_inherited::<Prop>(root)? else {
             return Ok(());
         };
@@ -211,18 +196,12 @@ pub(crate) fn push_template_rule<'a, Prop: 'static, Out: 'static, F: Fn(&Prop) -
     prop_cid: ComponentId,
     slot_name: &str,
     compute: F,
-) -> Result<(), EcsError>
-using alloc: Alloc<'a> {
+) -> Result<(), EcsError> using alloc: Alloc<'a> {
     let name = guard(CapString::try_from_str(slot_name)?, alloc);
     let boxed: OwnBox<TypedTemplateApply<Prop, Out, F>, Alloc<'a>> =
         OwnBox::try_new_in(TypedTemplateApply { compute, _marker: PhantomData }, alloc)
             .map_err(|r| EcsError::Alloc(r.why))?;
     let applier: OwnBox<dyn AnyTemplateApply<'a> + 'a, Alloc<'a>> = boxed;
-    let rule = TemplateBindingRule {
-        template_prefab,
-        prop_cid,
-        slot_name: dismiss(name),
-        applier: Some(applier),
-    };
+    let rule = TemplateBindingRule { template_prefab, prop_cid, slot_name: dismiss(name), applier: Some(applier) };
     push_linear_in(rules, rule)
 }

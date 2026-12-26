@@ -92,8 +92,12 @@ pub fn write_value<A: Allocator, B: Allocator, S: Allocator + Clone>(value: &Val
                 out.truncate(start);
                 return;
             }
-            Visit::StartList(list) => out.extend_from_slice(Head::new(major::ARRAY, list.len().widen_to::<u64>()).as_bytes()),
-            Visit::StartMap(map) => out.extend_from_slice(Head::new(major::MAP, map.len().widen_to::<u64>()).as_bytes()),
+            Visit::StartList(list) => {
+                out.extend_from_slice(Head::new(major::ARRAY, list.len().widen_to::<u64>()).as_bytes())
+            }
+            Visit::StartMap(map) => {
+                out.extend_from_slice(Head::new(major::MAP, map.len().widen_to::<u64>()).as_bytes())
+            }
             Visit::Key(_, key) => string(out, major::TEXT, key.as_bytes()),
             Visit::Item(_) | Visit::EndList(_) | Visit::EndMap(_) => {}
         }

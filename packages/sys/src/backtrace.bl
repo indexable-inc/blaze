@@ -13,9 +13,9 @@
 //! aarch64 and x86-64, Linux and macOS (AAPCS64 and System V x86-64 records: the caller's
 //! frame pointer, then the return address). One checked record per frame, no allocation.
 
-use core::mem::size_of;
 use crate::posix::thread::StackRange;
 use crate::sample::{SamplePlant, Stack, Stop, walk_with_records};
+use core::mem::size_of;
 
 /// Both ABIs store the next FP first and the return PC second. On Linux the
 /// caller supplies the current thread's live range starting at its saved SP.
@@ -30,7 +30,10 @@ pub(crate) fn read_frame(stack: Stack, at: u64) -> Option<(u64, u64)> {
     let mut bytes = [0u8; 16];
     #[cfg(target_os = "linux")]
     {
-        use crate::linux::{IoSliceMut, getpid, task::{RemoteSlice, process_vm_readv}};
+        use crate::linux::{
+            IoSliceMut, getpid,
+            task::{RemoteSlice, process_vm_readv},
+        };
         let remote = RemoteSlice { base: usize::from_ne_bytes(at.to_ne_bytes()), len: bytes.len() };
         // StackRange has public numeric bounds. They cannot prove that an
         // aligned address is mapped, even when the kernel denies self-reads.
@@ -46,9 +49,7 @@ pub(crate) fn read_frame(stack: Stack, at: u64) -> Option<(u64, u64)> {
         let dest = crate::usize_to_u64(bytes.as_mut_ptr().expose_provenance());
         // SAFETY: Mach validates the source in this task. The distinct 16-byte
         // destination and size output stay writable throughout the synchronous copy.
-        let status = unsafe {
-            crate::macos::cold::read_vm(mach_task_self(), at, 16, dest, &mut copied)
-        };
+        let status = unsafe { crate::macos::cold::read_vm(mach_task_self(), at, 16, dest, &mut copied) };
         if status != KERN_SUCCESS || copied != 16 {
             return None;
         }
@@ -125,11 +126,18 @@ pub fn capture(stack: StackRange, into: &mut [usize]) -> Captured {
     // From the stack pointer up: nothing below it is a live frame.
     let bounds = Stack { low: sp, high };
     let room = into.len();
-    let (depth, stop) = walk_with_records(fp, bounds, |at| read_frame(bounds, at), SamplePlant::None, room, |at, ret| {
-        if let Some(slot) = into.get_mut(at) {
-            *slot = usize::from_ne_bytes(ret.to_ne_bytes());
-        }
-    });
+    let (depth, stop) = walk_with_records(
+        fp,
+        bounds,
+        |at| read_frame(bounds, at),
+        SamplePlant::None,
+        room,
+        |at, ret| {
+            if let Some(slot) = into.get_mut(at) {
+                *slot = usize::from_ne_bytes(ret.to_ne_bytes());
+            }
+        },
+    );
     Captured { depth, stop }
 }
 
@@ -147,7 +155,11 @@ mod tests {
             // SAFETY: pthread.h declares these queries over the caller's attribute storage.
             unsafe extern "C" {
                 fn pthread_getattr_np(thread: pthread_t, attr: *mut pthread_attr_t) -> i32;
-                fn pthread_attr_getstack(attr: *const pthread_attr_t, low: *mut *mut core::ffi::c_void, size: *mut usize) -> i32;
+                fn pthread_attr_getstack(
+                    attr: *const pthread_attr_t,
+                    low: *mut *mut core::ffi::c_void,
+                    size: *mut usize,
+                ) -> i32;
                 fn pthread_attr_destroy(attr: *mut pthread_attr_t) -> i32;
             }
             let mut attr = core::mem::MaybeUninit::<pthread_attr_t>::uninit();
@@ -202,7 +214,10 @@ mod tests {
         let took = two_deep(stack, &mut room);
         #[cfg(target_os = "linux")]
         {
-            use crate::linux::{IoSliceMut, getpid, task::{RemoteSlice, process_vm_readv}};
+            use crate::linux::{
+                IoSliceMut, getpid,
+                task::{RemoteSlice, process_vm_readv},
+            };
             // Probe a separate, known-readable word to distinguish a sandbox
             // refusal from a broken frame chain.
             let word = [1u8; 16];

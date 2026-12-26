@@ -15,10 +15,13 @@ use blaze_base64::{DecodeError, OutputTooSmall, STANDARD};
 use blaze_ed25519::Refused;
 use blaze_ed25519::sha512::Sha512;
 use blaze_memchr::memchr;
-use blaze_own::cap::{String, Vec};
 use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec};
 
-use crate::{guarded::{Scratch, Text, guard}, storage::u64_le};
+use crate::{
+    guarded::{Scratch, Text, guard},
+    storage::u64_le,
+};
 
 // ---------------------------------------------------------------------------
 // Constant-time GF(2^255 - 19) field arithmetic (five 51-bit limbs)
@@ -55,13 +58,7 @@ const fn carry_wide(c: [u128; 5]) -> Fe {
     let c4 = c4 + (c3 >> 51);
     let l0 = (c0 & mask) + (c4 >> 51) * 19;
     let l1 = (c1 & mask) + (l0 >> 51);
-    Fe([
-        low_word(l0 & mask),
-        low_word(l1),
-        low_word(c2 & mask),
-        low_word(c3 & mask),
-        low_word(c4 & mask),
-    ])
+    Fe([low_word(l0 & mask), low_word(l1), low_word(c2 & mask), low_word(c3 & mask), low_word(c4 & mask)])
 }
 
 impl Fe {
@@ -112,26 +109,14 @@ impl Fe {
         l4 += l3 >> 51;
         l3 &= MASK51;
         l4 &= MASK51;
-        let words = [
-            l0 | (l1 << 51),
-            (l1 >> 13) | (l2 << 38),
-            (l2 >> 26) | (l3 << 25),
-            (l3 >> 39) | (l4 << 12),
-        ];
+        let words = [l0 | (l1 << 51), (l1 >> 13) | (l2 << 38), (l2 >> 26) | (l3 << 25), (l3 >> 39) | (l4 << 12)];
         scalar_to_32(&words)
     }
 
     const fn add(&self, rhs: &Fe) -> Fe {
         let [a0, a1, a2, a3, a4] = self.0;
         let [b0, b1, b2, b3, b4] = rhs.0;
-        Fe([
-            a0 + b0,
-            a1 + b1,
-            a2 + b2,
-            a3 + b3,
-            a4 + b4,
-        ])
-        .carried()
+        Fe([a0 + b0, a1 + b1, a2 + b2, a3 + b3, a4 + b4]).carried()
     }
 
     const fn sub(&self, rhs: &Fe) -> Fe {
@@ -140,14 +125,8 @@ impl Fe {
         const P4_REST: u64 = 4 * ((1u64 << 51) - 1);
         let [a0, a1, a2, a3, a4] = self.0;
         let [r0, r1, r2, r3, r4] = rhs.carried().0;
-        Fe([
-            (a0 + P4_0) - r0,
-            (a1 + P4_REST) - r1,
-            (a2 + P4_REST) - r2,
-            (a3 + P4_REST) - r3,
-            (a4 + P4_REST) - r4,
-        ])
-        .carried()
+        Fe([(a0 + P4_0) - r0, (a1 + P4_REST) - r1, (a2 + P4_REST) - r2, (a3 + P4_REST) - r3, (a4 + P4_REST) - r4])
+            .carried()
     }
 
     const fn mul(&self, rhs: &Fe) -> Fe {
@@ -175,11 +154,7 @@ impl Fe {
                 + wide(a1) * wide(b2)
                 + wide(a0) * wide(b3)
                 + wide(a4) * wide(b4_19),
-            wide(a4) * wide(b0)
-                + wide(a3) * wide(b1)
-                + wide(a2) * wide(b2)
-                + wide(a1) * wide(b3)
-                + wide(a0) * wide(b4),
+            wide(a4) * wide(b0) + wide(a3) * wide(b1) + wide(a2) * wide(b2) + wide(a1) * wide(b3) + wide(a0) * wide(b4),
         ])
     }
 
@@ -239,20 +214,19 @@ impl Fe {
 
 /// Curve constant `d = -121665 / 121666 mod p` (RFC 8032 section 5.1).
 const D: Fe = Fe::from_bytes(&[
-    0xa3, 0x78, 0x59, 0x13, 0xca, 0x4d, 0xeb, 0x75, 0xab, 0xd8, 0x41, 0x41, 0x4d, 0x0a, 0x70,
-    0x00, 0x98, 0xe8, 0x79, 0x77, 0x79, 0x40, 0xc7, 0x8c, 0x73, 0xfe, 0x6f, 0x2b, 0xee, 0x6c,
-    0x03, 0x52,
+    0xa3, 0x78, 0x59, 0x13, 0xca, 0x4d, 0xeb, 0x75, 0xab, 0xd8, 0x41, 0x41, 0x4d, 0x0a, 0x70, 0x00, 0x98, 0xe8, 0x79,
+    0x77, 0x79, 0x40, 0xc7, 0x8c, 0x73, 0xfe, 0x6f, 0x2b, 0xee, 0x6c, 0x03, 0x52,
 ]);
 const D2: Fe = D.add(&D);
 
 /// RFC 8032 Ed25519 basepoint B = (x, y).
 const BX: Fe = Fe::from_bytes(&[
-    26, 213, 37, 143, 96, 45, 86, 201, 178, 167, 37, 149, 96, 199, 44, 105, 92, 220, 214, 253, 49,
-    226, 164, 192, 254, 83, 110, 205, 211, 54, 105, 33,
+    26, 213, 37, 143, 96, 45, 86, 201, 178, 167, 37, 149, 96, 199, 44, 105, 92, 220, 214, 253, 49, 226, 164, 192, 254,
+    83, 110, 205, 211, 54, 105, 33,
 ]);
 const BY: Fe = Fe::from_bytes(&[
-    88, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102,
-    102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102,
+    88, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102,
+    102, 102, 102, 102, 102, 102, 102, 102, 102,
 ]);
 
 /// Extended twisted Edwards point `(X : Y : Z : T)` with `x = X/Z, y = Y/Z, xy = T/Z`.
@@ -327,8 +301,7 @@ impl ExtPoint {
 // Scalar arithmetic mod L = 2^252 + 27742317777372353535851937790883648493
 // ---------------------------------------------------------------------------
 
-const SCALAR_L: [u64; 4] =
-    [0x5812_631a_5cf5_d3ed, 0x14de_f9de_a2f7_9cd6, 0, 0x1000_0000_0000_0000];
+const SCALAR_L: [u64; 4] = [0x5812_631a_5cf5_d3ed, 0x14de_f9de_a2f7_9cd6, 0, 0x1000_0000_0000_0000];
 
 /// Constant-time subtraction `a - b` returning `(diff, borrow)`.
 #[inline]
@@ -367,12 +340,7 @@ fn reduce_512_mod_l(bytes: &[u8; 64]) -> [u64; 4] {
 
 #[inline]
 fn scalar_from_32(bytes: &[u8; 32]) -> [u64; 4] {
-    [
-        u64_le(bytes, 0),
-        u64_le(bytes, 8),
-        u64_le(bytes, 16),
-        u64_le(bytes, 24),
-    ]
+    [u64_le(bytes, 0), u64_le(bytes, 8), u64_le(bytes, 16), u64_le(bytes, 24)]
 }
 
 #[inline]
@@ -528,11 +496,8 @@ impl Ed25519SigningKey {
 
     /// Encodes this unencrypted Ed25519 key in standard OpenSSH `openssh-key-v1` PEM format
     /// (`-----BEGIN OPENSSH PRIVATE KEY-----`), usable by both `bgit` and standard `ssh-keygen`.
-    pub fn encode_openssh_private_key<'a>(
-        &self,
-        comment: &str,
-        checkint: u32,
-    ) -> Result<Text<'a>, SshKeyError> using alloc: Alloc<'a> {
+    pub fn encode_openssh_private_key<'a>(&self, comment: &str, checkint: u32) -> Result<Text<'a>, SshKeyError>
+    using alloc: Alloc<'a> {
         if comment.len() > MAX_COMMENT || comment.contains(['\r', '\n', '\0']) {
             return Err(SshKeyError::Malformed);
         }
@@ -569,8 +534,7 @@ impl Ed25519SigningKey {
 
         let b64 = encode_base64(raw.as_slice())?;
         let mut out = guard(String::new(), alloc);
-        out.0.try_reserve(BEGIN.len() + b64.len() + b64.chunks(70).len() + END.len())
-            .map_err(SshKeyError::Allocation)?;
+        out.0.try_reserve(BEGIN.len() + b64.len() + b64.chunks(70).len() + END.len()).map_err(SshKeyError::Allocation)?;
         out.0.push_str(BEGIN);
         append_wrapped_70(b64.as_slice(), &mut out.0);
 
@@ -582,19 +546,12 @@ impl Ed25519SigningKey {
     ///
     /// Explicitly returns [`SshKeyError::EncryptedPassphraseRequired`] or
     /// [`SshKeyError::HardwareKeyRequiresTouch`] so callers never hang on interactive prompts!
-    pub fn parse_openssh_private_key<'a>(
-        pem: &[u8],
-        alloc: Alloc<'a>,
-    ) -> Result<Ed25519SigningKey, SshKeyError> {
+    pub fn parse_openssh_private_key<'a>(pem: &[u8], alloc: Alloc<'a>) -> Result<Ed25519SigningKey, SshKeyError> {
         if pem.len() > MAX_KEY_PEM {
             return Err(SshKeyError::Malformed);
         }
         let raw = with alloc = alloc {
-            decode_pem_block(
-                pem,
-                b"-----BEGIN OPENSSH PRIVATE KEY-----",
-                b"-----END OPENSSH PRIVATE KEY-----",
-            )?
+            decode_pem_block(pem, b"-----BEGIN OPENSSH PRIVATE KEY-----", b"-----END OPENSSH PRIVATE KEY-----")?
         };
         let rest = raw.as_slice().strip_prefix(b"openssh-key-v1\0").ok_or(SshKeyError::Malformed)?;
         let (cipher, rest) = read_ssh_str(rest)?;
@@ -633,8 +590,10 @@ impl Ed25519SigningKey {
         let (pk_bytes, p_rest) = read_ssh_str(p_rest)?;
         let (sk_bytes, p_rest) = read_ssh_str(p_rest)?;
         let (comment, padding) = read_ssh_str(p_rest)?;
-        if pk_bytes.len() != 32 || sk_bytes.len() != 64
-            || comment.len() > MAX_COMMENT || padding.len() >= 8
+        if pk_bytes.len() != 32
+            || sk_bytes.len() != 64
+            || comment.len() > MAX_COMMENT
+            || padding.len() >= 8
             || padding.iter().enumerate().any(|(i, &b)| usize::from(b) != i + 1)
         {
             return Err(SshKeyError::Malformed);
@@ -683,10 +642,9 @@ fn final_ssh_str(buf: &[u8]) -> Result<&[u8], SshKeyError> {
     Ok(field)
 }
 
-pub(crate) fn encode_base64<'a>(input: &[u8]) -> Result<Scratch<'a, u8>, SshKeyError>
-using alloc: Alloc<'a> {
-    let len = STANDARD.encoded_len(input.len())
-        .ok_or(SshKeyError::Encoding(OutputTooSmall { need: usize::MAX, have: 0 }))?;
+pub(crate) fn encode_base64<'a>(input: &[u8]) -> Result<Scratch<'a, u8>, SshKeyError> using alloc: Alloc<'a> {
+    let len =
+        STANDARD.encoded_len(input.len()).ok_or(SshKeyError::Encoding(OutputTooSmall { need: usize::MAX, have: 0 }))?;
     let mut out = Scratch::new();
     out.try_resize(len, 0).map_err(SshKeyError::Allocation)?;
     let written = STANDARD.encode_into(input, out.as_mut_slice()).map_err(SshKeyError::Encoding)?;
@@ -703,11 +661,8 @@ fn append_wrapped_70(bytes: &[u8], out: &mut String) using alloc: Alloc<'_> {
     }
 }
 
-fn decode_pem_block<'a>(
-    pem: &[u8],
-    begin_marker: &[u8],
-    end_marker: &[u8],
-) -> Result<Scratch<'a, u8>, SshKeyError> using alloc: Alloc<'a> {
+fn decode_pem_block<'a>(pem: &[u8], begin_marker: &[u8], end_marker: &[u8]) -> Result<Scratch<'a, u8>, SshKeyError>
+using alloc: Alloc<'a> {
     let mut trimmed = pem;
     while let [first, rest @ ..] = trimmed {
         if !first.is_ascii_whitespace() {
@@ -737,20 +692,22 @@ fn decode_pem_block<'a>(
     }
     let mut decoded = Scratch::new();
     decoded.try_resize(STANDARD.decoded_len_most(clean.len()), 0).map_err(SshKeyError::Allocation)?;
-    let len = STANDARD.decode_into(clean.as_slice(), decoded.as_mut_slice())
-        .map_err(|error| match error {
-            DecodeError::NotASymbol { .. } | DecodeError::Length { .. }
-            | DecodeError::Padding { .. } | DecodeError::TrailingBits { .. } => SshKeyError::Malformed,
-            // A short buffer violates decoded_len_most, independent of the input format.
-            DecodeError::OutputTooSmall(error) => SshKeyError::Encoding(error),
-        })?;
+    let len = STANDARD.decode_into(clean.as_slice(), decoded.as_mut_slice()).map_err(|error| match error {
+        DecodeError::NotASymbol { .. }
+        | DecodeError::Length { .. }
+        | DecodeError::Padding { .. }
+        | DecodeError::TrailingBits { .. } => SshKeyError::Malformed,
+        // A short buffer violates decoded_len_most, independent of the input format.
+        DecodeError::OutputTooSmall(error) => SshKeyError::Encoding(error),
+    })?;
     decoded.truncate(len);
     Ok(decoded)
 }
 
 /// Builds the exact OpenSSH `PROTOCOL.sshsig` v1 pre-image bytes signed by Ed25519 for
 /// `namespace = "git"` and `hash = "sha512"`.
-fn build_sshsig_preimage<'a>(prefix: &[u8], suffix: &[u8]) -> Result<Scratch<'a, u8>, SshKeyError> using alloc: Alloc<'a> {
+fn build_sshsig_preimage<'a>(prefix: &[u8], suffix: &[u8]) -> Result<Scratch<'a, u8>, SshKeyError>
+using alloc: Alloc<'a> {
     let mut hash = Sha512::new();
     hash.update(prefix);
     hash.update(suffix);
@@ -771,10 +728,8 @@ fn build_sshsig_preimage<'a>(prefix: &[u8], suffix: &[u8]) -> Result<Scratch<'a,
 ///
 /// Bit-for-bit compatible with `ssh-keygen -Y sign -n git` and GitHub's native SSH commit
 /// signature verification.
-pub fn sign_sshsig_git<'a>(
-    key: &Ed25519SigningKey,
-    payload: &[u8],
-) -> Result<Text<'a>, SshKeyError> using alloc: Alloc<'a> {
+pub fn sign_sshsig_git<'a>(key: &Ed25519SigningKey, payload: &[u8]) -> Result<Text<'a>, SshKeyError>
+using alloc: Alloc<'a> {
     let preimage = build_sshsig_preimage(payload, b"")?;
     let sig64 = key.sign(&preimage);
 
@@ -804,11 +759,7 @@ pub fn sign_sshsig_git<'a>(
 
 /// Verifies an armored OpenSSH `SSHSIG` v1 signature over `payload` (`namespace = "git"`) using
 /// `blaze_ed25519::verify` and returns the verified 32-byte Ed25519 public key!
-pub fn verify_sshsig_git<'a>(
-    armored_sig: &[u8],
-    payload: &[u8],
-    alloc: Alloc<'a>,
-) -> Result<[u8; 32], SshKeyError> {
+pub fn verify_sshsig_git<'a>(armored_sig: &[u8], payload: &[u8], alloc: Alloc<'a>) -> Result<[u8; 32], SshKeyError> {
     verify_sshsig_parts(armored_sig, payload, b"", alloc)
 }
 
@@ -826,11 +777,7 @@ fn verify_sshsig_parts(
         return Err(SshKeyError::Malformed);
     }
     let wire = with alloc = alloc {
-        decode_pem_block(
-            armored_sig,
-            b"-----BEGIN SSH SIGNATURE-----",
-            b"-----END SSH SIGNATURE-----",
-        )?
+        decode_pem_block(armored_sig, b"-----BEGIN SSH SIGNATURE-----", b"-----END SSH SIGNATURE-----")?
     };
     let rest = wire.as_slice().strip_prefix(b"SSHSIG").ok_or(SshKeyError::Malformed)?;
     let rest = rest.strip_prefix(&1u32.to_be_bytes()).ok_or(SshKeyError::Malformed)?;
@@ -862,8 +809,9 @@ fn verify_sshsig_parts(
     let preimage = with alloc = alloc { build_sshsig_preimage(prefix, suffix) }?;
     blaze_ed25519::verify(&pk32, &preimage, &sig64).map_err(|reason| match reason {
         Refused::KeyEncoding(_) | Refused::REncoding(_) | Refused::SNotBelowOrder => SshKeyError::Malformed,
-        Refused::KeySmallOrder | Refused::KeyMixedOrder | Refused::RSmallOrder
-        | Refused::Mismatch => SshKeyError::CheckFailed,
+        Refused::KeySmallOrder | Refused::KeyMixedOrder | Refused::RSmallOrder | Refused::Mismatch => {
+            SshKeyError::CheckFailed
+        }
     })?;
     Ok(pk32)
 }
@@ -906,10 +854,7 @@ pub fn sign_git_commit_ssh(
 
 /// Extracts and verifies the `gpgsig` SSH signature of a signed raw Git commit body, returning
 /// the signer's verified 32-byte Ed25519 public key.
-pub fn verify_git_commit_ssh<'a>(
-    signed_commit: &[u8],
-    alloc: Alloc<'a>,
-) -> Result<[u8; 32], SshKeyError> {
+pub fn verify_git_commit_ssh<'a>(signed_commit: &[u8], alloc: Alloc<'a>) -> Result<[u8; 32], SshKeyError> {
     with alloc = alloc {
         verify_git_commit(signed_commit)
     }

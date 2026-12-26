@@ -29,7 +29,9 @@ fn mask(n: u8) -> Option<u32> {
 /// the first byte taken from `flags`.
 pub fn put_int(out: &mut Vec<u8>, flags: u8, n: u8, value: u32) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     let mask = mask(n).ok_or(AllocFailure::CapacityOverflow {
-        what: "HPACK prefix width", len: 0, additional: usize::from(n),
+        what: "HPACK prefix width",
+        len: 0,
+        additional: usize::from(n),
     })?;
     let flags = flags & !low_byte(mask);
     let Some(mut rest) = value.checked_sub(mask) else {

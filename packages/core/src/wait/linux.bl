@@ -51,10 +51,7 @@ pub(crate) fn uring_enter(
         None => (0, flags, None),
     };
     until(what, clock, deadline, |left| {
-        let arg = linux::EnterWait {
-            mask: Some(linux::SigSet(WAITING_MASK)),
-            left: left.map(Timespec::from_duration),
-        };
+        let arg = linux::EnterWait { mask: Some(linux::SigSet(WAITING_MASK)), left: left.map(Timespec::from_duration) };
         // SAFETY: the driver owns the ring's submissions and keeps their buffers and paths
         // live through completion. This entry submits none and only wakes SQPOLL or waits.
         match unsafe { linux::io_uring_enter(Fd::new(ring), 0, min_complete, flags, Some(&arg)) } {
@@ -118,11 +115,7 @@ pub(crate) fn process_age() -> io::Result<Duration> {
 /// `CLOCK_MONOTONIC` time) on this thread's wait ring, its deadline in the ring's registered
 /// wait region, so a signal that ends the wait early waits again for only what is left; on the
 /// direct driver, `clock_nanosleep` to an absolute time recomputed the same way.
-pub fn sleep_until(
-    what: &'static str,
-    deadline: Deadline,
-    clock: &impl Clock,
-) -> Result<(), WaitError> {
+pub fn sleep_until(what: &'static str, deadline: Deadline, clock: &impl Clock) -> Result<(), WaitError> {
     match super::choice::chosen() {
         super::Waits::Ring => super::ring::sleep_until(what, deadline, clock),
         super::Waits::Direct => super::direct::sleep_until(what, deadline, clock),

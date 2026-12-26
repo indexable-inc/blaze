@@ -13,12 +13,12 @@
 use alloc::{borrow::ToOwned, collections::VecDeque, string::String, vec::Vec};
 use core::fmt;
 
-use blaze_stop::Unfinished;
 use blaze_runtime::{
     cx::Cx,
     hosted::{self, Refused},
     io::Io,
 };
+use blaze_stop::Unfinished;
 
 pub use blaze_runtime::io::{Size, Tty};
 
@@ -152,7 +152,8 @@ impl Term {
 
     /// Its size now.
     pub fn size(&self, cx: &Cx) -> Result<Size, TermError> {
-        hosted::call(&self.io, cx, |host| Ok(host.script::<SimTerm>().size)).map_err(|kind| TermError { op: TermOp::Size, kind })
+        hosted::call(&self.io, cx, |host| Ok(host.script::<SimTerm>().size))
+            .map_err(|kind| TermError { op: TermOp::Size, kind })
     }
 
     /// The terminal put in raw mode (keys come as pressed, nothing is echoed) until the guard

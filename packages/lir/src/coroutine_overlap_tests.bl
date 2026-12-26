@@ -13,13 +13,12 @@
 //! addresses held in values and memory, loops, ifs: every kept slot there conflicts with every
 //! other it meets) run with it in `a_split_body_runs_as_its_body_on_every_schedule`.
 
-use crate::tests::must_ok_msg;
 use super::{
-    Block, BlockKind, Broke, BuildError, Builder, Config, Conv, DIVERGED, Flags, Full, Func,
-    MemAttrs, PENDING, PREFIX, Param, Plant, READY, RefKind, STATE, Saved, Shape, SlotId,
-    SlotKind, Split, Tape, TestHeap, Ty, Variadic, agree, check, control, own_sig, split,
-    split_error, split_planted,
+    Block, BlockKind, Broke, BuildError, Builder, Config, Conv, DIVERGED, Flags, Full, Func, MemAttrs, PENDING, PREFIX,
+    Param, Plant, READY, RefKind, STATE, Saved, Shape, SlotId, SlotKind, Split, Tape, TestHeap, Ty, Variadic, agree,
+    check, control, own_sig, split, split_error, split_planted,
 };
+use crate::tests::must_ok_msg;
 
 /// The most `i64` cells a random future here has.
 const FUTURE_CELLS_MOST: u64 = 4;
@@ -44,18 +43,17 @@ fn awaits_body(t: &Tape) -> Result<(Func<TestHeap>, Shape), BuildError> {
     let (_state, cx) = (b.param(Ty::PTR), b.param(Ty::I64));
     let count = 2 + must_ok_msg(usize::try_from(t.below(3, "futures")), "future count");
     let test_alloc = blaze_own::testing::heap().alloc();
-    let mut futures = blaze_own::LinearGuard::new(
-        blaze_own::cap::Vec::new(),
-        move |v: blaze_own::cap::Vec<(SlotId, u32)>| with alloc = test_alloc { v.free() },
-    );
+    let mut futures =
+        blaze_own::LinearGuard::new(blaze_own::cap::Vec::new(), move |v: blaze_own::cap::Vec<(SlotId, u32)>| {
+            with alloc = test_alloc { v.free() }
+        });
     for _ in 0..count {
         let cells = 1 + must_ok_msg(u32::try_from(t.below(FUTURE_CELLS_MOST, "a future's cells")), "test cell count");
         with alloc = test_alloc { futures.push((b.slot(8 * cells, 3, SlotKind::Temp), cells)) };
     }
-    let mut live = blaze_own::LinearGuard::new(
-        blaze_own::cap::Vec::new(),
-        move |v: blaze_own::cap::Vec<bool>| with alloc = test_alloc { v.free() },
-    );
+    let mut live = blaze_own::LinearGuard::new(blaze_own::cap::Vec::new(), move |v: blaze_own::cap::Vec<bool>| {
+        with alloc = test_alloc { v.free() }
+    });
     for _ in 0..count {
         with alloc = test_alloc { live.push(false) };
     }
@@ -63,7 +61,13 @@ fn awaits_body(t: &Tape) -> Result<(Func<TestHeap>, Shape), BuildError> {
     let finish = |b: &mut Builder<TestHeap, Full>, (slot, cells): (SlotId, u32)| {
         for cell in 0..cells {
             let at = b.slot_addr(slot);
-            let seen = b.load(Ty::I64, Flags::NONE, at, 8 * must_ok_msg(i32::try_from(cell), "test cell"), MemAttrs::default());
+            let seen = b.load(
+                Ty::I64,
+                Flags::NONE,
+                at,
+                8 * must_ok_msg(i32::try_from(cell), "test cell"),
+                MemAttrs::default(),
+            );
             b.call(Flags::NONE, observe, observe_sig, &[seen]);
         }
         b.slot_dead(slot);
@@ -78,7 +82,13 @@ fn awaits_body(t: &Tape) -> Result<(Func<TestHeap>, Shape), BuildError> {
                 for cell in 0..cells {
                     let at = b.slot_addr(slot);
                     let value = b.iconst(Ty::I64, cell_value(made, i, cell));
-                    b.store(Flags::NONE, value, at, 8 * must_ok_msg(i32::try_from(cell), "test cell"), MemAttrs::default());
+                    b.store(
+                        Flags::NONE,
+                        value,
+                        at,
+                        8 * must_ok_msg(i32::try_from(cell), "test cell"),
+                        MemAttrs::default(),
+                    );
                 }
                 live[i] = true;
             }
@@ -130,8 +140,7 @@ fn awaits_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
     let (func, shape) = awaits_body(t).map_err(|e| Broke::Harness(format!("the generator: {e}")))?;
     let view = func.view();
     let upvars = [t.below(50, "an upvar"), t.below(50, "an upvar")];
-    let split = split_planted(view, shape, plant, TestHeap)
-        .map_err(|e| split_error(e, view))?;
+    let split = split_planted(view, shape, plant, TestHeap).map_err(|e| split_error(e, view))?;
     agree(view, shape, &split, upvars)
 }
 

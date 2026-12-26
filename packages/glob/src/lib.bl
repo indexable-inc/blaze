@@ -141,10 +141,8 @@ impl Class {
     }
 
     /// `[ab-z]`'s inside: a `-` between two characters makes a range, anywhere else it is one.
-    fn parse<E: ParseError>(
-        inside: &[char],
-        out: &mut cap::Vec<Class>,
-    ) -> Result<Range<usize>, E> using alloc: Alloc<'_> {
+    fn parse<E: ParseError>(inside: &[char], out: &mut cap::Vec<Class>) -> Result<Range<usize>, E>
+    using alloc: Alloc<'_> {
         let start = out.len();
         let mut remaining = inside;
         while let Some((&first, tail)) = remaining.split_first() {
@@ -607,10 +605,8 @@ fn component<T>(parts: &[T], at: usize) -> Option<(&T, usize)> {
 /// A directory link can match and be followed by a finite pattern component.
 /// Recursive `**` descent uses only directories reported directly by [`Tree::list`]
 /// so a link back to an ancestor cannot keep the same wildcard active forever.
-pub fn glob_in<T: Tree>(
-    tree: &T,
-    pattern: &str,
-) -> Result<cap::Vec<GlobEntry<T::Error>>, WalkError> using alloc: Alloc<'_> {
+pub fn glob_in<T: Tree>(tree: &T, pattern: &str) -> Result<cap::Vec<GlobEntry<T::Error>>, WalkError>
+using alloc: Alloc<'_> {
     let (scope_str, rest, has_root) = split_root(pattern);
     // In C:**/file the globstar starts a component. Keep syntax error
     // positions relative to the original pattern, including the drive.
@@ -667,7 +663,8 @@ pub fn glob_in<T: Tree>(
                     out.push(GlobEntry { path: cap::String::try_from_str(&path.text)?, status: Ok(()) });
                 }
             } else if let Some((part, next)) = component(parts, at) {
-                let parent = if path.text.as_str() == "." { Prefix { len: 0, id: WalkPath::ROOT } } else { path.prefix() };
+                let parent =
+                    if path.text.as_str() == "." { Prefix { len: 0, id: WalkPath::ROOT } } else { path.prefix() };
                 if !part.meta {
                     let s = part.as_str();
                     path.descend(parent, s)?;
@@ -697,13 +694,18 @@ pub fn glob_in<T: Tree>(
                                 // The zero-depth branch of ** matches the next
                                 // component against this very same listing.
                                 let dot_at = if part.recursive() { next } else { at };
-                                if let Some((dot, after)) = component(parts, dot_at).filter(|(candidate, _)| candidate.leading_dot()) {
+                                if let Some((dot, after)) =
+                                    component(parts, dot_at).filter(|(candidate, _)| candidate.leading_dot())
+                                {
                                     for special in [".", ".."] {
                                         if dot.try_matches(special)? {
                                             todo.try_reserve(1)?;
                                             todo.push(Todo {
                                                 parent: path.prefix(),
-                                                entry: DirEntry { name: cap::String::try_from_str(special)?, dir: true },
+                                                entry: DirEntry {
+                                                    name: cap::String::try_from_str(special)?,
+                                                    dir: true,
+                                                },
                                                 at: after,
                                                 visit: Visit::Expand,
                                             });

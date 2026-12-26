@@ -29,7 +29,6 @@
 #![cfg_attr(not(test), no_std)]
 #![warn(blaze::default_policy)]
 #![deny(unsafe_code)]
-
 #![deny(blaze::std_use)]
 
 pub mod comptime;
@@ -42,8 +41,7 @@ mod extended;
 
 #[cfg(blaze)]
 pub use extended::{
-    ReflectValue, auto_clone, auto_copy, auto_debug_fmt, auto_eq_assert, auto_hash, auto_partial_eq,
-    reflect_fmt,
+    ReflectValue, auto_clone, auto_copy, auto_debug_fmt, auto_eq_assert, auto_hash, auto_partial_eq, reflect_fmt,
 };
 
 /// Compare fields of the same type in declaration order using each field's `PartialEq`.
@@ -228,11 +226,10 @@ pub use blaze_data::reflect::{FieldDesc, FieldDesc as FieldInfo, ReflectType, Ty
 pub use blaze_comptime::impl_for;
 pub use blaze_comptime::types as meta;
 pub use blaze_comptime::types::{
-    ComptimeType, ComptimeTypeArena, FieldDesc as StructFieldDesc, FieldVis, IdentError, PrimType,
-    SourceStructEntry, StructDesc, StructRepr, SynthesizedField, SynthesizedStructEntry,
-    SynthesizedStructKey, Type, TypeExprKind, TypeKey, TypeSynthesisError, diff_fn_key, is_rust_keyword,
-    partial_fn_key, soa_columns_fn_key, synthesize_diff, synthesize_mapped_fields,
-    synthesize_partial, synthesize_soa_columns, validate_ident,
+    ComptimeType, ComptimeTypeArena, FieldDesc as StructFieldDesc, FieldVis, IdentError, PrimType, SourceStructEntry,
+    StructDesc, StructRepr, SynthesizedField, SynthesizedStructEntry, SynthesizedStructKey, Type, TypeExprKind,
+    TypeKey, TypeSynthesisError, diff_fn_key, is_rust_keyword, partial_fn_key, soa_columns_fn_key, synthesize_diff,
+    synthesize_mapped_fields, synthesize_partial, synthesize_soa_columns, validate_ident,
 };
 
 /// Zero-sized compile-time field iterable marker returned by [`fields_of`].
@@ -285,8 +282,7 @@ pub const fn type_schema_hash<T: 'static>() -> [u8; 32] {
 pub const fn type_schema_hash_u128<T: 'static>() -> u128 {
     let d = type_schema_hash::<T>();
     u128::from_le_bytes([
-        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
-        d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15],
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15],
     ])
 }
 
@@ -354,10 +350,7 @@ const fn next_separated_byte(
             };
             let boundary = p != b'_'
                 && p != b'-'
-                && (is_ascii_lower(p)
-                    || is_ascii_digit(p)
-                    || p >= 0x80
-                    || (is_ascii_upper(p) && is_ascii_lower(next)));
+                && (is_ascii_lower(p) || is_ascii_digit(p) || p >= 0x80 || (is_ascii_upper(p) && is_ascii_lower(next)));
             if boundary {
                 return Some((sep, rest, prev, true));
             }
@@ -480,8 +473,8 @@ pub const fn has_unique_screaming_variants<E: ?Sized>() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        FieldDesc, FieldInfo, FieldsOf, TypeReflect, TypeTag, ascii_lower_eq, fields_of, kebab_eq,
-        screaming_eq, snake_eq,
+        FieldDesc, FieldInfo, FieldsOf, TypeReflect, TypeTag, ascii_lower_eq, fields_of, kebab_eq, screaming_eq,
+        snake_eq,
     };
 
     #[test]
@@ -510,8 +503,8 @@ mod tests {
     fn type_schema_hash_u128_matches_low_16_bytes_of_type_schema_hash() {
         let full = super::type_schema_hash::<u64>();
         let low = u128::from_le_bytes([
-            full[0], full[1], full[2], full[3], full[4], full[5], full[6], full[7],
-            full[8], full[9], full[10], full[11], full[12], full[13], full[14], full[15],
+            full[0], full[1], full[2], full[3], full[4], full[5], full[6], full[7], full[8], full[9], full[10],
+            full[11], full[12], full[13], full[14], full[15],
         ]);
         assert_eq!(super::type_schema_hash_u128::<u64>(), low);
     }

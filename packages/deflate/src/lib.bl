@@ -32,7 +32,6 @@
 #![forbid(unsafe_code)]
 
 mod checksum;
-pub mod simd;
 mod deflate;
 mod error;
 mod gzip;
@@ -40,6 +39,7 @@ mod huffman;
 mod inflate;
 mod plan;
 mod plant;
+pub mod simd;
 mod tables;
 mod zlib;
 
@@ -54,9 +54,7 @@ pub use checksum::{Adler32, Crc32, adler32, crc32};
 pub use deflate::{Deflate, DeflateError, Level, PlantedDeflate};
 pub use error::{Error, Format, Tree, Why};
 pub use gzip::{GzipDecoder, GzipEncoder, PlantedGzipDecoder};
-pub use inflate::{
-    Fed, Inflate, InflateInto, Limits, MAX_RATIO, PlantedInflate, PlantedInflateInto, RATIO_SLACK,
-};
+pub use inflate::{Fed, Inflate, InflateInto, Limits, MAX_RATIO, PlantedInflate, PlantedInflateInto, RATIO_SLACK};
 pub use plant::DeflatePlant;
 pub use zlib::{ZlibDecoder, ZlibEncoder, ZlibInto};
 

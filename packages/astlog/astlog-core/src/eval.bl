@@ -4,9 +4,9 @@
 //! column per `@capture`) when the source is made; the engine joins them. Every value is a syntax
 //! node or a piece of text derived from one, so the universe is finite and evaluation terminates.
 
-use std::alloc::Global;
 use core::cell::Cell;
 use core::ops::{ControlFlow, Range};
+use std::alloc::Global;
 use std::borrow::Cow;
 
 use ast_merge_langs::Lang;
@@ -103,9 +103,7 @@ impl<'a> TreeFacts<'a> {
     /// kind as `node` (the previous definition/clause), so only the annotation block directly
     /// above `node` (comments and `@...` attributes) is searched. Bounded to that block, not the
     /// whole file.
-    fn attached_has_descendant(
-        &self, node: NodeRef, kind: &str, text: &str, line: usize,
-    ) -> Result<bool, Error> {
+    fn attached_has_descendant(&self, node: NodeRef, kind: &str, text: &str, line: usize) -> Result<bool, Error> {
         let Some((file, current, _)) = self.corpus.lookup(node) else {
             return Ok(false);
         };
@@ -127,9 +125,7 @@ impl<'a> TreeFacts<'a> {
             if info.kind == node_kind {
                 break; // previous same-kind sibling: the annotation block ends here
             }
-            if info.named
-                && self.has_descendant(NodeRef { file: node.file, node: index }, kind, text, line)?
-            {
+            if info.named && self.has_descendant(NodeRef { file: node.file, node: index }, kind, text, line)? {
                 return Ok(true);
             }
         }
@@ -139,9 +135,7 @@ impl<'a> TreeFacts<'a> {
     /// Whether `root` has a strict descendant with this kind and exact source text. Bounded to
     /// `root`'s subtree: in the preorder node table the strict descendants are the contiguous
     /// nodes after `root` whose start is within `root`'s byte span.
-    fn has_descendant(
-        &self, root: NodeRef, kind: &str, text: &str, line: usize,
-    ) -> Result<bool, Error> {
+    fn has_descendant(&self, root: NodeRef, kind: &str, text: &str, line: usize) -> Result<bool, Error> {
         let Some((file, current, _)) = self.corpus.lookup(root) else {
             return Ok(false);
         };
@@ -176,10 +170,8 @@ impl Facts for TreeFacts<'_> {
             Atom::Match(m) => {
                 self.budget.spend(line, m.query.len())?;
                 let key = MatchKey { lang: m.lang, query: &m.query };
-                let rows = self.matches.get(&key).ok_or_else(|| {
-                    Error::Internal {
-                        what: format!("match query at line {line} was not materialized"),
-                    }
+                let rows = self.matches.get(&key).ok_or_else(|| Error::Internal {
+                    what: format!("match query at line {line} was not materialized"),
                 })?;
                 self.budget.spend(line, rows.len().saturating_mul(inputs.len().max(1)))?;
                 for row in rows {
@@ -194,13 +186,8 @@ impl Facts for TreeFacts<'_> {
             }
             Atom::NoDescendant | Atom::AttachedSibling => {
                 let [Some(Value::Node(node)), Some(kind), Some(text)] = inputs else {
-                    let what =
-                        inputs.first().and_then(Option::as_ref).map_or("unbound", Value::what);
-                    let name = if matches!(atom, Atom::NoDescendant) {
-                        "no-descendant"
-                    } else {
-                        "attached-sibling"
-                    };
+                    let what = inputs.first().and_then(Option::as_ref).map_or("unbound", Value::what);
+                    let name = if matches!(atom, Atom::NoDescendant) { "no-descendant" } else { "attached-sibling" };
                     let arg = "the first argument";
                     return Err(SourceError::NotNode { line, name, arg, what }.into());
                 };
@@ -254,13 +241,17 @@ fn materialize(
 ) -> Result<Vec<Row<NodeRef>>, Error> {
     check_query(&m.query, line)?;
     let language = m.lang.to_tree_sitter();
-    let query = tree_sitter::Query::new(&language, &m.query)
-        .map_err(|source| SourceError::Query { line, source })?;
-    let columns = query.capture_names().iter().map(|name| {
-        m.captures.iter().position(|c| c.as_str() == *name).ok_or_else(|| Error::Internal {
-            what: format!("capture `{name}` at rules:{line} is not a column"),
+    let query = tree_sitter::Query::new(&language, &m.query).map_err(|source| SourceError::Query { line, source })?;
+    let columns = query
+        .capture_names()
+        .iter()
+        .map(|name| {
+            m.captures
+                .iter()
+                .position(|c| c.as_str() == *name)
+                .ok_or_else(|| Error::Internal { what: format!("capture `{name}` at rules:{line} is not a column") })
         })
-    }).collect::<Result<Vec<_>, Error>>()?;
+        .collect::<Result<Vec<_>, Error>>()?;
     let mut rows = Vec::new();
     for (file_index, file) in corpus.files.iter().enumerate() {
         budget.spend(line, 1)?;
@@ -271,21 +262,18 @@ fn materialize(
         // the initial batch even if there are no matches or callbacks.
         budget.spend(line, 100)?;
         let mut cancelled = None;
-        let mut progress = |_: &tree_sitter::QueryCursorState| {
-            match budget.spend(line, 100) {
-                Ok(()) => ControlFlow::Continue(()),
-                Err(error) => {
-                    cancelled = Some(error);
-                    ControlFlow::Break(())
-                }
+        let mut progress = |_: &tree_sitter::QueryCursorState| match budget.spend(line, 100) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(error) => {
+                cancelled = Some(error);
+                ControlFlow::Break(())
             }
         };
         const MAX_MATCHES: u16 = 256;
         let mut cursor = tree_sitter::QueryCursor::new();
         cursor.set_match_limit(u32::from(MAX_MATCHES));
         let options = tree_sitter::QueryCursorOptions::new().progress_callback(&mut progress);
-        let mut matches =
-            cursor.matches_with_options(&query, file.root(), file.text.as_bytes(), options);
+        let mut matches = cursor.matches_with_options(&query, file.root(), file.text.as_bytes(), options);
         while let Some(found) = matches.next() {
             if rows.len() >= remaining {
                 return Err(Error::TooManySourceRows { line, cap: astlog_engine::MAX_ROWS });
@@ -295,12 +283,10 @@ fn materialize(
             let mut row: Vec<Option<Value>> = vec![None; m.captures.len()];
             for capture in found.captures {
                 let Ok(index) = usize::try_from(capture.index) else {
-                    return Err(SourceError::CaptureIndex { line, index: capture.index })
-                        .map_err(Into::into);
+                    return Err(SourceError::CaptureIndex { line, index: capture.index }).map_err(Into::into);
                 };
                 let Some(&column) = columns.get(index) else {
-                    return Err(SourceError::CaptureIndex { line, index: capture.index })
-                        .map_err(Into::into);
+                    return Err(SourceError::CaptureIndex { line, index: capture.index }).map_err(Into::into);
                 };
                 // A quantified capture contributes its first node per match.
                 let slot = row.get_mut(column).ok_or_else(|| Error::Internal {
@@ -309,10 +295,8 @@ fn materialize(
                 if slot.is_some() {
                     continue;
                 }
-                let node = file.node_index(capture.node.id()).ok_or_else(|| {
-                    Error::Internal {
-                        what: format!("query capture column {column} missing from the node table"),
-                    }
+                let node = file.node_index(capture.node.id()).ok_or_else(|| Error::Internal {
+                    what: format!("query capture column {column} missing from the node table"),
                 })?;
                 *slot = Some(Value::Node(NodeRef { file: file_index, node }));
             }
@@ -321,13 +305,11 @@ fn materialize(
                 .zip(&m.captures)
                 .map(|(value, capture)| {
                     value.ok_or_else(|| {
-                        Error::from(
-                            SourceError::CaptureAbsent {
-                                line,
-                                capture: capture.clone(),
-                                path: file.path.clone(),
-                            },
-                        )
+                        Error::from(SourceError::CaptureAbsent {
+                            line,
+                            capture: capture.clone(),
+                            path: file.path.clone(),
+                        })
                     })
                 })
                 .collect::<Result<Row<NodeRef>, Error>>()?;
@@ -338,9 +320,7 @@ fn materialize(
             let Error::Limit { line, resource, cap } = error else {
                 return Err(error);
             };
-            return Err(SourceError::QueryLimit {
-                line, path: file.path.clone(), resource, cap,
-            }.into());
+            return Err(SourceError::QueryLimit { line, path: file.path.clone(), resource, cap }.into());
         }
         // Tree-sitter can discard unfinished matches and still return a partial result.
         if cursor.did_exceed_match_limit() {
@@ -349,7 +329,8 @@ fn materialize(
                 path: file.path.clone(),
                 resource: "tree-sitter match",
                 cap: usize::from(MAX_MATCHES),
-            }.into());
+            }
+            .into());
         }
     }
     Ok(rows)
@@ -392,9 +373,7 @@ fn check_query(query: &str, line: usize) -> Result<(), Error> {
             '?' | '+' | '*' => {
                 quantifiers += 1;
                 if quantifiers > 8 {
-                    return Err(Error::Dsl {
-                        line, message: "tree-sitter query exceeds 8 quantifiers".to_owned(),
-                    });
+                    return Err(Error::Dsl { line, message: "tree-sitter query exceeds 8 quantifiers".to_owned() });
                 }
             }
             '(' | '[' => {
@@ -410,9 +389,10 @@ fn check_query(query: &str, line: usize) -> Result<(), Error> {
             // A bare wildcard completes the field just like a quoted token.
             // Keep counting prefixes for identifiers such as "_field:".
             '_' if previous == Some(':')
-                && !chars.as_str().starts_with(|c: char| {
-                    c.is_alphanumeric() || matches!(c, '_' | '-' | '.')
-                }) => depth = base,
+                && !chars.as_str().starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.')) =>
+            {
+                depth = base
+            }
             '"' => {
                 in_string = true;
                 depth = base;
@@ -421,10 +401,7 @@ fn check_query(query: &str, line: usize) -> Result<(), Error> {
             _ => {}
         }
         if depth > MAX_DEPTH {
-            return Err(Error::Dsl {
-                line,
-                message: format!("tree-sitter query nesting exceeds {MAX_DEPTH}"),
-            });
+            return Err(Error::Dsl { line, message: format!("tree-sitter query nesting exceeds {MAX_DEPTH}") });
         }
         previous = Some(c);
     }
@@ -451,14 +428,8 @@ mod tests {
         assert!(budget.row(1, QueryBudget::CELLS - 6).is_ok());
         assert!(budget.row(1, 3).is_ok());
         assert!(budget.row(1, 0).is_ok());
-        assert!(matches!(
-            budget.row(2, 0),
-            Err(Error::Limit { line: 2, cap: QueryBudget::CELLS, .. })
-        ));
+        assert!(matches!(budget.row(2, 0), Err(Error::Limit { line: 2, cap: QueryBudget::CELLS, .. })));
         assert!(budget.spend(1, QueryBudget::STEPS).is_ok());
-        assert!(matches!(
-            budget.spend(3, 1),
-            Err(Error::Limit { line: 3, cap: QueryBudget::STEPS, .. })
-        ));
+        assert!(matches!(budget.spend(3, 1), Err(Error::Limit { line: 3, cap: QueryBudget::STEPS, .. })));
     }
 }

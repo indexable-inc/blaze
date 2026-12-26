@@ -139,8 +139,8 @@ type Parser<'p>(
 type Parsed<T> = Result<T, SyntaxError>;
 
 const SIGNS: &[&str] = &[
-    "?//", "//=", "|=", "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "//", "..", "|", ",", "(", ")", "[", "]", "{", "}", ":",
-    ";", "=", "<", ">", "+", "-", "*", "/", "%", "?", ".", "$",
+    "?//", "//=", "|=", "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "//", "..", "|", ",", "(", ")", "[", "]",
+    "{", "}", ":", ";", "=", "<", ">", "+", "-", "*", "/", "%", "?", ".", "$",
 ];
 
 /// The whole of `text` as a filter. Definitions with no filter after them are followed by `.`.
@@ -226,8 +226,15 @@ impl<'p> Parser<'p> {
             let mut end = from;
             while let Some(&byte) = bytes.get(end) {
                 let more = byte.is_ascii_alphanumeric() || byte == b'_';
-                let path = rest[end - at..].starts_with("::") && bytes.get(end + 2).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_');
-                if path { end += 2 } else if more { end += 1 } else { break }
+                let path = rest[end - at..].starts_with("::")
+                    && bytes.get(end + 2).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_');
+                if path {
+                    end += 2
+                } else if more {
+                    end += 1
+                } else {
+                    break
+                }
             }
             end
         };
@@ -252,16 +259,22 @@ impl<'p> Parser<'p> {
             (Token::Word(text[at..end].to_string()), end)
         } else if first.is_ascii_digit() || first == b'.' && digit(at + 1) {
             let mut end = at;
-            while digit(end) { end += 1; }
+            while digit(end) {
+                end += 1;
+            }
             if bytes.get(end) == Some(&b'.') {
                 end += 1;
-                while digit(end) { end += 1; }
+                while digit(end) {
+                    end += 1;
+                }
             }
             if matches!(bytes.get(end), Some(b'e' | b'E')) {
                 let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
                 if digit(end + 1 + sign) {
                     end += 1 + sign;
-                    while digit(end) { end += 1; }
+                    while digit(end) {
+                        end += 1;
+                    }
                 }
             }
             (Token::Number(text[at..end].to_string()), end)
@@ -331,7 +344,13 @@ impl<'p> Parser<'p> {
                         values.push(move name);
                         self.advance();
                     }
-                    Token::Sign(_) | Token::Field(_) | Token::Number(_) | Token::Format(_) | Token::Quote | Token::End | Token::Bad(_) => return Err(self.unexpected("IDENT or BINDING")),
+                    Token::Sign(_)
+                    | Token::Field(_)
+                    | Token::Number(_)
+                    | Token::Format(_)
+                    | Token::Quote
+                    | Token::End
+                    | Token::Bad(_) => return Err(self.unexpected("IDENT or BINDING")),
                 }
                 if !self.eat(";") {
                     break;
@@ -454,7 +473,13 @@ impl<'p> Parser<'p> {
     fn sum(mut self) -> Parsed<Ast> {
         let mut left = self.product()?;
         loop {
-            let op = if self.is("+") { Op::Add } else if self.is("-") { Op::Sub } else { return Ok(left) };
+            let op = if self.is("+") {
+                Op::Add
+            } else if self.is("-") {
+                Op::Sub
+            } else {
+                return Ok(left)
+            };
             self.advance();
             let right = self.product()?;
             left = Ast::Binary { op, left: boxed(move left), right: boxed(move right) };
@@ -464,7 +489,15 @@ impl<'p> Parser<'p> {
     fn product(mut self) -> Parsed<Ast> {
         let mut left = self.unary()?;
         loop {
-            let op = if self.is("*") { Op::Mul } else if self.is("/") { Op::Div } else if self.is("%") { Op::Mod } else { return Ok(left) };
+            let op = if self.is("*") {
+                Op::Mul
+            } else if self.is("/") {
+                Op::Div
+            } else if self.is("%") {
+                Op::Mod
+            } else {
+                return Ok(left)
+            };
             self.advance();
             let right = self.unary()?;
             left = Ast::Binary { op, left: boxed(move left), right: boxed(move right) };
@@ -528,7 +561,9 @@ impl<'p> Parser<'p> {
                     self.need(")")?;
                     (key, None)
                 }
-                Token::Sign(_) | Token::Field(_) | Token::Number(_) | Token::Format(_) | Token::End | Token::Bad(_) => return Err(self.unexpected("")),
+                Token::Sign(_) | Token::Field(_) | Token::Number(_) | Token::Format(_) | Token::End | Token::Bad(_) => {
+                    return Err(self.unexpected(""))
+                }
             };
             let below = if name.is_none() || self.is(":") {
                 self.need(":")?;
@@ -699,7 +734,12 @@ impl<'p> Parser<'p> {
                 self.need(";")?;
                 let update = self.pipe()?;
                 self.need(")")?;
-                Ok(Ast::Reduce { source: boxed(move source), pattern, init: boxed(move init), update: boxed(move update) })
+                Ok(Ast::Reduce {
+                    source: boxed(move source),
+                    pattern,
+                    init: boxed(move init),
+                    update: boxed(move update),
+                })
             }
             "foreach" => {
                 self.advance();
@@ -712,7 +752,13 @@ impl<'p> Parser<'p> {
                 let update = self.pipe()?;
                 let extract = if self.eat(";") { Some(boxed(self.pipe()?)) } else { None };
                 self.need(")")?;
-                Ok(Ast::Foreach { source: boxed(move source), pattern, init: boxed(move init), update: boxed(move update), extract })
+                Ok(Ast::Foreach {
+                    source: boxed(move source),
+                    pattern,
+                    init: boxed(move init),
+                    update: boxed(move update),
+                    extract,
+                })
             }
             "break" => {
                 self.advance();
@@ -746,7 +792,11 @@ impl<'p> Parser<'p> {
         let then = self.pipe()?;
         let other = if self.is_word("elif") {
             self.advance();
-            return Ok(Ast::If { cond: boxed(move cond), then: boxed(move then), other: Some(boxed(self.rest_of_if()?)) });
+            return Ok(Ast::If {
+                cond: boxed(move cond),
+                then: boxed(move then),
+                other: Some(boxed(self.rest_of_if()?)),
+            });
         } else if self.is_word("else") {
             self.advance();
             Some(boxed(self.pipe()?))
@@ -863,7 +913,11 @@ impl<'p> Parser<'p> {
                 at = self.end;
                 continue;
             }
-            let (ch, end) = crate::read::escape(self.text, at).ok_or_else(|| SyntaxError { what: "Invalid escape".to_string(), start: at, end: at + 2 })?;
+            let (ch, end) = crate::read::escape(self.text, at).ok_or_else(|| SyntaxError {
+                what: "Invalid escape".to_string(),
+                start: at,
+                end: at + 2,
+            })?;
             plain.push(ch);
             at = end;
         }
@@ -882,7 +936,23 @@ impl<'p> Parser<'p> {
 fn is_keyword(word: &str) -> bool {
     matches!(
         word,
-        "def" | "if" | "then" | "elif" | "else" | "end" | "as" | "reduce" | "foreach" | "try" | "catch" | "label" | "import" | "include" | "and" | "or" | "__loc__"
+        "def"
+            | "if"
+            | "then"
+            | "elif"
+            | "else"
+            | "end"
+            | "as"
+            | "reduce"
+            | "foreach"
+            | "try"
+            | "catch"
+            | "label"
+            | "import"
+            | "include"
+            | "and"
+            | "or"
+            | "__loc__"
     )
 }
 
@@ -903,7 +973,14 @@ fn forgiven(move term: Ast) -> Ast {
     let (of, step) = if let Ast::Index { of, key } = move term {
         (of, Ast::Index { of: boxed(Ast::Dot), key: fixed(move key, "?key") })
     } else if let Ast::Slice { of, from, to } = move term {
-        (of, Ast::Slice { of: boxed(Ast::Dot), from: from.map(|key| fixed(move key, "?from")), to: to.map(|key| fixed(move key, "?to")) })
+        (
+            of,
+            Ast::Slice {
+                of: boxed(Ast::Dot),
+                from: from.map(|key| fixed(move key, "?from")),
+                to: to.map(|key| fixed(move key, "?to")),
+            },
+        )
     } else if let Ast::Each(of) = move term {
         (of, Ast::Each(boxed(Ast::Dot)))
     } else {

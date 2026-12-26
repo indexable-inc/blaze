@@ -1,12 +1,10 @@
 //! Input encoding through the public API.
 
 use super::focus::{self, FocusEvent, FocusOpts};
-use super::key::{
-    self, Action, EncodeOpts, Key, KeyEvent, KittyFlags, Mods, OptionAsAlt, Platform,
-};
+use super::key::{self, Action, EncodeOpts, Key, KeyEvent, KittyFlags, Mods, OptionAsAlt, Platform};
 use super::mouse::{
-    self, Cell, MouseAction, MouseButton, MouseEvent, MouseEvents, MouseFormat, MouseOpts, Padding,
-    Pixels, Size, SurfacePos,
+    self, Cell, MouseAction, MouseButton, MouseEvent, MouseEvents, MouseFormat, MouseOpts, Padding, Pixels, Size,
+    SurfacePos,
 };
 use super::paste::{self, PasteOpts};
 use alloc::vec::Vec;
@@ -93,9 +91,7 @@ fn inv10_kitty_modifier_bits() {
 #[test]
 fn inv10_legacy_arrows() {
     let app = EncodeOpts { cursor_key_application: true, ..opts() };
-    for (key, f) in
-        [(Key::ArrowUp, 'A'), (Key::ArrowDown, 'B'), (Key::ArrowRight, 'C'), (Key::ArrowLeft, 'D')]
-    {
+    for (key, f) in [(Key::ArrowUp, 'A'), (Key::ArrowDown, 'B'), (Key::ArrowRight, 'C'), (Key::ArrowLeft, 'D')] {
         is(k(key, Mods::NONE), opts(), &alloc::format!("\x1b[{f}"));
         is(k(key, Mods::NONE), app, &alloc::format!("\x1bO{f}"));
         is(k(key, S), opts(), &alloc::format!("\x1b[1;2{f}"));
@@ -332,11 +328,7 @@ fn inv10_alt_char() {
 // modifier, or shift+space.
 #[test]
 fn inv10_modify_other_keys_2() {
-    let mok2 = EncodeOpts {
-        modify_other_keys_state_2: true,
-        macos_option_as_alt: OptionAsAlt::True,
-        ..opts()
-    };
+    let mok2 = EncodeOpts { modify_other_keys_state_2: true, macos_option_as_alt: OptionAsAlt::True, ..opts() };
     // 0x40–0x7F with shift only.
     is(text(Key::KeyA, S, "A"), mok2, "\x1b[27;2;65~");
     // A non-shift modifier on any code point.
@@ -480,8 +472,7 @@ fn inv10_kitty_report_all() {
 // "Kitty, flag 16": associated text, not with ctrl/super/alt (but macOS option), not on release.
 #[test]
 fn inv10_kitty_report_associated() {
-    let o =
-        kitty(KittyFlags::DISAMBIGUATE | KittyFlags::REPORT_ALL | KittyFlags::REPORT_ASSOCIATED);
+    let o = kitty(KittyFlags::DISAMBIGUATE | KittyFlags::REPORT_ALL | KittyFlags::REPORT_ASSOCIATED);
     let e = |mods, t| KeyEvent { unshifted_codepoint: Some('a'), ..text(Key::KeyA, mods, t) };
     is(e(Mods::NONE, "a"), o, "\x1b[97;;97u");
     is(e(S, "A"), o, "\x1b[97;2;65u");
@@ -531,10 +522,7 @@ const L: Option<MouseButton> = Some(MouseButton::Left);
 fn inv10_mouse_x10_format() {
     let o = mo(MouseEvents::Normal, MouseFormat::X10);
     assert_eq!(menc(&me(L, MouseAction::Press, Mods::NONE, 9.0, 4.0), &o), b"\x1b[M\x20\x2a\x25");
-    assert_eq!(
-        menc(&me(L, MouseAction::Press, Mods::NONE, 222.0, 222.0), &o),
-        b"\x1b[M\x20\xff\xff"
-    );
+    assert_eq!(menc(&me(L, MouseAction::Press, Mods::NONE, 222.0, 222.0), &o), b"\x1b[M\x20\xff\xff");
     assert_eq!(menc(&me(L, MouseAction::Press, Mods::NONE, 0.0, 223.0), &o), b"");
 }
 
@@ -544,10 +532,7 @@ fn inv10_mouse_utf8() {
     let o = mo(MouseEvents::Normal, MouseFormat::Utf8);
     assert_eq!(menc(&me(L, MouseAction::Press, Mods::NONE, 9.0, 4.0), &o), b"\x1b[M\x20\x2a\x25");
     // 167 + 33 = U+00C8, two bytes; 0 + 33 = `!`.
-    assert_eq!(
-        menc(&me(L, MouseAction::Press, Mods::NONE, 167.0, 0.0), &o),
-        b"\x1b[M\x20\xc3\x88!"
-    );
+    assert_eq!(menc(&me(L, MouseAction::Press, Mods::NONE, 167.0, 0.0), &o), b"\x1b[M\x20\xc3\x88!");
 }
 
 // "Mouse SGR (1006)": `CSI < b;x;y M` / `m` on release.
@@ -556,24 +541,15 @@ fn inv10_mouse_sgr() {
     let o = mo(MouseEvents::Normal, MouseFormat::Sgr);
     assert_eq!(menc(&me(L, MouseAction::Press, Mods::NONE, 9.0, 4.0), &o), b"\x1b[<0;10;5M");
     assert_eq!(menc(&me(L, MouseAction::Release, Mods::NONE, 9.0, 4.0), &o), b"\x1b[<0;10;5m");
-    assert_eq!(
-        menc(&me(L, MouseAction::Press, Mods::NONE, 999.0, 999.0), &o),
-        b"\x1b[<0;1000;1000M"
-    );
+    assert_eq!(menc(&me(L, MouseAction::Press, Mods::NONE, 999.0, 999.0), &o), b"\x1b[<0;1000;1000M");
 }
 
 // "Mouse urxvt (1015)": `CSI 32+b;x;y M`.
 #[test]
 fn inv10_mouse_urxvt() {
     let o = mo(MouseEvents::Normal, MouseFormat::Urxvt);
-    assert_eq!(
-        menc(&me(Some(MouseButton::Middle), MouseAction::Press, Mods::NONE, 9.0, 4.0), &o),
-        b"\x1b[33;10;5M"
-    );
-    assert_eq!(
-        menc(&me(Some(MouseButton::Middle), MouseAction::Release, Mods::NONE, 9.0, 4.0), &o),
-        b"\x1b[35;10;5M"
-    );
+    assert_eq!(menc(&me(Some(MouseButton::Middle), MouseAction::Press, Mods::NONE, 9.0, 4.0), &o), b"\x1b[33;10;5M");
+    assert_eq!(menc(&me(Some(MouseButton::Middle), MouseAction::Release, Mods::NONE, 9.0, 4.0), &o), b"\x1b[35;10;5M");
 }
 
 // "Mouse SGR-pixels (1016)": SGR with pixel coordinates, rounded, may be negative or outside.
@@ -585,10 +561,7 @@ fn inv10_mouse_sgr_pixels() {
     // Above-left of the grid: negative.
     assert_eq!(menc(&me(L, MouseAction::Press, Mods::NONE, 2.0, 3.0), &o), b"\x1b[<0;-8;-7M");
     // Outside the surface while dragging.
-    assert_eq!(
-        menc(&me(L, MouseAction::Motion, Mods::NONE, 1500.0, -20.0), &o),
-        b"\x1b[<32;1490;-30M"
-    );
+    assert_eq!(menc(&me(L, MouseAction::Motion, Mods::NONE, 1500.0, -20.0), &o), b"\x1b[<32;1490;-30M");
 }
 
 // "Mouse button codes": L 0, M 1, R 2, wheel 4–7 → 64–67, 8/9 → 128/129; shift +4, alt +8,
@@ -614,10 +587,7 @@ fn inv10_mouse_button_codes() {
         );
     }
     for (m, add) in [(S, 4), (A, 8), (C, 16), (S | A | C, 28)] {
-        assert_eq!(
-            menc(&me(L, MouseAction::Press, m, 0.0, 0.0), &o),
-            alloc::format!("\x1b[<{add};1;1M").as_bytes()
-        );
+        assert_eq!(menc(&me(L, MouseAction::Press, m, 0.0, 0.0), &o), alloc::format!("\x1b[<{add};1;1M").as_bytes());
     }
     assert_eq!(menc(&me(L, MouseAction::Motion, S, 0.0, 0.0), &o), b"\x1b[<36;1;1M");
     assert_eq!(menc(&me(None, MouseAction::Motion, Mods::NONE, 0.0, 0.0), &o), b"\x1b[<35;1;1M");
@@ -627,14 +597,8 @@ fn inv10_mouse_button_codes() {
         b"\x1b[M\x23!!"
     );
     let x10 = mo(MouseEvents::X10, MouseFormat::Sgr);
-    assert_eq!(
-        menc(&me(Some(MouseButton::Right), MouseAction::Press, C | S, 0.0, 0.0), &x10),
-        b"\x1b[<2;1;1M"
-    );
-    assert_eq!(
-        menc(&me(Some(MouseButton::Four), MouseAction::Press, Mods::NONE, 0.0, 0.0), &x10),
-        b""
-    );
+    assert_eq!(menc(&me(Some(MouseButton::Right), MouseAction::Press, C | S, 0.0, 0.0), &x10), b"\x1b[<2;1;1M");
+    assert_eq!(menc(&me(Some(MouseButton::Four), MouseAction::Press, Mods::NONE, 0.0, 0.0), &x10), b"");
 }
 
 // "Mouse event modes": 1000 no motion, 1002 motion with a button held, 1003 all; motion only on
@@ -655,9 +619,7 @@ fn inv10_mouse_event_modes() {
     let mut last: Option<Cell> = None;
     let mut buf = [0u8; mouse::MAX_LEN];
     let step = |x: f32, last: &mut Option<Cell>, buf: &mut [u8; mouse::MAX_LEN], o: &MouseOpts| {
-        mouse::encode(&me(L, MouseAction::Motion, Mods::NONE, x, 3.0), o, Some(last), buf)
-            .unwrap()
-            .to_vec()
+        mouse::encode(&me(L, MouseAction::Motion, Mods::NONE, x, 3.0), o, Some(last), buf).unwrap().to_vec()
     };
     assert_eq!(step(3.2, &mut last, &mut buf, &o), b"\x1b[<32;4;4M");
     assert_eq!(step(3.7, &mut last, &mut buf, &o), b"");
@@ -667,10 +629,7 @@ fn inv10_mouse_event_modes() {
 
     // Outside the viewport.
     let mut out = mo(MouseEvents::Normal, MouseFormat::Sgr);
-    assert_eq!(
-        menc(&me(L, MouseAction::Release, Mods::NONE, -5.0, 2000.0), &out),
-        b"\x1b[<0;1;1000m"
-    );
+    assert_eq!(menc(&me(L, MouseAction::Release, Mods::NONE, -5.0, 2000.0), &out), b"\x1b[<0;1;1000m");
     assert_eq!(menc(&me(L, MouseAction::Press, Mods::NONE, -5.0, 2.0), &out), b"");
     out.event = MouseEvents::Button;
     assert_eq!(menc(&me(L, MouseAction::Motion, Mods::NONE, -5.0, 2.0), &out), b"\x1b[<32;1;3M");

@@ -46,12 +46,7 @@ pub enum ListTactic {
 }
 
 impl ConfigEnum for ListTactic {
-    const INPUTS: &'static [Self] = &[
-        Self::Vertical,
-        Self::Horizontal,
-        Self::HorizontalVertical,
-        Self::Mixed,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Vertical, Self::Horizontal, Self::HorizontalVertical, Self::Mixed];
     const HINT: &'static str = "[Vertical|Horizontal|HorizontalVertical|LimitedHorizontalVertical|Mixed]";
 
     fn spelling(self) -> &'static str {
@@ -75,9 +70,7 @@ impl FromStr for ListTactic {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Vertical` `Horizontal` `HorizontalVertical` `Mixed`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Vertical` `Horizontal` `HorizontalVertical` `Mixed`")
     }
 }
 
@@ -89,11 +82,7 @@ pub enum SeparatorTactic {
 }
 
 impl ConfigEnum for SeparatorTactic {
-    const INPUTS: &'static [Self] = &[
-        Self::Always,
-        Self::Never,
-        Self::Vertical,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Always, Self::Never, Self::Vertical];
     const HINT: &'static str = "[Always|Never|Vertical]";
 
     fn spelling(self) -> &'static str {
@@ -115,19 +104,13 @@ impl FromStr for SeparatorTactic {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Always` `Never` `Vertical`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Always` `Never` `Vertical`")
     }
 }
 
 impl SeparatorTactic {
     pub fn from_bool(b: bool) -> SeparatorTactic {
-        if b {
-            SeparatorTactic::Always
-        } else {
-            SeparatorTactic::Never
-        }
+        if b { SeparatorTactic::Always } else { SeparatorTactic::Never }
     }
 }
 
@@ -139,10 +122,7 @@ pub enum SeparatorPlace {
 }
 
 impl ConfigEnum for SeparatorPlace {
-    const INPUTS: &'static [Self] = &[
-        Self::Front,
-        Self::Back,
-    ];
+    const INPUTS: &'static [Self] = &[Self::Front, Self::Back];
     const HINT: &'static str = "[Front|Back]";
 
     fn spelling(self) -> &'static str {
@@ -163,9 +143,7 @@ impl FromStr for SeparatorPlace {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Self::parse(text).ok_or(
-            "Bad variant, expected one of: `Front` `Back`",
-        )
+        Self::parse(text).ok_or("Bad variant, expected one of: `Front` `Back`")
     }
 }
 
@@ -178,21 +156,11 @@ impl SeparatorPlace {
         self == SeparatorPlace::Back
     }
 
-    pub fn from_tactic(
-        default: SeparatorPlace,
-        tactic: DefinitiveListTactic,
-        sep: &str,
-    ) -> SeparatorPlace {
+    pub fn from_tactic(default: SeparatorPlace, tactic: DefinitiveListTactic, sep: &str) -> SeparatorPlace {
         match tactic {
             DefinitiveListTactic::Vertical => default,
-            DefinitiveListTactic::Horizontal
-            | DefinitiveListTactic::Mixed
-            | DefinitiveListTactic::SpecialMacro(_) => {
-                if sep == "," {
-                    SeparatorPlace::Back
-                } else {
-                    default
-                }
+            DefinitiveListTactic::Horizontal | DefinitiveListTactic::Mixed | DefinitiveListTactic::SpecialMacro(_) => {
+                if sep == "," { SeparatorPlace::Back } else { default }
             }
         }
     }

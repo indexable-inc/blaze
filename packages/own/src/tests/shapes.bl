@@ -77,12 +77,14 @@ fn shared_segs_readers_see_a_growing_prefix() -> Result<(), Broke> {
                     while seen < total {
                         let len = segs.len();
                         if len < seen {
-                            *wrong.lock().unwrap_or_else(PoisonError::into_inner) = Some(format!("the length fell from {seen} to {len}"));
+                            *wrong.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some(format!("the length fell from {seen} to {len}"));
                             return;
                         }
                         for i in seen..len {
                             if segs.get(i).copied() != Some(u64::try_from(i).unwrap() * 3) {
-                                *wrong.lock().unwrap_or_else(PoisonError::into_inner) = Some(format!("index {i} read wrong"));
+                                *wrong.lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(format!("index {i} read wrong"));
                                 return;
                             }
                         }
@@ -93,7 +95,8 @@ fn shared_segs_readers_see_a_growing_prefix() -> Result<(), Broke> {
             }
             let mut appender = segs.appender().expect("the first appender");
             if segs.appender().is_some() {
-                *wrong.lock().unwrap_or_else(PoisonError::into_inner) = Some(String::from("a second appender while one is out"));
+                *wrong.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(String::from("a second appender while one is out"));
             }
             for i in 0..total {
                 appender.push(u64::try_from(i).unwrap() * 3);
@@ -184,15 +187,17 @@ fn shared_segs_clear_keep_first_panic_safe() -> Result<(), Broke> {
                 }
             }
             assert_eq!(cap_alloc.live(), 2, "10 elements must allocate segments 0 and 1");
-            let caught = catch_unwind(AssertUnwindSafe(|| {
-                with alloc = erased.handle() {
-                    segs.clear_keep_first();
-                }
+            let caught = catch_unwind(AssertUnwindSafe(|| with alloc = erased.handle() {
+                segs.clear_keep_first();
             }));
             assert!(caught.is_err(), "planted drop panic in cap::SharedSegs must unwind");
             assert_eq!(segs.len(), 0, "cap::SharedSegs len must be 0 after panicking clear_keep_first");
             assert!(segs.get(0).is_none(), "no dropped slot may remain readable in cap::SharedSegs");
-            assert_eq!(cap_alloc.live(), 1, "cap::SharedSegs segment 1 must be freed immediately and segment 0 retained");
+            assert_eq!(
+                cap_alloc.live(),
+                1,
+                "cap::SharedSegs segment 1 must be freed immediately and segment 0 retained"
+            );
             for id in 0..10 {
                 assert_eq!(
                     drops[id].load(SeqCst),

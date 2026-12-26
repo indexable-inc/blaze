@@ -33,13 +33,19 @@ impl Matcher {
             text = format!("^(?:{text})$");
         }
         let needle = match patterns {
-            [pattern] if !how.fold && !pattern.is_empty() && !pattern.contains('\n') && (how.plain || !pattern.contains(SPECIAL)) => {
+            [pattern]
+                if !how.fold
+                    && !pattern.is_empty()
+                    && !pattern.contains('\n')
+                    && (how.plain || !pattern.contains(SPECIAL)) =>
+            {
                 Some(pattern.as_bytes().to_vec())
-            },
+            }
             _ => None,
         };
         let compile = |multi_line: bool| {
-            let options = ParseOptions { case_insensitive: how.fold, multi_line, one_line: true, ..ParseOptions::DEFAULT };
+            let options =
+                ParseOptions { case_insensitive: how.fold, multi_line, one_line: true, ..ParseOptions::DEFAULT };
             Regex::compile_with_options(&text, RegexLimits::SHIPPED, options, Global).map_err(|error| error.to_string())
         };
         // Each pattern has to be right by itself: `a(` and `b)` are no pattern together.
@@ -121,7 +127,7 @@ impl<'b> Search<'_, '_, 'b> {
                 let first = line_start(block, flaw).max(from);
                 self.end = if first > from { first } else { line_end(block, flaw) };
                 std::str::from_utf8(&block[from..self.end]).ok()
-            },
+            }
         };
         let searcher = &mut *self.searcher;
         if let Some(text) = self.text {
@@ -167,7 +173,9 @@ impl<'b> Search<'_, '_, 'b> {
                     (None, _, Some(scanner)) if at <= searcher.mended.len() => scanner.find_from(&searcher.mended, at)?,
                     _ => None,
                 };
-                if let Some(found) = found && (self.start + found.start < self.end || last && open) {
+                if let Some(found) = found
+                    && (self.start + found.start < self.end || last && open)
+                {
                     return Ok(Some(Match { start: self.start + found.start, end: self.start + found.end }));
                 }
             }
@@ -199,7 +207,9 @@ impl Searcher<'_> {
             let after = block.get(end).copied();
             let word = |byte: Option<u8>| byte.is_some_and(|byte| byte == b'_' || byte.is_ascii_alphanumeric());
             let edge = |byte: Option<u8>| byte.is_none_or(|byte| byte == b'\n');
-            if (!self.matcher.words || !word(before) && !word(after)) && (!self.matcher.lines || edge(before) && edge(after)) {
+            if (!self.matcher.words || !word(before) && !word(after))
+                && (!self.matcher.lines || edge(before) && edge(after))
+            {
                 return Some(Match { start, end });
             }
             at = start + 1;
@@ -229,7 +239,9 @@ impl Substitute {
         let mut rest = text;
         while let Some((before, after)) = rest.split_once('$') {
             let word = |text: &str| text.find(|c: char| c != '_' && !c.is_ascii_alphanumeric()).unwrap_or(text.len());
-            let (name, next) = if let Some(inner) = after.strip_prefix('{') && let Some((name, next)) = inner.split_once('}') {
+            let (name, next) = if let Some(inner) = after.strip_prefix('{')
+                && let Some((name, next)) = inner.split_once('}')
+            {
                 (name, next)
             } else {
                 after.split_at(word(after))
@@ -253,8 +265,10 @@ impl Substitute {
         for part in &self.parts {
             match part {
                 .Text(text) => out.extend_from_slice(text.as_bytes()),
-                .Group(group) => if let Some(found) = search.group(group) {
-                    out.extend_from_slice(&search.block[found.start..found.end]);
+                .Group(group) => {
+                    if let Some(found) = search.group(group) {
+                        out.extend_from_slice(&search.block[found.start..found.end]);
+                    }
                 },
             }
         }

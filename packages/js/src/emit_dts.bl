@@ -18,9 +18,7 @@ use parser::SyntaxKind;
 
 use crate::analysis::{ModuleInfo, VariantPayload};
 use crate::cst::Cst;
-use crate::types::{
-    BoundedSink, TsTypeUsage, emit_ts_type, first_type_child, write_js_ident,
-};
+use crate::types::{BoundedSink, TsTypeUsage, emit_ts_type, first_type_child, write_js_ident};
 use crate::{JsCompileLimits, JsEmitError, TextSink, scoped};
 
 pub(crate) fn emit_dts<'src>(
@@ -80,7 +78,10 @@ pub(crate) fn emit_dts<'src>(
         sink.put_str("export type ");
         write_js_ident(&mut sink, en.name);
         sink.put_str(" =\n");
-        let variants = module.variants.as_slice().get(en.variants_start..en.variants_end)
+        let variants = module
+            .variants
+            .as_slice()
+            .get(en.variants_start..en.variants_end)
             .ok_or(JsEmitError::ParseError { byte_offset: 0 })?;
         for (idx, v) in variants.iter().enumerate() {
             sink.write_indent(1);
@@ -96,14 +97,7 @@ pub(crate) fn emit_dts<'src>(
                         for tf in cst.children(tlist) {
                             if cst.kind(tf) == SyntaxKind::TUPLE_FIELD {
                                 if let Some(ty) = first_type_child(cst, tf) {
-                                    emit_ts_type(
-                                        cst,
-                                        ty,
-                                        &mut sink,
-                                        &mut usage,
-                                        0,
-                                        limits.max_depth,
-                                    )?;
+                                    emit_ts_type(cst, ty, &mut sink, &mut usage, 0, limits.max_depth)?;
                                     emitted = true;
                                     break;
                                 }
@@ -125,14 +119,7 @@ pub(crate) fn emit_dts<'src>(
                                 let _ = blaze_text::Writes::int(&mut sink, idx);
                                 sink.put_str(": ");
                                 if let Some(ty) = first_type_child(cst, tf) {
-                                    emit_ts_type(
-                                        cst,
-                                        ty,
-                                        &mut sink,
-                                        &mut usage,
-                                        0,
-                                        limits.max_depth,
-                                    )?;
+                                    emit_ts_type(cst, ty, &mut sink, &mut usage, 0, limits.max_depth)?;
                                 } else {
                                     sink.put_str("unknown");
                                 }
@@ -152,14 +139,7 @@ pub(crate) fn emit_dts<'src>(
                                 write_js_ident(&mut sink, cst.trimmed_text(fname));
                                 sink.put_str(": ");
                                 if let Some(ty) = first_type_child(cst, field) {
-                                    emit_ts_type(
-                                        cst,
-                                        ty,
-                                        &mut sink,
-                                        &mut usage,
-                                        0,
-                                        limits.max_depth,
-                                    )?;
+                                    emit_ts_type(cst, ty, &mut sink, &mut usage, 0, limits.max_depth)?;
                                 } else {
                                     sink.put_str("unknown");
                                 }

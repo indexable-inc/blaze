@@ -39,7 +39,9 @@ pub(crate) struct Lines<'a>(pub(crate) &'a str);
 impl<'a> Iterator for Lines<'a> {
     type Item = &'a str;
     fn next(&mut self) -> Option<Self::Item> {
-        if self.0.is_empty() { return None; }
+        if self.0.is_empty() {
+            return None;
+        }
         let end = blaze_memchr::memchr(b'\n', self.0.as_bytes()).map_or(self.0.len(), |at| at + 1);
         let (line, rest) = self.0.split_at_checked(end)?;
         self.0 = rest;
@@ -49,7 +51,9 @@ impl<'a> Iterator for Lines<'a> {
 
 impl<'a> DoubleEndedIterator for Lines<'a> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        if self.0.is_empty() { return None; }
+        if self.0.is_empty() {
+            return None;
+        }
         let body = self.0.strip_suffix('\n').unwrap_or(self.0);
         let start = blaze_memchr::memrchr(b'\n', body.as_bytes()).map_or(0, |at| at + 1);
         let (rest, line) = self.0.split_at_checked(start)?;
@@ -68,25 +72,21 @@ pub(crate) fn split_line_tokens<'a>(text: &'a str) -> Result<Vec<Token<'a>>, All
     collect_lines(text, |token| token)
 }
 
-fn collect_lines<'a, T>(
-    text: &'a str,
-    mut map: impl FnMut(Token<'a>) -> T,
-) -> Result<Vec<T>, AllocFailure> using alloc: Alloc<'_> {
+fn collect_lines<'a, T>(text: &'a str, mut map: impl FnMut(Token<'a>) -> T) -> Result<Vec<T>, AllocFailure>
+using alloc: Alloc<'_> {
     let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
     let mut start = 0;
     blaze_memchr::simd::try_for_each_newline(text.as_bytes(), |newline| {
         let end = newline + 1;
         // An ASCII newline ends at a UTF-8 character boundary.
         if let Some(line) = text.get(start..end) {
-            with alloc = alloc { out.try_push(map(Token { text: line, start, end })) }
-                .map_err(|r| r.why)?;
+            with alloc = alloc { out.try_push(map(Token { text: line, start, end })) }.map_err(|r| r.why)?;
             start = end;
         }
         Ok::<(), AllocFailure>(())
     })?;
     if let Some(line) = text.get(start..).filter(|line| !line.is_empty()) {
-        out.try_push(map(Token { text: line, start, end: text.len() }))
-            .map_err(|r| r.why)?;
+        out.try_push(map(Token { text: line, start, end: text.len() })).map_err(|r| r.why)?;
     }
     Ok(LinearGuard::dismiss(out))
 }
@@ -128,8 +128,7 @@ pub(crate) fn split_word_tokens<'a>(text: &'a str) -> Result<Vec<Token<'a>>, All
         };
         if split {
             if let Some(slice) = text.get(start..idx) {
-                out.try_push(Token { text: slice, start, end: idx })
-                    .map_err(|r| r.why)?;
+                out.try_push(Token { text: slice, start, end: idx }).map_err(|r| r.why)?;
             }
             start = idx;
             kind = next_kind;
@@ -137,8 +136,7 @@ pub(crate) fn split_word_tokens<'a>(text: &'a str) -> Result<Vec<Token<'a>>, All
         prev_nl = ch == '\n';
     }
     if let Some(slice) = text.get(start..) {
-        out.try_push(Token { text: slice, start, end: text.len() })
-            .map_err(|r| r.why)?;
+        out.try_push(Token { text: slice, start, end: text.len() }).map_err(|r| r.why)?;
     }
     Ok(LinearGuard::dismiss(out))
 }
@@ -149,8 +147,7 @@ pub(crate) fn split_char_tokens<'a>(text: &'a str) -> Result<Vec<Token<'a>>, All
     for (idx, ch) in text.char_indices() {
         let end = idx + ch.len_utf8();
         if let Some(slice) = text.get(idx..end) {
-            out.try_push(Token { text: slice, start: idx, end })
-                .map_err(|r| r.why)?;
+            out.try_push(Token { text: slice, start: idx, end }).map_err(|r| r.why)?;
         }
     }
     Ok(LinearGuard::dismiss(out))

@@ -59,14 +59,14 @@
 
 use core::{alloc::Allocator, fmt};
 
-use blaze_own::{Alloc, Erased, cap};
 use crate::{GuardedVec, guard_filled, scratch_vec};
+use blaze_own::{Alloc, Erased, cap};
 
 use crate::{
-    Block, Func, Op, Ty, View,
+    Block, Func, Op, Ty, VerifyError, View,
     func::{BlockKind, Ext, NONE, ParamKind, ParamRec, SigRec, SlotKind, SlotRec},
     op::{Field, Layout, RewriteSink, WalkError, Word, rewrite_fields, walk},
-    VerifyError, verify,
+    verify,
 };
 
 /// One row of a header's loop map, by its key (the module's "The convention").
@@ -214,13 +214,13 @@ impl OsrPlan<'_> {
     pub fn live_keys(&self, desc: OsrHeaderDesc) -> Result<&[LiveKey], LoopEntryError> {
         let headers = self.headers();
         // Empty rows precede the unique non-empty row at the same offset.
-        let pos = headers.partition_point(|h| {
-            (h.live_start, h.live_len > 0) < (desc.live_start, desc.live_len > 0)
-        });
+        let pos = headers.partition_point(|h| (h.live_start, h.live_len > 0) < (desc.live_start, desc.live_len > 0));
         let found = if desc.live_len > 0 {
             headers.get(pos) == Some(&desc)
         } else {
-            headers.get(pos..).unwrap_or_default()
+            headers
+                .get(pos..)
+                .unwrap_or_default()
                 .iter()
                 .take_while(|h| h.live_start == desc.live_start && h.live_len == 0)
                 .any(|h| *h == desc)
@@ -299,10 +299,14 @@ impl HeaderKeys<'_> {
             let desc = OsrHeaderDesc { header: Block(block), live_start: total, live_len };
             write(&mut self.counts, h, Some(index(total)?))?;
             total = total.checked_add(live_len).ok_or(LoopEntryError::TooLarge)?;
-            with alloc = plan.alloc { plan.headers.push(desc); }
+            with alloc = plan.alloc {
+                plan.headers.push(desc);
+            }
         }
         let len = index(total)?;
-        with alloc = plan.alloc { plan.live.resize(len, LiveKey(0)); }
+        with alloc = plan.alloc {
+            plan.live.resize(len, LiveKey(0));
+        }
         // Walks visit keys in ascending order and stamp each block once per
         // key. Stable scatter therefore produces strictly increasing rows.
         for &(h, key) in self.pairs.iter() {
@@ -326,12 +330,7 @@ pub fn plan_osr_entries<'a>(
     max_live: usize,
     alloc: Alloc<'a>,
 ) -> Result<OsrPlan<'a>, LoopEntryError> {
-    let mut plan = OsrPlan {
-        headers: cap::Vec::new(),
-        live: cap::Vec::new(),
-        work: OsrPlanWork::default(),
-        alloc,
-    };
+    let mut plan = OsrPlan { headers: cap::Vec::new(), live: cap::Vec::new(), work: OsrPlanWork::default(), alloc };
     let limit = index(NONE)?;
     if view.blocks() <= 1
         || view.len().checked_add(view.slots.len()).is_none_or(|it| it >= limit)
@@ -521,11 +520,7 @@ struct Buckets<'a> {
 
 impl<'a> Buckets<'a> {
     fn new(n: usize, alloc: Alloc<'a>) -> Self {
-        Self {
-            offsets: guard_filled(n, 0, alloc),
-            pairs: scratch_vec(0, alloc),
-            data: scratch_vec(0, alloc),
-        }
+        Self { offsets: guard_filled(n, 0, alloc), pairs: scratch_vec(0, alloc), data: scratch_vec(0, alloc) }
     }
 
     fn push(&mut self, row: u32, block: u32) -> Result<(), LoopEntryError> {
@@ -676,8 +671,12 @@ fn walk_osr_keys(
     let mut last_group = None;
     let mut stack = scratch_vec(0, alloc);
     let mut stamp = 0u32;
-    let mut walk = |seeds: &[u32], source: Source, key: LiveKey, passable: bool,
-                    keys: &mut HeaderKeys<'_>| -> Result<u64, LoopEntryError> {
+    let mut walk = |seeds: &[u32],
+                    source: Source,
+                    key: LiveKey,
+                    passable: bool,
+                    keys: &mut HeaderKeys<'_>|
+     -> Result<u64, LoopEntryError> {
         let start = work.walk_steps;
         if stamp == u32::MAX {
             seen.fill(0);
@@ -717,11 +716,7 @@ fn walk_osr_keys(
                 if block == def {
                     return Ok(());
                 }
-                let gc = if read(&group_seen, b)? == group_stamp {
-                    read(&group_count, b)?
-                } else {
-                    0
-                };
+                let gc = if read(&group_seen, b)? == group_stamp { read(&group_count, b)? } else { 0 };
                 if gc > limit {
                     return Ok(());
                 }
@@ -1010,7 +1005,14 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
         e.current = number(b)?;
         let params = view.params(block);
         for at in params.start..params.end {
-            let param = e.raw(Op::Param, read(view.flags, at)?, Ty(read(view.tys, at)?), 0, read(view.attrs, at)?, read(view.locs, at)?)?;
+            let param = e.raw(
+                Op::Param,
+                read(view.flags, at)?,
+                Ty(read(view.tys, at)?),
+                0,
+                read(view.attrs, at)?,
+                read(view.locs, at)?,
+            )?;
             write(&mut e.map, at, param)?;
         }
         for at in params.start..params.end {
@@ -1031,7 +1033,8 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
         let word = match in_data {
             true => func.data.get_mut(index(place)?),
             false => func.extra.get_mut(index(place)?),
-        }.ok_or(LoopEntryError::TooLarge)?;
+        }
+        .ok_or(LoopEntryError::TooLarge)?;
         // Header parameters are never demoted, so every use reaches this
         // fixup. Only an unused parameter can take the head's uninit.
         let value = index(*word)?;
@@ -1125,17 +1128,19 @@ fn block_of<'a>(view: &View<'_>, grant: Alloc<'a>) -> Result<GuardedVec<'a, u32>
 }
 
 /// Calls `f` with each block the terminator `at` names (every edge, unwind and label too).
-fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(u32) -> Result<(), LoopEntryError>) -> Result<(), LoopEntryError> {
+fn successors(
+    view: &View<'_>,
+    at: usize,
+    mut f: impl FnMut(u32) -> Result<(), LoopEntryError>,
+) -> Result<(), LoopEntryError> {
     let inst = number(at)?;
     let op = view.checked_op(at).ok_or(LoopEntryError::Output(VerifyError {
         at: verify::At::Inst { inst, op: "?" },
         rule: "invalid terminator opcode",
     }))?;
     let Layout::Extra(fields) = op.info().layout else { return Ok(()) };
-    let invalid = |rule: &'static str| LoopEntryError::Output(VerifyError {
-        at: verify::At::Inst { inst, op: op.name() },
-        rule,
-    });
+    let invalid =
+        |rule: &'static str| LoopEntryError::Output(VerifyError { at: verify::At::Inst { inst, op: op.name() }, rule });
     let start = index(*view.data.get(at).ok_or_else(|| invalid("missing terminator data"))?)?;
     let words = view.extra.get(start..).ok_or_else(|| invalid("invalid terminator operand offset"))?;
     let ty = *view.tys.get(at).ok_or_else(|| invalid("missing terminator type"))?;
@@ -1305,7 +1310,10 @@ impl<A: Allocator + Copy> Emit<'_, '_, A> {
     /// block but its definition's.
     fn fetch(&mut self, value: u32) -> Result<(), LoopEntryError> {
         let at = index(value)?;
-        if !read(&self.demoted, at)? || read(&self.def_block, at)? == self.current || read(&self.fetched_in, at)? == self.current {
+        if !read(&self.demoted, at)?
+            || read(&self.def_block, at)? == self.current
+            || read(&self.fetched_in, at)? == self.current
+        {
             return Ok(());
         }
         let (ty, addr) = (Ty(read(self.view.tys, at)?), read(&self.demote_addr, at)?);
@@ -1341,7 +1349,9 @@ impl<A: Allocator + Copy> Emit<'_, '_, A> {
             Layout::Data(field) => {
                 let word = read(view.data, at)?;
                 match field {
-                    Field::Value if read(&self.fetched_in, index(word)?)? == self.current => read(&self.fetched, index(word)?)?,
+                    Field::Value if read(&self.fetched_in, index(word)?)? == self.current => {
+                        read(&self.fetched, index(word)?)?
+                    }
                     Field::Value => {
                         self.fixups.push((new, true));
                         word
@@ -1354,9 +1364,9 @@ impl<A: Allocator + Copy> Emit<'_, '_, A> {
                         row
                     }
                     Field::Block => read(&self.block_map, index(word)?)?,
-                    Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
-                    | Field::Ref | Field::Sig | Field::Intrinsic | Field::Asm | Field::Target
-                    | Field::Values | Field::Blocks | Field::Mask | Field::Const | Field::Cases => word,
+                    Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw | Field::Ref
+                    | Field::Sig | Field::Intrinsic | Field::Asm | Field::Target | Field::Values | Field::Blocks
+                    | Field::Mask | Field::Const | Field::Cases => word,
                 }
             }
             Layout::Extra(fields) => {
@@ -1377,7 +1387,9 @@ impl<A: Allocator + Copy> Emit<'_, '_, A> {
             // Recreating an address-taken slot in this frame would lose its
             // contents and break aliases held by pointers from the fast frame.
             if op == Op::SlotAddr && read(&self.slot_row, slot)? != NONE {
-                return Err(LoopEntryError::NotInMap { value: number(view.len().checked_add(slot).ok_or(LoopEntryError::TooLarge)?)? });
+                return Err(LoopEntryError::NotInMap {
+                    value: number(view.len().checked_add(slot).ok_or(LoopEntryError::TooLarge)?)?,
+                });
             }
             if read(&self.slot_row, slot)? == NONE {
                 // A slot the fast frame keeps: its address is the head's pointer, its storage
@@ -1393,7 +1405,8 @@ impl<A: Allocator + Copy> Emit<'_, '_, A> {
             if fetched.is_ok() {
                 fetched = self.fetch(value);
             }
-        }).ok_or(LoopEntryError::TooLarge)?;
+        })
+        .ok_or(LoopEntryError::TooLarge)?;
         fetched?;
         let copied = self.copy(at)?;
         write(&mut self.map, at, copied)?;
@@ -1627,10 +1640,13 @@ mod plan_tests {
         let alloc = scratch.handle();
         let defs = block_of(&view, alloc)?;
         let plan = plan_osr_entries(&view, &[0, 1, 2, 3, 4, 5], &[0, 1, 2, 3, 4, 5], &defs, 1, alloc)?;
-        assert_eq!(plan.headers(), &[
-            OsrHeaderDesc { header: outer, live_start: 0, live_len: 1 },
-            OsrHeaderDesc { header: inner, live_start: 1, live_len: 1 },
-        ]);
+        assert_eq!(
+            plan.headers(),
+            &[
+                OsrHeaderDesc { header: outer, live_start: 0, live_len: 1 },
+                OsrHeaderDesc { header: inner, live_start: 1, live_len: 1 },
+            ]
+        );
         assert_eq!(plan.all_live_keys(), &[LiveKey(n.0), LiveKey(n.0)]);
         // The inner header cannot borrow the outer header's in-bounds range.
         for live_start in [0, u32::MAX] {

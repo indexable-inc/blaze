@@ -48,26 +48,9 @@ const PKG: [(&str, &[u8]); 5] = [
 ];
 
 const PATHS: [&str; 20] = [
-    "/pkg/src/lib.rs",
-    "src/lib.rs",
-    "Cargo.toml",
-    "abi/x.json",
-    "abi/x.txt",
-    "secret.key",
-    "abi",
-    "src",
-    "/pkg",
-    ".",
-    "/tree/a.txt",
-    "/tree/dir",
-    "/tree",
-    "../tree/dir/b.txt",
-    "/etc/passwd",
-    "../../x",
-    "nothere.rs",
-    "src/nothere.rs",
-    "/out/gen.rs",
-    "/out",
+    "/pkg/src/lib.rs", "src/lib.rs", "Cargo.toml", "abi/x.json", "abi/x.txt", "secret.key", "abi", "src", "/pkg", ".",
+    "/tree/a.txt", "/tree/dir", "/tree", "../tree/dir/b.txt", "/etc/passwd", "../../x", "nothere.rs", "src/nothere.rs",
+    "/out/gen.rs", "/out",
 ];
 const NAMES: [&str; 4] = ["CARGO_PKG_NAME", "HOME", "OUT_DIR", "SECRET_TOKEN"];
 const OUT_PATHS: [&str; 4] = ["/out/gen.rs", "/out/sub/x.rs", "/pkg/src/lib.rs", "/out/sub"];
@@ -135,8 +118,11 @@ fn true_fs(root: u16, rel: &str) -> Fs {
         return Fs::File(bytes);
     }
     let prefix = if rel.is_empty() { String::new() } else { format!("{rel}/") };
-    let mut names: StdVec<String> =
-        files.iter().filter_map(|(path, _)| path.strip_prefix(prefix.as_str())).map(|rest| String::from(rest.split('/').next().unwrap_or(rest))).collect();
+    let mut names: StdVec<String> = files
+        .iter()
+        .filter_map(|(path, _)| path.strip_prefix(prefix.as_str()))
+        .map(|rest| String::from(rest.split('/').next().unwrap_or(rest)))
+        .collect();
     if names.is_empty() {
         return Fs::Absent;
     }
@@ -164,7 +150,9 @@ fn seen_fs(root: u16, rel: &str) -> Fs {
 
 fn seen_of(fs: &Fs) -> Seen {
     match fs {
-        Fs::File(bytes) => Seen::File { digest: Digest(blaze_blake3::hash(bytes)), len: u64::try_from(bytes.len()).unwrap() },
+        Fs::File(bytes) => {
+            Seen::File { digest: Digest(blaze_blake3::hash(bytes)), len: u64::try_from(bytes.len()).unwrap() }
+        }
         Fs::Dir(names) => Seen::Listing { digest: listing_digest(names.iter().map(String::as_str)).unwrap() },
         Fs::Absent => Seen::Absent,
     }
@@ -309,29 +297,23 @@ fn draw(tape: &Tape) -> Case {
             12 => G::Remove(out(t)),
             13 => G::Rename(out(t), out(t)),
             14 => G::Sleep,
-            15 => {
-                if t.coin("thread") {
-                    G::Thread
-                } else {
-                    G::Socket
-                }
-            }
+            15 => if t.coin("thread") { G::Thread } else { G::Socket },
             16 => G::Spawn,
             17 => G::TrackPath(path(t)),
-            _ => {
-                if t.coin("bridge") {
-                    G::Bridge
-                } else {
-                    G::TrackEnv(NAMES[t.index(NAMES.len(), "tracked name")])
-                }
-            }
+            _ => if t.coin("bridge") { G::Bridge } else { G::TrackEnv(NAMES[t.index(NAMES.len(), "tracked name")]) },
         }
     });
     let steps = calls
         .iter()
-        .map(|_| (tape.int_in(0u64..=1000, "step ns"), if tape.one_in(16, "cpu") { Some(tape.int_in(0u64..=2 * CPU_FUEL, "cpu ns")) } else { None }))
+        .map(|_| {
+            (
+                tape.int_in(0u64..=1000, "step ns"),
+                if tape.one_in(16, "cpu") { Some(tape.int_in(0u64..=2 * CPU_FUEL, "cpu ns")) } else { None },
+            )
+        })
         .collect();
-    let end = [End::Normal, End::Normal, End::Normal, End::Garbage, End::Gone, End::Loop, End::Stall][tape.index(7, "end")];
+    let end =
+        [End::Normal, End::Normal, End::Normal, End::Garbage, End::Gone, End::Loop, End::Stall][tape.index(7, "end")];
     let mut key = [0u8; 32];
     key[0] = tape.int_in(0u8..=255, "key");
     Case { is_macro, key, fuel_calls, calls, steps, end }
@@ -389,9 +371,15 @@ enum CompBroken {
 impl fmt::Display for CompBroken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CompBroken::Leaked { call, got, expected } => write!(f, "{call} was answered {got}; the grants allow {expected}"),
-            CompBroken::Wrong { call, got, expected } => write!(f, "{call} was answered {got}; the model says {expected}"),
-            CompBroken::ReadList { got, expected } => write!(f, "the read list is {got}; what was answered is {expected}"),
+            CompBroken::Leaked { call, got, expected } => {
+                write!(f, "{call} was answered {got}; the grants allow {expected}")
+            }
+            CompBroken::Wrong { call, got, expected } => {
+                write!(f, "{call} was answered {got}; the model says {expected}")
+            }
+            CompBroken::ReadList { got, expected } => {
+                write!(f, "the read list is {got}; what was answered is {expected}")
+            }
             CompBroken::Clock { ns } => write!(f, "a clock read gave {ns}, not the fixed clock"),
             CompBroken::Random => f.write_str("random bytes are not the seed's stream"),
             CompBroken::End { got, expected } => write!(f, "the run ended {got}; the case calls for {expected}"),
@@ -428,7 +416,10 @@ fn harness<E: fmt::Debug>(error: E) -> Broken<CompBroken> {
 }
 
 /// Runs the host's effects until it has an answer to send (its frame) or nothing more to do.
-fn pump<P: Planted<HostPlant>>(host: &mut Host<'_, '_, P>, now: Nanos) -> Result<Option<StdVec<u8>>, Broken<CompBroken>> {
+fn pump<P: Planted<HostPlant>>(
+    host: &mut Host<'_, '_, P>,
+    now: Nanos,
+) -> Result<Option<StdVec<u8>>, Broken<CompBroken>> {
     enum Next {
         Look(u16, String),
         Bridge,
@@ -461,7 +452,9 @@ fn pump<P: Planted<HostPlant>>(host: &mut Host<'_, '_, P>, now: Nanos) -> Result
                 host.step(now, Event::Looked(found)).map_err(harness)?;
             }
             Next::Bridge => host.step(now, Event::Bridged { reply: b"reply" }).map_err(harness)?,
-            Next::Spawn => host.step(now, Event::Spawned { status: 0, stdout: b"cc ok", stderr: b"" }).map_err(harness)?,
+            Next::Spawn => {
+                host.step(now, Event::Spawned { status: 0, stdout: b"cc ok", stderr: b"" }).map_err(harness)?
+            }
         }
     }
 }
@@ -500,8 +493,13 @@ fn run(case: &Case, plant: impl Planted<HostPlant>, t0: u64) -> Result<Log, Brok
     log
 }
 
-fn run_protocol(case: &Case, plant: impl Planted<HostPlant>, t0: u64) -> Result<Log, Broken<CompBroken>> using alloc: Alloc<'_> {
-    let globs = [Glob::new("Cargo.toml").map_err(harness)?, Glob::new("src/**").map_err(harness)?, Glob::new("abi/*.json").map_err(harness)?];
+fn run_protocol(case: &Case, plant: impl Planted<HostPlant>, t0: u64) -> Result<Log, Broken<CompBroken>>
+using alloc: Alloc<'_> {
+    let globs = [
+        Glob::new("Cargo.toml").map_err(harness)?,
+        Glob::new("src/**").map_err(harness)?,
+        Glob::new("abi/*.json").map_err(harness)?,
+    ];
     let root_list = [
         Root { name: "tree", kind: RootKind::Tree { tree: Digest([3; 32]) } },
         Root { name: "pkg", kind: RootKind::Package { globs: &globs } },
@@ -572,7 +570,9 @@ fn run_protocol(case: &Case, plant: impl Planted<HostPlant>, t0: u64) -> Result<
             End::Gone => host.step(Nanos(now), Event::Gone).map_err(harness)?,
             End::Loop => {
                 let mut rounds = 0;
-                while exchange(&mut host, &mut guest, Nanos(now), &Call::Clock { which: ClockKind::Monotonic })?.is_some() {
+                while exchange(&mut host, &mut guest, Nanos(now), &Call::Clock { which: ClockKind::Monotonic })?
+                    .is_some()
+                {
                     rounds += 1;
                     if rounds > 1000 {
                         return Err(Broken::Harness(String::from("a looping guest was never stopped")));
@@ -670,8 +670,17 @@ fn expect_finding(g: G, is_macro: bool) -> Option<(StdVec<u8>, Grant)> {
         G::Thread => named("pthread_create", Grant::Thread),
         G::Socket => named("socket", Grant::Network),
         G::Spawn if is_macro => named("cc", Grant::Spawn),
-        G::Env(_) | G::TrackEnv(_) | G::EnvAll | G::Args | G::Cwd | G::Clock(_) | G::Random(_)
-        | G::Write(_) | G::Sleep | G::Spawn | G::Bridge => None,
+        G::Env(_)
+        | G::TrackEnv(_)
+        | G::EnvAll
+        | G::Args
+        | G::Cwd
+        | G::Clock(_)
+        | G::Random(_)
+        | G::Write(_)
+        | G::Sleep
+        | G::Spawn
+        | G::Bridge => None,
     }
 }
 
@@ -718,9 +727,21 @@ fn comptime_case(tape: &Tape, plant: impl Planted<HostPlant>) -> Result<(), Brok
             G::Env(name) => Some(Ans::Value(env_value(name, is_macro))),
             G::Cwd => Some(Ans::Value(Some(b"/pkg".to_vec()))),
             G::Args => Some(Ans::Words(if is_macro { StdVec::new() } else { b"build-script-build\0".to_vec() })),
-            G::EnvAll | G::Clock(_) | G::Random(_) | G::Write(_) | G::WriteFile(_) | G::CreateDir(_)
-            | G::Remove(_) | G::Rename(..) | G::Sleep | G::Thread | G::Socket | G::Spawn | G::Bridge
-            | G::TrackPath(_) | G::TrackEnv(_) => None,
+            G::EnvAll
+            | G::Clock(_)
+            | G::Random(_)
+            | G::Write(_)
+            | G::WriteFile(_)
+            | G::CreateDir(_)
+            | G::Remove(_)
+            | G::Rename(..)
+            | G::Sleep
+            | G::Thread
+            | G::Socket
+            | G::Spawn
+            | G::Bridge
+            | G::TrackPath(_)
+            | G::TrackEnv(_) => None,
         };
         if let Some(expected) = expected.filter(|want| answer != want) {
             let (got, expected) = (format!("{answer:?}"), format!("{expected:?}"));
@@ -740,9 +761,28 @@ fn comptime_case(tape: &Tape, plant: impl Planted<HostPlant>) -> Result<(), Brok
             (G::Look(..), Ans::Listing(_)) => tape.reach(Reached::Listed),
             (G::WriteFile(_), Ans::Done) => tape.reach(Reached::Wrote),
             (G::Spawn, Ans::Spawned(..)) => tape.reach(Reached::Spawned),
-            (G::Look(..) | G::Env(_) | G::EnvAll | G::Args | G::Cwd | G::Clock(_) | G::Random(_)
-            | G::Write(_) | G::WriteFile(_) | G::CreateDir(_) | G::Remove(_) | G::Rename(..) | G::Sleep
-            | G::Thread | G::Socket | G::Spawn | G::Bridge | G::TrackPath(_) | G::TrackEnv(_), _) => {}
+            (
+                G::Look(..)
+                | G::Env(_)
+                | G::EnvAll
+                | G::Args
+                | G::Cwd
+                | G::Clock(_)
+                | G::Random(_)
+                | G::Write(_)
+                | G::WriteFile(_)
+                | G::CreateDir(_)
+                | G::Remove(_)
+                | G::Rename(..)
+                | G::Sleep
+                | G::Thread
+                | G::Socket
+                | G::Spawn
+                | G::Bridge
+                | G::TrackPath(_)
+                | G::TrackEnv(_),
+                _,
+            ) => {}
         }
         if let G::Look(path, _) | G::TrackPath(path) = g {
             if let Res::At(root @ (0 | 1), rel) = model_resolve(path, is_macro) {
@@ -772,7 +812,10 @@ fn comptime_case(tape: &Tape, plant: impl Planted<HostPlant>) -> Result<(), Brok
 
     // The end the case calls for; output only from a finished run.
     let expected_end = expect_end(&case);
-    ensure(log.end == expected_end, || CompBroken::End { got: format!("{:?}", log.end), expected: format!("{expected_end:?}") })?;
+    ensure(log.end == expected_end, || CompBroken::End {
+        got: format!("{:?}", log.end),
+        expected: format!("{expected_end:?}"),
+    })?;
     match log.end {
         EndSeen::Finished => tape.reach(Reached::Finished),
         EndSeen::Fuel => tape.reach(Reached::Fuel),
@@ -802,7 +845,10 @@ fn comptime_case(tape: &Tape, plant: impl Planted<HostPlant>) -> Result<(), Brok
             expected: format!("{expected_reads:?}"),
         })?;
         if is_macro {
-            ensure(done.output == b"tokens", || CompBroken::End { got: format!("{:?}", done.output), expected: String::from("tokens") })?;
+            ensure(done.output == b"tokens", || CompBroken::End {
+                got: format!("{:?}", done.output),
+                expected: String::from("tokens"),
+            })?;
         }
     }
 
@@ -813,7 +859,9 @@ fn comptime_case(tape: &Tape, plant: impl Planted<HostPlant>) -> Result<(), Brok
 
 #[test]
 fn a_comptime_run_answers_only_from_its_grants_and_lists_what_it_read() {
-    check(Config::cases(3000).must_reach_points(<Reached as blaze_sim::Point>::IDS), |tape| comptime_case(tape, blaze_sim::NoPlant));
+    check(Config::cases(3000).must_reach_points(<Reached as blaze_sim::Point>::IDS), |tape| {
+        comptime_case(tape, blaze_sim::NoPlant)
+    });
 }
 
 #[test]
@@ -854,7 +902,9 @@ fn every_call_and_answer_round_trips_the_wire() {
     let mut out = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(heap()));
     for call in calls {
         out.clear();
-        with alloc = heap() { write_call(&call, &mut out, limits).unwrap(); }
+        with alloc = heap() {
+            write_call(&call, &mut out, limits).unwrap();
+        }
         let (body, _) = split_frame(&out, limits).unwrap().unwrap();
         assert_eq!(read_call(body, limits), Ok(call));
     }
@@ -874,14 +924,18 @@ fn every_call_and_answer_round_trips_the_wire() {
     ];
     for answer in answers {
         out.clear();
-        with alloc = heap() { write_answer(&answer, &mut out, limits).unwrap(); }
+        with alloc = heap() {
+            write_answer(&answer, &mut out, limits).unwrap();
+        }
         let (body, _) = split_frame(&out, limits).unwrap().unwrap();
         assert_eq!(read_answer(body, limits), Ok(answer));
     }
     // Every length is capped before anything is sized by it.
     let small = crate::WireLimits { most_name: 3, ..limits };
     out.clear();
-    with alloc = heap() { write_call(&Call::Env { name: b"LONG" }, &mut out, limits).unwrap(); }
+    with alloc = heap() {
+        write_call(&Call::Env { name: b"LONG" }, &mut out, limits).unwrap();
+    }
     let (body, _) = split_frame(&out, limits).unwrap().unwrap();
     assert!(matches!(read_call(body, small), Err(crate::WireError::Cbor(_))));
     assert!(matches!(split_frame(&[0xff, 0xff, 0xff, 0xff], limits), Err(crate::WireError::Frame { .. })));
@@ -890,13 +944,23 @@ fn every_call_and_answer_round_trips_the_wire() {
 #[test]
 fn the_two_constructors_hold_the_two_kinds_of_run() {
     let globs = [Glob::new("src/**").unwrap()];
-    let list = [Root { name: "pkg", kind: RootKind::Package { globs: &globs } }, Root { name: "out", kind: RootKind::Output }];
+    let list =
+        [Root { name: "pkg", kind: RootKind::Package { globs: &globs } }, Root { name: "out", kind: RootKind::Output }];
     let with_out = Roots::new(&list).unwrap();
     let without = Roots::new(&list[..1]).unwrap();
     let key = CallKey([1; 32]);
     let env = [EnvGrant { name: b"B", value: EnvValue::Unset }, EnvGrant { name: b"A", value: EnvValue::Unset }];
     fn macro_opts<'g>(roots: Roots<'g>, env: &'g [EnvGrant<'g>]) -> ProcMacroOpts<'g> {
-        ProcMacroOpts { key: CallKey([1; 32]), name: b"m", input: b"", attr: None, roots, mounts: Mounts::NONE, env, .. }
+        ProcMacroOpts {
+            key: CallKey([1; 32]),
+            name: b"m",
+            input: b"",
+            attr: None,
+            roots,
+            mounts: Mounts::NONE,
+            env,
+            ..
+        }
     }
     fn script(roots: Roots<'_>) -> BuildScriptOpts<'_> {
         BuildScriptOpts { key: CallKey([1; 32]), roots, mounts: Mounts::NONE, env: &[], .. }
@@ -928,7 +992,9 @@ fn guest_fits_accepts_too_large_on_bulk_calls_and_wire_caps_random() {
     let big = crate::WireLimits::SHIPPED;
     let small_rand = crate::WireLimits { most_random: 4, ..big };
     let mut out = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(heap()));
-    with alloc = heap() { write_answer(&Answer::Random { bytes: b"12345" }, &mut out, big).unwrap(); }
+    with alloc = heap() {
+        write_answer(&Answer::Random { bytes: b"12345" }, &mut out, big).unwrap();
+    }
     let (body, _) = split_frame(&out, big).unwrap().unwrap();
     assert!(matches!(read_answer(body, small_rand), Err(crate::WireError::Cbor(_))));
     assert_eq!(read_answer(body, big), Ok(Answer::Random { bytes: b"12345" }));
@@ -937,19 +1003,30 @@ fn guest_fits_accepts_too_large_on_bulk_calls_and_wire_caps_random() {
 #[test]
 fn nospace_does_not_leak_ghost_output_file() {
     let globs = [Glob::new("src/**").unwrap()];
-    let list = [Root { name: "pkg", kind: RootKind::Package { globs: &globs } }, Root { name: "out", kind: RootKind::Output }];
+    let list =
+        [Root { name: "pkg", kind: RootKind::Package { globs: &globs } }, Root { name: "out", kind: RootKind::Output }];
     let roots = Roots::new(&list).unwrap();
-    let mounts = Mounts::new(&[Mount { spelling: b"/pkg", root: RootId(0) }, Mount { spelling: b"/out", root: RootId(1) }], Some(b"/pkg"), &roots).unwrap();
+    let mounts = Mounts::new(
+        &[Mount { spelling: b"/pkg", root: RootId(0) }, Mount { spelling: b"/out", root: RootId(1) }],
+        Some(b"/pkg"),
+        &roots,
+    )
+    .unwrap();
     let output = crate::OutputCaps { most_file_bytes: 4, most_files: 4, ..crate::OutputCaps::SCRIPT };
-    let grants = Grants::build_script(BuildScriptOpts { key: CallKey([7; 32]), roots, mounts, env: &[], output, .. }).unwrap();
+    let grants =
+        Grants::build_script(BuildScriptOpts { key: CallKey([7; 32]), roots, mounts, env: &[], output, .. }).unwrap();
 
     let mut host = Host::new(HostOpts { grants, alloc: heap(), .. });
     let mut guest = Guest::new(GuestOpts { alloc: heap(), .. });
-    assert_eq!(exchange(&mut host, &mut guest, Nanos(0), &Call::Hello { protocol: crate::PROTOCOL }).unwrap(), Some(Ans::Hello));
+    assert_eq!(
+        exchange(&mut host, &mut guest, Nanos(0), &Call::Hello { protocol: crate::PROTOCOL }).unwrap(),
+        Some(Ans::Hello)
+    );
 
     // WriteFile exceeding most_file_bytes returns NoSpace and must NOT create a ghost 0-byte file.
     assert_eq!(
-        exchange(&mut host, &mut guest, Nanos(1), &Call::WriteFile { path: b"/out/big", at: 0, bytes: b"12345" }).unwrap(),
+        exchange(&mut host, &mut guest, Nanos(1), &Call::WriteFile { path: b"/out/big", at: 0, bytes: b"12345" })
+            .unwrap(),
         Some(Ans::Error(SysError::NoSpace)),
     );
     assert_eq!(
@@ -969,7 +1046,8 @@ fn nospace_does_not_leak_ghost_output_file() {
 
     // Overflowing offset + len returns NoSpace cleanly.
     assert_eq!(
-        exchange(&mut host, &mut guest, Nanos(5), &Call::WriteFile { path: b"/out/ovf", at: u64::MAX, bytes: b"x" }).unwrap(),
+        exchange(&mut host, &mut guest, Nanos(5), &Call::WriteFile { path: b"/out/ovf", at: u64::MAX, bytes: b"x" })
+            .unwrap(),
         Some(Ans::Error(SysError::NoSpace)),
     );
 
@@ -981,9 +1059,15 @@ fn nospace_does_not_leak_ghost_output_file() {
 #[test]
 fn rename_outside_output_root_records_finding_and_spawn_fact_key_has_no_nul_collision() {
     let globs = [Glob::new("src/**").unwrap()];
-    let list = [Root { name: "pkg", kind: RootKind::Package { globs: &globs } }, Root { name: "out", kind: RootKind::Output }];
+    let list =
+        [Root { name: "pkg", kind: RootKind::Package { globs: &globs } }, Root { name: "out", kind: RootKind::Output }];
     let roots = Roots::new(&list).unwrap();
-    let mounts = Mounts::new(&[Mount { spelling: b"/pkg", root: RootId(0) }, Mount { spelling: b"/out", root: RootId(1) }], Some(b"/pkg"), &roots).unwrap();
+    let mounts = Mounts::new(
+        &[Mount { spelling: b"/pkg", root: RootId(0) }, Mount { spelling: b"/out", root: RootId(1) }],
+        Some(b"/pkg"),
+        &roots,
+    )
+    .unwrap();
     let grants = Grants::build_script(BuildScriptOpts { key: CallKey([8; 32]), roots, mounts, env: &[], .. }).unwrap();
 
     let mut host = Host::new(HostOpts { grants, alloc: heap(), .. });
@@ -991,7 +1075,10 @@ fn rename_outside_output_root_records_finding_and_spawn_fact_key_has_no_nul_coll
     exchange(&mut host, &mut guest, Nanos(0), &Call::Hello { protocol: crate::PROTOCOL }).unwrap();
 
     // Create `/out/a`, attempt to rename into `/pkg/x` (outside output root): must record Finding.
-    assert_eq!(exchange(&mut host, &mut guest, Nanos(1), &Call::WriteFile { path: b"/out/a", at: 0, bytes: b"hi" }).unwrap(), Some(Ans::Done));
+    assert_eq!(
+        exchange(&mut host, &mut guest, Nanos(1), &Call::WriteFile { path: b"/out/a", at: 0, bytes: b"hi" }).unwrap(),
+        Some(Ans::Done)
+    );
     assert_eq!(
         exchange(&mut host, &mut guest, Nanos(2), &Call::Rename { from: b"/out/a", to: b"/pkg/x" }).unwrap(),
         Some(Ans::Error(SysError::ReadOnly)),
@@ -1015,12 +1102,20 @@ fn rename_outside_output_root_records_finding_and_spawn_fact_key_has_no_nul_coll
 #[test]
 fn stderr_cap_and_facts_findings_caps_and_sorted_output_root() {
     let globs = [Glob::new("src/**").unwrap()];
-    let list = [Root { name: "pkg", kind: RootKind::Package { globs: &globs } }, Root { name: "out", kind: RootKind::Output }];
+    let list =
+        [Root { name: "pkg", kind: RootKind::Package { globs: &globs } }, Root { name: "out", kind: RootKind::Output }];
     let roots = Roots::new(&list).unwrap();
-    let mounts = Mounts::new(&[Mount { spelling: b"/pkg", root: RootId(0) }, Mount { spelling: b"/out", root: RootId(1) }], Some(b"/pkg"), &roots).unwrap();
+    let mounts = Mounts::new(
+        &[Mount { spelling: b"/pkg", root: RootId(0) }, Mount { spelling: b"/out", root: RootId(1) }],
+        Some(b"/pkg"),
+        &roots,
+    )
+    .unwrap();
     let output = crate::OutputCaps { most_log: 8, most_file_bytes: 16, most_files: 16, ..crate::OutputCaps::SCRIPT };
     let limits = blaze_roots::Limits { most_entries: 2, most_path: 64, most_text: 64 };
-    let grants = Grants::build_script(BuildScriptOpts { key: CallKey([9; 32]), roots, mounts, env: &[], output, limits, .. }).unwrap();
+    let grants =
+        Grants::build_script(BuildScriptOpts { key: CallKey([9; 32]), roots, mounts, env: &[], output, limits, .. })
+            .unwrap();
 
     let mut host = Host::new(HostOpts { grants, alloc: heap(), .. });
     let mut guest = Guest::new(GuestOpts { alloc: heap(), .. });
@@ -1028,12 +1123,21 @@ fn stderr_cap_and_facts_findings_caps_and_sorted_output_root() {
 
     // Stream::Err large write slices down to `most_log = 8` without allocating oversized buffer.
     let big: StdVec<u8> = (b'a'..=b'z').cycle().take(1024).collect();
-    assert_eq!(exchange(&mut host, &mut guest, Nanos(1), &Call::Write { stream: Stream::Err, bytes: &big }).unwrap(), Some(Ans::Done));
-    assert_eq!(exchange(&mut host, &mut guest, Nanos(2), &Call::Write { stream: Stream::Err, bytes: b"1234" }).unwrap(), Some(Ans::Done));
+    assert_eq!(
+        exchange(&mut host, &mut guest, Nanos(1), &Call::Write { stream: Stream::Err, bytes: &big }).unwrap(),
+        Some(Ans::Done)
+    );
+    assert_eq!(
+        exchange(&mut host, &mut guest, Nanos(2), &Call::Write { stream: Stream::Err, bytes: b"1234" }).unwrap(),
+        Some(Ans::Done)
+    );
 
     // Repeated Env("X") deduplicates in Facts; Findings caps cleanly at `most_entries = 2`.
     for i in 0..5u64 {
-        assert_eq!(exchange(&mut host, &mut guest, Nanos(10 + i), &Call::Env { name: b"X" }).unwrap(), Some(Ans::Value(None)));
+        assert_eq!(
+            exchange(&mut host, &mut guest, Nanos(10 + i), &Call::Env { name: b"X" }).unwrap(),
+            Some(Ans::Value(None))
+        );
     }
     assert_eq!(host.findings().count(), 2, "findings capped at most_entries without panicking");
 
@@ -1060,15 +1164,20 @@ fn stderr_cap_and_facts_findings_caps_and_sorted_output_root() {
         Some(Ans::Listing(vec![b"a".to_vec(), b"a-1".to_vec(), b"a.txt".to_vec(), b"a0".to_vec()])),
     );
     // Remove `/out/a/child` and `/out/a`, reclaiming bytes for incremental `out_bytes`.
-    assert_eq!(exchange(&mut host, &mut guest, Nanos(24), &Call::Remove { path: b"/out/a/child" }).unwrap(), Some(Ans::Done));
+    assert_eq!(
+        exchange(&mut host, &mut guest, Nanos(24), &Call::Remove { path: b"/out/a/child" }).unwrap(),
+        Some(Ans::Done)
+    );
     assert_eq!(exchange(&mut host, &mut guest, Nanos(25), &Call::Remove { path: b"/out/a" }).unwrap(), Some(Ans::Done));
     // Currently 4 + 4 + 2 = 10 bytes used out of 16; writing 6 bytes fits, 7 does not.
     assert_eq!(
-        exchange(&mut host, &mut guest, Nanos(26), &Call::WriteFile { path: b"/out/z", at: 0, bytes: b"1234567" }).unwrap(),
+        exchange(&mut host, &mut guest, Nanos(26), &Call::WriteFile { path: b"/out/z", at: 0, bytes: b"1234567" })
+            .unwrap(),
         Some(Ans::Error(SysError::NoSpace)),
     );
     assert_eq!(
-        exchange(&mut host, &mut guest, Nanos(27), &Call::WriteFile { path: b"/out/z", at: 0, bytes: b"123456" }).unwrap(),
+        exchange(&mut host, &mut guest, Nanos(27), &Call::WriteFile { path: b"/out/z", at: 0, bytes: b"123456" })
+            .unwrap(),
         Some(Ans::Done),
     );
 
@@ -1085,9 +1194,16 @@ fn stderr_cap_and_facts_findings_caps_and_sorted_output_root() {
 #[test]
 fn saturated_deadline_stops_at_the_advertised_tick() {
     let grants = Grants::proc_macro(ProcMacroOpts {
-        key: CallKey([0; 32]), name: b"m", input: b"", attr: None, roots: Roots::new(&[]).unwrap(),
-        mounts: Mounts::NONE, env: &[], ..
-    }).unwrap();
+        key: CallKey([0; 32]),
+        name: b"m",
+        input: b"",
+        attr: None,
+        roots: Roots::new(&[]).unwrap(),
+        mounts: Mounts::NONE,
+        env: &[],
+        ..
+    })
+    .unwrap();
     let mut host = Host::new(HostOpts { grants, alloc: heap(), .. });
     host.step(Nanos(u64::MAX - 1), Event::Tick).unwrap();
     assert_eq!(host.next_deadline(), Some(Nanos(u64::MAX)));
@@ -1098,9 +1214,9 @@ fn saturated_deadline_stops_at_the_advertised_tick() {
 #[test]
 fn rejected_bulk_answers_leave_the_seed_stream_untouched() {
     let roots = Roots::new(&[Root { name: "out", kind: RootKind::Output }]).unwrap();
-    let grants = Grants::build_script(BuildScriptOpts {
-        key: CallKey([3; 32]), roots, mounts: Mounts::NONE, env: &[], ..
-    }).unwrap();
+    let grants =
+        Grants::build_script(BuildScriptOpts { key: CallKey([3; 32]), roots, mounts: Mounts::NONE, env: &[], .. })
+            .unwrap();
     let wire = crate::WireLimits { most_frame: 8, most_words: 2, ..crate::WireLimits::SHIPPED };
     let mut host = Host::new(HostOpts { grants, wire, alloc: heap() });
     let mut guest = Guest::new(GuestOpts { wire, alloc: heap() });
@@ -1110,7 +1226,10 @@ fn rejected_bulk_answers_leave_the_seed_stream_untouched() {
     }
     let mut expected = vec![0; 5];
     blaze_blake3::Hasher::new_keyed(&grants.seed.0).finalize_xof().fill(&mut expected);
-    assert_eq!(exchange(&mut host, &mut guest, Nanos(2), &Call::Random { len: 5 }).unwrap(), Some(Ans::Random(expected)));
+    assert_eq!(
+        exchange(&mut host, &mut guest, Nanos(2), &Call::Random { len: 5 }).unwrap(),
+        Some(Ans::Random(expected))
+    );
 }
 
 #[test]
@@ -1118,21 +1237,33 @@ fn unrepresentable_file_and_overlong_subtree_leave_output_intact() {
     let roots = Roots::new(&[Root { name: "out", kind: RootKind::Output }]).unwrap();
     let mounts = Mounts::new(&[Mount { spelling: b"/out", root: RootId(0) }], None, &roots).unwrap();
     let grants = Grants::build_script(BuildScriptOpts {
-        key: CallKey([1; 32]), roots, mounts, env: &[],
+        key: CallKey([1; 32]),
+        roots,
+        mounts,
+        env: &[],
         limits: blaze_roots::Limits { most_path: 3, ..blaze_roots::Limits::SHIPPED },
-        output: crate::OutputCaps { most_file_bytes: u64::MAX, ..crate::OutputCaps::SCRIPT }, ..
-    }).unwrap();
+        output: crate::OutputCaps { most_file_bytes: u64::MAX, ..crate::OutputCaps::SCRIPT },
+        ..
+    })
+    .unwrap();
     let mut host = Host::new(HostOpts { grants, alloc: heap(), .. });
     let mut guest = Guest::new(GuestOpts { alloc: heap(), .. });
     exchange(&mut host, &mut guest, Nanos(0), &Call::Hello { protocol: crate::PROTOCOL }).unwrap();
-    assert_eq!(exchange(&mut host, &mut guest, Nanos(1), &Call::SetLen { path: b"/out/b", len: u64::MAX }).unwrap(),
-        Some(Ans::Error(SysError::NoSpace)));
-    for call in [Call::CreateDir { path: b"/out/a" }, Call::CreateDir { path: b"/out/aa" },
-        Call::WriteFile { path: b"/out/a/c", at: 0, bytes: b"x" }] {
+    assert_eq!(
+        exchange(&mut host, &mut guest, Nanos(1), &Call::SetLen { path: b"/out/b", len: u64::MAX }).unwrap(),
+        Some(Ans::Error(SysError::NoSpace))
+    );
+    for call in [
+        Call::CreateDir { path: b"/out/a" },
+        Call::CreateDir { path: b"/out/aa" },
+        Call::WriteFile { path: b"/out/a/c", at: 0, bytes: b"x" },
+    ] {
         assert_eq!(exchange(&mut host, &mut guest, Nanos(2), &call).unwrap(), Some(Ans::Done));
     }
-    assert_eq!(exchange(&mut host, &mut guest, Nanos(3), &Call::Rename { from: b"/out/a", to: b"/out/aa" }).unwrap(),
-        Some(Ans::Error(SysError::TooLarge)));
+    assert_eq!(
+        exchange(&mut host, &mut guest, Nanos(3), &Call::Rename { from: b"/out/a", to: b"/out/aa" }).unwrap(),
+        Some(Ans::Error(SysError::TooLarge))
+    );
     exchange(&mut host, &mut guest, Nanos(4), &Call::Exit { code: 0 }).unwrap();
     let done = host.finish().unwrap();
     let paths: StdVec<&[u8]> = done.files.iter().map(|file| file.path.as_slice()).collect();
@@ -1168,8 +1299,14 @@ fn rename_moves_only_the_subtree_across_longer_and_shorter_prefixes() {
 fn argument_with_embedded_nul_cannot_become_two_arguments() {
     let roots = Roots::new(&[Root { name: "out", kind: RootKind::Output }]).unwrap();
     let grants = Grants::build_script(BuildScriptOpts {
-        key: CallKey([3; 32]), roots, mounts: Mounts::NONE, env: &[], args: &[b"x\0y"], ..
-    }).unwrap();
+        key: CallKey([3; 32]),
+        roots,
+        mounts: Mounts::NONE,
+        env: &[],
+        args: &[b"x\0y"],
+        ..
+    })
+    .unwrap();
     let mut host = Host::new(HostOpts { grants, alloc: heap(), .. });
     let mut guest = Guest::new(GuestOpts { alloc: heap(), .. });
     exchange(&mut host, &mut guest, Nanos(0), &Call::Hello { protocol: crate::PROTOCOL }).unwrap();
@@ -1179,9 +1316,16 @@ fn argument_with_embedded_nul_cannot_become_two_arguments() {
 #[test]
 fn oversized_clock_answer_is_a_wire_crash() {
     let mut grants = Grants::proc_macro(ProcMacroOpts {
-        key: CallKey([0; 32]), name: b"m", input: b"", attr: None, roots: Roots::new(&[]).unwrap(),
-        mounts: Mounts::NONE, env: &[], ..
-    }).unwrap();
+        key: CallKey([0; 32]),
+        name: b"m",
+        input: b"",
+        attr: None,
+        roots: Roots::new(&[]).unwrap(),
+        mounts: Mounts::NONE,
+        env: &[],
+        ..
+    })
+    .unwrap();
     grants.clock.wall_ns = u64::MAX;
     let wire = crate::WireLimits { most_frame: 3, ..crate::WireLimits::SHIPPED };
     let mut host = Host::new(HostOpts { grants, wire, alloc: heap() });
@@ -1195,9 +1339,14 @@ fn oversized_clock_answer_is_a_wire_crash() {
 fn stdout_cap_is_cumulative_and_failure_discards_output() {
     let roots = Roots::new(&[Root { name: "out", kind: RootKind::Output }]).unwrap();
     let grants = Grants::build_script(BuildScriptOpts {
-        key: CallKey([0; 32]), roots, mounts: Mounts::NONE, env: &[],
-        output: crate::OutputCaps { most_out: 2, ..crate::OutputCaps::SCRIPT }, ..
-    }).unwrap();
+        key: CallKey([0; 32]),
+        roots,
+        mounts: Mounts::NONE,
+        env: &[],
+        output: crate::OutputCaps { most_out: 2, ..crate::OutputCaps::SCRIPT },
+        ..
+    })
+    .unwrap();
     let mut host = Host::new(HostOpts { grants, alloc: heap(), .. });
     let mut guest = Guest::new(GuestOpts { alloc: heap(), .. });
     exchange(&mut host, &mut guest, Nanos(0), &Call::Hello { protocol: crate::PROTOCOL }).unwrap();
@@ -1212,18 +1361,17 @@ fn oversized_word_replies_still_record_every_input() {
     let roots = Roots::new(&[
         Root { name: "tree", kind: RootKind::Tree { tree: Digest([3; 32]) } },
         Root { name: "out", kind: RootKind::Output },
-    ]).unwrap();
-    let mounts = Mounts::new(&[
-        Mount { spelling: b"/tree", root: RootId(0) },
-        Mount { spelling: b"/out", root: RootId(1) },
-    ], None, &roots).unwrap();
-    let env = [
-        EnvGrant { name: b"A", value: EnvValue::Set(b"123456") },
-        EnvGrant { name: b"B", value: EnvValue::Set(b"2") },
-    ];
-    let grants = Grants::build_script(BuildScriptOpts {
-        key: CallKey([7; 32]), roots, mounts, env: &env, ..
-    }).unwrap();
+    ])
+    .unwrap();
+    let mounts = Mounts::new(
+        &[Mount { spelling: b"/tree", root: RootId(0) }, Mount { spelling: b"/out", root: RootId(1) }],
+        None,
+        &roots,
+    )
+    .unwrap();
+    let env =
+        [EnvGrant { name: b"A", value: EnvValue::Set(b"123456") }, EnvGrant { name: b"B", value: EnvValue::Set(b"2") }];
+    let grants = Grants::build_script(BuildScriptOpts { key: CallKey([7; 32]), roots, mounts, env: &env, .. }).unwrap();
     let wire = crate::WireLimits { most_words: 6, ..crate::WireLimits::SHIPPED };
     let mut host = Host::new(HostOpts { grants, wire, alloc: heap() });
     let mut guest = Guest::new(GuestOpts { wire, alloc: heap() });
@@ -1232,8 +1380,11 @@ fn oversized_word_replies_still_record_every_input() {
         assert_eq!(exchange(&mut host, &mut guest, Nanos(1), &Call::CreateDir { path }).unwrap(), Some(Ans::Done));
     }
     for call in [
-        Call::EnvAll, Call::Args, Call::Look { path: b"/tree", want: Want::List },
-        Call::Look { path: b"/out", want: Want::List }, Call::Look { path: b"/out/abcdef", want: Want::List },
+        Call::EnvAll,
+        Call::Args,
+        Call::Look { path: b"/tree", want: Want::List },
+        Call::Look { path: b"/out", want: Want::List },
+        Call::Look { path: b"/out/abcdef", want: Want::List },
     ] {
         assert_eq!(exchange(&mut host, &mut guest, Nanos(2), &call).unwrap(), Some(Ans::Error(SysError::TooLarge)));
     }

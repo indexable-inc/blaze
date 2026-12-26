@@ -67,17 +67,17 @@ mod once_tests;
 // (D179's PUBLISHED).
 mod published;
 
+pub use barrier::{Arrived, Barrier, BarrierError, BarrierOpts};
 pub use blaze_atomics::{
     Counter, Flag, MonotonicCounter, PublishOnce, PublishedBool, PublishedU64, PublishedUsize, Seq,
 };
-pub use barrier::{Arrived, Barrier, BarrierError, BarrierOpts};
 pub use chan::{Chan, Closed, RecvError, SendError};
 pub use flight::{Flight, FlightError};
 pub use freeze::{Building, Frozen};
 pub use home::{LocalLazy, LocalLock, LocalOnce};
-pub use ranks::{Order, Rank, RankedGuard, RankedLock, Unranked};
 pub use once::{Once, OnceError};
 pub use published::{Published, PublishedError, Publisher};
+pub use ranks::{Order, Rank, RankedGuard, RankedLock, Unranked};
 pub use swap::Swap;
 
 pub use crate::own::{LocalShared, Released, Shared};
@@ -94,8 +94,8 @@ pub use blaze_core::lock::{LockGuard, ReadGuard, Signal, WriteGuard};
 /// this only where a writer changes a small part of a large value in place, and say why.
 pub use blaze_core::lock::ReadLock as RwLock;
 
-use blaze_stop::Stopped;
 use crate::cx::Cx;
+use blaze_stop::Stopped;
 
 /// The generic atomic, under a longer name. Prefer the named ones ([`Counter`], [`Flag`],
 /// [`PublishOnce`], [`Seq`]): each chooses its memory ordering inside and says why in one line,

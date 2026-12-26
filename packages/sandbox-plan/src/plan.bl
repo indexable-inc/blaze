@@ -95,7 +95,8 @@ impl Plan {
         with alloc = opts.alloc { Self::build(opts, plant) }
     }
 
-    fn build<P: Planted<HermeticPlant>, E>(opts: PlanOpts<'_, '_, E>, plant: P) -> Result<Plan, Fault> using alloc: Alloc<'_> {
+    fn build<P: Planted<HermeticPlant>, E>(opts: PlanOpts<'_, '_, E>, plant: P) -> Result<Plan, Fault>
+    using alloc: Alloc<'_> {
         let spec = opts.spec;
         let mut plan = LinearGuard::new(Plan { text: Vec::new(), rows: Vec::new() }, move |plan| plan.drop_with(alloc));
         if let Program::Stored { path, .. } = spec.program() {
@@ -126,7 +127,12 @@ impl Plan {
                         if path.is_root() {
                             plan.push(&[mount], false, Access::Read, Why::PackageFile(id))
                         } else {
-                            plan.push(&[mount, b"/", path.as_str().as_bytes()], false, Access::Read, Why::PackageFile(id))
+                            plan.push(
+                                &[mount, b"/", path.as_str().as_bytes()],
+                                false,
+                                Access::Read,
+                                Why::PackageFile(id),
+                            )
                         }
                     })?;
                 }
@@ -142,7 +148,8 @@ impl Plan {
         Ok(LinearGuard::dismiss(plan))
     }
 
-    fn push(&mut self, parts: &[&[u8]], subtree: bool, access: Access, why: Why) -> Result<(), Fault> using alloc: Alloc<'_> {
+    fn push(&mut self, parts: &[&[u8]], subtree: bool, access: Access, why: Why) -> Result<(), Fault>
+    using alloc: Alloc<'_> {
         let at = u32::try_from(self.rows.len()).map_err(|_| Fault::PlanOver { most: MOST_RULES })?;
         if at >= MOST_RULES {
             return Err(Fault::PlanOver { most: MOST_RULES });

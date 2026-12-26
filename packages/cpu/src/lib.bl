@@ -25,7 +25,10 @@
 
 pub mod portable;
 
-use core::{fmt, mem::{align_of, size_of}};
+use core::{
+    fmt,
+    mem::{align_of, size_of},
+};
 
 /// Zero-cost 16-byte aligned wrapper for statically aligned NEON vector loads and stores.
 #[repr(C, align(16))]
@@ -114,11 +117,7 @@ fn store_prefix<T, const N: usize>(dst: &mut [T], store: impl FnOnce(&mut [T; N]
     true
 }
 
-fn debug_vector<T: fmt::Debug>(
-    f: &mut fmt::Formatter<'_>,
-    name: &str,
-    lanes: impl FnOnce(Neon) -> T,
-) -> fmt::Result {
+fn debug_vector<T: fmt::Debug>(f: &mut fmt::Formatter<'_>, name: &str, lanes: impl FnOnce(Neon) -> T) -> fmt::Result {
     if let Some(neon) = Neon::detect() {
         f.debug_tuple(name).field(&lanes(neon)).finish()
     } else {
@@ -136,15 +135,21 @@ impl fmt::Debug for U8x16 {
 impl Neon {
     /// Broadcasts one value to every lane.
     #[inline(always)]
-    pub fn splat_u8x16(self, v: u8) -> U8x16 { U8x16(neon_core::splat_u8(v)) }
+    pub fn splat_u8x16(self, v: u8) -> U8x16 {
+        U8x16(neon_core::splat_u8(v))
+    }
 
     /// Loads a full register without requiring vector alignment.
     #[inline(always)]
-    pub fn load_u8x16(self, src: &[u8; 16]) -> U8x16 { U8x16(neon_core::load_u8(src)) }
+    pub fn load_u8x16(self, src: &[u8; 16]) -> U8x16 {
+        U8x16(neon_core::load_u8(src))
+    }
 
     /// Loads a full register from a 16-byte aligned array.
     #[inline(always)]
-    pub fn load_u8x16_aligned(self, src: &Align16<[u8; 16]>) -> U8x16 { self.load_u8x16(&src.0) }
+    pub fn load_u8x16_aligned(self, src: &Align16<[u8; 16]>) -> U8x16 {
+        self.load_u8x16(&src.0)
+    }
 
     /// Loads the first register, returning `None` if too few lanes are available.
     #[inline(always)]
@@ -154,7 +159,9 @@ impl Neon {
 
     /// Stores a full register without requiring vector alignment.
     #[inline(always)]
-    pub fn store_u8x16(self, dst: &mut [u8; 16], v: U8x16) { neon_core::store_u8(dst, v.0); }
+    pub fn store_u8x16(self, dst: &mut [u8; 16], v: U8x16) {
+        neon_core::store_u8(dst, v.0);
+    }
 
     /// Stores a full register to a 16-byte aligned array.
     #[inline(always)]
@@ -191,15 +198,21 @@ impl fmt::Debug for I32x4 {
 impl Neon {
     /// Broadcasts one value to every lane.
     #[inline(always)]
-    pub fn splat_i32x4(self, v: i32) -> I32x4 { I32x4(neon_core::splat_i32(v)) }
+    pub fn splat_i32x4(self, v: i32) -> I32x4 {
+        I32x4(neon_core::splat_i32(v))
+    }
 
     /// Loads a full register without requiring vector alignment.
     #[inline(always)]
-    pub fn load_i32x4(self, src: &[i32; 4]) -> I32x4 { I32x4(neon_core::load_i32(src)) }
+    pub fn load_i32x4(self, src: &[i32; 4]) -> I32x4 {
+        I32x4(neon_core::load_i32(src))
+    }
 
     /// Loads a full register from a 16-byte aligned array.
     #[inline(always)]
-    pub fn load_i32x4_aligned(self, src: &Align16<[i32; 4]>) -> I32x4 { self.load_i32x4(&src.0) }
+    pub fn load_i32x4_aligned(self, src: &Align16<[i32; 4]>) -> I32x4 {
+        self.load_i32x4(&src.0)
+    }
 
     /// Loads the first register, returning `None` if too few lanes are available.
     #[inline(always)]
@@ -209,7 +222,9 @@ impl Neon {
 
     /// Stores a full register without requiring vector alignment.
     #[inline(always)]
-    pub fn store_i32x4(self, dst: &mut [i32; 4], v: I32x4) { neon_core::store_i32(dst, v.0); }
+    pub fn store_i32x4(self, dst: &mut [i32; 4], v: I32x4) {
+        neon_core::store_i32(dst, v.0);
+    }
 
     /// Stores a full register to a 16-byte aligned array.
     #[inline(always)]
@@ -241,15 +256,21 @@ impl fmt::Debug for U32x4 {
 impl Neon {
     /// Broadcasts one value to every lane.
     #[inline(always)]
-    pub fn splat_u32x4(self, v: u32) -> U32x4 { U32x4(neon_core::splat_u32(v)) }
+    pub fn splat_u32x4(self, v: u32) -> U32x4 {
+        U32x4(neon_core::splat_u32(v))
+    }
 
     /// Loads a full register without requiring vector alignment.
     #[inline(always)]
-    pub fn load_u32x4(self, src: &[u32; 4]) -> U32x4 { U32x4(neon_core::load_u32(src)) }
+    pub fn load_u32x4(self, src: &[u32; 4]) -> U32x4 {
+        U32x4(neon_core::load_u32(src))
+    }
 
     /// Loads a full register from a 16-byte aligned array.
     #[inline(always)]
-    pub fn load_u32x4_aligned(self, src: &Align16<[u32; 4]>) -> U32x4 { self.load_u32x4(&src.0) }
+    pub fn load_u32x4_aligned(self, src: &Align16<[u32; 4]>) -> U32x4 {
+        self.load_u32x4(&src.0)
+    }
 
     /// Loads the first register, returning `None` if too few lanes are available.
     #[inline(always)]
@@ -259,7 +280,9 @@ impl Neon {
 
     /// Stores a full register without requiring vector alignment.
     #[inline(always)]
-    pub fn store_u32x4(self, dst: &mut [u32; 4], v: U32x4) { neon_core::store_u32(dst, v.0); }
+    pub fn store_u32x4(self, dst: &mut [u32; 4], v: U32x4) {
+        neon_core::store_u32(dst, v.0);
+    }
 
     /// Stores a full register to a 16-byte aligned array.
     #[inline(always)]
@@ -291,15 +314,21 @@ impl fmt::Debug for F32x4 {
 impl Neon {
     /// Broadcasts one value to every lane.
     #[inline(always)]
-    pub fn splat_f32x4(self, v: f32) -> F32x4 { F32x4(neon_core::splat_f32(v)) }
+    pub fn splat_f32x4(self, v: f32) -> F32x4 {
+        F32x4(neon_core::splat_f32(v))
+    }
 
     /// Loads a full register without requiring vector alignment.
     #[inline(always)]
-    pub fn load_f32x4(self, src: &[f32; 4]) -> F32x4 { F32x4(neon_core::load_f32(src)) }
+    pub fn load_f32x4(self, src: &[f32; 4]) -> F32x4 {
+        F32x4(neon_core::load_f32(src))
+    }
 
     /// Loads a full register from a 16-byte aligned array.
     #[inline(always)]
-    pub fn load_f32x4_aligned(self, src: &Align16<[f32; 4]>) -> F32x4 { self.load_f32x4(&src.0) }
+    pub fn load_f32x4_aligned(self, src: &Align16<[f32; 4]>) -> F32x4 {
+        self.load_f32x4(&src.0)
+    }
 
     /// Loads the first register, returning `None` if too few lanes are available.
     #[inline(always)]
@@ -309,7 +338,9 @@ impl Neon {
 
     /// Stores a full register without requiring vector alignment.
     #[inline(always)]
-    pub fn store_f32x4(self, dst: &mut [f32; 4], v: F32x4) { neon_core::store_f32(dst, v.0); }
+    pub fn store_f32x4(self, dst: &mut [f32; 4], v: F32x4) {
+        neon_core::store_f32(dst, v.0);
+    }
 
     /// Stores a full register to a 16-byte aligned array.
     #[inline(always)]
@@ -347,16 +378,13 @@ impl Neon {
 )]
 mod neon_core {
     use core::arch::aarch64::{
-        float32x4_t, int32x4_t, uint8x16_t, uint32x4_t, vaddq_f32, vaddq_s32, vaddq_u8,
-        vaddq_u32, vaddvq_s32, vaddvq_u8, vaddvq_u32, vandq_u8, vandq_u32, vceqq_f32, vceqq_s32,
-        vceqq_u8, vceqq_u32, vcltzq_s32, vdupq_n_f32, vdupq_n_s32, vdupq_n_u8,
-        vdupq_n_u32, veorq_u8, vfmaq_f32, vget_high_f32, vget_lane_f32, vget_low_f32,
-        vgetq_lane_f32, vld1q_f32, vld1q_s32, vld1q_u8, vld1q_u32, vmaxq_s32,
-        vmaxq_u8, vmaxq_u32, vmaxvq_s32, vmaxvq_u8, vmaxvq_u32, vminq_s32, vminq_u8, vminq_u32,
-        vminvq_s32, vminvq_u8, vminvq_u32, vmulq_f32, vmulq_s32, vmulq_u32, vorrq_u8, vpaddq_f32,
-        vqaddq_s32, vqaddq_u32, vqsubq_s32, vqsubq_u8, vqsubq_u32,
-        vreinterpretq_s32_u32, vst1q_f32, vst1q_s32, vst1q_u8,
-        vst1q_u32, vsubq_f32, vsubq_s32, vsubq_u8, vsubq_u32,
+        float32x4_t, int32x4_t, uint8x16_t, uint32x4_t, vaddq_f32, vaddq_s32, vaddq_u8, vaddq_u32, vaddvq_s32,
+        vaddvq_u8, vaddvq_u32, vandq_u8, vandq_u32, vceqq_f32, vceqq_s32, vceqq_u8, vceqq_u32, vcltzq_s32, vdupq_n_f32,
+        vdupq_n_s32, vdupq_n_u8, vdupq_n_u32, veorq_u8, vfmaq_f32, vget_high_f32, vget_lane_f32, vget_low_f32,
+        vgetq_lane_f32, vld1q_f32, vld1q_s32, vld1q_u8, vld1q_u32, vmaxq_s32, vmaxq_u8, vmaxq_u32, vmaxvq_s32,
+        vmaxvq_u8, vmaxvq_u32, vminq_s32, vminq_u8, vminq_u32, vminvq_s32, vminvq_u8, vminvq_u32, vmulq_f32, vmulq_s32,
+        vmulq_u32, vorrq_u8, vpaddq_f32, vqaddq_s32, vqaddq_u32, vqsubq_s32, vqsubq_u8, vqsubq_u32,
+        vreinterpretq_s32_u32, vst1q_f32, vst1q_s32, vst1q_u8, vst1q_u32, vsubq_f32, vsubq_s32, vsubq_u8, vsubq_u32,
     };
     #[cfg(test)]
     use core::arch::aarch64::{vcltzq_s8, vgetq_lane_u8, vpaddq_u8, vqaddq_u8, vqtbl1q_u8, vreinterpretq_s8_u8};
@@ -374,7 +402,9 @@ mod neon_core {
 
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn splat_u8(v: u8) -> RawU8x16 { unsafe { vdupq_n_u8(v) } }
+    pub fn splat_u8(v: u8) -> RawU8x16 {
+        unsafe { vdupq_n_u8(v) }
+    }
 
     #[inline(always)]
     pub fn load_u8(src: &[u8; 16]) -> RawU8x16 {
@@ -392,39 +422,61 @@ mod neon_core {
 
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn add_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 { unsafe { vaddq_u8(a, b) } }
+    pub fn add_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
+        unsafe { vaddq_u8(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn sub_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 { unsafe { vsubq_u8(a, b) } }
-    #[inline(always)]
-    // SAFETY: Neon proves ISA support. Only register operands are used.
-    #[cfg(test)]
-    pub fn sat_add_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 { unsafe { vqaddq_u8(a, b) } }
-    #[inline(always)]
-    // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn sat_sub_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 { unsafe { vqsubq_u8(a, b) } }
-    #[inline(always)]
-    // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn min_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 { unsafe { vminq_u8(a, b) } }
-    #[inline(always)]
-    // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn max_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 { unsafe { vmaxq_u8(a, b) } }
-    #[inline(always)]
-    // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn cmpeq_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 { unsafe { vceqq_u8(a, b) } }
-    #[inline(always)]
-    // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn and_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 { unsafe { vandq_u8(a, b) } }
-    #[inline(always)]
-    // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn or_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 { unsafe { vorrq_u8(a, b) } }
-    #[inline(always)]
-    // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn xor_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 { unsafe { veorq_u8(a, b) } }
+    pub fn sub_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
+        unsafe { vsubq_u8(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
     #[cfg(test)]
-    pub fn tbl16(table: RawU8x16, indices: RawU8x16) -> RawU8x16 { unsafe { vqtbl1q_u8(table, indices) } }
+    pub fn sat_add_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
+        unsafe { vqaddq_u8(a, b) }
+    }
+    #[inline(always)]
+    // SAFETY: Neon proves ISA support. Only register operands are used.
+    pub fn sat_sub_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
+        unsafe { vqsubq_u8(a, b) }
+    }
+    #[inline(always)]
+    // SAFETY: Neon proves ISA support. Only register operands are used.
+    pub fn min_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
+        unsafe { vminq_u8(a, b) }
+    }
+    #[inline(always)]
+    // SAFETY: Neon proves ISA support. Only register operands are used.
+    pub fn max_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
+        unsafe { vmaxq_u8(a, b) }
+    }
+    #[inline(always)]
+    // SAFETY: Neon proves ISA support. Only register operands are used.
+    pub fn cmpeq_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
+        unsafe { vceqq_u8(a, b) }
+    }
+    #[inline(always)]
+    // SAFETY: Neon proves ISA support. Only register operands are used.
+    pub fn and_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
+        unsafe { vandq_u8(a, b) }
+    }
+    #[inline(always)]
+    // SAFETY: Neon proves ISA support. Only register operands are used.
+    pub fn or_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
+        unsafe { vorrq_u8(a, b) }
+    }
+    #[inline(always)]
+    // SAFETY: Neon proves ISA support. Only register operands are used.
+    pub fn xor_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
+        unsafe { veorq_u8(a, b) }
+    }
+    #[inline(always)]
+    // SAFETY: Neon proves ISA support. Only register operands are used.
+    #[cfg(test)]
+    pub fn tbl16(table: RawU8x16, indices: RawU8x16) -> RawU8x16 {
+        unsafe { vqtbl1q_u8(table, indices) }
+    }
 
     #[inline(always)]
     #[cfg(test)]
@@ -447,19 +499,27 @@ mod neon_core {
 
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn hadd_u8(v: RawU8x16) -> u8 { unsafe { vaddvq_u8(v) } }
+    pub fn hadd_u8(v: RawU8x16) -> u8 {
+        unsafe { vaddvq_u8(v) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn hmin_u8(v: RawU8x16) -> u8 { unsafe { vminvq_u8(v) } }
+    pub fn hmin_u8(v: RawU8x16) -> u8 {
+        unsafe { vminvq_u8(v) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn hmax_u8(v: RawU8x16) -> u8 { unsafe { vmaxvq_u8(v) } }
+    pub fn hmax_u8(v: RawU8x16) -> u8 {
+        unsafe { vmaxvq_u8(v) }
+    }
 
     // --- I32x4 ---
 
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn splat_i32(v: i32) -> RawI32x4 { unsafe { vdupq_n_s32(v) } }
+    pub fn splat_i32(v: i32) -> RawI32x4 {
+        unsafe { vdupq_n_s32(v) }
+    }
 
     #[inline(always)]
     pub fn load_i32(src: &[i32; 4]) -> RawI32x4 {
@@ -477,28 +537,44 @@ mod neon_core {
 
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn add_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 { unsafe { vaddq_s32(a, b) } }
+    pub fn add_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 {
+        unsafe { vaddq_s32(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn sub_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 { unsafe { vsubq_s32(a, b) } }
+    pub fn sub_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 {
+        unsafe { vsubq_s32(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn sat_add_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 { unsafe { vqaddq_s32(a, b) } }
+    pub fn sat_add_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 {
+        unsafe { vqaddq_s32(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn sat_sub_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 { unsafe { vqsubq_s32(a, b) } }
+    pub fn sat_sub_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 {
+        unsafe { vqsubq_s32(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn mul_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 { unsafe { vmulq_s32(a, b) } }
+    pub fn mul_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 {
+        unsafe { vmulq_s32(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn min_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 { unsafe { vminq_s32(a, b) } }
+    pub fn min_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 {
+        unsafe { vminq_s32(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn max_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 { unsafe { vmaxq_s32(a, b) } }
+    pub fn max_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 {
+        unsafe { vmaxq_s32(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn cmpeq_i32(a: RawI32x4, b: RawI32x4) -> RawU32x4 { unsafe { vceqq_s32(a, b) } }
+    pub fn cmpeq_i32(a: RawI32x4, b: RawI32x4) -> RawU32x4 {
+        unsafe { vceqq_s32(a, b) }
+    }
 
     #[inline(always)]
     pub fn movemask_i32(v: RawI32x4) -> u8 {
@@ -514,19 +590,27 @@ mod neon_core {
 
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn hadd_i32(v: RawI32x4) -> i32 { unsafe { vaddvq_s32(v) } }
+    pub fn hadd_i32(v: RawI32x4) -> i32 {
+        unsafe { vaddvq_s32(v) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn hmin_i32(v: RawI32x4) -> i32 { unsafe { vminvq_s32(v) } }
+    pub fn hmin_i32(v: RawI32x4) -> i32 {
+        unsafe { vminvq_s32(v) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn hmax_i32(v: RawI32x4) -> i32 { unsafe { vmaxvq_s32(v) } }
+    pub fn hmax_i32(v: RawI32x4) -> i32 {
+        unsafe { vmaxvq_s32(v) }
+    }
 
     // --- U32x4 ---
 
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn splat_u32(v: u32) -> RawU32x4 { unsafe { vdupq_n_u32(v) } }
+    pub fn splat_u32(v: u32) -> RawU32x4 {
+        unsafe { vdupq_n_u32(v) }
+    }
 
     #[inline(always)]
     pub fn load_u32(src: &[u32; 4]) -> RawU32x4 {
@@ -542,28 +626,44 @@ mod neon_core {
 
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn add_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 { unsafe { vaddq_u32(a, b) } }
+    pub fn add_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 {
+        unsafe { vaddq_u32(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn sub_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 { unsafe { vsubq_u32(a, b) } }
+    pub fn sub_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 {
+        unsafe { vsubq_u32(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn sat_add_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 { unsafe { vqaddq_u32(a, b) } }
+    pub fn sat_add_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 {
+        unsafe { vqaddq_u32(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn sat_sub_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 { unsafe { vqsubq_u32(a, b) } }
+    pub fn sat_sub_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 {
+        unsafe { vqsubq_u32(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn mul_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 { unsafe { vmulq_u32(a, b) } }
+    pub fn mul_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 {
+        unsafe { vmulq_u32(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn min_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 { unsafe { vminq_u32(a, b) } }
+    pub fn min_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 {
+        unsafe { vminq_u32(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn max_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 { unsafe { vmaxq_u32(a, b) } }
+    pub fn max_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 {
+        unsafe { vmaxq_u32(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn cmpeq_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 { unsafe { vceqq_u32(a, b) } }
+    pub fn cmpeq_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 {
+        unsafe { vceqq_u32(a, b) }
+    }
 
     #[inline(always)]
     pub fn movemask_u32(v: RawU32x4) -> u8 {
@@ -573,19 +673,27 @@ mod neon_core {
 
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn hadd_u32(v: RawU32x4) -> u32 { unsafe { vaddvq_u32(v) } }
+    pub fn hadd_u32(v: RawU32x4) -> u32 {
+        unsafe { vaddvq_u32(v) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn hmin_u32(v: RawU32x4) -> u32 { unsafe { vminvq_u32(v) } }
+    pub fn hmin_u32(v: RawU32x4) -> u32 {
+        unsafe { vminvq_u32(v) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn hmax_u32(v: RawU32x4) -> u32 { unsafe { vmaxvq_u32(v) } }
+    pub fn hmax_u32(v: RawU32x4) -> u32 {
+        unsafe { vmaxvq_u32(v) }
+    }
 
     // --- F32x4 ---
 
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn splat_f32(v: f32) -> RawF32x4 { unsafe { vdupq_n_f32(v) } }
+    pub fn splat_f32(v: f32) -> RawF32x4 {
+        unsafe { vdupq_n_f32(v) }
+    }
 
     #[inline(always)]
     pub fn load_f32(src: &[f32; 4]) -> RawF32x4 {
@@ -601,13 +709,19 @@ mod neon_core {
 
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn add_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 { unsafe { vaddq_f32(a, b) } }
+    pub fn add_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 {
+        unsafe { vaddq_f32(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn sub_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 { unsafe { vsubq_f32(a, b) } }
+    pub fn sub_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 {
+        unsafe { vsubq_f32(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn mul_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 { unsafe { vmulq_f32(a, b) } }
+    pub fn mul_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 {
+        unsafe { vmulq_f32(a, b) }
+    }
 
     #[inline(always)]
     pub fn fma_f32(a: RawF32x4, b: RawF32x4, acc: RawF32x4) -> RawF32x4 {
@@ -618,13 +732,19 @@ mod neon_core {
 
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn min_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 { unsafe { simd_minimum_number_nsz(a, b) } }
+    pub fn min_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 {
+        unsafe { simd_minimum_number_nsz(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn max_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 { unsafe { simd_maximum_number_nsz(a, b) } }
+    pub fn max_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 {
+        unsafe { simd_maximum_number_nsz(a, b) }
+    }
     #[inline(always)]
     // SAFETY: Neon proves ISA support. Only register operands are used.
-    pub fn cmpeq_f32(a: RawF32x4, b: RawF32x4) -> RawU32x4 { unsafe { vceqq_f32(a, b) } }
+    pub fn cmpeq_f32(a: RawF32x4, b: RawF32x4) -> RawU32x4 {
+        unsafe { vceqq_f32(a, b) }
+    }
 
     #[inline(always)]
     pub fn hadd_f32(v: RawF32x4) -> f32 {
@@ -680,73 +800,195 @@ mod neon_core {
 
     const UNREACHABLE_MSG: &str = "blaze_cpu::Neon cannot be constructed on targets without NEON";
 
-    pub fn splat_u8(_: u8) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn load_u8(_: &[u8; 16]) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn store_u8(_: &mut [u8; 16], _: RawU8x16) { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn add_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn sub_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
+    pub fn splat_u8(_: u8) -> RawU8x16 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn load_u8(_: &[u8; 16]) -> RawU8x16 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn store_u8(_: &mut [u8; 16], _: RawU8x16) {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn add_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn sub_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
     #[cfg(test)]
-    pub fn sat_add_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn sat_sub_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn min_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn max_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn cmpeq_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn and_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn or_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn xor_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
+    pub fn sat_add_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn sat_sub_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn min_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn max_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn cmpeq_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn and_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn or_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn xor_u8(_: RawU8x16, _: RawU8x16) -> RawU8x16 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
     #[cfg(test)]
-    pub fn tbl16(_: RawU8x16, _: RawU8x16) -> RawU8x16 { unreachable!("{UNREACHABLE_MSG}") }
+    pub fn tbl16(_: RawU8x16, _: RawU8x16) -> RawU8x16 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
     #[cfg(test)]
-    pub fn movemask_u8(_: RawU8x16) -> u16 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn hadd_u8(_: RawU8x16) -> u8 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn hmin_u8(_: RawU8x16) -> u8 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn hmax_u8(_: RawU8x16) -> u8 { unreachable!("{UNREACHABLE_MSG}") }
+    pub fn movemask_u8(_: RawU8x16) -> u16 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn hadd_u8(_: RawU8x16) -> u8 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn hmin_u8(_: RawU8x16) -> u8 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn hmax_u8(_: RawU8x16) -> u8 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
 
-    pub fn splat_i32(_: i32) -> RawI32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn load_i32(_: &[i32; 4]) -> RawI32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn store_i32(_: &mut [i32; 4], _: RawI32x4) { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn add_i32(_: RawI32x4, _: RawI32x4) -> RawI32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn sub_i32(_: RawI32x4, _: RawI32x4) -> RawI32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn sat_add_i32(_: RawI32x4, _: RawI32x4) -> RawI32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn sat_sub_i32(_: RawI32x4, _: RawI32x4) -> RawI32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn mul_i32(_: RawI32x4, _: RawI32x4) -> RawI32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn min_i32(_: RawI32x4, _: RawI32x4) -> RawI32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn max_i32(_: RawI32x4, _: RawI32x4) -> RawI32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn cmpeq_i32(_: RawI32x4, _: RawI32x4) -> RawU32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn movemask_i32(_: RawI32x4) -> u8 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn hadd_i32(_: RawI32x4) -> i32 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn hmin_i32(_: RawI32x4) -> i32 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn hmax_i32(_: RawI32x4) -> i32 { unreachable!("{UNREACHABLE_MSG}") }
+    pub fn splat_i32(_: i32) -> RawI32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn load_i32(_: &[i32; 4]) -> RawI32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn store_i32(_: &mut [i32; 4], _: RawI32x4) {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn add_i32(_: RawI32x4, _: RawI32x4) -> RawI32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn sub_i32(_: RawI32x4, _: RawI32x4) -> RawI32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn sat_add_i32(_: RawI32x4, _: RawI32x4) -> RawI32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn sat_sub_i32(_: RawI32x4, _: RawI32x4) -> RawI32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn mul_i32(_: RawI32x4, _: RawI32x4) -> RawI32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn min_i32(_: RawI32x4, _: RawI32x4) -> RawI32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn max_i32(_: RawI32x4, _: RawI32x4) -> RawI32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn cmpeq_i32(_: RawI32x4, _: RawI32x4) -> RawU32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn movemask_i32(_: RawI32x4) -> u8 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn hadd_i32(_: RawI32x4) -> i32 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn hmin_i32(_: RawI32x4) -> i32 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn hmax_i32(_: RawI32x4) -> i32 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
 
-    pub fn splat_u32(_: u32) -> RawU32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn load_u32(_: &[u32; 4]) -> RawU32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn store_u32(_: &mut [u32; 4], _: RawU32x4) { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn add_u32(_: RawU32x4, _: RawU32x4) -> RawU32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn sub_u32(_: RawU32x4, _: RawU32x4) -> RawU32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn sat_add_u32(_: RawU32x4, _: RawU32x4) -> RawU32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn sat_sub_u32(_: RawU32x4, _: RawU32x4) -> RawU32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn mul_u32(_: RawU32x4, _: RawU32x4) -> RawU32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn min_u32(_: RawU32x4, _: RawU32x4) -> RawU32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn max_u32(_: RawU32x4, _: RawU32x4) -> RawU32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn cmpeq_u32(_: RawU32x4, _: RawU32x4) -> RawU32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn movemask_u32(_: RawU32x4) -> u8 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn hadd_u32(_: RawU32x4) -> u32 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn hmin_u32(_: RawU32x4) -> u32 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn hmax_u32(_: RawU32x4) -> u32 { unreachable!("{UNREACHABLE_MSG}") }
+    pub fn splat_u32(_: u32) -> RawU32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn load_u32(_: &[u32; 4]) -> RawU32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn store_u32(_: &mut [u32; 4], _: RawU32x4) {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn add_u32(_: RawU32x4, _: RawU32x4) -> RawU32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn sub_u32(_: RawU32x4, _: RawU32x4) -> RawU32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn sat_add_u32(_: RawU32x4, _: RawU32x4) -> RawU32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn sat_sub_u32(_: RawU32x4, _: RawU32x4) -> RawU32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn mul_u32(_: RawU32x4, _: RawU32x4) -> RawU32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn min_u32(_: RawU32x4, _: RawU32x4) -> RawU32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn max_u32(_: RawU32x4, _: RawU32x4) -> RawU32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn cmpeq_u32(_: RawU32x4, _: RawU32x4) -> RawU32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn movemask_u32(_: RawU32x4) -> u8 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn hadd_u32(_: RawU32x4) -> u32 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn hmin_u32(_: RawU32x4) -> u32 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn hmax_u32(_: RawU32x4) -> u32 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
 
-    pub fn splat_f32(_: f32) -> RawF32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn load_f32(_: &[f32; 4]) -> RawF32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn store_f32(_: &mut [f32; 4], _: RawF32x4) { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn add_f32(_: RawF32x4, _: RawF32x4) -> RawF32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn sub_f32(_: RawF32x4, _: RawF32x4) -> RawF32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn mul_f32(_: RawF32x4, _: RawF32x4) -> RawF32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn fma_f32(_: RawF32x4, _: RawF32x4, _: RawF32x4) -> RawF32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn min_f32(_: RawF32x4, _: RawF32x4) -> RawF32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn max_f32(_: RawF32x4, _: RawF32x4) -> RawF32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn cmpeq_f32(_: RawF32x4, _: RawF32x4) -> RawU32x4 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn hadd_f32(_: RawF32x4) -> f32 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn hmin_f32(_: RawF32x4) -> f32 { unreachable!("{UNREACHABLE_MSG}") }
-    pub fn hmax_f32(_: RawF32x4) -> f32 { unreachable!("{UNREACHABLE_MSG}") }
+    pub fn splat_f32(_: f32) -> RawF32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn load_f32(_: &[f32; 4]) -> RawF32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn store_f32(_: &mut [f32; 4], _: RawF32x4) {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn add_f32(_: RawF32x4, _: RawF32x4) -> RawF32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn sub_f32(_: RawF32x4, _: RawF32x4) -> RawF32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn mul_f32(_: RawF32x4, _: RawF32x4) -> RawF32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn fma_f32(_: RawF32x4, _: RawF32x4, _: RawF32x4) -> RawF32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn min_f32(_: RawF32x4, _: RawF32x4) -> RawF32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn max_f32(_: RawF32x4, _: RawF32x4) -> RawF32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn cmpeq_f32(_: RawF32x4, _: RawF32x4) -> RawU32x4 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn hadd_f32(_: RawF32x4) -> f32 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn hmin_f32(_: RawF32x4) -> f32 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
+    pub fn hmax_f32(_: RawF32x4) -> f32 {
+        unreachable!("{UNREACHABLE_MSG}")
+    }
 }
 
 // =================================================================================================
@@ -1202,7 +1444,8 @@ mod tests {
         assert!(!neon.store_f32x4_slice(&mut short_f32, neon.splat_f32x4(7.0)));
 
         // Unaligned byte buffer offset by 1..3 bytes + aligned `Align16` round trips.
-        let raw_bytes: [u8; 20] = core::array::from_fn(|i| u8::try_from(i).expect("20 bytes").wrapping_mul(13).wrapping_add(5));
+        let raw_bytes: [u8; 20] =
+            core::array::from_fn(|i| u8::try_from(i).expect("20 bytes").wrapping_mul(13).wrapping_add(5));
         let v_unaligned = neon.load_u8x16_slice(&raw_bytes[3..]).expect("17 bytes >= 16");
         let mut aligned_u8 = Align16([0u8; 16]);
         neon.store_u8x16_aligned(&mut aligned_u8, v_unaligned);
@@ -1239,10 +1482,8 @@ mod tests {
 
         // Classic Teddy / lexer low-nibble classification using `tbl16` + `cmpeq` + `movemask`:
         // Classify ASCII whitespace/digits in 16 bytes with zero `unsafe`.
-        let lut_arr: [u8; 16] = [
-            0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
-            0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
-        ];
+        let lut_arr: [u8; 16] =
+            [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80];
         // Indices include in-range (0..16) and out-of-range (>= 16, which MUST yield 0).
         let idx_arr: [u8; 16] = [0, 7, 15, 16, 255, 6, 14, 17, 7, 8, 15, 200, 3, 7, 128, 15];
         let lut = neon.load_u8x16(&lut_arr);

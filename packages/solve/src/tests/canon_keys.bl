@@ -16,14 +16,14 @@
 //! The oracle is a model: a term drawn as a small tree, and its variables renumbered by first
 //! occurrence, printed. Two terms are equal up to renaming when the printings are equal.
 
-use blaze_own::Int as _;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use blaze_own::Int as _;
 
-use blaze_own::{Vec as OwnVec, cap};
 use crate::guarded::guard;
+use blaze_own::{Vec as OwnVec, cap};
 use blaze_sim::{Broken, Config, Tape, check, controls};
 
 use crate::canon::Canon;
@@ -289,7 +289,9 @@ fn associated_const_predicates_check_the_normalized_value() -> Result<(), crate:
     use crate::testing::parse::parse_file;
     use crate::testing::world::{World, def_of};
 
-    let file = match parse_file("lang(sized) trait Sized\ntrait Count { const N: usize; }\nimpl Count for bool { const N: usize = {7}; }") {
+    let file = match parse_file(
+        "lang(sized) trait Sized\ntrait Count { const N: usize; }\nimpl Count for bool { const N: usize = {7}; }",
+    ) {
         Ok(file) => file,
         Err(e) => panic!("const declarations: {e}"),
     };
@@ -331,8 +333,8 @@ fn associated_const_predicates_check_the_normalized_value() -> Result<(), crate:
 
 #[test]
 fn canonical_keys_reject_invalid_integer_and_const_widths() -> Result<(), SolveError> {
-    use core::num::NonZeroU8;
     use crate::term::{IntTy, ValTy};
+    use core::num::NonZeroU8;
 
     let alloc = blaze_own::testing::heap().alloc();
     let mut tys = TestTys::new();
@@ -359,11 +361,7 @@ fn canonical_keys_reject_invalid_integer_and_const_widths() -> Result<(), SolveE
     }
     let Some(i127) = IntTy::bits(127) else { panic!("i127 is valid") };
     let Some(u127) = UintTy::bits(127) else { panic!("u127 is valid") };
-    for kind in [
-        TyKind::Int(i127),
-        TyKind::Uint(u127),
-        TyKind::ConstValue(unsigned, 1),
-    ] {
+    for kind in [TyKind::Int(i127), TyKind::Uint(u127), TyKind::ConstValue(unsigned, 1)] {
         let valid = tys.mk(kind)?;
         with alloc = alloc { canon.term_into(&tys, &mut words.0, valid) }?;
         canon.clear();

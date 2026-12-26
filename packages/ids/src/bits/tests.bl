@@ -5,10 +5,7 @@ use blaze_sim::Config;
 
 use crate::rng::SplitMix64;
 
-use super::{
-    AtomicBitSlice, AtomicBits, BitArray, BitMatrix, BitSlice, Bits, Ordering, Ranked,
-    rank_in, ranks_of,
-};
+use super::{AtomicBitSlice, AtomicBits, BitArray, BitMatrix, BitSlice, Bits, Ordering, Ranked, rank_in, ranks_of};
 
 type BitSet<I> = Bits<Vec<u64>, I>;
 
@@ -114,10 +111,7 @@ fn ranges_match_a_bit_at_a_time() {
         assert_eq!(fast.first_absent(), absent);
         let want: Vec<usize> = (0..size).filter(|&it| slow[it]).collect();
         assert_eq!(fast.iter().collect::<Vec<_>>(), want);
-        assert_eq!(
-            fast.iter().rev().collect::<Vec<_>>(),
-            want.iter().rev().copied().collect::<Vec<_>>()
-        );
+        assert_eq!(fast.iter().rev().collect::<Vec<_>>(), want.iter().rev().copied().collect::<Vec<_>>());
     }
 }
 
@@ -449,9 +443,8 @@ fn reads_and_writes_allocate_nothing() {
 fn the_set_is_the_reference() {
     blaze_sim::check(Config::cases(if cfg!(miri) { 16 } else { 256 }), |tape| {
         let len: usize = tape.int_in(1..=399, "len");
-        let ops: Vec<(u8, usize)> = tape.vec(0..=199, "ops", |tape| {
-            (tape.int_in(0..=3, "op"), tape.int_in(0..=len - 1, "at"))
-        });
+        let ops: Vec<(u8, usize)> =
+            tape.vec(0..=199, "ops", |tape| (tape.int_in(0..=3, "op"), tape.int_in(0..=len - 1, "at")));
         let mut set = BitSet::<usize>::new(len);
         let mut reference = reference::Bits::new(len);
         for (op, at) in ops {
@@ -467,10 +460,7 @@ fn the_set_is_the_reference() {
         }
         let want: Vec<usize> = (0..len).filter(|&at| reference.contains(at)).collect();
         assert_eq!(set.iter().collect::<Vec<_>>(), want.clone());
-        assert_eq!(
-            set.iter().rev().collect::<Vec<_>>(),
-            want.iter().rev().copied().collect::<Vec<_>>()
-        );
+        assert_eq!(set.iter().rev().collect::<Vec<_>>(), want.iter().rev().copied().collect::<Vec<_>>());
         assert_eq!(set.count(), want.len());
         assert_eq!(set.iter().count(), want.len());
         assert_eq!(set.is_empty(), want.is_empty());
@@ -517,10 +507,7 @@ fn set_operations_are_the_references() {
             _ => x.subtract(&y),
         };
         assert_eq!(said, changed);
-        assert_eq!(
-            x.iter().collect::<Vec<_>>(),
-            (0..len).filter(|&at| rx.contains(at)).collect::<Vec<_>>()
-        );
+        assert_eq!(x.iter().collect::<Vec<_>>(), (0..len).filter(|&at| rx.contains(at)).collect::<Vec<_>>());
         let subset = (0..len).all(|at| !rx.contains(at) || ry.contains(at));
         assert_eq!(x.is_subset(&y), subset);
     });
@@ -544,8 +531,7 @@ fn both_ends_meet() {
             }
         }
         front.extend(back.into_iter().rev());
-        let want: Vec<usize> =
-            (0..words.len() * 64).filter(|&at| words[at / 64] >> (at % 64) & 1 == 1).collect();
+        let want: Vec<usize> = (0..words.len() * 64).filter(|&at| words[at / 64] >> (at % 64) & 1 == 1).collect();
         assert_eq!(front, want);
     });
 }

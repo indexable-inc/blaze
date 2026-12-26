@@ -57,8 +57,8 @@ mod table;
 mod tests;
 
 use nfa::{Nfa, PikeVmScratch};
-use table::{Found, Tables};
 pub use parse::{NamedCapture, ParseOptions};
+use table::{Found, Tables};
 
 // Bound speculative reservations only. Fallible pushes grow larger buffers as needed.
 const INITIAL_ITEMS: usize = 4096;
@@ -187,11 +187,7 @@ impl fmt::Display for RegexError {
                 write!(f, "regex: byte {}: unclosed character class `[`", self.offset)
             }
             RegexErrorKind::InvalidClassRange { start, end } => {
-                write!(
-                    f,
-                    "regex: byte {}: invalid character class range `{start}-{end}`",
-                    self.offset
-                )
+                write!(f, "regex: byte {}: invalid character class range `{start}-{end}`", self.offset)
             }
             RegexErrorKind::InvalidEscape => {
                 write!(f, "regex: byte {}: invalid escape sequence", self.offset)
@@ -211,18 +207,10 @@ impl fmt::Display for RegexError {
                 )
             }
             RegexErrorKind::InvalidCaptureName => {
-                write!(
-                    f,
-                    "regex: byte {}: invalid or unterminated capture group name in `(?<name>...)`",
-                    self.offset
-                )
+                write!(f, "regex: byte {}: invalid or unterminated capture group name in `(?<name>...)`", self.offset)
             }
             RegexErrorKind::DuplicateCaptureName => {
-                write!(
-                    f,
-                    "regex: byte {}: duplicate capture group name",
-                    self.offset
-                )
+                write!(f, "regex: byte {}: duplicate capture group name", self.offset)
             }
             RegexErrorKind::NewlineInLine => {
                 write!(f, "regex: byte {}: a match lies in one line, so it has no newline", self.offset)
@@ -234,32 +222,16 @@ impl fmt::Display for RegexError {
                 write!(f, "regex: byte {}: invalid inline flag", self.offset)
             }
             RegexErrorKind::TooManyStates { limit } => {
-                write!(
-                    f,
-                    "regex: byte {}: compiled NFA exceeded state limit ({limit})",
-                    self.offset
-                )
+                write!(f, "regex: byte {}: compiled NFA exceeded state limit ({limit})", self.offset)
             }
             RegexErrorKind::TooManyCaptures { limit } => {
-                write!(
-                    f,
-                    "regex: byte {}: capturing group count exceeded limit ({limit})",
-                    self.offset
-                )
+                write!(f, "regex: byte {}: capturing group count exceeded limit ({limit})", self.offset)
             }
             RegexErrorKind::RepeatTooLarge { count, limit } => {
-                write!(
-                    f,
-                    "regex: byte {}: repetition count {count} exceeds limit {limit}",
-                    self.offset
-                )
+                write!(f, "regex: byte {}: repetition count {count} exceeds limit {limit}", self.offset)
             }
             RegexErrorKind::StepLimitExceeded { steps, limit } => {
-                write!(
-                    f,
-                    "regex: byte {}: match exceeded step budget ({steps} / {limit})",
-                    self.offset
-                )
+                write!(f, "regex: byte {}: match exceeded step budget ({steps} / {limit})", self.offset)
             }
             RegexErrorKind::Alloc(err) => {
                 write!(f, "regex: allocation failed ({err})")
@@ -425,8 +397,7 @@ impl<A: Allocator> Regex<A> {
             nfa.longest = options.longest;
             Ok(Self {
                 nfa,
-                named_captures: cap::Vec::try_from_slice(ast.named_captures.as_slice())
-                    .map_err(RegexError::alloc)?,
+                named_captures: cap::Vec::try_from_slice(ast.named_captures.as_slice()).map_err(RegexError::alloc)?,
                 capture_names: replace_linear(&mut ast.capture_names, cap::String::new()),
             })
         }
@@ -483,12 +454,7 @@ impl<A: Allocator> Regex<A> {
     }
 
     /// Return `true` if `self` matches anywhere in `text` within `max_steps` PikeVM steps.
-    pub fn is_match<S: Allocator + Copy>(
-        &self,
-        text: &str,
-        max_steps: usize,
-        scratch: S,
-    ) -> Result<bool, RegexError> {
+    pub fn is_match<S: Allocator + Copy>(&self, text: &str, max_steps: usize, scratch: S) -> Result<bool, RegexError> {
         let mut vm = PikeVmScratch::new(self.nfa.state_count(), 0, scratch)?;
         let mut tables = if table::pays(text) { self.nfa.tables_for(text, max_steps, scratch)? } else { None };
         Search::new(&self.nfa, &mut vm, tables.as_mut(), 0, max_steps).next(text, 0)
@@ -530,11 +496,7 @@ impl<A: Allocator> Regex<A> {
 
     /// Find all non-overlapping leftmost-first matches in `text`.
     /// The scan shares the smaller of `max_steps` and `32 * (text.len() + 1) * state_count`.
-    pub fn find_all(
-        &self,
-        text: &str,
-        max_steps: usize,
-    ) -> Result<cap::Vec<Match>, RegexError> using alloc: Alloc<'_> {
+    pub fn find_all(&self, text: &str, max_steps: usize) -> Result<cap::Vec<Match>, RegexError> using alloc: Alloc<'_> {
         let max_steps = self.scan_limit(text, max_steps);
         let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), 2, alloc)?;
         let mut tables = if table::pays(text) { self.nfa.tables_for(text, max_steps, alloc)? } else { None };
@@ -611,12 +573,8 @@ impl<A: Allocator> Regex<A> {
     ///
     /// Supports capture-group expansion in `replacement`: `$0`, `$N`, `${N}`, and `$$` (literal
     /// `$`). An unescaped `$` not followed by digits, `{digits}`, or `$` is emitted literally.
-    pub fn replace_all(
-        &self,
-        text: &str,
-        replacement: &str,
-        max_steps: usize,
-    ) -> Result<cap::String, RegexError> using alloc: Alloc<'_> {
+    pub fn replace_all(&self, text: &str, replacement: &str, max_steps: usize) -> Result<cap::String, RegexError>
+    using alloc: Alloc<'_> {
         let uses_captures = replacement.as_bytes().contains(&b'$');
         let slots = if uses_captures { self.nfa.num_slots() } else { 2 };
         let max_steps = self.scan_limit(text, max_steps);
@@ -641,13 +599,7 @@ impl<A: Allocator> Regex<A> {
                 out.try_push_str(prefix).map_err(RegexError::alloc)?;
             }
             if uses_captures {
-                expand_replacement(
-                    text,
-                    replacement,
-                    search.vm.best_slots(),
-                    self.nfa.num_groups(),
-                    &mut out,
-                )?;
+                expand_replacement(text, replacement, search.vm.best_slots(), self.nfa.num_groups(), &mut out)?;
             } else {
                 out.try_push_str(replacement).map_err(RegexError::alloc)?;
             }
@@ -668,11 +620,8 @@ impl<A: Allocator> Regex<A> {
 
     /// Split `text` on every non-overlapping match, returning borrowed slices of `text`.
     /// Uses the same shared step ceiling as [`Self::find_all`].
-    pub fn split<'t>(
-        &self,
-        text: &'t str,
-        max_steps: usize,
-    ) -> Result<cap::Vec<&'t str>, RegexError> using alloc: Alloc<'_> {
+    pub fn split<'t>(&self, text: &'t str, max_steps: usize) -> Result<cap::Vec<&'t str>, RegexError>
+    using alloc: Alloc<'_> {
         let max_steps = self.scan_limit(text, max_steps);
         let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), 2, alloc)?;
         let mut tables = if table::pays(text) { self.nfa.tables_for(text, max_steps, alloc)? } else { None };

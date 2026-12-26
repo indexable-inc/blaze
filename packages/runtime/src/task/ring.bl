@@ -1,7 +1,7 @@
 //! Thread-local handoff between a batch and its spawned task.
-use core::cell::Cell;
-use blaze_work_queue::ring::RingEnd;
 use super::threads::Header;
+use blaze_work_queue::ring::RingEnd;
+use core::cell::Cell;
 
 /// The ring a batch's spawn on this thread hands to the job that spawn makes. A `Cell` set and
 /// taken on one thread around one spawn: no borrow of it is held across a run or a wait (rule
@@ -43,12 +43,13 @@ mod model {
     };
     use blaze_own::{Arc, Vec, testing::TestHeap};
 
-    use blaze_work_queue::{claim::{Claim, ClaimPlant, Start}, ring::{EndRing, PoolPlant, end_task}};
     use crate::{
         rt::catch_unwind,
-        task::{
-            help::{HelpPlant, Helped, Joining, drive},
-        },
+        task::help::{HelpPlant, Helped, Joining, drive},
+    };
+    use blaze_work_queue::{
+        claim::{Claim, ClaimPlant, Start},
+        ring::{EndRing, PoolPlant, end_task},
     };
 
     const TASKS: usize = 2;

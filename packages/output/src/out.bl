@@ -65,8 +65,8 @@ use core::fmt;
 use blaze_text::{Show, Text};
 
 pub use crate::fmt::println;
-use blaze_stop::Stopped;
 use blaze_runtime::{cx::Cx, io::Io};
+use blaze_stop::Stopped;
 
 /// The most bytes one `line` or `write` formats on the stack before appending them to the
 /// world's buffer: a call that says no more than this is appended whole, at once.
@@ -175,7 +175,11 @@ impl Out {
     /// A chain of blaze-text writers and a line feed, appended as [`Out::line`] appends. What
     /// `println!` becomes:
     /// `out.line_with(cx, |o| o.str("x = ").int(x))?`.
-    pub fn line_with(&self, cx: &Cx, write: impl for<'o, 'h> FnOnce(&'o mut Held<'h>) -> &'o mut Held<'h>) -> Result<(), OutError> {
+    pub fn line_with(
+        &self,
+        cx: &Cx,
+        write: impl for<'o, 'h> FnOnce(&'o mut Held<'h>) -> &'o mut Held<'h>,
+    ) -> Result<(), OutError> {
         self.held(cx, |held| {
             blaze_text::Put::put_byte(write(held), b'\n');
         })
@@ -183,7 +187,11 @@ impl Out {
 
     /// A chain of blaze-text writers, with nothing after it, appended as [`Out::line`]
     /// appends. What `print!` becomes.
-    pub fn write_with(&self, cx: &Cx, write: impl for<'o, 'h> FnOnce(&'o mut Held<'h>) -> &'o mut Held<'h>) -> Result<(), OutError> {
+    pub fn write_with(
+        &self,
+        cx: &Cx,
+        write: impl for<'o, 'h> FnOnce(&'o mut Held<'h>) -> &'o mut Held<'h>,
+    ) -> Result<(), OutError> {
         self.held(cx, |held| {
             write(held);
         })
@@ -385,7 +393,9 @@ fn the_writer_is_a_put_sink_that_keeps_its_first_failure() {
 
     let budget = core::time::Duration::from_secs(60);
     let (sunk, said) = (Io::sim(3), Io::sim(3));
-    let (Ok(cx_sunk), Ok(cx_said)) = (sunk.cx(budget, blaze_runtime::mem::TASK_FRAME), said.cx(budget, blaze_runtime::mem::TASK_FRAME)) else {
+    let (Ok(cx_sunk), Ok(cx_said)) =
+        (sunk.cx(budget, blaze_runtime::mem::TASK_FRAME), said.cx(budget, blaze_runtime::mem::TASK_FRAME))
+    else {
         panic!("a test's root frame is made");
     };
     let (Some(out_sunk), Some(out_said)) = (Out::of(&sunk), Out::of(&said)) else { panic!("Io::sim offers out") };
@@ -397,11 +407,16 @@ fn the_writer_is_a_put_sink_that_keeps_its_first_failure() {
     assert!(written(&sunk).is_some() && written(&sunk) == written(&said), "the sink and Out::write put the same bytes");
 
     let stopped = Io::sim(4);
-    let Ok(cx_stopped) = stopped.cx(core::time::Duration::ZERO, blaze_runtime::mem::TASK_FRAME) else { panic!("a root frame") };
+    let Ok(cx_stopped) = stopped.cx(core::time::Duration::ZERO, blaze_runtime::mem::TASK_FRAME) else {
+        panic!("a root frame")
+    };
     let Some(out_stopped) = Out::of(&stopped) else { panic!("Io::sim offers out") };
     let mut writer = out_stopped.with(&cx_stopped);
     writer.str("never");
-    assert!(matches!(writer.finish(), Err(OutError { why: OutWhy::Stopped(_), .. })), "a stopped context's write is refused, and said");
+    assert!(
+        matches!(writer.finish(), Err(OutError { why: OutWhy::Stopped(_), .. })),
+        "a stopped context's write is refused, and said"
+    );
 }
 
 /// Invariant: a chain through `line_with` and `write_with` puts on the stream exactly what
@@ -418,14 +433,15 @@ fn chains_say_what_format_says() {
         let n = tape.next_u64("n");
         let x = tape.f64("x");
         let word = *tape.one_of(&["", "a", "naïve", "0123456789abcdef"], "word");
-        let held = u64::try_from(HELD)
-            .map_err(|_| Broke::Harness("buffer size exceeds u64".into()))?;
+        let held = u64::try_from(HELD).map_err(|_| Broke::Harness("buffer size exceeds u64".into()))?;
         let times = tape.below(3 * held / 16, "times");
-        let repeats = usize::try_from(times)
-            .map_err(|_| Broke::Harness("repeat count exceeds usize".into()))?;
+        let repeats = usize::try_from(times).map_err(|_| Broke::Harness("repeat count exceeds usize".into()))?;
         let long = word.repeat(repeats);
         let (chain, format) = (Io::sim(1), Io::sim(1));
-        let (cx_chain, cx_format) = (chain.cx(core::time::Duration::from_secs(60), blaze_runtime::mem::TASK_FRAME), format.cx(core::time::Duration::from_secs(60), blaze_runtime::mem::TASK_FRAME));
+        let (cx_chain, cx_format) = (
+            chain.cx(core::time::Duration::from_secs(60), blaze_runtime::mem::TASK_FRAME),
+            format.cx(core::time::Duration::from_secs(60), blaze_runtime::mem::TASK_FRAME),
+        );
         let (Ok(cx_chain), Ok(cx_format)) = (cx_chain, cx_format) else {
             return Err(Broke::Harness("no root frame".into()));
         };
@@ -541,14 +557,12 @@ impl blaze_text::Put for Writer<'_> {
 }
 
 /// Write a line to the standard output capability in scope.
-pub fn print<T: Text + Show>(text: T) -> Result<(), OutError>
-using out: &Out, cx: &Cx {
+pub fn print<T: Text + Show>(text: T) -> Result<(), OutError> using out: &Out, cx: &Cx {
     line_on(out, cx, Stream::Out, text)
 }
 
 /// Write a line to the standard error capability in scope.
-pub fn eprint<T: Text + Show>(text: T) -> Result<(), OutError>
-using out: &Out, cx: &Cx {
+pub fn eprint<T: Text + Show>(text: T) -> Result<(), OutError> using out: &Out, cx: &Cx {
     line_on(out, cx, Stream::Err, text)
 }
 

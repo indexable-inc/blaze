@@ -1,106 +1,126 @@
 //! The same distance parameter works in both directions. Moving down
 //! or toward the mast retraces the cycle without popping to another rung.
-use crate::{body::Rig, pose::{Pose,cycle,ease,gait::step,contact::{sign,lift}},watch::Sailor};
-use math::Vec3;
+use crate::{
+    body::Rig,
+    pose::{
+        Pose,
+        contact::{lift, sign},
+        cycle, ease,
+        gait::step,
+    },
+    watch::Sailor,
+};
 use core::f64::consts::PI;
+use math::Vec3;
 
 // The original footrope hangs from two points on each arm. Match its
 // nine straight sections rather than placing feet on the smooth arc.
-fn sag(at:f64, reach:f64) -> f64 {
-    let i = 9.0*((at.abs()-0.35)/(reach-0.5)).clamp(0.0,1.0);
+fn sag(at: f64, reach: f64) -> f64 {
+    let i = 9.0 * ((at.abs() - 0.35) / (reach - 0.5)).clamp(0.0, 1.0);
     let j = math::floor(i);
-    let depth = |n:f64| math::pow(math::sin(PI*(0.1+0.92*n/9.0).min(1.0)).max(0.0),0.35);
+    let depth = |n: f64| math::pow(math::sin(PI * (0.1 + 0.92 * n / 9.0).min(1.0)).max(0.0), 0.35);
     let a = depth(j);
-    a+(depth(j+1.0)-a)*(i-j)
+    a + (depth(j + 1.0) - a) * (i - j)
 }
 
 impl Pose {
     // A hand waiting for the next rung stands with both boots down.
     // Distance drives the last steps, so they slow to rest in a queue.
-    fn approach(mut self, q:Sailor, rig:Rig) {
-        let speed = (q.path.speed/1.1).min(1.0);
-        let (s,c) = math::sin_cos(q.path.facing);
+    fn approach(mut self, q: Sailor, rig: Rig) {
+        let speed = (q.path.speed / 1.1).min(1.0);
+        let (s, c) = math::sin_cos(q.path.facing);
         self.frame.hip = 0.87;
         for i in 0..2 {
-            let k = cycle(q.path.stride+0.5*i as f64);
-            let (step,heel) = step(k,0.9,0.62);
-            let x = speed*step+sign(i)*0.05;
-            let y = sign(i)*0.14;
-            self.frame.feet[i] = rig.local_offset(Vec3::new(x*c-y*s,x*s+y*c,speed*heel*0.08));
-            self.frame.hands[i] = Vec3::new(0.07-speed*step,sign(i)*0.27,0.82);
+            let k = cycle(q.path.stride + 0.5 * i as f64);
+            let (step, heel) = step(k, 0.9, 0.62);
+            let x = speed * step + sign(i) * 0.05;
+            let y = sign(i) * 0.14;
+            self.frame.feet[i] = rig.local_offset(Vec3::new(x * c - y * s, x * s + y * c, speed * heel * 0.08));
+            self.frame.hands[i] = Vec3::new(0.07 - speed * step, sign(i) * 0.27, 0.82);
         }
     }
 
     // The feet transfer at the rail. A hand displaced by the queue
     // may still be reaching as the first boot rises. Blend that last
     // approach over the lift, retracing it on the way back to deck.
-    fn board(mut self, q:Sailor, rig:Rig, end:Vec3, landing:crate::deck::Landing) {
-        let lift = ((rig.origin.z-landing.inside[2]-0.04)/0.15).clamp(0.0,1.0);
-        if lift>=1.0 { self.climb(q,rig,end); return; }
-        self.approach(q,rig);
+    fn board(mut self, q: Sailor, rig: Rig, end: Vec3, landing: crate::deck::Landing) {
+        let lift = ((rig.origin.z - landing.inside[2] - 0.04) / 0.15).clamp(0.0, 1.0);
+        if lift >= 1.0 {
+            self.climb(q, rig, end);
+            return;
+        }
+        self.approach(q, rig);
         // A queue can displace the sailor along the rail. Start reaching
         // only within arm's length of the actual foot of the shroud.
-        let dx = landing.foot[0]-rig.origin.x;
-        let dy = landing.foot[1]-rig.origin.y;
-        let near = ((0.80-math::sqrt(dx*dx+dy*dy))/0.32).clamp(0.0,1.0);
-        let reach = ease(near+(1.0-near)*lift);
+        let dx = landing.foot[0] - rig.origin.x;
+        let dy = landing.foot[1] - rig.origin.y;
+        let near = ((0.80 - math::sqrt(dx * dx + dy * dy)) / 0.32).clamp(0.0, 1.0);
+        let reach = ease(near + (1.0 - near) * lift);
         let load = ease(lift);
-        if reach==0.0 && load==0.0 { return; }
+        if reach == 0.0 && load == 0.0 {
+            return;
+        }
         let deck = self.frame;
-        self.climb(q,rig,end);
-        if reach>=1.0 { return; }
-        self.frame.hip = deck.hip+(self.frame.hip-deck.hip)*load;
-        self.frame.lean = deck.lean+(self.frame.lean-deck.lean)*reach;
-        self.frame.yaw = deck.yaw+(self.frame.yaw-deck.yaw)*reach;
+        self.climb(q, rig, end);
+        if reach >= 1.0 {
+            return;
+        }
+        self.frame.hip = deck.hip + (self.frame.hip - deck.hip) * load;
+        self.frame.lean = deck.lean + (self.frame.lean - deck.lean) * reach;
+        self.frame.yaw = deck.yaw + (self.frame.yaw - deck.yaw) * reach;
         for i in 0..2 {
             // Swing around the ribs on the way to the line.
-            let arc = Vec3::new(0.0,sign(i)*0.24*reach*(1.0-reach),0.0);
-            self.frame.hands[i] = deck.hands[i]+(self.frame.hands[i]-deck.hands[i])*reach+arc;
-            self.frame.feet[i] = deck.feet[i]+(self.frame.feet[i]-deck.feet[i])*load;
+            let arc = Vec3::new(0.0, sign(i) * 0.24 * reach * (1.0 - reach), 0.0);
+            self.frame.hands[i] = deck.hands[i] + (self.frame.hands[i] - deck.hands[i]) * reach + arc;
+            self.frame.feet[i] = deck.feet[i] + (self.frame.feet[i] - deck.feet[i]) * load;
             self.frame.tangent[i] = Vec3::ZERO;
         }
     }
 
     fn climb(mut self, q: Sailor, rig: Rig, end: Vec3) {
-        let (s,c) = math::sin_cos(q.path.target);
-        let inward = Vec3::new(c,s,0.0);
-        let across = Vec3::new(-s,c,0.0);
-        let d = end-Vec3::from_array(q.path.at);
-        let up = if d.z.abs()>0.86*d.length() { d*(1.0/d.z) } else { Vec3::new(0.0,0.0,1.0) };
+        let (s, c) = math::sin_cos(q.path.target);
+        let inward = Vec3::new(c, s, 0.0);
+        let across = Vec3::new(-s, c, 0.0);
+        let d = end - Vec3::from_array(q.path.at);
+        let up = if d.z.abs() > 0.86 * d.length() { d * (1.0 / d.z) } else { Vec3::new(0.0, 0.0, 1.0) };
         let row = 0.42;
-        let stride = 2.0*row;
+        let stride = 2.0 * row;
         let contact = 0.56;
-        let bias = row*contact;
-        let phase = rig.origin.z/stride;
-        self.frame.hip = 0.79+0.025*math::cos(phase*4.0*PI);
+        let bias = row * contact;
+        let phase = rig.origin.z / stride;
+        self.frame.hip = 0.79 + 0.025 * math::cos(phase * 4.0 * PI);
         self.frame.lean = 0.15;
-        self.frame.yaw = 0.06*math::sin(phase*2.0*PI);
+        self.frame.yaw = 0.06 * math::sin(phase * 2.0 * PI);
         // Resolve a rung number from shoulder height. While the hand
         // bears weight its number stays constant even on a sloping fan.
         let fan = crate::standing::Ratlines::at(rig.origin);
         let mut loaded = 0.0_f64;
         let mut forward = 0.0_f64;
         for i in 0..2 {
-            let k = phase+0.5*i as f64;
-            let (foot,heel) = step(k,stride,contact);
-            let (hand,release) = step(k+0.5,stride,contact);
+            let k = phase + 0.5 * i as f64;
+            let (foot, heel) = step(k, stride, contact);
+            let (hand, release) = step(k + 0.5, stride, contact);
             let mut transfer = release;
-            let foot = up*(bias+foot)+across*(sign(i)*0.14)+inward*(0.12-0.10*heel);
+            let foot = up * (bias + foot) + across * (sign(i) * 0.14) + inward * (0.12 - 0.10 * heel);
             self.frame.feet[i] = rig.local_offset(foot);
             if let Some(lines) = fan {
-                let level = lines.level(rig.origin.z+1.21*rig.size);
-                let k = level*0.5+0.5*i as f64;
-                let (slide,swing) = step(k,2.0,contact);
+                let level = lines.level(rig.origin.z + 1.21 * rig.size);
+                let k = level * 0.5 + 0.5 * i as f64;
+                let (slide, swing) = step(k, 2.0, contact);
                 transfer = swing;
-                let target = level+slide+1.0-contact;
-                let (point,axis) = lines.grip(target,rig.origin,across,sign(i));
-                let local = rig.local_offset(point-rig.origin);
+                let target = level + slide + 1.0 - contact;
+                let (point, axis) = lines.grip(target, rig.origin, across, sign(i));
+                let local = rig.local_offset(point - rig.origin);
                 // At the ends a crew member steps between deck, fan
                 // and yard. Never chase a grip beyond the transfer.
-                if local.x>0.03 && local.x<0.67 && local.y.abs()<0.51 &&
-                    local.y*sign(i)> -0.08 && (0.85..1.72).contains(&local.z) {
-                    self.frame.hands[i] = rig.local_offset(point-rig.origin-inward*(0.075*swing));
-                    if swing==0.0 {
+                if local.x > 0.03
+                    && local.x < 0.67
+                    && local.y.abs() < 0.51
+                    && local.y * sign(i) > -0.08
+                    && (0.85..1.72).contains(&local.z)
+                {
+                    self.frame.hands[i] = rig.local_offset(point - rig.origin - inward * (0.075 * swing));
+                    if swing == 0.0 {
                         self.frame.tangent[i] = rig.local_axis(axis);
                         forward += local.x;
                         loaded += 1.0;
@@ -110,14 +130,16 @@ impl Pose {
             }
             // Between fans keep the arms open towards the stays. The
             // chart's lateral correction belongs to the walker's feet.
-            let high = up*(3.0*row+bias+hand);
-            let front = (high.dot(inward)+0.12).clamp(0.31,0.48);
-            let aim = Vec3::new(0.0,0.0,high.z)+across*(sign(i)*0.20)+inward*(front-0.075*release);
+            let high = up * (3.0 * row + bias + hand);
+            let front = (high.dot(inward) + 0.12).clamp(0.31, 0.48);
+            let aim = Vec3::new(0.0, 0.0, high.z) + across * (sign(i) * 0.20) + inward * (front - 0.075 * release);
             self.frame.hands[i] = rig.local_offset(aim);
-            if transfer==0.0 { self.frame.tangent[i] = rig.local_axis(across); }
+            if transfer == 0.0 {
+                self.frame.tangent[i] = rig.local_axis(across);
+            }
         }
-        if loaded>0.0 {
-            self.frame.lean = ((forward/loaded-0.30)/0.44).clamp(-0.48,0.48);
+        if loaded > 0.0 {
+            self.frame.lean = ((forward / loaded - 0.30) / 0.44).clamp(-0.48, 0.48);
         }
     }
 
@@ -125,40 +147,54 @@ impl Pose {
     // the spar while edging sideways, then keep one hand on it while
     // the other reaches out, gathers a fold and tucks it under.
     fn yard(mut self, rig: Rig, q: Sailor, walking: bool) {
-        let (s,c) = math::sin_cos(crate::deck::facing(crate::deck::spots(2).start));
-        let forward = Vec3::new(c,s,0.0);
-        let across = Vec3::new(-s,c,0.0);
-        let height = Vec3::new(0.0,0.0,1.0);
-        let station = (rig.origin.y+0.42*s)/c;
-        let x = rig.origin.x+0.42*c+s*station;
-        let (mast,scale) = if x>5.0 { (29.0,1.0) } else if x< -5.0 { (25.0,0.8) } else { (33.0,1.08) };
-        let level = (rig.origin.z+1.0)/mast;
-        let span = if level<0.58 { 8.3 } else if level<0.77 { 7.0 } else if level<0.91 { 5.3 } else { 3.8 };
-        let reach = span*scale*1.10;
-        let f = if walking { station/0.58 } else { q.time*0.51 };
-        let beat = math::sin(4.0*PI*f);
-        self.frame.hip = 0.77+0.024*beat;
+        let (s, c) = math::sin_cos(crate::deck::facing(crate::deck::spots(2).start));
+        let forward = Vec3::new(c, s, 0.0);
+        let across = Vec3::new(-s, c, 0.0);
+        let height = Vec3::new(0.0, 0.0, 1.0);
+        let station = (rig.origin.y + 0.42 * s) / c;
+        let x = rig.origin.x + 0.42 * c + s * station;
+        let (mast, scale) = if x > 5.0 {
+            (29.0, 1.0)
+        } else if x < -5.0 {
+            (25.0, 0.8)
+        } else {
+            (33.0, 1.08)
+        };
+        let level = (rig.origin.z + 1.0) / mast;
+        let span = if level < 0.58 {
+            8.3
+        } else if level < 0.77 {
+            7.0
+        } else if level < 0.91 {
+            5.3
+        } else {
+            3.8
+        };
+        let reach = span * scale * 1.10;
+        let f = if walking { station / 0.58 } else { q.time * 0.51 };
+        let beat = math::sin(4.0 * PI * f);
+        self.frame.hip = 0.77 + 0.024 * beat;
         // Keep enough space for the inside of a bent elbow between the
         // chest and the spar, including when a fold is tucked in.
-        self.frame.lean = 0.10+0.055*beat;
-        self.frame.yaw = 0.24*math::sin(2.0*PI*f);
+        self.frame.lean = 0.10 + 0.055 * beat;
+        self.frame.yaw = 0.24 * math::sin(2.0 * PI * f);
         for i in 0..2 {
-            let k = f+0.5*i as f64;
+            let k = f + 0.5 * i as f64;
             let side = sign(i);
-            let (shift,heel) = if walking { step(k,0.58,0.56) } else { (0.0,0.0) };
-            let y = side*0.18+shift;
-            let sole = 1.0-sag(station+y,reach)+0.075*heel;
-            self.frame.feet[i] = rig.local_offset(forward*0.12+across*y+height*sole);
+            let (shift, heel) = if walking { step(k, 0.58, 0.56) } else { (0.0, 0.0) };
+            let y = side * 0.18 + shift;
+            let sole = 1.0 - sag(station + y, reach) + 0.075 * heel;
+            self.frame.feet[i] = rig.local_offset(forward * 0.12 + across * y + height * sole);
             let hand = if walking {
-                let (offset,release) = step(k+0.5,0.58,0.56);
-                forward*0.32+across*(side*0.215+offset)+height*(1.105+0.08*release)
+                let (offset, release) = step(k + 0.5, 0.58, 0.56);
+                forward * 0.32 + across * (side * 0.215 + offset) + height * (1.105 + 0.08 * release)
             } else {
-                let u = ((cycle(k)-0.03)/0.44).clamp(0.0,1.0);
+                let u = ((cycle(k) - 0.03) / 0.44).clamp(0.0, 1.0);
                 let reach = lift(u);
-                let along = side*(0.215+0.08*math::sin(2.0*PI*u)*reach);
-                let x = 0.32+reach*(0.11+0.135*math::cos(PI*u));
-                let z = 1.105+reach*(0.07+0.105*math::sin(2.0*PI*u));
-                forward*x+across*along+height*z
+                let along = side * (0.215 + 0.08 * math::sin(2.0 * PI * u) * reach);
+                let x = 0.32 + reach * (0.11 + 0.135 * math::cos(PI * u));
+                let z = 1.105 + reach * (0.07 + 0.105 * math::sin(2.0 * PI * u));
+                forward * x + across * along + height * z
             };
             self.frame.hands[i] = rig.local_offset(hand);
             self.frame.tangent[i] = rig.local_axis(across);

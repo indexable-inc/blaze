@@ -43,8 +43,22 @@ pub(crate) fn compress(
         &initial_state(right, right_counter, block_len, flags),
     );
     let [
-        (s0, t0), (s1, t1), (s2, t2), (s3, t3), (s4, t4), (s5, t5), (s6, t6), (s7, t7),
-        (s8, t8), (s9, t9), (s10, t10), (s11, t11), (s12, t12), (s13, t13), (s14, t14), (s15, t15),
+        (s0, t0),
+        (s1, t1),
+        (s2, t2),
+        (s3, t3),
+        (s4, t4),
+        (s5, t5),
+        (s6, t6),
+        (s7, t7),
+        (s8, t8),
+        (s9, t9),
+        (s10, t10),
+        (s11, t11),
+        (s12, t12),
+        (s13, t13),
+        (s14, t14),
+        (s15, t15),
     ] = word_rounds(state, &interleave(left_block, right_block), pair_g);
     [
         [s0 ^ s8, s1 ^ s9, s2 ^ s10, s3 ^ s11, s4 ^ s12, s5 ^ s13, s6 ^ s14, s7 ^ s15],

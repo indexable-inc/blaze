@@ -1,11 +1,17 @@
 use core::alloc::Allocator;
 
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::{String, Vec}, testing::heap};
+use blaze_own::{
+    Alloc, DropWith, LinearGuard,
+    cap::{String, Vec},
+    testing::heap,
+};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::nfa::PikeVmScratch;
 use super::table::Room;
-use super::{Match, ParseOptions, Regex, RegexError, RegexErrorKind, RegexLimits, RegexPlant, Search, next_char_boundary};
+use super::{
+    Match, ParseOptions, Regex, RegexError, RegexErrorKind, RegexLimits, RegexPlant, Search, next_char_boundary,
+};
 
 #[cfg(test)]
 #[track_caller]
@@ -99,10 +105,7 @@ fn escapes_and_character_classes() {
 
     // Shorthands `\D`, `\W`, `\S` both outside and inside `[...]`.
     let non_ws = must_ok(Regex::compile(r"\S+", lim, a), "compile");
-    let all = must_ok(
-        with alloc = a { scan_output(non_ws.find_all("  one\t\ntwo  three ", steps)) },
-        "find_all",
-    );
+    let all = must_ok(with alloc = a { scan_output(non_ws.find_all("  one\t\ntwo  three ", steps)) }, "find_all");
     let words = all.as_slice().iter().map(|m| m.as_str("  one\t\ntwo  three "));
     assert!(words.eq(["one", "two", "three"]));
 
@@ -231,10 +234,7 @@ fn greedy_vs_lazy_and_counted_repetitions() {
     assert_eq!(must_some(must_ok(range_lazy.find("aaaa", steps, a), "find"), "some").as_str("aaaa"), "a");
 
     let range_greedy = must_ok(Regex::compile(r"a{1,4}", lim, a), "compile");
-    assert_eq!(
-        must_some(must_ok(range_greedy.find("aaaa", steps, a), "find"), "some").as_str("aaaa"),
-        "aaaa"
-    );
+    assert_eq!(must_some(must_ok(range_greedy.find("aaaa", steps, a), "find"), "some").as_str("aaaa"), "aaaa");
 
     let zero = must_ok(Regex::compile(r"^a{0}b$", lim, a), "compile");
     assert!(must_ok(zero.is_match("b", steps, a), "match"));
@@ -283,31 +283,20 @@ fn inline_flags_replace_all_and_split() {
 
     // `replace_all` with literal and capture substitutions.
     let kv = must_ok(Regex::compile(r"(\w+)=(\d+)", lim, a), "compile");
-    let swapped = must_ok(
-        with alloc = a { scan_output(kv.replace_all("a=1, b=22", "$2:$1", steps)) },
-        "replace_all",
-    );
+    let swapped = must_ok(with alloc = a { scan_output(kv.replace_all("a=1, b=22", "$2:$1", steps)) }, "replace_all");
     assert_eq!(swapped.as_str(), "1:a, 22:b");
 
-    let braced = must_ok(
-        with alloc = a { scan_output(kv.replace_all("k=9", "${1}_val=$$${2}", steps)) },
-        "replace_all",
-    );
+    let braced =
+        must_ok(with alloc = a { scan_output(kv.replace_all("k=9", "${1}_val=$$${2}", steps)) }, "replace_all");
     assert_eq!(braced.as_str(), "k_val=$9");
 
     let ws = must_ok(Regex::compile(r"\s+", lim, a), "compile");
-    let collapsed = must_ok(
-        with alloc = a { scan_output(ws.replace_all("a   b\t\nc", " ", steps)) },
-        "replace_all",
-    );
+    let collapsed = must_ok(with alloc = a { scan_output(ws.replace_all("a   b\t\nc", " ", steps)) }, "replace_all");
     assert_eq!(collapsed.as_str(), "a b c");
 
     // `split`
     let sep = must_ok(Regex::compile(r"\s*,\s*", lim, a), "compile");
-    let parts = must_ok(
-        with alloc = a { scan_output(sep.split("alpha, beta ,gamma,", steps)) },
-        "split",
-    );
+    let parts = must_ok(with alloc = a { scan_output(sep.split("alpha, beta ,gamma,", steps)) }, "split");
     assert_eq!(parts.as_slice(), &["alpha", "beta", "gamma", ""]);
 
     let empty_re = must_ok(Regex::compile("", lim, a), "compile");
@@ -363,10 +352,7 @@ fn syntax_and_budget_errors() {
     assert_eq!(err_class, RegexError { offset: 1, kind: RegexErrorKind::UnclosedClass });
 
     let err_range = must_err(Regex::compile("[z-a]", lim, a), "reversed range");
-    assert_eq!(
-        err_range,
-        RegexError { offset: 1, kind: RegexErrorKind::InvalidClassRange { start: 'z', end: 'a' } }
-    );
+    assert_eq!(err_range, RegexError { offset: 1, kind: RegexErrorKind::InvalidClassRange { start: 'z', end: 'a' } });
 
     let err_esc = must_err(Regex::compile(r"\q", lim, a), "invalid escape");
     assert_eq!(err_esc, RegexError { offset: 0, kind: RegexErrorKind::InvalidEscape });
@@ -445,10 +431,9 @@ fn draw_from_pool<'a>(
 fn property_hostile_patterns_never_panic() {
     let h = heap();
     const FRAGS: &[&str] = &[
-        "a", "b", "0", ".", "^", "$", "|", "*", "+", "?", "*?", "+?", "??", "(", ")", "(?:",
-        "(?i)", "(?s)", "(?m)", "(?-i)", "(?i:", "[", "]", "[^", "a-z", "z-a", "-", "{0}", "{2}",
-        "{1,3}", "{3,1}", "{1,}", "{", "}", "\\", "\\d", "\\D", "\\w", "\\W", "\\s", "\\S", "\\b",
-        "\\B", "\\A", "\\z", "\\x41", "\\x", "\\q", "\\.", "é", "\n",
+        "a", "b", "0", ".", "^", "$", "|", "*", "+", "?", "*?", "+?", "??", "(", ")", "(?:", "(?i)", "(?s)", "(?m)",
+        "(?-i)", "(?i:", "[", "]", "[^", "a-z", "z-a", "-", "{0}", "{2}", "{1,3}", "{3,1}", "{1,}", "{", "}", "\\",
+        "\\d", "\\D", "\\w", "\\W", "\\s", "\\S", "\\b", "\\B", "\\A", "\\z", "\\x41", "\\x", "\\q", "\\.", "é", "\n",
     ];
     const TEXT_FRAGS: &[&str] = &["a", "b", "0", " ", "\n", "_", "A", "é", "!", "ab"];
 
@@ -481,12 +466,13 @@ fn property_hostile_patterns_never_panic() {
                 (with alloc = a { scan_output(re.replace_all(text, "$0-X", steps)) }).err(),
                 (with alloc = a { scan_output(re.split(text, steps)) }).err(),
                 all.as_ref().err().copied(),
-            ].into_iter().flatten() {
+            ]
+            .into_iter()
+            .flatten()
+            {
                 if !matches!(err.kind, RegexErrorKind::StepLimitExceeded { .. }) {
                     return Err(Broke::Oracle(
-                        blaze_own::text::format(a, core::format_args!("search failed: {err}"))
-                            .as_str()
-                            .into(),
+                        blaze_own::text::format(a, core::format_args!("search failed: {err}")).as_str().into(),
                     ));
                 }
             }
@@ -498,28 +484,19 @@ fn property_hostile_patterns_never_panic() {
     });
 }
 
-fn verify_find_all_invariants<A: Allocator>(
-    text: &str,
-    matches: &[Match],
-    alloc: A,
-) -> Result<(), Broke> {
+fn verify_find_all_invariants<A: Allocator>(text: &str, matches: &[Match], alloc: A) -> Result<(), Broke> {
     let mut prev: Option<Match> = None;
     for &m in matches {
         if m.start > m.end || m.end > text.len() {
             return Err(Broke::Oracle(
-                blaze_own::text::format(
-                    alloc,
-                    core::format_args!("out-of-bounds match {m:?} for len {}", text.len()),
-                )
-                .as_str()
-                .into(),
+                blaze_own::text::format(alloc, core::format_args!("out-of-bounds match {m:?} for len {}", text.len()))
+                    .as_str()
+                    .into(),
             ));
         }
         if !text.is_char_boundary(m.start) || !text.is_char_boundary(m.end) {
             return Err(Broke::Oracle(
-                blaze_own::text::format(alloc, core::format_args!("non-UTF8 boundary match {m:?}"))
-                    .as_str()
-                    .into(),
+                blaze_own::text::format(alloc, core::format_args!("non-UTF8 boundary match {m:?}")).as_str().into(),
             ));
         }
         if let Some(p) = prev {
@@ -554,26 +531,14 @@ fn property_literals_match_substring_search_and_split_reconstructs() {
         let needle = draw_from_pool(tape, ALPHA, 5, a);
         let haystack = draw_from_pool(tape, ALPHA, 20, a);
         let lim = RegexLimits::USUAL;
-        let re = Regex::compile(needle.as_str(), lim, a)
-            .map_err(|e| {
-                Broke::Oracle(
-                    blaze_own::text::format(a, core::format_args!("compile literal failed: {e}"))
-                        .as_str()
-                        .into(),
-                )
-            })?;
+        let re = Regex::compile(needle.as_str(), lim, a).map_err(|e| {
+            Broke::Oracle(blaze_own::text::format(a, core::format_args!("compile literal failed: {e}")).as_str().into())
+        })?;
 
-        let expected = haystack.as_str().find(needle.as_str()).map(|s| Match {
-            start: s,
-            end: s + needle.len(),
-        });
-        let got = re
-            .find(haystack.as_str(), lim.most_steps, a)
-            .map_err(|e| {
-                Broke::Oracle(
-                    blaze_own::text::format(a, core::format_args!("find failed: {e}")).as_str().into(),
-                )
-            })?;
+        let expected = haystack.as_str().find(needle.as_str()).map(|s| Match { start: s, end: s + needle.len() });
+        let got = re.find(haystack.as_str(), lim.most_steps, a).map_err(|e| {
+            Broke::Oracle(blaze_own::text::format(a, core::format_args!("find failed: {e}")).as_str().into())
+        })?;
         if got != expected {
             return Err(Broke::Oracle(
                 blaze_own::text::format(
@@ -588,35 +553,23 @@ fn property_literals_match_substring_search_and_split_reconstructs() {
                 .into(),
             ));
         }
-        let is_m = re
-            .is_match(haystack.as_str(), lim.most_steps, a)
-            .map_err(|e| {
-                Broke::Oracle(
-                    blaze_own::text::format(a, core::format_args!("is_match failed: {e}")).as_str().into(),
-                )
-            })?;
+        let is_m = re.is_match(haystack.as_str(), lim.most_steps, a).map_err(|e| {
+            Broke::Oracle(blaze_own::text::format(a, core::format_args!("is_match failed: {e}")).as_str().into())
+        })?;
         if is_m != expected.is_some() {
             return Err(Broke::Oracle(
-                blaze_own::text::format(a, core::format_args!("is_match disagreed with find"))
-                    .as_str()
-                    .into(),
+                blaze_own::text::format(a, core::format_args!("is_match disagreed with find")).as_str().into(),
             ));
         }
 
-        let all = (with alloc = a { scan_output(re.find_all(haystack.as_str(), lim.most_steps)) })
-            .map_err(|e| {
-                Broke::Oracle(
-                    blaze_own::text::format(a, core::format_args!("find_all failed: {e}")).as_str().into(),
-                )
-            })?;
+        let all = (with alloc = a { scan_output(re.find_all(haystack.as_str(), lim.most_steps)) }).map_err(|e| {
+            Broke::Oracle(blaze_own::text::format(a, core::format_args!("find_all failed: {e}")).as_str().into())
+        })?;
         verify_find_all_invariants(haystack.as_str(), all.as_slice(), a)?;
 
-        let parts = (with alloc = a { scan_output(re.split(haystack.as_str(), lim.most_steps)) })
-            .map_err(|e| {
-                Broke::Oracle(
-                    blaze_own::text::format(a, core::format_args!("split failed: {e}")).as_str().into(),
-                )
-            })?;
+        let parts = (with alloc = a { scan_output(re.split(haystack.as_str(), lim.most_steps)) }).map_err(|e| {
+            Broke::Oracle(blaze_own::text::format(a, core::format_args!("split failed: {e}")).as_str().into())
+        })?;
         if parts.len() != all.len() + 1 {
             return Err(Broke::Oracle(
                 blaze_own::text::format(
@@ -650,118 +603,77 @@ fn property_literals_match_substring_search_and_split_reconstructs() {
 #[test]
 fn the_oracle_catches_inverted_greediness() {
     let h = heap();
-    control(
-        Config::cases(128),
-        RegexPlant::None,
-        RegexPlant::InvertGreediness,
-        "",
-        |tape, plant| {
-            let a = h.alloc();
-            let count = usize::try_from(tape.int_in(2..=12, "len")).unwrap_or(2);
-            let text = repeat_char('a', count, a);
-            let lim = RegexLimits::USUAL;
+    control(Config::cases(128), RegexPlant::None, RegexPlant::InvertGreediness, "", |tape, plant| {
+        let a = h.alloc();
+        let count = usize::try_from(tape.int_in(2..=12, "len")).unwrap_or(2);
+        let text = repeat_char('a', count, a);
+        let lim = RegexLimits::USUAL;
 
-            let greedy = Regex::compile_planted("a+", lim, a, plant)
-                .map_err(|e| {
-                    Broke::Oracle(
-                        blaze_own::text::format(a, core::format_args!("compile greedy: {e}"))
-                            .as_str()
-                            .into(),
-                    )
-                })?;
-            let m_greedy = greedy
-                .find(text.as_str(), lim.most_steps, a)
-                .map_err(|e| {
-                    Broke::Oracle(
-                        blaze_own::text::format(a, core::format_args!("find greedy: {e}")).as_str().into(),
-                    )
-                })?;
-            if m_greedy != Some(Match { start: 0, end: count }) {
-                return Err(Broke::Oracle(
-                    blaze_own::text::format(
-                        a,
-                        core::format_args!("greedy a+ on len {count} returned {m_greedy:?}"),
-                    )
+        let greedy = Regex::compile_planted("a+", lim, a, plant).map_err(|e| {
+            Broke::Oracle(blaze_own::text::format(a, core::format_args!("compile greedy: {e}")).as_str().into())
+        })?;
+        let m_greedy = greedy.find(text.as_str(), lim.most_steps, a).map_err(|e| {
+            Broke::Oracle(blaze_own::text::format(a, core::format_args!("find greedy: {e}")).as_str().into())
+        })?;
+        if m_greedy != Some(Match { start: 0, end: count }) {
+            return Err(Broke::Oracle(
+                blaze_own::text::format(a, core::format_args!("greedy a+ on len {count} returned {m_greedy:?}"))
                     .as_str()
                     .into(),
-                ));
-            }
+            ));
+        }
 
-            let lazy = Regex::compile_planted("a+?", lim, a, plant)
-                .map_err(|e| {
-                    Broke::Oracle(
-                        blaze_own::text::format(a, core::format_args!("compile lazy: {e}")).as_str().into(),
-                    )
-                })?;
-            let m_lazy = lazy
-                .find(text.as_str(), lim.most_steps, a)
-                .map_err(|e| {
-                    Broke::Oracle(
-                        blaze_own::text::format(a, core::format_args!("find lazy: {e}")).as_str().into(),
-                    )
-                })?;
-            if m_lazy != Some(Match { start: 0, end: 1 }) {
-                return Err(Broke::Oracle(
-                    blaze_own::text::format(
-                        a,
-                        core::format_args!("lazy a+? on len {count} returned {m_lazy:?}"),
-                    )
+        let lazy = Regex::compile_planted("a+?", lim, a, plant).map_err(|e| {
+            Broke::Oracle(blaze_own::text::format(a, core::format_args!("compile lazy: {e}")).as_str().into())
+        })?;
+        let m_lazy = lazy.find(text.as_str(), lim.most_steps, a).map_err(|e| {
+            Broke::Oracle(blaze_own::text::format(a, core::format_args!("find lazy: {e}")).as_str().into())
+        })?;
+        if m_lazy != Some(Match { start: 0, end: 1 }) {
+            return Err(Broke::Oracle(
+                blaze_own::text::format(a, core::format_args!("lazy a+? on len {count} returned {m_lazy:?}"))
                     .as_str()
                     .into(),
-                ));
-            }
-            Ok(())
-        },
-    );
+            ));
+        }
+        Ok(())
+    });
 }
 
 #[test]
 fn the_oracle_catches_ignored_case_flag() {
     let h = heap();
-    control(
-        Config::cases(128),
-        RegexPlant::None,
-        RegexPlant::IgnoreCaseFlag,
-        "",
-        |tape, plant| {
-            let a = h.alloc();
-            const LETTERS: &[&str] = &["a", "b", "c", "x", "z"];
-            let base = draw_from_pool(tape, LETTERS, 6, a);
-            if base.is_empty() {
-                return Ok(());
-            }
-            let mut upper = test_text(a);
-            for ch in base.as_str().chars() {
-                with alloc = a { upper.push(ch.to_ascii_uppercase()) };
-            }
-            let pat = blaze_own::text::format(a, core::format_args!("(?i)^{}$", base.as_str()));
-            let lim = RegexLimits::USUAL;
-            let re = Regex::compile_planted(pat.as_str(), lim, a, plant)
-                .map_err(|e| {
-                    Broke::Oracle(
-                        blaze_own::text::format(a, core::format_args!("compile: {e}")).as_str().into(),
-                    )
-                })?;
-            let matched = re
-                .is_match(upper.as_str(), lim.most_steps, a)
-                .map_err(|e| {
-                    Broke::Oracle(
-                        blaze_own::text::format(a, core::format_args!("is_match: {e}")).as_str().into(),
-                    )
-                })?;
-            if !matched {
-                return Err(Broke::Oracle(
-                    blaze_own::text::format(
-                        a,
-                        core::format_args!("(?i) pattern {:?} missed {:?}", pat.as_str(), upper.as_str()),
-                    )
-                    .as_str()
-                    .into(),
-                ));
-            }
-            Ok(())
-        },
-    );
+    control(Config::cases(128), RegexPlant::None, RegexPlant::IgnoreCaseFlag, "", |tape, plant| {
+        let a = h.alloc();
+        const LETTERS: &[&str] = &["a", "b", "c", "x", "z"];
+        let base = draw_from_pool(tape, LETTERS, 6, a);
+        if base.is_empty() {
+            return Ok(());
+        }
+        let mut upper = test_text(a);
+        for ch in base.as_str().chars() {
+            with alloc = a { upper.push(ch.to_ascii_uppercase()) };
+        }
+        let pat = blaze_own::text::format(a, core::format_args!("(?i)^{}$", base.as_str()));
+        let lim = RegexLimits::USUAL;
+        let re = Regex::compile_planted(pat.as_str(), lim, a, plant).map_err(|e| {
+            Broke::Oracle(blaze_own::text::format(a, core::format_args!("compile: {e}")).as_str().into())
+        })?;
+        let matched = re.is_match(upper.as_str(), lim.most_steps, a).map_err(|e| {
+            Broke::Oracle(blaze_own::text::format(a, core::format_args!("is_match: {e}")).as_str().into())
+        })?;
+        if !matched {
+            return Err(Broke::Oracle(
+                blaze_own::text::format(
+                    a,
+                    core::format_args!("(?i) pattern {:?} missed {:?}", pat.as_str(), upper.as_str()),
+                )
+                .as_str()
+                .into(),
+            ));
+        }
+        Ok(())
+    });
 }
 
 #[test]
@@ -772,12 +684,7 @@ fn named_captures_full_match_and_non_regular_rejections() {
     let steps = lim.most_steps;
 
     let re = must_ok(
-        Regex::compile_with_options(
-            r"/v(?<ver>[0-9]+)/(?<rest>.*)",
-            lim,
-            super::ParseOptions::DOT_ALL,
-            a,
-        ),
+        Regex::compile_with_options(r"/v(?<ver>[0-9]+)/(?<rest>.*)", lim, super::ParseOptions::DOT_ALL, a),
         "compile named captures",
     );
     assert_eq!(re.named_captures().len(), 2);
@@ -847,10 +754,7 @@ fn permissive_limits_still_bound_compilation_and_capture_storage() {
     };
     let class = repeat_char('[', crate::MAX_PATTERN_BYTES + 1, a);
     let err = must_err(Regex::compile(class.as_str(), lim, a), "pattern byte ceiling");
-    assert_eq!(err.kind, RegexErrorKind::PatternTooLarge {
-        bytes: class.len(),
-        limit: crate::MAX_PATTERN_BYTES,
-    });
+    assert_eq!(err.kind, RegexErrorKind::PatternTooLarge { bytes: class.len(), limit: crate::MAX_PATTERN_BYTES });
     for pat in ["a{1,1000000000}", "(?:){0,1000000000}", "(?:a{1000}){1000}"] {
         let err = must_err(Regex::compile(pat, lim, a), "reject before expanding repeats");
         assert_eq!(err.kind, RegexErrorKind::TooManyStates { limit: crate::MAX_STATES });
@@ -862,10 +766,7 @@ fn permissive_limits_still_bound_compilation_and_capture_storage() {
             if limit == usize::try_from(u32::MAX).unwrap_or(usize::MAX)
     ));
     // The eight discarded captures still have slots alongside group zero.
-    let err = must_err(
-        Regex::compile("(?:()()()()()()()()){0}a{240000}", lim, a),
-        "capture slots times states",
-    );
+    let err = must_err(Regex::compile("(?:()()()()()()()()){0}a{240000}", lim, a), "capture slots times states");
     assert_eq!(err.kind, RegexErrorKind::TooManyStates { limit: crate::MAX_THREAD_SLOTS / 18 });
     assert!(matches!(
         Regex::compile("a{1,1000000000}", RegexLimits::USUAL, a),
@@ -927,15 +828,9 @@ fn repeated_search_reuses_failed_suffixes_without_losing_winners() {
     assert_eq!(all.len(), 2048);
     let parts = must_ok(with alloc = a { scan_output(re.split(text.as_str(), steps)) }, "split");
     assert_eq!(parts.len(), 2049);
-    let out = must_ok(
-        with alloc = a { scan_output(re.replace_all(text.as_str(), "$1", steps)) },
-        "replace",
-    );
+    let out = must_ok(with alloc = a { scan_output(re.replace_all(text.as_str(), "$1", steps)) }, "replace");
     assert_eq!(out.as_str(), text.as_str());
-    let out = must_ok(
-        with alloc = a { scan_output(re.replace_all("aaaabaaabaaa", "<$1>", steps)) },
-        "later winners",
-    );
+    let out = must_ok(with alloc = a { scan_output(re.replace_all("aaaabaaabaaa", "<$1>", steps)) }, "later winners");
     assert_eq!(out.as_str(), "<><><a><a><a>");
     let re = must_ok(Regex::compile("(?:ab)*z|.", RegexLimits::USUAL, a), "periodic");
     let all = must_ok(with alloc = a { scan_output(re.find_all("ababababab", steps)) }, "all");
@@ -959,10 +854,7 @@ fn irregular_failed_suffixes_report_effective_scan_limit() {
     assert_eq!(err.kind, expected);
     let err = must_err(with alloc = a { scan_output(re.split(text, usize::MAX)) }, "scan ceiling");
     assert_eq!(err.kind, expected);
-    let err = must_err(
-        with alloc = a { scan_output(re.replace_all(text, "x", usize::MAX)) },
-        "scan ceiling",
-    );
+    let err = must_err(with alloc = a { scan_output(re.replace_all(text, "x", usize::MAX)) }, "scan ceiling");
     assert_eq!(err.kind, expected);
     let err = must_err(with alloc = a { scan_output(re.find_all(text, 7)) }, "caller budget");
     assert_eq!(err.kind, RegexErrorKind::StepLimitExceeded { steps: 7, limit: 7 });
@@ -971,8 +863,9 @@ fn irregular_failed_suffixes_report_effective_scan_limit() {
 /// An expression of at most `depth` nested groups over a few characters that behave differently.
 fn draw_expression(tape: &Tape, depth: u32, out: &mut String) using alloc: Alloc<'_> {
     const ATOMS: &[&str] = &[
-        "a", "b", "ab", "aab", ".", "(?s:.)", "[ab]", "[^a]", "[^é]", "[a-z]", "\\w", "\\W", "\\d", "\\s", "é", "☕", "éa", "aé",
-        "(?i:a)", "(?i:[a-b])", "\\b", "\\B", "^", "$", "(?m:^)", "(?m:$)", "\\A", "\\z", "\\n", "[é-☕]", "[^\\s\\S]", "",
+        "a", "b", "ab", "aab", ".", "(?s:.)", "[ab]", "[^a]", "[^é]", "[a-z]", "\\w", "\\W", "\\d", "\\s", "é", "☕",
+        "éa", "aé", "(?i:a)", "(?i:[a-b])", "\\b", "\\B", "^", "$", "(?m:^)", "(?m:$)", "\\A", "\\z", "\\n", "[é-☕]",
+        "[^\\s\\S]", "",
     ];
     const REPEATS: &[&str] = &["*", "+", "?", "*?", "+?", "??", "{2}", "{1,3}", "{2,}", "{0,2}?", "{0}"];
     let branches = tape.int_in(1u32..=if depth == 0 { 1 } else { 3 }, "branches");
@@ -1060,19 +953,20 @@ fn tables_agree(
         1 => Room { rows: 2, ..Room::USUAL },
         _ => Room { rows: 5, steps: 64, members: 9 },
     };
-    let reads = if tape.chance(0.2, "tires") {
-        tape.int_in(0..=2 * text.len(), "reads")
-    } else {
-        usize::MAX
-    };
+    let reads = if tape.chance(0.2, "tires") { tape.int_in(0..=2 * text.len(), "reads") } else { usize::MAX };
     for slots in [0, 2, threaded.nfa.num_slots()] {
         let want = must_ok(with alloc = a { scan_output(all_slots(threaded, text, slots, None)) }, "threads");
-        let got = must_ok(with alloc = a { scan_output(all_slots(tabled, text, slots, Some((room, reads)))) }, "tables");
+        let got =
+            must_ok(with alloc = a { scan_output(all_slots(tabled, text, slots, Some((room, reads)))) }, "tables");
         if want.as_slice() != got.as_slice() {
             return Err(Broke::Oracle(
                 blaze_own::text::format(
                     a,
-                    core::format_args!("{slots} slots in {text:?}: threads {:?}, tables {:?}", want.as_slice(), got.as_slice()),
+                    core::format_args!(
+                        "{slots} slots in {text:?}: threads {:?}, tables {:?}",
+                        want.as_slice(),
+                        got.as_slice()
+                    ),
                 )
                 .as_str()
                 .into(),
@@ -1083,7 +977,8 @@ fn tables_agree(
 }
 
 fn draw_text<'a>(tape: &Tape, a: Alloc<'a>) -> LinearGuard<String, impl FnOnce(String) + 'a> {
-    const PIECES: &[&str] = &["a", "b", "ab", "aab", "A", "é", "☕", "\n", " ", "_", "0", "ÿ", "\u{10FFFF}", "aaaa", "éa", "aé"];
+    const PIECES: &[&str] =
+        &["a", "b", "ab", "aab", "A", "é", "☕", "\n", " ", "_", "0", "ÿ", "\u{10FFFF}", "aaaa", "éa", "aé"];
     draw_from_pool(tape, PIECES, 24, a)
 }
 
@@ -1124,7 +1019,8 @@ fn property_prefix_captures_agree_with_threads() {
             text.push_str("aba");
         }
         let options = ParseOptions { longest: tape.chance(0.5, "longest"), ..ParseOptions::DEFAULT };
-        let re = must_ok(Regex::compile_with_options(pattern.as_str(), RegexLimits::USUAL, options, a), pattern.as_str());
+        let re =
+            must_ok(Regex::compile_with_options(pattern.as_str(), RegexLimits::USUAL, options, a), pattern.as_str());
         tables_agree(tape, &re, &re, text.as_str(), a)
     });
 }
@@ -1179,7 +1075,8 @@ fn one_line_leaves_out_the_newline() {
         assert_eq!(scanned(pattern, options, text), expected, "{pattern}");
     }
     for pattern in ["a\nb", r"a\nb", r"[\n]", r"\x0A"] {
-        let error = must_err(Regex::compile_with_options(pattern, RegexLimits::SHIPPED, options, heap().alloc()), pattern);
+        let error =
+            must_err(Regex::compile_with_options(pattern, RegexLimits::SHIPPED, options, heap().alloc()), pattern);
         assert_eq!(error.kind, RegexErrorKind::NewlineInLine);
     }
 }
@@ -1189,7 +1086,8 @@ fn halves_of_a_word_boundary() {
     let a = heap().alloc();
     let pattern = r"\b{start-half}(?:fo|foo|-x)\b{end-half}";
     let regex = must_ok(Regex::compile(pattern, RegexLimits::SHIPPED, a), pattern);
-    let cases = [("a foo b", Some((2, 5))), ("afoo", None), ("foob fo", Some((5, 7))), ("a -x", Some((2, 4))), ("a-x", None)];
+    let cases =
+        [("a foo b", Some((2, 5))), ("afoo", None), ("foob fo", Some((5, 7))), ("a -x", Some((2, 4))), ("a-x", None)];
     for (text, expected) in cases {
         // Once by the threads alone, and once by the tables.
         assert_eq!(span(must_ok(regex.find(text, usize::MAX, a), text)), expected, "{text}");
@@ -1288,7 +1186,11 @@ fn literal_prefixes_keep_overlapping_starts_and_group_boundaries() {
             for _ in 0..3 {
                 scanner.begin(text);
                 let found = must_ok(scanner.find_from(text, 0), text);
-                assert_eq!(span(found), span(expected.as_ref().and_then(|groups| groups.get(0))), "{pattern} in {text}");
+                assert_eq!(
+                    span(found),
+                    span(expected.as_ref().and_then(|groups| groups.get(0))),
+                    "{pattern} in {text}"
+                );
                 for group in 0..re.capture_count() {
                     let want = expected.as_ref().and_then(|groups| groups.get(group));
                     assert_eq!(span(scanner.group(group)), span(want), "group {group} of {pattern} in {text}");
@@ -1303,7 +1205,8 @@ fn the_longest_match_wins_in_posix() {
     let a = heap().alloc();
     let options = ParseOptions { longest: true, ..ParseOptions::DEFAULT };
     let patterns = [
-        "a|ab", "(a|ab)(c|bcd)?", "b|abab|a", "(a|b)*?", "(ab|a)(ba|b)*", "a*?b|b+", "abaa|b", "ba|(a|aab)+b?", "(a|bb|aba)*", "b(ab)*|abb",
+        "a|ab", "(a|ab)(c|bcd)?", "b|abab|a", "(a|b)*?", "(ab|a)(ba|b)*", "a*?b|b+", "abaa|b", "ba|(a|aab)+b?",
+        "(a|bb|aba)*", "b(ab)*|abb",
     ];
     for pattern in patterns {
         let regex = must_ok(Regex::compile_with_options(pattern, RegexLimits::SHIPPED, options, a), pattern);
@@ -1324,7 +1227,11 @@ fn the_longest_match_wins_in_posix() {
                         }
                     }
                 }
-                assert_eq!(span(must_ok(regex.find(text, usize::MAX, a), text)), expected, "{pattern} in {text}, by threads");
+                assert_eq!(
+                    span(must_ok(regex.find(text, usize::MAX, a), text)),
+                    expected,
+                    "{pattern} in {text}, by threads"
+                );
                 scanner.begin(text);
                 assert_eq!(span(must_ok(scanner.find_from(text, 0), text)), expected, "{pattern} in {text}, by tables");
             }
@@ -1336,8 +1243,8 @@ fn the_longest_match_wins_in_posix() {
 fn groups_are_the_same_by_one_thread_and_by_all() {
     let a = heap().alloc();
     let patterns = [
-        "(a)(b*)", "(a|b)(b)?a*", "((a)|b)+", "(a*)(b*)(a?)", "(?:(a)|(b))*", "(a*)*b", "^(a+)(b+)$", "(a*?)(b+)", "(\\ba+)|(b)", "(a|ab)(b?)",
-        "((ab)|(a))+(b*)", "()(a)()", "(a(b)?)+", "aba(b+)", "(ab)()(ab)?", "((ab)+)a?",
+        "(a)(b*)", "(a|b)(b)?a*", "((a)|b)+", "(a*)(b*)(a?)", "(?:(a)|(b))*", "(a*)*b", "^(a+)(b+)$", "(a*?)(b+)",
+        "(\\ba+)|(b)", "(a|ab)(b?)", "((ab)|(a))+(b*)", "()(a)()", "(a(b)?)+", "aba(b+)", "(ab)()(ab)?", "((ab)+)a?",
     ];
     for longest in [false, true] {
         for pattern in patterns {
@@ -1358,7 +1265,11 @@ fn groups_are_the_same_by_one_thread_and_by_all() {
                     assert_eq!(found.is_some(), expected.is_some(), "{pattern} in {text}");
                     if let Some(expected) = expected {
                         for group in 0..regex.capture_count() {
-                            assert_eq!(span(scanner.group(group)), span(expected.get(group)), "group {group} of {pattern} in {text}, longest: {longest}");
+                            assert_eq!(
+                                span(scanner.group(group)),
+                                span(expected.get(group)),
+                                "group {group} of {pattern} in {text}, longest: {longest}"
+                            );
                         }
                     }
                 }

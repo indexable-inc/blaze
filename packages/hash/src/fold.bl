@@ -109,11 +109,7 @@ impl core::hash::Hasher for crate::FixedHasher {
 
     #[inline(always)]
     fn finish(&self) -> u64 {
-        if self.0.sponge_len > 0 {
-            self.0.fold_word(self.0.sponge)
-        } else {
-            self.0.accumulator
-        }
+        if self.0.sponge_len > 0 { self.0.fold_word(self.0.sponge) } else { self.0.accumulator }
     }
 }
 
@@ -156,9 +152,7 @@ fn hash_bytes_short(bytes: &[u8], accumulator: u64) -> u64 {
     } else if let Some((lo, hi)) = ends::<4>(bytes) {
         s0 ^= u64::from(u32::from_ne_bytes(lo));
         s1 ^= u64::from(u32::from_ne_bytes(hi));
-    } else if let (Some(&lo), Some(&mid), Some(&hi)) =
-        (bytes.first(), bytes.get(bytes.len() / 2), bytes.last())
-    {
+    } else if let (Some(&lo), Some(&mid), Some(&hi)) = (bytes.first(), bytes.get(bytes.len() / 2), bytes.last()) {
         s0 ^= u64::from(lo);
         s1 ^= (u64::from(hi) << 8) | u64::from(mid);
     }
@@ -172,8 +166,7 @@ fn fold_lanes(lanes: &mut [u64], mut a: &[u8], mut b: &[u8]) {
     debug_assert_eq!(a.len(), b.len());
     for lane in lanes {
         if let (Some((x, xs)), Some((y, ys))) = (take_block::<8>(a), take_block::<8>(b)) {
-            *lane =
-                folded_multiply(u64::from_ne_bytes(x) ^ *lane, u64::from_ne_bytes(y) ^ ARBITRARY6);
+            *lane = folded_multiply(u64::from_ne_bytes(x) ^ *lane, u64::from_ne_bytes(y) ^ ARBITRARY6);
             a = xs;
             b = ys;
         }

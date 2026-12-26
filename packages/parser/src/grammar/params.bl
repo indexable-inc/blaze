@@ -1,13 +1,11 @@
 use crate::grammar::attributes::OUTER_ATTR_FIRST;
 use crate::parser::TraitParamScan;
 
-use super::{
-    Marker, Parser, Sink, TokenSet, attributes, expressions, lifetime, patterns, types, uniq, verify,
-};
+use super::{Marker, Parser, Sink, TokenSet, attributes, expressions, lifetime, patterns, types, uniq, verify};
 use crate::SyntaxKind::{
     AMP, AMP2, BANG, COLON, COLON2, COMMA, COMPTIME_KW, DOT, DOT2, DOT3, EOF, EQ, FLOAT_NUMBER, IDENT, INT_NUMBER,
-    LIFETIME_IDENT, L_ANGLE, L_CURLY, L_PAREN, MINUS, MUT_KW, NAME, NAME_REF, PARAM, PARAM_LIST,
-    PIPE, R_CURLY, R_PAREN, SELF_KW, SELF_PARAM, UNDERSCORE, UNIQ_KW,
+    L_ANGLE, L_CURLY, L_PAREN, LIFETIME_IDENT, MINUS, MOVE_KW, MUT_KW, NAME, NAME_REF, PARAM, PARAM_LIST, PIPE,
+    R_CURLY, R_PAREN, SELF_KW, SELF_PARAM, UNDERSCORE, UNIQ_KW,
 };
 
 // test param_list
@@ -90,6 +88,7 @@ fn list_in<S: Sink>(p: &mut Parser<'_, S>, flavor: Flavor) {
             }
         };
 
+        opt_passing_mode(p, flavor);
         if !at_param_first(p) {
             p.error("expected value parameter");
             m.abandon(p);
@@ -116,6 +115,21 @@ fn list_in<S: Sink>(p: &mut Parser<'_, S>, flavor: Flavor) {
     list_marker.complete(p, PARAM_LIST);
 }
 
+/// How a parameter is passed: `move x: T`, `move mut x: T`, `mut (x, y): P`, `code check: F`.
+/// `mut x: T` stays a binding mode of the pattern `x`, as in Rust.
+fn opt_passing_mode<S: Sink>(p: &mut Parser<'_, S>, flavor: Flavor) {
+    if flavor != Flavor::FnDef || !p.blaze_enabled_at(0) {
+        return;
+    }
+    // The parser sees kinds only: whoever reads the tree checks the word `code`.
+    if p.at(MOVE_KW) || (p.at(IDENT) && !at_comptime_param(p) && is_name_before_colon(p, 1)) {
+        p.bump_any();
+    }
+    if p.at(MUT_KW) && p.nth_at(1, L_PAREN) {
+        p.bump(MUT_KW);
+    }
+}
+
 const PARAM_FIRST: TokenSet = patterns::PATTERN_FIRST.union(types::TYPE_FIRST);
 
 /// Whether a parameter may start here: [`PARAM_FIRST`], an attribute, or under
@@ -134,9 +148,7 @@ fn param<S: Sink>(p: &mut Parser<'_, S>, node: Marker, flavor: Flavor, scan: &mu
         // test trait_fn_unnamed_params 2015
         // trait T { fn f(&self, *const u8, Option<&u8>, x: u8, _: &u8, &u8) -> u8; }
         Flavor::TraitFn2015
-            if !is_named_param(p)
-                && !is_ref_mut_named_param(p)
-                && !p.trait2015_param_is_pattern(scan) =>
+            if !is_named_param(p) && !is_ref_mut_named_param(p) && !p.trait2015_param_is_pattern(scan) =>
         {
             types::type_(p)
         }
@@ -250,9 +262,7 @@ fn is_ref_mut_named_param<S: Sink>(p: &Parser<'_, S>) -> bool {
 
 fn is_name_before_colon<S: Sink>(p: &Parser<'_, S>, n: usize) -> bool {
     let name = p.nth(n);
-    (name.is_any_identifier() || name == UNDERSCORE)
-        && p.nth_at(n + 1, COLON)
-        && !p.nth_at(n + 1, COLON2)
+    (name.is_any_identifier() || name == UNDERSCORE) && p.nth_at(n + 1, COLON) && !p.nth_at(n + 1, COLON2)
 }
 
 fn variadic_param<S: Sink>(p: &mut Parser<'_, S>) -> bool {
@@ -287,10 +297,17 @@ fn opt_self_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Result<(), Marke
         p.nth_at(n, SELF_KW) && !p.nth_at(n + 1, COLON2)
     };
     let mut self_pos = 0;
-    if p.at(MUT_KW) {
+    let moved = p.at(MOVE_KW) && p.blaze_enabled_at(0);
+    if moved {
+        self_pos += 1;
+    }
+    if p.nth_at(self_pos, MUT_KW) {
         self_pos += 1;
     }
     if is_isolated_self(p, self_pos) {
+        if moved {
+            p.bump(MOVE_KW);
+        }
         p.eat(MUT_KW);
         self_as_name(p);
         // test arb_self_types
@@ -419,11 +436,7 @@ pub(super) fn field_view_braces<S: Sink>(p: &mut Parser<'_, S>) {
             bump_view_field_name(p, MISSING_EXCLUSION);
         } else {
             // Support per-field `mut` (or `uniq` under `#![blaze::uniq]`): `&self.{a, mut b}`.
-            if !p.eat(MUT_KW)
-                && p.at_contextual_kw(UNIQ_KW)
-                && p.uniq_gate(0)
-                && at_view_component(p, 1)
-            {
+            if !p.eat(MUT_KW) && p.at_contextual_kw(UNIQ_KW) && p.uniq_gate(0) && at_view_component(p, 1) {
                 p.bump_remap(MUT_KW);
             }
             bump_view_field_name(p, "expected a field name in view type");
@@ -436,8 +449,7 @@ pub(super) fn field_view_braces<S: Sink>(p: &mut Parser<'_, S>) {
 }
 
 fn at_view_component<S: Sink>(p: &Parser<'_, S>, offset: usize) -> bool {
-    matches!(p.nth(offset), IDENT | INT_NUMBER)
-        || (p.nth_at(offset, FLOAT_NUMBER) && p.blaze_enabled_at(offset))
+    matches!(p.nth(offset), IDENT | INT_NUMBER) || (p.nth_at(offset, FLOAT_NUMBER) && p.blaze_enabled_at(offset))
 }
 
 fn bump_view_field_name<S: Sink>(p: &mut Parser<'_, S>, message: &'static str) {

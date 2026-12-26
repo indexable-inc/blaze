@@ -36,10 +36,16 @@ fn handed(plants: Plants, looks: usize) -> [&'static str; 4] {
     let pool = Pool::new(&Topology::flat(2), Monotonic::new(), plants, no_threads);
     let io = Io::sim(13);
     let frame = Frame::with_reserve(TASK_FRAME, Tag::Frames).expect("a root frame");
-    let cx = Cx::root_on(Deadline::after(io.now(), core::time::Duration::from_secs(60)), frame, io.clone(), pool.clone());
+    let cx =
+        Cx::root_on(Deadline::after(io.now(), core::time::Duration::from_secs(60)), frame, io.clone(), pool.clone());
     let tally = Tally::new(cx.canceller());
     let mut handles: [Option<Queued<()>>; 4] = [None, None, None, None];
-    let spawns = [("background", Class::Background), ("f0", Class::Foreground), ("f1", Class::Foreground), ("f2", Class::Foreground)];
+    let spawns = [
+        ("background", Class::Background),
+        ("f0", Class::Foreground),
+        ("f1", Class::Foreground),
+        ("f2", Class::Foreground),
+    ];
     for (at, (name, class)) in spawns.into_iter().enumerate() {
         // SAFETY: the body borrows nothing; every job is run below before its handle drops.
         let (queued, queue) = unsafe { job::<_, ()>(name, &tally, Start::Open, |_here: Here| Ran::Made(())) };
@@ -65,7 +71,8 @@ fn handed(plants: Plants, looks: usize) -> [&'static str; 4] {
     assert!(!searching, "worker 0 searched with tasks queued in its own group");
     let shared = pool.shared();
     for name in names.iter_mut().skip(looks) {
-        let left = super::take(&shared.groups[0], Class::Background).or_else(|| super::take(&shared.groups[0], Class::Foreground));
+        let left = super::take(&shared.groups[0], Class::Background)
+            .or_else(|| super::take(&shared.groups[0], Class::Foreground));
         let Some(left) = left else {
             panic!("a spawned task was not in its group's queues (handed: {names:?})");
         };
@@ -105,7 +112,8 @@ fn stolen_first(plants: Plants) -> (&'static str, (u64, u64)) {
     let pool = Pool::new(&topology, Monotonic::new(), plants, no_threads);
     let io = Io::sim(19);
     let frame = Frame::with_reserve(TASK_FRAME, Tag::Frames).expect("a root frame");
-    let cx = Cx::root_on(Deadline::after(io.now(), core::time::Duration::from_secs(60)), frame, io.clone(), pool.clone());
+    let cx =
+        Cx::root_on(Deadline::after(io.now(), core::time::Duration::from_secs(60)), frame, io.clone(), pool.clone());
     let tally = Tally::new(cx.canceller());
     let shared = pool.shared();
     let mut handles = Vec::new();
@@ -117,10 +125,14 @@ fn stolen_first(plants: Plants) -> (&'static str, (u64, u64)) {
     }
     // Already searching: the idle protocol's grant plays no part, only the search order.
     let mut searching = true;
-    let Some(found) = pool.find(0, &mut searching) else { panic!("worker 0 stole nothing with two deques holding a task") };
+    let Some(found) = pool.find(0, &mut searching) else {
+        panic!("worker 0 stole nothing with two deques holding a task")
+    };
     let first = ran(&pool, found);
     let counts = pool.steals(0);
-    let Some(rest) = pool.find(0, &mut searching) else { panic!("worker 0 did not find the second task after {first}") };
+    let Some(rest) = pool.find(0, &mut searching) else {
+        panic!("worker 0 did not find the second task after {first}")
+    };
     ran(&pool, rest);
     for handle in &handles {
         assert!(handle.done(), "task {} was handed out but did not end", handle.name());

@@ -83,9 +83,12 @@ impl Drop for HelpDoc<'_> {
 
 impl PartialEq for HelpDoc<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.command == other.command && self.summary == other.summary
-            && self.usage == other.usage && self.sections == other.sections
-            && self.examples == other.examples && self.notes == other.notes
+        self.command == other.command
+            && self.summary == other.summary
+            && self.usage == other.usage
+            && self.sections == other.sections
+            && self.examples == other.examples
+            && self.notes == other.notes
     }
 }
 
@@ -133,10 +136,7 @@ impl fmt::Debug for HelpItem {
 
 impl fmt::Debug for HelpExample {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HelpExample")
-            .field("cmd", &self.cmd.as_str())
-            .field("desc", &self.desc.as_str())
-            .finish()
+        f.debug_struct("HelpExample").field("cmd", &self.cmd.as_str()).field("desc", &self.desc.as_str()).finish()
     }
 }
 
@@ -279,9 +279,10 @@ fn split_help_item_line(raw: &str) -> Option<(&str, &str)> {
         return None;
     }
     // Look for a tab or a run of >= 2 spaces separating the left item token from its description.
-    let idx = trimmed.bytes().enumerate().position(|(i, b)| {
-        b == b'\t' || (b == b' ' && trimmed.as_bytes().get(i + 1) == Some(&b' '))
-    })?;
+    let idx = trimmed
+        .bytes()
+        .enumerate()
+        .position(|(i, b)| b == b'\t' || (b == b' ' && trimmed.as_bytes().get(i + 1) == Some(&b' ')))?;
     let name = trimmed.get(..idx)?.trim();
     let desc = trimmed.get(idx..)?.trim();
     if name.is_empty() || desc.is_empty() || name.len() > 42 {
@@ -335,9 +336,7 @@ fn parse_section_heading(raw: &str) -> Option<(&str, Option<&str>)> {
     // ALL-CAPS man-page heading (`NAME`, `SYNOPSIS`, `OPTIONS`, `COMMANDS`, `EXAMPLES`).
     if trimmed.len() <= 32
         && trimmed.bytes().any(|b| b.is_ascii_uppercase())
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b == b' ' || b == b'-' || b == b'/')
+        && trimmed.bytes().all(|b| b.is_ascii_uppercase() || b == b' ' || b == b'-' || b == b'/')
     {
         return Some((trimmed, None));
     }
@@ -382,11 +381,7 @@ fn extract_item_badge(raw_desc: &str) -> (&str, Option<&str>) {
 
 /// Parse a CLI `--help` / `-h` / `man` output into a structured [`HelpDoc`] allocated in `alloc`.
 /// Returns `None` if the text does not look like structured help output.
-pub fn parse_help_doc_in<'a>(
-    cmd_source: &str,
-    raw_lines: &[&str],
-    alloc: Alloc<'a>,
-) -> Option<HelpDoc<'a>> {
+pub fn parse_help_doc_in<'a>(cmd_source: &str, raw_lines: &[&str], alloc: Alloc<'a>) -> Option<HelpDoc<'a>> {
     with alloc = alloc { parse_help_doc(cmd_source, raw_lines) }
 }
 
@@ -460,26 +455,17 @@ fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a
                     cmd: String::from_str(cmd_part.trim_start_matches("$ ")),
                     desc: String::from_str(desc_part),
                 });
-            } else if let Some(cmd_s) = trimmed
-                .strip_prefix("$ ")
-                .or_else(|| trimmed.strip_prefix("> "))
-            {
+            } else if let Some(cmd_s) = trimmed.strip_prefix("$ ").or_else(|| trimmed.strip_prefix("> ")) {
                 examples.push(HelpExample {
                     cmd: String::from_str(cmd_s.trim()),
                     desc: String::from_str(pending_example_desc.take().unwrap_or("")),
                 });
             } else if let Some(desc) = pending_example_desc.take() {
-                examples.push(HelpExample {
-                    cmd: String::from_str(trimmed),
-                    desc: String::from_str(desc),
-                });
+                examples.push(HelpExample { cmd: String::from_str(trimmed), desc: String::from_str(desc) });
             } else if let Some(last) = last_mut(examples).filter(|last| last.desc.is_empty()) {
                 last.desc.push_str(trimmed);
             } else {
-                examples.push(HelpExample {
-                    cmd: String::from_str(trimmed),
-                    desc: String::new(),
-                });
+                examples.push(HelpExample { cmd: String::from_str(trimmed), desc: String::new() });
             }
             continue;
         }
@@ -487,9 +473,7 @@ fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a
         // 3. Section headings (only treat unindented heading as a section if followed by indented
         //    rows or explicitly a known section header like `Options:` / `Commands:` / `Examples:`).
         if let Some((title, see_also)) = parse_section_heading(raw) {
-            let next_nonempty = clean_lines.as_slice().get(i + 1..)?
-                .iter()
-                .find(|l| !l.as_str().trim().is_empty());
+            let next_nonempty = clean_lines.as_slice().get(i + 1..)?.iter().find(|l| !l.as_str().trim().is_empty());
             if title.eq_ignore_ascii_case("examples") || title.eq_ignore_ascii_case("example") {
                 in_examples = true;
                 pending_example_desc = None;
@@ -573,7 +557,8 @@ fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a
             summary.push_str(trimmed);
         } else {
             // Join consecutive non-blank footer lines into clean paragraphs.
-            let continuation = i.checked_sub(1)
+            let continuation = i
+                .checked_sub(1)
                 .and_then(|prev| clean_lines.as_slice().get(prev))
                 .is_some_and(|line| !line.as_str().trim().is_empty())
                 && !trimmed.starts_with('\'');
@@ -673,10 +658,7 @@ pub fn curated_examples_for_in(command: &str) -> Vec<HelpExample> using alloc: A
         "curl" => &[
             ("curl -fsSL https://example.com", "Fetch URL silently, following redirects"),
             ("curl -s https://api.example.com | from json", "Fetch JSON into structured table"),
-            (
-                "curl -X POST -H \"Content-Type: application/json\" -d '{}' <url>",
-                "Send JSON POST request",
-            ),
+            ("curl -X POST -H \"Content-Type: application/json\" -d '{}' <url>", "Send JSON POST request"),
         ],
         "gh" => &[
             ("gh pr status", "Check status of your open pull requests"),
@@ -700,10 +682,7 @@ pub fn curated_examples_for_in(command: &str) -> Vec<HelpExample> using alloc: A
     };
     let mut out = Vec::with_capacity(pairs.len());
     for &(cmd, desc) in pairs {
-        out.push(HelpExample {
-            cmd: String::from_str(cmd),
-            desc: String::from_str(desc),
-        });
+        out.push(HelpExample { cmd: String::from_str(cmd), desc: String::from_str(desc) });
     }
     out
 }
@@ -719,12 +698,11 @@ pub fn promote_single_quoted_commands_in(text: &str, root_cmd: &str, alloc: Allo
         let mut prev_alnum = false;
         while let Some(ch) = chars.next() {
             if ch == '\'' && !prev_alnum {
-                if let Some((inner, rest)) = chars.as_str().split_once('\'').filter(|(s, _)| (1..=48).contains(&s.len())) {
+                if let Some((inner, rest)) =
+                    chars.as_str().split_once('\'').filter(|(s, _)| (1..=48).contains(&s.len()))
+                {
                     let matches_root = !root.is_empty()
-                        && (inner == root
-                            || inner
-                                .strip_prefix(root)
-                                .is_some_and(|rest| rest.starts_with(' ')));
+                        && (inner == root || inner.strip_prefix(root).is_some_and(|rest| rest.starts_with(' ')));
                     if (matches_root || inner.starts_with('-')) && inner.split(' ').all(crate::literal_name) {
                         out.push('`');
                         out.push_str(inner);
@@ -751,10 +729,7 @@ pub fn primary_flag_token(spec: &str) -> &str {
             return name;
         }
     }
-    let tok = spec.split_whitespace()
-        .next()
-        .unwrap_or(spec)
-        .trim_end_matches(',');
+    let tok = spec.split_whitespace().next().unwrap_or(spec).trim_end_matches(',');
     let first = crate::help_parser::split_inline_value(tok).0;
     if first == "-?" || (first.starts_with('-') && crate::literal_name(first)) { first } else { "" }
 }
@@ -812,24 +787,15 @@ mod tests {
         ];
         let doc = must_some(parse_help_doc_in("git --help", &sample, alloc));
         assert_eq!(doc.command.as_str(), "git");
-        assert_eq!(
-            doc.summary.as_deref(),
-            Some("These are common Git commands used in various situations:")
-        );
+        assert_eq!(doc.summary.as_deref(), Some("These are common Git commands used in various situations:"));
         assert_eq!(doc.usage.len(), 2);
         assert_eq!(doc.sections.len(), 2);
         assert_eq!(doc.sections[0].title.as_str(), "start a working area");
-        assert_eq!(
-            doc.sections[0].see_also.as_deref(),
-            Some("git help tutorial")
-        );
+        assert_eq!(doc.sections[0].see_also.as_deref(), Some("git help tutorial"));
         assert_eq!(doc.sections[0].items.len(), 2);
         assert_eq!(doc.sections[0].items[0].name.as_str(), "clone");
         assert!(!doc.sections[0].items[0].is_flag);
-        assert_eq!(
-            doc.sections[1].items[0].badge.as_deref(),
-            Some("EXPERIMENTAL")
-        );
+        assert_eq!(doc.sections[1].items[0].badge.as_deref(), Some("EXPERIMENTAL"));
         assert_eq!(doc.sections[1].items[0].desc.as_str(), "Rewrite history");
         assert!(!doc.examples.is_empty(), "curated git examples attached");
         assert_eq!(doc.examples[0].cmd.as_str(), "git status");
@@ -856,10 +822,7 @@ mod tests {
         ];
         let doc = must_some(parse_help_doc_in("rg --help", &sample, alloc));
         assert_eq!(doc.command.as_str(), "rg");
-        assert_eq!(
-            doc.summary.as_deref(),
-            Some("ripgrep — recursively search directories for a regex pattern")
-        );
+        assert_eq!(doc.summary.as_deref(), Some("ripgrep — recursively search directories for a regex pattern"));
         assert_eq!(doc.usage.len(), 1);
         assert_eq!(doc.usage[0].as_str(), "rg [OPTIONS] PATTERN [PATH ...]");
         assert_eq!(doc.sections.len(), 2);
@@ -871,20 +834,11 @@ mod tests {
         assert_eq!(opts.items[0].name.as_str(), "-i, --ignore-case");
 
         // Badge extracted from wrapped continuation line.
-        assert_eq!(
-            opts.items[1].desc.as_str(),
-            "Controls when to use color across output lines"
-        );
-        assert_eq!(
-            opts.items[1].badge.as_deref(),
-            Some("default: auto")
-        );
+        assert_eq!(opts.items[1].desc.as_str(), "Controls when to use color across output lines");
+        assert_eq!(opts.items[1].badge.as_deref(), Some("default: auto"));
 
         // Leading DEPRECATED: badge stripped cleanly.
-        assert_eq!(
-            opts.items[2].badge.as_deref(),
-            Some("DEPRECATED")
-        );
+        assert_eq!(opts.items[2].badge.as_deref(), Some("DEPRECATED"));
         assert_eq!(opts.items[2].desc.as_str(), "Follow symbolic links");
 
         let cmds = &doc.sections[1];
@@ -943,10 +897,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let note = "Run 'git help -a' or 'git' with '-v'; don't touch 'other text' or it's fine.";
         let promoted = promote_single_quoted_commands_in(note, "git switch", alloc);
-        assert_eq!(
-            promoted.as_str(),
-            "Run `git help -a` or `git` with `-v`; don't touch 'other text' or it's fine."
-        );
+        assert_eq!(promoted.as_str(), "Run `git help -a` or `git` with `-v`; don't touch 'other text' or it's fine.");
         promoted.drop_with(alloc);
     }
 
@@ -975,13 +926,7 @@ mod tests {
         assert!(parse_help_doc_in("foo --help", &short, alloc).is_none());
 
         // Non-help invocation with usage but fewer than 3 items is rejected.
-        let sparse = [
-            "usage: foo [OPTIONS]",
-            "",
-            "Options:",
-            "  -a  Alpha",
-            "  -b  Beta",
-        ];
+        let sparse = ["usage: foo [OPTIONS]", "", "Options:", "  -a  Alpha", "  -b  Beta"];
         assert!(parse_help_doc_in("foo", &sparse, alloc).is_none());
         // Explicit help invocation with the same text succeeds.
         assert!(parse_help_doc_in("foo --help", &sparse, alloc).is_some());

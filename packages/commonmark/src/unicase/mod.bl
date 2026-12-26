@@ -162,7 +162,6 @@ mod tests {
     fn test_to_folded_case() {
         assert_eq!(Unicode("Maße").to_folded_case(), "masse");
     }
-
 }
 
 impl<S: AsRef<str>> AsRef<str> for Unicode<S> {

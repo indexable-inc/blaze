@@ -1,10 +1,11 @@
 //! AppKit objects stay on the main thread. Queue entries are retained across dispatch.
-use blaze_objc::{Bool, Id, NO, Owned, Sel, YES, cls, msg0, msg1, msg2, msg3, msg4,
-    ns_string_from_str as string, sel, super0, super1};
+use crate::macos_app::{ResizeEvent, dispatch_resize_event};
+use blaze_objc::{
+    Bool, Id, NO, Owned, Sel, YES, cls, msg0, msg1, msg2, msg3, msg4, ns_string_from_str as string, sel, super0, super1,
+};
 use blaze_shell::keys::{Event, Modifiers, Point};
 use core::ffi::{CStr, c_char, c_void};
 use core::ptr::null_mut;
-use crate::macos_app::{ResizeEvent, dispatch_resize_event};
 
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {
@@ -134,11 +135,16 @@ impl App {
 
     pub fn next(&self, timeout: Option<f64>) -> Option<Event> {
         unsafe {
-            let until: Id = timeout.map_or(null_mut(), |secs| {
-                msg1(cls(c"NSDate"), sel(c"dateWithTimeIntervalSinceNow:"), secs)
-            });
-            let event: Id = msg4(self.0, sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
-                usize::MAX, until, NSDefaultRunLoopMode, YES);
+            let until: Id =
+                timeout.map_or(null_mut(), |secs| msg1(cls(c"NSDate"), sel(c"dateWithTimeIntervalSinceNow:"), secs));
+            let event: Id = msg4(
+                self.0,
+                sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
+                usize::MAX,
+                until,
+                NSDefaultRunLoopMode,
+                YES,
+            );
             Some(Event::from_native(Owned::retain(event)?))
         }
     }
@@ -149,19 +155,25 @@ unsafe fn install_menu(app: Id) -> Option<()> {
     unsafe {
         let bar = Owned::from_raw(msg0(cls(c"NSMenu"), sel(c"new")))?;
         for (name, items) in [
-            ("blaze-shell", &[
-                ("Hide blaze-shell", c"hide:", "h"),
-                ("Hide Others", c"hideOtherApplications:", "h"),
-                ("Show All", c"unhideAllApplications:", ""),
-                ("", c"", ""),
-                ("Quit blaze-shell", c"terminate:", "q"),
-            ][..]),
-            ("Window", &[
-                ("Minimize", c"performMiniaturize:", "m"),
-                ("Zoom", c"performZoom:", ""),
-                ("", c"", ""),
-                ("Bring All to Front", c"arrangeInFront:", ""),
-            ][..]),
+            (
+                "blaze-shell",
+                &[
+                    ("Hide blaze-shell", c"hide:", "h"),
+                    ("Hide Others", c"hideOtherApplications:", "h"),
+                    ("Show All", c"unhideAllApplications:", ""),
+                    ("", c"", ""),
+                    ("Quit blaze-shell", c"terminate:", "q"),
+                ][..],
+            ),
+            (
+                "Window",
+                &[
+                    ("Minimize", c"performMiniaturize:", "m"),
+                    ("Zoom", c"performZoom:", ""),
+                    ("", c"", ""),
+                    ("Bring All to Front", c"arrangeInFront:", ""),
+                ][..],
+            ),
         ] {
             let parent = Owned::from_raw(msg0(cls(c"NSMenuItem"), sel(c"new")))?;
             let alloc: Id = msg0(cls(c"NSMenu"), sel(c"alloc"));
@@ -172,12 +184,20 @@ unsafe fn install_menu(app: Id) -> Option<()> {
                     Owned::retain(msg0(class, sel(c"separatorItem")))?
                 } else {
                     let alloc: Id = msg0(class, sel(c"alloc"));
-                    Owned::from_raw(msg3(alloc, sel(c"initWithTitle:action:keyEquivalent:"),
-                        string(title), sel(action), string(key)))?
+                    Owned::from_raw(msg3(
+                        alloc,
+                        sel(c"initWithTitle:action:keyEquivalent:"),
+                        string(title),
+                        sel(action),
+                        string(key),
+                    ))?
                 };
                 if action == c"hideOtherApplications:" {
-                    msg1::<_, ()>(item.as_ptr(), sel(c"setKeyEquivalentModifierMask:"),
-                        Modifiers::COMMAND | Modifiers::OPTION);
+                    msg1::<_, ()>(
+                        item.as_ptr(),
+                        sel(c"setKeyEquivalentModifierMask:"),
+                        Modifiers::COMMAND | Modifiers::OPTION,
+                    );
                 }
                 msg1::<_, ()>(menu.as_ptr(), sel(c"addItem:"), item.as_ptr());
             }
@@ -251,8 +271,14 @@ impl Window {
             // Titled, closable, miniaturizable, resizable, full-size content. Buffered backing.
             let style: usize = 1 | 2 | 4 | 8 | (1 << 15);
             let alloc: Id = msg0(cls(c"NSWindow"), sel(c"alloc"));
-            let window = Owned::from_raw(msg4(alloc,
-                sel(c"initWithContentRect:styleMask:backing:defer:"), rect, style, 2usize, NO))?;
+            let window = Owned::from_raw(msg4(
+                alloc,
+                sel(c"initWithContentRect:styleMask:backing:defer:"),
+                rect,
+                style,
+                2usize,
+                NO,
+            ))?;
             let w = window.as_ptr();
             msg1::<_, ()>(w, sel(c"setReleasedWhenClosed:"), NO);
             msg1::<_, ()>(w, sel(c"setTitle:"), string("blaze-shell"));

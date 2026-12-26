@@ -26,10 +26,9 @@ use super::LexedStr;
 use crate::{
     Edition,
     SyntaxKind::{
-        self, AUTO_KW, BANG, DECREASES_KW, ENSURES_KW, EQ, FN_KW, FRONTMATTER, IDENT, IMPL_KW,
-        INNER_DOC_COMMENT, LAZY_BODY, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, MINUS, OUTER_DOC_COMMENT,
-        POUND, PUB_KW, RECOMMENDS_KW, REQUIRES_KW, R_ANGLE, R_BRACK, R_CURLY,
-        R_PAREN, SEMICOLON, SHEBANG, SLASH, STRING, TRAIT_KW, USING_KW,
+        self, AUTO_KW, BANG, DECREASES_KW, ENSURES_KW, EQ, FN_KW, FRONTMATTER, IDENT, IMPL_KW, INNER_DOC_COMMENT,
+        L_ANGLE, L_BRACK, L_CURLY, L_PAREN, LAZY_BODY, MINUS, OUTER_DOC_COMMENT, POUND, PUB_KW, R_ANGLE, R_BRACK,
+        R_CURLY, R_PAREN, RECOMMENDS_KW, REQUIRES_KW, SEMICOLON, SHEBANG, SLASH, STRING, TRAIT_KW, USING_KW,
     },
 };
 
@@ -114,10 +113,7 @@ impl Members {
     /// Whether a `{` lexed next opens a `fn` body: a `fn` member's head is read to its end,
     /// with no delimiter and no `<` open in it, and it does not end in `->`.
     pub(super) fn at_body(&self) -> bool {
-        self.state == State::Fn
-            && self.at_member_level()
-            && self.angles == 0
-            && self.previous != Previous::Arrow
+        self.state == State::Fn && self.at_member_level() && self.angles == 0 && self.previous != Previous::Arrow
     }
 
     fn at_member_level(&self) -> bool {
@@ -164,11 +160,7 @@ impl Members {
         } else if kind == IDENT && self.state == State::Fn && self.is_clause(&text[range.clone()]) {
             self.state = State::Other;
         } else if at_member {
-            self.state = if kind == SEMICOLON {
-                State::Start
-            } else {
-                self.at_member(kind, &text[range], previous)
-            };
+            self.state = if kind == SEMICOLON { State::Start } else { self.at_member(kind, &text[range], previous) };
         }
     }
 
@@ -187,11 +179,11 @@ impl Members {
             State::Start => {
                 if matches!(
                     kind,
-                    POUND | BANG | OUTER_DOC_COMMENT | INNER_DOC_COMMENT | PUB_KW
-                        | STRING | SHEBANG | FRONTMATTER
+                    POUND | BANG | OUTER_DOC_COMMENT | INNER_DOC_COMMENT | PUB_KW | STRING | SHEBANG | FRONTMATTER
                 ) || crate::FnQualifier::from_kind(kind).is_some()
-                    || (kind == IDENT && SyntaxKind::from_contextual_keyword(word, self.edition)
-                        .is_some_and(|kw| kw == AUTO_KW || crate::FnQualifier::from_kind(kw).is_some()))
+                    || (kind == IDENT
+                        && SyntaxKind::from_contextual_keyword(word, self.edition)
+                            .is_some_and(|kw| kw == AUTO_KW || crate::FnQualifier::from_kind(kw).is_some()))
                 {
                     State::Start
                 } else if kind == FN_KW {
@@ -214,8 +206,9 @@ impl Members {
                     }
                     self.angles -= 1;
                 } else if (matches!(kind, EQ | SLASH) && self.state == State::Fn && self.angles == 0)
-                    || (kind == BANG && (previous == Previous::Ident
-                        || (self.state == State::Fn && previous != Previous::Arrow && self.angles == 0)))
+                    || (kind == BANG
+                        && (previous == Previous::Ident
+                            || (self.state == State::Fn && previous != Previous::Arrow && self.angles == 0)))
                 {
                     return State::Other;
                 }

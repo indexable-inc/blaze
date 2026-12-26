@@ -2,10 +2,7 @@
 //! [`crate::graph`]'s active wait table: zero `std::`, zero `alloc::`, and zero global heap
 //! traffic on contended lock slow paths.
 
-#![expect(
-    unsafe_code,
-    reason = "manages anonymous OS page slabs and raw `Contention` / `WaitRow` slot storage"
-)]
+#![expect(unsafe_code, reason = "manages anonymous OS page slabs and raw `Contention` / `WaitRow` slot storage")]
 
 use core::{
     mem::{ManuallyDrop, align_of, size_of},
@@ -35,7 +32,9 @@ fn map_pages(len: usize) -> *mut u8 {
 fn map_pages(len: usize) -> *mut u8 {
     use blaze_sys::windows::memory::{Allocation, Protect, virtual_alloc};
     // SAFETY: anonymous committed RW pages with no fixed address hint.
-    match unsafe { virtual_alloc(core::ptr::null_mut(), len, Allocation::COMMIT | Allocation::RESERVE, Protect::ReadWrite) } {
+    match unsafe {
+        virtual_alloc(core::ptr::null_mut(), len, Allocation::COMMIT | Allocation::RESERVE, Protect::ReadWrite)
+    } {
         Ok(ptr) => ptr.as_ptr().cast::<u8>(),
         Err(err) => mapping_failed("VirtualAlloc", len, err),
     }
@@ -65,9 +64,9 @@ unsafe fn unmap_pages(ptr: *mut u8, len: usize) {
 #[cfg(windows)]
 // SAFETY: only grow retires reservations, after moving the entire initialized prefix.
 unsafe fn unmap_pages(ptr: *mut u8, len: usize) {
+    use blaze_sys::windows::memory::{MemFree, virtual_free};
     use core::ffi::c_void;
     use core::ptr::NonNull;
-    use blaze_sys::windows::memory::{MemFree, virtual_free};
     if let Some(nn) = NonNull::new(ptr.cast::<c_void>()) {
         // SAFETY: caller guarantees `ptr` came from `map_pages` and is no longer used.
         if let Err(err) = unsafe { virtual_free(nn, MemFree::Release) } {
@@ -104,11 +103,8 @@ unsafe impl Send for Pool {}
     blaze::process_static,
     reason = "recycles contended-lock slots across the process without global heap traffic"
 )]
-static POOL: raw::Mutex<Pool> = raw::Mutex::new(Pool {
-    free: ptr::null_mut(),
-    cur: ptr::null_mut(),
-    end: ptr::null_mut(),
-});
+static POOL: raw::Mutex<Pool> =
+    raw::Mutex::new(Pool { free: ptr::null_mut(), cur: ptr::null_mut(), end: ptr::null_mut() });
 
 pub(crate) fn alloc_contention(value: crate::Contention) -> *mut crate::Contention {
     let slot = {
@@ -201,7 +197,8 @@ impl<T> PageVec<T> {
         match self.as_slice().get(index) {
             Some(value) => value,
             None => crate::fatal(format_args!(
-                "blaze-lock: PageVec::at index {index} out of bounds for length {}", self.len
+                "blaze-lock: PageVec::at index {index} out of bounds for length {}",
+                self.len
             )),
         }
     }
@@ -232,7 +229,8 @@ impl<T> PageVec<T> {
     pub(crate) fn swap_remove(&mut self, index: usize) -> T {
         if index >= self.len {
             crate::fatal(format_args!(
-                "blaze-lock: PageVec::swap_remove index {index} out of bounds for length {}", self.len
+                "blaze-lock: PageVec::swap_remove index {index} out of bounds for length {}",
+                self.len
             ));
         }
         let last = self.len - 1;
@@ -265,7 +263,8 @@ impl<T> PageVec<T> {
         let raw = map_pages(new_bytes);
         if raw.addr() % align_of::<T>() != 0 {
             crate::fatal(format_args!(
-                "blaze-lock: page mapping of {new_bytes} bytes lacks {}-byte alignment", align_of::<T>()
+                "blaze-lock: page mapping of {new_bytes} bytes lacks {}-byte alignment",
+                align_of::<T>()
             ));
         }
         let new_ptr = raw.cast::<T>();

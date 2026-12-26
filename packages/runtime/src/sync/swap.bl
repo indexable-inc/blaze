@@ -37,7 +37,6 @@ use core::{
 
 use blaze_own::Box;
 
-use blaze_stop::Stopped;
 use crate::{
     Plant,
     cx::Cx,
@@ -46,6 +45,7 @@ use crate::{
         reclaim::{Grace, Guard, Horizon, Limbo},
     },
 };
+use blaze_stop::Stopped;
 
 /// A value readers snapshot without waiting and writers replace whole. See the module's doc.
 pub struct Swap<T: Send + Sync + 'static, A: AllocatorClone + Send + Sync + 'static> {

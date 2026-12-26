@@ -11,9 +11,8 @@
 //! to the start of the record.
 
 use crate::func::{
-    AsmOperandRec, AsmPieceRec, AsmRec, COLUMNS, CompoundRec, DataPositionRec, DataRec,
-    DataRelocRec, InlinedRec, IntrinsicRec, MemAttrsRec, ParamFactsRec, ParamRec, RangeRec, RefRec,
-    SigRec, SlotRec, VarRec,
+    AsmOperandRec, AsmPieceRec, AsmRec, COLUMNS, CompoundRec, DataPositionRec, DataRec, DataRelocRec, InlinedRec,
+    IntrinsicRec, MemAttrsRec, ParamFactsRec, ParamRec, RangeRec, RefRec, SigRec, SlotRec, VarRec,
 };
 use crate::{Field, Flags, Func, Head, Layout, Op, Ty, VerifyError, View, persist, verify};
 use alloc::vec::Vec;
@@ -57,10 +56,19 @@ impl fmt::Display for PackWireError {
         match self {
             Self::InvalidData(e) => write!(f, "invalid BZLP01 function: {e}"),
             Self::InvalidFlags(i) => write!(f, "invalid flags at instruction {i}"),
-            Self::BadMagic | Self::UnsupportedVersion | Self::SchemaMismatch | Self::Truncated
-            | Self::TrailingBytes | Self::CorruptStream | Self::BadPaletteIndex
-            | Self::InvalidOpcode | Self::InvalidType | Self::CountOverflow
-            | Self::Allocation(_) | Self::Reserve(_) | Self::Row(_) => write!(f, "BZLP01: {self:?}"),
+            Self::BadMagic
+            | Self::UnsupportedVersion
+            | Self::SchemaMismatch
+            | Self::Truncated
+            | Self::TrailingBytes
+            | Self::CorruptStream
+            | Self::BadPaletteIndex
+            | Self::InvalidOpcode
+            | Self::InvalidType
+            | Self::CountOverflow
+            | Self::Allocation(_)
+            | Self::Reserve(_)
+            | Self::Row(_) => write!(f, "BZLP01: {self:?}"),
         }
     }
 }
@@ -325,10 +333,13 @@ fn put_rows<T: Record>(out: &mut impl Output, rows: &[T]) -> Result<()> {
     let bytes = bytes_of_slice(rows);
     let stride = size_of::<T>();
     let mut preceding = bytes.chunks_exact(4);
-    put_groups(out, bytes.chunks_exact(4).enumerate().map(|(i, chunk)| {
-        let prev = if i < stride / 4 { 0 } else { preceding.next().map_or(0, word) };
-        zig(word(chunk).wrapping_sub(prev))
-    }))
+    put_groups(
+        out,
+        bytes.chunks_exact(4).enumerate().map(|(i, chunk)| {
+            let prev = if i < stride / 4 { 0 } else { preceding.next().map_or(0, word) };
+            zig(word(chunk).wrapping_sub(prev))
+        }),
+    )
 }
 
 // A single aligned row, including record_at's required header space. The
@@ -364,13 +375,7 @@ fn data_transform<const ENCODE: bool>(ops: &[u8]) -> impl FnMut(u32) -> u32 + '_
         // Both paths establish one valid opcode per word before applying the transform.
         let Some((i, op)) = instructions.next() else { return word };
         match op.info().layout {
-            Layout::Data(field) => {
-                if field == Field::Value {
-                    i.wrapping_sub(word)
-                } else {
-                    word
-                }
-            }
+            Layout::Data(field) => if field == Field::Value { i.wrapping_sub(word) } else { word },
             Layout::Extra(_) => {
                 if ENCODE {
                     let delta = word.wrapping_sub(prev);
@@ -512,14 +517,12 @@ static PAIR_TOKEN: [[u8; Op::COUNT]; Op::COUNT] = {
 
 fn put_ops(out: &mut impl Output, mut ops: &[u8]) -> Result<()> {
     while let Some((&op, rest)) = ops.split_first() {
-        let run = rest.iter().zip(2..=u8::MAX).take_while(|&(&x, _)| x == op)
-            .last().map_or(1, |(_, n)| n);
+        let run = rest.iter().zip(2..=u8::MAX).take_while(|&(&x, _)| x == op).last().map_or(1, |(_, n)| n);
         if run >= 4 {
             out.write_bytes(&[RUN, run, op])?;
             ops = ops.split_at(usize::from(run)).1;
         } else if let Some((&next, tail)) = rest.split_first() {
-            let token = PAIR_TOKEN.get(usize::from(op))
-                .and_then(|row| row.get(usize::from(next))).copied();
+            let token = PAIR_TOKEN.get(usize::from(op)).and_then(|row| row.get(usize::from(next))).copied();
             if let Some(token @ 1..) = token {
                 out.write_bytes(&[token])?;
                 ops = tail;
@@ -579,8 +582,7 @@ fn put_flags(out: &mut impl Output, mut flags: &[u8]) -> Result<()> {
     while let Some((&flag, rest)) = flags.split_first() {
         out.write_bytes(&[flag])?;
         if flag == 0 {
-            let n = rest.iter().zip(2..=u8::MAX).take_while(|&(&x, _)| x == 0)
-                .last().map_or(1, |(_, n)| n);
+            let n = rest.iter().zip(2..=u8::MAX).take_while(|&(&x, _)| x == 0).last().map_or(1, |(_, n)| n);
             out.write_bytes(&[n])?;
             flags = flags.split_at(usize::from(n)).1;
         } else {
@@ -724,8 +726,7 @@ fn get_types<A: Allocator>(col: Column<'_>, dst: &mut Vec<u16, A>, compounds: us
     if n > 256 || n > col.n {
         return Err(Error::CorruptStream);
     }
-    let valid =
-        |ty: Ty| ty.is_valid() && ty.compound_row().map_or(true, |r| crate::index(r) < compounds);
+    let valid = |ty: Ty| ty.is_valid() && ty.compound_row().map_or(true, |r| crate::index(r) < compounds);
     if n == 0 {
         col.exact(2 + 2 * col.n)?;
         for pair in bytes.chunks_exact(2) {
@@ -797,12 +798,7 @@ fn get_optional<A: Allocator>(col: Column<'_>, dst: &mut Vec<u32, A>) -> Result<
     })
 }
 
-fn next_column<'a>(
-    dir: &mut &[u8],
-    payload: &mut &'a [u8],
-    total: &mut usize,
-    width: usize,
-) -> Result<Column<'a>> {
+fn next_column<'a>(dir: &mut &[u8], payload: &mut &'a [u8], total: &mut usize, width: usize) -> Result<Column<'a>> {
     let Ok(n) = usize::try_from(read_word(dir)?) else { return Err(Error::CountOverflow) };
     let Ok(len) = usize::try_from(read_word(dir)?) else { return Err(Error::CountOverflow) };
     charge(total, n, width)?;
@@ -818,49 +814,45 @@ fn next_column<'a>(
 
 // Keep the order of View::lengths and the uncompressed record.
 const WIDTHS: [usize; COLUMNS] = [
-    size_of::<u8>(), // ops
-    size_of::<u8>(), // flags
-    size_of::<u16>(), // tys
-    size_of::<u32>(), // data
-    size_of::<u32>(), // extra
-    size_of::<u32>(), // attrs
-    size_of::<u32>(), // locs
-    size_of::<u32>(), // block_starts
-    size_of::<u8>(), // block_kinds
-    size_of::<CompoundRec>(), // compounds
-    size_of::<u16>(), // compound_tys
-    size_of::<SigRec>(), // sigs
-    size_of::<ParamRec>(), // sig_params
-    size_of::<ParamFactsRec>(), // param_facts
-    size_of::<MemAttrsRec>(), // mem_attrs
-    size_of::<RangeRec>(), // ranges
-    size_of::<RefRec>(), // refs
-    size_of::<DataRec>(), // datas
-    size_of::<u8>(), // data_bytes
-    size_of::<DataRelocRec>(), // data_relocs
+    size_of::<u8>(),              // ops
+    size_of::<u8>(),              // flags
+    size_of::<u16>(),             // tys
+    size_of::<u32>(),             // data
+    size_of::<u32>(),             // extra
+    size_of::<u32>(),             // attrs
+    size_of::<u32>(),             // locs
+    size_of::<u32>(),             // block_starts
+    size_of::<u8>(),              // block_kinds
+    size_of::<CompoundRec>(),     // compounds
+    size_of::<u16>(),             // compound_tys
+    size_of::<SigRec>(),          // sigs
+    size_of::<ParamRec>(),        // sig_params
+    size_of::<ParamFactsRec>(),   // param_facts
+    size_of::<MemAttrsRec>(),     // mem_attrs
+    size_of::<RangeRec>(),        // ranges
+    size_of::<RefRec>(),          // refs
+    size_of::<DataRec>(),         // datas
+    size_of::<u8>(),              // data_bytes
+    size_of::<DataRelocRec>(),    // data_relocs
     size_of::<DataPositionRec>(), // data_positions
-    size_of::<IntrinsicRec>(), // intrinsics
-    size_of::<SlotRec>(), // slots
-    size_of::<AsmRec>(), // asms
-    size_of::<AsmPieceRec>(), // asm_pieces
-    size_of::<AsmOperandRec>(), // asm_operands
-    size_of::<u8>(), // names
-    size_of::<u8>(), // asm_text
-    size_of::<SpanRef>(), // spans
-    size_of::<u32>(), // span_scopes
-    size_of::<u32>(), // span_inlined
-    size_of::<VarRec>(), // variables
-    size_of::<u32>(), // scope_parents
-    size_of::<InlinedRec>(), // inlined
-    size_of::<u8>(), // features
+    size_of::<IntrinsicRec>(),    // intrinsics
+    size_of::<SlotRec>(),         // slots
+    size_of::<AsmRec>(),          // asms
+    size_of::<AsmPieceRec>(),     // asm_pieces
+    size_of::<AsmOperandRec>(),   // asm_operands
+    size_of::<u8>(),              // names
+    size_of::<u8>(),              // asm_text
+    size_of::<SpanRef>(),         // spans
+    size_of::<u32>(),             // span_scopes
+    size_of::<u32>(),             // span_inlined
+    size_of::<VarRec>(),          // variables
+    size_of::<u32>(),             // scope_parents
+    size_of::<InlinedRec>(),      // inlined
+    size_of::<u8>(),              // features
 ];
 
 fn encode_columns<O: Output>(view: &View<'_>, out: &mut O) -> Result<[u32; COLUMNS]> {
-    fn column<T, O: Output>(
-        out: &mut O,
-        values: &[T],
-        encode: impl FnOnce(&mut O, &[T]) -> Result<()>,
-    ) -> Result<u32> {
+    fn column<T, O: Output>(out: &mut O, values: &[T], encode: impl FnOnce(&mut O, &[T]) -> Result<()>) -> Result<u32> {
         let start = out.position();
         encode(out, values)?;
         let len = out.position() - start;
@@ -872,8 +864,12 @@ fn encode_columns<O: Output>(view: &View<'_>, out: &mut O) -> Result<[u32; COLUM
         column(out, view.ops, put_ops)?,
         column(out, view.flags, put_flags)?,
         column(out, view.tys, put_types)?,
-        column(out, view.data, |out, rows| put_groups(out, rows.iter().copied().map(data_transform::<true>(view.ops))))?,
-        column(out, view.extra, |out, rows| put_groups(out, rows.iter().copied().map(extra_transform(view.ops, view.data))))?,
+        column(out, view.data, |out, rows| {
+            put_groups(out, rows.iter().copied().map(data_transform::<true>(view.ops)))
+        })?,
+        column(out, view.extra, |out, rows| {
+            put_groups(out, rows.iter().copied().map(extra_transform(view.ops, view.data)))
+        })?,
         column(out, view.attrs, put_optional)?,
         column(out, view.locs, put_optional)?,
         column(out, view.block_starts, put_rows)?,
@@ -919,11 +915,8 @@ pub fn pack_lir(view: &View<'_>, arena: Alloc<'_>) -> Result<cap::Vec<u8>> {
     let mut size = 0usize;
     let measured = encode_columns(view, &mut size)?;
     let capacity = HEADER + size + DIGEST;
-    let bytes = (with alloc = arena { cap::Vec::<u8>::try_with_capacity(capacity) })
-        .map_err(Error::Allocation)?;
-    let mut bytes = LinearGuard::new(bytes, move |v: cap::Vec<u8>| {
-        with alloc = arena { v.free() }
-    });
+    let bytes = (with alloc = arena { cap::Vec::<u8>::try_with_capacity(capacity) }).map_err(Error::Allocation)?;
+    let mut bytes = LinearGuard::new(bytes, move |v: cap::Vec<u8>| with alloc = arena { v.free() });
     (with alloc = arena { bytes.try_resize(capacity, 0) }).map_err(Error::Allocation)?;
     let content = bytes.as_mut_slice().get_mut(..HEADER + size).ok_or(Error::CorruptStream)?;
     let mut out = Payload { bytes: content, cursor: 0 };
@@ -1020,22 +1013,26 @@ fn get_compound_tys<A: Allocator>(column: Column<'_>, dst: &mut Vec<u16, A>) -> 
 /// Checks all descriptors, the decoded size budget and the digest
 /// before reserving each nonempty Func column once in `alloc`.
 pub fn unpack_lir_in<A: Allocator + Copy>(buffer: &[u8], alloc: A) -> Result<Func<A>> {
-    if buffer.get(..6).ok_or(Error::Truncated)? != MAGIC { return Err(Error::BadMagic); }
-    if buffer.len() < HEADER { return Err(Error::Truncated); }
+    if buffer.get(..6).ok_or(Error::Truncated)? != MAGIC {
+        return Err(Error::BadMagic);
+    }
+    if buffer.len() < HEADER {
+        return Err(Error::Truncated);
+    }
     let mut payload = buffer;
     let mut header = take(&mut payload, HEADER)?;
     let _magic = take(&mut header, MAGIC.len())?;
     let [version, flags] = read_bytes::<2>(&mut header)?;
-    if version != VERSION { return Err(Error::UnsupportedVersion); }
-    if flags != 0 { return Err(Error::CorruptStream); }
+    if version != VERSION {
+        return Err(Error::UnsupportedVersion);
+    }
+    if flags != 0 {
+        return Err(Error::CorruptStream);
+    }
     if take(&mut header, 32)? != persist::SCHEMA.0.0 {
         return Err(Error::SchemaMismatch);
     }
-    let head = Head {
-        ptr_bits: read_word(&mut header)?,
-        sig: read_word(&mut header)?,
-        attrs: read_word(&mut header)?,
-    };
+    let head = Head { ptr_bits: read_word(&mut header)?, sig: read_word(&mut header)?, attrs: read_word(&mut header)? };
     if usize::try_from(read_word(&mut header)?) != Ok(COLUMNS) {
         return Err(Error::SchemaMismatch);
     }
@@ -1083,21 +1080,37 @@ pub fn unpack_lir_in<A: Allocator + Copy>(buffer: &[u8], alloc: A) -> Result<Fun
         inlined: next()?,
         features: next()?,
     };
-    if payload.len() < DIGEST { return Err(Error::Truncated); }
-    if payload.len() > DIGEST { return Err(Error::TrailingBytes); }
+    if payload.len() < DIGEST {
+        return Err(Error::Truncated);
+    }
+    if payload.len() > DIGEST {
+        return Err(Error::TrailingBytes);
+    }
     let n = d.ops.n;
-    if n == 0 || d.flags.n != n || d.tys.n != n || d.data.n != n || d.attrs.n != n
-        || d.locs.n != n || d.block_kinds.n != d.block_starts.n
-        || d.block_starts.n == 0 || d.block_starts.n > n || crate::index(head.sig) >= d.sigs.n
-        || d.compounds.n > d.compound_tys.n || (d.compounds.n == 0 && d.compound_tys.n != 0)
+    if n == 0
+        || d.flags.n != n
+        || d.tys.n != n
+        || d.data.n != n
+        || d.attrs.n != n
+        || d.locs.n != n
+        || d.block_kinds.n != d.block_starts.n
+        || d.block_starts.n == 0
+        || d.block_starts.n > n
+        || crate::index(head.sig) >= d.sigs.n
+        || d.compounds.n > d.compound_tys.n
+        || (d.compounds.n == 0 && d.compound_tys.n != 0)
         || (d.span_scopes.n != 0 && d.span_scopes.n != d.spans.n)
         || (d.span_inlined.n != 0 && d.span_inlined.n != d.spans.n)
-        || !matches!(head.ptr_bits, 32 | 64) || head.attrs & !crate::func::FnAttrs::ALL != 0
+        || !matches!(head.ptr_bits, 32 | 64)
+        || head.attrs & !crate::func::FnAttrs::ALL != 0
     {
         return Err(Error::CorruptStream);
     }
-    if crate::arith::ceil_div_usize(n, 85) > d.ops.bytes.len() || d.ops.bytes.len() > n
-        || d.flags.bytes.len() > 2 * n || d.tys.bytes.len() < 4 || d.tys.bytes.len() > 514 + 2 * n
+    if crate::arith::ceil_div_usize(n, 85) > d.ops.bytes.len()
+        || d.ops.bytes.len() > n
+        || d.flags.bytes.len() > 2 * n
+        || d.tys.bytes.len() < 4
+        || d.tys.bytes.len() > 514 + 2 * n
     {
         return Err(Error::CorruptStream);
     }
@@ -1231,12 +1244,9 @@ fn validate(view: View<'_>) -> Result<()> {
         let flags = Flags(*view.flags.get(i).ok_or(Error::CorruptStream)?);
         let info = op.info();
         if info.flags.check(flags).is_some()
-            || (op == Op::AtomicLoad
-                && matches!(flags.ordering(), Some(Ordering::Release | Ordering::AcqRel)))
-            || (op == Op::AtomicStore
-                && matches!(flags.ordering(), Some(Ordering::Acquire | Ordering::AcqRel)))
-            || (matches!(op, Op::Fence | Op::GpuBarrier)
-                && flags.ordering() == Some(Ordering::Relaxed))
+            || (op == Op::AtomicLoad && matches!(flags.ordering(), Some(Ordering::Release | Ordering::AcqRel)))
+            || (op == Op::AtomicStore && matches!(flags.ordering(), Some(Ordering::Acquire | Ordering::AcqRel)))
+            || (matches!(op, Op::Fence | Op::GpuBarrier) && flags.ordering() == Some(Ordering::Relaxed))
         {
             return Err(Error::InvalidFlags(i));
         }
@@ -1283,13 +1293,8 @@ mod round_trips {
     use crate::tests::{must_ok, must_some};
     use crate::{
         BlockKind, Builder, Flags, IntCond, Op, Scalar, Ty,
-        builder::{
-            AsmOperand, AsmPiece, DataPosition, DataReloc, MemAttrs, Param, RegKind, Variadic,
-        },
-        func::{
-            AsmOperandKind, AsmRec, Conv, FnAttrs, NONE, PositionField, RefKind, SCOPE_IN,
-            SlotKind, VarRec,
-        },
+        builder::{AsmOperand, AsmPiece, DataPosition, DataReloc, MemAttrs, Param, RegKind, Variadic},
+        func::{AsmOperandKind, AsmRec, Conv, FnAttrs, NONE, PositionField, RefKind, SCOPE_IN, SlotKind, VarRec},
         persist, verify_in,
     };
     use blaze_format_core::SpanRef;
@@ -1385,24 +1390,12 @@ mod round_trips {
         let inlined = b.inlined(NONE, span);
         b.set_loc_in(span, SCOPE_IN + scope, inlined);
         let slot = b.slot(4, 2, SlotKind::Named);
-        b.variable(VarRec {
-            binding: 7,
-            slot: slot.0,
-            pointer: NONE,
-            scope,
-            param: 0,
-            ty: ContentId([83; 32]),
-        });
+        b.variable(VarRec { binding: 7, slot: slot.0, pointer: NONE, scope, param: 0, ty: ContentId([83; 32]) });
         let void = b.sig(Conv::C, Variadic::No, &[], &[]);
         b.intrinsic("llvm.x86.sse2.pause", void);
         b.asm_block(
             &[AsmPiece::Text("inc "), AsmPiece::Operand { index: 0, modifier: None }],
-            &[AsmOperand {
-                kind: AsmOperandKind::InOut,
-                reg: "reg",
-                reg_kind: RegKind::Class,
-                aux: 0,
-            }],
+            &[AsmOperand { kind: AsmOperandKind::InOut, reg: "reg", reg_kind: RegKind::Class, aux: 0 }],
             AsmRec::NOMEM,
             "",
         );
@@ -1460,14 +1453,14 @@ mod round_trips {
 #[cfg(test)]
 mod codec_tests {
     use super::{
-        Column, DIGEST, Error, HEADER, LIMIT, PAIR, PAIRS, PAIR_TOKEN, PREFIX, PackedSample, RUN,
-        charge, get_flags, get_ops, get_types, get_words, pack_lir, pack_sample, put_flags,
-        put_groups, put_ops, put_types, token_index, unpack_lir_in, unzig, word, zig,
+        Column, DIGEST, Error, HEADER, LIMIT, PAIR, PAIR_TOKEN, PAIRS, PREFIX, PackedSample, RUN, charge, get_flags,
+        get_ops, get_types, get_words, pack_lir, pack_sample, put_flags, put_groups, put_ops, put_types, token_index,
+        unpack_lir_in, unzig, word, zig,
     };
-    use alloc::vec::Vec;
-    use blaze_own::{LinearGuard, cap, testing::TestHeap};
     use crate::tests::{must_err, must_ok, must_some};
     use crate::{BlockKind, Builder, Flags, Func, Head, Op, Ty, builder::Variadic, func::Conv};
+    use alloc::vec::Vec;
+    use blaze_own::{LinearGuard, cap, testing::TestHeap};
 
     fn sample() -> PackedSample {
         let mut b = Builder::<TestHeap>::new_in(64, TestHeap);
@@ -1524,15 +1517,15 @@ mod codec_tests {
         let encoder = FailAt::never(TestHeap);
         let provider = blaze_own::Erased::new(&encoder);
         let arena = provider.handle();
-        let encoded = LinearGuard::new(must_ok(pack_lir(&decoded.view(), arena)), |v: cap::Vec<u8>| {
-            with alloc = arena { v.free() }
-        });
+        let encoded =
+            LinearGuard::new(must_ok(pack_lir(&decoded.view(), arena)), |v: cap::Vec<u8>| with alloc = arena {
+                v.free()
+            });
         assert_eq!(encoded.as_slice(), bytes.as_slice());
         assert_eq!(encoder.seen(), 1);
         encoder.fail_at(1);
-        let refused = pack_lir(&decoded.view(), arena).map(|v| LinearGuard::new(v, |v: cap::Vec<u8>| {
-            with alloc = arena { v.free() }
-        }));
+        let refused = pack_lir(&decoded.view(), arena)
+            .map(|v| LinearGuard::new(v, |v: cap::Vec<u8>| with alloc = arena { v.free() }));
         assert!(matches!(refused, Err(Error::Allocation(_))));
         for i in 0..columns {
             let fail = FailAt::at(TestHeap, i);
@@ -1755,14 +1748,8 @@ mod codec_tests {
         }
         dst.clear();
         assert_eq!(get_ops(Column { n: 4, bytes: &[RUN, 4] }, &mut dst), Err(Error::Truncated));
-        assert_eq!(
-            get_ops(Column { n: 4, bytes: &[RUN, 4, RUN] }, &mut dst),
-            Err(Error::InvalidOpcode)
-        );
-        assert_eq!(
-            get_ops(Column { n: 1, bytes: &[RUN, 9, 0] }, &mut dst),
-            Err(Error::CorruptStream)
-        );
+        assert_eq!(get_ops(Column { n: 4, bytes: &[RUN, 4, RUN] }, &mut dst), Err(Error::InvalidOpcode));
+        assert_eq!(get_ops(Column { n: 1, bytes: &[RUN, 9, 0] }, &mut dst), Err(Error::CorruptStream));
     }
 
     #[test]
@@ -1792,10 +1779,7 @@ mod codec_tests {
         assert_eq!(&bytes[..], &[3, 0, 255, 255, 0, 128, 192, 255, 0x10, 0x02, 0x01]);
         bytes[6] = 255;
         let mut decoded = Vec::new_in(TestHeap);
-        assert_eq!(
-            get_types(Column { n: types.len(), bytes: &bytes }, &mut decoded, 32768),
-            Err(Error::InvalidType)
-        );
+        assert_eq!(get_types(Column { n: types.len(), bytes: &bytes }, &mut decoded, 32768), Err(Error::InvalidType));
     }
 
     #[test]
@@ -1841,10 +1825,7 @@ mod codec_tests {
             if n == 17 {
                 bytes[2 + n * 2] = 17;
                 decoded.clear();
-                assert_eq!(
-                    get_types(Column { n: count, bytes: &bytes }, &mut decoded, n),
-                    Err(Error::BadPaletteIndex)
-                );
+                assert_eq!(get_types(Column { n: count, bytes: &bytes }, &mut decoded, n), Err(Error::BadPaletteIndex));
             }
         }
     }

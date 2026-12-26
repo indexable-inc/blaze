@@ -120,8 +120,6 @@ impl FloatTy {
     }
 
     pub(super) fn from_suffix(suffix: crate::span::Symbol) -> Option<Self> {
-        [Self::F16, Self::F32, Self::F64, Self::F128]
-            .into_iter()
-            .find(|ty| ty.name_str() == suffix.as_str())
+        [Self::F16, Self::F32, Self::F64, Self::F128].into_iter().find(|ty| ty.name_str() == suffix.as_str())
     }
 }

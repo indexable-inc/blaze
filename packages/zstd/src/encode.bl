@@ -7,20 +7,19 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Alloc, AllocFailure, Erased, FseSeqEncTables, Int, LZ77_DEF_BUCKETS, LZ77_FAST_HASH_SIZE,
-    LinearGuard, SeqOp, Vec, cap, count_seq_symbols_fast, fse_pack_sequences_fast, lz77_scan_default,
-    lz77_scan_fast, replace_linear,
+    Alloc, AllocFailure, Erased, FseSeqEncTables, Int, LZ77_DEF_BUCKETS, LZ77_FAST_HASH_SIZE, LinearGuard, SeqOp, Vec,
+    cap, count_seq_symbols_fast, fse_pack_sequences_fast, lz77_scan_default, lz77_scan_fast, replace_linear,
 };
 
 use crate::dict::ZstdDict;
 use crate::fse::{
-    FseEncTable, LL_DEFAULT_LOG, LL_DEFAULT_NORM, LL_ENC_PACKED, LL_MAX_CODE, ML_DEFAULT_LOG,
-    ML_DEFAULT_NORM, ML_ENC_PACKED, ML_MAX_CODE, OF_DEFAULT_LOG, OF_DEFAULT_NORM, encode_ll_fast,
-    encode_ml_fast, encode_of_fast, normalize_fse_counts, write_fse_header,
+    FseEncTable, LL_DEFAULT_LOG, LL_DEFAULT_NORM, LL_ENC_PACKED, LL_MAX_CODE, ML_DEFAULT_LOG, ML_DEFAULT_NORM,
+    ML_ENC_PACKED, ML_MAX_CODE, OF_DEFAULT_LOG, OF_DEFAULT_NORM, encode_ll_fast, encode_ml_fast, encode_of_fast,
+    normalize_fse_counts, write_fse_header,
 };
 use crate::huffman::{HuffEncCache, encode_huffman_literals_into};
-use blaze_own::xxhash::xxh64;
 use crate::{CompressOpts, Level, MAX_BLOCK_SIZE, ZSTD_MAGIC, ZstdError};
+use blaze_own::xxhash::xxh64;
 
 /// 1 MiB sliding window for `Level::Fast` (matches C `zstd -1`, `wlog = 20`).
 const MAX_WINDOW_FAST: usize = 1 << 20;
@@ -32,8 +31,7 @@ const MAX_WINDOW_DEFAULT: usize = 1 << 21;
 const WINDOW_DESC_2M: u8 = 11u8 << 3;
 
 #[inline]
-fn ensure_zeroed<T: Copy>(table: &mut cap::Vec<T>, len: usize, zero: T) -> Result<(), ZstdError>
-using alloc: Alloc<'_>
+fn ensure_zeroed<T: Copy>(table: &mut cap::Vec<T>, len: usize, zero: T) -> Result<(), ZstdError> using alloc: Alloc<'_>
 {
     table.clear();
     table.try_resize(len, zero)?;
@@ -79,10 +77,7 @@ fn write_raw_literals_header(
 }
 
 #[inline]
-fn write_num_sequences(
-    mut write: impl FnMut(&[u8]) -> Result<(), AllocFailure>,
-    n: usize,
-) -> Result<(), ZstdError> {
+fn write_num_sequences(mut write: impl FnMut(&[u8]) -> Result<(), AllocFailure>, n: usize) -> Result<(), ZstdError> {
     if n < 128 {
         write(&[n.truncate_to::<u8>()])?;
     } else if n < 0x7F00 {
@@ -161,32 +156,17 @@ fn pack_raw_sequences_fse<A: Allocator>(
     comp_buf: &mut Vec<u8, A>,
 ) -> Result<(), ZstdError> {
     let last = raw_seqs.last().ok_or(ZstdError::CorruptSequences)?;
-    let (l_ll_c, l_ll_e, l_ll_b) =
-        encode_ll_fast(last.lit_len).ok_or(ZstdError::CorruptSequences)?;
-    let (l_ml_c, l_ml_e, l_ml_b) =
-        encode_ml_fast(last.match_len).ok_or(ZstdError::CorruptSequences)?;
-    let (l_of_c, l_of_e, l_of_b) =
-        encode_of_fast(last.offset).ok_or(ZstdError::CorruptSequences)?;
+    let (l_ll_c, l_ll_e, l_ll_b) = encode_ll_fast(last.lit_len).ok_or(ZstdError::CorruptSequences)?;
+    let (l_ml_c, l_ml_e, l_ml_b) = encode_ml_fast(last.match_len).ok_or(ZstdError::CorruptSequences)?;
+    let (l_of_c, l_of_e, l_of_b) = encode_of_fast(last.offset).ok_or(ZstdError::CorruptSequences)?;
 
     let init_ll = ll_tbl.init_state_biased(l_ll_c).ok_or(ZstdError::CorruptFse)?;
     let init_of = of_tbl.init_state_biased(l_of_c).ok_or(ZstdError::CorruptFse)?;
     let init_ml = ml_tbl.init_state_biased(l_ml_c).ok_or(ZstdError::CorruptFse)?;
 
     fse_pack_sequences_fast(
-        raw_seqs,
-        &LL_ENC_PACKED,
-        &ML_ENC_PACKED,
-        packed,
-        init_ll,
-        init_of,
-        init_ml,
-        l_ll_e,
-        l_ll_b,
-        l_ml_e,
-        l_ml_b,
-        l_of_e,
-        l_of_b,
-        comp_buf,
+        raw_seqs, &LL_ENC_PACKED, &ML_ENC_PACKED, packed, init_ll, init_of, init_ml, l_ll_e, l_ll_b, l_ml_e, l_ml_b,
+        l_of_e, l_of_b, comp_buf,
     )?;
     Ok(())
 }
@@ -299,10 +279,9 @@ impl<A: Allocator + Copy> Drop for ZstdEncoder<A> {
         let _dict = LinearGuard::new(replace_linear(&mut self.dict_work, cap::Vec::new()), |v| {
             v.drop_with_fn(alloc, drop);
         });
-        let _dfast = LinearGuard::new(
-            replace_linear(&mut self.hash_table_dfast, cap::Vec::new()),
-            |v| v.drop_with_fn(alloc, drop),
-        );
+        let _dfast = LinearGuard::new(replace_linear(&mut self.hash_table_dfast, cap::Vec::new()), |v| {
+            v.drop_with_fn(alloc, drop)
+        });
         replace_linear(&mut self.hash_table, cap::Vec::new()).drop_with_fn(alloc, drop);
     }
 }
@@ -332,11 +311,7 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
     }
 
     /// Compress into a fresh frame in this encoder's allocator.
-    pub fn compress(
-        &mut self,
-        input: &[u8],
-        opts: CompressOpts,
-    ) -> Result<Vec<u8, A>, ZstdError> {
+    pub fn compress(&mut self, input: &[u8], opts: CompressOpts) -> Result<Vec<u8, A>, ZstdError> {
         self.compress_frame(input, None, opts)
     }
 
@@ -372,12 +347,7 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
     }
 
     /// Compress `input`, appending a complete RFC 8878 Zstandard frame into `out`.
-    pub fn compress_into(
-        &mut self,
-        input: &[u8],
-        opts: CompressOpts,
-        out: &mut Vec<u8, A>,
-    ) -> Result<(), ZstdError> {
+    pub fn compress_into(&mut self, input: &[u8], opts: CompressOpts, out: &mut Vec<u8, A>) -> Result<(), ZstdError> {
         self.compress_to(input, opts, |bytes| out.try_extend_from_slice(bytes))
     }
 
@@ -523,11 +493,7 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
             let mut block_start: usize = dict_len;
 
             while block_start < scan_end {
-                let allow_repeat = if fast_mode {
-                    (block_idx & 7) != 0
-                } else {
-                    (block_idx & 1) != 0
-                };
+                let allow_repeat = if fast_mode { (block_idx & 7) != 0 } else { (block_idx & 1) != 0 };
                 block_idx = block_idx.wrapping_add(1);
                 let block_end = block_start.saturating_add(MAX_BLOCK_SIZE).min(scan_end);
                 let last_block = block_end == scan_end;
@@ -672,8 +638,7 @@ impl<A: Allocator + Copy> BlockEncState<A> {
                 return Err(ZstdError::CorruptSequences);
             };
 
-            let (ll_log, of_log, ml_log) =
-                if raw_seqs.len() >= 1_024 { (8, 7, 8) } else { (6, 6, 6) };
+            let (ll_log, of_log, ml_log) = if raw_seqs.len() >= 1_024 { (8, 7, 8) } else { (6, 6, 6) };
             let ll_slice = ll_counts.get(..=LL_MAX_CODE).unwrap_or(&[]);
             let of_slice: &[u32] = &of_counts;
             let ml_slice = ml_counts.get(..=ML_MAX_CODE).unwrap_or(&[]);
@@ -682,26 +647,17 @@ impl<A: Allocator + Copy> BlockEncState<A> {
             let of_mask = symbol_mask(of_slice);
             let ml_mask = symbol_mask(ml_slice);
 
-            let ll_choice = if allow_repeat
-                && self.committed_fse.ll != 0
-                && (ll_mask & !self.committed_fse.ll) == 0
-            {
+            let ll_choice = if allow_repeat && self.committed_fse.ll != 0 && (ll_mask & !self.committed_fse.ll) == 0 {
                 SeqTableChoice::Repeat
             } else {
                 plan_seq_table(ll_slice, ll_mask, total, ll_log, &mut self.custom_ll)
             };
-            let of_choice = if allow_repeat
-                && self.committed_fse.of != 0
-                && (of_mask & !self.committed_fse.of) == 0
-            {
+            let of_choice = if allow_repeat && self.committed_fse.of != 0 && (of_mask & !self.committed_fse.of) == 0 {
                 SeqTableChoice::Repeat
             } else {
                 plan_seq_table(of_slice, of_mask, total, of_log, &mut self.custom_of)
             };
-            let ml_choice = if allow_repeat
-                && self.committed_fse.ml != 0
-                && (ml_mask & !self.committed_fse.ml) == 0
-            {
+            let ml_choice = if allow_repeat && self.committed_fse.ml != 0 && (ml_mask & !self.committed_fse.ml) == 0 {
                 SeqTableChoice::Repeat
             } else {
                 plan_seq_table(ml_slice, ml_mask, total, ml_log, &mut self.custom_ml)
@@ -737,53 +693,39 @@ impl<A: Allocator + Copy> BlockEncState<A> {
                     }
                     SeqTableChoice::Custom { ref norm, max_sym, log } => {
                         let slice = norm.get(..=max_sym).ok_or(ZstdError::CorruptFse)?;
-                        write_fse_header(slice, log, |byte| {
-                            self.comp_buf.try_push(byte).map_err(|r| r.why)
-                        })?;
+                        write_fse_header(slice, log, |byte| self.comp_buf.try_push(byte).map_err(|r| r.why))?;
                     }
                 }
             }
 
             let ll_t = match ll_choice {
                 SeqTableChoice::Predefined => &self.predef.ll,
-                SeqTableChoice::Rle(_) | SeqTableChoice::Custom { .. } | SeqTableChoice::Repeat => {
-                    &self.custom_ll
-                }
+                SeqTableChoice::Rle(_) | SeqTableChoice::Custom { .. } | SeqTableChoice::Repeat => &self.custom_ll,
             };
             let of_t = match of_choice {
                 SeqTableChoice::Predefined => &self.predef.of,
-                SeqTableChoice::Rle(_) | SeqTableChoice::Custom { .. } | SeqTableChoice::Repeat => {
-                    &self.custom_of
-                }
+                SeqTableChoice::Rle(_) | SeqTableChoice::Custom { .. } | SeqTableChoice::Repeat => &self.custom_of,
             };
             let ml_t = match ml_choice {
                 SeqTableChoice::Predefined => &self.predef.ml,
-                SeqTableChoice::Rle(_) | SeqTableChoice::Custom { .. } | SeqTableChoice::Repeat => {
-                    &self.custom_ml
-                }
+                SeqTableChoice::Rle(_) | SeqTableChoice::Custom { .. } | SeqTableChoice::Repeat => &self.custom_ml,
             };
 
             let next_masks = SeqMasks {
                 ll: match ll_choice {
                     SeqTableChoice::Predefined => 0,
                     SeqTableChoice::Repeat => self.committed_fse.ll,
-                    SeqTableChoice::Rle(_) | SeqTableChoice::Custom { .. } => {
-                        self.custom_ll.present_mask()
-                    }
+                    SeqTableChoice::Rle(_) | SeqTableChoice::Custom { .. } => self.custom_ll.present_mask(),
                 },
                 of: match of_choice {
                     SeqTableChoice::Predefined => 0,
                     SeqTableChoice::Repeat => self.committed_fse.of,
-                    SeqTableChoice::Rle(_) | SeqTableChoice::Custom { .. } => {
-                        self.custom_of.present_mask()
-                    }
+                    SeqTableChoice::Rle(_) | SeqTableChoice::Custom { .. } => self.custom_of.present_mask(),
                 },
                 ml: match ml_choice {
                     SeqTableChoice::Predefined => 0,
                     SeqTableChoice::Repeat => self.committed_fse.ml,
-                    SeqTableChoice::Rle(_) | SeqTableChoice::Custom { .. } => {
-                        self.custom_ml.present_mask()
-                    }
+                    SeqTableChoice::Rle(_) | SeqTableChoice::Custom { .. } => self.custom_ml.present_mask(),
                 },
             };
 

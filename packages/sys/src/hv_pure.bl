@@ -116,18 +116,13 @@ pub enum HvStepControl {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        HV_PAGE_SIZE_4K, HV_PAGE_SIZE_16K, HvMapRangeError, hv_validate_gpa_mapping,
-    };
+    use super::{HV_PAGE_SIZE_4K, HV_PAGE_SIZE_16K, HvMapRangeError, hv_validate_gpa_mapping};
 
     #[test]
     fn gpa_mapping_validation_enforces_alignment_and_bounds() {
         assert_eq!(hv_validate_gpa_mapping(65_536, 0, 0x10_0000, 16_384, HV_PAGE_SIZE_16K), Ok(()));
         assert_eq!(hv_validate_gpa_mapping(65_536, 4096, 0x10_1000, 4096, HV_PAGE_SIZE_4K), Ok(()));
-        assert_eq!(
-            hv_validate_gpa_mapping(65_536, 0, 0x10_0000, 0, HV_PAGE_SIZE_4K),
-            Err(HvMapRangeError::EmptyRange)
-        );
+        assert_eq!(hv_validate_gpa_mapping(65_536, 0, 0x10_0000, 0, HV_PAGE_SIZE_4K), Err(HvMapRangeError::EmptyRange));
         assert_eq!(
             hv_validate_gpa_mapping(65_536, 4096, 0x10_0000, 16_384, HV_PAGE_SIZE_16K),
             Err(HvMapRangeError::Unaligned)
@@ -136,9 +131,6 @@ mod tests {
             hv_validate_gpa_mapping(65_536, 49_152, 0x10_0000, 32_768, HV_PAGE_SIZE_16K),
             Err(HvMapRangeError::OutOfBounds)
         );
-        assert_eq!(
-            hv_validate_gpa_mapping(65_536, 0, 0x10_0000, 4096, 2048),
-            Err(HvMapRangeError::InvalidPageSize)
-        );
+        assert_eq!(hv_validate_gpa_mapping(65_536, 0, 0x10_0000, 4096, 2048), Err(HvMapRangeError::InvalidPageSize));
     }
 }

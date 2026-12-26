@@ -92,8 +92,8 @@ pub fn trusted_dealer_split(
 
     let mut polynomial = SecretPolynomial([Scalar::ZERO; MAX_PARTICIPANTS]);
     let coeffs = participant_slots(&mut polynomial.0, t)?;
-    let (constant, higher) = coeffs.split_first_mut()
-        .ok_or(FrostError::InvalidParameters { min_signers, max_signers })?;
+    let (constant, higher) =
+        coeffs.split_first_mut().ok_or(FrostError::InvalidParameters { min_signers, max_signers })?;
     *constant = *secret;
     for (idx, slot) in (1..u32::from(min_signers)).zip(move higher) {
         *slot = derive_nonzero_scalar(b"dealer-poly", seed, Some(secret), 0, idx);
@@ -124,13 +124,11 @@ pub fn trusted_dealer_split(
         }
         let signing_share = SigningShare::from_scalar(*share_scalar.as_scalar())?;
         let key_pkg = KeyPackage::new(id, move signing_share, group_public_key, min_signers, max_signers)?;
-        *entry =
-            VerifyingShareEntry { identifier: id, verifying_share: key_pkg.verifying_share() };
+        *entry = VerifyingShareEntry { identifier: id, verifying_share: key_pkg.verifying_share() };
         *package = Some(key_pkg);
     }
 
-    let public_key_package =
-        PublicKeyPackage::new(group_public_key, entries, min_signers)?;
+    let public_key_package = PublicKeyPackage::new(group_public_key, entries, min_signers)?;
 
     Ok(DealerKeygenOutput { key_packages, len: n, public_key_package, commitment })
 }

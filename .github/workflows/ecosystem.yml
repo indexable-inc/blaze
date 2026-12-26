@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./
+      - uses: indexable-inc/setup-blaze@e9640e2e3c3117a657d31718c283c5c2b6324eb8 # v1
       - uses: ./.github/actions/zig
       - run: cd compiler && zig build dev
       - run: compiler/tools/bin/dev ecosystem
@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./
+      - uses: indexable-inc/setup-blaze@e9640e2e3c3117a657d31718c283c5c2b6324eb8 # v1
         with:
           cache: 'false'
       - uses: ./.github/actions/zig

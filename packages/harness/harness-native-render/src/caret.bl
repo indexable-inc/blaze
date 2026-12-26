@@ -78,7 +78,10 @@ pub struct Carets {
 
 /// Animation required by carets actually painted this frame, independent of which field or overlay owns them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Activity { pub gliding: bool, pub blinking: bool }
+pub struct Activity {
+    pub gliding: bool,
+    pub blinking: bool,
+}
 
 /// One caret to draw: its bar at rest in its node's own points (`rest`), the node's origin (`at`), the box its sweep
 /// stays inside (`clip`, view points), its ink, opacity, when it last moved (its blink starts over from then, held solid)
@@ -154,7 +157,15 @@ mod tests {
     fn visible_carets_own_their_frame_activity() {
         let mut carets = Carets::default();
         let look = CaretLook { blink: 1.06, ..CaretLook::default() };
-        let mut bar = Bar { rest: [0.0, 0.0, 1.5, 16.0], at: (0.0, 0.0), clip: [0.0, 0.0, 100.0, 100.0], ink: [1.0; 4], alpha: 1.0, moved: 0.0, blink: true };
+        let mut bar = Bar {
+            rest: [0.0, 0.0, 1.5, 16.0],
+            at: (0.0, 0.0),
+            clip: [0.0, 0.0, 100.0, 100.0],
+            ink: [1.0; 4],
+            alpha: 1.0,
+            moved: 0.0,
+            blink: true,
+        };
         carets.panel(41, &bar, &look, 0.0);
         assert_eq!(carets.end_frame(), Activity { gliding: false, blinking: true });
         assert_eq!(carets.end_frame(), Activity::default(), "a field hidden by an overlay stops animating");

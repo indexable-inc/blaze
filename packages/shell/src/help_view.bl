@@ -2,8 +2,8 @@
 //! sans-IO parser in [`blaze_cli_spec::help_doc`].
 
 pub use blaze_cli_spec::help_doc::{
-    HelpDoc, HelpExample, HelpItem, HelpSection, is_help_invocation, parse_help_doc_in,
-    primary_flag_token, promote_single_quoted_commands_in,
+    HelpDoc, HelpExample, HelpItem, HelpSection, is_help_invocation, parse_help_doc_in, primary_flag_token,
+    promote_single_quoted_commands_in,
 };
 use blaze_own::Alloc;
 use blaze_sh::lex::highlight;
@@ -67,9 +67,7 @@ fn layout_usage_line(
                 may_have_placeholder = false;
             }
             let seg_end = rest
-                .find(|c: char| {
-                    matches!(c, '[' | ']' | '|' | '(' | ')') || (may_have_placeholder && c == '<')
-                })
+                .find(|c: char| matches!(c, '[' | ']' | '|' | '(' | ')') || (may_have_placeholder && c == '<'))
                 .unwrap_or(rest.len());
             let (Some(seg), Some(tail)) = (rest.get(..seg_end), rest.get(seg_end..)) else { break };
             let seg_w = crate::count_f32(seg.chars().count()) * m.cw;
@@ -84,10 +82,7 @@ fn layout_usage_line(
                     scene.push_hover_clipped(
                         hit,
                         clip_id,
-                        HoverKind::Tooltip {
-                            title: flag_tok,
-                            subtitle: Some("click to insert flag".to_owned()),
-                        },
+                        HoverKind::Tooltip { title: flag_tok, subtitle: Some("click to insert flag".to_owned()) },
                     );
                 }
             } else {
@@ -115,17 +110,7 @@ pub fn layout_help_doc(
 ) -> f32 {
     let x1 = x0 + width;
     let bg_idx = scene.rects.len();
-    scene.round_rect(
-        x0,
-        y0,
-        x1,
-        y0 + 40.0,
-        8.0,
-        theme::BG_SURFACE,
-        1.0,
-        theme::LINE,
-        clip_id,
-    );
+    scene.round_rect(x0, y0, x1, y0 + 40.0, 8.0, theme::BG_SURFACE, 1.0, theme::LINE, clip_id);
 
     let pad_x = 14.0;
     let inner_x0 = x0 + pad_x;
@@ -135,17 +120,7 @@ pub fn layout_help_doc(
 
     // 1. Header bar.
     let hdr_h = m.ch + 14.0;
-    scene.round_rect(
-        x0 + 1.0,
-        y0 + 1.0,
-        x1 - 1.0,
-        y0 + hdr_h,
-        7.0,
-        theme::BG_CHIP,
-        0.0,
-        [0.0; 4],
-        clip_id,
-    );
+    scene.round_rect(x0 + 1.0, y0 + 1.0, x1 - 1.0, y0 + hdr_h, 7.0, theme::BG_CHIP, 0.0, [0.0; 4], clip_id);
     scene.line(x0 + 1.0, y0 + hdr_h, x1 - 1.0, y0 + hdr_h, 1.0, theme::LINE_FAINT, clip_id);
     let hdr_ty = y0 + (hdr_h - m.ch) * 0.5;
     let ic_s = m.icon_sm();
@@ -157,22 +132,10 @@ pub fn layout_help_doc(
     let sub_x = cmd_x + cmd_w + 10.0;
     let sub_avail = (inner_x1 - top_right_reserve - sub_x - 8.0).max(0.0);
     if sub_avail >= 60.0 {
-        let sub_txt = doc
-            .summary
-            .as_ref()
-            .map(|s| s.as_str())
-            .unwrap_or("manual & quick reference");
+        let sub_txt = doc.summary.as_ref().map(|s| s.as_str()).unwrap_or("manual & quick reference");
         let char_w = m.measure("n", TextFace::UiSmall).max(5.5);
         let max_c = crate::pixel_count((sub_avail / char_w).floor().max(8.0));
-        scene.ui_small(
-            sub_x,
-            hdr_ty + 1.0,
-            truncate_chars(sub_txt, max_c),
-            theme::INK_3,
-            false,
-            false,
-            clip_id,
-        );
+        scene.ui_small(sub_x, hdr_ty + 1.0, truncate_chars(sub_txt, max_c), theme::INK_3, false, false, clip_id);
     }
     cur_y += hdr_h + 10.0;
 
@@ -188,17 +151,7 @@ pub fn layout_help_doc(
 
         let u_box_idx = scene.rects.len();
         let u_y0 = cur_y;
-        scene.round_rect(
-            inner_x0,
-            u_y0,
-            inner_x1,
-            u_y0 + 24.0,
-            6.0,
-            theme::BG_CANVAS,
-            1.0,
-            theme::LINE_FAINT,
-            clip_id,
-        );
+        scene.round_rect(inner_x0, u_y0, inner_x1, u_y0 + 24.0, 6.0, theme::BG_CANVAS, 1.0, theme::LINE_FAINT, clip_id);
         cur_y += 7.0;
         let u_inner_x = inner_x0 + 10.0;
         let u_inner_w = (inner_w - 20.0).max(120.0);
@@ -233,28 +186,12 @@ pub fn layout_help_doc(
             clip_id,
         );
         let ex_rail_idx = scene.rects.len();
-        scene.round_rect(
-            inner_x0,
-            ex_y0,
-            inner_x0 + 2.5,
-            ex_y0 + 24.0,
-            1.25,
-            theme::OK,
-            0.0,
-            [0.0; 4],
-            clip_id,
-        );
+        scene.round_rect(inner_x0, ex_y0, inner_x0 + 2.5, ex_y0 + 24.0, 1.25, theme::OK, 0.0, [0.0; 4], clip_id);
         cur_y += 6.0;
 
         let ex_in_x = inner_x0 + 11.0;
         let ex_in_w = (inner_x1 - 10.0 - ex_in_x).max(120.0);
-        let max_cmd_c = doc
-            .examples
-            .iter()
-            .map(|e| e.cmd.as_str().chars().count())
-            .max()
-            .unwrap_or(16)
-            .clamp(16, 36);
+        let max_cmd_c = doc.examples.iter().map(|e| e.cmd.as_str().chars().count()).max().unwrap_or(16).clamp(16, 36);
         let cmd_col_w = (crate::count_f32(max_cmd_c + 3) * m.cw).min(ex_in_w * 0.56);
         let row_h = m.ch + 5.0;
 
@@ -265,10 +202,8 @@ pub fn layout_help_doc(
             let ty = cur_y + (row_h - m.ch) * 0.5;
             scene.text(ex_in_x, ty, "$ ", theme::INK_4, false, false, clip_id);
             let mut sx = ex_in_x + 2.0 * m.cw;
-            let cmd_shown = truncate_chars(
-                ex_cmd,
-                crate::pixel_count(((cmd_col_w - 2.0 * m.cw) / m.cw).floor().max(8.0)),
-            );
+            let cmd_shown =
+                truncate_chars(ex_cmd, crate::pixel_count(((cmd_col_w - 2.0 * m.cw) / m.cw).floor().max(8.0)));
             let spans = highlight(&cmd_shown, Alloc::global());
             let mut prev_b = 0usize;
             for sp in &spans {
@@ -299,15 +234,7 @@ pub fn layout_help_doc(
                 let desc_x = ex_in_x + cmd_col_w + 10.0;
                 let rem_w = (inner_x1 - 10.0 - desc_x).max(40.0);
                 let max_dc = crate::pixel_count((rem_w / m.cw).floor().max(8.0));
-                scene.text(
-                    desc_x,
-                    ty,
-                    truncate_chars(ex_desc, max_dc),
-                    theme::INK_3,
-                    false,
-                    false,
-                    clip_id,
-                );
+                scene.text(desc_x, ty, truncate_chars(ex_desc, max_dc), theme::INK_3, false, false, clip_id);
             }
             scene.push_hit_clipped(row_rect, clip_id, HitAction::InsertToken(ex_cmd.to_owned()));
             scene.push_hover_clipped(
@@ -367,10 +294,7 @@ pub fn layout_help_doc(
             scene.push_hover_clipped(
                 s_rect,
                 clip_id,
-                HoverKind::Tooltip {
-                    title: see_s.to_owned(),
-                    subtitle: Some("click to run".to_owned()),
-                },
+                HoverKind::Tooltip { title: see_s.to_owned(), subtitle: Some("click to run".to_owned()) },
             );
             line_x1 = sx0 - 10.0;
         }
@@ -396,28 +320,12 @@ pub fn layout_help_doc(
             let chip_w = nw + 10.0;
             let chip_rect = HitRect::new(chip_x0, cur_y - 1.0, chip_x0 + chip_w, cur_y + m.ch + 1.0);
             let (chip_bg, chip_border, chip_fg) = if item.is_flag {
-                (
-                    theme::rgba(0x74, 0xb9, 0xff, 0.09),
-                    theme::rgba(0x74, 0xb9, 0xff, 0.24),
-                    flag_col,
-                )
+                (theme::rgba(0x74, 0xb9, 0xff, 0.09), theme::rgba(0x74, 0xb9, 0xff, 0.24), flag_col)
             } else {
-                (
-                    theme::rgba(0x7c, 0xd4, 0xa8, 0.08),
-                    theme::rgba(0x7c, 0xd4, 0xa8, 0.24),
-                    subcmd_col,
-                )
+                (theme::rgba(0x7c, 0xd4, 0xa8, 0.08), theme::rgba(0x7c, 0xd4, 0xa8, 0.24), subcmd_col)
             };
             scene.round_rect(
-                chip_rect.x0,
-                chip_rect.y0,
-                chip_rect.x1,
-                chip_rect.y1,
-                4.0,
-                chip_bg,
-                1.0,
-                chip_border,
-                clip_id,
+                chip_rect.x0, chip_rect.y0, chip_rect.x1, chip_rect.y1, 4.0, chip_bg, 1.0, chip_border, clip_id,
             );
             scene.text(chip_x0 + 5.0, cur_y, &shown_name, chip_fg, !item.is_flag, false, clip_id);
 
@@ -475,28 +383,13 @@ pub fn layout_help_doc(
             if let Some(badge) = &item.badge {
                 let b_str = badge.as_str();
                 let bw = m.measure(b_str, TextFace::UiSmall) + 10.0;
-                let is_exp = b_str.eq_ignore_ascii_case("EXPERIMENTAL")
-                    || b_str.eq_ignore_ascii_case("DEPRECATED");
+                let is_exp = b_str.eq_ignore_ascii_case("EXPERIMENTAL") || b_str.eq_ignore_ascii_case("DEPRECATED");
                 let (b_bg, b_bd, b_fg) = if is_exp {
-                    (
-                        theme::rgba(0xe8, 0xa8, 0x48, 0.14),
-                        theme::rgba(0xe8, 0xa8, 0x48, 0.36),
-                        warn_col,
-                    )
+                    (theme::rgba(0xe8, 0xa8, 0x48, 0.14), theme::rgba(0xe8, 0xa8, 0x48, 0.36), warn_col)
                 } else {
                     (theme::BG_CHIP, theme::LINE, theme::INK_3)
                 };
-                scene.round_rect(
-                    desc_x,
-                    cur_y,
-                    desc_x + bw,
-                    cur_y + m.ch - 1.0,
-                    4.0,
-                    b_bg,
-                    1.0,
-                    b_bd,
-                    clip_id,
-                );
+                scene.round_rect(desc_x, cur_y, desc_x + bw, cur_y + m.ch - 1.0, 4.0, b_bg, 1.0, b_bd, clip_id);
                 scene.ui_small(desc_x + 5.0, cur_y + 0.5, b_str, b_fg, is_exp, false, clip_id);
                 desc_indent = bw + 7.0;
             }
@@ -523,10 +416,8 @@ pub fn layout_help_doc(
         cur_y += 8.0;
         let alloc = Alloc::global();
         for note in doc.notes.iter() {
-            let promoted = blaze_sh::Scoped::new(
-                promote_single_quoted_commands_in(note.as_str(), cmd_str, alloc),
-                alloc,
-            );
+            let promoted =
+                blaze_sh::Scoped::new(promote_single_quoted_commands_in(note.as_str(), cmd_str, alloc), alloc);
             let nh = layout_inline_markdown(
                 scene,
                 promoted.as_str(),

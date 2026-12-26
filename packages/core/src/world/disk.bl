@@ -263,7 +263,6 @@ pub fn mixed(old: &[u8], new: &[u8], len: usize, landed: &[bool]) -> Vec<u8> {
     out
 }
 
-
 /// A copy of `bytes`.
 fn copy(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::new_in(Global);
@@ -325,12 +324,7 @@ impl Change {
 impl File {
     /// A file whose bytes are all on the disk.
     pub fn whole(name: u64, bytes: Vec<u8>) -> File {
-        File {
-            name,
-            durable: bytes,
-            changes: Vec::new_in(Global),
-            barriers: Vec::new_in(Global),
-        }
+        File { name, durable: bytes, changes: Vec::new_in(Global), barriers: Vec::new_in(Global) }
     }
 
     /// What a read of the whole file sees: its durable bytes with every change made.
@@ -393,13 +387,7 @@ impl File {
         let whole = if kept.whole < all { kept.whole } else { all };
         match &kept.torn {
             Torn::Nothing => whole,
-            Torn::Sectors { upto, .. } => {
-                if *upto > whole && *upto <= all {
-                    *upto
-                } else {
-                    whole
-                }
-            }
+            Torn::Sectors { upto, .. } => if *upto > whole && *upto <= all { *upto } else { whole },
         }
     }
 
@@ -475,19 +463,14 @@ impl File {
     /// Whether its durable bytes, each change and each offset are at most [`MOST_BYTES`], and
     /// its changes not synced and its barriers at most [`MOST_CHANGES`] each.
     fn small(&self) -> bool {
-        if self.durable.len() > MOST_BYTES
-            || self.changes.len() > MOST_CHANGES
-            || self.barriers.len() > MOST_CHANGES
-        {
+        if self.durable.len() > MOST_BYTES || self.changes.len() > MOST_CHANGES || self.barriers.len() > MOST_CHANGES {
             return false;
         }
         let mut i = 0;
         while let Some(made) = self.changes.get(i) {
             let fits = match &made.change {
                 Change::Append(more) => more.len() <= MOST_BYTES,
-                Change::At(at, more) | Change::Sectors(at, more) => {
-                    *at <= MOST_BYTES && more.len() <= MOST_BYTES
-                }
+                Change::At(at, more) | Change::Sectors(at, more) => *at <= MOST_BYTES && more.len() <= MOST_BYTES,
                 Change::Cut(len) => *len <= MOST_BYTES,
             };
             if !fits {
@@ -574,7 +557,9 @@ impl Disk {
     fn slot(&self, name: u64) -> usize {
         let mut i = 0;
         while let Some(file) = self.files.get(i) {
-            if file.name >= name { break; }
+            if file.name >= name {
+                break;
+            }
             i += 1;
         }
         i
@@ -635,7 +620,9 @@ impl Disk {
     /// A write at an offset completed. `false`, and nothing changed, where there is no such
     /// file or the extent cannot fit a byte vector.
     pub fn write_at(&mut self, file: u64, at: usize, bytes: Vec<u8>) -> bool {
-        if extent(at, bytes.len()).is_none() { return false; }
+        if extent(at, bytes.len()).is_none() {
+            return false;
+        }
         match self.find(file) {
             Some(found) => {
                 self.change(found, Change::At(at, bytes));
@@ -648,7 +635,9 @@ impl Disk {
     /// A write from memory completed. `false`, and nothing changed, where there is no such
     /// file or the extent cannot fit a byte vector.
     pub fn write_from(&mut self, file: u64, at: usize, bytes: Vec<u8>) -> bool {
-        if extent(at, bytes.len()).is_none() { return false; }
+        if extent(at, bytes.len()).is_none() {
+            return false;
+        }
         match self.find(file) {
             Some(found) => {
                 self.change(found, Change::Sectors(at, bytes));
@@ -663,7 +652,9 @@ impl Disk {
     /// nothing changed, where there is no such file or the extent cannot fit a byte vector.
     pub fn land(&mut self, file: u64, at: usize, bytes: &[u8], landed: &[bool]) -> bool {
         let Some(found) = self.find(file) else { return false };
-        if extent(at, bytes.len()).is_none() { return false; }
+        if extent(at, bytes.len()).is_none() {
+            return false;
+        }
         let mut sector = 0;
         let mut from = 0;
         while sector < landed.len() && from < bytes.len() {
@@ -941,7 +932,9 @@ impl Disk {
             }
             if i > 0 {
                 let Some(previous) = self.files.get(i - 1) else { return false };
-                if previous.name >= file.name { return false; }
+                if previous.name >= file.name {
+                    return false;
+                }
             }
             i += 1;
         }
@@ -1025,13 +1018,7 @@ pub fn a_crash_keeps_what_was_synced_of_an_appended_file(disk: Disk, file: u64, 
 /// data is, without a sync between them. Its control is
 /// `the_oracle_catches_a_later_append_kept_without_what_was_ordered`.
 #[blaze::theorem]
-pub fn a_crash_keeps_what_a_barrier_ordered(
-    disk: Disk,
-    file: u64,
-    later: u64,
-    bytes: Vec<u8>,
-    cut: Crash,
-) -> bool {
+pub fn a_crash_keeps_what_a_barrier_ordered(disk: Disk, file: u64, later: u64, bytes: Vec<u8>, cut: Crash) -> bool {
     let mut disk = disk;
     // At the last epoch a counter holds, a later change is not told from an earlier one.
     if !disk.wf() || !disk.small() || disk.epoch == u64::MAX {
@@ -1067,9 +1054,8 @@ pub(crate) mod tests {
     use blaze_sim::{Broke, Config, Tape, check};
 
     use super::{
-        Crash, Disk, Global, Kept, SECTOR, Torn, a_crash_keeps_a_synced_file,
-        a_crash_keeps_what_a_barrier_ordered, a_crash_keeps_what_was_synced_of_an_appended_file,
-        keeps_what_was_synced, kept, ordered_first, sectors,
+        Crash, Disk, Global, Kept, SECTOR, Torn, a_crash_keeps_a_synced_file, a_crash_keeps_what_a_barrier_ordered,
+        a_crash_keeps_what_was_synced_of_an_appended_file, keeps_what_was_synced, kept, ordered_first, sectors,
     };
 
     /// A disk a run of drawn completions leaves: three names, small changes, syncs and
@@ -1189,12 +1175,21 @@ pub(crate) mod tests {
                 }
             }
             // clone: as above
-            holds("a_crash_keeps_a_synced_file", a_crash_keeps_a_synced_file(made.clone(), name, drawn.clone()), &made, &drawn)?;
+            holds(
+                "a_crash_keeps_a_synced_file",
+                a_crash_keeps_a_synced_file(made.clone(), name, drawn.clone()),
+                &made,
+                &drawn,
+            )?;
 
             // An appended file: the cut is of the disk as it is.
             let drawn = cut(tape, &made);
             let file = &made.files[at];
-            if file.only_appended() && !made.named(name) && made.allows(&drawn) && drawn.kept[at].whole < file.changes.len() {
+            if file.only_appended()
+                && !made.named(name)
+                && made.allows(&drawn)
+                && drawn.kept[at].whole < file.changes.len()
+            {
                 tape.reached("an appended file and an allowed cut that loses some");
             }
             // clone: as above
@@ -1290,7 +1285,10 @@ pub(crate) mod tests {
         disk.write(1, Vec::new());
         disk.append(1, vec![7; 2 * SECTOR]);
         let read = crate::some(disk.contents(1));
-        let hole = crash(&[Kept { whole: 0, torn: Torn::Sectors { upto: 1, len: 2 * SECTOR, landed: vec![false, true] } }], &[]);
+        let hole = crash(
+            &[Kept { whole: 0, torn: Torn::Sectors { upto: 1, len: 2 * SECTOR, landed: vec![false, true] } }],
+            &[],
+        );
         assert!(disk.allows(&hole));
         // A length past what was written, and a mask for another length, are no tear of it.
         for refused in [
@@ -1323,10 +1321,8 @@ pub(crate) mod tests {
         // None of the data, all of the commit.
         // The commit's file is made by its append: a change of its name, kept.
         let cut = crash(&[Kept { whole: 0, torn: Torn::Nothing }, Kept { whole: 1, torn: Torn::Nothing }], &[false]);
-        let made_both = crash(
-            &[Kept { whole: 0, torn: Torn::Nothing }, Kept { whole: 1, torn: Torn::Nothing }],
-            &[false, false],
-        );
+        let made_both =
+            crash(&[Kept { whole: 0, torn: Torn::Nothing }, Kept { whole: 1, torn: Torn::Nothing }], &[false, false]);
         assert!(!ordered_first(1, 0, 0, 1));
         // Both files were made by their appends: two changes of names, neither synced.
         assert!(!appended(true).allows(&made_both));

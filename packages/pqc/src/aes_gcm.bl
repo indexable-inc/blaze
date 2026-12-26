@@ -25,9 +25,7 @@ use core::hint::black_box;
 use blaze_blake3::Hasher as Blake3Hasher;
 use blaze_sha256::Sha256;
 
-use crate::ct::{
-    Choice, ct_eq_bytes, zeroize_bytes, zeroize_u16, zeroize_u32, zeroize_u64, zeroize_u128,
-};
+use crate::ct::{Choice, ct_eq_bytes, zeroize_bytes, zeroize_u16, zeroize_u32, zeroize_u64, zeroize_u128};
 use crate::limb::u128_lo;
 use crate::sha3::Sha3_256;
 
@@ -116,12 +114,7 @@ pub(crate) fn multi_hash_parts(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut d_sha256 = h_sha256.finish();
 
     let mut out = [0u8; 32];
-    for (((dst, &a), &b), &c) in out
-        .iter_mut()
-        .zip(d_sha3.iter())
-        .zip(d_blake3.iter())
-        .zip(d_sha256.iter())
-    {
+    for (((dst, &a), &b), &c) in out.iter_mut().zip(d_sha3.iter()).zip(d_blake3.iter()).zip(d_sha256.iter()) {
         *dst = a ^ b ^ c;
     }
 
@@ -170,14 +163,7 @@ fn unpack_16(planes: &[u16; 8]) -> [u8; 16] {
         let [b5, _] = ((p5 >> shift) & 1).to_le_bytes();
         let [b6, _] = ((p6 >> shift) & 1).to_le_bytes();
         let [b7, _] = ((p7 >> shift) & 1).to_le_bytes();
-        *dst = b0
-            | (b1 << 1)
-            | (b2 << 2)
-            | (b3 << 3)
-            | (b4 << 4)
-            | (b5 << 5)
-            | (b6 << 6)
-            | (b7 << 7);
+        *dst = b0 | (b1 << 1) | (b2 << 2) | (b3 << 3) | (b4 << 4) | (b5 << 5) | (b6 << 6) | (b7 << 7);
     }
     out
 }
@@ -216,16 +202,7 @@ fn gf256_sq_bs(a: &[u16; 8]) -> [u16; 8] {
     // x^10 = x^6 + x^5 + x^3 + x^2
     // x^12 = x^7 + x^5 + x^3 + x + 1
     // x^14 = x^7 + x^4 + x^3 + x
-    [
-        a0 ^ a4 ^ a6,
-        a4 ^ a6 ^ a7,
-        a1 ^ a5,
-        a4 ^ a5 ^ a6 ^ a7,
-        a2 ^ a4 ^ a7,
-        a5 ^ a6,
-        a3 ^ a5,
-        a6 ^ a7,
-    ]
+    [a0 ^ a4 ^ a6, a4 ^ a6 ^ a7, a1 ^ a5, a4 ^ a5 ^ a6 ^ a7, a2 ^ a4 ^ a7, a5 ^ a6, a3 ^ a5, a6 ^ a7]
 }
 
 /// Bitsliced AES S-box over 16 parallel bytes: multiplicative inverse `x^254` in `GF(2^8)` (4
@@ -292,9 +269,7 @@ fn sub_word(word: &[u8; 4]) -> [u8; 4] {
 #[inline]
 fn shift_rows(s: &mut [u8; 16]) {
     let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = *s;
-    *s = [
-        b0, b5, b10, b15, b4, b9, b14, b3, b8, b13, b2, b7, b12, b1, b6, b11,
-    ];
+    *s = [b0, b5, b10, b15, b4, b9, b14, b3, b8, b13, b2, b7, b12, b1, b6, b11];
 }
 
 /// Constant-time multiplication by `x` in `GF(2^8)` mod `0x11b`.
@@ -337,13 +312,13 @@ fn add_round_key(state: &mut [u8; 16], rk: &[u8; 16]) {
 
 /// FIPS 197 §5.2. The public key length sets Nk to 4 or 8 words. Only AES-256
 /// substitutes an extra word halfway through each set of Nk words.
-fn expand_key<const KEY: usize, const WORDS: usize, const KEYS: usize>(
-    key: &[u8; KEY],
-) -> [[u8; 16]; KEYS] {
+fn expand_key<const KEY: usize, const WORDS: usize, const KEYS: usize>(key: &[u8; KEY]) -> [[u8; 16]; KEYS] {
     const {
         assert!(WORDS == 4 * KEYS);
-        assert!((KEY == AES128_KEY_LEN && KEYS == AES128_ROUND_KEYS)
-            || (KEY == AES256_KEY_LEN && KEYS == AES256_ROUND_KEYS));
+        assert!(
+            (KEY == AES128_KEY_LEN && KEYS == AES128_ROUND_KEYS)
+                || (KEY == AES256_KEY_LEN && KEYS == AES256_ROUND_KEYS)
+        );
     }
     const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
     let nk = KEY / 4;
@@ -387,10 +362,7 @@ fn expand_key<const KEY: usize, const WORDS: usize, const KEYS: usize>(
 }
 
 /// FIPS 197 §5.1. The final round omits MixColumns.
-fn aes_encrypt_block<const KEYS: usize>(
-    round_keys: &[[u8; 16]; KEYS],
-    mut state: [u8; 16],
-) -> [u8; 16] {
+fn aes_encrypt_block<const KEYS: usize>(round_keys: &[[u8; 16]; KEYS], mut state: [u8; 16]) -> [u8; 16] {
     const { assert!(KEYS == AES128_ROUND_KEYS || KEYS == AES256_ROUND_KEYS) }
     for (round, rk) in round_keys.iter().enumerate() {
         if round != 0 {
@@ -463,8 +435,7 @@ struct TagLengths {
 
 impl TagLengths {
     fn gcm(aad: usize, text: usize, prefix: u64) -> Result<Self, AesGcmAuthError> {
-        let aad = u64::try_from(aad).map_err(|_| AesGcmAuthError)?
-            .checked_add(prefix).ok_or(AesGcmAuthError)?;
+        let aad = u64::try_from(aad).map_err(|_| AesGcmAuthError)?.checked_add(prefix).ok_or(AesGcmAuthError)?;
         let text = u64::try_from(text).map_err(|_| AesGcmAuthError)?;
         if aad > GCM_LIMIT || text > GCM_LIMIT {
             return Err(AesGcmAuthError);
@@ -483,11 +454,7 @@ impl TagLengths {
 }
 
 /// Wipe the computed tag on both paths, and the caller's buffer on failure.
-fn verify_tag(
-    expected: &mut [u8; 16],
-    tag: &[u8; 16],
-    buf: &mut [u8],
-) -> Result<(), AesGcmAuthError> {
+fn verify_tag(expected: &mut [u8; 16], tag: &[u8; 16], buf: &mut [u8]) -> Result<(), AesGcmAuthError> {
     let ok = ct_eq_bytes(expected, tag).declassify_bool();
     zeroize_bytes(expected);
     if !ok {
@@ -641,12 +608,7 @@ impl Aes128Gcm {
     /// Never reuse a nonce with this key. Panics before encryption if either
     /// input exceeds 2^36 − 32 bytes.
     #[must_use]
-    pub fn seal_in_place(
-        &self,
-        nonce: [u8; AES_GCM_NONCE_LEN],
-        aad: &[u8],
-        buf: &mut [u8],
-    ) -> [u8; AES_GCM_TAG_LEN] {
+    pub fn seal_in_place(&self, nonce: [u8; AES_GCM_NONCE_LEN], aad: &[u8], buf: &mut [u8]) -> [u8; AES_GCM_TAG_LEN] {
         match self.try_seal_in_place(nonce, aad, buf) {
             Ok(tag) => tag,
             Err(error) => panic!("GCM length limit exceeded: {error:?}"),
@@ -715,12 +677,7 @@ impl Aes256Gcm {
     /// Never reuse a nonce with this key. Panics before encryption if either
     /// input exceeds 2^36 − 32 bytes.
     #[must_use]
-    pub fn seal_in_place(
-        &self,
-        nonce: [u8; AES_GCM_NONCE_LEN],
-        aad: &[u8],
-        buf: &mut [u8],
-    ) -> [u8; AES_GCM_TAG_LEN] {
+    pub fn seal_in_place(&self, nonce: [u8; AES_GCM_NONCE_LEN], aad: &[u8], buf: &mut [u8]) -> [u8; AES_GCM_TAG_LEN] {
         match self.try_seal_in_place(nonce, aad, buf) {
             Ok(tag) => tag,
             Err(error) => panic!("GCM length limit exceeded: {error:?}"),
@@ -780,8 +737,38 @@ const fn quarter_round(mut a: u32, mut b: u32, mut c: u32, mut d: u32) -> (u32, 
 #[inline]
 fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     let [
-        k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, k16, k17, k18, k19,
-        k20, k21, k22, k23, k24, k25, k26, k27, k28, k29, k30, k31,
+        k0,
+        k1,
+        k2,
+        k3,
+        k4,
+        k5,
+        k6,
+        k7,
+        k8,
+        k9,
+        k10,
+        k11,
+        k12,
+        k13,
+        k14,
+        k15,
+        k16,
+        k17,
+        k18,
+        k19,
+        k20,
+        k21,
+        k22,
+        k23,
+        k24,
+        k25,
+        k26,
+        k27,
+        k28,
+        k29,
+        k30,
+        k31,
     ] = *key;
     let [n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11] = *nonce;
 
@@ -879,24 +866,50 @@ impl Drop for Poly1305 {
 impl Poly1305 {
     fn new(mut otk: [u8; 32]) -> Self {
         let [
-            b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, p0, p1, p2, p3,
-            p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15,
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            b8,
+            b9,
+            b10,
+            b11,
+            b12,
+            b13,
+            b14,
+            b15,
+            p0,
+            p1,
+            p2,
+            p3,
+            p4,
+            p5,
+            p6,
+            p7,
+            p8,
+            p9,
+            p10,
+            p11,
+            p12,
+            p13,
+            p14,
+            p15,
         ] = otk;
         zeroize_bytes(&mut otk);
 
         let lo = u64::from_le_bytes([b0, b1, b2, b3 & 0x0f, b4 & 0xfc, b5, b6, b7 & 0x0f]);
-        let hi = u64::from_le_bytes([
-            b8 & 0xfc, b9, b10, b11 & 0x0f, b12 & 0xfc, b13, b14, b15 & 0x0f,
-        ]);
+        let hi = u64::from_le_bytes([b8 & 0xfc, b9, b10, b11 & 0x0f, b12 & 0xfc, b13, b14, b15 & 0x0f]);
         let r0 = lo & M44;
         let r1 = ((lo >> 44) | (hi << 20)) & M44;
         let r2 = hi >> 24;
         Self {
             r: [r0, r1, r2],
             s: [r1 * 20, r2 * 20],
-            pad: [
-                p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15,
-            ],
+            pad: [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15],
             h: [0, 0, 0],
         }
     }
@@ -975,9 +988,7 @@ impl Poly1305 {
         let h_hi = (f1 >> 20) | (f2 << 24);
         let [l0, l1, l2, l3, l4, l5, l6, l7] = h_lo.to_le_bytes();
         let [u0, u1, u2, u3, u4, u5, u6, u7] = h_hi.to_le_bytes();
-        let h128 = u128::from_le_bytes([
-            l0, l1, l2, l3, l4, l5, l6, l7, u0, u1, u2, u3, u4, u5, u6, u7,
-        ]);
+        let h128 = u128::from_le_bytes([l0, l1, l2, l3, l4, l5, l6, l7, u0, u1, u2, u3, u4, u5, u6, u7]);
         let s128 = u128::from_le_bytes(self.pad);
         h128.wrapping_add(s128).to_le_bytes()
     }
@@ -1025,13 +1036,7 @@ impl ChaCha20Poly1305 {
         mask
     }
 
-    fn compute_tag(
-        &self,
-        nonce: [u8; 12],
-        aad: &[u8],
-        ciphertext: &[u8],
-        lengths: TagLengths,
-    ) -> [u8; 16] {
+    fn compute_tag(&self, nonce: [u8; 12], aad: &[u8], ciphertext: &[u8], lengths: TagLengths) -> [u8; 16] {
         let mut block0 = chacha20_block(&self.key, 0, &nonce);
         let mut otk = [0u8; 32];
         if let Some(src) = block0.get(..32) {
@@ -1062,12 +1067,7 @@ impl ChaCha20Poly1305 {
     }
 
     /// Seal with a unique nonce. Reject oversized inputs before modifying `buf`.
-    pub fn try_seal_in_place(
-        &self,
-        nonce: [u8; 12],
-        aad: &[u8],
-        buf: &mut [u8],
-    ) -> Result<[u8; 16], AesGcmAuthError> {
+    pub fn try_seal_in_place(&self, nonce: [u8; 12], aad: &[u8], buf: &mut [u8]) -> Result<[u8; 16], AesGcmAuthError> {
         let lengths = TagLengths::chacha(aad.len(), buf.len())?;
         chacha20_xor_from_one(&self.key, &nonce, buf);
         Ok(self.compute_tag(nonce, aad, buf, lengths))
@@ -1123,10 +1123,7 @@ impl CascadedAead {
         let mut k_chacha = multi_hash_parts(CASCADE_CHACHA_DOMAIN, &[&master_key]);
         let mut k_aes = multi_hash_parts(CASCADE_AES_DOMAIN, &[&master_key]);
         zeroize_bytes(&mut master_key);
-        let cipher = Self {
-            chacha: ChaCha20Poly1305::new(k_chacha),
-            aes: Aes256Gcm::new(k_aes),
-        };
+        let cipher = Self { chacha: ChaCha20Poly1305::new(k_chacha), aes: Aes256Gcm::new(k_aes) };
         zeroize_bytes(&mut k_chacha);
         zeroize_bytes(&mut k_aes);
         cipher
@@ -1188,9 +1185,7 @@ impl CascadedAead {
             }
         };
         let (inner, outer) = tag.split_at(AES_GCM_TAG_LEN);
-        let (Ok(inner_tag), Ok(outer_tag)) =
-            (<&[u8; 16]>::try_from(inner), <&[u8; 16]>::try_from(outer))
-        else {
+        let (Ok(inner_tag), Ok(outer_tag)) = (<&[u8; 16]>::try_from(inner), <&[u8; 16]>::try_from(outer)) else {
             zeroize_bytes(buf);
             return Err(AesGcmAuthError);
         };
@@ -1222,8 +1217,7 @@ mod tests {
     use std::vec::Vec;
 
     use super::{
-        Aes128Gcm, Aes256Gcm, AesGcmAuthError, CascadedAead, ChaCha20Poly1305, TagLengths,
-        sub_bytes, verify_tag,
+        Aes128Gcm, Aes256Gcm, AesGcmAuthError, CascadedAead, ChaCha20Poly1305, TagLengths, sub_bytes, verify_tag,
     };
     use crate::decode_hex;
 
@@ -1269,23 +1263,16 @@ mod tests {
     #[test]
     fn bitsliced_sbox_and_fips197_aes256_kat() {
         // Spot-check bitsliced S-box against FIPS 197 §5.1.1 Table 4.
-        let mut sample = [
-            0x00, 0x01, 0x02, 0x03, 0x53, 0x8d, 0x9a, 0xff, 0x10, 0x20, 0x40, 0x80, 0xca, 0xfe,
-            0xba, 0xbe,
-        ];
+        let mut sample =
+            [0x00, 0x01, 0x02, 0x03, 0x53, 0x8d, 0x9a, 0xff, 0x10, 0x20, 0x40, 0x80, 0xca, 0xfe, 0xba, 0xbe];
         sub_bytes(&mut sample);
         assert_eq!(
             sample,
-            [
-                0x63, 0x7c, 0x77, 0x7b, 0xed, 0x5d, 0xb8, 0x16, 0xca, 0xb7, 0x09, 0xcd, 0x74, 0xbb,
-                0xf4, 0xae,
-            ]
+            [0x63, 0x7c, 0x77, 0x7b, 0xed, 0x5d, 0xb8, 0x16, 0xca, 0xb7, 0x09, 0xcd, 0x74, 0xbb, 0xf4, 0xae,]
         );
 
         // Official FIPS 197 Appendix C.3 AES-256 block encryption vector.
-        let key = decode_hex::<32>(
-            b"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-        );
+        let key = decode_hex::<32>(b"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
         let pt = decode_hex::<16>(b"00112233445566778899aabbccddeeff");
         let expected_ct = decode_hex::<16>(b"8ea2b7ca516745bfeafc49904b496089");
         assert_eq!(Aes256Gcm::new(key).encrypt_block(pt), expected_ct);
@@ -1326,9 +1313,7 @@ mod tests {
 
         // Test Case 15: AES-256-GCM, 64-byte plaintext, empty AAD.
         {
-            let key = decode_hex::<32>(
-                b"feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
-            );
+            let key = decode_hex::<32>(b"feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308");
             let iv = decode_hex::<12>(b"cafebabefacedbaddecaf888");
             let pt = decode_hex::<64>(
                 b"d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
@@ -1352,9 +1337,7 @@ mod tests {
 
         // Test Case 16: AES-256-GCM, 60-byte plaintext, 20-byte AAD.
         {
-            let key = decode_hex::<32>(
-                b"feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
-            );
+            let key = decode_hex::<32>(b"feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308");
             let iv = decode_hex::<12>(b"cafebabefacedbaddecaf888");
             let pt = decode_hex::<60>(
                 b"d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
@@ -1380,19 +1363,14 @@ mod tests {
             let mut tampered = expected_ct;
             let mut bad_tag = tag;
             bad_tag[15] ^= 0x01;
-            assert_eq!(
-                gcm.open_in_place(iv, &aad, &mut tampered, &bad_tag),
-                Err(AesGcmAuthError)
-            );
+            assert_eq!(gcm.open_in_place(iv, &aad, &mut tampered, &bad_tag), Err(AesGcmAuthError));
             assert!(tampered.iter().all(|&b| b == 0));
         }
     }
 
     #[test]
     fn rfc8439_inner_chacha20_poly1305_kat() {
-        let key = decode_hex::<32>(
-            b"808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
-        );
+        let key = decode_hex::<32>(b"808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
         let nonce = decode_hex::<12>(b"070000004041424344454647");
         let aad = decode_hex::<12>(b"50515253c0c1c2c3c4c5c6c7");
         let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
@@ -1472,9 +1450,7 @@ mod tests {
         assert_eq!(format!("{aead:?}"), "CascadedAead([REDACTED])");
 
         for len in [0usize, 1, 15, 16, 17, 64, 137] {
-            let pt: Vec<u8> = (0..len)
-                .map(|i| u8::try_from((i * 31 + 7) & 0xff).unwrap_or(0))
-                .collect();
+            let pt: Vec<u8> = (0..len).map(|i| u8::try_from((i * 31 + 7) & 0xff).unwrap_or(0)).collect();
             let mut buf = pt.clone();
             let Ok(tag) = aead.try_seal_in_place(nonce, aad, &mut buf) else {
                 panic!("valid input length {len} rejected");
@@ -1492,30 +1468,21 @@ mod tests {
             let mut bad_inner = tag;
             bad_inner[0] ^= 0x80;
             let mut attempt = ct.clone();
-            assert_eq!(
-                aead.open_in_place(nonce, aad, &mut attempt, &bad_inner),
-                Err(AesGcmAuthError)
-            );
+            assert_eq!(aead.open_in_place(nonce, aad, &mut attempt, &bad_inner), Err(AesGcmAuthError));
             assert!(attempt.iter().all(|&b| b == 0));
 
             // Tamper outer AES-GCM tag -> rejected + wiped.
             let mut bad_outer = tag;
             bad_outer[31] ^= 0x01;
             let mut attempt = ct.clone();
-            assert_eq!(
-                aead.open_in_place(nonce, aad, &mut attempt, &bad_outer),
-                Err(AesGcmAuthError)
-            );
+            assert_eq!(aead.open_in_place(nonce, aad, &mut attempt, &bad_outer), Err(AesGcmAuthError));
             assert!(attempt.iter().all(|&b| b == 0));
 
             // Tamper ciphertext -> rejected + wiped.
             if len > 0 {
                 let mut attempt = ct.clone();
                 attempt[len / 2] ^= 0x04;
-                assert_eq!(
-                    aead.open_in_place(nonce, aad, &mut attempt, &tag),
-                    Err(AesGcmAuthError)
-                );
+                assert_eq!(aead.open_in_place(nonce, aad, &mut attempt, &tag), Err(AesGcmAuthError));
                 assert!(attempt.iter().all(|&b| b == 0));
             }
 
@@ -1545,15 +1512,9 @@ mod tests {
         let mut bad_outer = tag;
         bad_outer[16] ^= 0x01;
         let mut honest_buf = ct;
-        assert_eq!(
-            aead.open_in_place(nonce, aad, &mut honest_buf, &bad_outer),
-            Err(AesGcmAuthError)
-        );
+        assert_eq!(aead.open_in_place(nonce, aad, &mut honest_buf, &bad_outer), Err(AesGcmAuthError));
         let mut planted_buf = ct;
-        assert_eq!(
-            aead.open_in_place_inner(nonce, aad, &mut planted_buf, &bad_outer, true, false),
-            Ok(())
-        );
+        assert_eq!(aead.open_in_place_inner(nonce, aad, &mut planted_buf, &bad_outer, true, false), Ok(()));
         assert_eq!(&planted_buf, pt);
 
         // 2. Tamper inner tag AND recompute matching outer tag (simulating an outer AES-GCM break):
@@ -1571,16 +1532,10 @@ mod tests {
         forged_tag[16..32].copy_from_slice(&matching_outer);
 
         let mut honest_buf = ct;
-        assert_eq!(
-            aead.open_in_place(nonce, aad, &mut honest_buf, &forged_tag),
-            Err(AesGcmAuthError)
-        );
+        assert_eq!(aead.open_in_place(nonce, aad, &mut honest_buf, &forged_tag), Err(AesGcmAuthError));
         assert!(honest_buf.iter().all(|&b| b == 0));
 
         let mut planted_buf = ct;
-        assert_eq!(
-            aead.open_in_place_inner(nonce, aad, &mut planted_buf, &forged_tag, false, true),
-            Ok(())
-        );
+        assert_eq!(aead.open_in_place_inner(nonce, aad, &mut planted_buf, &forged_tag, false, true), Ok(()));
     }
 }

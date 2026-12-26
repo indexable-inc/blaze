@@ -155,16 +155,8 @@ pub const DERIVE_KEY_MATERIAL: u32 = 1 << 6;
 const REJECTED_OUTPUT: u32 = 1 << 31;
 
 /// BLAKE3's IV: SHA-256's.
-pub const IV: [u32; 8] = [
-    0x6A09_E667,
-    0xBB67_AE85,
-    0x3C6E_F372,
-    0xA54F_F53A,
-    0x510E_527F,
-    0x9B05_688C,
-    0x1F83_D9AB,
-    0x5BE0_CD19,
-];
+pub const IV: [u32; 8] =
+    [0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A, 0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19];
 
 /// The message permutation applied between rounds: word `i` of the next round's message is
 /// the corresponding word selected by `SCHEDULE` in this round.
@@ -330,28 +322,49 @@ fn initial_state(cv: &[u32; 8], counter: u64, block_len: u32, flags: u32) -> [u3
     let [c0, c1, c2, c3, c4, c5, c6, c7] = *cv;
     let [i0, i1, i2, i3, ..] = IV;
     [
-        c0, c1, c2, c3, c4, c5, c6, c7, i0, i1, i2, i3,
-        counter.truncate_to::<u32>(), counter.wrapping_shr(32).truncate_to::<u32>(), block_len, flags,
+        c0,
+        c1,
+        c2,
+        c3,
+        c4,
+        c5,
+        c6,
+        c7,
+        i0,
+        i1,
+        i2,
+        i3,
+        counter.truncate_to::<u32>(),
+        counter.wrapping_shr(32).truncate_to::<u32>(),
+        block_len,
+        flags,
     ]
 }
 
 /// BLAKE3's compression function, all sixteen words of its output: the first eight are the
 /// next chaining value, all sixteen a root's 64 bytes of output. The scalar form,
 /// [`Single::Scalar`].
-pub fn compress(
-    cv: &[u32; 8],
-    block: &[u32; 16],
-    counter: u64,
-    block_len: u32,
-    flags: u32,
-) -> [u32; 16] {
+pub fn compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
     let [c0, c1, c2, c3, c4, c5, c6, c7] = *cv;
     let state = initial_state(cv, counter, block_len, flags);
-    let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15] =
-        word_rounds(state, block, scalar_g);
+    let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15] = word_rounds(state, block, scalar_g);
     [
-        s0 ^ s8, s1 ^ s9, s2 ^ s10, s3 ^ s11, s4 ^ s12, s5 ^ s13, s6 ^ s14, s7 ^ s15,
-        s8 ^ c0, s9 ^ c1, s10 ^ c2, s11 ^ c3, s12 ^ c4, s13 ^ c5, s14 ^ c6, s15 ^ c7,
+        s0 ^ s8,
+        s1 ^ s9,
+        s2 ^ s10,
+        s3 ^ s11,
+        s4 ^ s12,
+        s5 ^ s13,
+        s6 ^ s14,
+        s7 ^ s15,
+        s8 ^ c0,
+        s9 ^ c1,
+        s10 ^ c2,
+        s11 ^ c3,
+        s12 ^ c4,
+        s13 ^ c5,
+        s14 ^ c6,
+        s15 ^ c7,
     ]
 }
 
@@ -376,7 +389,14 @@ pub fn compress_by(
 
 /// The one place a lone block's compression is chosen: the engine's [`Single`].
 #[inline(always)]
-pub(crate) fn single(e: Engine, cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
+pub(crate) fn single(
+    e: Engine,
+    cv: &[u32; 8],
+    block: &[u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; 16] {
     match e.single {
         Single::Scalar => compress(cv, block, counter, block_len, flags),
         Single::Rows => {
@@ -637,10 +657,13 @@ impl ChunkState {
             block: lanes::block_words(&self.block),
             counter: self.counter,
             block_len: u32::from(self.block_len),
-            flags: self.flags | self.start_flag() | CHUNK_END | match self.feed {
-                Feed::Open => 0,
-                Feed::Rejected => REJECTED_OUTPUT,
-            },
+            flags: self.flags
+                | self.start_flag()
+                | CHUNK_END
+                | match self.feed {
+                    Feed::Open => 0,
+                    Feed::Rejected => REJECTED_OUTPUT,
+                },
         }
     }
 }
@@ -675,12 +698,7 @@ const _: () = assert!(core::mem::size_of::<Hasher>() <= 1928);
 impl Hasher {
     #[inline(always)]
     fn with_key(engine: Engine, key: [u32; 8], flags: u32) -> Hasher {
-        Hasher {
-            engine,
-            key,
-            chunk: ChunkState::new(&key, 0, flags),
-            stack: CvStack::Empty,
-        }
+        Hasher { engine, key, chunk: ChunkState::new(&key, 0, flags), stack: CvStack::Empty }
     }
 
     /// A hasher of BLAKE3's plain mode.
@@ -1030,7 +1048,14 @@ pub fn finalize_subtrees_from_context_key(
     full_cvs: &[[u32; 8]],
     tail_cv: Option<[u32; 8]>,
 ) -> [u8; OUT_LEN] {
-    finalize_subtrees_with(Engine::detected(), &KeyWords(words_of(key)).0, DERIVE_KEY_MATERIAL, stripe_chunks, full_cvs, tail_cv)
+    finalize_subtrees_with(
+        Engine::detected(),
+        &KeyWords(words_of(key)).0,
+        DERIVE_KEY_MATERIAL,
+        stripe_chunks,
+        full_cvs,
+        tail_cv,
+    )
 }
 
 /// [`finalize_subtrees`] for `mode` on a handed `engine`.
@@ -1273,14 +1298,7 @@ fn many_of<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, inputs: &[&[u8
                 *done = true;
             }
         }
-        cv = lanes::compress_each(
-            &cv,
-            &lanes::columns(&rows),
-            [0; N],
-            [0; N],
-            block_len,
-            lane_flags,
-        );
+        cv = lanes::compress_each(&cv, &lanes::columns(&rows), [0; N], [0; N], block_len, lane_flags);
         if flags != 0 {
             scrub(&mut rows, [0; 16]);
         }
@@ -1386,12 +1404,24 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx2")]
-    fn chunks_avx2<const L: usize>(key: &[u32; 8], flags: u32, whole: &[&[u8; CHUNK_LEN]], counter: u64, out: &mut [[u32; 8]]) {
+    fn chunks_avx2<const L: usize>(
+        key: &[u32; 8],
+        flags: u32,
+        whole: &[&[u8; CHUNK_LEN]],
+        counter: u64,
+        out: &mut [[u32; 8]],
+    ) {
         tree::chunks_of::<L>(key, flags, whole, counter, out);
     }
 
     #[target_feature(enable = "avx512f")]
-    fn chunks_avx512<const L: usize>(key: &[u32; 8], flags: u32, whole: &[&[u8; CHUNK_LEN]], counter: u64, out: &mut [[u32; 8]]) {
+    fn chunks_avx512<const L: usize>(
+        key: &[u32; 8],
+        flags: u32,
+        whole: &[&[u8; CHUNK_LEN]],
+        counter: u64,
+        out: &mut [[u32; 8]],
+    ) {
         tree::chunks_of::<L>(key, flags, whole, counter, out);
     }
 
@@ -1427,8 +1457,8 @@ mod tests {
     use blaze_sim::{Config, Tape, check};
 
     use super::{
-        BLOCK_LEN, CHUNK_LEN, Hasher, SubtreeHasher, compress, compress_in_place, context_key, first_8,
-        finalize_subtrees, finalize_subtrees_from_context_key, finalize_subtrees_keyed, lanes,
+        BLOCK_LEN, CHUNK_LEN, Hasher, SubtreeHasher, compress, compress_in_place, context_key, finalize_subtrees,
+        finalize_subtrees_from_context_key, finalize_subtrees_keyed, first_8, lanes,
     };
 
     #[test]
@@ -1546,11 +1576,7 @@ mod tests {
         let mut at = start;
         let mut step = 0usize;
         while at < end {
-            let want = if splits.is_empty() {
-                buf.len()
-            } else {
-                splits[step % splits.len()].max(1).min(buf.len())
-            };
+            let want = if splits.is_empty() { buf.len() } else { splits[step % splits.len()].max(1).min(buf.len()) };
             let take = want.min(end - at);
             fill_pattern(at, &mut buf[..take]);
             feed(&buf[..take]);
@@ -1572,7 +1598,10 @@ mod tests {
 
     #[test]
     fn full_stripes_must_fit_the_byte_limit() {
-        assert_eq!(super::finalize_subtrees_checked(super::Engine::SCALAR, &super::IV, 0, 1 << 53, &[[0; 8]; 2], None), None);
+        assert_eq!(
+            super::finalize_subtrees_checked(super::Engine::SCALAR, &super::IV, 0, 1 << 53, &[[0; 8]; 2], None),
+            None
+        );
     }
 
     #[test]
@@ -1677,9 +1706,8 @@ mod tests {
     /// and arbitrary odd streaming splits.
     #[test]
     fn subtree_hasher_matches_reference_across_lengths_stripes_and_splits() {
-        const LENGTHS: &[usize] = &[
-            0, 1, 1023, 1024, 1025, 65_535, 65_536, 65_537, 131_072, 196_608, 500_000, 1_500_000,
-        ];
+        const LENGTHS: &[usize] =
+            &[0, 1, 1023, 1024, 1025, 65_535, 65_536, 65_537, 131_072, 196_608, 500_000, 1_500_000];
         const STRIPES: &[u64] = &[1, 2, 4, 8, 16, 64];
         const ODD_SPLITS: &[&[usize]] = &[&[], &[1, 7, 63, 64, 65, 333, 1023, 1025, 4099]];
 

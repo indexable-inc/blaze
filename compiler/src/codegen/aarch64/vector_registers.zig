@@ -89,6 +89,12 @@ pub fn taken(op: ssa.Op, aux: u32) u32 {
     };
 }
 
+pub const bank: @import("../vector_homes.zig").Bank = .{
+    .order = &order,
+    .saved = saved,
+    .taken = taken,
+};
+
 test "an operation has its operands apart, and takes no more than it said before they had registers" {
     const t = std.testing;
     for (std.enums.values(ssa.VectorOp)) |op| {

@@ -65,7 +65,10 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-#![expect(unsafe_code, reason = "published entry and table pointers and their Send, Sync and Immutable impls, each with its SAFETY")]
+#![expect(
+    unsafe_code,
+    reason = "published entry and table pointers and their Send, Sync and Immutable impls, each with its SAFETY"
+)]
 
 #[cfg(blaze_check)]
 use blaze_check::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
@@ -186,7 +189,9 @@ pub enum MemoTryError<E> {
 impl fmt::Display for MemoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MemoError::Full { memo, most } => write!(f, "blaze_memo_map::Memo {memo}: it keeps at most {most} keys, and this one is new"),
+            MemoError::Full { memo, most } => {
+                write!(f, "blaze_memo_map::Memo {memo}: it keeps at most {most} keys, and this one is new")
+            }
             MemoError::Refused { memo, why } => write!(f, "blaze_memo_map::Memo {memo}: its allocator refused: {why}"),
         }
     }
@@ -328,7 +333,10 @@ unsafe impl<K: Send, V: Send, A: AllocatorClone + Send, L: ShardLock, const S: u
 // SAFETY: any thread may read `&K` and `&V` through `&self` (so `Sync`), publish a value it
 // made that another thread later drops (so `Send`), and allocate through `&A` (so `A: Sync`).
 // The rest is atomics and the writer locks, which `ShardLock`'s contract makes mutual exclusion.
-unsafe impl<K: Send + Sync, V: Send + Sync, A: AllocatorClone + Send + Sync, L: ShardLock, const S: usize> Sync for Core<K, V, A, L, S> {}
+unsafe impl<K: Send + Sync, V: Send + Sync, A: AllocatorClone + Send + Sync, L: ShardLock, const S: usize> Sync
+    for Core<K, V, A, L, S>
+{
+}
 
 impl<K: Hash + Eq, V, A: AllocatorClone, L: ShardLock, const S: usize> Core<K, V, A, L, S> {
     const SHARDS_ARE_A_POWER_OF_TWO: () = assert!(S.is_power_of_two(), "a memo's shard count is a power of two");
@@ -338,7 +346,10 @@ impl<K: Hash + Eq, V, A: AllocatorClone, L: ShardLock, const S: usize> Core<K, V
         let name = opts.name;
         Core {
             name,
-            shards: core::array::from_fn(|_| Shard { table: AtomicPtr::new(ptr::null_mut()), writer: L::new(name, Writer { used: 0 }) }),
+            shards: core::array::from_fn(|_| Shard {
+                table: AtomicPtr::new(ptr::null_mut()),
+                writer: L::new(name, Writer { used: 0 }),
+            }),
             most: opts.most,
             len: AtomicUsize::new(0),
             agree: opts.agree,
@@ -520,7 +531,12 @@ impl<K: Hash + Eq, V, A: AllocatorClone, L: ShardLock, const S: usize> Core<K, V
 
     /// A table of twice `room` slots (or [`SMALLEST`]) holding every entry of `old`, published
     /// as the shard's; `old` is kept behind it. Under the shard's writer lock.
-    fn grow(&self, shard: &Shard<K, V, A, L>, old: *mut Table<K, V, A>, room: usize) -> Result<*mut Table<K, V, A>, MemoError> {
+    fn grow(
+        &self,
+        shard: &Shard<K, V, A, L>,
+        old: *mut Table<K, V, A>,
+        room: usize,
+    ) -> Result<*mut Table<K, V, A>, MemoError> {
         let refused = |why| MemoError::Refused { memo: self.name, why };
         let slots = (room * 2).max(SMALLEST);
         // clone: allocators that are clones of one another free each other's blocks.

@@ -24,7 +24,10 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
 
-use crate::{DirName, Done, Driver, Effect, FileName, Tag, run_until_idle, sim::{Faults, Sim}};
+use crate::{
+    DirName, Done, Driver, Effect, FileName, Tag, run_until_idle,
+    sim::{Faults, Sim},
+};
 
 /// The systems a case's expectation may differ by.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -198,9 +201,9 @@ fn answer(done: Done) -> Answer {
         Done::Stat(None) => Answer::Missing,
         Done::Stat(Some(meta)) if meta.dir => Answer::Dir,
         Done::Stat(Some(meta)) => Answer::File(meta.len),
-        Done::Listed(listed) => Answer::Listed(
-            listed.into_iter().map(|(name, meta)| (name.as_str().to_owned(), meta.dir)).collect(),
-        ),
+        Done::Listed(listed) => {
+            Answer::Listed(listed.into_iter().map(|(name, meta)| (name.as_str().to_owned(), meta.dir)).collect())
+        }
         Done::Read(bytes) => Answer::Read(bytes),
         Done::Written | Done::Renamed | Done::MadeDir | Done::RemovedDir | Done::Removed => Answer::Did,
         other => panic!("the suite asks no effect that ends {other:?}"),
@@ -259,7 +262,7 @@ fn held(case: Case, s: &mut dyn Service) {
     assert_eq!(seen, expect.on(platform), "on {platform:?}");
 }
 
-use Answer::{Dir, Did, File, Missing, Refused};
+use Answer::{Did, Dir, File, Missing, Refused};
 
 /// A write into a folder that is not there makes it, and the folders above it: the contract
 /// of [`Effect::Write`] ("its directories are made"), and what every native driver does
@@ -302,14 +305,8 @@ fn folders_removed(s: &mut dyn Service) -> (Vec<Answer>, Expect) {
 /// removed, and not made again. (The model before 2026-11-20 had it vanish.)
 fn a_folder_outlives_its_last_file(s: &mut dyn Service) -> (Vec<Answer>, Expect) {
     s.put("d/f", b"x");
-    let seen = vec![
-        remove(s, "d/f"),
-        stat(s, "d"),
-        list(s, dir("d")),
-        make_dir(s, "d"),
-        remove_dir(s, "d"),
-        stat(s, "d"),
-    ];
+    let seen =
+        vec![remove(s, "d/f"), stat(s, "d"), list(s, dir("d")), make_dir(s, "d"), remove_dir(s, "d"), stat(s, "d")];
     (seen, Expect::Everywhere(vec![Did, Dir, Answer::Listed(Vec::new()), Refused, Did, Missing]))
 }
 

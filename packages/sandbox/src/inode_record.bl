@@ -415,11 +415,7 @@ pub fn decode_record_with_parser(
     let file_len = read_u64(body, 75).ok_or(RecordCorrupt::Truncated)?;
     let mut sha256 = [0u8; 32];
     sha256.copy_from_slice(body.get(83..115).ok_or(RecordCorrupt::Truncated)?);
-    let digest = if (flags & FLAG_HAS_DIGEST) != 0 {
-        Some((file_len, sha256))
-    } else {
-        None
-    };
+    let digest = if (flags & FLAG_HAS_DIGEST) != 0 { Some((file_len, sha256)) } else { None };
     let has_dyn = (flags & FLAG_HAS_DYN) != 0;
     let has_runpath = (flags & FLAG_HAS_RUNPATH) != 0;
     let has_rpath = (flags & FLAG_HAS_RPATH) != 0;
@@ -566,15 +562,15 @@ impl<'a> DirInodeRecordIo<'a> {
     fn sub_cx(&self) -> Result<blaze_runtime::cx::Cx, Fault> {
         let left = super::remaining_for_cx(self.cx)
             .map_err(|why| Fault::HostStopped { call: "elf inode record context", why })?;
-        self.dir.child_context(self.cx, left)
+        self.dir
+            .child_context(self.cx, left)
             .map_err(|why| Fault::HostStopped { call: "elf inode record context", why })
     }
 }
 
 impl InodeRecordIo for DirInodeRecordIo<'_> {
     fn read_bounded(&self, key_hex: &str, max_bytes: usize) -> Result<RecordRead, Fault> {
-        let rel = blaze_path::Path::new(key_hex)
-            .map_err(|_| Fault::Host { call: "elf inode record path", code: 22 })?;
+        let rel = blaze_path::Path::new(key_hex).map_err(|_| Fault::Host { call: "elf inode record path", code: 22 })?;
         let sub = self.sub_cx()?;
         let file = match self.dir.open_read(&sub, &rel) {
             Ok(f) => f,
@@ -600,8 +596,8 @@ impl InodeRecordIo for DirInodeRecordIo<'_> {
         buf.resize(cap, 0u8);
         let mut filled = 0usize;
         while filled < cap {
-            let step_off = u64::try_from(filled)
-                .map_err(|_| Fault::Host { call: "read elf inode record overflow", code: 75 })?;
+            let step_off =
+                u64::try_from(filled).map_err(|_| Fault::Host { call: "read elf inode record overflow", code: 75 })?;
             let Some(dst) = buf.as_mut_slice().get_mut(filled..) else {
                 break;
             };
@@ -623,8 +619,7 @@ impl InodeRecordIo for DirInodeRecordIo<'_> {
     }
 
     fn publish_atomic(&self, key_hex: &str, bytes: &[u8]) -> Result<(), Fault> {
-        let rel = blaze_path::Path::new(key_hex)
-            .map_err(|_| Fault::Host { call: "elf inode record path", code: 22 })?;
+        let rel = blaze_path::Path::new(key_hex).map_err(|_| Fault::Host { call: "elf inode record path", code: 22 })?;
         let sub = self.sub_cx()?;
         // `Durable::Yes` flushes the sibling temp file before atomic rename and syncs the
         // directory so even a sudden power cut never leaves a torn record at the final path.
@@ -637,13 +632,10 @@ impl InodeRecordIo for DirInodeRecordIo<'_> {
     fn write_direct_planted(&self, key_hex: &str, bytes: &[u8]) -> Result<(), Fault> {
         // Non-atomic direct write in two chunks (invoked ONLY by `InodeRecordPlant::DirectWrite`
         // DST controls so simulated power cuts leave a genuinely torn file on disk).
-        let rel = blaze_path::Path::new(key_hex)
-            .map_err(|_| Fault::Host { call: "elf inode record path", code: 22 })?;
+        let rel = blaze_path::Path::new(key_hex).map_err(|_| Fault::Host { call: "elf inode record path", code: 22 })?;
         let sub = self.sub_cx()?;
-        let file = self
-            .dir
-            .create(&sub, &rel)
-            .map_err(|e| super::fs_err_to_fault("create elf inode record (planted)", e))?;
+        let file =
+            self.dir.create(&sub, &rel).map_err(|e| super::fs_err_to_fault("create elf inode record (planted)", e))?;
         let mid = bytes.len() / 2;
         let first = bytes.get(..mid).unwrap_or(&[]);
         let second = bytes.get(mid..).unwrap_or(&[]);
@@ -651,9 +643,7 @@ impl InodeRecordIo for DirInodeRecordIo<'_> {
             .append(&sub, first, blaze_file_system::Durable::No)
             .and_then(|()| file.append(&sub, second, blaze_file_system::Durable::No));
         let closed = file.close(&sub, blaze_file_system::Durable::No).map(|_| ());
-        appended
-            .and(closed)
-            .map_err(|e| super::fs_err_to_fault("direct write elf inode record (planted)", e))
+        appended.and(closed).map_err(|e| super::fs_err_to_fault("direct write elf inode record (planted)", e))
     }
 
     fn prune_to_cap(&self, max_entries: usize, keep_key: &str) -> Result<(), Fault> {
@@ -740,19 +730,18 @@ mod tests {
     use blaze_own::Vec as OwnVec;
 
     use super::{
-        DirInodeRecordIo, ELF_INODE_RECORD_SUBDIR, InodeRecord, InodeRecordPlant, InodeStamp,
-        MAX_INODE_RECORD_BYTES, RecordCorrupt, decode_record_with_parser, encode_record,
-        encode_record_with_parser, lookup_inode_record, parser_identity, publish_inode_record,
-        publish_inode_record_capped,
+        DirInodeRecordIo, ELF_INODE_RECORD_SUBDIR, InodeRecord, InodeRecordPlant, InodeStamp, MAX_INODE_RECORD_BYTES,
+        RecordCorrupt, decode_record_with_parser, encode_record, encode_record_with_parser, lookup_inode_record,
+        parser_identity, publish_inode_record, publish_inode_record_capped,
     };
-    use blaze_runtime::cx::Cx;
+    use blaze_core::sim::seeds::{Given, Seeds};
     use blaze_file_system::{Content, Durable};
+    use blaze_path::Path;
+    use blaze_runtime::cx::Cx;
     use blaze_runtime::io::Io;
     use blaze_runtime::mem::TASK_FRAME;
-    use blaze_path::Path;
-    use blaze_sandbox_plan::Fault;
-    use blaze_core::sim::seeds::{Given, Seeds};
     use blaze_runtime::test::seeded;
+    use blaze_sandbox_plan::Fault;
 
     const KEYS: usize = 8;
     const NOW_SEC: i64 = 1_700_000_100;
@@ -819,10 +808,7 @@ mod tests {
             "parser_identity must be a non-zero content digest of landlock.bl + inode_record.bl"
         );
         let encoded_a = encode_record_with_parser(&rec, &pid_a).expect("encode with parser A");
-        assert_eq!(
-            decode_record_with_parser(encoded_a.as_slice(), st, &pid_a, InodeRecordPlant::None),
-            Ok(rec)
-        );
+        assert_eq!(decode_record_with_parser(encoded_a.as_slice(), st, &pid_a, InodeRecordPlant::None), Ok(rec));
         assert_eq!(
             decode_record_with_parser(encoded_a.as_slice(), st, &pid_b, InodeRecordPlant::None),
             Err(RecordCorrupt::BadChecksum),
@@ -837,9 +823,7 @@ mod tests {
         let root = blaze_file_system::Fs::need(&io).map_err(|_| Fault::Host { call: "sim fs", code: 5 })?.root();
         let sub_path = Path::new(ELF_INODE_RECORD_SUBDIR).map_err(|_| Fault::Host { call: "sub path", code: 22 })?;
         let rec_dir = root.subdir(&sub_path);
-        let cx = io
-            .cx(Duration::from_secs(30), TASK_FRAME)
-            .map_err(|_| Fault::Host { call: "sim cx", code: 110 })?;
+        let cx = io.cx(Duration::from_secs(30), TASK_FRAME).map_err(|_| Fault::Host { call: "sim cx", code: 110 })?;
         let dir_io = DirInodeRecordIo::new(&rec_dir, &cx);
 
         // Post-crash oracle: every surviving record must be Absent (`Ok(None)`) or the exact
@@ -862,20 +846,20 @@ mod tests {
 
         // Race two independent peer worlds (`peer_a`, `peer_b`, simulating concurrent commands
         // sharing the same on-disk `elf-inodes-v1` dir) publishing overlapping & distinct keys.
-        let peer_a = io
-            .peer_world_for_test(Some(0xaaaa_1111_0000_0001))
-            .ok_or(Fault::Host { call: "peer a", code: 5 })?;
-        let peer_b = io
-            .peer_world_for_test(Some(0xbbbb_2222_0000_0002))
-            .ok_or(Fault::Host { call: "peer b", code: 5 })?;
-        let cx_a = peer_a
-            .cx(Duration::from_secs(30), TASK_FRAME)
-            .map_err(|_| Fault::Host { call: "cx a", code: 110 })?;
-        let cx_b = peer_b
-            .cx(Duration::from_secs(30), TASK_FRAME)
-            .map_err(|_| Fault::Host { call: "cx b", code: 110 })?;
-        let dir_a = blaze_file_system::Fs::need(&peer_a).map_err(|_| Fault::Host { call: "fs a", code: 5 })?.root().subdir(&sub_path);
-        let dir_b = blaze_file_system::Fs::need(&peer_b).map_err(|_| Fault::Host { call: "fs b", code: 5 })?.root().subdir(&sub_path);
+        let peer_a =
+            io.peer_world_for_test(Some(0xaaaa_1111_0000_0001)).ok_or(Fault::Host { call: "peer a", code: 5 })?;
+        let peer_b =
+            io.peer_world_for_test(Some(0xbbbb_2222_0000_0002)).ok_or(Fault::Host { call: "peer b", code: 5 })?;
+        let cx_a = peer_a.cx(Duration::from_secs(30), TASK_FRAME).map_err(|_| Fault::Host { call: "cx a", code: 110 })?;
+        let cx_b = peer_b.cx(Duration::from_secs(30), TASK_FRAME).map_err(|_| Fault::Host { call: "cx b", code: 110 })?;
+        let dir_a = blaze_file_system::Fs::need(&peer_a)
+            .map_err(|_| Fault::Host { call: "fs a", code: 5 })?
+            .root()
+            .subdir(&sub_path);
+        let dir_b = blaze_file_system::Fs::need(&peer_b)
+            .map_err(|_| Fault::Host { call: "fs b", code: 5 })?
+            .root()
+            .subdir(&sub_path);
         let io_a = DirInodeRecordIo::new(&dir_a, &cx_a);
         let io_b = DirInodeRecordIo::new(&dir_b, &cx_b);
 
@@ -904,9 +888,7 @@ mod tests {
             "dir_inode_record_io_survives_sim_crashes_and_concurrent_peers",
             Seeds::DEFAULT.from(0, 200),
             Given::NOTHING,
-            |_: &Cx, io: Io| {
-                dir_io_crash_program(&io, InodeRecordPlant::None).map_err(|e| std::format!("{e:?}"))
-            },
+            |_: &Cx, io: Io| dir_io_crash_program(&io, InodeRecordPlant::None).map_err(|e| std::format!("{e:?}")),
         ) {
             Ok(passed) => {
                 assert!(passed.counts.cuts > 50, "too few power cuts: {:?}", passed.counts);
@@ -996,8 +978,8 @@ mod tests {
         // 3. Racy-clean guard (catches `SkipRacyClean`!).
         let racy_st = InodeStamp { ctime_sec: NOW_SEC - 1, ..stamp_for(2) };
         let racy_rec = InodeRecord { stamp: racy_st, ..record_for(2) };
-        let published = publish_inode_record(&dir_io, &racy_rec, NOW_SEC, plant)
-            .map_err(|e| std::format!("racy pub: {e:?}"))?;
+        let published =
+            publish_inode_record(&dir_io, &racy_rec, NOW_SEC, plant).map_err(|e| std::format!("racy pub: {e:?}"))?;
         if published {
             return Err("racy-clean oracle: published record within 2s racy-clean window".into());
         }
@@ -1012,7 +994,9 @@ mod tests {
         }
         let entries = rec_dir.own_entries(&cx).map_err(|_| "list after cap")?;
         let files = (0..entries.len())
-            .filter(|&i| entries.kind(i) == blaze_file_system::EntryKind::File && !entries.name(i).ends_with(".bstd-new"))
+            .filter(|&i| {
+                entries.kind(i) == blaze_file_system::EntryKind::File && !entries.name(i).ends_with(".bstd-new")
+            })
             .count();
         if files > 4 {
             return Err(std::format!("bounded cap oracle: expected <= 4 files, found {files}"));
@@ -1025,16 +1009,16 @@ mod tests {
         run_dir_io_validation_and_cap_sim(InodeRecordPlant::None)
             .expect("clean DirInodeRecordIo validation, short-reads, corruption, and cap sim must pass");
 
-        let e_ck = run_dir_io_validation_and_cap_sim(InodeRecordPlant::SkipChecksum)
-            .expect_err("must catch SkipChecksum");
+        let e_ck =
+            run_dir_io_validation_and_cap_sim(InodeRecordPlant::SkipChecksum).expect_err("must catch SkipChecksum");
         assert!(e_ck.contains("corrupt checksum oracle"), "unexpected: {e_ck}");
 
-        let e_rc = run_dir_io_validation_and_cap_sim(InodeRecordPlant::SkipRacyClean)
-            .expect_err("must catch SkipRacyClean");
+        let e_rc =
+            run_dir_io_validation_and_cap_sim(InodeRecordPlant::SkipRacyClean).expect_err("must catch SkipRacyClean");
         assert!(e_rc.contains("racy-clean oracle"), "unexpected: {e_rc}");
 
-        let e_st = run_dir_io_validation_and_cap_sim(InodeRecordPlant::SkipStampCheck)
-            .expect_err("must catch SkipStampCheck");
+        let e_st =
+            run_dir_io_validation_and_cap_sim(InodeRecordPlant::SkipStampCheck).expect_err("must catch SkipStampCheck");
         assert!(e_st.contains("stamp mismatch oracle"), "unexpected: {e_st}");
     }
 }

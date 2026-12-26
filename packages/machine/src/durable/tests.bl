@@ -2,13 +2,11 @@ use blaze_sim::{Config, Tape};
 
 use super::{
     DurableCodec, DurableError, DurableHandlerError, DurableJournal, DurablePlant, DurableRecorder,
-    DurableReplayHandler, DurableRequest, HibernateOutcome, JournalKind, SchemaHash, codec,
-    drive_and_snapshot,
+    DurableReplayHandler, DurableRequest, HibernateOutcome, JournalKind, SchemaHash, codec, drive_and_snapshot,
 };
 use crate::planted::Plant;
 use crate::{
-    DriveError, DriveOpts, GraceBudget, Handler, Machine, Perform, Request, Stopped, Turn, drive,
-    must_ok, must_some,
+    DriveError, DriveOpts, GraceBudget, Handler, Machine, Perform, Request, Stopped, Turn, drive, must_ok, must_some,
 };
 
 // -----------------------------------------------------------------------
@@ -71,10 +69,7 @@ impl DurableRequest for KvRequest {
         answer.encode_durable(out)
     }
 
-    fn deliver_owned<Out>(
-        owned: Self::OwnedAnswer,
-        deliver: impl FnOnce(Perform<Self::Answer<'_>>) -> Out,
-    ) -> Out {
+    fn deliver_owned<Out>(owned: Self::OwnedAnswer, deliver: impl FnOnce(Perform<Self::Answer<'_>>) -> Out) -> Out {
         deliver(Perform::Answered(owned))
     }
 }
@@ -200,8 +195,7 @@ fn durable_journal_hibernate_drop_restore_replay_matches_uninterrupted_run() {
 
         // 1. Oracle run: uninterrupted execution from start to finish.
         let mut oracle_live = LiveKvHandler { salt, calls: 0 };
-        let mut oracle_journal: DurableJournal<64, 64> =
-            DurableJournal::new(WorkflowMachine::SCHEMA_HASH);
+        let mut oracle_journal: DurableJournal<64, 64> = DurableJournal::new(WorkflowMachine::SCHEMA_HASH);
         let mut oracle_rec = DurableRecorder::new(&mut oracle_live, &mut oracle_journal);
         let oracle_out = must_ok(drive(
             &mut oracle_rec,
@@ -217,22 +211,13 @@ fn durable_journal_hibernate_drop_restore_replay_matches_uninterrupted_run() {
         let mut wire = [0u8; 4096];
         let wire_len = {
             let mut live_phase1 = LiveKvHandler { salt, calls: 0 };
-            let mut journal1: DurableJournal<64, 64> =
-                DurableJournal::new(WorkflowMachine::SCHEMA_HASH);
-            let mut rec1 =
-                DurableRecorder::with_hibernate_after(&mut live_phase1, &mut journal1, hibernate_at);
-            let res1 = drive(
-                &mut rec1,
-                &mut (),
-                WorkflowMachine::new(total_steps, seed),
-                DriveOpts { max_steps: 64 },
-            );
+            let mut journal1: DurableJournal<64, 64> = DurableJournal::new(WorkflowMachine::SCHEMA_HASH);
+            let mut rec1 = DurableRecorder::with_hibernate_after(&mut live_phase1, &mut journal1, hibernate_at);
+            let res1 = drive(&mut rec1, &mut (), WorkflowMachine::new(total_steps, seed), DriveOpts { max_steps: 64 });
             if hibernate_at < total_steps {
                 assert_eq!(
                     res1,
-                    Err(DriveError::Handler(DurableHandlerError::Hibernated {
-                        steps_recorded: hibernate_at,
-                    }))
+                    Err(DriveError::Handler(DurableHandlerError::Hibernated { steps_recorded: hibernate_at }))
                 );
             } else {
                 assert_eq!(res1, Ok(oracle_out));
@@ -247,12 +232,8 @@ fn durable_journal_hibernate_drop_restore_replay_matches_uninterrupted_run() {
             must_ok(DurableJournal::decode_cbor(must_ok(codec::encoded(&wire, wire_len))));
         let mut live_phase2 = LiveKvHandler { salt, calls: 0 };
         let mut replay = DurableReplayHandler::new(&mut live_phase2, &mut restored);
-        let resumed_out = must_ok(drive(
-            &mut replay,
-            &mut (),
-            WorkflowMachine::new(total_steps, seed),
-            DriveOpts { max_steps: 64 },
-        ));
+        let resumed_out =
+            must_ok(drive(&mut replay, &mut (), WorkflowMachine::new(total_steps, seed), DriveOpts { max_steps: 64 }));
 
         // Exact output equality + exact causal replay counts (rule 23 test-the-cause).
         assert_eq!(resumed_out, oracle_out);
@@ -285,9 +266,7 @@ fn capacity_precedes_io_and_zero_steps_captures_initial_state() {
     let mut rec = DurableRecorder::new(&mut live, &mut journal);
     assert_eq!(
         drive(&mut rec, &mut (), machine, opts),
-        Err(DriveError::Handler(DurableHandlerError::Durable(
-            DurableError::JournalFull { cap: 1 },
-        )))
+        Err(DriveError::Handler(DurableHandlerError::Durable(DurableError::JournalFull { cap: 1 },)))
     );
     assert!(journal.is_empty());
     assert_eq!(live.calls, 0);
@@ -304,16 +283,11 @@ fn an_event_cannot_hide_a_partial_record_from_live_recorders() {
     assert!(journal.state_snapshot().is_empty());
     assert_eq!(journal.suspend_point_id(), 0);
     let opts = DriveOpts { max_steps: 2 };
-    let err = DriveError::Handler(DurableHandlerError::Durable(
-        DurableError::UnpairedRequest { seq: 0 },
-    ));
+    let err = DriveError::Handler(DurableHandlerError::Durable(DurableError::UnpairedRequest { seq: 0 }));
     let mut rec = DurableRecorder::new(&mut live, &mut journal);
     assert_eq!(drive(&mut rec, &mut (), machine.clone(), opts), Err(err));
     assert_eq!(drive(&mut rec, &mut (), WorkflowMachine::new(0, 3), opts), Err(err));
-    assert_eq!(
-        drive_and_snapshot(&mut live, &mut (), machine, &mut journal, 43, Some(0), opts),
-        Err(err)
-    );
+    assert_eq!(drive_and_snapshot(&mut live, &mut (), machine, &mut journal, 43, Some(0), opts), Err(err));
     assert_eq!(live.calls, 0);
     assert_eq!(journal.len(), 2);
 }
@@ -328,15 +302,11 @@ fn reused_recorder_rejects_an_empty_run_after_a_failed_submission() {
     let opts = DriveOpts { max_steps: 2 };
     assert!(matches!(
         drive(&mut rec, &mut (), machine, opts),
-        Err(DriveError::Handler(DurableHandlerError::Inner(
-            crate::ScriptError::UnexpectedRequest { step: 1, .. }
-        )))
+        Err(DriveError::Handler(DurableHandlerError::Inner(crate::ScriptError::UnexpectedRequest { step: 1, .. })))
     ));
     assert_eq!(
         drive(&mut rec, &mut (), WorkflowMachine::new(0, 3), opts),
-        Err(DriveError::Handler(DurableHandlerError::Durable(
-            DurableError::UnpairedRequest { seq: 2 }
-        )))
+        Err(DriveError::Handler(DurableHandlerError::Durable(DurableError::UnpairedRequest { seq: 2 })))
     );
 }
 
@@ -394,12 +364,8 @@ fn durable_snapshot_hibernate_and_direct_state_restore_matches_oracle() {
     let suspend_id = 0xdead_beef_cafe_0001u64;
 
     let mut oracle_live = LiveKvHandler { salt, calls: 0 };
-    let oracle_out = must_ok(drive(
-        &mut oracle_live,
-        &mut (),
-        WorkflowMachine::new(total_steps, seed),
-        DriveOpts { max_steps: 32 },
-    ));
+    let oracle_out =
+        must_ok(drive(&mut oracle_live, &mut (), WorkflowMachine::new(total_steps, seed), DriveOpts { max_steps: 32 }));
 
     // Hibernate mid-flight at step 3 with state snapshot stamped with `suspend_id`.
     let mut wire = [0u8; 4096];
@@ -428,12 +394,7 @@ fn durable_snapshot_hibernate_and_direct_state_restore_matches_oracle() {
     assert_eq!(resumed_machine.step, 3);
 
     let mut live2 = LiveKvHandler { salt, calls: 0 };
-    let resumed_out = must_ok(drive(
-        &mut live2,
-        &mut (),
-        resumed_machine,
-        DriveOpts { max_steps: 32 },
-    ));
+    let resumed_out = must_ok(drive(&mut live2, &mut (), resumed_machine, DriveOpts { max_steps: 32 }));
     assert_eq!(resumed_out, oracle_out);
     assert_eq!(live2.calls, total_steps - 3);
 }
@@ -452,33 +413,21 @@ fn the_oracle_catches_corrupted_journal_bytes_and_planted_bugs() {
     // Hostile magic byte-string length overflows the reader offset on 64-bit
     // and does not fit usize on narrower targets.
     let oversized = [0x87, 0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
-    assert!(matches!(
-        DurableJournal::<16, 64>::decode_cbor(&oversized),
-        Err(DurableError::Cbor { .. })
-    ));
+    assert!(matches!(DurableJournal::<16, 64>::decode_cbor(&oversized), Err(DurableError::Cbor { .. })));
 
     // 1. Corrupting a payload byte is caught by SHA-256 integrity check.
     let corrupted = must_some(wire.get_mut(..len));
     *must_some(corrupted.iter_mut().rev().nth(39)) ^= 0x01;
-    assert_eq!(
-        DurableJournal::<16, 64>::decode_cbor(corrupted),
-        Err(DurableError::IntegrityMismatch)
-    );
+    assert_eq!(DurableJournal::<16, 64>::decode_cbor(corrupted), Err(DurableError::IntegrityMismatch));
     // Planted control: SkipIntegrityCheck lets the corrupted bytes slip past!
     assert!(
-        DurableJournal::<16, 64>::decode_cbor_with_plant(
-            corrupted,
-            Plant(DurablePlant::SkipIntegrityCheck),
-        )
-        .is_ok()
+        DurableJournal::<16, 64>::decode_cbor_with_plant(corrupted, Plant(DurablePlant::SkipIntegrityCheck),).is_ok()
     );
 
     // 2. Planted control: DropLastEntryOnEncode drops the paired Answer entry -> caught as UnpairedRequest.
     let mut dropped_wire = [0u8; 1024];
-    let dropped_len = must_ok(journal.encode_cbor_with_plant(
-        &mut dropped_wire,
-        Plant(DurablePlant::DropLastEntryOnEncode),
-    ));
+    let dropped_len =
+        must_ok(journal.encode_cbor_with_plant(&mut dropped_wire, Plant(DurablePlant::DropLastEntryOnEncode)));
     let dropped = must_ok(codec::encoded(&dropped_wire, dropped_len));
     let bad_journal: DurableJournal<16, 64> = must_ok(DurableJournal::decode_cbor(dropped));
     assert_eq!(bad_journal.len(), 1);
@@ -493,15 +442,8 @@ fn the_oracle_catches_corrupted_journal_bytes_and_planted_bugs() {
     let mut shortened = j_orig.clone();
     let mut replay_short = DurableReplayHandler::new(&mut live_a, &mut shortened);
     assert_eq!(
-        drive(
-            &mut replay_short,
-            &mut (),
-            WorkflowMachine::new(1, 100),
-            DriveOpts { max_steps: 8 },
-        ),
-        Err(DriveError::Handler(DurableHandlerError::Durable(
-            DurableError::ReplayDivergence { seq: 2 },
-        )))
+        drive(&mut replay_short, &mut (), WorkflowMachine::new(1, 100), DriveOpts { max_steps: 8 },),
+        Err(DriveError::Handler(DurableHandlerError::Durable(DurableError::ReplayDivergence { seq: 2 },)))
     );
     assert_eq!(live_a.calls, 2);
 
@@ -509,36 +451,15 @@ fn the_oracle_catches_corrupted_journal_bytes_and_planted_bugs() {
     let mut live_b = LiveKvHandler { salt: 7, calls: 0 };
     let mut replay_strict = DurableReplayHandler::new(&mut live_b, &mut j_diverged);
     // Drive with a DIFFERENT seed (999 != 100) -> emits different first request -> caught!
-    let err = drive(
-        &mut replay_strict,
-        &mut (),
-        WorkflowMachine::new(2, 999),
-        DriveOpts { max_steps: 8 },
-    );
-    assert_eq!(
-        err,
-        Err(DriveError::Handler(DurableHandlerError::Durable(
-            DurableError::ReplayDivergence { seq: 0 }
-        )))
-    );
+    let err = drive(&mut replay_strict, &mut (), WorkflowMachine::new(2, 999), DriveOpts { max_steps: 8 });
+    assert_eq!(err, Err(DriveError::Handler(DurableHandlerError::Durable(DurableError::ReplayDivergence { seq: 0 }))));
 
     // Planted control: IgnoreReplayMismatch lets the divergent machine replay without error.
     let mut j_planted = j_orig;
     let mut live_c = LiveKvHandler { salt: 7, calls: 0 };
-    let mut replay_planted = DurableReplayHandler::with_plant(
-        &mut live_c,
-        &mut j_planted,
-        Plant(DurablePlant::IgnoreReplayMismatch),
-    );
-    assert!(
-        drive(
-            &mut replay_planted,
-            &mut (),
-            WorkflowMachine::new(2, 999),
-            DriveOpts { max_steps: 8 },
-        )
-        .is_ok()
-    );
+    let mut replay_planted =
+        DurableReplayHandler::with_plant(&mut live_c, &mut j_planted, Plant(DurablePlant::IgnoreReplayMismatch));
+    assert!(drive(&mut replay_planted, &mut (), WorkflowMachine::new(2, 999), DriveOpts { max_steps: 8 },).is_ok());
 }
 
 #[test]

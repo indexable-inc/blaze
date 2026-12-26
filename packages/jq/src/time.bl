@@ -5,8 +5,10 @@ use crate::ops::{fail, needs_number};
 use crate::value::Value;
 
 const DAYS: &[&str] = &["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-const MONTHS: &[&str] =
-    &["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const MONTHS: &[&str] = &[
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+    "December",
+];
 
 /// A moment by the calendar. `month` counts from 0, as `year_day` does, and `week_day` from Sunday.
 #[derive(Clone, Copy)]
@@ -121,7 +123,9 @@ fn strftime(value: Value, args: [Value], local: bool) -> Result<Value, Stop> {
             (given, zone)
         }
     };
-    let Some(format) = args.first().and_then(|format| format.as_str()) else { return Err(fail(format!("{name} requires a string format"))) };
+    let Some(format) = args.first().and_then(|format| format.as_str()) else {
+        return Err(fail(format!("{name} requires a string format")))
+    };
     let mut out = String::new();
     write(moment, &zone, format, &mut out);
     Ok(Value::text(&out))
@@ -179,7 +183,13 @@ fn write(moment: Moment, zone: (i64, String), format: &str, out: &mut String) {
             'W' => write!(out, "{:02}", (moment.year_day + 7 - (moment.week_day + 6) % 7) / 7),
             'y' => write!(out, "{:02}", moment.year.rem_euclid(100)),
             'Y' => write!(out, "{:04}", moment.year),
-            'z' => write!(out, "{}{:02}{:02}", if zone.0 < 0 { '-' } else { '+' }, zone.0.abs() / 3_600, zone.0.abs() / 60 % 60),
+            'z' => write!(
+                out,
+                "{}{:02}{:02}",
+                if zone.0 < 0 { '-' } else { '+' },
+                zone.0.abs() / 3_600,
+                zone.0.abs() / 60 % 60
+            ),
             'Z' => write!(out, "{}", zone.1),
             _ => write!(out, "{kind}"),
         };
@@ -203,7 +213,17 @@ fn strptime(value: Value, args: [Value]) -> Result<Value, Stop> {
     let (Some(text), Some(format)) = (value.as_str(), args.first().and_then(|format| format.as_str())) else {
         return Err(fail("strptime/1 requires string inputs and arguments".to_string()));
     };
-    let mut read = Read { year: 1900, month: 0, day: 0, hour: 0, minute: 0, second: 0, afternoon: None, year_day: None, dated: false };
+    let mut read = Read {
+        year: 1900,
+        month: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        afternoon: None,
+        year_day: None,
+        dated: false,
+    };
     let Some(rest) = read.by(text, format) else {
         return Err(fail(format!("date \"{text}\" does not match format \"{format}\"")));
     };
@@ -221,7 +241,16 @@ fn strptime(value: Value, args: [Value]) -> Result<Value, Stop> {
     let days = days_to(read.year, month, day);
     week_day += (days + 4).rem_euclid(7);
     year_day += days - days_to(read.year, 0, 1);
-    let made = Moment { year: read.year, month, day, hour, minute: read.minute, second: read.second as f64, week_day, year_day };
+    let made = Moment {
+        year: read.year,
+        month,
+        day,
+        hour,
+        minute: read.minute,
+        second: read.second as f64,
+        week_day,
+        year_day,
+    };
     let made = made.value();
     if rest.is_empty() {
         return Ok(made);
@@ -231,7 +260,17 @@ fn strptime(value: Value, args: [Value]) -> Result<Value, Stop> {
     Ok(Value::list(move parts))
 }
 
-type Read(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, afternoon: Option<bool>, year_day: Option<i64>, dated: bool)
+type Read(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    afternoon: Option<bool>,
+    year_day: Option<i64>,
+    dated: bool,
+)
 
 impl Read {
     /// Reads what `format` says from the front of `text`, and returns the rest.

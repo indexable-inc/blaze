@@ -223,7 +223,9 @@ impl Room {
     fn next(&mut self, x: f32) -> [f32; 2] {
         self.at = self.at.wrapping_add(1);
         let mut out = [0.0; 2];
-        for (((combs, damp), passes), o) in self.combs.iter_mut().zip(&mut self.damp).zip(&mut self.passes).zip(&mut out) {
+        for (((combs, damp), passes), o) in
+            self.combs.iter_mut().zip(&mut self.damp).zip(&mut self.passes).zip(&mut out)
+        {
             let mut s = 0.0;
             for (line, d) in combs.iter_mut().zip(damp) {
                 let i = self.at % line.len().max(1);
@@ -305,7 +307,17 @@ impl Falling {
             let open = (0.85 - 0.6 * (-toward).max(0.0) - 0.25 * behind - 0.03 * at.distance).clamp(0.08, 1.0);
             (late, level, open)
         };
-        Self { at, fast: 0.0, slow: 0.0, drops: [(0.0, u32::MAX); 6], line: [0.0; 64], head: 0, ears: [ear(false), ear(true)], shade: [0.0; 2], room: (0.08 * at.distance).min(0.6) }
+        Self {
+            at,
+            fast: 0.0,
+            slow: 0.0,
+            drops: [(0.0, u32::MAX); 6],
+            line: [0.0; 64],
+            head: 0,
+            ears: [ear(false), ear(true)],
+            shade: [0.0; 2],
+            room: (0.08 * at.distance).min(0.6),
+        }
     }
 
     /// Its next sample in each ear, and what it sends to the room.
@@ -360,7 +372,13 @@ pub struct Rain {
 impl Rain {
     #[must_use]
     pub fn new(sources: &[RainSource]) -> Self {
-        Self { rng: 0x9e37_79b9_7f4a_7c15, sources: sources.iter().map(|s| Falling::new(*s)).collect(), room: Room::new(), level: 0.0, want: 0.0 }
+        Self {
+            rng: 0x9e37_79b9_7f4a_7c15,
+            sources: sources.iter().map(|s| Falling::new(*s)).collect(),
+            room: Room::new(),
+            level: 0.0,
+            want: 0.0,
+        }
     }
 
     /// Rain at `level` from here on (it comes and goes over a few seconds).
@@ -526,7 +544,13 @@ impl Band {
         let mut at = 2i8;
         let steps = [-2i8, -1, -1, 1, 1, 2, 3];
         for (i, note) in self.motif.iter_mut().enumerate() {
-            let chance = if i % 4 == 0 { 0.62 } else if i % 2 == 0 { 0.3 } else { 0.08 };
+            let chance = if i % 4 == 0 {
+                0.62
+            } else if i % 2 == 0 {
+                0.3
+            } else {
+                0.08
+            };
             *note = if rand(&mut self.rng) < chance {
                 let delta = steps.get(pick(&mut self.rng, steps.len())).copied().unwrap_or(0);
                 at = (at + delta).clamp(-2, 9);
@@ -618,7 +642,8 @@ impl Band {
         let key = self.songs.get(self.song).map_or(0, |s| s.transpose);
         for p in &mut self.players {
             let (role, on, chance) = (p.part.role, p.part.steps.contains(&step_tag), p.part.chance);
-            let motif = if role == Role::Motif { self.motif.get((bar % 2) * STEPS + step).copied().flatten() } else { None };
+            let motif =
+                if role == Role::Motif { self.motif.get((bar % 2) * STEPS + step).copied().flatten() } else { None };
             if !(on || motif.is_some()) || (role == Role::Motif && motif.is_none()) {
                 continue;
             }
@@ -659,7 +684,16 @@ impl Band {
                 if self.voices.len() >= VOICES {
                     self.voices.remove(0);
                 }
-                self.voices.push(Voice { inst: inst.clone(), freq, amp, pan: pan.clamp(-1.0, 1.0), t: 0, hold, phase: 0.0, last: 0.0 });
+                self.voices.push(Voice {
+                    inst: inst.clone(),
+                    freq,
+                    amp,
+                    pan: pan.clamp(-1.0, 1.0),
+                    t: 0,
+                    hold,
+                    phase: 0.0,
+                    last: 0.0,
+                });
             }
         }
     }
@@ -702,8 +736,27 @@ mod tests {
     use super::*;
 
     fn part(name: &str, role: Role, steps: &[u8], level: f32, hold: bool) -> Part {
-        let instrument = Arc::new(Instrument { partials: vec![(1.0, 1.0), (2.0, 0.4)], attack: if hold { 1.0 } else { 0.003 }, decay: if hold { 1.4 } else { 3.0 }, hold, damp: 1.0, room: 0.3, ..Instrument::default() });
-        Part { name: name.to_owned(), instrument, role, steps: steps.to_vec(), octave: 1, level, pan: 0.0, chance: 1.0, beats: 4.0, hz: 60.0 }
+        let instrument = Arc::new(Instrument {
+            partials: vec![(1.0, 1.0), (2.0, 0.4)],
+            attack: if hold { 1.0 } else { 0.003 },
+            decay: if hold { 1.4 } else { 3.0 },
+            hold,
+            damp: 1.0,
+            room: 0.3,
+            ..Instrument::default()
+        });
+        Part {
+            name: name.to_owned(),
+            instrument,
+            role,
+            steps: steps.to_vec(),
+            octave: 1,
+            level,
+            pan: 0.0,
+            chance: 1.0,
+            beats: 4.0,
+            hz: 60.0,
+        }
     }
 
     fn mood(tempo: f32, parts: Vec<Part>) -> Mood {
@@ -723,9 +776,17 @@ mod tests {
     /// within its first second), a part the new mood lacks leaves, and with no mood it fades out, rings out and rests.
     #[test]
     fn the_band_follows_its_mood_and_rests() -> Result<(), String> {
-        let calm = mood(66.0, vec![part("pad", Role::Chord, &[0], 0.06, true), part("lead", Role::Motif, &[], 0.06, false)]);
+        let calm =
+            mood(66.0, vec![part("pad", Role::Chord, &[0], 0.06, true), part("lead", Role::Motif, &[], 0.06, false)]);
         let all: Vec<u8> = (0..16).collect();
-        let battle = mood(132.0, vec![part("lead", Role::Motif, &[], 0.12, false), part("arp", Role::Arp, &all, 0.12, false), part("kick", Role::Hit, &[0, 8], 0.3, false)]);
+        let battle = mood(
+            132.0,
+            vec![
+                part("lead", Role::Motif, &[], 0.12, false),
+                part("arp", Role::Arp, &all, 0.12, false),
+                part("kick", Role::Hit, &[0, 8], 0.3, false),
+            ],
+        );
         let mut b = Band::new(7);
         assert!(!b.playing());
         b.set(Some(&calm), false);
@@ -749,7 +810,17 @@ mod tests {
     /// key and with its own part in the mood's place.
     #[test]
     fn the_band_moves_from_song_to_song() -> Result<(), String> {
-        let song = |name: &str, transpose: i32, lead: Option<Part>| Song { name: name.to_owned(), transpose, tempo: 1.0, bars: 2, scale: vec![0, 2, 4, 7, 9], night: vec![], chords: vec![0, 3], bridge: vec![], parts: lead.into_iter().collect() };
+        let song = |name: &str, transpose: i32, lead: Option<Part>| Song {
+            name: name.to_owned(),
+            transpose,
+            tempo: 1.0,
+            bars: 2,
+            scale: vec![0, 2, 4, 7, 9],
+            night: vec![],
+            chords: vec![0, 3],
+            bridge: vec![],
+            parts: lead.into_iter().collect(),
+        };
         let own = part("lead", Role::Root, &[0, 4, 8, 12], 1.0, true);
         let mut m = mood(240.0, vec![part("lead", Role::Root, &[0, 8], 0.1, false)]);
         (m.scale, m.night, m.chords) = (Vec::new(), Vec::new(), Vec::new());
@@ -773,7 +844,10 @@ mod tests {
             seconds(&mut b, 0.5)?;
         }
         let lead = b.players.iter().find(|p| p.part.name == "lead").ok_or("missing lead")?;
-        assert!(lead.part.instrument.hold && (lead.want - 0.1).abs() < 1e-6, "song b's lead is not its own part at the mood's level");
+        assert!(
+            lead.part.instrument.hold && (lead.want - 0.1).abs() < 1e-6,
+            "song b's lead is not its own part at the mood's level"
+        );
         Ok(())
     }
 
@@ -781,7 +855,18 @@ mod tests {
     /// overhead the same in both.
     #[test]
     fn rain_falls_where_it_is_placed() -> Result<(), String> {
-        let on = |azimuth: f32, elevation: f32| RainSource { azimuth, elevation, distance: 1.5, gain: 1.0, hiss: 0.5, rate: 20.0, low: 800.0, high: 3000.0, ring: 60.0, bend: 0.0 };
+        let on = |azimuth: f32, elevation: f32| RainSource {
+            azimuth,
+            elevation,
+            distance: 1.5,
+            gain: 1.0,
+            hiss: 0.5,
+            rate: 20.0,
+            low: 800.0,
+            high: 3000.0,
+            ring: 60.0,
+            bend: 0.0,
+        };
         let rate = usize::try_from(crate::whole(f64::from(SR))).map_err(|e| e.to_string())?;
         let ears = |src: RainSource| {
             let mut r = Rain::new(&[src]);

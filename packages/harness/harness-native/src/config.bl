@@ -284,11 +284,7 @@ impl Config {
         heap: SharedAlloc<'static>,
         mut lookup: impl FnMut(Var) -> Result<Option<&'v str>, ConfigError>,
     ) -> Result<Config, ConfigError> {
-        let mut values = Values {
-            heap,
-            slots: [const { None }; Var::COUNT],
-            default_home: String::new(),
-        };
+        let mut values = Values { heap, slots: [const { None }; Var::COUNT], default_home: String::new() };
         with alloc = heap.local() {
             for (var, slot) in Var::ALL.into_iter().zip(&mut values.slots) {
                 if let Some(text) = lookup(var)? {
@@ -373,12 +369,14 @@ mod tests {
         assert_eq!(c.harness_home(), "/Users/k/.harness");
         assert_eq!(c.home(), "/Users/k");
         assert!(!c.is_set(Var::Shot));
-        let c = Config::from_lookup(alloc, |var| Ok(match var.name() {
-            "HOME" => Some("/Users/k"),
-            "HARNESS_HOME" => Some("/tmp/h"),
-            "HARNESS_NATIVE_SHOT_SECS" => Some(" 1.5 "),
-            _ => None,
-        }))?;
+        let c = Config::from_lookup(alloc, |var| {
+            Ok(match var.name() {
+                "HOME" => Some("/Users/k"),
+                "HARNESS_HOME" => Some("/tmp/h"),
+                "HARNESS_NATIVE_SHOT_SECS" => Some(" 1.5 "),
+                _ => None,
+            })
+        })?;
         let copy = c.clone();
         drop(c);
         assert_eq!(copy.harness_home(), "/tmp/h");

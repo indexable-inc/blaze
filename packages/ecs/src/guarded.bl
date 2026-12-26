@@ -23,10 +23,7 @@ pub type GuardedIn<'a, T> = LinearGuard<(T, Alloc<'a>), fn((T, Alloc<'a>))>;
 
 /// Wrap a `#[blaze::linear]` value in a [`Guarded`] so early `?` returns always tear it down.
 #[inline]
-pub fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
-    #[blaze::consumes] value: T,
-    alloc: Alloc<'a>,
-) -> Guarded<'a, T> {
+pub fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Guarded<'a, T> {
     fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
         value.drop_with(alloc);
     }
@@ -44,10 +41,7 @@ pub fn dismiss<'a, T>(#[blaze::consumes] g: Guarded<'a, T>) -> T {
 /// Wrap a `'a`-bound `#[blaze::linear]` value in a [`GuardedIn`] so early `?` returns always tear
 /// it down via `DropWith<Alloc<'a>>`.
 #[inline]
-pub fn guard_in<'a, T: DropWith<Alloc<'a>>>(
-    #[blaze::consumes] value: T,
-    alloc: Alloc<'a>,
-) -> GuardedIn<'a, T> {
+pub fn guard_in<'a, T: DropWith<Alloc<'a>>>(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> GuardedIn<'a, T> {
     let release_fn: fn((T, Alloc<'a>)) = |(value, alloc)| value.drop_with(alloc);
     LinearGuard::new((value, alloc), release_fn)
 }
@@ -88,8 +82,7 @@ pub(crate) fn guard_flatmap_linear_key<'a, K: DropWith<Alloc<'a>>, V>(
 pub(crate) fn push_linear<T: for<'b> DropWith<Alloc<'b>>>(
     #[blaze::consumes] vec: &mut cap::Vec<T>,
     #[blaze::consumes] value: T,
-) -> Result<(), EcsError>
-using alloc: Alloc<'_> {
+) -> Result<(), EcsError> using alloc: Alloc<'_> {
     push_linear_in(vec, value)
 }
 
@@ -100,8 +93,7 @@ using alloc: Alloc<'_> {
 pub(crate) fn push_linear_in<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] vec: &mut cap::Vec<T>,
     #[blaze::consumes] value: T,
-) -> Result<(), EcsError>
-using alloc: Alloc<'a> {
+) -> Result<(), EcsError> using alloc: Alloc<'a> {
     vec.try_push_or_drop(value).map_err(EcsError::Alloc)
 }
 
@@ -113,8 +105,7 @@ pub(crate) fn insert_linear_key<'a, K: Ord + DropWith<Alloc<'a>>, V>(
     #[blaze::consumes] map: &mut CapFlatMap<K, V>,
     #[blaze::consumes] key: K,
     value: V,
-) -> Result<Option<V>, EcsError>
-using alloc: Alloc<'a> {
+) -> Result<Option<V>, EcsError> using alloc: Alloc<'a> {
     if let Some(slot) = map.get_mut(&key) {
         let prev = core::mem::replace(slot, value);
         key.drop_with(alloc);
@@ -137,8 +128,7 @@ pub(crate) fn insert_linear_val<'a, K: Ord, V: DropWith<Alloc<'a>>>(
     #[blaze::consumes] map: &mut CapFlatMap<K, V>,
     key: K,
     #[blaze::consumes] value: V,
-) -> Result<(), EcsError>
-using alloc: Alloc<'a> {
+) -> Result<(), EcsError> using alloc: Alloc<'a> {
     match map.try_insert(key, value) {
         Ok(Some(prev)) => {
             prev.drop_with(alloc);
@@ -180,9 +170,7 @@ pub(crate) fn flatmap_iter_mut<K, V>(
 
 #[inline]
 #[blaze::consumes]
-pub(crate) fn flatmap_pop_last<K, V>(
-    #[blaze::consumes] map: &mut CapFlatMap<K, V>,
-) -> Option<(K, V)> {
+pub(crate) fn flatmap_pop_last<K, V>(#[blaze::consumes] map: &mut CapFlatMap<K, V>) -> Option<(K, V)> {
     map.pop_last()
 }
 

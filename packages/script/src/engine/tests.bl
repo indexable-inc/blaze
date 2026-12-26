@@ -35,7 +35,10 @@ fn work_lines_are_read_and_checked() {
         {\"reason\": \"blaze-report\", \"rule\": \"why:edit\"}\n{\"reason\": \"blaze-report\", \"rule\": \"lint\"}\n";
     assert_eq!(worked_lines(out).len(), 1);
     assert_eq!(report_lines(out), vec!["{\"reason\": \"blaze-report\", \"rule\": \"why:edit\"}".to_owned()]);
-    let good = obj(json::parse(r#"{"reran": 1, "green": 0, "compiled": 2, "found": 3, "critical_path_us": 9, "link": "placed"}"#).unwrap());
+    let good = obj(json::parse(
+        r#"{"reran": 1, "green": 0, "compiled": 2, "found": 3, "critical_path_us": 9, "link": "placed"}"#,
+    )
+    .unwrap());
     assert!(required("b", Some(&good)).is_ok());
     let said = required("b", None).unwrap_err();
     assert!(said.said().starts_with("b: no `blaze-work` line"));
@@ -58,8 +61,16 @@ fn a_build_directory_name_is_blazes() {
     let builds = home.path().join("build");
     std::fs::create_dir_all(builds.join(format!("ws-{}", "a".repeat(32)))).unwrap();
     std::fs::create_dir_all(builds.join("ws-nothex")).unwrap();
-    assert_eq!(default_build_dir(home.path(), Path::new("/x/ws")).unwrap(), builds.join(format!("ws-{}", "a".repeat(32))));
-    assert!(default_build_dir(home.path(), Path::new("/x/other")).unwrap_err().said().contains("0 directories named `other-<32 hex digits>`"));
+    assert_eq!(
+        default_build_dir(home.path(), Path::new("/x/ws")).unwrap(),
+        builds.join(format!("ws-{}", "a".repeat(32)))
+    );
+    assert!(
+        default_build_dir(home.path(), Path::new("/x/other"))
+            .unwrap_err()
+            .said()
+            .contains("0 directories named `other-<32 hex digits>`")
+    );
 }
 
 #[test]
@@ -67,7 +78,10 @@ fn a_status_is_read_as_storelib_reads_it() {
     let none = r#"{"format": 1, "version": "v", "api_schema": 3, "home": "/h", "state": "/h/v2", "socket": "/h/v2.sock", "daemon": null}"#;
     let status = blaze_status_of(none).unwrap();
     assert!(status.daemon.is_none() && status.home == "/h");
-    assert_eq!(blaze_status_of(&none.replace("\"format\": 1", "\"format\": 2")).unwrap_err().said(), "`blaze status --json` is of format 2, this harness reads 1");
+    assert_eq!(
+        blaze_status_of(&none.replace("\"format\": 1", "\"format\": 2")).unwrap_err().said(),
+        "`blaze status --json` is of format 2, this harness reads 1"
+    );
     assert_eq!(
         blaze_status_of(&none.replace("\"daemon\"", "\"extra\": 1, \"daemon\"")).unwrap_err().said(),
         "`blaze status --json` has fields this harness does not know: extra"
@@ -78,7 +92,10 @@ fn a_status_is_read_as_storelib_reads_it() {
         r#"{"pid": 7, "build": "ab", "exe": "/b", "uptime_ms": 1, "memory_bytes": 2, "budget_bytes": 3, "bugs": 0, "requests": [1], "views": 0, "history": null, "settings": {"b": "x", "a": null}}"#,
     );
     let daemon = blaze_status_of(&running).unwrap().daemon.unwrap();
-    assert_eq!((daemon.pid, daemon.settings), (7, vec![("a".to_owned(), None), ("b".to_owned(), Some("x".to_owned()))]));
+    assert_eq!(
+        (daemon.pid, daemon.settings),
+        (7, vec![("a".to_owned(), None), ("b".to_owned(), Some("x".to_owned()))])
+    );
 }
 
 /// Not there is the one case answered by the lexical path; a path that cannot be read for
@@ -94,7 +111,11 @@ fn a_path_that_cannot_be_read_is_said_not_taken_as_written() {
     assert_eq!(real_path(&gone).unwrap(), PathBuf::from(crate::pypath::abspath(&shown(&gone))));
     let through = file.join("x");
     let said = real_path(&through).unwrap_err();
-    assert!(said.said().starts_with("NotADirectoryError: ") && said.said().contains(&shown(&through)), "{}", said.said());
+    assert!(
+        said.said().starts_with("NotADirectoryError: ") && said.said().contains(&shown(&through)),
+        "{}",
+        said.said()
+    );
     assert!(remove_tree(&gone).is_ok(), "a tree that is not there is removed already");
     assert!(remove_tree(&through).is_err(), "a tree under a file is no tree to remove: said");
 }
@@ -116,6 +137,9 @@ fn python_strings_are_cut_by_characters() {
     assert_eq!(last_chars("héllo", 3), "llo");
     assert_eq!(last_chars("hé", 3), "hé");
     assert_eq!(first_chars("héllo", 2), "hé");
-    assert_eq!(dumps_sorted(&json::parse(r#"{"b": 1, "a": {"d": 2, "c": [1]}}"#).unwrap()), r#"{"a": {"c": [1], "d": 2}, "b": 1}"#);
+    assert_eq!(
+        dumps_sorted(&json::parse(r#"{"b": 1, "a": {"d": 2, "c": [1]}}"#).unwrap()),
+        r#"{"a": {"c": [1], "d": 2}, "b": 1}"#
+    );
     assert_eq!(layout(Path::new("/h")).store, PathBuf::from("/h").join(blaze_paths::home::names::STORE));
 }

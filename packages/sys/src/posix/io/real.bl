@@ -92,7 +92,7 @@ mod tests {
             let page = (real.mmap)(
                 core::ptr::null_mut(),
                 16384,
-                1 | 2, // PROT_READ | PROT_WRITE
+                1 | 2,      // PROT_READ | PROT_WRITE
                 2 | 0x1000, // MAP_PRIVATE | MAP_ANON
                 -1,
                 0,

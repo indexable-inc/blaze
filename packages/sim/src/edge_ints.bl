@@ -128,11 +128,7 @@ impl Width {
     /// The type's greatest value, ordered.
     #[blaze::limit(panic, alloc, block)]
     fn max(self) -> u128 {
-        if self.signed {
-            SIGN + ((1 << (self.bits - 1)) - 1)
-        } else {
-            u128::MAX >> (u128::BITS - self.bits)
-        }
+        if self.signed { SIGN + ((1 << (self.bits - 1)) - 1) } else { u128::MAX >> (u128::BITS - self.bits) }
     }
 
     /// The number `-magnitude` (when `negative`) or `magnitude`, ordered; `None` when it lies
@@ -143,11 +139,7 @@ impl Width {
     )]
     #[blaze::limit(panic, alloc, block)]
     fn number(self, negative: bool, magnitude: u128) -> Option<u128> {
-        if negative {
-            self.zero().checked_sub(magnitude)
-        } else {
-            self.zero().checked_add(magnitude)
-        }
+        if negative { self.zero().checked_sub(magnitude) } else { self.zero().checked_add(magnitude) }
     }
 }
 
@@ -343,11 +335,7 @@ fn edge_slot(tape: &Tape, slots: u64, label: &'static str) -> Option<u64> {
 /// row holds one.
 #[cfg(feature = "edge-first")]
 #[blaze::limit(panic, alloc, block)]
-fn weighted<R: Copy, const N: usize>(
-    rows: &[(R, u64); N],
-    holds: &[bool; N],
-    pick: u64,
-) -> Option<R> {
+fn weighted<R: Copy, const N: usize>(rows: &[(R, u64); N], holds: &[bool; N], pick: u64) -> Option<R> {
     let mut total = 0;
     for (&(_, weight), &held) in rows.iter().zip(holds) {
         if held {
@@ -374,13 +362,7 @@ fn weighted<R: Copy, const N: usize>(
 /// with the feature on. Draws one choice.
 #[cfg(feature = "edge-first")]
 #[blaze::limit(block)]
-pub(crate) fn in_range(
-    tape: &Tape,
-    lo: u128,
-    hi: u128,
-    width: Width,
-    label: &'static str,
-) -> Option<u128> {
+pub(crate) fn in_range(tape: &Tape, lo: u128, hi: u128, width: Width, label: &'static str) -> Option<u128> {
     in_range_rows(
         tape,
         IntAt {

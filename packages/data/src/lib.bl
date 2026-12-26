@@ -56,17 +56,17 @@
 #![forbid(unsafe_code)]
 
 mod builder;
-mod macros;
 mod lossy;
+mod macros;
 mod map;
 mod path;
 mod plant;
 #[cfg(not(blaze_stage0_rustc))]
 pub mod pointer;
 pub mod reflect;
+mod std_types;
 mod tell;
 mod traits;
-mod std_types;
 mod value;
 mod walk;
 
@@ -100,17 +100,16 @@ mod test_support {
     }
 }
 
+pub use blaze_typed::{Sink, Tell};
 pub use builder::{ArrayBuilder, Field, RecordBuilder};
 pub use lossy::{
-    Decoded, FromValueLossy, IsolatedList, ItemOutcome, LossyFields, LossyPlant,
-    decode_list_isolated, decode_lossy, decode_strict, decode_versioned_str, merge_unknown_into,
-    merge_unknown_into_planted,
+    Decoded, FromValueLossy, IsolatedList, ItemOutcome, LossyFields, LossyPlant, decode_list_isolated, decode_lossy,
+    decode_strict, decode_versioned_str, merge_unknown_into, merge_unknown_into_planted,
 };
 pub use map::{Map, Taken};
-pub use plant::DataPlant;
 pub use path::{At, Cursor, Extra, Fields, Shape, ShapeError, Step, write_step};
+pub use plant::DataPlant;
 pub use reflect::{FieldDesc, ReflectType, TypeReflect, TypeTag};
-pub use blaze_typed::{Sink, Tell};
 pub use traits::FromValue;
 pub use value::{Int, Kind, Value};
 pub use walk::{Build, Order, Visit, Walk};
@@ -131,12 +130,7 @@ pub mod __private {
     }
 
     /// `key` into `map`, a later one replacing an earlier one as a literal's would.
-    pub fn insert<A: Allocator + Clone, K: AsRef<str> + ?Sized>(
-        map: &mut Map<A>,
-        key: &K,
-        value: Value<A>,
-        alloc: &A,
-    ) {
+    pub fn insert<A: Allocator + Clone, K: AsRef<str> + ?Sized>(map: &mut Map<A>, key: &K, value: Value<A>, alloc: &A) {
         map.insert(blaze_own::String::from_str_in(key.as_ref(), alloc.clone()), value);
     }
 }

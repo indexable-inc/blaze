@@ -1,7 +1,9 @@
 //! One WebGPU module. The city and its shadow map use the same instanced
 //! vertex stage, and every full-screen pass shares the GPU package's triangle.
 fn shader(out: &mut impl core::fmt::Write, id: u32) -> core::fmt::Result {
-    if id != 870 { return Err(core::fmt::Error); }
+    if id != 870 {
+        return Err(core::fmt::Error);
+    }
     // Facade antialiasing takes local derivatives within a material branch.
     out.write_str("diagnostic(off, derivative_uniformity);\n")?;
     gpu::fullscreen::emit_wgsl(mut *out)?;
@@ -823,7 +825,16 @@ fn hard(c:vec4f) -> vec4f {return vec4f(c.rgb/max(1.-max(c.r,max(c.g,c.b)),1e-3)
 fn one_module_serves_the_street_map_and_the_camera() -> core::fmt::Result {
     let mut code = gpu::emit::StackWriter::<49152>::new();
     shader(mut code, 870)?;
-    for entry in ["fn triangle(", "fn paste(", "fn mesh(", "fn strip(", "fn lamp(", "fn city(", "fn moving(", "fn settle("] {
+    for entry in [
+        "fn triangle(",
+        "fn paste(",
+        "fn mesh(",
+        "fn strip(",
+        "fn lamp(",
+        "fn city(",
+        "fn moving(",
+        "fn settle(",
+    ] {
         assert!(code.as_str().contains(entry));
     }
     assert!(shader(mut code, 881).is_err());

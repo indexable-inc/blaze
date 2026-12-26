@@ -27,9 +27,10 @@ fn one_module_advances_and_draws_every_grain() {
 
 /// The projection measures both axes in units of half the CSS height.
 /// Pointer capture can continue outside the canvas.
-fn coordinates(client_x: f64, client_y: f64, left: f64, top: f64,
-    width: f64, height: f64) -> Option<(f64, f64)> {
-    if width <= 0.0 || height <= 0.0 { return None; }
+fn coordinates(client_x: f64, client_y: f64, left: f64, top: f64, width: f64, height: f64) -> Option<(f64, f64)> {
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
     Some(((2.0 * (client_x - left) - width) / height, 1.0 - 2.0 * (client_y - top) / height))
 }
 
@@ -37,9 +38,13 @@ fn coordinates(client_x: f64, client_y: f64, left: f64, top: f64,
 fn drawing(canvas: page_cad::Canvas, count: usize, first: bool) -> [f32; 7] {
     const QUAD: usize = 6;
     [
-        canvas.width as f32, canvas.height as f32, QUAD as f32,
-        (CELLS * CELLS * QUAD) as f32, (CELLS * 4 * QUAD) as f32,
-        count as f32, first as u32 as f32,
+        canvas.width as f32,
+        canvas.height as f32,
+        QUAD as f32,
+        (CELLS * CELLS * QUAD) as f32,
+        (CELLS * 4 * QUAD) as f32,
+        count as f32,
+        first as u32 as f32,
     ]
 }
 
@@ -60,7 +65,9 @@ fn controls(a: f64, b: f64, first: u32, second: u32, device: u32) -> Controls {
 }
 
 /// Limit the clock sent to the shader before rounding it to a float.
-fn clock(time: f64) -> f32 { (time % 97.0) as f32 }
+fn clock(time: f64) -> f32 {
+    (time % 97.0) as f32
+}
 
 /// The equation shows the selected waves while the surface eases toward
 /// them. Only a changing CPU grain count needs a periodic announcement.
@@ -71,7 +78,9 @@ impl Labels {
     fn update(mut self, next: Controls, time: f64) {
         self.equation = next.a != self.selected.a || next.b != self.selected.b;
         self.status = next != self.selected || next.cpu && time - self.last >= 0.5;
-        if self.status { self.last = time; }
+        if self.status {
+            self.last = time;
+        }
         self.selected = next;
     }
 }
@@ -79,7 +88,9 @@ impl Labels {
 impl Wave {
     // The chain rule. The signed factor and the function it multiplies are
     // shared by the equation, the one-core loop and the shader uniforms.
-    fn factor(self) -> f64 { if self.cosine { -self.rate } else { self.rate } }
+    fn factor(self) -> f64 {
+        if self.cosine { -self.rate } else { self.rate }
+    }
 
     fn sample(self, x: f64) -> (f64, f64) {
         let (s, c) = math::sin_cos(self.rate * x);
@@ -94,11 +105,15 @@ impl Wave {
 }
 
 fn scale(out: &mut impl core::fmt::Write, factor: f64) -> core::fmt::Result {
-    if factor < 0.0 { out.write_str("-")?; }
+    if factor < 0.0 {
+        out.write_str("-")?;
+    }
     let n = (factor.abs() * 10.0 + 0.5) as u32;
     if n != 10 {
         write!(out, "{}", n / 10)?;
-        if n % 10 != 0 { write!(out, ".{}", n % 10)?; }
+        if n % 10 != 0 {
+            write!(out, ".{}", n % 10)?;
+        }
         out.write_str(" ")?;
     }
     Ok(())
@@ -139,8 +154,7 @@ fn the_pointer_uses_css_height_on_both_axes() {
 #[test]
 fn the_hill_draws_every_cell_and_uploads_only_live_grains() {
     let canvas = page_cad::canvas(390, 355, 3.0);
-    assert_eq!(drawing(canvas, WIDTH * WIDTH, true),
-        [780.0, 710.0, 6.0, 290400.0, 5280.0, 1048576.0, 1.0]);
+    assert_eq!(drawing(canvas, WIDTH * WIDTH, true), [780.0, 710.0, 6.0, 290400.0, 5280.0, 1048576.0, 1.0]);
     let live = drawing(canvas, 30 * WIDTH, false);
     assert_eq!(&live[5..], &[30720.0, 0.0]);
 }
@@ -151,12 +165,12 @@ fn partials_agree_with_the_surface() {
         for second in [false, true] {
             let a = Wave(rate: 3.0, cosine: cosine);
             let b = Wave(rate: 2.0, cosine: second);
-            let h = |x: f64, y: f64| a.sample(x).0 * b.sample(y).0 + 0.2 * (x*x + y*y);
-            let (x,y) = (0.3, -0.4);
-            let (dx,dy) = gradient(a, b, x, y);
+            let h = |x: f64, y: f64| a.sample(x).0 * b.sample(y).0 + 0.2 * (x * x + y * y);
+            let (x, y) = (0.3, -0.4);
+            let (dx, dy) = gradient(a, b, x, y);
             let e = 0.00001;
-            assert!((dx - (h(x+e,y) - h(x-e,y))/(2.0*e)).abs() < 0.000001);
-            assert!((dy - (h(x,y+e) - h(x,y-e))/(2.0*e)).abs() < 0.000001);
+            assert!((dx - (h(x + e, y) - h(x - e, y)) / (2.0 * e)).abs() < 0.000001);
+            assert!((dy - (h(x, y + e) - h(x, y - e)) / (2.0 * e)).abs() < 0.000001);
         }
     }
 }

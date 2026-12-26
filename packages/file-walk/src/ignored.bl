@@ -19,13 +19,13 @@ type Rule(shape: Shape, verdict: Verdict, folders_only: bool)
 #[derive(Debug)]
 type Shape {
     /// The name is this.
-    Name(String)
-    | /// The name ends like this.
-      End(String)
-    | /// The name matches.
-      NameLike(String)
-    | /// The path from the directory of the file on matches.
-      PathLike(String)
+    Name(String) |
+    /// The name ends like this.
+    End(String) |
+    /// The name matches.
+    NameLike(String) |
+    /// The path from the directory of the file on matches.
+    PathLike(String)
 }
 
 impl Rule {
@@ -53,12 +53,15 @@ impl Rule {
         let text = text.strip_prefix('/').unwrap_or(text);
         // What is no pattern matches nothing.
         let pattern = PathPattern::new(text).ok()?;
-        let literal = |text: &str| PathPattern::new(text).is_ok_and(|pattern| pattern.is_literal()) && !text.contains('\\');
+        let literal =
+            |text: &str| PathPattern::new(text).is_ok_and(|pattern| pattern.is_literal()) && !text.contains('\\');
         let shape = if from_here {
             Shape::PathLike(text.to_owned())
         } else if literal(text) {
             Shape::Name(text.to_owned())
-        } else if let Some(end) = text.strip_prefix('*') && literal(end) {
+        } else if let Some(end) = text.strip_prefix('*')
+            && literal(end)
+        {
             Shape::End(end.to_owned())
         } else {
             Shape::NameLike(pattern.as_str().to_owned())
@@ -68,12 +71,13 @@ impl Rule {
 
     fn matches(self, path: &str, name: &str, folder: bool) -> bool {
         let like = |pattern: &str, text: &str| PathPattern::new(pattern).is_ok_and(|pattern| pattern.matches(text));
-        (folder || !self.folders_only) && match self.shape {
-            .Name(text) => name == text,
-            .End(end) => name.ends_with(end.as_str()),
-            .NameLike(pattern) => like(pattern, name),
-            .PathLike(pattern) => like(pattern, path),
-        }
+        (folder || !self.folders_only)
+            && match self.shape {
+                .Name(text) => name == text,
+                .End(end) => name.ends_with(end.as_str()),
+                .NameLike(pattern) => like(pattern, name),
+                .PathLike(pattern) => like(pattern, path),
+            }
     }
 }
 
@@ -119,8 +123,13 @@ impl Levels {
         let own = Set { rules: rules.excluded.iter().filter_map(|line| Rule::read(line)).collect() };
         let from = start.len() + usize::from(!start.ends_with('/'));
         let mut levels = Levels {
-            above: None, from, before: String::new(), sets: [Set::default(), Set::default(), own],
-            repository: false, inside: rules.anywhere, only_named: rules.only_named,
+            above: None,
+            from,
+            before: String::new(),
+            sets: [Set::default(), Set::default(), own],
+            repository: false,
+            inside: rules.anywhere,
+            only_named: rules.only_named,
         };
         let Ok(place) = std::fs::canonicalize(start) else { return levels };
         if rules.ignored {
@@ -134,7 +143,13 @@ impl Levels {
             if repository || sets.iter().any(|set| !set.rules.is_empty()) {
                 let inside = levels.inside || repository;
                 levels = Levels {
-                    above: Some(Arc::new(move levels)), from, before: below + "/", sets, repository, inside, only_named: rules.only_named,
+                    above: Some(Arc::new(move levels)),
+                    from,
+                    before: below + "/",
+                    sets,
+                    repository,
+                    inside,
+                    only_named: rules.only_named,
                 };
             }
         }
@@ -151,7 +166,15 @@ impl Levels {
             return above.clone();
         }
         let from = path.len() + usize::from(path.last() != Some(&b'/'));
-        Arc::new(Levels { above: Some(above.clone()), from, before: String::new(), sets, repository, inside: above.inside || repository, only_named: above.only_named })
+        Arc::new(Levels {
+            above: Some(above.clone()),
+            from,
+            before: String::new(),
+            sets,
+            repository,
+            inside: above.inside || repository,
+            only_named: above.only_named,
+        })
     }
 
     /// Whether the rules leave out what is at `path`. Its name begins at `name`.
@@ -213,7 +236,9 @@ fn sets(folder: &Path, files: Files, rules: &Rules) -> ([Set; 3], bool) {
     let mut git = Set::default();
     // What comes first in a set gives way.
     if let Some(repository) = &repository {
-        if rules.users && let Some(file) = everywhere() {
+        if rules.users
+            && let Some(file) = everywhere()
+        {
             git.rules.append(mut rules_in(&file).rules);
         }
         git.rules.append(mut rules_in(&repository.join("info/exclude")).rules);

@@ -384,7 +384,8 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
     let exposure = .32 + .68 * crest;
     let back = pow(max(dot(u.S, -V), 0.), 3.);
     let thin = crest * crest * (.24 + .76 * crushing) * (1. - .72 * nl);
-    let direct = sunAt(w);
+    let transmission = sunTransmission(w);
+    let direct = sunColor() * transmission;
     let sun = direct * light;
     let through = ambient * .35 + sun * (.08 + .45 * back);
     let body = vec3f(.001, .010, .022) * (1. + 1.4 * nv * nv)
@@ -417,7 +418,11 @@ fn incidentWater(w: vec3f, n: vec3f, view: vec3f, mss: f32, fresnel: f32, covera
     var air = edge(-V.xy) * .93;
     if t > 180. {
         let low = domeColor(vec3f(-V.xy,.074), 2.5);
-        air = mix(air, low, .56 * smoothstep(180., 750., t) * (1. - storm));
+        let reach = smoothstep(180., 750., t) * (1. - storm);
+        air = mix(air, low, .56 * reach);
+        // Spray under a cloud receives less direct light. Retain a sky
+        // contribution and let the foreground mist mask distant shadows.
+        air *= 1. - .60 * reach * (1. - transmission) * (1. - .72 * haze);
     }
     let distant = air + vec3f(.4, .5, .7) * u.flash * .2;
     return vec4f(tone(mix(color, distant, haze)), 1.);

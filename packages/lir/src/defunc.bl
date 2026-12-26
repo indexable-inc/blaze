@@ -24,9 +24,9 @@
 
 use core::alloc::Allocator;
 
+use crate::{GuardedVec, guard_filled, scratch_vec};
 use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::{Alloc, Erased};
-use crate::{GuardedVec, guard_filled, scratch_vec};
 
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, Value, View,
@@ -34,8 +34,7 @@ use crate::{
     simplify::{
         SimplifyError,
         dce::{
-            EmitVal, Incoming, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups,
-            incoming, push_emit_val,
+            EmitVal, Incoming, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, incoming, push_emit_val,
         },
     },
     verify,
@@ -86,31 +85,14 @@ impl<'a> DefuncSite<'a> {
     /// `CallIndirect` callee pointer with [`ClosedDefault::Trap`].
     #[inline]
     pub const fn from_callee_set(call_inst: u32, sig: SigId, candidates: &'a [RefId]) -> Self {
-        Self {
-            call_inst,
-            sig,
-            candidates,
-            tag: None,
-            default_policy: ClosedDefault::Trap,
-        }
+        Self { call_inst, sig, candidates, tag: None, default_policy: ClosedDefault::Trap }
     }
 
     /// Constructs a closed-world defunctionalization site switching directly on an explicit
     /// dense integer closure tag (`0..candidates.len()`).
     #[inline]
-    pub const fn with_tag(
-        call_inst: u32,
-        sig: SigId,
-        candidates: &'a [RefId],
-        tag: Value,
-    ) -> Self {
-        Self {
-            call_inst,
-            sig,
-            candidates,
-            tag: Some(tag),
-            default_policy: ClosedDefault::Trap,
-        }
+    pub const fn with_tag(call_inst: u32, sig: SigId, candidates: &'a [RefId], tag: Value) -> Self {
+        Self { call_inst, sig, candidates, tag: Some(tag), default_policy: ClosedDefault::Trap }
     }
 
     /// Overrides the `Switch` default-arm policy.
@@ -155,19 +137,12 @@ fn at<T: Copy>(slice: &[T], idx: usize, default: T) -> T {
 
 #[inline]
 fn int_cond_word(c: IntCond) -> u32 {
-    IntCond::ALL
-        .iter()
-        .position(|&x| x == c)
-        .and_then(|i| u32::try_from(i).ok())
-        .unwrap_or(0)
+    IntCond::ALL.iter().position(|&x| x == c).and_then(|i| u32::try_from(i).ok()).unwrap_or(0)
 }
 
 #[inline]
 fn is_valid_func_ref(view: &View<'_>, r: RefId) -> bool {
-    view.refs
-        .get(r.index())
-        .and_then(|rec| RefKind::from_word(rec.kind))
-        == Some(RefKind::Func)
+    view.refs.get(r.index()).and_then(|rec| RefKind::from_word(rec.kind)) == Some(RefKind::Func)
 }
 
 /// Defunctionalizes every valid site in `sites` over `view`, returning the verified [`Func`]
@@ -208,13 +183,11 @@ pub fn defunctionalize<A: Allocator + Copy>(
     let mut next = 0u32;
     for b in 0..view.blocks() {
         blk_map.push(next);
-        next = next.checked_add(1).ok_or(SimplifyError::Refused {
-            inst: 0, what: "defunc block count overflow",
-        })?;
+        next = next.checked_add(1).ok_or(SimplifyError::Refused { inst: 0, what: "defunc block count overflow" })?;
         for ci in view.block(Block(u32_of(b))) {
-            let Some(&site) = sites.get(*by_inst.get(ci).ok_or(SimplifyError::Refused {
-                inst: ci, what: "invalid defunc block range",
-            })?) else {
+            let Some(&site) = sites
+                .get(*by_inst.get(ci).ok_or(SimplifyError::Refused { inst: ci, what: "invalid defunc block range" })?)
+            else {
                 continue;
             };
             let Some(plan) = plan_site(&view, site, &mut arm_by_ref, grant) else {
@@ -228,9 +201,7 @@ pub fn defunctionalize<A: Allocator + Copy>(
                 next = next
                     .checked_add(count)
                     .and_then(|n| n.checked_add(1 + u32::from(default)))
-                    .ok_or(SimplifyError::Refused {
-                        inst: ci, what: "defunc dispatch block count overflow",
-                    })?;
+                    .ok_or(SimplifyError::Refused { inst: ci, what: "defunc dispatch block count overflow" })?;
                 stats.sites_defunctionalized = stats.sites_defunctionalized.saturating_add(1);
                 stats.switch_arms_emitted = stats.switch_arms_emitted.saturating_add(count);
             }
@@ -278,9 +249,9 @@ pub fn defunctionalize_auto<A: Allocator + Copy>(
     let index = TraceIndex::new(&view, &calls, to_idx(max_targets.max(1)), grant)?;
     let mut sites = scratch_vec(calls.len(), grant);
     for &(call_inst, sig, fp) in calls.iter() {
-        let candidates = index.targets(fp).ok_or(SimplifyError::Refused {
-            inst: to_idx(call_inst), what: "invalid defunc trace range",
-        })?;
+        let candidates = index
+            .targets(fp)
+            .ok_or(SimplifyError::Refused { inst: to_idx(call_inst), what: "invalid defunc trace range" })?;
         if !candidates.is_empty() {
             // Discovery proves a singleton always matches, so no trap is reachable.
             let policy = if candidates.len() == 1 && default_policy == ClosedDefault::Trap {
@@ -288,10 +259,7 @@ pub fn defunctionalize_auto<A: Allocator + Copy>(
             } else {
                 default_policy
             };
-            sites.push(
-                DefuncSite::from_callee_set(call_inst, sig, candidates)
-                    .with_default_policy(policy),
-            );
+            sites.push(DefuncSite::from_callee_set(call_inst, sig, candidates).with_default_policy(policy));
         }
     }
     let (func, mut stats) = defunctionalize(view, &sites, alloc)?;
@@ -324,12 +292,7 @@ impl<'s> TraceIndex<'s> {
         self.refs.get(self.ranges.get(to_idx(node))?.clone())
     }
 
-    fn new(
-        view: &View<'_>,
-        calls: &[(u32, SigId, u32)],
-        cap: usize,
-        grant: Alloc<'s>,
-    ) -> Result<Self, SimplifyError> {
+    fn new(view: &View<'_>, calls: &[(u32, SigId, u32)], cap: usize, grant: Alloc<'s>) -> Result<Self, SimplifyError> {
         let invalid = || SimplifyError::Refused { inst: 0, what: "invalid defunc trace graph" };
         let mut node = scratch_vec(0, grant);
         let mut ranges = scratch_vec(0, grant);
@@ -358,8 +321,7 @@ impl<'s> TraceIndex<'s> {
         while i < values.len() {
             let v = *values.get(i).ok_or_else(invalid)?;
             let op = view.op(to_idx(v));
-            if op == Op::Param && incoming_index.is_none()
-                && view.block_starts.get(1).is_some_and(|&start| v >= start)
+            if op == Op::Param && incoming_index.is_none() && view.block_starts.get(1).is_some_and(|&start| v >= start)
             {
                 let all = guard_filled(view.blocks(), true, grant);
                 let choices = guard_filled(view.len(), NONE, grant);
@@ -387,8 +349,7 @@ impl<'s> TraceIndex<'s> {
             let end = to_idx(*offsets.get(n.checked_add(1)?)?);
             edges.get(start..end)
         };
-        let order = crate::lto::checked_sccs(values.len(), &offsets, &edges, grant)
-            .ok_or_else(invalid)?;
+        let order = crate::lto::checked_sccs(values.len(), &offsets, &edges, grant).ok_or_else(invalid)?;
         let mut component = guard_filled(values.len(), NONE, grant);
         let mut seen = guard_filled(view.refs.len(), NONE, grant);
         ranges.resize(values.len(), 0..0);
@@ -564,11 +525,7 @@ fn plan_site<'a, 's>(
 }
 
 // Indirect and direct calls have identical extra layouts except for word zero.
-fn make_direct<A: Allocator>(
-    func: &mut Func<A>,
-    inst: usize,
-    candidates: &[RefId],
-) -> Result<(), SimplifyError> {
+fn make_direct<A: Allocator>(func: &mut Func<A>, inst: usize, candidates: &[RefId]) -> Result<(), SimplifyError> {
     let invalid = || SimplifyError::Refused { inst, what: "invalid direct call plan" };
     let [callee] = candidates else { return Err(invalid()) };
     let start = to_idx(*func.data.get(inst).ok_or_else(invalid)?);
@@ -618,14 +575,7 @@ fn emit_batch<A: Allocator + Copy>(
             let invalid = || SimplifyError::Refused { inst: ci, what: "invalid defunc call plan" };
             let split = pending.next_if(|plan| to_idx(plan.site.call_inst) == ci);
             let Some(plan) = split.filter(|p| !p.direct) else {
-                let mapped = copy_remapped_with_fixups(
-                    &view,
-                    ci,
-                    &val_map,
-                    Some(blk_map),
-                    &mut func,
-                    &mut fixups,
-                );
+                let mapped = copy_remapped_with_fixups(&view, ci, &val_map, Some(blk_map), &mut func, &mut fixups);
                 *val_map.get_mut(ci).ok_or_else(invalid)? = mapped;
                 continue;
             };
@@ -645,11 +595,8 @@ fn emit_batch<A: Allocator + Copy>(
             let has_separate_default = site.default_policy != ClosedDefault::LastCandidate;
             let first_arm_blk = u32_of(func.block_starts.len());
             let after_arms = first_arm_blk.saturating_add(u32_of(k_count));
-            let default_blk = if has_separate_default {
-                after_arms
-            } else {
-                first_arm_blk.saturating_add(arm_for(last_tag)?)
-            };
+            let default_blk =
+                if has_separate_default { after_arms } else { first_arm_blk.saturating_add(arm_for(last_tag)?) };
             let merge_blk = after_arms.saturating_add(u32::from(has_separate_default));
             let explicit_tag_ty = site.tag.map(|tag| (tag, view.ty(tag)));
             let ret_ty = Ty(*view.tys.get(ci).ok_or_else(invalid)?);
@@ -680,8 +627,7 @@ fn emit_batch<A: Allocator + Copy>(
                     push_emit_val(&mut func, fp_emit, &mut fixups);
                     func.extra.push(addr_k);
                     let eq_k = push_inst(&mut func, Op::Icmp, Flags::NONE, Ty::I1, cmp_at, loc);
-                    let k_const =
-                        push_inst(&mut func, Op::Iconst, Flags::NONE, Ty::I32, u32_of(k), loc);
+                    let k_const = push_inst(&mut func, Op::Iconst, Flags::NONE, Ty::I32, u32_of(k), loc);
                     let sel_at = u32_of(func.extra.len());
                     func.extra.push(eq_k);
                     func.extra.push(k_const);
@@ -692,11 +638,7 @@ fn emit_batch<A: Allocator + Copy>(
             };
 
             // Emit dense `Op::Switch(scrutinee, default_blk(), cases)` terminating the current block.
-            let explicit_cases = if has_separate_default {
-                tag_count
-            } else {
-                last_tag
-            };
+            let explicit_cases = if has_separate_default { tag_count } else { last_tag };
             let case_words = to_idx(scrutinee_ty.const_words());
             let sw_extra = u32_of(func.extra.len());
             push_emit_val(&mut func, scrutinee_emit, &mut fixups);
@@ -744,14 +686,7 @@ fn emit_batch<A: Allocator + Copy>(
                 ClosedDefault::Trap => {
                     func.block_starts.push(u32_of(func.ops.len()));
                     func.block_kinds.push(BlockKind::Cold.to_byte());
-                    push_inst(
-                        &mut func,
-                        Op::Trap,
-                        Flags::NONE,
-                        Ty::NONE,
-                        DEFUNC_INVALID_TAG_TRAP,
-                        loc,
-                    );
+                    push_inst(&mut func, Op::Trap, Flags::NONE, Ty::NONE, DEFUNC_INVALID_TAG_TRAP, loc);
                 }
                 ClosedDefault::ColdIndirectFallback => {
                     func.block_starts.push(u32_of(func.ops.len()));
@@ -799,9 +734,8 @@ fn emit_batch<A: Allocator + Copy>(
     for plan in plans {
         if plan.direct {
             let inst = to_idx(plan.site.call_inst);
-            let mapped = *val_map.get(inst).ok_or(SimplifyError::Refused {
-                inst, what: "missing defunc call mapping",
-            })?;
+            let mapped =
+                *val_map.get(inst).ok_or(SimplifyError::Refused { inst, what: "missing defunc call mapping" })?;
             make_direct(&mut func, to_idx(mapped), &plan.cands)?;
         }
     }
@@ -813,9 +747,8 @@ mod tests {
     use blaze_own::testing::{Counting, TestHeap};
 
     use super::{
-        Allocator, BlockKind, ClosedDefault, DEFAULT_MAX_AUTO_TARGETS, DEFUNC_INVALID_TAG_TRAP,
-        DefuncSite, Flags, Func, Op, RefId, RefKind, Ty, View, defunctionalize,
-        defunctionalize_auto,
+        Allocator, BlockKind, ClosedDefault, DEFAULT_MAX_AUTO_TARGETS, DEFUNC_INVALID_TAG_TRAP, DefuncSite, Flags,
+        Func, Op, RefId, RefKind, Ty, View, defunctionalize, defunctionalize_auto,
     };
     use crate::tests::must_ok;
     use crate::{
@@ -855,12 +788,7 @@ mod tests {
     /// Builds a void closure body `fn(dst: ptr, x: i64) { *dst = x + delta }`.
     fn build_void_store_callee<A: Allocator + Copy>(delta: u128, alloc: A) -> Func<A> {
         let mut b = Builder::<A, Full>::new_in(64, alloc);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::I64)],
-            &[],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
@@ -957,12 +885,13 @@ mod tests {
         assert_eq!(opt.view().blocks(), orig.view().blocks());
 
         for xv in [0u128, 1, 17, 1000] {
-            let before =
-                must_ok(eval::run_calls_in(orig.view(), CALLER_ID, &[Val::Int(xv)], FUEL, &prog, alloc));
-            let after =
-                must_ok(eval::run_calls_in(opt.view(), CALLER_ID, &[Val::Int(xv)], FUEL, &prog, alloc));
+            let before = must_ok(eval::run_calls_in(orig.view(), CALLER_ID, &[Val::Int(xv)], FUEL, &prog, alloc));
+            let after = must_ok(eval::run_calls_in(opt.view(), CALLER_ID, &[Val::Int(xv)], FUEL, &prog, alloc));
             assert_eq!(before, after);
-            assert_eq!(after, Outcome::<TestHeap>::Returned([Val::Int(xv * 3 + 7)].to_vec_in(blaze_own::testing::TestHeap)));
+            assert_eq!(
+                after,
+                Outcome::<TestHeap>::Returned([Val::Int(xv * 3 + 7)].to_vec_in(blaze_own::testing::TestHeap))
+            );
         }
     }
 
@@ -972,12 +901,7 @@ mod tests {
     fn defunc_k_target_closed_set_emits_dense_switch_with_eval_equivalence() {
         let alloc = TestHeap;
         let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
-        let caller_sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I32), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let caller_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(caller_sig);
 
@@ -995,11 +919,7 @@ mod tests {
         let r1 = b.reference(RefKind::Func, 1);
         let r2 = b.reference(RefKind::Func, 2);
         let r3 = b.reference(RefKind::Func, 3);
-        b.switch(
-            tag,
-            (b3, &[]),
-            &[(0, (b0, &[])), (1, (b1, &[])), (2, (b2, &[]))],
-        );
+        b.switch(tag, (b3, &[]), &[(0, (b0, &[])), (1, (b1, &[])), (2, (b2, &[]))]);
 
         b.begin(b0);
         let f0 = b.func_addr(r0);
@@ -1058,12 +978,9 @@ mod tests {
         for tag_v in [0u128, 1, 2, 3, 99] {
             for xv in [0u128, 4, 25] {
                 let args = [Val::Int(tag_v), Val::Int(xv)];
-                let before =
-                    must_ok(eval::run_calls_in(orig.view(), CALLER_ID, &args, FUEL, &prog, alloc));
-                let after_auto =
-                    must_ok(eval::run_calls_in(opt_auto.view(), CALLER_ID, &args, FUEL, &prog, alloc));
-                let after_last =
-                    must_ok(eval::run_calls_in(opt_last.view(), CALLER_ID, &args, FUEL, &prog, alloc));
+                let before = must_ok(eval::run_calls_in(orig.view(), CALLER_ID, &args, FUEL, &prog, alloc));
+                let after_auto = must_ok(eval::run_calls_in(opt_auto.view(), CALLER_ID, &args, FUEL, &prog, alloc));
+                let after_last = must_ok(eval::run_calls_in(opt_last.view(), CALLER_ID, &args, FUEL, &prog, alloc));
                 assert_eq!(before, after_auto);
                 assert_eq!(before, after_last);
             }
@@ -1127,7 +1044,10 @@ mod tests {
                 &prog,
                 alloc,
             ));
-            assert_eq!(res, Outcome::<TestHeap>::Returned([Val::Int(expected)].to_vec_in(blaze_own::testing::TestHeap)));
+            assert_eq!(
+                res,
+                Outcome::<TestHeap>::Returned([Val::Int(expected)].to_vec_in(blaze_own::testing::TestHeap))
+            );
         }
         // Out-of-range tag `3` MUST trap deterministically with `DEFUNC_INVALID_TAG_TRAP`.
         let trapped = must_ok(eval::run_calls_in(
@@ -1142,8 +1062,7 @@ mod tests {
 
         // Two tags share one call arm without renumbering the third tag.
         let dispatch = |candidates: &[RefId], policy| {
-            let site = DefuncSite::with_tag(call_v.0, callee_sig, candidates, tag)
-                .with_default_policy(policy);
+            let site = DefuncSite::with_tag(call_v.0, callee_sig, candidates, tag).with_default_policy(policy);
             must_ok(defunctionalize(orig.view(), &[site], alloc)).0
         };
         let run = |func: &Func<TestHeap>, t| {
@@ -1176,12 +1095,7 @@ mod tests {
     fn defunc_batches_two_splits_and_a_direct_call_in_one_block() {
         let alloc = TestHeap;
         let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
-        let caller = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I1), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let caller = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(caller);
         let entry = b.create_block(BlockKind::Normal);
@@ -1213,9 +1127,8 @@ mod tests {
         };
         for cond in [0u128, 1] {
             let args = [Val::Int(cond), Val::Int(7)];
-            let run = |func: &Func<TestHeap>| {
-                must_ok(eval::run_calls_in(func.view(), CALLER_ID, &args, FUEL, &prog, alloc))
-            };
+            let run =
+                |func: &Func<TestHeap>| must_ok(eval::run_calls_in(func.view(), CALLER_ID, &args, FUEL, &prog, alloc));
             assert_eq!(run(&orig), run(&opt));
         }
         let (limited, _) = must_ok(defunctionalize_auto(orig.view(), 1, ClosedDefault::Trap, alloc));
@@ -1249,10 +1162,8 @@ mod tests {
         let orig = must_ok(b.finish_checked());
         assert!(result.0 < first.0 && first.0 < one.0);
         let cands = [r0, r1];
-        let sites = [
-            DefuncSite::with_tag(result.0, sig, &cands, one),
-            DefuncSite::with_tag(first.0, sig, &cands, zero),
-        ];
+        let sites =
+            [DefuncSite::with_tag(result.0, sig, &cands, one), DefuncSite::with_tag(first.0, sig, &cands, zero)];
         let (opt, stats) = must_ok(defunctionalize(orig.view(), &sites, alloc));
         assert_eq!(stats.sites_defunctionalized, 2);
         let prog = ClosureProg {
@@ -1286,18 +1197,9 @@ mod tests {
         let counting = Counting::new(TestHeap);
         {
             let mut b = Builder::<&Counting<TestHeap>, Full>::new_in(64, &counting);
-            let caller_sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I1), Param::of(Ty::I64)],
-                &[Param::of(Ty::I64)],
-            );
-            let callee_sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::PTR), Param::of(Ty::I64)],
-                &[],
-            );
+            let caller_sig =
+                b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[]);
             b.set_signature(caller_sig);
             let slot = b.slot(8, 3, crate::func::SlotKind::Temp);
             let entry = b.create_block(BlockKind::Normal);
@@ -1325,12 +1227,8 @@ mod tests {
                 ],
             };
 
-            let (opt, stats) = must_ok(defunctionalize_auto(
-                orig.view(),
-                DEFAULT_MAX_AUTO_TARGETS,
-                ClosedDefault::Trap,
-                &counting,
-            ));
+            let (opt, stats) =
+                must_ok(defunctionalize_auto(orig.view(), DEFAULT_MAX_AUTO_TARGETS, ClosedDefault::Trap, &counting));
             assert_eq!(stats.sites_defunctionalized, 1);
             assert_eq!(count_op(opt.view(), Op::CallIndirect), 0);
             assert_eq!(count_op(opt.view(), Op::Call), 2);
@@ -1338,10 +1236,8 @@ mod tests {
             for c in [0u128, 1] {
                 for xv in [0u128, 5, 100] {
                     let args = [Val::Int(c), Val::Int(xv)];
-                    let before =
-                        must_ok(eval::run_calls_in(orig.view(), CALLER_ID, &args, FUEL, &prog, &counting));
-                    let after =
-                        must_ok(eval::run_calls_in(opt.view(), CALLER_ID, &args, FUEL, &prog, &counting));
+                    let before = must_ok(eval::run_calls_in(orig.view(), CALLER_ID, &args, FUEL, &prog, &counting));
+                    let after = must_ok(eval::run_calls_in(opt.view(), CALLER_ID, &args, FUEL, &prog, &counting));
                     assert!(before == after);
                 }
             }

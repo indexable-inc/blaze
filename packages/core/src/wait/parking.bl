@@ -494,10 +494,9 @@ mod theorems {
     use blaze_sim::{Broke, Config, Tape, check, control};
 
     use super::{
-        AtomicU32, Clock, Deadline, Duration, EMPTY, Ended, Futex, Ordering, PARKED, ParkPlant,
-        Shared, Shown, Step, Still, Timed, WaitError, Waited, Woke, a_park_is_ready_exactly_for_a_token,
-        a_park_keeps_its_deadline, a_park_left_alone_returns_or_sleeps, answers, keeps,
-        no_unpark_is_lost, park, parks, settles, threads, unpark,
+        AtomicU32, Clock, Deadline, Duration, EMPTY, Ended, Futex, Ordering, PARKED, ParkPlant, Shared, Shown, Step,
+        Still, Timed, WaitError, Waited, Woke, a_park_is_ready_exactly_for_a_token, a_park_keeps_its_deadline,
+        a_park_left_alone_returns_or_sleeps, answers, keeps, no_unpark_is_lost, park, parks, settles, threads, unpark,
     };
 
     fn ns(n: u64) -> Duration {
@@ -555,8 +554,7 @@ mod theorems {
             (Ended::Done(Ok(Waited::Ready(()))), Ended::Done(())) => tape.reached("a park that took the token"),
             (Ended::Done(Ok(Waited::Deadline)), Ended::Done(())) => tape.reached("a park that left at its deadline"),
             (Ended::Asleep, _) => tape.reached("a park asleep when the schedule ended"),
-            (Ended::Running | Ended::Done(Err(_)), _)
-            | (Ended::Done(Ok(_)), Ended::Running | Ended::Asleep) => {}
+            (Ended::Running | Ended::Done(Err(_)), _) | (Ended::Done(Ok(_)), Ended::Running | Ended::Asleep) => {}
         }
         match parks(plant, &schedule, now, deadline) {
             true => Ok(()),
@@ -590,8 +588,7 @@ mod theorems {
                     tape.reached("a park that left at its deadline");
                 }
                 (Ended::Asleep, _) => tape.reached("a park asleep when the schedule ended"),
-                (Ended::Running | Ended::Done(Err(_)), _)
-                | (Ended::Done(Ok(_)), Ended::Running | Ended::Asleep) => {}
+                (Ended::Running | Ended::Done(Err(_)), _) | (Ended::Done(Ok(_)), Ended::Running | Ended::Asleep) => {}
             }
             match no_unpark_is_lost(schedule.clone(), now, deadline) {
                 true => Ok(()),
@@ -637,7 +634,10 @@ mod theorems {
         assert!(matches!((parked, unparked, last), (Ended::Asleep, Ended::Done(()), PARKED)));
         assert!(!parks(ParkPlant::CheckThenStore, &schedule, ns(0), None));
         let (parked, unparked, last) = ran(ParkPlant::None, &schedule, ns(0), None);
-        assert!(matches!((parked, unparked, last), (Ended::Done(Ok(Waited::Ready(()))), Ended::Running, EMPTY)), "{last:#x}");
+        assert!(
+            matches!((parked, unparked, last), (Ended::Done(Ok(Waited::Ready(()))), Ended::Running, EMPTY)),
+            "{last:#x}"
+        );
         assert!(parks(ParkPlant::None, &schedule, ns(0), None));
     }
 

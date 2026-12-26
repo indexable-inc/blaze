@@ -28,9 +28,7 @@ impl RemoteProvider {
     /// Placeholder hint shown when the user's query is empty or too short to fire a request.
     pub const fn hint(self) -> &'static str {
         match self {
-            Self::GitHubRepo { .. } => {
-                "Search GitHub repos (e.g. ripgrep, BurntSushi/ripgrep)..."
-            }
+            Self::GitHubRepo { .. } => "Search GitHub repos (e.g. ripgrep, BurntSushi/ripgrep)...",
             Self::CratesIo => "Search crates.io packages (e.g. serde, tokio)...",
             Self::NpmRegistry => "Search npm packages (e.g. zod, typescript)...",
             Self::Homebrew => "Search Homebrew formulae (e.g. ripgrep, jq)...",
@@ -113,9 +111,7 @@ impl fmt::Debug for RemoteEndpoint<'_> {
 
 impl PartialEq for RemoteEndpoint<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.url == other.url
-            && self.gh_api_path == other.gh_api_path
-            && self.cache_key == other.cache_key
+        self.url == other.url && self.gh_api_path == other.gh_api_path && self.cache_key == other.cache_key
     }
 }
 
@@ -239,14 +235,10 @@ const _: () = assert!(core::mem::size_of::<Token<'static>>() == 24);
 
 /// Inspect `line_before_cursor` and return a [`RemoteContext`] if the cursor is positioned on a
 /// remote package or repository argument.
-pub fn detect_remote_context<'a>(
-    line_before_cursor: &str,
-    alloc: Alloc<'a>,
-) -> Option<RemoteContext<'a>> {
+pub fn detect_remote_context<'a>(line_before_cursor: &str, alloc: Alloc<'a>) -> Option<RemoteContext<'a>> {
     let mut tokens = LinearGuard::new(Vec::<Token<'_>>::new(), |tokens| tokens.drop_with(alloc));
-    let trailing_ws = scan_command_words(line_before_cursor, |start, raw| {
-        with alloc = alloc { tokens.push(Token { raw, start }) }
-    })?;
+    let trailing_ws =
+        scan_command_words(line_before_cursor, |start, raw| with alloc = alloc { tokens.push(Token { raw, start }) })?;
 
     let (active_text, replace_start) = if trailing_ws {
         ("", line_before_cursor.len())
@@ -472,9 +464,7 @@ fn skip_env_and_wrappers(tokens: &[Token<'_>]) -> usize {
                         break;
                     }
                     idx += 1;
-                    if matches!(flag, "-u" | "-C" | "-S" | "--unset" | "--chdir")
-                        && idx < tokens.len()
-                    {
+                    if matches!(flag, "-u" | "-C" | "-S" | "--unset" | "--chdir") && idx < tokens.len() {
                         idx += 1;
                     }
                 }
@@ -538,15 +528,7 @@ fn count_positionals(args: &[Token<'_>], takes_value: impl Fn(&str) -> bool) -> 
 }
 
 fn is_git_global_value_flag(flag: &str) -> bool {
-    matches!(
-        flag,
-        "-C" | "-c"
-            | "--git-dir"
-            | "--work-tree"
-            | "--namespace"
-            | "--super-prefix"
-            | "--config-env"
-    )
+    matches!(flag, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env")
 }
 
 fn is_git_clone_value_flag(flag: &str) -> bool {
@@ -598,9 +580,7 @@ fn detect_git(rest: &[Token<'_>]) -> Option<RemoteProvider> {
     if pos != 0 {
         return None;
     }
-    Some(RemoteProvider::GitHubRepo {
-        insert_git_url: true,
-    })
+    Some(RemoteProvider::GitHubRepo { insert_git_url: true })
 }
 
 fn is_gh_repo_value_flag(flag: &str) -> bool {
@@ -631,9 +611,7 @@ fn detect_gh(rest: &[Token<'_>]) -> Option<RemoteProvider> {
     if pos != 0 {
         return None;
     }
-    Some(RemoteProvider::GitHubRepo {
-        insert_git_url: false,
-    })
+    Some(RemoteProvider::GitHubRepo { insert_git_url: false })
 }
 
 fn is_cargo_value_flag(flag: &str) -> bool {
@@ -696,20 +674,12 @@ fn is_js_pkg_value_flag(flag: &str) -> bool {
     )
 }
 
-fn detect_js_pkg(
-    rest: &[Token<'_>],
-    active_text: &str,
-    yarn_only_add: bool,
-) -> Option<RemoteProvider> {
+fn detect_js_pkg(rest: &[Token<'_>], active_text: &str, yarn_only_add: bool) -> Option<RemoteProvider> {
     if active_text.starts_with("file:") || active_text.starts_with("git+") {
         return None;
     }
     let sub = rest.first()?.raw;
-    let valid_sub = if yarn_only_add {
-        sub == "add"
-    } else {
-        matches!(sub, "install" | "i" | "add")
-    };
+    let valid_sub = if yarn_only_add { sub == "add" } else { matches!(sub, "install" | "i" | "add") };
     if !valid_sub {
         return None;
     }
@@ -730,10 +700,8 @@ fn detect_brew(rest: &[Token<'_>]) -> Option<RemoteProvider> {
     Some(RemoteProvider::Homebrew)
 }
 
-fn detect_blaze<'s>(
-    completed: &[Token<'_>],
-    active_text: &'s str,
-) -> Option<(RemoteProvider, &'s str, usize)> using alloc: Alloc<'_> {
+fn detect_blaze<'s>(completed: &[Token<'_>], active_text: &'s str) -> Option<(RemoteProvider, &'s str, usize)>
+using alloc: Alloc<'_> {
     use crate::blaze_app::{CompleteTarget, resolve_blaze_target};
     use blaze_cli::ValueCompleter;
 
@@ -764,11 +732,7 @@ fn detect_blaze<'s>(
 ///
 /// Returns `None` if `query` (after trimming) is empty or shorter than 2 bytes (except GitHub
 /// `owner/` queries where `owner` is non-empty).
-pub fn build_endpoint<'a>(
-    provider: RemoteProvider,
-    query: &str,
-    alloc: Alloc<'a>,
-) -> Option<RemoteEndpoint<'a>> {
+pub fn build_endpoint<'a>(provider: RemoteProvider, query: &str, alloc: Alloc<'a>) -> Option<RemoteEndpoint<'a>> {
     with alloc = alloc { endpoint(provider, query.trim()) }
 }
 
@@ -868,7 +832,11 @@ pub struct RemoteParseError {
 
 impl core::fmt::Display for RemoteParseError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "the {:?} response is not the JSON it answers: the scan stopped at byte {} of {}", self.provider, self.at, self.len)
+        write!(
+            f,
+            "the {:?} response is not the JSON it answers: the scan stopped at byte {} of {}",
+            self.provider, self.at, self.len
+        )
     }
 }
 
@@ -888,22 +856,21 @@ pub fn parse_response<'a>(
             RemoteProvider::GitHubRepo { insert_git_url } => {
                 scanner.visit_items("items", |sc| parse_github_item(sc, insert_git_url, &mut emit))
             }
-            RemoteProvider::CratesIo => {
-                scanner.visit_items("crates", |sc| parse_crate(sc, &mut emit))
-            }
-            RemoteProvider::NpmRegistry => {
-                scanner.visit_items("objects", |sc| parse_npm_item(sc, &mut emit))
-            }
+            RemoteProvider::CratesIo => scanner.visit_items("crates", |sc| parse_crate(sc, &mut emit)),
+            RemoteProvider::NpmRegistry => scanner.visit_items("objects", |sc| parse_npm_item(sc, &mut emit)),
             RemoteProvider::Homebrew => parse_formula(&mut scanner, &mut emit),
         }
     };
-    if !parsed || scanner.peek_non_ws().is_some() || out.iter().any(|row| {
-        // Names are inserted verbatim as one shell argument. Git clone URLs
-        // are built from the validated name, never copied from the response.
-        row.label.starts_with('-')
-            || row.label.split('/').any(|part| matches!(part, "" | "." | ".."))
-            || !row.label.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '@' | '/'))
-    }) {
+    if !parsed
+        || scanner.peek_non_ws().is_some()
+        || out.iter().any(|row| {
+            // Names are inserted verbatim as one shell argument. Git clone URLs
+            // are built from the validated name, never copied from the response.
+            row.label.starts_with('-')
+                || row.label.split('/').any(|part| matches!(part, "" | "." | ".."))
+                || !row.label.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '@' | '/'))
+        })
+    {
         out.drop_with(alloc);
         return Err(RemoteParseError { provider, at: scanner.pos, len: body.len() });
     }
@@ -961,10 +928,8 @@ fn parse_github_item<'a>(
 }
 
 #[must_use]
-fn parse_crate<'a>(
-    scanner: &mut JsonScanner<'_>,
-    emit: &mut impl FnMut(RemoteCandidate<'a>),
-) -> bool using alloc: Alloc<'a> {
+fn parse_crate<'a>(scanner: &mut JsonScanner<'_>, emit: &mut impl FnMut(RemoteCandidate<'a>)) -> bool
+using alloc: Alloc<'a> {
     let mut row = RemoteCandidate::empty(alloc);
     let mut stable = String::new();
     let mut max_ver = String::new();
@@ -995,10 +960,8 @@ fn parse_crate<'a>(
 }
 
 #[must_use]
-fn parse_npm_item<'a>(
-    scanner: &mut JsonScanner<'_>,
-    emit: &mut impl FnMut(RemoteCandidate<'a>),
-) -> bool using alloc: Alloc<'a> {
+fn parse_npm_item<'a>(scanner: &mut JsonScanner<'_>, emit: &mut impl FnMut(RemoteCandidate<'a>)) -> bool
+using alloc: Alloc<'a> {
     let mut row = RemoteCandidate::empty(alloc);
     let mut version = String::new();
     let ok = scanner.visit_object(|key, sc| match key {
@@ -1035,10 +998,8 @@ fn parse_npm_item<'a>(
 }
 
 #[must_use]
-fn parse_formula<'a>(
-    scanner: &mut JsonScanner<'_>,
-    emit: &mut impl FnMut(RemoteCandidate<'a>),
-) -> bool using alloc: Alloc<'a> {
+fn parse_formula<'a>(scanner: &mut JsonScanner<'_>, emit: &mut impl FnMut(RemoteCandidate<'a>)) -> bool
+using alloc: Alloc<'a> {
     let mut row = RemoteCandidate::empty(alloc);
     let mut stable = String::new();
     let ok = scanner.visit_object(|key, sc| match key {
@@ -1082,16 +1043,8 @@ const _: () = assert!(core::mem::size_of::<JsonScanner<'static>>() == 32);
 
 impl<'b> JsonScanner<'b> {
     fn new(input: &'b [u8]) -> Self {
-        let pos = if input.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            3
-        } else {
-            0
-        };
-        Self {
-            input,
-            pos,
-            depth: 0,
-        }
+        let pos = if input.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
+        Self { input, pos, depth: 0 }
     }
 
     fn skip_ws(&mut self) {
@@ -1128,21 +1081,11 @@ impl<'b> JsonScanner<'b> {
         }
     }
 
-    fn visit_optional_object(
-        &mut self,
-        on_entry: impl FnMut(&str, &mut Self) -> bool,
-    ) -> bool using alloc: Alloc<'_> {
-        if self.peek_non_ws() == Some(b'{') {
-            self.visit_object(on_entry)
-        } else {
-            self.skip_value()
-        }
+    fn visit_optional_object(&mut self, on_entry: impl FnMut(&str, &mut Self) -> bool) -> bool using alloc: Alloc<'_> {
+        if self.peek_non_ws() == Some(b'{') { self.visit_object(on_entry) } else { self.skip_value() }
     }
 
-    fn visit_object(
-        &mut self,
-        mut on_entry: impl FnMut(&str, &mut Self) -> bool,
-    ) -> bool using alloc: Alloc<'_> {
+    fn visit_object(&mut self, mut on_entry: impl FnMut(&str, &mut Self) -> bool) -> bool using alloc: Alloc<'_> {
         if self.depth >= MAX_JSON_DEPTH || !self.expect_byte(b'{') {
             return false;
         }
@@ -1185,11 +1128,7 @@ impl<'b> JsonScanner<'b> {
         }
     }
 
-    fn visit_items(
-        &mut self,
-        field: &str,
-        mut on_item: impl FnMut(&mut Self) -> bool,
-    ) -> bool using alloc: Alloc<'_> {
+    fn visit_items(&mut self, field: &str, mut on_item: impl FnMut(&mut Self) -> bool) -> bool using alloc: Alloc<'_> {
         // A provider message may omit the results field. If present, it
         // must be one array of objects, never multiple concatenated pages.
         let mut seen = false;
@@ -1280,7 +1219,8 @@ impl<'b> JsonScanner<'b> {
                 for ch in chunk.chars() {
                     text.push(if ch.is_control() { ' ' } else { ch });
                 }
-            }).is_some()
+            })
+            .is_some()
         } else {
             self.skip_value()
         }
@@ -1342,9 +1282,7 @@ impl<'b> JsonScanner<'b> {
                             }
                             self.pos += 2;
                             let low = self.parse_hex4().filter(|low| (0xDC00..=0xDFFF).contains(low))?;
-                            let combined = 0x10000
-                                + ((u32::from(code) - 0xD800) << 10)
-                                + (u32::from(low) - 0xDC00);
+                            let combined = 0x10000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
                             char::from_u32(combined)?
                         } else {
                             char::from_u32(u32::from(code))?
@@ -1525,8 +1463,8 @@ mod tests {
     use blaze_own::{Alloc, DropWith, Erased, FixedString, Inline};
 
     use super::{
-        RemoteCandidate, RemoteParseError, RemoteProvider, build_endpoint, detect_remote_context,
-        format_compact_count, parse_response,
+        RemoteCandidate, RemoteParseError, RemoteProvider, build_endpoint, detect_remote_context, format_compact_count,
+        parse_response,
     };
     use crate::test_support::{must_ok, must_some};
 
@@ -1540,23 +1478,13 @@ mod tests {
     fn detect_git_clone_contexts() {
         with_test_alloc(|alloc| {
             let ctx = must_some(detect_remote_context("git clone ", alloc));
-            assert_eq!(
-                ctx.provider,
-                RemoteProvider::GitHubRepo {
-                    insert_git_url: true
-                }
-            );
+            assert_eq!(ctx.provider, RemoteProvider::GitHubRepo { insert_git_url: true });
             assert_eq!(ctx.query.as_str(), "");
             assert_eq!(ctx.replace_start, 10);
             assert!(!ctx.hint.is_empty());
 
             let ctx = must_some(detect_remote_context("git clone rip", alloc));
-            assert_eq!(
-                ctx.provider,
-                RemoteProvider::GitHubRepo {
-                    insert_git_url: true
-                }
-            );
+            assert_eq!(ctx.provider, RemoteProvider::GitHubRepo { insert_git_url: true });
             assert_eq!(ctx.query.as_str(), "rip");
             assert_eq!(ctx.replace_start, 10);
 
@@ -1564,10 +1492,8 @@ mod tests {
             assert_eq!(ctx.query.as_str(), "rip");
             assert_eq!(ctx.replace_start, 20);
 
-            let ctx = must_some(detect_remote_context(
-                "git clone --recursive -b main --single-branch tokio-rs/",
-                alloc,
-            ));
+            let ctx =
+                must_some(detect_remote_context("git clone --recursive -b main --single-branch tokio-rs/", alloc));
             assert_eq!(ctx.query.as_str(), "tokio-rs/");
             assert_eq!(ctx.replace_start, 46);
 
@@ -1581,10 +1507,7 @@ mod tests {
             assert!(detect_remote_context("git clone -b ma", alloc).is_none());
 
             // Second positional arg (destination directory) must NOT trigger.
-            assert!(
-                detect_remote_context("git clone https://github.com/a/b.git dest_dir", alloc)
-                    .is_none()
-            );
+            assert!(detect_remote_context("git clone https://github.com/a/b.git dest_dir", alloc).is_none());
             assert!(detect_remote_context("git clone rip dest_dir", alloc).is_none());
 
             // Local paths, explicit URLs, and flags must NOT trigger.
@@ -1610,15 +1533,24 @@ mod tests {
     fn redirects_do_not_consume_remote_arguments_or_offer_remote_destinations() {
         with_test_alloc(|alloc| {
             for line in [
-                "npm install >", "npm install >> ", "npm install <in", "npm install 2> err",
-                "npm install&>>log", "npm install &> 'two words", "npm install 2>&1",
-                "npm install >|out", "npm install >file\\ name",
+                "npm install >",
+                "npm install >> ",
+                "npm install <in",
+                "npm install 2> err",
+                "npm install&>>log",
+                "npm install &> 'two words",
+                "npm install 2>&1",
+                "npm install >|out",
+                "npm install >file\\ name",
             ] {
                 assert!(detect_remote_context(line, alloc).is_none(), "{line}");
             }
             for line in [
-                "git clone>out rip", "git clone 2>> 'two words' rip", "git clone 2>&1 rip",
-                "echo α | <in git clone &>out rip", "git clone --depth 2>err 1 rip",
+                "git clone>out rip",
+                "git clone 2>> 'two words' rip",
+                "git clone 2>&1 rip",
+                "echo α | <in git clone &>out rip",
+                "git clone --depth 2>err 1 rip",
             ] {
                 let ctx = must_some(detect_remote_context(line, alloc));
                 assert_eq!(ctx.query.as_str(), "rip");
@@ -1635,41 +1567,21 @@ mod tests {
         with_test_alloc(|alloc| {
             let line = "echo 'a | b' && FOO=bar sudo env BAR=1 time git clone rip";
             let ctx = must_some(detect_remote_context(line, alloc));
-            assert_eq!(
-                ctx.provider,
-                RemoteProvider::GitHubRepo {
-                    insert_git_url: true
-                }
-            );
+            assert_eq!(ctx.provider, RemoteProvider::GitHubRepo { insert_git_url: true });
             assert_eq!(ctx.query.as_str(), "rip");
             assert_eq!(&line[ctx.replace_start..], "rip");
 
             let ctx = must_some(detect_remote_context("gh repo clone ", alloc));
-            assert_eq!(
-                ctx.provider,
-                RemoteProvider::GitHubRepo {
-                    insert_git_url: false
-                }
-            );
+            assert_eq!(ctx.provider, RemoteProvider::GitHubRepo { insert_git_url: false });
             assert_eq!(ctx.query.as_str(), "");
             assert_eq!(ctx.replace_start, 14);
 
             let ctx = must_some(detect_remote_context("gh repo view BurntSushi/rip", alloc));
-            assert_eq!(
-                ctx.provider,
-                RemoteProvider::GitHubRepo {
-                    insert_git_url: false
-                }
-            );
+            assert_eq!(ctx.provider, RemoteProvider::GitHubRepo { insert_git_url: false });
             assert_eq!(ctx.query.as_str(), "BurntSushi/rip");
 
             let ctx = must_some(detect_remote_context("gh repo fork tok", alloc));
-            assert_eq!(
-                ctx.provider,
-                RemoteProvider::GitHubRepo {
-                    insert_git_url: false
-                }
-            );
+            assert_eq!(ctx.provider, RemoteProvider::GitHubRepo { insert_git_url: false });
             assert_eq!(ctx.query.as_str(), "tok");
             assert!(detect_remote_context("gh repo clone a/b local_dir", alloc).is_none());
 
@@ -1694,15 +1606,8 @@ mod tests {
             assert_eq!(ctx.replace_start, 8);
 
             for cmd in [
-                "npm install react",
-                "npm i -D typ",
-                "npm add vit",
-                "bun install @types/no",
-                "bun i hono",
-                "pnpm add esbuild",
-                "pnpm install astro",
-                "pnpm i solid",
-                "yarn add drizzle",
+                "npm install react", "npm i -D typ", "npm add vit", "bun install @types/no", "bun i hono",
+                "pnpm add esbuild", "pnpm install astro", "pnpm i solid", "yarn add drizzle",
             ] {
                 let Some(ctx) = detect_remote_context(cmd, alloc) else {
                     panic!("expected a remote context for {cmd}");
@@ -1724,101 +1629,40 @@ mod tests {
     #[test]
     fn build_endpoints_and_percent_encoding() {
         with_test_alloc(|alloc| {
-            assert!(
-                build_endpoint(
-                    RemoteProvider::GitHubRepo {
-                        insert_git_url: true
-                    },
-                    "",
-                    alloc
-                )
-                .is_none()
-            );
-            assert!(
-                build_endpoint(
-                    RemoteProvider::GitHubRepo {
-                        insert_git_url: true
-                    },
-                    "a",
-                    alloc
-                )
-                .is_none()
-            );
-            assert!(
-                build_endpoint(
-                    RemoteProvider::GitHubRepo {
-                        insert_git_url: true
-                    },
-                    "/foo",
-                    alloc
-                )
-                .is_none()
-            );
+            assert!(build_endpoint(RemoteProvider::GitHubRepo { insert_git_url: true }, "", alloc).is_none());
+            assert!(build_endpoint(RemoteProvider::GitHubRepo { insert_git_url: true }, "a", alloc).is_none());
+            assert!(build_endpoint(RemoteProvider::GitHubRepo { insert_git_url: true }, "/foo", alloc).is_none());
             assert!(build_endpoint(RemoteProvider::CratesIo, "s", alloc).is_none());
 
-            let ep = must_some(build_endpoint(
-                RemoteProvider::GitHubRepo {
-                    insert_git_url: true,
-                },
-                "ripgrep",
-                alloc,
-            ));
-            assert_eq!(
-                ep.gh_api_path.as_deref(),
-                Some("search/repositories?q=ripgrep&sort=stars&per_page=10")
-            );
-            assert_eq!(
-                ep.url.as_str(),
-                "https://api.github.com/search/repositories?q=ripgrep&sort=stars&per_page=10"
-            );
+            let ep = must_some(build_endpoint(RemoteProvider::GitHubRepo { insert_git_url: true }, "ripgrep", alloc));
+            assert_eq!(ep.gh_api_path.as_deref(), Some("search/repositories?q=ripgrep&sort=stars&per_page=10"));
+            assert_eq!(ep.url.as_str(), "https://api.github.com/search/repositories?q=ripgrep&sort=stars&per_page=10");
 
-            let ep = must_some(build_endpoint(
-                RemoteProvider::GitHubRepo {
-                    insert_git_url: false,
-                },
-                "tokio-rs/",
-                alloc,
-            ));
-            assert_eq!(
-                ep.gh_api_path.as_deref(),
-                Some("search/repositories?q=user:tokio-rs&sort=stars&per_page=10")
-            );
+            let ep =
+                must_some(build_endpoint(RemoteProvider::GitHubRepo { insert_git_url: false }, "tokio-rs/", alloc));
+            assert_eq!(ep.gh_api_path.as_deref(), Some("search/repositories?q=user:tokio-rs&sort=stars&per_page=10"));
             assert_eq!(
                 ep.url.as_str(),
                 "https://api.github.com/search/repositories?q=user:tokio-rs&sort=stars&per_page=10"
             );
 
-            let ep = must_some(build_endpoint(
-                RemoteProvider::GitHubRepo {
-                    insert_git_url: true,
-                },
-                "BurntSushi/rip",
-                alloc,
-            ));
+            let ep =
+                must_some(build_endpoint(RemoteProvider::GitHubRepo { insert_git_url: true }, "BurntSushi/rip", alloc));
             assert_eq!(
                 ep.gh_api_path.as_deref(),
                 Some("search/repositories?q=rip+user:BurntSushi&sort=stars&per_page=10")
             );
 
             let ep = must_some(build_endpoint(RemoteProvider::CratesIo, "serde json", alloc));
-            assert_eq!(
-                ep.url.as_str(),
-                "https://crates.io/api/v1/crates?q=serde%20json&per_page=10"
-            );
+            assert_eq!(ep.url.as_str(), "https://crates.io/api/v1/crates?q=serde%20json&per_page=10");
             assert!(ep.gh_api_path.is_none());
 
             let ep = must_some(build_endpoint(RemoteProvider::NpmRegistry, "@types/node", alloc));
-            assert_eq!(
-                ep.url.as_str(),
-                "https://registry.npmjs.org/-/v1/search?text=%40types%2Fnode&size=10"
-            );
+            assert_eq!(ep.url.as_str(), "https://registry.npmjs.org/-/v1/search?text=%40types%2Fnode&size=10");
             assert!(ep.gh_api_path.is_none());
 
             let ep = must_some(build_endpoint(RemoteProvider::Homebrew, "café", alloc));
-            assert_eq!(
-                ep.url.as_str(),
-                "https://formulae.brew.sh/api/formula/caf%C3%A9.json"
-            );
+            assert_eq!(ep.url.as_str(), "https://formulae.brew.sh/api/formula/caf%C3%A9.json");
             assert!(ep.gh_api_path.is_none());
         });
     }
@@ -1863,11 +1707,7 @@ mod tests {
                 {"full_name":"overflow","stargazers_count":18446744073709551616},
                 {"full_name":"max","stargazers_count":18446744073709551615}
             ]}"#;
-            let rows = must_ok(parse_response(
-                RemoteProvider::GitHubRepo { insert_git_url: false },
-                body,
-                alloc,
-            ));
+            let rows = must_ok(parse_response(RemoteProvider::GitHubRepo { insert_git_url: false }, body, alloc));
             assert_eq!(rows.len(), 4);
             assert_eq!(rows[1].popularity, 0);
             assert_eq!(rows[2].popularity, 0);
@@ -1887,9 +1727,7 @@ mod tests {
                 {"full_name":"a","owner":{"login":"old","avatar_url":"url"},"owner":{"login":"new"}},
                 {"full_name":"b","owner":{"login":"old","avatar_url":"url"},"owner":null}
             ]}"#;
-            let rows = must_ok(parse_response(
-                RemoteProvider::GitHubRepo { insert_git_url: false }, github, alloc,
-            ));
+            let rows = must_ok(parse_response(RemoteProvider::GitHubRepo { insert_git_url: false }, github, alloc));
             assert_eq!(rows.len(), 2);
             let first = must_some(rows.as_slice().first());
             assert_eq!(first.owner_login.as_deref(), Some("new"));
@@ -1957,25 +1795,13 @@ mod tests {
                 ]
             }"#;
 
-            let git_items = must_ok(parse_response(
-                RemoteProvider::GitHubRepo {
-                    insert_git_url: true,
-                },
-                body,
-                alloc,
-            ));
+            let git_items = must_ok(parse_response(RemoteProvider::GitHubRepo { insert_git_url: true }, body, alloc));
             assert_eq!(git_items.len(), 2);
             assert_eq!(git_items[0].label.as_str(), "BurntSushi/ripgrep");
-            assert_eq!(
-                git_items[0].insert.as_str(),
-                "https://github.com/BurntSushi/ripgrep.git"
-            );
+            assert_eq!(git_items[0].insert.as_str(), "https://github.com/BurntSushi/ripgrep.git");
             assert_eq!(git_items[0].detail.as_str(), "★ 52.4k · Rust");
             assert_eq!(git_items[0].doc.as_str(), "Fast \"grep\" tool ✨ 🦀\\n");
-            assert_eq!(
-                git_items[0].owner_login.as_deref(),
-                Some("BurntSushi")
-            );
+            assert_eq!(git_items[0].owner_login.as_deref(), Some("BurntSushi"));
             assert_eq!(
                 git_items[0].avatar_url.as_deref(),
                 Some("https://avatars.githubusercontent.com/u/456674?v=4&s=64")
@@ -1983,25 +1809,13 @@ mod tests {
             assert_eq!(git_items[0].popularity, 52431);
 
             // URL synthesized from full_name, no language, avatar without '?'.
-            assert_eq!(
-                git_items[1].insert.as_str(),
-                "https://github.com/foo/bar.git"
-            );
+            assert_eq!(git_items[1].insert.as_str(), "https://github.com/foo/bar.git");
             assert_eq!(git_items[1].detail.as_str(), "★ 850");
             assert_eq!(git_items[1].doc.as_str(), "");
-            assert_eq!(
-                git_items[1].avatar_url.as_deref(),
-                Some("https://avatars.githubusercontent.com/u/1?s=64")
-            );
+            assert_eq!(git_items[1].avatar_url.as_deref(), Some("https://avatars.githubusercontent.com/u/1?s=64"));
 
             // gh repo mode inserts owner/repo slug.
-            let gh_items = must_ok(parse_response(
-                RemoteProvider::GitHubRepo {
-                    insert_git_url: false,
-                },
-                body,
-                alloc,
-            ));
+            let gh_items = must_ok(parse_response(RemoteProvider::GitHubRepo { insert_git_url: false }, body, alloc));
             assert_eq!(gh_items[0].insert.as_str(), "BurntSushi/ripgrep");
             assert_eq!(gh_items[1].insert.as_str(), "foo/bar");
             gh_items.drop_with(alloc);
@@ -2036,10 +1850,7 @@ mod tests {
             assert_eq!(crates[0].label.as_str(), "serde");
             assert_eq!(crates[0].insert.as_str(), "serde");
             assert_eq!(crates[0].detail.as_str(), "v1.0.219 · 340M");
-            assert_eq!(
-                crates[0].doc.as_str(),
-                "A generic serialization/deserialization framework"
-            );
+            assert_eq!(crates[0].doc.as_str(), "A generic serialization/deserialization framework");
             assert_eq!(crates[0].popularity, 340_000_000);
             assert_eq!(crates[1].detail.as_str(), "v0.1.0-alpha.1 · 12.4k");
 
@@ -2073,10 +1884,7 @@ mod tests {
             assert_eq!(brew[0].label.as_str(), "ripgrep");
             assert_eq!(brew[0].insert.as_str(), "ripgrep");
             assert_eq!(brew[0].detail.as_str(), "v14.1.1 · brew");
-            assert_eq!(
-                brew[0].doc.as_str(),
-                "Search tool like grep and The Silver Searcher"
-            );
+            assert_eq!(brew[0].doc.as_str(), "Search tool like grep and The Silver Searcher");
 
             // A JSON answer with no candidates (a rate-limit message) is no candidates.
             let empty = must_ok(parse_response(
@@ -2127,11 +1935,17 @@ mod tests {
                 Err(RemoteParseError { provider: RemoteProvider::Homebrew, at: 0, len: html.len() })
             );
             let deep = b"{\"a\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}";
-            assert!(parse_response(RemoteProvider::Homebrew, deep, alloc).map(count).is_err(), "nesting past the bound");
+            assert!(
+                parse_response(RemoteProvider::Homebrew, deep, alloc).map(count).is_err(),
+                "nesting past the bound"
+            );
             // Cut off after one whole candidate: the one read before the cut is not answered.
             let cut = br#"{"crates": [{"name": "serde", "max_version": "1.0.0", "downloads": 1}, {"name": "ser"#;
             let refused = parse_response(RemoteProvider::CratesIo, cut, alloc).map(count);
-            assert!(matches!(refused, Err(RemoteParseError { provider: RemoteProvider::CratesIo, len, .. }) if len == cut.len()), "{refused:?}");
+            assert!(
+                matches!(refused, Err(RemoteParseError { provider: RemoteProvider::CratesIo, len, .. }) if len == cut.len()),
+                "{refused:?}"
+            );
         });
     }
 
@@ -2144,10 +1958,7 @@ mod tests {
                 let Some(ctx) = detect_remote_context(line.as_str(), alloc) else {
                     panic!("expected a remote context for blaze {sub}");
                 };
-                assert_eq!(
-                    ctx.provider,
-                    RemoteProvider::GitHubRepo { insert_git_url: false }
-                );
+                assert_eq!(ctx.provider, RemoteProvider::GitHubRepo { insert_git_url: false });
                 assert_eq!(ctx.query.as_str(), "Burnt");
                 assert_eq!(&line.as_str()[ctx.replace_start..], "Burnt");
             }

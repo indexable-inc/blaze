@@ -379,10 +379,7 @@ fn osc_5522_password_1() {
 // kitty_clipboard_protocol.zig:360 "OSC: 5522: password 2"
 #[test]
 fn osc_5522_password_2() {
-    assert_eq!(
-        clip(b"5522;password=R2hvc3R0eQ==").text(ClipboardText::Password),
-        Some(&b"R2hvc3R0eQ=="[..])
-    );
+    assert_eq!(clip(b"5522;password=R2hvc3R0eQ==").text(ClipboardText::Password), Some(&b"R2hvc3R0eQ=="[..]));
 }
 
 /// The examples: input, payload, and the options set.
@@ -397,11 +394,7 @@ const MIME: &[u8] = b"dGV4dC9wbGFpbg==";
 // kitty_clipboard_protocol.zig:374 "OSC: 5522: example 1"
 #[test]
 fn osc_5522_example_1() {
-    example(
-        b"5522;type=read:status=OK",
-        None,
-        Opts { status: Some(St::Ok), ty: Some(Op::Read), ..Opts::default() },
-    );
+    example(b"5522;type=read:status=OK", None, Opts { status: Some(St::Ok), ty: Some(Op::Read), ..Opts::default() });
 }
 
 // kitty_clipboard_protocol.zig:396 "OSC: 5522: example 2"
@@ -417,11 +410,7 @@ fn osc_5522_example_2() {
 // kitty_clipboard_protocol.zig:418 "OSC: 5522: example 3"
 #[test]
 fn osc_5522_example_3() {
-    example(
-        b"5522;type=read:status=OK",
-        None,
-        Opts { status: Some(St::Ok), ty: Some(Op::Read), ..Opts::default() },
-    );
+    example(b"5522;type=read:status=OK", None, Opts { status: Some(St::Ok), ty: Some(Op::Read), ..Opts::default() });
 }
 
 // kitty_clipboard_protocol.zig:440 "OSC: 5522: example 4"
@@ -482,12 +471,7 @@ fn osc_5522_example_10() {
     example(
         b"5522;type=read:status=OK:password=Qk9CUiBLVVJXQQ==",
         None,
-        Opts {
-            password: Some(b"Qk9CUiBLVVJXQQ=="),
-            status: Some(St::Ok),
-            ty: Some(Op::Read),
-            ..Opts::default()
-        },
+        Opts { password: Some(b"Qk9CUiBLVVJXQQ=="), status: Some(St::Ok), ty: Some(Op::Read), ..Opts::default() },
     );
 }
 
@@ -507,23 +491,14 @@ fn osc_5522_example_12() {
     example(
         b"5522;type=read:mime=dGV4dC9wbGFpbg==:password=Qk9CUiBLVVJXQQ==",
         None,
-        Opts {
-            mime: Some(MIME),
-            password: Some(b"Qk9CUiBLVVJXQQ=="),
-            ty: Some(Op::Read),
-            ..Opts::default()
-        },
+        Opts { mime: Some(MIME), password: Some(b"Qk9CUiBLVVJXQQ=="), ty: Some(Op::Read), ..Opts::default() },
     );
 }
 
 // kitty_clipboard_protocol.zig:638 "OSC: 5522: example 13"
 #[test]
 fn osc_5522_example_13() {
-    example(
-        b"5522;type=read:status=OK",
-        None,
-        Opts { status: Some(St::Ok), ty: Some(Op::Read), ..Opts::default() },
-    );
+    example(b"5522;type=read:status=OK", None, Opts { status: Some(St::Ok), ty: Some(Op::Read), ..Opts::default() });
 }
 
 // kitty_clipboard_protocol.zig:660 "OSC: 5522: example 14"
@@ -539,11 +514,7 @@ fn osc_5522_example_14() {
 // kitty_clipboard_protocol.zig:682 "OSC: 5522: example 15"
 #[test]
 fn osc_5522_example_15() {
-    example(
-        b"5522;type=read:status=OK",
-        None,
-        Opts { status: Some(St::Ok), ty: Some(Op::Read), ..Opts::default() },
-    );
+    example(b"5522;type=read:status=OK", None, Opts { status: Some(St::Ok), ty: Some(Op::Read), ..Opts::default() });
 }
 
 // Beyond ghostty's tests: every status and type name, the identifier alphabet, the terminator,
@@ -564,12 +535,7 @@ fn osc_5522_enum_coverage_and_capture() {
         input.extend_from_slice(s);
         assert_eq!(clip(&input).status(), Some(want));
     }
-    for (s, want) in [
-        (&b"read"[..], Op::Read),
-        (b"walias", Op::Walias),
-        (b"wdata", Op::Wdata),
-        (b"write", Op::Write),
-    ] {
+    for (s, want) in [(&b"read"[..], Op::Read), (b"walias", Op::Walias), (b"wdata", Op::Wdata), (b"write", Op::Write)] {
         let mut input = b"5522;type=".to_vec();
         input.extend_from_slice(s);
         assert_eq!(clip(&input).operation(), Some(want));

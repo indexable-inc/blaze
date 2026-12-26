@@ -113,15 +113,11 @@ impl SimGpuState {
     }
 
     fn find_buf_index(&self, id: GpuBufId) -> Option<usize> {
-        self.buffers
-            .iter()
-            .position(|slot| matches!(slot, Some(s) if s.id == id))
+        self.buffers.iter().position(|slot| matches!(slot, Some(s) if s.id == id))
     }
 
     fn find_accel_index(&self, id: AccelStructId) -> Option<usize> {
-        self.accels
-            .iter()
-            .position(|slot| matches!(slot, Some(s) if s.id == id))
+        self.accels.iter().position(|slot| matches!(slot, Some(s) if s.id == id))
     }
 
     fn kernel_behavior(&self, kernel_id: u128) -> SimKernelBehavior {
@@ -174,17 +170,16 @@ impl SimGpuBackend {
             fuel_per_workgroup: fuel_per_workgroup.max(1),
             ms_per_workgroup: ms_per_workgroup.max(1),
             plant,
-            #[blaze::lock_exception(tried = "claimed", why = "SimGpuBackend shares deterministic simulation state across &self GpuBackend trait methods")]
+            #[blaze::lock_exception(
+                tried = "claimed",
+                why = "SimGpuBackend shares deterministic simulation state across &self GpuBackend trait methods"
+            )]
             state: Lock::new("runtime.gpu.sim_backend", SimGpuState::new()),
         }
     }
 
     /// Registers a deterministic simulated kernel implementation for `kernel_id`.
-    pub fn register_kernel(
-        &self,
-        kernel_id: u128,
-        behavior: SimKernelBehavior,
-    ) -> Result<(), GpuError> {
+    pub fn register_kernel(&self, kernel_id: u128, behavior: SimKernelBehavior) -> Result<(), GpuError> {
         let mut st = self.state.lock();
         for slot in st.kernels.iter_mut() {
             if let Some(existing) = slot.as_mut().filter(|entry| entry.kernel_id == kernel_id) {
@@ -194,17 +189,11 @@ impl SimGpuBackend {
         }
         for slot in st.kernels.iter_mut() {
             if slot.is_none() {
-                *slot = Some(SimKernelEntry {
-                    kernel_id,
-                    behavior,
-                });
+                *slot = Some(SimKernelEntry { kernel_id, behavior });
                 return Ok(());
             }
         }
-        Err(GpuError::BackendTableFull {
-            table: "sim_kernels",
-            capacity: MAX_SIM_KERNELS,
-        })
+        Err(GpuError::BackendTableFull { table: "sim_kernels", capacity: MAX_SIM_KERNELS })
     }
 
     /// Fault-injection switch: causes the next completed dispatch to return
@@ -240,11 +229,7 @@ impl SimGpuBackend {
         if st.reject_next_dispatch {
             st.reject_next_dispatch = false;
             st.total_dispatches = st.total_dispatches.saturating_add(1);
-            return GpuDispatchOutcome {
-                gpu_fuel_used: 0,
-                vram_bytes_ms: 0,
-                status: GpuDispatchStatus::DeviceRejected,
-            };
+            return GpuDispatchOutcome { gpu_fuel_used: 0, vram_bytes_ms: 0, status: GpuDispatchStatus::DeviceRejected };
         }
 
         // Verify every referenced buffer and acceleration structure is currently live.
@@ -272,18 +257,16 @@ impl SimGpuBackend {
         let groups = need.total_workgroups().unwrap_or(1);
         let fuel_per_group = match need.kind {
             GpuDispatchKind::Compute => self.fuel_per_workgroup,
-            GpuDispatchKind::RayQuery => self
-                .fuel_per_workgroup
-                .saturating_add(u64::from(need.max_ray_steps)),
+            GpuDispatchKind::RayQuery => self.fuel_per_workgroup.saturating_add(u64::from(need.max_ray_steps)),
         };
         let required_fuel = groups.saturating_mul(fuel_per_group);
 
         if required_fuel > need.gpu_fuel_budget {
             let gpu_fuel_used = match self.plant {
                 SimGpuPlant::DropFuelBillingOnExhaust => 0,
-                SimGpuPlant::None
-                | SimGpuPlant::LeakVramOnFree
-                | SimGpuPlant::LeakInFlightOnComplete => need.gpu_fuel_budget,
+                SimGpuPlant::None | SimGpuPlant::LeakVramOnFree | SimGpuPlant::LeakInFlightOnComplete => {
+                    need.gpu_fuel_budget
+                }
             };
             let executed_groups = (need.gpu_fuel_budget / fuel_per_group.max(1)).max(1);
             let elapsed_ms = executed_groups.saturating_mul(self.ms_per_workgroup);
@@ -291,11 +274,7 @@ impl SimGpuBackend {
             st.total_dispatches = st.total_dispatches.saturating_add(1);
             st.total_gpu_fuel_used = st.total_gpu_fuel_used.saturating_add(gpu_fuel_used);
             st.total_vram_bytes_ms = st.total_vram_bytes_ms.saturating_add(vram_bytes_ms);
-            return GpuDispatchOutcome {
-                gpu_fuel_used,
-                vram_bytes_ms,
-                status: GpuDispatchStatus::FuelExhausted,
-            };
+            return GpuDispatchOutcome { gpu_fuel_used, vram_bytes_ms, status: GpuDispatchStatus::FuelExhausted };
         }
 
         let behavior = st.kernel_behavior(need.kernel_id);
@@ -315,11 +294,7 @@ impl SimGpuBackend {
         st.total_dispatches = st.total_dispatches.saturating_add(1);
         st.total_gpu_fuel_used = st.total_gpu_fuel_used.saturating_add(gpu_fuel_used);
         st.total_vram_bytes_ms = st.total_vram_bytes_ms.saturating_add(vram_bytes_ms);
-        GpuDispatchOutcome {
-            gpu_fuel_used,
-            vram_bytes_ms,
-            status: GpuDispatchStatus::Completed,
-        }
+        GpuDispatchOutcome { gpu_fuel_used, vram_bytes_ms, status: GpuDispatchStatus::Completed }
     }
 
     fn exec_scale_bias_f32(st: &mut SimGpuState, need: &GpuDispatchNeed) {
@@ -346,8 +321,7 @@ impl SimGpuBackend {
         let (Some(ro_id), Some(rw_id)) = (ro_id, rw_id) else {
             return;
         };
-        let (Some(ro_idx), Some(rw_idx)) = (st.find_buf_index(ro_id), st.find_buf_index(rw_id))
-        else {
+        let (Some(ro_idx), Some(rw_idx)) = (st.find_buf_index(ro_id), st.find_buf_index(rw_id)) else {
             return;
         };
         let (Some(ro), Some(rw)) = (st.buffers[ro_idx], st.buffers[rw_idx]) else {
@@ -371,12 +345,7 @@ impl SimGpuBackend {
         let Some(first_accel) = need.accel_bindings.iter().flatten().next() else {
             return;
         };
-        let Some(rw_binding) = need
-            .bindings
-            .iter()
-            .flatten()
-            .find(|b| b.access == BindingAccess::ReadWrite)
-        else {
+        let Some(rw_binding) = need.bindings.iter().flatten().find(|b| b.access == BindingAccess::ReadWrite) else {
             return;
         };
         let Some(rw_idx) = st.find_buf_index(rw_binding.buf_id) else {
@@ -399,24 +368,13 @@ impl GpuBackend for SimGpuBackend {
         let mut st = self.state.lock();
         let effective_quota = self.vram_quota_bytes.min(max_buffer_bytes);
         let Some(next_vram) = st.vram_bytes.checked_add(byte_len) else {
-            return Err(GpuError::BufferQuotaExceeded {
-                limit: effective_quota,
-                used: st.vram_bytes,
-                asked: byte_len,
-            });
+            return Err(GpuError::BufferQuotaExceeded { limit: effective_quota, used: st.vram_bytes, asked: byte_len });
         };
         if next_vram > effective_quota {
-            return Err(GpuError::BufferQuotaExceeded {
-                limit: effective_quota,
-                used: st.vram_bytes,
-                asked: byte_len,
-            });
+            return Err(GpuError::BufferQuotaExceeded { limit: effective_quota, used: st.vram_bytes, asked: byte_len });
         }
         let Some(free_idx) = st.buffers.iter().position(|s| s.is_none()) else {
-            return Err(GpuError::BackendTableFull {
-                table: "sim_buffers",
-                capacity: MAX_SIM_BUFFERS,
-            });
+            return Err(GpuError::BackendTableFull { table: "sim_buffers", capacity: MAX_SIM_BUFFERS });
         };
 
         let id = GpuBufId(st.next_buf_id);
@@ -434,13 +392,7 @@ impl GpuBackend for SimGpuBackend {
             Ok(_) | Err(_) => (0, 0, false),
         };
 
-        st.buffers[free_idx] = Some(SimBufSlot {
-            id,
-            byte_len,
-            data_offset,
-            data_len,
-            has_backing,
-        });
+        st.buffers[free_idx] = Some(SimBufSlot { id, byte_len, data_offset, data_len, has_backing });
         st.vram_bytes = next_vram;
         st.live_buffers = st.live_buffers.saturating_add(1);
         Ok(id)
@@ -487,9 +439,7 @@ impl GpuBackend for SimGpuBackend {
             });
         }
         if !slot.has_backing {
-            return Err(GpuError::OutOfMemory {
-                asked: slot.byte_len,
-            });
+            return Err(GpuError::OutOfMemory { asked: slot.byte_len });
         }
         let end = slot.data_offset + slot.data_len;
         st.pool[slot.data_offset..end].copy_from_slice(bytes);
@@ -511,9 +461,7 @@ impl GpuBackend for SimGpuBackend {
             });
         }
         if !slot.has_backing {
-            return Err(GpuError::OutOfMemory {
-                asked: slot.byte_len,
-            });
+            return Err(GpuError::OutOfMemory { asked: slot.byte_len });
         }
         let end = slot.data_offset + slot.data_len;
         dst.copy_from_slice(&st.pool[slot.data_offset..end]);
@@ -531,39 +479,22 @@ impl GpuBackend for SimGpuBackend {
         }
         let mut st = self.state.lock();
         if st.find_buf_index(geometry_id).is_none() {
-            return Err(GpuError::UnknownBuffer {
-                buf_id: geometry_id,
-            });
+            return Err(GpuError::UnknownBuffer { buf_id: geometry_id });
         }
         let byte_len = u64::from(primitive_count).saturating_mul(SIM_BVH_BYTES_PER_PRIMITIVE);
         let effective_quota = self.vram_quota_bytes.min(max_buffer_bytes);
         let Some(next_vram) = st.vram_bytes.checked_add(byte_len) else {
-            return Err(GpuError::BufferQuotaExceeded {
-                limit: effective_quota,
-                used: st.vram_bytes,
-                asked: byte_len,
-            });
+            return Err(GpuError::BufferQuotaExceeded { limit: effective_quota, used: st.vram_bytes, asked: byte_len });
         };
         if next_vram > effective_quota {
-            return Err(GpuError::BufferQuotaExceeded {
-                limit: effective_quota,
-                used: st.vram_bytes,
-                asked: byte_len,
-            });
+            return Err(GpuError::BufferQuotaExceeded { limit: effective_quota, used: st.vram_bytes, asked: byte_len });
         }
         let Some(free_idx) = st.accels.iter().position(|s| s.is_none()) else {
-            return Err(GpuError::BackendTableFull {
-                table: "sim_accels",
-                capacity: MAX_SIM_ACCELS,
-            });
+            return Err(GpuError::BackendTableFull { table: "sim_accels", capacity: MAX_SIM_ACCELS });
         };
         let id = AccelStructId(st.next_accel_id);
         st.next_accel_id = st.next_accel_id.saturating_add(1);
-        st.accels[free_idx] = Some(SimAccelSlot {
-            id,
-            primitive_count,
-            byte_len,
-        });
+        st.accels[free_idx] = Some(SimAccelSlot { id, primitive_count, byte_len });
         st.vram_bytes = next_vram;
         st.live_accel_structs = st.live_accel_structs.saturating_add(1);
         Ok((id, byte_len))
@@ -588,10 +519,7 @@ impl GpuBackend for SimGpuBackend {
         need.validate(&self.limits)?;
         let mut st = self.state.lock();
         let Some(free_idx) = st.submissions.iter().position(|s| s.is_none()) else {
-            return Err(GpuError::BackendTableFull {
-                table: "sim_submissions",
-                capacity: MAX_SIM_SUBMISSIONS,
-            });
+            return Err(GpuError::BackendTableFull { table: "sim_submissions", capacity: MAX_SIM_SUBMISSIONS });
         };
         let id = SubmissionId(st.next_sub_id);
         st.next_sub_id = st.next_sub_id.saturating_add(1);
@@ -602,11 +530,7 @@ impl GpuBackend for SimGpuBackend {
 
     fn complete_submission(&self, id: SubmissionId) -> Result<GpuDispatchOutcome, GpuError> {
         let mut st = self.state.lock();
-        let Some(idx) = st
-            .submissions
-            .iter()
-            .position(|s| matches!(s, Some(slot) if slot.id == id))
-        else {
+        let Some(idx) = st.submissions.iter().position(|s| matches!(s, Some(slot) if slot.id == id)) else {
             return Err(GpuError::UnknownSubmission { sub_id: id });
         };
         let Some(slot) = st.submissions[idx].take() else {
@@ -664,10 +588,7 @@ mod tests {
         bias: f32,
     }
 
-    blaze_own::impl_pod!(ScaleBiasUniform {
-        scale: f32,
-        bias: f32,
-    });
+    blaze_own::impl_pod!(ScaleBiasUniform { scale: f32, bias: f32 });
 
     #[repr(C)]
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -677,11 +598,7 @@ mod tests {
         z: f32,
     }
 
-    blaze_own::impl_pod!(Vertex3 {
-        x: f32,
-        y: f32,
-        z: f32,
-    });
+    blaze_own::impl_pod!(Vertex3 { x: f32, y: f32, z: f32 });
 
     const UNIFORM_HASH: u128 = 0xCAFE_BABE_DEAD_BEEF_1234_5678_9ABC_DEF0;
     const KERNEL_SCALE_BIAS: u128 = 0x1001;
@@ -713,17 +630,14 @@ mod tests {
     #[test]
     fn full_safe_gpu_lifecycle_capability_linear_buffers_and_metering() {
         let limits = sample_limits(false);
-        let gpu = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, limits)
-            .expect("host gpu grant");
+        let gpu = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, limits).expect("host gpu grant");
         assert_eq!(gpu.limits(), limits);
 
         let tok: GpuToken = gpu.token();
         assert_eq!(core::mem::size_of_val(&tok), 0);
 
         let backend = SimGpuBackend::with_config(limits, 4096, 100, 2, SimGpuPlant::None);
-        backend
-            .register_kernel(KERNEL_SCALE_BIAS, SimKernelBehavior::ScaleBiasF32)
-            .expect("register kernel");
+        backend.register_kernel(KERNEL_SCALE_BIAS, SimKernelBehavior::ScaleBiasF32).expect("register kernel");
 
         let kernel = verified_scale_kernel();
 
@@ -744,15 +658,11 @@ mod tests {
         assert_eq!(buf_in.elem_size(), 4);
 
         // Bind ro + rw + matching uniform schema.
-        let params = ScaleBiasUniform {
-            scale: 2.5,
-            bias: 1.0,
-        };
+        let params = ScaleBiasUniform { scale: 2.5, bias: 1.0 };
         let mut enc = DispatchEncoder::new(&kernel);
         enc.bind_ro(0, &buf_in).expect("bind_ro");
         enc.bind_rw(1, &mut buf_out).expect("bind_rw");
-        enc.bind_uniform(UNIFORM_HASH, &params)
-            .expect("bind_uniform");
+        enc.bind_uniform(UNIFORM_HASH, &params).expect("bind_uniform");
         assert_eq!(enc.binding_count(), 2);
         assert_eq!(enc.vram_bytes_bound(), 32);
 
@@ -776,9 +686,7 @@ mod tests {
 
         // Download verified Pod output and verify GPU computation results.
         let mut out = [0.0f32; 4];
-        buf_out
-            .download(&gpu, &backend, &mut out)
-            .expect("download");
+        buf_out.download(&gpu, &backend, &mut out).expect("download");
         assert_eq!(out, [3.5, 6.0, 8.5, 11.0]);
 
         // Explicit linear teardown via `free` and `DropWith`.
@@ -823,32 +731,18 @@ mod tests {
 
             fn start(mut self, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
                 match self.need.take() {
-                    Some(request) => Turn::Ask {
-                        request,
-                        next: self,
-                    },
+                    Some(request) => Turn::Ask { request, next: self },
                     None => Turn::Fail(()),
                 }
             }
 
-            fn resume(
-                self,
-                answer: GpuDispatchOutcome,
-                _cx: &mut (),
-            ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+            fn resume(self, answer: GpuDispatchOutcome, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
                 Turn::Done(answer)
             }
         }
 
-        let res = drive(
-            &mut backend,
-            &mut (),
-            OneShotGpuMachine {
-                need: Some(need_ok),
-            },
-            DriveOpts { max_steps: 4 },
-        )
-        .expect("sans-io gpu drive");
+        let res = drive(&mut backend, &mut (), OneShotGpuMachine { need: Some(need_ok) }, DriveOpts { max_steps: 4 })
+            .expect("sans-io gpu drive");
         assert_eq!(res.status, GpuDispatchStatus::Completed);
         assert_eq!(res.gpu_fuel_used, 300); // 3 groups * 100 fuel
         assert_eq!(res.vram_bytes_ms, 64 * 9); // 64 bytes * (3 * 3 ms)
@@ -856,12 +750,8 @@ mod tests {
         // 2. FuelExhausted metering: 10 workgroups need 1000 fuel, budget is 250.
         let mut enc_exhaust = DispatchEncoder::new(&kernel);
         enc_exhaust.bind_ro(0, &buf).expect("bind_ro");
-        let need_exhaust = enc_exhaust
-            .into_need(&gpu, [10, 1, 1], 250)
-            .expect("into_need exhaust");
-        let exhausted = backend
-            .execute_need(need_exhaust)
-            .expect("execute_need exhaust");
+        let need_exhaust = enc_exhaust.into_need(&gpu, [10, 1, 1], 250).expect("into_need exhaust");
+        let exhausted = backend.execute_need(need_exhaust).expect("execute_need exhaust");
         assert_eq!(exhausted.status, GpuDispatchStatus::FuelExhausted);
         assert_eq!(exhausted.gpu_fuel_used, 250);
         assert_eq!(exhausted.vram_bytes_ms, 64 * 6); // floor(250/100)=2 groups * 3ms = 6ms
@@ -912,14 +802,7 @@ mod tests {
                 let _ = b.free(&gpu, &backend);
                 panic!("oversized buffer must be refused");
             }
-            Err(err) => assert_eq!(
-                err,
-                GpuError::BufferQuotaExceeded {
-                    limit: 4096,
-                    used: 0,
-                    asked: 8192,
-                }
-            ),
+            Err(err) => assert_eq!(err, GpuError::BufferQuotaExceeded { limit: 4096, used: 0, asked: 8192 }),
         }
         assert_eq!(backend.live_buffers(), 0);
         assert_eq!(backend.vram_bytes(), 0);
@@ -939,53 +822,34 @@ mod tests {
         };
 
         let mut enc = DispatchEncoder::new(&kernel);
-        let params = ScaleBiasUniform {
-            scale: 1.0,
-            bias: 0.0,
-        };
+        let params = ScaleBiasUniform { scale: 1.0, bias: 0.0 };
         assert_eq!(
             enc.bind_uniform(0xBAD_0000, &params).unwrap_err(),
-            GpuError::UniformSchemaMismatch {
-                expected: UNIFORM_HASH,
-                actual: 0xBAD_0000,
-            }
+            GpuError::UniformSchemaMismatch { expected: UNIFORM_HASH, actual: 0xBAD_0000 }
         );
 
         // 5. Duplicate binding slot rejected (separate encoder so borrow scope ends cleanly).
         {
             let mut dup_enc = DispatchEncoder::new(&kernel);
             dup_enc.bind_ro(0, &buf_a).expect("slot 0 ro");
-            assert_eq!(
-                dup_enc.bind_rw(0, &mut buf_b).unwrap_err(),
-                GpuError::DuplicateBindingSlot { slot: 0 }
-            );
+            assert_eq!(dup_enc.bind_rw(0, &mut buf_b).unwrap_err(), GpuError::DuplicateBindingSlot { slot: 0 });
         }
 
         // 6. Grid exceeding max_workgroups rejected.
         enc.bind_ro(0, &buf_a).expect("slot 0 ro");
         enc.bind_rw(1, &mut buf_b).expect("slot 1 rw");
-        enc.bind_uniform(UNIFORM_HASH, &params)
-            .expect("matching uniform");
+        enc.bind_uniform(UNIFORM_HASH, &params).expect("matching uniform");
         match enc.submit(&gpu, &backend, [65, 1, 1], 1_000) {
             Ok(sub) => {
                 let _ = sub.wait(&gpu, &backend);
                 panic!("oversized grid must be refused");
             }
-            Err(err) => assert_eq!(
-                err,
-                GpuError::GridExceedsLimits {
-                    grid: [65, 1, 1],
-                    max: [64, 32, 8],
-                }
-            ),
+            Err(err) => assert_eq!(err, GpuError::GridExceedsLimits { grid: [65, 1, 1], max: [64, 32, 8] }),
         }
         assert_eq!(backend.in_flight_dma(), 0);
 
         // 7. Limits narrowing cannot widen or grant ray tracing.
-        let wider_rt = GpuLimits {
-            supports_hw_ray_tracing: true,
-            ..limits
-        };
+        let wider_rt = GpuLimits { supports_hw_ray_tracing: true, ..limits };
         assert_eq!(gpu.with_limits(wider_rt).unwrap_err(), GpuError::LimitsWidened);
 
         buf_a.free(&gpu, &backend).expect("free buf_a");
@@ -997,27 +861,21 @@ mod tests {
     fn hardware_ray_tracing_capability_gating_accel_struct_and_ray_query() {
         // 1. Device without hardware RT returns None (zero silent fallback).
         let no_rt_limits = sample_limits(false);
-        let no_rt_gpu =
-            Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, no_rt_limits).expect("gpu");
+        let no_rt_gpu = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, no_rt_limits).expect("gpu");
         assert!(no_rt_gpu.ray_tracing().is_none());
 
         // 2. Device with hardware RT returns Some(GpuRayTracing) (0-byte Copy proof).
         let rt_limits = sample_limits(true);
-        let rt_gpu =
-            Gpu::grant_for_host(Backend::Metal, MemoryKind::Unified, rt_limits).expect("rt gpu");
+        let rt_gpu = Gpu::grant_for_host(Backend::Metal, MemoryKind::Unified, rt_limits).expect("rt gpu");
         let rt: GpuRayTracing = rt_gpu.ray_tracing().expect("hw ray tracing supported");
         assert_eq!(core::mem::size_of_val(&rt), 0);
 
         // Narrowing can turn RT off, never back on.
-        let narrowed = rt_gpu
-            .with_limits(sample_limits(false))
-            .expect("narrowing disables RT");
+        let narrowed = rt_gpu.with_limits(sample_limits(false)).expect("narrowing disables RT");
         assert!(narrowed.ray_tracing().is_none());
 
         let backend = SimGpuBackend::with_config(rt_limits, 4096, 50, 1, SimGpuPlant::None);
-        backend
-            .register_kernel(KERNEL_RAY_PROBE, SimKernelBehavior::RayQueryProbe)
-            .expect("register rt kernel");
+        backend.register_kernel(KERNEL_RAY_PROBE, SimKernelBehavior::RayQueryProbe).expect("register rt kernel");
 
         // Build AccelStruct strictly from &GpuBuf<Vertex3: Pod>.
         let verts = [
@@ -1070,9 +928,7 @@ mod tests {
         // Plain compute dispatch rejects bound AccelStruct.
         let mut bad_enc = DispatchEncoder::new(&rt_kernel);
         bad_enc.bind_rw(0, &mut hit_out).expect("bind rw");
-        bad_enc
-            .bind_accel_struct(rt, 1, &tlas)
-            .expect("bind tlas");
+        bad_enc.bind_accel_struct(rt, 1, &tlas).expect("bind tlas");
         match bad_enc.submit(&rt_gpu, &backend, [2, 1, 1], 5_000) {
             Ok(s) => {
                 let _ = s.wait(&rt_gpu, &backend);
@@ -1084,9 +940,7 @@ mod tests {
         // Ray-query dispatch with max_ray_steps == 0 is refused.
         let mut zero_steps_enc = DispatchEncoder::new(&rt_kernel);
         zero_steps_enc.bind_rw(0, &mut hit_out).expect("bind rw");
-        zero_steps_enc
-            .bind_accel_struct(rt, 1, &tlas)
-            .expect("bind tlas");
+        zero_steps_enc.bind_accel_struct(rt, 1, &tlas).expect("bind tlas");
         match zero_steps_enc.submit_ray_query(&rt_gpu, rt, &backend, [2, 1, 1], 5_000, 0) {
             Ok(s) => {
                 let _ = s.wait(&rt_gpu, &backend);
@@ -1117,9 +971,7 @@ mod tests {
         assert_eq!(outcome.gpu_fuel_used, 4 * (50 + 64));
 
         let mut probe = [0u32; 2];
-        hit_out
-            .download(&rt_gpu, &backend, &mut probe)
-            .expect("download probe");
+        hit_out.download(&rt_gpu, &backend, &mut probe).expect("download probe");
         assert_eq!(probe, [12, 64]);
 
         tlas.free(rt, &backend).expect("free tlas");
@@ -1132,8 +984,7 @@ mod tests {
 
     fn run_gpu_billing_and_vram_dst(plant: SimGpuPlant) -> Result<(), String> {
         let limits = sample_limits(true);
-        let gpu = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, limits)
-            .map_err(|e| format!("grant: {e}"))?;
+        let gpu = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, limits).map_err(|e| format!("grant: {e}"))?;
         let kernel = SafeKernelRef::from_verified(SafeKernelDesc {
             kernel_id: 0x9999,
             safety_cert_digest: [0x5A; 32],
@@ -1147,8 +998,7 @@ mod tests {
             blaze_sim::check(Config::cases(48), |tape| {
                 let fuel_per_wg = tape.int_in(10..=100, "fuel_per_wg");
                 let ms_per_wg = tape.int_in(1..=4, "ms_per_wg");
-                let backend =
-                    SimGpuBackend::with_config(limits, 4096, fuel_per_wg, ms_per_wg, plant);
+                let backend = SimGpuBackend::with_config(limits, 4096, fuel_per_wg, ms_per_wg, plant);
 
                 let mut model_vram: u64 = 0;
                 let mut model_fuel: u64 = 0;
@@ -1200,10 +1050,7 @@ mod tests {
                         assert_eq!(outcome.vram_bytes_ms, 0);
                     } else if required > budget {
                         assert_eq!(outcome.status, GpuDispatchStatus::FuelExhausted);
-                        assert_eq!(
-                            outcome.gpu_fuel_used, budget,
-                            "fuel exhaustion must bill full budget"
-                        );
+                        assert_eq!(outcome.gpu_fuel_used, budget, "fuel exhaustion must bill full budget");
                         model_fuel += budget;
                         model_vram_ms += outcome.vram_bytes_ms;
                     } else {
@@ -1214,11 +1061,7 @@ mod tests {
                     }
 
                     assert_eq!(backend.total_gpu_fuel_used(), model_fuel, "cumulative fuel");
-                    assert_eq!(
-                        backend.total_vram_bytes_ms(),
-                        model_vram_ms,
-                        "cumulative vram_bytes_ms"
-                    );
+                    assert_eq!(backend.total_vram_bytes_ms(), model_vram_ms, "cumulative vram_bytes_ms");
 
                     buf.free(&gpu, &backend).expect("free");
                     model_vram -= bytes;
@@ -1258,67 +1101,32 @@ mod tests {
     fn gpu_error_display() {
         // Every new error variant formats clearly and names its item/bound.
         let new_errors = [
-            GpuError::BufferQuotaExceeded {
-                limit: 1024,
-                used: 512,
-                asked: 1024,
-            },
+            GpuError::BufferQuotaExceeded { limit: 1024, used: 512, asked: 1024 },
             GpuError::ZeroSizedElement,
             GpuError::UnverifiedKernel { kernel_id: 7 },
-            GpuError::InvalidWorkgroupSize {
-                kernel_id: 7,
-                workgroup_size: [0, 1, 1],
-            },
-            GpuError::UniformSchemaMismatch {
-                expected: 1,
-                actual: 2,
-            },
-            GpuError::UniformTooLarge {
-                max: 256,
-                actual: 512,
-            },
+            GpuError::InvalidWorkgroupSize { kernel_id: 7, workgroup_size: [0, 1, 1] },
+            GpuError::UniformSchemaMismatch { expected: 1, actual: 2 },
+            GpuError::UniformTooLarge { max: 256, actual: 512 },
             GpuError::DuplicateUniformBinding,
-            GpuError::MissingUniform {
-                expected_schema_hash: 0xAA,
-            },
+            GpuError::MissingUniform { expected_schema_hash: 0xAA },
             GpuError::DuplicateBindingSlot { slot: 3 },
-            GpuError::BindingSlotOutOfRange {
-                slot: 20,
-                max_slots: 16,
-            },
+            GpuError::BindingSlotOutOfRange { slot: 20, max_slots: 16 },
             GpuError::TooManyBindings { count: 9, max: 8 },
-            GpuError::GridExceedsLimits {
-                grid: [100, 1, 1],
-                max: [64, 32, 8],
-            },
-            GpuError::InvalidFuelBudget {
-                requested: 0,
-                max: 1000,
-            },
+            GpuError::GridExceedsLimits { grid: [100, 1, 1], max: [64, 32, 8] },
+            GpuError::InvalidFuelBudget { requested: 0, max: 1000 },
             GpuError::InvalidLimits,
             GpuError::LimitsWidened,
-            GpuError::UnknownBuffer {
-                buf_id: GpuBufId::from_raw(99),
-            },
-            GpuError::UnknownAccelStruct {
-                accel_id: AccelStructId::from_raw(88),
-            },
-            GpuError::UnknownSubmission {
-                sub_id: SubmissionId::from_raw(77),
-            },
-            GpuError::BackendTableFull {
-                table: "sim_buffers",
-                capacity: 64,
-            },
+            GpuError::UnknownBuffer { buf_id: GpuBufId::from_raw(99) },
+            GpuError::UnknownAccelStruct { accel_id: AccelStructId::from_raw(88) },
+            GpuError::UnknownSubmission { sub_id: SubmissionId::from_raw(77) },
+            GpuError::BackendTableFull { table: "sim_buffers", capacity: 64 },
             GpuError::RayTracingUnsupported,
             GpuError::EmptyGeometry,
             GpuError::InvalidRayStepBound { max_ray_steps: 0 },
             GpuError::MissingAccelStruct,
             GpuError::UnexpectedAccelStructInCompute,
             GpuError::NotUnifiedMemory,
-            GpuError::BufferHostBorrowed {
-                buf_id: GpuBufId::from_raw(55),
-            },
+            GpuError::BufferHostBorrowed { buf_id: GpuBufId::from_raw(55) },
             GpuError::MisalignedUnifiedBuffer { required_align: 8 },
         ];
         for err in new_errors {
@@ -1329,27 +1137,18 @@ mod tests {
     #[test]
     fn unified_memory_proof_and_discrete_refusal() {
         let limits = GpuLimits::DEFAULT;
-        let gpu_unified = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, limits)
-            .expect("unified gpu");
-        let gpu_discrete = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Discrete, limits)
-            .expect("discrete gpu");
+        let gpu_unified = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, limits).expect("unified gpu");
+        let gpu_discrete = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Discrete, limits).expect("discrete gpu");
 
         assert!(gpu_unified.unified_memory().is_ok());
         assert_eq!(gpu_discrete.unified_memory(), Err(GpuError::NotUnifiedMemory));
 
         // Discrete/default SimGpuBackend refuses unified slice borrows loudly (zero fallback).
         let backend = SimGpuBackend::new(limits);
-        let mut buf = GpuBuf::<u32>::alloc_from_slice(&gpu_unified, &backend, &[1, 2, 3, 4])
-            .expect("alloc buf");
+        let mut buf = GpuBuf::<u32>::alloc_from_slice(&gpu_unified, &backend, &[1, 2, 3, 4]).expect("alloc buf");
         for gpu in [&gpu_discrete, &gpu_unified] {
-            assert_eq!(
-                buf.with_unified_slice(gpu, &backend, |_| ()),
-                Err(GpuError::NotUnifiedMemory)
-            );
-            assert_eq!(
-                buf.with_unified_slice_mut(gpu, &backend, |_| ()),
-                Err(GpuError::NotUnifiedMemory)
-            );
+            assert_eq!(buf.with_unified_slice(gpu, &backend, |_| ()), Err(GpuError::NotUnifiedMemory));
+            assert_eq!(buf.with_unified_slice_mut(gpu, &backend, |_| ()), Err(GpuError::NotUnifiedMemory));
         }
         buf.free(&gpu_unified, &backend).expect("free buf");
     }
@@ -1370,16 +1169,11 @@ mod unified_lease_tests {
 
     impl ScopedBackend {
         fn new() -> Self {
-            Self {
-                sim: SimGpuBackend::new(GpuLimits::DEFAULT),
-                words: RefCell::new([0; 2]),
-                window: Cell::new((0, 4)),
-            }
+            Self { sim: SimGpuBackend::new(GpuLimits::DEFAULT), words: RefCell::new([0; 2]), window: Cell::new((0, 4)) }
         }
 
         fn idle(&self, id: GpuBufId) -> Result<(), GpuError> {
-            self.words.try_borrow_mut().map(drop)
-                .map_err(|_| GpuError::BufferHostBorrowed { buf_id: id })
+            self.words.try_borrow_mut().map(drop).map_err(|_| GpuError::BufferHostBorrowed { buf_id: id })
         }
     }
 
@@ -1403,12 +1197,7 @@ mod unified_lease_tests {
             self.sim.read_vram(id, dst)
         }
 
-        fn build_accel_struct(
-            &self,
-            id: GpuBufId,
-            count: u32,
-            max: u64,
-        ) -> Result<(AccelStructId, u64), GpuError> {
+        fn build_accel_struct(&self, id: GpuBufId, count: u32, max: u64) -> Result<(AccelStructId, u64), GpuError> {
             self.idle(id)?;
             self.sim.build_accel_struct(id, count, max)
         }
@@ -1444,15 +1233,9 @@ mod unified_lease_tests {
             self.sim.in_flight_dma()
         }
 
-        fn with_unified_bytes<R>(
-            &self,
-            id: GpuBufId,
-            len: u64,
-            f: impl FnOnce(&[u8]) -> R,
-        ) -> Result<R, GpuError> {
+        fn with_unified_bytes<R>(&self, id: GpuBufId, len: u64, f: impl FnOnce(&[u8]) -> R) -> Result<R, GpuError> {
             assert_eq!(len, 4);
-            let words = self.words.try_borrow()
-                .map_err(|_| GpuError::BufferHostBorrowed { buf_id: id })?;
+            let words = self.words.try_borrow().map_err(|_| GpuError::BufferHostBorrowed { buf_id: id })?;
             let (start, end) = self.window.get();
             Ok(f(&bytes_of_slice(&words[..])[start..end]))
         }
@@ -1464,8 +1247,7 @@ mod unified_lease_tests {
             f: impl FnOnce(&mut [u8]) -> R,
         ) -> Result<R, GpuError> {
             assert_eq!(len, 4);
-            let mut words = self.words.try_borrow_mut()
-                .map_err(|_| GpuError::BufferHostBorrowed { buf_id: id })?;
+            let mut words = self.words.try_borrow_mut().map_err(|_| GpuError::BufferHostBorrowed { buf_id: id })?;
             let (start, end) = self.window.get();
             Ok(f(&mut bytes_of_slice_mut(&mut words[..])[start..end]))
         }
@@ -1484,7 +1266,8 @@ mod unified_lease_tests {
             uniform_schema_hash: 0,
             workgroup_size: [1, 1, 1],
             max_gpu_fuel: 1_000,
-        }).expect("kernel");
+        })
+        .expect("kernel");
         let mut encoder = DispatchEncoder::new(&kernel);
         encoder.bind_ro(0, &buf).expect("bind");
         let need = encoder.into_need(&gpu, [1, 1, 1], 1_000).expect("dispatch");
@@ -1493,16 +1276,10 @@ mod unified_lease_tests {
             let outcome = backend.complete_submission(sub).expect("complete");
             assert_eq!(outcome.status, GpuDispatchStatus::Completed);
         };
-        let discrete = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Discrete, GpuLimits::DEFAULT)
-            .expect("discrete gpu");
-        assert_eq!(
-            buf.with_unified_slice(&discrete, &backend, |_| ()),
-            Err(GpuError::NotUnifiedMemory)
-        );
-        assert_eq!(
-            buf.with_unified_slice_mut(&discrete, &backend, |_| ()),
-            Err(GpuError::NotUnifiedMemory)
-        );
+        let discrete =
+            Gpu::grant_for_host(Backend::Cpu, MemoryKind::Discrete, GpuLimits::DEFAULT).expect("discrete gpu");
+        assert_eq!(buf.with_unified_slice(&discrete, &backend, |_| ()), Err(GpuError::NotUnifiedMemory));
+        assert_eq!(buf.with_unified_slice_mut(&discrete, &backend, |_| ()), Err(GpuError::NotUnifiedMemory));
         buf.with_unified_slice_mut(&gpu, &backend, |words| {
             assert_eq!(backend.submit_need(need), Err(busy));
             assert_eq!(backend.free_vram(id, 4), Err(busy));
@@ -1512,13 +1289,16 @@ mod unified_lease_tests {
         })
         .expect("write");
         dispatch();
-        assert_eq!(buf.with_unified_slice(&gpu, &backend, |words| {
-            assert_eq!(backend.submit_need(need), Err(busy));
-            assert_eq!(backend.free_vram(id, 4), Err(busy));
-            assert_eq!(backend.with_unified_bytes(id, 4, |bytes| bytes.len()), Ok(4));
-            assert_eq!(backend.with_unified_bytes_mut(id, 4, |_| ()), Err(busy));
-            words[0]
-        }), Ok(42));
+        assert_eq!(
+            buf.with_unified_slice(&gpu, &backend, |words| {
+                assert_eq!(backend.submit_need(need), Err(busy));
+                assert_eq!(backend.free_vram(id, 4), Err(busy));
+                assert_eq!(backend.with_unified_bytes(id, 4, |bytes| bytes.len()), Ok(4));
+                assert_eq!(backend.with_unified_bytes_mut(id, 4, |_| ()), Err(busy));
+                words[0]
+            }),
+            Ok(42)
+        );
         dispatch();
         for (window, error) in [
             ((1, 5), GpuError::MisalignedUnifiedBuffer { required_align: 4 }),

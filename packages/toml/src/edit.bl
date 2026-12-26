@@ -53,8 +53,12 @@ impl<B: Allocator> Show for EditError<B> {
             EditWhat::NotATable { kind } => out.str(kind.name()).str(" is not a table"),
             EditWhat::NotAnArray { kind } => out.str(kind.name()).str(" is not an array"),
             EditWhat::IsATable => out.str("the key holds a table; set the keys inside it"),
-            EditWhat::NotEditable { origin } => out.str("a table or array of origin ").debug(origin).str(" has no one place to edit"),
-            EditWhat::Index { index, len } => out.str("index ").int(*index).str(" is past the array's ").int(*len).str(" elements"),
+            EditWhat::NotEditable { origin } => {
+                out.str("a table or array of origin ").debug(origin).str(" has no one place to edit")
+            }
+            EditWhat::Index { index, len } => {
+                out.str("index ").int(*index).str(" is past the array's ").int(*len).str(" elements")
+            }
             EditWhat::Overlap { at } => out.str("it overlaps another edit at byte ").int(*at),
             EditWhat::Value(error) => out.show(error),
             EditWhat::Alloc(error) => out.debug(error),
@@ -144,7 +148,12 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         }
     }
 
-    fn text_of<V: Allocator>(&self, value: &Value<V>, at: usize, scratch: Alloc<'_>) -> Result<cap::String, EditError<B>> {
+    fn text_of<V: Allocator>(
+        &self,
+        value: &Value<V>,
+        at: usize,
+        scratch: Alloc<'_>,
+    ) -> Result<cap::String, EditError<B>> {
         with alloc = scratch {
             let mut text = LinearGuard::new(cap::String::new(), |s| s.drop_with(scratch));
             inline(value, &mut TextSink(&mut text, scratch), &[], self.alloc.clone())
@@ -194,7 +203,12 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
 
     /// `key = value` in `table`: the old value replaced if there is one, else a new entry by
     /// the rule in this module's docs.
-    pub fn set<V: Allocator>(&mut self, table: Item<'_, '_, 'id>, key: &str, value: &Value<V>) -> Result<(), EditError<B>> {
+    pub fn set<V: Allocator>(
+        &mut self,
+        table: Item<'_, '_, 'id>,
+        key: &str,
+        value: &Value<V>,
+    ) -> Result<(), EditError<B>> {
         self.mine(&table)?;
         let span = table.span();
         if !table.is_table() {
@@ -203,7 +217,9 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         if let Some(old) = table.get(key) {
             return match old.origin() {
                 Origin::Value | Origin::Inline => self.replace(old, value),
-                Origin::Header | Origin::Implicit | Origin::Dotted => Err(EditError { at: old.key_span().start, what: EditWhat::IsATable }),
+                Origin::Header | Origin::Implicit | Origin::Dotted => {
+                    Err(EditError { at: old.key_span().start, what: EditWhat::IsATable })
+                }
             };
         }
         let erased = Erased::new(&self.alloc);
@@ -225,7 +241,14 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                         .map_err(|error| EditError { at, what: EditWhat::Value(error) })?;
                     text.push('\n');
                     let header = if table.id == 0 { NONE } else { narrow(span.start) };
-                    Self::splice(&mut self.splices, scratch, at, at, LinearGuard::dismiss(text), Some((written_key, header)))?;
+                    Self::splice(
+                        &mut self.splices,
+                        scratch,
+                        at,
+                        at,
+                        LinearGuard::dismiss(text),
+                        Some((written_key, header)),
+                    )?;
                 }
                 Origin::Inline => {
                     // After the last value written in it: before a trailing comma, a comment or
@@ -233,15 +256,19 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                     // An empty one becomes `{ k = v }`; one holding only comments keeps them intact
                     // by inserting the new entry before the closing `}`.
                     let last = low(table.payload());
-                    let invalid = || EditError::<B> { at: span.start, what: EditWhat::NotEditable { origin: Origin::Inline } };
+                    let invalid =
+                        || EditError::<B> { at: span.start, what: EditWhat::NotEditable { origin: Origin::Inline } };
                     let close = span.end.checked_sub(1).ok_or_else(invalid)?;
-                    let bare = last == 0 && self.doc.text().get(span.start + 1..close).ok_or_else(invalid)?.trim().is_empty();
+                    let bare =
+                        last == 0 && self.doc.text().get(span.start + 1..close).ok_or_else(invalid)?.trim().is_empty();
                     let (at, end, lead, tail) = match last {
                         0 if bare => (span.start, span.end, "{ ", " }"),
                         0 => {
                             let bytes = self.doc.text().as_bytes();
                             let mut before_close = close;
-                            while before_close > span.start + 1 && bytes.get(before_close - 1).copied().is_some_and(blank) {
+                            while before_close > span.start + 1
+                                && bytes.get(before_close - 1).copied().is_some_and(blank)
+                            {
                                 before_close -= 1;
                             }
                             // Claim the closing delimiter so a second first entry overlaps.
@@ -260,7 +287,14 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                     if last == 0 && !bare {
                         text.push_str(self.doc.text().get(at..end).ok_or_else(invalid)?);
                     }
-                    Self::splice(&mut self.splices, scratch, at, end, LinearGuard::dismiss(text), Some((written_key, NONE)))?;
+                    Self::splice(
+                        &mut self.splices,
+                        scratch,
+                        at,
+                        end,
+                        LinearGuard::dismiss(text),
+                        Some((written_key, NONE)),
+                    )?;
                 }
                 origin @ (Origin::Value | Origin::Implicit | Origin::Dotted) => {
                     return Err(EditError { at: span.start, what: EditWhat::NotEditable { origin } });
@@ -277,7 +311,12 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
     }
 
     /// `value` put into `array` before element `index` (at `len`, appended).
-    pub fn insert<V: Allocator>(&mut self, array: Item<'_, '_, 'id>, index: usize, value: &Value<V>) -> Result<(), EditError<B>> {
+    pub fn insert<V: Allocator>(
+        &mut self,
+        array: Item<'_, '_, 'id>,
+        index: usize,
+        value: &Value<V>,
+    ) -> Result<(), EditError<B>> {
         self.mine(&array)?;
         let span = array.span();
         if !array.is_array() {
@@ -448,7 +487,14 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 match alone {
                     true => {
                         text.push_str("{}");
-                        Self::splice(&mut self.splices, scratch, span.start, span.end, LinearGuard::dismiss(text), None)?;
+                        Self::splice(
+                            &mut self.splices,
+                            scratch,
+                            span.start,
+                            span.end,
+                            LinearGuard::dismiss(text),
+                            None,
+                        )?;
                     }
                     false => {
                         // Keep the comment but claim the close so an insertion at `end`
@@ -468,7 +514,8 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
     fn remove_lines(&mut self, item: Item<'_, '_, 'id>) -> Result<(), EditError<B>> {
         let nodes = &self.doc.nodes;
         let bytes = self.doc.text().as_bytes();
-        let invalid = || EditError::<B> { at: item.span().start, what: EditWhat::NotEditable { origin: item.origin() } };
+        let invalid =
+            || EditError::<B> { at: item.span().start, what: EditWhat::NotEditable { origin: item.origin() } };
         let top = item.id;
         let mut at = top;
         let erased = Erased::new(&self.alloc);
@@ -482,21 +529,24 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 match origin {
                     Origin::Header if kind == Kind::Table => {
                         let start = line_start(bytes, span.start).ok_or_else(invalid)?;
-                        ranges.try_push((start, widen(low(row.payload))))
+                        ranges
+                            .try_push((start, widen(low(row.payload))))
                             .map_err(|err| EditError { at: start, what: EditWhat::Alloc(err.why) })?;
                     }
                     // A key/value starts its line (TOML puts each on its own line), after blanks;
                     // its key's first part is where the line's text starts.
                     Origin::Value | Origin::Inline => {
                         let start = line_start(bytes, row.key_span.range().start).ok_or_else(invalid)?;
-                        ranges.try_push((start, line_end(bytes, span.end)))
+                        ranges
+                            .try_push((start, line_end(bytes, span.end)))
                             .map_err(|err| EditError { at: start, what: EditWhat::Alloc(err.why) })?;
                     }
                     Origin::Header | Origin::Implicit | Origin::Dotted => {}
                 }
                 // Headers and key/values sit under tables and arrays of tables made by headers or
                 // keys, never under a value or an inline table.
-                let into = matches!(kind, Kind::Table | Kind::Array) && !matches!(origin, Origin::Value | Origin::Inline);
+                let into =
+                    matches!(kind, Kind::Table | Kind::Array) && !matches!(origin, Origin::Value | Origin::Inline);
                 let first = row.first_child;
                 if into && first != NONE {
                     at = first;
@@ -505,10 +555,9 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 loop {
                     if at == top {
                         // Acquire space for the whole removal before publishing its first splice.
-                        self.splices.try_reserve(ranges.len()).map_err(|error| EditError {
-                            at: item.span().start,
-                            what: EditWhat::Alloc(error),
-                        })?;
+                        self.splices
+                            .try_reserve(ranges.len())
+                            .map_err(|error| EditError { at: item.span().start, what: EditWhat::Alloc(error) })?;
                         ranges.as_mut_slice().sort_unstable();
                         let mut done = 0;
                         for (start, end) in ranges.as_slice() {
@@ -544,10 +593,9 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
             // Sort references so Edit retains every linear text for teardown.
             let mut ordered = LinearGuard::new(Vec::<&Splice>::new(), |v| v.drop_with(scratch));
             for splice in self.splices.as_slice() {
-                ordered.try_push(splice).map_err(|err| EditError {
-                    at: widen(splice.span.start),
-                    what: EditWhat::Alloc(err.why),
-                })?;
+                ordered
+                    .try_push(splice)
+                    .map_err(|err| EditError { at: widen(splice.span.start), what: EditWhat::Alloc(err.why) })?;
             }
             ordered.as_mut_slice().sort_unstable_by_key(|s| (s.span.start, s.seq));
             let mut keys = LinearGuard::new(Vec::new(), |v| v.drop_with(scratch));
@@ -565,10 +613,12 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                     if splice.header != NONE && previous.contains(&widen(splice.header)) {
                         return Err(EditError { at, what: EditWhat::Overlap { at: previous.start } });
                     }
-                    let key = splice.text.as_str().get(splice.key.clone())
+                    let key = splice
+                        .text
+                        .as_str()
+                        .get(splice.key.clone())
                         .ok_or(EditError { at, what: EditWhat::Overlap { at: done } })?;
-                    keys.try_push((at, key))
-                        .map_err(|err| EditError { at, what: EditWhat::Alloc(err.why) })?;
+                    keys.try_push((at, key)).map_err(|err| EditError { at, what: EditWhat::Alloc(err.why) })?;
                 }
                 done = span.end;
                 if !span.is_empty() {

@@ -330,11 +330,14 @@ fn unlisted(mut code: u16, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Resul
     let (left, zeros) = if f.sign_aware_zero_pad() {
         (0, pad)
     } else {
-        (match f.align() {
-            Some(Alignment::Left) => 0,
-            Some(Alignment::Center) => pad / 2,
-            Some(Alignment::Right) | None => pad,
-        }, 0)
+        (
+            match f.align() {
+                Some(Alignment::Left) => 0,
+                Some(Alignment::Center) => pad / 2,
+                Some(Alignment::Right) | None => pad,
+            },
+            0,
+        )
     };
     f.write_str(if f.alternate() { "Unlisted(\n    " } else { "Unlisted(" })?;
     let padding = f.fill();

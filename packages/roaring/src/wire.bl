@@ -1,6 +1,9 @@
 //! The portable format: a header with the upper half and the size of each part, then the parts.
 
-use super::{Bitmap, part::{BITS_BYTES, Bits, MOST_FEW, Part, Run, boxed}};
+use super::{
+    Bitmap,
+    part::{BITS_BYTES, Bits, MOST_FEW, Part, Run, boxed},
+};
 
 /// The first two bytes when some part has runs; the number of parts less one is in the next two.
 const WITH_RUNS: u32 = 12347;
@@ -16,17 +19,17 @@ pub type Fault(pub at: usize, pub what: What)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub type What {
     /// The bytes end too soon.
-    Short
-    | /// They do not begin as the format does.
-      Cookie
-    | /// Numbers, runs or parts are not in order, or overlap.
-      Order
-    | /// A part has not as many numbers as the header says.
-      Count
-    | /// A part does not begin where the header says.
-      Place
-    | /// There is more behind the set.
-      Behind
+    Short |
+    /// They do not begin as the format does.
+    Cookie |
+    /// Numbers, runs or parts are not in order, or overlap.
+    Order |
+    /// A part has not as many numbers as the header says.
+    Count |
+    /// A part does not begin where the header says.
+    Place |
+    /// There is more behind the set.
+    Behind
 }
 
 impl std::fmt::Display for Fault {
@@ -49,7 +52,9 @@ impl std::error::Error for Fault {}
 type Bytes<'a>(all: &'a [u8], at: usize)
 
 impl<'a> Bytes<'a> {
-    fn fault(self, what: What) -> Fault { Fault { at: self.at, what } }
+    fn fault(self, what: What) -> Fault {
+        Fault { at: self.at, what }
+    }
 
     fn take(mut self, long: usize) -> Result<&'a [u8], Fault> {
         let some = self.all.get(self.at..).and_then(|rest| rest.get(..long)).ok_or(self.fault(.Short))?;
@@ -83,10 +88,16 @@ impl<'a> Bytes<'a> {
             return if part.count() == count { Ok(part) } else { Err(Fault { at: start, what: .Count }) };
         }
         if count as usize <= MOST_FEW {
-            let few: Vec<u16> = self.take(2 * count as usize)?.as_chunks().0.iter().map(|two| u16::from_le_bytes(*two)).collect();
-            return if few.array_windows().all(|[a, b]| a < b) { Ok(.Few(few)) } else { Err(Fault { at: start, what: .Order }) };
+            let few: Vec<u16> =
+                self.take(2 * count as usize)?.as_chunks().0.iter().map(|two| u16::from_le_bytes(*two)).collect();
+            return if few.array_windows().all(|[a, b]| a < b) {
+                Ok(.Few(few))
+            } else {
+                Err(Fault { at: start, what: .Order })
+            };
         }
-        let words = boxed(self.take(BITS_BYTES)?.as_chunks().0.iter().map(|eight| u64::from_le_bytes(*eight)).collect());
+        let words =
+            boxed(self.take(BITS_BYTES)?.as_chunks().0.iter().map(|eight| u64::from_le_bytes(*eight)).collect());
         if words.iter().map(|word| word.count_ones()).sum::<u32>() != count {
             return Err(Fault { at: start, what: .Count });
         }
@@ -112,7 +123,8 @@ impl Bitmap {
             return Err(start.fault(.Count));
         }
         let heads = from.take(4 * many)?.as_chunks::<4>().0;
-        let places = if flags.is_none() || many >= FEWEST_WITH_PLACES { from.take(4 * many)?.as_chunks::<4>().0 } else { &[] };
+        let places =
+            if flags.is_none() || many >= FEWEST_WITH_PLACES { from.take(4 * many)?.as_chunks::<4>().0 } else { &[] };
         let mut parts = Vec::<(u16, Part)>::with_capacity(many);
         for (at, [a, b, c, d]) in heads.iter().enumerate() {
             let (high, count) = (u16::from_le_bytes([*a, *b]), u32::from(u16::from_le_bytes([*c, *d])) + 1);
@@ -141,7 +153,12 @@ impl Bitmap {
         if runs {
             out.extend_from_slice(&(WITH_RUNS | (many as u32 - 1) << 16).to_le_bytes());
             for eight in self.parts.chunks(8) {
-                out.push(eight.iter().zip(0..).fold(0, |flags, ((_, part), bit)| flags | u8::from(matches!(part, Part::Runs(_))) << bit));
+                out.push(
+                    eight
+                        .iter()
+                        .zip(0..)
+                        .fold(0, |flags, ((_, part), bit)| flags | u8::from(matches!(part, Part::Runs(_))) << bit),
+                );
             }
         } else {
             out.extend_from_slice(&WITHOUT.to_le_bytes());
@@ -167,12 +184,16 @@ impl Bitmap {
                 #[cfg(target_endian = "little")]
                 .Many(bits) => out.extend_from_slice(own::pod::bytes_of_slice(bits.words.as_slice())),
                 #[cfg(target_endian = "big")]
-                .Few(few) => for low in few {
-                    out.extend_from_slice(&low.to_le_bytes());
+                .Few(few) => {
+                    for low in few {
+                        out.extend_from_slice(&low.to_le_bytes());
+                    }
                 },
                 #[cfg(target_endian = "big")]
-                .Many(bits) => for word in bits.words.iter() {
-                    out.extend_from_slice(&word.to_le_bytes());
+                .Many(bits) => {
+                    for word in bits.words.iter() {
+                        out.extend_from_slice(&word.to_le_bytes());
+                    }
                 },
                 .Runs(runs) => {
                     out.extend_from_slice(&(runs.len() as u16).to_le_bytes());

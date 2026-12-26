@@ -34,8 +34,7 @@
 use alloc::{alloc::Global, boxed::Box};
 use core::{
     cell::UnsafeCell,
-    fmt,
-    hint,
+    fmt, hint,
     ptr::{self, NonNull},
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
@@ -51,8 +50,7 @@ use blaze_core::{
 use blaze_own::{Arc, Vec, VecDeque};
 
 use super::{
-    TaskError,
-    ring,
+    TaskError, ring,
     seat::{Current, Named},
 };
 use crate::cx::{Canceller, Here};
@@ -265,10 +263,7 @@ impl Tally {
         Self::new_with_policy(cancel, super::FailurePolicy::CancelSiblings)
     }
 
-    pub(crate) fn new_with_policy(
-        cancel: Canceller,
-        policy: super::FailurePolicy,
-    ) -> Arc<Tally, Global> {
+    pub(crate) fn new_with_policy(cancel: Canceller, policy: super::FailurePolicy) -> Arc<Tally, Global> {
         Arc::new_in(
             Tally {
                 running: CachePadded(AtomicUsize::new(0)),
@@ -464,7 +459,12 @@ impl<T> Drop for Queued<T> {
 /// `body` may borrow what lives only as long as its scope: the caller makes sure the job has
 /// run or been dropped unrun before that ends (a scope never returns while a task of it is
 /// queued or running: its join waits, and a task past its deadline stops the process).
-pub(crate) unsafe fn job<F, T>(name: &'static str, tally: &Arc<Tally, Global>, start: Start, body: F) -> (Queued<T>, JobPtr)
+pub(crate) unsafe fn job<F, T>(
+    name: &'static str,
+    tally: &Arc<Tally, Global>,
+    start: Start,
+    body: F,
+) -> (Queued<T>, JobPtr)
 where
     F: FnOnce(Here) -> Ran<T> + Send,
     T: Send,
@@ -518,7 +518,15 @@ where
     unsafe { *job.head.out.get() = Some(ran) };
     // SAFETY: a ring is its batch's, which holds this job's handle (and so finishes this task)
     // before the ring drops.
-    unsafe { end_task(job.head.header.ring, header, PoolPlant::None, || job.head.header.claim.finish(), || job.head.tally.ended()) };
+    unsafe {
+        end_task(
+            job.head.header.ring,
+            header,
+            PoolPlant::None,
+            || job.head.header.claim.finish(),
+            || job.head.tally.ended(),
+        )
+    };
 }
 
 /// Drops a claimed job's body unrun and marks it done, with no result.
@@ -532,7 +540,15 @@ unsafe fn discard<F, T>(header: NonNull<Header>) {
     // SAFETY: claimed, so this thread alone touches the body.
     drop(unsafe { (*job.body.get()).take() });
     // SAFETY: as in `run`.
-    unsafe { end_task(job.head.header.ring, header, PoolPlant::None, || job.head.header.claim.finish(), || job.head.tally.ended()) };
+    unsafe {
+        end_task(
+            job.head.header.ring,
+            header,
+            PoolPlant::None,
+            || job.head.header.claim.finish(),
+            || job.head.tally.ended(),
+        )
+    };
 }
 
 /// Gives up one reference to a job.
@@ -1097,12 +1113,9 @@ impl Pool {
     /// and starts its thread if it has none.
     fn notify(&self, near: u32) {
         let shared = self.shared();
-        let (near_first, near_len) = shared
-            .groups
-            .get(usize::try_from(near).unwrap_or(0))
-            .map_or((0, 0), |group| {
-                (usize::try_from(group.first).unwrap_or(0), usize::try_from(group.len).unwrap_or(0))
-            });
+        let (near_first, near_len) = shared.groups.get(usize::try_from(near).unwrap_or(0)).map_or((0, 0), |group| {
+            (usize::try_from(group.first).unwrap_or(0), usize::try_from(group.len).unwrap_or(0))
+        });
         let woken = shared.idle.wake_one_bitmap(
             shared.workers.len(),
             near_first,
@@ -1149,7 +1162,11 @@ impl Pool {
             }
             // The mailbox first, so no two reservers fill one; the reservation's
             // compare-and-swap then publishes it.
-            if worker.mailbox.compare_exchange(ptr::null_mut(), job.0.as_ptr(), Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            if worker
+                .mailbox
+                .compare_exchange(ptr::null_mut(), job.0.as_ptr(), Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+            {
                 continue;
             }
             if shared.idle.reserve(&worker.mark) {
@@ -1546,9 +1563,10 @@ impl Pool {
 
     /// Lock-free check whether any group's injection queue currently holds a task.
     fn any_inject_queued(&self) -> bool {
-        self.shared().groups.iter().any(|group| {
-            group.fg_len.0.load(Ordering::Acquire) != 0 || group.bg_len.0.load(Ordering::Acquire) != 0
-        })
+        self.shared()
+            .groups
+            .iter()
+            .any(|group| group.fg_len.0.load(Ordering::Acquire) != 0 || group.bg_len.0.load(Ordering::Acquire) != 0)
     }
 
     /// Whether any task is visible to worker `at`: the idle protocol's re-check (100% lock-free).
@@ -1557,9 +1575,10 @@ impl Pool {
         let worker = &shared.workers[idx(at)].0;
         worker.pinned_count.load(Ordering::Acquire) != 0
             || shared.workers.iter().any(|it| !it.0.deque.looks_empty())
-            || shared.groups.iter().any(|group| {
-                group.fg_len.0.load(Ordering::Acquire) != 0 || group.bg_len.0.load(Ordering::Acquire) != 0
-            })
+            || shared
+                .groups
+                .iter()
+                .any(|group| group.fg_len.0.load(Ordering::Acquire) != 0 || group.bg_len.0.load(Ordering::Acquire) != 0)
     }
 
     /// Asks every worker to stop once it finds nothing more to run, and wakes them.
@@ -1693,7 +1712,11 @@ impl Drop for Shared {
         for job in left {
             // SAFETY: the queue's reference, taken out of its queue here.
             let head = unsafe { job.0.as_ref() };
-            assert!(!head.claim.by_worker(), "blaze_runtime::task::threads: the pool stopped with task {} never run", head.name);
+            assert!(
+                !head.claim.by_worker(),
+                "blaze_runtime::task::threads: the pool stopped with task {} never run",
+                head.name
+            );
             // SAFETY: the queue's reference, given up once.
             unsafe { (head.release)(job.0) };
         }
@@ -1719,7 +1742,8 @@ mod scale_128_tests {
         assert_eq!(core::mem::offset_of!(Tally, joins) % LINE, 0);
         assert_ne!(core::mem::offset_of!(Tally, owner), core::mem::offset_of!(Tally, joins));
 
-        let pool = Pool::new(&Topology::groups(&[(Class::Foreground, 16); 8]), Monotonic::new(), Plants::NONE, no_threads);
+        let pool =
+            Pool::new(&Topology::groups(&[(Class::Foreground, 16); 8]), Monotonic::new(), Plants::NONE, no_threads);
         assert_eq!(pool.workers(), 128);
         assert_eq!(pool.groups(), 8);
 
@@ -1761,7 +1785,11 @@ mod scale_128_tests {
         let shared = hybrid.shared();
         assert_eq!(shared.groups[0].fg_len.0.load(Ordering::Acquire), 30, "P-core group 0 gets half");
         assert_eq!(shared.groups[1].fg_len.0.load(Ordering::Acquire), 30, "P-core group 1 gets half");
-        assert_eq!(shared.groups[2].fg_len.0.load(Ordering::Acquire), 0, "E-core Background group gets zero foreground tasks");
+        assert_eq!(
+            shared.groups[2].fg_len.0.load(Ordering::Acquire),
+            0,
+            "E-core Background group gets zero foreground tasks"
+        );
         for group in &shared.groups {
             while let Some(ptr) = super::take(group, Class::Foreground) {
                 hybrid.run_job(0, ptr);
@@ -1780,7 +1808,8 @@ mod scale_128_tests {
         let mut u_handles: [Option<super::Queued<()>>; 64] = [const { None }; 64];
         for slot in &mut u_handles {
             // SAFETY: body borrows nothing; every job is drained and run below before handles drop.
-            let (queued, ptr) = unsafe { job::<_, ()>("fg_uniform", &u_tally, Start::Open, |_here: Here| Ran::Made(())) };
+            let (queued, ptr) =
+                unsafe { job::<_, ()>("fg_uniform", &u_tally, Start::Open, |_here: Here| Ran::Made(())) };
             assert!(uniform.spawn(Here::Outside, Class::Foreground, ptr).is_ok());
             *slot = Some(queued);
         }

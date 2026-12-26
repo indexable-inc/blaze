@@ -118,9 +118,7 @@ impl Iterator for Lines {
             let number = index + 1;
             return Some(match parse(content) {
                 Ok((test, version, tape)) => Ok(Line { number, test, version, tape }),
-                Err(problem) => {
-                    Err(KeptError::Line { krate: self.file.krate, line: number, problem })
-                }
+                Err(problem) => Err(KeptError::Line { krate: self.file.krate, line: number, problem }),
             });
         }
         None
@@ -431,9 +429,9 @@ impl Test<'_> {
     fn is(self, path: &str) -> bool {
         match self.name {
             Some(name) => path == name,
-            None => path.rsplit_once(':').is_some_and(|(file, line)| {
-                file == self.at.file() && line.parse::<u32>() == Ok(self.at.line())
-            }),
+            None => path
+                .rsplit_once(':')
+                .is_some_and(|(file, line)| file == self.at.file() && line.parse::<u32>() == Ok(self.at.line())),
         }
     }
 }
@@ -625,13 +623,7 @@ fn replay<O: Outcome>(
             let single = config.clone().observe(crate::ObserveMode::Observe).given(given);
             let verdict = search(single, &mut *body);
             if !matches!(verdict, Verdict::Passed(_)) {
-                return Err(KeptFailed::Replay(ReplayFailed {
-                    case,
-                    of,
-                    line,
-                    krate: file.krate,
-                    verdict,
-                }));
+                return Err(KeptFailed::Replay(ReplayFailed { case, of, line, krate: file.krate, verdict }));
             }
         }
         let refused = say_replayed(file, test, of, versions);

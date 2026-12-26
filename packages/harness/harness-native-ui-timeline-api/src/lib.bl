@@ -38,13 +38,7 @@ impl Ease {
             Self::Linear => t,
             Self::In => cube(t),
             Self::Out => 1.0 - cube(1.0 - t),
-            Self::InOut => {
-                if t < 0.5 {
-                    4.0 * t * t * t
-                } else {
-                    1.0 - cube(-2.0 * t + 2.0) / 2.0
-                }
-            }
+            Self::InOut => if t < 0.5 { 4.0 * t * t * t } else { 1.0 - cube(-2.0 * t + 2.0) / 2.0 },
             Self::Back => {
                 let (c1, c3) = (1.70158_f32, 2.70158_f32);
                 let u = t - 1.0;

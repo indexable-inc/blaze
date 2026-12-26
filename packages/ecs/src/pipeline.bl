@@ -74,8 +74,7 @@ impl SystemDesc {
     }
 
     /// Declare that this system reads `id`.
-    pub fn read(#[blaze::consumes] mut self, id: Id) -> Result<Self, EcsError>
-    using alloc: Alloc<'_> {
+    pub fn read(#[blaze::consumes] mut self, id: Id) -> Result<Self, EcsError> using alloc: Alloc<'_> {
         if let Err(r) = self.reads.try_push(id) {
             self.free();
             return Err(EcsError::Alloc(r.why));
@@ -84,8 +83,7 @@ impl SystemDesc {
     }
 
     /// Declare that this system writes `id`.
-    pub fn write(#[blaze::consumes] mut self, id: Id) -> Result<Self, EcsError>
-    using alloc: Alloc<'_> {
+    pub fn write(#[blaze::consumes] mut self, id: Id) -> Result<Self, EcsError> using alloc: Alloc<'_> {
         if let Err(r) = self.writes.try_push(id) {
             self.free();
             return Err(EcsError::Alloc(r.why));
@@ -254,8 +252,8 @@ impl Pipeline {
     }
 
     /// Validate and register a system in the pipeline, returning its index.
-    pub fn add_system(&mut self, #[blaze::consumes] desc: SystemDesc) -> Result<usize, EcsError>
-    using alloc: Alloc<'_> {
+    pub fn add_system(&mut self, #[blaze::consumes] desc: SystemDesc) -> Result<usize, EcsError> using alloc: Alloc<'_>
+    {
         let desc = guard(desc, alloc);
         desc.0.validate()?;
         let idx = self.systems.len();
@@ -271,8 +269,7 @@ impl Pipeline {
         phase: Phase,
         name: &'static str,
         step: SystemFn,
-    ) -> Result<usize, EcsError>
-    using alloc: Alloc<'a> {
+    ) -> Result<usize, EcsError> using alloc: Alloc<'a> {
         let mut desc = guard(SystemDesc::new(name, phase, step), alloc);
         {
             let d = &mut desc.0;
@@ -290,11 +287,7 @@ impl Pipeline {
         let mut assigned = guard(cap::Vec::<(usize, usize)>::new(), alloc);
 
         self.build_batches_into(&mut phases.0, &mut batches.0, &mut systems.0, &mut assigned.0)?;
-        Ok(Batches {
-            phases: dismiss(phases),
-            batches: dismiss(batches),
-            systems: dismiss(systems),
-        })
+        Ok(Batches { phases: dismiss(phases), batches: dismiss(batches), systems: dismiss(systems) })
     }
 
     fn build_batches_into(
@@ -303,8 +296,7 @@ impl Pipeline {
         batches: &mut cap::Vec<Batch>,
         systems: &mut cap::Vec<usize>,
         assigned: &mut cap::Vec<(usize, usize)>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'_> {
+    ) -> Result<(), EcsError> using alloc: Alloc<'_> {
         for phase in Phase::ALL {
             assigned.clear();
             // Each ID tracks the first batch after its latest writer and
@@ -350,15 +342,13 @@ impl Pipeline {
                 let mut start = systems.len();
                 for &(batch, sys_idx) in assigned.as_slice() {
                     if batch != current {
-                        batches.try_push(Batch { start, end: systems.len() })
-                            .map_err(|r| EcsError::Alloc(r.why))?;
+                        batches.try_push(Batch { start, end: systems.len() }).map_err(|r| EcsError::Alloc(r.why))?;
                         current = batch;
                         start = systems.len();
                     }
                     systems.try_push(sys_idx).map_err(|r| EcsError::Alloc(r.why))?;
                 }
-                batches.try_push(Batch { start, end: systems.len() })
-                    .map_err(|r| EcsError::Alloc(r.why))?;
+                batches.try_push(Batch { start, end: systems.len() }).map_err(|r| EcsError::Alloc(r.why))?;
                 phases
                     .try_push(PhaseSchedule { phase, batch_start, batch_end: batches.len() })
                     .map_err(|r| EcsError::Alloc(r.why))?;
@@ -368,8 +358,7 @@ impl Pipeline {
     }
 
     /// Execute one full tick across all canonical phases and batches in deterministic order.
-    pub fn run_tick<'a>(&self, world: &mut World<'a>) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
+    pub fn run_tick<'a>(&self, world: &mut World<'a>) -> Result<(), EcsError> using alloc: Alloc<'a> {
         let schedule = guard(self.batches()?, alloc);
         for phase_sched in schedule.0.phases.as_slice() {
             for batch in schedule.0.phase_batches(phase_sched) {
@@ -407,13 +396,10 @@ fn repeated_writes_report_the_first_conflicting_id() -> Result<(), EcsError> {
         with alloc = arena.alloc() {
             let a = Id::Component(crate::id::ComponentId(1));
             let b = Id::Component(crate::id::ComponentId(2));
-            let system = SystemDesc::new("duplicate", Phase::OnUpdate, |_, _| Ok(()))
-                .write(a)?.write(b)?.write(b)?.write(a)?;
+            let system =
+                SystemDesc::new("duplicate", Phase::OnUpdate, |_, _| Ok(())).write(a)?.write(b)?.write(b)?.write(a)?;
             let desc = guard(system, alloc);
-            assert_eq!(
-                desc.0.validate(),
-                Err(EcsError::SystemAccessConflict { system: "duplicate", id: a })
-            );
+            assert_eq!(desc.0.validate(), Err(EcsError::SystemAccessConflict { system: "duplicate", id: a }));
         }
         Ok(())
     })

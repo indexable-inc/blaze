@@ -217,7 +217,9 @@ pub fn children_in<'a>(e: EntityView<'a>) -> CapVec<EntityView<'a>> using alloc:
     let mut kids = LinearGuard::new(CapVec::new(), |v: CapVec<EntityView<'a>>| v.drop_with(alloc));
     e.each_child(|c| {
         if c.has(Node::id()) {
-            with alloc = alloc { kids.push(c); }
+            with alloc = alloc {
+                kids.push(c);
+            }
         }
     });
     if !e.has(flecs::OrderedChildren::ID) {

@@ -232,9 +232,7 @@ fn an_edit_that_makes_a_block_a_record_is_the_whole_parse() -> Result<(), core::
     // And back: the `,` deleted.
     let Some(offset) = after.find(", }") else { panic!("missing record comma") };
     let comma = TextSize::try_from(offset)?;
-    let Some(delete) = TextRange::checked_at(comma, TextSize::of(',')?) else {
-        panic!("comma range exceeds TextSize")
-    };
+    let Some(delete) = TextRange::checked_at(comma, TextSize::of(',')?) else { panic!("comma range exceeds TextSize") };
     let back = on(after).reparse_onto(delete, before, Edition::CURRENT);
     assert_eq!(tree(&back), tree(&on(before)));
     assert_eq!(pathless(&back, SyntaxKind::RECORD_EXPR), 0);

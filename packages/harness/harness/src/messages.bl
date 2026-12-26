@@ -28,7 +28,9 @@ struct Cursor {
 
 static CURSORS: Mutex<Option<HashMap<String, Cursor>>> = Mutex::new(None);
 
-fn home() -> PathBuf { PathBuf::from(std::env::var_os("HOME").unwrap_or_default()) }
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+}
 
 /// "2026-11-04T00:23:15.838Z" -> unix ms.
 fn iso_ms(s: &str) -> Option<i64> {
@@ -102,7 +104,8 @@ fn claude_rows(o: &Value, tools: &mut HashMap<String, String>, a: H) -> Vec<Valu
                 }
             })
             .collect(),
-        Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_)) | None => vec![],
+        Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_))
+        | None => vec![],
     }
 }
 
@@ -123,7 +126,12 @@ fn codex_rows(o: &Value, tools: &mut HashMap<String, String>, a: H) -> Vec<Value
     let ts = jo.k("timestamp").str().and_then(iso_ms);
     let row = |role: &str, kind: &str, tool: Option<&str>, text: String| value!(in a; { "role": role, "kind": kind, "tool": tool, "text": text, "ts_ms": ts });
     match jp.k("type").str().unwrap_or("") {
-        "message" => vec![row(jp.k("role").str().unwrap_or(""), "text", None, as_text(p.get("content").unwrap_or(&Value::Null), a))],
+        "message" => vec![row(
+            jp.k("role").str().unwrap_or(""),
+            "text",
+            None,
+            as_text(p.get("content").unwrap_or(&Value::Null), a),
+        )],
         "reasoning" => vec![row("assistant", "thinking", None, as_text(p.get("summary").unwrap_or(&Value::Null), a))],
         "function_call" | "custom_tool_call" => {
             let name = jp.k("name").str().unwrap_or("");
@@ -159,7 +167,11 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = e.path();
         if p.is_dir() {
             walk(&p, out);
-        } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rollout-") && n.ends_with(".jsonl")) {
+        } else if p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("rollout-") && n.ends_with(".jsonl"))
+        {
             out.push(p);
         }
     }
@@ -218,8 +230,10 @@ fn codex_transcript(oid: &str, meta: &Value, claimed: &[PathBuf], a: H) -> Optio
 /// Bring every (or every running) agent's messages stream up to date with its transcript.
 pub fn sync(only_running: bool, a: H) {
     let agents = db::agent_sessions(only_running, a);
-    let claimed: Vec<PathBuf> =
-        db::agent_sessions(false, a).iter().filter_map(|(_, _, m)| J::of(m).k("transcript").str().map(PathBuf::from)).collect();
+    let claimed: Vec<PathBuf> = db::agent_sessions(false, a)
+        .iter()
+        .filter_map(|(_, _, m)| J::of(m).k("transcript").str().map(PathBuf::from))
+        .collect();
     for (oid, kind, meta) in agents {
         if let Err(e) = sync_one(&oid, &kind, &meta, &claimed, a) {
             eprintln!("messages {oid}: {e:#}");
@@ -233,8 +247,10 @@ pub fn sync_object(oid: &str, a: H) -> Result<()> {
     if kind != "claude" && kind != "codex" {
         return Ok(());
     }
-    let claimed: Vec<PathBuf> =
-        db::agent_sessions(false, a).iter().filter_map(|(_, _, m)| J::of(m).k("transcript").str().map(PathBuf::from)).collect();
+    let claimed: Vec<PathBuf> = db::agent_sessions(false, a)
+        .iter()
+        .filter_map(|(_, _, m)| J::of(m).k("transcript").str().map(PathBuf::from))
+        .collect();
     sync_one(oid, &kind, &meta, &claimed, a)
 }
 
@@ -248,7 +264,9 @@ fn sync_one(oid: &str, kind: &str, meta: &Value, claimed: &[PathBuf], a: H) -> R
     let src = match cursors.get(oid) {
         Some(c) => c.src.clone(),
         None => {
-            let Some(src) = (if kind == "claude" { claude_transcript(meta) } else { codex_transcript(oid, meta, claimed, a) }) else {
+            let Some(src) =
+                (if kind == "claude" { claude_transcript(meta) } else { codex_transcript(oid, meta, claimed, a) })
+            else {
                 return Ok(()); // not written yet
             };
             src
@@ -277,7 +295,11 @@ fn sync_one(oid: &str, kind: &str, meta: &Value, claimed: &[PathBuf], a: H) -> R
         let limit = harness_proto::frame::MAX_FRAME;
         let n = (&mut r).take(u64::try_from(limit)? + 1).read_until(b'\n', &mut line)?;
         if n > limit {
-            return Err(Error::msg(format!("{} at byte {}: transcript line exceeds {limit} bytes", src.display(), c.offset)));
+            return Err(Error::msg(format!(
+                "{} at byte {}: transcript line exceeds {limit} bytes",
+                src.display(),
+                c.offset
+            )));
         }
         if n == 0 || line.last() != Some(&b'\n') {
             break; // a partial line waits for the next pass

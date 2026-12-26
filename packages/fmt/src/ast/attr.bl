@@ -9,8 +9,8 @@ use core::fmt::Debug;
 use crate::ast::token::{self, Delimiter, DocFragmentKind, Token};
 use crate::ast::tokenstream::{TokenStream, TokenStreamIter, TokenTree};
 use crate::ast::{
-    AttrArgs, AttrItem, AttrKind, AttrStyle, Attribute, DelimArgs, ExprKind, LitKind, MetaItem,
-    MetaItemInner, MetaItemKind, MetaItemLit, Path, PathSegment, Safety, ThinVec,
+    AttrArgs, AttrItem, AttrKind, AttrStyle, Attribute, DelimArgs, ExprKind, LitKind, MetaItem, MetaItemInner,
+    MetaItemKind, MetaItemLit, Path, PathSegment, Safety, ThinVec,
 };
 use crate::span::{Ident, Span, Symbol, sym};
 
@@ -110,9 +110,7 @@ impl AttributeExt for Attribute {
     /// * `#[doc(...)]` returns `None`.
     fn doc_str_and_fragment_kind(&self) -> Option<(Symbol, DocFragmentKind, Span)> {
         match &self.kind {
-            AttrKind::DocComment(kind, data) => {
-                Some((*data, DocFragmentKind::Sugared(*kind), self.span))
-            }
+            AttrKind::DocComment(kind, data) => Some((*data, DocFragmentKind::Sugared(*kind), self.span)),
             AttrKind::Normal(normal) if normal.item.path == sym::doc => {
                 let value = normal.item.value_str()?;
                 let value_span = normal.item.value_span()?;
@@ -139,16 +137,14 @@ impl AttributeExt for Attribute {
     }
 
     fn is_doc_hidden(&self) -> bool {
-        self.has_name(sym::doc)
-            && self
-                .meta_item_list()
-                .is_some_and(|l| list_contains_name(&l, sym::hidden))
+        self.has_name(sym::doc) && self.meta_item_list().is_some_and(|l| list_contains_name(&l, sym::hidden))
     }
 
     fn is_doc_keyword_or_attribute(&self) -> bool {
-        self.has_name(sym::doc) && self.meta_item_list().is_some_and(|items| {
-            items.iter().any(|item| item.has_name(sym::keyword) || item.has_name(sym::attribute))
-        })
+        self.has_name(sym::doc)
+            && self.meta_item_list().is_some_and(|items| {
+                items.iter().any(|item| item.has_name(sym::keyword) || item.has_name(sym::attribute))
+            })
     }
 
     fn is_rustc_doc_primitive(&self) -> bool {
@@ -179,11 +175,7 @@ impl Attribute {
 
 impl AttrItem {
     pub fn name(&self) -> Option<Symbol> {
-        if let [seg] = &*self.path.segments {
-            Some(seg.ident.name)
-        } else {
-            None
-        }
+        if let [seg] = &*self.path.segments { Some(seg.ident.name) } else { None }
     }
 
     pub fn meta_item_list(&self) -> Option<ThinVec<MetaItemInner>> {
@@ -238,12 +230,7 @@ impl AttrItem {
     }
 
     pub fn meta(&self, span: Span) -> Option<MetaItem> {
-        Some(MetaItem {
-            unsafety: Safety::Default,
-            path: self.path.clone(),
-            kind: self.meta_kind()?,
-            span,
-        })
+        Some(MetaItem { unsafety: Safety::Default, path: self.path.clone(), kind: self.meta_kind()?, span })
     }
 
     pub fn meta_kind(&self) -> Option<MetaItemKind> {
@@ -254,11 +241,7 @@ impl AttrItem {
 impl MetaItem {
     /// For a single-segment meta item, returns its name; otherwise, returns `None`.
     pub fn ident(&self) -> Option<Ident> {
-        if let [PathSegment { ident, .. }] = self.path.segments.as_slice() {
-            Some(*ident)
-        } else {
-            None
-        }
+        if let [PathSegment { ident, .. }] = self.path.segments.as_slice() { Some(*ident) } else { None }
     }
 
     pub fn name(&self) -> Option<Symbol> {
@@ -323,22 +306,9 @@ impl MetaItem {
         // FIXME: Share code with `parse_path`.
         let tt = iter.next().map(|tt| TokenTree::uninterpolate(tt));
         let path = match tt.as_deref() {
-            Some(&TokenTree::Token(
-                Token {
-                    kind: ref kind @ (token::Ident(..) | token::PathSep),
-                    span,
-                },
-                _,
-            )) => 'arm: {
+            Some(&TokenTree::Token(Token { kind: ref kind @ (token::Ident(..) | token::PathSep), span }, _)) => 'arm: {
                 let mut segments = if let &token::Ident(name, _) = kind {
-                    if let Some(TokenTree::Token(
-                        Token {
-                            kind: token::PathSep,
-                            ..
-                        },
-                        _,
-                    )) = iter.peek()
-                    {
+                    if let Some(TokenTree::Token(Token { kind: token::PathSep, .. }, _)) = iter.peek() {
                         iter.next();
                         vec![PathSegment::from_ident(Ident::new(name, span))]
                     } else {
@@ -348,28 +318,13 @@ impl MetaItem {
                     vec![PathSegment::path_root(span)]
                 };
                 loop {
-                    let Some(&TokenTree::Token(
-                        Token {
-                            kind: token::Ident(name, _),
-                            span,
-                        },
-                        _,
-                    )) = iter
-                        .next()
-                        .map(|tt| TokenTree::uninterpolate(tt))
-                        .as_deref()
+                    let Some(&TokenTree::Token(Token { kind: token::Ident(name, _), span }, _)) =
+                        iter.next().map(|tt| TokenTree::uninterpolate(tt)).as_deref()
                     else {
                         return None;
                     };
                     segments.push(PathSegment::from_ident(Ident::new(name, span)));
-                    let Some(TokenTree::Token(
-                        Token {
-                            kind: token::PathSep,
-                            ..
-                        },
-                        _,
-                    )) = iter.peek()
-                    else {
+                    let Some(TokenTree::Token(Token { kind: token::PathSep, .. }, _)) = iter.peek() else {
                         break;
                     };
                     iter.next();
@@ -390,12 +345,7 @@ impl MetaItem {
         // FIXME: This parses `unsafe()` not as unsafe attribute syntax in `MetaItem`,
         // but as a parenthesized list. This (and likely `MetaItem`) should be changed in
         // such a way that builtin macros don't accept extraneous `unsafe()`.
-        Some(MetaItem {
-            unsafety: Safety::Default,
-            path,
-            kind,
-            span,
-        })
+        Some(MetaItem { unsafety: Safety::Default, path, kind, span })
     }
 }
 
@@ -408,13 +358,7 @@ impl MetaItemKind {
             let item = MetaItemInner::from_tokens(&mut iter)?;
             result.push(item);
             match iter.next() {
-                None
-                | Some(TokenTree::Token(
-                    Token {
-                        kind: token::Comma, ..
-                    },
-                    _,
-                )) => {}
+                None | Some(TokenTree::Token(Token { kind: token::Comma, .. }, _)) => {}
                 Some(TokenTree::Token(..) | TokenTree::Delimited(..)) => return None,
             }
         }
@@ -426,9 +370,7 @@ impl MetaItemKind {
             Some(TokenTree::Delimited(.., Delimiter::Invisible(_), inner_tokens)) => {
                 MetaItemKind::name_value_from_tokens(&mut inner_tokens.iter())
             }
-            Some(TokenTree::Token(token, _)) => {
-                MetaItemLit::from_token(token).map(MetaItemKind::NameValue)
-            }
+            Some(TokenTree::Token(token, _)) => MetaItemLit::from_token(token).map(MetaItemKind::NameValue),
             Some(TokenTree::Delimited(..)) | None => None,
         }
     }
@@ -440,12 +382,7 @@ impl MetaItemKind {
                 MetaItemKind::list_from_tokens(inner_tokens).map(MetaItemKind::List)
             }
             Some(TokenTree::Delimited(..)) => None,
-            Some(TokenTree::Token(
-                Token {
-                    kind: token::Eq, ..
-                },
-                _,
-            )) => {
+            Some(TokenTree::Token(Token { kind: token::Eq, .. }, _)) => {
                 iter.next();
                 MetaItemKind::name_value_from_tokens(iter)
             }
@@ -456,11 +393,9 @@ impl MetaItemKind {
     fn from_attr_args(args: &AttrArgs) -> Option<MetaItemKind> {
         match args {
             AttrArgs::Empty => Some(MetaItemKind::Word),
-            AttrArgs::Delimited(DelimArgs {
-                dspan: _,
-                delim: Delimiter::Parenthesis,
-                tokens,
-            }) => MetaItemKind::list_from_tokens(tokens).map(MetaItemKind::List),
+            AttrArgs::Delimited(DelimArgs { dspan: _, delim: Delimiter::Parenthesis, tokens }) => {
+                MetaItemKind::list_from_tokens(tokens).map(MetaItemKind::List)
+            }
             AttrArgs::Delimited(..) => None,
             AttrArgs::Eq { expr, .. } => {
                 let ExprKind::Lit(token_lit) = expr.kind else { return None };
@@ -494,8 +429,7 @@ impl MetaItemInner {
 
     /// Returns `true` if this list item is a MetaItem with a name of `name`.
     pub fn has_name(&self, name: Symbol) -> bool {
-        self.meta_item()
-            .is_some_and(|meta_item| meta_item.has_name(name))
+        self.meta_item().is_some_and(|meta_item| meta_item.has_name(name))
     }
 
     /// Returns `true` if `self` is a `MetaItem` and the meta item is a word.
@@ -602,9 +536,7 @@ pub fn list_contains_name(items: &[MetaItemInner], name: Symbol) -> bool {
 
 impl MetaItemLit {
     pub fn value_as_str(&self) -> Option<Symbol> {
-        LitKind::from_token_lit(self.as_token_lit())
-            .ok()
-            .and_then(|lit| lit.str())
+        LitKind::from_token_lit(self.as_token_lit()).ok().and_then(|lit| lit.str())
     }
 }
 

@@ -14,10 +14,10 @@ use blaze_mem::Frame;
 use blaze_own::Vec as OwnVec;
 
 use super::{Fs, Meta};
-use blaze_stop::Stopped;
-use blaze_path::Path;
 use crate::Plant;
+use blaze_path::Path;
 use blaze_runtime::{cx::Cx, io::Io, mem::Bytes};
+use blaze_stop::Stopped;
 
 /// One folder above the start folder, from [`Fs::ancestors_in`]: read-only.
 #[derive(Clone)] // clone: authority held, refcounts
@@ -117,9 +117,10 @@ impl Fs {
         let ancestors = self.asked(cx)?;
         let depth = usize::from(ancestors.depth());
         let mut found = OwnVec::new_in(frame);
-        found
-            .try_reserve_exact(depth)
-            .map_err(|_| AncestorError { path: AboveShown::FOLDERS, kind: AncestorKind::OutOfMemory { asked: depth } })?;
+        found.try_reserve_exact(depth).map_err(|_| AncestorError {
+            path: AboveShown::FOLDERS,
+            kind: AncestorKind::OutOfMemory { asked: depth },
+        })?;
         for up in 1..=ancestors.depth() {
             // clone: authority held, refcounts.
             found.push(Ancestor { io: self.io.clone(), ancestors: ancestors.clone(), up });
@@ -169,10 +170,9 @@ impl Ancestor {
     /// The name of `path` beneath this folder, or of the folder itself.
     fn name(&self, path: Option<&Path>) -> Result<Above, AncestorError> {
         // clone: the name, a refcount.
-        self.ancestors.above(self.up, path.map(|it| it.name().clone())).map_err(|why| AncestorError {
-            path: self.shown(path),
-            kind: AncestorKind::Refused(why),
-        })
+        self.ancestors
+            .above(self.up, path.map(|it| it.name().clone()))
+            .map_err(|why| AncestorError { path: self.shown(path), kind: AncestorKind::Refused(why) })
     }
 
     fn shown(&self, path: Option<&Path>) -> AboveShown {
@@ -192,7 +192,10 @@ impl Ancestor {
     /// What is at `path` beneath this folder, or `None`.
     pub fn stat(&self, cx: &Cx, path: &Path) -> Result<Option<Meta>, AncestorError> {
         let Done::Stat(meta) = self.read(cx, AboveOp::Stat, Some(path))? else {
-            return Err(AncestorError { path: self.shown(Some(path)), kind: AncestorKind::Answered { asked: "Above Stat" } });
+            return Err(AncestorError {
+                path: self.shown(Some(path)),
+                kind: AncestorKind::Answered { asked: "Above Stat" },
+            });
         };
         Ok(meta.as_ref().map(Meta::of))
     }
@@ -220,9 +223,7 @@ impl Ancestor {
             return Err(failed(AncestorKind::Answered { asked: "Above List" }));
         };
         let mut found = OwnVec::new_in(frame);
-        found
-            .try_reserve_exact(listed.len())
-            .map_err(|_| failed(AncestorKind::OutOfMemory { asked: listed.len() }))?;
+        found.try_reserve_exact(listed.len()).map_err(|_| failed(AncestorKind::OutOfMemory { asked: listed.len() }))?;
         for (name, meta) in &listed {
             // clone: the name, a refcount.
             let path = Path::new(name.as_str()).map_err(|_| failed(AncestorKind::NotAPath { name: name.clone() }))?;

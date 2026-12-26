@@ -68,11 +68,7 @@ impl NsId {
 /// header's start) and its length. A field's or an enum constant's place is relative to its
 /// declaration's start (rule 71: item-relative); nothing holds a line or a column.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub type Origin(
-    pub header: HeaderId,
-    pub at: u32,
-    pub len: u32,
-)
+pub type Origin(pub header: HeaderId, pub at: u32, pub len: u32)
 
 /// C's integer types (the character types among them), each with the target's size.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -159,23 +155,12 @@ impl IntKind {
 
 /// C's floating types.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub type FloatKind {
-    Float = 0 |
-    Double = 1 |
-    LongDouble = 2 |
-    Float16 = 3 |
-    Float128 = 4
-}
+pub type FloatKind { Float = 0 | Double = 1 | LongDouble = 2 | Float16 = 3 | Float128 = 4 }
 
 impl FloatKind {
     /// Every value, in byte order.
-    pub const ALL: &'static [FloatKind] = &[
-        FloatKind::Float,
-        FloatKind::Double,
-        FloatKind::LongDouble,
-        FloatKind::Float16,
-        FloatKind::Float128,
-    ];
+    pub const ALL: &'static [FloatKind] =
+        &[FloatKind::Float, FloatKind::Double, FloatKind::LongDouble, FloatKind::Float16, FloatKind::Float128];
     /// The value's byte, as the record holds it.
     pub const fn byte(move self) -> u8 {
         match self {
@@ -258,10 +243,7 @@ impl Conv {
 
 /// A reference's value category (C++).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub type ValueCategory {
-    LValue = 0 |
-    RValue = 1
-}
+pub type ValueCategory { LValue = 0 | RValue = 1 }
 
 impl ValueCategory {
     /// Every value, in byte order.
@@ -284,10 +266,7 @@ impl ValueCategory {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub type RecordKind {
-    Struct = 0 |
-    Union = 1
-}
+pub type RecordKind { Struct = 0 | Union = 1 }
 
 impl RecordKind {
     /// Every value, in byte order.
@@ -312,19 +291,12 @@ impl RecordKind {
 /// What moving a value of a record type means (C++, D176). Every C type is
 /// [`Relocation::TriviallyCopyable`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub type Relocation {
-    TriviallyCopyable = 0 |
-    TriviallyRelocatable = 1 |
-    AddressOnly = 2
-}
+pub type Relocation { TriviallyCopyable = 0 | TriviallyRelocatable = 1 | AddressOnly = 2 }
 
 impl Relocation {
     /// Every value, in byte order.
-    pub const ALL: &'static [Relocation] = &[
-        Relocation::TriviallyCopyable,
-        Relocation::TriviallyRelocatable,
-        Relocation::AddressOnly,
-    ];
+    pub const ALL: &'static [Relocation] =
+        &[Relocation::TriviallyCopyable, Relocation::TriviallyRelocatable, Relocation::AddressOnly];
     /// The value's byte, as the record holds it.
     pub const fn byte(move self) -> u8 {
         match self {
@@ -346,14 +318,7 @@ impl Relocation {
 
 /// What a function row is: a free function (every C function), or a C++ member.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub type MethodKind {
-    Free = 0 |
-    Static = 1 |
-    InstanceConst = 2 |
-    InstanceMut = 3 |
-    Constructor = 4 |
-    Destructor = 5
-}
+pub type MethodKind { Free = 0 | Static = 1 | InstanceConst = 2 | InstanceMut = 3 | Constructor = 4 | Destructor = 5 }
 
 impl MethodKind {
     /// Every value, in byte order.
@@ -726,11 +691,7 @@ impl Unexpressed {
 /// A variable is external or internal (`static void **PyArray_API = NULL;`, numpy
 /// __multiarray_api.h:644); `inline` is refused for one ([`ModelError::BadLinkage`]).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub type Linkage {
-    External = 0 |
-    Internal = 1 |
-    Inline = 2
-}
+pub type Linkage { External = 0 | Internal = 1 | Inline = 2 }
 
 impl Linkage {
     /// Every value, in byte order.
@@ -853,30 +814,30 @@ impl VarAttrs {
 /// alignment in bytes AS THE FRONT END COMPUTED THEM for the target.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub type CType<'l> {
-    Void( quals: Quals ) |
+    Void(quals: Quals) |
     /// `_Bool`.
-    Bool( size: u32, align: u32, quals: Quals ) |
-    Int( kind: IntKind, size: u32, align: u32, signed: bool, quals: Quals ) |
-    Float( kind: FloatKind, size: u32, align: u32, quals: Quals ) |
+    Bool(size: u32, align: u32, quals: Quals) |
+    Int(kind: IntKind, size: u32, align: u32, signed: bool, quals: Quals) |
+    Float(kind: FloatKind, size: u32, align: u32, quals: Quals) |
     /// A pointer; `quals` are the pointer's own (`restrict`, a `const` pointer), the pointee's
     /// are on the pointee type.
-    Pointer( pointee: TypeId, quals: Quals ) |
+    Pointer(pointee: TypeId, quals: Quals) |
     /// A C++ reference: a pointer that is never null, of a value category (D176).
-    Reference( pointee: TypeId, category: ValueCategory ) |
+    Reference(pointee: TypeId, category: ValueCategory) |
     /// `len: None` is an array of unknown size (a flexible array member, `extern int t[];`).
-    Array( elem: TypeId, len: Option<u64>, quals: Quals ) |
+    Array(elem: TypeId, len: Option<u64>, quals: Quals) |
     /// A function type: its result, its parameters (after C's adjustments: an array or a
     /// function parameter is the pointer it adjusts to), variadic, prototyped, convention.
-    Function( result: TypeId, params: &'l [TypeId], variadic: bool, prototyped: bool, conv: Conv ) |
-    Record( record: RecordId, quals: Quals ) |
-    Enum( decl: EnumId, quals: Quals ) |
-    Typedef( decl: TypedefId, quals: Quals ) |
+    Function(result: TypeId, params: &'l [TypeId], variadic: bool, prototyped: bool, conv: Conv) |
+    Record(record: RecordId, quals: Quals) |
+    Enum(decl: EnumId, quals: Quals) |
+    Typedef(decl: TypedefId, quals: Quals) |
     /// `va_list`: the builtin, with the target's own type for it (a pointer on Apple arm64, an
     /// array of one `__va_list_tag` on x86-64, a struct on Linux arm64), which is what renders.
-    VaList( lowered: TypeId, quals: Quals ) |
+    VaList(lowered: TypeId, quals: Quals) |
     /// A type the model holds no column for, by its cause, with its size and alignment where the
     /// front end knows them (0 where not), so a field of it keeps its record's layout.
-    Unexpressible( cause: Unexpressed, size: u32, align: u32 )
+    Unexpressible(cause: Unexpressed, size: u32, align: u32)
 }
 
 /// The tags of the type column.
@@ -934,20 +895,11 @@ pub(crate) mod value {
 /// | unexpressible | size | align | | [`Unexpressed`] | |
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(C)]
-pub type TypeRow(
-    pub a: u32,
-    pub b: u32,
-    pub c: u32,
-    pub kind: u8,
-    pub quals: u8,
-    pub flags: u8,
-    pub extra: u8,
-)
+pub type TypeRow(pub a: u32, pub b: u32, pub c: u32, pub kind: u8, pub quals: u8, pub flags: u8, pub extra: u8)
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<TypeRow>()
-        == 0
-            + ::core::mem::size_of::<u32>()
+        == 0 + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u8>()
@@ -964,70 +916,49 @@ impl blaze_format_core::declared::Declared for TypeRow {
         Part::Str("a"),
         Part::U64({
             let offset = Reflected::<TypeRow>::offset::<{ Reflected::<TypeRow>::COUNT }>("a");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field a",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field a",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("b"),
         Part::U64({
             let offset = Reflected::<TypeRow>::offset::<{ Reflected::<TypeRow>::COUNT }>("b");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field b",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field b",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("c"),
         Part::U64({
             let offset = Reflected::<TypeRow>::offset::<{ Reflected::<TypeRow>::COUNT }>("c");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field c",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field c",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("kind"),
         Part::U64({
             let offset = Reflected::<TypeRow>::offset::<{ Reflected::<TypeRow>::COUNT }>("kind");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field kind",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field kind",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("quals"),
         Part::U64({
             let offset = Reflected::<TypeRow>::offset::<{ Reflected::<TypeRow>::COUNT }>("quals");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field quals",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field quals",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("flags"),
         Part::U64({
             let offset = Reflected::<TypeRow>::offset::<{ Reflected::<TypeRow>::COUNT }>("flags");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field flags",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field flags",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("extra"),
         Part::U64({
             let offset = Reflected::<TypeRow>::offset::<{ Reflected::<TypeRow>::COUNT }>("extra");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field extra",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field extra",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
@@ -1091,18 +1022,11 @@ impl TypeRow {
 /// package's).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(C)]
-pub type HeaderRow(
-    pub path: ContentId,
-    pub root: u8,
-    pub pad: [u8; 3],
-)
+pub type HeaderRow(pub path: ContentId, pub root: u8, pub pad: [u8; 3])
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<HeaderRow>()
-        == 0
-            + ::core::mem::size_of::<ContentId>()
-            + ::core::mem::size_of::<u8>()
-            + ::core::mem::size_of::<[u8; 3]>(),
+        == 0 + ::core::mem::size_of::<ContentId>() + ::core::mem::size_of::<u8>() + ::core::mem::size_of::<[u8; 3]>(),
     "HeaderRow has padding: order its fields by alignment",
 );
 
@@ -1113,30 +1037,21 @@ impl blaze_format_core::declared::Declared for HeaderRow {
         Part::Str("path"),
         Part::U64({
             let offset = Reflected::<HeaderRow>::offset::<{ Reflected::<HeaderRow>::COUNT }>("path");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field path",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field path",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<ContentId as Record>::SCHEMA),
         Part::Str("root"),
         Part::U64({
             let offset = Reflected::<HeaderRow>::offset::<{ Reflected::<HeaderRow>::COUNT }>("root");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field root",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field root",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("pad"),
         Part::U64({
             let offset = Reflected::<HeaderRow>::offset::<{ Reflected::<HeaderRow>::COUNT }>("pad");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field pad",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field pad",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<[u8; 3] as Record>::SCHEMA),
@@ -1150,16 +1065,10 @@ const _: () = blaze_format_core::declared::assert_declared::<HeaderRow>();
 /// A namespace (C++): its name and its parent ([`NONE`] for one in the global namespace).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(C)]
-pub type NamespaceRow(
-    pub name: u32,
-    pub parent: u32,
-)
+pub type NamespaceRow(pub name: u32, pub parent: u32)
 
 const _: () = ::core::assert!(
-    ::core::mem::size_of::<NamespaceRow>()
-        == 0
-            + ::core::mem::size_of::<u32>()
-            + ::core::mem::size_of::<u32>(),
+    ::core::mem::size_of::<NamespaceRow>() == 0 + ::core::mem::size_of::<u32>() + ::core::mem::size_of::<u32>(),
     "NamespaceRow has padding: order its fields by alignment",
 );
 
@@ -1170,20 +1079,14 @@ impl blaze_format_core::declared::Declared for NamespaceRow {
         Part::Str("name"),
         Part::U64({
             let offset = Reflected::<NamespaceRow>::offset::<{ Reflected::<NamespaceRow>::COUNT }>("name");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field name",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field name",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("parent"),
         Part::U64({
             let offset = Reflected::<NamespaceRow>::offset::<{ Reflected::<NamespaceRow>::COUNT }>("parent");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field parent",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field parent",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
@@ -1223,8 +1126,7 @@ pub type RecordRow(
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<RecordRow>()
-        == 0
-            + ::core::mem::size_of::<u64>()
+        == 0 + ::core::mem::size_of::<u64>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
@@ -1252,189 +1154,141 @@ impl blaze_format_core::declared::Declared for RecordRow {
         Part::Str("size"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("size");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field size",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field size",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u64 as Record>::SCHEMA),
         Part::Str("name"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("name");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field name",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field name",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("ns"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("ns");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field ns",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field ns",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("fields_start"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("fields_start");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field fields_start",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field fields_start",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("fields_len"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("fields_len");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field fields_len",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field fields_len",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("units_start"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("units_start");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field units_start",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field units_start",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("units_len"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("units_len");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field units_len",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field units_len",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("bases_start"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("bases_start");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field bases_start",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field bases_start",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("bases_len"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("bases_len");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field bases_len",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field bases_len",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("align"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("align");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field align",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field align",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("pack"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("pack");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field pack",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field pack",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("header"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("header");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field header",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field header",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("at"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("at");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field at",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field at",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("len"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("len");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field len",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field len",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("kind"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("kind");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field kind",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field kind",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("complete"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("complete");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field complete",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field complete",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("relocation"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("relocation");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field relocation",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field relocation",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("pad"),
         Part::U64({
             let offset = Reflected::<RecordRow>::offset::<{ Reflected::<RecordRow>::COUNT }>("pad");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field pad",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field pad",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
     ]);
 
-    type Layout = blaze_format_core::declared::Fields<
-        (u64, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u8,
-            (u8, (u8, (u8, ())))))))))))))))))),
-    >;
+    type Layout = blaze_format_core::declared::Fields<(
+        u64,
+        (
+            u32,
+            (
+                u32,
+                (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u8, (u8, (u8, (u8, ()))))))))))))))),
+            ),
+        ),
+    )>;
 }
 
 const _: () = blaze_format_core::declared::assert_declared::<RecordRow>();
@@ -1446,10 +1300,18 @@ impl RecordRow {
     }
 
     /// Ordinary field starts are byte offsets. A flexible tail can start at the end.
-    pub(crate) fn valid_field(kind: u8, size: u64, offset_bits: u64, move ty: TypeRow, index: usize, len: usize) -> bool {
+    pub(crate) fn valid_field(
+        kind: u8,
+        size: u64,
+        offset_bits: u64,
+        move ty: TypeRow,
+        index: usize,
+        len: usize,
+    ) -> bool {
         let union = kind == RecordKind::Union.byte();
         let flexible = ty.kind == tag::ARRAY && ty.flags & tag::INCOMPLETE != 0;
-        offset_bits % 8 == 0 && offset_bits / 8 <= size
+        offset_bits % 8 == 0
+            && offset_bits / 8 <= size
             && (!union || offset_bits == 0)
             && (!flexible || (!union && index != 0 && index.checked_add(1) == Some(len)))
     }
@@ -1476,8 +1338,7 @@ pub type FieldRow(
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<FieldRow>()
-        == 0
-            + ::core::mem::size_of::<u64>()
+        == 0 + ::core::mem::size_of::<u64>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
@@ -1496,98 +1357,70 @@ impl blaze_format_core::declared::Declared for FieldRow {
         Part::Str("offset_bits"),
         Part::U64({
             let offset = Reflected::<FieldRow>::offset::<{ Reflected::<FieldRow>::COUNT }>("offset_bits");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field offset_bits",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field offset_bits",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u64 as Record>::SCHEMA),
         Part::Str("name"),
         Part::U64({
             let offset = Reflected::<FieldRow>::offset::<{ Reflected::<FieldRow>::COUNT }>("name");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field name",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field name",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("ty"),
         Part::U64({
             let offset = Reflected::<FieldRow>::offset::<{ Reflected::<FieldRow>::COUNT }>("ty");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field ty",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field ty",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("width"),
         Part::U64({
             let offset = Reflected::<FieldRow>::offset::<{ Reflected::<FieldRow>::COUNT }>("width");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field width",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field width",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("unit"),
         Part::U64({
             let offset = Reflected::<FieldRow>::offset::<{ Reflected::<FieldRow>::COUNT }>("unit");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field unit",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field unit",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("at"),
         Part::U64({
             let offset = Reflected::<FieldRow>::offset::<{ Reflected::<FieldRow>::COUNT }>("at");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field at",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field at",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("len"),
         Part::U64({
             let offset = Reflected::<FieldRow>::offset::<{ Reflected::<FieldRow>::COUNT }>("len");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field len",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field len",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("bitfield"),
         Part::U64({
             let offset = Reflected::<FieldRow>::offset::<{ Reflected::<FieldRow>::COUNT }>("bitfield");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field bitfield",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field bitfield",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("pad"),
         Part::U64({
             let offset = Reflected::<FieldRow>::offset::<{ Reflected::<FieldRow>::COUNT }>("pad");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field pad",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field pad",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<[u8; 7] as Record>::SCHEMA),
     ]);
 
-    type Layout = blaze_format_core::declared::Fields<
-        (u64, (u32, (u32, (u32, (u32, (u32, (u32, (u8, ([u8; 7], ()))))))))),
-    >;
+    type Layout =
+        blaze_format_core::declared::Fields<(u64, (u32, (u32, (u32, (u32, (u32, (u32, (u8, ([u8; 7], ())))))))))>;
 }
 
 const _: () = blaze_format_core::declared::assert_declared::<FieldRow>();
@@ -1595,16 +1428,10 @@ const _: () = blaze_format_core::declared::assert_declared::<FieldRow>();
 /// A bitfield storage unit: its offset and size in bytes, as the front end allocated it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(C)]
-pub type UnitRow(
-    pub offset: u32,
-    pub size: u32,
-)
+pub type UnitRow(pub offset: u32, pub size: u32)
 
 const _: () = ::core::assert!(
-    ::core::mem::size_of::<UnitRow>()
-        == 0
-            + ::core::mem::size_of::<u32>()
-            + ::core::mem::size_of::<u32>(),
+    ::core::mem::size_of::<UnitRow>() == 0 + ::core::mem::size_of::<u32>() + ::core::mem::size_of::<u32>(),
     "UnitRow has padding: order its fields by alignment",
 );
 
@@ -1615,20 +1442,14 @@ impl blaze_format_core::declared::Declared for UnitRow {
         Part::Str("offset"),
         Part::U64({
             let offset = Reflected::<UnitRow>::offset::<{ Reflected::<UnitRow>::COUNT }>("offset");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field offset",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field offset",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("size"),
         Part::U64({
             let offset = Reflected::<UnitRow>::offset::<{ Reflected::<UnitRow>::COUNT }>("size");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field size",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field size",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
@@ -1644,24 +1465,20 @@ impl UnitRow {
     pub(crate) fn contains(self, offset_bits: u64, width: u32, named: bool) -> bool {
         let start = u64::from(self.offset) * 8;
         let end = start + u64::from(self.size) * 8;
-        (!named || width != 0) && offset_bits >= start && end.checked_sub(offset_bits).is_some_and(|left| u64::from(width) <= left)
+        (!named || width != 0)
+            && offset_bits >= start
+            && end.checked_sub(offset_bits).is_some_and(|left| u64::from(width) <= left)
     }
 }
 
 /// A base class (C++): its record, its offset in bytes, `virtual` in `flags` bit 0.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(C)]
-pub type BaseRow(
-    pub offset: u64,
-    pub record: u32,
-    pub flags: u8,
-    pub pad: [u8; 3],
-)
+pub type BaseRow(pub offset: u64, pub record: u32, pub flags: u8, pub pad: [u8; 3])
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<BaseRow>()
-        == 0
-            + ::core::mem::size_of::<u64>()
+        == 0 + ::core::mem::size_of::<u64>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u8>()
             + ::core::mem::size_of::<[u8; 3]>(),
@@ -1675,40 +1492,28 @@ impl blaze_format_core::declared::Declared for BaseRow {
         Part::Str("offset"),
         Part::U64({
             let offset = Reflected::<BaseRow>::offset::<{ Reflected::<BaseRow>::COUNT }>("offset");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field offset",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field offset",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u64 as Record>::SCHEMA),
         Part::Str("record"),
         Part::U64({
             let offset = Reflected::<BaseRow>::offset::<{ Reflected::<BaseRow>::COUNT }>("record");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field record",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field record",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("flags"),
         Part::U64({
             let offset = Reflected::<BaseRow>::offset::<{ Reflected::<BaseRow>::COUNT }>("flags");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field flags",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field flags",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("pad"),
         Part::U64({
             let offset = Reflected::<BaseRow>::offset::<{ Reflected::<BaseRow>::COUNT }>("pad");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field pad",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field pad",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<[u8; 3] as Record>::SCHEMA),
@@ -1739,8 +1544,7 @@ pub type EnumRow(
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<EnumRow>()
-        == 0
-            + ::core::mem::size_of::<u32>()
+        == 0 + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
@@ -1761,118 +1565,86 @@ impl blaze_format_core::declared::Declared for EnumRow {
         Part::Str("name"),
         Part::U64({
             let offset = Reflected::<EnumRow>::offset::<{ Reflected::<EnumRow>::COUNT }>("name");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field name",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field name",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("ns"),
         Part::U64({
             let offset = Reflected::<EnumRow>::offset::<{ Reflected::<EnumRow>::COUNT }>("ns");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field ns",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field ns",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("underlying"),
         Part::U64({
             let offset = Reflected::<EnumRow>::offset::<{ Reflected::<EnumRow>::COUNT }>("underlying");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field underlying",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field underlying",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("consts_start"),
         Part::U64({
             let offset = Reflected::<EnumRow>::offset::<{ Reflected::<EnumRow>::COUNT }>("consts_start");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field consts_start",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field consts_start",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("consts_len"),
         Part::U64({
             let offset = Reflected::<EnumRow>::offset::<{ Reflected::<EnumRow>::COUNT }>("consts_len");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field consts_len",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field consts_len",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("header"),
         Part::U64({
             let offset = Reflected::<EnumRow>::offset::<{ Reflected::<EnumRow>::COUNT }>("header");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field header",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field header",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("at"),
         Part::U64({
             let offset = Reflected::<EnumRow>::offset::<{ Reflected::<EnumRow>::COUNT }>("at");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field at",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field at",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("len"),
         Part::U64({
             let offset = Reflected::<EnumRow>::offset::<{ Reflected::<EnumRow>::COUNT }>("len");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field len",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field len",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("complete"),
         Part::U64({
             let offset = Reflected::<EnumRow>::offset::<{ Reflected::<EnumRow>::COUNT }>("complete");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field complete",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field complete",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("scoped"),
         Part::U64({
             let offset = Reflected::<EnumRow>::offset::<{ Reflected::<EnumRow>::COUNT }>("scoped");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field scoped",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field scoped",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("pad"),
         Part::U64({
             let offset = Reflected::<EnumRow>::offset::<{ Reflected::<EnumRow>::COUNT }>("pad");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field pad",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field pad",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<[u8; 2] as Record>::SCHEMA),
     ]);
 
-    type Layout = blaze_format_core::declared::Fields<
-        (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u8, (u8, ([u8; 2], ()))))))))))),
-    >;
+    type Layout = blaze_format_core::declared::Fields<(
+        u32,
+        (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u8, (u8, ([u8; 2], ())))))))))),
+    )>;
 }
 
 const _: () = blaze_format_core::declared::assert_declared::<EnumRow>();
@@ -1881,18 +1653,11 @@ const _: () = blaze_format_core::declared::assert_declared::<EnumRow>();
 /// signed underlying type), its name, its place relative to the enum's start.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(C)]
-pub type ConstRow(
-    pub value: u64,
-    pub name: u32,
-    pub at: u32,
-    pub len: u32,
-    pub pad: [u8; 4],
-)
+pub type ConstRow(pub value: u64, pub name: u32, pub at: u32, pub len: u32, pub pad: [u8; 4])
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<ConstRow>()
-        == 0
-            + ::core::mem::size_of::<u64>()
+        == 0 + ::core::mem::size_of::<u64>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
@@ -1907,50 +1672,35 @@ impl blaze_format_core::declared::Declared for ConstRow {
         Part::Str("value"),
         Part::U64({
             let offset = Reflected::<ConstRow>::offset::<{ Reflected::<ConstRow>::COUNT }>("value");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field value",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field value",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u64 as Record>::SCHEMA),
         Part::Str("name"),
         Part::U64({
             let offset = Reflected::<ConstRow>::offset::<{ Reflected::<ConstRow>::COUNT }>("name");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field name",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field name",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("at"),
         Part::U64({
             let offset = Reflected::<ConstRow>::offset::<{ Reflected::<ConstRow>::COUNT }>("at");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field at",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field at",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("len"),
         Part::U64({
             let offset = Reflected::<ConstRow>::offset::<{ Reflected::<ConstRow>::COUNT }>("len");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field len",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field len",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("pad"),
         Part::U64({
             let offset = Reflected::<ConstRow>::offset::<{ Reflected::<ConstRow>::COUNT }>("pad");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field pad",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field pad",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<[u8; 4] as Record>::SCHEMA),
@@ -1993,8 +1743,7 @@ pub type FnRow(
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<FnRow>()
-        == 0
-            + ::core::mem::size_of::<u32>()
+        == 0 + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
@@ -2019,159 +1768,114 @@ impl blaze_format_core::declared::Declared for FnRow {
         Part::Str("name"),
         Part::U64({
             let offset = Reflected::<FnRow>::offset::<{ Reflected::<FnRow>::COUNT }>("name");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field name",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field name",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("ns"),
         Part::U64({
             let offset = Reflected::<FnRow>::offset::<{ Reflected::<FnRow>::COUNT }>("ns");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field ns",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field ns",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("symbol"),
         Part::U64({
             let offset = Reflected::<FnRow>::offset::<{ Reflected::<FnRow>::COUNT }>("symbol");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field symbol",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field symbol",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("ty"),
         Part::U64({
             let offset = Reflected::<FnRow>::offset::<{ Reflected::<FnRow>::COUNT }>("ty");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field ty",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field ty",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("owner"),
         Part::U64({
             let offset = Reflected::<FnRow>::offset::<{ Reflected::<FnRow>::COUNT }>("owner");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field owner",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field owner",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("params_start"),
         Part::U64({
             let offset = Reflected::<FnRow>::offset::<{ Reflected::<FnRow>::COUNT }>("params_start");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field params_start",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field params_start",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("params_len"),
         Part::U64({
             let offset = Reflected::<FnRow>::offset::<{ Reflected::<FnRow>::COUNT }>("params_len");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field params_len",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field params_len",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("attrs"),
         Part::U64({
             let offset = Reflected::<FnRow>::offset::<{ Reflected::<FnRow>::COUNT }>("attrs");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field attrs",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field attrs",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("header"),
         Part::U64({
             let offset = Reflected::<FnRow>::offset::<{ Reflected::<FnRow>::COUNT }>("header");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field header",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field header",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("at"),
         Part::U64({
             let offset = Reflected::<FnRow>::offset::<{ Reflected::<FnRow>::COUNT }>("at");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field at",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field at",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("len"),
         Part::U64({
             let offset = Reflected::<FnRow>::offset::<{ Reflected::<FnRow>::COUNT }>("len");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field len",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field len",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("method"),
         Part::U64({
             let offset = Reflected::<FnRow>::offset::<{ Reflected::<FnRow>::COUNT }>("method");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field method",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field method",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("linkage"),
         Part::U64({
             let offset = Reflected::<FnRow>::offset::<{ Reflected::<FnRow>::COUNT }>("linkage");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field linkage",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field linkage",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("body"),
         Part::U64({
             let offset = Reflected::<FnRow>::offset::<{ Reflected::<FnRow>::COUNT }>("body");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field body",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field body",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("pad"),
         Part::U64({
             let offset = Reflected::<FnRow>::offset::<{ Reflected::<FnRow>::COUNT }>("pad");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field pad",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field pad",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
     ]);
 
-    type Layout = blaze_format_core::declared::Fields<
-        (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u8, (u8, (u8, (u8,
-            ()))))))))))))))),
-    >;
+    type Layout = blaze_format_core::declared::Fields<(
+        u32,
+        (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u8, (u8, (u8, (u8, ())))))))))))))),
+    )>;
 }
 
 const _: () = blaze_format_core::declared::assert_declared::<FnRow>();
@@ -2199,8 +1903,7 @@ pub type VarRow(
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<VarRow>()
-        == 0
-            + ::core::mem::size_of::<u64>()
+        == 0 + ::core::mem::size_of::<u64>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
@@ -2222,147 +1925,104 @@ impl blaze_format_core::declared::Declared for VarRow {
         Part::Str("init_bits"),
         Part::U64({
             let offset = Reflected::<VarRow>::offset::<{ Reflected::<VarRow>::COUNT }>("init_bits");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field init_bits",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field init_bits",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u64 as Record>::SCHEMA),
         Part::Str("name"),
         Part::U64({
             let offset = Reflected::<VarRow>::offset::<{ Reflected::<VarRow>::COUNT }>("name");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field name",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field name",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("ns"),
         Part::U64({
             let offset = Reflected::<VarRow>::offset::<{ Reflected::<VarRow>::COUNT }>("ns");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field ns",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field ns",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("symbol"),
         Part::U64({
             let offset = Reflected::<VarRow>::offset::<{ Reflected::<VarRow>::COUNT }>("symbol");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field symbol",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field symbol",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("ty"),
         Part::U64({
             let offset = Reflected::<VarRow>::offset::<{ Reflected::<VarRow>::COUNT }>("ty");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field ty",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field ty",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("attrs"),
         Part::U64({
             let offset = Reflected::<VarRow>::offset::<{ Reflected::<VarRow>::COUNT }>("attrs");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field attrs",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field attrs",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("header"),
         Part::U64({
             let offset = Reflected::<VarRow>::offset::<{ Reflected::<VarRow>::COUNT }>("header");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field header",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field header",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("at"),
         Part::U64({
             let offset = Reflected::<VarRow>::offset::<{ Reflected::<VarRow>::COUNT }>("at");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field at",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field at",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("len"),
         Part::U64({
             let offset = Reflected::<VarRow>::offset::<{ Reflected::<VarRow>::COUNT }>("len");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field len",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field len",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("linkage"),
         Part::U64({
             let offset = Reflected::<VarRow>::offset::<{ Reflected::<VarRow>::COUNT }>("linkage");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field linkage",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field linkage",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("init"),
         Part::U64({
             let offset = Reflected::<VarRow>::offset::<{ Reflected::<VarRow>::COUNT }>("init");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field init",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field init",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("pad"),
         Part::U64({
             let offset = Reflected::<VarRow>::offset::<{ Reflected::<VarRow>::COUNT }>("pad");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field pad",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field pad",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<[u8; 6] as Record>::SCHEMA),
     ]);
 
-    type Layout = blaze_format_core::declared::Fields<
-        (u64, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u8, (u8, ([u8; 6], ())))))))))))),
-    >;
+    type Layout = blaze_format_core::declared::Fields<(
+        u64,
+        (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u8, (u8, ([u8; 6], ()))))))))))),
+    )>;
 }
 
 const _: () = blaze_format_core::declared::assert_declared::<VarRow>();
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(C)]
-pub type TypedefRow(
-    pub name: u32,
-    pub ns: u32,
-    pub ty: u32,
-    pub header: u32,
-    pub at: u32,
-    pub len: u32,
-)
+pub type TypedefRow(pub name: u32, pub ns: u32, pub ty: u32, pub header: u32, pub at: u32, pub len: u32)
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<TypedefRow>()
-        == 0
-            + ::core::mem::size_of::<u32>()
+        == 0 + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
@@ -2378,60 +2038,42 @@ impl blaze_format_core::declared::Declared for TypedefRow {
         Part::Str("name"),
         Part::U64({
             let offset = Reflected::<TypedefRow>::offset::<{ Reflected::<TypedefRow>::COUNT }>("name");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field name",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field name",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("ns"),
         Part::U64({
             let offset = Reflected::<TypedefRow>::offset::<{ Reflected::<TypedefRow>::COUNT }>("ns");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field ns",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field ns",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("ty"),
         Part::U64({
             let offset = Reflected::<TypedefRow>::offset::<{ Reflected::<TypedefRow>::COUNT }>("ty");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field ty",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field ty",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("header"),
         Part::U64({
             let offset = Reflected::<TypedefRow>::offset::<{ Reflected::<TypedefRow>::COUNT }>("header");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field header",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field header",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("at"),
         Part::U64({
             let offset = Reflected::<TypedefRow>::offset::<{ Reflected::<TypedefRow>::COUNT }>("at");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field at",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field at",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("len"),
         Part::U64({
             let offset = Reflected::<TypedefRow>::offset::<{ Reflected::<TypedefRow>::COUNT }>("len");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field len",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field len",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
@@ -2473,8 +2115,7 @@ pub type MacroRow(
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<MacroRow>()
-        == 0
-            + ::core::mem::size_of::<u64>()
+        == 0 + ::core::mem::size_of::<u64>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
@@ -2496,128 +2137,93 @@ impl blaze_format_core::declared::Declared for MacroRow {
         Part::Str("value"),
         Part::U64({
             let offset = Reflected::<MacroRow>::offset::<{ Reflected::<MacroRow>::COUNT }>("value");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field value",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field value",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u64 as Record>::SCHEMA),
         Part::Str("name"),
         Part::U64({
             let offset = Reflected::<MacroRow>::offset::<{ Reflected::<MacroRow>::COUNT }>("name");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field name",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field name",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("ty"),
         Part::U64({
             let offset = Reflected::<MacroRow>::offset::<{ Reflected::<MacroRow>::COUNT }>("ty");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field ty",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field ty",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("var"),
         Part::U64({
             let offset = Reflected::<MacroRow>::offset::<{ Reflected::<MacroRow>::COUNT }>("var");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field var",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field var",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("str_start"),
         Part::U64({
             let offset = Reflected::<MacroRow>::offset::<{ Reflected::<MacroRow>::COUNT }>("str_start");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field str_start",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field str_start",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("str_len"),
         Part::U64({
             let offset = Reflected::<MacroRow>::offset::<{ Reflected::<MacroRow>::COUNT }>("str_len");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field str_len",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field str_len",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("header"),
         Part::U64({
             let offset = Reflected::<MacroRow>::offset::<{ Reflected::<MacroRow>::COUNT }>("header");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field header",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field header",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("at"),
         Part::U64({
             let offset = Reflected::<MacroRow>::offset::<{ Reflected::<MacroRow>::COUNT }>("at");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field at",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field at",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("len"),
         Part::U64({
             let offset = Reflected::<MacroRow>::offset::<{ Reflected::<MacroRow>::COUNT }>("len");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field len",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field len",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("kind"),
         Part::U64({
             let offset = Reflected::<MacroRow>::offset::<{ Reflected::<MacroRow>::COUNT }>("kind");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field kind",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field kind",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("deref"),
         Part::U64({
             let offset = Reflected::<MacroRow>::offset::<{ Reflected::<MacroRow>::COUNT }>("deref");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field deref",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field deref",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("pad"),
         Part::U64({
             let offset = Reflected::<MacroRow>::offset::<{ Reflected::<MacroRow>::COUNT }>("pad");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field pad",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field pad",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<[u8; 6] as Record>::SCHEMA),
     ]);
 
-    type Layout = blaze_format_core::declared::Fields<
-        (u64, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u8, (u8, ([u8; 6], ())))))))))))),
-    >;
+    type Layout = blaze_format_core::declared::Fields<(
+        u64,
+        (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u32, (u8, (u8, ([u8; 6], ()))))))))))),
+    )>;
 }
 
 const _: () = blaze_format_core::declared::assert_declared::<MacroRow>();
@@ -2639,8 +2245,7 @@ pub type UnexpressedRow(
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<UnexpressedRow>()
-        == 0
-            + ::core::mem::size_of::<u32>()
+        == 0 + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
             + ::core::mem::size_of::<u32>()
@@ -2658,80 +2263,56 @@ impl blaze_format_core::declared::Declared for UnexpressedRow {
         Part::Str("name"),
         Part::U64({
             let offset = Reflected::<UnexpressedRow>::offset::<{ Reflected::<UnexpressedRow>::COUNT }>("name");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field name",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field name",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("ns"),
         Part::U64({
             let offset = Reflected::<UnexpressedRow>::offset::<{ Reflected::<UnexpressedRow>::COUNT }>("ns");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field ns",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field ns",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("header"),
         Part::U64({
             let offset = Reflected::<UnexpressedRow>::offset::<{ Reflected::<UnexpressedRow>::COUNT }>("header");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field header",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field header",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("at"),
         Part::U64({
             let offset = Reflected::<UnexpressedRow>::offset::<{ Reflected::<UnexpressedRow>::COUNT }>("at");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field at",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field at",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("len"),
         Part::U64({
             let offset = Reflected::<UnexpressedRow>::offset::<{ Reflected::<UnexpressedRow>::COUNT }>("len");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field len",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field len",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u32 as Record>::SCHEMA),
         Part::Str("kind"),
         Part::U64({
             let offset = Reflected::<UnexpressedRow>::offset::<{ Reflected::<UnexpressedRow>::COUNT }>("kind");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field kind",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field kind",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("cause"),
         Part::U64({
             let offset = Reflected::<UnexpressedRow>::offset::<{ Reflected::<UnexpressedRow>::COUNT }>("cause");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field cause",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field cause",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("pad"),
         Part::U64({
             let offset = Reflected::<UnexpressedRow>::offset::<{ Reflected::<UnexpressedRow>::COUNT }>("pad");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field pad",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field pad",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<[u8; 2] as Record>::SCHEMA),
@@ -2746,17 +2327,11 @@ const _: () = blaze_format_core::declared::assert_declared::<UnexpressedRow>();
 /// alignment, the byte order (1 little-endian) and whether plain `char` is signed.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(C)]
-pub type AbiRow(
-    pub pointer_size: u8,
-    pub pointer_align: u8,
-    pub little_endian: u8,
-    pub char_signed: u8,
-)
+pub type AbiRow(pub pointer_size: u8, pub pointer_align: u8, pub little_endian: u8, pub char_signed: u8)
 
 const _: () = ::core::assert!(
     ::core::mem::size_of::<AbiRow>()
-        == 0
-            + ::core::mem::size_of::<u8>()
+        == 0 + ::core::mem::size_of::<u8>()
             + ::core::mem::size_of::<u8>()
             + ::core::mem::size_of::<u8>()
             + ::core::mem::size_of::<u8>(),
@@ -2770,40 +2345,28 @@ impl blaze_format_core::declared::Declared for AbiRow {
         Part::Str("pointer_size"),
         Part::U64({
             let offset = Reflected::<AbiRow>::offset::<{ Reflected::<AbiRow>::COUNT }>("pointer_size");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field pointer_size",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field pointer_size",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("pointer_align"),
         Part::U64({
             let offset = Reflected::<AbiRow>::offset::<{ Reflected::<AbiRow>::COUNT }>("pointer_align");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field pointer_align",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field pointer_align",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("little_endian"),
         Part::U64({
             let offset = Reflected::<AbiRow>::offset::<{ Reflected::<AbiRow>::COUNT }>("little_endian");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field little_endian",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field little_endian",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
         Part::Str("char_signed"),
         Part::U64({
             let offset = Reflected::<AbiRow>::offset::<{ Reflected::<AbiRow>::COUNT }>("char_signed");
-            ::core::assert!(
-                offset != ::core::primitive::usize::MAX,
-                "missing reflected field char_signed",
-            );
+            ::core::assert!(offset != ::core::primitive::usize::MAX, "missing reflected field char_signed",);
             blaze_format_core::derive_record::usize_to_u64(offset)
         }),
         Part::Schema(<u8 as Record>::SCHEMA),
@@ -2829,10 +2392,7 @@ pub type Field(
 )
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub type Bitfield(
-    pub width: u32,
-    pub unit: u32,
-)
+pub type Bitfield(pub width: u32, pub unit: u32)
 
 /// A record's definition.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2851,12 +2411,7 @@ pub type RecordBody<'l>(
 
 /// An enum constant as a front end gives it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub type EnumConst(
-    pub name: Name,
-    pub value: u64,
-    pub at: u32,
-    pub len: u32,
-)
+pub type EnumConst(pub name: Name, pub value: u64, pub at: u32, pub len: u32)
 
 /// A function as a front end gives it to [`DeclsBuilder::function`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2900,59 +2455,59 @@ pub type MacroValue<'l> {
     /// The value's bits (as [`ConstRow::value`]) and its integer type: an integer type, `_Bool`,
     /// or a typedef or enum of one (`#define NPY_MAXDIMS ((int)64)` and a macro cast to an enum
     /// type are both constants of their type).
-    Int( bits: u64, ty: TypeId ) |
+    Int(bits: u64, ty: TypeId) |
     /// The value and its floating type (four or eight bytes), through typedefs.
-    Float( value: f64, ty: TypeId ) |
+    Float(value: f64, ty: TypeId) |
     /// A narrow string's bytes, without the NUL C adds, and its character type.
-    Str( bytes: &'l [u8], ty: TypeId ) |
+    Str(bytes: &'l [u8], ty: TypeId) |
     /// Entry `index` of the table `table` (a pointer or an array variable), cast to `ty` (a
     /// pointer type, through typedefs), read through when `deref`:
     /// `#define PyArray_Type (*(PyTypeObject *)PyArray_API[2])` (numpy __multiarray_api.h:652)
     /// and the function slot `(*(unsigned int (*)(void)) PyArray_API[0])` (:650).
-    Slot( table: VarId, index: u64, ty: TypeId, deref: bool ) |
+    Slot(table: VarId, index: u64, ty: TypeId, deref: bool) |
     /// The address of `variable`: `#define Py_None (&_Py_NoneStruct)` (cpython object.h:1106).
-    AddressOf( variable: VarId )
+    AddressOf(variable: VarId)
 }
 
 /// Why a model is not one the builder takes: each names the row and what is wrong (rule 19).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub type ModelError {
     /// Noninteger base, out-of-range value or enumerators on a forward declaration.
-    BadEnum( decl: EnumId ) |
+    BadEnum(decl: EnumId) |
     /// A scalar or the model's ABI row (`None`) disagrees with the requested target.
-    TargetMismatch( ty: Option<TypeId> ) |
+    TargetMismatch(ty: Option<TypeId>) |
     /// More `what` than a `u32` numbers.
-    TooLarge( what: &'static str ) |
+    TooLarge(what: &'static str) |
     /// A type names a type, a declaration, a name or a header the builder has not made.
-    Dangling( what: &'static str, index: u32 ) |
+    Dangling(what: &'static str, index: u32) |
     /// A record or enum defined twice.
-    Redefined( what: &'static str, index: u32 ) |
+    Redefined(what: &'static str, index: u32) |
     /// Two declarations of one name in one namespace and table (C has one of each; an overload
     /// set's members differ by symbol).
-    Duplicate( kind: DeclKind, name: Name ) |
+    Duplicate(kind: DeclKind, name: Name) |
     /// Invalid record stride, packing or field placement.
-    BadLayout( record: RecordId ) |
+    BadLayout(record: RecordId) |
     /// A named zero-width bitfield, bits outside their unit, or a missing or out-of-bounds unit.
-    Bitfield( record: RecordId, field: u32 ) |
+    Bitfield(record: RecordId, field: u32) |
     /// A function declaration whose type is not a function type, or whose parameter names are
     /// not one per parameter.
-    NotAFunction( name: Name ) |
+    NotAFunction(name: Name) |
     /// A type nested deeper than [`MOST_DEPTH`] (rule 18: a walk has a bound).
-    TooDeep( ty: TypeId ) |
+    TooDeep(ty: TypeId) |
     /// A name that is not a C identifier (empty, or a byte outside `[A-Za-z0-9_$]`).
-    BadName( name: Name ) |
+    BadName(name: Name) |
     /// A header path [`crate::place::RelPath`] refuses.
-    BadHeader( header: u32, error: PlaceError ) |
+    BadHeader(header: u32, error: PlaceError) |
     /// A linkage the declaration cannot have: an `inline` variable, or a variable of internal
     /// linkage that is only declared ([`VarInit::Absent`]: C makes a file-scope `static`
     /// a tentative definition, which is [`VarInit::Zero`]).
-    BadLinkage( name: Name ) |
+    BadLinkage(name: Name) |
     /// A function defined twice (two rows of one symbol with a body), or two rows of one symbol
     /// whose types or linkages differ: not a declaration and its definition.
-    Redeclared( name: Name ) |
+    Redeclared(name: Name) |
     /// A [`MacroValue::Slot`] whose table is not a pointer or an array, or whose type is not a
     /// pointer.
-    NotASlot( name: Name )
+    NotASlot(name: Name)
 }
 
 /// The deepest a type may nest (a pointer to an array of pointers to ..): far past any header's.
@@ -3096,8 +2651,12 @@ impl<'a> DeclsBuilder<'a> {
         if !is_c_identifier(text) {
             return Err(ModelError::BadName { name: Name(k) });
         }
-        with alloc = self.alloc { self.name_bytes.extend_from_slice(text.as_bytes()); }
-        with alloc = self.alloc { self.name_ends.push(end); }
+        with alloc = self.alloc {
+            self.name_bytes.extend_from_slice(text.as_bytes());
+        }
+        with alloc = self.alloc {
+            self.name_ends.push(end);
+        }
         Ok(Name(k))
     }
 
@@ -3105,7 +2664,9 @@ impl<'a> DeclsBuilder<'a> {
     pub fn header(mut self, move root: Root, path: &str) -> Result<HeaderId, ModelError> {
         let k = count(self.headers.len(), "headers")?;
         let rel = RelPath::new(path).map_err(|error| ModelError::BadHeader { header: k, error })?;
-        with alloc = self.alloc { self.headers.push(HeaderRow { path: crate::place::path_digest(root, rel), root: root.byte(), pad: [0; 3] }); }
+        with alloc = self.alloc {
+            self.headers.push(HeaderRow { path: crate::place::path_digest(root, rel), root: root.byte(), pad: [0; 3] });
+        }
         Ok(HeaderId(k))
     }
 
@@ -3114,7 +2675,9 @@ impl<'a> DeclsBuilder<'a> {
         self.name_ok(name)?;
         self.ns_ok(parent)?;
         let k = count(self.namespaces.len(), "namespaces")?;
-        with alloc = self.alloc { self.namespaces.push(NamespaceRow { name: name.0, parent: parent.0 }); }
+        with alloc = self.alloc {
+            self.namespaces.push(NamespaceRow { name: name.0, parent: parent.0 });
+        }
         Ok(NsId(k))
     }
 
@@ -3163,7 +2726,9 @@ impl<'a> DeclsBuilder<'a> {
                 let len = count(params.len(), "parameters")?;
                 check_growth(self.type_lists.len(), params.len(), "parameter lists")?;
                 for param in params {
-                    with alloc = self.alloc { self.type_lists.push(param.0); }
+                    with alloc = self.alloc {
+                        self.type_lists.push(param.0);
+                    }
                 }
                 let flags = if variadic { tag::VARIADIC } else { 0 } | if prototyped { tag::PROTOTYPED } else { 0 };
                 row(tag::FUNCTION, Quals::NONE, result.0, start, len, flags, conv.byte())
@@ -3192,7 +2757,9 @@ impl<'a> DeclsBuilder<'a> {
                 row(tag::UNEXPRESSIBLE, Quals::NONE, size, align, 0, 0, cause.byte())
             }
         };
-        with alloc = self.alloc { self.types.push(row); }
+        with alloc = self.alloc {
+            self.types.push(row);
+        }
         Ok(TypeId(k))
     }
 
@@ -3280,7 +2847,9 @@ impl<'a> DeclsBuilder<'a> {
         check_growth(self.bases.len(), body.bases.len(), "bases")?;
         for field in body.fields {
             let (width, unit, bitfield) = match field.bitfield {
-                Some(bits) => (bits.width, units_start.checked_add(bits.unit).ok_or(ModelError::TooLarge { what: "units" })?, 1),
+                Some(bits) => {
+                    (bits.width, units_start.checked_add(bits.unit).ok_or(ModelError::TooLarge { what: "units" })?, 1)
+                }
                 None => (0, NONE, 0),
             };
             with alloc = self.alloc {
@@ -3298,10 +2867,14 @@ impl<'a> DeclsBuilder<'a> {
             }
         }
         for &(offset, size) in body.units {
-            with alloc = self.alloc { self.units.push(UnitRow { offset, size }); }
+            with alloc = self.alloc {
+                self.units.push(UnitRow { offset, size });
+            }
         }
         for &(base, offset, virt) in body.bases {
-            with alloc = self.alloc { self.bases.push(BaseRow { offset, record: base.0, flags: u8::from(virt), pad: [0; 3] }); }
+            with alloc = self.alloc {
+                self.bases.push(BaseRow { offset, record: base.0, flags: u8::from(virt), pad: [0; 3] });
+            }
         }
         let row = self.records.get_mut_at(at(record.0)).ok_or(missing)?;
         row.size = body.size;
@@ -3320,7 +2893,12 @@ impl<'a> DeclsBuilder<'a> {
 
     /// An enum named `name` (`None`: anonymous), declared; [`DeclsBuilder::define_enum`] gives
     /// its constants.
-    pub fn declare_enum(mut self, move name: Option<Name>, move ns: NsId, move origin: Origin) -> Result<EnumId, ModelError> {
+    pub fn declare_enum(
+        mut self,
+        move name: Option<Name>,
+        move ns: NsId,
+        move origin: Origin,
+    ) -> Result<EnumId, ModelError> {
         let name = self.opt_name(name)?;
         self.ns_ok(ns)?;
         self.header_ok(origin.header)?;
@@ -3372,7 +2950,9 @@ impl<'a> DeclsBuilder<'a> {
         let start = count(self.consts.len(), "enum constants")?;
         check_growth(self.consts.len(), consts.len(), "enum constants")?;
         for c in consts {
-            with alloc = self.alloc { self.consts.push(ConstRow { value: c.value, name: c.name.0, at: c.at, len: c.len, pad: [0; 4] }); }
+            with alloc = self.alloc {
+                self.consts.push(ConstRow { value: c.value, name: c.name.0, at: c.at, len: c.len, pad: [0; 4] });
+            }
         }
         let row = self.enums.get_mut_at(at(decl.0)).ok_or(missing)?;
         row.underlying = underlying.0;
@@ -3383,14 +2963,22 @@ impl<'a> DeclsBuilder<'a> {
         Ok(())
     }
 
-    pub fn typedef(mut self, move name: Name, move ns: NsId, move ty: TypeId, move origin: Origin) -> Result<TypedefId, ModelError> {
+    pub fn typedef(
+        mut self,
+        move name: Name,
+        move ns: NsId,
+        move ty: TypeId,
+        move origin: Origin,
+    ) -> Result<TypedefId, ModelError> {
         self.name_ok(name)?;
         self.ns_ok(ns)?;
         self.ty_ok(ty)?;
         self.header_ok(origin.header)?;
         let k = count(self.typedefs.len(), "typedefs")?;
         let (header, at, len) = origin_parts(origin);
-        with alloc = self.alloc { self.typedefs.push(TypedefRow { name: name.0, ns: ns.0, ty: ty.0, header, at, len }); }
+        with alloc = self.alloc {
+            self.typedefs.push(TypedefRow { name: name.0, ns: ns.0, ty: ty.0, header, at, len });
+        }
         Ok(TypedefId(k))
     }
 
@@ -3419,7 +3007,9 @@ impl<'a> DeclsBuilder<'a> {
         let start = count(self.name_lists.len(), "parameter names")?;
         check_growth(self.name_lists.len(), f.param_names.len(), "parameter names")?;
         for name in f.param_names {
-            with alloc = self.alloc { self.name_lists.push(name.map_or(NONE, |n| n.0)); }
+            with alloc = self.alloc {
+                self.name_lists.push(name.map_or(NONE, |n| n.0));
+            }
         }
         let (header, at, len) = origin_parts(f.origin);
         with alloc = self.alloc {
@@ -3488,7 +3078,12 @@ impl<'a> DeclsBuilder<'a> {
 
     /// An object-like macro that is a constant, or that names a variable (a table's slot, a
     /// variable's address).
-    pub fn constant(mut self, move name: Name, move value: MacroValue<'_>, move origin: Origin) -> Result<(), ModelError> {
+    pub fn constant(
+        mut self,
+        move name: Name,
+        move value: MacroValue<'_>,
+        move origin: Origin,
+    ) -> Result<(), ModelError> {
         self.name_ok(name)?;
         self.header_ok(origin.header)?;
         let (kind, ty, bits, var, deref, str_start, str_len) = match value {
@@ -3504,7 +3099,9 @@ impl<'a> DeclsBuilder<'a> {
             MacroValue::Str { bytes, ty } => {
                 let start = count(self.strings.len(), "string bytes")?;
                 check_growth(self.strings.len(), bytes.len(), "string bytes")?;
-                with alloc = self.alloc { self.strings.extend_from_slice(bytes); }
+                with alloc = self.alloc {
+                    self.strings.extend_from_slice(bytes);
+                }
                 (value::STR, ty, 0, NONE, 0, start, count(bytes.len(), "string bytes")?)
             }
             MacroValue::Slot { table, index, ty, deref } => {
@@ -3550,7 +3147,14 @@ impl<'a> DeclsBuilder<'a> {
     }
 
     /// A declaration the model cannot hold, by its cause.
-    pub fn unexpressed(mut self, move name: Name, move ns: NsId, move kind: DeclKind, move cause: Unexpressed, move origin: Origin) -> Result<(), ModelError> {
+    pub fn unexpressed(
+        mut self,
+        move name: Name,
+        move ns: NsId,
+        move kind: DeclKind,
+        move cause: Unexpressed,
+        move origin: Origin,
+    ) -> Result<(), ModelError> {
         self.name_ok(name)?;
         self.ns_ok(ns)?;
         self.header_ok(origin.header)?;

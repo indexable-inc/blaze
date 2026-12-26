@@ -13,8 +13,8 @@
 
 use core::fmt;
 
-use blaze_name::UserName;
 use blaze_file_system::{Dir, ReadWrite, UserFacts};
+use blaze_name::UserName;
 use blaze_runtime::io::Io;
 
 /// The user: from [`crate::User::of`].

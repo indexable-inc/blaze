@@ -33,11 +33,7 @@ pub struct CsvLimits {
 
 impl CsvLimits {
     /// Generous default bounds (16 MiB, 1,000,000 rows, 4,000,000 fields).
-    pub const USUAL: Self = Self {
-        most_bytes: 16 << 20,
-        most_rows: 1_000_000,
-        most_fields: 4_000_000,
-    };
+    pub const USUAL: Self = Self { most_bytes: 16 << 20, most_rows: 1_000_000, most_fields: 4_000_000 };
 
     /// Alias matching `blaze_json::Limits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
@@ -170,10 +166,7 @@ impl fmt::Display for CsvError {
 impl core::error::Error for CsvError {}
 
 /// Parse RFC 4180 CSV/TSV text into a flat [`Table`] allocated in `opts.alloc`.
-pub fn parse_in<'a, A: Allocator + Copy>(
-    text: &'a str,
-    opts: CsvOpts<A>,
-) -> Result<Table<'a, A>, CsvError> {
+pub fn parse_in<'a, A: Allocator + Copy>(text: &'a str, opts: CsvOpts<A>) -> Result<Table<'a, A>, CsvError> {
     let scan_opts = Scan { delimiter: opts.delimiter, shape: opts.shape, limits: opts.limits };
     let mut fields = Vec::new_in(opts.alloc);
     let mut row_ends = Vec::new_in(opts.alloc);
@@ -182,12 +175,18 @@ pub fn parse_in<'a, A: Allocator + Copy>(
             Event::Field(span) => {
                 let field = span.decode(opts.alloc)?;
                 fields.try_push(field).map_err(|r| CsvError {
-                    row: span.row, col: span.col, offset: span.end, why: CsvWhy::Alloc(r.why),
+                    row: span.row,
+                    col: span.col,
+                    offset: span.end,
+                    why: CsvWhy::Alloc(r.why),
                 })?;
             }
             Event::Row { row, fields: col, end } => {
                 row_ends.try_push(fields.len()).map_err(|r| CsvError {
-                    row, col, offset: end, why: CsvWhy::Alloc(r.why),
+                    row,
+                    col,
+                    offset: end,
+                    why: CsvWhy::Alloc(r.why),
                 })?;
             }
         }
@@ -242,12 +241,7 @@ pub fn scan<'a>(
     mut visit: impl FnMut(Event<'a>) -> Result<(), CsvError>,
 ) -> Result<Counts, CsvError> {
     if matches!(opts.delimiter, b'"' | b'\r' | b'\n') || opts.delimiter >= 0x80 {
-        return Err(CsvError {
-            row: 1,
-            col: 1,
-            offset: 0,
-            why: CsvWhy::InvalidDelimiter { byte: opts.delimiter },
-        });
+        return Err(CsvError { row: 1, col: 1, offset: 0, why: CsvWhy::InvalidDelimiter { byte: opts.delimiter } });
     }
     if text.len() > opts.limits.most_bytes {
         return Err(CsvError {
@@ -402,12 +396,18 @@ fn parse_quoted<'a>(
 impl<'a> Span<'a> {
     fn decode<A: Allocator>(self, alloc: A) -> Result<Field<'a, A>, CsvError> {
         let Span { text: raw, quoting, row, col, end } = self;
-        if quoting != Quoting::Escaped { return Ok(Field::Borrowed(raw)); }
+        if quoting != Quoting::Escaped {
+            return Ok(Field::Borrowed(raw));
+        }
         let content_end = end - 1;
         let content_start = content_end - raw.len();
         let open_pos = content_start - 1;
-        let mut unescaped = String::try_with_capacity_in(raw.len(), alloc)
-            .map_err(|e| CsvError { row, col, offset: open_pos, why: CsvWhy::Alloc(e) })?;
+        let mut unescaped = String::try_with_capacity_in(raw.len(), alloc).map_err(|e| CsvError {
+            row,
+            col,
+            offset: open_pos,
+            why: CsvWhy::Alloc(e),
+        })?;
         let raw_bytes = raw.as_bytes();
         let mut seg_start = 0usize;
         let mut j = 0usize;
@@ -464,9 +464,7 @@ fn write_row_into_planted<W: fmt::Write, S: AsRef<str>>(
         }
         let s = field.as_ref();
         let needs_quote = (fields.len() == 1 && s.is_empty())
-            || s.as_bytes()
-                .iter()
-                .any(|&b| b == delimiter || b == b'"' || b == b'\n' || b == b'\r');
+            || s.as_bytes().iter().any(|&b| b == delimiter || b == b'"' || b == b'\n' || b == b'\r');
         if needs_quote {
             out.write_char('"')?;
             for ch in s.chars() {
@@ -481,11 +479,7 @@ fn write_row_into_planted<W: fmt::Write, S: AsRef<str>>(
             out.write_str(s)?;
         }
     }
-    if crlf {
-        out.write_str("\r\n")
-    } else {
-        out.write_char('\n')
-    }
+    if crlf { out.write_str("\r\n") } else { out.write_char('\n') }
 }
 
 #[cfg(test)]
@@ -501,7 +495,9 @@ mod tests {
     fn every_delimiter_preserves_quotes_and_carriage_returns() {
         let h = heap();
         for delimiter in 0..=127u8 {
-            if matches!(delimiter, b'"' | b'\r' | b'\n') { continue; }
+            if matches!(delimiter, b'"' | b'\r' | b'\n') {
+                continue;
+            }
             let opts = Scan { delimiter, shape: RowShape::Ragged, limits: CsvLimits::USUAL };
             let d = char::from(delimiter);
             let text = format_in!(h.alloc(), "\"x\"\"y\"{d}α\rβ{d}\r\n{d}é\r");
@@ -513,12 +509,15 @@ mod tests {
                     index += 1;
                 }
                 Ok(())
-            }).unwrap();
+            })
+            .unwrap();
             assert_eq!(counts, Counts { rows: 2, fields: 5 });
             assert_eq!(spans, [("x\"\"y", 6), ("α\rβ", 12), ("", 13), ("", 15), ("é\r", 19)]);
             let bad = format_in!(h.alloc(), "α{d}β\"γ");
-            assert_eq!(scan(bad.as_str(), opts, |_| Ok(())).unwrap_err(),
-                CsvError { row: 1, col: 2, offset: 5, why: CsvWhy::QuoteInUnquotedField });
+            assert_eq!(
+                scan(bad.as_str(), opts, |_| Ok(())).unwrap_err(),
+                CsvError { row: 1, col: 2, offset: 5, why: CsvWhy::QuoteInUnquotedField }
+            );
         }
     }
 
@@ -533,12 +532,14 @@ mod tests {
                 count += 1;
             }
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!((stats.rows, stats.fields), (1, 3));
         assert_eq!(spans, [("x", Quoting::Plain), ("y", Quoting::Quoted), ("z\"\"!", Quoting::Escaped)]);
         for bad in ["bare\"quote", "\"unterminated", "\"after\"x"] {
             let h = heap();
-            let table = parse_in(bad, CsvOpts { delimiter: b',', shape: opts.shape, limits: opts.limits, alloc: h.alloc() });
+            let table =
+                parse_in(bad, CsvOpts { delimiter: b',', shape: opts.shape, limits: opts.limits, alloc: h.alloc() });
             assert_eq!(scan(bad, opts, |_| Ok(())).unwrap_err(), table.unwrap_err());
         }
     }
@@ -549,12 +550,7 @@ mod tests {
         let data = "name,note\r\n\"alice\",\"hello, \"\"world\"\"\nline2\"\r\nbob,plain\r\n";
         let table = parse_in(
             data,
-            CsvOpts {
-                delimiter: b',',
-                shape: RowShape::Rectangular,
-                limits: CsvLimits::USUAL,
-                alloc: h.alloc(),
-            },
+            CsvOpts { delimiter: b',', shape: RowShape::Rectangular, limits: CsvLimits::USUAL, alloc: h.alloc() },
         )
         .expect("parse csv");
         assert_eq!(table.row_count(), 3);
@@ -564,12 +560,7 @@ mod tests {
 
         let ragged = parse_in(
             "a,b\n1,2,3\n",
-            CsvOpts {
-                delimiter: b',',
-                shape: RowShape::Rectangular,
-                limits: CsvLimits::USUAL,
-                alloc: h.alloc(),
-            },
+            CsvOpts { delimiter: b',', shape: RowShape::Rectangular, limits: CsvLimits::USUAL, alloc: h.alloc() },
         );
         assert!(matches!(
             ragged,
@@ -586,20 +577,12 @@ mod tests {
     ) -> Result<(), Broke> {
         let mut encoded = OwnString::new_in(alloc);
         for row in rows {
-            write_row_into_planted(
-                row.as_slice(),
-                delimiter,
-                crlf,
-                &mut encoded,
-                plant_skip_quote_escape,
-            )
-            .expect("write");
+            write_row_into_planted(row.as_slice(), delimiter, crlf, &mut encoded, plant_skip_quote_escape)
+                .expect("write");
         }
-        let table = parse_in(
-            encoded.as_str(),
-            CsvOpts { delimiter, shape: RowShape::Ragged, limits: CsvLimits::USUAL, alloc },
-        )
-        .map_err(|e| Broke::Oracle(format_in!(alloc, "parse failed: {e}").as_str().into()))?;
+        let table =
+            parse_in(encoded.as_str(), CsvOpts { delimiter, shape: RowShape::Ragged, limits: CsvLimits::USUAL, alloc })
+                .map_err(|e| Broke::Oracle(format_in!(alloc, "parse failed: {e}").as_str().into()))?;
         if table.row_count() != rows.len() {
             return Err(Broke::Oracle(
                 format_in!(alloc, "row count mismatch: expected {}, got {}", rows.len(), table.row_count())
@@ -638,10 +621,7 @@ mod tests {
         Ok(())
     }
 
-    fn draw_rows<A: Allocator + Copy>(
-        tape: &blaze_sim::Tape,
-        alloc: A,
-    ) -> OwnVec<OwnVec<OwnString<A>, A>, A> {
+    fn draw_rows<A: Allocator + Copy>(tape: &blaze_sim::Tape, alloc: A) -> OwnVec<OwnVec<OwnString<A>, A>, A> {
         const PIECES: &[&str] = &["", "abc", ",", "\t", "\"", "\n", "\r\n", "café", "x\"y"];
         let num_rows = usize::try_from(tape.int_in(0..=8, "rows")).unwrap_or(0);
         let mut rows = OwnVec::new_in(alloc);

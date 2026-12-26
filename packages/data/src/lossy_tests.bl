@@ -7,9 +7,9 @@ use blaze_own::{BTreeMap, String, cap, planted::Planted, text::format};
 use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Tape, controls};
 
 use crate::{
-    Cursor, Decoded, FromValue, FromValueLossy, Int, ItemOutcome, Kind, LossyPlant, Map, Shape,
-    ShapeError, Sink, Tell, Value, decode_list_isolated, decode_lossy, decode_strict,
-    decode_versioned_str, merge_unknown_into, merge_unknown_into_planted,
+    Cursor, Decoded, FromValue, FromValueLossy, Int, ItemOutcome, Kind, LossyPlant, Map, Shape, ShapeError, Sink, Tell,
+    Value, decode_list_isolated, decode_lossy, decode_strict, decode_versioned_str, merge_unknown_into,
+    merge_unknown_into_planted,
 };
 
 use crate::test_support::{err as failure, ok, some};
@@ -73,22 +73,14 @@ struct ThemeV1 {
 
 impl FromValue<Heap> for ThemeV1 {
     fn from_value(c: &Cursor<'_, '_, Heap>) -> Result<ThemeV1, ShapeError<Heap>> {
-        c.fields(|f| {
-            Ok(ThemeV1 {
-                name: text(f.cursor("name")?.text()?),
-                bold: f.take_opt("bold")?.unwrap_or(false),
-            })
-        })
+        c.fields(|f| Ok(ThemeV1 { name: text(f.cursor("name")?.text()?), bold: f.take_opt("bold")?.unwrap_or(false) }))
     }
 }
 
 impl FromValueLossy<Heap> for ThemeV1 {
     fn from_value_lossy(c: &Cursor<'_, '_, Heap>) -> Result<Decoded<ThemeV1, Heap>, ShapeError<Heap>> {
         c.fields_lossy(|f| {
-            Ok(ThemeV1 {
-                name: text(f.cursor("name")?.text()?),
-                bold: f.opt_or_default("bold", || false)?,
-            })
+            Ok(ThemeV1 { name: text(f.cursor("name")?.text()?), bold: f.opt_or_default("bold", || false)? })
         })
     }
 }
@@ -285,11 +277,7 @@ fn strict_vs_lossy_missing_required_defaulted_and_unknown_fields() {
     let decoded = ok(decode_lossy::<ConfigV1, _>(&Cursor::root(&with_defaults, heap())));
     assert_eq!(
         decoded.value,
-        ConfigV1 {
-            schema: text("v1"),
-            font_size: 12,
-            theme: ThemeV1 { name: text("dark"), bold: false },
-        }
+        ConfigV1 { schema: text("v1"), font_size: 12, theme: ThemeV1 { name: text("dark"), bold: false } }
     );
     assert!(!decoded.is_exact());
     assert!(!decoded.has_unknown());
@@ -321,10 +309,7 @@ fn strict_vs_lossy_missing_required_defaulted_and_unknown_fields() {
     assert!(paths.iter().map(String::as_str).eq(["future_top", "theme.accent"]));
 
     // Exact document reports `is_exact() == true`.
-    let exact = v1()
-        .field("font_size", &14)
-        .entry("theme", dark().field("bold", &true).build())
-        .build();
+    let exact = v1().field("font_size", &14).entry("theme", dark().field("bold", &true).build()).build();
     let decoded = ok(decode_lossy::<ConfigV1, _>(&Cursor::root(&exact, heap())));
     assert!(decoded.is_exact());
     assert!(!decoded.has_unknown());
@@ -420,21 +405,15 @@ fn evolving_schema_v1_to_v2_downgrade_and_reupgrade_zero_data_loss() {
 #[test]
 fn merge_unknown_into_never_overwrites_existing_current_fields() {
     let theme = || Value::record(heap()).field("name", "solarized").field("nested", &42);
-    let mut current = Value::record(heap())
-        .field("font_size", &18)
-        .entry("theme", theme().build())
-        .build_map();
+    let mut current = Value::record(heap()).field("font_size", &18).entry("theme", theme().build()).build_map();
 
     let stale = Value::record(heap())
         .field("name", "stale")
         .entry("nested", Value::record(heap()).field("would_clobber", &true).build())
         .field("accent", "#ff00aa")
         .build();
-    let unknown = Value::record(heap())
-        .field("font_size", &999)
-        .field("future", &true)
-        .entry("theme", stale)
-        .build_map();
+    let unknown =
+        Value::record(heap()).field("font_size", &999).field("future", &true).entry("theme", stale).build_map();
 
     merge_unknown_into(&mut current, &unknown, heap());
 
@@ -483,10 +462,7 @@ fn versioned_str_dispatches_strictly_with_closest_match_hints() {
     let bad_ver = Value::record(heap()).field("version", "v3").build();
     let err = failure(decode_versioned_str(&Cursor::root(&bad_ver, heap()), "version", &["v1", "v2"]));
     assert_eq!(err.shape, Shape::UnknownVariant);
-    assert_eq!(
-        shown(err),
-        r#"version: unknown variant "v3" (did you mean "v1"?); known: "v1", "v2""#
-    );
+    assert_eq!(shown(err), r#"version: unknown variant "v3" (did you mean "v1"?); known: "v1", "v2""#);
 
     // Missing version key with near-miss typo.
     let typo_key = Value::record(heap()).field("verson", "v1").build();
@@ -526,9 +502,7 @@ impl FromValue<Heap> for HistoryBlock {
 }
 
 impl FromValueLossy<Heap> for HistoryBlock {
-    fn from_value_lossy(
-        c: &Cursor<'_, '_, Heap>,
-    ) -> Result<Decoded<HistoryBlock, Heap>, ShapeError<Heap>> {
+    fn from_value_lossy(c: &Cursor<'_, '_, Heap>) -> Result<Decoded<HistoryBlock, Heap>, ShapeError<Heap>> {
         c.fields_lossy(|f| {
             let version = text(f.version_str("version", &["v1"])?);
             let command = text(f.cursor("command")?.text()?);
@@ -540,9 +514,8 @@ impl FromValueLossy<Heap> for HistoryBlock {
 
 #[test]
 fn list_fault_isolation_degrades_corrupt_blocks_without_losing_session() {
-    let block = |version: &str, command: &str| {
-        Value::record(heap()).field("version", version).field("command", command)
-    };
+    let block =
+        |version: &str, command: &str| Value::record(heap()).field("version", version).field("command", command);
     let broken = || block("v1", "broken").field("exit_code", "not-an-int").build();
     let future = || block("v99", "future block").field("exit_code", &0).build();
     let blocks = Value::array_from(
@@ -578,17 +551,12 @@ fn list_fault_isolation_degrades_corrupt_blocks_without_losing_session() {
 
     assert_eq!(second.0, 3);
     assert_eq!(second.1.shape, Shape::UnknownVariant);
-    assert_eq!(
-        shown(second.1),
-        r#"blocks[3].version: unknown variant "v99" (did you mean "v1"?); known: "v1""#
-    );
+    assert_eq!(shown(second.1), r#"blocks[3].version: unknown variant "v99" (did you mean "v1"?); known: "v1""#);
     assert_eq!(*second.2, future());
 
     // Composes with `decode_lossy` directly too (preserving per-item `Decoded` with full `[i]` paths).
-    let blocks = Value::array(heap())
-        .value(block("v1", "ls").field("future_meta", &42).build())
-        .item("not-even-a-map")
-        .build();
+    let blocks =
+        Value::array(heap()).value(block("v1", "ls").field("future_meta", &42).build()).item("not-even-a-map").build();
     let lossy_session = Value::record(heap()).entry("blocks", blocks).build();
     let lossy_root = Cursor::root(&lossy_session, heap());
     let blocks_cursor = ok(lossy_root.field("blocks"));
@@ -742,23 +710,21 @@ fn lossy_agrees(tape: &Tape, plant: impl Planted<LossyPlant>) -> Result<(), Brok
 
     // Decode lossily with the active plant.
     let root = Cursor::root(&input, heap());
-    let decoded = ok(
-        root.fields_lossy_planted(plant, |f| {
-            let req_id = f.req::<u64>("req_id")?;
-            let opt_x = f.opt_or_default("opt_x", || 100u64)?;
-            let opt_y = f.opt_or_default("opt_y", || 200u64)?;
-            let nested_cursor = f.cursor("nested")?;
-            let nested_decoded = nested_cursor.fields_lossy_planted(plant, |nf| {
-                Ok::<_, ShapeError<Heap>>(SimNested {
-                    req_n: nf.req::<u64>("req_n")?,
-                    opt_a: nf.opt_or_default("opt_a", || 300u64)?,
-                    opt_b: nf.opt_or_default("opt_b", || 400u64)?,
-                })
-            })?;
-            let nested = f.merge_child("nested", nested_decoded);
-            Ok::<_, ShapeError<Heap>>(SimDoc { req_id, opt_x, opt_y, nested })
-        }),
-    );
+    let decoded = ok(root.fields_lossy_planted(plant, |f| {
+        let req_id = f.req::<u64>("req_id")?;
+        let opt_x = f.opt_or_default("opt_x", || 100u64)?;
+        let opt_y = f.opt_or_default("opt_y", || 200u64)?;
+        let nested_cursor = f.cursor("nested")?;
+        let nested_decoded = nested_cursor.fields_lossy_planted(plant, |nf| {
+            Ok::<_, ShapeError<Heap>>(SimNested {
+                req_n: nf.req::<u64>("req_n")?,
+                opt_a: nf.opt_or_default("opt_a", || 300u64)?,
+                opt_b: nf.opt_or_default("opt_b", || 400u64)?,
+            })
+        })?;
+        let nested = f.merge_child("nested", nested_decoded);
+        Ok::<_, ShapeError<Heap>>(SimDoc { req_id, opt_x, opt_y, nested })
+    }));
 
     // Oracle 1: Build exact expected `unknown` sub-map.
     let mut want_unknown = Map::new_in(heap());
@@ -847,9 +813,7 @@ fn lossy_agrees(tape: &Tape, plant: impl Planted<LossyPlant>) -> Result<(), Brok
     merge_unknown_into_planted(&mut resaved, &overlay, heap(), plant);
 
     if resaved.get("req_id").and_then(Value::as_u64) != Some(decoded.value.req_id + 1000) {
-        return Err(Broken::Oracle(LossyBroken::MergeOverwroteCurrent {
-            key: text("req_id"),
-        }));
+        return Err(Broken::Oracle(LossyBroken::MergeOverwroteCurrent { key: text("req_id") }));
     }
     for (&k, &v) in &top_extras {
         let want_val = if k == "sub_map" {
@@ -889,9 +853,15 @@ impl Plant<LossyBroken> for LossyPlant {
     fn breaks(self) -> Expect<LossyBroken> {
         match self {
             Self::None => Expect::new("no invariant", |_| false),
-            Self::DropUnknownFields => Expect::new("unknown fields", |e| matches!(e, LossyBroken::UnknownMismatch { .. })),
-            Self::DropDefaultedPath => Expect::new("default paths", |e| matches!(e, LossyBroken::DefaultedMismatch { .. })),
-            Self::OverwriteOnMerge => Expect::new("preserved fields", |e| matches!(e, LossyBroken::MergeOverwroteCurrent { .. })),
+            Self::DropUnknownFields => {
+                Expect::new("unknown fields", |e| matches!(e, LossyBroken::UnknownMismatch { .. }))
+            }
+            Self::DropDefaultedPath => {
+                Expect::new("default paths", |e| matches!(e, LossyBroken::DefaultedMismatch { .. }))
+            }
+            Self::OverwriteOnMerge => {
+                Expect::new("preserved fields", |e| matches!(e, LossyBroken::MergeOverwroteCurrent { .. }))
+            }
         }
     }
 }

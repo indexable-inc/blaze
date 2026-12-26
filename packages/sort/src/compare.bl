@@ -98,8 +98,8 @@ pub(crate) fn mismatch(a: &[u8], b: &[u8]) -> Option<usize> {
     let (rest_a, rest_b) = (blocks_a.remainder(), blocks_b.remainder());
     for (k, (x, y)) in blocks_a.zip(blocks_b).enumerate() {
         // Each exact 64-byte block holds four full vectors. first is 0 or 1.
-        let mut vectors = x.chunks_exact(16).zip(y.chunks_exact(16))
-            .map(|(a, b)| V::from_slice(a).simd_ne(V::from_slice(b)));
+        let mut vectors =
+            x.chunks_exact(16).zip(y.chunks_exact(16)).map(|(a, b)| V::from_slice(a).simd_ne(V::from_slice(b)));
         let differ = [vectors.next()?, vectors.next()?, vectors.next()?, vectors.next()?];
         let [a, b, c, d] = differ;
         let first = usize::from(plant::on(Plant::MismatchSkipsVector));

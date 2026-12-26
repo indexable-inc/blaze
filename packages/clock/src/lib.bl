@@ -13,8 +13,8 @@ use core::time::Duration;
 
 use blaze_core::{Done, Effect, wait::Deadline};
 
-use blaze_stop::Stopped;
 use blaze_runtime::{cx::Cx, io::Io};
+use blaze_stop::Stopped;
 
 /// A moment on the driver's monotonic clock, from when the driver began.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

@@ -8,9 +8,7 @@ fn tree<'a>(id: &crate::Digest, bytes: &'a [u8]) -> Result<blaze_store::Tree<'a>
     }
 }
 
-pub fn machine(root: &crate::Digest, bytes: &[u8], target: &str)
-    -> Result<Option<crate::Digest>, blaze_store::Error>
-{
+pub fn machine(root: &crate::Digest, bytes: &[u8], target: &str) -> Result<Option<crate::Digest>, blaze_store::Error> {
     tree(root, bytes)?.child(target)
 }
 
@@ -41,19 +39,27 @@ impl Index {
         tree(&self.signatures, bytes)?.child(name)
     }
 
-    pub fn function(self, bytes: &[u8], name: &str, domain: &crate::Digest, key: &crate::Digest)
-        -> Result<Option<crate::race::Function>, blaze_store::Error>
-    {
-        let Some(source) = tree(&self.definitions, bytes)?.child(name)? else { return Ok(None); };
+    pub fn function(
+        self,
+        bytes: &[u8],
+        name: &str,
+        domain: &crate::Digest,
+        key: &crate::Digest,
+    ) -> Result<Option<crate::race::Function>, blaze_store::Error> {
+        let Some(source) = tree(&self.definitions, bytes)?.child(name)? else {
+            return Ok(None);
+        };
         let mut hash = blaze_blake3::Hasher::new();
         hash.update(domain);
         hash.update(key);
         Ok(Some(crate::race::Function { source, input: hash.finalize() }))
     }
 
-    pub fn compiled(self, bytes: &[u8], function: crate::race::Function)
-        -> Result<Option<crate::Digest>, blaze_store::Error>
-    {
+    pub fn compiled(
+        self,
+        bytes: &[u8],
+        function: crate::race::Function,
+    ) -> Result<Option<crate::Digest>, blaze_store::Error> {
         let mut hex = [0u8; 64];
         tree(&self.native, bytes)?.child(blaze_hex::encode_array_str(&function.input, &mut hex))
     }

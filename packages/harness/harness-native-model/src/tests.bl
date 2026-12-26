@@ -1,9 +1,9 @@
 //! The daemon's records as the model reads them: fixtures in the wire shape the daemon writes today (a session of
 //! `list`, harness-native's app tests; a run of `runs`, harness/src/runs.rs's record).
-use blaze_json::Limits;
 use blaze_assert::test_asserts::expect_ok;
+use blaze_json::Limits;
 
-use crate::{Record, RUN_KEYS, STAGE_KEYS, bridge, fingerprint, session_name};
+use crate::{RUN_KEYS, Record, STAGE_KEYS, bridge, fingerprint, session_name};
 
 #[derive(harness_native_flecs::Layout)]
 #[repr(i8)]
@@ -24,9 +24,15 @@ fn enum_recipes_and_goldens_share_discriminant_bits() {
     use harness_native_flecs::migrate::golden_of;
 
     fn check<T: Layout>(name: &str, expected: &[(&str, i64)]) {
-        assert!(matches!(T::RECIPE, Recipe::Enum { consts, .. } if *consts == expected), "expected enum recipe for {name}");
+        assert!(
+            matches!(T::RECIPE, Recipe::Enum { consts, .. } if *consts == expected),
+            "expected enum recipe for {name}"
+        );
         let golden = golden_of(env!("CARGO_PKG_NAME"), name);
-        assert!(golden.is_some_and(|g| g.fields.iter().map(|field| (field.name, field.at)).eq(expected.iter().copied())), "golden layout for {name}");
+        assert!(
+            golden.is_some_and(|g| g.fields.iter().map(|field| (field.name, field.at)).eq(expected.iter().copied())),
+            "golden layout for {name}"
+        );
     }
 
     check::<SignedTag>("SignedTag", &[("Low", -128), ("Next", -127)]);
@@ -45,8 +51,14 @@ fn read(text: &str) -> Record {
 #[test]
 fn run_cursor_requires_a_canonical_positive_id() {
     assert!(crate::run_number(&read(RUN)) == Some(12));
-    for row in [r#"{}"#, r#"{"id":12}"#, r#"{"id":"r0"}"#, r#"{"id":"r01"}"#,
-                r#"{"id":"r+1"}"#, r#"{"id":"r18446744073709551616"}"#] {
+    for row in [
+        r#"{}"#,
+        r#"{"id":12}"#,
+        r#"{"id":"r0"}"#,
+        r#"{"id":"r01"}"#,
+        r#"{"id":"r+1"}"#,
+        r#"{"id":"r18446744073709551616"}"#,
+    ] {
         assert!(crate::run_number(&read(row)).is_none(), "{row}");
     }
 }
@@ -71,16 +83,26 @@ fn rows_copy_into_mail_and_refuse_non_list() {
     let want = [read(CHAT), read(NAMED), read(SUB)];
     // `expect_ok` prints a refusal by reflection: `RowsError` derives no `Debug`.
     let mail = bridge::mail_of(expect_ok(crate::Msg::rows(crate::Answer::List, list)), alloc);
-    assert!(matches!(mail, crate::Mail::List(got) if got.as_slice() == want.as_slice()), "rows copy into the same records");
+    assert!(
+        matches!(mail, crate::Mail::List(got) if got.as_slice() == want.as_slice()),
+        "rows copy into the same records"
+    );
     let one = expect_ok(blaze_json::read_in(CHAT.as_bytes(), Limits::SHIPPED, shared));
-    assert!(crate::Msg::rows(crate::Answer::Runs, one).err() == Some(crate::RowsError::NotAList { answer: crate::Answer::Runs }));
+    assert!(
+        crate::Msg::rows(crate::Answer::Runs, one).err()
+            == Some(crate::RowsError::NotAList { answer: crate::Answer::Runs })
+    );
 }
 
 #[test]
 fn a_fingerprint_moves_with_a_field_read_and_not_with_key_order() {
     let run = [read(RUN)];
-    let same = [read(r#"{"status": "running", "id": "r12", "cwd": "/tmp/x", "cmd": "cargo test", "session": 7, "start_ms": 1764000000000, "stages": [{"text": "cargo test", "status": "running", "start_ms": 1764000000000}, {"status": "pending", "text": "wc -l"}]}"#)];
-    let stage_moved = [read(r#"{"id": "r12", "cmd": "cargo test", "cwd": "/tmp/x", "session": 7, "start_ms": 1764000000000, "status": "running", "stages": [{"status": "exited", "exit_code": 0, "text": "cargo test", "start_ms": 1764000000000}, {"status": "running", "text": "wc -l"}]}"#)];
+    let same = [read(
+        r#"{"status": "running", "id": "r12", "cwd": "/tmp/x", "cmd": "cargo test", "session": 7, "start_ms": 1764000000000, "stages": [{"text": "cargo test", "status": "running", "start_ms": 1764000000000}, {"status": "pending", "text": "wc -l"}]}"#,
+    )];
+    let stage_moved = [read(
+        r#"{"id": "r12", "cmd": "cargo test", "cwd": "/tmp/x", "session": 7, "start_ms": 1764000000000, "status": "running", "stages": [{"status": "exited", "exit_code": 0, "text": "cargo test", "start_ms": 1764000000000}, {"status": "running", "text": "wc -l"}]}"#,
+    )];
     let f = |items: &[Record]| fingerprint(items, RUN_KEYS, STAGE_KEYS);
     assert!(f(&run) == f(&same), "the same run with its keys in another order");
     assert!(f(&run) != f(&stage_moved), "a stage's status is read");

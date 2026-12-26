@@ -2,8 +2,8 @@
 
 use super::codec::{CborReader, CborWriter, decode_canonical, encoded, sha256_one_shot};
 use super::{
-    DEFAULT_JOURNAL_CAP, DEFAULT_PAYLOAD_CAP, DurableCodec, DurableError, DurablePlant,
-    JOURNAL_MAGIC, JOURNAL_VERSION, SchemaHash,
+    DEFAULT_JOURNAL_CAP, DEFAULT_PAYLOAD_CAP, DurableCodec, DurableError, DurablePlant, JOURNAL_MAGIC, JOURNAL_VERSION,
+    SchemaHash,
 };
 use crate::fixed::FixedVec;
 use crate::planted::{NoPlant, Planted};
@@ -61,9 +61,7 @@ pub struct DurableJournal<
     next_seq: u64,
 }
 
-impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
-    DurableJournal<MAX_ENTRIES, MAX_PAYLOAD>
-{
+impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize> DurableJournal<MAX_ENTRIES, MAX_PAYLOAD> {
     /// Creates an empty durable journal bound to `machine_schema`.
     pub const fn new(machine_schema: SchemaHash) -> Self {
         Self {
@@ -114,20 +112,12 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
 
     /// Appends one entry with the next strictly monotonic sequence number.
     /// Either half of a transition invalidates a prior checkpoint.
-    pub fn append(
-        &mut self,
-        schema_hash: SchemaHash,
-        kind: JournalKind,
-        payload: &[u8],
-    ) -> Result<u64, DurableError> {
+    pub fn append(&mut self, schema_hash: SchemaHash, kind: JournalKind, payload: &[u8]) -> Result<u64, DurableError> {
         if self.entries.is_full() {
             return Err(DurableError::JournalFull { cap: MAX_ENTRIES });
         }
         if payload.len() > MAX_PAYLOAD {
-            return Err(DurableError::PayloadTooLarge {
-                actual: payload.len(),
-                cap: MAX_PAYLOAD,
-            });
+            return Err(DurableError::PayloadTooLarge { actual: payload.len(), cap: MAX_PAYLOAD });
         }
         let seq = self.next_seq;
         let next = seq.checked_add(1).ok_or(DurableError::SeqOverflow)?;
@@ -135,9 +125,10 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
         buf.try_extend(payload.iter().copied())
             .map_err(|full| DurableError::PayloadTooLarge { actual: payload.len(), cap: full.cap })?;
         // A stopped outcome is encoded as an event immediately after a request.
-        let transition = kind != JournalKind::Event
-            || self.entries().last().is_some_and(|entry| entry.kind == JournalKind::Request);
-        self.entries.push(JournalEntry { seq, schema_hash, kind, payload: buf })
+        let transition =
+            kind != JournalKind::Event || self.entries().last().is_some_and(|entry| entry.kind == JournalKind::Request);
+        self.entries
+            .push(JournalEntry { seq, schema_hash, kind, payload: buf })
             .map_err(|full| DurableError::JournalFull { cap: full.cap })?;
         self.next_seq = next;
         if transition {
@@ -149,35 +140,22 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
 
     /// Stores a serialized machine state snapshot tagged with its deterministic
     /// `suspend_point_id`.
-    pub fn set_snapshot(
-        &mut self,
-        suspend_point_id: u64,
-        snapshot: &[u8],
-    ) -> Result<(), DurableError> {
+    pub fn set_snapshot(&mut self, suspend_point_id: u64, snapshot: &[u8]) -> Result<(), DurableError> {
         if snapshot.len() > MAX_PAYLOAD {
-            return Err(DurableError::PayloadTooLarge {
-                actual: snapshot.len(),
-                cap: MAX_PAYLOAD,
-            });
+            return Err(DurableError::PayloadTooLarge { actual: snapshot.len(), cap: MAX_PAYLOAD });
         }
         self.state_snapshot.clear();
-        self.state_snapshot.try_extend(snapshot.iter().copied())
+        self.state_snapshot
+            .try_extend(snapshot.iter().copied())
             .map_err(|full| DurableError::PayloadTooLarge { actual: snapshot.len(), cap: full.cap })?;
         self.suspend_point_id = suspend_point_id;
         Ok(())
     }
 
     /// Serializes a [`DurableCodec`] machine state into this journal's snapshot slot.
-    pub fn capture_state<M: DurableCodec>(
-        &mut self,
-        suspend_point_id: u64,
-        machine: &M,
-    ) -> Result<(), DurableError> {
+    pub fn capture_state<M: DurableCodec>(&mut self, suspend_point_id: u64, machine: &M) -> Result<(), DurableError> {
         if M::SCHEMA_HASH != self.machine_schema {
-            return Err(DurableError::SchemaMismatch {
-                expected: self.machine_schema,
-                actual: M::SCHEMA_HASH,
-            });
+            return Err(DurableError::SchemaMismatch { expected: self.machine_schema, actual: M::SCHEMA_HASH });
         }
         let mut tmp = [0u8; MAX_PAYLOAD];
         let written = machine.encode_durable(&mut tmp)?;
@@ -196,10 +174,7 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
     /// Use a nonzero ID for empty states. The absent marker is never decoded.
     pub fn restore_state<M: DurableCodec>(&self) -> Result<M, DurableError> {
         if M::SCHEMA_HASH != self.machine_schema {
-            return Err(DurableError::SchemaMismatch {
-                expected: self.machine_schema,
-                actual: M::SCHEMA_HASH,
-            });
+            return Err(DurableError::SchemaMismatch { expected: self.machine_schema, actual: M::SCHEMA_HASH });
         }
         if self.suspend_point_id == 0 && self.state_snapshot.is_empty() {
             return Err(DurableError::CodecDecode { why: "no durable snapshot" });
@@ -259,10 +234,7 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
     }
 
     /// [`Self::decode_cbor`] with an explicit DST planted-bug seam.
-    pub fn decode_cbor_with_plant<P: Planted<DurablePlant>>(
-        bytes: &[u8],
-        plant: P,
-    ) -> Result<Self, DurableError> {
+    pub fn decode_cbor_with_plant<P: Planted<DurablePlant>>(bytes: &[u8], plant: P) -> Result<Self, DurableError> {
         let mut r = CborReader::new(bytes);
         let root_len = r.read_array()?;
         if root_len != 7 {
@@ -295,10 +267,7 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
         for expected_seq in 0..count_u64 {
             let elen = r.read_array()?;
             if elen != 4 {
-                return Err(DurableError::Cbor {
-                    at: r.pos,
-                    why: "journal entry must be a 4-element array",
-                });
+                return Err(DurableError::Cbor { at: r.pos, why: "journal entry must be a 4-element array" });
             }
             let seq = r.read_uint()?;
             if seq != expected_seq {

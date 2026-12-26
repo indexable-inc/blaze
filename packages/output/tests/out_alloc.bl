@@ -2,8 +2,10 @@
 //! allocator must be this binary's global one (`blaze_alloc_count::installed` says so before the
 //! count is read, so a zero is never a missing counter).
 
-
-use blaze_runtime::{rt::{MAIN_BUDGET, MAIN_SCRATCH}, io::{Io, Limits, SimWorld}};
+use blaze_runtime::{
+    io::{Io, Limits, SimWorld},
+    rt::{MAIN_BUDGET, MAIN_SCRATCH},
+};
 
 #[global_allocator]
 static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;

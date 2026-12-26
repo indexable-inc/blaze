@@ -14,8 +14,8 @@ use blaze_benchmark as bench;
 
 use std::{alloc::System, collections::BTreeSet};
 
-use blaze_int::Int;
 use blaze_id_set::{ChunkedBitSet, IntervalSet, SparseSet};
+use blaze_int::Int;
 
 fn main() {
     for domain in [4_096u32, 262_144, 4_194_304] {
@@ -77,12 +77,18 @@ fn main() {
             }
             tree.len().widen_to::<u64>()
         });
-        let interval_probe = bench::ns_per_op(100_000, || probes.iter().map(|&x| u64::from(intervals.contains(x))).sum());
+        let interval_probe =
+            bench::ns_per_op(100_000, || probes.iter().map(|&x| u64::from(intervals.contains(x))).sum());
         let tree_probe = bench::ns_per_op(100_000, || probes.iter().map(|&x| u64::from(tree.contains(&x))).sum());
         println!("domain {domain}: ns per run of 32 inserted; ns per probe");
         bench::row(
             blaze_int::idx(domain),
-            &[("IntervalSet insert", interval_insert), ("BTreeSet insert", tree_insert), ("IntervalSet probe", interval_probe), ("BTreeSet probe", tree_probe)],
+            &[
+                ("IntervalSet insert", interval_insert),
+                ("BTreeSet insert", tree_insert),
+                ("IntervalSet probe", interval_probe),
+                ("BTreeSet probe", tree_probe),
+            ],
         );
 
         // Half the chunks full, the rest scattered.

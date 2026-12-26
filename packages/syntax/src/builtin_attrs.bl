@@ -34,15 +34,11 @@ pub fn find(name: &str) -> Option<usize> {
 /// itself, and gives the standard library new ones faster than a list of them keeps up with).
 pub fn is_built_in(word: &str) -> bool {
     find(word).is_some()
-        || (word.starts_with("rustc_")
-            && word.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+        || (word.starts_with("rustc_") && word.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
 }
 
 const fn attr(name: &'static str) -> BuiltinAttribute {
-    BuiltinAttribute {
-        name,
-        template: AttributeTemplate { word: false, list: None, name_value_str: None },
-    }
+    BuiltinAttribute { name, template: AttributeTemplate { word: false, list: None, name_value_str: None } }
 }
 
 impl BuiltinAttribute {

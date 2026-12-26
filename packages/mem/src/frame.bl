@@ -398,10 +398,7 @@ impl core::ops::Deref for ResetGuard<'_> {
 
 impl core::fmt::Debug for ResetGuard<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ResetGuard")
-            .field("frame", &*self.frame)
-            .field("keep_committed", &self.keep_committed)
-            .finish()
+        f.debug_struct("ResetGuard").field("frame", &*self.frame).field("keep_committed", &self.keep_committed).finish()
     }
 }
 
@@ -418,7 +415,7 @@ impl Frame {
     /// A frame for tasks of `tag`, of at most [`FRAME_RESERVE`]: no memory until it is used.
     ///
     /// A ROOT constructor (packages/mem/bounds-have-parents.md), as
-        /// [`Frame::with_reserve`] is.
+    /// [`Frame::with_reserve`] is.
     #[track_caller]
     pub fn new(tag: Tag) -> Result<Frame, MemError> {
         Frame::with_reserve(FRAME_RESERVE, tag)
@@ -686,11 +683,7 @@ impl Frame {
 
     fn exhausted(&self, more: usize) -> MemError {
         self.exhaustion.set(Some((self.used(), more)));
-        MemError::Exhausted {
-            tag: self.tag.get(),
-            reserved: self.bound(),
-            wanted: self.used().saturating_add(more),
-        }
+        MemError::Exhausted { tag: self.tag.get(), reserved: self.bound(), wanted: self.used().saturating_add(more) }
     }
 
     /// The account of its last refusal for want of room, if one was since the last reset or
@@ -723,8 +716,7 @@ impl Frame {
         let current = self.current.get();
         if !current.is_null() {
             if header(current).span.is_some() {
-                let end = checked_align_up(self.cursor.get().addr(), align)
-                    .and_then(|at| at.checked_add(size));
+                let end = checked_align_up(self.cursor.get().addr(), align).and_then(|at| at.checked_add(size));
                 if let Some(end) = end.filter(|&end| end <= header(current).end) {
                     let more = end - self.cursor.get().addr();
                     if more > remaining {
@@ -758,11 +750,7 @@ impl Frame {
                 }
             }
         }
-        let block = if want_span {
-            self.new_span(layout)?
-        } else {
-            self.new_chunk()?
-        };
+        let block = if want_span { self.new_span(layout)? } else { self.new_chunk()? };
         let pending = crate::sync::DropGuard::new(block, |block| self.release(block, false));
         self.reach(block, layout)?;
         let block = crate::sync::DropGuard::dismiss(pending);
@@ -999,10 +987,8 @@ impl Frame {
         if head.span.is_none() {
             self.held.set(self.held.get() - CHUNK);
             let index = head.chunk;
-            let given = self.task
-                && SHELF_OF
-                    .try_with(|shelf| shelf.give_chunk(Chunk::from_index(index), cold))
-                    .is_ok();
+            let given =
+                self.task && SHELF_OF.try_with(|shelf| shelf.give_chunk(Chunk::from_index(index), cold)).is_ok();
             if !given {
                 match cold {
                     true => chunks::give_cold(Chunk::from_index(index), Tag::Frames),
@@ -1100,9 +1086,7 @@ impl Frame {
     pub fn alloc_uninit_slice<T>(&self, len: usize) -> &mut [MaybeUninit<T>] {
         let layout = match Layout::array::<T>(len) {
             Ok(layout) => layout,
-            Err(_) => {
-                fail(&MemError::TooLarge { tag: self.tag(), what: "a frame slice", wanted: len })
-            }
+            Err(_) => fail(&MemError::TooLarge { tag: self.tag(), what: "a frame slice", wanted: len }),
         };
         let ptr = self.alloc_layout(layout).cast::<MaybeUninit<T>>();
         // SAFETY: Layout::array bounds the byte size by isize::MAX. The frame gives one
@@ -1508,12 +1492,7 @@ unsafe impl Allocator for Frame {
     }
 
     #[inline]
-    unsafe fn grow(
-        &self,
-        ptr: NonNull<u8>,
-        old: Layout,
-        new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
+    unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if old.size() != 0 && self.is_top(ptr, old.size()) && ptr.as_ptr().align_offset(new.align()) == 0 {
             let address = ptr.as_ptr().addr();
             if let Some(end) = address.checked_add(new.size()) {
@@ -1539,12 +1518,7 @@ unsafe impl Allocator for Frame {
     }
 
     #[inline]
-    unsafe fn grow_zeroed(
-        &self,
-        ptr: NonNull<u8>,
-        old: Layout,
-        new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         // SAFETY: the caller's guarantees for `grow_zeroed` are those of `grow`.
         let block = unsafe { self.grow(ptr, old, new) }?;
         let tail = block.cast::<u8>().as_ptr().wrapping_add(old.size());
@@ -1555,12 +1529,7 @@ unsafe impl Allocator for Frame {
     }
 
     #[inline]
-    unsafe fn shrink(
-        &self,
-        ptr: NonNull<u8>,
-        old: Layout,
-        new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
+    unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if ptr.as_ptr().align_offset(new.align()) != 0 {
             let to = self.try_alloc_layout(new).map_err(crate::error::alloc_error)?;
             // SAFETY: `ptr` is a live block of at least `new.size()` bytes and `to` a fresh one.
@@ -1680,16 +1649,14 @@ const SPAN_POOL_COLD_PER_SHARD: usize = 4;
 /// Total committed-byte ceiling across all shards (`SPAN_POOL * SPAN_WARM` = 96 MiB).
 const SPAN_POOL_BUDGET: usize = SPAN_POOL * SPAN_WARM;
 /// Committed-byte budget per shard (2 warm spans + 4 cold granules even on 64 KiB pages).
-const SPAN_POOL_SHARD_BUDGET: usize =
-    SPAN_POOL_WARM_PER_SHARD * SPAN_WARM + SPAN_POOL_COLD_PER_SHARD * (64 << 10);
+const SPAN_POOL_SHARD_BUDGET: usize = SPAN_POOL_WARM_PER_SHARD * SPAN_WARM + SPAN_POOL_COLD_PER_SHARD * (64 << 10);
 /// 64-bit bitmap words covering [`SPAN_POOL_SHARDS`].
 const SPAN_POOL_MASK_WORDS: usize = SPAN_POOL_SHARDS / 64;
 
 const _: () = assert!(SPAN_POOL_SHARDS == 128 && SPAN_POOL_SHARDS.is_power_of_two());
 const _: () = assert!(crate::index(SPAN_POOL_WARM_CAP) * SPAN_WARM <= SPAN_POOL_BUDGET);
 const _: () = assert!(
-    crate::index(SPAN_POOL_WARM_CAP) * SPAN_WARM
-        + SPAN_POOL_SHARDS * SPAN_POOL_COLD_PER_SHARD * (64 << 10)
+    crate::index(SPAN_POOL_WARM_CAP) * SPAN_WARM + SPAN_POOL_SHARDS * SPAN_POOL_COLD_PER_SHARD * (64 << 10)
         <= SPAN_POOL_BUDGET
 );
 const _: () = assert!(SPAN_POOL_SHARD_BUDGET >= SPAN_WARM);
@@ -1703,9 +1670,7 @@ static SPAN_POOL_WARM_LIVE: Padded<AtomicU32> = Padded(AtomicU32::new(0));
 fn try_acquire_warm_span() -> bool {
     SPAN_POOL_WARM_LIVE
         .0
-        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
-            (cur < SPAN_POOL_WARM_CAP).then_some(cur + 1)
-        })
+        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| (cur < SPAN_POOL_WARM_CAP).then_some(cur + 1))
         .is_ok()
 }
 
@@ -1818,8 +1783,7 @@ impl SpanPoolShard {
 
 /// The process's sharded [`SpanPool`]. `std` mutexes (as os.bl's and region.bl's): blaze-mem is
 /// below blaze-core's named locks, and each shard is 128-byte padded and indexed by thread id.
-static SPANS_POOLED: [SpanPoolShard; SPAN_POOL_SHARDS] =
-    [const { SpanPoolShard::new() }; SPAN_POOL_SHARDS];
+static SPANS_POOLED: [SpanPoolShard; SPAN_POOL_SHARDS] = [const { SpanPoolShard::new() }; SPAN_POOL_SHARDS];
 
 /// 128-byte cache-padded word of the non-empty shard bitmap for [`SPANS_POOLED`].
 #[repr(align(128))]
@@ -1868,9 +1832,8 @@ pub(crate) fn thread_span_shard() -> usize {
             if cur < SPAN_POOL_SHARDS {
                 return cur;
             }
-            let assigned =
-                usize::try_from(SPAN_SHARD_NEXT.0.fetch_add(1, Ordering::Relaxed)).unwrap_or(0)
-                    & (SPAN_POOL_SHARDS - 1);
+            let assigned = usize::try_from(SPAN_SHARD_NEXT.0.fetch_add(1, Ordering::Relaxed)).unwrap_or(0)
+                & (SPAN_POOL_SHARDS - 1);
             cell.set(assigned);
             assigned
         })
@@ -1913,9 +1876,7 @@ fn pool_or_drop_span(span: *mut Block) {
         {
             let mut pool = span_pool_shard(home);
             let len = pool.warm_len;
-            if len < SPAN_POOL_WARM_PER_SHARD
-                && pool.committed_bytes() + committed <= SPAN_POOL_SHARD_BUDGET
-            {
+            if len < SPAN_POOL_WARM_PER_SHARD && pool.committed_bytes() + committed <= SPAN_POOL_SHARD_BUDGET {
                 if let Some(slot) = pool.warm.get_mut(len) {
                     *slot = span;
                     pool.warm_len = len + 1;
@@ -1946,9 +1907,7 @@ fn pool_cold_or_drop_span_in(shard: usize, span: *mut Block) {
     let committed = header(span).span.as_deref().map_or(0, Region::committed);
     let mut pool = span_pool_shard(shard);
     let len = pool.cold_len;
-    if len < SPAN_POOL_COLD_PER_SHARD
-        && pool.committed_bytes() + committed <= SPAN_POOL_SHARD_BUDGET
-    {
+    if len < SPAN_POOL_COLD_PER_SHARD && pool.committed_bytes() + committed <= SPAN_POOL_SHARD_BUDGET {
         if let Some(slot) = pool.cold.get_mut(len) {
             *slot = span;
             pool.cold_len = len + 1;
@@ -1982,9 +1941,7 @@ fn take_pooled_span(need: usize) -> Option<*mut Block> {
     let start_word = home / 64;
     for wstep in 0..SPAN_POOL_MASK_WORDS {
         let word_idx = (start_word + wstep) % SPAN_POOL_MASK_WORDS;
-        let mut bits = SPAN_POOL_NONEMPTY
-            .get(word_idx)
-            .map_or(0, |word| word.0.load(Ordering::Acquire));
+        let mut bits = SPAN_POOL_NONEMPTY.get(word_idx).map_or(0, |word| word.0.load(Ordering::Acquire));
         while bits != 0 {
             let bit = usize::try_from(bits.trailing_zeros()).unwrap_or(0);
             bits &= bits - 1;
@@ -2425,11 +2382,7 @@ fn refuse_unmapped(outer: *const Frame, starting: u64) -> ! {
          stack names as the enclosing task's, and no frame can be there: it is {}; a task frame \
          was carried wrong across a job's switch, or a number was stored as a frame. Task \
          {starting} starts at:\n{}",
-        if outer.addr() < LOWEST {
-            "below the lowest address mapped"
-        } else {
-            "not aligned as a frame is"
-        },
+        if outer.addr() < LOWEST { "below the lowest address mapped" } else { "not aligned as a frame is" },
         std::backtrace::Backtrace::force_capture()
     )
 }
@@ -2682,10 +2635,7 @@ pub unsafe fn put_current(taken: NonZeroUsize) {
     // its task's stack alive and exclusively scheduled throughout this installation.
     check_carried(unsafe { &*frame }, "switched in");
     STACK.with(|stack| {
-        assert!(
-            stack.current.get().is_null(),
-            "a job's frame put back on a thread inside another task"
-        );
+        assert!(stack.current.get().is_null(), "a job's frame put back on a thread inside another task");
         // Used only as `innermost` says: by the job that owns the frame, which runs on this
         // thread from now on.
         stack.current.set(frame);
@@ -2933,20 +2883,14 @@ pub fn collect<'f, T: 'f>(
 /// A copy of `path` in `frame`, to push onto or pop (unix only, [`crate::text`]).
 #[cfg(unix)]
 #[inline]
-pub fn path<'f>(
-    frame: &'f Frame,
-    path: impl AsRef<std::path::Path>,
-) -> crate::text::PathBuf<&'f Frame> {
+pub fn path<'f>(frame: &'f Frame, path: impl AsRef<std::path::Path>) -> crate::text::PathBuf<&'f Frame> {
     crate::text::PathBuf::from_path_in(path, frame)
 }
 
 /// A copy of `text` in `frame`, to grow (unix only, [`crate::text`]).
 #[cfg(unix)]
 #[inline]
-pub fn os_string<'f>(
-    frame: &'f Frame,
-    text: impl AsRef<std::ffi::OsStr>,
-) -> crate::text::OsString<&'f Frame> {
+pub fn os_string<'f>(frame: &'f Frame, text: impl AsRef<std::ffi::OsStr>) -> crate::text::OsString<&'f Frame> {
     crate::text::OsString::from_os_str_in(text, frame)
 }
 
@@ -2958,10 +2902,9 @@ mod tests {
     use std::panic;
 
     use super::{
-        Abandoned, CHUNK, Describe, FRAME_RESERVE, Frame, HEADER, LOWEST, Layout, Ordering,
-        SPAN_POOL, SPAN_POOL_NONEMPTY, SPAN_POOL_SHARDS, SPAN_WARM, STACK, ShelfSize, Tag,
-        UNSEALED, check_outer_address, cool_span_pool, header, in_task, pooled_span_bytes,
-        ptr, put_current, tag, take_current, task, trim_span_pool,
+        Abandoned, CHUNK, Describe, FRAME_RESERVE, Frame, HEADER, LOWEST, Layout, Ordering, SPAN_POOL,
+        SPAN_POOL_NONEMPTY, SPAN_POOL_SHARDS, SPAN_WARM, STACK, ShelfSize, Tag, UNSEALED, check_outer_address,
+        cool_span_pool, header, in_task, pooled_span_bytes, ptr, put_current, tag, take_current, task, trim_span_pool,
     };
     use crate::{ok, some};
 
@@ -3040,10 +2983,7 @@ mod tests {
             frame.seal.set(seal);
             let payload = got.expect_err("a dropped frame seal must be rejected");
             let text = some(payload.downcast_ref::<String>().cloned());
-            assert!(
-                text.contains(&format!("a job switched in carrying the frame at {frame:p}")),
-                "{text}"
-            );
+            assert!(text.contains(&format!("a job switched in carrying the frame at {frame:p}")), "{text}");
             assert!(text.contains("it is dropped; the frame's address is "), "{text}");
             assert!(!in_task(), "the refused frame is not made current");
         });
@@ -3190,11 +3130,7 @@ mod tests {
             assert!(guard.committed() > CHUNK);
         }
         assert_eq!(frame.used(), 0);
-        assert!(
-            frame.committed() <= CHUNK,
-            "expected committed <= {CHUNK}, got {}",
-            frame.committed()
-        );
+        assert!(frame.committed() <= CHUNK, "expected committed <= {CHUNK}, got {}", frame.committed());
 
         // Unwinding inside `with_reset` still resets and trims down to 0.
         let unwound = panic::catch_unwind(panic::AssertUnwindSafe(|| {

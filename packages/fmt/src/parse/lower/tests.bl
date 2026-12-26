@@ -1,12 +1,7 @@
-//! The lowering read through `syntax::view`: every source file of this crate lowers with nothing
-//! left unsupported, to the `Debug` recorded in `lowered.txt` (an FNV-1a hash per file, so a
-//! node, span, symbol or token that changes shows), and a qualified path's segments come out
-//! innermost qualifier first.
+//! The lowering read through `syntax::view`: sources of ours lower with nothing left unsupported
+//! and format to the same text, each form of Blaze has its layout, and a qualified path's
+//! segments come out innermost qualifier first.
 
-use core::fmt::Write as _;
-use std::path::{Path, PathBuf};
-
-use blaze_snapshot::expect_file;
 use syntax::view::{self as ra, AstNode};
 
 use super::{DelimIndex, Lower};
@@ -24,59 +19,109 @@ fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
     }
 }
 
-/// The `.rs` files under `dir`, sorted.
-fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in ok(std::fs::read_dir(dir)) {
-        let path = ok(entry).path();
-        if path.is_dir() {
-            sources(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path);
-        }
-    }
-    out.sort();
-}
-
 /// `src` lexed, parsed and lowered as a whole file of edition 2024, its spans from 0.
 fn lowered(src: &str) -> Result<ast::Crate, String> {
     let edition = Edition::Edition2024;
-    let stream =
-        lexer::lex_token_trees(src, BytePos(0), edition, StripTokens::ShebangAndFrontmatter)
-            .map_err(|e| format!("lex: {} at {:?}", e.message, e.span))?;
+    let stream = lexer::lex_token_trees(src, BytePos(0), edition, StripTokens::ShebangAndFrontmatter)
+        .map_err(|e| format!("lex: {} at {:?}", e.message, e.span))?;
     let delims = DelimIndex::new(&stream);
     let parse = parse_ra(src, edition.to_ra(), parser::TopEntryPoint::SourceFile)
         .map_err(|(at, message)| format!("parse: {message} at {at}"))?;
     let file = ra::SourceFile::cast(parse.root()).ok_or("expected a source file")?;
     let lower = Lower::new(BytePos(0), edition, &delims);
     let krate = lower.krate(file);
-    lower
-        .finish()
-        .map_err(|u| format!("lower: {} at {:?}", u.message, u.span))?;
+    lower.finish().map_err(|u| format!("lower: {} at {:?}", u.message, u.span))?;
     Ok(krate)
 }
 
+/// Real sources, large and of different kinds. They are part of the test, as it cannot read the
+/// folder that it was built from.
+const SOURCES: [(&str, &str); 5] = [
+    ("expr.bl", include_str!("expr.bl")),
+    ("item.bl", include_str!("item.bl")),
+    ("mod.bl", include_str!("mod.bl")),
+    ("tests.bl", include_str!("tests.bl")),
+    ("ty.bl", include_str!("ty.bl")),
+];
+
 #[test]
-fn every_source_file_lowers_as_recorded() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    sources(&root.join("src"), &mut files);
-    let mut record = String::new();
-    let mut failed = String::new();
-    for path in &files {
-        let rel = ok(path.strip_prefix(root)).display();
-        let src = ok(std::fs::read_to_string(path));
-        match lowered(&src) {
-            Ok(krate) => {
-                // FNV-1a over the `Debug` text: a hash that no toolchain bump changes.
-                let mut hash = blaze_hash::Fnv1a64::new();
-                ok(write!(hash, "{krate:?}"));
-                ok(writeln!(record, "{rel} {} {:016x}", krate.items.len(), hash.get()));
-            }
-            Err(why) => ok(writeln!(failed, "{rel}: {why}")),
-        }
+fn our_sources_lower_and_keep_their_text() {
+    for (name, source) in SOURCES {
+        assert!(!ok(lowered(source)).items.is_empty(), "{name}");
+        let formatted = formatted_as_blaze(source);
+        assert_eq!(crate::fidelity::compare(source, &formatted), Ok(()), "{name}");
+        assert_eq!(formatted_as_blaze(&formatted), formatted, "{name} on a second run");
     }
-    assert!(failed.is_empty(), "files that did not lower:\n{failed}");
-    expect_file!["lowered.txt"].assert_eq(&record);
+}
+
+/// `source`, a whole file, in the one style of `.bl` files.
+fn formatted_as_blaze(source: &str) -> String {
+    let mut config = crate::Config::for_blaze();
+    config.set().emit_mode(crate::EmitMode::Stdout);
+    config.set().verbose(crate::Verbosity::Quiet);
+    let mut out = Vec::new();
+    let report = {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut session = crate::Session::new(config, Some(&mut out), alloc);
+        ok(session.format(crate::Input::Text(source.to_owned()), alloc))
+    };
+    assert!(!report.has_warnings(), "{report}\n{source}");
+    ok(String::from_utf8(out))
+}
+
+#[test]
+fn the_forms_of_blaze_are_laid_out() {
+    for (source, expected) in [
+        ("type P(pub x:f64,y:f64=1.0)", "type P(pub x: f64, y: f64 = 1.0)\n"),
+        ("sealed type P<T>(T) where T:Copy", "sealed type P<T>(T)\nwhere\n    T: Copy\n"),
+        ("type S{Dot|Line(f64)}", "type S { Dot | Line(f64) }\n"),
+        ("type S {\n/// One.\nA=1|\nB(x:u8)}", "type S {\n    /// One.\n    A = 1 |\n    B(x: u8)\n}\n"),
+        (
+            "fn f(move self,move x:T,mut (a,b):P,code c:F)->R using alloc:Alloc<'_>{}",
+            "fn f(move self, move x: T, mut (a, b): P, code c: F) -> R using alloc: Alloc<'_> {}\n",
+        ),
+        ("fn f(){with alloc=a{g(mut x,move y)}}", "fn f() {\n    with alloc = a { g(mut x, move y) }\n}\n"),
+        ("fn f(){for x in move xs{}}", "fn f() {\n    for x in move xs {}\n}\n"),
+        ("fn f(){let P{a}=move p;}", "fn f() {\n    let P { a } = move p;\n}\n"),
+        ("fn f()->T?{g(.Some(1),.None)}", "fn f() -> T? {\n    g(.Some(1), .None)\n}\n"),
+        ("fn f()->T ! own::E{}", "fn f() -> T ! own::E {}\n"),
+        (
+            "fn f(){match x{.A=>1,.B(b)=>b}}",
+            "fn f() {\n    match x {\n        .A => 1,\n        .B(b) => b,\n    }\n}\n",
+        ),
+        (
+            "fn f(){match x{.A(y)=>{let z=y;z},.B=>{let z=1;z},}}",
+            "fn f() {\n    match x {\n        .A(y) => {\n            let z = y;\n            z\n        },\n        .B => {\n            let z = 1;\n            z\n        },\n    }\n}\n",
+        ),
+        (
+            "fn f(){let a=Group(corners:some_long_name_of_a_value,height:another_long_name,first:a_third_long_name,end:last,..EMPTY);}",
+            "fn f() {\n    let a = Group(\n        corners: some_long_name_of_a_value,\n        height: another_long_name,\n        first: a_third_long_name,\n        end: last,\n        ..EMPTY\n    );\n}\n",
+        ),
+        ("fn f(){rows.where(.cost>2).take(1);}", "fn f() {\n    rows.where(.cost > 2).take(1);\n}\n"),
+        ("fn f(n:u8)yields (u8,u8){}", "fn f(n: u8) yields (u8, u8) {}\n"),
+        ("unsafe(ptr,len) fn f(){}", "unsafe(ptr, len) fn f() {}\n"),
+        ("fn f<T>() where for<F in fields(T)> F:Copy{}", "fn f<T>()\nwhere\n    for<F in fields(T)> F: Copy,\n{\n}\n"),
+        ("fn f<T>() where each T:Copy{}", "fn f<T>()\nwhere\n    each T: Copy,\n{\n}\n"),
+        ("type R=(w:f32,h:f32);", "type R = (w:f32,h:f32);\n"),
+        ("fn f(){let (a:x,b:)=(a:1,b:);}", "fn f() {\n    let (a:x, b:) = (a: 1, b:);\n}\n"),
+        ("pub pure fn f(g:pure fn(u8)->u8){}", "pub pure fn f(g: pure fn(u8) -> u8) {}\n"),
+        ("test a_b{assert!(x)}", "test a_b {\n    assert!(x)\n}\n"),
+        ("fn f(){inline for x in v{x.[k];}}", "fn f() {\n    inline for x in v {\n        x.[k];\n    }\n}\n"),
+        ("impl<T> F for T where const{g::<T>()}{}", "impl<T> F for T where const { g::<T>() } {}\n"),
+    ] {
+        let formatted = formatted_as_blaze(source);
+        assert_eq!(formatted, expected);
+        assert_eq!(formatted_as_blaze(&formatted), expected, "a second run");
+    }
+}
+
+#[test]
+fn a_long_list_of_short_values_fills_its_lines() {
+    let word = "\"9affffffff00\"";
+    let long = formatted_as_blaze(&format!("const WORDS: [&str; 20] = [{}];\n", [word; 20].join(", ")));
+    let full = [word; 7].join(", ");
+    let rest = [word; 6].join(", ");
+    assert_eq!(long, format!("const WORDS: [&str; 20] = [\n    {full},\n    {full},\n    {rest},\n];\n"));
 }
 
 /// Each path expression of `src`'s first function as its qualified self's position and its
@@ -94,11 +139,7 @@ fn paths(src: &str) -> Vec<(Option<usize>, Vec<String>)> {
         .filter_map(|e| e.path())
         .map(|p| {
             let (qself, path) = lower.path(p);
-            let names = path
-                .segments
-                .iter()
-                .map(|s| s.ident.name.as_str().to_owned())
-                .collect();
+            let names = path.segments.iter().map(|s| s.ident.name.as_str().to_owned()).collect();
             (qself.map(|q| q.position), names)
         })
         .collect();
@@ -177,10 +218,7 @@ fn named_arguments_preserve_expressions_and_wrap_as_units() {
         formatted_twice("foo(offset:bar(len:n/2),path::x,a=b)", 100),
         "foo(offset: bar(len: n / 2), path::x, a = b)",
     );
-    assert_eq!(
-        formatted_twice("buf.read(offset :x+1,len: size::MAX)", 100),
-        "buf.read(offset: x + 1, len: size::MAX)",
-    );
+    assert_eq!(formatted_twice("buf.read(offset :x+1,len: size::MAX)", 100), "buf.read(offset: x + 1, len: size::MAX)",);
     assert_eq!(
         formatted_twice("read(offset:start_position,len:bytes_remaining,)", 36),
         "read(\n    offset: start_position,\n    len: bytes_remaining,\n)",
@@ -189,10 +227,7 @@ fn named_arguments_preserve_expressions_and_wrap_as_units() {
 
 #[test]
 fn borrowed_closure_parameters_keep_their_types_in_named_arguments() {
-    for src in [
-        "foo(cb: &|x: i32, y: i32| x + y)",
-        "foo(cb: &mut |x: i32, y: i32| x + y, len: n)",
-    ] {
+    for src in ["foo(cb: &|x: i32, y: i32| x + y)", "foo(cb: &mut |x: i32, y: i32| x + y, len: n)"] {
         assert_eq!(formatted_twice(src, 100), src);
     }
 }
@@ -265,10 +300,7 @@ fn long_postfix_match_breaks_before_the_dot() {
 
 #[test]
 fn match_headers_keep_comments_on_each_side_of_the_operator() {
-    assert_eq!(
-        formatted_twice("x/* a */./* b */match{}", 100),
-        "x /* a */ . /* b */ match {}",
-    );
+    assert_eq!(formatted_twice("x/* a */./* b */match{}", 100), "x /* a */ . /* b */ match {}",);
     let formatted = formatted_twice("x// left\n.// right\nmatch{}", 36);
     assert!(formatted.contains("// left\n"), "{formatted}");
     assert!(formatted.contains("// right\n"), "{formatted}");
@@ -291,10 +323,7 @@ fn match_headers_preserve_the_scrutinee_position() {
         ("(return x).match{}", "(return x).match {}"),
         ("(x+y).match{}", "(x + y).match {}"),
         ("x.match{}.match{_=>y}", "x.match {}.match {\n    _ => y,\n}"),
-        (
-            "a.b().match{Some(n) if n>0=>n,_=>0}",
-            "a.b().match {\n    Some(n) if n > 0 => n,\n    _ => 0,\n}",
-        ),
+        ("a.b().match{Some(n) if n>0=>n,_=>0}", "a.b().match {\n    Some(n) if n > 0 => n,\n    _ => 0,\n}"),
     ] {
         assert_eq!(formatted_twice(src, 100), want);
     }

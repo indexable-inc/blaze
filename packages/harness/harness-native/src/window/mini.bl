@@ -90,7 +90,13 @@ pub struct Mini {
 
 impl Mini {
     /// The item for chat `sid`, shown at the top right of `window`'s screen; `timer` steps it.
-    pub fn show(mtm: MainThreadMarker, window: &NSWindow, sid: u64, timer: Retained<NSTimer>, now: f64) -> Option<Self> {
+    pub fn show(
+        mtm: MainThreadMarker,
+        window: &NSWindow,
+        sid: u64,
+        timer: Retained<NSTimer>,
+        now: f64,
+    ) -> Option<Self> {
         let timer = StepTimer(timer);
         let Ok(edge) = u32::try_from(block::SIDE) else {
             eprintln!("harness-native: mini: picture edge exceeds u32");
@@ -130,7 +136,8 @@ impl Mini {
         plate.setFrame(rect);
         plate.setCornerRadius(8.0);
         plate.setBorderWidth(1.0);
-        plate.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(0.039, 0.043, 0.051, 0.96).CGColor()));
+        plate
+            .setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(0.039, 0.043, 0.051, 0.96).CGColor()));
         let art = CALayer::new();
         art.setFrame(NSRect::new(NSPoint::new(PAD, PAD), NSSize::new(side - PAD * 2.0, side - PAD * 2.0)));
         // SAFETY: kCAFilterNearest is a valid static filter name: texels are shown as squares, never smoothed.
@@ -140,7 +147,10 @@ impl Mini {
         view.layer()?.addSublayer(&plate);
         panel.setContentView(Some(&view));
         let room = window.screen().map_or(rect, |s| s.visibleFrame());
-        let home = NSPoint::new(room.origin.x + room.size.width - side - MARGIN, room.origin.y + room.size.height - side - MARGIN);
+        let home = NSPoint::new(
+            room.origin.x + room.size.width - side - MARGIN,
+            room.origin.y + room.size.height - side - MARGIN,
+        );
         panel.setFrameOrigin(home);
         let mut mini = Self { panel, plate, art, _timer: timer, sid, home, since: now, ended: None, drawn: None };
         mini.step(now, "think", true);
@@ -178,7 +188,9 @@ impl Mini {
         CATransaction::begin();
         let _commit = blaze_safety::ScopeGuard::new((), |()| CATransaction::commit());
         CATransaction::setDisableActions(true);
-        self.plate.setBorderColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(edge.0, edge.1, edge.2, edge.3).CGColor()));
+        self.plate.setBorderColor(Some(
+            &NSColor::colorWithSRGBRed_green_blue_alpha(edge.0, edge.1, edge.2, edge.3).CGColor(),
+        ));
         self.draw(&block::picture(face, crate::narrow(now - self.since)));
     }
 
@@ -206,8 +218,17 @@ impl Mini {
         // CGImage retains it and a null decode pointer selects the default mapping.
         let image = unsafe {
             CGImage::new(
-                n, n, 8, 32, n * 4, Some(&space), CGBitmapInfo(CGImageAlphaInfo::PremultipliedLast.0),
-                Some(&provider), core::ptr::null(), false, CGColorRenderingIntent::RenderingIntentDefault,
+                n,
+                n,
+                8,
+                32,
+                n * 4,
+                Some(&space),
+                CGBitmapInfo(CGImageAlphaInfo::PremultipliedLast.0),
+                Some(&provider),
+                core::ptr::null(),
+                false,
+                CGColorRenderingIntent::RenderingIntentDefault,
             )
         };
         let Some(image) = image else { return };

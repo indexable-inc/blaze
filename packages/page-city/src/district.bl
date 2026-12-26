@@ -2,48 +2,58 @@
 //! The margin outside the plate participates in street generation too.
 fn sample(mut seed: u32) -> f64 {
     seed = seed.wrapping_add(0x6d2b79f5);
-    let mut t = (seed ^ (seed>>15)).wrapping_mul(seed|1);
-    t = t.wrapping_add((t^(t>>7)).wrapping_mul(t|61))^t;
-    (t^(t>>14)) as f64 / 4294967296.0
+    let mut t = (seed ^ (seed >> 15)).wrapping_mul(seed | 1);
+    t = t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61)) ^ t;
+    (t ^ (t >> 14)) as f64 / 4294967296.0
 }
 
 #[derive(Clone, Copy)]
 type Pos(x: f64, y: f64)
 
-fn slope(x: f64) -> f64 { (water(x+0.002)-water(x-0.002))/0.004 }
+fn slope(x: f64) -> f64 {
+    (water(x + 0.002) - water(x - 0.002)) / 0.004
+}
 
 fn water(x: f64) -> f64 {
-    let u = -x*2.25;
-    (-0.18+0.34*math::sin(u*1.05+0.4)+0.07*math::sin(u*3.1))/2.25
+    let u = -x * 2.25;
+    (-0.18 + 0.34 * math::sin(u * 1.05 + 0.4) + 0.07 * math::sin(u * 3.1)) / 2.25
 }
 
 impl Pos {
-    fn inside(self, a: f64) -> bool { self.x.abs() < a-0.055/2.25-0.012 && self.y > -0.93/2.25+0.012 && self.y < 0.8/2.25-0.012 }
-    fn bank(self) -> bool { self.y > water(self.x) }
+    fn inside(self, a: f64) -> bool {
+        self.x.abs() < a - 0.055 / 2.25 - 0.012 && self.y > -0.93 / 2.25 + 0.012 && self.y < 0.8 / 2.25 - 0.012
+    }
+    fn bank(self) -> bool {
+        self.y > water(self.x)
+    }
     fn wet(self, width: f64) -> bool {
-        let slope=slope(self.x);
-        (self.y-water(self.x)).abs() < width*math::sqrt(1.0+slope*slope)
+        let slope = slope(self.x);
+        (self.y - water(self.x)).abs() < width * math::sqrt(1.0 + slope * slope)
     }
     fn park(self, a: f64) -> bool {
-        let (x,y) = ((self.x-if a > 0.7 { 0.03 } else { 0.10 })*0.62,self.y+0.265);
-        x*x+y*y<0.108*0.108 && !self.bank()
+        let (x, y) = ((self.x - if a > 0.7 { 0.03 } else { 0.10 }) * 0.62, self.y + 0.265);
+        x * x + y * y < 0.108 * 0.108 && !self.bank()
     }
 }
 
-use super::{Street, Point, Closures};
+use super::{Closures, Point, Street};
 const CAP: usize = 84;
 const COLS: usize = 18;
 const ROWS: usize = 9;
 const SCALE: f64 = 562.5;
-const HOME: f64 = 480.0/SCALE;
+const HOME: f64 = 480.0 / SCALE;
 const ZERO: Pos = Pos { x: 0.0, y: 0.0 };
 
 impl Pos {
-    fn ground(self) -> Point { ((480.5+self.x*SCALE) as i32,(250.5-self.y*SCALE) as i32) }
-    fn mix(self, q: Pos, t: f64) -> Pos { Pos(x: self.x+(q.x-self.x)*t,y: self.y+(q.y-self.y)*t) }
+    fn ground(self) -> Point {
+        ((480.5 + self.x * SCALE) as i32, (250.5 - self.y * SCALE) as i32)
+    }
+    fn mix(self, q: Pos, t: f64) -> Pos {
+        Pos(x: self.x + (q.x - self.x) * t, y: self.y + (q.y - self.y) * t)
+    }
     fn distance(self, q: Pos) -> f64 {
-        let (x,y) = (self.x-q.x,self.y-q.y);
-        math::sqrt(x*x+y*y)
+        let (x, y) = (self.x - q.x, self.y - q.y);
+        math::sqrt(x * x + y * y)
     }
 }
 
@@ -54,55 +64,93 @@ const BLANK: Corner = Corner { at: ZERO, east: 0, north: 0, diagonal: 0 };
 const NONE: Street = Street { a: 0, b: 0, width: 0 };
 
 type Plan(
-    a: f64, cols: usize, first: usize, seed: u32,
-    grid: [Corner; COLS*ROWS], points: [Point;CAP], world:[Pos;CAP], degree: [u32;CAP],
-    links: [Street;128], times: [u32;128], extra: usize, order:[usize;128], streets:usize,
+    a: f64,
+    cols: usize,
+    first: usize,
+    seed: u32,
+    grid: [Corner; COLS * ROWS],
+    points: [Point; CAP],
+    world: [Pos; CAP],
+    degree: [u32; CAP],
+    links: [Street; 128],
+    times: [u32; 128],
+    extra: usize,
+    order: [usize; 128],
+    streets: usize,
 )
 
 fn plan(a: f64) -> Plan {
-    let mut base = Plan(a:a,cols:0,first:0,seed:5,grid:[BLANK; COLS*ROWS],points:[(0,0); CAP],world:[ZERO;CAP],
-        degree:[0;CAP],links:[NONE;128],times:[0;128],extra:super::LAST+1,order:[0;128],streets:0);
-    let ys = [-0.66,-0.51,-0.382,-0.217,-0.083,0.075,0.205,0.355,0.485];
-    let mut xs = [0.0;COLS];
+    let mut base = Plan(
+        a: a,
+        cols: 0,
+        first: 0,
+        seed: 5,
+        grid: [BLANK; COLS * ROWS],
+        points: [(0, 0); CAP],
+        world: [ZERO; CAP],
+        degree: [0; CAP],
+        links: [NONE; 128],
+        times: [0; 128],
+        extra: super::LAST + 1,
+        order: [0; 128],
+        streets: 0,
+    );
+    let ys = [-0.66, -0.51, -0.382, -0.217, -0.083, 0.075, 0.205, 0.355, 0.485];
+    let mut xs = [0.0; COLS];
     let cx = if a > 0.7 { -0.02 } else { 0.02 };
-    let odd = [0.152,0.186,0.140,0.172,0.160,0.190];
-    let left = cx+(ys[0]+0.03)*1.22;
+    let odd = [0.152, 0.186, 0.140, 0.172, 0.160, 0.190];
+    let left = cx + (ys[0] + 0.03) * 1.22;
     let mut x = left;
-    while x > -a*1.2 && base.first < 4 {
-        x -= odd[(base.first+2)%6];
+    while x > -a * 1.2 && base.first < 4 {
+        x -= odd[(base.first + 2) % 6];
         base.first += 1;
     }
     for i in 0..base.first {
-        let k = base.first-1-i;
-        if i < COLS { xs[i]=x; }
-        x += odd[(k+2)%6];
+        let k = base.first - 1 - i;
+        if i < COLS {
+            xs[i] = x;
+        }
+        x += odd[(k + 2) % 6];
     }
-    for (i,y) in ys.iter().enumerate() {
-        let k = base.first+i;
-        if k < COLS { xs[k] = cx+(*y+0.03)*1.22; }
+    for (i, y) in ys.iter().enumerate() {
+        let k = base.first + i;
+        if k < COLS {
+            xs[k] = cx + (*y + 0.03) * 1.22;
+        }
     }
-    base.cols = base.first+ys.len();
-    let mut x = cx+(ys[8]+0.03)*1.22;
+    base.cols = base.first + ys.len();
+    let mut x = cx + (ys[8] + 0.03) * 1.22;
     let mut extra = 0;
-    while x < a*1.2 && base.cols < COLS {
-        x += odd[extra%6]; extra+=1;
-        xs[base.cols]=x; base.cols+=1;
+    while x < a * 1.2 && base.cols < COLS {
+        x += odd[extra % 6];
+        extra += 1;
+        xs[base.cols] = x;
+        base.cols += 1;
     }
-    for (j,&y) in ys.iter().enumerate() {
-        for (i,&x) in xs[..base.cols].iter().enumerate() {
-            let p = Pos(x: (x+0.016*math::sin(y*5.0+0.6)+0.010*math::sin(x*6.0)) as f32 as f64,
-                y: (y+0.020*math::sin(x*3.0-0.5)+0.009*math::cos(x*5.0-y*4.0)) as f32 as f64);
-            if let Some(slot) = base.grid.get_mut(j*COLS+i) { slot.at = p; }
-            if let Some(k) = base.node(i,j) {
-                if k < CAP && p.inside(a) { base.points[k]=p.ground();base.world[k]=p; }
+    for (j, &y) in ys.iter().enumerate() {
+        for (i, &x) in xs[..base.cols].iter().enumerate() {
+            let p = Pos(
+                x: (x + 0.016 * math::sin(y * 5.0 + 0.6) + 0.010 * math::sin(x * 6.0)) as f32 as f64,
+                y: (y + 0.020 * math::sin(x * 3.0 - 0.5) + 0.009 * math::cos(x * 5.0 - y * 4.0)) as f32 as f64,
+            );
+            if let Some(slot) = base.grid.get_mut(j * COLS + i) {
+                slot.at = p;
+            }
+            if let Some(k) = base.node(i, j) {
+                if k < CAP && p.inside(a) {
+                    base.points[k] = p.ground();
+                    base.world[k] = p;
+                }
             }
         }
     }
     for j in 0..ROWS {
         for i in 0..base.cols {
-            for (di,dj) in [(1,0),(0,1),(1,1)] {
-                if i+di>=base.cols || j+dj>=ROWS || (di+dj==2 && i!=j+base.first) { continue; }
-                base.join(i,j,di,dj);
+            for (di, dj) in [(1, 0), (0, 1), (1, 1)] {
+                if i + di >= base.cols || j + dj >= ROWS || (di + dj == 2 && i != j + base.first) {
+                    continue;
+                }
+                base.join(i, j, di, dj);
             }
         }
     }
@@ -112,101 +160,183 @@ fn plan(a: f64) -> Plan {
 impl Plan {
     // Every consumer sees the corners in counter-clockwise order, starting
     // at the south-west junction.
-    fn blocks(self,mut visit: impl FnMut([Corner;4],bool)->core::fmt::Result) -> core::fmt::Result {
-        for j in 0..ROWS-1 {
+    fn blocks(self, mut visit: impl FnMut([Corner; 4], bool) -> core::fmt::Result) -> core::fmt::Result {
+        for j in 0..ROWS - 1 {
             for i in 1..self.cols {
-                let k=j*COLS+i-1;
-                let cells=self.grid.get(k..k+COLS+2).ok_or(core::fmt::Error)?;
-                let [a,b,..,d,c]=cells else { return Err(core::fmt::Error); };
-                let middle=a.at.mix(b.at,0.5).mix(d.at.mix(c.at,0.5),0.5);
-                visit([a,b,c,d],middle.park(self.a))?;
+                let k = j * COLS + i - 1;
+                let cells = self.grid.get(k..k + COLS + 2).ok_or(core::fmt::Error)?;
+                let [a, b, .., d, c] = cells else {
+                    return Err(core::fmt::Error);
+                };
+                let middle = a.at.mix(b.at, 0.5).mix(d.at.mix(c.at, 0.5), 0.5);
+                visit([a, b, c, d], middle.park(self.a))?;
             }
         }
         Ok(())
     }
 
-    fn clearance(self,x: i32, y: i32, half: i32, seen: Closures) -> i32 {
+    fn clearance(self, x: i32, y: i32, half: i32, seen: Closures) -> i32 {
         let mut gap = 160;
         for id in 1..128 {
-            if !seen[id] { continue; }
-            let s=self.links[id]; if s.width==0 { continue; }
-            let Some(&(a,b)) = self.points.get(s.a) else { continue; };
-            let Some(&(u,v)) = self.points.get(s.b) else { continue; };
+            if !seen[id] {
+                continue;
+            }
+            let s = self.links[id];
+            if s.width == 0 {
+                continue;
+            }
+            let Some(&(a, b)) = self.points.get(s.a) else {
+                continue;
+            };
+            let Some(&(u, v)) = self.points.get(s.b) else {
+                continue;
+            };
             let margin = half + 6;
-            if x < a.min(u)-margin || x > a.max(u)+margin { continue; }
-            let height = if (u-a).abs() < 16 { b.max(v) }
-                else { b + (v-b)*(x.clamp(a.min(u),a.max(u))-a)/(u-a) };
-            if height <= y { gap = gap.min(y-height-7); }
+            if x < a.min(u) - margin || x > a.max(u) + margin {
+                continue;
+            }
+            let height =
+                if (u - a).abs() < 16 { b.max(v) } else { b + (v - b) * (x.clamp(a.min(u), a.max(u)) - a) / (u - a) };
+            if height <= y {
+                gap = gap.min(y - height - 7);
+            }
         }
         gap.max(2)
     }
 
-    fn node(self,i: usize,j: usize) -> usize? {
-        if j < 2 || j > 7 { return None; }
+    fn node(self, i: usize, j: usize) -> usize? {
+        if j < 2 || j > 7 {
+            return None;
+        }
         // Preserve the stable intersection numbers of the central ten
         // columns. Four more per row cover the widest desktop layout.
-        if i >= self.first && i < self.first+10 { return Some((j-2)*10+i-self.first); }
-        let edge = if i < self.first { self.first-i-1 } else { 2+i-self.first-10 };
-        if edge >= 4 { return None; }
-        Some(60+(j-2)*4+edge)
-    }
-
-    fn join(mut self,i: usize,j: usize,di: usize,dj: usize) {
-        let at = j*COLS+i;
-        if at>=self.grid.len() { return; }
-        let p=self.grid[at].at;
-        let Some(q)=self.grid.get(at+dj*COLS+di).map(|cell| cell.at) else { return; };
-        let m=p.mix(q,0.5);
-        let wet=p.wet(0.067)||q.wet(0.067)||p.bank()!=q.bank();
-        let avenue = if dj==0 { (j==3 || j==6) && !wet }
-            else { (i+40-self.first)%4==2 && !(i==j+self.first && p.wet(0.067)) && !(i==j+1+self.first && q.wet(0.067)) };
-        let f = if di+dj==2 { 3 } else if avenue { 2 }
-            else if wet || m.wet(0.062) { -1 }
-            else if m.park(self.a) || sample(mut self.seed)<0.05 { 0 } else { 1 };
-        if di+dj==2 { self.grid[at].diagonal=f; }
-        else if dj==0 { self.grid[at].east=f; }
-        else { self.grid[at].north=f; }
-        if f<1 || !p.inside(self.a) || !q.inside(self.a) { return; }
-        let speed=if f==3 { 1.8 } else if f==2 { 1.5 } else { 1.0 };
-        let t=p.distance(q)/speed*(1.0+0.7*sample(mut self.seed));
-        let Some(a)=self.node(i,j) else { return; };
-        let Some(b)=self.node(i+di,j+dj) else { return; };
-        if a>=CAP || b>=CAP { return; }
-        let mut id=self.extra;
-        for k in 1..=super::LAST {
-            let Some(link)=super::street(k) else { continue; };
-            if a==link.a && b==link.b { id=k; break; }
+        if i >= self.first && i < self.first + 10 {
+            return Some((j - 2) * 10 + i - self.first);
         }
-        if id>=128 || self.streets>=128 { return; }
-        // Preserve construction order independently of the keyboard IDs.
-        self.order[self.streets]=id;
-        self.streets+=1;
-        if id==self.extra { self.extra+=1; }
-        self.links[id]=Street(a:a,b:b,width:if f==3 {27} else if f==2 {20} else {13});
-        self.times[id]=(t*562500.0) as u32;
-        self.degree[a]+=1;
-        self.degree[b]+=1;
+        let edge = if i < self.first { self.first - i - 1 } else { 2 + i - self.first - 10 };
+        if edge >= 4 {
+            return None;
+        }
+        Some(60 + (j - 2) * 4 + edge)
     }
 
-    fn near(self,x: f64,y: f64) -> u32 {
+    fn join(mut self, i: usize, j: usize, di: usize, dj: usize) {
+        let at = j * COLS + i;
+        if at >= self.grid.len() {
+            return;
+        }
+        let p = self.grid[at].at;
+        let Some(q) = self.grid.get(at + dj * COLS + di).map(|cell| cell.at) else {
+            return;
+        };
+        let m = p.mix(q, 0.5);
+        let wet = p.wet(0.067) || q.wet(0.067) || p.bank() != q.bank();
+        let avenue = if dj == 0 {
+            (j == 3 || j == 6) && !wet
+        } else {
+            (i + 40 - self.first) % 4 == 2
+                && !(i == j + self.first && p.wet(0.067))
+                && !(i == j + 1 + self.first && q.wet(0.067))
+        };
+        let f = if di + dj == 2 {
+            3
+        } else if avenue {
+            2
+        } else if wet || m.wet(0.062) {
+            -1
+        } else if m.park(self.a) || sample(mut self.seed) < 0.05 {
+            0
+        } else {
+            1
+        };
+        if di + dj == 2 {
+            self.grid[at].diagonal = f;
+        } else if dj == 0 {
+            self.grid[at].east = f;
+        } else {
+            self.grid[at].north = f;
+        }
+        if f < 1 || !p.inside(self.a) || !q.inside(self.a) {
+            return;
+        }
+        let speed = if f == 3 {
+            1.8
+        } else if f == 2 {
+            1.5
+        } else {
+            1.0
+        };
+        let t = p.distance(q) / speed * (1.0 + 0.7 * sample(mut self.seed));
+        let Some(a) = self.node(i, j) else {
+            return;
+        };
+        let Some(b) = self.node(i + di, j + dj) else {
+            return;
+        };
+        if a >= CAP || b >= CAP {
+            return;
+        }
+        let mut id = self.extra;
+        for k in 1..=super::LAST {
+            let Some(link) = super::street(k) else {
+                continue;
+            };
+            if a == link.a && b == link.b {
+                id = k;
+                break;
+            }
+        }
+        if id >= 128 || self.streets >= 128 {
+            return;
+        }
+        // Preserve construction order independently of the keyboard IDs.
+        self.order[self.streets] = id;
+        self.streets += 1;
+        if id == self.extra {
+            self.extra += 1;
+        }
+        self.links[id] = Street(
+            a: a,
+            b: b,
+            width: if f == 3 {
+                27
+            } else if f == 2 {
+                20
+            } else {
+                13
+            },
+        );
+        self.times[id] = (t * 562500.0) as u32;
+        self.degree[a] += 1;
+        self.degree[b] += 1;
+    }
+
+    fn near(self, x: f64, y: f64) -> u32 {
         let mut best = f64::MAX;
         let mut node = 0;
         for k in 0..CAP {
-            if self.degree[k] < 2 { continue; }
-            let (u,v)=self.points[k];
-            let dx=x-u as f64;
-            let dy=y-v as f64;
-            let d=dx*dx+dy*dy;
-            if d < best { best=d; node=k as u32; }
+            if self.degree[k] < 2 {
+                continue;
+            }
+            let (u, v) = self.points[k];
+            let dx = x - u as f64;
+            let dy = y - v as f64;
+            let d = dx * dx + dy * dy;
+            if d < best {
+                best = d;
+                node = k as u32;
+            }
         }
         node
     }
 
-    fn visible(self,closed: Closures, stops: &[usize]) -> Closures {
-        let mut seen=closed;
+    fn visible(self, closed: Closures, stops: &[usize]) -> Closures {
+        let mut seen = closed;
         for id in 1..128 {
-            let s=self.links[id];
-            if s.width>0 && stops.windows(2).any(|e| e==[s.a,s.b] || e==[s.b,s.a]) { seen[id]=true; }
+            let s = self.links[id];
+            if s.width > 0 && stops.windows(2).any(|e| e == [s.a, s.b] || e == [s.b, s.a]) {
+                seen[id] = true;
+            }
         }
         seen
     }
@@ -214,9 +344,9 @@ impl Plan {
 
 #[test]
 fn every_link_has_one_hit_target() {
-    let plan=plan(HOME);
-    assert_eq!(plan.extra,super::LAST+1);
+    let plan = plan(HOME);
+    assert_eq!(plan.extra, super::LAST + 1);
     for id in 1..=super::LAST {
-        assert_eq!(plan.links[id].width>0,super::street(id).is_some(),"id {}",id);
+        assert_eq!(plan.links[id].width > 0, super::street(id).is_some(), "id {}", id);
     }
 }

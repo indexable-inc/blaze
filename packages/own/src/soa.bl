@@ -170,9 +170,9 @@ pub const fn col_bit_prefix(fields: &[Field], field: usize) -> usize {
 
 /// Byte offset within an already validated slab.
 pub(crate) const fn col_offset_wrapping(fields: &[Field], cap: usize, field: usize) -> usize {
-    col_prefix(fields, field).wrapping_mul(cap).wrapping_add(
-        col_bit_prefix(fields, field).wrapping_mul(size_of::<u64>()).wrapping_mul(bit_words_for(cap)),
-    )
+    col_prefix(fields, field)
+        .wrapping_mul(cap)
+        .wrapping_add(col_bit_prefix(fields, field).wrapping_mul(size_of::<u64>()).wrapping_mul(bit_words_for(cap)))
 }
 
 /// Cache all prefixes at compile time for the fixed-arity tuple adapter.
@@ -528,11 +528,7 @@ pub(crate) unsafe fn shift_columns(
                     let column = start(field);
                     // SAFETY: both byte ranges fit by contract and copy permits overlap.
                     unsafe {
-                        ptr::copy(
-                            column.add(from * info.size),
-                            column.add(to * info.size),
-                            rows * info.size,
-                        );
+                        ptr::copy(column.add(from * info.size), column.add(to * info.size), rows * info.size);
                     }
                 }
             }
@@ -626,12 +622,7 @@ pub const fn growth_capacity_for(row_size: usize, current: usize, needed: usize)
 }
 
 /// Layout also requires the size rounded up to slab alignment to fit in isize.
-pub(crate) const fn growth_capacity_aligned(
-    row_size: usize,
-    align: usize,
-    current: usize,
-    needed: usize,
-) -> usize {
+pub(crate) const fn growth_capacity_aligned(row_size: usize, align: usize, current: usize, needed: usize) -> usize {
     let max_bytes = crate::error::MOST_COUNT & !(align - 1);
     let max_rows = if row_size == 0 { usize::MAX } else { max_bytes / row_size };
     let doubled = current.saturating_mul(2);
@@ -642,11 +633,7 @@ pub(crate) const fn growth_capacity_aligned(
 
 /// Double logical capacity, limiting speculative growth to a representable layout.
 /// Keep oversized requests intact so the allocation path reports overflow.
-pub(crate) const fn growth_capacity_fields(
-    fields: &[Field],
-    current: usize,
-    needed: usize,
-) -> Option<usize> {
+pub(crate) const fn growth_capacity_fields(fields: &[Field], current: usize, needed: usize) -> Option<usize> {
     let Some((dense, bits)) = checked_field_totals(fields) else { return None };
     let align = row_align(fields);
     if bits == 0 {
@@ -1084,11 +1071,7 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
         let additional = new_cap - self.len;
         let overflow = AllocFailure::CapacityOverflow { what, len: self.len, additional };
         let layout = Soa::<C, A>::layout(new_cap).ok_or(overflow)?;
-        let old = if self.cap == 0 {
-            None
-        } else {
-            Some(Soa::<C, A>::layout(self.cap).ok_or(overflow)?)
-        };
+        let old = if self.cap == 0 { None } else { Some(Soa::<C, A>::layout(self.cap).ok_or(overflow)?) };
         let block = self.alloc.allocate(layout).map_err(|_| AllocFailure::Refused { what, layout })?;
         let base = block.cast::<u8>();
         if self.len != 0 {
@@ -2662,9 +2645,9 @@ mod tests {
     };
 
     use super::{
-        Field, FieldKind, Soa, SoaSlab, bit_words_for, checked_row_size, checked_slab_bytes,
-        col_bit_prefix, col_offset, col_prefix, dangling_slab, growth_capacity_fields,
-        growth_capacity_for, most_size, row_align, row_size, slab_bytes, slab_layout,
+        Field, FieldKind, Soa, SoaSlab, bit_words_for, checked_row_size, checked_slab_bytes, col_bit_prefix,
+        col_offset, col_prefix, dangling_slab, growth_capacity_fields, growth_capacity_for, most_size, row_align,
+        row_size, slab_bytes, slab_layout,
     };
     use crate::{
         AllocFailure, Inline,
@@ -2721,14 +2704,10 @@ mod tests {
         }
         const BIT: Field = Field::bit_packed1();
         const FLAGS: &[Field] = &[BIT, BIT];
-        const MIXED: &[Field] = &[
-            Field::of::<u64>(), BIT, Field::of::<[u64; 0]>(), Field::of::<u8>(),
-        ];
+        const MIXED: &[Field] = &[Field::of::<u64>(), BIT, Field::of::<[u64; 0]>(), Field::of::<u8>()];
         assert_eq!(col_prefix(MIXED, 3), 8);
         assert_eq!(col_bit_prefix(MIXED, 3), 1);
-        for (cap, bit_start, byte_start, bytes) in [
-            (1, 8, 16, 17), (65, 520, 536, 601), (130, 1040, 1064, 1194),
-        ] {
+        for (cap, bit_start, byte_start, bytes) in [(1, 8, 16, 17), (65, 520, 536, 601), (130, 1040, 1064, 1194)] {
             assert_eq!(col_offset(MIXED, cap, 0), Some(0));
             assert_eq!(col_offset(MIXED, cap, 1), Some(bit_start));
             assert_eq!(col_offset(MIXED, cap, 2), Some(byte_start));
@@ -2787,10 +2766,7 @@ mod tests {
             slab.col_bit_words_mut(MIXED, 1).copy_from_slice(&dirty);
             let old = slab.base();
             alloc.fail_at(alloc.seen());
-            assert!(matches!(
-                slab.try_grow_in(&alloc, MIXED, 1, false),
-                Err(AllocFailure::Refused { .. })
-            ));
+            assert!(matches!(slab.try_grow_in(&alloc, MIXED, 1, false), Err(AllocFailure::Refused { .. })));
             assert_eq!((slab.base(), slab.len(), slab.capacity()), (old, 130, 130));
             assert_eq!(slab.col_bit_words(MIXED, 1), &dirty);
             assert_eq!(slab.try_grow_in(&alloc, MIXED, 1, false), Ok(()));
@@ -2822,8 +2798,19 @@ mod tests {
     fn reflected_slab_packs_and_moves_more_than_twelve_columns() {
         const BYTE: Field = Field::new(1, 1);
         const FIELDS: &[Field] = &[
-            BYTE, Field::of::<u64>(), Field::of::<[u64; 0]>(), Field::of::<u16>(),
-            BYTE, BYTE, BYTE, BYTE, BYTE, BYTE, BYTE, BYTE, Field::of::<u64>(),
+            BYTE,
+            Field::of::<u64>(),
+            Field::of::<[u64; 0]>(),
+            Field::of::<u16>(),
+            BYTE,
+            BYTE,
+            BYTE,
+            BYTE,
+            BYTE,
+            BYTE,
+            BYTE,
+            BYTE,
+            Field::of::<u64>(),
         ];
         const EMPTY: SoaSlab = SoaSlab::new(FIELDS);
         assert_eq!(size_of::<SoaSlab>(), size_of::<NonNull<u8>>() + 8);
@@ -2855,10 +2842,7 @@ mod tests {
             slab.col_slice_mut::<u64>(FIELDS, 12).copy_from_slice(&[10, 20, 30]);
             let old = slab.base();
             alloc.fail_at(alloc.seen());
-            assert!(matches!(
-                slab.try_grow_in(&alloc, FIELDS, 1, false),
-                Err(AllocFailure::Refused { .. })
-            ));
+            assert!(matches!(slab.try_grow_in(&alloc, FIELDS, 1, false), Err(AllocFailure::Refused { .. })));
             assert_eq!(slab.base(), old);
             assert_eq!(slab.capacity(), 3);
             assert_eq!(slab.try_grow_in(&alloc, FIELDS, 1, false), Ok(()));
@@ -2866,10 +2850,7 @@ mod tests {
             slab.shift_all(FIELDS, 1, 0, 2);
             slab.set_len(2);
             alloc.fail_at(alloc.seen());
-            assert!(matches!(
-                slab.try_shrink_to_in(&alloc, FIELDS, 0),
-                Err(AllocFailure::Refused { .. })
-            ));
+            assert!(matches!(slab.try_shrink_to_in(&alloc, FIELDS, 0), Err(AllocFailure::Refused { .. })));
             assert_eq!(slab.len(), 2);
             assert_eq!(slab.try_shrink_to_in(&alloc, FIELDS, 0), Ok(()));
             assert_eq!(slab.capacity(), 2);
@@ -2900,10 +2881,7 @@ mod tests {
                 assert_eq!(slab.try_grow(FIELDS, 4, false), Ok(()));
                 slab.set_len(4);
                 assert_eq!(slab.col_slice::<[u64; 0]>(FIELDS, 0).len(), 4);
-                assert!(matches!(
-                    slab.try_grow(FIELDS, usize::MAX, true),
-                    Err(AllocFailure::CapacityOverflow { .. })
-                ));
+                assert!(matches!(slab.try_grow(FIELDS, usize::MAX, true), Err(AllocFailure::CapacityOverflow { .. })));
                 slab.set_len(0);
                 assert_eq!(slab.try_shrink_to(FIELDS, 0), Ok(()));
                 slab.free_slab(FIELDS);
@@ -3048,7 +3026,9 @@ mod tests {
                     }
                 }
                 owned.push((3, Marker, 5));
-                with alloc = arena.alloc() { rows.push((3, Marker, 5)); }
+                with alloc = arena.alloc() {
+                    rows.push((3, Marker, 5));
+                }
             }
             crate::DropWith::drop_with(rows, arena);
         });
@@ -3196,10 +3176,7 @@ mod tests {
             all_zst.push((AlignedZst, ()));
             let zst_copy = all_zst.clone();
             assert_eq!(zst_copy.len(), 2);
-            assert_eq!(
-                zst_copy.column::<0>().as_ptr().cast::<u8>().align_offset(align_of::<AlignedZst>()),
-                0
-            );
+            assert_eq!(zst_copy.column::<0>().as_ptr().cast::<u8>().align_offset(align_of::<AlignedZst>()), 0);
             assert_eq!(counting.allocations(), 0);
 
             // Mixed over-aligned ZST + non-ZST grow, clone, sort_by_key, and retain.
@@ -3211,10 +3188,7 @@ mod tests {
             cloned.sort_by_key(|table, row| table.column::<0>()[row]);
             assert_eq!(cloned.column::<0>(), &[1, 2, 3]);
             assert_eq!(cloned.column::<2>(), &[10, 20, 30]);
-            assert_eq!(
-                cloned.column::<1>().as_ptr().cast::<u8>().align_offset(align_of::<AlignedZst>()),
-                0
-            );
+            assert_eq!(cloned.column::<1>().as_ptr().cast::<u8>().align_offset(align_of::<AlignedZst>()), 0);
             cloned.retain(|table, row| table.column::<0>()[row] != 2);
             assert_eq!(cloned.column::<0>(), &[1, 3]);
             assert_eq!(cloned.column::<2>(), &[10, 30]);
@@ -3248,18 +3222,9 @@ mod tests {
         // Panic in one column's Drop during Soa::drop still drops sibling columns and frees slab.
         {
             let mut soa = Soa::new_in(&counting);
-            soa.push((
-                CountDrop { drops: &col0_drops, panic: false },
-                CountDrop { drops: &col1_drops, panic: false },
-            ));
-            soa.push((
-                CountDrop { drops: &col0_drops, panic: false },
-                CountDrop { drops: &col1_drops, panic: true },
-            ));
-            soa.push((
-                CountDrop { drops: &col0_drops, panic: false },
-                CountDrop { drops: &col1_drops, panic: false },
-            ));
+            soa.push((CountDrop { drops: &col0_drops, panic: false }, CountDrop { drops: &col1_drops, panic: false }));
+            soa.push((CountDrop { drops: &col0_drops, panic: false }, CountDrop { drops: &col1_drops, panic: true }));
+            soa.push((CountDrop { drops: &col0_drops, panic: false }, CountDrop { drops: &col1_drops, panic: false }));
             assert!(catch_unwind(AssertUnwindSafe(move || drop(soa))).is_err());
         }
         assert_eq!(col0_drops.get(), 3);
@@ -3271,22 +3236,15 @@ mod tests {
         col1_drops.set(0);
         {
             let mut soa = Soa::new_in(&counting);
-            soa.push((
-                CountDrop { drops: &col0_drops, panic: false },
-                CountDrop { drops: &col1_drops, panic: false },
-            ));
-            soa.push((
-                CountDrop { drops: &col0_drops, panic: true },
-                CountDrop { drops: &col1_drops, panic: false },
-            ));
-            soa.push((
-                CountDrop { drops: &col0_drops, panic: false },
-                CountDrop { drops: &col1_drops, panic: false },
-            ));
-            assert!(catch_unwind(AssertUnwindSafe(|| {
-                soa.retain(|_, row| row != 1);
-            }))
-            .is_err());
+            soa.push((CountDrop { drops: &col0_drops, panic: false }, CountDrop { drops: &col1_drops, panic: false }));
+            soa.push((CountDrop { drops: &col0_drops, panic: true }, CountDrop { drops: &col1_drops, panic: false }));
+            soa.push((CountDrop { drops: &col0_drops, panic: false }, CountDrop { drops: &col1_drops, panic: false }));
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    soa.retain(|_, row| row != 1);
+                }))
+                .is_err()
+            );
             assert_eq!(soa.len(), 2);
             assert_eq!(col0_drops.get(), 1);
             assert_eq!(col1_drops.get(), 1);

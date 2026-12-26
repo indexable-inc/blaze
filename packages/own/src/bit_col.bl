@@ -26,11 +26,7 @@ pub(crate) fn masked_words(words: &[u64], len: usize) -> impl Iterator<Item = u6
 pub(crate) fn bit_count_ones_in(words: &[u64], len: usize) -> usize {
     let full = len / 64;
     let bits = count_full_words(&words[..full.min(words.len())]);
-    if len & 63 != 0 && full < words.len() {
-        bits + idx((words[full] & tail_mask(len)).count_ones())
-    } else {
-        bits
-    }
+    if len & 63 != 0 && full < words.len() { bits + idx((words[full] & tail_mask(len)).count_ones()) } else { bits }
 }
 
 // Keeping the tail outside the loop leaves only the slice traversal.
@@ -170,18 +166,12 @@ mod tests {
             let erased = Erased::new(raw_alloc);
             let handle = erased.handle();
             with alloc = handle {
-                let mut bits = LinearGuard::new(
-                    BitCol::try_from_elem(true, 130)?,
-                    |c| c.drop_with(handle),
-                );
+                let mut bits = LinearGuard::new(BitCol::try_from_elem(true, 130)?, |c| c.drop_with(handle));
                 bits.try_push(false)?;
                 bits.try_push(true)?;
                 let copy = bits.try_clone_in()?;
                 copy.free();
-                let mut tags = LinearGuard::new(
-                    SmallTagCol::<4>::try_with_capacity(33)?,
-                    |c| c.drop_with(handle),
-                );
+                let mut tags = LinearGuard::new(SmallTagCol::<4>::try_with_capacity(33)?, |c| c.drop_with(handle));
                 for i in 0..40u8 {
                     tags.try_push(i % 16)?;
                 }

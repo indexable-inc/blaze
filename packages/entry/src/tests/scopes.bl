@@ -15,9 +15,14 @@ use blaze_core::lock::Lock;
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{control_case, path, root, world};
-use blaze_runtime::{Cx, Plant, io::{Io, Limits}, mem::TASK_FRAME, task::{TaskError, TaskWhy}};
 use blaze_clock::Clock;
 use blaze_file_system::{File, ReadWrite};
+use blaze_runtime::{
+    Cx, Plant,
+    io::{Io, Limits},
+    mem::TASK_FRAME,
+    task::{TaskError, TaskWhy},
+};
 
 const NAMES: [&str; 6] = ["t0", "t1", "t2", "t3", "t4", "t5"];
 
@@ -95,13 +100,21 @@ fn act(cx: &Cx, kind: Kind, clock: &Clock, file: &File<ReadWrite>) -> Result<(),
         Kind::Writes { cancel } => {
             let bytes = [7u8; 8];
             let pending = file.write_from(&bytes, 0);
-            let _ = if cancel { pending.cancel(cx, cx.deadline().max(clock.after(Limits::USUAL.abandon_wait))) } else { pending.wait(cx) };
+            let _ = if cancel {
+                pending.cancel(cx, cx.deadline().max(clock.after(Limits::USUAL.abandon_wait)))
+            } else {
+                pending.wait(cx)
+            };
             Ok(())
         }
         Kind::Reads { cancel } => {
             let mut buf = [0u8; 8];
             let pending = file.read_into(&mut buf, 0);
-            let _ = if cancel { pending.cancel(cx, cx.deadline().max(clock.after(Limits::USUAL.abandon_wait))) } else { pending.wait(cx) };
+            let _ = if cancel {
+                pending.cancel(cx, cx.deadline().max(clock.after(Limits::USUAL.abandon_wait)))
+            } else {
+                pending.wait(cx)
+            };
             Ok(())
         }
     }

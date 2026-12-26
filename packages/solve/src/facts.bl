@@ -15,7 +15,7 @@
 
 use crate::error::Stop;
 use crate::prefilter::Columns;
-use crate::term::{Def, Lang, Pred, Shape, Ty, TyKind, List};
+use crate::term::{Def, Lang, List, Pred, Shape, Ty, TyKind};
 
 /// The proof that a call to a `Facts` method is made by the recorder.
 pub struct Seal {
@@ -60,19 +60,8 @@ pub enum Question {
 
 /// The names of [`Question`]'s kinds, in [`Question::kind`]'s order.
 pub const QUESTION_KIND_NAMES: [&str; 13] = [
-    "trait_def",
-    "impls",
-    "impl_header",
-    "adt",
-    "fn_sig",
-    "assoc",
-    "opaque",
-    "lang",
-    "is_local",
-    "const_holds",
-    "specializes",
-    "opaque_hidden",
-    "adt_always_sized",
+    "trait_def", "impls", "impl_header", "adt", "fn_sig", "assoc", "opaque", "lang", "is_local", "const_holds",
+    "specializes", "opaque_hidden", "adt_always_sized",
 ];
 
 impl Question {
@@ -602,7 +591,12 @@ impl<'f, F: Facts> Ask<'f, F> {
         Seal { _private: () }
     }
 
-    fn note<T, L: Log + ?Sized>(log: &mut L, q: Question, got: Fetch<T>, digest: impl FnOnce(&T) -> u64) -> Result<T, Stop> {
+    fn note<T, L: Log + ?Sized>(
+        log: &mut L,
+        q: Question,
+        got: Fetch<T>,
+        digest: impl FnOnce(&T) -> u64,
+    ) -> Result<T, Stop> {
         match got {
             Ok(v) => {
                 log.note(Read { question: q, digest: digest(&v) })?;
@@ -731,7 +725,9 @@ impl<'f, F: Facts> Ask<'f, F> {
             Question::IsLocal(d) => self.facts.is_local(s(), d).map(u64::from),
             Question::Specializes(a, b) => self.facts.specializes(s(), a, b).map(u64::from),
             // Its question names the asker's arena terms: a goal that read one is never put.
-            Question::ConstHolds(..) => return Err(Stop::Error(crate::error::SolveError::Share(crate::share::ShareError::Unreplayable))),
+            Question::ConstHolds(..) => {
+                return Err(Stop::Error(crate::error::SolveError::Share(crate::share::ShareError::Unreplayable)))
+            }
         };
         got.map_err(|Missing| Stop::Need(q))
     }
@@ -773,5 +769,8 @@ fn sized_header_requires_a_recorded_read() {
     assert_eq!(Recorder::note_sized_header(&mut reads, Def(1), Ok(true)), Ok(true));
     assert_eq!(reads.seg.from(0), &[0]);
     assert_eq!(reads.read(0), Some(Read { question, digest: 1 }));
-    assert_eq!(Recorder::note_sized_header(&mut Full, Def(1), Ok(true)), Err(Stop::Error(SolveError::Limit(Limit::Table))));
+    assert_eq!(
+        Recorder::note_sized_header(&mut Full, Def(1), Ok(true)),
+        Err(Stop::Error(SolveError::Limit(Limit::Table)))
+    );
 }

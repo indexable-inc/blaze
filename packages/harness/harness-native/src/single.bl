@@ -92,8 +92,7 @@ pub struct Listener(UnixListener, Socket);
 /// Become the one app under `harness_home`: the listener, or `None` when another app took `ask`.
 pub fn claim(harness_home: &str, ask: Ask) -> Result<Option<Listener>, SingleError> {
     let p = path(harness_home);
-    std::fs::create_dir_all(harness_home)
-        .map_err(|why| SingleError::Home { at: PathBuf::from(harness_home), why })?;
+    std::fs::create_dir_all(harness_home).map_err(|why| SingleError::Home { at: PathBuf::from(harness_home), why })?;
     let listener = match UnixListener::bind(&p) {
         Ok(l) => l,
         Err(e) if e.kind() == ErrorKind::AddrInUse => {
@@ -148,58 +147,55 @@ impl Drop for Socket {
 
 /// Hand each launch's ask to `on` (called on the listener's thread).
 pub fn serve(Listener(l, socket): Listener, on: impl Fn(Ask) + Send + 'static) -> Option<Socket> {
-    if let Err(e) = std::thread::Builder::new()
-        .name("harness-single".into())
-        .spawn(move || {
-            'clients: for next in l.incoming() {
-                let mut s = match next {
-                    Ok(s) => s,
+    if let Err(e) = std::thread::Builder::new().name("harness-single".into()).spawn(move || {
+        'clients: for next in l.incoming() {
+            let mut s = match next {
+                Ok(s) => s,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("harness-native: accepting a launch request: {e}");
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
+            if let Err(e) = s.set_read_timeout(Some(Duration::from_secs(2))) {
+                eprintln!("harness-native: setting the launch request timeout: {e}");
+                continue;
+            }
+            // One line, read into a fixed buffer: an ask is at most `LINE_MOST` bytes.
+            let mut buf = [0u8; LINE_MOST];
+            let mut got = 0;
+            while got < buf.len() {
+                let Some(tail) = buf.get_mut(got..) else {
+                    eprintln!("harness-native: launch request exceeded its buffer");
+                    continue 'clients;
+                };
+                match s.read(tail) {
+                    Ok(0) => continue 'clients,
+                    Ok(n) => got += n,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) => {
-                        eprintln!("harness-native: accepting a launch request: {e}");
-                        std::thread::sleep(Duration::from_millis(100));
-                        continue;
-                    }
-                };
-                if let Err(e) = s.set_read_timeout(Some(Duration::from_secs(2))) {
-                    eprintln!("harness-native: setting the launch request timeout: {e}");
-                    continue;
-                }
-                // One line, read into a fixed buffer: an ask is at most `LINE_MOST` bytes.
-                let mut buf = [0u8; LINE_MOST];
-                let mut got = 0;
-                while got < buf.len() {
-                    let Some(tail) = buf.get_mut(got..) else {
-                        eprintln!("harness-native: launch request exceeded its buffer");
+                        eprintln!("harness-native: reading a launch request: {e}");
                         continue 'clients;
-                    };
-                    match s.read(tail) {
-                        Ok(0) => continue 'clients,
-                        Ok(n) => got += n,
-                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            eprintln!("harness-native: reading a launch request: {e}");
-                            continue 'clients;
-                        }
-                    }
-                    if buf.get(..got).is_some_and(|line| line.contains(&b'\n')) {
-                        break;
                     }
                 }
-                let Some(line) = buf.get(..got).filter(|line| line.ends_with(b"\n")) else {
-                    eprintln!("harness-native: incomplete launch request");
-                    continue;
-                };
-                match core::str::from_utf8(line) {
-                    Ok(text) => match Ask::parse(text) {
-                        Some(a) => on(a),
-                        None => eprintln!("harness-native: invalid launch request"),
-                    },
-                    Err(e) => eprintln!("harness-native: invalid launch request encoding: {e}"),
+                if buf.get(..got).is_some_and(|line| line.contains(&b'\n')) {
+                    break;
                 }
             }
-        })
-    {
+            let Some(line) = buf.get(..got).filter(|line| line.ends_with(b"\n")) else {
+                eprintln!("harness-native: incomplete launch request");
+                continue;
+            };
+            match core::str::from_utf8(line) {
+                Ok(text) => match Ask::parse(text) {
+                    Some(a) => on(a),
+                    None => eprintln!("harness-native: invalid launch request"),
+                },
+                Err(e) => eprintln!("harness-native: invalid launch request encoding: {e}"),
+            }
+        }
+    }) {
         eprintln!("harness-native: starting the single-instance listener: {e}");
         return None;
     }

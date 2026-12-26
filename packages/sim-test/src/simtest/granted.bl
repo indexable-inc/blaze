@@ -49,13 +49,18 @@ use blaze_core::{
 use blaze_own::{String, Vec};
 use blaze_text::Writes as _;
 
-use blaze_process::host::Exit;
 use super::{BUDGET, Outcome, listed};
 use blaze_grant::{
     grant::{Given, Kind, LaunchAlloc, Manifest, Param, Problem, Refused, Spec, Started, Want, same},
     spec::{GrantName, Granted, RunSpec, Scope},
 };
-use blaze_runtime::{io::{Io, Limits, SimWorld}, mem::TASK_FRAME, rt::catch_unwind, task::said};
+use blaze_process::host::Exit;
+use blaze_runtime::{
+    io::{Io, Limits, SimWorld},
+    mem::TASK_FRAME,
+    rt::catch_unwind,
+    task::said,
+};
 
 /// The most folders and the most endpoints one test's attribute may set up.
 pub const MOST_GRANTS: usize = 8;
@@ -72,7 +77,9 @@ impl File {
     /// `..` part is a compile error.
     pub const fn new(path: &'static str, bytes: &'static [u8]) -> File {
         if !relative(path) {
-            panic!("blaze_sim_test::test: a fixture's path is relative, without empty, `.` or `..` parts: `files(\"a/b\" => ..)`");
+            panic!(
+                "blaze_sim_test::test: a fixture's path is relative, without empty, `.` or `..` parts: `files(\"a/b\" => ..)`"
+            );
         }
         File { path, bytes }
     }
@@ -358,14 +365,18 @@ impl Setup {
         let mut d = 0;
         while d < self.dirs_len {
             if !has_kind(params, self.dirs[d].grant, KindClass::Dir) {
-                panic!("blaze_sim_test::test: `<name> = files(..)` names no `Dir<ReadOnly>` or `Dir<ReadWrite>` parameter of the test");
+                panic!(
+                    "blaze_sim_test::test: `<name> = files(..)` names no `Dir<ReadOnly>` or `Dir<ReadWrite>` parameter of the test"
+                );
             }
             d += 1;
         }
         let mut n = 0;
         while n < self.nets_len {
             if !has_kind(params, self.nets[n].grant, KindClass::Net) {
-                panic!("blaze_sim_test::test: `<name> = connect(..)` or `listen(..)` names no `Net` parameter of the test");
+                panic!(
+                    "blaze_sim_test::test: `<name> = connect(..)` or `listen(..)` names no `Net` parameter of the test"
+                );
             }
             n += 1;
         }
@@ -373,13 +384,19 @@ impl Setup {
             panic!("blaze_sim_test::test: `env(..)` is given and the test takes no `Env`: add `env: Env` or remove it");
         }
         if self.args.is_some() && !has_class(params, KindClass::Args) {
-            panic!("blaze_sim_test::test: `args(..)` is given and the test takes no `Args`: add `args: Args` or remove it");
+            panic!(
+                "blaze_sim_test::test: `args(..)` is given and the test takes no `Args`: add `args: Args` or remove it"
+            );
         }
         if self.input.is_some() && !has_class(params, KindClass::In) {
-            panic!("blaze_sim_test::test: `input = ..` is given and the test takes no `In`: add `input: In` or remove it");
+            panic!(
+                "blaze_sim_test::test: `input = ..` is given and the test takes no `In`: add `input: In` or remove it"
+            );
         }
         if self.real && (self.seed.is_some() || self.left_out != 0) {
-            panic!("blaze_sim_test::test: `real` is the machine: it has no seed and no fault kinds to leave out; remove `seed`/`without`");
+            panic!(
+                "blaze_sim_test::test: `real` is the machine: it has no seed and no fault kinds to leave out; remove `seed`/`without`"
+            );
         }
         if self.real && (self.env.is_some() || self.args.is_some() || self.input.is_some()) {
             panic!(
@@ -427,18 +444,26 @@ impl Planned {
             i += 1;
         }
         if setup.left_out & bit(Fault::IoFailures) & !reached != 0 {
-            panic!("blaze_sim_test::test: `without(IoFailures)`: no parameter of this test can meet a failed effect; remove it");
+            panic!(
+                "blaze_sim_test::test: `without(IoFailures)`: no parameter of this test can meet a failed effect; remove it"
+            );
         }
         if setup.left_out & bit(Fault::Delays) & !reached != 0 {
-            panic!("blaze_sim_test::test: `without(Delays)`: no parameter of this test can meet a late completion; remove it");
+            panic!(
+                "blaze_sim_test::test: `without(Delays)`: no parameter of this test can meet a late completion; remove it"
+            );
         }
         if setup.left_out & bit(Fault::Crashes) & !reached != 0 {
-            panic!("blaze_sim_test::test: `without(Crashes)`: no parameter of this test writes to a folder a power cut can tear; remove it");
+            panic!(
+                "blaze_sim_test::test: `without(Crashes)`: no parameter of this test writes to a folder a power cut can tear; remove it"
+            );
         }
         let faults = reached & !setup.left_out;
         let once = faults == 0 || setup.real;
         if once && setup.seed.is_some() {
-            panic!("blaze_sim_test::test: `seed = ..` on a test no fault can reach: it is run once, with no seed; remove it");
+            panic!(
+                "blaze_sim_test::test: `seed = ..` on a test no fault can reach: it is run once, with no seed; remove it"
+            );
         }
         let mut seeds = Seeds::DEFAULT;
         if let Some(seed) = setup.seed {
@@ -462,7 +487,9 @@ impl Planned {
     pub const fn drawing(mut self, setup: &Setup, drawn: u32) -> Planned {
         if drawn == 0 {
             if setup.cases.is_some() {
-                panic!("blaze_sim_test::test: `cases = N` on a test with no drawn parameter: it has no cases; remove it");
+                panic!(
+                    "blaze_sim_test::test: `cases = N` on a test with no drawn parameter: it has no cases; remove it"
+                );
             }
             if setup.kept.is_some() {
                 panic!("blaze_sim_test::test: `kept` on a test with no drawn parameter: it keeps no tape; remove it");
@@ -470,7 +497,9 @@ impl Planned {
             return self;
         }
         if setup.real {
-            panic!("blaze_sim_test::test: `real` with drawn parameters: a drawn case is replayed by seed and tape, which the machine is not");
+            panic!(
+                "blaze_sim_test::test: `real` with drawn parameters: a drawn case is replayed by seed and tape, which the machine is not"
+            );
         }
         self.drawn = drawn;
         self.once = false;
@@ -548,7 +577,9 @@ pub fn spec_of(test: &Test, alloc: LaunchAlloc) -> Result<Spec, SetupError> {
                 names.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
                 Scope::Env { names }
             }
-            Kind::Whole(capability) => Scope::Whole { capability: String::from_str_in(capability, alloc), device: None },
+            Kind::Whole(capability) => {
+                Scope::Whole { capability: String::from_str_in(capability, alloc), device: None }
+            }
             Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap => continue,
         };
         let name = GrantName::new(param.name, alloc).map_err(|_| SetupError::GrantName { param: param.name })?;
@@ -570,7 +601,8 @@ pub(super) fn laid(setup: &Setup, alloc: LaunchAlloc) -> Result<Vec<Laid, Launch
         for file in dir.files {
             let mut full = String::new_in(alloc);
             full.str(dir.grant).str("/").str(file.path);
-            let name = FileName::new(full.as_str()).ok_or(SetupError::FixturePath { grant: dir.grant, path: file.path })?;
+            let name =
+                FileName::new(full.as_str()).ok_or(SetupError::FixturePath { grant: dir.grant, path: file.path })?;
             laid.push(Laid { name, bytes: file.bytes });
         }
     }
@@ -597,7 +629,11 @@ pub(super) fn boot(seed: u64, setup: &Setup, laid: &[Laid]) -> Io {
 }
 
 /// How one start of the test ended, from what its body gave or the unwind it ended by.
-fn ended<R: Outcome>(io: &Io, ran: Result<Result<R, Refused>, alloc::boxed::Box<dyn core::any::Any + Send>>, alloc: LaunchAlloc) -> Ended {
+fn ended<R: Outcome>(
+    io: &Io,
+    ran: Result<Result<R, Refused>, alloc::boxed::Box<dyn core::any::Any + Send>>,
+    alloc: LaunchAlloc,
+) -> Ended {
     match ran {
         Ok(Ok(outcome)) => match outcome.gave_up() {
             None => Ended::Well,
@@ -612,7 +648,8 @@ fn ended<R: Outcome>(io: &Io, ran: Result<Result<R, Refused>, alloc::boxed::Box<
             // is the program's start failing, as a process's start fails on a machine: given
             // up, so restarted under faults and a failure once they are healed. Any other
             // problem is the attribute and the signature disagreeing: a failure at once.
-            match refused.problems.iter().all(|problem| matches!(problem, Problem::Param { want: Want::Failed(_), .. })) {
+            match refused.problems.iter().all(|problem| matches!(problem, Problem::Param { want: Want::Failed(_), .. }))
+            {
                 true => Ended::GaveUp(text),
                 false => Ended::Panicked(text),
             }
@@ -641,14 +678,20 @@ fn refusal(refused: &Refused, out: &mut String<LaunchAlloc>) {
                     Want::NoGrant => out.str("not set up by the attribute"),
                     Want::WrongKind { given } => out.str("set up as a `").str(given).str("`"),
                     Want::Widens => out.str("set up read only, and it writes"),
-                    Want::NotOffered(missing) => out.str("the test's world offers no `").str(missing.capability).str("`"),
+                    Want::NotOffered(missing) => {
+                        out.str("the test's world offers no `").str(missing.capability).str("`")
+                    }
                     Want::NotBuilt(what) => out.str("its `").str(what).str("` is not built yet"),
                     Want::Failed(said) => out.str(said.as_str()),
                     Want::NoneOf(_) => out.str("none of its alternatives is set up by the attribute"),
                 };
             }
             Problem::NoParam { name, given } => {
-                out.str("\n- ").str(name.as_str()).str(" (").str(given).str("): set up, and the test has no such parameter");
+                out.str("\n- ")
+                    .str(name.as_str())
+                    .str(" (")
+                    .str(given)
+                    .str("): set up, and the test has no such parameter");
             }
         }
     }
@@ -667,10 +710,20 @@ where
     let cx = match io.cx(BUDGET, TASK_FRAME) {
         Ok(cx) => cx,
         // alloc: a failure's message.
-        Err(stopped) => return Ended::Panicked(alloc::format!("blaze_sim_test::test: a start's root context: {stopped}")),
+        Err(stopped) => {
+            return Ended::Panicked(alloc::format!("blaze_sim_test::test: a start's root context: {stopped}"))
+        }
     };
     let ran = {
-        let mut given = Given::new(&cx, io, None, spec, Started::WithSpec, manifest, blaze_runtime::rt::process_heap(blaze_own::Heap::process()));
+        let mut given = Given::new(
+            &cx,
+            io,
+            None,
+            spec,
+            Started::WithSpec,
+            manifest,
+            blaze_runtime::rt::process_heap(blaze_own::Heap::process()),
+        );
         catch_unwind(AssertUnwindSafe(|| body(&mut given)))
     };
     drop(cx);
@@ -863,7 +916,8 @@ where
 {
     let spec = spec_of(test, alloc)?;
     let laid = laid(test.setup, alloc)?;
-    let mut world = |seed: u64| TestWorld { io: boot(seed, test.setup, &laid), spec: &spec, manifest: test.manifest, body, alloc };
+    let mut world =
+        |seed: u64| TestWorld { io: boot(seed, test.setup, &laid), spec: &spec, manifest: test.manifest, body, alloc };
     Ok(seeds::one(seed, &test.planned.seeds, &mut world))
 }
 
@@ -924,10 +978,16 @@ where
         Ended::PowerLost => unreachable!("a real test's world has no simulated power to cut"),
     };
     let mut text = String::new_in(alloc);
-    text.str("`").str(&listed(test.module, test.name)).str("` failed, on the machine (`real`): NOT REPLAYABLE BY SEED\n");
+    text.str("`")
+        .str(&listed(test.module, test.name))
+        .str("` failed, on the machine (`real`): NOT REPLAYABLE BY SEED\n");
     takes(test.manifest, &mut text);
     text.str("why: ").str(&why).str("\n");
-    text.str("run again: blaze test -p ").str(test.package).str(" ").str(&listed(test.module, test.name)).str(" -- --exact");
+    text.str("run again: blaze test -p ")
+        .str(test.package)
+        .str(" ")
+        .str(&listed(test.module, test.name))
+        .str(" -- --exact");
     panic!("{}", text.as_str());
 }
 
@@ -1028,10 +1088,24 @@ pub fn report_drawn(
             out.str("run once: no fault can reach what it takes\n");
         }
         false => {
-            out.str("seed ").int(plan.seed).str(" (").int(at).str(" of ").int(of).str("), start ").int(start).str(" of ").int(run.starts).str("\n");
+            out.str("seed ")
+                .int(plan.seed)
+                .str(" (")
+                .int(at)
+                .str(" of ")
+                .int(of)
+                .str("), start ")
+                .int(start)
+                .str(" of ")
+                .int(run.starts)
+                .str("\n");
             out.str("faults in play: ");
             fault_names(test.planned.faults, out);
-            out.str(" (a failure 1 in ").int(plan.fail_one_in).str(", late by up to ").int(u64::try_from(plan.max_latency.as_micros()).unwrap_or(u64::MAX)).str(" us, a power cut 1 in ");
+            out.str(" (a failure 1 in ")
+                .int(plan.fail_one_in)
+                .str(", late by up to ")
+                .int(u64::try_from(plan.max_latency.as_micros()).unwrap_or(u64::MAX))
+                .str(" us, a power cut 1 in ");
             out.int(plan.crash_one_in).str(", at most ").int(plan.cuts_most).str(" cuts; 0: none)\n");
         }
     }
@@ -1040,14 +1114,24 @@ pub fn report_drawn(
         out.str("tape: ").str(drawn.tape).str("\n");
     }
     out.str("why: ").str(why).str("\n");
-    out.str("did: ").int(run.counts.effects).str(" effects, ").int(run.counts.failures).str(" failed, ").int(run.counts.cuts).str(" power cuts\n");
+    out.str("did: ")
+        .int(run.counts.effects)
+        .str(" effects, ")
+        .int(run.counts.failures)
+        .str(" failed, ")
+        .int(run.counts.cuts)
+        .str(" power cuts\n");
     match replay {
         Replay::Same => {
             out.str("the seed replays: a second run gave the same trace, byte for byte\n");
         }
         Replay::Diverged { line, first, second } => {
             out.str("THE SEED DOES NOT REPLAY: the second run differs from trace line ").int(*line);
-            out.str(" (the program or its world takes a choice from outside the seed)\n  first:  ").str(first).str("\n  second: ").str(second).str("\n");
+            out.str(" (the program or its world takes a choice from outside the seed)\n  first:  ")
+                .str(first)
+                .str("\n  second: ")
+                .str(second)
+                .str("\n");
         }
     }
     // What `Out` wrote is the simulated host's (`SimHost::out`, `err`: io.bl `write_out`), not
@@ -1131,7 +1215,10 @@ const fn relative(path: &str) -> bool {
     while at <= bytes.len() {
         if at == bytes.len() || bytes[at] == b'/' {
             let len = at - start;
-            if len == 0 || (len == 1 && bytes[start] == b'.') || (len == 2 && bytes[start] == b'.' && bytes[start + 1] == b'.') {
+            if len == 0
+                || (len == 1 && bytes[start] == b'.')
+                || (len == 2 && bytes[start] == b'.' && bytes[start + 1] == b'.')
+            {
                 return false;
             }
             start = at + 1;

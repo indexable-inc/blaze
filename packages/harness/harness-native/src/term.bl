@@ -111,7 +111,6 @@ struct Blink {
     since: f32,
 }
 
-
 /// The cell grid's metrics at a font size and display scale (Ghostty's: a cell is the primary face's advance by its
 /// ascent + descent + line gap, each rounded to whole device pixels, the baseline on a pixel), and the runs shaped so far.
 /// Rows and columns tile with no seams: every cell starts on a whole device pixel.
@@ -175,8 +174,8 @@ fn cell_number(value: f32) -> u16 {
 
 impl Grid {
     pub fn new(fonts: &mut Fonts, size: f32, scale: f32, alloc: Alloc<'static>) -> Self {
-        let faces = [(false, false), (true, false), (false, true), (true, true)]
-            .map(|(b, i)| fonts.term_font(size, b, i));
+        let faces =
+            [(false, false), (true, false), (false, true), (true, true)].map(|(b, i)| fonts.term_font(size, b, i));
         let [regular, ..] = faces;
         let fm = fonts.term_metrics(regular);
         let s = f64::from(scale);
@@ -201,10 +200,9 @@ impl Grid {
         let basep = chp.saturating_sub(pixel(cell_base));
         // Ghostty: the underline's position rounded from the baseline, its thickness at least a pixel, rounded up.
         let ul_pos = fm.underline_pos.map_or(-f64::from(size) * 0.12 * s, |v| f64::from(v) * s);
-        let ult = pixel(fm
-            .underline_thick
-            .map_or((f64::from(size) / 13.0 * s).round(), |v| (f64::from(v) * s).ceil())
-            .max(1.0));
+        let ult = pixel(
+            fm.underline_thick.map_or((f64::from(size) / 13.0 * s).round(), |v| (f64::from(v) * s).ceil()).max(1.0),
+        );
         let ulp = pixel((f64::from(basep) - ul_pos).round());
         Self {
             size,
@@ -396,7 +394,8 @@ pub struct Snapshot {
 /// The terminal's allocator refused the viewport's rows.
 pub fn snapshot(term: &mut harness_vt::Term, theme: &Theme) -> Result<Snapshot, harness_vt::TermError> {
     let (rows, cursor) = term.rows()?;
-    let out = rows.as_slice()
+    let out = rows
+        .as_slice()
         .iter()
         .map(|row| {
             row.cells()
@@ -404,8 +403,7 @@ pub fn snapshot(term: &mut harness_vt::Term, theme: &Theme) -> Result<Snapshot, 
                 .map(|cell| {
                     let fg = colour(theme, cell.fg, true).unwrap_or(theme.fg);
                     let bg = colour(theme, cell.bg, false);
-                    let (fg, bg) =
-                        if cell.inverse { (bg.unwrap_or(theme.bg), Some(fg)) } else { (fg, bg) };
+                    let (fg, bg) = if cell.inverse { (bg.unwrap_or(theme.bg), Some(fg)) } else { (fg, bg) };
                     Cell {
                         text: if cell.invisible { String::new() } else { cell.text.as_str().to_owned() },
                         fg,
@@ -424,12 +422,7 @@ pub fn snapshot(term: &mut harness_vt::Term, theme: &Theme) -> Result<Snapshot, 
     let look = cursor.unwrap_or_default();
     let at = term.cursor();
     let (cols, nrows) = term.size();
-    let input = Input {
-        modes: term.modes(),
-        cursor: (at.y, at.x),
-        size: (cols, nrows),
-        history: term.history(),
-    };
+    let input = Input { modes: term.modes(), cursor: (at.y, at.x), size: (cols, nrows), history: term.history() };
     Ok(Snapshot {
         rows: out,
         cursor: (look.y, look.x),
@@ -481,8 +474,7 @@ pub fn draw(
     // The cells the marked (IME) text covers: the grid's own glyphs there give way to it.
     let marked_span =
         marked.map(|m| (cursor.0, cursor.1, cursor.1.saturating_add(u16::try_from(columns(m)).unwrap_or(u16::MAX))));
-    let in_marked =
-        |r: u16, c: u16| marked_span.is_some_and(|(mr, a, b)| mr == r && (a..b).contains(&c));
+    let in_marked = |r: u16, c: u16| marked_span.is_some_and(|(mr, a, b)| mr == r && (a..b).contains(&c));
     let show_cursor = snap.cursor_shown && p.scroll == 0 && marked.is_none();
     let look = snap.cursor_look;
     // The program's DECSCUSR shape and blink (1, 3, 5 blink), else the default (no DECSCUSR, or 0, which Ghostty reads as
@@ -610,28 +602,13 @@ pub fn draw(
                     }
                     let font = grid.face(style);
                     let glyphs = grid.shaped(fonts, font, &texts);
-                    jobs.push(Job::Run {
-                        x,
-                        base: y.saturating_add(grid.basep),
-                        font,
-                        glyphs,
-                        ink,
-                    });
+                    jobs.push(Job::Run { x, base: y.saturating_add(grid.basep), font, glyphs, ink });
                 }
                 Pick::Nerd(font, con) => {
                     // Two cells free when the next one is blank (Ghostty's constraint width).
-                    let width =
-                        if row.get(usize::from(c) + 1).is_some_and(|n| n.blank() && !n.cont) { 2 } else { 1 };
+                    let width = if row.get(usize::from(c) + 1).is_some_and(|n| n.blank() && !n.cont) { 2 } else { 1 };
                     if let Some(g) = grid.shaped(fonts, font, &[cell.text.as_str()]).first() {
-                        jobs.push(Job::Placed {
-                            x,
-                            bottom: y + ch,
-                            font,
-                            glyph: g.id,
-                            con,
-                            width,
-                            ink,
-                        });
+                        jobs.push(Job::Placed { x, bottom: y + ch, font, glyph: g.id, con, width, ink });
                     }
                     c += 1;
                 }
@@ -674,7 +651,8 @@ pub fn draw(
                 let a = if srow == r0 { i32::from(c0) } else { 0 };
                 let b = if srow == r1 { i32::from(c1) + 1 } else { i32::from(cols) };
                 let y = oy + i32::from(r) * ch;
-                (b > a).then(|| harness_native_render::select::Plate::of(pt(ox + a * cw), pt(y), pt((b - a) * cw), pt(ch)))
+                (b > a)
+                    .then(|| harness_native_render::select::Plate::of(pt(ox + a * cw), pt(y), pt((b - a) * cw), pt(ch)))
             })
             .collect();
         pulse = harness_native_render::select::Pulse::of(&plates, p.select, p.flash, p.ground_dark);
@@ -689,14 +667,7 @@ pub fn draw(
         for t in blaze_unicode::graphemes(m) {
             let span = cw.saturating_mul(i32::try_from(columns(t)).unwrap_or(i32::MAX));
             let glyphs = grid.shaped(fonts, font, &[t]);
-            jobs.push(Job::Centred {
-                x: cx,
-                base: y.saturating_add(grid.basep),
-                span,
-                font,
-                glyphs,
-                ink: theme.fg,
-            });
+            jobs.push(Job::Centred { x: cx, base: y.saturating_add(grid.basep), span, font, glyphs, ink: theme.fg });
             cx = cx.saturating_add(span);
         }
         d.panel(rect_panel([pt(x), pt(y.saturating_add(grid.ulp)), pt(w), pt(grid.ult)], theme.fg));
@@ -705,11 +676,7 @@ pub fn draw(
     }
     if show_cursor && alpha > 0.0 {
         let (r, c) = cursor;
-        let wide = snap
-            .rows
-            .get(usize::from(r))
-            .and_then(|row| row.get(usize::from(c)))
-            .is_some_and(|cell| cell.wide);
+        let wide = snap.rows.get(usize::from(r)).and_then(|row| row.get(usize::from(c))).is_some_and(|cell| cell.wide);
         let x = ox + i32::from(c) * cw;
         let y = oy + i32::from(r) * ch;
         let w = cw * if wide { 2 } else { 1 };
@@ -811,22 +778,10 @@ pub fn draw(
                 }
                 let s = f64::from(sc);
                 let base_up = f64::from(grid.chp) - f64::from(grid.basep);
-                let out = con.constrain(
-                    GRect { w: bw * s, h: bh * s, x: bx * s, y: by * s + base_up },
-                    &grid.m,
-                    width,
-                );
+                let out = con.constrain(GRect { w: bw * s, h: bh * s, x: bx * s, y: by * s + base_up }, &grid.m, width);
                 let (sx, sy) = (out.w / bw, out.h / bh);
-                let Some(e) = cache.get_placed(
-                    fonts,
-                    font,
-                    glyph,
-                    sx,
-                    sy,
-                    out.x - bx * sx,
-                    out.y - by * sy,
-                    upload,
-                ) else {
+                let Some(e) = cache.get_placed(fonts, font, glyph, sx, sy, out.x - bx * sx, out.y - by * sy, upload)
+                else {
                     continue;
                 };
                 put(d, e, coord(x.saturating_add(e.left)), coord(bottom.saturating_sub(e.top)), ink);
@@ -940,11 +895,8 @@ impl Keys {
             eprintln!("harness-native: dropping key event with more than {MAX_KEY_BYTES} bytes of text");
             return Vec::new();
         }
-        let text: String = k
-            .text
-            .chars()
-            .filter(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c))
-            .collect();
+        let text: String =
+            k.text.chars().filter(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c)).collect();
         let mods = k.mods.vt();
         // Shift made the text (A, !), so kitty sends the text without the consumed modifier.
         let consumed = if k.mods.shift && !text.is_empty() { gkey::Mods::SHIFT } else { gkey::Mods::NONE };
@@ -1021,32 +973,133 @@ pub fn key_of(code: u16) -> Key {
     use Key as K;
     // Fn (63) and unassigned codes have no physical equivalent in blaze-vt.
     const TABLE: [Key; 127] = [
-        /*   0 */ K::KeyA, K::KeyS, K::KeyD, K::KeyF, K::KeyH,
-        /*   5 */ K::KeyG, K::KeyZ, K::KeyX, K::KeyC, K::KeyV,
-        /*  10 */ K::IntlBackslash, K::KeyB, K::KeyQ, K::KeyW, K::KeyE,
-        /*  15 */ K::KeyR, K::KeyY, K::KeyT, K::Digit1, K::Digit2,
-        /*  20 */ K::Digit3, K::Digit4, K::Digit6, K::Digit5, K::Equal,
-        /*  25 */ K::Digit9, K::Digit7, K::Minus, K::Digit8, K::Digit0,
-        /*  30 */ K::BracketRight, K::KeyO, K::KeyU, K::BracketLeft, K::KeyI,
-        /*  35 */ K::KeyP, K::Enter, K::KeyL, K::KeyJ, K::Quote,
-        /*  40 */ K::KeyK, K::Semicolon, K::Backslash, K::Comma, K::Slash,
-        /*  45 */ K::KeyN, K::KeyM, K::Period, K::Tab, K::Space,
-        /*  50 */ K::Backquote, K::Backspace, K::Unidentified, K::Escape, K::MetaRight,
-        /*  55 */ K::MetaLeft, K::ShiftLeft, K::CapsLock, K::AltLeft, K::ControlLeft,
-        /*  60 */ K::ShiftRight, K::AltRight, K::ControlRight, K::Unidentified, K::F17,
-        /*  65 */ K::NumpadDecimal, K::Unidentified, K::NumpadMultiply, K::Unidentified, K::NumpadAdd,
-        /*  70 */ K::Unidentified, K::NumLock, K::AudioVolumeUp, K::AudioVolumeDown, K::AudioVolumeMute,
-        /*  75 */ K::NumpadDivide, K::NumpadEnter, K::Unidentified, K::NumpadSubtract, K::F18,
-        /*  80 */ K::F19, K::NumpadEqual, K::Numpad0, K::Numpad1, K::Numpad2,
-        /*  85 */ K::Numpad3, K::Numpad4, K::Numpad5, K::Numpad6, K::Numpad7,
-        /*  90 */ K::F20, K::Numpad8, K::Numpad9, K::IntlYen, K::IntlRo,
-        /*  95 */ K::NumpadComma, K::F5, K::F6, K::F7, K::F3,
-        /* 100 */ K::F8, K::F9, K::Unidentified, K::F11, K::Unidentified,
-        /* 105 */ K::F13, K::F16, K::F14, K::Unidentified, K::F10,
-        /* 110 */ K::ContextMenu, K::F12, K::Unidentified, K::F15, K::Insert,
-        /* 115 */ K::Home, K::PageUp, K::Delete, K::F4, K::End,
-        /* 120 */ K::F2, K::PageDown, K::F1, K::ArrowLeft, K::ArrowRight,
-        /* 125 */ K::ArrowDown, K::ArrowUp,
+        /*   0 */ K::KeyA,
+        K::KeyS,
+        K::KeyD,
+        K::KeyF,
+        K::KeyH,
+        /*   5 */ K::KeyG,
+        K::KeyZ,
+        K::KeyX,
+        K::KeyC,
+        K::KeyV,
+        /*  10 */ K::IntlBackslash,
+        K::KeyB,
+        K::KeyQ,
+        K::KeyW,
+        K::KeyE,
+        /*  15 */ K::KeyR,
+        K::KeyY,
+        K::KeyT,
+        K::Digit1,
+        K::Digit2,
+        /*  20 */ K::Digit3,
+        K::Digit4,
+        K::Digit6,
+        K::Digit5,
+        K::Equal,
+        /*  25 */ K::Digit9,
+        K::Digit7,
+        K::Minus,
+        K::Digit8,
+        K::Digit0,
+        /*  30 */ K::BracketRight,
+        K::KeyO,
+        K::KeyU,
+        K::BracketLeft,
+        K::KeyI,
+        /*  35 */ K::KeyP,
+        K::Enter,
+        K::KeyL,
+        K::KeyJ,
+        K::Quote,
+        /*  40 */ K::KeyK,
+        K::Semicolon,
+        K::Backslash,
+        K::Comma,
+        K::Slash,
+        /*  45 */ K::KeyN,
+        K::KeyM,
+        K::Period,
+        K::Tab,
+        K::Space,
+        /*  50 */ K::Backquote,
+        K::Backspace,
+        K::Unidentified,
+        K::Escape,
+        K::MetaRight,
+        /*  55 */ K::MetaLeft,
+        K::ShiftLeft,
+        K::CapsLock,
+        K::AltLeft,
+        K::ControlLeft,
+        /*  60 */ K::ShiftRight,
+        K::AltRight,
+        K::ControlRight,
+        K::Unidentified,
+        K::F17,
+        /*  65 */ K::NumpadDecimal,
+        K::Unidentified,
+        K::NumpadMultiply,
+        K::Unidentified,
+        K::NumpadAdd,
+        /*  70 */ K::Unidentified,
+        K::NumLock,
+        K::AudioVolumeUp,
+        K::AudioVolumeDown,
+        K::AudioVolumeMute,
+        /*  75 */ K::NumpadDivide,
+        K::NumpadEnter,
+        K::Unidentified,
+        K::NumpadSubtract,
+        K::F18,
+        /*  80 */ K::F19,
+        K::NumpadEqual,
+        K::Numpad0,
+        K::Numpad1,
+        K::Numpad2,
+        /*  85 */ K::Numpad3,
+        K::Numpad4,
+        K::Numpad5,
+        K::Numpad6,
+        K::Numpad7,
+        /*  90 */ K::F20,
+        K::Numpad8,
+        K::Numpad9,
+        K::IntlYen,
+        K::IntlRo,
+        /*  95 */ K::NumpadComma,
+        K::F5,
+        K::F6,
+        K::F7,
+        K::F3,
+        /* 100 */ K::F8,
+        K::F9,
+        K::Unidentified,
+        K::F11,
+        K::Unidentified,
+        /* 105 */ K::F13,
+        K::F16,
+        K::F14,
+        K::Unidentified,
+        K::F10,
+        /* 110 */ K::ContextMenu,
+        K::F12,
+        K::Unidentified,
+        K::F15,
+        K::Insert,
+        /* 115 */ K::Home,
+        K::PageUp,
+        K::Delete,
+        K::F4,
+        K::End,
+        /* 120 */ K::F2,
+        K::PageDown,
+        K::F1,
+        K::ArrowLeft,
+        K::ArrowRight,
+        /* 125 */ K::ArrowDown,
+        K::ArrowUp,
     ];
     TABLE.get(usize::from(code)).copied().unwrap_or(K::Unidentified)
 }
@@ -1109,10 +1162,7 @@ pub(crate) fn mouse(
         Button::WheelDown => Some(B::Five),
     };
     let (width, height) = harness_vt::CELL_PX;
-    let screen = vt::Pixels {
-        width: width * u32::from(input.size.0),
-        height: height * u32::from(input.size.1),
-    };
+    let screen = vt::Pixels { width: width * u32::from(input.size.0), height: height * u32::from(input.size.1) };
     let opts = vt::MouseOpts {
         event: input.modes.mouse,
         format: input.modes.mouse_format,
@@ -1146,9 +1196,7 @@ pub fn word_span(cells: &[&str], col: usize) -> (usize, usize) {
         cells.get(i).is_some_and(|s| s.is_empty())
             && i.checked_sub(1).and_then(|j| cells.get(j)).is_some_and(|s| wide_char(s))
     };
-    let stop = |i: usize| {
-        !part(i) && cells.get(i).map_or(true, |s| s.chars().all(|c| WORD_STOPS.contains(c)))
-    };
+    let stop = |i: usize| !part(i) && cells.get(i).map_or(true, |s| s.chars().all(|c| WORD_STOPS.contains(c)));
     let col = col.min(cells.len() - 1);
     let col = if part(col) { col - 1 } else { col };
     if stop(col) {
@@ -1190,23 +1238,9 @@ mod tests {
     use super::*;
     use harness_vt::{Modes, MouseFormat, MouseTracking};
 
-    fn key(
-        keys: &mut Keys,
-        modes: &Modes,
-        code: u16,
-        text: &str,
-        unshifted: char,
-        mods: Mods,
-    ) -> Vec<u8> {
+    fn key(keys: &mut Keys, modes: &Modes, code: u16, text: &str, unshifted: char, mods: Mods) -> Vec<u8> {
         keys.encode(
-            &KeyIn {
-                code,
-                text,
-                unshifted: Some(unshifted),
-                mods,
-                action: KeyAction::Press,
-                composing: false,
-            },
+            &KeyIn { code, text, unshifted: Some(unshifted), mods, action: KeyAction::Press, composing: false },
             modes,
         )
     }
@@ -1254,14 +1288,8 @@ mod tests {
         assert_eq!(key(&mut k, &all, 0, "a", 'a', NONE), b"\x1b[97u");
         assert_eq!(key(&mut k, &all, 36, "\r", '\r', NONE), b"\x1b[13u");
         // Releases only with flag 2 (report event types).
-        let rel = KeyIn {
-            code: 0,
-            text: "",
-            unshifted: Some('a'),
-            mods: NONE,
-            action: KeyAction::Release,
-            composing: false,
-        };
+        let rel =
+            KeyIn { code: 0, text: "", unshifted: Some('a'), mods: NONE, action: KeyAction::Release, composing: false };
         assert_eq!(k.encode(&rel, &m), b"");
         assert_eq!(k.encode(&rel, &Modes { kitty_flags: 1 | 2 | 8, ..m }), b"\x1b[97;1:3u");
     }
@@ -1272,11 +1300,7 @@ mod tests {
             let input = Input { modes: *modes, size: (80, 24), ..Input::default() };
             mouse(b, action, (f32::from(x), f32::from(y)), mods, &input, &mut None)
         };
-        let sgr = Modes {
-            mouse: MouseTracking::Normal,
-            mouse_format: MouseFormat::Sgr,
-            ..Modes::default()
-        };
+        let sgr = Modes { mouse: MouseTracking::Normal, mouse_format: MouseFormat::Sgr, ..Modes::default() };
         assert_eq!(mouse(Button::Left, MouseAct::Press, 4, 2, NONE, &sgr), b"\x1b[<0;5;3M");
         assert_eq!(mouse(Button::Left, MouseAct::Release, 4, 2, NONE, &sgr), b"\x1b[<0;5;3m");
         assert_eq!(mouse(Button::Right, MouseAct::Press, 0, 0, CTRL, &sgr), b"\x1b[<18;1;1M");
@@ -1315,8 +1339,7 @@ mod tests {
 
     #[test]
     fn words() {
-        let row =
-            ["l", "s", " ", "/", "t", "m", "p", "/", "a", ".", "t", "x", "t", " ", "(", "x", ")"];
+        let row = ["l", "s", " ", "/", "t", "m", "p", "/", "a", ".", "t", "x", "t", " ", "(", "x", ")"];
         assert_eq!(word_span(&row, 0), (0, 1));
         assert_eq!(word_span(&row, 5), (3, 12));
         assert_eq!(word_span(&row, 2), (2, 2));

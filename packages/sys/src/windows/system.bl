@@ -154,12 +154,7 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::System::ProcessStatus::K32EnumProcessModules (and the local
     /// declaration in library/blaze_inproc_rt/src/sys/windows.rs)
-    pub fn K32EnumProcessModules(
-        hprocess: Handle,
-        lphmodule: *mut HMODULE,
-        cb: u32,
-        lpcbneeded: *mut u32,
-    ) -> Bool;
+    pub fn K32EnumProcessModules(hprocess: Handle, lphmodule: *mut HMODULE, cb: u32, lpcbneeded: *mut u32) -> Bool;
 
     /// `QueryPerformanceCounter` (profileapi.h): high-resolution monotonic timestamp counter.
     /// replaces windows_sys::Win32::System::Performance::QueryPerformanceCounter
@@ -258,11 +253,7 @@ pub unsafe fn load_library_w(path_wide_nul: &[u16]) -> Result<HMODULE, WinError>
 /// or code pointers into the module once its reference count reaches zero.
 pub unsafe fn free_library(module: HMODULE) -> Result<(), WinError> {
     // SAFETY: caller transfers a live loader reference and excludes use after final unload.
-    if unsafe { FreeLibrary(module) }.is_true() {
-        Ok(())
-    } else {
-        Err(WinError::last())
-    }
+    if unsafe { FreeLibrary(module) }.is_true() { Ok(()) } else { Err(WinError::last()) }
 }
 
 /// `QueryPerformanceCounter`: current monotonic counter ticks.
@@ -477,8 +468,7 @@ pub fn current_image_build_id() -> Option<crate::win_pure::PeBuildId> {
         };
         (ok.is_true() && copied == out.len()).then_some(())
     };
-    let count = (debug_len / crate::win_pure::PE_DEBUG_DIRECTORY_SIZE)
-        .min(crate::win_pure::PE_MAX_DEBUG_ENTRIES);
+    let count = (debug_len / crate::win_pure::PE_DEBUG_DIRECTORY_SIZE).min(crate::win_pure::PE_MAX_DEBUG_ENTRIES);
     for idx in 0..count {
         let mut record = [0u8; crate::win_pure::PE_DEBUG_DIRECTORY_SIZE];
         read(debug_off.checked_add(idx.checked_mul(record.len())?)?, &mut record)?;

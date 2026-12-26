@@ -1,10 +1,7 @@
 //! The search and the shrinker, tested with the engine itself: a test draws its parameters with
 //! `crate::check`, runs `crate::search` over an inner body and judges the verdict.
 
-#![expect(
-    blaze::error_debug,
-    reason = "a test's failure message shows the values it compared as they are"
-)]
+#![expect(blaze::error_debug, reason = "a test's failure message shows the values it compared as they are")]
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -13,8 +10,8 @@ use blaze_rng::SplitMix64;
 
 use crate::check::{search, search_planted};
 use crate::search::{
-    Broke, Config, Ended, Failure, Given, GivenError, Next, Origin, Passed, Phase, Plant, SEED,
-    SEEDS, Search, TAPE, Verdict,
+    Broke, Config, Ended, Failure, Given, GivenError, Next, Origin, Passed, Phase, Plant, SEED, SEEDS, Search, TAPE,
+    Verdict,
 };
 use crate::shrink::{Shrinker, simpler};
 use crate::tape::{Record, Tail, Tape};
@@ -68,11 +65,7 @@ fn least_unsorted(m: usize) -> Vec<u64> {
 }
 
 /// Whether a search (with `plant`) over `body` ends on exactly `least`.
-fn ends_on(
-    plant: Plant,
-    body: impl FnMut(&Tape) -> Result<(), String>,
-    least: &[u64],
-) -> Result<(), String> {
+fn ends_on(plant: Plant, body: impl FnMut(&Tape) -> Result<(), String>, least: &[u64]) -> Result<(), String> {
     let verdict = search_planted(Config::DEFAULT, plant, body);
     let Verdict::Failed(failed) = &verdict else {
         return Err(format!("the search did not end `Failed`: {verdict:?}"));
@@ -106,26 +99,17 @@ fn a_search_ends_on_the_least_failing_tape() {
 #[test]
 fn the_oracle_catches_a_shrinker_that_keeps_a_passing_candidate() {
     let caught = ends_on(Plant::KeepsPassing, |inner| at_least(inner, 10), &[10]);
-    assert!(
-        caught.is_err(),
-        "a shrinker that keeps passing candidates still ended on the least tape"
-    );
+    assert!(caught.is_err(), "a shrinker that keeps passing candidates still ended on the least tape");
 }
 
 #[test]
 fn the_oracle_catches_a_shrinker_that_keeps_a_record_that_is_not_simpler() {
     let caught = ends_on(Plant::KeepsNotSimpler, |inner| at_least(inner, 10), &[10]);
-    assert!(
-        caught.is_err(),
-        "a shrinker that keeps records that are not simpler still ended on the least tape"
-    );
+    assert!(caught.is_err(), "a shrinker that keeps records that are not simpler still ended on the least tape");
 }
 
 /// Whether `config` over `body` gives one verdict, run twice.
-fn same_twice<O: crate::Outcome>(
-    config: Config,
-    mut body: impl FnMut(&Tape) -> O,
-) -> Result<(), String> {
+fn same_twice<O: crate::Outcome>(config: Config, mut body: impl FnMut(&Tape) -> O) -> Result<(), String> {
     let first = search(config.clone(), &mut body);
     let again = search(config, &mut body);
     if first != again {
@@ -159,10 +143,7 @@ fn the_oracle_catches_a_verdict_that_depends_on_a_counter() {
             false => Ok(()),
         }
     };
-    assert!(
-        same_twice(Config::DEFAULT, body).is_err(),
-        "a verdict that depends on a counter was given twice"
-    );
+    assert!(same_twice(Config::DEFAULT, body).is_err(), "a verdict that depends on a counter was given twice");
 }
 
 /// Whether the least tape of a search (with `plant`) over family (a), given back as a tape,
@@ -179,10 +160,7 @@ fn replays_exactly(plant: Plant, t: u64) -> Result<(), String> {
         return Err(format!("the least tape, given back, did not fail: {replay:?}"));
     };
     if again.failure.origin != failed.failure.origin {
-        return Err(format!(
-            "the replay failed from {:?}, not {:?}",
-            again.failure.origin, failed.failure.origin
-        ));
+        return Err(format!("the replay failed from {:?}, not {:?}", again.failure.origin, failed.failure.origin));
     }
     match again.least == failed.least {
         true => Ok(()),
@@ -199,10 +177,7 @@ fn the_least_tape_replays_exactly() {
 
 #[test]
 fn the_oracle_catches_a_search_that_reports_the_candidate_as_proposed() {
-    assert!(
-        replays_exactly(Plant::ReportsProposed, 10).is_err(),
-        "a least tape reported as proposed replayed exactly"
-    );
+    assert!(replays_exactly(Plant::ReportsProposed, 10).is_err(), "a least tape reported as proposed replayed exactly");
 }
 
 /// Whether a body whose failure depends on a flag outside its tape ends
@@ -227,9 +202,7 @@ fn reports_outside_reads(plant: Plant) -> Result<(), String> {
         | Verdict::DrewNothing { .. }
         | Verdict::AllDiscarded { .. }
         | Verdict::Unreached { .. }
-        | Verdict::Misfit { .. }) => {
-            Err(format!("a body that reads outside its tape ended {other:?}"))
-        }
+        | Verdict::Misfit { .. }) => Err(format!("a body that reads outside its tape ended {other:?}")),
     }
 }
 
@@ -277,10 +250,7 @@ fn a_missing_reach_point_ends_unreached_and_a_reached_one_passes() {
 }
 
 /// Runs a search with a body that returns, noting each proposal's phase.
-fn phases(
-    mut search: Search,
-    mut body: impl FnMut(&Tape) -> Result<(), String>,
-) -> (Verdict, Vec<Phase>) {
+fn phases(mut search: Search, mut body: impl FnMut(&Tape) -> Result<(), String>) -> (Verdict, Vec<Phase>) {
     let tape = Tape::new(&[], Tail::Calm, Tape::MOST_CHOICES);
     let mut record = Record::new();
     let mut phases = Vec::new();
@@ -404,15 +374,10 @@ fn a_nonzero_tail_cannot_replace_the_best_shrink() {
 
 #[test]
 fn a_given_tape_that_does_not_fit_ends_misfit() {
-    let too_large =
-        Config::DEFAULT.given(Given { seed: None, seeds: None, tape: Some(vec![0, 150]) });
+    let too_large = Config::DEFAULT.given(Given { seed: None, seeds: None, tape: Some(vec![0, 150]) });
     let verdict = search(too_large, |tape| at_least(tape, 1));
-    assert!(
-        matches!(verdict, Verdict::Misfit { clamped: 1, unused: 0, ended: Ended::Failed(_) }),
-        "{verdict:?}"
-    );
-    let never_drawn =
-        Config::DEFAULT.given(Given { seed: None, seeds: None, tape: Some(vec![3, 1, 2]) });
+    assert!(matches!(verdict, Verdict::Misfit { clamped: 1, unused: 0, ended: Ended::Failed(_) }), "{verdict:?}");
+    let never_drawn = Config::DEFAULT.given(Given { seed: None, seeds: None, tape: Some(vec![3, 1, 2]) });
     let verdict = search(never_drawn, |tape: &Tape| {
         tape.below(10, "x");
     });
@@ -449,11 +414,7 @@ fn the_shrinker_never_proposes_a_tape_twice_nor_runs_past_its_budget() {
                 break;
             };
             let candidate = candidate.to_vec();
-            assert!(
-                simpler(&candidate, shrinker.best()),
-                "{candidate:?} is not simpler than {:?}",
-                shrinker.best()
-            );
+            assert!(simpler(&candidate, shrinker.best()), "{candidate:?} is not simpler than {:?}", shrinker.best());
             assert!(proposed.insert(candidate.clone()), "{candidate:?} was proposed twice");
             let tape = Tape::replay(&candidate);
             let same = at_least(&tape, 10).is_err();
@@ -467,12 +428,7 @@ fn the_shrinker_never_proposes_a_tape_twice_nor_runs_past_its_budget() {
 }
 
 /// Whether `simpler` is a strict order on `a`, `b` and `c` that does not see trailing zeros.
-fn simpler_is_strict(
-    simpler: fn(&[u64], &[u64]) -> bool,
-    a: &[u64],
-    b: &[u64],
-    c: &[u64],
-) -> Result<(), String> {
+fn simpler_is_strict(simpler: fn(&[u64], &[u64]) -> bool, a: &[u64], b: &[u64], c: &[u64]) -> Result<(), String> {
     let tapes = [a, b, c];
     for x in tapes {
         if simpler(x, x) {
@@ -480,15 +436,11 @@ fn simpler_is_strict(
         }
         let padded: Vec<u64> = x.iter().copied().chain([0, 0]).collect();
         if simpler(&padded, x) || simpler(x, &padded) {
-            return Err(format!(
-                "{x:?} and {padded:?} differ only in trailing zeros, yet one is simpler"
-            ));
+            return Err(format!("{x:?} and {padded:?} differ only in trailing zeros, yet one is simpler"));
         }
         for y in tapes {
             if simpler(&padded, y) != simpler(x, y) {
-                return Err(format!(
-                    "trailing zeros on {x:?} changed whether it is simpler than {y:?}"
-                ));
+                return Err(format!("trailing zeros on {x:?} changed whether it is simpler than {y:?}"));
             }
             for z in tapes {
                 if simpler(x, y) && simpler(y, z) && !simpler(x, z) {
@@ -536,34 +488,19 @@ fn simpler_is_a_strict_order_blind_to_trailing_zeros() {
 
 #[test]
 fn the_oracle_catches_a_simpler_that_counts_trailing_zeros() {
-    crate::control(
-        Config::cases(200),
-        Order::Simpler,
-        Order::ByRawLength,
-        "trailing zeros",
-        strict,
-    );
+    crate::control(Config::cases(200), Order::Simpler, Order::ByRawLength, "trailing zeros", strict);
 }
 
 #[test]
 fn given_parse_accepts_and_refuses_naming_the_setting() {
     assert_eq!(Given::parse(None, None, None), Ok(Given::NOTHING));
-    assert_eq!(
-        Given::parse(Some("41"), None, None),
-        Ok(Given { seed: Some(41), seeds: None, tape: None })
-    );
-    assert_eq!(
-        Given::parse(None, Some("1000"), None),
-        Ok(Given { seed: None, seeds: Some(1000), tape: None })
-    );
+    assert_eq!(Given::parse(Some("41"), None, None), Ok(Given { seed: Some(41), seeds: None, tape: None }));
+    assert_eq!(Given::parse(None, Some("1000"), None), Ok(Given { seed: None, seeds: Some(1000), tape: None }));
     assert_eq!(
         Given::parse(None, None, Some("3 0*2 1")),
         Ok(Given { seed: None, seeds: None, tape: Some(vec![3, 0, 0, 1]) })
     );
-    assert_eq!(
-        Given::parse(None, None, Some("")),
-        Ok(Given { seed: None, seeds: None, tape: Some(Vec::new()) })
-    );
+    assert_eq!(Given::parse(None, None, Some("")), Ok(Given { seed: None, seeds: None, tape: Some(Vec::new()) }));
 
     let refusals = [
         (
@@ -571,11 +508,7 @@ fn given_parse_accepts_and_refuses_naming_the_setting() {
             GivenError::NotANumber { setting: SEED, value: "x41".to_owned() },
             SEED,
         ),
-        (
-            Given::parse(Some("+4"), None, None),
-            GivenError::NotANumber { setting: SEED, value: "+4".to_owned() },
-            SEED,
-        ),
+        (Given::parse(Some("+4"), None, None), GivenError::NotANumber { setting: SEED, value: "+4".to_owned() }, SEED),
         (
             Given::parse(None, Some("-1"), None),
             GivenError::NotANumber { setting: SEEDS, value: "-1".to_owned() },

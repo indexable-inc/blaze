@@ -23,7 +23,12 @@ fn lines(findings: &mut [Finding<'_>]) -> Vec<String> {
 fn a_group_line_is_the_old_line() {
     let call = Cause::RefusedCall { call: "the call of `make` (function-like) in src/lib.rs failed: no expansion" };
     let plan = Cause::PlanRefused { why: "its member's check scope holds `a`, which has no names record" };
-    let mut findings = vec![body("src/lib.rs", "there", call), body("src/lib.rs", "here", call), body("src/lib.rs", "here", call), body("src/b.rs", "one", plan)];
+    let mut findings = vec![
+        body("src/lib.rs", "there", call),
+        body("src/lib.rs", "here", call),
+        body("src/lib.rs", "here", call),
+        body("src/b.rs", "one", plan),
+    ];
     assert_eq!(
         lines(&mut findings),
         [
@@ -38,7 +43,11 @@ fn a_group_names_five_and_counts_the_rest() {
     let call = Cause::RefusedCall { call: "c" };
     let items = ["a", "b", "c", "d", "e", "f", "g"];
     let mut findings: Vec<Finding<'static>> = items.iter().map(|item| body("x.rs", *item, call)).collect();
-    assert_eq!(lines(&mut findings), ["7 bodies not checked because c: `a` (x.rs), `b` (x.rs), `c` (x.rs), `d` (x.rs), `e` (x.rs), .. (and 2 more)".to_owned()]);
+    assert_eq!(
+        lines(&mut findings),
+        ["7 bodies not checked because c: `a` (x.rs), `b` (x.rs), `c` (x.rs), `d` (x.rs), `e` (x.rs), .. (and 2 more)"
+            .to_owned()]
+    );
     let mut five: Vec<Finding<'static>> = items[..5].iter().map(|item| body("x.rs", *item, call)).collect();
     assert!(!lines(&mut five)[0].contains("more"), "five are all named");
 }
@@ -46,7 +55,10 @@ fn a_group_names_five_and_counts_the_rest() {
 #[test]
 fn a_crate_and_a_file_have_their_nouns() {
     let why = Cause::PlanRefused { why: "w" };
-    let mut findings = vec![Finding::of_cause(Subject::Crate { name: "alpha" }, why), Finding::of_cause(Subject::Crate { name: "beta" }, why)];
+    let mut findings = vec![
+        Finding::of_cause(Subject::Crate { name: "alpha" }, why),
+        Finding::of_cause(Subject::Crate { name: "beta" }, why),
+    ];
     assert_eq!(lines(&mut findings), ["2 crates not checked because w: crate `alpha`, crate `beta`".to_owned()]);
     let mut file = vec![Finding::of_cause(Subject::File { path: "a.rs" }, why)];
     assert_eq!(lines(&mut file), ["1 file not checked because w: `a.rs`".to_owned()]);

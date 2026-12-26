@@ -39,15 +39,17 @@ use blaze_json::WriteOptions;
 use blaze_own::{SharedAlloc, String, Vec};
 use blaze_text::{Writes as _, text_in};
 
-use blaze_path::Path;
-use blaze_runtime::{cx::Cx, rt::Outcome, io::{Io, Missing}};
-use blaze_net::{Addr, HostPort};
-use blaze_runtime::rt::Status;
-use crate::{
-    spec::{Granted, Layers, Provider, RunSpec, Scope},
-};
+use crate::spec::{Granted, Layers, Provider, RunSpec, Scope};
 use blaze_file_system::{Dir, ReadOnly, ReadWrite};
+use blaze_net::{Addr, HostPort};
 use blaze_output::out::Out;
+use blaze_path::Path;
+use blaze_runtime::rt::Status;
+use blaze_runtime::{
+    cx::Cx,
+    io::{Io, Missing},
+    rt::Outcome,
+};
 
 mod compose;
 mod defaults;
@@ -58,7 +60,8 @@ mod one_device;
 pub use compose::prefix;
 
 pub use compose::{
-    Alternatives, Chosen2, Chosen3, Chosen4, Connect, Form, Listen, Many, Maybe, Narrow, OneOf, START_FOLDER, is_grant_name, member_of,
+    Alternatives, Chosen2, Chosen3, Chosen4, Connect, Form, Listen, Many, Maybe, Narrow, OneOf, START_FOLDER,
+    is_grant_name, member_of,
 };
 pub use defaults::{OrdinaryError, Shape, Spelling, ordinary_grants};
 pub use made::{Checking, Filled};
@@ -120,7 +123,8 @@ impl Kind {
     }
 
     /// The kinds that fill themselves ([`Kind::fills_itself`]).
-    pub const FILLS_ITSELF: [Kind; 7] = [Kind::Args, Kind::Out, Kind::In, Kind::Clock, Kind::Mem, Kind::Spec, Kind::Heap];
+    pub const FILLS_ITSELF: [Kind; 7] =
+        [Kind::Args, Kind::Out, Kind::In, Kind::Clock, Kind::Mem, Kind::Spec, Kind::Heap];
 
     /// Whether the kind named `name` in the manifest's JSON (and on the hosted wire) fills
     /// itself: what a host answers with no grant (blaze_entry::hosting's `grant`).
@@ -255,7 +259,8 @@ impl Manifest {
                 Kind::Whole(capability) => {
                     map.insert(key("capability"), Value::Text(key(capability)));
                 }
-                Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap | Kind::Net | Kind::Env => {}
+                Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap | Kind::Net
+                | Kind::Env => {}
             }
             compose::write_shape(param, &mut map, a.clone());
             params.push(Value::Map(map));
@@ -360,7 +365,9 @@ impl Problem {
                         out.str("this host offers no `").str(missing.capability).str("`: run it where one is offered");
                     }
                     Want::NotBuilt(what) => {
-                        out.str("its `").str(what).str("` is not built yet: grant it with the real provider and no layers");
+                        out.str("its `")
+                            .str(what)
+                            .str("` is not built yet: grant it with the real provider and no layers");
                     }
                     Want::Failed(said) => {
                         out.str(said.as_str());
@@ -394,7 +401,9 @@ impl fmt::Display for Refused {
                 _ => out.str(" grants are missing or wrong"),
             };
             if self.started == Started::Ordinary {
-                out.str(" (started with no run spec on file descriptor 3: start it with `blaze run <package> --grant ..`)");
+                out.str(
+                    " (started with no run spec on file descriptor 3: start it with `blaze run <package> --grant ..`)",
+                );
             }
             out
         });
@@ -997,9 +1006,10 @@ pub fn main_of<'p, R: Outcome>(
     body: impl FnOnce(&mut Given<'_>) -> Result<R, Refused> + 'p,
 ) -> impl FnOnce(&Cx, Io) -> Launched<R> + 'p {
     move |root: &Cx, io: Io| {
-        let limited = spec.get().limits.time_ms.map(|ms| {
-            root.until(blaze_core::wait::Deadline::after(io.now(), core::time::Duration::from_millis(ms)))
-        });
+        let limited =
+            spec.get().limits.time_ms.map(|ms| {
+                root.until(blaze_core::wait::Deadline::after(io.now(), core::time::Duration::from_millis(ms)))
+            });
         let cx = limited.as_ref().unwrap_or(root);
         let mut given = Given::new(cx, &io, fake, spec, started, manifest, heap);
         match body(&mut given) {

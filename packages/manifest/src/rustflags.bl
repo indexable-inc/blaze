@@ -37,7 +37,10 @@ use core::fmt;
 
 use blaze_cond::{Atom, ParseError, cfg};
 use blaze_own::cap::{BrandedVec, Vec as CapVec};
-use blaze_own::{Alloc, Arena, BrandedAlloc, DropWith, Erased, Inline, LinearGuard, String, Vec, replace_linear, swap_linear, take_option};
+use blaze_own::{
+    Alloc, Arena, BrandedAlloc, DropWith, Erased, Inline, LinearGuard, String, Vec, replace_linear, swap_linear,
+    take_option,
+};
 use blaze_toml::{Document, Kind, Limits};
 
 pub type Text<'a> = String<Alloc<'a>>;
@@ -117,7 +120,11 @@ impl<'a> RustflagsConfig<'a> {
     /// The `include` entries of the file `file` (`text`), in order: what the caller reads and
     /// merges before the file itself (an included file is of lower precedence). An entry is a
     /// string, or a table with `path` and `optional`.
-    pub fn includes(file: &str, text: &str, alloc: Alloc<'a>) -> Result<Vec<Include<'a>, Alloc<'a>>, RustflagsError<'a>> {
+    pub fn includes(
+        file: &str,
+        text: &str,
+        alloc: Alloc<'a>,
+    ) -> Result<Vec<Include<'a>, Alloc<'a>>, RustflagsError<'a>> {
         Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
             let mut out = Vec::new_in(alloc);
             let Some(include) = doc.root().get("include") else { return Ok(out) };
@@ -127,7 +134,9 @@ impl<'a> RustflagsConfig<'a> {
                         out.push(include_entry(file, entry, alloc)?);
                     }
                 }
-                Kind::String | Kind::Table | Kind::Integer | Kind::Float | Kind::Bool | Kind::Datetime => out.push(include_entry(file, include, alloc)?),
+                Kind::String | Kind::Table | Kind::Integer | Kind::Float | Kind::Bool | Kind::Datetime => {
+                    out.push(include_entry(file, include, alloc)?)
+                }
             }
             Ok(out)
         })
@@ -179,9 +188,14 @@ impl<'a> RustflagsConfig<'a> {
 }
 
 /// One `include` entry: a path string, or a table with a `path` string and an `optional` bool.
-fn include_entry<'a>(file: &str, entry: blaze_toml::Item<'_, '_, '_>, alloc: Alloc<'a>) -> Result<Include<'a>, RustflagsError<'a>> {
+fn include_entry<'a>(
+    file: &str,
+    entry: blaze_toml::Item<'_, '_, '_>,
+    alloc: Alloc<'a>,
+) -> Result<Include<'a>, RustflagsError<'a>> {
     let bad = |at: usize| RustflagsError::Include { file: String::from_str_in(file, alloc), at };
-    let raw = entry.as_str().or_else(|| entry.get("path").and_then(|p| p.as_str())).ok_or_else(|| bad(entry.span().start))?;
+    let raw =
+        entry.as_str().or_else(|| entry.get("path").and_then(|p| p.as_str())).ok_or_else(|| bad(entry.span().start))?;
     // The CLI only reads files under the including folder and refuses any parent segment.
     // A trailing slash or /. requires a directory. Normalizing it away could
     // silently load a regular file that the original path did not designate.
@@ -224,9 +238,9 @@ fn words<'a>(text: &str, alloc: Alloc<'a>, mut emit: impl FnMut(Text<'a>)) -> Re
             }
             word.push(escaped);
         } else if c == '\'' || c == '"' {
-            let literal = c == '"' && word.as_str().ends_with('=')
-                && (after_cfg
-                    || word.as_str().strip_prefix("--cfg=").is_some_and(|spec| !spec.is_empty()));
+            let literal = c == '"'
+                && word.as_str().ends_with('=')
+                && (after_cfg || word.as_str().strip_prefix("--cfg=").is_some_and(|spec| !spec.is_empty()));
             if literal {
                 word.push(c);
             }
@@ -265,15 +279,20 @@ fn value_of<'a>(
     item: blaze_toml::Item<'_, '_, '_>,
     alloc: Alloc<'a>,
 ) -> Result<LinearGuard<Value<'a>, impl FnOnce(Value<'a>) + 'a>, RustflagsError<'a>> {
-    let not = || RustflagsError::NotFlags { file: String::from_str_in(file, alloc), key: String::from_str_in(key, alloc), at: item.span().start };
-    let mut value = LinearGuard::new(
-        Value { list: CapVec::new(), string: item.as_str().is_some() },
-        move |value: Value<'a>| value.drop_with(alloc),
-    );
+    let not = || RustflagsError::NotFlags {
+        file: String::from_str_in(file, alloc),
+        key: String::from_str_in(key, alloc),
+        at: item.span().start,
+    };
+    let mut value =
+        LinearGuard::new(Value { list: CapVec::new(), string: item.as_str().is_some() }, move |value: Value<'a>| {
+            value.drop_with(alloc)
+        });
     if let Some(text) = item.as_str() {
-        words(text, alloc, |word| {
-            with alloc = alloc { value.list.push(word); }
-        }).map_err(|offset| RustflagsError::InvalidWord {
+        words(text, alloc, |word| with alloc = alloc {
+            value.list.push(word);
+        })
+        .map_err(|offset| RustflagsError::InvalidWord {
             file: String::from_str_in(file, alloc),
             key: String::from_str_in(key, alloc),
             at: item.span().start,
@@ -286,13 +305,20 @@ fn value_of<'a>(
     }
     for entry in item.children() {
         let flag = entry.as_str().filter(|s| !s.contains('\0')).ok_or_else(not)?;
-        with alloc = alloc { value.list.push(String::from_str_in(flag, alloc)); }
+        with alloc = alloc {
+            value.list.push(String::from_str_in(flag, alloc));
+        }
     }
     Ok(value)
 }
 
 /// `new` (of higher precedence) over `was`: an array joins after, a string replaces.
-fn merge_into<'a>(was: &mut Value<'a>, new: &mut Value<'a>, key: &str, alloc: Alloc<'a>) -> Result<(), RustflagsError<'a>> {
+fn merge_into<'a>(
+    was: &mut Value<'a>,
+    new: &mut Value<'a>,
+    key: &str,
+    alloc: Alloc<'a>,
+) -> Result<(), RustflagsError<'a>> {
     if was.string != new.string {
         return Err(RustflagsError::Mixed { key: String::from_str_in(key, alloc) });
     }
@@ -336,7 +362,9 @@ impl fmt::Display for FlagsFrom {
         f.write_str(match self {
             FlagsFrom::EncodedEnv => "`CARGO_ENCODED_RUSTFLAGS`",
             FlagsFrom::Env => "`RUSTFLAGS`",
-            FlagsFrom::Target => "the cargo config's `target.<triple>.rustflags` and matching `target.'cfg(..)'.rustflags`",
+            FlagsFrom::Target => {
+                "the cargo config's `target.<triple>.rustflags` and matching `target.'cfg(..)'.rustflags`"
+            }
             FlagsFrom::Build => "the cargo config's `build.rustflags`",
             FlagsFrom::Unset => "no rustflags source",
             FlagsFrom::HostOfTarget => "no source (a host unit of a `--target` build)",
@@ -366,7 +394,14 @@ pub struct Chosen<'a> {
 
 /// The flags cargo gives a unit of target `triple`, whose `--print cfg` atoms are `atoms`, and
 /// what of them blaze applies (module docs).
-pub fn choose<'a>(config: &RustflagsConfig<'_>, env: RustflagsEnv<'_>, triple: &str, atoms: &[(&str, Option<&str>)], unit: Unit, alloc: Alloc<'a>) -> Result<Chosen<'a>, RustflagsError<'a>> {
+pub fn choose<'a>(
+    config: &RustflagsConfig<'_>,
+    env: RustflagsEnv<'_>,
+    triple: &str,
+    atoms: &[(&str, Option<&str>)],
+    unit: Unit,
+    alloc: Alloc<'a>,
+) -> Result<Chosen<'a>, RustflagsError<'a>> {
     if env.build.is_some() {
         return Err(RustflagsError::NotMerged { var: "CARGO_BUILD_RUSTFLAGS" });
     }
@@ -374,7 +409,12 @@ pub fn choose<'a>(config: &RustflagsConfig<'_>, env: RustflagsEnv<'_>, triple: &
         return Err(RustflagsError::NotMerged { var: "CARGO_TARGET_<TRIPLE>_RUSTFLAGS" });
     }
     if unit.target_given && unit.host_unit {
-        return Ok(Chosen { from: FlagsFrom::HostOfTarget, cfg: Vec::new_in(alloc), not_applied: Vec::new_in(alloc), settled: true });
+        return Ok(Chosen {
+            from: FlagsFrom::HostOfTarget,
+            cfg: Vec::new_in(alloc),
+            not_applied: Vec::new_in(alloc),
+            settled: true,
+        });
     }
     BrandedAlloc::scope(alloc, |cx| {
         let scratch = || LinearGuard::new(BrandedVec::<Text<'a>>::new(), move |v| v.free(cx));
@@ -385,7 +425,8 @@ pub fn choose<'a>(config: &RustflagsConfig<'_>, env: RustflagsEnv<'_>, triple: &
             return Ok(Chosen { from, cfg: first_cfg, not_applied: first_other, settled: true });
         }
         let with = |cfg: &[(Text<'a>, Option<Text<'a>>)], name: &str, value: Option<&str>| {
-            atoms.iter().any(|&(n, v)| n == name && v == value) || cfg.iter().any(|(n, v)| n.as_str() == name && v.as_ref().map(|v| v.as_str()) == value)
+            atoms.iter().any(|&(n, v)| n == name && v == value)
+                || cfg.iter().any(|(n, v)| n.as_str() == name && v.as_ref().map(|v| v.as_str()) == value)
         };
         let has_first = |name: &str, value: Option<&str>| with(first_cfg.as_slice(), name, value);
         let mut second = scratch();
@@ -470,7 +511,11 @@ fn pick<'id, 'a>(
 
 /// The flags split into the ones blaze does not apply and the `--cfg` atoms (`--cfg X` or
 /// `--cfg=X`).
-fn split<'a>(from: FlagsFrom, flags: &[Text<'_>], alloc: Alloc<'a>) -> Result<(Vec<Text<'a>, Alloc<'a>>, Vec<(Text<'a>, Option<Text<'a>>), Alloc<'a>>), RustflagsError<'a>> {
+fn split<'a>(
+    from: FlagsFrom,
+    flags: &[Text<'_>],
+    alloc: Alloc<'a>,
+) -> Result<(Vec<Text<'a>, Alloc<'a>>, Vec<(Text<'a>, Option<Text<'a>>), Alloc<'a>>), RustflagsError<'a>> {
     let mut other = Vec::new_in(alloc);
     let mut cfg = Vec::new_in(alloc);
     let mut flags = flags.iter();
@@ -485,7 +530,11 @@ fn split<'a>(from: FlagsFrom, flags: &[Text<'_>], alloc: Alloc<'a>) -> Result<(V
             flag.strip_prefix("--cfg=")
         };
         match spec {
-            Some(spec) => cfg.push(cfg_spec(spec, alloc).map_err(|error| RustflagsError::CfgSpec { from, spec: String::from_str_in(spec, alloc), error })?),
+            Some(spec) => cfg.push(cfg_spec(spec, alloc).map_err(|error| RustflagsError::CfgSpec {
+                from,
+                spec: String::from_str_in(spec, alloc),
+                error,
+            })?),
             None => other.push(String::from_str_in(flag, alloc)),
         }
     }
@@ -504,7 +553,8 @@ pub fn cfg_spec<'a>(spec: &str, alloc: Alloc<'a>) -> Result<(Text<'a>, Option<Te
         Ok(None) => Err(CfgSpecError::NotOneAtom),
         Err(error @ ParseError::NeedsArena { .. }) => {
             const DECODED_BYTES: usize = 16_384;
-            const BYTES: usize = DECODED_BYTES + core::mem::size_of::<cfg::Op<'static>>() + core::mem::align_of::<cfg::Op<'static>>();
+            const BYTES: usize =
+                DECODED_BYTES + core::mem::size_of::<cfg::Op<'static>>() + core::mem::align_of::<cfg::Op<'static>>();
             let buf = Inline::<BYTES>::new();
             let erased = Erased::new(&buf);
             let expr = match cfg::parse_cfg(Arena::of_frame(&erased), spec) {
@@ -562,19 +612,58 @@ impl fmt::Display for RustflagsError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RustflagsError::Toml { file, error } => write!(f, "{}: {error}", file.as_str()),
-            RustflagsError::InvalidWord { file, key, at, offset } => write!(f, "{} byte {at}: invalid rustflags in `{}` at decoded byte {offset} (NUL, unmatched quote or dangling escape)", file.as_str(), key.as_str()),
-            RustflagsError::NotFlags { file, key, at } => write!(f, "{} byte {at}: invalid rustflags in `{}`; expected a string with balanced quotes and escapes or an array of strings, without NUL", file.as_str(), key.as_str()),
-            RustflagsError::Mixed { key } => write!(f, "`{}`: a string in one config file and an array in another, which cargo refuses to merge", key.as_str()),
-            RustflagsError::Include { file, at } => write!(f, "{} byte {at}: expected a relative include path without parent segments or a table with that path and an optional boolean", file.as_str()),
-            RustflagsError::NestedInclude { file } => write!(f, "{}: an included config file that includes another, which blaze does not read yet", file.as_str()),
-            RustflagsError::IncludeMissing { file, path } => write!(f, "{}: its `include` of `{}` (not optional) names no file", file.as_str(), path.as_str()),
+            RustflagsError::InvalidWord { file, key, at, offset } => write!(
+                f,
+                "{} byte {at}: invalid rustflags in `{}` at decoded byte {offset} (NUL, unmatched quote or dangling escape)",
+                file.as_str(),
+                key.as_str()
+            ),
+            RustflagsError::NotFlags { file, key, at } => write!(
+                f,
+                "{} byte {at}: invalid rustflags in `{}`; expected a string with balanced quotes and escapes or an array of strings, without NUL",
+                file.as_str(),
+                key.as_str()
+            ),
+            RustflagsError::Mixed { key } => write!(
+                f,
+                "`{}`: a string in one config file and an array in another, which cargo refuses to merge",
+                key.as_str()
+            ),
+            RustflagsError::Include { file, at } => write!(
+                f,
+                "{} byte {at}: expected a relative include path without parent segments or a table with that path and an optional boolean",
+                file.as_str()
+            ),
+            RustflagsError::NestedInclude { file } => write!(
+                f,
+                "{}: an included config file that includes another, which blaze does not read yet",
+                file.as_str()
+            ),
+            RustflagsError::IncludeMissing { file, path } => {
+                write!(f, "{}: its `include` of `{}` (not optional) names no file", file.as_str(), path.as_str())
+            }
             RustflagsError::CfgSpec { from, spec, error } => match error {
-                CfgSpecError::Parse(error) => write!(f, "the rustflags of {from}: `--cfg {}` is no cfg spec ({error}); a spec is `name` or `name=\"value\"`", spec.as_str()),
-                CfgSpecError::NotOneAtom => write!(f, "the rustflags of {from}: `--cfg {}` is a predicate, not one `name` or `name=\"value\"`", spec.as_str()),
+                CfgSpecError::Parse(error) => write!(
+                    f,
+                    "the rustflags of {from}: `--cfg {}` is no cfg spec ({error}); a spec is `name` or `name=\"value\"`",
+                    spec.as_str()
+                ),
+                CfgSpecError::NotOneAtom => write!(
+                    f,
+                    "the rustflags of {from}: `--cfg {}` is a predicate, not one `name` or `name=\"value\"`",
+                    spec.as_str()
+                ),
             },
-            RustflagsError::DanglingCfg { from } => write!(f, "the rustflags of {from}: a `--cfg` with no spec after it"),
-            RustflagsError::Predicate { key, error } => write!(f, "`target.'{}'`: its predicate does not parse: {error}", key.as_str()),
-            RustflagsError::NotMerged { var } => write!(f, "`{var}` is set: cargo merges it into the config's rustflags, which blaze does not do yet, so it refuses rather than guess (rule 3)"),
+            RustflagsError::DanglingCfg { from } => {
+                write!(f, "the rustflags of {from}: a `--cfg` with no spec after it")
+            }
+            RustflagsError::Predicate { key, error } => {
+                write!(f, "`target.'{}'`: its predicate does not parse: {error}", key.as_str())
+            }
+            RustflagsError::NotMerged { var } => write!(
+                f,
+                "`{var}` is set: cargo merges it into the config's rustflags, which blaze does not do yet, so it refuses rather than guess (rule 3)"
+            ),
         }
     }
 }

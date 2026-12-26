@@ -52,8 +52,7 @@ use crate::{
 };
 
 /// The refusal of a call, direct or through a pointer, of a function outside the program.
-pub(super) const OUTSIDE: &str =
-    "a call of a function the run's bodies do not give (an outside function: the harness decides; the run models one thread)";
+pub(super) const OUTSIDE: &str = "a call of a function the run's bodies do not give (an outside function: the harness decides; the run models one thread)";
 
 /// The refusal of a data row's source position in a run whose bodies place no source.
 pub(super) const NO_POSITION: &str =
@@ -232,8 +231,7 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
         let (kind, bytes, align): (Kind, &[u8], u32) = match what {
             Placed::Own(_, row) => {
                 let id = DataId(row);
-                let rec = self.view.datas.get(id.index())
-                    .ok_or_else(|| self.refuse(inst, "a missing datum"))?;
+                let rec = self.view.datas.get(id.index()).ok_or_else(|| self.refuse(inst, "a missing datum"))?;
                 (Kind::ReadOnly, self.view.data_bytes_of(id), rec.align)
             }
             Placed::Given(datum) => {
@@ -270,15 +268,16 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
             return Err(self.refuse(inst, "a datum exceeding the evaluator's memory capacity"));
         }
         // Data ends at the first stack slot, or at the end of memory if there are none.
-        let start = self.memory.allocs.as_slice().first()
-            .map_or(self.memory.bytes.len(), |slot| crate::index(slot.start));
+        let start =
+            self.memory.allocs.as_slice().first().map_or(self.memory.bytes.len(), |slot| crate::index(slot.start));
         let Ok(start) = u32::try_from(start) else {
             return Err(self.refuse(inst, "a datum offset beyond u32"));
         };
         // Inserted at `start`: appended, then rotated into place (`splice` needs a nightly
         // allocator bound `A` does not carry).
         self.memory.bytes.extend_from_iter(bytes.iter().copied().map(Byte::Plain));
-        let Some(tail) = self.memory.bytes.get_mut(crate::index(start)..).filter(|tail| tail.len() >= bytes.len()) else {
+        let Some(tail) = self.memory.bytes.get_mut(crate::index(start)..).filter(|tail| tail.len() >= bytes.len())
+        else {
             return Err(self.refuse(inst, "a datum beyond the backing store"));
         };
         tail.rotate_right(bytes.len());
@@ -385,7 +384,9 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
         if sa != sb && (!known(sa, oa) || !known(sb, ob)) {
             return Some(Err(self.refuse(inst, "a function comparison requiring an unknown address")));
         }
-        let equal = sa == sb && (u128::from_ne_bytes(oa.to_ne_bytes()) & mask(width)) == (u128::from_ne_bytes(ob.to_ne_bytes()) & mask(width));
+        let equal = sa == sb
+            && (u128::from_ne_bytes(oa.to_ne_bytes()) & mask(width))
+                == (u128::from_ne_bytes(ob.to_ne_bytes()) & mask(width));
         Some(Ok(Val::Int(u128::from(equal == (cond == IntCond::Eq)))))
     }
 
@@ -411,7 +412,11 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
         if offset != 0 {
             return undefined("a call through a pointer offset from its function");
         }
-        let &id = self.memory.data.funcs.get(crate::index(at))
+        let &id = self
+            .memory
+            .data
+            .funcs
+            .get(crate::index(at))
             .ok_or_else(|| self.refuse(inst, "a missing function pointer target"))?;
         let bodies: &'a dyn Bodies = self.bodies;
         let Some(view) = bodies.body(id) else {

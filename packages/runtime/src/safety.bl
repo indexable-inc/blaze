@@ -1,7 +1,7 @@
 //! Checked operations, secrets and atomic publication.
 
-pub use blaze_safety::*;
 pub use crate::sync::{MonotonicCounter, PublishedBool, PublishedU64, PublishedUsize};
+pub use blaze_safety::*;
 
 /// Fixed-size secret bytes with redacted debug output and volatile erasure on drop.
 /// Compare with [`Secret::ct_eq`] and borrow the bytes explicitly with [`Secret::expose`].

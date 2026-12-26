@@ -5,7 +5,9 @@ fn recent_distances_wrap_and_keep_the_last_four_in_order() {
     let mut recent = Recent::new();
     let mut expected = [4, 11, 15, 16];
     for value in 11..24 {
-        for i in 0..4 { assert_eq!(recent.get(i), expected[i]); }
+        for i in 0..4 {
+            assert_eq!(recent.get(i), expected[i]);
+        }
         recent.push(value);
         expected = [value, expected[0], expected[1], expected[2]];
     }
@@ -20,9 +22,8 @@ fn empty_and_stored() {
     assert!(matches!(decompress_in(&stored, 4, heap.alloc()), Err(Error::Limit)));
 }
 
-const WORDS: [u8; 22] = [
-    27, 253, 1, 232, 37, 0, 90, 144, 67, 128, 33, 76, 90, 41, 189, 160, 126, 114, 66, 95, 221, 178,
-];
+const WORDS: [u8; 22] =
+    [27, 253, 1, 232, 37, 0, 90, 144, 67, 128, 33, 76, 90, 41, 189, 160, 126, 114, 66, 95, 221, 178];
 
 #[test]
 fn dictionary_and_repeated_words() {
@@ -30,8 +31,12 @@ fn dictionary_and_repeated_words() {
     let heap = own::HeapArena::new();
     let out = decompress_in(&input, 510, heap.alloc()).unwrap();
     assert_eq!(out.len(), 510);
-    for chunk in out.chunks(34) { assert_eq!(chunk, b"time and the world of compression "); }
-    for i in 0..input.len() { assert!(decompress_in(&input[..i], 510, heap.alloc()).is_err()); }
+    for chunk in out.chunks(34) {
+        assert_eq!(chunk, b"time and the world of compression ");
+    }
+    for i in 0..input.len() {
+        assert!(decompress_in(&input[..i], 510, heap.alloc()).is_err());
+    }
 }
 
 #[test]
@@ -65,16 +70,18 @@ fn metadata_is_skipped_and_padding_checked() {
 #[test]
 fn the_window_crosses_block_boundaries() {
     let input = [
-        11, 40, 3, 0, 196, 109, 108, 93, 199, 242, 173, 198, 105, 72, 4, 209,
-        144, 168, 21, 241, 36, 40, 203, 180, 181, 113, 169, 24, 206, 215, 244,
-        22, 22, 181, 158, 172, 14, 66, 172, 30, 1, 25, 17, 103, 0, 64, 2, 32, 12, 11, 128, 69,
+        11, 40, 3, 0, 196, 109, 108, 93, 199, 242, 173, 198, 105, 72, 4, 209, 144, 168, 21, 241, 36, 40, 203, 180, 181,
+        113, 169, 24, 206, 215, 244, 22, 22, 181, 158, 172, 14, 66, 172, 30, 1, 25, 17, 103, 0, 64, 2, 32, 12, 11, 128,
+        69,
     ];
     let heap = own::HeapArena::new();
     let word = b"Traveling an international road. ";
     let size = word.len() * 99;
     let out = decompress_in(&input, size, heap.alloc()).unwrap();
     assert_eq!(out.len(), size);
-    for part in out.chunks(word.len()) { assert_eq!(part, word); }
+    for part in out.chunks(word.len()) {
+        assert_eq!(part, word);
+    }
     assert!(matches!(decompress_in(&input, size - 1, heap.alloc()), Err(Error::Limit)));
 }
 
@@ -126,7 +133,9 @@ fn commands_cover_zero_extra_bits_and_the_largest_length_fields() {
 #[test]
 fn combined_command_lookahead_matches_three_separate_reads() {
     let mut lengths = [0u8; 704];
-    for i in 0..15 { lengths[i] = i as u8 + 1; }
+    for i in 0..15 {
+        lengths[i] = i as u8 + 1;
+    }
     for id in 15..704 {
         lengths[id] = 15;
         let tree = Code::build_with(&lengths, command_bits).unwrap();
@@ -174,7 +183,9 @@ fn a_single_command_still_needs_both_length_fields() {
 fn an_unaligned_distance_can_use_the_longest_prefix_and_all_extra_bits() {
     // Three postfix bits and 120 direct distances allow codes through 519.
     let mut lengths = [0u8; 520];
-    for i in 0..15 { lengths[i] = i as u8 + 1; }
+    for i in 0..15 {
+        lengths[i] = i as u8 + 1;
+    }
     lengths[519] = 15;
     let tree = Code::build_with(&lengths, |code| distance_bits(code, 120, 3)).unwrap();
     let recent = Recent::new();

@@ -15,7 +15,13 @@ use crate::tests::{TestString, V, draw_value, err, heap, ok};
 use crate::{BytesAs, KeyOrder, Style, Unwritable, WriteOptions, to_string_in};
 
 /// `value` as JSON written the plain way, or the path to what JSON cannot say.
-fn plainly(value: &V, options: WriteOptions, depth: usize, path: &str, out: &mut TestString) -> Result<(), (TestString, Unwritable)> {
+fn plainly(
+    value: &V,
+    options: WriteOptions,
+    depth: usize,
+    path: &str,
+    out: &mut TestString,
+) -> Result<(), (TestString, Unwritable)> {
     let blanks = |out: &mut TestString, depth: usize| {
         if let Style::Pretty { indent } = options.style {
             out.push('\n');
@@ -150,7 +156,8 @@ fn every_option_writes_what_the_plain_way_writes() {
             let written = |result: Result<TestString, crate::WriteError<Alloc<'static>>>| {
                 result.map_err(|error| (String::from_str_in(error.path(), heap()), error.what))
             };
-            let same = |a: &Result<TestString, (TestString, Unwritable)>, b: &Result<TestString, (TestString, Unwritable)>| {
+            let same = |a: &Result<TestString, (TestString, Unwritable)>,
+                        b: &Result<TestString, (TestString, Unwritable)>| {
                 // NaN is not NaN.
                 std::format!("{a:?}") == std::format!("{b:?}")
             };
@@ -163,7 +170,9 @@ fn every_option_writes_what_the_plain_way_writes() {
                 match of_said {
                     Ok(_) => assert!(same(&of_said, &plain), "{options:?}: said {of_said:?}, plainly {plain:?}"),
                     // The tree has forgotten a value that JSON cannot say, whose key came again.
-                    Err(_) => assert!(to_string_in(&said, WriteOptions { keys: KeyOrder::Insertion, ..options }, heap()).is_err()),
+                    Err(_) => assert!(
+                        to_string_in(&said, WriteOptions { keys: KeyOrder::Insertion, ..options }, heap()).is_err()
+                    ),
                 }
             }
         }
@@ -195,8 +204,16 @@ fn keys_and_string_values_match_the_plain_writer_at_every_escape_position() {
 fn an_error_in_a_said_value_has_its_path() {
     let nan = || Said::One(V::Float(f64::NAN));
     let one = || Said::One(V::Null);
-    let list = Said::List(std::vec![one(), Said::List(std::vec![one(), one()]), Said::Map(std::vec![("z".into(), one()), ("a b".into(), nan())])]);
-    let said = Said::Map(std::vec![("x".into(), one()), ("c".into(), Said::Map(std::vec![("d".into(), one())])), ("b".into(), list)]);
+    let list = Said::List(std::vec![
+        one(),
+        Said::List(std::vec![one(), one()]),
+        Said::Map(std::vec![("z".into(), one()), ("a b".into(), nan())])
+    ]);
+    let said = Said::Map(std::vec![
+        ("x".into(), one()),
+        ("c".into(), Said::Map(std::vec![("d".into(), one())])),
+        ("b".into(), list)
+    ]);
     for options in [WriteOptions::COMPACT, WriteOptions { keys: KeyOrder::Insertion, ..WriteOptions::PRETTY }] {
         assert_eq!(err(to_string_in(&said, options, heap())).path(), r#"b[2]."a b""#);
     }
@@ -221,5 +238,8 @@ fn pieces_that_make_no_value_are_an_error() {
 
 #[test]
 fn a_single_is_written_by_its_own_digits() {
-    assert_eq!(ok(to_string_in(&[0.1f32, 1.0, 16_777_216.0], WriteOptions::COMPACT, heap())).as_str(), "[0.1,1.0,16777216.0]");
+    assert_eq!(
+        ok(to_string_in(&[0.1f32, 1.0, 16_777_216.0], WriteOptions::COMPACT, heap())).as_str(),
+        "[0.1,1.0,16777216.0]"
+    );
 }

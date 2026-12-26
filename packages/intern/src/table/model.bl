@@ -25,11 +25,7 @@ use super::*;
 
 /// One compiled-in value, so made IDs start at 2.
 fn shape() -> Shape {
-    Shape {
-        statics: 1,
-        static_bytes: |_| b"s",
-        key: crate::order_key,
-    }
+    Shape { statics: 1, static_bytes: |_| b"s", key: crate::order_key }
 }
 
 #[derive(Debug, Clone, Copy)]

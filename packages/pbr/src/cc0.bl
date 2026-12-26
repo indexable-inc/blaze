@@ -37,14 +37,8 @@ impl Default for Cc0PackView<'_> {
 }
 
 impl<'a> Cc0PackView<'a> {
-    pub const NONE: Cc0PackView<'static> = Cc0PackView {
-        albedo: None,
-        normal: None,
-        orm: None,
-        normal_scale: 1.0,
-        hex_tile: false,
-        uv_scale: [1.0, 1.0],
-    };
+    pub const NONE: Cc0PackView<'static> =
+        Cc0PackView { albedo: None, normal: None, orm: None, normal_scale: 1.0, hex_tile: false, uv_scale: [1.0, 1.0] };
 }
 
 /// Three maps sharing one allocator. A 4096² RGBA8 map fits a compact vector.
@@ -65,9 +59,7 @@ impl<'a> DropWith<Alloc<'a>> for PackTextures {
 
 /// Owned tileable PBR textures. A single guard releases all maps when the pack
 /// leaves scope. Borrowed field access keeps the maps paired with their allocator.
-pub struct SynthesizedPack<'a>(
-    LinearGuard<(PackTextures, Alloc<'a>), for<'b> fn((PackTextures, Alloc<'b>))>,
-);
+pub struct SynthesizedPack<'a>(LinearGuard<(PackTextures, Alloc<'a>), for<'b> fn((PackTextures, Alloc<'b>))>);
 
 impl core::fmt::Debug for SynthesizedPack<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -115,40 +107,18 @@ pub enum ProceduralKind {
     },
     /// Overlapping weathered slate roof shingles with beveled courses, cleft stone micro-relief,
     /// and slight mineral colour variation.
-    SlateShingles {
-        base_rgb: [f64; 3],
-        rows: u32,
-        cols: u32,
-    },
+    SlateShingles { base_rgb: [f64; 3], rows: u32, cols: u32 },
     /// Coursed architectural ashlar stone blocks with recessed mortar joints and chiseled texture.
-    AshlarStone {
-        base_rgb: [f64; 3],
-        rows: u32,
-        cols: u32,
-    },
+    AshlarStone { base_rgb: [f64; 3], rows: u32, cols: u32 },
     /// Aerospace/naval painted hull plating with recessed panel seams, corner rivets, subtle
     /// orange-peel micro-texture, and oil streaks.
-    HullPlating {
-        base_rgb: [f64; 3],
-        metallic: f64,
-        roughness: f64,
-        panels: u32,
-    },
+    HullPlating { base_rgb: [f64; 3], metallic: f64, roughness: f64, panels: u32 },
     /// Directional brushed/machined titanium or steel with fine anisotropic streaks.
-    BrushedMetal {
-        base_rgb: [f64; 3],
-        roughness: f64,
-    },
+    BrushedMetal { base_rgb: [f64; 3], roughness: f64 },
     /// Diagonal 2×2 twill aerospace carbon-fiber composite weave.
-    CarbonWeave {
-        base_rgb: [f64; 3],
-        roughness: f64,
-    },
+    CarbonWeave { base_rgb: [f64; 3], roughness: f64 },
     /// Hand-forged matte architectural wrought iron or blackened steel with micro-hammering.
-    WroughtIron {
-        base_rgb: [f64; 3],
-        roughness: f64,
-    },
+    WroughtIron { base_rgb: [f64; 3], roughness: f64 },
     /// Architectural aged copper or standing-seam zinc with subtle verdigris patina in crevices.
     AgedCopper {
         base_rgb: [f64; 3],
@@ -156,13 +126,9 @@ pub enum ProceduralKind {
         patina: f64,
     },
     /// Deep furrowed alpine conifer/spruce bark with warm inner fissures and mossy ridges.
-    TreeBark {
-        base_rgb: [f64; 3],
-    },
+    TreeBark { base_rgb: [f64; 3] },
     /// Layered alpine spruce/pine needle clusters with organic colour variation and deep shade.
-    PineFoliage {
-        base_rgb: [f64; 3],
-    },
+    PineFoliage { base_rgb: [f64; 3] },
     /// Fractured natural alpine granite / basalt rock with mineral speckles, dark crevices,
     /// and organic moss/lichen patches (zero masonry grid — ideal for boulders & flagstones).
     WeatheredRock {
@@ -182,11 +148,7 @@ pub fn synthesize_cc0_pack<'a>(
 ) -> Result<SynthesizedPack<'a>, AllocFailure> {
     let resolution = resolution.max(16);
     let res = usize::try_from(resolution).unwrap_or(usize::MAX);
-    let overflow = AllocFailure::CapacityOverflow {
-        what: "CC0 texture resolution",
-        len: 0,
-        additional: res,
-    };
+    let overflow = AllocFailure::CapacityOverflow { what: "CC0 texture resolution", len: 0, additional: res };
     // Three RGBA8 maps and one f64 height field use 320 MiB at 4096².
     if res > 4096 {
         return Err(overflow);
@@ -225,10 +187,10 @@ pub fn synthesize_cc0_pack<'a>(
     *rgb = (*rgb).map(unit);
 
     // At most 4096² heights, so both length and capacity fit in u32.
-    let mut height = LinearGuard::new(
-        with alloc = scratch { cap::CompactVec::<f64>::try_with_capacity(n) }?,
-        move |v| v.drop_with(scratch),
-    );
+    let mut height =
+        LinearGuard::new(with alloc = scratch { cap::CompactVec::<f64>::try_with_capacity(n) }?, move |v| {
+            v.drop_with(scratch)
+        });
     fn release(#[blaze::consumes] (maps, alloc): (PackTextures, Alloc<'_>)) {
         maps.drop_with(alloc);
     }
@@ -373,7 +335,8 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
                 (green * tone * (0.90 + 0.14 * h_warm)).clamp(0.01, 0.95),
                 (blue * tone * (0.85 + 0.14 * (1.0 - h_warm))).clamp(0.01, 0.95),
             ];
-            let roughness = (0.48 + 0.26 * (1.0 - grain) + 0.12 * (1.0 - h_tone) + 0.18 * (1.0 - seam)).clamp(0.26, 0.96);
+            let roughness =
+                (0.48 + 0.26 * (1.0 - grain) + 0.12 * (1.0 - h_tone) + 0.18 * (1.0 - seam)).clamp(0.26, 0.96);
             let ao = (0.24 + 0.76 * seam) * (0.88 + 0.12 * grain);
             let height = 0.14 * seam_v + 0.06 * lap_slope + 0.03 * bevel + 0.020 * grain;
             Sample::encode(albedo, height, [ao, roughness, 0.0])
@@ -428,7 +391,8 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
                 g * (1.0 - moss_w) + 0.13 * moss_w,
                 b * (1.0 - moss_w) + 0.07 * moss_w,
             ];
-            let roughness = (0.36 + 0.30 * (1.0 - cleft) + 0.16 * (1.0 - chip) + 0.22 * (1.0 - lap) + 0.12 * moss_w).clamp(0.20, 0.96);
+            let roughness = (0.36 + 0.30 * (1.0 - cleft) + 0.16 * (1.0 - chip) + 0.22 * (1.0 - lap) + 0.12 * moss_w)
+                .clamp(0.20, 0.96);
             let ao = (0.22 + 0.78 * lap) * (0.70 + 0.30 * drip_shadow) * (0.84 + 0.16 * cleft);
             let height = 0.36 * (1.0 - rv) * edge_u + 0.055 * cleft + 0.12 * lap;
             Sample::encode(albedo, height, [ao, roughness, 0.04])
@@ -485,11 +449,8 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let peel = tile_fbm(u, v, 14.0, 14.0, 3);
             let panel_var = 0.90 + 0.20 * hash2(pi_u, pi_v, 0xbeef);
             let tone = panel_var * (0.92 + 0.16 * peel) * (0.45 + 0.55 * seam);
-            let albedo = [
-                (red * tone).clamp(0.01, 0.95),
-                (green * tone).clamp(0.01, 0.95),
-                (blue * tone).clamp(0.01, 0.95),
-            ];
+            let albedo =
+                [(red * tone).clamp(0.01, 0.95), (green * tone).clamp(0.01, 0.95), (blue * tone).clamp(0.01, 0.95)];
             let r_out = (roughness + (peel - 0.5) * 0.14 + 0.25 * (1.0 - seam)).clamp(0.08, 0.95);
             let ao = (0.45 + 0.55 * seam) * (1.0 - 0.28 * rivet);
             // Smooth satin aerospace sheet metal: crisp CNC seams & recessed rivets without lumpy peel!
@@ -500,11 +461,8 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let streaks = tile_fbm(u, v, 1.5, 28.0, 3);
             let micro = tile_fbm(u, v, 12.0, 12.0, 2);
             let tone = 0.92 + 0.16 * streaks;
-            let albedo = [
-                (red * tone).clamp(0.02, 0.98),
-                (green * tone).clamp(0.02, 0.98),
-                (blue * tone).clamp(0.02, 0.98),
-            ];
+            let albedo =
+                [(red * tone).clamp(0.02, 0.98), (green * tone).clamp(0.02, 0.98), (blue * tone).clamp(0.02, 0.98)];
             let r_out = (roughness + (streaks - 0.5) * 0.14 + (micro - 0.5) * 0.04).clamp(0.06, 0.85);
             Sample::encode(albedo, 0.025 * streaks, [0.94 + 0.06 * streaks, r_out, 0.95])
         }
@@ -524,11 +482,8 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             };
             let sheen_var = if warp { 1.18 } else { 0.82 };
             let tone = (0.55 + 0.65 * profile) * sheen_var;
-            let albedo = [
-                (red * tone).clamp(0.015, 0.85),
-                (green * tone).clamp(0.015, 0.85),
-                (blue * tone).clamp(0.015, 0.85),
-            ];
+            let albedo =
+                [(red * tone).clamp(0.015, 0.85), (green * tone).clamp(0.015, 0.85), (blue * tone).clamp(0.015, 0.85)];
             let r_out = (roughness + (1.0 - profile) * 0.22).clamp(0.14, 0.78);
             let ao = 0.65 + 0.35 * profile;
             Sample::encode(albedo, 0.075 * profile, [ao, r_out, 0.22])

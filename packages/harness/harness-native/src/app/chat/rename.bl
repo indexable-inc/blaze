@@ -30,8 +30,14 @@ impl Rename {
 fn along(d: &Draft, m: Move) -> usize {
     d.target(m).unwrap_or(match m {
         Move::Up | Move::LineStart => 0,
-        Move::Left | Move::Right | Move::Down | Move::WordLeft | Move::WordRight
-        | Move::LineEnd | Move::DocStart | Move::DocEnd => d.text.len(),
+        Move::Left
+        | Move::Right
+        | Move::Down
+        | Move::WordLeft
+        | Move::WordRight
+        | Move::LineEnd
+        | Move::DocStart
+        | Move::DocEnd => d.text.len(),
     })
 }
 
@@ -112,9 +118,8 @@ impl App {
         let tree = View::of(self.world.entity_from_id(self.ids.tree));
         let row = tree.part(&format!("o{obj}")).map(|r| r.id());
         let hit = self.world.lookup(APP).target(Hovered::id(), 0);
-        let inside = hit.is_some_and(|h| {
-            core::iter::successors(Some(h), |n| n.parent()).take(32).any(|n| Some(n.id().0) == row)
-        });
+        let inside = hit
+            .is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(32).any(|n| Some(n.id().0) == row));
         if !inside {
             self.rename_end(true);
         }
@@ -184,7 +189,8 @@ impl App {
         let [light, dark] = &self.look.themes;
         let blink = if self.dark { dark.blink } else { light.blink };
         let te = n.entity().try_cloned::<&TextEdit>().unwrap_or_default();
-        let next = TextEdit { caret, anchor, mark_lo: lo, mark_hi: hi, focused: self.focused, blink, since: r.since, ..te };
+        let next =
+            TextEdit { caret, anchor, mark_lo: lo, mark_hi: hi, focused: self.focused, blink, since: r.since, ..te };
         if next != te {
             n.set(next);
         }

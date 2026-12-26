@@ -31,17 +31,19 @@ pub mod tonemap;
 
 pub use bloom::{PostProcessOpts, post_process_hdr};
 pub use brdf::{
-    SurfacePbr, charlie_d, dielectric_f0, eval_direct_brdf, fresnel_schlick, fresnel_schlick_roughness, ggx_d, ggx_d_aniso,
-    multi_scatter_boost, sample_ggx_vndf, smith_v_ggx, specular_ao,
+    SurfacePbr, charlie_d, dielectric_f0, eval_direct_brdf, fresnel_schlick, fresnel_schlick_roughness, ggx_d,
+    ggx_d_aniso, multi_scatter_boost, sample_ggx_vndf, smith_v_ggx, specular_ao,
 };
 pub use cc0::{Cc0PackView, ProceduralKind, SynthesizedPack, synthesize_cc0_pack};
 pub use denoise::{DenoiseOpts, GBufferPixel, denoise_atrous};
-pub use env::{DominantLight, EnvironmentPreset, dominant_light, eval_ibl, eval_ibl_with_irradiance, sample_environment};
+pub use env::{
+    DominantLight, EnvironmentPreset, dominant_light, eval_ibl, eval_ibl_with_irradiance, sample_environment,
+};
 pub use smart::{SmartMaterial, SurfaceMasks, apply_smart_material};
 pub use texture::{
-    OwnedTexture, TextureView, decode_tangent_normal, fbm3, hash2, hash3, noise3, perturb_normal, rnm_blend, sample_bilinear,
-    sample_bilinear_normal, sample_bilinear_srgb, sample_hex_tile, sample_hex_tile_normal, sample_hex_tile_srgb, sample_triplanar,
-    sample_triplanar_normal, sample_triplanar_srgb,
+    OwnedTexture, TextureView, decode_tangent_normal, fbm3, hash2, hash3, noise3, perturb_normal, rnm_blend,
+    sample_bilinear, sample_bilinear_normal, sample_bilinear_srgb, sample_hex_tile, sample_hex_tile_normal,
+    sample_hex_tile_srgb, sample_triplanar, sample_triplanar_normal, sample_triplanar_srgb,
 };
 pub use tonemap::{ToneMap, apply_tonemap, linear_to_srgb, quantize_u8, srgb_to_linear, srgb_to_linear_u8};
 
@@ -73,14 +75,14 @@ pub(crate) fn trunc_i64(value: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use blaze_math::Vec3;
-    use blaze_own::testing::heap;
     use blaze_own::DropWith;
+    use blaze_own::testing::heap;
 
     use super::{
-        Cc0PackView, DenoiseOpts, GBufferPixel, PostProcessOpts, ProceduralKind, SmartMaterial, SurfaceMasks, SurfacePbr,
-        ToneMap, apply_smart_material, apply_tonemap, decode_tangent_normal, denoise_atrous, eval_direct_brdf,
-        linear_to_srgb, post_process_hdr, quantize_u8, sample_bilinear, sample_ggx_vndf, sample_hex_tile,
-        srgb_to_linear_u8, synthesize_cc0_pack,
+        Cc0PackView, DenoiseOpts, GBufferPixel, PostProcessOpts, ProceduralKind, SmartMaterial, SurfaceMasks,
+        SurfacePbr, ToneMap, apply_smart_material, apply_tonemap, decode_tangent_normal, denoise_atrous,
+        eval_direct_brdf, linear_to_srgb, post_process_hdr, quantize_u8, sample_bilinear, sample_ggx_vndf,
+        sample_hex_tile, srgb_to_linear_u8, synthesize_cc0_pack,
     };
 
     #[test]
@@ -91,12 +93,17 @@ mod tests {
         let Some(v) = Vec3::new(0.0, -0.5, 0.8660254).normalized() else { panic!("invalid view") };
         let Some(l) = Vec3::new(0.0, 0.5, 0.8660254).normalized() else { panic!("invalid mirror reflection") };
 
-        let metal = SurfacePbr { base_colour: [0.95, 0.72, 0.35], metallic: 1.0, roughness: 0.15, ..SurfacePbr::DEFAULT };
-        let matte = SurfacePbr { base_colour: [0.95, 0.72, 0.35], metallic: 0.0, roughness: 0.85, ..SurfacePbr::DEFAULT };
+        let metal =
+            SurfacePbr { base_colour: [0.95, 0.72, 0.35], metallic: 1.0, roughness: 0.15, ..SurfacePbr::DEFAULT };
+        let matte =
+            SurfacePbr { base_colour: [0.95, 0.72, 0.35], metallic: 0.0, roughness: 0.85, ..SurfacePbr::DEFAULT };
         let r_metal = eval_direct_brdf(&metal, n, t, b, v, l);
         let r_matte = eval_direct_brdf(&matte, n, t, b, v, l);
 
-        assert!(r_metal[0] > r_matte[0] * 3.0, "smooth gold mirror highlight must vastly exceed matte: {r_metal:?} vs {r_matte:?}");
+        assert!(
+            r_metal[0] > r_matte[0] * 3.0,
+            "smooth gold mirror highlight must vastly exceed matte: {r_metal:?} vs {r_matte:?}"
+        );
         assert!(r_metal[0] > r_metal[2] * 2.0, "gold specular must preserve metallic tint: {r_metal:?}");
         assert!(r_metal.iter().all(|x| x.is_finite() && *x >= 0.0));
     }
@@ -135,14 +142,18 @@ mod tests {
             let low = apply_tonemap([0.2, 0.2, 0.2], 1.0, mode);
             let mid = apply_tonemap([1.0, 1.0, 1.0], 1.0, mode);
             let high = apply_tonemap([12.0, 12.0, 12.0], 1.0, mode);
-            assert!(low[0] < mid[0] && mid[0] < high[0], "{mode:?} must be strictly monotonic: {low:?} {mid:?} {high:?}");
+            assert!(
+                low[0] < mid[0] && mid[0] < high[0],
+                "{mode:?} must be strictly monotonic: {low:?} {mid:?} {high:?}"
+            );
             assert!(high[0] <= 1.0 && high[0] > 0.75, "{mode:?} must compress HDR smoothly into (0.75, 1.0]: {high:?}");
         }
     }
 
     #[test]
     fn smart_material_wears_convex_edges_and_darkens_concave_crevices() {
-        let base = SurfacePbr { base_colour: [0.18, 0.26, 0.34], metallic: 0.1, roughness: 0.45, ..SurfacePbr::DEFAULT };
+        let base =
+            SurfacePbr { base_colour: [0.18, 0.26, 0.34], metallic: 0.1, roughness: 0.45, ..SurfacePbr::DEFAULT };
         let up = Vec3::new(0.0, 0.0, 1.0);
         let p = Vec3::new(0.5, 0.25, 0.1);
         let n = Vec3::new(0.0, 0.0, 1.0);
@@ -166,7 +177,10 @@ mod tests {
             1.0,
         );
         assert!(convex.metallic > base.metallic + 0.25, "convex edge must expose bare metal: {}", convex.metallic);
-        assert!(convex.base_colour[0] > concave.base_colour[0] * 2.0, "convex wear must be brighter than crevice grime");
+        assert!(
+            convex.base_colour[0] > concave.base_colour[0] * 2.0,
+            "convex wear must be brighter than crevice grime"
+        );
         assert!(concave.roughness > convex.roughness + 0.25, "crevice grime must be rougher than burnished edge");
     }
 
@@ -244,17 +258,9 @@ mod tests {
         for row in hdr.chunks_exact_mut(32).skip(14).take(4) {
             row[14..=17].fill([0.8, 10.0, 14.0]);
         }
-        let opts_on = PostProcessOpts {
-            bloom_threshold: 1.0,
-            bloom_strength: 0.25,
-            vignette: 0.0,
-            ..PostProcessOpts::DEFAULT
-        };
-        let opts_off = PostProcessOpts {
-            bloom_strength: 0.0,
-            vignette: 0.0,
-            ..opts_on
-        };
+        let opts_on =
+            PostProcessOpts { bloom_threshold: 1.0, bloom_strength: 0.25, vignette: 0.0, ..PostProcessOpts::DEFAULT };
+        let opts_off = PostProcessOpts { bloom_strength: 0.0, vignette: 0.0, ..opts_on };
         let render = |opts| match post_process_hdr(&hdr, 32, 32, opts, h, h) {
             Ok(pixels) => {
                 let frame = <[u8; 32 * 32 * 4]>::try_from(pixels.as_slice());
@@ -338,6 +344,9 @@ mod tests {
         // Sharp depth + albedo edge at x=11 vs x=12 must stay razor sharp!
         let left_edge = hdr[10 * 24 + 11][0];
         let right_edge = hdr[10 * 24 + 12][0];
-        assert!(right_edge - left_edge > 0.45, "sharp G-buffer edge must not bleed: left={left_edge} right={right_edge}");
+        assert!(
+            right_edge - left_edge > 0.45,
+            "sharp G-buffer edge must not bleed: left={left_edge} right={right_edge}"
+        );
     }
 }

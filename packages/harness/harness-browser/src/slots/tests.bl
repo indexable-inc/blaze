@@ -15,9 +15,9 @@
 //!
 //! Controls: each [`Plant`] must be caught on one of the first [`CONTROL_SEEDS`] seeded plans.
 use super::*;
-use blaze_sim::{Broke, Config, Tape};
-use blaze_own::{DropWith, cap, replace_linear};
 use blaze_own::testing::heap;
+use blaze_own::{DropWith, cap, replace_linear};
+use blaze_sim::{Broke, Config, Tape};
 
 /// The app's Mach queue limit in the model (harness-mach's is larger; small here so Full is reached).
 const LIMIT: usize = 3;
@@ -79,7 +79,9 @@ impl World {
             up: cap::VecDeque::new(),
             app: App::default(),
         };
-        with alloc = heap().alloc() { w.down.push_back(Down::Ring { generation: 0 }); }
+        with alloc = heap().alloc() {
+            w.down.push_back(Down::Ring { generation: 0 });
+        }
         w
     }
 
@@ -107,7 +109,8 @@ impl World {
                 return Err(format!("the host wrote slot {k} of ring {g}, which the app holds pending"));
             }
         }
-        if self.down.iter().any(|d| matches!(d, Down::Frame { generation, slot, .. } if *generation == g && *slot == k)) {
+        if self.down.iter().any(|d| matches!(d, Down::Frame { generation, slot, .. } if *generation == g && *slot == k))
+        {
             return Err(format!("the host wrote slot {k} of ring {g}, which a frame in the queue names"));
         }
         if self.slots.newest() == Some(k) {
@@ -117,7 +120,9 @@ impl World {
         self.seq += 1;
         let delivered = !full && self.down.len() < LIMIT;
         if delivered {
-            with alloc = heap().alloc() { self.down.push_back(Down::Frame { generation: g, slot: k, seq: self.seq }); }
+            with alloc = heap().alloc() {
+                self.down.push_back(Down::Frame { generation: g, slot: k, seq: self.seq });
+            }
         }
         let a = self.slots.sent(k, self.seq, delivered);
         self.after(a);
@@ -148,7 +153,9 @@ impl World {
         self.slots = Slots::planted(g, self.plant);
         self.content = [0; SLOTS];
         self.later = false;
-        with alloc = heap().alloc() { self.down.push_back(Down::Ring { generation: g }); }
+        with alloc = heap().alloc() {
+            self.down.push_back(Down::Ring { generation: g });
+        }
         self.damaged = true;
     }
 
@@ -175,7 +182,9 @@ impl World {
         a.shown = Some(slot);
         a.pending = None;
         let g = a.generation.ok_or("pending frame has no app ring")?;
-        with alloc = heap().alloc() { self.up.push_back((g, slot)); }
+        with alloc = heap().alloc() {
+            self.up.push_back((g, slot));
+        }
         Ok(())
     }
 
@@ -191,7 +200,9 @@ impl World {
             2 => self.host_receive(),
             3 => Ok(self.timer()),
             4 => Ok(self.change()),
-            5 => Ok(if op % 7 == 0 { self.resize() }),
+            5 => Ok(if op % 7 == 0 {
+                self.resize()
+            }),
             6 | 7 => Ok(self.app_receive()),
             8 => self.app_prepare(),
             _ => Ok(if op % 2 == 0 { self.app_draw() } else { self.app.busy = false }),
@@ -212,14 +223,22 @@ impl World {
             }
             self.timer();
             self.paint(false)?;
-            let quiet = self.down.is_empty() && self.up.is_empty() && !self.damaged && !self.later && self.app.pending.is_none();
+            let quiet = self.down.is_empty()
+                && self.up.is_empty()
+                && !self.damaged
+                && !self.later
+                && self.app.pending.is_none();
             if quiet {
                 let g = self.slots.generation();
-                let shows = self.app.shown.filter(|_| self.app.generation == Some(g)).map(|s| self.content[usize::from(s)]);
+                let shows =
+                    self.app.shown.filter(|_| self.app.generation == Some(g)).map(|s| self.content[usize::from(s)]);
                 return if shows == Some(self.version) {
                     Ok(())
                 } else {
-                    Err(format!("settled with the app showing content {shows:?} of ring {:?}; the newest is {} of ring {g}", self.app.generation, self.version))
+                    Err(format!(
+                        "settled with the app showing content {shows:?} of ring {:?}; the newest is {} of ring {g}",
+                        self.app.generation, self.version
+                    ))
                 };
             }
         }
@@ -250,7 +269,8 @@ fn plan(tape: &Tape) -> Vec<(u8, bool)> {
 #[test]
 fn the_host_never_writes_a_slot_the_app_may_sample_and_the_app_ends_on_the_newest_picture() {
     blaze_sim::check(Config::DEFAULT, |tape| {
-        let ops: Vec<(u8, bool)> = tape.vec(0..=150, "ops", |tape| (tape.int::<u8>("actor"), tape.bool("the send fails Full")));
+        let ops: Vec<(u8, bool)> =
+            tape.vec(0..=150, "ops", |tape| (tape.int::<u8>("actor"), tape.bool("the send fails Full")));
         run(&ops, Plant::None)
     });
 }

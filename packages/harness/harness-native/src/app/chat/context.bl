@@ -6,8 +6,8 @@
 //! with the last call's cache split and whose numbers these are. Each line is a template instance whose props this sets;
 //! the look is all scene data.
 use super::pick::tokens;
-use super::*;
 use super::wire::{ContextCall, ContextPart, ContextUse};
+use super::*;
 use core::fmt::Write as _;
 
 /// The scene's ink slots for the parts of the whole, in order (hn.ChatContextInk); a part past the last takes the first
@@ -20,7 +20,13 @@ const REST_INK: &str = "rest";
 /// agent of kind `agent` reported it; none while `hidden` (the picker's menu is open) or while the pointer is elsewhere,
 /// unless it was pressed `open`. `pointer`: where the pointer is (view points), for the slice under it.
 pub(super) fn fill_context_pop(
-    pop: View<'_>, meter: Option<View<'_>>, c: Option<&ContextUse>, agent: &str, hidden: bool, open: bool, pointer: (f32, f32),
+    pop: View<'_>,
+    meter: Option<View<'_>>,
+    c: Option<&ContextUse>,
+    agent: &str,
+    hidden: bool,
+    open: bool,
+    pointer: (f32, f32),
 ) {
     let w = pop.entity().world();
     let on = |m: View<'_>| {
@@ -60,17 +66,24 @@ fn lines(plate: View<'_>, c: &ContextUse, agent: &str, open: bool, pointer: (f32
         (p, ink)
     });
     // alloc: a dozen parts' keys, while the popover is up
-    let parts: Vec<(String, &str, Line<'_>)> =
-        if open { inked.map(|(p, ink)| (format!("p.{}", p.id), "hn.ChatContextRow", Line::Part(p, ink))).collect() } else { Vec::new() };
+    let parts: Vec<(String, &str, Line<'_>)> = if open {
+        inked.map(|(p, ink)| (format!("p.{}", p.id), "hn.ChatContextRow", Line::Part(p, ink))).collect()
+    } else {
+        Vec::new()
+    };
     let foot = open.then(|| ("foot".to_owned(), "hn.ChatContextFoot", Line::Foot)); // alloc: one key
-    let rows = [("head".to_owned(), "hn.ChatContextHead", Line::Head), ("pie".to_owned(), "hn.ChatContextPie", Line::Bar)] // alloc: two keys
-        .into_iter()
-        .chain(parts)
-        .chain(foot);
+    let rows =
+        [("head".to_owned(), "hn.ChatContextHead", Line::Head), ("pie".to_owned(), "hn.ChatContextPie", Line::Bar)] // alloc: two keys
+            .into_iter()
+            .chain(parts)
+            .chain(foot);
     view::for_each_of(plate, rows, |v, line, _| match line {
         Line::Head => {
             let (used, window, pct) = (tokens(c.used), tokens(c.window), share(c.used, c.window));
-            v.props("hn.ChatContextHead", &[("used", Prop::Str(&used)), ("window", Prop::Str(&window)), ("pct", Prop::Str(&pct))]);
+            v.props(
+                "hn.ChatContextHead",
+                &[("used", Prop::Str(&used)), ("window", Prop::Str(&window)), ("pct", Prop::Str(&pct))],
+            );
         }
         Line::Bar => {
             if let Some(chart) = v.part("chart") {
@@ -132,11 +145,7 @@ fn slices_of(c: &ContextUse) -> Vec<Slice<'_>> {
     let mut at = 0.0_f64;
     let mut out = Vec::new(); // alloc: a dozen slices, while the popover is up
     for p in c.parts.iter().filter(|p| p.of.is_empty()) {
-        let ink = if p.estimate == ContextPart::REST {
-            REST_INK
-        } else {
-            inks.next().unwrap_or(REST_INK)
-        };
+        let ink = if p.estimate == ContextPart::REST { REST_INK } else { inks.next().unwrap_or(REST_INK) };
         let f = (crate::app::wide(p.tokens) / crate::app::wide(c.window.max(1))).min(1.0 - at);
         if p.tokens > 0 && f > 0.0 {
             out.push(Slice { part: p, ink, from: at, to: at + f });
@@ -189,7 +198,9 @@ fn ring_path(a: f64, b: f64) -> String {
     };
     let large = u8::from(b - a > 0.5);
     let ((x0, y0), (x1, y1), (x2, y2), (x3, y3)) = (p(a, R), p(b, R), p(b, IN), p(a, IN));
-    format!("M{x0:.2} {y0:.2} A{R} {R} 0 {large} 1 {x1:.2} {y1:.2} L{x2:.2} {y2:.2} A{IN} {IN} 0 {large} 0 {x3:.2} {y3:.2} Z")
+    format!(
+        "M{x0:.2} {y0:.2} A{R} {R} 0 {large} 1 {x1:.2} {y1:.2} L{x2:.2} {y2:.2} A{IN} {IN} 0 {large} 0 {x3:.2} {y3:.2} Z"
+    )
 }
 
 /// `n` as a share of `of`: `12%`, `<1%` for a part that holds less than half a percent.

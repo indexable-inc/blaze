@@ -161,7 +161,11 @@ impl fmt::Display for BgitError {
                 write!(f, "bgit: symlink target for `{}` is not UTF-8", path.display())
             }
             BgitError::SymlinkLeavesWorktree { path } => {
-                write!(f, "bgit: symlink `{}` is not written, because its target could be outside of the worktree", path.display())
+                write!(
+                    f,
+                    "bgit: symlink `{}` is not written, because its target could be outside of the worktree",
+                    path.display()
+                )
             }
             BgitError::MonitorLockPoisoned { lock, cause } => {
                 write!(f, "bgit fsmonitor: the {lock:?} lock was poisoned by a panic: {cause}")
@@ -288,9 +292,9 @@ pub(crate) fn git_err(op: GitOp) -> impl FnOnce(GitError) -> io::Error {
 /// Removes `path`, where "already absent" is the normal answer; every other error propagates.
 pub(crate) fn remove_file_if_present(path: &Path, op: FsOp) -> io::Result<()> {
     // Unlinking a symlink is safe, following one in a parent directory is not.
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid file path: {}", path.display()))
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid file path: {}", path.display())))?;
     crate::check_dir(parent).map_err(io::Error::other)?;
     match fs::remove_file(path) {
         Ok(()) => Ok(()),

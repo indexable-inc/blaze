@@ -32,12 +32,8 @@ pub struct GBufferPixel {
 }
 
 impl GBufferPixel {
-    pub const SKY: GBufferPixel = GBufferPixel {
-        albedo: [0.0; 3],
-        normal: [0.0; 3],
-        depth: f64::INFINITY,
-        preserve: 1.0,
-    };
+    pub const SKY: GBufferPixel =
+        GBufferPixel { albedo: [0.0; 3], normal: [0.0; 3], depth: f64::INFINITY, preserve: 1.0 };
 
     // Invalid guides are barriers, just like sky. Keep headroom for relative
     // depth division and for the dot product of two unit normals in f32.
@@ -115,20 +111,15 @@ pub fn denoise_atrous(
         return Ok(());
     }
 
-    let mut tmp = LinearGuard::new(
-        with alloc = scratch { cap::Vec::<[f64; 3]>::try_with_capacity(n) }?,
-        move |v| v.drop_with(scratch),
-    );
+    let mut tmp = LinearGuard::new(with alloc = scratch { cap::Vec::<[f64; 3]>::try_with_capacity(n) }?, move |v| {
+        v.drop_with(scratch)
+    });
     for pixel in hdr.iter_mut() {
         *pixel = pixel.map(radiance);
         with alloc = scratch { tmp.try_push(*pixel) }.map_err(|r| r.why)?;
     }
 
-    let short = || AllocFailure::CapacityOverflow {
-        what: "incomplete denoise row",
-        len: n,
-        additional: w,
-    };
+    let short = || AllocFailure::CapacityOverflow { what: "incomplete denoise row", len: n, additional: w };
 
     // Pass 0: Optional conservative 3×3 neighborhood firefly suppressor (only clamps isolated
     // non-emissive specular spikes > 4x the local 3×3 average!).
@@ -188,11 +179,9 @@ pub fn denoise_atrous(
         let inv_sig_l = 1.0 / sig_l;
         let hdr_ro: &[[f64; 3]] = &*hdr;
 
-        for (y, ((out_row, g_row), hdr_row)) in core::iter::zip(
-            core::iter::zip(tmp.chunks_exact_mut(w), gbuf.chunks_exact(w)),
-            hdr_ro.chunks_exact(w),
-        )
-        .enumerate()
+        for (y, ((out_row, g_row), hdr_row)) in
+            core::iter::zip(core::iter::zip(tmp.chunks_exact_mut(w), gbuf.chunks_exact(w)), hdr_ro.chunks_exact(w))
+                .enumerate()
         {
             let mut q_rows = [(g_row, hdr_row, 0.0, 0isize); 5];
             for (slot, (wy, ky)) in core::iter::zip(&mut q_rows, core::iter::zip(B3_KERNEL, -2isize..=2)) {
@@ -291,9 +280,7 @@ mod tests {
         let w = 5u32;
         let ht = 5u32;
         let mut hdr = [[0.2; 3]; 25];
-        let mut gbuf = [GBufferPixel {
-            albedo: [0.5; 3], normal: [0.0, 0.0, 1.0], depth: 2.0, preserve: 0.0,
-        }; 25];
+        let mut gbuf = [GBufferPixel { albedo: [0.5; 3], normal: [0.0, 0.0, 1.0], depth: 2.0, preserve: 0.0 }; 25];
         // Isolated firefly at center (2, 2) and sky pixel at (0, 0).
         hdr[12] = [20.0, 20.0, 20.0];
         hdr[0] = [5.0, 6.0, 7.0];

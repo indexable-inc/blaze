@@ -7,8 +7,8 @@
 //! `blaze-html` for direct GPU rendering.
 
 use blaze_html::{
-    ColorScheme, HtmlLimits, InlineStyle, RenderBlock, RenderSpan, RenderTable, TextAlign,
-    decode_entities, render_html, safe_href,
+    ColorScheme, HtmlLimits, InlineStyle, RenderBlock, RenderSpan, RenderTable, TextAlign, decode_entities,
+    render_html, safe_href,
 };
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Refused};
@@ -74,43 +74,15 @@ impl MdAlertKind {
 #[blaze::linear]
 #[derive(PartialEq, Eq)]
 pub enum MdBlock {
-    Heading {
-        level: u8,
-        align: TextAlign,
-        spans: Vec<MdSpan>,
-    },
-    Paragraph {
-        align: TextAlign,
-        spans: Vec<MdSpan>,
-    },
-    Image {
-        src: String,
-        alt: String,
-        width: Option<u32>,
-        height: Option<u32>,
-        align: TextAlign,
-    },
-    Bullet {
-        indent: u8,
-        marker: String,
-        spans: Vec<MdSpan>,
-    },
-    Quote {
-        spans: Vec<MdSpan>,
-    },
-    Alert {
-        kind: MdAlertKind,
-        spans: Vec<MdSpan>,
-    },
-    CodeFence {
-        lang: String,
-        lines: Vec<CodeLine>,
-    },
+    Heading { level: u8, align: TextAlign, spans: Vec<MdSpan> },
+    Paragraph { align: TextAlign, spans: Vec<MdSpan> },
+    Image { src: String, alt: String, width: Option<u32>, height: Option<u32>, align: TextAlign },
+    Bullet { indent: u8, marker: String, spans: Vec<MdSpan> },
+    Quote { spans: Vec<MdSpan> },
+    Alert { kind: MdAlertKind, spans: Vec<MdSpan> },
+    CodeFence { lang: String, lines: Vec<CodeLine> },
     Table(MdTable),
-    Details {
-        summary: Vec<MdSpan>,
-        open: bool,
-    },
+    Details { summary: Vec<MdSpan>, open: bool },
     Rule,
     Blank,
 }
@@ -181,8 +153,7 @@ pub fn parse_html_document(
 /// Parse up to `max_blocks` rendered Markdown + embedded HTML blocks from `src` into `alloc`.
 /// Allocation errors carry the complete prefix, as in [`parse_markdown_with_scheme`].
 pub fn parse_markdown(src: &str, max_blocks: usize) -> Result<Vec<MdBlock>, Refused<Vec<MdBlock>>>
-    using alloc: Alloc<'_>
-{
+using alloc: Alloc<'_> {
     parse_markdown_with_scheme(src, ColorScheme::Dark, max_blocks)
 }
 
@@ -294,9 +265,7 @@ fn parse_blocks(
                 idx = idx.saturating_add(1);
                 first = false;
                 // Void/self-closing single-line tags (`<img ...>`, `<hr>`) or balanced block end immediately.
-                if is_void_block_tag(open_tag)
-                    || (depth <= 0 && find_closing_tag(lt, open_tag).is_some())
-                {
+                if is_void_block_tag(open_tag) || (depth <= 0 && find_closing_tag(lt, open_tag).is_some()) {
                     break;
                 }
             }
@@ -315,20 +284,16 @@ fn parse_blocks(
 
         // 4. ATX Heading (`#`..`######`)
         let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-        if (1..=6).contains(&hashes)
-            && trimmed.as_bytes().get(hashes) == Some(&b' ')
-        {
-            let content = trimmed
-                .get(hashes.saturating_add(1)..)
-                .unwrap_or("")
-                .trim()
-                .trim_end_matches('#')
-                .trim();
-            append_owned(blocks, MdBlock::Heading {
-                level: u8::try_from(hashes).unwrap_or(1),
-                align: TextAlign::Left,
-                spans: parse_inline(content)?,
-            })?;
+        if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+            let content = trimmed.get(hashes.saturating_add(1)..).unwrap_or("").trim().trim_end_matches('#').trim();
+            append_owned(
+                blocks,
+                MdBlock::Heading {
+                    level: u8::try_from(hashes).unwrap_or(1),
+                    align: TextAlign::Left,
+                    spans: parse_inline(content)?,
+                },
+            )?;
             idx = idx.saturating_add(1);
             continue;
         }
@@ -360,13 +325,16 @@ fn parse_blocks(
             let url = if preview_destination(img_src) { img_src } else { "#" };
             let src = LinearGuard::new(String::try_from_str(url)?, |s| s.drop_with(alloc));
             let alt = String::try_from_str(alt)?;
-            append_owned(blocks, MdBlock::Image {
-                src: LinearGuard::dismiss(src),
-                alt,
-                width: None,
-                height: None,
-                align: TextAlign::Left,
-            })?;
+            append_owned(
+                blocks,
+                MdBlock::Image {
+                    src: LinearGuard::dismiss(src),
+                    alt,
+                    width: None,
+                    height: None,
+                    align: TextAlign::Left,
+                },
+            )?;
             idx = idx.saturating_add(1);
             continue;
         }
@@ -408,21 +376,18 @@ fn parse_blocks(
 
         // 8. Unordered bullet (`- `, `* `, `+ `) and GFM task list checkboxes (`- [x] `, `- [ ] `)
         let leading_spaces = raw.bytes().take_while(|&b| b == b' ').count();
-        if let Some(rest) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-            .or_else(|| trimmed.strip_prefix("+ "))
+        if let Some(rest) =
+            trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")).or_else(|| trimmed.strip_prefix("+ "))
         {
             let rest_t = rest.trim_start();
-            let (marker_str, initial_text) = if let Some(after) =
-                rest_t.strip_prefix("[x] ").or_else(|| rest_t.strip_prefix("[X] "))
-            {
-                ("☑", after.trim())
-            } else if let Some(after) = rest_t.strip_prefix("[ ] ") {
-                ("☐", after.trim())
-            } else {
-                ("•", rest_t.trim())
-            };
+            let (marker_str, initial_text) =
+                if let Some(after) = rest_t.strip_prefix("[x] ").or_else(|| rest_t.strip_prefix("[X] ")) {
+                    ("☑", after.trim())
+                } else if let Some(after) = rest_t.strip_prefix("[ ] ") {
+                    ("☐", after.trim())
+                } else {
+                    ("•", rest_t.trim())
+                };
             let mut body = LinearGuard::new(String::try_from_str(initial_text)?, |s| s.drop_with(alloc));
             idx = idx.saturating_add(1);
             while idx < total {
@@ -447,10 +412,7 @@ fn parse_blocks(
 
         // 9. Ordered list (`1. `, `2. `) with wrapped continuation lines
         let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0
-            && digits <= 3
-            && trimmed.get(digits..).map_or(false, |r| r.starts_with(". "))
-        {
+        if digits > 0 && digits <= 3 && trimmed.get(digits..).map_or(false, |r| r.starts_with(". ")) {
             let marker = trimmed.get(..=digits).unwrap_or("1.");
             let rest = trimmed.get(digits.saturating_add(2)..).unwrap_or("").trim();
             let mut body = LinearGuard::new(String::try_from_str(rest)?, |s| s.drop_with(alloc));
@@ -482,7 +444,8 @@ fn parse_blocks(
                 break;
             }
             // Don't swallow a GFM pipe table starting on the next line.
-            if let Some((header_cells, alignments)) = table_header(nxt, raw_lines.get(idx.saturating_add(1)).copied())? {
+            if let Some((header_cells, alignments)) = table_header(nxt, raw_lines.get(idx.saturating_add(1)).copied())?
+            {
                 header_cells.free();
                 alignments.free();
                 break;
@@ -581,11 +544,7 @@ fn reverse_owners<T>(#[blaze::consumes] mut items: &mut [T]) {
     }
 }
 
-fn push_code_fence(
-    out: &mut Vec<MdBlock>,
-    label: &str,
-    code: &str,
-) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+fn push_code_fence(out: &mut Vec<MdBlock>, label: &str, code: &str) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     let lang = LinearGuard::new(String::try_from_str(label)?, |s| s.drop_with(alloc));
     let lines = match highlight_code(code, label, 48) {
         Ok(lines) => lines,
@@ -613,9 +572,7 @@ fn lower_html_blocks(
             RenderBlock::Heading { level, align, spans } => {
                 MdBlock::Heading { level, align, spans: lower_spans(spans)? }
             }
-            RenderBlock::Paragraph { align, spans } => {
-                MdBlock::Paragraph { align, spans: lower_spans(spans)? }
-            }
+            RenderBlock::Paragraph { align, spans } => MdBlock::Paragraph { align, spans: lower_spans(spans)? },
             RenderBlock::Image { src, alt, width, height, align } => {
                 let alt = LinearGuard::new(alt, |s| s.drop_with(alloc));
                 let src = if preview_destination(src.as_str()) {
@@ -631,21 +588,15 @@ fn lower_html_blocks(
                 let spans = lower_spans(spans)?;
                 MdBlock::Bullet { indent, marker: LinearGuard::dismiss(marker), spans }
             }
-            RenderBlock::Quote { spans } => {
-                MdBlock::Quote { spans: lower_spans(spans)? }
-            }
+            RenderBlock::Quote { spans } => MdBlock::Quote { spans: lower_spans(spans)? },
             RenderBlock::CodeFence { lang, code } => {
                 let lang = LinearGuard::new(lang, |s| s.drop_with(alloc));
                 let code = LinearGuard::new(code, |s| s.drop_with(alloc));
                 push_code_fence(out, normalize_code_lang(lang.as_str()), code.as_str())?;
                 continue;
             }
-            RenderBlock::Table(tbl) => {
-                MdBlock::Table(lower_table(tbl)?)
-            }
-            RenderBlock::Details { summary, open } => {
-                MdBlock::Details { summary: lower_spans(summary)?, open }
-            }
+            RenderBlock::Table(tbl) => MdBlock::Table(lower_table(tbl)?),
+            RenderBlock::Details { summary, open } => MdBlock::Details { summary: lower_spans(summary)?, open },
             RenderBlock::Rule => MdBlock::Rule,
             RenderBlock::Blank => MdBlock::Blank,
         };
@@ -676,9 +627,7 @@ fn lower_style(s: InlineStyle) -> MdStyle {
 
 // Draining from the back keeps the unprocessed prefix under its original
 // guard. Reverse the completed output once to restore document order.
-fn lower_spans(
-    #[blaze::consumes] raw: Vec<RenderSpan>,
-) -> Result<Vec<MdSpan>, AllocFailure> using alloc: Alloc<'_> {
+fn lower_spans(#[blaze::consumes] raw: Vec<RenderSpan>) -> Result<Vec<MdSpan>, AllocFailure> using alloc: Alloc<'_> {
     let mut raw = LinearGuard::new(raw, |v| v.drop_with_alloc_elems(alloc));
     let mut out = LinearGuard::new(Vec::<MdSpan>::new(), |v| v.drop_with_alloc_elems(alloc));
     out.try_reserve(raw.len())?;
@@ -696,9 +645,8 @@ fn lower_spans(
     Ok(LinearGuard::dismiss(out))
 }
 
-fn lower_cells(
-    #[blaze::consumes] cells: Vec<Vec<RenderSpan>>,
-) -> Result<Vec<Vec<MdSpan>>, AllocFailure> using alloc: Alloc<'_> {
+fn lower_cells(#[blaze::consumes] cells: Vec<Vec<RenderSpan>>) -> Result<Vec<Vec<MdSpan>>, AllocFailure>
+using alloc: Alloc<'_> {
     let mut cells = LinearGuard::new(cells, |v| {
         v.drop_with_fn(alloc, |cell| cell.drop_with_alloc_elems(alloc));
     });
@@ -716,16 +664,11 @@ fn lower_cells(
     Ok(LinearGuard::dismiss(row))
 }
 
-fn lower_table(#[blaze::consumes] raw: RenderTable) -> Result<MdTable, AllocFailure>
-    using alloc: Alloc<'_>
-{
+fn lower_table(#[blaze::consumes] raw: RenderTable) -> Result<MdTable, AllocFailure> using alloc: Alloc<'_> {
     let mut raw = LinearGuard::new(raw, |t| t.drop_with(alloc));
     let headers = lower_cells(blaze_own::replace_linear(&mut raw.headers, Vec::new()))?;
     let alignments = blaze_own::replace_linear(&mut raw.alignments, Vec::new());
-    let mut table = LinearGuard::new(
-        MdTable { headers, alignments, rows: Vec::new() },
-        |t| t.drop_with(alloc),
-    );
+    let mut table = LinearGuard::new(MdTable { headers, alignments, rows: Vec::new() }, |t| t.drop_with(alloc));
     table.rows.try_reserve(raw.rows.len())?;
     while let Some(row) = raw.rows.pop() {
         table.push_row(lower_cells(row)?)?;
@@ -735,10 +678,8 @@ fn lower_table(#[blaze::consumes] raw: RenderTable) -> Result<MdTable, AllocFail
 }
 
 impl MdTable {
-    fn push_row(
-        &mut self,
-        #[blaze::consumes] row: Vec<Vec<MdSpan>>,
-    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    fn push_row(&mut self, #[blaze::consumes] row: Vec<Vec<MdSpan>>) -> Result<(), AllocFailure> using alloc: Alloc<'_>
+    {
         if let Err(Refused { value, why }) = self.rows.try_push(row) {
             value.drop_with_fn(alloc, |cell| cell.drop_with_alloc_elems(alloc));
             return Err(why);
@@ -768,10 +709,7 @@ fn starts_html_block(trimmed: &str) -> Option<&'static str> {
         return None;
     }
     let after = trimmed.get(1..)?;
-    let name_len = after
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
-        .count();
+    let name_len = after.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'-').count();
     if name_len == 0 {
         return None;
     }
@@ -781,9 +719,8 @@ fn starts_html_block(trimmed: &str) -> Option<&'static str> {
     }
     let name = after.get(..name_len)?;
     const BLOCK_TAGS: [&str; 26] = [
-        "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "picture", "img", "table", "thead",
-        "tbody", "tr", "ul", "ol", "li", "blockquote", "pre", "details", "summary", "hr",
-        "center", "figure", "section", "article",
+        "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "picture", "img", "table", "thead", "tbody", "tr", "ul", "ol",
+        "li", "blockquote", "pre", "details", "summary", "hr", "center", "figure", "section", "article",
     ];
     for &bt in &BLOCK_TAGS {
         if name.eq_ignore_ascii_case(bt) {
@@ -819,10 +756,7 @@ fn tag_balance_delta(line: &str, tag: &str) -> i32 {
                 let ns = i.saturating_add(2);
                 let ne = ns.saturating_add(tlen);
                 if line.get(ns..ne).map_or(false, |s| s.eq_ignore_ascii_case(tag))
-                    && bytes
-                        .get(ne)
-                        .copied()
-                        .map_or(false, |b| b == b'>' || b.is_ascii_whitespace())
+                    && bytes.get(ne).copied().map_or(false, |b| b == b'>' || b.is_ascii_whitespace())
                 {
                     delta = delta.saturating_sub(1);
                 }
@@ -830,10 +764,7 @@ fn tag_balance_delta(line: &str, tag: &str) -> i32 {
                 let ns = i.saturating_add(1);
                 let ne = ns.saturating_add(tlen);
                 if line.get(ns..ne).map_or(false, |s| s.eq_ignore_ascii_case(tag))
-                    && bytes
-                        .get(ne)
-                        .copied()
-                        .map_or(false, |b| b == b'>' || b == b'/' || b.is_ascii_whitespace())
+                    && bytes.get(ne).copied().map_or(false, |b| b == b'>' || b == b'/' || b.is_ascii_whitespace())
                 {
                     // Check if self-closing `/>` before next `>`
                     let self_close = next_tag_end(line, ne, &mut tag_end)
@@ -889,9 +820,13 @@ fn parse_standalone_md_image(trimmed: &str) -> Option<(&str, &str)> {
     // A quoted Markdown title is separate from the destination. Don't silently
     // truncate an ambiguous destination at its first whitespace character.
     let src = match url_part.split_once(' ') {
-        Some((url, title)) if title.len() >= 2
-            && ((title.starts_with('"') && title.ends_with('"'))
-                || (title.starts_with('\'') && title.ends_with('\''))) => url,
+        Some((url, title))
+            if title.len() >= 2
+                && ((title.starts_with('"') && title.ends_with('"'))
+                    || (title.starts_with('\'') && title.ends_with('\''))) =>
+        {
+            url
+        }
         Some(_) | None => url_part,
     };
     if src.is_empty() { None } else { Some((alt, src)) }
@@ -930,9 +865,8 @@ fn split_pipe_row<'s>(line: &'s str) -> Result<Vec<&'s str>, AllocFailure> using
     Ok(LinearGuard::dismiss(out))
 }
 
-fn parse_pipe_row(
-    #[blaze::consumes] cells: Vec<&str>,
-) -> Result<Vec<Vec<MdSpan>>, AllocFailure> using alloc: Alloc<'_> {
+fn parse_pipe_row(#[blaze::consumes] cells: Vec<&str>) -> Result<Vec<Vec<MdSpan>>, AllocFailure> using alloc: Alloc<'_>
+{
     let cells = LinearGuard::new(cells, |v| v.drop_with(alloc));
     let mut row = LinearGuard::new(Vec::<Vec<MdSpan>>::new(), |v| {
         v.drop_with_fn(alloc, |cell| cell.drop_with_alloc_elems(alloc));
@@ -952,10 +886,7 @@ fn parse_pipe_cell(cell: &str) -> Result<Vec<MdSpan>, AllocFailure> using alloc:
         return parse_inline(cell);
     }
     // Decode interior pipes before parsing styles, including inline code.
-    let mut decoded = LinearGuard::new(
-        String::try_with_capacity(cell.len().min(4096))?,
-        |s| s.drop_with(alloc),
-    );
+    let mut decoded = LinearGuard::new(String::try_with_capacity(cell.len().min(4096))?, |s| s.drop_with(alloc));
     let mut rest = cell;
     while let Some((before, after)) = rest.split_once('|') {
         let prefix = before.trim_end_matches('\\');
@@ -984,10 +915,8 @@ fn table_header<'s>(
     if cells.is_empty() {
         return Ok(None);
     }
-    let mut aligns = LinearGuard::new(
-        Vec::<TextAlign>::try_with_capacity(cells.len().min(256))?,
-        |v| v.drop_with(alloc),
-    );
+    let mut aligns =
+        LinearGuard::new(Vec::<TextAlign>::try_with_capacity(cells.len().min(256))?, |v| v.drop_with(alloc));
     for &c in cells.iter() {
         if c.is_empty() {
             return Ok(None);
@@ -1018,9 +947,7 @@ fn table_header<'s>(
 // already decoded attributes, while Markdown destinations can still contain
 // entity syntax. Preserve ordinary query separators and fragment identifiers.
 fn preview_destination(url: &str) -> bool {
-    if url.is_empty() || url.len() > 8 * 1024 || safe_href(url) != url
-        || url.chars().any(char::is_whitespace)
-    {
+    if url.is_empty() || url.len() > 8 * 1024 || safe_href(url) != url || url.chars().any(char::is_whitespace) {
         return false;
     }
     let path = url.split(['?', '#']).next().unwrap_or("");
@@ -1034,21 +961,15 @@ fn preview_destination(url: &str) -> bool {
             return false;
         }
         let Ok(byte) = u8::from_str_radix(hex, 16) else { return false };
-        if byte.is_ascii_control() || (offset < path.len()
-            && matches!(byte, b'%' | b'.' | b'/' | b'\\' | b':'))
-        {
+        if byte.is_ascii_control() || (offset < path.len() && matches!(byte, b'%' | b'.' | b'/' | b'\\' | b':')) {
             return false;
         }
     }
     true
 }
 
-fn push_md_span(
-    spans: &mut Vec<MdSpan>,
-    text: &str,
-    style: MdStyle,
-    href: Option<&str>,
-) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+fn push_md_span(spans: &mut Vec<MdSpan>, text: &str, style: MdStyle, href: Option<&str>) -> Result<(), AllocFailure>
+using alloc: Alloc<'_> {
     if text.is_empty() {
         return Ok(());
     }
@@ -1108,8 +1029,7 @@ pub fn parse_inline(text: &str) -> Result<Vec<MdSpan>, AllocFailure> using alloc
         let Some(rest) = text.get(i..) else { break };
         if b == b'<' {
             if let Some(end) = next_tag_end(text, i, &mut tag_end) {
-                if let Some((span_text, style, href, advance)) =
-                    try_parse_inline_html(text, i, end, &mut missing_close)
+                if let Some((span_text, style, href, advance)) = try_parse_inline_html(text, i, end, &mut missing_close)
                 {
                     let body = LinearGuard::new(decode_entities(span_text)?, |s| s.drop_with(alloc));
                     let link = match href {
@@ -1176,10 +1096,7 @@ pub fn parse_inline(text: &str) -> Result<Vec<MdSpan>, AllocFailure> using alloc
             }
         }
 
-        let ch_len = text
-            .get(i..)
-            .and_then(|s| s.chars().next())
-            .map_or(1, char::len_utf8);
+        let ch_len = text.get(i..).and_then(|s| s.chars().next()).map_or(1, char::len_utf8);
         let piece = text.get(i..i.saturating_add(ch_len)).unwrap_or("");
         push_md_span(&mut out, piece, MdStyle::Plain, None)?;
         i = i.saturating_add(ch_len);
@@ -1199,10 +1116,7 @@ fn try_parse_inline_html<'s>(
     }
     let gt = end.checked_sub(at)?;
     let open_inner = rest.get(1..gt)?.trim_start();
-    let tag_len = open_inner
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric())
-        .count();
+    let tag_len = open_inner.bytes().take_while(|b| b.is_ascii_alphanumeric()).count();
     if tag_len == 0 {
         return None;
     }
@@ -1223,17 +1137,9 @@ fn try_parse_inline_html<'s>(
         return None;
     };
     let body = after_open.get(..close_pos)?;
-    let total_advance = gt
-        .saturating_add(1)
-        .saturating_add(close_pos)
-        .saturating_add(close_end_rel)
-        .saturating_add(1);
+    let total_advance = gt.saturating_add(1).saturating_add(close_pos).saturating_add(close_end_rel).saturating_add(1);
 
-    let href = if style == MdStyle::Link {
-        extract_href(open_inner)
-    } else {
-        None
-    };
+    let href = if style == MdStyle::Link { extract_href(open_inner) } else { None };
     Some((body, style, href, total_advance))
 }
 
@@ -1243,16 +1149,11 @@ fn find_closing_tag(s: &str, tag: &str) -> Option<usize> {
     let tlen = tag.len();
     let mut i = 0usize;
     while i < len {
-        if bytes.get(i).copied() == Some(b'<')
-            && bytes.get(i.saturating_add(1)).copied() == Some(b'/')
-        {
+        if bytes.get(i).copied() == Some(b'<') && bytes.get(i.saturating_add(1)).copied() == Some(b'/') {
             let ns = i.saturating_add(2);
             let ne = ns.saturating_add(tlen);
             if s.get(ns..ne).map_or(false, |w| w.eq_ignore_ascii_case(tag))
-                && bytes
-                    .get(ne)
-                    .copied()
-                    .map_or(false, |b| b == b'>' || b.is_ascii_whitespace())
+                && bytes.get(ne).copied().map_or(false, |b| b == b'>' || b.is_ascii_whitespace())
             {
                 return Some(i);
             }
@@ -1308,12 +1209,7 @@ fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
         let mut ok = true;
         let mut j = 0usize;
         while j < n.len() {
-            if !h
-                .get(i.saturating_add(j))
-                .copied()
-                .unwrap_or(0)
-                .eq_ignore_ascii_case(&n.get(j).copied().unwrap_or(0))
-            {
+            if !h.get(i.saturating_add(j)).copied().unwrap_or(0).eq_ignore_ascii_case(&n.get(j).copied().unwrap_or(0)) {
                 ok = false;
                 break;
             }

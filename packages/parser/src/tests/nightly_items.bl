@@ -78,8 +78,7 @@ fn unclosed_delimiter_stacks_report_the_innermost_missing_closer_once() {
     ] {
         let text = format!("{prefix}{}{leaf}", opener.repeat(150_001));
         let errors = super::parse_errors_only(crate::TopEntryPoint::SourceFile, &text);
-        let closers: Vec<_> = errors.iter().map(String::as_str)
-            .filter(|e| e.starts_with("expected R_")).collect();
+        let closers: Vec<_> = errors.iter().map(String::as_str).filter(|e| e.starts_with("expected R_")).collect();
         assert_eq!(closers, ["expected R_PAREN"], "{prefix}");
     }
 }

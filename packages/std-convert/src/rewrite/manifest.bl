@@ -1,6 +1,12 @@
 //! Cargo dependency retention and lossless manifest updates.
 
-use alloc::{borrow::ToOwned, collections::{BTreeMap, BTreeSet}, format, string::String, vec::Vec};
+use alloc::{
+    borrow::ToOwned,
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::String,
+    vec::Vec,
+};
 
 use blaze_own::Alloc;
 use blaze_toml::{Document, Item, Limits, Origin};
@@ -39,7 +45,8 @@ fn protected_in(root: Item<'_, '_, '_>, section: &str) -> BTreeSet<String> {
     if let Some(deps) = root.get(section) {
         for item in deps.children() {
             let package = item.get("package").and_then(|p| p.as_str()).unwrap_or(item.key());
-            if package != item.key() || feature_deps.contains(item.key())
+            if package != item.key()
+                || feature_deps.contains(item.key())
                 || item.get("workspace").and_then(|p| p.as_bool()) == Some(true)
                 || item.get("optional").and_then(|p| p.as_bool()) == Some(true)
             {
@@ -126,33 +133,34 @@ pub fn rewrite_manifest(
     };
 
     for (package, requested) in dependencies {
-        if requested.is_empty() { continue; }
+        if requested.is_empty() {
+            continue;
+        }
         let Ok(features) = Document::with_parsed(&current, Limits::CARGO, alloc, |doc| {
-            doc.root().get("dependencies")
-                .and_then(|table| table.get(package))
-                .map(|dep| {
-                    let mut present = BTreeSet::new();
-                    let array = dep.get("features").map(|items| {
-                        for item in items.children() {
-                            if let Some(name) = item.as_str() {
-                                present.insert(name.to_owned());
-                            }
+            doc.root().get("dependencies").and_then(|table| table.get(package)).map(|dep| {
+                let mut present = BTreeSet::new();
+                let array = dep.get("features").map(|items| {
+                    for item in items.children() {
+                        if let Some(name) = item.as_str() {
+                            present.insert(name.to_owned());
                         }
-                        let valid = items.is_array() && items.origin() == blaze_toml::Origin::Value
-                            && items.children().all(|item| item.as_str().is_some());
-                        (valid, items.span(), items.is_empty())
-                    });
-                    let in_inline = dep.parent().is_some_and(|p| p.origin() == Origin::Inline);
-                    (dep.origin(), dep.span(), dep.is_empty(), in_inline, array, present)
-                })
-        }) else { return src.to_owned() };
+                    }
+                    let valid = items.is_array()
+                        && items.origin() == blaze_toml::Origin::Value
+                        && items.children().all(|item| item.as_str().is_some());
+                    (valid, items.span(), items.is_empty())
+                });
+                let in_inline = dep.parent().is_some_and(|p| p.origin() == Origin::Inline);
+                (dep.origin(), dep.span(), dep.is_empty(), in_inline, array, present)
+            })
+        }) else {
+            return src.to_owned()
+        };
         // Add only missing features, retaining comments and the spelling of
         // existing entries. Subtables can precede their parent's header.
         if let Some((kind, range, empty, in_inline, array, present)) = features {
-            let missing: Vec<String> = requested.iter().map(String::as_str)
-                .filter(|name| !present.contains(*name))
-                .map(toml_string)
-                .collect();
+            let missing: Vec<String> =
+                requested.iter().map(String::as_str).filter(|name| !present.contains(*name)).map(toml_string).collect();
             if !missing.is_empty() {
                 let values = missing.join(", ");
                 if let Some((valid, span, empty)) = array {
@@ -200,7 +208,9 @@ pub fn rewrite_manifest(
     }
 
     let Ok((origin, span, keys, has_c)) = Document::with_parsed(&current, Limits::CARGO, alloc, |doc| {
-        let has_c = doc.root().get("package")
+        let has_c = doc
+            .root()
+            .get("package")
             .and_then(|item| item.get("metadata"))
             .and_then(|item| item.get("blaze"))
             .and_then(|item| item.get("c"))
@@ -217,7 +227,9 @@ pub fn rewrite_manifest(
     let had_entries = !keys.is_empty();
     let mut additions = Vec::new();
     for (extra, requested) in dependencies {
-        if keys.contains(extra) { continue; }
+        if keys.contains(extra) {
+            continue;
+        }
         let mut spec = "workspace = true".to_owned();
         if !requested.is_empty() {
             let features: Vec<String> = requested.iter().map(|name| toml_string(name)).collect();
@@ -391,7 +403,9 @@ fn set_package_edition(src: &str, package: Item<'_, '_, '_>, edits: &mut Vec<Spa
                 // A dotted table's own span covers only its first key.
                 let end = if edition.origin() == Origin::Dotted { workspace.span().end } else { edition.span().end };
                 edits.push(SpanEdit {
-                    start: edition.key_span().start, end, replacement: format!("edition = {EDITION}"),
+                    start: edition.key_span().start,
+                    end,
+                    replacement: format!("edition = {EDITION}"),
                 });
                 return Some(());
             }

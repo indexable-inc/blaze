@@ -23,11 +23,7 @@ fn landing(round: u32, index: u32) -> i32 {
 }
 
 fn score(mask: u32, round: u32, index: u32, phase: f64, boat: i32) -> u32 {
-    if index < COUNT && phase >= REACH && (boat - landing(round, index)).abs() <= 60 {
-        mask | 1 << index
-    } else {
-        mask
-    }
+    if index < COUNT && phase >= REACH && (boat - landing(round, index)).abs() <= 60 { mask | 1 << index } else { mask }
 }
 
 /// Draw the inner SVG in a 960 by 400 view. Time starts at zero for each new round.
@@ -46,7 +42,15 @@ pub fn draw(out: &mut impl core::fmt::Write, t: f64, x: f64, _y: f64, round: u32
     Ok(())
 }
 
-fn paint(out: &mut impl core::fmt::Write, turns: f64, index: u32, phase: f64, round: u32, boat: i32, mask: u32) -> core::fmt::Result {
+fn paint(
+    out: &mut impl core::fmt::Write,
+    turns: f64,
+    index: u32,
+    phase: f64,
+    round: u32,
+    boat: i32,
+    mask: u32,
+) -> core::fmt::Result {
     out.write_str(r##"<defs>
 <linearGradient id="catch-sky" x2="0" y2="1"><stop stop-color="#0a1530"/><stop offset="1" stop-color="#426485"/></linearGradient>
 <linearGradient id="catch-sea" x2="0" y2="1"><stop stop-color="#245a78"/><stop offset="1" stop-color="#0a223d"/></linearGradient>
@@ -65,15 +69,26 @@ fn paint(out: &mut impl core::fmt::Write, turns: f64, index: u32, phase: f64, ro
 <path stroke="#ffe7ae" opacity=".52" stroke-width="3" d="M785 290h42m-55 8h46m-33 8h64m-71 8h30m-13 10h41m-72 14h46m-13 15h47m-70 21h32"/>
 "##)?;
     let caught = mask.count_ones();
-    write!(out, r##"<g fill="#f4f6ed" font-size="23" font-family="monospace"><text x="26" y="39">NIGHT CATCH</text><text x="934" y="39" text-anchor="end">{caught} CAUGHT</text>"##)?;
+    write!(
+        out,
+        r##"<g fill="#f4f6ed" font-size="23" font-family="monospace"><text x="26" y="39">NIGHT CATCH</text><text x="934" y="39" text-anchor="end">{caught} CAUGHT</text>"##
+    )?;
     for i in 0..COUNT {
-        let color = if mask & (1 << i) != 0 { "#ffd183" } else if i < index { "#6592a7" } else { "none" };
+        let color = if mask & (1 << i) != 0 {
+            "#ffd183"
+        } else if i < index {
+            "#6592a7"
+        } else {
+            "none"
+        };
         let left = 375 + i * 27;
         write!(out, r##"<circle cx="{left}" cy="30" r="7" stroke="#a7cdde" stroke-width="2" fill="{color}"/>"##)?;
     }
     let bob = (math::sin(turns * 9.0) * 3.0) as i32;
     let deck = 310 + bob;
-    write!(out, r##"<g transform="translate({boat} {deck})">
+    write!(
+        out,
+        r##"<g transform="translate({boat} {deck})">
 <ellipse cy="40" rx="75" ry="6" fill="#071931" opacity=".55"/>
 <path fill="#ff7732" d="M-68 0H68L46 29H-44Z"/>
 <path fill="#f7ebd5" d="M-68 0H68L62 8H-62Z"/>
@@ -83,24 +98,31 @@ fn paint(out: &mut impl core::fmt::Write, turns: f64, index: u32, phase: f64, ro
 <path stroke="#f7ebd5" stroke-width="3" d="M-12-24V-46M-32-25H15M-47-12H-32M-46-12V0"/>
 <path fill="#ff7732" d="M-13-46l-17 5 17 6Z"/>
 <path stroke="#a3dce6" stroke-width="3" d="M-82 27h24m10 4h25m45 0h29m6-4h22"/>
-</g>"##)?;
+</g>"##
+    )?;
     if index < COUNT {
         let at = landing(round, index);
         if mask & (1 << index) != 0 {
             write!(out, r##"<text x="{boat}" y="240" fill="#ffdb86" text-anchor="middle" font-size="30">+1</text>"##)?;
         } else {
             let height = 78 + (phase * 252.0) as i32;
-            write!(out, r##"<g transform="translate({at} {height})">
+            write!(
+                out,
+                r##"<g transform="translate({at} {height})">
 <circle r="53" fill="url(#catch-light)"/>
 <path d="M-23-24L0 0 23-24M0-24V0" stroke="#f5dbb5" fill="none" stroke-width="2"/>
 <path fill="#ff7432" d="M-25-23a25 22 0 0 1 50 0Z"/>
 <path fill="#fff4e1" d="M-8-23Q0-66 8-23Z"/>
 <circle r="9" fill="#ff7637" stroke="#fff2c2" stroke-width="3"/>
-</g>"##)?;
+</g>"##
+            )?;
         }
     } else {
         let result = if caught >= GOAL { "Signal received" } else { "Signal lost" };
-        write!(out, r##"<rect x="286" y="127" width="388" height="86" rx="8" fill="#0a1731"/><text x="480" y="181" text-anchor="middle" font-size="32">{result}</text>"##)?;
+        write!(
+            out,
+            r##"<rect x="286" y="127" width="388" height="86" rx="8" fill="#0a1731"/><text x="480" y="181" text-anchor="middle" font-size="32">{result}</text>"##
+        )?;
     }
     out.write_str("</g>")
 }

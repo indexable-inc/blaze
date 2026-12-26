@@ -27,12 +27,12 @@ use core::fmt;
 use blaze_int::Int as _;
 
 use crate::block_fs::BlockFs;
+use crate::{
+    DirEntry, FileKind, FileMeta, FileSystem, FsError, MemFs, OverlayFs, ReadOnlyFileSystem, ReadOnlyFs, VfsPath,
+    VfsPathBuf,
+};
 use blaze_digest::Blake3;
 use blaze_storage::{BlockDriver, SnapId, TimeTravelError, TimeTravelVolume};
-use crate::{
-    DirEntry, FileKind, FileMeta, FileSystem, FsError, MemFs, OverlayFs, ReadOnlyFileSystem,
-    ReadOnlyFs, VfsPath, VfsPathBuf,
-};
 
 // ============================================================================
 // Shared Deterministic Path / Inode Helpers
@@ -112,15 +112,14 @@ impl From<TimeTravelError> for FsError {
             | TimeTravelError::CorruptDelta { .. } => {
                 FsError::Corrupt("time-travel volume metadata or block integrity error")
             }
-            TimeTravelError::SnapshotNotFound { .. }
-            | TimeTravelError::SnapshotAtTimeNotFound { .. } => FsError::NotFound,
+            TimeTravelError::SnapshotNotFound { .. } | TimeTravelError::SnapshotAtTimeNotFound { .. } => {
+                FsError::NotFound
+            }
             TimeTravelError::LabelTooLong { .. } => {
                 FsError::InvalidOperation("time-travel snapshot label exceeds maximum length")
             }
             TimeTravelError::ReadOnly | TimeTravelError::RetentionLocked { .. } => FsError::ReadOnly,
-            TimeTravelError::InvalidArg { .. } => {
-                FsError::InvalidOperation("invalid time-travel volume argument")
-            }
+            TimeTravelError::InvalidArg { .. } => FsError::InvalidOperation("invalid time-travel volume argument"),
             TimeTravelError::SimulatedCrash => {
                 FsError::Io(String::from("simulated power-loss crash during checkpoint"))
             }
@@ -253,10 +252,7 @@ impl<'a> SyntheticFs<'a> {
     pub fn register_bytes(&mut self, path: VfsPath<'_>, bytes: Vec<u8>) -> Result<(), FsError> {
         self.validate_registration_path(path)?;
         let ino = self.alloc_ino();
-        self.entries.insert(
-            path.to_owned_buf(),
-            SyntheticEntry { ino, provider: SyntheticProvider::Static(bytes) },
-        );
+        self.entries.insert(path.to_owned_buf(), SyntheticEntry { ino, provider: SyntheticProvider::Static(bytes) });
         Ok(())
     }
 
@@ -288,23 +284,11 @@ impl<'a> SyntheticFs<'a> {
 impl ReadOnlyFileSystem for SyntheticFs<'_> {
     fn stat(&self, path: VfsPath<'_>) -> Result<FileMeta, FsError> {
         if path.is_root() {
-            return Ok(FileMeta {
-                kind: FileKind::Dir,
-                size: 0,
-                created_ns: 0,
-                modified_ns: 0,
-                ino: Self::ROOT_INO,
-            });
+            return Ok(FileMeta { kind: FileKind::Dir, size: 0, created_ns: 0, modified_ns: 0, ino: Self::ROOT_INO });
         }
         if let Some(entry) = self.entries.get(&path.to_owned_buf()) {
             let size = Self::entry_size(path, entry)?;
-            return Ok(FileMeta {
-                kind: FileKind::File,
-                size,
-                created_ns: 0,
-                modified_ns: 0,
-                ino: entry.ino,
-            });
+            return Ok(FileMeta { kind: FileKind::File, size, created_ns: 0, modified_ns: 0, ino: entry.ino });
         }
         if self.has_file_ancestor(path) {
             return Err(FsError::NotADirectory);
@@ -500,11 +484,7 @@ impl<'a> MountTable<'a> {
     /// Mounts a read-write filesystem backend at validated `prefix`.
     ///
     /// Fails with [`FsError::AlreadyExists`] if a backend is already mounted at `prefix`.
-    pub fn mount_rw(
-        &mut self,
-        prefix: VfsPath<'_>,
-        fs: &'a mut dyn FileSystem,
-    ) -> Result<(), FsError> {
+    pub fn mount_rw(&mut self, prefix: VfsPath<'_>, fs: &'a mut dyn FileSystem) -> Result<(), FsError> {
         let key = prefix.to_owned_buf();
         if self.mounts.contains_key(&key) {
             return Err(FsError::AlreadyExists);
@@ -516,11 +496,7 @@ impl<'a> MountTable<'a> {
     /// Mounts a read-only filesystem backend at validated `prefix`.
     ///
     /// Fails with [`FsError::AlreadyExists`] if a backend is already mounted at `prefix`.
-    pub fn mount_ro(
-        &mut self,
-        prefix: VfsPath<'_>,
-        fs: &'a dyn ReadOnlyFileSystem,
-    ) -> Result<(), FsError> {
+    pub fn mount_ro(&mut self, prefix: VfsPath<'_>, fs: &'a dyn ReadOnlyFileSystem) -> Result<(), FsError> {
         let key = prefix.to_owned_buf();
         if self.mounts.contains_key(&key) {
             return Err(FsError::AlreadyExists);
@@ -531,27 +507,17 @@ impl<'a> MountTable<'a> {
 
     /// Unmounts the backend registered at exact `prefix`.
     pub fn unmount(&mut self, prefix: VfsPath<'_>) -> Result<(), FsError> {
-        if self.mounts.remove(&prefix.to_owned_buf()).is_some() {
-            Ok(())
-        } else {
-            Err(FsError::NotFound)
-        }
+        if self.mounts.remove(&prefix.to_owned_buf()).is_some() { Ok(()) } else { Err(FsError::NotFound) }
     }
 
     /// Lists all active mounts in deterministic lexicographical prefix order.
     #[must_use]
     pub fn mounts(&self) -> Vec<MountInfo> {
-        self.mounts
-            .iter()
-            .map(|(prefix, backend)| MountInfo { prefix: prefix.clone(), mode: backend.mode() })
-            .collect()
+        self.mounts.iter().map(|(prefix, backend)| MountInfo { prefix: prefix.clone(), mode: backend.mode() }).collect()
     }
 
     /// Resolves `path` to `(mount_prefix, relative_path, mode)` using longest-prefix matching.
-    pub fn resolve_mount(
-        &self,
-        path: VfsPath<'_>,
-    ) -> Result<Option<(VfsPath<'_>, VfsPathBuf, MountMode)>, FsError> {
+    pub fn resolve_mount(&self, path: VfsPath<'_>) -> Result<Option<(VfsPath<'_>, VfsPathBuf, MountMode)>, FsError> {
         let Some((prefix, rel, backend)) = self.find_longest_mount(path)? else {
             return Ok(None);
         };
@@ -621,11 +587,7 @@ impl<'a> MountTable<'a> {
             if child_path == *prefix {
                 let (kind, size, ino) = match backend.as_ro().stat(VfsPath::ROOT) {
                     Ok(meta) => (meta.kind, meta.size, meta.ino),
-                    Err(_) => (
-                        FileKind::Dir,
-                        0,
-                        synthetic_ino(SYNTHETIC_DIR_DOMAIN, child_path.as_path()),
-                    ),
+                    Err(_) => (FileKind::Dir, 0, synthetic_ino(SYNTHETIC_DIR_DOMAIN, child_path.as_path())),
                 };
                 entries.insert(String::from(seg), DirEntry { name: String::from(seg), kind, size, ino });
             } else if !entries.contains_key(seg) {
@@ -664,15 +626,13 @@ impl ReadOnlyFileSystem for MountTable<'_> {
                         Ok(meta)
                     }
                 }
-                Err(FsError::NotFound | FsError::NotADirectory) if has_child_mounts => {
-                    Ok(FileMeta {
-                        kind: FileKind::Dir,
-                        size: 0,
-                        created_ns: 0,
-                        modified_ns: 0,
-                        ino: synthetic_ino(SYNTHETIC_DIR_DOMAIN, path),
-                    })
-                }
+                Err(FsError::NotFound | FsError::NotADirectory) if has_child_mounts => Ok(FileMeta {
+                    kind: FileKind::Dir,
+                    size: 0,
+                    created_ns: 0,
+                    modified_ns: 0,
+                    ino: synthetic_ino(SYNTHETIC_DIR_DOMAIN, path),
+                }),
                 Err(err) => Err(err),
             },
             None => {
@@ -743,12 +703,7 @@ impl ReadOnlyFileSystem for MountTable<'_> {
 }
 
 impl FileSystem for MountTable<'_> {
-    fn write_file(
-        &mut self,
-        path: VfsPath<'_>,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<usize, FsError> {
+    fn write_file(&mut self, path: VfsPath<'_>, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         if path.is_root() || self.has_descendant_mount(path) {
             return Err(FsError::IsADirectory);
         }
@@ -798,13 +753,7 @@ impl FileSystem for MountTable<'_> {
                     None => Err(FsError::NotFound),
                 }
             }
-            None => {
-                if has_children {
-                    Err(FsError::AlreadyExists)
-                } else {
-                    Err(FsError::ReadOnly)
-                }
-            }
+            None => if has_children { Err(FsError::AlreadyExists) } else { Err(FsError::ReadOnly) },
         }
     }
 
@@ -825,13 +774,7 @@ impl FileSystem for MountTable<'_> {
                     None => Err(FsError::NotFound),
                 }
             }
-            None => {
-                if has_children {
-                    Ok(())
-                } else {
-                    Err(FsError::ReadOnly)
-                }
-            }
+            None => if has_children { Ok(()) } else { Err(FsError::ReadOnly) },
         }
     }
 
@@ -851,9 +794,7 @@ impl FileSystem for MountTable<'_> {
             return Err(FsError::InvalidOperation("cannot remove namespace root directory"));
         }
         if self.has_descendant_mount(path) {
-            return Err(FsError::InvalidOperation(
-                "cannot remove directory containing active mounts",
-            ));
+            return Err(FsError::InvalidOperation("cannot remove directory containing active mounts"));
         }
         let (_, rel, backend) = self.resolve_rw_target(path)?;
         if rel.is_root() {
@@ -867,9 +808,7 @@ impl FileSystem for MountTable<'_> {
             return Err(FsError::InvalidOperation("cannot remove namespace root directory"));
         }
         if self.has_descendant_mount(path) {
-            return Err(FsError::InvalidOperation(
-                "cannot remove directory tree containing active mounts",
-            ));
+            return Err(FsError::InvalidOperation("cannot remove directory tree containing active mounts"));
         }
         let (_, rel, backend) = self.resolve_rw_target(path)?;
         if rel.is_root() {
@@ -883,9 +822,7 @@ impl FileSystem for MountTable<'_> {
             return Err(FsError::InvalidOperation("cannot rename namespace root directory"));
         }
         if self.has_descendant_mount(from) || self.has_descendant_mount(to) {
-            return Err(FsError::InvalidOperation(
-                "cannot rename directory containing active mounts",
-            ));
+            return Err(FsError::InvalidOperation("cannot rename directory containing active mounts"));
         }
 
         let Some((from_prefix, from_rel, from_mode)) = self.find_longest_mount_key(from)? else {
@@ -975,9 +912,7 @@ impl WorldChange {
     pub fn byte_len(&self) -> Option<usize> {
         match self {
             WorldChange::Created(_, bytes) | WorldChange::Modified(_, bytes) => Some(bytes.len()),
-            WorldChange::Deleted(_)
-            | WorldChange::DirCreated(_)
-            | WorldChange::DirDeleted(_) => None,
+            WorldChange::Deleted(_) | WorldChange::DirCreated(_) | WorldChange::DirDeleted(_) => None,
         }
     }
 
@@ -1110,19 +1045,13 @@ impl<B: FileSystem> WorldFork<B> {
     /// Begins a speculative transaction layered over `base` without mutating `base`.
     #[must_use]
     pub fn begin(base: B) -> Self {
-        Self {
-            overlay: OverlayFs::new(MemFs::new(), FrozenBase(base)),
-            checkpoint_anchor: None,
-        }
+        Self { overlay: OverlayFs::new(MemFs::new(), FrozenBase(base)), checkpoint_anchor: None }
     }
 
     /// Begins a speculative transaction over `base` anchored to an existing [`SnapId`] checkpoint.
     #[must_use]
     pub fn begin_with_anchor(base: B, anchor: SnapId) -> Self {
-        Self {
-            overlay: OverlayFs::new(MemFs::new(), FrozenBase(base)),
-            checkpoint_anchor: Some(anchor),
-        }
+        Self { overlay: OverlayFs::new(MemFs::new(), FrozenBase(base)), checkpoint_anchor: Some(anchor) }
     }
 
     /// Takes an O(1) CoW snapshot on `volume` before opening a speculative fork over `base`.
@@ -1210,9 +1139,7 @@ impl<B: FileSystem> WorldFork<B> {
             }
         }
 
-        changes.sort_by(|a, b| {
-            a.path().cmp(&b.path()).then_with(|| a.sort_rank().cmp(&b.sort_rank()))
-        });
+        changes.sort_by(|a, b| a.path().cmp(&b.path()).then_with(|| a.sort_rank().cmp(&b.sort_rank())));
 
         Ok(WorldDiff { changes, checkpoint_anchor: self.checkpoint_anchor, error: None })
     }
@@ -1224,11 +1151,7 @@ impl<B: FileSystem> WorldFork<B> {
     pub fn diff(&self) -> WorldDiff {
         match self.try_diff() {
             Ok(diff) => diff,
-            Err(err) => WorldDiff {
-                changes: Vec::new(),
-                checkpoint_anchor: self.checkpoint_anchor,
-                error: Some(err),
-            },
+            Err(err) => WorldDiff { changes: Vec::new(), checkpoint_anchor: self.checkpoint_anchor, error: Some(err) },
         }
     }
 
@@ -1275,9 +1198,7 @@ impl<'a, D: BlockDriver> WorldFork<&'a mut BlockFs<TimeTravelVolume<D>>> {
         now_ns: u64,
         extra_lock_ns: u64,
     ) -> Result<Self, FsError> {
-        let anchor = fs
-            .driver_mut()?
-            .checkpoint(label, now_ns, extra_lock_ns)?;
+        let anchor = fs.driver_mut()?.checkpoint(label, now_ns, extra_lock_ns)?;
         Ok(Self::begin_with_anchor(fs, anchor))
     }
 }
@@ -1305,12 +1226,7 @@ impl<B: FileSystem> ReadOnlyFileSystem for WorldFork<B> {
 }
 
 impl<B: FileSystem> FileSystem for WorldFork<B> {
-    fn write_file(
-        &mut self,
-        path: VfsPath<'_>,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<usize, FsError> {
+    fn write_file(&mut self, path: VfsPath<'_>, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         self.overlay.write_file(path, offset, data)
     }
 
@@ -1352,9 +1268,7 @@ impl<B: FileSystem> FileSystem for WorldFork<B> {
 }
 
 /// Iteratively collects every non-root `(path, FileKind)` under `fs` (zero recursion).
-fn collect_tree_kinds<F: ReadOnlyFileSystem + ?Sized>(
-    fs: &F,
-) -> Result<BTreeMap<VfsPathBuf, FileKind>, FsError> {
+fn collect_tree_kinds<F: ReadOnlyFileSystem + ?Sized>(fs: &F) -> Result<BTreeMap<VfsPathBuf, FileKind>, FsError> {
     let mut out = BTreeMap::new();
     let mut stack = Vec::new();
     stack.push(VfsPathBuf::root());
@@ -1389,9 +1303,7 @@ fn apply_world_diff<B: FileSystem>(base: &mut B, diff: &WorldDiff) -> Result<(),
             deleted_dirs.push(path.as_path());
         }
     }
-    deleted_dirs.sort_by(|a, b| {
-        path_depth(*b).cmp(&path_depth(*a)).then_with(|| b.cmp(a))
-    });
+    deleted_dirs.sort_by(|a, b| path_depth(*b).cmp(&path_depth(*a)).then_with(|| b.cmp(a)));
     for dir in deleted_dirs {
         base.remove_dir(dir)?;
     }
@@ -1403,9 +1315,7 @@ fn apply_world_diff<B: FileSystem>(base: &mut B, diff: &WorldDiff) -> Result<(),
             created_dirs.push(path.as_path());
         }
     }
-    created_dirs.sort_by(|a, b| {
-        path_depth(*a).cmp(&path_depth(*b)).then_with(|| a.cmp(b))
-    });
+    created_dirs.sort_by(|a, b| path_depth(*a).cmp(&path_depth(*b)).then_with(|| a.cmp(b)));
     for dir in created_dirs {
         base.create_dir(dir)?;
     }
@@ -1416,9 +1326,7 @@ fn apply_world_diff<B: FileSystem>(base: &mut B, diff: &WorldDiff) -> Result<(),
             WorldChange::Created(path, bytes) | WorldChange::Modified(path, bytes) => {
                 base.write_all(path.as_path(), bytes)?;
             }
-            WorldChange::Deleted(_)
-            | WorldChange::DirCreated(_)
-            | WorldChange::DirDeleted(_) => {}
+            WorldChange::Deleted(_) | WorldChange::DirCreated(_) | WorldChange::DirDeleted(_) => {}
         }
     }
 
@@ -1438,11 +1346,9 @@ mod tests {
     use core::sync::atomic::{AtomicU64, Ordering};
 
     use crate::block_fs::BlockFs;
-    use crate::namespace::{
-        MountMode, MountTable, SyntheticFs, WorldChange, WorldFork,
-    };
-    use blaze_storage::{SimBlockVol, TimeTravelVolume};
+    use crate::namespace::{MountMode, MountTable, SyntheticFs, WorldChange, WorldFork};
     use crate::{FileKind, FileSystem, FsError, MemFs, ReadOnlyFileSystem, VfsPath, VfsPathBuf};
+    use blaze_storage::{SimBlockVol, TimeTravelVolume};
 
     fn p(raw: &str) -> VfsPath<'_> {
         VfsPath::parse(raw).expect("valid test VfsPath")
@@ -1458,9 +1364,7 @@ mod tests {
                 Ok(format!("path={} tick={tick}\n", path.as_str()).into_bytes())
             })
             .expect("register stats");
-        proc_fs
-            .register_str(p("db/tables.tab"), "[[name rows]; [users 42]]")
-            .expect("register tables");
+        proc_fs.register_str(p("db/tables.tab"), "[[name rows]; [users 42]]").expect("register tables");
 
         // Duplicate, ancestor-conflict, and root registrations are refused cleanly.
         assert_eq!(proc_fs.register_str(p("stats"), "dup"), Err(FsError::AlreadyExists));
@@ -1475,12 +1379,8 @@ mod tests {
 
         // Synthesized intermediate directory `db` and root listing.
         assert_eq!(proc_fs.stat(p("db")).expect("stat db").kind, FileKind::Dir);
-        let root_names: Vec<String> = proc_fs
-            .read_dir(VfsPath::ROOT)
-            .expect("read_dir root")
-            .into_iter()
-            .map(|e| e.name)
-            .collect();
+        let root_names: Vec<String> =
+            proc_fs.read_dir(VfsPath::ROOT).expect("read_dir root").into_iter().map(|e| e.name).collect();
         assert_eq!(root_names, vec![String::from("db"), String::from("stats")]);
 
         // Range read via `read_file`.
@@ -1512,12 +1412,8 @@ mod tests {
         assert_eq!(ns.mount_count(), 4);
 
         // Root `read_dir` merges root mount entries with synthetic mountpoint dirs cleanly.
-        let root_entries: Vec<(String, FileKind)> = ns
-            .read_dir(VfsPath::ROOT)
-            .expect("read root")
-            .into_iter()
-            .map(|e| (e.name, e.kind))
-            .collect();
+        let root_entries: Vec<(String, FileKind)> =
+            ns.read_dir(VfsPath::ROOT).expect("read root").into_iter().map(|e| (e.name, e.kind)).collect();
         assert_eq!(
             root_entries,
             vec![
@@ -1528,10 +1424,7 @@ mod tests {
         );
 
         // Longest-prefix resolution routes `work/ro/pinned.txt` to `nested_ro` (ReadOnly).
-        let (pref, rel, mode) = ns
-            .resolve_mount(p("work/ro/pinned.txt"))
-            .expect("resolve")
-            .expect("matched mount");
+        let (pref, rel, mode) = ns.resolve_mount(p("work/ro/pinned.txt")).expect("resolve").expect("matched mount");
         assert_eq!(pref, p("work/ro"));
         assert_eq!(rel, VfsPathBuf::parse("pinned.txt").expect("rel"));
         assert_eq!(mode, MountMode::ReadOnly);
@@ -1547,10 +1440,7 @@ mod tests {
         // Same-mount rename succeeds; cross-mount rename is refused cleanly without data loss.
         ns.rename(p("work/draft.txt"), p("work/final.txt")).expect("same-mount rename");
         assert_eq!(ns.read_all(p("work/final.txt")).expect("read renamed"), b"hello");
-        assert!(matches!(
-            ns.rename(p("work/final.txt"), p("moved.txt")),
-            Err(FsError::InvalidOperation(_))
-        ));
+        assert!(matches!(ns.rename(p("work/final.txt"), p("moved.txt")), Err(FsError::InvalidOperation(_))));
         assert_eq!(ns.read_all(p("work/final.txt")).expect("still intact"), b"hello");
         assert_eq!(ns.stat(p("moved.txt")), Err(FsError::NotFound));
 
@@ -1613,21 +1503,12 @@ mod tests {
             committed_diff.changes(),
             &[
                 WorldChange::DirDeleted(VfsPathBuf::parse("dir_to_file").expect("p")),
-                WorldChange::Created(
-                    VfsPathBuf::parse("dir_to_file").expect("p"),
-                    b"now-file".to_vec()
-                ),
+                WorldChange::Created(VfsPathBuf::parse("dir_to_file").expect("p"), b"now-file".to_vec()),
                 WorldChange::Deleted(VfsPathBuf::parse("dir_to_file/nested.txt").expect("p")),
-                WorldChange::Modified(
-                    VfsPathBuf::parse("edit.txt").expect("p"),
-                    b"v2".to_vec()
-                ),
+                WorldChange::Modified(VfsPathBuf::parse("edit.txt").expect("p"), b"v2".to_vec()),
                 WorldChange::Deleted(VfsPathBuf::parse("file_to_dir").expect("p")),
                 WorldChange::DirCreated(VfsPathBuf::parse("file_to_dir").expect("p")),
-                WorldChange::Created(
-                    VfsPathBuf::parse("file_to_dir/child.txt").expect("p"),
-                    b"hello".to_vec()
-                ),
+                WorldChange::Created(VfsPathBuf::parse("file_to_dir/child.txt").expect("p"), b"hello".to_vec()),
                 WorldChange::Deleted(VfsPathBuf::parse("gone.txt").expect("p")),
             ]
         );
@@ -1647,8 +1528,8 @@ mod tests {
         fs.write_all(p("config.tab"), b"{version: 1}").expect("seed config");
 
         let diff = {
-            let mut fork = WorldFork::begin_with_time_travel(&mut fs, b"pre-upgrade", 10_000, 0)
-                .expect("anchored fork");
+            let mut fork =
+                WorldFork::begin_with_time_travel(&mut fs, b"pre-upgrade", 10_000, 0).expect("anchored fork");
             assert!(fork.checkpoint_anchor().is_some());
             fork.write_all(p("config.tab"), b"{version: 2}").expect("upgrade config");
             fork.commit().expect("commit anchored fork")

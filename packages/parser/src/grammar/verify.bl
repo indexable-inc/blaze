@@ -14,13 +14,11 @@
 
 use super::{Parser, Sink, expressions, patterns, types};
 use crate::SyntaxKind::{
-    self, AMP, AMP2, AS_KW, BANG, BREAK_KW, CARET, COLON, COLON2, COMMA, CONST_KW, CONTINUE_KW,
-    DECREASES_KW, DOT, ENSURES_KW, ENUM_KW, EOF, EQ, EQ2, ERROR, FN_KW, FOR_KW, GTEQ, IDENT, IF_KW,
-    IMPL_KW, INVARIANT_KW, IS_KW, LET_KW, LIFETIME_IDENT, LOOP_KW, LTEQ, L_ANGLE, L_BRACK, L_CURLY,
-    L_PAREN, MATCH_KW, MOD_KW, MUT_KW, NEQ, PERCENT, PIPE, PIPE2, PLUS, PUB_KW, QUESTION,
-    RECOMMENDS_KW, REQUIRES_KW, RETURN_KW, RET_TYPE, R_ANGLE, R_BRACK, R_CURLY, R_PAREN,
-    SEMICOLON, SLASH, SPEC_CLAUSE,
-    STRUCT_KW, THIN_ARROW, TRAIT_KW, TYPE_KW, USE_KW, USING_KW, WHERE_KW, WHILE_KW,
+    self, AMP, AMP2, AS_KW, BANG, BREAK_KW, CARET, COLON, COLON2, COMMA, CONST_KW, CONTINUE_KW, DECREASES_KW, DOT,
+    ENSURES_KW, ENUM_KW, EOF, EQ, EQ2, ERROR, FN_KW, FOR_KW, GTEQ, IDENT, IF_KW, IMPL_KW, INVARIANT_KW, IS_KW, L_ANGLE,
+    L_BRACK, L_CURLY, L_PAREN, LET_KW, LIFETIME_IDENT, LOOP_KW, LTEQ, MATCH_KW, MOD_KW, MUT_KW, NEQ, PERCENT, PIPE,
+    PIPE2, PLUS, PUB_KW, QUESTION, R_ANGLE, R_BRACK, R_CURLY, R_PAREN, RECOMMENDS_KW, REQUIRES_KW, RET_TYPE, RETURN_KW,
+    SEMICOLON, SLASH, SPEC_CLAUSE, STRUCT_KW, THIN_ARROW, TRAIT_KW, TYPE_KW, USE_KW, USING_KW, WHERE_KW, WHILE_KW,
 };
 
 fn is_clause_end(kind: SyntaxKind) -> bool {
@@ -48,10 +46,7 @@ fn starts_next_clause<S: Sink>(p: &Parser<'_, S>, angles: &mut ClauseAngles) -> 
     }
     // Raw leading tokens also cover ==, >=, >> and ||.
     !is_clause_end(next)
-        && !matches!(
-            next,
-            COMMA | DOT | PLUS | SLASH | PERCENT | CARET | PIPE | QUESTION | AS_KW | EQ | R_ANGLE
-        )
+        && !matches!(next, COMMA | DOT | PLUS | SLASH | PERCENT | CARET | PIPE | QUESTION | AS_KW | EQ | R_ANGLE)
         && !p.nth_at(1, NEQ)
         && !p.nth_at(1, AMP2)
 }
@@ -77,8 +72,7 @@ pub(super) fn at_using_clause_at<S: Sink>(p: &Parser<'_, S>, offset: usize) -> b
     let cap = offset + if delimited { 2 } else { 1 };
     p.nth(cap) == MUT_KW
         || (p.nth(cap) == IDENT
-            && ((!delimited && p.nth(cap + 1) == COMMA)
-                || (p.nth(cap + 1) == COLON && !p.nth_at(cap + 1, COLON2))))
+            && ((!delimited && p.nth(cap + 1) == COMMA) || (p.nth(cap + 1) == COLON && !p.nth_at(cap + 1, COLON2))))
 }
 
 /// After `..`, a path like `requires::MAX` belongs to the range even though
@@ -96,11 +90,7 @@ pub(super) fn at_qualified_path<S: Sink>(p: &Parser<'_, S>, start: usize) -> boo
     p.nth_at(start, L_ANGLE) && qualified_clause_path(p, start, &mut ClauseAngles::default())
 }
 
-fn qualified_clause_path<S: Sink>(
-    p: &Parser<'_, S>,
-    start: usize,
-    angles: &mut ClauseAngles,
-) -> bool {
+fn qualified_clause_path<S: Sink>(p: &Parser<'_, S>, start: usize, angles: &mut ClauseAngles) -> bool {
     let open = p.token_index() + start;
     if let Some(&qualified) = angles.qualified.get(open - angles.base) {
         return qualified;
@@ -120,10 +110,8 @@ fn qualified_clause_path<S: Sink>(
             // Outside a type position, stop before a condition's body or conjunction.
             if kind == L_CURLY || (kind == AMP && p.nth_at(offset, AMP2)) {
                 let previous = p.peek_kind(offset - 1);
-                let type_start = matches!(
-                    previous,
-                    L_ANGLE | COMMA | AMP | MUT_KW | CONST_KW | LIFETIME_IDENT | EQ | COLON | PIPE
-                );
+                let type_start =
+                    matches!(previous, L_ANGLE | COMMA | AMP | MUT_KW | CONST_KW | LIFETIME_IDENT | EQ | COLON | PIPE);
                 let after_arrow = offset >= 2 && p.nth_at(offset - 2, THIN_ARROW);
                 let effect_or_macro = kind == L_CURLY && matches!(previous, SLASH | BANG);
                 if !type_start && !after_arrow && !effect_or_macro {
@@ -133,13 +121,24 @@ fn qualified_clause_path<S: Sink>(
             // Allow higher-ranked binders, function pointer types and the universe `type`.
             if matches!(
                 kind,
-                SEMICOLON | IF_KW | WHILE_KW | LET_KW | MATCH_KW | LOOP_KW
-                    | RETURN_KW | BREAK_KW | CONTINUE_KW | STRUCT_KW | ENUM_KW | IMPL_KW
-                    | TRAIT_KW | MOD_KW | USE_KW | PUB_KW
+                SEMICOLON
+                    | IF_KW
+                    | WHILE_KW
+                    | LET_KW
+                    | MATCH_KW
+                    | LOOP_KW
+                    | RETURN_KW
+                    | BREAK_KW
+                    | CONTINUE_KW
+                    | STRUCT_KW
+                    | ENUM_KW
+                    | IMPL_KW
+                    | TRAIT_KW
+                    | MOD_KW
+                    | USE_KW
+                    | PUB_KW
             ) || (kind == FOR_KW && p.peek_kind(offset + 1) != L_ANGLE)
-                || (kind == TYPE_KW
-                    && p.peek_kind(offset + 1) == IDENT
-                    && !p.nth_at_contextual_kw(offset + 1, IS_KW))
+                || (kind == TYPE_KW && p.peek_kind(offset + 1) == IDENT && !p.nth_at_contextual_kw(offset + 1, IS_KW))
             {
                 return false;
             }
@@ -226,9 +225,7 @@ fn nested_clause_angles_share_one_scan() {
 
 /// The clause keyword the parser is at.
 fn clause_kw<S: Sink>(p: &Parser<'_, S>) -> Option<SyntaxKind> {
-    [REQUIRES_KW, RECOMMENDS_KW, ENSURES_KW, DECREASES_KW, INVARIANT_KW]
-        .into_iter()
-        .find(|&kw| p.at_contextual_kw(kw))
+    [REQUIRES_KW, RECOMMENDS_KW, ENSURES_KW, DECREASES_KW, INVARIANT_KW].into_iter().find(|&kw| p.at_contextual_kw(kw))
 }
 
 pub(super) fn at_clause_kw<S: Sink>(p: &Parser<'_, S>, n: usize) -> bool {

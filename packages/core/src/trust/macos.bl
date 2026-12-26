@@ -19,8 +19,8 @@ use core::{
     ffi::{CStr, c_char, c_void},
 };
 
-use blaze_sys::posix::thread;
 use crate::raw::FrameworkImage;
+use blaze_sys::posix::thread;
 
 use super::{Looked, Place, Roots, TrustError, Why};
 
@@ -39,7 +39,6 @@ const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const RESULT_TRUST_ROOT: i32 = 1;
 const RESULT_TRUST_AS_ROOT: i32 = 2;
 const RESULT_DENY: i32 = 3;
-
 
 /// The calls, found once ([`Frameworks::get`]); each type is the symbol's as its header
 /// declares it.
@@ -137,7 +136,8 @@ impl Frameworks {
 
     fn string(&self, text: &CStr) -> Option<Owned<'_>> {
         // SAFETY: a NUL-terminated UTF-8 string; the result is ours to release.
-        let made = unsafe { (self.string_create_with_c_string)(core::ptr::null(), text.as_ptr(), CF_STRING_ENCODING_UTF8) };
+        let made =
+            unsafe { (self.string_create_with_c_string)(core::ptr::null(), text.as_ptr(), CF_STRING_ENCODING_UTF8) };
         Owned::new(self, made)
     }
 }
@@ -239,9 +239,16 @@ pub fn roots<A: Allocator + Clone>(alloc: A) -> Result<Roots<A>, TrustError> {
     let f = Frameworks::get().map_err(|looked| TrustError { looked: vec![looked] })?;
     let mut looked = Vec::new();
     let fail = |looked: Vec<Looked>| Err(TrustError { looked });
-    let missing = |key: &'static str| Looked { place: Place::System("CoreFoundation.framework"), why: Why::Missing { symbol: Some(key) } };
-    let Some(policy) = f.string(c"kSecTrustSettingsPolicy") else { return fail(vec![missing("CFStringCreateWithCString")]) };
-    let Some(result) = f.string(c"kSecTrustSettingsResult") else { return fail(vec![missing("CFStringCreateWithCString")]) };
+    let missing = |key: &'static str| Looked {
+        place: Place::System("CoreFoundation.framework"),
+        why: Why::Missing { symbol: Some(key) },
+    };
+    let Some(policy) = f.string(c"kSecTrustSettingsPolicy") else {
+        return fail(vec![missing("CFStringCreateWithCString")])
+    };
+    let Some(result) = f.string(c"kSecTrustSettingsResult") else {
+        return fail(vec![missing("CFStringCreateWithCString")])
+    };
     let keys = Keys { policy, result };
 
     // Each domain's decisions, the user's first: (DER, decision), the first for a DER kept.
@@ -257,7 +264,10 @@ pub fn roots<A: Allocator + Clone>(alloc: A) -> Result<Roots<A>, TrustError> {
                 continue;
             }
             status => {
-                looked.push(Looked { place: Place::System(name), why: Why::Status { call: "SecTrustSettingsCopyCertificates", status } });
+                looked.push(Looked {
+                    place: Place::System(name),
+                    why: Why::Status { call: "SecTrustSettingsCopyCertificates", status },
+                });
                 return fail(looked);
             }
         }

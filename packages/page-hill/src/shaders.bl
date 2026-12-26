@@ -7,7 +7,8 @@ const LANES: usize = 128;
 const GROUPS: usize = super::WIDTH * super::WIDTH / LANES;
 
 fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
-    out.write_str(r#"struct Frame {
+    out.write_str(
+        r#"struct Frame {
     wave: vec4f, camera: vec4f, clockData: vec4f, pour: vec4f,
     screen: vec2f, plane: f32, top: f32, walls: f32, count: f32, start: f32,
 }
@@ -92,10 +93,12 @@ fn stepGrain(k:vec2f,old:vec4f)->vec4f {
     return vec4(p,speed);
 }
 
-"#)?;
+"#,
+    )?;
     writeln!(out, "@compute @workgroup_size({LANES}) fn advance(@builtin(global_invocation_id) id:vec3u) {{")?;
     writeln!(out, "    let width={}u;", super::WIDTH)?;
-    out.write_str(r#"    let k=vec2(f32(id.x%width),f32(id.x/width))+vec2(.5);
+    out.write_str(
+        r#"    let k=vec2(f32(id.x%width),f32(id.x/width))+vec2(.5);
     moving[id.x]=stepGrain(k,moving[id.x]);
 }
 
@@ -210,5 +213,6 @@ fn grain(index:u32)->Grain {
     let k: f32=mix(.34,.42,camera.w);
     return vec4(c*k,k);
 }
-"#)
+"#,
+    )
 }

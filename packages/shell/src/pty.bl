@@ -52,13 +52,7 @@ unsafe extern "C" {
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn ioctl(fd: c_int, req: u64, ...) -> c_int;
     fn __error() -> *mut c_int;
-    fn getpwuid_r(
-        uid: u32,
-        record: *mut Passwd,
-        buf: *mut c_char,
-        len: usize,
-        result: *mut *mut Passwd,
-    ) -> c_int;
+    fn getpwuid_r(uid: u32, record: *mut Passwd, buf: *mut c_char, len: usize, result: *mut *mut Passwd) -> c_int;
     fn getuid() -> u32;
 }
 
@@ -89,15 +83,8 @@ pub fn login_shell() -> Option<String> {
     loop {
         let mut pw = core::ptr::null_mut();
         // SAFETY: record and result are writable, and buffer holds len writable bytes.
-        let rc = unsafe {
-            getpwuid_r(
-                getuid(),
-                record.as_mut_ptr(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                &mut pw,
-            )
-        };
+        let rc =
+            unsafe { getpwuid_r(getuid(), record.as_mut_ptr(), buffer.as_mut_ptr().cast(), buffer.len(), &mut pw) };
         if rc == ERANGE {
             let len = buffer.len().checked_mul(2)?;
             if len > 1024 * 1024 || buffer.try_reserve_exact(buffer.len()).is_err() {
@@ -142,10 +129,16 @@ impl blaze_text::Show for PtyError {
         use blaze_text::Writes;
         match *self {
             PtyError::EmptyArgv => _ = out.str("missing or empty PTY program name"),
-            PtyError::NulInArgument { index, offset } => _ = out.str("argument ").int(index).str(" holds a NUL at byte ").int(offset),
+            PtyError::NulInArgument { index, offset } => {
+                _ = out.str("argument ").int(index).str(" holds a NUL at byte ").int(offset)
+            }
             PtyError::NulInDir { offset } => _ = out.str("working directory holds a NUL at byte ").int(offset),
-            PtyError::InvalidEnvironmentKey { index } => _ = out.str("invalid key in PTY environment entry ").int(index),
-            PtyError::NulInEnvironment { index, offset } => _ = out.str("PTY environment entry ").int(index).str(" holds a NUL at byte ").int(offset),
+            PtyError::InvalidEnvironmentKey { index } => {
+                _ = out.str("invalid key in PTY environment entry ").int(index)
+            }
+            PtyError::NulInEnvironment { index, offset } => {
+                _ = out.str("PTY environment entry ").int(index).str(" holds a NUL at byte ").int(offset)
+            }
             PtyError::LaunchLimit { field } => _ = out.str("PTY ").str(field).str(" exceeds launch budget"),
             PtyError::PathBuffer(ref error) => _ = out.str("PTY search buffer: ").str(&error.to_string()),
             PtyError::Reaper(ref error) => _ = out.str("PTY reaper: ").str(&error.to_string()),
@@ -270,13 +263,7 @@ fn pump_input(
 
 impl Pty {
     /// Start the first argument (looked up on `PATH`) in `dir` on a new PTY of `cols` x `rows`.
-    pub fn spawn(
-        argv: &[&str],
-        dir: &str,
-        cols: u16,
-        rows: u16,
-        px: (u16, u16),
-    ) -> Result<Pty, PtyError> {
+    pub fn spawn(argv: &[&str], dir: &str, cols: u16, rows: u16, px: (u16, u16)) -> Result<Pty, PtyError> {
         if !matches!(argv.first(), Some(program) if !program.is_empty()) {
             return Err(PtyError::EmptyArgv);
         }
@@ -285,18 +272,21 @@ impl Pty {
         let mut remaining = MAX_EXEC_BYTES;
         let mut entries = Vec::new();
         for (index, (key, value)) in std::env::vars_os().enumerate() {
-            remaining = remaining.checked_sub(key.len())
+            remaining = remaining
+                .checked_sub(key.len())
                 .and_then(|n| n.checked_sub(value.len()))
                 .and_then(|n| n.checked_sub(2))
                 .ok_or(PtyError::LaunchLimit { field: "environment" })?;
             let mut entry = key.into_vec();
             entry.push(b'=');
             entry.extend(value.into_vec());
-            entries.push(CString::new(entry).map_err(|error| PtyError::NulInEnvironment {
-                index, offset: error.nul_position(),
-            })?);
+            entries.push(
+                CString::new(entry)
+                    .map_err(|error| PtyError::NulInEnvironment { index, offset: error.nul_position() })?,
+            );
         }
-        let path = entries.iter()
+        let path = entries
+            .iter()
             .find_map(|entry| entry.as_bytes().strip_prefix(b"PATH="))
             .unwrap_or(crate::host::DEFAULT_EXEC_PATH.as_bytes());
         Self::spawn_inner(argv, dir, path, &entries, Winsize::new(cols, rows, px))
@@ -315,8 +305,8 @@ impl Pty {
         if !matches!(argv.first(), Some(program) if !program.is_empty()) {
             return Err(PtyError::EmptyArgv);
         }
-        let mut remaining = MAX_EXEC_BYTES.checked_sub(dir.len())
-            .ok_or(PtyError::LaunchLimit { field: "working directory" })?;
+        let mut remaining =
+            MAX_EXEC_BYTES.checked_sub(dir.len()).ok_or(PtyError::LaunchLimit { field: "working directory" })?;
         let mut entries = Vec::with_capacity(env.len().min(1024));
         let mut path = None;
         for (index, (key, value)) in env.iter().enumerate() {
@@ -327,49 +317,47 @@ impl Pty {
                 path = Some(value.as_str());
             }
             if key != "PWD" {
-                remaining = remaining.checked_sub(key.len())
+                remaining = remaining
+                    .checked_sub(key.len())
                     .and_then(|n| n.checked_sub(value.len()))
                     .and_then(|n| n.checked_sub(2))
                     .ok_or(PtyError::LaunchLimit { field: "environment" })?;
-                entries.push(CString::new(format!("{key}={value}")).map_err(|error|
-                    PtyError::NulInEnvironment { index, offset: error.nul_position() }
-                )?);
+                entries.push(
+                    CString::new(format!("{key}={value}"))
+                        .map_err(|error| PtyError::NulInEnvironment { index, offset: error.nul_position() })?,
+                );
             }
         }
-        entries.push(CString::new(format!("PWD={dir}")).map_err(|error| PtyError::NulInDir {
-            offset: error.nul_position().saturating_sub("PWD=".len()),
-        })?);
+        entries.push(
+            CString::new(format!("PWD={dir}"))
+                .map_err(|error| PtyError::NulInDir { offset: error.nul_position().saturating_sub("PWD=".len()) })?,
+        );
         let path = if let Some(path) = path {
             path
         } else {
             let default = crate::host::DEFAULT_EXEC_PATH;
-            entries.push(CString::new(format!("PATH={default}"))
-                .map_err(|error| PtyError::NulInEnvironment {
-                    index: entries.len(), offset: error.nul_position(),
-                })?);
+            entries.push(
+                CString::new(format!("PATH={default}")).map_err(|error| PtyError::NulInEnvironment {
+                    index: entries.len(),
+                    offset: error.nul_position(),
+                })?,
+            );
             default
         };
         Self::spawn_inner(argv, dir, path.as_bytes(), &entries, Winsize::new(cols, rows, px))
     }
 
-    fn spawn_inner(
-        argv: &[&str],
-        dir: &str,
-        path: &[u8],
-        entries: &[CString],
-        ws: Winsize,
-    ) -> Result<Pty, PtyError> {
-        let room = MAX_EXEC_BYTES.checked_sub(dir.len())
-            .ok_or(PtyError::LaunchLimit { field: "working directory" })?;
-        argv.iter().try_fold(room, |left, arg| {
-            left.checked_sub(arg.len())?.checked_sub(1)
-        }).ok_or(PtyError::LaunchLimit { field: "arguments" })?;
+    fn spawn_inner(argv: &[&str], dir: &str, path: &[u8], entries: &[CString], ws: Winsize) -> Result<Pty, PtyError> {
+        let room = MAX_EXEC_BYTES.checked_sub(dir.len()).ok_or(PtyError::LaunchLimit { field: "working directory" })?;
+        argv.iter()
+            .try_fold(room, |left, arg| left.checked_sub(arg.len())?.checked_sub(1))
+            .ok_or(PtyError::LaunchLimit { field: "arguments" })?;
         let args: Vec<CString> = argv
             .iter()
             .enumerate()
-            .map(|(index, a)| CString::new(*a).map_err(|error| PtyError::NulInArgument {
-                index, offset: error.nul_position(),
-            }))
+            .map(|(index, a)| {
+                CString::new(*a).map_err(|error| PtyError::NulInArgument { index, offset: error.nul_position() })
+            })
             .collect::<Result<_, _>>()?;
         let mut ptrs: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
         ptrs.push(core::ptr::null());
@@ -467,9 +455,7 @@ impl Pty {
         match (&self.master).read(buf) {
             Ok(0) => Read::Closed,
             Ok(n) => Read::Bytes(n),
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
-                Read::Nothing
-            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Read::Nothing,
             Err(_) => Read::Closed,
         }
     }
@@ -524,9 +510,7 @@ impl Drop for Pty {
 }
 
 fn open_pty_end(path: &OsStr, flags: c_int) -> io::Result<File> {
-    let file = OpenOptions::new().read(true).write(true)
-        .custom_flags(O_CLOEXEC | O_NOCTTY | flags)
-        .open(path)?;
+    let file = OpenOptions::new().read(true).write(true).custom_flags(O_CLOEXEC | O_NOCTTY | flags).open(path)?;
     if file.as_raw_fd() > 2 {
         return Ok(file);
     }
@@ -554,8 +538,7 @@ fn open_pty(ws: &Winsize) -> io::Result<(File, File)> {
             return Err(io::Error::last_os_error());
         }
     }
-    let path = CStr::from_bytes_until_nul(&name)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let path = CStr::from_bytes_until_nul(&name).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let slave = open_pty_end(OsStr::from_bytes(path.to_bytes()), 0)?;
     // SAFETY: ws points to the Darwin winsize layout for the live slave.
     if unsafe { ioctl(slave.as_raw_fd(), TIOCSWINSZ, core::ptr::from_ref(ws)) } < 0 {
@@ -566,10 +549,7 @@ fn open_pty(ws: &Winsize) -> io::Result<(File, File)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AsRawFd, O_NONBLOCK, Pty, PtyError, VecDeque, Winsize, c_int, fcntl, io, open_pty,
-        pump_input,
-    };
+    use super::{AsRawFd, O_NONBLOCK, Pty, PtyError, VecDeque, Winsize, c_int, fcntl, io, open_pty, pump_input};
 
     #[test]
     fn pane_environment_and_relative_path_reach_the_pty_child() {
@@ -579,8 +559,9 @@ mod tests {
             ("PANE_VALUE".to_owned(), "two words=é".to_owned()),
         ];
         let script = r#"[ "$PANE_VALUE" = 'two words=é' ] && [ "$PWD" = / ] && [ "$PATH" = bin ]"#;
-        let Ok(pty) = Pty::spawn_with_env(&["sh", "-c", script], "/", &env, 80, 24, (0, 0))
-        else { panic!("spawn with pane environment") };
+        let Ok(pty) = Pty::spawn_with_env(&["sh", "-c", script], "/", &env, 80, 24, (0, 0)) else {
+            panic!("spawn with pane environment")
+        };
         assert_success(&pty);
     }
 
@@ -589,11 +570,11 @@ mod tests {
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
 
-        let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        else { panic!("clock before Unix epoch") };
+        let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            panic!("clock before Unix epoch")
+        };
         let nanos = elapsed.as_nanos();
-        let root = std::path::Path::new("/tmp")
-            .join(format!("blaze-pty-script-{}-{nanos}", std::process::id()));
+        let root = std::path::Path::new("/tmp").join(format!("blaze-pty-script-{}-{nanos}", std::process::id()));
         if let Err(error) = fs::create_dir(&root) {
             panic!("create test directory: {error}");
         }
@@ -601,23 +582,23 @@ mod tests {
             panic!("create bin directory: {error}");
         }
         let script = root.join("bin/plain");
-        if let Err(error) = fs::write(&script, r#"[ "$0" = bin/plain ] && [ "$#" = 2 ] &&
+        if let Err(error) = fs::write(
+            &script,
+            r#"[ "$0" = bin/plain ] && [ "$#" = 2 ] &&
             [ "$1" = 'two words' ] && [ "$2" = '-x' ] &&
             [ "$PANE_VALUE" = 'from pane' ] && [ "$PATH" = missing:bin ]
-"#) {
+"#,
+        ) {
             panic!("write script: {error}");
         }
         if let Err(error) = fs::set_permissions(&script, fs::Permissions::from_mode(0o700)) {
             panic!("make script executable: {error}");
         }
-        let env = [
-            ("PATH".to_owned(), "missing:bin".to_owned()),
-            ("PANE_VALUE".to_owned(), "from pane".to_owned()),
-        ];
+        let env = [("PATH".to_owned(), "missing:bin".to_owned()), ("PANE_VALUE".to_owned(), "from pane".to_owned())];
         let Some(cwd) = root.to_str() else { panic!("non-UTF-8 test path") };
-        let Ok(pty) = Pty::spawn_with_env(
-            &["plain", "two words", "-x"], cwd, &env, 80, 24, (0, 0),
-        ) else { panic!("spawn executable text file") };
+        let Ok(pty) = Pty::spawn_with_env(&["plain", "two words", "-x"], cwd, &env, 80, 24, (0, 0)) else {
+            panic!("spawn executable text file")
+        };
         assert_success(&pty);
         if let Err(error) = fs::remove_dir_all(root) {
             panic!("remove test directory: {error}");
@@ -639,10 +620,7 @@ mod tests {
     #[test]
     fn empty_program_is_rejected_before_fork() {
         assert!(matches!(Pty::spawn(&["", "arg"], "/", 80, 24, (0, 0)), Err(PtyError::EmptyArgv)));
-        assert!(matches!(
-            Pty::spawn_with_env(&[""], "/", &[], 80, 24, (0, 0)),
-            Err(PtyError::EmptyArgv)
-        ));
+        assert!(matches!(Pty::spawn_with_env(&[""], "/", &[], 80, 24, (0, 0)), Err(PtyError::EmptyArgv)));
     }
 
     #[test]
@@ -650,16 +628,18 @@ mod tests {
         for (name, value) in [("", "value"), ("K=Y", "value"), ("K", "bad\0value")] {
             let env = [(name.to_owned(), value.to_owned())];
             let result = Pty::spawn_with_env(&["sh"], "/", &env, 80, 24, (0, 0));
-            assert!(matches!(result, Err(PtyError::InvalidEnvironmentKey { index: 0 })
-                | Err(PtyError::NulInEnvironment { index: 0, offset: 5 })));
+            assert!(matches!(
+                result,
+                Err(PtyError::InvalidEnvironmentKey { index: 0 })
+                    | Err(PtyError::NulInEnvironment { index: 0, offset: 5 })
+            ));
         }
     }
 
     #[test]
     fn failed_chdir_reaps_once_and_retains_failure() {
         // /dev/null is never a directory. The command itself would report success.
-        let pty = Pty::spawn(&["/bin/true"], "/dev/null", 80, 24, (0, 0))
-            .unwrap_or_else(|e| panic!("spawn: {e}"));
+        let pty = Pty::spawn(&["/bin/true"], "/dev/null", 80, 24, (0, 0)).unwrap_or_else(|e| panic!("spawn: {e}"));
         let status = loop {
             if let Some(code) = pty.try_wait() {
                 break code;

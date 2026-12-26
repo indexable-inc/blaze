@@ -2,10 +2,10 @@
 //! engine: lazily scans visible `ll` / `ls -l` folders on bounded background threads, streaming
 //! live byte/file totals back to the Metal UI via [`dust_revision`] without ever blocking a frame.
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -70,18 +70,13 @@ pub fn request_dir_size(dir_path: &Path) -> Option<DustProgress> {
         state.in_flight.insert(root.clone());
         state.entries.insert(
             root.clone(),
-            CachedDust {
-                dir_mtime_ns,
-                updated_at: Instant::now(),
-                progress: DustProgress::default(),
-            },
+            CachedDust { dir_mtime_ns, updated_at: Instant::now(), progress: DustProgress::default() },
         );
         root
     };
 
-    let spawn_res = std::thread::Builder::new()
-        .name("blaze-dust".to_owned())
-        .spawn(move || run_dust_scan(cache, &root));
+    let spawn_res =
+        std::thread::Builder::new().name("blaze-dust".to_owned()).spawn(move || run_dust_scan(cache, &root));
     if let Err(err) = spawn_res {
         let mut state = cache.lock().unwrap_or_else(|err| err.into_inner());
         state.entries.remove(dir_path);
@@ -141,21 +136,16 @@ fn run_dust_scan(cache: &Mutex<DustCache>, root: &Path) {
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
-                let entry = DirEntryMeta {
-                    name: &name,
-                    kind,
-                    bytes,
-                    inode,
-                    nlink,
-                    mtime_ns,
-                };
+                let entry = DirEntryMeta { name: &name, kind, bytes, inode, nlink, mtime_ns };
                 let keep_scanning = with alloc = alloc { machine.feed_entry(entry) };
                 if !keep_scanning {
                     break;
                 }
             }
         }
-        with alloc = alloc { machine.finish_dir(); }
+        with alloc = alloc {
+            machine.finish_dir();
+        }
 
         dirs_since_publish += 1;
         if machine.progress().done {

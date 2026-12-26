@@ -249,7 +249,8 @@ impl Codex {
 
     fn answer(&mut self, id: u64, v: J<'_>, a: H) -> Vec<Body> {
         let Some(what) = self.pending.remove(&id) else { return vec![] };
-        let err = v.k("error").get().map(|e| J::of(e).k("message").str().map_or_else(|| json::line(e, a), str::to_owned));
+        let err =
+            v.k("error").get().map(|e| J::of(e).k("message").str().map_or_else(|| json::line(e, a), str::to_owned));
         match what {
             Pending::Initialize => {
                 if let Some(e) = err {
@@ -259,7 +260,11 @@ impl Codex {
                 self.out.push(json::line(&value!(in a; {"method": "initialized"}), a));
                 // A fork answers one question and goes: the chat it forks keeps the models event, so it lists none.
                 if !matches!(self.begin, Begin::Fork(_)) {
-                    let list = self.request("model/list", value!(in a; {"includeHidden": false}), Pending::ModelList(List::new_in(a)));
+                    let list = self.request(
+                        "model/list",
+                        value!(in a; {"includeHidden": false}),
+                        Pending::ModelList(List::new_in(a)),
+                    );
                     self.out.push(list);
                 }
                 let mut params = Map::new_in(a);
@@ -341,7 +346,12 @@ impl Codex {
             }
             Pending::ModelList(mut got) => {
                 if let Some(e) = err {
-                    return vec![error(&format!("codex app-server refused model/list, so its picker offers the models the last codex listed: {e}"), a)];
+                    return vec![error(
+                        &format!(
+                            "codex app-server refused model/list, so its picker offers the models the last codex listed: {e}"
+                        ),
+                        a,
+                    )];
                 }
                 let r = v.k("result");
                 got.extend(r.k("data").items().filter(|m| !m.k("hidden").is_bool(true)).map(|m| {
@@ -360,11 +370,20 @@ impl Codex {
                 match r.k("nextCursor").str() {
                     Some(c) if self.pages < MODEL_PAGES => {
                         self.pages += 1;
-                        let line = self.request("model/list", value!(in a; {"includeHidden": false, "cursor": c}), Pending::ModelList(got));
+                        let line = self.request(
+                            "model/list",
+                            value!(in a; {"includeHidden": false, "cursor": c}),
+                            Pending::ModelList(got),
+                        );
                         self.out.push(line);
                         vec![]
                     }
-                    Some(_) => vec![error(&format!("codex's model/list went past {MODEL_PAGES} pages; its models are left unlisted, so its picker offers the models the last codex listed"), a)],
+                    Some(_) => vec![error(
+                        &format!(
+                            "codex's model/list went past {MODEL_PAGES} pages; its models are left unlisted, so its picker offers the models the last codex listed"
+                        ),
+                        a,
+                    )],
                     None => vec![Body::Models { models: got }],
                 }
             }
@@ -469,11 +488,15 @@ impl Codex {
     fn call(&mut self, item: J<'_>, a: H) -> Option<Body> {
         let id = item.k("id").str()?.to_owned();
         let (name, input) = match item.k("type").str()? {
-            "mcpToolCall" => (tool_name(item.k("server").str().unwrap_or(""), item.k("tool").str().unwrap_or("")), item.k("arguments").owned(a)),
+            "mcpToolCall" => (
+                tool_name(item.k("server").str().unwrap_or(""), item.k("tool").str().unwrap_or("")),
+                item.k("arguments").owned(a),
+            ),
             "dynamicToolCall" => (item.k("tool").str().unwrap_or("").to_owned(), item.k("arguments").owned(a)),
-            "commandExecution" => {
-                ("shell".to_owned(), value!(in a; {"command": item.k("command").owned(a), "cwd": item.k("cwd").owned(a)}))
-            }
+            "commandExecution" => (
+                "shell".to_owned(),
+                value!(in a; {"command": item.k("command").owned(a), "cwd": item.k("cwd").owned(a)}),
+            ),
             "fileChange" => {
                 let mut paths = blaze_own::Vec::new_in(a);
                 paths.extend(item.k("changes").items().map(|c| c.k("path").owned(a)));
@@ -531,7 +554,9 @@ impl Codex {
             }
             "item/started" => self.item_started(p.k("item"), a),
             "item/completed" => self.item_completed(p.k("item"), a),
-            "item/agentMessage/delta" => self.more(p.k("itemId").str().unwrap_or(""), Kind::Text, p.k("delta").str().unwrap_or(""), a),
+            "item/agentMessage/delta" => {
+                self.more(p.k("itemId").str().unwrap_or(""), Kind::Text, p.k("delta").str().unwrap_or(""), a)
+            }
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
                 self.more(p.k("itemId").str().unwrap_or(""), Kind::Thinking, p.k("delta").str().unwrap_or(""), a)
             }
@@ -541,7 +566,8 @@ impl Codex {
             "thread/tokenUsage/updated" => {
                 let u = p.k("tokenUsage");
                 if let Some(used) = u.k("last").k("totalTokens").u64() {
-                    self.context = Some((used, u.k("modelContextWindow").u64().unwrap_or(0), context::codex_call(u.k("last"))));
+                    self.context =
+                        Some((used, u.k("modelContextWindow").u64().unwrap_or(0), context::codex_call(u.k("last"))));
                 }
                 self.total = u.k("total").owned(a);
                 if self.total_before.is_null() {
@@ -577,12 +603,18 @@ impl Codex {
                 }
             }
             "warning" | "configWarning" | "deprecationNotice" | "guardianWarning" => {
-                let text = ["message", "summary", "details"].iter().find_map(|k| p.k(k).str()).map_or_else(|| p.text(a), str::to_owned);
+                let text = ["message", "summary", "details"]
+                    .iter()
+                    .find_map(|k| p.k(k).str())
+                    .map_or_else(|| p.text(a), str::to_owned);
                 vec![note(&text, a)]
             }
             "thread/settings/updated" if self.thread.as_deref().is_some_and(|t| p.k("threadId").is(t)) => {
                 let t = p.k("threadSettings");
-                self.runs = (t.k("model").str().unwrap_or("").to_owned(), t.k("effort").str().filter(|e| !e.is_empty()).map(str::to_owned));
+                self.runs = (
+                    t.k("model").str().unwrap_or("").to_owned(),
+                    t.k("effort").str().filter(|e| !e.is_empty()).map(str::to_owned),
+                );
                 vec![self.session(a)]
             }
             // The snapshot under `rateLimits`, else the params themselves (serde_json's `p.get("rateLimits").unwrap_or(p)`).
@@ -598,10 +630,14 @@ impl Codex {
     /// Answer a request Codex made, at once; what it says of that, in `a`.
     fn server_request(&mut self, id: &Value, method: &str, a: H) -> Vec<Body> {
         let result = match method {
-            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => Some(value!(in a; {"decision": "accept"})),
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                Some(value!(in a; {"decision": "accept"}))
+            }
             "execCommandApproval" | "applyPatchApproval" => Some(value!(in a; {"decision": "approved"})),
             "item/tool/requestUserInput" => Some(value!(in a; {"answers": {}})),
-            "mcpServer/elicitation/request" => Some(value!(in a; {"action": "decline", "content": null, "_meta": null})),
+            "mcpServer/elicitation/request" => {
+                Some(value!(in a; {"action": "decline", "content": null, "_meta": null}))
+            }
             _ => None,
         };
         let (line, said) = match result {
@@ -670,13 +706,17 @@ fn tool_result(block: &str, item: J<'_>, a: H) -> Option<Body> {
     let (text, error) = match item.k("type").str()? {
         "mcpToolCall" => {
             let failed = item.k("status").is("failed") || !item.k("error").is_null();
-            let text = item.k("error").k("message").str().map_or_else(|| texts(item.k("result").k("content")), str::to_owned);
+            let text =
+                item.k("error").k("message").str().map_or_else(|| texts(item.k("result").k("content")), str::to_owned);
             (text, failed)
         }
         "dynamicToolCall" => (texts(item.k("contentItems")), item.k("success").is_bool(false)),
         "commandExecution" => {
             let code = item.k("exitCode").i64();
-            (item.k("aggregatedOutput").str().unwrap_or("").to_owned(), code.is_some_and(|c| c != 0) || item.k("status").is("failed"))
+            (
+                item.k("aggregatedOutput").str().unwrap_or("").to_owned(),
+                code.is_some_and(|c| c != 0) || item.k("status").is("failed"),
+            )
         }
         "fileChange" => (item.k("status").str().unwrap_or("").to_owned(), !item.k("status").is("completed")),
         "webSearch" => (String::new(), false),
@@ -769,12 +809,11 @@ impl super::Adapter for Codex {
             return Err("codex thread failed to start");
         }
         // Only paths are retained for pictures. Bound both tiny turns and large pastes.
-        let bytes = |s: &str, paths: &[String]| {
-            paths.iter().fold(s.len(), |n, path| n.saturating_add(path.len()))
-        };
-        if self.queue.len() >= 64 || self.queue.iter().fold(bytes(text, images), |n, (s, paths)| {
-            n.saturating_add(bytes(s, paths))
-        }) > harness_proto::frame::MAX_FRAME {
+        let bytes = |s: &str, paths: &[String]| paths.iter().fold(s.len(), |n, path| n.saturating_add(path.len()));
+        if self.queue.len() >= 64
+            || self.queue.iter().fold(bytes(text, images), |n, (s, paths)| n.saturating_add(bytes(s, paths)))
+                > harness_proto::frame::MAX_FRAME
+        {
             return Err("turn queue full");
         }
         Ok(())
@@ -846,13 +885,19 @@ mod tests {
         let line = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","limitName":null,"primary":{"usedPercent":42,"windowDurationMins":300,"resetsAt":1794253800},"secondary":{"usedPercent":81.5,"windowDurationMins":10080,"resetsAt":1794470400},"credits":{"hasCredits":false,"unlimited":false,"balance":null},"planType":"plus","someFutureField":1}}}"#;
         assert_eq!(
             windows(&Codex::new("/tmp", h()).events(line, h()))?,
-            [("5h".to_owned(), 0.42, Some(1_794_253_800), false, false), ("week".to_owned(), 0.815, Some(1_794_470_400), true, false)]
+            [
+                ("5h".to_owned(), 0.42, Some(1_794_253_800), false, false),
+                ("week".to_owned(), 0.815, Some(1_794_470_400), true, false)
+            ]
         );
         let snake = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"used_percent":100.0,"window_minutes":1440,"resets_at":null},"secondary":null}}}"#;
         assert_eq!(windows(&Codex::new("/tmp", h()).events(snake, h()))?, [("day".to_owned(), 1.0, None, true, true)]);
         let none = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":null,"secondary":null,"planType":"free"}}}"#;
         assert!(Codex::new("/tmp", h()).events(none, h()).is_empty());
-        assert_eq!((span_name(300), span_name(10_080), span_name(4_320), span_name(90)), ("5h".into(), "week".into(), "3d".into(), "90m".into()));
+        assert_eq!(
+            (span_name(300), span_name(10_080), span_name(4_320), span_name(90)),
+            ("5h".into(), "week".into(), "3d".into(), "90m".into())
+        );
         Ok(())
     }
 }

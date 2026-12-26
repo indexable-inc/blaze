@@ -25,11 +25,12 @@ use core::cmp::Reverse;
 use blaze_own::{Alloc, cap};
 
 use super::{
+    at_u16, at_u32,
     dce::{NONE, for_each_use},
-    at_u16, at_u32, to_idx, to_u32,
+    to_idx, to_u32,
 };
-use crate::{Block, Op, Ty, View, cfg::CfgAnalysis, ty::Form};
 use crate::coroutine::{CoroutineError, try_filled, try_scratch_vec};
+use crate::{Block, Op, Ty, View, cfg::CfgAnalysis, ty::Form};
 
 /// Telemetry from [`pack_coroutine_frame_colored`].
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -135,11 +136,7 @@ fn def_block_of(view: &View<'_>, block_of: &[u32], v: usize) -> u32 {
     let op = view.op(v);
     if matches!(op, Op::Invoke | Op::InvokeIndirect | Op::AsmBr) {
         let at = to_idx(at_u32(view.data, v));
-        if op == Op::AsmBr {
-            at_u32(view.extra, at + 1)
-        } else {
-            at_u32(view.extra, at + 2)
-        }
+        if op == Op::AsmBr { at_u32(view.extra, at + 1) } else { at_u32(view.extra, at + 2) }
     } else {
         at_u32(block_of, v)
     }
@@ -248,10 +245,7 @@ fn color_saved_values<'a>(
     wave_alloc: Alloc<'a>,
 ) -> Result<CoroFramePlan<'a>, CoroutineError> {
     if prefix_align != 0 && !prefix_align.is_power_of_two() {
-        return Err(CoroutineError::FramePacking {
-            inst: 0,
-            what: "coroutine prefix alignment is not a power of two",
-        });
+        return Err(CoroutineError::FramePacking { inst: 0, what: "coroutine prefix alignment is not a power of two" });
     }
     let base_align = prefix_align.max(1);
     let blocks = view.blocks();
@@ -282,12 +276,7 @@ fn color_saved_values<'a>(
             slots: crate::guard_vec(cap::Vec::new(), wave_alloc),
             total_bytes: total,
             total_align: base_align,
-            stats: CoroFrameStats {
-                saved_values: 0,
-                naive_bytes: total,
-                colored_bytes: total,
-                can_sync_complete,
-            },
+            stats: CoroFrameStats { saved_values: 0, naive_bytes: total, colored_bytes: total, can_sync_complete },
         });
     }
 
@@ -354,12 +343,7 @@ fn color_saved_values<'a>(
         let mut slots = try_scratch_vec(n, wave_alloc)?;
         for i in 0..n {
             let (size, align) = at_pair(&sizes, i);
-            slots.push(CoroFrameSlot {
-                inst: at_u32(&unique_saved, i),
-                offset: at_u32(offsets, i),
-                size,
-                align,
-            });
+            slots.push(CoroFrameSlot { inst: at_u32(&unique_saved, i), offset: at_u32(offsets, i), size, align });
         }
         slots.sort_unstable_by_key(|s| (s.offset, s.inst));
 
@@ -595,10 +579,7 @@ pub(crate) fn pack_coroutine_frame_colored_for<'a>(
     wave_alloc: Alloc<'a>,
 ) -> Result<CoroFramePlan<'a>, CoroutineError> {
     if prefix_align != 0 && !prefix_align.is_power_of_two() {
-        return Err(CoroutineError::FramePacking {
-            inst: 0,
-            what: "coroutine prefix alignment is not a power of two",
-        });
+        return Err(CoroutineError::FramePacking { inst: 0, what: "coroutine prefix alignment is not a power of two" });
     }
     let base_align = prefix_align.max(1);
     if saved_insts.is_empty() {
@@ -620,16 +601,7 @@ pub(crate) fn pack_coroutine_frame_colored_for<'a>(
 
     let (dom, block_of) = frame_cfg(&view, wave_alloc)?;
 
-    color_saved_values(
-        &view,
-        &dom,
-        &block_of,
-        saved_insts,
-        prefix_bytes,
-        prefix_align,
-        false,
-        wave_alloc,
-    )
+    color_saved_values(&view, &dom, &block_of, saved_insts, prefix_bytes, prefix_align, false, wave_alloc)
 }
 
 /// Computes exact per-`Op::Suspend` liveness, builds the cross-suspend spill-slot interference
@@ -641,10 +613,7 @@ pub fn pack_coroutine_frame_colored<'a>(
     wave_alloc: Alloc<'a>,
 ) -> Result<CoroFramePlan<'a>, CoroutineError> {
     if prefix_align != 0 && !prefix_align.is_power_of_two() {
-        return Err(CoroutineError::FramePacking {
-            inst: 0,
-            what: "coroutine prefix alignment is not a power of two",
-        });
+        return Err(CoroutineError::FramePacking { inst: 0, what: "coroutine prefix alignment is not a power of two" });
     }
     // CFG construction skips out-of-range edges and the use walk assumes valid SSA.
     // Only the internal lowering entry point already verified its input.
@@ -711,16 +680,7 @@ pub fn pack_coroutine_frame_colored<'a>(
         }
     }
 
-    color_saved_values(
-        &view,
-        &dom,
-        &block_of,
-        &saved_insts,
-        prefix_bytes,
-        prefix_align,
-        can_sync_complete,
-        wave_alloc,
-    )
+    color_saved_values(&view, &dom, &block_of, &saved_insts, prefix_bytes, prefix_align, can_sync_complete, wave_alloc)
 }
 
 #[cfg(test)]
@@ -729,10 +689,10 @@ mod tests {
 
     use super::{CoroutineError, Op, Ty, View, pack_coroutine_frame_colored};
     use crate::{
-        tests::{must_ok, must_some},
         BlockKind, Flags, IntCond,
         builder::{Builder, Full, Param, Variadic},
         func::Conv,
+        tests::{must_ok, must_some},
     };
 
     #[test]
@@ -752,23 +712,14 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         assert!(pack_coroutine_frame_colored(body.view(), 0, 1, alloc).is_ok());
         let missing = View { block_starts: &[], block_kinds: &[], ..body.view() };
-        assert!(matches!(
-            pack_coroutine_frame_colored(missing, 0, 1, alloc),
-            Err(CoroutineError::Verify(_))
-        ));
+        assert!(matches!(pack_coroutine_frame_colored(missing, 0, 1, alloc), Err(CoroutineError::Verify(_))));
 
         // Suspend's second word names its resume block. The final word is the return value.
         *must_some(body.extra.get_mut(1)) = u32::MAX;
-        assert!(matches!(
-            pack_coroutine_frame_colored(body.view(), 0, 1, alloc),
-            Err(CoroutineError::Verify(_))
-        ));
+        assert!(matches!(pack_coroutine_frame_colored(body.view(), 0, 1, alloc), Err(CoroutineError::Verify(_))));
         *must_some(body.extra.get_mut(1)) = resume.0;
         *must_some(body.extra.last_mut()) = u32::MAX;
-        assert!(matches!(
-            pack_coroutine_frame_colored(body.view(), 0, 1, alloc),
-            Err(CoroutineError::Verify(_))
-        ));
+        assert!(matches!(pack_coroutine_frame_colored(body.view(), 0, 1, alloc), Err(CoroutineError::Verify(_))));
     }
 
     #[test]
@@ -781,12 +732,7 @@ mod tests {
         //      phase 3: v3 = v2 + 4; suspend 3 -> done
         //      done:    return v3
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let [p0, p1, p2, p3, done, cancel] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
 
@@ -839,15 +785,9 @@ mod tests {
 
         // 2. Sync-capable coroutine: fast path returns directly without visiting `Op::Suspend`.
         let mut sb = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let ssig = sb.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let ssig = sb.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         sb.set_signature(ssig);
-        let [s_entry, s_fast, s_slow, s_resume, s_cancel] =
-            [(); 5].map(|_| sb.create_block(BlockKind::Normal));
+        let [s_entry, s_fast, s_slow, s_resume, s_cancel] = [(); 5].map(|_| sb.create_block(BlockKind::Normal));
 
         sb.begin(s_entry);
         let _s_state = sb.param(Ty::PTR);
@@ -872,7 +812,8 @@ mod tests {
         sb.cancelled();
 
         let sync_coro = must_ok(sb.finish_checked());
-        let sync_plan = must_ok(pack_coroutine_frame_colored(sync_coro.view(), 0, 8, blaze_own::testing::heap().alloc()));
+        let sync_plan =
+            must_ok(pack_coroutine_frame_colored(sync_coro.view(), 0, 8, blaze_own::testing::heap().alloc()));
         assert!(sync_plan.stats.can_sync_complete, "fast path reaches Return with zero suspends");
         assert_eq!(sync_plan.stats.saved_values, 1);
         assert_eq!(sync_plan.stats.colored_bytes, 8);
@@ -884,15 +825,9 @@ mod tests {
         // Even though no single suspend has both live, `entry` spills `v1` right after `v0` before
         // the branch, so `v0` and `v1` MUST NOT alias the same offset.
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
-        let [entry, left, r_left, right, r_right, cancel] =
-            [(); 6].map(|_| b.create_block(BlockKind::Normal));
+        let [entry, left, r_left, right, r_right, cancel] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
         b.begin(entry);
         let _state = b.param(Ty::PTR);
         let x = b.param(Ty::I64);
@@ -919,7 +854,8 @@ mod tests {
         assert_eq!(plan.stats.saved_values, 2);
         assert_eq!(plan.slots().len(), 2);
         assert_ne!(
-            plan.slots()[0].offset, plan.slots()[1].offset,
+            plan.slots()[0].offset,
+            plan.slots()[1].offset,
             "values spilled in the same entry block before disjoint suspend arms must not alias"
         );
         assert_eq!(plan.total_bytes, 32);
@@ -928,12 +864,7 @@ mod tests {
         // use in resume 0 and lives across suspend 1. Because `spill(v1)` executes before
         // `fetch(v0)`, `v0` and `v1` MUST NOT alias the same offset.
         let mut b2 = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig2 = b2.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::I64)],
-            &[Param::of(Ty::I64)],
-        );
+        let sig2 = b2.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b2.set_signature(sig2);
         let [e2, r0, r1, c2] = [(); 4].map(|_| b2.create_block(BlockKind::Normal));
         b2.begin(e2);
@@ -954,11 +885,13 @@ mod tests {
         b2.cancelled();
         let def_before_use = must_ok(b2.finish_checked());
 
-        let plan2 = must_ok(pack_coroutine_frame_colored(def_before_use.view(), 16, 8, blaze_own::testing::heap().alloc()));
+        let plan2 =
+            must_ok(pack_coroutine_frame_colored(def_before_use.view(), 16, 8, blaze_own::testing::heap().alloc()));
         assert_eq!(plan2.stats.saved_values, 2);
         assert_eq!(plan2.slots().len(), 2);
         assert_ne!(
-            plan2.slots()[0].offset, plan2.slots()[1].offset,
+            plan2.slots()[0].offset,
+            plan2.slots()[1].offset,
             "v1 spilled before v0's first reload in r0 must not alias v0"
         );
         assert_eq!(plan2.total_bytes, 32);

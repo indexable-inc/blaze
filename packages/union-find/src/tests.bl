@@ -7,10 +7,10 @@ use std::{format, vec::Vec as StdVec};
 
 use blaze_sim::{Broke, Config, Tape};
 
+use crate::{Snapshot, UnionFind};
 use blaze_collection_check::plant::Plant;
 use blaze_collection_check::{Failing, Why, counted, ensure, no_leaks, planted, step, under_every_failure};
 use blaze_typed_table::{Id, TypedId};
-use crate::{Snapshot, UnionFind};
 
 struct VarTag;
 type Var = TypedId<VarTag>;
@@ -57,21 +57,30 @@ fn case(tape: &Tape) -> Result<(), Broke> {
                     let (a, b) = (tape.index(len, "a"), tape.index(len, "b"));
                     let got = uf.unify(Var::from_u32(a.truncate()), Var::from_u32(b.truncate()), merge);
                     let (ra, rb) = (model.root(a), model.root(b));
-                    let want = if ra == rb { Ok(()) } else { merge(&model.value[ra], &model.value[rb]).map(|sum| {
-                        model.parent[rb] = ra;
-                        model.value[ra] = sum;
-                    }) };
-                    ensure(got.is_ok() == want.is_ok(), || format!("unify of {a} and {b}: {got:?}, the model {want:?}"))?;
+                    let want = if ra == rb {
+                        Ok(())
+                    } else {
+                        merge(&model.value[ra], &model.value[rb]).map(|sum| {
+                            model.parent[rb] = ra;
+                            model.value[ra] = sum;
+                        })
+                    };
+                    ensure(got.is_ok() == want.is_ok(), || {
+                        format!("unify of {a} and {b}: {got:?}, the model {want:?}")
+                    })?;
                 }
                 5 if len > 0 => {
                     let (a, b) = (tape.index(len, "a"), tape.index(len, "b"));
                     let same = uf.same(Var::from_u32(a.truncate()), Var::from_u32(b.truncate()));
-                    ensure(same == (model.root(a) == model.root(b)), || format!("same of {a} and {b} differs from the model"))?;
+                    ensure(same == (model.root(a) == model.root(b)), || {
+                        format!("same of {a} and {b} differs from the model")
+                    })?;
                 }
                 6 if len > 0 => {
                     let a = tape.index(len, "a");
                     let value = tape.below(1000, "value");
-                    uf.try_set_value(Var::from_u32(a.truncate()), value).map_err(|r| Broke::Harness(format!("{}", r.why)))?;
+                    uf.try_set_value(Var::from_u32(a.truncate()), value)
+                        .map_err(|r| Broke::Harness(format!("{}", r.why)))?;
                     let root = model.root(a);
                     model.value[root] = value;
                 }
@@ -100,7 +109,9 @@ fn case(tape: &Tape) -> Result<(), Broke> {
                 for b in a + 1..model.parent.len() {
                     let (ia, ib) = (Var::from_u32(a.truncate()), Var::from_u32(b.truncate()));
                     let same = uf.find_root(ia) == uf.find_root(ib);
-                    ensure(same == (model.root(a) == model.root(b)), || format!("same of {a} and {b} differs from the model"))?;
+                    ensure(same == (model.root(a) == model.root(b)), || {
+                        format!("same of {a} and {b} differs from the model")
+                    })?;
                 }
             }
             if open.is_empty() {
@@ -151,9 +162,13 @@ fn equal_depth_does_not_authorize_rollback_of_another_table() {
 
 #[test]
 fn the_oracle_catches_halving_left_out_of_the_log() {
-    blaze_sim::control(Config::cases(600), Plant::Clean, Plant::HalvingUnlogged, "differs from the model", |tape, p| {
-        planted(p, tape, case)
-    });
+    blaze_sim::control(
+        Config::cases(600),
+        Plant::Clean,
+        Plant::HalvingUnlogged,
+        "differs from the model",
+        |tape, p| planted(p, tape, case),
+    );
 }
 
 #[test]
@@ -162,10 +177,12 @@ fn union_find_try_forms_fail_cleanly_at_every_allocation() -> Result<(), Broke> 
         let mut uf: UnionFind<Var, u64, _> = UnionFind::try_with_capacity_in(2, alloc)?;
         let look = |uf: &UnionFind<Var, u64, &Failing>| {
             let n: u32 = blaze_int::Int::truncate_to::<u32>(uf.len());
-            (0..n).map(|k| {
-                let key = Var::from_u32(k);
-                (uf.find_root(key).map(|root| root.to_u32()), uf.value_of(key).copied())
-            }).collect::<StdVec<_>>()
+            (0..n)
+                .map(|k| {
+                    let key = Var::from_u32(k);
+                    (uf.find_root(key).map(|root| root.to_u32()), uf.value_of(key).copied())
+                })
+                .collect::<StdVec<_>>()
         };
         let mut keys = StdVec::new();
         for n in 0..4u64 {

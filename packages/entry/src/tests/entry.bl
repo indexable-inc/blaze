@@ -4,9 +4,14 @@
 //! ([`blaze_runtime::rt::run_with`]: the native world, standard error, the exit status) needs a real
 //! process and is crates/blaze-engine/tests/repro.rs's.
 
-use blaze_runtime::{test::expect_ok, cx::Cx, rt::{Outcome, run_in}, io::{Io, Offers}};
 use crate::entry::{Error, Exit, Status};
 use blaze_output::out::Stream;
+use blaze_runtime::{
+    cx::Cx,
+    io::{Io, Offers},
+    rt::{Outcome, run_in},
+    test::expect_ok,
+};
 
 /// What the simulated world's standard output holds.
 fn written(io: &Io) -> String {
@@ -172,5 +177,9 @@ fn nothing_is_lost_when_main_returns_err() {
     let held = io.held_out(Stream::Out);
     println!("held after main: {held}");
     assert_eq!((status, said.as_str(), held), (Status::FAILED, "broke after three lines", 0));
-    assert_eq!(io.script(|host| (String::from_utf8(host.out.clone()).unwrap(), host.writes[0])).unwrap(), (String::from("0\n1\n2\n"), 1), "the three lines, in the one write at the end");
+    assert_eq!(
+        io.script(|host| (String::from_utf8(host.out.clone()).unwrap(), host.writes[0])).unwrap(),
+        (String::from("0\n1\n2\n"), 1),
+        "the three lines, in the one write at the end"
+    );
 }

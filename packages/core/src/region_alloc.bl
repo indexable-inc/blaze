@@ -30,11 +30,7 @@ impl RegionAlloc {
     }
 
     fn new(max_bytes: usize, tag: MemTag) -> Result<Self, MemError> {
-        Ok(Self {
-            region: Region::reserve(max_bytes, tag)?,
-            max_bytes,
-            claimed: AtomicBool::new(false),
-        })
+        Ok(Self { region: Region::reserve(max_bytes, tag)?, max_bytes, claimed: AtomicBool::new(false) })
     }
 
     fn commit(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
@@ -123,9 +119,7 @@ unsafe impl Allocator for RegionAlloc {
         self.commit(new)
     }
 
-    unsafe fn grow_zeroed(
-        &self, ptr: NonNull<u8>, old: Layout, new: Layout,
-    ) -> Result<NonNull<[u8]>, AllocError> {
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         // SAFETY: the caller supplies the same live allocation and valid growth layouts.
         let block = unsafe { self.grow(ptr, old, new)? };
         // SAFETY: grow committed this tail. It may contain bytes from before a shrink.
@@ -134,10 +128,7 @@ unsafe impl Allocator for RegionAlloc {
     }
 
     unsafe fn shrink(&self, ptr: NonNull<u8>, _old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        if ptr != self.region.base()
-            || new.size() > self.region.committed()
-            || new.align() > blaze_mem::page_size()
-        {
+        if ptr != self.region.base() || new.size() > self.region.committed() || new.align() > blaze_mem::page_size() {
             return Err(AllocError);
         }
         Ok(NonNull::slice_from_raw_parts(ptr, new.size()))

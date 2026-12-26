@@ -210,10 +210,7 @@ impl<A: Allocator> Comparator<A> {
 
     /// Whether this comparator lets a pre-release of `v`'s `major.minor.patch` in.
     pub fn admits_pre_of<B: Allocator>(&self, v: &Version<B>) -> bool {
-        self.major == v.major
-            && self.minor == Some(v.minor)
-            && self.patch == Some(v.patch)
-            && !self.pre.is_empty()
+        self.major == v.major && self.minor == Some(v.minor) && self.patch == Some(v.patch) && !self.pre.is_empty()
     }
 
     fn pre_cmp<B: Allocator>(&self, v: &Version<B>, long: &[Long]) -> core::cmp::Ordering {
@@ -313,13 +310,7 @@ impl<A: Allocator> Comparator<A> {
 
 impl<A: Allocator + Clone> Clone for Comparator<A> {
     fn clone(&self) -> Comparator<A> {
-        Comparator {
-            op: self.op,
-            major: self.major,
-            minor: self.minor,
-            patch: self.patch,
-            pre: self.pre.clone(),
-        }
+        Comparator { op: self.op, major: self.major, minor: self.minor, patch: self.patch, pre: self.pre.clone() }
     }
 }
 

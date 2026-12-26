@@ -134,16 +134,20 @@ pub const FunctionCode = struct {
     }
 };
 
+const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
+
 const CompileFn = *const fn (
     Allocator,
     *const ssa.Function,
     CodegenMode,
+    CpuFeatures,
     *FunctionCode,
     ?*@import("../../ir/explain.zig").Trace,
 ) CodegenError!u32;
 const Batch = struct {
     module: *const ssa.Module,
     mode: CodegenMode,
+    cpu: CpuFeatures,
     results: []FunctionCode,
     order: []usize,
     lower: CompileFn,
@@ -174,6 +178,7 @@ const Batch = struct {
             a,
             &self.module.functions.items[i],
             self.mode,
+            self.cpu,
             result,
             @import("../../ir/explain.zig").Trace.get(self.module, i),
         );
@@ -221,6 +226,7 @@ pub fn compile(
     a: Allocator,
     m: *const ssa.Module,
     mode: CodegenMode,
+    cpu: CpuFeatures,
     lower: CompileFn,
     store: ?*saved.Store,
 ) CodegenError!CompiledModule {
@@ -253,6 +259,7 @@ pub fn compile(
         .store = store,
         .module = m,
         .mode = mode,
+        .cpu = cpu,
         .results = results,
         .order = order,
         .lower = lower,

@@ -124,7 +124,9 @@ mod tests {
 
     #[test]
     fn calls_hide_indices_and_leave_escaped_text_on_one_line() {
-        let code = parse(r#"(code 2 1 (and (call 0 "app::is_new" (io) (field (arg 0) "path" 1)) (call 1 "core::str::<impl str>::ends_with" () (deref (field (arg 0) "name" 0)) (str "a b\n"))))"#);
+        let code = parse(
+            r#"(code 2 1 (and (call 0 "app::is_new" (io) (field (arg 0) "path" 1)) (call 1 "core::str::<impl str>::ends_with" () (deref (field (arg 0) "name" 0)) (str "a b\n"))))"#,
+        );
         assert_eq!(expression(&code, code.root), r#"is_new(path) && name.ends_with("a b\n")"#);
     }
 }

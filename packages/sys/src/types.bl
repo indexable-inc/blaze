@@ -190,12 +190,19 @@ impl Timespec {
     /// `time` as a timespec; its seconds stop at `i64::MAX` (292 billion years).
     pub const fn from_duration(time: Duration) -> Timespec {
         let secs = time.as_secs();
-        let sec = if secs > u64::from_ne_bytes(i64::MAX.to_ne_bytes()) { i64::MAX } else { i64::from_ne_bytes(secs.to_ne_bytes()) };
+        let sec = if secs > u64::from_ne_bytes(i64::MAX.to_ne_bytes()) {
+            i64::MAX
+        } else {
+            i64::from_ne_bytes(secs.to_ne_bytes())
+        };
         Timespec { sec, nsec: i64::from_ne_bytes(u32_to_u64(time.subsec_nanos()).to_ne_bytes()) }
     }
 
     /// The timespec as a duration; `None` for a negative one or nanoseconds out of range.
-    #[blaze::limit(panic, trusted = "Duration::new panics only when nanos of 1_000_000_000 or more carry the seconds past u64::MAX; nsec is refused above before it is called")]
+    #[blaze::limit(
+        panic,
+        trusted = "Duration::new panics only when nanos of 1_000_000_000 or more carry the seconds past u64::MAX; nsec is refused above before it is called"
+    )]
     #[blaze::may(panic)]
     pub const fn to_duration(self) -> Option<Duration> {
         if self.sec < 0 || self.nsec < 0 || self.nsec >= 1_000_000_000 {

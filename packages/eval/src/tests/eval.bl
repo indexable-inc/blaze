@@ -26,11 +26,9 @@ use std::cell::RefCell;
 use blaze_sim::{Config, Tape};
 
 use super::{Plant, check, control, root, world};
-use blaze_ids::ContentId;
 use crate::{At, Called, Eval, Graph, Handler, Key, MemoLimit, Nested, Next, Point, Provenance};
-use blaze_runtime::{
-    cx::Cx,
-};
+use blaze_ids::ContentId;
+use blaze_runtime::cx::Cx;
 
 /// Room for every entry a plan can make: only the entry limit evicts.
 const ROOMY: usize = 1 << 20;
@@ -120,10 +118,7 @@ fn run_values(plan: &Values, plant: Plant) -> Result<(), String> {
             None => model.push((call, got)),
         }
         if got != plain(call) {
-            return Err(format!(
-                "call {at} {call:?} gave {got}, where the plain function gives {}",
-                plain(call)
-            ));
+            return Err(format!("call {at} {call:?} gave {got}, where the plain function gives {}", plain(call)));
         }
     }
     Ok(())
@@ -219,10 +214,7 @@ fn run_limits(plan: &Limits, plant: Plant) -> Result<(), String> {
         let runs = count.runs.borrow();
         let ran: u64 = runs.iter().map(|&(_, count)| u64::from(count)).sum();
         if ran != stats.computed {
-            return Err(format!(
-                "after call {at} the bodies ran {ran} times and the memo says {}",
-                stats.computed
-            ));
+            return Err(format!("after call {at} the bodies ran {ran} times and the memo says {}", stats.computed));
         }
         // Under its limit so far: nothing dropped, nothing refused.
         if stats.evicted == 0 && stats.uncached == 0 {
@@ -378,13 +370,9 @@ fn run_traced(plan: &Traced, plant: Plant) -> Result<(), String> {
         return Err(format!("the graph's roots are {recorded:?}, and the program called {roots:?}"));
     }
     for (call, inputs) in &model {
-        let recorded = graph
-            .inputs_of(call.point, &call.key, |inputs| inputs.to_vec())
-            .map_err(|e| e.to_string())?;
+        let recorded = graph.inputs_of(call.point, &call.key, |inputs| inputs.to_vec()).map_err(|e| e.to_string())?;
         if recorded.as_ref() != Some(inputs) {
-            return Err(format!(
-                "the graph says {call:?} called {recorded:?}, and its body called {inputs:?}"
-            ));
+            return Err(format!("the graph says {call:?} called {recorded:?}, and its body called {inputs:?}"));
         }
     }
     Ok(())

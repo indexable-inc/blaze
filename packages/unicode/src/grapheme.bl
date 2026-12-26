@@ -74,8 +74,8 @@ impl<'a> Iterator for Graphemes<'a> {
             let joined = match before {
                 Break::Cr => after == Break::Lf,
                 Break::Control | Break::Lf => false,
-                Break::Any | Break::Extend | Break::Pictographic | Break::Zwj | Break::Regional
-                | Break::L | Break::Lv | Break::Lvt | Break::V | Break::T => match after {
+                Break::Any | Break::Extend | Break::Pictographic | Break::Zwj | Break::Regional | Break::L
+                | Break::Lv | Break::Lvt | Break::V | Break::T => match after {
                     Break::Extend | Break::Zwj => true,
                     Break::L | Break::Lv | Break::Lvt => before == Break::L,
                     Break::V => matches!(before, Break::L | Break::Lv | Break::V),
@@ -93,8 +93,8 @@ impl<'a> Iterator for Graphemes<'a> {
             pictographic = match after {
                 Break::Pictographic => Some(false),
                 Break::Extend | Break::Zwj => (pictographic == Some(false)).then_some(after == Break::Zwj),
-                Break::Any | Break::Cr | Break::Lf | Break::Control | Break::Regional
-                | Break::L | Break::V | Break::T | Break::Lv | Break::Lvt => None,
+                Break::Any | Break::Cr | Break::Lf | Break::Control | Break::Regional | Break::L | Break::V
+                | Break::T | Break::Lv | Break::Lvt => None,
             };
             before = after;
         }

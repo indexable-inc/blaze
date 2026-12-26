@@ -128,8 +128,7 @@ pub(crate) fn reduce_tree_iter<M: Monoid + Copy>(xs: impl ExactSizeIterator<Item
 
     // Fold remaining subtrees from right (lowest bit) to left (highest bit) while preserving
     // original left-to-right operand ordering: `combine(left_subtree, right_acc)`.
-    stack.into_iter().flatten().reduce(|right, left| M::combine(left, right))
-        .unwrap_or_else(M::identity)
+    stack.into_iter().flatten().reduce(|right, left| M::combine(left, right)).unwrap_or_else(M::identity)
 }
 
 /// Error returned when pushing onto a [`Worklist`] at full capacity.

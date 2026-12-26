@@ -116,22 +116,32 @@ pub fn kind_of(path: &str) -> &'static str {
     let base = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     match base.as_str() {
         "flake.nix" | "default.nix" | "shell.nix" => return "nix",
-        "cargo.lock" | "flake.lock" | "package-lock.json" | "yarn.lock" | "bun.lock" | "bun.lockb" | "pnpm-lock.yaml" | "uv.lock" | "poetry.lock"
-        | "gemfile.lock" | "go.sum" => {
+        "cargo.lock" | "flake.lock" | "package-lock.json" | "yarn.lock" | "bun.lock" | "bun.lockb"
+        | "pnpm-lock.yaml" | "uv.lock" | "poetry.lock" | "gemfile.lock" | "go.sum" => {
             return "lock";
         }
-        ".gitignore" | ".gitattributes" | ".gitmodules" | ".gitkeep" | ".ignore" | ".dockerignore" | ".npmignore" | ".prettierignore" => {
+        ".gitignore" | ".gitattributes" | ".gitmodules" | ".gitkeep" | ".ignore" | ".dockerignore" | ".npmignore"
+        | ".prettierignore" => {
             return "git";
         }
         ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile" | ".zshenv" | ".envrc" => return "shell",
-        "dockerfile" | "containerfile" | "docker-compose.yml" | "docker-compose.yaml" | "compose.yml" | "compose.yaml" => return "docker",
+        "dockerfile"
+        | "containerfile"
+        | "docker-compose.yml"
+        | "docker-compose.yaml"
+        | "compose.yml"
+        | "compose.yaml" => return "docker",
         ".editorconfig" => return "editorconfig",
-        "makefile" | "gnumakefile" | "justfile" | ".env" | ".npmrc" | ".clang-format" | "rustfmt.toml" | ".rustfmt.toml" => return "config",
+        "makefile" | "gnumakefile" | "justfile" | ".env" | ".npmrc" | ".clang-format" | "rustfmt.toml"
+        | ".rustfmt.toml" => return "config",
         "gemfile" | "rakefile" => return "ruby",
         _ => {}
     }
     // LICENSE, LICENSE-MIT, LICENCE.txt, COPYING, NOTICE.
-    if ["license", "licence", "copying", "notice"].iter().any(|l| base.strip_prefix(l).is_some_and(|r| r.is_empty() || r.starts_with(['-', '.']))) {
+    if ["license", "licence", "copying", "notice"]
+        .iter()
+        .any(|l| base.strip_prefix(l).is_some_and(|r| r.is_empty() || r.starts_with(['-', '.'])))
+    {
         return "license";
     }
     if base.starts_with("dockerfile.") || base.ends_with(".dockerfile") {
@@ -183,12 +193,31 @@ mod tests {
     fn a_place_maps_by_its_name_then_its_extension() {
         let of = kind_of;
         assert_eq!((of("crates/a/src/lib.rs"), of("/x/Cargo.toml"), of("flake.nix")), ("rust", "toml", "nix"));
-        assert_eq!((of("Cargo.lock"), of("deps.lock"), of("package-lock.json")), ("lock", "lock", "lock"), "a lock file by its name");
-        assert_eq!((of(".gitignore"), of("a/.dockerignore"), of("Dockerfile"), of("api.Dockerfile")), ("git", "git", "docker", "docker"));
-        assert_eq!((of("LICENSE"), of("LICENSE-MIT"), of("COPYING.txt"), of("licenses.rs")), ("license", "license", "license", "rust"));
-        assert_eq!((of("AGENTS.md"), of("README"), of("justfile"), of("a.unknown")), ("markdown", "text", "config", "text"));
-        assert_eq!((of("src/"), of(".github/"), of("x.TSX"), of("a.tar.gz")), ("folder", "folder_github", "tsx", "archive"));
-        assert_eq!((kind_at("/Volumes/Projects/blaze", true), kind_at("/r/.github", true), kind_at("/r/a.rs", false)), ("folder", "folder_github", "rust"));
+        assert_eq!(
+            (of("Cargo.lock"), of("deps.lock"), of("package-lock.json")),
+            ("lock", "lock", "lock"),
+            "a lock file by its name"
+        );
+        assert_eq!(
+            (of(".gitignore"), of("a/.dockerignore"), of("Dockerfile"), of("api.Dockerfile")),
+            ("git", "git", "docker", "docker")
+        );
+        assert_eq!(
+            (of("LICENSE"), of("LICENSE-MIT"), of("COPYING.txt"), of("licenses.rs")),
+            ("license", "license", "license", "rust")
+        );
+        assert_eq!(
+            (of("AGENTS.md"), of("README"), of("justfile"), of("a.unknown")),
+            ("markdown", "text", "config", "text")
+        );
+        assert_eq!(
+            (of("src/"), of(".github/"), of("x.TSX"), of("a.tar.gz")),
+            ("folder", "folder_github", "tsx", "archive")
+        );
+        assert_eq!(
+            (kind_at("/Volumes/Projects/blaze", true), kind_at("/r/.github", true), kind_at("/r/a.rs", false)),
+            ("folder", "folder_github", "rust")
+        );
     }
 
     #[test]
@@ -198,7 +227,13 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), KINDS.len(), "each kind once");
-        assert_eq!((drawing("rust"), drawing("folder"), drawing("tsx"), drawing("no-such")), ("rust", "folder", "typeScript", "text"));
-        assert_eq!((kind_named("RS"), kind_named("dir"), kind_named("h"), kind_named("nope")), (Some("rust"), Some("folder"), Some("header"), None));
+        assert_eq!(
+            (drawing("rust"), drawing("folder"), drawing("tsx"), drawing("no-such")),
+            ("rust", "folder", "typeScript", "text")
+        );
+        assert_eq!(
+            (kind_named("RS"), kind_named("dir"), kind_named("h"), kind_named("nope")),
+            (Some("rust"), Some("folder"), Some("header"), None)
+        );
     }
 }

@@ -49,6 +49,12 @@
 //! committed. In a debug build (every test) a root dropped with a block still live panics naming
 //! the count: a leak is a test's failure.
 
+use blaze_own::alloc_ref::{Describe, Full, Who};
+use blaze_own::spin::{SpinMutex, SpinMutexOpts};
+use blaze_own::{
+    Alloc, Headed, Header, SharedAlloc,
+    blaze_int::{Int, idx},
+};
 use core::alloc::{AllocError, Allocator, Layout};
 use core::{
     fmt, hint,
@@ -56,12 +62,6 @@ use core::{
     ops::Range,
     ptr::{self, NonNull},
     sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicUsize, Ordering},
-};
-use blaze_own::alloc_ref::{Describe, Full, Who};
-use blaze_own::spin::{SpinMutex, SpinMutexOpts};
-use blaze_own::{
-    Alloc, Headed, Header, SharedAlloc,
-    blaze_int::{Int, idx},
 };
 
 use crate::{MemError, OsError, Region, Tag};
@@ -171,8 +171,12 @@ impl Refused {
         match self {
             Refused::Exhausted { wanted } => MemError::Exhausted { tag, reserved, wanted },
             Refused::Commit { bytes, errno } => MemError::Commit { tag, bytes, os: OsError::Kept { code: errno } },
-            Refused::TooLarge { wanted } => MemError::TooLarge { tag, what: "a block of a root (its largest class)", wanted },
-            Refused::Align { wanted } => MemError::TooLarge { tag, what: "a block's alignment in a root (at most 64 KiB)", wanted },
+            Refused::TooLarge { wanted } => {
+                MemError::TooLarge { tag, what: "a block of a root (its largest class)", wanted }
+            }
+            Refused::Align { wanted } => {
+                MemError::TooLarge { tag, what: "a block's alignment in a root (at most 64 KiB)", wanted }
+            }
         }
     }
 }
@@ -226,8 +230,8 @@ fn route_layout(layout: Layout) -> Result<LayoutRoute, Refused> {
     let page = crate::page_size();
     let align = layout.align().max(page);
     debug_assert!(align <= MAX_ALIGN && align.is_power_of_two());
-    let size = crate::align::checked_align_up(layout.size().max(1), page)
-        .ok_or(Refused::TooLarge { wanted: layout.size() })?;
+    let size =
+        crate::align::checked_align_up(layout.size().max(1), page).ok_or(Refused::TooLarge { wanted: layout.size() })?;
     Ok(LayoutRoute::Large { size, align })
 }
 
@@ -1080,7 +1084,8 @@ impl LargeState {
     /// reporting `Exhausted`.
     fn find_best_fit(&self, size: usize, align: usize, purged: u8, full_scan: bool) -> Option<(u32, usize)> {
         let min_bin = large_bin_of(size);
-        let (heads, mask) = if purged == 0 { (&self.warm_heads, self.warm_mask) } else { (&self.cold_heads, self.cold_mask) };
+        let (heads, mask) =
+            if purged == 0 { (&self.warm_heads, self.warm_mask) } else { (&self.cold_heads, self.cold_mask) };
         let mut m = mask & (!0u64 << min_bin);
         let scan_limit = if full_scan { usize::MAX } else { 32 };
         while m != 0 {
@@ -1256,7 +1261,7 @@ impl Root {
     /// its first block. Errs when the kernel refuses the reservation.
     ///
     /// A ROOT constructor (packages/mem/bounds-have-parents.md): its bound is a parent of
-        /// none, so it is for a program's entry, a stage with no task above it, and tests; anything
+    /// none, so it is for a program's entry, a stage with no task above it, and tests; anything
     /// inside a task takes a share of the task's frame instead (`Frame::shared_child`). The
     /// `freestanding-bound` lint reports it elsewhere.
     #[track_caller]
@@ -1354,7 +1359,8 @@ impl Root {
         // An already used root can still have free or purged extents at offset zero.
         // Append after all of them without making the root itself a client allocation.
         let start = this.large.0.state.get_mut().carved;
-        let end = start.checked_add(size)
+        let end = start
+            .checked_add(size)
             .filter(|&end| end <= this.large_region.reserved())
             .ok_or_else(|| Refused::Exhausted { wanted: size }.error(tag, total_reserved))?;
         this.large_region.ensure(end)?;
@@ -1408,7 +1414,8 @@ impl Root {
         }
         // A test's (debug) build: a block still live is a leak, the test's failure. Not while a
         // panic unwinds, which leaves blocks live by design and would abort on a second panic.
-        if cfg!(debug_assertions) && self.live_at_drop == LiveAtDrop::Refused && live != 0 && !std::thread::panicking() {
+        if cfg!(debug_assertions) && self.live_at_drop == LiveAtDrop::Refused && live != 0 && !std::thread::panicking()
+        {
             panic!(
                 "blaze_mem::Root ({}, {} bytes reserved) {doing} with {live} blocks ({bytes} bytes) still live: their \
                  owners leaked them (`mem::forget`, `Vec::leak`, `Box::leak`, a cycle of counted pointers)",
@@ -1487,11 +1494,9 @@ impl Root {
         };
         discard(&mut self.region, small_committed);
         *self.large.0.meta_committed.get_mut() = 0;
-        if let Some(mut meta) = core::mem::replace(
-            &mut self.large.0.meta,
-            crate::sync::once("blaze-mem root: large extent metadata"),
-        )
-        .into_inner()
+        if let Some(mut meta) =
+            core::mem::replace(&mut self.large.0.meta, crate::sync::once("blaze-mem root: large extent metadata"))
+                .into_inner()
         {
             discard(&mut meta, meta_committed);
             let installed = crate::sync::set_once(&self.large.0.meta, meta);
@@ -1599,10 +1604,7 @@ impl Root {
             return false;
         }
         if owner == usize::MAX
-            && self
-                .owner_shard
-                .compare_exchange(usize::MAX, shard_idx, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
+            && self.owner_shard.compare_exchange(usize::MAX, shard_idx, Ordering::Relaxed, Ordering::Relaxed).is_ok()
         {
             return false;
         }
@@ -1877,11 +1879,7 @@ impl Root {
                 Ok(start)
             }
             Err(why @ Refused::Exhausted { .. }) => {
-                if let Some(at) = self.steal_from_other_shards(shard_idx, class) {
-                    Ok(at)
-                } else {
-                    Err(why)
-                }
+                if let Some(at) = self.steal_from_other_shards(shard_idx, class) { Ok(at) } else { Err(why) }
             }
             Err(why) => Err(why),
         }
@@ -1893,10 +1891,8 @@ impl Root {
     #[cold]
     fn grow_large_nodes(&self, extra: u32) -> Result<(), Refused> {
         let tag = self.region.tag();
-        let meta = crate::sync::once_value(
-            self.large.0.meta.get_or_try_init(|| Region::reserve(META_RESERVE, tag)),
-        )
-        .map_err(|e| Refused::of_mem(&e, META_RESERVE))?;
+        let meta = crate::sync::once_value(self.large.0.meta.get_or_try_init(|| Region::reserve(META_RESERVE, tag)))
+            .map_err(|e| Refused::of_mem(&e, META_RESERVE))?;
 
         loop {
             let (new_cap, want_bytes) = {
@@ -1908,8 +1904,7 @@ impl Root {
                 let add_needed = idx(need_free - state.free_nodes);
                 let old_cap = idx(state.node_cap);
                 let grow = add_needed.max(META_GROW_SLOTS);
-                let new_cap_usize =
-                    old_cap.checked_add(grow).ok_or(Refused::Exhausted { wanted: usize::MAX })?;
+                let new_cap_usize = old_cap.checked_add(grow).ok_or(Refused::Exhausted { wanted: usize::MAX })?;
                 let new_cap = match u32::try_from(new_cap_usize) {
                     Ok(cap) if cap < NONE_NODE => cap,
                     Ok(_) | Err(_) => return Err(Refused::Exhausted { wanted: new_cap_usize }),
@@ -2073,9 +2068,7 @@ impl Root {
             }
 
             if need_ensure_end != 0 {
-                self.large_region
-                    .ensure(need_ensure_end)
-                    .map_err(|error| Refused::of_mem(&error, need_ensure_end))?;
+                self.large_region.ensure(need_ensure_end).map_err(|error| Refused::of_mem(&error, need_ensure_end))?;
             }
         }
     }
@@ -2341,11 +2334,8 @@ impl Root {
                 if carved_added.is_some() {
                     let [first, second, ..] = retained_nodes;
                     let extra_node = state.alloc_node();
-                    retained_nodes = if second == NONE_NODE {
-                        [first, extra_node, NONE_NODE]
-                    } else {
-                        [first, second, extra_node]
-                    };
+                    retained_nodes =
+                        if second == NONE_NODE { [first, extra_node, NONE_NODE] } else { [first, second, extra_node] };
                 }
             }
 
@@ -2376,7 +2366,11 @@ impl Root {
                 };
                 if let Err(err) = result {
                     state.rollback_grow_in_place(
-                        retained, (p_start, p_len), warm_piece, carved_added, &self.large.0.carved,
+                        retained,
+                        (p_start, p_len),
+                        warm_piece,
+                        carved_added,
+                        &self.large.0.carved,
                     );
                     return Err(Refused::of_mem(&err, p_len));
                 }
@@ -2409,13 +2403,9 @@ impl Root {
     fn adjust_live_bytes(&self, old_size: usize, new_size: usize) {
         let shard = self.shard(thread_shard());
         if new_size >= old_size {
-            shard
-                .live_bytes
-                .fetch_add(isize::try_from(new_size - old_size).unwrap_or(0), Ordering::Relaxed);
+            shard.live_bytes.fetch_add(isize::try_from(new_size - old_size).unwrap_or(0), Ordering::Relaxed);
         } else {
-            shard
-                .live_bytes
-                .fetch_sub(isize::try_from(old_size - new_size).unwrap_or(0), Ordering::Relaxed);
+            shard.live_bytes.fetch_sub(isize::try_from(old_size - new_size).unwrap_or(0), Ordering::Relaxed);
         }
     }
 
@@ -2442,10 +2432,7 @@ impl Root {
                     return Ok(NonNull::slice_from_raw_parts(self.region.at(at), new.size()));
                 }
             }
-            (
-                LayoutRoute::Large { size: old_size, .. },
-                LayoutRoute::Large { size: new_size, align: new_align },
-            ) => {
+            (LayoutRoute::Large { size: old_size, .. }, LayoutRoute::Large { size: new_size, align: new_align }) => {
                 let at = self.large_block_at(ptr);
                 if crate::align::is_aligned(at, new_align) {
                     if new_size == old_size {
@@ -2457,17 +2444,14 @@ impl Root {
                         self.adjust_live_bytes(old.size(), new.size());
                         return Ok(NonNull::slice_from_raw_parts(self.large_region.at(at), new.size()));
                     }
-                    if self
-                        .large_try_grow_in_place(at, old_size, new_size)
-                        .map_err(|why| self.refuse(why))?
-                    {
+                    if self.large_try_grow_in_place(at, old_size, new_size).map_err(|why| self.refuse(why))? {
                         self.adjust_live_bytes(old.size(), new.size());
                         return Ok(NonNull::slice_from_raw_parts(self.large_region.at(at), new.size()));
                     }
                 }
             }
-            (LayoutRoute::Small(_), LayoutRoute::Large { .. })
-            | (LayoutRoute::Large { .. }, LayoutRoute::Small(_)) => {}
+            (LayoutRoute::Small(_), LayoutRoute::Large { .. }) | (LayoutRoute::Large { .. }, LayoutRoute::Small(_)) => {
+            }
         }
 
         let moved = self.allocate(new)?;
@@ -2517,7 +2501,8 @@ impl Root {
                 );
                 if p_start + p_len == n.start {
                     assert_ne!(
-                        p_purged, n.purged,
+                        p_purged,
+                        n.purged,
                         "adjacent same-state extents [{p_start}..{}) and [{}..{}) failed to coalesce",
                         p_start + p_len,
                         n.start,
@@ -2548,11 +2533,7 @@ impl Root {
         assert_eq!(avl_count, state.free_extents, "AVL node count mismatch");
         assert_eq!(avl_warm, state.warm_free_bytes, "warm_free_bytes mismatch");
         assert_eq!(avl_cold, state.cold_free_bytes, "cold_free_bytes mismatch");
-        assert_eq!(
-            avl_cold,
-            self.large.0.purged_bytes.load(Ordering::Acquire),
-            "purged_bytes atomic mismatch"
-        );
+        assert_eq!(avl_cold, self.large.0.purged_bytes.load(Ordering::Acquire), "purged_bytes atomic mismatch");
         assert_eq!(state.carved, self.large.0.carved.load(Ordering::Acquire), "large carved mirror mismatch");
 
         // 2. Verify warm & cold size-bin doubly-linked lists and bitmasks match the AVL tree.
@@ -2601,11 +2582,7 @@ impl Root {
         // 3. Verify descriptor freelist conservation: `free_extents + free_nodes == node_cap`
         //    and `free_nodes >= live_blocks`.
         assert!(state.free_nodes >= state.live_blocks, "free_nodes < live_blocks invariant violated");
-        assert_eq!(
-            state.free_extents + state.free_nodes,
-            state.node_cap,
-            "descriptor conservation violated"
-        );
+        assert_eq!(state.free_extents + state.free_nodes, state.node_cap, "descriptor conservation violated");
     }
 
     /// Test-only snapshot of large-heap telemetry: `(carved, warm_free_bytes, cold_free_bytes, free_extents)`.
@@ -2724,8 +2701,7 @@ impl Describe for Root {
         let MemError::Exhausted { wanted, .. } = self.refused_why()? else {
             return None;
         };
-        let used =
-            self.carved.0.load(Ordering::Acquire) + self.large.0.carved.load(Ordering::Acquire);
+        let used = self.carved.0.load(Ordering::Acquire) + self.large.0.carved.load(Ordering::Acquire);
         Some(Full { who: self.who, bound: self.total_reserved(), used, wanted })
     }
 
@@ -3043,7 +3019,9 @@ mod magazine_tests {
                                 // SAFETY: the guard owns this allocation from shared, even on unwind.
                                 unsafe { shared.deallocate(ptr, layout) };
                             });
-                            with alloc = local { held.push(item); }
+                            with alloc = local {
+                                held.push(item);
+                            }
                         }
                         for item in held.as_slice() {
                             let (ptr, layout, fill) = **item;
@@ -3102,11 +3080,7 @@ mod magazine_tests {
         drop(root);
 
         // 3. Dropping a second Root while threads are still alive succeeds with zero TLS races.
-        let root2 = ok(Root::new(RootOpts {
-            reserve: 2 << 20,
-            tag: Tag::Other,
-            live_at_drop: LiveAtDrop::Refused,
-        }));
+        let root2 = ok(Root::new(RootOpts { reserve: 2 << 20, tag: Tag::Other, live_at_drop: LiveAtDrop::Refused }));
         let l = ok(Layout::from_size_align(64, 16));
         let p = ok(root2.alloc().allocate(l)).cast::<u8>();
         // SAFETY: live block from `root2`.

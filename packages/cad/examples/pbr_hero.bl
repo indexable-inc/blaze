@@ -28,8 +28,9 @@ use blaze_cad::prelude::{
     Graph, ImageData, ImageId, Length, LoftOpts, Material, MaterialLook, MaterialRole, Model, ModelError, ModelOpts,
     NormalTexture, OcclusionTexture, OffsetOpts, OwnedTexture, PartBudget, PartId, PartOpts, PartSocket, PbrMeshOpts,
     PbrOpts, PbrTextures, Placement, PreparedMeshScene, ProceduralKind, Profile, ProfileOpts, Projection, RepeatOpts,
-    Sheen, SmartMaterial, Solid, SphereOpts, Station, TextureImage, TextureRef, TorusOpts, Transmission, TriangleBudget,
-    Up, UvAxis, UvGrainAxis, UvMode, View, build_game_asset, finish_pbr_frame, mm3, synthesize_cc0_pack,
+    Sheen, SmartMaterial, Solid, SphereOpts, Station, TextureImage, TextureRef, TorusOpts, Transmission,
+    TriangleBudget, Up, UvAxis, UvGrainAxis, UvMode, View, build_game_asset, finish_pbr_frame, mm3,
+    synthesize_cc0_pack,
 };
 use blaze_own::{DropWith, LinearGuard, cap};
 
@@ -48,7 +49,16 @@ fn place_rot(x: f64, y: f64, z: f64, rot: Placement) -> Placement {
     shift(x, y, z).then_after(&rot)
 }
 
-fn pbox(g: &mut Graph<'_>, sx: f64, sy: f64, sz: f64, r: f64, x: f64, y: f64, z: f64) -> Result<Solid<Exact>, CadError> {
+fn pbox(
+    g: &mut Graph<'_>,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    r: f64,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> Result<Solid<Exact>, CadError> {
     let b = g.cuboid(BoxOpts { size: mm3(sx, sy, sz), round: mm(r), .. })?;
     g.place(b, shift(x, y, z))
 }
@@ -72,7 +82,11 @@ fn add_part<K: blaze_cad_field::Ex + blaze_cad_field::Weakens<Bound>>(
     Ok(id)
 }
 
-fn save_png(path: &std::path::Path, pic: &blaze_cad_picture::Picture<'_>, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
+fn save_png(
+    path: &std::path::Path,
+    pic: &blaze_cad_picture::Picture<'_>,
+    alloc: blaze_own::Alloc<'_>,
+) -> Result<(), String> {
     let bytes = pic
         .png(blaze_cad_out::PngOpts {
             level: blaze_deflate::Level::Fast,
@@ -112,11 +126,7 @@ fn render_parallel_pbr<'a>(
         move |v| v.drop_with(alloc),
     );
 
-    let params = blaze_cad_picture::PbrRenderParams {
-        material_looks: looks,
-        supersample,
-        ..
-    };
+    let params = blaze_cad_picture::PbrRenderParams { material_looks: looks, supersample, .. };
     let scene_ref = scene.as_ref();
 
     let workers = u32::try_from(threads.clamp(1, MAX_THREADS)).map_err(|e| format!("thread count: {e}"))?;
@@ -139,7 +149,16 @@ fn render_parallel_pbr<'a>(
             let y1 = (y0 + rows_per).min(height);
 
             match std::thread::Builder::new().spawn_scoped(scope, move || {
-                scene_ref.render_pbr_rows(View { eye, target, projection, width, height, .. }, &params, pbr, y0, y1, hc, gc, dc)
+                scene_ref.render_pbr_rows(
+                    View { eye, target, projection, width, height, .. },
+                    &params,
+                    pbr,
+                    y0,
+                    y1,
+                    hc,
+                    gc,
+                    dc,
+                )
             }) {
                 Ok(worker) => *slot = Some((y0, y1, worker)),
                 Err(e) => {
@@ -164,8 +183,18 @@ fn render_parallel_pbr<'a>(
         outcome
     })?;
 
-    finish_pbr_frame(hdr.as_mut_slice(), gbuf.as_slice(), depth.as_slice(), width, height, pbr, total_stats, alloc, alloc)
-        .map_err(|e| format!("finish pbr frame: {e:?}"))
+    finish_pbr_frame(
+        hdr.as_mut_slice(),
+        gbuf.as_slice(),
+        depth.as_slice(),
+        width,
+        height,
+        pbr,
+        total_stats,
+        alloc,
+        alloc,
+    )
+    .map_err(|e| format!("finish pbr frame: {e:?}"))
 }
 
 // =============================================================================
@@ -219,11 +248,21 @@ fn build_cabin(model: &mut Model<'_>) -> Result<Solid<Bound>, ModelError> {
         let clip_box = g.cuboid(BoxOpts { size: mm3(5400.0, 4200.0, 2000.0), .. })?;
         let clip_front = g.place(
             clip_box,
-            place_rot(0.0, -1600.0 - 438.4, 3979.0 - 1600.0 * 0.48773 + 898.8, Placement::rotation(Axis::X, Angle::degrees(26.0))),
+            place_rot(
+                0.0,
+                -1600.0 - 438.4,
+                3979.0 - 1600.0 * 0.48773 + 898.8,
+                Placement::rotation(Axis::X, Angle::degrees(26.0)),
+            ),
         )?;
         let clip_back = g.place(
             clip_box,
-            place_rot(0.0, 1600.0 + 438.4, 3979.0 - 1600.0 * 0.48773 + 898.8, Placement::rotation(Axis::X, Angle::degrees(-26.0))),
+            place_rot(
+                0.0,
+                1600.0 + 438.4,
+                3979.0 - 1600.0 * 0.48773 + 898.8,
+                Placement::rotation(Axis::X, Angle::degrees(-26.0)),
+            ),
         )?;
         let full_shell = g.difference(tall_shell, clip_front)?;
         let full_shell = g.difference(full_shell, clip_back)?;
@@ -241,10 +280,14 @@ fn build_cabin(model: &mut Model<'_>) -> Result<Solid<Bound>, ModelError> {
         let walls = g.difference(walls, door_cut)?;
 
         // 2: Watertight 26° Pitched Welsh Slate Gable Roof
-        let slope_front = g.cuboid(BoxOpts { size: mm3(5920.0, 3680.0, 155.0), round: mm(12.0), name: Some("roof_front") })?;
-        let slope_front = g.place(slope_front, place_rot(0.0, -1640.0, 3272.0, Placement::rotation(Axis::X, Angle::degrees(26.0))))?;
-        let slope_back = g.cuboid(BoxOpts { size: mm3(5920.0, 2680.0, 155.0), round: mm(12.0), name: Some("roof_back") })?;
-        let slope_back = g.place(slope_back, place_rot(0.0, 1190.0, 3492.0, Placement::rotation(Axis::X, Angle::degrees(-26.0))))?;
+        let slope_front =
+            g.cuboid(BoxOpts { size: mm3(5920.0, 3680.0, 155.0), round: mm(12.0), name: Some("roof_front") })?;
+        let slope_front =
+            g.place(slope_front, place_rot(0.0, -1640.0, 3272.0, Placement::rotation(Axis::X, Angle::degrees(26.0))))?;
+        let slope_back =
+            g.cuboid(BoxOpts { size: mm3(5920.0, 2680.0, 155.0), round: mm(12.0), name: Some("roof_back") })?;
+        let slope_back =
+            g.place(slope_back, place_rot(0.0, 1190.0, 3492.0, Placement::rotation(Axis::X, Angle::degrees(-26.0))))?;
         let roof = g.union(slope_front, slope_back)?;
 
         // 2b: Aged Copper Architectural Ridge Flashing, Front Eave Fascia Drip, Half-Round Rain Gutter & Downspout!
@@ -303,9 +346,11 @@ fn build_cabin(model: &mut Model<'_>) -> Result<Solid<Bound>, ModelError> {
         let rtails = g.linear_repeat(rtail, RepeatOpts { axis: Axis::X, step: mm(740.0), count: 8, .. })?;
         let rtails = g.place(rtails, shift(-2590.0, -3040.0, 2415.0))?;
         let barge_fr = g.cuboid(BoxOpts { size: mm3(76.0, 3720.0, 195.0), round: mm(8.0), .. })?;
-        let barge_fr = g.place(barge_fr, place_rot(2955.0, -1640.0, 3225.0, Placement::rotation(Axis::X, Angle::degrees(26.0))))?;
+        let barge_fr =
+            g.place(barge_fr, place_rot(2955.0, -1640.0, 3225.0, Placement::rotation(Axis::X, Angle::degrees(26.0))))?;
         let barge_bk = g.cuboid(BoxOpts { size: mm3(76.0, 2720.0, 195.0), round: mm(8.0), .. })?;
-        let barge_bk = g.place(barge_bk, place_rot(2955.0, 1190.0, 3445.0, Placement::rotation(Axis::X, Angle::degrees(-26.0))))?;
+        let barge_bk =
+            g.place(barge_bk, place_rot(2955.0, 1190.0, 3445.0, Placement::rotation(Axis::X, Angle::degrees(-26.0))))?;
 
         // Handcrafted solid-cedar craftsman bench resting on the left side of the front porch!
         let bench_seat = pbox(g, 1120.0, 420.0, 62.0, 10.0, -1480.0, -2180.0, 815.0)?;
@@ -398,7 +443,8 @@ fn build_cabin(model: &mut Model<'_>) -> Result<Solid<Bound>, ModelError> {
         let wa_jl = pbox(g, 130.0, 74.0, 460.0, 5.0, 2430.0, -405.0, 3440.0)?;
         let wa_jr = pbox(g, 130.0, 74.0, 460.0, 5.0, 2430.0, 405.0, 3440.0)?;
         let wa_mv = pbox(g, 74.0, 58.0, 440.0, 5.0, 2360.0, 0.0, 3440.0)?;
-        let win_side = g.union_all(&[ws_top, ws_sill, ws_jl, ws_jr, ws_mv1, ws_mv2, ws_mh, wa_top, wa_sill, wa_jl, wa_jr, wa_mv])?;
+        let win_side =
+            g.union_all(&[ws_top, ws_sill, ws_jl, ws_jr, ws_mv1, ws_mv2, ws_mh, wa_top, wa_sill, wa_jl, wa_jr, wa_mv])?;
 
         // 4e: Paneled Solid Dark Oak Front Door + Surround
         let d_top = pbox(g, 1140.0, 130.0, 88.0, 6.0, 0.0, -1730.0, 2595.0)?;
@@ -523,27 +569,9 @@ fn build_cabin(model: &mut Model<'_>) -> Result<Solid<Bound>, ModelError> {
         ])?;
 
         (
-            foundation,
-            walkway,
-            walls,
-            roof,
-            copper_trim,
-            chim,
-            porch_struct,
-            roof_rafters,
-            porch_rail_l,
-            porch_rail_r,
-            win_front,
-            win_side,
-            front_door,
-            porch_iron,
-            flue_iron,
-            interior_room,
-            glass,
-            glow,
-            firewood,
-            boulders,
-            ao_proxy,
+            foundation, walkway, walls, roof, copper_trim, chim, porch_struct, roof_rafters, porch_rail_l,
+            porch_rail_r, win_front, win_side, front_door, porch_iron, flue_iron, interior_room, glass, glow, firewood,
+            boulders, ao_proxy,
         )
     };
 
@@ -571,13 +599,25 @@ fn build_cabin(model: &mut Model<'_>) -> Result<Solid<Bound>, ModelError> {
     let fw_id = add_part(model, firewood, "stacked_firewood", MaterialRole(8), None, None)?;
     model.set_budget(
         fw_id,
-        PartBudget::Detailed { tolerance: Some(mm(14.0)), min_feature: Some(mm(32.0)), max_triangles: Some(TriangleBudget(2600)), max_error: None, weight: 1.0 },
+        PartBudget::Detailed {
+            tolerance: Some(mm(14.0)),
+            min_feature: Some(mm(32.0)),
+            max_triangles: Some(TriangleBudget(2600)),
+            max_error: None,
+            weight: 1.0,
+        },
     )?;
 
     let bld_id = add_part(model, boulders, "alpine_boulders", MaterialRole(11), None, None)?;
     model.set_budget(
         bld_id,
-        PartBudget::Detailed { tolerance: Some(mm(22.0)), min_feature: Some(mm(65.0)), max_triangles: Some(TriangleBudget(1800)), max_error: None, weight: 1.0 },
+        PartBudget::Detailed {
+            tolerance: Some(mm(22.0)),
+            min_feature: Some(mm(65.0)),
+            max_triangles: Some(TriangleBudget(1800)),
+            max_error: None,
+            weight: 1.0,
+        },
     )?;
 
     Ok(ao_proxy)
@@ -593,10 +633,22 @@ fn build_interceptor(model: &mut Model<'_>) -> Result<(), ModelError> {
         let rot_x90 = Placement::rotation(Axis::X, Angle::degrees(90.0));
 
         // 0: Seamless 5-station LOFTED supersonic stealth fighter fuselage + crisp tapered radome!
-        let s0 = g.profile(ProfileOpts { profile: Profile::RoundedRect { width: mm(300.0), height: mm(780.0), radius: mm(65.0) }, .. })?;
-        let s1 = g.profile(ProfileOpts { profile: Profile::RoundedRect { width: mm(370.0), height: mm(860.0), radius: mm(85.0) }, .. })?;
-        let s2 = g.profile(ProfileOpts { profile: Profile::RoundedRect { width: mm(360.0), height: mm(740.0), radius: mm(92.0) }, .. })?;
-        let s3 = g.profile(ProfileOpts { profile: Profile::RoundedRect { width: mm(250.0), height: mm(480.0), radius: mm(85.0) }, .. })?;
+        let s0 = g.profile(ProfileOpts {
+            profile: Profile::RoundedRect { width: mm(300.0), height: mm(780.0), radius: mm(65.0) },
+            ..
+        })?;
+        let s1 = g.profile(ProfileOpts {
+            profile: Profile::RoundedRect { width: mm(370.0), height: mm(860.0), radius: mm(85.0) },
+            ..
+        })?;
+        let s2 = g.profile(ProfileOpts {
+            profile: Profile::RoundedRect { width: mm(360.0), height: mm(740.0), radius: mm(92.0) },
+            ..
+        })?;
+        let s3 = g.profile(ProfileOpts {
+            profile: Profile::RoundedRect { width: mm(250.0), height: mm(480.0), radius: mm(85.0) },
+            ..
+        })?;
         let s4 = g.profile(ProfileOpts { profile: Profile::Circle { radius: mm(26.0) }, .. })?;
         let loft_body = g.loft(LoftOpts {
             stations: &[
@@ -636,17 +688,14 @@ fn build_interceptor(model: &mut Model<'_>) -> Result<(), ModelError> {
         let wing_slab = g.grow(wing_core, OffsetOpts { by: mm(16.0), .. })?;
         let wing_slab = g.place(wing_slab, shift(-180.0, 0.0, -30.0))?;
 
-        let fin_pts = [
-            [mm(300.0), mm(0.0)],
-            [mm(-150.0), mm(520.0)],
-            [mm(-420.0), mm(500.0)],
-            [mm(-300.0), mm(0.0)],
-        ];
+        let fin_pts = [[mm(300.0), mm(0.0)], [mm(-150.0), mm(520.0)], [mm(-420.0), mm(500.0)], [mm(-300.0), mm(0.0)]];
         let fin_prof = g.profile(ProfileOpts { profile: Profile::Polygon { points: &fin_pts }, .. })?;
         let fin_core = g.extrude(fin_prof, ExtrudeOpts { height: mm(26.0), .. })?;
         let fin_raw = g.grow(fin_core, OffsetOpts { by: mm(12.0), .. })?;
-        let fin_l = g.place(fin_raw, place_rot(-740.0, 470.0, 75.0, Placement::rotation(Axis::X, Angle::degrees(68.0))))?;
-        let fin_r = g.place(fin_raw, place_rot(-740.0, -470.0, 75.0, Placement::rotation(Axis::X, Angle::degrees(112.0))))?;
+        let fin_l =
+            g.place(fin_raw, place_rot(-740.0, 470.0, 75.0, Placement::rotation(Axis::X, Angle::degrees(68.0))))?;
+        let fin_r =
+            g.place(fin_raw, place_rot(-740.0, -470.0, 75.0, Placement::rotation(Axis::X, Angle::degrees(112.0))))?;
 
         let pod_l = pbox(g, 560.0, 66.0, 86.0, 20.0, -860.0, 1670.0, -30.0)?;
         let pod_r = pbox(g, 560.0, 66.0, 86.0, 20.0, -860.0, -1670.0, -30.0)?;
@@ -694,7 +743,8 @@ fn build_interceptor(model: &mut Model<'_>) -> Result<(), ModelError> {
         let bow = g.place(bow, rot_y90)?;
         let bow_clip = pbox(g, 200.0, 520.0, 260.0, 0.0, 0.0, 0.0, 130.0)?;
         let bow_arch = g.intersect(bow, bow_clip)?;
-        let bow_arch = g.place(bow_arch, place_rot(735.0, 0.0, 152.0, Placement::rotation(Axis::Y, Angle::degrees(-16.0))))?;
+        let bow_arch =
+            g.place(bow_arch, place_rot(735.0, 0.0, 152.0, Placement::rotation(Axis::Y, Angle::degrees(-16.0))))?;
 
         let hardware = g.union_all(&[
             nac_l.weaken::<Bound>(),
@@ -979,16 +1029,27 @@ fn main() -> Result<(), String> {
         )
         .map_err(|e| format!("cabin structural ao tape: {e:?}"))?;
 
-        let wood_pack = pack("wood", ProceduralKind::TimberPlanks { base_rgb: [0.32, 0.165, 0.070], planks: 8 }, tex_res)?;
-        let slate_pack = pack("slate", ProceduralKind::SlateShingles { base_rgb: [0.072, 0.095, 0.130], rows: 9, cols: 6 }, tex_res)?;
-        let stone_pack = pack("stone", ProceduralKind::AshlarStone { base_rgb: [0.23, 0.215, 0.195], rows: 7, cols: 4 }, tex_res)?;
-        let oak_pack = pack("oak", ProceduralKind::MilledWood { base_rgb: [0.13, 0.068, 0.034], roughness: 0.42 }, tex_res)?;
-        let copper_pack = pack("copper", ProceduralKind::AgedCopper { base_rgb: [0.46, 0.22, 0.12], patina: 0.28 }, tex_res)?;
-        let iron_pack = pack("iron", ProceduralKind::WroughtIron { base_rgb: [0.048, 0.052, 0.058], roughness: 0.44 }, tex_res)?;
+        let wood_pack =
+            pack("wood", ProceduralKind::TimberPlanks { base_rgb: [0.32, 0.165, 0.070], planks: 8 }, tex_res)?;
+        let slate_pack = pack(
+            "slate",
+            ProceduralKind::SlateShingles { base_rgb: [0.072, 0.095, 0.130], rows: 9, cols: 6 },
+            tex_res,
+        )?;
+        let stone_pack =
+            pack("stone", ProceduralKind::AshlarStone { base_rgb: [0.23, 0.215, 0.195], rows: 7, cols: 4 }, tex_res)?;
+        let oak_pack =
+            pack("oak", ProceduralKind::MilledWood { base_rgb: [0.13, 0.068, 0.034], roughness: 0.42 }, tex_res)?;
+        let copper_pack =
+            pack("copper", ProceduralKind::AgedCopper { base_rgb: [0.46, 0.22, 0.12], patina: 0.28 }, tex_res)?;
+        let iron_pack =
+            pack("iron", ProceduralKind::WroughtIron { base_rgb: [0.048, 0.052, 0.058], roughness: 0.44 }, tex_res)?;
         let bark_pack = pack("bark", ProceduralKind::TreeBark { base_rgb: [0.14, 0.09, 0.055] }, tex_res)?;
         let pine_pack = pack("pine", ProceduralKind::PineFoliage { base_rgb: [0.038, 0.088, 0.042] }, tex_res)?;
-        let warm_wood_pack = pack("interior wood", ProceduralKind::MilledWood { base_rgb: [0.44, 0.26, 0.12], roughness: 0.52 }, 256)?;
-        let rock_pack = pack("rock", ProceduralKind::WeatheredRock { base_rgb: [0.17, 0.165, 0.155], moss: 0.52 }, tex_res)?;
+        let warm_wood_pack =
+            pack("interior wood", ProceduralKind::MilledWood { base_rgb: [0.44, 0.26, 0.12], roughness: 0.52 }, 256)?;
+        let rock_pack =
+            pack("rock", ProceduralKind::WeatheredRock { base_rgb: [0.17, 0.165, 0.155], moss: 0.52 }, tex_res)?;
 
         let cabin_images = [
             texture_image("cedar_albedo", &wood_pack.textures().albedo),
@@ -1099,7 +1160,12 @@ fn main() -> Result<(), String> {
                     },
                     None,
                 );
-                eprintln!("part '{}' ({:.2}s): {:?}", p.name.as_str(), tp.elapsed().as_secs_f64(), res.as_ref().map(|a| a.triangles()));
+                eprintln!(
+                    "part '{}' ({:.2}s): {:?}",
+                    p.name.as_str(),
+                    tp.elapsed().as_secs_f64(),
+                    res.as_ref().map(|a| a.triangles())
+                );
             }
             format!("build cabin asset: {e:?}")
         })?;
@@ -1143,7 +1209,10 @@ fn main() -> Result<(), String> {
             },
             MaterialLook::NONE,
             MaterialLook::NONE,
-            MaterialLook { textures: copper_pack.view(0.65, false), smart: SmartMaterial { edge_wear: 0.22, grime: 0.35, dust: 0.06, ..SmartMaterial::PAINTED_METAL } },
+            MaterialLook {
+                textures: copper_pack.view(0.65, false),
+                smart: SmartMaterial { edge_wear: 0.22, grime: 0.35, dust: 0.06, ..SmartMaterial::PAINTED_METAL },
+            },
             MaterialLook { textures: iron_pack.view(0.85, false), smart: SmartMaterial::NONE },
             MaterialLook { textures: bark_pack.view(1.25, false), smart: SmartMaterial::WEATHERED_TIMBER },
             MaterialLook { textures: pine_pack.view(1.10, true), smart: SmartMaterial::NONE },
@@ -1155,18 +1224,26 @@ fn main() -> Result<(), String> {
         ];
 
         let t_ren = Instant::now();
-        let cabin_scene = cabin_asset.prepare_pbr_scene(&cabin_materials, alloc, alloc).map_err(|e| format!("prepare cabin scene: {e:?}"))?;
+        let cabin_scene = cabin_asset
+            .prepare_pbr_scene(&cabin_materials, alloc, alloc)
+            .map_err(|e| format!("prepare cabin scene: {e:?}"))?;
 
         let cabin_view = (mm3(6850.0, -9150.0, 1980.0), mm3(-180.0, -350.0, 2120.0), 35.0);
         let cabin_closeup = (mm3(2950.0, -5650.0, 1650.0), mm3(460.0, -1720.0, 1820.0), 34.0);
 
         render(
-            "cabin_golden_hour.png", &cabin_scene, &cabin_looks, cabin_view,
+            "cabin_golden_hour.png",
+            &cabin_scene,
+            &cabin_looks,
+            cabin_view,
             PbrOpts { aperture_radius_mm: 18.0, atmosphere_haze: 0.007, ..PbrOpts::GOLDEN_HOUR },
         )?;
 
         render(
-            "cabin_porch_closeup.png", &cabin_scene, &cabin_looks, cabin_closeup,
+            "cabin_porch_closeup.png",
+            &cabin_scene,
+            &cabin_looks,
+            cabin_closeup,
             PbrOpts { aperture_radius_mm: 14.0, atmosphere_haze: 0.005, ..PbrOpts::GOLDEN_HOUR },
         )?;
 
@@ -1190,10 +1267,20 @@ fn main() -> Result<(), String> {
         build_interceptor(&mut ship_model).map_err(|e| format!("build interceptor: {e:?}"))?;
         let ship_asm_tape = ship_model.assembly_tape(alloc).map_err(|e| format!("ship assembly tape: {e:?}"))?;
 
-        let hull_pack = pack("hull", ProceduralKind::HullPlating { base_rgb: [0.34, 0.37, 0.42], metallic: 0.84, roughness: 0.28, panels: 3 }, tex_res)?;
-        let wing_pack = pack("wing", ProceduralKind::HullPlating { base_rgb: [0.10, 0.115, 0.14], metallic: 0.42, roughness: 0.36, panels: 2 }, tex_res)?;
-        let ti_pack = pack("ti", ProceduralKind::BrushedMetal { base_rgb: [0.78, 0.80, 0.84], roughness: 0.22 }, tex_res)?;
-        let carbon_pack = pack("carbon", ProceduralKind::CarbonWeave { base_rgb: [0.06, 0.068, 0.078], roughness: 0.34 }, 256)?;
+        let hull_pack = pack(
+            "hull",
+            ProceduralKind::HullPlating { base_rgb: [0.34, 0.37, 0.42], metallic: 0.84, roughness: 0.28, panels: 3 },
+            tex_res,
+        )?;
+        let wing_pack = pack(
+            "wing",
+            ProceduralKind::HullPlating { base_rgb: [0.10, 0.115, 0.14], metallic: 0.42, roughness: 0.36, panels: 2 },
+            tex_res,
+        )?;
+        let ti_pack =
+            pack("ti", ProceduralKind::BrushedMetal { base_rgb: [0.78, 0.80, 0.84], roughness: 0.22 }, tex_res)?;
+        let carbon_pack =
+            pack("carbon", ProceduralKind::CarbonWeave { base_rgb: [0.06, 0.068, 0.078], roughness: 0.34 }, 256)?;
 
         let ship_images = [
             texture_image("hull_albedo", &hull_pack.textures().albedo),
@@ -1323,23 +1410,34 @@ fn main() -> Result<(), String> {
         ];
 
         let t_ren = Instant::now();
-        let ship_scene = ship_asset.prepare_pbr_scene(&ship_materials, alloc, alloc).map_err(|e| format!("prepare ship scene: {e:?}"))?;
+        let ship_scene = ship_asset
+            .prepare_pbr_scene(&ship_materials, alloc, alloc)
+            .map_err(|e| format!("prepare ship scene: {e:?}"))?;
 
         let ship_view_hero = (mm3(3680.0, -2850.0, 1080.0), mm3(180.0, 0.0, 40.0), 35.0);
         let ship_view_rear = (mm3(-3250.0, -1850.0, 720.0), mm3(-420.0, 0.0, 50.0), 35.0);
 
         render(
-            "interceptor_hangar.png", &ship_scene, &ship_looks, ship_view_hero,
+            "interceptor_hangar.png",
+            &ship_scene,
+            &ship_looks,
+            ship_view_hero,
             PbrOpts { aperture_radius_mm: 16.0, ..PbrOpts::HANGAR },
         )?;
 
         render(
-            "interceptor_rear_hangar.png", &ship_scene, &ship_looks, ship_view_rear,
+            "interceptor_rear_hangar.png",
+            &ship_scene,
+            &ship_looks,
+            ship_view_rear,
             PbrOpts { aperture_radius_mm: 14.0, ..PbrOpts::HANGAR },
         )?;
 
         render(
-            "interceptor_studio_pbr.png", &ship_scene, &ship_looks, ship_view_hero,
+            "interceptor_studio_pbr.png",
+            &ship_scene,
+            &ship_looks,
+            ship_view_hero,
             PbrOpts { aperture_radius_mm: 14.0, ..PbrOpts::STUDIO },
         )?;
 
@@ -1363,9 +1461,15 @@ fn main() -> Result<(), String> {
         build_camera_lens(&mut lens_model).map_err(|e| format!("build camera lens: {e:?}"))?;
         let lens_asm_tape = lens_model.assembly_tape(alloc).map_err(|e| format!("lens assembly tape: {e:?}"))?;
 
-        let anodized_pack = pack("anodized", ProceduralKind::WroughtIron { base_rgb: [0.052, 0.055, 0.062], roughness: 0.34 }, tex_res)?;
-        let ti_pack = pack("lens ti", ProceduralKind::BrushedMetal { base_rgb: [0.80, 0.82, 0.85], roughness: 0.18 }, tex_res)?;
-        let brass_pack = pack("lens brass", ProceduralKind::BrushedMetal { base_rgb: [0.88, 0.68, 0.30], roughness: 0.16 }, 256)?;
+        let anodized_pack = pack(
+            "anodized",
+            ProceduralKind::WroughtIron { base_rgb: [0.052, 0.055, 0.062], roughness: 0.34 },
+            tex_res,
+        )?;
+        let ti_pack =
+            pack("lens ti", ProceduralKind::BrushedMetal { base_rgb: [0.80, 0.82, 0.85], roughness: 0.18 }, tex_res)?;
+        let brass_pack =
+            pack("lens brass", ProceduralKind::BrushedMetal { base_rgb: [0.88, 0.68, 0.30], roughness: 0.16 }, 256)?;
 
         let lens_materials = [
             Material {
@@ -1485,12 +1589,17 @@ fn main() -> Result<(), String> {
         ];
 
         let t_ren = Instant::now();
-        let lens_scene = lens_asset.prepare_pbr_scene(&lens_materials, alloc, alloc).map_err(|e| format!("prepare lens scene: {e:?}"))?;
+        let lens_scene = lens_asset
+            .prepare_pbr_scene(&lens_materials, alloc, alloc)
+            .map_err(|e| format!("prepare lens scene: {e:?}"))?;
 
         let lens_view = (mm3(188.0, -142.0, 70.0), mm3(6.0, 0.0, 2.0), 30.0);
 
         render(
-            "camera_lens_macro.png", &lens_scene, &lens_looks, lens_view,
+            "camera_lens_macro.png",
+            &lens_scene,
+            &lens_looks,
+            lens_view,
             PbrOpts {
                 exposure: 1.18,
                 ground_colour: [0.048, 0.052, 0.058],

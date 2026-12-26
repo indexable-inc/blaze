@@ -537,7 +537,10 @@ mod tests {
     #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn host_path_reads_like_std_path() {
         use std::path::Path;
-        for raw in ["/", "", "a", "/a", "a/b", "/a/b/", "a//b", "//a", "/a/..", "a/.", ".", "x/.profile", "x/a.tar.gz", "./a", "../a"] {
+        for raw in [
+            "/", "", "a", "/a", "a/b", "/a/b/", "a//b", "//a", "/a/..", "a/.", ".", "x/.profile", "x/a.tar.gz", "./a",
+            "../a",
+        ] {
             let ours = HostPath::from_text(raw);
             let theirs = Path::new(raw);
             assert_eq!(
@@ -624,7 +627,8 @@ mod tests {
     #[test]
     #[blaze::may(panic, alloc, block, suspend, positions, state)]
     fn a_scan_of_fat_reference_pairs_finds_by_bytes() {
-        let vars = [(OsStr::from_text("A"), OsStr::from_text("1")), (OsStr::from_text("HOME"), OsStr::from_text("/home/b"))];
+        let vars =
+            [(OsStr::from_text("A"), OsStr::from_text("1")), (OsStr::from_text("HOME"), OsStr::from_text("/home/b"))];
         let hit = vars.iter().find(|(each, _)| each.as_bytes() == b"HOME").map(|(_, value)| value.as_bytes());
         assert_eq!(hit, Some(&b"/home/b"[..]));
         let by_eq = vars.iter().find(|(each, _)| *each == OsStr::from_text("HOME")).map(|(_, value)| value.as_bytes());

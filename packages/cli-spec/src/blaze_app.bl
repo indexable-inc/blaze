@@ -4,11 +4,13 @@
 
 use core::fmt;
 
-use blaze_own::Alloc;
-use blaze_own::cap::{String, Vec};
 pub use blaze_cli::CommandSpec;
 pub use blaze_cli::complete::{CompleteTarget, resolve_complete_target};
-use blaze_cli::{FlagSpec, OptSpec, PositionalSpec, PossibleValue, RenamedSpec, SubcommandSpec, ValueCompleter, ValueHint};
+use blaze_cli::{
+    FlagSpec, OptSpec, PositionalSpec, PossibleValue, RenamedSpec, SubcommandSpec, ValueCompleter, ValueHint,
+};
+use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec};
 
 use crate::{CliSpec, FlagSpec as CompletionFlag, SpecSource, SubcommandSpec as CompletionSubcommand};
 
@@ -166,11 +168,7 @@ const BUNDLE_SCOPE_VALUES: &[PossibleValue<'static>] = &[
         help: "Embed PGO-hot functions and entry roots in a standalone executable (default when `--bundle` has no value). Calling an omitted function exits 127.",
         ..
     },
-    PossibleValue {
-        name: "all",
-        help: "Embed all reachable JIT code in a self-contained portable executable",
-        ..
-    },
+    PossibleValue { name: "all", help: "Embed all reachable JIT code in a self-contained portable executable", .. },
 ];
 
 const ON_FAILURE_VALUES: &[PossibleValue<'static>] = &[
@@ -179,11 +177,7 @@ const ON_FAILURE_VALUES: &[PossibleValue<'static>] = &[
         help: "Keep scanning all remaining reachable symbols/tests after a failure or panic and emit a deduplicated crash report (default)",
         ..
     },
-    PossibleValue {
-        name: "fail-fast",
-        help: "Abort immediately on the first failing or panicking symbol/test",
-        ..
-    },
+    PossibleValue { name: "fail-fast", help: "Abort immediately on the first failing or panicking symbol/test", .. },
 ];
 
 const ON_FAILURE_OPT: OptSpec<'static> = OptSpec {
@@ -214,25 +208,16 @@ const TARGET_COMPLETERS: &[ValueCompleter<'static>] = &[
     ValueCompleter::Dynamic { kind: "run-target" },
 ];
 
-const WORKSPACE_PACKAGE_COMPLETERS: &[ValueCompleter<'static>] = &[
-    ValueCompleter::Dynamic { kind: "workspace-package" },
-];
+const WORKSPACE_PACKAGE_COMPLETERS: &[ValueCompleter<'static>] =
+    &[ValueCompleter::Dynamic { kind: "workspace-package" }];
 
-const WORKSPACE_BIN_COMPLETERS: &[ValueCompleter<'static>] = &[
-    ValueCompleter::Dynamic { kind: "workspace-bin" },
-];
+const WORKSPACE_BIN_COMPLETERS: &[ValueCompleter<'static>] = &[ValueCompleter::Dynamic { kind: "workspace-bin" }];
 
-const GRANT_SHORTHAND_COMPLETERS: &[ValueCompleter<'static>] = &[
-    ValueCompleter::Dynamic { kind: "grant-shorthand" },
-];
+const GRANT_SHORTHAND_COMPLETERS: &[ValueCompleter<'static>] = &[ValueCompleter::Dynamic { kind: "grant-shorthand" }];
 
-const EXPLAIN_CODE_COMPLETERS: &[ValueCompleter<'static>] = &[
-    ValueCompleter::Dynamic { kind: "explain-code" },
-];
+const EXPLAIN_CODE_COMPLETERS: &[ValueCompleter<'static>] = &[ValueCompleter::Dynamic { kind: "explain-code" }];
 
-const BLAZE_COMMAND_COMPLETERS: &[ValueCompleter<'static>] = &[
-    ValueCompleter::Dynamic { kind: "blaze-command" },
-];
+const BLAZE_COMMAND_COMPLETERS: &[ValueCompleter<'static>] = &[ValueCompleter::Dynamic { kind: "blaze-command" }];
 
 // ---------------------------------------------------------------------------
 // Shared positional specs
@@ -271,11 +256,7 @@ const CHECK_FLAGS: &[FlagSpec<'static>] = &[
         ..
     },
     FlagSpec { long: "each", help: "Report each body individually", .. },
-    FlagSpec {
-        long: "allow-unsafe",
-        help: "Allow `unsafe` code without failing capability checks",
-        ..
-    },
+    FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code without failing capability checks", .. },
     FlagSpec {
         long: "verbose",
         short: Some('v'),
@@ -284,12 +265,7 @@ const CHECK_FLAGS: &[FlagSpec<'static>] = &[
     },
     FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
     FlagSpec { long: "offline", help: "Run without accessing the network", .. },
-    FlagSpec {
-        long: "names-oracle",
-        help: "Run differential names verification oracle",
-        hidden: true,
-        ..
-    },
+    FlagSpec { long: "names-oracle", help: "Run differential names verification oracle", hidden: true, .. },
 ];
 
 const CHECK_OPTS: &[OptSpec<'static>] = &[
@@ -310,20 +286,8 @@ const CHECK_OPTS: &[OptSpec<'static>] = &[
         ..
     },
     TARGET_TRIPLES,
-    OptSpec {
-        long: "color",
-        value_name: "WHEN",
-        help: "Colorize diagnostics",
-        possible_values: COLOR_VALUES,
-        ..
-    },
-    OptSpec {
-        long: "view",
-        value_name: "MODE",
-        help: "Diagnostic output format",
-        possible_values: VIEW_VALUES,
-        ..
-    },
+    OptSpec { long: "color", value_name: "WHEN", help: "Colorize diagnostics", possible_values: COLOR_VALUES, .. },
+    OptSpec { long: "view", value_name: "MODE", help: "Diagnostic output format", possible_values: VIEW_VALUES, .. },
     OptSpec {
         long: "fix",
         value_name: "SELECTOR",
@@ -339,12 +303,7 @@ const CHECK_OPTS: &[OptSpec<'static>] = &[
         possible_values: POWER_VALUES,
         ..
     },
-    OptSpec {
-        long: "status-every",
-        value_name: "SECS",
-        help: "Emit periodic progress lines",
-        ..
-    },
+    OptSpec { long: "status-every", value_name: "SECS", help: "Emit periodic progress lines", .. },
     OptSpec {
         long: "origin",
         value_name: "ORIGIN",
@@ -352,12 +311,7 @@ const CHECK_OPTS: &[OptSpec<'static>] = &[
         value_hint: ValueHint::Url,
         ..
     },
-    OptSpec {
-        long: "origin-key",
-        value_name: "HEX",
-        help: "Trusted Ed25519 public key for origin",
-        ..
-    },
+    OptSpec { long: "origin-key", value_name: "HEX", help: "Trusted Ed25519 public key for origin", .. },
     OptSpec {
         long: "remote-cache",
         value_name: "URL",
@@ -443,12 +397,7 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
         hidden: true,
         ..
     },
-    FlagSpec {
-        long: "names-oracle",
-        help: "Run differential names verification oracle",
-        hidden: true,
-        ..
-    },
+    FlagSpec { long: "names-oracle", help: "Run differential names verification oracle", hidden: true, .. },
 ];
 
 const STACK_PROTECTOR: OptSpec<'static> = OptSpec {
@@ -598,13 +547,7 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
         value_hint: ValueHint::Url,
         ..
     },
-    OptSpec {
-        long: "origin-key",
-        value_name: "HEX",
-        help: "Trusted Ed25519 public key for origin",
-        hidden: true,
-        ..
-    },
+    OptSpec { long: "origin-key", value_name: "HEX", help: "Trusted Ed25519 public key for origin", hidden: true, .. },
     OptSpec {
         long: "driver",
         value_name: "DRIVER",
@@ -641,17 +584,8 @@ const BUILD_CMD: CommandSpec<'static> = CommandSpec {
 
 const PATCH_FLAGS: &[FlagSpec<'static>] = &[
     NO_REFLECT_PATCHES,
-    FlagSpec {
-        long: "quiet",
-        short: Some('q'),
-        help: "Do not print patch summary lines",
-        ..
-    },
-    FlagSpec {
-        long: "emit-only",
-        help: "Write the `BZOV01` overlay file without executing `<TARGET_BIN>`",
-        ..
-    },
+    FlagSpec { long: "quiet", short: Some('q'), help: "Do not print patch summary lines", .. },
+    FlagSpec { long: "emit-only", help: "Write the `BZOV01` overlay file without executing `<TARGET_BIN>`", .. },
     FlagSpec {
         long: "no-activate-got",
         help: "Do not activate GOT trampoline stubs in `<TARGET_BIN>` for functions still in-slot",
@@ -684,12 +618,7 @@ const PATCH_OPTS: &[OptSpec<'static>] = &[
         completers: WORKSPACE_PACKAGE_COMPLETERS,
         ..
     },
-    OptSpec {
-        long: "bin",
-        value_name: "NAME",
-        help: "Binary target matching `<TARGET_BIN>`",
-        ..
-    },
+    OptSpec { long: "bin", value_name: "NAME", help: "Binary target matching `<TARGET_BIN>`", .. },
     OptSpec {
         long: "slots",
         value_name: "PATH",
@@ -704,20 +633,8 @@ const PATCH_OPTS: &[OptSpec<'static>] = &[
         value_hint: ValueHint::FilePath,
         ..
     },
-    OptSpec {
-        long: "color",
-        value_name: "WHEN",
-        help: "Colorize diagnostics",
-        possible_values: COLOR_VALUES,
-        ..
-    },
-    OptSpec {
-        long: "view",
-        value_name: "MODE",
-        help: "Diagnostic output format",
-        possible_values: VIEW_VALUES,
-        ..
-    },
+    OptSpec { long: "color", value_name: "WHEN", help: "Colorize diagnostics", possible_values: COLOR_VALUES, .. },
+    OptSpec { long: "view", value_name: "MODE", help: "Diagnostic output format", possible_values: VIEW_VALUES, .. },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
     OptSpec {
         long: "origin",
@@ -726,12 +643,7 @@ const PATCH_OPTS: &[OptSpec<'static>] = &[
         value_hint: ValueHint::Url,
         ..
     },
-    OptSpec {
-        long: "origin-key",
-        value_name: "HEX",
-        help: "Trusted Ed25519 public key for origin",
-        ..
-    },
+    OptSpec { long: "origin-key", value_name: "HEX", help: "Trusted Ed25519 public key for origin", .. },
 ];
 
 const PATCH_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
@@ -756,12 +668,7 @@ const PATCH_CMD: CommandSpec<'static> = CommandSpec {
 const RUN_FLAGS: &[FlagSpec<'static>] = &[
     NO_REFLECT_PATCHES,
     NO_PATCHES,
-    FlagSpec {
-        long: "quiet",
-        short: Some('q'),
-        help: "Do not print status lines",
-        ..
-    },
+    FlagSpec { long: "quiet", short: Some('q'), help: "Do not print status lines", .. },
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in the run program", .. },
     FlagSpec {
         long: "from-source",
@@ -792,7 +699,11 @@ const RUN_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec { long: "open", help: "Open Explore viewer in browser", .. },
     FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
     FlagSpec { long: "offline", help: "Run without accessing the network", .. },
-    FlagSpec { long: "refresh", help: "Resolve a GitHub ref again before running (default cache lifetime 5 minutes)", .. },
+    FlagSpec {
+        long: "refresh",
+        help: "Resolve a GitHub ref again before running (default cache lifetime 5 minutes)",
+        ..
+    },
     FlagSpec {
         long: "verbose",
         short: Some('v'),
@@ -800,12 +711,7 @@ const RUN_FLAGS: &[FlagSpec<'static>] = &[
         ..
     },
     FlagSpec { long: "each", help: "Report each body individually", hidden: true, .. },
-    FlagSpec {
-        long: "names-oracle",
-        help: "Run differential names verification oracle",
-        hidden: true,
-        ..
-    },
+    FlagSpec { long: "names-oracle", help: "Run differential names verification oracle", hidden: true, .. },
 ];
 
 const RUN_OPTS: &[OptSpec<'static>] = &[
@@ -826,13 +732,7 @@ const RUN_OPTS: &[OptSpec<'static>] = &[
         completers: WORKSPACE_PACKAGE_COMPLETERS,
         ..
     },
-    OptSpec {
-        long: "bin",
-        value_name: "NAME",
-        help: "Binary target to run",
-        completers: WORKSPACE_BIN_COMPLETERS,
-        ..
-    },
+    OptSpec { long: "bin", value_name: "NAME", help: "Binary target to run", completers: WORKSPACE_BIN_COMPLETERS, .. },
     OptSpec {
         long: "grants",
         value_name: "SPEC",
@@ -931,13 +831,7 @@ const RUN_OPTS: &[OptSpec<'static>] = &[
         possible_values: VIEW_VALUES,
         ..
     },
-    OptSpec {
-        long: "status-every",
-        value_name: "SECS",
-        help: "Emit periodic progress lines",
-        hidden: true,
-        ..
-    },
+    OptSpec { long: "status-every", value_name: "SECS", help: "Emit periodic progress lines", hidden: true, .. },
     OptSpec {
         long: "origin",
         value_name: "ORIGIN",
@@ -946,13 +840,7 @@ const RUN_OPTS: &[OptSpec<'static>] = &[
         value_hint: ValueHint::Url,
         ..
     },
-    OptSpec {
-        long: "origin-key",
-        value_name: "HEX",
-        help: "Trusted Ed25519 public key for origin",
-        hidden: true,
-        ..
-    },
+    OptSpec { long: "origin-key", value_name: "HEX", help: "Trusted Ed25519 public key for origin", hidden: true, .. },
     OptSpec {
         long: "driver",
         value_name: "DRIVER",
@@ -988,17 +876,21 @@ const NO_REFLECT_PATCHES: FlagSpec<'static> = FlagSpec {
     ..
 };
 
-const NO_PATCHES: FlagSpec<'static> = FlagSpec {
-    long: "no-patches",
-    help: "Alias for --no-reflect-patches",
-    ..
-};
+const NO_PATCHES: FlagSpec<'static> = FlagSpec { long: "no-patches", help: "Alias for --no-reflect-patches", .. };
 
 const TEST_FLAGS: &[FlagSpec<'static>] = &[
     NO_REFLECT_PATCHES,
     NO_PATCHES,
-    FlagSpec { long: "affected", help: "Run only tests transitively affected by changed items (default smart mode)", .. },
-    FlagSpec { long: "all", help: "Force rerun of all selected tests regardless of affected cone or cached passes", .. },
+    FlagSpec {
+        long: "affected",
+        help: "Run only tests transitively affected by changed items (default smart mode)",
+        ..
+    },
+    FlagSpec {
+        long: "all",
+        help: "Force rerun of all selected tests regardless of affected cone or cached passes",
+        ..
+    },
     FlagSpec { long: "lib", help: "Test only this package's library unit tests", .. },
     FlagSpec { long: "doc", help: "Test only this package's library documentation", .. },
     FlagSpec { long: "fail-fast", help: "Stop starting new tests after the first failure", .. },
@@ -1013,12 +905,7 @@ const TEST_FLAGS: &[FlagSpec<'static>] = &[
         ..
     },
     FlagSpec { long: "each", help: "Report each body individually", hidden: true, .. },
-    FlagSpec {
-        long: "names-oracle",
-        help: "Run differential names verification oracle",
-        hidden: true,
-        ..
-    },
+    FlagSpec { long: "names-oracle", help: "Run differential names verification oracle", hidden: true, .. },
 ];
 
 const TEST_OPTS: &[OptSpec<'static>] = &[
@@ -1101,13 +988,7 @@ const TEST_OPTS: &[OptSpec<'static>] = &[
         possible_values: VIEW_VALUES,
         ..
     },
-    OptSpec {
-        long: "status-every",
-        value_name: "SECS",
-        help: "Emit periodic progress lines",
-        hidden: true,
-        ..
-    },
+    OptSpec { long: "status-every", value_name: "SECS", help: "Emit periodic progress lines", hidden: true, .. },
     OptSpec {
         long: "origin",
         value_name: "ORIGIN",
@@ -1116,13 +997,7 @@ const TEST_OPTS: &[OptSpec<'static>] = &[
         value_hint: ValueHint::Url,
         ..
     },
-    OptSpec {
-        long: "origin-key",
-        value_name: "HEX",
-        help: "Trusted Ed25519 public key for origin",
-        hidden: true,
-        ..
-    },
+    OptSpec { long: "origin-key", value_name: "HEX", help: "Trusted Ed25519 public key for origin", hidden: true, .. },
     OptSpec {
         long: "driver",
         value_name: "DRIVER",
@@ -1160,13 +1035,7 @@ const CI_FLAGS: &[FlagSpec<'static>] = &[
 ];
 
 const CI_OPTS: &[OptSpec<'static>] = &[
-    OptSpec {
-        long: "format",
-        value_name: "FORMAT",
-        help: "Output format",
-        possible_values: CI_FORMAT_VALUES,
-        ..
-    },
+    OptSpec { long: "format", value_name: "FORMAT", help: "Output format", possible_values: CI_FORMAT_VALUES, .. },
     OptSpec {
         long: "todo",
         value_name: "PATH",
@@ -1181,13 +1050,7 @@ const CI_OPTS: &[OptSpec<'static>] = &[
         possible_values: TODO_FORMAT_VALUES,
         ..
     },
-    OptSpec {
-        long: "color",
-        value_name: "WHEN",
-        help: "Colorize output",
-        possible_values: COLOR_VALUES,
-        ..
-    },
+    OptSpec { long: "color", value_name: "WHEN", help: "Colorize output", possible_values: COLOR_VALUES, .. },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
     OptSpec {
         long: "power",
@@ -1228,12 +1091,7 @@ const INSPECT_OPTS: &[OptSpec<'static>] = &[
         help: "Inspect an inclusive 1-based line range (e.g. 10-80 or 42)",
         ..
     },
-    OptSpec {
-        long: "edition",
-        value_name: "EDITION",
-        help: "Override Rust edition (2015..2024, blaze-2026.11)",
-        ..
-    },
+    OptSpec { long: "edition", value_name: "EDITION", help: "Override Rust edition (2015..2024, blaze-2026.11)", .. },
 ];
 
 const INSPECT_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
@@ -1260,10 +1118,28 @@ const SIZE_CMD: CommandSpec<'static> = CommandSpec {
     usage_args: "<bin> [--save-baseline <path>] [--diff <baseline>] [--json]",
     flags: &[FlagSpec { long: "json", help: "Emit JSON", .. }],
     opts: &[
-        OptSpec { long: "save-baseline", value_name: "PATH", value_hint: ValueHint::FilePath, help: "Save the current report as JSON", .. },
-        OptSpec { long: "diff", value_name: "BASELINE", value_hint: ValueHint::FilePath, help: "Compare against a saved report", .. },
+        OptSpec {
+            long: "save-baseline",
+            value_name: "PATH",
+            value_hint: ValueHint::FilePath,
+            help: "Save the current report as JSON",
+            ..
+        },
+        OptSpec {
+            long: "diff",
+            value_name: "BASELINE",
+            value_hint: ValueHint::FilePath,
+            help: "Compare against a saved report",
+            ..
+        },
     ],
-    positionals: &[PositionalSpec { name: "BIN", required: true, value_hint: ValueHint::FilePath, help: "Binary to analyze", .. }],
+    positionals: &[PositionalSpec {
+        name: "BIN",
+        required: true,
+        value_hint: ValueHint::FilePath,
+        help: "Binary to analyze",
+        ..
+    }],
     ..
 };
 
@@ -1310,27 +1186,13 @@ const PROVE_FLAGS: &[FlagSpec<'static>] = &[
         help: "Emit a deterministic TCB audit table (blaze-tab/JSON) of every #[blaze::trust], unproven unsafe, extern FFI boundary, and proof coverage summary",
         ..
     },
-    FlagSpec {
-        long: "no-round-trip",
-        help: "Skip fresh-kernel .export re-verification (default: round-trip ON)",
-        ..
-    },
+    FlagSpec { long: "no-round-trip", help: "Skip fresh-kernel .export re-verification (default: round-trip ON)", .. },
     FlagSpec { long: "stats", help: "Print summary statistics", .. },
 ];
 
 const PROVE_OPTS: &[OptSpec<'static>] = &[
-    OptSpec {
-        long: "fuel",
-        value_name: "N",
-        help: "Deterministic LCF proof search step budget (default 8000)",
-        ..
-    },
-    OptSpec {
-        long: "seed",
-        value_name: "S",
-        help: "Deterministic SplitMix64 seed (default 0)",
-        ..
-    },
+    OptSpec { long: "fuel", value_name: "N", help: "Deterministic LCF proof search step budget (default 8000)", .. },
+    OptSpec { long: "seed", value_name: "S", help: "Deterministic SplitMix64 seed (default 0)", .. },
     OptSpec {
         long: "verify-pcc",
         value_name: "FILE",
@@ -1352,20 +1214,8 @@ const PROVE_OPTS: &[OptSpec<'static>] = &[
         value_hint: ValueHint::DirPath,
         ..
     },
-    OptSpec {
-        long: "view",
-        value_name: "MODE",
-        help: "Structured output format",
-        possible_values: VIEW_VALUES,
-        ..
-    },
-    OptSpec {
-        long: "color",
-        value_name: "WHEN",
-        help: "Colorize output",
-        possible_values: COLOR_VALUES,
-        ..
-    },
+    OptSpec { long: "view", value_name: "MODE", help: "Structured output format", possible_values: VIEW_VALUES, .. },
+    OptSpec { long: "color", value_name: "WHEN", help: "Colorize output", possible_values: COLOR_VALUES, .. },
 ];
 
 const PROVE_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
@@ -1437,36 +1287,14 @@ const CLEAN_CMD: CommandSpec<'static> = CommandSpec {
 };
 
 const GC_FLAGS: &[FlagSpec<'static>] = &[
-    FlagSpec {
-        long: "dry-run",
-        help: "Report what would be compacted or evicted without deleting",
-        ..
-    },
-    FlagSpec {
-        long: "all-formats",
-        help: "Remove all other-format store directories immediately",
-        ..
-    },
-    FlagSpec {
-        long: "background",
-        help: "Run at background priority with non-blocking lock",
-        ..
-    },
+    FlagSpec { long: "dry-run", help: "Report what would be compacted or evicted without deleting", .. },
+    FlagSpec { long: "all-formats", help: "Remove all other-format store directories immediately", .. },
+    FlagSpec { long: "background", help: "Run at background priority with non-blocking lock", .. },
 ];
 
 const GC_OPTS: &[OptSpec<'static>] = &[
-    OptSpec {
-        long: "max-gb",
-        value_name: "N",
-        help: "Store size budget in GiB (0 = unlimited)",
-        ..
-    },
-    OptSpec {
-        long: "max-bytes",
-        value_name: "N",
-        help: "Store size budget in bytes (0 = unlimited)",
-        ..
-    },
+    OptSpec { long: "max-gb", value_name: "N", help: "Store size budget in GiB (0 = unlimited)", .. },
+    OptSpec { long: "max-bytes", value_name: "N", help: "Store size budget in bytes (0 = unlimited)", .. },
 ];
 
 const GC_CMD: CommandSpec<'static> = CommandSpec {
@@ -1481,19 +1309,9 @@ const GC_CMD: CommandSpec<'static> = CommandSpec {
 
 const PEER_OPTS: &[OptSpec<'static>] = &[
     OptSpec { long: "bind", value_name: "IP:PORT", help: "TCP bind address (e.g. 0.0.0.0:0)", .. },
-    OptSpec {
-        long: "udp-port",
-        value_name: "PORT",
-        help: "UDP discovery port (default 41729)",
-        ..
-    },
+    OptSpec { long: "udp-port", value_name: "PORT", help: "UDP discovery port (default 41729)", .. },
     OptSpec { long: "udp-bind", value_name: "IP", help: "UDP discovery bind IP address", .. },
-    OptSpec {
-        long: "idle-secs",
-        value_name: "SECS",
-        help: "Exit after idle timeout in seconds (default 1800)",
-        ..
-    },
+    OptSpec { long: "idle-secs", value_name: "SECS", help: "Exit after idle timeout in seconds (default 1800)", .. },
     OptSpec {
         long: "segments",
         value_name: "DIR",
@@ -1512,12 +1330,8 @@ const PEER_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const TOOLCHAIN_CMD: CommandSpec<'static> = CommandSpec {
-    name: "toolchain",
-    about: "Print the pinned Rust toolchain",
-    accepts_passthrough: false,
-    ..
-};
+const TOOLCHAIN_CMD: CommandSpec<'static> =
+    CommandSpec { name: "toolchain", about: "Print the pinned Rust toolchain", accepts_passthrough: false, .. };
 
 const WARM_TOOLCHAIN_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec { long: "fresh", help: "Re-warm toolchain records from scratch", .. },
@@ -1542,12 +1356,7 @@ const WARM_TOOLCHAIN_OPTS: &[OptSpec<'static>] = &[
         value_hint: ValueHint::Url,
         ..
     },
-    OptSpec {
-        long: "origin-key",
-        value_name: "HEX",
-        help: "Trusted Ed25519 public key for origin",
-        ..
-    },
+    OptSpec { long: "origin-key", value_name: "HEX", help: "Trusted Ed25519 public key for origin", .. },
 ];
 
 const WARM_TOOLCHAIN_CMD: CommandSpec<'static> = CommandSpec {
@@ -1596,12 +1405,7 @@ const SYSROOT_FETCH_CMD: CommandSpec<'static> = CommandSpec {
     name: "fetch",
     about: "Stream, verify, and atomically install a BZEX01 sysroot bundle into ~/.blaze/store",
     usage_args: "[--url <URL> | --file <PATH>] [--target <TRIPLE>] [--cfg <NAME>] [--digest <BLAKE3_HEX>] [--sha256 <SHA256_HEX>] [--quiet]",
-    flags: &[FlagSpec {
-        long: "quiet",
-        short: Some('q'),
-        help: "Suppress progress lines on stderr",
-        ..
-    }],
+    flags: &[FlagSpec { long: "quiet", short: Some('q'), help: "Suppress progress lines on stderr", .. }],
     opts: &[
         OptSpec {
             long: "url",
@@ -1672,13 +1476,7 @@ const STORE_FLAGS: &[FlagSpec<'static>] = &[
 ];
 
 const STORE_OPTS: &[OptSpec<'static>] = &[
-    OptSpec {
-        short: Some('d'),
-        long: "depth",
-        value_name: "N",
-        help: "Maximum tree depth to expand (default: 2)",
-        ..
-    },
+    OptSpec { short: Some('d'), long: "depth", value_name: "N", help: "Maximum tree depth to expand (default: 2)", .. },
     OptSpec {
         long: "top",
         value_name: "N",
@@ -1723,21 +1521,13 @@ const STORE_CMD: CommandSpec<'static> = CommandSpec {
     flags: STORE_FLAGS,
     opts: STORE_OPTS,
     positionals: STORE_POSITIONALS,
-    examples: &[
-        "blaze store",
-        "blaze store -d 2 --by kind",
-        "blaze store --by path --top 20",
-        "blaze store --json",
-    ],
+    examples: &["blaze store", "blaze store -d 2 --by kind", "blaze store --by path --top 20", "blaze store --json"],
     accepts_passthrough: false,
     ..
 };
 
-const QUERY_FLAGS: &[FlagSpec<'static>] = &[FlagSpec {
-    long: "json",
-    help: "Emit structured JSON instead of compact blaze-tab",
-    ..
-}];
+const QUERY_FLAGS: &[FlagSpec<'static>] =
+    &[FlagSpec { long: "json", help: "Emit structured JSON instead of compact blaze-tab", .. }];
 
 const QUERY_OPTS: &[OptSpec<'static>] = &[
     OptSpec {
@@ -1754,12 +1544,7 @@ const QUERY_OPTS: &[OptSpec<'static>] = &[
         help: "Deterministic execution fuel budget (1..=100000; default 25000)",
         ..
     },
-    OptSpec {
-        long: "branch",
-        value_name: "NAME",
-        help: "Default branch name to evaluate against",
-        ..
-    },
+    OptSpec { long: "branch", value_name: "NAME", help: "Default branch name to evaluate against", .. },
     OptSpec {
         long: "snap-id",
         value_name: "HEX",
@@ -1804,10 +1589,26 @@ const CODEMOD_OPTS: &[OptSpec<'static>] = &[
     OptSpec { long: "rename-path", value_name: "OLD", help: "Exact Rust path to rename (e.g. `blaze_own::Csr`)", .. },
     OptSpec { long: "to", value_name: "NEW", help: "Target Rust path for `--rename-path`", .. },
     OptSpec { long: "string-exact", value_name: "STR", help: "Exact Rust string literal to replace", .. },
-    OptSpec { long: "string-prefix", value_name: "PREFIX", help: "Rust string literal prefix to replace (`$rest` captures suffix)", .. },
-    OptSpec { long: "replace-expr", value_name: "EXPR", help: "Replacement Rust expression for `--string-exact`/`--string-prefix`", .. },
+    OptSpec {
+        long: "string-prefix",
+        value_name: "PREFIX",
+        help: "Rust string literal prefix to replace (`$rest` captures suffix)",
+        ..
+    },
+    OptSpec {
+        long: "replace-expr",
+        value_name: "EXPR",
+        help: "Replacement Rust expression for `--string-exact`/`--string-prefix`",
+        ..
+    },
     OptSpec { long: "add-use", value_name: "PATH", help: "Insert `use <path>;` if missing in modified files", .. },
-    OptSpec { long: "in", value_name: "PATH", value_hint: ValueHint::AnyPath, help: "Directory or file to scan (default `.`)", .. },
+    OptSpec {
+        long: "in",
+        value_name: "PATH",
+        value_hint: ValueHint::AnyPath,
+        help: "Directory or file to scan (default `.`)",
+        ..
+    },
 ];
 
 const CODEMOD_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
@@ -1850,7 +1651,11 @@ const PROF_ACTION_VALUES: &[PossibleValue<'static>] = &[
 ];
 
 const PROF_FLAGS: &[FlagSpec<'static>] = &[
-    FlagSpec { long: "jit", help: "Inspect JIT tiering, cold-compile waste, CodeRecord cache hits, and stack-frame telemetry", .. },
+    FlagSpec {
+        long: "jit",
+        help: "Inspect JIT tiering, cold-compile waste, CodeRecord cache hits, and stack-frame telemetry",
+        ..
+    },
     FlagSpec { long: "sampler", help: "Enable on-CPU stack sampling when toggling profiling on", .. },
     FlagSpec { long: "no-sampler", help: "Disable on-CPU stack sampling when toggling profiling", .. },
     FlagSpec { long: "reset", help: "Reset live delta counters after capturing a snapshot", .. },
@@ -1935,11 +1740,7 @@ const COMPLETIONS_CMD: CommandSpec<'static> = CommandSpec {
     usage_args: "<fish|nushell|bash|zsh> [--install]",
     flags: COMPLETIONS_FLAGS,
     positionals: COMPLETIONS_POSITIONALS,
-    examples: &[
-        "blaze completions fish",
-        "blaze completions nushell",
-        "blaze completions --install",
-    ],
+    examples: &["blaze completions fish", "blaze completions nushell", "blaze completions --install"],
     accepts_passthrough: false,
     ..
 };
@@ -1972,11 +1773,7 @@ const MAN_CMD: CommandSpec<'static> = CommandSpec {
     flags: MAN_FLAGS,
     opts: MAN_OPTS,
     positionals: MAN_POSITIONALS,
-    examples: &[
-        "blaze man | mandoc | less",
-        "blaze man build",
-        "blaze man --install",
-    ],
+    examples: &["blaze man | mandoc | less", "blaze man build", "blaze man --install"],
     accepts_passthrough: false,
     ..
 };
@@ -2107,16 +1904,8 @@ const DEPLOY_FLAGS: &[FlagSpec<'static>] = &[
         help: "Roll back a deployed service to its previous version (`POST /v1/rollback`)",
         ..
     },
-    FlagSpec {
-        long: "status",
-        help: "List deployed services and runtime status (`GET /v1/services`)",
-        ..
-    },
-    FlagSpec {
-        long: "no-supervisor",
-        help: "Deploy a `.ixa64` binary without a hot-reload supervisor wrapper",
-        ..
-    },
+    FlagSpec { long: "status", help: "List deployed services and runtime status (`GET /v1/services`)", .. },
+    FlagSpec { long: "no-supervisor", help: "Deploy a `.ixa64` binary without a hot-reload supervisor wrapper", .. },
 ];
 
 const DEPLOY_OPTS: &[OptSpec<'static>] = &[
@@ -2180,11 +1969,8 @@ const DEPLOY_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const TOP_FLAGS: &[FlagSpec<'static>] = &[FlagSpec {
-    long: "once",
-    help: "Capture one fleet snapshot and exit immediately (auto-enabled off-TTY)",
-    ..
-}];
+const TOP_FLAGS: &[FlagSpec<'static>] =
+    &[FlagSpec { long: "once", help: "Capture one fleet snapshot and exit immediately (auto-enabled off-TTY)", .. }];
 
 const TOP_OPTS: &[OptSpec<'static>] = &[
     OptSpec {
@@ -2232,11 +2018,8 @@ const TOP_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const REPLAY_FLAGS: &[FlagSpec<'static>] = &[FlagSpec {
-    long: "inspect",
-    help: "Emit the verified boundary-event timeline table in blaze-tab format",
-    ..
-}];
+const REPLAY_FLAGS: &[FlagSpec<'static>] =
+    &[FlagSpec { long: "inspect", help: "Emit the verified boundary-event timeline table in blaze-tab format", .. }];
 
 const REPLAY_OPTS: &[OptSpec<'static>] = &[
     OptSpec {
@@ -2245,18 +2028,8 @@ const REPLAY_OPTS: &[OptSpec<'static>] = &[
         help: "Starting EventSeq (0-based, inclusive) when inspecting events",
         ..
     },
-    OptSpec {
-        long: "to",
-        value_name: "SEQ",
-        help: "Ending EventSeq (0-based, inclusive) when inspecting events",
-        ..
-    },
-    OptSpec {
-        long: "limit",
-        value_name: "N",
-        help: "Maximum event rows emitted by `--inspect` (default 64)",
-        ..
-    },
+    OptSpec { long: "to", value_name: "SEQ", help: "Ending EventSeq (0-based, inclusive) when inspecting events", .. },
+    OptSpec { long: "limit", value_name: "N", help: "Maximum event rows emitted by `--inspect` (default 64)", .. },
     OptSpec {
         long: "pubkey",
         value_name: "HEX",
@@ -2291,7 +2064,11 @@ const ENV_ACTION_VALUES: &[PossibleValue<'static>] = &[
     PossibleValue { name: "init", help: "Create a starter pure `blaze.rs` environment file", .. },
     PossibleValue { name: "lock", help: "Evaluate `blaze.rs` and write a verified `BLZENV01` `blaze.lock`", .. },
     PossibleValue { name: "update", help: "Re-pin `blaze.lock` (or `~/.blaze/env.lock`) from verified artifacts", .. },
-    PossibleValue { name: "status", help: "Validate `blaze.rs` + `blaze.lock` and report active toolchain/env pins", .. },
+    PossibleValue {
+        name: "status",
+        help: "Validate `blaze.rs` + `blaze.lock` and report active toolchain/env pins",
+        ..
+    },
     PossibleValue { name: "hook", help: "Emit sub-ms built-in `direnv` shell hook (`bash`, `zsh`, or `fish`)", .. },
     PossibleValue { name: "apply", help: "Emit exact minimal shell delta commands for the current directory", .. },
 ];
@@ -2313,9 +2090,17 @@ const HOME_ACTION_VALUES: &[PossibleValue<'static>] = &[
 ];
 
 const OS_ACTION_VALUES: &[PossibleValue<'static>] = &[
-    PossibleValue { name: "init", help: "Create a starter pure `system.rs` (`DarwinAarch64` / `LinuxAarch64` / `blazeOS`)", .. },
+    PossibleValue {
+        name: "init",
+        help: "Create a starter pure `system.rs` (`DarwinAarch64` / `LinuxAarch64` / `blazeOS`)",
+        ..
+    },
     PossibleValue { name: "diff", help: "Show minimal declarative system + embedded home state diff", .. },
-    PossibleValue { name: "switch", help: "Verify `system.lock` and atomically switch to a new `blazeOS` generation", .. },
+    PossibleValue {
+        name: "switch",
+        help: "Verify `system.lock` and atomically switch to a new `blazeOS` generation",
+        ..
+    },
     PossibleValue { name: "rollback", help: "Instant O(1) rollback to parent or specified generation ID", .. },
     PossibleValue { name: "generations", help: "List all immutable generations in the `BLZGEN01` ledger", .. },
     PossibleValue { name: "status", help: "Show active `blazeOS` generation, platform, and closure digest", .. },
@@ -2337,11 +2122,7 @@ const UPDATE_CMD: CommandSpec<'static> = CommandSpec {
     about: "Update Blaze binary and re-pin repo `blaze.lock` or global `~/.blaze/env.lock` with SLSA verification",
     usage_args: "[--check] [--offline]",
     flags: UPDATE_FLAGS,
-    examples: &[
-        "blaze update",
-        "blaze update --check",
-        "blaze update --offline",
-    ],
+    examples: &["blaze update", "blaze update --check", "blaze update --offline"],
     accepts_passthrough: false,
     ..
 };
@@ -2384,9 +2165,8 @@ const ENV_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const HOME_FLAGS: &[FlagSpec<'static>] = &[
-    FlagSpec { long: "dry-run", help: "Compute minimal declarative diff without modifying generation ledger", .. },
-];
+const HOME_FLAGS: &[FlagSpec<'static>] =
+    &[FlagSpec { long: "dry-run", help: "Compute minimal declarative diff without modifying generation ledger", .. }];
 
 const HOME_POSITIONALS: &[PositionalSpec<'static>] = &[
     PositionalSpec {
@@ -2396,11 +2176,7 @@ const HOME_POSITIONALS: &[PositionalSpec<'static>] = &[
         help: "Home environment action (`init`, `lock`, `update`, `diff`, `switch`, `rollback`, `status`)",
         ..
     },
-    PositionalSpec {
-        name: "GEN_ID",
-        help: "Optional target generation ID for `rollback`",
-        ..
-    },
+    PositionalSpec { name: "GEN_ID", help: "Optional target generation ID for `rollback`", .. },
 ];
 
 const HOME_CMD: CommandSpec<'static> = CommandSpec {
@@ -2409,19 +2185,16 @@ const HOME_CMD: CommandSpec<'static> = CommandSpec {
     usage_args: "<init|lock|update|diff|switch|rollback|status> [gen-id] [--dry-run]",
     flags: HOME_FLAGS,
     positionals: HOME_POSITIONALS,
-    examples: &[
-        "blaze home init",
-        "blaze home diff",
-        "blaze home switch",
-        "blaze home rollback",
-    ],
+    examples: &["blaze home init", "blaze home diff", "blaze home switch", "blaze home rollback"],
     accepts_passthrough: false,
     ..
 };
 
-const OS_FLAGS: &[FlagSpec<'static>] = &[
-    FlagSpec { long: "dry-run", help: "Compute minimal declarative switch plan without flipping active generation", .. },
-];
+const OS_FLAGS: &[FlagSpec<'static>] = &[FlagSpec {
+    long: "dry-run",
+    help: "Compute minimal declarative switch plan without flipping active generation",
+    ..
+}];
 
 const OS_OPTS: &[OptSpec<'static>] = &[OptSpec {
     long: "platform",
@@ -2439,11 +2212,7 @@ const OS_POSITIONALS: &[PositionalSpec<'static>] = &[
         help: "System generation action (`init`, `diff`, `switch`, `rollback`, `generations`, `status`)",
         ..
     },
-    PositionalSpec {
-        name: "GEN_ID",
-        help: "Optional target generation ID for `rollback`",
-        ..
-    },
+    PositionalSpec { name: "GEN_ID", help: "Optional target generation ID for `rollback`", .. },
 ];
 
 const OS_CMD: CommandSpec<'static> = CommandSpec {
@@ -2464,8 +2233,7 @@ const OS_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const JSON_FLAG: FlagSpec<'static> =
-    FlagSpec { long: "json", help: "Emit machine-readable JSON output", .. };
+const JSON_FLAG: FlagSpec<'static> = FlagSpec { long: "json", help: "Emit machine-readable JSON output", .. };
 
 const PROFILE_DIR_OPT: OptSpec<'static> = OptSpec {
     long: "dir",
@@ -2488,11 +2256,29 @@ const INSTALL_CMD: CommandSpec<'static> = CommandSpec {
     opts: &[
         OptSpec { long: "name", value_name: "CMD", help: "Command name to install", .. },
         OptSpec { long: "bin", value_name: "BIN", completers: WORKSPACE_BIN_COMPLETERS, help: "Binary to install", .. },
-        OptSpec { long: "package", value_name: "PKG", completers: WORKSPACE_PACKAGE_COMPLETERS, help: "Package to install", .. },
+        OptSpec {
+            long: "package",
+            value_name: "PKG",
+            completers: WORKSPACE_PACKAGE_COMPLETERS,
+            help: "Package to install",
+            ..
+        },
         OptSpec { long: "url", value_name: "URL", value_hint: ValueHint::Url, help: "Bundle download URL", .. },
-        OptSpec { long: "file", value_name: "PATH", value_hint: ValueHint::FilePath, help: "Local binary or bundle path", .. },
+        OptSpec {
+            long: "file",
+            value_name: "PATH",
+            value_hint: ValueHint::FilePath,
+            help: "Local binary or bundle path",
+            ..
+        },
         PROFILE_DIR_OPT,
-        OptSpec { long: "target", value_name: "TRIPLE", possible_values: TARGET_TRIPLE_VALUES, help: "Application target triple", .. },
+        OptSpec {
+            long: "target",
+            value_name: "TRIPLE",
+            possible_values: TARGET_TRIPLE_VALUES,
+            help: "Application target triple",
+            ..
+        },
     ],
     positionals: &[PositionalSpec {
         name: "TARGET",
@@ -2538,10 +2324,7 @@ const PROFILE_PIN_CMD: CommandSpec<'static> = CommandSpec {
     name: "pin",
     about: "Pin a generation or a command in a directory",
     usage_args: "<TARGET> [--dir <DIR>] [--command <CMD>] [--unpin] [--json]",
-    flags: &[
-        FlagSpec { long: "unpin", help: "Remove the selected pin", .. },
-        JSON_FLAG,
-    ],
+    flags: &[FlagSpec { long: "unpin", help: "Remove the selected pin", .. }, JSON_FLAG],
     opts: &[
         PROFILE_DIR_OPT,
         OptSpec { long: "command", value_name: "CMD", help: "Command overridden in the directory", .. },
@@ -2560,13 +2343,13 @@ const PROFILE_GC_CMD: CommandSpec<'static> = CommandSpec {
     name: "gc",
     about: "Collect unreachable generations, applications, and code records",
     usage_args: "[--keep-ancestors <N>] [--dry-run] [--json]",
-    flags: &[
-        FlagSpec { long: "dry-run", help: "Report what would be reclaimed", .. },
-        JSON_FLAG,
-    ],
-    opts: &[
-        OptSpec { long: "keep-ancestors", value_name: "N", help: "Number of active generation ancestors to retain", .. },
-    ],
+    flags: &[FlagSpec { long: "dry-run", help: "Report what would be reclaimed", .. }, JSON_FLAG],
+    opts: &[OptSpec {
+        long: "keep-ancestors",
+        value_name: "N",
+        help: "Number of active generation ancestors to retain",
+        ..
+    }],
     accepts_passthrough: false,
     ..
 };
@@ -2608,15 +2391,31 @@ const SELF_PROMOTE_CMD: CommandSpec<'static> = CommandSpec {
         FlagSpec { long: "json", help: "Emit machine-readable JSON output", .. },
     ],
     opts: &[
-        OptSpec { long: "launcher", value_name: "PATH", value_hint: ValueHint::FilePath, help: "Companion blaze-launcher binary", .. },
-        OptSpec { long: "fact-shim", value_name: "PATH", value_hint: ValueHint::FilePath, help: "Companion blaze-fact-shim binary", .. },
+        OptSpec {
+            long: "launcher",
+            value_name: "PATH",
+            value_hint: ValueHint::FilePath,
+            help: "Companion blaze-launcher binary",
+            ..
+        },
+        OptSpec {
+            long: "fact-shim",
+            value_name: "PATH",
+            value_hint: ValueHint::FilePath,
+            help: "Companion blaze-fact-shim binary",
+            ..
+        },
         OptSpec { long: "version", value_name: "VER", help: "Release version of the binary", .. },
         OptSpec { long: "src-rev", value_name: "REV", help: "Source revision of the binary", .. },
         OptSpec { long: "store-format", value_name: "N", help: "Store format supported by the binary", .. },
     ],
-    positionals: &[
-        PositionalSpec { name: "BLAZE_BIN", required: true, value_hint: ValueHint::FilePath, help: "Blaze binary to promote", .. },
-    ],
+    positionals: &[PositionalSpec {
+        name: "BLAZE_BIN",
+        required: true,
+        value_hint: ValueHint::FilePath,
+        help: "Blaze binary to promote",
+        ..
+    }],
     accepts_passthrough: false,
     ..
 };
@@ -2635,14 +2434,12 @@ const SELF_USE_CMD: CommandSpec<'static> = CommandSpec {
     about: "Activate an installed Blaze binary generation",
     usage_args: "<TARGET> [--json]",
     flags: &[JSON_FLAG],
-    positionals: &[
-        PositionalSpec {
-            name: "TARGET",
-            required: true,
-            help: "Generation number (1 or #1), binary hash prefix, or source revision prefix",
-            ..
-        },
-    ],
+    positionals: &[PositionalSpec {
+        name: "TARGET",
+        required: true,
+        help: "Generation number (1 or #1), binary hash prefix, or source revision prefix",
+        ..
+    }],
     accepts_passthrough: false,
     ..
 };
@@ -2664,9 +2461,13 @@ const SELF_GC_CMD: CommandSpec<'static> = CommandSpec {
         FlagSpec { long: "dry-run", help: "Show what would be removed without deleting binaries", .. },
         FlagSpec { long: "json", help: "Emit machine-readable JSON output", .. },
     ],
-    opts: &[
-        OptSpec { long: "keep", value_name: "N", default: Some("5"), help: "Number of recent generations to retain", .. },
-    ],
+    opts: &[OptSpec {
+        long: "keep",
+        value_name: "N",
+        default: Some("5"),
+        help: "Number of recent generations to retain",
+        ..
+    }],
     accepts_passthrough: false,
     ..
 };
@@ -2689,24 +2490,20 @@ const SELF_UPGRADE_CMD: CommandSpec<'static> = CommandSpec {
         FlagSpec { long: "pin", help: "Pin the promoted generation against garbage collection", .. },
         FlagSpec { long: "json", help: "Emit machine-readable JSON output", .. },
     ],
-    opts: &[
-        OptSpec {
-            long: "pgo-profile",
-            value_name: "PATH",
-            value_hint: ValueHint::FilePath,
-            help: "Portable `.blzpgo` profile to merge into the self-build",
-            ..
-        },
-    ],
-    positionals: &[
-        PositionalSpec {
-            name: "DIR",
-            required: false,
-            value_hint: ValueHint::DirPath,
-            help: "Blaze repository checkout directory (defaults to current directory)",
-            ..
-        },
-    ],
+    opts: &[OptSpec {
+        long: "pgo-profile",
+        value_name: "PATH",
+        value_hint: ValueHint::FilePath,
+        help: "Portable `.blzpgo` profile to merge into the self-build",
+        ..
+    }],
+    positionals: &[PositionalSpec {
+        name: "DIR",
+        required: false,
+        value_hint: ValueHint::DirPath,
+        help: "Blaze repository checkout directory (defaults to current directory)",
+        ..
+    }],
     accepts_passthrough: false,
     ..
 };
@@ -2727,23 +2524,13 @@ const SELF_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const VERSION_CMD: CommandSpec<'static> = CommandSpec {
-    name: "version",
-    about: "Print blaze and toolchain versions",
-    accepts_passthrough: false,
-    ..
-};
+const VERSION_CMD: CommandSpec<'static> =
+    CommandSpec { name: "version", about: "Print blaze and toolchain versions", accepts_passthrough: false, .. };
 
 // Hidden internal commands
 
 const COMPLETE_OPTS: &[OptSpec<'static>] = &[
-    OptSpec {
-        long: "shell",
-        value_name: "SHELL",
-        help: "Target shell protocol",
-        possible_values: SHELL_VALUES,
-        ..
-    },
+    OptSpec { long: "shell", value_name: "SHELL", help: "Target shell protocol", possible_values: SHELL_VALUES, .. },
     OptSpec { long: "index", value_name: "N", help: "0-based active word index", .. },
     OptSpec {
         long: "line",
@@ -2800,12 +2587,8 @@ const JOURNAL_HELPER_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const JIT_EXEC_FLAGS: &[FlagSpec<'static>] = &[FlagSpec {
-    long: "stats",
-    help: "Print telemetry summary at exit",
-    hidden: true,
-    ..
-}];
+const JIT_EXEC_FLAGS: &[FlagSpec<'static>] =
+    &[FlagSpec { long: "stats", help: "Print telemetry summary at exit", hidden: true, .. }];
 
 const JIT_EXEC_OPTS: &[OptSpec<'static>] = &[
     OptSpec {
@@ -2823,13 +2606,7 @@ const JIT_EXEC_OPTS: &[OptSpec<'static>] = &[
         hidden: true,
         ..
     },
-    OptSpec {
-        long: "manifest",
-        value_name: "HEX",
-        help: "Hex-encoded JIT build manifest",
-        hidden: true,
-        ..
-    },
+    OptSpec { long: "manifest", value_name: "HEX", help: "Hex-encoded JIT build manifest", hidden: true, .. },
 ];
 
 const JIT_EXEC_CMD: CommandSpec<'static> = CommandSpec {
@@ -2866,13 +2643,7 @@ const ROOT_OPTS: &[OptSpec<'static>] = &[
         completers: WORKSPACE_PACKAGE_COMPLETERS,
         ..
     },
-    OptSpec {
-        long: "bin",
-        value_name: "NAME",
-        help: "Select binary target",
-        completers: WORKSPACE_BIN_COMPLETERS,
-        ..
-    },
+    OptSpec { long: "bin", value_name: "NAME", help: "Select binary target", completers: WORKSPACE_BIN_COMPLETERS, .. },
     OptSpec {
         long: "output",
         short: Some('o'),
@@ -2917,11 +2688,8 @@ const LOGIN_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const LOGOUT_CMD: CommandSpec<'static> = CommandSpec {
-    name: "logout",
-    about: "Remove the saved Org Code DB credentials",
-    ..
-};
+const LOGOUT_CMD: CommandSpec<'static> =
+    CommandSpec { name: "logout", about: "Remove the saved Org Code DB credentials", .. };
 
 // The native compiler serves sig. The release still generates shell completions here.
 const SIG_CMD: CommandSpec<'static> = CommandSpec {
@@ -2945,13 +2713,7 @@ const SIG_CMD: CommandSpec<'static> = CommandSpec {
 };
 
 const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
-    SubcommandSpec {
-        name: "check",
-        aliases: &["engine-check"],
-        about: CHECK_CMD.about,
-        spec: &CHECK_CMD,
-        ..
-    },
+    SubcommandSpec { name: "check", aliases: &["engine-check"], about: CHECK_CMD.about, spec: &CHECK_CMD, .. },
     SubcommandSpec { name: "build", about: BUILD_CMD.about, spec: &BUILD_CMD, .. },
     SubcommandSpec { name: "patch", about: PATCH_CMD.about, spec: &PATCH_CMD, .. },
     SubcommandSpec { name: "run", about: RUN_CMD.about, spec: &RUN_CMD, .. },
@@ -2971,12 +2733,7 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec { name: "gc", about: GC_CMD.about, spec: &GC_CMD, .. },
     SubcommandSpec { name: "peer", about: PEER_CMD.about, spec: &PEER_CMD, .. },
     SubcommandSpec { name: "toolchain", about: TOOLCHAIN_CMD.about, spec: &TOOLCHAIN_CMD, .. },
-    SubcommandSpec {
-        name: "warm-toolchain",
-        about: WARM_TOOLCHAIN_CMD.about,
-        spec: &WARM_TOOLCHAIN_CMD,
-        ..
-    },
+    SubcommandSpec { name: "warm-toolchain", about: WARM_TOOLCHAIN_CMD.about, spec: &WARM_TOOLCHAIN_CMD, .. },
     SubcommandSpec { name: "sysroot", about: SYSROOT_CMD.about, spec: &SYSROOT_CMD, .. },
     SubcommandSpec { name: "store", about: STORE_CMD.about, spec: &STORE_CMD, .. },
     SubcommandSpec { name: "completions", about: COMPLETIONS_CMD.about, spec: &COMPLETIONS_CMD, .. },
@@ -2999,27 +2756,9 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec { name: "version", about: VERSION_CMD.about, spec: &VERSION_CMD, .. },
     SubcommandSpec { name: "sig", about: SIG_CMD.about, spec: &SIG_CMD, .. },
     // Hidden internal commands
-    SubcommandSpec {
-        name: "__complete",
-        about: COMPLETE_CMD.about,
-        spec: &COMPLETE_CMD,
-        hidden: true,
-        ..
-    },
-    SubcommandSpec {
-        name: "engine-dry",
-        about: ENGINE_DRY_CMD.about,
-        spec: &ENGINE_DRY_CMD,
-        hidden: true,
-        ..
-    },
-    SubcommandSpec {
-        name: "engine-keys",
-        about: ENGINE_KEYS_CMD.about,
-        spec: &ENGINE_KEYS_CMD,
-        hidden: true,
-        ..
-    },
+    SubcommandSpec { name: "__complete", about: COMPLETE_CMD.about, spec: &COMPLETE_CMD, hidden: true, .. },
+    SubcommandSpec { name: "engine-dry", about: ENGINE_DRY_CMD.about, spec: &ENGINE_DRY_CMD, hidden: true, .. },
+    SubcommandSpec { name: "engine-keys", about: ENGINE_KEYS_CMD.about, spec: &ENGINE_KEYS_CMD, hidden: true, .. },
     SubcommandSpec {
         name: "journal-helper",
         about: JOURNAL_HELPER_CMD.about,
@@ -3027,13 +2766,7 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
         hidden: true,
         ..
     },
-    SubcommandSpec {
-        name: "jit-exec",
-        about: JIT_EXEC_CMD.about,
-        spec: &JIT_EXEC_CMD,
-        hidden: true,
-        ..
-    },
+    SubcommandSpec { name: "jit-exec", about: JIT_EXEC_CMD.about, spec: &JIT_EXEC_CMD, hidden: true, .. },
 ];
 
 const EXAMPLES: &[&str] = &[
@@ -3073,10 +2806,7 @@ pub const BLAZE_APP: CommandSpec<'static> = CommandSpec {
 /// Look up a top-level `blaze` subcommand by canonical name or alias.
 #[must_use]
 pub fn find_subcommand<'a>(name: &str) -> Option<&'a SubcommandSpec<'a>> {
-    BLAZE_APP
-        .subcommands
-        .iter()
-        .find(|sub| sub.name == name || sub.aliases.iter().any(|&alias| alias == name))
+    BLAZE_APP.subcommands.iter().find(|sub| sub.name == name || sub.aliases.iter().any(|&alias| alias == name))
 }
 
 /// Render a concise single-line usage summary for `blaze` listing all visible commands.
@@ -3140,12 +2870,7 @@ fn collect_flags(spec: &CommandSpec<'_>, flags: &mut Vec<CompletionFlag>) using 
             s.push(ch);
             s
         });
-        flags.push(CompletionFlag {
-            long: Some(long),
-            short,
-            value_hint: None,
-            description: String::from_str(f.help),
-        });
+        flags.push(CompletionFlag { long: Some(long), short, value_hint: None, description: String::from_str(f.help) });
     }
     for o in spec.opts {
         if o.hidden {
@@ -3169,21 +2894,16 @@ fn collect_flags(spec: &CommandSpec<'_>, flags: &mut Vec<CompletionFlag>) using 
             h.push('>');
             Some(h)
         };
-        flags.push(CompletionFlag {
-            long: Some(long),
-            short,
-            value_hint,
-            description: String::from_str(o.help),
-        });
+        flags.push(CompletionFlag { long: Some(long), short, value_hint, description: String::from_str(o.help) });
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::FixedString;
-    use blaze_cli::{CliError, ParseOutcome, format_help_with_path_in, parse_in};
     use blaze_cli::complete::{DynamicNeed, Shell, plan_completions_in, render_completions_in};
     use blaze_cli::man::{ManOptions, render_all_man_pages_in};
+    use blaze_cli::{CliError, ParseOutcome, format_help_with_path_in, parse_in};
+    use blaze_own::FixedString;
 
     use super::{BLAZE_APP, find_subcommand, render_usage, to_cli_spec_in};
     use crate::test_support::{must_err, must_ok, must_some};
@@ -3204,9 +2924,23 @@ mod tests {
         let Ok(ParseOutcome::Matched(install)) = parse_in(
             &BLAZE_APP,
             &[
-                "install", "tools", "--name", "tool", "--bin", "helper", "--package", "tools",
-                "--url", "https://example.com/tool.bzex01", "--pin", "--dir", "./workspace",
-                "--target", "aarch64-apple-darwin", "--quiet", "--json",
+                "install",
+                "tools",
+                "--name",
+                "tool",
+                "--bin",
+                "helper",
+                "--package",
+                "tools",
+                "--url",
+                "https://example.com/tool.bzex01",
+                "--pin",
+                "--dir",
+                "./workspace",
+                "--target",
+                "aarch64-apple-darwin",
+                "--quiet",
+                "--json",
             ],
             alloc,
         ) else {
@@ -3249,15 +2983,21 @@ mod tests {
             (&["profile", "rollback", "--json"], None, &[], &["json"]),
             (
                 &["profile", "pin", "1", "--dir", "./workspace", "--command", "tool", "--unpin", "--json"],
-                Some("1"), &[("dir", "./workspace"), ("command", "tool")], &["unpin", "json"],
+                Some("1"),
+                &[("dir", "./workspace"), ("command", "tool")],
+                &["unpin", "json"],
             ),
             (
                 &["profile", "gc", "--keep-ancestors", "0", "--dry-run", "--json"],
-                None, &[("keep-ancestors", "0")], &["dry-run", "json"],
+                None,
+                &[("keep-ancestors", "0")],
+                &["dry-run", "json"],
             ),
             (
                 &["profile", "resolve", "tool", "--dir", "./workspace", "--json"],
-                Some("tool"), &[("dir", "./workspace")], &["json"],
+                Some("tool"),
+                &[("dir", "./workspace")],
+                &["json"],
             ),
         ];
         for &(args, positional, options, flags) in cases {
@@ -3289,7 +3029,9 @@ mod tests {
     fn size_and_doctor_accept_their_documented_options() {
         let alloc = blaze_own::testing::heap().alloc();
         let ParseOutcome::Matched(size) = must_ok(parse_in(
-            &BLAZE_APP, &["size", "a.out", "--save-baseline", "new.json", "--diff", "old.json", "--json"], alloc,
+            &BLAZE_APP,
+            &["size", "a.out", "--save-baseline", "new.json", "--diff", "old.json", "--json"],
+            alloc,
         )) else {
             panic!("expected size matches")
         };
@@ -3298,9 +3040,9 @@ mod tests {
         blaze_runtime::test::assert_eq!(size.opt("diff"), Some("old.json"));
         assert!(size.flag("json"));
         assert!(parse_in(&BLAZE_APP, &["size", "--json"], alloc).is_err());
-        let ParseOutcome::Matched(doctor) = must_ok(parse_in(
-            &BLAZE_APP, &["doctor", "--verify-store", "--json"], alloc,
-        )) else {
+        let ParseOutcome::Matched(doctor) =
+            must_ok(parse_in(&BLAZE_APP, &["doctor", "--verify-store", "--json"], alloc))
+        else {
             panic!("expected doctor matches")
         };
         assert!(doctor.flag("verify-store"));
@@ -3312,9 +3054,7 @@ mod tests {
     fn stack_protector_modes_are_validated_for_build_run_and_test() {
         let alloc = blaze_own::testing::heap().alloc();
         for command in ["build", "run", "test"] {
-            let ParseOutcome::Matched(defaults) =
-                must_ok(parse_in(&BLAZE_APP, &[command], alloc))
-            else {
+            let ParseOutcome::Matched(defaults) = must_ok(parse_in(&BLAZE_APP, &[command], alloc)) else {
                 panic!("expected command matches")
             };
             blaze_runtime::test::assert_eq!(defaults.opt("stack-protector"), Some("none"));
@@ -3359,17 +3099,7 @@ mod tests {
 
         let Ok(ParseOutcome::Matched(jit)) = parse_in(
             &BLAZE_APP,
-            &[
-                "build",
-                "--jit",
-                "--allow-unsafe",
-                "--grants",
-                "{\"net\":true}",
-                "--grant",
-                "fs=ro:.",
-                "-o",
-                "./app",
-            ],
+            &["build", "--jit", "--allow-unsafe", "--grants", "{\"net\":true}", "--grant", "fs=ro:.", "-o", "./app"],
             alloc,
         ) else {
             panic!("expected Matched for build --jit");
@@ -3400,11 +3130,9 @@ mod tests {
         assert!(inc.flag("release"));
         assert!(inc.flag("incremental-link"));
 
-        let Ok(ParseOutcome::Matched(patch)) = parse_in(
-            &BLAZE_APP,
-            &["patch", "./my-blaze", "--emit-only", "--no-activate-got", "--", "check"],
-            alloc,
-        ) else {
+        let Ok(ParseOutcome::Matched(patch)) =
+            parse_in(&BLAZE_APP, &["patch", "./my-blaze", "--emit-only", "--no-activate-got", "--", "check"], alloc)
+        else {
             panic!("expected Matched for patch ./my-blaze");
         };
         assert_eq!(patch.positional(0), Some("./my-blaze"));
@@ -3442,9 +3170,7 @@ mod tests {
     fn build_compile_all_rejects_deny_stubs_and_removed_allow_unsafe_script() {
         let alloc = blaze_own::testing::heap().alloc();
 
-        let Ok(ParseOutcome::Matched(eager_build)) =
-            parse_in(&BLAZE_APP, &["build", "--compile-all"], alloc)
-        else {
+        let Ok(ParseOutcome::Matched(eager_build)) = parse_in(&BLAZE_APP, &["build", "--compile-all"], alloc) else {
             panic!("expected Matched for build --compile-all");
         };
         assert!(eager_build.flag("compile-all"));
@@ -3484,9 +3210,7 @@ mod tests {
     fn check_run_and_test_accept_grants_and_allow_unsafe() {
         let alloc = blaze_own::testing::heap().alloc();
 
-        let Ok(ParseOutcome::Matched(checked)) =
-            parse_in(&BLAZE_APP, &["check", "--allow-unsafe"], alloc)
-        else {
+        let Ok(ParseOutcome::Matched(checked)) = parse_in(&BLAZE_APP, &["check", "--allow-unsafe"], alloc) else {
             panic!("expected Matched for check --allow-unsafe");
         };
         assert!(checked.flag("allow-unsafe"));
@@ -3495,15 +3219,7 @@ mod tests {
             let Ok(ParseOutcome::Matched(parsed)) = parse_in(
                 &BLAZE_APP,
                 &[
-                    sub,
-                    "--allow-unsafe",
-                    "--grants",
-                    "@policy.json",
-                    "--grants",
-                    "@-",
-                    "--grant",
-                    "all",
-                    "--grant",
+                    sub, "--allow-unsafe", "--grants", "@policy.json", "--grants", "@-", "--grant", "all", "--grant",
                     "time",
                 ],
                 alloc,
@@ -3573,8 +3289,7 @@ mod tests {
             &[DynamicNeed { kind: "run-target", query: "~fd", trigger_prefix: None }]
         );
 
-        let pkg_plan =
-            must_ok(plan_completions_in(&BLAZE_APP, &["blaze", "build", "-p", "bl"], 3, alloc));
+        let pkg_plan = must_ok(plan_completions_in(&BLAZE_APP, &["blaze", "build", "-p", "bl"], 3, alloc));
         assert_eq!(
             pkg_plan.dynamic.as_slice(),
             &[DynamicNeed { kind: "workspace-package", query: "bl", trigger_prefix: None }]
@@ -3582,8 +3297,7 @@ mod tests {
         let sig_plan = must_ok(plan_completions_in(&BLAZE_APP, &["blaze", "sig", "-p", "bl"], 3, alloc));
         assert_eq!(sig_plan.dynamic.as_slice(), pkg_plan.dynamic.as_slice());
 
-        let grant_plan =
-            must_ok(plan_completions_in(&BLAZE_APP, &["blaze", "run", "--grant", "f"], 3, alloc));
+        let grant_plan = must_ok(plan_completions_in(&BLAZE_APP, &["blaze", "run", "--grant", "f"], 3, alloc));
         assert_eq!(
             grant_plan.dynamic.as_slice(),
             &[DynamicNeed { kind: "grant-shorthand", query: "f", trigger_prefix: None }]
@@ -3618,17 +3332,7 @@ mod tests {
         let Ok(ParseOutcome::Matched(parsed)) = parse_in(
             &BLAZE_APP,
             &[
-                "test",
-                "-p",
-                "blaze-ladder",
-                "--lib",
-                "--test",
-                "smoke",
-                "--test",
-                "poly",
-                "--bin",
-                "tool",
-                "--",
+                "test", "-p", "blaze-ladder", "--lib", "--test", "smoke", "--test", "poly", "--bin", "tool", "--",
                 "poly_canon",
             ],
             alloc,
@@ -3659,17 +3363,13 @@ mod tests {
         assert!(help.as_str().contains("--fail-fast"));
         assert!(help.as_str().contains("--no-fail-fast"));
 
-        let ParseOutcome::Matched(ff) =
-            must_ok(parse_in(&BLAZE_APP, &["test", "--fail-fast"], alloc))
-        else {
+        let ParseOutcome::Matched(ff) = must_ok(parse_in(&BLAZE_APP, &["test", "--fail-fast"], alloc)) else {
             panic!("expected Matched for test --fail-fast");
         };
         assert!(ff.flag("fail-fast"));
         assert!(!ff.flag("no-fail-fast"));
 
-        let ParseOutcome::Matched(nff) =
-            must_ok(parse_in(&BLAZE_APP, &["test", "--no-fail-fast"], alloc))
-        else {
+        let ParseOutcome::Matched(nff) = must_ok(parse_in(&BLAZE_APP, &["test", "--no-fail-fast"], alloc)) else {
             panic!("expected Matched for test --no-fail-fast");
         };
         assert!(!nff.flag("fail-fast"));
@@ -3697,8 +3397,7 @@ mod tests {
             };
             assert_eq!(spaced.opt("manifest-path"), Some("apps/Cargo.toml"));
 
-            let Ok(ParseOutcome::Matched(eq)) =
-                parse_in(&BLAZE_APP, &[sub, "--manifest-path=apps/Cargo.toml"], alloc)
+            let Ok(ParseOutcome::Matched(eq)) = parse_in(&BLAZE_APP, &[sub, "--manifest-path=apps/Cargo.toml"], alloc)
             else {
                 panic!("expected Matched for {sub} --manifest-path=apps/Cargo.toml");
             };
@@ -3737,9 +3436,7 @@ mod tests {
         assert_eq!(stdin_mode.positional(0), None);
 
         let payload = "{\"cmd\":\"check\",\"target\":{\"kind\":\"workspace\"}}";
-        let Ok(ParseOutcome::Matched(arg_mode)) =
-            parse_in(&BLAZE_APP, &["rpc", payload], alloc)
-        else {
+        let Ok(ParseOutcome::Matched(arg_mode)) = parse_in(&BLAZE_APP, &["rpc", payload], alloc) else {
             panic!("expected Matched for `blaze rpc <json>`");
         };
         assert_eq!(arg_mode.positional(0), Some(payload));
@@ -3780,20 +3477,8 @@ mod tests {
         let Ok(ParseOutcome::Matched(full)) = parse_in(
             &BLAZE_APP,
             &[
-                "deploy",
-                "./apps/payments",
-                "--app",
-                "payments",
-                "--server",
-                "http://127.0.0.1:9090",
-                "--domain",
-                "staging.ix.dev",
-                "--token",
-                "tok-test-secret",
-                "--port",
-                "8080",
-                "--dry-run",
-                "--no-supervisor",
+                "deploy", "./apps/payments", "--app", "payments", "--server", "http://127.0.0.1:9090", "--domain",
+                "staging.ix.dev", "--token", "tok-test-secret", "--port", "8080", "--dry-run", "--no-supervisor",
             ],
             alloc,
         ) else {
@@ -3808,11 +3493,9 @@ mod tests {
         assert!(full.flag("dry-run"));
         assert!(full.flag("no-supervisor"));
 
-        let Ok(ParseOutcome::Matched(ctl)) = parse_in(
-            &BLAZE_APP,
-            &["deploy", "--rollback", "--status", "--app", "payments"],
-            alloc,
-        ) else {
+        let Ok(ParseOutcome::Matched(ctl)) =
+            parse_in(&BLAZE_APP, &["deploy", "--rollback", "--status", "--app", "payments"], alloc)
+        else {
             panic!("expected Matched for control flags");
         };
         assert!(ctl.flag("rollback"));
@@ -3981,18 +3664,7 @@ mod tests {
 
         let Ok(ParseOutcome::Matched(full)) = parse_in(
             &BLAZE_APP,
-            &[
-                "top",
-                "--once",
-                "--format",
-                "json",
-                "--theme",
-                "tokyo",
-                "--interval-ms",
-                "100",
-                "--sort",
-                "footprint",
-            ],
+            &["top", "--once", "--format", "json", "--theme", "tokyo", "--interval-ms", "100", "--sort", "footprint"],
             alloc,
         ) else {
             panic!("expected Matched for full `blaze top`");
@@ -4064,8 +3736,7 @@ mod tests {
         assert_eq!(reads.as_slice(), &["/tmp/in,/var/data", "/opt/assets"]);
         assert_eq!(caps.passthrough(), ["--app-arg"]);
 
-        let Ok(ParseOutcome::Matched(all)) = parse_in(&BLAZE_APP, &["run", "--allow-all"], alloc)
-        else {
+        let Ok(ParseOutcome::Matched(all)) = parse_in(&BLAZE_APP, &["run", "--allow-all"], alloc) else {
             panic!("expected Matched for `run --allow-all`");
         };
         assert!(all.flag("allow-all"));
@@ -4114,11 +3785,9 @@ mod tests {
 
         // `--remote-cache <URL>` accepted on `check`, `run`, and `test`.
         for sub in ["check", "run", "test"] {
-            let Ok(ParseOutcome::Matched(m)) = parse_in(
-                &BLAZE_APP,
-                &[sub, "--remote-cache=https://cdn.pkg.ix.dev/pub/v1"],
-                alloc,
-            ) else {
+            let Ok(ParseOutcome::Matched(m)) =
+                parse_in(&BLAZE_APP, &[sub, "--remote-cache=https://cdn.pkg.ix.dev/pub/v1"], alloc)
+            else {
                 panic!("expected Matched for `{sub} --remote-cache`");
             };
             assert_eq!(m.opt("remote-cache"), Some("https://cdn.pkg.ix.dev/pub/v1"));
@@ -4130,16 +3799,9 @@ mod tests {
         assert!(parse_in(&BLAZE_APP, &["test", "--emit-stream-bundle", "/tmp/x"], alloc).is_err());
 
         // `--peer <URL>` repeatable on `blaze run`.
-        let Ok(ParseOutcome::Matched(run_peers)) = parse_in(
-            &BLAZE_APP,
-            &[
-                "run",
-                "--peer",
-                "http://10.0.0.5:41729",
-                "--peer=https://peer.example.com",
-            ],
-            alloc,
-        ) else {
+        let Ok(ParseOutcome::Matched(run_peers)) =
+            parse_in(&BLAZE_APP, &["run", "--peer", "http://10.0.0.5:41729", "--peer=https://peer.example.com"], alloc)
+        else {
             panic!("expected Matched for `run --peer`");
         };
         let peers = must_ok(run_peers.opt_all("peer", alloc));
@@ -4150,9 +3812,7 @@ mod tests {
     #[test]
     fn self_promote_parses_binary_companions_metadata_and_flags() {
         let alloc = blaze_own::testing::heap().alloc();
-        let Ok(ParseOutcome::Matched(bare)) =
-            parse_in(&BLAZE_APP, &["self", "promote", "./blaze"], alloc)
-        else {
+        let Ok(ParseOutcome::Matched(bare)) = parse_in(&BLAZE_APP, &["self", "promote", "./blaze"], alloc) else {
             panic!("expected Matched for `blaze self promote ./blaze`");
         };
         assert!(bare.command_path() == ["blaze", "self", "promote"]);
@@ -4166,9 +3826,8 @@ mod tests {
         let Ok(ParseOutcome::Matched(full)) = parse_in(
             &BLAZE_APP,
             &[
-                "self", "promote", "./blaze", "--launcher", "./blaze-launcher",
-                "--fact-shim", "./blaze-fact-shim", "--version", "0.2",
-                "--src-rev", "abcdef1234", "--store-format", "7", "--verified", "--pin", "--json",
+                "self", "promote", "./blaze", "--launcher", "./blaze-launcher", "--fact-shim", "./blaze-fact-shim",
+                "--version", "0.2", "--src-rev", "abcdef1234", "--store-format", "7", "--verified", "--pin", "--json",
             ],
             alloc,
         ) else {
@@ -4208,8 +3867,7 @@ mod tests {
             }
         }
         for target in ["1", "#1", "0123abcd", "abcdef1234"] {
-            let Ok(ParseOutcome::Matched(parsed)) =
-                parse_in(&BLAZE_APP, &["self", "use", target, "--json"], alloc)
+            let Ok(ParseOutcome::Matched(parsed)) = parse_in(&BLAZE_APP, &["self", "use", target, "--json"], alloc)
             else {
                 panic!("expected Matched for self use {target}");
             };
@@ -4239,10 +3897,7 @@ mod tests {
         assert!(full.command_path() == ["blaze", "self", "gc"]);
         assert!(full.opt("keep") == Some("2"));
         assert!(full.flag("dry-run") && full.flag("json"));
-        assert!(
-            parse_in(&BLAZE_APP, &["self", "gc", "--keep"], alloc)
-                == Err(CliError::MissingValue { opt: "keep" })
-        );
+        assert!(parse_in(&BLAZE_APP, &["self", "gc", "--keep"], alloc) == Err(CliError::MissingValue { opt: "keep" }));
     }
 
     #[test]
@@ -4252,17 +3907,14 @@ mod tests {
             parse_in(&BLAZE_APP, &["self", "list", "--unknown"], alloc),
             Err(CliError::UnknownFlag { flag: "unknown", .. }),
         ));
-        let Ok(ParseOutcome::Help { command, path }) =
-            parse_in(&BLAZE_APP, &["self", "--help"], alloc)
-        else {
+        let Ok(ParseOutcome::Help { command, path }) = parse_in(&BLAZE_APP, &["self", "--help"], alloc) else {
             panic!("expected Help for self");
         };
         assert!(command.name == "self");
         assert!(path.as_slice() == ["blaze", "self"]);
         for name in ["upgrade", "promote", "list", "use", "rollback", "gc"] {
             assert!(command.subcommands.iter().any(|entry| entry.name == name));
-            let Ok(ParseOutcome::Help { command, path }) =
-                parse_in(&BLAZE_APP, &["self", name, "--help"], alloc)
+            let Ok(ParseOutcome::Help { command, path }) = parse_in(&BLAZE_APP, &["self", name, "--help"], alloc)
             else {
                 panic!("expected Help for self {name}");
             };
@@ -4287,11 +3939,9 @@ mod tests {
             panic!("expected Matched for bare `blaze build --bundle`");
         };
         assert_eq!(bare_bundle.opt("bundle"), Some("hot"));
-        let Ok(ParseOutcome::Matched(all_bundle)) = parse_in(
-            &BLAZE_APP,
-            &["build", "--bundle=all", "--on-failure=fail-fast", "-p", "blaze-cli"],
-            alloc,
-        ) else {
+        let Ok(ParseOutcome::Matched(all_bundle)) =
+            parse_in(&BLAZE_APP, &["build", "--bundle=all", "--on-failure=fail-fast", "-p", "blaze-cli"], alloc)
+        else {
             panic!("expected Matched for `blaze build --bundle=all --on-failure=fail-fast`");
         };
         assert_eq!(all_bundle.opt("bundle"), Some("all"));
@@ -4357,11 +4007,9 @@ mod tests {
         }
         assert!(parse_in(&BLAZE_APP, &["build", "--emit=lazy"], alloc).is_err());
 
-        let Ok(ParseOutcome::Matched(repl)) = parse_in(
-            &BLAZE_APP,
-            &["repl", "-e", "crates.inspect()", "--session", "dev", "--json"],
-            alloc,
-        ) else {
+        let Ok(ParseOutcome::Matched(repl)) =
+            parse_in(&BLAZE_APP, &["repl", "-e", "crates.inspect()", "--session", "dev", "--json"], alloc)
+        else {
             panic!("expected Matched for `blaze repl -e ... --session dev --json`");
         };
         assert_eq!(repl.opt("eval"), Some("crates.inspect()"));
@@ -4378,10 +4026,7 @@ mod tests {
         };
         assert_eq!(ev.opt("session"), Some("ci"));
         assert_eq!(ev.opt("edition"), Some("blaze-2026.11"));
-        assert_eq!(
-            ev.positional(0),
-            Some("crates.rdeps(\"blaze-flow\").build(.{ emit: Precompiled })")
-        );
+        assert_eq!(ev.positional(0), Some("crates.rdeps(\"blaze-flow\").build(.{ emit: Precompiled })"));
 
         for command in ["repl", "eval"] {
             let Ok(ParseOutcome::Matched(standard)) =
@@ -4408,11 +4053,9 @@ mod tests {
         assert_eq!(def.opt("depth"), None);
         assert!(!def.flag("json"));
 
-        let Ok(ParseOutcome::Matched(usage)) = parse_in(
-            &BLAZE_APP,
-            &["store", "-d", "3", "--by", "kind", "--top", "16", "--json"],
-            alloc,
-        ) else {
+        let Ok(ParseOutcome::Matched(usage)) =
+            parse_in(&BLAZE_APP, &["store", "-d", "3", "--by", "kind", "--top", "16", "--json"], alloc)
+        else {
             panic!("expected Matched for `blaze store -d 3 --by kind --top 16 --json`");
         };
         assert_eq!(usage.opt("depth"), Some("3"));

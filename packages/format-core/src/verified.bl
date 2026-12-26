@@ -191,10 +191,7 @@ impl<R: Declared> Verified<R> {
     /// field of `R` of type `F`, so no reference of the caller's stands for it.
     /// An associated function, as [`Verified::get`] is.
     #[inline(always)]
-    pub fn field<F: Record, const OFFSET: usize>(
-        this: &Verified<R>,
-        _ty: fn(&R) -> &F,
-    ) -> &Verified<F> {
+    pub fn field<F: Record, const OFFSET: usize>(this: &Verified<R>, _ty: fn(&R) -> &F) -> &Verified<F> {
         const { R::VERIFIED };
         const { FieldAt::<R, F, OFFSET>::FOUND.assert() };
         // SAFETY: reflection found a field of `R` of type `F` at `OFFSET`, so it ends
@@ -261,9 +258,7 @@ impl<'a, T: Record> Items<'a, T> {
     /// For a nonempty edge, the deep walk checked these exact `len` aligned Ts
     /// at `offset` from the start of `field`, ending no later than that start.
     #[inline]
-    unsafe fn backward<R: Record, O: Offset>(
-        field: &'a Verified<R>, offset: O, len: usize,
-    ) -> Self {
+    unsafe fn backward<R: Record, O: Offset>(field: &'a Verified<R>, offset: O, len: usize) -> Self {
         let empty = Self { bytes: &[], len: 0, of: PhantomData };
         if len == 0 {
             return empty;
@@ -377,8 +372,7 @@ impl Text {
 // SAFETY: `#[repr(transparent)]` over a `Slice<u8, O>`, every bit pattern of which is one;
 // `check` follows it, and accepts only UTF-8.
 unsafe impl<O: Offset> Record for Text<O> {
-    const SCHEMA: SchemaHash =
-        schema_of(&[Part::Str("Text"), Part::Schema(<Slice<u8, O> as Record>::SCHEMA)]);
+    const SCHEMA: SchemaHash = schema_of(&[Part::Str("Text"), Part::Schema(<Slice<u8, O> as Record>::SCHEMA)]);
     const SHALLOW_PLAIN: bool = true;
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         let text = raw::in_place::<Text<O>>(bytes, buffer)?;
@@ -401,8 +395,7 @@ impl<O: Offset> Verified<Text<O>> {
     pub fn as_str(&self) -> &str {
         // SAFETY: `Text`'s field is its first and only, at offset 0, of type `Slice<u8, O>`
         // (`#[repr(transparent)]`), which its deep check accepted as a slice.
-        let bytes: &Verified<Slice<u8, O>> =
-            unsafe { self.within(Verified::at(self) + size_of::<Slice<u8, O>>()) };
+        let bytes: &Verified<Slice<u8, O>> = unsafe { self.within(Verified::at(self) + size_of::<Slice<u8, O>>()) };
         let bytes = bytes.items().as_slice();
         // Test controls can deliberately skip UTF-8 validation during the walk.
         #[cfg(test)]

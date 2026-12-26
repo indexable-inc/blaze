@@ -1,8 +1,8 @@
 //! Unified query AST (`QueryExpr`), field/kind enums, ranking hints (`QueryHints`), and
 //! SIMD anchor helpers shared across human and LLM query modes.
 
-use crate::{GuardedVec, MAX_DNF_CLAUSES, MAX_PARSE_DEPTH, ParseError};
 use crate::parser::{MAX_EXPR_NODES, MAX_QUERY_BYTES};
+use crate::{GuardedVec, MAX_DNF_CLAUSES, MAX_PARSE_DEPTH, ParseError};
 use blaze_own::{AllocFailure, Box as OwnBox, SharedAlloc, String as OwnString};
 use blaze_search::engine::DEFAULT_RRF_K;
 
@@ -134,19 +134,29 @@ impl FileKind {
         let s = raw.trim();
         if s.eq_ignore_ascii_case("code") || s.eq_ignore_ascii_case("src") || s.eq_ignore_ascii_case("source") {
             Some(Self::Code)
-        } else if s.eq_ignore_ascii_case("doc") || s.eq_ignore_ascii_case("docs") || s.eq_ignore_ascii_case("document") {
+        } else if s.eq_ignore_ascii_case("doc") || s.eq_ignore_ascii_case("docs") || s.eq_ignore_ascii_case("document")
+        {
             Some(Self::Doc)
         } else if s.eq_ignore_ascii_case("pdf") {
             Some(Self::Pdf)
         } else if s.eq_ignore_ascii_case("video") || s.eq_ignore_ascii_case("vid") || s.eq_ignore_ascii_case("movie") {
             Some(Self::Video)
-        } else if s.eq_ignore_ascii_case("image") || s.eq_ignore_ascii_case("img") || s.eq_ignore_ascii_case("photo") || s.eq_ignore_ascii_case("pic") {
+        } else if s.eq_ignore_ascii_case("image")
+            || s.eq_ignore_ascii_case("img")
+            || s.eq_ignore_ascii_case("photo")
+            || s.eq_ignore_ascii_case("pic")
+        {
             Some(Self::Image)
-        } else if s.eq_ignore_ascii_case("audio") || s.eq_ignore_ascii_case("sound") || s.eq_ignore_ascii_case("music") {
+        } else if s.eq_ignore_ascii_case("audio") || s.eq_ignore_ascii_case("sound") || s.eq_ignore_ascii_case("music")
+        {
             Some(Self::Audio)
         } else if s.eq_ignore_ascii_case("config") || s.eq_ignore_ascii_case("cfg") || s.eq_ignore_ascii_case("conf") {
             Some(Self::Config)
-        } else if s.eq_ignore_ascii_case("dir") || s.eq_ignore_ascii_case("dirs") || s.eq_ignore_ascii_case("folder") || s.eq_ignore_ascii_case("d") {
+        } else if s.eq_ignore_ascii_case("dir")
+            || s.eq_ignore_ascii_case("dirs")
+            || s.eq_ignore_ascii_case("folder")
+            || s.eq_ignore_ascii_case("d")
+        {
             Some(Self::Dir)
         } else if s.eq_ignore_ascii_case("file") || s.eq_ignore_ascii_case("files") || s.eq_ignore_ascii_case("f") {
             Some(Self::File)
@@ -200,21 +210,13 @@ pub enum QueryExpr<'a> {
         boost: f32,
     },
     /// Regular expression literal (`/post.*story/i`).
-    Regex {
-        pattern: OwnString<SharedAlloc<'a>>,
-        case_insensitive: bool,
-    },
+    Regex { pattern: OwnString<SharedAlloc<'a>>, case_insensitive: bool },
     /// Field-scoped subexpression (`fn:walk`, `kind:video`, `ext:(rs OR ts)`).
-    Field {
-        field: FieldKind,
-        inner: OwnBox<QueryExpr<'a>, SharedAlloc<'a>>,
-    },
+    Field { field: FieldKind, inner: OwnBox<QueryExpr<'a>, SharedAlloc<'a>> },
     /// Numeric or relative-time metadata range filter (`size:>1mb`, `mtime:<7d`, `res:>=1080p`).
     Range(RangeFilter),
     /// Perceptual / embedding similarity query (`similar:frame.png`).
-    SimilarTo {
-        path: OwnString<SharedAlloc<'a>>,
-    },
+    SimilarTo { path: OwnString<SharedAlloc<'a>> },
 }
 
 #[derive(Clone, Copy)]
@@ -232,13 +234,7 @@ struct ExprSize {
 }
 
 impl ExprSize {
-    fn visit(
-        &mut self,
-        expr: &QueryExpr<'_>,
-        depth: usize,
-        negated: bool,
-        factor: f32,
-    ) -> Result<usize, ParseError> {
+    fn visit(&mut self, expr: &QueryExpr<'_>, depth: usize, negated: bool, factor: f32) -> Result<usize, ParseError> {
         if depth > MAX_PARSE_DEPTH {
             return Err(ParseError::TooDeep { offset: 0, max_depth: MAX_PARSE_DEPTH });
         }
@@ -255,15 +251,9 @@ impl ExprSize {
                 let mut clauses = usize::from(conjunction);
                 for item in items.iter() {
                     let child = self.visit(item, depth + 1, negated, factor)?;
-                    clauses = if conjunction {
-                        clauses.saturating_mul(child)
-                    } else {
-                        clauses.saturating_add(child)
-                    };
+                    clauses = if conjunction { clauses.saturating_mul(child) } else { clauses.saturating_add(child) };
                     if clauses > MAX_DNF_CLAUSES {
-                        return Err(ParseError::Limit {
-                            offset: 0, resource: "DNF clauses", max: MAX_DNF_CLAUSES,
-                        });
+                        return Err(ParseError::Limit { offset: 0, resource: "DNF clauses", max: MAX_DNF_CLAUSES });
                     }
                 }
                 return Ok(clauses);
@@ -286,13 +276,17 @@ impl ExprSize {
         let has_nul = match expr {
             QueryExpr::Term { raw, lower, .. } => raw.as_bytes().contains(&0) || lower.as_bytes().contains(&0),
             QueryExpr::Phrase { raw, raw_lower, words, .. } => {
-                raw.as_bytes().contains(&0) || raw_lower.as_bytes().contains(&0)
+                raw.as_bytes().contains(&0)
+                    || raw_lower.as_bytes().contains(&0)
                     || words.iter().any(|word| word.as_bytes().contains(&0))
             }
             QueryExpr::Regex { pattern, .. } => pattern.as_bytes().contains(&0),
             QueryExpr::SimilarTo { path } => path.as_bytes().contains(&0),
-            QueryExpr::And(_) | QueryExpr::Or(_) | QueryExpr::Not(_)
-            | QueryExpr::Field { .. } | QueryExpr::Range(_) => false,
+            QueryExpr::And(_)
+            | QueryExpr::Or(_)
+            | QueryExpr::Not(_)
+            | QueryExpr::Field { .. }
+            | QueryExpr::Range(_) => false,
         };
         if has_nul {
             return Err(ParseError::Nul { offset: 0 });
@@ -347,12 +341,7 @@ impl<'a> QueryExpr<'a> {
     }
 
     /// Constructs a [`QueryExpr::Phrase`] from phrase text, splitting on ASCII whitespace into lowercase words.
-    pub fn try_phrase(
-        raw_text: &str,
-        max_slop: u16,
-        boost: f32,
-        alloc: SharedAlloc<'a>,
-    ) -> Result<Self, AllocFailure> {
+    pub fn try_phrase(raw_text: &str, max_slop: u16, boost: f32, alloc: SharedAlloc<'a>) -> Result<Self, AllocFailure> {
         let trimmed = raw_text.trim();
         let raw = OwnString::try_from_str_in(trimmed, alloc)?;
         let mut raw_lower = raw.try_clone_in(alloc)?;
@@ -366,10 +355,7 @@ impl<'a> QueryExpr<'a> {
     }
 
     /// Constructs a flattened conjunction, unwrapping single-element groups.
-    pub fn try_and(
-        items: GuardedVec<'a, Self>,
-        alloc: SharedAlloc<'a>,
-    ) -> Result<Self, AllocFailure> {
+    pub fn try_and(items: GuardedVec<'a, Self>, alloc: SharedAlloc<'a>) -> Result<Self, AllocFailure> {
         if !items.iter().any(|item| matches!(item, Self::And(_))) {
             return Ok(Self::group(items, Self::And));
         }
@@ -381,10 +367,7 @@ impl<'a> QueryExpr<'a> {
     }
 
     /// Constructs a flattened disjunction, unwrapping single-element groups.
-    pub fn try_or(
-        items: GuardedVec<'a, Self>,
-        alloc: SharedAlloc<'a>,
-    ) -> Result<Self, AllocFailure> {
+    pub fn try_or(items: GuardedVec<'a, Self>, alloc: SharedAlloc<'a>) -> Result<Self, AllocFailure> {
         if !items.iter().any(|item| matches!(item, Self::Or(_))) {
             return Ok(Self::group(items, Self::Or));
         }
@@ -395,29 +378,28 @@ impl<'a> QueryExpr<'a> {
         Ok(Self::group(flat, Self::Or))
     }
 
-    fn flattened(
-        items: GuardedVec<'a, Self>,
-        join: Join,
-    ) -> impl Iterator<Item = Self> {
+    fn flattened(items: GuardedVec<'a, Self>, join: Join) -> impl Iterator<Item = Self> {
         items.into_iter().flat_map(move |item| {
             let (single, children) = match (join, item) {
-                (Join::And, Self::And(children)) | (Join::Or, Self::Or(children)) => {
-                    (None, Some(children))
-                }
+                (Join::And, Self::And(children)) | (Join::Or, Self::Or(children)) => (None, Some(children)),
                 (Join::Or, item @ Self::And(_))
                 | (Join::And, item @ Self::Or(_))
-                | (Join::And | Join::Or, item @ (Self::Not(_) | Self::Term { .. } | Self::Phrase { .. }
-                    | Self::Regex { .. } | Self::Field { .. } | Self::Range(_)
-                    | Self::SimilarTo { .. })) => (Some(item), None),
+                | (
+                    Join::And | Join::Or,
+                    item @ (Self::Not(_)
+                    | Self::Term { .. }
+                    | Self::Phrase { .. }
+                    | Self::Regex { .. }
+                    | Self::Field { .. }
+                    | Self::Range(_)
+                    | Self::SimilarTo { .. }),
+                ) => (Some(item), None),
             };
             single.into_iter().chain(children.into_iter().flatten())
         })
     }
 
-    fn group(
-        mut items: GuardedVec<'a, Self>,
-        wrap: fn(GuardedVec<'a, Self>) -> Self,
-    ) -> Self {
+    fn group(mut items: GuardedVec<'a, Self>, wrap: fn(GuardedVec<'a, Self>) -> Self) -> Self {
         if items.len() == 1 {
             if let Some(only) = items.pop() {
                 return only;
@@ -449,17 +431,15 @@ impl<'a> QueryExpr<'a> {
                 Self::Or(out)
             }
             Self::Not(inner) => Self::Not(OwnBox::try_new_in(inner.clone_inner(alloc)?, alloc).map_err(|err| err.why)?),
-            Self::Term { raw, lower, anchor_idx, anchor_lo, anchor_hi, fuzzy_max_dist, boost } => {
-                Self::Term {
-                    raw: raw.try_clone_in(alloc)?,
-                    lower: lower.try_clone_in(alloc)?,
-                    anchor_idx: *anchor_idx,
-                    anchor_lo: *anchor_lo,
-                    anchor_hi: *anchor_hi,
-                    fuzzy_max_dist: *fuzzy_max_dist,
-                    boost: *boost,
-                }
-            }
+            Self::Term { raw, lower, anchor_idx, anchor_lo, anchor_hi, fuzzy_max_dist, boost } => Self::Term {
+                raw: raw.try_clone_in(alloc)?,
+                lower: lower.try_clone_in(alloc)?,
+                anchor_idx: *anchor_idx,
+                anchor_lo: *anchor_lo,
+                anchor_hi: *anchor_hi,
+                fuzzy_max_dist: *fuzzy_max_dist,
+                boost: *boost,
+            },
             Self::Phrase { words, raw, raw_lower, max_slop, boost } => {
                 let mut w_out = GuardedVec::try_with_capacity_in(words.len().min(4096), alloc)?;
                 for w in words.iter() {
@@ -473,10 +453,9 @@ impl<'a> QueryExpr<'a> {
                     boost: *boost,
                 }
             }
-            Self::Regex { pattern, case_insensitive } => Self::Regex {
-                pattern: pattern.try_clone_in(alloc)?,
-                case_insensitive: *case_insensitive,
-            },
+            Self::Regex { pattern, case_insensitive } => {
+                Self::Regex { pattern: pattern.try_clone_in(alloc)?, case_insensitive: *case_insensitive }
+            }
             Self::Field { field, inner } => Self::Field {
                 field: *field,
                 inner: OwnBox::try_new_in(inner.clone_inner(alloc)?, alloc).map_err(|err| err.why)?,
@@ -606,7 +585,10 @@ pub const fn fold_ascii(b: u8) -> u8 {
 }
 
 /// Lowers `text` into an allocator-backed ASCII-folded [`OwnString`] (preserving valid non-ASCII UTF-8).
-pub fn to_ascii_lowercase_in<'a>(text: &str, alloc: SharedAlloc<'a>) -> Result<OwnString<SharedAlloc<'a>>, AllocFailure> {
+pub fn to_ascii_lowercase_in<'a>(
+    text: &str,
+    alloc: SharedAlloc<'a>,
+) -> Result<OwnString<SharedAlloc<'a>>, AllocFailure> {
     let mut out = OwnString::try_from_str_in(text, alloc)?;
     out.as_mut_str().make_ascii_lowercase();
     Ok(out)

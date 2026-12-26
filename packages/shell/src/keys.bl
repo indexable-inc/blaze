@@ -1,8 +1,8 @@
 //! AppKit `NSEvent` mapping to `blaze-vt`'s [`KeyEvent`]: physical macOS virtual key code,
 //! modifiers, and composed UTF-8 text.
 
+use blaze_objc::{Bool, Id, NO, Owned, msg0, sel};
 use blaze_vt::input::key::{Action, Key, KeyEvent, Mods};
-use blaze_objc::{Id, Owned, Bool, NO, msg0, sel};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -212,9 +212,7 @@ fn appkit_flags_keep_chords_and_ignore_device_bits() {
 /// function keys).
 pub fn text_of(ev: &Event) -> String {
     let s = ev.characters().unwrap_or_default();
-    if s.chars()
-        .any(|c| c < ' ' || c == '\u{7f}' || ('\u{F700}'..='\u{F8FF}').contains(&c))
-    {
+    if s.chars().any(|c| c < ' ' || c == '\u{7f}' || ('\u{F700}'..='\u{F8FF}').contains(&c)) {
         return String::new();
     }
     s
@@ -223,11 +221,7 @@ pub fn text_of(ev: &Event) -> String {
 pub fn unshifted_of(ev: &Event) -> Option<char> {
     let s = ev.unmodified()?;
     let c = s.chars().next()?;
-    if c < ' ' || ('\u{F700}'..='\u{F8FF}').contains(&c) {
-        None
-    } else {
-        Some(c.to_ascii_lowercase())
-    }
+    if c < ' ' || ('\u{F700}'..='\u{F8FF}').contains(&c) { None } else { Some(c.to_ascii_lowercase()) }
 }
 
 pub fn event<'a>(ev: &Event, text: &'a str) -> KeyEvent<'a> {

@@ -1,8 +1,5 @@
 // Follows `src/tools/rustfmt/src/config/mod.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
-#![expect(
-    unreachable_pub,
-    reason = "crate::lib re-exports public config items from pub(crate) mod config"
-)]
+#![expect(unreachable_pub, reason = "crate::lib re-exports public config items from pub(crate) mod config")]
 
 use core::cell::Cell;
 use core::fmt;
@@ -15,14 +12,13 @@ use blaze_own::Alloc;
 
 use crate::config::config_type::{ConfigType, NoTomlForm, OptionRefusal, Refusal};
 pub use crate::config::file_lines::{FileLines, FileName, Range};
-pub(crate) use crate::config::macro_names::MacroSelector;
 use crate::config::lists::{ListTactic, SeparatorPlace, SeparatorTactic};
+pub(crate) use crate::config::macro_names::MacroSelector;
 use crate::config::macro_names::MacroSelectors;
 pub use crate::config::options::{
-    BraceStyle, CliOptions, Color, ControlBraceStyle, Density, DocCodeHeuristics, Edition,
-    EmitMode, FloatLiteralTrailingZero, GroupImportsTactic, Heuristics, HexLiteralCase,
-    IgnoreList, ImportGranularity, IndentStyle, MatchArmLeadingPipe, NewlineStyle,
-    StyleEdition, TypeDensity, Verbosity, Version, WidthHeuristics,
+    BraceStyle, CliOptions, Color, ControlBraceStyle, Density, DocCodeHeuristics, Edition, EmitMode,
+    FloatLiteralTrailingZero, GroupImportsTactic, Heuristics, HexLiteralCase, IgnoreList, ImportGranularity,
+    IndentStyle, MatchArmLeadingPipe, NewlineStyle, StyleEdition, TypeDensity, Verbosity, Version, WidthHeuristics,
 };
 
 pub(crate) mod config_type;
@@ -64,6 +60,8 @@ impl<T> Setting<T> {
 
 #[derive(Clone)]
 pub struct Config {
+    /// Whether the text is Blaze, where a rule may be better than rustfmt's.
+    is_blaze: bool,
     max_width: Setting<usize>,
     hard_tabs: Setting<bool>,
     tab_spaces: Setting<usize>,
@@ -276,13 +274,7 @@ trait OptionInfo: Sync {
     fn inherit_usage(&self, config: &Config, previous: &Config);
     fn copy_option(&self, config: &Config, parsed: &mut PartialConfig, used_only: bool);
     fn parse_override(&self, text: &str, config: Option<&mut Config>) -> bool;
-    fn print(
-        &self,
-        out: &mut dyn Write,
-        defaults: &Config,
-        width: usize,
-        include_unstable: bool,
-    ) -> io::Result<()>;
+    fn print(&self, out: &mut dyn Write, defaults: &Config, width: usize, include_unstable: bool) -> io::Result<()>;
 }
 
 impl<T> OptionInfo for Field<T>
@@ -307,8 +299,7 @@ where
         alloc: Alloc<'a>,
     ) -> Result<(), ToTomlError<'a>> {
         if let Some(value) = (self.partial)(parsed) {
-            let value = value.to_toml(alloc)
-                .map_err(|why| ToTomlError::NoTomlForm { option: self.name, why })?;
+            let value = value.to_toml(alloc).map_err(|why| ToTomlError::NoTomlForm { option: self.name, why })?;
             map.insert(blaze_own::String::from_str_in(self.name, alloc), value);
         }
         Ok(())
@@ -360,13 +351,7 @@ where
         true
     }
 
-    fn print(
-        &self,
-        out: &mut dyn Write,
-        defaults: &Config,
-        width: usize,
-        include_unstable: bool,
-    ) -> io::Result<()> {
+    fn print(&self, out: &mut dyn Write, defaults: &Config, width: usize, include_unstable: bool) -> io::Result<()> {
         if (!self.stable && !include_unstable) || Config::is_hidden_option(self.name) {
             return Ok(());
         }
@@ -381,569 +366,749 @@ where
 // This order is also the order of documentation, diagnostics and TOML output.
 static OPTIONS: &[&dyn OptionInfo] = &[
     &Field::<usize> {
-        name: "max_width", stable: true,
+        name: "max_width",
+        stable: true,
         description: "Maximum width of each line",
-        get: |c| &c.max_width, edit: |c| &mut c.max_width,
+        get: |c| &c.max_width,
+        edit: |c| &mut c.max_width,
         partial: |p| &mut p.max_width,
     },
     &Field::<bool> {
-        name: "hard_tabs", stable: true,
+        name: "hard_tabs",
+        stable: true,
         description: "Use tab characters for indentation, spaces for alignment",
-        get: |c| &c.hard_tabs, edit: |c| &mut c.hard_tabs,
+        get: |c| &c.hard_tabs,
+        edit: |c| &mut c.hard_tabs,
         partial: |p| &mut p.hard_tabs,
     },
     &Field::<usize> {
-        name: "tab_spaces", stable: true,
+        name: "tab_spaces",
+        stable: true,
         description: "Number of spaces per tab",
-        get: |c| &c.tab_spaces, edit: |c| &mut c.tab_spaces,
+        get: |c| &c.tab_spaces,
+        edit: |c| &mut c.tab_spaces,
         partial: |p| &mut p.tab_spaces,
     },
     &Field::<NewlineStyle> {
-        name: "newline_style", stable: true,
+        name: "newline_style",
+        stable: true,
         description: "Unix or Windows line endings",
-        get: |c| &c.newline_style, edit: |c| &mut c.newline_style,
+        get: |c| &c.newline_style,
+        edit: |c| &mut c.newline_style,
         partial: |p| &mut p.newline_style,
     },
     &Field::<IndentStyle> {
-        name: "indent_style", stable: false,
+        name: "indent_style",
+        stable: false,
         description: "How do we indent expressions or items",
-        get: |c| &c.indent_style, edit: |c| &mut c.indent_style,
+        get: |c| &c.indent_style,
+        edit: |c| &mut c.indent_style,
         partial: |p| &mut p.indent_style,
     },
     &Field::<Heuristics> {
-        name: "use_small_heuristics", stable: true,
+        name: "use_small_heuristics",
+        stable: true,
         description: "Whether to use different \
             formatting for items and expressions if they satisfy a heuristic notion of 'small'",
-        get: |c| &c.use_small_heuristics, edit: |c| &mut c.use_small_heuristics,
+        get: |c| &c.use_small_heuristics,
+        edit: |c| &mut c.use_small_heuristics,
         partial: |p| &mut p.use_small_heuristics,
     },
     &Field::<WidthHeuristics> {
-        name: "width_heuristics", stable: false,
+        name: "width_heuristics",
+        stable: false,
         description: "'small' heuristic values",
-        get: |c| &c.width_heuristics, edit: |c| &mut c.width_heuristics,
+        get: |c| &c.width_heuristics,
+        edit: |c| &mut c.width_heuristics,
         partial: |p| &mut p.width_heuristics,
     },
     &Field::<usize> {
-        name: "fn_call_width", stable: true,
+        name: "fn_call_width",
+        stable: true,
         description: "Maximum width of the args of a function call before \
             falling back to vertical formatting.",
-        get: |c| &c.fn_call_width, edit: |c| &mut c.fn_call_width,
+        get: |c| &c.fn_call_width,
+        edit: |c| &mut c.fn_call_width,
         partial: |p| &mut p.fn_call_width,
     },
     &Field::<usize> {
-        name: "attr_fn_like_width", stable: true,
+        name: "attr_fn_like_width",
+        stable: true,
         description: "Maximum width of the args of a function-like \
             attributes before falling back to vertical formatting.",
-        get: |c| &c.attr_fn_like_width, edit: |c| &mut c.attr_fn_like_width,
+        get: |c| &c.attr_fn_like_width,
+        edit: |c| &mut c.attr_fn_like_width,
         partial: |p| &mut p.attr_fn_like_width,
     },
     &Field::<usize> {
-        name: "struct_lit_width", stable: true,
+        name: "struct_lit_width",
+        stable: true,
         description: "Maximum width in the body of a struct lit before \
             falling back to vertical formatting.",
-        get: |c| &c.struct_lit_width, edit: |c| &mut c.struct_lit_width,
+        get: |c| &c.struct_lit_width,
+        edit: |c| &mut c.struct_lit_width,
         partial: |p| &mut p.struct_lit_width,
     },
     &Field::<usize> {
-        name: "struct_variant_width", stable: true,
+        name: "struct_variant_width",
+        stable: true,
         description: "Maximum width in the body of a struct variant \
             before falling back to vertical formatting.",
-        get: |c| &c.struct_variant_width, edit: |c| &mut c.struct_variant_width,
+        get: |c| &c.struct_variant_width,
+        edit: |c| &mut c.struct_variant_width,
         partial: |p| &mut p.struct_variant_width,
     },
     &Field::<usize> {
-        name: "array_width", stable: true,
+        name: "array_width",
+        stable: true,
         description: "Maximum width of an array literal before falling \
             back to vertical formatting.",
-        get: |c| &c.array_width, edit: |c| &mut c.array_width,
+        get: |c| &c.array_width,
+        edit: |c| &mut c.array_width,
         partial: |p| &mut p.array_width,
     },
     &Field::<usize> {
-        name: "chain_width", stable: true,
+        name: "chain_width",
+        stable: true,
         description: "Maximum length of a chain to fit on a single line.",
-        get: |c| &c.chain_width, edit: |c| &mut c.chain_width,
+        get: |c| &c.chain_width,
+        edit: |c| &mut c.chain_width,
         partial: |p| &mut p.chain_width,
     },
     &Field::<usize> {
-        name: "single_line_if_else_max_width", stable: true,
+        name: "single_line_if_else_max_width",
+        stable: true,
         description: "Maximum line length for single \
             line if-else expressions. A value of zero means always break if-else expressions.",
-        get: |c| &c.single_line_if_else_max_width, edit: |c| &mut c.single_line_if_else_max_width,
+        get: |c| &c.single_line_if_else_max_width,
+        edit: |c| &mut c.single_line_if_else_max_width,
         partial: |p| &mut p.single_line_if_else_max_width,
     },
     &Field::<usize> {
-        name: "single_line_let_else_max_width", stable: true,
+        name: "single_line_let_else_max_width",
+        stable: true,
         description: "Maximum line length for \
             single line let-else statements. A value of zero means always format the divergent `else` \
             block over multiple lines.",
-        get: |c| &c.single_line_let_else_max_width, edit: |c| &mut c.single_line_let_else_max_width,
+        get: |c| &c.single_line_let_else_max_width,
+        edit: |c| &mut c.single_line_let_else_max_width,
         partial: |p| &mut p.single_line_let_else_max_width,
     },
     &Field::<bool> {
-        name: "wrap_comments", stable: false,
+        name: "wrap_comments",
+        stable: false,
         description: "Break comments to fit on the line",
-        get: |c| &c.wrap_comments, edit: |c| &mut c.wrap_comments,
+        get: |c| &c.wrap_comments,
+        edit: |c| &mut c.wrap_comments,
         partial: |p| &mut p.wrap_comments,
     },
     &Field::<bool> {
-        name: "format_code_in_doc_comments", stable: false,
+        name: "format_code_in_doc_comments",
+        stable: false,
         description: "Format the code snippet in \
             doc comments.",
-        get: |c| &c.format_code_in_doc_comments, edit: |c| &mut c.format_code_in_doc_comments,
+        get: |c| &c.format_code_in_doc_comments,
+        edit: |c| &mut c.format_code_in_doc_comments,
         partial: |p| &mut p.format_code_in_doc_comments,
     },
     &Field::<usize> {
-        name: "doc_comment_code_block_width", stable: false,
+        name: "doc_comment_code_block_width",
+        stable: false,
         description: "Maximum width for code \
             snippets in doc comments. No effect unless format_code_in_doc_comments = true",
-        get: |c| &c.doc_comment_code_block_width, edit: |c| &mut c.doc_comment_code_block_width,
+        get: |c| &c.doc_comment_code_block_width,
+        edit: |c| &mut c.doc_comment_code_block_width,
         partial: |p| &mut p.doc_comment_code_block_width,
     },
     &Field::<DocCodeHeuristics> {
-        name: "doc_comment_code_block_small_heuristics", stable: false,
+        name: "doc_comment_code_block_small_heuristics",
+        stable: false,
         description: "Value for use_small_heuristics for code blocks in doc comments. \
             No effect unless format_code_in_doc_comments = true",
-        get: |c| &c.doc_comment_code_block_small_heuristics, edit: |c| &mut c.doc_comment_code_block_small_heuristics,
+        get: |c| &c.doc_comment_code_block_small_heuristics,
+        edit: |c| &mut c.doc_comment_code_block_small_heuristics,
         partial: |p| &mut p.doc_comment_code_block_small_heuristics,
     },
     &Field::<usize> {
-        name: "comment_width", stable: false,
+        name: "comment_width",
+        stable: false,
         description: "Maximum length of comments. No effect unless wrap_comments = true",
-        get: |c| &c.comment_width, edit: |c| &mut c.comment_width,
+        get: |c| &c.comment_width,
+        edit: |c| &mut c.comment_width,
         partial: |p| &mut p.comment_width,
     },
     &Field::<bool> {
-        name: "normalize_comments", stable: false,
+        name: "normalize_comments",
+        stable: false,
         description: "Convert /* */ comments to // comments where \
             possible",
-        get: |c| &c.normalize_comments, edit: |c| &mut c.normalize_comments,
+        get: |c| &c.normalize_comments,
+        edit: |c| &mut c.normalize_comments,
         partial: |p| &mut p.normalize_comments,
     },
     &Field::<bool> {
-        name: "normalize_doc_attributes", stable: false,
+        name: "normalize_doc_attributes",
+        stable: false,
         description: "Normalize doc attributes as doc \
             comments",
-        get: |c| &c.normalize_doc_attributes, edit: |c| &mut c.normalize_doc_attributes,
+        get: |c| &c.normalize_doc_attributes,
+        edit: |c| &mut c.normalize_doc_attributes,
         partial: |p| &mut p.normalize_doc_attributes,
     },
     &Field::<bool> {
-        name: "format_strings", stable: false,
+        name: "format_strings",
+        stable: false,
         description: "Format string literals where necessary",
-        get: |c| &c.format_strings, edit: |c| &mut c.format_strings,
+        get: |c| &c.format_strings,
+        edit: |c| &mut c.format_strings,
         partial: |p| &mut p.format_strings,
     },
     &Field::<bool> {
-        name: "format_macro_matchers", stable: false,
+        name: "format_macro_matchers",
+        stable: false,
         description: "Format the metavariable matching patterns in macros",
-        get: |c| &c.format_macro_matchers, edit: |c| &mut c.format_macro_matchers,
+        get: |c| &c.format_macro_matchers,
+        edit: |c| &mut c.format_macro_matchers,
         partial: |p| &mut p.format_macro_matchers,
     },
     &Field::<bool> {
-        name: "format_macro_bodies", stable: false,
+        name: "format_macro_bodies",
+        stable: false,
         description: "Format the bodies of declarative macro definitions",
-        get: |c| &c.format_macro_bodies, edit: |c| &mut c.format_macro_bodies,
+        get: |c| &c.format_macro_bodies,
+        edit: |c| &mut c.format_macro_bodies,
         partial: |p| &mut p.format_macro_bodies,
     },
     &Field::<MacroSelectors> {
-        name: "skip_macro_invocations", stable: false,
+        name: "skip_macro_invocations",
+        stable: false,
         description: "Skip formatting the bodies of macros invoked with the following names.",
-        get: |c| &c.skip_macro_invocations, edit: |c| &mut c.skip_macro_invocations,
+        get: |c| &c.skip_macro_invocations,
+        edit: |c| &mut c.skip_macro_invocations,
         partial: |p| &mut p.skip_macro_invocations,
     },
     &Field::<HexLiteralCase> {
-        name: "hex_literal_case", stable: true,
+        name: "hex_literal_case",
+        stable: true,
         description: "Format hexadecimal integer literals",
-        get: |c| &c.hex_literal_case, edit: |c| &mut c.hex_literal_case,
+        get: |c| &c.hex_literal_case,
+        edit: |c| &mut c.hex_literal_case,
         partial: |p| &mut p.hex_literal_case,
     },
     &Field::<FloatLiteralTrailingZero> {
-        name: "float_literal_trailing_zero", stable: false,
+        name: "float_literal_trailing_zero",
+        stable: false,
         description: "Add or remove trailing zero in floating-point literals",
-        get: |c| &c.float_literal_trailing_zero, edit: |c| &mut c.float_literal_trailing_zero,
+        get: |c| &c.float_literal_trailing_zero,
+        edit: |c| &mut c.float_literal_trailing_zero,
         partial: |p| &mut p.float_literal_trailing_zero,
     },
     &Field::<bool> {
-        name: "empty_item_single_line", stable: false,
+        name: "empty_item_single_line",
+        stable: false,
         description: "Put empty-body functions and impls on a single line",
-        get: |c| &c.empty_item_single_line, edit: |c| &mut c.empty_item_single_line,
+        get: |c| &c.empty_item_single_line,
+        edit: |c| &mut c.empty_item_single_line,
         partial: |p| &mut p.empty_item_single_line,
     },
     &Field::<bool> {
-        name: "struct_lit_single_line", stable: false,
+        name: "struct_lit_single_line",
+        stable: false,
         description: "Put small struct literals on a single line",
-        get: |c| &c.struct_lit_single_line, edit: |c| &mut c.struct_lit_single_line,
+        get: |c| &c.struct_lit_single_line,
+        edit: |c| &mut c.struct_lit_single_line,
         partial: |p| &mut p.struct_lit_single_line,
     },
     &Field::<bool> {
-        name: "fn_single_line", stable: false,
+        name: "fn_single_line",
+        stable: false,
         description: "Put single-expression functions on a single line",
-        get: |c| &c.fn_single_line, edit: |c| &mut c.fn_single_line,
+        get: |c| &c.fn_single_line,
+        edit: |c| &mut c.fn_single_line,
         partial: |p| &mut p.fn_single_line,
     },
     &Field::<bool> {
-        name: "where_single_line", stable: false,
+        name: "where_single_line",
+        stable: false,
         description: "Force where-clauses to be on a single line",
-        get: |c| &c.where_single_line, edit: |c| &mut c.where_single_line,
+        get: |c| &c.where_single_line,
+        edit: |c| &mut c.where_single_line,
         partial: |p| &mut p.where_single_line,
     },
     &Field::<IndentStyle> {
-        name: "imports_indent", stable: false,
+        name: "imports_indent",
+        stable: false,
         description: "Indent of imports",
-        get: |c| &c.imports_indent, edit: |c| &mut c.imports_indent,
+        get: |c| &c.imports_indent,
+        edit: |c| &mut c.imports_indent,
         partial: |p| &mut p.imports_indent,
     },
     &Field::<ListTactic> {
-        name: "imports_layout", stable: false,
+        name: "imports_layout",
+        stable: false,
         description: "Item layout inside a import block",
-        get: |c| &c.imports_layout, edit: |c| &mut c.imports_layout,
+        get: |c| &c.imports_layout,
+        edit: |c| &mut c.imports_layout,
         partial: |p| &mut p.imports_layout,
     },
     &Field::<ImportGranularity> {
-        name: "imports_granularity", stable: false,
+        name: "imports_granularity",
+        stable: false,
         description: "Merge or split imports to the provided granularity",
-        get: |c| &c.imports_granularity, edit: |c| &mut c.imports_granularity,
+        get: |c| &c.imports_granularity,
+        edit: |c| &mut c.imports_granularity,
         partial: |p| &mut p.imports_granularity,
     },
     &Field::<GroupImportsTactic> {
-        name: "group_imports", stable: false,
+        name: "group_imports",
+        stable: false,
         description: "Controls the strategy for how imports are grouped together",
-        get: |c| &c.group_imports, edit: |c| &mut c.group_imports,
+        get: |c| &c.group_imports,
+        edit: |c| &mut c.group_imports,
         partial: |p| &mut p.group_imports,
     },
     &Field::<bool> {
-        name: "merge_imports", stable: false,
+        name: "merge_imports",
+        stable: false,
         description: "(deprecated: use imports_granularity instead)",
-        get: |c| &c.merge_imports, edit: |c| &mut c.merge_imports,
+        get: |c| &c.merge_imports,
+        edit: |c| &mut c.merge_imports,
         partial: |p| &mut p.merge_imports,
     },
     &Field::<bool> {
-        name: "reorder_imports", stable: true,
+        name: "reorder_imports",
+        stable: true,
         description: "Reorder import and extern crate statements \
             alphabetically",
-        get: |c| &c.reorder_imports, edit: |c| &mut c.reorder_imports,
+        get: |c| &c.reorder_imports,
+        edit: |c| &mut c.reorder_imports,
         partial: |p| &mut p.reorder_imports,
     },
     &Field::<bool> {
-        name: "reorder_modules", stable: true,
+        name: "reorder_modules",
+        stable: true,
         description: "Reorder module statements alphabetically in group",
-        get: |c| &c.reorder_modules, edit: |c| &mut c.reorder_modules,
+        get: |c| &c.reorder_modules,
+        edit: |c| &mut c.reorder_modules,
         partial: |p| &mut p.reorder_modules,
     },
     &Field::<bool> {
-        name: "reorder_impl_items", stable: false,
+        name: "reorder_impl_items",
+        stable: false,
         description: "Reorder impl items",
-        get: |c| &c.reorder_impl_items, edit: |c| &mut c.reorder_impl_items,
+        get: |c| &c.reorder_impl_items,
+        edit: |c| &mut c.reorder_impl_items,
         partial: |p| &mut p.reorder_impl_items,
     },
     &Field::<TypeDensity> {
-        name: "type_punctuation_density", stable: false,
+        name: "type_punctuation_density",
+        stable: false,
         description: "Determines if '+' or '=' are wrapped in spaces in the punctuation of types",
-        get: |c| &c.type_punctuation_density, edit: |c| &mut c.type_punctuation_density,
+        get: |c| &c.type_punctuation_density,
+        edit: |c| &mut c.type_punctuation_density,
         partial: |p| &mut p.type_punctuation_density,
     },
     &Field::<bool> {
-        name: "space_before_colon", stable: false,
+        name: "space_before_colon",
+        stable: false,
         description: "Leave a space before the colon",
-        get: |c| &c.space_before_colon, edit: |c| &mut c.space_before_colon,
+        get: |c| &c.space_before_colon,
+        edit: |c| &mut c.space_before_colon,
         partial: |p| &mut p.space_before_colon,
     },
     &Field::<bool> {
-        name: "space_after_colon", stable: false,
+        name: "space_after_colon",
+        stable: false,
         description: "Leave a space after the colon",
-        get: |c| &c.space_after_colon, edit: |c| &mut c.space_after_colon,
+        get: |c| &c.space_after_colon,
+        edit: |c| &mut c.space_after_colon,
         partial: |p| &mut p.space_after_colon,
     },
     &Field::<bool> {
-        name: "spaces_around_ranges", stable: false,
+        name: "spaces_around_ranges",
+        stable: false,
         description: "Put spaces around the  .. and ..= range \
             operators",
-        get: |c| &c.spaces_around_ranges, edit: |c| &mut c.spaces_around_ranges,
+        get: |c| &c.spaces_around_ranges,
+        edit: |c| &mut c.spaces_around_ranges,
         partial: |p| &mut p.spaces_around_ranges,
     },
     &Field::<SeparatorPlace> {
-        name: "binop_separator", stable: false,
+        name: "binop_separator",
+        stable: false,
         description: "Where to put a binary operator when a binary expression goes multiline",
-        get: |c| &c.binop_separator, edit: |c| &mut c.binop_separator,
+        get: |c| &c.binop_separator,
+        edit: |c| &mut c.binop_separator,
         partial: |p| &mut p.binop_separator,
     },
     &Field::<bool> {
-        name: "remove_nested_parens", stable: true,
+        name: "remove_nested_parens",
+        stable: true,
         description: "Remove nested parens",
-        get: |c| &c.remove_nested_parens, edit: |c| &mut c.remove_nested_parens,
+        get: |c| &c.remove_nested_parens,
+        edit: |c| &mut c.remove_nested_parens,
         partial: |p| &mut p.remove_nested_parens,
     },
     &Field::<bool> {
-        name: "combine_control_expr", stable: false,
+        name: "combine_control_expr",
+        stable: false,
         description: "Combine control expressions with function \
             calls",
-        get: |c| &c.combine_control_expr, edit: |c| &mut c.combine_control_expr,
+        get: |c| &c.combine_control_expr,
+        edit: |c| &mut c.combine_control_expr,
         partial: |p| &mut p.combine_control_expr,
     },
     &Field::<usize> {
-        name: "short_array_element_width_threshold", stable: true,
+        name: "short_array_element_width_threshold",
+        stable: true,
         description: "Width threshold for an array element to be considered short",
-        get: |c| &c.short_array_element_width_threshold, edit: |c| &mut c.short_array_element_width_threshold,
+        get: |c| &c.short_array_element_width_threshold,
+        edit: |c| &mut c.short_array_element_width_threshold,
         partial: |p| &mut p.short_array_element_width_threshold,
     },
     &Field::<bool> {
-        name: "overflow_delimited_expr", stable: false,
+        name: "overflow_delimited_expr",
+        stable: false,
         description: "Allow trailing bracket/brace delimited expressions to overflow",
-        get: |c| &c.overflow_delimited_expr, edit: |c| &mut c.overflow_delimited_expr,
+        get: |c| &c.overflow_delimited_expr,
+        edit: |c| &mut c.overflow_delimited_expr,
         partial: |p| &mut p.overflow_delimited_expr,
     },
     &Field::<usize> {
-        name: "struct_field_align_threshold", stable: false,
+        name: "struct_field_align_threshold",
+        stable: false,
         description: "Align struct fields if their diffs fits within threshold",
-        get: |c| &c.struct_field_align_threshold, edit: |c| &mut c.struct_field_align_threshold,
+        get: |c| &c.struct_field_align_threshold,
+        edit: |c| &mut c.struct_field_align_threshold,
         partial: |p| &mut p.struct_field_align_threshold,
     },
     &Field::<usize> {
-        name: "enum_discrim_align_threshold", stable: false,
+        name: "enum_discrim_align_threshold",
+        stable: false,
         description: "Align enum variants discrims, if their diffs fit within threshold",
-        get: |c| &c.enum_discrim_align_threshold, edit: |c| &mut c.enum_discrim_align_threshold,
+        get: |c| &c.enum_discrim_align_threshold,
+        edit: |c| &mut c.enum_discrim_align_threshold,
         partial: |p| &mut p.enum_discrim_align_threshold,
     },
     &Field::<bool> {
-        name: "match_arm_blocks", stable: false,
+        name: "match_arm_blocks",
+        stable: false,
         description: "Wrap the body of arms in blocks when it does not fit \
             on the same line with the pattern of arms",
-        get: |c| &c.match_arm_blocks, edit: |c| &mut c.match_arm_blocks,
+        get: |c| &c.match_arm_blocks,
+        edit: |c| &mut c.match_arm_blocks,
         partial: |p| &mut p.match_arm_blocks,
     },
     &Field::<MatchArmLeadingPipe> {
-        name: "match_arm_leading_pipes", stable: true,
+        name: "match_arm_leading_pipes",
+        stable: true,
         description: "Determines whether leading pipes are emitted on match arms",
-        get: |c| &c.match_arm_leading_pipes, edit: |c| &mut c.match_arm_leading_pipes,
+        get: |c| &c.match_arm_leading_pipes,
+        edit: |c| &mut c.match_arm_leading_pipes,
         partial: |p| &mut p.match_arm_leading_pipes,
     },
     &Field::<bool> {
-        name: "match_arm_indent", stable: false,
+        name: "match_arm_indent",
+        stable: false,
         description: "Determines whether match arms are indented",
-        get: |c| &c.match_arm_indent, edit: |c| &mut c.match_arm_indent,
+        get: |c| &c.match_arm_indent,
+        edit: |c| &mut c.match_arm_indent,
         partial: |p| &mut p.match_arm_indent,
     },
     &Field::<bool> {
-        name: "force_multiline_blocks", stable: false,
+        name: "force_multiline_blocks",
+        stable: false,
         description: "Force multiline closure bodies and match arms to be wrapped in a block",
-        get: |c| &c.force_multiline_blocks, edit: |c| &mut c.force_multiline_blocks,
+        get: |c| &c.force_multiline_blocks,
+        edit: |c| &mut c.force_multiline_blocks,
         partial: |p| &mut p.force_multiline_blocks,
     },
     &Field::<Density> {
-        name: "fn_args_layout", stable: true,
+        name: "fn_args_layout",
+        stable: true,
         description: "(deprecated: use fn_params_layout instead)",
-        get: |c| &c.fn_args_layout, edit: |c| &mut c.fn_args_layout,
+        get: |c| &c.fn_args_layout,
+        edit: |c| &mut c.fn_args_layout,
         partial: |p| &mut p.fn_args_layout,
     },
     &Field::<Density> {
-        name: "fn_params_layout", stable: true,
+        name: "fn_params_layout",
+        stable: true,
         description: "Control the layout of parameters in function signatures.",
-        get: |c| &c.fn_params_layout, edit: |c| &mut c.fn_params_layout,
+        get: |c| &c.fn_params_layout,
+        edit: |c| &mut c.fn_params_layout,
         partial: |p| &mut p.fn_params_layout,
     },
     &Field::<BraceStyle> {
-        name: "brace_style", stable: false,
+        name: "brace_style",
+        stable: false,
         description: "Brace style for items",
-        get: |c| &c.brace_style, edit: |c| &mut c.brace_style,
+        get: |c| &c.brace_style,
+        edit: |c| &mut c.brace_style,
         partial: |p| &mut p.brace_style,
     },
     &Field::<ControlBraceStyle> {
-        name: "control_brace_style", stable: false,
+        name: "control_brace_style",
+        stable: false,
         description: "Brace style for control flow constructs",
-        get: |c| &c.control_brace_style, edit: |c| &mut c.control_brace_style,
+        get: |c| &c.control_brace_style,
+        edit: |c| &mut c.control_brace_style,
         partial: |p| &mut p.control_brace_style,
     },
     &Field::<bool> {
-        name: "trailing_semicolon", stable: false,
+        name: "trailing_semicolon",
+        stable: false,
         description: "Add trailing semicolon after break, continue and return",
-        get: |c| &c.trailing_semicolon, edit: |c| &mut c.trailing_semicolon,
+        get: |c| &c.trailing_semicolon,
+        edit: |c| &mut c.trailing_semicolon,
         partial: |p| &mut p.trailing_semicolon,
     },
     &Field::<SeparatorTactic> {
-        name: "trailing_comma", stable: false,
+        name: "trailing_comma",
+        stable: false,
         description: "How to handle trailing commas for lists",
-        get: |c| &c.trailing_comma, edit: |c| &mut c.trailing_comma,
+        get: |c| &c.trailing_comma,
+        edit: |c| &mut c.trailing_comma,
         partial: |p| &mut p.trailing_comma,
     },
     &Field::<bool> {
-        name: "match_block_trailing_comma", stable: true,
+        name: "match_block_trailing_comma",
+        stable: true,
         description: "Put a trailing comma after a block based match arm (non-block arms are not affected)",
-        get: |c| &c.match_block_trailing_comma, edit: |c| &mut c.match_block_trailing_comma,
+        get: |c| &c.match_block_trailing_comma,
+        edit: |c| &mut c.match_block_trailing_comma,
         partial: |p| &mut p.match_block_trailing_comma,
     },
     &Field::<usize> {
-        name: "blank_lines_upper_bound", stable: false,
+        name: "blank_lines_upper_bound",
+        stable: false,
         description: "Maximum number of blank lines which can be put between items",
-        get: |c| &c.blank_lines_upper_bound, edit: |c| &mut c.blank_lines_upper_bound,
+        get: |c| &c.blank_lines_upper_bound,
+        edit: |c| &mut c.blank_lines_upper_bound,
         partial: |p| &mut p.blank_lines_upper_bound,
     },
     &Field::<usize> {
-        name: "blank_lines_lower_bound", stable: false,
+        name: "blank_lines_lower_bound",
+        stable: false,
         description: "Minimum number of blank lines which must be put between items",
-        get: |c| &c.blank_lines_lower_bound, edit: |c| &mut c.blank_lines_lower_bound,
+        get: |c| &c.blank_lines_lower_bound,
+        edit: |c| &mut c.blank_lines_lower_bound,
         partial: |p| &mut p.blank_lines_lower_bound,
     },
     &Field::<Edition> {
-        name: "edition", stable: true,
+        name: "edition",
+        stable: true,
         description: "The edition of the parser (RFC 2052)",
-        get: |c| &c.edition, edit: |c| &mut c.edition,
+        get: |c| &c.edition,
+        edit: |c| &mut c.edition,
         partial: |p| &mut p.edition,
     },
     &Field::<StyleEdition> {
-        name: "style_edition", stable: true,
+        name: "style_edition",
+        stable: true,
         description: "The edition of the Style Guide (RFC 3338)",
-        get: |c| &c.style_edition, edit: |c| &mut c.style_edition,
+        get: |c| &c.style_edition,
+        edit: |c| &mut c.style_edition,
         partial: |p| &mut p.style_edition,
     },
     &Field::<Version> {
-        name: "version", stable: false,
+        name: "version",
+        stable: false,
         description: "Version of formatting rules",
-        get: |c| &c.version, edit: |c| &mut c.version,
+        get: |c| &c.version,
+        edit: |c| &mut c.version,
         partial: |p| &mut p.version,
     },
     &Field::<usize> {
-        name: "inline_attribute_width", stable: false,
+        name: "inline_attribute_width",
+        stable: false,
         description: "Write an item and its attribute on the same line \
             if their combined width is below a threshold",
-        get: |c| &c.inline_attribute_width, edit: |c| &mut c.inline_attribute_width,
+        get: |c| &c.inline_attribute_width,
+        edit: |c| &mut c.inline_attribute_width,
         partial: |p| &mut p.inline_attribute_width,
     },
     &Field::<bool> {
-        name: "format_generated_files", stable: false,
+        name: "format_generated_files",
+        stable: false,
         description: "Format generated files",
-        get: |c| &c.format_generated_files, edit: |c| &mut c.format_generated_files,
+        get: |c| &c.format_generated_files,
+        edit: |c| &mut c.format_generated_files,
         partial: |p| &mut p.format_generated_files,
     },
     &Field::<usize> {
-        name: "generated_marker_line_search_limit", stable: false,
+        name: "generated_marker_line_search_limit",
+        stable: false,
         description: "Number of lines to \
             check for a `@generated` marker when `format_generated_files` is enabled",
-        get: |c| &c.generated_marker_line_search_limit, edit: |c| &mut c.generated_marker_line_search_limit,
+        get: |c| &c.generated_marker_line_search_limit,
+        edit: |c| &mut c.generated_marker_line_search_limit,
         partial: |p| &mut p.generated_marker_line_search_limit,
     },
     &Field::<bool> {
-        name: "merge_derives", stable: true,
+        name: "merge_derives",
+        stable: true,
         description: "Merge multiple `#[derive(...)]` into a single one",
-        get: |c| &c.merge_derives, edit: |c| &mut c.merge_derives,
+        get: |c| &c.merge_derives,
+        edit: |c| &mut c.merge_derives,
         partial: |p| &mut p.merge_derives,
     },
     &Field::<bool> {
-        name: "use_try_shorthand", stable: true,
+        name: "use_try_shorthand",
+        stable: true,
         description: "Replace uses of the try! macro by the ? shorthand",
-        get: |c| &c.use_try_shorthand, edit: |c| &mut c.use_try_shorthand,
+        get: |c| &c.use_try_shorthand,
+        edit: |c| &mut c.use_try_shorthand,
         partial: |p| &mut p.use_try_shorthand,
     },
     &Field::<bool> {
-        name: "use_field_init_shorthand", stable: true,
+        name: "use_field_init_shorthand",
+        stable: true,
         description: "Use field initialization shorthand if \
             possible",
-        get: |c| &c.use_field_init_shorthand, edit: |c| &mut c.use_field_init_shorthand,
+        get: |c| &c.use_field_init_shorthand,
+        edit: |c| &mut c.use_field_init_shorthand,
         partial: |p| &mut p.use_field_init_shorthand,
     },
     &Field::<bool> {
-        name: "force_explicit_abi", stable: true,
+        name: "force_explicit_abi",
+        stable: true,
         description: "Always print the abi for extern items",
-        get: |c| &c.force_explicit_abi, edit: |c| &mut c.force_explicit_abi,
+        get: |c| &c.force_explicit_abi,
+        edit: |c| &mut c.force_explicit_abi,
         partial: |p| &mut p.force_explicit_abi,
     },
     &Field::<bool> {
-        name: "condense_wildcard_suffixes", stable: false,
+        name: "condense_wildcard_suffixes",
+        stable: false,
         description: "Replace strings of _ wildcards \
             by a single .. in tuple patterns",
-        get: |c| &c.condense_wildcard_suffixes, edit: |c| &mut c.condense_wildcard_suffixes,
+        get: |c| &c.condense_wildcard_suffixes,
+        edit: |c| &mut c.condense_wildcard_suffixes,
         partial: |p| &mut p.condense_wildcard_suffixes,
     },
     &Field::<Color> {
-        name: "color", stable: false,
+        name: "color",
+        stable: false,
         description: "What Color option to use when none is supplied: Always, Never, Auto",
-        get: |c| &c.color, edit: |c| &mut c.color,
+        get: |c| &c.color,
+        edit: |c| &mut c.color,
         partial: |p| &mut p.color,
     },
     &Field::<String> {
-        name: "required_version", stable: false,
+        name: "required_version",
+        stable: false,
         description: "Require a specific version of rustfmt",
-        get: |c| &c.required_version, edit: |c| &mut c.required_version,
+        get: |c| &c.required_version,
+        edit: |c| &mut c.required_version,
         partial: |p| &mut p.required_version,
     },
     &Field::<bool> {
-        name: "unstable_features", stable: false,
+        name: "unstable_features",
+        stable: false,
         description: "Enables unstable features. Only available on nightly channel",
-        get: |c| &c.unstable_features, edit: |c| &mut c.unstable_features,
+        get: |c| &c.unstable_features,
+        edit: |c| &mut c.unstable_features,
         partial: |p| &mut p.unstable_features,
     },
     &Field::<bool> {
-        name: "disable_all_formatting", stable: true,
+        name: "disable_all_formatting",
+        stable: true,
         description: "Don't reformat anything",
-        get: |c| &c.disable_all_formatting, edit: |c| &mut c.disable_all_formatting,
+        get: |c| &c.disable_all_formatting,
+        edit: |c| &mut c.disable_all_formatting,
         partial: |p| &mut p.disable_all_formatting,
     },
     &Field::<bool> {
-        name: "skip_children", stable: false,
+        name: "skip_children",
+        stable: false,
         description: "Don't reformat out of line modules",
-        get: |c| &c.skip_children, edit: |c| &mut c.skip_children,
+        get: |c| &c.skip_children,
+        edit: |c| &mut c.skip_children,
         partial: |p| &mut p.skip_children,
     },
     &Field::<bool> {
-        name: "hide_parse_errors", stable: false,
+        name: "hide_parse_errors",
+        stable: false,
         description: "Hide errors from the parser",
-        get: |c| &c.hide_parse_errors, edit: |c| &mut c.hide_parse_errors,
+        get: |c| &c.hide_parse_errors,
+        edit: |c| &mut c.hide_parse_errors,
         partial: |p| &mut p.hide_parse_errors,
     },
     &Field::<bool> {
-        name: "show_parse_errors", stable: false,
+        name: "show_parse_errors",
+        stable: false,
         description: "Show errors from the parser (unstable)",
-        get: |c| &c.show_parse_errors, edit: |c| &mut c.show_parse_errors,
+        get: |c| &c.show_parse_errors,
+        edit: |c| &mut c.show_parse_errors,
         partial: |p| &mut p.show_parse_errors,
     },
     &Field::<bool> {
-        name: "error_on_line_overflow", stable: false,
+        name: "error_on_line_overflow",
+        stable: false,
         description: "Error if unable to get all lines within \
             max_width",
-        get: |c| &c.error_on_line_overflow, edit: |c| &mut c.error_on_line_overflow,
+        get: |c| &c.error_on_line_overflow,
+        edit: |c| &mut c.error_on_line_overflow,
         partial: |p| &mut p.error_on_line_overflow,
     },
     &Field::<bool> {
-        name: "error_on_unformatted", stable: false,
+        name: "error_on_unformatted",
+        stable: false,
         description: "Error if unable to get comments or string literals within max_width, \
              or they are left with trailing whitespaces",
-        get: |c| &c.error_on_unformatted, edit: |c| &mut c.error_on_unformatted,
+        get: |c| &c.error_on_unformatted,
+        edit: |c| &mut c.error_on_unformatted,
         partial: |p| &mut p.error_on_unformatted,
     },
     &Field::<IgnoreList> {
-        name: "ignore", stable: false,
+        name: "ignore",
+        stable: false,
         description: "Skip formatting the specified files and directories",
-        get: |c| &c.ignore, edit: |c| &mut c.ignore,
+        get: |c| &c.ignore,
+        edit: |c| &mut c.ignore,
         partial: |p| &mut p.ignore,
     },
     &Field::<Verbosity> {
-        name: "verbose", stable: false,
+        name: "verbose",
+        stable: false,
         description: "How much to information to emit to the user",
-        get: |c| &c.verbose, edit: |c| &mut c.verbose,
+        get: |c| &c.verbose,
+        edit: |c| &mut c.verbose,
         partial: |p| &mut p.verbose,
     },
     &Field::<FileLines> {
-        name: "file_lines", stable: false,
+        name: "file_lines",
+        stable: false,
         description: "Lines to format; this is not supported in rustfmt.toml, and can only be specified \
              via the --file-lines option",
-        get: |c| &c.file_lines, edit: |c| &mut c.file_lines,
+        get: |c| &c.file_lines,
+        edit: |c| &mut c.file_lines,
         partial: |p| &mut p.file_lines,
     },
     &Field::<EmitMode> {
-        name: "emit_mode", stable: false,
+        name: "emit_mode",
+        stable: false,
         description: "What emit Mode to use when none is supplied",
-        get: |c| &c.emit_mode, edit: |c| &mut c.emit_mode,
+        get: |c| &c.emit_mode,
+        edit: |c| &mut c.emit_mode,
         partial: |p| &mut p.emit_mode,
     },
     &Field::<bool> {
-        name: "make_backup", stable: false,
+        name: "make_backup",
+        stable: false,
         description: "Backup changed files",
-        get: |c| &c.make_backup, edit: |c| &mut c.make_backup,
+        get: |c| &c.make_backup,
+        edit: |c| &mut c.make_backup,
         partial: |p| &mut p.make_backup,
     },
     &Field::<bool> {
-        name: "print_misformatted_file_names", stable: true,
+        name: "print_misformatted_file_names",
+        stable: true,
         description: "Prints the names of mismatched files that were formatted. Prints the names of \
              files that would be formatted when used with `--check` mode. ",
-        get: |c| &c.print_misformatted_file_names, edit: |c| &mut c.print_misformatted_file_names,
+        get: |c| &c.print_misformatted_file_names,
+        edit: |c| &mut c.print_misformatted_file_names,
         partial: |p| &mut p.print_misformatted_file_names,
     },
 ];
@@ -1013,11 +1178,7 @@ fn enum_spellings_keep_display_only_and_unstable_variants_distinct() {
 }
 
 impl PartialConfig {
-    fn read_toml(
-        root: blaze_toml::Item<'_, '_, '_>,
-        text: &str,
-        file: &Path,
-    ) -> Result<PartialConfig, ConfigError> {
+    fn read_toml(root: blaze_toml::Item<'_, '_, '_>, text: &str, file: &Path) -> Result<PartialConfig, ConfigError> {
         let mut parsed = Self::default();
         for item in root.children() {
             let key = item.key();
@@ -1032,8 +1193,7 @@ impl PartialConfig {
                     )],
                 });
             };
-            field.read(&mut parsed, item)
-                .map_err(|refusal| ConfigError::option(file, text, field.name(), refusal))?;
+            field.read(&mut parsed, item).map_err(|refusal| ConfigError::option(file, text, field.name(), refusal))?;
         }
         Ok(parsed)
     }
@@ -1130,7 +1290,11 @@ impl<const CLI: bool> ConfigSetter<'_, CLI> {
         self.assign("doc_comment_code_block_width", |c| &mut c.doc_comment_code_block_width, value);
     }
     pub fn doc_comment_code_block_small_heuristics(&mut self, value: DocCodeHeuristics) {
-        self.assign("doc_comment_code_block_small_heuristics", |c| &mut c.doc_comment_code_block_small_heuristics, value);
+        self.assign(
+            "doc_comment_code_block_small_heuristics",
+            |c| &mut c.doc_comment_code_block_small_heuristics,
+            value,
+        );
     }
     pub fn comment_width(&mut self, value: usize) {
         self.assign("comment_width", |c| &mut c.comment_width, value);
@@ -1351,96 +1515,276 @@ pub struct ConfigWasSet<'a, const CLI: bool = false>(&'a Config);
 pub type CliConfigWasSet<'a> = ConfigWasSet<'a, true>;
 
 impl<const CLI: bool> ConfigWasSet<'_, CLI> {
-    pub fn max_width(&self) -> bool { self.0.max_width.was_set(CLI) }
-    pub fn hard_tabs(&self) -> bool { self.0.hard_tabs.was_set(CLI) }
-    pub fn tab_spaces(&self) -> bool { self.0.tab_spaces.was_set(CLI) }
-    pub fn newline_style(&self) -> bool { self.0.newline_style.was_set(CLI) }
-    pub fn indent_style(&self) -> bool { self.0.indent_style.was_set(CLI) }
-    pub fn use_small_heuristics(&self) -> bool { self.0.use_small_heuristics.was_set(CLI) }
-    pub fn width_heuristics(&self) -> bool { self.0.width_heuristics.was_set(CLI) }
-    pub fn fn_call_width(&self) -> bool { self.0.fn_call_width.was_set(CLI) }
-    pub fn attr_fn_like_width(&self) -> bool { self.0.attr_fn_like_width.was_set(CLI) }
-    pub fn struct_lit_width(&self) -> bool { self.0.struct_lit_width.was_set(CLI) }
-    pub fn struct_variant_width(&self) -> bool { self.0.struct_variant_width.was_set(CLI) }
-    pub fn array_width(&self) -> bool { self.0.array_width.was_set(CLI) }
-    pub fn chain_width(&self) -> bool { self.0.chain_width.was_set(CLI) }
-    pub fn single_line_if_else_max_width(&self) -> bool { self.0.single_line_if_else_max_width.was_set(CLI) }
-    pub fn single_line_let_else_max_width(&self) -> bool { self.0.single_line_let_else_max_width.was_set(CLI) }
-    pub fn wrap_comments(&self) -> bool { self.0.wrap_comments.was_set(CLI) }
-    pub fn format_code_in_doc_comments(&self) -> bool { self.0.format_code_in_doc_comments.was_set(CLI) }
-    pub fn doc_comment_code_block_width(&self) -> bool { self.0.doc_comment_code_block_width.was_set(CLI) }
-    pub fn doc_comment_code_block_small_heuristics(&self) -> bool { self.0.doc_comment_code_block_small_heuristics.was_set(CLI) }
-    pub fn comment_width(&self) -> bool { self.0.comment_width.was_set(CLI) }
-    pub fn normalize_comments(&self) -> bool { self.0.normalize_comments.was_set(CLI) }
-    pub fn normalize_doc_attributes(&self) -> bool { self.0.normalize_doc_attributes.was_set(CLI) }
-    pub fn format_strings(&self) -> bool { self.0.format_strings.was_set(CLI) }
-    pub fn format_macro_matchers(&self) -> bool { self.0.format_macro_matchers.was_set(CLI) }
-    pub fn format_macro_bodies(&self) -> bool { self.0.format_macro_bodies.was_set(CLI) }
-    pub fn skip_macro_invocations(&self) -> bool { self.0.skip_macro_invocations.was_set(CLI) }
-    pub fn hex_literal_case(&self) -> bool { self.0.hex_literal_case.was_set(CLI) }
-    pub fn float_literal_trailing_zero(&self) -> bool { self.0.float_literal_trailing_zero.was_set(CLI) }
-    pub fn empty_item_single_line(&self) -> bool { self.0.empty_item_single_line.was_set(CLI) }
-    pub fn struct_lit_single_line(&self) -> bool { self.0.struct_lit_single_line.was_set(CLI) }
-    pub fn fn_single_line(&self) -> bool { self.0.fn_single_line.was_set(CLI) }
-    pub fn where_single_line(&self) -> bool { self.0.where_single_line.was_set(CLI) }
-    pub fn imports_indent(&self) -> bool { self.0.imports_indent.was_set(CLI) }
-    pub fn imports_layout(&self) -> bool { self.0.imports_layout.was_set(CLI) }
-    pub fn imports_granularity(&self) -> bool { self.0.imports_granularity.was_set(CLI) }
-    pub fn group_imports(&self) -> bool { self.0.group_imports.was_set(CLI) }
-    pub fn merge_imports(&self) -> bool { self.0.merge_imports.was_set(CLI) }
-    pub fn reorder_imports(&self) -> bool { self.0.reorder_imports.was_set(CLI) }
-    pub fn reorder_modules(&self) -> bool { self.0.reorder_modules.was_set(CLI) }
-    pub fn reorder_impl_items(&self) -> bool { self.0.reorder_impl_items.was_set(CLI) }
-    pub fn type_punctuation_density(&self) -> bool { self.0.type_punctuation_density.was_set(CLI) }
-    pub fn space_before_colon(&self) -> bool { self.0.space_before_colon.was_set(CLI) }
-    pub fn space_after_colon(&self) -> bool { self.0.space_after_colon.was_set(CLI) }
-    pub fn spaces_around_ranges(&self) -> bool { self.0.spaces_around_ranges.was_set(CLI) }
-    pub fn binop_separator(&self) -> bool { self.0.binop_separator.was_set(CLI) }
-    pub fn remove_nested_parens(&self) -> bool { self.0.remove_nested_parens.was_set(CLI) }
-    pub fn combine_control_expr(&self) -> bool { self.0.combine_control_expr.was_set(CLI) }
-    pub fn short_array_element_width_threshold(&self) -> bool { self.0.short_array_element_width_threshold.was_set(CLI) }
-    pub fn overflow_delimited_expr(&self) -> bool { self.0.overflow_delimited_expr.was_set(CLI) }
-    pub fn struct_field_align_threshold(&self) -> bool { self.0.struct_field_align_threshold.was_set(CLI) }
-    pub fn enum_discrim_align_threshold(&self) -> bool { self.0.enum_discrim_align_threshold.was_set(CLI) }
-    pub fn match_arm_blocks(&self) -> bool { self.0.match_arm_blocks.was_set(CLI) }
-    pub fn match_arm_leading_pipes(&self) -> bool { self.0.match_arm_leading_pipes.was_set(CLI) }
-    pub fn match_arm_indent(&self) -> bool { self.0.match_arm_indent.was_set(CLI) }
-    pub fn force_multiline_blocks(&self) -> bool { self.0.force_multiline_blocks.was_set(CLI) }
-    pub fn fn_args_layout(&self) -> bool { self.0.fn_args_layout.was_set(CLI) }
-    pub fn fn_params_layout(&self) -> bool { self.0.fn_params_layout.was_set(CLI) }
-    pub fn brace_style(&self) -> bool { self.0.brace_style.was_set(CLI) }
-    pub fn control_brace_style(&self) -> bool { self.0.control_brace_style.was_set(CLI) }
-    pub fn trailing_semicolon(&self) -> bool { self.0.trailing_semicolon.was_set(CLI) }
-    pub fn trailing_comma(&self) -> bool { self.0.trailing_comma.was_set(CLI) }
-    pub fn match_block_trailing_comma(&self) -> bool { self.0.match_block_trailing_comma.was_set(CLI) }
-    pub fn blank_lines_upper_bound(&self) -> bool { self.0.blank_lines_upper_bound.was_set(CLI) }
-    pub fn blank_lines_lower_bound(&self) -> bool { self.0.blank_lines_lower_bound.was_set(CLI) }
-    pub fn edition(&self) -> bool { self.0.edition.was_set(CLI) }
-    pub fn style_edition(&self) -> bool { self.0.style_edition.was_set(CLI) }
-    pub fn version(&self) -> bool { self.0.version.was_set(CLI) }
-    pub fn inline_attribute_width(&self) -> bool { self.0.inline_attribute_width.was_set(CLI) }
-    pub fn format_generated_files(&self) -> bool { self.0.format_generated_files.was_set(CLI) }
-    pub fn generated_marker_line_search_limit(&self) -> bool { self.0.generated_marker_line_search_limit.was_set(CLI) }
-    pub fn merge_derives(&self) -> bool { self.0.merge_derives.was_set(CLI) }
-    pub fn use_try_shorthand(&self) -> bool { self.0.use_try_shorthand.was_set(CLI) }
-    pub fn use_field_init_shorthand(&self) -> bool { self.0.use_field_init_shorthand.was_set(CLI) }
-    pub fn force_explicit_abi(&self) -> bool { self.0.force_explicit_abi.was_set(CLI) }
-    pub fn condense_wildcard_suffixes(&self) -> bool { self.0.condense_wildcard_suffixes.was_set(CLI) }
-    pub fn color(&self) -> bool { self.0.color.was_set(CLI) }
-    pub fn required_version(&self) -> bool { self.0.required_version.was_set(CLI) }
-    pub fn unstable_features(&self) -> bool { self.0.unstable_features.was_set(CLI) }
-    pub fn disable_all_formatting(&self) -> bool { self.0.disable_all_formatting.was_set(CLI) }
-    pub fn skip_children(&self) -> bool { self.0.skip_children.was_set(CLI) }
-    pub fn hide_parse_errors(&self) -> bool { self.0.hide_parse_errors.was_set(CLI) }
-    pub fn show_parse_errors(&self) -> bool { self.0.show_parse_errors.was_set(CLI) }
-    pub fn error_on_line_overflow(&self) -> bool { self.0.error_on_line_overflow.was_set(CLI) }
-    pub fn error_on_unformatted(&self) -> bool { self.0.error_on_unformatted.was_set(CLI) }
-    pub fn ignore(&self) -> bool { self.0.ignore.was_set(CLI) }
-    pub fn verbose(&self) -> bool { self.0.verbose.was_set(CLI) }
-    pub fn file_lines(&self) -> bool { self.0.file_lines.was_set(CLI) }
-    pub fn emit_mode(&self) -> bool { self.0.emit_mode.was_set(CLI) }
-    pub fn make_backup(&self) -> bool { self.0.make_backup.was_set(CLI) }
-    pub fn print_misformatted_file_names(&self) -> bool { self.0.print_misformatted_file_names.was_set(CLI) }
+    pub fn max_width(&self) -> bool {
+        self.0.max_width.was_set(CLI)
+    }
+    pub fn hard_tabs(&self) -> bool {
+        self.0.hard_tabs.was_set(CLI)
+    }
+    pub fn tab_spaces(&self) -> bool {
+        self.0.tab_spaces.was_set(CLI)
+    }
+    pub fn newline_style(&self) -> bool {
+        self.0.newline_style.was_set(CLI)
+    }
+    pub fn indent_style(&self) -> bool {
+        self.0.indent_style.was_set(CLI)
+    }
+    pub fn use_small_heuristics(&self) -> bool {
+        self.0.use_small_heuristics.was_set(CLI)
+    }
+    pub fn width_heuristics(&self) -> bool {
+        self.0.width_heuristics.was_set(CLI)
+    }
+    pub fn fn_call_width(&self) -> bool {
+        self.0.fn_call_width.was_set(CLI)
+    }
+    pub fn attr_fn_like_width(&self) -> bool {
+        self.0.attr_fn_like_width.was_set(CLI)
+    }
+    pub fn struct_lit_width(&self) -> bool {
+        self.0.struct_lit_width.was_set(CLI)
+    }
+    pub fn struct_variant_width(&self) -> bool {
+        self.0.struct_variant_width.was_set(CLI)
+    }
+    pub fn array_width(&self) -> bool {
+        self.0.array_width.was_set(CLI)
+    }
+    pub fn chain_width(&self) -> bool {
+        self.0.chain_width.was_set(CLI)
+    }
+    pub fn single_line_if_else_max_width(&self) -> bool {
+        self.0.single_line_if_else_max_width.was_set(CLI)
+    }
+    pub fn single_line_let_else_max_width(&self) -> bool {
+        self.0.single_line_let_else_max_width.was_set(CLI)
+    }
+    pub fn wrap_comments(&self) -> bool {
+        self.0.wrap_comments.was_set(CLI)
+    }
+    pub fn format_code_in_doc_comments(&self) -> bool {
+        self.0.format_code_in_doc_comments.was_set(CLI)
+    }
+    pub fn doc_comment_code_block_width(&self) -> bool {
+        self.0.doc_comment_code_block_width.was_set(CLI)
+    }
+    pub fn doc_comment_code_block_small_heuristics(&self) -> bool {
+        self.0.doc_comment_code_block_small_heuristics.was_set(CLI)
+    }
+    pub fn comment_width(&self) -> bool {
+        self.0.comment_width.was_set(CLI)
+    }
+    pub fn normalize_comments(&self) -> bool {
+        self.0.normalize_comments.was_set(CLI)
+    }
+    pub fn normalize_doc_attributes(&self) -> bool {
+        self.0.normalize_doc_attributes.was_set(CLI)
+    }
+    pub fn format_strings(&self) -> bool {
+        self.0.format_strings.was_set(CLI)
+    }
+    pub fn format_macro_matchers(&self) -> bool {
+        self.0.format_macro_matchers.was_set(CLI)
+    }
+    pub fn format_macro_bodies(&self) -> bool {
+        self.0.format_macro_bodies.was_set(CLI)
+    }
+    pub fn skip_macro_invocations(&self) -> bool {
+        self.0.skip_macro_invocations.was_set(CLI)
+    }
+    pub fn hex_literal_case(&self) -> bool {
+        self.0.hex_literal_case.was_set(CLI)
+    }
+    pub fn float_literal_trailing_zero(&self) -> bool {
+        self.0.float_literal_trailing_zero.was_set(CLI)
+    }
+    pub fn empty_item_single_line(&self) -> bool {
+        self.0.empty_item_single_line.was_set(CLI)
+    }
+    pub fn struct_lit_single_line(&self) -> bool {
+        self.0.struct_lit_single_line.was_set(CLI)
+    }
+    pub fn fn_single_line(&self) -> bool {
+        self.0.fn_single_line.was_set(CLI)
+    }
+    pub fn where_single_line(&self) -> bool {
+        self.0.where_single_line.was_set(CLI)
+    }
+    pub fn imports_indent(&self) -> bool {
+        self.0.imports_indent.was_set(CLI)
+    }
+    pub fn imports_layout(&self) -> bool {
+        self.0.imports_layout.was_set(CLI)
+    }
+    pub fn imports_granularity(&self) -> bool {
+        self.0.imports_granularity.was_set(CLI)
+    }
+    pub fn group_imports(&self) -> bool {
+        self.0.group_imports.was_set(CLI)
+    }
+    pub fn merge_imports(&self) -> bool {
+        self.0.merge_imports.was_set(CLI)
+    }
+    pub fn reorder_imports(&self) -> bool {
+        self.0.reorder_imports.was_set(CLI)
+    }
+    pub fn reorder_modules(&self) -> bool {
+        self.0.reorder_modules.was_set(CLI)
+    }
+    pub fn reorder_impl_items(&self) -> bool {
+        self.0.reorder_impl_items.was_set(CLI)
+    }
+    pub fn type_punctuation_density(&self) -> bool {
+        self.0.type_punctuation_density.was_set(CLI)
+    }
+    pub fn space_before_colon(&self) -> bool {
+        self.0.space_before_colon.was_set(CLI)
+    }
+    pub fn space_after_colon(&self) -> bool {
+        self.0.space_after_colon.was_set(CLI)
+    }
+    pub fn spaces_around_ranges(&self) -> bool {
+        self.0.spaces_around_ranges.was_set(CLI)
+    }
+    pub fn binop_separator(&self) -> bool {
+        self.0.binop_separator.was_set(CLI)
+    }
+    pub fn remove_nested_parens(&self) -> bool {
+        self.0.remove_nested_parens.was_set(CLI)
+    }
+    pub fn combine_control_expr(&self) -> bool {
+        self.0.combine_control_expr.was_set(CLI)
+    }
+    pub fn short_array_element_width_threshold(&self) -> bool {
+        self.0.short_array_element_width_threshold.was_set(CLI)
+    }
+    pub fn overflow_delimited_expr(&self) -> bool {
+        self.0.overflow_delimited_expr.was_set(CLI)
+    }
+    pub fn struct_field_align_threshold(&self) -> bool {
+        self.0.struct_field_align_threshold.was_set(CLI)
+    }
+    pub fn enum_discrim_align_threshold(&self) -> bool {
+        self.0.enum_discrim_align_threshold.was_set(CLI)
+    }
+    pub fn match_arm_blocks(&self) -> bool {
+        self.0.match_arm_blocks.was_set(CLI)
+    }
+    pub fn match_arm_leading_pipes(&self) -> bool {
+        self.0.match_arm_leading_pipes.was_set(CLI)
+    }
+    pub fn match_arm_indent(&self) -> bool {
+        self.0.match_arm_indent.was_set(CLI)
+    }
+    pub fn force_multiline_blocks(&self) -> bool {
+        self.0.force_multiline_blocks.was_set(CLI)
+    }
+    pub fn fn_args_layout(&self) -> bool {
+        self.0.fn_args_layout.was_set(CLI)
+    }
+    pub fn fn_params_layout(&self) -> bool {
+        self.0.fn_params_layout.was_set(CLI)
+    }
+    pub fn brace_style(&self) -> bool {
+        self.0.brace_style.was_set(CLI)
+    }
+    pub fn control_brace_style(&self) -> bool {
+        self.0.control_brace_style.was_set(CLI)
+    }
+    pub fn trailing_semicolon(&self) -> bool {
+        self.0.trailing_semicolon.was_set(CLI)
+    }
+    pub fn trailing_comma(&self) -> bool {
+        self.0.trailing_comma.was_set(CLI)
+    }
+    pub fn match_block_trailing_comma(&self) -> bool {
+        self.0.match_block_trailing_comma.was_set(CLI)
+    }
+    pub fn blank_lines_upper_bound(&self) -> bool {
+        self.0.blank_lines_upper_bound.was_set(CLI)
+    }
+    pub fn blank_lines_lower_bound(&self) -> bool {
+        self.0.blank_lines_lower_bound.was_set(CLI)
+    }
+    pub fn edition(&self) -> bool {
+        self.0.edition.was_set(CLI)
+    }
+    pub fn style_edition(&self) -> bool {
+        self.0.style_edition.was_set(CLI)
+    }
+    pub fn version(&self) -> bool {
+        self.0.version.was_set(CLI)
+    }
+    pub fn inline_attribute_width(&self) -> bool {
+        self.0.inline_attribute_width.was_set(CLI)
+    }
+    pub fn format_generated_files(&self) -> bool {
+        self.0.format_generated_files.was_set(CLI)
+    }
+    pub fn generated_marker_line_search_limit(&self) -> bool {
+        self.0.generated_marker_line_search_limit.was_set(CLI)
+    }
+    pub fn merge_derives(&self) -> bool {
+        self.0.merge_derives.was_set(CLI)
+    }
+    pub fn use_try_shorthand(&self) -> bool {
+        self.0.use_try_shorthand.was_set(CLI)
+    }
+    pub fn use_field_init_shorthand(&self) -> bool {
+        self.0.use_field_init_shorthand.was_set(CLI)
+    }
+    pub fn force_explicit_abi(&self) -> bool {
+        self.0.force_explicit_abi.was_set(CLI)
+    }
+    pub fn condense_wildcard_suffixes(&self) -> bool {
+        self.0.condense_wildcard_suffixes.was_set(CLI)
+    }
+    pub fn color(&self) -> bool {
+        self.0.color.was_set(CLI)
+    }
+    pub fn required_version(&self) -> bool {
+        self.0.required_version.was_set(CLI)
+    }
+    pub fn unstable_features(&self) -> bool {
+        self.0.unstable_features.was_set(CLI)
+    }
+    pub fn disable_all_formatting(&self) -> bool {
+        self.0.disable_all_formatting.was_set(CLI)
+    }
+    pub fn skip_children(&self) -> bool {
+        self.0.skip_children.was_set(CLI)
+    }
+    pub fn hide_parse_errors(&self) -> bool {
+        self.0.hide_parse_errors.was_set(CLI)
+    }
+    pub fn show_parse_errors(&self) -> bool {
+        self.0.show_parse_errors.was_set(CLI)
+    }
+    pub fn error_on_line_overflow(&self) -> bool {
+        self.0.error_on_line_overflow.was_set(CLI)
+    }
+    pub fn error_on_unformatted(&self) -> bool {
+        self.0.error_on_unformatted.was_set(CLI)
+    }
+    pub fn ignore(&self) -> bool {
+        self.0.ignore.was_set(CLI)
+    }
+    pub fn verbose(&self) -> bool {
+        self.0.verbose.was_set(CLI)
+    }
+    pub fn file_lines(&self) -> bool {
+        self.0.file_lines.was_set(CLI)
+    }
+    pub fn emit_mode(&self) -> bool {
+        self.0.emit_mode.was_set(CLI)
+    }
+    pub fn make_backup(&self) -> bool {
+        self.0.make_backup.was_set(CLI)
+    }
+    pub fn print_misformatted_file_names(&self) -> bool {
+        self.0.print_misformatted_file_names.was_set(CLI)
+    }
 }
 
 impl Default for Config {
@@ -1450,13 +1794,27 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn max_width(&self) -> usize { self.max_width.get() }
-    pub fn hard_tabs(&self) -> bool { self.hard_tabs.get() }
-    pub fn tab_spaces(&self) -> usize { self.tab_spaces.get() }
-    pub fn newline_style(&self) -> NewlineStyle { self.newline_style.get() }
-    pub fn indent_style(&self) -> IndentStyle { self.indent_style.get() }
-    pub fn use_small_heuristics(&self) -> Heuristics { self.use_small_heuristics.get() }
-    pub fn width_heuristics(&self) -> WidthHeuristics { self.width_heuristics.get() }
+    pub fn max_width(&self) -> usize {
+        self.max_width.get()
+    }
+    pub fn hard_tabs(&self) -> bool {
+        self.hard_tabs.get()
+    }
+    pub fn tab_spaces(&self) -> usize {
+        self.tab_spaces.get()
+    }
+    pub fn newline_style(&self) -> NewlineStyle {
+        self.newline_style.get()
+    }
+    pub fn indent_style(&self) -> IndentStyle {
+        self.indent_style.get()
+    }
+    pub fn use_small_heuristics(&self) -> Heuristics {
+        self.use_small_heuristics.get()
+    }
+    pub fn width_heuristics(&self) -> WidthHeuristics {
+        self.width_heuristics.get()
+    }
     pub fn fn_call_width(&self) -> usize {
         self.fn_call_width.get().min(self.max_width.get())
     }
@@ -1481,85 +1839,240 @@ impl Config {
     pub fn single_line_let_else_max_width(&self) -> usize {
         self.single_line_let_else_max_width.get().min(self.max_width.get())
     }
-    pub fn wrap_comments(&self) -> bool { self.wrap_comments.get() }
-    pub fn format_code_in_doc_comments(&self) -> bool { self.format_code_in_doc_comments.get() }
-    pub fn doc_comment_code_block_width(&self) -> usize { self.doc_comment_code_block_width.get() }
-    pub fn doc_comment_code_block_small_heuristics(&self) -> DocCodeHeuristics { self.doc_comment_code_block_small_heuristics.get() }
-    pub fn comment_width(&self) -> usize { self.comment_width.get() }
-    pub fn normalize_comments(&self) -> bool { self.normalize_comments.get() }
-    pub fn normalize_doc_attributes(&self) -> bool { self.normalize_doc_attributes.get() }
-    pub fn format_strings(&self) -> bool { self.format_strings.get() }
-    pub fn format_macro_matchers(&self) -> bool { self.format_macro_matchers.get() }
-    pub fn format_macro_bodies(&self) -> bool { self.format_macro_bodies.get() }
-    pub fn skip_macro_invocations(&self) -> MacroSelectors { self.skip_macro_invocations.get() }
-    pub fn hex_literal_case(&self) -> HexLiteralCase { self.hex_literal_case.get() }
-    pub fn float_literal_trailing_zero(&self) -> FloatLiteralTrailingZero { self.float_literal_trailing_zero.get() }
-    pub fn empty_item_single_line(&self) -> bool { self.empty_item_single_line.get() }
-    pub fn struct_lit_single_line(&self) -> bool { self.struct_lit_single_line.get() }
-    pub fn fn_single_line(&self) -> bool { self.fn_single_line.get() }
-    pub fn where_single_line(&self) -> bool { self.where_single_line.get() }
-    pub fn imports_indent(&self) -> IndentStyle { self.imports_indent.get() }
-    pub fn imports_layout(&self) -> ListTactic { self.imports_layout.get() }
-    pub fn imports_granularity(&self) -> ImportGranularity { self.imports_granularity.get() }
-    pub fn group_imports(&self) -> GroupImportsTactic { self.group_imports.get() }
-    pub fn merge_imports(&self) -> bool { self.merge_imports.get() }
-    pub fn reorder_imports(&self) -> bool { self.reorder_imports.get() }
-    pub fn reorder_modules(&self) -> bool { self.reorder_modules.get() }
-    pub fn reorder_impl_items(&self) -> bool { self.reorder_impl_items.get() }
-    pub fn type_punctuation_density(&self) -> TypeDensity { self.type_punctuation_density.get() }
-    pub fn space_before_colon(&self) -> bool { self.space_before_colon.get() }
-    pub fn space_after_colon(&self) -> bool { self.space_after_colon.get() }
-    pub fn spaces_around_ranges(&self) -> bool { self.spaces_around_ranges.get() }
-    pub fn binop_separator(&self) -> SeparatorPlace { self.binop_separator.get() }
-    pub fn remove_nested_parens(&self) -> bool { self.remove_nested_parens.get() }
-    pub fn combine_control_expr(&self) -> bool { self.combine_control_expr.get() }
-    pub fn short_array_element_width_threshold(&self) -> usize { self.short_array_element_width_threshold.get() }
-    pub fn overflow_delimited_expr(&self) -> bool { self.overflow_delimited_expr.get() }
-    pub fn struct_field_align_threshold(&self) -> usize { self.struct_field_align_threshold.get() }
-    pub fn enum_discrim_align_threshold(&self) -> usize { self.enum_discrim_align_threshold.get() }
-    pub fn match_arm_blocks(&self) -> bool { self.match_arm_blocks.get() }
-    pub fn match_arm_leading_pipes(&self) -> MatchArmLeadingPipe { self.match_arm_leading_pipes.get() }
-    pub fn match_arm_indent(&self) -> bool { self.match_arm_indent.get() }
-    pub fn force_multiline_blocks(&self) -> bool { self.force_multiline_blocks.get() }
-    pub fn fn_args_layout(&self) -> Density { self.fn_args_layout.get() }
-    pub fn fn_params_layout(&self) -> Density { self.fn_params_layout.get() }
-    pub fn brace_style(&self) -> BraceStyle { self.brace_style.get() }
-    pub fn control_brace_style(&self) -> ControlBraceStyle { self.control_brace_style.get() }
-    pub fn trailing_semicolon(&self) -> bool { self.trailing_semicolon.get() }
-    pub fn trailing_comma(&self) -> SeparatorTactic { self.trailing_comma.get() }
-    pub fn match_block_trailing_comma(&self) -> bool { self.match_block_trailing_comma.get() }
-    pub fn blank_lines_upper_bound(&self) -> usize { self.blank_lines_upper_bound.get() }
-    pub fn blank_lines_lower_bound(&self) -> usize { self.blank_lines_lower_bound.get() }
-    pub fn edition(&self) -> Edition { self.edition.get() }
-    pub fn style_edition(&self) -> StyleEdition { self.style_edition.get() }
-    pub fn version(&self) -> Version { self.version.get() }
-    pub fn inline_attribute_width(&self) -> usize { self.inline_attribute_width.get() }
-    pub fn format_generated_files(&self) -> bool { self.format_generated_files.get() }
-    pub fn generated_marker_line_search_limit(&self) -> usize { self.generated_marker_line_search_limit.get() }
-    pub fn merge_derives(&self) -> bool { self.merge_derives.get() }
-    pub fn use_try_shorthand(&self) -> bool { self.use_try_shorthand.get() }
-    pub fn use_field_init_shorthand(&self) -> bool { self.use_field_init_shorthand.get() }
-    pub fn force_explicit_abi(&self) -> bool { self.force_explicit_abi.get() }
-    pub fn condense_wildcard_suffixes(&self) -> bool { self.condense_wildcard_suffixes.get() }
-    pub fn color(&self) -> Color { self.color.get() }
-    pub fn required_version(&self) -> String { self.required_version.get() }
-    pub fn unstable_features(&self) -> bool { self.unstable_features.get() }
-    pub fn disable_all_formatting(&self) -> bool { self.disable_all_formatting.get() }
-    pub fn skip_children(&self) -> bool { self.skip_children.get() }
-    pub fn hide_parse_errors(&self) -> bool { self.hide_parse_errors.get() }
-    pub fn show_parse_errors(&self) -> bool { self.show_parse_errors.get() }
-    pub fn error_on_line_overflow(&self) -> bool { self.error_on_line_overflow.get() }
-    pub fn error_on_unformatted(&self) -> bool { self.error_on_unformatted.get() }
-    pub fn ignore(&self) -> IgnoreList { self.ignore.get() }
-    pub fn verbose(&self) -> Verbosity { self.verbose.get() }
-    pub fn file_lines(&self) -> FileLines { self.file_lines.get() }
-    pub fn emit_mode(&self) -> EmitMode { self.emit_mode.get() }
-    pub fn make_backup(&self) -> bool { self.make_backup.get() }
-    pub fn print_misformatted_file_names(&self) -> bool { self.print_misformatted_file_names.get() }
+    pub fn wrap_comments(&self) -> bool {
+        self.wrap_comments.get()
+    }
+    pub fn format_code_in_doc_comments(&self) -> bool {
+        self.format_code_in_doc_comments.get()
+    }
+    pub fn doc_comment_code_block_width(&self) -> usize {
+        self.doc_comment_code_block_width.get()
+    }
+    pub fn doc_comment_code_block_small_heuristics(&self) -> DocCodeHeuristics {
+        self.doc_comment_code_block_small_heuristics.get()
+    }
+    pub fn comment_width(&self) -> usize {
+        self.comment_width.get()
+    }
+    pub fn normalize_comments(&self) -> bool {
+        self.normalize_comments.get()
+    }
+    pub fn normalize_doc_attributes(&self) -> bool {
+        self.normalize_doc_attributes.get()
+    }
+    pub fn format_strings(&self) -> bool {
+        self.format_strings.get()
+    }
+    pub fn format_macro_matchers(&self) -> bool {
+        self.format_macro_matchers.get()
+    }
+    pub fn format_macro_bodies(&self) -> bool {
+        self.format_macro_bodies.get()
+    }
+    pub fn skip_macro_invocations(&self) -> MacroSelectors {
+        self.skip_macro_invocations.get()
+    }
+    pub fn hex_literal_case(&self) -> HexLiteralCase {
+        self.hex_literal_case.get()
+    }
+    pub fn float_literal_trailing_zero(&self) -> FloatLiteralTrailingZero {
+        self.float_literal_trailing_zero.get()
+    }
+    pub fn empty_item_single_line(&self) -> bool {
+        self.empty_item_single_line.get()
+    }
+    pub fn struct_lit_single_line(&self) -> bool {
+        self.struct_lit_single_line.get()
+    }
+    pub fn fn_single_line(&self) -> bool {
+        self.fn_single_line.get()
+    }
+    pub fn where_single_line(&self) -> bool {
+        self.where_single_line.get()
+    }
+    pub fn imports_indent(&self) -> IndentStyle {
+        self.imports_indent.get()
+    }
+    pub fn imports_layout(&self) -> ListTactic {
+        self.imports_layout.get()
+    }
+    pub fn imports_granularity(&self) -> ImportGranularity {
+        self.imports_granularity.get()
+    }
+    pub fn group_imports(&self) -> GroupImportsTactic {
+        self.group_imports.get()
+    }
+    pub fn merge_imports(&self) -> bool {
+        self.merge_imports.get()
+    }
+    pub fn reorder_imports(&self) -> bool {
+        self.reorder_imports.get()
+    }
+    pub fn reorder_modules(&self) -> bool {
+        self.reorder_modules.get()
+    }
+    pub fn reorder_impl_items(&self) -> bool {
+        self.reorder_impl_items.get()
+    }
+    pub fn type_punctuation_density(&self) -> TypeDensity {
+        self.type_punctuation_density.get()
+    }
+    pub fn space_before_colon(&self) -> bool {
+        self.space_before_colon.get()
+    }
+    pub fn space_after_colon(&self) -> bool {
+        self.space_after_colon.get()
+    }
+    pub fn spaces_around_ranges(&self) -> bool {
+        self.spaces_around_ranges.get()
+    }
+    pub fn binop_separator(&self) -> SeparatorPlace {
+        self.binop_separator.get()
+    }
+    pub fn remove_nested_parens(&self) -> bool {
+        self.remove_nested_parens.get()
+    }
+    pub fn combine_control_expr(&self) -> bool {
+        self.combine_control_expr.get()
+    }
+    pub fn short_array_element_width_threshold(&self) -> usize {
+        self.short_array_element_width_threshold.get()
+    }
+    pub fn overflow_delimited_expr(&self) -> bool {
+        self.overflow_delimited_expr.get()
+    }
+    pub fn struct_field_align_threshold(&self) -> usize {
+        self.struct_field_align_threshold.get()
+    }
+    pub fn enum_discrim_align_threshold(&self) -> usize {
+        self.enum_discrim_align_threshold.get()
+    }
+    pub fn match_arm_blocks(&self) -> bool {
+        self.match_arm_blocks.get()
+    }
+    pub fn match_arm_leading_pipes(&self) -> MatchArmLeadingPipe {
+        self.match_arm_leading_pipes.get()
+    }
+    pub fn match_arm_indent(&self) -> bool {
+        self.match_arm_indent.get()
+    }
+    pub fn force_multiline_blocks(&self) -> bool {
+        self.force_multiline_blocks.get()
+    }
+    pub fn fn_args_layout(&self) -> Density {
+        self.fn_args_layout.get()
+    }
+    pub fn fn_params_layout(&self) -> Density {
+        self.fn_params_layout.get()
+    }
+    pub fn brace_style(&self) -> BraceStyle {
+        self.brace_style.get()
+    }
+    pub fn control_brace_style(&self) -> ControlBraceStyle {
+        self.control_brace_style.get()
+    }
+    pub fn trailing_semicolon(&self) -> bool {
+        self.trailing_semicolon.get()
+    }
+    pub fn trailing_comma(&self) -> SeparatorTactic {
+        self.trailing_comma.get()
+    }
+    pub fn match_block_trailing_comma(&self) -> bool {
+        self.match_block_trailing_comma.get()
+    }
+    pub fn blank_lines_upper_bound(&self) -> usize {
+        self.blank_lines_upper_bound.get()
+    }
+    pub fn blank_lines_lower_bound(&self) -> usize {
+        self.blank_lines_lower_bound.get()
+    }
+    pub fn edition(&self) -> Edition {
+        self.edition.get()
+    }
+    pub fn style_edition(&self) -> StyleEdition {
+        self.style_edition.get()
+    }
+    pub fn version(&self) -> Version {
+        self.version.get()
+    }
+    pub fn inline_attribute_width(&self) -> usize {
+        self.inline_attribute_width.get()
+    }
+    pub fn format_generated_files(&self) -> bool {
+        self.format_generated_files.get()
+    }
+    pub fn generated_marker_line_search_limit(&self) -> usize {
+        self.generated_marker_line_search_limit.get()
+    }
+    pub fn merge_derives(&self) -> bool {
+        self.merge_derives.get()
+    }
+    pub fn use_try_shorthand(&self) -> bool {
+        self.use_try_shorthand.get()
+    }
+    pub fn use_field_init_shorthand(&self) -> bool {
+        self.use_field_init_shorthand.get()
+    }
+    pub fn force_explicit_abi(&self) -> bool {
+        self.force_explicit_abi.get()
+    }
+    pub fn condense_wildcard_suffixes(&self) -> bool {
+        self.condense_wildcard_suffixes.get()
+    }
+    pub fn color(&self) -> Color {
+        self.color.get()
+    }
+    pub fn required_version(&self) -> String {
+        self.required_version.get()
+    }
+    pub fn unstable_features(&self) -> bool {
+        self.unstable_features.get()
+    }
+    pub fn disable_all_formatting(&self) -> bool {
+        self.disable_all_formatting.get()
+    }
+    pub fn skip_children(&self) -> bool {
+        self.skip_children.get()
+    }
+    pub fn hide_parse_errors(&self) -> bool {
+        self.hide_parse_errors.get()
+    }
+    pub fn show_parse_errors(&self) -> bool {
+        self.show_parse_errors.get()
+    }
+    pub fn error_on_line_overflow(&self) -> bool {
+        self.error_on_line_overflow.get()
+    }
+    pub fn error_on_unformatted(&self) -> bool {
+        self.error_on_unformatted.get()
+    }
+    pub fn ignore(&self) -> IgnoreList {
+        self.ignore.get()
+    }
+    pub fn verbose(&self) -> Verbosity {
+        self.verbose.get()
+    }
+    pub fn file_lines(&self) -> FileLines {
+        self.file_lines.get()
+    }
+    pub fn emit_mode(&self) -> EmitMode {
+        self.emit_mode.get()
+    }
+    pub fn make_backup(&self) -> bool {
+        self.make_backup.get()
+    }
+    pub fn print_misformatted_file_names(&self) -> bool {
+        self.print_misformatted_file_names.get()
+    }
+
+    pub fn is_blaze(&self) -> bool {
+        self.is_blaze
+    }
 
     pub(super) fn default_with_style_edition(edition: StyleEdition) -> Config {
         let (style_edition, version) = edition.defaults();
         Config {
+            is_blaze: false,
             max_width: Setting::new(100),
             hard_tabs: Setting::new(false),
             tab_spaces: Setting::new(4),
@@ -1742,8 +2255,16 @@ impl Config {
     }
 
     pub fn is_hidden_option(name: &str) -> bool {
-        matches!(name, "verbose" | "verbose_diff" | "file_lines" | "width_heuristics"
-            | "merge_imports" | "fn_args_layout" | "hide_parse_errors")
+        matches!(
+            name,
+            "verbose"
+                | "verbose_diff"
+                | "file_lines"
+                | "width_heuristics"
+                | "merge_imports"
+                | "fn_args_layout"
+                | "hide_parse_errors"
+        )
     }
 
     pub fn print_docs(out: &mut impl Write, include_unstable: bool) -> io::Result<()> {
@@ -1824,11 +2345,8 @@ impl Config {
                 Use `imports_granularity=\"Crate\"` instead"
             );
             if !self.was_set().imports_granularity() {
-                self.imports_granularity.value = if self.merge_imports() {
-                    ImportGranularity::Crate
-                } else {
-                    ImportGranularity::Preserve
-                };
+                self.imports_granularity.value =
+                    if self.merge_imports() { ImportGranularity::Crate } else { ImportGranularity::Preserve };
             }
         }
     }
@@ -1892,10 +2410,7 @@ impl Config {
 #[derive(Debug)]
 pub enum ToTomlError<'a> {
     /// The value of `option` has no TOML form.
-    NoTomlForm {
-        option: &'static str,
-        why: NoTomlForm,
-    },
+    NoTomlForm { option: &'static str, why: NoTomlForm },
     /// blaze-toml could not write the table.
     Write(blaze_toml::WriteError<Alloc<'a>>),
 }
@@ -1920,54 +2435,27 @@ impl core::error::Error for ToTomlError<'_> {}
 #[derive(Debug)]
 pub enum ConfigError {
     /// An IO error while `what` (`reading`, `canonicalizing`, ...) `path`.
-    Io {
-        what: &'static str,
-        path: PathBuf,
-        error: io::Error,
-    },
+    Io { what: &'static str, path: PathBuf, error: io::Error },
     /// `--config-path` names nothing.
     NotFound { path: PathBuf },
     /// The file is no TOML.
-    Toml {
-        file: PathBuf,
-        line: usize,
-        column: usize,
-        error: blaze_toml::Error,
-    },
+    Toml { file: PathBuf, line: usize, column: usize, error: blaze_toml::Error },
     /// Options blaze fmt does not run, one line each.
     Refused { file: PathBuf, options: Vec<String> },
     /// A value `option` does not take.
-    Option {
-        file: PathBuf,
-        option: &'static str,
-        below: String,
-        line: usize,
-        column: usize,
-        what: Refusal,
-    },
+    Option { file: PathBuf, option: &'static str, below: String, line: usize, column: usize, what: Refusal },
     /// The file has no parent directory to resolve `ignore` against.
     NoParent { file: PathBuf },
 }
 
 impl ConfigError {
     fn io<'p>(what: &'static str, path: &'p Path) -> impl FnOnce(io::Error) -> ConfigError + 'p {
-        move |error| ConfigError::Io {
-            what,
-            path: path.to_owned(),
-            error,
-        }
+        move |error| ConfigError::Io { what, path: path.to_owned(), error }
     }
 
     fn option(file: &Path, text: &str, option: &'static str, refusal: OptionRefusal) -> ConfigError {
         let (line, column) = blaze_toml::line_col(text, refusal.at);
-        ConfigError::Option {
-            file: file.to_owned(),
-            option,
-            below: refusal.below,
-            line,
-            column,
-            what: refusal.what,
-        }
+        ConfigError::Option { file: file.to_owned(), option, below: refusal.below, line, column, what: refusal.what }
     }
 }
 
@@ -1977,22 +2465,12 @@ impl fmt::Display for ConfigError {
             ConfigError::Io { what, path, error } => {
                 write!(f, "{what} {}: {error}", path.display())
             }
-            ConfigError::NotFound { path } => write!(
-                f,
-                "Error: unable to find a config file for the given path: `{}`",
-                path.display()
-            ),
-            ConfigError::Toml {
-                file,
-                line,
-                column,
-                error,
-            } => write!(
-                f,
-                "{}:{line}:{column}: Could not parse TOML: {}",
-                file.display(),
-                error.what
-            ),
+            ConfigError::NotFound { path } => {
+                write!(f, "Error: unable to find a config file for the given path: `{}`", path.display())
+            }
+            ConfigError::Toml { file, line, column, error } => {
+                write!(f, "{}:{line}:{column}: Could not parse TOML: {}", file.display(), error.what)
+            }
             // rustfmt warns of an option it does not know and formats without it; blaze fmt
             // has no rustfmt to leave it to, so an option it would not run refuses the file,
             // naming each.
@@ -2003,14 +2481,7 @@ impl fmt::Display for ConfigError {
                 file.display(),
                 options.join("\n")
             ),
-            ConfigError::Option {
-                file,
-                option,
-                below,
-                line,
-                column,
-                what,
-            } => write!(
+            ConfigError::Option { file, option, below, line, column, what } => write!(
                 f,
                 "The file `{}` failed to parse.\nError details: line {line}, column {column}: \
                  `{option}{below}`: {what}",
@@ -2051,8 +2522,7 @@ impl PartialConfig {
 
         let map = cloned.toml_map(alloc)?;
         let mut out = blaze_own::String::new_in(alloc);
-        blaze_toml::write_document(&map, &mut out, blaze_toml::DocumentOptions::CARGO)
-            .map_err(ToTomlError::Write)?;
+        blaze_toml::write_document(&map, &mut out, blaze_toml::DocumentOptions::CARGO).map_err(ToTomlError::Write)?;
         Ok(out.as_str().to_owned())
     }
 
@@ -2109,15 +2579,29 @@ impl Config {
         // FIXME(calebcartwright) - remove 'version' at some point
         match (style_edition, version, edition) {
             (Some(se), _, _) => Self::default_with_style_edition(se),
-            (None, Some(Version::Two), _) => {
-                Self::default_with_style_edition(StyleEdition::Edition2024)
-            }
-            (None, Some(Version::One), _) => {
-                Self::default_with_style_edition(StyleEdition::Edition2015)
-            }
+            (None, Some(Version::Two), _) => Self::default_with_style_edition(StyleEdition::Edition2024),
+            (None, Some(Version::One), _) => Self::default_with_style_edition(StyleEdition::Edition2015),
             (None, None, Some(e)) => Self::default_with_style_edition(e.into()),
             (None, None, None) => Config::default(),
         }
+    }
+
+    /// The one style of `.bl` files. Lines are as wide as the ones that people wrote, and a
+    /// construct stays on one line while it fits. The options that make rustfmt add, drop or
+    /// move tokens are off, so that [`crate::fidelity`] can hold the result against its source.
+    pub fn for_blaze() -> Config {
+        const WIDTH: usize = 120;
+        let mut config = Config::default_with_style_edition(StyleEdition::Edition2024);
+        config.is_blaze = true;
+        let mut set = config.set();
+        set.edition(Edition::Edition2024);
+        set.max_width(WIDTH);
+        set.use_small_heuristics(Heuristics::Max);
+        set.merge_derives(false);
+        set.trailing_semicolon(false);
+        set.remove_nested_parens(false);
+        set.match_arm_leading_pipes(MatchArmLeadingPipe::Preserve);
+        config
     }
 
     /// Whether rustfmt's version meets `required_version`, the versions read in `alloc`.
@@ -2177,12 +2661,10 @@ impl Config {
         };
 
         match path {
-            None => Ok((
-                Config::default_for_possible_style_edition(style_edition, edition, version),
-                None,
-            )),
-            Some(path) => Config::from_toml_path(&path, edition, style_edition, version, alloc)
-                .map(|config| (config, Some(path))),
+            None => Ok((Config::default_for_possible_style_edition(style_edition, edition, version), None)),
+            Some(path) => {
+                Config::from_toml_path(&path, edition, style_edition, version, alloc).map(|config| (config, Some(path)))
+            }
         }
     }
 
@@ -2199,26 +2681,16 @@ impl Config {
             let root = doc.root();
             let refused = refused_options(root, toml);
             if !refused.is_empty() {
-                return Err(ConfigError::Refused {
-                    file: file_path.to_owned(),
-                    options: refused,
-                });
+                return Err(ConfigError::Refused { file: file_path.to_owned(), options: refused });
             }
 
             PartialConfig::read_toml(root, toml, file_path)
         })
         .map_err(|error| {
             let (line, column) = error.line_col(toml);
-            ConfigError::Toml {
-                file: file_path.to_owned(),
-                line,
-                column,
-                error,
-            }
+            ConfigError::Toml { file: file_path.to_owned(), line, column, error }
         })??;
-        let dir = file_path.parent().ok_or_else(|| ConfigError::NoParent {
-            file: file_path.to_owned(),
-        })?;
+        let dir = file_path.parent().ok_or_else(|| ConfigError::NoParent { file: file_path.to_owned() })?;
         Ok(parsed_config.to_parsed_config(style_edition, edition, version, dir))
     }
 }
@@ -2226,10 +2698,7 @@ impl Config {
 /// The options of a rustfmt.toml that blaze fmt refuses, each with why and its line: a name
 /// that is none of rustfmt 1.11.0's options (the pinned nightly's), and a non-empty `ignore`,
 /// whose gitignore matching is not ported (`ignore_path`).
-fn refused_options(
-    table: blaze_toml::Item<'_, '_, '_>,
-    text: &str,
-) -> Vec<String> {
+fn refused_options(table: blaze_toml::Item<'_, '_, '_>, text: &str) -> Vec<String> {
     // Report every refusal without rescanning the file prefix for each key.
     let mut invalid = Vec::new();
     for item in table.children() {
@@ -2273,9 +2742,7 @@ fn refused_options(
 /// none was found.
 fn resolve_project_file(dir: &Path) -> Result<Option<PathBuf>, ConfigError> {
     let mut current = if dir.is_relative() {
-        env::current_dir()
-            .map_err(ConfigError::io("reading the current directory to resolve", dir))?
-            .join(dir)
+        env::current_dir().map_err(ConfigError::io("reading the current directory to resolve", dir))?.join(dir)
     } else {
         dir.to_path_buf()
     };
@@ -2301,10 +2768,7 @@ fn resolve_project_file(dir: &Path) -> Result<Option<PathBuf>, ConfigError> {
 /// Returns the path of the first configuration file found in that order, or `None` if none was
 /// found.
 fn config_from_user_dirs() -> Result<Option<PathBuf>, ConfigError> {
-    for dir in [home_dir(), config_dir().map(|d| d.join("rustfmt"))]
-        .iter()
-        .flatten()
-    {
+    for dir in [home_dir(), config_dir().map(|d| d.join("rustfmt"))].iter().flatten() {
         if let Some(path) = get_toml_path(&dir)? {
             return Ok(Some(path));
         }
@@ -2322,12 +2786,7 @@ pub fn load_config<O: CliOptions>(
     alloc: Alloc<'_>,
 ) -> Result<(Config, Option<PathBuf>), ConfigError> {
     let (over_ride, edition, style_edition, version) = match options {
-        Some(ref opts) => (
-            config_path(opts)?,
-            opts.edition(),
-            opts.style_edition(),
-            opts.version(),
-        ),
+        Some(ref opts) => (config_path(opts)?, opts.edition(), opts.style_edition(), opts.version()),
         None => (None, None, None, None),
     };
 
@@ -2337,10 +2796,7 @@ pub fn load_config<O: CliOptions>(
     } else if let Some(file_path) = file_path {
         Config::from_resolved_toml_path(file_path, edition, style_edition, version, alloc)
     } else {
-        Ok((
-            Config::default_for_possible_style_edition(style_edition, edition, version),
-            None,
-        ))
+        Ok((Config::default_for_possible_style_edition(style_edition, edition, version), None))
     };
 
     result.map(|(mut c, p)| {
@@ -2362,9 +2818,7 @@ fn get_toml_path(dir: &Path) -> Result<Option<PathBuf>, ConfigError> {
             // Only return if it's a file to handle the unlikely situation of a directory named
             // `rustfmt.toml`.
             Ok(ref md) if md.is_file() => {
-                let canonical = config_file
-                    .canonicalize()
-                    .map_err(ConfigError::io("canonicalizing", &config_file))?;
+                let canonical = config_file.canonicalize().map_err(ConfigError::io("canonicalizing", &config_file))?;
                 return Ok(Some(canonical));
             }
             // We didn't find the project file yet, and continue searching if:
@@ -2373,10 +2827,7 @@ fn get_toml_path(dir: &Path) -> Result<Option<PathBuf>, ConfigError> {
             // Otherwise, return the error
             Err(e) => {
                 if !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) {
-                    return Err(ConfigError::io(
-                        "Failed to get metadata for config file",
-                        &config_file,
-                    )(e));
+                    return Err(ConfigError::io("Failed to get metadata for config file", &config_file)(e));
                 }
             }
             Ok(_) => {}

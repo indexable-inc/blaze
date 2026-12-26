@@ -81,10 +81,7 @@ fn trait_2015_missing_commas_recover_until_next_pattern() {
     let output = PrefixEntryPoint::Item.parse(&input);
     let errors = output.iter().filter(|s| matches!(s, Step::Error { .. })).count();
     assert_eq!(errors, 4095);
-    let params = output
-        .iter()
-        .filter(|s| matches!(s, Step::Enter { kind: crate::SyntaxKind::PARAM }))
-        .count();
+    let params = output.iter().filter(|s| matches!(s, Step::Enter { kind: crate::SyntaxKind::PARAM })).count();
     assert_eq!(params, 4097);
 }
 

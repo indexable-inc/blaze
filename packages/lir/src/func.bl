@@ -10,9 +10,9 @@
 //! otherwise (`attrs`, `locs`, a parameter's facts, a range); one that is a parent or an
 //! optional place is [`NONE`] for none.
 
-use core::{fmt, ops::Range};
 use alloc::{alloc::Global, vec::Vec};
 use core::alloc::Allocator;
+use core::{fmt, ops::Range};
 
 use blaze_format_core::SpanRef;
 use blaze_ids::ContentId;
@@ -178,13 +178,8 @@ pub enum BlockKind {
 }
 
 impl BlockKind {
-    pub const ALL: [BlockKind; 5] = [
-        BlockKind::Normal,
-        BlockKind::Cold,
-        BlockKind::Cleanup,
-        BlockKind::Catch,
-        BlockKind::Terminate,
-    ];
+    pub const ALL: [BlockKind; 5] =
+        [BlockKind::Normal, BlockKind::Cold, BlockKind::Cleanup, BlockKind::Catch, BlockKind::Terminate];
 
     #[inline]
     pub(crate) const fn to_byte(self) -> u8 {
@@ -623,11 +618,8 @@ impl MemAttrsRec {
     /// The memory never changes while it is reachable (a vtable slot: `!invariant.load`).
     pub const INVARIANT: u8 = 1 << 2;
 
-    pub const NAMED: [(u8, &'static str); 3] = [
-        (MemAttrsRec::NONNULL, "nonnull"),
-        (MemAttrsRec::NOUNDEF, "noundef"),
-        (MemAttrsRec::INVARIANT, "invariant"),
-    ];
+    pub const NAMED: [(u8, &'static str); 3] =
+        [(MemAttrsRec::NONNULL, "nonnull"), (MemAttrsRec::NOUNDEF, "noundef"), (MemAttrsRec::INVARIANT, "invariant")];
 }
 
 blaze_format_core::record! {
@@ -654,7 +646,7 @@ pub enum RefKind {
     /// its row of `datas`.
     Data,
     /// A vtable, by place: the builder's
-        /// `Built::vtables` names the (concrete type, principal trait) record at each place. Its
+    /// `Built::vtables` names the (concrete type, principal trait) record at each place. Its
     /// address is a relocation, like a static's.
     Vtable,
 }
@@ -834,12 +826,7 @@ impl SlotKind {
         }
     }
 
-    pub const ALL: [SlotKind; 4] = [
-        SlotKind::Temp,
-        SlotKind::Named,
-        SlotKind::ArgSpill,
-        SlotKind::WorkgroupShared,
-    ];
+    pub const ALL: [SlotKind; 4] = [SlotKind::Temp, SlotKind::Named, SlotKind::ArgSpill, SlotKind::WorkgroupShared];
 
     pub const fn from_byte(byte: u8) -> Option<SlotKind> {
         match byte {
@@ -1011,10 +998,7 @@ impl AsmOperandKind {
     pub const fn gives(self) -> bool {
         matches!(
             self,
-            AsmOperandKind::Out
-                | AsmOperandKind::InOut
-                | AsmOperandKind::LateOut
-                | AsmOperandKind::InLateOut
+            AsmOperandKind::Out | AsmOperandKind::InOut | AsmOperandKind::LateOut | AsmOperandKind::InLateOut
         )
     }
 }
@@ -1857,12 +1841,13 @@ impl<'a> Sig<'a> {
             return false;
         }
         let Some((flag, values)) = self.rets.split_last() else { return false };
-        Ty(flag.ty) == Ty::I1 && Ext::from_byte(flag.ext) == Some(Ext::None)
-            && (values.is_empty() || matches!(values, [ok] if matches!(
-                Ty(ok.ty), Ty::I1 | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::PTR
-            )))
-            && self.params.iter().chain(self.rets)
-                .all(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Value))
+        Ty(flag.ty) == Ty::I1
+            && Ext::from_byte(flag.ext) == Some(Ext::None)
+            && (values.is_empty()
+                || matches!(values, [ok] if matches!(
+                    Ty(ok.ty), Ty::I1 | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::PTR
+                )))
+            && self.params.iter().chain(self.rets).all(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Value))
     }
 
     /// Returns that participate in ordinary ABI placement, excluding carry.

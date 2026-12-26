@@ -9,8 +9,8 @@
 use blaze_sim::{Broke, Config, Context, Tape};
 
 use super::{control_case, path, root};
+use crate::{Content, Dir, File, FsKind, Plant, ReadWrite, Unsynced};
 use blaze_runtime::{Cx, io::Io};
-use crate::{Plant, Content, Dir, File, FsKind, ReadWrite, Unsynced};
 
 #[derive(Clone, Copy, Debug)]
 enum Act {
@@ -154,7 +154,11 @@ fn acts(plan: &Plan, io: &Io, cx: &Cx, dir: &Dir<ReadWrite>, file: &File<ReadWri
     }
     let got = read(plan.acts.len())?;
     if got[..] != [&durable[..], &pending[..]].concat()[..] {
-        return Err(Broke::Oracle(format!("at the end the file holds {} bytes, not the {} written", got.len(), durable.len() + pending.len())));
+        return Err(Broke::Oracle(format!(
+            "at the end the file holds {} bytes, not the {} written",
+            got.len(),
+            durable.len() + pending.len()
+        )));
     }
     Ok(())
 }

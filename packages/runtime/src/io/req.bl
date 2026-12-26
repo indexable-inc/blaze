@@ -7,13 +7,12 @@ mod tests {
     use blaze_machine::{DriveOpts, Machine, Turn};
     use blaze_own::{Alloc, Vec, testing::heap};
 
-    use blaze_stdio_effects::{
-        ReadStdinReq, SimStdioHandler, SimStdioOpts, StdioAns, StdioError, StdioReq,
-        WriteStderrReq, WriteStdoutReq,
-    };
     use crate::{
         io::{Io, Limits, SimWorld},
         mem::TASK_FRAME,
+    };
+    use blaze_stdio_effects::{
+        ReadStdinReq, SimStdioHandler, SimStdioOpts, StdioAns, StdioError, StdioReq, WriteStderrReq, WriteStdoutReq,
     };
 
     enum DrainAndReportMachine<'a> {
@@ -39,16 +38,9 @@ mod tests {
             }
         }
 
-        fn resume(
-            self,
-            answer: StdioAns<'_>,
-            _cx: &mut (),
-        ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+        fn resume(self, answer: StdioAns<'_>, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
             match (self, answer) {
-                (
-                    DrainAndReportMachine::Reading { chunk, banner, mut collected },
-                    StdioAns::Stdin(Ok(bytes)),
-                ) => {
+                (DrainAndReportMachine::Reading { chunk, banner, mut collected }, StdioAns::Stdin(Ok(bytes))) => {
                     if bytes.is_empty() {
                         Turn::Ask {
                             request: StdioReq::WriteStderr(WriteStderrReq { bytes: banner }),
@@ -64,16 +56,9 @@ mod tests {
                         }
                     }
                 }
-                (DrainAndReportMachine::Reading { .. }, StdioAns::Stdin(Err(err))) => {
-                    Turn::Fail(err)
-                }
-                (
-                    DrainAndReportMachine::WritingBanner { collected },
-                    StdioAns::Stderr(Ok(_)),
-                ) => Turn::Done(collected),
-                (DrainAndReportMachine::WritingBanner { .. }, StdioAns::Stderr(Err(err))) => {
-                    Turn::Fail(err)
-                }
+                (DrainAndReportMachine::Reading { .. }, StdioAns::Stdin(Err(err))) => Turn::Fail(err),
+                (DrainAndReportMachine::WritingBanner { collected }, StdioAns::Stderr(Ok(_))) => Turn::Done(collected),
+                (DrainAndReportMachine::WritingBanner { .. }, StdioAns::Stderr(Err(err))) => Turn::Fail(err),
                 (DrainAndReportMachine::Init { .. }, _)
                 | (DrainAndReportMachine::Reading { .. }, StdioAns::Stdout(_) | StdioAns::Stderr(_))
                 | (DrainAndReportMachine::WritingBanner { .. }, StdioAns::Stdout(_) | StdioAns::Stdin(_)) => {
@@ -90,11 +75,8 @@ mod tests {
         let io = Io::simulated(SimWorld::new(89, Limits::USUAL));
         let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
 
-        let mut handler = SimStdioHandler::new(SimStdioOpts {
-            stdin: b"hello blaze stdio",
-            max_output_bytes: 64,
-            alloc,
-        });
+        let mut handler =
+            SimStdioHandler::new(SimStdioOpts { stdin: b"hello blaze stdio", max_output_bytes: 64, alloc });
 
         // 1. Chunked ReadStdinReq through Cx::run_with until EOF, copying into caller Vec.
         let mut read_all = Vec::new_in(alloc);
@@ -141,16 +123,9 @@ mod tests {
         assert_eq!(closed, Err(StdioError::Closed));
 
         // 4. Driving a sans-IO machine over StdioReq through Cx::drive_machine.
-        let mut machine_handler = SimStdioHandler::new(SimStdioOpts {
-            stdin: b"stream-bytes",
-            max_output_bytes: 64,
-            alloc,
-        });
-        let machine = DrainAndReportMachine::Init {
-            chunk: 5,
-            banner: b"done",
-            collected: Vec::new_in(alloc),
-        };
+        let mut machine_handler =
+            SimStdioHandler::new(SimStdioOpts { stdin: b"stream-bytes", max_output_bytes: 64, alloc });
+        let machine = DrainAndReportMachine::Init { chunk: 5, banner: b"done", collected: Vec::new_in(alloc) };
         let got = cx
             .drive_machine(
                 "runtime.io.stdio_machine",

@@ -40,10 +40,9 @@ pub(crate) fn wall() -> Done {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(since) => Done::Wall(since),
         // alloc: an error path.
-        Err(error) => Done::Failed(IoError(format!(
-            "the wall clock reads {:?} before the Unix epoch",
-            error.duration()
-        ))),
+        Err(error) => {
+            Done::Failed(IoError(format!("the wall clock reads {:?} before the Unix epoch", error.duration())))
+        }
     }
 }
 
@@ -109,35 +108,17 @@ pub(crate) fn refused(effect: crate::Effect) -> Done {
     let why = "on WASI (the wasm32-wasip1 seed): it has no sockets, and a read of its input \
                or a write of its output would block with no deadline wait to put it behind";
     match effect {
-        Effect::SendTo { sock, batch, .. } => Done::dgram_failed(
-            batch,
-            false,
-            sock,
-            None,
-            None,
-            None,
-            format_args!("Effect::SendTo is refused {why}"),
-        ),
-        Effect::WriteOut { bytes, .. } => {
-            Done::unsent(bytes, format_args!("Effect::WriteOut is refused {why}"))
+        Effect::SendTo { sock, batch, .. } => {
+            Done::dgram_failed(batch, false, sock, None, None, None, format_args!("Effect::SendTo is refused {why}"))
         }
-        Effect::RecvFrom { sock, into, .. } => Done::dgram_failed(
-            into,
-            true,
-            sock,
-            None,
-            None,
-            None,
-            format_args!("Effect::RecvFrom is refused {why}"),
-        ),
-        Effect::Resolve { name, port, .. } => Done::Unresolved(crate::dgram::Unresolved {
-            name,
-            port,
-            why: format!("Effect::Resolve is refused {why}"),
-        }),
-        Effect::ReadStdin { into, .. } => {
-            Done::unread(into, format_args!("Effect::ReadStdin is refused {why}"))
+        Effect::WriteOut { bytes, .. } => Done::unsent(bytes, format_args!("Effect::WriteOut is refused {why}")),
+        Effect::RecvFrom { sock, into, .. } => {
+            Done::dgram_failed(into, true, sock, None, None, None, format_args!("Effect::RecvFrom is refused {why}"))
         }
+        Effect::Resolve { name, port, .. } => {
+            Done::Unresolved(crate::dgram::Unresolved { name, port, why: format!("Effect::Resolve is refused {why}") })
+        }
+        Effect::ReadStdin { into, .. } => Done::unread(into, format_args!("Effect::ReadStdin is refused {why}")),
         // alloc: an error path.
         Effect::Bind { .. } => Done::Failed(IoError(format!("Effect::Bind is refused {why}"))),
         // alloc: an error path.
@@ -160,8 +141,8 @@ mod unix {
         },
     };
 
-    use blaze_hash::{FixedState, Map, MapOpts};
     use crate::chan::{Receiver, Sender};
+    use blaze_hash::{FixedState, Map, MapOpts};
     use blaze_queue::SegQueue;
 
     use crate::{
@@ -381,9 +362,7 @@ mod unix {
                             Done::Unbound
                         }
                         // alloc: an error path.
-                        None => Done::Failed(IoError(format!(
-                            "unbinding {sock:?}: no such socket is bound"
-                        ))),
+                        None => Done::Failed(IoError(format!("unbinding {sock:?}: no such socket is bound"))),
                     };
                     self.tell(tag, done);
                 }
@@ -394,9 +373,10 @@ mod unix {
                 Effect::Resolve { name, port, tag } => self.resolve(name, port, tag),
                 Effect::WriteOut { stream, bytes, tag } => self.write_out(stream, bytes, tag),
                 Effect::ReadStdin { most, into, tag } => self.read_stdin(most, into, tag),
-                effect => self.tell(effect.tag(), Done::Failed(IoError(format!(
-                    "{:?} is no effect of the host's", effect.tag()
-                )))),
+                effect => self.tell(
+                    effect.tag(),
+                    Done::Failed(IoError(format!("{:?} is no effect of the host's", effect.tag()))),
+                ),
             }
         }
 
@@ -405,15 +385,7 @@ mod unix {
         /// socket has no room for yet waits for room on a thread of its own.
         fn send_to(&mut self, sock: Dgram, batch: Batch, tag: Tag) {
             let Some(bound) = self.socks.get(&sock.0) else {
-                let done = Done::dgram_failed(
-                    batch,
-                    false,
-                    sock,
-                    None,
-                    None,
-                    None,
-                    "sending: no such socket is bound",
-                );
+                let done = Done::dgram_failed(batch, false, sock, None, None, None, "sending: no such socket is bound");
                 return self.tell(tag, done);
             };
             if let Some(refused) = batch.refused() {
@@ -466,15 +438,7 @@ mod unix {
         /// first receive), which answers them in the order asked.
         fn recv_from(&mut self, sock: Dgram, into: Batch, slots: Slots, tag: Tag) {
             let Some(bound) = self.socks.get(&sock.0) else {
-                let done = Done::dgram_failed(
-                    into,
-                    true,
-                    sock,
-                    None,
-                    None,
-                    None,
-                    "receiving: no such socket is bound",
-                );
+                let done = Done::dgram_failed(into, true, sock, None, None, None, "receiving: no such socket is bound");
                 return self.tell(tag, done);
             };
             if let Some(why) = slots.refused(bound.options.coalesce) {
@@ -541,19 +505,13 @@ mod unix {
                 None => match self.stream_thread(stream) {
                     Ok(queue) => queue,
                     Err(error) => {
-                        let done = Done::unsent(
-                            bytes,
-                            format_args!("writing {stream}: starting its thread: {error}"),
-                        );
+                        let done = Done::unsent(bytes, format_args!("writing {stream}: starting its thread: {error}"));
                         return self.tell(tag, done);
                     }
                 },
             };
             if let Err(crate::chan::SendError(write)) = queue.send(Write { tag, bytes }) {
-                let done = Done::unsent(
-                    write.bytes,
-                    format_args!("writing {stream}: its thread has ended"),
-                );
+                let done = Done::unsent(write.bytes, format_args!("writing {stream}: its thread has ended"));
                 self.tell(tag, done);
             }
         }
@@ -584,8 +542,7 @@ mod unix {
             } else {
                 let started = self.shared().and_then(|shared| {
                     // alloc: once per host that reads its input, the queue of its reads.
-                    let (send, take): (Sender<Read>, Receiver<Read>) =
-                        crate::chan::unbounded();
+                    let (send, take): (Sender<Read>, Receiver<Read>) = crate::chan::unbounded();
                     spawn("blaze-host-in", move || {
                         while let Ok(Read { tag, most, into }) = take.recv() {
                             let done = read_input(&shared, most, into);
@@ -599,9 +556,7 @@ mod unix {
                     Err(error) => {
                         let done = Done::unread(
                             into,
-                            format_args!(
-                                "reading the standard input: starting its thread: {error}"
-                            ),
+                            format_args!("reading the standard input: starting its thread: {error}"),
                         );
                         return self.tell(tag, done);
                     }
@@ -632,11 +587,7 @@ mod unix {
         std::thread::Builder::new().name(name.to_owned()).spawn(f).map(drop)
     }
 
-    fn bind(
-        sock: Dgram,
-        at: SocketAddr,
-        options: Options,
-    ) -> Result<Bound, (&'static str, io::Error)> {
+    fn bind(sock: Dgram, at: SocketAddr, options: Options) -> Result<Bound, (&'static str, io::Error)> {
         let socket: UdpSocket = udp::bind(at, options)?;
         let local = socket.local_addr().map_err(|error| ("its address", error))?;
         let buffers = {
@@ -704,11 +655,7 @@ mod unix {
             PollFd::new(Fd::new(stop.unwrap_or(&shared.stop).read.as_raw_fd()), PollEvents::IN),
         ];
         match wait::readable(what, &mut fds, None, &Monotonic::new()) {
-            Ok(Waited::Ready(_))
-                if fds.iter().skip(1).any(|fd| fd.found() != PollEvents::NONE) =>
-            {
-                Woke::Stopped
-            }
+            Ok(Waited::Ready(_)) if fds.iter().skip(1).any(|fd| fd.found() != PollEvents::NONE) => Woke::Stopped,
             Ok(Waited::Ready(_)) => Woke::Ready,
             // No deadline: it does not pass.
             Ok(Waited::Deadline) => Woke::Ready,
@@ -723,9 +670,7 @@ mod unix {
         start: impl FnOnce(Arc<Lock<Batch>>) -> io::Result<()>,
     ) -> Result<(), (Batch, io::Error)> {
         let pending = Arc::new_in(Lock::new("core.host.pending_send", batch), Global);
-        start(Arc::clone(&pending)).map_err(|error| {
-            (core::mem::take(&mut *pending.lock()), error)
-        })
+        start(Arc::clone(&pending)).map_err(|error| (core::mem::take(&mut *pending.lock()), error))
     }
 
     #[cfg(test)]
@@ -739,7 +684,8 @@ mod unix {
         let (back, error) = start_send(batch, |worker| {
             drop(worker);
             Err(io::Error::from(io::ErrorKind::WouldBlock))
-        }).unwrap_err();
+        })
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(back.bytes.as_ptr(), bytes);
         assert_eq!(back.bytes.as_slice(), b"sentpending");
@@ -836,11 +782,7 @@ mod unix {
         loop {
             match udp::recv(&bound.socket, &mut into, slots) {
                 Ok(_) => return Done::Datagrams(into),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
                 Err(error) => {
                     return bound.failed(into, true, None, Some(&error), error.to_string());
                 }
@@ -865,10 +807,8 @@ mod unix {
             got: Lock<Option<io::Result<Vec<SocketAddr>>>>,
             parker: Parker,
         }
-        let answer = Arc::new_in(
-            Answer { got: Lock::new("core.host.resolve_answer", None), parker: Parker::new() },
-            Global,
-        );
+        let answer =
+            Arc::new_in(Answer { got: Lock::new("core.host.resolve_answer", None), parker: Parker::new() }, Global);
         // clone: a count, for the thread that calls getaddrinfo.
         let theirs = Arc::clone(&answer);
         // clone: the name, for that thread; this one names it in the answer.
@@ -899,21 +839,14 @@ mod unix {
                         why: "the system resolver gave no address".to_owned(),
                     }),
                     Ok(addresses) => Done::Resolved(addresses),
-                    Err(error) => Done::Unresolved(dgram::Unresolved {
-                        name,
-                        port,
-                        why: error.to_string(),
-                    }),
+                    Err(error) => Done::Unresolved(dgram::Unresolved { name, port, why: error.to_string() }),
                 };
             }
             let what = "getaddrinfo's answer for an Effect::Resolve";
             match answer.parker.park(what, Some(deadline), &clock) {
                 Ok(Waited::Ready(())) => {}
                 Ok(Waited::Deadline) => {
-                    let why = format!(
-                        "the system resolver gave no answer in RESOLVE_WAIT, {:?}",
-                        dgram::RESOLVE_WAIT
-                    );
+                    let why = format!("the system resolver gave no answer in RESOLVE_WAIT, {:?}", dgram::RESOLVE_WAIT);
                     return Done::Unresolved(dgram::Unresolved { name, port, why });
                 }
                 Err(error) => {
@@ -951,11 +884,7 @@ mod unix {
                 Ok(0) => return Done::unsent(bytes, format_args!("writing {stream}: zero progress")),
                 Ok(n) if n <= chunk.len() => at += n,
                 Ok(_) => return Done::unsent(bytes, format_args!("writing {stream}: invalid count")),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
                 Err(error) => {
                     return Done::unsent(bytes, format_args!("writing {stream}: {error}"));
                 }
@@ -1004,12 +933,7 @@ mod unix {
                     into.truncate(kept);
                     return Done::unread(into, "reading the standard input: invalid byte count");
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) =>
-                {
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
                     into.truncate(kept);
                 }
                 Err(error) => {

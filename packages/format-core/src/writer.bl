@@ -17,9 +17,9 @@
 //! ported; it is deprecated in its doc and names [`AlignedIn`] as what replaces it.
 #![blaze::limit(io)]
 
+use blaze_own::{Erased, cap::Vec};
 use core::alloc::Allocator;
 use core::mem::{align_of, size_of};
-use blaze_own::{Erased, cap::Vec};
 
 // The `alloc` feature's two names, each once: the feature goes whole when its callers are ported
 // (compiler/tools/dev/switches.txt).
@@ -310,10 +310,7 @@ pub trait Persist: Send + Sync + 'static {
 
 /// [`Persist::read`] of bytes from outside this process, after checking they are the buffer
 /// `key` names. Allocates nothing.
-pub fn read_verified<P: Persist>(
-    buffer: &[u8],
-    key: blaze_ids::ContentId,
-) -> Result<P::Ref<'_>, crate::FormatError> {
+pub fn read_verified<P: Persist>(buffer: &[u8], key: blaze_ids::ContentId) -> Result<P::Ref<'_>, crate::FormatError> {
     crate::verify(buffer, key)?;
     P::read(buffer)
 }

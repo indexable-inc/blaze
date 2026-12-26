@@ -4,79 +4,86 @@
 //! omits fluid inertia through the opening, air pockets and backflow.
 
 /// Flow through a wetted area given its mean pressure head.
-fn orifice(area:f64, head:f64) -> f64 {
-    0.6*area.max(0.0)*math::sqrt(2.0*9.81*head.max(0.0))
+fn orifice(area: f64, head: f64) -> f64 {
+    0.6 * area.max(0.0) * math::sqrt(2.0 * 9.81 * head.max(0.0))
 }
 
 /// Integrate the square-root flow law up from a sill. Beyond the top
 /// of a rectangular opening, only the submerged aperture admits water.
-fn over_sill(width:f64, height:f64, head:f64) -> f64 {
+fn over_sill(width: f64, height: f64, head: f64) -> f64 {
     let h = head.max(0.0);
-    let top = (h-height.max(0.0)).max(0.0);
-    (2.0/3.0)*(orifice(width*h,h)-orifice(width*top,top))
+    let top = (h - height.max(0.0)).max(0.0);
+    (2.0 / 3.0) * (orifice(width * h, h) - orifice(width * top, top))
 }
 
-#[derive(Clone,Copy,Default)]
-type Water(deck:f64, bilge:f64, bias:f64)
+#[derive(Clone, Copy, Default)]
+type Water(deck: f64, bilge: f64, bias: f64)
 
 /// Areas of the wet deck, non-return drains and openings to the hold.
-#[derive(Clone,Copy)]
-type Drainage(area:f64, scuppers:f64, hatches:f64)
+#[derive(Clone, Copy)]
+type Drainage(area: f64, scuppers: f64, hatches: f64)
 
 impl Water {
-    fn volume(self) -> f64 { self.deck+self.bilge }
+    fn volume(self) -> f64 {
+        self.deck + self.bilge
+    }
 
     /// Incoming rates on the positive and negative sides of the beam.
     /// The transverse moment follows incoming water, then moves downhill
     /// toward the low side. A baffle confines each pool to its own deck.
-    fn advance(mut self, drains:Drainage, above:[f64;2], below:[f64;2],
-        pump:f64, roll:f64, dt:f64) {
-        if dt<=0.0 || !dt.is_finite() || drains.area<=0.0 { return; }
-        let incoming = |q:f64| q.max(0.0)*dt;
+    fn advance(mut self, drains: Drainage, above: [f64; 2], below: [f64; 2], pump: f64, roll: f64, dt: f64) {
+        if dt <= 0.0 || !dt.is_finite() || drains.area <= 0.0 {
+            return;
+        }
+        let incoming = |q: f64| q.max(0.0) * dt;
         let deck = above.map(incoming);
         let hold = below.map(incoming);
-        let moment = self.volume()*self.bias+deck[0]+hold[0]-deck[1]-hold[1];
-        self.deck += deck[0]+deck[1];
-        self.bilge += hold[0]+hold[1];
+        let moment = self.volume() * self.bias + deck[0] + hold[0] - deck[1] - hold[1];
+        self.deck += deck[0] + deck[1];
+        self.bilge += hold[0] + hold[1];
         let volume = self.volume();
-        if volume==0.0 { return; }
-        let head = self.deck/drains.area;
-        let out = self.deck.min(orifice(drains.scuppers,head)*dt);
-        let down = (self.deck-out).min(orifice(drains.hatches,head)*dt);
-        self.deck = (self.deck-out)-down;
-        self.bilge = (self.bilge+down-incoming(pump)).max(0.0);
-        let side = (moment/volume).clamp(-1.0,1.0);
-        let low = (-roll*5.0).clamp(-1.0,1.0);
-        self.bias = if self.volume()<=0.0 { 0.0 } else { side+(low-side)*(1.0-math::exp(-dt)) };
+        if volume == 0.0 {
+            return;
+        }
+        let head = self.deck / drains.area;
+        let out = self.deck.min(orifice(drains.scuppers, head) * dt);
+        let down = (self.deck - out).min(orifice(drains.hatches, head) * dt);
+        self.deck = (self.deck - out) - down;
+        self.bilge = (self.bilge + down - incoming(pump)).max(0.0);
+        let side = (moment / volume).clamp(-1.0, 1.0);
+        let low = (-roll * 5.0).clamp(-1.0, 1.0);
+        self.bias = if self.volume() <= 0.0 { 0.0 } else { side + (low - side) * (1.0 - math::exp(-dt)) };
     }
 }
 
 #[test]
 fn partially_and_fully_submerged_openings() {
-    assert_eq!(over_sill(2.0,1.0,-0.1),0.0);
-    assert!((over_sill(2.0,1.0,1.0)-0.8*math::sqrt(19.62)).abs()<1e-10);
-    let deep = over_sill(2.0,1.0,2.0);
-    assert!(deep>orifice(2.0,1.0) && deep<orifice(2.0,2.0));
+    assert_eq!(over_sill(2.0, 1.0, -0.1), 0.0);
+    assert!((over_sill(2.0, 1.0, 1.0) - 0.8 * math::sqrt(19.62)).abs() < 1e-10);
+    let deep = over_sill(2.0, 1.0, 2.0);
+    assert!(deep > orifice(2.0, 1.0) && deep < orifice(2.0, 2.0));
 }
 
 #[test]
 fn water_changes_decks_without_disappearing() {
     let mut water = Water::default();
-    let drains = Drainage(area:20.0,scuppers:0.0,hatches:0.25);
-    water.advance(drains,[1.0,0.0],[0.0,0.2],0.0,0.0,1.0);
-    assert!(water.deck>0.0 && water.bilge>0.2 && water.bias>0.0);
-    for _ in 0..200 { water.advance(drains,[0.0;2],[0.0;2],0.0,0.1,0.1); }
-    assert!((water.volume()-1.2).abs()<1e-9 && water.bias<0.0);
-    water.advance(drains,[0.0;2],[0.0;2],100.0,0.1,1.0);
-    assert_eq!(water.volume(),0.0);
-    assert_eq!(water.bias,0.0);
+    let drains = Drainage(area: 20.0, scuppers: 0.0, hatches: 0.25);
+    water.advance(drains, [1.0, 0.0], [0.0, 0.2], 0.0, 0.0, 1.0);
+    assert!(water.deck > 0.0 && water.bilge > 0.2 && water.bias > 0.0);
+    for _ in 0..200 {
+        water.advance(drains, [0.0; 2], [0.0; 2], 0.0, 0.1, 0.1);
+    }
+    assert!((water.volume() - 1.2).abs() < 1e-9 && water.bias < 0.0);
+    water.advance(drains, [0.0; 2], [0.0; 2], 100.0, 0.1, 1.0);
+    assert_eq!(water.volume(), 0.0);
+    assert_eq!(water.bias, 0.0);
 }
 
 #[test]
 fn scuppers_cannot_empty_the_hold() {
-    let mut water = Water(deck:0.1,bilge:2.0,bias:0.0);
-    let drains = Drainage(area:10.0,scuppers:2.0,hatches:0.4);
-    water.advance(drains,[0.0;2],[0.0;2],0.0,0.0,1.0);
-    assert_eq!(water.deck,0.0);
-    assert_eq!(water.bilge,2.0);
+    let mut water = Water(deck: 0.1, bilge: 2.0, bias: 0.0);
+    let drains = Drainage(area: 10.0, scuppers: 2.0, hatches: 0.4);
+    water.advance(drains, [0.0; 2], [0.0; 2], 0.0, 0.0, 1.0);
+    assert_eq!(water.deck, 0.0);
+    assert_eq!(water.bilge, 2.0);
 }

@@ -4,14 +4,14 @@
 use core::cmp::Ordering;
 use core::fmt;
 
-use blaze_own::{ARc, Alloc, Rc, Share};
 use blaze_own::cap::{String, Vec};
+use blaze_own::{ARc, Alloc, Rc, Share};
 
-use crate::{MAX_BYTES, MAX_ITEMS, Scoped};
 use crate::ast::Block;
 use crate::error::{ErrorKind, ShellError};
 use crate::persist::{PMap, PVec};
 use crate::span::Span;
+use crate::{MAX_BYTES, MAX_ITEMS, Scoped};
 
 /// Newtype for byte sizes (`10kb`, `3MiB`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
@@ -66,12 +66,7 @@ impl RangeVal {
                 break;
             }
             if count >= cap.min(MAX_ITEMS) {
-                return Err(ShellError::new(
-                    ErrorKind::Budget,
-                    Span::ZERO,
-                    "range exceeds element budget",
-                    alloc,
-                ));
+                return Err(ShellError::new(ErrorKind::Budget, Span::ZERO, "range exceeds element budget", alloc));
             }
             out.push(Value::Int(cur));
             count += 1;
@@ -96,11 +91,7 @@ impl<'a> Share for Record<'a> {}
 
 impl<'a> Record<'a> {
     pub fn new(alloc: Alloc<'a>) -> Record<'a> {
-        Record {
-            keys: PVec::new(alloc),
-            values: PVec::new(alloc),
-            index: PMap::new(alloc),
-        }
+        Record { keys: PVec::new(alloc), values: PVec::new(alloc), index: PMap::new(alloc) }
     }
 
     #[inline]
@@ -240,15 +231,7 @@ impl<'a> Table<'a> {
             cols.push(PVec::new(alloc));
             col_display.push(ColDisplay::Auto);
         }
-        Table {
-            columns,
-            cols,
-            col_display,
-            nrows: 0,
-            default_grid: false,
-            hidden_mask: 0,
-            initial_sort: None,
-        }
+        Table { columns, cols, col_display, nrows: 0, default_grid: false, hidden_mask: 0, initial_sort: None }
     }
 
     /// Create an empty table with identical columns, [`ColDisplay`] metadata, and hidden-column defaults.
@@ -293,11 +276,7 @@ impl<'a> Table<'a> {
     /// Number of columns currently marked hidden by default.
     #[inline]
     pub fn hidden_col_count(&self) -> usize {
-        let valid_bits = if self.columns.len() >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << self.columns.len()) - 1
-        };
+        let valid_bits = if self.columns.len() >= 64 { u64::MAX } else { (1u64 << self.columns.len()) - 1 };
         usize::try_from((self.hidden_mask & valid_bits).count_ones()).unwrap_or(64)
     }
 
@@ -436,12 +415,14 @@ impl<'a> Table<'a> {
     }
 
     pub(crate) fn require_row(&self, index: usize, span: Span) -> Result<Record<'a>, ShellError<'a>> {
-        self.row_record(index).ok_or_else(|| ShellError::formatted(
-            ErrorKind::IndexOutOfBounds,
-            span,
-            format_args!("row index {index} out of bounds for table with {} rows", self.nrows),
-            self.alloc(),
-        ))
+        self.row_record(index).ok_or_else(|| {
+            ShellError::formatted(
+                ErrorKind::IndexOutOfBounds,
+                span,
+                format_args!("row index {index} out of bounds for table with {} rows", self.nrows),
+                self.alloc(),
+            )
+        })
     }
 
     /// Project a subset of columns in O(k) (shares each column's persistent vector!).
@@ -454,9 +435,9 @@ impl<'a> Table<'a> {
         let mut cols = PVec::new(alloc);
         let mut col_display = PVec::new(alloc);
         for &n in names {
-            let Some((ci, name, col)) = self.col_index(n).and_then(|ci| {
-                Some((ci, self.columns.get(ci)?, self.cols.get(ci)?))
-            }) else {
+            let Some((ci, name, col)) =
+                self.col_index(n).and_then(|ci| Some((ci, self.columns.get(ci)?, self.cols.get(ci)?)))
+            else {
                 return Err(ShellError::formatted(
                     ErrorKind::MissingColumn,
                     Span::ZERO,
@@ -497,15 +478,7 @@ impl<'a> Table<'a> {
                 }
             }
         }
-        Table {
-            columns,
-            cols,
-            col_display,
-            nrows: self.nrows,
-            default_grid: false,
-            hidden_mask,
-            initial_sort: None,
-        }
+        Table { columns, cols, col_display, nrows: self.nrows, default_grid: false, hidden_mask, initial_sort: None }
     }
 
     /// Lift records only when padding missing cells costs at most 16x the input fields.
@@ -546,8 +519,7 @@ impl<'a> Table<'a> {
         // the same allowance across all nested tables in the document.
         // Re-encoding emits a key even for each padded Nothing cell.
         let padding_keys = column_key_bytes.checked_mul(list.len())?.checked_sub(field_key_bytes)?;
-        let left = budget.checked_sub(cells.checked_sub(fields)?.checked_mul(VALUE_SLOT)?)?
-            .checked_sub(padding_keys)?;
+        let left = budget.checked_sub(cells.checked_sub(fields)?.checked_mul(VALUE_SLOT)?)?.checked_sub(padding_keys)?;
         let mut table = Table::new(columns, alloc);
         for c in 0..table.ncols() {
             let name = table.columns.get(c)?.as_ref();
@@ -629,9 +601,7 @@ impl<'a> Share for OutputChunk<'a> {}
 
 impl PartialEq for OutputChunk<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.at == other.at
-            && self.stream == other.stream
-            && self.bytes.as_ref() == other.bytes.as_ref()
+        self.at == other.at && self.stream == other.stream && self.bytes.as_ref() == other.bytes.as_ref()
     }
 }
 
@@ -688,11 +658,7 @@ impl<'a> CommandOutput<'a> {
 
     /// Decode the whole stream before passing it to a text consumer. Display
     /// placeholders for binary output must never become data or arguments.
-    pub(crate) fn try_stdout_string(
-        &self,
-        span: Span,
-        alloc: Alloc<'a>,
-    ) -> Result<Scoped<'a, String>, ShellError<'a>> {
+    pub(crate) fn try_stdout_string(&self, span: Span, alloc: Alloc<'a>) -> Result<Scoped<'a, String>, ShellError<'a>> {
         if !self.fits_capture() {
             return Err(ShellError::new(ErrorKind::Budget, span, "output limit exceeded", alloc));
         }
@@ -754,11 +720,7 @@ impl<'a> CommandOutput<'a> {
                 Ok(s) => Value::string(s, alloc),
                 Err(_) => Value::binary(ch.bytes.as_ref(), alloc),
             };
-            tbl.push_row_values(&[
-                Value::Duration(ch.at),
-                Value::string(ch.stream.as_str(), alloc),
-                text_val,
-            ]);
+            tbl.push_row_values(&[Value::Duration(ch.at), Value::string(ch.stream.as_str(), alloc), text_val]);
         }
         tbl
     }
@@ -782,9 +744,7 @@ impl<'a> CommandOutput<'a> {
 
 impl PartialEq for CommandOutput<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.exit_code == other.exit_code
-            && self.duration == other.duration
-            && self.chunks == other.chunks
+        self.exit_code == other.exit_code && self.duration == other.duration && self.chunks == other.chunks
     }
 }
 
@@ -819,12 +779,25 @@ impl fmt::Debug for Value<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Value::Nothing => f.write_str("Nothing"),
-            Value::Output(o) => f.debug_struct("Output")
-                .field("exit_code", &o.exit_code).field("chunks", &o.chunks.len()).finish(),
-            Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Path { .. }
-            | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_) | Value::Binary(_)
-            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
-            | Value::CellPath(_) | Value::Error(_) => self.format_cell(f),
+            Value::Output(o) => {
+                f.debug_struct("Output").field("exit_code", &o.exit_code).field("chunks", &o.chunks.len()).finish()
+            }
+            Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::String(_)
+            | Value::Path { .. }
+            | Value::Size(_)
+            | Value::Duration(_)
+            | Value::Date(_)
+            | Value::Range(_)
+            | Value::Binary(_)
+            | Value::List(_)
+            | Value::Record(_)
+            | Value::Table(_)
+            | Value::Closure(_)
+            | Value::CellPath(_)
+            | Value::Error(_) => self.format_cell(f),
         }
     }
 }
@@ -913,20 +886,44 @@ impl<'a> Value<'a> {
         match self {
             Value::String(s) => Some(s.as_ref()),
             Value::Path { path, .. } => Some(path.as_ref()),
-            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_)
-            | Value::Binary(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
-            | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => None,
+            Value::Nothing
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Size(_)
+            | Value::Duration(_)
+            | Value::Date(_)
+            | Value::Range(_)
+            | Value::Binary(_)
+            | Value::Output(_)
+            | Value::List(_)
+            | Value::Record(_)
+            | Value::Table(_)
+            | Value::Closure(_)
+            | Value::CellPath(_)
+            | Value::Error(_) => None,
         }
     }
 
     pub fn as_int(&self) -> Option<i64> {
         match self {
             Value::Int(n) => Some(*n),
-            Value::Nothing | Value::Bool(_) | Value::Float(_) | Value::String(_)
-            | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
-            | Value::Range(_) | Value::Binary(_) | Value::Output(_) | Value::List(_)
-            | Value::Record(_) | Value::Table(_) | Value::Closure(_) | Value::CellPath(_)
+            Value::Nothing
+            | Value::Bool(_)
+            | Value::Float(_)
+            | Value::String(_)
+            | Value::Path { .. }
+            | Value::Size(_)
+            | Value::Duration(_)
+            | Value::Date(_)
+            | Value::Range(_)
+            | Value::Binary(_)
+            | Value::Output(_)
+            | Value::List(_)
+            | Value::Record(_)
+            | Value::Table(_)
+            | Value::Closure(_)
+            | Value::CellPath(_)
             | Value::Error(_) => None,
         }
     }
@@ -935,40 +932,53 @@ impl<'a> Value<'a> {
         match self {
             Value::Float(f) => Some(*f),
             Value::Int(n) => Some(crate::int_float(*n)),
-            Value::Nothing | Value::Bool(_) | Value::String(_) | Value::Path { .. }
-            | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_)
-            | Value::Binary(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
-            | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => None,
+            Value::Nothing
+            | Value::Bool(_)
+            | Value::String(_)
+            | Value::Path { .. }
+            | Value::Size(_)
+            | Value::Duration(_)
+            | Value::Date(_)
+            | Value::Range(_)
+            | Value::Binary(_)
+            | Value::Output(_)
+            | Value::List(_)
+            | Value::Record(_)
+            | Value::Table(_)
+            | Value::Closure(_)
+            | Value::CellPath(_)
+            | Value::Error(_) => None,
         }
     }
 
     /// Follow a single path member (`.name` or `.0`), returning `Nothing` when optional.
-    pub fn follow_member(&self, member: &PathMember<'a>, span: Span, alloc: Alloc<'a>) -> Result<Value<'a>, ShellError<'a>> {
+    pub fn follow_member(
+        &self,
+        member: &PathMember<'a>,
+        span: Span,
+        alloc: Alloc<'a>,
+    ) -> Result<Value<'a>, ShellError<'a>> {
         match member {
             PathMember::Field { name, optional } => match self {
                 Value::Record(r) => match r.get(name.as_ref()) {
                     Some(v) => Ok(v.share()),
                     None if *optional => Ok(Value::Nothing),
-                    None => {
-                        Err(ShellError::formatted(
-                            ErrorKind::MissingColumn,
-                            span,
-                            format_args!("record has no field `{}`", name.as_ref()),
-                            alloc,
-                        ))
-                    }
+                    None => Err(ShellError::formatted(
+                        ErrorKind::MissingColumn,
+                        span,
+                        format_args!("record has no field `{}`", name.as_ref()),
+                        alloc,
+                    )),
                 },
                 Value::Table(t) => match t.col_index(name.as_ref()).and_then(|ci| t.cols.get(ci)) {
                     Some(col) => Ok(Value::List(col.share())),
                     None if *optional => Ok(Value::Nothing),
-                    None => {
-                        Err(ShellError::formatted(
-                            ErrorKind::MissingColumn,
-                            span,
-                            format_args!("table has no column `{}`", name.as_ref()),
-                            alloc,
-                        ))
-                    }
+                    None => Err(ShellError::formatted(
+                        ErrorKind::MissingColumn,
+                        span,
+                        format_args!("table has no column `{}`", name.as_ref()),
+                        alloc,
+                    )),
                 },
                 Value::Output(o) if !o.fits_capture() => {
                     Err(ShellError::new(ErrorKind::Budget, span, "output limit exceeded", alloc))
@@ -983,14 +993,14 @@ impl<'a> Value<'a> {
                     }
                     "events" | "chunks" | "streams" => Ok(Value::Table(o.events_table(alloc))),
                     _ if *optional => Ok(Value::Nothing),
-                    other => {
-                        Err(ShellError::formatted(
-                            ErrorKind::MissingColumn,
-                            span,
-                            format_args!("output has no field `{other}` (expected stdout, stderr, exit_code, duration, or events)"),
-                            alloc,
-                        ))
-                    }
+                    other => Err(ShellError::formatted(
+                        ErrorKind::MissingColumn,
+                        span,
+                        format_args!(
+                            "output has no field `{other}` (expected stdout, stderr, exit_code, duration, or events)"
+                        ),
+                        alloc,
+                    )),
                 },
                 Value::List(items) => {
                     // Column extraction across a list of records.
@@ -1012,11 +1022,23 @@ impl<'a> Value<'a> {
                                     ));
                                 }
                             },
-                            other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-                            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-                            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
-                            | Value::List(_) | Value::Table(_) | Value::Closure(_)
-                            | Value::CellPath(_) | Value::Error(_)) => {
+                            other @ (Value::Nothing
+                            | Value::Bool(_)
+                            | Value::Int(_)
+                            | Value::Float(_)
+                            | Value::String(_)
+                            | Value::Path { .. }
+                            | Value::Size(_)
+                            | Value::Duration(_)
+                            | Value::Date(_)
+                            | Value::Range(_)
+                            | Value::Binary(_)
+                            | Value::Output(_)
+                            | Value::List(_)
+                            | Value::Table(_)
+                            | Value::Closure(_)
+                            | Value::CellPath(_)
+                            | Value::Error(_)) => {
                                 if *optional {
                                     out.push(Value::Nothing);
                                     continue;
@@ -1033,55 +1055,69 @@ impl<'a> Value<'a> {
                     Ok(Value::List(out))
                 }
                 Value::Nothing if *optional => Ok(Value::Nothing),
-                other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-                | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-                | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
-                | Value::CellPath(_) | Value::Error(_)) => {
-                    Err(ShellError::formatted(
-                        ErrorKind::Type,
-                        span,
-                        format_args!("cannot access field `{}` on {}", name.as_ref(), other.type_name()),
-                        alloc,
-                    ))
-                }
+                other @ (Value::Nothing
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::String(_)
+                | Value::Path { .. }
+                | Value::Size(_)
+                | Value::Duration(_)
+                | Value::Date(_)
+                | Value::Range(_)
+                | Value::Binary(_)
+                | Value::Closure(_)
+                | Value::CellPath(_)
+                | Value::Error(_)) => Err(ShellError::formatted(
+                    ErrorKind::Type,
+                    span,
+                    format_args!("cannot access field `{}` on {}", name.as_ref(), other.type_name()),
+                    alloc,
+                )),
             },
             PathMember::Index { index, optional } => match self {
                 Value::List(items) => match items.get(*index) {
                     Some(v) => Ok(v.share()),
                     None if *optional => Ok(Value::Nothing),
-                    None => {
-                        Err(ShellError::formatted(
-                            ErrorKind::IndexOutOfBounds,
-                            span,
-                            format_args!("index {} out of bounds for list of length {}", index, items.len()),
-                            alloc,
-                        ))
-                    }
+                    None => Err(ShellError::formatted(
+                        ErrorKind::IndexOutOfBounds,
+                        span,
+                        format_args!("index {} out of bounds for list of length {}", index, items.len()),
+                        alloc,
+                    )),
                 },
                 Value::Table(t) => match t.row_record(*index) {
                     Some(r) => Ok(Value::Record(r)),
                     None if *optional => Ok(Value::Nothing),
-                    None => {
-                        Err(ShellError::formatted(
-                            ErrorKind::IndexOutOfBounds,
-                            span,
-                            format_args!("row index {} out of bounds for table with {} rows", index, t.nrows()),
-                            alloc,
-                        ))
-                    }
+                    None => Err(ShellError::formatted(
+                        ErrorKind::IndexOutOfBounds,
+                        span,
+                        format_args!("row index {} out of bounds for table with {} rows", index, t.nrows()),
+                        alloc,
+                    )),
                 },
                 Value::Nothing if *optional => Ok(Value::Nothing),
-                other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-                | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-                | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
-                | Value::Record(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
-                    Err(ShellError::formatted(
-                        ErrorKind::Type,
-                        span,
-                        format_args!("cannot index {} by {}", other.type_name(), index),
-                        alloc,
-                    ))
-                }
+                other @ (Value::Nothing
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::String(_)
+                | Value::Path { .. }
+                | Value::Size(_)
+                | Value::Duration(_)
+                | Value::Date(_)
+                | Value::Range(_)
+                | Value::Binary(_)
+                | Value::Output(_)
+                | Value::Record(_)
+                | Value::Closure(_)
+                | Value::CellPath(_)
+                | Value::Error(_)) => Err(ShellError::formatted(
+                    ErrorKind::Type,
+                    span,
+                    format_args!("cannot index {} by {}", other.type_name(), index),
+                    alloc,
+                )),
             },
         }
     }
@@ -1103,16 +1139,44 @@ impl<'a> Value<'a> {
             (Value::Duration(a), Value::Duration(b)) => Some(a.cmp(b)),
             (Value::Date(a), Value::Date(b)) => Some(a.cmp(b)),
             (Value::Binary(a), Value::Binary(b)) => Some(a.as_ref().cmp(b.as_ref())),
-            (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
-            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
-            | Value::CellPath(_) | Value::Error(_),
-            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
-            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
-            | Value::CellPath(_) | Value::Error(_)) => None,
+            (
+                Value::Nothing
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::String(_)
+                | Value::Path { .. }
+                | Value::Size(_)
+                | Value::Duration(_)
+                | Value::Date(_)
+                | Value::Range(_)
+                | Value::Binary(_)
+                | Value::Output(_)
+                | Value::List(_)
+                | Value::Record(_)
+                | Value::Table(_)
+                | Value::Closure(_)
+                | Value::CellPath(_)
+                | Value::Error(_),
+                Value::Nothing
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::String(_)
+                | Value::Path { .. }
+                | Value::Size(_)
+                | Value::Duration(_)
+                | Value::Date(_)
+                | Value::Range(_)
+                | Value::Binary(_)
+                | Value::Output(_)
+                | Value::List(_)
+                | Value::Record(_)
+                | Value::Table(_)
+                | Value::Closure(_)
+                | Value::CellPath(_)
+                | Value::Error(_),
+            ) => None,
         }
     }
 
@@ -1202,9 +1266,8 @@ impl<'a> Value<'a> {
             return Err(ShellError::new(ErrorKind::Budget, span, "display limit exceeded", alloc));
         }
         let mut text = Scoped::new(String::new(), alloc);
-        self.write_cell(&mut text).map_err(|fmt::Error| {
-            ShellError::new(ErrorKind::Format, span, "value formatting failed", alloc)
-        })?;
+        self.write_cell(&mut text)
+            .map_err(|fmt::Error| ShellError::new(ErrorKind::Format, span, "value formatting failed", alloc))?;
         if text.as_str().len() > MAX_BYTES {
             return Err(ShellError::new(ErrorKind::Budget, span, "display limit exceeded", alloc));
         }
@@ -1235,9 +1298,8 @@ impl<'a> Value<'a> {
     ) -> Result<blaze_data::Value<Alloc<'a>>, ShellError<'a>> {
         // A closure serializes as a scalar. Its captured environment stays local.
         self.check_expansion(span, alloc, None)?;
-        self.encode_data(alloc).map_err(|fmt::Error| {
-            ShellError::new(ErrorKind::Format, span, "formatting a data value failed", alloc)
-        })
+        self.encode_data(alloc)
+            .map_err(|fmt::Error| ShellError::new(ErrorKind::Format, span, "formatting a data value failed", alloc))
     }
 
     pub(crate) fn check_structure(&self, span: Span, alloc: Alloc<'a>) -> Result<(), ShellError<'a>> {
@@ -1353,8 +1415,14 @@ impl<'a> Value<'a> {
                     left = left.checked_sub(2)?.checked_sub(len)?;
                 }
             }
-            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_) => {}
+            Value::Nothing
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Size(_)
+            | Value::Duration(_)
+            | Value::Date(_)
+            | Value::Range(_) => {}
         }
         Some(left)
     }
@@ -1388,8 +1456,14 @@ impl<'a> Value<'a> {
             Value::Binary(b) => blaze_data::Value::Bytes(DataVec::from_slice_in(b.as_ref(), alloc)),
             Value::Output(o) => {
                 let mut map = blaze_data::Map::new_in(alloc);
-                map.insert(DataString::from_str_in("exit_code", alloc), blaze_data::Value::from_in(&o.exit_code, alloc));
-                map.insert(DataString::from_str_in("duration_ns", alloc), blaze_data::Value::from_in(&o.duration.0, alloc));
+                map.insert(
+                    DataString::from_str_in("exit_code", alloc),
+                    blaze_data::Value::from_in(&o.exit_code, alloc),
+                );
+                map.insert(
+                    DataString::from_str_in("duration_ns", alloc),
+                    blaze_data::Value::from_in(&o.duration.0, alloc),
+                );
                 for (key, stream) in [("stdout", OutputStream::Stdout), ("stderr", OutputStream::Stderr)] {
                     let mut text = DataString::new_in(alloc);
                     o.write_stream(stream, &mut text, alloc)?;
@@ -1537,28 +1611,58 @@ impl<'a> Value<'a> {
                 a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.eq_bounded(y, child, remaining))
             }
             (Value::Record(a), Value::Record(b)) => {
-                a.keys == b.keys && a.values.len() == b.values.len()
+                a.keys == b.keys
+                    && a.values.len() == b.values.len()
                     && a.values.iter().zip(b.values.iter()).all(|(x, y)| x.eq_bounded(y, child, remaining))
             }
             (Value::Table(a), Value::Table(b)) => {
-                a.nrows == b.nrows && a.columns == b.columns && a.cols.len() == b.cols.len()
+                a.nrows == b.nrows
+                    && a.columns == b.columns
+                    && a.cols.len() == b.cols.len()
                     && a.cols.iter().zip(b.cols.iter()).all(|(ac, bc)| {
-                        ac.len() == bc.len()
-                            && ac.iter().zip(bc.iter()).all(|(x, y)| x.eq_bounded(y, child, remaining))
+                        ac.len() == bc.len() && ac.iter().zip(bc.iter()).all(|(x, y)| x.eq_bounded(y, child, remaining))
                     })
             }
             (Value::CellPath(a), Value::CellPath(b)) => a.as_ref() == b.as_ref(),
             (Value::Error(a), Value::Error(b)) => a.as_ref() == b.as_ref(),
-            (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
-            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
-            | Value::CellPath(_) | Value::Error(_),
-            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
-            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
-            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
-            | Value::CellPath(_) | Value::Error(_)) => false,
+            (
+                Value::Nothing
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::String(_)
+                | Value::Path { .. }
+                | Value::Size(_)
+                | Value::Duration(_)
+                | Value::Date(_)
+                | Value::Range(_)
+                | Value::Binary(_)
+                | Value::Output(_)
+                | Value::List(_)
+                | Value::Record(_)
+                | Value::Table(_)
+                | Value::Closure(_)
+                | Value::CellPath(_)
+                | Value::Error(_),
+                Value::Nothing
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::String(_)
+                | Value::Path { .. }
+                | Value::Size(_)
+                | Value::Duration(_)
+                | Value::Date(_)
+                | Value::Range(_)
+                | Value::Binary(_)
+                | Value::Output(_)
+                | Value::List(_)
+                | Value::Record(_)
+                | Value::Table(_)
+                | Value::Closure(_)
+                | Value::CellPath(_)
+                | Value::Error(_),
+            ) => false,
         }
     }
 }
@@ -1575,7 +1679,9 @@ pub fn format_u64_commas(n: u64, out: &mut impl fmt::Write) -> fmt::Result {
             len += 1;
             group = 0;
         }
-        let Ok(digit) = u8::try_from(x % 10) else { return Err(fmt::Error); };
+        let Ok(digit) = u8::try_from(x % 10) else {
+            return Err(fmt::Error);
+        };
         *buf.get_mut(len).ok_or(fmt::Error)? = b'0' + digit;
         len += 1;
         group += 1;
@@ -1637,21 +1743,13 @@ pub fn format_size(Bytes(b): Bytes, out: &mut impl fmt::Write) -> fmt::Result {
 fn write_scaled(val: u64, unit: u64, suffix: &str, out: &mut impl fmt::Write) -> fmt::Result {
     let whole = val / unit;
     let frac = ((val % unit) * 10) / unit;
-    if frac == 0 {
-        write!(out, "{whole} {suffix}")
-    } else {
-        write!(out, "{whole}.{frac} {suffix}")
-    }
+    if frac == 0 { write!(out, "{whole} {suffix}") } else { write!(out, "{whole}.{frac} {suffix}") }
 }
 
 fn write_scaled_tight(val: u64, unit: u64, suffix: &str, out: &mut impl fmt::Write) -> fmt::Result {
     let whole = val / unit;
     let frac = ((val % unit) * 10) / unit;
-    if frac == 0 {
-        write!(out, "{whole}{suffix}")
-    } else {
-        write!(out, "{whole}.{frac}{suffix}")
-    }
+    if frac == 0 { write!(out, "{whole}{suffix}") } else { write!(out, "{whole}.{frac}{suffix}") }
 }
 
 /// Human-friendly Nushell-style duration formatting (`420ns`, `12.4ms`, `15sec`, `4min 12sec`).
@@ -1743,16 +1841,12 @@ pub fn format_relative_time(dt: DateTime, now_ns: i64, out: &mut impl fmt::Write
         let (year, month, day) = civil_from_days(days);
         let now_local = now_ns.div_euclid(1_000_000_000) + i64::from(dt.offset_secs);
         let (now_year, _, _) = civil_from_days(now_local.div_euclid(86_400));
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
-        let Ok(idx) = usize::try_from(month - 1) else { return Err(fmt::Error); };
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let Ok(idx) = usize::try_from(month - 1) else {
+            return Err(fmt::Error);
+        };
         let mon = MONTHS.get(idx).ok_or(fmt::Error)?;
-        if year == now_year {
-            write!(out, "{mon} {day}")
-        } else {
-            write!(out, "{mon} {day}, {year}")
-        }
+        if year == now_year { write!(out, "{mon} {day}") } else { write!(out, "{mon} {day}, {year}") }
     }
 }
 

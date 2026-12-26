@@ -8,12 +8,14 @@
 use std::collections::HashMap;
 
 use blaze_hash::Fnv1a64;
-use harness_native_ui_layout_api::{Align, Justify, Opens, SizeKind};
 use harness_native_flecs::prelude::*;
+use harness_native_ui_layout_api::{Align, Justify, Opens, SizeKind};
 use harness_native_ui_layout_api::{
-    AlignSelf, AlignmentGuide, AnchoredTo, Aspect, Background, Centre, Collapse, FixedSize, Flex, FlexAxis, Grid, GridColumn, GridColumns, GridRow, GrowLimit, Intrinsic, Lazy,
-    LaysAtRest, LazyIndex, LazyRange, LayoutPriority, NoScroller, Overlay, Padding, RestSize, SafeAreaInset, SafeAreaPadding, ScrollExtent, ScrollFed, ScrollState, Scroller,
-    ScrollAxis, ScrollerPart, ScrollerState, Screen, ShrinkFirst, Side, Size, Sizing, Viewport, ViewThatFits, scroller_axis,
+    AlignSelf, AlignmentGuide, AnchoredTo, Aspect, Background, Centre, Collapse, FixedSize, Flex, FlexAxis, Grid,
+    GridColumn, GridColumns, GridRow, GrowLimit, Intrinsic, LayoutPriority, LaysAtRest, Lazy, LazyIndex, LazyRange,
+    NoScroller, Overlay, Padding, RestSize, SafeAreaInset, SafeAreaPadding, Screen, ScrollAxis, ScrollExtent,
+    ScrollFed, ScrollState, Scroller, ScrollerPart, ScrollerState, ShrinkFirst, Side, Size, Sizing, ViewThatFits,
+    Viewport, scroller_axis,
 };
 use harness_native_ui_node_api::{Clip, Hidden, Hosted, Laid, Node, Offscreen, Placed, Windowed};
 
@@ -48,7 +50,13 @@ fn read(e: EntityView<'_>) -> Item {
             }
         });
         cols.sort_by_key(|(id, _)| *id);
-        GridSpec { hgap: g.hgap, vgap: g.vgap, align: g.align, valign: g.valign, cols: cols.into_iter().map(|(_, c)| (c.align, c.w)).collect() }
+        GridSpec {
+            hgap: g.hgap,
+            vgap: g.vgap,
+            align: g.align,
+            valign: g.valign,
+            cols: cols.into_iter().map(|(_, c)| (c.align, c.w)).collect(),
+        }
     });
     Item {
         id: e.id().0,
@@ -64,7 +72,9 @@ fn read(e: EntityView<'_>) -> Item {
         align_self: e.try_cloned::<&AlignSelf>().map(|a| a.align),
         guide: e.try_cloned::<&AlignmentGuide>().map_or([0.0; 2], |g| [g.dx, g.dy]),
         // `ShrinkFirst` (ui.Lead) is a priority below the default 0, unless the node says its own.
-        priority: e.try_cloned::<&LayoutPriority>().map_or(if e.has(ShrinkFirst::id()) { -1.0 } else { 0.0 }, |p| p.value),
+        priority: e
+            .try_cloned::<&LayoutPriority>()
+            .map_or(if e.has(ShrinkFirst::id()) { -1.0 } else { 0.0 }, |p| p.value),
         fixed: [fixed.h, fixed.v],
         role,
         grid,
@@ -86,7 +96,12 @@ fn read(e: EntityView<'_>) -> Item {
 /// Gather the Node subtree under `e` into `items`, returning its index. Child order is flecs's child order, which is
 /// layout order when the container carries `OrderedChildren`. A `Collapse` node (placed, so a root of its own) is a
 /// stand-in here: a fixed box its laid size, `k` of it along the main axis; `ghosts` gets its index and that size.
-fn gather<'a>(e: EntityView<'a>, items: &mut Vec<Item>, ghosts: &mut Vec<(usize, Laid)>, bars: &mut Vec<Bar>) -> Option<usize> {
+fn gather<'a>(
+    e: EntityView<'a>,
+    items: &mut Vec<Item>,
+    ghosts: &mut Vec<(usize, Laid)>,
+    bars: &mut Vec<Bar>,
+) -> Option<usize> {
     let at = items.len();
     let item = read(e);
     let row = item.flex.axis == FlexAxis::Row;
@@ -136,7 +151,8 @@ impl Bar {
     fn read(scroll: EntityView<'_>, at: usize, item: usize, part: ScrollerPart) -> Self {
         let st = scroll.try_cloned::<&ScrollerState>().unwrap_or_default();
         let look = scroll.try_cloned::<&Scroller>().filter(|_| !scroll.has(NoScroller::id()));
-        let fed = scroll.has(ScrollFed::id()).then(|| scroll.try_cloned::<&ScrollExtent>().map_or([0.0; 2], |x| [x.w, x.h]));
+        let fed =
+            scroll.has(ScrollFed::id()).then(|| scroll.try_cloned::<&ScrollExtent>().map_or([0.0; 2], |x| [x.w, x.h]));
         Self { item, scroll: at, part, look, wide: st.wide(part.axis), shown: st.shown.x > 0.01, fed }
     }
 
@@ -147,7 +163,10 @@ impl Bar {
         let c = self.look.unwrap_or_default();
         [
             u64::try_from(self.item).unwrap_or(u64::MAX),
-            u64::from(self.look.is_some()) | u64::from(self.shown) << 1 | u64::from(self.part.track) << 2 | u64::from(self.part.axis == ScrollAxis::X) << 3,
+            u64::from(self.look.is_some())
+                | u64::from(self.shown) << 1
+                | u64::from(self.part.track) << 2
+                | u64::from(self.part.axis == ScrollAxis::X) << 3,
             f(self.wide),
             f(fed_w),
             f(fed_h),
@@ -179,7 +198,8 @@ fn extent(items: &[Item], it: &Item) -> [f32; 2] {
 /// After the solve: each scroll's extent, then its scroller's parts placed from it (`scroller_axis`), hidden while the
 /// scroller is or where the content does not move that way. Returns the measured extents (the item and `[w, h]`).
 fn place_scrollers(items: &mut [Item], bars: &[Bar]) -> Vec<(usize, [f32; 2])> {
-    let extents: Vec<_> = items.iter().enumerate().filter(|(_, it)| it.scrolls).map(|(i, it)| (i, extent(items, it))).collect();
+    let extents: Vec<_> =
+        items.iter().enumerate().filter(|(_, it)| it.scrolls).map(|(i, it)| (i, extent(items, it))).collect();
     for b in bars {
         // Extents are collected in item order.
         let measured = match extents.binary_search_by_key(&b.scroll, |&(i, _)| i) {
@@ -241,18 +261,51 @@ fn inputs(items: &[Item], room: [f32; 2], given: Option<Laid>, anchor: Option<(L
     let mut h = mix(blaze_hash::fnv::FNV64_OFFSET, room.map(|v| u64::from(v.to_bits())));
     h = mix(h, given.map(rect).into_iter().flatten());
     if let Some((a, side)) = anchor {
-        let edge = match side.edge { Opens::Top => 0, Opens::Bottom => 1, Opens::Left => 2, Opens::Right => 3 };
-        h = mix(h, rect(a).into_iter().chain([edge, u64::from(side.dx.to_bits()), u64::from(side.dy.to_bits()), align_word(side.align)]));
+        let edge = match side.edge {
+            Opens::Top => 0,
+            Opens::Bottom => 1,
+            Opens::Left => 2,
+            Opens::Right => 3,
+        };
+        h = mix(
+            h,
+            rect(a).into_iter().chain([
+                edge,
+                u64::from(side.dx.to_bits()),
+                u64::from(side.dy.to_bits()),
+                align_word(side.align),
+            ]),
+        );
     }
     for it in items {
-        let sizing = |s: Sizing| [size_word(s.kind), u64::from(s.value.to_bits()), u64::from(s.min.to_bits()), u64::from(s.max.to_bits())];
+        let sizing = |s: Sizing| {
+            [size_word(s.kind), u64::from(s.value.to_bits()), u64::from(s.min.to_bits()), u64::from(s.max.to_bits())]
+        };
         let f = it.flex;
-        let axis = match f.axis { FlexAxis::Row => 0, FlexAxis::Column => 1, FlexAxis::Z => 2 };
-        let justify = match f.justify { Justify::Start => 0, Justify::Center => 1, Justify::End => 2, Justify::SpaceBetween => 3 };
+        let axis = match f.axis {
+            FlexAxis::Row => 0,
+            FlexAxis::Column => 1,
+            FlexAxis::Z => 2,
+        };
+        let justify = match f.justify {
+            Justify::Start => 0,
+            Justify::Center => 1,
+            Justify::End => 2,
+            Justify::SpaceBetween => 3,
+        };
         h = mix(h, [it.id, axis, u64::from(f.gap.to_bits()), align_word(f.align), justify, u64::from(f.wrap)]);
         h = mix(h, it.size.into_iter().flat_map(sizing));
-        h = mix(h, it.pad.iter().chain(&it.intrinsic).chain(&it.scroll).chain([&it.aspect]).map(|v| u64::from(v.to_bits())));
-        h = mix(h, [it.centre.map_or(u64::MAX, |c| u64::from(c.to_bits())), u64::try_from(it.children.len()).unwrap_or(u64::MAX)]);
+        h = mix(
+            h,
+            it.pad.iter().chain(&it.intrinsic).chain(&it.scroll).chain([&it.aspect]).map(|v| u64::from(v.to_bits())),
+        );
+        h = mix(
+            h,
+            [
+                it.centre.map_or(u64::MAX, |c| u64::from(c.to_bits())),
+                u64::try_from(it.children.len()).unwrap_or(u64::MAX),
+            ],
+        );
         h = mix(h, it.children.iter().map(|&c| u64::try_from(c).unwrap_or(u64::MAX)));
         h = extras(h, it);
     }
@@ -266,18 +319,31 @@ fn extras(h: u64, it: &Item) -> u64 {
     let [dx, dy] = it.guide;
     let [horizontal, vertical] = it.fixed;
     let [first, last] = it.baseline;
-    let mut h = mix(h, [
-        it.align_self.map_or(u64::MAX, align_word),
-        f(dx),
-        f(dy),
-        f(it.priority),
-        u64::from(horizontal) | u64::from(vertical) << 1 | u64::from(it.grid_row) << 2 | u64::from(it.fits) << 3 | u64::from(it.clip) << 4 | u64::from(it.scrolls) << 5 | u64::from(it.at_rest) << 6,
-        it.rest.map_or(u64::MAX, f),
-        match it.role { Role::Flow => 0, Role::Background => 1, Role::Overlay => 2 },
-        f(first),
-        f(last),
-        it.lazy_index.map_or(u64::MAX, u64::from),
-    ]);
+    let mut h = mix(
+        h,
+        [
+            it.align_self.map_or(u64::MAX, align_word),
+            f(dx),
+            f(dy),
+            f(it.priority),
+            u64::from(horizontal)
+                | u64::from(vertical) << 1
+                | u64::from(it.grid_row) << 2
+                | u64::from(it.fits) << 3
+                | u64::from(it.clip) << 4
+                | u64::from(it.scrolls) << 5
+                | u64::from(it.at_rest) << 6,
+            it.rest.map_or(u64::MAX, f),
+            match it.role {
+                Role::Flow => 0,
+                Role::Background => 1,
+                Role::Overlay => 2,
+            },
+            f(first),
+            f(last),
+            it.lazy_index.map_or(u64::MAX, u64::from),
+        ],
+    );
     h = mix(h, it.safe.iter().map(|&s| f(s)));
     h = mix(h, it.safe_pad.iter().map(|&b| u64::from(b)));
     h = mix(h, it.adaptive.into_iter().flatten().map(f));
@@ -285,7 +351,10 @@ fn extras(h: u64, it: &Item) -> u64 {
     h = mix(h, it.lazy.into_iter().flat_map(|l| [u64::from(l.count), f(l.row), u64::from(l.overscan)]));
     if let Some(g) = &it.grid {
         h = mix(h, [f(g.hgap), f(g.vgap), align_word(g.align), align_word(g.valign)]);
-        h = mix(h, g.cols.iter().flat_map(|(a, s)| [align_word(*a), size_word(s.kind), f(s.value), f(s.min), f(s.max)]));
+        h = mix(
+            h,
+            g.cols.iter().flat_map(|(a, s)| [align_word(*a), size_word(s.kind), f(s.value), f(s.min), f(s.max)]),
+        );
     }
     h
 }
@@ -299,93 +368,107 @@ pub fn install(world: WorldRef<'_>) {
     // in the same merge) through the stage; `writes` makes flecs merge them before the systems after it in the same pass
     // (hits, matched geometry, the draw pass), so none of them reads the last pass's places. Without it (and with flecs
     // ordering a phase by recycled entity ids) a zoom drew a frame of the old layout and the selection pill chased it.
-    world.system_named::<&Node>("UiLayout").without(Hosted::id()).without(Offscreen::id()).phase(Phase::Layout).reads(ScrollerState::id()).writes(Laid::id()).writes(LazyRange::id()).writes(ScrollExtent::id()).each_iter(move |it, row, _| {
-        let e = it.entity(row);
-        let placed = e.has(Placed::id());
-        if !placed && e.parent().is_some_and(|p| p.has(Node::id())) {
-            return;
-        }
-        let w = it.world();
-        let [vw, vh] = w.try_get::<&Viewport>(|v| [v.w, v.h]).unwrap_or([0.0; 2]);
-        // A windowed overlay is laid out in, placed against and kept on the screen (its own window reaches past the main
-        // one's edge); everything else in the viewport. A world with no screen has the viewport for one (Screen's doc).
-        let area = if e.has(Windowed::id()) {
-            w.try_get::<&Screen>(|s| [s.x, s.y, s.w, s.h]).unwrap_or([0.0, 0.0, vw, vh])
-        } else {
-            [0.0, 0.0, vw, vh]
-        };
-        let [ax, ay, aw, ah] = area;
-        let room = [aw, ah];
-        let mut items = Vec::new();
-        let mut ghosts = Vec::new();
-        let mut bars = Vec::new();
-        let Some(root) = gather(e, &mut items, &mut ghosts, &mut bars) else { return };
-        let anchor = e.target(AnchoredTo::id(), 0).and_then(|a| a.try_cloned::<&Laid>());
-        // A placed node with nothing to open against keeps the place and size it was given: its children go inside it.
-        let given = e.try_cloned::<&Laid>().filter(|_| placed && anchor.is_none());
-        if let Some(l) = given {
-            let Some(item) = items.get_mut(root) else { return };
-            item.size = [Sizing::fixed(l.w), Sizing::fixed(l.h)];
-        }
-        let side = anchor.map(|a| (a, e.try_cloned::<&Side>().unwrap_or_default()));
-        let corner = [ax, ay].map(|v| u64::from(v.to_bits()));
-        let key = mix(mix(inputs(&items, room, given, side), corner), bars.iter().flat_map(Bar::words));
-        if solved.get(&e.id().0) == Some(&key) {
-            return;
-        }
-        solve(&mut items, root, room);
-        if let Some(l) = given {
-            shift(&mut items, root, l.x, l.y);
-        }
-        if let Some((anchor, side)) = side {
-            let Some(item) = items.get(root) else { return };
-            let [x, y] = anchored(anchor, [item.out.w, item.out.h], side, area);
-            shift(&mut items, root, x, y);
-        }
-        // A stand-in moves its node with the flow; the node keeps its own size (its own root lays its children out in it).
-        for &(i, l) in &ghosts {
-            let Some(item) = items.get_mut(i) else { return };
-            item.out.w = l.w;
-            item.out.h = l.h;
-        }
-        for (i, [ew, eh]) in place_scrollers(&mut items, &bars) {
-            let Some(item) = items.get(i) else { return };
-            let ent = w.entity_from_id(item.id);
-            let x = ScrollExtent { w: ew, h: eh };
-            if !ent.has(ScrollFed::id()) && ent.try_cloned::<&ScrollExtent>() != Some(x) {
-                ent.set(x);
+    world
+        .system_named::<&Node>("UiLayout")
+        .without(Hosted::id())
+        .without(Offscreen::id())
+        .phase(Phase::Layout)
+        .reads(ScrollerState::id())
+        .writes(Laid::id())
+        .writes(LazyRange::id())
+        .writes(ScrollExtent::id())
+        .each_iter(move |it, row, _| {
+            let e = it.entity(row);
+            let placed = e.has(Placed::id());
+            if !placed && e.parent().is_some_and(|p| p.has(Node::id())) {
+                return;
             }
-        }
-        for item in &items {
-            let ent = w.entity_from_id(item.id);
-            if ent.try_cloned::<&Laid>() != Some(item.out) {
-                ent.set(item.out);
+            let w = it.world();
+            let [vw, vh] = w.try_get::<&Viewport>(|v| [v.w, v.h]).unwrap_or([0.0; 2]);
+            // A windowed overlay is laid out in, placed against and kept on the screen (its own window reaches past the main
+            // one's edge); everything else in the viewport. A world with no screen has the viewport for one (Screen's doc).
+            let area = if e.has(Windowed::id()) {
+                w.try_get::<&Screen>(|s| [s.x, s.y, s.w, s.h]).unwrap_or([0.0, 0.0, vw, vh])
+            } else {
+                [0.0, 0.0, vw, vh]
+            };
+            let [ax, ay, aw, ah] = area;
+            let room = [aw, ah];
+            let mut items = Vec::new();
+            let mut ghosts = Vec::new();
+            let mut bars = Vec::new();
+            let Some(root) = gather(e, &mut items, &mut ghosts, &mut bars) else { return };
+            let anchor = e.target(AnchoredTo::id(), 0).and_then(|a| a.try_cloned::<&Laid>());
+            // A placed node with nothing to open against keeps the place and size it was given: its children go inside it.
+            let given = e.try_cloned::<&Laid>().filter(|_| placed && anchor.is_none());
+            if let Some(l) = given {
+                let Some(item) = items.get_mut(root) else { return };
+                item.size = [Sizing::fixed(l.w), Sizing::fixed(l.h)];
             }
-            if item.hidden != ent.has(Hidden::id()) {
-                if item.hidden {
-                    ent.add(Hidden::id());
-                } else {
-                    ent.remove(Hidden::id());
+            let side = anchor.map(|a| (a, e.try_cloned::<&Side>().unwrap_or_default()));
+            let corner = [ax, ay].map(|v| u64::from(v.to_bits()));
+            let key = mix(mix(inputs(&items, room, given, side), corner), bars.iter().flat_map(Bar::words));
+            if solved.get(&e.id().0) == Some(&key) {
+                return;
+            }
+            solve(&mut items, root, room);
+            if let Some(l) = given {
+                shift(&mut items, root, l.x, l.y);
+            }
+            if let Some((anchor, side)) = side {
+                let Some(item) = items.get(root) else { return };
+                let [x, y] = anchored(anchor, [item.out.w, item.out.h], side, area);
+                shift(&mut items, root, x, y);
+            }
+            // A stand-in moves its node with the flow; the node keeps its own size (its own root lays its children out in it).
+            for &(i, l) in &ghosts {
+                let Some(item) = items.get_mut(i) else { return };
+                item.out.w = l.w;
+                item.out.h = l.h;
+            }
+            for (i, [ew, eh]) in place_scrollers(&mut items, &bars) {
+                let Some(item) = items.get(i) else { return };
+                let ent = w.entity_from_id(item.id);
+                let x = ScrollExtent { w: ew, h: eh };
+                if !ent.has(ScrollFed::id()) && ent.try_cloned::<&ScrollExtent>() != Some(x) {
+                    ent.set(x);
                 }
             }
-            if let Some((first, last)) = item.range {
-                let r = LazyRange { first, last };
-                if ent.try_cloned::<&LazyRange>() != Some(r) {
-                    ent.set(r);
+            for item in &items {
+                let ent = w.entity_from_id(item.id);
+                if ent.try_cloned::<&Laid>() != Some(item.out) {
+                    ent.set(item.out);
+                }
+                if item.hidden != ent.has(Hidden::id()) {
+                    if item.hidden {
+                        ent.add(Hidden::id());
+                    } else {
+                        ent.remove(Hidden::id());
+                    }
+                }
+                if let Some((first, last)) = item.range {
+                    let r = LazyRange { first, last };
+                    if ent.try_cloned::<&LazyRange>() != Some(r) {
+                        ent.set(r);
+                    }
                 }
             }
-        }
-        if solved.len() > 4096 {
-            solved.clear();
-        }
-        solved.insert(e.id().0, key);
-    });
+            if solved.len() > 4096 {
+                solved.clear();
+            }
+            solved.insert(e.id().0, key);
+        });
 }
 
 harness_native_api::module!(
     "layout",
     install,
-    [harness_native_api::API_LAYOUTS, harness_native_ui_node_api::API_LAYOUTS, harness_native_ui_layout_api::API_LAYOUTS, harness_native_ui_look_api::API_LAYOUTS]
+    [
+        harness_native_api::API_LAYOUTS,
+        harness_native_ui_node_api::API_LAYOUTS,
+        harness_native_ui_layout_api::API_LAYOUTS,
+        harness_native_ui_look_api::API_LAYOUTS
+    ]
 );
 
 #[cfg(test)]

@@ -1,0 +1,395 @@
+//! ROUNDED CORNERS: straight sides that would meet at a point, joined by an arc tangent to both.
+//!
+//! One construction with two users. In a plane it is the outline of [`Profile::Rounded`], so a
+//! bracket, a plate or a turned groove has true circular fillets. In space it is the centre line
+//! of [`Graph::pipe`]: a tube, a rail or a wire with its bends.
+//!
+//! [`Profile::Rounded`]: crate::profile::Profile::Rounded
+
+#![blaze::limit(io)]
+
+use blaze_math::Vec3;
+use blaze_own::planted::Planted;
+use blaze_units::{Angle, Length};
+
+use crate::error::{CadError, Name, NodeKind, Value, positive};
+use crate::graph::{CapsuleOpts, CylinderOpts, Graph, ProfileOpts, Solid, SweepArcOpts};
+use crate::level::Bound;
+use crate::placement::{Placement, snap_nm};
+use crate::plant::CadPlant;
+use crate::profile::{Corner, Profile, Seg, grow2f};
+use crate::wide;
+
+/// Rounding the ends of two arcs to the nanometre can make them overlap by this much.
+const SNAP: f64 = 2e-9;
+
+/// The turn from one side into the next.
+#[derive(Clone, Copy)]
+struct Turn {
+    into: Vec3,
+    out: Vec3,
+    /// Between the two directions: zero when the path goes straight on.
+    angle: f64,
+    /// What the arc takes of each side, measured from the corner.
+    trim: f64,
+}
+
+/// `None` when two of the three points are the same.
+fn turn(before: Vec3, at: Vec3, after: Vec3, radius: f64) -> Option<Turn> {
+    let (into, out) = ((at - before).normalized()?, (after - at).normalized()?);
+    let (sin, cos) = (into.cross(out).length(), into.dot(out));
+    let straight = sin <= 1e-12 && cos > 0.0;
+    let trim = if radius == 0.0 || straight {
+        0.0
+    } else if 1.0 + cos <= 1e-12 {
+        // The path turns back on itself. No arc is tangent to both sides.
+        f64::INFINITY
+    } else {
+        radius * sin / (1.0 + cos)
+    };
+    Some(Turn { into, out, angle: if straight { 0.0 } else { blaze_math::atan2(sin, cos) }, trim })
+}
+
+/// Side number `side` of `length` must hold the arcs at both of its ends.
+fn check_side(kind: NodeKind, name: Option<&str>, side: usize, length: f64, arcs: f64) -> Result<(), CadError> {
+    if arcs <= length + SNAP {
+        return Ok(());
+    }
+    if arcs == f64::INFINITY {
+        return Err(CadError::argument(
+            kind,
+            name,
+            "side number",
+            Value::Count(wide(side)),
+            "a path that does not turn back on itself",
+        ));
+    }
+    Err(CadError::ShortSide {
+        kind,
+        name: name.map(Name::new),
+        side: u32::try_from(side).unwrap_or(u32::MAX),
+        arcs: Length::nm(snap_nm(arcs)),
+        length: Length::nm(snap_nm(length)),
+    })
+}
+
+/// The sides and arcs of a closed outline, in order. Each piece starts where the last one ended.
+pub(crate) fn outline(
+    corners: &[Corner],
+    name: Option<&str>,
+    mut emit: impl FnMut(Seg) -> Result<(), CadError>,
+) -> Result<(), CadError> {
+    let kind = NodeKind::Profile;
+    let bad = |arg, value, accepted| CadError::argument(kind, name, arg, value, accepted);
+    let n = corners.len();
+    let corner = |i: usize| corners.get(i % n).copied().ok_or_else(|| bad("corners", Value::Count(0), "at least 3"));
+    let point = |c: Corner| {
+        let [x, y] = c.at;
+        Vec3::new(x.as_m(), y.as_m(), 0.0)
+    };
+    let turn_at = |i: usize| {
+        let c = corner(i)?;
+        if c.radius < Length::ZERO {
+            return Err(bad("corner radius", Value::Length(c.radius), "zero (a sharp corner) or more"));
+        }
+        let t = turn(point(corner(i + n - 1)?), point(c), point(corner(i + 1)?), c.radius.as_m())
+            .ok_or_else(|| bad("corners", Value::Count(wide(i % n)), "consecutive corners apart"))?;
+        Ok::<_, CadError>((c, t))
+    };
+    let snapped = |v: Vec3| [snap_nm(v.x), snap_nm(v.y)];
+    let sharp = |c: Corner| c.at.map(Length::as_nm);
+    // Where the arc at a corner ends: the next side starts there.
+    let end = |c: Corner, t: Turn| if t.trim == 0.0 { sharp(c) } else { snapped(point(c) + t.out * t.trim) };
+
+    let (c, t) = turn_at(0)?;
+    let mut at = end(c, t);
+    let mut previous = (c, t);
+    for i in 1..=n {
+        let (c, t) = turn_at(i)?;
+        let (before, before_turn) = previous;
+        check_side(kind, name, i - 1, (point(c) - point(before)).length(), before_turn.trim + t.trim)?;
+        if t.trim == 0.0 {
+            emit(Seg::line(at, sharp(c)))?;
+            at = sharp(c);
+        } else {
+            let start = snapped(point(c) - t.into * t.trim);
+            // Two arcs that meet leave no side between them, up to the snap.
+            let apart = at.iter().zip(&start).any(|(a, b)| a.abs_diff(*b) > 2);
+            let from = if apart { start } else { at };
+            if apart {
+                emit(Seg::line(at, start))?;
+            }
+            let to = end(c, t);
+            let left = t.into.x * t.out.y - t.into.y * t.out.x > 0.0;
+            let sweep = Angle::radians(if left { t.angle } else { -t.angle });
+            let arc = Seg::arc(from, to, sweep)
+                .filter(|_| from != to)
+                .ok_or_else(|| bad("corner radius", Value::Length(c.radius), "an arc of at least a few nanometres"))?;
+            emit(arc)?;
+            at = to;
+        }
+        previous = (c, t);
+    }
+    Ok(())
+}
+
+/// Grow `bounds` by a side or an arc of less than half a turn, tightly: an arc reaches past its
+/// ends only where its circle's extreme lies between them.
+pub(crate) fn grow(bounds: &mut [f64; 4], s: &Seg) {
+    grow2f(bounds, [s.x0, s.y0]);
+    grow2f(bounds, [s.x1, s.y1]);
+    if s.b == 0.0 {
+        return;
+    }
+    let (dx, dy) = (s.x1 - s.x0, s.y1 - s.y0);
+    let side = |x: f64, y: f64| dx * (y - s.y0) - dy * (x - s.x0);
+    for (x, y) in [(s.cx - s.r, s.cy), (s.cx + s.r, s.cy), (s.cx, s.cy - s.r), (s.cx, s.cy + s.r)] {
+        // A counterclockwise arc bulges to the right of its chord.
+        if (side(x, y) < 0.0) == (s.b > 0.0) {
+            grow2f(bounds, [x, y]);
+        }
+    }
+}
+
+/// A round pipe along the path through `points`, with flat ends.
+#[blaze::args]
+#[derive(Clone, Copy, Debug)]
+pub struct PipeOpts<'n> {
+    /// Where the centre line would go if it had no bends.
+    pub points: &'n [[Length; 3]],
+    /// The outside radius.
+    pub radius: Length,
+    /// The inside radius. Without one it is a solid bar.
+    pub bore: Option<Length> = None,
+    /// The radius of the centre line at each point where the path turns.
+    pub bend: Length = Length::ZERO,
+    /// The author's name for diagnostics, excluded from digests.
+    pub name: Option<&'n str> = None,
+}
+
+impl<P: Planted<CadPlant>> Graph<'_, P> {
+    /// A pipe, a bar or a wire: straight between the points, bent by `bend` at each of them.
+    ///
+    /// Its field is the distance to the centre line, so it has no seams where the pieces join.
+    /// The straight ends must reach the first and last point: a bend cannot start there.
+    pub fn pipe(&mut self, o: PipeOpts<'_>) -> Result<Solid<Bound>, CadError> {
+        let kind = NodeKind::Pipe;
+        let bad = |arg, value, accepted| CadError::argument(kind, o.name, arg, value, accepted);
+        let count = Value::Count(wide(o.points.len()));
+        if wide(o.points.len()) > u64::from(self.limits().most_copies) {
+            return Err(bad("points", count, "at most Limits::most_copies"));
+        }
+        let [first, .., last] = *o.points else {
+            return Err(bad("points", count, "at least 2"));
+        };
+        let ([.., before_last, _], [_, second, ..]) = (o.points, o.points) else {
+            return Err(bad("points", count, "at least 2"));
+        };
+        positive(kind, o.name, "radius", o.radius)?;
+        if let Some(bore) = o.bore {
+            if bore <= Length::ZERO || bore >= o.radius {
+                return Err(bad("bore", Value::Length(bore), "above zero and below the radius"));
+            }
+        }
+        if o.bend < Length::ZERO {
+            return Err(bad("bend", Value::Length(o.bend), "zero (a straight pipe) or more"));
+        }
+
+        let outside = self.along(&o, o.radius)?;
+        // The ends of the centre line are round. Cut them flat.
+        let reach = o.radius * 1.25;
+        let cutter = self.cylinder(CylinderOpts { radius: reach, height: reach, .. })?;
+        let mut body = outside;
+        for (end, inner) in [(first, *second), (last, *before_last)] {
+            let (end, inner) = (metres(end), metres(inner));
+            let place = (end - inner)
+                .normalized()
+                .and_then(|out| Placement::along(out, end + out * (reach.as_m() * 0.5)))
+                .ok_or_else(|| bad("points", count, "consecutive points apart"))?;
+            let cut = self.place(cutter, place)?;
+            body = self.difference(body, cut)?;
+        }
+        if let Some(bore) = o.bore {
+            let inside = self.along(&o, bore)?;
+            body = self.difference(body, inside)?;
+        }
+        Ok(body)
+    }
+
+    /// Everything within `radius` of the centre line: a capsule for each straight, a piece of a
+    /// torus for each bend. The round end of a capsule lies inside the bend it meets.
+    fn along(&mut self, o: &PipeOpts<'_>, radius: Length) -> Result<Solid<Bound>, CadError> {
+        let kind = NodeKind::Pipe;
+        let bad = |arg, value, accepted| CadError::argument(kind, o.name, arg, value, accepted);
+        let apart = |i: usize| bad("points", Value::Count(wide(i)), "consecutive points apart");
+        let circle = self.profile(ProfileOpts { profile: Profile::Circle { radius }, .. })?;
+        let mut pieces = with alloc = self.alloc() { crate::work_vec::<Solid<Bound>>(o.points.len() * 2)? };
+        let mut used = 0.0;
+        for (i, (&a, &b)) in o.points.iter().zip(o.points.iter().skip(1)).enumerate() {
+            let (a, b) = (metres(a), metres(b));
+            let side = (b - a).length();
+            let dir = (b - a).normalized().ok_or_else(|| apart(i))?;
+            let next = o
+                .points
+                .get(i + 2)
+                .map(|&p| turn(a, b, metres(p), o.bend.as_m()).ok_or_else(|| apart(i + 1)))
+                .transpose()?;
+            let trim = next.map_or(0.0, |t| t.trim);
+            check_side(kind, o.name, i, side, used + trim)?;
+            let length = (side - used - trim).max(0.0);
+            let straight = self.capsule(CapsuleOpts { radius, length: Length::m(length), .. })?;
+            let frame = Placement::along(dir, a + dir * (used + length * 0.5)).ok_or_else(|| apart(i))?;
+            let straight = self.place(straight, frame)?;
+            with alloc = self.alloc() { pieces.try_push(straight.weaken()).map_err(|r| r.why)? };
+            if let Some(t) = next.filter(|t| t.angle > 0.0) {
+                if o.bend < o.radius {
+                    return Err(bad("bend", Value::Length(o.bend), "at least the pipe's radius where the path turns"));
+                }
+                // From the start of the bend towards its centre.
+                let (sin, cos) = blaze_math::sin_cos(t.angle);
+                let inward = (t.out - t.into * cos) * (1.0 / sin);
+                let centre = b - t.into * t.trim + inward * o.bend.as_m();
+                let bend = self.sweep_arc(circle, SweepArcOpts { radius: o.bend, angle: Angle::radians(t.angle), .. })?;
+                let frame = Placement::from_axes(-inward, t.into, -inward.cross(t.into), centre);
+                let bend = self.place(bend, frame)?;
+                with alloc = self.alloc() { pieces.try_push(bend).map_err(|r| r.why)? };
+            }
+            used = trim;
+        }
+        self.union_all(&pieces)
+    }
+}
+
+fn metres([x, y, z]: [Length; 3]) -> Vec3 {
+    Vec3::new(x.as_m(), y.as_m(), z.as_m())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{ExtrudeOpts, GraphOpts, RevolveOpts};
+    use crate::level::Ex;
+    use crate::profile::Segment;
+    use crate::{CompileOpts, Scratch, compile, eval_point};
+    use blaze_own::Alloc;
+
+    fn heap() -> Alloc<'static> {
+        blaze_own::testing::heap().alloc()
+    }
+
+    fn mm(v: f64) -> Length {
+        Length::mm(v)
+    }
+
+    /// The largest difference in nanometres between two fields over a lattice of `reach` mm.
+    fn apart<A: Ex, B: Ex>(g: &Graph<'_>, a: Solid<A>, b: Solid<B>, reach: f64) -> f64 {
+        let options = CompileOpts { alloc: heap(), .. };
+        let (a, b) = (compile(g, a.id(), options).expect("a"), compile(g, b.id(), options).expect("b"));
+        let mut scratch = Scratch::new(heap());
+        let mut most = 0.0f64;
+        for i in -6..=6i32 {
+            for j in -6..=6i32 {
+                for k in -6..=6i32 {
+                    let p = Vec3::new(f64::from(i), f64::from(j), f64::from(k)) * (reach / 6.0 * 1e-3);
+                    let (fa, fb) =
+                        (eval_point(&a, p, &mut scratch).expect("a"), eval_point(&b, p, &mut scratch).expect("b"));
+                    most = most.max((fa - fb).abs() * 1e9);
+                }
+            }
+        }
+        most
+    }
+
+    #[test]
+    fn a_rounded_square_is_the_rounded_rectangle() {
+        let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
+        let corner = |x, y| Corner { at: [mm(x), mm(y)], radius: mm(3.0) };
+        // Either way round, and with radii that take the whole of two sides.
+        let ahead = [corner(-8.0, -3.0), corner(8.0, -3.0), corner(8.0, 3.0), corner(-8.0, 3.0)];
+        let [a, b, c, d] = ahead;
+        for corners in [ahead, [d, c, b, a]] {
+            let ours = g.profile(ProfileOpts { profile: Profile::Rounded { corners: &corners }, .. }).expect("rounded");
+            let ours = g.extrude(ours, ExtrudeOpts { height: mm(10.0), .. }).expect("extrude");
+            let rect = Profile::RoundedRect { width: mm(16.0), height: mm(6.0), radius: mm(3.0) };
+            let rect = g.profile(ProfileOpts { profile: rect, .. }).expect("rect");
+            let rect = g.extrude(rect, ExtrudeOpts { height: mm(10.0), .. }).expect("extrude");
+            assert!(apart(&g, ours, rect, 11.0) < 5.0);
+        }
+    }
+
+    #[test]
+    fn a_shaft_turned_from_its_axis_is_solid() {
+        let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
+        let half = [(0.0, -5.0), (4.0, -5.0), (4.0, 5.0), (0.0, 5.0)].map(|(x, y)| [mm(x), mm(y)]);
+        let half = g.profile(ProfileOpts { profile: Profile::Polygon { points: &half }, .. }).expect("half");
+        let turned = g.revolve(half, RevolveOpts { .. }).expect("revolve");
+        let shaft = g.cylinder(CylinderOpts { radius: mm(4.0), height: mm(10.0), .. }).expect("cylinder");
+        assert!(apart(&g, turned, shaft, 7.0) < 5.0);
+        // The same section still has its fourth side when it is not turned.
+        let prism = g.extrude(half, ExtrudeOpts { height: mm(20.0), .. }).expect("extrude");
+        let both = g.union(prism, turned).expect("union");
+        let tape = compile(&g, both.id(), CompileOpts { alloc: heap(), .. }).expect("tape");
+        let outside = eval_point(&tape, Vec3::new(-0.001, 0.0, 0.008), &mut Scratch::new(heap())).expect("field");
+        assert!((outside - 0.001).abs() < 1e-9, "{outside}");
+    }
+
+    #[test]
+    fn a_pipe_is_the_distance_to_its_centre_line() {
+        let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
+        let points = [(0.0, 0.0, 0.0), (0.0, 0.0, 50.0), (0.0, 40.0, 50.0)].map(|(x, y, z)| [mm(x), mm(y), mm(z)]);
+        let pipe = g
+            .pipe(PipeOpts { points: &points, radius: mm(5.0), bore: Some(mm(3.0)), bend: mm(20.0), .. })
+            .expect("pipe");
+        let tape = compile(&g, pipe.id(), CompileOpts { alloc: heap(), .. }).expect("tape");
+        let mut scratch = Scratch::new(heap());
+        let s = core::f64::consts::FRAC_1_SQRT_2;
+        // The middle of the bend is 20 mm from (y 20, z 30).
+        let bend = |r: f64| Vec3::new(0.0, 20.0 - r * s, 30.0 + r * s);
+        for (p, want) in [
+            (bend(20.0), 3.0),
+            (bend(24.0), -1.0),
+            (bend(16.0), -1.0),
+            (bend(27.0), 2.0),
+            (Vec3::new(4.0, 0.0, 30.0), -1.0),
+            (Vec3::new(4.0, 0.0, 10.0), -1.0),
+            (Vec3::new(4.0, 0.0, -2.0), 2.0),
+            (Vec3::new(0.0, 42.0, 54.0), 2.0),
+            (Vec3::new(0.0, 0.0, 0.0), 3.0),
+        ] {
+            let got = eval_point(&tape, p * 1e-3, &mut scratch).expect("field") * 1e3;
+            assert!((got - want).abs() < 1e-5, "{p:?}: {got} mm, not {want}");
+        }
+    }
+
+    #[test]
+    fn a_path_has_its_normal_where_the_distance_is_zero() {
+        // A quarter of a disc, drawn both ways round, and points on its pieces.
+        let o = [Length::ZERO; 2];
+        let p = |x: f64, y: f64| [mm(x), mm(y)];
+        let quarter = Angle::degrees(90.0);
+        let left = [Segment::Line { to: p(10.0, 0.0) }, Segment::Arc { to: p(0.0, 10.0), sweep: quarter }];
+        let right = [Segment::Line { to: p(0.0, 10.0) }, Segment::Arc { to: p(10.0, 0.0), sweep: -quarter }];
+        let s = core::f64::consts::FRAC_1_SQRT_2;
+        for segments in [left, right] {
+            // Three pieces: a line, the arc, and the line that closes the path.
+            let (mut rows, mut filled) = ([0.0; 3 * crate::profile::SEG_WIDTH], 0);
+            let path = Profile::Path { start: o, segments: &segments };
+            let push = |seg: Seg| {
+                for v in seg.to_row() {
+                    rows[filled] = v;
+                    filled += 1;
+                }
+                Ok(())
+            };
+            crate::profile::reduce(&path, None, 100, push, |_| Ok(())).expect("path");
+            assert_eq!(filled, rows.len());
+            for (x, y, nx, ny) in [(0.004, 0.0, 0.0, -1.0), (0.0, 0.007, -1.0, 0.0), (0.01 * s, 0.01 * s, s, s)] {
+                let (d, gx, gy) = crate::profile::path_field(&rows, x, y);
+                assert!(
+                    d.abs() < 1e-15 && (gx - nx).abs() < 1e-9 && (gy - ny).abs() < 1e-9,
+                    "({x}, {y}): {d} ({gx}, {gy})"
+                );
+            }
+        }
+    }
+}

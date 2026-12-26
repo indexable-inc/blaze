@@ -49,7 +49,15 @@ mod tests {
     #[test]
     fn comparison_borrows_both_temporaries_once_in_order() {
         let mut count = 0;
-        assert({ count += 1; count } < { count += 1; count });
+        assert(
+            {
+                count += 1;
+                count
+            } < {
+                count += 1;
+                count
+            },
+        );
         assert(count == 2);
     }
 

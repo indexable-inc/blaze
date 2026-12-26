@@ -12,14 +12,14 @@
 
 use blaze_sim::{Broke, Config, Context, Tape};
 
-use blaze_runtime::test::{control_case, root, world};
+use crate::{Exchange, Finished, Http, HttpError, HttpKind, Method, Plant, Request, Response, Wire};
 use blaze_int::Int;
-use blaze_url::Url;
-use blaze_stop::Stopped;
-use blaze_runtime::{Cx, mem::Bytes};
-use blaze_trust_roots::Roots;
 use blaze_net::{Addr, Conn, HostPort, Listener};
-use crate::{Plant, Exchange, Finished, Http, HttpError, HttpKind, Method, Request, Response, Wire};
+use blaze_runtime::test::{control_case, root, world};
+use blaze_runtime::{Cx, mem::Bytes};
+use blaze_stop::Stopped;
+use blaze_trust_roots::Roots;
+use blaze_url::Url;
 
 /// The two origins' addresses.
 const AT: [&str; 2] = ["127.0.0.1:8001", "127.0.0.2:8002"];
@@ -117,7 +117,11 @@ fn read_request(cx: &Cx, conn: &Conn) -> Result<(Method, String, Vec<u8>), Broke
             let head = std::str::from_utf8(&bytes[..head_end]).harness()?;
             let length = head
                 .lines()
-                .find_map(|line| line.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("content-length")).map(|(_, value)| value.trim()))
+                .find_map(|line| {
+                    line.split_once(':')
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .map(|(_, value)| value.trim())
+                })
                 .map_or(Ok(0), str::parse::<usize>)
                 .harness()?;
             let body = &bytes[head_end + 4..];
@@ -130,7 +134,8 @@ fn read_request(cx: &Cx, conn: &Conn) -> Result<(Method, String, Vec<u8>), Broke
                     Some("DELETE") => Method::Delete,
                     other => return Err(Broke::Harness(format!("a request's method {other:?}"))),
                 };
-                let target = line.next().ok_or_else(|| Broke::Harness("a request with no target".to_owned()))?.to_owned();
+                let target =
+                    line.next().ok_or_else(|| Broke::Harness("a request with no target".to_owned()))?.to_owned();
                 return Ok((method, target, body[..length].to_vec()));
             }
         }
@@ -251,7 +256,14 @@ fn asked(
 }
 
 /// The plan's asks, with a listener at each origin.
-fn asks(plan: &Plan, cx: &Cx, fake: &Http, real: &Http, first: &mut Listener, second: &mut Listener) -> Result<(), Broke> {
+fn asks(
+    plan: &Plan,
+    cx: &Cx,
+    fake: &Http,
+    real: &Http,
+    first: &mut Listener,
+    second: &mut Listener,
+) -> Result<(), Broke> {
     for (at, ask) in plan.asks.iter().enumerate() {
         let listener = if ask.origin == 0 { &mut *first } else { &mut *second };
         asked(plan, cx, fake, real, listener, at, ask)?;
@@ -317,7 +329,10 @@ fn the_oracle_catches_an_only_that_is_ignored() {
 fn over_a_net_refuses_https_naming_what_is_missing() {
     let io = world(1, Plant::None);
     let cx = root(&io);
-    let (net, clock) = (blaze_net::Net::need(&io).expect("the simulation has a net"), blaze_clock::Clock::need(&io).expect("and a clock"));
+    let (net, clock) = (
+        blaze_net::Net::need(&io).expect("the simulation has a net"),
+        blaze_clock::Clock::need(&io).expect("and a clock"),
+    );
     let http = Http::over(&net, &clock, &Roots::none(), WIRE);
     let url = Url::parse("https://127.0.0.1/secure").expect("a test's URL");
     let error = http.request(&cx, &Request::get(&url), &mut cx.bytes()).expect_err("https is refused");

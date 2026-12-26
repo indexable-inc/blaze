@@ -18,8 +18,8 @@ use core::{
 use std::{sync::Arc, vec::Vec};
 
 use crate::{
-    flat::FlatTree, Direction, FlatTreeBuilder, Language, NodeOrToken, SyntaxKind, TextRange,
-    TextSize, TokenAtOffset, WalkEvent,
+    Direction, FlatTreeBuilder, Language, NodeOrToken, SyntaxKind, TextRange, TextSize, TokenAtOffset, WalkEvent,
+    flat::FlatTree,
 };
 
 /// Where an element is in a file's tree: its number `at` in the file's tree when `part` is
@@ -132,12 +132,7 @@ pub type Element<'t, L> = NodeOrToken<Node<'t, L>, Token<'t, L>>;
 // Nodes and tokens share file-relative identity and navigation. Only nodes can have children.
 impl<'t, L: Language> Node<'t, L> {
     #[inline]
-    pub(crate) fn new(
-        file: &'t Arc<FlatTree>,
-        tree: &'t FlatTree,
-        part: u32,
-        at: u32,
-    ) -> Node<'t, L> {
+    pub(crate) fn new(file: &'t Arc<FlatTree>, tree: &'t FlatTree, part: u32, at: u32) -> Node<'t, L> {
         Node { file, tree, part, at, _l: PhantomData }
     }
 
@@ -216,10 +211,7 @@ impl<'t, L: Language> Node<'t, L> {
     }
 
     #[inline]
-    pub fn siblings_with_tokens(
-        self,
-        direction: Direction,
-    ) -> impl Iterator<Item = Element<'t, L>> {
+    pub fn siblings_with_tokens(self, direction: Direction) -> impl Iterator<Item = Element<'t, L>> {
         Element::from(self).siblings_with_tokens(direction)
     }
 }
@@ -329,10 +321,7 @@ impl<'t, L: Language> Token<'t, L> {
     }
 
     #[inline]
-    pub fn siblings_with_tokens(
-        self,
-        direction: Direction,
-    ) -> impl Iterator<Item = Element<'t, L>> {
+    pub fn siblings_with_tokens(self, direction: Direction) -> impl Iterator<Item = Element<'t, L>> {
         Element::from(self).siblings_with_tokens(direction)
     }
 }
@@ -431,8 +420,7 @@ impl<'t, L: Language> Node<'t, L> {
     pub fn last_child(self) -> Option<Node<'t, L>> {
         let (place, at) = self.inner();
         let tree = place.tree;
-        tree.node_at_or_before(tree.last_child_or_token(at))
-            .map(|it| place.node(it))
+        tree.node_at_or_before(tree.last_child_or_token(at)).map(|it| place.node(it))
     }
 
     #[inline]
@@ -456,8 +444,7 @@ impl<'t, L: Language> Node<'t, L> {
     pub fn prev_sibling(self) -> Option<Node<'t, L>> {
         let place = self.place();
         let tree = place.tree;
-        tree.node_at_or_before(tree.prev_sibling_or_token(self.at))
-            .map(|it| place.node(it))
+        tree.node_at_or_before(tree.prev_sibling_or_token(self.at)).map(|it| place.node(it))
     }
 
     pub fn first_token(self) -> Option<Token<'t, L>> {
@@ -546,8 +533,7 @@ impl<'t, L: Language> Node<'t, L> {
     pub fn child_token(self, kind: L::Kind) -> Option<Token<'t, L>> {
         let (place, at) = self.inner();
         let (tree, kind) = (place.tree, L::kind_to_raw(kind));
-        let token =
-            tree.children_with_tokens(at).find(|&it| tree.is_token(it) && tree.kind(it) == kind)?;
+        let token = tree.children_with_tokens(at).find(|&it| tree.is_token(it) && tree.kind(it) == kind)?;
         Some(place.token(token))
     }
 
@@ -571,11 +557,7 @@ impl<'t, L: Language> Node<'t, L> {
     /// The deepest element holding `range`, or this node for an outside range.
     pub fn covering_element(self, range: TextRange) -> Element<'t, L> {
         let start: Element<'t, L> = NodeOrToken::Node(self);
-        start.covering(
-            range,
-            |it| it.text_range(),
-            |node, range| node.child_or_token_at_range(range),
-        )
+        start.covering(range, |it| it.text_range(), |node, range| node.child_or_token_at_range(range))
     }
 
     /// The child or token holding `range`, found by binary search.
@@ -591,19 +573,17 @@ impl<'t, L: Language> Node<'t, L> {
     /// misses an empty range, also search the other subtrees touching that offset.
     pub fn descendant_at_range(self, range: TextRange, kind: L::Kind) -> Option<Node<'t, L>> {
         if range.is_empty() {
-            return iter::successors(Some(self), |it| {
-                it.child_or_token_at_range(range)?.into_node()
-            })
-            .find(|it| it.text_range() == range && it.kind() == kind)
-            .or_else(|| {
-                WalkEvent::find_empty(
-                    self.preorder(),
-                    range,
-                    Preorder::skip_subtree,
-                    |node| node.text_range(),
-                    |node| node.kind() == kind,
-                )
-            });
+            return iter::successors(Some(self), |it| it.child_or_token_at_range(range)?.into_node())
+                .find(|it| it.text_range() == range && it.kind() == kind)
+                .or_else(|| {
+                    WalkEvent::find_empty(
+                        self.preorder(),
+                        range,
+                        Preorder::skip_subtree,
+                        |node| node.text_range(),
+                        |node| node.kind() == kind,
+                    )
+                });
         }
         let raw = L::kind_to_raw(kind);
         let (place, at) = self.inner();
@@ -641,11 +621,7 @@ impl<'t, L: Language> Node<'t, L> {
         self.subtree_without_in(elided, Some(L::kind_to_raw(placeholder)))
     }
 
-    fn subtree_without_in(
-        self,
-        elided: &[Node<'t, L>],
-        placeholder: Option<SyntaxKind>,
-    ) -> FlatTree {
+    fn subtree_without_in(self, elided: &[Node<'t, L>], placeholder: Option<SyntaxKind>) -> FlatTree {
         if elided.is_empty() {
             return self.subtree();
         }

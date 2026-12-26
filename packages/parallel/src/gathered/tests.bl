@@ -46,8 +46,12 @@ enum GatherBroken {
 impl fmt::Display for GatherBroken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            GatherBroken::Order { workers } => write!(f, "on {workers} workers the merge saw the items in another order"),
-            GatherBroken::Count { workers, got, want } => write!(f, "on {workers} workers the count gathered {got}, not {want}"),
+            GatherBroken::Order { workers } => {
+                write!(f, "on {workers} workers the merge saw the items in another order")
+            }
+            GatherBroken::Count { workers, got, want } => {
+                write!(f, "on {workers} workers the count gathered {got}, not {want}")
+            }
         }
     }
 }
@@ -63,18 +67,34 @@ blaze_sim::plants! {
 }
 
 /// One placement of `items` on a tape-drawn number of workers, gathered.
-fn place(tape: &Tape, items: &[(u8, u16)], plant: GatherPlant) -> Result<(u32, StdVec<(u8, u16)>, u64), Broken<GatherBroken>> {
+fn place(
+    tape: &Tape,
+    items: &[(u8, u16)],
+    plant: GatherPlant,
+) -> Result<(u32, StdVec<(u8, u16)>, u64), Broken<GatherBroken>> {
     let workers_count = 1 + u32::try_from(tape.below(u64::from(MOST_WORKERS), "workers")).unwrap_or(0);
-    let setup = WorkersSetup { limits: Limits { most_workers: workers_count, callers: 1, most_slots: 4 }, seed: None, models: 0 };
-    let refused = |error: blaze_runtime::workers::WorkersError| Broken::Harness(format!("the stand-in's workers: {error}"));
+    let setup = WorkersSetup {
+        limits: Limits { most_workers: workers_count, callers: 1, most_slots: 4 },
+        seed: None,
+        models: 0,
+    };
+    let refused =
+        |error: blaze_runtime::workers::WorkersError| Broken::Harness(format!("the stand-in's workers: {error}"));
     let mut opts = WorkersOpts::new(setup).map_err(refused)?;
     let alloc = blaze_own::testing::heap().shared();
     let mut bags = Gathered::<Bag>::planted(
         &mut opts,
-        SlotOpts { name: "test.gathered.bags", alloc, make: |_: WorkerId, _alloc: Alloc<'_>| Bag { items: [(0, 0); MOST_ITEMS], len: 0 } },
+        SlotOpts {
+            name: "test.gathered.bags",
+            alloc,
+            make: |_: WorkerId, _alloc: Alloc<'_>| Bag { items: [(0, 0); MOST_ITEMS], len: 0 },
+        },
         plant,
     );
-    let mut counts = Gathered::<u64>::register(&mut opts, SlotOpts { name: "test.gathered.count", alloc, make: |_: WorkerId, _alloc: Alloc<'_>| 0u64 });
+    let mut counts = Gathered::<u64>::register(
+        &mut opts,
+        SlotOpts { name: "test.gathered.count", alloc, make: |_: WorkerId, _alloc: Alloc<'_>| 0u64 },
+    );
     let workers: Workers = Workers::new(opts).map_err(refused)?;
     // The interleaving: the order the items are found, drawn.
     // alloc: the test's order.
@@ -113,7 +133,9 @@ fn gathered(tape: &Tape, plant: GatherPlant) -> Result<(), Broken<GatherBroken>>
     let count = 1 + tape.index(MOST_ITEMS, "items");
     // alloc: the test's items.
     let items: StdVec<(u8, u16)> = (0..count)
-        .map(|_| (u8::try_from(tape.below(4, "key")).unwrap_or(0), u16::try_from(tape.below(1_000, "value")).unwrap_or(0)))
+        .map(|_| {
+            (u8::try_from(tape.below(4, "key")).unwrap_or(0), u16::try_from(tape.below(1_000, "value")).unwrap_or(0))
+        })
         .collect();
     let mut want = items.clone(); // clone: the oracle's reference
     want.sort_unstable();

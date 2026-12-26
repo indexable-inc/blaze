@@ -64,72 +64,32 @@ pub(crate) struct Matches {
 }
 
 impl Options {
-    fn push(
-        &mut self,
-        short: &'static str,
-        long: &'static str,
-        desc: &str,
-        hint: &str,
-        hasarg: HasArg,
-        occur: Occur,
-    ) {
-        self.opts.push(Opt {
-            short,
-            long,
-            hint: hint.to_owned(),
-            desc: desc.to_owned(),
-            hasarg,
-            occur,
-        });
+    fn push(&mut self, short: &'static str, long: &'static str, desc: &str, hint: &str, hasarg: HasArg, occur: Occur) {
+        self.opts.push(Opt { short, long, hint: hint.to_owned(), desc: desc.to_owned(), hasarg, occur });
     }
 
-    pub(crate) fn optflag(
-        &mut self,
-        short: &'static str,
-        long: &'static str,
-        desc: &str,
-    ) -> &mut Options {
+    pub(crate) fn optflag(&mut self, short: &'static str, long: &'static str, desc: &str) -> &mut Options {
         self.push(short, long, desc, "", HasArg::No, Occur::Optional);
         self
     }
 
-    pub(crate) fn optopt(
-        &mut self,
-        short: &'static str,
-        long: &'static str,
-        desc: &str,
-        hint: &str,
-    ) -> &mut Self {
+    pub(crate) fn optopt(&mut self, short: &'static str, long: &'static str, desc: &str, hint: &str) -> &mut Self {
         self.push(short, long, desc, hint, HasArg::Yes, Occur::Optional);
         self
     }
 
-    pub(crate) fn optmulti(
-        &mut self,
-        short: &'static str,
-        long: &'static str,
-        desc: &str,
-        hint: &str,
-    ) -> &mut Self {
+    pub(crate) fn optmulti(&mut self, short: &'static str, long: &'static str, desc: &str, hint: &str) -> &mut Self {
         self.push(short, long, desc, hint, HasArg::Yes, Occur::Multi);
         self
     }
 
-    pub(crate) fn optflagopt(
-        &mut self,
-        short: &'static str,
-        long: &'static str,
-        desc: &str,
-        hint: &str,
-    ) -> &mut Self {
+    pub(crate) fn optflagopt(&mut self, short: &'static str, long: &'static str, desc: &str, hint: &str) -> &mut Self {
         self.push(short, long, desc, hint, HasArg::Maybe, Occur::Optional);
         self
     }
 
     fn find(&self, name: &str) -> Option<usize> {
-        self.opts
-            .iter()
-            .position(|o| o.long == name || (name.chars().count() == 1 && o.short == name))
+        self.opts.iter().position(|o| o.long == name || (name.chars().count() == 1 && o.short == name))
     }
 
     pub(crate) fn parse<I, S>(&self, args: I) -> Result<Matches, Fail>
@@ -161,10 +121,8 @@ impl Options {
                 let mut shorts = arg.strip_prefix('-').unwrap_or(&arg).chars();
                 while let Some(c) = shorts.next() {
                     let name = c.to_string();
-                    let takes_arg = self
-                        .find(&name)
-                        .and_then(|id| self.opts.get(id))
-                        .is_some_and(|opt| opt.hasarg != HasArg::No);
+                    let takes_arg =
+                        self.find(&name).and_then(|id| self.opts.get(id)).is_some_and(|opt| opt.hasarg != HasArg::No);
                     if takes_arg && !shorts.as_str().is_empty() {
                         names.push((name, Some(shorts.as_str().to_owned()), false));
                         break;
@@ -184,9 +142,7 @@ impl Options {
                     (HasArg::No, None) => Val::Given,
                     (HasArg::Yes | HasArg::Maybe, Some(value)) => Val::Arg(value),
                     // GNU getopt doesn't take a separate value for an optional long option.
-                    (HasArg::Maybe, None) if was_long || args.peek().map_or(true, |n| is_opt(n)) => {
-                        Val::Given
-                    }
+                    (HasArg::Maybe, None) if was_long || args.peek().map_or(true, |n| is_opt(n)) => Val::Given,
                     (HasArg::Yes | HasArg::Maybe, None) => {
                         // In particular, never consume --check as a config path.
                         // A path beginning with '-' can use --config-path=PATH.
@@ -202,11 +158,7 @@ impl Options {
                 }
             }
         }
-        Ok(Matches {
-            names: self.opts.iter().map(|o| (o.short, o.long)).collect(),
-            vals,
-            free,
-        })
+        Ok(Matches { names: self.opts.iter().map(|o| (o.short, o.long)).collect(), vals, free })
     }
 
     pub(crate) fn usage(&self, brief: &str) -> String {

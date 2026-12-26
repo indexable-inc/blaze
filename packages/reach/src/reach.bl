@@ -349,7 +349,9 @@ const fn unseen(shape: Shape) -> &'static str {
     match shape {
         Shape::Pointer => ", a raw pointer, which reflection does not see through",
         Shape::Dyn => ", whose hidden type reflection does not see",
-        Shape::Leaf | Shape::Parts | Shape::Elements | Shape::Borrow | Shape::Unseen => ", which reflection does not see into (a union, a closure or a foreign type)",
+        Shape::Leaf | Shape::Parts | Shape::Elements | Shape::Borrow | Shape::Unseen => {
+            ", which reflection does not see into (a union, a closure or a foreign type)"
+        }
     }
 }
 
@@ -544,14 +546,7 @@ fn leads_back(outer: &Walk, at: usize, start: TypeId) -> Option<Reason> {
 /// is behind, and the path from its pointee back to `start` (the entry `end` of `back`), or
 /// to the type on it that is not seen into (`hidden`).
 #[rustc_comptime]
-fn cycle(
-    outer: &Walk,
-    at: usize,
-    back: &Walk,
-    end: usize,
-    start: TypeId,
-    hidden: Option<Shape>,
-) -> Reason {
+fn cycle(outer: &Walk, at: usize, back: &Walk, end: usize, start: TypeId, hidden: Option<Shape>) -> Reason {
     let pointer = outer.nodes[at];
     let mut out = Reason::new();
     if !outer.push_path(&mut out, at, false) {

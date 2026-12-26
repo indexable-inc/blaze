@@ -5,26 +5,29 @@ mod crash;
 mod dirs;
 mod durable;
 mod effects;
+mod explicit;
 mod home;
 mod inflight;
+mod inline_files;
 mod journal;
 mod looks;
 mod narrowing;
 mod native_root;
 mod paths;
+mod quota;
 mod read_at;
 mod read_sized;
 mod syncs;
+mod upgrades;
 mod walk;
 mod writers;
-mod explicit;
-mod inline_files;
-mod quota;
-mod upgrades;
 
-use blaze_runtime::{Plant, test::{CONTROL_SEEDS, control_case, root, world}};
-use blaze_path::Path;
 use crate::{test::write_synced, test_path as path};
+use blaze_path::Path;
+use blaze_runtime::{
+    Plant,
+    test::{CONTROL_SEEDS, control_case, root, world},
+};
 
 blaze_sim::trace_failures!();
 

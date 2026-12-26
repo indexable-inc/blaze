@@ -95,19 +95,22 @@ pub fn build(w: WorldRef<'_>) {
         .set(Action { name: ScriptString::from("pal:focus") })
         .add(NoScroller::id())
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(line_row) });
-    palette_field
-        .child("text")
-        .set(FixedSize { h: true, v: false })
-        .set(TextStyle { size: size_body, line: line_row, role: 0, bold: 0, ..TextStyle::default() });
-    palette_field
-        .child("hint_at")
-        .child("hint")
-        .set(TextStyle { size: size_body, line: line_row, role: 0, bold: 0, ..TextStyle::default() });
+    palette_field.child("text").set(FixedSize { h: true, v: false }).set(TextStyle {
+        size: size_body,
+        line: line_row,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
+    palette_field.child("hint_at").child("hint").set(TextStyle {
+        size: size_body,
+        line: line_row,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
-    let palette = w
-        .prefab("hn::Palette")
-        .is_a(scrim)
-        .set(Padding { l: 0.0, r: 0.0, t: palette_top, b: 0.0 });
+    let palette = w.prefab("hn::Palette").is_a(scrim).set(Padding { l: 0.0, r: 0.0, t: palette_top, b: 0.0 });
     let pal_card = palette
         .child("card")
         .is_a(overlay_card)
@@ -143,22 +146,28 @@ pub fn build(w: WorldRef<'_>) {
         .child("glyph")
         .is_a(w.lookup("ui::Symbol"))
         .set(Size { w: Sizing::fixed(icon_box), h: Sizing::fixed(icon_box) });
-    pal_row
-        .child("name")
-        .is_a(w.lookup("ui::Words"))
-        .is_a(w.lookup("Ink"))
-        .set(TextStyle { size: size_body, line: 16.0, role: 0, bold: 0, ..TextStyle::default() });
+    pal_row.child("name").is_a(w.lookup("ui::Words")).is_a(w.lookup("Ink")).set(TextStyle {
+        size: size_body,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     pal_row.child("spacer").is_a(w.lookup("ui::Spacer"));
-    pal_row
-        .child("hint")
-        .is_a(w.lookup("ui::Words"))
-        .is_a(w.lookup("Faint"))
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, ..TextStyle::default() });
+    pal_row.child("hint").is_a(w.lookup("ui::Words")).is_a(w.lookup("Faint")).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
-    let chat_library = w
-        .prefab("hn::ChatLibrary")
-        .is_a(scrim)
-        .set(Padding { l: library_pad, r: library_pad, t: palette_top, b: library_pad });
+    let chat_library = w.prefab("hn::ChatLibrary").is_a(scrim).set(Padding {
+        l: library_pad,
+        r: library_pad,
+        t: palette_top,
+        b: library_pad,
+    });
     let lib_card = chat_library
         .child("card")
         .is_a(overlay_card)
@@ -177,7 +186,13 @@ pub fn build(w: WorldRef<'_>) {
     let lib_query = lib_card
         .child("query")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: library_row_pad, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: library_row_pad,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(library_query_h) })
         .set(Padding { l: library_preview_pad, r: library_preview_pad, t: 0.0, b: 0.0 });
     lib_query
@@ -199,10 +214,7 @@ pub fn build(w: WorldRef<'_>) {
         .child("body")
         .is_a(w.lookup("ui::Row"))
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing::GROW,
-            h: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: library_body_h },
-        });
+        .set(Size { w: Sizing::GROW, h: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: library_body_h } });
     let lib_results = lib_body
         .child("results")
         .is_a(w.lookup("ui::Scroll"))
@@ -212,10 +224,13 @@ pub fn build(w: WorldRef<'_>) {
             h: Sizing::GROW,
         })
         .set(Padding { l: library_pad, r: library_pad, t: library_pad, b: library_pad });
-    lib_results
-        .child("items")
-        .is_a(w.lookup("ui::Column"))
-        .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Stretch, justify: Justify::Start, wrap: false });
+    lib_results.child("items").is_a(w.lookup("ui::Column")).set(Flex {
+        axis: FlexAxis::Column,
+        gap: 0.0,
+        align: Align::Stretch,
+        justify: Justify::Start,
+        wrap: false,
+    });
     lib_results
         .child("empty")
         .is_a(w.lookup("ui::Words"))
@@ -233,17 +248,28 @@ pub fn build(w: WorldRef<'_>) {
         .child("content")
         .is_a(w.lookup("ui::Column"))
         .set(Padding { l: library_preview_pad, r: library_preview_pad, t: library_preview_pad, b: library_preview_pad })
-        .set(Flex { axis: FlexAxis::Column, gap: library_preview_gap, align: Align::Stretch, justify: Justify::Start, wrap: false });
-    lib_content
-        .child("source")
-        .is_a(w.lookup("ui::Line"))
-        .is_a(w.lookup("Faint"))
-        .set(TextStyle { size: size_caption, line: line_chrome, role: 0, bold: 0, ..TextStyle::default() });
-    lib_content
-        .child("title")
-        .is_a(w.lookup("ui::Words"))
-        .is_a(w.lookup("Strong"))
-        .set(TextStyle { size: size_body, line: line_row, role: 0, bold: 1, weight: weight_label, ..TextStyle::default() });
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: library_preview_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
+        });
+    lib_content.child("source").is_a(w.lookup("ui::Line")).is_a(w.lookup("Faint")).set(TextStyle {
+        size: size_caption,
+        line: line_chrome,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
+    lib_content.child("title").is_a(w.lookup("ui::Words")).is_a(w.lookup("Strong")).set(TextStyle {
+        size: size_body,
+        line: line_row,
+        role: 0,
+        bold: 1,
+        weight: weight_label,
+        ..TextStyle::default()
+    });
     lib_content
         .child("identity")
         .is_a(w.lookup("ui::Line"))
@@ -257,14 +283,22 @@ pub fn build(w: WorldRef<'_>) {
     let lib_footer = lib_card
         .child("footer")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: library_row_pad, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: library_row_pad,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Padding { l: library_preview_pad, r: library_preview_pad, t: 0.0, b: 0.0 })
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(library_footer_h) });
-    lib_footer
-        .child("status")
-        .is_a(w.lookup("ui::Lead"))
-        .is_a(w.lookup("Faint"))
-        .set(TextStyle { size: size_caption, line: line_chrome, role: 0, bold: 0, ..TextStyle::default() });
+    lib_footer.child("status").is_a(w.lookup("ui::Lead")).is_a(w.lookup("Faint")).set(TextStyle {
+        size: size_caption,
+        line: line_chrome,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     lib_footer.child("spacer").is_a(w.lookup("ui::Spacer"));
     lib_footer
         .child("keys")
@@ -281,7 +315,13 @@ pub fn build(w: WorldRef<'_>) {
         .set(tone_clear)
         .set(Shape { radius: radius_control, n: 4.0, border: 0.0, feather: 0.0 })
         .set(hover_of(tone_hover, 0.0, -1.0))
-        .set(Flex { axis: FlexAxis::Row, gap: library_row_pad, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: library_row_pad,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(library_row_h) })
         .set(Padding { l: library_row_pad, r: library_row_pad, t: 0.0, b: 0.0 });
     lib_row
@@ -292,7 +332,13 @@ pub fn build(w: WorldRef<'_>) {
     let lib_words = lib_row
         .child("words")
         .is_a(w.lookup("ui::Column"))
-        .set(Flex { axis: FlexAxis::Column, gap: library_row_gap, align: Align::Stretch, justify: Justify::Center, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: library_row_gap,
+            align: Align::Stretch,
+            justify: Justify::Center,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
     lib_words
         .child("name")
@@ -312,11 +358,8 @@ pub fn build(w: WorldRef<'_>) {
         .is_a(scrim)
         .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Padding { l: 0.0, r: 0.0, t: 0.0, b: picker_rise });
-    let pick_card = picker
-        .child("card")
-        .is_a(overlay_card)
-        .set(tone_card)
-        .set(Size { w: Sizing::fixed(picker_w), h: Sizing::FIT });
+    let pick_card =
+        picker.child("card").is_a(overlay_card).set(tone_card).set(Size { w: Sizing::fixed(picker_w), h: Sizing::FIT });
     let pick_head = pick_card
         .child("head")
         .is_a(w.lookup("ui::Row"))
@@ -346,11 +389,12 @@ pub fn build(w: WorldRef<'_>) {
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(picker_row_h) })
         .set(Padding { l: 10.0, r: 8.0, t: 0.0, b: 0.0 });
 
-    w.prefab("hn::PickPill")
-        .is_a(w.lookup("ui::Node"))
-        .add(Background::id())
-        .set(tone_selection)
-        .set(Shape { radius: radius_control, n: 4.0, border: 0.0, feather: 0.0 });
+    w.prefab("hn::PickPill").is_a(w.lookup("ui::Node")).add(Background::id()).set(tone_selection).set(Shape {
+        radius: radius_control,
+        n: 4.0,
+        border: 0.0,
+        feather: 0.0,
+    });
 
     let keycap = w
         .prefab("hn::Keycap")
@@ -363,9 +407,12 @@ pub fn build(w: WorldRef<'_>) {
             h: Sizing::fixed(keycap_h),
         })
         .set(Padding { l: keycap_pad, r: keycap_pad, t: 0.0, b: 0.0 });
-    keycap
-        .child("label")
-        .is_a(w.lookup("ui::Line"))
-        .is_a(w.lookup("Muted"))
-        .set(TextStyle { size: size_keycap, line: line_keycap, role: 0, bold: 0, weight: weight_row, ..TextStyle::default() });
+    keycap.child("label").is_a(w.lookup("ui::Line")).is_a(w.lookup("Muted")).set(TextStyle {
+        size: size_keycap,
+        line: line_keycap,
+        role: 0,
+        bold: 0,
+        weight: weight_row,
+        ..TextStyle::default()
+    });
 }

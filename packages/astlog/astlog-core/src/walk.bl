@@ -79,10 +79,7 @@ pub(crate) fn open_regular(path: &Path, write: bool) -> io::Result<(fs::File, fs
         } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
             0o4000 | 0o100000
         } else {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "no verified nonblocking open flags",
-            ));
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "no verified nonblocking open flags"));
         };
         options.custom_flags(flags);
     }
@@ -134,7 +131,9 @@ impl Budget {
     }
 
     pub fn entry(&mut self, path: &Path) -> Result<(), SourceError> {
-        self.paths = self.paths.checked_sub(128 + path.as_os_str().len())
+        self.paths = self
+            .paths
+            .checked_sub(128 + path.as_os_str().len())
             .ok_or_else(|| walk_error(path, io::Error::new(io::ErrorKind::Other, "path budget exceeded")))?;
         Ok(())
     }
@@ -186,9 +185,9 @@ pub(crate) fn files(root: &Path, out: &mut Vec<PathBuf>, budget: &mut Budget) ->
             }
             let is_dir = kind.is_dir();
             let entry_absolute = absolute.join(&name);
-            if excluded(&layers, &entry_absolute, is_dir, &mut budget.steps)
-                .ok_or_else(|| walk_error(&entry_absolute, io::Error::new(io::ErrorKind::Other, "glob work limit exceeded")))?
-            {
+            if excluded(&layers, &entry_absolute, is_dir, &mut budget.steps).ok_or_else(|| {
+                walk_error(&entry_absolute, io::Error::new(io::ErrorKind::Other, "glob work limit exceeded"))
+            })? {
                 continue;
             }
             if is_dir {
@@ -264,7 +263,10 @@ impl Layer {
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_symlink() => return Ok(None),
             Ok(meta) if !meta.is_file() => {
-                return Err(walk_error(&path, io::Error::new(io::ErrorKind::Other, "expected a regular .gitignore file")));
+                return Err(walk_error(
+                    &path,
+                    io::Error::new(io::ErrorKind::Other, "expected a regular .gitignore file"),
+                ));
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -273,7 +275,9 @@ impl Layer {
         let (text, _) = read_regular(&path, budget.ignore).map_err(|source| walk_error(&path, source))?;
         budget.ignore -= text.len();
         let lines = text.iter().filter(|&&c| c == b'\n').count();
-        budget.ignore = budget.ignore.checked_sub(lines * 32)
+        budget.ignore = budget
+            .ignore
+            .checked_sub(lines * 32)
             .ok_or_else(|| walk_error(&path, io::Error::new(io::ErrorKind::Other, "ignore pattern budget exceeded")))?;
         let patterns = text.split(|&c| c == b'\n').filter_map(Pattern::parse).collect();
         Ok(Some(Self { base: dir.to_path_buf(), patterns }))
@@ -387,8 +391,7 @@ fn glob(pattern: &[u8], text: &[u8], steps: &mut usize) -> Option<bool> {
         }
         let Some((resume, at)) = directories else { return Some(false) };
         *steps = steps.checked_sub(text.len().saturating_sub(at))?;
-        let Some(slash) = text.get(at..).and_then(|rest| rest.iter().position(|&c| c == b'/'))
-        else {
+        let Some(slash) = text.get(at..).and_then(|rest| rest.iter().position(|&c| c == b'/')) else {
             return Some(false);
         };
         p = resume;

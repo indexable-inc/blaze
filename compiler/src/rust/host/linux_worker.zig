@@ -14,6 +14,8 @@ const ArrayList = std.ArrayList;
 const fmt = std.fmt;
 const heap = std.heap;
 const mem = std.mem;
+const fs = std.fs;
+const testing = std.testing;
 const Z = [:0]const u8;
 const Fd = linux.fd_t;
 
@@ -38,7 +40,14 @@ pub const Status = enum(u8) {
     file_size = 79,
 };
 
-pub const Limits = struct { cpu: u64, file: u64, wall: u64, all: u64, memory: u64 };
+pub const Limits = struct {
+    cpu: u64,
+    file: u64,
+    wall: u64,
+    all: u64,
+    memory: u64,
+    processes: u64 = linux_tree.most,
+};
 
 /// Only a script with tools reads these: libsodium aborts without them.
 pub const random = [_]rules.Grant{
@@ -59,6 +68,8 @@ pub const Job = struct {
     copied: u64 = 0,
     /// The pinned C compiler rather than a guest that called for it.
     tool: bool = false,
+    /// Optional file inside the tool cache opened read-only as standard input.
+    stdin: ?Z = null,
     /// Where requests to the driver lie, which works for the guest meanwhile.
     ask: ?Z = null,
     start: union(enum) {
@@ -97,15 +108,16 @@ const loader = if (builtin.cpu.arch == .x86_64) "/lib64/ld-linux-x86-64.so.2" el
 /// also run a file that the guest may only read.
 const libraries = [_]S{ "libc.so.6", "libm.so.6", "libgcc_s.so.1", "libpthread.so.0", "libdl.so.2", "librt.so.1" };
 
-fn parse(a: A, args: []const Z) !Job {
+pub fn parse(a: A, args: []const Z) !Job {
     if (args.len < 5) return error.HostArguments;
     if (!rules.supported()) return error.GapLandlock;
-    var numbers: [5]u64 = undefined;
+    var numbers: [6]u64 = undefined;
     var it = mem.splitScalar(u8, args[1], ',');
     for (&numbers) |*n| {
         n.* = fmt.parseInt(u64, it.next() orelse return error.HostArguments, 10) catch return error.HostArguments;
     }
     if (it.next() != null) return error.HostArguments;
+    if (numbers[5] == 0 or numbers[5] > linux_tree.max) return error.HostArguments;
     const image, const source, const out = args[2..5].*;
     var grants: ArrayList(rules.Grant) = .empty;
     var env: ArrayList(?[*:0]const u8) = .empty;
@@ -117,6 +129,7 @@ fn parse(a: A, args: []const Z) !Job {
             .wall = numbers[2],
             .all = numbers[3],
             .memory = numbers[4],
+            .processes = numbers[5],
         },
         .grants = undefined,
         .known = undefined,
@@ -140,10 +153,17 @@ fn parse(a: A, args: []const Z) !Job {
     if (rest.len > 2 and is(rest[0], "+tool")) {
         job.tool = true;
         job.forks = true;
+        const store = rest[1];
         job.cwd = rest[2];
-        try known.appendSlice(a, &.{ rest[1], image });
-        try grants.append(a, .{ .path = rest[1], .rights = own, .required = true });
+        try known.appendSlice(a, &.{ store, image });
+        try grants.append(a, .{ .path = store, .rights = own, .required = true });
         rest = rest[3..];
+        if (rest.len > 0 and is(rest[0], "+stdin")) {
+            if (rest.len < 2 or !insideStore(store, rest[1])) return error.HostArguments;
+            job.stdin = rest[1];
+            rest = rest[2..];
+        }
+        if (rest.len > 0 and rest[0].len > 0 and rest[0][0] == '+') return error.HostArguments;
     } else if (rest.len > 0 and is(rest[0], "+exec")) {
         rest = rest[1..];
         if (rest.len > 1 and is(rest[0], "+library")) {
@@ -174,8 +194,20 @@ fn parse(a: A, args: []const Z) !Job {
                 },
             });
             rest = rest[3..];
+            // Immutable build-dependency directories whose programs a script with tools may start.
+            while (rest.len != 0 and is(rest[0], "+exec-read")) {
+                if (rest.len < 2 or rest[1].len < 2 or rest[1][0] != '/') return error.HostArguments;
+                try grants.append(a, .{ .path = rest[1], .rights = runs, .required = true });
+                try known.append(a, rest[1]);
+                rest = rest[2..];
+            }
         }
     } else return error.HostLibrary;
+    if (rest.len != 0 and (is(rest[0], "+exec") or is(rest[0], "+tools") or is(rest[0], "+library") or
+        is(rest[0], "+exec-read")))
+    {
+        return error.HostArguments;
+    }
     try grants.append(a, .{ .path = out, .rights = own, .required = true });
     // A script knows by name what it may read, as a `build-reads` path or the directory of a dependency, so the
     // directories above it are there for it: `realpath` asks of each whether it is a link.
@@ -183,13 +215,14 @@ fn parse(a: A, args: []const Z) !Job {
         try grants.append(a, .{ .path = rest[0], .rights = .read, .required = true });
         try known.append(a, rest[0]);
     }
+    if (rest.len != 0 and is(rest[0], "+exec-read")) return error.HostArguments;
     try grants.append(a, .{ .path = "/dev/null", .rights = .{ .read_file = true, .write_file = true } });
     if (job.forks) try grants.appendSlice(a, &random);
     // It is not there on a system whose programs are all static.
     if (try real(a, loader)) |path| {
         try grants.append(a, .{ .path = path, .rights = .{ .read_file = true, .execute = true } });
         try grants.append(a, .{ .path = "/etc/ld.so.cache", .rights = .{ .read_file = true } });
-        const beside = std.fs.path.dirname(path).?;
+        const beside = fs.path.dirname(path).?;
         const places = [_]S{
             beside,
             "/lib/" ++ @tagName(builtin.cpu.arch) ++ "-linux-gnu",
@@ -200,7 +233,7 @@ fn parse(a: A, args: []const Z) !Job {
         };
         for (libraries) |name| {
             for (places) |place| {
-                if (try real(a, try std.fs.path.joinZ(a, &.{ place, name }))) |file| {
+                if (try real(a, try fs.path.joinZ(a, &.{ place, name }))) |file| {
                     try grants.append(a, .{ .path = file, .rights = .{ .read_file = true } });
                 }
             }
@@ -233,6 +266,18 @@ fn parse(a: A, args: []const Z) !Job {
 
 fn is(word: S, option: S) bool {
     return mem.eql(u8, word, option);
+}
+
+fn insideStore(store: S, path: S) bool {
+    if (store.len == 0 or !mem.startsWith(u8, path, store) or path.len <= store.len or path[store.len] != '/') {
+        return false;
+    }
+    // Reject path traversal components so `+stdin` stays strictly inside the tool cache.
+    var parts = mem.splitScalar(u8, path[store.len + 1 ..], '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or mem.eql(u8, part, ".") or mem.eql(u8, part, "..")) return false;
+    }
+    return true;
 }
 
 /// The last value of a name counts.
@@ -274,6 +319,8 @@ fn stop(_: linux.SIG) callconv(.c) void {
 
 /// Nothing of the run is left when this returns.
 pub fn run(a: A, job: Job) !Status {
+    std.debug.assert(job.limits.processes > 0);
+    std.debug.assert(job.limits.processes <= linux_tree.max);
     const parent = linux.getppid();
     try room(job.limits.memory);
     const subreaper = 36;
@@ -292,7 +339,7 @@ pub fn run(a: A, job: Job) !Status {
     _ = linux.close(up[1]);
     _ = linux.close(down[0]);
     if (linux.errno(forked) != .SUCCESS) return error.HostBusy;
-    var tree: Tree = .of(a);
+    var tree: Tree = .of(a, @intCast(job.limits.processes));
     const pid: linux.pid_t = @intCast(forked);
     const listener = switch (answers.take(pid, up[0], down[1]) catch |err| {
         try tree.clear();
@@ -386,8 +433,13 @@ fn child(job: Job, program: []const rules.Filter, ends: answers.Ends) noreturn {
     }, [_]u64{ 0, job.limits.cpu + 1, job.limits.file, files }) |kind, most| {
         if (!ok(linux.setrlimit(kind, &.{ .cur = most, .max = most }))) fail(ends.tell, .preparation);
     }
-    const nothing = linux.open("/dev/null", .{ .CLOEXEC = true }, 0);
-    if (!ok(nothing) or !ok(linux.dup2(@intCast(nothing), 0))) fail(ends.tell, .preparation);
+    const input = linux.open(job.stdin orelse "/dev/null", .{ .CLOEXEC = true, .NOFOLLOW = job.stdin != null }, 0);
+    if (!ok(input)) fail(ends.tell, .preparation);
+    if (input != 0) {
+        if (!ok(linux.dup2(@intCast(input), 0))) fail(ends.tell, .preparation);
+    } else if (!ok(linux.fcntl(0, linux.F.SETFD, 0))) {
+        fail(ends.tell, .preparation);
+    }
     // The program itself gets none of the driver's files.
     if (!ok(linux.close_range(3, std.math.maxInt(Fd), .{ .UNSHARE = false, .CLOEXEC = true }))) {
         fail(ends.tell, .preparation);
@@ -415,6 +467,7 @@ fn now() u64 {
 /// Until the first process ended, or a limit is met. Never relies on what the guest controls.
 fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t) !Status {
     const l = job.limits;
+    std.debug.assert(s.tree.?.most == l.processes);
     const ended = linux.pidfd_open(pid, 0);
     if (linux.errno(ended) != .SUCCESS) return error.HostSupervisor;
     defer _ = linux.close(@intCast(ended));
@@ -445,7 +498,7 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
         if (time - looked < look_each) continue;
         looked = time;
         const sum = try s.tree.?.look();
-        if (sum.count > linux_tree.most) return .processes;
+        if (sum.count > l.processes) return .processes;
         if (sum.bytes > l.memory + sum.count * job.copied) return .memory;
         const cpu = @max(used, sum.ticks * (std.time.ns_per_s / 100));
         if (cpu / std.time.ns_per_s >= l.cpu) return .processor;
@@ -498,15 +551,228 @@ test {
 
 test "rust.host a script on Linux sees the directories above what it may read, as realpath asks of each" {
     if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
-    var arena = heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
+    const a = arena.allocator();
     const job = try parse(
-        arena.allocator(),
-        &.{ "worker", "1,1,1,1,1", "/x/image", "/ws/a", "/x/out", "+exec", "/ws/b/Cargo.toml", "/ws/b/src", "A=1" },
+        a,
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "/ws/b/Cargo.toml", "/ws/b/src", "A=1" },
     );
+    try testing.expectEqual(@as(u64, 16), job.limits.processes);
     for ([_]S{ "/ws/a", "/x/out", "/ws/b/Cargo.toml", "/ws/b/src" }) |path| {
         for (job.known) |known| {
             if (mem.eql(u8, known, path)) break;
         } else return error.TestExpectedEqual;
     }
+    const tool = try parse(
+        a,
+        &.{ "worker", "1,1,1,1,1,256", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "--", "cc" },
+    );
+    try testing.expect(tool.tool);
+    try testing.expectEqual(@as(u64, 256), tool.limits.processes);
+    for ([_]Z{ "1,1,1,1,1", "1,1,1,1,1,0", "1,1,1,1,1,1025" }) |bad| {
+        try testing.expectError(
+            error.HostArguments,
+            parse(a, &.{ "worker", bad, "/x/image", "/ws/a", "/x/out", "+exec" }),
+        );
+    }
+}
+
+test "rust.host linux worker accepts +stdin inside tool cache and rejects paths outside it" {
+    if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const job = try parse(
+        a,
+        &.{
+            "worker", "1,1,1,1,1,16",   "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+stdin", "/x/cache/stdin", "/x/lib", "--",    "cc",     "-E",    "-",
+        },
+    );
+    try testing.expectEqualStrings("/x/cache/stdin", job.stdin.?);
+    for ([_][]const Z{
+        &.{ "worker", "1,1,1,1,1,16", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "+stdin" },
+        &.{
+            "worker", "1,1,1,1,1,16", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+stdin", "/etc/passwd",  "--",     "cc",    "-E",     "-",
+        },
+        &.{
+            "worker", "1,1,1,1,1,16",       "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+stdin", "/x/cache/../secret", "--",     "cc",    "-E",     "-",
+        },
+        &.{
+            "worker", "1,1,1,1,1,16",         "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+stdin", "/x/cache_other/stdin", "--",     "cc",    "-E",     "-",
+        },
+        &.{
+            "worker", "1,1,1,1,1,16",   "/x/zig", "/ws/a",          "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+stdin", "/x/cache/stdin", "+stdin", "/x/cache/stdin", "--",     "cc",    "-E",       "-",
+        },
+        &.{
+            "worker", "1,1,1,1,1,16", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+exec",  "--",           "cc",     "-E",    "-",
+        },
+    }) |bad| {
+        try testing.expectError(error.HostArguments, parse(a, bad));
+    }
+}
+
+test "rust.host linux worker feeds staged stdin file to confined tool" {
+    if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const cache_dir = try fs.path.joinZ(a, &.{ root, "cache" });
+    try tmp.dir.createDirPath(t.io, "cache");
+    const stdin_file = try fs.path.joinZ(a, &.{ root, "cache", "stdin" });
+    const expected = "hello from confined stdin\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "cache/stdin", .data = expected });
+    const out_file = try fs.path.joinZ(a, &.{ root, "out.txt" });
+    const Ctx = struct { out: Z, want: S };
+    const ctx: Ctx = .{ .out = out_file, .want = expected };
+    const status = try run(a, .{
+        .limits = .{
+            .cpu = 5,
+            .file = 1 << 20,
+            .wall = 5 * std.time.ns_per_s,
+            .all = 10 * std.time.ns_per_s,
+            .memory = 256 << 20,
+        },
+        .grants = &.{
+            .{ .path = root, .rights = rules.Rights.own, .required = true },
+            .{ .path = "/dev/null", .rights = .{ .read_file = true, .write_file = true } },
+        },
+        .known = &.{ root, cache_dir },
+        .cwd = try a.dupeSentinel(u8, root, 0),
+        .forks = false,
+        .copied = try resident(),
+        .tool = true,
+        .stdin = stdin_file,
+        .start = .{
+            .call = .{
+                .context = &ctx,
+                .run = struct {
+                    fn go(raw: *const anyopaque) noreturn {
+                        const c: *const Ctx = @ptrCast(@alignCast(raw));
+                        var buf: [64]u8 = undefined;
+                        const n = linux.read(0, &buf, buf.len);
+                        if (linux.errno(n) != .SUCCESS or !mem.eql(u8, buf[0..n], c.want)) linux.exit_group(1);
+                        const fd = linux.open(c.out, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+                        if (linux.errno(fd) != .SUCCESS) linux.exit_group(2);
+                        const w = linux.write(@intCast(fd), buf[0..n].ptr, n);
+                        if (linux.errno(w) != .SUCCESS or w != n) linux.exit_group(3);
+                        linux.exit_group(0);
+                    }
+                }.go,
+            },
+        },
+    });
+    try t.expectEqual(Status.done, status);
+    try t.expectEqualStrings(expected, try tmp.dir.readFileAlloc(t.io, "out.txt", a, .limited(64)));
+
+    // A symlink at the staged stdin path is refused via O_NOFOLLOW.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "target.txt", .data = "secret" });
+    const symlink_path = try fs.path.joinZ(a, &.{ root, "cache", "link" });
+    try tmp.dir.symLink(t.io, try fs.path.join(a, &.{ root, "target.txt" }), "cache/link", .{});
+    const refused = try run(a, .{
+        .limits = .{
+            .cpu = 5,
+            .file = 1 << 20,
+            .wall = 5 * std.time.ns_per_s,
+            .all = 10 * std.time.ns_per_s,
+            .memory = 256 << 20,
+        },
+        .grants = &.{
+            .{ .path = root, .rights = rules.Rights.own, .required = true },
+            .{ .path = "/dev/null", .rights = .{ .read_file = true, .write_file = true } },
+        },
+        .known = &.{ root, cache_dir },
+        .cwd = try a.dupeSentinel(u8, root, 0),
+        .forks = false,
+        .copied = try resident(),
+        .tool = true,
+        .stdin = symlink_path,
+        .start = .{
+            .call = .{
+                .context = &ctx,
+                .run = struct {
+                    fn go(_: *const anyopaque) noreturn {
+                        linux.exit_group(0);
+                    }
+                }.go,
+            },
+        },
+    });
+    try t.expectEqual(Status.preparation, refused);
+}
+
+test "rust.host linux worker grants read+execute only to +exec-read under +tools and rejects other profiles" {
+    if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const job = try parse(a, &.{
+        "worker",    "1,1,1,1,1,16", "/x/image", "/ws/a",   "/x/out",
+        "+exec",     "+tools",       "/x/shims", "/x/priv", "+exec-read",
+        "/deps/bin", "/ws/docs",     "A=1",
+    });
+    try t.expect(job.forks);
+    const want_exec: rules.Rights = .{ .read_file = true, .read_dir = true, .execute = true };
+    var saw_dep = false;
+    var saw_docs = false;
+    for (job.grants) |g| {
+        const path = mem.span(g.path);
+        if (mem.eql(u8, path, "/deps/bin")) {
+            try t.expectEqual(want_exec, g.rights);
+            saw_dep = true;
+        } else if (mem.eql(u8, path, "/ws/docs")) {
+            try t.expectEqual(rules.Rights.read, g.rights);
+            saw_docs = true;
+        }
+    }
+    try t.expect(saw_dep and saw_docs);
+    for ([_]S{ "/deps/bin", "/ws/docs" }) |path| {
+        for (job.known) |known| {
+            if (mem.eql(u8, known, path)) break;
+        } else return error.TestExpectedEqual;
+    }
+    const invalid = [_][]const Z{
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+exec-read", "/deps/bin" },
+        &.{
+            "worker", "1,1,1,1,1,16", "/x/image",  "/ws/a", "/x/out", "+exec", "+library",
+            "/x/lib", "+exec-read",   "/deps/bin",
+        },
+        &.{
+            "worker", "1,1,1,1,1,16", "/x/image",  "/ws/a", "/x/out", "+tool", "/x/cache",
+            "/ws/a",  "+exec-read",   "/deps/bin", "--",    "cc",
+        },
+        &.{
+            "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+tool",      "/x/cache",
+            "/ws/a",  "+exec",        "+tools",   "/x/s",  "/x/p",   "+exec-read", "/deps/bin",
+            "--",     "cc",
+        },
+        &.{
+            "worker",   "1,1,1,1,1,16", "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
+            "/x/shims", "/x/priv",      "+exec-read",
+        },
+        &.{
+            "worker",   "1,1,1,1,1,16", "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
+            "/x/shims", "/x/priv",      "+exec-read", "rel",
+        },
+        &.{
+            "worker",   "1,1,1,1,1,16", "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
+            "/x/shims", "/x/priv",      "+exec-read", "/",
+        },
+        &.{
+            "worker",   "1,1,1,1,1,16", "/x/image", "/ws/a",      "/x/out",    "+exec", "+tools",
+            "/x/shims", "/x/priv",      "/ws/docs", "+exec-read", "/deps/bin",
+        },
+    };
+    for (invalid) |argv| try t.expectError(error.HostArguments, parse(a, argv));
 }

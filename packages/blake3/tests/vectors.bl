@@ -38,12 +38,9 @@ fn parse() -> (String, String, Vec<Case>) {
     for line in VECTORS.lines().map(str::trim) {
         if let Some(len) = line.strip_prefix("\"input_len\": ") {
             let input_len = len.trim_end_matches(',').parse().expect("an input length");
-            if let Some(done) = current.replace(Case {
-                input_len,
-                hash: Vec::new(),
-                keyed_hash: Vec::new(),
-                derive_key: Vec::new(),
-            }) {
+            if let Some(done) =
+                current.replace(Case { input_len, hash: Vec::new(), keyed_hash: Vec::new(), derive_key: Vec::new() })
+            {
                 cases.push(done);
             }
         } else if let Some(value) = quoted(line, "keyed_hash") {
@@ -86,11 +83,8 @@ fn sized(case: &&Case) -> bool {
 }
 
 /// The pieces a case is fed in: fewer under Miri, still across a block and a chunk.
-const PIECES: &[usize] = if cfg!(miri) {
-    &[1, 64, 1025]
-} else {
-    &[1, 63, 64, 65, 1023, 1024, 1025, 4096, 8 * 1024 + 1, 17 * 1024]
-};
+const PIECES: &[usize] =
+    if cfg!(miri) { &[1, 64, 1025] } else { &[1, 63, 64, 65, 1023, 1024, 1025, 4096, 8 * 1024 + 1, 17 * 1024] };
 
 fn extended(hasher: &blaze_blake3::Hasher, len: usize) -> Vec<u8> {
     let mut out = vec![0; len];
@@ -110,9 +104,7 @@ fn every_official_vector() {
     for case in cases.iter().filter(sized) {
         let len = case.input_len;
         let input = input(len);
-        for (mode, want) in
-            [("hash", &case.hash), ("keyed_hash", &case.keyed_hash), ("derive_key", &case.derive_key)]
-        {
+        for (mode, want) in [("hash", &case.hash), ("keyed_hash", &case.keyed_hash), ("derive_key", &case.derive_key)] {
             assert_eq!(want.len(), 131, "{mode}, {len} B: the file's extended output");
             let short: &[u8] = &want[..32];
             let one_shot = match mode {
@@ -218,15 +210,12 @@ fn first_wrong(entries: [ManyFn; 3]) -> Option<String> {
 /// `many_checked` and the batcher. Expected: `test every_official_vector_through_many ... ok`.
 #[test]
 fn every_official_vector_through_many() {
-    assert_eq!(
-        first_wrong([plain_many, blaze_blake3::keyed_hash_many, blaze_blake3::derive_key_many]),
-        None,
-        "*_many"
-    );
+    assert_eq!(first_wrong([plain_many, blaze_blake3::keyed_hash_many, blaze_blake3::derive_key_many]), None, "*_many");
     assert_eq!(
         first_wrong([
             |_, inputs, out| blaze_blake3::many_checked(blaze_blake3::Mode::Hash, inputs, out).expect("counts"),
-            |key, inputs, out| blaze_blake3::many_checked(blaze_blake3::Mode::Keyed(*key), inputs, out).expect("counts"),
+            |key, inputs, out| blaze_blake3::many_checked(blaze_blake3::Mode::Keyed(*key), inputs, out)
+                .expect("counts"),
             |key, inputs, out| {
                 blaze_blake3::many_checked(blaze_blake3::Mode::DeriveKey(*key), inputs, out).expect("counts")
             },

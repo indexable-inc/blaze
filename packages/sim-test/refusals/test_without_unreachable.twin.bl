@@ -1,6 +1,6 @@
 // The twin: the same test leaves out a fault kind its folder can meet, a failed effect.
-use blaze_runtime::Cx;
 use blaze_file_system::{Dir, ReadOnly};
+use blaze_runtime::Cx;
 
 #[blaze_sim_test::test(without(IoFailures))]
 fn reads_a_ledger(_cx: &Cx, data: Dir<ReadOnly>) {

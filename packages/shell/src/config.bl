@@ -13,8 +13,7 @@ use std::time::SystemTime;
 
 use blaze_own::Alloc;
 pub use blaze_shell_config::{
-    AltScreenPlacement, CompletionSpecOverride, NamedDesc, STARTER_CONFIG, SymbolRule, UserConfig,
-    symbol_cluster_count,
+    AltScreenPlacement, CompletionSpecOverride, NamedDesc, STARTER_CONFIG, SymbolRule, UserConfig, symbol_cluster_count,
 };
 
 /// Resolve the user config directory (`$XDG_CONFIG_HOME/blaze-shell` or `<home>/.config/blaze-shell`).
@@ -57,10 +56,7 @@ fn write_starter(path: &Path) -> io::Result<()> {
     publish_starter(path, |file| file.write_all(STARTER_CONFIG.as_bytes()))
 }
 
-fn publish_starter(
-    path: &Path,
-    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
-) -> io::Result<()> {
+fn publish_starter(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
     // Leave a concurrent creator's entry intact.
     publish_file(path, Publication::Create, |file| {
         write(file)?;
@@ -80,11 +76,7 @@ enum Publication {
     Replace,
 }
 
-fn publish_file(
-    path: &Path,
-    mode: Publication,
-    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
-) -> io::Result<()> {
+fn publish_file(path: &Path, mode: Publication, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let (temp, mut file) = loop {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -109,10 +101,9 @@ fn publish_file(
         },
     };
     match (published, fs::remove_file(&temp)) {
-        (Err(err), Err(cleanup)) => Err(io::Error::new(
-            err.kind(),
-            format!("{err}; cannot remove {}: {cleanup}", temp.display()),
-        )),
+        (Err(err), Err(cleanup)) => {
+            Err(io::Error::new(err.kind(), format!("{err}; cannot remove {}: {cleanup}", temp.display())))
+        }
         (result, Ok(())) => result,
         (Ok(()), Err(cleanup)) => Err(cleanup),
     }
@@ -167,9 +158,12 @@ fn load_path(path: PathBuf) -> Rc<UserConfig<'static>> {
     }
     let alloc = Alloc::global();
     let last_valid = || {
-        CACHE.with(|c| c.borrow().get(&path)
-            .map(|entry| Rc::clone(&entry.cfg))
-            .unwrap_or_else(|| Rc::new(UserConfig::empty_in(alloc))))
+        CACHE.with(|c| {
+            c.borrow()
+                .get(&path)
+                .map(|entry| Rc::clone(&entry.cfg))
+                .unwrap_or_else(|| Rc::new(UserConfig::empty_in(alloc)))
+        })
     };
     let read_failed = |err: io::Error| {
         let _ = writeln!(io::stderr(), "blaze-shell: cannot load {}: {err}", path.display());
@@ -180,12 +174,7 @@ fn load_path(path: PathBuf) -> Rc<UserConfig<'static>> {
         Err(err) => return read_failed(err),
     };
 
-    if let Some(hit) = CACHE.with(|c| {
-        c.borrow()
-            .get(&path)
-            .filter(|e| e.stamp == stamp)
-            .map(|e| Rc::clone(&e.cfg))
-    }) {
+    if let Some(hit) = CACHE.with(|c| c.borrow().get(&path).filter(|e| e.stamp == stamp).map(|e| Rc::clone(&e.cfg))) {
         return hit;
     }
 
@@ -200,18 +189,19 @@ fn load_path(path: PathBuf) -> Rc<UserConfig<'static>> {
             // Retry on the next redraw if a concurrent save invalidated this read.
             match config_stamp(&path) {
                 Ok(after) if after == stamp && u64::try_from(s.len()) == Ok(before.len) => {}
-                Ok(_) => return read_failed(io::Error::new(
-                    io::ErrorKind::Interrupted, "config changed while reading",
-                )),
+                Ok(_) => return read_failed(io::Error::new(io::ErrorKind::Interrupted, "config changed while reading")),
                 Err(err) => return read_failed(err),
             }
             match UserConfig::parse_in(&s, alloc) {
                 Ok(cfg) => Rc::new(cfg),
                 Err(error) => {
-                    let _ = writeln!(io::stderr(), "blaze-shell: cannot parse {}: {}", path.display(), error.display(&s));
+                    let _ =
+                        writeln!(io::stderr(), "blaze-shell: cannot parse {}: {}", path.display(), error.display(&s));
                     // A refused allocation may succeed on the next redraw without
                     // a file edit. Only cache failures tied to the file contents.
-                    if let blaze_shell_config::ParseFailure::Memory(blaze_own::AllocFailure::Refused { .. }) = error.what {
+                    if let blaze_shell_config::ParseFailure::Memory(blaze_own::AllocFailure::Refused { .. }) =
+                        error.what
+                    {
                         return last_valid();
                     }
                     last_valid()
@@ -232,8 +222,8 @@ fn load_path(path: PathBuf) -> Rc<UserConfig<'static>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Alloc, Path, STARTER_CONFIG, SystemTime, UserConfig, Write, config_dir_from, fs, io,
-        publish_starter, write_starter,
+        Alloc, Path, STARTER_CONFIG, SystemTime, UserConfig, Write, config_dir_from, fs, io, publish_starter,
+        write_starter,
     };
     #[cfg(unix)]
     use super::{Publication, Rc, load_path, publish_file};
@@ -312,8 +302,11 @@ mod tests {
         assert_eq!(fs::read_to_string(&path)?, STARTER_CONFIG);
         fs::write(&path, "[editor]\nauto_popup = true\n")?;
         write_starter(&path)?;
-        assert!(UserConfig::parse_in(&fs::read_to_string(&path)?, Alloc::global())
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?.auto_popup);
+        assert!(
+            UserConfig::parse_in(&fs::read_to_string(&path)?, Alloc::global())
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+                .auto_popup
+        );
         fs::remove_file(&path)?;
         #[cfg(unix)]
         {

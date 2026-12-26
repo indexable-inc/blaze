@@ -11,7 +11,9 @@
 //! parents side by side at every width; the drawn pieces run the hasher's subtree loop from
 //! unaligned counts (the halving rule) and its append fast path.
 
-use blaze_blake3::{Degree, Engine, EngineOpts, Hasher, Isa, Mode, Pair, Single, compress, compress_by, digest_on, many_checked_on};
+use blaze_blake3::{
+    Degree, Engine, EngineOpts, Hasher, Isa, Mode, Pair, Single, compress, compress_by, digest_on, many_checked_on,
+};
 use blaze_int::Int;
 use blaze_sim::{Config, Tape};
 
@@ -54,13 +56,7 @@ fn engines() -> Vec<Engine> {
 }
 
 fn name(engine: Engine) -> String {
-    format!(
-        "{:?} x{} pairs {:?} on {}",
-        engine.single(),
-        engine.degree().lanes(),
-        engine.pair(),
-        engine.isa().name()
-    )
+    format!("{:?} x{} pairs {:?} on {}", engine.single(), engine.degree().lanes(), engine.pair(), engine.isa().name())
 }
 
 /// The modes, keys and context key drawn or fixed by the caller, and what official BLAKE3

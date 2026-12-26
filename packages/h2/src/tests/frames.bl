@@ -22,12 +22,23 @@ fn the_frame_header_is_section_4_1() {
     let h = frame::parse_header(&[0x00, 0x00, 0x08, 0x06, 0x01, 0x80, 0x00, 0x00, 0x00]);
     assert_eq!(h, Header { len: 8, kind: FrameKind::Ping, flags: flags::ACK, stream: StreamId(0) });
     let h = frame::parse_header(&[0x01, 0x02, 0x03, 0x09, 0x04, 0x7f, 0xff, 0xff, 0xff]);
-    assert_eq!(h, Header { len: 0x010203, kind: FrameKind::Continuation, flags: flags::END_HEADERS, stream: StreamId(0x7fff_ffff) });
+    assert_eq!(
+        h,
+        Header {
+            len: 0x010203,
+            kind: FrameKind::Continuation,
+            flags: flags::END_HEADERS,
+            stream: StreamId(0x7fff_ffff)
+        }
+    );
     let h = frame::parse_header(&[0, 0, 0, 0xfe, 0, 0, 0, 0, 3]);
     assert_eq!(h.kind, FrameKind::Unknown(0xfe));
     with alloc = alloc() {
         let mut out = cap::Vec::new();
-        ok(frame::write_header(&mut out, 0x010203, FrameKind::Continuation, flags::END_HEADERS, StreamId(0x7fff_ffff)), "frame write header");
+        ok(
+            frame::write_header(&mut out, 0x010203, FrameKind::Continuation, flags::END_HEADERS, StreamId(0x7fff_ffff)),
+            "frame write header",
+        );
         assert_eq!(bytes(out.as_slice()), hex("010203 09 04 7fffffff"));
     }
 }
@@ -42,7 +53,14 @@ fn frames_are_written_as_section_6_lays_them_out() {
         ok(frame::write_ping(&mut out, *b"12345678", true), "frame write ping");
         ok(frame::write_goaway(&mut out, StreamId(5), crate::ErrorCode::ENHANCE_YOUR_CALM), "frame write goaway");
         ok(frame::write_settings_ack(&mut out), "frame write settings ack");
-        ok(frame::write_priority(&mut out, StreamId(3), Priority { exclusive: true, depends_on: StreamId(1), weight: 15 }), "frame write priority");
+        ok(
+            frame::write_priority(
+                &mut out,
+                StreamId(3),
+                Priority { exclusive: true, depends_on: StreamId(1), weight: 15 },
+            ),
+            "frame write priority",
+        );
         ok(frame::write_data(&mut out, StreamId(3), b"hi", true), "frame write data");
         let want = cat(&[
             &hex("000004 03 00 00000001 00000008"),
@@ -93,9 +111,7 @@ fn padding_is_stripped_and_checked() {
 
 #[test]
 fn headers_padding_cannot_cover_priority() {
-    let h = |len| Header {
-        len, kind: FrameKind::Headers, flags: flags::PADDED | flags::PRIORITY, stream: StreamId(3),
-    };
+    let h = |len| Header { len, kind: FrameKind::Headers, flags: flags::PADDED | flags::PRIORITY, stream: StreamId(3) };
     let p = Priority { exclusive: true, depends_on: StreamId(1), weight: 15 };
     assert_eq!(frame::headers_payload(h(7), &[1, 128, 0, 0, 1, 15, 0]), Ok((Some(p), b"".as_slice())));
     assert_eq!(frame::headers_payload(h(5), &[0; 5]), Err(crate::Rule::Length { len: 5 }));

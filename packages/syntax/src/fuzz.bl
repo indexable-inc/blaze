@@ -74,8 +74,7 @@ impl CheckReparse {
             (enter, element.as_token().is_some(), element.kind(), element.text_range())
         };
         assert!(
-            new_parse.root().preorder_with_tokens().map(step)
-                .eq(full_reparse.root().preorder_with_tokens().map(step)),
+            new_parse.root().preorder_with_tokens().map(step).eq(full_reparse.root().preorder_with_tokens().map(step)),
             "different syntax tree produced by the full reparse"
         );
         // FIXME

@@ -105,7 +105,11 @@ impl core::fmt::Display for FactsError {
                 write!(f, "blaze_sys::macos_facts: sysctl kern.osproductversion is not `major.minor[.patch]` (D185)")
             }
             FactsError::Timebase(errno) => {
-                write!(f, "blaze_sys::macos_facts: mach_timebase_info failed or gave a zero term: {} (D185)", errno.name())
+                write!(
+                    f,
+                    "blaze_sys::macos_facts: mach_timebase_info failed or gave a zero term: {} (D185)",
+                    errno.name()
+                )
             }
         }
     }

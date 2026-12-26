@@ -371,27 +371,15 @@ impl<'frame> GpuFrameAlloc<'frame> {
         let effective_align = requested.get().max(align_of::<T>());
         let cursor_u64 = self.cursor.widen_to::<u64>();
         let align_u64 = effective_align.widen_to::<u64>();
-        let cur_gpu = self
-            .base_gpu_addr
-            .checked_add(cursor_u64)
-            .ok_or(FrameAllocError::AddressOverflow)?;
+        let cur_gpu = self.base_gpu_addr.checked_add(cursor_u64).ok_or(FrameAllocError::AddressOverflow)?;
         let mask = align_u64 - 1;
-        let aligned_gpu = cur_gpu
-            .0
-            .checked_add(mask)
-            .ok_or(FrameAllocError::AddressOverflow)?
-            & !mask;
+        let aligned_gpu = cur_gpu.0.checked_add(mask).ok_or(FrameAllocError::AddressOverflow)? & !mask;
         let pad = usize::try_from(aligned_gpu - cur_gpu.0)?;
 
         let available = self.remaining();
-        let total = pad.checked_add(root_bytes.len()).ok_or(FrameAllocError::OutOfMemory {
-            requested: usize::MAX,
-            available,
-        })?;
-        let end = self.cursor.checked_add(total).ok_or(FrameAllocError::OutOfMemory {
-            requested: total,
-            available,
-        })?;
+        let total =
+            pad.checked_add(root_bytes.len()).ok_or(FrameAllocError::OutOfMemory { requested: usize::MAX, available })?;
+        let end = self.cursor.checked_add(total).ok_or(FrameAllocError::OutOfMemory { requested: total, available })?;
         if end > self.capacity() {
             return Err(FrameAllocError::OutOfMemory { requested: total, available });
         }
@@ -407,10 +395,8 @@ impl<'frame> GpuFrameAlloc<'frame> {
             .try_subslice_mut(self.cursor, end)
             .and_then(|region| region.try_split_mut(pad))
             .ok_or(FrameAllocError::OutOfMemory { requested: total, available })?;
-        root.try_copy_from(root_bytes).map_err(|len| FrameAllocError::SizeMismatch {
-            expected: len.expected,
-            actual: len.actual,
-        })?;
+        root.try_copy_from(root_bytes)
+            .map_err(|len| FrameAllocError::SizeMismatch { expected: len.expected, actual: len.actual })?;
         padding.fill(0);
         self.cursor = end;
 
@@ -426,11 +412,7 @@ impl<'frame> GpuFrameAlloc<'frame> {
 
     /// Bump-allocates a [`Pod`] root struct with an explicit power-of-two `align`.
     #[inline]
-    pub fn alloc_with_align<T: Pod>(
-        &mut self,
-        align: usize,
-        value: &T,
-    ) -> Result<RootPtr<'frame, T>, FrameAllocError> {
+    pub fn alloc_with_align<T: Pod>(&mut self, align: usize, value: &T) -> Result<RootPtr<'frame, T>, FrameAllocError> {
         self.alloc_aligned(align, value.as_bytes())
     }
 }
@@ -604,10 +586,7 @@ impl<'a> DescriptorHeap<'a> {
 fn gpu_allocations_require_addressable_last_byte() {
     let mut storage = [0xa5; 4];
     let mut frame = GpuFrameAlloc::new(&mut storage, GpuAddr::new(u64::MAX - 2));
-    assert!(matches!(
-        frame.alloc_with_align(1, &[0u8; 4]),
-        Err(FrameAllocError::AddressOverflow)
-    ));
+    assert!(matches!(frame.alloc_with_align(1, &[0u8; 4]), Err(FrameAllocError::AddressOverflow)));
     assert_eq!(frame.used(), 0);
     assert!(frame.alloc_with_align(1, &[0u8; 3]).is_ok());
     let mut slots = [TexDesc256::ZERO];
@@ -811,11 +790,7 @@ pub struct BarrierCmd {
 
 impl BarrierCmd {
     /// No-op barrier (`NONE -> NONE`, no hazards).
-    pub const NOOP: Self = Self {
-        before: StageFlags::NONE,
-        after: StageFlags::NONE,
-        hazards: HazardFlags::NONE,
-    };
+    pub const NOOP: Self = Self { before: StageFlags::NONE, after: StageFlags::NONE, hazards: HazardFlags::NONE };
 
     /// Constructs a bitfield barrier.
     #[inline]
@@ -988,11 +963,7 @@ impl HazardTracker {
     /// `read_kind` read, clearing the satisfied pending writes.
     ///
     /// Returns `None` if no pending writes conflict with `read_kind` or `reader_stage` is empty.
-    pub fn synthesize_barrier(
-        &mut self,
-        reader_stage: StageFlags,
-        read_kind: StageReadKind,
-    ) -> Option<BarrierCmd> {
+    pub fn synthesize_barrier(&mut self, reader_stage: StageFlags, read_kind: StageReadKind) -> Option<BarrierCmd> {
         self.synthesize_barrier_for_reads(reader_stage, &[read_kind])
     }
 
@@ -1070,12 +1041,7 @@ impl HazardTracker {
     }
 
     #[inline]
-    fn drain_domain(
-        &mut self,
-        kind: StageWriteKind,
-        before: &mut StageFlags,
-        hazards: &mut HazardFlags,
-    ) {
+    fn drain_domain(&mut self, kind: StageWriteKind, before: &mut StageFlags, hazards: &mut HazardFlags) {
         let writers = self.pending_for(kind);
         if !writers.is_empty() {
             *before |= writers;
@@ -1240,28 +1206,16 @@ pub struct DepthStencilState {
 
 impl DepthStencilState {
     /// Depth test and write disabled.
-    pub const DISABLED: Self = Self {
-        depth_test: false,
-        depth_write: false,
-        compare: CompareOp::Always,
-        stencil_enable: false,
-    };
+    pub const DISABLED: Self =
+        Self { depth_test: false, depth_write: false, compare: CompareOp::Always, stencil_enable: false };
 
     /// Reverse-Z depth test and write (`GreaterEqual`, modern floating-point depth default).
-    pub const REVERSE_Z: Self = Self {
-        depth_test: true,
-        depth_write: true,
-        compare: CompareOp::GreaterEqual,
-        stencil_enable: false,
-    };
+    pub const REVERSE_Z: Self =
+        Self { depth_test: true, depth_write: true, compare: CompareOp::GreaterEqual, stencil_enable: false };
 
     /// Standard forward-Z depth test and write (`LessEqual`).
-    pub const LESS_EQUAL: Self = Self {
-        depth_test: true,
-        depth_write: true,
-        compare: CompareOp::LessEqual,
-        stencil_enable: false,
-    };
+    pub const LESS_EQUAL: Self =
+        Self { depth_test: true, depth_write: true, compare: CompareOp::LessEqual, stencil_enable: false };
 }
 
 impl Default for DepthStencilState {
@@ -1307,12 +1261,8 @@ pub struct BlendState {
 
 impl BlendState {
     /// Blending disabled (opaque overwrite).
-    pub const OPAQUE: Self = Self {
-        enabled: false,
-        src_rgb: BlendFactor::One,
-        dst_rgb: BlendFactor::Zero,
-        op: BlendOp::Add,
-    };
+    pub const OPAQUE: Self =
+        Self { enabled: false, src_rgb: BlendFactor::One, dst_rgb: BlendFactor::Zero, op: BlendOp::Add };
 
     /// Standard non-premultiplied alpha-over blending.
     pub const ALPHA_OVER: Self = Self {
@@ -1323,20 +1273,12 @@ impl BlendState {
     };
 
     /// Premultiplied alpha blending.
-    pub const PREMULTIPLIED_ALPHA: Self = Self {
-        enabled: true,
-        src_rgb: BlendFactor::One,
-        dst_rgb: BlendFactor::OneMinusSrcAlpha,
-        op: BlendOp::Add,
-    };
+    pub const PREMULTIPLIED_ALPHA: Self =
+        Self { enabled: true, src_rgb: BlendFactor::One, dst_rgb: BlendFactor::OneMinusSrcAlpha, op: BlendOp::Add };
 
     /// Additive blending (`src + dst`).
-    pub const ADDITIVE: Self = Self {
-        enabled: true,
-        src_rgb: BlendFactor::One,
-        dst_rgb: BlendFactor::One,
-        op: BlendOp::Add,
-    };
+    pub const ADDITIVE: Self =
+        Self { enabled: true, src_rgb: BlendFactor::One, dst_rgb: BlendFactor::One, op: BlendOp::Add };
 }
 
 impl Default for BlendState {
@@ -1568,30 +1510,13 @@ impl PipelineKey {
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum UnifiedCmd {
     /// Compute kernel dispatch taking a single 64-bit `root` pointer.
-    Dispatch {
-        pipeline_id: PipelineKey,
-        root: GpuAddr,
-        groups: [u32; 3],
-    },
+    Dispatch { pipeline_id: PipelineKey, root: GpuAddr, groups: [u32; 3] },
     /// GPU-driven indirect draw taking a single 64-bit `root` pointer and `indirect_addr`.
-    DrawIndirect {
-        pipeline_id: PipelineKey,
-        root: GpuAddr,
-        indirect_addr: GpuAddr,
-    },
+    DrawIndirect { pipeline_id: PipelineKey, root: GpuAddr, indirect_addr: GpuAddr },
     /// Unified meshlet rasterization kick (`meshlet_count` meshlets, bounded by `max_prims`).
-    KickMeshlets {
-        pipeline_id: PipelineKey,
-        root: GpuAddr,
-        meshlet_count: u32,
-        max_prims: u32,
-    },
+    KickMeshlets { pipeline_id: PipelineKey, root: GpuAddr, meshlet_count: u32, max_prims: u32 },
     /// Bounded dynamic GPU wave spawn carrying the child's remaining spawn budget.
-    SpawnWave {
-        kernel_id: PipelineKey,
-        root: GpuAddr,
-        budget_remaining: u32,
-    },
+    SpawnWave { kernel_id: PipelineKey, root: GpuAddr, budget_remaining: u32 },
     /// Lightweight bitfield stage + hazard barrier.
     Barrier(BarrierCmd),
     /// Pointer-based timeline split-barrier signal emitted after `stage`.
@@ -1740,11 +1665,7 @@ impl<'frame, const MAX_CMDS: usize> UnifiedCmdBuf<'frame, MAX_CMDS> {
         if root.is_null() || indirect_addr.is_null() {
             return Err(CmdError::NullGpuAddr);
         }
-        self.push(UnifiedCmd::DrawIndirect {
-            pipeline_id,
-            root: root.addr(),
-            indirect_addr,
-        })
+        self.push(UnifiedCmd::DrawIndirect { pipeline_id, root: root.addr(), indirect_addr })
     }
 
     /// Records a unified meshlet rasterization kick.
@@ -1761,12 +1682,7 @@ impl<'frame, const MAX_CMDS: usize> UnifiedCmdBuf<'frame, MAX_CMDS> {
         if root.is_null() {
             return Err(CmdError::NullGpuAddr);
         }
-        self.push(UnifiedCmd::KickMeshlets {
-            pipeline_id,
-            root: root.addr(),
-            meshlet_count,
-            max_prims,
-        })
+        self.push(UnifiedCmd::KickMeshlets { pipeline_id, root: root.addr(), meshlet_count, max_prims })
     }
 
     /// Records a bounded dynamic wave spawn, returning the child wave's decremented
@@ -1787,11 +1703,7 @@ impl<'frame, const MAX_CMDS: usize> UnifiedCmdBuf<'frame, MAX_CMDS> {
             return Err(CmdError::NullGpuAddr);
         }
         let next_budget = budget_remaining - 1;
-        self.push(UnifiedCmd::SpawnWave {
-            kernel_id,
-            root: root.addr(),
-            budget_remaining: next_budget,
-        })?;
+        self.push(UnifiedCmd::SpawnWave { kernel_id, root: root.addr(), budget_remaining: next_budget })?;
         Ok(next_budget)
     }
 
@@ -1834,37 +1746,19 @@ impl<'frame, const MAX_CMDS: usize> UnifiedCmdBuf<'frame, MAX_CMDS> {
     }
 
     /// Records a pointer-based timeline split-barrier signal emitted after `stage`.
-    pub fn signal_after(
-        &mut self,
-        stage: StageFlags,
-        counter_addr: GpuAddr,
-        token: u64,
-    ) -> Result<(), CmdError> {
+    pub fn signal_after(&mut self, stage: StageFlags, counter_addr: GpuAddr, token: u64) -> Result<(), CmdError> {
         if counter_addr.is_null() {
             return Err(CmdError::NullGpuAddr);
         }
-        self.push(UnifiedCmd::SignalAfter(TimelineSignal::signal_after(
-            stage,
-            counter_addr,
-            token,
-        )))
+        self.push(UnifiedCmd::SignalAfter(TimelineSignal::signal_after(stage, counter_addr, token)))
     }
 
     /// Records a pointer-based timeline split-barrier wait executed before `stage`.
-    pub fn wait_before(
-        &mut self,
-        stage: StageFlags,
-        counter_addr: GpuAddr,
-        token: u64,
-    ) -> Result<(), CmdError> {
+    pub fn wait_before(&mut self, stage: StageFlags, counter_addr: GpuAddr, token: u64) -> Result<(), CmdError> {
         if counter_addr.is_null() {
             return Err(CmdError::NullGpuAddr);
         }
-        self.push(UnifiedCmd::WaitBefore(TimelineSignal::wait_before(
-            stage,
-            counter_addr,
-            token,
-        )))
+        self.push(UnifiedCmd::WaitBefore(TimelineSignal::wait_before(stage, counter_addr, token)))
     }
 
     /// Records dynamic raster draw state (cull, winding, viewport, scissor, stencil ref).

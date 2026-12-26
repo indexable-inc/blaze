@@ -100,33 +100,29 @@ struct Table {
 #[inline]
 #[track_caller]
 fn cell<T>(cells: &[T], index: usize) -> &T {
-    cells.get(index).unwrap_or_else(|| {
-        space::capacity_exhausted(format_args!("arena index {index} outside {} cells", cells.len()))
-    })
+    cells
+        .get(index)
+        .unwrap_or_else(|| space::capacity_exhausted(format_args!("arena index {index} outside {} cells", cells.len())))
 }
 
 impl Table {
     /// Read from fresh pages in place: a zero control word is every slot empty.
     #[cfg(not(blaze_check))]
     fn new(groups: usize) -> Table {
-        let slots = groups.checked_mul(GROUP)
-            .unwrap_or_else(|| space::capacity_exhausted("probe slot count overflow"));
+        let slots = groups.checked_mul(GROUP).unwrap_or_else(|| space::capacity_exhausted("probe slot count overflow"));
         Table { groups: space::zeroed(groups), hashes: space::zeroed(slots) }
     }
 
     /// The checker's atomics are not plain words, so a model build makes each one.
     #[cfg(blaze_check)]
     fn new(groups: usize) -> Table {
-        let slots = groups.checked_mul(GROUP)
-            .unwrap_or_else(|| space::capacity_exhausted("probe slot count overflow"));
+        let slots = groups.checked_mul(GROUP).unwrap_or_else(|| space::capacity_exhausted("probe slot count overflow"));
         if Layout::array::<Group>(groups).is_err() || Layout::array::<AtomicU64>(slots).is_err() {
             space::capacity_exhausted("probe table layout overflow");
         }
         let group = |_| Group {
             ctrl: AtomicU64::new(0),
-            values: core::array::from_fn(|_| {
-                crate::sync::atomic::AtomicPtr::new(core::ptr::null_mut())
-            }),
+            values: core::array::from_fn(|_| crate::sync::atomic::AtomicPtr::new(core::ptr::null_mut())),
         };
         Table {
             // alloc: a shard's table, once a doubling, over the inserts that filled the last
@@ -143,11 +139,7 @@ impl Table {
     /// Lock-free lookup: the value with `hash` that `matches`, probing groups from the hash's home
     /// until one with an empty slot.
     #[inline]
-    fn probe(
-        &self,
-        hash: u64,
-        mut matches: impl FnMut(NonNull<u8>) -> bool,
-    ) -> Result<NonNull<u8>, swiss::At<GROUP>> {
+    fn probe(&self, hash: u64, mut matches: impl FnMut(NonNull<u8>) -> bool) -> Result<NonNull<u8>, swiss::At<GROUP>> {
         let ctrl = |at: usize| {
             crate::table::probes::count();
             Ctrl::<GROUP>(cell(&self.groups, at).ctrl.load(Ordering::Acquire))
@@ -163,20 +155,15 @@ impl Table {
     /// Fills the first empty slot from `hash`'s home group. Called by the holder of the shard's
     /// lock, the only writer, on a table that stays at most half full.
     /// During growth, return the home and destination for the next insertion.
-    fn put(
-        &self,
-        hash: u64,
-        value: *mut u8,
-        publish: Ordering,
-        previous: Option<(usize, usize)>,
-    ) -> (usize, usize) {
+    fn put(&self, hash: u64, value: *mut u8, publish: Ordering, previous: Option<(usize, usize)>) -> (usize, usize) {
         // Linear probing takes the low bits as the home. Every group before the
         // previous destination on that walk was full and stays full, even across
         // wraparound. Revisit the destination since it may still have space.
         let home = swiss::home(hash, self.groups.len());
         let seed = match previous {
-            Some((last, destination)) if last == home => u64::try_from(destination)
-                .unwrap_or_else(|error| space::capacity_exhausted(error)),
+            Some((last, destination)) if last == home => {
+                u64::try_from(destination).unwrap_or_else(|error| space::capacity_exhausted(error))
+            }
             Some(_) | None => hash,
         };
         let at = swiss::vacant(seed, self.groups.len(), |at: usize| {
@@ -227,17 +214,12 @@ impl Store {
         // The probe starts from the hash's low bits and the tag is its top ones; the shard is
         // picked by all of them, mixed.
         let mixed = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        usize::try_from(mixed >> (u64::BITS - self.bits))
-            .unwrap_or_else(|error| space::capacity_exhausted(error))
+        usize::try_from(mixed >> (u64::BITS - self.bits)).unwrap_or_else(|error| space::capacity_exhausted(error))
     }
 
     /// The value with `hash` that `matches`, without a lock or a write.
     #[inline]
-    pub(crate) fn find(
-        &self,
-        hash: u64,
-        matches: impl FnMut(NonNull<u8>) -> bool,
-    ) -> Option<NonNull<u8>> {
+    pub(crate) fn find(&self, hash: u64, matches: impl FnMut(NonNull<u8>) -> bool) -> Option<NonNull<u8>> {
         match cell(&self.tables, self.shard(hash)).load()?.probe(hash, matches) {
             Ok(value) => Some(value),
             Err(_) => None,
@@ -246,11 +228,7 @@ impl Store {
 
     /// The value with `hash` that `matches`, or the shard locked to insert it. `matches` is
     /// called with values of this store only, published and never freed.
-    pub(crate) fn entry(
-        &self,
-        hash: u64,
-        mut matches: impl FnMut(NonNull<u8>) -> bool,
-    ) -> Entry<'_> {
+    pub(crate) fn entry(&self, hash: u64, mut matches: impl FnMut(NonNull<u8>) -> bool) -> Entry<'_> {
         let shard = self.shard(hash);
         let slot = cell(&self.tables, shard);
         loop {
@@ -315,8 +293,7 @@ impl Vacant<'_> {
             }
         }
         let groups = current.map_or(FIRST_GROUPS, |table| {
-            table.groups.len().checked_mul(2)
-                .unwrap_or_else(|| space::capacity_exhausted("probe group count overflow"))
+            table.groups.len().checked_mul(2).unwrap_or_else(|| space::capacity_exhausted("probe group count overflow"))
         });
         let grown = Table::new(groups);
         if let Some(old) = current {
@@ -418,8 +395,8 @@ impl Bump {
         // The small-allocation bound in alloc leaves room to round up.
         let rounded = (size + (CHUNK_ALIGN - 1)) & !(CHUNK_ALIGN - 1);
         let bytes = self.next.max(rounded);
-        let layout = Layout::from_size_align(bytes, CHUNK_ALIGN)
-            .unwrap_or_else(|error| space::capacity_exhausted(error));
+        let layout =
+            Layout::from_size_align(bytes, CHUNK_ALIGN).unwrap_or_else(|error| space::capacity_exhausted(error));
         // A failed claim keeps both the old tail and the next request size.
         self.cursor = claim(layout);
         self.left = bytes;
@@ -432,10 +409,7 @@ impl Bump {
 /// against a set: an insert is new exactly when the value was not there, a find sees what was
 /// inserted before it, and each value has one address and is read whole.
 #[cfg(all(test, blaze_check))]
-#[expect(
-    unsafe_code,
-    reason = "the model's values are `u64`s written and read through the store's raw pointers"
-)]
+#[expect(unsafe_code, reason = "the model's values are `u64`s written and read through the store's raw pointers")]
 mod model {
     use std::sync::Arc;
 
@@ -561,26 +535,19 @@ mod model {
             let history = Arc::new(History::<Set>::new());
             let other = {
                 let (store, history) = (Arc::clone(&store), Arc::clone(&history));
-                thread::spawn(move || {
-                    [Op::Intern(7), Op::Intern(8)].map(|op| run(&history, &store, op))
-                })
+                thread::spawn(move || [Op::Intern(7), Op::Intern(8)].map(|op| run(&history, &store, op)))
             };
             let zero = run(&history, &store, Op::Find(0));
             let eight = run(&history, &store, Op::Intern(8));
             let seven = run(&history, &store, Op::Find(7));
             let [seven_at, eight_at] = other.join().unwrap();
             history.check(Set(0x7f));
-            assert_eq!(
-                zero,
-                Some(before[0]),
-                "a value from before the growth is found where it was"
-            );
+            assert_eq!(zero, Some(before[0]), "a value from before the growth is found where it was");
             assert_eq!(eight, eight_at, "8 interned once");
             if seven.is_some() {
                 assert_eq!(seven, seven_at, "7 found where it was interned");
             }
-            let mut all: Vec<usize> =
-                before.iter().copied().chain(seven_at).chain(eight_at).collect();
+            let mut all: Vec<usize> = before.iter().copied().chain(seven_at).chain(eight_at).collect();
             all.sort_unstable();
             all.dedup();
             assert_eq!(all.len(), 9, "nine values, nine addresses");
@@ -594,10 +561,7 @@ mod model {
 }
 
 #[cfg(all(test, not(blaze_check)))]
-#[expect(
-    unsafe_code,
-    reason = "the tests' values are `u64`s written and read through the store's raw pointers"
-)]
+#[expect(unsafe_code, reason = "the tests' values are `u64`s written and read through the store's raw pointers")]
 mod tests {
     use std::collections::HashMap;
 
@@ -720,9 +684,8 @@ mod tests {
     #[test]
     fn tags_and_groups_tell_values_apart() {
         let store = Store::new();
-        let hashes: Vec<u64> = (0..2_000u64)
-            .map(|n| if n % 2 == 0 { (n << 57) | 3 } else { (5 << 57) | (n << 8) })
-            .collect();
+        let hashes: Vec<u64> =
+            (0..2_000u64).map(|n| if n % 2 == 0 { (n << 57) | 3 } else { (5 << 57) | (n << 8) }).collect();
         let at: Vec<_> = hashes.iter().map(|&hash| intern(&store, hash, hash)).collect();
         for (&hash, &at) in hashes.iter().zip(&at) {
             assert_eq!(store.find(hash, |it| read(it) == hash), Some(at));

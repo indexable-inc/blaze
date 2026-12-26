@@ -10,8 +10,7 @@ pub use blaze_data::reflect::{FieldDesc, ReflectType, TypeReflect, TypeTag};
 
 #[cfg(blaze)]
 pub use super::reflect_extended::{
-    FieldsOf, fields_of, reflect_fields, reflect_struct_patch, reflect_struct_schema,
-    reflect_struct_to_value,
+    FieldsOf, fields_of, reflect_fields, reflect_struct_patch, reflect_struct_schema, reflect_struct_to_value,
 };
 
 use super::error::EcsError;
@@ -129,9 +128,7 @@ pub trait ReflectComponent: 'static {
 
     /// Decode `Self` from a [`Cursor`] (accepting JSON integers as floats for floating-point
     /// fields and checking all numeric ranges strictly).
-    fn reflect_from_cursor<'a>(
-        cursor: &Cursor<'_, '_, Alloc<'a>>,
-    ) -> Result<Self, ShapeError<Alloc<'a>>>
+    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>>
     where
         Self: Sized;
 
@@ -182,21 +179,17 @@ pub trait ReflectComponent: 'static {
     }
 }
 
-pub(super) fn schema_map<'a>(entries: &[(&str, &str)]) -> Result<Map<Alloc<'a>>, AllocFailure>
-using alloc: Alloc<'a> {
+pub(super) fn schema_map<'a>(entries: &[(&str, &str)]) -> Result<Map<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
     let mut map = Map::new_in(alloc);
     for &(key, value) in entries {
-        let _: Option<_> = map.insert(
-            OwnString::try_from_str_in(key, alloc)?,
-            Value::Text(OwnString::try_from_str_in(value, alloc)?),
-        );
+        let _: Option<_> =
+            map.insert(OwnString::try_from_str_in(key, alloc)?, Value::Text(OwnString::try_from_str_in(value, alloc)?));
     }
     Ok(map)
 }
 
 /// Build a primitive schema with the canonical Rust type name.
-pub(crate) fn primitive_schema<'a>(ty_name: &str) -> Result<Value<Alloc<'a>>, AllocFailure>
-using alloc: Alloc<'a> {
+pub(crate) fn primitive_schema<'a>(ty_name: &str) -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
     Ok(Value::Map(schema_map(&[("kind", "primitive"), ("type", ty_name)])?))
 }
 
@@ -215,9 +208,7 @@ impl<T: Primitive> ReflectComponent for T {
     }
 
     #[inline]
-    fn reflect_from_cursor<'a>(
-        cursor: &Cursor<'_, '_, Alloc<'a>>,
-    ) -> Result<Self, ShapeError<Alloc<'a>>> {
+    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
         Self::decode(cursor)
     }
 
@@ -312,9 +303,7 @@ impl Primitive for isize {
 
     fn decode<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
         let n = cursor.value().as_int().ok_or_else(|| cursor.expected(Kind::Int))?;
-        n.as_i64()
-            .and_then(|v| isize::try_from(v).ok())
-            .ok_or_else(|| cursor.error(Shape::OutOfRange { ty: "isize" }))
+        n.as_i64().and_then(|v| isize::try_from(v).ok()).ok_or_else(|| cursor.error(Shape::OutOfRange { ty: "isize" }))
     }
 }
 
@@ -330,15 +319,11 @@ fn decode_float<'a, T: Primitive + core::str::FromStr>(
             let mut buf = FixedString::<64>::new();
             write!(buf, "{n}").ok().and_then(|_| buf.as_str().parse::<T>().ok())
         }
-        Value::Null
-        | Value::Bool(_)
-        | Value::Text(_)
-        | Value::Bytes(_)
-        | Value::List(_)
-        | Value::Map(_) => return Err(cursor.expected(Kind::Float)),
+        Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+            return Err(cursor.expected(Kind::Float))
+        }
     };
-    value.filter(finite)
-        .ok_or_else(|| cursor.error(Shape::OutOfRange { ty: T::TAG.as_str() }))
+    value.filter(finite).ok_or_else(|| cursor.error(Shape::OutOfRange { ty: T::TAG.as_str() }))
 }
 
 impl Primitive for f32 {
@@ -365,14 +350,8 @@ impl<T: ReflectComponent> ReflectComponent for Option<T> {
         }
     }
 
-    fn reflect_from_cursor<'a>(
-        cursor: &Cursor<'_, '_, Alloc<'a>>,
-    ) -> Result<Self, ShapeError<Alloc<'a>>> {
-        if cursor.is_null() {
-            Ok(None)
-        } else {
-            T::reflect_from_cursor(cursor).map(Some)
-        }
+    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
+        if cursor.is_null() { Ok(None) } else { T::reflect_from_cursor(cursor).map(Some) }
     }
 
     fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
@@ -384,10 +363,7 @@ impl<T: ReflectComponent> ReflectComponent for Option<T> {
 
 /// Build a canonical struct schema:
 /// `{"kind": "struct", "name": "<Name>", "fields": [{"name": "x", "type": "f32"}, ...]}`.
-pub fn struct_schema<'a>(
-    name: &str,
-    fields: &[(&str, &str)],
-) -> Result<Value<Alloc<'a>>, AllocFailure>
+pub fn struct_schema<'a>(name: &str, fields: &[(&str, &str)]) -> Result<Value<Alloc<'a>>, AllocFailure>
 using alloc: Alloc<'a> {
     let mut root = schema_map(&[("kind", "struct"), ("name", name)])?;
     let mut list = blaze_own::Vec::try_with_capacity_in(fields.len(), alloc)?;
@@ -402,19 +378,14 @@ using alloc: Alloc<'a> {
 /// Build a canonical struct schema [`Value`] directly from a deterministic [`TypeReflect`]
 /// descriptor.
 #[inline]
-pub fn struct_schema_from_reflect<'a>(
-    reflect: &TypeReflect,
-) -> Result<Value<Alloc<'a>>, AllocFailure>
+pub fn struct_schema_from_reflect<'a>(reflect: &TypeReflect) -> Result<Value<Alloc<'a>>, AllocFailure>
 using alloc: Alloc<'a> {
     reflect.to_schema_value(alloc)
 }
 
 /// Build a canonical single-field newtype struct schema:
 /// `{"kind": "newtype", "name": "<Name>", "type": "<Inner>"}`.
-pub fn newtype_schema<'a>(
-    name: &str,
-    inner_type: &str,
-) -> Result<Value<Alloc<'a>>, AllocFailure>
-using alloc: Alloc<'a> {
+pub fn newtype_schema<'a>(name: &str, inner_type: &str) -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a>
+{
     Ok(Value::Map(schema_map(&[("kind", "newtype"), ("name", name), ("type", inner_type)])?))
 }

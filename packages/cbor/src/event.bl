@@ -474,7 +474,9 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
 
         let start = self.out.len();
         if matches!(event, Event::Key(_)) {
-            let Some(top) = self.stack.frames.as_mut_slice().last_mut() else { return self.fail(StreamWhat::KeyNotDue) };
+            let Some(top) = self.stack.frames.as_mut_slice().last_mut() else {
+                return self.fail(StreamWhat::KeyNotDue)
+            };
             if !top.key_due(start) {
                 return self.fail(StreamWhat::KeyNotDue);
             }
@@ -503,7 +505,9 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
         }
         let erased = Erased::new(&self.stack.storage);
         if matches!(event, Event::StartList { .. } | Event::StartMap { .. }) {
-            with alloc = erased.handle() { self.stack.frames.reserve(1); }
+            with alloc = erased.handle() {
+                self.stack.frames.reserve(1);
+            }
         }
         head.append(self.out, payload);
         if let Some(top) = self.stack.frames.as_mut_slice().last_mut() {

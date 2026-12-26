@@ -2,98 +2,124 @@
 //! blocks. Each has a square corner and two wings facing the diagonal.
 use super::super::district::{Pos, ZERO, sample};
 use super::streets::Garden;
-use super::{Town,Scene};
+use super::{Scene, Town};
 
-type Quad = [Pos;4];
+type Quad = [Pos; 4];
 
-fn valid(q: Quad,n: usize) -> bool {
+fn valid(q: Quad, n: usize) -> bool {
     let mut area = 0.0;
-    if n>4 { return false; }
+    if n > 4 {
+        return false;
+    }
     for i in 0..n {
-        let (a,b,c)=(q[i],q[(i+1)%n],q[(i+2)%n]);
-        if (b.x-a.x)*(c.y-b.y)-(b.y-a.y)*(c.x-b.x) <= 0.000001 { return false; }
-        area += a.x*b.y-a.y*b.x;
+        let (a, b, c) = (q[i], q[(i + 1) % n], q[(i + 2) % n]);
+        if (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x) <= 0.000001 {
+            return false;
+        }
+        area += a.x * b.y - a.y * b.x;
     }
     area > 0.0004
 }
 
 fn sidewalk(kind: i32) -> f64 {
-    if kind<0 {0.005} else if kind==0 {0.0045} else {super::streets::width(kind)+0.0084}
+    if kind < 0 {
+        0.005
+    } else if kind == 0 {
+        0.0045
+    } else {
+        super::streets::width(kind) + 0.0084
+    }
 }
 
-fn inset(q: Quad, widths: [i32;4], n: usize) -> Quad {
-    let mut out=q;
-    if n>4 { return q; }
+fn inset(q: Quad, widths: [i32; 4], n: usize) -> Quad {
+    let mut out = q;
+    if n > 4 {
+        return q;
+    }
     for i in 0..n {
-        let prev=(i+n-1)%n;
-        let (a,b,c)=(q[prev],q[i],q[(i+1)%n]);
-        let (u,v)=(1.0/a.distance(b),1.0/b.distance(c));
-        let (ux,uy)=((b.x-a.x)*u,(b.y-a.y)*u);
-        let (vx,vy)=((c.x-b.x)*v,(c.y-b.y)*v);
-        let (da,db)=(sidewalk(widths[prev]),sidewalk(widths[i]));
-        let det=ux*vy-uy*vx;
-        let t=if det.abs()<0.05 { 0.0 } else { (da-db*(ux*vx+uy*vy))/det };
-        out[i]=Pos(x:b.x-vy*db+vx*t, y:b.y+vx*db+vy*t);
+        let prev = (i + n - 1) % n;
+        let (a, b, c) = (q[prev], q[i], q[(i + 1) % n]);
+        let (u, v) = (1.0 / a.distance(b), 1.0 / b.distance(c));
+        let (ux, uy) = ((b.x - a.x) * u, (b.y - a.y) * u);
+        let (vx, vy) = ((c.x - b.x) * v, (c.y - b.y) * v);
+        let (da, db) = (sidewalk(widths[prev]), sidewalk(widths[i]));
+        let det = ux * vy - uy * vx;
+        let t = if det.abs() < 0.05 { 0.0 } else { (da - db * (ux * vx + uy * vy)) / det };
+        out[i] = Pos(x: b.x - vy * db + vx * t, y: b.y + vx * db + vy * t);
     }
     out
 }
 
-fn center(q: Quad) -> Pos { q[0].mix(q[1],0.5).mix(q[3].mix(q[2],0.5),0.5) }
-
-fn tall(p: Pos, a: f64) -> f64 {
-    let x=(p.x-if a>0.7 {0.055} else {0.02})/0.17;
-    let y=(p.y-0.15)/0.13;
-    math::exp(-x*x-y*y)
+fn center(q: Quad) -> Pos {
+    q[0].mix(q[1], 0.5).mix(q[3].mix(q[2], 0.5), 0.5)
 }
 
-#[derive(Clone,Copy)]
-type Lot(q:Quad,inside:bool)
-const EMPTY:Lot=Lot {q:[ZERO;4],inside:false};
-const MAX_LOTS:usize=1536;
+fn tall(p: Pos, a: f64) -> f64 {
+    let x = (p.x - if a > 0.7 { 0.055 } else { 0.02 }) / 0.17;
+    let y = (p.y - 0.15) / 0.13;
+    math::exp(-x * x - y * y)
+}
 
-type Lots(a:f64,seed:u32,list:[Lot;MAX_LOTS],len:usize,peak:usize,score:f64)
+#[derive(Clone, Copy)]
+type Lot(q: Quad, inside: bool)
+const EMPTY: Lot = Lot { q: [ZERO; 4], inside: false };
+const MAX_LOTS: usize = 1536;
+
+type Lots(a: f64, seed: u32, list: [Lot; MAX_LOTS], len: usize, peak: usize, score: f64)
 
 impl Lots {
-    fn add(mut self,q:Quad,inside:bool)->core::fmt::Result {
-        let score=tall(center(q),self.a)*(q[0].distance(q[1]).min(q[0].distance(q[3]))/0.045).min(1.0);
-        if score>self.score {self.score=score;self.peak=self.len;}
-        let Some(slot)=self.list.get_mut(self.len) else {return Err(core::fmt::Error);};
-        *slot=Lot(q:q,inside:inside);
-        self.len+=1;
+    fn add(mut self, q: Quad, inside: bool) -> core::fmt::Result {
+        let score = tall(center(q), self.a) * (q[0].distance(q[1]).min(q[0].distance(q[3])) / 0.045).min(1.0);
+        if score > self.score {
+            self.score = score;
+            self.peak = self.len;
+        }
+        let Some(slot) = self.list.get_mut(self.len) else {
+            return Err(core::fmt::Error);
+        };
+        *slot = Lot(q: q, inside: inside);
+        self.len += 1;
         Ok(())
     }
 
-    fn split(mut self,q: Quad,edges: u32,n: u32,most: f64) -> core::fmt::Result {
-        let (w,h)=(q[0].distance(q[1]),q[0].distance(q[3]));
-        if n==0 || w.max(h)<=most*(0.8+sample(mut self.seed)*0.5) {
-            return self.add(q,edges==0);
+    fn split(mut self, q: Quad, edges: u32, n: u32, most: f64) -> core::fmt::Result {
+        let (w, h) = (q[0].distance(q[1]), q[0].distance(q[3]));
+        if n == 0 || w.max(h) <= most * (0.8 + sample(mut self.seed) * 0.5) {
+            return self.add(q, edges == 0);
         }
-        let c=0.38+sample(mut self.seed)*0.24;
-        let [a,b,d,e]=q;
-        if w>h {
-            let (u,v)=(a.mix(b,c),e.mix(d,c));
-            self.split([a,u,v,e],edges&13,n-1,most)?;
-            self.split([u,b,d,v],edges&7,n-1,most)
+        let c = 0.38 + sample(mut self.seed) * 0.24;
+        let [a, b, d, e] = q;
+        if w > h {
+            let (u, v) = (a.mix(b, c), e.mix(d, c));
+            self.split([a, u, v, e], edges & 13, n - 1, most)?;
+            self.split([u, b, d, v], edges & 7, n - 1, most)
         } else {
-            let (u,v)=(a.mix(e,c),b.mix(d,c));
-            self.split([a,b,v,u],edges&11,n-1,most)?;
-            self.split([u,v,d,e],edges&14,n-1,most)
+            let (u, v) = (a.mix(e, c), b.mix(d, c));
+            self.split([a, b, v, u], edges & 11, n - 1, most)?;
+            self.split([u, v, d, e], edges & 14, n - 1, most)
         }
     }
 
-    fn triangle(mut self,q: Quad) -> core::fmt::Result {
-        if !valid(q,3) { return Ok(()); }
-        let (mut i,mut best)=(0,9.0);
-        for k in 0..3 {
-            let (a,b,e)=(q[(k+2)%3],q[k],q[(k+1)%3]);
-            let d=((a.x-b.x)*(e.x-b.x)+(a.y-b.y)*(e.y-b.y))/a.distance(b)/e.distance(b);
-            if d<best { best=d; i=k; }
+    fn triangle(mut self, q: Quad) -> core::fmt::Result {
+        if !valid(q, 3) {
+            return Ok(());
         }
-        let (a,b,e)=(q[(i+2)%3],q[i],q[(i+1)%3]);
-        let (m,u,v)=(a.mix(e,0.5),a.mix(b,0.5),b.mix(e,0.5));
-        self.split([u,b,v,m],15,2,0.058)?;
-        for wing in [[a.mix(u,0.42),u,m,a.mix(m,0.42)],[v,e.mix(v,0.42),e.mix(m,0.42),m]] {
-            if valid(wing,4) { self.add(wing,false)?; }
+        let (mut i, mut best) = (0, 9.0);
+        for k in 0..3 {
+            let (a, b, e) = (q[(k + 2) % 3], q[k], q[(k + 1) % 3]);
+            let d = ((a.x - b.x) * (e.x - b.x) + (a.y - b.y) * (e.y - b.y)) / a.distance(b) / e.distance(b);
+            if d < best {
+                best = d;
+                i = k;
+            }
+        }
+        let (a, b, e) = (q[(i + 2) % 3], q[i], q[(i + 1) % 3]);
+        let (m, u, v) = (a.mix(e, 0.5), a.mix(b, 0.5), b.mix(e, 0.5));
+        self.split([u, b, v, m], 15, 2, 0.058)?;
+        for wing in [[a.mix(u, 0.42), u, m, a.mix(m, 0.42)], [v, e.mix(v, 0.42), e.mix(m, 0.42), m]] {
+            if valid(wing, 4) {
+                self.add(wing, false)?;
+            }
         }
         Ok(())
     }
@@ -101,104 +127,123 @@ impl Lots {
 
 // Sample clusters inside each park block from the same seed as the streets.
 // Leave the looping path, the crossing trails and the pond clear.
-fn park(mut garden:Garden,q:Quad,a:f64) -> core::fmt::Result {
-    let cx=if a>0.7 {0.03} else {0.10};
+fn park(mut garden: Garden, q: Quad, a: f64) -> core::fmt::Result {
+    let cx = if a > 0.7 { 0.03 } else { 0.10 };
     for _ in 0..11 {
-        let (x,y)=(sample(mut garden.seed),sample(mut garden.seed));
-        let n=3+(sample(mut garden.seed)*8.0) as u32;
+        let (x, y) = (sample(mut garden.seed), sample(mut garden.seed));
+        let n = 3 + (sample(mut garden.seed) * 8.0) as u32;
         for _ in 0..n {
-            let u=x+(sample(mut garden.seed)-0.5)*0.30;
-            let v=y+(sample(mut garden.seed)-0.5)*0.30;
-            let p=q[0].mix(q[1],u).mix(q[3].mix(q[2],u),v);
-            if p.wet(0.068) { continue; }
-            let size=sample(mut garden.seed);
-            let (x,y)=(p.x-cx,p.y+0.265);
-            let (dx,dy)=((x-0.05)/0.046,(y+0.026)/0.027);
-            let on_path=(0..=60).any(|i| {
-                let t=i as f64/60.0;
-                let point=Pos(x:x,y:y);
-                let loop_path=Pos(x:0.125*math::cos(t*6.283),y:0.062*math::sin(t*6.283)+0.010*math::sin(t*12.6));
-                let east=Pos(x: -0.17+0.34*t,y:0.03*math::sin(t*7.0));
-                let north=Pos(x:0.04*math::sin(t*5.0),y: -0.13+0.26*t);
-                point.distance(loop_path)<0.006 || point.distance(east)<0.006 || point.distance(north)<0.006
+            let u = x + (sample(mut garden.seed) - 0.5) * 0.30;
+            let v = y + (sample(mut garden.seed) - 0.5) * 0.30;
+            let p = q[0].mix(q[1], u).mix(q[3].mix(q[2], u), v);
+            if p.wet(0.068) {
+                continue;
+            }
+            let size = sample(mut garden.seed);
+            let (x, y) = (p.x - cx, p.y + 0.265);
+            let (dx, dy) = ((x - 0.05) / 0.046, (y + 0.026) / 0.027);
+            let on_path = (0..=60).any(|i| {
+                let t = i as f64 / 60.0;
+                let point = Pos(x: x, y: y);
+                let loop_path =
+                    Pos(x: 0.125 * math::cos(t * 6.283), y: 0.062 * math::sin(t * 6.283) + 0.010 * math::sin(t * 12.6));
+                let east = Pos(x: -0.17 + 0.34 * t, y: 0.03 * math::sin(t * 7.0));
+                let north = Pos(x: 0.04 * math::sin(t * 5.0), y: -0.13 + 0.26 * t);
+                point.distance(loop_path) < 0.006 || point.distance(east) < 0.006 || point.distance(north) < 0.006
             });
-            if dx*dx+dy*dy<1.0 || on_path {continue;}
-            garden.plant(p,0.0065+math::pow(size,1.6)*0.010)?;
+            if dx * dx + dy * dy < 1.0 || on_path {
+                continue;
+            }
+            garden.plant(p, 0.0065 + math::pow(size, 1.6) * 0.010)?;
         }
     }
     Ok(())
 }
 
-fn at(q:Quad,u:f64,v:f64)->Pos {q[0].mix(q[1],u).mix(q[3].mix(q[2],u),v)}
-fn part(q:Quad,u:f64,v:f64,w:f64,h:f64)->Quad {[at(q,u,v),at(q,w,v),at(q,w,h),at(q,u,h)]}
-fn shrink(q:Quad,d:f64)->Quad {
-    let w=(q[0].distance(q[1])+q[3].distance(q[2]))*0.5;
-    let h=(q[0].distance(q[3])+q[1].distance(q[2]))*0.5;
-    part(q,d/w,d/h,1.0-d/w,1.0-d/h)
+fn at(q: Quad, u: f64, v: f64) -> Pos {
+    q[0].mix(q[1], u).mix(q[3].mix(q[2], u), v)
+}
+fn part(q: Quad, u: f64, v: f64, w: f64, h: f64) -> Quad {
+    [at(q, u, v), at(q, w, v), at(q, w, h), at(q, u, h)]
+}
+fn shrink(q: Quad, d: f64) -> Quad {
+    let w = (q[0].distance(q[1]) + q[3].distance(q[2])) * 0.5;
+    let h = (q[0].distance(q[3]) + q[1].distance(q[2])) * 0.5;
+    part(q, d / w, d / h, 1.0 - d / w, 1.0 - d / h)
 }
 
 impl Lot {
-    fn raise(self,mut garden:Garden,mut town:Town,peak:bool)->core::fmt::Result {
-        let mut q=self.q;
-        let edge=garden.a-0.055/2.25-0.003;
+    fn raise(self, mut garden: Garden, mut town: Town, peak: bool) -> core::fmt::Result {
+        let mut q = self.q;
+        let edge = garden.a - 0.055 / 2.25 - 0.003;
         for p in &mut q {
-            p.x=p.x.clamp(-edge,edge);
-            p.y=p.y.clamp(-0.93/2.25+0.003,0.80/2.25-0.003);
+            p.x = p.x.clamp(-edge, edge);
+            p.y = p.y.clamp(-0.93 / 2.25 + 0.003, 0.80 / 2.25 - 0.003);
         }
-        let o=center(q);
-        let w=q[0].distance(q[1]).min(q[3].distance(q[2]));
-        let h=q[0].distance(q[3]).min(q[1].distance(q[2]));
-        let dry=!o.wet(0.069) && q.iter().all(|p| !p.wet(0.069) && p.bank()==q[0].bank());
-        let clear=garden.bridges[..garden.spans].iter().all(|span| {
-            span.clear(o,0.0105) && q.iter().enumerate().all(|(i,p)|span.clear(*p,0.0105) && span.clear(p.mix(q[(i+1)%4],0.5),0.0105))
+        let o = center(q);
+        let w = q[0].distance(q[1]).min(q[3].distance(q[2]));
+        let h = q[0].distance(q[3]).min(q[1].distance(q[2]));
+        let dry = !o.wet(0.069) && q.iter().all(|p| !p.wet(0.069) && p.bank() == q[0].bank());
+        let clear = garden.bridges[..garden.spans].iter().all(|span| {
+            span.clear(o, 0.0105)
+                && q.iter()
+                    .enumerate()
+                    .all(|(i, p)| span.clear(*p, 0.0105) && span.clear(p.mix(q[(i + 1) % 4], 0.5), 0.0105))
         });
-        if !dry || !valid(q,4) || w.min(h)<=0.012 || !clear || self.inside || sample(mut garden.seed)<0.05 {
-            if dry && w.min(h)>0.006 {
-                let grass=[0.07,0.095,0.032];
-                town.prism(shrink(q,0.0015),0.0,0.00012,0,grass,0.0,12,grass,0.0)?;
+        if !dry || !valid(q, 4) || w.min(h) <= 0.012 || !clear || self.inside || sample(mut garden.seed) < 0.05 {
+            if dry && w.min(h) > 0.006 {
+                let grass = [0.07, 0.095, 0.032];
+                town.prism(shrink(q, 0.0015), 0.0, 0.00012, 0, grass, 0.0, 12, grass, 0.0)?;
             }
             for _ in 0..5 {
-                let p=at(q,0.1+sample(mut garden.seed)*0.8,0.1+sample(mut garden.seed)*0.8);
-                if !p.wet(0.060) && garden.open(p,0.006) {
-                    let r=0.005+sample(mut garden.seed)*0.006;
-                    garden.plant(p,r)?;
+                let p = at(q, 0.1 + sample(mut garden.seed) * 0.8, 0.1 + sample(mut garden.seed) * 0.8);
+                if !p.wet(0.060) && garden.open(p, 0.006) {
+                    let r = 0.005 + sample(mut garden.seed) * 0.006;
+                    garden.plant(p, r)?;
                 }
             }
             return Ok(());
         }
-        let t=tall(o,garden.a);
-        let base=2+(sample(mut garden.seed)*3.0) as i32;
-        let density=3.0*math::pow(t,0.4)+math::pow(t,1.7)*(5.0+21.0*sample(mut garden.seed));
-        let limit=((0.97/2.25-q[2].y.max(q[3].y))*2.0-0.052)/0.0118;
-        let n=if peak {38} else {base+(density+0.5) as i32};
-        let floors=n.min((w.min(h)/0.0118*11.0+0.5) as i32).min(limit as i32).max(2);
-        town.house(q,floors,mut garden.seed)
+        let t = tall(o, garden.a);
+        let base = 2 + (sample(mut garden.seed) * 3.0) as i32;
+        let density = 3.0 * math::pow(t, 0.4) + math::pow(t, 1.7) * (5.0 + 21.0 * sample(mut garden.seed));
+        let limit = ((0.97 / 2.25 - q[2].y.max(q[3].y)) * 2.0 - 0.052) / 0.0118;
+        let n = if peak { 38 } else { base + (density + 0.5) as i32 };
+        let floors = n.min((w.min(h) / 0.0118 * 11.0 + 0.5) as i32).min(limit as i32).max(2);
+        town.house(q, floors, mut garden.seed)
     }
 }
 
-fn build(mut town:Town,mut garden:Garden,scene:Scene)->core::fmt::Result {
-    let plan=&scene.plan;
-    let mut lots=Lots(a:plan.a,seed:garden.seed,list:[EMPTY;MAX_LOTS],len:0,peak:0,score:0.0);
-    plan.blocks(mut |[a,b,c,d],green| {
-        if green {return Ok(());}
-        let cell=[a.at,b.at,c.at,d.at];
-        if a.diagonal>0 {
-            lots.triangle(inset(cell,[a.east,b.north,a.diagonal,0],3))?;
-            lots.triangle(inset([a.at,c.at,d.at,d.at],[a.diagonal,d.east,a.north,0],3))?;
+fn build(mut town: Town, mut garden: Garden, scene: Scene) -> core::fmt::Result {
+    let plan = &scene.plan;
+    let mut lots = Lots(a: plan.a, seed: garden.seed, list: [EMPTY; MAX_LOTS], len: 0, peak: 0, score: 0.0);
+    plan.blocks(mut |[a, b, c, d], green| {
+        if green {
+            return Ok(());
+        }
+        let cell = [a.at, b.at, c.at, d.at];
+        if a.diagonal > 0 {
+            lots.triangle(inset(cell, [a.east, b.north, a.diagonal, 0], 3))?;
+            lots.triangle(inset([a.at, c.at, d.at, d.at], [a.diagonal, d.east, a.north, 0], 3))?;
         } else {
-            let q=inset(cell,[a.east,b.north,d.east,a.north],4);
-            if !valid(q,4) { return Ok(()); }
-            if tall(center(q),plan.a)>0.5 { lots.split(q,15,3,0.066)?; }
-            else { lots.split(q,15,4,0.058)?; }
+            let q = inset(cell, [a.east, b.north, d.east, a.north], 4);
+            if !valid(q, 4) {
+                return Ok(());
+            }
+            if tall(center(q), plan.a) > 0.5 {
+                lots.split(q, 15, 3, 0.066)?;
+            } else {
+                lots.split(q, 15, 4, 0.058)?;
+            }
         }
         Ok(())
     })?;
-    garden.seed=lots.seed;
-    for (i,lot) in lots.list[..lots.len].iter().enumerate() {
-        lot.raise(mut garden,mut town,i==lots.peak)?;
+    garden.seed = lots.seed;
+    for (i, lot) in lots.list[..lots.len].iter().enumerate() {
+        lot.raise(mut garden, mut town, i == lots.peak)?;
     }
-    for &(p,r) in &garden.trees[..garden.count] {
-        town.tree(p,r,mut garden.seed)?;
+    for &(p, r) in &garden.trees[..garden.count] {
+        town.tree(p, r, mut garden.seed)?;
     }
     Ok(())
 }

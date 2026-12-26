@@ -47,7 +47,12 @@ const HULL: &str = r##"
 fn draw(out: &mut impl core::fmt::Write, t: f64, wind: u32, crew: u32) -> core::fmt::Result {
     out.write_str(GEAR)?;
     for (i, (x, y, size)) in [(-182, -40, 76), (1, -19, 108), (180, -35, 87)].iter().copied().enumerate() {
-        write!(out, r##"<g transform="translate({x} {y}) scale({}.{:02})"><use href="#mast"/>"##, size/100, size%100)?;
+        write!(
+            out,
+            r##"<g transform="translate({x} {y}) scale({}.{:02})"><use href="#mast"/>"##,
+            size / 100,
+            size % 100
+        )?;
         let flap = (math::sin(t * 9.0 + i as f64) * 9.0) as i32;
         write!(out, r##"<path fill="#ff650b" d="M0-311q-28 {flap}-55 5l-41-8 49 21 47-4Z"/>"##)?;
         for (row, (high, scale)) in [(-286, 54), (-225, 70), (-146, 91)].iter().copied().enumerate() {

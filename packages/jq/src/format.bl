@@ -18,7 +18,12 @@ fn format(name: &str, value: Value) -> Result<String, Stop> {
         "tsv" => row(value, "tsv", "\t", |text, out| {
             out.push_str(&text.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r"));
         }),
-        "html" => Ok(plain(value).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\'', "&apos;").replace('"', "&quot;")),
+        "html" => Ok(plain(value)
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('\'', "&apos;")
+            .replace('"', "&quot;")),
         "uri" => {
             use std::fmt::Write;
             let mut out = String::new();
@@ -33,7 +38,8 @@ fn format(name: &str, value: Value) -> Result<String, Stop> {
         }
         "urid" => {
             let text = plain(value);
-            unescape_uri(&text).ok_or_else(|| fail(format!("{} is not a valid uri encoding", Value::text(&text).said())))
+            unescape_uri(&text)
+                .ok_or_else(|| fail(format!("{} is not a valid uri encoding", Value::text(&text).said())))
         }
         "sh" => {
             let one = |value: &Value| match value {
@@ -43,7 +49,9 @@ fn format(name: &str, value: Value) -> Result<String, Stop> {
             };
             match value {
                 Value::Arr(items) => Ok(items.iter().map(one).collect::<Result<Vec<String>, Stop>>()?.join(" ")),
-                Value::Null | Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) | Value::Obj(_) => one(value),
+                Value::Null | Value::Bool(_) | Value::Num(_) | Value::Lit(_) | Value::Str(_) | Value::Obj(_) => {
+                    one(value)
+                }
             }
         }
         "base64" => {
@@ -76,7 +84,9 @@ fn plain(value: Value) -> String {
 }
 
 fn row(value: Value, name: &str, between: &str, quote: fn(&str, &mut String)) -> Result<String, Stop> {
-    let Some(items) = value.as_list() else { return Err(fail(format!("{} cannot be {name}-formatted, only array", value.said()))) };
+    let Some(items) = value.as_list() else {
+        return Err(fail(format!("{} cannot be {name}-formatted, only array", value.said())))
+    };
     let mut out = String::new();
     for (at, item) in items.iter().enumerate() {
         if at > 0 {

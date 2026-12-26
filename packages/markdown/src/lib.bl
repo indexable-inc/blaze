@@ -39,11 +39,7 @@ pub struct MarkdownLimits {
 
 impl MarkdownLimits {
     /// Generous default bounds (16 MiB input, 100,000 blocks, 1,000,000 inlines).
-    pub const USUAL: Self = Self {
-        most_bytes: 16 << 20,
-        most_blocks: 100_000,
-        most_inlines: 1_000_000,
-    };
+    pub const USUAL: Self = Self { most_bytes: 16 << 20, most_blocks: 100_000, most_inlines: 1_000_000 };
 
     /// Alias matching `blaze_json::Limits::SHIPPED` and `CsvLimits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
@@ -123,11 +119,7 @@ pub enum Block<'a, A: Allocator> {
     /// Thematic break (`---`, `***`, `___`).
     ThematicBreak,
     /// GitHub-Flavored Markdown pipe table.
-    Table {
-        headers: Vec<Range<usize>, A>,
-        aligns: Vec<Align, A>,
-        rows: Vec<Vec<Range<usize>, A>, A>,
-    },
+    Table { headers: Vec<Range<usize>, A>, aligns: Vec<Align, A>, rows: Vec<Vec<Range<usize>, A>, A> },
 }
 
 /// Inline Markdown node stored flat inside [`Document::inlines`].
@@ -198,9 +190,7 @@ impl<'a> LineCursor<'a> {
         let (text_end, next_pos) = match rest.as_bytes().iter().position(|&b| b == b'\n') {
             Some(rel) => {
                 let line_end = self.pos + rel;
-                let trimmed_end = if line_end > self.pos
-                    && self.input.as_bytes().get(line_end - 1) == Some(&b'\r')
-                {
+                let trimmed_end = if line_end > self.pos && self.input.as_bytes().get(line_end - 1) == Some(&b'\r') {
                     line_end - 1
                 } else {
                     line_end
@@ -328,8 +318,9 @@ impl ListKind {
         match (self, other) {
             (ListKind::Unordered(a), ListKind::Unordered(b)) => a == b,
             (ListKind::Ordered { delim: a, .. }, ListKind::Ordered { delim: b, .. }) => a == b,
-            (ListKind::Unordered(_), ListKind::Ordered { .. })
-            | (ListKind::Ordered { .. }, ListKind::Unordered(_)) => false,
+            (ListKind::Unordered(_), ListKind::Ordered { .. }) | (ListKind::Ordered { .. }, ListKind::Unordered(_)) => {
+                false
+            }
         }
     }
 }
@@ -386,11 +377,7 @@ impl<'a> PipeCells<'a> {
         let without_trailing = if without_leading.ends_with('|') {
             let before = without_leading.len().saturating_sub(1);
             let escaped = before > 0 && without_leading.as_bytes().get(before - 1) == Some(&b'\\');
-            if escaped {
-                without_leading
-            } else {
-                without_leading.get(..before).unwrap_or("")
-            }
+            if escaped { without_leading } else { without_leading.get(..before).unwrap_or("") }
         } else {
             without_leading
         };
@@ -431,11 +418,8 @@ fn parse_align_cell(cell: &str) -> Option<Align> {
     let left_colon = cell.starts_with(':');
     let after_left = if left_colon { cell.get(1..).unwrap_or("") } else { cell };
     let right_colon = after_left.ends_with(':');
-    let dashes = if right_colon {
-        after_left.get(..after_left.len().saturating_sub(1)).unwrap_or("")
-    } else {
-        after_left
-    };
+    let dashes =
+        if right_colon { after_left.get(..after_left.len().saturating_sub(1)).unwrap_or("") } else { after_left };
     if dashes.is_empty() || !dashes.bytes().all(|b| b == b'-') {
         return None;
     }
@@ -459,10 +443,7 @@ fn count_table_separator_cols(line: &str) -> Option<usize> {
     (count > 0).then_some(count)
 }
 
-fn parse_table_separator<A: Allocator>(
-    line: &str,
-    alloc: A,
-) -> Result<Option<Vec<Align, A>>, MarkdownError> {
+fn parse_table_separator<A: Allocator>(line: &str, alloc: A) -> Result<Option<Vec<Align, A>>, MarkdownError> {
     let trimmed = line.trim_matches([' ', '\t']);
     if trimmed.is_empty() || !trimmed.contains('-') {
         return Ok(None);
@@ -508,11 +489,7 @@ fn is_table_start<A: Allocator + Copy>(
         return Ok(None);
     };
     let header_count = PipeCells::new(header_line).count();
-    if header_count == aligns.len() && header_count > 0 {
-        Ok(Some(aligns))
-    } else {
-        Ok(None)
-    }
+    if header_count == aligns.len() && header_count > 0 { Ok(Some(aligns)) } else { Ok(None) }
 }
 
 fn push_block<'a, A: Allocator>(
@@ -698,15 +675,12 @@ fn parse_inlines<'a, A: Allocator>(
                     push_inline(out, Inline::Text(plain), limits)?;
                 }
                 let raw = text.get(i + ticks..close).unwrap_or("");
-                let code = if raw.len() >= 2
-                    && raw.starts_with(' ')
-                    && raw.ends_with(' ')
-                    && raw.bytes().any(|b| b != b' ')
-                {
-                    raw.get(1..raw.len() - 1).unwrap_or(raw)
-                } else {
-                    raw
-                };
+                let code =
+                    if raw.len() >= 2 && raw.starts_with(' ') && raw.ends_with(' ') && raw.bytes().any(|b| b != b' ') {
+                        raw.get(1..raw.len() - 1).unwrap_or(raw)
+                    } else {
+                        raw
+                    };
                 push_inline(out, Inline::Code(code), limits)?;
                 i = close + ticks;
                 plain_start = i;
@@ -761,8 +735,7 @@ fn parse_inlines<'a, A: Allocator>(
         if (first == b'*' && bytes.get(i + 1) == Some(&b'*') && !no_double_star)
             || (first == b'_' && bytes.get(i + 1) == Some(&b'_') && !no_double_under)
         {
-            let prev_ok =
-                first != b'_' || i == 0 || !bytes.get(i - 1).is_some_and(|b| b.is_ascii_alphanumeric());
+            let prev_ok = first != b'_' || i == 0 || !bytes.get(i - 1).is_some_and(|b| b.is_ascii_alphanumeric());
             if prev_ok {
                 if let Some(close) = find_double_delim(bytes, i + 2, first) {
                     if let Some(plain) = text.get(plain_start..i).filter(|s| !s.is_empty()) {
@@ -801,8 +774,7 @@ fn parse_inlines<'a, A: Allocator>(
         if (first == b'*' && bytes.get(i + 1) != Some(&b'*') && !no_single_star)
             || (first == b'_' && bytes.get(i + 1) != Some(&b'_') && !no_single_under)
         {
-            let prev_ok =
-                first != b'_' || i == 0 || !bytes.get(i - 1).is_some_and(|b| b.is_ascii_alphanumeric());
+            let prev_ok = first != b'_' || i == 0 || !bytes.get(i - 1).is_some_and(|b| b.is_ascii_alphanumeric());
             if prev_ok {
                 if let Some(close) = find_single_delim(bytes, i + 1, first) {
                     if let Some(plain) = text.get(plain_start..i).filter(|s| !s.is_empty()) {
@@ -876,11 +848,8 @@ pub fn parse_in<'a, A: Allocator + Copy>(
                 code_end = next_l.text_end;
                 has_lines = true;
             }
-            let code = if has_lines && code_end >= code_start {
-                input.get(code_start..code_end).unwrap_or("")
-            } else {
-                ""
-            };
+            let code =
+                if has_lines && code_end >= code_start { input.get(code_start..code_end).unwrap_or("") } else { "" };
             push_block(&mut blocks, Block::CodeBlock { lang, code }, limits)?;
             continue;
         }
@@ -915,9 +884,7 @@ pub fn parse_in<'a, A: Allocator + Copy>(
         }
 
         // 5. GFM pipe table.
-        if let Some(aligns) =
-            is_table_start(line.text, cursor.peek().map(|l| l.text), alloc)?
-        {
+        if let Some(aligns) = is_table_start(line.text, cursor.peek().map(|l| l.text), alloc)? {
             let _sep_consumed = cursor.next_line();
             let num_cols = aligns.len();
             let mut headers = Vec::new_in(alloc);

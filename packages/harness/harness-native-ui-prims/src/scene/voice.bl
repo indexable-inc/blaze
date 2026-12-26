@@ -33,10 +33,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(Pitch { hz: 3000.0 })
         .set(Gain { amp: 0.06 });
 
-    w.prefab("voice::Thud")
-        .is_a(base)
-        .set(Sound { voice: Voice::Thud })
-        .set(Gain { amp: 0.25 });
+    w.prefab("voice::Thud").is_a(base).set(Sound { voice: Voice::Thud }).set(Gain { amp: 0.25 });
 
     w.prefab("voice::Whoosh")
         .is_a(base)
@@ -46,8 +43,5 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(Gain { amp: 0.03 })
         .set(Pan { pos: -0.5, sweep: 1.0 });
 
-    w.prefab("voice::Fire")
-        .is_a(base)
-        .set(Sound { voice: Voice::Fire })
-        .set(Lasts { dur: 3.0 });
+    w.prefab("voice::Fire").is_a(base).set(Sound { voice: Voice::Fire }).set(Lasts { dur: 3.0 });
 }

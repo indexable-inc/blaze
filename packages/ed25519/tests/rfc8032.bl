@@ -7,8 +7,8 @@ use blaze_sim::{Config, Tape};
 
 /// Group order L of Ed25519, little-endian.
 const L: [u8; 32] = [
-    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
 ];
 
 fn hex_bytes(hex: &str) -> Vec<u8> {
@@ -63,12 +63,7 @@ const RFC8032_VECTORS: &[Vector] = &[
     },
 ];
 
-fn mutate(
-    tape: &Tape,
-    key: &mut [u8; 32],
-    message: &mut Vec<u8>,
-    signature: &mut [u8; 64],
-) -> &'static str {
+fn mutate(tape: &Tape, key: &mut [u8; 32], message: &mut Vec<u8>, signature: &mut [u8; 64]) -> &'static str {
     match tape.below(5, "mutation") {
         0 => {
             let bit = tape.index(256, "key bit");

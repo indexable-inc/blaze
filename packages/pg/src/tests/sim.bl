@@ -20,20 +20,17 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use blaze_int::Int;
-use blaze_sql::desc::{Storage, ValueRef};
 use blaze_sim::{Broke, Tape};
+use blaze_sql::desc::{Storage, ValueRef};
 
 use super::server::{
-    Body, Frontend, ScramServer, authentication, command_complete, data_row, message,
-    parameter_description, report, row_description, startup_done,
+    Body, Frontend, ScramServer, authentication, command_complete, data_row, message, parameter_description, report,
+    row_description, startup_done,
 };
 use super::{Owned, storage, value};
 use crate::codec;
 use crate::conn::Plant;
-use crate::{
-    Bound, Config, Connection, Error, Event, Expect, Fatal, ParamType, QueryId, Refused,
-    StatementId,
-};
+use crate::{Bound, Config, Connection, Error, Event, Expect, Fatal, ParamType, QueryId, Refused, StatementId};
 
 const USER: &str = "app";
 const DATABASE: &str = "db";
@@ -57,10 +54,7 @@ enum AuthPlan {
     Trust,
     Cleartext,
     /// SCRAM-SHA-256 with this many iterations; `plus` offers SCRAM-SHA-256-PLUS first.
-    Scram {
-        iterations: u32,
-        plus: bool,
-    },
+    Scram { iterations: u32, plus: bool },
 }
 
 /// How the server describes a statement.
@@ -143,15 +137,11 @@ fn draw_plan(tape: &Tape) -> Plan {
     let auth = match tape.int_in(0..=2u8, "auth") {
         0 => AuthPlan::Trust,
         1 => AuthPlan::Cleartext,
-        _ => AuthPlan::Scram {
-            iterations: tape.int_in(1..=8u32, "scram iterations"),
-            plus: tape.bool("scram plus"),
-        },
+        _ => AuthPlan::Scram { iterations: tape.int_in(1..=8u32, "scram iterations"), plus: tape.bool("scram plus") },
     };
     let startup_deadline = tape.int_in(1..=100_000u64, "startup deadline");
     let count = tape.int_in(0..=STATEMENTS_MOST, "statements");
-    let statements =
-        (0..count).map(|index| tape.span("statement", |tape| draw_statement(tape, index))).collect();
+    let statements = (0..count).map(|index| tape.span("statement", |tape| draw_statement(tape, index))).collect();
     Plan { auth, startup_deadline, statements }
 }
 
@@ -169,11 +159,7 @@ fn draw_statement(tape: &Tape, index: usize) -> Planned {
     let params: Vec<ParamType> = (0..param_count)
         .map(|_| {
             let storage = storage(tape);
-            if tape.bool("scalar param") {
-                ParamType::Scalar(storage)
-            } else {
-                ParamType::Array(storage)
-            }
+            if tape.bool("scalar param") { ParamType::Scalar(storage) } else { ParamType::Array(storage) }
         })
         .collect();
     let columns: Option<Vec<(String, Storage)>> = if tape.bool("returns rows") {
@@ -208,9 +194,8 @@ fn draw_statement(tape: &Tape, index: usize) -> Planned {
         _ => Describe::WrongReturns,
     };
     let runs = tape.int_in(0..=EXECUTIONS_MOST, "executions");
-    let executions = (0..runs)
-        .map(|_| tape.span("execution", |tape| draw_execution(tape, &params, columns.as_deref())))
-        .collect();
+    let executions =
+        (0..runs).map(|_| tape.span("execution", |tape| draw_execution(tape, &params, columns.as_deref()))).collect();
     Planned {
         text: format!("select {index}"),
         params,
@@ -223,11 +208,7 @@ fn draw_statement(tape: &Tape, index: usize) -> Planned {
     }
 }
 
-fn draw_execution(
-    tape: &Tape,
-    params: &[ParamType],
-    columns: Option<&[(String, Storage)]>,
-) -> Execution {
+fn draw_execution(tape: &Tape, params: &[ParamType], columns: Option<&[(String, Storage)]>) -> Execution {
     let values = params
         .iter()
         .map(|param| match *param {
@@ -245,9 +226,7 @@ fn draw_execution(
     let rows: Vec<Vec<Owned>> = match columns {
         Some(columns) => {
             let height = tape.int_in(0..=4usize, "rows");
-            (0..height)
-                .map(|_| columns.iter().map(|(_, storage)| value(tape, *storage, true)).collect())
-                .collect()
+            (0..height).map(|_| columns.iter().map(|(_, storage)| value(tape, *storage, true)).collect()).collect()
         }
         None => Vec::new(),
     };
@@ -256,14 +235,7 @@ fn draw_execution(
         1 => Answer::CommitFails,
         _ => Answer::Rows,
     };
-    Execution {
-        values,
-        rows,
-        count: tape.int("count"),
-        answer,
-        cut: draw_cut(tape),
-        notice: tape.bool("notice"),
-    }
+    Execution { values, rows, count: tape.int("count"), answer, cut: draw_cut(tape), notice: tape.bool("notice") }
 }
 
 /// Another type than `oid`, for a description that differs.
@@ -302,19 +274,10 @@ enum PeerStage {
 enum Reading {
     None,
     /// `Parse` of statement `k` read; `described` once its `Describe` is.
-    Prepare {
-        k: usize,
-        described: bool,
-    },
+    Prepare { k: usize, described: bool },
     /// `Bind` of statement `k`'s `j`th query read; `executed` once its `Execute` is.
-    Query {
-        k: usize,
-        j: usize,
-        executed: bool,
-    },
-    Close {
-        k: usize,
-    },
+    Query { k: usize, j: usize, executed: bool },
+    Close { k: usize },
 }
 
 struct Peer<'p> {
@@ -338,11 +301,9 @@ struct Peer<'p> {
 
 /// The statement a server-side name is, by plan index.
 fn statement_of(name: &[u8]) -> Result<usize, String> {
-    let digits = name
-        .strip_prefix(b"blaze_")
-        .ok_or_else(|| format!("a statement named {:?}", String::from_utf8_lossy(name)))?;
-    let text =
-        core::str::from_utf8(digits).map_err(|e| format!("a statement name not UTF-8: {e}"))?;
+    let digits =
+        name.strip_prefix(b"blaze_").ok_or_else(|| format!("a statement named {:?}", String::from_utf8_lossy(name)))?;
+    let text = core::str::from_utf8(digits).map_err(|e| format!("a statement name not UTF-8: {e}"))?;
     text.parse().map_err(|e| format!("a statement named blaze_{text}: {e}"))
 }
 
@@ -378,18 +339,14 @@ impl<'p> Peer<'p> {
             if self.stopped {
                 return Ok(());
             }
-            let next = self
-                .frontend
-                .next()
-                .map_err(|why| Broke::Oracle(format!("the client wrote {why}")))?;
+            let next = self.frontend.next().map_err(|why| Broke::Oracle(format!("the client wrote {why}")))?;
             let Some((tag, body)) = next else { return Ok(()) };
             self.on_message(tag, &body)?;
         }
     }
 
     fn on_message(&mut self, tag: u8, body: &[u8]) -> Result<(), Broke> {
-        let bad =
-            |why: String| Broke::Oracle(format!("the client's {:?} message: {why}", char::from(tag)));
+        let bad = |why: String| Broke::Oracle(format!("the client's {:?} message: {why}", char::from(tag)));
         let mut reader = Body(body);
         match (&self.stage, tag) {
             (PeerStage::Startup, 0) => {
@@ -415,11 +372,8 @@ impl<'p> Peer<'p> {
                         self.stage = PeerStage::Password;
                     }
                     AuthPlan::Scram { plus, .. } => {
-                        let offer: &[u8] = if plus {
-                            b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0"
-                        } else {
-                            b"SCRAM-SHA-256\0\0"
-                        };
+                        let offer: &[u8] =
+                            if plus { b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0" } else { b"SCRAM-SHA-256\0\0" };
                         authentication(&mut self.out, 10, offer);
                         self.stage = PeerStage::SaslInitial;
                     }
@@ -438,10 +392,7 @@ impl<'p> Peer<'p> {
             (PeerStage::SaslInitial, b'p') => {
                 let mechanism = reader.cstr().map_err(bad)?;
                 if mechanism != b"SCRAM-SHA-256" {
-                    return oracle(format!(
-                        "the client chose {:?}",
-                        String::from_utf8_lossy(mechanism)
-                    ));
+                    return oracle(format!("the client chose {:?}", String::from_utf8_lossy(mechanism)));
                 }
                 let len = reader.i32().map_err(bad)?;
                 let first = reader.take(usize::try_from(len).unwrap_or(usize::MAX)).map_err(bad)?;
@@ -449,8 +400,7 @@ impl<'p> Peer<'p> {
                 let AuthPlan::Scram { iterations, .. } = self.plan.auth else {
                     return Err(Broke::Harness("SASL without a SCRAM plan".to_string()));
                 };
-                let server =
-                    ScramServer::new(first, b"a salt of the server's", iterations).map_err(bad)?;
+                let server = ScramServer::new(first, b"a salt of the server's", iterations).map_err(bad)?;
                 authentication(&mut self.out, 11, &server.server_first);
                 self.stage = PeerStage::SaslResponse(server);
             }
@@ -462,17 +412,8 @@ impl<'p> Peer<'p> {
                 self.stage = PeerStage::Ready;
             }
             (PeerStage::Ready, _) => self.on_round(tag, reader).map_err(bad)?,
-            (
-                PeerStage::Startup
-                | PeerStage::Password
-                | PeerStage::SaslInitial
-                | PeerStage::SaslResponse(_),
-                _,
-            ) => {
-                return oracle(format!(
-                    "the client sent {:?} where the server did not expect it",
-                    char::from(tag)
-                ));
+            (PeerStage::Startup | PeerStage::Password | PeerStage::SaslInitial | PeerStage::SaslResponse(_), _) => {
+                return oracle(format!("the client sent {:?} where the server did not expect it", char::from(tag)));
             }
         }
         Ok(())
@@ -519,9 +460,7 @@ impl<'p> Peer<'p> {
                 let k = statement_of(reader.cstr()?)?;
                 let planned = self.statement(k)?;
                 if !self.parsed[k] {
-                    return Err(format!(
-                        "a Bind of statement {k}, which the server has not parsed"
-                    ));
+                    return Err(format!("a Bind of statement {k}, which the server has not parsed"));
                 }
                 if planned.describe != Describe::Right {
                     return Err(format!(
@@ -603,10 +542,8 @@ impl<'p> Peer<'p> {
             parameter_description(out, &oids);
             match &planned.columns {
                 Some(columns) => {
-                    let mut described: Vec<(String, u32)> = columns
-                        .iter()
-                        .map(|(name, storage)| (name.clone(), codec::scalar_oid(*storage)))
-                        .collect();
+                    let mut described: Vec<(String, u32)> =
+                        columns.iter().map(|(name, storage)| (name.clone(), codec::scalar_oid(*storage))).collect();
                     match planned.describe {
                         Describe::WrongColumnType(at) => {
                             if let Some(column) = described.get_mut(at) {
@@ -619,18 +556,12 @@ impl<'p> Peer<'p> {
                             }
                         }
                         Describe::WrongCount => described.push(("extra".to_string(), codec::INT8)),
-                        Describe::Right
-                        | Describe::WrongParam(_)
-                        | Describe::WrongReturns
-                        | Describe::Error => {}
+                        Describe::Right | Describe::WrongParam(_) | Describe::WrongReturns | Describe::Error => {}
                     }
-                    let described: Vec<(&str, u32)> =
-                        described.iter().map(|(n, o)| (n.as_str(), *o)).collect();
+                    let described: Vec<(&str, u32)> = described.iter().map(|(n, o)| (n.as_str(), *o)).collect();
                     row_description(out, &described);
                 }
-                None if planned.describe == Describe::WrongReturns => {
-                    row_description(out, &[("n", codec::INT8)])
-                }
+                None if planned.describe == Describe::WrongReturns => row_description(out, &[("n", codec::INT8)]),
                 None => message(out, b'n', &[]),
             }
             self.parsed[k] = true;
@@ -642,8 +573,7 @@ impl<'p> Peer<'p> {
 
     fn answer_query(&mut self, k: usize, j: usize) -> Result<(), String> {
         let planned = self.statement(k)?;
-        let execution =
-            planned.executions.get(j).ok_or_else(|| format!("no query {j} of statement {k}"))?;
+        let execution = planned.executions.get(j).ok_or_else(|| format!("no query {j} of statement {k}"))?;
         if execution.cut == Cut::Silent {
             self.stopped = true;
             return Ok(());
@@ -716,8 +646,7 @@ fn check_bind(reader: &mut Body<'_>, params: &[ParamType], values: &[Value]) -> 
             }
             (ParamType::Array(storage), Value::Array(items), Some(body)) => {
                 codec::decode_array(storage, body).map(|mut elements| {
-                    let got: Vec<Option<Owned>> =
-                        elements.by_ref().map(|it| it.ok().map(Owned::of)).collect();
+                    let got: Vec<Option<Owned>> = elements.by_ref().map(|it| it.ok().map(Owned::of)).collect();
                     elements.finish().is_ok()
                         && got.len() == items.len()
                         && got.iter().zip(items).all(|(got, want)| got.as_ref() == Some(want))
@@ -725,9 +654,7 @@ fn check_bind(reader: &mut Body<'_>, params: &[ParamType], values: &[Value]) -> 
             }
             (ParamType::Scalar(_), Value::Array(_), Some(_))
             | (ParamType::Array(_), Value::Of(_), Some(_))
-            | (ParamType::Scalar(_) | ParamType::Array(_), Value::Of(_) | Value::Array(_), None) => {
-                Ok(false)
-            }
+            | (ParamType::Scalar(_) | ParamType::Array(_), Value::Of(_) | Value::Array(_), None) => Ok(false),
         };
         if decoded != Ok(true) {
             return Err(format!("parameter {index} is not {value:?}: {decoded:?}"));
@@ -919,18 +846,14 @@ impl<'p> Run<'p> {
             let said = match event {
                 Event::Ready => Said::Ready,
                 Event::Prepared { statement } => Said::Prepared(statement, End::Prepared),
-                Event::PrepareFailed { statement, error } => {
-                    Said::Prepared(statement, end_of(&error))
-                }
+                Event::PrepareFailed { statement, error } => Said::Prepared(statement, end_of(&error)),
                 Event::Row { id, columns } => {
                     let mut values = Vec::with_capacity(columns.len());
                     for value in columns.iter() {
                         match value {
                             Ok(value) => values.push(Owned::of(value)),
                             Err(error) => {
-                                return oracle(format!(
-                                    "a value of {id}'s row does not decode: {error}"
-                                ));
+                                return oracle(format!("a value of {id}'s row does not decode: {error}"));
                             }
                         }
                     }
@@ -1004,9 +927,7 @@ impl<'p> Run<'p> {
             if issued.end.is_none() && issued.deadline <= self.now {
                 return oracle(format!(
                     "{:?} outlived its deadline {} (now {})",
-                    issued.round,
-                    issued.deadline,
-                    self.now
+                    issued.round, issued.deadline, self.now
                 ));
             }
         }
@@ -1016,11 +937,7 @@ impl<'p> Run<'p> {
     fn ack(&mut self, all: bool) -> Result<bool, Broke> {
         let Some(bytes) = self.connection.next_send() else { return Ok(false) };
         let len = bytes.len();
-        let n = if all {
-            len
-        } else {
-            self.tape.int_in(1..=len, "socket takes")
-        };
+        let n = if all { len } else { self.tape.int_in(1..=len, "socket takes") };
         let chunk = bytes.get(..n).unwrap_or(bytes).to_vec();
         self.connection.sent(n);
         self.peer.take(&chunk)?;
@@ -1032,11 +949,7 @@ impl<'p> Run<'p> {
         let avail = self.peer.out.len() - self.delivered;
         let mut moved = false;
         if avail > 0 {
-            let n = if all {
-                avail
-            } else {
-                self.tape.int_in(1..=avail, "delivered")
-            };
+            let n = if all { avail } else { self.tape.int_in(1..=avail, "delivered") };
             let chunk = &self.peer.out[self.delivered..self.delivered + n];
             self.connection.received(chunk);
             self.delivered += n;
@@ -1093,23 +1006,14 @@ impl<'p> Run<'p> {
             Ask::Prepare(k) => {
                 let planned = &plan.statements[k];
                 let deadline = self.now + self.tape.int_in(1..=5_000u64, "prepare deadline");
-                let columns: Vec<(&str, Storage)> = planned
-                    .columns
-                    .iter()
-                    .flatten()
-                    .map(|(name, storage)| (name.as_str(), *storage))
-                    .collect();
+                let columns: Vec<(&str, Storage)> =
+                    planned.columns.iter().flatten().map(|(name, storage)| (name.as_str(), *storage)).collect();
                 let returns = match planned.columns {
                     Some(_) => Expect::Rows(&columns),
                     None => Expect::Count,
                 };
-                let refused = self.connection.prepare(
-                    statement_id(k),
-                    &planned.text,
-                    &planned.params,
-                    returns,
-                    deadline,
-                );
+                let refused =
+                    self.connection.prepare(statement_id(k), &planned.text, &planned.params, returns, deadline);
                 self.asked[k].prepared = true;
                 match refused {
                     Ok(()) => self.seen.issued.push(Issued {
@@ -1119,9 +1023,7 @@ impl<'p> Run<'p> {
                         end: None,
                     }),
                     Err(refused) => {
-                        return oracle(format!(
-                            "the prepare of statement {k} was refused: {refused}"
-                        ));
+                        return oracle(format!("the prepare of statement {k} was refused: {refused}"));
                     }
                 }
             }
@@ -1160,9 +1062,7 @@ impl<'p> Run<'p> {
                         });
                     }
                     Err(refused) => {
-                        return oracle(format!(
-                            "{id} on a prepared statement was refused: {refused}"
-                        ));
+                        return oracle(format!("{id} on a prepared statement was refused: {refused}"));
                     }
                 }
             }
@@ -1180,10 +1080,7 @@ impl<'p> Run<'p> {
                 }
                 let got = self.connection.query(QueryId(u64::MAX), statement, &[], self.now + 1);
                 if got != Err(want) {
-                    return oracle(format!(
-                        "a query on statement {k} ({:?}) gave {got:?}, not {want:?}",
-                        asked.outcome
-                    ));
+                    return oracle(format!("a query on statement {k} ({:?}) gave {got:?}, not {want:?}", asked.outcome));
                 }
             }
             Ask::Close(k) => {
@@ -1212,12 +1109,7 @@ impl<'p> Run<'p> {
 /// every deadline; then the ends are held to the plan.
 fn run(tape: &Tape, plant: Option<Plant>) -> Result<(), Broke> {
     let plan = tape.span("plan", draw_plan);
-    let config = Config {
-        user: USER,
-        database: DATABASE,
-        password: PASSWORD,
-        startup_deadline: plan.startup_deadline,
-    };
+    let config = Config { user: USER, database: DATABASE, password: PASSWORD, startup_deadline: plan.startup_deadline };
     let nonce: [u8; 18] = core::array::from_fn(|at| u8::try_from(at).unwrap().wrapping_mul(37));
     let mut connection = Connection::new(config, nonce, Global);
     if let Some(plant) = plant {
@@ -1260,9 +1152,7 @@ fn run(tape: &Tape, plant: Option<Plant>) -> Result<(), Broke> {
     loop {
         rounds += 1;
         if rounds > ROUNDS_MOST {
-            return Err(Broke::Harness(format!(
-                "the exchange did not settle in {ROUNDS_MOST} rounds"
-            )));
+            return Err(Broke::Harness(format!("the exchange did not settle in {ROUNDS_MOST} rounds")));
         }
         let asked = match run.asks().first() {
             Some(&ask) => {
@@ -1277,8 +1167,7 @@ fn run(tape: &Tape, plant: Option<Plant>) -> Result<(), Broke> {
             break;
         }
     }
-    let last =
-        run.seen.issued.iter().map(|it| it.deadline).max().unwrap_or(0).max(plan.startup_deadline);
+    let last = run.seen.issued.iter().map(|it| it.deadline).max().unwrap_or(0).max(plan.startup_deadline);
     run.tick(last)?;
     check_ends(&run)
 }
@@ -1311,19 +1200,15 @@ fn check_ends(run: &Run<'_>) -> Result<(), Broke> {
             (false, Some(_)) | (_, None) => {
                 // Not answered whole: it failed, by the close, its deadline or its own answer's
                 // failure, with only a prefix of its own rows.
-                let own_failure = expected.as_ref().is_some_and(|(want, _)| {
-                    want == end && !matches!(want, End::Done(_) | End::Prepared)
-                });
+                let own_failure = expected
+                    .as_ref()
+                    .is_some_and(|(want, _)| want == end && !matches!(want, End::Done(_) | End::Prepared));
                 if !(matches!(end, End::Deadline | End::Closed) || own_failure) {
                     return oracle(format!("{round:?} was not answered whole and ended {end:?}"));
                 }
-                let prefix =
-                    issued.rows.len() <= own.len() && issued.rows[..] == own[..issued.rows.len()];
+                let prefix = issued.rows.len() <= own.len() && issued.rows[..] == own[..issued.rows.len()];
                 if !prefix {
-                    return oracle(format!(
-                        "{round:?} got rows {:?}, not a prefix of its own",
-                        issued.rows
-                    ));
+                    return oracle(format!("{round:?} got rows {:?}, not a prefix of its own", issued.rows));
                 }
             }
         }
@@ -1350,11 +1235,5 @@ fn every_round_ends_once_with_its_own_rows() {
 /// next round's. The oracle must see it, and the same cases with the honest core must pass.
 #[test]
 fn the_oracle_catches_a_core_that_does_not_skip_to_ready() {
-    blaze_sim::control(
-        blaze_sim::Config::cases(600),
-        None,
-        Some(Plant::NoSkipToReady),
-        "",
-        run,
-    );
+    blaze_sim::control(blaze_sim::Config::cases(600), None, Some(Plant::NoSkipToReady), "", run);
 }

@@ -133,7 +133,10 @@ fn word64(value: usize) -> u64 {
 // Stage-0 lacks core::mem::DropGuard. Keep the payload private so only dismissal
 // or destruction can move it out, including when a table operation unwinds.
 mod guard {
-    use core::{mem::ManuallyDrop, ops::{Deref, DerefMut}};
+    use core::{
+        mem::ManuallyDrop,
+        ops::{Deref, DerefMut},
+    };
 
     pub(super) struct DropGuard<T, F: FnOnce(T)> {
         inner: ManuallyDrop<(T, F)>,
@@ -187,7 +190,6 @@ pub mod frame_map;
 mod fx;
 pub mod hash_map;
 pub mod hash_set;
-pub mod unmanaged_map;
 mod key;
 pub mod order;
 #[cfg(test)]
@@ -204,26 +206,27 @@ pub mod shared;
 mod sip;
 #[cfg(test)]
 mod tests;
+pub mod unmanaged_map;
 
 pub use ahash::{AHashState, AHasher};
 pub use blake3::{Blake3, Blake3Hasher};
+/// Why a `try_reserve` was refused: blaze-own's, the one allocation failure of the tree.
+pub use blaze_own::AllocFailure;
 pub use digest::{DigestKey, DigestState, digest_word, fold_part};
 pub use fnv::{Fnv1a32, Fnv1a64, fnv1a_32, fnv1a_64};
 pub use frame_map::FrameMap;
 pub use fx::{FxHasher, FxState};
-pub use unmanaged_map::UnmanagedMap;
-pub use key::{BuildKeyHasher, ByHash, ByHashSet, KeyHasher};
-pub use sip::{LazyKey, SipHasher, SipKey};
-pub use order::{OrderMap, OrderMapOpts, OrderSet, OrderSetOpts};
-pub use plain::{KeyHash, PlainKey, hash_plain};
 pub use hash_map::{Map, MapOpts};
 pub use hash_set::{Set, SetOpts};
+pub use key::{BuildKeyHasher, ByHash, ByHashSet, KeyHasher};
+pub use order::{OrderMap, OrderMapOpts, OrderSet, OrderSetOpts};
+pub use plain::{KeyHash, PlainKey, hash_plain};
 /// The shared tables' options (`shared::MapOpts`, `shared::SetOpts`), named apart from the
 /// single-owner ones:
 /// `blaze_core::SharedMap::new(SharedMapOpts { name, hasher, alloc, capacity: None })`.
 pub use shared::{MapOpts as SharedMapOpts, SetOpts as SharedSetOpts};
-/// Why a `try_reserve` was refused: blaze-own's, the one allocation failure of the tree.
-pub use blaze_own::AllocFailure;
+pub use sip::{LazyKey, SipHasher, SipKey};
+pub use unmanaged_map::UnmanagedMap;
 
 /// A borrowed form of a key that a table is asked with (`map.get(&("a", 1))` for a key of
 /// `(String, u32)`, through a type that compares to it); every `Q: Eq` that a key `Borrow`s is

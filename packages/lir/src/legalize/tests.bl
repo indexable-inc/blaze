@@ -5,12 +5,12 @@ use blaze_own::testing::{TestHeap, heap};
 
 use super::{LegalizeError, QuadRoutines, SoftFloat, VectorTarget, legalize, legalize_for};
 use crate::{
-    tests::{must_ok, must_ok_msg, must_some, must_some_msg},
     BlockKind, Builder, Flags, Full, Func, Op, Ty, Value, View,
     builder::{Param, Variadic},
     eval::{Outcome, Val, run_in},
     func::{Conv, RefId, RefKind},
     print,
+    tests::{must_ok, must_ok_msg, must_some, must_some_msg},
     ty::Scalar,
 };
 
@@ -138,7 +138,10 @@ fn only_wide_arguments_split_and_only_reductions_read_lanes() {
         let results = [product(a), product(c)];
         b.ret(&results);
         let mut func = must_ok_msg(b.finish_checked(), "mixed vector widths");
-        must_ok_msg(legalize_for(&mut func, &|_| None, heap().alloc(), Some(&Registers(native))), "split the wide argument");
+        must_ok_msg(
+            legalize_for(&mut func, &|_| None, heap().alloc(), Some(&Registers(native))),
+            "split the wide argument",
+        );
         let view = func.view();
         assert_eq!(view.params(join).len(), 3);
         assert!(view.params(join).all(|i| Ty(view.tys[i]) == native));
@@ -190,7 +193,10 @@ fn rejected_vector_params_repack_after_the_full_prefix() {
         b.ret(&[result]);
 
         let mut func = must_ok_msg(b.finish_checked(), "two vector parameters and a scalar");
-        must_ok_msg(legalize_for(&mut func, &|_| None, heap().alloc(), Some(&ScalarParams(Registers(native)))), "scalar edges");
+        must_ok_msg(
+            legalize_for(&mut func, &|_| None, heap().alloc(), Some(&ScalarParams(Registers(native)))),
+            "scalar edges",
+        );
         let view = func.view();
         let scalars = 2 * crate::index(vector.lanes());
         assert_eq!(view.params(join).len(), scalars + 1);
@@ -309,7 +315,8 @@ fn scalarize_add_v4i32() {
             _ => crate::arith::low_u32(u128::from(next(&mut state))),
         });
         let args: [Val; 8] = core::array::from_fn(|k| Val::Int(u128::from(inputs[k])));
-        let outcome = must_ok_msg(run_in(func.view(), &args, 10_000, TestHeap), "the scalar function runs in the evaluator");
+        let outcome =
+            must_ok_msg(run_in(func.view(), &args, 10_000, TestHeap), "the scalar function runs in the evaluator");
         let Outcome::Returned(values) = outcome else {
             panic!("case {case}: {outcome:?}");
         };
@@ -333,7 +340,10 @@ fn f128_add_becomes_call() {
     assert_eq!((stats.calls, stats.routines), (1, SoftFloat::AddTf3.bit()), "{stats:?}");
     let text = print(func.view());
     let callee = addtf3.to_string();
-    assert!(text.lines().any(|line| line.contains("= call") && line.contains(&callee)), "no call of {callee} (__addtf3):\n{text}");
+    assert!(
+        text.lines().any(|line| line.contains("= call") && line.contains(&callee)),
+        "no call of {callee} (__addtf3):\n{text}"
+    );
     assert!(!text.contains("fadd"), "an `fadd` is left:\n{text}");
 
     let (mut unbound, _) = add_f128();

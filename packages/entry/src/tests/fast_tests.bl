@@ -1,4 +1,3 @@
-
 use blaze_runtime::mem::{Frame, KindSet, TASK_FRAME, Tag, interp_search_by_prefix};
 
 fn test_frame() -> Frame {

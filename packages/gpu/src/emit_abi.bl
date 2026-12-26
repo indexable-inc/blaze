@@ -73,8 +73,9 @@ impl RootFieldTy {
     const fn msl_comment(self) -> Option<&'static str> {
         match self {
             Self::TexId => Some("TexId"),
-            Self::F32 | Self::U32 | Self::Vec4 | Self::GpuPtrF32Const
-            | Self::GpuPtrF32Mut | Self::GpuPtrU32Const => None,
+            Self::F32 | Self::U32 | Self::Vec4 | Self::GpuPtrF32Const | Self::GpuPtrF32Mut | Self::GpuPtrU32Const => {
+                None
+            }
         }
     }
 
@@ -167,14 +168,16 @@ impl<'a> UnifiedKernelDesc<'a> {
         let valid = match self.kind {
             UnifiedKernelKind::Compute { workgroup } => crate::entry::check_workgroup(workgroup).is_ok(),
             UnifiedKernelKind::ProgrammableVertex { vertex_ptr_field } => self.root_fields.iter().any(|f| {
-                f.name == vertex_ptr_field && matches!(
-                    f.ty,
-                    RootFieldTy::GpuPtrF32Const | RootFieldTy::GpuPtrF32Mut | RootFieldTy::GpuPtrU32Const
-                )
+                f.name == vertex_ptr_field
+                    && matches!(
+                        f.ty,
+                        RootFieldTy::GpuPtrF32Const | RootFieldTy::GpuPtrF32Mut | RootFieldTy::GpuPtrU32Const
+                    )
             }),
-            UnifiedKernelKind::BindlessFragment { tex_base_field } => self.root_fields.iter().any(|f| {
-                f.name == tex_base_field && matches!(f.ty, RootFieldTy::TexId | RootFieldTy::U32)
-            }),
+            UnifiedKernelKind::BindlessFragment { tex_base_field } => self
+                .root_fields
+                .iter()
+                .any(|f| f.name == tex_base_field && matches!(f.ty, RootFieldTy::TexId | RootFieldTy::U32)),
         };
         if valid { Ok(()) } else { Err(fmt::Error) }
     }
@@ -218,8 +221,9 @@ impl<'a> UnifiedKernelDesc<'a> {
         let hash = self.shader_hash();
         match self.kind {
             UnifiedKernelKind::Compute { .. } => PipelineKey::for_compute(hash),
-            UnifiedKernelKind::ProgrammableVertex { .. }
-            | UnifiedKernelKind::BindlessFragment { .. } => match self.raster {
+            UnifiedKernelKind::ProgrammableVertex { .. } | UnifiedKernelKind::BindlessFragment { .. } => match self
+                .raster
+            {
                 Some(raster) => PipelineKey::for_raster(hash, &raster),
                 None => PipelineKey::for_raster(hash, &ThinRasterDesc::EMPTY),
             },
@@ -267,10 +271,7 @@ pub fn emit_unified_msl<W: Write>(desc: &UnifiedKernelDesc<'_>, out: &mut W) -> 
             )?;
         }
         UnifiedKernelKind::BindlessFragment { .. } => {
-            writeln!(
-                out,
-                "// ABI: single root pointer at [[buffer(0)]] + 32-bit TexId bindless heap"
-            )?;
+            writeln!(out, "// ABI: single root pointer at [[buffer(0)]] + 32-bit TexId bindless heap")?;
         }
     }
 
@@ -354,10 +355,7 @@ pub fn emit_unified_wgsl<W: Write>(desc: &UnifiedKernelDesc<'_>, out: &mut W) ->
     desc.validate_root()?;
     let key = desc.pipeline_key();
     writeln!(out, "// PipelineKey: 0x{:016x} ({})", key.raw(), stage_label(desc.kind))?;
-    writeln!(
-        out,
-        "// ABI: single root-data storage binding at @group(0) @binding(0) (zero binding-table bloat)"
-    )?;
+    writeln!(out, "// ABI: single root-data storage binding at @group(0) @binding(0) (zero binding-table bloat)")?;
 
     writeln!(out, "struct {} {{", desc.root_struct_name)?;
     for (index, field) in desc.root_fields.iter().enumerate() {
@@ -418,10 +416,7 @@ pub fn emit_unified_wgsl<W: Write>(desc: &UnifiedKernelDesc<'_>, out: &mut W) ->
             writeln!(out, "    @location(0) uv: vec2<f32>,")?;
             writeln!(out, "}}")?;
             writeln!(out)?;
-            writeln!(
-                out,
-                "// Bindless fragment sampling indexed by 32-bit TexId root.{tex_base_field}."
-            )?;
+            writeln!(out, "// Bindless fragment sampling indexed by 32-bit TexId root.{tex_base_field}.")?;
             writeln!(out, "@fragment")?;
             writeln!(out, "fn {}(in: {}_in) -> @location(0) vec4<f32> {{", desc.name, desc.name)?;
             writeln!(out, "    let offset: u32 = 0u;")?;
@@ -439,10 +434,7 @@ pub fn emit_unified_wgsl<W: Write>(desc: &UnifiedKernelDesc<'_>, out: &mut W) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        RootField, RootFieldTy, UnifiedKernelDesc, UnifiedKernelKind, emit_unified_msl,
-        emit_unified_wgsl,
-    };
+    use super::{RootField, RootFieldTy, UnifiedKernelDesc, UnifiedKernelKind, emit_unified_msl, emit_unified_wgsl};
     use crate::abi::{DepthFormat, PipelineKey, PixelFormat, ThinRasterDesc};
     use crate::emit::StackWriter;
     use core::fmt::{self, Write};
@@ -555,10 +547,8 @@ mod tests {
 
     #[test]
     fn emit_bindless_fragment_uses_32bit_tex_id_and_inline_sampler() -> fmt::Result {
-        const FIELDS: [RootField; 2] = [
-            RootField { name: "tex_base", ty: RootFieldTy::TexId },
-            RootField { name: "tint", ty: RootFieldTy::Vec4 },
-        ];
+        const FIELDS: [RootField; 2] =
+            [RootField { name: "tex_base", ty: RootFieldTy::TexId }, RootField { name: "tint", ty: RootFieldTy::Vec4 }];
         let raster = ThinRasterDesc::single_color(PixelFormat::Rgba16Float, Some(DepthFormat::Depth32Float));
         let desc = UnifiedKernelDesc {
             name: "pbr_fs",

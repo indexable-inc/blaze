@@ -4,7 +4,6 @@
 
 use alloc::{sync::Arc, vec::Vec};
 
-
 /// The things a capability reaches: every one, or only those listed.
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: a refcount
 pub enum Allowed<T> {
@@ -14,7 +13,14 @@ pub enum Allowed<T> {
 
 impl<T: Clone + PartialEq> Allowed<T> {
     /// Nothing at all.
-    #[blaze::limit(block, io, suspend, positions, state, trusted = "empty Arc<[T]> allocation never blocks, suspends, or mutates ambient state")]
+    #[blaze::limit(
+        block,
+        io,
+        suspend,
+        positions,
+        state,
+        trusted = "empty Arc<[T]> allocation never blocks, suspends, or mutates ambient state"
+    )]
     #[blaze::limit(block, trusted = "empty Arc<[T]> allocation never blocks")]
     pub fn nothing() -> Allowed<T> {
         // alloc: once per capability that reaches nothing, an empty list's count.

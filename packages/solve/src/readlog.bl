@@ -80,7 +80,9 @@ impl<'a> SegLog<'a> {
         let i = crate::index(id);
         crate::error::row(i)?;
         if i >= columns.last.len() {
-            with alloc = alloc { columns.last.try_resize(i + 1, NONE).map_err(SolveError::Allocation)?; }
+            with alloc = alloc {
+                columns.last.try_resize(i + 1, NONE).map_err(SolveError::Allocation)?;
+            }
         }
         let last = columns.last.get_mut(i).ok_or(SolveError::Limit(crate::error::Limit::Table))?;
         let p = *last;
@@ -129,7 +131,10 @@ impl<'a> SegLog<'a> {
                 *last = p;
                 continue;
             }
-            let (Some(dst), Some(prev)) = (columns.log.get_mut(crate::index(w)), columns.prev.get_mut(crate::index(w))) else { return };
+            let (Some(dst), Some(prev)) = (columns.log.get_mut(crate::index(w)), columns.prev.get_mut(crate::index(w)))
+            else {
+                return
+            };
             *dst = id;
             *prev = p;
             *last = w;

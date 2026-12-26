@@ -115,12 +115,8 @@ impl HostPortWhy {
             HostPortWhy::EmptyHost => "has no host",
             HostPortWhy::AddressTooLong => "exceeds 259 bytes including the port",
             HostPortWhy::HostTooLong => "has a host longer than 253 bytes",
-            HostPortWhy::BadLabel => {
-                "has a malformed DNS label or a noncanonical IPv4 address"
-            }
-            HostPortWhy::BadByte => {
-                "has a byte that is no letter, digit, `-` or `.` in its host name"
-            }
+            HostPortWhy::BadLabel => "has a malformed DNS label or a noncanonical IPv4 address",
+            HostPortWhy::BadByte => "has a byte that is no letter, digit, `-` or `.` in its host name",
             HostPortWhy::BadBrackets => "has a malformed bracketed IPv6 address",
             HostPortWhy::NoPort => "has no `:port` after its host",
             HostPortWhy::BadPort => "has a port that is not a number from 1 to 65535",
@@ -235,11 +231,7 @@ const fn bracketed_ipv6(bytes: &[u8]) -> bool {
 /// WHATWG treats a numeric last label as IPv4, including a bare `0x` prefix.
 #[blaze::limit(block, io, suspend, positions, state)]
 const fn numeric_label(bytes: &[u8]) -> bool {
-    let (hex, mut digits) = if let [b'0', b'x' | b'X', rest @ ..] = bytes {
-        (true, rest)
-    } else {
-        (false, bytes)
-    };
+    let (hex, mut digits) = if let [b'0', b'x' | b'X', rest @ ..] = bytes { (true, rest) } else { (false, bytes) };
     while let [byte, rest @ ..] = digits {
         let digit = if hex { byte.is_ascii_hexdigit() } else { byte.is_ascii_digit() };
         if !digit {
@@ -340,7 +332,14 @@ const fn port_of(mut digits: &[u8]) -> Result<u16, HostPortWhy> {
 }
 
 /// Check the parts once for both literal and runtime parsing.
-#[blaze::limit(block, io, suspend, positions, state, trusted = "slice::split_at returns sub-slices without mutating state")]
+#[blaze::limit(
+    block,
+    io,
+    suspend,
+    positions,
+    state,
+    trusted = "slice::split_at returns sub-slices without mutating state"
+)]
 #[blaze::limit(alloc, block)]
 const fn checked_parts(raw: &str) -> Result<(&str, u16), HostPortWhy> {
     // Bound the reverse search even for a missing colon or millions of port digits.
@@ -383,10 +382,14 @@ pub const fn refused(raw: &str) -> Option<HostPortWhy> {
 #[blaze::limit(alloc, block, io, suspend, positions, state)]
 pub const fn check_literal(raw: &str) {
     let refusal = refused(raw);
-    assert!(refusal.is_none(), "{}", match refusal {
-        Some(why) => why.says(),
-        None => "",
-    });
+    assert!(
+        refusal.is_none(),
+        "{}",
+        match refusal {
+            Some(why) => why.says(),
+            None => "",
+        }
+    );
 }
 
 impl HostPort {

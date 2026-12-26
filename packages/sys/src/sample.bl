@@ -267,7 +267,8 @@ pub struct Ring {
 }
 
 impl Ring {
-    pub const EMPTY: Ring = Ring { samples: [Sample::ZERO; RING], len: 0, seen: 0, stride: 1, parked: 0, stops: [0; 5] };
+    pub const EMPTY: Ring =
+        Ring { samples: [Sample::ZERO; RING], len: 0, seen: 0, stride: 1, parked: 0, stops: [0; 5] };
 
     /// An on-CPU sample offered: kept when its tick falls on the stride.
     #[inline]
@@ -375,7 +376,14 @@ pub(crate) fn take_records<#[blaze::limit(panic, alloc)] R: FnMut(u64) -> Option
         return;
     }
     let walked = walk_records(regs.fp, Stack { low: regs.sp, high: top }, read, plant);
-    ring.offer(Sample { pc: regs.pc & ADDRESS, frames: walked.frames, depth: walked.depth, stop: walked.stop, span, tick });
+    ring.offer(Sample {
+        pc: regs.pc & ADDRESS,
+        frames: walked.frames,
+        depth: walked.depth,
+        stop: walked.stop,
+        span,
+        tick,
+    });
 }
 
 /// The marks a writer reads with the ring.

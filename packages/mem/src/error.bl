@@ -70,9 +70,7 @@ impl std::error::Error for MemError {
     // dyn: std's `Error::source`, on an error path.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            MemError::Reserve { os, .. }
-            | MemError::Commit { os, .. }
-            | MemError::Evict { os, .. } => Some(os),
+            MemError::Reserve { os, .. } | MemError::Commit { os, .. } | MemError::Evict { os, .. } => Some(os),
             MemError::Exhausted { .. } | MemError::TooLarge { .. } => None,
         }
     }
@@ -124,10 +122,7 @@ impl SettingText {
 
 /// Visit valid text and its following invalid sequence without allocating.
 /// A truncated final sequence is one invalid chunk, as in lossy UTF-8 decoding.
-pub(crate) fn write_utf8_chunks(
-    bytes: &[u8],
-    mut write_chunk: impl FnMut(&str, &[u8]) -> fmt::Result,
-) -> fmt::Result {
+pub(crate) fn write_utf8_chunks(bytes: &[u8], mut write_chunk: impl FnMut(&str, &[u8]) -> fmt::Result) -> fmt::Result {
     for chunk in bytes.utf8_chunks() {
         write_chunk(chunk.valid(), chunk.invalid())?;
     }

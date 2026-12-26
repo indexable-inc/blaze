@@ -20,14 +20,14 @@ use blaze_own::planted::Planted;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_units::{Angle, Plain};
 
-use crate::{Limits, i64_f64};
 use crate::error::CompileError;
 use crate::graph::{CanonProfile, CanonSelect, Graph, SplineSpan, delta_m, m, margin_of};
 use crate::node::{Boolean, Detail, Edge, LoftContinuity, Node, NodeId, ProfileId, Shape};
 use crate::placement::LINEAR_GRID;
 use crate::plant::CadPlant;
-use crate::profile::Closed;
+use crate::profile::{Closed, SEG_WIDTH};
 use crate::tape::{self, Emit, Instr, Op, Rw, Source, TableKind, Tape};
+use crate::{Limits, i64_f64};
 
 type R = Result<u32, CompileError>;
 
@@ -44,7 +44,11 @@ pub struct CompileOpts<'a> {
 }
 
 /// The tape of `root` (see the module). The tape's level is the root's; its box the root's box.
-pub fn compile<'a, P: Planted<CadPlant>>(g: &Graph<'_, P>, root: NodeId, o: CompileOpts<'a>) -> Result<Tape<'a>, CompileError> {
+pub fn compile<'a, P: Planted<CadPlant>>(
+    g: &Graph<'_, P>,
+    root: NodeId,
+    o: CompileOpts<'a>,
+) -> Result<Tape<'a>, CompileError> {
     if !g.has(root) {
         return Err(CompileError::Foreign { id: root.0 });
     }
@@ -65,7 +69,8 @@ pub fn compile<'a, P: Planted<CadPlant>>(g: &Graph<'_, P>, root: NodeId, o: Comp
                 stack.pop();
                 continue;
             }
-            expansions = expansions.checked_sub(1).ok_or(CompileError::TooLong { most: u64::from(o.limits.most_instrs) })?;
+            expansions =
+                expansions.checked_sub(1).ok_or(CompileError::TooLong { most: u64::from(o.limits.most_instrs) })?;
             let mut f = top;
             pre(g, &mut e, &mut f)?;
             if let Some(t) = stack.last_mut() {
@@ -74,7 +79,9 @@ pub fn compile<'a, P: Planted<CadPlant>>(g: &Graph<'_, P>, root: NodeId, o: Comp
             let kids = f.kids().ok_or(CompileError::StorageOverflow)?;
             for &kid in kids.iter().rev() {
                 if memo.get(&kid).is_none() {
-                    with alloc = o.alloc { stack.try_push(Frame::new(kid.0, kid.1)).map_err(|err| CompileError::Alloc(err.why))? };
+                    with alloc = o.alloc {
+                        stack.try_push(Frame::new(kid.0, kid.1)).map_err(|err| CompileError::Alloc(err.why))?
+                    };
                 }
             }
             continue;
@@ -87,7 +94,8 @@ pub fn compile<'a, P: Planted<CadPlant>>(g: &Graph<'_, P>, root: NodeId, o: Comp
             *v = *memo.get(kid).ok_or(CompileError::Foreign { id: child.0 })?;
         }
         let v = post(g, &mut e, &top, vals, plant, o.detail)?;
-        let _previous = with alloc = alloc { memo.try_insert((top.id, top.at), v).map_err(|err| CompileError::Alloc(err.why))? };
+        let _previous =
+            with alloc = alloc { memo.try_insert((top.id, top.at), v).map_err(|err| CompileError::Alloc(err.why))? };
     }
     let r = *memo.get(&(root, [x, y, z])).ok_or(CompileError::Foreign { id: root.0 })?;
     tape::rebuild(Source::of_emit(&e), r, |_, _| Rw::Keep, g.level(root), g.aabb(root), o.limits, o.alloc, plant)
@@ -280,6 +288,37 @@ fn profile2d<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, pid: Prof
             e.push(Instr { op: Op::Path2, args: [u, v, 0, 0], extra: t })
         }
     }
+}
+
+/// The field of profile `pid` turned about an axis `offset` to the left of its origin.
+///
+/// An edge that lies on the axis bounds no material: the solid goes on across it. Its distance
+/// must not count, or the field is zero along the axis of every solid shaft.
+fn turned2d<P: Planted<CadPlant>>(
+    g: &Graph<'_, P>,
+    e: &mut Emit<'_>,
+    pid: ProfileId,
+    offset: i64,
+    u: u32,
+    v: u32,
+) -> R {
+    let Closed::Path { start, len } = g.profile_rec(pid).closed else {
+        return profile2d(g, e, pid, u, v);
+    };
+    let axis = -m(offset);
+    let on_axis = |row: &[f64]| matches!(*row, [x0, _, x1, _, _, _, _, b] if x0 == axis && x1 == axis && b == 0.0);
+    let rows = g.seg_rows(start, len);
+    if !rows.chunks_exact(SEG_WIDTH).any(on_axis) {
+        return profile2d(g, e, pid, u, v);
+    }
+    let alloc = e.alloc();
+    let mut open = with alloc = alloc { crate::work_vec::<f64>(rows.len()) }.map_err(CompileError::Alloc)?;
+    for row in rows.chunks_exact(SEG_WIDTH).filter(|row| !on_axis(row)) {
+        with alloc = alloc { open.try_extend_from_slice(row) }.map_err(CompileError::Alloc)?;
+    }
+    // One profile has two tables when a model both extrudes and turns it.
+    let t = e.table(TableKind::Path2, 1 << 32 | u64::from(pid.0), [0.0; 8], &open)?;
+    e.push(Instr { op: Op::Path2, args: [u, v, 0, 0], extra: t })
 }
 
 /// The local coordinates under the rows `k` (a rigid or affine inverse).
@@ -479,7 +518,8 @@ fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame) 
             let w = Angle::<Plain>::microarcsec(rate).as_radians();
             let th = e.mulk(z, w)?;
             let (c, s) = (e.un(Op::Cos, th)?, e.un(Op::Sin, th)?);
-            let (xc, ys, yc, xs) = (e.bin(Op::Mul, x, c)?, e.bin(Op::Mul, y, s)?, e.bin(Op::Mul, y, c)?, e.bin(Op::Mul, x, s)?);
+            let (xc, ys, yc, xs) =
+                (e.bin(Op::Mul, x, c)?, e.bin(Op::Mul, y, s)?, e.bin(Op::Mul, y, c)?, e.bin(Op::Mul, x, s)?);
             let c = [e.bin(Op::Add, xc, ys)?, e.bin(Op::Sub, yc, xs)?, z];
             one(f, inner, c);
         }
@@ -517,7 +557,14 @@ fn affine_of(key: &[i64; 12]) -> Result<Affine3, CompileError> {
 }
 
 /// The node's value from its operands' values, emitted.
-fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: [u32; 2], plant: P, detail: Detail) -> R {
+fn post<P: Planted<CadPlant>>(
+    g: &Graph<'_, P>,
+    e: &mut Emit<'_>,
+    f: &Frame,
+    v: [u32; 2],
+    plant: P,
+    detail: Detail,
+) -> R {
     let at = f.at;
     let [x, y, z] = at;
     let [lhs, rhs] = v;
@@ -547,7 +594,7 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
         Node::Revolve { profile, offset } => {
             let q = e.len2(x, y)?;
             let u = e.subk(q, m(offset))?;
-            profile2d(g, e, profile, u, z)
+            turned2d(g, e, profile, offset, u, z)
         }
         Node::Loft { start, len, lipschitz_ppm } => {
             let (z0, p0) = g.station(start);
@@ -719,11 +766,7 @@ fn lower_spline(e: &mut Emit<'_>, spans: &[SplineSpan], z_reg: u32, z_lo: f64, z
     }
     let rz0 = m(first.z0_nm);
     let rzn = m(last.z1_nm);
-    let zs = if rz0 <= z_lo && rzn >= z_hi {
-        z_reg
-    } else {
-        e.clampk(z_reg, rz0, rzn)?
-    };
+    let zs = if rz0 <= z_lo && rzn >= z_hi { z_reg } else { e.clampk(z_reg, rz0, rzn)? };
     let mut acc = None;
     for sp in spans {
         let za = m(sp.z0_nm);
@@ -764,11 +807,20 @@ fn lower_spline(e: &mut Emit<'_>, spans: &[SplineSpan], z_reg: u32, z_lo: f64, z
 }
 
 /// Lowers [`Node::GuidedLoft`] to existing tape ops.
-fn lower_guided_loft<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, id: NodeId, at: [u32; 3], idx: u32) -> R {
+fn lower_guided_loft<P: Planted<CadPlant>>(
+    g: &Graph<'_, P>,
+    e: &mut Emit<'_>,
+    id: NodeId,
+    at: [u32; 3],
+    idx: u32,
+) -> R {
     let gl = *g.guided_loft_rec(idx);
     let [x, y, z] = at;
     let (z0_nm, p0) = g.station(gl.stations_start);
-    let last = gl.stations_len.checked_sub(1).and_then(|i| gl.stations_start.checked_add(i))
+    let last = gl
+        .stations_len
+        .checked_sub(1)
+        .and_then(|i| gl.stations_start.checked_add(i))
         .ok_or(CompileError::StorageOverflow)?;
     let (zn_nm, _) = g.station(last);
     let (z0, zn) = (m(z0_nm), m(zn_nm));
@@ -796,12 +848,8 @@ fn lower_guided_loft<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, i
     } else {
         let th = lower_spline(e, g.spline_slice(twist), zc, z0, zn, 0.0)?;
         let (cs, sn) = (e.un(Op::Cos, th)?, e.un(Op::Sin, th)?);
-        let (xc, ys, yc, xs) = (
-            e.bin(Op::Mul, dx, cs)?,
-            e.bin(Op::Mul, dy, sn)?,
-            e.bin(Op::Mul, dy, cs)?,
-            e.bin(Op::Mul, dx, sn)?,
-        );
+        let (xc, ys, yc, xs) =
+            (e.bin(Op::Mul, dx, cs)?, e.bin(Op::Mul, dy, sn)?, e.bin(Op::Mul, dy, cs)?, e.bin(Op::Mul, dx, sn)?);
         (e.bin(Op::Add, xc, ys)?, e.bin(Op::Sub, yc, xs)?)
     };
 
@@ -904,7 +952,12 @@ fn lower_guided_loft<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, i
 }
 
 /// Lowers `r_eff(p) = profile(p) * mask(p)` and returns `(r_eff_reg, L_r)`.
-fn lower_var_radius<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, at: [u32; 3], field: u32) -> Result<(u32, f64), CompileError> {
+fn lower_var_radius<P: Planted<CadPlant>>(
+    g: &Graph<'_, P>,
+    e: &mut Emit<'_>,
+    at: [u32; 3],
+    field: u32,
+) -> Result<(u32, f64), CompileError> {
     let [x, y, z] = at;
     let vf = *g.var_field_rec(field);
     let prof_r = match vf.profile {
@@ -967,10 +1020,9 @@ fn lower_var_radius<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, at
         CanonSelect::All => prof_r,
         CanonSelect::Box { lo_nm, hi_nm, fade_nm } => {
             let mut q = [0u32; 3];
-            for ((qi, &coord), (&lo, &hi)) in core::iter::zip(
-                core::iter::zip(&mut q, &at),
-                core::iter::zip(&lo_nm, &hi_nm),
-            ) {
+            for ((qi, &coord), (&lo, &hi)) in
+                core::iter::zip(core::iter::zip(&mut q, &at), core::iter::zip(&lo_nm, &hi_nm))
+            {
                 let c = 0.5 * (m(lo) + m(hi));
                 let h = 0.5 * (m(hi) - m(lo));
                 let d = e.subk(coord, c)?;

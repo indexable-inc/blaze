@@ -8,14 +8,14 @@ use std::{
 use core::num::{NonZeroU32, NonZeroUsize};
 
 use ast::{HasModuleItem, HasName};
-use blaze_parallel::par;
-use blaze_runtime::io::{Io, Limits, SimWorld};
-use blaze_parallel::par::Grain;
-use blaze_snapshot::expect_file;
-use parser::Edition;
-use core::fmt::Write as _;
 use blaze_benchmark::bench;
+use blaze_parallel::par;
+use blaze_parallel::par::Grain;
+use blaze_runtime::io::{Io, Limits, SimWorld};
+use blaze_snapshot::expect_file;
 use blaze_workspace_root::repo_root;
+use core::fmt::Write as _;
+use parser::Edition;
 
 mod uniq;
 
@@ -72,13 +72,8 @@ fn main() {
 
 #[test]
 fn match_forms_share_the_scrutinee_and_arms() {
-    for (text, dot) in [
-        ("match x.foo() { 0 => 1, _ => 2 }", false),
-        ("x.foo().match { 0 => 1, _ => 2 }", true),
-    ] {
-        let Ok(ast::Expr::MatchExpr(m)) = ast::Expr::parse(text, Edition::CURRENT).ok() else {
-            panic!("{text}")
-        };
+    for (text, dot) in [("match x.foo() { 0 => 1, _ => 2 }", false), ("x.foo().match { 0 => 1, _ => 2 }", true)] {
+        let Ok(ast::Expr::MatchExpr(m)) = ast::Expr::parse(text, Edition::CURRENT).ok() else { panic!("{text}") };
         assert_eq!(m.is_postfix(), dot);
         assert_eq!(m.dot_token().is_some(), dot);
         let Some(keyword) = m.match_token() else { panic!("missing match keyword in {text}") };
@@ -145,8 +140,7 @@ fn benchmark_parser() {
 
     {
         let _b = bench("tree traversal");
-        let fn_names =
-            tree.syntax().descendants().filter_map(ast::Fn::cast).filter_map(|f| f.name()).count();
+        let fn_names = tree.syntax().descendants().filter_map(ast::Fn::cast).filter_map(|f| f.name()).count();
         assert_eq!(fn_names, 268);
     }
 }
@@ -223,15 +217,11 @@ fn self_hosting_parsing() -> std::io::Result<()> {
         !path.components().any(|component| component.as_os_str() == "test_data")
     });
 
-    assert!(
-        files.len() > 100,
-        "self_hosting_parsing found too few files - is it running in the right directory?"
-    );
+    assert!(files.len() > 100, "self_hosting_parsing found too few files - is it running in the right directory?");
 
     let errors: Vec<(PathBuf, Vec<SyntaxError>)> = par_map(&files, |file| {
         let text = read_text(file);
-        match SourceFile::parse_shared_with(text.as_str(), Edition::CURRENT, own_gates(&text)).ok()
-        {
+        match SourceFile::parse_shared_with(text.as_str(), Edition::CURRENT, own_gates(&text)).ok() {
             Ok(_) => None,
             Err(err) => Some((file.clone(), err)), // clone: the path of a file that failed
         }
@@ -256,10 +246,7 @@ fn self_hosting_parsing() -> std::io::Result<()> {
 #[test]
 fn outline_is_the_full_parse() -> std::io::Result<()> {
     let root = repo_root()?;
-    let mut files = collect_rust_files(
-        &root.join("packages/parser/test_data"),
-        &["parser/ok", "parser/inline/ok"],
-    );
+    let mut files = collect_rust_files(&root.join("packages/parser/test_data"), &["parser/ok", "parser/inline/ok"]);
     let mut sources = Vec::new();
     for dir in ["packages/syntax/src", "packages/parser/src"] {
         rust_files_under(&root.join(dir), &mut sources)?;
@@ -275,11 +262,7 @@ fn outline_is_the_full_parse() -> std::io::Result<()> {
         let outline = SourceFile::parse_outline(Text::from(text.as_str()), Edition::CURRENT);
         let tree = outline.syntax_tree().flat().clone();
         let _ = outline.errors();
-        assert!(
-            tree.lazies().all(|at| !tree.is_parsed(at)),
-            "{}: `errors` parsed a body",
-            path.display()
-        );
+        assert!(tree.lazies().all(|at| !tree.is_parsed(at)), "{}: `errors` parsed a body", path.display());
 
         let elements = |root: crate::SyntaxNode| {
             root.preorder_with_tokens()
@@ -289,12 +272,7 @@ fn outline_is_the_full_parse() -> std::io::Result<()> {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            elements(outline.syntax_node()),
-            elements(full.syntax_node()),
-            "{}: the elements",
-            path.display()
-        );
+        assert_eq!(elements(outline.syntax_node()), elements(full.syntax_node()), "{}: the elements", path.display());
         assert_eq!(
             format!("{:#?}", outline.tree().syntax()),
             format!("{:#?}", full.tree().syntax()),
@@ -363,12 +341,7 @@ fn k() { #[a] }
         .collect();
     assert_eq!(
         names,
-        [
-            ("f".to_owned(), true),
-            ("g".to_owned(), true),
-            ("m".to_owned(), true),
-            ("k".to_owned(), false)
-        ]
+        [("f".to_owned(), true), ("g".to_owned(), true), ("m".to_owned(), true), ("k".to_owned(), false)]
     );
     assert!(tree.lazies().all(|at| !tree.is_parsed(at)), "finding the bodies parsed one");
 
@@ -528,9 +501,7 @@ fn rust_files_in_dir(dir: &Path) -> Vec<PathBuf> {
 ///
 /// so this should always be correct.
 fn read_text(path: &Path) -> String {
-    fs::read_to_string(path)
-        .unwrap_or_else(|_| panic!("File at {path:?} should be valid"))
-        .replace("\r\n", "\n")
+    fs::read_to_string(path).unwrap_or_else(|_| panic!("File at {path:?} should be valid")).replace("\r\n", "\n")
 }
 
 /// A warm exact list of a parse's errors is one allocation (the box) plus a clone of each
@@ -614,9 +585,7 @@ fn each_extension_turns_on_its_own_syntax_only() {
     use crate::Extensions;
     let uniq_text = "fn f(r: &uniq u32) {}\n";
     let union_text = "fn f(e: A | B) {}\n";
-    let parse = |text: &str, extensions| {
-        SourceFile::parse_shared_with(text, Edition::CURRENT, extensions)
-    };
+    let parse = |text: &str, extensions| SourceFile::parse_shared_with(text, Edition::CURRENT, extensions);
     let both = Extensions::UNIQ.with(Extensions::ERROR_UNIONS);
     for (extensions, uniq, unions) in [
         (Extensions::NONE, false, false),
@@ -672,8 +641,8 @@ fn an_outline_parses_its_lazy_bodies_under_its_extensions() {
 /// `SyntaxTreeBuilder` path, across tricky Rust syntax and real `crates/` Rust source files.
 #[test]
 fn direct_flat_tree_sink_matches_output_builder_bit_for_bit() {
-    use parser::{OutlineStrStep, StrStep};
     use crate::SyntaxTreeBuilder;
+    use parser::{OutlineStrStep, StrStep};
 
     let reference = |text: &Text, edition: Edition, outline: bool| {
         let lexed = parser::LexedStr::new(edition, text);
@@ -698,11 +667,8 @@ fn direct_flat_tree_sink_matches_output_builder_bit_for_bit() {
                 builder.lazy(kind, len)
             }
         });
-        let (tree, mut errors) = builder.finish_raw(
-            edition,
-            parser::Extensions::NONE,
-            crate::VerificationEnabled::Disabled,
-        );
+        let (tree, mut errors) =
+            builder.finish_raw(edition, parser::Extensions::NONE, crate::VerificationEnabled::Disabled);
         errors.extend(crate::parsing::lexer_errors(&lexed, TextSize::new(0)));
         (tree, errors)
     };
@@ -758,11 +724,7 @@ default impl T for S {
                     &want_tree,
                     "FlatTree mismatch on {name} ({edition:?}, outline={outline})"
                 );
-                assert_eq!(
-                    got_errors,
-                    want_errors,
-                    "SyntaxError mismatch on {name} ({edition:?}, outline={outline})"
-                );
+                assert_eq!(got_errors, want_errors, "SyntaxError mismatch on {name} ({edition:?}, outline={outline})");
             }
         }
     }
@@ -857,33 +819,24 @@ fn verification_qualifiers_on_free_and_associated_functions() {
     let ghost = (true, false, false);
     let spec = (false, true, false);
     let proof = (false, false, true);
-    for parse in [
-        SourceFile::parse(text, Edition::CURRENT),
-        SourceFile::parse_outline(text, Edition::CURRENT),
-    ] {
+    for parse in [SourceFile::parse(text, Edition::CURRENT), SourceFile::parse_outline(text, Edition::CURRENT)] {
         assert!(parse.errors_with_bodies().is_empty());
         let handles: Vec<_> = parse
             .syntax_node()
             .descendants()
             .filter_map(ast::Fn::cast)
-            .map(|f| {
-                (f.ghost_token().is_some(), f.spec_token().is_some(), f.proof_token().is_some())
-            })
+            .map(|f| (f.ghost_token().is_some(), f.spec_token().is_some(), f.proof_token().is_some()))
             .collect();
         let views: Vec<_> = parse
             .root()
             .descendants()
             .filter_map(view::Fn::cast)
-            .map(|f| {
-                (f.ghost_token().is_some(), f.spec_token().is_some(), f.proof_token().is_some())
-            })
+            .map(|f| (f.ghost_token().is_some(), f.spec_token().is_some(), f.proof_token().is_some()))
             .collect();
-        assert_eq!(handles, [
-            ghost, spec, proof,
-            ghost, proof, spec, proof,
-            ghost, proof, spec,
-            (false, false, false),
-        ]);
+        assert_eq!(
+            handles,
+            [ghost, spec, proof, ghost, proof, spec, proof, ghost, proof, spec, (false, false, false),]
+        );
         assert_eq!(views, handles);
     }
 }
@@ -912,17 +865,10 @@ fn verification_is_a_parse_choice_even_when_the_tree_is_identical() {
     let text = "fn f() {}";
     let plain = SourceFile::parse(text, edition);
     assert_eq!(plain.verification(), disabled);
-    assert_ne!(
-        plain,
-        SourceFile::parse_with_verification(text, edition, Extensions::NONE, enabled)
-    );
+    assert_ne!(plain, SourceFile::parse_with_verification(text, edition, Extensions::NONE, enabled));
 
-    let file = SourceFile::parse_with_verification(
-        "fn f() { let x = ghost { a: 1 }; }",
-        edition,
-        Extensions::NONE,
-        disabled,
-    );
+    let file =
+        SourceFile::parse_with_verification("fn f() { let x = ghost { a: 1 }; }", edition, Extensions::NONE, disabled);
     assert!(file.errors().is_empty());
     assert!(file.syntax_node().descendants().any(|node| node.kind() == SyntaxKind::RECORD_EXPR));
     for word in ["ghost", "proof"] {
@@ -948,23 +894,11 @@ fn verification_survives_incremental_body_edits() -> Result<(), core::num::TryFr
     let enabled = VerificationEnabled::Enabled;
     for outline in [false, true] {
         let parse = |text: &str| match outline {
-            false => {
-                SourceFile::parse_with_verification(text, edition, Extensions::ALL_BLAZE, enabled)
-            }
-            true => SourceFile::parse_outline_with_verification(
-                text,
-                edition,
-                Extensions::ALL_BLAZE,
-                enabled,
-            ),
+            false => SourceFile::parse_with_verification(text, edition, Extensions::ALL_BLAZE, enabled),
+            true => SourceFile::parse_outline_with_verification(text, edition, Extensions::ALL_BLAZE, enabled),
         };
         let old = parse(before);
-        let Some(edited) = old.incremental_reparse(
-            TextRange::empty(at),
-            insert,
-            &Text::from(after),
-            edition,
-        ) else {
+        let Some(edited) = old.incremental_reparse(TextRange::empty(at), insert, &Text::from(after), edition) else {
             panic!("the enclosing function body can be reparsed alone")
         };
         assert_eq!(edited.verification(), enabled);
@@ -972,19 +906,20 @@ fn verification_survives_incremental_body_edits() -> Result<(), core::num::TryFr
         assert!(edited.errors_with_bodies().is_empty());
         let inner = TextSize::of("proof fn f() { let x = 1; proof { ghost let y = x; ")?;
         let expected = "proof fn f() { let x = 1; proof { ghost let y = x; ghost { y } } ghost { x } }";
-        let Some(nested) = edited.incremental_reparse(
-            TextRange::empty(inner),
-            "ghost { y } ",
-            &Text::from(expected),
-            edition,
-        ) else {
+        let Some(nested) =
+            edited.incremental_reparse(TextRange::empty(inner), "ghost { y } ", &Text::from(expected), edition)
+        else {
             panic!("editing inside a proof block can reparse the enclosing body")
         };
         assert_eq!(nested, parse(expected));
         assert!(nested.errors_with_bodies().is_empty());
         assert_eq!(
-            nested.syntax_node().descendants().filter_map(ast::BlockExpr::cast)
-                .filter(|block| block.ghost_token().is_some()).count(),
+            nested
+                .syntax_node()
+                .descendants()
+                .filter_map(ast::BlockExpr::cast)
+                .filter(|block| block.ghost_token().is_some())
+                .count(),
             2
         );
         assert!(

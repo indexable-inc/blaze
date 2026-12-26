@@ -20,18 +20,10 @@ pub type Error {
 }
 
 #[derive(PartialEq, Eq)]
-pub type Content<'a> {
-    Bytes(Buffer<'a>) |
-    Gitlink(Oid) |
-    EmptyTree
-}
+pub type Content<'a> { Bytes(Buffer<'a>) | Gitlink(Oid) | EmptyTree }
 
 #[derive(PartialEq, Eq)]
-pub type File<'a>(
-    pub path: Buffer<'a>,
-    pub mode: u32,
-    pub content: Content<'a>,
-)
+pub type File<'a>(pub path: Buffer<'a>, pub mode: u32, pub content: Content<'a>)
 
 pub type State<'a>(
     pub files: Files<'a>,
@@ -39,31 +31,32 @@ pub type State<'a>(
     pub original: Buffer<'a>,
 )
 
-fn read<'a>(db: &impl git::storage::ObjectStore<'a>, id: Oid, kind: git_fetch::Kind)
-    -> Result<Buffer<'a>, Error> using alloc: own::Alloc<'a>
-{
+fn read<'a>(db: &impl git::storage::ObjectStore<'a>, id: Oid, kind: git_fetch::Kind) -> Result<Buffer<'a>, Error>
+using alloc: own::Alloc<'a> {
     let mut bytes = Buffer::new_in(alloc);
-    if db.read_object_into(&id, &mut bytes).map_err(Error::Git)? != Some(kind)
-        || git_fetch::oid_of(kind, &bytes) != id {
+    if db.read_object_into(&id, &mut bytes).map_err(Error::Git)? != Some(kind) || git_fetch::oid_of(kind, &bytes) != id
+    {
         return Err(Error::Object(id));
     }
     Ok(bytes)
 }
 
-pub fn import_commit<'a>(db: &impl git::storage::ObjectStore<'a>, id: Oid)
-    -> Result<State<'a>, Error> using alloc: own::Alloc<'a>
-{
+pub fn import_commit<'a>(db: &impl git::storage::ObjectStore<'a>, id: Oid) -> Result<State<'a>, Error>
+using alloc: own::Alloc<'a> {
     let original = read(db, id, git_fetch::Kind::Commit)?;
-    let commit = git_fetch::store::Commit::parse(&original)
-        .map_err(|(at, why)| Error::Commit(at, why))?;
+    let commit = git_fetch::store::Commit::parse(&original).map_err(|(at, why)| Error::Commit(at, why))?;
     let mut files = Files::new_in(alloc);
     walk(db, commit.tree, b"", 128, &mut files)?;
     Ok(State { files, original })
 }
 
-fn walk<'a>(db: &impl git::storage::ObjectStore<'a>, tree: Oid, prefix: &[u8],
-    depth: usize, files: &mut Files<'a>) -> Result<(), Error> using alloc: own::Alloc<'a>
-{
+fn walk<'a>(
+    db: &impl git::storage::ObjectStore<'a>,
+    tree: Oid,
+    prefix: &[u8],
+    depth: usize,
+    files: &mut Files<'a>,
+) -> Result<(), Error> using alloc: own::Alloc<'a> {
     let bytes = read(db, tree, git_fetch::Kind::Tree)?;
     let mut entries = git::objects::TreeIter::new(tree, &bytes);
     while let Some(entry) = entries.next_raw().map_err(Error::Git)? {
@@ -88,9 +81,7 @@ fn walk<'a>(db: &impl git::storage::ObjectStore<'a>, tree: Oid, prefix: &[u8],
     Ok(())
 }
 
-fn put<'a>(db: &mut impl git::storage::ObjectStore<'a>, kind: git_fetch::Kind, bytes: &[u8])
-    -> Result<Oid, Error>
-{
+fn put<'a>(db: &mut impl git::storage::ObjectStore<'a>, kind: git_fetch::Kind, bytes: &[u8]) -> Result<Oid, Error> {
     let id = git_fetch::oid_of(kind, bytes);
     if !db.has_object(&id) && db.write_object(kind, bytes).map_err(Error::Git)? != id {
         return Err(Error::Object(id));
@@ -100,16 +91,18 @@ fn put<'a>(db: &mut impl git::storage::ObjectStore<'a>, kind: git_fetch::Kind, b
 
 /// The sorted path slice is partitioned at each slash. Only missing objects
 /// reach the writer, including for a rename or a mode-only edit.
-pub fn export_tree<'a>(db: &mut impl git::storage::ObjectStore<'a>, files: &mut [File<'a>])
-    -> Result<Oid, Error> using alloc: own::Alloc<'a>
-{
+pub fn export_tree<'a>(db: &mut impl git::storage::ObjectStore<'a>, files: &mut [File<'a>]) -> Result<Oid, Error>
+using alloc: own::Alloc<'a> {
     files.sort_unstable_by(|a, b| a.path.as_slice().cmp(b.path.as_slice()));
     directory(mut db, files, 0, 128)
 }
 
-fn directory<'a>(db: &mut impl git::storage::ObjectStore<'a>, files: &[File<'a>],
-    start: usize, depth: usize) -> Result<Oid, Error> using alloc: own::Alloc<'a>
-{
+fn directory<'a>(
+    db: &mut impl git::storage::ObjectStore<'a>,
+    files: &[File<'a>],
+    start: usize,
+    depth: usize,
+) -> Result<Oid, Error> using alloc: own::Alloc<'a> {
     let mut entries = git::guarded::Scratch::new_in(alloc);
     let mut rest = files;
     while let Some((file, tail)) = rest.split_first() {
@@ -132,8 +125,9 @@ fn directory<'a>(db: &mut impl git::storage::ObjectStore<'a>, files: &[File<'a>]
         } else {
             rest = tail;
             let id = match &file.content {
-                Content::Bytes(bytes) if matches!(file.mode, 0o100644 | 0o100755 | 0o120000) =>
-                    put(mut db, git_fetch::Kind::Blob, bytes)?,
+                Content::Bytes(bytes) if matches!(file.mode, 0o100644 | 0o100755 | 0o120000) => {
+                    put(mut db, git_fetch::Kind::Blob, bytes)?
+                }
                 Content::Gitlink(id) if file.mode == 0o160000 => *id,
                 Content::Bytes(_) | Content::EmptyTree | Content::Gitlink(_) => return Err(Error::Path),
             };
@@ -144,9 +138,10 @@ fn directory<'a>(db: &mut impl git::storage::ObjectStore<'a>, files: &[File<'a>]
     write_directory(mut db, &entries)
 }
 
-fn write_directory<'a>(db: &mut impl git::storage::ObjectStore<'a>, entries: &[git::storage::TreeBuildEntry<'_>])
-    -> Result<Oid, Error> using alloc: own::Alloc<'a>
-{
+fn write_directory<'a>(
+    db: &mut impl git::storage::ObjectStore<'a>,
+    entries: &[git::storage::TreeBuildEntry<'_>],
+) -> Result<Oid, Error> using alloc: own::Alloc<'a> {
     let mut body = Buffer::new_in(alloc);
     git::storage::encode_raw_tree(entries, &mut body).map_err(Error::Git)?;
     put(mut db, git_fetch::Kind::Tree, &body)
@@ -161,17 +156,18 @@ pub type Metadata<'a>(
 
 /// None replays an untouched import, including signed commits. Never carry
 /// a signature over to a different tree.
-pub fn export_commit<'a>(db: &mut impl git::storage::ObjectStore<'a>, state: &mut State<'a>,
-    change: Option<Metadata<'_>>) -> Result<Oid, Error> using alloc: own::Alloc<'a>
-{
+pub fn export_commit<'a>(
+    db: &mut impl git::storage::ObjectStore<'a>,
+    state: &mut State<'a>,
+    change: Option<Metadata<'_>>,
+) -> Result<Oid, Error> using alloc: own::Alloc<'a> {
     let tree = export_tree(mut db, &mut state.files)?;
     if let Some(meta) = change {
         let mut body = Buffer::new_in(alloc);
         git::storage::encode_commit_into(tree, meta.parents, meta.author, meta.committer, meta.message, &mut body);
         return put(mut db, git_fetch::Kind::Commit, &body);
     }
-    let original = git_fetch::store::Commit::parse(&state.original)
-        .map_err(|(at, why)| Error::Commit(at, why))?;
+    let original = git_fetch::store::Commit::parse(&state.original).map_err(|(at, why)| Error::Commit(at, why))?;
     if original.tree != tree {
         return Err(Error::Object(original.tree));
     }
@@ -193,15 +189,12 @@ pub type Item<'a>(
 
 pub type Items<'a, 'b> = git::guarded::Scratch<'a, Item<'b>>;
 
-pub fn items<'a, 'b>(files: &'b [File<'_>]) -> Result<Items<'a, 'b>, Error>
-    using alloc: own::Alloc<'a>
-{
+pub fn items<'a, 'b>(files: &'b [File<'_>]) -> Result<Items<'a, 'b>, Error> using alloc: own::Alloc<'a> {
     selected(files, &[])
 }
 
 fn selected<'a, 'b>(files: &'b [File<'_>], other: &[File<'_>]) -> Result<Items<'a, 'b>, Error>
-    using alloc: own::Alloc<'a>
-{
+using alloc: own::Alloc<'a> {
     let mut out = Items::new_in(alloc);
     for file in files {
         if lookup(other, &file.path) == Some(file) {
@@ -215,8 +208,7 @@ fn selected<'a, 'b>(files: &'b [File<'_>], other: &[File<'_>]) -> Result<Items<'
         };
         let whole = Item { path, name: None, place: 0, bytes, body: bytes, kind: None, mode: file.mode };
         let before = out.len();
-        if matches!(file.mode, 0o100644 | 0o100755)
-            && (path.ends_with(b".bl") || path.ends_with(b".rs")) {
+        if matches!(file.mode, 0o100644 | 0o100755) && (path.ends_with(b".bl") || path.ends_with(b".rs")) {
             if let Ok(text) = core::str::from_utf8(bytes) {
                 let parsed = if path.ends_with(b".bl") {
                     defmerge::read(text, syntax::Extensions::BLAZE_2027)
@@ -234,15 +226,21 @@ fn selected<'a, 'b>(files: &'b [File<'_>], other: &[File<'_>]) -> Result<Items<'
                             let end = if definitions.peek().is_none() {
                                 bytes.len()
                             } else {
-                                at.checked_add(def.gap.len()).and_then(|n| n.checked_add(def.text.len()))
+                                at.checked_add(def.gap.len())
+                                    .and_then(|n| n.checked_add(def.text.len()))
                                     .ok_or(Error::Path)?
                             };
                             let spelling = bytes.get(at..end).ok_or(Error::Path)?;
                             let place = u64::try_from(i).map_err(|_| Error::Scratch)?;
                             out.try_push(Item {
-                                name: Some(def.name.as_bytes()), place, bytes: spelling,
-                                body: def.text.as_bytes(), kind: Some(def.kind), ..whole
-                            }).map_err(|_| Error::Scratch)?;
+                                name: Some(def.name.as_bytes()),
+                                place,
+                                bytes: spelling,
+                                body: def.text.as_bytes(),
+                                kind: Some(def.kind),
+                                ..whole
+                            })
+                            .map_err(|_| Error::Scratch)?;
                             at = end;
                         }
                     }
@@ -257,20 +255,12 @@ fn selected<'a, 'b>(files: &'b [File<'_>], other: &[File<'_>]) -> Result<Items<'
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub type Evidence {
-    Name |
-    Content |
-    Guess
-}
+pub type Evidence { Name | Content | Guess }
 
 /// Indices refer to the supplied ordered lists. The store resolves a previous
 /// index to its existing identity and allocates only when it is absent.
 #[derive(Clone, Copy)]
-pub type Change(
-    pub previous: Option<usize>,
-    pub next: Option<usize>,
-    pub evidence: Option<Evidence>,
-)
+pub type Change(pub previous: Option<usize>, pub next: Option<usize>, pub evidence: Option<Evidence>)
 
 fn same_kind(a: Item<'_>, b: Item<'_>) -> bool {
     a.kind == b.kind && a.mode >> 12 == b.mode >> 12
@@ -289,20 +279,22 @@ fn shape<'a>(item: Item<'a>) -> Option<(&'a [u8], &'a [u8])> {
 
 /// Reserve names across the whole batch before a move may take a match.
 /// Equal scores use source order. Never treat exhausted diff work as absence.
-pub fn compare<'a>(old: &[Item<'_>], new: &[Item<'_>])
-    -> Result<git::guarded::Scratch<'a, Change>, Error> using alloc: own::Alloc<'a>
-{
+pub fn compare<'a>(old: &[Item<'_>], new: &[Item<'_>]) -> Result<git::guarded::Scratch<'a, Change>, Error>
+using alloc: own::Alloc<'a> {
     let mut used = git::guarded::Scratch::new_in(alloc);
     for _ in old {
         used.try_push(false).map_err(|_| Error::Scratch)?;
     }
     let mut changes = git::guarded::Scratch::new_in(alloc);
     for (i, _) in new.iter().enumerate() {
-        changes.try_push(Change { previous: None, next: Some(i), evidence: None })
-            .map_err(|_| Error::Scratch)?;
+        changes.try_push(Change { previous: None, next: Some(i), evidence: None }).map_err(|_| Error::Scratch)?;
     }
-    for (pass, moved) in [(Evidence::Name, false), (Evidence::Name, true),
-        (Evidence::Content, false), (Evidence::Guess, false)] {
+    for (pass, moved) in [
+        (Evidence::Name, false),
+        (Evidence::Name, true),
+        (Evidence::Content, false),
+        (Evidence::Guess, false),
+    ] {
         for (change, &after) in changes.iter_mut().zip(new) {
             if change.previous.is_some() {
                 continue;
@@ -314,8 +306,10 @@ pub fn compare<'a>(old: &[Item<'_>], new: &[Item<'_>])
                 }
                 let score = match pass {
                     Evidence::Name => {
-                        if before.name != after.name || (before.path != after.path) != moved
-                            || after.name == Some(b"".as_slice()) {
+                        if before.name != after.name
+                            || (before.path != after.path) != moved
+                            || after.name == Some(b"".as_slice())
+                        {
                             continue;
                         }
                         if moved {
@@ -323,19 +317,21 @@ pub fn compare<'a>(old: &[Item<'_>], new: &[Item<'_>])
                             if after.name.is_none() {
                                 continue;
                             }
-                            let same = |candidate: &&Item<'_>| {
-                                candidate.name == after.name && same_kind(**candidate, after)
-                            };
+                            let same =
+                                |candidate: &&Item<'_>| candidate.name == after.name && same_kind(**candidate, after);
                             if old.iter().filter(same).take(2).count() != 1
-                                || new.iter().filter(same).take(2).count() != 1 {
+                                || new.iter().filter(same).take(2).count() != 1
+                            {
                                 continue;
                             }
                         }
                         1.0
                     }
                     Evidence::Content => {
-                        if before.body != after.body && !matches!((shape(before), shape(after)),
-                            (Some(a), Some(b)) if a == b) {
+                        if before.body != after.body
+                            && !matches!((shape(before), shape(after)),
+                            (Some(a), Some(b)) if a == b)
+                        {
                             continue;
                         }
                         1.0
@@ -344,8 +340,7 @@ pub fn compare<'a>(old: &[Item<'_>], new: &[Item<'_>])
                         if !matches!(after.mode, 0o100644 | 0o100755) {
                             continue;
                         }
-                        diff::similarity(before.body, after.body, diff::DEFAULT_BUDGET, alloc)
-                            .map_err(Error::Diff)?
+                        diff::similarity(before.body, after.body, diff::DEFAULT_BUDGET, alloc).map_err(Error::Diff)?
                     }
                 };
                 if score >= 0.5 && score > high {
@@ -366,8 +361,7 @@ pub fn compare<'a>(old: &[Item<'_>], new: &[Item<'_>])
     }
     for (j, &taken) in used.iter().enumerate() {
         if !taken {
-            changes.try_push(Change { previous: Some(j), next: None, evidence: None })
-                .map_err(|_| Error::Scratch)?;
+            changes.try_push(Change { previous: Some(j), next: None, evidence: None }).map_err(|_| Error::Scratch)?;
         }
     }
     changes.retain_mut(|change| {
@@ -397,10 +391,7 @@ fn ordered(files: &[File<'_>]) -> Result<(), Error> {
 /// A driver must compare the current leaf (including mode) with expected
 /// under the folder lock. On mismatch, submit a save against the old root.
 /// Retry interrupted batches by skipping leaves already equal to desired.
-pub type Write<'b, 'a>(
-    pub expected: Option<&'b File<'a>>,
-    pub desired: Option<&'b File<'a>>,
-)
+pub type Write<'b, 'a>(pub expected: Option<&'b File<'a>>, pub desired: Option<&'b File<'a>>)
 
 pub type Delta<'a, 'b>(
     pub old: Items<'a, 'b>,
@@ -412,9 +403,8 @@ pub type Delta<'a, 'b>(
 /// Compare complete trees or two sorted subsets covering the same paths.
 /// Deletes precede creates so a file can become a directory and vice versa.
 /// Raw sidecars travel even when only whitespace between definitions changed.
-pub fn delta<'a, 'b>(before: &'b [File<'a>], after: &'b [File<'a>])
-    -> Result<Delta<'a, 'b>, Error> using alloc: own::Alloc<'a>
-{
+pub fn delta<'a, 'b>(before: &'b [File<'a>], after: &'b [File<'a>]) -> Result<Delta<'a, 'b>, Error>
+using alloc: own::Alloc<'a> {
     ordered(before)?;
     ordered(after)?;
     let mut files = git::guarded::Scratch::new_in(alloc);
@@ -443,33 +433,40 @@ pub type Root = Option<[u8; 32]>;
 pub trait Transactions {
     type Receipt;
     type Failure;
-    fn submit(mut self, branch: &str, read: Root, original: Option<&[u8]>, edits: &Delta<'_, '_>)
-        -> Result<Self::Receipt, Self::Failure>;
+    fn submit(
+        mut self,
+        branch: &str,
+        read: Root,
+        original: Option<&[u8]>,
+        edits: &Delta<'_, '_>,
+    ) -> Result<Self::Receipt, Self::Failure>;
 }
 
 /// An editor save uses the same transaction as a Git import. A deletion has
 /// no after file. A rename supplies the old and new path in the same batch.
-pub type Folder<'b>(
-    pub branch: &'b str,
-    pub read: Root,
-)
+pub type Folder<'b>(pub branch: &'b str, pub read: Root)
 
 impl Folder<'_> {
-    pub fn save<'a, T: Transactions>(self, store: &mut T, before: &[File<'a>], after: &[File<'a>])
-        -> Result<Result<T::Receipt, T::Failure>, Error> using alloc: own::Alloc<'a>
-    {
+    pub fn save<'a, T: Transactions>(
+        self,
+        store: &mut T,
+        before: &[File<'a>],
+        after: &[File<'a>],
+    ) -> Result<Result<T::Receipt, T::Failure>, Error> using alloc: own::Alloc<'a> {
         let edits = delta(before, after)?;
         Ok(store.submit(self.branch, self.read, None, &edits))
     }
 
     /// The caller supplies the first parent's projection, empty for a root.
-    pub fn receive<'a, T: Transactions>(self, store: &mut T, db: &impl git::storage::ObjectStore<'a>,
-        id: Oid, parent: Option<&State<'a>>)
-        -> Result<Result<T::Receipt, T::Failure>, Error> using alloc: own::Alloc<'a>
-    {
+    pub fn receive<'a, T: Transactions>(
+        self,
+        store: &mut T,
+        db: &impl git::storage::ObjectStore<'a>,
+        id: Oid,
+        parent: Option<&State<'a>>,
+    ) -> Result<Result<T::Receipt, T::Failure>, Error> using alloc: own::Alloc<'a> {
         let state = import_commit(db, id)?;
-        let commit = git_fetch::store::Commit::parse(&state.original)
-            .map_err(|(at, why)| Error::Commit(at, why))?;
+        let commit = git_fetch::store::Commit::parse(&state.original).map_err(|(at, why)| Error::Commit(at, why))?;
         if commit.parents().next() != parent.map(|p| git_fetch::oid_of(git_fetch::Kind::Commit, &p.original)) {
             return Err(Error::Object(id));
         }
@@ -493,8 +490,9 @@ pub fn checkout<'d, 'b, 'a>(edits: &'d Delta<'a, 'b>) -> Result<&'d [Write<'b, '
                 return Err(Error::Path);
             }
             if let Content::Bytes(target) = &file.content {
-                if file.mode == 0o120000 && !git::valid_symlink_target(target,
-                    leaf.iter().filter(|&&b| b == b'/').count()) {
+                if file.mode == 0o120000
+                    && !git::valid_symlink_target(target, leaf.iter().filter(|&&b| b == b'/').count())
+                {
                     return Err(Error::Path);
                 }
             }
@@ -507,10 +505,13 @@ pub fn checkout<'d, 'b, 'a>(edits: &'d Delta<'a, 'b>) -> Result<&'d [Write<'b, '
 // budget elsewhere. Only remember complete, successfully published objects.
 type Verified<'a> = hash::HashSet<(Oid, Option<usize>), own::Alloc<'a>>;
 
-fn rebuild<'a>(source: &impl git::storage::ObjectStore<'a>,
-    destination: &mut impl git::storage::ObjectStore<'a>, verified: &mut Verified<'a>,
-    id: Oid, depth: Option<usize>) -> Result<(), Error> using alloc: own::Alloc<'a>
-{
+fn rebuild<'a>(
+    source: &impl git::storage::ObjectStore<'a>,
+    destination: &mut impl git::storage::ObjectStore<'a>,
+    verified: &mut Verified<'a>,
+    id: Oid,
+    depth: Option<usize>,
+) -> Result<(), Error> using alloc: own::Alloc<'a> {
     if verified.contains(&(id, depth)) {
         return Ok(());
     }
@@ -520,16 +521,12 @@ fn rebuild<'a>(source: &impl git::storage::ObjectStore<'a>,
         let mut entries = git::guarded::Scratch::new_in(alloc);
         while let Some(entry) = tree.next_raw().map_err(Error::Git)? {
             if entry.mode != 0o160000 {
-                let child = if entry.is_dir() {
-                    Some(left.checked_sub(1).ok_or(Error::Depth)?)
-                } else {
-                    None
-                };
+                let child = if entry.is_dir() { Some(left.checked_sub(1).ok_or(Error::Depth)?) } else { None };
                 rebuild(source, mut destination, mut verified, entry.oid, child)?;
             }
-            entries.try_push(git::storage::TreeBuildEntry {
-                name: entry.name, mode: entry.mode, oid: entry.oid,
-            }).map_err(|_| Error::Scratch)?;
+            entries
+                .try_push(git::storage::TreeBuildEntry { name: entry.name, mode: entry.mode, oid: entry.oid })
+                .map_err(|_| Error::Scratch)?;
         }
         write_directory(mut destination, &entries)?
     } else {
@@ -543,23 +540,26 @@ fn rebuild<'a>(source: &impl git::storage::ObjectStore<'a>,
     Ok(())
 }
 
-fn replay_commit<'a>(source: &impl git::storage::ObjectStore<'a>,
-    destination: &mut impl git::storage::ObjectStore<'a>, verified: &mut Verified<'a>,
-    id: Oid) -> Result<Oid, Error> using alloc: own::Alloc<'a>
-{
+fn replay_commit<'a>(
+    source: &impl git::storage::ObjectStore<'a>,
+    destination: &mut impl git::storage::ObjectStore<'a>,
+    verified: &mut Verified<'a>,
+    id: Oid,
+) -> Result<Oid, Error> using alloc: own::Alloc<'a> {
     let body = read(source, id, git_fetch::Kind::Commit)?;
-    let commit = git_fetch::store::Commit::parse(&body)
-        .map_err(|(at, why)| Error::Commit(at, why))?;
+    let commit = git_fetch::store::Commit::parse(&body).map_err(|(at, why)| Error::Commit(at, why))?;
     rebuild(source, mut destination, mut verified, commit.tree, Some(128))?;
     put(mut destination, git_fetch::Kind::Commit, &body)
 }
 
 /// Rebuild even if the input and output stores share no objects. Report
 /// every failure against its commit instead of stopping at the first one.
-pub fn replay<'a>(source: &impl git::storage::ObjectStore<'a>,
-    destination: &mut impl git::storage::ObjectStore<'a>, commits: &[Oid],
-    move mut report: impl FnMut(Oid, Result<Oid, Error>)) using alloc: own::Alloc<'a>
-{
+pub fn replay<'a>(
+    source: &impl git::storage::ObjectStore<'a>,
+    destination: &mut impl git::storage::ObjectStore<'a>,
+    commits: &[Oid],
+    move mut report: impl FnMut(Oid, Result<Oid, Error>),
+) using alloc: own::Alloc<'a> {
     let mut verified = Verified::new_in(alloc);
     for &id in commits {
         let result = replay_commit(source, mut destination, &mut verified, id);

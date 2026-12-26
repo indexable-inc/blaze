@@ -12,9 +12,7 @@ type Section(root: math::Vec3, crown: math::Vec3, half: math::Vec3)
 
 /// Sweep from inlet to outlet, in degrees. Invalid counts or sweeps have no model.
 fn impeller(blades: u32, twist: u32) -> Impeller? {
-    if (3..=13).contains(&blades) && twist <= 90 {
-        Some(Impeller(blades: blades, twist: twist))
-    } else { None }
+    if (3..=13).contains(&blades) && twist <= 90 { Some(Impeller(blades: blades, twist: twist)) } else { None }
 }
 
 fn polar(radius: f64, angle: f64, height: f64) -> math::Vec3 {
@@ -25,7 +23,9 @@ impl Impeller {
     /// Blade numbers alternate long and short, starting at zero. The fraction
     /// runs along the blade from its inner edge (0) to its outer tip (1).
     fn blade(self, index: u32, fraction: f64) -> Section? {
-        if !(0.0..=1.0).contains(&fraction) || index >= self.blades * 2 { return None; }
+        if !(0.0..=1.0).contains(&fraction) || index >= self.blades * 2 {
+            return None;
+        }
         let start = if index % 2 == 0 { 0.18 } else { 0.52 };
         let r = start + fraction * (0.985 - start);
         let phase = core::f64::consts::PI * index as f64 / self.blades as f64;

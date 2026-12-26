@@ -175,8 +175,7 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
                 for key in req.keys() {
                     if let Some((name, cap)) = crate::terminfo::lookup_hex(key) {
                         let out = reply::Out::terminal(&mut self.replies);
-                        if reply::xtgettcap_cap(out, name, cap).is_err()
-                            || self.replies.len() > self.opts.caps.replies
+                        if reply::xtgettcap_cap(out, name, cap).is_err() || self.replies.len() > self.opts.caps.replies
                         {
                             self.replies.truncate(start);
                             self.stats.replies_dropped = self.stats.replies_dropped.saturating_add(1);
@@ -638,9 +637,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         let mut t = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
         let full = self.title_stack.len() >= self.opts.caps.title_stack;
         with alloc = alloc {
-            if t.try_extend_from_slice(&self.title).is_err()
-                || (!full && self.title_stack.try_reserve(1).is_err())
-            {
+            if t.try_extend_from_slice(&self.title).is_err() || (!full && self.title_stack.try_reserve(1).is_err()) {
                 self.stats.titles_evicted = self.stats.titles_evicted.saturating_add(1);
                 return;
             }

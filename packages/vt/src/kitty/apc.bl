@@ -39,10 +39,8 @@ pub struct ApcOpts {
 
 impl ApcOpts {
     /// ghostty's defaults: both enabled, at their default caps.
-    pub const DEFAULT: ApcOpts = ApcOpts {
-        kitty: Some(Protocol::Kitty.default_max_bytes()),
-        glyph: Some(Protocol::Glyph.default_max_bytes()),
-    };
+    pub const DEFAULT: ApcOpts =
+        ApcOpts { kitty: Some(Protocol::Kitty.default_max_bytes()), glyph: Some(Protocol::Glyph.default_max_bytes()) };
 }
 
 /// Why an APC string yields no command. Each is a by-design drop, counted in [`ApcStats`].
@@ -119,9 +117,7 @@ impl<'a> Handler<'a> {
                 if byte == b';' {
                     self.state = match (*len == buf.len() && *buf == *b"25a1", self.opts.glyph) {
                         (true, Some(max)) => State::Glyph(glyph::Parser::new(max.0, self.alloc)),
-                        (false, Some(_)) | (false, None) | (true, None) => {
-                            State::Ignore(Dropped::Unrecognized)
-                        },
+                        (false, Some(_)) | (false, None) | (true, None) => State::Ignore(Dropped::Unrecognized),
                     };
                     return;
                 }
@@ -294,11 +290,7 @@ impl<'a> Apc<'a> {
             }
             Ok(ApcCommand::Kitty(cmd)) => {
                 let out = self.graphics.handle(cmd, which, screen);
-                ApcOutcome {
-                    reply: out.reply.map(Reply::Kitty),
-                    cursor: out.cursor,
-                    waits_on_host: out.waits_on_host,
-                }
+                ApcOutcome { reply: out.reply.map(Reply::Kitty), cursor: out.cursor, waits_on_host: out.waits_on_host }
             }
             Ok(ApcCommand::Glyph(req)) => {
                 if matches!(req, glyph::Request::Register(_) | glyph::Request::Clear(_)) {
@@ -370,10 +362,7 @@ mod tests {
     // ghostty apc.zig:306 "Kitty command with overflow i32"
     #[test]
     fn kitty_command_with_overflow_i32() {
-        assert_eq!(
-            run(b"Ga=p,i=1,z=-9999999999").err(),
-            Some(Dropped::Kitty(CommandError::Overflow))
-        );
+        assert_eq!(run(b"Ga=p,i=1,z=-9999999999").err(), Some(Dropped::Kitty(CommandError::Overflow)));
     }
 
     // ghostty apc.zig:317 "kitty feed error deinits parser"
@@ -567,10 +556,7 @@ mod tests {
         assert!(a.glossary_dirty && a.glossary().contains(0xE0A0));
         a.glossary_dirty = false;
         let out = string(&mut a, b"25a1;q;cp=e0a0", &mut screen);
-        assert_eq!(
-            out.reply.unwrap().encode().as_bytes(),
-            b"\x1b_25a1;q;cp=e0a0;status=glossary\x1b\\"
-        );
+        assert_eq!(out.reply.unwrap().encode().as_bytes(), b"\x1b_25a1;q;cp=e0a0;status=glossary\x1b\\");
         assert!(!a.glossary_dirty);
         let out = string(&mut a, b"25a1;r;cp=e0a1;reply=2;AAAAAAAAAAAAAA==", &mut screen);
         assert_eq!(out.reply, None);

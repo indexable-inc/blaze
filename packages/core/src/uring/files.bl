@@ -39,14 +39,13 @@ use blaze_sys::{
 };
 
 use super::{
-    Kept, NOBODYS, OP_CLOSE, OP_FILES_UPDATE, OP_FSYNC, OP_LINKAT, OP_MKDIRAT, OP_NOP, OP_OPENAT,
-    OP_READ, OP_RENAMEAT, OP_STATX, OP_UNLINKAT, OP_WRITE, SQE_ASYNC, SQE_FIXED_FILE, SQE_IO_LINK,
-    Sqe, Step, TEMPORARY, Uring, data,
+    Kept, NOBODYS, OP_CLOSE, OP_FILES_UPDATE, OP_FSYNC, OP_LINKAT, OP_MKDIRAT, OP_NOP, OP_OPENAT, OP_READ, OP_RENAMEAT,
+    OP_STATX, OP_UNLINKAT, OP_WRITE, SQE_ASYNC, SQE_FIXED_FILE, SQE_IO_LINK, Sqe, Step, TEMPORARY, Uring, data,
     flight::{self, error, failed, filled, raw, spare_of},
     kernel_addr,
     ops::{
-        self, Cold, DIRECT, Hot, Id, Kind, LINKS, MADE, MAKE, NO_FOLLOW, NO_SLOT, NOT_REGULAR,
-        PathsArena, READ_ONLY, SECOND, UNSYNCED, WHOLE, arena_of,
+        self, Cold, DIRECT, Hot, Id, Kind, LINKS, MADE, MAKE, NO_FOLLOW, NO_SLOT, NOT_REGULAR, PathsArena, READ_ONLY,
+        SECOND, UNSYNCED, WHOLE, arena_of,
     },
     read_buffer, under, unkeep, whole_file_buffer,
 };
@@ -131,13 +130,7 @@ fn open(path: *const u8, flags: u32, mode: u32, slot: u32, link: u8, user_data: 
 
 /// `opcode` on the file in `slot`.
 fn on_slot(opcode: u8, slot: u32, link: u8, user_data: u64) -> Sqe {
-    Sqe {
-        opcode,
-        flags: SQE_FIXED_FILE | link,
-        fd: i32::try_from(slot).unwrap_or(-1),
-        user_data,
-        ..Sqe::default()
-    }
+    Sqe { opcode, flags: SQE_FIXED_FILE | link, fd: i32::try_from(slot).unwrap_or(-1), user_data, ..Sqe::default() }
 }
 
 /// The sync of `slot` in a write's or a rename's chain: an `fsync`, or for a request that
@@ -234,9 +227,7 @@ fn push_zeros(into: &mut PathsArena<'_>, n: usize) -> io::Result<u32> {
 fn put(into: &mut PathsArena<'_>, bytes: &[u8]) -> io::Result<()> {
     into.extend(bytes).map_err(|error| {
         // alloc: an error path.
-        io::Error::other(format!(
-            "the names of the requests on paths in flight fill their arena: {error}"
-        ))
+        io::Error::other(format!("the names of the requests on paths in flight fill their arena: {error}"))
     })
 }
 
@@ -262,10 +253,7 @@ fn push_temporary(into: &mut PathsArena<'_>, path: &Path) -> io::Result<u32> {
     put(into, b".")?;
     put(into, leaf)?;
     put(into, b".")?;
-    put_decimal(
-        into,
-        u64::try_from(blaze_sys::posix::thread::getpid()).map_err(invalid_number)?,
-    )?;
+    put_decimal(into, u64::try_from(blaze_sys::posix::thread::getpid()).map_err(invalid_number)?)?;
     put(into, b"-")?;
     put_decimal(into, n)?;
     put(into, b".tmp")?;
@@ -276,9 +264,7 @@ fn push_temporary(into: &mut PathsArena<'_>, path: &Path) -> io::Result<u32> {
 /// The directory `path` is in, NUL-terminated at the end of `into`; where it starts.
 fn push_dir_of(into: &mut PathsArena<'_>, path: &Path) -> io::Result<u32> {
     match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => {
-            push_c(into, parent.as_os_str().as_bytes())
-        }
+        Some(parent) if !parent.as_os_str().is_empty() => push_c(into, parent.as_os_str().as_bytes()),
         Some(_) | None => push_c(into, b"."),
     }
 }
@@ -348,13 +334,7 @@ impl Uring {
     /// a piece through four buffers, behind whatever else the disk was doing (the profile's
     /// fsync: 1513 ms of an edit's 2760). A write around the cache is asked for by name
     /// ([`crate::Effect::WriteFrom`] with [`crate::Cache::Bypassed`]), never chosen here.
-    pub(super) fn write_at(
-        &mut self,
-        tag: Tag,
-        file: &FileName,
-        at: u64,
-        bytes: Vec<u8>,
-    ) -> io::Result<()> {
+    pub(super) fn write_at(&mut self, tag: Tag, file: &FileName, at: u64, bytes: Vec<u8>) -> io::Result<()> {
         flight::positional(at, bytes.len())?;
         let hot = Hot::new(tag, Kind::WriteAt, 0);
         let cold = Cold { at, ..Cold::EMPTY };
@@ -363,8 +343,7 @@ impl Uring {
             bytes,
             cold,
             |path, names, at| {
-                *at.get_mut(0).ok_or_else(invalid_request)? =
-                    push_c(names, path.as_os_str().as_bytes())?;
+                *at.get_mut(0).ok_or_else(invalid_request)? = push_c(names, path.as_os_str().as_bytes())?;
                 Ok(())
             },
             file,
@@ -376,19 +355,12 @@ impl Uring {
     /// directory, makes its temporary next to it, writes, syncs and renames it over the file
     /// and syncs the directory. With `flags` [`UNSYNCED`] ([`crate::Effect::WriteUnsynced`]) the
     /// same chain with a no-op where each sync is.
-    pub(super) fn write(
-        &mut self,
-        tag: Tag,
-        file: FileName,
-        bytes: Vec<u8>,
-        flags: u8,
-    ) -> io::Result<()> {
+    pub(super) fn write(&mut self, tag: Tag, file: FileName, bytes: Vec<u8>, flags: u8) -> io::Result<()> {
         let mut hot = Hot::new(tag, Kind::Write, 0);
         hot.flags |= MAKE | flags;
         let push = |path: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
             *at.get_mut(0).ok_or_else(invalid_request)? = push_temporary(names, path)?;
-            *at.get_mut(1).ok_or_else(invalid_request)? =
-                push_c(names, path.as_os_str().as_bytes())?;
+            *at.get_mut(1).ok_or_else(invalid_request)? = push_c(names, path.as_os_str().as_bytes())?;
             *at.get_mut(2).ok_or_else(invalid_request)? = push_dir_of(names, path)?;
             Ok(())
         };
@@ -404,33 +376,20 @@ impl Uring {
     /// Starts [`crate::Effect::Rename`] `tag` of `from` over `to`, after the opens of the directory
     /// of each and linked to their syncs. With `flags` [`UNSYNCED`]
     /// ([`crate::Effect::RenameUnsynced`]) the same chain with a no-op where each sync is.
-    pub(super) fn rename(
-        &mut self,
-        tag: Tag,
-        from: &FileName,
-        to: &FileName,
-        flags: u8,
-    ) -> io::Result<()> {
+    pub(super) fn rename(&mut self, tag: Tag, from: &FileName, to: &FileName, flags: u8) -> io::Result<()> {
         self.forget(from);
         self.forget(to);
         let mut hot = Hot::new(tag, Kind::Rename, 0);
         hot.flags |= MAKE | flags;
         let root = Arc::clone(&self.root); // clone: a reference count.
         let push = |source: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
-            *at.get_mut(0).ok_or_else(invalid_request)? =
-                push_c(names, source.as_os_str().as_bytes())?;
+            *at.get_mut(0).ok_or_else(invalid_request)? = push_c(names, source.as_os_str().as_bytes())?;
             *at.get_mut(3).ok_or_else(invalid_request)? = push_dir_of(names, source)?;
             under(&root, to, |target| {
-                *at.get_mut(1).ok_or_else(invalid_request)? =
-                    push_c(names, target.as_os_str().as_bytes())?;
+                *at.get_mut(1).ok_or_else(invalid_request)? = push_c(names, target.as_os_str().as_bytes())?;
                 match source.parent() == target.parent() {
-                    true => {
-                        *at.get_mut(2).ok_or_else(invalid_request)? =
-                            *at.get(3).ok_or_else(invalid_request)?
-                    }
-                    false => {
-                        *at.get_mut(2).ok_or_else(invalid_request)? = push_dir_of(names, target)?
-                    }
+                    true => *at.get_mut(2).ok_or_else(invalid_request)? = *at.get(3).ok_or_else(invalid_request)?,
+                    false => *at.get_mut(2).ok_or_else(invalid_request)? = push_dir_of(names, target)?,
                 }
                 Ok(())
             })
@@ -443,8 +402,7 @@ impl Uring {
     pub(super) fn remove(&mut self, tag: Tag, file: &FileName) -> io::Result<()> {
         self.forget(file);
         let push = |path: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
-            *at.get_mut(0).ok_or_else(invalid_request)? =
-                push_c(names, path.as_os_str().as_bytes())?;
+            *at.get_mut(0).ok_or_else(invalid_request)? = push_c(names, path.as_os_str().as_bytes())?;
             Ok(())
         };
         self.named(Hot::new(tag, Kind::Remove, 0), ops::NO_BYTES, Cold::EMPTY, push, file)?;
@@ -453,23 +411,15 @@ impl Uring {
 
     /// Starts [`crate::Effect::Link`] `tag` (with `kind` [`Kind::Link`]) or [`crate::Effect::Clone`] (with
     /// [`Kind::Clone`]) of `from` as `to`.
-    pub(super) fn copy(
-        &mut self,
-        tag: Tag,
-        kind: Kind,
-        from: &FileName,
-        to: &FileName,
-    ) -> io::Result<()> {
+    pub(super) fn copy(&mut self, tag: Tag, kind: Kind, from: &FileName, to: &FileName) -> io::Result<()> {
         self.forget(to);
         let mut hot = Hot::new(tag, kind, 0);
         hot.flags |= MAKE;
         let root = Arc::clone(&self.root); // clone: a reference count.
         let push = |source: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
-            *at.get_mut(0).ok_or_else(invalid_request)? =
-                push_c(names, source.as_os_str().as_bytes())?;
+            *at.get_mut(0).ok_or_else(invalid_request)? = push_c(names, source.as_os_str().as_bytes())?;
             under(&root, to, |target| {
-                *at.get_mut(1).ok_or_else(invalid_request)? =
-                    push_c(names, target.as_os_str().as_bytes())?;
+                *at.get_mut(1).ok_or_else(invalid_request)? = push_c(names, target.as_os_str().as_bytes())?;
                 Ok(())
             })
         };
@@ -479,16 +429,9 @@ impl Uring {
 
     /// Starts [`crate::Effect::Stat`] (with [`Kind::Stat`]; with `follow` false [`crate::Effect::Lstat`]) `tag`
     /// of `file` ([`Uring::map`] starts a [`Kind::Map`]).
-    pub(super) fn look(
-        &mut self,
-        tag: Tag,
-        kind: Kind,
-        follow: bool,
-        file: &FileName,
-    ) -> io::Result<()> {
+    pub(super) fn look(&mut self, tag: Tag, kind: Kind, follow: bool, file: &FileName) -> io::Result<()> {
         let push = |path: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
-            *at.get_mut(0).ok_or_else(invalid_request)? =
-                push_c(names, path.as_os_str().as_bytes())?;
+            *at.get_mut(0).ok_or_else(invalid_request)? = push_c(names, path.as_os_str().as_bytes())?;
             if kind == Kind::Stat {
                 *at.get_mut(4).ok_or_else(invalid_request)? = push_zeros(names, STATX_SIZE)?;
             }
@@ -504,15 +447,9 @@ impl Uring {
 
     /// Starts [`crate::Effect::Map`] `tag` of `extent` of `file`: the open on the ring, the map at its
     /// completion ([`Uring::mapped`]), a range's offset and length kept in the cold record.
-    pub(super) fn map(
-        &mut self,
-        tag: Tag,
-        file: &FileName,
-        extent: crate::Extent,
-    ) -> io::Result<()> {
+    pub(super) fn map(&mut self, tag: Tag, file: &FileName, extent: crate::Extent) -> io::Result<()> {
         let push = |path: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
-            *at.get_mut(0).ok_or_else(invalid_request)? =
-                push_c(names, path.as_os_str().as_bytes())?;
+            *at.get_mut(0).ok_or_else(invalid_request)? = push_c(names, path.as_os_str().as_bytes())?;
             Ok(())
         };
         let mut hot = Hot::new(tag, Kind::Map, 0);
@@ -530,13 +467,7 @@ impl Uring {
 
     /// Starts [`crate::Effect::Read`] (`len`) or, with `None`, [`crate::Effect::ReadAll`] `tag` of `file`,
     /// which no request keeps: a read of the file at its name now, open only while it reads.
-    pub(super) fn load(
-        &mut self,
-        tag: Tag,
-        file: &FileName,
-        at: u64,
-        len: Option<usize>,
-    ) -> io::Result<()> {
+    pub(super) fn load(&mut self, tag: Tag, file: &FileName, at: u64, len: Option<usize>) -> io::Result<()> {
         let mut hot = Hot::new(tag, Kind::Load, 0);
         hot.phase = QUEUED;
         let buf = match len {
@@ -547,8 +478,7 @@ impl Uring {
             }
         };
         let push = |path: &Path, names: &mut PathsArena<'_>, starts: &mut [u32; 5]| {
-            *starts.get_mut(0).ok_or_else(invalid_request)? =
-                push_c(names, path.as_os_str().as_bytes())?;
+            *starts.get_mut(0).ok_or_else(invalid_request)? = push_c(names, path.as_os_str().as_bytes())?;
             Ok(())
         };
         self.named(hot, buf, Cold { at, ..Cold::EMPTY }, push, file)?;
@@ -607,9 +537,7 @@ impl Uring {
             // Its size as the file now open has it, so a rename over the name meanwhile never
             // sizes the read of the file it replaced. No ring op `fstat`s a descriptor at 6.0.
             if whole {
-                let bytes = blaze_mem::frame::task(blaze_mem::Tag::Vfs, |_| {
-                    whole_file_buffer(fd.as_raw_fd())
-                });
+                let bytes = blaze_mem::frame::task(blaze_mem::Tag::Vfs, |_| whole_file_buffer(fd.as_raw_fd()));
                 match bytes {
                     Ok(bytes) => *self.ops.buf_mut(id).ok_or("request buffer")? = bytes,
                     Err(error) => {
@@ -639,12 +567,7 @@ impl Uring {
     /// Starts the open of the kept file `file`, named `name`, made if missing with `make`. A
     /// file kept read-only ([`Kept::read_only`]) is opened `O_RDONLY` first, with no `make`:
     /// where it is missing, [`Uring::opened`] opens it again to make it.
-    pub(super) fn open(
-        &mut self,
-        file: Handle<Kept>,
-        name: &FileName,
-        make: bool,
-    ) -> io::Result<()> {
+    pub(super) fn open(&mut self, file: Handle<Kept>, name: &FileName, make: bool) -> io::Result<()> {
         let mut hot = Hot::new(NOBODYS, Kind::Open, file.to_bits());
         let kept = self.kept.get(file).ok_or_else(invalid_request)?;
         if kept.read_only {
@@ -659,8 +582,7 @@ impl Uring {
             hot.flags |= DIRECT;
         }
         let push = |path: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
-            *at.get_mut(0).ok_or_else(invalid_request)? =
-                push_c(names, path.as_os_str().as_bytes())?;
+            *at.get_mut(0).ok_or_else(invalid_request)? = push_c(names, path.as_os_str().as_bytes())?;
             Ok(())
         };
         self.named(hot, ops::NO_BYTES, Cold::EMPTY, push, name)?;
@@ -687,10 +609,7 @@ impl Uring {
     /// ([`Uring::wake`]).
     pub(super) fn prepared(&mut self, id: Id) -> bool {
         let Some(hot) = self.ops.get(id).copied() else { return false };
-        if !matches!(
-            hot.kind,
-            Kind::Read | Kind::Append | Kind::Sync | Kind::ReadInto | Kind::WriteFrom
-        ) {
+        if !matches!(hot.kind, Kind::Read | Kind::Append | Kind::Sync | Kind::ReadInto | Kind::WriteFrom) {
             return true;
         }
         let Some(kept) = self.kept.get(Handle::from_bits(hot.of)) else {
@@ -740,34 +659,10 @@ impl Uring {
             (Kind::Write, OPENING) => 2,
             (Kind::Rename, OPENING) => 1 + usize::from(cold.names.get(3) != cold.names.get(2)),
             (
-                Kind::Read
-                | Kind::Load
-                | Kind::Append
-                | Kind::ReadInto
-                | Kind::WriteFrom
-                | Kind::WriteAt
-                | Kind::Sync
-                | Kind::Write
-                | Kind::Rename
-                | Kind::Open
-                | Kind::Close
-                | Kind::Remove
-                | Kind::Link
-                | Kind::Clone
-                | Kind::Map
-                | Kind::Stat
-                | Kind::Watch
-                | Kind::Cancel
-                | Kind::Exit
-                | Kind::Pressure
-                | Kind::Output
-                | Kind::Input
-                | Kind::Accept
-                | Kind::Connect
-                | Kind::Recv
-                | Kind::Send
-                | Kind::Shutdown
-                | Kind::Wake,
+                Kind::Read | Kind::Load | Kind::Append | Kind::ReadInto | Kind::WriteFrom | Kind::WriteAt | Kind::Sync
+                | Kind::Write | Kind::Rename | Kind::Open | Kind::Close | Kind::Remove | Kind::Link | Kind::Clone
+                | Kind::Map | Kind::Stat | Kind::Watch | Kind::Cancel | Kind::Exit | Kind::Pressure | Kind::Output
+                | Kind::Input | Kind::Accept | Kind::Connect | Kind::Recv | Kind::Send | Kind::Shutdown | Kind::Wake,
                 _,
             ) => 0,
         };
@@ -779,8 +674,7 @@ impl Uring {
         }
         let mut free = self.table.free.borrow_mut();
         if free.len() >= need {
-            let Some(slots) = self.ops.cold_mut(id).and_then(|cold| cold.slots.get_mut(..need))
-            else {
+            let Some(slots) = self.ops.cold_mut(id).and_then(|cold| cold.slots.get_mut(..need)) else {
                 drop(free);
                 self.fail_unsubmitted(&invalid_request());
                 return false;
@@ -844,8 +738,7 @@ impl Uring {
             self.unkept(Handle::from_bits(hot.of), -i32::from(Errno::NFile.raw()), why);
         } else {
             // alloc: an error.
-            self.ready
-                .push(Completion { tag: hot.tag, done: Done::Failed(IoError(why.to_owned())) });
+            self.ready.push(Completion { tag: hot.tag, done: Done::Failed(IoError(why.to_owned())) });
         }
         self.end(id);
     }
@@ -854,9 +747,8 @@ impl Uring {
     pub(super) fn path_sqes(&mut self, id: Id, sqes: &mut [Sqe; LINKS]) -> Option<usize> {
         let hot = self.ops.get(id)?;
         let (cold, buf) = (self.ops.cold(id)?, self.ops.buf(id)?);
-        let name = |n: usize| -> Option<*const u8> {
-            Some(self.paths.at(arena_of(hot), *cold.names.get(n)?)?.cast_const())
-        };
+        let name =
+            |n: usize| -> Option<*const u8> { Some(self.paths.at(arena_of(hot), *cold.names.get(n)?)?.cast_const()) };
         let ud = |link: usize| data(id, link);
         let done = usize::try_from(hot.done).ok()?;
         // What of its buffer is still to go: where it starts and how long it is.
@@ -910,8 +802,7 @@ impl Uring {
                 let flags = OpenFlags::WRITE.bits();
                 // An empty write only opens the file, which must be there.
                 let more = !buf.is_empty();
-                *sqes.get_mut(0)? =
-                    open(name(0)?, flags, 0, slot, if more { SQE_IO_LINK } else { 0 }, ud(0));
+                *sqes.get_mut(0)? = open(name(0)?, flags, 0, slot, if more { SQE_IO_LINK } else { 0 }, ud(0));
                 if !more {
                     return Some(1);
                 }
@@ -919,8 +810,7 @@ impl Uring {
                 2
             }
             (Kind::Write, UNLINKING) | (Kind::Clone, UNLINKING) => {
-                *sqes.get_mut(0)? =
-                    unlink(name(if hot.kind == Kind::Write { 0 } else { 1 })?, 0, ud(0));
+                *sqes.get_mut(0)? = unlink(name(if hot.kind == Kind::Write { 0 } else { 1 })?, 0, ud(0));
                 1
             }
             (Kind::Write, _) => {
@@ -928,8 +818,7 @@ impl Uring {
                 let mut n = 0;
                 if hot.phase == OPENING {
                     *sqes.get_mut(0)? = open(name(2)?, DIR, 0, dir, SQE_IO_LINK, ud(0));
-                    let flags =
-                        (OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE).bits();
+                    let flags = (OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE).bits();
                     *sqes.get_mut(1)? = open(name(0)?, flags, 0o644, temporary, SQE_IO_LINK, ud(1));
                     n = 2;
                 }
@@ -945,8 +834,7 @@ impl Uring {
                     return Some(n + 1);
                 }
                 *sqes.get_mut(n + 1)? = sync_of(hot, temporary, SQE_IO_LINK, ud(3));
-                *sqes.get_mut(n + 2)? =
-                    two_names(OP_RENAMEAT, name(0)?, name(1)?, SQE_IO_LINK, ud(4));
+                *sqes.get_mut(n + 2)? = two_names(OP_RENAMEAT, name(0)?, name(1)?, SQE_IO_LINK, ud(4));
                 *sqes.get_mut(n + 3)? = sync_of(hot, dir, 0, ud(5));
                 n + 4
             }
@@ -960,8 +848,7 @@ impl Uring {
                     n += 1;
                 }
                 *sqes.get_mut(n)? = two_names(OP_RENAMEAT, name(0)?, name(1)?, SQE_IO_LINK, ud(2));
-                *sqes.get_mut(n + 1)? =
-                    sync_of(hot, to_dir, if two { SQE_IO_LINK } else { 0 }, ud(3));
+                *sqes.get_mut(n + 1)? = sync_of(hot, to_dir, if two { SQE_IO_LINK } else { 0 }, ud(3));
                 n += 2;
                 if two {
                     *sqes.get_mut(n)? = sync_of(hot, from_dir, 0, ud(4));
@@ -1001,8 +888,7 @@ impl Uring {
                 1
             }
             (Kind::Remove, phase) => {
-                *sqes.get_mut(0)? =
-                    unlink(name(0)?, if phase == EMPTYING { Unlink::Dir.bits() } else { 0 }, ud(0));
+                *sqes.get_mut(0)? = unlink(name(0)?, if phase == EMPTYING { Unlink::Dir.bits() } else { 0 }, ud(0));
                 1
             }
             (Kind::Link, _) => {
@@ -1041,41 +927,17 @@ impl Uring {
                 *sqes.get_mut(0)? = match phase {
                     OPENING => open(name(0)?, OpenFlags::READ.bits(), 0, NO_SLOT, spread, ud(0)),
                     _ => {
-                        let (fd, off) =
-                            (raw(cold.fds.first()?), cold.at.checked_add(crate::wide_len(buf.len()))?);
+                        let (fd, off) = (raw(cold.fds.first()?), cold.at.checked_add(crate::wide_len(buf.len()))?);
                         let (addr, len) = spare_of(self.ops.buf_mut(id)?);
-                        Sqe {
-                            opcode: OP_READ,
-                            flags: spread,
-                            fd,
-                            off,
-                            addr,
-                            len,
-                            user_data: ud(0),
-                            ..Sqe::default()
-                        }
+                        Sqe { opcode: OP_READ, flags: spread, fd, off, addr, len, user_data: ud(0), ..Sqe::default() }
                     }
                 };
                 1
             }
             (
-                Kind::Read
-                | Kind::Append
-                | Kind::ReadInto
-                | Kind::WriteFrom
-                | Kind::Sync
-                | Kind::Watch
-                | Kind::Cancel
-                | Kind::Exit
-                | Kind::Pressure
-                | Kind::Output
-                | Kind::Input
-                | Kind::Accept
-                | Kind::Connect
-                | Kind::Recv
-                | Kind::Send
-                | Kind::Shutdown
-                | Kind::Wake,
+                Kind::Read | Kind::Append | Kind::ReadInto | Kind::WriteFrom | Kind::Sync | Kind::Watch | Kind::Cancel
+                | Kind::Exit | Kind::Pressure | Kind::Output | Kind::Input | Kind::Accept | Kind::Connect | Kind::Recv
+                | Kind::Send | Kind::Shutdown | Kind::Wake,
                 _,
             ) => return None,
         })
@@ -1099,10 +961,7 @@ impl Uring {
         // A soft link cancels its suffix on failure. Keep the successful prefix (and
         // its descriptors) until the interrupted link and its suffix have completed.
         // A close can have freed its slot even when interrupted.
-        if hot.kind != Kind::Close
-            && hot.phase != CLOSING
-            && cold.results.contains(&-i32::from(Errno::Intr.raw()))
-        {
+        if hot.kind != Kind::Close && hot.phase != CLOSING && cold.results.contains(&-i32::from(Errno::Intr.raw())) {
             return Ok(Step::Again);
         }
         let results = mem::take(&mut cold.results);
@@ -1126,9 +985,7 @@ impl Uring {
             Kind::Open => self.opened(id, hot, first),
             Kind::Remove => match (first, hot.phase) {
                 (0, _) => Ok(Step::Ends(Some(Done::Removed))),
-                (res, _) if res == -i32::from(Errno::NoEnt.raw()) => {
-                    Ok(Step::Ends(Some(Done::Removed)))
-                }
+                (res, _) if res == -i32::from(Errno::NoEnt.raw()) => Ok(Step::Ends(Some(Done::Removed))),
                 // Linux's `unlink` of a directory.
                 (res, OPENING) if res == -i32::from(Errno::IsDir.raw()) => {
                     self.ops.get_mut(id).ok_or("request header")?.phase = EMPTYING;
@@ -1147,23 +1004,9 @@ impl Uring {
             Kind::Map => self.mapped(id, first),
             Kind::Stat => self.statted(id, hot, first),
             Kind::Load => self.loaded(id, hot, first),
-            Kind::Read
-            | Kind::Append
-            | Kind::ReadInto
-            | Kind::WriteFrom
-            | Kind::Sync
-            | Kind::Watch
-            | Kind::Cancel
-            | Kind::Exit
-            | Kind::Pressure
-            | Kind::Output
-            | Kind::Input
-            | Kind::Accept
-            | Kind::Connect
-            | Kind::Recv
-            | Kind::Send
-            | Kind::Shutdown
-            | Kind::Wake => Ok(Step::Ends(failed(-i32::from(Errno::Inval.raw())))),
+            Kind::Read | Kind::Append | Kind::ReadInto | Kind::WriteFrom | Kind::Sync | Kind::Watch | Kind::Cancel
+            | Kind::Exit | Kind::Pressure | Kind::Output | Kind::Input | Kind::Accept | Kind::Connect | Kind::Recv
+            | Kind::Send | Kind::Shutdown | Kind::Wake => Ok(Step::Ends(failed(-i32::from(Errno::Inval.raw())))),
         }
     }
 
@@ -1284,9 +1127,7 @@ impl Uring {
                 // (an `lstat` on the driver thread, on this error path only) before any
                 // directory of the target is made.
                 let from = self.name_of(id, 0).ok_or("source name")?;
-                let there = crate::fs::source_there(std::path::Path::new(
-                    std::ffi::OsStr::from_bytes(from.to_bytes()),
-                ));
+                let there = crate::fs::source_there(std::path::Path::new(std::ffi::OsStr::from_bytes(from.to_bytes())));
                 match there {
                     Ok(true) => {
                         if let Some(step) = self.make_parents(id) {
@@ -1371,11 +1212,8 @@ impl Uring {
             // A read asked before the first request that makes it: the reads fail as the
             // file is missing, and it is opened again to be made.
             // alloc: an error.
-            let why = format!(
-                "opening {}: {}",
-                self.name_of(id, 0).ok_or("source name")?.to_string_lossy(),
-                error(res)
-            );
+            let why =
+                format!("opening {}: {}", self.name_of(id, 0).ok_or("source name")?.to_string_lossy(), error(res));
             self.wake(file, Some((res, &why)), true);
             // Made, it is opened to append: no longer read-only (`Kept::read_only`).
             self.kept.get_mut(file).ok_or("kept file")?.read_only = false;
@@ -1478,9 +1316,7 @@ impl Uring {
                 true => format!(
                     "the file system of {to} ({}) cannot share blocks with {from} ({}): {}; blaze does not copy \
                      instead",
-                    crate::fs::volume_of(
-                        std::path::Path::new(&*to).parent().unwrap_or(std::path::Path::new(&*to))
-                    ),
+                    crate::fs::volume_of(std::path::Path::new(&*to).parent().unwrap_or(std::path::Path::new(&*to))),
                     crate::fs::volume_of(std::path::Path::new(&*from)),
                     error(res)
                 ),
@@ -1495,10 +1331,7 @@ impl Uring {
             if from == -i32::from(Errno::Loop.raw()) {
                 let name = self.name_of(id, 0).ok_or("source name")?.to_string_lossy();
                 // alloc: an error path.
-                return Ok(Step::Ends(Some(Done::Failed(IoError(format!(
-                    "{name} {}",
-                    crate::CLONE_THROUGH_A_LINK
-                ))))));
+                return Ok(Step::Ends(Some(Done::Failed(IoError(format!("{name} {}", crate::CLONE_THROUGH_A_LINK))))));
             }
             // A socket or a device with no driver fails its open before any `fstat`: looked at
             // here (an `lstat` on the driver thread, on this error path only), it is refused as
@@ -1527,9 +1360,7 @@ impl Uring {
         // A FIFO, socket or device swapped in (its open did not block, `O_NONBLOCK`) is refused
         // naming it, never cloned or said to be on a file system that cannot share blocks.
         let source = File::from(source);
-        let regular = source
-            .metadata()
-            .map(|it| (it.file_type().is_file(), std::os::unix::fs::MetadataExt::mode(&it)));
+        let regular = source.metadata().map(|it| (it.file_type().is_file(), std::os::unix::fs::MetadataExt::mode(&it)));
         let not_regular = matches!(regular, Ok((false, _)));
         let mut kind_bits = 0u32;
         let errno = match regular {
@@ -1553,9 +1384,7 @@ impl Uring {
                 // alloc: clone: the name of what the opens made, removed here if no thread starts
                 let unmade = to.clone();
                 let started = self.off_ring_with(hot.tag, move |_| {
-                    Ok(crate::lock::io_wait("clone", &from, || {
-                        share_blocks(&source, target, &from, &to)
-                    }))
+                    Ok(crate::lock::io_wait("clone", &from, || share_blocks(&source, target, &from, &to)))
                 });
                 return match started {
                     Ok(()) => Ok(Step::Ends(None)),
@@ -1591,8 +1420,7 @@ impl Uring {
         let hot = *self.ops.get(id).ok_or("request header")?;
         let cold = self.ops.cold(id).ok_or("request detail")?;
         let [_, _, _, low, high] = cold.names;
-        let range = (hot.flags & ops::RANGE != 0)
-            .then(|| (cold.at, u64::from(low) | u64::from(high) << 32));
+        let range = (hot.flags & ops::RANGE != 0).then(|| (cold.at, u64::from(low) | u64::from(high) << 32));
         // SAFETY: `Effect::Map`'s contract: while any `Mapping` of the file lives, the bytes
         // below the length it had when mapped are never written again and it is never
         // truncated (it may be appended to); the store and the image otherwise replace a file
@@ -1634,11 +1462,7 @@ impl Uring {
             if mask & bit == 0 || i64::try_from(seconds).is_err() {
                 return Some(0);
             }
-            Some(
-                seconds
-                    .saturating_mul(1_000_000_000)
-                    .saturating_add(u64::from(word(&statx, at.checked_add(8)?)?)),
-            )
+            Some(seconds.saturating_mul(1_000_000_000).saturating_add(u64::from(word(&statx, at.checked_add(8)?)?)))
         };
         let (modified_ns, changed_ns) =
             (time(112, STATX_MTIME).ok_or("statx mtime")?, time(96, STATX_CTIME).ok_or("statx ctime")?);
@@ -1703,8 +1527,7 @@ impl Uring {
     /// before it completes.
     fn sync_made(&self, id: Id) -> io::Result<()> {
         let hot = *self.ops.get(id).ok_or_else(invalid_request)?;
-        let at =
-            *self.ops.cold(id).and_then(|cold| cold.names.last()).ok_or_else(invalid_request)?;
+        let at = *self.ops.cold(id).and_then(|cold| cold.names.last()).ok_or_else(invalid_request)?;
         // SAFETY: the fifth name is the directory `next_parent` put NUL-terminated in the
         // request's arena, which the request holds while in flight.
         let made = unsafe { self.paths.name(arena_of(&hot), at) }.ok_or_else(invalid_request)?;
@@ -1727,11 +1550,8 @@ impl Uring {
         let pushed = scratch::with_bytes(|dir| -> io::Result<Option<(u32, usize)>> {
             // SAFETY: `path` is the request's name `made_for` its kind, a path its push put
             // NUL-terminated in `arena`, which the request holds while in flight.
-            let path =
-                unsafe { self.paths.name(arena, path) }.ok_or_else(invalid_request)?.to_bytes();
-            let Some(end) =
-                path.get(from..).and_then(|rest| rest.iter().position(|&it| it == b'/'))
-            else {
+            let path = unsafe { self.paths.name(arena, path) }.ok_or_else(invalid_request)?.to_bytes();
+            let Some(end) = path.get(from..).and_then(|rest| rest.iter().position(|&it| it == b'/')) else {
                 return Ok(None);
             };
             dir.extend_from_slice(path.get(..from + end).ok_or_else(invalid_request)?);
@@ -1786,32 +1606,10 @@ impl Uring {
                 drop(cold.fds.first_mut().and_then(Option::take));
                 self.unload();
             }
-            Kind::Read
-            | Kind::Load
-            | Kind::Append
-            | Kind::ReadInto
-            | Kind::WriteFrom
-            | Kind::WriteAt
-            | Kind::Sync
-            | Kind::Rename
-            | Kind::Close
-            | Kind::Remove
-            | Kind::Link
-            | Kind::Clone
-            | Kind::Map
-            | Kind::Stat
-            | Kind::Watch
-            | Kind::Cancel
-            | Kind::Exit
-            | Kind::Pressure
-            | Kind::Output
-            | Kind::Input
-            | Kind::Accept
-            | Kind::Connect
-            | Kind::Recv
-            | Kind::Send
-            | Kind::Shutdown
-            | Kind::Wake => {}
+            Kind::Read | Kind::Load | Kind::Append | Kind::ReadInto | Kind::WriteFrom | Kind::WriteAt | Kind::Sync
+            | Kind::Rename | Kind::Close | Kind::Remove | Kind::Link | Kind::Clone | Kind::Map | Kind::Stat
+            | Kind::Watch | Kind::Cancel | Kind::Exit | Kind::Pressure | Kind::Output | Kind::Input | Kind::Accept
+            | Kind::Connect | Kind::Recv | Kind::Send | Kind::Shutdown | Kind::Wake => {}
         }
     }
 }
@@ -1835,9 +1633,7 @@ fn share_blocks(source: &File, target: OwnedFd, from: &str, to: &str) -> Done {
         true => format!(
             "the file system of {to} ({}) cannot share blocks with {from} ({}): {}; blaze does not copy \
              instead",
-            crate::fs::volume_of(
-                std::path::Path::new(to).parent().unwrap_or(std::path::Path::new(to))
-            ),
+            crate::fs::volume_of(std::path::Path::new(to).parent().unwrap_or(std::path::Path::new(to))),
             crate::fs::volume_of(std::path::Path::new(from)),
             error(-code)
         ),

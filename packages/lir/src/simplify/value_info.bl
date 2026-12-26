@@ -15,10 +15,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{
-    BrandedAlloc, DropWith, Erased, LinearGuard, soa,
-    swap_linear,
-};
+use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, soa, swap_linear};
 
 use blaze_own::cap::{Soa, Vec};
 
@@ -131,11 +128,7 @@ const fn hi_mask_for_max(max_val: u128, width: u32, wmask: u128) -> u128 {
         return wmask;
     }
     let used_bits = 128 - max_val.leading_zeros();
-    if used_bits >= width {
-        0
-    } else {
-        wmask & !width_mask(used_bits)
-    }
+    if used_bits >= width { 0 } else { wmask & !width_mask(used_bits) }
 }
 
 /// Per-bit abstract state for a scalar integer value.
@@ -160,11 +153,7 @@ impl KnownBits {
     /// For `mask == 0`, returns [`Self::UNKNOWN_ANY`] so non-integers never look like `0`.
     #[inline]
     pub const fn unknown(mask: u128) -> Self {
-        if mask == 0 {
-            Self::UNKNOWN_ANY
-        } else {
-            Self { zeros: !mask, ones: 0 }
-        }
+        if mask == 0 { Self::UNKNOWN_ANY } else { Self { zeros: !mask, ones: 0 } }
     }
 
     /// Exact constant `c & mask`.
@@ -195,11 +184,7 @@ impl KnownBits {
     pub const fn join_refine(self, other: Self) -> Option<Self> {
         let zeros = self.zeros | other.zeros;
         let ones = self.ones | other.ones;
-        if (zeros & ones) != 0 {
-            None
-        } else {
-            Some(Self { zeros, ones })
-        }
+        if (zeros & ones) != 0 { None } else { Some(Self { zeros, ones }) }
     }
 
     /// `true` when at least one bit is provably `1`.
@@ -217,11 +202,7 @@ impl KnownBits {
     /// Exact constant value when every bit is known.
     #[inline]
     pub const fn is_constant(self) -> Option<u128> {
-        if (self.zeros ^ self.ones) == u128::MAX {
-            Some(self.ones)
-        } else {
-            None
-        }
+        if (self.zeros ^ self.ones) == u128::MAX { Some(self.ones) } else { None }
     }
 
     /// `true` when concrete value `v` satisfies every known zero and one bit.
@@ -269,11 +250,7 @@ impl ConstRange {
     pub const fn refine(self, other: Self) -> Option<Self> {
         let lo = max_u128(self.lo, other.lo);
         let hi = min_u128(self.hi, other.hi);
-        if lo <= hi {
-            Some(Self { lo, hi })
-        } else {
-            None
-        }
+        if lo <= hi { Some(Self { lo, hi }) } else { None }
     }
 
     /// Exact constant value when `lo == hi`.
@@ -331,11 +308,7 @@ impl SignedRange {
     pub const fn refine(self, other: Self) -> Option<Self> {
         let lo = max_i128(self.lo, other.lo);
         let hi = min_i128(self.hi, other.hi);
-        if lo <= hi {
-            Some(Self { lo, hi })
-        } else {
-            None
-        }
+        if lo <= hi { Some(Self { lo, hi }) } else { None }
     }
 
     /// `true` when `lo <= v <= hi`.
@@ -418,11 +391,7 @@ impl ValFact {
     /// Fact derived purely from `KnownBits`, cross-tightened to `mask`.
     #[inline]
     pub const fn from_bits(bits: KnownBits, mask: u128) -> Self {
-        if mask == 0 {
-            Self::UNKNOWN_ANY
-        } else {
-            Self::from_parts(bits, ConstRange::full(mask), bits.ones != 0, mask)
-        }
+        if mask == 0 { Self::UNKNOWN_ANY } else { Self::from_parts(bits, ConstRange::full(mask), bits.ones != 0, mask) }
     }
 
     /// Fact derived purely from an unsigned range `[lo, hi]`, cross-tightened to `mask`.
@@ -431,12 +400,7 @@ impl ValFact {
         if mask == 0 || lo > hi {
             Self::unknown(mask)
         } else {
-            Self::from_parts(
-                KnownBits::unknown(mask),
-                ConstRange { lo, hi: min_u128(hi, mask) },
-                lo > 0,
-                mask,
-            )
+            Self::from_parts(KnownBits::unknown(mask), ConstRange { lo, hi: min_u128(hi, mask) }, lo > 0, mask)
         }
     }
 
@@ -698,11 +662,7 @@ impl ValFact {
     /// `true` when concrete value `v` satisfies every constraint in `self`.
     #[inline]
     pub const fn contains(self, v: u128) -> bool {
-        let s_ok = if self.width == 0 || self.width > 128 {
-            true
-        } else {
-            self.srange.contains(sext(v, self.width))
-        };
+        let s_ok = if self.width == 0 || self.width > 128 { true } else { self.srange.contains(sext(v, self.width)) };
         self.range.contains(v) && self.bits.contains(v) && (!self.nonzero || v != 0) && s_ok
     }
 }
@@ -710,32 +670,53 @@ impl ValFact {
 // Expression decoding and evaluation share the same exhaustive opcode partition.
 enum Transfer {
     Overflow(ExprKind, ExprKind),
-    Opaque, Count, Project, Freeze, Not, Zext, Sext, Trunc, And, Or, Xor,
-    Shl, Lshr, Ashr, Add, Sub, Mul, Udiv, Urem, Umin, Umax, UaddSat, UsubSat, Select, Icmp,
+    Opaque,
+    Count,
+    Project,
+    Freeze,
+    Not,
+    Zext,
+    Sext,
+    Trunc,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Lshr,
+    Ashr,
+    Add,
+    Sub,
+    Mul,
+    Udiv,
+    Urem,
+    Umin,
+    Umax,
+    UaddSat,
+    UsubSat,
+    Select,
+    Icmp,
 }
 
 fn transfer(op: Op) -> Transfer {
     match op {
-        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
-        | Op::Uninit | Op::Neg | Op::Sdiv | Op::Srem | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
-        | Op::SaddSat | Op::SsubSat | Op::Smin | Op::Smax
-        | Op::Bswap | Op::Bitrev
-        | Op::Fcmp | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast
-        | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum
-        | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
-        | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
-        | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr
-        | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
-        | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract
-        | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr
-        | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
-        | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore
-        | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm
-        | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return
-        | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall
-        | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier
-        | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery
-        | Op::DynAlloca | Op::StackSave | Op::StackRestore => Transfer::Opaque,
+        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit
+        | Op::Neg | Op::Sdiv | Op::Srem | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::SaddSat | Op::SsubSat
+        | Op::Smin | Op::Smax | Op::Bswap | Op::Bitrev | Op::Fcmp | Op::Fpext | Op::Fptrunc | Op::FptoUi
+        | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem
+        | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt
+        | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume
+        | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr
+        | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy
+        | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg
+        | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd
+        | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax
+        | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
+        | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect
+        | Op::TargetIntrinsic | Op::Asm | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Jump
+        | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke
+        | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled
+        | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+        | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => Transfer::Opaque,
         Op::Clz | Op::Ctz | Op::Popcnt => Transfer::Count,
         Op::SaddOverflow => Transfer::Overflow(ExprKind::Add, ExprKind::SaddOverflowFlag),
         Op::UaddOverflow => Transfer::Overflow(ExprKind::Add, ExprKind::UaddOverflowFlag),
@@ -771,7 +752,18 @@ fn transfer(op: Op) -> Transfer {
 
 // Only these transfers participate in backward branch refinement.
 enum Refine {
-    Other, Freeze, Not, Zext, Sext, Trunc, And, Xor, Lshr, Add, Sub, Icmp,
+    Other,
+    Freeze,
+    Not,
+    Zext,
+    Sext,
+    Trunc,
+    And,
+    Xor,
+    Lshr,
+    Add,
+    Sub,
+    Icmp,
 }
 
 fn refinement(op: Op) -> Refine {
@@ -787,9 +779,21 @@ fn refinement(op: Op) -> Refine {
         Transfer::Add => Refine::Add,
         Transfer::Sub => Refine::Sub,
         Transfer::Icmp => Refine::Icmp,
-        Transfer::Overflow(..) | Transfer::Opaque | Transfer::Count | Transfer::Project | Transfer::Shl | Transfer::Ashr
-        | Transfer::Mul | Transfer::Udiv | Transfer::Urem | Transfer::Umin | Transfer::Umax
-        | Transfer::UaddSat | Transfer::UsubSat | Transfer::Select | Transfer::Or => Refine::Other,
+        Transfer::Overflow(..)
+        | Transfer::Opaque
+        | Transfer::Count
+        | Transfer::Project
+        | Transfer::Shl
+        | Transfer::Ashr
+        | Transfer::Mul
+        | Transfer::Udiv
+        | Transfer::Urem
+        | Transfer::Umin
+        | Transfer::Umax
+        | Transfer::UaddSat
+        | Transfer::UsubSat
+        | Transfer::Select
+        | Transfer::Or => Refine::Other,
     }
 }
 
@@ -799,14 +803,7 @@ fn refinement(op: Op) -> Refine {
 /// - `src_width`: bit width of the source operand for `Zext`/`Sext`/`Trunc`/`Icmp` (equals
 ///   `width` for same-width ops).
 /// - `cond`: condition fact for `Op::Select`, `None` otherwise.
-pub fn eval_op_fact(
-    op: Op,
-    width: u32,
-    src_width: u32,
-    a: ValFact,
-    b: ValFact,
-    cond: Option<ValFact>,
-) -> ValFact {
+pub fn eval_op_fact(op: Op, width: u32, src_width: u32, a: ValFact, b: ValFact, cond: Option<ValFact>) -> ValFact {
     if !(1..=128).contains(&width) {
         return ValFact::UNKNOWN_ANY;
     }
@@ -882,27 +879,14 @@ const fn eval_sext(a: ValFact, from_w: u32, to_w: u32) -> ValFact {
     if (a.bits.zeros & sign_bit) != 0 {
         eval_zext(a, from_w, to_w)
     } else if (a.bits.ones & sign_bit) != 0 {
-        let bits = KnownBits {
-            zeros: (a.bits.zeros & src_m) | !dst_m,
-            ones: (a.bits.ones & src_m) | ext_mask,
-        };
+        let bits = KnownBits { zeros: (a.bits.zeros & src_m) | !dst_m, ones: (a.bits.ones & src_m) | ext_mask };
         let lo = (a.range.lo & src_m) | ext_mask;
         let hi = (a.range.hi & src_m) | ext_mask;
-        ValFact { bits, range: ConstRange { lo, hi }, srange: a.srange, nonzero: true, width: to_w }
-            .tighten(dst_m)
+        ValFact { bits, range: ConstRange { lo, hi }, srange: a.srange, nonzero: true, width: to_w }.tighten(dst_m)
     } else {
-        let bits = KnownBits {
-            zeros: (a.bits.zeros & src_m) | !dst_m,
-            ones: a.bits.ones & src_m,
-        };
-        ValFact {
-            bits,
-            range: ConstRange::full(dst_m),
-            srange: a.srange,
-            nonzero: a.nonzero,
-            width: to_w,
-        }
-        .tighten(dst_m)
+        let bits = KnownBits { zeros: (a.bits.zeros & src_m) | !dst_m, ones: a.bits.ones & src_m };
+        ValFact { bits, range: ConstRange::full(dst_m), srange: a.srange, nonzero: a.nonzero, width: to_w }
+            .tighten(dst_m)
     }
 }
 
@@ -931,20 +915,14 @@ const fn eval_trunc(a: ValFact, to_w: u32) -> ValFact {
 
 #[inline]
 const fn eval_and(a: ValFact, b: ValFact, m: u128) -> ValFact {
-    let bits = KnownBits {
-        zeros: a.bits.zeros | b.bits.zeros | !m,
-        ones: a.bits.ones & b.bits.ones & m,
-    };
+    let bits = KnownBits { zeros: a.bits.zeros | b.bits.zeros | !m, ones: a.bits.ones & b.bits.ones & m };
     let hi = min_u128(a.range.hi, b.range.hi);
     ValFact::from_parts(bits, ConstRange { lo: bits.ones, hi: min_u128(hi, m) }, bits.ones != 0, m)
 }
 
 #[inline]
 const fn eval_or(a: ValFact, b: ValFact, m: u128) -> ValFact {
-    let bits = KnownBits {
-        zeros: (a.bits.zeros & b.bits.zeros) | !m,
-        ones: (a.bits.ones | b.bits.ones) & m,
-    };
+    let bits = KnownBits { zeros: (a.bits.zeros & b.bits.zeros) | !m, ones: (a.bits.ones | b.bits.ones) & m };
     let lo = max_u128(a.range.lo, b.range.lo);
     let hi = min_u128(a.range.hi.saturating_add(b.range.hi), m);
     ValFact::from_parts(bits, ConstRange { lo, hi }, a.nonzero || b.nonzero, m)
@@ -955,10 +933,8 @@ const fn eval_xor(a: ValFact, b: ValFact, m: u128) -> ValFact {
     let zeros = ((a.bits.zeros & b.bits.zeros) | (a.bits.ones & b.bits.ones)) | !m;
     let ones = ((a.bits.zeros & b.bits.ones) | (a.bits.ones & b.bits.zeros)) & m;
     let hi = min_u128(a.range.hi.saturating_add(b.range.hi), m);
-    let disjoint_ranges = a.range.hi < b.range.lo
-        || b.range.hi < a.range.lo
-        || a.srange.hi < b.srange.lo
-        || b.srange.hi < a.srange.lo;
+    let disjoint_ranges =
+        a.range.hi < b.range.lo || b.range.hi < a.range.lo || a.srange.hi < b.srange.lo || b.srange.hi < a.srange.lo;
     ValFact::from_parts(KnownBits { zeros, ones }, ConstRange { lo: 0, hi }, disjoint_ranges, m)
 }
 
@@ -1026,16 +1002,12 @@ fn eval_ashr(a: ValFact, shift: ValFact, width: u32, m: u128) -> ValFact {
         ConstRange { lo: a.range.lo >> amount, hi: a.range.hi >> amount }
     } else if (a.bits.ones & sign_bit) != 0 {
         ones |= fill_mask;
-        ConstRange {
-            lo: (a.range.lo >> amount) | fill_mask,
-            hi: (a.range.hi >> amount) | fill_mask,
-        }
+        ConstRange { lo: (a.range.lo >> amount) | fill_mask, hi: (a.range.hi >> amount) | fill_mask }
     } else {
         ConstRange::full(m)
     };
     let srange = SignedRange { lo: a.srange.lo >> amount, hi: a.srange.hi >> amount };
-    ValFact { bits: KnownBits { zeros, ones }, range, srange, nonzero: range.lo > 0, width }
-        .tighten(m)
+    ValFact { bits: KnownBits { zeros, ones }, range, srange, nonzero: range.lo > 0, width }.tighten(m)
 }
 
 #[inline]
@@ -1069,8 +1041,7 @@ const fn eval_add(a: ValFact, b: ValFact, m: u128) -> ValFact {
         (Some(slo), Some(shi)) if slo >= smin && shi <= smax => SignedRange { lo: slo, hi: shi },
         (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) | (None, None) => SignedRange::full(w),
     };
-    ValFact { bits: KnownBits { zeros, ones }, range, srange, nonzero: range.lo > 0, width: w }
-        .tighten(m)
+    ValFact { bits: KnownBits { zeros, ones }, range, srange, nonzero: range.lo > 0, width: w }.tighten(m)
 }
 
 #[inline]
@@ -1106,8 +1077,7 @@ const fn eval_sub(a: ValFact, b: ValFact, m: u128) -> ValFact {
         (Some(slo), Some(shi)) if slo >= smin && shi <= smax => SignedRange { lo: slo, hi: shi },
         (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) | (None, None) => SignedRange::full(w),
     };
-    ValFact { bits: KnownBits { zeros, ones }, range, srange, nonzero: range.lo > 0, width: w }
-        .tighten(m)
+    ValFact { bits: KnownBits { zeros, ones }, range, srange, nonzero: range.lo > 0, width: w }.tighten(m)
 }
 
 #[inline]
@@ -1143,11 +1113,7 @@ const fn eval_udiv(a: ValFact, b: ValFact, m: u128) -> ValFact {
 #[inline]
 const fn eval_urem(a: ValFact, b: ValFact, m: u128) -> ValFact {
     // Non-trapping execution requires `b >= 1`, so `a % b <= min(a, b - 1)`.
-    let hi = if b.range.hi > 0 {
-        min_u128(a.range.hi, b.range.hi - 1)
-    } else {
-        a.range.hi
-    };
+    let hi = if b.range.hi > 0 { min_u128(a.range.hi, b.range.hi - 1) } else { a.range.hi };
     ValFact::from_range(0, min_u128(hi, m), m)
 }
 
@@ -1307,27 +1273,26 @@ pub fn eval_overflow_flag(op: Op, width: u32, a: ValFact, b: ValFact) -> Option<
         Op::SaddOverflow | Op::UaddOverflow => eval_add_overflow_flag(op == Op::SaddOverflow, width, a, b),
         Op::SsubOverflow | Op::UsubOverflow => eval_sub_overflow_flag(op == Op::SsubOverflow, width, a, b),
         Op::SmulOverflow | Op::UmulOverflow => eval_mul_overflow_flag(op == Op::SmulOverflow, width, a, b),
-        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
-        | Op::Uninit | Op::Neg | Op::Sdiv | Op::Srem | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
-        | Op::SaddSat | Op::SsubSat | Op::Smin | Op::Smax | Op::Bswap | Op::Bitrev | Op::Fcmp | Op::Fpext
-        | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub
-        | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
-        | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest
-        | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
-        | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr
-        | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset
-        | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat
-        | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
-        | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax
-        | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad
-        | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic
-        | Op::Asm | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch
-        | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect
-        | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast
-        | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample
-        | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore | Op::Clz | Op::Ctz | Op::Popcnt
-        | Op::Project | Op::Freeze | Op::Not | Op::Zext | Op::Sext | Op::Trunc | Op::And | Op::Or | Op::Xor
-        | Op::Shl | Op::Lshr | Op::Ashr | Op::Add | Op::Sub | Op::Mul | Op::Udiv | Op::Urem | Op::Umin
+        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit
+        | Op::Neg | Op::Sdiv | Op::Srem | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::SaddSat | Op::SsubSat
+        | Op::Smin | Op::Smax | Op::Bswap | Op::Bitrev | Op::Fcmp | Op::Fpext | Op::Fptrunc | Op::FptoUi
+        | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem
+        | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt
+        | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume
+        | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr
+        | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy
+        | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg
+        | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd
+        | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax
+        | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
+        | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect
+        | Op::TargetIntrinsic | Op::Asm | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Jump
+        | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke
+        | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled
+        | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+        | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore | Op::Clz | Op::Ctz
+        | Op::Popcnt | Op::Project | Op::Freeze | Op::Not | Op::Zext | Op::Sext | Op::Trunc | Op::And | Op::Or
+        | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr | Op::Add | Op::Sub | Op::Mul | Op::Udiv | Op::Urem | Op::Umin
         | Op::Umax | Op::UaddSat | Op::UsubSat | Op::Select | Op::Icmp => None,
     }
 }
@@ -1383,10 +1348,8 @@ pub fn eval_icmp_facts(cond: IntCond, width: u32, a: ValFact, b: ValFact) -> Opt
     }
 
     let bits_disjoint = (a.bits.ones & b.bits.zeros) != 0 || (a.bits.zeros & b.bits.ones) != 0;
-    let ranges_disjoint = a.range.hi < b.range.lo
-        || b.range.hi < a.range.lo
-        || a.srange.hi < b.srange.lo
-        || b.srange.hi < a.srange.lo;
+    let ranges_disjoint =
+        a.range.hi < b.range.lo || b.range.hi < a.range.lo || a.srange.hi < b.srange.lo || b.srange.hi < a.srange.lo;
     let must_ne = bits_disjoint || ranges_disjoint;
 
     match cond {
@@ -1572,9 +1535,8 @@ struct ValRefEntry {
 }
 
 impl ValRefEntry {
-    const EMPTY: Self = Self {
-        tin: NONE, tout: 0, parent_rel: NONE, jump_rel: NONE, jump_len: 0, fact: ValFact::UNKNOWN_ANY,
-    };
+    const EMPTY: Self =
+        Self { tin: NONE, tout: 0, parent_rel: NONE, jump_rel: NONE, jump_len: 0, fact: ValFact::UNKNOWN_ANY };
 }
 
 /// Fixed-capacity stack table of refinements holding along one edge or block entry.
@@ -1651,45 +1613,36 @@ struct CompactCfg<'c, 'id> {
 }
 
 impl<'c, 'id> CompactCfg<'c, 'id> {
-    fn build<A: Allocator>(
-        view: &View<'_>,
-        inner: &'c CfgAnalysis<A>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Self {
+    fn build<A: Allocator>(view: &View<'_>, inner: &'c CfgAnalysis<A>, alloc: &BrandedAlloc<'id, A>) -> Self {
         let scratch_allocator = Erased::new(alloc.alloc());
         let scratch_alloc = scratch_allocator.handle();
         let blocks = view.blocks();
 
-        let mut in_start = LinearGuard::new(
-            with alloc = scratch_alloc { Vec::from_elem(0u32, blocks + 1) },
-            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
-        );
-        let mut targets_only = LinearGuard::new(
-            with alloc = scratch_alloc { Vec::from_elem(true, blocks) },
-            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
-        );
+        let mut in_start =
+            LinearGuard::new(with alloc = scratch_alloc { Vec::from_elem(0u32, blocks + 1) }, move |v: Vec<_>| {
+                with alloc = scratch_alloc { v.free() }
+            });
+        let mut targets_only =
+            LinearGuard::new(with alloc = scratch_alloc { Vec::from_elem(true, blocks) }, move |v: Vec<_>| {
+                with alloc = scratch_alloc { v.free() }
+            });
         set_at(targets_only.as_mut_slice(), 0, false);
         for b in 0..blocks {
-            let is_landing = view
-                .block_kinds
-                .get(b)
-                .copied()
-                .and_then(BlockKind::from_byte)
-                .map_or(true, BlockKind::is_landing);
+            let is_landing =
+                view.block_kinds.get(b).copied().and_then(BlockKind::from_byte).map_or(true, BlockKind::is_landing);
             if is_landing {
                 set_at(targets_only.as_mut_slice(), b, false);
             }
         }
 
         let dummy = InEdge { pred: 0, ordinal: NONE, args_start: 0 };
-        let mut in_edges = LinearGuard::new(
-            Vec::new(),
-            move |v: Vec<InEdge>| with alloc = scratch_alloc { v.free() },
-        );
+        let mut in_edges = LinearGuard::new(Vec::new(), move |v: Vec<InEdge>| with alloc = scratch_alloc { v.free() });
         build_csr::<InEdge, _>(
             in_start.as_mut_slice(),
             &mut *in_edges,
-            |v, n| with alloc = scratch_alloc { v.resize(n, dummy); },
+            |v, n| with alloc = scratch_alloc {
+                v.resize(n, dummy);
+            },
             |emit| {
                 for &pred in &inner.rpo {
                     each(view, view.terminator(Block(pred)), |item| {
@@ -1698,9 +1651,9 @@ impl<'c, 'id> CompactCfg<'c, 'id> {
                             if to >= blocks {
                                 return;
                             }
-                            if let Some((start, _)) = edge.args.filter(|&(_, argc)| {
-                                argc == view.params(Block(edge.block)).len()
-                            }) {
+                            if let Some((start, _)) =
+                                edge.args.filter(|&(_, argc)| argc == view.params(Block(edge.block)).len())
+                            {
                                 emit(to, InEdge { pred, ordinal: edge.ordinal, args_start: to_u32(start) });
                             } else {
                                 set_at(targets_only.as_mut_slice(), to, false);
@@ -1749,7 +1702,9 @@ impl<'c, 'id> CompactCfg<'c, 'id> {
         let _targets = LinearGuard::new(targets_only, move |v: Vec<_>| with alloc = scratch_alloc { v.free() });
         let _edges = LinearGuard::new(in_edges, move |v: Vec<_>| with alloc = scratch_alloc { v.free() });
         let _start = LinearGuard::new(in_start, move |v: Vec<_>| with alloc = scratch_alloc { v.free() });
-        with alloc = scratch_alloc { dom_preorder.free(); }
+        with alloc = scratch_alloc {
+            dom_preorder.free();
+        }
     }
 
     #[inline]
@@ -2214,10 +2169,8 @@ fn eval_expr_at(
                         cur_val = cached;
                         memo.insert(v_u32, cur_val);
                     } else if lhs == rhs && at(stable, to_idx(lhs), false) {
-                        let truth = matches!(
-                            ic,
-                            IntCond::Eq | IntCond::Ule | IntCond::Uge | IntCond::Sle | IntCond::Sge
-                        );
+                        let truth =
+                            matches!(ic, IntCond::Eq | IntCond::Ule | IntCond::Uge | IntCond::Sle | IntCond::Sge);
                         cur_val = cached.refine(ValFact::constant(u128::from(truth), 1), 1);
                         memo.insert(v_u32, cur_val);
                     } else {
@@ -2240,9 +2193,12 @@ fn eval_expr_at(
                         next_inst = Some(to_idx(lhs));
                     }
                 }
-                ExprKind::SaddOverflowFlag | ExprKind::UaddOverflowFlag
-                | ExprKind::SsubOverflowFlag | ExprKind::UsubOverflowFlag
-                | ExprKind::SmulOverflowFlag | ExprKind::UmulOverflowFlag => {
+                ExprKind::SaddOverflowFlag
+                | ExprKind::UaddOverflowFlag
+                | ExprKind::SsubOverflowFlag
+                | ExprKind::UsubOverflowFlag
+                | ExprKind::SmulOverflowFlag
+                | ExprKind::UmulOverflowFlag => {
                     let lhs = at(op0, v, NONE);
                     let rhs = at(op1, v, NONE);
                     let op_w = u32::from(at(widths, to_idx(lhs), 0));
@@ -2269,21 +2225,9 @@ fn eval_expr_at(
                         next_inst = Some(to_idx(lhs));
                     }
                 }
-                ExprKind::And
-                | ExprKind::Or
-                | ExprKind::Xor
-                | ExprKind::Shl
-                | ExprKind::Lshr
-                | ExprKind::Ashr
-                | ExprKind::Add
-                | ExprKind::Sub
-                | ExprKind::Mul
-                | ExprKind::Udiv
-                | ExprKind::Urem
-                | ExprKind::Umin
-                | ExprKind::Umax
-                | ExprKind::UaddSat
-                | ExprKind::UsubSat => {
+                ExprKind::And | ExprKind::Or | ExprKind::Xor | ExprKind::Shl | ExprKind::Lshr | ExprKind::Ashr
+                | ExprKind::Add | ExprKind::Sub | ExprKind::Mul | ExprKind::Udiv | ExprKind::Urem | ExprKind::Umin
+                | ExprKind::Umax | ExprKind::UaddSat | ExprKind::UsubSat => {
                     let lhs = at(op0, v, NONE);
                     let rhs = at(op1, v, NONE);
                     set_at(
@@ -2315,11 +2259,7 @@ fn eval_expr_at(
         let frame = at(&stack, top, EvalFrame::EMPTY);
         if !frame.has_first && frame.second != NONE {
             let second = to_idx(frame.second);
-            set_at(
-                &mut stack,
-                top,
-                EvalFrame { first_val: cur_val, has_first: true, second: NONE, ..frame },
-            );
+            set_at(&mut stack, top, EvalFrame { first_val: cur_val, has_first: true, second: NONE, ..frame });
             next_inst = Some(second);
             continue;
         }
@@ -2335,9 +2275,12 @@ fn eval_expr_at(
                 Some(truth) => ValFact::constant(u128::from(truth), 1),
                 None => ValFact::unknown(1),
             },
-            ExprKind::SaddOverflowFlag | ExprKind::UaddOverflowFlag
-            | ExprKind::SsubOverflowFlag | ExprKind::UsubOverflowFlag
-            | ExprKind::SmulOverflowFlag | ExprKind::UmulOverflowFlag => {
+            ExprKind::SaddOverflowFlag
+            | ExprKind::UaddOverflowFlag
+            | ExprKind::SsubOverflowFlag
+            | ExprKind::UsubOverflowFlag
+            | ExprKind::SmulOverflowFlag
+            | ExprKind::UmulOverflowFlag => {
                 match eval_overflow_flag(frame.kind.to_op(), frame.src_width, frame.first_val, cur_val) {
                     Some(ov) => ValFact::constant(u128::from(ov), 1),
                     None => ValFact::unknown(1),
@@ -2515,22 +2458,16 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         let can_nrd = extra_refs.is_none() && self.block_computed(b_idx);
         let b_nrd = if can_nrd { at(self.block_state.next_nearest_ref_doms(), b_idx, NONE) } else { NONE };
         let mut memo = EvalMemo::new();
-        eval_expr_at(
-            &self.insts,
-            root,
-            &mut memo,
-            work,
-            |v, w| {
-                let fact = self.direct_fact(b, extra_refs, v, w);
-                let owner_v = at(self.insts.owners(), v, NONE);
-                let early_stop = can_nrd
-                    && self.inst_flag(v, INST_VISITED)
-                    && owner_v != NONE
-                    && self.block_computed(to_idx(owner_v))
-                    && at(self.block_state.next_nearest_ref_doms(), to_idx(owner_v), NONE) == b_nrd;
-                (fact, early_stop)
-            },
-        )
+        eval_expr_at(&self.insts, root, &mut memo, work, |v, w| {
+            let fact = self.direct_fact(b, extra_refs, v, w);
+            let owner_v = at(self.insts.owners(), v, NONE);
+            let early_stop = can_nrd
+                && self.inst_flag(v, INST_VISITED)
+                && owner_v != NONE
+                && self.block_computed(to_idx(owner_v))
+                && at(self.block_state.next_nearest_ref_doms(), to_idx(owner_v), NONE) == b_nrd;
+            (fact, early_stop)
+        })
     }
 
     /// Evaluates one non-`Param` instruction in block `b`.
@@ -2583,10 +2520,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     return ValFact::unknown(1);
                 }
                 if lhs == rhs && self.is_stable(to_idx(lhs)) {
-                    let truth = matches!(
-                        ic,
-                        IntCond::Eq | IntCond::Ule | IntCond::Uge | IntCond::Sle | IntCond::Sge
-                    );
+                    let truth = matches!(ic, IntCond::Eq | IntCond::Ule | IntCond::Uge | IntCond::Sle | IntCond::Sge);
                     return ValFact::constant(u128::from(truth), 1);
                 }
                 let fl = self.fact_at_block(b, None, to_idx(lhs), work);
@@ -2596,9 +2530,12 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     None => ValFact::unknown(1),
                 }
             }
-            ExprKind::SaddOverflowFlag | ExprKind::UaddOverflowFlag
-            | ExprKind::SsubOverflowFlag | ExprKind::UsubOverflowFlag
-            | ExprKind::SmulOverflowFlag | ExprKind::UmulOverflowFlag => {
+            ExprKind::SaddOverflowFlag
+            | ExprKind::UaddOverflowFlag
+            | ExprKind::SsubOverflowFlag
+            | ExprKind::UsubOverflowFlag
+            | ExprKind::SmulOverflowFlag
+            | ExprKind::UmulOverflowFlag => {
                 let lhs = to_idx(at(self.insts.op0s(), inst, NONE));
                 let rhs = to_idx(at(self.insts.op1s(), inst, NONE));
                 let op_w = self.width_of(lhs);
@@ -2734,7 +2671,13 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     );
                 }
                 Refine::Other
-                | Refine::Not | Refine::And | Refine::Xor | Refine::Lshr | Refine::Add | Refine::Sub | Refine::Icmp => return,
+                | Refine::Not
+                | Refine::And
+                | Refine::Xor
+                | Refine::Lshr
+                | Refine::Add
+                | Refine::Sub
+                | Refine::Icmp => return,
             }
         }
     }
@@ -2847,18 +2790,15 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         break;
                     }
                 }
-                Refine::Other
-                | Refine::Not | Refine::Zext | Refine::Sext | Refine::Trunc | Refine::And | Refine::Xor | Refine::Lshr | Refine::Add
-                | Refine::Sub | Refine::Icmp => break,
+                Refine::Other | Refine::Not | Refine::Zext | Refine::Sext | Refine::Trunc | Refine::And
+                | Refine::Xor | Refine::Lshr | Refine::Add | Refine::Sub | Refine::Icmp => break,
             }
         }
         (cond_v, want_true)
     }
 
     /// Derives sound [`ValFact`] refinements implied by taking outgoing edge `edge`.
-    fn derive_edge_refinements(
-        &self, edge: &InEdge, mut out: EdgeRefinements, work: &mut u64,
-    ) -> EdgeRefinements {
+    fn derive_edge_refinements(&self, edge: &InEdge, mut out: EdgeRefinements, work: &mut u64) -> EdgeRefinements {
         *work += 1;
         let pred = edge.pred;
         let ordinal = edge.ordinal;
@@ -2880,9 +2820,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         out
     }
 
-    fn derive_condition(
-        &self, pred: u32, cond: u32, truth: bool, out: &mut EdgeRefinements, work: &mut u64,
-    ) {
+    fn derive_condition(&self, pred: u32, cond: u32, truth: bool, out: &mut EdgeRefinements, work: &mut u64) {
         // DFS keeps at most one pending sibling per level.
         let mut stack = [(NONE, false, 0usize); MAX_COND_DEPTH + 1];
         set_at(&mut stack, 0, (cond, truth, 0));
@@ -2902,10 +2840,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
             }
             let op = self.view.op(idx);
             let flagless = self.view.flags(idx) == Flags::NONE;
-            if ((op == Op::And && want_true) || (op == Op::Or && !want_true))
-                && flagless
-                && self.width_of(idx) == 1
-            {
+            if ((op == Op::And && want_true) || (op == Op::Or && !want_true)) && flagless && self.width_of(idx) == 1 {
                 let pos = to_idx(at(self.view.data, idx, 0));
                 let a = at(self.view.extra, pos, NONE);
                 let b = at(self.view.extra, pos.saturating_add(1), NONE);
@@ -3063,8 +2998,14 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         let upper_opt: Option<u128> = match rel {
             IntCond::Ult if c > 0 => Some(c - 1),
             IntCond::Ule | IntCond::Eq => Some(c),
-            IntCond::Ult | IntCond::Ne | IntCond::Ugt | IntCond::Uge
-            | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => None,
+            IntCond::Ult
+            | IntCond::Ne
+            | IntCond::Ugt
+            | IntCond::Uge
+            | IntCond::Slt
+            | IntCond::Sle
+            | IntCond::Sgt
+            | IntCond::Sge => None,
         };
         let expr_idx = to_idx(expr);
         if expr_idx >= self.view.len() {
@@ -3098,9 +3039,8 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         }
                     }
                 }
-                Refine::Other
-                | Refine::Freeze | Refine::Not | Refine::Zext | Refine::Sext | Refine::Trunc | Refine::And | Refine::Xor | Refine::Lshr
-                | Refine::Icmp => {}
+                Refine::Other | Refine::Freeze | Refine::Not | Refine::Zext | Refine::Sext | Refine::Trunc
+                | Refine::And | Refine::Xor | Refine::Lshr | Refine::Icmp => {}
             }
         }
 
@@ -3113,8 +3053,14 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     IntCond::Eq => (!c & wmask, c & wmask),
                     IntCond::Ult if c > 0 => (hi_mask_for_max(c - 1, w, wmask), 0),
                     IntCond::Ule => (hi_mask_for_max(c, w, wmask), 0),
-                    IntCond::Ult | IntCond::Ne | IntCond::Ugt | IntCond::Uge
-                    | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => (0, 0),
+                    IntCond::Ult
+                    | IntCond::Ne
+                    | IntCond::Ugt
+                    | IntCond::Uge
+                    | IntCond::Slt
+                    | IntCond::Sle
+                    | IntCond::Sgt
+                    | IntCond::Sge => (0, 0),
                 };
                 if eq_mask != 0 || flip_mask != 0 {
                     let epos = to_idx(at(self.view.data, expr_idx, 0));
@@ -3165,9 +3111,8 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     None
                 }
             }
-            Refine::Other
-            | Refine::Freeze | Refine::Not | Refine::Zext | Refine::Sext | Refine::Trunc | Refine::And | Refine::Lshr
-            | Refine::Add | Refine::Sub | Refine::Icmp => None,
+            Refine::Other | Refine::Freeze | Refine::Not | Refine::Zext | Refine::Sext | Refine::Trunc
+            | Refine::And | Refine::Lshr | Refine::Add | Refine::Sub | Refine::Icmp => None,
         };
 
         if let Some((a, b, eq_mask, flip_mask)) = xor_masks {
@@ -3192,21 +3137,14 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
     /// in strictly `O(V + E + N)` time by hoisting per-edge refinements out of inner candidate
     /// and block-parameter loops.
     /// Returns `true` if any `base_fact` or block refinement changed.
-    fn run_round<A: Allocator + Copy>(
-        &mut self,
-        widen_changed_params: bool,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> bool {
+    fn run_round<A: Allocator + Copy>(&mut self, widen_changed_params: bool, alloc: &BrandedAlloc<'id, A>) -> bool {
         let scratch_allocator = Erased::new(alloc.alloc());
         let scratch_alloc = scratch_allocator.handle();
         let mut changed = false;
         let mut work: u64 = 0;
         self.cur_round_id = self.cur_round_id.saturating_add(1);
-        self.min_active_round = if self.cur_entries.is_empty() {
-            self.cur_round_id
-        } else {
-            self.cur_round_id.saturating_sub(1)
-        };
+        self.min_active_round =
+            if self.cur_entries.is_empty() { self.cur_round_id } else { self.cur_round_id.saturating_sub(1) };
         for f in self.inst_state.flags_mut().iter_mut() {
             *f &= !INST_PARAM_CHANGED;
         }
@@ -3222,19 +3160,13 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         if has_assumes {
             self.block_state.assume_spans_mut().fill((NONE, 0));
         }
-        let mut assumptions = LinearGuard::new(
-            Vec::new(),
-            move |v: Vec<RefEntry>| with alloc = scratch_alloc { v.free() },
-        );
-        let mut param_acc = LinearGuard::new(
-            Vec::new(),
-            move |v: Vec<(ValFact, bool)>| with alloc = scratch_alloc { v.free() },
-        );
+        let mut assumptions =
+            LinearGuard::new(Vec::new(), move |v: Vec<RefEntry>| with alloc = scratch_alloc { v.free() });
+        let mut param_acc =
+            LinearGuard::new(Vec::new(), move |v: Vec<(ValFact, bool)>| with alloc = scratch_alloc { v.free() });
         // Reusable per-block buffer holding edge refinements computed ONCE per incoming edge.
-        let mut edge_refs_buf = LinearGuard::new(
-            Vec::new(),
-            move |v: Vec<EdgeRefinements>| with alloc = scratch_alloc { v.free() },
-        );
+        let mut edge_refs_buf =
+            LinearGuard::new(Vec::new(), move |v: Vec<EdgeRefinements>| with alloc = scratch_alloc { v.free() });
 
         for &b in self.cfg.rpo.iter() {
             work += 1;
@@ -3272,7 +3204,9 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                             }
                             let span = (to_u32(assumptions.len()), to_u32(out.len));
                             set_at(self.block_state.assume_spans_mut(), pi, span);
-                            with alloc = scratch_alloc { assumptions.extend_from_slice(out.entries()); }
+                            with alloc = scratch_alloc {
+                                assumptions.extend_from_slice(out.entries());
+                            }
                         } else {
                             let offset = to_idx(start);
                             if let Some(entries) = assumptions.get(offset..offset + to_idx(len)) {
@@ -3283,7 +3217,9 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         }
                         self.derive_edge_refinements(edge, out, &mut work)
                     };
-                    with alloc = scratch_alloc { edge_refs_buf.push(er); }
+                    with alloc = scratch_alloc {
+                        edge_refs_buf.push(er);
+                    }
                 }
             }
 
@@ -3391,7 +3327,9 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     set_at(ref_stamps, to_idx(entry.val), self.cur_round_id);
                 }
             }
-            with alloc = scratch_alloc { self.next_entries.extend_from_slice(refs.entries()); }
+            with alloc = scratch_alloc {
+                self.next_entries.extend_from_slice(refs.entries());
+            }
             let rlen = to_u32(refs.entries().len());
             let nrd = if rlen > 0 {
                 b
@@ -3428,7 +3366,9 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     let n_params = params.end - params.start;
                     param_acc.clear();
                     for _ in 0..n_params {
-                        with alloc = scratch_alloc { param_acc.push((ValFact::UNKNOWN_ANY, false)); }
+                        with alloc = scratch_alloc {
+                            param_acc.push((ValFact::UNKNOWN_ANY, false));
+                        }
                     }
                     for (ei, edge) in edges.iter().enumerate() {
                         let er_opt = edge_refs_buf.get(ei).filter(|er| !er.is_empty());
@@ -3529,9 +3469,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
     }
 }
 
-impl<'a, 'v, 'b, 'c, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
-    for Analyzer<'v, 'b, 'c, 'id>
-{
+impl<'a, 'v, 'b, 'c, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for Analyzer<'v, 'b, 'c, 'id> {
     #[inline]
     #[blaze::consumes]
     fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
@@ -3569,11 +3507,7 @@ impl<'id> ValueInfo<'id> {
             let (base_fact, op0, op1, op2, _, expr_kind, widths, stable) = insts.columns_mut();
             // Unlike a saved SSA value, a poll argument is supplied anew on
             // resume. Even a dominating condition cannot refine it across polls.
-            let rebound = if blocks > 0 && view.has_suspend() {
-                view.params(Block(0))
-            } else {
-                0..0
-            };
+            let rebound = if blocks > 0 && view.has_suspend() { view.params(Block(0)) } else { 0..0 };
             for inst in 0..len {
                 let op = view.op(inst);
                 if op == Op::Uninit || rebound.contains(&inst) {
@@ -3665,12 +3599,10 @@ impl<'id> ValueInfo<'id> {
                         continue;
                     }
                     let p_u32 = to_u32(param);
-                    let a0 = edges
-                        .first()
-                        .map_or(NONE, |e| at(view.extra, to_idx(e.args_start).saturating_add(k), NONE));
-                    let a1 = edges
-                        .get(1)
-                        .map_or(NONE, |e| at(view.extra, to_idx(e.args_start).saturating_add(k), NONE));
+                    let a0 =
+                        edges.first().map_or(NONE, |e| at(view.extra, to_idx(e.args_start).saturating_add(k), NONE));
+                    let a1 =
+                        edges.get(1).map_or(NONE, |e| at(view.extra, to_idx(e.args_start).saturating_add(k), NONE));
                     if a0 != NONE && a0 != p_u32 && a1 != p_u32 {
                         set_at(expr_kind, param, ExprKind::AcyclicParam);
                         set_at(op0, param, a0);
@@ -3829,7 +3761,8 @@ impl<'id> ValueInfo<'id> {
             },
             move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
         );
-        let mut val_ref_entries = LinearGuard::new(Vec::new(), move |v: Vec<_>| with alloc = scratch_alloc { v.free() });
+        let mut val_ref_entries =
+            LinearGuard::new(Vec::new(), move |v: Vec<_>| with alloc = scratch_alloc { v.free() });
         if !analyzer.cur_entries.is_empty() {
             let cur_spans = analyzer.block_state.cur_spans();
             for &b in cfg.dom_preorder.iter() {
@@ -3857,7 +3790,9 @@ impl<'id> ValueInfo<'id> {
                 }
             }
             let total_refs = to_idx(at(val_ref_off.as_slice(), len, 0));
-            with alloc = scratch_alloc { val_ref_entries.resize(total_refs, ValRefEntry::EMPTY); }
+            with alloc = scratch_alloc {
+                val_ref_entries.resize(total_refs, ValRefEntry::EMPTY);
+            }
             let mut val_csr = LinearGuard::new(
                 with alloc = scratch_alloc { Soa::<(u32, u32)>::from_elem((0u32, NONE), len) },
                 move |s: Soa<(u32, u32)>| with alloc = scratch_alloc { s.free() },
@@ -3905,8 +3840,8 @@ impl<'id> ValueInfo<'id> {
                         let cum_fact = if p != NONE {
                             let pe = at(val_ref_entries.as_slice(), start + to_idx(p), ValRefEntry::EMPTY);
                             if pe.jump_rel != NONE {
-                                if let Some(mid) = start.checked_add(to_idx(pe.jump_rel))
-                                    .and_then(|i| val_ref_entries.get(i))
+                                if let Some(mid) =
+                                    start.checked_add(to_idx(pe.jump_rel)).and_then(|i| val_ref_entries.get(i))
                                 {
                                     if mid.jump_len == pe.jump_len {
                                         jump_rel = mid.jump_rel;
@@ -4110,10 +4045,7 @@ impl<'id> ValueInfo<'id> {
         let touts = self.block_dom.dom_touts();
         let a_tin = at(tins, a_idx, NONE);
         let b_tin = at(tins, b_idx, NONE);
-        a_tin != NONE
-            && b_tin != NONE
-            && a_tin <= b_tin
-            && at(touts, b_idx, 0) <= at(touts, a_idx, 0)
+        a_tin != NONE && b_tin != NONE && a_tin <= b_tin && at(touts, b_idx, 0) <= at(touts, a_idx, 0)
     }
 
     fn fact_at_with_memo(&self, block: Block, inst: usize, memo: &mut EvalMemo, work: &mut u64) -> ValFact {
@@ -4127,21 +4059,15 @@ impl<'id> ValueInfo<'id> {
         let owners = self.insts.owners();
         let has_dom = !self.block_dom.is_empty() && at(tins, b_idx, NONE) != NONE;
         let b_nrd = if has_dom { at(nrds, b_idx, NONE) } else { NONE };
-        eval_expr_at(
-            &self.insts,
-            inst,
-            memo,
-            work,
-            |v, w| {
-                let fact = self.direct_fact(b, v, w);
-                let owner_v = at(owners, v, NONE);
-                let early_stop = has_dom
-                    && owner_v != NONE
-                    && at(tins, to_idx(owner_v), NONE) != NONE
-                    && at(nrds, to_idx(owner_v), NONE) == b_nrd;
-                (fact, early_stop)
-            },
-        )
+        eval_expr_at(&self.insts, inst, memo, work, |v, w| {
+            let fact = self.direct_fact(b, v, w);
+            let owner_v = at(owners, v, NONE);
+            let early_stop = has_dom
+                && owner_v != NONE
+                && at(tins, to_idx(owner_v), NONE) != NONE
+                && at(nrds, to_idx(owner_v), NONE) == b_nrd;
+            (fact, early_stop)
+        })
     }
 
     /// Sound [`ValFact`] of `inst` when observed inside `block`.
@@ -4203,10 +4129,7 @@ impl<'id> ValueInfo<'id> {
             return None;
         }
         if lhs == rhs && self.is_stable(lhs) {
-            return Some(matches!(
-                cond,
-                IntCond::Eq | IntCond::Ule | IntCond::Uge | IntCond::Sle | IntCond::Sge
-            ));
+            return Some(matches!(cond, IntCond::Eq | IntCond::Ule | IntCond::Uge | IntCond::Sle | IntCond::Sge));
         }
         let mut memo = EvalMemo::new();
         let mut work = 0u64;
@@ -4227,8 +4150,8 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ValueInfo<'id
 #[cfg(test)]
 mod tests {
     use crate::simplify::must_ok;
-    use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, testing::TestHeap};
     use crate::{GuardedVec, simplify::scratch_vec};
+    use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, testing::TestHeap};
 
     use super::{ConstRange, KnownBits, ValFact, ValueInfo, eval_icmp_facts, eval_op_fact, width_mask};
     use crate::{
@@ -4504,12 +4427,7 @@ mod tests {
         // Positive: loop with BOTH a growing counter `i = i + 1` (must widen soundly!) AND a
         // cyclic `{0, 1}` param `was_rep` initialized to `0` and updated by `select(cond, 1, was_rep)`.
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I1)],
-            &[Param::of(Ty::I32)],
-        );
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I1)], &[Param::of(Ty::I32)]);
         b.set_signature(sig);
         let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
@@ -4551,12 +4469,7 @@ mod tests {
 
         // Negative control: incoming `2` on back-edge breaks `{0, 1}` invariant.
         let mut bn = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig_n = bn.sig(
-            Conv::C,
-            Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I1)],
-            &[Param::of(Ty::I32)],
-        );
+        let sig_n = bn.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I1)], &[Param::of(Ty::I32)]);
         bn.set_signature(sig_n);
         let [en, hn, bodyn, exitn] = [(); 4].map(|_| bn.create_block(BlockKind::Normal));
         bn.begin(en);
@@ -4601,30 +4514,19 @@ mod tests {
             with alloc = scratch { facts.push(ValFact::constant(c, m)) };
         }
         for (lo, hi) in [
-            (0u128, 1u128),
-            (0, 3),
-            (0, 7),
-            (0, 15),
-            (1, 5),
-            (2, 6),
-            (3, 12),
-            (4, 7),
-            (6, 9),
-            (8, 11),
-            (8, 15),
-            (10, 15),
-            (12, 14),
+            (0u128, 1u128), (0, 3), (0, 7), (0, 15), (1, 5), (2, 6), (3, 12), (4, 7), (6, 9), (8, 11), (8, 15),
+            (10, 15), (12, 14),
         ] {
             with alloc = scratch { facts.push(ValFact::from_range(lo, hi, m)) };
         }
         for (zeros, ones) in [
-            (!m | 0b0001, 0u128),        // even
-            (!m, 0b0001),                // odd
-            (!m | 0b0011, 0),            // multiple of 4
-            (!m | 0b1000, 0b0010),       // non-negative with bit 1 set
-            (!m | 0b0100, 0b1000),       // negative with bit 2 clear
-            (!m, 0b0101),                // bits 0 and 2 set
-            (!m | 0b1010, 0b0001),       // bits 1,3 clear, bit 0 set
+            (!m | 0b0001, 0u128),  // even
+            (!m, 0b0001),          // odd
+            (!m | 0b0011, 0),      // multiple of 4
+            (!m | 0b1000, 0b0010), // non-negative with bit 1 set
+            (!m | 0b0100, 0b1000), // negative with bit 2 clear
+            (!m, 0b0101),          // bits 0 and 2 set
+            (!m | 0b1010, 0b0001), // bits 1,3 clear, bit 0 set
         ] {
             with alloc = scratch { facts.push(ValFact::from_bits(KnownBits { zeros, ones }, m)) };
         }
@@ -4647,19 +4549,8 @@ mod tests {
             assert_eq!(f.nonzero, f.range.lo > 0, "{label}: nonzero out of sync {f:?}");
         };
 
-        let bin_ops = [
-            Op::And,
-            Op::Or,
-            Op::Xor,
-            Op::Shl,
-            Op::Lshr,
-            Op::Ashr,
-            Op::Add,
-            Op::Sub,
-            Op::Mul,
-            Op::Umin,
-            Op::Umax,
-        ];
+        let bin_ops =
+            [Op::And, Op::Or, Op::Xor, Op::Shl, Op::Lshr, Op::Ashr, Op::Add, Op::Sub, Op::Mul, Op::Umin, Op::Umax];
 
         for &op in &bin_ops {
             for &fa in facts.iter() {
@@ -4753,8 +4644,12 @@ mod tests {
 
         // Compare each proven flag to every concrete pair represented by the input facts.
         for ov_op in [
-            Op::SaddOverflow, Op::UaddOverflow, Op::SsubOverflow,
-            Op::UsubOverflow, Op::SmulOverflow, Op::UmulOverflow,
+            Op::SaddOverflow,
+            Op::UaddOverflow,
+            Op::SsubOverflow,
+            Op::UsubOverflow,
+            Op::SmulOverflow,
+            Op::UmulOverflow,
         ] {
             for &fa in facts.iter() {
                 for &fb in facts.iter() {
@@ -4906,14 +4801,15 @@ mod tests {
     #[test]
     fn assume_refines_both_checked_fields_only_in_successors() {
         for (op, lo, hi) in [
-            (Op::UaddOverflow, 4, 12), (Op::SaddOverflow, 4, 12),
-            (Op::UsubOverflow, 0, 8), (Op::SsubOverflow, 0, 8),
-            (Op::UmulOverflow, 4, 20), (Op::SmulOverflow, 4, 20),
+            (Op::UaddOverflow, 4, 12),
+            (Op::SaddOverflow, 4, 12),
+            (Op::UsubOverflow, 0, 8),
+            (Op::SsubOverflow, 0, 8),
+            (Op::UmulOverflow, 4, 20),
+            (Op::SmulOverflow, 4, 20),
         ] {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-            let sig = b.sig(
-                Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I32)], &[Param::of(Ty::I32)],
-            );
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
             b.set_signature(sig);
             let [entry, left, right] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
             b.begin(entry);
@@ -4957,14 +4853,12 @@ mod tests {
     fn linear_work_on_256_way_switch_and_deep_diamond_cfg() {
         use crate::{Func, Value};
 
-        fn build_switch_cfg(k: usize, scratch: Alloc<'_>) -> (Func<TestHeap>, Block, GuardedVec<'_, Block>, Value, Value, Value) {
+        fn build_switch_cfg(
+            k: usize,
+            scratch: Alloc<'_>,
+        ) -> (Func<TestHeap>, Block, GuardedVec<'_, Block>, Value, Value, Value) {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-            let sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I32), Param::of(Ty::I32)],
-                &[Param::of(Ty::I32)],
-            );
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
             b.set_signature(sig);
             let entry = b.create_block(BlockKind::Normal);
             let mut case_blks = scratch_vec(k, scratch);
@@ -5017,12 +4911,7 @@ mod tests {
 
         fn build_deep_diamond_cfg(depth: usize) -> (Func<TestHeap>, Block, Block, Block, Value, Value, Value) {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-            let sig = b.sig(
-                Conv::C,
-                Variadic::No,
-                &[Param::of(Ty::I32), Param::of(Ty::I1)],
-                &[Param::of(Ty::I32)],
-            );
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I1)], &[Param::of(Ty::I32)]);
             b.set_signature(sig);
             let entry = b.create_block(BlockKind::Normal);
             let heap = Erased::new(TestHeap);

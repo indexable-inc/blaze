@@ -17,11 +17,11 @@
 use blaze_own::{Alloc, AllocFailure, cap::Vec};
 
 use crate::check::corner_pair;
-use crate::{item, slot};
 use crate::geom::{D3, P3, add, dot, narrow, tri_normal, unit, wide};
-use crate::ids::{VertexPair, TriId, VertexId};
+use crate::ids::{TriId, VertexId, VertexPair};
 use crate::mesh::{Column, Mesh, MeshVecs, MeshView, ShapeError, built};
 use crate::vecs::{Dsu, V, at, edge_runs, filled, halves, len32, push, spots};
+use crate::{item, slot};
 
 /// `cos(32°)`, rounded to the nearest `f32`: the crease angle marten's exporter splits at.
 pub const COS_32_DEGREES: f32 = 0.848_048_1;
@@ -40,11 +40,13 @@ pub enum ShadeError {
 }
 
 fn area_vector(view: &MeshView<'_>, tri: TriId) -> Result<D3, ShadeError> {
-    let [a, b, c] = view.get_corners(tri).ok_or_else(|| ShadeError::Built(ShapeError::Length {
-        column: Column::Triangles,
-        len: view.triangles().len(),
-        want: tri.index().saturating_add(1),
-    }))?;
+    let [a, b, c] = view.get_corners(tri).ok_or_else(|| {
+        ShadeError::Built(ShapeError::Length {
+            column: Column::Triangles,
+            len: view.triangles().len(),
+            want: tri.index().saturating_add(1),
+        })
+    })?;
     Ok(tri_normal(wide(a), wide(b), wide(c)))
 }
 
@@ -176,7 +178,11 @@ pub fn shade<'a>(view: &MeshView<'_>, opts: ShadeOpts<'a, '_>) -> Result<Mesh<'a
     }
     for t in 0..tris.len() {
         let c = t * 3;
-        crate::vecs::append(out.alloc, &mut out.data.triangles, [item(new_index.as_slice(), c)?, item(new_index.as_slice(), c + 1)?, item(new_index.as_slice(), c + 2)?])?;
+        crate::vecs::append(
+            out.alloc,
+            &mut out.data.triangles,
+            [item(new_index.as_slice(), c)?, item(new_index.as_slice(), c + 1)?, item(new_index.as_slice(), c + 2)?],
+        )?;
     }
     with alloc = out.alloc { out.data.parts.try_extend_from_slice(view.parts()) }?;
     with alloc = out.alloc { out.data.roles.try_extend_from_slice(view.roles()) }?;
@@ -184,7 +190,14 @@ pub fn shade<'a>(view: &MeshView<'_>, opts: ShadeOpts<'a, '_>) -> Result<Mesh<'a
     for h in halves.as_slice().iter() {
         if marked.as_slice().binary_search(&(h.lo, h.hi)).is_ok() {
             let (lo, hi) = corner_pair(*h);
-            crate::vecs::append(out.alloc, &mut out.data.creases, VertexPair::new(VertexId(item(new_index.as_slice(), at(lo))?), VertexId(item(new_index.as_slice(), at(hi))?)))?;
+            crate::vecs::append(
+                out.alloc,
+                &mut out.data.creases,
+                VertexPair::new(
+                    VertexId(item(new_index.as_slice(), at(lo))?),
+                    VertexId(item(new_index.as_slice(), at(hi))?),
+                ),
+            )?;
         }
     }
     out.data.creases.sort_unstable();

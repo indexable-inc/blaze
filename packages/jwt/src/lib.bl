@@ -76,10 +76,7 @@ pub struct JwtLimits {
 
 impl JwtLimits {
     /// Generous default bounds (64 KiB encoded token, 4,096 JSON nodes).
-    pub const USUAL: Self = Self {
-        most_token_bytes: 64 * 1024,
-        most_json_nodes: 4_096,
-    };
+    pub const USUAL: Self = Self { most_token_bytes: 64 * 1024, most_json_nodes: 4_096 };
 
     /// Alias matching `blaze_json::Limits::SHIPPED`.
     pub const SHIPPED: Self = Self::USUAL;
@@ -311,26 +308,19 @@ impl From<AllocFailure> for JwtError {
 impl fmt::Display for JwtError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            JwtError::TokenTooLarge => {
-                f.write_str("jwt: token exceeds configured size or JSON node limit")
-            }
+            JwtError::TokenTooLarge => f.write_str("jwt: token exceeds configured size or JSON node limit"),
             JwtError::MalformedCompact => {
                 f.write_str("jwt: malformed compact JWS serialization (expected header.payload.signature)")
             }
-            JwtError::InvalidBase64 => {
-                f.write_str("jwt: invalid canonical unpadded base64url segment")
-            }
+            JwtError::InvalidBase64 => f.write_str("jwt: invalid canonical unpadded base64url segment"),
             JwtError::InvalidJson => f.write_str("jwt: invalid JSON in header or claims"),
             JwtError::HeaderNotObject => f.write_str("jwt: JOSE header must be a JSON object"),
             JwtError::ClaimsNotObject => f.write_str("jwt: JWT claims must be a JSON object"),
             JwtError::MissingAlg => f.write_str("jwt: JOSE header missing required `alg` field"),
-            JwtError::UnsupportedAlg => {
-                f.write_str("jwt: unsupported or disallowed JWS algorithm")
+            JwtError::UnsupportedAlg => f.write_str("jwt: unsupported or disallowed JWS algorithm"),
+            JwtError::AlgMismatch { expected, actual } => {
+                write!(f, "jwt: algorithm mismatch (expected {expected}, got {actual})")
             }
-            JwtError::AlgMismatch { expected, actual } => write!(
-                f,
-                "jwt: algorithm mismatch (expected {expected}, got {actual})"
-            ),
             JwtError::InvalidSignature => f.write_str("jwt: signature verification failed"),
             JwtError::Expired { exp, now } => {
                 write!(f, "jwt: token expired at unix time {exp} (now {now})")
@@ -368,15 +358,10 @@ pub fn sign_hs256_in<A: Allocator + Copy>(
         String::try_from_str_in("alg", alloc)?,
         Value::Text(String::try_from_str_in(Alg::Hs256.as_str(), alloc)?),
     );
-    header_map.insert(
-        String::try_from_str_in("typ", alloc)?,
-        Value::Text(String::try_from_str_in("JWT", alloc)?),
-    );
+    header_map.insert(String::try_from_str_in("typ", alloc)?, Value::Text(String::try_from_str_in("JWT", alloc)?));
     if let Some(kid_str) = kid {
-        header_map.insert(
-            String::try_from_str_in("kid", alloc)?,
-            Value::Text(String::try_from_str_in(kid_str, alloc)?),
-        );
+        header_map
+            .insert(String::try_from_str_in("kid", alloc)?, Value::Text(String::try_from_str_in(kid_str, alloc)?));
     }
     let header_value = Value::Map(header_map);
 
@@ -620,10 +605,7 @@ fn parse_verified_header_in<A: Allocator + Copy>(
     Ok((header, actual_alg, kid))
 }
 
-fn extract_kid_in<A: Allocator + Copy>(
-    header_map: &Map<A>,
-    alloc: A,
-) -> Result<Option<String<A>>, JwtError> {
+fn extract_kid_in<A: Allocator + Copy>(header_map: &Map<A>, alloc: A) -> Result<Option<String<A>>, JwtError> {
     match header_map.get("kid") {
         None => Ok(None),
         Some(val) => match val.as_str() {
@@ -633,11 +615,7 @@ fn extract_kid_in<A: Allocator + Copy>(
     }
 }
 
-fn validate_claims<A: Allocator>(
-    claims: &Value<A>,
-    opts: VerifyOpts,
-    plant_skip_exp: bool,
-) -> Result<(), JwtError> {
+fn validate_claims<A: Allocator>(claims: &Value<A>, opts: VerifyOpts, plant_skip_exp: bool) -> Result<(), JwtError> {
     let Some(map) = claims.as_map() else {
         return Err(JwtError::ClaimsNotObject);
     };
@@ -686,11 +664,7 @@ fn validate_claims<A: Allocator>(
     Ok(())
 }
 
-fn parse_json_value_in<A: Allocator + Copy>(
-    bytes: &[u8],
-    limits: JwtLimits,
-    alloc: A,
-) -> Result<Value<A>, JwtError> {
+fn parse_json_value_in<A: Allocator + Copy>(bytes: &[u8], limits: JwtLimits, alloc: A) -> Result<Value<A>, JwtError> {
     if bytes.len() > limits.most_token_bytes {
         return Err(JwtError::TokenTooLarge);
     }
@@ -918,9 +892,7 @@ mod tests {
         let alloc = h.alloc();
 
         // Ed25519 JWT signed with RFC 8032 TEST 1 keypair.
-        let pub_key = hex_decode_fixed::<32>(
-            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
-        );
+        let pub_key = hex_decode_fixed::<32>("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
         let token = concat!(
             "eyJhbGciOiJFZERTQSIsImtpZCI6ImsxIiwidHlwIjoiSldUIn0.",
             "eyJzdWIiOiJhbGljZSIsImlzcyI6ImJsYXplIiwiZXhwIjoyMDAwMDAwMDAwLCJuYmYiOjEwMDAwMDAwMDAsImlhdCI6MTAwMDAwMDAwMCwianRpIjoidG9rLTEifQ.",
@@ -1081,12 +1053,7 @@ mod tests {
             Err(err) => panic!("sign failed: {err}"),
         };
         assert_eq!(
-            verify_hs256_in(
-                no_exp_tok.as_str(),
-                b"s",
-                VerifyOpts { require_exp: true, ..hs_opts },
-                alloc,
-            ),
+            verify_hs256_in(no_exp_tok.as_str(), b"s", VerifyOpts { require_exp: true, ..hs_opts }, alloc,),
             Err(JwtError::MissingExp)
         );
 
@@ -1095,10 +1062,7 @@ mod tests {
             verify_hs256_in(
                 token.as_str(),
                 b"top-secret",
-                VerifyOpts {
-                    limits: JwtLimits { most_token_bytes: 16, most_json_nodes: 64 },
-                    ..hs_opts
-                },
+                VerifyOpts { limits: JwtLimits { most_token_bytes: 16, most_json_nodes: 64 }, ..hs_opts },
                 alloc,
             ),
             Err(JwtError::TokenTooLarge)
@@ -1139,15 +1103,9 @@ mod tests {
             require_exp: true,
             limits: JwtLimits::USUAL,
         };
-        let verified = verify_hs256_in_planted(
-            token.as_str(),
-            secret,
-            valid_opts,
-            alloc,
-            plant_skip_sig,
-            plant_skip_exp,
-        )
-        .map_err(|e| Broke::Oracle(format_in!(alloc, "valid verify failed: {e}").as_str().into()))?;
+        let verified =
+            verify_hs256_in_planted(token.as_str(), secret, valid_opts, alloc, plant_skip_sig, plant_skip_exp)
+                .map_err(|e| Broke::Oracle(format_in!(alloc, "valid verify failed: {e}").as_str().into()))?;
         if verified.sub() != Some(sub) || verified.exp() != Some(exp) || verified.nbf() != Some(nbf) {
             return Err(Broke::Oracle("claims round-trip mismatch".into()));
         }
@@ -1157,40 +1115,22 @@ mod tests {
 
         // 2. Wrong secret must be refused as InvalidSignature.
         let wrong_secret = b"definitely-the-wrong-secret";
-        match verify_hs256_in_planted(
-            token.as_str(),
-            wrong_secret,
-            valid_opts,
-            alloc,
-            plant_skip_sig,
-            plant_skip_exp,
-        ) {
+        match verify_hs256_in_planted(token.as_str(), wrong_secret, valid_opts, alloc, plant_skip_sig, plant_skip_exp) {
             Err(JwtError::InvalidSignature) => {}
             Ok(_) => return Err(Broke::Oracle("forged signature accepted".into())),
             Err(other) => {
-                return Err(Broke::Oracle(
-                    format_in!(alloc, "unexpected wrong-secret error: {other}").as_str().into(),
-                ));
+                return Err(Broke::Oracle(format_in!(alloc, "unexpected wrong-secret error: {other}").as_str().into()));
             }
         }
 
         // 3. Expired timestamp past leeway must be refused as Expired.
         let expired_now = exp + i64::try_from(leeway).unwrap_or(0) + 1;
         let expired_opts = VerifyOpts { now_unix_secs: Some(expired_now), ..valid_opts };
-        match verify_hs256_in_planted(
-            token.as_str(),
-            secret,
-            expired_opts,
-            alloc,
-            plant_skip_sig,
-            plant_skip_exp,
-        ) {
+        match verify_hs256_in_planted(token.as_str(), secret, expired_opts, alloc, plant_skip_sig, plant_skip_exp) {
             Err(JwtError::Expired { .. }) => {}
             Ok(_) => return Err(Broke::Oracle("expired token accepted".into())),
             Err(other) => {
-                return Err(Broke::Oracle(
-                    format_in!(alloc, "unexpected expired error: {other}").as_str().into(),
-                ));
+                return Err(Broke::Oracle(format_in!(alloc, "unexpected expired error: {other}").as_str().into()));
             }
         }
 
@@ -1200,32 +1140,22 @@ mod tests {
     #[test]
     fn property_hs256_round_trip() {
         let h = heap();
-        check(Config::cases(256), |tape| {
-            run_hs256_oracle(tape, false, false, h.alloc())
-        });
+        check(Config::cases(256), |tape| run_hs256_oracle(tape, false, false, h.alloc()));
     }
 
     #[test]
     fn control_catches_skipped_signature_check() {
         let h = heap();
-        control(
-            Config::cases(64),
-            false,
-            true,
-            "forged signature accepted",
-            |tape, plant_skip_sig| run_hs256_oracle(tape, plant_skip_sig, false, h.alloc()),
-        );
+        control(Config::cases(64), false, true, "forged signature accepted", |tape, plant_skip_sig| {
+            run_hs256_oracle(tape, plant_skip_sig, false, h.alloc())
+        });
     }
 
     #[test]
     fn control_catches_skipped_exp_check() {
         let h = heap();
-        control(
-            Config::cases(64),
-            false,
-            true,
-            "expired token accepted",
-            |tape, plant_skip_exp| run_hs256_oracle(tape, false, plant_skip_exp, h.alloc()),
-        );
+        control(Config::cases(64), false, true, "expired token accepted", |tape, plant_skip_exp| {
+            run_hs256_oracle(tape, false, plant_skip_exp, h.alloc())
+        });
     }
 }

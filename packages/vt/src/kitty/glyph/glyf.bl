@@ -150,11 +150,7 @@ impl Reader<'_> {
     }
 
     fn skip(&mut self, n: usize) -> Result<(), GlyfError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .filter(|&e| e <= self.data.len())
-            .ok_or(GlyfError::EndOfStream)?;
+        let end = self.pos.checked_add(n).filter(|&e| e <= self.data.len()).ok_or(GlyfError::EndOfStream)?;
         self.pos = end;
         Ok(())
     }
@@ -164,13 +160,8 @@ impl<'d> Entry<'d> {
     /// The entry at the start of `data` (`Entry.init`): only the header is read.
     pub fn new(data: &'d [u8]) -> Result<Entry<'d>, GlyfError> {
         let mut r = Reader { data, pos: 0 };
-        let header = Header {
-            number_of_contours: r.i16()?,
-            x_min: r.i16()?,
-            y_min: r.i16()?,
-            x_max: r.i16()?,
-            y_max: r.i16()?,
-        };
+        let header =
+            Header { number_of_contours: r.i16()?, x_min: r.i16()?, y_min: r.i16()?, x_max: r.i16()?, y_max: r.i16()? };
         Ok(Entry { header, data: data.get(r.pos..).ok_or(GlyfError::EndOfStream)? })
     }
 
@@ -248,7 +239,9 @@ impl<'d> Entry<'d> {
             return Ok(outline);
         }
         let OutlineData { contours, points } = &mut outline.storage.0;
-        with alloc = alloc { contours.try_reserve(num_contours)?; };
+        with alloc = alloc {
+            contours.try_reserve(num_contours)?;
+        };
         let mut prev: i64 = -1;
         for _ in 0..num_contours {
             let index = r.u16()?;
@@ -265,7 +258,9 @@ impl<'d> Entry<'d> {
             return Err(GlyfError::InstructionsNotSupported);
         }
         let mut flags = LinearGuard::new(Vec::<Flags>::new(), |v| v.drop_with(alloc));
-        with alloc = alloc { flags.try_reserve(point_count)?; };
+        with alloc = alloc {
+            flags.try_reserve(point_count)?;
+        };
         while flags.len() < point_count {
             let flag = Flags(r.byte()?);
             let repeat = if flag.has(Flags::REPEAT) { usize::from(r.byte()?) } else { 0 };
@@ -273,9 +268,13 @@ impl<'d> Entry<'d> {
             if end > point_count {
                 return Err(GlyfError::TooManyPoints);
             }
-            with alloc = alloc { flags.try_resize(end, flag)?; };
+            with alloc = alloc {
+                flags.try_resize(end, flag)?;
+            };
         }
-        with alloc = alloc { points.try_reserve(point_count)?; };
+        with alloc = alloc {
+            points.try_reserve(point_count)?;
+        };
         let mut x: i32 = 0;
         for &flag in flags.iter() {
             let dx = delta(&mut r, flag, Flags::X_SHORT, Flags::X_SAME_OR_POSITIVE)?;
@@ -296,12 +295,7 @@ impl<'d> Entry<'d> {
 }
 
 /// One coordinate delta as its flag says.
-fn delta(
-    r: &mut Reader<'_>,
-    flag: Flags,
-    short: u8,
-    same_or_positive: u8,
-) -> Result<i32, GlyfError> {
+fn delta(r: &mut Reader<'_>, flag: Flags, short: u8, same_or_positive: u8) -> Result<i32, GlyfError> {
     Ok(if flag.has(short) {
         let b = i32::from(r.byte()?);
         if flag.has(same_or_positive) { b } else { -b }
@@ -363,10 +357,7 @@ mod tests {
         assert!(!entry.is_composite());
         assert_eq!(entry.size(), Ok(data.len()));
         let outline = entry.decode(alloc()).unwrap();
-        assert_eq!(
-            outline.contours().len(),
-            usize::try_from(entry.header.number_of_contours).expect("simple glyph")
-        );
+        assert_eq!(outline.contours().len(), usize::try_from(entry.header.number_of_contours).expect("simple glyph"));
         assert_eq!(outline.points().len(), 8);
         // Extra bytes after an entry are allowed: its size is still its own.
         let mut longer = data.clone();
@@ -386,10 +377,7 @@ mod tests {
         let outline = glyph.decode(alloc()).unwrap();
         assert_eq!((glyph.header.x_min, glyph.header.x_max), (100, 900));
         assert_eq!((outline.contours().len(), outline.points().len()), (1, 3));
-        assert_eq!(
-            outline.contour(0),
-            [pt(500, 900, true), pt(100, 100, true), pt(900, 100, true)]
-        );
+        assert_eq!(outline.contour(0), [pt(500, 900, true), pt(100, 100, true), pt(900, 100, true)]);
     }
 
     // ghostty glyf.zig:747 "glyf: decode multiple contours"
@@ -417,10 +405,7 @@ mod tests {
         u16s(&mut b, &[3, 0]);
         b.extend_from_slice(&[0x01 | 0x02 | 0x04 | 0x08 | 0x10, 3, 1, 2, 4, 8, 1, 2, 4, 8]);
         let outline = Entry::new(&b).unwrap().decode(alloc()).unwrap();
-        assert_eq!(
-            outline.points(),
-            [pt(1, -1, true), pt(3, -3, true), pt(7, -7, true), pt(15, -15, true)]
-        );
+        assert_eq!(outline.points(), [pt(1, -1, true), pt(3, -3, true), pt(7, -7, true), pt(15, -15, true)]);
     }
 
     // ghostty glyf.zig:802 "glyf: decode off curve and same coordinate flags"

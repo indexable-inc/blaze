@@ -17,8 +17,8 @@ fn the_simulation_has_no_spawner() {
 /// so exhaustion failures (e.g. EMFILE / EAGAIN / ENOMEM) are self-diagnosing.
 #[test]
 fn host_run_error_displays_os_errno_when_present() {
-    use core::fmt::Write as _;
     use blaze_process_effects::{RunError, RunFault, RunStep};
+    use core::fmt::Write as _;
 
     struct StackBuf {
         bytes: [u8; 256],
@@ -44,25 +44,19 @@ fn host_run_error_displays_os_errno_when_present() {
         }
     }
 
-    let without_os = RunError {
-        step: RunStep::Start,
-        proc: None,
-        fault: RunFault::Host { what: "starting it", os: 0 },
-    };
+    let without_os =
+        RunError { step: RunStep::Start, proc: None, fault: RunFault::Host { what: "starting it", os: 0 } };
     let mut buf = StackBuf::new();
     write!(buf, "{without_os}").expect("fits");
     assert_eq!(buf.as_str(), "blaze_process run child, Start: the host refused: starting it");
 
-    let with_os = RunError {
-        step: RunStep::Start,
-        proc: None,
-        fault: RunFault::Host { what: "starting it", os: 24 },
-    };
+    let with_os = RunError { step: RunStep::Start, proc: None, fault: RunFault::Host { what: "starting it", os: 24 } };
     let mut buf2 = StackBuf::new();
     write!(buf2, "{with_os}").expect("fits");
     let rendered = buf2.as_str();
     assert!(
-        rendered.starts_with("blaze_process run child, Start: the host refused: starting it: ") && rendered.contains("24"),
+        rendered.starts_with("blaze_process run child, Start: the host refused: starting it: ")
+            && rendered.contains("24"),
         "expected OS errno in rendered error, got: {rendered}"
     );
 }

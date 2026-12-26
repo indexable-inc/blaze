@@ -44,21 +44,14 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .is_a(muted)
         .set(icon("\u{ea6d}"))
         .set(size(fixed(menu_check), fixed(menu_check)));
-    filter
-        .child("gutter")
-        .is_a(ui_node)
-        .set(size(fixed(menu_gutter_gap), fixed(1.0)));
+    filter.child("gutter").is_a(ui_node).set(size(fixed(menu_gutter_gap), fixed(1.0)));
     filter
         .child("text")
         .is_a(ui_line)
         .is_a(strong)
         .set(FixedSize { h: true, v: false })
         .set(text_style(size_menu, line_menu, 0, 0, 0));
-    filter
-        .child("caret")
-        .is_a(ui_node)
-        .set(tone_ink_strong)
-        .set(size(fixed(menu_caret_w), fixed(line_menu)));
+    filter.child("caret").is_a(ui_node).set(tone_ink_strong).set(size(fixed(menu_caret_w), fixed(line_menu)));
     filter
         .child("hint")
         .is_a(ui_lead)
@@ -69,20 +62,12 @@ pub(crate) fn build(w: WorldRef<'_>) {
     let search_menu = w.prefab("ui::SearchMenu").is_a(ui_menu);
     search_menu.child("filter").is_a(filter);
     search_menu.child("rule").is_a(ui_menu_sep);
-    search_menu
-        .child("items")
-        .is_a(ui_col)
-        .set(flex_col(0.0, Align::Stretch, Justify::Start))
-        .set(size(grow(), fit()));
+    search_menu.child("items").is_a(ui_col).set(flex_col(0.0, Align::Stretch, Justify::Start)).set(size(grow(), fit()));
 
     let marked = w.prefab("ui::MenuItemMarked").is_a(ui_menu_item);
     let lead = marked.child("lead");
-    lead.child("icon")
-        .is_a(ui_icon)
-        .set(size(fixed(menu_mark), fixed(menu_mark)));
-    lead.child("after")
-        .is_a(ui_node)
-        .set(size(fixed(0.0), fixed(1.0)));
+    lead.child("icon").is_a(ui_icon).set(size(fixed(menu_mark), fixed(menu_mark)));
+    lead.child("after").is_a(ui_node).set(size(fixed(0.0), fixed(1.0)));
 
     let marked_on = w.prefab("ui::MenuItemMarkedOn").is_a(marked);
     marked_on.child("mark").set(tone_ink_strong);

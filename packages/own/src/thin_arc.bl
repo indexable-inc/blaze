@@ -245,11 +245,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
     }
 
     /// Fallible version of [`ThinArc::from_header_and_slice_in`].
-    pub fn try_from_header_and_slice_in(
-        header: H,
-        slice: &[T],
-        alloc: A,
-    ) -> Result<ThinArc<H, T, A>, AllocFailure>
+    pub fn try_from_header_and_slice_in(header: H, slice: &[T], alloc: A) -> Result<ThinArc<H, T, A>, AllocFailure>
     where
         T: Clone,
     {
@@ -314,12 +310,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
         } else {
             // SAFETY: `len > 0` implies this is a heap allocation with `len` initialized `T`s at
             // `data_offset::<H, T, A>()`.
-            unsafe {
-                slice::from_raw_parts(
-                    self.ptr.as_ptr().add(data_offset::<H, T, A>()).cast::<T>(),
-                    len,
-                )
-            }
+            unsafe { slice::from_raw_parts(self.ptr.as_ptr().add(data_offset::<H, T, A>()).cast::<T>(), len) }
         }
     }
 
@@ -400,10 +391,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
             let data = if len == 0 {
                 &mut []
             } else {
-                slice::from_raw_parts_mut(
-                    self.ptr.as_ptr().add(data_offset::<H, T, A>()).cast::<T>(),
-                    len,
-                )
+                slice::from_raw_parts_mut(self.ptr.as_ptr().add(data_offset::<H, T, A>()).cast::<T>(), len)
             };
             Some((header, data))
         }
@@ -553,16 +541,11 @@ impl<H, T, A: Allocator> AsRef<[T]> for ThinArc<H, T, A> {
 
 impl<H: fmt::Debug, T: fmt::Debug, A: Allocator> fmt::Debug for ThinArc<H, T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ThinArc")
-            .field("header", self.header())
-            .field("slice", &self.slice())
-            .finish()
+        f.debug_struct("ThinArc").field("header", self.header()).field("slice", &self.slice()).finish()
     }
 }
 
-impl<H: PartialEq, T: PartialEq, A: Allocator, B: Allocator> PartialEq<ThinArc<H, T, B>>
-    for ThinArc<H, T, A>
-{
+impl<H: PartialEq, T: PartialEq, A: Allocator, B: Allocator> PartialEq<ThinArc<H, T, B>> for ThinArc<H, T, A> {
     #[inline]
     fn eq(&self, other: &ThinArc<H, T, B>) -> bool {
         self.header() == other.header() && self.slice() == other.slice()

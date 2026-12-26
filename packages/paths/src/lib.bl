@@ -500,9 +500,7 @@ fn after_drive(path: &str) -> Option<&str> {
 
 fn valid_windows_tail(path: &str) -> bool {
     // Leave explicit dot segments visible to the caller for diagnostics.
-    !path.contains(':') && path.split(['/', '\\']).all(|part| {
-        matches!(part, "." | "..") || !part.ends_with(['.', ' '])
-    })
+    !path.contains(':') && path.split(['/', '\\']).all(|part| matches!(part, "." | "..") || !part.ends_with(['.', ' ']))
 }
 
 /// Splits a host path at its last separator, excluding that separator even at a root.
@@ -587,11 +585,7 @@ pub fn preferred_sep(path: &str) -> char {
     if !cfg!(windows) && path.starts_with('/') {
         return '/';
     }
-    if path.contains('\\') || (cfg!(windows) && !path.contains('/')) {
-        '\\'
-    } else {
-        '/'
-    }
+    if path.contains('\\') || (cfg!(windows) && !path.contains('/')) { '\\' } else { '/' }
 }
 
 #[cfg(test)]
@@ -653,8 +647,8 @@ mod tests {
             assert_eq!(split_parent(raw), None);
         }
         for raw in [
-            "/abs", "//server/share", r"\\server\share", r"\\?\C:\a", "x/C:/b",
-            "x/.. /b", "x/leaf.", "x/file:stream", "x/../b", "x/./b",
+            "/abs", "//server/share", r"\\server\share", r"\\?\C:\a", "x/C:/b", "x/.. /b", "x/leaf.", "x/file:stream",
+            "x/../b", "x/./b",
         ] {
             assert!(ConstPath::try_new(raw).is_err());
             assert!(ROOT_PATH.try_join(raw).is_err());
@@ -680,15 +674,24 @@ mod tests {
         assert!(strip_absolute_prefix(&deep).is_some());
         let oversized = alloc::format!("{deep}a");
         for raw in [
-            oversized.as_str(), "/a\r/b", "/a\n/b", "/a\u{85}/b", r"C:\a\D:\leaf",
-            r"C:\a\leaf:stream", r"C:\a\.. \leaf", r"C:relative\leaf",
+            oversized.as_str(),
+            "/a\r/b",
+            "/a\n/b",
+            "/a\u{85}/b",
+            r"C:\a\D:\leaf",
+            r"C:\a\leaf:stream",
+            r"C:\a\.. \leaf",
+            r"C:relative\leaf",
         ] {
             assert_eq!(split_parent(raw), None);
             assert_eq!(strip_absolute_prefix(raw), None);
         }
         for raw in [
-            r"\\server\share\..\leaf", r"\\?\UNC\server\share\D:leaf",
-            r"\\server\C:\leaf", r"C:\a\..\b", "/a/../b",
+            r"\\server\share\..\leaf",
+            r"\\?\UNC\server\share\D:leaf",
+            r"\\server\C:\leaf",
+            r"C:\a\..\b",
+            "/a/../b",
         ] {
             assert_eq!(split_parent(raw), None);
         }
@@ -791,7 +794,10 @@ mod tests {
             assert_eq!(strip_absolute_prefix(r"//\leaf"), Some(r"\leaf"));
         }
         assert_eq!(split_parent("/opt/blaze/bin/blaze"), Some(("/opt/blaze/bin", "blaze")));
-        assert_eq!(split_parent(r"C:\Users\alice\.blaze\bin\blaze.exe"), Some((r"C:\Users\alice\.blaze\bin", "blaze.exe")));
+        assert_eq!(
+            split_parent(r"C:\Users\alice\.blaze\bin\blaze.exe"),
+            Some((r"C:\Users\alice\.blaze\bin", "blaze.exe"))
+        );
         assert_eq!(split_parent("blaze.exe"), None);
         assert_eq!(split_parent(r"C:\Users\alice\"), None);
 

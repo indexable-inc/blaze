@@ -261,19 +261,17 @@ pub fn svg_planted<'a>(
         return Err(SvgError::Length { want, got: grid.values.len() });
     }
     let [ox, oy] = grid.origin;
-    if !(ox.is_finite()
-        && oy.is_finite()
-        && grid.step.is_finite()
-        && grid.step > 0.0)
-    {
+    if !(ox.is_finite() && oy.is_finite() && grid.step.is_finite() && grid.step > 0.0) {
         return Err(SvgError::BadGrid);
     }
     let grid_min_x = ox * MM_PER_M;
     let grid_min_y = oy * MM_PER_M;
     let grid_max_x = (ox + f64::from(grid.nx - 1) * grid.step) * MM_PER_M;
     let grid_max_y = (oy + f64::from(grid.ny - 1) * grid.step) * MM_PER_M;
-    if !(grid_max_x > grid_min_x && grid_max_y > grid_min_y
-        && (grid_max_x - grid_min_x).is_finite() && (grid_max_y - grid_min_y).is_finite())
+    if !(grid_max_x > grid_min_x
+        && grid_max_y > grid_min_y
+        && (grid_max_x - grid_min_x).is_finite()
+        && (grid_max_y - grid_min_y).is_finite())
     {
         return Err(SvgError::BadGrid);
     }
@@ -301,10 +299,8 @@ pub fn svg_planted<'a>(
             let v1 = sample(grid, cx + 1, cy)?;
             let v2 = sample(grid, cx + 1, cy + 1)?;
             let v3 = sample(grid, cx, cy + 1)?;
-            let mask = u8::from(v0 < 0.0)
-                | (u8::from(v1 < 0.0) << 1)
-                | (u8::from(v2 < 0.0) << 2)
-                | (u8::from(v3 < 0.0) << 3);
+            let mask =
+                u8::from(v0 < 0.0) | (u8::from(v1 < 0.0) << 1) | (u8::from(v2 < 0.0) << 2) | (u8::from(v3 < 0.0) << 3);
             if mask == 0 || mask == 15 {
                 continue;
             }
@@ -398,7 +394,8 @@ pub fn svg_planted<'a>(
         }
         let len = pts.len() - start;
         if len >= 2 {
-            with alloc = s { contours.try_push(ContourRec { start, end: pts.len(), closed: false }) }.map_err(|r| r.why)?;
+            with alloc = s { contours.try_push(ContourRec { start, end: pts.len(), closed: false }) }
+                .map_err(|r| r.why)?;
         }
     }
 
@@ -429,26 +426,24 @@ pub fn svg_planted<'a>(
             // Canonical start vertex: rotate cyclically (preserving orientation) to the
             // lexicographically smallest (x, y) point.
             let slice = pts.get_mut(start..).ok_or(SvgError::BadGrid)?;
-            let (best, _) = slice.iter().enumerate()
-                .min_by(|(_, a), (_, b)| cmp_pt(**a, **b))
-                .ok_or(SvgError::BadGrid)?;
+            let (best, _) =
+                slice.iter().enumerate().min_by(|(_, a), (_, b)| cmp_pt(**a, **b)).ok_or(SvgError::BadGrid)?;
             slice.rotate_left(best);
-            with alloc = s { contours.try_push(ContourRec { start, end: pts.len(), closed: true }) }.map_err(|r| r.why)?;
+            with alloc = s { contours.try_push(ContourRec { start, end: pts.len(), closed: true }) }
+                .map_err(|r| r.why)?;
         }
     }
 
     let points = |c: &ContourRec| pts.get(c.start..c.end).ok_or(SvgError::BadGrid);
     // Canonical contour ordering: closed loops first, then open polylines, ordered by vertices.
     contours.sort_unstable_by(|a, b| {
-        b.closed
-            .cmp(&a.closed)
-            .then_with(|| match (points(a), points(b)) {
-                (Ok(left), Ok(right)) => cmp_pts(left, right),
-                // Keep the ordering total. Invalid ranges fail the bounds pass below.
-                (Err(_), Ok(_)) => Ordering::Less,
-                (Ok(_), Err(_)) => Ordering::Greater,
-                (Err(_), Err(_)) => Ordering::Equal,
-            })
+        b.closed.cmp(&a.closed).then_with(|| match (points(a), points(b)) {
+            (Ok(left), Ok(right)) => cmp_pts(left, right),
+            // Keep the ordering total. Invalid ranges fail the bounds pass below.
+            (Err(_), Ok(_)) => Ordering::Less,
+            (Ok(_), Err(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => Ordering::Equal,
+        })
     });
 
     // 4. Compute tight bounding box in mm and viewBox layout.
@@ -488,8 +483,12 @@ pub fn svg_planted<'a>(
     let vb_y = -(max_y + pad);
     let vb_w = w_mm + 2.0 * pad;
     let vb_h = h_mm + 2.0 * pad;
-    if !(vb_x.is_finite() && vb_y.is_finite() && (vb_x + vb_w).is_finite() && (vb_y + vb_h).is_finite()
-        && (max_x + pad).is_finite() && (min_y - pad).is_finite())
+    if !(vb_x.is_finite()
+        && vb_y.is_finite()
+        && (vb_x + vb_w).is_finite()
+        && (vb_y + vb_h).is_finite()
+        && (max_x + pad).is_finite()
+        && (min_y - pad).is_finite())
     {
         return Err(SvgError::BadGrid);
     }

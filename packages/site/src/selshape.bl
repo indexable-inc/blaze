@@ -55,11 +55,7 @@ pub fn pulse_scale(phase: f32) -> f32 {
 
 /// Merge fragments on one visual line, then join neighboring lines within `max_gap` seamlessly.
 /// Release the result with the same allocator.
-pub fn join_rows(
-    fragments: &[Row],
-    max_gap: f32,
-    snap: f32,
-) -> Result<Vec<Row>, SiteError> using alloc: Alloc<'_> {
+pub fn join_rows(fragments: &[Row], max_gap: f32, snap: f32) -> Result<Vec<Row>, SiteError> using alloc: Alloc<'_> {
     let mut sorted = guard_in(Vec::try_from_slice(fragments)?, alloc);
     // Insertion sort by (top, left) — fragments are nearly sorted already.
     fn norm_f32(v: f32) -> f32 {
@@ -136,14 +132,9 @@ fn touches(a: Row, b: Row) -> bool {
 
 /// Compute per-corner radii `[tl, tr, br, bl]` for each row AND concave inner-corner fillets.
 /// Release both results with the same allocator.
-pub fn outline_rows(
-    rows: &[Row],
-    radius: f32,
-) -> Result<(Vec<[f32; 4]>, Vec<Fillet>), SiteError> using alloc: Alloc<'_> {
-    let mut radii = guard_in(
-        Vec::<[f32; 4]>::try_with_capacity(rows.len().min(crate::MAX_INITIAL_CAPACITY))?,
-        alloc,
-    );
+pub fn outline_rows(rows: &[Row], radius: f32) -> Result<(Vec<[f32; 4]>, Vec<Fillet>), SiteError> using alloc: Alloc<'_>
+{
+    let mut radii = guard_in(Vec::<[f32; 4]>::try_with_capacity(rows.len().min(crate::MAX_INITIAL_CAPACITY))?, alloc);
     let mut fillets = guard_in(Vec::new(), alloc);
     let mut previous: Option<Row> = None;
     for &b in rows {
@@ -152,8 +143,7 @@ pub fn outline_rows(
         let mut top_right = bb;
         if let Some(a) = previous.filter(|&a| touches(a, b)) {
             // Only the previous row's top corners have been adjusted so far.
-            let [_, _, bottom_right, bottom_left] =
-                radii.0.last_mut().ok_or(SiteError::InvalidModel)?;
+            let [_, _, bottom_right, bottom_left] = radii.0.last_mut().ok_or(SiteError::InvalidModel)?;
             let ba = *bottom_left;
             let y = a.bottom;
 
@@ -165,14 +155,16 @@ pub fn outline_rows(
                 let r = bb.min(dl * 0.5);
                 *bottom_left = ba.min(dl * 0.5);
                 top_left = 0.0;
-                fillets.0
+                fillets
+                    .0
                     .try_push(Fillet { x: b.left - r, y, r, towards: [-1.0, 1.0] })
                     .map_err(|e| SiteError::Alloc(e.why))?;
             } else {
                 let r = ba.min((-dl) * 0.5);
                 top_left = bb.min((-dl) * 0.5);
                 *bottom_left = 0.0;
-                fillets.0
+                fillets
+                    .0
                     .try_push(Fillet { x: a.left - r, y: y - r, r, towards: [-1.0, -1.0] })
                     .map_err(|e| SiteError::Alloc(e.why))?;
             }
@@ -185,14 +177,16 @@ pub fn outline_rows(
                 let r = bb.min(dr * 0.5);
                 *bottom_right = ba.min(dr * 0.5);
                 top_right = 0.0;
-                fillets.0
+                fillets
+                    .0
                     .try_push(Fillet { x: b.right, y, r, towards: [1.0, 1.0] })
                     .map_err(|e| SiteError::Alloc(e.why))?;
             } else {
                 let r = ba.min((-dr) * 0.5);
                 top_right = bb.min((-dr) * 0.5);
                 *bottom_right = 0.0;
-                fillets.0
+                fillets
+                    .0
                     .try_push(Fillet { x: a.right, y: y - r, r, towards: [1.0, -1.0] })
                     .map_err(|e| SiteError::Alloc(e.why))?;
             }

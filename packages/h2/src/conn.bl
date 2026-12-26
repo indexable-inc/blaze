@@ -391,7 +391,8 @@ impl<'a> Connection<'a> {
     /// Whether a GOAWAY went either way and no stream is left: the driver may close the socket
     /// once [`Connection::pending_out`] is 0.
     pub fn is_done(&self) -> bool {
-        self.closed || ((self.goaway_sent.is_some() || self.goaway_received.is_some()) && self.streams.as_slice().is_empty())
+        self.closed
+            || ((self.goaway_sent.is_some() || self.goaway_received.is_some()) && self.streams.as_slice().is_empty())
     }
 
     /// A stream's state; None once it is closed and its body read (or never opened).
@@ -486,7 +487,12 @@ impl<'a> Connection<'a> {
             return None;
         }
         let settings = self.settings_sent_at.map(|at| at.after(self.limits.settings_timeout));
-        let stalls = self.streams.as_slice().iter().filter_map(|s| s.blocked_since).map(|at| at.after(self.limits.stall_timeout));
+        let stalls = self
+            .streams
+            .as_slice()
+            .iter()
+            .filter_map(|s| s.blocked_since)
+            .map(|at| at.after(self.limits.stall_timeout));
         settings.into_iter().chain(stalls).min()
     }
 
@@ -598,7 +604,8 @@ impl<'a> Connection<'a> {
                 return Err(Refusal::Head(head::HeadFault {
                     index: Some(u16::try_from(i).unwrap_or(u16::MAX)),
                     why: head::HeadWhy::RepeatedField,
-                }).into());
+                })
+                .into());
             }
         }
         check_length(s.send_remaining, 0, true)?;
@@ -633,7 +640,9 @@ impl<'a> Connection<'a> {
         let ends = end && take == bytes.len();
         let max_frame = usize::try_from(self.peer.max_frame_size).unwrap_or(usize::MAX).max(1);
         let prefix = bytes.get(..take).ok_or(AllocFailure::CapacityOverflow {
-            what: "HTTP/2 DATA prefix", len: bytes.len(), additional: take,
+            what: "HTTP/2 DATA prefix",
+            len: bytes.len(),
+            additional: take,
         })?;
         with alloc = self.alloc {
             if take > 0 || ends {
@@ -733,7 +742,9 @@ impl<'a> Connection<'a> {
         with alloc = self.alloc {
             self.pings_out.vec_mut().try_reserve(1)?;
             frame::write_ping(self.out.vec_mut(), data, false)?;
-            self.pings_out.vec_mut().try_push((data, self.out.as_slice().len()))
+            self.pings_out
+                .vec_mut()
+                .try_push((data, self.out.as_slice().len()))
                 .map_err(|refused| H2Error::Alloc(refused.why))?;
         }
         Ok(())
@@ -911,8 +922,11 @@ impl<'a> Connection<'a> {
         }
         if size > self.output_cap() {
             return Err(AllocFailure::CapacityOverflow {
-                what: "HTTP/2 outgoing field list", len: 0, additional: usize::try_from(size).unwrap_or(usize::MAX),
-            }.into());
+                what: "HTTP/2 outgoing field list",
+                len: 0,
+                additional: usize::try_from(size).unwrap_or(usize::MAX),
+            }
+            .into());
         }
         Ok(())
     }
@@ -933,7 +947,9 @@ impl<'a> Connection<'a> {
 
     fn check_output(&self, additional: usize) -> Result<(), AllocFailure> {
         self.fits_output(additional).then_some(()).ok_or_else(|| AllocFailure::CapacityOverflow {
-            what: "HTTP/2 queued bytes", len: self.pending_out(), additional,
+            what: "HTTP/2 queued bytes",
+            len: self.pending_out(),
+            additional,
         })
     }
 
@@ -951,10 +967,8 @@ impl<'a> Connection<'a> {
         let written = encoded
             .and_then(|()| frame::framed_len(self.scratch.as_slice().len(), max))
             .and_then(|additional| self.check_output(additional))
-            .and_then(|()| {
-                with alloc = self.alloc {
-                    frame::write_headers(self.out.vec_mut(), id, self.scratch.as_slice(), end, self.peer.max_frame_size)
-                }
+            .and_then(|()| with alloc = self.alloc {
+                frame::write_headers(self.out.vec_mut(), id, self.scratch.as_slice(), end, self.peer.max_frame_size)
             });
         if let Err(failure) = written {
             self.closed = true;
@@ -1117,8 +1131,12 @@ impl<'a> Connection<'a> {
             FrameKind::GoAway => header.len >= 8,
             FrameKind::Settings => header.len % 6 == 0 && (!header.has(flags::ACK) || header.len == 0),
             // A wrong PRIORITY length on an active stream is a stream error.
-            FrameKind::Priority | FrameKind::Data | FrameKind::Headers
-            | FrameKind::Continuation | FrameKind::PushPromise | FrameKind::Unknown(_) => true,
+            FrameKind::Priority
+            | FrameKind::Data
+            | FrameKind::Headers
+            | FrameKind::Continuation
+            | FrameKind::PushPromise
+            | FrameKind::Unknown(_) => true,
         };
         if !valid {
             return Err(bad_length(header));
@@ -1184,7 +1202,10 @@ impl<'a> Connection<'a> {
 
     fn frame(&mut self, h: Header, payload: &[u8]) -> Result<(), H2Error> {
         let fault = |code, rule| conn_fault(code, Some(h.kind), h.stream, rule);
-        if matches!(h.kind, FrameKind::Ping | FrameKind::Settings | FrameKind::WindowUpdate | FrameKind::Priority | FrameKind::GoAway) {
+        if matches!(
+            h.kind,
+            FrameKind::Ping | FrameKind::Settings | FrameKind::WindowUpdate | FrameKind::Priority | FrameKind::GoAway
+        ) {
             self.charge_control(h)?;
         }
         match h.kind {
@@ -1253,7 +1274,12 @@ impl<'a> Connection<'a> {
         if i64::from(len) > window {
             self.conn_unacked = self.conn_unacked.saturating_add(len);
             self.grant(None)?;
-            return self.stream_error(h.stream, ErrorCode::FLOW_CONTROL_ERROR, h.kind, Rule::FlowControl { len, window });
+            return self.stream_error(
+                h.stream,
+                ErrorCode::FLOW_CONTROL_ERROR,
+                h.kind,
+                Rule::FlowControl { len, window },
+            );
         }
         let Ok(body_len) = u32::try_from(body.len()) else { return Err(bad_length(h)) };
         let padding = len.checked_sub(body_len).ok_or_else(|| bad_length(h))?;
@@ -1274,7 +1300,12 @@ impl<'a> Connection<'a> {
         if let Some(said) = s.content_length.filter(|&n| received > n || (ends && received != n)) {
             self.conn_unacked = self.conn_unacked.saturating_add(len);
             self.grant(None)?;
-            return self.stream_error(h.stream, ErrorCode::PROTOCOL_ERROR, h.kind, Rule::ContentLength { said, got: received });
+            return self.stream_error(
+                h.stream,
+                ErrorCode::PROTOCOL_ERROR,
+                h.kind,
+                Rule::ContentLength { said, got: received },
+            );
         }
         with alloc = self.alloc { s.buf.vec_mut().try_extend_from_slice(body) }?;
         s.recv_unacked = s.recv_unacked.saturating_add(padding);
@@ -1303,8 +1334,8 @@ impl<'a> Connection<'a> {
             return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::StreamZero));
         }
         let (priority, fragment) = frame::headers_payload(h, payload).map_err(|rule| fault(payload_error(rule), rule))?;
-        self.block_error = priority.filter(|p| p.depends_on == h.stream)
-            .map(|_| (ErrorCode::PROTOCOL_ERROR, Rule::SelfDependency));
+        self.block_error =
+            priority.filter(|p| p.depends_on == h.stream).map(|_| (ErrorCode::PROTOCOL_ERROR, Rule::SelfDependency));
         self.block.vec_mut().clear();
         self.block_stream = Some(h.stream);
         self.block_end_stream = h.has(flags::END_STREAM);
@@ -1421,7 +1452,12 @@ impl<'a> Connection<'a> {
                 let most = self.limits.informational;
                 let s = self.streams.as_mut_slice().get_mut(i).ok_or_else(missing_stream)?;
                 if s.informational >= most {
-                    return self.stream_error(id, ErrorCode::ENHANCE_YOUR_CALM, kind, Rule::InformationalOverCap { most });
+                    return self.stream_error(
+                        id,
+                        ErrorCode::ENHANCE_YOUR_CALM,
+                        kind,
+                        Rule::InformationalOverCap { most },
+                    );
                 }
                 s.informational = s.informational.saturating_add(1);
                 return self.push_event(Event::Headers { stream: id, fields, end: false });
@@ -1445,7 +1481,9 @@ impl<'a> Connection<'a> {
             if let Err(why) = head::check_trailers(&fields) {
                 return self.stream_error(id, ErrorCode::PROTOCOL_ERROR, kind, Rule::Malformed(why));
             }
-            if self.streams.as_slice().get(i).ok_or_else(missing_stream)?.received_etag && fields.iter().any(|field| field.name == b"etag") {
+            if self.streams.as_slice().get(i).ok_or_else(missing_stream)?.received_etag
+                && fields.iter().any(|field| field.name == b"etag")
+            {
                 let rule = Rule::Malformed(head::HeadWhy::RepeatedField);
                 return self.stream_error(id, ErrorCode::PROTOCOL_ERROR, kind, rule);
             }
@@ -1461,7 +1499,12 @@ impl<'a> Connection<'a> {
         let mismatch = s.content_length.filter(|&said| end && s.received != said);
         if let Some(said) = mismatch {
             let got = s.received;
-            return self.stream_error(id, ErrorCode::PROTOCOL_ERROR, FrameKind::Headers, Rule::ContentLength { said, got });
+            return self.stream_error(
+                id,
+                ErrorCode::PROTOCOL_ERROR,
+                FrameKind::Headers,
+                Rule::ContentLength { said, got },
+            );
         }
         if end {
             advance(s, &mut self.active, Step::RecvEnd);
@@ -1604,7 +1647,9 @@ impl<'a> Connection<'a> {
                 if s.send_window.checked_add(rise).map_or(true, |w| w > i64::from(MAX_31)) {
                     return Err(fault(ErrorCode::FLOW_CONTROL_ERROR, Rule::WindowOverflow));
                 }
-                s.send_window = s.send_window.checked_add(delta)
+                s.send_window = s
+                    .send_window
+                    .checked_add(delta)
                     .ok_or_else(|| fault(ErrorCode::FLOW_CONTROL_ERROR, Rule::WindowOverflow))?;
             }
         }
@@ -1641,7 +1686,9 @@ impl<'a> Connection<'a> {
         if h.has(flags::ACK) {
             // Section 6.7: "Receivers of a PING frame that has the ACK flag set MUST NOT respond";
             // one we did not ask for is told to nobody.
-            if let Some(i) = self.pings_out.as_slice().iter().position(|&(sent, end)| sent == data && end <= self.out_at) {
+            if let Some(i) =
+                self.pings_out.as_slice().iter().position(|&(sent, end)| sent == data && end <= self.out_at)
+            {
                 let _ = self.pings_out.vec_mut().remove_shift(i);
                 return self.push_event(Event::Pong { data });
             }
@@ -1687,12 +1734,15 @@ impl<'a> Connection<'a> {
     fn on_window_update(&mut self, h: Header, payload: &[u8]) -> Result<(), H2Error> {
         let fault = |code, rule| conn_fault(code, Some(h.kind), h.stream, rule);
 
-        let increment = frame::checked_be32(payload, 0).map_err(|rule| fault(ErrorCode::FRAME_SIZE_ERROR, rule))? & MAX_31;
+        let increment =
+            frame::checked_be32(payload, 0).map_err(|rule| fault(ErrorCode::FRAME_SIZE_ERROR, rule))? & MAX_31;
         if h.stream.is_zero() {
             if increment == 0 {
                 return Err(fault(ErrorCode::PROTOCOL_ERROR, Rule::WindowIncrementZero));
             }
-            let moved = self.conn_send.checked_add(i64::from(increment))
+            let moved = self
+                .conn_send
+                .checked_add(i64::from(increment))
                 .filter(|&w| w <= i64::from(MAX_31))
                 .ok_or_else(|| fault(ErrorCode::FLOW_CONTROL_ERROR, Rule::WindowOverflow))?;
             let reopened = self.conn_send == 0;

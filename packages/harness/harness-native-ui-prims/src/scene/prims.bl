@@ -101,28 +101,15 @@ pub(crate) fn build(w: WorldRef<'_>) {
 
     let ui_node = w.prefab("ui::Node").add(Node::id());
 
-    let ui_row = w
-        .prefab("ui::Row")
-        .is_a(ui_node)
-        .set(flex_row(0.0, Align::Start, Justify::Start));
+    let ui_row = w.prefab("ui::Row").is_a(ui_node).set(flex_row(0.0, Align::Start, Justify::Start));
 
-    let ui_col = w
-        .prefab("ui::Column")
-        .is_a(ui_node)
-        .set(flex_col(0.0, Align::Start, Justify::Start));
+    let ui_col = w.prefab("ui::Column").is_a(ui_node).set(flex_col(0.0, Align::Start, Justify::Start));
 
-    let ui_zstack = w
-        .prefab("ui::ZStack")
-        .is_a(ui_node)
-        .set(flex_z(Align::Start, Justify::Start));
+    let ui_zstack = w.prefab("ui::ZStack").is_a(ui_node).set(flex_z(Align::Start, Justify::Start));
 
     let ui_spacer = w.prefab("ui::Spacer").is_a(ui_node).set(size(grow(), grow()));
 
-    let ui_box = w
-        .prefab("ui::Box")
-        .is_a(ui_col)
-        .is_a(plate)
-        .set(pad_all(12.0));
+    let ui_box = w.prefab("ui::Box").is_a(ui_col).is_a(plate).set(pad_all(12.0));
 
     let ui_words = w
         .prefab("ui::Words")
@@ -136,34 +123,15 @@ pub(crate) fn build(w: WorldRef<'_>) {
 
     let ui_lead = w.prefab("ui::Lead").is_a(ui_line).add(ShrinkFirst::id());
 
-    let ui_symbol = w
-        .prefab("ui::Symbol")
-        .is_a(ui_node)
-        .is_a(muted)
-        .set(icon(""))
-        .set(size(fixed(16.0), fixed(16.0)));
+    let ui_symbol = w.prefab("ui::Symbol").is_a(ui_node).is_a(muted).set(icon("")).set(size(fixed(16.0), fixed(16.0)));
 
-    let ui_check = w
-        .prefab("ui::Check")
-        .is_a(ui_symbol)
-        .set(icon("\u{eab2}"));
+    let ui_check = w.prefab("ui::Check").is_a(ui_symbol).set(icon("\u{eab2}"));
 
-    let ui_icon = w
-        .prefab("ui::Icon")
-        .is_a(ui_node)
-        .is_a(ink)
-        .set(mark(""))
-        .set(size(fixed(16.0), fixed(16.0)));
+    let ui_icon = w.prefab("ui::Icon").is_a(ui_node).is_a(ink).set(mark("")).set(size(fixed(16.0), fixed(16.0)));
 
-    w.prefab("ui::Art")
-        .is_a(ui_node)
-        .set(drawing(""))
-        .set(size(fixed(16.0), fixed(16.0)));
+    w.prefab("ui::Art").is_a(ui_node).set(drawing("")).set(size(fixed(16.0), fixed(16.0)));
 
-    w.prefab("ui::Image")
-        .is_a(ui_node)
-        .set(Picture { handle: ScriptString::from("") })
-        .set(Aspect { ratio: 1.0 });
+    w.prefab("ui::Image").is_a(ui_node).set(Picture { handle: ScriptString::from("") }).set(Aspect { ratio: 1.0 });
 
     let ui_button = w
         .prefab("ui::Button")
@@ -190,12 +158,13 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(flex_row(8.0, Align::Center, Justify::Center))
         .set(size(fit(), fixed(button_h)))
         .set(pad(button_pad, button_pad, 0.0, 0.0));
-    btn_primary
-        .child("label")
-        .is_a(ui_line)
-        .set(tone_ground)
-        .set(FixedSize { h: true, v: false })
-        .set(text_style(size_body, 16.0, 0, 1, weight_label));
+    btn_primary.child("label").is_a(ui_line).set(tone_ground).set(FixedSize { h: true, v: false }).set(text_style(
+        size_body,
+        16.0,
+        0,
+        1,
+        weight_label,
+    ));
 
     let btn_quiet = w
         .prefab("ui::ButtonQuiet")
@@ -235,9 +204,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
             zeta: var_f32(w, "spring_press_zeta"),
         });
 
-    w.prefab("ui::Toggle")
-        .is_a(ui_button)
-        .set(OnLook { dark: tone_accent.dark, light: tone_accent.light });
+    w.prefab("ui::Toggle").is_a(ui_button).set(OnLook { dark: tone_accent.dark, light: tone_accent.light });
 
     w.prefab("ui::Field")
         .is_a(ui_box)
@@ -276,14 +243,8 @@ pub(crate) fn build(w: WorldRef<'_>) {
     });
     ui_scroller.child("track_y").is_a(scroll_track);
     ui_scroller.child("knob_y").is_a(scroll_knob);
-    ui_scroller
-        .child("track_x")
-        .is_a(scroll_track)
-        .set(ScrollerPart { axis: ScrollAxis::X, track: true });
-    ui_scroller
-        .child("knob_x")
-        .is_a(scroll_knob)
-        .set(ScrollerPart { axis: ScrollAxis::X, track: false });
+    ui_scroller.child("track_x").is_a(scroll_track).set(ScrollerPart { axis: ScrollAxis::X, track: true });
+    ui_scroller.child("knob_x").is_a(scroll_knob).set(ScrollerPart { axis: ScrollAxis::X, track: false });
 
     let ui_scroll = w
         .prefab("ui::Scroll")
@@ -293,9 +254,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(ScrollState { x: 0.0, y: 0.0 })
         .set(size(grow(), grow()));
 
-    w.prefab("ui::List")
-        .is_a(ui_col)
-        .set(Repeat { source: ScriptString::from(""), key: ScriptString::from("") });
+    w.prefab("ui::List").is_a(ui_col).set(Repeat { source: ScriptString::from(""), key: ScriptString::from("") });
 
     w.prefab("ui::Overlay")
         .is_a(ui_col)
@@ -305,11 +264,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(Side { edge: Opens::Bottom, dx: 0.0, dy: 4.0, align: Align::Start })
         .set(pad_all(8.0));
 
-    let ui_divider = w
-        .prefab("ui::Divider")
-        .is_a(ui_node)
-        .set(tone_line)
-        .set(size(grow(), fixed(1.0)));
+    let ui_divider = w.prefab("ui::Divider").is_a(ui_node).set(tone_line).set(size(grow(), fixed(1.0)));
 
     w.prefab("ui::Bubble")
         .is_a(ui_box)
@@ -320,10 +275,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(size(fit_bounds(0.0, bubble_max_w), fit()))
         .set(pad(14.0, 14.0, 8.0, 8.0));
 
-    w.prefab("ui::Label")
-        .is_a(ui_words)
-        .is_a(muted)
-        .set(text_style(size_caption, 16.0, 0, 1, 0));
+    w.prefab("ui::Label").is_a(ui_words).is_a(muted).set(text_style(size_caption, 16.0, 0, 1, 0));
 
     let browser = w
         .prefab("ui::Browser")
@@ -354,14 +306,11 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(text("Not connected to the harness browser"))
         .set(text_style(size_caption, 16.0, 0, 0, 0));
 
-    w.prefab("ui::Grid")
-        .is_a(ui_node)
-        .set(Grid { hgap: 12.0, vgap: 6.0, align: Align::Start, valign: Align::Center });
+    w.prefab("ui::Grid").is_a(ui_node).set(Grid { hgap: 12.0, vgap: 6.0, align: Align::Start, valign: Align::Center });
 
     w.prefab("ui::GridRow").is_a(ui_node).add(GridRow::id());
 
-    w.prefab("ui::GridColumn")
-        .set(GridColumn { align: Align::Start, w: fit() });
+    w.prefab("ui::GridColumn").set(GridColumn { align: Align::Start, w: fit() });
 
     w.prefab("ui::AdaptiveGrid")
         .is_a(ui_col)
@@ -376,15 +325,13 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(flex_col(0.0, Align::Stretch, Justify::Start))
         .set(size(grow(), fit()));
 
-    w.prefab("ui::LazyGrid")
-        .is_a(ui_lazy_col)
-        .set(GridColumns { min: 120.0, max: 0.0 })
-        .set(flex_col(8.0, Align::Stretch, Justify::Start));
+    w.prefab("ui::LazyGrid").is_a(ui_lazy_col).set(GridColumns { min: 120.0, max: 0.0 }).set(flex_col(
+        8.0,
+        Align::Stretch,
+        Justify::Start,
+    ));
 
-    w.prefab("ui::ViewThatFits")
-        .is_a(ui_node)
-        .add(ViewThatFits::id())
-        .set(flex_z(Align::Start, Justify::Start));
+    w.prefab("ui::ViewThatFits").is_a(ui_node).add(ViewThatFits::id()).set(flex_z(Align::Start, Justify::Start));
 
     w.prefab("ui::LazyList")
         .is_a(ui_col)
@@ -404,11 +351,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .add(Background::id())
         .set(flex_row(0.0, Align::Start, Justify::Start))
         .set(pad(textarea_hint_inset, 0.0, 0.0, 0.0));
-    hint_at
-        .child("hint")
-        .is_a(ui_words)
-        .set(tone_ink_faint)
-        .set(text_style(size_body, 20.0, 0, 0, 0));
+    hint_at.child("hint").is_a(ui_words).set(tone_ink_faint).set(text_style(size_body, 20.0, 0, 0, 0));
     text_area
         .child("text")
         .is_a(ui_words)
@@ -442,35 +385,20 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(shape(radius_control, 4.0, 0.0, 0.0))
         .set(HoverLook { dark: tone_hover.dark, light: tone_hover.light, pad: 0.0, radius: -1.0 });
 
-    let table_cell = w
-        .prefab("ui::TableCell")
-        .is_a(ui_row)
-        .set(flex_row(0.0, Align::Center, Justify::Start));
-    table_cell
-        .child("text")
-        .is_a(ui_line)
-        .set(text_style(size_table, 16.0, 0, 0, 0));
+    let table_cell = w.prefab("ui::TableCell").is_a(ui_row).set(flex_row(0.0, Align::Center, Justify::Start));
+    table_cell.child("text").is_a(ui_line).set(text_style(size_table, 16.0, 0, 0, 0));
 
     let table_cell_md = w.prefab("ui::TableCellMd").is_a(table_cell);
-    table_cell_md
-        .child("text")
-        .set(markdown_text(tone_wash, tone_accent));
+    table_cell_md.child("text").set(markdown_text(tone_wash, tone_accent));
 
     let table_cell_code = w.prefab("ui::TableCellCode").is_a(table_cell);
-    table_cell_code
-        .child("text")
-        .set(text_style(size_code, 16.0, 9, 0, 0));
+    table_cell_code.child("text").set(text_style(size_code, 16.0, 9, 0, 0));
 
     let table_cell_num = w.prefab("ui::TableCellNum").is_a(table_cell);
-    table_cell_num
-        .child("text")
-        .set(text_style(size_table, 16.0, 10, 0, 0));
+    table_cell_num.child("text").set(text_style(size_table, 16.0, 10, 0, 0));
 
     let table_cell_dim = w.prefab("ui::TableCellDim").is_a(table_cell);
-    table_cell_dim
-        .child("text")
-        .set(tone_ink_muted)
-        .set(text_style(size_table, 16.0, 10, 0, 0));
+    table_cell_dim.child("text").set(tone_ink_muted).set(text_style(size_table, 16.0, 10, 0, 0));
 
     let table_cell_link = w
         .prefab("ui::TableCellLink")
@@ -484,10 +412,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
     table_cell_mark.child("text").set(tone_ink_muted);
 
     let table_head = w.prefab("ui::TableHead").is_a(table_cell);
-    table_head
-        .child("text")
-        .set(tone_ink_muted)
-        .set(text_style(size_table, 16.0, 0, 0, 500));
+    table_head.child("text").set(tone_ink_muted).set(text_style(size_table, 16.0, 0, 0, 500));
 
     let table_record = w
         .prefab("ui::TableRecord")
@@ -503,11 +428,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .is_a(ui_row)
         .set(flex_row(table_gap, Align::Start, Justify::Start))
         .set(size(grow(), fit()));
-    table_field
-        .child("key")
-        .is_a(ui_line)
-        .set(tone_ink_muted)
-        .set(text_style(size_table, 18.0, 0, 0, 500));
+    table_field.child("key").is_a(ui_line).set(tone_ink_muted).set(text_style(size_table, 18.0, 0, 0, 500));
     table_field
         .child("value")
         .is_a(ui_words)
@@ -516,9 +437,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(text_style(size_table, 18.0, 0, 0, 0));
 
     let table_field_md = w.prefab("ui::TableFieldMd").is_a(table_field);
-    table_field_md
-        .child("value")
-        .set(markdown_text(tone_wash, tone_accent));
+    table_field_md.child("value").set(markdown_text(tone_wash, tone_accent));
 
     let table_stack_row = w
         .prefab("ui::TableStackRow")
@@ -542,17 +461,12 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(size(grow(), fit()));
 
     let table_stack_row_md = w.prefab("ui::TableStackRowMd").is_a(table_stack_row);
-    table_stack_row_md
-        .child("title")
-        .set(markdown_text(tone_wash, tone_accent));
+    table_stack_row_md.child("title").set(markdown_text(tone_wash, tone_accent));
 
     w.prefab("ui::TableStackRule").is_a(ui_divider);
 
-    let table = w
-        .prefab("ui::Table")
-        .is_a(ui_col)
-        .set(flex_col(0.0, Align::Stretch, Justify::Start))
-        .set(size(grow(), fit()));
+    let table =
+        w.prefab("ui::Table").is_a(ui_col).set(flex_col(0.0, Align::Stretch, Justify::Start)).set(size(grow(), fit()));
     let table_scroll = table
         .child("scroll")
         .is_a(ui_row)
@@ -567,31 +481,18 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(size(grow(), fit()));
     table_inner.child("head").is_a(table_head_row);
     table_inner.child("rule").is_a(ui_divider);
-    table_inner
-        .child("body")
-        .is_a(ui_lazy_col)
-        .set(Lazy { count: 0, row: table_row, overscan: 8 });
+    table_inner.child("body").is_a(ui_lazy_col).set(Lazy { count: 0, row: table_row, overscan: 8 });
     table_inner.child("open").is_a(table_record);
-    table_inner
-        .child("rest")
-        .is_a(ui_lazy_col)
-        .set(Lazy { count: 0, row: table_row, overscan: 8 });
-    table
-        .child("stack")
-        .is_a(ui_col)
-        .set(flex_col(0.0, Align::Stretch, Justify::Start))
-        .set(size(grow(), fit()));
+    table_inner.child("rest").is_a(ui_lazy_col).set(Lazy { count: 0, row: table_row, overscan: 8 });
+    table.child("stack").is_a(ui_col).set(flex_col(0.0, Align::Stretch, Justify::Start)).set(size(grow(), fit()));
 
     w.prefab("ui::ResultList")
         .is_a(ui_col)
         .set(flex_col(10.0, Align::Stretch, Justify::Start))
         .set(size(grow(), fit()));
 
-    let result = w
-        .prefab("ui::Result")
-        .is_a(ui_col)
-        .set(flex_col(1.0, Align::Start, Justify::Start))
-        .set(size(grow(), fit()));
+    let result =
+        w.prefab("ui::Result").is_a(ui_col).set(flex_col(1.0, Align::Start, Justify::Start)).set(size(grow(), fit()));
     result
         .child("title")
         .is_a(ui_line)
@@ -600,11 +501,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(Cursor { shape: Pointer::Hand })
         .set(tone_accent)
         .set(text_style(size_body, 18.0, 0, 0, 500));
-    result
-        .child("host")
-        .is_a(ui_line)
-        .set(tone_ink_muted)
-        .set(text_style(size_caption, 15.0, 0, 0, 0));
+    result.child("host").is_a(ui_line).set(tone_ink_muted).set(text_style(size_caption, 15.0, 0, 0, 0));
     result
         .child("snippet")
         .is_a(ui_words)
@@ -614,13 +511,9 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(size(grow(), fit_bounds(0.0, result_snippet_h)))
         .set(text_style(size_table, 18.0, 0, 0, 0));
 
-    w.prefab("ui::LineMiddle")
-        .is_a(ui_line)
-        .set(Truncate { mode: TruncateMode::Middle });
+    w.prefab("ui::LineMiddle").is_a(ui_line).set(Truncate { mode: TruncateMode::Middle });
 
-    w.prefab("ui::LineHead")
-        .is_a(ui_line)
-        .set(Truncate { mode: TruncateMode::Head });
+    w.prefab("ui::LineHead").is_a(ui_line).set(Truncate { mode: TruncateMode::Head });
 
     let menu_plate = w
         .prefab("ui::MenuPlate")
@@ -654,12 +547,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(Cursor { shape: Pointer::Arrow })
         .set(tone_clear)
         .set(shape(menu_item_radius, 4.0, 0.0, 0.0))
-        .set(HoverLook {
-            dark: tone_selection_focus.dark,
-            light: tone_selection_focus.light,
-            pad: 0.0,
-            radius: -1.0,
-        })
+        .set(HoverLook { dark: tone_selection_focus.dark, light: tone_selection_focus.light, pad: 0.0, radius: -1.0 })
         .set(PressLook { dark: tone_press.dark, light: tone_press.light })
         .set(flex_row(0.0, Align::Center, Justify::Start))
         .set(size(grow(), fixed(menu_item_h)))
@@ -670,10 +558,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(tone_clear)
         .set(size(fixed(menu_check), fixed(menu_check)))
         .set(pad_all(0.0));
-    menu_item
-        .child("gutter")
-        .is_a(ui_node)
-        .set(size(fixed(menu_gutter_gap), fixed(1.0)));
+    menu_item.child("gutter").is_a(ui_node).set(size(fixed(menu_gutter_gap), fixed(1.0)));
     menu_item
         .child("lead")
         .is_a(ui_row)
@@ -685,25 +570,16 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .is_a(strong)
         .set(FixedSize { h: true, v: false })
         .set(text_style(size_menu, line_menu, 0, 0, 0));
-    menu_item
-        .child("metagap")
-        .is_a(ui_node)
-        .set(size(fixed(menu_meta_gap), fixed(1.0)));
-    menu_item
-        .child("meta")
-        .is_a(ui_line)
-        .set(tone_ink_muted)
-        .set(FixedSize { h: true, v: false })
-        .set(text_style(size_menu_meta, line_menu, 0, 0, 0));
-    menu_item
-        .child("gap")
-        .is_a(ui_spacer)
-        .set(size(grow_w(1.0, menu_trail_gap, 0.0), fixed(1.0)));
-    menu_item
-        .child("about")
-        .is_a(ui_lead)
-        .is_a(muted)
-        .set(text_style(size_menu, line_menu, 0, 0, 0));
+    menu_item.child("metagap").is_a(ui_node).set(size(fixed(menu_meta_gap), fixed(1.0)));
+    menu_item.child("meta").is_a(ui_line).set(tone_ink_muted).set(FixedSize { h: true, v: false }).set(text_style(
+        size_menu_meta,
+        line_menu,
+        0,
+        0,
+        0,
+    ));
+    menu_item.child("gap").is_a(ui_spacer).set(size(grow_w(1.0, menu_trail_gap, 0.0), fixed(1.0)));
+    menu_item.child("about").is_a(ui_lead).is_a(muted).set(text_style(size_menu, line_menu, 0, 0, 0));
     menu_item
         .child("keys")
         .is_a(ui_line)
@@ -715,10 +591,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
     menu_item_on.child("mark").set(tone_ink_strong);
 
     let menu_item_quiet = w.prefab("ui::MenuItemQuiet").is_a(menu_item);
-    menu_item_quiet
-        .child("label")
-        .set(tone_ink_muted)
-        .set(text_style(size_menu_meta, line_menu, 0, 0, 0));
+    menu_item_quiet.child("label").set(tone_ink_muted).set(text_style(size_menu_meta, line_menu, 0, 0, 0));
 
     let menu_head = w
         .prefab("ui::MenuHead")
@@ -726,11 +599,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(flex_row(0.0, Align::Center, Justify::Start))
         .set(size(grow(), fixed(menu_head_h)))
         .set(pad(menu_label_x, menu_item_pad_r, 0.0, 0.0));
-    menu_head
-        .child("label")
-        .is_a(ui_line)
-        .is_a(muted)
-        .set(text_style(size_menu_head, line_menu, 0, 1, 0));
+    menu_head.child("label").is_a(ui_line).is_a(muted).set(text_style(size_menu_head, line_menu, 0, 1, 0));
 
     let menu_head_marked = w
         .prefab("ui::MenuHeadMarked")
@@ -738,15 +607,8 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(flex_row(menu_gutter_gap, Align::Center, Justify::Start))
         .set(size(grow(), fixed(menu_head_h)))
         .set(pad(menu_gutter_l, menu_item_pad_r, 0.0, 0.0));
-    menu_head_marked
-        .child("icon")
-        .is_a(ui_icon)
-        .set(size(fixed(menu_check), fixed(menu_check)));
-    menu_head_marked
-        .child("label")
-        .is_a(ui_line)
-        .is_a(muted)
-        .set(text_style(size_menu_head, line_menu, 0, 1, 0));
+    menu_head_marked.child("icon").is_a(ui_icon).set(size(fixed(menu_check), fixed(menu_check)));
+    menu_head_marked.child("label").is_a(ui_line).is_a(muted).set(text_style(size_menu_head, line_menu, 0, 1, 0));
 
     let menu_sep = w
         .prefab("ui::MenuSep")
@@ -754,11 +616,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(flex_col(0.0, Align::Stretch, Justify::Start))
         .set(size(grow(), fit()))
         .set(pad(menu_gutter_l, menu_gutter_l, menu_sep_pad, menu_sep_pad));
-    menu_sep
-        .child("line")
-        .is_a(ui_node)
-        .set(tone_line)
-        .set(size(grow(), fixed(1.0)));
+    menu_sep.child("line").is_a(ui_node).set(tone_line).set(size(grow(), fixed(1.0)));
 
     let menu_note = w
         .prefab("ui::MenuNote")
@@ -766,20 +624,11 @@ pub(crate) fn build(w: WorldRef<'_>) {
         .set(flex_row(0.0, Align::Center, Justify::Start))
         .set(size(grow(), fixed(menu_item_h)))
         .set(pad(menu_label_x, menu_item_pad_r, 0.0, 0.0));
-    menu_note
-        .child("label")
-        .is_a(ui_line)
-        .is_a(muted)
-        .set(text_style(size_menu, line_menu, 0, 0, 0));
+    menu_note.child("label").is_a(ui_line).is_a(muted).set(text_style(size_menu, line_menu, 0, 0, 0));
 
     w.prefab("ui::selection")
         .set(tone_text_selection)
-        .set(shape(
-            var_f32(w, "plate_selection_radius"),
-            var_f32(w, "plate_selection_n"),
-            0.0,
-            0.0,
-        ))
+        .set(shape(var_f32(w, "plate_selection_radius"), var_f32(w, "plate_selection_n"), 0.0, 0.0))
         .set(CopyLook {
             secs: var_f32(w, "copy_secs"),
             rise: var_f32(w, "copy_rise"),
@@ -809,10 +658,7 @@ pub(crate) fn build(w: WorldRef<'_>) {
         fade: var_f32(w, "caret_fade"),
     });
 
-    w.prefab("ui::Lamp")
-        .is_a(ui_node)
-        .add(Background::id())
-        .set(Lantern { on: false, lit: 0.0 });
+    w.prefab("ui::Lamp").is_a(ui_node).add(Background::id()).set(Lantern { on: false, lit: 0.0 });
 
     let block_size = var_f32(w, "block_size");
     w.prefab("ui::Block")
@@ -858,7 +704,6 @@ pub(crate) fn build(w: WorldRef<'_>) {
         ("ui::spring::scroller_wide", "scroller_wide_omega", "scroller_wide_zeta"),
         ("ui::spring::scroller_page", "scroller_page_omega", "scroller_page_zeta"),
     ] {
-        w.prefab(name)
-            .set(Motion { omega: var_f32(w, omega), zeta: var_f32(w, zeta) });
+        w.prefab(name).set(Motion { omega: var_f32(w, omega), zeta: var_f32(w, zeta) });
     }
 }

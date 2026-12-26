@@ -18,9 +18,6 @@
 //! for the length of the one call; a receive's bytes land in the batch's spare capacity and
 //! are counted as initialized only up to what the kernel said it wrote.
 
-#[cfg(target_os = "macos")]
-use core::ffi::c_void;
-use core::ffi::{c_int, c_uint};
 use blaze_own::LenIdx as _;
 use blaze_sys::{
     Fd,
@@ -30,6 +27,9 @@ use blaze_sys::{
         types::{sa_family_t, socklen_t},
     },
 };
+#[cfg(target_os = "macos")]
+use core::ffi::c_void;
+use core::ffi::{c_int, c_uint};
 use std::{
     io,
     mem::MaybeUninit,
@@ -82,20 +82,8 @@ pub(crate) fn bind(at: SocketAddr, options: Options) -> Result<UdpSocket, (&'sta
     if options.dont_fragment {
         #[cfg(target_os = "linux")]
         match v6 {
-            false => set(
-                fd,
-                net::IPPROTO_IP,
-                net::IP_MTU_DISCOVER,
-                net::IP_PMTUDISC_PROBE,
-                "IP_MTU_DISCOVER",
-            )?,
-            true => set(
-                fd,
-                net::IPPROTO_IPV6,
-                net::IPV6_MTU_DISCOVER,
-                net::IPV6_PMTUDISC_PROBE,
-                "IPV6_MTU_DISCOVER",
-            )?,
+            false => set(fd, net::IPPROTO_IP, net::IP_MTU_DISCOVER, net::IP_PMTUDISC_PROBE, "IP_MTU_DISCOVER")?,
+            true => set(fd, net::IPPROTO_IPV6, net::IPV6_MTU_DISCOVER, net::IPV6_PMTUDISC_PROBE, "IPV6_MTU_DISCOVER")?,
         }
         #[cfg(target_os = "macos")]
         match v6 {
@@ -141,9 +129,7 @@ impl At {
 /// v6 socket is its v4-mapped address.
 fn write_addr(peer: SocketAddr, v6: bool, storage: &mut net::sockaddr_storage) -> io::Result<socklen_t> {
     let peer = match (peer, v6) {
-        (SocketAddr::V4(it), true) => {
-            SocketAddr::V6(SocketAddrV6::new(it.ip().to_ipv6_mapped(), it.port(), 0, 0))
-        }
+        (SocketAddr::V4(it), true) => SocketAddr::V6(SocketAddrV6::new(it.ip().to_ipv6_mapped(), it.port(), 0, 0)),
         (SocketAddr::V4(it), false) => SocketAddr::V4(it),
         (SocketAddr::V6(it), _) => SocketAddr::V6(it),
     };
@@ -188,12 +174,7 @@ fn read_addr(storage: &net::sockaddr_storage) -> Option<SocketAddr> {
             let port = u16::from_be(in6.sin6_port);
             Some(match ip.to_ipv4_mapped() {
                 Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, port)),
-                None => SocketAddr::V6(SocketAddrV6::new(
-                    ip,
-                    port,
-                    in6.sin6_flowinfo,
-                    in6.sin6_scope_id,
-                )),
+                None => SocketAddr::V6(SocketAddrV6::new(ip, port, in6.sin6_flowinfo, in6.sin6_scope_id)),
             })
         }
         _ => None,
@@ -213,26 +194,16 @@ enum Cmsg {
 impl Cmsg {
     fn raw(&self) -> (c_int, c_int, *const u8, usize) {
         match self {
-            Cmsg::Int { level, kind, value } => {
-                (*level, *kind, (&raw const *value).cast(), size_of::<c_int>())
-            }
+            Cmsg::Int { level, kind, value } => (*level, *kind, (&raw const *value).cast(), size_of::<c_int>()),
             #[cfg(target_os = "linux")]
-            Cmsg::U16 { level, kind, value } => {
-                (*level, *kind, (&raw const *value).cast(), size_of::<u16>())
-            }
+            Cmsg::U16 { level, kind, value } => (*level, *kind, (&raw const *value).cast(), size_of::<u16>()),
             #[cfg(target_os = "linux")]
-            Cmsg::Pktinfo4(info) => (
-                net::IPPROTO_IP,
-                net::IP_PKTINFO,
-                (&raw const *info).cast(),
-                size_of::<net::in_pktinfo>(),
-            ),
-            Cmsg::Pktinfo6(info) => (
-                net::IPPROTO_IPV6,
-                net::IPV6_PKTINFO,
-                (&raw const *info).cast(),
-                size_of::<net::in6_pktinfo>(),
-            ),
+            Cmsg::Pktinfo4(info) => {
+                (net::IPPROTO_IP, net::IP_PKTINFO, (&raw const *info).cast(), size_of::<net::in_pktinfo>())
+            }
+            Cmsg::Pktinfo6(info) => {
+                (net::IPPROTO_IPV6, net::IPV6_PKTINFO, (&raw const *info).cast(), size_of::<net::in6_pktinfo>())
+            }
         }
     }
 }
@@ -353,11 +324,7 @@ unsafe fn cmsg_payload<'a>(msg: &'a net::msghdr, cmsg: *const net::cmsghdr) -> O
 const C_INT_LEN: usize = size_of::<c_int>();
 
 fn decode_byte_or_int(payload: &[u8]) -> Option<u8> {
-    if payload.len() == 1 {
-        payload.first().copied()
-    } else {
-        decode_int_as_u8(payload)
-    }
+    if payload.len() == 1 { payload.first().copied() } else { decode_int_as_u8(payload) }
 }
 
 fn decode_int(payload: &[u8]) -> Option<c_int> {
@@ -480,8 +447,7 @@ impl Messages {
         self.len = 0;
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid UDP run or cursor");
         let mut items = [None, None, None];
-        let slots = self.msgs.iter_mut().zip(&mut self.names).zip(&mut self.controls)
-            .zip(iovs).zip(&mut self.after);
+        let slots = self.msgs.iter_mut().zip(&mut self.names).zip(&mut self.controls).zip(iovs).zip(&mut self.after);
         for ((((msg, name), control), iov), after) in slots {
             if at.done(batch) {
                 break;
@@ -538,13 +504,7 @@ pub(crate) fn send(socket: &UdpSocket, v6: bool, batch: &Batch, at: At) -> io::R
 }
 
 #[cfg(target_os = "linux")]
-fn send_into(
-    socket: &UdpSocket,
-    v6: bool,
-    batch: &Batch,
-    at: At,
-    messages: &mut Messages,
-) -> io::Result<At> {
+fn send_into(socket: &UdpSocket, v6: bool, batch: &Batch, at: At, messages: &mut Messages) -> io::Result<At> {
     let mut iovs = [IoSlice::new(&[]); MESSAGES];
     messages.fill(batch, at, v6, true, &mut iovs)?;
     let mut mmsgs = [net::mmsghdr::ZERO; MESSAGES];
@@ -564,9 +524,9 @@ fn send_into(
         };
         let error = match sent {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "sendmmsg sent 0 datagrams")),
-            Ok(n) if n <= messages.len => return messages.after
-                .get(n - 1).copied()
-                .ok_or_else(|| io::Error::other("missing UDP send cursor")),
+            Ok(n) if n <= messages.len => {
+                return messages.after.get(n - 1).copied().ok_or_else(|| io::Error::other("missing UDP send cursor"))
+            }
             Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "sendmmsg exceeded message count")),
             Err(error) => io::Error::from_raw_os_error(i32::from(error.raw())),
         };
@@ -615,13 +575,7 @@ fn to_x(msg: &net::msghdr) -> MsghdrX {
 }
 
 #[cfg(target_os = "macos")]
-fn send_into(
-    socket: &UdpSocket,
-    v6: bool,
-    batch: &Batch,
-    at: At,
-    messages: &mut Messages,
-) -> io::Result<At> {
+fn send_into(socket: &UdpSocket, v6: bool, batch: &Batch, at: At, messages: &mut Messages) -> io::Result<At> {
     if !v6 && batch.heads.iter().skip(at.run).any(|it| matches!(it.local, Some(IpAddr::V4(_)))) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -654,8 +608,7 @@ fn send_into(
                 if n > messages.len {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "sendmsg_x exceeded message count"));
                 }
-                return messages.after.get(n - 1).copied()
-                    .ok_or_else(|| io::Error::other("missing UDP send cursor"));
+                return messages.after.get(n - 1).copied().ok_or_else(|| io::Error::other("missing UDP send cursor"));
             }
             0 => return Err(io::Error::new(io::ErrorKind::WriteZero, "sendmsg_x sent 0 datagrams")),
             _ => {
@@ -683,10 +636,12 @@ pub(crate) fn recv(socket: &UdpSocket, batch: &mut Batch, slots: Slots) -> io::R
     let mut messages = Messages::new();
     let got = {
         let mut iovs = [const { MaybeUninit::<IoSliceMut<'_>>::uninit() }; MESSAGES];
-        let spare = batch.bytes.spare_capacity_mut().get_mut(..most * size)
+        let spare = batch
+            .bytes
+            .spare_capacity_mut()
+            .get_mut(..most * size)
             .ok_or_else(|| io::Error::other("insufficient UDP receive capacity"))?;
-        let buffers = messages.msgs.iter_mut().zip(&mut messages.names)
-            .zip(&mut messages.controls).zip(&mut iovs);
+        let buffers = messages.msgs.iter_mut().zip(&mut messages.names).zip(&mut messages.controls).zip(&mut iovs);
         for ((((msg, name), control), slot), chunk) in buffers.zip(spare.chunks_exact_mut(size)) {
             let iov = slot.write(IoSliceMut::uninit(chunk));
             *msg = net::msghdr::ZERO;
@@ -759,7 +714,9 @@ fn recv_into(
             )
         };
         match got {
-            Ok(n) if n > most => return Err(io::Error::new(io::ErrorKind::InvalidData, "recvmmsg exceeded message count")),
+            Ok(n) if n > most => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "recvmmsg exceeded message count"))
+            }
             Ok(n) => {
                 for ((msg, result), mmsg) in msgs.iter_mut().zip(received.iter_mut()).zip(mmsgs.iter().take(n)) {
                     // The kernel's view of the header: its address and control lengths.
@@ -825,7 +782,9 @@ fn recv_into(
 
 #[cfg(test)]
 mod tests {
-    use super::{At, Batch, Control, Ecn, Fd, Options, Slots, SocketAddr, bind, c_int, c_uint, decode, io, net, recv, send};
+    use super::{
+        At, Batch, Control, Ecn, Fd, Options, Slots, SocketAddr, bind, c_int, c_uint, decode, io, net, recv, send,
+    };
 
     #[test]
     fn stream_and_datagram_sockets_are_close_on_exec() {
@@ -925,7 +884,8 @@ mod tests {
             assert!(!cmsg.is_null());
             (*cmsg).cmsg_level = net::IPPROTO_IPV6;
             (*cmsg).cmsg_type = net::IPV6_PKTINFO;
-            (*cmsg).cmsg_len = crate::ok(net::CMSG_LEN(crate::ok(c_uint::try_from(size_of::<net::in6_pktinfo>()))).try_into());
+            (*cmsg).cmsg_len =
+                crate::ok(net::CMSG_LEN(crate::ok(c_uint::try_from(size_of::<net::in6_pktinfo>()))).try_into());
         }
         let truncated = decode(&msg);
         assert_eq!(truncated.local, None);

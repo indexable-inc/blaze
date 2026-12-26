@@ -50,9 +50,7 @@ fn choose_takes_open_arms_evenly() -> Result<(), &'static str> {
 #[test]
 fn guarded_choices_return_an_option() -> Result<(), &'static str> {
     let mut rng = SplitMix64::new(0);
-    if rng.choose_from(&[(false, 0u8)]).is_some()
-        || rng.choose_from(&[(false, 0u8), (true, 1u8)]) != Some(1)
-    {
+    if rng.choose_from(&[(false, 0u8)]).is_some() || rng.choose_from(&[(false, 0u8), (true, 1u8)]) != Some(1) {
         return Err("expected only enabled values");
     }
     Ok(())

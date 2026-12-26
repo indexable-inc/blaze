@@ -156,10 +156,7 @@ impl fmt::Display for TimeError {
                 write!(f, "time: invalid nanosecond {nanosecond} (expected 0..1_000_000_000)")
             }
             TimeError::InvalidOffset { seconds } => {
-                write!(
-                    f,
-                    "time: invalid UTC offset {seconds}s (expected -{MAX_OFFSET_SECS}..={MAX_OFFSET_SECS})"
-                )
+                write!(f, "time: invalid UTC offset {seconds}s (expected -{MAX_OFFSET_SECS}..={MAX_OFFSET_SECS})")
             }
             TimeError::InvalidOffsetComponents { hours, minutes } => {
                 write!(f, "time: invalid UTC offset components ({hours}h, {minutes}m)")
@@ -168,10 +165,7 @@ impl fmt::Display for TimeError {
                 write!(f, "time: unexpected end of input at byte offset {offset}")
             }
             TimeError::ExpectedByte { offset, expected, found } => {
-                write!(
-                    f,
-                    "time: expected byte 0x{expected:02x} at byte offset {offset}, found 0x{found:02x}"
-                )
+                write!(f, "time: expected byte 0x{expected:02x} at byte offset {offset}, found 0x{found:02x}")
             }
             TimeError::ExpectedSeparator { offset, found } => {
                 write!(
@@ -183,10 +177,7 @@ impl fmt::Display for TimeError {
                 write!(f, "time: expected ASCII digit at byte offset {offset}")
             }
             TimeError::ExpectedOffset { offset } => {
-                write!(
-                    f,
-                    "time: expected UTC offset (`Z`, `z`, `+HH:MM`, or `-HH:MM`) at byte offset {offset}"
-                )
+                write!(f, "time: expected UTC offset (`Z`, `z`, `+HH:MM`, or `-HH:MM`) at byte offset {offset}")
             }
             TimeError::TooManyFractionalDigits { offset } => {
                 write!(f, "time: too many fractional digits at byte offset {offset}")
@@ -198,9 +189,7 @@ impl fmt::Display for TimeError {
             TimeError::UnknownUnit { offset } => {
                 write!(f, "time: unknown duration unit at byte offset {offset}")
             }
-            TimeError::DurationOverflow => {
-                f.write_str("time: duration exceeds core::time::Duration::MAX")
-            }
+            TimeError::DurationOverflow => f.write_str("time: duration exceeds core::time::Duration::MAX"),
         }
     }
 }
@@ -261,13 +250,7 @@ impl Date {
     #[must_use]
     pub const fn days_in_month(year: i32, month: u8) -> u8 {
         match month {
-            2 => {
-                if Self::is_leap_year(year) {
-                    29
-                } else {
-                    28
-                }
-            }
+            2 => if Self::is_leap_year(year) { 29 } else { 28 },
             // The odd ones have 31 up to July, and the even ones after it.
             1..=12 => 30 | ((month ^ (month >> 3)) & 1),
             _ => 0,
@@ -416,12 +399,7 @@ impl Time {
     pub const MIDNIGHT: Self = Self { hour: 0, minute: 0, second: 0, nanosecond: 0 };
 
     /// Construct a validated wall-clock time.
-    pub const fn new(
-        hour: u8,
-        minute: u8,
-        second: u8,
-        nanosecond: u32,
-    ) -> Result<Self, TimeError> {
+    pub const fn new(hour: u8, minute: u8, second: u8, nanosecond: u32) -> Result<Self, TimeError> {
         if hour >= 24 {
             return Err(TimeError::InvalidHour { hour });
         }
@@ -819,7 +797,8 @@ fn eight_places(text: [u8; 8]) -> (u32, usize) {
 #[cold]
 fn one_by_one(bytes: &[u8]) -> Result<(Date, u8, [u8; 3]), TimeError> {
     // A 0 past the end is taken by no field, and `refused` then says that the input ended.
-    let [y0, y1, y2, y3, dash, m0, m1, dash_too, d0, d1, sep, h0, h1, colon, n0, n1, colon_too, s0, s1] = padded::<19>(bytes);
+    let [y0, y1, y2, y3, dash, m0, m1, dash_too, d0, d1, sep, h0, h1, colon, n0, n1, colon_too, s0, s1] =
+        padded::<19>(bytes);
     let century = two_digits(bytes, 0, y0, y1)?;
     let year = i32::from(century) * 100 + i32::from(two_digits(bytes, 2, y2, y3)?);
     exactly(bytes, 4, b'-', dash)?;
@@ -1015,8 +994,7 @@ pub fn parse_duration(input: &str) -> Result<Duration, TimeError> {
             pos += 1;
         }
         let unit_slice = bytes.get(unit_start..pos).ok_or(TimeError::UnknownUnit { offset: unit_start })?;
-        let unit_str =
-            core::str::from_utf8(unit_slice).map_err(|_| TimeError::UnknownUnit { offset: unit_start })?;
+        let unit_str = core::str::from_utf8(unit_slice).map_err(|_| TimeError::UnknownUnit { offset: unit_start })?;
         let unit_nanos: u128 = match unit_str {
             "ns" => 1,
             "us" | "µs" | "μs" => 1_000,
@@ -1056,12 +1034,7 @@ pub fn parse_duration(input: &str) -> Result<Duration, TimeError> {
     Ok(Duration::new(secs, sub_nanos))
 }
 
-fn write_duration_part<W: fmt::Write>(
-    out: &mut W,
-    wrote_any: &mut bool,
-    value: u64,
-    unit: &str,
-) -> fmt::Result {
+fn write_duration_part<W: fmt::Write>(out: &mut W, wrote_any: &mut bool, value: u64, unit: &str) -> fmt::Result {
     if value == 0 {
         return Ok(());
     }
@@ -1153,7 +1126,10 @@ mod tests {
 
     #[test]
     fn a_fraction_of_every_length_is_read_and_written_again() {
-        for digits in ["", "9", "10", "866", "0040", "99999", "994491", "1000000", "12345678", "123456789", "000000001", "0000000000"] {
+        for digits in [
+            "", "9", "10", "866", "0040", "99999", "994491", "1000000", "12345678", "123456789", "000000001",
+            "0000000000",
+        ] {
             for tail in ["Z", "+04:00", "-23:59", "x"] {
                 let text = std::format!("2026-12-23T19:32:07.{digits}{tail}");
                 let got = DateTime::parse_rfc3339(&text);
@@ -1172,9 +1148,15 @@ mod tests {
                 }
             }
         }
-        assert_eq!(DateTime::parse_rfc3339("2026-12-23T19:32:07+04-00"), Err(TimeError::ExpectedByte { offset: 22, expected: b':', found: b'-' }));
+        assert_eq!(
+            DateTime::parse_rfc3339("2026-12-23T19:32:07+04-00"),
+            Err(TimeError::ExpectedByte { offset: 22, expected: b':', found: b'-' })
+        );
         assert_eq!(DateTime::parse_rfc3339("2026-12-23T19:32:07+04:0"), Err(TimeError::UnexpectedEnd { offset: 24 }));
-        assert_eq!(DateTime::parse_rfc3339("2026-12-23T19:32:07+04:00\0"), Err(TimeError::TrailingBytes { offset: 25 }));
+        assert_eq!(
+            DateTime::parse_rfc3339("2026-12-23T19:32:07+04:00\0"),
+            Err(TimeError::TrailingBytes { offset: 25 })
+        );
     }
 
     #[test]
@@ -1312,20 +1294,14 @@ mod tests {
         assert_eq!(dt_off.offset, UtcOffset::from_hm(-8, 0).expect("-08:00"));
         assert_eq!(
             dt_off.to_utc(),
-            Some(DateTime::utc(
-                Date::new(1996, 12, 20).expect("d"),
-                Time::new(0, 39, 57, 0).expect("t"),
-            ))
+            Some(DateTime::utc(Date::new(1996, 12, 20).expect("d"), Time::new(0, 39, 57, 0).expect("t"),))
         );
         assert_eq!(format_in!(h.alloc(), "{dt_off}").as_str(), "1996-12-19T16:39:57-08:00");
 
         let dt_space = DateTime::parse_rfc3339("2024-02-29 12:34:56.000000001+05:30").expect("space");
         assert_eq!(dt_space.time.nanosecond(), 1);
         assert_eq!(dt_space.offset, UtcOffset::from_hm(5, 30).expect("+05:30"));
-        assert_eq!(
-            format_in!(h.alloc(), "{dt_space}").as_str(),
-            "2024-02-29T12:34:56.000000001+05:30"
-        );
+        assert_eq!(format_in!(h.alloc(), "{dt_space}").as_str(), "2024-02-29T12:34:56.000000001+05:30");
 
         let dt_lower = DateTime::parse_rfc3339("1970-01-01t00:00:00z").expect("lowercase");
         assert_eq!(dt_lower.to_unix_secs(), 0);
@@ -1343,18 +1319,12 @@ mod tests {
             DateTime::parse_rfc3339("2024-01-01X00:00:00Z"),
             Err(TimeError::ExpectedSeparator { offset: 10, found: b'X' })
         );
-        assert_eq!(
-            DateTime::parse_rfc3339("2024-01-01T00:00:00.Z"),
-            Err(TimeError::ExpectedDigit { offset: 20 })
-        );
+        assert_eq!(DateTime::parse_rfc3339("2024-01-01T00:00:00.Z"), Err(TimeError::ExpectedDigit { offset: 20 }));
         assert_eq!(
             DateTime::parse_rfc3339("2024-01-01T00:00:00.1234567890Z"),
             Err(TimeError::TooManyFractionalDigits { offset: 29 })
         );
-        assert_eq!(
-            DateTime::parse_rfc3339("2024-01-01T00:00:00Zextra"),
-            Err(TimeError::TrailingBytes { offset: 20 })
-        );
+        assert_eq!(DateTime::parse_rfc3339("2024-01-01T00:00:00Zextra"), Err(TimeError::TrailingBytes { offset: 20 }));
     }
 
     #[test]
@@ -1377,10 +1347,7 @@ mod tests {
         assert_eq!(parse_duration(""), Err(TimeError::EmptyDuration));
         assert_eq!(parse_duration("   "), Err(TimeError::EmptyDuration));
         assert_eq!(parse_duration("10fortnights"), Err(TimeError::UnknownUnit { offset: 2 }));
-        assert_eq!(
-            parse_duration("99999999999999999999999999999999999999s"),
-            Err(TimeError::DurationOverflow)
-        );
+        assert_eq!(parse_duration("99999999999999999999999999999999999999s"), Err(TimeError::DurationOverflow));
         assert_eq!(parse_duration("18446744073709551616s"), Err(TimeError::DurationOverflow));
     }
 
@@ -1397,11 +1364,7 @@ mod tests {
             let minute = u8::try_from(tape.int_in(0..=59, "minute")).unwrap_or(0);
             let second = u8::try_from(tape.int_in(0..=59, "second")).unwrap_or(0);
             let has_nanos = tape.coin("has_nanos");
-            let nanosecond = if has_nanos {
-                u32::try_from(tape.below(1_000_000_000, "nanos")).unwrap_or(0)
-            } else {
-                0
-            };
+            let nanosecond = if has_nanos { u32::try_from(tape.below(1_000_000_000, "nanos")).unwrap_or(0) } else { 0 };
             let off_mins = i32::try_from(tape.int_in(-1439..=1439, "off_mins")).unwrap_or(0);
             let offset = UtcOffset::from_secs(off_mins * 60).expect("offset");
 
@@ -1443,8 +1406,8 @@ mod tests {
             let month = u8::try_from(tape.int_in(1..=12, "month")).unwrap_or(1);
             let max_day = Date::days_in_month(year, month);
             let day = u8::try_from(tape.int_in(1..=i64::from(max_day), "day")).unwrap_or(1);
-            let date = Date::new(year, month, day)
-                .map_err(|e| Broke::Oracle(format_in!(h.alloc(), "{e}").as_str().into()))?;
+            let date =
+                Date::new(year, month, day).map_err(|e| Broke::Oracle(format_in!(h.alloc(), "{e}").as_str().into()))?;
             let unix_days = date.to_unix_days_planted(plant);
             let round = Date::from_unix_days(unix_days);
             if round != Some(date) {

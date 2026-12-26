@@ -15,8 +15,7 @@ use std::{
 use parser::{Edition, LexedStr};
 
 /// Cycles per byte at the bound, by kernel (the speed-of-light doc derives each).
-const BOUNDS: [(&str, f64); 5] =
-    [("avx512vbmi", 2.0), ("avx2", 2.25), ("neon", 2.25), ("sse2", 2.6), ("scalar", 6.85)];
+const BOUNDS: [(&str, f64); 5] = [("avx512vbmi", 2.0), ("avx2", 2.25), ("neon", 2.25), ("sse2", 2.6), ("scalar", 6.85)];
 
 /// Cycles per byte `LexedStr::new_hashed` adds to the bound on every kernel: hashing each name
 /// for the interner (the speed-of-light doc's "Hashing names for the interner").
@@ -80,18 +79,13 @@ fn clock() -> f64 {
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn clock() -> f64 {
-    eprintln!(
-        "the clock chain is written for x86-64 and AArch64 only; this target has no cycle count"
-    );
+    eprintln!("the clock chain is written for x86-64 and AArch64 only; this target has no cycle count");
     std::process::exit(1);
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let reading = |e| format!("reading {}: {e}", dir.display());
-    let mut entries = std::fs::read_dir(dir)
-        .map_err(reading)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(reading)?;
+    let mut entries = std::fs::read_dir(dir).map_err(reading)?.collect::<Result<Vec<_>, _>>().map_err(reading)?;
     entries.sort_by_cached_key(|entry| entry.file_name());
     for entry in entries {
         let name = entry.file_name();
@@ -130,12 +124,7 @@ fn main() -> Result<(), String> {
 
     // The median of 11 warm passes over the corpus, in nanoseconds.
     let median = |lex: fn(Edition, &str) -> usize| {
-        let pass = || {
-            texts
-                .iter()
-                .map(|text| black_box(lex(Edition::CURRENT, black_box(text))))
-                .sum::<usize>()
-        };
+        let pass = || texts.iter().map(|text| black_box(lex(Edition::CURRENT, black_box(text)))).sum::<usize>();
         black_box(pass());
         let mut samples: Vec<f64> = (0..11)
             .map(|_| {
@@ -155,11 +144,8 @@ fn main() -> Result<(), String> {
     let hashed = median(|edition, text| LexedStr::new_hashed(edition, text).name_hashes().len());
 
     let kernel = LexedStr::KERNEL;
-    let bound = BOUNDS
-        .iter()
-        .find(|(name, _)| *name == kernel)
-        .ok_or_else(|| format!("no bound for kernel {kernel}"))?
-        .1;
+    let bound =
+        BOUNDS.iter().find(|(name, _)| *name == kernel).ok_or_else(|| format!("no bound for kernel {kernel}"))?.1;
     let ghz = clock();
     if !ghz.is_finite() || ghz <= 0.0 || plain == 0.0 || hashed == 0.0 {
         return Err("clock resolution too low to measure lexer throughput".into());

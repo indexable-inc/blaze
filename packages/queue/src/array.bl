@@ -14,12 +14,7 @@
 
 use alloc::alloc::Global;
 use core::alloc::{Allocator, Layout};
-use core::{
-    cell::UnsafeCell,
-    fmt,
-    mem::MaybeUninit,
-    ptr::NonNull,
-};
+use core::{cell::UnsafeCell, fmt, mem::MaybeUninit, ptr::NonNull};
 
 use blaze_own::{
     AllocFailure, Box,
@@ -114,13 +109,7 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
         // the increment and rounding up to a power of two fit in usize.
         let buffer = Self::slots(cap, alloc)?;
         let one_lap = (cap + 1).next_power_of_two();
-        Ok(ArrayQueue {
-            head: Cursor::new(),
-            tail: Cursor::new(),
-            buffer,
-            cap,
-            one_lap,
-        })
+        Ok(ArrayQueue { head: Cursor::new(), tail: Cursor::new(), buffer, cap, one_lap })
     }
 
     /// `cap` slots each at its first turn: zero bytes, from `alloc`'s zeroed allocation.
@@ -140,10 +129,7 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
             // SAFETY: the fresh array is aligned for Slot<T> even for over-aligned
             // ZSTs. Each index below cap is initialized once before publication.
             unsafe {
-                first.add(at).write(Slot {
-                    stamp: AtomicUsize::new(0),
-                    value: UnsafeCell::new(MaybeUninit::uninit()),
-                });
+                first.add(at).write(Slot { stamp: AtomicUsize::new(0), value: UnsafeCell::new(MaybeUninit::uninit()) });
             }
         }
         // SAFETY: the block is `alloc`'s, for `Layout::array::<Slot<T>>(cap)`, which is the
@@ -166,8 +152,7 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
             let tail = self.tail.index.load(Ordering::Relaxed);
             let index = tail & (self.one_lap - 1);
             let lap = tail & !(self.one_lap - 1);
-            let next =
-                if index + 1 < self.cap { tail + 1 } else { lap.wrapping_add(self.one_lap) };
+            let next = if index + 1 < self.cap { tail + 1 } else { lap.wrapping_add(self.one_lap) };
             let Some(slot) = self.buffer.get(index) else { return Err(value) };
             let stamp = slot.turn(index, Ordering::Acquire);
             if tail == stamp {
@@ -175,12 +160,7 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
                 if next == 0 && !pin.try_close() {
                     continue;
                 }
-                match self.tail.index.compare_exchange_weak(
-                    tail,
-                    next,
-                    Ordering::SeqCst,
-                    Ordering::Relaxed,
-                ) {
+                match self.tail.index.compare_exchange_weak(tail, next, Ordering::SeqCst, Ordering::Relaxed) {
                     Ok(_) => {
                         let at = slot.value.get();
                         sync::wrote(at);
@@ -188,11 +168,8 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
                         // stamp or the previous pop's release. Only this push writes
                         // through the cell before publishing the initialized value.
                         unsafe { at.write(MaybeUninit::new(value)) };
-                        let publish = if plant.has(QueuePlant::RelaxedPublish) {
-                            Ordering::Relaxed
-                        } else {
-                            Ordering::Release
-                        };
+                        let publish =
+                            if plant.has(QueuePlant::RelaxedPublish) { Ordering::Relaxed } else { Ordering::Release };
                         slot.set_turn(index, tail + 1, publish);
                         return Ok(());
                     }
@@ -220,8 +197,7 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
                 // Another push or pop is mid-way through the slot.
                 drop(pin);
                 SpinWait::until("a slot of an ArrayQueue another thread is writing", || {
-                    slot.turn(index, Ordering::Acquire) != stamp
-                        || self.tail.index.load(Ordering::Relaxed) != tail
+                    slot.turn(index, Ordering::Acquire) != stamp || self.tail.index.load(Ordering::Relaxed) != tail
                 });
             }
         }
@@ -237,18 +213,12 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
             let slot = self.buffer.get(index)?;
             let stamp = slot.turn(index, Ordering::Acquire);
             if head + 1 == stamp {
-                let next =
-                    if index + 1 < self.cap { head + 1 } else { lap.wrapping_add(self.one_lap) };
+                let next = if index + 1 < self.cap { head + 1 } else { lap.wrapping_add(self.one_lap) };
                 // Drain stale stamp observations before repeating a head value.
                 if next == 0 && !pin.try_close() {
                     continue;
                 }
-                match self.head.index.compare_exchange_weak(
-                    head,
-                    next,
-                    Ordering::SeqCst,
-                    Ordering::Relaxed,
-                ) {
+                match self.head.index.compare_exchange_weak(head, next, Ordering::SeqCst, Ordering::Relaxed) {
                     Ok(_) => {
                         let at = slot.value.get();
                         sync::read(at);
@@ -282,8 +252,7 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
             } else {
                 drop(pin);
                 SpinWait::until("a slot of an ArrayQueue another thread is writing", || {
-                    slot.turn(index, Ordering::Acquire) != stamp
-                        || self.head.index.load(Ordering::Relaxed) != head
+                    slot.turn(index, Ordering::Acquire) != stamp || self.head.index.load(Ordering::Relaxed) != head
                 });
             }
         }

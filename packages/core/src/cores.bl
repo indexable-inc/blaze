@@ -123,19 +123,13 @@ impl Cores {
         let eco_budget = || split(env.perf_cores.unwrap_or(env.total_cores), 2);
         let (budget, qos, nice) = match (mode, setting) {
             (PowerMode::Max, Setting::Exactly(n)) => (n, QosPolicy::Full, None),
-            (PowerMode::Max, _) | (PowerMode::Auto, Setting::All) => {
-                (env.total_cores, QosPolicy::Full, None)
-            }
+            (PowerMode::Max, _) | (PowerMode::Auto, Setting::All) => (env.total_cores, QosPolicy::Full, None),
             (PowerMode::Eco, _) => (eco_budget(), QosPolicy::Utility, Some(NICE)),
             (PowerMode::Auto, Setting::Exactly(n)) => (n, QosPolicy::Default, Some(NICE)),
-            (PowerMode::Auto, Setting::Default)
-                if env.is_macos && env.power_source == PowerSource::Battery =>
-            {
+            (PowerMode::Auto, Setting::Default) if env.is_macos && env.power_source == PowerSource::Battery => {
                 (eco_budget(), QosPolicy::Utility, Some(NICE))
             }
-            (PowerMode::Auto, Setting::Default) if env.is_headless_or_ci => {
-                (env.total_cores, QosPolicy::Full, None)
-            }
+            (PowerMode::Auto, Setting::Default) if env.is_headless_or_ci => (env.total_cores, QosPolicy::Full, None),
             (PowerMode::Auto, Setting::Default) => {
                 let total = env.total_cores.get();
                 let reserve = RESERVED.min(total / 8);
@@ -177,13 +171,9 @@ impl Cores {
 impl fmt::Display for Cores {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.setting {
-            Setting::Default => {
-                write!(f, "{VAR} unset: {} of {} cores", self.budget, self.machine)?
-            }
+            Setting::Default => write!(f, "{VAR} unset: {} of {} cores", self.budget, self.machine)?,
             Setting::All => write!(f, "{VAR}=all: all {} cores", self.machine)?,
-            Setting::Exactly(n) => {
-                write!(f, "{VAR}={n}: {} of {} cores", self.budget, self.machine)?
-            }
+            Setting::Exactly(n) => write!(f, "{VAR}={n}: {} of {} cores", self.budget, self.machine)?,
         }
         match self.lowered() {
             true => f.write_str(" at background priority"),
@@ -276,14 +266,8 @@ pub fn machine() -> Result<NonZero<usize>, CoresError> {
 }
 
 /// Reads the host facts used by the power policy.
-pub fn detect_host_environment(
-    total_cores: NonZero<usize>,
-    is_ci: bool,
-    has_display: bool,
-) -> HostEnvironment {
-    let perf_cores = blaze_sys::power::performance_cores()
-        .and_then(|n| usize::try_from(n).ok())
-        .and_then(NonZero::new);
+pub fn detect_host_environment(total_cores: NonZero<usize>, is_ci: bool, has_display: bool) -> HostEnvironment {
+    let perf_cores = blaze_sys::power::performance_cores().and_then(|n| usize::try_from(n).ok()).and_then(NonZero::new);
     let power_source = blaze_sys::power::power_source();
     HostEnvironment {
         total_cores,
@@ -308,9 +292,7 @@ pub fn get() -> Result<Cores, CoresError> {
                   sized by it before anything could pass it there"
     )]
     static CORES: std::sync::OnceLock<Result<Cores, CoresError>> = std::sync::OnceLock::new();
-    CORES
-        .get_or_init(|| machine().and_then(|machine| of(std::env::var_os(VAR).as_deref(), machine)))
-        .clone() // clone: an error's text at most, once per site
+    CORES.get_or_init(|| machine().and_then(|machine| of(std::env::var_os(VAR).as_deref(), machine))).clone() // clone: an error's text at most, once per site
 }
 
 /// Why the process's priority was not lowered: the call, and what the OS said.
@@ -350,8 +332,7 @@ pub fn apply_power_plan(plan: &PowerPlan) -> Result<(), PriorityError> {
             QosPolicy::Default => Qos::Default,
             QosPolicy::Utility => Qos::Utility,
         };
-        set_this_thread(class, 0)
-            .map_err(|error| PriorityError { call: error.call, why: error.into() })?;
+        set_this_thread(class, 0).map_err(|error| PriorityError { call: error.call, why: error.into() })?;
     }
     Ok(())
 }
@@ -417,10 +398,7 @@ fn nice_at_least(_nice: i32) -> Result<(), PriorityError> {
     Err(PriorityError {
         call: "lowering the process's priority",
         // alloc: error path, once
-        why: std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!("not done on {}", std::env::consts::OS),
-        ),
+        why: std::io::Error::new(std::io::ErrorKind::Unsupported, format!("not done on {}", std::env::consts::OS)),
     })
 }
 
@@ -429,8 +407,8 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::{
-        Cores, CoresError, HostEnvironment, NESTED, NICE, NonZero, PowerMode, PowerPlan, PowerSource,
-        QosPolicy, Setting, default_budget, of, parse, split,
+        Cores, CoresError, HostEnvironment, NESTED, NICE, NonZero, PowerMode, PowerPlan, PowerSource, QosPolicy,
+        Setting, default_budget, of, parse, split,
     };
 
     fn n(it: usize) -> NonZero<usize> {
@@ -503,10 +481,7 @@ mod tests {
                 is_headless_or_ci: false,
                 is_macos: false,
             };
-            assert_eq!(
-                Cores::resolve_power(PowerMode::Auto, env, Setting::Default).budget,
-                n(auto)
-            );
+            assert_eq!(Cores::resolve_power(PowerMode::Auto, env, Setting::Default).budget, n(auto));
             assert_eq!(Cores::resolve_power(PowerMode::Eco, env, Setting::Default).budget, n(eco));
         }
     }
@@ -518,20 +493,12 @@ mod tests {
         assert_eq!(parse(Some(OsStr::new("all"))), Ok(Setting::All));
         assert_eq!(parse(Some(OsStr::new("1"))), Ok(Setting::Exactly(n(1))));
         assert_eq!(parse(Some(OsStr::new("64"))), Ok(Setting::Exactly(n(64))));
-        for bad in
-            ["0", "-1", "+4", " 4", "4 ", "ALL", "All", "half", "1.5", "99999999999999999999999"]
-        {
-            assert_eq!(
-                parse(Some(OsStr::new(bad))),
-                Err(CoresError::Invalid { value: bad.to_owned() }),
-                "{bad:?}"
-            );
+        for bad in ["0", "-1", "+4", " 4", "4 ", "ALL", "All", "half", "1.5", "99999999999999999999999"] {
+            assert_eq!(parse(Some(OsStr::new(bad))), Err(CoresError::Invalid { value: bad.to_owned() }), "{bad:?}");
         }
         let said = parse(Some(OsStr::new("lots"))).unwrap_err().to_string();
         assert!(
-            said.contains("BLAZE_CORES=\"lots\"")
-                && said.contains("`all`")
-                && said.contains("whole number"),
+            said.contains("BLAZE_CORES=\"lots\"") && said.contains("`all`") && said.contains("whole number"),
             "{said}"
         );
     }
@@ -559,10 +526,7 @@ mod tests {
         assert!(daemon.agrees(&crate::ok(of(None, n(18)))));
         assert!(daemon.agrees(&crate::ok(of(Some("16".as_ref()), n(18)))));
         assert!(!daemon.agrees(&crate::ok(of(Some("all".as_ref()), n(18)))));
-        assert_eq!(
-            of(Some("x".as_ref()), n(18)),
-            Err(CoresError::Invalid { value: "x".to_owned() })
-        );
+        assert_eq!(of(Some("x".as_ref()), n(18)), Err(CoresError::Invalid { value: "x".to_owned() }));
         // `all` on a machine the default would also give every core still differs: priority.
         let all = Cores::resolve(Setting::All, n(18));
         assert!(!all.agrees(&crate::ok(of(Some("18".as_ref()), n(18)))));

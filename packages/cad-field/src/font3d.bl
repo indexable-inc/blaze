@@ -74,13 +74,7 @@ const G_G: &[Stroke] = &[
 ];
 const G_H: &[Stroke] = &[([0, 0], [0, 14]), ([10, 0], [10, 14]), ([0, 7], [10, 7])];
 const G_I: &[Stroke] = &[([2, 14], [8, 14]), ([5, 0], [5, 14]), ([2, 0], [8, 0])];
-const G_J: &[Stroke] = &[
-    ([2, 14], [10, 14]),
-    ([7, 14], [7, 3]),
-    ([7, 3], [4, 0]),
-    ([4, 0], [2, 0]),
-    ([2, 0], [0, 2]),
-];
+const G_J: &[Stroke] = &[([2, 14], [10, 14]), ([7, 14], [7, 3]), ([7, 3], [4, 0]), ([4, 0], [2, 0]), ([2, 0], [0, 2])];
 const G_K: &[Stroke] = &[([0, 0], [0, 14]), ([10, 14], [0, 6]), ([3, 8], [10, 0])];
 const G_L: &[Stroke] = &[([0, 14], [0, 0]), ([0, 0], [10, 0])];
 const G_M: &[Stroke] = &[([0, 0], [0, 14]), ([0, 14], [5, 6]), ([5, 6], [10, 14]), ([10, 14], [10, 0])];
@@ -137,13 +131,7 @@ const G_S: &[Stroke] = &[
     ([2, 0], [0, 2]),
 ];
 const G_T: &[Stroke] = &[([0, 14], [10, 14]), ([5, 0], [5, 14])];
-const G_U: &[Stroke] = &[
-    ([0, 14], [0, 3]),
-    ([0, 3], [3, 0]),
-    ([3, 0], [7, 0]),
-    ([7, 0], [10, 3]),
-    ([10, 3], [10, 14]),
-];
+const G_U: &[Stroke] = &[([0, 14], [0, 3]), ([0, 3], [3, 0]), ([3, 0], [7, 0]), ([7, 0], [10, 3]), ([10, 3], [10, 14])];
 const G_V: &[Stroke] = &[([0, 14], [5, 0]), ([5, 0], [10, 14])];
 const G_W: &[Stroke] = &[([0, 14], [2, 0]), ([2, 0], [5, 7]), ([5, 7], [8, 0]), ([8, 0], [10, 14])];
 const G_X: &[Stroke] = &[([0, 14], [10, 0]), ([0, 0], [10, 14])];
@@ -276,11 +264,7 @@ const G_AMP: &[Stroke] = &[
 ];
 
 fn glyph_strokes(ch: char) -> Option<&'static [Stroke]> {
-    let c = if ch.is_ascii_lowercase() {
-        ch.to_ascii_uppercase()
-    } else {
-        ch
-    };
+    let c = if ch.is_ascii_lowercase() { ch.to_ascii_uppercase() } else { ch };
     match c {
         ' ' => Some(&[]),
         'A' => Some(G_A),
@@ -371,11 +355,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         positive(kind, o.name, "height", o.height)?;
         positive(kind, o.name, "depth", o.depth)?;
         if !(o.letter_spacing >= 0.0 && o.letter_spacing.is_finite() && o.letter_spacing <= 10.0) {
-            return Err(bad(
-                "letter_spacing",
-                Value::Ratio(o.letter_spacing),
-                "a finite ratio in [0, 10]",
-            ));
+            return Err(bad("letter_spacing", Value::Ratio(o.letter_spacing), "a finite ratio in [0, 10]"));
         }
 
         let stroke_len = o.stroke.unwrap_or_else(|| Length::m(o.height.as_m() * 0.14));
@@ -395,8 +375,12 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                     "ASCII A-Z, a-z, 0-9, space, or punctuation -_.,:/+=#()!?*%'&",
                 ));
             };
-            char_count = char_count.checked_add(1).ok_or_else(|| bad("text", Value::Count(u64::from(char_count) + 1), "at most u32::MAX glyphs"))?;
-            stroke_count = stroke_count.checked_add(strokes.len()).ok_or_else(|| bad("text", Value::Count(u64::MAX), "addressable stroke count"))?;
+            char_count = char_count
+                .checked_add(1)
+                .ok_or_else(|| bad("text", Value::Count(u64::from(char_count) + 1), "at most u32::MAX glyphs"))?;
+            stroke_count = stroke_count
+                .checked_add(strokes.len())
+                .ok_or_else(|| bad("text", Value::Count(u64::MAX), "addressable stroke count"))?;
         }
         if stroke_count == 0 {
             return Err(bad("text", Value::Count(0), "at least one non-space glyph"));
@@ -405,11 +389,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             return Err(bad("text", Value::Count(u64::MAX), "at most u64::MAX strokes"));
         };
         if stroke_u64 > u64::from(self.limits().most_copies) {
-            return Err(bad(
-                "text",
-                Value::Count(stroke_u64),
-                "total glyph strokes within Limits::most_copies",
-            ));
+            return Err(bad("text", Value::Count(stroke_u64), "total glyph strokes within Limits::most_copies"));
         }
 
         // Scale so stroke centerlines + half-stroke fit cleanly inside `o.height`.
@@ -419,11 +399,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let unit = inner_h / GLYPH_H;
         let glyph_w_m = GLYPH_W * unit;
         let advance_m = glyph_w_m * (1.0 + o.letter_spacing);
-        let total_w_m = if char_count > 0 {
-            f64::from(char_count - 1) * advance_m + glyph_w_m + s_m
-        } else {
-            0.0
-        };
+        let total_w_m = if char_count > 0 { f64::from(char_count - 1) * advance_m + glyph_w_m + s_m } else { 0.0 };
 
         let x_offset = if o.center { -0.5 * total_w_m + 0.5 * s_m } else { 0.5 * s_m };
         let y_offset = if o.center { -0.5 * inner_h } else { 0.5 * s_m };
@@ -449,24 +425,20 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 let mx = 0.5 * (x0 + x1);
                 let my = 0.5 * (y0 + y1);
                 if ![mx, my, seg_len + s_m].iter().all(|x| crate::placement::fits_grid(*x * 1e9)) {
-                    return Err(bad("text", Value::Count(u64::from(char_count)), "glyph coordinates and widths within the nanometre grid"));
+                    return Err(bad(
+                        "text",
+                        Value::Count(u64::from(char_count)),
+                        "glyph coordinates and widths within the nanometre grid",
+                    ));
                 }
 
                 let piece = if seg_len <= 1e-9 {
-                    let cyl = self.cylinder(CylinderOpts {
-                        radius: stroke_r,
-                        height: o.depth,
-                        name: None,
-                    })?;
+                    let cyl = self.cylinder(CylinderOpts { radius: stroke_r, height: o.depth, name: None })?;
                     self.place(cyl, Placement::shift(Length::m(mx), Length::m(my), Length::ZERO))?
                 } else {
                     let total_seg_w = Length::m(seg_len + s_m);
                     let prof = self.profile(ProfileOpts {
-                        profile: Profile::RoundedRect {
-                            width: total_seg_w,
-                            height: stroke_len,
-                            radius: stroke_r,
-                        },
+                        profile: Profile::RoundedRect { width: total_seg_w, height: stroke_len, radius: stroke_r },
                         name: None,
                     })?;
                     let bar = self.extrude(prof, ExtrudeOpts { height: o.depth, name: None })?;

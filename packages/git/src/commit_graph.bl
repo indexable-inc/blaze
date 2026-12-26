@@ -99,7 +99,8 @@ impl<'b> CommitGraphLayer<'b> {
         }
         let end = bytes.len() - 20;
         let sentinel = table_end - 12;
-        if be32(bytes, sentinel)? != 0 || be64(bytes, sentinel + 4)? != crate::offset(end)
+        if be32(bytes, sentinel)? != 0
+            || be64(bytes, sentinel + 4)? != crate::offset(end)
             || be64(bytes, 12)? != crate::offset(table_end)
         {
             return Err(err(sentinel, ErrorKind::Malformed));
@@ -139,9 +140,7 @@ impl<'b> CommitGraphLayer<'b> {
             }
         }
         ids.sort_unstable();
-        if ids.windows(2).any(|pair| pair.first() == pair.last())
-            || base_hashes.1 != usize::from(bases) * 20
-        {
+        if ids.windows(2).any(|pair| pair.first() == pair.last()) || base_hashes.1 != usize::from(bases) * 20 {
             return Err(err(7, ErrorKind::Malformed));
         }
 
@@ -161,8 +160,10 @@ impl<'b> CommitGraphLayer<'b> {
             last = c;
         }
         let count = last;
-        if u64::from(count) * 20 != crate::offset(oidl_len) || u64::from(count) * 36 != crate::offset(cdat_len)
-            || base_offset > PARENT_NONE || count > PARENT_NONE - base_offset
+        if u64::from(count) * 20 != crate::offset(oidl_len)
+            || u64::from(count) * 36 != crate::offset(cdat_len)
+            || base_offset > PARENT_NONE
+            || count > PARENT_NONE - base_offset
         {
             return Err(err(cdat_off, ErrorKind::Malformed));
         }
@@ -240,8 +241,14 @@ impl<'b> CommitGraphLayer<'b> {
         Ok(CommitGraphLayer {
             bytes,
             layout: LayerLayout {
-                oidf_off, oidl_off, cdat_off, edge_off: edge, base_hashes,
-                needs_cycle_walk, count, base_offset,
+                oidf_off,
+                oidl_off,
+                cdat_off,
+                edge_off: edge,
+                base_hashes,
+                needs_cycle_walk,
+                count,
+                base_offset,
             },
         })
     }
@@ -328,7 +335,9 @@ impl<'b> CommitGraphLayer<'b> {
     pub fn find_local(&self, oid: &Oid) -> Option<u32> {
         let first = usize::from(*oid.0.first()?);
         let bucket = self.layout.oidf_off + first * 4;
-        let mut lo = if first == 0 { 0 } else {
+        let mut lo = if first == 0 {
+            0
+        } else {
             let Ok(value) = be32(self.bytes, bucket - 4) else { return None };
             value
         };
@@ -415,8 +424,7 @@ pub(crate) struct OwnedCommitGraph<'a> {
 }
 
 impl<'a> OwnedCommitGraph<'a> {
-    pub(crate) fn parse(raw: Scratch<'a, Scratch<'a, u8>>) -> Result<Self, GitError>
-    using alloc: Alloc<'a> {
+    pub(crate) fn parse(raw: Scratch<'a, Scratch<'a, u8>>) -> Result<Self, GitError> using alloc: Alloc<'a> {
         if raw.len() > MAX_LAYERS {
             return Err(err(7, ErrorKind::Malformed));
         }
@@ -485,9 +493,7 @@ impl<'b, 'a> CommitGraph<'b, 'a> {
                     }
                 }
                 layer.validate_ancestry()?;
-                total = total
-                    .checked_add(layer.len())
-                    .ok_or_else(|| err(0, ErrorKind::Malformed))?;
+                total = total.checked_add(layer.len()).ok_or_else(|| err(0, ErrorKind::Malformed))?;
                 layers.0.push(layer);
             }
             Ok(CommitGraph { layers, total })
@@ -534,9 +540,8 @@ impl<'b, 'a> CommitGraph<'b, 'a> {
     }
 
     /// Append parent global graph positions for commit at `(layer_idx, commit)` into `out`.
-    pub fn parents_into(&self, layer_idx: usize, commit: &GraphCommit, out: &mut Vec<u32>)
-        -> Result<(), GitError> using alloc: Alloc<'_>
-    {
+    pub fn parents_into(&self, layer_idx: usize, commit: &GraphCommit, out: &mut Vec<u32>) -> Result<(), GitError>
+    using alloc: Alloc<'_> {
         let layer = self.layers.0.get(layer_idx).ok_or_else(|| err(layer_idx, ErrorKind::Malformed))?;
         let start = out.len();
         let mut result = Ok(());
@@ -554,9 +559,7 @@ impl<'b, 'a> CommitGraph<'b, 'a> {
 }
 
 /// Parse `.git/objects/info/commit-graphs/commit-graph-chain` into ordered layer hashes.
-pub fn parse_graph_chain<'a>(bytes: &[u8]) -> Result<Guarded<'a, Vec<Oid>>, GitError>
-    using alloc: Alloc<'a>
-{
+pub fn parse_graph_chain<'a>(bytes: &[u8]) -> Result<Guarded<'a, Vec<Oid>>, GitError> using alloc: Alloc<'a> {
     if bytes.is_empty() || bytes.len() > MAX_LAYERS * 42 {
         return Err(err(0, ErrorKind::Malformed));
     }

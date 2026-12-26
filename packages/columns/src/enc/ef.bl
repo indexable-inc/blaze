@@ -315,13 +315,13 @@ pub(crate) fn samples<E>(
 /// as well, so an adjacent read needs no second sample or word reload.
 #[inline(always)]
 pub(crate) fn select_from(
-    rank: usize, hints: &[u8], words: usize, bits_of: impl Fn(usize) -> u64,
+    rank: usize,
+    hints: &[u8],
+    words: usize,
+    bits_of: impl Fn(usize) -> u64,
 ) -> Option<(usize, u64)> {
-    let (start, mut rest) = if hints.is_empty() {
-        (0, rank)
-    } else {
-        (idx(u32_at(hints, 4 * (rank / QUANTUM))?), rank % QUANTUM)
-    };
+    let (start, mut rest) =
+        if hints.is_empty() { (0, rank) } else { (idx(u32_at(hints, 4 * (rank / QUANTUM))?), rank % QUANTUM) };
     let mut keep = from_place(start);
     for w in start / 64..words {
         let bits = bits_of(w) & keep;
@@ -340,7 +340,8 @@ pub(crate) fn select_from(
 /// the supplied allocation context; refused with nothing written past what a refusal names. The bytes
 /// written. Equal ids and universe give equal bytes. A caller with an iterator collects it
 /// into a slice first: the low bits are packed by index.
-pub fn encode_sorted_ids(ids: &[u64], universe: u64, out: &mut Vec<u8>) -> Result<usize, BuildError> using alloc: Alloc<'_> {
+pub fn encode_sorted_ids(ids: &[u64], universe: u64, out: &mut Vec<u8>) -> Result<usize, BuildError>
+using alloc: Alloc<'_> {
     let n = ids.len();
     if n > MOST_IDS {
         return Err(BuildError::Enc(EncError::TooLong { what: "a sorted id list", len: n }));
@@ -533,13 +534,18 @@ impl<'a> SortedIds<'a> {
                 (Bit::Zero, self.zero_hints, layout.zero_hints, layout.zeros_at),
             ] {
                 let mut seen = 0;
-                samples(|w| self.word(w), self.upper_bits, bit, |rank, position| {
-                    if u32_at(stored, 4 * rank).map(idx) != Some(position) {
-                        return Err(corrupt(HINT, at + 4 * rank));
-                    }
-                    seen += 1;
-                    Ok(())
-                })?;
+                samples(
+                    |w| self.word(w),
+                    self.upper_bits,
+                    bit,
+                    |rank, position| {
+                        if u32_at(stored, 4 * rank).map(idx) != Some(position) {
+                            return Err(corrupt(HINT, at + 4 * rank));
+                        }
+                        seen += 1;
+                        Ok(())
+                    },
+                )?;
                 if seen != count {
                     return Err(corrupt(HINT, at + 4 * seen));
                 }
@@ -775,7 +781,9 @@ mod tests {
     }
 
     fn encode<'a>(
-        ids: &[u64], universe: u64, alloc: Alloc<'a>,
+        ids: &[u64],
+        universe: u64,
+        alloc: Alloc<'a>,
     ) -> Result<LinearGuard<Vec<u8>, impl FnOnce(Vec<u8>)>, Broke> {
         let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
         with alloc = alloc { encode_sorted_ids(ids, universe, &mut out) }
@@ -883,7 +891,8 @@ mod tests {
             }
         }
         let other_bytes = encode(other, universe, alloc)?;
-        let other_view = SortedIds::open(&other_bytes).map_err(|e| oracle(format!("open refused the other list: {e}")))?;
+        let other_view =
+            SortedIds::open(&other_bytes).map_err(|e| oracle(format!("open refused the other list: {e}")))?;
         let want: alloc::vec::Vec<u64> = ids.iter().copied().filter(|id| other.binary_search(id).is_ok()).collect();
         let got: alloc::vec::Vec<u64> = view.intersection(&other_view).collect();
         if got != want {
@@ -936,8 +945,14 @@ mod tests {
             with alloc = alloc { encode_sorted_ids(&[5, 4], 10, &mut out) },
             Err(BuildError::NotIncreasing { index: 1, previous: 5, id: 4 })
         );
-        assert_eq!(with alloc = alloc { encode_sorted_ids(&[0, 10], 10, &mut out) }, Err(BuildError::NotBelow { index: 1, id: 10, universe: 10 }));
-        assert_eq!(with alloc = alloc { encode_sorted_ids(&[0], 0, &mut out) }, Err(BuildError::NotBelow { index: 0, id: 0, universe: 0 }));
+        assert_eq!(
+            with alloc = alloc { encode_sorted_ids(&[0, 10], 10, &mut out) },
+            Err(BuildError::NotBelow { index: 1, id: 10, universe: 10 })
+        );
+        assert_eq!(
+            with alloc = alloc { encode_sorted_ids(&[0], 0, &mut out) },
+            Err(BuildError::NotBelow { index: 0, id: 0, universe: 0 })
+        );
         assert!(out.is_empty(), "a refused list wrote {} bytes", out.len());
     }
 
@@ -969,7 +984,12 @@ mod tests {
         assert_eq!(with(&|b| b[1] ^= 1), WIDTH);
         // 1,001 ids in the header: the same width, another length.
         assert_eq!(with(&|b| b[2] = b[2].wrapping_add(1)), LENGTH);
-        assert_eq!(with(&|b| { let _ = b.pop(); }), LENGTH);
+        assert_eq!(
+            with(&|b| {
+                let _ = b.pop();
+            }),
+            LENGTH
+        );
         assert_eq!(with(&|b| b.push(0)), LENGTH);
         assert_eq!(with(&|b| *b.last_mut().unwrap_or_else(|| panic!("empty")) = 1), PADDING);
         // Id 0's one is bit 0 of the upper bits.
@@ -988,9 +1008,10 @@ mod tests {
         // Pin the original kind-4 wire independently of the shared selector.
         // At indices 0, 256, 512, 768 the high parts are 0, 9, 18, 27.
         // Bucket zero holds indices 0 through 27, so its terminator is at bit 28.
-        assert_eq!(&good[HEADER + upper_bytes..low_at], &[
-            0, 0, 0, 0, 9, 1, 0, 0, 18, 2, 0, 0, 27, 3, 0, 0, 28, 0, 0, 0,
-        ]);
+        assert_eq!(
+            &good[HEADER + upper_bytes..low_at],
+            &[0, 0, 0, 0, 9, 1, 0, 0, 18, 2, 0, 0, 27, 3, 0, 0, 28, 0, 0, 0,]
+        );
         assert_eq!(with(&|b| b[HEADER + upper_bytes] ^= 1), HINT);
     }
 

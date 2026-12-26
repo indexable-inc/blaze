@@ -60,9 +60,7 @@ fn node(left: &Hash, right: &Hash) -> Hash {
 fn bounds(key: &Hash, depth: u16) -> (Hash, Hash) {
     let (mut low, mut high) = (*key, *key);
     let (byte, rest) = (usize::from(depth / 8), depth % 8);
-    if let (Some([lo, lo_tail @ ..]), Some([hi, hi_tail @ ..])) =
-        (low.get_mut(byte..), high.get_mut(byte..))
-    {
+    if let (Some([lo, lo_tail @ ..]), Some([hi, hi_tail @ ..])) = (low.get_mut(byte..), high.get_mut(byte..)) {
         let after = 0xffu8 >> rest;
         *lo &= !after;
         *hi |= after;
@@ -124,10 +122,7 @@ impl<A: Allocator + Clone> Keyed<A> {
         made.hashed = 64 * made.entries.len().widen_to::<u64>();
         // alloc: once per set made whole, its leaves in key order
         BrandedAlloc::scope(alloc, |cx| {
-            let mut leaves = LinearGuard::new(
-                BrandedVec::with_capacity_in(cx, made.entries.len()),
-                |v| v.free(cx),
-            );
+            let mut leaves = LinearGuard::new(BrandedVec::with_capacity_in(cx, made.entries.len()), |v| v.free(cx));
             for (key, it) in made.entries.iter() {
                 leaves.push(cx, (*key, it.1));
             }
@@ -464,10 +459,14 @@ mod tests {
             let (key, _) = entry(7);
             assert!(kept.set(key, [2; 32]));
             cost[slot] = kept.hashed() - before;
-            assert_eq!(kept.root(), whole((0..count).map(entry).map(|it| match it.0 == key {
-                true => (key, [2; 32]),
-                false => it,
-            })).root());
+            assert_eq!(
+                kept.root(),
+                whole((0..count).map(entry).map(|it| match it.0 == key {
+                    true => (key, [2; 32]),
+                    false => it,
+                }))
+                .root()
+            );
         }
         assert!(cost[0] <= 64 * 40 && cost[1] <= 64 * 40, "{cost:?}: a leaf and a node a shared bit");
     }

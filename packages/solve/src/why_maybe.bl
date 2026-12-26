@@ -205,7 +205,10 @@ impl<'a> MaybeLog<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> MaybeLog<'a> {
         MaybeLog {
             index: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            columns: guard(MaybeColumns { rows: SmallVec::new(), cands: SmallVec::new(), notes: SmallVec::new() }, alloc),
+            columns: guard(
+                MaybeColumns { rows: SmallVec::new(), cands: SmallVec::new(), notes: SmallVec::new() },
+                alloc,
+            ),
         }
     }
 
@@ -233,7 +236,9 @@ impl<'a> MaybeLog<'a> {
             return None;
         }
         while self.columns.0.notes.len() <= top {
-            with alloc = self.columns.1 { self.columns.0.notes.push(Note { shallow: Shallow::Rule, rounds: false, limit: None }) };
+            with alloc = self.columns.1 {
+                self.columns.0.notes.push(Note { shallow: Shallow::Rule, rounds: false, limit: None })
+            };
         }
         self.columns.0.notes.get_mut(top)
     }
@@ -335,9 +340,15 @@ impl<'a> MaybeLog<'a> {
         // A goal on a closure's captures, a future's interior or an opaque's hidden type whose
         // own `Self` is still a variable: that structure is what is not known yet, said by it.
         let leaf = match (leaf, steps.last().map(|s| s.reached)) {
-            (Leaf::Unresolved { term: 0, .. }, Some(Reached::Interior { coroutine })) => Leaf::Unopened(Unopened::Interior { coroutine }),
-            (Leaf::Unresolved { term: 0, .. }, Some(Reached::Captures { closure })) => Leaf::Unopened(Unopened::Captures { closure }),
-            (Leaf::Unresolved { term: 0, .. }, Some(Reached::Hidden { opaque })) => Leaf::Unopened(Unopened::Hidden { opaque }),
+            (Leaf::Unresolved { term: 0, .. }, Some(Reached::Interior { coroutine })) => {
+                Leaf::Unopened(Unopened::Interior { coroutine })
+            }
+            (Leaf::Unresolved { term: 0, .. }, Some(Reached::Captures { closure })) => {
+                Leaf::Unopened(Unopened::Captures { closure })
+            }
+            (Leaf::Unresolved { term: 0, .. }, Some(Reached::Hidden { opaque })) => {
+                Leaf::Unopened(Unopened::Hidden { opaque })
+            }
             (leaf, _) => leaf,
         };
         let len = fold_tuples(&mut steps);

@@ -156,23 +156,11 @@ impl fmt::Display for EncodeError {
             EncodeError::ElementStorage {
                 index,
                 expected:
-                    expected @ (Storage::Boolean
-                    | Storage::Integer
-                    | Storage::Real
-                    | Storage::Text
-                    | Storage::Blob),
-                got:
-                    got @ (Storage::Boolean
-                    | Storage::Integer
-                    | Storage::Real
-                    | Storage::Text
-                    | Storage::Blob),
-            } => write!(
-                f,
-                "element {index} of an array of {} is a {} value",
-                storage_name(expected),
-                storage_name(got)
-            ),
+                    expected @ (Storage::Boolean | Storage::Integer | Storage::Real | Storage::Text | Storage::Blob),
+                got: got @ (Storage::Boolean | Storage::Integer | Storage::Real | Storage::Text | Storage::Blob),
+            } => {
+                write!(f, "element {index} of an array of {} is a {} value", storage_name(expected), storage_name(got))
+            }
         }
     }
 }
@@ -212,12 +200,7 @@ impl fmt::Display for ValueError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             ValueError::Length {
-                storage:
-                    storage @ (Storage::Boolean
-                    | Storage::Integer
-                    | Storage::Real
-                    | Storage::Text
-                    | Storage::Blob),
+                storage: storage @ (Storage::Boolean | Storage::Integer | Storage::Real | Storage::Text | Storage::Blob),
                 len,
             } => {
                 let want = match storage {
@@ -238,10 +221,7 @@ impl fmt::Display for ValueError {
                 write!(f, "a value length of {len} (below -1, the null)")
             }
             ValueError::Dimensions { dimensions } => {
-                write!(
-                    f,
-                    "an array of {dimensions} dimensions (only one-dimensional arrays are read)"
-                )
+                write!(f, "an array of {dimensions} dimensions (only one-dimensional arrays are read)")
             }
             ValueError::NullFlag { flag } => write!(f, "an array has-null flag of {flag} (0 or 1)"),
             ValueError::NullNotFlagged { index } => {
@@ -272,10 +252,7 @@ fn check_text(value: ValueRef<'_>) -> Result<(), EncodeError> {
 }
 
 /// The bytes of a checked non-null `value`, without a length.
-fn body<'v>(
-    value: &ValueRef<'v>,
-    scratch: &'v mut [u8; WIDE],
-) -> Option<&'v [u8]> {
+fn body<'v>(value: &ValueRef<'v>, scratch: &'v mut [u8; WIDE]) -> Option<&'v [u8]> {
     Some(match *value {
         ValueRef::Null => return None,
         ValueRef::Boolean(false) => &[0],
@@ -444,10 +421,7 @@ pub fn decode(storage: Storage, bytes: Option<&[u8]>) -> Result<ValueRef<'_>, Va
 /// Splits one length-prefixed value off `bytes`: `None` for the null. `field` names it in
 /// errors.
 #[blaze::limit(panic, alloc, block, suspend, positions, state)]
-pub(crate) fn split_value<'a>(
-    bytes: &mut &'a [u8],
-    field: &'static str,
-) -> Result<Option<&'a [u8]>, ValueError> {
+pub(crate) fn split_value<'a>(bytes: &mut &'a [u8], field: &'static str) -> Result<Option<&'a [u8]>, ValueError> {
     let mut reader = Reader::new(*bytes);
     let Ok(len) = reader.i32(field) else {
         return Err(ValueError::Truncated { field });
@@ -593,10 +567,7 @@ mod tests {
         let len = VALUE_MOST + 1;
         assert_eq!(put_len(&mut out, Some(len)), Err(EncodeError::TooLong { len }));
         let items = [ValueRef::Text("ok"), ValueRef::Text("a\0")];
-        assert_eq!(
-            encode_array(Storage::Text, &items, &mut out),
-            Err(EncodeError::TextHasNul { at: 1 })
-        );
+        assert_eq!(encode_array(Storage::Text, &items, &mut out), Err(EncodeError::TextHasNul { at: 1 }));
         assert_eq!(out.capacity(), 0);
     }
 

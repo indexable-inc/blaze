@@ -6,10 +6,9 @@
 use core::fmt;
 
 use super::{
-    Enum, EnumMeta, FieldDesc, FromKebabStr, FromLowercaseStr, FromScreamingStr, FromSnakeStr,
-    FromVariantStr, UnitEnum, has_unique_kebab_variants,
-    has_unique_lowercase_variants, has_unique_screaming_variants, has_unique_snake_variants,
-    variant_count,
+    Enum, EnumMeta, FieldDesc, FromKebabStr, FromLowercaseStr, FromScreamingStr, FromSnakeStr, FromVariantStr,
+    UnitEnum, has_unique_kebab_variants, has_unique_lowercase_variants, has_unique_screaming_variants,
+    has_unique_snake_variants, variant_count,
 };
 pub use blaze_secret::ReflectValue;
 
@@ -38,27 +37,39 @@ pub const fn blaze_type_schema_hash<T: ?Sized>() -> [u8; 32] {
 
 impl<E: Enum> EnumMeta for E {
     fn as_str(&self) -> &'static str {
-        inline for arm in self { arm.name }
+        inline for arm in self {
+            arm.name
+        }
     }
 
     fn as_lowercase_str(&self) -> &'static str {
-        inline for arm in self { arm.lower }
+        inline for arm in self {
+            arm.lower
+        }
     }
 
     fn as_snake_str(&self) -> &'static str {
-        inline for arm in self { arm.snake }
+        inline for arm in self {
+            arm.snake
+        }
     }
 
     fn as_kebab_str(&self) -> &'static str {
-        inline for arm in self { arm.kebab }
+        inline for arm in self {
+            arm.kebab
+        }
     }
 
     fn as_screaming_str(&self) -> &'static str {
-        inline for arm in self { arm.screaming }
+        inline for arm in self {
+            arm.screaming
+        }
     }
 
     fn variant_index(&self) -> usize {
-        inline for arm in self { arm.index }
+        inline for arm in self {
+            arm.index
+        }
     }
 
     fn variant_count() -> usize {
@@ -79,7 +90,7 @@ impl<E: UnitEnum> FromVariantStr for E {
 
 impl<E: UnitEnum> FromLowercaseStr for E
 where
-    const { has_unique_lowercase_variants::<E>() }
+    const { has_unique_lowercase_variants::<E>() },
 {
     fn from_lowercase_str(s: &str) -> Option<Self> {
         inline for v in variants::<Self>() {
@@ -93,7 +104,7 @@ where
 
 impl<E: UnitEnum> FromSnakeStr for E
 where
-    const { has_unique_snake_variants::<E>() }
+    const { has_unique_snake_variants::<E>() },
 {
     fn from_snake_str(s: &str) -> Option<Self> {
         inline for v in variants::<Self>() {
@@ -107,7 +118,7 @@ where
 
 impl<E: UnitEnum> FromKebabStr for E
 where
-    const { has_unique_kebab_variants::<E>() }
+    const { has_unique_kebab_variants::<E>() },
 {
     fn from_kebab_str(s: &str) -> Option<Self> {
         inline for v in variants::<Self>() {
@@ -121,7 +132,7 @@ where
 
 impl<E: UnitEnum> FromScreamingStr for E
 where
-    const { has_unique_screaming_variants::<E>() }
+    const { has_unique_screaming_variants::<E>() },
 {
     fn from_screaming_str(s: &str) -> Option<Self> {
         inline for v in variants::<Self>() {
@@ -141,16 +152,8 @@ pub fn reflect_fields_in<T, A: core::alloc::Allocator + Copy>(
 ) -> Result<blaze_own::Vec<FieldDesc, A>, blaze_own::AllocFailure> {
     let mut out = blaze_own::Vec::new_in(alloc);
     inline for f in crate::fields_of::<T>() {
-        out.try_push(FieldDesc::from_raw(
-            f.name,
-            f.index,
-            f.offset,
-            f.size,
-            f.align,
-            f.ty_name,
-            f.type_tag,
-        ))
-        .map_err(|r| r.why)?;
+        out.try_push(FieldDesc::from_raw(f.name, f.index, f.offset, f.size, f.align, f.ty_name, f.type_tag))
+            .map_err(|r| r.why)?;
     }
     Ok(out)
 }
@@ -281,8 +284,8 @@ mod tests {
 
     use blaze_own::FixedString;
 
-    use blaze_hash::FixedHasher;
     use crate::{reflect_eq, reflect_fmt, reflect_hash};
+    use blaze_hash::FixedHasher;
     use blaze_secret::{Secret, SecretBytes};
 
     #[blaze::reflect]
@@ -324,11 +327,7 @@ mod tests {
         pair.second.hash(&mut expected);
         assert_eq!(digest(&pair), expected.finish());
 
-        for other in [
-            Pair { first: 1, second: 5 },
-            Pair { first: 2, second: 6 },
-            Pair { first: 5, second: 2 },
-        ] {
+        for other in [Pair { first: 1, second: 5 }, Pair { first: 2, second: 6 }, Pair { first: 5, second: 2 }] {
             assert!(!reflect_eq(&pair, &other));
             assert_ne!(digest(&pair), digest(&other));
         }
@@ -343,12 +342,7 @@ mod tests {
     }
 
     fn login() -> Login {
-        Login {
-            user: "Zoë",
-            token: Secret::new(987654),
-            key: SecretBytes::new(*b"hide"),
-            active: true,
-        }
+        Login { user: "Zoë", token: Secret::new(987654), key: SecretBytes::new(*b"hide"), active: true }
     }
 
     #[test]
@@ -369,10 +363,7 @@ mod tests {
         let session = Session { login: login(), id: 42 };
         let mut out = FixedString::<96>::new();
         assert_eq!(reflect_fmt(&session, &mut out), Ok(()));
-        assert_eq!(
-            out.as_str(),
-            "login={user=\"Zoë\", token=[REDACTED], key=[REDACTED], active=true}, id=42"
-        );
+        assert_eq!(out.as_str(), "login={user=\"Zoë\", token=[REDACTED], key=[REDACTED], active=true}, id=42");
 
         let mut short = FixedString::<12>::new();
         assert_eq!(reflect_fmt(&session, &mut short), Err(fmt::Error));
@@ -391,8 +382,7 @@ mod tests {
         use blaze_own::DropWith;
 
         use crate::{
-            ComptimeTypeArena, FieldVis, PrimType, StructDesc, StructFieldDesc, StructRepr, Type,
-            TypeExprKind, TypeKey,
+            ComptimeTypeArena, FieldVis, PrimType, StructDesc, StructFieldDesc, StructRepr, Type, TypeExprKind, TypeKey,
         };
 
         let alloc = blaze_own::testing::heap().alloc();
@@ -414,7 +404,8 @@ mod tests {
                     ],
                     repr: StructRepr::C,
                 },
-            ).expect("fixture struct");
+            )
+            .expect("fixture struct");
 
             let Some(entry) = arena.get_synthesized_by_ty(synth) else {
                 panic!("missing synthesized struct");

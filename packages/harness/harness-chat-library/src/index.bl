@@ -156,14 +156,22 @@ impl<A: Allocator> Show for IndexError<A> {
         match &self.why {
             IndexWhy::Allocation { doing, error } => _ = out.str("chat index ").str(doing).str(": ").put_display(error),
             IndexWhy::Empty => {
-                _ = out.str("chat index ").str(index).str(" already exists but is empty; refusing to treat a lost index as a fresh one");
+                _ = out
+                    .str("chat index ")
+                    .str(index)
+                    .str(" already exists but is empty; refusing to treat a lost index as a fresh one");
             }
             IndexWhy::Stat(os) => _ = out.str("chat index ").str(index).str(": ").show(os),
             IndexWhy::CreateDir { dir, os } => _ = out.str("chat index directory ").str(dir).str(": ").show(os),
             IndexWhy::Create(os) => _ = out.str("creating private chat index ").str(index).str(": ").show(os),
             IndexWhy::Sql { doing, error } => _ = out.str("chat index ").str(index).show(doing).str(": ").show(error),
             IndexWhy::Foreign { objects } => {
-                _ = out.str("chat index ").str(index).str(" has no Harness schema version but already contains ").int(*objects).str(" objects");
+                _ = out
+                    .str("chat index ")
+                    .str(index)
+                    .str(" has no Harness schema version but already contains ")
+                    .int(*objects)
+                    .str(" objects");
             }
             IndexWhy::Schema { app, version } => {
                 _ = out
@@ -179,10 +187,26 @@ impl<A: Allocator> Show for IndexError<A> {
                     .int(SCHEMA);
             }
             IndexWhy::Negative { source, what, value, .. } => {
-                _ = out.str("chat index ").str(index).str(": source ").str(source).str(": stored ").str(what).byte(b' ').int(*value).str(" is negative");
+                _ = out
+                    .str("chat index ")
+                    .str(index)
+                    .str(": source ")
+                    .str(source)
+                    .str(": stored ")
+                    .str(what)
+                    .byte(b' ')
+                    .int(*value)
+                    .str(" is negative");
             }
             IndexWhy::PastSqlite { source, what, value, .. } => {
-                _ = out.str("chat index source ").str(source).str(": ").str(what).byte(b' ').int(*value).str(" exceeds SQLite's integer range");
+                _ = out
+                    .str("chat index source ")
+                    .str(source)
+                    .str(": ")
+                    .str(what)
+                    .byte(b' ')
+                    .int(*value)
+                    .str(" exceeds SQLite's integer range");
             }
             IndexWhy::Record { of, error } => {
                 _ = out.str("chat index ").str(index).str(" ").str(of).str(": session record: ").show(error);
@@ -191,11 +215,21 @@ impl<A: Allocator> Show for IndexError<A> {
                 _ = out.str("chat index source ").str(source).str(": parser returned different path ").str(parsed);
             }
             IndexWhy::Injected { source } => {
-                _ = out.str("chat index ").str(index).str(" replacing ").str(source).str(": injected transaction failure before commit");
+                _ = out
+                    .str("chat index ")
+                    .str(index)
+                    .str(" replacing ")
+                    .str(source)
+                    .str(": injected transaction failure before commit");
             }
             IndexWhy::QueryTooLong { most } => _ = out.str("chat search query exceeds ").int(*most).str(" characters"),
             IndexWhy::NoConversation { key } => {
-                _ = out.str("chat index ").str(index).str(" has no conversation ").debug(key.as_str()).str("; refresh the chat list");
+                _ = out
+                    .str("chat index ")
+                    .str(index)
+                    .str(" has no conversation ")
+                    .debug(key.as_str())
+                    .str("; refresh the chat list");
             }
             IndexWhy::ChangedIdentity { path, was, now } => {
                 _ = out
@@ -208,12 +242,9 @@ impl<A: Allocator> Show for IndexError<A> {
                     .str("; refresh the chat list");
             }
             IndexWhy::SourcesFailed { count } => {
-                _ = out
-                    .str("chat index ")
-                    .str(index)
-                    .str(": ")
-                    .int(*count)
-                    .str(" transcript source(s) failed; their stale entries were removed; other conversations are indexed");
+                _ = out.str("chat index ").str(index).str(": ").int(*count).str(
+                    " transcript source(s) failed; their stale entries were removed; other conversations are indexed",
+                );
             }
             IndexWhy::Discover(e) | IndexWhy::Source(e) => _ = out.show(e),
             IndexWhy::Metadata(e) => _ = out.show(e),
@@ -297,8 +328,9 @@ impl<A: Allocator + Copy> Index<A> {
             }
         };
         if let Some(parent) = crate::source::parent(path).filter(|p| !p.is_empty()) {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| fail(&index, IndexWhy::CreateDir { dir: String::from_str_in(parent, alloc), os: Os::of(&e) }))?;
+            std::fs::create_dir_all(parent).map_err(|e| {
+                fail(&index, IndexWhy::CreateDir { dir: String::from_str_in(parent, alloc), os: Os::of(&e) })
+            })?;
         }
         if !exists && path != ":memory:" {
             let mut file = std::fs::OpenOptions::new();
@@ -324,12 +356,14 @@ impl<A: Allocator + Copy> Index<A> {
         let error = |e: rusqlite::Error| sql(&path, Doing::Open, e);
         // A second writer is reported immediately. Waiting and retrying an index write would stall its search worker.
         db.busy_timeout(Duration::ZERO).map_err(error)?;
-        db.execute_batch("PRAGMA mmap_size = 0; PRAGMA foreign_keys = ON; PRAGMA case_sensitive_like = ON;").map_err(error)?;
+        db.execute_batch("PRAGMA mmap_size = 0; PRAGMA foreign_keys = ON; PRAGMA case_sensitive_like = ON;")
+            .map_err(error)?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(error)?;
         let app: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0)).map_err(error)?;
         if version == 0 && app == 0 {
-            let tables: i64 =
-                db.query_row("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).map_err(error)?;
+            let tables: i64 = db
+                .query_row("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'", [], |r| r.get(0))
+                .map_err(error)?;
             if tables != 0 {
                 return Err(fail(&path, IndexWhy::Foreign { objects: tables }));
             }
@@ -414,7 +448,11 @@ impl<A: Allocator + Copy> Index<A> {
     /// # Errors
     /// Discovery or the providers' metadata failing, SQLite refusing, or any source failing to read
     /// ([`IndexWhy::SourcesFailed`]; the others are indexed, and [`Index::diagnostics`] names each failure).
-    pub fn refresh_with_progress(&mut self, roots: &Roots<A>, progress: impl FnMut(&Self, usize, usize)) -> Result<usize, IndexError<A>> {
+    pub fn refresh_with_progress(
+        &mut self,
+        roots: &Roots<A>,
+        progress: impl FnMut(&Self, usize, usize),
+    ) -> Result<usize, IndexError<A>> {
         self.diagnostics.clear();
         let alloc = self.alloc;
         let mut sources = crate::discover(roots, alloc).map_err(|e| fail(&self.path, IndexWhy::Discover(e)))?;
@@ -451,7 +489,10 @@ impl<A: Allocator + Copy> Index<A> {
                 let mut found = query.query([key]).map_err(|e| sql(&self.path, doing(), e))?;
                 while let Some(r) = found.next().map_err(|e| sql(&self.path, doing(), e))? {
                     let path = text_at(r, 0).map_err(|e| sql(&self.path, doing(), e))?;
-                    let bytes = r.get_ref(1).and_then(|v| v.as_blob().map_err(rusqlite::Error::from)).map_err(|e| sql(&self.path, doing(), e))?;
+                    let bytes = r
+                        .get_ref(1)
+                        .and_then(|v| v.as_blob().map_err(rusqlite::Error::from))
+                        .map_err(|e| sql(&self.path, doing(), e))?;
                     let mut held = Scratch::new(erased.handle());
                     held.extend_from_slice(bytes);
                     rows.push((self.s(path), held));
@@ -462,7 +503,9 @@ impl<A: Allocator + Copy> Index<A> {
                     continue;
                 }
                 patched.insert(self.s(path));
-                let record = |error| fail(&self.path, IndexWhy::Record { of: text_in(alloc, |o| o.str("source ").str(path)), error });
+                let record = |error| {
+                    fail(&self.path, IndexWhy::Record { of: text_in(alloc, |o| o.str("source ").str(path)), error })
+                };
                 let old: Session<A> = harness_proto::cbor::decode(bytes.as_slice(), alloc).map_err(record)?;
                 // A second decode is the copy that changes: one allocation pass either way, and no `Clone`.
                 let mut session: Session<A> = harness_proto::cbor::decode(bytes.as_slice(), alloc).map_err(record)?;
@@ -483,8 +526,11 @@ impl<A: Allocator + Copy> Index<A> {
                     )
                     .map_err(|e| sql(index, doing(), e))?;
                 } else {
-                    tx.execute("UPDATE documents SET session=?1,updated_ms=?2 WHERE path=?3", params![payload.as_slice(), updated, path.as_str()])
-                        .map_err(|e| sql(index, doing(), e))?;
+                    tx.execute(
+                        "UPDATE documents SET session=?1,updated_ms=?2 WHERE path=?3",
+                        params![payload.as_slice(), updated, path.as_str()],
+                    )
+                    .map_err(|e| sql(index, doing(), e))?;
                 }
                 tx.commit().map_err(|e| sql(index, doing(), e))?;
             }
@@ -519,7 +565,8 @@ impl<A: Allocator + Copy> Index<A> {
                     Err(error) => {
                         // This source is explicitly failed, not answered from an older indexed copy. Other sources
                         // continue, and the UI can report every named failure alongside successful results.
-                        let refused = |error| fail(&self.path, IndexWhy::Allocation { doing: "recording source failure", error });
+                        let refused =
+                            |error| fail(&self.path, IndexWhy::Allocation { doing: "recording source failure", error });
                         let path = String::try_from_str_in(key, self.alloc).map_err(refused)?;
                         let reserved = with alloc = erased.handle() { self.diagnostics.try_reserve(1) };
                         reserved.map_err(refused)?;
@@ -588,7 +635,8 @@ impl<A: Allocator + Copy> Index<A> {
     /// Each indexed source's path, with the agent, modification time and length it was indexed at.
     fn stamps(&self) -> Result<HashMap<String<A>, (String<A>, u64, u64), A>, IndexError<A>> {
         let error = |e: Sql| fail(&self.path, IndexWhy::Sql { doing: Doing::Stamps, error: e });
-        let mut q = self.db.prepare("SELECT path,source_agent,modified_ms,len FROM documents").map_err(|e| error(e.into()))?;
+        let mut q =
+            self.db.prepare("SELECT path,source_agent,modified_ms,len FROM documents").map_err(|e| error(e.into()))?;
         let mut rows = q.query([]).map_err(|e| error(e.into()))?;
         let mut stamps = HashMap::new_in(self.alloc); // one metadata stamp per source in this refresh
         while let Some(r) = rows.next().map_err(|e| error(e.into()))? {
@@ -597,7 +645,8 @@ impl<A: Allocator + Copy> Index<A> {
             let modified: i64 = r.get(2).map_err(|e| error(e.into()))?;
             let len: i64 = r.get(3).map_err(|e| error(e.into()))?;
             let unsigned = |what, value: i64| {
-                u64::try_from(value).map_err(|cause| fail(&self.path, IndexWhy::Negative { source: self.s(path), what, value, cause }))
+                u64::try_from(value)
+                    .map_err(|cause| fail(&self.path, IndexWhy::Negative { source: self.s(path), what, value, cause }))
             };
             let modified = unsigned("modification time", modified)?;
             let len = unsigned("length", len)?;
@@ -607,7 +656,12 @@ impl<A: Allocator + Copy> Index<A> {
     }
 
     // `fail_before_commit` is used only by the simulation to inject a failed transaction after all its writes.
-    fn replace(&mut self, source: &Source<A>, parsed: &Parsed<A>, fail_before_commit: bool) -> Result<(), IndexError<A>> {
+    fn replace(
+        &mut self,
+        source: &Source<A>,
+        parsed: &Parsed<A>,
+        fail_before_commit: bool,
+    ) -> Result<(), IndexError<A>> {
         let alloc = self.alloc;
         let s = &parsed.session;
         let path = source.path.as_str();
@@ -617,9 +671,14 @@ impl<A: Allocator + Copy> Index<A> {
         let modified = sql_u64(&self.path, source.modified_ms, "source modification time", path)?;
         let len = sql_u64(&self.path, source.len, "source length", path)?;
         let updated = sql_u64(&self.path, s.updated_ms, "chat update time", path)?;
-        let identity = if s.chat_id.is_empty() { self.s(&s.key) } else { text_in(alloc, |o| o.str(&s.agent).byte(b':').str(&s.chat_id)) };
+        let identity = if s.chat_id.is_empty() {
+            self.s(&s.key)
+        } else {
+            text_in(alloc, |o| o.str(&s.agent).byte(b':').str(&s.chat_id))
+        };
         let payload = harness_proto::cbor::encode(s, alloc);
-        let (key_fold, id_fold, title_fold) = (fold_in(&s.key, alloc), fold_in(&s.chat_id, alloc), fold_in(&s.title, alloc));
+        let (key_fold, id_fold, title_fold) =
+            (fold_in(&s.key, alloc), fold_in(&s.chat_id, alloc), fold_in(&s.title, alloc));
         let index = &self.path;
         let doing = || Doing::Replace { source: String::from_str_in(path, alloc) };
         let tx = self.db.transaction().map_err(|e| sql(index, doing(), e))?;
@@ -719,7 +778,8 @@ impl<A: Allocator + Copy> Index<A> {
             if out.len() >= limit {
                 break;
             }
-            let expression = if title_only { text_in(alloc, |o| o.str("title : (").str(&terms).byte(b')')) } else { self.s(&terms) };
+            let expression =
+                if title_only { text_in(alloc, |o| o.str("title : (").str(&terms).byte(b')')) } else { self.s(&terms) };
             let mut q = self.db.prepare(&text).map_err(|e| error(e.into()))?;
             let mut rows = q.query(params![expression.as_str(), sql_limit]).map_err(|e| error(e.into()))?;
             while let Some(r) = rows.next().map_err(|e| error(e.into()))? {
@@ -733,7 +793,12 @@ impl<A: Allocator + Copy> Index<A> {
     }
 
     /// A result row (session record, excerpt) onto the page, unless its conversation is on it already.
-    fn append_hit(&self, out: &mut OwnedVec<Hit<A>, A>, seen: &mut HashSet<String<A>, A>, r: &rusqlite::Row<'_>) -> Result<(), IndexError<A>> {
+    fn append_hit(
+        &self,
+        out: &mut OwnedVec<Hit<A>, A>,
+        seen: &mut HashSet<String<A>, A>,
+        r: &rusqlite::Row<'_>,
+    ) -> Result<(), IndexError<A>> {
         let alloc = self.alloc;
         let error = |e: Sql| fail(&self.path, IndexWhy::Sql { doing: Doing::Search, error: e });
         let bytes = r.get_ref(0).and_then(|v| v.as_blob().map_err(rusqlite::Error::from)).map_err(|e| error(e.into()))?;
@@ -760,7 +825,9 @@ impl<A: Allocator + Copy> Index<A> {
     pub fn read(&self, key: &str, roots: &Roots<A>) -> Result<Parsed<A>, IndexError<A>> {
         let alloc = self.alloc;
         let error = |e: rusqlite::Error| sql(&self.path, Doing::Read, e);
-        let text = text_in(alloc, |o| o.str("SELECT d.session FROM documents d WHERE d.session_key=?1 AND ").str(VISIBLE).str(" LIMIT 1"));
+        let text = text_in(alloc, |o| {
+            o.str("SELECT d.session FROM documents d WHERE d.session_key=?1 AND ").str(VISIBLE).str(" LIMIT 1")
+        });
         let mut q = self.db.prepare(&text).map_err(error)?;
         let s: Option<Session<A>> = q
             .query_row([key], |r| {
@@ -770,18 +837,35 @@ impl<A: Allocator + Copy> Index<A> {
             .optional()
             .map_err(error)?
             .transpose()
-            .map_err(|e| fail(&self.path, IndexWhy::Record { of: text_in(alloc, |o| o.str("conversation ").debug(key)), error: e }))?;
+            .map_err(|e| {
+                fail(
+                    &self.path,
+                    IndexWhy::Record { of: text_in(alloc, |o| o.str("conversation ").debug(key)), error: e },
+                )
+            })?;
         let s = s.ok_or_else(|| fail(&self.path, IndexWhy::NoConversation { key: self.s(key) }))?;
         let parsed = crate::read_session(&s, roots, alloc).map_err(|e| fail(&self.path, IndexWhy::Source(e)))?;
         if parsed.session.key != s.key {
-            return Err(fail(&self.path, IndexWhy::ChangedIdentity { path: self.s(&s.path), was: self.s(&s.key), now: self.s(&parsed.session.key) }));
+            return Err(fail(
+                &self.path,
+                IndexWhy::ChangedIdentity {
+                    path: self.s(&s.path),
+                    was: self.s(&s.key),
+                    now: self.s(&parsed.session.key),
+                },
+            ));
         }
         Ok(parsed)
     }
 }
 
 /// `n` as SQLite's integer, or the error naming `what` of `source`.
-fn sql_u64<A: Allocator + Copy>(index: &String<A>, n: u64, what: &'static str, source: &str) -> Result<i64, IndexError<A>> {
+fn sql_u64<A: Allocator + Copy>(
+    index: &String<A>,
+    n: u64,
+    what: &'static str,
+    source: &str,
+) -> Result<i64, IndexError<A>> {
     i64::try_from(n).map_err(|cause| {
         let source = String::from_str_in(source, *index.allocator());
         fail(index, IndexWhy::PastSqlite { source, what, value: n, cause })

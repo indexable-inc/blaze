@@ -40,12 +40,7 @@ fn hashes_as_official_blake3() {
             assert_eq!(ours.finalize(), want, "{context:?}, {} B", whole.len());
             assert_eq!(derived.finalize(), want, "{context:?}, {} B", whole.len());
             assert_eq!(derive_key_with(&key, &whole), want, "{context:?}, {} B", whole.len());
-            assert_eq!(
-                hash(&whole),
-                blaze_blake3::digest_on(Engine::SCALAR, Mode::Hash, &whole),
-                "{} B",
-                whole.len()
-            );
+            assert_eq!(hash(&whole), blaze_blake3::digest_on(Engine::SCALAR, Mode::Hash, &whole), "{} B", whole.len());
         }
     }
 }
@@ -54,22 +49,25 @@ fn hashes_as_official_blake3() {
 /// `blaze-blake3`'s scalar derived key of each input.
 #[test]
 fn of_many_is_official_blake3() {
-    let bytes: Vec<u8> =
-        (0..2100u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 24).truncate_to::<u8>()).collect();
+    let bytes: Vec<u8> = (0..2100u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 24).truncate_to::<u8>()).collect();
     let key = blaze_blake3::context_key("blaze v2 a 1");
     // Under Miri, each side of 8 and 16 lanes, at one length in 37 across a chunk and past it.
-    let all: &[usize] =
-        if cfg!(miri) { &[1, 8, 9, 16, 17] } else { &[1, 2, 3, 7, 8, 9, 16, 17, 64, 65] };
+    let all: &[usize] = if cfg!(miri) { &[1, 8, 9, 16, 17] } else { &[1, 2, 3, 7, 8, 9, 16, 17, 64, 65] };
     for &copies in all {
         let inputs: Vec<&[u8]> = (0..=1100)
-            .step_by(if cfg!(miri) { 37 } else if copies > 16 { 7 } else { 1 })
+            .step_by(if cfg!(miri) {
+                37
+            } else if copies > 16 {
+                7
+            } else {
+                1
+            })
             .flat_map(|len| (0..copies).map(move |copy| (len, copy)))
             .map(|(len, copy)| &bytes[copy * 13..copy * 13 + len])
             .collect();
         let ids = crate::tests::of_many("blaze v2 a 1", &inputs);
         for (input, id) in inputs.iter().zip(ids.iter()) {
-            let expected =
-                ContentId(blaze_blake3::digest_on(Engine::SCALAR, Mode::DeriveKey(key), input));
+            let expected = ContentId(blaze_blake3::digest_on(Engine::SCALAR, Mode::DeriveKey(key), input));
             assert_eq!(*id, expected, "{} bytes", input.len());
         }
     }

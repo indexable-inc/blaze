@@ -33,15 +33,17 @@ pub type Binding(slot: usize)
 pub type Transform(pivot: math::Vec3, center: math::Vec3)
 
 /// A suspended body initially hanging straight down.
-pub fn hanging(pivot: math::Vec3, drop: f64, damping: f64, slot: usize)
-    -> (Mount, Suspension, physics::platform::Pendulum, Binding) {
+pub fn hanging(
+    pivot: math::Vec3,
+    drop: f64,
+    damping: f64,
+    slot: usize,
+) -> (Mount, Suspension, physics::platform::Pendulum, Binding) {
     (Mount { pivot }, Suspension { drop, damping }, physics::platform::Pendulum::default(), Binding { slot })
 }
 
 /// Integrate under the apparent gravity at each mount. Time is in seconds.
-pub fn advance(
-    world: &mut ecs::World<'_>, frame: physics::platform::Frame, dt: f64,
-) -> Result<(), ecs::EcsError> {
+pub fn advance(world: &mut ecs::World<'_>, frame: physics::platform::Frame, dt: f64) -> Result<(), ecs::EcsError> {
     world.each::<(&mut physics::platform::Pendulum, &Mount, &Suspension)>(|(bob, mount, joint)| {
         let up = frame.support(mount.pivot, math::Vec3::ZERO);
         bob.advance(up, joint.drop, joint.damping, dt);
@@ -57,7 +59,8 @@ pub fn reset(world: &mut ecs::World<'_>) -> Result<(), ecs::EcsError> {
 
 /// Lend each bound transform to the renderer. Each caller assigns its own dense slots.
 pub fn transforms(
-    world: &mut ecs::World<'_>, move mut draw: impl FnMut(ecs::Entity, usize, Transform),
+    world: &mut ecs::World<'_>,
+    move mut draw: impl FnMut(ecs::Entity, usize, Transform),
 ) -> Result<(), ecs::EcsError> {
     world.each_with_entity::<(&Binding, &Mount, &Suspension, &physics::platform::Pendulum)>(
         |id, (binding, mount, joint, bob)| {
@@ -69,12 +72,16 @@ pub fn transforms(
 
 /// Visit every fixed collider that contains a point, including its faces.
 pub fn containing(
-    world: &mut ecs::World<'_>, point: math::Vec3, move mut visit: impl FnMut(ecs::Entity),
+    world: &mut ecs::World<'_>,
+    point: math::Vec3,
+    move mut visit: impl FnMut(ecs::Entity),
 ) -> Result<(), ecs::EcsError> {
     world.each_with_entity::<(&Body, &Collider)>(|id, (body, collider)| {
         let d = (point - body.center).abs();
         let h = collider.half;
-        if d.x <= h.x && d.y <= h.y && d.z <= h.z { visit(id); }
+        if d.x <= h.x && d.y <= h.y && d.z <= h.z {
+            visit(id);
+        }
     })
 }
 

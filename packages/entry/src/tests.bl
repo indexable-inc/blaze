@@ -69,25 +69,25 @@
 //! the plan that caught its plant.
 
 mod cancel;
+mod compose;
 mod contexts;
 mod cx_bound_dst;
 mod deadlines;
+mod defaults;
 mod entry;
+mod explicit;
+mod fast_tests;
+mod flat;
 mod grants;
 mod guest;
 mod hold;
-mod layers;
-mod explicit;
-mod flat;
-mod fast_tests;
 mod hosted;
 mod inline_files;
-mod compose;
-mod defaults;
+mod layers;
 mod made;
-mod one_device;
 mod missing;
 mod narrows;
+mod one_device;
 mod overlap;
 mod own;
 mod placement;
@@ -100,9 +100,12 @@ mod upgrades;
 mod watch_req;
 mod world;
 
-use blaze_path::Path;
-use blaze_runtime::{Plant, test::{CONTROL_SEEDS, control_case, root, world}};
 use blaze_file_system::test::write_synced;
+use blaze_path::Path;
+use blaze_runtime::{
+    Plant,
+    test::{CONTROL_SEEDS, control_case, root, world},
+};
 
 blaze_sim::trace_failures!();
 
@@ -112,10 +115,10 @@ fn path(raw: &str) -> Path {
 }
 #[cfg(test)]
 mod network_tests {
-    use blaze_net::network::Network;
-    use blaze_runtime::{cx::Cx, io::Io};
     use crate::entry::{Status, launch_in};
     use blaze_grant::grant::{Grant, Manifest, Param};
+    use blaze_net::network::Network;
+    use blaze_runtime::{cx::Cx, io::Io};
 
     /// A program that takes the whole network as `web`.
     static MANIFEST: Manifest = Manifest::new(&[Param::new("web", <Network as Grant>::KIND)]);
@@ -145,7 +148,13 @@ mod network_tests {
         );
         let fd3 = blaze_grant::spec::delivery(&spec, alloc);
         let mut said = std::string::String::new();
-        let status = launch_in(&MANIFEST, Some(fd3.as_slice()), Io::sim(1), &mut said, crate::main!(@launch_body reach; web: Network));
+        let status = launch_in(
+            &MANIFEST,
+            Some(fd3.as_slice()),
+            Io::sim(1),
+            &mut said,
+            crate::main!(@launch_body reach; web: Network),
+        );
         assert_eq!(status, Status::REFUSED, "{said}");
     }
 }

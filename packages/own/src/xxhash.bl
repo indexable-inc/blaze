@@ -14,9 +14,7 @@ const PRIME64_5: u64 = 0x27D4_EB2F_1656_67C5;
 
 #[inline(always)]
 const fn round(acc: u64, input: u64) -> u64 {
-    acc.wrapping_add(input.wrapping_mul(PRIME64_2))
-        .rotate_left(31)
-        .wrapping_mul(PRIME64_1)
+    acc.wrapping_add(input.wrapping_mul(PRIME64_2)).rotate_left(31).wrapping_mul(PRIME64_1)
 }
 
 #[inline(always)]
@@ -156,10 +154,7 @@ impl Xxh64 {
             let mut word = [0; 8];
             word.copy_from_slice(lane);
             let k1 = round(0, u64::from_le_bytes(word));
-            h = (h ^ k1)
-                .rotate_left(27)
-                .wrapping_mul(PRIME64_1)
-                .wrapping_add(PRIME64_4);
+            h = (h ^ k1).rotate_left(27).wrapping_mul(PRIME64_1).wrapping_add(PRIME64_4);
         }
         let mut rem = lanes.remainder();
         if rem.len() >= 4 {
@@ -173,9 +168,7 @@ impl Xxh64 {
             rem = rest;
         }
         for &b in rem {
-            h = (h ^ u64::from(b).wrapping_mul(PRIME64_5))
-                .rotate_left(11)
-                .wrapping_mul(PRIME64_1);
+            h = (h ^ u64::from(b).wrapping_mul(PRIME64_5)).rotate_left(11).wrapping_mul(PRIME64_1);
         }
 
         avalanche(h)
@@ -219,10 +212,7 @@ mod tests {
         assert_eq!(xxhash64_slice(b"", 2_654_435_761), 0xAC75_FDA2_929B_17EF);
         assert_eq!(xxhash64_slice(b"a", 0), 0xD24E_C4F1_A98C_6E5B);
         assert_eq!(xxhash64_slice(b"hello", 0), 0x26C7_827D_889F_6DA3);
-        assert_eq!(
-            xxhash64_slice(b"hello", 0x1234_5678_9ABC_DEF0),
-            0xF9D3_F097_0DAB_1E3E
-        );
+        assert_eq!(xxhash64_slice(b"hello", 0x1234_5678_9ABC_DEF0), 0xF9D3_F097_0DAB_1E3E);
 
         // RFC 8878 / C zstd 1.5.7 low-32-bit content checksum cross-checks.
         assert_eq!(xxhash64_slice(b"hello zstd world!", 0) & 0xFFFF_FFFF, 0xB60C_1CA5);

@@ -25,11 +25,9 @@ use core::convert::Infallible;
 use blaze_mem::Frame;
 
 use super::{Dir, Durable, EntryKind, FsError, FsKind, FsOp, ReadWrite, Unsynced, WalkError, WalkLimits};
-use blaze_stop::Stopped;
 use blaze_path::{Path, PathError};
-use blaze_runtime::{
-    cx::Cx,
-};
+use blaze_runtime::cx::Cx;
+use blaze_stop::Stopped;
 
 /// What [`Dir::remove_dir_all`] takes besides the folder.
 #[blaze::args]
@@ -54,7 +52,13 @@ impl Dir<ReadWrite> {
     /// the folder's own name ([`Dir::remove_dir_all_unsynced`] or
     /// [`Dir::remove_dir_all_synced`], chosen at run time). Cost: one listing a folder, one
     /// removal an entry and a folder, within `opts.limits`.
-    pub fn remove_dir_all(&self, cx: &Cx, path: &Path, opts: RemoveAllOpts<'_>, durable: Durable) -> Result<RemovedAll, WalkError<Infallible>> {
+    pub fn remove_dir_all(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        opts: RemoveAllOpts<'_>,
+        durable: Durable,
+    ) -> Result<RemovedAll, WalkError<Infallible>> {
         match durable {
             Durable::No => self.remove_dir_all_unsynced(cx, path, opts, Unsynced::No),
             Durable::Started => self.remove_dir_all_unsynced(cx, path, opts, Unsynced::Started),
@@ -65,17 +69,34 @@ impl Dir<ReadWrite> {
 
     /// The folder `path` and everything beneath it removed, with nothing synced (the start's
     /// directory's sync begun for [`Unsynced::Started`]): a crash may bring any of it back.
-    pub fn remove_dir_all_unsynced(&self, cx: &Cx, path: &Path, opts: RemoveAllOpts<'_>, unsynced: Unsynced) -> Result<RemovedAll, WalkError<Infallible>> {
+    pub fn remove_dir_all_unsynced(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        opts: RemoveAllOpts<'_>,
+        unsynced: Unsynced,
+    ) -> Result<RemovedAll, WalkError<Infallible>> {
         self.remove_all_in(cx, path, opts, Durable::from(unsynced))
     }
 
     /// The folder `path` and everything beneath it removed, and the names of the folder it was
     /// in synced: a crash keeps it gone, and with it all that was beneath it.
-    pub fn remove_dir_all_synced(&self, cx: &Cx, path: &Path, opts: RemoveAllOpts<'_>) -> Result<RemovedAll, WalkError<Infallible>> {
+    pub fn remove_dir_all_synced(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        opts: RemoveAllOpts<'_>,
+    ) -> Result<RemovedAll, WalkError<Infallible>> {
         self.remove_all_in(cx, path, opts, Durable::Yes)
     }
 
-    fn remove_all_in(&self, cx: &Cx, path: &Path, opts: RemoveAllOpts<'_>, durable: Durable) -> Result<RemovedAll, WalkError<Infallible>> {
+    fn remove_all_in(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        opts: RemoveAllOpts<'_>,
+        durable: Durable,
+    ) -> Result<RemovedAll, WalkError<Infallible>> {
         let RemoveAllOpts { limits, frame } = opts;
         // Each folder listed beneath the start, in the walk's pre-order: a folder before any
         // folder beneath it, so the reverse removes the deepest first.
@@ -86,8 +107,15 @@ impl Dir<ReadWrite> {
                 if let Some(folder) = listed.folder() {
                     // clone: the folder's path, a refcount.
                     if folder.as_str() != path.as_str() && folders.try_push(folder.clone()).is_err() {
-                        let stopped = Stopped::OutOfMemory { arena: "blaze_file_system remove_dir_all", asked: size_of::<Path>() };
-                        return Err(Stop::Fs(FsError::new(FsOp::RemoveDir, &self.beneath(folder), FsKind::Stopped(stopped))));
+                        let stopped = Stopped::OutOfMemory {
+                            arena: "blaze_file_system remove_dir_all",
+                            asked: size_of::<Path>(),
+                        };
+                        return Err(Stop::Fs(FsError::new(
+                            FsOp::RemoveDir,
+                            &self.beneath(folder),
+                            FsKind::Stopped(stopped),
+                        )));
                     }
                 }
                 for i in 0..listed.len() {
@@ -189,8 +217,12 @@ mod tests {
             panic!("the simulated disk takes a file");
         }
         let shallow = WalkLimits { folders: 64, entries: 1024, depth: 1 };
-        let refused = dir.remove_dir_all_synced(&cx, &path("deep"), RemoveAllOpts { limits: shallow, frame: cx.frame() });
-        assert!(matches!(refused, Err(WalkError::Limit { limit: WalkLimit::Depth(1), .. })), "a depth past the bound is refused");
+        let refused =
+            dir.remove_dir_all_synced(&cx, &path("deep"), RemoveAllOpts { limits: shallow, frame: cx.frame() });
+        assert!(
+            matches!(refused, Err(WalkError::Limit { limit: WalkLimit::Depth(1), .. })),
+            "a depth past the bound is refused"
+        );
         assert!(matches!(dir.stat(&cx, &path("deep/1/2/3/f")), Ok(Some(_))), "nothing below the refusal was removed");
     }
 }

@@ -46,12 +46,8 @@ pub(super) fn try_compute_liveness(cfg: &SmCfg) -> Option<LivenessInfo> {
     type NameSet<'a> = BTreeSet<&'a str>;
     let n = cfg.blocks.len();
     cfg.blocks.get(cfg.entry.0)?;
-    let mut all_locals: NameSet<'_> = cfg
-        .local_types
-        .keys()
-        .map(String::as_str)
-        .chain(cfg.params.iter().map(|(p, _)| p.as_str()))
-        .collect();
+    let mut all_locals: NameSet<'_> =
+        cfg.local_types.keys().map(String::as_str).chain(cfg.params.iter().map(|(p, _)| p.as_str())).collect();
     for bb in &cfg.blocks {
         for stmt in &bb.stmts {
             if let Some(v) = &stmt.defined_var {
@@ -65,9 +61,9 @@ pub(super) fn try_compute_liveness(cfg: &SmCfg) -> Option<LivenessInfo> {
 
     // Each of four result tables can own every local name in every block.
     // Bound both tree entries and cloned bytes before building the dense sets.
-    let row_bytes = all_locals.iter().try_fold(core::mem::size_of::<NameSet<'_>>(), |size, name| {
-        size.checked_add(name.len())?.checked_add(64)
-    })?;
+    let row_bytes = all_locals
+        .iter()
+        .try_fold(core::mem::size_of::<NameSet<'_>>(), |size, name| size.checked_add(name.len())?.checked_add(64))?;
     if n.checked_mul(row_bytes)? > 32 * 1024 * 1024 {
         return None;
     }
@@ -266,7 +262,8 @@ pub(super) fn try_compute_liveness(cfg: &SmCfg) -> Option<LivenessInfo> {
     for (idx, bb) in cfg.blocks.iter().enumerate() {
         if let Terminator::Suspend { suspend_index, bind, resume, .. } = &bb.term {
             let available = avail_out.get(idx)?;
-            let mut vars: Vec<String> = live_in.get(resume.0)?
+            let mut vars: Vec<String> = live_in
+                .get(resume.0)?
                 .iter()
                 .filter(|&&v| bind.as_deref() != Some(v) && available.contains(v))
                 .map(|&v| v.to_owned())
@@ -325,8 +322,8 @@ fn scan_identifiers(code: &str, mut before_initializer: bool) -> Option<Vec<Stri
         // may capture names. Stay conservative for unknown macro input.
         let capture = format_argument || macro_depth != 0;
         let opens = matches!(text, "(" | "[" | "{");
-        format_argument = (format_argument && text == "(")
-            || (opens && matches!(macro_bang, Some("format" | "format_args")));
+        format_argument =
+            (format_argument && text == "(") || (opens && matches!(macro_bang, Some("format" | "format_args")));
         if opens && (macro_depth != 0 || (macro_bang.is_some() && !format_argument)) {
             macro_depth = macro_depth.checked_add(1)?;
         } else if matches!(text, ")" | "]" | "}") && macro_depth != 0 {

@@ -1,21 +1,11 @@
 use blaze_live::{Live, Refresh};
 use state::{Input, World};
 
-pub type Game(
-    code: Live<fn(&mut World, &Input)>,
-    generation: u64,
-    error: Option<String>,
-    paused: bool,
-)
+pub type Game(code: Live<fn(&mut World, &Input)>, generation: u64, error: Option<String>, paused: bool)
 
 impl Game {
     pub fn open() -> Result<Self, blaze_live::LoadError> {
-        Ok(Self {
-            code: Live::open("rules", "step")?,
-            generation: 1,
-            error: None,
-            paused: false,
-        })
+        Ok(Self { code: Live::open("rules", "step")?, generation: 1, error: None, paused: false })
     }
 
     pub fn status(self) -> String {

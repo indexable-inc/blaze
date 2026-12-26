@@ -8,8 +8,7 @@ mod tests {
     use blaze_own::{Brand, testing::heap, with_brand};
 
     use blaze_process_effects::{
-        ExitCode, Signal, ProcsAns, ProcsReq, ProcsReqError, SimProcsHandler, SimProcsOpts, SpawnOpts,
-        SpawnReq,
+        ExitCode, ProcsAns, ProcsReq, ProcsReqError, Signal, SimProcsHandler, SimProcsOpts, SpawnOpts, SpawnReq,
     };
     use blaze_runtime::{
         io::{Io, Limits, SimWorld},
@@ -30,11 +29,7 @@ mod tests {
         fn start(self, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
             match self {
                 SpawnAndWaitMachine::Init { program, args, _brand: _ } => Turn::Ask {
-                    request: ProcsReq::Spawn(SpawnReq::new(SpawnOpts {
-                        program,
-                        args,
-                        env: &[],
-                    })),
+                    request: ProcsReq::Spawn(SpawnReq::new(SpawnOpts { program, args, env: &[] })),
                     next: SpawnAndWaitMachine::Spawning,
                 },
                 SpawnAndWaitMachine::Spawning | SpawnAndWaitMachine::Waiting => {
@@ -43,16 +38,11 @@ mod tests {
             }
         }
 
-        fn resume(
-            self,
-            answer: ProcsAns<'io>,
-            _cx: &mut (),
-        ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+        fn resume(self, answer: ProcsAns<'io>, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
             match (self, answer) {
-                (SpawnAndWaitMachine::Spawning, ProcsAns::Spawned(Ok(child))) => Turn::Ask {
-                    request: ProcsReq::WaitExit(child.wait_exit()),
-                    next: SpawnAndWaitMachine::Waiting,
-                },
+                (SpawnAndWaitMachine::Spawning, ProcsAns::Spawned(Ok(child))) => {
+                    Turn::Ask { request: ProcsReq::WaitExit(child.wait_exit()), next: SpawnAndWaitMachine::Waiting }
+                }
                 (SpawnAndWaitMachine::Spawning, ProcsAns::Spawned(Err(err))) => Turn::Fail(err),
                 (SpawnAndWaitMachine::Waiting, ProcsAns::Exited(Ok(code))) => Turn::Done(code),
                 (SpawnAndWaitMachine::Waiting, ProcsAns::Exited(Err(err))) => Turn::Fail(err),
@@ -76,11 +66,7 @@ mod tests {
         let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
 
         with_brand(|brand| {
-            let mut handler = SimProcsHandler::new(SimProcsOpts {
-                brand,
-                max_children: 4,
-                alloc: h.alloc(),
-            });
+            let mut handler = SimProcsHandler::new(SimProcsOpts { brand, max_children: 4, alloc: h.alloc() });
             handler.register("/bin/true", ExitCode::Code(0)).expect("register /bin/true");
             handler.register("/bin/sleep", ExitCode::Code(0)).expect("register /bin/sleep");
             handler.register("/bin/fail", ExitCode::Code(7)).expect("register /bin/fail");
@@ -90,11 +76,7 @@ mod tests {
                 .run(
                     "runtime.procs.spawn",
                     &mut handler,
-                    SpawnReq::new(SpawnOpts {
-                        program: "/bin/true",
-                        args: &["--ok"],
-                        env: &[],
-                    }),
+                    SpawnReq::new(SpawnOpts { program: "/bin/true", args: &["--ok"], env: &[] }),
                 )
                 .expect("handler perform spawn")
                 .expect("spawn ok");
@@ -110,9 +92,8 @@ mod tests {
             assert_eq!(handler.live_children(), 0);
 
             // Stale handle after reap must fail with StaleHandle.
-            let stale_res = cx
-                .run("runtime.procs.kill_stale", &mut handler, stale_kill)
-                .expect("handler perform stale kill");
+            let stale_res =
+                cx.run("runtime.procs.kill_stale", &mut handler, stale_kill).expect("handler perform stale kill");
             assert!(matches!(stale_res, Err(ProcsReqError::StaleHandle { .. })));
 
             // 2. SpawnReq -> KillReq(Signal::Kill) -> WaitExitReq yields Signaled(Signal::Kill).
@@ -120,17 +101,12 @@ mod tests {
                 .run(
                     "runtime.procs.spawn_sleep",
                     &mut handler,
-                    SpawnReq::new(SpawnOpts {
-                        program: "/bin/sleep",
-                        args: &["60"],
-                        env: &[],
-                    }),
+                    SpawnReq::new(SpawnOpts { program: "/bin/sleep", args: &["60"], env: &[] }),
                 )
                 .expect("handler perform spawn sleeper")
                 .expect("spawn sleeper ok");
-            let kill_res = cx
-                .run("runtime.procs.kill", &mut handler, sleeper.kill(Signal::Kill))
-                .expect("handler perform kill");
+            let kill_res =
+                cx.run("runtime.procs.kill", &mut handler, sleeper.kill(Signal::Kill)).expect("handler perform kill");
             assert_eq!(kill_res, Ok(()));
             let killed_exit = cx
                 .run("runtime.procs.wait_killed", &mut handler, sleeper.wait_exit())
@@ -144,11 +120,7 @@ mod tests {
                 .run(
                     "runtime.procs.spawn_missing",
                     &mut handler,
-                    SpawnReq::new(SpawnOpts {
-                        program: "/bin/does-not-exist",
-                        args: &[],
-                        env: &[],
-                    }),
+                    SpawnReq::new(SpawnOpts { program: "/bin/does-not-exist", args: &[], env: &[] }),
                 )
                 .expect("handler perform missing");
             match missing {
@@ -161,11 +133,7 @@ mod tests {
             }
 
             // 4. Driving SpawnAndWaitMachine over ProcsReq through Cx::drive_machine.
-            let machine = SpawnAndWaitMachine::Init {
-                program: "/bin/fail",
-                args: &[],
-                _brand: PhantomData,
-            };
+            let machine = SpawnAndWaitMachine::Init { program: "/bin/fail", args: &[], _brand: PhantomData };
             let driven = cx.drive_machine(
                 "runtime.procs.spawn_and_wait_machine",
                 &mut handler,

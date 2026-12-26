@@ -124,7 +124,9 @@ impl Show for DecodeError {
             Self::NotComplex => _ = out.str("it is not a complex message"),
             Self::HeaderRights => _ = out.str("its header carries an unexpected reply or voucher right"),
             Self::Descriptors { n } => _ = out.str("it carries ").int(n).str(" descriptors, over ").int(MAX_PORTS),
-            Self::NotPort { i, kind } => _ = out.str("descriptor ").int(i).str(" is of type ").int(kind).str(", not a port"),
+            Self::NotPort { i, kind } => {
+                _ = out.str("descriptor ").int(i).str(" is of type ").int(kind).str(", not a port")
+            }
             Self::NotSend { i, disposition } => {
                 out.str("descriptor ").int(i).str(" carries disposition ").int(disposition).str(", not a send right");
             }
@@ -132,7 +134,9 @@ impl Show for DecodeError {
             Self::BodyPast { len, size } => {
                 out.str("its body says ").int(len).str(" bytes, past the message's ").int(size);
             }
-            Self::Size { expected, size } => _ = out.str("the padded message needs ").int(expected).str(" bytes, its header says ").int(size),
+            Self::Size { expected, size } => {
+                _ = out.str("the padded message needs ").int(expected).str(" bytes, its header says ").int(size)
+            }
             Self::Padding { at } => _ = out.str("nonzero padding at byte ").int(at),
         }
     }

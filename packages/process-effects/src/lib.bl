@@ -4,15 +4,14 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
 #![warn(blaze::default_policy)]
-
 #![blaze::limit(io)]
 
 use core::{fmt, marker::PhantomData, mem::size_of, num::NonZeroU32};
 
 use blaze_core::linked::channel::ChannelError;
-use blaze_stop::Stopped;
 use blaze_machine::{Handler, Perform, Request};
 use blaze_own::{Alloc, Brand, Vec};
+use blaze_stop::Stopped;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Signal {
@@ -64,12 +63,7 @@ impl<'io> ChildHandle<'io> {
     /// (the child must still be reaped with [`ChildHandle::wait_exit`]).
     #[inline]
     pub const fn kill(&self, signal: Signal) -> KillReq<'io> {
-        KillReq {
-            slot: self.slot,
-            generation: self.generation,
-            signal,
-            _brand: self._brand,
-        }
+        KillReq { slot: self.slot, generation: self.generation, signal, _brand: self._brand }
     }
 
     /// Consumes this linear child handle into a [`WaitExitReq`] that reaps the child's
@@ -171,12 +165,7 @@ pub struct SpawnReq<'io, 'a> {
 impl<'io, 'a> SpawnReq<'io, 'a> {
     #[inline]
     pub const fn new(opts: SpawnOpts<'a>) -> Self {
-        Self {
-            program: opts.program,
-            args: opts.args,
-            env: opts.env,
-            _brand: PhantomData,
-        }
+        Self { program: opts.program, args: opts.args, env: opts.env, _brand: PhantomData }
     }
 
     #[blaze::consumes]
@@ -390,8 +379,7 @@ impl<'io, 'a> SimProcsHandler<'io, 'a> {
         };
 
         if let Some(slot_idx) = self.free_list.pop() {
-            let Some(entry) = usize::try_from(slot_idx).ok().and_then(|idx| self.slots.get_mut(idx))
-            else {
+            let Some(entry) = usize::try_from(slot_idx).ok().and_then(|idx| self.slots.get_mut(idx)) else {
                 return Err(ProcsReqError::TableFull { max_children: self.max_children });
             };
             entry.state = SlotState::Live { exit, killed_by: None };
@@ -400,8 +388,8 @@ impl<'io, 'a> SimProcsHandler<'io, 'a> {
             return Ok(ChildHandle::new(slot_idx, entry.generation, self.brand));
         }
 
-        let slot_idx = u32::try_from(self.slots.len())
-            .map_err(|_| ProcsReqError::TableFull { max_children: self.max_children })?;
+        let slot_idx =
+            u32::try_from(self.slots.len()).map_err(|_| ProcsReqError::TableFull { max_children: self.max_children })?;
         if slot_idx >= self.max_children {
             return Err(ProcsReqError::TableFull { max_children: self.max_children });
         }
@@ -410,10 +398,7 @@ impl<'io, 'a> SimProcsHandler<'io, 'a> {
         // wait. The free list is empty here, so reserve for all slots.
         self.free_list.try_reserve(self.slots.len() + 1).map_err(|_| ProcsReqError::OutOfMemory)?;
         self.slots
-            .try_push(ChildSlot {
-                generation,
-                state: SlotState::Live { exit, killed_by: None },
-            })
+            .try_push(ChildSlot { generation, state: SlotState::Live { exit, killed_by: None } })
             .map_err(|_| ProcsReqError::OutOfMemory)?;
         self.live_children = self.live_children.saturating_add(1);
         self.spawned_count = self.spawned_count.saturating_add(1);
@@ -439,9 +424,7 @@ impl<'io, 'a> SimProcsHandler<'io, 'a> {
                 }
                 Ok(())
             }
-            SlotState::Vacant | SlotState::Retired => {
-                Err(ProcsReqError::StaleHandle { slot, generation })
-            }
+            SlotState::Vacant | SlotState::Retired => Err(ProcsReqError::StaleHandle { slot, generation }),
         }
     }
 

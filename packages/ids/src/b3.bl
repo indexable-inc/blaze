@@ -5,11 +5,11 @@
 mod tests;
 
 pub use blaze_blake3::{BLOCK_LEN, CHUNK_LEN, OUT_LEN};
-use blaze_int::Int;
 use blaze_blake3::{
     CHUNK_END, CHUNK_START, PARENT, ROOT, broadcast, bytes_of,
     lanes::{block_words, columns, rows_of},
 };
+use blaze_int::Int;
 
 /// What [`context_key`] makes of a key-derivation context, the key every input under that
 /// context is hashed with.
@@ -20,7 +20,12 @@ pub const BACKEND: &str = "blaze-blake3";
 
 /// A message's hash, in BLAKE3's own mode, its key the IV.
 #[inline]
-#[blaze::limit(block, io, suspend, positions, state,
+#[blaze::limit(
+    block,
+    io,
+    suspend,
+    positions,
+    state,
     trusted = "CPU dispatch selects equivalent compression widths. The cached feature bits cannot change the digest."
 )]
 pub fn hash(bytes: &[u8]) -> [u8; 32] {
@@ -33,7 +38,12 @@ pub fn hash(bytes: &[u8]) -> [u8; 32] {
 /// `context`'s key for [`derive_key_with`] and [`Hasher::new_from_context_key`]: official
 /// BLAKE3's `hazmat::hash_derive_key_context`.
 #[inline]
-#[blaze::limit(block, io, suspend, positions, state,
+#[blaze::limit(
+    block,
+    io,
+    suspend,
+    positions,
+    state,
     trusted = "CPU dispatch selects equivalent compression widths. The cached feature bits cannot change the digest."
 )]
 pub fn context_key(context: &str) -> ContextKey {
@@ -43,7 +53,12 @@ pub fn context_key(context: &str) -> ContextKey {
 /// `material`'s derived key under the context whose [`context_key`] is `key`: what a
 /// [`Hasher::new_from_context_key`] fed `material` finalizes to, with no hasher.
 #[inline]
-#[blaze::limit(block, io, suspend, positions, state,
+#[blaze::limit(
+    block,
+    io,
+    suspend,
+    positions,
+    state,
     trusted = "CPU dispatch selects equivalent compression widths. The cached feature bits cannot change the digest."
 )]
 pub fn derive_key_with(key: &ContextKey, material: &[u8]) -> [u8; 32] {
@@ -85,7 +100,12 @@ pub(crate) fn tree(context: Option<&ContextKey>, prefix: &[u8], bytes: &[u8]) ->
 /// Only the top compression takes ROOT. Recursion is bounded by the bit width
 /// of the chunk count, and only the rightmost tail can need the stream engine.
 pub(crate) fn subtree<const N: usize>(
-    key: &Cv, flags: u32, prefix: &[u8], bytes: &[u8], counter: u64, root: u32,
+    key: &Cv,
+    flags: u32,
+    prefix: &[u8],
+    bytes: &[u8],
+    counter: u64,
+    root: u32,
 ) -> Option<Cv> {
     let len = prefix.len().checked_add(bytes.len())?;
     if len == N * CHUNK_LEN || len == 2 * N * CHUNK_LEN {
@@ -108,8 +128,7 @@ pub(crate) fn subtree<const N: usize>(
 
 fn parent(key: &Cv, flags: u32, left: Cv, right: Cv) -> Cv {
     let block = parent_words(left, right);
-    let [a, b, c, d, e, f, g, h, ..] =
-        blaze_blake3::compress(key, &block, 0, BLOCK_LEN_U32, flags | PARENT);
+    let [a, b, c, d, e, f, g, h, ..] = blaze_blake3::compress(key, &block, 0, BLOCK_LEN_U32, flags | PARENT);
     [a, b, c, d, e, f, g, h]
 }
 
@@ -121,9 +140,7 @@ fn parent_words<T>(left: [T; 8], right: [T; 8]) -> [T; 16] {
 
 /// With two vectors, lane i of the first holds chunk 2i and lane i of the
 /// second holds chunk 2i+1. Their columns are already in parent message order.
-fn stripe<const N: usize>(
-    key: &Cv, flags: u32, prefix: &[u8], bytes: &[u8], counter: u64, root: u32,
-) -> Option<Cv> {
+fn stripe<const N: usize>(key: &Cv, flags: u32, prefix: &[u8], bytes: &[u8], counter: u64, root: u32) -> Option<Cv> {
     let step = (prefix.len() + bytes.len()) / (N * CHUNK_LEN);
     let initial = broadcast::<N>(key);
     let chunks = |odd: usize| {
@@ -265,9 +282,8 @@ mod native {
     use blaze_blake3::{IV, SCHEDULE};
 
     use core::arch::x86_64::{
-        __m256i as Word, _mm256_add_epi32 as add, _mm256_broadcastsi128_si256, _mm256_or_si256,
+        __m256i as Word, _mm_setr_epi8, _mm256_add_epi32 as add, _mm256_broadcastsi128_si256, _mm256_or_si256,
         _mm256_shuffle_epi8, _mm256_slli_epi32, _mm256_srli_epi32, _mm256_xor_si256 as xor,
-        _mm_setr_epi8,
     };
 
     const WIDTH: usize = 8;
@@ -294,8 +310,7 @@ mod native {
     #[target_feature(enable = "avx2")]
     fn round<const R: usize>(state: &mut [Word; 16], m: &[Word; 16]) {
         // Constant indices keep the permutation out of the register data path.
-        let [i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, i14, i15] =
-            const { permutation(R) };
+        let [i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, i14, i15] = const { permutation(R) };
         let word = |index: usize| match m.get(index) {
             Some(&value) => value,
             None => panic!("invalid BLAKE3 message index {index} in round {R}"),
@@ -329,9 +344,22 @@ mod native {
         let [a, b, c, d, e, f, g, h] = cv.map(|words| load(&words));
         let [i, j, k, l, ..] = IV;
         let mut state = [
-            a, b, c, d, e, f, g, h,
-            splat(i), splat(j), splat(k), splat(l),
-            load(&low), load(&high), load(&len), splat(flags),
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            g,
+            h,
+            splat(i),
+            splat(j),
+            splat(k),
+            splat(l),
+            load(&low),
+            load(&high),
+            load(&len),
+            splat(flags),
         ];
         round::<0>(&mut state, &m);
         round::<1>(&mut state, &m);
@@ -386,13 +414,7 @@ pub use blaze_blake3::{
 pub(crate) struct Many;
 
 impl crate::many::Leading for Many {
-    fn leading_blocks(
-        key: &[u32; 8],
-        inputs: &[&[u8]],
-        members: &[u32],
-        blocks: usize,
-        cvs: &mut [[u32; 8]],
-    ) {
+    fn leading_blocks(key: &[u32; 8], inputs: &[&[u8]], members: &[u32], blocks: usize, cvs: &mut [[u32; 8]]) {
         crate::many::leading_lanes(key, inputs, members, blocks, cvs);
     }
 

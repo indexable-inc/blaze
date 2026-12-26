@@ -57,12 +57,8 @@ impl SiliconHostInfo {
     pub fn status_for(&self, target: AcceleratorTarget) -> AcceleratorStatus {
         match target {
             AcceleratorTarget::MetalGpu if self.metal.is_some() => AcceleratorStatus::Available,
-            AcceleratorTarget::AppleAne if self.ane.is_some_and(|info| info.has_ane) => {
-                AcceleratorStatus::Available
-            }
-            AcceleratorTarget::MetalGpu | AcceleratorTarget::AppleAne => {
-                AcceleratorStatus::Unavailable
-            }
+            AcceleratorTarget::AppleAne if self.ane.is_some_and(|info| info.has_ane) => AcceleratorStatus::Available,
+            AcceleratorTarget::MetalGpu | AcceleratorTarget::AppleAne => AcceleratorStatus::Unavailable,
             AcceleratorTarget::CpuSme2 => AcceleratorStatus::CpuInline,
             AcceleratorTarget::Cuda | AcceleratorTarget::Vulkan | AcceleratorTarget::ExternalNpu => {
                 AcceleratorStatus::DriverNotPresent
@@ -81,7 +77,9 @@ enum Ignore {
 impl blaze_error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
-            Self::OptionalAcceleratorProbe => "optional-accelerator-probe: discovery reports availability; opening the device returns its diagnostic",
+            Self::OptionalAcceleratorProbe => {
+                "optional-accelerator-probe: discovery reports availability; opening the device returns its diagnostic"
+            }
         }
     }
 }
@@ -116,9 +114,9 @@ impl SiliconHost {
 
     pub fn refuse_unsupported_target(target: AcceleratorTarget) -> SiliconError {
         match target {
-            AcceleratorTarget::CpuSme2 => SiliconError::UnsupportedPlatform(
-                ErrorMsg::from_str_trunc("CPU SME2 executes inline"),
-            ),
+            AcceleratorTarget::CpuSme2 => {
+                SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc("CPU SME2 executes inline"))
+            }
             AcceleratorTarget::Cuda | AcceleratorTarget::Vulkan | AcceleratorTarget::ExternalNpu => {
                 SiliconError::UnsupportedPlatform(ErrorMsg::from_text(|out| {
                     out.show(&target).str(" driver is not present")
@@ -151,17 +149,15 @@ impl AneTensorDesc {
         }
         self.shape.iter().try_fold(1usize, |count, &dim| {
             count.checked_mul(dim).ok_or_else(|| {
-                SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-                    "ANE tensor element count overflow",
-                ))
+                SiliconError::InvalidArgument(ErrorMsg::from_str_trunc("ANE tensor element count overflow"))
             })
         })
     }
 
     pub fn byte_len_f16(&self) -> Result<usize, SiliconError> {
-        self.elem_count()?.checked_mul(2).ok_or_else(|| {
-            SiliconError::InvalidArgument(ErrorMsg::from_str_trunc("ANE FP16 byte length overflow"))
-        })
+        self.elem_count()?
+            .checked_mul(2)
+            .ok_or_else(|| SiliconError::InvalidArgument(ErrorMsg::from_str_trunc("ANE FP16 byte length overflow")))
     }
 }
 
@@ -212,39 +208,46 @@ impl AneTensorTable {
     fn new(descs: &[AneTensorDesc], kind: &str) -> Result<Self, SiliconError> {
         if descs.is_empty() || descs.len() > MAX_ANE_TENSORS {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_text(|out| {
-                out.str("ANE graph requires 1..=").show(&MAX_ANE_TENSORS).str(" ")
-                    .str(kind).str(" tensors, got ").show(&descs.len())
+                out.str("ANE graph requires 1..=")
+                    .show(&MAX_ANE_TENSORS)
+                    .str(" ")
+                    .str(kind)
+                    .str(" tensors, got ")
+                    .show(&descs.len())
             })));
         }
         for desc in descs {
             desc.byte_len_f16()?;
         }
-        let mut table = Self {
-            descs: [AneTensorDesc { shape: [0; 4] }; MAX_ANE_TENSORS],
-            len: descs.len(),
-        };
+        let mut table = Self { descs: [AneTensorDesc { shape: [0; 4] }; MAX_ANE_TENSORS], len: descs.len() };
         for (slot, &desc) in table.descs.iter_mut().zip(descs) {
             *slot = desc;
         }
         Ok(table)
     }
 
-    fn validate(
-        &self,
-        descs: impl ExactSizeIterator<Item = AneTensorDesc>,
-        kind: &str,
-    ) -> Result<(), SiliconError> {
+    fn validate(&self, descs: impl ExactSizeIterator<Item = AneTensorDesc>, kind: &str) -> Result<(), SiliconError> {
         if descs.len() != self.len {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_text(|out| {
-                out.str("ANE graph expected ").show(&self.len).str(" ").str(kind)
-                    .str(" tensors, got ").show(&descs.len())
+                out.str("ANE graph expected ")
+                    .show(&self.len)
+                    .str(" ")
+                    .str(kind)
+                    .str(" tensors, got ")
+                    .show(&descs.len())
             })));
         }
         for (index, (got, expected)) in descs.zip(self.descs.iter()).enumerate() {
             if got != *expected {
                 return Err(SiliconError::InvalidArgument(ErrorMsg::from_text(|out| {
-                    out.str("ANE ").str(kind).str(" tensor ").show(&index).str(" shape ")
-                        .show(&got.shape).str(", expected ").show(&expected.shape)
+                    out.str("ANE ")
+                        .str(kind)
+                        .str(" tensor ")
+                        .show(&index)
+                        .str(" shape ")
+                        .show(&got.shape)
+                        .str(", expected ")
+                        .show(&expected.shape)
                 })));
             }
         }
@@ -266,9 +269,7 @@ impl AneGraphBackend {
     pub fn open() -> Result<Self, SiliconError> {
         let info = AneDeviceInfo::query()?;
         if !info.has_ane {
-            return Err(SiliconError::AneUnavailable(ErrorMsg::from_str_trunc(
-                "host reports no Apple Neural Engine",
-            )));
+            return Err(SiliconError::AneUnavailable(ErrorMsg::from_str_trunc("host reports no Apple Neural Engine")));
         }
         Ok(Self { info })
     }
@@ -300,9 +301,6 @@ impl AneGraphBackend {
     ) -> Result<AneEvalTiming, SiliconError> {
         graph.inputs.validate(inputs.iter().map(|buf| buf.desc()), "input")?;
         graph.outputs.validate(outputs.iter().map(|buf| buf.desc()), "output")?;
-        graph.program.evaluate_surfaces(
-            inputs.iter().map(|buf| &buf.surface),
-            outputs.iter().map(|buf| &buf.surface),
-        )
+        graph.program.evaluate_surfaces(inputs.iter().map(|buf| &buf.surface), outputs.iter().map(|buf| &buf.surface))
     }
 }

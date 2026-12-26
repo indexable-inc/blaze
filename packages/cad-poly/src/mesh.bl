@@ -9,7 +9,8 @@
 use blaze_blake3::Hasher;
 use blaze_cad_mesh::{
     CheckOpts, MaterialRole, Mesh, MeshLimits, PartId, Proof, Soup, Twins, WeldOpts, Welded, check,
-    geom::{narrow, wide}, weld,
+    geom::{narrow, wide},
+    weld,
 };
 use blaze_int::idx;
 use blaze_math::{acos, cos, sin};
@@ -19,8 +20,8 @@ use blaze_units::{Area, Length, Volume};
 
 use crate::PolyError;
 use crate::vec3::{
-    add, cross, dot, is_finite_p3, item, len, u32_len, plus_zero, plus_zero_p3, polygon_centroid, polygon_normal, push_cap,
-    signed_area2, sub, triangulate_face_3d, triangulate_polygon_with_holes, MAX_RING_VERTICES,
+    MAX_RING_VERTICES, add, cross, dot, is_finite_p3, item, len, plus_zero, plus_zero_p3, polygon_centroid,
+    polygon_normal, push_cap, signed_area2, sub, triangulate_face_3d, triangulate_polygon_with_holes, u32_len,
 };
 
 // Bound both vertex and corner counts at insertion. Faces, edges and triangles
@@ -57,12 +58,7 @@ pub type MatId(pub u16)
 
 /// Per-face topological lineage and semantic metadata.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub type FaceMeta(
-    pub lineage: LineageId,
-    pub tag: FaceTag,
-    pub op: OpId,
-    pub mat: MatId,
-)
+pub type FaceMeta(pub lineage: LineageId, pub tag: FaceTag, pub op: OpId, pub mat: MatId)
 
 /// Directed half-edge belonging to a single n-gon face.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,8 +84,7 @@ impl HalfEdge {
         }
         let face = mesh.face_vertices(self.face);
         let slot = idx(self.slot);
-        face.get(slot) == Some(&self.origin)
-            && face.get(slot + 1).or_else(|| face.first()) == Some(&self.target)
+        face.get(slot) == Some(&self.origin) && face.get(slot + 1).or_else(|| face.first()) == Some(&self.target)
     }
 
     fn endpoints(self) -> (u32, u32) {
@@ -99,19 +94,11 @@ impl HalfEdge {
 
 /// Undirected edge uniting all coincident half-edges between `v0 < v1`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub type PolyEdge(
-    pub v0: u32,
-    pub v1: u32,
-    pub half_start: u32,
-    pub half_count: u32,
-)
+pub type PolyEdge(pub v0: u32, pub v1: u32, pub half_start: u32, pub half_count: u32)
 
 /// Deterministic on-demand half-edge / edge adjacency built in O(E log E) by sorting.
 #[blaze::linear]
-pub type EdgeAdjacency(
-    edges: CompactVec<PolyEdge>,
-    halves: CompactVec<HalfEdge>,
-)
+pub type EdgeAdjacency(edges: CompactVec<PolyEdge>, halves: CompactVec<HalfEdge>)
 
 impl EdgeAdjacency {
     // Mesh and adjacency can be passed independently. Every original face slot
@@ -237,41 +224,25 @@ impl PolyInvariants {
     /// Exact polyhedral volume, or zero for a caller-supplied nonfinite value.
     #[inline]
     pub fn volume(self) -> Volume {
-        if self.signed_volume.is_finite() {
-            Volume::m3(self.signed_volume)
-        } else {
-            Volume::ZERO
-        }
+        if self.signed_volume.is_finite() { Volume::m3(self.signed_volume) } else { Volume::ZERO }
     }
 
     /// Exact surface area, or zero for a caller-supplied nonfinite value.
     #[inline]
     pub fn area(self) -> Area {
-        if self.surface_area.is_finite() {
-            Area::m2(self.surface_area)
-        } else {
-            Area::ZERO
-        }
+        if self.surface_area.is_finite() { Area::m2(self.surface_area) } else { Area::ZERO }
     }
 }
 
 /// Owned triangle-soup buffers bridging directly into [`blaze_cad_mesh::Soup`].
 #[blaze::linear]
-pub type SoupBuffers(
-    corners: CompactVec<[[f32; 3]; 3]>,
-    parts: CompactVec<PartId>,
-    roles: CompactVec<MaterialRole>,
-)
+pub type SoupBuffers(corners: CompactVec<[[f32; 3]; 3]>, parts: CompactVec<PartId>, roles: CompactVec<MaterialRole>)
 
 impl SoupBuffers {
     /// Borrow as a [`blaze_cad_mesh::Soup`] with zero copies.
     #[inline]
     pub fn as_soup(self) -> Soup<'_> {
-        Soup {
-            corners: self.corners.as_slice(),
-            parts: self.parts.as_slice(),
-            roles: self.roles.as_slice(),
-        }
+        Soup { corners: self.corners.as_slice(), parts: self.parts.as_slice(), roles: self.roles.as_slice() }
     }
 
     /// Number of triangles in this soup.
@@ -587,14 +558,7 @@ impl PolyMesh {
                         return Err(PolyError::DegenerateFace);
                     }
                     let forward = a < b;
-                    let he = HalfEdge {
-                        origin: a,
-                        target: b,
-                        face: f,
-                        slot: u32_len(slot),
-                        edge: 0,
-                        forward,
-                    };
+                    let he = HalfEdge { origin: a, target: b, face: f, slot: u32_len(slot), edge: 0, forward };
                     if let Err(e) = push_cap(&mut halves, he) {
                         halves.free();
                         return Err(PolyError::Alloc(e));
@@ -603,9 +567,7 @@ impl PolyMesh {
             }
 
             halves.sort_unstable_by(|a, b| {
-                a.endpoints().cmp(&b.endpoints())
-                    .then_with(|| a.face.cmp(&b.face))
-                    .then_with(|| a.slot.cmp(&b.slot))
+                a.endpoints().cmp(&b.endpoints()).then_with(|| a.face.cmp(&b.face)).then_with(|| a.slot.cmp(&b.slot))
             });
 
             let mut edges: CompactVec<PolyEdge> = match CompactVec::try_with_capacity(halves.len() / 2 + 1) {
@@ -626,12 +588,7 @@ impl PolyMesh {
                     half.edge = edge_id;
                     count += 1;
                 }
-                let pe = PolyEdge {
-                    v0: lo,
-                    v1: hi,
-                    half_start: u32_len(start),
-                    half_count: count,
-                };
+                let pe = PolyEdge { v0: lo, v1: hi, half_start: u32_len(start), half_count: count };
                 if let Err(e) = push_cap(&mut edges, pe) {
                     edges.free();
                     halves.free();
@@ -652,7 +609,11 @@ impl PolyMesh {
     }
 
     /// Computes exact [`PolyInvariants`] reusing an already-built [`EdgeAdjacency`].
-    pub fn invariants_with_adjacency(self, adj: &EdgeAdjacency, move scratch: Alloc<'_>) -> Result<PolyInvariants, PolyError> {
+    pub fn invariants_with_adjacency(
+        self,
+        adj: &EdgeAdjacency,
+        move scratch: Alloc<'_>,
+    ) -> Result<PolyInvariants, PolyError> {
         adj.validate_for(self)?;
         let vc = self.vertex_count();
         let fc = self.face_count();
@@ -806,15 +767,12 @@ impl PolyMesh {
                 return Err(PolyError::NonFiniteCoordinate);
             }
 
-            let is_manifold = fc > 0 && non_manifold_edges == 0 && non_manifold_vertices == 0 && inconsistent_edges == 0;
+            let is_manifold =
+                fc > 0 && non_manifold_edges == 0 && non_manifold_vertices == 0 && inconsistent_edges == 0;
             let euler = i64::from(used_vertex_count) - i64::from(ec) + i64::from(fc);
             let genus = if is_watertight && is_manifold {
                 let two_c_minus_chi = 2 * i64::from(connected_components) - euler;
-                if two_c_minus_chi % 2 == 0 {
-                    Some(two_c_minus_chi / 2)
-                } else {
-                    None
-                }
+                if two_c_minus_chi % 2 == 0 { Some(two_c_minus_chi / 2) } else { None }
             } else {
                 None
             };
@@ -889,15 +847,7 @@ impl PolyMesh {
     /// Triangulates and welds into a [`blaze_cad_mesh::Welded`] mesh via [`blaze_cad_mesh::Soup`].
     pub fn to_welded_mesh<'a>(self, move alloc: Alloc<'a>, move scratch: Alloc<'_>) -> Result<Welded<'a>, PolyError> {
         let buffers = crate::guard(self.to_soup_buffers(scratch, scratch)?, scratch);
-        let res = weld(
-            buffers.as_soup(),
-            WeldOpts {
-                twins: Twins::Keep,
-                limits: MeshLimits::SHIPPED,
-                alloc,
-                scratch,
-            },
-        );
+        let res = weld(buffers.as_soup(), WeldOpts { twins: Twins::Keep, limits: MeshLimits::SHIPPED, alloc, scratch });
         match move res {
             Ok(welded) => Ok(move welded),
             Err(e) => Err(PolyError::Weld(e)),
@@ -907,20 +857,18 @@ impl PolyMesh {
     /// Triangulates, welds via [`blaze_cad_mesh::Soup`], and runs [`blaze_cad_mesh::check`] to
     /// prove closure, manifoldness, orientation, and positive volume, returning the verified
     /// [`blaze_cad_mesh::Mesh`] and its [`Proof`].
-    pub fn to_verified_mesh<'a>(self, move alloc: Alloc<'a>, move scratch: Alloc<'_>) -> Result<(Mesh<'a>, Proof), PolyError> {
+    pub fn to_verified_mesh<'a>(
+        self,
+        move alloc: Alloc<'a>,
+        move scratch: Alloc<'_>,
+    ) -> Result<(Mesh<'a>, Proof), PolyError> {
         let welded = self.to_welded_mesh(alloc, scratch)?;
         // Soup welding keeps only one copy of coincident triangles, even across
         // material roles. A proof of the repaired shell would hide that loss.
         if welded.duplicates != 0 {
             return Err(PolyError::NonManifoldEdge);
         }
-        let proof = match check(
-            welded.mesh.view(),
-            CheckOpts {
-                limits: MeshLimits::SHIPPED,
-                scratch,
-            },
-        ) {
+        let proof = match check(welded.mesh.view(), CheckOpts { limits: MeshLimits::SHIPPED, scratch }) {
             Ok(verified) => verified.proof(),
             Err(defect) => return Err(PolyError::Verify(defect)),
         };
@@ -971,7 +919,12 @@ fn dsu_join(parent: &mut [u32], a: u32, b: u32) -> Result<bool, PolyError> {
 
 /// Creates an exact-plane axis-aligned box centered at the origin with dimensions `(sx, sy, sz)`.
 /// Produces 8 vertices and 6 exact quad faces with outward CCW winding and semantic tags.
-pub fn box_poly(move sx: Length, move sy: Length, move sz: Length, move alloc: Alloc<'_>) -> Result<PolyMesh, PolyError> {
+pub fn box_poly(
+    move sx: Length,
+    move sy: Length,
+    move sz: Length,
+    move alloc: Alloc<'_>,
+) -> Result<PolyMesh, PolyError> {
     if !sx.is_positive() || !sy.is_positive() || !sz.is_positive() {
         return Err(PolyError::InvalidParameter);
     }
@@ -1006,12 +959,7 @@ pub fn box_poly(move sx: Length, move sy: Length, move sz: Length, move alloc: A
     ];
     for (verts, tag) in move faces {
         let lineage = mesh.alloc_lineage()?;
-        let meta = FaceMeta {
-            lineage,
-            tag,
-            op,
-            mat: MatId(0),
-        };
+        let meta = FaceMeta { lineage, tag, op, mat: MatId(0) };
         mesh.add_face(&verts, meta, alloc)?;
     }
     Ok(LinearGuard::dismiss(move mesh))
@@ -1035,7 +983,13 @@ impl PolyMesh {
         Ok(())
     }
 
-    fn add_regular_walls(mut self, sides: u32, move apex: Option<u32>, move op: OpId, move alloc: Alloc<'_>) -> Result<(), PolyError> {
+    fn add_regular_walls(
+        mut self,
+        sides: u32,
+        move apex: Option<u32>,
+        move op: OpId,
+        move alloc: Alloc<'_>,
+    ) -> Result<(), PolyError> {
         for k in 0..sides {
             let next = (k + 1) % sides;
             let meta = FaceMeta { lineage: self.alloc_lineage()?, tag: FaceTag::SIDE, op, mat: MatId(0) };
@@ -1050,7 +1004,12 @@ impl PolyMesh {
 
 /// Creates a regular `sides`-sided prism centered at the origin with circumradius `radius`
 /// and total height `height` (`sides >= 3`). Top and bottom are true `sides`-gons.
-pub fn prism_poly(move radius: Length, move height: Length, sides: u32, move alloc: Alloc<'_>) -> Result<PolyMesh, PolyError> {
+pub fn prism_poly(
+    move radius: Length,
+    move height: Length,
+    sides: u32,
+    move alloc: Alloc<'_>,
+) -> Result<PolyMesh, PolyError> {
     if !radius.is_positive() || !height.is_positive() || sides < 3 || idx(sides) > MAX_RING_VERTICES {
         return Err(PolyError::InvalidParameter);
     }
@@ -1082,7 +1041,12 @@ pub fn prism_poly(move radius: Length, move height: Length, sides: u32, move all
 
 /// Creates a cylinder centered at the origin with `radius`, `height`, and `segments >= 3`.
 #[inline]
-pub fn cylinder_poly(move radius: Length, move height: Length, segments: u32, move alloc: Alloc<'_>) -> Result<PolyMesh, PolyError> {
+pub fn cylinder_poly(
+    move radius: Length,
+    move height: Length,
+    segments: u32,
+    move alloc: Alloc<'_>,
+) -> Result<PolyMesh, PolyError> {
     prism_poly(radius, height, segments, alloc)
 }
 
@@ -1128,9 +1092,8 @@ pub fn cone_poly(
         Ok(())
     };
     let pointed = top_radius.as_nm() == 0;
-    let caps = add_cap(rb, -hz, FaceTag::BOTTOM).and_then(|()| {
-        if pointed { Ok(()) } else { add_cap(rt, hz, FaceTag::TOP) }
-    });
+    let caps =
+        add_cap(rb, -hz, FaceTag::BOTTOM).and_then(|()| if pointed { Ok(()) } else { add_cap(rt, hz, FaceTag::TOP) });
     let result = caps.and_then(|()| {
         let apex = if pointed { Some(mesh.add_vertex([0.0, 0.0, hz], alloc)?) } else { None };
         mesh.add_regular_walls(segments, apex, op, alloc)

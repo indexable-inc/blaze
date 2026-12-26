@@ -1,14 +1,16 @@
 //! Run specs and grant arguments round-trip without launching a program.
 
+use crate::{
+    grant::{Kind, LaunchAlloc, Manifest, Param},
+    spec::{
+        self, GrantArgError, GrantName, Granted, Layer, Layers, Provider, RunLimits, RunSpec, Scope, Stream, grant_arg,
+    },
+};
 use blaze_audio::AudioOut;
 use blaze_device::Notify;
 use blaze_own::{String, Vec};
-use blaze_runtime::{test::expect_ok, Plant};
+use blaze_runtime::{Plant, test::expect_ok};
 use blaze_sim::{Broke, Config, Tape};
-use crate::{
-    grant::{Kind, LaunchAlloc, Manifest, Param},
-    spec::{self, GrantArgError, GrantName, Granted, Layer, Layers, Provider, RunLimits, RunSpec, Scope, Stream, grant_arg},
-};
 
 fn a() -> LaunchAlloc {
     blaze_own::testing::heap().shared()
@@ -55,13 +57,17 @@ fn plan(tape: &Tape) -> RunSpec<LaunchAlloc> {
             one.provider = Some([Provider::Real, Provider::Fake, Provider::Replay][tape.index(3, "which")]);
         }
         if tape.coin("layers") {
-            one.layers = Some(Layers::NONE.with(Layer::Record).with([Layer::Overlay, Layer::Ask][tape.index(2, "layer")]));
+            one.layers =
+                Some(Layers::NONE.with(Layer::Record).with([Layer::Overlay, Layer::Ask][tape.index(2, "layer")]));
         }
         spec.put_grant(one);
     }
     spec.provider = [Provider::Real, Provider::Fake][tape.index(2, "run provider")];
     spec.seed = tape.next_u64("seed");
-    spec.limits = RunLimits { memory: tape.coin("memory").then(|| tape.next_u64("most")), time_ms: tape.coin("time").then_some(1500) };
+    spec.limits = RunLimits {
+        memory: tape.coin("memory").then(|| tape.next_u64("most")),
+        time_ms: tape.coin("time").then_some(1500),
+    };
     spec.streams.stderr = match tape.coin("stderr") {
         true => Stream::File(text("err.log")),
         false => Stream::Null,
@@ -73,7 +79,8 @@ fn plan(tape: &Tape) -> RunSpec<LaunchAlloc> {
 /// same id; and one changed field changes the digest.
 fn run(spec: &RunSpec<LaunchAlloc>, _plant: Plant) -> Result<(), Broke> {
     let bytes = spec.write(a());
-    let back = RunSpec::read(bytes.as_bytes(), a()).map_err(|why| Broke::Oracle(std::format!("{why}\n{}", bytes.as_str())))?;
+    let back =
+        RunSpec::read(bytes.as_bytes(), a()).map_err(|why| Broke::Oracle(std::format!("{why}\n{}", bytes.as_str())))?;
     // A spec's value is its canonical text: equal bytes are the equal spec.
     if back.write(a()).as_bytes() != bytes.as_bytes() || back.digest(a()) != spec.digest(a()) {
         return Err(Broke::Oracle(std::format!("the round trip changed the bytes of {}", bytes.as_str())));
@@ -94,12 +101,23 @@ fn a_spec_round_trips_to_equal_bytes_and_an_equal_digest() {
 /// `--grant` text, read by the parameter's kind.
 #[test]
 fn a_grant_argument_is_read_by_its_parameters_kind() {
-    static M: Manifest =
-        Manifest::new(&[Param::new("out", Kind::Out), Param::new("data", Kind::Dir { write: false }), Param::new("api", Kind::Net)]);
+    static M: Manifest = Manifest::new(&[
+        Param::new("out", Kind::Out),
+        Param::new("data", Kind::Dir { write: false }),
+        Param::new("api", Kind::Net),
+    ]);
     let data = expect_ok(spec::grant_arg(&M, "data=fixtures", a()));
-    assert!(matches!(&data.scope, Scope::Dir { path, write: false } if path.as_str() == "fixtures"), "{:?}", data.scope);
+    assert!(
+        matches!(&data.scope, Scope::Dir { path, write: false } if path.as_str() == "fixtures"),
+        "{:?}",
+        data.scope
+    );
     let api = expect_ok(spec::grant_arg(&M, "api=listen:localhost:8080", a()));
-    assert!(matches!(&api.scope, Scope::Net { at, listen: true } if at.as_str() == "localhost:8080"), "{:?}", api.scope);
+    assert!(
+        matches!(&api.scope, Scope::Net { at, listen: true } if at.as_str() == "localhost:8080"),
+        "{:?}",
+        api.scope
+    );
     assert_eq!(spec::grant_arg(&M, "out=x", a()).map(|_| ()), Err(spec::GrantArgError::FillsItself));
     assert_eq!(spec::grant_arg(&M, "cache=x", a()).map(|_| ()), Err(spec::GrantArgError::NoParameter));
     assert_eq!(spec::grant_arg(&M, "data", a()).map(|_| ()), Err(spec::GrantArgError::NoEquals));
@@ -110,7 +128,11 @@ fn a_grant_argument_is_read_by_its_parameters_kind() {
 #[test]
 fn a_member_name_has_one_dot() {
     assert!(crate::grant::is_grant_name("inputs.a") && crate::grant::is_grant_name("inputs"));
-    assert!(!crate::grant::is_grant_name("inputs.a.b") && !crate::grant::is_grant_name(".a") && !crate::grant::is_grant_name("inputs."));
+    assert!(
+        !crate::grant::is_grant_name("inputs.a.b")
+            && !crate::grant::is_grant_name(".a")
+            && !crate::grant::is_grant_name("inputs.")
+    );
     assert!(!crate::spec::is_name("inputs.a"));
     assert_eq!(crate::grant::member_of("inputs.a", "inputs"), Some("a"));
     assert_eq!(crate::grant::member_of("inputsx.a", "inputs"), None);
@@ -127,9 +149,7 @@ fn a_device_grant_is_spelled_and_read_back() {
     let a = a();
     let granted = expect_ok(grant_arg(&NOTIFY, "speaker=device:left", a));
     // `Scope<A>`'s derived `PartialEq` needs `A: PartialEq`, which a launch allocator is not.
-    let is_whole = |s: &Scope<LaunchAlloc>, cap: &str, dev: Option<&str>| {
-        matches!(s, Scope::Whole { capability, device } if capability.as_str() == cap && device.as_ref().map(|d| d.as_str()) == dev)
-    };
+    let is_whole = |s: &Scope<LaunchAlloc>, cap: &str, dev: Option<&str>| matches!(s, Scope::Whole { capability, device } if capability.as_str() == cap && device.as_ref().map(|d| d.as_str()) == dev);
     assert!(is_whole(&granted.scope, "audio", Some("left")), "{:?}", granted.scope);
     let plain = expect_ok(grant_arg(&NOTIFY, "speaker=whole", a)).scope;
     assert!(is_whole(&plain, "audio", None), "{plain:?}");

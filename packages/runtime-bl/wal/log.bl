@@ -1,4 +1,4 @@
-use crate::crypto::{self, blake3_hash, CryptoError, Identity, PeerId};
+use crate::crypto::{self, CryptoError, Identity, PeerId, blake3_hash};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,21 +11,35 @@ pub enum WalError {
 }
 
 impl From<CryptoError> for WalError {
-    fn from(e: CryptoError) -> Self { Self::Crypto(e) }
+    fn from(e: CryptoError) -> Self {
+        Self::Crypto(e)
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct ValId(pub [u8; 32]);
 impl ValId {
-    pub fn to_hex(&self) -> String { crypto::to_hex(&self.0) }
-    pub fn from_hex(s: &str) -> Result<Self, CryptoError> { crypto::from_hex_32(s).map(Self) }
-    pub fn as_bytes(&self) -> &[u8; 32] { &self.0 }
+    pub fn to_hex(&self) -> String {
+        crypto::to_hex(&self.0)
+    }
+    pub fn from_hex(s: &str) -> Result<Self, CryptoError> {
+        crypto::from_hex_32(s).map(Self)
+    }
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct ChannelId(pub [u8; 32]);
 impl ChannelId {
-    pub fn to_hex(&self) -> String { crypto::to_hex(&self.0) }
-    pub fn from_hex(s: &str) -> Result<Self, CryptoError> { crypto::from_hex_32(s).map(Self) }
-    pub fn as_bytes(&self) -> &[u8; 32] { &self.0 }
+    pub fn to_hex(&self) -> String {
+        crypto::to_hex(&self.0)
+    }
+    pub fn from_hex(s: &str) -> Result<Self, CryptoError> {
+        crypto::from_hex_32(s).map(Self)
+    }
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 impl ChannelId {
     pub fn from_name_or_hex(s: &str) -> Self {
@@ -78,11 +92,15 @@ impl MediaTag {
 }
 
 impl From<MediaTag> for u16 {
-    fn from(media: MediaTag) -> Self { media.to_u16() }
+    fn from(media: MediaTag) -> Self {
+        media.to_u16()
+    }
 }
 
 impl From<u16> for MediaTag {
-    fn from(tag: u16) -> Self { Self::from_u16(tag) }
+    fn from(tag: u16) -> Self {
+        Self::from_u16(tag)
+    }
 }
 
 fn eq_ascii_lower(s: &str, target: &[u8]) -> bool {
@@ -194,9 +212,7 @@ impl LiveDatagram {
         if bytes.len() - pos != len {
             return Err(WalError::Invalid("live datagram payload length mismatch"));
         }
-        Ok(Self {
-            channel_id, stream_id, seq, pts_us, media_tag, payload: bytes[pos..].to_vec(),
-        })
+        Ok(Self { channel_id, stream_id, seq, pts_us, media_tag, payload: bytes[pos..].to_vec() })
     }
 }
 
@@ -219,8 +235,9 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    pub fn text(&self) -> Result<&str, std::str::Utf8Error> { std::str::from_utf8(&self.payload) }
-
+    pub fn text(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.payload)
+    }
 
     pub fn unsigned_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(MIN_LEN + self.payload.len());
@@ -244,9 +261,7 @@ impl Envelope {
     fn validate(&self) -> Result<(), WalError> {
         if self.magic != ENVELOPE_MAGIC
             || self.parent_count > 2
-            || self.parents[self.parent_count as usize..]
-                .iter()
-                .any(|p| *p != [0; 32])
+            || self.parents[self.parent_count as usize..].iter().any(|p| *p != [0; 32])
             || self.payload_len as usize != self.payload.len()
         {
             return Err(WalError::Invalid("noncanonical envelope"));
@@ -271,13 +286,23 @@ impl Envelope {
         let payload = bytes[pos..payload_end].to_vec();
         pos = payload_end;
         let env = Self {
-            magic, channel_id, seq, parent_count, parents, sender, kind, payload_len,
-            payload, sig: field::<64>(bytes, &mut pos)?,
+            magic,
+            channel_id,
+            seq,
+            parent_count,
+            parents,
+            sender,
+            kind,
+            payload_len,
+            payload,
+            sig: field::<64>(bytes, &mut pos)?,
         };
         env.validate()?;
         Ok(env)
     }
-    pub fn val_id(&self) -> ValId { ValId(blake3_hash(&self.encode())) }
+    pub fn val_id(&self) -> ValId {
+        ValId(blake3_hash(&self.encode()))
+    }
     pub fn sign_new(
         identity: &Identity,
         channel_id: [u8; 32],
@@ -308,8 +333,7 @@ impl Envelope {
     }
     pub fn verify_signature(&self, pk: &[u8; 32]) -> Result<(), WalError> {
         self.validate()?;
-        if PeerId::from_ed25519_pk(pk) != self.sender
-            || !crypto::ed25519_verify(pk, &self.unsigned_bytes(), &self.sig)
+        if PeerId::from_ed25519_pk(pk) != self.sender || !crypto::ed25519_verify(pk, &self.unsigned_bytes(), &self.sig)
         {
             return Err(WalError::Invalid("invalid envelope signature or sender"));
         }
@@ -317,7 +341,9 @@ impl Envelope {
     }
 }
 
-fn io_error(e: std::io::Error) -> WalError { WalError::Io(e.to_string()) }
+fn io_error(e: std::io::Error) -> WalError {
+    WalError::Io(e.to_string())
+}
 
 #[derive(Debug, Default)]
 pub struct ChannelWal {
@@ -326,8 +352,12 @@ pub struct ChannelWal {
     index: HashMap<ValId, usize>,
 }
 impl ChannelWal {
-    pub fn new() -> Self { Self::default() }
-    pub fn to_bytes(&self) -> Vec<u8> { self.data.clone() }
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.data.clone()
+    }
     pub fn from_bytes(data: &[u8]) -> Result<Self, WalError> {
         let mut wal = Self::new();
         wal.reload_from_bytes(data)?;
@@ -339,11 +369,21 @@ impl ChannelWal {
     pub fn save_file(&self, path: &str) -> Result<(), WalError> {
         std::fs::write(path, &self.data).map_err(io_error)
     }
-    pub fn envelopes(&self) -> &[Envelope] { &self.entries }
-    pub fn len(&self) -> usize { self.entries.len() }
-    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
-    pub fn contains(&self, id: &ValId) -> bool { self.index.contains_key(id) }
-    pub fn get(&self, id: &ValId) -> Option<&Envelope> { self.entries.get(*self.index.get(id)?) }
+    pub fn envelopes(&self) -> &[Envelope] {
+        &self.entries
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn contains(&self, id: &ValId) -> bool {
+        self.index.contains_key(id)
+    }
+    pub fn get(&self, id: &ValId) -> Option<&Envelope> {
+        self.entries.get(*self.index.get(id)?)
+    }
 
     pub fn append(&mut self, env: &Envelope) -> Result<bool, WalError> {
         env.validate()?;
@@ -365,7 +405,7 @@ impl ChannelWal {
     /// Validate the entire new suffix before publishing any entries.
     pub fn reload_from_bytes(&mut self, data: &[u8]) -> Result<usize, WalError> {
         if !data.starts_with(&self.data) {
-            let offset = self.data.iter().zip(data).take_while(|(a,b)| a == b).count() as u64;
+            let offset = self.data.iter().zip(data).take_while(|(a, b)| a == b).count() as u64;
             return Err(WalError::CorruptFrame { offset, reason: "log shrank or changed" });
         }
         let mut pos = self.data.len();
@@ -387,7 +427,9 @@ impl ChannelWal {
             let body = &data[body_start..body_end];
             pos = body_end;
             let digest = field::<32>(data, &mut pos).map_err(|_| bad("short checksum"))?;
-            if blake3_hash(&data[start..body_end]) != digest { return Err(bad("checksum mismatch")); }
+            if blake3_hash(&data[start..body_end]) != digest {
+                return Err(bad("checksum mismatch"));
+            }
             let env = Envelope::decode(body).map_err(|_| bad("invalid envelope"))?;
             pending.push((ValId(blake3_hash(body)), env));
         }
@@ -451,17 +493,23 @@ impl CursorStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChannelWal, CursorState, CursorStore, Envelope, Identity, KIND_MESSAGE,
-        LiveDatagram, MediaTag, STREAM_FLAG_FIN, StreamFrame, ValId, WalError, parse_media_tag};
+    use super::{
+        ChannelWal, CursorState, CursorStore, Envelope, Identity, KIND_MESSAGE, LiveDatagram, MediaTag,
+        STREAM_FLAG_FIN, StreamFrame, ValId, WalError, parse_media_tag,
+    };
 
     #[test]
     fn media() {
-        for (name, tag) in [("raw", MediaTag::Raw), ("PCM16", MediaTag::Pcm16),
-                            ("opus", MediaTag::Opus), ("53", MediaTag::Custom(53))] {
+        for (name, tag) in [
+            ("raw", MediaTag::Raw),
+            ("PCM16", MediaTag::Pcm16),
+            ("opus", MediaTag::Opus),
+            ("53", MediaTag::Custom(53)),
+        ] {
             let media_tag = parse_media_tag(name).unwrap();
             assert_eq!(MediaTag::from_u16(media_tag), tag);
-            let d = LiveDatagram { channel_id: [3; 32], stream_id: 7, seq: 4,
-                pts_us: 19, media_tag, payload: vec![1, 2] };
+            let d =
+                LiveDatagram { channel_id: [3; 32], stream_id: 7, seq: 4, pts_us: 19, media_tag, payload: vec![1, 2] };
             let mut bytes = d.encode();
             assert_eq!(LiveDatagram::decode(&bytes).unwrap(), d);
             bytes.pop();
@@ -492,7 +540,9 @@ mod tests {
             bytes[i] ^= 1;
             assert!(ChannelWal::from_bytes(&bytes).is_err());
             bytes[i] ^= 1;
-            if i > 0 { assert!(ChannelWal::from_bytes(&bytes[..i]).is_err()); }
+            if i > 0 {
+                assert!(ChannelWal::from_bytes(&bytes[..i]).is_err());
+            }
         }
         let mut replica = ChannelWal::new();
         bytes.push(0);

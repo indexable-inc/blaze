@@ -37,22 +37,14 @@ pub fn srgb_to_linear_u8(u: u8) -> f64 {
 #[inline]
 pub fn srgb_to_linear(c: f64) -> f64 {
     let c = unit(c);
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        pow((c + 0.055) / 1.055, 2.4)
-    }
+    if c <= 0.04045 { c / 12.92 } else { pow((c + 0.055) / 1.055, 2.4) }
 }
 
 /// Deterministic linear `[0, 1]` to sRGB `[0, 1]`.
 #[inline]
 pub fn linear_to_srgb(c: f64) -> f64 {
     let c = unit(c);
-    if c <= 0.0031308 {
-        c * 12.92
-    } else {
-        1.055 * pow(c, 1.0 / 2.4) - 0.055
-    }
+    if c <= 0.0031308 { c * 12.92 } else { 1.055 * pow(c, 1.0 / 2.4) - 0.055 }
 }
 
 /// Quantize a normalized `[0, 1]` channel to `u8`, rounded to nearest-even.

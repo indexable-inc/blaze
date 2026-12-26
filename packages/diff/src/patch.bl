@@ -90,24 +90,37 @@ impl<A: Allocator> Patch<'_, A> {
 }
 
 /// The part of an edit run that will appear in the patch.
-enum Part { First(usize), Last(usize), All }
+enum Part {
+    First(usize),
+    Last(usize),
+    All,
+}
 
 fn segment<'a, T>(old: &'a [T], new: &'a [T], op: Op) -> &'a [T] {
     match op {
         Op::Equal { old_start, len, .. } | Op::Delete { old_start, len } => old.get(old_start..old_start + len),
         Op::Insert { new_start, len } => new.get(new_start..new_start + len),
-    }.unwrap_or(&[])
+    }
+    .unwrap_or(&[])
 }
 
 /// Only split what the reader will see. The script uses byte coordinates on
 /// line boundaries, while hunk headers and context use line coordinates.
 pub(crate) fn text_hunks<'a, A: Allocator + Copy>(
-    old: &'a str, new: &'a str, bytes: &[Op], context: usize, alloc: A, plant: DiffPlant,
+    old: &'a str,
+    new: &'a str,
+    bytes: &[Op],
+    context: usize,
+    alloc: A,
+    plant: DiffPlant,
 ) -> Result<Vec<Hunk<'a, A>, A>, DiffError> {
-    let text = |op: Op| match op {
-        Op::Equal { old_start, len, .. } | Op::Delete { old_start, len } => old.get(old_start..old_start + len),
-        Op::Insert { new_start, len } => new.get(new_start..new_start + len),
-    }.unwrap_or("");
+    let text = |op: Op| {
+        match op {
+            Op::Equal { old_start, len, .. } | Op::Delete { old_start, len } => old.get(old_start..old_start + len),
+            Op::Insert { new_start, len } => new.get(new_start..new_start + len),
+        }
+        .unwrap_or("")
+    };
     let mut ops = Vec::try_with_capacity_in(bytes.len(), alloc).map_err(DiffError::Alloc)?;
     let (mut left, mut right) = (0, 0);
     for &op in bytes {
@@ -117,8 +130,12 @@ pub(crate) fn text_hunks<'a, A: Allocator + Copy>(
             Op::Delete { .. } => Op::Delete { old_start: left, len },
             Op::Insert { .. } => Op::Insert { new_start: right, len },
         };
-        if !matches!(op, Op::Insert { .. }) { left += len; }
-        if !matches!(op, Op::Delete { .. }) { right += len; }
+        if !matches!(op, Op::Insert { .. }) {
+            left += len;
+        }
+        if !matches!(op, Op::Delete { .. }) {
+            right += len;
+        }
         ops.try_push(lines).map_err(|r| DiffError::Alloc(r.why))?;
     }
     assemble(ops.as_slice(), context, alloc, plant, |at, part| {
@@ -151,18 +168,24 @@ pub(crate) fn build_hunks<'a, A: Allocator + Copy>(
             Part::First(n) => run.get(..n),
             Part::Last(n) => run.get(run.len().saturating_sub(n)..),
             Part::All => Some(run),
-        }.unwrap_or(&[]).iter().copied()
+        }
+        .unwrap_or(&[])
+        .iter()
+        .copied()
     })
 }
 
 fn assemble<'a, A: Allocator + Copy, I: Iterator<Item = &'a str>>(
-    ops: &[Op], context: usize, alloc: A, plant: DiffPlant, rows: impl Fn(usize, Part) -> I,
+    ops: &[Op],
+    context: usize,
+    alloc: A,
+    plant: DiffPlant,
+    rows: impl Fn(usize, Part) -> I,
 ) -> Result<Vec<Hunk<'a, A>, A>, DiffError> {
     let mut hunks = Vec::new_in(alloc);
 
-    let mut changes = ops.iter().enumerate()
-        .filter_map(|(idx, op)| (!matches!(op, Op::Equal { .. })).then_some(idx))
-        .peekable();
+    let mut changes =
+        ops.iter().enumerate().filter_map(|(idx, op)| (!matches!(op, Op::Equal { .. })).then_some(idx)).peekable();
     while let Some(first_change_op) = changes.next() {
         let mut last_change_op = first_change_op;
         while let Some(&next_op_idx) = changes.peek() {
@@ -183,22 +206,17 @@ fn assemble<'a, A: Allocator + Copy, I: Iterator<Item = &'a str>>(
         }
 
         let preceding = first_change_op.checked_sub(1).and_then(|idx| ops.get(idx));
-        let (lead_old_start, lead_new_start, lead_len) = if let Some(&Op::Equal { old_start, new_start, len }) = preceding
-        {
-            let take = len.min(context);
-            (old_start + len - take, new_start + len - take, take)
-        } else {
-            let (os, ns) = op_start_coords(ops, first_change_op);
-            (os, ns, 0)
-        };
+        let (lead_old_start, lead_new_start, lead_len) =
+            if let Some(&Op::Equal { old_start, new_start, len }) = preceding {
+                let take = len.min(context);
+                (old_start + len - take, new_start + len - take, take)
+            } else {
+                let (os, ns) = op_start_coords(ops, first_change_op);
+                (os, ns, 0)
+            };
 
-        let trail_len = if let Some(&Op::Equal { len, .. }) =
-            ops.get(last_change_op + 1)
-        {
-            len.min(context)
-        } else {
-            0
-        };
+        let trail_len =
+            if let Some(&Op::Equal { len, .. }) = ops.get(last_change_op + 1) { len.min(context) } else { 0 };
 
         // A coalesced script names each input line at most once on either side.
         // Reserve the actual lines, even when the requested context is unbounded.
@@ -261,10 +279,8 @@ fn assemble<'a, A: Allocator + Copy, I: Iterator<Item = &'a str>>(
 
         let old_start = if old_count == 0 { lead_old_start } else { lead_old_start + 1 };
         let new_start = if new_count == 0 { lead_new_start } else { lead_new_start + 1 };
-        let old_no_newline_at_eof =
-            plant != DiffPlant::SkipNoNewlineMarker && old_count > 0 && !last_old_had_lf;
-        let new_no_newline_at_eof =
-            plant != DiffPlant::SkipNoNewlineMarker && new_count > 0 && !last_new_had_lf;
+        let old_no_newline_at_eof = plant != DiffPlant::SkipNoNewlineMarker && old_count > 0 && !last_old_had_lf;
+        let new_no_newline_at_eof = plant != DiffPlant::SkipNoNewlineMarker && new_count > 0 && !last_new_had_lf;
 
         hunks
             .try_push(Hunk {
@@ -321,31 +337,17 @@ pub(crate) fn write_patch_hunks<A: Allocator, W: fmt::Write>(
         writeln!(out, "+++ {new}")?;
     }
     for hunk in hunks {
-        let old_count = if plant == DiffPlant::OffByOneHunkCount {
-            hunk.old_count + 1
-        } else {
-            hunk.old_count
-        };
-        write!(
-            out,
-            "@@ -{},{} +{},{} @@",
-            hunk.old_start, old_count, hunk.new_start, hunk.new_count
-        )?;
+        let old_count = if plant == DiffPlant::OffByOneHunkCount { hunk.old_count + 1 } else { hunk.old_count };
+        write!(out, "@@ -{},{} +{},{} @@", hunk.old_start, old_count, hunk.new_start, hunk.new_count)?;
         if let Some(hdr) = hunk.header {
             write!(out, " {hdr}")?;
         }
         out.write_char('\n')?;
 
-        let last_old_idx = hunk
-            .lines
-            .as_slice()
-            .iter()
-            .rposition(|l| matches!(l, HunkLine::Context(_) | HunkLine::Delete(_)));
-        let last_new_idx = hunk
-            .lines
-            .as_slice()
-            .iter()
-            .rposition(|l| matches!(l, HunkLine::Context(_) | HunkLine::Insert(_)));
+        let last_old_idx =
+            hunk.lines.as_slice().iter().rposition(|l| matches!(l, HunkLine::Context(_) | HunkLine::Delete(_)));
+        let last_new_idx =
+            hunk.lines.as_slice().iter().rposition(|l| matches!(l, HunkLine::Context(_) | HunkLine::Insert(_)));
 
         for (idx, line) in hunk.lines.as_slice().iter().enumerate() {
             match *line {
@@ -509,18 +511,12 @@ pub(crate) fn format_patch_ansi_inline_into<A: Allocator + Copy, W: fmt::Write>(
                     if let Ok(word_changes) = super::words(
                         d_body,
                         a_body,
-                        super::DiffOpts {
-                            algorithm: super::Algorithm::Myers,
-                            budget: super::DEFAULT_BUDGET,
-                            alloc,
-                        },
+                        super::DiffOpts { algorithm: super::Algorithm::Myers, budget: super::DEFAULT_BUDGET, alloc },
                     ) {
                         for change in word_changes.as_slice() {
                             match *change {
                                 super::TextChange::Equal(s) => write!(out, "{}", DEL.paint(s))?,
-                                super::TextChange::Delete(s) => {
-                                    write!(out, "{}", DEL_EMPH.paint(s))?
-                                }
+                                super::TextChange::Delete(s) => write!(out, "{}", DEL_EMPH.paint(s))?,
                                 super::TextChange::Insert(_) => {}
                             }
                         }
@@ -547,18 +543,12 @@ pub(crate) fn format_patch_ansi_inline_into<A: Allocator + Copy, W: fmt::Write>(
                     if let Ok(word_changes) = super::words(
                         d_body,
                         a_body,
-                        super::DiffOpts {
-                            algorithm: super::Algorithm::Myers,
-                            budget: super::DEFAULT_BUDGET,
-                            alloc,
-                        },
+                        super::DiffOpts { algorithm: super::Algorithm::Myers, budget: super::DEFAULT_BUDGET, alloc },
                     ) {
                         for change in word_changes.as_slice() {
                             match *change {
                                 super::TextChange::Equal(s) => write!(out, "{}", ADD.paint(s))?,
-                                super::TextChange::Insert(s) => {
-                                    write!(out, "{}", ADD_EMPH.paint(s))?
-                                }
+                                super::TextChange::Insert(s) => write!(out, "{}", ADD_EMPH.paint(s))?,
                                 super::TextChange::Delete(_) => {}
                             }
                         }
@@ -674,11 +664,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
             };
             let old_name = old_rest.split('\t').next().unwrap_or(old_rest);
             let new_name = new_rest.split('\t').next().unwrap_or(new_rest);
-            current = Some(Patch {
-                old_name: Some(old_name),
-                new_name: Some(new_name),
-                hunks: Vec::new_in(alloc),
-            });
+            current = Some(Patch { old_name: Some(old_name), new_name: Some(new_name), hunks: Vec::new_in(alloc) });
             line_index += 2;
             continue;
         }
@@ -686,14 +672,10 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
         if line.starts_with("@@ ") {
             total_hunks += 1;
             if total_hunks > limits.most_hunks {
-                return Err(ParsePatchError {
-                    line: line_no,
-                    why: ParseWhy::TooManyHunks { limit: limits.most_hunks },
-                });
+                return Err(ParsePatchError { line: line_no, why: ParseWhy::TooManyHunks { limit: limits.most_hunks } });
             }
 
-            let (old_start, old_count, new_start, new_count, header) =
-                parse_hunk_header(line, line_no)?;
+            let (old_start, old_count, new_start, new_count, header) = parse_hunk_header(line, line_no)?;
             line_index += 1;
 
             let mut hunk_lines = Vec::new_in(alloc);
@@ -716,10 +698,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
                             new_no_newline = true;
                         }
                         Some(_) | None => {
-                            return Err(ParsePatchError {
-                                line: cur_line_no,
-                                why: ParseWhy::UnexpectedNoNewlineMarker,
-                            });
+                            return Err(ParsePatchError { line: cur_line_no, why: ParseWhy::UnexpectedNoNewlineMarker });
                         }
                     }
                     line_index += 1;
@@ -739,9 +718,10 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
                 }
 
                 if body_line.is_empty() {
-                    hunk_lines
-                        .try_push(HunkLine::Context(""))
-                        .map_err(|refused| ParsePatchError { line: cur_line_no, why: ParseWhy::OutOfMemory(refused.why) })?;
+                    hunk_lines.try_push(HunkLine::Context("")).map_err(|refused| ParsePatchError {
+                        line: cur_line_no,
+                        why: ParseWhy::OutOfMemory(refused.why),
+                    })?;
                     seen_old += 1;
                     seen_new += 1;
                     last_kind = Some(b' ');
@@ -750,30 +730,30 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
                 }
 
                 if let Some(rest) = body_line.strip_prefix(' ') {
-                    hunk_lines
-                        .try_push(HunkLine::Context(rest))
-                        .map_err(|refused| ParsePatchError { line: cur_line_no, why: ParseWhy::OutOfMemory(refused.why) })?;
+                    hunk_lines.try_push(HunkLine::Context(rest)).map_err(|refused| ParsePatchError {
+                        line: cur_line_no,
+                        why: ParseWhy::OutOfMemory(refused.why),
+                    })?;
                     seen_old += 1;
                     seen_new += 1;
                     last_kind = Some(b' ');
                 } else if let Some(rest) = body_line.strip_prefix('-') {
-                    hunk_lines
-                        .try_push(HunkLine::Delete(rest))
-                        .map_err(|refused| ParsePatchError { line: cur_line_no, why: ParseWhy::OutOfMemory(refused.why) })?;
+                    hunk_lines.try_push(HunkLine::Delete(rest)).map_err(|refused| ParsePatchError {
+                        line: cur_line_no,
+                        why: ParseWhy::OutOfMemory(refused.why),
+                    })?;
                     seen_old += 1;
                     last_kind = Some(b'-');
                 } else if let Some(rest) = body_line.strip_prefix('+') {
-                    hunk_lines
-                        .try_push(HunkLine::Insert(rest))
-                        .map_err(|refused| ParsePatchError { line: cur_line_no, why: ParseWhy::OutOfMemory(refused.why) })?;
+                    hunk_lines.try_push(HunkLine::Insert(rest)).map_err(|refused| ParsePatchError {
+                        line: cur_line_no,
+                        why: ParseWhy::OutOfMemory(refused.why),
+                    })?;
                     seen_new += 1;
                     last_kind = Some(b'+');
                 } else {
                     let first = body_line.as_bytes().first().copied().unwrap_or(0);
-                    return Err(ParsePatchError {
-                        line: cur_line_no,
-                        why: ParseWhy::InvalidLinePrefix { byte: first },
-                    });
+                    return Err(ParsePatchError { line: cur_line_no, why: ParseWhy::InvalidLinePrefix { byte: first } });
                 }
 
                 if seen_old > old_count || seen_new > new_count {
@@ -802,11 +782,8 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
                 });
             }
 
-            let patch = current.get_or_insert_with(|| Patch {
-                old_name: None,
-                new_name: None,
-                hunks: Vec::new_in(alloc),
-            });
+            let patch =
+                current.get_or_insert_with(|| Patch { old_name: None, new_name: None, hunks: Vec::new_in(alloc) });
             patch
                 .hunks
                 .try_push(Hunk {
@@ -844,12 +821,9 @@ fn parse_hunk_header(
     line: &str,
     line_no: usize,
 ) -> Result<(usize, usize, usize, usize, Option<&str>), ParsePatchError> {
-    let rest = line
-        .strip_prefix("@@ ")
-        .ok_or(ParsePatchError { line: line_no, why: ParseWhy::InvalidHunkHeader })?;
-    let (ranges, after) = rest
-        .split_once(" @@")
-        .ok_or(ParsePatchError { line: line_no, why: ParseWhy::InvalidHunkHeader })?;
+    let rest = line.strip_prefix("@@ ").ok_or(ParsePatchError { line: line_no, why: ParseWhy::InvalidHunkHeader })?;
+    let (ranges, after) =
+        rest.split_once(" @@").ok_or(ParsePatchError { line: line_no, why: ParseWhy::InvalidHunkHeader })?;
     let header = after.strip_prefix(' ').filter(|s| !s.is_empty());
 
     let mut parts = ranges.split(' ');
@@ -882,9 +856,8 @@ fn parse_range(s: &str, line_no: usize) -> Result<(usize, usize), ParsePatchErro
             Ok((start, count))
         }
         None => {
-            let start = s
-                .parse::<usize>()
-                .map_err(|_| ParsePatchError { line: line_no, why: ParseWhy::InvalidHunkHeader })?;
+            let start =
+                s.parse::<usize>().map_err(|_| ParsePatchError { line: line_no, why: ParseWhy::InvalidHunkHeader })?;
             Ok((start, 1))
         }
     }
@@ -904,10 +877,10 @@ pub(crate) fn apply_hunks<A: Allocator + Copy, B: Allocator>(
 
     let scratch = Erased::new(alloc);
     let grant = scratch.handle();
-    let base_lines = LinearGuard::new(
-        with alloc = grant { split_lines(base) }.map_err(ApplyPatchError::Alloc)?,
-        move |v| v.drop_with(grant),
-    );
+    let base_lines =
+        LinearGuard::new(with alloc = grant { split_lines(base) }.map_err(ApplyPatchError::Alloc)?, move |v| {
+            v.drop_with(grant)
+        });
 
     let mut out = String::try_with_capacity_in(base.len(), alloc).map_err(ApplyPatchError::Alloc)?;
     let mut cursor = 0usize;
@@ -922,10 +895,7 @@ pub(crate) fn apply_hunks<A: Allocator + Copy, B: Allocator>(
         let ideal_pos = if src_count == 0 {
             src_start
         } else {
-            src_start.checked_sub(1).ok_or(ApplyPatchError::InvalidHunkStart {
-                hunk: hunk_idx,
-                start: src_start,
-            })?
+            src_start.checked_sub(1).ok_or(ApplyPatchError::InvalidHunkStart { hunk: hunk_idx, start: src_start })?
         };
 
         let matched_pos = find_hunk_position(

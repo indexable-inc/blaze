@@ -26,7 +26,8 @@ use core::{cmp::Ordering, f64::consts::FRAC_PI_2, fmt};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
 use crate::fns::{
-    self, INVLN2, INVPIO2, IVLN2_HI, IVLN2_LO, LN2, LN2_HI, LN2_LO, LN2_TAIL, PIO2_1, PIO2_2, PIO2_3, PIO2_3T, PIO2_HI, PIO2_LO,
+    self, INVLN2, INVPIO2, IVLN2_HI, IVLN2_LO, LN2, LN2_HI, LN2_LO, LN2_TAIL, PIO2_1, PIO2_2, PIO2_3, PIO2_3T, PIO2_HI,
+    PIO2_LO,
 };
 use crate::{acos, asin, atan, cos, exp, ln, next_down, next_up, sin, tan};
 
@@ -307,7 +308,10 @@ fn the_pi_over_two_split_is_exact_enough() {
     assert!(within_pow2(&sum, &pi, s, -155), "PIO2_1 + PIO2_2 + PIO2_3 + PIO2_3T is farther than 2^-155 from pi/2");
     // asin's, acos's and Payne-Hanek's last product: pi/2 rounded, and the rest to 2^-105.
     assert!(within_half_ulp(PIO2_HI, &pi, s), "PIO2_HI is not pi/2 rounded");
-    assert!(within_pow2(&wide_sum(&[PIO2_HI, PIO2_LO], s), &pi, s, -105), "PIO2_HI + PIO2_LO is farther than 2^-105 from pi/2");
+    assert!(
+        within_pow2(&wide_sum(&[PIO2_HI, PIO2_LO], s), &pi, s, -105),
+        "PIO2_HI + PIO2_LO is farther than 2^-105 from pi/2"
+    );
     // The medium reduction's quotient: 2/pi rounded.
     let two_over_pi = two_over_pi_from(&pi);
     assert!(within_half_ulp(INVPIO2, &two_over_pi, 1344), "INVPIO2 is not 2/pi rounded");
@@ -320,16 +324,25 @@ fn the_ln_two_splits_are_exact_enough() {
     // exp's and ln's `k LN2_HI` exact for `|k| <= 2^21`: at most 32 significant bits; the pair
     // within half an ulp of LN2_LO (2^-86) of ln 2.
     assert!(trailing_zeros(LN2_HI) >= 21, "LN2_HI has more than 32 significant bits");
-    assert!(within_pow2(&wide_sum(&[LN2_HI, LN2_LO], N), &ln2, N, -86), "LN2_HI + LN2_LO is farther than 2^-86 from ln 2");
+    assert!(
+        within_pow2(&wide_sum(&[LN2_HI, LN2_LO], N), &ln2, N, -86),
+        "LN2_HI + LN2_LO is farther than 2^-86 from ln 2"
+    );
     // exp2's `r ln2` as an exact product plus a tail: ln 2 rounded, and the rest to 2^-109.
     assert!(within_half_ulp(LN2, &ln2, N), "LN2 is not ln 2 rounded");
-    assert!(within_pow2(&wide_sum(&[LN2, LN2_TAIL], N), &ln2, N, -109), "LN2 + LN2_TAIL is farther than 2^-109 from ln 2");
+    assert!(
+        within_pow2(&wide_sum(&[LN2, LN2_TAIL], N), &ln2, N, -109),
+        "LN2 + LN2_TAIL is farther than 2^-109 from ln 2"
+    );
     // exp's quotient: 1/ln 2 rounded.
     assert!(within_half_ulp(INVLN2, &inv, N), "INVLN2 is not 1/ln 2 rounded");
     // log2's `hi * IVLN2_HI` exact for a 21-bit `hi`: at most 32 significant bits; the pair
     // within 2^-86 of 1/ln 2.
     assert!(trailing_zeros(IVLN2_HI) >= 21, "IVLN2_HI has more than 32 significant bits");
-    assert!(within_pow2(&wide_sum(&[IVLN2_HI, IVLN2_LO], N), &inv, N, -86), "IVLN2_HI + IVLN2_LO is farther than 2^-86 from 1/ln 2");
+    assert!(
+        within_pow2(&wide_sum(&[IVLN2_HI, IVLN2_LO], N), &inv, N, -86),
+        "IVLN2_HI + IVLN2_LO is farther than 2^-86 from 1/ln 2"
+    );
 }
 
 // ---- 256-bit signed fixed point -------------------------------------------------------------------

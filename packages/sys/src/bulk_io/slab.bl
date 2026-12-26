@@ -7,9 +7,9 @@
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::{BulkError, BulkOp, FixedSlabPoolOpts, SLAB_ALIGN, SlabBacking};
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 use super::SlabPolicy;
+use super::{BulkError, BulkOp, FixedSlabPoolOpts, SLAB_ALIGN, SlabBacking};
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 use crate::linux::{Advice, MapFlags, Prot, madvise, mmap, munmap};
@@ -32,7 +32,8 @@ pub struct AlignedByteLen<const ALIGN: usize>(usize);
 
 impl<const ALIGN: usize> AlignedByteLen<ALIGN> {
     pub const fn new(bytes: usize) -> Option<Self> {
-        if ALIGN.is_power_of_two() && bytes != 0
+        if ALIGN.is_power_of_two()
+            && bytes != 0
             && bytes <= usize::from_ne_bytes(isize::MAX.to_ne_bytes())
             && bytes & ALIGN.wrapping_sub(1) == 0
         {
@@ -53,11 +54,10 @@ impl<const ALIGN: usize> AlignedByteLen<ALIGN> {
     ))]
     #[blaze::may(panic)]
     fn reservation(self) -> Result<usize, BulkError> {
-        self.get().checked_add(ALIGN).and_then(Self::new).map(Self::get)
-            .ok_or(BulkError::InvalidArg {
-                op: BulkOp::SlabAlloc,
-                what: "over-allocated slab length exceeds isize::MAX",
-            })
+        self.get().checked_add(ALIGN).and_then(Self::new).map(Self::get).ok_or(BulkError::InvalidArg {
+            op: BulkOp::SlabAlloc,
+            what: "over-allocated slab length exceeds isize::MAX",
+        })
     }
 
     #[blaze::may(panic)]
@@ -95,10 +95,10 @@ impl FixedSlabPool {
                 what: "slot_bytes and slot_count must be non-zero",
             });
         }
-        let raw_bytes = opts.slot_bytes.checked_mul(opts.slot_count).ok_or(BulkError::InvalidArg {
-            op: BulkOp::SlabAlloc,
-            what: "slab pool byte length overflows usize",
-        })?;
+        let raw_bytes = opts
+            .slot_bytes
+            .checked_mul(opts.slot_count)
+            .ok_or(BulkError::InvalidArg { op: BulkOp::SlabAlloc, what: "slab pool byte length overflows usize" })?;
         let total_len = AlignedByteLen::<SLAB_ALIGN>::rounded(raw_bytes).ok_or(BulkError::InvalidArg {
             op: BulkOp::SlabAlloc,
             what: "aligned slab pool length exceeds isize::MAX",
@@ -108,23 +108,13 @@ impl FixedSlabPool {
         // if the OS also recycles this pool's virtual address.
         let Ok(id) = NEXT_SLAB_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)) else {
             // Only u64::MAX can cause checked_add(1) to refuse the update.
-            return Err(BulkError::InvalidArg {
-                op: BulkOp::SlabAlloc,
-                what: "slab identity space exhausted",
-            });
+            return Err(BulkError::InvalidArg { op: BulkOp::SlabAlloc, what: "slab identity space exhausted" });
         };
 
         #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             let (base, backing) = alloc_linux(total_len, opts.policy)?;
-            Ok(Self {
-                id,
-                base,
-                slot_bytes: opts.slot_bytes,
-                slot_count: opts.slot_count,
-                total_len,
-                backing,
-            })
+            Ok(Self { id, base, slot_bytes: opts.slot_bytes, slot_count: opts.slot_count, total_len, backing })
         }
 
         #[cfg(target_os = "macos")]
@@ -205,10 +195,7 @@ impl FixedSlabPool {
     /// Borrows slot `slot_index` as an immutable byte slice.
     pub fn slot_slice(&self, slot_index: usize) -> Result<&[u8], BulkError> {
         if slot_index >= self.slot_count {
-            return Err(BulkError::SlotOutOfRange {
-                slot: slot_index,
-                slot_count: self.slot_count,
-            });
+            return Err(BulkError::SlotOutOfRange { slot: slot_index, slot_count: self.slot_count });
         }
         let offset = slot_index.wrapping_mul(self.slot_bytes);
         // SAFETY: `slot_index < self.slot_count` and `slot_count * slot_bytes <= total_len <= isize::MAX`.
@@ -219,32 +206,21 @@ impl FixedSlabPool {
     /// Borrows slot `slot_index` as a mutable byte slice.
     pub fn slot_slice_mut(&mut self, slot_index: usize) -> Result<&mut [u8], BulkError> {
         if slot_index >= self.slot_count {
-            return Err(BulkError::SlotOutOfRange {
-                slot: slot_index,
-                slot_count: self.slot_count,
-            });
+            return Err(BulkError::SlotOutOfRange { slot: slot_index, slot_count: self.slot_count });
         }
         let offset = slot_index.wrapping_mul(self.slot_bytes);
         // SAFETY: `slot_index < self.slot_count`, `slot_count * slot_bytes <= total_len <= isize::MAX`,
         // and `&mut self` gives exclusive access to these initially zero-filled bytes.
-        Ok(unsafe {
-            core::slice::from_raw_parts_mut(self.base.as_ptr().add(offset), self.slot_bytes)
-        })
+        Ok(unsafe { core::slice::from_raw_parts_mut(self.base.as_ptr().add(offset), self.slot_bytes) })
     }
 
     /// Copies `data` into slot `slot_index` starting at `offset`.
     #[blaze::may(panic)]
-    pub fn write_slot(
-        &mut self,
-        slot_index: usize,
-        offset: usize,
-        data: &[u8],
-    ) -> Result<(), BulkError> {
+    pub fn write_slot(&mut self, slot_index: usize, offset: usize, data: &[u8]) -> Result<(), BulkError> {
         let slot = self.slot_slice_mut(slot_index)?;
-        let end = offset.checked_add(data.len()).ok_or(BulkError::InvalidArg {
-            op: BulkOp::WriteFixed,
-            what: "slot write offset overflows usize",
-        })?;
+        let end = offset
+            .checked_add(data.len())
+            .ok_or(BulkError::InvalidArg { op: BulkOp::WriteFixed, what: "slot write offset overflows usize" })?;
         let Some(dst) = slot.get_mut(offset..end) else {
             return Err(BulkError::BufferTooSmall { needed: end, capacity: slot.len() });
         };
@@ -271,10 +247,7 @@ impl FixedSlabPool {
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub(super) fn slot_ptr(&self, slot_index: usize) -> Result<*mut u8, BulkError> {
         if slot_index >= self.slot_count {
-            return Err(BulkError::SlotOutOfRange {
-                slot: slot_index,
-                slot_count: self.slot_count,
-            });
+            return Err(BulkError::SlotOutOfRange { slot: slot_index, slot_count: self.slot_count });
         }
         let offset = slot_index.wrapping_mul(self.slot_bytes);
         Ok(self.base.as_ptr().wrapping_add(offset))
@@ -305,26 +278,15 @@ impl Drop for FixedSlabPool {
     }
 }
 
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
-))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 #[blaze::may(panic)]
 fn alloc_aligned_unix(length: AlignedByteLen<SLAB_ALIGN>) -> Result<NonNull<u8>, BulkError> {
     let total_len = length.get();
     let over_len = length.reservation()?;
     // SAFETY: anonymous private mapping at a kernel-chosen address; nothing aliases it.
-    let raw = unsafe {
-        mmap(
-            None,
-            over_len,
-            Prot::READ | Prot::WRITE,
-            MapFlags::PRIVATE | MapFlags::ANONYMOUS,
-            None,
-            0,
-        )
-    }
-    .map_err(|errno| BulkError::Os { op: BulkOp::SlabAlloc, errno })?;
+    let raw =
+        unsafe { mmap(None, over_len, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0) }
+            .map_err(|errno| BulkError::Os { op: BulkOp::SlabAlloc, errno })?;
 
     // Distance to the next boundary modulo SLAB_ALIGN. Both trims are page multiples.
     let leading = raw.as_ptr().addr().wrapping_neg() & (SLAB_ALIGN - 1);
@@ -339,16 +301,14 @@ fn alloc_aligned_unix(length: AlignedByteLen<SLAB_ALIGN>) -> Result<NonNull<u8>,
         // SAFETY: the prefix precedes the slab and has never been exposed.
         if let Err(errno) = unsafe { munmap(raw, leading) } {
             // SAFETY: the failed trim left the whole private mapping owned by us.
-            unsafe { munmap(raw, over_len) }
-                .map_err(|errno| BulkError::Os { op: BulkOp::SlabAlloc, errno })?;
+            unsafe { munmap(raw, over_len) }.map_err(|errno| BulkError::Os { op: BulkOp::SlabAlloc, errno })?;
             return Err(BulkError::Os { op: BulkOp::SlabAlloc, errno });
         }
     }
     // SAFETY: the nonempty suffix starts immediately after the slab and is still ours.
     if let Err(errno) = unsafe { munmap(tail, trailing) } {
         // SAFETY: release only the remaining mapping, excluding any freed prefix.
-        unsafe { munmap(aligned, over_len - leading) }
-            .map_err(|errno| BulkError::Os { op: BulkOp::SlabAlloc, errno })?;
+        unsafe { munmap(aligned, over_len - leading) }.map_err(|errno| BulkError::Os { op: BulkOp::SlabAlloc, errno })?;
         return Err(BulkError::Os { op: BulkOp::SlabAlloc, errno });
     }
     Ok(aligned)
@@ -356,13 +316,13 @@ fn alloc_aligned_unix(length: AlignedByteLen<SLAB_ALIGN>) -> Result<NonNull<u8>,
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[blaze::may(panic)]
-fn alloc_linux(length: AlignedByteLen<SLAB_ALIGN>, policy: SlabPolicy) -> Result<(NonNull<u8>, SlabBacking), BulkError> {
+fn alloc_linux(
+    length: AlignedByteLen<SLAB_ALIGN>,
+    policy: SlabPolicy,
+) -> Result<(NonNull<u8>, SlabBacking), BulkError> {
     let total_len = length.get();
     if matches!(policy, SlabPolicy::HugePagePreferred | SlabPolicy::StrictHugetlb) {
-        let flags = MapFlags::PRIVATE
-            | MapFlags::ANONYMOUS
-            | MapFlags::HUGETLB
-            | MapFlags::HUGE_2MB;
+        let flags = MapFlags::PRIVATE | MapFlags::ANONYMOUS | MapFlags::HUGETLB | MapFlags::HUGE_2MB;
         // SAFETY: anonymous 2 MiB hugetlb mapping at a kernel-chosen address; nothing aliases it.
         match unsafe { mmap(None, total_len, Prot::READ | Prot::WRITE, flags, None, 0) } {
             Ok(ptr) => return Ok((ptr, SlabBacking::Hugetlb2M)),
@@ -385,9 +345,7 @@ fn alloc_linux(length: AlignedByteLen<SLAB_ALIGN>, policy: SlabPolicy) -> Result
 
 #[cfg(windows)]
 #[blaze::may(panic)]
-fn alloc_windows(
-    length: AlignedByteLen<SLAB_ALIGN>,
-) -> Result<(NonNull<core::ffi::c_void>, NonNull<u8>), BulkError> {
+fn alloc_windows(length: AlignedByteLen<SLAB_ALIGN>) -> Result<(NonNull<core::ffi::c_void>, NonNull<u8>), BulkError> {
     let total_len = length.get();
     let reserve_len = length.reservation()?;
     // SAFETY: null base creates a fresh uncommitted virtual reservation owned exclusively by us.
@@ -399,9 +357,7 @@ fn alloc_windows(
     let leading = reserve_base.as_ptr().addr().wrapping_neg() & (SLAB_ALIGN - 1);
     let aligned_ptr = reserve_base.as_ptr().cast::<u8>().wrapping_add(leading);
     // SAFETY: leading < SLAB_ALIGN leaves total_len bytes inside our exclusive reservation.
-    let committed = unsafe {
-        VirtualAlloc(aligned_ptr.cast(), total_len, MEM_COMMIT, PAGE_READWRITE)
-    };
+    let committed = unsafe { VirtualAlloc(aligned_ptr.cast(), total_len, MEM_COMMIT, PAGE_READWRITE) };
     let Some(committed_base) = NonNull::new(committed) else {
         let errno = crate::windows::WinError::last().to_errno();
         // SAFETY: release our entire reservation on commit failure.

@@ -41,7 +41,9 @@ enum UnitsBroken {
 impl fmt::Display for UnitsBroken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            UnitsBroken::OffGrid { x, got_nm } => write!(f, "Length::mm({x}) is {got_nm} nm, more than half a nanometre away"),
+            UnitsBroken::OffGrid { x, got_nm } => {
+                write!(f, "Length::mm({x}) is {got_nm} nm, more than half a nanometre away")
+            }
             UnitsBroken::Identity { what } => write!(f, "the identity {what} failed"),
         }
     }

@@ -6,23 +6,14 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub type ReadError { Utf8 | Arguments | Incomplete }
 
-pub type Reader(
-    input: Input,
-    cells: Vec<String>,
-    error: Option<ReadError>,
-)
+pub type Reader(input: Input, cells: Vec<String>, error: Option<ReadError>)
 
-type Input {
-    Text(Blocks) |
-    Tool(Arguments)
-}
+type Input { Text(Blocks) | Tool(Arguments) }
 
 impl Reader {
     pub fn text() -> Self {
         Self {
-            input: Input::Text(Blocks {
-                line: Vec::new(), fences: Vec::new(), capture: false, body: String::new(),
-            }),
+            input: Input::Text(Blocks { line: Vec::new(), fences: Vec::new(), capture: false, body: String::new() }),
             cells: Vec::new(),
             error: None,
         }
@@ -30,9 +21,7 @@ impl Reader {
 
     pub fn tool() -> Self {
         Self {
-            input: Input::Tool(Arguments {
-                state: State::Open, token: Vec::new(), escaped: false,
-            }),
+            input: Input::Tool(Arguments { state: State::Open, token: Vec::new(), escaped: false }),
             cells: Vec::new(),
             error: None,
         }
@@ -85,12 +74,7 @@ impl Reader {
     }
 }
 
-type Blocks(
-    line: Vec<u8>,
-    fences: Vec<usize>,
-    capture: bool,
-    body: String,
-)
+type Blocks(line: Vec<u8>, fences: Vec<usize>, capture: bool, body: String)
 
 impl Blocks {
     fn feed(mut self, byte: u8) -> Result<Option<String>, ReadError> {
@@ -135,11 +119,7 @@ impl Blocks {
 #[derive(Clone, Copy, PartialEq)]
 type State { Open | Key | Name | Colon | Value | Code | Close | Done }
 
-type Arguments(
-    state: State,
-    token: Vec<u8>,
-    escaped: bool,
-)
+type Arguments(state: State, token: Vec<u8>, escaped: bool)
 
 impl Arguments {
     fn feed(mut self, byte: u8) -> Result<Option<String>, ReadError> {

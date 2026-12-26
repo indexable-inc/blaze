@@ -61,16 +61,10 @@ fn socket_dir(what: &str) -> TempDir {
 /// system, which the drivers on disk may differ in; it reads back the same either way.
 fn script(driver: &mut impl Driver) -> BTreeMap<u64, String> {
     let mut seen = BTreeMap::new();
-    let mut effects = vec![Effect::Write {
-        file: name("store/a/value"),
-        bytes: b"compiled".to_vec(),
-        tag: Tag(1),
-    }];
+    let mut effects = vec![Effect::Write { file: name("store/a/value"), bytes: b"compiled".to_vec(), tag: Tag(1) }];
     ok(run_until_idle(driver, &mut effects, |done, effects| {
         let shown = match &done.done {
-            Done::Failed(why) if done.tag == Tag(3) && why.0.contains("does not copy") => {
-                "refused".to_owned()
-            }
+            Done::Failed(why) if done.tag == Tag(3) && why.0.contains("does not copy") => "refused".to_owned(),
             Done::Cloned if done.tag == Tag(3) => "refused".to_owned(),
             Done::Stat(Some(meta)) if meta.dir => "stat a directory".to_owned(),
             Done::Stat(Some(meta)) => format!("stat {} bytes", meta.len),
@@ -88,9 +82,7 @@ fn script(driver: &mut impl Driver) -> BTreeMap<u64, String> {
         };
         seen.insert(done.tag.0, shown);
         let next = match done.tag.0 {
-            1 => {
-                Effect::Write { file: name("store/a/value"), bytes: b"again".to_vec(), tag: Tag(2) }
-            }
+            1 => Effect::Write { file: name("store/a/value"), bytes: b"again".to_vec(), tag: Tag(2) },
             2 => Effect::Clone { from: name("store/a/value"), to: name("out/c"), tag: Tag(3) },
             3 => Effect::Link { from: name("store/a/value"), to: name("out/l"), tag: Tag(4) },
             4 => Effect::ReadAll { file: name("out/l"), tag: Tag(5) },
@@ -100,25 +92,14 @@ fn script(driver: &mut impl Driver) -> BTreeMap<u64, String> {
             8 => Effect::Remove { file: name("out/l"), tag: Tag(9) },
             9 => Effect::Remove { file: name("out/l"), tag: Tag(10) },
             10 => Effect::ReadAll { file: name("out/l"), tag: Tag(11) },
-            11 => {
-                Effect::Append { file: name("store/a/value"), bytes: b"+".to_vec(), tag: Tag(12) }
-            }
+            11 => Effect::Append { file: name("store/a/value"), bytes: b"+".to_vec(), tag: Tag(12) },
             12 => Effect::ReadAll { file: name("store/a/value"), tag: Tag(13) },
             13 => Effect::Link { from: name("missing"), to: name("out/m"), tag: Tag(14) },
             14 => Effect::Unwatch { tag: Tag(99) },
-            99 => Effect::WriteAt {
-                file: name("store/a/value"),
-                at: 4,
-                bytes: b"XYZ".to_vec(),
-                tag: Tag(16),
-            },
+            99 => Effect::WriteAt { file: name("store/a/value"), at: 4, bytes: b"XYZ".to_vec(), tag: Tag(16) },
             16 => Effect::ReadAll { file: name("store/a/value"), tag: Tag(17) },
             17 => Effect::Mode { file: name("store/a/value"), mode: 0o755, tag: Tag(18) },
-            18 => Effect::Rename {
-                from: name("store/a/value"),
-                to: name("store/a/moved"),
-                tag: Tag(19),
-            },
+            18 => Effect::Rename { from: name("store/a/value"), to: name("store/a/moved"), tag: Tag(19) },
             19 => Effect::Stat { file: name("store/a/value"), tag: Tag(20) },
             20 => Effect::List { dir: name("store").into(), tag: Tag(21) },
             21 => Effect::WriteAt { file: name("missing"), at: 0, bytes: vec![1], tag: Tag(22) },
@@ -179,10 +160,7 @@ fn every_driver_ends_the_script_the_same() {
     assert_eq!(simulated[&17], format!("{:?}", Done::Read(b"agaiXYZ".to_vec())));
     assert_eq!(simulated[&20], format!("{:?}", Done::Stat(None)));
     assert_eq!(simulated[&21], "store/a/, store/a/moved 7");
-    assert_eq!(
-        (&simulated[&22][..], &simulated[&23][..], &simulated[&24][..]),
-        ("failed", "failed", "failed")
-    );
+    assert_eq!((&simulated[&22][..], &simulated[&23][..], &simulated[&24][..]), ("failed", "failed", "failed"));
     assert_eq!(simulated[&25], format!("{:?}", Done::Truncated));
     assert_eq!(simulated[&26], format!("{:?}", Done::Read(b"ga".to_vec())));
     assert_eq!(simulated[&27], format!("{:?}", Done::Synced));
@@ -208,11 +186,8 @@ fn unsynced_script(driver: &mut impl Driver) -> BTreeMap<u64, String> {
     let mut seen = BTreeMap::new();
     // Into a directory not yet there, then over itself, then renamed over another file and
     // into another directory not yet there; a rename of what is not there fails.
-    let mut effects = vec![Effect::WriteUnsynced {
-        file: name("placed/deep/value"),
-        bytes: b"first".to_vec(),
-        tag: Tag(1),
-    }];
+    let mut effects =
+        vec![Effect::WriteUnsynced { file: name("placed/deep/value"), bytes: b"first".to_vec(), tag: Tag(1) }];
     ok(run_until_idle(driver, &mut effects, |done, effects| {
         let shown = match &done.done {
             Done::Failed(_) => "failed".to_owned(),
@@ -296,7 +271,10 @@ fn above_script(driver: &mut impl Driver, most: u8) -> Vec<String> {
             }
             Done::Stat(Some(meta)) => format!("stat {} bytes dir {}", meta.len, meta.dir),
             Done::Listed(names) => {
-                format!("{:?}", names.iter().map(|(name, meta)| (name.as_str().to_owned(), meta.dir)).collect::<Vec<_>>())
+                format!(
+                    "{:?}",
+                    names.iter().map(|(name, meta)| (name.as_str().to_owned(), meta.dir)).collect::<Vec<_>>()
+                )
             }
             Done::Failed(_) => "failed".to_owned(),
             other => format!("{other:?}"),
@@ -305,7 +283,9 @@ fn above_script(driver: &mut impl Driver, most: u8) -> Vec<String> {
         let Some(ancestors) = &ancestors else { return };
         let above = |up, rest: Option<&str>| ok(ancestors.above(up, rest.map(name)));
         let next = match done.tag.0 {
-            1 if ancestors.depth() >= 2 => Effect::Above { op: crate::AboveOp::Stat, name: above(2, Some("Cargo.toml")), tag: Tag(2) },
+            1 if ancestors.depth() >= 2 => {
+                Effect::Above { op: crate::AboveOp::Stat, name: above(2, Some("Cargo.toml")), tag: Tag(2) }
+            }
             2 => Effect::Above { op: crate::AboveOp::Read, name: above(2, Some("Cargo.toml")), tag: Tag(3) },
             3 => Effect::Above { op: crate::AboveOp::List, name: above(2, None), tag: Tag(4) },
             4 => Effect::Above { op: crate::AboveOp::Read, name: above(1, Some("absent")), tag: Tag(5) },
@@ -377,11 +357,7 @@ fn entries_script(driver: &mut impl Driver) -> Vec<String> {
     let mut effects: Vec<Effect> = files
         .iter()
         .enumerate()
-        .map(|(at, it)| Effect::Write {
-            file: name(it),
-            bytes: vec![b'x'; at],
-            tag: Tag(ok(u64::try_from(at))),
-        })
+        .map(|(at, it)| Effect::Write { file: name(it), bytes: vec![b'x'; at], tag: Tag(ok(u64::try_from(at))) })
         .collect();
     ok(run_until_idle(&mut *driver, &mut effects, |_, _| {}));
     let mut seen = Vec::new();
@@ -407,8 +383,11 @@ fn entries_script(driver: &mut impl Driver) -> Vec<String> {
                     assert_eq!(listing.find(leaf.as_str()), Some(at), "found by name");
                     let len = match kind {
                         crate::Kind::File => stamp.size.to_string(),
-                        crate::Kind::Dir | crate::Kind::Link | crate::Kind::Other
-                        | crate::Kind::Gone | crate::Kind::Unknown => "-".into(),
+                        crate::Kind::Dir
+                        | crate::Kind::Link
+                        | crate::Kind::Other
+                        | crate::Kind::Gone
+                        | crate::Kind::Unknown => "-".into(),
                     };
                     seen.push(format!("{leaf} {kind:?} {len}"));
                 }
@@ -501,10 +480,7 @@ fn every_driver_stamps_a_column_the_same() {
     let simulated = stamps_script(&mut Sim::new(1, Faults::default()));
     assert_eq!(
         simulated,
-        [
-            "Tag(10): 6 rows", "file 3", "file 5", "dir", "gone", "gone", "file 3", "Tag(11): 0 rows",
-            "Tag(12): refused",
-        ]
+        ["Tag(10): 6 rows", "file 3", "file 5", "dir", "gone", "gone", "file 3", "Tag(11): 0 rows", "Tag(12): refused",]
     );
     let root = dir("stamps-threads");
     assert_eq!(stamps_script(&mut Threads::new(root.path(), 2)), simulated);
@@ -640,13 +616,8 @@ fn memory_script(driver: &mut impl Driver) -> Vec<String> {
         priority: Priority::Demand,
         tag: Tag(1),
     };
-    let write = |file: &FileName, at, from| Effect::WriteFrom {
-        file: file.clone(),
-        at,
-        from,
-        cache: Cache::Kept,
-        tag: Tag(2),
-    };
+    let write =
+        |file: &FileName, at, from| Effect::WriteFrom { file: file.clone(), at, from, cache: Cache::Kept, tag: Tag(2) };
     let steps = [
         Effect::Write { file: pack.clone(), bytes: pack_bytes(), tag: Tag(0) },
         read(&pack, 0, memory.span(0, 2 * span_len), Cache::Kept),
@@ -689,9 +660,7 @@ fn memory_script(driver: &mut impl Driver) -> Vec<String> {
         }
         let shown = match ended {
             Done::Failed(why) if why.0.contains("DIRECT_ALIGN") => "refused: alignment".into(),
-            Done::Failed(why) if why.0.contains("past the region's end") => {
-                "refused: past the region".into()
-            }
+            Done::Failed(why) if why.0.contains("past the region's end") => "refused: past the region".into(),
             Done::Failed(_) => "failed".to_owned(),
             Done::Read(bytes) => format!("read {:?}", digest(&bytes)),
             other => format!("{other:?}"),
@@ -784,8 +753,7 @@ fn a_read_around_the_page_cache_reads_the_file() {
 /// another holder's does), the first let go of, the second asked again.
 fn locks(driver: &mut impl Driver) -> Vec<Done> {
     let lock = name("history/lock");
-    let take =
-        |tag| Effect::Lock { file: lock.clone(), mode: crate::LockMode::Exclusive, tag: Tag(tag) };
+    let take = |tag| Effect::Lock { file: lock.clone(), mode: crate::LockMode::Exclusive, tag: Tag(tag) };
     let steps = [
         take(1),
         take(2),
@@ -867,24 +835,14 @@ fn times(driver: &mut impl Driver) -> BTreeMap<u64, String> {
         };
         seen.insert(done.tag.0, shown);
         let next = match done.tag.0 {
-            1 => {
-                Effect::Times { file: name("target/build/output"), modified_ns: TIME, tag: Tag(2) }
-            }
+            1 => Effect::Times { file: name("target/build/output"), modified_ns: TIME, tag: Tag(2) },
             2 => Effect::Stat { file: name("target/build/output"), tag: Tag(3) },
             3 => Effect::Times { file: name("target/build"), modified_ns: earlier, tag: Tag(4) },
             4 => Effect::Stat { file: name("target/build"), tag: Tag(5) },
             5 => Effect::List { dir: name("target").into(), tag: Tag(6) },
-            6 => {
-                Effect::Times { file: name("target/never-written"), modified_ns: TIME, tag: Tag(7) }
-            }
-            7 => Effect::Rename {
-                from: name("target/build/output"),
-                to: name("target/moved"),
-                tag: Tag(8),
-            },
-            8 => {
-                Effect::Times { file: name("target/build/output"), modified_ns: TIME, tag: Tag(9) }
-            }
+            6 => Effect::Times { file: name("target/never-written"), modified_ns: TIME, tag: Tag(7) },
+            7 => Effect::Rename { from: name("target/build/output"), to: name("target/moved"), tag: Tag(8) },
+            8 => Effect::Times { file: name("target/build/output"), modified_ns: TIME, tag: Tag(9) },
             9 => Effect::Stat { file: name("target/moved"), tag: Tag(10) },
             _ => return,
         };
@@ -911,23 +869,11 @@ fn every_driver_sets_a_files_times_as_asked() {
     let root = root.path();
     assert_eq!(times(&mut Threads::new(&root, 2)), simulated, "threads");
     #[cfg(target_os = "linux")]
-    assert_eq!(
-        times(&mut ok(crate::uring::Uring::new(dir("times-uring").path()))),
-        simulated,
-        "io_uring"
-    );
+    assert_eq!(times(&mut ok(crate::uring::Uring::new(dir("times-uring").path()))), simulated, "io_uring");
     #[cfg(target_os = "macos")]
-    assert_eq!(
-        times(&mut ok(crate::kqueue::Kqueue::new(dir("times-kqueue").path(), 2))),
-        simulated,
-        "kqueue"
-    );
+    assert_eq!(times(&mut ok(crate::kqueue::Kqueue::new(dir("times-kqueue").path(), 2))), simulated, "kqueue");
     #[cfg(windows)]
-    assert_eq!(
-        times(&mut ok(crate::iocp::Iocp::new(dir("times-iocp").path(), 2))),
-        simulated,
-        "IOCP"
-    );
+    assert_eq!(times(&mut ok(crate::iocp::Iocp::new(dir("times-iocp").path(), 2))), simulated, "IOCP");
 }
 
 /// `rounds` of the file `f`'s times set: what they allocated on the polling thread.
@@ -937,11 +883,7 @@ fn times_rounds(driver: &mut impl Driver, rounds: u64) -> u64 {
     let mut used = 0;
     for round in 0..rounds {
         // The caller's: made before the cycle.
-        effects.push(Effect::Times {
-            file: file.clone(),
-            modified_ns: TIME + 100 * round,
-            tag: Tag(round),
-        });
+        effects.push(Effect::Times { file: file.clone(), modified_ns: TIME + 100 * round, tag: Tag(round) });
         let ((), cycle) = blaze_alloc_count::measure(|| {
             driver.submit(&mut effects);
             poll_for(driver, &mut out, 1);
@@ -960,8 +902,7 @@ fn times_rounds(driver: &mut impl Driver, rounds: u64) -> u64 {
 #[test]
 fn a_warm_times_set_allocates_nothing() {
     fn write(driver: &mut impl Driver) {
-        let mut effects =
-            vec![Effect::Write { file: name("f"), bytes: b"bytes".to_vec(), tag: Tag(1) }];
+        let mut effects = vec![Effect::Write { file: name("f"), bytes: b"bytes".to_vec(), tag: Tag(1) }];
         ok(run_until_idle(driver, &mut effects, |it, _| assert_eq!(it.done, Done::Written)));
     }
     let mut sim = Sim::new(15, Faults::default());
@@ -979,11 +920,7 @@ fn a_warm_times_set_allocates_nothing() {
     write(&mut threads);
     times_rounds(&mut threads, WARM);
     threads.off_thread();
-    assert_eq!(
-        times_rounds(&mut threads, ROUNDS),
-        0,
-        "threads: {ROUNDS} warm sets of times, on the polling thread"
-    );
+    assert_eq!(times_rounds(&mut threads, ROUNDS), 0, "threads: {ROUNDS} warm sets of times, on the polling thread");
     // On Windows the file thread makes its path with `sys::path`, which allocates; `Iocp`, the
     // native driver there, sets times on its polling thread and is held to zero below.
     #[cfg(unix)]
@@ -997,11 +934,7 @@ fn a_warm_times_set_allocates_nothing() {
         let mut ring = ok(crate::uring::Uring::new(&root));
         write(&mut ring);
         times_rounds(&mut ring, WARM);
-        assert_eq!(
-            times_rounds(&mut ring, ROUNDS),
-            0,
-            "io_uring: {ROUNDS} warm sets of times, its utimensat inline"
-        );
+        assert_eq!(times_rounds(&mut ring, ROUNDS), 0, "io_uring: {ROUNDS} warm sets of times, its utimensat inline");
         drop(ring);
         ok(std::fs::remove_dir_all(root));
     }
@@ -1012,11 +945,7 @@ fn a_warm_times_set_allocates_nothing() {
         let mut iocp = ok(crate::iocp::Iocp::new(&root, 1));
         write(&mut iocp);
         times_rounds(&mut iocp, WARM);
-        assert_eq!(
-            times_rounds(&mut iocp, ROUNDS),
-            0,
-            "IOCP: {ROUNDS} warm sets of times, SetFileTime inline"
-        );
+        assert_eq!(times_rounds(&mut iocp, ROUNDS), 0, "IOCP: {ROUNDS} warm sets of times, SetFileTime inline");
         drop(iocp);
         ok(std::fs::remove_dir_all(root));
     }
@@ -1030,10 +959,7 @@ fn every_driver_fires_timers_in_their_order() {
         let mut effects: Vec<Effect> = [9u64, 0, 4, 0, 13, 2, 7]
             .into_iter()
             .enumerate()
-            .map(|(n, it)| Effect::Timer {
-                after: Duration::from_millis(3 * it),
-                tag: Tag(ok(u64::try_from(n))),
-            })
+            .map(|(n, it)| Effect::Timer { after: Duration::from_millis(3 * it), tag: Tag(ok(u64::try_from(n))) })
             .collect();
         effects.push(Effect::Timer { after: Duration::from_secs(1 << 40), tag: Tag(99) });
         driver.submit(&mut effects);
@@ -1154,8 +1080,7 @@ fn the_threads_driver_holds_a_look_under_a_starting_watch() {
 #[test]
 fn watches_hear_a_file_written_under_them() {
     fn run(driver: &mut impl Driver, root: Option<&std::path::Path>) -> Vec<FileName> {
-        let mut effects =
-            vec![Effect::Write { file: name("src/keep"), bytes: Vec::new(), tag: Tag(1) }];
+        let mut effects = vec![Effect::Write { file: name("src/keep"), bytes: Vec::new(), tag: Tag(1) }];
         ok(run_until_idle(driver, &mut effects, |_, _| {}));
         driver.submit(&mut vec![Effect::Watch { dir: name("src"), tag: Tag(7) }]);
         let mut heard = Vec::new();
@@ -1164,11 +1089,8 @@ fn watches_hear_a_file_written_under_them() {
             Done::Changed { files, .. } => heard.extend(files),
             other => panic!("before the watch was in place: {other:?}"),
         });
-        let mut effects = vec![Effect::Write {
-            file: name("src/deep/lib.rs"),
-            bytes: b"fn f() {}".to_vec(),
-            tag: Tag(2),
-        }];
+        let mut effects =
+            vec![Effect::Write { file: name("src/deep/lib.rs"), bytes: b"fn f() {}".to_vec(), tag: Tag(2) }];
         let mut asked_end = false;
         // A write by someone else, as an editor's.
         if let Some(root) = root {
@@ -1217,8 +1139,7 @@ fn watches_hear_a_file_written_under_them() {
 /// round; a flush of a watch not in flight fails; nothing is left in flight once the watch ends.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn flushes_follow_the_changes_before_them(driver: &mut impl Driver, root: &std::path::Path) {
-    let mut effects =
-        vec![Effect::Write { file: name("src/keep"), bytes: Vec::new(), tag: Tag(1) }];
+    let mut effects = vec![Effect::Write { file: name("src/keep"), bytes: Vec::new(), tag: Tag(1) }];
     ok(run_until_idle(driver, &mut effects, |_, _| {}));
     driver.submit(&mut vec![Effect::Watch { dir: name("src"), tag: Tag(7) }]);
     in_place(driver, Tag(7), Tag(6), |it| match it.done {
@@ -1232,10 +1153,7 @@ fn flushes_follow_the_changes_before_them(driver: &mut impl Driver, root: &std::
         ok(std::fs::write(root.join(&file), b"edited"));
         // Two flushes at once: each comes after the change.
         let (one, two) = (Tag(1000 + 2 * round), Tag(1001 + 2 * round));
-        driver.submit(&mut vec![
-            Effect::Flush { watch: Tag(7), tag: one },
-            Effect::Flush { watch: Tag(7), tag: two },
-        ]);
+        driver.submit(&mut vec![Effect::Flush { watch: Tag(7), tag: one }, Effect::Flush { watch: Tag(7), tag: two }]);
         let mut heard = Vec::new();
         let mut flushed = 0;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -1245,10 +1163,7 @@ fn flushes_follow_the_changes_before_them(driver: &mut impl Driver, root: &std::
                 match it.done {
                     Done::Changed { files, .. } => heard.extend(files),
                     Done::Flushed if it.tag == one || it.tag == two => {
-                        assert!(
-                            heard.contains(&name(&file)),
-                            "round {round}: flushed first; {heard:?}"
-                        );
+                        assert!(heard.contains(&name(&file)), "round {round}: flushed first; {heard:?}");
                         flushed += 1;
                     }
                     other => panic!("round {round}: {other:?}"),
@@ -1257,8 +1172,7 @@ fn flushes_follow_the_changes_before_them(driver: &mut impl Driver, root: &std::
         }
         assert_eq!(flushed, 2, "round {round}: the flushes never came");
     }
-    let mut effects =
-        vec![Effect::Flush { watch: Tag(8), tag: Tag(9) }, Effect::Unwatch { tag: Tag(7) }];
+    let mut effects = vec![Effect::Flush { watch: Tag(8), tag: Tag(9) }, Effect::Unwatch { tag: Tag(7) }];
     let (mut refused, mut ended) = (false, false);
     ok(run_until_idle(driver, &mut effects, |it, _| match (it.tag.0, it.done) {
         (9, Done::Failed(_)) => refused = true,
@@ -1280,10 +1194,7 @@ fn every_watching_driver_tells_a_flush_after_the_changes_before_it() {
     {
         let root = dir("flush-uring");
         let root = root.path();
-        flushes_follow_the_changes_before_them(
-            &mut ok(crate::uring::Uring::new(&root)),
-            &root,
-        );
+        flushes_follow_the_changes_before_them(&mut ok(crate::uring::Uring::new(&root)), &root);
     }
 }
 
@@ -1316,11 +1227,7 @@ fn processes_and_sockets(driver: &mut impl Driver) -> Vec<String> {
         match (done.tag.0, done.done) {
             (1, Done::Written) => {
                 seen.push("written".to_owned());
-                effects.push(Effect::Map {
-                    file: name("store/pack"),
-                    extent: crate::Extent::Whole,
-                    tag: Tag(2),
-                });
+                effects.push(Effect::Map { file: name("store/pack"), extent: crate::Extent::Whole, tag: Tag(2) });
                 effects.push(Effect::Connect { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(5) });
             }
             (2, Done::Mapped(it)) => seen.push(format!("mapped {:?}", it.bytes())),
@@ -1423,21 +1330,12 @@ fn a_sandbox_is_made_by_the_confine_or_refused() {
 
     struct Shell;
     impl Confine for Shell {
-        fn confine(
-            &self,
-            command: &Command,
-            scratch: &std::path::Path,
-        ) -> Result<Confined, crate::ConfineError> {
+        fn confine(&self, command: &Command, scratch: &std::path::Path) -> Result<Confined, crate::ConfineError> {
             assert!(scratch.is_dir());
             let mut args = vec!["-c".into(), "printf confined; \"$0\" \"$@\"".into()];
             args.push(command.program.clone().into_os_string());
             args.extend(command.args.iter().cloned());
-            Confined::try_new(
-                "/bin/sh".into(),
-                args,
-                command.env.iter().cloned(),
-                command.dir.clone(),
-            )
+            Confined::try_new("/bin/sh".into(), args, command.env.iter().cloned(), command.dir.clone())
         }
         fn traced(&self, _: &Command, scratch: &std::path::Path) -> Result<Traced, crate::ConfineError> {
             assert!(scratch.is_dir());
@@ -1472,19 +1370,12 @@ fn a_sandbox_is_made_by_the_confine_or_refused() {
         assert!(matches!(&refused, Done::Failed(why) if why.0.contains("Confine")), "{refused:?}");
         let Done::Exited(exit) = confined else { panic!("{confined:?}") };
         assert_eq!((exit.code, exit.stdout.as_slice()), (Some(0), &b"confined ok\n"[..]));
-        assert_eq!(
-            some(exit.traced).env(),
-            vec![(std::ffi::OsString::from("HOME"), None)],
-        );
+        assert_eq!(some(exit.traced).env(), vec![(std::ffi::OsString::from("HOME"), None)],);
         assert!(!root.join(".blaze-spawn").read_dir().is_ok_and(|mut it| it.next().is_some()));
     };
     let root = dir("unconfined");
     let root = root.path();
-    check(
-        &root,
-        run(&mut Threads::new(&root, 1)),
-        run(&mut Threads::new(&root, 1).confined(Arc::new(Shell))),
-    );
+    check(&root, run(&mut Threads::new(&root, 1)), run(&mut Threads::new(&root, 1).confined(Arc::new(Shell))));
     #[cfg(target_os = "linux")]
     {
         let root = dir("uring-unconfined");
@@ -1510,11 +1401,7 @@ fn a_sandbox_is_made_by_the_confine_or_refused() {
 #[test]
 fn an_answer_is_its_bytes_and_a_confine_hands_nothing_unless_it_says() {
     use crate::{Answer, Command, Confine, Confined, Handed, Sandbox, Traced};
-    let answers = [
-        Answer { run: 0, code: 0 },
-        Answer { run: u64::MAX, code: -1 },
-        Answer { run: 7, code: 125 },
-    ];
+    let answers = [Answer { run: 0, code: 0 }, Answer { run: u64::MAX, code: -1 }, Answer { run: 7, code: 125 }];
     for answer in answers {
         assert_eq!(Answer::from_bytes(answer.to_bytes()), answer);
     }
@@ -1560,16 +1447,8 @@ fn a_mapping_is_the_file() {
     sim.change(&name("store/pack"), b"packed");
     let mut effects = vec![
         Effect::Map { file: name("store/pack"), extent: crate::Extent::Whole, tag: Tag(1) },
-        Effect::Map {
-            file: name("store/pack"),
-            extent: crate::Extent::Range { at: 2, len: 3 },
-            tag: Tag(2),
-        },
-        Effect::Map {
-            file: name("store/pack"),
-            extent: crate::Extent::Range { at: 4, len: 3 },
-            tag: Tag(3),
-        },
+        Effect::Map { file: name("store/pack"), extent: crate::Extent::Range { at: 2, len: 3 }, tag: Tag(2) },
+        Effect::Map { file: name("store/pack"), extent: crate::Extent::Range { at: 4, len: 3 }, tag: Tag(3) },
     ];
     let mut seen = std::collections::BTreeMap::new();
     ok(run_until_idle(&mut sim, &mut effects, |done, _| _ = seen.insert(done.tag.0, done.done)));
@@ -1677,8 +1556,7 @@ fn batch_script(driver: &mut impl Driver) -> Vec<String> {
         ReadPart::asked(pack.clone(), 2 * block, memory.span(8 * block - 10, 100)),
         ReadPart::asked(pack.clone(), 3 * block, memory.span(7 * block, 200)),
     ];
-    let mut effects =
-        vec![Effect::ReadMany { parts, cache: Cache::Kept, priority: Priority::Demand, tag: Tag(5) }];
+    let mut effects = vec![Effect::ReadMany { parts, cache: Cache::Kept, priority: Priority::Demand, tag: Tag(5) }];
     let mut ended = Vec::new();
     ok(run_until_idle(driver, &mut effects, |done, _| ended.push(done)));
     let [ended] = ended.as_slice() else { panic!("one completion for the batch: {ended:?}") };
@@ -1836,8 +1714,7 @@ fn file_rounds(driver: &mut impl Driver, rounds: u64) -> u64 {
 #[test]
 fn a_warm_file_cycle_allocates_only_the_reads_bytes() {
     fn write(driver: &mut impl Driver) {
-        let mut effects =
-            vec![Effect::Write { file: name("f"), bytes: b"bytes".to_vec(), tag: Tag(1) }];
+        let mut effects = vec![Effect::Write { file: name("f"), bytes: b"bytes".to_vec(), tag: Tag(1) }];
         ok(run_until_idle(driver, &mut effects, |it, _| assert_eq!(it.done, Done::Written)));
     }
     let mut sim = Sim::new(11, Faults::default());
@@ -1887,11 +1764,7 @@ fn timer_rounds(driver: &mut impl Driver, rounds: u64) -> u64 {
 fn a_warm_timer_arm_and_fire_allocates_nothing() {
     let mut sim = Sim::new(12, Faults::default());
     timer_rounds(&mut sim, WARM);
-    assert_eq!(
-        timer_rounds(&mut sim, 10 * ROUNDS),
-        0,
-        "the simulation: warm timers armed and fired"
-    );
+    assert_eq!(timer_rounds(&mut sim, 10 * ROUNDS), 0, "the simulation: warm timers armed and fired");
     let root = dir("budget-timers");
     let root = root.path();
     let mut threads = Threads::new(&root, 1);
@@ -1919,8 +1792,7 @@ fn watch_rounds<D: Driver>(driver: &mut D, rounds: u64, mut edit: impl FnMut(&mu
             assert!(Instant::now() < deadline, "round {round}: the change was never heard");
             edit(driver);
             let until = Deadline::after(driver.now(), Duration::from_millis(50));
-            let (_, polled) =
-                blaze_alloc_count::measure(|| driver.poll(&mut out, until));
+            let (_, polled) = blaze_alloc_count::measure(|| driver.poll(&mut out, until));
             used += polled.allocations;
             for it in out.drain(..) {
                 match it.done {
@@ -1940,10 +1812,7 @@ fn watch_rounds<D: Driver>(driver: &mut D, rounds: u64, mut edit: impl FnMut(&mu
         });
         used += removed.allocations;
         for it in out.drain(..) {
-            assert!(
-                matches!(it.done, Done::Changed { .. } | Done::Unwatched),
-                "round {round}: {it:?}"
-            );
+            assert!(matches!(it.done, Done::Changed { .. } | Done::Unwatched), "round {round}: {it:?}");
         }
         assert_eq!(driver.in_flight(), 0, "round {round}");
     }
@@ -1970,11 +1839,7 @@ fn a_warm_watch_add_change_and_remove_allocates_only_the_changes() {
         let mut threads = Threads::new(&root, 1);
         watch_rounds(&mut threads, 2, edit);
         threads.off_thread();
-        assert_eq!(
-            watch_rounds(&mut threads, 4, edit),
-            0,
-            "threads: warm watch cycles, on the polling thread"
-        );
+        assert_eq!(watch_rounds(&mut threads, 4, edit), 0, "threads: warm watch cycles, on the polling thread");
         let (off, payload) = threads.off_thread();
         assert_eq!(
             off - payload,
@@ -1989,12 +1854,7 @@ fn a_warm_watch_add_change_and_remove_allocates_only_the_changes() {
 /// A listen at `at` as `Tag(1)` and a connect to it as `connect`: the accepted end and the
 /// connecting one.
 #[cfg(unix)]
-fn connected(
-    driver: &mut impl Driver,
-    at: &crate::Address,
-    connect: Tag,
-    listen: bool,
-) -> (crate::Conn, crate::Conn) {
+fn connected(driver: &mut impl Driver, at: &crate::Address, connect: Tag, listen: bool) -> (crate::Conn, crate::Conn) {
     let mut effects = Vec::with_capacity(2);
     if listen {
         effects.push(Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) });
@@ -2031,27 +1891,17 @@ fn send_rounds(
         sending.extend_from_slice(b"ping");
         receiving.clear();
         let ((), cycle) = blaze_alloc_count::measure(|| {
-            effects.push(Effect::Send {
-                conn: client,
-                bytes: core::mem::take(sending),
-                tag: Tag(10),
-            });
-            effects.push(Effect::Recv {
-                conn: server,
-                most: 64,
-                into: core::mem::take(receiving),
-                tag: Tag(11),
-            });
+            effects.push(Effect::Send { conn: client, bytes: core::mem::take(sending), tag: Tag(10) });
+            effects.push(Effect::Recv { conn: server, most: 64, into: core::mem::take(receiving), tag: Tag(11) });
             driver.submit(&mut effects);
             poll_for(driver, &mut out, 2);
         });
         used += cycle.allocations;
         out.sort_by_key(|it| it.tag);
         match &mut out[..] {
-            [
-                Completion { done: Done::Sent(sent), .. },
-                Completion { done: Done::Read(read), .. },
-            ] if sent.is_empty() && read == b"ping" => {
+            [Completion { done: Done::Sent(sent), .. }, Completion { done: Done::Read(read), .. }]
+                if sent.is_empty() && read == b"ping" =>
+            {
                 *buffers = [core::mem::take(sent), core::mem::take(read)];
             }
             other => panic!("round {round}: {other:?}"),
@@ -2070,10 +1920,8 @@ fn hung_up_conns_name_nothing(
     at: &crate::Address,
     (server, client): (crate::Conn, crate::Conn),
 ) {
-    let mut effects = vec![
-        Effect::Hangup { conn: client, tag: Tag(20) },
-        Effect::Hangup { conn: server, tag: Tag(21) },
-    ];
+    let mut effects =
+        vec![Effect::Hangup { conn: client, tag: Tag(20) }, Effect::Hangup { conn: server, tag: Tag(21) }];
     let mut out = Vec::new();
     driver.submit(&mut effects);
     poll_for(driver, &mut out, 2);
@@ -2109,10 +1957,7 @@ fn hung_up_conns_name_nothing(
     ]);
     let mut done = BTreeMap::new();
     ok(run_until_idle(driver, &mut effects, |it, _| _ = done.insert(it.tag.0, it.done)));
-    assert_eq!(
-        done,
-        BTreeMap::from([(1, Done::Unlistened), (40, Done::HungUp), (41, Done::HungUp)])
-    );
+    assert_eq!(done, BTreeMap::from([(1, Done::Unlistened), (40, Done::HungUp), (41, Done::HungUp)]));
 }
 
 /// A send on one end and a receive on the other of a warm connection, each buffer handed back
@@ -2139,11 +1984,7 @@ fn a_warm_send_and_receive_allocates_nothing() {
     let used = send_rounds(&mut threads, conns, ROUNDS, &mut buffers);
     assert_eq!(used, 0, "threads: {ROUNDS} warm sends and receives, on the polling thread");
     let (off, payload) = threads.off_thread();
-    assert_eq!(
-        (off, payload),
-        (0, 0),
-        "threads: the errands' allocations, and of them the receives' buffers"
-    );
+    assert_eq!((off, payload), (0, 0), "threads: the errands' allocations, and of them the receives' buffers");
     hung_up_conns_name_nothing(&mut threads, &at, conns);
     drop(threads);
     ok(std::fs::remove_dir_all(root));
@@ -2239,8 +2080,7 @@ fn host(driver: &mut impl Driver, real: bool) -> BTreeMap<u64, String> {
                 Done::Wall(wall) => {
                     let near = match real {
                         true => {
-                            let system = ok(std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH));
+                            let system = ok(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH));
                             wall.abs_diff(system) < Duration::from_secs(60)
                         }
                         false => wall > Duration::from_secs(1_600_000_000),
@@ -2328,11 +2168,7 @@ fn host_wanted(sockets_and_streams: bool) -> BTreeMap<u64, String> {
 #[test]
 fn every_driver_runs_the_host_s_effects_or_refuses_them_naming_why() {
     assert_eq!(host(&mut Sim::new(5, Faults::default()), false), host_wanted(true), "sim");
-    assert_eq!(
-        host(&mut Threads::new(dir("host-threads").path(), 2), true),
-        host_wanted(cfg!(unix)),
-        "threads"
-    );
+    assert_eq!(host(&mut Threads::new(dir("host-threads").path(), 2), true), host_wanted(cfg!(unix)), "threads");
     #[cfg(target_os = "macos")]
     assert_eq!(
         host(&mut ok(crate::kqueue::Kqueue::new(dir("host-kqueue").path(), 2)), true),
@@ -2340,17 +2176,9 @@ fn every_driver_runs_the_host_s_effects_or_refuses_them_naming_why() {
         "kqueue"
     );
     #[cfg(target_os = "linux")]
-    assert_eq!(
-        host(&mut ok(crate::uring::Uring::new(dir("host-uring").path())), true),
-        host_wanted(true),
-        "io_uring"
-    );
+    assert_eq!(host(&mut ok(crate::uring::Uring::new(dir("host-uring").path())), true), host_wanted(true), "io_uring");
     #[cfg(windows)]
-    assert_eq!(
-        host(&mut ok(crate::iocp::Iocp::new(dir("host-iocp").path(), 2)), true),
-        host_wanted(false),
-        "iocp"
-    );
+    assert_eq!(host(&mut ok(crate::iocp::Iocp::new(dir("host-iocp").path(), 2)), true), host_wanted(false), "iocp");
 }
 
 /// A bind at an address another socket has fails naming the address; where the native driver
@@ -2425,12 +2253,7 @@ fn run_storage_primitives(driver: &mut impl Driver) {
         Done::WrittenMany { bytes: 8192 }
     );
     assert_eq!(
-        run_one(Effect::WriteMany {
-            file: data.clone(),
-            at: 16 << 10,
-            chunks: vec![body.clone()],
-            tag: Tag(6),
-        }),
+        run_one(Effect::WriteMany { file: data.clone(), at: 16 << 10, chunks: vec![body.clone()], tag: Tag(6) }),
         Done::WrittenMany { bytes: 16 << 10 }
     );
     let read_head = run_one(Effect::Read { file: data.clone(), at: 0, len: 8192, tag: Tag(7) });
@@ -2455,10 +2278,7 @@ fn run_storage_primitives(driver: &mut impl Driver) {
         Done::Read(vec![0u8; 16 << 10])
     );
     // Bytes outside the punched hole remain intact.
-    assert_eq!(
-        run_one(Effect::Read { file: data.clone(), at: 0, len: 4096, tag: Tag(11) }),
-        Done::Read(head_a)
-    );
+    assert_eq!(run_one(Effect::Read { file: data.clone(), at: 0, len: 4096, tag: Tag(11) }), Done::Read(head_a));
 
     // 4. ReadAdvise: succeeds on existing file, fails on missing file.
     assert_eq!(
@@ -2473,15 +2293,18 @@ fn run_storage_primitives(driver: &mut impl Driver) {
     // 5. Swap: atomically exchanges two existing files; fails if either is missing.
     let a = name("storage/swap_a");
     let b = name("storage/swap_b");
-    assert_eq!(run_one(Effect::WriteUnsynced { file: a.clone(), bytes: b"alpha".to_vec(), tag: Tag(14) }), Done::Written);
-    assert_eq!(run_one(Effect::WriteUnsynced { file: b.clone(), bytes: b"beta".to_vec(), tag: Tag(15) }), Done::Written);
+    assert_eq!(
+        run_one(Effect::WriteUnsynced { file: a.clone(), bytes: b"alpha".to_vec(), tag: Tag(14) }),
+        Done::Written
+    );
+    assert_eq!(
+        run_one(Effect::WriteUnsynced { file: b.clone(), bytes: b"beta".to_vec(), tag: Tag(15) }),
+        Done::Written
+    );
     assert_eq!(run_one(Effect::Swap { a: a.clone(), b: b.clone(), tag: Tag(16) }), Done::Swapped);
     assert_eq!(run_one(Effect::ReadAll { file: a.clone(), tag: Tag(17) }), Done::Read(b"beta".to_vec()));
     assert_eq!(run_one(Effect::ReadAll { file: b.clone(), tag: Tag(18) }), Done::Read(b"alpha".to_vec()));
-    assert!(matches!(
-        run_one(Effect::Swap { a, b: name("storage/missing"), tag: Tag(19) }),
-        Done::Failed(_)
-    ));
+    assert!(matches!(run_one(Effect::Swap { a, b: name("storage/missing"), tag: Tag(19) }), Done::Failed(_)));
 }
 
 #[test]

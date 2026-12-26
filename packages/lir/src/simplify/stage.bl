@@ -6,8 +6,8 @@
 use core::alloc::Allocator;
 
 use super::{
-    AegraphOpts, AlgebraicLawTable, SimplifyError, aegraph_optimize_with_laws,
-    coalesce_cfg, dead, propagate, scalar_replace,
+    AegraphOpts, AlgebraicLawTable, SimplifyError, aegraph_optimize_with_laws, coalesce_cfg, dead, propagate,
+    scalar_replace,
 };
 use crate::{
     Func, Op, View,
@@ -27,11 +27,7 @@ pub enum TrapOrigin {
 /// Trap's immediate verbatim, even across nested frames. Use one identity
 /// space for all inputs and keep it live through any cloning or pruning.
 /// Returns the number of local Unreachables, or None on mismatched columns or identity overflow.
-pub fn bind_traps(
-    ops: &mut [u8],
-    data: &mut [u32],
-    mut intern: impl FnMut(TrapOrigin) -> Option<u32>,
-) -> Option<u32> {
+pub fn bind_traps(ops: &mut [u8], data: &mut [u32], mut intern: impl FnMut(TrapOrigin) -> Option<u32>) -> Option<u32> {
     if ops.len() != data.len() {
         return None;
     }

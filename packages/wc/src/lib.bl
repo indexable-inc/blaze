@@ -45,10 +45,7 @@ impl Want {
 
 /// What a character is: a byte in the C locale, else a UTF-8 sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub type Encoding {
-    Bytes
-    | Utf8
-}
+pub type Encoding { Bytes | Utf8 }
 
 impl Encoding {
     /// The encoding of a locale such as `en_US.UTF-8`. A name without a UTF-8 codeset means bytes.

@@ -199,14 +199,20 @@ mod tests {
 
     #[test]
     fn an_indented_value_is_written_as_python_writes_it() {
-        let value = json::parse(r#"{"changed": ["a", "é"], "dependents": [], "all": false, "elsewhere": 1,
-            "n": {"x": {}, "y": [[1, 2.5]]}}"#).unwrap();
+        let value = json::parse(
+            r#"{"changed": ["a", "é"], "dependents": [], "all": false, "elsewhere": 1,
+            "n": {"x": {}, "y": [[1, 2.5]]}}"#,
+        )
+        .unwrap();
         // json.dumps(value, indent=1) in Python 3.13.
         let said = "{\n \"changed\": [\n  \"a\",\n  \"\\u00e9\"\n ],\n \"dependents\": [],\n \"all\": false,\n \
             \"elsewhere\": 1,\n \"n\": {\n  \"x\": {},\n  \"y\": [\n   [\n    1,\n    2.5\n   ]\n  ]\n }\n}";
         assert_eq!(dumps_indent(&value, 1), said);
         assert_eq!(dumps_indent(&json::parse(r#"[]"#).unwrap(), 1), "[]");
-        assert_eq!(dumps_sort_keys(&json::parse(r#"{"b": 1, "a": {"d": 2, "c": [1]}}"#).unwrap()), r#"{"a": {"c": [1], "d": 2}, "b": 1}"#);
+        assert_eq!(
+            dumps_sort_keys(&json::parse(r#"{"b": 1, "a": {"d": 2, "c": [1]}}"#).unwrap()),
+            r#"{"a": {"c": [1], "d": 2}, "b": 1}"#
+        );
     }
 
     #[test]

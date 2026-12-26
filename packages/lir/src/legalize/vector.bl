@@ -12,11 +12,7 @@
 //! as the integer of its width (`Out::asm`).
 
 use super::{LegalizeError, Out};
-use crate::{
-    Flags, Op, Ty,
-    flags::IntCond,
-    ty::Scalar,
-};
+use crate::{Flags, Op, Ty, flags::IntCond, ty::Scalar};
 
 impl Out<'_, '_, '_> {
     /// Input `inst`, an operation with a vector result or a vector operand, unrolled.
@@ -122,7 +118,10 @@ impl Out<'_, '_, '_> {
                 self.count_scalarized(1);
             }
             Lowering::Conditional => {
-                return Err(self.refuse(inst, "a masked or gathered vector access (its lanes are conditional; legalize makes no blocks)"));
+                return Err(self.refuse(
+                    inst,
+                    "a masked or gathered vector access (its lanes are conditional; legalize makes no blocks)",
+                ));
             }
             Lowering::Asm => self.asm(inst, ty)?,
             Lowering::TargetIntrinsic => self.sha256_target_intrinsic(inst, ty)?,
@@ -162,8 +161,8 @@ impl Out<'_, '_, '_> {
             return Err(self.refuse(inst, "a vector constant of pointers"));
         }
         let width = lane.bits(self.ptr_bits());
-        let words = self.view.operands(inst).try_constant()
-            .ok_or_else(|| self.refuse(inst, "truncated vector constant"))?;
+        let words =
+            self.view.operands(inst).try_constant().ok_or_else(|| self.refuse(inst, "truncated vector constant"))?;
         self.begin_lanes(inst);
         for k in 0..ty.lanes() {
             let mut bits = 0u128;
@@ -357,7 +356,10 @@ impl Out<'_, '_, '_> {
         let total = int.bits(ptr_bits);
         let width = src.lane().bits(ptr_bits);
         let Some(lane_int) = Ty::int(width) else {
-            return Err(self.refuse(inst, "a vector whose lanes are no integer width, as one integer (a `bitcast`, an `asm!` operand)"));
+            return Err(self.refuse(
+                inst,
+                "a vector whose lanes are no integer width, as one integer (a `bitcast`, an `asm!` operand)",
+            ));
         };
         let mut acc = None;
         for k in 0..(src.lanes() - first).min(total / width) {
@@ -387,7 +389,10 @@ impl Out<'_, '_, '_> {
         let total = int.bits(ptr_bits);
         let width = ty.lane().bits(ptr_bits);
         let Some(lane_int) = Ty::int(width) else {
-            return Err(self.refuse(inst, "a vector whose lanes are no integer width, from one integer (a `bitcast`, an `asm!` output)"));
+            return Err(self.refuse(
+                inst,
+                "a vector whose lanes are no integer width, from one integer (a `bitcast`, an `asm!` output)",
+            ));
         };
         self.begin_lanes(inst);
         for k in 0..ty.lanes() {
@@ -433,7 +438,8 @@ impl Out<'_, '_, '_> {
         let whole = |out: &Self, vector: Ty| match vector.bits(out.ptr_bits()) {
             64 => Ok(Ty::I64),
             128 => Ok(Ty::I128),
-            _ => Err(out.refuse(inst, "a vector `asm!` operand of other than 64 or 128 bits (a `vreg` holds a `d` or a `q`)")),
+            _ => Err(out
+                .refuse(inst, "a vector `asm!` operand of other than 64 or 128 bits (a `vreg` holds a `d` or a `q`)")),
         };
         // The operands first (each pack is instructions of its own), then the block's words.
         let mut renamed = [0u32; 32];
@@ -655,138 +661,24 @@ pub(super) fn lowering(op: Op) -> Lowering {
         Op::ReduceFmul => Lowering::Seeded(Op::Fmul),
         Op::ReduceFmin => Lowering::Reduce(Op::FminNum),
         Op::ReduceFmax => Lowering::Reduce(Op::FmaxNum),
-        Op::MaskedLoad
-        | Op::MaskedStore
-        | Op::Gather
-        | Op::Scatter => Lowering::Conditional,
-        Op::Add
-        | Op::Sub
-        | Op::Mul
-        | Op::Neg
-        | Op::Udiv
-        | Op::Sdiv
-        | Op::Urem
-        | Op::Srem
-        | Op::And
-        | Op::Or
-        | Op::Xor
-        | Op::Not
-        | Op::Shl
-        | Op::Lshr
-        | Op::Ashr
-        | Op::Rotl
-        | Op::Rotr
-        | Op::Umulhi
-        | Op::Smulhi
-        | Op::UaddSat
-        | Op::SaddSat
-        | Op::UsubSat
-        | Op::SsubSat
-        | Op::Umin
-        | Op::Umax
-        | Op::Smin
-        | Op::Smax
-        | Op::Clz
-        | Op::Ctz
-        | Op::Popcnt
-        | Op::Bswap
-        | Op::Bitrev
-        | Op::Icmp
-        | Op::Fcmp
-        | Op::Select
-        | Op::Zext
-        | Op::Sext
-        | Op::Trunc
-        | Op::Fpext
-        | Op::Fptrunc
-        | Op::FptoUi
-        | Op::FptoSi
-        | Op::UitoFp
-        | Op::SitoFp
-        | Op::Fadd
-        | Op::Fsub
-        | Op::Fmul
-        | Op::Fdiv
-        | Op::Frem
-        | Op::FminNum
-        | Op::FmaxNum
-        | Op::Fminimum
-        | Op::Fmaximum
-        | Op::Fcopysign
-        | Op::Fneg
-        | Op::Fabs
-        | Op::Sqrt
-        | Op::Floor
-        | Op::Ceil
-        | Op::Ftrunc
-        | Op::Nearest
-        | Op::Fround
-        | Op::Fma
-        | Op::Fmuladd
-        | Op::Freeze => Lowering::Each,
-        Op::Param
-        | Op::Iconst
-        | Op::IconstWide
-        | Op::Fconst
-        | Op::FconstWide
-        | Op::Null
-        | Op::UaddOverflow
-        | Op::SaddOverflow
-        | Op::UsubOverflow
-        | Op::SsubOverflow
-        | Op::UmulOverflow
-        | Op::SmulOverflow
-        | Op::Assume
-        | Op::PtrAdd
-        | Op::PtrAddr
-        | Op::Expose
-        | Op::FromExposed
-        | Op::PtrWithAddr
-        | Op::FuncAddr
-        | Op::DataAddr
-        | Op::TlsAddr
-        | Op::SlotAddr
-        | Op::SlotLive
-        | Op::SlotDead
-        | Op::Memcpy
-        | Op::Memmove
-        | Op::Memset
-        | Op::Memcmp
-        | Op::AtomicLoad
-        | Op::AtomicStore
-        | Op::AtomicRmw
-        | Op::Cmpxchg
-        | Op::Fence
-        | Op::Call
-        | Op::CallIndirect
-        | Op::Project
-        | Op::FrameAddress
-        | Op::ReturnAddress
-        | Op::StackPointer
-        | Op::Jump
-        | Op::Br
-        | Op::Switch
-        | Op::Return
-        | Op::Unreachable
-        | Op::Trap
-        | Op::Resume
-        | Op::Invoke
-        | Op::InvokeIndirect
-        | Op::TailCall
-        | Op::TailCallIndirect
-        | Op::AsmBr
-        | Op::Suspend
-        | Op::Cancelled
-        | Op::AddrSpaceCast
-        | Op::GpuBarrier
-        | Op::SubgroupOp
-        | Op::GpuBuiltin
-        | Op::GpuDiscard
-        | Op::GpuDeriv
-        | Op::TexSample
-        | Op::RayQuery
-        | Op::DynAlloca
-        | Op::StackSave
-        | Op::StackRestore => Lowering::Unsupported,
+        Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter => Lowering::Conditional,
+        Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::And | Op::Or
+        | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
+        | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax
+        | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::Select | Op::Zext
+        | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp
+        | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum
+        | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
+        | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze => Lowering::Each,
+        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Null | Op::UaddOverflow
+        | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Assume
+        | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr
+        | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Memcpy | Op::Memmove | Op::Memset
+        | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Call
+        | Op::CallIndirect | Op::Project | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Jump
+        | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke
+        | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled
+        | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+        | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => Lowering::Unsupported,
     }
 }

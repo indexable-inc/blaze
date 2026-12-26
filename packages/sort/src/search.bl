@@ -139,10 +139,7 @@ fn find_u8(hay: &[u8], needle: u8) -> Option<usize> {
 /// The vector search over lanes of one width: four vectors (64 bytes) a step while they last,
 /// then one at a time, then the rest one by one. Each has a scalar twin, [`scalar`], which
 /// the tests hold it to at every length and alignment.
-pub(crate) fn find_lanes<T: SimdElement + PartialEq, const N: usize>(
-    hay: &[T],
-    needle: T,
-) -> Option<usize>
+pub(crate) fn find_lanes<T: SimdElement + PartialEq, const N: usize>(hay: &[T], needle: T) -> Option<usize>
 where
     Simd<T, N>: SimdPartialEq<Mask = Mask<T::Mask, N>>,
 {
@@ -152,13 +149,11 @@ where
     for (b, block) in blocks.enumerate() {
         // chunks_exact guarantees four complete vectors. Both search
         // orders below are permutations of their four valid indices.
-        let mut vectors = block.chunks_exact(N)
-            .map(|lanes| Simd::<T, N>::from_slice(lanes).simd_eq(splat));
+        let mut vectors = block.chunks_exact(N).map(|lanes| Simd::<T, N>::from_slice(lanes).simd_eq(splat));
         let hits = [vectors.next()?, vectors.next()?, vectors.next()?, vectors.next()?];
         let [first, second, third, fourth] = hits;
         if (first | second | third | fourth).any() {
-            let order: [usize; 4] =
-                if plant::on(Plant::FindSecondVectorFirst) { [1, 0, 2, 3] } else { [0, 1, 2, 3] };
+            let order: [usize; 4] = if plant::on(Plant::FindSecondVectorFirst) { [1, 0, 2, 3] } else { [0, 1, 2, 3] };
             for k in order {
                 if let Some(lane) = hits.get(k)?.first_set() {
                     return Some(b * 4 * N + k * N + lane);

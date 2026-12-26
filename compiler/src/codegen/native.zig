@@ -147,8 +147,8 @@ fn generate(
     const image: Image = switch (target) {
         .aarch64_macos => .{ .aarch64_macos = try arm.compileStored(a, &module, .native, cpu, store) },
         .aarch64_linux => .{ .aarch64_linux = try arm.compileStored(a, &module, .linux, cpu, store) },
-        .x86_64_linux => .{ .x86_64_linux = try x86.compileStored(a, &module, .native, store) },
-        .x86_64_windows => .{ .x86_64_windows = try x86.compileStored(a, &module, .native_windows, store) },
+        .x86_64_linux => .{ .x86_64_linux = try x86.compileStored(a, &module, .native, cpu, store) },
+        .x86_64_windows => .{ .x86_64_windows = try x86.compileStored(a, &module, .native_windows, cpu, store) },
         .wasm32 => .{ .wasm32 = try @import("wasm.zig").compileModule(a, &module) },
     };
     if (ex) |log| {

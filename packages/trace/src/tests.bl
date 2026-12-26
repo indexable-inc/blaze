@@ -66,8 +66,7 @@ fn same(a: &Kept, b: &Kept) -> bool {
 /// contents.
 #[track_caller]
 fn assert_fields(got: &[(&str, Kept)], want: &[(&str, Kept)], why: &str) {
-    let all_same =
-        got.len() == want.len() && got.iter().zip(want).all(|((gn, gk), (wn, wk))| gn == wn && same(gk, wk));
+    let all_same = got.len() == want.len() && got.iter().zip(want).all(|((gn, gk), (wn, wk))| gn == wn && same(gk, wk));
     assert!(all_same, "{why}\n got: {got:?}\nwant: {want:?}");
 }
 
@@ -253,7 +252,9 @@ fn counted_sites(count: &AtomicU64) -> bool {
     span.is_none()
 }
 
-fn on_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> std::thread::JoinHandle<R> { std::thread::spawn(f) }
+fn on_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> std::thread::JoinHandle<R> {
+    std::thread::spawn(f)
+}
 
 /// The invariant: a site no sink wants evaluates none of its fields and formats nothing, with
 /// no sink at all or with a sink that wants nothing; its span is none.
@@ -266,7 +267,8 @@ fn no_sink_evaluates_no_field() {
         assert!(counted_sites(&COUNT), "no sink: no span");
         assert!(crate::with_thread_sink(&Off, || counted_sites(&COUNT)), "a sink that wants nothing: no span");
         assert_eq!(COUNT.load(Ordering::Relaxed), 0, "no field was evaluated");
-    }).join());
+    })
+    .join());
 }
 
 /// The control of [`no_sink_evaluates_no_field`]: with a sink that wants the sites, each of
@@ -278,7 +280,8 @@ fn the_oracle_catches_fields_evaluated_for_a_sink() {
     ok(on_thread(move || {
         assert!(!crate::with_thread_sink(capture, || counted_sites(&COUNT)));
         assert_eq!(COUNT.load(Ordering::Relaxed), 4);
-    }).join());
+    })
+    .join());
 }
 
 /// A level's name in any case or its number reads back; `TRACE` is compiled in exactly when
@@ -297,10 +300,8 @@ fn levels_read_and_order_as_written() {
 
 #[test]
 fn capture_filter_skips_parent_and_field_evaluation() {
-    let cap: &'static Capture<Counter, Heap> = blaze_own::Box::leak_static(blaze_own::Box::new_in(
-        Capture::at(Counter::new(), Level::WARN, heap()),
-        heap(),
-    ));
+    let cap: &'static Capture<Counter, Heap> =
+        blaze_own::Box::leak_static(blaze_own::Box::new_in(Capture::at(Counter::new(), Level::WARN, heap()), heap()));
     let count = AtomicU64::new(0);
     crate::with_thread_sink(cap, || {
         crate::event!(parent: Id::from_u64(evaluated(&count)), crate::Level::INFO, value = evaluated(&count));
@@ -384,11 +385,10 @@ fn the_rings_hold_each_edge_and_field_as_written() {
         drop(outer);
         let (lane, from) = some(record::span_parts(first));
         let mut entries = Vec::new();
-        ok(rings
-            .drain::<{ record::WORDS }>(crate::ring::Lane(lane), from, |got| match got {
-                crate::ring::Got::Entry { words, .. } => entries.push(record::decode(words)),
-                crate::ring::Got::Lost { from, count } => panic!("entries {from}..+{count} lost in a ring of 256"),
-            }));
+        ok(rings.drain::<{ record::WORDS }>(crate::ring::Lane(lane), from, |got| match got {
+            crate::ring::Got::Entry { words, .. } => entries.push(record::decode(words)),
+            crate::ring::Got::Lost { from, count } => panic!("entries {from}..+{count} lost in a ring of 256"),
+        }));
         ok(edges_nest(&entries));
         assert!(matches!(entries[0], record::Entry::Open { .. }));
         assert!(matches!(entries[1], record::Entry::Enter { span, .. } if span == first));
@@ -410,7 +410,8 @@ fn the_rings_hold_each_edge_and_field_as_written() {
         assert_eq!(names, ["outer", "inner"]);
         assert_eq!(fields, [record::Raw::U64(7), record::Raw::Text { kept: 6, cut: 0 }]);
         assert_eq!(text, b"a text");
-    }).join());
+    })
+    .join());
 }
 
 /// The control of [`edges_nest`]: entries whose spans are left in the wrong order, or never,
@@ -436,7 +437,8 @@ fn updates_follow_the_handle_across_threads() {
     let other = span.clone();
     ok(on_thread(move || {
         other.record("field", 1u64);
-    }).join());
+    })
+    .join());
     assert!(some(cap.named("handoff")).end.is_none());
     span.record("field", 2u64);
     drop(span);
@@ -486,12 +488,7 @@ fn per_thread_lock_free_buffers_merge_concurrent_threads_without_loss() {
         let handle = on_thread(move || {
             crate::with_thread_sink(cap, || {
                 for iter in 0..ITERS {
-                    let outer = crate::info_span!(
-                        "worker_outer",
-                        tid = tid,
-                        iter = iter,
-                        later = crate::field::Empty
-                    );
+                    let outer = crate::info_span!("worker_outer", tid = tid, iter = iter, later = crate::field::Empty);
                     let _g1 = outer.enter();
                     outer.record("later", tid * 1000 + iter);
                     {

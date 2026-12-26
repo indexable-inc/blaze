@@ -64,7 +64,11 @@ mod model {
     fn model_once_makes_once_under_two_tasks() {
         let searched = Builder::new().search(Strategy::Dpor, || race(OncePlant::None)).expect("the search runs");
         assert!(searched.found.is_none(), "the model found: {:?}", searched.found.map(|it| it.report));
-        assert!(searched.executions > 1, "the search explored {} execution(s): nothing interleaved, so it proves nothing", searched.executions);
+        assert!(
+            searched.executions > 1,
+            "the search explored {} execution(s): nothing interleaved, so it proves nothing",
+            searched.executions
+        );
     }
 
     /// The control. Prints
@@ -73,7 +77,11 @@ mod model {
     fn model_once_catches_a_claim_that_skips_the_recheck() {
         let searched =
             Builder::new().search(Strategy::Dpor, || race(OncePlant::ClaimSkipsRecheck)).expect("the search runs");
-        assert!(searched.found.is_some(), "the model did not find the second make in {} executions", searched.executions);
+        assert!(
+            searched.found.is_some(),
+            "the model did not find the second make in {} executions",
+            searched.executions
+        );
     }
 }
 
@@ -81,13 +89,13 @@ mod model {
 mod world {
     use core::{convert::Infallible, time::Duration};
 
-    use blaze_stop::Stopped;
     use crate::{
         cx::Cx,
         io::Io,
         mem::TASK_FRAME,
         sync::{Once, OnceError},
     };
+    use blaze_stop::Stopped;
 
     /// Longer than any wait here: only the deadlines the tests set end them.
     const BUDGET: Duration = Duration::from_secs(3600);
@@ -116,7 +124,10 @@ mod world {
         let io = Io::sim(2);
         let cx = root(&io);
         let once = Once::<u32>::new("test.once");
-        assert_eq!(once.get_or_make(&cx, |_| Err::<u32, &str>("no")), Err(OnceError::Failed { once: "test.once", error: "no" }));
+        assert_eq!(
+            once.get_or_make(&cx, |_| Err::<u32, &str>("no")),
+            Err(OnceError::Failed { once: "test.once", error: "no" })
+        );
         assert_eq!(once.get(), None, "a failed make published something");
         assert_eq!(once.get_or_make(&cx, |_| Ok::<u32, &str>(8)), Ok(&8));
     }
@@ -130,7 +141,8 @@ mod world {
         // Another task's making, in flight.
         let held = once.claim_for_test().expect("an empty Once is claimed");
         let short = cx.until(cx.deadline_after(Duration::from_millis(5)));
-        let found = once.get_or_make(&short, |_| -> Result<u32, Infallible> { panic!("made while another held the making") });
+        let found =
+            once.get_or_make(&short, |_| -> Result<u32, Infallible> { panic!("made while another held the making") });
         assert!(matches!(found, Err(OnceError::Stopped(Stopped::Deadline { .. }))), "{found:?}");
         // The claim ends unpublished: the next asker makes it.
         drop(held);

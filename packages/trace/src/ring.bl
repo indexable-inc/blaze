@@ -60,8 +60,13 @@ use core::alloc::Allocator;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
-use blaze_own::{DropWith, Erased, blaze_int::{Cast, idx}, cap::Vec, replace_linear};
 use blaze_own::planted::{NoPlant, Planted, Plants};
+use blaze_own::{
+    DropWith, Erased,
+    blaze_int::{Cast, idx},
+    cap::Vec,
+    replace_linear,
+};
 
 /// The words of a cache line, and of the widest slot.
 pub const LINE: usize = 8;
@@ -578,7 +583,12 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
     }
 
     /// `lanes` rings of `len` entries from `alloc`, under `limits` (a simulation's drawn caps).
-    pub fn new_limited_in(lanes: usize, len: u64, limits: EmitterLimits, alloc: A) -> Result<Emitter<A, W>, EmitterError> {
+    pub fn new_limited_in(
+        lanes: usize,
+        len: u64,
+        limits: EmitterLimits,
+        alloc: A,
+    ) -> Result<Emitter<A, W>, EmitterError> {
         // Simulation limits can only narrow the shipped bounds. Neither the stride nor the
         // complete allocation may wrap.
         if !matches!(W, 4 | 8)
@@ -641,8 +651,16 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
                 // The first push opens its block whatever its number: the last producer's
                 // frontier was its own thread's.
                 return Ok(Producer {
-                    emitter: self, lines, state, head, frontier, mask: self.len - 1,
-                    block: ring.block(), lane, next, open: next,
+                    emitter: self,
+                    lines,
+                    state,
+                    head,
+                    frontier,
+                    mask: self.len - 1,
+                    block: ring.block(),
+                    lane,
+                    next,
+                    open: next,
                 });
             }
         }
@@ -662,7 +680,10 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
     /// Gives an ended lane back for another thread (the reader, after its drain reached the
     /// head it found).
     pub fn free(&self, lane: Lane) -> Result<(), EmitterError> {
-        self.states.as_slice().get(idx(lane.0)).ok_or(EmitterError::NotEnded { lane, observed: None })?
+        self.states
+            .as_slice()
+            .get(idx(lane.0))
+            .ok_or(EmitterError::NotEnded { lane, observed: None })?
             .compare_exchange(ENDED, FREE, Ordering::AcqRel, Ordering::Relaxed)
             .map(|_| ())
             .map_err(|state| EmitterError::NotEnded { lane, observed: Some(state) })
@@ -670,7 +691,12 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
 
     /// Every entry of `lane` from `from` to the head the drain finds, each to `each` in order;
     /// returns the next cursor. Pass `head - len` (or 0) for what the rings keep.
-    pub fn drain<const P: usize>(&self, lane: Lane, from: u64, mut each: impl FnMut(Got<P>)) -> Result<u64, DrainError> {
+    pub fn drain<const P: usize>(
+        &self,
+        lane: Lane,
+        from: u64,
+        mut each: impl FnMut(Got<P>),
+    ) -> Result<u64, DrainError> {
         let mut drain = Drain::<W, P, NoPlant>::unplanted(self.ring(lane), from);
         loop {
             match drain.step(&self.cells)? {
@@ -735,10 +761,13 @@ impl<A: Allocator, const W: usize> Producer<'_, A, W> {
         let index = 1 + Cast::<u64, usize>::narrow_or_stop(n & self.mask);
         let per_line = LINE / W;
         let start = (index % per_line) * W;
-        let Some((marker, words)) = lines.get(index / per_line)
+        let Some((marker, words)) = lines
+            .get(index / per_line)
             .and_then(|line| line.0.get(start..start + W))
             .and_then(|slot| slot.split_first())
-        else { return u64::MAX };
+        else {
+            return u64::MAX
+        };
         if n == self.open {
             self.open_block(n);
         }
@@ -780,10 +809,7 @@ mod tests {
         assert_eq!(super::Ring::<8>::words(super::Cast::<usize, u64>::widen(usize::MAX >> 1)), usize::MAX);
         let limits = EmitterLimits { most_lanes: usize::MAX, most_len: u64::MAX };
         let alloc = blaze_own::testing::heap().shared();
-        assert!(matches!(
-            Emitter::<_, 8>::new_limited_in(1, 1 << 61, limits, alloc),
-            Err(EmitterError::Shape { .. })
-        ));
+        assert!(matches!(Emitter::<_, 8>::new_limited_in(1, 1 << 61, limits, alloc), Err(EmitterError::Shape { .. })));
     }
 
     #[test]

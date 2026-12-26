@@ -54,10 +54,10 @@ use core::{any::type_name, marker::PhantomData};
 use blaze_int::Int;
 use blaze_own::{AllocFailure, DropWith, Erased, LinearGuard, cap::Vec, replace_linear};
 
-use blaze_own::error::{fail, overflow};
-use blaze_typed_table::Id;
 #[cfg(test)]
 use blaze_collection_check::plant::{self, Plant};
+use blaze_own::error::{fail, overflow};
+use blaze_typed_table::Id;
 
 /// A removed member's slot in `dense`.
 const TOMB: u32 = u32::MAX;
@@ -97,7 +97,7 @@ impl<A: Allocator> Drop for SparseStorage<A> {
             replace_linear(&mut self.dense, Vec::new()),
             (replace_linear(&mut self.bits, Vec::new()), replace_linear(&mut self.pos, Vec::new())),
         )
-        .drop_with(erased.handle());
+            .drop_with(erased.handle());
     }
 }
 

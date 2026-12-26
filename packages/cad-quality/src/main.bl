@@ -1,0 +1,37 @@
+//! Print the row of every model as a table. The two times are the only numbers that vary.
+//! With `mesh` as the argument nothing is decimated.
+
+fn main() -> Result<(), cad_quality::Failure> {
+    let heap = own::testing::heap();
+    let start = std::time::Instant::now();
+    let now = || start.elapsed().as_secs_f64() * 1e3;
+    let shrink = std::env::args().nth(1).as_deref() != Some("mesh");
+    println!(
+        "| model | tol mm | mesh ms | cells | work k | triangles | out worst / mean mm | missed worst / mean mm | genus | shells | open | decimate ms | kept | missed then mm |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+    for model in cad_quality::MODELS {
+        let r = cad_quality::measure(model, 3, shrink, &now, heap.alloc())?;
+        print!(
+            "| {:?} | {} | {:.1} | {} | {} | {} | {:.3} / {:.4} | {:.3} / {:.4} | {} | {} | {} |",
+            r.model,
+            r.tolerance_mm,
+            r.mesh_ms,
+            r.cells,
+            r.work / 1000,
+            r.triangles,
+            r.out.worst,
+            r.out.mean,
+            r.missed.worst,
+            r.missed.mean,
+            r.genus.unwrap_or(0),
+            r.shells,
+            r.open_edges,
+        );
+        match r.shrunk {
+            Some(s) => println!(" {:.0} | {} | {:.3} |", s.ms, s.triangles, s.missed.worst),
+            None => println!(" | | |"),
+        }
+    }
+    Ok(())
+}

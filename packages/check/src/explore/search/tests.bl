@@ -67,12 +67,9 @@ fn lost_update_found(plant: Plant) -> Result<(Searched, Searched, Searched), Str
     if !found.what.contains("a lost update") {
         return Err(format!("bound 1 found something else: {}", found.what));
     }
-    let again = builder
-        .replay_line(&found.schedule, lost_update)
-        .unwrap_or_else(|refused| panic!("{refused}"));
+    let again = builder.replay_line(&found.schedule, lost_update).unwrap_or_else(|refused| panic!("{refused}"));
     match &again.found {
-        Some(again_found)
-            if again_found.what == found.what && again_found.schedule == found.schedule => {}
+        Some(again_found) if again_found.what == found.what && again_found.schedule == found.schedule => {}
         Some(_) | None => return Err(format!("replaying `{}` did not fail the same way: {again}", found.schedule)),
     }
     Ok((none, one, again))
@@ -163,10 +160,7 @@ fn priority_schedules_find_a_depth_three_bug() {
     let found = deep.found.as_ref().unwrap_or_else(|| panic!("depth 3 missed it: {deep}"));
     assert!(found.what.contains("an ordering bug of depth 3"), "{}", found.what);
     let flat = builder
-        .search(
-            Strategy::Priority { depth: 1, runs: Runs::Fixed(budget.runs), seed: 7 },
-            depth_three,
-        )
+        .search(Strategy::Priority { depth: 1, runs: Runs::Fixed(budget.runs), seed: 7 }, depth_three)
         .unwrap_or_else(|refused| panic!("{refused}"));
     println!("{flat}");
     assert!(flat.found.is_none(), "depth 1 found it: {flat}");
@@ -231,8 +225,7 @@ fn dpor_explores_what_check_explores() {
     let by_check = StdRc::new(StdCell::new(0));
     builder.check(rmws(&by_check));
     let by_search = StdRc::new(StdCell::new(0));
-    let searched =
-        builder.search(Strategy::Dpor, rmws(&by_search)).unwrap_or_else(|refused| panic!("{refused}"));
+    let searched = builder.search(Strategy::Dpor, rmws(&by_search)).unwrap_or_else(|refused| panic!("{refused}"));
     println!("Builder::check: {} executions; {searched}", by_check.get());
     assert!(searched.found.is_none(), "{searched}");
     assert_eq!(searched.executions, by_search.get());
@@ -282,10 +275,7 @@ fn replay_cannot_raise_the_branch_budget() {
     assert!(Path::replay("{30}a!", 1).is_err());
     let mut builder = builder();
     builder.max_branches = 0;
-    assert!(matches!(
-        builder.replay_line("blaze-check schedule v2 .:0000", || ()),
-        Err(Refused::BadSchedule { .. })
-    ));
+    assert!(matches!(builder.replay_line("blaze-check schedule v2 .:0000", || ()), Err(Refused::BadSchedule { .. })));
 }
 
 #[test]
@@ -303,10 +293,7 @@ fn replay_requires_a_recorded_branch_limit() {
             panic!("expected a finding");
         };
         let Some(truncated) = found.schedule.strip_suffix('!') else { panic!("missing branch limit") };
-        assert!(matches!(
-            builder.replay_line(truncated, thread::yield_now),
-            Err(Refused::BadSchedule { .. })
-        ));
+        assert!(matches!(builder.replay_line(truncated, thread::yield_now), Err(Refused::BadSchedule { .. })));
         // A recording carries its own bound, even with a larger local budget.
         builder.max_branches = 10;
         let Some(again) = model_ok(builder.replay_line(&found.schedule, thread::yield_now)).found else {
@@ -316,10 +303,7 @@ fn replay_requires_a_recorded_branch_limit() {
         assert_eq!(again.schedule, found.schedule);
     }
     // The terminal branch of an empty model consumes '.', leaving '!' unused.
-    assert!(matches!(
-        builder.replay_line("blaze-check schedule v2 .:0000!", || ()),
-        Err(Refused::BadSchedule { .. })
-    ));
+    assert!(matches!(builder.replay_line("blaze-check schedule v2 .:0000!", || ()), Err(Refused::BadSchedule { .. })));
 }
 
 #[test]

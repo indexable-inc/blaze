@@ -35,11 +35,11 @@
 
 use blaze_int::Int;
 
-use crate::{Cpu, TokenKind};
 use crate::classify::{Structure, select_at};
 use crate::lexer::{Cursor, Plant, block_comment_end, find_byte, quoted_end, scan_ascii_ident_continue};
 use crate::monoid::advance_brace_chunks;
 use crate::opaque;
+use crate::{Cpu, TokenKind};
 
 /// Why there is no closing brace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,7 +235,8 @@ fn is_ident_byte(byte: u8) -> bool {
 fn is_delimiter(byte: u8) -> bool {
     matches!(
         byte,
-        b'\t' | b'\n'
+        b'\t'
+            | b'\n'
             | 0x0B
             | 0x0C
             | b'\r'
@@ -331,9 +332,9 @@ fn exact(cpu: Cpu, text: &str, start: usize, q: usize, options: SkipOptions, pla
             continue;
         }
         if (options.f_strings && first == b'f') || (options.regex_literals && first == b'r') {
-            if let Some(literal) = opaque::scan(rest, options.regex_literals, |rest| {
-                Cursor::new(rest, 0, false, cpu, plant).next_end()
-            }) {
+            if let Some(literal) =
+                opaque::scan(rest, options.regex_literals, |rest| Cursor::new(rest, 0, false, cpu, plant).next_end())
+            {
                 return at + literal.len;
             }
         }
@@ -374,18 +375,10 @@ mod tests {
         for cpu in Cpu::BASELINE.and_narrower() {
             for options in [SkipOptions::RUST_2015, SkipOptions::RUST_2021, SkipOptions::CURRENT] {
                 assert_eq!(skip_body_with(cpu, forced, options), Ok(first_close(forced)));
-                let close = if options == SkipOptions::RUST_2015 {
-                    first_close(lifetime)
-                } else {
-                    lifetime.len() - 1
-                };
+                let close = if options == SkipOptions::RUST_2015 { first_close(lifetime) } else { lifetime.len() - 1 };
                 assert_eq!(skip_body_with(cpu, lifetime, options), Ok(close));
                 for body in [guarded, after_ident] {
-                    let close = if options == SkipOptions::CURRENT {
-                        first_close(body)
-                    } else {
-                        body.len() - 1
-                    };
+                    let close = if options == SkipOptions::CURRENT { first_close(body) } else { body.len() - 1 };
                     assert_eq!(skip_body_with(cpu, body, options), Ok(close));
                 }
                 assert_eq!(skip_body_with(cpu, paired, options), Ok(paired.len() - 1));

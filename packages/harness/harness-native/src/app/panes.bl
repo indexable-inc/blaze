@@ -2,13 +2,13 @@
 //! the focused one following the app's `(Selected, object)`; and every terminal's sync, drawing and input, which read
 //! and write the `hn.Terminal` node's components rather than any one terminal's fields on the App.
 use super::*;
-use harness_native_ui_motion_api::CopyFlash;
 use crate::pane::{
-    MarkedText, PaneFocus, PaneNode, TermCursor, TermFocus, TermGrid, TermInput, TermMouse,
-    TermNode, TermScroll, TermSelection, Unit,
+    MarkedText, PaneFocus, PaneNode, TermCursor, TermFocus, TermGrid, TermInput, TermMouse, TermNode, TermScroll,
+    TermSelection, Unit,
 };
 use harness_native_flecs::ComponentId;
 use harness_native_ui_layout_api::{ScrollExtent, ScrollState, ScrollerGrip, ScrollerPart, scroll_quietly};
+use harness_native_ui_motion_api::CopyFlash;
 use harness_native_ui_text_api::{Kip, KipStand};
 use model::PaneKind;
 
@@ -104,10 +104,7 @@ impl App {
 
     /// The pane's `hn.Terminal`, if its prefab has one.
     fn terminal_of(&self, pane: u64) -> Option<u64> {
-        View::of(self.world.entity_from_id(pane))
-            .part("term")
-            .filter(|t| t.entity().has(TermNode::id()))
-            .map(View::id)
+        View::of(self.world.entity_from_id(pane)).part("term").filter(|t| t.entity().has(TermNode::id())).map(View::id)
     }
 
     fn terminals(&self) -> Vec<u64> {
@@ -268,17 +265,12 @@ impl App {
         }
         stages.sort_unstable();
         if let Some(list) = info.part("stages") {
-            for_each(
-                list,
-                "hn.PaneRow",
-                stages.into_iter().map(|(_, c)| (format!("s{c}"), c)),
-                |row, c, new| {
-                    if new {
-                        row.set(HoverAmt::default());
-                    }
-                    self.fill_pane_row(row, c, c == e);
-                },
-            );
+            for_each(list, "hn.PaneRow", stages.into_iter().map(|(_, c)| (format!("s{c}"), c)), |row, c, new| {
+                if new {
+                    row.set(HoverAmt::default());
+                }
+                self.fill_pane_row(row, c, c == e);
+            });
         }
     }
 
@@ -287,8 +279,7 @@ impl App {
     fn fill_pane_row(&self, row: View<'_>, e: u64, shown: bool) {
         let w = self.world.world_ref();
         let o = w.entity_from_id(e);
-        let name =
-            o.try_cloned::<&model::Name>().map(|n| n.s.as_str().to_owned()).unwrap_or_default();
+        let name = o.try_cloned::<&model::Name>().map(|n| n.s.as_str().to_owned()).unwrap_or_default();
         let name = clip_text(&name.split_whitespace().collect::<Vec<_>>().join(" "), 110);
         let code = o.try_cloned::<&model::ExitCode>().map(|c| c.code);
         let state = match self.status_of(e) {
@@ -333,9 +324,9 @@ impl App {
     /// The pane under the pointer.
     fn pane_at(&self) -> Option<u64> {
         let (x, y) = (self.pointer.x, self.pointer.y);
-        self.panes().into_iter().find(|&p| {
-            self.world.entity_from_id(p).try_cloned::<&Laid>().is_some_and(|l| l.contains(x, y))
-        })
+        self.panes()
+            .into_iter()
+            .find(|&p| self.world.entity_from_id(p).try_cloned::<&Laid>().is_some_and(|l| l.contains(x, y)))
     }
 
     /// The terminal under the pointer (a few points around its grid count), of those that can be seen.
@@ -391,10 +382,7 @@ impl App {
             let (cols, rows) = self.grid.fit(l.w - pl - pr, l.h - pt - pb);
             let (gw, gh) = (f32::from(cols) * self.grid.cw, f32::from(rows) * self.grid.ch);
             let snap = |v: f32| (v * self.grid.scale).round() / self.grid.scale;
-            self.put(
-                t,
-                TermGrid { x: snap(l.x + pl), y: snap(l.y + pt), w: gw, h: gh, cols, rows },
-            );
+            self.put(t, TermGrid { x: snap(l.x + pl), y: snap(l.y + pt), w: gw, h: gh, cols, rows });
             let o = w.entity_from_id(e);
             if let Some((n, stage)) = run {
                 // A run (or stage): its output, read-only, from the start into a fresh parser the pane's size.
@@ -408,9 +396,7 @@ impl App {
                     o.set(model::Term { cols, rows, scroll: 0, seq: 0 });
                     continue;
                 }
-                if let Some(mut tm) =
-                    o.try_cloned::<&model::Term>().filter(|tm| (tm.cols, tm.rows) != (cols, rows))
-                {
+                if let Some(mut tm) = o.try_cloned::<&model::Term>().filter(|tm| (tm.cols, tm.rows) != (cols, rows)) {
                     tm.cols = cols;
                     tm.rows = rows;
                     o.set(tm);
@@ -424,8 +410,7 @@ impl App {
             let running = self.status_of(e) == "running";
             // Attach when it is not: a running object again a second after its last try, an ended one once (its last screen).
             let last = self.tried.get(&sid).copied();
-            let due =
-                if running { last.map_or(true, |t| self.time - t > 1.0) } else { last.is_none() };
+            let due = if running { last.map_or(true, |t| self.time - t > 1.0) } else { last.is_none() };
             if !self.link.attached(sid) && due {
                 self.tried.insert(sid, self.time);
                 // A fresh parser for the snapshot the attach starts with.
@@ -445,12 +430,8 @@ impl App {
                 self.link.resize(sid, cols, rows);
             }
         }
-        let mut gone: Vec<(u64, (u64, Option<u32>))> = self
-            .watching
-            .iter()
-            .filter(|(e, _)| !shown_runs.contains_key(e))
-            .map(|(&e, &r)| (e, r))
-            .collect();
+        let mut gone: Vec<(u64, (u64, Option<u32>))> =
+            self.watching.iter().filter(|(e, _)| !shown_runs.contains_key(e)).map(|(&e, &r)| (e, r)).collect();
         gone.sort_unstable();
         for (e, (n, stage)) in gone {
             self.watching.remove(&e);
@@ -542,10 +523,7 @@ impl App {
         self.put(t, TermCursor { row: snap.input.cursor.0, col: snap.input.cursor.1 });
         let te = self.world.entity_from_id(t);
         let focus = te.has(TermFocus::id());
-        let marked = te
-            .try_cloned::<&MarkedText>()
-            .map(|m| m.s.as_str().to_owned())
-            .filter(|s| focus && !s.is_empty());
+        let marked = te.try_cloned::<&MarkedText>().map(|m| m.s.as_str().to_owned()).filter(|s| focus && !s.is_empty());
         let sel = self.get::<TermSelection>(t).get();
         let select = harness_native_render::select::Look::of(self.world.world_ref());
         let [light, dark] = &self.look.themes;
@@ -564,15 +542,7 @@ impl App {
             flash: te.try_cloned::<&CopyFlash>(),
         };
         let paint_ = self.paint.get_mut();
-        term::draw(
-            d,
-            &mut self.grid,
-            &mut paint_.fonts,
-            &mut paint_.cache,
-            &snap,
-            &paint,
-            upload,
-        );
+        term::draw(d, &mut self.grid, &mut paint_.fonts, &mut paint_.cache, &snap, &paint, upload);
         if self.grid.animating {
             // The cursor fades on the app clock: keep drawing.
             self.poke_why("cursor blink");
@@ -587,7 +557,9 @@ impl App {
         if !te.try_cloned::<&ScrollerGrip>().is_some_and(|g| g.drag != 0 || g.page != 0) {
             return false;
         }
-        let Some(s) = te.try_cloned::<&ScrollState>().filter(|_| st.row > 0.0 && st.total > st.len) else { return true };
+        let Some(s) = te.try_cloned::<&ScrollState>().filter(|_| st.row > 0.0 && st.total > st.len) else {
+            return true
+        };
         let top = st.total - st.len;
         let offset = super::whole((s.y / st.row).round()).min(top);
         let back = usize::try_from(top - offset).unwrap_or(0);
@@ -734,7 +706,11 @@ impl App {
             self.web_drag_move();
             return;
         }
-        if self.palette.is_some() { self.palette_pointer_drag(); self.poke(); return; }
+        if self.palette.is_some() {
+            self.palette_pointer_drag();
+            self.poke();
+            return;
+        }
         // Over a live browser page, or holding a press on one: the page's (app/browser.bl).
         if self.browser_pointer_move(m) {
             self.poke();
@@ -753,14 +729,7 @@ impl App {
                 let at = (vr - self.get::<TermScroll>(t).shift, col);
                 let span = self.unit_span(t, at, ts.unit);
                 let (a0, a1) = ts.anchor;
-                self.set_sel(
-                    t,
-                    Some(if span.0 < a0 {
-                        Sel { a: a1, b: span.0 }
-                    } else {
-                        Sel { a: a0, b: span.1 }
-                    }),
-                );
+                self.set_sel(t, Some(if span.0 < a0 { Sel { a: a1, b: span.0 } } else { Sel { a: a0, b: span.1 } }));
             }
         } else if let Some(t) = self.term_at() {
             if self.input_of(t).modes.mouse == MouseTracking::Any && self.reporting(t, m) {
@@ -803,7 +772,9 @@ impl App {
         // A press off the row whose name is being renamed saves the rename (chat/rename.bl), and does what it does.
         self.rename_press();
         if self.palette.is_some() {
-            if b == Button::Left { self.palette_pointer_down(clicks); }
+            if b == Button::Left {
+                self.palette_pointer_down(clicks);
+            }
             return;
         }
         // A press on a live browser page focuses it and goes there; one elsewhere takes the keyboard from it.
@@ -864,7 +835,9 @@ impl App {
             self.pointer.went_up = true;
         }
         if self.palette.is_some() {
-            if let Some(p) = self.palette.as_mut() { p.query_drag = None; }
+            if let Some(p) = self.palette.as_mut() {
+                p.query_drag = None;
+            }
             return;
         }
         if self.browser_pointer_up(b, m) {
@@ -986,11 +959,9 @@ impl App {
         if rows == 0 {
             return;
         }
-        let all = ((-i64::try_from(input.history).unwrap_or(i64::MAX), 0), (i64::from(rows) - 1, cols.saturating_sub(1)));
-        self.put(
-            t,
-            TermSelection { sel: Some(all), selecting: false, unit: Unit::Cell, anchor: all },
-        );
+        let all =
+            ((-i64::try_from(input.history).unwrap_or(i64::MAX), 0), (i64::from(rows) - 1, cols.saturating_sub(1)));
+        self.put(t, TermSelection { sel: Some(all), selecting: false, unit: Unit::Cell, anchor: all });
     }
 
     /// A scroll of `dy` (points when `precise`, else lines; positive: back into the history) on the terminal under the
@@ -1312,7 +1283,8 @@ impl App {
             return;
         }
         let terminal = self.palette.is_none() && !self.archive_focused() && !self.chat_focused() && !self.renaming();
-        let words: Vec<String> = paths.iter().map(|p| if terminal { term::shell_quote(p) } else { p.clone() }).collect();
+        let words: Vec<String> =
+            paths.iter().map(|p| if terminal { term::shell_quote(p) } else { p.clone() }).collect();
         self.paste(&words.join(" "));
     }
 

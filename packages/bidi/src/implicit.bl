@@ -14,7 +14,7 @@ use core::cmp::max;
 
 use super::char_data::BidiClass::{self, *};
 use super::level::Level;
-use super::prepare::{not_removed_by_x9, IsolatingRunSequence};
+use super::prepare::{IsolatingRunSequence, not_removed_by_x9};
 use super::{BidiDataSource, TextSource};
 
 /// 3.3.4 Resolving Weak Types
@@ -132,15 +132,14 @@ pub fn resolve_weak<'a, T: TextSource<'a> + ?Sized>(
                             // will be the same by the time we get to it.
                             next_class = AN;
                         }
-                        processing_classes[i] =
-                            match (prev_class_before_w4, processing_classes[i], next_class) {
-                                // W4
-                                (EN, ES, EN) | (EN, CS, EN) => EN,
-                                // W4
-                                (AN, CS, AN) => AN,
-                                // W6 (separators only)
-                                (_, _, _) => ON,
-                            };
+                        processing_classes[i] = match (prev_class_before_w4, processing_classes[i], next_class) {
+                            // W4
+                            (EN, ES, EN) | (EN, CS, EN) => EN,
+                            // W4
+                            (AN, CS, AN) => AN,
+                            // W6 (separators only)
+                            (_, _, _) => ON,
+                        };
 
                         // W6 + <https://www.unicode.org/reports/tr9/#Retaining_Explicit_Formatting_Characters>
                         // We have to do this before W5 gets its grubby hands on these characters and thinks
@@ -256,23 +255,13 @@ pub fn resolve_neutral<'a, D: BidiDataSource, T: TextSource<'a> + ?Sized>(
 ) {
     // e = embedding direction
     let e: BidiClass = levels[sequence.runs[0].start].bidi_class();
-    let not_e = if e == BidiClass::L {
-        BidiClass::R
-    } else {
-        BidiClass::L
-    };
+    let not_e = if e == BidiClass::L { BidiClass::R } else { BidiClass::L };
     // N0. Process bracket pairs.
 
     // > Identify the bracket pairs in the current isolating run sequence according to BD16.
     // We use processing_classes, not original_classes, due to BD14/BD15
     let mut bracket_pairs = BracketPairVec::new();
-    identify_bracket_pairs(
-        text,
-        data_source,
-        sequence,
-        processing_classes,
-        &mut bracket_pairs,
-    );
+    identify_bracket_pairs(text, data_source, sequence, processing_classes, &mut bracket_pairs);
 
     // > For each bracket-pair element in the list of pairs of text positions
     //
@@ -291,18 +280,14 @@ pub fn resolve_neutral<'a, D: BidiDataSource, T: TextSource<'a> + ?Sized>(
         let mut found_not_e = false;
         let mut class_to_set = None;
 
-        let start_char_len =
-            T::char_len(text.subrange(pair.start..pair.end).chars().next().unwrap());
+        let start_char_len = T::char_len(text.subrange(pair.start..pair.end).chars().next().unwrap());
         // > Inspect the bidirectional types of the characters enclosed within the bracket pair.
         //
         // `pair` is [start, end) so we will end up processing the opening character but not the closing one.
         //
         for enclosed_i in sequence.iter_forwards_from(pair.start + start_char_len, pair.start_run) {
             if enclosed_i >= pair.end {
-                debug_assert!(
-                    enclosed_i == pair.end,
-                    "If we skipped past this, the iterator is broken"
-                );
+                debug_assert!(enclosed_i == pair.end, "If we skipped past this, the iterator is broken");
                 break;
             }
             let class = processing_classes[enclosed_i];
@@ -338,12 +323,7 @@ pub fn resolve_neutral<'a, D: BidiDataSource, T: TextSource<'a> + ?Sized>(
             let mut previous_strong = sequence
                 .iter_backwards_from(pair.start, pair.start_run)
                 .map(|i| processing_classes[i])
-                .find(|class| {
-                    matches!(
-                        class,
-                        BidiClass::L | BidiClass::R | BidiClass::EN | BidiClass::AN
-                    )
-                })
+                .find(|class| matches!(class, BidiClass::L | BidiClass::R | BidiClass::EN | BidiClass::AN))
                 .unwrap_or(sequence.sos);
 
             // > Within this scope, bidirectional types EN and AN are treated as R.
@@ -365,8 +345,7 @@ pub fn resolve_neutral<'a, D: BidiDataSource, T: TextSource<'a> + ?Sized>(
         if let Some(class_to_set) = class_to_set {
             // Update all processing classes corresponding to the start and end elements, as requested.
             // We should include all bytes of the character, not the first one.
-            let end_char_len =
-                T::char_len(text.subrange(pair.end..text.len()).chars().next().unwrap());
+            let end_char_len = T::char_len(text.subrange(pair.end..text.len()).chars().next().unwrap());
             for class in &mut processing_classes[pair.start..pair.start + start_char_len] {
                 *class = class_to_set;
             }
@@ -445,15 +424,7 @@ pub fn resolve_neutral<'a, D: BidiDataSource, T: TextSource<'a> + ?Sized>(
             // <http://www.unicode.org/reports/tr9/#N2>
             let new_class = match (prev_class, next_class) {
                 (L, L) => L,
-                (R, R)
-                | (R, AN)
-                | (R, EN)
-                | (AN, R)
-                | (AN, AN)
-                | (AN, EN)
-                | (EN, R)
-                | (EN, AN)
-                | (EN, EN) => R,
+                (R, R) | (R, AN) | (R, EN) | (AN, R) | (AN, AN) | (AN, EN) | (EN, R) | (EN, AN) | (EN, EN) => R,
                 (_, _) => e,
             };
             for j in &ni_run {
@@ -561,9 +532,7 @@ pub fn resolve_levels(processing_classes: &[BidiClass], levels: &mut [Level]) ->
     for i in 0..levels.len() {
         match (levels[i].is_rtl(), processing_classes[i]) {
             (false, AN) | (false, EN) => levels[i].raise(2).expect("Level number error"),
-            (false, R) | (true, L) | (true, EN) | (true, AN) => {
-                levels[i].raise(1).expect("Level number error")
-            }
+            (false, R) | (true, L) | (true, EN) | (true, AN) => levels[i].raise(1).expect("Level number error"),
             // <https://www.unicode.org/reports/tr9/#Retaining_Explicit_Formatting_Characters> handled here
             (_, _) => {}
         }

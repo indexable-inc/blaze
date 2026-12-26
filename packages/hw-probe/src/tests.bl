@@ -9,15 +9,11 @@ use blaze_own::testing::{Counting, TestHeap};
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
 
 use crate::probe::{
-    DeviceMeta, ProbeError, ProbeKind, ProbeMeasurement, calibrate_profile,
-    standard_probe_plan, standard_probe_spec,
+    DeviceMeta, ProbeError, ProbeKind, ProbeMeasurement, calibrate_profile, standard_probe_plan, standard_probe_spec,
 };
-use crate::profile::{
-    HardwareProfile, MAX_MEM_LEVELS, MatrixUnit, MemKind, MemLevel, NeuralAccelerator,
-};
+use crate::profile::{HardwareProfile, MAX_MEM_LEVELS, MatrixUnit, MemKind, MemLevel, NeuralAccelerator};
 use crate::synth::{
-    ProblemSpec, SynthError, SynthGoal, synthesize_schedule, synthesize_top_k_schedules,
-    verify_tile_swizzle,
+    ProblemSpec, SynthError, SynthGoal, synthesize_schedule, synthesize_top_k_schedules, verify_tile_swizzle,
 };
 
 const KIB: u64 = 1024;
@@ -65,12 +61,7 @@ fn compute_probe(flops_per_elem: u32, gflops: u64) -> ProbeMeasurement {
 }
 
 fn launch_probe(overhead_ns: u64) -> ProbeMeasurement {
-    ProbeMeasurement {
-        kind: ProbeKind::LaunchOverhead,
-        elapsed_ns: overhead_ns,
-        bytes_moved: 0,
-        flops_done: 0,
-    }
+    ProbeMeasurement { kind: ProbeKind::LaunchOverhead, elapsed_ns: overhead_ns, bytes_moved: 0, flops_done: 0 }
 }
 
 fn gcd_u16(mut a: u16, mut b: u16) -> u16 {
@@ -334,19 +325,22 @@ fn calibrate_profile_recovers_nvidia_amd_and_apple_hierarchies() {
     assert_eq!(apple.launch_overhead_ns, 2_000);
 
     // 4. Error paths never silently fall back.
-    let empty_err = calibrate_profile(&[], DeviceMeta {
-        warp_lanes: 32,
-        max_threads_per_group: 1024,
-        max_regs_per_thread: 128,
-        has_async_dma: false,
-        has_warp_spec: false,
-        unified_memory: false,
-        has_explicit_sram: true,
-        sram_word_bytes: 4,
-        coalescing_bytes: 128,
-        main_mem_bytes: None,
-        matrix_unit: None,
-    });
+    let empty_err = calibrate_profile(
+        &[],
+        DeviceMeta {
+            warp_lanes: 32,
+            max_threads_per_group: 1024,
+            max_regs_per_thread: 128,
+            has_async_dma: false,
+            has_warp_spec: false,
+            unified_memory: false,
+            has_explicit_sram: true,
+            sram_word_bytes: 4,
+            coalescing_bytes: 128,
+            main_mem_bytes: None,
+            matrix_unit: None,
+        },
+    );
     assert_eq!(empty_err, Err(ProbeError::EmptyMeasurements));
 }
 
@@ -360,18 +354,10 @@ fn synthesize_schedule_adapts_across_profiles_and_goals() {
     let unified_gpu = calibrate_apple_m4_gpu_like();
     let cpu = calibrate_cpu_sme_neon_like();
 
-    let prefill = ProblemSpec {
-        m: 4096,
-        n: 4096,
-        k: 4096,
-        elem_bytes: 2,
-        goal: SynthGoal::MaxThroughput,
-    };
+    let prefill = ProblemSpec { m: 4096, n: 4096, k: 4096, elem_bytes: 2, goal: SynthGoal::MaxThroughput };
 
-    let sched_discrete =
-        synthesize_schedule(prefill, &discrete_gpu).expect("discrete GPU prefill schedule");
-    let sched_unified =
-        synthesize_schedule(prefill, &unified_gpu).expect("unified GPU prefill schedule");
+    let sched_discrete = synthesize_schedule(prefill, &discrete_gpu).expect("discrete GPU prefill schedule");
+    let sched_unified = synthesize_schedule(prefill, &unified_gpu).expect("unified GPU prefill schedule");
     let sched_cpu = synthesize_schedule(prefill, &cpu).expect("CPU prefill schedule");
 
     // Hard SRAM capacity and 1-way bank-conflict-free proof invariants on every profile.
@@ -391,8 +377,7 @@ fn synthesize_schedule_adapts_across_profiles_and_goals() {
         assert_eq!(sched.proof.max_bank_ways(), 1, "{name}: proof must certify 1-way");
         assert_eq!(sched.proof.sram_capacity_bytes(), sram.capacity_bytes);
 
-        let total_threads =
-            (u16::from(sched.producer_warps) + u16::from(sched.consumer_warps)) * prof.warp_lanes;
+        let total_threads = (u16::from(sched.producer_warps) + u16::from(sched.consumer_warps)) * prof.warp_lanes;
         assert!(
             total_threads <= prof.max_threads_per_group,
             "{name}: total_threads {total_threads} exceeded {}",
@@ -445,15 +430,8 @@ fn synthesize_schedule_adapts_across_profiles_and_goals() {
     );
 
     // Goal-driven adaptation: MinLatency small-M decode vs MaxThroughput large-M prefill.
-    let decode = ProblemSpec {
-        m: 16,
-        n: 4096,
-        k: 512,
-        elem_bytes: 2,
-        goal: SynthGoal::MinLatency,
-    };
-    let sched_decode =
-        synthesize_schedule(decode, &discrete_gpu).expect("discrete GPU decode schedule");
+    let decode = ProblemSpec { m: 16, n: 4096, k: 512, elem_bytes: 2, goal: SynthGoal::MinLatency };
+    let sched_decode = synthesize_schedule(decode, &discrete_gpu).expect("discrete GPU decode schedule");
     assert!(
         sched_decode.tile_m < sched_discrete.tile_m,
         "decode tile_m ({}) should be smaller than prefill tile_m ({})",
@@ -469,19 +447,12 @@ fn synthesize_schedule_adapts_across_profiles_and_goals() {
     assert!(sched_decode.bank_conflict_free);
 
     // MinEnergy goal + top-K synthesis with leak-checked explicit allocator.
-    let energy_problem = ProblemSpec {
-        m: 2048,
-        n: 2048,
-        k: 2048,
-        elem_bytes: 2,
-        goal: SynthGoal::MinEnergy,
-    };
+    let energy_problem = ProblemSpec { m: 2048, n: 2048, k: 2048, elem_bytes: 2, goal: SynthGoal::MinEnergy };
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
     let alloc: Alloc<'_> = erased.handle();
     with alloc = alloc {
-        let top_k = synthesize_top_k_schedules(energy_problem, &discrete_gpu, 4)
-            .expect("top-k energy schedules");
+        let top_k = synthesize_top_k_schedules(energy_problem, &discrete_gpu, 4).expect("top-k energy schedules");
         let top_k = LinearGuard::new(top_k, |v| v.drop_with(alloc));
         assert!(!top_k.is_empty());
         assert!(top_k.len() <= 4);
@@ -529,13 +500,7 @@ fn impossible_sram_returns_no_feasible_schedule() {
         scalar_peak_gflops: 20_000,
     };
 
-    let problem = ProblemSpec {
-        m: 1024,
-        n: 1024,
-        k: 1024,
-        elem_bytes: 2,
-        goal: SynthGoal::MaxThroughput,
-    };
+    let problem = ProblemSpec { m: 1024, n: 1024, k: 1024, elem_bytes: 2, goal: SynthGoal::MaxThroughput };
 
     assert_eq!(synthesize_schedule(problem, &tiny_sram_gpu), Err(SynthError::NoFeasibleSchedule));
 
@@ -564,10 +529,7 @@ fn standard_cpu_probe_calibrates_and_synthesizes_schedule() {
 
     with alloc = alloc {
         const L1_BYTES: u64 = 128 * KIB;
-        let mut measurements = LinearGuard::new(
-            blaze_own::cap::Vec::with_capacity(plan.len()),
-            |v| v.drop_with(alloc),
-        );
+        let mut measurements = LinearGuard::new(blaze_own::cap::Vec::with_capacity(plan.len()), |v| v.drop_with(alloc));
         for kind in plan {
             let sample = match kind {
                 ProbeKind::LatencyLadder { working_set_bytes } => {
@@ -577,9 +539,7 @@ fn standard_cpu_probe_calibrates_and_synthesizes_schedule() {
                     let rate = if working_set_bytes <= L1_BYTES { 800 } else { 200 };
                     bw_probe(working_set_bytes, stride_bytes, rate)
                 }
-                ProbeKind::BankStrideSweep { stride_words, lanes } => {
-                    bank_probe(stride_words, lanes, 2, 1)
-                }
+                ProbeKind::BankStrideSweep { stride_words, lanes } => bank_probe(stride_words, lanes, 2, 1),
                 ProbeKind::ComputeRoofline { flops_per_elem } => compute_probe(flops_per_elem, 1_500),
                 ProbeKind::LaunchOverhead => launch_probe(250),
             };
@@ -620,15 +580,8 @@ fn standard_cpu_probe_calibrates_and_synthesizes_schedule() {
         assert_eq!(sram.capacity_bytes, L1_BYTES);
         assert_eq!(sram.bandwidth_gb_s, 800);
 
-        let problem = ProblemSpec {
-            m: 512,
-            n: 512,
-            k: 512,
-            elem_bytes: 4,
-            goal: SynthGoal::MaxThroughput,
-        };
-        let sched = synthesize_schedule(problem, &profile)
-            .expect("CPU schedule synthesis must succeed");
+        let problem = ProblemSpec { m: 512, n: 512, k: 512, elem_bytes: 4, goal: SynthGoal::MaxThroughput };
+        let sched = synthesize_schedule(problem, &profile).expect("CPU schedule synthesis must succeed");
         assert!(sched.shared_bytes_used <= sram.capacity_bytes);
         assert!(sched.bank_conflict_free);
         assert!(!sched.use_async_dma);
@@ -681,8 +634,7 @@ fn calibrate_apple_m5_max_gpu_like() -> HardwareProfile {
         launch_probe(2_000),
     ];
 
-    let mut profile =
-        calibrate_profile(&measurements, meta).expect("Apple-M5-Max-like calibration must succeed");
+    let mut profile = calibrate_profile(&measurements, meta).expect("Apple-M5-Max-like calibration must succeed");
     profile.set_neural_accelerator(NeuralAccelerator {
         peak_fp16_tflops: 64,
         peak_int8_tops: 107,
@@ -716,15 +668,8 @@ fn m5_max_neural_accelerator_and_l2_swizzle_synthesis() {
     assert_eq!(m5_max.main_mem().expect("M5 Max DRAM").bandwidth_gb_s, 540);
 
     // 1. Large 4096×4096×4096 FP16 GEMM: Neural Accelerator (128×64) + L2 swizzle group 8.
-    let fp16_large = ProblemSpec {
-        m: 4096,
-        n: 4096,
-        k: 4096,
-        elem_bytes: 2,
-        goal: SynthGoal::MaxThroughput,
-    };
-    let sched_fp16 =
-        synthesize_schedule(fp16_large, &m5_max).expect("M5 Max FP16 4096^3 schedule");
+    let fp16_large = ProblemSpec { m: 4096, n: 4096, k: 4096, elem_bytes: 2, goal: SynthGoal::MaxThroughput };
+    let sched_fp16 = synthesize_schedule(fp16_large, &m5_max).expect("M5 Max FP16 4096^3 schedule");
     assert!(sched_fp16.use_neural_accelerator);
     assert_eq!(sched_fp16.l2_swizzle_group_m, 8);
     assert_eq!((sched_fp16.tile_m, sched_fp16.tile_n), (128, 64));
@@ -732,15 +677,8 @@ fn m5_max_neural_accelerator_and_l2_swizzle_synthesis() {
     assert!(sched_fp16.shared_bytes_used <= 32 * KIB);
 
     // 2. Large 4096×4096×4096 FP32 GEMM: 64×64 tile + L2 swizzle group 8.
-    let fp32_large = ProblemSpec {
-        m: 4096,
-        n: 4096,
-        k: 4096,
-        elem_bytes: 4,
-        goal: SynthGoal::MaxThroughput,
-    };
-    let sched_fp32 =
-        synthesize_schedule(fp32_large, &m5_max).expect("M5 Max FP32 4096^3 schedule");
+    let fp32_large = ProblemSpec { m: 4096, n: 4096, k: 4096, elem_bytes: 4, goal: SynthGoal::MaxThroughput };
+    let sched_fp32 = synthesize_schedule(fp32_large, &m5_max).expect("M5 Max FP32 4096^3 schedule");
     assert!(!sched_fp32.use_neural_accelerator);
     assert_eq!(sched_fp32.l2_swizzle_group_m, 8);
     assert_eq!((sched_fp32.tile_m, sched_fp32.tile_n), (64, 64));
@@ -748,13 +686,7 @@ fn m5_max_neural_accelerator_and_l2_swizzle_synthesis() {
     assert!(sched_fp32.shared_bytes_used <= 32 * KIB);
 
     // 3. Small 32×32×32 problem: no L2 swizzle and no Neural Accelerator dispatch.
-    let small = ProblemSpec {
-        m: 32,
-        n: 32,
-        k: 32,
-        elem_bytes: 2,
-        goal: SynthGoal::MaxThroughput,
-    };
+    let small = ProblemSpec { m: 32, n: 32, k: 32, elem_bytes: 2, goal: SynthGoal::MaxThroughput };
     let sched_small = synthesize_schedule(small, &m5_max).expect("M5 Max 32^3 schedule");
     assert_eq!(sched_small.l2_swizzle_group_m, 0);
     assert!(!sched_small.use_neural_accelerator);
@@ -763,20 +695,11 @@ fn m5_max_neural_accelerator_and_l2_swizzle_synthesis() {
 
 #[test]
 fn synthesis_rejects_free_or_impossible_l2_hits() {
-    let problem = ProblemSpec {
-        m: 4096,
-        n: 4096,
-        k: 4096,
-        elem_bytes: 2,
-        goal: SynthGoal::MaxThroughput,
-    };
+    let problem = ProblemSpec { m: 4096, n: 4096, k: 4096, elem_bytes: 2, goal: SynthGoal::MaxThroughput };
     let mut profile = calibrate_nvidia_h100_like();
     let cache = *profile.l2_cache().expect("NVIDIA L2");
     let index = profile.levels.iter().position(|level| *level == Some(cache)).expect("L2 slot");
-    for invalid in [
-        MemLevel { bandwidth_gb_s: 0, ..cache },
-        MemLevel { capacity_bytes: 0, ..cache },
-    ] {
+    for invalid in [MemLevel { bandwidth_gb_s: 0, ..cache }, MemLevel { capacity_bytes: 0, ..cache }] {
         profile.levels[index] = Some(invalid);
         assert_eq!(synthesize_schedule(problem, &profile), Err(SynthError::InvalidProfile));
     }

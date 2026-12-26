@@ -17,9 +17,7 @@ use crate::comment::combine_strs_with_missing_comments;
 use crate::config::ImportGranularity;
 use crate::config::lists::{DefinitiveListTactic, SeparatorTactic};
 use crate::config::{Edition, IndentStyle, StyleEdition};
-use crate::lists::{
-    ListFormatting, ListItem, Separator, definitive_tactic, itemize_list, write_list,
-};
+use crate::lists::{ListFormatting, ListItem, Separator, definitive_tactic, itemize_list, write_list};
 use crate::rewrite::{Rewrite, RewriteContext, RewriteErrorExt, RewriteResult};
 use crate::shape::Shape;
 use crate::sort::version_sort;
@@ -32,10 +30,9 @@ use crate::visitor::FmtVisitor;
 /// E.g., returns `Ordering` for `core::cmp::Ordering` and `self` for `core::cmp::self`.
 pub(crate) fn path_to_imported_ident(path: &ast::Path) -> symbol::Ident {
     // Like UseTree::ident, retain the source span for a missing name.
-    path.segments.last().map_or_else(
-        || symbol::Ident::new(symbol::Symbol::new_static(""), path.span),
-        |segment| segment.ident,
-    )
+    path.segments
+        .last()
+        .map_or_else(|| symbol::Ident::new(symbol::Symbol::new_static(""), path.span), |segment| segment.ident)
 }
 
 /// Returns all but the last portion of the module path, except in the case of
@@ -164,10 +161,7 @@ impl UseSegment {
             UseSegmentKind::Crate(_) => UseSegmentKind::Crate(None),
             UseSegmentKind::Glob | UseSegmentKind::List(_) => return self.clone(),
         };
-        UseSegment {
-            kind,
-            style_edition: self.style_edition,
-        }
+        UseSegment { kind, style_edition: self.style_edition }
     }
 
     fn get_alias(&self) -> Option<&str> {
@@ -199,10 +193,7 @@ impl UseSegment {
             }
         };
 
-        Some(UseSegment {
-            kind,
-            style_edition: context.config.style_edition(),
-        })
+        Some(UseSegment { kind, style_edition: context.config.style_edition() })
     }
 
     fn contains_comment(&self) -> bool {
@@ -301,10 +292,7 @@ fn flatten_use_trees(
         })
         .collect::<Vec<_>>();
     drop(seen);
-    all.into_iter()
-        .zip(keep)
-        .filter_map(|(tree, keep)| keep.then_some(tree))
-        .collect()
+    all.into_iter().zip(keep).filter_map(|(tree, keep)| keep.then_some(tree)).collect()
 }
 
 impl fmt::Debug for UseTree {
@@ -373,23 +361,11 @@ impl fmt::Display for UseTree {
 
 impl UseTree {
     // Rewrite use tree with `use ` and a trailing `;`.
-    pub(crate) fn rewrite_top_level(
-        &self,
-        context: &RewriteContext<'_>,
-        shape: Shape,
-    ) -> RewriteResult {
-        let vis = self.visibility.as_ref().map_or(Cow::from(""), |vis| {
-            crate::utils::format_visibility(context, vis)
-        });
+    pub(crate) fn rewrite_top_level(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
+        let vis = self.visibility.as_ref().map_or(Cow::from(""), |vis| crate::utils::format_visibility(context, vis));
         let use_str = self
             .rewrite_result(context, shape.offset_left(vis.len(), self.span())?)
-            .map(|s| {
-                if s.is_empty() {
-                    s
-                } else {
-                    format!("{}use {};", vis, s)
-                }
-            })?;
+            .map(|s| if s.is_empty() { s } else { format!("{}use {};", vis, s) })?;
         match self.attrs {
             Some(ref attrs) if !attrs.is_empty() => {
                 let attr_str = attrs.rewrite_result(context, shape)?;
@@ -399,20 +375,12 @@ impl UseTree {
 
                 let allow_extend = if let [attr] = attrs.as_slice() {
                     let line_len = attr_str.len() + 1 + use_str.len();
-                    !attr.is_doc_comment()
-                        && context.config.inline_attribute_width() >= line_len
+                    !attr.is_doc_comment() && context.config.inline_attribute_width() >= line_len
                 } else {
                     false
                 };
 
-                combine_strs_with_missing_comments(
-                    context,
-                    &attr_str,
-                    &use_str,
-                    span,
-                    shape,
-                    allow_extend,
-                )
+                combine_strs_with_missing_comments(context, &attr_str, &use_str, span, shape, allow_extend)
             }
             Some(_) | None => Ok(use_str),
         }
@@ -424,19 +392,10 @@ impl UseTree {
     // already tried to extract comment and observed that there are no comment
     // around the given use item, and the span will not be used afterward.
     fn from_path(path: Vec<UseSegment>, span: Span) -> UseTree {
-        UseTree {
-            path,
-            span,
-            list_item: None,
-            visibility: None,
-            attrs: None,
-        }
+        UseTree { path, span, list_item: None, visibility: None, attrs: None }
     }
 
-    pub(crate) fn from_ast_with_normalization(
-        context: &RewriteContext<'_>,
-        item: &ast::Item,
-    ) -> Option<UseTree> {
+    pub(crate) fn from_ast_with_normalization(context: &RewriteContext<'_>, item: &ast::Item) -> Option<UseTree> {
         let ast::ItemKind::Use(use_tree) = &item.kind else {
             return None;
         };
@@ -447,11 +406,7 @@ impl UseTree {
                 None,
                 Some(item.vis.clone()),
                 Some(item.span.lo()),
-                if item.attrs.is_empty() {
-                    None
-                } else {
-                    Some(item.attrs.clone())
-                },
+                if item.attrs.is_empty() { None } else { Some(item.attrs.clone()) },
             )
             .normalize(),
         )
@@ -465,21 +420,10 @@ impl UseTree {
         opt_lo: Option<BytePos>,
         attrs: Option<ast::AttrVec>,
     ) -> UseTree {
-        let span = if let Some(lo) = opt_lo {
-            mk_sp(lo, a.hi_span().hi())
-        } else {
-            a.span()
-        };
-        let mut result = UseTree {
-            path: vec![],
-            span,
-            list_item,
-            visibility,
-            attrs,
-        };
+        let span = if let Some(lo) = opt_lo { mk_sp(lo, a.hi_span().hi()) } else { a.span() };
+        let mut result = UseTree { path: vec![], span, list_item, visibility, attrs };
 
-        let leading_modsep =
-            context.config.edition() >= Edition::Edition2018 && a.prefix.is_global();
+        let leading_modsep = context.config.edition() >= Edition::Edition2018 && a.prefix.is_global();
 
         let mut modsep = leading_modsep;
 
@@ -493,20 +437,12 @@ impl UseTree {
         let style_edition = context.config.style_edition();
 
         // Preserve the root in `::*` and `::{foo, bar}`.
-        if leading_modsep
-            && a.prefix.segments.len() == 1
-            && !matches!(a.kind, UseTreeKind::Simple(_))
-        {
-            result.path.push(UseSegment {
-                kind: UseSegmentKind::Ident(String::new(), None),
-                style_edition,
-            });
+        if leading_modsep && a.prefix.segments.len() == 1 && !matches!(a.kind, UseTreeKind::Simple(_)) {
+            result.path.push(UseSegment { kind: UseSegmentKind::Ident(String::new(), None), style_edition });
         }
         let kind = match a.kind {
             UseTreeKind::Glob(_) => UseSegmentKind::Glob,
-            UseTreeKind::Nested {
-                items: ref list, ..
-            } => {
+            UseTreeKind::Nested { items: ref list, .. } => {
                 // Extract comments between nested use items.
                 // This needs to be done before sorting use items.
                 let items = itemize_list(
@@ -525,9 +461,7 @@ impl UseTree {
                 UseSegmentKind::List(
                     list.iter()
                         .zip(items)
-                        .map(|(t, list_item)| {
-                            Self::from_ast(context, &t.inner, Some(list_item), None, None, None)
-                        })
+                        .map(|(t, list_item)| Self::from_ast(context, &t.inner, Some(list_item), None, None, None))
                         .collect(),
                 )
             }
@@ -562,10 +496,7 @@ impl UseTree {
                 }
             }
         };
-        result.path.push(UseSegment {
-            kind,
-            style_edition,
-        });
+        result.path.push(UseSegment { kind, style_edition });
         result
     }
 
@@ -601,10 +532,7 @@ impl UseTree {
             let mut list = list.into_iter().map(UseTree::normalize).collect::<Vec<_>>();
             list.sort();
             list.dedup_by(|a, b| a == b && !a.contains_comment() && !b.contains_comment());
-            last = UseSegment {
-                kind: UseSegmentKind::List(list),
-                style_edition: last.style_edition,
-            };
+            last = UseSegment { kind: UseSegmentKind::List(list), style_edition: last.style_edition };
         }
 
         self.path.push(last);
@@ -630,10 +558,8 @@ impl UseTree {
             UseSegmentKind::List(list) => {
                 if let [only] = list.as_slice() {
                     if matches!(only.path.as_slice(), [UseSegment { kind: UseSegmentKind::Slf(_), .. }]) {
-                        self.path.push(UseSegment {
-                            kind: UseSegmentKind::List(list),
-                            style_edition: last.style_edition,
-                        });
+                        self.path
+                            .push(UseSegment { kind: UseSegmentKind::List(list), style_edition: last.style_edition });
                         return vec![self];
                     }
                 }
@@ -745,10 +671,7 @@ impl UseTree {
                 continue;
             }
             if let [only] = list.as_mut_slice() {
-                let bare_self = matches!(
-                    only.path.as_slice(),
-                    [UseSegment { kind: UseSegmentKind::Slf(_), .. }]
-                );
+                let bare_self = matches!(only.path.as_slice(), [UseSegment { kind: UseSegmentKind::Slf(_), .. }]);
                 if !bare_self || parent == 0 {
                     nodes.get_mut(parent)?.suffix = core::mem::take(&mut only.path);
                     continue;
@@ -759,10 +682,7 @@ impl UseTree {
             }
             list.sort();
             list.dedup();
-            nodes.get_mut(parent)?.suffix.push(UseSegment {
-                kind: UseSegmentKind::List(list),
-                style_edition,
-            });
+            nodes.get_mut(parent)?.suffix.push(UseSegment { kind: UseSegmentKind::List(list), style_edition });
         }
         self.path = core::mem::take(&mut nodes.first_mut()?.suffix);
         self.path.reverse();
@@ -771,20 +691,13 @@ impl UseTree {
 
     /// If this tree ends in `::self`, rewrite it to `::{self}`.
     fn nest_trailing_self(mut self) -> UseTree {
-        if let Some(UseSegment {
-            kind: UseSegmentKind::Slf(..),
-            ..
-        }) = self.path.last()
-        {
+        if let Some(UseSegment { kind: UseSegmentKind::Slf(..), .. }) = self.path.last() {
             let Some(self_segment) = self.path.pop() else {
                 return self;
             };
             let style_edition = self_segment.style_edition;
             let kind = UseSegmentKind::List(vec![UseTree::from_path(vec![self_segment], DUMMY_SP)]);
-            self.path.push(UseSegment {
-                kind,
-                style_edition,
-            });
+            self.path.push(UseSegment { kind, style_edition });
         }
         self
     }
@@ -831,8 +744,7 @@ impl Ord for UseSegment {
         use self::UseSegmentKind::{Crate, Glob, Ident, List, Slf, Super};
 
         fn is_upper_snake_case(s: &str) -> bool {
-            s.chars()
-                .all(|c| c.is_uppercase() || c == '_' || c.is_numeric())
+            s.chars().all(|c| c.is_uppercase() || c == '_' || c.is_numeric())
         }
 
         // Both directions must select the same edition's ordering rules.
@@ -844,8 +756,7 @@ impl Ord for UseSegment {
         }
         let compare_aliases = |a: &Option<String>, b: &Option<String>| match (a, b) {
             (Some(sa), Some(sb)) if self.style_edition >= StyleEdition::Edition2024 => {
-                version_sort(sa.trim_start_matches("r#"), sb.trim_start_matches("r#"))
-                    .then_with(|| sa.cmp(sb))
+                version_sort(sa.trim_start_matches("r#"), sb.trim_start_matches("r#")).then_with(|| sa.cmp(sb))
             }
             (Some(_), Some(_)) | (None, _) | (_, None) => a.cmp(b),
         };
@@ -864,11 +775,7 @@ impl Ord for UseSegment {
                 } else {
                     fn sorting_key(ident: &str) -> (bool, bool, &str) {
                         // snake_case < CamelCase < UPPER_SNAKE_CASE
-                        (
-                            is_upper_snake_case(ident),
-                            ident.starts_with(char::is_uppercase),
-                            ident,
-                        )
+                        (is_upper_snake_case(ident), ident.starts_with(char::is_uppercase), ident)
                     }
 
                     sorting_key(ia).cmp(&sorting_key(ib))
@@ -911,11 +818,7 @@ impl Ord for UseTree {
     }
 }
 
-fn rewrite_nested_use_tree(
-    context: &RewriteContext<'_>,
-    use_tree_list: &[UseTree],
-    shape: Shape,
-) -> RewriteResult {
+fn rewrite_nested_use_tree(context: &RewriteContext<'_>, use_tree_list: &[UseTree], shape: Shape) -> RewriteResult {
     let mut list_items = Vec::with_capacity(use_tree_list.len().min(crate::MAX_INITIAL_CAPACITY));
     let nested_shape = match context.config.imports_indent() {
         IndentStyle::Block => shape
@@ -930,37 +833,20 @@ fn rewrite_nested_use_tree(
             list_item.item = use_tree.rewrite_result(context, nested_shape);
             list_items.push(list_item);
         } else {
-            list_items.push(ListItem::from_str(
-                use_tree.rewrite_result(context, nested_shape)?,
-            ));
+            list_items.push(ListItem::from_str(use_tree.rewrite_result(context, nested_shape)?));
         }
     }
     let has_nested_list = use_tree_list.iter().any(|use_segment| {
-        use_segment.path.last().map_or(false, |last_segment| {
-            matches!(last_segment.kind, UseSegmentKind::List(..))
-        })
+        use_segment.path.last().map_or(false, |last_segment| matches!(last_segment.kind, UseSegmentKind::List(..)))
     });
 
-    let remaining_width = if has_nested_list {
-        0
-    } else {
-        shape.width.saturating_sub(2)
-    };
+    let remaining_width = if has_nested_list { 0 } else { shape.width.saturating_sub(2) };
 
-    let tactic = definitive_tactic(
-        &list_items,
-        context.config.imports_layout(),
-        Separator::Comma,
-        remaining_width,
-    );
+    let tactic = definitive_tactic(&list_items, context.config.imports_layout(), Separator::Comma, remaining_width);
 
-    let ends_with_newline = context.config.imports_indent() == IndentStyle::Block
-        && tactic != DefinitiveListTactic::Horizontal;
-    let trailing_separator = if ends_with_newline {
-        context.config.trailing_comma()
-    } else {
-        SeparatorTactic::Never
-    };
+    let ends_with_newline =
+        context.config.imports_indent() == IndentStyle::Block && tactic != DefinitiveListTactic::Horizontal;
+    let trailing_separator = if ends_with_newline { context.config.trailing_comma() } else { SeparatorTactic::Never };
     let fmt = ListFormatting::new(nested_shape, context.config)
         .tactic(tactic)
         .trailing_separator(trailing_separator)
@@ -970,20 +856,19 @@ fn rewrite_nested_use_tree(
 
     let list_str = write_list(&list_items, &fmt)?;
 
-    let result = if (list_str.contains('\n')
-        || list_str.len() > remaining_width
-        || tactic == DefinitiveListTactic::Vertical)
-        && context.config.imports_indent() == IndentStyle::Block
-    {
-        format!(
-            "{{\n{}{}\n{}}}",
-            nested_shape.indent.to_string(context.config),
-            list_str,
-            shape.indent.to_string(context.config)
-        )
-    } else {
-        format!("{{{list_str}}}")
-    };
+    let result =
+        if (list_str.contains('\n') || list_str.len() > remaining_width || tactic == DefinitiveListTactic::Vertical)
+            && context.config.imports_indent() == IndentStyle::Block
+        {
+            format!(
+                "{{\n{}{}\n{}}}",
+                nested_shape.indent.to_string(context.config),
+                list_str,
+                shape.indent.to_string(context.config)
+            )
+        } else {
+            format!("{{{list_str}}}")
+        };
 
     Ok(result)
 }
@@ -1007,10 +892,7 @@ impl Rewrite for UseSegment {
                     context,
                     use_tree_list,
                     // 1 = "{" and "}"
-                    shape
-                        .offset_left_opt(1)
-                        .and_then(|s| s.sub_width_opt(1))
-                        .unknown_error()?,
+                    shape.offset_left_opt(1).and_then(|s| s.sub_width_opt(1)).unknown_error()?,
                 )?
             }
         })

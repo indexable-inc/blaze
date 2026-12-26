@@ -25,11 +25,10 @@ enum Pending {
 /// A source too large for the lexer's u32 offsets stays in one range.
 pub fn split_top_level_chunks(source: &str, target: usize, mut emit: impl FnMut(Range<usize>)) {
     use TokenKind::{
-        And, At, Bang, BlockComment, Caret, CloseBrace, CloseBracket, CloseParen, Colon, Comma,
-        Dollar, Dot, Eof, Eq, ForcedKeywordIdent, Frontmatter, Gt, GuardedStrPrefix, Ident,
-        InvalidIdent, Lifetime, LineComment, Literal, Lt, Minus, OpenBrace, OpenBracket, OpenParen,
-        Or, Percent, Plus, Pound, Question, RawIdent, RawLifetime, Semi, Slash, Star, Tilde, Unknown,
-        UnknownPrefix, UnknownPrefixLifetime, Whitespace,
+        And, At, Bang, BlockComment, Caret, CloseBrace, CloseBracket, CloseParen, Colon, Comma, Dollar, Dot, Eof, Eq,
+        ForcedKeywordIdent, Frontmatter, Gt, GuardedStrPrefix, Ident, InvalidIdent, Lifetime, LineComment, Literal, Lt,
+        Minus, OpenBrace, OpenBracket, OpenParen, Or, Percent, Plus, Pound, Question, RawIdent, RawLifetime, Semi,
+        Slash, Star, Tilde, Unknown, UnknownPrefix, UnknownPrefixLifetime, Whitespace,
     };
 
     if source.is_empty() {
@@ -61,8 +60,9 @@ pub fn split_top_level_chunks(source: &str, target: usize, mut emit: impl FnMut(
             // Only the edition-aware lexer understands Blaze regex quoting.
             UnknownPrefix if lexeme == "re" => break,
             // Re-lexing the name after '#' can expose a literal prefix.
-            ForcedKeywordIdent | RawLifetime
-                if matches!(source.as_bytes().get(offset), Some(b'#' | b'"' | b'\'')) => break,
+            ForcedKeywordIdent | RawLifetime if matches!(source.as_bytes().get(offset), Some(b'#' | b'"' | b'\'')) => {
+                break
+            }
             // Before 2021 the quote opens an ordinary string. An interior
             // quote or escape can change its end. A suffix after a closing
             // hash can itself start a new literal in those editions.
@@ -86,10 +86,38 @@ pub fn split_top_level_chunks(source: &str, target: usize, mut emit: impl FnMut(
             CloseBracket if depth[1] != 0 => depth[1] -= 1,
             CloseBrace if depth[2] != 0 => depth[2] -= 1,
             CloseParen | CloseBracket | CloseBrace => break,
-            Frontmatter { .. } | Ident | InvalidIdent | RawIdent | ForcedKeywordIdent
-            | UnknownPrefix | UnknownPrefixLifetime | RawLifetime | Literal { .. } | Lifetime { .. }
-            | Semi | Comma | Dot | At | Pound | Tilde | Question | Colon | Dollar | Eq | Bang
-            | Lt | Gt | Minus | And | Or | Plus | Star | Slash | Caret | Percent | Unknown => {}
+            Frontmatter { .. }
+            | Ident
+            | InvalidIdent
+            | RawIdent
+            | ForcedKeywordIdent
+            | UnknownPrefix
+            | UnknownPrefixLifetime
+            | RawLifetime
+            | Literal { .. }
+            | Lifetime { .. }
+            | Semi
+            | Comma
+            | Dot
+            | At
+            | Pound
+            | Tilde
+            | Question
+            | Colon
+            | Dollar
+            | Eq
+            | Bang
+            | Lt
+            | Gt
+            | Minus
+            | And
+            | Or
+            | Plus
+            | Star
+            | Slash
+            | Caret
+            | Percent
+            | Unknown => {}
         }
 
         let mut cut = |end| {
@@ -115,10 +143,7 @@ pub fn split_top_level_chunks(source: &str, target: usize, mut emit: impl FnMut(
             Pending::None | Pending::End(_) | Pending::Pound(_) | Pending::Name(_) => Pending::None,
         };
 
-        if matches!(kind, Semi | CloseBrace)
-            && depth == [0; 3]
-            && offset - start >= target
-        {
+        if matches!(kind, Semi | CloseBrace) && depth == [0; 3] && offset - start >= target {
             pending = Pending::End(offset);
         }
     }
@@ -130,10 +155,31 @@ pub fn split_top_level_chunks(source: &str, target: usize, mut emit: impl FnMut(
 fn item_keyword(name: &str) -> bool {
     matches!(
         name,
-        "pub" | "fn" | "struct" | "enum" | "union" | "impl" | "trait" | "mod"
-            | "const" | "static" | "type" | "use" | "extern" | "unsafe" | "async"
-            | "default" | "auto" | "macro_rules" | "macro" | "actor" | "machine"
-            | "pure" | "comptime" | "safe" | "gen"
+        "pub"
+            | "fn"
+            | "struct"
+            | "enum"
+            | "union"
+            | "impl"
+            | "trait"
+            | "mod"
+            | "const"
+            | "static"
+            | "type"
+            | "use"
+            | "extern"
+            | "unsafe"
+            | "async"
+            | "default"
+            | "auto"
+            | "macro_rules"
+            | "macro"
+            | "actor"
+            | "machine"
+            | "pure"
+            | "comptime"
+            | "safe"
+            | "gen"
     )
 }
 
@@ -200,11 +246,7 @@ mod tests {
 
     #[test]
     fn ordinary_string_after_f_allows_later_cuts() {
-        check(&[
-            r#"const S: &str = f"}; fn fake() {";"#,
-            " fn real() {}",
-            " struct Tail;",
-        ]);
+        check(&[r#"const S: &str = f"}; fn fake() {";"#, " fn real() {}", " struct Tail;"]);
     }
 
     #[test]

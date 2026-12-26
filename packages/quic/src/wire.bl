@@ -47,11 +47,7 @@ pub enum PacketHeader {
         /// End of this coalesced packet inside the UDP datagram slice.
         packet_end: usize,
     },
-    Short {
-        dcid: ConnectionId,
-        pn_offset: usize,
-        packet_end: usize,
-    },
+    Short { dcid: ConnectionId, pn_offset: usize, packet_end: usize },
 }
 
 /// Maximum valid QUIC packet number (`2^62 - 1`, RFC 9000 §12.3).
@@ -102,14 +98,7 @@ pub fn inspect_packet(datagram: &[u8], local_cid_len: usize) -> Result<PacketHea
             {
                 return Err(());
             }
-            return Ok(PacketHeader::Long {
-                ty,
-                version,
-                dcid,
-                scid,
-                pn_offset: pos,
-                packet_end: datagram.len(),
-            });
+            return Ok(PacketHeader::Long { ty, version, dcid, scid, pn_offset: pos, packet_end: datagram.len() });
         }
 
         if ty == LongPacketType::Initial {
@@ -176,9 +165,7 @@ pub fn decode_packet_number(largest_pn: Option<u64>, truncated_pn: u64, pn_nbits
     let Some(pn_hwin) = pn_win.checked_div(2) else { return INVALID };
     let pn_mask = pn_win.saturating_sub(1);
     let candidate = (expected_pn & !pn_mask) | truncated_pn;
-    if candidate.saturating_add(pn_hwin) <= expected_pn
-        && candidate < INVALID.saturating_sub(pn_win)
-    {
+    if candidate.saturating_add(pn_hwin) <= expected_pn && candidate < INVALID.saturating_sub(pn_win) {
         candidate.saturating_add(pn_win)
     } else if candidate > expected_pn.saturating_add(pn_hwin) && candidate >= pn_win {
         candidate.saturating_sub(pn_win)
@@ -224,8 +211,7 @@ pub fn unprotect_and_open(
     }
     let sample_start = pn_offset.checked_add(4).ok_or(DecryptFailed)?;
     let mut sample = [0; 16];
-    sample.copy_from_slice(packet.get(sample_start..).and_then(|tail| tail.get(..16))
-        .ok_or(DecryptFailed)?);
+    sample.copy_from_slice(packet.get(sample_start..).and_then(|tail| tail.get(..16)).ok_or(DecryptFailed)?);
     let mask = keys.header_protection_mask(sample);
     let (&first_mask, pn_mask) = mask.split_first().ok_or(DecryptFailed)?;
     let first = packet.first_mut().ok_or(DecryptFailed)?;
@@ -300,8 +286,11 @@ pub(crate) fn write_long_packet_with_token(
     out: &mut Buffer<'_, u8>,
 ) -> Result<(), TransportFailure> {
     let invalid = TransportErrorCode::INTERNAL_ERROR;
-    if ty == LongPacketType::Retry || pn > MAX_PACKET_NUMBER || pad_to_min_total > MAX_UDP_PAYLOAD
-        || token.len() > MAX_UDP_PAYLOAD || (ty != LongPacketType::Initial && !token.is_empty())
+    if ty == LongPacketType::Retry
+        || pn > MAX_PACKET_NUMBER
+        || pad_to_min_total > MAX_UDP_PAYLOAD
+        || token.len() > MAX_UDP_PAYLOAD
+        || (ty != LongPacketType::Initial && !token.is_empty())
     {
         return Err(invalid.into());
     }
@@ -416,8 +405,7 @@ fn seal_packet(
         return Err(invalid.into());
     }
     let (prefix, body) = out.as_mut_slice().split_at_mut(payload_start);
-    let tag = keys.try_seal_in_place(pn, prefix.get(start..).ok_or(invalid)?, body)
-        .map_err(TransportFailure::Seal)?;
+    let tag = keys.try_seal_in_place(pn, prefix.get(start..).ok_or(invalid)?, body).map_err(TransportFailure::Seal)?;
     out.try_extend_from_slice(&tag)?;
 
     let out = out.as_mut_slice();
@@ -559,9 +547,9 @@ impl TransportParams {
             orig_dcid,
             initial_scid: Some(initial_scid),
             // Preserve an out-of-range sentinel for encode() instead of wrapping to zero.
-            max_idle_timeout_ms: cfg.max_idle_timeout.map_or(0, |d| {
-                u64::try_from(d.as_millis()).unwrap_or(u64::MAX).min(VARINT_MAX + 1)
-            }),
+            max_idle_timeout_ms: cfg
+                .max_idle_timeout
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX).min(VARINT_MAX + 1)),
             max_udp_payload_size: u64::try_from(max_udp_payload).unwrap_or(u64::MAX),
             initial_max_data: cfg.initial_max_data,
             initial_max_stream_data_bidi_local: cfg.initial_max_stream_data,
@@ -636,12 +624,7 @@ impl TransportParams {
             TP_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE,
             self.initial_max_stream_data_bidi_remote,
         )?;
-        put_param_varint(
-            out,
-            &mut pos,
-            TP_INITIAL_MAX_STREAM_DATA_UNI,
-            self.initial_max_stream_data_uni,
-        )?;
+        put_param_varint(out, &mut pos, TP_INITIAL_MAX_STREAM_DATA_UNI, self.initial_max_stream_data_uni)?;
         put_param_varint(out, &mut pos, TP_INITIAL_MAX_STREAMS_BIDI, self.initial_max_streams_bidi)?;
         put_param_varint(out, &mut pos, TP_INITIAL_MAX_STREAMS_UNI, self.initial_max_streams_uni)?;
         put_param_varint(out, &mut pos, TP_ACK_DELAY_EXPONENT, self.ack_delay_exponent)?;
@@ -703,8 +686,7 @@ impl TransportParams {
             bytes = bytes.get(n1..).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
             let id_val = id.into_inner();
             if local_side == Some(Side::Server)
-                && matches!(id_val,
-                    TP_ORIG_DCID | TP_STATELESS_RESET_TOKEN | TP_PREFERRED_ADDRESS | TP_RETRY_SCID)
+                && matches!(id_val, TP_ORIG_DCID | TP_STATELESS_RESET_TOKEN | TP_PREFERRED_ADDRESS | TP_RETRY_SCID)
             {
                 return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
             }
@@ -720,8 +702,7 @@ impl TransportParams {
             bytes = bytes.get(len_u..).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
 
             let read_vi = |b: &[u8]| -> Result<u64, TransportErrorCode> {
-                let (v, used) =
-                    VarInt::decode(b).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
+                let (v, used) = VarInt::decode(b).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
                 if used != b.len() {
                     return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
                 }
@@ -730,10 +711,8 @@ impl TransportParams {
 
             match id_val {
                 TP_ORIG_DCID => {
-                    tp.orig_dcid = Some(
-                        ConnectionId::from_slice(val)
-                            .ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?,
-                    );
+                    tp.orig_dcid =
+                        Some(ConnectionId::from_slice(val).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?);
                 }
                 TP_MAX_IDLE_TIMEOUT => tp.max_idle_timeout_ms = read_vi(val)?,
                 TP_STATELESS_RESET_TOKEN => {
@@ -756,17 +735,14 @@ impl TransportParams {
                 }
                 TP_PREFERRED_ADDRESS => {
                     // IPv4 + port, IPv6 + port, CID length and CID, reset token.
-                    let cid_len = usize::from(*val.get(24)
-                        .ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?);
+                    let cid_len = usize::from(*val.get(24).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?);
                     if !(1..=MAX_CID_LEN).contains(&cid_len) || cid_len.checked_add(41) != Some(val.len()) {
                         return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
                     }
                 }
                 TP_RETRY_SCID => {
-                    retry_scid = Some(
-                        ConnectionId::from_slice(val)
-                            .ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?,
-                    );
+                    retry_scid =
+                        Some(ConnectionId::from_slice(val).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?);
                 }
                 TP_MAX_UDP_PAYLOAD => {
                     let v = read_vi(val)?;
@@ -812,10 +788,8 @@ impl TransportParams {
                     tp.max_ack_delay_ms = v;
                 }
                 TP_INITIAL_SCID => {
-                    tp.initial_scid = Some(
-                        ConnectionId::from_slice(val)
-                            .ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?,
-                    );
+                    tp.initial_scid =
+                        Some(ConnectionId::from_slice(val).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?);
                 }
                 TP_MAX_DATAGRAM_FRAME_SIZE => tp.max_datagram_frame_size = Some(read_vi(val)?),
                 _ => {
@@ -880,12 +854,8 @@ mod transport_parameter_tests {
         assert!(TransportParams::decode_for_peer(raw, Side::Client, None).is_err());
         assert!(TransportParams::decode_for_peer(&[], Side::Client, cid).is_err());
         assert!(TransportParams::decode_for_peer(&[0x10, 1, 43], Side::Client, cid).is_err());
-        assert!(TransportParams::decode_for_peer(
-            &[0x10, 1, 42, 0x40, 0x10, 1, 42], Side::Client, cid,
-        ).is_err());
-        assert!(TransportParams::decode_for_peer(
-            &[0x10, 0], Side::Client, Some(ConnectionId::empty()),
-        ).is_ok());
+        assert!(TransportParams::decode_for_peer(&[0x10, 1, 42, 0x40, 0x10, 1, 42], Side::Client, cid,).is_err());
+        assert!(TransportParams::decode_for_peer(&[0x10, 0], Side::Client, Some(ConnectionId::empty()),).is_ok());
     }
 
     #[test]
@@ -916,9 +886,12 @@ mod transport_parameter_tests {
 
     #[test]
     fn zero_rtt_remembers_flow_control_without_cids_or_ack_settings() {
-        let tp = must_ok(TransportParams::decode_remembered(&[
-            0, 1, 42, 0x0f, 1, 43, 0x10, 1, 44, 0x0a, 1, 2, 0x0b, 1, 13, 4, 1, 47,
-        ]), "remembered flow control");
+        let tp = must_ok(
+            TransportParams::decode_remembered(&[
+                0, 1, 42, 0x0f, 1, 43, 0x10, 1, 44, 0x0a, 1, 2, 0x0b, 1, 13, 4, 1, 47,
+            ]),
+            "remembered flow control",
+        );
         assert_eq!(tp.orig_dcid, None);
         assert_eq!(tp.initial_scid, None);
         assert_eq!(tp.ack_delay_exponent, 3);
@@ -1000,26 +973,30 @@ impl core::fmt::Debug for Frame<'_, '_> {
             Self::Padding => f.write_str("Padding"),
             Self::Ping => f.write_str("Ping"),
             Self::Ack(ack) => f.debug_tuple("Ack").field(ack).finish(),
-            Self::ResetStream { id, error_code, final_size } =>
-                write!(f, "ResetStream({id:?}, {error_code:?}, {final_size})"),
+            Self::ResetStream { id, error_code, final_size } => {
+                write!(f, "ResetStream({id:?}, {error_code:?}, {final_size})")
+            }
             Self::StopSending { id, error_code } => write!(f, "StopSending({id:?}, {error_code:?})"),
             Self::Crypto { offset, data } => write!(f, "Crypto(offset={offset}, len={})", data.len()),
             Self::NewToken(_) => f.write_str("NewToken([REDACTED])"),
-            Self::Stream { id, offset, fin, data } =>
-                write!(f, "Stream({id:?}, offset={offset}, fin={fin}, len={})", data.len()),
+            Self::Stream { id, offset, fin, data } => {
+                write!(f, "Stream({id:?}, offset={offset}, fin={fin}, len={})", data.len())
+            }
             Self::MaxData(limit) => write!(f, "MaxData({limit})"),
             Self::MaxStreamData { id, limit } => write!(f, "MaxStreamData({id:?}, {limit})"),
             Self::MaxStreams { dir, limit } => write!(f, "MaxStreams({dir:?}, {limit})"),
             Self::DataBlocked(limit) => write!(f, "DataBlocked({limit})"),
             Self::StreamDataBlocked { id, limit } => write!(f, "StreamDataBlocked({id:?}, {limit})"),
             Self::StreamsBlocked { dir, limit } => write!(f, "StreamsBlocked({dir:?}, {limit})"),
-            Self::NewConnectionId { seq, retire_prior_to, cid } =>
-                write!(f, "NewConnectionId({seq}, {retire_prior_to}, {cid:?})"),
+            Self::NewConnectionId { seq, retire_prior_to, cid } => {
+                write!(f, "NewConnectionId({seq}, {retire_prior_to}, {cid:?})")
+            }
             Self::RetireConnectionId(seq) => write!(f, "RetireConnectionId({seq})"),
             Self::PathChallenge(_) => f.write_str("PathChallenge([REDACTED])"),
             Self::PathResponse(_) => f.write_str("PathResponse([REDACTED])"),
-            Self::ConnectionCloseTransport { error_code, frame_type, .. } =>
-                write!(f, "ConnectionCloseTransport({error_code:?}, {frame_type})"),
+            Self::ConnectionCloseTransport { error_code, frame_type, .. } => {
+                write!(f, "ConnectionCloseTransport({error_code:?}, {frame_type})")
+            }
             Self::ConnectionCloseApp { error_code, .. } => write!(f, "ConnectionCloseApp({error_code:?})"),
             Self::HandshakeDone => f.write_str("HandshakeDone"),
             Self::Datagram { encoded_len, .. } => write!(f, "Datagram(encoded_len={encoded_len})"),
@@ -1034,10 +1011,7 @@ impl Frame<'_, '_> {
     pub const fn is_ack_eliciting(&self) -> bool {
         !matches!(
             self,
-            Self::Padding
-                | Self::Ack(_)
-                | Self::ConnectionCloseTransport { .. }
-                | Self::ConnectionCloseApp { .. }
+            Self::Padding | Self::Ack(_) | Self::ConnectionCloseTransport { .. } | Self::ConnectionCloseApp { .. }
         )
     }
 }
@@ -1114,8 +1088,7 @@ pub fn decode_frame_detailed<'a, 'alloc>(
             // RFC 9000 §19.3 excludes the first range from the count. Bound
             // allocation by the actual frame bytes (at most MAX_UDP_PAYLOAD).
             // Each additional range needs two bytes and two packet numbers.
-            let mut smallest = largest.checked_sub(first_range)
-                .ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
+            let mut smallest = largest.checked_sub(first_range).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
             let min_bytes = range_count.checked_mul(2).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
             let remaining = bytes.len().checked_sub(pos).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
             let needed = usize::try_from(min_bytes).map_err(TransportFailure::FrameLength)?;
@@ -1133,10 +1106,8 @@ pub fn decode_frame_detailed<'a, 'alloc>(
                 let gap = take_vi(&mut pos)?.into_inner();
                 let ack_len = take_vi(&mut pos)?.into_inner();
                 let gap_plus = gap.checked_add(2).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
-                let range_end =
-                    smallest.checked_sub(gap_plus).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
-                let range_start =
-                    range_end.checked_sub(ack_len).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
+                let range_end = smallest.checked_sub(gap_plus).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
+                let range_start = range_end.checked_sub(ack_len).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
                 ranges.try_push((range_start, range_end))?;
                 smallest = range_start;
             }
@@ -1198,17 +1169,13 @@ pub fn decode_frame_detailed<'a, 'alloc>(
             let limit = take_vi(&mut pos)?.into_inner();
             Ok((Frame::StreamDataBlocked { id, limit }, pos))
         }
-        FRAME_MAX_STREAMS_BIDI | FRAME_MAX_STREAMS_UNI
-        | FRAME_STREAMS_BLOCKED_BIDI | FRAME_STREAMS_BLOCKED_UNI => {
+        FRAME_MAX_STREAMS_BIDI | FRAME_MAX_STREAMS_UNI | FRAME_STREAMS_BLOCKED_BIDI | FRAME_STREAMS_BLOCKED_UNI => {
             let limit = take_vi(&mut pos)?.into_inner();
             if limit > MAX_STREAM_COUNT {
                 return Err(TransportErrorCode::FRAME_ENCODING_ERROR.into());
             }
-            let dir = if matches!(ty, FRAME_MAX_STREAMS_BIDI | FRAME_STREAMS_BLOCKED_BIDI) {
-                Dir::Bi
-            } else {
-                Dir::Uni
-            };
+            let dir =
+                if matches!(ty, FRAME_MAX_STREAMS_BIDI | FRAME_STREAMS_BLOCKED_BIDI) { Dir::Bi } else { Dir::Uni };
             let frame = if matches!(ty, FRAME_MAX_STREAMS_BIDI | FRAME_MAX_STREAMS_UNI) {
                 Frame::MaxStreams { dir, limit }
             } else {
@@ -1222,14 +1189,13 @@ pub fn decode_frame_detailed<'a, 'alloc>(
             if retire_prior_to > seq {
                 return Err(TransportErrorCode::FRAME_ENCODING_ERROR.into());
             }
-            let cid_len = usize::from(*take_bytes(&mut pos, 1)?.first()
-                .ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?);
+            let cid_len =
+                usize::from(*take_bytes(&mut pos, 1)?.first().ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?);
             if !(1..=MAX_CID_LEN).contains(&cid_len) {
                 return Err(TransportErrorCode::FRAME_ENCODING_ERROR.into());
             }
             let cid_bytes = take_bytes(&mut pos, cid_len)?;
-            let cid =
-                ConnectionId::from_slice(cid_bytes).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
+            let cid = ConnectionId::from_slice(cid_bytes).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
             let _token = take_bytes(&mut pos, 16)?;
             Ok((Frame::NewConnectionId { seq, retire_prior_to, cid }, pos))
         }
@@ -1317,7 +1283,12 @@ impl Buffer<'_, u8> {
         }
     }
 
-    pub fn put_reset_stream(&mut self, id: StreamId, error_code: VarInt, final_size: u64) -> Result<(), TransportFailure> {
+    pub fn put_reset_stream(
+        &mut self,
+        id: StreamId,
+        error_code: VarInt,
+        final_size: u64,
+    ) -> Result<(), TransportFailure> {
         append_frame(self, &[FRAME_RESET_STREAM, u64::from(id), error_code.into_inner(), final_size], &[])
     }
 
@@ -1344,7 +1315,11 @@ impl Buffer<'_, u8> {
         append_frame(self, &[ty, limit], &[])
     }
 
-    pub fn put_connection_close_transport(&mut self, code: TransportErrorCode, reason: &[u8]) -> Result<(), TransportFailure> {
+    pub fn put_connection_close_transport(
+        &mut self,
+        code: TransportErrorCode,
+        reason: &[u8],
+    ) -> Result<(), TransportFailure> {
         let len = u64::try_from(reason.len()).map_err(TransportFailure::FrameLength)?;
         append_frame(self, &[FRAME_CONNECTION_CLOSE_TRANSPORT, code.into_inner(), 0, len], reason)
     }

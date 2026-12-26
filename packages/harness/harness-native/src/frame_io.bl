@@ -20,7 +20,11 @@ pub fn write<W: Write + ?Sized>(w: &mut W, t: u8, payload: &[u8], alloc: H) -> i
 /// Validate before allocating a frame, including when batching the hello with a request.
 pub(crate) fn encode(t: u8, payload: &[u8], alloc: H) -> io::Result<Bytes> {
     frame::frame(t, payload, alloc).map_err(|e| {
-        let kind = if matches!(e, frame::FrameError::Allocation(_)) { io::ErrorKind::OutOfMemory } else { io::ErrorKind::InvalidInput };
+        let kind = if matches!(e, frame::FrameError::Allocation(_)) {
+            io::ErrorKind::OutOfMemory
+        } else {
+            io::ErrorKind::InvalidInput
+        };
         io::Error::new(kind, e)
     })
 }
@@ -30,13 +34,17 @@ pub(crate) fn encode(t: u8, payload: &[u8], alloc: H) -> io::Result<Bytes> {
 /// # Errors
 /// The reader's (a read timeout as `WouldBlock`/`TimedOut`), a stream that ends mid-frame (`UnexpectedEof`), or a
 /// header `frame::check` refuses (`InvalidData`, with its reason).
-pub fn read<R: Read + ?Sized>(r: &mut R, alloc: H) -> io::Result<Option<(u8, impl Deref<Target = cap::Vec<u8>> + use<R>)>> {
+pub fn read<R: Read + ?Sized>(
+    r: &mut R,
+    alloc: H,
+) -> io::Result<Option<(u8, impl Deref<Target = cap::Vec<u8>> + use<R>)>> {
     let mut h = [0u8; HEAD];
     let n = blaze_safety::eintr_retry(usize::MAX, || r.read(&mut h), |e| e.kind() == io::ErrorKind::Interrupted)?;
     if n == 0 {
         return Ok(None);
     }
-    let tail = h.get_mut(n..).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reader exceeded frame header"))?;
+    let tail =
+        h.get_mut(n..).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reader exceeded frame header"))?;
     r.read_exact(tail)?;
     let (t, len) = frame::check(&h).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     // A peer can send a valid header and then stall. Grow only as the body arrives.
@@ -44,13 +52,18 @@ pub fn read<R: Read + ?Sized>(r: &mut R, alloc: H) -> io::Result<Option<(u8, imp
     let mut payload = LinearGuard::new(cap::Vec::new(), move |bytes: cap::Vec<u8>| bytes.drop_with(grant));
     while payload.len() < len {
         let start = payload.len();
-        let remaining = len.checked_sub(start).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame length underflow"))?;
+        let remaining =
+            len.checked_sub(start).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame length underflow"))?;
         let chunk = remaining.min(64 * 1024);
-        let next_len = start.checked_add(chunk).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame length overflow"))?;
+        let next_len = start
+            .checked_add(chunk)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame length overflow"))?;
         with alloc = grant {
             payload.try_resize(next_len, 0).map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
         }
-        let tail = payload.get_mut(start..).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid frame body offset"))?;
+        let tail = payload
+            .get_mut(start..)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid frame body offset"))?;
         r.read_exact(tail)?;
     }
     Ok(Some((t, payload)))
@@ -73,7 +86,9 @@ mod tests {
                 return Err(io::Error::from(io::ErrorKind::Interrupted));
             }
             let take = self.data.len().min(buf.len()).min(3);
-            if let (Some(dst), Some(head), Some(tail)) = (buf.get_mut(..take), self.data.get(..take), self.data.get(take..)) {
+            if let (Some(dst), Some(head), Some(tail)) =
+                (buf.get_mut(..take), self.data.get(..take), self.data.get(take..))
+            {
                 dst.copy_from_slice(head);
                 self.data = tail;
                 Ok(take)

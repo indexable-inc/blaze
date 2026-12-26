@@ -49,9 +49,10 @@ pub(crate) fn private(dir: &Path, name: &FileName) -> io::Result<Option<(FileNam
     // clone: the listing's name of the store, a refcount.
     for (file, _) in super::list(dir, &crate::DirName::Named(name.share()))? {
         // alloc: once per file of the store, at its open
-        let relative = file.as_str().get(start..).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid store-relative name")
-        })?;
+        let relative = file
+            .as_str()
+            .get(start..)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid store-relative name"))?;
         let path = dir.join(relative);
         match os::under(&path, &gate) {
             Ok(Access::Alone) => {}
@@ -75,8 +76,8 @@ mod os {
         path::Path,
     };
 
-    use blaze_sys::posix::types::uid_t;
     use crate::Access;
+    use blaze_sys::posix::types::uid_t;
 
     /// What the bits of a file under the directory must not have, and whose it must be.
     pub(super) struct Gate {
@@ -180,10 +181,9 @@ mod os {
         foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LocalFree},
         fs::{FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL},
         security::{
-            ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityInfo,
-            GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID, SE_FILE_OBJECT,
-            TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid,
-            WinCreatorOwnerRightsSid, WinLocalSystemSid,
+            ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityInfo, GetTokenInformation, IsWellKnownSid,
+            OWNER_SECURITY_INFORMATION, PSID, SE_FILE_OBJECT, TOKEN_QUERY, TOKEN_USER, TokenUser,
+            WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinLocalSystemSid,
         },
         threading::{GetCurrentProcess, OpenProcessToken},
     };
@@ -200,8 +200,7 @@ mod os {
     /// What changes a file or what is in a directory, or who may: writing and appending (in a
     /// directory, adding a file and adding a directory), deleting it or what is in it, changing
     /// its list or its owner, and the generic rights that stand for those.
-    const WRITES: u32 =
-        0x2 | 0x4 | 0x40 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000 | 0x4000_0000 | 0x1000_0000;
+    const WRITES: u32 = 0x2 | 0x4 | 0x40 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000 | 0x4000_0000 | 0x1000_0000;
 
     /// The identifier of the user the process runs as, in the buffer that holds it: a
     /// `TOKEN_USER` at its start, in words so that it is aligned.
@@ -287,9 +286,7 @@ mod os {
         buffer.try_reserve_exact(words).map_err(io::Error::other)?;
         buffer.resize(words, 0u64);
         // SAFETY: the aligned buffer holds at least the original `room` bytes.
-        let got = unsafe {
-            GetTokenInformation(token.0, TokenUser, buffer.as_mut_ptr().cast(), room, &mut len)
-        };
+        let got = unsafe { GetTokenInformation(token.0, TokenUser, buffer.as_mut_ptr().cast(), room, &mut len) };
         if !got.is_true() {
             return Err(io::Error::last_os_error());
         }
@@ -314,10 +311,7 @@ mod os {
     }
 
     fn of(path: &Path, gate: &Gate) -> io::Result<Access> {
-        let file = OpenOptions::new()
-            .access_mode(READ_CONTROL)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)?;
+        let file = OpenOptions::new().access_mode(READ_CONTROL).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
         let user = gate.user();
         let (mut owner, mut list): (PSID, *mut ACL) = (ptr::null_mut(), ptr::null_mut());
         let mut descriptor = ptr::null_mut();
@@ -385,8 +379,7 @@ mod os {
             }
             // SAFETY: `sid` is in the list, which the descriptor keeps alive, and `user` in the
             // gate's buffer; the owner's own rights are the owner's, who was found trusted.
-            let known =
-                unsafe { trusted(sid, user) || IsWellKnownSid(sid, WinCreatorOwnerRightsSid).is_true() };
+            let known = unsafe { trusted(sid, user) || IsWellKnownSid(sid, WinCreatorOwnerRightsSid).is_true() };
             if !known {
                 return Ok(Access::OthersWrite);
             }

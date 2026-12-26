@@ -1,6 +1,9 @@
 //! Filter procedural detail in material coordinates on the CPU and GPU.
 //! Pass the width of one pixel before folding or wrapping the coordinate.
 
+use crate::math::smoothstep;
+use crate::vec::{Vec2, Vec3, Vec4};
+
 /// Box-filter a stripe centred at zero. The distance may be signed.
 #[gpu::helper]
 pub fn stripe(d: f32, radius: f32, pixel: f32) -> f32 {
@@ -39,16 +42,47 @@ pub fn disc_coverage(distance: f32, radius: f32, pixel: f32) -> f32 {
 /// Unit-height radial bump with zero slope at the rim. Pass coordinates
 /// scaled by the two radii to shape an elliptical patch.
 #[gpu::helper]
-pub fn mound(x:f32, y:f32) -> f32 {
-    let k:f32 = (1.0-x*x-y*y).max(0.0);
-    return k*k;
+pub fn mound(x: f32, y: f32) -> f32 {
+    let k: f32 = (1.0 - x * x - y * y).max(0.0);
+    return k * k;
+}
+
+#[gpu::helper]
+fn contact_blocker(gap: f32, bias: f32, rise: f32, falloff: Vec3) -> f32 {
+    let start: f32 = bias + rise.max(0.0);
+    return smoothstep(start, start + falloff.x, gap) * (1.0 - smoothstep(falloff.y, falloff.z, gap));
+}
+
+/// Compare four depths before filtering the resulting contact shadow.
+/// Pass ray depth minus surface depth in WebGPU gather order (bottom left,
+/// bottom right, top right, top left), fractional texel position from the
+/// top left, receiver slope per texel, depth bias and three distances
+/// (onset width, fade start, fade end) in the same units as the gaps.
+#[gpu::helper]
+pub fn contact_coverage(gaps: Vec4, f: Vec2, slope: Vec2, bias: f32, falloff: Vec3) -> f32 {
+    let origin: f32 = -(f.x * slope.x + f.y * slope.y);
+    let a: f32 = contact_blocker(gaps.w, bias, origin, falloff);
+    let b: f32 = contact_blocker(gaps.z, bias, origin + slope.x, falloff);
+    let c: f32 = contact_blocker(gaps.x, bias, origin + slope.y, falloff);
+    let d: f32 = contact_blocker(gaps.y, bias, origin + slope.x + slope.y, falloff);
+    let top: f32 = a + (b - a) * f.x;
+    let bottom: f32 = c + (d - c) * f.x;
+    return top + (bottom - top) * f.y;
 }
 
 /// Append the coverage functions without introducing resource bindings.
 pub fn emit_wgsl(out: &mut dyn core::fmt::Write) -> core::fmt::Result {
     let module = gpu::emit::ShaderModule {
         structs: &[],
-        helpers: &[stripe::IR, stripe_area::IR, repeating_stripe::IR, disc_coverage::IR, mound::IR],
+        helpers: &[
+            stripe::IR,
+            stripe_area::IR,
+            repeating_stripe::IR,
+            disc_coverage::IR,
+            mound::IR,
+            contact_blocker::IR,
+            contact_coverage::IR,
+        ],
         entries: &[],
     };
     gpu::emit::emit_wgsl_pipeline(&module, out)
@@ -56,6 +90,34 @@ pub fn emit_wgsl(out: &mut dyn core::fmt::Write) -> core::fmt::Result {
 
 #[cfg(test)]
 mod tests {
+    use super::contact_coverage;
+    use crate::vec::{vec2, vec3, vec4};
+
+    #[test]
+    fn a_blocker_covers_only_its_fraction_of_the_pixel() {
+        let flat = vec2(0.0, 0.0);
+        let p = vec2(0.25, 0.5);
+        let fade = vec3(0.003, 0.014, 0.032);
+        // Top left only. A distant silhouette, empty sample and surface
+        // behind the ray contribute no shadow.
+        let edge = vec4(0.1, 0.6, -0.01, 0.008);
+        assert_eq!(contact_coverage(edge, p, flat, 0.001, fade), 0.375);
+        assert_eq!(contact_coverage(edge, flat, flat, 0.001, fade), 1.0);
+        assert_eq!(contact_coverage(edge, vec2(1.0, 0.0), flat, 0.001, fade), 0.0);
+        // Interpolating the two depths here would invent a nearby blocker.
+        let gap = vec4(0.04, -0.02, -0.02, 0.04);
+        assert_eq!(contact_coverage(gap, vec2(0.5, 0.5), flat, 0.001, fade), 0.0);
+    }
+
+    #[test]
+    fn a_tilted_surface_does_not_cast_shadows_on_itself() {
+        let p = vec2(0.5, 0.5);
+        let plane = vec4(0.002, 0.006, -0.002, -0.006);
+        let fade = vec3(0.003, 0.014, 0.032);
+        assert_eq!(contact_coverage(plane, p, vec2(0.004, 0.008), 0.001, fade), 0.0);
+        assert!(contact_coverage(plane, p, vec2(0.0, 0.0), 0.001, fade) > 0.25);
+    }
+
     #[test]
     fn coverage_survives_changes_of_scale() {
         assert_eq!(super::stripe(0.0, 0.25, 1.0), 0.5);
@@ -78,6 +140,8 @@ mod tests {
         let code = out.as_str();
         assert!(code.contains("fn repeating_stripe("));
         assert!(code.contains("fn disc_coverage("));
+        assert!(code.contains("fn contact_coverage("));
+        assert!(code.contains("fn contact_blocker("));
         assert!(!code.contains("@binding"));
     }
 }

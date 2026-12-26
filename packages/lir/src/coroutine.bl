@@ -70,17 +70,17 @@
 //! Owed: debug rows of kept slots (a `VarRec` names a slot; a kept local needs "the state
 //! plus an offset"), so the outputs drop them.
 
-use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap, replace_linear};
 use crate::{GuardedVec, guard_vec};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap, replace_linear};
 use core::alloc::Allocator;
 use core::fmt;
 
 use crate::{
-    Block, Func, Op, Ty, Value, View,
+    Block, Func, Op, Ty, Value, VerifyError, View,
     func::{BlockKind, Ext, NONE, ParamKind, ParamRec, SigRec, SlotId},
     op::{CallKind, ConstKind, Field, Layout, RewriteSink, rewrite_fields},
     ty::Form,
-    VerifyError, verify,
+    verify,
 };
 
 #[path = "coroutine_unwind.bl"]
@@ -146,11 +146,7 @@ pub(super) fn index_word(index: usize) -> Result<u32, CoroutineError> {
 impl SuspendPointId {
     /// Derives a deterministic `SuspendPointId` from `fn_identity`, suspend `ordinal`, and
     /// `layout_digest` under the domain `"blaze serverless suspend point v1"`.
-    pub fn derive(
-        fn_identity: blaze_ids::ContentId,
-        ordinal: u32,
-        layout_digest: blaze_ids::ContentId,
-    ) -> Self {
+    pub fn derive(fn_identity: blaze_ids::ContentId, ordinal: u32, layout_digest: blaze_ids::ContentId) -> Self {
         let mut hasher = blaze_ids::Hasher::new("blaze serverless suspend point v1");
         hasher.id(&fn_identity);
         hasher.update(&ordinal.to_le_bytes());
@@ -630,12 +626,13 @@ impl fmt::Display for CoroutineError {
             }
             CoroutineError::Allocation(error) => write!(f, "coroutine allocation: {error}"),
             CoroutineError::StampStorage { points } => write!(f, "cannot reserve {points} coroutine suspend point IDs"),
-            CoroutineError::FramePacking { inst, what } => write!(f, "packing the coroutine frame at instruction {inst}: {what}"),
+            CoroutineError::FramePacking { inst, what } => {
+                write!(f, "packing the coroutine frame at instruction {inst}: {what}")
+            }
             CoroutineError::TooLarge => f.write_str("the coroutine's state or an output is past 32-bit offsets"),
-            CoroutineError::PastRegion { needed, end } => write!(
-                f,
-                "the kept slots end at byte {needed}, past the {end} the state laid from types gives them"
-            ),
+            CoroutineError::PastRegion { needed, end } => {
+                write!(f, "the kept slots end at byte {needed}, past the {end} the state laid from types gives them")
+            }
             CoroutineError::ValueAcrossSuspend { value } => write!(
                 f,
                 "v{value} is live across a suspend and is no saved local's slot: only flow-level locals cross a suspension (the builder writes each into its slot)"
@@ -650,7 +647,9 @@ impl fmt::Display for CoroutineError {
                 f,
                 "slot {slot} is read after a suspension and names no saved flow local: only flow locals cross a suspension"
             ),
-            CoroutineError::SlotName { slot } => write!(f, "a state name of slot {slot}, which the body has not, or names twice"),
+            CoroutineError::SlotName { slot } => {
+                write!(f, "a state name of slot {slot}, which the body has not, or names twice")
+            }
             CoroutineError::NameOutside { slot, offset } => write!(
                 f,
                 "slot {slot} named at state byte {offset}: outside the saved region, or misaligned for the slot"
@@ -724,15 +723,8 @@ fn split_inner<A: Allocator + Clone>(
             }
         };
         let crossing = crossing_values(&body, scratch)?;
-        let plan = plan(
-            &body,
-            &kept,
-            &conflicts,
-            &crossing,
-            at.as_ref().map(|(r, at)| (*r, at.as_slice())),
-            plant,
-            scratch,
-        )?;
+        let plan =
+            plan(&body, &kept, &conflicts, &crossing, at.as_ref().map(|(r, at)| (*r, at.as_slice())), plant, scratch)?;
         let mut plan = LinearGuard::new(plan, move |plan: Plan<'_>| plan.layout.drop_with(scratch));
         plan.layout.stamp_suspend_point_ids(canonical_view_digest(&body.view), scratch)?;
         let poll = emit(&body, &plan, Which::Poll, plant, scratch, alloc.clone())?;
@@ -909,7 +901,9 @@ fn read<'a, 's>(
             let mut o = view.operands(at);
             let point = o.imm();
             let (resume, cancel) = (o.block().0, o.block().0);
-            suspends.try_push(SuspendAt { point, inst: index_word(at)?, block: index_word(b)?, resume, cancel }).map_err(|e| CoroutineError::Allocation(e.why))?;
+            suspends
+                .try_push(SuspendAt { point, inst: index_word(at)?, block: index_word(b)?, resume, cancel })
+                .map_err(|e| CoroutineError::Allocation(e.why))?;
         } else if op == Op::Cancelled {
             return Err(CoroutineError::CancelledOnResume { block: index_word(b)? });
         }
@@ -953,7 +947,9 @@ fn kept_slots<'s>(
     let mut kept = try_filled(slots, false, alloc)?;
     for suspend in body.suspends.iter() {
         for (slot, keep) in kept.iter_mut().enumerate() {
-            *keep |= *live.at_end.get(crate::index(suspend.block) * words + slot / 64).ok_or(CoroutineError::TooLarge)? & (1u64 << (slot % 64)) != 0;
+            *keep |= *live.at_end.get(crate::index(suspend.block) * words + slot / 64).ok_or(CoroutineError::TooLarge)?
+                & (1u64 << (slot % 64))
+                != 0;
         }
     }
     // Planted (test builds only): the first kept slot stays on the stack.
@@ -1037,10 +1033,14 @@ fn crossing_values<'s>(body: &Body<'_, 's>, alloc: Alloc<'s>) -> Result<GuardedV
         for at in view.block(Block(block)) {
             let mut result = Ok(());
             view.try_each_value(at, |value| {
-                if result.is_ok() && crate::index(value) >= body.entry_params && body.block_of.get(crate::index(value)) != Some(&block) {
+                if result.is_ok()
+                    && crate::index(value) >= body.entry_params
+                    && body.block_of.get(crate::index(value)) != Some(&block)
+                {
                     result = uses.try_push((value, block)).map_err(|e| CoroutineError::Allocation(e.why));
                 }
-            }).ok_or(CoroutineError::TooLarge)?;
+            })
+            .ok_or(CoroutineError::TooLarge)?;
             result?;
         }
     }
@@ -1090,9 +1090,9 @@ fn check_poll_stack<'p, 's>(
     alloc: Alloc<'s>,
 ) -> Result<(), CoroutineError> {
     let view = &body.view;
-    if body.suspends.is_empty() || !view.ops.iter().any(|&op| {
-        op == Op::DynAlloca.to_byte() || op == Op::StackSave.to_byte()
-    }) {
+    if body.suspends.is_empty()
+        || !view.ops.iter().any(|&op| op == Op::DynAlloca.to_byte() || op == Op::StackSave.to_byte())
+    {
         return Ok(());
     }
     // Suspend is a terminator. Every instruction in its block or a transitive
@@ -1145,9 +1145,20 @@ fn check_poll_stack<'p, 's>(
             let op = view.op(at);
             if matches!(op, Op::DynAlloca | Op::StackSave) {
                 work.try_push((at, at)).map_err(|e| CoroutineError::Allocation(e.why))?;
-            } else if matches!(op, Op::PtrAdd | Op::PtrWithAddr | Op::Freeze | Op::AddrSpaceCast
-                | Op::Bitcast | Op::Select | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle)
-            {
+            } else if matches!(
+                op,
+                Op::PtrAdd
+                    | Op::PtrWithAddr
+                    | Op::Freeze
+                    | Op::AddrSpaceCast
+                    | Op::Bitcast
+                    | Op::Select
+                    | Op::Splat
+                    | Op::Extract
+                    | Op::Insert
+                    | Op::Shuffle
+                    | Op::Swizzle
+            ) {
                 view.try_each_value(at, |src| link(crate::index(src), at)).ok_or(CoroutineError::TooLarge)?;
             } else if matches!(op, Op::MaskedLoad | Op::Gather) {
                 // Only the passthrough lanes, never the load address.
@@ -1174,7 +1185,8 @@ fn check_poll_stack<'p, 's>(
                 view.try_each_value(at, |v| match escapes.get_mut(crate::index(v)) {
                     Some(flag) => *flag = true,
                     None => invalid = true,
-                }).ok_or(CoroutineError::TooLarge)?;
+                })
+                .ok_or(CoroutineError::TooLarge)?;
                 if invalid {
                     return Err(CoroutineError::TooLarge);
                 }
@@ -1268,65 +1280,60 @@ fn can_remat(view: &View<'_>, state_param: u32, kept: &[bool], value: usize, dep
         let op = view.op(cur);
         match op.constant_kind() {
             ConstKind::SlotAddr => {
-                let is_kept = view
-                    .data
-                    .get(cur)
-                    .copied()
-                    .map(crate::index)
-                    .and_then(|s| kept.get(s).copied())
-                    .unwrap_or(false);
+                let is_kept =
+                    view.data.get(cur).copied().map(crate::index).and_then(|s| kept.get(s).copied()).unwrap_or(false);
                 if !is_kept {
                     return false;
                 }
             }
-            ConstKind::Int | ConstKind::WideInt | ConstKind::Float | ConstKind::WideFloat
-            | ConstKind::Vector | ConstKind::Null | ConstKind::Uninit | ConstKind::FuncAddr
-            | ConstKind::DataAddr => {}
+            ConstKind::Int | ConstKind::WideInt | ConstKind::Float | ConstKind::WideFloat | ConstKind::Vector
+            | ConstKind::Null | ConstKind::Uninit | ConstKind::FuncAddr | ConstKind::DataAddr => {}
             ConstKind::TlsAddr => return false,
             ConstKind::None => {
-                if !matches!(op,
+                if !matches!(
+                    op,
                     Op::PtrAdd
-                    | Op::PtrAddr
-                    | Op::Expose
-                    | Op::FromExposed
-                    | Op::PtrWithAddr
-                    | Op::Zext
-                    | Op::Sext
-                    | Op::Trunc
-                    | Op::Bitcast
-                    | Op::Fpext
-                    | Op::Fptrunc
-                    | Op::UitoFp
-                    | Op::SitoFp
-                    | Op::Add
-                    | Op::Sub
-                    | Op::Mul
-                    | Op::Neg
-                    | Op::And
-                    | Op::Or
-                    | Op::Xor
-                    | Op::Not
-                    | Op::Shl
-                    | Op::Lshr
-                    | Op::Ashr
-                    | Op::Rotl
-                    | Op::Rotr
-                    | Op::Umin
-                    | Op::Umax
-                    | Op::Smin
-                    | Op::Smax
-                    | Op::UaddSat
-                    | Op::SaddSat
-                    | Op::UsubSat
-                    | Op::SsubSat
-                    | Op::Clz
-                    | Op::Ctz
-                    | Op::Popcnt
-                    | Op::Bswap
-                    | Op::Bitrev
-                    | Op::Icmp
-                    | Op::Fcmp
-                    | Op::Select
+                        | Op::PtrAddr
+                        | Op::Expose
+                        | Op::FromExposed
+                        | Op::PtrWithAddr
+                        | Op::Zext
+                        | Op::Sext
+                        | Op::Trunc
+                        | Op::Bitcast
+                        | Op::Fpext
+                        | Op::Fptrunc
+                        | Op::UitoFp
+                        | Op::SitoFp
+                        | Op::Add
+                        | Op::Sub
+                        | Op::Mul
+                        | Op::Neg
+                        | Op::And
+                        | Op::Or
+                        | Op::Xor
+                        | Op::Not
+                        | Op::Shl
+                        | Op::Lshr
+                        | Op::Ashr
+                        | Op::Rotl
+                        | Op::Rotr
+                        | Op::Umin
+                        | Op::Umax
+                        | Op::Smin
+                        | Op::Smax
+                        | Op::UaddSat
+                        | Op::SaddSat
+                        | Op::UsubSat
+                        | Op::SsubSat
+                        | Op::Clz
+                        | Op::Ctz
+                        | Op::Popcnt
+                        | Op::Bswap
+                        | Op::Bitrev
+                        | Op::Icmp
+                        | Op::Fcmp
+                        | Op::Select
                 ) {
                     return false;
                 }
@@ -1373,13 +1380,15 @@ fn plan<'s>(
                 return Err(CoroutineError::TooLarge);
             }
             sizes.try_push((rec.size, rec.align)).map_err(|e| CoroutineError::Allocation(e.why))?;
-            fields.try_push(StateField {
-                what: Saved::Slot(SlotId(index_word(slot)?)),
-                offset: 0,
-                size: rec.size,
-                align: rec.align,
-                ty: Ty::NONE,
-            }).map_err(|e| CoroutineError::Allocation(e.why))?;
+            fields
+                .try_push(StateField {
+                    what: Saved::Slot(SlotId(index_word(slot)?)),
+                    offset: 0,
+                    size: rec.size,
+                    align: rec.align,
+                    ty: Ty::NONE,
+                })
+                .map_err(|e| CoroutineError::Allocation(e.why))?;
         } else {
             *slot_row.get_mut(slot).ok_or(CoroutineError::TooLarge)? = rows;
             rows = rows.checked_add(1).ok_or(CoroutineError::TooLarge)?;
@@ -1429,14 +1438,12 @@ fn plan<'s>(
         // A scalar is aligned to its size; a vector to at most 16, since the state's own
         // accesses claim no alignment.
         let rounded = size.checked_next_power_of_two().ok_or(CoroutineError::TooLarge)?;
-        let Ok(align) = u8::try_from(rounded.trailing_zeros().min(4)) else { return Err(CoroutineError::TooLarge); };
-        fields.try_push(StateField {
-            what: Saved::Value(Value(index_word(value)?)),
-            offset: 0,
-            size,
-            align,
-            ty,
-        }).map_err(|e| CoroutineError::Allocation(e.why))?;
+        let Ok(align) = u8::try_from(rounded.trailing_zeros().min(4)) else {
+            return Err(CoroutineError::TooLarge);
+        };
+        fields
+            .try_push(StateField { what: Saved::Value(Value(index_word(value)?)), offset: 0, size, align, ty })
+            .map_err(|e| CoroutineError::Allocation(e.why))?;
     }
     let value_fields = fields.len() - slots;
     if region.is_none() && value_fields > 1 && !(cfg!(test) && plant == Plant::NoOverlap) {
@@ -1449,7 +1456,9 @@ fn plan<'s>(
                 saved_insts.push(value.0);
             }
         }
-        let Ok(start_at) = u32::try_from(at) else { return Err(CoroutineError::TooLarge); };
+        let Ok(start_at) = u32::try_from(at) else {
+            return Err(CoroutineError::TooLarge);
+        };
         let start_align = 1u32 << align;
         let colored = crate::simplify::coro_opt::pack_coroutine_frame_colored_for(
             *view,
@@ -1493,7 +1502,10 @@ fn plan<'s>(
         });
         for field in fields.iter_mut().skip(slots) {
             at = align_up(at, field.align);
-            field.offset = match u32::try_from(at) { Ok(value) => value, Err(_) => return Err(CoroutineError::TooLarge) };
+            field.offset = match u32::try_from(at) {
+                Ok(value) => value,
+                Err(_) => return Err(CoroutineError::TooLarge),
+            };
             at += u64::from(field.size);
             align = align.max(field.align);
             if let Saved::Value(value) = field.what {
@@ -1541,9 +1553,15 @@ fn plan<'s>(
         return Err(CoroutineError::TooLarge);
     }
     let layout = StateLayout {
-        size: match u32::try_from(size) { Ok(value) => value, Err(_) => return Err(CoroutineError::TooLarge) },
+        size: match u32::try_from(size) {
+            Ok(value) => value,
+            Err(_) => return Err(CoroutineError::TooLarge),
+        },
         align,
-        tag_offset: match u32::try_from(tag_offset) { Ok(value) => value, Err(_) => return Err(CoroutineError::TooLarge) },
+        tag_offset: match u32::try_from(tag_offset) {
+            Ok(value) => value,
+            Err(_) => return Err(CoroutineError::TooLarge),
+        },
         tag_ty,
         points,
         fields: fields.into_inner(),
@@ -1688,7 +1706,8 @@ impl<A: Allocator> Emit<'_, '_, '_, A> {
                     } else {
                         overflow = true;
                     }
-                }).ok_or(CoroutineError::TooLarge)?;
+                })
+                .ok_or(CoroutineError::TooLarge)?;
                 if overflow {
                     return Err(CoroutineError::TooLarge);
                 }
@@ -1741,7 +1760,11 @@ impl<A: Allocator> Emit<'_, '_, '_, A> {
             return Ok(());
         }
         let view = self.body.view;
-        let (loc, state, made) = (*view.locs.get(at).ok_or(CoroutineError::TooLarge)?, self.state, *self.map.get(at).ok_or(CoroutineError::TooLarge)?);
+        let (loc, state, made) = (
+            *view.locs.get(at).ok_or(CoroutineError::TooLarge)?,
+            self.state,
+            *self.map.get(at).ok_or(CoroutineError::TooLarge)?,
+        );
         let stored = match Ty(*view.tys.get(at).ok_or(CoroutineError::TooLarge)?) == Ty::I1 {
             true => self.push(Op::Zext, Ty::I8, &[made], loc)?,
             false => made,
@@ -1762,7 +1785,10 @@ impl<A: Allocator> Emit<'_, '_, '_, A> {
             Layout::Data(field) => {
                 let word = *view.data.get(at).ok_or(CoroutineError::TooLarge)?;
                 match field {
-                    Field::Value if *self.fetched_in.get(crate::index(word)).ok_or(CoroutineError::TooLarge)? == self.current => {
+                    Field::Value
+                        if *self.fetched_in.get(crate::index(word)).ok_or(CoroutineError::TooLarge)?
+                            == self.current =>
+                    {
                         *self.fetched.get(crate::index(word)).ok_or(CoroutineError::TooLarge)?
                     }
                     Field::Value => {
@@ -1770,17 +1796,18 @@ impl<A: Allocator> Emit<'_, '_, '_, A> {
                         word
                     }
                     Field::Slot => *self.plan.slot_row.get(crate::index(word)).ok_or(CoroutineError::TooLarge)?,
-                    Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
-                    | Field::Ref | Field::Sig | Field::Intrinsic | Field::Asm | Field::Block
-                    | Field::Target | Field::Values | Field::Blocks | Field::Mask | Field::Const
-                    | Field::Cases => word,
+                    Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw | Field::Ref
+                    | Field::Sig | Field::Intrinsic | Field::Asm | Field::Block | Field::Target | Field::Values
+                    | Field::Blocks | Field::Mask | Field::Const | Field::Cases => word,
                 }
             }
             Layout::Extra(fields) => {
                 let start = index_word(self.func.extra.len())?;
-                let words = view.extra.get(crate::index(*view.data.get(at).ok_or(CoroutineError::TooLarge)?)..).ok_or(CoroutineError::TooLarge)?;
-                rewrite_fields(words, fields, ty, view.tys, self)
-                    .map_err(|error| error.at(inst, op))?;
+                let words = view
+                    .extra
+                    .get(crate::index(*view.data.get(at).ok_or(CoroutineError::TooLarge)?)..)
+                    .ok_or(CoroutineError::TooLarge)?;
+                rewrite_fields(words, fields, ty, view.tys, self).map_err(|error| error.at(inst, op))?;
                 start
             }
         };
@@ -1801,7 +1828,11 @@ impl<A: Allocator> Emit<'_, '_, '_, A> {
         let inst = index_word(at)?;
         let loc = *view.locs.get(at).ok_or(CoroutineError::TooLarge)?;
         if matches!(op, Op::SlotAddr | Op::SlotLive | Op::SlotDead) {
-            let offset = *self.plan.slot_offset.get(crate::index(*view.data.get(at).ok_or(CoroutineError::TooLarge)?)).ok_or(CoroutineError::TooLarge)?;
+            let offset = *self
+                .plan
+                .slot_offset
+                .get(crate::index(*view.data.get(at).ok_or(CoroutineError::TooLarge)?))
+                .ok_or(CoroutineError::TooLarge)?;
             if offset != NONE {
                 // A kept slot is a field: its address is the state's plus its offset,
                 // and its storage is the state's.
@@ -1840,7 +1871,8 @@ impl<A: Allocator> Emit<'_, '_, '_, A> {
             if fetched.is_ok() {
                 fetched = self.fetch(value, loc);
             }
-        }).ok_or(CoroutineError::TooLarge)?;
+        })
+        .ok_or(CoroutineError::TooLarge)?;
         fetched?;
         if op == Op::Return {
             self.store_tag(RETURNED, loc)?;
@@ -1879,11 +1911,16 @@ impl<A: Allocator> RewriteSink for Emit<'_, '_, '_, A> {
 
     /// Appends, to `extra`, the word that stands for the body's `value` in the current block.
     fn put_value(&mut self, value: u32) -> Result<(), Self::Error> {
-        if *self.fetched_in.get(crate::index(value)).ok_or(RewriteError::Invalid("invalid operand index"))? == self.current {
-            self.func.extra.push(*self.fetched.get(crate::index(value)).ok_or(RewriteError::Invalid("invalid operand index"))?);
+        if *self.fetched_in.get(crate::index(value)).ok_or(RewriteError::Invalid("invalid operand index"))?
+            == self.current
+        {
+            self.func
+                .extra
+                .push(*self.fetched.get(crate::index(value)).ok_or(RewriteError::Invalid("invalid operand index"))?);
         } else {
             let place = index_word(self.func.extra.len()).map_err(RewriteError::Coroutine)?;
-            self.fixups.try_push((place, false))
+            self.fixups
+                .try_push((place, false))
                 .map_err(|error| RewriteError::Coroutine(CoroutineError::Allocation(error.why)))?;
             self.func.extra.push(value);
         }
@@ -1891,14 +1928,20 @@ impl<A: Allocator> RewriteSink for Emit<'_, '_, '_, A> {
     }
 
     fn put_block(&mut self, block: u32) -> Result<(), Self::Error> {
-        let to = self.block_map.get(crate::index(block)).copied().filter(|&to| to != NONE)
+        let to = self
+            .block_map
+            .get(crate::index(block))
+            .copied()
+            .filter(|&to| to != NONE)
             .ok_or(RewriteError::Invalid("edge leads outside the blocks held by this output"))?;
         self.func.extra.push(to);
         Ok(())
     }
 
     fn put_slot(&mut self, slot: u32) -> Result<(), Self::Error> {
-        self.func.extra.push(*self.plan.slot_row.get(crate::index(slot)).ok_or(RewriteError::Invalid("invalid operand index"))?);
+        self.func
+            .extra
+            .push(*self.plan.slot_row.get(crate::index(slot)).ok_or(RewriteError::Invalid("invalid operand index"))?);
         Ok(())
     }
 
@@ -1954,7 +1997,11 @@ fn emit<'s, A: Allocator + Clone>(
         let own = view.sigs.get(crate::index(view.head.sig)).ok_or(CoroutineError::TooLarge)?;
         let param = ParamRec { facts: 0, ty: Ty::PTR.0, ext: Ext::None.to_byte(), kind: ParamKind::Value.to_byte() };
         let found = view.sigs.iter().position(|rec| {
-            rec.params == 1 && rec.rets == 0 && rec.conv == own.conv && rec.bits == 0 && view.sig_params.get(crate::index(rec.first)) == Some(&param)
+            rec.params == 1
+                && rec.rets == 0
+                && rec.conv == own.conv
+                && rec.bits == 0
+                && view.sig_params.get(crate::index(rec.first)) == Some(&param)
         });
         func.head.sig = match found {
             Some(row) => index_word(row)?,
@@ -2004,13 +2051,16 @@ fn emit<'s, A: Allocator + Clone>(
                 e.param(at)?;
             }
         }
-        Which::Drop => *e.map.get_mut(state_in_body).ok_or(CoroutineError::TooLarge)? = e.push(Op::Param, Ty::PTR, &[], 0)?,
+        Which::Drop => {
+            *e.map.get_mut(state_in_body).ok_or(CoroutineError::TooLarge)? = e.push(Op::Param, Ty::PTR, &[], 0)?
+        }
     }
     e.state = *e.map.get(state_in_body).ok_or(CoroutineError::TooLarge)?;
     let (tag_ty, tag_offset, state) = (plan.layout.tag_ty, plan.layout.tag_offset, e.state);
     let tag = e.push(Op::Load, tag_ty, &[state, tag_offset], 0)?;
     // The switch's words: the scrutinee, the default target, the cases by rising tag.
-    let word_count = body.suspends.len().checked_mul(3).and_then(|n| n.checked_add(13)).ok_or(CoroutineError::TooLarge)?;
+    let word_count =
+        body.suspends.len().checked_mul(3).and_then(|n| n.checked_add(13)).ok_or(CoroutineError::TooLarge)?;
     let mut words = try_scratch_vec(word_count, alloc)?;
     let case = |words: &mut GuardedVec<'s, u32>, tag: u32, to: u32| words.extend_from_slice(&[tag, to, 0]);
     match which {
@@ -2032,17 +2082,34 @@ fn emit<'s, A: Allocator + Clone>(
                     true => body.suspends.get((i + 1) % body.suspends.len()).ok_or(CoroutineError::TooLarge)?,
                     false => suspend,
                 };
-                case(&mut words, FIRST_POINT + index_word(i)?, *e.block_map.get(crate::index(from.resume)).ok_or(CoroutineError::TooLarge)?);
+                case(
+                    &mut words,
+                    FIRST_POINT + index_word(i)?,
+                    *e.block_map.get(crate::index(from.resume)).ok_or(CoroutineError::TooLarge)?,
+                );
             }
         }
         Which::Drop => {
             // `tail` returns; `tail + 1` traps on a tag that names no state.
-            words.extend_from_slice(&[tag, tail.checked_add(1).ok_or(CoroutineError::TooLarge)?, 0, 3 + plan.layout.points]);
-            case(&mut words, UNRESUMED, *e.block_map.get(body.shape.unresumed.index()).ok_or(CoroutineError::TooLarge)?);
+            words.extend_from_slice(&[
+                tag,
+                tail.checked_add(1).ok_or(CoroutineError::TooLarge)?,
+                0,
+                3 + plan.layout.points,
+            ]);
+            case(
+                &mut words,
+                UNRESUMED,
+                *e.block_map.get(body.shape.unresumed.index()).ok_or(CoroutineError::TooLarge)?,
+            );
             case(&mut words, RETURNED, tail);
             case(&mut words, PANICKED, tail);
             for (i, suspend) in body.suspends.iter().enumerate() {
-                case(&mut words, FIRST_POINT + index_word(i)?, *e.block_map.get(crate::index(suspend.cancel)).ok_or(CoroutineError::TooLarge)?);
+                case(
+                    &mut words,
+                    FIRST_POINT + index_word(i)?,
+                    *e.block_map.get(crate::index(suspend.cancel)).ok_or(CoroutineError::TooLarge)?,
+                );
             }
         }
     }
@@ -2107,12 +2174,16 @@ fn emit<'s, A: Allocator + Clone>(
 #[cfg(test)]
 mod frame_tests {
     use super::{
-        Block, BlockKind, CoroutineError, Erased, Func, Op, Panics, Region, Shape, Ty,
-        canonical_view_digest, split, split_in,
+        Block, BlockKind, CoroutineError, Erased, Func, Op, Panics, Region, Shape, Ty, canonical_view_digest, split,
+        split_in,
     };
     use crate::tests::must_ok_msg;
+    use crate::{
+        Builder, Flags, Full,
+        builder::{MemAttrs, Param, Variadic},
+        func::Conv,
+    };
     use blaze_own::testing::TestHeap;
-    use crate::{Builder, Flags, Full, builder::{MemAttrs, Param, Variadic}, func::Conv};
 
     const SHAPE: Shape = Shape { state_param: 0, prefix_size: 0, prefix_align: 0, unresumed: Block(3) };
 

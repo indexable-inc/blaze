@@ -2,8 +2,8 @@
 // `cache` is no parameter of `main`, so its default is refused as the crate compiles
 // (blaze_grant::grant::defaults `Manifest::with_defaults`).
 
-use blaze_runtime::Cx;
 use blaze_file_system::{Dir, ReadOnly};
+use blaze_runtime::Cx;
 
 #[blaze_entry::main(cache = dir("."))]
 pub fn main(_cx: &Cx, data: Dir<ReadOnly>) {

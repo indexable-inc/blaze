@@ -29,7 +29,8 @@
 use core::{alloc::Allocator, fmt, marker::PhantomData, mem::MaybeUninit, ptr};
 
 use blaze_own::{
-    Box, DropWith, Erased, cap::Vec,
+    Box, DropWith, Erased,
+    cap::Vec,
     planted::{NoPlant, Planted, Plants},
 };
 use blaze_reclaim::{Grace, Guard, Horizon, Limbo};
@@ -64,9 +65,7 @@ const SMALLEST: usize = 8;
 
 #[cold]
 fn capacity_overflow(len: usize, additional: usize) -> ! {
-    crate::raw::fail(blaze_own::AllocFailure::CapacityOverflow {
-        what: "shared hash table", len, additional,
-    })
+    crate::raw::fail(blaze_own::AllocFailure::CapacityOverflow { what: "shared hash table", len, additional })
 }
 
 mod sync {
@@ -234,8 +233,8 @@ impl<K, V, A: Allocator> Table<K, V, A> {
     /// The mask is one less than the allocated length. Wrap once at the end.
     #[inline]
     fn probe(&self, hash: u64) -> impl Iterator<Item = &AtomicPtr<Entry<K, V>>> {
-        let start = usize::try_from(hash & crate::word64(self.mask))
-            .unwrap_or_else(|_| capacity_overflow(self.slots.len(), 1));
+        let start =
+            usize::try_from(hash & crate::word64(self.mask)).unwrap_or_else(|_| capacity_overflow(self.slots.len(), 1));
         let (head, tail) = self.slots.split_at(start);
         tail.iter().chain(head)
     }
@@ -285,7 +284,10 @@ impl<K, V, A: Allocator> Table<K, V, A> {
     /// Under the shard's lock: the slot of `key`, or else the slot an insert of it takes (the
     /// first tombstone of its run, or the empty slot that ends it), and any matching entry.
     fn place<'g, Q: ?Sized + Equivalent<K>>(
-        &'g self, hash: u64, key: &Q, _task: &'g Guard,
+        &'g self,
+        hash: u64,
+        key: &Q,
+        _task: &'g Guard,
     ) -> (&'g AtomicPtr<Entry<K, V>>, Option<&'g Entry<K, V>>) {
         let mut free = None;
         // The load limit guarantees an empty slot on every probe.
@@ -399,11 +401,8 @@ fn note_remove(approx_len: &AtomicUsize, writer: &mut Writer) {
 #[inline]
 fn note_clear(approx_len: &AtomicUsize, writer: &mut Writer, old_len: usize) {
     let delta = writer.pending_delta.unsigned_abs();
-    let contributed = if writer.pending_delta >= 0 {
-        old_len.saturating_sub(delta)
-    } else {
-        old_len.saturating_add(delta)
-    };
+    let contributed =
+        if writer.pending_delta >= 0 { old_len.saturating_sub(delta) } else { old_len.saturating_add(delta) };
     if contributed > 0 {
         approx_len.fetch_sub(contributed, Ordering::Relaxed);
     }
@@ -427,12 +426,18 @@ pub struct Map<K, V, S, A: Allocator + Clone, L: ShardLock> {
 
 // SAFETY: keys, values, allocator and hasher can move to the dropping thread.
 // ShardLock guarantees the same for both locks, which hold Send writer state or ().
-unsafe impl<K: Send + Sync, V: Send + Sync, S: Send, A: Allocator + Clone + Send + Sync, L: ShardLock> Send for Map<K, V, S, A, L> {}
+unsafe impl<K: Send + Sync, V: Send + Sync, S: Send, A: Allocator + Clone + Send + Sync, L: ShardLock> Send
+    for Map<K, V, S, A, L>
+{
+}
 
 // SAFETY: readers borrow Sync keys, values, hasher and allocator. ShardLock serializes
 // writers, atomics publish initialized entries, and pins delay their destruction.
 // Retired keys, values and allocator handles are Send for cross-thread destruction.
-unsafe impl<K: Send + Sync, V: Send + Sync, S: Sync, A: Allocator + Clone + Send + Sync, L: ShardLock> Sync for Map<K, V, S, A, L> {}
+unsafe impl<K: Send + Sync, V: Send + Sync, S: Sync, A: Allocator + Clone + Send + Sync, L: ShardLock> Sync
+    for Map<K, V, S, A, L>
+{
+}
 
 /// What a shared [`Map`] is made from ([`Map::new`], rule 83 options-struct): every field is
 /// written at every use, the hasher too (D125):
@@ -482,7 +487,8 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Map<K, V, S, A, L> {
         // `room` grows a table once `(used + 1) * 4 > slots * 3`: this many slots hold the
         // shard's part with no growth.
         let part = crate::raw::groups_needed(capacity, SHARDS);
-        let slots = part.checked_mul(4)
+        let slots = part
+            .checked_mul(4)
             .and_then(|n| crate::raw::groups_needed(n, 3).checked_next_power_of_two())
             .unwrap_or_else(|| capacity_overflow(0, capacity))
             .max(SMALLEST);
@@ -573,11 +579,7 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Map<K, V, S, A, L> {
             return true;
         }
         let shard_cap = total_cap / SHARDS;
-        if shard_cap > 0 {
-            shard.len.0.load(Ordering::Relaxed) >= shard_cap
-        } else {
-            self.len() >= total_cap
-        }
+        if shard_cap > 0 { shard.len.0.load(Ordering::Relaxed) >= shard_cap } else { self.len() >= total_cap }
     }
 
     /// Returns `true` when inserting `key` would exceed `total_cap`: checks `key`'s shard against
@@ -805,10 +807,7 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Pinned<'_, K, V, S, A, L> {
 
     /// [`Pinned::get`] of each of `keys`, as one batch ([`Pinned::each_entry`]'s prefetching);
     /// duplicates and absent keys are answered as `get` answers them.
-    pub fn get_many<Q: ?Sized + Equivalent<K>, const N: usize>(
-        &self,
-        keys: [&Q; N],
-    ) -> [Option<&V>; N]
+    pub fn get_many<Q: ?Sized + Equivalent<K>, const N: usize>(&self, keys: [&Q; N]) -> [Option<&V>; N]
     where
         S: KeyHash<Q>,
     {
@@ -819,11 +818,8 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Pinned<'_, K, V, S, A, L> {
 
     /// [`Pinned::get_many`] of a slice, [`SHARED_BATCH`] keys a batch: `out[at]` is the
     /// value of `keys[at]`. Panics unless `out` is as long as `keys`.
-    pub fn get_many_into<'a, Q: Equivalent<K>>(
-        &'a self,
-        keys: &[Q],
-        out: &mut [Option<&'a V>],
-    ) where
+    pub fn get_many_into<'a, Q: Equivalent<K>>(&'a self, keys: &[Q], out: &mut [Option<&'a V>])
+    where
         S: KeyHash<Q>,
     {
         assert_eq!(keys.len(), out.len(), "Pinned::get_many_into: one answer per key");
@@ -865,8 +861,13 @@ enum Wrote<'g, K, V, F = core::convert::Infallible> {
     Full(F, V),
 }
 
-impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: Allocator + Clone + Send + Sync + 'static, L: ShardLock>
-    Pinned<'_, K, V, S, A, L>
+impl<
+    K: Eq + Send + Sync + 'static,
+    V: Send + Sync + 'static,
+    S: KeyHash<K>,
+    A: Allocator + Clone + Send + Sync + 'static,
+    L: ShardLock,
+> Pinned<'_, K, V, S, A, L>
 {
     /// Puts `value` for `key`; the value it replaced, readable while this pin lives.
     pub fn insert(&self, key: K, value: V) -> Option<&V> {
@@ -897,10 +898,7 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
         let hash = self.map.hash_of::<K>(&key);
         let shard = self.map.shard_of(hash);
         if let Some(entry) = shard.current().and_then(|table| table.find(hash, &key)) {
-            return Err(InsertCapped::Occupied(OccupiedError {
-                current: &entry.value,
-                not_inserted: value,
-            }));
+            return Err(InsertCapped::Occupied(OccupiedError { current: &entry.value, not_inserted: value }));
         }
         // A competing insert of this key may fill the last place after the
         // miss. Only report Full after checking for that key under the lock.
@@ -931,11 +929,7 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
     /// first, and both get the first's. `make` must return a key equal to `key` (checked in
     /// debug builds). A miss probes twice, without and then under the lock: another writer
     /// may have put the key between. Never allocates on a hit.
-    pub fn get_or_insert_with<Q: ?Sized + Equivalent<K>>(
-        &self,
-        key: &Q,
-        make: impl FnOnce(&Q) -> (K, V),
-    ) -> &V
+    pub fn get_or_insert_with<Q: ?Sized + Equivalent<K>>(&self, key: &Q, make: impl FnOnce(&Q) -> (K, V)) -> &V
     where
         S: KeyHash<Q>,
     {
@@ -993,10 +987,15 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                         // SAFETY: a live slot of the current table, under the lock.
                         let held = unsafe { &*entry };
                         if !keep(&held.key, &held.value) {
-                            retire_entry(shard, &mut writer, || {
-                                slot.store(tombstone(), Ordering::Release);
-                                entry
-                            }, NoPlant);
+                            retire_entry(
+                                shard,
+                                &mut writer,
+                                || {
+                                    slot.store(tombstone(), Ordering::Release);
+                                    entry
+                                },
+                                NoPlant,
+                            );
                             shard.len.0.fetch_sub(1, Ordering::Relaxed);
                             note_remove(&self.map.approx_len.0, &mut writer);
                         }
@@ -1026,9 +1025,8 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                     note_clear(&self.map.approx_len.0, &mut writer, old_len);
                     writer.used = 0;
                     if old_len > 1 {
-                        let extra = writer.detached.map_or(0, |(last, weight)| {
-                            if horizon.passed(last) { 0 } else { weight }
-                        });
+                        let extra =
+                            writer.detached.map_or(0, |(last, weight)| if horizon.passed(last) { 0 } else { weight });
                         writer.detached = Some((grace, extra.saturating_add(old_len - 1).min(COLLECT_AT)));
                     }
                 }
@@ -1069,11 +1067,16 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                 Some((cell, held)) => {
                     should(&held.key, &held.value).map(|()| {
                         // Keep the allocation pointer for retirement, including its owner tail.
-                        retire_entry(shard, &mut writer, || {
-                            let entry = cell.load(Ordering::Relaxed);
-                            cell.store(tombstone(), Ordering::Release);
-                            entry
-                        }, NoPlant);
+                        retire_entry(
+                            shard,
+                            &mut writer,
+                            || {
+                                let entry = cell.load(Ordering::Relaxed);
+                                cell.store(tombstone(), Ordering::Release);
+                                entry
+                            },
+                            NoPlant,
+                        );
                         shard.len.0.fetch_sub(1, Ordering::Relaxed);
                         note_remove(&self.map.approx_len.0, &mut writer);
                         Some((&held.key, &held.value))
@@ -1122,11 +1125,7 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                 } else {
                     None
                 };
-                if let Some(entry) = existing {
-                    Wrote::Kept(entry, value)
-                } else {
-                    Wrote::Full(witness, value)
-                }
+                if let Some(entry) = existing { Wrote::Kept(entry, value) } else { Wrote::Full(witness, value) }
             } else {
                 let (cell, existing) = match shard.current() {
                     Some(table) => {
@@ -1200,7 +1199,13 @@ fn lock<K, V, A: Allocator, L: ShardLock>(shard: &Shard<K, V, A, L>) -> L::Guard
 }
 
 /// Under the lock: rebuild for an absent key and return its empty slot.
-fn room<'s, K: Send + Sync + 'static, V: Send + Sync + 'static, A: Allocator + Clone + Send + Sync + 'static, L: ShardLock>(
+fn room<
+    's,
+    K: Send + Sync + 'static,
+    V: Send + Sync + 'static,
+    A: Allocator + Clone + Send + Sync + 'static,
+    L: ShardLock,
+>(
     shard: &'s Shard<K, V, A, L>,
     writer: &mut Writer,
     alloc: &A,
@@ -1210,7 +1215,8 @@ fn room<'s, K: Send + Sync + 'static, V: Send + Sync + 'static, A: Allocator + C
     // SAFETY: the current table, under the lock: only this writer can retire it.
     let table = (!current.is_null()).then(|| unsafe { &*current });
     let len = shard.len.0.load(Ordering::Relaxed);
-    let slots = len.checked_add(1)
+    let slots = len
+        .checked_add(1)
         .and_then(|n| n.checked_mul(2))
         .and_then(usize::checked_next_power_of_two)
         .unwrap_or_else(|| capacity_overflow(len, 1))
@@ -1250,13 +1256,19 @@ fn room<'s, K: Send + Sync + 'static, V: Send + Sync + 'static, A: Allocator + C
         shard.writer_line.0.held.fetch_add(1, Ordering::Relaxed);
     }
     let table = shard.current().unwrap_or_else(|| capacity_overflow(len, 1));
-    table.probe(incoming)
+    table
+        .probe(incoming)
         .find(|cell| cell.load(Ordering::Relaxed).is_null())
         .unwrap_or_else(|| capacity_overflow(len, 1))
 }
 
 /// Under the lock, reserve retirement storage before unlinking a live entry.
-fn retire_entry<K: Send + Sync + 'static, V: Send + Sync + 'static, A: Allocator + Clone + Send + Sync + 'static, L: ShardLock>(
+fn retire_entry<
+    K: Send + Sync + 'static,
+    V: Send + Sync + 'static,
+    A: Allocator + Clone + Send + Sync + 'static,
+    L: ShardLock,
+>(
     shard: &Shard<K, V, A, L>,
     writer: &mut Writer,
     unlink: impl FnOnce() -> *mut Entry<K, V>,
@@ -1281,7 +1293,11 @@ fn retire_entry<K: Send + Sync + 'static, V: Send + Sync + 'static, A: Allocator
 
 /// Under the lock: what passed its grace by `horizon`, taken out to be dropped once the lock is
 /// let go.
-fn collect<K, V, A: Allocator, L: ShardLock>(shard: &Shard<K, V, A, L>, writer: &mut Writer, horizon: Horizon) -> blaze_reclaim::Passed {
+fn collect<K, V, A: Allocator, L: ShardLock>(
+    shard: &Shard<K, V, A, L>,
+    writer: &mut Writer,
+    horizon: Horizon,
+) -> blaze_reclaim::Passed {
     let passed = writer.limbo.collect_passed(horizon);
     // A pinned clear cannot collect its own table. Keep charging its entries so
     // the next writer retries even when the table is the only limbo item.
@@ -1314,12 +1330,7 @@ pub struct SetOpts<S, A> {
 impl<K, S, A: Allocator + Clone, L: ShardLock> Set<K, S, A, L> {
     /// The empty set `opts` describe, as [`Map::new`].
     pub fn new(opts: SetOpts<S, A>) -> Set<K, S, A, L> {
-        Set(Map::new(MapOpts {
-            name: opts.name,
-            hasher: opts.hasher,
-            alloc: opts.alloc,
-            capacity: opts.capacity,
-        }))
+        Set(Map::new(MapOpts { name: opts.name, hasher: opts.hasher, alloc: opts.alloc, capacity: opts.capacity }))
     }
 }
 
@@ -1430,10 +1441,7 @@ impl<K, S, A: Allocator + Clone, L: ShardLock> PinnedSet<'_, K, S, A, L> {
     }
 
     /// [`PinnedSet::get`] of each of `keys`, as [`Pinned::get_many`] batches them.
-    pub fn get_many<Q: ?Sized + Equivalent<K>, const N: usize>(
-        &self,
-        keys: [&Q; N],
-    ) -> [Option<&K>; N]
+    pub fn get_many<Q: ?Sized + Equivalent<K>, const N: usize>(&self, keys: [&Q; N]) -> [Option<&K>; N]
     where
         S: KeyHash<Q>,
     {
@@ -1522,18 +1530,10 @@ mod cap_tests {
     #[test]
     fn fast_cap_check_and_approx_len_track_inserts_removes_retain_and_clear() {
         let alloc = blaze_own::testing::heap().shared();
-        let map: Map<u64, u64, FixedState, SharedAlloc<'static>, TestLock> = Map::new(MapOpts {
-            name: "test.fast_cap",
-            hasher: FixedState,
-            alloc,
-            capacity: None,
-        });
-        let set: Set<u64, FixedState, SharedAlloc<'static>, TestLock> = Set::new(SetOpts {
-            name: "test.fast_cap_set",
-            hasher: FixedState,
-            alloc,
-            capacity: None,
-        });
+        let map: Map<u64, u64, FixedState, SharedAlloc<'static>, TestLock> =
+            Map::new(MapOpts { name: "test.fast_cap", hasher: FixedState, alloc, capacity: None });
+        let set: Set<u64, FixedState, SharedAlloc<'static>, TestLock> =
+            Set::new(SetOpts { name: "test.fast_cap_set", hasher: FixedState, alloc, capacity: None });
         let pin = map.pin();
         let set_pin = set.pin();
 
@@ -1556,10 +1556,7 @@ mod cap_tests {
             "approx_len {approx} drifted from exact {} past {max_drift}",
             pin.len()
         );
-        assert!(
-            set_pin.approx_len().abs_diff(set_pin.len()) <= max_drift,
-            "set approx_len drifted past {max_drift}"
-        );
+        assert!(set_pin.approx_len().abs_diff(set_pin.len()) <= max_drift, "set approx_len drifted past {max_drift}");
 
         // Average per shard is 16384 / 256 = 64 entries: cap 8192 (32/shard) should exceed,
         // cap 1_048_576 (4096/shard) must not exceed.
@@ -1592,24 +1589,16 @@ mod cap_tests {
         let alloc = blaze_own::testing::heap().shared();
 
         // Zero cap refuses every insert.
-        let zero: Map<u64, u64, FixedState, SharedAlloc<'static>, TestLock> = Map::new(MapOpts {
-            name: "test.cap_zero",
-            hasher: FixedState,
-            alloc,
-            capacity: None,
-        });
+        let zero: Map<u64, u64, FixedState, SharedAlloc<'static>, TestLock> =
+            Map::new(MapOpts { name: "test.cap_zero", hasher: FixedState, alloc, capacity: None });
         let zero_pin = zero.pin();
         assert!(zero_pin.is_at_cap(&0u64, 0));
         assert!(matches!(zero_pin.insert_if_under_cap(1, 10, 0), Err(InsertCapped::Full(10))));
         assert!(zero_pin.is_empty());
 
         // Small cap (< SHARDS): exact total cap + Occupied on duplicate even when full.
-        let small: Map<u64, u64, FixedState, SharedAlloc<'static>, TestLock> = Map::new(MapOpts {
-            name: "test.cap_small",
-            hasher: FixedState,
-            alloc,
-            capacity: None,
-        });
+        let small: Map<u64, u64, FixedState, SharedAlloc<'static>, TestLock> =
+            Map::new(MapOpts { name: "test.cap_small", hasher: FixedState, alloc, capacity: None });
         let small_pin = small.pin();
         for k in 0u64..64 {
             assert!(!small_pin.is_at_cap(&k, 64));
@@ -1630,12 +1619,8 @@ mod cap_tests {
         }
 
         // Sharded cap (>= SHARDS, 2 per shard): enforces <= 512 total across all 256 shards.
-        let sharded: Map<u64, u64, FixedState, SharedAlloc<'static>, TestLock> = Map::new(MapOpts {
-            name: "test.cap_sharded",
-            hasher: FixedState,
-            alloc,
-            capacity: None,
-        });
+        let sharded: Map<u64, u64, FixedState, SharedAlloc<'static>, TestLock> =
+            Map::new(MapOpts { name: "test.cap_sharded", hasher: FixedState, alloc, capacity: None });
         let sharded_pin = sharded.pin();
         let mut inserted = 0usize;
         let mut full = 0usize;

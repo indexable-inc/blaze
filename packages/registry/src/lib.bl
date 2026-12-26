@@ -33,7 +33,7 @@ impl<T: Sync + 'static> Registry<T> {
 
     #[doc(hidden)]
     pub fn link(&'static self, entry: &'static Entry<T>) {
-        use core::sync::atomic::Ordering::{Acquire, AcqRel, Relaxed};
+        use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
         // A repeated initializer must never create a cycle.
         if entry.linked.swap(true, Relaxed) {
             return;

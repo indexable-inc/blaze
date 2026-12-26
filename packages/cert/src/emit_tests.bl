@@ -33,13 +33,20 @@ fn recording() -> Derivations<'static> {
 fn record(fx: &mut Fx<Derivations<'static>>, pred: Pred) -> Answer {
     let goal = blaze_solve::assembly::Goal { env: fx.env, pred, bound: 0 };
     let snap = fx.tys.snapshot();
-    let answer = fx.solver.evaluate_from_quiet(&mut fx.tys, &mut Stopping(&fx.world), TypingMode::Analysis, goal).expect("solve");
+    let answer = fx
+        .solver
+        .evaluate_from_quiet(&mut fx.tys, &mut Stopping(&fx.world), TypingMode::Analysis, goal)
+        .expect("solve");
     fx.tys.rollback_to(snap);
     answer
 }
 
 /// Goal `i` of `fx` solved (`yes`), then its certificate.
-fn certify(fx: &mut Fx<Derivations<'static>>, em: &mut Emitter<'static>, i: usize) -> Result<Guarded<'static, CapVec<u8>>, NotCertifiable> {
+fn certify(
+    fx: &mut Fx<Derivations<'static>>,
+    em: &mut Emitter<'static>,
+    i: usize,
+) -> Result<Guarded<'static, CapVec<u8>>, NotCertifiable> {
     let a = fx.solve(i);
     assert_eq!(a, Answer::Yes, "goal {i} (line {})", fx.case.goals[i].line);
     let pred = fx.goal(i);
@@ -194,8 +201,8 @@ goal closure#0<fn, fn((u8,)) -> u8, ()>: Fn<(u8,)> => yes
 
 /// Every fixture whose root is certifiable.
 const CERTIFIABLE: &[&str] = &[
-    CHAIN, CHAIN_REORDERED, PARAM_ENV, NESTED_IMPLS, TUPLE, SIZED_TUPLE, AUTO, NODE, PROJECTION, OBJECT,
-    BORROWS, HANDLES, PHANTOM, OPAQUE,
+    CHAIN, CHAIN_REORDERED, PARAM_ENV, NESTED_IMPLS, TUPLE, SIZED_TUPLE, AUTO, NODE, PROJECTION, OBJECT, BORROWS,
+    HANDLES, PHANTOM, OPAQUE,
 ];
 
 #[test]
@@ -278,7 +285,9 @@ fn auto_choice_questions_survive_rechecking() {
         assert_eq!(answer, Answer::Yes);
         let view = View::read(b.as_slice()).unwrap_or_else(|e| panic!("{e}"));
         let mut checker = Checker::new_in(alloc());
-        let checked = checker.check(view, &mut fx.tys, &fx.world, fx.solver.env_clauses(fx.env)).unwrap_or_else(|e| panic!("{e}"));
+        let checked = checker
+            .check(view, &mut fx.tys, &fx.world, fx.solver.env_clauses(fx.env))
+            .unwrap_or_else(|e| panic!("{e}"));
         let qs = with alloc = alloc() {
             Questions::from_solve(reads.as_slice(), &checked).unwrap_or_else(|e| panic!("{e}"))
         };
@@ -438,7 +447,9 @@ fn output_allocation_failure_rolls_back_bindings() {
     let (buf, output_alloc) = out.parts_mut();
     let fx = &mut check.fx;
     with alloc = output_alloc {
-        check.em.emit(&mut fx.solver, &mut fx.tys, &fx.world, TypingMode::Analysis, fx.env, pred, buf)
+        check
+            .em
+            .emit(&mut fx.solver, &mut fx.tys, &fx.world, TypingMode::Analysis, fx.env, pred, buf)
             .unwrap_or_else(|e| panic!("{e:?}"));
     }
 }

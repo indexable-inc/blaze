@@ -75,7 +75,9 @@ pub const fn refused_run(log_slots: u32) -> usize {
     let slots = u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]);
     let run = ((slots + 43) * 3589 + 999) / 1000;
     #[cfg(target_pointer_width = "64")]
-    { usize::from_ne_bytes(run.to_ne_bytes()) }
+    {
+        usize::from_ne_bytes(run.to_ne_bytes())
+    }
     #[cfg(target_pointer_width = "32")]
     {
         let [lo, b, c, hi, 0, 0, 0, 0] = run.to_le_bytes() else { return usize::MAX };

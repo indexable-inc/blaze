@@ -47,16 +47,16 @@ pub type PlaceError {
     /// Starts with `/` or a Windows drive prefix, including drive-relative paths.
     Absolute |
     /// A `..` component at `at`: it would leave its root.
-    Parent( at: u32 ) |
+    Parent(at: u32) |
     /// A `.` or empty component at `at` (`a/./b`, `a//b`, a trailing `/`): two spellings of one
     /// path would be two keys.
-    NotCanonical( at: u32 ) |
+    NotCanonical(at: u32) |
     /// A `\` (a second separator on some hosts) or a NUL at `at`.
-    Byte( at: u32 ) |
+    Byte(at: u32) |
     /// Longer than [`RelPath::MOST`].
     TooLong |
     /// A byte offset cannot be represented in a path diagnostic.
-    OffsetOverflow( at: usize, error: core::num::TryFromIntError )
+    OffsetOverflow(at: usize, error: core::num::TryFromIntError)
 }
 
 impl<'t> RelPath<'t> {
@@ -71,9 +71,7 @@ impl<'t> RelPath<'t> {
             return Err(PlaceError::TooLong);
         }
         // Joining a drive-relative path (even C:foo) can replace the selected root.
-        if text.starts_with('/')
-            || matches!(text.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
-        {
+        if text.starts_with('/') || matches!(text.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) {
             return Err(PlaceError::Absolute);
         }
         let position = |at: usize| u32::try_from(at).map_err(|error| PlaceError::OffsetOverflow { at, error });
@@ -104,26 +102,23 @@ impl<'t> RelPath<'t> {
 
 /// A header's place: its root and its path under it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub type Place<'t>(
-    pub root: Root,
-    pub path: RelPath<'t>,
-)
+pub type Place<'t>(pub root: Root, pub path: RelPath<'t>)
 
 /// A folder headers are searched in: a root, and a path under it (`None`: the root itself).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub type Dir<'t>(
-    pub root: Root,
-    pub path: Option<RelPath<'t>>,
-)
+pub type Dir<'t>(pub root: Root, pub path: Option<RelPath<'t>>)
 
 impl<'t> Dir<'t> {
     /// Compare a read reply with the exact joined name without allocating.
     pub fn contains(move self, move name: RelPath<'_>, move place: Place<'_>) -> bool {
-        self.root == place.root && match self.path {
-            None => place.path == name,
-            Some(dir) => place.path.as_str().strip_prefix(dir.as_str())
-                .and_then(|suffix| suffix.strip_prefix('/')) == Some(name.as_str()),
-        }
+        self.root == place.root
+            && match self.path {
+                None => place.path == name,
+                Some(dir) => {
+                    place.path.as_str().strip_prefix(dir.as_str()).and_then(|suffix| suffix.strip_prefix('/'))
+                        == Some(name.as_str())
+                }
+            }
     }
 
     /// The path of `name` (an `#include`'s text, itself a [`RelPath`]) in this folder, written

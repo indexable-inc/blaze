@@ -45,12 +45,7 @@ pub enum CacheFreshness {
 /// Evaluate cache freshness from explicit timestamps (zero ambient clock access).
 #[inline]
 #[must_use]
-pub const fn freshness(
-    fetched_at_secs: u64,
-    ttl_secs: u64,
-    now_secs: u64,
-    stale_grace_secs: u64,
-) -> CacheFreshness {
+pub const fn freshness(fetched_at_secs: u64, ttl_secs: u64, now_secs: u64, stale_grace_secs: u64) -> CacheFreshness {
     let age = now_secs.saturating_sub(fetched_at_secs);
     if age < ttl_secs {
         CacheFreshness::Fresh
@@ -139,15 +134,9 @@ impl fmt::Display for CacheCodecError {
             CacheCodecError::BadMagic => {
                 write!(f, "cli::cache: invalid cache header magic (expected {CACHE_MAGIC})")
             }
-            CacheCodecError::BadHeader => {
-                f.write_str("cli::cache: malformed cache header line")
-            }
-            CacheCodecError::BadTimestamp => {
-                f.write_str("cli::cache: invalid fetched_at timestamp in header")
-            }
-            CacheCodecError::BadTtl => {
-                f.write_str("cli::cache: invalid ttl_secs value in header")
-            }
+            CacheCodecError::BadHeader => f.write_str("cli::cache: malformed cache header line"),
+            CacheCodecError::BadTimestamp => f.write_str("cli::cache: invalid fetched_at timestamp in header"),
+            CacheCodecError::BadTtl => f.write_str("cli::cache: invalid ttl_secs value in header"),
             CacheCodecError::BadEscape { line } => {
                 write!(f, "cli::cache: invalid escape sequence on line {line}")
             }
@@ -179,13 +168,8 @@ fn escape_field_into<W: fmt::Write>(text: &str, out: &mut W) -> fmt::Result {
     Ok(())
 }
 
-fn unescape_field_in<A: Allocator + Copy>(
-    encoded: &str,
-    line: usize,
-    alloc: A,
-) -> Result<String<A>, CacheCodecError> {
-    let mut out = String::try_with_capacity_in(encoded.len(), alloc)
-        .map_err(CacheCodecError::Alloc)?;
+fn unescape_field_in<A: Allocator + Copy>(encoded: &str, line: usize, alloc: A) -> Result<String<A>, CacheCodecError> {
+    let mut out = String::try_with_capacity_in(encoded.len(), alloc).map_err(CacheCodecError::Alloc)?;
     let mut chars = encoded.chars();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
@@ -215,11 +199,7 @@ pub fn encode_cache_entry_in<A: Allocator + Copy>(
     let mut buf = String::new_in(alloc);
     let mut writer = TryStringWriter { buf: &mut buf, err: None };
     let res = (|| -> fmt::Result {
-        write!(
-            writer,
-            "{CACHE_MAGIC}\t{}\t{}\t",
-            entry.fetched_at_secs, entry.ttl_secs
-        )?;
+        write!(writer, "{CACHE_MAGIC}\t{}\t{}\t", entry.fetched_at_secs, entry.ttl_secs)?;
         escape_field_into(entry.key.as_str(), &mut writer)?;
         writer.write_char('\n')?;
 
@@ -287,8 +267,7 @@ pub fn decode_cache_entry_in<A: Allocator + Copy>(
         return Err(CacheCodecError::BadHeader);
     }
 
-    let fetched_at_secs =
-        fetched_str.parse::<u64>().map_err(|_| CacheCodecError::BadTimestamp)?;
+    let fetched_at_secs = fetched_str.parse::<u64>().map_err(|_| CacheCodecError::BadTimestamp)?;
     let ttl_secs = ttl_str.parse::<u64>().map_err(|_| CacheCodecError::BadTtl)?;
     let key = unescape_field_in(key_enc, 1, alloc)?;
 
@@ -320,9 +299,7 @@ pub fn decode_cache_entry_in<A: Allocator + Copy>(
             Some(g) => Some(unescape_field_in(g, line_no, alloc)?),
             None => None,
         };
-        candidates
-            .try_push(Candidate { value, description, group })
-            .map_err(|r| CacheCodecError::Alloc(r.why))?;
+        candidates.try_push(Candidate { value, description, group }).map_err(|r| CacheCodecError::Alloc(r.why))?;
     }
 
     Ok(CompletionCacheEntry { key, fetched_at_secs, ttl_secs, candidates })
@@ -333,11 +310,7 @@ pub fn decode_cache_entry_in<A: Allocator + Copy>(
 /// Arbitrary queries (such as `"BurntSushi/ripgrep"` or `"../../etc/passwd"`) are hashed with
 /// BLAKE3 (`blaze_digest::Blake3`) and `kind` is sanitized to ASCII `[A-Za-z0-9_-]`, ensuring
 /// the output is always a single safe filename with no `/`, `\`, or `..` components.
-pub fn cache_filename_in<A: Allocator + Copy>(
-    kind: &str,
-    query: &str,
-    alloc: A,
-) -> Result<String<A>, AllocFailure> {
+pub fn cache_filename_in<A: Allocator + Copy>(kind: &str, query: &str, alloc: A) -> Result<String<A>, AllocFailure> {
     let mut hasher = blaze_digest::Blake3::new();
     hasher.update(b"blaze-completion-cache-v2\0");
     hasher.update(&u64::try_from(kind.len()).unwrap_or(u64::MAX).to_le_bytes());
@@ -381,8 +354,8 @@ mod tests {
     use blaze_sim::{Config, check};
 
     use super::{
-        CACHE_MAGIC, CacheCodecError, CacheFreshness, CompletionCacheEntry, MAX_CACHE_CANDIDATES,
-        cache_filename_in, decode_cache_entry_in, encode_cache_entry_in, freshness,
+        CACHE_MAGIC, CacheCodecError, CacheFreshness, CompletionCacheEntry, MAX_CACHE_CANDIDATES, cache_filename_in,
+        decode_cache_entry_in, encode_cache_entry_in, freshness,
     };
     use crate::complete::Candidate;
 
@@ -434,26 +407,11 @@ mod tests {
     fn decoder_refuses_corrupt_and_over_limit_inputs() {
         let h = heap();
         assert_eq!(decode_cache_entry_in("", h.alloc()), Err(CacheCodecError::EmptyInput));
-        assert_eq!(
-            decode_cache_entry_in("BADMAGIC\t1\t2\tk\n", h.alloc()),
-            Err(CacheCodecError::BadMagic)
-        );
-        assert_eq!(
-            decode_cache_entry_in("BLZCOMP1\t1\t2\n", h.alloc()),
-            Err(CacheCodecError::BadHeader)
-        );
-        assert_eq!(
-            decode_cache_entry_in("BLZCOMP1\t1\t2\tk\textra\n", h.alloc()),
-            Err(CacheCodecError::BadHeader)
-        );
-        assert_eq!(
-            decode_cache_entry_in("BLZCOMP1\tnan\t2\tk\n", h.alloc()),
-            Err(CacheCodecError::BadTimestamp)
-        );
-        assert_eq!(
-            decode_cache_entry_in("BLZCOMP1\t1\tnan\tk\n", h.alloc()),
-            Err(CacheCodecError::BadTtl)
-        );
+        assert_eq!(decode_cache_entry_in("BADMAGIC\t1\t2\tk\n", h.alloc()), Err(CacheCodecError::BadMagic));
+        assert_eq!(decode_cache_entry_in("BLZCOMP1\t1\t2\n", h.alloc()), Err(CacheCodecError::BadHeader));
+        assert_eq!(decode_cache_entry_in("BLZCOMP1\t1\t2\tk\textra\n", h.alloc()), Err(CacheCodecError::BadHeader));
+        assert_eq!(decode_cache_entry_in("BLZCOMP1\tnan\t2\tk\n", h.alloc()), Err(CacheCodecError::BadTimestamp));
+        assert_eq!(decode_cache_entry_in("BLZCOMP1\t1\tnan\tk\n", h.alloc()), Err(CacheCodecError::BadTtl));
         assert_eq!(
             decode_cache_entry_in("BLZCOMP1\t1\t2\tbad\\x\n", h.alloc()),
             Err(CacheCodecError::BadEscape { line: 1 })

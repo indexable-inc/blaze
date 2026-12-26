@@ -1,23 +1,20 @@
 // Follows `compiler/rustc_ast/src/token.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-use std::borrow::Cow;
 use core::fmt;
+use std::borrow::Cow;
 
 use crate::ast::{self, ErrorGuaranteed};
 use crate::span::edition::Edition;
 use crate::span::{self as sp, DUMMY_SP, Span, Symbol, kw, sym};
-pub use LitKind::{
-    Bool, Byte, ByteStr, ByteStrRaw, CStr, CStrRaw, Char, Err, Float, Integer, Str, StrRaw,
-};
+pub use LitKind::{Bool, Byte, ByteStr, ByteStrRaw, CStr, CStrRaw, Char, Err, Float, Integer, Str, StrRaw};
 pub use NtExprKind::{Expr, Expr2021};
 pub use NtPatKind::{PatParam, PatWithOr};
 pub use TokenKind::{
-    And, AndAnd, AndEq, At, Bang, Caret, CaretEq, CloseBrace, CloseBracket, CloseInvisible,
-    CloseParen, Colon, Comma, DocComment, Dollar, Dot, DotDot, DotDotDot, DotDotEq, Eof, Eq, EqEq,
-    FatArrow, Ge, Gt, Ident, LArrow, Le, Lifetime, Literal, Lt, Minus, MinusEq, Ne, NtIdent,
-    NtLifetime, OpenBrace, OpenBracket, OpenInvisible, OpenParen, Or, OrEq, OrOr, PathSep, Percent,
-    PercentEq, Plus, PlusEq, Pound, Question, RArrow, Semi, Shl, ShlEq, Shr, ShrEq, SingleQuote,
-    Slash, SlashEq, Star, StarEq, Tilde,
+    And, AndAnd, AndEq, At, Bang, Caret, CaretEq, CloseBrace, CloseBracket, CloseInvisible, CloseParen, Colon, Comma,
+    DocComment, Dollar, Dot, DotDot, DotDotDot, DotDotEq, Eof, Eq, EqEq, FatArrow, Ge, Gt, Ident, LArrow, Le, Lifetime,
+    Literal, Lt, Minus, MinusEq, Ne, NtIdent, NtLifetime, OpenBrace, OpenBracket, OpenInvisible, OpenParen, Or, OrEq,
+    OrOr, PathSep, Percent, PercentEq, Plus, PlusEq, Pound, Question, RArrow, Semi, Shl, ShlEq, Shr, ShrEq,
+    SingleQuote, Slash, SlashEq, Star, StarEq, Tilde,
 };
 
 /// Represents the kind of doc comment it is, ie `///` or `#[doc = ""]`.
@@ -86,9 +83,7 @@ pub enum MetaVarKind {
         // This field is needed for `Token::can_begin_string_literal`.
         can_begin_string_literal: bool,
     },
-    Ty {
-        is_path: bool,
-    },
+    Ty { is_path: bool },
     Ident,
     Lifetime,
     Literal,
@@ -110,14 +105,8 @@ impl fmt::Display for MetaVarKind {
             MetaVarKind::Stmt => sym::stmt,
             MetaVarKind::Pat(PatParam { inferred: true } | PatWithOr) => sym::pat,
             MetaVarKind::Pat(PatParam { inferred: false }) => sym::pat_param,
-            MetaVarKind::Expr {
-                kind: Expr2021 { inferred: true } | Expr,
-                ..
-            } => sym::expr,
-            MetaVarKind::Expr {
-                kind: Expr2021 { inferred: false },
-                ..
-            } => sym::expr_2021,
+            MetaVarKind::Expr { kind: Expr2021 { inferred: true } | Expr, .. } => sym::expr,
+            MetaVarKind::Expr { kind: Expr2021 { inferred: false }, .. } => sym::expr_2021,
             MetaVarKind::Ty { .. } => sym::ty,
             MetaVarKind::Ident => sym::ident,
             MetaVarKind::Lifetime => sym::lifetime,
@@ -250,19 +239,14 @@ pub struct Lit {
 
 impl Lit {
     pub fn new(kind: LitKind, symbol: Symbol, suffix: Option<Symbol>) -> Lit {
-        Lit {
-            kind,
-            symbol,
-            suffix,
-        }
+        Lit { kind, symbol, suffix }
     }
 
     /// Returns `true` if this is semantically a float literal. This includes
     /// ones like `1f32` that have an `Integer` kind but a float suffix.
     pub fn is_semantic_float(&self) -> bool {
         self.kind == LitKind::Float
-            || (self.kind == LitKind::Integer
-                && self.suffix.is_some_and(|s| s == sym::f32 || s == sym::f64))
+            || (self.kind == LitKind::Integer && self.suffix.is_some_and(|s| s == sym::f32 || s == sym::f64))
     }
 
     /// Keep this in sync with `Token::can_begin_literal_maybe_minus` and
@@ -272,29 +256,18 @@ impl Lit {
         if let Literal(lit) = token.kind {
             return Some(lit);
         }
-        token.non_raw_ident().filter(|id| id.name.is_bool_lit()).map(|id| {
-            Lit::new(LitKind::Bool, id.name, None)
-        })
+        token.non_raw_ident().filter(|id| id.name.is_bool_lit()).map(|id| Lit::new(LitKind::Bool, id.name, None))
     }
 }
 
-pub(super) fn write_raw_string(
-    f: &mut fmt::Formatter<'_>,
-    prefix: &str,
-    hashes: u8,
-    text: &str,
-) -> fmt::Result {
+pub(super) fn write_raw_string(f: &mut fmt::Formatter<'_>, prefix: &str, hashes: u8, text: &str) -> fmt::Result {
     let delim = "#".repeat(usize::from(hashes));
     write!(f, "{prefix}r{delim}\"{text}\"{delim}")
 }
 
 impl fmt::Display for Lit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Lit {
-            kind,
-            symbol,
-            suffix,
-        } = *self;
+        let Lit { kind, symbol, suffix } = *self;
         match kind {
             Byte => write!(f, "b'{symbol}'")?,
             Char => write!(f, "'{symbol}'")?,
@@ -385,17 +358,7 @@ fn ident_can_begin_type(name: Symbol, span: Span, kind: IdentKind) -> bool {
 
     !ident_token.is_reserved_ident()
         || ident_token.is_path_segment_keyword()
-        || [
-            kw::Underscore,
-            kw::For,
-            kw::Impl,
-            kw::Fn,
-            kw::Unsafe,
-            kw::Extern,
-            kw::Typeof,
-            kw::Dyn,
-        ]
-        .contains(&name)
+        || [kw::Underscore, kw::For, kw::Impl, kw::Fn, kw::Unsafe, kw::Extern, kw::Typeof, kw::Dyn].contains(&name)
 }
 
 #[derive(PartialEq, Eq, Hash, Debug, Copy, Clone)]
@@ -596,15 +559,13 @@ const OPERATOR_SPLITS: &[(TokenKind, u32, TokenKind, TokenKind)] = &[
 
 impl TokenKind {
     fn split_operator(&self, n: u32) -> Option<(TokenKind, TokenKind)> {
-        OPERATOR_SPLITS.iter().find_map(|(op, width, left, right)| {
-            (*width == n && op == self).then_some((*left, *right))
-        })
+        OPERATOR_SPLITS
+            .iter()
+            .find_map(|(op, width, left, right)| (*width == n && op == self).then_some((*left, *right)))
     }
 
     fn glue_operator(&self, joint: &TokenKind) -> Option<TokenKind> {
-        OPERATOR_SPLITS.iter().find_map(|(op, _, left, right)| {
-            (left == self && right == joint).then_some(*op)
-        })
+        OPERATOR_SPLITS.iter().find_map(|(op, _, left, right)| (left == self && right == joint).then_some(*op))
     }
 }
 
@@ -665,11 +626,7 @@ impl Token {
     /// This creates a raw identifier if necessary.
     /// It will never create a forced keyword.
     pub fn from_ast_ident(ident: sp::Ident) -> Self {
-        let kind = if ident.is_raw_guess() {
-            IdentKind::Raw
-        } else {
-            IdentKind::Normal
-        };
+        let kind = if ident.is_raw_guess() { IdentKind::Raw } else { IdentKind::Normal };
         Token::new(Ident(ident.name, kind), ident.span)
     }
 
@@ -679,15 +636,14 @@ impl Token {
 
     pub fn is_punct(&self) -> bool {
         match self.kind {
-            Eq | Lt | Le | EqEq | Ne | Ge | Gt | AndAnd | OrOr | Bang | Tilde | Plus | Minus
-            | Star | Slash | Percent | Caret | And | Or | Shl | Shr | PlusEq | MinusEq | StarEq
-            | SlashEq | PercentEq | CaretEq | AndEq | OrEq | ShlEq | ShrEq | At | Dot | DotDot
-            | DotDotDot | DotDotEq | Comma | Semi | Colon | PathSep | RArrow | LArrow
-            | FatArrow | Pound | Dollar | Question | SingleQuote => true,
+            Eq | Lt | Le | EqEq | Ne | Ge | Gt | AndAnd | OrOr | Bang | Tilde | Plus | Minus | Star | Slash
+            | Percent | Caret | And | Or | Shl | Shr | PlusEq | MinusEq | StarEq | SlashEq | PercentEq | CaretEq
+            | AndEq | OrEq | ShlEq | ShrEq | At | Dot | DotDot | DotDotDot | DotDotEq | Comma | Semi | Colon
+            | PathSep | RArrow | LArrow | FatArrow | Pound | Dollar | Question | SingleQuote => true,
 
-            OpenParen | CloseParen | OpenBrace | CloseBrace | OpenBracket | CloseBracket
-            | OpenInvisible(_) | CloseInvisible(_) | Literal(..) | DocComment(..) | Ident(..)
-            | NtIdent(..) | Lifetime(..) | NtLifetime(..) | Eof => false,
+            OpenParen | CloseParen | OpenBrace | CloseBrace | OpenBracket | CloseBracket | OpenInvisible(_)
+            | CloseInvisible(_) | Literal(..) | DocComment(..) | Ident(..) | NtIdent(..) | Lifetime(..)
+            | NtLifetime(..) | Eof => false,
         }
     }
 
@@ -798,9 +754,12 @@ impl Token {
     pub fn can_begin_const_arg(&self) -> bool {
         matches!(
             self.kind,
-            OpenBrace | Literal(..) | Minus | OpenInvisible(InvisibleOrigin::MetaVar(
-                MetaVarKind::Expr { .. } | MetaVarKind::Block | MetaVarKind::Literal,
-            ))
+            OpenBrace
+                | Literal(..)
+                | Minus
+                | OpenInvisible(InvisibleOrigin::MetaVar(
+                    MetaVarKind::Expr { .. } | MetaVarKind::Block | MetaVarKind::Literal,
+                ))
         ) || matches!(self.kind, Ident(name, IdentKind::Normal | IdentKind::ForcedKeyword) if name.is_bool_lit())
     }
 
@@ -843,18 +802,21 @@ impl Token {
     pub fn can_begin_literal_maybe_minus(&self) -> bool {
         matches!(
             self.uninterpolate().kind,
-            Literal(..) | Minus | OpenInvisible(InvisibleOrigin::MetaVar(
-                MetaVarKind::Literal | MetaVarKind::Expr { can_begin_literal_maybe_minus: true, .. },
-            ))
+            Literal(..)
+                | Minus
+                | OpenInvisible(InvisibleOrigin::MetaVar(
+                    MetaVarKind::Literal | MetaVarKind::Expr { can_begin_literal_maybe_minus: true, .. },
+                ))
         ) || self.is_bool_lit()
     }
 
     pub fn can_begin_string_literal(&self) -> bool {
         matches!(
             self.uninterpolate().kind,
-            Literal(..) | OpenInvisible(InvisibleOrigin::MetaVar(
-                MetaVarKind::Literal | MetaVarKind::Expr { can_begin_string_literal: true, .. },
-            ))
+            Literal(..)
+                | OpenInvisible(InvisibleOrigin::MetaVar(
+                    MetaVarKind::Literal | MetaVarKind::Expr { can_begin_string_literal: true, .. },
+                ))
         )
     }
 
@@ -919,12 +881,7 @@ impl Token {
     pub fn is_metavar_expr(&self) -> bool {
         matches!(
             self.is_metavar_seq(),
-            Some(
-                MetaVarKind::Expr { .. }
-                    | MetaVarKind::Literal
-                    | MetaVarKind::Path
-                    | MetaVarKind::Block
-            )
+            Some(MetaVarKind::Expr { .. } | MetaVarKind::Literal | MetaVarKind::Path | MetaVarKind::Block)
         )
     }
 
@@ -956,8 +913,7 @@ impl Token {
     }
 
     pub fn is_path_segment_keyword(&self) -> bool {
-        self.non_raw_ident()
-            .is_some_and(sp::Ident::is_path_segment_keyword)
+        self.non_raw_ident().is_some_and(sp::Ident::is_path_segment_keyword)
     }
 
     /// Returns true for reserved identifiers used internally for elided lifetimes,
@@ -973,14 +929,12 @@ impl Token {
 
     /// Returns `true` if the token is a keyword reserved for possible future use.
     pub fn is_unused_keyword(&self) -> bool {
-        self.non_raw_ident()
-            .is_some_and(sp::Ident::is_unused_keyword)
+        self.non_raw_ident().is_some_and(sp::Ident::is_unused_keyword)
     }
 
     /// Returns `true` if the token is either a special identifier or a keyword.
     pub fn is_reserved_ident(&self) -> bool {
-        self.ident()
-            .is_some_and(|(id, kind)| ident_of_kind_is_reserved(id, kind))
+        self.ident().is_some_and(|(id, kind)| ident_of_kind_is_reserved(id, kind))
     }
 
     pub fn is_non_reserved_ident(&self) -> bool {
@@ -988,9 +942,7 @@ impl Token {
     }
 
     pub fn non_reserved_ident(&self) -> Option<sp::Ident> {
-        self.ident()
-            .filter(|&(id, kind)| !ident_of_kind_is_reserved(id, kind))
-            .map(|(id, _)| id)
+        self.ident().filter(|&(id, kind)| !ident_of_kind_is_reserved(id, kind)).map(|(id, _)| id)
     }
 
     /// If this token is a non-raw identifier, return the identifier in question.
@@ -1007,54 +959,35 @@ impl Token {
     }
 
     pub fn is_numeric_lit(&self) -> bool {
-        matches!(
-            self.kind,
-            Literal(Lit {
-                kind: LitKind::Integer | LitKind::Float,
-                ..
-            })
-        )
+        matches!(self.kind, Literal(Lit { kind: LitKind::Integer | LitKind::Float, .. }))
     }
 
     /// Returns `true` if the token is the integer literal.
     pub fn is_integer_lit(&self) -> bool {
-        matches!(
-            self.kind,
-            Literal(Lit {
-                kind: LitKind::Integer,
-                ..
-            })
-        )
+        matches!(self.kind, Literal(Lit { kind: LitKind::Integer, .. }))
     }
 
     /// Is this an invisible open delimiter at the start of a token sequence
     /// from an expanded metavar?
     pub fn is_metavar_seq(&self) -> Option<MetaVarKind> {
-        if let OpenInvisible(InvisibleOrigin::MetaVar(kind)) = self.kind {
-            Some(kind)
-        } else {
-            None
-        }
+        if let OpenInvisible(InvisibleOrigin::MetaVar(kind)) = self.kind { Some(kind) } else { None }
     }
 
     pub fn glue(&self, joint: &Token) -> Option<Token> {
         let kind = match (&self.kind, &joint.kind) {
             (
-                Eq | Lt | Gt | Bang | Plus | Minus | Star | Slash | Percent | Caret | And | Or
-                | Shl | Shr | Dot | DotDot | Colon,
+                Eq | Lt | Gt | Bang | Plus | Minus | Star | Slash | Percent | Caret | And | Or | Shl | Shr | Dot
+                | DotDot | Colon,
                 right,
             ) => self.kind.glue_operator(right)?,
-            (SingleQuote, Ident(name, kind)) => {
-                Lifetime(Symbol::intern(&format!("'{name}")), *kind)
-            }
+            (SingleQuote, Ident(name, kind)) => Lifetime(Symbol::intern(&format!("'{name}")), *kind),
             (SingleQuote, _) => return None,
 
             (
-                Le | EqEq | Ne | Ge | AndAnd | OrOr | Tilde | PlusEq | MinusEq | StarEq | SlashEq
-                | PercentEq | CaretEq | AndEq | OrEq | ShlEq | ShrEq | At | DotDotDot | DotDotEq
-                | Comma | Semi | PathSep | RArrow | LArrow | FatArrow | Pound | Dollar | Question
-                | OpenParen | CloseParen | OpenBrace | CloseBrace | OpenBracket | CloseBracket
-                | OpenInvisible(_) | CloseInvisible(_) | Literal(..) | Ident(..) | NtIdent(..)
+                Le | EqEq | Ne | Ge | AndAnd | OrOr | Tilde | PlusEq | MinusEq | StarEq | SlashEq | PercentEq | CaretEq
+                | AndEq | OrEq | ShlEq | ShrEq | At | DotDotDot | DotDotEq | Comma | Semi | PathSep | RArrow | LArrow
+                | FatArrow | Pound | Dollar | Question | OpenParen | CloseParen | OpenBrace | CloseBrace | OpenBracket
+                | CloseBracket | OpenInvisible(_) | CloseInvisible(_) | Literal(..) | Ident(..) | NtIdent(..)
                 | Lifetime(..) | NtLifetime(..) | DocComment(..) | Eof,
                 _,
             ) => {
@@ -1124,10 +1057,7 @@ pub enum NonterminalKind {
 impl NonterminalKind {
     /// The `edition` closure is used to get the edition for the given symbol. Doing
     /// `span.edition()` is expensive, so we do it lazily.
-    pub fn from_symbol(
-        symbol: Symbol,
-        edition: impl FnOnce() -> Edition,
-    ) -> Option<NonterminalKind> {
+    pub fn from_symbol(symbol: Symbol, edition: impl FnOnce() -> Edition) -> Option<NonterminalKind> {
         Some(match symbol {
             sym::item => NonterminalKind::Item,
             sym::block => NonterminalKind::Block,

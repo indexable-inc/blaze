@@ -34,7 +34,7 @@ mod prepare;
 
 pub use crate::char_data::{BidiClass, UNICODE_VERSION};
 use crate::data_source::BidiDataSource;
-pub use crate::level::{Level, LTR_LEVEL, RTL_LEVEL};
+pub use crate::level::{LTR_LEVEL, Level, RTL_LEVEL};
 use crate::prepare::LevelRunVec;
 
 use crate::char_data::HardcodedBidiData;
@@ -42,8 +42,8 @@ use alloc::vec::Vec;
 use core::iter::repeat;
 use core::ops::Range;
 
-use crate::format_chars as chars;
 use crate::BidiClass::*;
+use crate::format_chars as chars;
 
 /// Trait that abstracts over a text source for use by the bidi algorithms.
 trait TextSource<'text>: private::Sealed {
@@ -127,13 +127,11 @@ fn compute_initial_info<'a, D: BidiDataSource, T: TextSource<'a> + ?Sized>(
     // The stack contains the starting code unit index for each nested isolate we're inside.
     let mut isolate_stack = Vec::new();
 
-    debug_assert!(
-        if let Some((ref paragraphs, ref flags)) = split_paragraphs {
-            paragraphs.is_empty() && flags.is_empty()
-        } else {
-            true
-        }
-    );
+    debug_assert!(if let Some((ref paragraphs, ref flags)) = split_paragraphs {
+        paragraphs.is_empty() && flags.is_empty()
+    } else {
+        true
+    });
 
     let mut para_start = 0;
     let mut para_level = default_para_level;
@@ -161,10 +159,7 @@ fn compute_initial_info<'a, D: BidiDataSource, T: TextSource<'a> + ?Sized>(
                         // P3. If no character is found in p2, set the paragraph level to zero.
                         level: para_level.unwrap_or(LTR_LEVEL),
                     });
-                    flags.push(ParagraphInfoFlags {
-                        is_pure_ltr,
-                        has_isolate_controls,
-                    });
+                    flags.push(ParagraphInfoFlags { is_pure_ltr, has_isolate_controls });
                     // Reset state for the start of the next paragraph.
                     para_start = para_end;
                     // TODO: Support defaulting to direction of previous paragraph
@@ -223,25 +218,14 @@ fn compute_initial_info<'a, D: BidiDataSource, T: TextSource<'a> + ?Sized>(
 
     if let Some((paragraphs, flags)) = split_paragraphs {
         if para_start < text.len() {
-            paragraphs.push(ParagraphInfo {
-                range: para_start..text.len(),
-                level: para_level.unwrap_or(LTR_LEVEL),
-            });
-            flags.push(ParagraphInfoFlags {
-                is_pure_ltr,
-                has_isolate_controls,
-            });
+            paragraphs.push(ParagraphInfo { range: para_start..text.len(), level: para_level.unwrap_or(LTR_LEVEL) });
+            flags.push(ParagraphInfoFlags { is_pure_ltr, has_isolate_controls });
         }
         debug_assert_eq!(paragraphs.len(), flags.len());
     }
     debug_assert_eq!(original_classes.len(), text.len());
 
-    (
-        original_classes,
-        para_level.unwrap_or(LTR_LEVEL),
-        is_pure_ltr,
-        has_isolate_controls,
-    )
+    (original_classes, para_level.unwrap_or(LTR_LEVEL), is_pure_ltr, has_isolate_controls)
 }
 
 fn compute_bidi_info_for_para<'a, D: BidiDataSource, T: TextSource<'a> + ?Sized>(
@@ -264,14 +248,7 @@ fn compute_bidi_info_for_para<'a, D: BidiDataSource, T: TextSource<'a> + ?Sized>
     let levels = &mut levels[para.range.clone()];
     let mut level_runs = LevelRunVec::new();
 
-    explicit::compute(
-        text,
-        para.level,
-        original_classes,
-        levels,
-        processing_classes,
-        &mut level_runs,
-    );
+    explicit::compute(text, para.level, original_classes, levels, processing_classes, &mut level_runs);
 
     let mut sequences = prepare::IsolatingRunSequenceVec::new();
     prepare::isolating_run_sequences(
@@ -284,14 +261,7 @@ fn compute_bidi_info_for_para<'a, D: BidiDataSource, T: TextSource<'a> + ?Sized>
     );
     for sequence in &sequences {
         implicit::resolve_weak(text, sequence, processing_classes);
-        implicit::resolve_neutral(
-            text,
-            data_source,
-            sequence,
-            levels,
-            original_classes,
-            processing_classes,
-        );
+        implicit::resolve_neutral(text, data_source, sequence, levels, original_classes, processing_classes);
     }
 
     implicit::resolve_levels(processing_classes, levels);

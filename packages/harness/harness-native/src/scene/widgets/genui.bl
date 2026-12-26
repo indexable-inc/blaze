@@ -6,8 +6,8 @@ use crate::scene::tokens::{tok, tok_i32, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Action, Cursor, Hoverable, Pointer, Pressable, Tooltip};
 use harness_native_ui_layout_api::{
-    Align, AlignSelf, AlignmentGuide, Aspect, Background, Flex, FlexAxis, GridColumns, Justify, Opens, Overlay, Padding,
-    ScrollState, Side, Size, SizeKind, Sizing,
+    Align, AlignSelf, AlignmentGuide, Aspect, Background, Flex, FlexAxis, GridColumns, Justify, Opens, Overlay,
+    Padding, ScrollState, Side, Size, SizeKind, Sizing,
 };
 use harness_native_ui_look_api::{Edge, Fill, HoverLook, Inks, Lift, PressLook, Shape, Stroke, TextStyle};
 use harness_native_ui_motion_api::{Animate, FromEdge, Motion, Pose, Transition, TransitionKind};
@@ -81,11 +81,13 @@ fn build_core_and_charts(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Column"))
         .set(Flex { axis: FlexAxis::Column, gap: gen_gap, align: Align::Start, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
-    chat_ui
-        .child("note")
-        .is_a(w.lookup("ui::Line"))
-        .is_a(w.lookup("Faint"))
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, ..TextStyle::default() });
+    chat_ui.child("note").is_a(w.lookup("ui::Line")).is_a(w.lookup("Faint")).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     let code_at = chat_ui.child("code_at").is_a(w.lookup("ui::ZStack")).add(Overlay::id());
     let code_btn = code_at
         .child("code")
@@ -130,24 +132,23 @@ fn build_core_and_charts(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Row, gap: gen_gap, align: Align::Start, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
 
-    w.prefab("hn::GenText")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_chat, line: line_chat, role: 0, bold: 0, ..TextStyle::default() });
+    w.prefab("hn::GenText").is_a(w.lookup("ui::Words")).set(tone_ink).set(TextStyle {
+        size: size_chat,
+        line: line_chat,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     w.prefab("hn::GenMarkdown")
         .is_a(w.lookup("ui::Column"))
         .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
 
-    w.prefab("hn::GenCode")
-        .is_a(w.lookup("hn::ChatCode"))
-        .set(Padding { l: 0.0, r: 0.0, t: 0.0, b: 0.0 });
+    w.prefab("hn::GenCode").is_a(w.lookup("hn::ChatCode")).set(Padding { l: 0.0, r: 0.0, t: 0.0, b: 0.0 });
 
-    let gen_table = w
-        .prefab("hn::GenTable")
-        .is_a(w.lookup("hn::ChatGrid"))
-        .set(Padding { l: 0.0, r: 0.0, t: 0.0, b: 0.0 });
+    let gen_table =
+        w.prefab("hn::GenTable").is_a(w.lookup("hn::ChatGrid")).set(Padding { l: 0.0, r: 0.0, t: 0.0, b: 0.0 });
     gen_table.child("guide").child("line").set(tone_clear);
 
     let gen_badge = w
@@ -159,11 +160,14 @@ fn build_core_and_charts(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Size { w: Sizing::FIT, h: Sizing::FIT })
         .set(Padding { l: 7.0, r: 7.0, t: 1.0, b: 2.0 });
-    gen_badge
-        .child("text")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_caption, line: 15.0, role: 0, bold: 0, weight: weight_label, ..TextStyle::default() });
+    gen_badge.child("text").is_a(w.lookup("ui::Line")).set(tone_ink).set(TextStyle {
+        size: size_caption,
+        line: 15.0,
+        role: 0,
+        bold: 0,
+        weight: weight_label,
+        ..TextStyle::default()
+    });
 
     let badge_tone = w.prefab("hn::GenBadgeTone");
     badge_tone.child("accent").set(tone_wash);
@@ -177,21 +181,28 @@ fn build_core_and_charts(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Column, gap: 1.0, align: Align::Start, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::FIT, h: Sizing::FIT })
         .set(Padding { l: 0.0, r: 12.0, t: 0.0, b: 0.0 });
-    gen_stat
-        .child("label")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, weight: weight_label, ..TextStyle::default() });
-    gen_stat
-        .child("value")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_gen_stat, line: line_gen_stat, role: 0, bold: 1, ..TextStyle::default() });
-    gen_stat
-        .child("note")
-        .is_a(w.lookup("ui::Line"))
-        .is_a(w.lookup("Faint"))
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, ..TextStyle::default() });
+    gen_stat.child("label").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 0,
+        bold: 0,
+        weight: weight_label,
+        ..TextStyle::default()
+    });
+    gen_stat.child("value").is_a(w.lookup("ui::Line")).set(tone_ink).set(TextStyle {
+        size: size_gen_stat,
+        line: line_gen_stat,
+        role: 0,
+        bold: 1,
+        ..TextStyle::default()
+    });
+    gen_stat.child("note").is_a(w.lookup("ui::Line")).is_a(w.lookup("Faint")).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     w.prefab("hn::GenCard")
         .is_a(w.lookup("ui::Column"))
@@ -250,38 +261,32 @@ fn build_core_and_charts(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Row, gap: 2.0, align: Align::Center, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(14.0) });
 
-    w.prefab("hn::GenChartTick")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_caption, line: 14.0, role: 10, bold: 0, ..TextStyle::default() });
+    w.prefab("hn::GenChartTick").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 10,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     w.prefab("hn::GenChartBar")
         .is_a(w.lookup("ui::Node"))
         .add(Hoverable::id())
         .set(tone_accent)
         .set(Shape { radius: 2.0, n: 4.0, border: 0.0, feather: 0.0 })
-        .set(Size {
-            w: Sizing::GROW,
-            h: Sizing { kind: SizeKind::Percent, value: 0.0, min: 0.0, max: 0.0 },
-        });
+        .set(Size { w: Sizing::GROW, h: Sizing { kind: SizeKind::Percent, value: 0.0, min: 0.0, max: 0.0 } });
 
     w.prefab("hn::GenChartGroup")
         .is_a(w.lookup("ui::Row"))
         .add(Hoverable::id())
         .set(Flex { axis: FlexAxis::Row, gap: 1.0, align: Align::End, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing::GROW,
-            h: Sizing { kind: SizeKind::Percent, value: 1.0, min: 0.0, max: 0.0 },
-        });
+        .set(Size { w: Sizing::GROW, h: Sizing { kind: SizeKind::Percent, value: 1.0, min: 0.0, max: 0.0 } });
 
     w.prefab("hn::GenChartStack")
         .is_a(w.lookup("ui::Column"))
         .add(Hoverable::id())
         .set(Flex { axis: FlexAxis::Column, gap: 1.0, align: Align::Stretch, justify: Justify::End, wrap: false })
-        .set(Size {
-            w: Sizing::GROW,
-            h: Sizing { kind: SizeKind::Percent, value: 0.0, min: 0.0, max: 0.0 },
-        });
+        .set(Size { w: Sizing::GROW, h: Sizing { kind: SizeKind::Percent, value: 0.0, min: 0.0, max: 0.0 } });
 
     w.prefab("hn::GenChartHit")
         .is_a(w.lookup("ui::Node"))
@@ -293,11 +298,13 @@ fn build_core_and_charts(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Row"))
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::GROW });
-    chart_label
-        .child("text")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, ..TextStyle::default() });
+    chart_label.child("text").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let chart_legend = w
         .prefab("hn::GenChartLegend")
@@ -316,26 +323,27 @@ fn build_core_and_charts(w: WorldRef<'_>) {
         .set(tone_accent)
         .set(Shape { radius: 2.0, n: 4.0, border: 0.0, feather: 0.0 })
         .set(Size { w: Sizing::fixed(9.0), h: Sizing::fixed(9.0) });
-    chart_key
-        .child("label")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_caption, line: 16.0, role: 0, bold: 0, ..TextStyle::default() });
-    chart_key
-        .child("value")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_caption, line: 16.0, role: 10, bold: 0, ..TextStyle::default() });
+    chart_key.child("label").is_a(w.lookup("ui::Line")).set(tone_ink).set(TextStyle {
+        size: size_caption,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
+    chart_key.child("value").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: size_caption,
+        line: 16.0,
+        role: 10,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let chart_pie = w
         .prefab("hn::GenChartPie")
         .is_a(w.lookup("ui::Row"))
         .set(Flex { axis: FlexAxis::Row, gap: 20.0, align: Align::Center, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
-    chart_pie
-        .child("disc")
-        .is_a(w.lookup("ui::Node"))
-        .set(Size { w: Sizing::fixed(140.0), h: Sizing::fixed(140.0) });
+    chart_pie.child("disc").is_a(w.lookup("ui::Node")).set(Size { w: Sizing::fixed(140.0), h: Sizing::fixed(140.0) });
     chart_pie
         .child("legend")
         .is_a(w.lookup("ui::Column"))
@@ -358,26 +366,29 @@ fn build_core_and_charts(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Node"))
         .set(tone_accent)
         .set(Shape { radius: 4.0, n: 4.0, border: 0.0, feather: 0.0 })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 3.0, max: 0.0 },
-            h: Sizing::GROW,
-        });
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 3.0, max: 0.0 }, h: Sizing::GROW });
 
-    let chart_center = w
-        .prefab("hn::GenChartCenter")
-        .is_a(w.lookup("ui::Column"))
-        .add(Overlay::id())
-        .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false });
-    chart_center
-        .child("value")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_gen_stat, line: line_gen_stat, role: 10, bold: 1, ..TextStyle::default() });
-    chart_center
-        .child("caption")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_caption, line: 14.0, role: 0, bold: 0, ..TextStyle::default() });
+    let chart_center = w.prefab("hn::GenChartCenter").is_a(w.lookup("ui::Column")).add(Overlay::id()).set(Flex {
+        axis: FlexAxis::Column,
+        gap: 0.0,
+        align: Align::Center,
+        justify: Justify::Center,
+        wrap: false,
+    });
+    chart_center.child("value").is_a(w.lookup("ui::Line")).set(tone_ink).set(TextStyle {
+        size: size_gen_stat,
+        line: line_gen_stat,
+        role: 10,
+        bold: 1,
+        ..TextStyle::default()
+    });
+    chart_center.child("caption").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: size_caption,
+        line: 14.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 }
 
 fn build_controls(w: WorldRef<'_>) {
@@ -419,13 +430,16 @@ fn build_controls(w: WorldRef<'_>) {
     let gen_option_h = tok(w, "gen_option_h");
     let weight_label = tok_i32(w, "weight_label");
 
-    w.prefab("hn::GenInert")
-        .set(Pose { dx: 0.0, dy: 0.0, shrink: 0.0, fade: gen_inert_fade, cut: 0.0 });
+    w.prefab("hn::GenInert").set(Pose { dx: 0.0, dy: 0.0, shrink: 0.0, fade: gen_inert_fade, cut: 0.0 });
 
-    w.prefab("hn::GenLabel")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_caption, line: 15.0, role: 0, bold: 0, weight: weight_label, ..TextStyle::default() });
+    w.prefab("hn::GenLabel").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: size_caption,
+        line: 15.0,
+        role: 0,
+        bold: 0,
+        weight: weight_label,
+        ..TextStyle::default()
+    });
 
     let btn = w
         .prefab("hn::GenButton")
@@ -441,10 +455,14 @@ fn build_controls(w: WorldRef<'_>) {
             h: Sizing::fixed(gen_control_h),
         })
         .set(Padding { l: 12.0, r: 12.0, t: 0.0, b: 0.0 });
-    btn.child("label")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_gen_control, line: 16.0, role: 0, bold: 0, weight: 500, ..TextStyle::default() });
+    btn.child("label").is_a(w.lookup("ui::Line")).set(tone_ink).set(TextStyle {
+        size: size_gen_control,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        weight: 500,
+        ..TextStyle::default()
+    });
 
     for (name, plate, ink) in [
         ("hn::GenButtonAccent", tone_accent, tone_on_accent),
@@ -455,11 +473,8 @@ fn build_controls(w: WorldRef<'_>) {
         let p = w.prefab(name).is_a(btn).set(plate);
         p.child("label").is_a(w.lookup("ui::Line")).set(ink);
     }
-    let btn_muted = w
-        .prefab("hn::GenButtonMuted")
-        .is_a(btn)
-        .set(tone_clear)
-        .set(Padding { l: 8.0, r: 8.0, t: 0.0, b: 0.0 });
+    let btn_muted =
+        w.prefab("hn::GenButtonMuted").is_a(btn).set(tone_clear).set(Padding { l: 8.0, r: 8.0, t: 0.0, b: 0.0 });
     btn_muted.child("label").is_a(w.lookup("ui::Line")).set(tone_ink_muted);
 
     let toggle = w
@@ -467,10 +482,7 @@ fn build_controls(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Row"))
         .set(Cursor { shape: Pointer::Arrow })
         .set(Flex { axis: FlexAxis::Row, gap: 8.0, align: Align::Start, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing::FIT,
-            h: Sizing { kind: SizeKind::Fit, value: 0.0, min: 22.0, max: 0.0 },
-        });
+        .set(Size { w: Sizing::FIT, h: Sizing { kind: SizeKind::Fit, value: 0.0, min: 22.0, max: 0.0 } });
     let toggle_track = toggle
         .child("track")
         .is_a(w.lookup("ui::Row"))
@@ -486,28 +498,29 @@ fn build_controls(w: WorldRef<'_>) {
         .set(Shape { radius: 7.0, n: 2.0, border: 0.0, feather: 0.0 })
         .set(Lift { blur: 2.0, alpha: 0.25, dy: 0.5 })
         .set(Size { w: Sizing::fixed(gen_switch_knob), h: Sizing::fixed(gen_switch_knob) });
-    toggle
-        .child("label")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_gen_control, line: 18.0, role: 0, bold: 0, ..TextStyle::default() });
+    toggle.child("label").is_a(w.lookup("ui::Words")).set(tone_ink).set(TextStyle {
+        size: size_gen_control,
+        line: 18.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let toggle_on = w.prefab("hn::GenToggleOn").is_a(toggle);
-    toggle_on
-        .child("track")
-        .is_a(w.lookup("ui::Row"))
-        .set(tone_accent)
-        .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::End, wrap: false });
+    toggle_on.child("track").is_a(w.lookup("ui::Row")).set(tone_accent).set(Flex {
+        axis: FlexAxis::Row,
+        gap: 0.0,
+        align: Align::Center,
+        justify: Justify::End,
+        wrap: false,
+    });
 
     let checkbox = w
         .prefab("hn::GenCheckbox")
         .is_a(w.lookup("ui::Row"))
         .set(Cursor { shape: Pointer::Arrow })
         .set(Flex { axis: FlexAxis::Row, gap: 8.0, align: Align::Start, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing::FIT,
-            h: Sizing { kind: SizeKind::Fit, value: 0.0, min: 22.0, max: 0.0 },
-        });
+        .set(Size { w: Sizing::FIT, h: Sizing { kind: SizeKind::Fit, value: 0.0, min: 22.0, max: 0.0 } });
     let cb_box = checkbox
         .child("box")
         .is_a(w.lookup("ui::Row"))
@@ -521,18 +534,16 @@ fn build_controls(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Symbol"))
         .set(tone_clear)
         .set(Size { w: Sizing::fixed(12.0), h: Sizing::fixed(12.0) });
-    checkbox
-        .child("label")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_gen_control, line: 18.0, role: 0, bold: 0, ..TextStyle::default() });
+    checkbox.child("label").is_a(w.lookup("ui::Words")).set(tone_ink).set(TextStyle {
+        size: size_gen_control,
+        line: 18.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let checkbox_on = w.prefab("hn::GenCheckboxOn").is_a(checkbox);
-    let cbo_box = checkbox_on
-        .child("box")
-        .is_a(w.lookup("ui::Row"))
-        .set(tone_accent)
-        .set(edge_of(tone_accent));
+    let cbo_box = checkbox_on.child("box").is_a(w.lookup("ui::Row")).set(tone_accent).set(edge_of(tone_accent));
     cbo_box.child("tick").is_a(w.lookup("ui::Symbol")).set(tone_on_accent);
 
     w.prefab("hn::GenRadio")
@@ -550,10 +561,7 @@ fn build_controls(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Row"))
         .set(Cursor { shape: Pointer::Arrow })
         .set(Flex { axis: FlexAxis::Row, gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing::FIT,
-            h: Sizing { kind: SizeKind::Fit, value: 0.0, min: 20.0, max: 0.0 },
-        });
+        .set(Size { w: Sizing::FIT, h: Sizing { kind: SizeKind::Fit, value: 0.0, min: 20.0, max: 0.0 } });
     let ri_dot = radio_item
         .child("dot")
         .is_a(w.lookup("ui::Row"))
@@ -568,18 +576,16 @@ fn build_controls(w: WorldRef<'_>) {
         .set(tone_clear)
         .set(Shape { radius: 3.0, n: 2.0, border: 0.0, feather: 0.0 })
         .set(Size { w: Sizing::fixed(gen_dot), h: Sizing::fixed(gen_dot) });
-    radio_item
-        .child("label")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_gen_control, line: 18.0, role: 0, bold: 0, ..TextStyle::default() });
+    radio_item.child("label").is_a(w.lookup("ui::Line")).set(tone_ink).set(TextStyle {
+        size: size_gen_control,
+        line: 18.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let radio_item_on = w.prefab("hn::GenRadioItemOn").is_a(radio_item);
-    let rio_dot = radio_item_on
-        .child("dot")
-        .is_a(w.lookup("ui::Row"))
-        .set(tone_accent)
-        .set(edge_of(tone_accent));
+    let rio_dot = radio_item_on.child("dot").is_a(w.lookup("ui::Row")).set(tone_accent).set(edge_of(tone_accent));
     rio_dot.child("mark").is_a(w.lookup("ui::Node")).set(tone_on_accent);
 
     w.prefab("hn::GenChoice")
@@ -587,10 +593,7 @@ fn build_controls(w: WorldRef<'_>) {
         .set(tone_card)
         .set(Shape { radius: 7.0, n: 4.0, border: 0.0, feather: 0.0 })
         .set(Flex { axis: FlexAxis::Row, gap: 2.0, align: Align::Center, justify: Justify::Start, wrap: true })
-        .set(Size {
-            w: Sizing::FIT,
-            h: Sizing { kind: SizeKind::Fit, value: 0.0, min: gen_control_h, max: 0.0 },
-        })
+        .set(Size { w: Sizing::FIT, h: Sizing { kind: SizeKind::Fit, value: 0.0, min: gen_control_h, max: 0.0 } })
         .set(Padding { l: 2.0, r: 2.0, t: 2.0, b: 2.0 });
 
     let choice_item = w
@@ -606,11 +609,14 @@ fn build_controls(w: WorldRef<'_>) {
             h: Sizing { kind: SizeKind::Fit, value: 0.0, min: gen_control_h - 4.0, max: 0.0 },
         })
         .set(Padding { l: 11.0, r: 11.0, t: 4.0, b: 4.0 });
-    choice_item
-        .child("label")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_gen_control, line: 16.0, role: 0, bold: 0, weight: 500, ..TextStyle::default() });
+    choice_item.child("label").is_a(w.lookup("ui::Words")).set(tone_ink_muted).set(TextStyle {
+        size: size_gen_control,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        weight: 500,
+        ..TextStyle::default()
+    });
 
     let choice_item_on = w
         .prefab("hn::GenChoiceItemOn")
@@ -625,10 +631,7 @@ fn build_controls(w: WorldRef<'_>) {
         .prefab("hn::GenLabelled")
         .is_a(w.lookup("ui::Column"))
         .set(Flex { axis: FlexAxis::Column, gap: 4.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: gen_field_w },
-            h: Sizing::FIT,
-        });
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: gen_field_w }, h: Sizing::FIT });
 
     w.prefab("hn::GenSlider").is_a(labelled);
     let slider_body = w
@@ -647,10 +650,7 @@ fn build_controls(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Node"))
         .set(tone_accent)
         .set(Shape { radius: 2.0, n: 2.0, border: 0.0, feather: 0.0 })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 0.5, min: 0.0, max: 0.0 },
-            h: Sizing::fixed(gen_rail),
-        });
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 0.5, min: 0.0, max: 0.0 }, h: Sizing::fixed(gen_rail) });
     sb_rail
         .child("knob")
         .is_a(w.lookup("ui::Node"))
@@ -664,19 +664,13 @@ fn build_controls(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Node"))
         .set(tone_line_strong)
         .set(Shape { radius: 2.0, n: 2.0, border: 0.0, feather: 0.0 })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 0.5, min: 0.0, max: 0.0 },
-            h: Sizing::fixed(gen_rail),
-        });
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 0.5, min: 0.0, max: 0.0 }, h: Sizing::fixed(gen_rail) });
     slider_body
         .child("value")
         .is_a(w.lookup("ui::Line"))
         .set(tone_ink)
         .set(TextStyle { size: size_gen_control, line: 16.0, role: 10, bold: 0, ..TextStyle::default() })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Fit, value: 0.0, min: 28.0, max: 0.0 },
-            h: Sizing::FIT,
-        });
+        .set(Size { w: Sizing { kind: SizeKind::Fit, value: 0.0, min: 28.0, max: 0.0 }, h: Sizing::FIT });
 
     let edit_idle = TextEdit {
         caret: 0,
@@ -707,18 +701,17 @@ fn build_controls(w: WorldRef<'_>) {
         .set(tone_ink)
         .set(TextStyle { size: size_gen_control, line: 18.0, role: 0, bold: 0, ..TextStyle::default() })
         .set(edit_idle);
-    input_box
-        .child("hint")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_faint)
-        .set(TextStyle { size: size_gen_control, line: 18.0, role: 0, bold: 0, ..TextStyle::default() });
+    input_box.child("hint").is_a(w.lookup("ui::Line")).set(tone_ink_faint).set(TextStyle {
+        size: size_gen_control,
+        line: 18.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     w.prefab("hn::GenTextArea")
         .is_a(labelled)
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: 520.0 },
-            h: Sizing::FIT,
-        });
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: 520.0 }, h: Sizing::FIT });
     let textarea_box = w
         .prefab("hn::GenTextAreaBox")
         .is_a(w.lookup("ui::Column"))
@@ -728,10 +721,7 @@ fn build_controls(w: WorldRef<'_>) {
         .set(edge_of(tone_line))
         .set(Shape { radius: radius_control, n: 4.0, border: 1.0, feather: 0.0 })
         .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing::GROW,
-            h: Sizing { kind: SizeKind::Fit, value: 0.0, min: 64.0, max: 0.0 },
-        })
+        .set(Size { w: Sizing::GROW, h: Sizing { kind: SizeKind::Fit, value: 0.0, min: 64.0, max: 0.0 } })
         .set(Padding { l: 9.0, r: 9.0, t: 6.0, b: 6.0 });
     textarea_box
         .child("text")
@@ -757,11 +747,13 @@ fn build_controls(w: WorldRef<'_>) {
         .set(Cursor { shape: Pointer::Arrow })
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Size { w: Sizing::fixed(28.0), h: Sizing::GROW });
-    gen_step
-        .child("sign")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink)
-        .set(TextStyle { size: 15.0, line: 18.0, role: 0, bold: 0, ..TextStyle::default() });
+    gen_step.child("sign").is_a(w.lookup("ui::Line")).set(tone_ink).set(TextStyle {
+        size: 15.0,
+        line: 18.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     w.prefab("hn::GenNumberField")
         .is_a(labelled)
@@ -790,11 +782,13 @@ fn build_controls(w: WorldRef<'_>) {
         .set(tone_ink)
         .set(TextStyle { size: size_gen_control, line: 18.0, role: 10, bold: 0, ..TextStyle::default() })
         .set(edit_idle);
-    nb_box
-        .child("hint")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_faint)
-        .set(TextStyle { size: size_gen_control, line: 18.0, role: 0, bold: 0, ..TextStyle::default() });
+    nb_box.child("hint").is_a(w.lookup("ui::Line")).set(tone_ink_faint).set(TextStyle {
+        size: size_gen_control,
+        line: 18.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     num_body.child("plus").is_a(gen_step);
 
     w.prefab("hn::GenSelect")
@@ -835,10 +829,7 @@ fn build_controls(w: WorldRef<'_>) {
         .set(Shape { radius: 8.0, n: 4.0, border: 1.0, feather: 0.0 })
         .set(Lift { blur: 10.0, alpha: 0.18, dy: 3.0 })
         .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Fit, value: 0.0, min: 160.0, max: gen_field_w },
-            h: Sizing::FIT,
-        })
+        .set(Size { w: Sizing { kind: SizeKind::Fit, value: 0.0, min: 160.0, max: gen_field_w }, h: Sizing::FIT })
         .set(Padding { l: 4.0, r: 4.0, t: 4.0, b: 4.0 });
 
     let select_opt = w
@@ -857,11 +848,13 @@ fn build_controls(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Symbol"))
         .set(tone_clear)
         .set(Size { w: Sizing::fixed(12.0), h: Sizing::fixed(12.0) });
-    select_opt
-        .child("label")
-        .is_a(w.lookup("ui::Lead"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_gen_control, line: 18.0, role: 0, bold: 0, ..TextStyle::default() });
+    select_opt.child("label").is_a(w.lookup("ui::Lead")).set(tone_ink).set(TextStyle {
+        size: size_gen_control,
+        line: 18.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let select_opt_on = w.prefab("hn::GenSelectOptionOn").is_a(select_opt);
     select_opt_on.child("mark").is_a(w.lookup("ui::Symbol")).set(tone_accent);
@@ -911,20 +904,26 @@ fn build_layout_and_floats(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
 
-    w.prefab("hn::GenGridFit")
-        .is_a(w.lookup("ui::AdaptiveGrid"))
-        .set(GridColumns { min: 120.0, max: 0.0 })
-        .set(Flex { axis: FlexAxis::Column, gap: 12.0, align: Align::Stretch, justify: Justify::Start, wrap: false });
+    w.prefab("hn::GenGridFit").is_a(w.lookup("ui::AdaptiveGrid")).set(GridColumns { min: 120.0, max: 0.0 }).set(Flex {
+        axis: FlexAxis::Column,
+        gap: 12.0,
+        align: Align::Stretch,
+        justify: Justify::Start,
+        wrap: false,
+    });
 
     w.prefab("hn::GenStack")
         .is_a(w.lookup("ui::ZStack"))
         .set(Flex { axis: FlexAxis::Z, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Size { w: Sizing::FIT, h: Sizing::FIT });
 
-    w.prefab("hn::GenLayer")
-        .is_a(w.lookup("ui::Column"))
-        .set(AlignSelf { align: Align::Stretch })
-        .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Start, justify: Justify::Start, wrap: false });
+    w.prefab("hn::GenLayer").is_a(w.lookup("ui::Column")).set(AlignSelf { align: Align::Stretch }).set(Flex {
+        axis: FlexAxis::Column,
+        gap: 0.0,
+        align: Align::Start,
+        justify: Justify::Start,
+        wrap: false,
+    });
 
     w.prefab("hn::GenWrap")
         .is_a(w.lookup("ui::Row"))
@@ -952,10 +951,7 @@ fn build_layout_and_floats(w: WorldRef<'_>) {
         .child("a")
         .is_a(w.lookup("ui::Column"))
         .set(Flex { axis: FlexAxis::Column, gap: gen_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 0.5, min: 0.0, max: 0.0 },
-            h: Sizing::FIT,
-        });
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 0.5, min: 0.0, max: 0.0 }, h: Sizing::FIT });
     let split_rule = split
         .child("rule")
         .is_a(w.lookup("ui::Row"))
@@ -974,10 +970,7 @@ fn build_layout_and_floats(w: WorldRef<'_>) {
         .child("b")
         .is_a(w.lookup("ui::Column"))
         .set(Flex { axis: FlexAxis::Column, gap: gen_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 0.5, min: 0.0, max: 0.0 },
-            h: Sizing::FIT,
-        });
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 0.5, min: 0.0, max: 0.0 }, h: Sizing::FIT });
 
     let split_down = w
         .prefab("hn::GenSplitDown")
@@ -989,10 +982,7 @@ fn build_layout_and_floats(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Column"))
         .add(Clip::id())
         .set(Flex { axis: FlexAxis::Column, gap: gen_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing::GROW,
-            h: Sizing { kind: SizeKind::Grow, value: 0.5, min: 0.0, max: 0.0 },
-        });
+        .set(Size { w: Sizing::GROW, h: Sizing { kind: SizeKind::Grow, value: 0.5, min: 0.0, max: 0.0 } });
     let sd_rule = split_down
         .child("rule")
         .is_a(w.lookup("ui::Column"))
@@ -1012,10 +1002,7 @@ fn build_layout_and_floats(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Column"))
         .add(Clip::id())
         .set(Flex { axis: FlexAxis::Column, gap: gen_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing::GROW,
-            h: Sizing { kind: SizeKind::Grow, value: 0.5, min: 0.0, max: 0.0 },
-        });
+        .set(Size { w: Sizing::GROW, h: Sizing { kind: SizeKind::Grow, value: 0.5, min: 0.0, max: 0.0 } });
 
     let tabs = w
         .prefab("hn::GenTabs")
@@ -1058,11 +1045,14 @@ fn build_layout_and_floats(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Row, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Size { w: Sizing::FIT, h: Sizing::fixed(gen_tab_h) })
         .set(Padding { l: 10.0, r: 10.0, t: 0.0, b: 0.0 });
-    tab_head
-        .child("label")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_gen_control, line: 18.0, role: 0, bold: 0, weight: 500, ..TextStyle::default() });
+    tab_head.child("label").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: size_gen_control,
+        line: 18.0,
+        role: 0,
+        bold: 0,
+        weight: 500,
+        ..TextStyle::default()
+    });
     tab.child("mark")
         .is_a(w.lookup("ui::Node"))
         .set(tone_clear)
@@ -1070,20 +1060,16 @@ fn build_layout_and_floats(w: WorldRef<'_>) {
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(2.0) });
 
     let tab_on = w.prefab("hn::GenTabOn").is_a(tab);
-    tab_on
-        .child("head")
-        .is_a(w.lookup("ui::Row"))
-        .child("label")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink)
-        .set(TextStyle {
+    tab_on.child("head").is_a(w.lookup("ui::Row")).child("label").is_a(w.lookup("ui::Line")).set(tone_ink).set(
+        TextStyle {
             size: size_gen_control,
             line: 18.0,
             role: 0,
             bold: 0,
             weight: weight_label,
             ..TextStyle::default()
-        });
+        },
+    );
     tab_on.child("mark").is_a(w.lookup("ui::Node")).set(tone_accent);
 
     w.prefab("hn::GenDisclosure")
@@ -1159,20 +1145,14 @@ fn build_layout_and_floats(w: WorldRef<'_>) {
         .set(Shape { radius: 12.0, n: 4.0, border: 1.0, feather: 0.0 })
         .set(Lift { blur: 22.0, alpha: 0.32, dy: 6.0 })
         .set(Flex { axis: FlexAxis::Column, gap: gen_gap, align: Align::Start, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Fit, value: 0.0, min: 0.0, max: gen_float_w },
-            h: Sizing::FIT,
-        })
+        .set(Size { w: Sizing { kind: SizeKind::Fit, value: 0.0, min: 0.0, max: gen_float_w }, h: Sizing::FIT })
         .set(Padding { l: 12.0, r: 12.0, t: 12.0, b: 12.0 });
 
     w.prefab("hn::GenMenuPlate")
         .is_a(float)
         .set(Shape { radius: 10.0, n: 4.0, border: 1.0, feather: 0.0 })
         .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Fit, value: 0.0, min: gen_menu_w, max: gen_float_w },
-            h: Sizing::FIT,
-        })
+        .set(Size { w: Sizing { kind: SizeKind::Fit, value: 0.0, min: gen_menu_w, max: gen_float_w }, h: Sizing::FIT })
         .set(Padding { l: 4.0, r: 4.0, t: 4.0, b: 4.0 });
 
     let menu_item = w
@@ -1192,11 +1172,13 @@ fn build_layout_and_floats(w: WorldRef<'_>) {
         .set(tone_ink)
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(TextStyle { size: size_gen_control, line: 18.0, role: 0, bold: 0, ..TextStyle::default() });
-    menu_item
-        .child("keys")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_gen_small, line: 16.0, role: 0, bold: 0, ..TextStyle::default() });
+    menu_item.child("keys").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: size_gen_small,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let menu_danger = w.prefab("hn::GenMenuDanger").is_a(menu_item);
     menu_danger.child("label").is_a(w.lookup("ui::Lead")).set(tone_error);
@@ -1247,10 +1229,7 @@ fn build_layout_and_floats(w: WorldRef<'_>) {
         .set(Shape { radius: 14.0, n: 4.0, border: 1.0, feather: 0.0 })
         .set(Lift { blur: 40.0, alpha: 0.40, dy: 12.0 })
         .set(Flex { axis: FlexAxis::Column, gap: 12.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: gen_dialog_w },
-            h: Sizing::FIT,
-        })
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: gen_dialog_w }, h: Sizing::FIT })
         .set(Padding { l: 20.0, r: 20.0, t: 18.0, b: 20.0 });
 
     w.prefab("hn::GenSheetPlate")
@@ -1259,10 +1238,13 @@ fn build_layout_and_floats(w: WorldRef<'_>) {
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(Padding { l: 20.0, r: 20.0, t: 16.0, b: 22.0 });
 
-    w.prefab("hn::GenFloatTitle")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_gen_title, line: 20.0, role: 0, bold: 1, ..TextStyle::default() });
+    w.prefab("hn::GenFloatTitle").is_a(w.lookup("ui::Words")).set(tone_ink).set(TextStyle {
+        size: size_gen_title,
+        line: 20.0,
+        role: 0,
+        bold: 1,
+        ..TextStyle::default()
+    });
 
     w.prefab("hn::GenFloatBody")
         .is_a(w.lookup("ui::Column"))
@@ -1295,11 +1277,13 @@ fn build_layout_and_floats(w: WorldRef<'_>) {
         .set(tone_ink)
         .set(Shape { radius: 4.0, n: 2.0, border: 0.0, feather: 0.0 })
         .set(Size { w: Sizing::fixed(8.0), h: Sizing::fixed(8.0) });
-    toast_plate
-        .child("text")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_gen_control, line: 18.0, role: 0, bold: 0, ..TextStyle::default() });
+    toast_plate.child("text").is_a(w.lookup("ui::Words")).set(tone_ink).set(TextStyle {
+        size: size_gen_control,
+        line: 18.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 }
 
 fn build_media_and_misc(w: WorldRef<'_>) {
@@ -1412,19 +1396,13 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .set(Motion { omega: gen_glide_omega, zeta: gen_glide_zeta })
         .set(tone_accent)
         .set(Shape { radius: 3.0, n: 2.0, border: 0.0, feather: 0.0 })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 0.5, min: 0.0, max: 0.0 },
-            h: Sizing::GROW,
-        });
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 0.5, min: 0.0, max: 0.0 }, h: Sizing::GROW });
     prog_track
         .child("rest")
         .is_a(w.lookup("ui::Node"))
         .add(Animate::id())
         .set(Motion { omega: gen_glide_omega, zeta: gen_glide_zeta })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 0.5, min: 0.0, max: 0.0 },
-            h: Sizing::GROW,
-        });
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 0.5, min: 0.0, max: 0.0 }, h: Sizing::GROW });
     let prog_sheen = prog_track
         .child("sheen")
         .is_a(w.lookup("ui::Row"))
@@ -1477,11 +1455,13 @@ fn build_media_and_misc(w: WorldRef<'_>) {
             stroke_w: 2.0,
             ..Vector::default()
         });
-    loading
-        .child("label")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_gen_small, line: 16.0, role: 0, bold: 0, ..TextStyle::default() });
+    loading.child("label").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: size_gen_small,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     w.prefab("hn::GenSkeleton")
         .is_a(w.lookup("ui::Column"))
@@ -1495,12 +1475,10 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .set(Shape { radius: 5.0, n: 2.0, border: 0.0, feather: 0.0 })
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(gen_bone_h) });
 
-    w.prefab("hn::GenBoneShort")
-        .is_a(bone)
-        .set(Size {
-            w: Sizing { kind: SizeKind::Percent, value: 0.6, min: 0.0, max: 0.0 },
-            h: Sizing::fixed(gen_bone_h),
-        });
+    w.prefab("hn::GenBoneShort").is_a(bone).set(Size {
+        w: Sizing { kind: SizeKind::Percent, value: 0.6, min: 0.0, max: 0.0 },
+        h: Sizing::fixed(gen_bone_h),
+    });
 
     w.prefab("hn::GenIcon")
         .is_a(w.lookup("ui::Symbol"))
@@ -1511,10 +1489,7 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .prefab("hn::GenImage")
         .is_a(w.lookup("ui::ZStack"))
         .set(Flex { axis: FlexAxis::Z, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
-        .set(Size {
-            w: Sizing::FIT,
-            h: Sizing { kind: SizeKind::Fit, value: 0.0, min: 0.0, max: gen_image_h },
-        });
+        .set(Size { w: Sizing::FIT, h: Sizing { kind: SizeKind::Fit, value: 0.0, min: 0.0, max: gen_image_h } });
     gen_image.child("pic").is_a(w.lookup("ui::Image"));
 
     w.prefab("hn::GenShader")
@@ -1537,11 +1512,13 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .add(Overlay::id())
         .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Padding { l: 12.0, r: 12.0, t: 12.0, b: 12.0 });
-    shader_status
-        .child("text")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_gen_small, line: 16.0, role: 0, bold: 0, ..TextStyle::default() });
+    shader_status.child("text").is_a(w.lookup("ui::Words")).set(tone_ink_muted).set(TextStyle {
+        size: size_gen_small,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let shader_paused = w
         .prefab("hn::GenShaderPaused")
@@ -1558,16 +1535,15 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .set(press_of(tone_press))
         .set(Cursor { shape: Pointer::Arrow })
         .set(Flex { axis: FlexAxis::Column, gap: 4.0, align: Align::Center, justify: Justify::Center, wrap: false })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Fit, value: 0.0, min: 0.0, max: gen_field_w },
-            h: Sizing::FIT,
-        })
+        .set(Size { w: Sizing { kind: SizeKind::Fit, value: 0.0, min: 0.0, max: gen_field_w }, h: Sizing::FIT })
         .set(Padding { l: 12.0, r: 12.0, t: 8.0, b: 8.0 });
-    sp_plate
-        .child("text")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_gen_small, line: 16.0, role: 0, bold: 0, ..TextStyle::default() });
+    sp_plate.child("text").is_a(w.lookup("ui::Words")).set(tone_ink_muted).set(TextStyle {
+        size: size_gen_small,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
     sp_plate
         .child("run")
         .is_a(w.lookup("ui::Line"))
@@ -1589,9 +1565,12 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .set(Cursor { shape: Pointer::Arrow })
         .set(Size { w: Sizing::GROW, h: Sizing::GROW });
 
-    w.prefab("hn::GenVideoPoster")
-        .is_a(w.lookup("ui::Image"))
-        .set(Shape { radius: radius_gen_media, n: 4.0, border: 0.0, feather: 0.0 });
+    w.prefab("hn::GenVideoPoster").is_a(w.lookup("ui::Image")).set(Shape {
+        radius: radius_gen_media,
+        n: 4.0,
+        border: 0.0,
+        feather: 0.0,
+    });
 
     let video_bar = w
         .prefab("hn::GenVideoBar")
@@ -1641,11 +1620,13 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .set(tone_gen_video_track)
         .set(Shape { radius: 2.0, n: 2.0, border: 0.0, feather: 0.0 })
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(gen_video_rail) });
-    vb_plate
-        .child("elapsed")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_gen_video_ink)
-        .set(TextStyle { size: size_gen_small, line: 16.0, role: 10, bold: 0, ..TextStyle::default() });
+    vb_plate.child("elapsed").is_a(w.lookup("ui::Line")).set(tone_gen_video_ink).set(TextStyle {
+        size: size_gen_small,
+        line: 16.0,
+        role: 10,
+        bold: 0,
+        ..TextStyle::default()
+    });
     let vb_mute = vb_plate
         .child("mute")
         .is_a(w.lookup("ui::IconButton"))
@@ -1665,16 +1646,16 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Row, gap: 6.0, align: Align::Center, justify: Justify::Center, wrap: false })
         .set(Size { w: Sizing::FIT, h: Sizing::fixed(gen_chip_h) })
         .set(Padding { l: 12.0, r: 12.0, t: 0.0, b: 0.0 });
-    chip.child("label")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_gen_control, line: 16.0, role: 0, bold: 0, weight: 500, ..TextStyle::default() });
+    chip.child("label").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: size_gen_control,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        weight: 500,
+        ..TextStyle::default()
+    });
 
-    let chip_on = w
-        .prefab("hn::GenChipOn")
-        .is_a(chip)
-        .set(tone_selection_focus)
-        .set(edge_of(tone_ink_faint));
+    let chip_on = w.prefab("hn::GenChipOn").is_a(chip).set(tone_selection_focus).set(edge_of(tone_ink_faint));
     chip_on.child("label").is_a(w.lookup("ui::Line")).set(tone_ink);
 
     let tile = w
@@ -1693,9 +1674,7 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .set(press_of(tone_press))
         .set(Cursor { shape: Pointer::Arrow });
 
-    w.prefab("hn::GenKip")
-        .is_a(w.lookup("ui::Mascot"))
-        .set(AlignSelf { align: Align::Start });
+    w.prefab("hn::GenKip").is_a(w.lookup("ui::Mascot")).set(AlignSelf { align: Align::Start });
 
     let file_ref = w
         .prefab("hn::GenFileRef")
@@ -1711,20 +1690,21 @@ fn build_media_and_misc(w: WorldRef<'_>) {
             h: Sizing::fixed(gen_file_h),
         })
         .set(Padding { l: 7.0, r: 8.0, t: 0.0, b: 0.0 });
-    file_ref
-        .child("icon")
-        .is_a(w.lookup("ui::Art"))
-        .set(Size { w: Sizing::fixed(14.0), h: Sizing::fixed(14.0) });
-    file_ref
-        .child("name")
-        .is_a(w.lookup("ui::Lead"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_gen_small, line: 16.0, role: 0, bold: 0, ..TextStyle::default() });
-    file_ref
-        .child("line")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_gen_small, line: 16.0, role: 10, bold: 0, ..TextStyle::default() });
+    file_ref.child("icon").is_a(w.lookup("ui::Art")).set(Size { w: Sizing::fixed(14.0), h: Sizing::fixed(14.0) });
+    file_ref.child("name").is_a(w.lookup("ui::Lead")).set(tone_ink).set(TextStyle {
+        size: size_gen_small,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
+    file_ref.child("line").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: size_gen_small,
+        line: 16.0,
+        role: 10,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let gallery = w
         .prefab("hn::GenGallery")
@@ -1735,20 +1715,29 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .set(Size { w: Sizing::GROW, h: Sizing::GROW })
         .set(Flex { axis: FlexAxis::Column, gap: 0.0, align: Align::Start, justify: Justify::Start, wrap: false })
         .set(Padding { l: 40.0, r: 40.0, t: 24.0, b: 24.0 });
-    gallery.child("ui").is_a(w.lookup("hn::ChatUi")).set(Size {
-        w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: 760.0 },
-        h: Sizing::FIT,
-    });
+    gallery
+        .child("ui")
+        .is_a(w.lookup("hn::ChatUi"))
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: 760.0 }, h: Sizing::FIT });
 
-    w.prefab("hn::GenUnknown")
-        .is_a(w.lookup("ui::Words"))
-        .set(tone_error)
-        .set(TextStyle { size: size_body, line: 19.0, role: 0, bold: 0, ..TextStyle::default() });
+    w.prefab("hn::GenUnknown").is_a(w.lookup("ui::Words")).set(tone_error).set(TextStyle {
+        size: size_body,
+        line: 19.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     let gen_file = w
         .prefab("hn::GenFile")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: gen_file_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: gen_file_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(gen_file_row_h) })
         .set(Padding { l: gen_file_pad, r: gen_file_pad, t: 0.0, b: 0.0 })
         .set(Shape { radius: gen_file_radius, n: 4.0, border: 0.0, feather: 0.0 });
@@ -1756,16 +1745,20 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .child("icon")
         .is_a(w.lookup("ui::Art"))
         .set(Size { w: Sizing::fixed(gen_file_icon), h: Sizing::fixed(gen_file_icon) });
-    gen_file
-        .child("name")
-        .is_a(w.lookup("ui::Lead"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_body, line: line_gen_file, role: 0, bold: 0, ..TextStyle::default() });
-    gen_file
-        .child("meta")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_gen_small, line: line_gen_meta, role: 10, bold: 0, ..TextStyle::default() });
+    gen_file.child("name").is_a(w.lookup("ui::Lead")).set(tone_ink).set(TextStyle {
+        size: size_body,
+        line: line_gen_file,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
+    gen_file.child("meta").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: size_gen_small,
+        line: line_gen_meta,
+        role: 10,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     w.prefab("hn::GenFileOn")
         .is_a(gen_file)
@@ -1773,13 +1766,23 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .set(press_of(tone_press))
         .set(Cursor { shape: Pointer::Arrow });
 
-    w.prefab("hn::GenCellRef")
-        .is_a(w.lookup("hn::GenCard"))
-        .set(Flex { axis: FlexAxis::Column, gap: gen_cell_gap, align: Align::Stretch, justify: Justify::Start, wrap: false });
+    w.prefab("hn::GenCellRef").is_a(w.lookup("hn::GenCard")).set(Flex {
+        axis: FlexAxis::Column,
+        gap: gen_cell_gap,
+        align: Align::Stretch,
+        justify: Justify::Start,
+        wrap: false,
+    });
 
     w.prefab("hn::GenCellRefHead")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: gen_cell_head_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: gen_cell_head_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
 
     w.prefab("hn::GenCellRefBody")
@@ -1787,13 +1790,17 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Column, gap: gen_gap, align: Align::Start, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
 
-    w.prefab("hn::GenColorPicker")
-        .is_a(w.lookup("hn::GenLabelled"))
-        .set(Size { w: Sizing::FIT, h: Sizing::FIT });
+    w.prefab("hn::GenColorPicker").is_a(w.lookup("hn::GenLabelled")).set(Size { w: Sizing::FIT, h: Sizing::FIT });
 
     w.prefab("hn::GenColorRow")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: gen_swatch_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: gen_swatch_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::FIT, h: Sizing::FIT });
 
     w.prefab("hn::GenSwatch")
@@ -1854,11 +1861,14 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .set(tone_well)
         .set(edge_of(tone_line_strong))
         .set(Shape { radius: gen_drop_radius, n: 4.0, border: 1.0, feather: 0.0 })
-        .set(Flex { axis: FlexAxis::Column, gap: gen_drop_gap, align: Align::Center, justify: Justify::Center, wrap: false })
-        .set(Size {
-            w: Sizing::GROW,
-            h: Sizing { kind: SizeKind::Fit, value: 0.0, min: gen_drop_min_h, max: 0.0 },
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: gen_drop_gap,
+            align: Align::Center,
+            justify: Justify::Center,
+            wrap: false,
         })
+        .set(Size { w: Sizing::GROW, h: Sizing { kind: SizeKind::Fit, value: 0.0, min: gen_drop_min_h, max: 0.0 } })
         .set(Padding { l: gen_drop_pad, r: gen_drop_pad, t: gen_drop_pad, b: gen_drop_pad });
 
     w.prefab("hn::GenDropHot")
@@ -1870,10 +1880,13 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .set(Transition { kind: TransitionKind::Opacity, from: FromEdge::Top, scale: 1.0, fade: true })
         .set(Motion { omega: spring_transition_omega, zeta: spring_transition_zeta });
 
-    w.prefab("hn::GenDropLabel")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_body, line: line_gen_file, role: 0, bold: 0, ..TextStyle::default() });
+    w.prefab("hn::GenDropLabel").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: size_body,
+        line: line_gen_file,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     w.prefab("hn::GenDropBody")
         .is_a(w.lookup("ui::Column"))
@@ -1899,10 +1912,12 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .add(Placed::id())
         .set(Size { w: Sizing::fixed(0.0), h: Sizing::fixed(0.0) });
 
-    w.prefab("hn::ChatTableMatch")
-        .set(TextRange { from: 0, to: 0 })
-        .set(tone_accent_wash)
-        .set(Shape { radius: gen_match_radius, n: 2.0, border: 0.0, feather: 0.0 });
+    w.prefab("hn::ChatTableMatch").set(TextRange { from: 0, to: 0 }).set(tone_accent_wash).set(Shape {
+        radius: gen_match_radius,
+        n: 2.0,
+        border: 0.0,
+        feather: 0.0,
+    });
 
     w.prefab("hn::GenUniversal").set(GenFeel {
         settle_rate: gen_settle_rate,
@@ -1939,16 +1954,21 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         .set(Flex { axis: FlexAxis::Column, gap: 1.0, align: Align::Stretch, justify: Justify::Start, wrap: false })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT })
         .set(Padding { l: 10.0, r: 10.0, t: 6.0, b: 8.0 });
-    b_meta
-        .child("title")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink)
-        .set(TextStyle { size: size_gen_small, line: 16.0, role: 0, bold: 0, weight: 500, ..TextStyle::default() });
-    b_meta
-        .child("url")
-        .is_a(w.lookup("ui::LineMiddle"))
-        .set(tone_ink_muted)
-        .set(TextStyle { size: size_gen_small, line: 16.0, role: 0, bold: 0, ..TextStyle::default() });
+    b_meta.child("title").is_a(w.lookup("ui::Line")).set(tone_ink).set(TextStyle {
+        size: size_gen_small,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        weight: 500,
+        ..TextStyle::default()
+    });
+    b_meta.child("url").is_a(w.lookup("ui::LineMiddle")).set(tone_ink_muted).set(TextStyle {
+        size: size_gen_small,
+        line: 16.0,
+        role: 0,
+        bold: 0,
+        ..TextStyle::default()
+    });
 
     w.prefab("hn::GenMap")
         .is_a(w.lookup("ui::Node"))
@@ -1996,23 +2016,38 @@ fn build_questions(w: WorldRef<'_>) {
 
     w.prefab("hn::GenQuestion")
         .is_a(w.lookup("ui::Column"))
-        .set(Flex { axis: FlexAxis::Column, gap: question_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
-        .set(Size {
-            w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: question_max_w },
-            h: Sizing::FIT,
-        });
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: question_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
+        })
+        .set(Size { w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: question_max_w }, h: Sizing::FIT });
 
     let q_detail = w
         .prefab("hn::GenQuestionDetail")
         .is_a(w.lookup("ui::Words"))
         .set(tone_ink_muted)
-        .set(TextStyle { size: question_detail_size, line: question_detail_line, role: 0, bold: 0, ..TextStyle::default() })
+        .set(TextStyle {
+            size: question_detail_size,
+            line: question_detail_line,
+            role: 0,
+            bold: 0,
+            ..TextStyle::default()
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
 
     let q_heading = w
         .prefab("hn::GenQuestionHeading")
         .is_a(w.lookup("ui::Column"))
-        .set(Flex { axis: FlexAxis::Column, gap: question_heading_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: question_heading_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
     q_heading
         .child("eyebrow")
@@ -2044,7 +2079,13 @@ fn build_questions(w: WorldRef<'_>) {
 
     w.prefab("hn::GenQuestionOptions")
         .is_a(w.lookup("hn::GenScroll"))
-        .set(Flex { axis: FlexAxis::Column, gap: question_heading_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: question_heading_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size {
             w: Sizing::GROW,
             h: Sizing { kind: SizeKind::Fit, value: 0.0, min: 0.0, max: question_options_max_h },
@@ -2059,7 +2100,13 @@ fn build_questions(w: WorldRef<'_>) {
         .set(hover_of(tone_hover, 0.0, -1.0))
         .set(press_of(tone_press))
         .set(Cursor { shape: Pointer::Arrow })
-        .set(Flex { axis: FlexAxis::Column, gap: question_option_gap, align: Align::Stretch, justify: Justify::Center, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: question_option_gap,
+            align: Align::Stretch,
+            justify: Justify::Center,
+            wrap: false,
+        })
         .set(Size {
             w: Sizing::GROW,
             h: Sizing { kind: SizeKind::Fit, value: 0.0, min: question_option_min_h, max: 0.0 },
@@ -2073,7 +2120,13 @@ fn build_questions(w: WorldRef<'_>) {
     let qo_head = q_opt
         .child("head")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: question_action_gap, align: Align::Center, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: question_action_gap,
+            align: Align::Center,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
     qo_head
         .child("label")
@@ -2088,18 +2141,14 @@ fn build_questions(w: WorldRef<'_>) {
             ..TextStyle::default()
         })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
-    qo_head
-        .child("recommendation")
-        .is_a(w.lookup("ui::Line"))
-        .set(tone_ink_muted)
-        .set(TextStyle {
-            size: question_eyebrow_size,
-            line: question_eyebrow_line,
-            role: 0,
-            bold: 0,
-            weight: weight_label,
-            ..TextStyle::default()
-        });
+    qo_head.child("recommendation").is_a(w.lookup("ui::Line")).set(tone_ink_muted).set(TextStyle {
+        size: question_eyebrow_size,
+        line: question_eyebrow_line,
+        role: 0,
+        bold: 0,
+        weight: weight_label,
+        ..TextStyle::default()
+    });
     qo_head
         .child("arrow")
         .is_a(w.lookup("ui::Symbol"))
@@ -2108,14 +2157,17 @@ fn build_questions(w: WorldRef<'_>) {
         .set(Size { w: Sizing::fixed(tree_chevron), h: Sizing::fixed(tree_chevron) });
     q_opt.child("detail").is_a(q_detail);
 
-    w.prefab("hn::GenQuestionOptionRecommended")
-        .is_a(q_opt)
-        .set(tone_wash)
-        .set(edge_of(tone_line_strong));
+    w.prefab("hn::GenQuestionOptionRecommended").is_a(q_opt).set(tone_wash).set(edge_of(tone_line_strong));
 
     w.prefab("hn::GenQuestionResponse")
         .is_a(w.lookup("hn::GenLabelled"))
-        .set(Flex { axis: FlexAxis::Column, gap: question_heading_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: question_heading_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
 
     w.prefab("hn::GenQuestionField")
@@ -2126,7 +2178,13 @@ fn build_questions(w: WorldRef<'_>) {
     let q_actions = w
         .prefab("hn::GenQuestionActions")
         .is_a(w.lookup("ui::Row"))
-        .set(Flex { axis: FlexAxis::Row, gap: question_action_gap, align: Align::Center, justify: Justify::End, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Row,
+            gap: question_action_gap,
+            align: Align::Center,
+            justify: Justify::End,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
     q_actions.child("hint").is_a(q_detail).set(tone_ink_faint);
     q_actions
@@ -2141,7 +2199,13 @@ fn build_questions(w: WorldRef<'_>) {
     let q_receipt = w
         .prefab("hn::GenQuestionReceipt")
         .is_a(w.lookup("ui::Column"))
-        .set(Flex { axis: FlexAxis::Column, gap: question_receipt_gap, align: Align::Stretch, justify: Justify::Start, wrap: false })
+        .set(Flex {
+            axis: FlexAxis::Column,
+            gap: question_receipt_gap,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: false,
+        })
         .set(Size { w: Sizing::GROW, h: Sizing::FIT });
     q_receipt.child("question").is_a(q_detail);
     q_receipt
@@ -2162,5 +2226,11 @@ fn build_questions(w: WorldRef<'_>) {
         .is_a(w.lookup("ui::Line"))
         .set(tone_ink_faint)
         .set(Text { s: ScriptString::from("Answered") })
-        .set(TextStyle { size: question_eyebrow_size, line: question_eyebrow_line, role: 0, bold: 0, ..TextStyle::default() });
+        .set(TextStyle {
+            size: question_eyebrow_size,
+            line: question_eyebrow_line,
+            role: 0,
+            bold: 0,
+            ..TextStyle::default()
+        });
 }

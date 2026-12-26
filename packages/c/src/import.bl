@@ -3,9 +3,9 @@
 //! previous read list with ReadsView::first_change before reusing the record.
 //! Consumers can query Imported::members or render the record separately.
 
+use blaze_own::cap::{OwnedString, String, Vec};
 use blaze_own::planted::NoPlant;
 use blaze_own::{Alloc, DropWith, replace_linear, take_option};
-use blaze_own::cap::{OwnedString, String, Vec};
 
 use crate::canon::encode;
 use crate::front::{CFrontEnd, FileNo, FrontEffect, FrontError, FrontFault, FrontInput, FrontState};
@@ -27,14 +27,12 @@ pub type ImportState {
 
 /// What the import asks its driver for: the bytes at one place, or that nothing is there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub type ImportEffect<'m> {
-    Read( place: Place<'m> )
-}
+pub type ImportEffect<'m> { Read(place: Place<'m>) }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub type ImportEvent<'e> {
     /// The probed place holds `text`.
-    Present( text: &'e [u8] ) |
+    Present(text: &'e [u8]) |
     /// Nothing is at the probed place.
     Absent |
     /// Time passed (for a front end that works between asks, and for deadlines).
@@ -45,13 +43,13 @@ pub type ImportEvent<'e> {
 pub type ImportError<'a> {
     /// The front end stopped: in the header at `place` (`None`: before any, or the request as a
     /// whole), at byte `at`, for `fault`.
-    Front( place: Option<(Root, OwnedString<'a>)>, at: u32, fault: FrontFault ) |
+    Front(place: Option<(Root, OwnedString<'a>)>, at: u32, fault: FrontFault) |
     /// A place answered two ways in one import.
     Reads(ReadsError) |
     /// The front end's model is not one the record takes.
     Model(ModelError) |
     /// Stepped in a state that takes no event.
-    OutOfState( state: ImportState ) |
+    OutOfState(state: ImportState) |
     /// The driver's deadline for the front end passed (rule 18).
     Deadline
 }
@@ -149,9 +147,9 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
         if !import.abi.is_valid() {
             return Err(ImportError::Model(ModelError::TargetMismatch { ty: None }));
         }
-        let begun = import.front_mut()?.step(opts.now, FrontInput::Begin {
-            request: opts.request, target: opts.target, dialect: opts.dialect,
-        });
+        let begun = import
+            .front_mut()?
+            .step(opts.now, FrontInput::Begin { request: opts.request, target: opts.target, dialect: opts.dialect });
         import.stepped(begun)?;
         Ok(import)
     }
@@ -186,29 +184,50 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
         match (self.state, event) {
             (ImportState::Probing, ImportEvent::Present { text }) => {
                 let path = RelPath::new(self.probe.as_str()).map_err(|error| ImportError::Front {
-                    place: None, at: 0, fault: FrontFault::Path(error),
+                    place: None,
+                    at: 0,
+                    fault: FrontFault::Path(error),
                 })?;
                 let place = Place { root: self.probe_root, path };
-                self.reads.as_mut().ok_or(ImportError::OutOfState { state: self.state })?
-                    .push(place, Some(text)).map_err(ImportError::Reads)?;
+                self.reads
+                    .as_mut()
+                    .ok_or(ImportError::OutOfState { state: self.state })?
+                    .push(place, Some(text))
+                    .map_err(ImportError::Reads)?;
                 let file = FileNo(narrow(self.opened_at.len()).ok_or(ImportError::Reads(ReadsError::TooMany))?);
                 let start = narrow(self.opened.len()).ok_or(ImportError::Reads(ReadsError::TooMany))?;
-                let end = self.opened.len().checked_add(path.as_str().len()).and_then(narrow)
+                let end = self
+                    .opened
+                    .len()
+                    .checked_add(path.as_str().len())
+                    .and_then(narrow)
                     .ok_or(ImportError::Reads(ReadsError::TooMany))?;
-                with alloc = self.alloc { self.opened.push_str(path.as_str()); }
-                with alloc = self.alloc { self.opened_at.push((place.root, start, end)); }
+                with alloc = self.alloc {
+                    self.opened.push_str(path.as_str());
+                }
+                with alloc = self.alloc {
+                    self.opened_at.push((place.root, start, end));
+                }
                 // The field, not `front_mut`: `place` borrows the probe's text beside it.
-                let stepped = self.front.as_mut().ok_or(ImportError::OutOfState { state: self.state })?
+                let stepped = self
+                    .front
+                    .as_mut()
+                    .ok_or(ImportError::OutOfState { state: self.state })?
                     .step(now, FrontInput::File { file, place, text });
                 self.stepped(stepped)
             }
             (ImportState::Probing, ImportEvent::Absent) => {
                 let path = RelPath::new(self.probe.as_str()).map_err(|error| ImportError::Front {
-                    place: None, at: 0, fault: FrontFault::Path(error),
+                    place: None,
+                    at: 0,
+                    fault: FrontFault::Path(error),
                 })?;
                 let place = Place { root: self.probe_root, path };
-                self.reads.as_mut().ok_or(ImportError::OutOfState { state: self.state })?
-                    .push(place, None).map_err(ImportError::Reads)?;
+                self.reads
+                    .as_mut()
+                    .ok_or(ImportError::OutOfState { state: self.state })?
+                    .push(place, None)
+                    .map_err(ImportError::Reads)?;
                 self.dir = self.dir.checked_add(1).ok_or(ImportError::Reads(ReadsError::TooMany))?;
                 if self.probe_next()? {
                     return Ok(());
@@ -231,7 +250,10 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
                 }
                 Ok(())
             }
-            (ImportState::Done | ImportState::Failed, ImportEvent::Tick | ImportEvent::Present { .. } | ImportEvent::Absent)
+            (
+                ImportState::Done | ImportState::Failed,
+                ImportEvent::Tick | ImportEvent::Present { .. } | ImportEvent::Absent,
+            )
             | (ImportState::Waiting, ImportEvent::Present { .. } | ImportEvent::Absent) => {
                 Err(ImportError::OutOfState { state: self.state })
             }
@@ -273,13 +295,17 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
         let front = self.front.as_ref().ok_or(ImportError::OutOfState { state: self.state })?;
         let Some(FrontEffect::Read { name, search }) = front.next_effect() else {
             return Err(self.front_error(FrontError {
-                file: None, at: 0, fault: FrontFault::OutOfState { state: FrontState::Reading },
+                file: None,
+                at: 0,
+                fault: FrontFault::OutOfState { state: FrontState::Reading },
             }));
         };
         let Some(dir) = search.get(self.dir) else {
             return Ok(false);
         };
-        with alloc = self.alloc { dir.join(name, &mut self.probe); }
+        with alloc = self.alloc {
+            dir.join(name, &mut self.probe);
+        }
         if let Err(error) = RelPath::new(self.probe.as_str()) {
             return Err(self.front_error(FrontError { file: None, at: 0, fault: FrontFault::Path(error) }));
         }
@@ -319,10 +345,13 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
                     self.state = ImportState::Failed;
                     ImportError::Model(e)
                 })?;
-                let reads = take_option(&mut self.reads).ok_or(ImportError::OutOfState { state: self.state })?.seal().map_err(|e| {
-                    self.state = ImportState::Failed;
-                    ImportError::Reads(e)
-                })?;
+                let reads = take_option(&mut self.reads)
+                    .ok_or(ImportError::OutOfState { state: self.state })?
+                    .seal()
+                    .map_err(|e| {
+                        self.state = ImportState::Failed;
+                        ImportError::Reads(e)
+                    })?;
                 let key = ImportKey::of(self.request_key, &reads);
                 let imported = Imported { request_key: self.request_key, key, record, reads };
                 if self.done.is_some() {
@@ -344,7 +373,9 @@ fn validate_target(decls: &crate::DeclsBuilder<'_>, abi: &crate::CAbi) -> Result
     for (index, row) in decls.types.iter().enumerate() {
         let valid = match row.kind {
             tag::BOOL => row.scalar() == Some(abi.bool_),
-            tag::INT => row.integer_kind(abi.char_signed).and_then(|kind| abi.integer(kind))
+            tag::INT => row
+                .integer_kind(abi.char_signed)
+                .and_then(|kind| abi.integer(kind))
                 .is_some_and(|scalar| row.scalar() == Some(scalar)),
             tag::FLOAT => match FloatKind::from_byte(row.extra) {
                 Some(FloatKind::Float) => row.scalar() == Some(abi.float),

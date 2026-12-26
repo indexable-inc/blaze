@@ -176,10 +176,7 @@ impl StorageFaultSwarm {
             *eligible.get_mut(len)? = StorageFaultKind::MissingArtifact;
             len += 1;
         }
-        if self.has(StorageFaultKind::TornTail)
-            && state.artifacts > 0
-            && state.unsynced_tail_bytes > 0
-        {
+        if self.has(StorageFaultKind::TornTail) && state.artifacts > 0 && state.unsynced_tail_bytes > 0 {
             *eligible.get_mut(len)? = StorageFaultKind::TornTail;
             len += 1;
         }
@@ -208,19 +205,13 @@ impl StorageFaultSwarm {
         let kind = *eligible.get(choice - 1)?;
         let fault = match kind {
             StorageFaultKind::MissingArtifact => {
-                let artifact_slot = if state.artifacts > 1 {
-                    tape.index(state.artifacts, "missing artifact slot")
-                } else {
-                    0
-                };
+                let artifact_slot =
+                    if state.artifacts > 1 { tape.index(state.artifacts, "missing artifact slot") } else { 0 };
                 StorageFault::MissingArtifact { artifact_slot }
             }
             StorageFaultKind::TornTail => {
-                let artifact_slot = if state.artifacts > 1 {
-                    tape.index(state.artifacts, "torn artifact slot")
-                } else {
-                    0
-                };
+                let artifact_slot =
+                    if state.artifacts > 1 { tape.index(state.artifacts, "torn artifact slot") } else { 0 };
                 let granularity = if tape.below(2, "tear granularity") == 0 {
                     TearGranularity::AnyByte
                 } else {
@@ -233,39 +224,25 @@ impl StorageFaultSwarm {
                 };
                 let keep_bytes = match granularity {
                     TearGranularity::AnyByte => raw_keep,
-                    TearGranularity::Sector512 => {
-                        (raw_keep / STORAGE_SECTOR_BYTES) * STORAGE_SECTOR_BYTES
-                    }
+                    TearGranularity::Sector512 => (raw_keep / STORAGE_SECTOR_BYTES) * STORAGE_SECTOR_BYTES,
                 };
                 StorageFault::TornTail { artifact_slot, keep_bytes, granularity }
             }
             StorageFaultKind::StaleManifestRoot => {
-                let offset = if state.prior_generations > 1 {
-                    tape.index(state.prior_generations, "stale root lag")
-                } else {
-                    0
-                };
+                let offset =
+                    if state.prior_generations > 1 { tape.index(state.prior_generations, "stale root lag") } else { 0 };
                 StorageFault::StaleManifestRoot { lag_generations: offset + 1 }
             }
             StorageFaultKind::ReorderedSync => {
                 let defer_max = state.pending_syncs - 1;
-                let defer_slot = if defer_max > 1 {
-                    tape.index(defer_max, "defer sync slot")
-                } else {
-                    0
-                };
+                let defer_slot = if defer_max > 1 { tape.index(defer_max, "defer sync slot") } else { 0 };
                 let span = state.pending_syncs - defer_slot - 1;
-                let promote_offset = if span > 1 {
-                    tape.index(span, "promote sync slot")
-                } else {
-                    0
-                };
+                let promote_offset = if span > 1 { tape.index(span, "promote sync slot") } else { 0 };
                 StorageFault::ReorderedSync { promote_slot: defer_slot + 1 + promote_offset, defer_slot }
             }
             StorageFaultKind::CrashMidGc => {
                 let phase = if state.gc_phases > 1 {
-                    u8::try_from(tape.below(u64::from(state.gc_phases), "gc crash phase"))
-                        .unwrap_or(0)
+                    u8::try_from(tape.below(u64::from(state.gc_phases), "gc crash phase")).unwrap_or(0)
                 } else {
                     0
                 };
