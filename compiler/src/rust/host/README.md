@@ -17,8 +17,9 @@ its initializers. Commands and arbitrary executables have no grant.
 
 The trusted runtime selects one executable profile before launching a worker. A build script uses
 ordinary `Command::new` and file APIs. Its source cannot select the backend or grant access.
-`Program.script` with no tools denies child commands. With pinned tools it permits the shims
-and programs built below OUT_DIR. `Program.macro_library` opens one library and grants no commands.
+`Program.script` with no tools denies child commands. With pinned tools it permits the shims,
+programs built below OUT_DIR, and programs shipped in immutable build-dependency directories (`Image.exec_reads`).
+`Program.macro_library` opens one library and grants no commands.
 The workers reject combined profiles. The OS enforces the sandbox even when a shim answers locally.
 See "Programs that a script starts" for the command implementations.
 
@@ -49,7 +50,8 @@ A symlink in a watch path prevents narrow reuse. Other permitted directories kee
 Call `Plan.prepareHost` before the first target unit with images
 indexed by unit. It visits only scripts required by the plan, including
 metadata sources and build dependencies. Give each script its own immutable
-dependency grants in `Image.reads`. Macro calls use `Runner.reads`. Keep cache storage and the outputs alive together. A cold
+dependency grants in `Image.reads`, and the subset of immutable build-dependency package directories whose programs a
+`+tools` script may execute in `Image.exec_reads`. Macro calls use `Runner.reads`. Keep cache storage and the outputs alive together. A cold
 miss needs a fresh output directory. Cache reuse rechecks the entire granted
 tree, environment, worker, library and output. Explicit rerun declarations
 remain available in order. Set `Cache.store` to an open private directory
@@ -130,9 +132,14 @@ question it cannot answer fails the script with `UnansweredCompilerProbe`, becau
 status as "feature missing". The records name what each script asked. A new compiler answers those
 questions again, and only a script whose answers changed runs again.
 
-Below OUT_DIR: a script with the shims may start a program that it compiled there (a configure script's probes). That
-is native code of its own either way, so it gains nothing:
-- the sandbox asks about the resolved path. A symlink or `..` that leads out is refused, and so is a hard link.
+Below OUT_DIR and build dependencies: a script with the shims may start a program that it compiled below OUT_DIR (a
+configure script's probes) or a program shipped inside an immutable build-dependency package (`Image.exec_reads`, such
+as a vendored tool crate). That is native code of its own either way, so it gains nothing:
+- the sandbox asks about the resolved path. A symlink or `..` that leads out (including into a plain read-only
+  `build-reads` directory) is refused, and so is a hard link.
+- dependency directories stay read-only and immutable: no write, create, truncate, mode or metadata change is granted.
+- workspace `build-reads` paths, `published` dependency directories, non-`+tools` scripts and proc macros never receive
+  execute grants.
 - the program keeps the profile: no network, the same files, no other program of the machine.
 - a setuid or setgid file is refused.
 - a run without shims has no such grant. Proc macros never have shims.

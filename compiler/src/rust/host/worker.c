@@ -74,8 +74,8 @@ static int guest(int argc, char **argv, const struct bounds *b) {
     // Options come before the roots. "+exec" runs IMAGE as a program,
     // "+library" also lets it open one named library. "+tools SHIMS PRIVATE" also lets it start the programs
     // in SHIMS, which only write a request to PRIVATE/ask and wait for
-    // PRIVATE/answer. "+tool CACHE CWD" runs IMAGE with the arguments after
-    // "--"; it may start itself again.
+    // PRIVATE/answer, and "+exec-read DIR" after it lets the script start programs in immutable dependency
+    // directories. "+tool CACHE CWD" runs IMAGE with the arguments after "--"; it may start itself again.
     int first = 4, program = 0;
     const char *library = argv[1], *shims = NULL, *private = NULL, *store = NULL;
     if (tool) {
@@ -108,7 +108,7 @@ static int guest(int argc, char **argv, const struct bounds *b) {
     if (!getenv("RUN") || snprintf(run, sizeof(run), "%s", getenv("RUN")) >= (int)sizeof(run) || unsetenv("RUN")) return 65;
     if (snprintf(ask, sizeof(ask), "%s/ask", private ? private : none) >= (int)sizeof(ask)) return 64;
     // Every root is an argument, so no fixed number bounds them. The guest is replaced before it could free this.
-    enum { ROOT = 64, RULES = 4096 };
+    enum { ROOT = 256, RULES = 4096 };
     const size_t room = RULES + (size_t)argc * ROOT;
     const char **params = calloc(FIXED+1+2*(size_t)argc, sizeof(*params));
     char (*names)[16] = calloc(argc, sizeof(*names)), *profile = malloc(room);
@@ -148,17 +148,36 @@ static int guest(int argc, char **argv, const struct bounds *b) {
         "(allow file-read-metadata (path-ancestors (param \"IMAGE\")) (path-ancestors (param \"SOURCE\")) (path-ancestors (param \"OUT\")) (path-ancestors (param \"CACHE\")))");
     if (library != argv[1]) strcat(profile, "(allow file-read* file-map-executable (literal (param \"LIBRARY\")))");
     size_t pos = strlen(profile);
-    const int roots = first;
+    int dep = 0;
+    if (shims) {
+        while (first < argc && !strcmp(argv[first], "+exec-read")) {
+            if (first + 1 >= argc || argv[first+1][0] != '/' || !argv[first+1][1]) return 64;
+            snprintf(names[dep], sizeof(names[dep]), "EXEC%d", dep);
+            params[FIXED+2*dep] = names[dep];
+            params[FIXED+1+2*dep] = argv[first+1];
+            int n = snprintf(profile+pos, room-pos,
+                             "(allow file-read* process-exec file-map-executable (subpath (param \"%s\")))"
+                             "(deny process-exec (require-all (subpath (param \"%s\")) (require-any (file-mode #o4000) (file-mode #o2000))))",
+                             names[dep], names[dep]);
+            if (n < 0 || (size_t)n >= room-pos) return 64;
+            pos += n;
+            dep++;
+            first += 2;
+        }
+    } else if (first < argc && !strcmp(argv[first], "+exec-read")) {
+        return 64;
+    }
     while (first < argc && argv[first][0] == '/') {
-        int i = first - roots;
-        snprintf(names[i], sizeof(names[i]), "DEP%d", i);
-        params[FIXED+2*i] = names[i];
-        params[FIXED+1+2*i] = argv[first++];
+        snprintf(names[dep], sizeof(names[dep]), "DEP%d", dep);
+        params[FIXED+2*dep] = names[dep];
+        params[FIXED+1+2*dep] = argv[first++];
         int n = snprintf(profile+pos, room-pos,
-                         "(allow file-read* (subpath (param \"%s\")))", names[i]);
+                         "(allow file-read* (subpath (param \"%s\")))", names[dep]);
         if (n < 0 || (size_t)n >= room-pos) return 64;
         pos += n;
+        dep++;
     }
+    if (first < argc && !strcmp(argv[first], "+exec-read")) return 64;
     // The last rule that fits decides, so this one stands after all that allow writing.
     int denied = snprintf(profile+pos, room-pos, "(deny file-write-setugid)");
     if (denied < 0 || (size_t)denied >= room-pos) return 64;

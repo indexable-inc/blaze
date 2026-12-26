@@ -108,7 +108,7 @@ const loader = if (builtin.cpu.arch == .x86_64) "/lib64/ld-linux-x86-64.so.2" el
 /// also run a file that the guest may only read.
 const libraries = [_]S{ "libc.so.6", "libm.so.6", "libgcc_s.so.1", "libpthread.so.0", "libdl.so.2", "librt.so.1" };
 
-fn parse(a: A, args: []const Z) !Job {
+pub fn parse(a: A, args: []const Z) !Job {
     if (args.len < 5) return error.HostArguments;
     if (!rules.supported()) return error.GapLandlock;
     var numbers: [6]u64 = undefined;
@@ -194,8 +194,20 @@ fn parse(a: A, args: []const Z) !Job {
                 },
             });
             rest = rest[3..];
+            // Immutable build-dependency directories whose programs a script with tools may start.
+            while (rest.len != 0 and is(rest[0], "+exec-read")) {
+                if (rest.len < 2 or rest[1].len < 2 or rest[1][0] != '/') return error.HostArguments;
+                try grants.append(a, .{ .path = rest[1], .rights = runs, .required = true });
+                try known.append(a, rest[1]);
+                rest = rest[2..];
+            }
         }
     } else return error.HostLibrary;
+    if (rest.len != 0 and (is(rest[0], "+exec") or is(rest[0], "+tools") or is(rest[0], "+library") or
+        is(rest[0], "+exec-read")))
+    {
+        return error.HostArguments;
+    }
     try grants.append(a, .{ .path = out, .rights = own, .required = true });
     // A script knows by name what it may read, as a `build-reads` path or the directory of a dependency, so the
     // directories above it are there for it: `realpath` asks of each whether it is a link.
@@ -203,6 +215,7 @@ fn parse(a: A, args: []const Z) !Job {
         try grants.append(a, .{ .path = rest[0], .rights = .read, .required = true });
         try known.append(a, rest[0]);
     }
+    if (rest.len != 0 and is(rest[0], "+exec-read")) return error.HostArguments;
     try grants.append(a, .{ .path = "/dev/null", .rights = .{ .read_file = true, .write_file = true } });
     if (job.forks) try grants.appendSlice(a, &random);
     // It is not there on a system whose programs are all static.
@@ -696,4 +709,70 @@ test "rust.host linux worker feeds staged stdin file to confined tool" {
         },
     });
     try t.expectEqual(Status.preparation, refused);
+}
+
+test "rust.host linux worker grants read+execute only to +exec-read under +tools and rejects other profiles" {
+    if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const job = try parse(a, &.{
+        "worker",    "1,1,1,1,1,16", "/x/image", "/ws/a",   "/x/out",
+        "+exec",     "+tools",       "/x/shims", "/x/priv", "+exec-read",
+        "/deps/bin", "/ws/docs",     "A=1",
+    });
+    try t.expect(job.forks);
+    const want_exec: rules.Rights = .{ .read_file = true, .read_dir = true, .execute = true };
+    var saw_dep = false;
+    var saw_docs = false;
+    for (job.grants) |g| {
+        const path = mem.span(g.path);
+        if (mem.eql(u8, path, "/deps/bin")) {
+            try t.expectEqual(want_exec, g.rights);
+            saw_dep = true;
+        } else if (mem.eql(u8, path, "/ws/docs")) {
+            try t.expectEqual(rules.Rights.read, g.rights);
+            saw_docs = true;
+        }
+    }
+    try t.expect(saw_dep and saw_docs);
+    for ([_]S{ "/deps/bin", "/ws/docs" }) |path| {
+        for (job.known) |known| {
+            if (mem.eql(u8, known, path)) break;
+        } else return error.TestExpectedEqual;
+    }
+    const invalid = [_][]const Z{
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+exec-read", "/deps/bin" },
+        &.{
+            "worker", "1,1,1,1,1,16", "/x/image",  "/ws/a", "/x/out", "+exec", "+library",
+            "/x/lib", "+exec-read",   "/deps/bin",
+        },
+        &.{
+            "worker", "1,1,1,1,1,16", "/x/image",  "/ws/a", "/x/out", "+tool", "/x/cache",
+            "/ws/a",  "+exec-read",   "/deps/bin", "--",    "cc",
+        },
+        &.{
+            "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+tool",      "/x/cache",
+            "/ws/a",  "+exec",        "+tools",   "/x/s",  "/x/p",   "+exec-read", "/deps/bin",
+            "--",     "cc",
+        },
+        &.{
+            "worker",   "1,1,1,1,1,16", "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
+            "/x/shims", "/x/priv",      "+exec-read",
+        },
+        &.{
+            "worker",   "1,1,1,1,1,16", "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
+            "/x/shims", "/x/priv",      "+exec-read", "rel",
+        },
+        &.{
+            "worker",   "1,1,1,1,1,16", "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
+            "/x/shims", "/x/priv",      "+exec-read", "/",
+        },
+        &.{
+            "worker",   "1,1,1,1,1,16", "/x/image", "/ws/a",      "/x/out",    "+exec", "+tools",
+            "/x/shims", "/x/priv",      "/ws/docs", "+exec-read", "/deps/bin",
+        },
+    };
+    for (invalid) |argv| try t.expectError(error.HostArguments, parse(a, argv));
 }
