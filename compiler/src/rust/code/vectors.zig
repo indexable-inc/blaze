@@ -55,8 +55,8 @@ pub const Op = struct {
                 .wasm32 => false,
             },
             .narrowing = switch (target) {
-                .apple_arm64, .aapcs64 => true,
-                .sysv, .win64, .wasm32 => false,
+                .apple_arm64, .aapcs64, .sysv, .win64 => true,
+                .wasm32 => false,
             },
         };
         op.dry(m) catch return false;

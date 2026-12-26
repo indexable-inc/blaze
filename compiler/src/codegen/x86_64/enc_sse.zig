@@ -156,58 +156,180 @@ const product_u32x4 = "\x66\x0f\x70\xd0\xb1" ++
     "\x66\x0f\x70\xc0\x88\x66\x0f\x70\xd2\x88" ++
     "\x66\x0f\x62\xc2";
 
-/// `op xmm0, xmm1`, without ModRM.
-fn lanewise(op: ssa.VectorOp) []const u8 {
+fn rexXmm(c: anytype, wide: bool, reg_r: u4, rm_b: u4) !void {
+    const p: u8 = 0x40 | (if (wide) @as(u8, 8) else 0) | ((@as(u8, reg_r) >> 3) << 2) | (@as(u8, rm_b) >> 3);
+    if (p != 0x40) try c.b.append(c.a, p);
+}
+
+fn xmmRR(c: anytype, prefix: ?u8, opcode: u8, dst: u4, src: u4) !void {
+    if (prefix) |p| try c.b.append(c.a, p);
+    try rexXmm(c, false, dst, src);
+    try c.b.appendSlice(c.a, &.{ 0x0f, opcode, 0xc0 | (@as(u8, dst & 7) << 3) | (src & 7) });
+}
+
+fn xmmRRI(c: anytype, prefix: ?u8, opcode: u8, dst: u4, src: u4, imm8: u8) !void {
+    try xmmRR(c, prefix, opcode, dst, src);
+    try c.b.append(c.a, imm8);
+}
+
+fn xmmShiftImm(c: anytype, opcode: u8, ext: u3, dst: u4, imm8: u8) !void {
+    try c.b.append(c.a, 0x66);
+    try rexXmm(c, false, 0, dst);
+    try c.b.appendSlice(c.a, &.{ 0x0f, opcode, 0xc0 | (@as(u8, ext) << 3) | (dst & 7), imm8 });
+}
+
+fn xmmMov(c: anytype, dst: u4, src: u4) !void {
+    if (dst != src) try xmmRR(c, 0x66, 0x6f, dst, src);
+}
+
+fn xmmLoad(c: anytype, dst: u4, base: enc.Reg) !void {
+    assert(base == .rax or base == .r10);
+    try c.b.append(c.a, 0xf3);
+    try rexXmm(c, false, dst, @backingInt(base));
+    try c.b.appendSlice(c.a, &.{ 0x0f, 0x6f, (@as(u8, dst & 7) << 3) | (@backingInt(base) & 7) });
+}
+
+fn xmmStore(c: anytype, base: enc.Reg, src: u4) !void {
+    assert(base == .rax or base == .r10);
+    try c.b.append(c.a, 0xf3);
+    try rexXmm(c, false, src, @backingInt(base));
+    try c.b.appendSlice(c.a, &.{ 0x0f, 0x7f, (@as(u8, src & 7) << 3) | (@backingInt(base) & 7) });
+}
+
+fn xmmFromGpr(c: anytype, wide: bool, dst: u4, src: enc.Reg) !void {
+    try c.b.append(c.a, 0x66);
+    try rexXmm(c, wide, dst, @backingInt(src));
+    try c.b.appendSlice(c.a, &.{ 0x0f, 0x6e, 0xc0 | (@as(u8, dst & 7) << 3) | (@backingInt(src) & 7) });
+}
+
+fn gprFromXmm(c: anytype, wide: bool, dst: enc.Reg, src: u4) !void {
+    try c.b.append(c.a, 0x66);
+    try rexXmm(c, wide, src, @backingInt(dst));
+    try c.b.appendSlice(c.a, &.{ 0x0f, 0x7e, 0xc0 | (@as(u8, src & 7) << 3) | (@backingInt(dst) & 7) });
+}
+
+fn pmovmskb(c: anytype, dst: enc.Reg, src: u4) !void {
+    try c.b.append(c.a, 0x66);
+    try rexXmm(c, false, @backingInt(dst), src);
+    try c.b.appendSlice(c.a, &.{ 0x0f, 0xd7, 0xc0 | (@as(u8, @backingInt(dst) & 7) << 3) | (src & 7) });
+}
+
+fn readXmm(c: anytype, v: u32, dst: u4) !void {
+    if (c.vecReg(v)) |r| return xmmMov(c, dst, r);
+    try c.read(v, .rax);
+    try xmmLoad(c, dst, .rax);
+}
+
+fn storeXmm(c: anytype, v: u32, src: u4) !void {
+    if (c.vecReg(v)) |r| return xmmMov(c, r, src);
+    try c.read(v, .rax);
+    try xmmStore(c, .rax, src);
+}
+
+fn operandXmm(c: anytype, v: u32, scratch: u4) !u4 {
+    if (c.vecReg(v)) |r| return r;
+    try c.read(v, .rax);
+    try xmmLoad(c, scratch, .rax);
+    return scratch;
+}
+
+const BinarySse = struct { prefix: ?u8, opcode: u8 };
+
+/// Single-instruction two-operand SSE2 ops (`op dst, src`).
+fn twoOp(op: ssa.VectorOp) ?BinarySse {
     return switch (op) {
-        .vor128 => "\x66\x0f\xeb",
-        .vadd_u8x16 => "\x66\x0f\xfc",
-        .vadd_u16x8 => "\x66\x0f\xfd",
-        .vsub_u8x16 => "\x66\x0f\xf8",
-        .vsub_u16x8 => "\x66\x0f\xf9",
-        .vsub_u32x4 => "\x66\x0f\xfa",
-        .vsub_u64x2 => "\x66\x0f\xfb",
-        .vmul_u16x8 => "\x66\x0f\xd5",
-        .veq_u8x16 => "\x66\x0f\x74",
-        .veq_u16x8 => "\x66\x0f\x75",
-        .veq_u32x4 => "\x66\x0f\x76",
-        .vgt_i8x16 => "\x66\x0f\x64",
-        .vgt_i16x8 => "\x66\x0f\x65",
-        .vgt_i32x4 => "\x66\x0f\x66",
-        .vqadd_u8x16 => "\x66\x0f\xdc",
-        .vqadd_u16x8 => "\x66\x0f\xdd",
-        .vqadd_i8x16 => "\x66\x0f\xec",
-        .vqadd_i16x8 => "\x66\x0f\xed",
-        .vqsub_u8x16 => "\x66\x0f\xd8",
-        .vqsub_u16x8 => "\x66\x0f\xd9",
-        .vqsub_i8x16 => "\x66\x0f\xe8",
-        .vqsub_i16x8 => "\x66\x0f\xe9",
-        .vadd_f32x4 => "\x0f\x58",
-        .vsub_f32x4 => "\x0f\x5c",
-        .vsub_f64x2 => "\x66\x0f\x5c",
-        .vmul_f32x4 => "\x0f\x59",
-        .vmul_f64x2 => "\x66\x0f\x59",
-        .vdiv_f32x4 => "\x0f\x5e",
-        .vdiv_f64x2 => "\x66\x0f\x5e",
-        .vlow_u8x16 => "\x66\x0f\x60",
-        .vlow_u16x8 => "\x66\x0f\x61",
-        .vlow_u32x4 => "\x66\x0f\x62",
-        .vlow_u64x2 => "\x66\x0f\x6c",
-        .vhigh_u8x16 => "\x66\x0f\x68",
-        .vhigh_u16x8 => "\x66\x0f\x69",
-        .vhigh_u32x4 => "\x66\x0f\x6a",
-        .vhigh_u64x2 => "\x66\x0f\x6d",
-        else => unreachable,
+        .vand128 => .{ .prefix = 0x66, .opcode = 0xdb },
+        .vor128 => .{ .prefix = 0x66, .opcode = 0xeb },
+        .vxor128 => .{ .prefix = 0x66, .opcode = 0xef },
+        .vadd_u8x16 => .{ .prefix = 0x66, .opcode = 0xfc },
+        .vadd_u16x8 => .{ .prefix = 0x66, .opcode = 0xfd },
+        .vadd_u32x4 => .{ .prefix = 0x66, .opcode = 0xfe },
+        .vadd_u64x2 => .{ .prefix = 0x66, .opcode = 0xd4 },
+        .vsub_u8x16 => .{ .prefix = 0x66, .opcode = 0xf8 },
+        .vsub_u16x8 => .{ .prefix = 0x66, .opcode = 0xf9 },
+        .vsub_u32x4 => .{ .prefix = 0x66, .opcode = 0xfa },
+        .vsub_u64x2 => .{ .prefix = 0x66, .opcode = 0xfb },
+        .vmul_u16x8 => .{ .prefix = 0x66, .opcode = 0xd5 },
+        .veq_u8x16 => .{ .prefix = 0x66, .opcode = 0x74 },
+        .veq_u16x8 => .{ .prefix = 0x66, .opcode = 0x75 },
+        .veq_u32x4 => .{ .prefix = 0x66, .opcode = 0x76 },
+        .vgt_i8x16 => .{ .prefix = 0x66, .opcode = 0x64 },
+        .vgt_i16x8 => .{ .prefix = 0x66, .opcode = 0x65 },
+        .vgt_i32x4 => .{ .prefix = 0x66, .opcode = 0x66 },
+        .vqadd_u8x16 => .{ .prefix = 0x66, .opcode = 0xdc },
+        .vqadd_u16x8 => .{ .prefix = 0x66, .opcode = 0xdd },
+        .vqadd_i8x16 => .{ .prefix = 0x66, .opcode = 0xec },
+        .vqadd_i16x8 => .{ .prefix = 0x66, .opcode = 0xed },
+        .vqsub_u8x16 => .{ .prefix = 0x66, .opcode = 0xd8 },
+        .vqsub_u16x8 => .{ .prefix = 0x66, .opcode = 0xd9 },
+        .vqsub_i8x16 => .{ .prefix = 0x66, .opcode = 0xe8 },
+        .vqsub_i16x8 => .{ .prefix = 0x66, .opcode = 0xe9 },
+        .vadd_f32x4 => .{ .prefix = null, .opcode = 0x58 },
+        .vadd_f64x2 => .{ .prefix = 0x66, .opcode = 0x58 },
+        .vsub_f32x4 => .{ .prefix = null, .opcode = 0x5c },
+        .vsub_f64x2 => .{ .prefix = 0x66, .opcode = 0x5c },
+        .vmul_f32x4 => .{ .prefix = null, .opcode = 0x59 },
+        .vmul_f64x2 => .{ .prefix = 0x66, .opcode = 0x59 },
+        .vdiv_f32x4 => .{ .prefix = null, .opcode = 0x5e },
+        .vdiv_f64x2 => .{ .prefix = 0x66, .opcode = 0x5e },
+        .vlow_u8x16 => .{ .prefix = 0x66, .opcode = 0x60 },
+        .vlow_u16x8 => .{ .prefix = 0x66, .opcode = 0x61 },
+        .vlow_u32x4 => .{ .prefix = 0x66, .opcode = 0x62 },
+        .vlow_u64x2 => .{ .prefix = 0x66, .opcode = 0x6c },
+        .vhigh_u8x16 => .{ .prefix = 0x66, .opcode = 0x68 },
+        .vhigh_u16x8 => .{ .prefix = 0x66, .opcode = 0x69 },
+        .vhigh_u32x4 => .{ .prefix = 0x66, .opcode = 0x6a },
+        .vhigh_u64x2 => .{ .prefix = 0x66, .opcode = 0x6d },
+        else => null,
     };
 }
 
+/// Emit a two-operand SSE2 op directly into its destination register when safe.
+fn emitTwoOp(c: anytype, op: ssa.VectorOp, sse: BinarySse, args: []const u32) !void {
+    const lx = c.vecReg(args[0]);
+    const ry = c.vecReg(args[1]);
+    const rd = c.vecReg(args[2]);
+    // Self-PXOR decodes as a zero immediate without reading its operand; stage rhs in xmm1 instead.
+    const self_xor = op == .vxor128 and rd != null and lx == rd and ry == rd;
+    if (rd) |out| {
+        if (lx == out and !self_xor) {
+            const rhs = try operandXmm(c, args[1], 1);
+            return xmmRR(c, sse.prefix, sse.opcode, out, rhs);
+        }
+        if (ry == out and !op.ordered() and !self_xor) {
+            const lhs = try operandXmm(c, args[0], 1);
+            return xmmRR(c, sse.prefix, sse.opcode, out, lhs);
+        }
+        if (ry != out) {
+            try readXmm(c, args[0], out);
+            const rhs = try operandXmm(c, args[1], 1);
+            return xmmRR(c, sse.prefix, sse.opcode, out, rhs);
+        }
+    }
+    try readXmm(c, args[0], 0);
+    const rhs = try operandXmm(c, args[1], 1);
+    try xmmRR(c, sse.prefix, sse.opcode, 0, rhs);
+    try storeXmm(c, args[2], 0);
+}
+
 /// Reduce exactly with SSE2. Word sums need 34 bits, byte sums need 12.
-fn horizontal(c: anytype, op: ssa.VectorOp) !void {
+fn horizontal(c: anytype, op: ssa.VectorOp, src: u32) !void {
     const b = c.b;
     const a = c.a;
-    try b.appendSlice(a, "\xf3\x0f\x6f\x00"); // movdqu xmm0,[rax]
+    try readXmm(c, src, 0);
     if (op == .vsum_f64x2) {
         // Bring the high double into xmm1 and add it to the low one.
         return b.appendSlice(a, "\x66\x0f\x70\xc8\xee\xf2\x0f\x58\xc1" ++ to_rax);
+    }
+    if (op == .max or op == .min) {
+        const opcode: u8 = if (op == .max) 0xde else 0xda;
+        for ([_]u8{ 8, 4, 2, 1 }) |shift| {
+            try xmmMov(c, 1, 0);
+            try xmmShiftImm(c, 0x73, 3, 1, shift);
+            try xmmRR(c, 0x66, opcode, 0, 1);
+        }
+        try gprFromXmm(c, false, .rax, 0);
+        return b.appendSlice(a, "\x0f\xb6\xc0"); // movzx eax,al
     }
     if (op == .vpopcnt128) {
         // Pair adjacent bit fields until every byte holds a count in 0..8.
@@ -231,17 +353,14 @@ fn horizontal(c: anytype, op: ssa.VectorOp) !void {
 
 const ShiftKind = enum { shl, shr, sar };
 
-fn broadcastMask(c: anytype, dst: u3, mask: u32) !void {
+fn broadcastMask(c: anytype, dst: u4, mask: u32) !void {
     try enc.movImm32(c.b, c.a, .rax, mask);
-    try c.b.appendSlice(c.a, &.{
-        0x66, 0x0f, 0x6e, 0xc0 | (@as(u8, dst) << 3),
-        0x66, 0x0f, 0x70, 0xc0 | (@as(u8, dst) << 3) | dst,
-        0x00,
-    });
+    try xmmFromGpr(c, false, dst, .rax);
+    try xmmRRI(c, 0x66, 0x70, dst, dst, 0x00);
 }
 
 /// Immediate lane shift for 16-, 32- or 64-bit lanes (not arithmetic 64-bit, which SSE2 lacks).
-fn shiftImm(c: anytype, dst: u3, width: u8, kind: ShiftKind, by: u8) !void {
+fn shiftImm(c: anytype, dst: u4, width: u8, kind: ShiftKind, by: u8) !void {
     assert(width == 16 or width == 32 or width == 64);
     assert(by > 0);
     assert(by < width);
@@ -252,21 +371,19 @@ fn shiftImm(c: anytype, dst: u3, width: u8, kind: ShiftKind, by: u8) !void {
         64 => 0x73,
         else => unreachable,
     };
-    const ext: u8 = switch (kind) {
+    const ext: u3 = switch (kind) {
         .shl => 6,
         .shr => 2,
         .sar => 4,
     };
-    try c.b.appendSlice(c.a, &.{ 0x66, 0x0f, op, 0xc0 | (ext << 3) | dst, by });
+    try xmmShiftImm(c, op, ext, dst, by);
 }
 
 /// Immediate byte-lane shift in SSE2 using word shifts and masks (or high/low byte word shifts for arithmetic right).
-fn shiftBytes(c: anytype, dst: u3, tmp: u3, kind: ShiftKind, by: u8) !void {
+fn shiftBytes(c: anytype, dst: u4, tmp: u4, kind: ShiftKind, by: u8) !void {
     assert(dst != tmp);
     assert(by > 0);
     assert(by < 8);
-    const d: u8 = dst;
-    const t: u8 = tmp;
     switch (kind) {
         .shl, .shr => {
             try shiftImm(c, dst, 16, kind, by);
@@ -275,18 +392,16 @@ fn shiftBytes(c: anytype, dst: u3, tmp: u3, kind: ShiftKind, by: u8) !void {
             else
                 @as(u8, 0xff) >> @intCast(by);
             try broadcastMask(c, tmp, @as(u32, lane) * 0x0101_0101);
-            try c.b.appendSlice(c.a, &.{ 0x66, 0x0f, 0xdb, 0xc0 | (d << 3) | t });
+            try xmmRR(c, 0x66, 0xdb, dst, tmp);
         },
         .sar => {
             if (by == 7) {
-                return c.b.appendSlice(c.a, &.{
-                    0x66, 0x0f, 0xef, 0xc0 | (t << 3) | t, // pxor tmp, tmp
-                    0x66, 0x0f, 0x64, 0xc0 | (t << 3) | d, // pcmpgtb tmp, dst
-                    0x66, 0x0f, 0x6f, 0xc0 | (d << 3) | t, // movdqa dst, tmp
-                });
+                try xmmRR(c, 0x66, 0xef, tmp, tmp);
+                try xmmRR(c, 0x66, 0x64, tmp, dst);
+                return xmmMov(c, dst, tmp);
             }
             // High byte sits at bits 15..8 for psraw; move low byte there first, then clear the other byte of each.
-            try c.b.appendSlice(c.a, &.{ 0x66, 0x0f, 0x6f, 0xc0 | (t << 3) | d });
+            try xmmMov(c, tmp, dst);
             try shiftImm(c, dst, 16, .sar, by);
             try shiftImm(c, dst, 16, .shr, 8);
             try shiftImm(c, dst, 16, .shl, 8);
@@ -294,73 +409,72 @@ fn shiftBytes(c: anytype, dst: u3, tmp: u3, kind: ShiftKind, by: u8) !void {
             try shiftImm(c, tmp, 16, .sar, 8 + by);
             try shiftImm(c, tmp, 16, .shl, 8);
             try shiftImm(c, tmp, 16, .shr, 8);
-            try c.b.appendSlice(c.a, &.{ 0x66, 0x0f, 0xeb, 0xc0 | (d << 3) | t });
+            try xmmRR(c, 0x66, 0xeb, dst, tmp);
         },
     }
 }
 
-/// Uniform immediate shifts and rotates (`vshli`, `vshri`, `vsari`, `vroli`).
-fn turnShift(c: anytype, op: ssa.VectorOp, aux: u32) !void {
+/// Uniform immediate shifts and rotates (`vshli`, `vshri`, `vsari`, `vroli`) directly into `out`.
+fn turnShift(c: anytype, op: ssa.VectorOp, aux: u32, out: u4) !void {
     const turn = ssa.VectorOp.turn(aux) orelse return error.UnsupportedOp;
     assert(turn.by > 0);
     assert(turn.by < turn.width);
-    try c.b.appendSlice(c.a, "\xf3\x0f\x6f\x00");
+    assert(out != 1);
+    assert(out != 2);
     switch (op) {
         .vshli => if (turn.width == 8)
-            try shiftBytes(c, 0, 1, .shl, turn.by)
+            try shiftBytes(c, out, 1, .shl, turn.by)
         else
-            try shiftImm(c, 0, turn.width, .shl, turn.by),
+            try shiftImm(c, out, turn.width, .shl, turn.by),
         .vshri => if (turn.width == 8)
-            try shiftBytes(c, 0, 1, .shr, turn.by)
+            try shiftBytes(c, out, 1, .shr, turn.by)
         else
-            try shiftImm(c, 0, turn.width, .shr, turn.by),
+            try shiftImm(c, out, turn.width, .shr, turn.by),
         .vsari => if (turn.width == 8)
-            try shiftBytes(c, 0, 1, .sar, turn.by)
+            try shiftBytes(c, out, 1, .sar, turn.by)
         else if (turn.width == 64) {
             if (turn.by == 63) {
-                try shiftImm(c, 0, 32, .sar, 31);
-                return c.b.appendSlice(c.a, "\x66\x0f\x70\xc0\xf5");
+                try shiftImm(c, out, 32, .sar, 31);
+                return xmmRRI(c, 0x66, 0x70, out, out, 0xf5);
             }
             // Smear each qword's sign bit into xmm1 via psrad + pshufd 0xf5, then OR in its top `by` bits.
-            try c.b.appendSlice(c.a, "\x66\x0f\x6f\xc8");
+            try xmmMov(c, 1, out);
             try shiftImm(c, 1, 32, .sar, 31);
-            try c.b.appendSlice(c.a, "\x66\x0f\x70\xc9\xf5");
-            try shiftImm(c, 0, 64, .shr, turn.by);
+            try xmmRRI(c, 0x66, 0x70, 1, 1, 0xf5);
+            try shiftImm(c, out, 64, .shr, turn.by);
             try shiftImm(c, 1, 64, .shl, 64 - turn.by);
-            try c.b.appendSlice(c.a, "\x66\x0f\xeb\xc1");
-        } else try shiftImm(c, 0, turn.width, .sar, turn.by),
+            try xmmRR(c, 0x66, 0xeb, out, 1);
+        } else try shiftImm(c, out, turn.width, .sar, turn.by),
         .vroli => {
-            try c.b.appendSlice(c.a, "\x66\x0f\x6f\xc8");
+            try xmmMov(c, 1, out);
             if (turn.width == 8) {
-                try shiftImm(c, 0, 16, .shl, turn.by);
+                try shiftImm(c, out, 16, .shl, turn.by);
                 try shiftImm(c, 1, 16, .shr, 8 - turn.by);
                 const keep: u8 = @truncate(@as(u16, 0xff) << @intCast(turn.by));
                 try broadcastMask(c, 2, @as(u32, keep) * 0x0101_0101);
                 // `~keep` is `0xff >> (8 - by)`, so one mask isolates both halves.
-                try c.b.appendSlice(c.a, "\x66\x0f\xdb\xc2\x66\x0f\xdf\xd1\x66\x0f\xeb\xc2");
+                try xmmRR(c, 0x66, 0xdb, out, 2);
+                try xmmRR(c, 0x66, 0xdf, 2, 1);
+                try xmmRR(c, 0x66, 0xeb, out, 2);
             } else {
-                try shiftImm(c, 0, turn.width, .shl, turn.by);
+                try shiftImm(c, out, turn.width, .shl, turn.by);
                 try shiftImm(c, 1, turn.width, .shr, turn.width - turn.by);
-                try c.b.appendSlice(c.a, "\x66\x0f\xeb\xc1");
+                try xmmRR(c, 0x66, 0xeb, out, 1);
             }
         },
         else => unreachable,
     }
 }
 
-/// Per-lane variable shifts modulo the lane width.
-fn laneShift(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
+/// Per-lane variable shifts modulo the lane width (operates on `xmm0` and `xmm1`, result in `xmm0`).
+fn laneShift(c: anytype, op: ssa.VectorOp) !void {
     const width_bytes = op.shifts().?;
-    assert(args.len == 3);
     const kind: ShiftKind = switch (op) {
         .vshl_u8x16, .vshl_u16x8, .vshl_u32x4, .vshl_u64x2 => .shl,
         .vshr_u8x16, .vshr_u16x8, .vshr_u32x4, .vshr_u64x2 => .shr,
         .vshr_i8x16, .vshr_i16x8, .vshr_i32x4, .vshr_i64x2 => .sar,
         else => unreachable,
     };
-    try c.b.appendSlice(c.a, "\xf3\x0f\x6f\x00");
-    try c.read(args[1], .rax);
-    try c.b.appendSlice(c.a, "\xf3\x0f\x6f\x08");
     if (width_bytes == 8) {
         // Two 64-bit lanes: shift in GPRs where `cl` already wraps modulo 64.
         try c.b.appendSlice(c.a, "\x66\x0f\x70\xd0\xee\x66\x0f\x70\xd9\xee" ++ to_rax ++ "\x66\x48\x0f\x7e\xc9");
@@ -416,8 +530,68 @@ fn shiftCl64(c: anytype, kind: ShiftKind, dst: enc.Reg) !void {
     };
 }
 
-/// Unaligned 128-bit slots. Load all inputs before storing so the result
-/// may alias either source. XMM0..3 are volatile on SysV and Win64.
+/// Pack even or odd lanes of `dst` then `src` into `dst` (clobbers `src`).
+fn packEvenOdd(c: anytype, dst: u4, src: u4, width_bytes: u8, odd: bool) !void {
+    assert(dst != src);
+    assert(width_bytes == 1 or width_bytes == 2 or width_bytes == 4);
+    if (width_bytes == 4) {
+        return xmmRRI(c, null, 0xc6, dst, src, if (odd) 0xdd else 0x88);
+    }
+    if (width_bytes == 2) {
+        if (!odd) {
+            try shiftImm(c, dst, 32, .shl, 16);
+            try shiftImm(c, src, 32, .shl, 16);
+        }
+        try shiftImm(c, dst, 32, .sar, 16);
+        try shiftImm(c, src, 32, .sar, 16);
+        return xmmRR(c, 0x66, 0x6b, dst, src); // packssdw
+    }
+    if (!odd) {
+        try shiftImm(c, dst, 16, .shl, 8);
+        try shiftImm(c, src, 16, .shl, 8);
+    }
+    try shiftImm(c, dst, 16, .shr, 8);
+    try shiftImm(c, src, 16, .shr, 8);
+    try xmmRR(c, 0x66, 0x67, dst, src); // packuswb
+}
+
+/// 16-byte lookup table in baseline SSE2: `out[i] = idx[i] < 16 ? table[idx[i]] : 0`.
+/// Table is in `xmm0`, indices in `xmm1`; result written to `xmm0`.
+fn lookupTable(c: anytype) !void {
+    const b = c.b;
+    const a = c.a;
+    // Move table bytes into r10 (0..7) and r11 (8..15) so xmm0 becomes the zeroed accumulator.
+    try gprFromXmm(c, true, .r10, 0);
+    try xmmShiftImm(c, 0x73, 3, 0, 8);
+    try gprFromXmm(c, true, .r11, 0);
+    try xmmRR(c, 0x66, 0xef, 0, 0); // pxor xmm0, xmm0
+    for (0..16) |k| {
+        const lane_reg: enc.Reg = if (k < 8) .r10 else .r11;
+        // Splat the low byte of lane_reg into all 16 bytes of xmm3 without ordered unpacks or GPR constants.
+        try enc.movReg64(b, a, .rcx, lane_reg);
+        try enc.andImm64(b, a, .rcx, 0xff);
+        try enc.movReg64(b, a, .rdx, .rcx);
+        try enc.shlImm64(b, a, .rdx, 8);
+        try enc.orReg64(b, a, .rcx, .rdx);
+        try enc.movReg64(b, a, .rdx, .rcx);
+        try enc.shlImm64(b, a, .rdx, 16);
+        try enc.orReg64(b, a, .rcx, .rdx);
+        try xmmFromGpr(c, false, 3, .rcx);
+        try xmmRRI(c, 0x66, 0x70, 3, 3, 0);
+        if (k % 8 != 7) try enc.shrImm64(b, a, lane_reg, 8);
+        if (k == 0) {
+            try xmmRR(c, 0x66, 0xef, 2, 2);
+        } else {
+            try broadcastMask(c, 2, @as(u32, @intCast(k)) * 0x0101_0101);
+        }
+        try xmmRR(c, 0x66, 0x74, 2, 1); // pcmpeqb xmm2, xmm1
+        try xmmRR(c, 0x66, 0xdb, 3, 2); // pand xmm3, xmm2
+        try xmmRR(c, 0x66, 0xeb, 0, 3); // por xmm0, xmm3
+    }
+}
+
+/// 128-bit vector operations over promoted XMM homes (`xmm4..xmm15`) or unaligned memory slots.
+/// Scratch `xmm0..xmm3` are volatile on both SysV and Win64.
 pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
     const a = c.a;
     const b = c.b;
@@ -437,25 +611,118 @@ pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
     if (op == .vwords) {
         try c.read(args[0], .rax);
         try c.read(args[1], .r10);
+        if (c.vecReg(args[2])) |out| {
+            try xmmFromGpr(c, true, out, .rax);
+            try xmmFromGpr(c, true, 1, .r10);
+            return xmmRR(c, 0x66, 0x6c, out, 1);
+        }
         try c.read(args[2], .r11);
         try enc.storeBase64(b, a, .rax, .r11, 0);
         return enc.storeBase64(b, a, .r10, .r11, 8);
     }
-    try c.read(args[0], .rax);
+    if (op == .vload128 or op == .load or op == .vstore128) {
+        const src_reg = c.vecReg(args[0]);
+        const dst_reg = c.vecReg(args[1]);
+        if (src_reg) |sr| {
+            if (dst_reg) |dr| return xmmMov(c, dr, sr);
+            try c.read(args[1], .rax);
+            return xmmStore(c, .rax, sr);
+        }
+        if (dst_reg) |dr| {
+            try c.read(args[0], .rax);
+            return xmmLoad(c, dr, .rax);
+        }
+        try c.read(args[0], .rax);
+        try xmmLoad(c, 0, .rax);
+        try c.read(args[1], .rax);
+        return xmmStore(c, .rax, 0);
+    }
+    if (twoOp(op)) |sse| return emitTwoOp(c, op, sse, args);
     switch (op) {
-        .vword0 => return enc.loadBase64(b, a, .rax, .rax, 0),
-        .vword1 => return enc.loadBase64(b, a, .rax, .rax, 8),
-        .sum, .vsum_u8x16, .vsum_u32x4, .vsum_f64x2, .vpopcnt128 => return horizontal(c, op),
-        .vsplat64 => try b.appendSlice(a, from_rax ++ "\x66\x0f\x6c\xc0"), // punpcklqdq
-        .vsplat32 => try b.appendSlice(a, from_rax ++ "\x66\x0f\x70\xc0\x00"), // pshufd
-        .viota64 => {
-            try b.appendSlice(a, from_rax);
-            try enc.addImm64(b, a, .rax, 1);
-            try b.appendSlice(a, "\x66\x48\x0f\x6e\xc8\x66\x0f\x6c\xc1");
+        .vword0, .vword1 => {
+            const high = op == .vword1;
+            if (c.vecReg(args[0])) |sr| {
+                if (!high) return gprFromXmm(c, true, .rax, sr);
+                try xmmRRI(c, 0x66, 0x70, 0, sr, 0xee);
+                return gprFromXmm(c, true, .rax, 0);
+            }
+            try c.read(args[0], .rax);
+            return enc.loadBase64(b, a, .rax, .rax, if (high) 8 else 0);
         },
-        .vmask_u8x16 => return b.appendSlice(a, "\xf3\x0f\x6f\x00\x66\x0f\xd7\xc0"),
+        .sum, .vsum_u8x16, .vsum_u32x4, .vsum_f64x2, .vpopcnt128, .max, .min => return horizontal(c, op, args[0]),
+        .vsum_u64x2 => {
+            if (c.vecReg(args[0])) |sr| {
+                try gprFromXmm(c, true, .rax, sr);
+                try xmmRRI(c, 0x66, 0x70, 0, sr, 0xee);
+                try gprFromXmm(c, true, .r10, 0);
+                return enc.addReg64(b, a, .rax, .r10);
+            }
+            try c.read(args[0], .rax);
+            try enc.loadBase64(b, a, .r10, .rax, 8);
+            try enc.loadBase64(b, a, .rax, .rax, 0);
+            return enc.addReg64(b, a, .rax, .r10);
+        },
+        .vmask_u8x16 => {
+            const sr = try operandXmm(c, args[0], 0);
+            return pmovmskb(c, .rax, sr);
+        },
+        .shrn => {
+            if (c.f.insts.items(.op)[args[1]] != .const_u64) return error.UnsupportedOp;
+            const by = c.f.constValueAt(args[1]);
+            if (by == 0 or by > 8) return error.UnsupportedOp;
+            try readXmm(c, args[0], 0);
+            try shiftImm(c, 0, 16, .shr, @intCast(by));
+            if (by < 8) {
+                try shiftImm(c, 0, 16, .shl, 8);
+                try shiftImm(c, 0, 16, .shr, 8);
+            }
+            try xmmRR(c, 0x66, 0x67, 0, 0); // packuswb xmm0, xmm0
+            return gprFromXmm(c, true, .rax, 0);
+        },
+        .vsplat64, .vsplat32, .splat, .viota64 => {
+            const out: u4 = c.vecReg(args[1]) orelse 0;
+            try c.read(args[0], .rax);
+            switch (op) {
+                .vsplat64 => {
+                    try xmmFromGpr(c, true, out, .rax);
+                    try xmmRR(c, 0x66, 0x6c, out, out);
+                },
+                .vsplat32 => {
+                    try xmmFromGpr(c, false, out, .rax);
+                    try xmmRRI(c, 0x66, 0x70, out, out, 0x00);
+                },
+                .splat => {
+                    try xmmFromGpr(c, false, out, .rax);
+                    try xmmRR(c, 0x66, 0x60, out, out);
+                    try xmmRR(c, 0x66, 0x61, out, out);
+                    try xmmRRI(c, 0x66, 0x70, out, out, 0x00);
+                },
+                .viota64 => {
+                    try xmmFromGpr(c, true, out, .rax);
+                    try enc.addImm64(b, a, .rax, 1);
+                    try xmmFromGpr(c, true, 1, .rax);
+                    try xmmRR(c, 0x66, 0x6c, out, 1);
+                },
+                else => unreachable,
+            }
+            if (c.vecReg(args[1]) == null) {
+                try c.read(args[1], .rax);
+                try xmmStore(c, .rax, 0);
+            }
+            return;
+        },
+        .vshli, .vshri, .vsari, .vroli => {
+            const out: u4 = c.vecReg(args[1]) orelse 0;
+            try readXmm(c, args[0], out);
+            try turnShift(c, op, aux, out);
+            if (c.vecReg(args[1]) == null) {
+                try c.read(args[1], .rax);
+                try xmmStore(c, .rax, 0);
+            }
+            return;
+        },
         .vcnt128 => {
-            try b.appendSlice(a, "\xf3\x0f\x6f\x00"); // movdqu xmm0,[rax]
+            try readXmm(c, args[0], 0);
             inline for (.{ 1, 2, 4 }, .{ 0x55555555, 0x33333333, 0x0f0f0f0f }) |shift, mask| {
                 try enc.movImm32(b, a, .rax, mask);
                 try b.appendSlice(a, "\x66\x0f\x6e\xd0\x66\x0f\x70\xd2\x00" ++
@@ -464,20 +731,12 @@ pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
             }
         },
         // SSE2 isolates even and odd bytes in independent word lanes.
-        .vpaddl_u8x16 => try b.appendSlice(a, "\xf3\x0f\x6f\x00\x66\x0f\x6f\xc8" ++
-            "\x66\x0f\x71\xf0\x08\x66\x0f\x71\xd0\x08" ++
-            "\x66\x0f\x71\xd1\x08\x66\x0f\xfd\xc1"),
-        .vsum_u64x2 => {
-            try enc.loadBase64(b, a, .r10, .rax, 8);
-            try enc.loadBase64(b, a, .rax, .rax, 0);
-            return enc.addReg64(b, a, .rax, .r10);
+        .vpaddl_u8x16 => {
+            try readXmm(c, args[0], 0);
+            try b.appendSlice(a, "\x66\x0f\x6f\xc8" ++
+                "\x66\x0f\x71\xf0\x08\x66\x0f\x71\xd0\x08" ++
+                "\x66\x0f\x71\xd1\x08\x66\x0f\xfd\xc1");
         },
-        .vload128, .vstore128 => try b.appendSlice(a, "\xf3\x0f\x6f\x00"),
-        .vadd_u64x2,
-        .vadd_u32x4,
-        .vadd_f64x2,
-        .vand128,
-        .vxor128,
         .vmul_u64x2,
         .vmul_u32x4,
         .vmul_u8x16,
@@ -485,19 +744,10 @@ pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
         .vmla_f64x2,
         .vpick128,
         => {
-            try b.appendSlice(a, "\xf3\x0f\x6f\x00");
-            try c.read(args[1], .rax);
-            try b.appendSlice(a, "\xf3\x0f\x6f\x08");
-            if (op.updates()) {
-                try c.read(args[2], .rax);
-                try b.appendSlice(a, "\xf3\x0f\x6f\x18"); // movdqu xmm3,[rax]
-            }
+            try readXmm(c, args[0], 0);
+            try readXmm(c, args[1], 1);
+            if (op.updates()) try readXmm(c, args[2], 3);
             try b.appendSlice(a, switch (op) {
-                .vadd_u64x2 => "\x66\x0f\xd4\xc1",
-                .vadd_u32x4 => "\x66\x0f\xfe\xc1",
-                .vadd_f64x2 => "\x66\x0f\x58\xc1",
-                .vand128 => "\x66\x0f\xdb\xc1",
-                .vxor128 => "\x66\x0f\xef\xc1",
                 // pand xmm0,xmm3; pandn xmm3,xmm1; por xmm0,xmm3
                 .vpick128 => "\x66\x0f\xdb\xc3\x66\x0f\xdf\xd9\x66\x0f\xeb\xc3",
                 // VFMADD213PD xmm0,xmm1,xmm3. Explicit fused ops require
@@ -525,19 +775,14 @@ pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
         },
         .vwindow => {
             const by = ssa.VectorOp.turn(aux).?.by;
-            try b.appendSlice(a, "\xf3\x0f\x6f\x00");
-            try c.read(args[1], .rax);
+            try readXmm(c, args[0], 0);
+            try readXmm(c, args[1], 1);
             // The end of the first moves down, the start of the second up: psrldq xmm0; pslldq xmm1; por.
             try b.appendSlice(
                 a,
-                "\xf3\x0f\x6f\x08\x66\x0f\x73\xd8" ++
-                    [_]u8{by} ++
-                    "\x66\x0f\x73\xf9" ++
-                    [_]u8{16 - by} ++
-                    "\x66\x0f\xeb\xc1",
+                "\x66\x0f\x73\xd8" ++ [_]u8{by} ++ "\x66\x0f\x73\xf9" ++ [_]u8{16 - by} ++ "\x66\x0f\xeb\xc1",
             );
         },
-        .vshli, .vshri, .vsari, .vroli => try turnShift(c, op, aux),
         .vshl_u8x16,
         .vshl_u16x8,
         .vshl_u32x4,
@@ -550,16 +795,50 @@ pub fn vector(c: anytype, op: ssa.VectorOp, aux: u32, args: []const u32) !void {
         .vshr_i16x8,
         .vshr_i32x4,
         .vshr_i64x2,
-        => try laneShift(c, op, args),
-        else => {
-            if (!op.lanewise()) return error.UnsupportedOp;
-            try b.appendSlice(a, "\xf3\x0f\x6f\x00");
-            try c.read(args[1], .rax);
-            try b.appendSlice(a, "\xf3\x0f\x6f\x08");
-            try b.appendSlice(a, lanewise(op));
-            try b.append(a, 0xc1);
+        => {
+            try readXmm(c, args[0], 0);
+            try readXmm(c, args[1], 1);
+            try laneShift(c, op);
         },
+        .veven_u8x16, .veven_u16x8, .veven_u32x4, .vodd_u8x16, .vodd_u16x8, .vodd_u32x4 => {
+            const width_bytes: u8 = switch (op) {
+                .veven_u8x16, .vodd_u8x16 => 1,
+                .veven_u16x8, .vodd_u16x8 => 2,
+                .veven_u32x4, .vodd_u32x4 => 4,
+                else => unreachable,
+            };
+            const odd = op == .vodd_u8x16 or op == .vodd_u16x8 or op == .vodd_u32x4;
+            try readXmm(c, args[0], 0);
+            try readXmm(c, args[1], 1);
+            try packEvenOdd(c, 0, 1, width_bytes, odd);
+        },
+        .vpairs_u8x16, .vpairs_u16x8, .vpairs_u32x4 => {
+            const width_bytes: u8 = switch (op) {
+                .vpairs_u8x16 => 1,
+                .vpairs_u16x8 => 2,
+                .vpairs_u32x4 => 4,
+                else => unreachable,
+            };
+            const add_op: u8 = switch (op) {
+                .vpairs_u8x16 => 0xfc,
+                .vpairs_u16x8 => 0xfd,
+                .vpairs_u32x4 => 0xfe,
+                else => unreachable,
+            };
+            try readXmm(c, args[0], 0);
+            try readXmm(c, args[1], 1);
+            try xmmMov(c, 2, 0);
+            try xmmMov(c, 3, 1);
+            try packEvenOdd(c, 0, 1, width_bytes, false);
+            try packEvenOdd(c, 2, 3, width_bytes, true);
+            try xmmRR(c, 0x66, add_op, 0, 2);
+        },
+        .tbl => {
+            try readXmm(c, args[0], 0);
+            try readXmm(c, args[1], 1);
+            try lookupTable(c);
+        },
+        else => return error.UnsupportedOp,
     }
-    try c.read(args[count - 1], .rax);
-    try b.appendSlice(a, "\xf3\x0f\x7f\x00");
+    try storeXmm(c, args[count - 1], 0);
 }

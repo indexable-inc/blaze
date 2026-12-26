@@ -675,3 +675,285 @@ test "native x86_64 SSE2 vector shifts and rotates match ssa.meaning across widt
         }
     }
 }
+
+test "native x86_64 SSE2 narrowing, pack, splat, minmax and tbl match ssa.meaning" {
+    const host = @import("builtin");
+    if (host.cpu.arch != .x86_64) return error.SkipZigTest;
+    const a = testing.allocator;
+    const x86 = @import("../x86_64.zig");
+    const mode: x86.CodegenMode = if (host.os.tag == .windows) .native_windows else .native;
+
+    const samples = [_][2]u64{
+        .{ 0x80ff_7f00_01fe_8081, 0x7fff_ffff_8000_0000 },
+        .{ 0x0f0e_0d0c_0b0a_0908, 0x0706_0504_0302_0100 },
+        .{ 0xff10_200f_0001_0e80, 0x1105_0302_1004_00fe },
+    };
+    const binary_ops = [_]ssa.VectorOp{
+        .veven_u8x16,  .veven_u16x8,  .veven_u32x4,
+        .vodd_u8x16,   .vodd_u16x8,   .vodd_u32x4,
+        .vpairs_u8x16, .vpairs_u16x8, .vpairs_u32x4,
+        .tbl,
+    };
+    var mod: Module = .{};
+    defer mod.deinit(a);
+
+    var bin_ids: [binary_ops.len]ssa.FnId = undefined;
+    for (binary_ops, 0..) |op, i| {
+        var b = try fixture.builder("vbin", &.{ .ptr, .ptr, .ptr });
+        defer b.deinit();
+        const x_ptr = try b.param(0);
+        const y_ptr = try b.param(1);
+        const dst = try b.param(2);
+        _ = try b.vector(op, x_ptr, y_ptr, dst);
+        try b.ret(try b.load64(dst, 0));
+        bin_ids[i] = try mod.addFunction(a, try b.finish());
+    }
+    var splat_id: ssa.FnId = undefined;
+    {
+        var b = try fixture.builder("vsplat", &.{ .u64, .ptr });
+        defer b.deinit();
+        const byte = try b.param(0);
+        const dst = try b.param(1);
+        _ = try b.vector(.splat, byte, ssa.NONE, dst);
+        try b.ret(try b.load64(dst, 0));
+        splat_id = try mod.addFunction(a, try b.finish());
+    }
+    var max_id: ssa.FnId = undefined;
+    var min_id: ssa.FnId = undefined;
+    inline for (.{ ssa.VectorOp.max, ssa.VectorOp.min }, .{ &max_id, &min_id }) |op, out_id| {
+        var b = try fixture.builder("vreduce", &.{.ptr});
+        defer b.deinit();
+        try b.ret(try b.vector(op, try b.param(0), ssa.NONE, ssa.NONE));
+        out_id.* = try mod.addFunction(a, try b.finish());
+    }
+    var shrn_ids: [8]ssa.FnId = undefined;
+    for (1..9) |by| {
+        var b = try fixture.builder("vshrn", &.{.ptr});
+        defer b.deinit();
+        try b.ret(try b.vector(.shrn, try b.param(0), try b.constU64(by), ssa.NONE));
+        shrn_ids[by - 1] = try mod.addFunction(a, try b.finish());
+    }
+    // Promoted XMM loop: two vector accumulators swap and add across iterations without spilling.
+    var loop_id: ssa.FnId = undefined;
+    {
+        var b = try ssa.SsaBuilder.init(a, "vloop", &.{ .ptr, .u64 }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const rounds = try b.param(1);
+        try b.writeVar(0, entry, try b.load128(.u8x16, p, 0));
+        try b.writeVar(1, entry, try b.load128(.u8x16, p, 16));
+        try b.writeVar(2, entry, rounds);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const x = try b.readVar(0, head);
+        const y = try b.readVar(1, head);
+        try b.writeVar(0, head, y);
+        try b.writeVar(1, head, try b.v128(.vadd_u8x16, x, y));
+        const left = try b.sub(try b.readVar(2, head), try b.constU64(1));
+        try b.writeVar(2, head, left);
+        try b.branch(left, head, exit);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.store128(p, try b.readVar(0, exit), 0);
+        try b.store128(p, try b.readVar(1, exit), 16);
+        try b.ret(ssa.NONE);
+        loop_id = try mod.addFunction(a, try b.finish());
+    }
+
+    var image = try x86.compileModule(a, &mod, mode);
+    defer image.deinit(a);
+    var arena = try jit.JitArena.load(a, &image);
+    defer arena.deinit();
+
+    for (binary_ops, bin_ids) |op, id| {
+        const f = try arena.getFn(*const fn (usize, usize, usize) callconv(.c) u64, id);
+        for (samples) |x_val| {
+            for (samples) |y_val| {
+                const want = ssa.meaning.packet(op.encode(), x_val, y_val).?;
+                var out: [2]u64 align(16) = @splat(0);
+                try testing.expectEqual(want[0], f(@intFromPtr(&x_val), @intFromPtr(&y_val), @intFromPtr(&out)));
+                try testing.expectEqual(want, out);
+                var x_alias = x_val;
+                try testing.expectEqual(want[0], f(@intFromPtr(&x_alias), @intFromPtr(&y_val), @intFromPtr(&x_alias)));
+                try testing.expectEqual(want, x_alias);
+                var y_alias = y_val;
+                try testing.expectEqual(want[0], f(@intFromPtr(&x_val), @intFromPtr(&y_alias), @intFromPtr(&y_alias)));
+                try testing.expectEqual(want, y_alias);
+            }
+        }
+    }
+    for ([_]u64{ 0, 1, 0x7f, 0x80, 0xff, 0x1234_5678 }) |byte| {
+        const want = ssa.meaning.packet(ssa.VectorOp.splat.encode(), .{ byte, 0 }, .{ 0, 0 }).?;
+        var out: [2]u64 align(16) = @splat(0);
+        try testing.expectEqual(want[0], try arena.call2(splat_id, byte, @intFromPtr(&out)));
+        try testing.expectEqual(want, out);
+    }
+    for (samples) |x_val| {
+        try testing.expectEqual(
+            ssa.meaning.packet(ssa.VectorOp.max.encode(), x_val, x_val).?[0],
+            try arena.call1(max_id, @intFromPtr(&x_val)),
+        );
+        try testing.expectEqual(
+            ssa.meaning.packet(ssa.VectorOp.min.encode(), x_val, x_val).?[0],
+            try arena.call1(min_id, @intFromPtr(&x_val)),
+        );
+        for (1..9) |by| {
+            try testing.expectEqual(
+                ssa.meaning.packet(ssa.VectorOp.shrn.encode(), x_val, .{ by, 0 }).?[0],
+                try arena.call1(shrn_ids[by - 1], @intFromPtr(&x_val)),
+            );
+        }
+    }
+    // Check promoted XMM loop matches scalar reference and allocates no stack frame on SysV.
+    var buf: [32]u8 align(16) = undefined;
+    for (0..32) |i| buf[i] = @intCast((i * 7 + 3) & 0xff);
+    var ref = buf;
+    for (0..20) |_| {
+        var next: [16]u8 = undefined;
+        for (0..16) |j| next[j] = ref[j] +% ref[16 + j];
+        @memcpy(ref[0..16], ref[16..32]);
+        @memcpy(ref[16..32], &next);
+    }
+    const loop_fn = try arena.getFn(*const fn (usize, u64) callconv(.c) void, loop_id);
+    loop_fn(@intFromPtr(&buf), 20);
+    try testing.expectEqualSlices(u8, &ref, &buf);
+    if (mode == .native) try testing.expectEqual(@as(u32, 0), image.fn_frame_sizes.items[loop_id]);
+}
+
+test "native x86_64 promoted XMM pressure (xmm4..xmm15), aliasing and across-call survival" {
+    const host = @import("builtin");
+    if (host.cpu.arch != .x86_64) return error.SkipZigTest;
+    const a = testing.allocator;
+    const x86 = @import("../x86_64.zig");
+    const mode: x86.CodegenMode = if (host.os.tag == .windows) .native_windows else .native;
+
+    var mod: Module = .{};
+    defer mod.deinit(a);
+
+    // Helper callee that clobbers volatile XMM registers by doing vector arithmetic on its buffer.
+    var clobber_id: ssa.FnId = undefined;
+    {
+        var b = try ssa.SsaBuilder.init(a, "clobber", &.{.ptr}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const p = try b.param(0);
+        const s0 = try b.stackAlloc(16, 16);
+        const s1 = try b.stackAlloc(16, 16);
+        _ = try b.vector(.vsplat64, try b.constU64(0xdead_beef_cafe_babe), ssa.NONE, s0);
+        _ = try b.vector(.vload128, p, ssa.NONE, s1);
+        _ = try b.vector(.vxor128, s0, s1, s1);
+        try b.ret(try b.vector(.vsum_u64x2, s1, ssa.NONE, ssa.NONE));
+        clobber_id = try mod.addFunction(a, try b.finish());
+    }
+
+    // 1. High register pressure: 12 live vector accumulators in a loop (forces xmm8..xmm15 with REX.R + REX.B),
+    // exercising subtraction, comparison, unpack, self-xor, and immediate rotates in promoted registers.
+    var pressure_id: ssa.FnId = undefined;
+    {
+        var b = try ssa.SsaBuilder.init(a, "pressure", &.{ .ptr, .u64 }, .void);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const n = try b.param(1);
+        for (0..12) |k| {
+            try b.writeVar(@intCast(k), entry, try b.load128(.u32x4, p, @intCast(k * 16)));
+        }
+        try b.writeVar(12, entry, n);
+        try b.jump(head);
+        b.switchToBlock(head);
+        var vals: [12]u32 = undefined;
+        for (0..12) |k| vals[k] = try b.readVar(@intCast(k), head);
+        // Cross-register ops hitting xmm8..xmm15 as both dst and src.
+        for (0..12) |k| {
+            const other = vals[(k + 7) % 12];
+            const next = switch (k % 5) {
+                0 => try b.v128(.vsub_u32x4, vals[k], other),
+                1 => try b.v128(.vgt_i32x4, vals[k], other),
+                2 => try b.v128(.vlow_u32x4, vals[k], other),
+                3 => try b.v128(.vhigh_u32x4, vals[k], other),
+                else => try b.turned(.vroli, vals[k], .{ .width = 32, .by = 5 }),
+            };
+            try b.writeVar(@intCast(k), head, try b.v128(.vxor128, next, vals[(k + 1) % 12]));
+        }
+        const left = try b.sub(try b.readVar(12, head), try b.constU64(1));
+        try b.writeVar(12, head, left);
+        try b.branch(left, head, exit);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        // Self-XOR on a promoted slot produces zero while reading its operand.
+        const zeroed = try b.v128(.vxor128, try b.readVar(11, exit), try b.readVar(11, exit));
+        for (0..11) |k| try b.store128(p, try b.readVar(@intCast(k), exit), @intCast(k * 16));
+        try b.store128(p, zeroed, 11 * 16);
+        try b.ret(ssa.NONE);
+        pressure_id = try mod.addFunction(a, try b.finish());
+    }
+
+    // 2. Promoted vectors live across both direct and indirect calls.
+    var calls_id: ssa.FnId = undefined;
+    {
+        var b = try ssa.SsaBuilder.init(a, "across_calls", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.sealBlock(0);
+        const p = try b.param(0);
+        const tag = try b.param(1);
+        const v0 = try b.load128(.u32x4, p, 0);
+        const v1 = try b.load128(.u32x4, p, 16);
+        const sum0 = try b.v128(.vadd_u32x4, v0, v1);
+        const c0 = try b.call(clobber_id, .u64, &.{p});
+        const fn_ptr = try b.fnPtr(clobber_id);
+        const c1 = try b.callIndirect(fn_ptr, .u64, &.{p});
+        const sum1 = try b.v128(.vxor128, sum0, v0);
+        try b.store128(p, sum1, 32);
+        try b.ret(try b.add(try b.add(c0, c1), tag));
+        calls_id = try mod.addFunction(a, try b.finish());
+    }
+
+    var image = try x86.compileModule(a, &mod, mode);
+    defer image.deinit(a);
+    var arena = try jit.JitArena.load(a, &image);
+    defer arena.deinit();
+
+    // Verify pressure kernel against ssa.meaning.packet reference.
+    var state: [12][2]u64 align(16) = undefined;
+    for (0..12) |k| state[k] = .{ 0x1000_0001 * (k + 1), 0xf000_0003 ^ (k * 0x0101_0101_0101_0101) };
+    var ref = state;
+    for (0..8) |_| {
+        const prev = ref;
+        for (0..12) |k| {
+            const other = prev[(k + 7) % 12];
+            const aux: u32 = switch (k % 5) {
+                0 => ssa.VectorOp.vsub_u32x4.encode(),
+                1 => ssa.VectorOp.vgt_i32x4.encode(),
+                2 => ssa.VectorOp.vlow_u32x4.encode(),
+                3 => ssa.VectorOp.vhigh_u32x4.encode(),
+                else => (ssa.VectorOp.Turn{ .width = 32, .by = 5 }).encode(.vroli),
+            };
+            const next = ssa.meaning.packet(aux, prev[k], other).?;
+            ref[k] = ssa.meaning.packet(ssa.VectorOp.vxor128.encode(), next, prev[(k + 1) % 12]).?;
+        }
+    }
+    ref[11] = .{ 0, 0 };
+    const pressure_fn = try arena.getFn(*const fn (usize, u64) callconv(.c) void, pressure_id);
+    pressure_fn(@intFromPtr(&state), 8);
+    try testing.expectEqualSlices([2]u64, &ref, &state);
+
+    // Verify across-call preservation.
+    var cbuf: [3][2]u64 align(16) = .{
+        .{ 0x1111_2222_3333_4444, 0x5555_6666_7777_8888 },
+        .{ 0x0102_0304_0506_0708, 0x090a_0b0c_0d0e_0f10 },
+        .{ 0, 0 },
+    };
+    const want_sum0 = ssa.meaning.packet(ssa.VectorOp.vadd_u32x4.encode(), cbuf[0], cbuf[1]).?;
+    const want_out = ssa.meaning.packet(ssa.VectorOp.vxor128.encode(), want_sum0, cbuf[0]).?;
+    _ = try arena.call2(calls_id, @intFromPtr(&cbuf), 7);
+    try testing.expectEqual(want_out, cbuf[2]);
+}
