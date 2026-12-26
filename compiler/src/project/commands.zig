@@ -2302,12 +2302,14 @@ pub fn make(
     var built: Built = .{ .what = try optimization.identity(a, try build_options.identity(a, target)) };
     if (build_options.script_inputs) |trace| trace.options = built.what;
     // The library of a caller has no record of what it used, and `-o` is a place from the current directory.
+    // `--freeze` writes a second program, and the record does not cover it.
     // A reused executable has no per-instance capability evidence.
     const audit_caps = build_options.result != null or
         build_options.limits.len != 0 or
         build_options.caps_default != null;
     const from: From = if (lib == null and
         build_options.output == null and
+        build_options.freeze == null and
         optimization.map == null and
         optimization.inventory == null and
         build_options.explain == null and

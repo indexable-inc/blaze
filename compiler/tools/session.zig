@@ -275,3 +275,28 @@ test "a Blaze constant parses package data again after an edit of equal length" 
         try t.expectEqual(expected, result.term.exited);
     }
 }
+
+test "an unchanged build still writes the program that --freeze asks for" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const blaze = try Io.Dir.cwd().realPathFileAlloc(io, exe, a);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "app.rs",
+        .data = "fn main() { println!(\"{}\", std::env::args().count()); }",
+    });
+    for ([_][]const S{
+        &.{ blaze, "build", "app.rs", "--opt", "speed" },
+        &.{ blaze, "build", "app.rs", "--opt", "speed", "--freeze", "one" },
+        &.{ blaze, "build", "app.rs", "--opt", "speed", "--freeze", "two" },
+    }) |argv| {
+        const result = try process.run(a, io, .{ .argv = argv, .cwd = .{ .path = root } });
+        errdefer debug.print("{s}{s}", .{ result.stderr, result.stdout });
+        try t.expect(result.term.success());
+        if (argv.len == 5) continue;
+        try t.expect((try tmp.dir.readFileAlloc(io, argv[6], a, .unlimited)).len != 0);
+    }
+}
