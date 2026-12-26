@@ -1521,7 +1521,7 @@ const Project = struct {
             unit("entry", "entry.rs"),
         };
         units[0].features = if (f.contains(.feature)) &.{"wide"} else &.{};
-        units[0].package.overflowing = if (f.contains(.forbid)) .forbidden else .wrong;
+        units[0].package.lints = .{ .ruled = .initFill(if (f.contains(.forbid)) .forbidden else .wrong) };
         units[1].dependencies = &.{.{ .extern_name = "leaf", .unit = 0 }};
         units[2].dependencies = &.{.{ .extern_name = manifest.dependencies.items[0].name, .unit = 1 }};
         units[2].edition = .blaze;

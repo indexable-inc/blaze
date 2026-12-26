@@ -1180,6 +1180,43 @@ test "rust.reuse types, traits and impls in an edited body count everywhere" {
     });
 }
 
+test "rust.reuse a number that its type cannot hold hears the attributes that are there now" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const lint = "#[allow(overflowing_literals)] ";
+    const head = "pub fn f(_x:[u8;{let _y:u8=256;1}]) {";
+    const allows = head ++ "#![allow(overflowing_literals)]}";
+    // The third clean check makes the image. Then the body is all that is edited.
+    try compareSteps(4, &.{
+        .{ .lib = allows, .part = "", .edited = null, .faults = false },
+        .{ .lib = allows, .part = "", .edited = null, .faults = false },
+        .{ .lib = head ++ "#![allow(overflowing_literals)] 1;}", .part = "", .edited = null, .faults = false },
+        .{ .lib = head ++ "}", .part = "", .edited = 1, .faults = true },
+    });
+    // Before there is an image, a crate whose parts have the digests that they had is not asked again. The body's
+    // attributes speak of the numbers before it too.
+    const signature = "pub fn f<T>() where fn([u8;{let _y:u8=256;1}]):Sized {";
+    inline for (.{ "", "#![forbid(overflowing_literals)]" }) |after| try compareSteps(4, &.{
+        .{ .lib = signature ++ "#![allow(overflowing_literals)]}", .part = "", .edited = null, .faults = false },
+        .{ .lib = signature ++ after ++ "}", .part = "", .edited = null, .faults = true },
+    });
+    // A constant of an item, with nothing but the number in it.
+    inline for (.{
+        .{ "#[repr(u8)] pub enum E {", "A=256}" },
+        .{ "", "#[repr(i32)] pub enum E {A=0x8000_0000}" },
+        .{ "#[repr(i8)] pub enum E {", "A=-129}" },
+        .{ "pub struct S<const N:u8>; ", "pub type T=S<256>;" },
+        .{ "pub struct S<const N:u8>; ", "pub fn f(_:S<256>) {}" },
+        .{ "pub struct S<const N:u8>; pub fn f() {", "let _x=S::<256>;}" },
+        .{ "", "pub struct S<const N:u8=256>;" },
+    }) |x| {
+        errdefer debug.print("{s}{s}\n", .{ x[0], x[1] });
+        try compareSteps(4, &.{
+            .{ .lib = x[0] ++ lint ++ x[1], .part = "", .edited = null, .faults = false },
+            .{ .lib = x[0] ++ x[1], .part = "", .edited = null, .faults = true },
+        });
+    }
+}
+
 test "rust.reuse an item that its attributes left out is read again once it counts, and moves those after it" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const head = "#![feature(rustc_attrs)] #[rustc_builtin_macro(line)] macro_rules! at {()=>{}} mod part;\n";

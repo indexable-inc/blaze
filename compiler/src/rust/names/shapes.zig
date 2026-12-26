@@ -176,7 +176,7 @@ const shapes = std.StaticStringMap(Shape).initComptime(blk: {
     for (.{ "rustc_align", "rustc_align_static" }) |n| {
         out = out ++ .{.{ n, Shape{ .one = .{ .number = true, .extra = .attribute_alignment } } }};
     }
-    for (.{ "allow", "warn", "deny", "forbid", "expect" }) |n| out = out ++ .{.{ n, Shape.lints }};
+    for (std.meta.fieldNames(@import("../package/model.zig").Level)) |n| out = out ++ .{.{ n, Shape.lints }};
     for (.{
         "cfi_encoding",             "link_name",  "link_section",          "export_name",
         "crate_type",               "crate_name", "recursion_limit",       "type_length_limit",
@@ -284,11 +284,11 @@ pub fn check(v: tt.View, name: Str, start: u32, end: u32, unchecked_lints: *bool
         },
         .lints => {
             var items = r.list(r.all) orelse return .malformed_attribute;
+            const model = @import("../package/model.zig");
+            const level = std.meta.stringToEnum(model.Level, name).?;
             while (items.next()) |item| {
                 if (r.single(item)) |tag| {
-                    if (tt.ident(tag) and @import("../package/model.zig").uncheckedLint(v.word(item.start), name)) {
-                        unchecked_lints.* = true;
-                    }
+                    if (tt.ident(tag) and model.uncheckedLint(v.word(item.start), level)) unchecked_lints.* = true;
                     continue;
                 }
                 const value = r.value(.{ .start = item.start + 1, .end = item.end }) orelse continue;

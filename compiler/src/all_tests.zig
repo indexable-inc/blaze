@@ -274,9 +274,11 @@ comptime {
     _ = @import("rust/names/defs.zig");
     _ = @import("rust/names/files.zig");
     _ = @import("rust/names/format.zig");
+    _ = @import("rust/names/gates.zig");
     _ = @import("rust/names/imports.zig");
     _ = @import("rust/names/interpolation.zig");
     _ = @import("rust/names/late.zig");
+    _ = @import("rust/names/lints.zig");
     _ = @import("rust/names/match.zig");
     _ = @import("rust/names/modes.zig");
     _ = @import("rust/names/modules.zig");
@@ -300,6 +302,7 @@ comptime {
     _ = @import("rust/package/lock.zig");
     _ = @import("rust/package/manifest.zig");
     _ = @import("rust/package/mod.zig");
+    _ = @import("rust/package/model.zig");
     _ = @import("rust/package/no_script.zig");
     _ = @import("rust/package/oracle.zig");
     _ = @import("rust/package/package_file.zig");
@@ -311,6 +314,7 @@ comptime {
     _ = @import("rust/package/reach.zig");
     _ = @import("rust/package/references.zig");
     _ = @import("rust/package/semver.zig");
+    _ = @import("rust/package/solve.zig");
     _ = @import("rust/package/targets.zig");
     _ = @import("rust/package/test_writes.zig");
     _ = @import("rust/package/toml.zig");

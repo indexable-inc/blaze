@@ -229,7 +229,8 @@ pub const Crate = struct {
             if (tree.tag(n) != .attr) continue;
             try c.entries.items[d.index].attrs.append(c.a, place(n));
             const attr = tree.as(.attr, n);
-            if (!mem.eql(u8, c.symbols.get(c.sym(tree.token(attr.path))), "lang")) continue;
+            const word = @import("../names/attrs.zig").wordOf(tree, &c.source.tokens, n);
+            if (word != @import("../symbols.zig").known("lang")) continue;
             const start = @backingInt(attr.args.start);
             if (start + 2 != @backingInt(attr.args.end)) return error.BadLang;
             const value = c.symbols.get(c.source.tokens.text.at(start + 1));

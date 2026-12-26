@@ -309,7 +309,7 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     const outer = c.scope(owner);
     const d = try c.add(
         .{ .kind = .module, .name = .empty, .parent = owner, .place = at, .vis = .{ .restricted = outer } },
-        .{},
+        .{ .places = around.heard.places },
     );
     try c.table.block(d, outer);
     const ctx: Context = .{ .parent = d, .scope = d, .dir = Dir.root(from.file) };
@@ -581,11 +581,10 @@ const Walk = struct {
             if (c.proc(at)) |tokens| {
                 try walk.output(ctx, at, tokens);
                 if (c.provided.get(at).?.derive_helpers != null) continue;
-                const tr = c.ast(at.buffer);
-                if (tr.tag(at.node) == .attr) {
-                    const attr = tr.as(.attr, at.node);
-                    const s = c.view(at.buffer).word(@backingInt(tr.token(attr.path)));
-                    if (!mem.eql(u8, s, "derive") and !mem.eql(u8, s, "derive_const")) return;
+                if (c.ast(at.buffer).tag(at.node) == .attr) {
+                    const known = @import("../symbols.zig").known;
+                    const word = attrs.wordAt(c, at);
+                    if (word != known("derive") and word != known("derive_const")) return;
                 }
             }
         }

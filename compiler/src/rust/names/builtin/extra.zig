@@ -9,11 +9,12 @@ const Place = @import("../defs.zig").Place;
 const tt = @import("../tt.zig");
 const lang = @import("input.zig").lang;
 const generic = @import("generics.zig");
+const wordAt = @import("../attrs.zig").wordAt;
+const known = @import("../../symbols.zig").known;
 const Def = ids.Def;
 const Str = []const u8;
 const Bytes = std.ArrayList(u8);
 const Kind = enum { From, Reborrow, CoerceShared };
-const Attr = @FieldType(tree.Node, "attr");
 const Item = @FieldType(tree.Node, "item_struct");
 const A = std.mem.Allocator;
 
@@ -21,16 +22,10 @@ fn eq(x: Str, y: Str) bool {
     return std.mem.eql(u8, x, y);
 }
 
-fn hasName(t: *const tree.Tree, v: tt.View, x: Attr, comptime key: Str) bool {
-    const q = t.as(.path, x.path);
-    if (q.global == .yes or q.segments.len != 1) return false;
-    return v.tokens.text.at(@backingInt(t.token(t.list(q.segments)[0]))) == @import("../../symbols.zig").known(key);
-}
-
 pub fn helper(c: *Crate, scope: Def, p: Place, at: Place) !bool {
     const t = c.ast(at.buffer);
     const v = c.view(at.buffer);
-    if (!hasName(t, v, t.as(.attr, at.node), "coerce_shared")) return false;
+    if (wordAt(c, at) != known("coerce_shared")) return false;
     if (t.tag(p.node) != .item_struct) return false;
     const fields = t.as(.item_struct, p.node);
     var path: std.ArrayList(ids.Symbol) = .empty;
@@ -38,9 +33,11 @@ pub fn helper(c: *Crate, scope: Def, p: Place, at: Place) !bool {
     for (t.list(fields.attrs)) |n| {
         if (t.tag(n) != .attr) continue;
         const x = t.as(.attr, n);
-        if (!c.builtins.attributes.derives.contains(.{ .buffer = at.buffer, .node = n }) and
-            !hasName(t, v, x, "derive") and
-            !hasName(t, v, x, "derive_const"))
+        const place: Place = .{ .buffer = at.buffer, .node = n };
+        const word = wordAt(c, place);
+        if (!c.builtins.attributes.derives.contains(place) and
+            word != known("derive") and
+            word != known("derive_const"))
         {
             continue;
         }
@@ -166,11 +163,9 @@ fn shared(c: *Crate, d: Def, p: Place, g: tree.Index) !Input {
     const v = c.view(p.buffer);
     var arg: ?tree.Range = null;
     for (c.attrs(d)) |at| {
-        if (t.tag(at.node) != .attr) continue;
-        const x = t.as(.attr, at.node);
-        if (!hasName(t, v, x, "coerce_shared")) continue;
+        if (wordAt(c, at) != known("coerce_shared")) continue;
         if (arg != null) return error.DuplicateSharedTarget;
-        arg = x.args;
+        arg = t.as(.attr, at.node).args;
     }
     const range = arg orelse return error.MissingSharedTarget;
     const first = @backingInt(range.start);

@@ -156,6 +156,13 @@ const Solver = struct {
         return other;
     }
 
+    /// Whether somebody else maintains the package in a folder that `parent` asks for with `d`. A path that an outside
+    /// package writes leads to another one of its author's. A `[patch]` of the user is no path of `d`: it puts the
+    /// user's own package there, whoever asks for it.
+    fn outside(d: m.Dep, parent: m.Package) bool {
+        return d.git != null or d.fetched or (d.path != null and parent.lints == .capped);
+    }
+
     fn choose(s: *Solver, provider: anytype, parent: usize, d: m.Dep, host: bool) !usize {
         const req = try sv.Req.parse(d.req);
         var path = d.path;
@@ -184,7 +191,9 @@ const Solver = struct {
         if (path) |dir| {
             const key: LocalKey = .{ .dir = dir, .git_source = git_source };
             const id = s.locals.get(key) orelse blk: {
-                const i = try s.add(try provider.local(dir), host, false, null, git_source);
+                var p = try provider.local(dir);
+                if (outside(d, s.nodes.items[parent].p)) p.lints = .capped;
+                const i = try s.add(p, host, false, null, git_source);
                 try s.locals.put(s.a, key, i);
                 break :blk i;
             };
@@ -298,7 +307,8 @@ const Solver = struct {
             return error.VersionConflict;
         };
         s.next += 1;
-        const p = try provider.registry(d.package, r);
+        var p = try provider.registry(d.package, r);
+        p.lints = .capped;
         if (!eq(p.name, d.package) or !eq(p.version, r.text)) return error.RegistryMismatch;
         const id = try s.add(p, host, false, idx, null);
         try selected.append(s.a, .{ .v = r.version, .id = id });
@@ -427,4 +437,46 @@ pub fn resolve(a: A, provider: anytype, in: Inputs) ![]m.Node {
         };
     }
     return error.ResolutionBudget;
+}
+
+test "rust.package the lints of a user's own patch are heard, whoever asks for the package" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const Shelf = struct {
+        const only: Record = .{
+            .version = sv.Version.parse("1.0.0") catch unreachable,
+            .text = "1.0.0",
+            .yanked = false,
+            .line = "",
+        };
+
+        fn package(name: S, needs: []const m.Dep) m.Package {
+            return .{ .name = name, .version = "1.0.0", .deps = needs, .dir = name };
+        }
+
+        pub fn local(_: @This(), dir: S) !m.Package {
+            return package(dir, &.{});
+        }
+
+        pub fn records(_: @This(), _: S) ![]const Record {
+            return &.{only};
+        }
+
+        pub fn registry(_: @This(), name: S, _: Record) !m.Package {
+            return package(name, &.{.{ .name = "inner", .package = "inner", .req = "1" }});
+        }
+
+        pub fn prepare(_: @This(), _: A, _: []const m.Dep, _: []const m.Request, _: []const m.Patch) !void {}
+    };
+    const app = Shelf.package("app", &.{.{ .name = "outer", .package = "outer", .req = "1" }});
+    const nodes = try resolve(arena.allocator(), Shelf{}, .{
+        .roots = &.{app},
+        .patches = &.{.{ .package = "inner", .source = .{ .path = "inner" } }},
+    });
+    try t.expectEqual(3, nodes.len);
+    for (nodes, [_]S{ "app", "outer", "inner" }, [_]std.meta.Tag(m.Lints){ .ruled, .capped, .ruled }) |n, name, lints| {
+        try t.expectEqualStrings(name, n.pkg.name);
+        try t.expectEqual(lints, std.meta.activeTag(n.pkg.lints));
+    }
 }

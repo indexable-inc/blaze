@@ -290,11 +290,8 @@ const Writer = struct {
             var non_exhaustive = false;
             var marked = false;
             for (w.c.attrs(d)) |attr| {
-                if (w.t.tag(attr.node) != .attr) continue;
+                const key = w.c.text(@import("../attrs.zig").wordAt(w.c, attr) orelse continue);
                 const a = w.t.as(.attr, attr.node);
-                const path = w.t.as(.path, a.path);
-                if (path.global == .yes or path.segments.len != 1) continue;
-                const key = w.v.word(@backingInt(w.t.token(w.t.list(path.segments)[0])));
                 if (mem.eql(u8, key, "non_exhaustive")) non_exhaustive = true;
                 if (!mem.eql(u8, key, "default")) continue;
                 if (marked or chosen != null) return error.DuplicateDefaultVariant;

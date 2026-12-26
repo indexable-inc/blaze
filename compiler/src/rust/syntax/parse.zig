@@ -154,7 +154,7 @@ pub const Parser = struct {
                 return expr.expr(p);
             },
             .arm_expr => {
-                const value = try expr.stmtExpr(p);
+                _, const value = try expr.stmtExpr(p, .{});
                 if (p.tag() != .comma and p.tag() != .eof and p.tag() != .r_brace and !expr.withBlock(p, value)) {
                     return p.fail("expected a comma after an arm");
                 }

@@ -206,27 +206,69 @@ fn inherits(tables: []const Table) bool {
     return false;
 }
 
-/// `[lints.rust]`, or `[workspace.lints.rust]`. A lint has a level or a table with one.
-fn lints(p: *m.Package, tables: []const Table, of_workspace: bool) void {
+/// `name = "allow"`, or a table with a level, below the header of rustc's lints.
+const Line = struct {
+    name: S,
+    level: m.Level,
+    priority: i8 = 0,
+
+    /// Cargo gives rustc the lines by priority and then from z to a.
+    fn before(_: void, x: Line, y: Line) bool {
+        return if (x.priority != y.priority) x.priority < y.priority else mem.lessThan(u8, y.name, x.name);
+    }
+
+    fn levelOf(written: ?toml.Field) error{LintLevel}!m.Level {
+        const field = written orelse return error.LintLevel;
+        if (!field.quoted or field.array != null) return error.LintLevel;
+        const level = std.meta.stringToEnum(m.Level, field.value) orelse return error.LintLevel;
+        // Only an attribute can expect a lint.
+        return if (level == .expect) error.LintLevel else level;
+    }
+
+    fn priorityOf(written: ?toml.Field) error{LintPriority}!i8 {
+        const field = written orelse return 0;
+        if (field.quoted or field.array != null) return error.LintPriority;
+        return std.fmt.parseInt(i8, field.value, 0) catch return error.LintPriority;
+    }
+};
+
+/// In the order in which rustc gets them.
+fn linesBelow(a: A, tables: []const Table, header: []const S) ![]const Line {
+    var out: ArrayList(Line) = .empty;
     for (tables) |t| {
-        const path = if (of_workspace)
-            (if (t.path.len != 0 and eq(t.path[0], workspace_key)) t.path[1..] else continue)
-        else
-            t.path;
-        if (path.len < 2 or !eq(path[0], "lints") or !eq(path[1], "rust")) continue;
-        for (t.fields) |field| {
-            const name = switch (path.len) {
-                2 => field.key,
-                3 => if (eq(field.key, "level")) path[2] else continue,
-                else => continue,
-            };
-            if (eq(name, m.overflowing_lint)) {
-                p.overflowing = if (eq(field.value, "allow") or eq(field.value, "warn"))
-                    .allowed
-                else if (eq(field.value, "forbid")) .forbidden else .wrong;
-            } else if (m.uncheckedLint(name, field.value)) p.unchecked_lints = true;
+        const rest = t.below(header) orelse continue;
+        switch (rest.len) {
+            0 => for (t.fields) |f| try out.append(a, .{ .name = f.key, .level = try Line.levelOf(f) }),
+            1 => try out.append(a, .{
+                .name = rest[0],
+                .level = try Line.levelOf(t.field("level")),
+                .priority = try Line.priorityOf(t.field("priority")),
+            }),
+            else => {},
         }
     }
+    mem.sort(Line, out.items, {}, Line.before);
+    return out.items;
+}
+
+fn lintsOf(lines: []const Line) m.Lints {
+    var out: m.Lints = .unsaid;
+    for (std.enums.values(m.Lint)) |lint| {
+        var ruling: ?m.Ruling = null;
+        for (lines) |line| {
+            if (lint.answers(line.name)) {
+                ruling = m.Ruling.within(line.level.ruling(), ruling);
+            }
+        }
+        out.ruled.set(lint, ruling orelse continue);
+    }
+    return out;
+}
+
+/// Whether a line makes an error of a lint that Blaze does not have.
+fn unchecked(lines: []const Line) bool {
+    for (lines) |line| if (m.uncheckedLint(line.name, line.level)) return true;
+    return false;
 }
 
 pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Table, workspace_dir: S) !m.Package {
@@ -296,8 +338,11 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
     }
     p.deps = deps.items;
     p.features = features.items;
-    const inherited_lints = inherits(tables);
-    lints(&p, if (inherited_lints) ws else tables, inherited_lints);
+    const shared = inherits(tables);
+    const header: []const S = if (shared) &.{ "workspace", "lints", "rust" } else &.{ "lints", "rust" };
+    const lines = try linesBelow(a, if (shared) ws else tables, header);
+    p.lints = lintsOf(lines);
+    p.unchecked_lints = unchecked(lines);
     p.env = try environment(a, p, pkg);
     return p;
 }
@@ -306,35 +351,121 @@ pub fn parse(a: A, src: S, dir: S, workspace: ?S) !m.Package {
     return parseTables(a, try toml.parse(a, src), dir, if (workspace) |s| try toml.parse(a, s) else null, dir);
 }
 
-test "rust.package a manifest lets numbers wrap that their type cannot hold" {
+test "rust.package a manifest allows what rustc's lints name" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const package = "[package]\nname='a'\n";
-    const ws = "[workspace.lints.rust]\noverflowing_literals = 'allow'\nunsafe_code = 'forbid'\n";
-    for ([_]struct { S, ?S, m.Overflowing }{
-        .{ "", null, .wrong },
-        .{ "", ws, .wrong },
-        .{ "[lints.rust]\noverflowing_literals = 'allow'", null, .allowed },
-        .{ "[lints.rust]\noverflowing_literals = 'deny'", null, .wrong },
-        .{ "[lints.rust]\noverflowing_literals = 'forbid'", null, .forbidden },
-        .{ "[lints.rust]\noverflowing_literals = { level = 'forbid', priority = 1 }", null, .forbidden },
-        .{ "[lints.rust.overflowing_literals]\nlevel = 'forbid'", null, .forbidden },
-        .{ "[lints.rust]\noverflowing_literals = { level = 'warn', priority = 1 }", null, .allowed },
-        .{ "[lints.rust]\nunused = 'allow'", null, .wrong },
-        .{ "[lints.clippy]\noverflowing_literals = 'allow'", null, .wrong },
-        .{ "[lints]\nworkspace = true", ws, .allowed },
+    const ws = "[workspace.lints.rust]\noverflowing_literals = 'allow'\n";
+    const own = "[lints.rust]\npatterns_in_fns_without_body = ";
+    for ([_]struct { m.Lint, S, ?S, m.Ruling }{
+        .{ .overflowing_literals, "", null, .wrong },
+        .{ .overflowing_literals, "", ws, .wrong },
+        .{ .overflowing_literals, "[lints.rust]\noverflowing_literals = 'allow'", null, .allowed },
+        .{ .overflowing_literals, "[lints.rust]\noverflowing_literals = 'deny'", null, .wrong },
+        .{ .overflowing_literals, "[lints.rust]\noverflowing_literals = 'forbid'", null, .forbidden },
         .{
-            "[lints]\nworkspace = true",
-            "[workspace.lints.rust]\noverflowing_literals = 'forbid'\nunsafe_code = 'forbid'\n",
+            .overflowing_literals,
+            "[lints.rust]\noverflowing_literals = { level = 'forbid', priority = 1 }",
+            null,
             .forbidden,
         },
+        .{ .overflowing_literals, "[lints.rust.overflowing_literals]\nlevel = 'forbid'", null, .forbidden },
+        .{
+            .overflowing_literals,
+            "[lints]\nworkspace = true",
+            "[workspace.lints.rust]\noverflowing_literals = 'forbid'",
+            .forbidden,
+        },
+        .{
+            .overflowing_literals,
+            "[lints.rust]\noverflowing_literals = { level = 'warn', priority = 1 }",
+            null,
+            .allowed,
+        },
+        .{ .overflowing_literals, "[lints.rust]\nunused = 'allow'", null, .wrong },
+        .{ .overflowing_literals, "[lints.rust]\nfuture_incompatible = 'allow'", null, .wrong },
+        .{ .overflowing_literals, "[lints.clippy]\noverflowing_literals = 'allow'", null, .wrong },
+        .{ .overflowing_literals, "[lints]\nworkspace = true", ws, .allowed },
+        .{ .patterns_in_fns_without_body, "[lints]\nworkspace = true", ws, .wrong },
+        .{ .patterns_in_fns_without_body, own ++ "'allow'", null, .allowed },
+        .{ .patterns_in_fns_without_body, "[lints.rust]\nfuture_incompatible = 'allow'", null, .allowed },
+        .{ .patterns_in_fns_without_body, "[lints.rust]\npatterns-in-fns-without-body = 'allow'", null, .allowed },
+        .{
+            .patterns_in_fns_without_body,
+            "[lints.rust]\nfuture-incompatible = { level = 'allow', priority = -1 }",
+            null,
+            .allowed,
+        },
+        // Of two lines with one priority the group counts.
+        .{ .patterns_in_fns_without_body, own ++ "'deny'\nfuture_incompatible = 'allow'", null, .allowed },
+        .{ .patterns_in_fns_without_body, own ++ "'allow'\nfuture_incompatible = 'deny'", null, .wrong },
+        .{
+            .patterns_in_fns_without_body,
+            own ++ "'deny'\nfuture_incompatible = { level = 'allow', priority = -1 }",
+            null,
+            .wrong,
+        },
+        .{
+            .patterns_in_fns_without_body,
+            own ++ "{ level = 'allow', priority = 1 }\nfuture_incompatible = 'deny'",
+            null,
+            .allowed,
+        },
+        .{
+            .patterns_in_fns_without_body,
+            own ++ "'deny'\nfuture_incompatible = { level = 'allow', priority = 0x1 }",
+            null,
+            .allowed,
+        },
+        // Nothing after a `forbid` takes it back.
+        .{
+            .patterns_in_fns_without_body,
+            own ++ "'allow'\nfuture_incompatible = { level = 'forbid', priority = -1 }",
+            null,
+            .forbidden,
+        },
+        .{ .patterns_in_fns_without_body, own ++ "'forbid'\nfuture_incompatible = 'allow'", null, .forbidden },
+    }) |case| {
+        errdefer std.debug.print("{t}: {s}\n", .{ case[0], case[1] });
+        try testing.expectEqual(
+            case[3],
+            (try parse(a, try mem.concat(a, u8, &.{ package, case[1] }), "a", case[2])).lints.ruled.get(case[0]),
+        );
+    }
+    // An error that a check cannot promise is one of a lint that Blaze does not have. A group has such lints too.
+    for ([_]struct { S, ?S, bool }{
+        .{ "[lints.rust]\nunsafe_code = 'forbid'", null, true },
+        .{ "[lints.rust]\nunsafe_code = 'warn'", null, false },
+        .{ "[lints.rust.unsafe_code]\nlevel = 'deny'", null, true },
+        .{ "[lints]\nworkspace = true", "[workspace.lints.rust]\nunsafe_code = 'deny'", true },
+        .{ "", "[workspace.lints.rust]\nunsafe_code = 'deny'", false },
+        .{ own ++ "'deny'\noverflowing-literals = 'forbid'", null, false },
+        .{ "[lints.rust]\nfuture_incompatible = 'deny'", null, true },
+        .{ "[lints.clippy]\nall = 'deny'", null, false },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
-        const parsed = try parse(a, try mem.concat(a, u8, &.{ package, case[0] }), "a", case[1]);
-        try testing.expectEqual(case[2], parsed.overflowing);
-        try testing.expectEqual(eq(case[0], "[lints]\nworkspace = true"), parsed.unchecked_lints);
+        try testing.expectEqual(
+            case[2],
+            (try parse(a, try mem.concat(a, u8, &.{ package, case[0] }), "a", case[1])).unchecked_lints,
+        );
     }
+    for ([_]S{ "'high'", "'1'", "1000" }) |priority| {
+        try testing.expectError(
+            error.LintPriority,
+            parse(
+                a,
+                try mem.concat(a, u8, &.{ package, own, "{ level = 'allow', priority = ", priority, " }" }),
+                "a",
+                null,
+            ),
+        );
+    }
+    for ([_]S{ "'alow'", "'expect'", "{ priority = 1 }", "['allow']" }) |level| {
+        try testing.expectError(error.LintLevel, parse(a, try mem.concat(a, u8, &.{ package, own, level }), "a", null));
+    }
+    // So it is for a lint that Blaze does not have.
+    try testing.expectError(error.LintLevel, parse(a, package ++ "[lints.rust]\nunsafe_code = 'alow'", "a", null));
 }
 
 test "rust.package inherited and targeted manifest forms" {

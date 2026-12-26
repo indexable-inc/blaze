@@ -396,8 +396,14 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     var written: ArrayList(gates.Use) = .empty;
     try gates.uses(mem, root, &written);
     for (written.items) |use| {
-        const text = try fmt.allocPrint(mem, "{s} {s}", .{ if (use.feature) "E0658" else "unjudged", use.what });
-        try verdict.note(use.feature, text, top, use.place, null);
+        const word = switch (use.kind) {
+            .feature => "E0658",
+            // A fault of the crate already, and so noted above.
+            .refused => continue,
+            .unjudged => "unjudged",
+        };
+        const text = try fmt.allocPrint(mem, "{s} {s}", .{ word, use.what });
+        try verdict.note(use.kind == .feature, text, top, use.place, null);
     }
     const local = try a.create(ty.Types.Local);
     defer a.destroy(local);
@@ -1020,7 +1026,7 @@ test "rust.host a compiler probe needs the feature of what it uses" {
             }
             if (!eql(path, "lib.rs")) return error.FileNotFound;
             return
-            \\#![feature(no_core, lang_items, rustc_attrs, decl_macro, staged_api, prelude_import, allow_internal_unstable, m)] #![no_core] #![stable(feature = "s", since = "1")]
+            \\#![feature(no_core, lang_items, rustc_attrs, decl_macro, staged_api, prelude_import, allow_internal_unstable, stmt_expr_attributes, m)] #![no_core] #![stable(feature = "s", since = "1")]
             \\#[lang = "sized"] #[stable(feature = "s", since = "1")] pub trait Sized {}
             \\#[lang = "copy"] #[stable(feature = "s", since = "1")] pub trait Copy {} impl Copy for u8 {}
             \\#[stable(feature = "s", since = "1")] pub mod prelude { pub mod rust_2021 { pub use crate::{Sized, Copy}; } } #[prelude_import] use prelude::rust_2021::*;
@@ -1100,5 +1106,14 @@ test "rust.host a compiler probe needs the feature of what it uses" {
                 ),
             }
         }
+    }
+    // No feature allows this.
+    Files.text = "#![feature(stmt_expr_attributes)] pub fn f() { let _ = #[cfg(false)] 1; }";
+    switch (try run(a, &.{ "--crate-type=lib", "--edition=2021", "-" }, ctx)) {
+        .rejected => |text| try t.expectStringStartsWith(
+            text,
+            "invalid_attribute `#[cfg]` is only of the expression after it and cannot remove that: ",
+        ),
+        .stdout, .gap => return error.NotRejected,
     }
 }

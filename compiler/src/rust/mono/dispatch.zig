@@ -795,12 +795,10 @@ fn attributeText(a: A, q: *Worker, d: ids.Def, key: []const u8) !?[]const u8 {
     for (q.attrs(d)) |place| {
         const home = q.fact(d, .shell);
         const tree = &q.src(d, place).tree;
-        if (tree.tag(place.node) != .attr) continue;
-        const attr = tree.as(.attr, place.node);
-        const segments = tree.list(tree.as(.path, attr.path).segments);
-        if (segments.len != 1) continue;
         const v = home.view(place.buffer);
-        if (!mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), key)) continue;
+        const word = @import("../names/attrs.zig").wordOf(tree, &v.tokens, place.node) orelse continue;
+        if (!mem.eql(u8, v.symbols.get(word), key)) continue;
+        const attr = tree.as(.attr, place.node);
         const i = @backingInt(attr.args.start);
         if (result != null or @backingInt(attr.args.end) - i != 2 or v.tokens.tags[i] != .eq) {
             return error.GapForeignName;

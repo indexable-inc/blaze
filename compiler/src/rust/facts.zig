@@ -524,6 +524,7 @@ fn Walk(comptime To: type) type {
             const input = 8;
             const definition = 9;
             const found = 10;
+            const lint = 11;
         };
 
         fn drain(w: *Self) A.Error!void {
@@ -620,6 +621,13 @@ fn Walk(comptime To: type) type {
                 if (c.found_paths.get(p)) |paths| {
                     w.out.word(marks.found);
                     w.out.bytes(paths);
+                }
+            }
+            // The attributes in the braces of a function also speak of the numbers before them.
+            if (kind == .lit) {
+                if (c.numbers.get(p)) |ruling| {
+                    w.out.word(marks.lint);
+                    w.out.word(@backingInt(ruling));
                 }
             }
             if (c.output(p)) |o| {

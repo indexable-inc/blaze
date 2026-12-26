@@ -149,7 +149,7 @@ fn armList(p: *P) E!t.List {
         const pat = try patterns.pat(p);
         const guard: t.Index = if (p.eat(.kw_if)) try expr.expr(p) else .none;
         _ = try p.expect(.fat_arrow);
-        const body = try expr.stmtExpr(p);
+        _, const body = try expr.stmtExpr(p, .{});
         try p.push(try p.add(start, .{ .arm = .{ .attrs = outer, .pat = pat, .guard = guard, .body = body } }));
         if (!p.eat(.comma) and p.tag() != .r_brace and !expr.withBlock(p, body))
             return p.fail("expected comma after match arm");

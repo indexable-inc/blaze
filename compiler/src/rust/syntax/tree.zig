@@ -731,6 +731,16 @@ pub const Tree = struct {
         return self.lists.items[l.start..][0..l.len];
     }
 
+    /// What `from` is without parentheses that nobody wrote, as around what a macro was given. `tags` are of its
+    /// tokens.
+    pub fn bare(self: *const Tree, tags: []const tokens.Tag, from: Index) Index {
+        var n = from;
+        while (n != .none and self.tag(n) == .expr_paren and tags[@backingInt(self.token(n))] == .open_none) {
+            n = self.as(.expr_paren, n).value;
+        }
+        return n;
+    }
+
     pub fn get(self: *const Tree, n: Index) Node {
         switch (self.tag(n)) {
             inline else => |t| return @unionInit(Node, @tagName(t), self.as(t, n)),

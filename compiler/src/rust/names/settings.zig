@@ -39,7 +39,7 @@ pub const Settings = struct {
     libraries: Given("libraries"),
     harness: bool,
     published: bool,
-    overflowing: Given("overflowing"),
+    lints: Given("lints"),
     again: bool,
     shown: Given("shown"),
 
@@ -183,7 +183,7 @@ test "rust.names the key of the settings has their content and no address" {
                 []const Str => &.{ "one", "another" },
                 ids.Edition => .rust2018,
                 ?[3]u16 => .{ 1, 81, 1 },
-                @import("../package/model.zig").Overflowing => .capped,
+                @import("../package/model.zig").Lints => .capped,
                 PackageLimit => .{ .bits = x.bits + 1 },
                 ?@import("../package/cfg.zig").Panic => null,
                 else => |T| @compileError("give another " ++ @typeName(T)),
@@ -202,7 +202,7 @@ test "rust.names the key of the settings has their content and no address" {
                 []const Str => &.{ "one", "two" },
                 ids.Edition => .rust2024,
                 ?[3]u16 => .{ 1, 81, 0 },
-                @import("../package/model.zig").Overflowing => .wrong,
+                @import("../package/model.zig").Lints => .unsaid,
                 PackageLimit => .{},
                 else => .unwind,
             };
