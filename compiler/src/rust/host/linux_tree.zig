@@ -5,9 +5,16 @@ const S = []const u8;
 const Pid = linux.pid_t;
 const fmt = std.fmt;
 const mem = std.mem;
+const assert = std.debug.assert;
 
-/// How many processes a run may have.
+/// How many processes a run may have by default.
 pub const most = 16;
+/// Highest process limit accepted by the worker.
+pub const max = 1024;
+comptime {
+    assert(most > 0);
+    assert(most <= max);
+}
 
 /// Of the living ones.
 pub const Sum = struct { count: usize = 0, bytes: u64 = 0, ticks: u64 = 0 };
@@ -18,12 +25,15 @@ pub const Tree = struct {
     self: Pid,
     a: mem.Allocator,
     all: std.AutoHashMapUnmanaged(Pid, Facts) = .empty,
-    last: Sum = .{},
+    last: Sum = .{ .count = 1 },
     /// Forks that the guest asked for since `last`.
     forks: usize = 0,
+    most: usize = most,
 
-    pub fn of(a: mem.Allocator) Tree {
-        return .{ .self = linux.getpid(), .a = a };
+    pub fn of(a: mem.Allocator, limit: usize) Tree {
+        assert(limit > 0);
+        assert(limit <= max);
+        return .{ .self = linux.getpid(), .a = a, .most = limit };
     }
 
     /// Looks at every process of the machine, a few milliseconds of work.
@@ -77,9 +87,11 @@ pub const Tree = struct {
 
     /// Whether one more process is within the limit.
     pub fn room(t: *Tree) !bool {
-        if (t.last.count + t.forks >= most) _ = try t.look();
+        assert(t.most > 0);
+        assert(t.most <= max);
+        if (t.last.count + t.forks >= t.most) _ = try t.look();
         t.forks += 1;
-        return t.last.count + t.forks <= most;
+        return t.last.count + t.forks <= t.most;
     }
 
     /// Whether `process` is one of the run now.
@@ -168,4 +180,39 @@ test "rust.host a process with any name has its numbers read" {
         f,
     );
     try std.testing.expectEqual(null, parse(7, "7 (cut) S 5"));
+}
+
+test "rust.host process tree enforces its configured limit" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    var tree: Tree = .of(t.allocator, 24);
+    defer tree.all.deinit(t.allocator);
+    // Starts assuming the single root guest process is alive; 23 forks fit without scanning /proc.
+    for (0..23) |_| try t.expect(try tree.room());
+    try t.expectEqual(@as(usize, 23), tree.forks);
+    // The 24th fork triggers a /proc scan (which sees 0 real children of this test process) and resets forks.
+    try t.expect(try tree.room());
+    try t.expectEqual(@as(usize, 1), tree.forks);
+
+    // With one live child and a limit of 1, room() scans /proc and refuses a second process until the child is reaped.
+    const child = linux.fork();
+    if (child == 0) {
+        while (true) _ = linux.nanosleep(&.{ .sec = 60, .nsec = 0 }, null);
+    }
+    try t.expectEqual(linux.E.SUCCESS, linux.errno(child));
+    const pid: Pid = @intCast(child);
+    var reaped = false;
+    defer if (!reaped) {
+        var status: i32 = 0;
+        _ = linux.kill(pid, .KILL);
+        _ = linux.waitpid(pid, &status, 0);
+    };
+    var capped: Tree = .of(t.allocator, 1);
+    defer capped.all.deinit(t.allocator);
+    try t.expect(!(try capped.room()));
+    var status: i32 = 0;
+    _ = linux.kill(pid, .KILL);
+    try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.waitpid(pid, &status, 0)));
+    reaped = true;
+    try t.expect(try capped.room());
 }
