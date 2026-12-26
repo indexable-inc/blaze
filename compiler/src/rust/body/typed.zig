@@ -304,9 +304,13 @@ pub const Code = enum(u16) {
     /// The length depends on a parameter, or a pattern with a rest cannot say what it is.
     array_pattern_open = 730,
     expected_sequence = 529,
+    /// A pattern names a function of a type or a trait, as `S::new`.
+    function_pattern = 533,
     literal_panic = 80,
     /// A pattern names a constant whose value depends on a parameter.
     open_constant = 158,
+    /// An end of a range pattern is a static, which rustc calls E0158, or a variable, E0080.
+    runtime_pattern = 10004,
     thin_to_wide = 607,
     /// `*const dyn T as *const (dyn T + Send)`.
     added_auto_trait = 804,
@@ -440,6 +444,7 @@ pub const Code = enum(u16) {
             .array_pattern_minimum,
             .array_pattern_open,
             .expected_sequence,
+            .function_pattern,
             .thin_to_wide,
             .added_auto_trait,
             .invalid_operand,
@@ -469,6 +474,7 @@ pub const Code = enum(u16) {
             .opaque_parameters,
             .literal_panic,
             .open_constant,
+            .runtime_pattern,
             .other,
             .thread_local_in_constant,
             => .wrong,

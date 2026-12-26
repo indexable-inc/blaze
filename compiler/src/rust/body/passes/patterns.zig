@@ -66,7 +66,8 @@ pub const Constants = struct {
         x.missing.deinit(a);
     }
 
-    fn evaluate(x: *Constants, a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype) !void {
+    /// False if one depends on a parameter.
+    fn evaluate(x: *Constants, a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype) !bool {
         for (x.missing.items) |e| {
             if (x.values.contains(e)) continue;
             const t_ = t.expr_ty[@backingInt(e)];
@@ -74,26 +75,17 @@ pub const Constants = struct {
             while (ts.tag(inner) == .ref) inner = ts.field(inner, .ref, .ty);
             // No list of these covers the type.
             if (ts.tag(inner) == .prim and domain(ts, inner) == null) continue;
-            const v = try value(ts, b, t, q, e) orelse return error.GapOpenConstantPattern;
+            const v = try value(ts, b, t, q, e) orelse return false;
             try x.values.put(a, e, v);
         }
         x.missing.clearRetainingCapacity();
+        return true;
     }
 
     /// Null when the value depends on a parameter.
     pub fn value(ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, e: hir.Expr) !?ty.Term {
-        const item: @FieldType(typed.Resolution, "item") = switch (b.exprs[@backingInt(e)]) {
-            .const_block => |d| .{ .def = d, .args = t.args },
-            else => switch (t.resolution[@backingInt(e)]) {
-                .item => |r| r,
-                else => return null,
-            },
-        };
-        // No value depends on a lifetime.
-        const constant = try fold.erase(
-            ts,
-            try ts.make(.{ .ct_unevaluated = .{ .def = item.def, .args = item.args } }),
-        );
+        const item = named(b, t, e) orelse return null;
+        const constant = try unevaluated(ts, item);
         const constants = @import("../../types/solve/constant.zig");
         if (item.left and ts.flags(constant).has_param) {
             if (comptime !@hasDecl(@TypeOf(q.*), "typeOf") or !@hasField(@TypeOf(q.*), "db")) return null;
@@ -124,17 +116,29 @@ pub const Constants = struct {
     }
 
     fn open(ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, e: hir.Expr) !bool {
-        if (b.exprs[@backingInt(e)] != .path) return false;
-        const r = t.resolution[@backingInt(e)];
-        if (r != .item or
-            !ts.flags(try fold.erase(
-                ts,
-                try ts.make(.{ .ct_unevaluated = .{ .def = r.item.def, .args = r.item.args } }),
-            )).has_param)
-        {
-            return false;
-        }
-        return try value(ts, b, t, q, e) == null;
+        // Each instance has a value of its own for a block.
+        if (b.exprs[@backingInt(e)] == .const_block) return false;
+        const item = named(b, t, e) orelse return false;
+        return ts.flags(try unevaluated(ts, item)).has_param and try value(ts, b, t, q, e) == null;
+    }
+
+    const Item = @FieldType(typed.Resolution, "item");
+
+    /// The constant that `e` is, by name or as a block. Null for a literal.
+    fn named(b: *const hir.Body, t: *const typed.Typed, e: hir.Expr) ?Item {
+        return switch (b.exprs[@backingInt(e)]) {
+            .const_block => |d| .{ .def = d, .args = t.args },
+            .path => switch (t.resolution[@backingInt(e)]) {
+                .item => |r| r,
+                else => null,
+            },
+            else => null,
+        };
+    }
+
+    /// Without its lifetimes, on which no value depends.
+    fn unevaluated(ts: ty.Types, item: Item) !ty.Term {
+        return fold.erase(ts, try ts.make(.{ .ct_unevaluated = .{ .def = item.def, .args = item.args } }));
     }
 };
 
@@ -246,7 +250,8 @@ fn emptied(
     var m: Matrix = .{ .a = a, .ts = ts, .b = b, .bounds = all, .constants = &constants };
     defer m.deinit();
     const span = try m.between(x) orelse known: {
-        try constants.evaluate(a, ts, b, t, q);
+        // Only an instance knows whether its range is empty, and nothing asks there: such an arm matches nothing.
+        if (!try constants.evaluate(a, ts, b, t, q)) return null;
         // `evaluate` leaves no end of a range of integers unknown.
         break :known (try m.between(x)).?;
     };
@@ -434,7 +439,7 @@ fn binding(
 fn operands(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype) !?typed.Fault {
     for (b.pats, 0..) |node, i| {
         const ends: [2]hir.Opt(hir.Expr) = switch (node) {
-            .path => |x| if (t.pat_resolution[i] == .variant) continue else .{ x.value, .none },
+            .path => .{ .of(compared(b, t, i) orelse continue), .none },
             .range => |x| .{ x.start, x.end },
             // The type of a C string has no parts that a pattern can name.
             .value => |e| if (b.exprs[@backingInt(e)] == .lit and b.exprs[@backingInt(e)].lit == .c_str)
@@ -445,7 +450,10 @@ fn operands(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: an
         };
         for (ends) |end| {
             if (end.unwrap()) |e| {
-                if (try Constants.open(ts, b, t, q, e)) return .{ .code = .open_constant, .origin = b.pat_origins[i] };
+                const origin = b.expr_origins[@backingInt(e)];
+                if (try Constants.open(ts, b, t, q, e)) {
+                    return .{ .code = .open_constant, .origin = origin, .a = t.pat_ty[i] };
+                }
                 if (b.exprs[@backingInt(e)] != .path or
                     textual(ts, t.pat_ty[i]) or
                     (ts.tag(t.pat_ty[i]) == .prim and domain(ts, t.pat_ty[i]) != null))
@@ -453,7 +461,7 @@ fn operands(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: an
                     continue;
                 }
                 const v = try Constants.value(ts, b, t, q, e) orelse continue;
-                if (try unordered(ts, v, 0)) return .{ .code = .other, .origin = b.pat_origins[i] };
+                if (try unordered(ts, v, 0)) return .{ .code = .other, .origin = origin };
             }
         }
         if (node == .range) {
@@ -617,7 +625,7 @@ pub fn coverage(
     defer constants.deinit(a);
     if (try cover(a, ts, b, t, q, scrutinee, arms, useful, valid, &constants)) return true;
     if (constants.missing.items.len == 0) return false;
-    try constants.evaluate(a, ts, b, t, q);
+    if (!try constants.evaluate(a, ts, b, t, q)) return error.GapOpenConstantPattern;
     return cover(a, ts, b, t, q, scrutinee, arms, useful, valid, &constants);
 }
 

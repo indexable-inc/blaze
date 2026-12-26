@@ -1,5 +1,6 @@
 const std = @import("std");
 const typed = @import("../../../body/typed.zig");
+const testing = std.testing;
 
 test "rust.body coverage of open domains and constants" {
     const Code = typed.Code;
@@ -55,6 +56,27 @@ test "rust.body coverage of open domains and constants" {
         .{ "fn f(x:(J,bool))->u8{match x{(J::O,_)=>1,(J::T,true)=>2,(J(E::G),false)=>3}}", null },
         .{ "fn f(x:Pair)->u8{match x{V=>1,(0|2..,_)=>2,(1,false)=>3}}", null },
         .{ "fn f<const N:u8>(x:u8)->u8{match x{N=>1,_=>3}}", .open_constant },
+        .{ "fn f<const N:u8>(x:&&u8)->u8{match x{N=>1,_=>3}}", .open_constant },
+        .{ "fn f<const N:bool>(x:u8)->u8{match x{N=>1,_=>3}}", .mismatched_types },
+        .{ "fn f<const N:bool>(x:&u8)->u8{match x{N=>1,_=>3}}", .mismatched_types },
+        .{ "fn f<const N:u8>(x:u8)->u8{match x{N..=5=>1,_=>3}}", .open_constant },
+        .{ "#[allow(overflowing_literals)] fn f<const N:u8>(x:u8)->u8{match x{N..=256=>1,_=>3}}", .open_constant },
+        // Each instance has its own value for a block.
+        .{ "#[allow(overflowing_literals)] fn f<const N:u8>(x:u8)->u8{match x{const{N}..=261=>1,_=>3}}", null },
+        .{ "fn f<const N:u8>(x:u8)->u8{match x{const{N}=>1,_=>3}}", null },
+        .{ "fn f<T>(x:u8)->u8{match x{const{let y=|z:u8|z;5}..=9=>1,_=>3}}", null },
+        .{ "fn f<const N:u8>(x:u8)->u8{match x{const{5}=>1,_=>3}}", null },
+        .{ "fn f<T>(x:u8)->u8{match x{const{5}..=9=>1,_=>3}}", null },
+        .{ "fn f()->u8{match E::m{E::m=>1,_=>2}}", .function_pattern },
+        .{ "fn f(x:u8)->u8{match x{E::m=>1,_=>2}}", .function_pattern },
+        .{ "fn f(){let E::m=E::m;}", .function_pattern },
+        .{ "fn f(x:u8)->u8{match x{S..=5=>1,_=>3}} static S:u8=0;", .runtime_pattern },
+        .{ "fn f(x:u8)->u8{match x{0..=S=>1,_=>3}} static mut S:u8=0;", .runtime_pattern },
+        .{ "fn f(x:u8)->u8{let n=1;match x{n..=5=>1,_=>3}}", .runtime_pattern },
+        // Only the end says of which type the range is.
+        .{ "fn f(){let g=|x|match x{Void..=Void=>1,_=>3};} struct Void;", .unordered_range },
+        .{ "fn f(){let g=|x|match x{m..=m=>1,_=>3};} fn m(){}", .unordered_range },
+        .{ "fn f(){let g=|x|match x{S..=S=>1,_=>3};} static S:u8=1;", .runtime_pattern },
         .{ "fn f<T:K>(x:u8)->u8{match x{T::C=>1,_=>3}}", .open_constant },
         .{ "fn f<T>(x:u8)->u8{match x{Y1::<T>::O=>1,_=>3}}", null },
         .{ "fn f<T:K>(x:u8)->u8{match x{<Y1<T> as K>::C=>1,_=>3}} impl<T:K> K for Y1<T>{const C:u8=1;}", null },
@@ -111,6 +133,33 @@ test "rust.body coverage of open domains and constants" {
         .{ "fn f(x:Pair)->u8{match x{V=>1,(_,true)=>2,(_,false)=>3}}", null },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
-        try std.testing.expectEqual(case[1], try check(case[0] ++ defs));
+        try testing.expectEqual(case[1], try check(case[0] ++ defs));
     }
+}
+
+test "rust.body an end of a range that is no constant has the error itself" {
+    const checkAt = @import("../../solve.zig").checkAt;
+    const lang = " #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{}";
+    for ([_]struct { []const u8, []const u8, []const u8, typed.Code }{
+        .{ "n", "u8", "fn f(x:u8,n:u8)->u8{match x{0..n=>1,_=>3}}", .runtime_pattern },
+        .{ "S", "u8", "fn f(x:u8)->u8{match x{0..=S=>1,_=>3}} static S:u8=1;", .runtime_pattern },
+        .{ "N", "u8", "fn f<const N:u8>(x:u8)->u8{match x{0..=N=>1,_=>3}}", .open_constant },
+        .{ "T", "u8", "fn f<T:K>(x:u8)->u8{match x{0..=T::C=>1,_=>3}} trait K{const C:u8;}" ++ lang, .open_constant },
+        // Its type is wrong too, and that is the only error.
+        .{ "S", "bool", "fn f(x:u8)->u8{match x{S..=5=>1,_=>3}} static S:bool=true;", .mismatched_types },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[2]});
+        try testing.expectEqual(case[3], try checkAt(case[0], case[1], case[2]));
+    }
+    // In our language `n` is a reference here, and its name stands for what that points to.
+    const change = "fn f(x:u8,mut n:u8)->u8{match x{0..n=>1,_=>3}}";
+    try testing.expectEqual(.runtime_pattern, try @import("../../solve.zig").checkIn(.blaze2027, change));
+}
+
+test "rust.body a constant of another type has that type, and the value has the one that is expected" {
+    const expectMismatch = @import("../../solve.zig").expectMismatch;
+    try expectMismatch("C", "bool", "u8", "fn f(x:u8)->u8{match x{C=>1,_=>3}} const C:bool=true;");
+    try expectMismatch("N", "bool", "u8", "fn f<const N:bool>(x:u8)->u8{match x{N=>1,_=>3}}");
+    // The references of the value do not count for a parameter.
+    try expectMismatch("N", "bool", "u8", "fn f<const N:bool>(x:&u8)->u8{match x{N=>1,_=>3}}");
 }

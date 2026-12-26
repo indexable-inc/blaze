@@ -838,6 +838,10 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                 .literal_panic => return w.print("the literal constructor panicked with {s}", .{fault.reason}),
                 .bad_code => return w.print("cannot run this quoted code ({s})", .{fault.reason}),
                 .open_constant => return w.writeAll("a pattern cannot depend on a generic parameter"),
+                .function_pattern => return w.writeAll("a pattern can name a constant here, and no function"),
+                .runtime_pattern => return w.writeAll(
+                    "an end of a range pattern is a constant, and no variable or static",
+                ),
                 .added_auto_trait => return w.writeAll("a pointer cast cannot add an auto trait to a trait object"),
                 .thin_to_wide => return w.writeAll("a thin pointer cannot be cast to a wide one"),
                 .invalid_operand, .assigned_operand => return if (both)
@@ -1778,6 +1782,7 @@ const examples = [_]Example{
     typed(.array_pattern_minimum, "let [a, b, ..] = [1];"),
     typed(.array_pattern_open, "fn f<const N: usize>(a: [u8; N]) { let [x, ..] = a; }"),
     typed(.expected_sequence, "let [x] = 1;"),
+    typed(.function_pattern, "struct S; impl S { fn new() {} } match S::new { S::new => {} }"),
     typed(.open_constant, "Matching against T::N where T is a type parameter."),
     typed(.thin_to_wide, "p as *const [u8] where p has type *const u8."),
     typed(.added_auto_trait, "Casting *const dyn A to *const (dyn A + Send)."),
