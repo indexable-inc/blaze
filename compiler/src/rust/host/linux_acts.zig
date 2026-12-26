@@ -11,6 +11,8 @@ const debug = std.debug;
 const mem = std.mem;
 const ArrayList = std.ArrayList;
 const Io = std.Io;
+const heap = std.heap;
+const time = std.time;
 const Z = [*:0]const u8;
 
 /// The files of one try. An act runs after a fork, so it is only system calls.
@@ -565,12 +567,97 @@ const endings = [_]Ends{
     }.f },
     .{ .name = "take too much memory", .status = .memory, .do = struct {
         fn f(_: *const Place) usize {
-            const words = std.heap.page_allocator.alloc(u8, 256 << 20) catch return refusal(1);
+            const words = heap.page_allocator.alloc(u8, 256 << 20) catch return refusal(1);
             @memset(words, 1);
             mem.doNotOptimizeAway(words.ptr);
             pause();
         }
     }.f },
+    .{
+        .name = "take too much memory after first thread exits",
+        .status = .memory,
+        .do = struct {
+            fn f(_: *const Place) usize {
+                const Worker = struct {
+                    var stack: [64 * 1024]u8 align(16) = undefined;
+                    var leader_tid: u32 = 0;
+
+                    fn run(_: usize) callconv(.c) u8 {
+                        // Wait for the kernel `clear_child_tid` futex wake from `set_tid_address` (issued inside
+                        // `exit_mm_release()` just before `current->mm = NULL`), then pause briefly so `exit_mm()` and
+                        // `exit_notify()` finish before allocating 256 MiB. The confined guest cannot inspect `/proc`,
+                        // while `linux_tree.zig` directly verifies `/proc/<pid>/stat` (`Z`, `threads > 1`) before
+                        // calling `Tree.look()`.
+                        while (true) {
+                            const tid_val = @atomicLoad(u32, &leader_tid, .acquire);
+                            if (tid_val == 0) break;
+                            _ = linux.futex(
+                                &leader_tid,
+                                .{ .cmd = .WAIT, .private = false },
+                                tid_val,
+                                .{ .timeout = null },
+                                null,
+                                0,
+                            );
+                        }
+                        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 50 * time.ns_per_ms }, null);
+                        const words = heap.page_allocator.alloc(u8, 256 << 20) catch linux.exit_group(1);
+                        @memset(words, 1);
+                        mem.doNotOptimizeAway(words.ptr);
+                        pause();
+                    }
+                };
+                const self_tid: u32 = @intCast(linux.gettid());
+                @atomicStore(u32, &Worker.leader_tid, self_tid, .release);
+                _ = linux.syscall1(.set_tid_address, @intFromPtr(&Worker.leader_tid));
+                const flags: u32 = linux.CLONE.VM | linux.CLONE.FS | linux.CLONE.FILES |
+                    linux.CLONE.SIGHAND | linux.CLONE.THREAD;
+                const tid = linux.clone(
+                    Worker.run,
+                    @intFromPtr(&Worker.stack) + Worker.stack.len,
+                    flags,
+                    0,
+                    null,
+                    0,
+                    null,
+                );
+                if (!ok(tid)) linux.exit_group(1);
+                linux.exit(0);
+            }
+        }.f,
+    },
+    .{
+        .name = "exit with active worker threads",
+        .status = .done,
+        .do = struct {
+            fn f(_: *const Place) usize {
+                const Worker = struct {
+                    var stacks: [4][64 * 1024]u8 align(16) = undefined;
+
+                    fn run(_: usize) callconv(.c) u8 {
+                        pause();
+                    }
+                };
+                const flags: u32 = linux.CLONE.VM | linux.CLONE.FS | linux.CLONE.FILES |
+                    linux.CLONE.SIGHAND | linux.CLONE.THREAD;
+                for (&Worker.stacks) |*stack| {
+                    const tid = linux.clone(
+                        Worker.run,
+                        @intFromPtr(stack) + stack.len,
+                        flags,
+                        0,
+                        null,
+                        0,
+                        null,
+                    );
+                    if (!ok(tid)) linux.exit_group(1);
+                }
+                // Wait long enough for at least one supervisor look() before exiting the thread group.
+                _ = linux.nanosleep(&.{ .sec = 0, .nsec = 80 * time.ns_per_ms }, null);
+                return 0;
+            }
+        }.f,
+    },
     .{ .name = "wait for ever", .status = .clock, .do = struct {
         fn f(_: *const Place) usize {
             pause();
@@ -611,7 +698,7 @@ test "rust.host a confined process on Linux does what a script may and nothing e
     debug.print("kernel {s}, Landlock {d}\n", .{ mem.sliceTo(&system.release, 0), rules.version() });
     // A system without it runs no script. That is a refusal by name, and nothing to test here.
     if (!rules.supported()) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var temp = t.tmpDir(.{});
@@ -673,8 +760,8 @@ test "rust.host a confined process on Linux does what a script may and nothing e
         .limits = .{
             .cpu = 2,
             .file = 4 << 20,
-            .wall = 3 * std.time.ns_per_s,
-            .all = 60 * std.time.ns_per_s,
+            .wall = 3 * time.ns_per_s,
+            .all = 60 * time.ns_per_s,
             .memory = 64 << 20,
         },
         .grants = &grants,
@@ -1142,7 +1229,7 @@ fn setupDepFixture(a: mem.Allocator, dir: Io.Dir, io: Io) !DepFixture {
 test "rust.host a script with tools may run programs in build dependencies, still fully confined" {
     if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var temp = t.tmpDir(.{});
