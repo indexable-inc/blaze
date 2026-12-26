@@ -18,6 +18,7 @@ const fmt = std.fmt;
 const fs = std.fs;
 const mem = std.mem;
 const process = std.process;
+const ArrayList = std.ArrayList;
 
 pub const Output = struct {
     digest: [32]u8,
@@ -32,13 +33,13 @@ pub const Output = struct {
     asked: []const probes.Asked = &.{},
 
     pub fn metadata(self: Output, a: A) ![]const Env {
-        var result: std.ArrayList(Env) = .empty;
+        var result: ArrayList(Env) = .empty;
         for (self.ordered) |item| if (item == .metadata) try result.append(a, item.metadata);
         return result.items;
     }
 
     pub fn apply(self: Output, a: A, unit: Unit) !Unit {
-        var cfgs: std.ArrayList(S) = .empty;
+        var cfgs: ArrayList(S) = .empty;
         try cfgs.appendSlice(a, unit.cfgs);
         var env: std.StringArrayHashMapUnmanaged(S) = .empty;
         for (unit.env) |v| try env.put(a, v.name, v.value);
@@ -130,6 +131,8 @@ pub const Runner = struct {
     limits: ?Limits = null,
     diagnostic: S = "",
     reads: []const S = &.{},
+    /// Immutable dependency directories whose programs a script with tools may start.
+    exec_reads: []const S = &.{},
     program: ?Program = null,
     /// Answers `rustc`. Without it that is refused by name.
     probes: ?probes.Records = null,
@@ -183,6 +186,81 @@ pub const Runner = struct {
         return self.spawn(a, image, source, out, env, .none);
     }
 
+    fn validateGrant(self: *Runner, a: A, path: S, out: S) !void {
+        self.diagnostic = path;
+        if (path.len < 2 or !fs.path.isAbsolute(path) or mem.findScalar(u8, path, 0) != null) {
+            return error.InvalidDependencyGrant;
+        }
+        if (!mem.eql(u8, path, try Io.Dir.cwd().realPathFileAlloc(self.io, path, a))) {
+            return error.NonCanonicalHostPath;
+        }
+        if (mem.eql(u8, path, out) or
+            (mem.startsWith(u8, path, out) and path[out.len] == '/') or
+            (mem.startsWith(u8, out, path) and out[path.len] == '/'))
+        {
+            return error.OverlappingHostPaths;
+        }
+    }
+
+    fn containsPath(paths: []const S, path: S) bool {
+        for (paths) |old| if (mem.eql(u8, old, path)) return true;
+        return false;
+    }
+
+    /// Returns `reads` unchanged when every entry of `exec_reads` is already present, else `reads` plus any unique
+    /// `exec_reads` entries not already in `reads`.
+    pub fn mergeReads(a: A, reads: []const S, exec_reads: []const S) ![]const S {
+        if (exec_reads.len == 0) return reads;
+        var extra: usize = 0;
+        for (exec_reads) |path| {
+            if (!containsPath(reads, path)) {
+                extra += 1;
+            }
+        }
+        if (extra == 0) return reads;
+        var all: ArrayList(S) = .empty;
+        try all.ensureTotalCapacity(a, reads.len + extra);
+        all.appendSliceAssumeCapacity(reads);
+        for (exec_reads) |path| {
+            if (!containsPath(all.items, path)) all.appendAssumeCapacity(path);
+        }
+        return all.items;
+    }
+
+    fn appendGrants(
+        self: *Runner,
+        a: A,
+        args: *ArrayList(S),
+        out: S,
+        allow_exec: bool,
+    ) !void {
+        var emitted_exec: ArrayList(S) = .empty;
+        if (allow_exec) {
+            for (self.exec_reads) |path| {
+                if (containsPath(emitted_exec.items, path)) continue;
+                try self.validateGrant(a, path, out);
+                try emitted_exec.append(a, path);
+                try args.appendSlice(a, &.{ "+exec-read", path });
+            }
+        }
+        var emitted_read: ArrayList(S) = .empty;
+        for (self.reads) |path| {
+            if (containsPath(emitted_exec.items, path) or containsPath(emitted_read.items, path)) continue;
+            try self.validateGrant(a, path, out);
+            try emitted_read.append(a, path);
+            try args.append(a, path);
+        }
+        // Without tools, executable dependency grants stay strictly read-only.
+        if (!allow_exec) {
+            for (self.exec_reads) |path| {
+                if (containsPath(emitted_read.items, path)) continue;
+                try self.validateGrant(a, path, out);
+                try emitted_read.append(a, path);
+                try args.append(a, path);
+            }
+        }
+    }
+
     fn spawn(
         self: *Runner,
         a: A,
@@ -198,7 +276,7 @@ pub const Runner = struct {
         self.diagnostic = "";
         self.asked = &.{};
         self.missing = &.{};
-        var args: std.ArrayList(S) = .empty;
+        var args: ArrayList(S) = .empty;
         const limits = self.limits orelse if (self.program) |p| p.defaults() else Limits.library;
         for ([_]S{ self.worker, image, source, out }, 0..) |path, i| {
             self.diagnostic = path;
@@ -230,36 +308,21 @@ pub const Runner = struct {
                         .tools = tools,
                         .source = source,
                         .out = out,
-                        .reads = self.reads,
+                        .reads = try mergeReads(a, self.reads, self.exec_reads),
                         .env = env,
                         .probes = self.probes,
                     });
                 },
             }
         }
-        if (broker) |b| try args.appendSlice(a, &.{ "+tools", b.o.tools.shims, b.dir });
         for ([_]S{ source, image, self.worker }) |path| {
             if (mem.eql(u8, path, out) or (mem.startsWith(u8, path, out) and fs.path.isSep(path[out.len]))) {
                 return error.OverlappingHostPaths;
             }
         }
         if (mem.startsWith(u8, out, source) and fs.path.isSep(out[source.len])) return error.OverlappingHostPaths;
-        for (self.reads) |path| {
-            self.diagnostic = path;
-            if (path.len < 2 or !fs.path.isAbsolute(path) or mem.findScalar(u8, path, 0) != null) {
-                return error.InvalidDependencyGrant;
-            }
-            if (!mem.eql(u8, path, try Io.Dir.cwd().realPathFileAlloc(self.io, path, a))) {
-                return error.NonCanonicalHostPath;
-            }
-            if (mem.eql(u8, path, out) or
-                (mem.startsWith(u8, path, out) and path[out.len] == '/') or
-                (mem.startsWith(u8, out, path) and out[path.len] == '/'))
-            {
-                return error.OverlappingHostPaths;
-            }
-            try args.append(a, path);
-        }
+        if (broker) |b| try args.appendSlice(a, &.{ "+tools", b.o.tools.shims, b.dir });
+        try self.appendGrants(a, &args, out, broker != null);
         for (env) |v| {
             if (v.name.len == 0 or
                 v.name[0] == '/' or
@@ -478,4 +541,37 @@ test "rust.host command authority belongs to the script runtime only" {
     runner.program = .{ .macro_library = "" };
     try t.expectEqual(Limits.macros, runner.program.?.defaults());
     try t.expectError(error.ExpectedScriptRuntime, runner.run(t.allocator, "", "", "", &.{}));
+}
+
+test "rust.host runner emits executable dependency grants only with tools and validates all paths" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]S{ "out", "dep", "docs" }) |dir| try tmp.dir.createDirPath(t.io, dir);
+    const out = try tmp.dir.realPathFileAlloc(t.io, "out", a);
+    const dep = try tmp.dir.realPathFileAlloc(t.io, "dep", a);
+    const docs = try tmp.dir.realPathFileAlloc(t.io, "docs", a);
+    var runner: Runner = .{
+        .io = t.io,
+        .worker = "",
+        .reads = &.{ docs, dep },
+        .exec_reads = &.{ dep, dep },
+    };
+    var with_tools: ArrayList(S) = .empty;
+    try runner.appendGrants(a, &with_tools, out, true);
+    try t.expectEqualDeep(@as([]const S, &.{ "+exec-read", dep, docs }), with_tools.items);
+
+    var without_tools: ArrayList(S) = .empty;
+    try runner.appendGrants(a, &without_tools, out, false);
+    try t.expectEqualDeep(@as([]const S, &.{ docs, dep }), without_tools.items);
+
+    runner.reads = &.{};
+    runner.exec_reads = &.{"relative"};
+    try t.expectError(error.InvalidDependencyGrant, runner.appendGrants(a, &with_tools, out, true));
+    runner.exec_reads = &.{out};
+    try t.expectError(error.OverlappingHostPaths, runner.appendGrants(a, &with_tools, out, true));
 }

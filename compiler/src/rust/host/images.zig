@@ -84,6 +84,9 @@ pub const Store = struct {
     earlier: ?Digest = null,
     /// What an earlier run of the command read.
     known: ?*Known = null,
+    /// True when opened via fallback to a legacy v1 ready file; keeps v1 run keys and output directories for replay
+    /// while live `Builder` runs use v2 keys and separate output directories so legacy stores stay intact.
+    legacy: bool = false,
 
     /// Null when no run of this scheme finished yet.
     pub fn open(a: A, io: Io, home: S) !?Store {
@@ -91,20 +94,40 @@ pub const Store = struct {
     }
 
     fn openWith(a: A, io: Io, home: S, text: S) !?Store {
+        const records = @import("records.zig");
+        var is_legacy = false;
         const raw = Dir.cwd().readFileAlloc(
             io,
-            try join(a, &.{ home, try ready(a) }),
+            try join(a, &.{ home, try readyWith(a, records.version) }),
             a,
             .limited(8192),
         ) catch |err| switch (err) {
-            error.FileNotFound => return null,
+            // Fall back to a legacy v1 ready file so existing replay stores remain readable while v2 commits stay
+            // isolated from older checkouts sharing `home`.
+            error.FileNotFound => blk: {
+                is_legacy = true;
+                break :blk Dir.cwd().readFileAlloc(
+                    io,
+                    try join(a, &.{ home, try readyWith(a, records.legacy_version) }),
+                    a,
+                    .limited(8192),
+                ) catch |legacy_err| switch (legacy_err) {
+                    error.FileNotFound => return null,
+                    else => return legacy_err,
+                };
+            },
             else => return err,
         };
         var lines = mem.splitScalar(u8, raw, '\n');
         var part: [2]S = undefined;
         for (&part) |*line| line.* = lines.next() orelse return error.CorruptHostStore;
         if (part[0].len != 64) return error.CorruptHostStore;
-        var store = Store{ .io = io, .home = try Dir.cwd().realPathFileAlloc(io, home, a), .tools = part[0] };
+        var store = Store{
+            .io = io,
+            .home = try Dir.cwd().realPathFileAlloc(io, home, a),
+            .tools = part[0],
+            .legacy = is_legacy,
+        };
         store.count = fmt.parseUnsigned(usize, part[1], 10) catch return error.CorruptHostStore;
         const native = lines.next() orelse "";
         if (native.len != 0) {
@@ -145,7 +168,12 @@ pub const Store = struct {
     /// What decides, with an id, which program and output are read. The two counts of `readyText` only say how far a
     /// run got.
     pub fn makers(self: Store, a: A) !S {
-        return mem.concat(a, u8, &.{ self.tools, "\n", if (self.native) |digest| try hex(a, digest) else "" });
+        return mem.concat(a, u8, &.{
+            self.tools,
+            "\n",
+            if (self.native) |digest| try hex(a, digest) else "",
+            if (self.legacy) "" else "\n" ++ @import("records.zig").version,
+        });
     }
 
     pub fn tool(self: Store, a: A, name: S) !S {
@@ -351,12 +379,22 @@ pub const Store = struct {
             }
         }
         var reads: std.ArrayList(S) = .empty;
+        var exec_reads: std.ArrayList(S) = .empty;
         try reads.appendSlice(a, host.modules.reads(unit));
-        for (try closure(a, units, index), 0..) |used, i| {
+        for (try closure(a, units, index, true), 0..) |used, i| {
             if (!used or i == index or mem.eql(u8, units[i].package.dir, unit.package.dir)) continue;
-            for (reads.items) |dir| {
-                if (mem.eql(u8, dir, units[i].package.dir)) break;
-            } else try reads.append(a, units[i].package.dir);
+            const dir = units[i].package.dir;
+            for (reads.items) |old| {
+                if (mem.eql(u8, old, dir)) break;
+            } else try reads.append(a, dir);
+        }
+        // Only packages linked by the script at runtime (never through proc-macro edges) get executable read grants.
+        for (try closure(a, units, index, false), 0..) |used, i| {
+            if (!used or i == index or mem.eql(u8, units[i].package.dir, unit.package.dir)) continue;
+            const dir = units[i].package.dir;
+            for (exec_reads.items) |old| {
+                if (mem.eql(u8, old, dir)) break;
+            } else try exec_reads.append(a, dir);
         }
         var runtime: Runtime = .{
             .path = tools.shims,
@@ -393,6 +431,8 @@ pub const Store = struct {
         }
         var h = crypto.hash.Blake3.init(.{});
         for ([_]S{ &id, self.tools, &by }) |part| cache.add(&h, part);
+        // Isolate v2 output directories and transcript keys from legacy v1 stores even when tool identities match.
+        if (!self.legacy) cache.add(&h, @import("records.zig").version);
         // Its own directory is the one thing that it is told and that follows from the rest.
         const run = host.modules.run(cache.finish(&h), try environment.ofScript(a, unit, runtime, metadata), before);
         runtime.out_dir = try join(
@@ -404,18 +444,21 @@ pub const Store = struct {
             .run = run,
             .library = try self.program(a, id, by),
             .reads = reads.items,
+            .exec_reads = exec_reads.items,
             .published = published.items,
             .source = unit.package.dir,
             .program = .{ .script = tools },
-            // The sandbox lets the script start the shims in PATH, nothing else.
+            // The sandbox lets the script start the shims in PATH, programs below OUT_DIR, and programs in build
+            // dependencies.
             .runtime = runtime,
         };
     }
 };
 
 /// The script and every library it links, by unit number. Its macro crates ran
-/// before it compiles, so it does not link them.
-fn closure(a: A, units: []const Unit, index: usize) ![]const bool {
+/// before it compiles, so it does not link them. With `transitive_macros == false`, proc-macro edges are skipped
+/// everywhere so libraries used only by a transitive proc macro are excluded too.
+fn closure(a: A, units: []const Unit, index: usize, transitive_macros: bool) ![]const bool {
     const used = try a.alloc(bool, index + 1);
     @memset(used, false);
     used[index] = true;
@@ -425,7 +468,11 @@ fn closure(a: A, units: []const Unit, index: usize) ![]const bool {
         if (used[i]) {
             for (units[i].dependencies) |dep| {
                 if (dep.unit >= i) return error.InvalidBuildOrder;
-                if (units[i].target.kind == .build and units[dep.unit].target.kind == .proc_macro) continue;
+                if (units[dep.unit].target.kind == .proc_macro and
+                    (!transitive_macros or units[i].target.kind == .build))
+                {
+                    continue;
+                }
                 used[dep.unit] = true;
             }
         }
@@ -444,6 +491,10 @@ fn bridgeFile(a: A, text: S) !S {
 /// to the target's cfg, to an identity or to a variable shows without a version
 /// that someone has to raise.
 fn ready(a: A) !S {
+    return readyWith(a, @import("records.zig").version);
+}
+
+fn readyWith(a: A, records_version: S) !S {
     const m = @import("../package/model.zig");
     const targets = [_]m.Target{
         .{ .kind = .build, .name = "build", .path = "build.rs" },
@@ -457,7 +508,7 @@ fn ready(a: A) !S {
         .edges = &.{},
     }};
     var h = crypto.hash.Blake3.init(.{});
-    for ([_]S{ cache.version, @import("records.zig").version, &macroProgram(@splat(0)) }) |part| cache.add(&h, part);
+    for ([_]S{ cache.version, records_version, &macroProgram(@splat(0)) }) |part| cache.add(&h, part);
     const absolute = if (@import("builtin").os.tag == .windows) "C:\\a" else "/a";
     for (try @import("../package/units.zig").emit(a, &nodes, .own)) |unit| {
         if (unit.target.kind != .build) continue;
@@ -610,6 +661,7 @@ pub const Builder = struct {
     }
 
     /// The stored image with its output directory. Null when nothing compiled it yet.
+    /// Always uses v2 run/output isolation so live runs never overwrite a legacy v1 store's outputs or records.
     pub fn image(
         self: *const Builder,
         a: A,
@@ -618,7 +670,9 @@ pub const Builder = struct {
         id: Digest,
         outputs: []const ?host.Output,
     ) !?cache.Image {
-        const result = try self.store.image(a, units, index, id, outputs) orelse return null;
+        var live_store = self.store;
+        live_store.legacy = false;
+        const result = try live_store.image(a, units, index, id, outputs) orelse return null;
         try Dir.cwd().createDirPath(self.store.io, result.runtime.out_dir);
         return result;
     }
@@ -1024,4 +1078,186 @@ test "rust.host Parts.same detects any changed host tool, zig toolchain, or miss
     changed = parts;
     changed.zig = try at(a, base, "zig-other");
     try t.expect(!try changed.same(a, store));
+}
+
+test "rust.host only build-dependency packages get executable read grants, not build-reads or published packages" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]S{ "docs", "leaf", "mac_dep", "mac", "mid", "pub", "app" }) |name| {
+        try tmp.dir.createDirPath(t.io, name);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try join(a, &.{ name, "entry.rs" }), .data = "" });
+    }
+    const store = Store{ .io = t.io, .home = base, .tools = "0" };
+    try withTools(a, store);
+    const makeUnit = struct {
+        fn f(b: A, root: S, name: S, kind: @FieldType(@FieldType(Unit, "target"), "kind")) !Unit {
+            const dir = try join(b, &.{ root, name });
+            return .{
+                .package = .{ .dir = dir, .name = name, .version = "1.0.0" },
+                .target = .{ .kind = kind, .name = name, .path = "entry.rs" },
+                .root = try join(b, &.{ dir, "entry.rs" }),
+                .crate_name = name,
+                .edition = .rust2021,
+                .features = &.{},
+                .cfgs = &.{},
+                .env = &.{},
+                .run_env = &.{},
+                .dependencies = &.{},
+                .build_script = null,
+                .host = true,
+                .harness = false,
+            };
+        }
+    }.f;
+    const docs = try join(a, &.{ base, "docs" });
+    var units = [_]Unit{
+        try makeUnit(a, base, "leaf", .lib),
+        try makeUnit(a, base, "mac_dep", .lib),
+        try makeUnit(a, base, "mac", .proc_macro),
+        try makeUnit(a, base, "mid", .lib),
+        try makeUnit(a, base, "pub", .build),
+        try makeUnit(a, base, "app", .build),
+    };
+    // `mac_dep` is used exclusively by transitive proc-macro `mac`, so it must not enter `exec_reads`.
+    units[2].dependencies = &.{.{ .extern_name = "mac_dep", .unit = 1 }};
+    units[3].dependencies = &.{
+        .{ .extern_name = "leaf", .unit = 0 },
+        .{ .extern_name = "mac", .unit = 2 },
+    };
+    units[4].package.checksum = @splat(7);
+    units[5].package.build_reads = &.{docs};
+    units[5].dependencies = &.{
+        .{ .extern_name = "mid", .unit = 3 },
+        .{ .extern_name = "mac", .unit = 2 },
+    };
+    units[5].metadata_sources = &.{.{ .script = 4, .links = "pub" }};
+    const given: host.Output = .{ .digest = @splat(1), .out_dir = "", .ordered = &.{}, .stdout = "", .stderr = "" };
+    const outputs = [_]?host.Output{ null, null, null, null, given, null };
+    var planner: host.modules.Planner = .{ .a = a, .io = t.io };
+    const earlier = [_]Digest{ @splat(1), @splat(2), @splat(3), @splat(4), @splat(5) };
+    const id_with_dep = try planner.next(units[5], &earlier, null);
+    const made = try store.imageBy(a, &units, 5, id_with_dep, &outputs, @splat(5));
+    // Transitive runtime build-dep libraries get exec_reads; workspace build-reads, proc-macros, libraries used
+    // exclusively by a transitive proc-macro, own package, and published metadata packages never do.
+    try t.expectEqualDeep(@as([]const S, &.{ units[0].package.dir, units[3].package.dir }), made.exec_reads);
+    try t.expectEqual(1, made.published.len);
+    try t.expectEqualStrings(units[4].package.dir, made.published[0].dir);
+    for (made.exec_reads) |dir| {
+        try t.expect(!mem.eql(u8, dir, docs));
+        try t.expect(!mem.eql(u8, dir, units[1].package.dir));
+        try t.expect(!mem.eql(u8, dir, units[2].package.dir));
+        try t.expect(!mem.eql(u8, dir, units[4].package.dir));
+        try t.expect(!mem.eql(u8, dir, units[5].package.dir));
+    }
+    // Every exec_reads entry is also in reads so cache keys stay unchanged for replay.
+    for (made.exec_reads) |dir| {
+        for (made.reads) |read| {
+            if (mem.eql(u8, read, dir)) break;
+        } else return error.TestExpectedEqual;
+    }
+    // Moving a directory from build-reads to a build dependency changes module_id and run identity.
+    var without_dep = units;
+    without_dep[5].dependencies = &.{.{ .extern_name = "mac", .unit = 2 }};
+    without_dep[5].package.build_reads = &.{ docs, units[0].package.dir, units[3].package.dir };
+    const id_without_dep = try planner.next(without_dep[5], &earlier, null);
+    try t.expect(!mem.eql(u8, &id_with_dep, &id_without_dep));
+    const alt = try store.imageBy(a, &without_dep, 5, id_without_dep, &outputs, @splat(5));
+    try t.expectEqual(0, alt.exec_reads.len);
+    try t.expect(!mem.eql(u8, &made.run, &alt.run));
+}
+
+test "rust.host Store.open falls back to legacy v1 ready while Store.commit publishes under v2" {
+    const t = std.testing;
+    const records = @import("records.zig");
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const legacy_name = try readyWith(a, records.legacy_version);
+    const current_name = try ready(a);
+    try t.expect(!mem.eql(u8, legacy_name, current_name));
+    const legacy_store: Store = .{
+        .io = t.io,
+        .home = home,
+        .tools = &@as([64]u8, @splat('1')),
+        .count = 2,
+        .roots = 10,
+        .native = @splat(5),
+        .legacy = true,
+    };
+    try withTools(a, legacy_store);
+    try replace(t.io, try join(a, &.{ home, legacy_name }), try legacy_store.readyText(a));
+    const opened_legacy = (try Store.open(a, t.io, home)).?;
+    try t.expectEqualDeep(legacy_store, opened_legacy);
+    // Live v2 runs with identical tools keep legacy v1 transcripts and generated outputs intact.
+    try tmp.dir.createDirPath(t.io, "records");
+    try tmp.dir.createDirPath(t.io, "pkg");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pkg/build.rs", .data = "fn main() {}" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = try join(a, &.{ "tools-" ++ @as([64]u8, @splat('1')), "worker" }),
+        .data = "w",
+    });
+    const id: Digest = @splat(7);
+    const native: Digest = @splat(5);
+    const prog = try opened_legacy.program(a, id, native);
+    try Dir.cwd().createDirPath(t.io, std.fs.path.dirname(prog).?);
+    try Dir.cwd().writeFile(t.io, .{ .sub_path = prog, .data = "p" });
+    const pkg_dir = try join(a, &.{ home, "pkg" });
+    const units = [_]Unit{.{
+        .package = .{ .dir = pkg_dir, .name = "pkg", .version = "1.0.0" },
+        .target = .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .root = try join(a, &.{ pkg_dir, "build.rs" }),
+        .crate_name = "build",
+        .edition = .rust2021,
+        .features = &.{},
+        .cfgs = &.{},
+        .env = &.{},
+        .run_env = &.{},
+        .dependencies = &.{},
+        .build_script = null,
+        .host = true,
+        .harness = false,
+    }};
+    const v1_img = (try opened_legacy.image(a, &units, 0, id, &.{})).?;
+    var same_tools_v2 = opened_legacy;
+    same_tools_v2.legacy = false;
+    try t.expect(!mem.eql(u8, try opened_legacy.makers(a), try same_tools_v2.makers(a)));
+    const v2_img = (try (Builder{ .store = opened_legacy }).image(a, &units, 0, id, &.{})).?;
+    try t.expect(!mem.eql(u8, &v1_img.run, &v2_img.run));
+    try t.expect(!mem.eql(u8, v1_img.runtime.out_dir, v2_img.runtime.out_dir));
+    try Dir.cwd().createDirPath(t.io, v1_img.runtime.out_dir);
+    const v1_artifact = try join(a, &.{ v1_img.runtime.out_dir, "gen.rs" });
+    try Dir.cwd().writeFile(t.io, .{ .sub_path = v1_artifact, .data = "v1" });
+    const v1_gen = try cache.snapshot(a, t.io, v1_img.runtime.out_dir, .{ .made = &.{pkg_dir} }, null);
+    var rec_dir = try tmp.dir.openDir(t.io, "records", .{});
+    defer rec_dir.close(t.io);
+    const v1_key = v1_img.run;
+    const v1_tr: records.Transcript = .{ .generated = v1_gen, .stdout = "v1\n", .stderr = "", .exec = .legacy };
+    try v1_tr.publish(rec_dir, t.io, v1_key);
+    // Write a v2 output and transcript for the same unit + identical tools.
+    try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ v2_img.runtime.out_dir, "gen.rs" }), .data = "v2" });
+    const v2_tr: records.Transcript = .{ .generated = @splat(9), .stdout = "v2\n", .stderr = "", .exec = .none };
+    try v2_tr.publish(rec_dir, t.io, v2_img.run);
+    // Original v1 transcript and generated output remain untouched and readable.
+    try t.expectEqualDeep(v1_tr, (try records.load(a, rec_dir, t.io, v1_key)).?);
+    try t.expectEqualStrings("v1", try Dir.cwd().readFileAlloc(t.io, v1_artifact, a, .limited(64)));
+    const v2_store: Store = .{
+        .io = t.io,
+        .home = home,
+        .tools = &@as([64]u8, @splat('2')),
+        .count = 4,
+        .roots = 20,
+    };
+    try v2_store.commit(a);
+    try t.expectEqualDeep(v2_store, (try Store.open(a, t.io, home)).?);
+    // Legacy ready file remains untouched for older checkouts sharing `home`.
+    const legacy_raw = try Dir.cwd().readFileAlloc(t.io, try join(a, &.{ home, legacy_name }), a, .limited(8192));
+    try t.expectEqualStrings(try legacy_store.readyText(a), legacy_raw);
 }
