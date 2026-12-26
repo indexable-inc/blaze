@@ -835,6 +835,11 @@ pub const Draft = struct {
     fn stays(d: *Draft, e: loop_form.Exit) Error!?Id {
         if (!d.form.has(d.r.store.home[e.cond])) return keep(.exit);
         const x = d.f.insts.get(e.cond);
+        // Check the opcode before reading operands: `onlyCount()` also accepts unary/constant conditions.
+        switch (x.op) {
+            .cmp_ult, .cmp_lt, .cmp_ule, .cmp_le, .cmp_ne, .cmp_eq => {},
+            else => return keep(.exit),
+        }
         var l = d.sumOf(x.lhs);
         var r = d.sumOf(x.rhs);
         if (!d.form.regular(d.r, l) or !d.form.regular(d.r, r)) return keep(.exit);
@@ -844,7 +849,7 @@ pub const Draft = struct {
             .cmp_ule, .cmp_le => !e.stays,
             .cmp_ne => if (e.stays) return try d.differs(l, r) else return keep(.exit),
             .cmp_eq => if (!e.stays) return try d.differs(l, r) else return keep(.exit),
-            else => return keep(.exit),
+            else => unreachable,
         };
         if (!e.stays) std.mem.swap(Sum, &l, &r);
         if (x.op == .cmp_lt or x.op == .cmp_le) {
@@ -1234,7 +1239,7 @@ pub const Draft = struct {
 
     // The end
 
-    fn commit(d: *const Draft, a: A, f: *F) !void {
+    pub fn commit(d: *const Draft, a: A, f: *F) !void {
         const last: Block = @intCast(f.blocks.items.len);
         // Others may have come before, so their numbers move.
         const moved = last - d.start_block;
@@ -1615,16 +1620,48 @@ const Group = struct {
         );
     }
 
+    /// Whether `v` is a stepping 64-bit load that has not been materialized in this group yet.
+    fn streamLoad64(g: *const Group, v: Id) ?*const Access {
+        const d = g.d;
+        if (g.known.get(.{ v, 64 }) != null) return null;
+        if (!d.form.has(d.r.store.home[v])) return null;
+        if (d.f.insts.items(.op)[v] != .load64) return null;
+        if (d.form.regular(d.r, d.sumOf(v))) return null;
+        const access = for (d.form.accesses) |*a| {
+            if (a.inst == v) break a;
+        } else unreachable;
+        return if (access.how == .steps) access else null;
+    }
+
+    fn accumulate(d: *Draft, next: []Id, i: usize, r: Id) Error!void {
+        if (plant(.vectors) and i == 1) return;
+        const into = &next[i % next.len];
+        into.* = try d.v128(.vadd_u64x2, into.*, r);
+    }
+
     /// The sum behind the group, or its vectors.
     fn add(g: *Group, grown: Growth, before: []const Id) Error![]const Id {
         const d = g.d;
         if (grown.vectors != 0) {
+            assert(before.len == grown.vectors);
+            assert(grown.terms.len == 1);
             const next = try d.a.dupe(Id, before);
-            for (try g.low(grown.terms[0].value, 64), 0..) |r, i| {
-                if (plant(.vectors) and i == 1) continue;
-                const into = &next[i % next.len];
-                into.* = try d.v128(.vadd_u64x2, into.*, r);
+            const term = grown.terms[0].value;
+            if (g.streamLoad64(term)) |access| {
+                // Interleave each load with its accumulation so only the accumulators and one
+                // loaded vector stay live at once instead of all loads in an unrolled group.
+                assert(access.width == 8);
+                assert(g.n * 64 % 128 == 0);
+                const from = try g.address(access);
+                const regs = try d.a.alloc(Id, g.count(64));
+                for (regs, 0..) |*r, i| {
+                    r.* = try d.put(.{ .op = .load128, .ty = .u64x2, .lhs = from, .rhs = @intCast(16 * i) });
+                    try accumulate(d, next, i, r.*);
+                }
+                try g.known.put(d.a, .{ term, 64 }, regs);
+                return next;
             }
+            for (try g.low(term, 64), 0..) |r, i| try accumulate(d, next, i, r);
             return next;
         }
         const now = d.now;

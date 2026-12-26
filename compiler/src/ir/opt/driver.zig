@@ -270,7 +270,10 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             &.{ .udiv, .sdiv, .urem, .fdiv, .fmul, .fadd, .mul },
         ) != null;
         if (forgot or trusted or gathered or written or divides or pipeline.hasBorrows(f)) changes[i] = true;
-        if (opts.vectors and !changes[i] and @import("loop_lanes.zig").candidate(f)) {
+        if (opts.vectors and
+            !changes[i] and
+            (@import("loop_lanes.zig").candidate(f) or @import("loop_unroll.zig").candidate(f)))
+        {
             changes[i] = true;
             settled[i] = true;
         }

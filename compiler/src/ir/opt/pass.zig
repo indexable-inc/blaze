@@ -270,7 +270,7 @@ fn run(
                 .v128 => {
                     lhss[i] = canonical[lhss[i]];
                     rhss[i] = canonical[rhss[i]];
-                    if (try scalar.vector(i)) continue;
+                    if (try scalar.vector(i, blk.inst_start)) continue;
                     // It can have the type of another operation now.
                     if (release) {
                         _ = try scalar.intern(i, .{
