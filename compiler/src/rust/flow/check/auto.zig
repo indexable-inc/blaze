@@ -26,8 +26,6 @@ pub fn Auto(comptime Q: type) type {
         known: *[2]IdMap(T, bool),
         /// Goals left. Bounds the walk through types that grow.
         budget: *u32,
-        /// Look below a type without lifetimes too: an impl there can still name one that has to be checked.
-        thorough: bool = false,
         /// Below an opaque type. The body that made it proved its type well formed for the lifetimes
         /// that the type has, which are erased here, so a projection in it has a value.
         formed: bool = false,
@@ -58,7 +56,9 @@ pub fn Auto(comptime Q: type) type {
             var vague: Vague = .{ .ts = s.ts };
             _ = try vague.visit(given);
             // Every lifetime is `'static` or one that a type binds: nothing could change.
-            if (!s.thorough and !vague.found and !flags.has_param and !flags.has_alias) return true;
+            if (!vague.found and !flags.has_param and !flags.has_alias) return true;
+            const kept = try fold.eraseVague(s.ts, given);
+            const raw = s.ts.items(kept)[0].term();
             const list = try fold.erase(s.ts, given);
             const goal = try fold.erase(s.ts, written);
             const t = s.ts.items(list)[0].term();
@@ -75,7 +75,7 @@ pub fn Auto(comptime Q: type) type {
             }
             if (auto) switch (s.ts.get(t)) {
                 .prim, .arbitrary_int, .fn_def, .fn_ptr, .param, .dynamic, .foreign, .err => return true,
-                .alias => |v| return s.alias(tr, t, v, depth),
+                .alias => |v| return s.alias(tr, t, v, s.ts.get(raw).alias.args, depth),
                 else => {},
             };
             // An impl is written for what an item stands for: `impl Send for P<&'static u8>` and `P<X::T>`.
@@ -91,7 +91,7 @@ pub fn Auto(comptime Q: type) type {
                 return s.ts.tag(t) == .alias and try s.declares(s.ts.get(t).alias, goal) or
                     try s.language(tr, list, depth);
             }
-            switch (s.ts.get(t)) {
+            switch (s.ts.get(raw)) {
                 .adt => |v| {
                     const info = try s.q.adt(v.def);
                     if (info.flags.phantom_data) return s.each(tr, v.args, depth);
@@ -99,7 +99,7 @@ pub fn Auto(comptime Q: type) type {
                         for (variant.fields) |f| {
                             if (!try s.holds(
                                 tr,
-                                try fold.erase(s.ts, try fold.subst(s.ts, try s.q.typeOf(f), v.args)),
+                                try fold.eraseVague(s.ts, try fold.subst(s.ts, try s.q.typeOf(f), v.args)),
                                 depth,
                             )) {
                                 return false;
@@ -287,7 +287,7 @@ pub fn Auto(comptime Q: type) type {
 
         fn each(s: S, tr: Def, list: T, depth: usize) !bool {
             for (s.ts.items(list)) |arg| {
-                if (arg.sort == .ty and !try s.holds(tr, try fold.erase(s.ts, arg.term()), depth)) return false;
+                if (arg.sort == .ty and !try s.holds(tr, try fold.eraseVague(s.ts, arg.term()), depth)) return false;
             }
             return true;
         }
@@ -309,8 +309,8 @@ pub fn Auto(comptime Q: type) type {
 
         /// A bound that the item declares holds for all of its arguments. One in scope can be about
         /// some lifetimes, unless the type has none.
-        fn alias(s: S, tr: Def, t: T, v: @FieldType(ty.Kind, "alias"), depth: usize) !bool {
-            if (!outlives.mentions(s.ts, t)) return true;
+        fn alias(s: S, tr: Def, t: T, v: @FieldType(ty.Kind, "alias"), kept_args: ty.List, depth: usize) !bool {
+            if (v.kind != .opaque_ and !outlives.mentions(s.ts, t)) return true;
             const goal = try s.ts.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)}));
             if (try s.declares(v, goal)) return true;
             for (s.ts.items(s.env)) |p| if (p.term() == goal) return false;
@@ -319,20 +319,35 @@ pub fn Auto(comptime Q: type) type {
             var inside = s;
             inside.formed = true;
             const owner = query.definer(s.q, v.def) orelse return false;
-            const args = try query.front(s.q, s.ts, v.def, v.args);
+            const kept = try query.front(s.q, s.ts, v.def, kept_args);
             if (s.q.parent(owner)) |p| {
                 if (s.q.kind(p) == .trait) {
+                    const args = try query.front(s.q, s.ts, v.def, v.args);
+                    const own = try query.front(s.q, s.ts, owner, args);
                     const snap = s.table.snapshot();
                     defer s.table.rollback(snap);
                     var solver = solve.Solver(Q).init(s.q, s.table, s.cache, s.env);
                     solver.ts = s.ts;
-                    const found = @import("../../types/hidden.zig").find(&solver, owner, v.def, args) catch |err|
+                    const from = solver.provider(owner, own) catch |err|
                         return if (err == error.OutOfMemory) err else false;
-                    const hidden = try s.table.resolve(found orelse return false);
-                    return !s.ts.flags(hidden).has_infer and try inside.holds(tr, try fold.erase(s.ts, hidden), depth);
+                    const prov = from orelse return false;
+                    const target = if (prov.def == owner)
+                        try fold.subst(s.ts, try s.q.revealed(v.def), kept)
+                    else blk: {
+                        const found = @import("../../types/hidden.zig").find(&solver, owner, v.def, args) catch |err|
+                            return if (err == error.OutOfMemory) err else false;
+                        const hidden = try s.table.resolve(found orelse return false);
+                        if (s.ts.flags(hidden).has_infer) return false;
+                        break :blk hidden;
+                    };
+                    return inside.holds(tr, try fold.eraseVague(s.ts, target), depth);
                 }
             }
-            return inside.holds(tr, try fold.erase(s.ts, try fold.subst(s.ts, try s.q.revealed(v.def), args)), depth);
+            return inside.holds(
+                tr,
+                try fold.eraseVague(s.ts, try fold.subst(s.ts, try s.q.revealed(v.def), kept)),
+                depth,
+            );
         }
 
         /// Whether a bound in scope for any lifetimes gives an item without its value: `for<'a> &'a mut T: Tr<'a>`.
