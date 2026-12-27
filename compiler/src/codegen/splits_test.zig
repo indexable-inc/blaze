@@ -45,15 +45,18 @@ test "splitting webs of many values needs little memory" {
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    // Eight values for five registers. A cut makes new names here, as each loop has a way around it.
-    const f = try rounds(arena.allocator(), .{ .count = 1000, .variables = 8, .stores = 0 });
+    // 200 values for five registers. What is tried for one of them and not taken has to make room for the next.
+    const f = try rounds(arena.allocator(), .{ .count = 1000, .variables = 200, .stores = 0 });
     defer regalloc.withheld = 0;
     regalloc.withheld = ~@as(u32, 0b11111 << 9);
     splits.always_in_test = true;
     defer splits.always_in_test = false;
-    const room = try t.allocator.alloc(u8, 12 << 20);
+    const room = try t.allocator.alloc(u8, 64 << 20);
     defer t.allocator.free(room);
     var small = heap.FixedBufferAllocator.init(room);
     const x = try arm.Splits.run(small.allocator(), &f, .native, null);
-    try t.expect(x.plan.func.insts.len > f.insts.len);
+    // As each loop has a way around it, a cut makes new names where the ways meet. Splitting inside of a block, which
+    // comes after it, only makes copies.
+    const phis = std.mem.countScalar(ssa.Op, f.insts.items(.op), .phi);
+    try t.expect(std.mem.countScalar(ssa.Op, x.plan.func.insts.items(.op), .phi) > phis);
 }
