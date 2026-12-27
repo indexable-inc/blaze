@@ -13,6 +13,7 @@
 const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const effects = @import("effects.zig");
+const work_pool = @import("../../fast/work_pool.zig");
 const choices = @import("choices.zig");
 const derived = @import("derived.zig");
 const mem2reg = @import("mem2reg.zig");
@@ -281,6 +282,19 @@ fn scanFunction(
 /// Runs at most `max_opt_rounds` bounded rounds (TigerStyle work cap) so multi-hop constant and
 /// dead-parameter cascades settle without unbounded module rescans.
 pub fn run(a: A, scratch: A, module: *Module, dirty: []bool) !Stats {
+    return runWith(a, scratch, module, dirty, null, null, null);
+}
+
+/// Optimize internal direct-only function ABIs across `module`, reusing `effects_cache` and `team` when supplied.
+pub fn runWith(
+    a: A,
+    scratch: A,
+    module: *Module,
+    dirty: []bool,
+    effects_cache: ?*effects.Cache,
+    effects_dirty: ?[]bool,
+    team: ?*work_pool.WorkPool,
+) !Stats {
     if (module.entries == null) return .{};
     const funcs = module.functions.items;
     if (funcs.len == 0) return .{};
@@ -293,7 +307,7 @@ pub fn run(a: A, scratch: A, module: *Module, dirty: []bool) !Stats {
     for (0..max_opt_rounds) |_| {
         _ = local_arena.reset(.retain_capacity);
         const s = local_arena.allocator();
-        const round_stats = try runOnce(a, s, module, dirty);
+        const round_stats = try runOnce(a, s, module, dirty, effects_cache, effects_dirty, team);
         if (round_stats.functions_changed == 0) break;
         mergeStats(&total, round_stats);
     }
@@ -304,19 +318,190 @@ fn mergeStats(dst: *Stats, src: Stats) void {
     inline for (comptime std.meta.fieldNames(Stats)) |name| @field(dst, name) += @field(src, name);
 }
 
-fn runOnce(a: A, s: A, module: *Module, dirty: []bool) !Stats {
+/// Precomputed per-caller slot escape info (`O(caller.insts.len)` once per caller instead of per call site).
+const CallerSlots = struct {
+    /// Indexed by caller `FnId`. `null` if caller has no stack_allocs or exceeds `max_caller_alias_scan`.
+    escaped: []?[]const bool,
+
+    fn build(
+        s: A,
+        module: *const Module,
+        callees: ssa.CalleeFacts,
+        needed_callers: []const bool,
+        team: ?*work_pool.WorkPool,
+    ) !CallerSlots {
+        const funcs = module.functions.items;
+        const escaped = try s.alloc(?[]const bool, funcs.len);
+        @memset(escaped, null);
+        var todo: std.ArrayListUnmanaged(u32) = .empty;
+        for (funcs, 0..) |*caller, ci| {
+            if (!needed_callers[ci]) continue;
+            if (caller.absent() or caller.machine != null or caller.insts.len > max_caller_alias_scan) continue;
+            if (mem.findScalar(Op, caller.insts.items(.op), .stack_alloc) == null) continue;
+            try todo.append(s, @intCast(ci));
+        }
+        if (todo.items.len == 0) return .{ .escaped = escaped };
+
+        // Allocate all escape bit-arrays up front on the main thread so workers write disjoint slices lock-free.
+        for (todo.items) |ci| {
+            const buf = try s.alloc(bool, funcs[ci].insts.len);
+            @memset(buf, false);
+            escaped[ci] = buf;
+        }
+        const Batch = struct {
+            funcs: []const Function,
+            callees: ssa.CalleeFacts,
+            todo: []const u32,
+            escaped: []?[]const bool,
+
+            fn compute(self: *const @This(), idx: usize, _: *work_pool.WorkerCtx) void {
+                const ci = self.todo[idx];
+                const caller = &self.funcs[ci];
+                const out = @constCast(self.escaped[ci].?);
+                computeCallerEscaped(caller, self.callees, out);
+            }
+        };
+        const batch: Batch = .{ .funcs = funcs, .callees = callees, .todo = todo.items, .escaped = escaped };
+        if (team != null and todo.items.len >= 8) {
+            team.?.parallelFor(todo.items.len, &batch, Batch.compute);
+        } else {
+            for (0..todo.items.len) |idx| batch.compute(idx, undefined);
+        }
+        return .{ .escaped = escaped };
+    }
+
+    fn isEscaped(self: *const CallerSlots, caller_id: u32, slot: Id) bool {
+        const arr = self.escaped[caller_id] orelse return true;
+        return slot >= arr.len or arr[slot];
+    }
+};
+
+/// Single O(N) pass over `caller` marking every `stack_alloc` slot that escapes `caller`
+/// (equivalent to the per-slot scan in `slotPrivateAtCall` for every `stack_alloc` simultaneously).
+fn computeCallerEscaped(caller: *const Function, callees: ssa.CalleeFacts, escaped: []bool) void {
+    const ops = caller.insts.items(.op);
+    const n = ops.len;
+    for (0..n) |i| {
+        const op = ops[i];
+        if (op == .nop or op == .block or derived.compares(op)) continue;
+        if (op == .copy or op == .reinterpret or op == .add or op == .sub or op == .gep) {
+            const root = Place.of(caller, @intCast(i), true).from;
+            if (root < n and ops[root] == .stack_alloc) {
+                // Forwarding instruction carries `root` safely; check if any OTHER operand is a different stack_alloc.
+                var inputs = caller.operands(i);
+                while (inputs.next()) |u| {
+                    const ur = Place.of(caller, u.value, true).from;
+                    if (ur < n and ops[ur] == .stack_alloc and ur != root) escaped[ur] = true;
+                }
+                continue;
+            }
+        }
+        if (derived.accesses(op)) {
+            if (op.isStore()) {
+                const vr = Place.of(caller, caller.insts.items(.rhs)[i], true).from;
+                if (vr < n and ops[vr] == .stack_alloc) escaped[vr] = true;
+            }
+            continue;
+        }
+        var inputs = caller.operands(i);
+        var k: usize = 0;
+        while (inputs.next()) |u| : (k += 1) {
+            const ur = Place.of(caller, u.value, true).from;
+            if (ur >= n or ops[ur] != .stack_alloc) continue;
+            if (op != .call or !ssa.Attributes.takes(callees, .lent, caller, i, k)) {
+                escaped[ur] = true;
+            }
+        }
+    }
+}
+
+fn runOnce(
+    a: A,
+    s: A,
+    module: *Module,
+    dirty: []bool,
+    effects_cache: ?*effects.Cache,
+    effects_dirty: ?[]bool,
+    team: ?*work_pool.WorkPool,
+) !Stats {
     const funcs = module.functions.items;
     const index = try CallIndex.build(s, module);
-    const callees = try effects.infer(s, module);
-    const plans = try s.alloc(FnPlan, funcs.len);
-    var stats: Stats = .{};
+    const callees = if (effects_cache) |ec| blk: {
+        const res = try ec.refresh(module, effects_dirty, team);
+        if (effects_dirty) |ed| @memset(ed[0..@min(ed.len, funcs.len)], false);
+        break :blk res;
+    } else try effects.infer(s, module);
 
-    for (funcs, 0..) |*f, id| {
-        plans[id] = .{ .param_count = f.param_count };
+    const needed_callers = try s.alloc(bool, funcs.len);
+    @memset(needed_callers, false);
+    var candidates: std.ArrayListUnmanaged(u32) = .empty;
+    for (funcs, 0..) |_, id| {
         if (index.pinned[id]) continue;
         const sites = index.sitesOf(id);
         if (sites.len == 0) continue;
-        plans[id] = try analyzeCallee(s, module, callees, index.result_used[id], id, sites);
+        try candidates.append(s, @intCast(id));
+        for (sites) |site| needed_callers[site.caller] = true;
+    }
+
+    const caller_slots = try CallerSlots.build(s, module, callees, needed_callers, team);
+
+    const plans = try s.alloc(FnPlan, funcs.len);
+    for (funcs, plans) |*f, *p| p.* = .{ .param_count = f.param_count };
+
+    if (team != null and candidates.items.len >= 16) {
+        const Batch = struct {
+            module: *const Module,
+            callees: ssa.CalleeFacts,
+            index: *const CallIndex,
+            caller_slots: *const CallerSlots,
+            candidates: []const u32,
+            plans: []FnPlan,
+            oom: std.atomic.Value(bool) = .init(false),
+
+            fn run(self: *const @This(), idx: usize, _: *work_pool.WorkerCtx) void {
+                const id = self.candidates[idx];
+                var local = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+                defer local.deinit();
+                self.plans[id] = analyzeCallee(
+                    local.allocator(),
+                    self.module,
+                    self.callees,
+                    self.caller_slots,
+                    self.index.result_used[id],
+                    id,
+                    self.index.sitesOf(id),
+                ) catch {
+                    @constCast(&self.oom).store(true, .monotonic);
+                    return;
+                };
+            }
+        };
+        var batch: Batch = .{
+            .module = module,
+            .callees = callees,
+            .index = &index,
+            .caller_slots = &caller_slots,
+            .candidates = candidates.items,
+            .plans = plans,
+        };
+        team.?.parallelFor(candidates.items.len, &batch, Batch.run);
+        if (batch.oom.load(.monotonic)) return error.OutOfMemory;
+    } else {
+        for (candidates.items) |id| {
+            plans[id] = try analyzeCallee(
+                s,
+                module,
+                callees,
+                &caller_slots,
+                index.result_used[id],
+                id,
+                index.sitesOf(id),
+            );
+        }
+    }
+
+    var stats: Stats = .{};
+    for (candidates.items) |id| {
         if (plans[id].changed) recordPlanStats(&stats, &plans[id]);
     }
     if (stats.functions_changed == 0) return stats;
@@ -328,6 +513,11 @@ fn runOnce(a: A, s: A, module: *Module, dirty: []bool) !Stats {
         if (rewritten != 0) {
             stats.call_sites_rewritten += rewritten;
             dirty[ci] = true;
+            if (effects_dirty) |ed| {
+                if (ci < ed.len) {
+                    ed[ci] = true;
+                }
+            }
         }
     }
 
@@ -336,6 +526,11 @@ fn runOnce(a: A, s: A, module: *Module, dirty: []bool) !Stats {
         if (!plans[id].changed) continue;
         try rewriteCallee(a, s, callee, &plans[id]);
         dirty[id] = true;
+        if (effects_dirty) |ed| {
+            if (id < ed.len) {
+                ed[id] = true;
+            }
+        }
     }
     return stats;
 }
@@ -363,6 +558,7 @@ fn analyzeCallee(
     s: A,
     module: *const Module,
     callees: ssa.CalleeFacts,
+    caller_slots: *const CallerSlots,
     result_used: bool,
     id: usize,
     sites: []const CallSite,
@@ -389,11 +585,28 @@ fn analyzeCallee(
         live_params += 1;
     }
 
+    // Trace each candidate pointer parameter's derived offsets at most once across out-param and arg-promote checks.
+    var param_offsets: [ssa.MAX_PARAMS]?[]const DerivedOffset = @splat(null);
+    const getOffsets = struct {
+        fn get(
+            alloc: A,
+            func: *const Function,
+            cache: *[ssa.MAX_PARAMS]?[]const DerivedOffset,
+            p: usize,
+        ) ![]const DerivedOffset {
+            if (cache[p]) |existing| return existing;
+            const computed = try traceParamOffsets(alloc, func, p);
+            cache[p] = computed;
+            return computed;
+        }
+    }.get;
+
     // Check write-only out-pointer (`sret` or `&mut Out`) promotion on any `.ptr`/`.u64` parameter.
     if (f.ret_type == .void and !f.attrs.noreturn_ and mem.findScalar(Op, f.insts.items(.op), .ret) != null) {
         for (0..f.param_count) |p| {
             if (plan.params[p] != .keep or !isPtrWord(f.param_types[p])) continue;
-            const spec = (try analyzeOutParam(s, module, callees, id, p, sites)) orelse continue;
+            const offsets = try getOffsets(s, f, &param_offsets, p);
+            const spec = (try analyzeOutParam(module, callees, caller_slots, id, p, offsets, sites)) orelse continue;
             plan.params[p] = .{ .sret_promote = spec };
             plan.sret_param = @intCast(p);
             plan.sret_zero_mask = spec.zero_mask;
@@ -416,7 +629,8 @@ fn analyzeCallee(
     // Check read-only by-reference aggregate argument promotion.
     for (0..f.param_count) |p| {
         if (plan.params[p] != .keep or !isPtrWord(f.param_types[p])) continue;
-        const spec = (try analyzeArgPromote(s, module, callees, id, p, sites)) orelse continue;
+        const offsets = try getOffsets(s, f, &param_offsets, p);
+        const spec = (try analyzeArgPromote(module, callees, caller_slots, id, p, offsets, sites)) orelse continue;
         const delta: u8 = spec.count - 1;
         if (delta != 0 and @as(u16, live_params) + delta > max_register_params) continue;
         if (@as(u16, live_params) + delta > ssa.MAX_PARAMS) continue;
@@ -587,15 +801,15 @@ fn paramBorrowProof(f: *const Function, param: usize) struct { frozen: bool, mad
 }
 
 fn analyzeArgPromote(
-    s: A,
     module: *const Module,
     callees: ssa.CalleeFacts,
+    caller_slots: *const CallerSlots,
     id: usize,
     param: usize,
+    offsets: []const DerivedOffset,
     sites: []const CallSite,
 ) !?PromoteSpec {
     const f = &module.functions.items[id];
-    const offsets = try traceParamOffsets(s, f, param);
     var spec: PromoteSpec = .{};
     var max_end: u64 = 0;
 
@@ -624,7 +838,7 @@ fn analyzeArgPromote(
     for (sites) |site| {
         const caller = &module.functions.items[site.caller];
         const arg = caller.physicalArgs(site.inst)[param];
-        const arg_kind = callerArgSafety(caller, site.inst, param, arg, max_end, callees);
+        const arg_kind = callerArgSafety(caller, site.caller, site.inst, param, arg, max_end, caller_slots);
         if (arg_kind == .local_private or arg_kind == .rodata) any_local_slot = true;
         if (!callee_no_alias and arg_kind != .local_private and arg_kind != .rodata) return null;
         if (!entry_safe and arg_kind == .unknown) return null;
@@ -646,11 +860,12 @@ const CallerArgKind = enum { unknown, deref_only, rodata, local_private };
 
 fn callerArgSafety(
     caller: *const Function,
+    caller_id: u32,
     site: u32,
     param: usize,
     arg: Id,
     need_bytes: u64,
-    callees: ssa.CalleeFacts,
+    caller_slots: *const CallerSlots,
 ) CallerArgKind {
     const place = Place.of(caller, arg, true);
     if (!place.known or place.from >= caller.insts.len) return .unknown;
@@ -663,7 +878,8 @@ fn callerArgSafety(
         .stack_alloc => {
             if (place.at > root.lhs or need_bytes > root.lhs - place.at) return .unknown;
             if (caller.insts.len <= max_caller_alias_scan and
-                slotPrivateAtCall(caller, site, param, place.from, callees))
+                !caller_slots.isEscaped(caller_id, place.from) and
+                slotDistinctAtCall(caller, site, param, place.from))
             {
                 return .local_private;
             }
@@ -679,39 +895,11 @@ fn callerArgSafety(
     }
 }
 
-/// Proves that `slot` never escapes `caller` and is not aliased by any other argument at `site`.
-/// Only constant-offset pointer forwarding (`copy`, `reinterpret`, `add`, `sub`, `gep`) may carry `slot`
-/// so `Place.of` sees every transitive use without missing `phi`/`select` escapes.
-fn slotPrivateAtCall(
-    caller: *const Function,
-    site: u32,
-    param: usize,
-    slot: Id,
-    callees: ssa.CalleeFacts,
-) bool {
+fn slotDistinctAtCall(caller: *const Function, site: u32, param: usize, slot: Id) bool {
     const phys = caller.physicalArgs(site);
     for (phys, 0..) |other, k| {
         if (k == param) continue;
         if (Place.of(caller, other, true).from == slot) return false;
-    }
-    const ops = caller.insts.items(.op);
-    for (0..ops.len) |i| {
-        const op = ops[i];
-        if (op == .nop or op == .block or derived.compares(op)) continue;
-        if (op == .copy or op == .reinterpret or op == .add or op == .sub or op == .gep) {
-            if (Place.of(caller, @intCast(i), true).from == slot) continue;
-        }
-        if (derived.accesses(op)) {
-            if (op.isStore() and Place.of(caller, caller.insts.items(.rhs)[i], true).from == slot) return false;
-            continue;
-        }
-        var inputs = caller.operands(i);
-        var k: usize = 0;
-        while (inputs.next()) |u| : (k += 1) {
-            if (Place.of(caller, u.value, true).from != slot) continue;
-            if (op != .call) return false;
-            if (!ssa.Attributes.takes(callees, .lent, caller, i, k)) return false;
-        }
     }
     return true;
 }
@@ -752,15 +940,15 @@ fn sortFields(fields: []FieldSpec) void {
 }
 
 fn analyzeOutParam(
-    s: A,
     module: *const Module,
     callees: ssa.CalleeFacts,
+    caller_slots: *const CallerSlots,
     id: usize,
     param: usize,
+    offsets: []const DerivedOffset,
     sites: []const CallSite,
 ) !?SretSpec {
     const f = &module.functions.items[id];
-    const offsets = try traceParamOffsets(s, f, param);
     var spec: SretSpec = .{};
     var max_end: u64 = 0;
 
@@ -801,7 +989,9 @@ fn analyzeOutParam(
         const caller = &module.functions.items[site.caller];
         if (!exclusive) {
             const arg = caller.physicalArgs(site.inst)[param];
-            if (callerArgSafety(caller, site.inst, param, arg, max_end, callees) != .local_private) return null;
+            if (callerArgSafety(caller, site.caller, site.inst, param, arg, max_end, caller_slots) != .local_private) {
+                return null;
+            }
         }
         if (caller.unwinds(site.inst)) {
             const normal = caller.insts.items(.aux)[site.inst + 1];

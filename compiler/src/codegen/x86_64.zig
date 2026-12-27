@@ -2681,66 +2681,6 @@ const Bytes = ArrayListUnmanaged(u8);
 const Relocation = image.Relocation;
 const patch = image.patch;
 
-/// Tags each direct `.call`'s `aux` with its original instruction index so CFG-rewriting passes
-/// (`opt.lowerLoops`, `opt.joined_branches`) carry call-site identity across block merges and renumbering.
-fn tagDirectCalls(tmp: Allocator, f: *const ssa.Function, sites: []const u32) !ssa.Function {
-    var tagged = try f.clone(tmp);
-    const inst_ops = tagged.insts.items(.op);
-    const aux = tagged.insts.items(.aux);
-    for (inst_ops, aux, 0..) |op, *dst, i| {
-        if (op == .call) dst.* = if (sites.len != 0) sites[i] else @intCast(i);
-    }
-    return tagged;
-}
-
-/// Extracts original call-site indices from a tagged lowered function and restores real callee IDs from `orig`.
-fn extractCallSites(tmp: Allocator, orig: *const ssa.Function, f: *ssa.Function) ![]u32 {
-    const sites = try tmp.alloc(u32, f.insts.len);
-    @memset(sites, ssa.NONE);
-    const orig_ops = orig.insts.items(.op);
-    const orig_aux = orig.insts.items(.aux);
-    const inst_ops = f.insts.items(.op);
-    const aux = f.insts.items(.aux);
-    for (inst_ops, aux, 0..) |op, *callee, i| {
-        if (op != .call) continue;
-        const site = callee.*;
-        assert(site < orig_ops.len);
-        assert(orig_ops[site] == .call);
-        sites[i] = site;
-        callee.* = orig_aux[site];
-    }
-    return sites;
-}
-
-/// Maps original call-site indices across order-preserving rewrites (`vector_homes`, `rotations`, `low_parts`).
-fn remapCallsInOrder(
-    tmp: Allocator,
-    orig: *const ssa.Function,
-    prev_f: *const ssa.Function,
-    prev_sites: []const u32,
-    next_f: *const ssa.Function,
-) ![]u32 {
-    const sites = try tmp.alloc(u32, next_f.insts.len);
-    @memset(sites, ssa.NONE);
-    const prev_ops = prev_f.insts.items(.op);
-    const next_ops = next_f.insts.items(.op);
-    const next_aux = next_f.insts.items(.aux);
-    const orig_aux = orig.insts.items(.aux);
-    var p: usize = 0;
-    for (next_ops, next_aux, 0..) |op, callee, i| {
-        if (op != .call) continue;
-        while (p < prev_ops.len and prev_ops[p] != .call) : (p += 1) {}
-        assert(p < prev_ops.len);
-        const site: u32 = if (prev_sites.len != 0) prev_sites[p] else @intCast(p);
-        assert(site < orig_aux.len);
-        assert(orig_aux[site] == callee);
-        sites[i] = site;
-        p += 1;
-    }
-    while (p < prev_ops.len) : (p += 1) assert(prev_ops[p] != .call);
-    return sites;
-}
-
 fn compileFunction(
     a: Allocator,
     f: *const ssa.Function,
@@ -2777,13 +2717,12 @@ fn compileFunction(
         (if (fn_target == .win64) x86_vecs.win64_avx512 else x86_vecs.sysv_avx512)
     else
         (if (fn_target == .win64) x86_vecs.win64 else x86_vecs.sysv);
-    const has_calls = mem.findScalar(ssa.Op, f.insts.items(.op), .call) != null;
-    var call_sites: []const u32 = &.{};
+    var ref_sites = common.RefSites.init(f);
     var loops = if (!mode.isSfi()) try opt.lowerLoops(tmp, f) else null;
-    if (loops != null and has_calls) {
-        const tagged = try tagDirectCalls(tmp, f, &.{});
+    if (loops != null and ref_sites.has_refs) {
+        const tagged = try ref_sites.tag(tmp, f);
         loops = (try opt.lowerLoops(tmp, &tagged)).?;
-        call_sites = try extractCallSites(tmp, f, &loops.?);
+        try ref_sites.extract(tmp, &loops.?);
     }
     const looped = if (loops) |*l| l else f;
     var homes = if (!mode.isSfi() and cpu.avx and cpu.avx2)
@@ -2798,7 +2737,8 @@ fn compileFunction(
         if (!mode.isSfi() and opt.passes.runs(.vector_splits)) {
             if (try vector_homes.splitFor(vec_bank, tmp, tmp, h, masks)) |parted| h.* = parted;
         }
-        if (has_calls) call_sites = try remapCallsInOrder(tmp, f, looped, call_sites, h);
+        const seq = try ref_sites.snapshot(tmp, looped);
+        try ref_sites.restoreOrder(tmp, seq, h);
     }
     var c = Lower{
         .a = a,
@@ -2806,7 +2746,7 @@ fn compileFunction(
         .b = &result.bytes,
         .orig = f,
         .f = if (homes) |*h| h else looped,
-        .call_sites = call_sites,
+        .ref_sites = ref_sites,
         .mode = mode,
         .cpu = if (mode.isSfi()) .{} else cpu,
         .strict = mode.isSfi(),
@@ -2816,24 +2756,23 @@ fn compileFunction(
     };
     var lowered: ?ssa.Function = null;
     if (!c.strict) {
+        const pre_arith_seq = try c.ref_sites.snapshot(c.tmp, c.f);
         try @import("rotations.zig").lower(c.tmp, c.f, &lowered);
         try @import("low_parts.zig").lower(c.tmp, c.f, &lowered);
         try @import("carries.zig").lower(c.tmp, c.f, &lowered);
         if (lowered) |*l| {
-            if (has_calls) {
-                c.call_sites = try remapCallsInOrder(c.tmp, f, c.f, c.call_sites, l);
-            }
+            try c.ref_sites.restoreOrder(c.tmp, pre_arith_seq, l);
         }
         const pre_join = if (lowered) |*l| l else c.f;
         var joined: ?ssa.Function = null;
         try opt.joined_branches.lower(c.tmp, pre_join, &joined);
         if (joined != null) {
-            if (has_calls) {
-                const tagged = try tagDirectCalls(c.tmp, pre_join, c.call_sites);
+            if (c.ref_sites.has_refs) {
+                const tagged = try c.ref_sites.tag(c.tmp, pre_join);
                 var tagged_joined: ?ssa.Function = null;
                 try opt.joined_branches.lower(c.tmp, &tagged, &tagged_joined);
                 joined = tagged_joined.?;
-                c.call_sites = try extractCallSites(c.tmp, f, &joined.?);
+                try c.ref_sites.extract(c.tmp, &joined.?);
             }
             lowered = joined;
         }
@@ -3086,7 +3025,7 @@ const Lower = struct {
     b: *Bytes,
     orig: *const ssa.Function,
     f: *const ssa.Function,
-    call_sites: []const u32 = &.{},
+    ref_sites: common.RefSites,
     strict: bool,
     mode: CodegenMode,
     cpu: CpuFeatures = .{},
@@ -3419,14 +3358,7 @@ const Lower = struct {
     /// Goes on with `f`, where instruction `i` of the old function is `map[i]`.
     fn follow(c: *Lower, f: *const ssa.Function, map: []const u32) !void {
         if (c.register_save) |i| c.register_save = map[i];
-        if (c.has_calls) {
-            const sites = try c.tmp.alloc(u32, f.insts.len);
-            @memset(sites, ssa.NONE);
-            for (c.f.insts.items(.op), map, 0..) |op, to, i| {
-                if (op == .call) sites[to] = if (c.call_sites.len != 0) c.call_sites[i] else @intCast(i);
-            }
-            c.call_sites = sites;
-        }
+        try c.ref_sites.remapByMap(c.tmp, c.f, f.insts.len, map);
         c.f = f;
         if (c.counts.len == 0) return;
         const counts = try c.tmp.alloc(Scan, f.insts.len);
@@ -4813,7 +4745,7 @@ const Lower = struct {
                 }
                 const code_offset = math.cast(u32, machine_code.items.len) orelse return error.RipOutOfRange;
                 const rd: u5 = @backingInt(dst_reg);
-                const site: ssa.ValueId = @intCast(inst_index);
+                const site = lowering.refSite(inst_index);
                 try lowering.refs.append(a, switch (ssa_inst.op) {
                     .global_addr => .{ .global = .{
                         .word_idx = code_offset - 4,
@@ -4851,7 +4783,7 @@ const Lower = struct {
                     .word_idx = code_offset,
                     .target = .{ .thread = ssa_inst.lhs },
                     .rd = 0,
-                    .site = @intCast(inst_index),
+                    .site = lowering.refSite(inst_index),
                 } });
             },
             .v128, .encoded, .load128, .peek128, .store128 => return error.UnsupportedOp,
@@ -5006,12 +4938,8 @@ const Lower = struct {
         }
     }
 
-    fn callSite(c: *const Lower, i: usize) u32 {
-        const site: u32 = if (c.call_sites.len != 0) c.call_sites[i] else @intCast(i);
-        assert(site < c.orig.insts.len);
-        assert(c.orig.insts.items(.op)[site] == .call);
-        assert(c.orig.insts.items(.aux)[site] == c.f.insts.items(.aux)[i]);
-        return site;
+    fn refSite(c: *const Lower, i: usize) u32 {
+        return c.ref_sites.at(c.f, i);
     }
 
     /// Emits a call, syscall, or vector intrinsic. Returns true when `rax` should be stored into `loc[inst_index]`.
@@ -5088,7 +5016,7 @@ const Lower = struct {
                 try lowering.refs.append(a, .{ .call = .{
                     .word_idx = code_offset - 4,
                     .callee = ssa_inst.aux,
-                    .site = lowering.callSite(inst_index),
+                    .site = lowering.refSite(inst_index),
                 } });
             }
             return false;
@@ -5104,7 +5032,7 @@ const Lower = struct {
             try lowering.refs.append(a, .{ .call = .{
                 .word_idx = code_offset - 4,
                 .callee = ssa_inst.aux,
-                .site = lowering.callSite(inst_index),
+                .site = lowering.refSite(inst_index),
             } });
         }
         if (lowering.f.unwinds(inst_index)) {
@@ -11118,6 +11046,7 @@ test "x86 direct RIP-relative LEA/load writes straight into low and extended GPR
             .tmp = cap_arena.allocator(),
             .orig = f,
             .f = f,
+            .ref_sites = common.RefSites.init(f),
             .mode = .native_windows,
             .strict = false,
             .b = &cap.bytes,

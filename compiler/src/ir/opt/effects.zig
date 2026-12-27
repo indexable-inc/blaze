@@ -3,7 +3,711 @@ const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Attrs = ssa.Attributes;
 const derived = @import("derived.zig");
+const work_pool = @import("../../fast/work_pool.zig");
 const Allocator = std.mem.Allocator;
+const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const heap = std.heap;
+const mem = std.mem;
+
+fn baseAttr(f: *const ssa.Function) Attrs {
+    return .{
+        .cold = f.attrs.cold,
+        .noreturn_ = f.attrs.noreturn_,
+        .inlining = f.attrs.inlining,
+        .made = made(f),
+    };
+}
+
+fn computeOne(
+    f: *const ssa.Function,
+    module: *const ssa.Module,
+    facts: ssa.CalleeFacts,
+    from: []derived.Mask,
+) Attrs {
+    var out = analyze(f, module, facts, baseAttr(f));
+    borrows(f, module, facts, from, &out);
+    return out;
+}
+
+/// Incremental, parallel callee-effect cache across optimization rounds.
+/// Produces attributes bit-identical to a fresh `infer()` on every call graph, including cycles:
+/// - Acyclic functions are peeled bottom-up by Kahn's algorithm in parallel waves.
+/// - Any residual cyclic subgraph (upward-closed under callers) is evaluated in the exact `0..n-1` DFS order.
+pub const Cache = struct {
+    arena: heap.ArenaAllocator,
+    facts: ArrayListUnmanaged(Attrs) = .empty,
+    callees: ArrayListUnmanaged([]const u32) = .empty,
+    /// True if `u` can reach a cycle in the full call graph (used to detect cycle-entry edge changes).
+    was_residual: ArrayListUnmanaged(bool) = .empty,
+    /// True if `u` was itself inside a cyclic SCC (size > 1 or self-loop) on the previous refresh.
+    in_cycle: ArrayListUnmanaged(bool) = .empty,
+    callers_offsets: []usize = &.{},
+    callers_data: []u32 = &.{},
+    callers_dirty: bool = true,
+    initialized: bool = false,
+
+    pub fn init() Cache {
+        return .{ .arena = heap.ArenaAllocator.init(heap.smp_allocator) };
+    }
+
+    pub fn deinit(c: *Cache) void {
+        if (c.callers_offsets.len != 0) heap.smp_allocator.free(c.callers_offsets);
+        if (c.callers_data.len != 0) heap.smp_allocator.free(c.callers_data);
+        c.arena.deinit();
+        c.* = undefined;
+    }
+
+    /// Refresh facts for `module`. When `dirty` is null or this is the first call, evaluates all functions.
+    /// Otherwise `dirty[i]` must be true for every function whose body changed since the previous call.
+    pub fn refresh(
+        c: *Cache,
+        module: *const ssa.Module,
+        dirty: ?[]const bool,
+        team: ?*work_pool.WorkPool,
+    ) !ssa.CalleeFacts {
+        const funcs = module.functions.items;
+        const n = funcs.len;
+        const ca = c.arena.allocator();
+        const old_n = c.facts.items.len;
+        if (n > old_n) {
+            try c.facts.ensureTotalCapacity(ca, n);
+            try c.callees.ensureTotalCapacity(ca, n);
+            try c.was_residual.ensureTotalCapacity(ca, n);
+            try c.in_cycle.ensureTotalCapacity(ca, n);
+            c.facts.items.len = n;
+            c.callees.items.len = n;
+            c.was_residual.items.len = n;
+            c.in_cycle.items.len = n;
+            @memset(c.callees.items[old_n..n], &.{});
+            @memset(c.was_residual.items[old_n..n], false);
+            @memset(c.in_cycle.items[old_n..n], false);
+            for (funcs[old_n..n], c.facts.items[old_n..n]) |*f, *out| out.* = baseAttr(f);
+            c.callers_dirty = true;
+        } else if (n < old_n) {
+            c.facts.items.len = n;
+            c.callees.items.len = n;
+            c.was_residual.items.len = n;
+            c.in_cycle.items.len = n;
+            c.callers_dirty = true;
+        }
+        if (n == 0) {
+            c.initialized = true;
+            return c.facts.items;
+        }
+
+        const full = !c.initialized or dirty == null;
+        var scratch_arena = heap.ArenaAllocator.init(heap.smp_allocator);
+        defer scratch_arena.deinit();
+        const s = scratch_arena.allocator();
+
+        const is_dirty = try s.alloc(bool, n);
+        var any_dirty = false;
+        if (full) {
+            @memset(is_dirty, true);
+            any_dirty = true;
+        } else {
+            const mask = dirty.?;
+            for (0..n) |i| {
+                const d = (i >= old_n) or (i < mask.len and mask[i]);
+                is_dirty[i] = d;
+                if (d) any_dirty = true;
+            }
+        }
+        if (!any_dirty) return c.facts.items;
+
+        // Refresh deduplicated direct callee lists for dirty functions.
+        var seen_mark = try s.alloc(u32, n);
+        @memset(seen_mark, 0);
+        var mark_epoch: u32 = 0;
+        var tmp_edges: ArrayListUnmanaged(u32) = .empty;
+        var residual_edge_changed = false;
+        for (funcs, 0..) |*f, i| {
+            if (!is_dirty[i]) continue;
+            if (full) c.facts.items[i] = baseAttr(f);
+            tmp_edges.clearRetainingCapacity();
+            if (f.insts.len != 0) {
+                mark_epoch +%= 1;
+                if (mark_epoch == 0) {
+                    @memset(seen_mark, 0);
+                    mark_epoch = 1;
+                }
+                const ops = f.insts.items(.op);
+                const auxs = f.insts.items(.aux);
+                var pos: usize = 0;
+                while (mem.findScalarPos(ssa.Op, ops, pos, .call)) |ci| {
+                    pos = ci + 1;
+                    const id = auxs[ci];
+                    if (id >= n or seen_mark[id] == mark_epoch) continue;
+                    seen_mark[id] = mark_epoch;
+                    try tmp_edges.append(s, id);
+                }
+            }
+            if (!mem.eql(u32, c.callees.items[i], tmp_edges.items)) {
+                const next_edges = if (tmp_edges.items.len == 0) &.{} else try ca.dupe(u32, tmp_edges.items);
+                c.callees.items[i] = next_edges;
+                c.callers_dirty = true;
+                if (!full) {
+                    if (c.was_residual.items[i]) {
+                        residual_edge_changed = true;
+                    } else {
+                        for (tmp_edges.items) |v| {
+                            if (c.was_residual.items[v]) {
+                                residual_edge_changed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (c.callers_dirty) {
+            try c.rebuildCallers(s, n);
+            c.callers_dirty = false;
+        }
+
+        // Upward closure of dirty nodes under reverse call edges (`candidates`). If a residual node's outgoing edges
+        // changed, include all prior residual nodes so DFS cycle entry order stays exact.
+        const in_cand = try s.alloc(bool, n);
+        var cand_list: ArrayListUnmanaged(u32) = .empty;
+        if (full) {
+            @memset(in_cand, true);
+            try cand_list.ensureTotalCapacity(s, n);
+            for (0..n) |i| cand_list.appendAssumeCapacity(@intCast(i));
+        } else {
+            @memset(in_cand, false);
+            for (0..n) |i| {
+                if (!is_dirty[i] and !(residual_edge_changed and c.was_residual.items[i])) continue;
+                in_cand[i] = true;
+                try cand_list.append(s, @intCast(i));
+            }
+            var head: usize = 0;
+            while (head < cand_list.items.len) : (head += 1) {
+                const u = cand_list.items[head];
+                const start = c.callers_offsets[u];
+                const end = c.callers_offsets[u + 1];
+                for (c.callers_data[start..end]) |caller| {
+                    if (in_cand[caller]) continue;
+                    in_cand[caller] = true;
+                    try cand_list.append(s, caller);
+                }
+            }
+        }
+
+        // Kahn's peeling over `candidates`: count unresolved callees inside `candidates`.
+        const rem = try s.alloc(u32, n);
+        @memset(rem, 0);
+        const need_eval = try s.alloc(bool, n);
+        @memset(need_eval, false);
+        var wave: ArrayListUnmanaged(u32) = .empty;
+        var next_wave: ArrayListUnmanaged(u32) = .empty;
+        try wave.ensureTotalCapacity(s, cand_list.items.len);
+        try next_wave.ensureTotalCapacity(s, cand_list.items.len);
+
+        for (cand_list.items) |u| {
+            if (is_dirty[u] or c.in_cycle.items[u]) need_eval[u] = true;
+            var deg: u32 = 0;
+            for (c.callees.items[u]) |v| {
+                if (in_cand[v]) deg += 1;
+            }
+            rem[u] = deg;
+            if (deg == 0) wave.appendAssumeCapacity(u);
+        }
+
+        const eval_list = try s.alloc(u32, cand_list.items.len);
+        const eval_out = try s.alloc(Attrs, cand_list.items.len);
+        var peeled: usize = 0;
+        var max_insts: usize = 0;
+        for (cand_list.items) |u| max_insts = @max(max_insts, funcs[u].insts.len);
+        const serial_from = try s.alloc(derived.Mask, max_insts);
+
+        while (wave.items.len != 0) {
+            var eval_count: usize = 0;
+            for (wave.items) |u| {
+                c.in_cycle.items[u] = false;
+                // Preserve full-graph cycle reachability: `u` still reaches a cycle iff any callee does.
+                var reaches_cycle = false;
+                for (c.callees.items[u]) |v| {
+                    if (c.was_residual.items[v]) {
+                        reaches_cycle = true;
+                        break;
+                    }
+                }
+                c.was_residual.items[u] = reaches_cycle;
+                if (need_eval[u]) {
+                    eval_list[eval_count] = u;
+                    eval_count += 1;
+                }
+            }
+            if (eval_count != 0) {
+                try evalWave(
+                    module,
+                    c.facts.items,
+                    eval_list[0..eval_count],
+                    eval_out[0..eval_count],
+                    serial_from,
+                    team,
+                );
+                for (eval_list[0..eval_count], eval_out[0..eval_count]) |id, next_fact| {
+                    const changed = full or !std.meta.eql(c.facts.items[id], next_fact);
+                    c.facts.items[id] = next_fact;
+                    if (changed) {
+                        const start = c.callers_offsets[id];
+                        const end = c.callers_offsets[id + 1];
+                        for (c.callers_data[start..end]) |caller| {
+                            if (in_cand[caller]) need_eval[caller] = true;
+                        }
+                    }
+                }
+            }
+            next_wave.clearRetainingCapacity();
+            for (wave.items) |u| {
+                peeled += 1;
+                const start = c.callers_offsets[u];
+                const end = c.callers_offsets[u + 1];
+                for (c.callers_data[start..end]) |caller| {
+                    if (!in_cand[caller] or rem[caller] == 0) continue;
+                    rem[caller] -= 1;
+                    if (rem[caller] == 0) next_wave.appendAssumeCapacity(caller);
+                }
+            }
+            const swap = wave;
+            wave = next_wave;
+            next_wave = swap;
+        }
+
+        // Residual subgraph (`rem[u] != 0`): decompose into SCCs so only actual cyclic SCCs run
+        // in serial DFS order, while all acyclic callers above cycles evaluate in parallel waves.
+        if (peeled < cand_list.items.len) {
+            try c.evalResidualCondensation(
+                s,
+                module,
+                cand_list.items,
+                rem,
+                need_eval,
+                eval_list,
+                eval_out,
+                serial_from,
+                full,
+                residual_edge_changed,
+                team,
+            );
+        }
+
+        c.initialized = true;
+        return c.facts.items;
+    }
+
+    fn evalWave(
+        module: *const ssa.Module,
+        facts: []const Attrs,
+        ids: []const u32,
+        out: []Attrs,
+        serial_from: []derived.Mask,
+        team: ?*work_pool.WorkPool,
+    ) !void {
+        const funcs = module.functions.items;
+        if (team != null and ids.len >= 8) {
+            const Batch = struct {
+                module: *const ssa.Module,
+                facts: ssa.CalleeFacts,
+                ids: []const u32,
+                out: []Attrs,
+                oom: std.atomic.Value(bool) = .init(false),
+
+                fn run(self: *const @This(), idx: usize, _: *work_pool.WorkerCtx) void {
+                    const id = self.ids[idx];
+                    const f = &self.module.functions.items[id];
+                    if (f.absent() or f.machine != null or f.convention != .system) {
+                        self.out[idx] = baseAttr(f);
+                        return;
+                    }
+                    const from = heap.smp_allocator.alloc(derived.Mask, f.insts.len) catch {
+                        @constCast(&self.oom).store(true, .monotonic);
+                        return;
+                    };
+                    defer heap.smp_allocator.free(from);
+                    self.out[idx] = computeOne(f, self.module, self.facts, from);
+                }
+            };
+            var batch: Batch = .{
+                .module = module,
+                .facts = facts,
+                .ids = ids,
+                .out = out,
+            };
+            team.?.parallelFor(ids.len, &batch, Batch.run);
+            if (batch.oom.load(.monotonic)) return error.OutOfMemory;
+        } else {
+            for (ids, 0..) |id, idx| {
+                const f = &funcs[id];
+                out[idx] = if (f.absent() or f.machine != null or f.convention != .system)
+                    baseAttr(f)
+                else
+                    computeOne(f, module, facts, serial_from[0..f.insts.len]);
+            }
+        }
+    }
+
+    /// Evaluates the residual subgraph (`rem[u] != 0`) using Tarjan SCC condensation + exact
+    /// `0..n-1` DFS discovery ranks for cyclic SCC entry nodes. Acyclic callers above cycles
+    /// run in parallel waves and skip recomputation unless a callee's `Attrs` actually changed.
+    fn evalResidualCondensation(
+        c: *Cache,
+        s: Allocator,
+        module: *const ssa.Module,
+        cand_items: []const u32,
+        rem: []const u32,
+        need_eval: []bool,
+        eval_list: []u32,
+        eval_out: []Attrs,
+        serial_from: []derived.Mask,
+        full: bool,
+        residual_edge_changed: bool,
+        team: ?*work_pool.WorkPool,
+    ) !void {
+        const funcs = module.functions.items;
+        const n = funcs.len;
+        const NONE_U32: u32 = std.math.maxInt(u32);
+
+        const in_res = try s.alloc(bool, n);
+        @memset(in_res, false);
+        var res_count: usize = 0;
+        for (cand_items) |u| {
+            if (rem[u] != 0) {
+                in_res[u] = true;
+                c.was_residual.items[u] = true;
+                res_count += 1;
+            }
+        }
+
+        // 1. Lightweight edge-only `0..n-1` DFS over `in_res` to record exact discovery rank
+        // (determines the exact entry node of every cyclic SCC as in full `infer()`).
+        const disc_rank = try s.alloc(u32, n);
+        @memset(disc_rank, NONE_U32);
+        {
+            const Frame = struct { id: u32, next: usize = 0 };
+            const stack = try s.alloc(Frame, res_count);
+            var next_rank: u32 = 0;
+            for (0..n) |root| {
+                if (!in_res[root] or disc_rank[root] != NONE_U32) continue;
+                disc_rank[root] = next_rank;
+                next_rank += 1;
+                stack[0] = .{ .id = @intCast(root) };
+                var depth: usize = 1;
+                while (depth != 0) {
+                    const top = &stack[depth - 1];
+                    const edges = c.callees.items[top.id];
+                    while (top.next < edges.len) {
+                        const v = edges[top.next];
+                        top.next += 1;
+                        if (!in_res[v] or disc_rank[v] != NONE_U32) continue;
+                        disc_rank[v] = next_rank;
+                        next_rank += 1;
+                        stack[depth] = .{ .id = v };
+                        depth += 1;
+                        break;
+                    } else {
+                        depth -= 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Iterative Tarjan's SCC over `in_res`.
+        const index_of = try s.alloc(u32, n);
+        const lowlink = try s.alloc(u32, n);
+        const on_stack = try s.alloc(bool, n);
+        const scc_of = try s.alloc(u32, n);
+        @memset(index_of, NONE_U32);
+        @memset(on_stack, false);
+        @memset(scc_of, NONE_U32);
+
+        const TarjanFrame = struct { id: u32, next: usize = 0 };
+        const call_stack = try s.alloc(TarjanFrame, res_count);
+        const tarjan_stack = try s.alloc(u32, res_count);
+        var ts_len: usize = 0;
+        var next_idx: u32 = 0;
+
+        var scc_offsets: ArrayListUnmanaged(u32) = .empty;
+        var scc_members: ArrayListUnmanaged(u32) = .empty;
+        var scc_cyclic: ArrayListUnmanaged(bool) = .empty;
+        var scc_entry: ArrayListUnmanaged(u32) = .empty;
+        try scc_members.ensureTotalCapacity(s, res_count);
+        try scc_offsets.append(s, 0);
+
+        for (cand_items) |root| {
+            if (!in_res[root] or index_of[root] != NONE_U32) continue;
+            index_of[root] = next_idx;
+            lowlink[root] = next_idx;
+            next_idx += 1;
+            tarjan_stack[ts_len] = root;
+            ts_len += 1;
+            on_stack[root] = true;
+            call_stack[0] = .{ .id = root };
+            var depth: usize = 1;
+            while (depth != 0) {
+                const top = &call_stack[depth - 1];
+                const u = top.id;
+                const edges = c.callees.items[u];
+                if (top.next < edges.len) {
+                    const v = edges[top.next];
+                    top.next += 1;
+                    if (!in_res[v]) continue;
+                    if (index_of[v] == NONE_U32) {
+                        index_of[v] = next_idx;
+                        lowlink[v] = next_idx;
+                        next_idx += 1;
+                        tarjan_stack[ts_len] = v;
+                        ts_len += 1;
+                        on_stack[v] = true;
+                        call_stack[depth] = .{ .id = v };
+                        depth += 1;
+                    } else if (on_stack[v]) {
+                        lowlink[u] = @min(lowlink[u], index_of[v]);
+                    }
+                    continue;
+                }
+                if (lowlink[u] == index_of[u]) {
+                    const cid: u32 = @intCast(scc_cyclic.items.len);
+                    const start: u32 = @intCast(scc_members.items.len);
+                    var best_entry: u32 = u;
+                    var best_rank: u32 = disc_rank[u];
+                    while (true) {
+                        ts_len -= 1;
+                        const w = tarjan_stack[ts_len];
+                        on_stack[w] = false;
+                        scc_of[w] = cid;
+                        scc_members.appendAssumeCapacity(w);
+                        if (disc_rank[w] < best_rank) {
+                            best_rank = disc_rank[w];
+                            best_entry = w;
+                        }
+                        if (w == u) break;
+                    }
+                    const end: u32 = @intCast(scc_members.items.len);
+                    var is_cyc = (end - start) > 1;
+                    if (!is_cyc) {
+                        for (c.callees.items[u]) |v| {
+                            if (v == u) {
+                                is_cyc = true;
+                                break;
+                            }
+                        }
+                    }
+                    try scc_offsets.append(s, end);
+                    try scc_cyclic.append(s, is_cyc);
+                    try scc_entry.append(s, best_entry);
+                }
+                depth -= 1;
+                if (depth != 0) {
+                    const parent = call_stack[depth - 1].id;
+                    lowlink[parent] = @min(lowlink[parent], lowlink[u]);
+                }
+            }
+        }
+
+        // 3. Build condensation DAG in-degree (count of distinct callee SCCs in `in_res`) + reverse SCC callers,
+        // then peel SCC waves bottom-up so acyclic singleton SCCs run in parallel across `team`.
+        const n_scc = scc_cyclic.items.len;
+        const scc_rem = try s.alloc(u32, n_scc);
+        @memset(scc_rem, 0);
+        const scc_caller_counts = try s.alloc(u32, n_scc);
+        @memset(scc_caller_counts, 0);
+        const scc_seen = try s.alloc(u32, n_scc);
+        @memset(scc_seen, 0);
+        var epoch: u32 = 0;
+
+        for (0..n_scc) |cid| {
+            epoch +%= 1;
+            if (epoch == 0) {
+                @memset(scc_seen, 0);
+                epoch = 1;
+            }
+            const start = scc_offsets.items[cid];
+            const end = scc_offsets.items[cid + 1];
+            for (scc_members.items[start..end]) |u| {
+                for (c.callees.items[u]) |v| {
+                    if (!in_res[v]) continue;
+                    const vcid = scc_of[v];
+                    if (vcid == cid or scc_seen[vcid] == epoch) continue;
+                    scc_seen[vcid] = epoch;
+                    scc_rem[cid] += 1;
+                    scc_caller_counts[vcid] += 1;
+                }
+            }
+        }
+        const scc_caller_off = try s.alloc(usize, n_scc + 1);
+        var total_scc_edges: usize = 0;
+        for (scc_caller_counts, 0..) |cnt, cid| {
+            scc_caller_off[cid] = total_scc_edges;
+            total_scc_edges += cnt;
+        }
+        scc_caller_off[n_scc] = total_scc_edges;
+        const scc_caller_data = try s.alloc(u32, total_scc_edges);
+        const scc_cursor = try s.dupe(usize, scc_caller_off[0..n_scc]);
+        for (0..n_scc) |cid| {
+            epoch +%= 1;
+            if (epoch == 0) {
+                @memset(scc_seen, 0);
+                epoch = 1;
+            }
+            const start = scc_offsets.items[cid];
+            const end = scc_offsets.items[cid + 1];
+            for (scc_members.items[start..end]) |u| {
+                for (c.callees.items[u]) |v| {
+                    if (!in_res[v]) continue;
+                    const vcid = scc_of[v];
+                    if (vcid == cid or scc_seen[vcid] == epoch) continue;
+                    scc_seen[vcid] = epoch;
+                    scc_caller_data[scc_cursor[vcid]] = @intCast(cid);
+                    scc_cursor[vcid] += 1;
+                }
+            }
+        }
+
+        var scc_wave: ArrayListUnmanaged(u32) = .empty;
+        var scc_next: ArrayListUnmanaged(u32) = .empty;
+        try scc_wave.ensureTotalCapacity(s, n_scc);
+        try scc_next.ensureTotalCapacity(s, n_scc);
+        for (0..n_scc) |cid| {
+            if (scc_rem[cid] == 0) scc_wave.appendAssumeCapacity(@intCast(cid));
+        }
+
+        const dfs_seen = try s.alloc(bool, n);
+        @memset(dfs_seen, true);
+        const CycleFrame = struct { id: u32, next: usize = 0 };
+        var cyc_stack: ArrayListUnmanaged(CycleFrame) = .empty;
+        var old_buf: ArrayListUnmanaged(Attrs) = .empty;
+
+        while (scc_wave.items.len != 0) {
+            var eval_count: usize = 0;
+            for (scc_wave.items) |cid| {
+                const start = scc_offsets.items[cid];
+                const end = scc_offsets.items[cid + 1];
+                if (!scc_cyclic.items[cid]) {
+                    const u = scc_members.items[start];
+                    c.in_cycle.items[u] = false;
+                    if (need_eval[u]) {
+                        eval_list[eval_count] = u;
+                        eval_count += 1;
+                    }
+                    continue;
+                }
+                const members = scc_members.items[start..end];
+                var eval_cyc = full or residual_edge_changed;
+                for (members) |u| {
+                    c.in_cycle.items[u] = true;
+                    if (need_eval[u]) eval_cyc = true;
+                }
+                if (!eval_cyc) continue;
+
+                old_buf.clearRetainingCapacity();
+                try old_buf.ensureTotalCapacity(s, members.len);
+                for (members) |u| {
+                    old_buf.appendAssumeCapacity(c.facts.items[u]);
+                    c.facts.items[u] = baseAttr(&funcs[u]);
+                    dfs_seen[u] = false;
+                }
+                try cyc_stack.ensureTotalCapacity(s, members.len);
+                const entry = scc_entry.items[cid];
+                dfs_seen[entry] = true;
+                cyc_stack.clearRetainingCapacity();
+                cyc_stack.appendAssumeCapacity(.{ .id = entry });
+                while (cyc_stack.items.len != 0) {
+                    const top = &cyc_stack.items[cyc_stack.items.len - 1];
+                    const edges = c.callees.items[top.id];
+                    while (top.next < edges.len) {
+                        const v = edges[top.next];
+                        top.next += 1;
+                        if (dfs_seen[v]) continue;
+                        dfs_seen[v] = true;
+                        cyc_stack.appendAssumeCapacity(.{ .id = v });
+                        break;
+                    } else {
+                        const f = &funcs[top.id];
+                        c.facts.items[top.id] = analyze(f, module, c.facts.items, c.facts.items[top.id]);
+                        borrows(f, module, c.facts.items, serial_from[0..f.insts.len], &c.facts.items[top.id]);
+                        cyc_stack.items.len -= 1;
+                    }
+                }
+                for (members, old_buf.items) |u, old_fact| {
+                    if (full or !std.meta.eql(c.facts.items[u], old_fact)) {
+                        const cs = c.callers_offsets[u];
+                        const ce = c.callers_offsets[u + 1];
+                        for (c.callers_data[cs..ce]) |caller| {
+                            if (in_res[caller] and scc_of[caller] != cid) need_eval[caller] = true;
+                        }
+                    }
+                }
+            }
+
+            if (eval_count != 0) {
+                try evalWave(
+                    module,
+                    c.facts.items,
+                    eval_list[0..eval_count],
+                    eval_out[0..eval_count],
+                    serial_from,
+                    team,
+                );
+                for (eval_list[0..eval_count], eval_out[0..eval_count]) |id, next_fact| {
+                    const changed = full or !std.meta.eql(c.facts.items[id], next_fact);
+                    c.facts.items[id] = next_fact;
+                    if (changed) {
+                        const cs = c.callers_offsets[id];
+                        const ce = c.callers_offsets[id + 1];
+                        for (c.callers_data[cs..ce]) |caller| {
+                            if (in_res[caller]) need_eval[caller] = true;
+                        }
+                    }
+                }
+            }
+
+            scc_next.clearRetainingCapacity();
+            for (scc_wave.items) |cid| {
+                const cs = scc_caller_off[cid];
+                const ce = scc_caller_off[cid + 1];
+                for (scc_caller_data[cs..ce]) |caller_cid| {
+                    scc_rem[caller_cid] -= 1;
+                    if (scc_rem[caller_cid] == 0) scc_next.appendAssumeCapacity(caller_cid);
+                }
+            }
+            const swap = scc_wave;
+            scc_wave = scc_next;
+            scc_next = swap;
+        }
+    }
+
+    fn rebuildCallers(c: *Cache, s: Allocator, n: usize) !void {
+        const counts = try s.alloc(usize, n);
+        @memset(counts, 0);
+        for (c.callees.items[0..n]) |edges| {
+            for (edges) |v| counts[v] += 1;
+        }
+        const offsets = try heap.smp_allocator.alloc(usize, n + 1);
+        errdefer heap.smp_allocator.free(offsets);
+        var total: usize = 0;
+        for (counts, 0..) |cnt, i| {
+            offsets[i] = total;
+            total += cnt;
+        }
+        offsets[n] = total;
+        const data: []u32 = if (total == 0) &.{} else try heap.smp_allocator.alloc(u32, total);
+        errdefer if (data.len != 0) heap.smp_allocator.free(data);
+        const cursor = try s.dupe(usize, offsets[0..n]);
+        for (c.callees.items[0..n], 0..) |edges, u| {
+            for (edges) |v| {
+                data[cursor[v]] = @intCast(u);
+                cursor[v] += 1;
+            }
+        }
+        if (c.callers_offsets.len != 0) heap.smp_allocator.free(c.callers_offsets);
+        if (c.callers_data.len != 0) heap.smp_allocator.free(c.callers_data);
+        c.callers_offsets = offsets;
+        c.callers_data = data;
+    }
+};
 
 /// An explicit stack bounds depth even for long call chains. An edge to an
 /// unfinished ancestor sees no guarantees, so cycles cannot prove themselves.
@@ -35,7 +739,7 @@ pub fn infer(a: Allocator, module: *const ssa.Module) !ssa.CalleeFacts {
         while (depth != 0) {
             const frame = &stack[depth - 1];
             const f = &funcs[frame.id];
-            while (std.mem.findScalarPos(ssa.Op, f.insts.items(.op), frame.next, .call)) |i| {
+            while (mem.findScalarPos(ssa.Op, f.insts.items(.op), frame.next, .call)) |i| {
                 frame.next = i + 1;
                 const id = f.insts.items(.aux)[i];
                 if (id >= funcs.len or seen[id]) continue;
@@ -443,7 +1147,7 @@ const Graph = struct {
             .pair => y.lhs == i or y.rhs == i,
             .triple => y.lhs == i or y.rhs == i or y.aux == i,
             .arguments, .indirect => (y.op == .call_indirect and y.aux == i) or
-                std.mem.findScalar(Id, g.f.callArgsOf(j), i) != null,
+                mem.findScalar(Id, g.f.callArgsOf(j), i) != null,
         };
         var result = Edge{ .before = i, .after = j, .reason = .value };
         if (uses) return result;
@@ -532,7 +1236,7 @@ const Graph = struct {
 
 test "a function tells which bytes behind its first argument it writes" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: ssa.Module = .{};
@@ -562,7 +1266,7 @@ test "a function tells which bytes behind its first argument it writes" {
 
 test "a function tells which addresses it does not keep" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: ssa.Module = .{};
@@ -612,7 +1316,7 @@ test "a function tells which addresses it does not keep" {
 
 test "effects infers readonly, nounwind, and arg0 write ranges through memcmp/memcpy/memset" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m: ssa.Module = .{};
@@ -702,4 +1406,139 @@ test "effects infers readonly, nounwind, and arg0 write ranges through memcmp/me
     const f3 = try infer(a, &m3);
     try t.expect(f3[1].writes_only_arg0);
     try t.expectEqual([2]u8{ 0, 0 }, [2]u8{ f3[1].written_first, f3[1].written_end });
+}
+
+test "effects.Cache matches fresh infer across acyclic, cyclic, and broken-cycle incremental edits" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Build a 6-function graph:
+    // 0 (caller of cycle) -> 1
+    // 1 <-> 2 (cycle, 2 reads memory)
+    // 3 (acyclic caller) -> 4 -> 5 (pure leaf)
+    var m: ssa.Module = .{};
+    const makeFn = struct {
+        fn build(alloc: Allocator, name: []const u8, callee: ?ssa.FnId, load_mem: bool, store_mem: bool) !ssa.Function {
+            var b = try ssa.SsaBuilder.init(alloc, name, &.{ .ptr, .u64 }, .u64);
+            b.switchToBlock(try b.createBlock());
+            const p = try b.param(0);
+            const x = try b.param(1);
+            if (store_mem) try b.store64(p, x, 0);
+            const v = if (load_mem) try b.load64(p, 0) else try b.add(x, try b.constU64(1));
+            const out = if (callee) |cid| try b.call(cid, .u64, &.{ p, v }) else v;
+            try b.ret(out);
+            return try b.finish();
+        }
+    }.build;
+    _ = try m.addFunction(a, try makeFn(a, "f0", 1, false, false));
+    _ = try m.addFunction(a, try makeFn(a, "f1", 2, false, false));
+    _ = try m.addFunction(a, try makeFn(a, "f2", 1, true, false));
+    _ = try m.addFunction(a, try makeFn(a, "f3", 4, false, false));
+    _ = try m.addFunction(a, try makeFn(a, "f4", 5, false, false));
+    _ = try m.addFunction(a, try makeFn(a, "f5", null, false, false));
+
+    var cache = Cache.init();
+    defer cache.deinit();
+
+    // Initial full build
+    const got0 = try cache.refresh(&m, null, null);
+    const exp0 = try infer(a, &m);
+    try t.expectEqualSlices(Attrs, exp0, got0);
+
+    // Edit 1: make leaf f5 write memory (propagates up to f4 and f3 only)
+    const f5_edit = try makeFn(a, "f5", null, false, true);
+    m.functions.items[5] = f5_edit;
+    var dirty = [_]bool{ false, false, false, false, false, true };
+    const got1 = try cache.refresh(&m, &dirty, null);
+    const exp1 = try infer(a, &m);
+    try t.expectEqualSlices(Attrs, exp1, got1);
+
+    // Edit 2: break cycle 1 <-> 2 by removing f2's call to f1 (f1 and f0 must see f2's new acyclic facts)
+    const f2_break = try makeFn(a, "f2", null, false, false);
+    m.functions.items[2] = f2_break;
+    dirty = .{ false, false, true, false, false, false };
+    const got2 = try cache.refresh(&m, &dirty, null);
+    const exp2 = try infer(a, &m);
+    try t.expectEqualSlices(Attrs, exp2, got2);
+
+    // Edit 3: re-introduce cycle 2 -> 0 (enlarging cycle to 0 -> 1 -> 2 -> 0)
+    const f2_cycle = try makeFn(a, "f2", 0, false, false);
+    m.functions.items[2] = f2_cycle;
+    dirty = .{ false, false, true, false, false, false };
+    const got3 = try cache.refresh(&m, &dirty, null);
+    const exp3 = try infer(a, &m);
+    try t.expectEqualSlices(Attrs, exp3, got3);
+
+    // Edit 4: 0 -> 2 <-> 1, then remove edge 0 -> 2 (flips DFS entry into cycle {1, 2} from 2 to 1),
+    // then add edge 0 -> 2 back from previously acyclic 0 (flips DFS entry back from 1 to 2).
+    const f0_to2 = try makeFn(a, "f0", 2, false, false);
+    const f1_to2 = try makeFn(a, "f1", 2, false, false);
+    const f2_to1 = try makeFn(a, "f2", 1, true, false);
+    m.functions.items[0] = f0_to2;
+    m.functions.items[1] = f1_to2;
+    m.functions.items[2] = f2_to1;
+    dirty = .{ true, true, true, false, false, false };
+    const got4a = try cache.refresh(&m, &dirty, null);
+    try t.expectEqualSlices(Attrs, try infer(a, &m), got4a);
+    const f0_none = try makeFn(a, "f0", null, false, false);
+    m.functions.items[0] = f0_none;
+    dirty = .{ true, false, false, false, false, false };
+    const got4b = try cache.refresh(&m, &dirty, null);
+    try t.expectEqualSlices(Attrs, try infer(a, &m), got4b);
+    {
+        var b1 = try ssa.SsaBuilder.init(a, "f1_ignore", &.{ .ptr, .u64 }, .u64);
+        b1.switchToBlock(try b1.createBlock());
+        const slot = try b1.stackAlloc(8, 8);
+        const res1 = try b1.call(2, .u64, &.{ slot, try b1.param(1) });
+        try b1.ret(res1);
+        const f1_ign = try b1.finish();
+        m.functions.items[1] = f1_ign;
+        var b2 = try ssa.SsaBuilder.init(a, "f2_fwd", &.{ .ptr, .u64 }, .u64);
+        b2.switchToBlock(try b2.createBlock());
+        const res2 = try b2.call(1, .u64, &.{ try b2.param(0), try b2.param(1) });
+        try b2.ret(res2);
+        const f2_fwd = try b2.finish();
+        m.functions.items[2] = f2_fwd;
+        dirty = .{ false, true, true, false, false, false };
+        try t.expectEqualSlices(Attrs, try infer(a, &m), try cache.refresh(&m, &dirty, null));
+        const f0_readd = try makeFn(a, "f0", 2, false, false);
+        m.functions.items[0] = f0_readd;
+        dirty = .{ true, false, false, false, false, false };
+        try t.expectEqualSlices(Attrs, try infer(a, &m), try cache.refresh(&m, &dirty, null));
+
+        // Edit 5: f0 calls BOTH cycle {1, 2} and acyclic leaf f5; an intermediate edit to f5 must NOT
+        // clear `was_residual[0]`, so a subsequent removal of f0 -> 2 still refreshes cycle {1, 2}.
+        var b0 = try ssa.SsaBuilder.init(a, "f0_both", &.{ .ptr, .u64 }, .u64);
+        b0.switchToBlock(try b0.createBlock());
+        const r_cyc = try b0.call(2, .u64, &.{ try b0.param(0), try b0.param(1) });
+        const r_leaf = try b0.call(5, .u64, &.{ try b0.param(0), r_cyc });
+        try b0.ret(r_leaf);
+        const f0_both = try b0.finish();
+        m.functions.items[0] = f0_both;
+        dirty = .{ true, false, false, false, false, false };
+        try t.expectEqualSlices(Attrs, try infer(a, &m), try cache.refresh(&m, &dirty, null));
+        // Intermediate edit to unrelated leaf f5 (causes f0 to be peeled in Kahn's wave while {1, 2} stay outside).
+        const f5_again = try makeFn(a, "f5", null, false, false);
+        m.functions.items[5] = f5_again;
+        dirty = .{ false, false, false, false, false, true };
+        try t.expectEqualSlices(Attrs, try infer(a, &m), try cache.refresh(&m, &dirty, null));
+        // Now remove edge f0 -> 2: DFS entry into {1, 2} flips back from 2 to 1 and must match fresh infer!
+        const f0_drop = try makeFn(a, "f0", 5, false, false);
+        m.functions.items[0] = f0_drop;
+        dirty = .{ true, false, false, false, false, false };
+        try t.expectEqualSlices(Attrs, try infer(a, &m), try cache.refresh(&m, &dirty, null));
+
+        // Edit 6: mixed calling convention — a `.win64` caller (f0) calling into a `.system` cycle {1, 2}
+        // still drives DFS discovery order in `infer()`, so `Cache` must collect its `.call` edges too.
+        var f0_win = try makeFn(a, "f0_win", 2, false, false);
+        f0_win.convention = .win64;
+        m.functions.items[0] = f0_win;
+        dirty = .{ true, false, false, false, false, false };
+        try t.expectEqualSlices(Attrs, try infer(a, &m), try cache.refresh(&m, &dirty, null));
+        var cache_fresh = Cache.init();
+        defer cache_fresh.deinit();
+        try t.expectEqualSlices(Attrs, try infer(a, &m), try cache_fresh.refresh(&m, null, null));
+    }
 }

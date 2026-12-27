@@ -6,6 +6,7 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const Function = ssa.Function;
 const ValueId = ssa.ValueId;
 const types = @import("types.zig");
+const common = @import("../common.zig");
 const CodegenMode = types.CodegenMode;
 const CodegenError = types.CodegenError;
 const SP = types.SP;
@@ -33,6 +34,7 @@ const Calls = @This();
 allocator: Allocator,
 code: *ArrayListUnmanaged(u32),
 func: *const Function,
+ref_sites: common.RefSites,
 mode: CodegenMode,
 locs: []const types.Loc,
 /// Calls with a landing pad, for the caller's unwind tables.
@@ -189,7 +191,7 @@ pub fn call(
                 try call_patches.append(patch_allocator, .{
                     .word_idx = @intCast(self.code.items.len),
                     .callee = callee,
-                    .site = i,
+                    .site = self.ref_sites.at(self.func, i),
                 });
                 try self.code.append(self.allocator, enc.b(1));
             },
@@ -201,7 +203,11 @@ pub fn call(
         .direct => |callee| {
             const patch_idx: u32 = @intCast(self.code.items.len);
             try self.code.append(self.allocator, enc.NOP);
-            try call_patches.append(patch_allocator, .{ .word_idx = patch_idx, .callee = callee, .site = i });
+            try call_patches.append(patch_allocator, .{
+                .word_idx = patch_idx,
+                .callee = callee,
+                .site = self.ref_sites.at(self.func, i),
+            });
         },
     }
     if (self.func.unwinds(i)) {

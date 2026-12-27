@@ -4,6 +4,7 @@ const ssa = @import("../ir/ssa/mod.zig");
 const Function = ssa.Function;
 const BlockId = ssa.BlockId;
 const FnId = ssa.FnId;
+const assert = std.debug.assert;
 
 /// A slot in the initialized globals that holds an address in the image, in the globals or in an import.
 pub const DataPointer = struct {
@@ -161,6 +162,155 @@ pub const RodataPatch = struct {
         if (p.site >= f.insts.len or f.insts.items(.op)[p.site] != .str_ptr) return false;
         p.rodata_offset = f.insts.items(.lhs)[p.site];
         return true;
+    }
+};
+
+/// Tracks original SSA instruction indices in `orig` for every module-reference op
+/// (`.call`, `.fn_ptr`, `.str_ptr`, `.global_addr`, `.extern_addr`, `.thread_addr`)
+/// across backend lowering passes so cached machine code rebinds to the exact original sites.
+pub const RefSites = struct {
+    orig: *const Function,
+    has_refs: bool,
+    sites: []const u32 = &.{},
+
+    pub fn isRef(op: ssa.Op) bool {
+        return switch (op) {
+            .call, .fn_ptr, .str_ptr, .global_addr, .extern_addr, .thread_addr => true,
+            else => false,
+        };
+    }
+
+    pub fn targetOf(f: *const Function, i: usize) u32 {
+        return switch (f.insts.items(.op)[i]) {
+            .call, .fn_ptr => f.insts.items(.aux)[i],
+            .str_ptr, .global_addr, .extern_addr, .thread_addr => f.insts.items(.lhs)[i],
+            else => unreachable,
+        };
+    }
+
+    pub fn init(orig: *const Function) RefSites {
+        for (orig.insts.items(.op)) |op| {
+            if (isRef(op)) return .{ .orig = orig, .has_refs = true };
+        }
+        return .{ .orig = orig, .has_refs = false };
+    }
+
+    pub fn at(self: RefSites, cur: *const Function, i: usize) u32 {
+        const op = cur.insts.items(.op)[i];
+        assert(isRef(op));
+        const site: u32 = if (self.sites.len != 0) self.sites[i] else @intCast(i);
+        assert(site < self.orig.insts.len);
+        assert(self.orig.insts.items(.op)[site] == op);
+        assert(targetOf(self.orig, site) == targetOf(cur, i));
+        return site;
+    }
+
+    /// Tag all module-ref ops in `f` with their original site indices so block-duplicating
+    /// or CFG-rewriting passes (`lowerLoops`, `joined_branches`) preserve exact provenance.
+    pub fn tag(self: RefSites, tmp: Allocator, f: *const Function) !Function {
+        var tagged = try f.clone(tmp);
+        const ops = tagged.insts.items(.op);
+        const lhs = tagged.insts.items(.lhs);
+        const aux = tagged.insts.items(.aux);
+        for (ops, lhs, aux, 0..) |op, *l, *a_slot, i| {
+            const site: u32 = if (self.sites.len != 0) self.sites[i] else @intCast(i);
+            switch (op) {
+                .call, .fn_ptr => a_slot.* = site,
+                .str_ptr, .global_addr, .extern_addr, .thread_addr => l.* = site,
+                else => {},
+            }
+        }
+        return tagged;
+    }
+
+    /// Extract original site indices from a tagged lowered function and restore real targets from `orig`.
+    pub fn extract(self: *RefSites, tmp: Allocator, f: *Function) !void {
+        if (!self.has_refs) return;
+        const sites = try tmp.alloc(u32, f.insts.len);
+        @memset(sites, ssa.NONE);
+        const orig_ops = self.orig.insts.items(.op);
+        const orig_lhs = self.orig.insts.items(.lhs);
+        const orig_aux = self.orig.insts.items(.aux);
+        const ops = f.insts.items(.op);
+        const lhs = f.insts.items(.lhs);
+        const aux = f.insts.items(.aux);
+        for (ops, lhs, aux, 0..) |op, *l, *a_slot, i| {
+            switch (op) {
+                .call, .fn_ptr => {
+                    const site = a_slot.*;
+                    assert(site < orig_ops.len);
+                    assert(orig_ops[site] == op);
+                    sites[i] = site;
+                    a_slot.* = orig_aux[site];
+                },
+                .str_ptr, .global_addr, .extern_addr, .thread_addr => {
+                    const site = l.*;
+                    assert(site < orig_ops.len);
+                    assert(orig_ops[site] == op);
+                    sites[i] = site;
+                    l.* = orig_lhs[site];
+                },
+                else => {},
+            }
+        }
+        self.sites = sites;
+    }
+
+    /// Snapshot the ordered sequence of original site IDs before order-preserving rewrites
+    /// that may mutate `cur` in place.
+    pub fn snapshot(self: RefSites, tmp: Allocator, cur: *const Function) ![]const u32 {
+        if (!self.has_refs) return &.{};
+        const ops = cur.insts.items(.op);
+        var count: usize = 0;
+        for (ops) |op| count += @intFromBool(isRef(op));
+        const seq = try tmp.alloc(u32, count);
+        var k: usize = 0;
+        for (ops, 0..) |op, i| {
+            if (!isRef(op)) continue;
+            seq[k] = if (self.sites.len != 0) self.sites[i] else @intCast(i);
+            k += 1;
+        }
+        assert(k == count);
+        return seq;
+    }
+
+    /// Reconstruct `sites` after order-preserving rewrites from a prior `snapshot`.
+    pub fn restoreOrder(self: *RefSites, tmp: Allocator, seq: []const u32, next_f: *const Function) !void {
+        if (!self.has_refs) return;
+        const sites = try tmp.alloc(u32, next_f.insts.len);
+        @memset(sites, ssa.NONE);
+        const orig_ops = self.orig.insts.items(.op);
+        var k: usize = 0;
+        for (next_f.insts.items(.op), 0..) |op, i| {
+            if (!isRef(op)) continue;
+            assert(k < seq.len);
+            const site = seq[k];
+            assert(site < orig_ops.len);
+            assert(orig_ops[site] == op);
+            assert(targetOf(self.orig, site) == targetOf(next_f, i));
+            sites[i] = site;
+            k += 1;
+        }
+        assert(k == seq.len);
+        self.sites = sites;
+    }
+
+    /// Map original site indices across an explicit instruction map (`splits.map` / `Lower.follow`).
+    pub fn remapByMap(
+        self: *RefSites,
+        tmp: Allocator,
+        prev_f: *const Function,
+        next_len: usize,
+        map: []const u32,
+    ) !void {
+        if (!self.has_refs) return;
+        const sites = try tmp.alloc(u32, next_len);
+        @memset(sites, ssa.NONE);
+        for (prev_f.insts.items(.op), map, 0..) |op, to, i| {
+            if (!isRef(op)) continue;
+            sites[to] = if (self.sites.len != 0) self.sites[i] else @intCast(i);
+        }
+        self.sites = sites;
     }
 };
 

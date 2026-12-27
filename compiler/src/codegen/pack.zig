@@ -7,22 +7,25 @@ const ssa = @import("../ir/ssa/mod.zig");
 const squeeze = @import("../fast/squeeze.zig");
 const add = ssa.digest.add;
 const publication = @import("../store/publication.zig");
+const work_pool = @import("../fast/work_pool.zig");
 
 const Hash = std.crypto.hash.Blake3;
 const mem = std.mem;
 const testing = std.testing;
+const cpu_features = @import("../cpu_features.zig");
+const heap = std.heap;
 pub const Key = [32]u8;
 const A = std.mem.Allocator;
 const S = []const u8;
 const Io = std.Io;
+const chunk_bytes: usize = 256 << 10;
 
 pub const Goal = enum { build, speed, size };
 
 /// Which cache file and namespace a pack serves.
-pub const Stage = union(enum) {
+pub const Stage = enum {
     native,
-    round: usize,
-    final,
+    opt,
 };
 
 fn finish(h: *Hash) Key {
@@ -73,12 +76,12 @@ const Row = struct { bytes: S, base: bool };
 fn namespace(
     options: Options,
     target: S,
-    cpu: @import("../cpu_features.zig").CpuFeatures,
+    cpu: cpu_features.CpuFeatures,
     personality: bool,
     stage: Stage,
 ) Key {
     var h = Hash.init(.{});
-    h.update("blaze.pack.v3");
+    h.update("blaze.pack.v4");
     h.update(&@import("sources").native);
     add(&h, @as(S, builtin.zig_version_string));
     add(&h, .{
@@ -102,12 +105,10 @@ test "native pack domain ignores output paths and topology but distinguishes ins
         .native,
     );
     const c = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{ .crc32 = true }, false, .native);
-    const d = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{}, false, .{ .round = 0 });
-    const e = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{}, false, .final);
+    const d = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{}, false, .opt);
     try testing.expectEqualSlices(u8, &a, &b);
     try testing.expect(!mem.eql(u8, &a, &c));
     try testing.expect(!mem.eql(u8, &a, &d));
-    try testing.expect(!mem.eql(u8, &d, &e));
 }
 
 pub const Store = struct {
@@ -126,20 +127,28 @@ pub const Store = struct {
         home: S,
         options: Options,
         target: S,
-        cpu: @import("../cpu_features.zig").CpuFeatures,
+        cpu: cpu_features.CpuFeatures,
         m: *const ssa.Module,
         stage: Stage,
+    ) !Store {
+        return openPackWithTeam(a, io, home, options, target, cpu, m, stage, null);
+    }
+
+    pub fn openPackWithTeam(
+        a: A,
+        io: Io,
+        home: S,
+        options: Options,
+        target: S,
+        cpu: cpu_features.CpuFeatures,
+        m: *const ssa.Module,
+        stage: Stage,
+        team: ?*work_pool.WorkPool,
     ) !Store {
         const domain = namespace(options, target, cpu, m.personality != null, stage);
         const slot: u8 = @truncate(std.hash.Wyhash.hash(0, options.name));
         const path = switch (stage) {
-            .round => |r| try std.fmt.allocPrint(a, "{s}/.blaze/store/opt-1/{x:0>2}.{s}.{d}", .{
-                home,
-                slot,
-                @tagName(options.goal),
-                r,
-            }),
-            .final => try std.fmt.allocPrint(a, "{s}/.blaze/store/opt-1/{x:0>2}.{s}.final", .{
+            .opt => try std.fmt.allocPrint(a, "{s}/.blaze/store/opt-1/{x:0>2}.{s}", .{
                 home,
                 slot,
                 @tagName(options.goal),
@@ -156,31 +165,69 @@ pub const Store = struct {
             .options = options,
             .domain = domain,
             .paths = .{ path, try mem.concat(a, u8, &.{ path, ".changes" }) },
-            .keys = try a.alloc(?Key, m.functions.items.len),
+            .keys = if (stage == .native) try a.alloc(?Key, m.functions.items.len) else &.{},
         };
         @memset(s.keys, null);
         for (s.paths, 0..) |file, i| {
             if (builtin.is_test) {
                 if (options.files) |files| {
-                    try s.read(try a.dupe(u8, files.contents.get(file) orelse continue), i == 0);
+                    try s.read(try a.dupe(u8, files.contents.get(file) orelse continue), i == 0, team);
                     continue;
                 }
             }
-            try s.read(try publication.read(io, Io.Dir.cwd(), file, a, .@"1") orelse continue, i == 0);
+            try s.read(try publication.read(io, Io.Dir.cwd(), file, a, .@"1") orelse continue, i == 0, team);
         }
         return s;
     }
 
-    fn sum(s: *const Store, bytes: S) Key {
+    pub fn sum(s: *const Store, bytes: S, team: ?*work_pool.WorkPool) Key {
         var h = Hash.init(.{});
         h.update(&s.domain);
-        h.update(bytes);
+        add(&h, bytes.len);
+        if (bytes.len <= chunk_bytes) {
+            h.update(bytes);
+            return finish(&h);
+        }
+        const n_chunks = (bytes.len + chunk_bytes - 1) / chunk_bytes;
+        const digests = heap.smp_allocator.alloc(Key, n_chunks) catch {
+            var off: usize = 0;
+            while (off < bytes.len) : (off += chunk_bytes) {
+                const end = @min(off + chunk_bytes, bytes.len);
+                var ch = Hash.init(.{});
+                ch.update(bytes[off..end]);
+                var d: Key = undefined;
+                ch.final(&d);
+                h.update(&d);
+            }
+            return finish(&h);
+        };
+        defer heap.smp_allocator.free(digests);
+        const Ctx = struct {
+            data: S,
+            out: []Key,
+
+            fn run(ctx: *const @This(), i: usize, _: *work_pool.WorkerCtx) void {
+                const off = i * chunk_bytes;
+                const end = @min(off + chunk_bytes, ctx.data.len);
+                var ch = Hash.init(.{});
+                ch.update(ctx.data[off..end]);
+                ch.final(&ctx.out[i]);
+            }
+        };
+        const ctx: Ctx = .{ .data = bytes, .out = digests };
+        if (team) |pool| {
+            pool.parallelFor(n_chunks, &ctx, Ctx.run);
+        } else {
+            for (0..n_chunks) |i| ctx.run(i, undefined);
+        }
+        h.update(mem.sliceAsBytes(digests));
         return finish(&h);
     }
 
-    fn read(s: *Store, bytes: S, base: bool) !void {
-        if (bytes.len < 32 or !mem.eql(u8, bytes[0..32], &s.sum(bytes[32..]))) return;
-        const estimate: u32 = @intCast(@min(s.keys.len, bytes.len / 64));
+    fn read(s: *Store, bytes: S, base: bool, team: ?*work_pool.WorkPool) !void {
+        if (bytes.len < 32 or !mem.eql(u8, bytes[0..32], &s.sum(bytes[32..], team))) return;
+        const cap = if (s.keys.len != 0) @min(s.keys.len, bytes.len / 64) else @min(@as(usize, 65536), bytes.len / 512);
+        const estimate: u32 = @intCast(cap);
         if (estimate != 0) try s.rows.ensureUnusedCapacity(s.a, estimate);
         var rest = bytes[32..];
         while (rest.len >= 36) {
@@ -192,6 +239,18 @@ pub const Store = struct {
             if (!slot.found_existing) slot.value_ptr.* = .{ .bytes = rest[0..n], .base = base };
             rest = rest[n..];
         }
+    }
+
+    pub fn writePack(s: *const Store, replace: bool, payload: S, team: ?*work_pool.WorkPool) A.Error!void {
+        const path = s.paths[@intFromBool(!replace)];
+        const checksum = s.sum(payload, team);
+        if (builtin.is_test) if (s.options.files) |files| return files.write(path, checksum, payload);
+        publication.write(s.io, Io.Dir.cwd(), path, &.{ &checksum, payload }, .{
+            .kind = .private,
+            .make_path = true,
+        }) catch |err| {
+            std.debug.print("could not keep native code for the next build ({t})\n", .{err});
+        };
     }
 
     pub fn lookup(s: *Store, i: usize, key: Key) ?squeeze.Reader {
@@ -248,15 +307,7 @@ pub const Store = struct {
                 payload_bytes,
             });
         }
-        const path = s.paths[@intFromBool(!replace)];
-        const checksum = s.sum(w.bytes.items);
-        if (builtin.is_test) if (s.options.files) |files| return files.write(path, checksum, w.bytes.items);
-        publication.write(s.io, Io.Dir.cwd(), path, &.{ &checksum, w.bytes.items }, .{
-            .kind = .private,
-            .make_path = true,
-        }) catch |err| {
-            std.debug.print("could not keep native code for the next build ({t})\n", .{err});
-        };
+        try s.writePack(replace, w.bytes.items, null);
     }
 };
 
@@ -336,7 +387,7 @@ test "native pack keeps the code of a program whatever its size" {
     const t = testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "pack" });
@@ -357,7 +408,7 @@ test "native pack keeps the code of a program whatever its size" {
             .paths = .{ path, "" },
             .keys = &keys,
         };
-        if (try publication.read(t.io, Io.Dir.cwd(), path, a, .@"1")) |bytes| try s.read(bytes, true);
+        if (try publication.read(t.io, Io.Dir.cwd(), path, a, .@"1")) |bytes| try s.read(bytes, true, null);
         for (results, 0..) |x, i| if (s.lookup(i, @splat(x))) |r| try t.expectEqual(x, r.bytes[r.bytes.len - 1]);
         try s.publish(&results, {}, large);
         try t.expectEqual(hits, s.hits);
@@ -366,7 +417,7 @@ test "native pack keeps the code of a program whatever its size" {
 
 test "native pack exchange loses repeats and reorders replies" {
     const t = testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const domain = @as(Key, @splat(8));
@@ -416,7 +467,7 @@ test "native pack exchange loses repeats and reorders replies" {
 
 test "native pack compacts sparse rounds against checked entries and separates goals" {
     const t = testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var files: Files = .{ .a = a };

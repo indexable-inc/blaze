@@ -5,20 +5,58 @@ const std = @import("std");
 const ssa = @import("../ir/ssa/mod.zig");
 const A = std.mem.Allocator;
 const passes = @import("../ir/opt.zig").passes;
+const heap = std.heap;
 
 /// Functions may share their columns with the caller's module, so one that changes gets columns of its own in `a`.
 pub fn run(a: A, m: *ssa.Module) !void {
     if (!passes.runs(.renames)) return;
-    for (m.functions.items) |*f| {
+    const n = m.functions.items.len;
+    if (n == 0) return;
+    const order = try heap.smp_allocator.alloc(usize, n);
+    defer heap.smp_allocator.free(order);
+    var count: usize = 0;
+    for (m.functions.items, 0..) |*f, id| {
         for (0..f.insts.len) |i| {
-            if (renames(f, @intCast(i))) break;
-        } else continue;
-        f.* = try f.clone(a);
-        const map = try a.alloc(ssa.ValueId, f.insts.len);
-        for (map, 0..) |*to, i| to.* = origin(f, @intCast(i));
-        ssa.remap.values(f, map);
-        for (map, 0..) |to, i| if (to != i) f.insts.set(i, .{ .op = .nop, .ty = .void });
+            if (renames(f, @intCast(i))) {
+                order[count] = id;
+                count += 1;
+                break;
+            }
+        }
     }
+    if (count == 0) return;
+    const lease = try ssa.jobs.lease(count, 0);
+    defer if (lease) |owned| owned.release();
+    const team = if (lease) |owned| owned.pool else null;
+    var arena = heap.ArenaAllocator.init(heap.smp_allocator);
+    defer arena.deinit();
+    const Batch = struct {
+        module: *ssa.Module,
+        output: ssa.jobs.Output,
+        failed: ssa.jobs.First(anyerror),
+
+        fn work(self: *@This(), id: usize, lane: usize, core: *ssa.jobs.Scratch) void {
+            if (self.failed.skips(id)) return;
+            self.one(id, lane, core.allocator()) catch |err| self.failed.put(lane, id, err);
+        }
+
+        fn one(self: *@This(), id: usize, lane: usize, scratch: A) !void {
+            const out_a = self.output.lane(lane);
+            const f = &self.module.functions.items[id];
+            f.* = try f.clone(out_a);
+            const map = try scratch.alloc(ssa.ValueId, f.insts.len);
+            for (map, 0..) |*to, i| to.* = origin(f, @intCast(i));
+            ssa.remap.values(f, map);
+            for (map, 0..) |to, i| if (to != i) f.insts.set(i, .{ .op = .nop, .ty = .void });
+        }
+    };
+    var batch: Batch = .{
+        .module = m,
+        .output = .{ .child = a },
+        .failed = try .init(arena.allocator(), team),
+    };
+    try ssa.jobs.each(team, m, order[0..count], &batch, Batch.work);
+    try batch.failed.check();
 }
 
 fn origin(f: *const ssa.Function, value: ssa.ValueId) ssa.ValueId {
@@ -42,7 +80,7 @@ fn word(ty: ssa.IrType) bool {
 
 test "codegen forward leaves neither copies nor casts between pointers and numbers" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var b = try ssa.SsaBuilder.init(a, "f", &.{ .ptr, .f64 }, .u64);
