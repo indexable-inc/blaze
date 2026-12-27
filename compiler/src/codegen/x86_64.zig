@@ -574,6 +574,10 @@ fn survive(c: *const Lower, m: *const mir.MFunc, values: [2]u32, i: u32, u: u32)
         if (loc.tag == .remat or loc.tag == .stack_obj or alive_.holds(alive.of(v), alive_.reads(u))) continue;
         if (loc.tag != .reg and loc.tag != .spill) return false;
         for (i + 1..u) |g| {
+            for (regalloc.Save.atInst(c.call_saves, @intCast(g))) |save| {
+                if (save.store and save.place.tag == loc.tag and save.place.val == loc.val) return false;
+                if (save.load and loc.tag == .reg and loc.val == save.register) return false;
+            }
             if (m.op(@intCast(g)) == .folded) continue;
             if (c.counts.len != 0 and c.counts[g] == .dead) continue;
             const gap = c.loc[g];
@@ -598,6 +602,10 @@ fn survive(c: *const Lower, m: *const mir.MFunc, values: [2]u32, i: u32, u: u32)
                 => return false,
                 else => {},
             };
+        }
+        // Pre-instruction call-save stores at `u` execute before `u` reads its operands.
+        for (regalloc.Save.atInst(c.call_saves, u)) |save| {
+            if (save.store and save.place.tag == loc.tag and save.place.val == loc.val) return false;
         }
     }
     return true;
