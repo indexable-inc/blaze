@@ -346,7 +346,10 @@ pub fn define(s: *Store, id: Id) !void {
     if (!s.word(id)) return;
     try s.learn(id, s.transfer(id), .operation);
     const x = s.f.insts.get(id);
-    if (x.op == .select and !s.supposing) try s.learn(id, try s.chosen(id, x), .operation);
+    if (x.op == .select and !s.supposing) {
+        try s.learn(id, try s.chosen(id, x), .operation);
+        try s.rememberSelect(id, x);
+    }
     s.settled[id] = s.settled[id].meet(s.ranges[id]);
     try s.remember(id, x);
     if (x.op == .sub and
@@ -360,6 +363,29 @@ pub fn define(s: *Store, id: Id) !void {
         if (entry.found_existing) return;
         entry.value_ptr.* = s.taken[x.rhs];
         s.taken[x.rhs] = id;
+    }
+}
+
+/// Records `min(a, b) <= a, b` and `a, b <= max(a, b)` (unsigned and signed) as difference orders so
+/// transitive bounds checks through `n.min(slice.len())` or `a.max(b)` need no extra walk.
+fn rememberSelect(s: *Store, id: Id, x: ssa.Inst) !void {
+    if (s.wide(x) or x.lhs >= s.f.insts.len or !s.word(x.rhs) or !s.word(x.aux)) return;
+    const c = s.f.insts.get(x.lhs);
+    const signed = switch (c.op) {
+        .cmp_ult, .cmp_ule => false,
+        .cmp_lt, .cmp_le => true,
+        else => return,
+    };
+    const cl = s.plain(c.lhs);
+    const cr = s.plain(c.rhs);
+    const r = s.plain(x.rhs);
+    const a = s.plain(x.aux);
+    if (cl == r and cr == a) {
+        if (!s.ordered(id, x.rhs, 0, signed, s.block)) try s.order(id, x.rhs, 0, signed, .operation);
+        if (!s.ordered(id, x.aux, 0, signed, s.block)) try s.order(id, x.aux, 0, signed, .operation);
+    } else if (cl == a and cr == r) {
+        if (!s.ordered(x.rhs, id, 0, signed, s.block)) try s.order(x.rhs, id, 0, signed, .operation);
+        if (!s.ordered(x.aux, id, 0, signed, s.block)) try s.order(x.aux, id, 0, signed, .operation);
     }
 }
 
@@ -377,7 +403,7 @@ fn remember(s: *Store, id: Id, x: ssa.Inst) !void {
         const step = s.shift(x, null) orelse return;
         try s.precede(id, x.lhs, step, .operation);
         try s.precede(x.lhs, id, -step, .operation);
-    } else if (x.op == .sub and !s.fits(x, s.block) and s.fits(x, null))
+    } else if (x.op == .sub and !s.fits(id, x, s.block) and s.fits(id, x, null))
         try s.precede(id, x.lhs, -@as(i128, s.of(x.rhs).umin), .operation);
 }
 
@@ -485,6 +511,21 @@ pub fn assume(s: *Store, id: Id, truth: bool, because: Because) !void {
                 const gap = -@as(i128, @intFromBool((x.op == .cmp_lt) == at.truth));
                 try s.lower(if (at.truth) x.lhs else x.rhs, if (at.truth) x.rhs else x.lhs, gap, because);
             },
+            .adds_c => if (!s.wide(x) and s.word(x.lhs) and s.word(x.rhs)) {
+                const l = s.of(x.lhs);
+                const r = s.of(x.rhs);
+                if (!at.truth) {
+                    if (r.umin > 0) try s.learn(x.lhs, .upTo(full - r.umin), because);
+                    if (l.umin > 0) try s.learn(x.rhs, .upTo(full - l.umin), because);
+                } else {
+                    if (r.umax > 0) try s.learn(x.lhs, .{ .umin = (full - r.umax) + 1 }, because);
+                    if (l.umax > 0) try s.learn(x.rhs, .{ .umin = (full - l.umax) + 1 }, because);
+                }
+            },
+            .subs_b => if (!s.wide(x)) {
+                try s.less(if (at.truth) x.lhs else x.rhs, if (at.truth) x.rhs else x.lhs, at.truth, because);
+                for ([_]Id{ x.lhs, x.rhs }) |side| try s.moved(side, because);
+            },
             else => {},
         }
     }
@@ -542,11 +583,39 @@ pub fn equal(s: *Store, x: Id, y: Id, because: Because) !void {
     }
     try s.precede(x, y, 0, because);
     try s.precede(y, x, 0, because);
-    // `x & mask == c` tells the bits under the mask.
-    const c = s.of(y).single() orelse return;
-    if (!s.word(x) or s.f.insts.items(.op)[x] != .bit_and) return;
-    const mask = s.of(s.f.insts.items(.rhs)[x]).single() orelse return;
-    try s.learn(s.f.insts.items(.lhs)[x], .{ .zeros = mask & ~c, .ones = mask & c }, because);
+    try s.order(x, y, 0, true, because);
+    try s.order(y, x, 0, true, because);
+    // `v & mask == c` and `v >> k == c` tell the bits of `v`.
+    for ([_][2]Id{ .{ x, y }, .{ y, x } }) |pair| {
+        const c = s.of(pair[1]).single() orelse continue;
+        if (!s.word(pair[0])) continue;
+        const v = s.f.insts.get(pair[0]);
+        if (s.wide(v)) continue;
+        if (v.op == .bit_and) {
+            if (s.of(v.rhs).single()) |mask| {
+                try s.learn(v.lhs, .{ .zeros = mask & ~c, .ones = mask & c }, because);
+            } else if (s.of(v.lhs).single()) |mask| {
+                try s.learn(v.rhs, .{ .zeros = mask & ~c, .ones = mask & c }, because);
+            }
+        } else if (v.op == .lsr) {
+            const by = s.of(v.rhs).single() orelse continue;
+            if (by >= 64) continue;
+            const k: u6 = @intCast(by);
+            if (c > @as(u64, full) >> k) continue;
+            const low_mask: u64 = if (k == 0) 0 else (@as(u64, 1) << k) - 1;
+            // High bits from k up match `c`; left-shifting fills the low k bits with 0 (unconstrained in both masks).
+            const high_zeros = (~c) << k;
+            std.debug.assert(high_zeros & low_mask == 0);
+            var r: Range = .{
+                .umin = c << k,
+                .umax = (c << k) | low_mask,
+                .zeros = high_zeros,
+                .ones = c << k,
+            };
+            r.tighten();
+            try s.learn(v.lhs, r, because);
+        }
+    }
 }
 
 fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
@@ -561,11 +630,18 @@ fn unequal(s: *Store, x: Id, y: Id, because: Because) !void {
         if (r.umax == c) r.umax -= 1;
         r.tighten();
         try s.learn(pair[0], r, because);
-        // One bit that is not clear is set.
+        // One bit that is not clear is set; `a >> k != 0` means `a >= 1 << k`.
         const v = pair[0];
-        if (c != 0 or !s.word(v) or s.f.insts.items(.op)[v] != .bit_and) continue;
-        const mask = s.of(s.f.insts.items(.rhs)[v]).single() orelse continue;
-        if (@popCount(mask) == 1) try s.learn(s.f.insts.items(.lhs)[v], .{ .ones = mask, .umin = mask }, because);
+        if (c != 0 or !s.word(v)) continue;
+        const inst = s.f.insts.get(v);
+        if (s.wide(inst)) continue;
+        if (inst.op == .bit_and) {
+            const mask = s.of(inst.rhs).single() orelse continue;
+            if (@popCount(mask) == 1) try s.learn(inst.lhs, .{ .ones = mask, .umin = mask }, because);
+        } else if (inst.op == .lsr) {
+            const by = s.of(inst.rhs).single() orelse continue;
+            if (by < 64) try s.learn(inst.lhs, .{ .umin = @as(u64, 1) << @intCast(by) }, because);
+        }
     }
     // What gives another word than it was added to is not zero.
     for ([_][2]Id{ .{ x, y }, .{ y, x } }) |p| {
@@ -623,9 +699,59 @@ fn less(s: *Store, x: Id, y: Id, strict: bool, because: Because) !void {
     if (high >= step) try s.learn(x, .upTo(high - step), because);
     if (low <= full - @as(u64, step)) try s.learn(y, .{ .umin = low + step }, because);
     try s.precede(x, y, -@as(i128, step), because);
+    try s.checkedOrder(x, y, strict, because);
     // What is left of p without q is at least that: q is as far below p.
     if (s.remainder(y)) |v| if (s.of(y).umin > 0) try s.precede(v.rhs, v.lhs, -@as(i128, s.of(y).umin), because);
     if (s.remainder(x)) |v| if (s.of(x).umax <= highest) try s.precede(v.lhs, v.rhs, s.of(x).umax, because);
+}
+
+/// Unsigned wrap checks for `low < high` (`strict`) or `low <= high` (`!strict`):
+/// - `a <= a +% b` (and `a < a +% b`) iff `a + b <= full` (no unsigned wrap)
+/// - `(a +% b) < a` iff `a + b >= 2^64` (unsigned wrap)
+/// - `(a -% b) <= a` iff `b <= a` (no unsigned underflow)
+fn checkedOrder(s: *Store, low: Id, high: Id, strict: bool, because: Because) !void {
+    if (!strict) {
+        const yv = s.f.insts.get(high);
+        if (yv.op == .add and yv.ty == .u64 and s.word(yv.lhs) and s.word(yv.rhs) and
+            (s.plain(low) == s.plain(yv.lhs) or s.plain(low) == s.plain(yv.rhs)))
+        {
+            const la = s.of(yv.lhs);
+            const lb = s.of(yv.rhs);
+            if (lb.umin > 0) try s.learn(yv.lhs, .upTo(full - lb.umin), because);
+            if (la.umin > 0) try s.learn(yv.rhs, .upTo(full - la.umin), because);
+            try s.precede(yv.lhs, high, -@as(i128, lb.umin), because);
+            try s.precede(yv.rhs, high, -@as(i128, la.umin), because);
+            if (lb.single()) |c| try s.precede(high, yv.lhs, c, because);
+            if (la.single()) |c| try s.precede(high, yv.rhs, c, because);
+            const sum_min = @as(u128, la.umin) + lb.umin;
+            const sum_max = @as(u128, la.umax) + lb.umax;
+            if (sum_min <= full) {
+                var yr: Range = .{ .umin = @intCast(sum_min), .umax = @intCast(@min(sum_max, full)) };
+                yr.tighten();
+                try s.learn(high, yr, because);
+            }
+        }
+        const xv = s.f.insts.get(low);
+        if (xv.op == .sub and xv.ty == .u64 and s.word(xv.lhs) and s.word(xv.rhs) and
+            s.plain(high) == s.plain(xv.lhs))
+        {
+            const lb = s.of(xv.rhs);
+            try s.precede(xv.rhs, xv.lhs, 0, because);
+            try s.precede(low, xv.lhs, -@as(i128, lb.umin), because);
+            if (lb.single()) |c| try s.precede(xv.lhs, low, c, because);
+        }
+        return;
+    }
+    // `low < high` with `low == add(a, b)` and `high == a` (or `b`) means `(a +% b) < a`, i.e. `a + b >= 2^64`.
+    const xv = s.f.insts.get(low);
+    if (xv.op == .add and xv.ty == .u64 and s.word(xv.lhs) and s.word(xv.rhs) and
+        (s.plain(high) == s.plain(xv.lhs) or s.plain(high) == s.plain(xv.rhs)))
+    {
+        const la = s.of(xv.lhs);
+        const lb = s.of(xv.rhs);
+        if (lb.umax > 0) try s.learn(xv.lhs, .{ .umin = (full - lb.umax) + 1 }, because);
+        if (la.umax > 0) try s.learn(xv.rhs, .{ .umin = (full - la.umax) + 1 }, because);
+    }
 }
 
 /// A value from before that is `p - q`.
@@ -751,15 +877,15 @@ pub fn decide(s: *const Store, op: Op, x: Id, y: Id) ?bool {
             if (x == y) return gap == 0;
             if (@as(i128, l.smax) - r.smin <= gap) return true;
             if (@as(i128, l.smin) - r.smax > gap) return false;
-            if (s.ordered(x, y, gap, true, null)) return true;
-            if (s.ordered(y, x, -1 - gap, true, null)) return false;
+            if (s.signedBounded(x, y, gap)) return true;
+            if (s.signedBounded(y, x, -1 - gap)) return false;
             // Below the sign bit both orders are the same.
             const top = @as(u64, 1) << 63;
             if (l.umax >= top or r.umax >= top) return null;
             return s.decide(if (op == .cmp_lt) .cmp_ult else .cmp_ule, x, y);
         },
         .adds_c => {
-            if (@as(u128, l.umax) + r.umax <= full) return false;
+            if (@as(u128, s.most(x, null)) + s.most(y, null) <= full) return false;
             return if (@as(u128, l.umin) + r.umin > full) true else null;
         },
         else => return null,
@@ -773,6 +899,32 @@ pub fn decide(s: *const Store, op: Op, x: Id, y: Id) ?bool {
 pub fn bounded(s: *const Store, x: Id, y: Id, gap: i128) bool {
     var walk: Walk = .{ .s = s, .goal = y, .fuel = @intCast(choices.limits.proof) };
     return walk.show(x, y, gap, null, @intCast(choices.limits.reach));
+}
+
+fn signedBounded(s: *const Store, x: Id, y: Id, gap: i128) bool {
+    var fuel: u8 = 32;
+    return s.signedWalk(x, y, gap, 6, &fuel);
+}
+
+fn signedWalk(s: *const Store, x: Id, y: Id, gap: i128, left: u8, fuel: *u8) bool {
+    if (x == y) return gap >= 0;
+    if (!s.word(x) or !s.word(y)) return false;
+    if (@as(i128, s.of(x).smax) - s.of(y).smin <= gap) return true;
+    if (left == 0 or fuel.* == 0) return false;
+    fuel.* -= 1;
+    var next = s.first[x];
+    while (next != NONE) {
+        const o = s.orders.items[next];
+        next = o.next;
+        if (o.signed and s.holds(o, null) and s.signedWalk(o.b, y, gap - o.gap, left - 1, fuel)) return true;
+    }
+    next = s.last[y];
+    while (next != NONE) {
+        const o = s.orders.items[next];
+        next = o.before;
+        if (o.signed and s.holds(o, null) and s.signedWalk(x, o.a, gap - o.gap, left - 1, fuel)) return true;
+    }
+    return false;
 }
 
 const Walk = struct {
@@ -816,15 +968,22 @@ const Walk = struct {
             .copy => return w.show(v.lhs, y, gap, at, left),
             .add, .sub => {
                 const step = s.shift(v, at) orelse {
-                    if (v.op == .sub) return s.fits(v, at) and w.show(v.lhs, y, gap, at, left - 1);
+                    if (v.op == .sub) {
+                        return s.fits(x, v, at) and
+                            w.show(v.lhs, y, gap + @as(i128, s.rangeAt(v.rhs, at).umin), at, left - 1);
+                    }
                     if (w.room(v, at, left)) |p| if (w.show(p, y, gap, at, left - 1)) return true;
-                    if (!s.fits(v, at)) return false;
+                    if (!s.fits(x, v, at)) return false;
+                    const r_max = s.rangeAt(v.rhs, at).umax;
+                    if (r_max < full and w.show(v.lhs, y, gap - @as(i128, r_max), at, left - 1)) return true;
+                    const l_max = s.rangeAt(v.lhs, at).umax;
+                    if (l_max < full and w.show(v.rhs, y, gap - @as(i128, l_max), at, left - 1)) return true;
                     // `a + (y - c)` is not above `y` where `a` is not above `c`: a place in what is left of a slice.
                     for ([_][2]Id{ .{ v.lhs, v.rhs }, .{ v.rhs, v.lhs } }) |pair| {
                         const part = s.f.insts.get(pair[1]);
                         if (part.op != .sub or part.ty != .u64) continue;
                         if (w.show(part.lhs, y, 0, at, left - 1) and w.show(pair[0], part.rhs, gap, at, left - 1) and
-                            (s.fits(part, at) or w.show(part.rhs, part.lhs, 0, at, left - 1))) return true;
+                            (s.fits(pair[1], part, at) or w.show(part.rhs, part.lhs, 0, at, left - 1))) return true;
                     }
                     return false;
                 };
@@ -864,8 +1023,9 @@ const Walk = struct {
             .copy => return w.show(x, v.lhs, gap, at, left),
             .add, .sub => {
                 const step = s.shift(v, at) orelse
-                    return v.op == .add and (s.fits(v, at) or w.room(v, at, left) != null) and
-                        (w.show(x, v.lhs, gap, at, left - 1) or w.show(x, v.rhs, gap, at, left - 1));
+                    return v.op == .add and (s.fits(y, v, at) or w.room(v, at, left) != null) and
+                        (w.show(x, v.lhs, gap + @as(i128, s.rangeAt(v.rhs, at).umin), at, left - 1) or
+                            w.show(x, v.rhs, gap + @as(i128, s.rangeAt(v.lhs, at).umin), at, left - 1));
                 return w.show(x, v.lhs, gap + step, at, left - 1);
             },
             .select => {
@@ -976,24 +1136,35 @@ fn shift(s: *const Store, v: ssa.Inst, at: ?Block) ?i128 {
 }
 
 /// Whether the result is what the integers give.
-fn fits(s: *const Store, v: ssa.Inst, at: ?Block) bool {
+fn fits(s: *const Store, id: Id, v: ssa.Inst, at: ?Block) bool {
     const l = s.rangeAt(v.lhs, at);
     const r = s.rangeAt(v.rhs, at);
     if (v.op == .add) {
         if (@as(u128, l.umax) + r.umax <= full) return true;
+        if (id != NONE and (s.ordered(v.lhs, id, 0, false, at) or s.ordered(v.rhs, id, 0, false, at))) return true;
         return @as(i128, s.most(v.lhs, at)) + r.umax <= full or @as(i128, s.most(v.rhs, at)) + l.umax <= full;
     }
-    return l.umin >= r.umax or v.lhs != NONE and s.ordered(v.rhs, v.lhs, 0, false, at);
+    if (l.umin >= r.umax) return true;
+    if (v.lhs != NONE and s.ordered(v.rhs, v.lhs, 0, false, at)) return true;
+    return id != NONE and v.lhs != NONE and s.ordered(id, v.lhs, 0, false, at);
 }
 
 /// The greatest that `id` can be at the end of `at` or where the pass stands, also by what it is known to be below.
 fn most(s: *const Store, id: Id, at: ?Block) u64 {
+    return s.mostDepth(id, at, 2);
+}
+
+fn mostDepth(s: *const Store, id: Id, at: ?Block, depth: u8) u64 {
     var all: i128 = s.rangeAt(id, at).umax;
-    var next = if (id < s.first.len) s.first[id] else NONE;
-    while (next != NONE) {
+    if (depth == 0 or id >= s.first.len) return @intCast(@max(all, 0));
+    var next = s.first[id];
+    var steps: u8 = 0;
+    while (next != NONE and steps < 16) : (steps += 1) {
         const o = s.orders.items[next];
         next = o.next;
-        if (!o.signed and s.holds(o, at)) all = @min(all, @as(i128, s.rangeAt(o.b, at).umax) + o.gap);
+        if (!o.signed and s.holds(o, at)) {
+            all = @min(all, @as(i128, s.mostDepth(o.b, at, depth - 1)) + o.gap);
+        }
     }
     return @intCast(@max(all, 0));
 }
@@ -1196,7 +1367,7 @@ fn written(s: *const Store, id: Id) Range {
 }
 
 fn choice(s: *const Store, x: ssa.Inst) Range {
-    if (s.of(x.lhs).single()) |c| return s.of(if (c != 0) x.rhs else x.aux);
+    if (s.known(x.lhs)) |c| return s.of(if (c != 0) x.rhs else x.aux);
     if (!s.word(x.rhs) or !s.word(x.aux)) return .top;
     return s.of(x.rhs).join(s.of(x.aux));
 }
