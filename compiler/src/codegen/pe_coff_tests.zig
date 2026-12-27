@@ -5,12 +5,13 @@ const alloc = testing.allocator;
 const expect = testing.expect;
 const equal = testing.expectEqual;
 const bytesEqual = testing.expectEqualSlices;
+const mem = std.mem;
 const message = "Hello from Win64!\r\n";
 const opt = 0x98;
 const sections = opt + 240;
 
 fn read(comptime T: type, bytes: []const u8, at: usize) T {
-    return std.mem.readInt(T, bytes[at..][0..@sizeOf(T)], .little);
+    return mem.readInt(T, bytes[at..][0..@sizeOf(T)], .little);
 }
 
 const Decoder = struct {
@@ -102,7 +103,7 @@ test "linked PE32+ maps interleaved symbols to DLL-specific IAT slots and writab
         const desc = directory + i * 20;
         const ilt = read(u32, rd, desc) - info.rdata_rva;
         const name = read(u32, rd, desc + 12) - info.rdata_rva;
-        try testing.expectEqualStrings(dll, std.mem.sliceTo(rd[name..], 0));
+        try testing.expectEqualStrings(dll, mem.sliceTo(rd[name..], 0));
         try equal(slot, read(u32, rd, desc + 16));
         for (names[i..][0 .. i + 1], 0..) |sym, j| {
             const thunk = read(u64, rd, ilt + j * 8);
@@ -110,7 +111,7 @@ test "linked PE32+ maps interleaved symbols to DLL-specific IAT slots and writab
             const hint = thunk - info.rdata_rva;
             try equal(0, hint % 2);
             try equal(0, read(u16, rd, hint));
-            try testing.expectEqualStrings(sym, std.mem.sliceTo(rd[hint + 2 ..], 0));
+            try testing.expectEqualStrings(sym, mem.sliceTo(rd[hint + 2 ..], 0));
             slot += 8;
         }
         try equal(0, read(u64, rd, slot - info.rdata_rva));
@@ -326,5 +327,32 @@ test "PE images start thread locals from their directory" {
     }) |wrong| {
         input.thread_patches = &.{wrong[0]};
         try testing.expectError(wrong[1], pe.emitLinkedPe(alloc, input));
+    }
+}
+
+test "linked PE32+ strips the literal symbol prefix for DLL routing and import names" {
+    const exe = try pe.emitLinkedPe(alloc, .{
+        .code = "\xc3",
+        .extern_syms = &.{ "\x01ExitProcess", "\x01puts", "\x01atexit", "kernel32.dll!\x01lstrlenA" },
+    });
+    defer alloc.free(exe);
+    const info = try pe.verifyPe32Plus(exe);
+    try equal(4, info.import_count);
+    const rdata = read(u32, exe, sections + 60);
+    const rd = exe[rdata..][0..info.rdata_vsize];
+    const directory = read(u32, exe, opt + 120) - info.rdata_rva;
+    const expected = [_]struct { []const u8, []const []const u8 }{
+        .{ "kernel32.dll", &.{ "ExitProcess", "lstrlenA" } },
+        .{ "ucrtbase.dll", &.{ "puts", "_crt_atexit" } },
+    };
+    for (expected, 0..) |group, i| {
+        const desc = directory + i * 20;
+        const ilt = read(u32, rd, desc) - info.rdata_rva;
+        const name = read(u32, rd, desc + 12) - info.rdata_rva;
+        try testing.expectEqualStrings(group[0], mem.sliceTo(rd[name..], 0));
+        for (group[1], 0..) |sym, j| {
+            const hint = read(u64, rd, ilt + j * 8) - info.rdata_rva;
+            try testing.expectEqualStrings(sym, mem.sliceTo(rd[hint + 2 ..], 0));
+        }
     }
 }

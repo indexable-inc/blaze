@@ -142,6 +142,7 @@ comptime {
     _ = @import("project/replay.zig");
     _ = @import("project/report.zig");
     _ = @import("project/rows.zig");
+    _ = @import("project/sample_report.zig");
     _ = @import("project/scripts.zig");
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");
@@ -291,6 +292,7 @@ comptime {
     _ = @import("rust/package/cfg.zig");
     _ = @import("rust/package/corpus.zig");
     _ = @import("rust/package/discover.zig");
+    _ = @import("rust/package/environment.zig");
     _ = @import("rust/package/features.zig");
     _ = @import("rust/package/fetch.zig");
     _ = @import("rust/package/from_cargo.zig");

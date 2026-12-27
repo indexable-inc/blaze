@@ -1109,7 +1109,8 @@ pub const Queue = struct {
             }
             errdefer self.outside = true;
             if (linkage == .extern_weak) return self.weakStatic(d, owner, depth);
-            if (try Sections.bound(self, d.crate, adapters.symbolName(self.q, d))) |home| {
+            const link_name = try adapters.resolveLinkName(self, d);
+            if (try Sections.bound(self, d.crate, link_name)) |home| {
                 return self.pool.boundary(d, home);
             }
             if (try self.dispatch.static(self, d)) |own| {
@@ -1496,6 +1497,9 @@ pub const Queue = struct {
                 }
             }
         }
+        if (!foreign and !f.def.isMade()) {
+            if (adapters.exported(q, f.def)) |raw| if (!adapters.validSymbol(q.text(raw))) return error.GapForeignName;
+        }
         const symbol = if (try self.dispatch.symbol(self, f.def)) |name| blk: {
             var s = sig.get(self.ts);
             s.abi = self.c.c();
@@ -1512,12 +1516,11 @@ pub const Queue = struct {
             }
             const gives = foreign_abi == null and
                 self.out.loads != null and
-                loaded.isGiven(try adapters.linkName(q, f.def));
+                loaded.isGiven(adapters.normalize(self.out.target, try adapters.linkName(q, f.def)));
             if (foreign_abi == null and !self.open and !gives) {
-                self.out.fault = try fmt.allocPrint(self.a, "UndefinedRustSymbol {s}", .{try adapters.linkName(
-                    q,
-                    f.def,
-                )});
+                const raw = adapters.normalize(self.out.target, try adapters.linkName(q, f.def));
+                const display = mem.cutPrefix(u8, raw, "\x01") orelse raw;
+                self.out.fault = try fmt.allocPrint(self.a, "UndefinedRustSymbol {s}", .{display});
                 return error.UndefinedRustSymbol;
             }
             if (has(q, f.def, .link_ordinal)) return error.GapForeignName;
@@ -2933,7 +2936,11 @@ pub fn fromDatabase(
             };
             if (sig.abi == .empty or
                 queue.follows(sig.abi) != queue.out.target or
-                !mem.eql(u8, if (adapters.exported(&q, d)) |name| q.text(name) else "", "main") or
+                !mem.eql(
+                    u8,
+                    if (adapters.exported(&q, d)) |name| adapters.normalize(queue.out.target, q.text(name)) else "",
+                    "main",
+                ) or
                 !plain or
                 params[params.len - 1].term() != T.i32)
             {
@@ -2973,7 +2980,9 @@ pub fn fromDatabase(
         for (root.rows.items(.kind), 0..) |kind, i| {
             if (kind != .fn_ and kind != .assoc_fn and kind != .static) continue;
             const exported = try Def.init(root.options.id, @intCast(i));
-            if (exported == d or adapters.exported(&q, exported) == null) continue;
+            const raw = adapters.exported(&q, exported) orelse continue;
+            if (exported == d) continue;
+            if (!adapters.validSymbol(q.text(raw))) return error.GapForeignName;
             if (kind == .static) return error.GapStaticExport;
             if ((try q.generics(exported)).count() != 0) return error.GapGenericExport;
             try queue.seed(exported);

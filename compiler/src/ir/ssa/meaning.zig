@@ -221,6 +221,10 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
         .vmul_u16x8 => wrapping(u16, .mul, x, y),
         .vmul_u32x4 => wrapping(u32, .mul, x, y),
         .vmul_u64x2 => wrapping(u64, .mul, x, y),
+        .vadd_f32x4 => singles(.fadd, x, y),
+        .vsub_f32x4 => singles(.fsub, x, y),
+        .vmul_f32x4 => singles(.fmul, x, y),
+        .vdiv_f32x4 => singles(.fdiv, x, y),
         .vadd_f64x2 => doubles(.fadd, x, y),
         .vsub_f64x2 => doubles(.fsub, x, y),
         .vmul_f64x2 => doubles(.fmul, x, y),
@@ -259,6 +263,17 @@ pub fn packet(aux: u32, x: [2]u64, y: [2]u64) ?[2]u64 {
         .shrn => if (y[0] == 0 or y[0] > 8) null else blk: {
             const by: @Vector(8, u4) = @splat(@intCast(y[0]));
             break :blk .{ @bitCast(@as(@Vector(8, u8), @truncate(split(u16, x) >> by))), 0 };
+        },
+        .vshuf_u32x4 => if (y[0] > 255) null else blk: {
+            const in_lanes: [4]u32 = @bitCast(x);
+            const imm: u8 = @intCast(y[0]);
+            const out_lanes: [4]u32 = .{
+                in_lanes[imm & 3],
+                in_lanes[(imm >> 2) & 3],
+                in_lanes[(imm >> 4) & 3],
+                in_lanes[(imm >> 6) & 3],
+            };
+            break :blk @bitCast(out_lanes);
         },
         .vwords => .{ x[0], y[0] },
         .vword0 => .{ x[0], 0 },
@@ -303,6 +318,14 @@ fn split(comptime T: type, x: [2]u64) @Vector(16 / @sizeOf(T), T) {
 
 fn wrapping(comptime T: type, comptime op: Op, x: [2]u64, y: [2]u64) [2]u64 {
     return @bitCast(lanes(T, 16 / @sizeOf(T), op, split(T, x), split(T, y)));
+}
+
+fn singles(comptime op: Op, x: [2]u64, y: [2]u64) [2]u64 {
+    const a: [4]u32 = @bitCast(x);
+    const b: [4]u32 = @bitCast(y);
+    var out: [4]u32 = undefined;
+    for (0..4) |k| out[k] = @truncate(typed(op, .f32, a[k], b[k]).?);
+    return @bitCast(out);
 }
 
 fn doubles(comptime op: Op, x: [2]u64, y: [2]u64) [2]u64 {

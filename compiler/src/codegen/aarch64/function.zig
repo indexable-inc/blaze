@@ -6,6 +6,7 @@ const Function = ssa.Function;
 const BlockId = ssa.BlockId;
 const NONE = ssa.NONE;
 const types = @import("types.zig");
+const common = @import("../common.zig");
 const CodegenMode = types.CodegenMode;
 const CodegenError = types.CodegenError;
 const frame = @import("frame.zig");
@@ -110,6 +111,7 @@ const Emitter = struct {
     scratch: Allocator,
     patch_allocator: Allocator,
     func: *const Function,
+    ref_sites: common.RefSites,
     mode: CodegenMode,
     syscall_target: CodegenMode,
     cpu: types.CpuFeatures,
@@ -581,12 +583,14 @@ const Emitter = struct {
                         .word_idx = patch_idx,
                         .target_fn = aux,
                         .rd = rd,
+                        .site = e.ref_sites.at(e.func, i),
                     });
                 } else {
                     try e.rodata_patches.append(e.patch_allocator, .{
                         .word_idx = patch_idx,
                         .rodata_offset = lhs,
                         .rd = rd,
+                        .site = e.ref_sites.at(e.func, i),
                     });
                 }
                 if (dst.tag != .reg) try emitStoreToLoc(e.allocator, e.code, dst, rd);
@@ -597,12 +601,18 @@ const Emitter = struct {
                 const patch_idx: u32 = @intCast(e.code.items.len);
                 try e.code.appendSlice(e.allocator, &.{ enc.NOP, enc.NOP });
                 if (op == .extern_addr) {
-                    try e.extern_patches.append(e.allocator, .{ .word_idx = patch_idx, .sym_id = lhs, .rd = rd });
+                    try e.extern_patches.append(e.allocator, .{
+                        .word_idx = patch_idx,
+                        .sym_id = lhs,
+                        .rd = rd,
+                        .site = e.ref_sites.at(e.func, i),
+                    });
                 } else {
                     try e.global_patches.append(e.allocator, .{
                         .word_idx = patch_idx,
                         .target = .{ .global = lhs },
                         .rd = rd,
+                        .site = e.ref_sites.at(e.func, i),
                     });
                 }
                 if (dst.tag != .reg) try emitStoreToLoc(e.allocator, e.code, dst, rd);
@@ -615,6 +625,7 @@ const Emitter = struct {
                     .word_idx = patch_idx,
                     .target = .{ .thread = lhs },
                     .rd = 0,
+                    .site = e.ref_sites.at(e.func, i),
                 });
                 try emitStoreToLoc(e.allocator, e.code, dst, 0);
             },
@@ -1034,11 +1045,23 @@ pub fn compileFunction(
     const mode: CodegenMode = if (syscall_target == .linux) .native else syscall_target;
     // The shared optimizer also feeds cross-target and sandbox builds.
     // Materialize native-only instructions in worker-local storage.
+    var ref_sites = common.RefSites.init(source);
     var loops = if (mode == .native) try opt.lowerLoops(scratch, source) else null;
     defer if (loops) |*f| f.deinit(scratch);
+    if (loops != null and ref_sites.has_refs) {
+        var tagged = try ref_sites.tag(scratch, source);
+        defer tagged.deinit(scratch);
+        loops.?.deinit(scratch);
+        loops = null;
+        loops = (try opt.lowerLoops(scratch, &tagged)).?;
+        try ref_sites.extract(scratch, &loops.?);
+    }
     if (mode == .native) {
+        const pre_sel = if (loops) |*f| f else source;
+        const pre_sel_seq = try ref_sites.snapshot(scratch, pre_sel);
         try selection.testBits(scratch, source, &loops);
         if (cpu.sha3) try selection.maskedXor(scratch, source, &loops);
+        if (loops) |*l| try ref_sites.restoreOrder(scratch, pre_sel_seq, l);
     }
     const looped = if (loops) |*f| f else source;
     var homes = try vector_homes.lower(scratch, looped);
@@ -1058,6 +1081,8 @@ pub fn compileFunction(
                 h.* = parted;
             }
         }
+        const seq = try ref_sites.snapshot(scratch, looped);
+        try ref_sites.restoreOrder(scratch, seq, h);
     }
     const original = if (homes) |*h| h else looped;
     // Scalar locations cannot preserve vector lanes across spills or calls.
@@ -1067,19 +1092,40 @@ pub fn compileFunction(
     for (original.insts.items(.ty)) |ty| if (ty.isVector() or ty.convention() != .system) return error.UnsupportedOp;
     var lowered: ?Function = null;
     defer if (lowered) |*f| f.deinit(scratch);
+    const pre_arith_seq = try ref_sites.snapshot(scratch, original);
     if (mode == .native) try @import("../rotations.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../low_parts.zig").lower(scratch, original, &lowered);
     if (mode == .native) try @import("../carries.zig").lower(scratch, original, &lowered);
-    if (mode == .native) try opt.joined_branches.lower(scratch, original, &lowered);
+    if (lowered) |*l| try ref_sites.restoreOrder(scratch, pre_arith_seq, l);
+    if (mode == .native) {
+        const pre_join = if (lowered) |*f| f else original;
+        var joined: ?Function = null;
+        try opt.joined_branches.lower(scratch, pre_join, &joined);
+        if (joined != null) {
+            if (ref_sites.has_refs) {
+                var tagged = try ref_sites.tag(scratch, pre_join);
+                defer tagged.deinit(scratch);
+                joined.?.deinit(scratch);
+                joined = null;
+                try opt.joined_branches.lower(scratch, &tagged, &joined);
+                try ref_sites.extract(scratch, &joined.?);
+            }
+            if (lowered) |*old| old.deinit(scratch);
+            lowered = joined;
+        }
+    }
+    const pre_sel2_seq = try ref_sites.snapshot(scratch, if (lowered) |*f| f else original);
     if (mode == .native) try selection.gatherLoads(scratch, original, &lowered);
     var scalars: []emit.Scalar = if (mode == .native)
         try arithmetic.scalarize(scratch, original, &lowered, cpu.cssc)
     else
         &.{};
+    if (lowered) |*l| try ref_sites.restoreOrder(scratch, pre_sel2_seq, l);
     const whole = if (lowered) |*f| f else original;
     if (whole.insts.len == 0 or whole.blocks.items.len == 0) return 0;
     const split = try regalloc.Splits.run(scratch, whole, mode, callee_clobbers);
     const func = split.plan.func;
+    if (split.map.len != 0) try ref_sites.remapByMap(scratch, whole, func.insts.len, split.map);
     if (scalars.len != 0 and split.map.len != 0) {
         const moved = try scratch.alloc(emit.Scalar, split.plan.func.insts.len);
         @memset(moved, .ordinary);
@@ -1116,6 +1162,7 @@ pub fn compileFunction(
         .scratch = scratch,
         .patch_allocator = patch_allocator,
         .func = func,
+        .ref_sites = ref_sites,
         .mode = mode,
         .syscall_target = syscall_target,
         .cpu = cpu,
@@ -1131,6 +1178,7 @@ pub fn compileFunction(
             .allocator = allocator,
             .code = code,
             .func = func,
+            .ref_sites = ref_sites,
             .mode = mode,
             .locs = allocation.locs,
             .landings = &unwind.landings,

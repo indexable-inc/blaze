@@ -144,6 +144,8 @@ pub const Found = union(enum) {
     word: u64,
     /// Every lane of `of` by one number. `aux` is the operation with that number.
     turned: struct { of: Id, aux: u32 },
+    /// Two shifts by numbers in sequence: `aux` of `first` of `of`.
+    turned_twice: struct { of: Id, first: u32, aux: u32 },
     /// Another operation on two vectors.
     joined: struct { op: VectorOp, x: Id, y: Id },
 };
@@ -244,7 +246,7 @@ fn inverted(f: *const Facts, id: Id) ?Id {
     const as = shape(f.aux[id]) orelse return null;
     inline for (inverted_forms) |rule| {
         var m = Match{ .f = f, .width = as.width };
-        if (rule.lhs.node.head == as.head and m.pair(rule.lhs.node, f.lhs[id], f.rhs[id])) return m.x;
+        if (rule.lhs.node.head == as.head and m.pair(rule.lhs.node, null, f.lhs[id], f.rhs[id])) return m.x;
     }
     return null;
 }
@@ -264,7 +266,7 @@ const Match = struct {
         return slot.* == id;
     }
 
-    fn term(m: *Match, comptime t: text.Term, id: Id) bool {
+    fn term(m: *Match, comptime t: text.Term, comptime when: ?words.Term, id: Id) bool {
         switch (t) {
             .word, .width => comptime unreachable,
             .leaf => |leaf| switch (leaf) {
@@ -280,16 +282,18 @@ const Match = struct {
                 else => comptime unreachable,
             },
             .node => |node| {
-                if (comptime node.head == .not) return m.term(node.args[0], inverted(m.f, id) orelse return false);
+                if (comptime node.head == .not) {
+                    return m.term(node.args[0], when, inverted(m.f, id) orelse return false);
+                }
                 if (id >= m.f.ops.len or m.f.ops[id] != .v128) return false;
                 const aux = m.f.aux[id];
                 const as = shape(aux) orelse return false;
                 if (as.head != node.head) return false;
-                if (comptime !node.head.counts()) return m.pair(node, m.f.lhs[id], m.f.rhs[id]);
+                if (comptime !node.head.counts()) return m.pair(node, when, m.f.lhs[id], m.f.rhs[id]);
                 if (m.width != 0 and m.width != as.width) return false;
                 m.width = as.width;
                 m.know(node.args[1].leaf, .{ .value = VectorOp.turn(aux).?.by });
-                return m.term(node.args[0], m.f.lhs[id]);
+                return m.term(node.args[0], null, m.f.lhs[id]);
             },
         }
     }
@@ -298,16 +302,16 @@ const Match = struct {
         if (leaf == .A) m.a = k else m.b = k;
     }
 
-    fn pair(m: *Match, comptime node: anytype, x: Id, y: Id) bool {
+    fn pair(m: *Match, comptime node: anytype, comptime when: ?words.Term, x: Id, y: Id) bool {
         const start = m.*;
-        if (m.each(node, x, y)) return true;
+        if (m.each(node, null, x, y) and allowed(when, m.width, m.a.value, m.b.value)) return true;
         if (comptime !node.head.commutes()) return false;
         m.* = start;
-        return m.each(node, y, x);
+        return m.each(node, null, y, x) and allowed(when, m.width, m.a.value, m.b.value);
     }
 
-    fn each(m: *Match, comptime node: anytype, x: Id, y: Id) bool {
-        return m.term(node.args[0], x) and m.term(node.args[1], y);
+    fn each(m: *Match, comptime node: anytype, comptime when: ?words.Term, x: Id, y: Id) bool {
+        return m.term(node.args[0], when, x) and m.term(node.args[1], when, y);
     }
 
     fn result(m: *const Match, comptime t: text.Term) Found {
@@ -321,13 +325,24 @@ const Match = struct {
                 .ones => .ones,
                 else => comptime unreachable,
             },
-            .node => |node| .{ .turned = .{
-                .of = m.x,
-                .aux = (VectorOp.Turn{
+            .node => |node| blk: {
+                const aux = (VectorOp.Turn{
                     .width = m.width,
                     .by = @intCast(number(node.args[1].leaf, m.width, m.a.value, m.b.value)),
-                }).encode(node.head.operation()),
-            } },
+                }).encode(node.head.operation());
+                break :blk switch (node.args[0]) {
+                    .leaf => .{ .turned = .{ .of = m.x, .aux = aux } },
+                    .node => |inner| .{ .turned_twice = .{
+                        .of = m.x,
+                        .first = (VectorOp.Turn{
+                            .width = m.width,
+                            .by = @intCast(number(inner.args[1].leaf, m.width, m.a.value, m.b.value)),
+                        }).encode(inner.head.operation()),
+                        .aux = aux,
+                    } },
+                    .word, .width => comptime unreachable,
+                };
+            },
         };
     }
 };
@@ -359,8 +374,8 @@ fn first(f: *const Facts, head: Head, bits: u8, x: Id, y: union(enum) { id: Id, 
                 var m = Match{ .f = f, .width = bits };
                 const hit = if (comptime node.head.counts()) counted: {
                     m.know(node.args[1].leaf, .{ .value = y.count });
-                    break :counted m.term(node.args[0], x);
-                } else if (order == 0) m.each(node, x, y.id) else m.each(node, y.id, x);
+                    break :counted m.term(node.args[0], rule.when, x);
+                } else if (order == 0) m.each(node, null, x, y.id) else m.each(node, null, y.id, x);
                 if (hit and allowed(rule.when, m.width, m.a.value, m.b.value)) return m.result(rule.rhs);
             }
         }
@@ -666,6 +681,10 @@ test "a rewrite of vectors gives what the operation gives, and the question whet
                         next = .{ t.aux, t.of, t.of };
                         break :turned ssa.meaning.packet(t.aux, values[t.of], values[t.of]).?;
                     },
+                    .turned_twice => |tt| turned_twice: {
+                        const mid = ssa.meaning.packet(tt.first, values[tt.of], values[tt.of]).?;
+                        break :turned_twice ssa.meaning.packet(tt.aux, mid, mid).?;
+                    },
                 };
                 errdefer std.debug.print("{t} of {d} and {d} became {any}\n", .{ op, x, y, found });
                 try testing.expectEqual(want, got);
@@ -674,7 +693,9 @@ test "a rewrite of vectors gives what the operation gives, and the question whet
             s.encoded(next[0], next[1], next[2]);
         }
     }
-    for (std.enums.values(std.meta.Tag(Found))) |tag| try testing.expect(tag == .joined or seen.get(tag) > 100);
+    for (std.enums.values(std.meta.Tag(Found))) |tag| {
+        try testing.expect(tag == .joined or tag == .turned_twice or seen.get(tag) > 100);
+    }
 
     // Even lanes and odd ones, in either order, of the same two vectors.
     for ([_][3]VectorOp{
@@ -811,4 +832,63 @@ test "vector masks keep every possible bit after a lookup and interleave" {
     s.values[3] |= 1 << 63;
     try testing.expect(rewrite(&s.facts(), op, 10, 9) == null);
     try testing.expect(rewrite(&s.facts(), op, 9, 11) == null);
+}
+
+test "outer shifts drop dead shifted-in operands across or, xor, and left rotation" {
+    const x_val = [2]u64{ 0x8123_4567_89ab_cdef, 0x0f1e_2d3c_4b5a_6978 };
+    const y_val = [2]u64{ 0xfedc_ba98_7654_3210, 0x1122_3344_5566_7788 };
+    for ([_]u8{ 8, 16, 32, 64 }) |bits| {
+        const inner_drop = bits - 3;
+        const inner_keep = 2;
+        const outer_by = 4;
+        for ([_]VectorOp{ .vor128, .vxor128 }) |join| {
+            for ([_]VectorOp{ .vshri, .vshli }) |shift| {
+                for ([_]bool{ false, true }) |swapped| {
+                    var s: Sheet = .{};
+                    s.leaf();
+                    s.leaf();
+                    const drop_aux = (VectorOp.Turn{ .width = bits, .by = inner_drop }).encode(shift);
+                    const keep_aux = (VectorOp.Turn{ .width = bits, .by = inner_keep }).encode(shift);
+                    const outer_aux = (VectorOp.Turn{ .width = bits, .by = outer_by }).encode(shift);
+                    s.encoded(drop_aux, 1, 1);
+                    s.encoded(keep_aux, 0, 0);
+                    // One side drops completely while the other side stays.
+                    s.push(join, if (swapped) 2 else 3, if (swapped) 3 else 2);
+                    const found = rewrite(&s.facts(), outer_aux, 4, 4).?.turned;
+                    try testing.expectEqual(@as(Id, 3), found.of);
+                    try testing.expectEqual(outer_aux, found.aux);
+                    const d = ssa.meaning.packet(drop_aux, y_val, y_val).?;
+                    const k = ssa.meaning.packet(keep_aux, x_val, x_val).?;
+                    const j = ssa.meaning.packet(join.encode(), if (swapped) d else k, if (swapped) k else d).?;
+                    try testing.expectEqual(
+                        ssa.meaning.packet(outer_aux, j, j).?,
+                        ssa.meaning.packet(found.aux, k, k).?,
+                    );
+                }
+            }
+        }
+        // Shifting a left rotation right by B >= A drops the rotated-in low bits; B < A does not.
+        var s: Sheet = .{};
+        s.leaf();
+        const rot_by = bits / 4;
+        const rot_aux = (VectorOp.Turn{ .width = bits, .by = rot_by }).encode(.vroli);
+        s.encoded(rot_aux, 0, 0);
+        const eq_aux = (VectorOp.Turn{ .width = bits, .by = rot_by }).encode(.vshri);
+        const gt_aux = (VectorOp.Turn{ .width = bits, .by = rot_by + 1 }).encode(.vshri);
+        const lt_aux = (VectorOp.Turn{ .width = bits, .by = rot_by - 1 }).encode(.vshri);
+        const shl_aux = (VectorOp.Turn{ .width = bits, .by = rot_by }).encode(.vshli);
+        for ([_]u32{ eq_aux, gt_aux }) |outer_aux| {
+            const found = rewrite(&s.facts(), outer_aux, 1, 1).?.turned_twice;
+            try testing.expectEqual(@as(Id, 0), found.of);
+            try testing.expectEqual(shl_aux, found.first);
+            try testing.expectEqual(outer_aux, found.aux);
+            const rot = ssa.meaning.packet(rot_aux, x_val, x_val).?;
+            const mid = ssa.meaning.packet(found.first, x_val, x_val).?;
+            try testing.expectEqual(
+                ssa.meaning.packet(outer_aux, rot, rot).?,
+                ssa.meaning.packet(found.aux, mid, mid).?,
+            );
+        }
+        try testing.expectEqual(null, rewrite(&s.facts(), lt_aux, 1, 1));
+    }
 }

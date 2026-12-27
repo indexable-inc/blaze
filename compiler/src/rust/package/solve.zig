@@ -189,7 +189,8 @@ const Solver = struct {
                 break :blk i;
             };
             const p = s.nodes.items[id].p;
-            if (!eq(p.name, d.package) or (!eq(d.req, "*") and !req.matches(try sv.Version.parse(p.version)))) {
+            const name_ok = eq(p.name, d.package) or (p.alias != null and eq(p.alias.?, d.package));
+            if (!name_ok or (!eq(d.req, "*") and !req.matches(try sv.Version.parse(p.version)))) {
                 return error.PathVersionMismatch;
             }
             return s.domain(id, host);
@@ -310,11 +311,12 @@ const Solver = struct {
         for (s.in.roots) |root| {
             const id = try s.add(root, false, true, null, null);
             try s.locals.put(s.a, .{ .dir = root.dir }, id);
-            try s.request(
-                id,
-                if (opts.all_features) try @import("features.zig").every(s.a, root) else opts.features,
-                opts.default_features,
-            );
+            if (opts.all_features) {
+                try s.request(id, try @import("features.zig").every(s.a, root), opts.default_features);
+            }
+            if (!opts.all_features or opts.features.len != 0) {
+                try s.request(id, opts.features, opts.default_features);
+            }
         }
         var at: usize = 0;
         while (at < s.queue.items.len) : (at += 1) {

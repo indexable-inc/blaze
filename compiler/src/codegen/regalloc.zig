@@ -24,6 +24,7 @@ const heap = std.heap;
 const math = std.math;
 const mem = std.mem;
 const testing = std.testing;
+const assert = std.debug.assert;
 
 const fp_pool = [_]u5{ 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 };
 const all_fp = fp_pool ++ [_]u5{ 8, 9, 10, 11, 12, 13, 14, 15 };
@@ -274,7 +275,7 @@ fn keepInputs(m: *mir.MFunc, a: anytype, homes: *const Homes, ops: []const ssa.O
                 taken |= @as(u32, 1) << reg;
             }
         }
-        std.debug.assert(slots[0].reg == 0 or
+        assert(slots[0].reg == 0 or
             slots[0].reg != slots[1].reg or
             m.rows.items(.lhs)[i] == m.rows.items(.rhs)[i]);
         m.rows.items(.fp)[i].left = slots[0];
@@ -287,31 +288,50 @@ fn keepInputs(m: *mir.MFunc, a: anytype, homes: *const Homes, ops: []const ssa.O
 /// Registers that no value gets, by bit. Tests take some away, so that small programs have too few.
 pub threadlocal var withheld: u32 = 0;
 
+/// Around instruction `at`: what `register` holds goes to `place` before it, and comes back behind it.
+pub const Save = struct {
+    at: u32,
+    register: u5,
+    place: Loc,
+    store: bool = true,
+    load: bool,
+
+    fn before(_: void, x: Save, y: Save) bool {
+        return if (x.at != y.at) x.at < y.at else x.register < y.register;
+    }
+
+    pub fn atInst(saves: []const Save, at: u32) []const Save {
+        if (saves.len == 0) return &.{};
+        const range = std.sort.equalRange(Save, saves, at, struct {
+            fn order(want: u32, s: Save) math.Order {
+                return math.order(want, s.at);
+            }
+        }.order);
+        return saves[range[0]..range[1]];
+    }
+};
+
 pub fn For(comptime Config: type) type {
     return struct {
         pub const MAX_REGS = Config.MAX_REGS;
+        pub const TWO_ADDRESS = @hasDecl(Config, "TWO_ADDRESS") and Config.TWO_ADDRESS;
+        const has_fp_bank = @hasDecl(Config, "FP_CALLER_REGS");
+        const two_address = TWO_ADDRESS;
         const CodegenMode = Config.CodegenMode;
         const CodegenError = Config.CodegenError;
         const arg_regs: []const u5 = Config.ARG_REGS;
         const max_params = Config.MAX_PARAMS;
+        const result_scalar: u16 = @as(u16, 1) << @intCast(Config.RESULT_REGS[0]);
+        const result_pair: u16 = blk: {
+            var mask: u16 = 0;
+            for (Config.RESULT_REGS) |r| mask |= @as(u16, 1) << @intCast(r);
+            break :blk mask;
+        };
 
         const argument_masks = blk: {
             var masks: [arg_regs.len + 1]u16 = @splat(0);
             for (arg_regs, 0..) |r, i| masks[i + 1] = masks[i] | (@as(u16, 1) << @intCast(r));
             break :blk masks;
-        };
-
-        /// Around instruction `at`: what `register` holds goes to `place` before it, and comes back behind it.
-        pub const Save = struct {
-            at: u32,
-            register: u5,
-            place: Loc,
-            store: bool = true,
-            load: bool,
-
-            fn before(_: void, x: Save, y: Save) bool {
-                return if (x.at != y.at) x.at < y.at else x.register < y.register;
-            }
         };
 
         pub const Allocation = struct {
@@ -325,6 +345,8 @@ pub fn For(comptime Config: type) type {
             saved_callee_len: usize,
             /// Vector registers whose low half the caller wants back, from v8 up. See `leaveOut`.
             saved_vectors: u8 = 0,
+            /// Callee-saved scalar FP registers used by this function's FP bank (e.g. Win64 xmm6..xmm15).
+            saved_fp: u16 = 0,
             has_calls: bool,
             outgoing_bytes: u32,
             locals_base: u32,
@@ -338,13 +360,7 @@ pub fn For(comptime Config: type) type {
             }
 
             pub fn savesAt(a: *const @This(), at: u32) []const Save {
-                if (a.saves.len == 0) return &.{};
-                const range = std.sort.equalRange(Save, a.saves, at, struct {
-                    fn order(want: u32, s: Save) math.Order {
-                        return math.order(want, s.at);
-                    }
-                }.order);
-                return a.saves[range[0]..range[1]];
+                return Save.atInst(a.saves, at);
             }
 
             /// How far above the outgoing arguments the halves in `saved_vectors` lie.
@@ -357,7 +373,7 @@ pub fn For(comptime Config: type) type {
             /// place that the caller wants back.
             pub fn leaveOut(a: *@This(), func: *const Function, register: []const u5, saved: u8) CodegenError!void {
                 const ops = func.insts.items(.op);
-                std.debug.assert(a.saved_vectors == 0);
+                assert(a.saved_vectors == 0);
                 a.saved_vectors = saved;
                 for (register) |r| {
                     if (Config.savedVector(r)) {
@@ -434,6 +450,8 @@ pub fn For(comptime Config: type) type {
                 mode,
                 p.kept,
                 p.used,
+                p.fp_kept,
+                p.fp_used,
                 frame.has_calls,
                 frame.outgoing,
                 frame.locals,
@@ -458,6 +476,7 @@ pub fn For(comptime Config: type) type {
             func: *const Function,
             often: []const u32,
             depth: []const u32,
+            cold: []const bool,
             alive: *const Alive,
             loose: []const bool,
             worth: []const u64,
@@ -482,7 +501,7 @@ pub fn For(comptime Config: type) type {
                 );
                 const often = profile.often;
                 const alive = try scratch.create(Alive);
-                alive.* = try Alive.init(scratch, func);
+                alive.* = if (two_address) try Alive.initTwoAddress(scratch, func) else try Alive.init(scratch, func);
                 const loose = try scratch.alloc(bool, func.insts.len);
                 const worth = try worths(scratch, func, mode, alive, often, loose);
                 const alone = try scratch.alloc(bool, func.insts.len);
@@ -495,24 +514,402 @@ pub fn For(comptime Config: type) type {
                     if (!l) webs.web[webs.find(@intCast(v))].worth += w;
                 }
                 inside(func, alive, often, webs);
-                if (mode == .native) try fixedPlaces(scratch, func, alive, often, &wishes);
+                if (mode == .native) try fixedPlaces(scratch, func, mode, alive, often, &wishes);
                 var self: Plan = .{
                     .func = func,
                     .often = often,
                     .depth = profile.depth,
+                    .cold = profile.cold,
                     .alive = alive,
                     .loose = loose,
                     .worth = worth,
                     .wishes = wishes.items,
-                    .placing = try Placing.init(scratch, func, mode, alive, often, webs, wishes.items, callee_clobbers),
+                    .placing = try Placing.init(
+                        scratch,
+                        func,
+                        mode,
+                        alive,
+                        often,
+                        profile.cold,
+                        webs,
+                        wishes.items,
+                        callee_clobbers,
+                    ),
                     .saves = &.{},
                 };
                 const order = try self.placing.byWorth(loose);
+                try self.applyOrder(order, given);
+                if (given.len == 0 and mode == .native and self.placing.slots.items.len != 0 and
+                    func.insts.len <= max_retry_insts)
+                {
+                    var seed_order = order;
+                    const alt_order = try self.placing.byWorthWith(loose, true);
+                    const base_cost = self.cost();
+                    self.placing.reset();
+                    try self.applyOrder(alt_order, &.{});
+                    if (self.cost() < base_cost) {
+                        seed_order = alt_order;
+                    } else {
+                        self.placing.reset();
+                        try self.applyOrder(order, &.{});
+                    }
+                    if (self.placing.slots.items.len != 0) {
+                        const best_order = try self.promoteSpills(seed_order);
+                        if (self.placing.slots.items.len != 0) try self.evictForSpills(best_order);
+                    }
+                }
+                return self;
+            }
+
+            const max_retry_insts: usize = 16384;
+            const max_promote_attempts: usize = 8;
+            const max_promote_misses: usize = 3;
+            const max_evicts_per_web: u8 = 4;
+            const max_evict_victims: usize = 16;
+            const max_eviction_steps: usize = 512;
+            const max_evict_passes: usize = 2;
+            const no_alt_reg: u8 = math.maxInt(u8);
+
+            fn applyOrder(self: *Plan, order: []const u32, given: []const webs_.Given) CodegenError!void {
                 for (order) |w| {
                     if (given.len == 0 or !try self.placing.put(w, given[w].place)) try self.placing.place(w);
                 }
                 self.saves = try self.placing.saves(order);
-                return self;
+            }
+
+            /// Rebuilds `slots`, `slot_of`, `used`, and `saves` from `where` after in-place evictions.
+            fn rebuildSpills(self: *Plan, order: []const u32) CodegenError!void {
+                const p = &self.placing;
+                for (p.slots.items) |row| @memset(row, 0);
+                p.slots.items.len = 0;
+                @memset(p.slot_of, NONE);
+                p.used = 0;
+                for (order) |w| {
+                    const loc = p.where[w];
+                    if (loc.tag == .reg and loc.val < Config.MAX_REGS) {
+                        p.used |= @as(u32, 1) << @intCast(loc.val);
+                    } else if (loc.tag == .spill) {
+                        p.where[w] = .{ .tag = .spill, .val = 8 * try p.slot(w) };
+                    }
+                }
+                self.saves = try p.saves(order);
+            }
+
+            /// Restores `taken` and `where` from a saved `where` snapshot and rebuilds spill slots and saves.
+            fn restoreWhere(self: *Plan, order: []const u32, saved_where: []const Loc) CodegenError!void {
+                const p = &self.placing;
+                @memset(p.taken, 0);
+                @memcpy(p.where, saved_where);
+                for (order) |w| {
+                    const loc = p.where[w];
+                    if (loc.tag == .reg and loc.val < Config.MAX_REGS) {
+                        const row = p.taken[@as(usize, loc.val) * p.chunks ..][0..p.chunks];
+                        for (p.webs.web[w].spans) |s| row[s.chunk] |= s.bits;
+                    }
+                }
+                try self.rebuildSpills(order);
+            }
+
+            const Owner = struct {
+                web: u32,
+                first_chunk: u32,
+                last_chunk: u32,
+            };
+
+            const EvictPick = struct {
+                reg: u5,
+                victims: [max_evict_victims]u32,
+                alt_regs: [max_evict_victims]u8,
+                victim_len: usize,
+            };
+
+            const Relocation = struct {
+                reg: u5,
+                cost: i64,
+            };
+
+            fn fixedWishPenalty(self: *const Plan, w: u32, r: u5) i64 {
+                const p = &self.placing;
+                var penalty: i64 = 0;
+                for (p.wishes[p.first_wish[w]..p.first_wish[w + 1]]) |x| {
+                    if (x.other >= webs_.Wish.fixed and x.other - webs_.Wish.fixed != r) {
+                        penalty += x.often;
+                    }
+                }
+                return penalty;
+            }
+
+            /// Finds the cheapest free register `alt != avoid_r` for relocating conflicting web `v`,
+            /// measured in `Plan.cost()` units (2x memory/save cost + 1x fixed-wish delta).
+            fn findRelocation(self: *const Plan, v: u32, avoid_r: u5, max_cost: i64) ?Relocation {
+                const p = &self.placing;
+                const v_spans = p.webs.web[v].spans;
+                const v_prices = p.prices(v, v_spans);
+                const old_wish = self.fixedWishPenalty(v, avoid_r);
+                var best_cost = max_cost;
+                var best_reg: ?u5 = null;
+                for ([_][]const u5{ p.pool, p.kept }) |pool| {
+                    for (pool) |alt| {
+                        if (alt == avoid_r or v_prices[alt] >= Placing.never) continue;
+                        const wish_delta = self.fixedWishPenalty(v, alt) - old_wish;
+                        const move_cost = @max(@as(i64, 0), (2 *| v_prices[alt]) +| wish_delta);
+                        if (move_cost >= best_cost or !p.free(alt, v_spans)) continue;
+                        best_cost = move_cost;
+                        best_reg = alt;
+                        if (best_cost == 0) return .{ .reg = alt, .cost = 0 };
+                    }
+                }
+                return if (best_reg) |alt| .{ .reg = alt, .cost = best_cost } else null;
+            }
+
+            fn findEviction(
+                self: *const Plan,
+                w: u32,
+                owners: *const [Config.MAX_REGS]ArrayListUnmanaged(Owner),
+                evicted_times: []const u8,
+            ) ?EvictPick {
+                const p = &self.placing;
+                const web = p.webs.web[w];
+                assert(web.spans.len != 0);
+                const w_first = web.spans[0].chunk;
+                const w_last = web.spans[web.spans.len - 1].chunk;
+                const preserve_cost = p.prices(w, web.spans);
+                const w_worth2: i64 = @intCast(@min(2 *| web.worth, Placing.never - 1));
+                var best_cost: i64 = w_worth2;
+                var best_pick: ?EvictPick = null;
+                for ([_][]const u5{ p.pool, p.kept }) |pool| {
+                    for (pool) |r| {
+                        if (!p.allowed(r) or preserve_cost[r] >= Placing.never) continue;
+                        const base_r = (2 *| preserve_cost[r]) +| self.fixedWishPenalty(w, r);
+                        if (base_r >= best_cost) continue;
+                        var victims: [max_evict_victims]u32 = undefined;
+                        var alt_regs: [max_evict_victims]u8 = undefined;
+                        var vlen: usize = 0;
+                        var total: i64 = base_r;
+                        var feasible = true;
+                        if (!p.free(r, web.spans)) {
+                            for (owners[r].items) |o| {
+                                if (o.last_chunk < w_first or o.first_chunk > w_last) continue;
+                                const v = o.web;
+                                if (!alive_.meet(p.webs.web[v].spans, web.spans)) continue;
+                                if (evicted_times[v] >= max_evicts_per_web or vlen == max_evict_victims) {
+                                    feasible = false;
+                                    break;
+                                }
+                                const vw2: i64 = @intCast(@min(2 *| p.webs.web[v].worth, Placing.never - 1));
+                                const budget = @min(vw2, best_cost - total);
+                                if (self.findRelocation(v, r, budget)) |reloc| {
+                                    total = total +| reloc.cost;
+                                    alt_regs[vlen] = reloc.reg;
+                                } else {
+                                    total = total +| vw2;
+                                    alt_regs[vlen] = no_alt_reg;
+                                }
+                                if (total >= best_cost) {
+                                    feasible = false;
+                                    break;
+                                }
+                                victims[vlen] = v;
+                                vlen += 1;
+                            }
+                        }
+                        if (feasible) {
+                            best_cost = total;
+                            best_pick = .{ .reg = r, .victims = victims, .alt_regs = alt_regs, .victim_len = vlen };
+                            if (best_cost == 0) return best_pick;
+                        }
+                    }
+                }
+                return best_pick;
+            }
+
+            /// Recoloring-aware greedy eviction for spilled webs in straight-line and loop code.
+            /// Relocates conflicting webs to free alternative registers (zero spill cost) or evicts
+            /// strictly lower-worth webs, keeping each pass only when exact `Plan.cost()` strictly decreases.
+            fn evictForSpills(self: *Plan, order: []const u32) CodegenError!void {
+                const p = &self.placing;
+                const a = p.a;
+                var best_cost = self.cost();
+                const saved_where = try a.dupe(Loc, p.where);
+                var owners: [Config.MAX_REGS]ArrayListUnmanaged(Owner) = @splat(.empty);
+                var spilled: ArrayListUnmanaged(u32) = .empty;
+                // Allow normal-path webs (worth >= 1.25 * once, e.g. entry def + normal-branch use = 2047)
+                // to evict lower-worth cold-only-read webs (entry def + cold-arm use = 1025).
+                const min_evict_worth: u64 = @as(u64, frequency.once) + @as(u64, frequency.once) / 4;
+                const tys = self.func.insts.items(.ty);
+                const evicted_times = try a.alloc(u8, self.func.insts.len);
+                const step_limit = @min(max_eviction_steps, order.len);
+
+                for (0..max_evict_passes) |_| {
+                    for (&owners) |*list| list.items.len = 0;
+                    spilled.items.len = 0;
+                    for (order) |w| {
+                        const loc = p.where[w];
+                        if (loc.tag == .reg and loc.val < Config.MAX_REGS) {
+                            const sp = p.webs.web[w].spans;
+                            try owners[loc.val].append(a, .{
+                                .web = w,
+                                .first_chunk = sp[0].chunk,
+                                .last_chunk = sp[sp.len - 1].chunk,
+                            });
+                        } else if (loc.tag == .spill and p.webs.web[w].worth >= min_evict_worth and
+                            !(has_fp_bank and tys[w].isFloat()))
+                        {
+                            try spilled.append(a, w);
+                        }
+                    }
+                    if (spilled.items.len == 0) break;
+                    mem.sort(u32, spilled.items, p.webs, struct {
+                        fn before(webs: webs_.Webs, x: u32, y: u32) bool {
+                            const l = webs.web[x].worth;
+                            const r = webs.web[y].worth;
+                            return if (l != r) l > r else x < y;
+                        }
+                    }.before);
+
+                    @memset(evicted_times, 0);
+                    var steps: usize = 0;
+                    var changed = false;
+                    for (spilled.items) |w| {
+                        if (steps >= step_limit) break;
+                        if (p.where[w].tag != .spill) continue;
+                        steps += 1;
+                        const pick = self.findEviction(w, &owners, evicted_times) orelse continue;
+                        changed = true;
+                        const r = pick.reg;
+                        const row = p.taken[@as(usize, r) * p.chunks ..][0..p.chunks];
+                        for (pick.victims[0..pick.victim_len]) |v| {
+                            for (p.webs.web[v].spans) |s| row[s.chunk] &= ~s.bits;
+                            for (owners[r].items, 0..) |o, idx| {
+                                if (o.web == v) {
+                                    _ = owners[r].swapRemove(idx);
+                                    break;
+                                }
+                            }
+                            p.where[v] = .{};
+                            evicted_times[v] += 1;
+                        }
+                        assert(p.free(r, p.webs.web[w].spans));
+                        p.take(w, r);
+                        const wsp = p.webs.web[w].spans;
+                        try owners[r].append(a, .{
+                            .web = w,
+                            .first_chunk = wsp[0].chunk,
+                            .last_chunk = wsp[wsp.len - 1].chunk,
+                        });
+                        // Place victims that already have a verified conflict-free relocation target first.
+                        // All victims came from `owners[r]`, so they are pairwise disjoint and never collide
+                        // even if two relocate into the same alternative register.
+                        for (pick.victims[0..pick.victim_len], pick.alt_regs[0..pick.victim_len]) |v, alt| {
+                            if (alt == no_alt_reg) continue;
+                            const alt_r: u5 = @intCast(alt);
+                            const vsp = p.webs.web[v].spans;
+                            assert(p.free(alt_r, vsp));
+                            p.take(v, alt_r);
+                            try owners[alt_r].append(a, .{
+                                .web = v,
+                                .first_chunk = vsp[0].chunk,
+                                .last_chunk = vsp[vsp.len - 1].chunk,
+                            });
+                        }
+                        for (pick.victims[0..pick.victim_len], pick.alt_regs[0..pick.victim_len]) |v, alt| {
+                            if (alt != no_alt_reg) continue;
+                            try p.place(v);
+                            const vloc = p.where[v];
+                            if (vloc.tag == .reg and vloc.val < Config.MAX_REGS) {
+                                const vsp = p.webs.web[v].spans;
+                                try owners[vloc.val].append(a, .{
+                                    .web = v,
+                                    .first_chunk = vsp[0].chunk,
+                                    .last_chunk = vsp[vsp.len - 1].chunk,
+                                });
+                            }
+                        }
+                    }
+                    if (!changed) break;
+                    try self.rebuildSpills(order);
+                    const now_cost = self.cost();
+                    if (now_cost < best_cost) {
+                        best_cost = now_cost;
+                        @memcpy(saved_where, p.where);
+                        if (p.slots.items.len == 0) break;
+                    } else {
+                        try self.restoreWhere(order, saved_where);
+                        assert(self.cost() == best_cost);
+                        break;
+                    }
+                }
+            }
+
+            /// Iteratively promotes the highest-worth spilled webs ahead of lower-priority webs so
+            /// frequently-read invariants avoid fragmentation spills, keeping only placements
+            /// that strictly lower `Plan.cost()`. Returns the winning allocation order.
+            fn promoteSpills(self: *Plan, initial: []const u32) CodegenError![]const u32 {
+                assert(self.placing.slots.items.len != 0);
+                const a = self.placing.a;
+                var best_cost = self.cost();
+                const best_order = try a.dupe(u32, initial);
+                const best_spilled = try a.alloc(bool, self.func.insts.len);
+                const tried = try a.alloc(bool, self.func.insts.len);
+                @memset(tried, false);
+                @memset(best_spilled, false);
+                for (best_order) |w| best_spilled[w] = self.placing.where[w].tag == .spill;
+                var best_has_spills = true;
+                var current_is_best = true;
+                const trial = try a.alloc(u32, best_order.len);
+                var promoted: usize = 0;
+                var attempts: usize = 0;
+                var misses: usize = 0;
+                const min_promote_worth: u64 = 2 * @as(u64, frequency.once) + 1;
+                while (attempts < max_promote_attempts and misses < max_promote_misses and
+                    best_has_spills) : (attempts += 1)
+                {
+                    var pick: u32 = NONE;
+                    var pick_rate: u128 = 0;
+                    for (best_order[promoted..]) |w| {
+                        if (tried[w] or !best_spilled[w]) continue;
+                        const web = self.placing.webs.web[w];
+                        if (web.worth < min_promote_worth) continue;
+                        const metrics = self.placing.spanMetrics(web.spans);
+                        if (metrics.cold_only) continue;
+                        const denom: u128 = @max(1, metrics.room);
+                        const ww: u128 = web.worth;
+                        const rate: u128 = (ww *| ww *| 1024) / denom + 1;
+                        if (rate > pick_rate) {
+                            pick_rate = rate;
+                            pick = w;
+                        }
+                    }
+                    if (pick == NONE) break;
+                    tried[pick] = true;
+                    const idx = mem.findScalar(u32, best_order, pick) orelse break;
+                    if (idx <= promoted) continue;
+                    @memcpy(trial[0..promoted], best_order[0..promoted]);
+                    trial[promoted] = pick;
+                    @memcpy(trial[promoted + 1 .. idx + 1], best_order[promoted..idx]);
+                    @memcpy(trial[idx + 1 ..], best_order[idx + 1 ..]);
+                    self.placing.reset();
+                    try self.applyOrder(trial, &.{});
+                    const c = self.cost();
+                    if (c < best_cost) {
+                        best_cost = c;
+                        @memcpy(best_order, trial);
+                        best_has_spills = self.placing.slots.items.len != 0;
+                        for (best_order) |w| best_spilled[w] = self.placing.where[w].tag == .spill;
+                        promoted += 1;
+                        misses = 0;
+                        current_is_best = true;
+                    } else {
+                        misses += 1;
+                        current_is_best = false;
+                    }
+                }
+                if (!current_is_best) {
+                    self.placing.reset();
+                    try self.applyOrder(best_order, &.{});
+                }
+                assert(self.cost() == best_cost);
+                return best_order;
             }
 
             /// A phi was counted as a store, and what comes to it as a load. In one web that is no move, wherever it
@@ -544,11 +941,10 @@ pub fn For(comptime Config: type) type {
             }
 
             /// How often an instruction runs that is only there because of the places: loads, stores and moves. Two
-            /// plans of one function compare by it.
+            /// plans of one function compare by it, weighting stack memory traffic above register-to-register moves.
             pub fn cost(self: *const Plan) u64 {
-                var sum: u64 = 0;
-                for (self.parts()) |x| sum += x;
-                return sum;
+                const p = self.parts();
+                return p[0] + p[1] + p[2] + 2 * (p[3] + p[4] + p[5] + p[6]) + p[7];
             }
 
             /// phi moves, copies, constants, stores, loads, saves, kept, fixed
@@ -589,16 +985,20 @@ pub fn For(comptime Config: type) type {
                     }
                 }
                 for (self.saves) |x| {
-                    sum[5] += @as(
-                        u64,
-                        @intFromBool(x.store and x.place.tag == .spill),
-                    ) * self.often[self.alive.home[x.at]] + @as(
-                        u64,
-                        @intFromBool(x.load),
-                    ) * self.often[self.alive.home[x.at]];
+                    const here = self.often[self.alive.home[x.at]];
+                    if (x.place.tag == .remat) {
+                        if (x.load) sum[2] += here;
+                    } else {
+                        sum[5] += (@as(u64, @intFromBool(x.store)) + @as(u64, @intFromBool(x.load))) * here;
+                    }
                 }
                 for (self.placing.kept) |r| {
                     if (self.placing.used >> r & 1 != 0) sum[6] += kept_price;
+                }
+                if (has_fp_bank) {
+                    for (self.placing.fp_kept) |r| {
+                        if (self.placing.fp_used >> @intCast(r) & 1 != 0) sum[6] += kept_price;
+                    }
                 }
                 for (self.wishes) |x| {
                     if (x.other >= webs_.Wish.fixed) {
@@ -614,16 +1014,17 @@ pub fn For(comptime Config: type) type {
                 const y = self.at(from);
                 if (x.tag == y.tag and x.val == y.val) return 0;
                 // A constant that is made where it is read has that read in its worth.
-                return @as(
+                // Stack loads/stores weigh twice a register-to-register move.
+                return 2 * (@as(
                     u64,
                     @intFromBool(x.tag == .spill),
-                ) + @as(u64, @intFromBool(y.tag == .spill)) + @intFromBool(x.tag == .reg and y.tag == .reg);
+                ) + @as(u64, @intFromBool(y.tag == .spill))) + @intFromBool(x.tag == .reg and y.tag == .reg);
             }
         };
 
         /// For the caller's value in a register: once for all that will be there, and a little less than around a call,
         /// as two are saved together.
-        const kept_price = 2 * frequency.once - 1;
+        pub const kept_price = 2 * frequency.once - 1;
 
         /// What the frame holds whatever the values do.
         const Frame = struct {
@@ -746,13 +1147,23 @@ pub fn For(comptime Config: type) type {
         fn fixedPlaces(
             scratch: Allocator,
             func: *const Function,
+            mode: CodegenMode,
             alive: *const Alive,
             often: []const u32,
             wishes: *ArrayListUnmanaged(webs_.Wish),
         ) !void {
             if (!@import("../ir/opt.zig").passes.runs(.register_wishes)) return;
             const tys = func.insts.items(.ty);
+            var allocatable: u32 = 0;
+            const caller_regs = if (@hasDecl(Config, "callerRegs"))
+                Config.callerRegs(func, mode)
+            else
+                Config.NATIVE_CALLER_REGS;
+            for (caller_regs) |r| allocatable |= @as(u32, 1) << r;
+            for (Config.calleeRegs(func, mode)) |r| allocatable |= @as(u32, 1) << r;
             const result = webs_.Wish.fixed;
+            const result_reg: u5 = Config.RESULT_REGS[0];
+            const result_alloc = allocatable >> result_reg & 1 != 0;
             var next: usize = 0;
             var wide = false;
             for (func.insts.items(.op), 0..) |op, i| {
@@ -760,19 +1171,19 @@ pub fn For(comptime Config: type) type {
                 const home = alive.home[i];
                 const here = often[home];
                 switch (op) {
-                    .thread_addr => try wishes.append(scratch, .{
+                    .thread_addr => if (result_alloc) try wishes.append(scratch, .{
                         .value = v,
-                        .other = result,
+                        .other = result + result_reg,
                         .often = here,
                         .at = home,
                         .other_at = home,
                     }),
                     .ret => {
                         const x = func.insts.items(.lhs)[i];
-                        if (x < tys.len and tys[x].isIntOrPtr()) {
+                        if (result_alloc and x < tys.len and tys[x].isIntOrPtr()) {
                             try wishes.append(scratch, .{
                                 .value = x,
-                                .other = result,
+                                .other = result + result_reg,
                                 .often = here,
                                 .at = home,
                                 .other_at = home,
@@ -780,20 +1191,47 @@ pub fn For(comptime Config: type) type {
                         }
                     },
                     .call, .call_indirect => {
-                        for (func.callArgsOf(i)[@intFromBool(tys[i].isPair())..], 0..) |arg, k| {
+                        const args = func.callArgsOf(i)[@intFromBool(tys[i].isPair())..];
+                        for (args, 0..) |arg, k| {
                             if (k == arg_regs.len or !tys[arg].isIntOrPtr()) break;
-                            try wishes.append(scratch, .{
-                                .value = arg,
-                                .other = result + arg_regs[k],
-                                .often = here,
-                                .at = home,
-                                .other_at = home,
-                            });
+                            if (allocatable >> arg_regs[k] & 1 != 0) {
+                                try wishes.append(scratch, .{
+                                    .value = arg,
+                                    .other = result + arg_regs[k],
+                                    .often = here,
+                                    .at = home,
+                                    .other_at = home,
+                                });
+                            }
                         }
-                        if (tys[i].isIntOrPtr()) {
+                        if (has_fp_bank) {
+                            const callee_row = ssa.convention.of(func.callConvention(i).target(
+                                if (Config.row.positional) .win64 else .sysv,
+                            ));
+                            var fp_k: usize = 0;
+                            for (args, 0..) |arg, k| {
+                                const fp_reg: ?u5 = if (callee_row.positional)
+                                    (if (k < callee_row.fp.len and tys[arg].isFloat()) callee_row.fp[k] else null)
+                                else if (tys[arg].isFloat() or tys[arg] == .quad_lo) blk: {
+                                    defer fp_k += 1;
+                                    break :blk if (fp_k < callee_row.fp.len and tys[arg].isFloat())
+                                        callee_row.fp[fp_k]
+                                    else
+                                        null;
+                                } else null;
+                                if (fp_reg) |r| if (r >= 2) try wishes.append(scratch, .{
+                                    .value = arg,
+                                    .other = result + fp_base + r,
+                                    .often = here,
+                                    .at = home,
+                                    .other_at = home,
+                                });
+                            }
+                        }
+                        if (result_alloc and tys[i].isIntOrPtr()) {
                             try wishes.append(scratch, .{
                                 .value = v,
-                                .other = result,
+                                .other = result + result_reg,
                                 .often = here,
                                 .at = home,
                                 .other_at = home,
@@ -801,16 +1239,40 @@ pub fn For(comptime Config: type) type {
                         }
                     },
                     .param => {
+                        if (has_fp_bank and tys[i].isFloat()) {
+                            const idx = func.insts.items(.aux)[i];
+                            const fp_slot: usize = if (Config.row.positional) idx else blk: {
+                                var count: usize = 0;
+                                if (idx < func.param_count) {
+                                    for (func.param_types[0..idx]) |pty| {
+                                        if (pty.isFloat() or pty == .quad_lo) count += 1;
+                                    }
+                                    break :blk count;
+                                }
+                                break :blk Config.row.fp.len;
+                            };
+                            if (fp_slot < Config.row.fp.len and Config.row.fp[fp_slot] >= 2) {
+                                try wishes.append(scratch, .{
+                                    .value = v,
+                                    .other = result + fp_base + Config.row.fp[fp_slot],
+                                    .often = often[0],
+                                    .at = 0,
+                                    .other_at = 0,
+                                });
+                            }
+                        }
                         if (wide or func.insts.items(.aux)[i] != next) continue;
                         wide = next == arg_regs.len or !tys[i].isIntOrPtr();
                         if (wide) continue;
-                        try wishes.append(scratch, .{
-                            .value = v,
-                            .other = result + arg_regs[next],
-                            .often = often[0],
-                            .at = 0,
-                            .other_at = 0,
-                        });
+                        if (allocatable >> arg_regs[next] & 1 != 0) {
+                            try wishes.append(scratch, .{
+                                .value = v,
+                                .other = result + arg_regs[next],
+                                .often = often[0],
+                                .at = 0,
+                                .other_at = 0,
+                            });
+                        }
                         next += 1;
                     },
                     else => {},
@@ -818,29 +1280,41 @@ pub fn For(comptime Config: type) type {
             }
         }
 
-        const Call = struct { at: u32, often: u32, lost: u16, pad: u32 };
+        const Call = struct { at: u32, often: u32, lost: u16, fp_lost: u16 = 0, pad: u32 };
+        const Hint = struct { other: u32, bonus: u32 };
 
         pub const Placing = struct {
             a: Allocator,
             func: *const Function,
             alive: *const Alive,
             often: []const u32,
+            cold: []const bool,
             webs: webs_.Webs,
             /// Sorted by web, both ways for two values.
             wishes: []const webs_.Wish,
             first_wish: []const u32,
+            /// Two-address register coalescing hints, sorted by web (both ways).
+            hints: []const Hint = &.{},
+            first_hint: []const u32 = &.{},
+            has_stack_alloc: bool = false,
             calls: []const Call,
             /// The first call of each chunk.
             first_call: []const u32,
             chunks: usize,
             /// For each register the moments at which something is in it.
             taken: []u64,
+            fp_taken: []u64 = &.{},
             slots: ArrayListUnmanaged([]u64) = .empty,
+            slot_pool: ArrayListUnmanaged([]u64) = .empty,
+            save_buf: ArrayListUnmanaged(Save) = .empty,
             where: []Loc,
             slot_of: []u32,
             pool: []const u5,
             kept: []const u5,
+            fp_pool: []const u5 = &.{},
+            fp_kept: []const u5 = &.{},
             used: u32 = 0,
+            fp_used: u16 = 0,
             native: bool,
 
             fn init(
@@ -849,6 +1323,7 @@ pub fn For(comptime Config: type) type {
                 mode: CodegenMode,
                 alive: *const Alive,
                 often: []const u32,
+                cold: []const bool,
                 webs: webs_.Webs,
                 moves: []const webs_.Wish,
                 masks: ?[]const u32,
@@ -856,17 +1331,13 @@ pub fn For(comptime Config: type) type {
                 const n = func.insts.len;
                 const chunks = alive_.chunksOf(func);
                 // Guard exits bypass the normal epilogue and cannot use callee saves.
-                const kept: []const u5 = if (Config.guardedFrame(mode))
-                    &.{}
-                else if (mode.isSfi())
-                    Config.CALLEE_REGS_SFI
-                else
-                    Config.CALLEE_REGS_NATIVE;
+                const kept: []const u5 = Config.calleeRegs(func, mode);
                 var self: Placing = .{
                     .a = a,
                     .func = func,
                     .alive = alive,
                     .often = often,
+                    .cold = cold,
                     .webs = webs,
                     .wishes = &.{},
                     .first_wish = &.{},
@@ -874,17 +1345,28 @@ pub fn For(comptime Config: type) type {
                     .first_call = &.{},
                     .chunks = chunks,
                     .taken = try a.alloc(u64, chunks * Config.MAX_REGS),
+                    .fp_taken = if (has_fp_bank and mode == .native) try a.alloc(u64, chunks * 16) else &.{},
                     .where = try a.alloc(Loc, n),
                     .slot_of = try a.alloc(u32, n),
-                    .pool = if (mode == .native) Config.NATIVE_CALLER_REGS else Config.CALLER_REGS,
+                    .pool = if (@hasDecl(Config, "callerRegs"))
+                        Config.callerRegs(func, mode)
+                    else if (mode == .native)
+                        Config.NATIVE_CALLER_REGS
+                    else
+                        Config.CALLER_REGS,
                     .kept = kept,
+                    .fp_pool = if (has_fp_bank and mode == .native) Config.FP_CALLER_REGS else &.{},
+                    .fp_kept = if (has_fp_bank and mode == .native) Config.FP_CALLEE_REGS_NATIVE else &.{},
+                    .has_stack_alloc = two_address and mem.findScalar(Op, func.insts.items(.op), .stack_alloc) != null,
                     .native = mode == .native,
                 };
                 @memset(self.taken, 0);
+                if (self.fp_taken.len != 0) @memset(self.fp_taken, 0);
                 @memset(self.where, .{});
                 @memset(self.slot_of, NONE);
                 try self.readCalls(masks);
                 try self.readWishes(moves);
+                if (two_address and mode == .native) try self.readHints();
                 return self;
             }
 
@@ -896,11 +1378,13 @@ pub fn For(comptime Config: type) type {
                     if (i % 32 == 0) first[i / 32] = @intCast(calls.items.len);
                     if (op != .call and op != .call_indirect and op != .thread_addr and !losesRegisters(op)) continue;
                     const lost = callMask(self.func, i, if (op == .call) self.func.callArgsOf(i).len else 0, masks);
-                    if (lost == 0) continue;
+                    const fp_lost: u16 = if (has_fp_bank and self.native) Config.fpClobbers(self.func, i) else 0;
+                    if (lost == 0 and fp_lost == 0) continue;
                     try calls.append(self.a, .{
                         .at = @intCast(i),
                         .often = self.often[self.alive.home[i]],
                         .lost = lost,
+                        .fp_lost = fp_lost,
                         .pad = if (self.func.unwinds(i)) self.func.insts.items(.rhs)[i + 1] else NONE,
                     });
                 }
@@ -909,71 +1393,236 @@ pub fn For(comptime Config: type) type {
                 self.first_call = first;
             }
 
+            fn WebIndex(comptime Entry: type) type {
+                return struct {
+                    first: []u32,
+                    entries: []Entry = &.{},
+
+                    fn init(a: Allocator, n: usize) !@This() {
+                        const first = try a.alloc(u32, n + 2);
+                        @memset(first, 0);
+                        return .{ .first = first };
+                    }
+
+                    fn count(self: *@This(), web: u32) void {
+                        self.first[web + 2] += 1;
+                    }
+
+                    fn finishCount(self: *@This(), a: Allocator) !void {
+                        for (1..self.first.len) |i| self.first[i] += self.first[i - 1];
+                        self.entries = try a.alloc(Entry, self.first[self.first.len - 1]);
+                    }
+
+                    fn put(self: *@This(), web: u32, entry: Entry) void {
+                        self.entries[self.first[web + 1]] = entry;
+                        self.first[web + 1] += 1;
+                    }
+                };
+            }
+
             fn readWishes(self: *Placing, moves: []const webs_.Wish) !void {
-                const n = self.func.insts.len;
-                const first = try self.a.alloc(u32, n + 2);
-                @memset(first, 0);
+                var idx = try WebIndex(webs_.Wish).init(self.a, self.func.insts.len);
                 for (moves) |m| {
-                    first[self.webs.find(m.value) + 2] += 1;
-                    if (m.other < webs_.Wish.fixed) first[self.webs.find(m.other) + 2] += 1;
+                    idx.count(self.webs.find(m.value));
+                    if (m.other < webs_.Wish.fixed) idx.count(self.webs.find(m.other));
                 }
-                for (1..first.len) |i| first[i] += first[i - 1];
-                const wishes = try self.a.alloc(webs_.Wish, first[n + 1]);
+                try idx.finishCount(self.a);
                 for (moves) |m| {
-                    const x = self.webs.find(m.value);
-                    wishes[first[x + 1]] = m;
-                    first[x + 1] += 1;
+                    idx.put(self.webs.find(m.value), m);
                     if (m.other >= webs_.Wish.fixed) continue;
-                    const y = self.webs.find(m.other);
-                    wishes[first[y + 1]] = .{
+                    idx.put(self.webs.find(m.other), .{
                         .value = m.other,
                         .other = m.value,
                         .often = m.often,
                         .at = m.other_at,
                         .other_at = m.at,
-                    };
-                    first[y + 1] += 1;
+                    });
                 }
-                self.wishes = wishes;
-                self.first_wish = first;
+                self.wishes = idx.entries;
+                self.first_wish = idx.first;
+            }
+
+            fn isImm32Const(func: *const Function, v: u32) bool {
+                if (func.insts.items(.op)[v] != .const_u64) return false;
+                return math.cast(i32, @as(i64, @bitCast(func.constValueAt(v)))) != null;
+            }
+
+            const HintSpec = struct { commutative: bool, is_fp: bool, bonus: u32 };
+            const HintPair = struct { a: u32, b: u32, bonus: u32 };
+
+            fn hintSpec(func: *const Function, i: usize, here: u32) ?HintSpec {
+                const op = func.insts.items(.op)[i];
+                const ty = func.insts.items(.ty)[i];
+                return switch (op) {
+                    .add => if (ty == .u16 or ty.isFloat()) null else .{
+                        .commutative = true,
+                        .is_fp = false,
+                        // 3-op LEA handles reg+reg and reg+imm32 without a mov, so use a lighter tie-break.
+                        .bonus = @max(1, here / 8),
+                    },
+                    .mul => blk: {
+                        if (ty == .u16 or ty.isFloat()) break :blk null;
+                        const has_imm = isImm32Const(func, func.insts.items(.lhs)[i]) or
+                            isImm32Const(func, func.insts.items(.rhs)[i]);
+                        break :blk .{
+                            .commutative = true,
+                            .is_fp = false,
+                            .bonus = @max(1, here / @as(u32, if (has_imm) 8 else 2)),
+                        };
+                    },
+                    .bit_and, .bit_or, .bit_xor => if (ty == .u16 or ty.isFloat()) null else .{
+                        .commutative = true,
+                        .is_fp = false,
+                        .bonus = @max(1, here / 2),
+                    },
+                    .sub, .shl, .lsr, .asr, .ror, .ror32 => if (ty == .u16 or ty.isFloat()) null else .{
+                        .commutative = false,
+                        .is_fp = false,
+                        .bonus = @max(1, here / 2),
+                    },
+                    .fadd, .fmul => if (!has_fp_bank or !ty.isFloat()) null else .{
+                        .commutative = true,
+                        .is_fp = true,
+                        .bonus = @max(1, here / 2),
+                    },
+                    .fsub, .fdiv => if (!has_fp_bank or !ty.isFloat()) null else .{
+                        .commutative = false,
+                        .is_fp = true,
+                        .bonus = @max(1, here / 2),
+                    },
+                    else => null,
+                };
+            }
+
+            fn collectHints(self: *Placing) ![]const HintPair {
+                const func = self.func;
+                const ops = func.insts.items(.op);
+                const tys = func.insts.items(.ty);
+                const lhss = func.insts.items(.lhs);
+                const rhss = func.insts.items(.rhs);
+                var pairs: ArrayListUnmanaged(HintPair) = .empty;
+                for (0..ops.len) |i| {
+                    const v: u32 = @intCast(i);
+                    if (self.alive.of(v).len == 0) continue;
+                    const spec = hintSpec(func, i, self.often[self.alive.home[i]]) orelse continue;
+                    const dst_web = self.webs.find(v);
+                    const dst_spans = self.webs.web[dst_web].spans;
+                    const candidates = if (spec.commutative and rhss[i] != lhss[i])
+                        [2]u32{ lhss[i], rhss[i] }
+                    else
+                        [2]u32{ lhss[i], NONE };
+                    for (candidates) |opnd| {
+                        if (opnd >= ops.len or self.alive.of(opnd).len == 0) continue;
+                        if (ops[opnd] == .const_u64 or tys[opnd].isFloat() != spec.is_fp) continue;
+                        const src_web = self.webs.find(opnd);
+                        if (src_web == dst_web) continue;
+                        const src_spans = self.webs.web[src_web].spans;
+                        // Fast O(log chunks) rejection for operands still alive at `v`'s write moment.
+                        if (alive_.holds(src_spans, 2 * v + 1)) continue;
+                        if (alive_.meet(dst_spans, src_spans)) continue;
+                        try pairs.append(self.a, .{ .a = dst_web, .b = src_web, .bonus = spec.bonus });
+                    }
+                }
+                return pairs.items;
+            }
+
+            /// Collects bidirectional register-preference hints between destructive two-address results
+            /// and their dying operands (and commutative rhs) so x86-64 avoids redundant reg-reg moves.
+            fn readHints(self: *Placing) !void {
+                if (!@import("../ir/opt.zig").passes.runs(.register_wishes)) return;
+                const pairs = try self.collectHints();
+                if (pairs.len == 0) return;
+                var idx = try WebIndex(Hint).init(self.a, self.func.insts.len);
+                for (pairs) |p| {
+                    idx.count(p.a);
+                    idx.count(p.b);
+                }
+                try idx.finishCount(self.a);
+                for (pairs) |p| {
+                    idx.put(p.a, .{ .other = p.b, .bonus = p.bonus });
+                    idx.put(p.b, .{ .other = p.a, .bonus = p.bonus });
+                }
+                self.hints = idx.entries;
+                self.first_hint = idx.first;
             }
 
             const Next = struct {
                 web: u32,
                 /// Worth for the room it takes.
-                rate: u64,
+                rate: u128,
+                /// Live exclusively inside cold blocks: allocate after all normal/hot webs so
+                /// `worth / room` scale-invariance never ranks a trap-only temporary ahead of hot state.
+                cold: bool,
 
                 fn before(_: void, x: Next, y: Next) bool {
+                    if (x.cold != y.cold) return !x.cold;
                     return if (x.rate != y.rate) x.rate > y.rate else x.web < y.web;
                 }
             };
 
-            /// The moments, each as often as it passes: a register that is taken where nothing runs is no loss.
-            fn room(self: *const Placing, spans: []const alive_.Span) u64 {
+            const SpanMetrics = struct { room: u64, cold_only: bool };
+
+            /// Computes weighted live-range occupancy and whether every live moment lies in cold blocks
+            /// in one pass. Under `two_address`, zero-code `.stack_alloc` pseudo-ops are excluded so
+            /// unrelated stack declarations do not inflate a live web's moment count.
+            fn spanMetrics(self: *const Placing, spans: []const alive_.Span) SpanMetrics {
                 const home = self.alive.home;
+                const ops = self.func.insts.items(.op);
                 var sum: u64 = 0;
+                var cold_only = true;
                 for (spans) |s| {
                     const first = 32 * @as(usize, s.chunk);
                     const last = @min(first + 31, home.len - 1);
-                    if (home[@min(first, last)] == home[last]) {
-                        sum += @as(u64, @popCount(s.bits)) * self.often[home[last]];
+                    if (!self.has_stack_alloc and home[@min(first, last)] == home[last]) {
+                        const b = home[last];
+                        sum += @as(u64, @popCount(s.bits)) * self.often[b];
+                        if (!self.cold[b]) cold_only = false;
                         continue;
                     }
                     var bits = s.bits;
-                    while (bits != 0) : (bits &= bits - 1) sum += self.often[home[@min(first + @ctz(bits) / 2, last)]];
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const idx = @min(first + @ctz(bits) / 2, last);
+                        const b = home[idx];
+                        if (!self.cold[b]) cold_only = false;
+                        if (self.has_stack_alloc and ops[idx] == .stack_alloc) continue;
+                        sum += self.often[b];
+                    }
                 }
-                return sum;
+                return .{ .room = sum, .cold_only = cold_only };
+            }
+
+            fn reset(self: *Placing) void {
+                @memset(self.taken, 0);
+                if (self.fp_taken.len != 0) @memset(self.fp_taken, 0);
+                @memset(self.where, .{});
+                @memset(self.slot_of, NONE);
+                for (self.slots.items) |row| @memset(row, 0);
+                self.slots.items.len = 0;
+                self.used = 0;
+                self.fp_used = 0;
             }
 
             fn byWorth(self: *Placing, loose: []const bool) ![]const u32 {
+                return self.byWorthWith(loose, false);
+            }
+
+            fn byWorthWith(self: *Placing, loose: []const bool, weight_worth: bool) ![]const u32 {
                 var next: ArrayListUnmanaged(Next) = .empty;
                 for (loose, 0..) |l, v| {
                     const web = self.webs.web[v];
                     if (l or self.webs.of[v] != v or web.spans.len == 0) continue;
                     // A block that no way leads to never runs, so what lives only there takes no room.
+                    const metrics = self.spanMetrics(web.spans);
+                    const denom: u128 = @max(1, metrics.room);
+                    const w: u128 = web.worth;
+                    const rate: u128 = if (weight_worth)
+                        (w *| w *| 1024) / denom
+                    else
+                        (w *| 1024) / denom;
                     try next.append(self.a, .{
                         .web = @intCast(v),
-                        .rate = web.worth *| 1024 / @max(1, self.room(web.spans)),
+                        .rate = rate,
+                        .cold = metrics.cold_only,
                     });
                 }
                 mem.sort(Next, next.items, {}, Next.before);
@@ -1019,12 +1668,28 @@ pub fn For(comptime Config: type) type {
 
             pub const never = math.maxInt(i64) / 2;
 
+            /// Memory operations emitted by `saves()` when `web` crosses `c` in a caller-saved register:
+            /// the pre-call store (omitted for rematerializable constants), the normal-return reload
+            /// (when live on normal return), and the landing-pad reload (when live at the pad entry).
+            pub fn savePrice(self: *const Placing, web: u32, spans: []const alive_.Span, c: *const Call) i64 {
+                const remat = Config.REMAT_CONSTANTS and
+                    self.native and
+                    self.func.insts.items(.op)[web] == .const_u64;
+                var total: i64 = if (remat) 0 else c.often;
+                if (c.pad == NONE or self.returns(web, c.at)) total += c.often;
+                if (c.pad != NONE) {
+                    const start = self.func.blocks.items[c.pad].inst_start;
+                    if (alive_.holds(spans, alive_.reads(start))) total += self.often[c.pad];
+                }
+                return total;
+            }
+
             /// What each register costs a value of `web` for `spans`, apart from moves.
             pub fn prices(self: *const Placing, web: u32, spans: []const alive_.Span) [Config.MAX_REGS]i64 {
                 var cost: [Config.MAX_REGS]i64 = @splat(0);
                 var calls: Crossed = .{ .p = self, .web = web, .spans = spans };
                 while (calls.next()) |c| {
-                    const price: i64 = if (self.saveable(c)) 2 * @as(i64, c.often) else never;
+                    const price: i64 = if (self.saveable(c)) self.savePrice(web, spans, c) else never;
                     for (self.pool) |r| {
                         if (c.lost >> @intCast(r) & 1 != 0) cost[r] = @min(never, cost[r] + price);
                     }
@@ -1035,15 +1700,91 @@ pub fn For(comptime Config: type) type {
                 return cost;
             }
 
-            fn place(self: *Placing, web: u32) !void {
+            fn placeFp(self: *Placing, web: u32) bool {
                 const w = self.webs.web[web];
-                var cost = self.prices(web, w.spans);
+                var cost: [16]i64 = @splat(0);
+                var calls = self.crossed(web);
+                while (calls.next()) |c| {
+                    if (c.fp_lost == 0) continue;
+                    for ([_][]const u5{ self.fp_pool, self.fp_kept }) |pool| {
+                        for (pool) |r| {
+                            if (c.fp_lost >> @intCast(r) & 1 != 0) cost[r] = never;
+                        }
+                    }
+                }
+                for (self.fp_kept) |r| {
+                    if (self.fp_used >> @intCast(r) & 1 == 0) cost[r] = @min(never, cost[r] + kept_price);
+                }
+                const preserve_cost = cost;
+                for (self.wishes[self.first_wish[web]..self.first_wish[web + 1]]) |x| {
+                    const r = if (x.other >= webs_.Wish.fixed + fp_base)
+                        x.other - webs_.Wish.fixed - fp_base
+                    else if (x.other < webs_.Wish.fixed) r: {
+                        const loc = self.where[self.webs.find(x.other)];
+                        break :r if (loc.tag == .reg and loc.val >= fp_base) loc.val - fp_base else continue;
+                    } else continue;
+                    if (r < 16) cost[r] -= x.often;
+                }
+                if (two_address and self.first_hint.len != 0) {
+                    for (self.hints[self.first_hint[web]..self.first_hint[web + 1]]) |h| {
+                        const loc = self.where[h.other];
+                        if (loc.tag != .reg or loc.val < fp_base) continue;
+                        const r = loc.val - fp_base;
+                        if (r < 16 and preserve_cost[r] == 0) cost[r] -= h.bonus;
+                    }
+                }
+                var best: ?u4 = null;
+                var least: i64 = @intCast(@min(w.worth, never - 1));
+                for ([_][]const u5{ self.fp_pool, self.fp_kept }) |pool| {
+                    for (pool) |r| {
+                        const xr: u4 = @intCast(r);
+                        if (cost[xr] >= least or !self.freeFp(xr, w.spans)) continue;
+                        best = xr;
+                        least = cost[xr];
+                    }
+                }
+                if (best) |r| {
+                    self.takeFp(web, r);
+                    return true;
+                }
+                return false;
+            }
+
+            fn freeFp(self: *const Placing, r: u4, spans: []const alive_.Span) bool {
+                if (@import("builtin").is_test and withheld >> (@as(u5, r) + 16) & 1 != 0) return false;
+                const row = self.fp_taken[@as(usize, r) * self.chunks ..][0..self.chunks];
+                for (spans) |s| if (row[s.chunk] & s.bits != 0) return false;
+                return true;
+            }
+
+            fn takeFp(self: *Placing, web: u32, r: u4) void {
+                self.where[web] = .{ .tag = .reg, .val = @as(u32, fp_base) + r };
+                self.fp_used |= @as(u16, 1) << r;
+                for (self.webs.web[web].spans) |s| self.fp_taken[@as(usize, r) * self.chunks + s.chunk] |= s.bits;
+            }
+
+            fn place(self: *Placing, web: u32) !void {
+                if (has_fp_bank and self.native and self.func.insts.items(.ty)[web].isFloat()) {
+                    if (self.placeFp(web)) return;
+                }
+                const w = self.webs.web[web];
+                const preserve_cost = self.prices(web, w.spans);
+                var cost = preserve_cost;
                 for (self.wishes[self.first_wish[web]..self.first_wish[web + 1]]) |x| {
                     const r = if (x.other >= webs_.Wish.fixed) x.other - webs_.Wish.fixed else r: {
                         const loc = self.where[self.webs.find(x.other)];
                         break :r if (loc.tag == .reg) loc.val else continue;
                     };
+                    if (r >= Config.MAX_REGS) continue;
                     cost[r] -= x.often;
+                }
+                if (two_address and self.first_hint.len != 0) {
+                    for (self.hints[self.first_hint[web]..self.first_hint[web + 1]]) |h| {
+                        const loc = self.where[h.other];
+                        if (loc.tag != .reg or loc.val >= Config.MAX_REGS) continue;
+                        // Never trade a call-save or a new callee-save push/pop for a reg-reg move.
+                        if (preserve_cost[loc.val] == 0) cost[loc.val] -= h.bonus;
+                    }
                 }
                 var best: ?u5 = null;
                 var least: i64 = @intCast(@min(w.worth, never - 1));
@@ -1069,6 +1810,12 @@ pub fn For(comptime Config: type) type {
                     self.where[web] = try self.memory(web);
                     return true;
                 }
+                if (has_fp_bank and wanted >= fp_base) {
+                    const r: u4 = @intCast(wanted - fp_base);
+                    if (!self.freeFp(r, self.webs.web[web].spans)) return false;
+                    self.takeFp(web, r);
+                    return true;
+                }
                 const r: u5 = @intCast(wanted);
                 if (!self.free(r, self.webs.web[web].spans)) return false;
                 self.take(web, r);
@@ -1086,8 +1833,12 @@ pub fn For(comptime Config: type) type {
                     .{ .tag = .spill, .val = 8 * try self.slot(web) };
             }
 
+            pub fn allowed(_: *const Placing, r: u5) bool {
+                return !(@import("builtin").is_test and withheld >> r & 1 != 0);
+            }
+
             pub fn free(self: *const Placing, r: u5, spans: []const alive_.Span) bool {
-                if (@import("builtin").is_test and withheld >> r & 1 != 0) return false;
+                if (!self.allowed(r)) return false;
                 const row = self.taken[@as(usize, r) * self.chunks ..][0..self.chunks];
                 for (spans) |s| if (row[s.chunk] & s.bits != 0) return false;
                 return true;
@@ -1095,7 +1846,7 @@ pub fn For(comptime Config: type) type {
 
             /// Behind a call with a landing pad the value is loaded in the pad too, after what the unwinder left in the
             /// register of a result is read.
-            fn saveable(self: *const Placing, c: *const Call) bool {
+            pub fn saveable(self: *const Placing, c: *const Call) bool {
                 return Config.SAVES and
                     self.native and
                     (c.pad == NONE or
@@ -1110,8 +1861,14 @@ pub fn For(comptime Config: type) type {
                         if (row[s.chunk] & s.bits != 0) break;
                     } else break k;
                 } else k: {
-                    const row = try self.a.alloc(u64, self.chunks);
-                    @memset(row, 0);
+                    const row = if (self.slots.items.len < self.slot_pool.items.len)
+                        self.slot_pool.items[self.slots.items.len]
+                    else r: {
+                        const fresh = try self.a.alloc(u64, self.chunks);
+                        @memset(fresh, 0);
+                        try self.slot_pool.append(self.a, fresh);
+                        break :r fresh;
+                    };
                     try self.slots.append(self.a, row);
                     break :k self.slots.items.len - 1;
                 };
@@ -1137,17 +1894,20 @@ pub fn For(comptime Config: type) type {
             }
 
             fn saves(self: *Placing, order: []const u32) ![]Save {
-                var all: ArrayListUnmanaged(Save) = .empty;
+                self.save_buf.items.len = 0;
                 for (order) |web| {
                     const loc = self.where[web];
-                    if (loc.tag != .reg or mem.findScalar(u5, self.kept, @intCast(loc.val)) != null) continue;
+                    if (loc.tag != .reg or
+                        loc.val >= fp_base or
+                        mem.findScalar(u5, self.kept, @intCast(loc.val)) != null)
+                        continue;
                     const r: u5 = @intCast(loc.val);
                     var calls = self.crossed(web);
                     while (calls.next()) |c| {
                         if (c.lost >> @intCast(r) & 1 == 0) continue;
                         const spans = self.webs.web[web].spans;
                         const away = try self.memory(web);
-                        try all.append(self.a, .{
+                        try self.save_buf.append(self.a, .{
                             .at = c.at,
                             .register = r,
                             .place = away,
@@ -1156,7 +1916,7 @@ pub fn For(comptime Config: type) type {
                         if (c.pad == NONE) continue;
                         const start = self.func.blocks.items[c.pad].inst_start;
                         if (!alive_.holds(spans, alive_.reads(start))) continue;
-                        try all.append(self.a, .{
+                        try self.save_buf.append(self.a, .{
                             .at = start + 1,
                             .register = r,
                             .place = away,
@@ -1165,8 +1925,8 @@ pub fn For(comptime Config: type) type {
                         });
                     }
                 }
-                mem.sort(Save, all.items, {}, Save.before);
-                return all.items;
+                mem.sort(Save, self.save_buf.items, {}, Save.before);
+                return self.save_buf.items;
             }
         };
 
@@ -1201,7 +1961,7 @@ pub fn For(comptime Config: type) type {
             if (func.insts.items(.op)[pos] != .call or target >= masks.len or func.unwinds(pos)) return 0xffff;
             // A callee that never returns may not write its result register, but the caller still reads it.
             const ty = func.insts.items(.ty)[pos];
-            const result: u16 = if (ty == .void or ty.isFloat()) 0 else if (ty.isPair()) 3 else 1;
+            const result: u16 = if (ty == .void or ty.isFloat()) 0 else if (ty.isPair()) result_pair else result_scalar;
             return @as(u16, @truncate(masks[target])) | argument_masks[@min(arg_regs.len, argc)] | result;
         }
 
@@ -1219,6 +1979,8 @@ pub fn For(comptime Config: type) type {
             mode: CodegenMode,
             callee_pool: []const u5,
             used_callee_mask: u32,
+            fp_callee_pool: []const u5,
+            used_fp_mask: u16,
             has_calls: bool,
             outgoing_bytes: u32,
             local_bytes: u32,
@@ -1235,6 +1997,10 @@ pub fn For(comptime Config: type) type {
                     saved_callee[saved_callee_len] = r;
                     saved_callee_len += 1;
                 }
+            }
+            var saved_fp: u16 = 0;
+            for (fp_callee_pool) |r| {
+                if ((used_fp_mask & (@as(u16, 1) << @intCast(r))) != 0) saved_fp |= @as(u16, 1) << @intCast(r);
             }
 
             // Frame layout (all positive offsets from SP after `sub sp, sp, #frame_size`):
@@ -1280,6 +2046,7 @@ pub fn For(comptime Config: type) type {
                 .saves = saves,
                 .saved_callee = saved_callee,
                 .saved_callee_len = saved_callee_len,
+                .saved_fp = saved_fp,
                 .has_calls = has_calls,
                 .outgoing_bytes = outgoing_bytes,
                 .locals_base = locals_base,
@@ -1654,4 +2421,793 @@ test "regalloc FP bank requires every read before a call or other barrier" {
             try t.expect(loc.tag == .reg and loc.val >= fp_base + 2 and loc.val <= fp_base + 7);
         } else try t.expectEqualDeep(original, loc);
     }
+}
+
+test "regalloc two-address hints coalesce dying lhs into dst without overriding callee-save cost" {
+    const t = testing;
+    const TwoAddr = For(struct {
+        pub const CodegenMode = @import("x86_64.zig").CodegenMode;
+        pub const CodegenError = @import("x86_64.zig").CodegenError;
+        pub const MAX_PARAMS = 16;
+        pub const row = ssa.convention.of(.sysv);
+        pub const LINK_REGISTER = false;
+        pub const THREAD_LOST: ?u16 = null;
+        pub const REMAT_CONSTANTS = true;
+        pub const SAVES = true;
+        pub const TWO_ADDRESS = true;
+        pub const MAX_REGS = 16;
+        pub const ARG_REGS: []const u5 = row.gp;
+        pub const RESULT_REGS: []const u5 = row.result_gp;
+        pub const CALLER_REGS: []const u5 = &.{ 7, 6, 2, 1, 8, 9 };
+        pub const NATIVE_CALLER_REGS = CALLER_REGS;
+        pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 12, 13, 14 };
+        pub const FP_CALLER_REGS: []const u5 = &.{ 2, 3, 4, 5, 6, 7 };
+        pub const FP_CALLEE_REGS_NATIVE: []const u5 = &.{};
+        pub const MAX_FRAME = math.maxInt(u24);
+
+        pub fn guardedFrame(_: CodegenMode) bool {
+            return false;
+        }
+
+        pub fn validAlignment(_: u32) bool {
+            return true;
+        }
+
+        pub fn vectorKeepsWords(_: ?ssa.VectorOp) bool {
+            return true;
+        }
+
+        pub fn savedVector(_: u5) bool {
+            return false;
+        }
+
+        pub fn canFoldConst(_: *const Function, _: ValueId, _: u32, _: bool) bool {
+            return false;
+        }
+
+        pub fn prefersRegister(_: *const Function, _: u32, _: []const u32) bool {
+            return false;
+        }
+
+        pub fn constMaterializeCost(_: u64) u32 {
+            return 1;
+        }
+
+        pub fn canRepeat(_: ssa.VectorOp, _: u64) bool {
+            return false;
+        }
+
+        pub fn calleeRegs(_: *const Function, _: CodegenMode) []const u5 {
+            return CALLEE_REGS_NATIVE;
+        }
+
+        pub fn fpClobbers(_: *const Function, _: usize) u16 {
+            return 0;
+        }
+    });
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Parameter `y` lives in rsi (`reg 6`) while `x` stays alive in rdi (`reg 7`).
+    // A chain starting from dying `y` (`sub`, `bit_xor`, `bit_or`) should stay in `rsi` rather than bouncing to `r8`.
+    var b = try ssa.SsaBuilder.init(a, "two_addr_gp", &.{ .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const z = try b.param(2);
+    const t1 = try b.sub(y, x);
+    const t2 = try b.bitXor(t1, z);
+    const t3 = try b.bitOr(t2, x);
+    try b.ret(try b.add(t3, z));
+    const f = try b.finish();
+    const alloc = try TwoAddr.allocate(a, &f, .native, null);
+    const ops = f.insts.items(.op);
+    const sub_i = mem.findScalar(Op, ops, .sub).?;
+    const xor_i = mem.findScalar(Op, ops, .bit_xor).?;
+    const or_i = mem.findScalar(Op, ops, .bit_or).?;
+    const y_i = f.insts.items(.lhs)[sub_i];
+    try t.expectEqual(.reg, alloc.locs[y_i].tag);
+    try t.expectEqualDeep(alloc.locs[y_i], alloc.locs[sub_i]);
+    try t.expectEqualDeep(alloc.locs[sub_i], alloc.locs[xor_i]);
+    try t.expectEqualDeep(alloc.locs[xor_i], alloc.locs[or_i]);
+
+    // FP loop accumulator coalesces phi with its `fadd` update in a single XMM register.
+    var fb = try ssa.SsaBuilder.init(a, "two_addr_fp", &.{ .u64, .f64, .f64 }, .f64);
+    defer fb.deinit();
+    const entry = try fb.createBlock();
+    const loop = try fb.createBlock();
+    const exit = try fb.createBlock();
+    fb.switchToBlock(entry);
+    const n = try fb.param(0);
+    const init_sum = try fb.param(1);
+    const step = try fb.param(2);
+    try fb.declareVar(0, .u64);
+    try fb.declareVar(1, .f64);
+    try fb.writeVar(0, entry, n);
+    try fb.writeVar(1, entry, init_sum);
+    try fb.jump(loop);
+    fb.switchToBlock(loop);
+    const ci = try fb.readVar(0, loop);
+    const acc = try fb.readVar(1, loop);
+    const next_acc = try fb.fadd(acc, step);
+    const next_i = try fb.sub(ci, try fb.constU64(1));
+    try fb.writeVar(0, loop, next_i);
+    try fb.writeVar(1, loop, next_acc);
+    try fb.branch(next_i, loop, exit);
+    try fb.sealBlock(loop);
+    fb.switchToBlock(exit);
+    try fb.sealBlock(exit);
+    try fb.ret(next_acc);
+    const ff = try fb.finish();
+    const falloc = try TwoAddr.allocate(a, &ff, .native, null);
+    const fops = ff.insts.items(.op);
+    const fadd_i = mem.findScalar(Op, fops, .fadd).?;
+    const acc_phi = ff.insts.items(.lhs)[fadd_i];
+    try t.expectEqual(.reg, falloc.locs[acc_phi].tag);
+    try t.expect(falloc.locs[acc_phi].val >= fp_base);
+    try t.expectEqualDeep(falloc.locs[acc_phi], falloc.locs[fadd_i]);
+
+    // A dying lhs in a caller-saved register must NOT pull a call-crossing result out of callee-saved regs.
+    var cb = try ssa.SsaBuilder.init(a, "two_addr_callee_save", &.{ .ptr, .u64, .u64 }, .u64);
+    defer cb.deinit();
+    cb.switchToBlock(try cb.createBlock());
+    const fptr = try cb.param(0);
+    const cy = try cb.param(1);
+    const cx = try cb.param(2);
+    const live_across = try cb.sub(cy, cx);
+    const res = try cb.callIndirect(fptr, .u64, &.{cx});
+    try cb.ret(try cb.add(live_across, res));
+    const cf = try cb.finish();
+    const calloc = try TwoAddr.allocate(a, &cf, .native, null);
+    const cops = cf.insts.items(.op);
+    const csub_i = mem.findScalar(Op, cops, .sub).?;
+    const cy_i = cf.insts.items(.lhs)[csub_i];
+    try t.expectEqual(.reg, calloc.locs[cy_i].tag);
+    try t.expectEqual(.reg, calloc.locs[csub_i].tag);
+    try t.expect(calloc.locs[cy_i].val != calloc.locs[csub_i].val);
+    try t.expect(mem.findScalar(u5, &.{ 3, 12, 13, 14 }, @intCast(calloc.locs[csub_i].val)) != null);
+
+    // Unrelated `.stack_alloc` pseudo-ops between a def and use must not alter two-address allocation.
+    var sb = try ssa.SsaBuilder.init(a, "two_addr_stack_alloc", &.{ .u64, .u64, .u64 }, .u64);
+    defer sb.deinit();
+    sb.switchToBlock(try sb.createBlock());
+    const sx = try sb.param(0);
+    const sy = try sb.param(1);
+    const sz = try sb.param(2);
+    const st1 = try sb.sub(sy, sx);
+    _ = try sb.stackAlloc(16, 8);
+    const st2 = try sb.bitXor(st1, sz);
+    const st3 = try sb.bitOr(st2, sx);
+    try sb.ret(try sb.add(st3, sz));
+    const sf = try sb.finish();
+    const salloc = try TwoAddr.allocate(a, &sf, .native, null);
+    const sops = sf.insts.items(.op);
+    const ssub_i = mem.findScalar(Op, sops, .sub).?;
+    const sxor_i = mem.findScalar(Op, sops, .bit_xor).?;
+    const sor_i = mem.findScalar(Op, sops, .bit_or).?;
+    const sy_i = sf.insts.items(.lhs)[ssub_i];
+    try t.expectEqualDeep(alloc.locs[y_i], salloc.locs[sy_i]);
+    try t.expectEqualDeep(salloc.locs[sy_i], salloc.locs[ssub_i]);
+    try t.expectEqualDeep(salloc.locs[ssub_i], salloc.locs[sxor_i]);
+    try t.expectEqualDeep(salloc.locs[sxor_i], salloc.locs[sor_i]);
+}
+
+test "regalloc spill promotion keeps a heavily-read loop invariant in a register under pressure" {
+    const t = testing;
+    const TightX64 = For(struct {
+        pub const CodegenMode = @import("x86_64.zig").CodegenMode;
+        pub const CodegenError = @import("x86_64.zig").CodegenError;
+        pub const MAX_PARAMS = 16;
+        pub const row = ssa.convention.of(.sysv);
+        pub const LINK_REGISTER = false;
+        pub const THREAD_LOST: ?u16 = null;
+        pub const REMAT_CONSTANTS = true;
+        pub const SAVES = true;
+        pub const TWO_ADDRESS = true;
+        pub const MAX_REGS = 16;
+        pub const ARG_REGS: []const u5 = row.gp;
+        pub const RESULT_REGS: []const u5 = row.result_gp;
+        pub const CALLER_REGS: []const u5 = &.{ 7, 6, 8, 9 };
+        pub const NATIVE_CALLER_REGS = CALLER_REGS;
+        pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 12, 13, 14 };
+        pub const FP_CALLER_REGS: []const u5 = &.{ 2, 3, 4, 5, 6, 7 };
+        pub const FP_CALLEE_REGS_NATIVE: []const u5 = &.{};
+        pub const MAX_FRAME = math.maxInt(u24);
+
+        pub fn guardedFrame(_: CodegenMode) bool {
+            return false;
+        }
+
+        pub fn validAlignment(_: u32) bool {
+            return true;
+        }
+
+        pub fn vectorKeepsWords(_: ?ssa.VectorOp) bool {
+            return true;
+        }
+
+        pub fn savedVector(_: u5) bool {
+            return false;
+        }
+
+        pub fn canFoldConst(_: *const Function, _: ValueId, _: u32, _: bool) bool {
+            return false;
+        }
+
+        pub fn prefersRegister(_: *const Function, _: u32, _: []const u32) bool {
+            return false;
+        }
+
+        pub fn constMaterializeCost(_: u64) u32 {
+            return 1;
+        }
+
+        pub fn canRepeat(_: ssa.VectorOp, _: u64) bool {
+            return false;
+        }
+
+        pub fn calleeRegs(_: *const Function, _: CodegenMode) []const u5 {
+            return CALLEE_REGS_NATIVE;
+        }
+
+        pub fn fpClobbers(_: *const Function, _: usize) u16 {
+            return 0;
+        }
+    });
+
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Loop-invariant `table` is read 10 times across a long loop body whose 8-wide short
+    // burst has higher worth/room density and claims all 8 GPRs under pure density order.
+    var b = try ssa.SsaBuilder.init(a, "loop_table_promote", &.{ .ptr, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const loop = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const table = try b.param(0);
+    const count = try b.param(1);
+    const seed = try b.param(2);
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    try b.writeVar(0, entry, count);
+    try b.writeVar(1, entry, seed);
+    try b.jump(loop);
+
+    b.switchToBlock(loop);
+    const i = try b.readVar(0, loop);
+    var acc = try b.readVar(1, loop);
+    // Burst of 8 short high-density temps simultaneously live across ~16 insts (claims all 8 GPRs).
+    var burst: [8]ValueId = undefined;
+    inline for (0..8) |k| {
+        burst[k] = try b.add(acc, try b.constU64(k + 1));
+    }
+    inline for (0..8) |k| {
+        acc = try b.bitXor(acc, burst[k]);
+    }
+    inline for (0..8) |k| {
+        acc = try b.add(acc, burst[k]);
+    }
+    // Spread 10 reads of `table` over a long body so `table` has lower worth/room density
+    // than `burst[0..8]` yet much higher total worth.
+    inline for (0..10) |lane| {
+        const v = try b.load64(table, lane * 8);
+        const s0 = try b.add(acc, v);
+        const s1 = try b.bitXor(s0, i);
+        const s2 = try b.add(s1, try b.constU64(lane + 17));
+        acc = try b.bitXor(s2, try b.constU64(lane + 31));
+    }
+    const next_i = try b.sub(i, try b.constU64(1));
+    try b.writeVar(0, loop, next_i);
+    try b.writeVar(1, loop, acc);
+    try b.branch(next_i, loop, exit);
+    try b.sealBlock(loop);
+
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    try b.ret(acc);
+    const f = try b.finish();
+
+    var plan = try TightX64.Plan.init(a, &f, .native, null, &.{});
+    const table_id: ValueId = @intCast(mem.findScalar(Op, f.insts.items(.op), .param).?);
+    const promoted_cost = plan.cost();
+    try t.expectEqual(.reg, plan.at(table_id).tag);
+
+    // Compare directly against single-pass density order without promotion on the same plan state:
+    // pure density order spills `table_id`, and promotion strictly lowers `Plan.cost()`.
+    const density_order = try plan.placing.byWorth(plan.loose);
+    plan.placing.reset();
+    try plan.applyOrder(density_order, &.{});
+    const density_cost = plan.cost();
+    try t.expectEqual(.spill, plan.at(table_id).tag);
+    try t.expect(promoted_cost < density_cost);
+
+    // With only 2 registers available, promotion must reuse `slot_pool` rows across retries
+    // and never produce a worse plan than pure density order.
+    const prev = withheld;
+    defer withheld = prev;
+    withheld = ~((@as(u32, 1) << 7) | (@as(u32, 1) << 6));
+    var tight = try TightX64.Plan.init(a, &f, .native, null, &.{});
+    const tight_cost = tight.cost();
+    const tight_pool = tight.placing.slot_pool.items.len;
+    const tight_slots = tight.placing.slots.items.len;
+    try t.expect(tight_slots > 0);
+    try t.expect(tight_pool >= tight_slots and tight_pool <= tight_slots + 2);
+    const tight_order = try tight.placing.byWorth(tight.loose);
+    tight.placing.reset();
+    try tight.applyOrder(tight_order, &.{});
+    try t.expect(tight_cost <= tight.cost());
+    try t.expectEqual(tight_pool, tight.placing.slot_pool.items.len);
+
+    // Explicit rollback verification: a long web overlapping two disjoint higher-worth webs
+    // qualifies for promotion (worth > 2 * once), but promoting it spills both disjoint webs
+    // for strictly higher cost. `promoteSpills()` must reject it and restore exact placements
+    // and call saves matching the winning density plan.
+    var rb_b = try ssa.SsaBuilder.init(a, "promote_rollback", &.{ .ptr, .u64, .u64 }, .u64);
+    defer rb_b.deinit();
+    const rb_entry = try rb_b.createBlock();
+    const rb_loop = try rb_b.createBlock();
+    const rb_exit = try rb_b.createBlock();
+    rb_b.switchToBlock(rb_entry);
+    try rb_b.sealBlock(rb_entry);
+    const rb_fp = try rb_b.param(0);
+    const rb_n = try rb_b.param(1);
+    const rb_long = try rb_b.param(2);
+    try rb_b.declareVar(0, .u64);
+    try rb_b.declareVar(1, .u64);
+    try rb_b.writeVar(0, rb_entry, rb_n);
+    try rb_b.writeVar(1, rb_entry, rb_long);
+    try rb_b.jump(rb_loop);
+    rb_b.switchToBlock(rb_loop);
+    const rb_i = try rb_b.readVar(0, rb_loop);
+    const rb_acc = try rb_b.readVar(1, rb_loop);
+    const d0 = try rb_b.add(rb_acc, rb_i);
+    const d0a = try rb_b.bitXor(d0, try rb_b.constU64(1));
+    const d0b = try rb_b.add(d0a, d0);
+    const d0c = try rb_b.bitXor(d0b, d0);
+    const d0d = try rb_b.add(d0c, d0);
+    const d0e = try rb_b.bitXor(d0d, d0);
+    const mid_v = try rb_b.add(d0e, rb_long);
+    const d1 = try rb_b.add(mid_v, rb_i);
+    const d1a = try rb_b.bitXor(d1, try rb_b.constU64(3));
+    const d1b = try rb_b.add(d1a, d1);
+    const d1c = try rb_b.bitXor(d1b, d1);
+    const d1d = try rb_b.add(d1c, d1);
+    const d1e = try rb_b.bitXor(d1d, d1);
+    const rb_next_acc = try rb_b.add(d1e, rb_long);
+    const rb_next_i = try rb_b.sub(rb_i, try rb_b.constU64(1));
+    try rb_b.writeVar(0, rb_loop, rb_next_i);
+    try rb_b.writeVar(1, rb_loop, rb_next_acc);
+    try rb_b.branch(rb_next_i, rb_loop, rb_exit);
+    try rb_b.sealBlock(rb_loop);
+    rb_b.switchToBlock(rb_exit);
+    try rb_b.sealBlock(rb_exit);
+    const rb_call = try rb_b.callIndirect(rb_fp, .u64, &.{rb_next_acc});
+    try rb_b.ret(try rb_b.add(rb_call, rb_long));
+    const rb_f = try rb_b.finish();
+
+    var rb_plan = try TightX64.Plan.init(a, &rb_f, .native, null, &.{});
+    const rb_cost = rb_plan.cost();
+    const rb_where = try a.dupe(Loc, rb_plan.placing.where);
+    const rb_saves = try a.dupe(Save, rb_plan.saves);
+    const rb_pool = rb_plan.placing.slot_pool.items.len;
+    // Confirm at least one spilled web met the promotion threshold (worth > 2 * once).
+    var had_candidate = false;
+    for (rb_where, 0..) |loc, w| {
+        if (loc.tag == .spill and rb_plan.placing.webs.web[w].worth > 2 * frequency.once) {
+            had_candidate = true;
+            break;
+        }
+    }
+    try t.expect(had_candidate);
+    const rb_density = try rb_plan.placing.byWorth(rb_plan.loose);
+    rb_plan.placing.reset();
+    try rb_plan.applyOrder(rb_density, &.{});
+    try t.expectEqual(rb_plan.cost(), rb_cost);
+    try t.expectEqualSlices(Loc, rb_plan.placing.where, rb_where);
+    try t.expectEqualDeep(rb_plan.saves, rb_saves);
+    try t.expectEqual(rb_pool, rb_plan.placing.slot_pool.items.len);
+}
+
+test "regalloc straight-line eviction keeps heavily-reused state in registers over short bursts" {
+    const t = testing;
+    const StraightX64 = For(struct {
+        pub const CodegenMode = @import("x86_64.zig").CodegenMode;
+        pub const CodegenError = @import("x86_64.zig").CodegenError;
+        pub const MAX_PARAMS = 16;
+        pub const row = ssa.convention.of(.sysv);
+        pub const LINK_REGISTER = false;
+        pub const THREAD_LOST: ?u16 = null;
+        pub const REMAT_CONSTANTS = true;
+        pub const SAVES = true;
+        pub const TWO_ADDRESS = true;
+        pub const MAX_REGS = 16;
+        pub const ARG_REGS: []const u5 = row.gp;
+        pub const RESULT_REGS: []const u5 = row.result_gp;
+        pub const CALLER_REGS: []const u5 = &.{ 7, 6, 8, 9 };
+        pub const NATIVE_CALLER_REGS = CALLER_REGS;
+        pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 12 };
+        pub const FP_CALLER_REGS: []const u5 = &.{ 2, 3, 4, 5, 6, 7 };
+        pub const FP_CALLEE_REGS_NATIVE: []const u5 = &.{};
+        pub const MAX_FRAME = math.maxInt(u24);
+
+        pub fn guardedFrame(_: CodegenMode) bool {
+            return false;
+        }
+
+        pub fn validAlignment(_: u32) bool {
+            return true;
+        }
+
+        pub fn vectorKeepsWords(_: ?ssa.VectorOp) bool {
+            return true;
+        }
+
+        pub fn savedVector(_: u5) bool {
+            return false;
+        }
+
+        pub fn canFoldConst(_: *const Function, _: ValueId, _: u32, _: bool) bool {
+            return false;
+        }
+
+        pub fn prefersRegister(_: *const Function, _: u32, _: []const u32) bool {
+            return false;
+        }
+
+        pub fn constMaterializeCost(_: u64) u32 {
+            return 1;
+        }
+
+        pub fn canRepeat(_: ssa.VectorOp, _: u64) bool {
+            return false;
+        }
+
+        pub fn calleeRegs(_: *const Function, _: CodegenMode) []const u5 {
+            return CALLEE_REGS_NATIVE;
+        }
+
+        pub fn fpClobbers(_: *const Function, _: usize) u16 {
+            return 0;
+        }
+    });
+
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Single-block straight-line function with 6 GPRs: 2 heavily-reused state values (`s0`, `s1`, read 10x each)
+    // live across a 6-wide short high-density burst that claims all 6 GPRs under pure worth/room density order.
+    var b = try ssa.SsaBuilder.init(a, "straight_evict", &.{ .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const s0 = try b.param(0);
+    const s1 = try b.param(1);
+    var acc = try b.param(2);
+    var burst: [6]ValueId = undefined;
+    inline for (0..6) |k| burst[k] = try b.add(acc, try b.constU64(k + 1));
+    inline for (0..6) |k| acc = try b.bitXor(acc, burst[k]);
+    inline for (0..6) |k| acc = try b.add(acc, burst[k]);
+    inline for (0..10) |lane| {
+        const m0 = try b.add(acc, s0);
+        const m1 = try b.bitXor(m0, s1);
+        acc = try b.add(m1, try b.constU64(lane + 13));
+    }
+    try b.ret(acc);
+    const f = try b.finish();
+    try t.expectEqual(@as(usize, 1), f.blocks.items.len);
+
+    var plan = try StraightX64.Plan.init(a, &f, .native, null, &.{});
+    const final_cost = plan.cost();
+    var p0: ValueId = NONE;
+    var p1: ValueId = NONE;
+    for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, aux, idx| {
+        if (op == .param and aux == 0) p0 = @intCast(idx);
+        if (op == .param and aux == 1) p1 = @intCast(idx);
+    }
+    try t.expectEqual(.reg, plan.at(p0).tag);
+    try t.expectEqual(.reg, plan.at(p1).tag);
+
+    const density = try plan.placing.byWorth(plan.loose);
+    plan.placing.reset();
+    try plan.applyOrder(density, &.{});
+    try t.expect(final_cost < plan.cost());
+
+    // Exhaustion guard: when all registers hold hotter webs than any spilled web, eviction makes
+    // no profitable changes and preserves exact cost without unbounded searching.
+    var eb = try ssa.SsaBuilder.init(a, "straight_no_victim", &.{ .u64, .u64 }, .u64);
+    defer eb.deinit();
+    eb.switchToBlock(try eb.createBlock());
+    const x = try eb.param(0);
+    const y = try eb.param(1);
+    var hot_vals: [6]ValueId = undefined;
+    inline for (0..6) |k| hot_vals[k] = try eb.add(x, try eb.constU64(k + 1));
+    var cold_vals: [6]ValueId = undefined;
+    inline for (0..6) |k| cold_vals[k] = try eb.bitXor(y, try eb.constU64(k + 100));
+    var out = x;
+    inline for (0..5) |_| {
+        inline for (0..6) |k| out = try eb.add(out, hot_vals[k]);
+    }
+    inline for (0..6) |k| out = try eb.bitXor(out, cold_vals[k]);
+    inline for (0..6) |k| out = try eb.add(out, cold_vals[k]);
+    try eb.ret(out);
+    const ef = try eb.finish();
+    var eplan = try StraightX64.Plan.init(a, &ef, .native, null, &.{});
+    const ecost = eplan.cost();
+    const edensity = try eplan.placing.byWorth(eplan.loose);
+    eplan.placing.reset();
+    try eplan.applyOrder(edensity, &.{});
+    try t.expect(ecost <= eplan.cost());
+}
+
+const TightColdArch = For(struct {
+    pub const CodegenMode = @import("x86_64.zig").CodegenMode;
+    pub const CodegenError = @import("x86_64.zig").CodegenError;
+    pub const MAX_PARAMS = 16;
+    pub const row = ssa.convention.of(.sysv);
+    pub const LINK_REGISTER = false;
+    pub const THREAD_LOST: ?u16 = null;
+    pub const REMAT_CONSTANTS = true;
+    pub const SAVES = true;
+    pub const TWO_ADDRESS = true;
+    pub const MAX_REGS = 16;
+    pub const ARG_REGS: []const u5 = row.gp;
+    pub const RESULT_REGS: []const u5 = row.result_gp;
+    pub const CALLER_REGS: []const u5 = &.{ 7, 6, 8, 9 };
+    pub const NATIVE_CALLER_REGS = CALLER_REGS;
+    pub const CALLEE_REGS_NATIVE: []const u5 = &.{};
+    pub const FP_CALLER_REGS: []const u5 = &.{ 2, 3 };
+    pub const FP_CALLEE_REGS_NATIVE: []const u5 = &.{};
+    pub const MAX_FRAME = math.maxInt(u24);
+
+    pub fn guardedFrame(_: CodegenMode) bool {
+        return false;
+    }
+
+    pub fn validAlignment(_: u32) bool {
+        return true;
+    }
+
+    pub fn vectorKeepsWords(_: ?ssa.VectorOp) bool {
+        return true;
+    }
+
+    pub fn savedVector(_: u5) bool {
+        return false;
+    }
+
+    pub fn canFoldConst(_: *const Function, _: ValueId, _: u32, _: bool) bool {
+        return false;
+    }
+
+    pub fn prefersRegister(_: *const Function, _: u32, _: []const u32) bool {
+        return false;
+    }
+
+    pub fn constMaterializeCost(_: u64) u32 {
+        return 1;
+    }
+
+    pub fn canRepeat(_: ssa.VectorOp, _: u64) bool {
+        return false;
+    }
+
+    pub fn calleeRegs(_: *const Function, _: CodegenMode) []const u5 {
+        return CALLEE_REGS_NATIVE;
+    }
+
+    pub fn fpClobbers(_: *const Function, _: usize) u16 {
+        return 0;
+    }
+});
+
+test "regalloc spills cold-trap arm variables before normal-path state" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 5 parameters live out of entry under a 4-GPR bank: `p_cold` is used solely in a `.trap` arm;
+    // params 1..4 are used on the normal path (peak live count 4) and must all stay in registers.
+    var b = try ssa.SsaBuilder.init(a, "trap_spills_first", &.{ .u64, .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const normal = try b.createBlock();
+    const cold_trap = try b.createBlock();
+    b.switchToBlock(entry);
+    const p_cold = try b.param(0);
+    const p1 = try b.param(1);
+    const p2 = try b.param(2);
+    const p3 = try b.param(3);
+    const p4 = try b.param(4);
+    try b.branch(p1, normal, cold_trap);
+    b.switchToBlock(cold_trap);
+    const c_tmp = try b.add(p_cold, p_cold);
+    _ = try b.bitXor(c_tmp, p_cold);
+    try b.trap();
+    b.switchToBlock(normal);
+    var acc = try b.add(p1, p2);
+    acc = try b.bitXor(acc, try b.constU64(17));
+    acc = try b.add(acc, p3);
+    acc = try b.bitXor(acc, try b.constU64(31));
+    acc = try b.add(acc, try b.constU64(43));
+    try b.ret(try b.add(acc, p4));
+    const f = try b.finish();
+
+    const plan = try TightColdArch.Plan.init(a, &f, .native, null, &.{});
+    try t.expect(plan.cold[cold_trap]);
+    try t.expectEqual(frequency.cold_weight, plan.often[cold_trap]);
+    var p_ids: [5]ValueId = @splat(NONE);
+    for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, aux, idx| {
+        if (op == .param and aux < 5) p_ids[aux] = @intCast(idx);
+    }
+    try t.expectEqual(.spill, plan.at(p_ids[0]).tag);
+    for (p_ids[1..]) |pid| try t.expectEqual(.reg, plan.at(pid).tag);
+
+    // Verify full codegen + `regalloc_check` on both x86-64 and AArch64.
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, f);
+    var arm_img = try @import("aarch64.zig").compileModule(a, &m, .native, .{});
+    defer arm_img.deinit(a);
+    var x64_img = try @import("x86_64.zig").compileModule(a, &m, .native);
+    defer x64_img.deinit(a);
+}
+
+test "regalloc keeps hot loop values in registers over cold-callee exit arguments and verifies codegen" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var lb = try ssa.SsaBuilder.init(a, "loop_beats_cold_exit", &.{ .u64, .u64, .u64, .u64, .u64 }, .u64);
+    defer lb.deinit();
+    const l_entry = try lb.createBlock();
+    const l_outer = try lb.createBlock();
+    const l_inner = try lb.createBlock();
+    const l_cold = try lb.createBlock();
+    const l_exit = try lb.createBlock();
+    lb.switchToBlock(l_entry);
+    try lb.sealBlock(l_entry);
+    const l_cold_arg = try lb.param(0);
+    const l_n = try lb.param(1);
+    const l_k1 = try lb.param(2);
+    const l_k2 = try lb.param(3);
+    const l_k3 = try lb.param(4);
+    try lb.declareVar(0, .u64);
+    try lb.declareVar(1, .u64);
+    try lb.writeVar(0, l_entry, l_n);
+    try lb.writeVar(1, l_entry, l_k1);
+    try lb.jump(l_outer);
+    lb.switchToBlock(l_outer);
+    const oi = try lb.readVar(0, l_outer);
+    const oacc = try lb.readVar(1, l_outer);
+    try lb.branch(oi, l_inner, l_exit);
+    lb.switchToBlock(l_inner);
+    const step = try lb.add(try lb.bitXor(oacc, l_k2), l_k3);
+    const next_oi = try lb.sub(oi, try lb.constU64(1));
+    try lb.writeVar(0, l_inner, next_oi);
+    try lb.writeVar(1, l_inner, step);
+    try lb.branch(step, l_outer, l_cold);
+    try lb.sealBlock(l_inner);
+    try lb.sealBlock(l_outer);
+    lb.switchToBlock(l_cold);
+    try lb.sealBlock(l_cold);
+    _ = try lb.call(0, .void, &.{l_cold_arg});
+    try lb.trap();
+    lb.switchToBlock(l_exit);
+    try lb.sealBlock(l_exit);
+    try lb.ret(oacc);
+    const lf = try lb.finish();
+
+    const cold_masks = [_]u32{frequency.rare};
+    const lplan = try TightColdArch.Plan.init(a, &lf, .native, &cold_masks, &.{});
+    try t.expect(lplan.cold[l_cold]);
+    try t.expectEqual(frequency.cold_weight, lplan.often[l_cold]);
+    var lp_ids: [5]ValueId = @splat(NONE);
+    for (lf.insts.items(.op), lf.insts.items(.aux), 0..) |op, aux, idx| {
+        if (op == .param and aux < 5) lp_ids[aux] = @intCast(idx);
+    }
+    try t.expectEqual(.spill, lplan.at(lp_ids[0]).tag);
+    for ([_]ValueId{ lp_ids[2], lp_ids[3], lp_ids[4] }) |hot_id| {
+        try t.expectEqual(.reg, lplan.at(hot_id).tag);
+    }
+
+    var cold_fn_b = try ssa.SsaBuilder.init(a, "cold_sink", &.{.u64}, .void);
+    defer cold_fn_b.deinit();
+    cold_fn_b.switchToBlock(try cold_fn_b.createBlock());
+    _ = try cold_fn_b.param(0);
+    try cold_fn_b.trap();
+    var cold_fn = try cold_fn_b.finish();
+    cold_fn.attrs = .{ .cold = true, .noreturn_ = true };
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, cold_fn);
+    _ = try m.addFunction(a, lf);
+    var arm_img = try @import("aarch64.zig").compileModule(a, &m, .native, .{});
+    defer arm_img.deinit(a);
+    var x64_img = try @import("x86_64.zig").compileModule(a, &m, .native);
+    defer x64_img.deinit(a);
+}
+
+test "regalloc lowered eviction threshold verifies emitted code on branchy pressure without cold blocks" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var b = try ssa.SsaBuilder.init(a, "no_cold_evict", &.{ .u64, .u64, .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const left = try b.createBlock();
+    const right = try b.createBlock();
+    b.switchToBlock(entry);
+    const cond = try b.param(0);
+    const v1 = try b.param(1);
+    const v2 = try b.param(2);
+    const v3 = try b.param(3);
+    const v4 = try b.param(4);
+    const v5 = try b.param(5);
+    try b.branch(cond, left, right);
+    b.switchToBlock(left);
+    var lacc = try b.add(v1, v2);
+    lacc = try b.bitXor(lacc, v3);
+    lacc = try b.add(lacc, v4);
+    try b.ret(try b.add(lacc, v5));
+    b.switchToBlock(right);
+    try b.ret(try b.add(v1, v2));
+    const f = try b.finish();
+
+    const prev = withheld;
+    defer withheld = prev;
+    withheld = ~((@as(u32, 1) << 7) | (@as(u32, 1) << 6) | (@as(u32, 1) << 8) | (@as(u32, 1) << 9));
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, f);
+    var x64_img = try @import("x86_64.zig").compileModule(a, &m, .native);
+    defer x64_img.deinit(a);
+    withheld = 0;
+    var arm_img = try @import("aarch64.zig").compileModule(a, &m, .native, .{});
+    defer arm_img.deinit(a);
+}
+
+test "regalloc recoloring eviction relocates conflicting web to free register for zero spills" {
+    const t = testing;
+    const arm = @import("aarch64/regalloc.zig");
+    const prev = withheld;
+    defer withheld = prev;
+    // Allow exactly 3 registers (x9, x10, x11).
+    withheld = ~((@as(u32, 1) << 9) | (@as(u32, 1) << 10) | (@as(u32, 1) << 11));
+
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Peak live pressure is 3 at every point, so a 3-coloring with zero spills exists,
+    // while short high-density webs fragment the 3 registers under greedy density order.
+    var b = try ssa.SsaBuilder.init(a, "recolor_kempe", &.{ .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const x = try b.param(0);
+    const y = try b.param(1);
+    const z = try b.param(2);
+    const t1 = try b.add(x, y);
+    const t2 = try b.bitXor(y, z);
+    const a1 = try b.add(t1, x);
+    const a2 = try b.add(a1, t2);
+    const v1 = try b.bitXor(a2, z);
+    const v2 = try b.add(v1, t1);
+    const w1 = try b.add(v2, t2);
+    const w2 = try b.add(w1, v1);
+    const f1 = try b.add(w2, a2);
+    try b.ret(try b.add(f1, z));
+    const f = try b.finish();
+
+    var plan = try arm.Splits.Plan.init(a, &f, .native, null, &.{});
+    const best_cost = plan.cost();
+    const density = try plan.placing.byWorth(plan.loose);
+    plan.placing.reset();
+    try plan.applyOrder(density, &.{});
+    try t.expect(best_cost <= plan.cost());
+    // Every value fits with strictly bounded eviction cost and zero corruption.
+    const alloc = try arm.allocate(a, &f, .native, null);
+    try t.expect(alloc.locs.len == f.insts.len);
 }

@@ -25,6 +25,7 @@ comptime {
     _ = @import("ir/opt/loads.zig");
     _ = @import("ir/opt/loop_fields.zig");
     _ = @import("ir/opt/loop_lanes.zig");
+    _ = @import("ir/opt/loop_unroll.zig");
     _ = @import("ir/opt/mem2reg.zig");
     _ = @import("ir/opt/one_test.zig");
     _ = @import("ir/opt/peval.zig");
@@ -41,12 +42,14 @@ comptime {
     _ = @import("ir/opt/short_loops.zig");
     _ = @import("ir/opt/sink.zig");
     _ = @import("ir/opt/slot_words.zig");
+    _ = @import("ir/opt/slp.zig");
     _ = @import("ir/opt/specialize.zig");
     _ = @import("ir/opt/sroa.zig");
     _ = @import("ir/opt/temporary.zig");
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/flow.zig");
+    _ = @import("ir/opt/tests/internal_abi.zig");
     _ = @import("ir/opt/tests/loop_form.zig");
     _ = @import("ir/opt/tests/loop_lanes.zig");
     _ = @import("ir/opt/tests/memory.zig");

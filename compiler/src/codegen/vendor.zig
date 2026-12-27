@@ -6,6 +6,7 @@ pub const wasm = @import("wasm_vendor.zig");
 const ssa = @import("../ir/ssa/mod.zig");
 const asmr = @import("assembler.zig");
 const arm_asm = @import("aarch64/asm.zig");
+const x86_asm = @import("x86_64/asm.zig");
 const Target = ssa.convention.Target;
 const mem = std.mem;
 
@@ -72,9 +73,12 @@ pub const Row = union(enum) {
 ///
 /// These stay calls. A load or a store of several registers and a prefetch touch memory. A table of more than one
 /// register needs neighbours. A sum of four floats is two instructions. A conversion between a float and an integer of
-/// 32 or 64 bits has a general register on one side and a vector register on the other. On x86-64 every one does: its
-/// vectors are in memory between two operations, so there is no register to choose yet.
+/// 32 or 64 bits has a general register on one side and a vector register on the other. On x86-64 pure 128-bit
+/// integer/crypto/shuffle SSE register-only vector instructions (`0F 38`, `66 0F 38`, `66 0F`, plus `sha256rnds2`
+/// with implicit `xmm0`) inline into `ssa.Encoded.X86`; MXCSR-dependent FP, partial-result, wider YMM/ZMM, immediate,
+/// and GPR forms stay calls.
 pub fn single(a: mem.Allocator, target: Target, called: Call) !?ssa.Machine.One {
+    if (target == .sysv or target == .win64) return singleX86(a, called);
     if (target != .apple_arm64 and target != .aapcs64) return null;
     const count = called.in.len;
     if (count == 0 or count > ssa.Encoded.most or called.out.len != 1) return null;
@@ -140,6 +144,99 @@ fn assembled(a: mem.Allocator, text: []const u8, names: [ssa.Encoded.most]u5, wi
         return if (err == error.OutOfMemory) error.OutOfMemory else null;
     o.finish() catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
     return if (o.bytes.items.len == 4) mem.readInt(u32, o.bytes.items[0..4], .little) else null;
+}
+
+fn xmmIndex(name: []const u8) ?u4 {
+    const r = x86_asm.register(name) orelse return null;
+    if (r.class != .vector or r.size != 16 or r.upper) return null;
+    return r.n;
+}
+
+const ParsedSse = struct { has_66: bool, map_0f38: bool, opcode: u8, reg: u4, rm: u4 };
+
+/// Parses a single legacy SSE register-register instruction (`[66] [REX.RB] 0F [38] op ModRM`) with no immediate.
+fn parseSseBytes(bytes: []const u8) ?ParsedSse {
+    var at: usize = 0;
+    if (at >= bytes.len) return null;
+    const has_66 = bytes[at] == 0x66;
+    if (has_66) at += 1;
+    var r_hi: u4 = 0;
+    var b_hi: u4 = 0;
+    if (at < bytes.len and (bytes[at] & 0xf0) == 0x40) {
+        const rex = bytes[at];
+        if ((rex & 0x0a) != 0) return null;
+        r_hi = @intCast(((rex >> 2) & 1) << 3);
+        b_hi = @intCast((rex & 1) << 3);
+        at += 1;
+    }
+    if (at >= bytes.len or bytes[at] != 0x0f) return null;
+    at += 1;
+    if (at >= bytes.len) return null;
+    const map_0f38 = bytes[at] == 0x38;
+    if (map_0f38) {
+        at += 1;
+    } else if (bytes[at] == 0x3a) {
+        return null;
+    }
+    if (bytes.len - at != 2) return null;
+    const modrm = bytes[at + 1];
+    if ((modrm & 0xc0) != 0xc0) return null;
+    return .{
+        .has_66 = has_66,
+        .map_0f38 = map_0f38,
+        .opcode = bytes[at],
+        .reg = r_hi | @as(u4, @intCast((modrm >> 3) & 7)),
+        .rm = b_hi | @as(u4, @intCast(modrm & 7)),
+    };
+}
+
+/// Assembles an x86-64 `Call` and packs a pure 128-bit register-only SSE instruction into `ssa.Encoded.X86`.
+fn singleX86(a: mem.Allocator, called: Call) !?ssa.Machine.One {
+    const count = called.in.len;
+    if (count == 0 or count > ssa.Encoded.most or called.out.len != 1) return null;
+    if (mem.findAny(u8, called.text, "\n;") != null) return null;
+    const out_reg = xmmIndex(called.out[0]) orelse return null;
+    var in_regs: [ssa.Encoded.most]u4 = undefined;
+    for (called.in, 0..) |name, i| in_regs[i] = xmmIndex(name) orelse return null;
+
+    var o: asmr.Output = .{ .a = a, .underscore = false };
+    var t: x86_asm.Target = .{};
+    asmr.assemble(&o, called.text, x86_asm.Target.comments, &t) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    o.finish() catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    if (o.refs.items.len != 0) return null;
+
+    const p = parseSseBytes(o.bytes.items) orelse return null;
+    const encoded: ssa.Encoded.X86 = switch (count) {
+        3 => blk: {
+            if (p.has_66 or !p.map_0f38 or in_regs[0] != out_reg or in_regs[1] == out_reg or in_regs[2] != 0) {
+                return null;
+            }
+            if (p.reg != in_regs[0] or p.rm != in_regs[1]) return null;
+            break :blk .{ .kind = .op_0f38_xmm0, .opcode = p.opcode, .onto = true };
+        },
+        2 => blk: {
+            if (in_regs[0] != out_reg or in_regs[1] == out_reg or p.reg != in_regs[0] or p.rm != in_regs[1]) {
+                return null;
+            }
+            const kind: ssa.Encoded.X86.Kind = if (p.map_0f38)
+                (if (p.has_66) .op_66_0f38 else .op_0f38)
+            else if (p.has_66)
+                .op_66_0f
+            else
+                return null;
+            break :blk .{ .kind = kind, .opcode = p.opcode, .onto = true };
+        },
+        1 => blk: {
+            if (p.reg != out_reg or p.rm != in_regs[0] or !p.has_66 or !p.map_0f38) return null;
+            break :blk .{ .kind = .op_66_0f38, .opcode = p.opcode, .onto = false };
+        },
+        else => return null,
+    };
+    if (!encoded.isValid()) return null;
+    const code = encoded.encode();
+    std.debug.assert(code.takes(count));
+    return .{ .code = code, .words = false, .in = undefined, .count = @intCast(count), .out = undefined };
 }
 
 /// Null for a name that no row covers.
@@ -214,5 +311,86 @@ test "codegen.vendor what is one instruction on registers, and what stays a call
             try t.expectEqual(count, got.count);
             try t.expectEqual(mem.startsWith(u8, name, "crc32"), got.words);
         } else try t.expectEqual(null, found);
+    }
+}
+
+test "codegen.vendor x86-64 128-bit SSE register-only intrinsics encode cleanly" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const V = struct {
+        fn v(size: u8, count: u8) Shape {
+            return .{ .vector = .{ .size = size, .count = count } };
+        }
+    }.v;
+    const bytes = V(1, 16);
+    const words = V(4, 4);
+    const f32x4 = V(4, 4);
+    const f64x2 = V(8, 2);
+    const wide = V(1, 32);
+    const i32_s: Shape = .{ .int = 4 };
+    const one_c: Shape = .{ .constant = 1 };
+    const Want = struct { ssa.Encoded.X86.Kind, u8, bool, u8 };
+    const Case = struct { []const u8, []const Shape, Shape, ?Want };
+    for ([_]Case{
+        .{ "sha256rnds2", &.{ words, words, words }, words, .{ .op_0f38_xmm0, 0xcb, true, 3 } },
+        .{ "sha256msg1", &.{ words, words }, words, .{ .op_0f38, 0xcc, true, 2 } },
+        .{ "sha256msg2", &.{ words, words }, words, .{ .op_0f38, 0xcd, true, 2 } },
+        .{ "sha1msg1", &.{ words, words }, words, .{ .op_0f38, 0xc9, true, 2 } },
+        .{ "sha1msg2", &.{ words, words }, words, .{ .op_0f38, 0xca, true, 2 } },
+        .{ "sha1nexte", &.{ words, words }, words, .{ .op_0f38, 0xc8, true, 2 } },
+        .{ "aesni.aesenc", &.{ bytes, bytes }, bytes, .{ .op_66_0f38, 0xdc, true, 2 } },
+        .{ "aesni.aesenclast", &.{ bytes, bytes }, bytes, .{ .op_66_0f38, 0xdd, true, 2 } },
+        .{ "aesni.aesdec", &.{ bytes, bytes }, bytes, .{ .op_66_0f38, 0xde, true, 2 } },
+        .{ "aesni.aesdeclast", &.{ bytes, bytes }, bytes, .{ .op_66_0f38, 0xdf, true, 2 } },
+        .{ "aesni.aesimc", &.{bytes}, bytes, .{ .op_66_0f38, 0xdb, false, 1 } },
+        .{ "ssse3.pshuf.b.128", &.{ bytes, bytes }, bytes, .{ .op_66_0f38, 0x00, true, 2 } },
+        .{ "sse41.packusdw", &.{ words, words }, V(2, 8), .{ .op_66_0f38, 0x2b, true, 2 } },
+        .{ "sse41.phminposuw", &.{V(2, 8)}, V(2, 8), .{ .op_66_0f38, 0x41, false, 1 } },
+        .{ "sse2.packssdw.128", &.{ words, words }, V(2, 8), .{ .op_66_0f, 0x6b, true, 2 } },
+        .{ "sse2.pavg.b", &.{ bytes, bytes }, bytes, .{ .op_66_0f, 0xe0, true, 2 } },
+        .{ "sse2.pmadd.wd", &.{ V(2, 8), V(2, 8) }, words, .{ .op_66_0f, 0xf5, true, 2 } },
+        .{ "sse2.psad.bw", &.{ bytes, bytes }, V(8, 2), .{ .op_66_0f, 0xf6, true, 2 } },
+        .{ "vgf2p8mulb.128", &.{ bytes, bytes }, bytes, .{ .op_66_0f38, 0xcf, true, 2 } },
+        // MXCSR-dependent FP ops, partial-result ops (extrq), scalar F2/F3, immediate, YMM, GPR, and flag forms stay
+        // calls.
+        .{ "sse2.cvtps2dq", &.{f32x4}, words, null },
+        .{ "sse2.cvttpd2dq", &.{f64x2}, words, null },
+        .{ "sse2.min.pd", &.{ f64x2, f64x2 }, f64x2, null },
+        .{ "sse.min.ps", &.{ f32x4, f32x4 }, f32x4, null },
+        .{ "sse.rcp.ps", &.{f32x4}, f32x4, null },
+        .{ "sse4a.extrq", &.{ V(8, 2), bytes }, V(8, 2), null },
+        .{ "sse.rcp.ss", &.{f32x4}, f32x4, null },
+        .{ "sse.min.ss", &.{ f32x4, f32x4 }, f32x4, null },
+        .{ "sse2.min.sd", &.{ f64x2, f64x2 }, f64x2, null },
+        .{ "sha1rnds4", &.{ words, words, one_c }, words, null },
+        .{ "pclmulqdq", &.{ V(8, 2), V(8, 2), one_c }, V(8, 2), null },
+        .{ "aesni.aeskeygenassist", &.{ bytes, one_c }, bytes, null },
+        .{ "avx2.pshuf.b", &.{ wide, wide }, wide, null },
+        .{ "aesni.aesenc.256", &.{ wide, wide }, wide, null },
+        .{ "bmi.pext.32", &.{ i32_s, i32_s }, i32_s, null },
+        .{ "sse41.ptestnzc", &.{ bytes, bytes }, i32_s, null },
+        .{ "sse.comilt.ss", &.{ f32x4, f32x4 }, i32_s, null },
+    }) |case| {
+        const name, const args, const out, const want = case;
+        errdefer std.debug.print("x86 vendor: {s}\n", .{name});
+        for ([_]Target{ .sysv, .win64 }) |target| {
+            const row = find(target, try mem.concat(a, u8, &.{ "llvm.x86.", name })) orelse return error.NoRow;
+            try t.expect(row.x86.registerOnly());
+            const found = try single(a, target, try row.call(a, args, &.{out}, false));
+            if (want) |w| {
+                const kind, const opcode, const onto, const count = w;
+                const got = found orelse return error.StaysACall;
+                try t.expectEqual(@as(?ssa.VectorOp, null), binaryVector(got));
+                try t.expect(!got.words);
+                try t.expectEqual(count, got.count);
+                try t.expectEqual(onto, got.code.onto);
+                const decoded = ssa.Encoded.X86.decode(got.code) orelse return error.InvalidEncoding;
+                try t.expectEqual(kind, decoded.kind);
+                try t.expectEqual(opcode, decoded.opcode);
+                try t.expectEqual(onto, decoded.onto);
+            } else try t.expectEqual(@as(?ssa.Machine.One, null), found);
+        }
     }
 }

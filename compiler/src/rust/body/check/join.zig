@@ -123,8 +123,8 @@ fn fits(c: anytype, e: E, from: T, to: T) !?Step {
 }
 
 fn unsizes(c: anytype, source: T, target: T) !bool {
-    const from = c.table.shallow(source);
-    const to = c.table.shallow(target);
+    const from = try calls.known(c, source);
+    const to = try calls.known(c, target);
     const x = c.ts.get(from);
     const y = c.ts.get(to);
     if (x == .infer and x.infer.kind == .general or y == .infer) return false;

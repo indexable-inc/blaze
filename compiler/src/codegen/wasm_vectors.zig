@@ -404,6 +404,18 @@ fn operation(b: *Body, o: Op, aux: u32, in: Inputs) !void {
             try simd(b, op.narrow16);
             try lane(b, op.lane64, 0);
         },
+        .vshuf_u32x4 => {
+            if (b.f.insts.items(.op)[in.ids[1]] != .const_u64) return error.UnsupportedWasmOperation;
+            const imm8 = std.math.cast(u8, b.f.constValueAt(in.ids[1])) orelse return error.UnsupportedWasmOperation;
+            try in.vector(b, 0);
+            try in.vector(b, 0);
+            var mask: [16]u8 = undefined;
+            for (0..4) |lane_i| {
+                const src_lane: u8 = (imm8 >> @intCast(2 * lane_i)) & 3;
+                for (0..4) |byte| mask[4 * lane_i + byte] = 4 * src_lane + @as(u8, @intCast(byte));
+            }
+            try shuffle(b, mask);
+        },
         // A product and a sum with one rounding are in no engine without a flag, a shift for each lane by its own
         // number is only on ARM, and code for that processor has no meaning here.
         else => return error.UnsupportedWasmOperation,

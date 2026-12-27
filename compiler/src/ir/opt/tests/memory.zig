@@ -878,3 +878,31 @@ test "ir.effects share a returned quotient but preserve the first possible trap"
         try t.expectEqual(@as(u32, if (same) 1 else 2), count);
     }
 }
+
+test "MemorySSA Access.init tolerates pending mid-pass operands past insts.len" {
+    const t = testing;
+    const a = t.allocator;
+    const Access = @import("../memory_ssa.zig").Access;
+
+    var b = try ssa.SsaBuilder.init(a, "mid_pass_shl", &.{ .ptr, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    b.switchToBlock(entry);
+    const p = try b.param(0);
+    const idx = try b.param(1);
+    const c = try b.constU64(2);
+    const scaled = try b.shl(idx, c);
+    const addr = try b.add(p, scaled);
+    try b.store32(addr, idx, 0);
+    try b.ret(idx);
+    var f = try b.finish();
+    defer f.deinit(a);
+    f.param_noalias_mask = 1;
+
+    // Simulate a scalar pass hoisting a constant into `added` (`id == f.insts.len`) before compaction.
+    const pending_id: ssa.ValueId = @intCast(f.insts.len);
+    f.insts.items(.rhs)[scaled] = pending_id;
+    const access = Access.init(&f, addr, 0, 4);
+    try t.expect(access.base == .unknown);
+    try t.expect(Access.init(&f, pending_id, 0, 4).base == .unknown);
+}

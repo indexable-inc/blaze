@@ -5,6 +5,7 @@ const squeeze = @import("../fast/squeeze.zig");
 const add = ssa.digest.add;
 const tables = @import("unwind_tables.zig");
 const Hash = std.crypto.hash.sha2.Sha256;
+const KeyHash = std.crypto.hash.Blake3;
 const A = std.mem.Allocator;
 const S = []const u8;
 const Io = std.Io;
@@ -52,7 +53,7 @@ pub const Inventory = struct {
                 const key = maybe orelse continue;
                 if ((try seen.getOrPut(p.a, key)).found_existing) continue;
                 w.bytes.clearRetainingCapacity();
-                if (try Store.saveCode(&w, result)) sink.emit(sink.context, p.domain, key, w.bytes.items);
+                if (try Store.saveCode(&w, {}, 0, result)) sink.emit(sink.context, p.domain, key, w.bytes.items);
             }
             return;
         }
@@ -84,7 +85,7 @@ pub const Store = struct {
         cpu: @import("../cpu_features.zig").CpuFeatures,
         m: *const ssa.Module,
     ) !Store {
-        return .{ .pack = try .openPack(a, io, home, options, @tagName(target), cpu, m, null) };
+        return .{ .pack = try .openPack(a, io, home, options, @tagName(target), cpu, m, .native) };
     }
 
     /// Once per group of functions with final masks. Install verified
@@ -101,11 +102,11 @@ pub const Store = struct {
     }
 
     /// Called by disjoint jobs after inlining, vectorization and publication
-    /// of the exact callee masks seen by this allocation. Numbers in the SSA
-    /// for direct calls are rebound before the merge resolves addresses.
+    /// of the exact callee masks seen by this allocation. Module references
+    /// in the SSA are rebound before the merge resolves addresses.
     fn keyOf(s: *const Store, f: *const ssa.Function, masks: ?[]const u32) ?pack.Key {
         if (f.machine != null) return null;
-        var h = Hash.init(.{});
+        var h = KeyHash.init(.{});
         var body = f.*;
         if (builtin.is_test and s.pack.options.omit_instructions) body.insts = .{};
         ssa.digest.nativeBody(&h, body);
@@ -117,7 +118,9 @@ pub const Store = struct {
                 }
             }
         }
-        return h.finalResult();
+        var out: pack.Key = undefined;
+        h.final(&out);
+        return out;
     }
 
     pub fn take(s: *Store, a: A, i: usize, f: *const ssa.Function, masks: ?[]const u32, result: anytype) A.Error!bool {
@@ -126,9 +129,15 @@ pub const Store = struct {
         const T = std.meta.Child(@TypeOf(result));
         const x = r.one(a, T.Saved) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.OutOfStep => return false,
+            error.OutOfStep => {
+                s.pack.keys[i] = null;
+                return false;
+            },
         };
-        if (!x.rebind(f)) return false;
+        if (!x.rebind(f)) {
+            s.pack.keys[i] = null;
+            return false;
+        }
         result.restore(x);
         return true;
     }
@@ -136,10 +145,10 @@ pub const Store = struct {
     /// After all checks and before addresses are written into the patches.
     pub fn capture(s: *Store, results: anytype) A.Error!void {
         if (s.inventory) |inv| try inv.collect(&s.pack, results);
-        return s.pack.publish(results, saveCode);
+        return s.pack.publish(results, {}, saveCode);
     }
 
-    fn saveCode(w: *squeeze.Writer, result: anytype) A.Error!bool {
+    fn saveCode(w: *squeeze.Writer, _: void, _: usize, result: anytype) A.Error!bool {
         const saved = result.save(result.frame catch return false);
         try w.one(@TypeOf(saved), &saved);
         return true;
