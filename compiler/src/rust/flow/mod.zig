@@ -416,7 +416,20 @@ fn members(
         };
         _ = c.out catch |err| if (err == error.OutOfMemory) return err;
     }
-    const parent = try finish(a, ts, &proved, q, facts);
+    const parent = finish(a, ts, &proved, q, facts) catch |err| switch (err) {
+        error.GapOutlives => {
+            var child_fault: ?Fault = null;
+            for (inner) |c| {
+                const res = c.out catch |child_err| switch (child_err) {
+                    error.GapOutlives => continue,
+                    else => return child_err,
+                };
+                if (res == .fault and child_fault == null) child_fault = res.fault;
+            }
+            return if (child_fault) |f| .{ .fault = f } else err;
+        },
+        else => return err,
+    };
     if (parent == .fault) return parent;
     for (inner) |c| switch (try c.out) {
         .fault => |f| return .{ .fault = f },

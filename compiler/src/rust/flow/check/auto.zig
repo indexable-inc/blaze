@@ -11,6 +11,8 @@ const solve = @import("../../types/solve/root.zig");
 const bounds = @import("../../types/solve/bounds.zig");
 const infer = @import("../../types/infer.zig");
 const T = ty.Term;
+const max_depth = ty.nesting_limit;
+const assert = std.debug.assert;
 
 pub fn Auto(comptime Q: type) type {
     return struct {
@@ -26,11 +28,19 @@ pub fn Auto(comptime Q: type) type {
         known: *[2]IdMap(T, bool),
         /// Goals left. Bounds the walk through types that grow.
         budget: *u32,
-        /// Look below a type without lifetimes too: an impl there can still name one that has to be checked.
-        thorough: bool = false,
         /// Below an opaque type. The body that made it proved its type well formed for the lifetimes
         /// that the type has, which are erased here, so a projection in it has a value.
         formed: bool = false,
+        active: ?*const Active = null,
+        /// Shallowest active ancestor depth relied on by a provisional `true` in the current proof subtree.
+        cycle_depth: ?*usize = null,
+
+        const Active = struct { goal: T, formed: bool, depth: usize, up: ?*const Active };
+
+        fn spend(s: S) !void {
+            if (s.budget.* == 0) return error.GapRegionGoals;
+            s.budget.* -= 1;
+        }
 
         /// Whether `t`, an erased type, has the trait whatever its lifetimes are. The solver proved it for some.
         pub fn holds(s: S, tr: Def, t: T, depth: usize) anyerror!bool {
@@ -39,17 +49,34 @@ pub fn Auto(comptime Q: type) type {
 
         /// The same for any trait and its arguments. One that is not auto needs an impl or a bound.
         fn anyway(s: S, tr: Def, list: T, depth: usize) anyerror!bool {
-            if (depth == 64) return false;
+            if (depth >= max_depth) return false;
             const goal = try s.ts.traitGoal(tr, list);
-            const slot = try s.known[@intFromBool(s.formed)].getOrPut(s.a, goal);
-            // A cycle holds when the rest does.
-            if (slot.found_existing) return slot.value_ptr.*;
-            slot.value_ptr.* = true;
-            if (s.budget.* == 0) return error.GapRegionGoals;
-            s.budget.* -= 1;
-            const answer = try s.regardless(tr, goal, list, depth + 1);
-            try s.known[@intFromBool(s.formed)].put(s.a, goal, answer);
-            return answer;
+            if (s.known[@intFromBool(s.formed)].get(goal)) |cached| return cached;
+            var cur = s.active;
+            while (cur) |node| : (cur = node.up) {
+                if (node.goal == goal and node.formed == s.formed) {
+                    // A cycle holds provisionally until its enclosing ancestor finishes.
+                    if (s.cycle_depth) |hit| hit.* = @min(hit.*, node.depth);
+                    return true;
+                }
+            }
+            try s.spend();
+            var child_cycle: usize = std.math.maxInt(usize);
+            const frame: Active = .{ .goal = goal, .formed = s.formed, .depth = depth, .up = s.active };
+            var next = s;
+            next.active = &frame;
+            next.cycle_depth = &child_cycle;
+            const answer = try next.regardless(tr, goal, list, depth + 1);
+            if (!answer) {
+                try s.known[@intFromBool(s.formed)].put(s.a, goal, false);
+                return false;
+            }
+            if (child_cycle < depth) {
+                if (s.cycle_depth) |hit| hit.* = @min(hit.*, child_cycle);
+                return true;
+            }
+            try s.known[@intFromBool(s.formed)].put(s.a, goal, true);
+            return true;
         }
 
         fn regardless(s: S, tr: Def, written: T, given: T, depth: usize) !bool {
@@ -58,12 +85,16 @@ pub fn Auto(comptime Q: type) type {
             var vague: Vague = .{ .ts = s.ts };
             _ = try vague.visit(given);
             // Every lifetime is `'static` or one that a type binds: nothing could change.
-            if (!s.thorough and !vague.found and !flags.has_param and !flags.has_alias) return true;
+            if (!vague.found and !flags.has_param and !flags.has_alias) return true;
+            const kept = try fold.eraseVague(s.ts, given);
+            const raw = s.ts.items(kept)[0].term();
             const list = try fold.erase(s.ts, given);
             const goal = try fold.erase(s.ts, written);
             const t = s.ts.items(list)[0].term();
-            if (!outlives.mentions(s.ts, list)) {
-                if (!auto) for (s.ts.items(s.env)) |p| if (try s.says(p.term(), goal, 0)) return true;
+            switch (try s.envCheck(tr, kept, list, goal, auto)) {
+                .holds => return true,
+                .shadowed => if (auto) return false,
+                .none => {},
             }
             if (!auto) {
                 const known = try s.settled(given, depth) orelse return false;
@@ -75,7 +106,7 @@ pub fn Auto(comptime Q: type) type {
             }
             if (auto) switch (s.ts.get(t)) {
                 .prim, .arbitrary_int, .fn_def, .fn_ptr, .param, .dynamic, .foreign, .err => return true,
-                .alias => |v| return s.alias(tr, t, v, depth),
+                .alias => |v| return s.alias(tr, t, v, s.ts.get(raw).alias.args, depth),
                 else => {},
             };
             // An impl is written for what an item stands for: `impl Send for P<&'static u8>` and `P<X::T>`.
@@ -91,7 +122,7 @@ pub fn Auto(comptime Q: type) type {
                 return s.ts.tag(t) == .alias and try s.declares(s.ts.get(t).alias, goal) or
                     try s.language(tr, list, depth);
             }
-            switch (s.ts.get(t)) {
+            switch (s.ts.get(raw)) {
                 .adt => |v| {
                     const info = try s.q.adt(v.def);
                     if (info.flags.phantom_data) return s.each(tr, v.args, depth);
@@ -99,7 +130,7 @@ pub fn Auto(comptime Q: type) type {
                         for (variant.fields) |f| {
                             if (!try s.holds(
                                 tr,
-                                try fold.erase(s.ts, try fold.subst(s.ts, try s.q.typeOf(f), v.args)),
+                                try fold.eraseVague(s.ts, try fold.subst(s.ts, try s.q.typeOf(f), v.args)),
                                 depth,
                             )) {
                                 return false;
@@ -287,7 +318,7 @@ pub fn Auto(comptime Q: type) type {
 
         fn each(s: S, tr: Def, list: T, depth: usize) !bool {
             for (s.ts.items(list)) |arg| {
-                if (arg.sort == .ty and !try s.holds(tr, try fold.erase(s.ts, arg.term()), depth)) return false;
+                if (arg.sort == .ty and !try s.holds(tr, try fold.eraseVague(s.ts, arg.term()), depth)) return false;
             }
             return true;
         }
@@ -309,30 +340,44 @@ pub fn Auto(comptime Q: type) type {
 
         /// A bound that the item declares holds for all of its arguments. One in scope can be about
         /// some lifetimes, unless the type has none.
-        fn alias(s: S, tr: Def, t: T, v: @FieldType(ty.Kind, "alias"), depth: usize) !bool {
-            if (!outlives.mentions(s.ts, t)) return true;
+        fn alias(s: S, tr: Def, t: T, v: @FieldType(ty.Kind, "alias"), kept_args: ty.List, depth: usize) !bool {
+            if (v.kind != .opaque_ and !outlives.mentions(s.ts, t)) return true;
             const goal = try s.ts.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)}));
             if (try s.declares(v, goal)) return true;
-            for (s.ts.items(s.env)) |p| if (p.term() == goal) return false;
-            if (v.kind == .projection) return s.holds(tr, try s.value(v, depth) orelse return false, depth);
+            if (v.kind == .projection) return s.holds(tr, try s.value(v, kept_args, depth) orelse return false, depth);
             if (v.kind != .opaque_) return false;
             var inside = s;
             inside.formed = true;
             const owner = query.definer(s.q, v.def) orelse return false;
-            const args = try query.front(s.q, s.ts, v.def, v.args);
+            const kept = try query.front(s.q, s.ts, v.def, kept_args);
             if (s.q.parent(owner)) |p| {
                 if (s.q.kind(p) == .trait) {
+                    const args = try query.front(s.q, s.ts, v.def, v.args);
+                    const own = try query.front(s.q, s.ts, owner, args);
                     const snap = s.table.snapshot();
                     defer s.table.rollback(snap);
                     var solver = solve.Solver(Q).init(s.q, s.table, s.cache, s.env);
                     solver.ts = s.ts;
-                    const found = @import("../../types/hidden.zig").find(&solver, owner, v.def, args) catch |err|
+                    const from = solver.provider(owner, own) catch |err|
                         return if (err == error.OutOfMemory) err else false;
-                    const hidden = try s.table.resolve(found orelse return false);
-                    return !s.ts.flags(hidden).has_infer and try inside.holds(tr, try fold.erase(s.ts, hidden), depth);
+                    const prov = from orelse return false;
+                    const target = if (prov.def == owner)
+                        try fold.subst(s.ts, try s.q.revealed(v.def), kept)
+                    else blk: {
+                        const found = @import("../../types/hidden.zig").find(&solver, owner, v.def, args) catch |err|
+                            return if (err == error.OutOfMemory) err else false;
+                        const hidden = try s.table.resolve(found orelse return false);
+                        if (s.ts.flags(hidden).has_infer) return false;
+                        break :blk hidden;
+                    };
+                    return inside.holds(tr, try fold.eraseVague(s.ts, target), depth);
                 }
             }
-            return inside.holds(tr, try fold.erase(s.ts, try fold.subst(s.ts, try s.q.revealed(v.def), args)), depth);
+            return inside.holds(
+                tr,
+                try fold.eraseVague(s.ts, try fold.subst(s.ts, try s.q.revealed(v.def), kept)),
+                depth,
+            );
         }
 
         /// Whether a bound in scope for any lifetimes gives an item without its value: `for<'a> &'a mut T: Tr<'a>`.
@@ -356,7 +401,7 @@ pub fn Auto(comptime Q: type) type {
         }
 
         /// What a projection stands for whatever the lifetimes are, erased.
-        fn value(s: S, v: @FieldType(ty.Kind, "alias"), depth: usize) anyerror!?T {
+        fn value(s: S, v: @FieldType(ty.Kind, "alias"), kept_args: ty.List, depth: usize) anyerror!?T {
             const parent = s.q.parent(v.def) orelse return error.MissingProjectionParent;
             const front = try query.front(s.q, s.ts, parent, v.args);
             const own = s.ts.items(v.args)[s.ts.items(front).len..];
@@ -374,6 +419,12 @@ pub fn Auto(comptime Q: type) type {
                     const x = s.ts.get(p).is_projection;
                     if (x.def == v.def and x.args == args) return x.term.term();
                 }
+            }
+            const self_proj = try s.ts.make(.{ .alias = .{ .kind = v.kind, .def = v.def, .args = args } });
+            switch (try s.envProjection(v.def, args, kept_args, self_proj)) {
+                .found => |val| return val,
+                .shadowed => return null,
+                .none => {},
             }
             const inst = switch (try s.chosen(parent, header, depth, s.formed)) {
                 .impl => |x| x,
@@ -417,14 +468,15 @@ pub fn Auto(comptime Q: type) type {
             for (args, 0..) |*arg, i| {
                 const k = s.ts.get(try fold.erase(s.ts, arg.term()));
                 if (k != .alias or k.alias.kind != .projection) continue;
-                if (depth == 64) return null;
+                if (depth >= max_depth) return null;
                 // A bound in scope can be about the projection itself.
-                var x = try s.value(k.alias, depth + 1) orelse if (i == 0) return null else continue;
+                var x = try s.value(k.alias, k.alias.args, depth + 1) orelse if (i == 0) return null else continue;
                 // The item can stand for one of another type.
-                for (depth + 1..64) |below| {
+                for (depth + 1..max_depth) |below| {
+                    try s.spend();
                     const next = s.ts.get(x);
                     if (next != .alias or next.alias.kind != .projection) break;
-                    const y = try s.value(next.alias, below) orelse break;
+                    const y = try s.value(next.alias, next.alias.args, below) orelse break;
                     if (y == x) break;
                     x = y;
                 }
@@ -438,19 +490,28 @@ pub fn Auto(comptime Q: type) type {
             depth: usize,
             /// What some projection stands for depends on lifetimes.
             lost: bool = false,
+            seen: IdMap(T, T) = .empty,
 
             pub fn visit(w: *Plain, t: T) anyerror!T {
                 const ts = w.s.ts;
                 if (w.lost or !ts.flags(t).has_alias) return t;
+                if (w.seen.get(t)) |known| return known;
+                try w.s.spend();
                 const k = ts.get(t);
-                if (k != .alias or k.alias.kind != .projection) return fold.mapChildren(ts, t, w);
-                if (w.depth < 64) {
-                    if (try w.s.value(k.alias, w.depth + 1)) |x| {
+                if (k != .alias or k.alias.kind != .projection) {
+                    const out = try fold.mapChildren(ts, t, w);
+                    if (!w.lost) try w.seen.put(w.s.a, t, out);
+                    return out;
+                }
+                if (w.depth < max_depth) {
+                    if (try w.s.value(k.alias, k.alias.args, w.depth + 1)) |x| {
                         if (x != t) {
                             // The item can stand for one of another type.
                             w.depth += 1;
                             defer w.depth -= 1;
-                            return w.visit(x);
+                            const out = try w.visit(x);
+                            if (!w.lost) try w.seen.put(w.s.a, t, out);
+                            return out;
                         }
                     }
                 }
@@ -462,6 +523,7 @@ pub fn Auto(comptime Q: type) type {
                     self = ts.items(item.args)[0].term();
                 }
                 w.lost = ts.tag(self) != .param and outlives.mentions(ts, t) and !try w.s.rigid(item);
+                if (!w.lost) try w.seen.put(w.s.a, t, t);
                 return t;
             }
         };
@@ -483,6 +545,187 @@ pub fn Auto(comptime Q: type) type {
             const out = try s.a.alloc(T, preds.len);
             for (out, preds) |*p, pred| p.* = try fold.erase(s.ts, try bounds.existential(s, t, pred.term(), 0));
             return out;
+        }
+
+        const Binding = enum(u2) { none, static, erased };
+
+        /// Matches an env predicate's arguments (under `regions` universally quantified lifetimes)
+        /// against target `eraseVague` arguments. Fixed free lifetimes in `pat` (`.re_erased`) never
+        /// match; each bound lifetime matches `.re_static` (repeatable) or `.re_erased` (at most once).
+        const Cover = struct {
+            ts: ty.Types,
+            bindings: []Binding,
+
+            fn bindRegion(slot: *Binding, tag: ty.Tag) bool {
+                return switch (tag) {
+                    .re_static => if (slot.* == .erased) false else blk: {
+                        slot.* = .static;
+                        break :blk true;
+                    },
+                    .re_erased => if (slot.* != .none) false else blk: {
+                        slot.* = .erased;
+                        break :blk true;
+                    },
+                    else => false,
+                };
+            }
+
+            fn match(w: *Cover, pat: T, val: T, binder_depth: u32, nest: usize) bool {
+                assert(w.bindings.len <= bounds.max_binder_regions);
+                if (nest >= ty.nesting_limit) return false;
+                const pf = w.ts.flags(pat);
+                if (pat == val and !pf.has_hidden and pf.outer <= binder_depth) return true;
+                switch (w.ts.get(pat)) {
+                    .re_bound => |b| {
+                        if (b.depth < binder_depth) return pat == val;
+                        if (b.depth != binder_depth or b.index >= w.bindings.len) return false;
+                        return bindRegion(&w.bindings[b.index], w.ts.tag(val));
+                    },
+                    .re_static => return val == T.re_static,
+                    .re_erased, .re_param, .re_infer, .re_placeholder => return false,
+                    else => {},
+                }
+                const pw = w.ts.words(pat);
+                const vw = w.ts.words(val);
+                if (!ty.alike(pw, vw)) return false;
+                const next_depth = binder_depth + @intFromBool(ty.Types.binds(ty.tagOf(pw[0])));
+                var places = ty.Places.of(pw);
+                while (places.next()) |at| {
+                    if (!w.match(ty.named(pw[at]), ty.named(vw[at]), next_depth, nest + 1)) return false;
+                }
+                return true;
+            }
+        };
+
+        fn coversArgs(s: S, regions: u32, pat: T, val: T) bool {
+            assert(s.ts.tag(pat) == .list);
+            assert(s.ts.tag(val) == .list);
+            if (regions > bounds.max_binder_regions) return false;
+            var buf: [bounds.max_binder_regions]Binding = undefined;
+            const bindings = buf[0..regions];
+            @memset(bindings, .none);
+            var cover: Cover = .{ .ts = s.ts, .bindings = bindings };
+            return cover.match(pat, val, 0, 0);
+        }
+
+        const EnvMatch = enum { none, shadowed, holds };
+
+        /// Deduplicated supertrait closure of `s.env`. Null if binder or bound limits were hit.
+        fn envClosure(s: S, want_proj: bool) !?[]const T {
+            var set: std.array_hash_map.Auto(T, void) = .empty;
+            const initial = s.ts.items(s.env);
+            for (initial) |p| try set.put(s.a, p.term(), {});
+            var i: usize = 0;
+            while (i < set.count()) : (i += 1) {
+                if (i == bounds.long and try bounds.endless(s.a, s.ts, s.q, initial)) return null;
+                const pred = set.keys()[i];
+                const k = s.ts.get(pred);
+                if (k != .is_trait or k.is_trait.polarity != .positive) continue;
+                const p = k.is_trait;
+                for (try s.q.superPredicates(p.trait)) |sup| {
+                    const sk = s.ts.get(sup);
+                    if (sk == .is_trait) {
+                        if (outlives.indifferent(s.q.langOf(sk.is_trait.trait))) continue;
+                    } else if (!want_proj or sk != .is_projection) {
+                        continue;
+                    }
+                    if (s.budget.* == 0) return error.GapRegionGoals;
+                    s.budget.* -= 1;
+                    const next = bounds.implied(s.ts, p, sup) catch |err| switch (err) {
+                        error.BinderOverflow => return null,
+                        else => return err,
+                    };
+                    try set.put(s.a, next, {});
+                }
+            }
+            return set.keys();
+        }
+
+        /// Whether the erased solver can prove `goal` from `s.env` alone (ignoring item/object bounds).
+        pub fn envShadows(s: S, goal: T) !bool {
+            if (s.env == T.no_args) return false;
+            const snap = s.table.snapshot();
+            defer s.table.rollback(snap);
+            var solver = solve.Solver(Q).init(s.q, s.table, s.cache, s.env);
+            solver.ts = s.ts;
+            const found = bounds.search(&solver, goal, .unit) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return true,
+            };
+            return found != null;
+        }
+
+        fn envCheck(s: S, tr: Def, kept: T, list: T, goal: T, auto: bool) !EnvMatch {
+            assert(s.ts.tag(kept) == .list);
+            assert(s.ts.tag(list) == .list);
+            if (s.env == T.no_args) return .none;
+            // Fast path: direct bound in scope avoids allocating the supertrait closure.
+            for (s.ts.items(s.env)) |item| {
+                const k = s.ts.get(item.term());
+                if (k == .is_trait and
+                    k.is_trait.polarity == .positive and
+                    k.is_trait.trait == tr and
+                    s.coversArgs(k.is_trait.regions, k.is_trait.args, kept))
+                {
+                    return .holds;
+                }
+            }
+            const preds = try s.envClosure(false) orelse return if (auto) .shadowed else .none;
+            var direct_shadow = false;
+            for (preds) |pred| {
+                const k = s.ts.get(pred);
+                if (k != .is_trait or k.is_trait.polarity != .positive or k.is_trait.trait != tr) continue;
+                if (s.coversArgs(k.is_trait.regions, k.is_trait.args, kept)) return .holds;
+                if (auto and try fold.erase(s.ts, try s.unbound(k.is_trait.args, k.is_trait.regions)) == list) {
+                    direct_shadow = true;
+                }
+            }
+            if (direct_shadow) return .shadowed;
+            // For non-alias types, check solver env matching so a lifetime-specific bound written
+            // through an associated type cannot be bypassed by structural decomposition. Aliases
+            // normalize through `alias` -> `value` -> `envProjection` instead.
+            const self = s.ts.items(list)[0].term();
+            if (auto and s.ts.tag(self) != .alias and outlives.mentions(s.ts, list) and try s.envShadows(goal)) {
+                return .shadowed;
+            }
+            return .none;
+        }
+
+        const EnvProj = union(enum) { none, shadowed, found: T };
+
+        fn envProjection(s: S, def: Def, args: T, kept_args: T, self_proj: T) !EnvProj {
+            assert(s.ts.tag(args) == .list);
+            assert(s.ts.tag(kept_args) == .list);
+            if (s.env == T.no_args) return .none;
+            const preds = try s.envClosure(true) orelse return if (outlives.mentions(s.ts, args)) .shadowed else .none;
+            for (preds) |pred| {
+                if (s.ts.tag(pred) != .is_projection) continue;
+                const p = s.ts.get(pred).is_projection;
+                if (p.def != def or p.term.sort != .ty) continue;
+                const covered = s.coversArgs(p.regions, p.args, args) or
+                    (kept_args != args and s.coversArgs(p.regions, p.args, kept_args));
+                if (!covered) continue;
+                const val = try fold.erase(s.ts, try s.unbound(p.term.term(), p.regions));
+                if (val != self_proj) return .{ .found = val };
+            }
+            if (outlives.mentions(s.ts, args)) {
+                const snap = s.table.snapshot();
+                defer s.table.rollback(snap);
+                const probe = try s.ts.make(.{ .is_projection = .{
+                    .regions = 0,
+                    .def = def,
+                    .args = args,
+                    .term = .of(.ty, try s.table.fresh(.ty, .general)),
+                } });
+                var solver = solve.Solver(Q).init(s.q, s.table, s.cache, s.env);
+                solver.ts = s.ts;
+                const found = bounds.search(&solver, probe, .unit) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return .shadowed,
+                };
+                if (found != null) return .shadowed;
+            }
+            return .none;
         }
 
         /// Whether a declared bound is the goal, itself or through its supertraits.

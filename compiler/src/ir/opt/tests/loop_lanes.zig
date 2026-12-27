@@ -949,3 +949,341 @@ fn scatter(test_first: bool, start: u64) !void {
         try testing.expectEqualDeep(want.*, got);
     }
 }
+
+test "a 64-bit sum loop interleaves loads with its four vector accumulators" {
+    const a = testing.allocator;
+    for ([_]bool{ false, true }) |down| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "sum64", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const done = try b.createBlock();
+        b.switchToBlock(entry);
+        const mem = try b.param(0);
+        const n = try b.param(3);
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        try b.writeVar(0, entry, if (down) n else zero);
+        try b.writeVar(1, entry, zero);
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        try b.branch(if (down) try b.cmp(.cmp_ne, i, zero) else try b.cmp(.cmp_ult, i, n), body, done);
+        b.switchToBlock(body);
+        const idx = if (down) try b.sub(i, one) else i;
+        const val = try b.load64(try b.gep(mem, idx, 8), 0);
+        try b.writeVar(1, body, try b.add(acc, val));
+        try b.writeVar(0, body, if (down) idx else try b.add(i, one));
+        try b.jump(head);
+        try b.sealBlock(head);
+        try b.sealBlock(body);
+        try b.sealBlock(done);
+        b.switchToBlock(done);
+        try b.ret(acc);
+        const id = try m.addFunction(a, try b.finish());
+        const f = &m.functions.items[id];
+        const lengths = [_]u64{ 0, 1, 2, 3, 7, 15, 16, 31, 32, 33, 64, 97 };
+        var expected: [lengths.len]Outcome = undefined;
+        for (lengths, &expected) |len, *want| {
+            want.* = (try outcome(a, &m, .{ .n = len, .x = 0, .p = 0, .q = 0, .fill = 3 })).?;
+        }
+        try testing.expect(try loop_lanes.run(a, f, a));
+        try ssa.validateModule(a, &m);
+        // The 32-turn unrolled block must interleave each load128 with its vadd_u64x2 (never 2 loads in a row).
+        var found_unrolled = false;
+        for (f.blocks.items) |blk| {
+            var loads: u32 = 0;
+            var prev_load = false;
+            for (blk.inst_start + 1..blk.inst_end) |k| {
+                const inst = f.insts.get(k);
+                if (inst.op == .load128) {
+                    try testing.expect(!prev_load);
+                    prev_load = true;
+                    loads += 1;
+                } else if (inst.op == .v128 and ssa.VectorOp.decode(inst.aux) == .vadd_u64x2) {
+                    prev_load = false;
+                }
+            }
+            if (loads == 16) found_unrolled = true;
+        }
+        try testing.expect(found_unrolled);
+        for (lengths, &expected) |len, *want| {
+            const got = (try outcome(a, &m, .{ .n = len, .x = 0, .p = 0, .q = 0, .fill = 3 })).?;
+            try testing.expectEqualDeep(want.*, got);
+        }
+    }
+    // A load shared by two vector reductions is materialized once and reused by the second sum.
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "sum64_shared", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    try b.declareVar(2, .u64);
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const done = try b.createBlock();
+    b.switchToBlock(entry);
+    const mem = try b.param(0);
+    const n = try b.param(3);
+    const k = try b.param(4);
+    const zero = try b.constU64(0);
+    const one = try b.constU64(1);
+    try b.writeVar(0, entry, zero);
+    try b.writeVar(1, entry, zero);
+    try b.writeVar(2, entry, zero);
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    const s1 = try b.readVar(1, head);
+    const s2 = try b.readVar(2, head);
+    try b.branch(try b.cmp(.cmp_ult, i, n), body, done);
+    b.switchToBlock(body);
+    const val = try b.load64(try b.gep(mem, i, 8), 0);
+    try b.writeVar(1, body, try b.add(s1, val));
+    try b.writeVar(2, body, try b.add(s2, try b.bitXor(val, k)));
+    try b.writeVar(0, body, try b.add(i, one));
+    try b.jump(head);
+    try b.sealBlock(head);
+    try b.sealBlock(body);
+    try b.sealBlock(done);
+    b.switchToBlock(done);
+    try b.ret(try b.add(s1, s2));
+    const id = try m.addFunction(a, try b.finish());
+    const f = &m.functions.items[id];
+    const lengths = [_]u64{ 0, 1, 2, 7, 8, 9, 32, 41 };
+    var expected: [lengths.len]Outcome = undefined;
+    for (lengths, &expected) |len, *want| {
+        want.* = (try outcome(a, &m, .{ .n = len, .x = 0x55aa_1234, .p = 0, .q = 0, .fill = 3 })).?;
+    }
+    try testing.expect(try loop_lanes.run(a, f, a));
+    try ssa.validateModule(a, &m);
+    // 4 loads in the 8-turn vector body + 1 load in the 2-turn vector tail (no duplicate loads for s2).
+    try testing.expectEqual(@as(usize, 5), std.mem.countScalar(Op, f.insts.items(.op), .load128));
+    for (lengths, &expected) |len, *want| {
+        const got = (try outcome(a, &m, .{ .n = len, .x = 0x55aa_1234, .p = 0, .q = 0, .fill = 3 })).?;
+        try testing.expectEqualDeep(want.*, got);
+    }
+}
+
+test "loop lanes vectorize bitwise xor, or, and reductions across u8, u16, u32, and u64" {
+    const a = testing.allocator;
+    const ops = [_]Op{ .bit_xor, .bit_or, .bit_and };
+    const widths = [_]u32{ 1, 2, 4, 8 };
+    const lengths = [_]u64{ 0, 1, 2, 3, 7, 15, 16, 17, 31, 32, 63, 64, 65, 97 };
+
+    for (ops) |rop| {
+        for (widths) |w| {
+            var m: ssa.Module = .{};
+            defer m.deinit(a);
+            var b = try ssa.SsaBuilder.init(a, "bit_red", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+            defer b.deinit();
+            try b.declareVar(0, .u64);
+            try b.declareVar(1, .u64);
+            const entry = try b.createBlock();
+            const head = try b.createBlock();
+            const body = try b.createBlock();
+            const done = try b.createBlock();
+            b.switchToBlock(entry);
+            const ptr = try b.param(0);
+            const n = try b.param(3);
+            const init_acc = try b.param(4);
+            const zero = try b.constU64(0);
+            const one = try b.constU64(1);
+            try b.writeVar(0, entry, zero);
+            try b.writeVar(1, entry, init_acc);
+            try b.jump(head);
+            b.switchToBlock(head);
+            const i = try b.readVar(0, head);
+            const acc = try b.readVar(1, head);
+            try b.branch(try b.cmp(.cmp_ult, i, n), body, done);
+            b.switchToBlock(body);
+            const addr = try b.gep(ptr, i, w);
+            const elem = switch (w) {
+                1 => try b.load8(addr, 0),
+                2 => try b.load16(addr, 0),
+                4 => try b.load32(addr, 0),
+                8 => try b.load64(addr, 0),
+                else => unreachable,
+            };
+            const next_acc = switch (rop) {
+                .bit_xor => try b.bitXor(acc, elem),
+                .bit_or => try b.bitOr(acc, elem),
+                .bit_and => try b.bitAnd(acc, elem),
+                else => unreachable,
+            };
+            try b.writeVar(1, body, next_acc);
+            try b.writeVar(0, body, try b.add(i, one));
+            try b.jump(head);
+            try b.sealBlock(head);
+            try b.sealBlock(body);
+            try b.sealBlock(done);
+            b.switchToBlock(done);
+            try b.ret(acc);
+            const id = try m.addFunction(a, try b.finish());
+            const f = &m.functions.items[id];
+
+            const init_vals = [_]u64{ 0, math.maxInt(u64), 0xdead_beef_cafe_00aa };
+            var expected: [init_vals.len][lengths.len]Outcome = undefined;
+            for (init_vals, &expected) |iv, *row| {
+                for (lengths, row) |len, *want| {
+                    want.* = (try outcome(a, &m, .{ .n = len, .x = iv, .p = 0, .q = 0, .fill = 6 })).?;
+                }
+            }
+            try testing.expect(try loop_lanes.run(a, f, a));
+            try ssa.validateModule(a, &m);
+            try testing.expect(std.mem.countScalar(Op, f.insts.items(.op), .load128) >= 1);
+            for (init_vals, &expected) |iv, *row| {
+                for (lengths, row) |len, *want| {
+                    const got = (try outcome(a, &m, .{ .n = len, .x = iv, .p = 0, .q = 0, .fill = 6 })).?;
+                    try testing.expectEqualDeep(want.*, got);
+                }
+            }
+        }
+    }
+}
+
+test "loop lanes vectorize unsigned min and max reductions across u8, u16, and u32" {
+    const a = testing.allocator;
+    const widths = [_]u32{ 1, 2, 4 };
+    const lengths = [_]u64{ 0, 1, 2, 3, 7, 15, 16, 17, 31, 32, 64, 65, 97 };
+
+    for ([_]bool{ true, false }) |is_min| {
+        for (widths) |w| {
+            var m: ssa.Module = .{};
+            defer m.deinit(a);
+            var b = try ssa.SsaBuilder.init(a, "ext_red", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+            defer b.deinit();
+            try b.declareVar(0, .u64);
+            try b.declareVar(1, .u64);
+            const entry = try b.createBlock();
+            const head = try b.createBlock();
+            const body = try b.createBlock();
+            const done = try b.createBlock();
+            b.switchToBlock(entry);
+            const ptr = try b.param(0);
+            const n = try b.param(3);
+            const init_acc = try b.param(4);
+            try b.writeVar(0, entry, try b.constU64(0));
+            try b.writeVar(1, entry, init_acc);
+            try b.jump(head);
+            b.switchToBlock(head);
+            const i = try b.readVar(0, head);
+            const acc = try b.readVar(1, head);
+            try b.branch(try b.cmp(.cmp_ult, i, n), body, done);
+            b.switchToBlock(body);
+            const addr = try b.gep(ptr, i, w);
+            const elem = switch (w) {
+                1 => try b.load8(addr, 0),
+                2 => try b.load16(addr, 0),
+                4 => try b.load32(addr, 0),
+                else => unreachable,
+            };
+            const cond = try b.cmp(.cmp_ult, elem, acc);
+            const next_acc = if (is_min)
+                try b.select(.u64, cond, elem, acc)
+            else
+                try b.select(.u64, cond, acc, elem);
+            try b.writeVar(1, body, next_acc);
+            try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+            try b.jump(head);
+            try b.sealBlock(head);
+            try b.sealBlock(body);
+            try b.sealBlock(done);
+            b.switchToBlock(done);
+            try b.ret(acc);
+            const id = try m.addFunction(a, try b.finish());
+            const f = &m.functions.items[id];
+
+            const init_vals = [_]u64{ 0, 42, 500, math.maxInt(u64) };
+            var expected: [init_vals.len][lengths.len]Outcome = undefined;
+            for (init_vals, &expected) |iv, *row| {
+                for (lengths, row) |len, *want| {
+                    want.* = (try outcome(a, &m, .{ .n = len, .x = iv, .p = 0, .q = 0, .fill = 9 })).?;
+                }
+            }
+            try testing.expect(try loop_lanes.run(a, f, a));
+            try ssa.validateModule(a, &m);
+            try testing.expect(std.mem.countScalar(Op, f.insts.items(.op), .load128) >= 1);
+            for (init_vals, &expected) |iv, *row| {
+                for (lengths, row) |len, *want| {
+                    const got = (try outcome(a, &m, .{ .n = len, .x = iv, .p = 0, .q = 0, .fill = 9 })).?;
+                    try testing.expectEqualDeep(want.*, got);
+                }
+            }
+        }
+    }
+}
+
+test "loop lanes vectorize f32 and f64 element-wise saxpy/daxpy bit-exactly" {
+    const a = testing.allocator;
+    const lengths = [_]u64{ 0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 33 };
+    inline for (.{ 4, 8 }) |w| {
+        const fty: ssa.IrType = if (w == 4) .f32 else .f64;
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "axpy", &.{ .ptr, .u64, .u64, .u64, .u64 }, .u64);
+        defer b.deinit();
+        try b.declareVar(0, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const done = try b.createBlock();
+        b.switchToBlock(entry);
+        const base_mem = try b.param(0);
+        const p_off = try b.param(1);
+        const q_off = try b.param(2);
+        const n = try b.param(3);
+        const alpha_bits = try b.param(4);
+        const alpha = try b.reinterpret(alpha_bits, fty);
+        const px = try b.gep(base_mem, p_off, 1);
+        const py = try b.gep(base_mem, q_off, 1);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, done);
+        b.switchToBlock(body);
+        const ax = try b.gep(px, i, w);
+        const ay = try b.gep(py, i, w);
+        const lx = if (w == 4) try b.load32(ax, 0) else try b.load64(ax, 0);
+        const ly = if (w == 4) try b.load32(ay, 0) else try b.load64(ay, 0);
+        const fx = try b.reinterpret(lx, fty);
+        const fy = try b.reinterpret(ly, fty);
+        const res = try b.fadd(try b.fmul(alpha, fx), try b.fneg(fy));
+        const res_bits = try b.reinterpret(res, .u64);
+        if (w == 4) try b.store32(ay, res_bits, 0) else try b.store64(ay, res_bits, 0);
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        try b.sealBlock(body);
+        try b.sealBlock(done);
+        b.switchToBlock(done);
+        try b.ret(n);
+        const id = try m.addFunction(a, try b.finish());
+        const f = &m.functions.items[id];
+
+        const alpha_raw: u64 = if (w == 4)
+            @as(u32, @bitCast(@as(f32, 1.75)))
+        else
+            @bitCast(@as(f64, 1.75));
+        var expected: [lengths.len]Outcome = undefined;
+        for (lengths, &expected) |len, *want| {
+            want.* = (try outcome(a, &m, .{ .n = len, .x = alpha_raw, .p = 0, .q = 384, .fill = 12 })).?;
+        }
+        try testing.expect(try loop_lanes.run(a, f, a));
+        try ssa.validateModule(a, &m);
+        try testing.expect(std.mem.countScalar(Op, f.insts.items(.op), .store128) >= 2);
+        for (lengths, &expected) |len, *want| {
+            const got = (try outcome(a, &m, .{ .n = len, .x = alpha_raw, .p = 0, .q = 384, .fill = 12 })).?;
+            try testing.expectEqualDeep(want.*, got);
+        }
+    }
+}

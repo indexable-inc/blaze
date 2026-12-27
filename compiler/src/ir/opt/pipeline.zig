@@ -8,6 +8,7 @@ const cfg = @import("cfg.zig");
 const licm = @import("licm.zig");
 const sroa = @import("sroa.zig");
 const optimizePass = @import("pass.zig").optimizePass;
+const optimizePassWithProfile = @import("pass.zig").optimizePassWithProfile;
 const runs = @import("../passes.zig").runs;
 const Before = @import("honest.zig").Before;
 const Bitset = @import("../../fast/bitset.zig").Bitset;
@@ -79,6 +80,8 @@ pub const To = struct {
     settled: bool = false,
     /// Where the read-only data is that the function points at.
     module: ?*const ssa.Module = null,
+    /// Optional per-callee sample counts for profile-guided basic-block layout.
+    callee_counts: []const u64 = &.{},
 };
 
 pub fn optimize(
@@ -90,13 +93,23 @@ pub fn optimize(
     to: To,
     trace: ?*Trace,
 ) !OptStats {
-    if (level == .dev) return optimizePass(.dev, allocator, func, scratch.allocator(), callees, to.layout, trace);
+    if (level == .dev) return optimizePassWithProfile(
+        .dev,
+        allocator,
+        func,
+        scratch.allocator(),
+        callees,
+        to.callee_counts,
+        to.layout,
+        trace,
+    );
     if (func.insts.len == 0 or func.blocks.items.len == 0) return .{};
     var passes: Passes = .{
         .allocator = allocator,
         .func = func,
         .scratch = scratch,
         .callees = callees,
+        .callee_counts = to.callee_counts,
         .module = to.module,
         .layout = to.layout,
         .vectors = to.vectors,
@@ -134,7 +147,7 @@ pub fn optimize(
     // SROA.
     if (told and passes.hasSlots() and try passes.slots()) try passes.scalar();
     // A block that names a borrow is never copied. Now none does, so a way that knows its branch may go past it.
-    if (told) try passes.narrow(3);
+    if (told) try passes.narrow(3) else if (moved and try passes.loads()) try passes.scalar();
     // Only now do the call and all reads name the same pointer without borrow copies.
     if (to.last and runs(.temporary)) {
         if (to.module) |m| {
@@ -210,6 +223,7 @@ const Passes = struct {
     func: *Function,
     scratch: *ssa.jobs.Scratch,
     callees: ssa.CalleeFacts,
+    callee_counts: []const u64 = &.{},
     module: ?*const ssa.Module,
     layout: bool,
     vectors: bool,
@@ -229,12 +243,13 @@ const Passes = struct {
     }
 
     fn scalar(p: *Passes) !void {
-        p.stats.merge(try optimizePass(
+        p.stats.merge(try optimizePassWithProfile(
             .release,
             p.allocator,
             p.func,
             p.scratch.allocator(),
             p.callees,
+            p.callee_counts,
             p.layout,
             p.trace,
         ));
@@ -397,13 +412,24 @@ const Passes = struct {
     fn wide(p: *Passes) !void {
         if (!p.vectors) return;
         p.begin();
-        const any = try @import("loop_lanes.zig").run(p.allocator, p.func, p.scratch.allocator());
-        try p.done("loop_lanes", any);
-        if (!any) return;
-        // A pair made inside the loop can feed a scalar sum on the way out.
+        const laned = try @import("loop_lanes.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("loop_lanes", laned);
+        // Native targets (`p.vectors`) unroll small remaining scalar loops 4x after vectorization.
         p.begin();
-        const joined = runs(.halves) and try @import("halves.zig").join(p.allocator, p.func, p.scratch.allocator());
-        try p.done("halves", joined);
+        const unrolled = runs(.loop_lanes) and
+            try @import("loop_unroll.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("loop_unroll", unrolled);
+        p.begin();
+        const slped = runs(.slp) and
+            try @import("slp.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("slp", slped);
+        if (!laned and !unrolled and !slped) return;
+        if (laned) {
+            // A pair made inside the loop can feed a scalar sum on the way out.
+            p.begin();
+            const joined = runs(.halves) and try @import("halves.zig").join(p.allocator, p.func, p.scratch.allocator());
+            try p.done("halves", joined);
+        }
         // The new blocks have their constants inside.
         p.begin();
         const moved = runs(.hoisting) and

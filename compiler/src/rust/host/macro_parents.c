@@ -14,7 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { OWN = 3 };
+enum { OWN = 4 };
 static char *own[OWN];
 static char refused[1024];
 static pthread_mutex_t refusing = PTHREAD_MUTEX_INITIALIZER;
@@ -71,7 +71,7 @@ __attribute__((constructor)) static void start(void) {
         if (out) again(out);
         return;
     }
-    const char *names[OWN] = {"CARGO_MANIFEST_DIR", "OUT_DIR", "BLAZE_MACRO_OUT"};
+    const char *names[OWN] = {"CARGO_MANIFEST_DIR", "OUT_DIR", "BLAZE_MACRO_OUT", "HOME"};
     for (int i = 0; i < OWN; i++) {
         const char *path = getenv(names[i]);
         if (path && !(own[i] = strdup(path))) _exit(68);

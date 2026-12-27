@@ -977,8 +977,11 @@ pub fn prepare(m: *mir.MFunc, f: *const Function) void {
             }
             previous = null;
             if (ops[i] == .vector or ops[i] == .syscall) {
-                if (ssa.VectorOp.decode(f.insts.items(.aux)[i])) |op|
-                    m.set(i, .{ .op = .neon, .vector = .{ .op = op } });
+                const aux = f.insts.items(.aux)[i];
+                if (!ssa.VectorOp.isWideAny(aux)) {
+                    if (ssa.VectorOp.decode(aux)) |op|
+                        m.set(i, .{ .op = .neon, .vector = .{ .op = op } });
+                }
             }
         }
     }

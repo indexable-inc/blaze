@@ -268,6 +268,10 @@ test "rust.code vector shuffles, casts and lane access" {
         "struct P<const K:u32>; impl<const K:u32> P<K>{const N:I<2> =I([K,3]);} let v:S<i32,2> =simd_shuffle(F,F,P::<1>::N); v.0[0]+v.0[1]-365",
         // The result replaces an input.
         "let mut v=F; v=simd_shuffle(v,v,const{I([3,0,1,2])}); v.0[0]+v.0[1]+v.0[2]-364",
+        // General 4x32-bit intra-vector shuffles (0x0e, 0xb1, 0x1b, identity 0xe4, splat 0xaa) and 64-bit half blends.
+        "let a:S<i32,4> =simd_shuffle(F,F,const{I([2,3,0,0])}); let b:S<i32,4> =simd_shuffle(F,F,const{I([1,0,3,2])}); let c:S<i32,4> =simd_shuffle(F,F,const{I([0,1,2,3])}); let d:S<i32,4> =simd_shuffle(F,F,const{I([2,2,2,2])}); a.0[0]+a.0[1]+a.0[2]+a.0[3]+b.0[0]+b.0[2]+c.0[3]+d.0[3]-1157",
+        "let a:S<u8,16> =simd_shuffle(A,B,const{I([0,1,2,3,4,5,6,7,24,25,26,27,28,29,30,31])}); let b:S<u8,16> =simd_shuffle(A,B,const{I([16,17,18,19,20,21,22,23,8,9,10,11,12,13,14,15])}); (a.0[0]+a.0[7]+a.0[8]+a.0[15]+b.0[0]+b.0[8]) as i32-49",
+        "let a:S<u8,16> =simd_shuffle(A,B,const{I([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15])}); let b:S<u8,16> =simd_shuffle(A,B,const{I([16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31])}); (a.0[6]+b.0[15]) as i32",
         // Padding follows three and six lanes.
         "let v:S<u8,3> =simd_shuffle(A,B,const{I([17,2,1])}); let w:S<u8,6> =simd_shuffle(v,v,const{I([0,3,1,4,2,5])}); let n:S<i32,6> =simd_cast(w); let s:i32=simd_reduce_add_ordered(n,-3); s+n.0[5]-2+simd_bitmask::<S<i8,3>,u8>(S([-1,1,1])) as i32",
         "let v:S<u8,2> =simd_shuffle(A,B,const{I([30,7])}); (v.0[0]+v.0[1]) as i32",

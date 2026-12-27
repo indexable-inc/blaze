@@ -39,6 +39,8 @@ pub const Pass = enum {
     short_loops,
     /// The turns of a loop that do not touch each other are done several at once.
     loop_lanes,
+    /// Straight-line adjacent scalar stores and their expression trees are combined into vector operations.
+    slp,
     /// Several tests of what is left, one behind the other, are one test for all of it.
     one_test,
     divisions,
@@ -52,6 +54,7 @@ pub const Pass = enum {
     settled,
     evaluation,
     inlining,
+    internal_abi,
     transfers,
     tail_cycles,
     gather,

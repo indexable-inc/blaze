@@ -41,10 +41,13 @@ pub fn linkage(q: *Worker, d: Def) Linkage {
 }
 
 /// The symbol that a function with a body defines for declarations elsewhere.
-fn defined(q: *Worker, d: Def) !?Symbol {
+fn defined(q: *Worker, d: Def, target: ?ssa.convention.Target) !?Symbol {
     if (has(q, d, .panic_handler)) return .{ .name = try q.symbol("panic_impl"), .kind = .hook };
     if (has(q, d, .rustc_std_internal_symbol)) return .{ .name = q.name(d), .kind = .internal };
-    return if (exported(q, d)) |name| .{ .name = name, .kind = .exported } else null;
+    const name = exported(q, d) orelse return null;
+    const text = q.text(name);
+    if (!validSymbol(text)) return error.GapForeignName;
+    return .{ .name = try q.symbol(normalize(target, text)), .kind = .exported };
 }
 
 /// The symbol that `#[export_name]` gives a definition, or `#[no_mangle]` leaves it.
@@ -178,7 +181,7 @@ pub const Dispatch = struct {
                     .item_static => |x| if (x.value == .none) continue,
                     else => continue,
                 }
-                const found = try defined(q, d) orelse continue;
+                const found = try defined(q, d, queue.out.target) orelse continue;
                 if (runtime == .other) continue;
                 const weak = linkage(q, d) == .weak;
                 const slot = try self.providers.getOrPut(queue.a, found);
@@ -199,7 +202,10 @@ pub const Dispatch = struct {
     /// The function that defines a runtime routine for code that names it by symbol alone.
     pub fn routine(self: *Dispatch, queue: anytype, name: []const u8) !?Def {
         try self.index(queue);
-        const found = self.providers.get(.{ .name = try queue.q.symbol(name), .kind = .exported }) orelse return null;
+        const found = self.providers.get(.{
+            .name = try queue.q.symbol(normalize(queue.out.target, name)),
+            .kind = .exported,
+        }) orelse return null;
         if (found.def == Def.none) return error.DuplicateInternalSymbol;
         return if (queue.q.kind(found.def) == .fn_) found.def else error.GapInternalSymbolAbi;
     }
@@ -208,9 +214,11 @@ pub const Dispatch = struct {
     pub fn static(self: *Dispatch, queue: anytype, d: Def) !?Def {
         try self.index(queue);
         const q = queue.q;
+        const internal_ = has(q, d, .rustc_std_internal_symbol);
+        const raw = try linkName(q, d);
         const found = self.providers.get(.{
-            .name = try q.symbol(try linkName(q, d)),
-            .kind = if (has(q, d, .rustc_std_internal_symbol)) .internal else .exported,
+            .name = try q.symbol(if (internal_) raw else normalize(queue.out.target, raw)),
+            .kind = if (internal_) .internal else .exported,
         }) orelse return null;
         // The crate can belong to another program.
         if (queue.root == null) queue.outside = true;
@@ -232,7 +240,7 @@ pub const Dispatch = struct {
         if (q.kind(f.def) != .fn_ or q.node(f.def) != .item_fn) return key;
         const replaceable: ?Symbol = if (q.node(f.def).item_fn.body == .none) null else blk: {
             if ((try self.marksOf(queue, f.def)).linkage != .weak) return key;
-            break :blk try defined(q, f.def) orelse return key;
+            break :blk try defined(q, f.def, queue.out.target) orelse return key;
         };
         if (replaceable == null) {
             const owner = q.parent(f.def) orelse return key;
@@ -240,9 +248,13 @@ pub const Dispatch = struct {
         }
         try self.index(queue);
         const wanted: Symbol = replaceable orelse
-            if (self.hooks.get(f.def)) |item| .{ .name = item, .kind = .hook } else .{
-                .name = if (has(q, f.def, .link_name)) try q.symbol(try linkName(q, f.def)) else q.name(f.def),
-                .kind = if (has(q, f.def, .rustc_std_internal_symbol)) .internal else .exported,
+            if (self.hooks.get(f.def)) |item| .{ .name = item, .kind = .hook } else blk: {
+                const internal_ = has(q, f.def, .rustc_std_internal_symbol);
+                const name = if (has(q, f.def, .link_name)) name: {
+                    const raw = try linkName(q, f.def);
+                    break :name try q.symbol(if (internal_) raw else normalize(queue.out.target, raw));
+                } else q.name(f.def);
+                break :blk .{ .name = name, .kind = if (internal_) .internal else .exported };
             };
         errdefer queue.outside = true;
         if (queue.out.loads != null and
@@ -753,11 +765,11 @@ pub fn thunk(a: A, ts: ty.Types, signature: ty.FnShape, symbol: u32, opts: code.
     return b.finish();
 }
 
-/// The import spelling of a foreign item: `library!name` when its block links a library.
-pub fn importName(queue: anytype, block: ids.Def, d: ids.Def) ![]const u8 {
-    const a = queue.a;
+/// The validated, target-normalized link name of `d`, deferring to `GapUnexpandedMacro` when a macro attribute awaits
+/// expansion.
+pub fn resolveLinkName(queue: anytype, d: ids.Def) ![]const u8 {
     const q = queue.q;
-    const name = linkName(q, d) catch |err| {
+    const raw = linkName(q, d) catch |err| {
         // `#[link_name = env!("X")]`, where X comes from a build script.
         if (err != error.GapForeignName or
             q.fact(d, .shell).metadata.items[d.index].link_name != null or
@@ -768,10 +780,54 @@ pub fn importName(queue: anytype, block: ids.Def, d: ids.Def) ![]const u8 {
         queue.out.step = .items;
         return error.GapUnexpandedMacro;
     };
-    if (name[name.len - 1] == '?') return error.GapForeignName;
-    const library = try linked.library(a, q, block, queue.out.target) orelse
+    return normalize(queue.out.target, raw);
+}
+
+/// Encodes `name` (optionally qualified by `library`) into `ssa.Import` spelling, escaping `!` and rejecting trailing `?`.
+pub fn encodeImport(a: A, library: ?[]const u8, name: []const u8) ![]const u8 {
+    if (name.len == 0 or name[name.len - 1] == '?') return error.GapForeignName;
+    const lib = library orelse
         return if (mem.findScalar(u8, name, '!') == null) name else mem.concat(a, u8, &.{ "!", name });
-    return fmt.allocPrint(a, "{s}!{s}", .{ library, name });
+    return fmt.allocPrint(a, "{s}!{s}", .{ lib, name });
+}
+
+/// The import spelling of a foreign item: `library!name` when its block links a library.
+pub fn importName(queue: anytype, block: ids.Def, d: ids.Def) ![]const u8 {
+    const name = try resolveLinkName(queue, d);
+    const library = try linked.library(queue.a, queue.q, block, queue.out.target);
+    return encodeImport(queue.a, library, name);
+}
+
+/// Whether `text` is a valid foreign or exported symbol name: optional leading `\x01`
+/// (literal-symbol prefix), non-empty body, and no NUL or ASCII control bytes.
+pub fn validSymbol(text: []const u8) bool {
+    const body = mem.cutPrefix(u8, text, "\x01") orelse text;
+    if (body.len == 0) return false;
+    for (body) |b| if (b < 0x20 or b == 0x7f) return false;
+    return true;
+}
+
+/// Canonicalizes a validated symbol name for whether the target prepends `_` to normal C symbols:
+/// - Non-underscored targets (ELF, COFF, Wasm): `\x01foo` becomes `foo`.
+/// - Underscored targets (Mach-O): `\x01_foo` becomes `foo`, while `\x01foo` keeps `\x01`
+///   (distinct from normal `foo`, which the linker prefixes to `_foo`).
+pub fn normalizeFor(underscored: bool, text: []const u8) []const u8 {
+    const lit = mem.cutPrefix(u8, text, "\x01") orelse return text;
+    if (lit.len == 0) return text;
+    if (underscored) return if (lit.len > 1 and lit[0] == '_') lit[1..] else text;
+    return lit;
+}
+
+/// Canonicalizes a validated symbol name for `target`, leaving it unchanged when `target` is null.
+pub fn normalize(target: ?ssa.convention.Target, text: []const u8) []const u8 {
+    const t = target orelse return text;
+    return normalizeFor(@import("assembly.zig").underscored(t), text);
+}
+
+/// Whether the crate owning `d` targets an underscored ABI (Darwin/Mach-O).
+pub fn crateUnderscored(q: *Worker, d: ids.Def) bool {
+    if (q.fact(d, .shell).options.os) |os| return mem.eql(u8, os, "macos");
+    return @import("builtin").os.tag.isDarwin();
 }
 
 /// As the source has it.
@@ -785,7 +841,7 @@ pub fn linkName(q: *Worker, d: ids.Def) ![]const u8 {
         return error.GapForeignName;
     }
     const text = symbolName(q, d);
-    if (text.len == 0 or text[0] == 1 or mem.findScalar(u8, text, 0) != null) return error.GapForeignName;
+    if (!validSymbol(text)) return error.GapForeignName;
     return text;
 }
 

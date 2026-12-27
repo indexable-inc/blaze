@@ -200,7 +200,13 @@ const Plan = struct {
             }
             if ((d.kind == .build) != build or (d.kind == .dev and !harness)) continue;
             const index = self.state[edge.node].lib orelse return error.MissingLibraryTarget;
-            const external = if (d.renamed) try normalized(a, d.name) else self.units.items[index].crate_name;
+            const aliased = !d.renamed and
+                self.units.items[index].package.alias != null and
+                mem.eql(u8, self.units.items[index].package.alias.?, d.package);
+            const external = if (d.renamed or aliased)
+                try normalized(a, d.name)
+            else
+                self.units.items[index].crate_name;
             try deps.put(a, external, index);
         }
         if (own_lib) |lib| {

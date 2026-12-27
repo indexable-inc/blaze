@@ -195,6 +195,12 @@ fn packet(aux: u32, l: Value, r: Value) Error!Value {
             else
                 return error.Unknown, .{ try r.bits(), 0 }) orelse return error.Unknown)[0],
         },
+        .vshuf_u32x4 => return .{
+            .packet = meaning.packet(aux, if (l == .packet)
+                l.packet
+            else
+                return error.Unknown, .{ try r.bits(), 0 }) orelse return error.Unknown,
+        },
         else => if (l != .packet or r != .packet) return error.Unknown,
     }
     const both = meaning.packet(aux, l.packet, r.packet) orelse return error.Unknown;

@@ -50,6 +50,8 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
     const inside = try Bitset.init(scratch, blocks.len);
     var order = try Order.init(scratch, blocks, func.insts.len);
     const owner = order.owner;
+    const memory = @import("memory_ssa.zig");
+    const private = try memory.Private.init(scratch, func, callees);
 
     const ops = func.insts.items(.op);
     const aux = func.insts.items(.aux);
@@ -88,8 +90,8 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
         const members = body[0..count];
         // Movable instructions never write. The dense scan remains valid
         // after an enclosing loop has lifted some of the original loads.
-        const writes = @import("memory_ssa.zig").LoopWrites.collect(func, members, callees);
-        const read_only = writes != null and writes.?.len == 0;
+        const writes = memory.LoopWrites.collect(func, members, callees);
+        const read_only = writes != null and writes.?.isReadOnly();
 
         // Dominators precede uses in RPO. Phis never move, so one sweep
         // computes the invariant fixed point even across block boundaries.
@@ -110,21 +112,22 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                     } else true,
                     .load8, .load16, .load32, .load64, .load128 => blk: {
                         if (inside.get(owner[inst.lhs])) break :blk false;
-                        const access = @import("memory_ssa.zig").Access.init(
+                        const access = memory.Access.init(
                             func,
                             inst.lhs,
                             inst.rhs,
                             inst.op.accessWidth(),
                         );
                         if (access.literal(func)) break :blk true;
-                        if (!access.frozen(func) and (writes == null or !writes.?.unchanged(func, inst))) {
+                        if (!access.frozen(func) and
+                            (writes == null or !writes.?.unchanged(func, callees, &private, inst)))
+                        {
                             break :blk false;
                         }
                         if (b == mandatory) break :blk true;
-                        // In-bounds loads from a function-local stack_alloc cannot trap on a zero-trip loop.
-                        const ptr = inst.lhs;
-                        break :blk ptr < ops.len and ops[ptr] == .stack_alloc and
-                            @as(u64, inst.rhs) + inst.op.accessWidth() <= func.insts.items(.lhs)[ptr];
+                        // Speculative stack loads also require an unescaped slot so zero-trip paths cannot race.
+                        break :blk access.safe(func) and
+                            (ops[access.origin.from] != .stack_alloc or private.alone(func, access));
                     },
                     .call => movable: {
                         if (!ssa.Attributes.movable(callees, func, i)) break :movable false;
@@ -147,6 +150,8 @@ pub fn runLicmWithFacts(_: Allocator, func: *ssa.Function, scratch: Allocator, c
                         .load32,
                         .load64,
                         .load128,
+                        .memchr,
+                        .peek128,
                         .sfi_load8,
                         .sfi_load64,
                         => mandatory = NONE,
@@ -227,7 +232,8 @@ test "LICM keeps the entry memory version only across disjoint writes" {
             .indirect, .frozen, .short => try b.store64(try b.gep(dest, i, 8), i, 0),
             .fence => try b.atomicFence(),
             .call => _ = try b.call(0, .u64, &.{source}),
-            .budget => for (0..9) |at| try b.store64(dest, i, @intCast(at * 8)),
+            .budget => for (0..@import("memory_ssa.zig").LoopWrites.max_defs + 1) |at|
+                try b.store64(dest, i, @intCast(at * 8)),
             .exclusive_load, .exclusive_store, .unknown, .same_param, .prior_store => try b.store64(dest, i, 0),
         }
         try b.writeVar(0, body, try b.add(i, one));
@@ -366,5 +372,348 @@ test "LICM leaves what is known behind a branch behind it" {
         try ssa.validateFunc(a, &f, null);
         const at = mem.findScalar(ssa.Op, f.insts.items(.op), .copy).?;
         try testing.expectEqual(always, at < f.blocks.items[entry].inst_end);
+    }
+}
+
+test "LICM hoists disjoint struct fields across unknown bases, borrows, calls, and heap, with negative soundness controls" {
+    const a = testing.allocator;
+    // 1. Struct { ptr: 0, len: 8, sum: 16 } accessed via &mut State (Borrow) in a guarded loop:
+    // both `len` (header) and `ptr` (guarded body) hoist while `sum` is updated in memory,
+    // and dereferencing `ptr` (loaded pointer) in the guarded body does NOT speculatively hoist!
+    {
+        var b = try ssa.SsaBuilder.init(a, "struct_loop", &.{.ptr}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const header = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const state = try b.param(0);
+        b.insts.items(.rhs)[state] = @bitCast(ssa.Borrow{
+            .input = 0,
+            .exclusive = true,
+            .alignment = 8,
+            .bytes = 24,
+        });
+        const zero = try b.constU64(0);
+        const one = try b.constU64(1);
+        try b.writeVar(0, entry, zero);
+        try b.jump(header);
+        b.switchToBlock(header);
+        const i = try b.readVar(0, header);
+        const len = try b.load64(state, 8);
+        try b.branch(try b.cmp(.cmp_ult, i, len), body, exit);
+        b.switchToBlock(body);
+        const ptr = try b.load64(state, 0);
+        const first_elem = try b.load64(ptr, 0);
+        const elem = try b.load64(try b.gep(ptr, i, 8), 0);
+        const cur = try b.load64(state, 16);
+        try b.store64(state, try b.add(cur, try b.add(elem, first_elem)), 16);
+        try b.writeVar(0, body, try b.add(i, one));
+        try b.jump(header);
+        b.switchToBlock(exit);
+        try b.ret(try b.load64(state, 16));
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        defer f.deinit(a);
+        f.param_noalias_mask = 1;
+
+        var orig = try f.clone(a);
+        defer orig.deinit(a);
+
+        try testing.expect(try runLicm(a, &f));
+        try ssa.validateFunc(a, &f, null);
+
+        // Entry now holds both hoisted loads (`len` and `ptr`).
+        const pre = f.blocks.items[entry];
+        try testing.expectEqual(2, mem.countScalar(ssa.Op, f.insts.items(.op)[pre.inst_start..pre.inst_end], .load64));
+        // Header no longer loads `len`.
+        const hdr = f.blocks.items[header];
+        try testing.expectEqual(0, mem.countScalar(ssa.Op, f.insts.items(.op)[hdr.inst_start..hdr.inst_end], .load64));
+        // Body still holds `first_elem`, `elem`, and `cur` (loaded `ptr` must NOT be speculatively dereferenced!).
+        const bdy = f.blocks.items[body];
+        try testing.expectEqual(3, mem.countScalar(ssa.Op, f.insts.items(.op)[bdy.inst_start..bdy.inst_end], .load64));
+
+        // Differential interpreter check: both 0-trip (with null `ptr`!) and 4-trip executions match!
+        for ([_]u64{ 0, 4 }) |n| {
+            var m0: ssa.Module = .{};
+            defer m0.deinit(a);
+            _ = try m0.addFunction(a, try orig.clone(a));
+            var m1: ssa.Module = .{};
+            defer m1.deinit(a);
+            _ = try m1.addFunction(a, try f.clone(a));
+            var interp0 = ssa.Interp.init(a, &m0, .{});
+            var interp1 = ssa.Interp.init(a, &m1, .{});
+            const s0 = try interp0.allocate(24, 8);
+            const s1 = try interp1.allocate(24, 8);
+            if (n != 0) {
+                const buf0 = try interp0.allocate(32, 8);
+                const buf1 = try interp1.allocate(32, 8);
+                for (0..4) |k| {
+                    const v: u64 = 10 + k * 7;
+                    try interp0.store(.{ .slot = buf0 }, @intCast(k * 8), 8, .{ .word = v });
+                    try interp1.store(.{ .slot = buf1 }, @intCast(k * 8), 8, .{ .word = v });
+                }
+                try interp0.store(.{ .slot = s0 }, 0, 8, .{ .slot = buf0 });
+                try interp1.store(.{ .slot = s1 }, 0, 8, .{ .slot = buf1 });
+            } else {
+                // Null `ptr` with `len == 0`: speculative dereference of `ptr` would fault!
+                try interp0.store(.{ .slot = s0 }, 0, 8, .{ .word = 0 });
+                try interp1.store(.{ .slot = s1 }, 0, 8, .{ .word = 0 });
+            }
+            try interp0.store(.{ .slot = s0 }, 8, 8, .{ .word = n });
+            try interp1.store(.{ .slot = s1 }, 8, 8, .{ .word = n });
+            try interp0.store(.{ .slot = s0 }, 16, 8, .{ .word = 5 });
+            try interp1.store(.{ .slot = s1 }, 16, 8, .{ .word = 5 });
+            const r0 = try (try interp0.call(0, &.{.{ .slot = s0 }})).bits();
+            const r1 = try (try interp1.call(0, &.{.{ .slot = s1 }})).bits();
+            try testing.expectEqual(r0, r1);
+            try testing.expectEqual(
+                try (try interp0.load(.{ .slot = s0 }, 16, 8)).bits(),
+                try (try interp1.load(.{ .slot = s1 }, 16, 8)).bits(),
+            );
+        }
+    }
+
+    // 2. Loaded (unknown-base) pointer struct disjoint field vs overlapping partial-width store,
+    // plus negative controls: interior-mutable borrow, slice borrow, escaped stack slot, private across call.
+    const Case = enum {
+        loaded_disjoint,
+        loaded_overlap,
+        derived_stack_vs_unknown,
+        escaped_stack_vs_unknown,
+        interior_mutable_guarded,
+        slice_borrow_guarded,
+        private_across_other_call,
+        private_passed_to_call,
+        fresh_heap_disjoint,
+    };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const malloc_sym = try m.internExternSym(a, "malloc");
+        var b = try ssa.SsaBuilder.init(a, "alias_licm", &.{ .ptr, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const header = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p0 = try b.param(0);
+        const p1 = try b.param(1);
+        const n = try b.param(2);
+        const one = try b.constU64(1);
+        const loaded_s = try b.load64(p0, 0);
+        const slot = try b.stackAlloc(16, 8);
+        try b.store64(slot, one, 8);
+        if (case == .escaped_stack_vs_unknown) try b.store64(p1, slot, 0);
+        const slot_field = try b.add(slot, try b.constU64(8));
+        const malloc_fn = try b.externAddr(malloc_sym);
+        const heap_ptr = if (case == .fresh_heap_disjoint)
+            try b.callIndirect(malloc_fn, .ptr, &.{try b.constU64(64)})
+        else
+            p1;
+        if (case == .interior_mutable_guarded or case == .slice_borrow_guarded) {
+            b.insts.items(.rhs)[p0] = @bitCast(ssa.Borrow{
+                .input = 0,
+                .frozen = case == .slice_borrow_guarded,
+                .exclusive = false,
+                .alignment = 8,
+                .bytes = 24,
+                .counted = case == .slice_borrow_guarded,
+            });
+        }
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, one);
+        try b.jump(header);
+        b.switchToBlock(header);
+        const i = try b.readVar(0, header);
+        const acc = try b.readVar(1, header);
+        const hdr_val = switch (case) {
+            .loaded_disjoint, .loaded_overlap => try b.load64(loaded_s, 0),
+            .private_across_other_call, .private_passed_to_call, .fresh_heap_disjoint => try b.load64(p0, 0),
+            else => acc,
+        };
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const body_val = switch (case) {
+            .derived_stack_vs_unknown, .escaped_stack_vs_unknown => blk: {
+                const v = try b.load64(slot_field, 0);
+                try b.store64(loaded_s, v, 0);
+                break :blk v;
+            },
+            .interior_mutable_guarded, .slice_borrow_guarded => try b.load64(p0, 0),
+            .loaded_disjoint => blk: {
+                try b.store64(loaded_s, i, 8);
+                break :blk hdr_val;
+            },
+            .loaded_overlap => blk: {
+                try b.store32(loaded_s, i, 4);
+                break :blk hdr_val;
+            },
+            .private_across_other_call => blk: {
+                _ = try b.call(0, .void, &.{p1});
+                break :blk hdr_val;
+            },
+            .private_passed_to_call => blk: {
+                _ = try b.call(0, .void, &.{p0});
+                break :blk hdr_val;
+            },
+            .fresh_heap_disjoint => blk: {
+                try b.store64(heap_ptr, i, 8);
+                break :blk hdr_val;
+            },
+        };
+        try b.writeVar(0, body, try b.add(i, one));
+        try b.writeVar(1, body, try b.add(acc, body_val));
+        try b.jump(header);
+        b.switchToBlock(exit);
+        try b.ret(acc);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        defer f.deinit(a);
+        if (case == .private_across_other_call or case == .private_passed_to_call) f.param_noalias_mask = 1;
+        if (case == .fresh_heap_disjoint) {
+            for (0..f.insts.len) |k| {
+                var x = f.insts.get(k);
+                @import("cfg.zig").heapOrigin(&m, .allocate, (&x)[0..1]);
+                f.insts.set(k, x);
+            }
+        }
+        const should_hoist = switch (case) {
+            .loaded_disjoint, .derived_stack_vs_unknown, .private_across_other_call, .fresh_heap_disjoint => true,
+            .loaded_overlap,
+            .escaped_stack_vs_unknown,
+            .interior_mutable_guarded,
+            .slice_borrow_guarded,
+            .private_passed_to_call,
+            => false,
+        };
+        const pre_before = mem.countScalar(
+            ssa.Op,
+            f.insts.items(.op)[f.blocks.items[entry].inst_start..f.blocks.items[entry].inst_end],
+            .load64,
+        );
+        _ = try runLicm(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        const pre_after = mem.countScalar(
+            ssa.Op,
+            f.insts.items(.op)[f.blocks.items[entry].inst_start..f.blocks.items[entry].inst_end],
+            .load64,
+        );
+        try testing.expectEqual(should_hoist, pre_after > pre_before);
+    }
+
+    // 3. Zero-trip loop reading an escaped stack slot (no loop writes) must NOT speculatively hoist,
+    // and exceeding LoopWrites.max_calls opaque calls sets the barrier cleanly.
+    for ([_]enum { escaped_stack_zero_trip, opaque_call_budget }{ .escaped_stack_zero_trip, .opaque_call_budget }) |c| {
+        var b = try ssa.SsaBuilder.init(a, "licm_guards", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const header = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p0 = try b.param(0);
+        const n = try b.param(1);
+        const one = try b.constU64(1);
+        const slot = try b.stackAlloc(16, 8);
+        const field = try b.add(slot, try b.constU64(8));
+        try b.store64(field, one, 0);
+        if (c == .escaped_stack_zero_trip) _ = try b.call(0, .void, &.{ slot, n });
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, one);
+        try b.jump(header);
+        b.switchToBlock(header);
+        const i = try b.readVar(0, header);
+        const acc = try b.readVar(1, header);
+        const hdr_v = if (c == .opaque_call_budget) try b.load64(p0, 0) else acc;
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        const val = if (c == .escaped_stack_zero_trip) try b.load64(field, 0) else hdr_v;
+        if (c == .opaque_call_budget) {
+            for (0..@import("memory_ssa.zig").LoopWrites.max_calls + 1) |_| {
+                _ = try b.call(0, .void, &.{n});
+            }
+        }
+        try b.writeVar(0, body, try b.add(i, one));
+        try b.writeVar(1, body, try b.add(acc, val));
+        try b.jump(header);
+        b.switchToBlock(exit);
+        try b.ret(acc);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        defer f.deinit(a);
+        if (c == .opaque_call_budget) f.param_noalias_mask = 1;
+        const pre_before = mem.countScalar(
+            ssa.Op,
+            f.insts.items(.op)[f.blocks.items[entry].inst_start..f.blocks.items[entry].inst_end],
+            .load64,
+        );
+        _ = try runLicm(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        const pre_after = mem.countScalar(
+            ssa.Op,
+            f.insts.items(.op)[f.blocks.items[entry].inst_start..f.blocks.items[entry].inst_end],
+            .load64,
+        );
+        try testing.expectEqual(pre_before, pre_after);
+    }
+}
+
+test "licm does not hoist a potentially faulting load past earlier memchr or peek128" {
+    const a = testing.allocator;
+    inline for ([_]enum { memchr, peek128 }{ .memchr, .peek128 }) |kind| {
+        var b = try ssa.SsaBuilder.init(a, "licm_fault_barrier", &.{ .ptr, .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const header = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const wp = try b.param(1);
+        const n = try b.param(2);
+        const q = try b.reinterpret(try b.load64(wp, 0), .ptr);
+        const one = try b.constU64(1);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.jump(header);
+        b.switchToBlock(header);
+        const i = try b.readVar(0, header);
+        const acc = try b.readVar(1, header);
+        const probed = switch (kind) {
+            .memchr => try b.memchr(p, one, n),
+            .peek128 => blk: {
+                const v = try b.peek128(p, 0);
+                break :blk try b.v128(.vmask_u8x16, v, ssa.NONE);
+            },
+        };
+        const val = try b.load64(q, 0);
+        try b.branch(try b.cmp(.cmp_ult, i, n), body, exit);
+        b.switchToBlock(body);
+        try b.store64(q, val, 8);
+        try b.writeVar(0, body, try b.add(i, one));
+        try b.writeVar(1, body, try b.add(acc, try b.add(probed, val)));
+        try b.jump(header);
+        b.switchToBlock(exit);
+        try b.ret(acc);
+        for (0..b.blocks.items.len) |k| try b.sealBlock(@intCast(k));
+        var f = try b.finish();
+        defer f.deinit(a);
+        const pre_before = mem.countScalar(
+            ssa.Op,
+            f.insts.items(.op)[f.blocks.items[entry].inst_start..f.blocks.items[entry].inst_end],
+            .load64,
+        );
+        _ = try runLicm(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        const pre_after = mem.countScalar(
+            ssa.Op,
+            f.insts.items(.op)[f.blocks.items[entry].inst_start..f.blocks.items[entry].inst_end],
+            .load64,
+        );
+        try testing.expectEqual(pre_before, pre_after);
     }
 }

@@ -16,16 +16,79 @@ const opt = @import("../ir/opt.zig");
 const F = ssa.Function;
 const Id = ssa.ValueId;
 const math = std.math;
+const Allocator = std.mem.Allocator;
 
 /// `lowered` is a copy of `original` that may change. It is made here when there was none.
-pub fn lower(scratch: std.mem.Allocator, original: *const F, lowered: *?F) !void {
+pub fn lower(scratch: Allocator, original: *const F, lowered: *?F) !void {
     if (!opt.passes.runs(.low_parts)) return;
     try words(scratch, original, lowered);
+    try lowConsts(scratch, original, lowered);
     try counted(scratch, original, lowered);
 }
 
+/// Sign-extends 32-bit constants with bit 31 set (`0x8000_0000..0xffff_ffff`) on low-32-only ALU ops.
+/// This makes `x ^ 0xffff_ffff` match bitwise NOT (`~x` / BMI1 `andn` / ARM `bic`) and lets high-bit
+/// 32-bit immediates fit signed `i32` encodings (`add`/`sub`/`lea`/`xor`/`or`/`imul`).
+fn lowConsts(scratch: Allocator, original: *const F, lowered: *?F) !void {
+    const seen: *const F = if (lowered.*) |*f| f else original;
+    var has_candidate = false;
+    for (0..seen.insts.len) |i| {
+        if (lowConstSide(seen, @intCast(i)) != null) {
+            has_candidate = true;
+            break;
+        }
+    }
+    if (!has_candidate) return;
+    var tree = try ssa.computeDominators(scratch, seen);
+    defer tree.deinit(scratch);
+    const wanted = try opt.wanted.Wanted.of(seen, tree.rpo_order, scratch);
+    defer scratch.free(wanted.bits);
+    const low_half: u64 = math.maxInt(u32);
+    var plan: opt.Rewrite = .{ .a = scratch, .base = seen.insts.len };
+    defer plan.deinit();
+    for (0..seen.insts.len) |i| {
+        const id: Id = @intCast(i);
+        if (wanted.bits[i] == 0 or (wanted.bits[i] & ~low_half) != 0) continue;
+        const side = lowConstSide(seen, id) orelse continue;
+        var x = seen.insts.get(i);
+        const orig_c = if (side == .lhs) x.lhs else x.rhs;
+        const k = seen.constValueAt(orig_c);
+        const sext: u64 = k | (~low_half);
+        const c = try plan.emit(ssa.Inst.makeConst(.u64, sext));
+        if (side == .lhs) x.lhs = c else x.rhs = c;
+        _ = try plan.emit(x);
+        try plan.stage(id, .replace);
+    }
+    if (plan.edits.items.len == 0) return;
+    if (lowered.* == null) lowered.* = try original.clone(scratch);
+    _ = plan.commit(scratch, &lowered.*.?) catch |e| switch (e) {
+        error.OutOfMemory => |full| return full,
+        error.InvalidRewrite => unreachable,
+    };
+}
+
+const Side = enum { lhs, rhs };
+
+fn isHighU32Const(f: *const F, id: Id) bool {
+    if (f.insts.items(.op)[id] != .const_u64) return false;
+    const k = f.constValueAt(id);
+    return k >= 0x8000_0000 and k <= math.maxInt(u32);
+}
+
+fn lowConstSide(f: *const F, i: Id) ?Side {
+    const x = f.insts.get(i);
+    if (x.ty != .u64) return null;
+    switch (x.op) {
+        .add, .sub, .mul, .bit_xor, .bit_or => {},
+        else => return null,
+    }
+    if (isHighU32Const(f, x.rhs)) return .rhs;
+    if (isHighU32Const(f, x.lhs)) return .lhs;
+    return null;
+}
+
 /// `(1 << n) - 1` as `~(-1 << n)`, where a mask is all that reads it.
-fn counted(scratch: std.mem.Allocator, original: *const F, lowered: *?F) !void {
+fn counted(scratch: Allocator, original: *const F, lowered: *?F) !void {
     const seen: *const F = if (lowered.*) |*f| f else original;
     var plan: opt.Rewrite = .{ .a = scratch, .base = seen.insts.len };
     defer plan.deinit();
@@ -78,7 +141,7 @@ fn ones(f: *const F, i: Id) ?Id {
     return s.rhs;
 }
 
-fn words(scratch: std.mem.Allocator, original: *const F, lowered: *?F) !void {
+fn words(scratch: Allocator, original: *const F, lowered: *?F) !void {
     const seen: *const F = if (lowered.*) |*f| f else original;
     for (0..seen.insts.len) |i| {
         if (match(seen, @intCast(i)) != null) break;
@@ -261,6 +324,53 @@ test "the mask of the n lowest bits becomes the inverse of those above them" {
                     defer arena.deinit();
                     var i = ssa.Interp.init(arena.allocator(), &m, .{});
                     g.* = try (try i.run(func, &.{ .{ .word = v }, .{ .word = n } })).bits();
+                }
+                try t.expectEqual(got[0], got[1]);
+            }
+        }
+    }
+}
+
+test "low-32 demanded high-bit constants are sign-extended while 64-bit demanded constants stay intact" {
+    const t = std.testing;
+    const a = t.allocator;
+    const m: ssa.Module = .{};
+    for ([_]bool{ true, false }) |only_low32| {
+        var b = try ssa.SsaBuilder.init(a, "low_consts", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const y = try b.param(1);
+        const inv = try b.bitXor(x, try b.constU64(0xffff_ffff));
+        const ch = try b.bitAnd(inv, y);
+        const sum = try b.add(ch, try b.constU64(0x983e_5152));
+        const out = if (only_low32) try b.bitAnd(sum, try b.constU64(0xffff_ffff)) else sum;
+        try b.ret(out);
+        var before = try b.finish();
+        defer before.deinit(a);
+        var changed: ?F = null;
+        defer if (changed) |*f| f.deinit(a);
+        try lower(a, &before, &changed);
+        try t.expectEqual(only_low32, changed != null);
+        const f = if (changed) |*f| f else continue;
+        try ssa.validateFunc(a, f, null);
+        var saw_all_ones = false;
+        var saw_sext_k = false;
+        for (f.insts.items(.op), 0..) |op, idx| {
+            if (op != .const_u64) continue;
+            const v = f.constValueAt(@intCast(idx));
+            if (v == math.maxInt(u64)) saw_all_ones = true;
+            if (v == 0xffff_ffff_983e_5152) saw_sext_k = true;
+        }
+        try t.expect(saw_all_ones and saw_sext_k);
+        for ([_]u64{ 0, 1, 0x8000_0000, 0xdead_beef_1234_5678, math.maxInt(u64) }) |v| {
+            for ([_]u64{ 0, 0x5555_aaaa, 0xfedc_ba98_7654_3210, math.maxInt(u64) }) |w| {
+                var got: [2]u64 = undefined;
+                for (&got, [_]*const F{ &before, f }) |*g, func| {
+                    var arena = std.heap.ArenaAllocator.init(a);
+                    defer arena.deinit();
+                    var interp = ssa.Interp.init(arena.allocator(), &m, .{});
+                    g.* = try (try interp.run(func, &.{ .{ .word = v }, .{ .word = w } })).bits();
                 }
                 try t.expectEqual(got[0], got[1]);
             }

@@ -796,7 +796,7 @@ pub const SsaBuilder = struct {
 
     /// A vector operation on values. `rhs` is NONE where the operation has one operand.
     pub fn v128(self: *SsaBuilder, op: VectorOp, lhs: ValueId, rhs: ValueId) !ValueId {
-        if (!op.valued() or op.immediate() or (rhs != NONE) != (op.binary() or op == .shrn)) {
+        if (!op.valued() or op.immediate() or (rhs != NONE) != (op.binary() or op.hasConstArg())) {
             return error.InvalidNeonOperands;
         }
         const a = self.resolve(lhs);
@@ -804,6 +804,10 @@ pub const SsaBuilder = struct {
         for ([2]ValueId{ a, b }, 0..) |v, i| {
             const t = self.insts.items(.ty)[v];
             if (!op.accepts(if (rhs == NONE) 0 else i, t)) return error.InvalidNeonOperands;
+        }
+        if (op == .vshuf_u32x4) {
+            const imm = self.constantOf(b) orelse return error.InvalidNeonOperands;
+            if (!op.validConstArg(imm)) return error.InvalidNeonOperands;
         }
         return self.emitBody(.{ .op = .v128, .ty = op.valueType(), .lhs = a, .rhs = b, .aux = op.encode() });
     }
@@ -875,10 +879,14 @@ pub const SsaBuilder = struct {
     pub fn vector(self: *SsaBuilder, op: VectorOp, a: ValueId, b: ValueId, dest: ValueId) !ValueId {
         if (a == NONE or
             op.immediate() or
-            (b != NONE) != (op.binary() or op == .shrn) or
+            (b != NONE) != (op.binary() or op.hasConstArg()) or
             (dest != NONE) != op.vectorResult())
         {
             return error.InvalidNeonOperands;
+        }
+        if (op == .vshuf_u32x4) {
+            const imm = self.constantOf(b) orelse return error.InvalidNeonOperands;
+            if (!op.validConstArg(imm)) return error.InvalidNeonOperands;
         }
         var args = [3]ValueId{ a, b, dest };
         if (b == NONE) args[1] = dest;

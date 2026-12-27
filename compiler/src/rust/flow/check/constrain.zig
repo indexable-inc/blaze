@@ -32,6 +32,7 @@ const A = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 const AutoHashMapUnmanaged = std.AutoHashMapUnmanaged;
 const meta = std.meta;
+const assert = std.debug.assert;
 
 pub const Node = u32;
 pub const static: Node = 0;
@@ -109,6 +110,9 @@ const Part = struct { t: T, variant: u32, index: u32 };
 const Demand = struct { def: Def, args: T, thorough: u32 };
 /// `thorough` asks more of the same goal.
 const Goal = struct { pred: T, thorough: u32 };
+/// A suspended local auto-trait goal, keyed by `(proved, thorough)` so recursive ADTs and repeated locals settle once.
+const HeldMode = packed struct(u32) { proved: bool, thorough: bool, _: u30 = 0 };
+const HeldGoal = struct { pred: T, mode: u32 };
 const Position = struct { node: Node, way: Way };
 /// What names one function in a call: its type without lifetimes, and what else decides the constraints of naming it.
 /// Everything that only the body decides, such as its bounds, is the same for all calls in it.
@@ -122,7 +126,7 @@ const compares = @import("builtin").is_test or @hasDecl(@import("root"), "compar
 /// A region of the value behind an opaque type. It has to be one of the lifetimes that
 /// the type captures, or `'static`: the caller sees no others.
 pub const Choice = struct { node: Node, from: []const Node };
-const max_depth = 48;
+const max_depth = ty.nesting_limit;
 
 pub fn Constraints(comptime Q: type) type {
     return struct {
@@ -196,6 +200,7 @@ pub fn Constraints(comptime Q: type) type {
         meanings: IdMap(T, T) = .empty,
         lasting: IdMap(T, []const T) = .empty,
         goals: IdMap(Goal, void) = .empty,
+        held_autos: IdMap(HeldGoal, void) = .empty,
         /// What `demand` has proved. A call names its function twice: as an operand, and for its signature.
         demanded: IdMap(Demand, void) = .empty,
         /// See `general`.
@@ -222,7 +227,7 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         fn node(s: *S) !Node {
-            std.debug.assert(!s.sealed);
+            assert(!s.sealed);
             if (s.nodes == 1 << 22) return error.GapRegionCount;
             defer s.nodes += 1;
             return s.nodes;
@@ -487,7 +492,7 @@ pub fn Constraints(comptime Q: type) type {
             pub fn visit(w: *Fill, t: T) anyerror!T {
                 const s = w.s;
                 if (try s.quiet(t)) return t;
-                if (w.depth == 128) return error.GapRegionDepth;
+                if (w.depth >= max_depth) return error.GapRegionDepth;
                 w.depth += 1;
                 defer w.depth -= 1;
                 switch (s.ts.get(t)) {
@@ -537,7 +542,7 @@ pub fn Constraints(comptime Q: type) type {
                 if (named and s.ts.tag(t) == .ct_unevaluated) {
                     return try @import("../../types/solve/constant.zig").value(s.q, t, s.ts) orelse t;
                 }
-                if (w.depth == 128) return error.GapRegionDepth;
+                if (w.depth >= max_depth) return error.GapRegionDepth;
                 w.depth += 1;
                 defer w.depth -= 1;
                 const interim = s.interim;
@@ -655,10 +660,46 @@ pub fn Constraints(comptime Q: type) type {
             }
         };
 
+        /// Like `erase`, but keeps `'static` intact so `auto.holds` can use known static arguments.
+        fn eraseVague(s: *S, t: T) anyerror!T {
+            var w: EraseVague = .{ .s = s };
+            return w.visit(t);
+        }
+
+        const EraseVague = struct {
+            s: *S,
+            depth: usize = 0,
+
+            pub fn visit(w: *EraseVague, t: T) anyerror!T {
+                const s = w.s;
+                const f = s.ts.flags(t);
+                if (!f.has_infer and !f.has_region) return t;
+                if (w.depth >= max_depth) return error.GapRegionDepth;
+                w.depth += 1;
+                defer w.depth -= 1;
+                return switch (s.ts.tag(t)) {
+                    .re_static, .re_bound => t,
+                    .re_infer, .re_param => .re_erased,
+                    else => blk: {
+                        var k = s.ts.get(t);
+                        if (try s.hidden(k)) |own_args| switch (k) {
+                            inline .closure, .coroutine, .coroutine_closure, .alias => |*v| {
+                                const args = s.ts.items(v.args);
+                                v.args = try s.ts.list(args[0 .. args.len - own_args.len]);
+                                break :blk try w.visit(try s.ts.make(k));
+                            },
+                            else => unreachable,
+                        };
+                        break :blk try fold.mapChildren(s.ts, t, w);
+                    },
+                };
+            }
+        };
+
         /// Every free node of a type, and which way it may move.
         fn positions(s: *S, t: T, w: Way, list: *ArrayList(Position), above: usize) anyerror!void {
             if (w == .unused or try s.quiet(t)) return;
-            if (above == 128) return error.GapRegionDepth;
+            if (above >= max_depth) return error.GapRegionDepth;
             const depth = above + 1;
             switch (s.ts.get(t)) {
                 .re_infer, .re_static, .re_erased => try list.append(s.a, .{ .node = try s.free(t), .way = w }),
@@ -846,7 +887,7 @@ pub fn Constraints(comptime Q: type) type {
 
         fn relate(s: *S, x: T, y: T, w: Way, above: usize) anyerror!void {
             if (x == y or w == .unused) return;
-            if (above == 128) return error.GapRegionDepth;
+            if (above >= max_depth) return error.GapRegionDepth;
             if (try s.quiet(x) and try s.quiet(y)) return;
             const depth = above + 1;
             const p = s.ts.get(x);
@@ -999,7 +1040,7 @@ pub fn Constraints(comptime Q: type) type {
             pub fn visit(w: *Choose, t: T) anyerror!T {
                 const s = w.s;
                 if (try s.quiet(t)) return t;
-                if (w.depth == 128) return error.GapRegionDepth;
+                if (w.depth >= max_depth) return error.GapRegionDepth;
                 w.depth += 1;
                 defer w.depth -= 1;
                 switch (s.ts.get(t)) {
@@ -1128,7 +1169,7 @@ pub fn Constraints(comptime Q: type) type {
 
         /// Everything that `t` may hold outlives `r`.
         fn outlive(s: *S, t: T, r: Node, above: usize) anyerror!void {
-            if (above == 128) return error.GapRegionDepth;
+            if (above >= max_depth) return error.GapRegionDepth;
             const depth = above + 1;
             const f = s.ts.flags(t);
             if (!f.has_param and try s.quiet(t)) return;
@@ -1240,7 +1281,7 @@ pub fn Constraints(comptime Q: type) type {
 
         /// What a type owes for being written: its bounds, and `T: 'r` in `&'r T`.
         fn formed(s: *S, t: T, above: usize) anyerror!void {
-            if (above == 128) return error.GapRegionDepth;
+            if (above >= max_depth) return error.GapRegionDepth;
             // A parameter can stand for a type with lifetimes, and a debt can ask about it.
             const generic = s.paid != null and (s.ts.flags(t).has_param or s.ts.flags(t).has_alias);
             if (!generic and !s.thorough and try s.quiet(t)) return;
@@ -1553,14 +1594,14 @@ pub fn Constraints(comptime Q: type) type {
             }
             return .{
                 .def = inst.def,
-                .args = try s.parameters(inst.def, (try s.q.impl(inst.def)).trait.?.args, args, erased),
+                .args = try s.parameters(inst.def, (try s.q.impl(inst.def)).trait.?.args, args, erased, true),
             };
         }
 
         /// The arguments of an impl's parameters that the goal fixes, or the value of a projection in a
         /// bound: `F: Fn(A) -> R` gives `R`. New nodes that equal them say the same, but then no two
         /// proofs of one goal have the same terms, and nested futures take exponential time.
-        fn parameters(s: *S, def: Def, header: T, given: T, erased: T) !T {
+        fn parameters(s: *S, def: Def, header: T, given: T, erased: T, land_missing: bool) !T {
             const wanted = s.ts.items(erased);
             var fit: Fit = .{ .s = s, .erased = wanted, .found = try s.a.alloc(?Arg, wanted.len) };
             for (fit.found, wanted) |*slot, arg| {
@@ -1598,7 +1639,9 @@ pub fn Constraints(comptime Q: type) type {
                 }
             }
             const out = try s.a.dupe(Arg, wanted);
-            for (out, fit.found) |*arg, slot| arg.* = slot orelse .of(arg.sort, try s.land(arg.term(), .fresh));
+            for (out, fit.found) |*arg, slot| {
+                arg.* = slot orelse if (land_missing) .of(arg.sort, try s.land(arg.term(), .fresh)) else arg.*;
+            }
             return s.ts.list(out);
         }
 
@@ -1617,7 +1660,11 @@ pub fn Constraints(comptime Q: type) type {
 
             fn pair(w: *Fit, pattern: T, value_: T, above: usize) anyerror!void {
                 const s = w.s;
-                if (w.missing == 0 or above == 128 or !s.ts.flags(pattern).has_param or s.ts.flags(value_).outer != 0) {
+                if (w.missing == 0 or
+                    above >= max_depth or
+                    !s.ts.flags(pattern).has_param or
+                    s.ts.flags(value_).outer != 0)
+                {
                     return;
                 }
                 const p = s.ts.get(pattern);
@@ -1849,7 +1896,7 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         fn trait(s: *S, tr: Def, args: T, depth: usize) anyerror!void {
-            if (depth == max_depth) return s.lose(&.{args});
+            if (depth >= max_depth) return error.GapRegionDepth;
             const items = s.ts.items(args);
             const self = items[0].term();
             const lang = s.q.langOf(tr);
@@ -1868,7 +1915,7 @@ pub fn Constraints(comptime Q: type) type {
             }
             if (s.q.kind(tr) == .trait_alias) return s.demand(tr, args, depth + 1);
             if ((try s.q.trait(tr)).flags.auto) {
-                const proved = try s.auto().holds(tr, s.ts.items(erased)[0].term(), 0);
+                const proved = try s.auto().holds(tr, try s.eraseVague(self), 0);
                 // What a trait declares of its item can prove this without an impl, but the solver may have
                 // gone through one, and what that impl asks is owed.
                 if (!proved or s.thorough) try s.conducted(tr, args, depth, proved);
@@ -1930,7 +1977,7 @@ pub fn Constraints(comptime Q: type) type {
         fn sized(s: *S, t: T, depth: usize) anyerror!void {
             // The last field of a type without a projection can have one, by an impl that answers for a debt.
             if (!s.thorough and (!s.ts.flags(t).has_alias or try s.quiet(t))) return;
-            if (depth == max_depth) return s.lose(&.{t});
+            if (depth >= max_depth) return s.lose(&.{t});
             switch (s.ts.get(t)) {
                 .alias => {
                     const tr = s.q.lang(.sized) orelse return;
@@ -1981,7 +2028,6 @@ pub fn Constraints(comptime Q: type) type {
                 .env = s.erased_env,
                 .known = &s.autos,
                 .budget = &s.budget,
-                .thorough = s.thorough,
             };
         }
 
@@ -1991,21 +2037,29 @@ pub fn Constraints(comptime Q: type) type {
         fn conducted(s: *S, tr: Def, args: T, depth: usize, proved: bool) anyerror!void {
             const self = s.ts.items(args)[0].term();
             if (s.ts.tag(self) == .alias) {
-                if (!proved) return s.lose(&.{args});
                 const alias = s.ts.get(self).alias;
-                if (alias.kind != .opaque_ or s.paid == null) return;
+                if (alias.kind != .opaque_) {
+                    if (!proved) {
+                        if ((try s.all(args)).len == 0) return error.GapOutlives;
+                        return s.lose(&.{args});
+                    }
+                    return;
+                }
+                if (proved and s.paid == null) return;
                 // A stated bound is checked by the maker. Otherwise the solver can
                 // have reached an impl through the value hidden behind `impl Trait`.
-                if (try s.find(try s.own(self), .is_trait, tr, try s.erase(args)) != .nothing) return;
-                const owner = query.definer(s.q, alias.def) orelse return;
-                if (query.defines(s.q, s.b.owner, alias.def)) return;
-                // A trait method's own body need not be the one selected.
-                if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return;
+                if (proved and try s.find(try s.own(self), .is_trait, tr, try s.erase(args)) != .nothing) return;
+                const owner = query.definer(s.q, alias.def) orelse return if (proved) {} else error.GapOutlives;
+                if (query.defines(s.q, s.b.owner, alias.def)) return if (proved) {} else error.GapOutlives;
                 const given = try query.front(s.q, s.ts, alias.def, alias.args);
-                const concrete = try fold.subst(s.ts, try s.q.revealed(alias.def), given);
-                if (s.ts.tag(concrete) == .coroutine) return s.heldAuto(tr, concrete, 0, depth, true);
-                if (!outlives.mentions(s.ts, concrete)) try s.each(tr, try s.ts.list(&.{.of(.ty, concrete)}), depth);
-                return;
+                const concrete = try s.revealedOpaque(owner, alias.def, given) orelse
+                    return if (proved) {} else error.GapOutlives;
+                if (s.ts.tag(concrete) == .coroutine) return s.heldAuto(tr, concrete, 0, depth + 1, proved);
+                if (proved) return s.proveHiddenAuto(tr, concrete, depth + 1);
+                if (!try s.hasErased(concrete)) {
+                    return s.prove(try s.ts.traitGoal(tr, try s.ts.list(&.{.of(.ty, concrete)})), depth + 1);
+                }
+                return error.GapOutlives;
             }
             if (try s.select(tr, args, depth) != null) return;
             switch (s.ts.get(self)) {
@@ -2025,7 +2079,7 @@ pub fn Constraints(comptime Q: type) type {
                 .coroutine => {
                     const captures = try s.captured(self);
                     try s.each(tr, captures, depth);
-                    try s.heldAuto(tr, self, s.ts.items(captures).len, depth, proved);
+                    try s.heldAuto(tr, self, s.ts.items(captures).len, depth + 1, proved);
                 },
                 .closure, .coroutine_closure => try s.each(tr, try s.captured(self), depth),
                 .tuple => |v| try s.each(tr, v.elems, depth),
@@ -2035,19 +2089,369 @@ pub fn Constraints(comptime Q: type) type {
             }
         }
 
+        /// The hidden type behind `def`, including a trait method's opaque selected for `given`.
+        fn revealedOpaque(s: *S, owner: Def, def: Def, given: T) !?T {
+            assert(s.q.kind(def) == .opaque_type);
+            assert(query.definer(s.q, def) == owner);
+            if (s.q.parent(owner)) |p| {
+                if (s.q.kind(p) == .trait) return try s.traitHidden(p, owner, def, given);
+            }
+            return try fold.subst(s.ts, try s.q.revealed(def), given);
+        }
+
+        /// Resolve a trait method's opaque type while preserving caller regions through the selected provider.
+        fn traitHidden(s: *S, tr: Def, owner: Def, def: Def, given: T) !?T {
+            const hidden_mod = @import("../../types/hidden.zig");
+            const owner_args = try query.front(s.q, s.ts, owner, given);
+            const from: solve.Instance = blk: {
+                const snap = s.table.snapshot();
+                defer s.table.rollback(snap);
+                var solver = Solver.init(s.q, &s.table, s.cache, s.erased_env);
+                solver.ts = s.ts;
+                const found = solver.provider(owner, try s.erase(owner_args)) catch |err| switch (err) {
+                    error.AmbiguousImpl => return null,
+                    else => return err,
+                } orelse return null;
+                const resolved = try s.table.resolve(found.args);
+                if (s.ts.flags(resolved).has_infer) return null;
+                break :blk .{ .def = found.def, .args = resolved };
+            };
+            if (from.def == owner) return try fold.subst(s.ts, try s.q.revealed(def), given);
+            const impl_def = s.q.parent(from.def) orelse return error.MissingImplParent;
+            assert(s.q.kind(impl_def) == .impl);
+            const trait_given = try query.front(s.q, s.ts, tr, owner_args);
+            const impl_erased = try query.front(s.q, s.ts, impl_def, from.args);
+            const impl_args = try s.parameters(
+                impl_def,
+                (try s.q.impl(impl_def)).trait.?.args,
+                trait_given,
+                impl_erased,
+                false,
+            );
+            const method_args = try solve.concat(
+                s.ts,
+                s.ts.items(impl_args),
+                s.ts.items(owner_args)[s.ts.items(trait_given).len..],
+            );
+            const returned = try s.implReturn(owner, def, given, owner_args, from.def, method_args);
+            var opaques: ArrayList(OpaqueEntry) = .empty;
+            defer opaques.deinit(s.a);
+            const owner_tys = s.ts.items(s.ts.field((try s.q.signature(owner)).sig, .sig, .tys));
+            try s.pairOpaque(owner, owner_tys[owner_tys.len - 1].term(), returned, &opaques, 0, 0);
+            if (try s.behindOpaque(owner, def, given, &opaques)) |found| return found;
+            const snap = s.table.snapshot();
+            defer s.table.rollback(snap);
+            var solver = Solver.init(s.q, &s.table, s.cache, s.erased_env);
+            solver.ts = s.ts;
+            const found = hidden_mod.find(&solver, owner, def, try s.erase(given)) catch |err| switch (err) {
+                error.AmbiguousImpl => return null,
+                else => return err,
+            };
+            const resolved = try s.table.resolve(found orelse return null);
+            return if (s.ts.flags(resolved).has_infer) null else resolved;
+        }
+
+        const OpaqueEntry = struct { def: Def, hidden: T, value: T, level: usize };
+
+        /// Pair a trait method's declared return structure against the impl's return type, normalizing projections.
+        fn pairOpaque(
+            s: *S,
+            owner: Def,
+            shape: T,
+            value_: T,
+            found: *ArrayList(OpaqueEntry),
+            level: usize,
+            nest: usize,
+        ) anyerror!void {
+            if (nest >= max_depth) return error.GapRegionDepth;
+            if (!s.ts.flags(shape).has_alias) return;
+            const val = try s.projectTop(value_);
+            if (s.ts.tag(shape) == .alias) {
+                const a = s.ts.get(shape).alias;
+                if (a.kind == .opaque_ and query.definer(s.q, a.def) == owner) {
+                    try found.append(s.a, .{ .def = a.def, .hidden = shape, .value = val, .level = level });
+                }
+                return;
+            }
+            if (s.ts.tag(shape) != s.ts.tag(val)) return error.InvalidHiddenType;
+            var x: Fit.Kids = .{ .a = s.a };
+            var y: Fit.Kids = .{ .a = s.a };
+            _ = try fold.mapChildren(s.ts, shape, &x);
+            _ = try fold.mapChildren(s.ts, val, &y);
+            if (x.list.items.len != y.list.items.len) return error.InvalidHiddenType;
+            for (x.list.items, y.list.items) |a_, b_| try s.pairOpaque(owner, a_, b_, found, level, nest + 1);
+        }
+
+        /// Follow associated-type bounds of outer opaques (`impl It<V = impl Az>`) while preserving caller regions.
+        fn behindOpaque(s: *S, owner: Def, def: Def, given: T, found: *ArrayList(OpaqueEntry)) !?T {
+            var idx: usize = 0;
+            while (idx < found.items.len) : (idx += 1) {
+                try s.spend();
+                const x = found.items[idx];
+                if (x.def == def) return x.value;
+                if (x.level >= max_depth) return error.GapRegionDepth;
+                const x_arity = try query.arity(s.q, s.ts, x.def);
+                const x_args = if (s.ts.items(given).len >= x_arity) given else blk: {
+                    const padded = try s.a.alloc(Arg, x_arity);
+                    const src = s.ts.items(given);
+                    @memcpy(padded[0..src.len], src);
+                    @memset(padded[src.len..], .of(.region, .re_erased));
+                    break :blk try s.ts.list(padded);
+                };
+                const x_erased = try fold.erase(s.ts, try s.erase(try fold.subst(s.ts, x.hidden, x_args)));
+                for (try s.q.itemBounds(x.def)) |raw| {
+                    if (s.ts.tag(raw) != .is_projection) continue;
+                    const p = s.ts.get(raw).is_projection;
+                    if (p.regions != 0 or p.term.sort != .ty or !s.ts.flags(p.term.term()).has_alias) continue;
+                    const named = try s.ts.make(.{ .alias = .{ .kind = .projection, .def = p.def, .args = p.args } });
+                    var replace_opaque: ReplaceOpaque = .{ .s = s, .def = x.def, .erased = x_erased, .value = x.value };
+                    const known = try replace_opaque.visit(try fold.subst(s.ts, named, x_args));
+                    try s.pairOpaque(owner, p.term.term(), known, found, x.level + 1, 0);
+                }
+            }
+            return null;
+        }
+
+        const ReplaceOpaque = struct {
+            s: *S,
+            def: Def,
+            erased: T,
+            value: T,
+            depth: usize = 0,
+
+            pub fn visit(r: *ReplaceOpaque, t: T) anyerror!T {
+                if (r.depth >= max_depth) return error.GapRegionDepth;
+                const ts = r.s.ts;
+                if (!ts.flags(t).has_alias) return t;
+                if (ts.tag(t) == .alias) {
+                    const a = ts.get(t).alias;
+                    if (a.kind == .opaque_ and a.def == r.def and try fold.erase(ts, try r.s.erase(t)) == r.erased) {
+                        return r.value;
+                    }
+                }
+                r.depth += 1;
+                defer r.depth -= 1;
+                return fold.mapChildren(ts, t, r);
+            }
+        };
+
+        /// The impl method's return type instantiated with caller early-bound and late-bound regions.
+        fn implReturn(s: *S, owner: Def, def: Def, given: T, owner_args: T, impl_fn: Def, method_args: T) !T {
+            const impl_sig = try s.q.signature(impl_fn);
+            const impl_subst = try fold.subst(s.ts, impl_sig.sig, method_args);
+            const impl_tys = s.ts.items(s.ts.field(impl_subst, .sig, .tys));
+            const impl_out = impl_tys[impl_tys.len - 1].term();
+            if (impl_sig.regions == 0) return s.projectTop(impl_out);
+
+            const owner_sig = try s.q.signature(owner);
+            const owner_late = try s.a.alloc(Arg, owner_sig.regions);
+            @memset(owner_late, .of(.region, .re_erased));
+            const declared_args = s.ts.items(s.ts.field(try s.q.typeOf(def), .alias, .args));
+            const given_args = s.ts.items(given);
+            for (declared_args, 0..) |arg, i| {
+                if (i < given_args.len and arg.sort == .region and s.ts.tag(arg.term()) == .re_bound) {
+                    const b = s.ts.get(arg.term()).re_bound;
+                    if (b.depth == 0 and b.index < owner_late.len) owner_late[b.index] = given_args[i];
+                }
+            }
+            var owner_subst = try fold.subst(s.ts, owner_sig.sig, owner_args);
+            if (owner_sig.regions != 0) owner_subst = try fold.open(s.ts, owner_subst, try s.ts.list(owner_late));
+            const owner_tys = s.ts.items(s.ts.field(owner_subst, .sig, .tys));
+
+            const impl_late = try s.a.alloc(Arg, impl_sig.regions);
+            @memset(impl_late, .of(.region, .re_erased));
+            var late_bind: BindLate = .{
+                .s = s,
+                .found = try s.a.alloc(?T, impl_sig.regions),
+                .conflict = try s.a.alloc(bool, impl_sig.regions),
+            };
+            @memset(late_bind.found, null);
+            @memset(late_bind.conflict, false);
+            if (impl_tys.len == owner_tys.len) {
+                for (impl_tys[0 .. impl_tys.len - 1], owner_tys[0 .. owner_tys.len - 1]) |p, v| {
+                    try late_bind.pair(p.term(), try s.projectTop(v.term()), 0);
+                }
+            }
+            for (impl_late, late_bind.found, late_bind.conflict) |*slot, found, bad| {
+                if (!bad) {
+                    if (found) |r| {
+                        slot.* = .of(.region, r);
+                    }
+                }
+            }
+            return s.projectTop(try fold.open(s.ts, impl_out, try s.ts.list(impl_late)));
+        }
+
+        fn projectTop(s: *S, t: T) !T {
+            var cur = t;
+            var steps: usize = 0;
+            while (s.ts.tag(cur) == .alias and s.ts.get(cur).alias.kind == .projection) : (steps += 1) {
+                if (steps >= max_depth) return error.GapRegionDepth;
+                const next = try s.project(cur);
+                if (next == cur) break;
+                cur = next;
+            }
+            return cur;
+        }
+
+        /// Match an impl method's input types against the trait method's opened inputs to map late-bound regions.
+        const BindLate = struct {
+            s: *S,
+            found: []?T,
+            conflict: []bool,
+
+            fn pair(w: *BindLate, pattern: T, value_: T, above: usize) anyerror!void {
+                const s = w.s;
+                if (above >= max_depth) return error.GapRegionDepth;
+                if (s.ts.flags(pattern).outer == 0 or s.ts.flags(value_).outer != 0) return;
+                const p = s.ts.get(pattern);
+                if (p == .re_bound) {
+                    if (p.re_bound.depth == 0 and p.re_bound.index < w.found.len and ty.isRegion(s.ts.tag(value_))) {
+                        const idx = p.re_bound.index;
+                        if (w.found[idx]) |prev| {
+                            if (prev != value_) w.conflict[idx] = true;
+                        } else {
+                            w.found[idx] = value_;
+                        }
+                    }
+                    return;
+                }
+                const k = s.ts.get(value_);
+                if (p == .alias or meta.activeTag(p) != meta.activeTag(k)) return;
+                switch (p) {
+                    .adt => |v| if (v.def != k.adt.def) return,
+                    .list, .prim => {},
+                    inline else => |v| if (@hasField(@TypeOf(v), "regions") and v.regions != 0) return,
+                }
+                var x: Fit.Kids = .{ .a = s.a };
+                var y: Fit.Kids = .{ .a = s.a };
+                _ = try fold.mapChildren(s.ts, pattern, &x);
+                _ = try fold.mapChildren(s.ts, value_, &y);
+                if (x.list.items.len != y.list.items.len) return;
+                for (x.list.items, y.list.items) |a_, b_| try w.pair(a_, b_, above + 1);
+            }
+        };
+
+        /// Pay impl debts under a hidden or held type already proved lifetime-independent by `auto.holds`.
+        /// Deduplicate on the un-landed goal so repeated futures do not re-allocate fresh nodes.
+        fn proveHiddenAuto(s: *S, tr: Def, raw: T, depth: usize) anyerror!void {
+            const key = try s.ts.traitGoal(tr, try s.ts.list(&.{.of(.ty, raw)}));
+            const entry: Goal = .{ .pred = key, .thorough = @intFromBool(s.thorough) };
+            if (s.goals.contains(entry)) return;
+            const landed = try s.land(raw, .fresh);
+            if (landed != raw) try s.goals.put(s.a, entry, {});
+            try s.prove(try s.ts.traitGoal(tr, try s.ts.list(&.{.of(.ty, landed)})), depth);
+        }
+
+        /// Whether `t` contains an erased region or an un-landed closure/coroutine with inaccessible lifetimes.
+        fn hasErased(s: *S, t: T) !bool {
+            var w: ErasedWalk = .{ .s = s };
+            _ = try w.visit(t);
+            return w.found;
+        }
+
+        const ErasedWalk = struct {
+            s: *S,
+            found: bool = false,
+            depth: u32 = 0,
+
+            pub fn visit(w: *ErasedWalk, t: T) anyerror!T {
+                const s = w.s;
+                if (w.found) return t;
+                const f = s.ts.flags(t);
+                if (!f.has_region and !f.has_hidden) return t;
+                if (w.depth >= max_depth) return error.GapRegionDepth;
+                w.depth += 1;
+                defer w.depth -= 1;
+                const k = s.ts.get(t);
+                if (k == .re_erased or (hides(k) and try s.hidden(k) == null)) {
+                    w.found = true;
+                    return t;
+                }
+                return fold.mapChildren(s.ts, t, w);
+            }
+        };
+
         // A caller cannot choose lifetimes for a suspended local. A type without
-        // any can still use an impl whose bounds refer to the lifetimes of its fields.
-        fn heldAuto(s: *S, tr: Def, task: T, skip: usize, depth: usize, proved: bool) !void {
-            std.debug.assert(s.ts.tag(task) == .coroutine);
+        // erased internal lifetimes can be proved directly with the caller's region nodes.
+        // When a local mixes caller lifetimes with erased internal borrows (such as `(a, &n)`),
+        // `eraseVague` keeps `'static` for `auto.holds` and structural containers are decomposed
+        // component-by-component so caller lifetimes still produce normal lifetime constraints.
+        fn heldAuto(s: *S, tr: Def, task: T, skip: usize, depth: usize, proved: bool) anyerror!void {
+            assert(s.ts.tag(task) == .coroutine);
+            if (depth >= max_depth) return error.GapRegionDepth;
+            try s.spend();
             const v = s.ts.get(task).coroutine;
             const list = try fold.subst(s.ts, try s.q.held(v.def), v.args);
-            std.debug.assert(skip <= s.ts.items(list).len);
-            const proof = s.auto();
+            assert(skip <= s.ts.items(list).len);
             for (s.ts.items(list)[skip..]) |arg| {
-                if (!outlives.mentions(s.ts, arg.term())) {
-                    try s.prove(try s.ts.traitGoal(tr, try s.ts.list(&.{arg})), depth + 1);
-                } else if (!proved and !try proof.holds(tr, try s.erase(arg.term()), 0)) return error.GapOutlives;
+                try s.heldAutoTerm(tr, arg.term(), depth, proved);
             }
+        }
+
+        fn heldAutoTerm(s: *S, tr: Def, t: T, depth: usize, proved: bool) anyerror!void {
+            const pred = try s.ts.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)}));
+            const mode: u32 = @bitCast(HeldMode{ .proved = proved, .thorough = s.thorough });
+            if ((try s.held_autos.getOrPut(s.a, .{ .pred = pred, .mode = mode })).found_existing) return;
+            if (depth >= max_depth) return error.GapRegionDepth;
+            try s.spend();
+            if (!try s.hasErased(t)) {
+                return s.prove(pred, depth);
+            }
+            if (proved or try s.auto().holds(tr, try s.eraseVague(t), 0)) {
+                if (s.thorough) try s.proveHiddenAuto(tr, t, depth);
+                return;
+            }
+            const erased = try s.ts.list(&.{.of(.ty, try s.erase(t))});
+            if (try s.auto().envShadows(try s.ts.traitGoal(tr, erased))) return error.GapOutlives;
+            if (try s.hasAutoImpl(tr, t)) {
+                return if (s.paid != null and try s.autoRefuted(tr, t)) {} else error.GapOutlives;
+            }
+            switch (s.ts.get(t)) {
+                .tuple => |v| for (s.ts.items(v.elems)) |elem| {
+                    try s.heldAutoTerm(tr, elem.term(), depth + 1, false);
+                },
+                inline .slice, .array => |v| try s.heldAutoTerm(tr, v.elem, depth + 1, false),
+                .adt => |v| {
+                    const info = try s.q.adt(v.def);
+                    if (info.flags.phantom_data) {
+                        for (s.ts.items(v.args)) |arg| {
+                            if (arg.sort == .ty) try s.heldAutoTerm(tr, arg.term(), depth + 1, false);
+                        }
+                        return;
+                    }
+                    for (info.variants) |variant| {
+                        for (variant.fields) |f| {
+                            try s.heldAutoTerm(tr, try fold.subst(s.ts, try s.q.typeOf(f), v.args), depth + 1, false);
+                        }
+                    }
+                },
+                else => return if (s.paid != null and try s.autoRefuted(tr, t)) {} else error.GapOutlives,
+            }
+        }
+
+        /// Whether `tr` is already refuted for `t` with erased lifetimes (so `sends` will report E0277).
+        fn autoRefuted(s: *S, tr: Def, t: T) !bool {
+            const snap = s.table.snapshot();
+            defer s.table.rollback(snap);
+            var solver = Solver.init(s.q, &s.table, s.cache, s.erased_env);
+            solver.ts = s.ts;
+            const goal = try s.ts.traitGoal(tr, try s.ts.list(&.{.of(.ty, try s.erase(t))}));
+            return (try solver.prove(goal)).status == .no;
+        }
+
+        /// Whether `tr` has any matching or ambiguous explicit impl for `t`.
+        fn hasAutoImpl(s: *S, tr: Def, t: T) !bool {
+            const snap = s.table.snapshot();
+            defer s.table.rollback(snap);
+            var solver = Solver.init(s.q, &s.table, s.cache, s.erased_env);
+            solver.ts = s.ts;
+            const args = try s.ts.list(&.{.of(.ty, try s.erase(t))});
+            const inst = solver.selection(tr, args, .ignored) catch |err| switch (err) {
+                error.OutOfMemory, error.Reported => return err,
+                else => return true,
+            };
+            return inst != null;
         }
 
         fn each(s: *S, tr: Def, list: T, depth: usize) !void {
@@ -2845,7 +3249,7 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         fn unsize(s: *S, x: T, y: T, depth: usize) anyerror!void {
-            if (depth == max_depth) return s.lose(&.{ x, y });
+            if (depth >= max_depth) return s.lose(&.{ x, y });
             // The impls of these traits say no more than the steps below.
             if (s.paid != null) {
                 inline for (.{ .unsize, .coerce_unsized, .dispatch_from_dyn }) |item| {
@@ -3245,7 +3649,7 @@ pub fn Constraints(comptime Q: type) type {
 
         /// The caller proved that `t` outlives `r`, so each part of it does.
         fn promise(s: *S, t: T, r: Node, above: usize) anyerror!void {
-            if (above == 128) return error.GapRegionDepth;
+            if (above >= max_depth) return error.GapRegionDepth;
             switch (s.ts.get(t)) {
                 .re_infer, .re_static => try s.known.append(s.a, .{ .at = s.at, .from = try s.free(t), .to = r }),
                 .param => try s.known.append(s.a, .{ .at = s.at, .from = try s.subject(t), .to = r }),
@@ -3291,7 +3695,7 @@ pub fn Constraints(comptime Q: type) type {
 
         /// A type in the signature is well formed, which proves its own bounds.
         fn implied(s: *S, t: T, above: usize) anyerror!void {
-            if (above == 128) return error.GapRegionDepth;
+            if (above >= max_depth) return error.GapRegionDepth;
             const depth = above + 1;
             // The language asks nothing about a type that names a binder.
             const bound = s.ts.flags(t).outer != 0;
@@ -3348,7 +3752,7 @@ pub fn Constraints(comptime Q: type) type {
 
         /// The traits that `def` asks for hold, so what their impls ask of a lifetime does too.
         fn presumed(s: *S, def: Def, args: T, above: usize) anyerror!void {
-            if (above == 64) return error.GapRegionDepth;
+            if (above >= max_depth) return error.GapRegionDepth;
             for (try s.q.predicates(def)) |p| switch (s.ts.get(try fold.subst(s.ts, p, args))) {
                 .is_trait => |x| if (x.regions == 0 and
                     x.polarity == .positive and

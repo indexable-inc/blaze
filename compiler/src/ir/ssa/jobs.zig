@@ -10,16 +10,78 @@ pub const Scratch = chase.CoreScratch;
 pub const Team = work_pool.WorkPool;
 const Io = std.Io;
 const heap = std.heap;
+const mem = std.mem;
 
 /// Fewer jobs than this are done before a team has woken.
 pub const team_min = 16;
 
 /// Makes the workers' results outlive them in an allocator that may serve one thread at a time.
+/// When `child` is an `ArenaAllocator`, each worker lane bump-allocates from its own slab drawn
+/// in 128 KiB chunks under `mutex`, eliminating per-allocation contention while preserving arena
+/// lifetime and falling back cleanly for general allocators (`testing.allocator`).
 pub const Output = struct {
+    const slab_size: usize = 128 * 1024;
+
+    const Lane = struct {
+        parent: *Output = undefined,
+        buf: []u8 = &.{},
+        pos: usize = 0,
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *Lane = @ptrCast(@alignCast(ctx));
+            const align_bytes = alignment.toByteUnits();
+            if (align_bytes > 64 or len > slab_size / 2) {
+                return Output.alloc(self.parent, len, alignment, ra);
+            }
+            if (self.buf.len != 0) {
+                const base_addr = @intFromPtr(self.buf.ptr);
+                const aligned_addr = mem.alignForward(usize, base_addr + self.pos, align_bytes);
+                const aligned = aligned_addr - base_addr;
+                if (aligned <= self.buf.len and len <= self.buf.len - aligned) {
+                    self.pos = aligned + len;
+                    return self.buf.ptr + aligned;
+                }
+            }
+            const next_ptr = Output.alloc(self.parent, slab_size, .fromByteUnits(64), ra) orelse return null;
+            std.debug.assert(@intFromPtr(next_ptr) % 64 == 0);
+            self.buf = next_ptr[0..slab_size];
+            self.pos = len;
+            return next_ptr;
+        }
+
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: mem.Alignment, new_len: usize, ra: usize) bool {
+            _ = alignment;
+            _ = ra;
+            const self: *Lane = @ptrCast(@alignCast(ctx));
+            if (memory.len == 0) return false;
+            const buf_start = @intFromPtr(self.buf.ptr);
+            const mem_start = @intFromPtr(memory.ptr);
+            if (mem_start >= buf_start and mem_start + memory.len == buf_start + self.pos) {
+                const offset = mem_start - buf_start;
+                if (new_len <= self.buf.len - offset) {
+                    self.pos = offset + new_len;
+                    return true;
+                }
+            }
+            return new_len <= memory.len;
+        }
+
+        fn free(_: *anyopaque, _: []u8, _: mem.Alignment, _: usize) void {}
+    };
+
     child: Allocator,
     mutex: Io.Mutex = .init,
+    lane_slabs: [64]Lane align(128) = @splat(.{}),
 
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+    fn isArena(a: Allocator) bool {
+        const probe_vtable = comptime blk: {
+            var dummy = heap.ArenaAllocator.init(heap.page_allocator);
+            break :blk dummy.allocator().vtable;
+        };
+        return a.vtable == probe_vtable;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: mem.Alignment, ra: usize) ?[*]u8 {
         const self: *@This() = @ptrCast(@alignCast(ctx));
         const io = Io.Threaded.global_single_threaded.io();
         self.mutex.lockUncancelable(io);
@@ -27,7 +89,7 @@ pub const Output = struct {
         return self.child.rawAlloc(len, alignment, ra);
     }
 
-    fn free(ctx: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+    fn free(ctx: *anyopaque, bytes: []u8, alignment: mem.Alignment, ra: usize) void {
         const self: *@This() = @ptrCast(@alignCast(ctx));
         const io = Io.Threaded.global_single_threaded.io();
         self.mutex.lockUncancelable(io);
@@ -42,6 +104,16 @@ pub const Output = struct {
         return .{
             .ptr = self,
             .vtable = &.{ .alloc = alloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = free },
+        };
+    }
+
+    pub fn lane(self: *@This(), id: usize) Allocator {
+        if (!isArena(self.child) or id >= self.lane_slabs.len) return self.allocator();
+        const slot = &self.lane_slabs[id];
+        slot.parent = self;
+        return .{
+            .ptr = slot,
+            .vtable = &.{ .alloc = Lane.alloc, .resize = Lane.resize, .remap = Allocator.noRemap, .free = Lane.free },
         };
     }
 };
@@ -125,7 +197,7 @@ fn share(
         end.* -= 1;
         sorted[end.*] = i;
     }
-    std.mem.sortUnstable(usize, sorted[0..large], module, Batch.larger);
+    mem.sortUnstable(usize, sorted[0..large], module, Batch.larger);
     team.parallelFor(team.threadCount(), &batch, Batch.drive);
 }
 

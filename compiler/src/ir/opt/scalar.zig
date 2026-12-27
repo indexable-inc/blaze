@@ -361,7 +361,7 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
 
         /// The words of a vector that was made of words, a vector of the two words of another, and `vector_rules`.
         /// True when nothing is left of the instruction.
-        pub fn vector(self: *const Self, i: ValueId) !bool {
+        pub fn vector(self: *const Self, i: ValueId, block_start: ValueId) !bool {
             const insts = &self.func.insts;
             const x = insts.get(i);
             const op = ssa.VectorOp.decode(x.aux) orelse return false;
@@ -378,11 +378,52 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                         return true;
                     },
                     .turned => |turned| {
+                        // Folding `or`/`xor` of two shifts into `vroli` is only profitable when neither shift
+                        // stays live for another reader (except half-width rotations, which lower to a single
+                        // `REV` instruction on AArch64).
+                        if (release and
+                            (op == .vor128 or op == .vxor128) and
+                            ssa.VectorOp.decode(turned.aux) == .vroli and
+                            !isHalfRotate(ssa.VectorOp.turn(turned.aux).?) and
+                            (try self.useCount(x.lhs) > 1 or try self.useCount(x.rhs) > 1))
+                        {
+                            return false;
+                        }
                         // A vector has the type of its operation. Sixteen bytes are the same register under each.
                         insts.items(.aux)[i] = turned.aux;
                         insts.items(.ty)[i] = ssa.VectorOp.decode(turned.aux).?.valueType();
                         insts.items(.lhs)[i] = self.canonical[turned.of];
                         insts.items(.rhs)[i] = self.canonical[turned.of];
+                        self.stats.folded += 1;
+                        return false;
+                    },
+                    .turned_twice => |turned| {
+                        const of = self.canonical[turned.of];
+                        const first_ty = ssa.VectorOp.decode(turned.first).?.valueType();
+                        const existing = if (release) self.lookupTurn(first_ty, of, turned.first) else NONE;
+                        // A live half-width rotation lowers to a single `REV` on AArch64 and cannot
+                        // share a materialized shift; keep the rotation operand while still lowering
+                        // any variable outer shift to its immediate form (`turned.aux`).
+                        const keep_half_rot = existing == NONE and
+                            release and
+                            x.lhs < insts.len and
+                            insts.items(.op)[x.lhs] == .v128 and
+                            ssa.VectorOp.decode(insts.items(.aux)[x.lhs]) == .vroli and
+                            isHalfRotate(ssa.VectorOp.turn(insts.items(.aux)[x.lhs]).?) and
+                            try self.useCount(x.lhs) > 1;
+                        const first_id = if (existing != NONE)
+                            existing
+                        else if (keep_half_rot)
+                            x.lhs
+                        else blk: {
+                            const anchor = self.shiftAnchor(i, block_start, x.lhs, of);
+                            break :blk try self.turnedBefore(anchor, first_ty, of, turned.first) orelse x.lhs;
+                        };
+                        if (first_id == x.lhs and x.aux == turned.aux) return false;
+                        insts.items(.aux)[i] = turned.aux;
+                        insts.items(.ty)[i] = ssa.VectorOp.decode(turned.aux).?.valueType();
+                        insts.items(.lhs)[i] = first_id;
+                        insts.items(.rhs)[i] = first_id;
                         self.stats.folded += 1;
                         return false;
                     },
@@ -406,6 +447,38 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             }
             const from = self.at(x.lhs);
             switch (op) {
+                .vroli => if (release) {
+                    // If one half of a non-half-width rotation is already computed above `i`, reuse it via
+                    // `vor128` instead of lowering `vroli` and recomputing the same shift twice.
+                    // Half-width rotations stay `vroli` because AArch64 lowers them to a single `REV`.
+                    if (ssa.VectorOp.turn(x.aux)) |t| {
+                        std.debug.assert(t.by > 0);
+                        std.debug.assert(t.by < t.width);
+                        if (isHalfRotate(t)) return false;
+                        const ty = ssa.VectorOp.vshli.valueType();
+                        const shl_aux = (ssa.VectorOp.Turn{ .width = t.width, .by = t.by }).encode(.vshli);
+                        const shr_aux = (ssa.VectorOp.Turn{ .width = t.width, .by = t.width - t.by }).encode(.vshri);
+                        const has_shl = self.lookupTurn(ty, x.lhs, shl_aux);
+                        const has_shr = self.lookupTurn(ty, x.lhs, shr_aux);
+                        if (has_shl != NONE or has_shr != NONE) {
+                            const left = if (has_shl != NONE)
+                                has_shl
+                            else
+                                try self.turnedBefore(i, ty, x.lhs, shl_aux) orelse return false;
+                            const right = if (has_shr != NONE)
+                                has_shr
+                            else
+                                try self.turnedBefore(i, ty, x.lhs, shr_aux) orelse return false;
+                            insts.items(.aux)[i] = ssa.VectorOp.vor128.encode();
+                            insts.items(.ty)[i] = ssa.VectorOp.vor128.valueType();
+                            insts.items(.lhs)[i] = left;
+                            insts.items(.rhs)[i] = right;
+                            self.stats.folded += 1;
+                            return false;
+                        }
+                    }
+                    return false;
+                } else return false,
                 .vword0, .vword1 => {
                     if (from.op != .v128) return false;
                     const word = switch (ssa.VectorOp.decode(from.aux) orelse return false) {
@@ -703,23 +776,31 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
             });
         }
 
-        /// Two instructions for one are worth it if one of those that the old one read goes with it.
-        fn worth(self: *const Self, to: @FieldType(rules.Replacement, "op")) !bool {
-            if (to.l != .inner and to.r != .inner and (to.third orelse to.l) != .inner) return true;
+        fn ensureUses(self: *const Self) !void {
+            if (self.uses.len != 0) return;
             const f = self.func;
-            if (self.uses.len == 0) {
-                self.uses.* = try self.scratch.alloc(u32, f.insts.len);
-                @memset(self.uses.*, 0);
-                for (0..f.insts.len) |i| {
-                    var inputs = f.operands(i);
-                    while (inputs.next()) |input| {
-                        if (input.value < f.insts.len) {
-                            self.uses.*[input.value] += 1;
-                        }
+            self.uses.* = try self.scratch.alloc(u32, f.insts.len);
+            @memset(self.uses.*, 0);
+            for (0..f.insts.len) |i| {
+                var inputs = f.operands(i);
+                while (inputs.next()) |input| {
+                    if (input.value < f.insts.len) {
+                        self.uses.*[input.value] += 1;
                     }
                 }
             }
-            for (to.freed) |id| if (id < f.insts.len and self.uses.*[id] <= 1) return true;
+        }
+
+        fn useCount(self: *const Self, id: ValueId) !u32 {
+            try self.ensureUses();
+            return if (id < self.uses.len) self.uses.*[id] else 0;
+        }
+
+        /// Two instructions for one are worth it if one of those that the old one read goes with it.
+        fn worth(self: *const Self, to: @FieldType(rules.Replacement, "op")) !bool {
+            if (to.l != .inner and to.r != .inner and (to.third orelse to.l) != .inner) return true;
+            try self.ensureUses();
+            for (to.freed) |id| if (id < self.uses.len and self.uses.*[id] <= 1) return true;
             return false;
         }
 
@@ -790,6 +871,52 @@ pub fn Scalar(comptime release: bool, comptime tracing: bool) type {
                 try gvnInsert(self.gvn.slots, self.gvn.slots.len - 1, self.gvn.undo, self.scratch, key, id);
                 if (x.op.isCompare()) self.gvn.is_bool.set(id);
             }
+            return id;
+        }
+
+        fn isHalfRotate(turn: ssa.VectorOp.Turn) bool {
+            return turn.width != 8 and 2 * turn.by == turn.width;
+        }
+
+        /// Place a newly materialized inner shift before a same-block `vroli` of `of` when
+        /// `dce_layout`'s per-block ascending `before` order allows it, so the next pass can share it.
+        fn shiftAnchor(self: *const Self, i: ValueId, block_start: ValueId, src: ValueId, of: ValueId) ValueId {
+            const ops = self.func.insts.items(.op);
+            if (src <= block_start or src >= i or src >= ops.len or ops[src] != .v128) return i;
+            if (ssa.VectorOp.decode(self.func.insts.items(.aux)[src]) != .vroli) return i;
+            if (self.func.insts.items(.lhs)[src] != of) return i;
+            for (self.added.items) |entry| if (entry.before > src and entry.before <= i) return i;
+            return src;
+        }
+
+        fn lookupTurn(self: *const Self, ty: IrType, of: ValueId, aux: u32) ValueId {
+            return gvnLookup(self.gvn.slots, self.gvn.slots.len - 1, .{
+                .op = @backingInt(Op.v128),
+                .ty = @backingInt(ty),
+                .lhs = of,
+                .rhs = of,
+                .aux = aux,
+            });
+        }
+
+        /// The inner vector shift of a rule: an identical one standing above `i`, or a new one before it.
+        fn turnedBefore(self: *const Self, i: ValueId, ty: IrType, of: ValueId, aux: u32) !?ValueId {
+            const x: Inst = .{ .op = .v128, .ty = ty, .lhs = of, .rhs = of, .aux = aux };
+            const key: GvnKey = .{
+                .op = @backingInt(x.op),
+                .ty = @backingInt(ty),
+                .lhs = of,
+                .rhs = of,
+                .aux = aux,
+            };
+            if (release) {
+                const same = gvnLookup(self.gvn.slots, self.gvn.slots.len - 1, key);
+                if (same != NONE) return same;
+            }
+            if (release and self.added.items.len >= self.gvn.slots.len / 2) return null;
+            const id = self.room() orelse return null;
+            try self.added.append(self.scratch, .{ .inst = x, .before = i });
+            if (release) try gvnInsert(self.gvn.slots, self.gvn.slots.len - 1, self.gvn.undo, self.scratch, key, id);
             return id;
         }
 
@@ -1160,5 +1287,107 @@ test "a masked threshold drops only bits below a power of two" {
             try testing.expectEqual(Op.bit_and, mask.op);
             try testing.expectEqual(@as(u64, 0x1a0), f.insts.get(mask.rhs).constVal());
         }
+    }
+}
+
+test "a right shift of a rotation shares the left shift without duplicating it" {
+    for ([_]bool{ false, true }) |direct_roli| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "shift_rot", &.{ .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.load128(.u32x4, try b.param(0), 0);
+        const s13 = try b.v128(.vsplat64, try b.constU64(0x0000_000d_0000_000d), NONE);
+        const rot = if (direct_roli)
+            try b.turned(.vroli, x, .{ .width = 32, .by = 7 })
+        else blk: {
+            const s7 = try b.v128(.vsplat64, try b.constU64(0x0000_0007_0000_0007), NONE);
+            const s25 = try b.v128(.vsplat64, try b.constU64(0x0000_0019_0000_0019), NONE);
+            break :blk try b.v128(.vor128, try b.v128(.vshl_u32x4, x, s7), try b.v128(.vshr_u32x4, x, s25));
+        };
+        const shifted = try b.v128(.vshr_u32x4, rot, s13);
+        try b.store128(try b.param(1), rot, 0);
+        try b.store128(try b.param(2), shifted, 0);
+        try b.ret(null);
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        const orig_id = try m.addFunction(a, try b.finish());
+        const opt_id = try m.addFunction(a, try m.functions.items[orig_id].clone(a));
+        const f = &m.functions.items[opt_id];
+        // Pass 1 rewrites `shri(roli)` to `shri(shli)` (anchored before `roli`); pass 2 expands `roli`
+        // to `vor128(shli, shri)`; pass 3 verifies fixed-point stability with no refolding oscillation.
+        _ = try @import("pass.zig").optimizePass(.release, a, f, a, &.{}, false, null);
+        _ = try @import("pass.zig").optimizePass(.release, a, f, a, &.{}, false, null);
+        const stable = try @import("pass.zig").optimizePass(.release, a, f, a, &.{}, false, null);
+        try testing.expectEqual(@as(u32, 0), stable.folded);
+        try ssa.validateFunc(a, f, null);
+        var shli_count: u32 = 0;
+        var roli_count: u32 = 0;
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
+            if (op != .v128) continue;
+            const vop = ssa.VectorOp.decode(aux) orelse continue;
+            if (vop == .vshli) shli_count += 1;
+            if (vop == .vroli) roli_count += 1;
+        }
+        try testing.expectEqual(@as(u32, 1), shli_count);
+        try testing.expectEqual(@as(u32, 0), roli_count);
+        var interp = ssa.Interp.init(a, &m, .{});
+        const in_slot = try interp.allocate(16, 16);
+        const out_rot_a = try interp.allocate(16, 16);
+        const out_sh_a = try interp.allocate(16, 16);
+        const out_rot_b = try interp.allocate(16, 16);
+        const out_sh_b = try interp.allocate(16, 16);
+        try interp.store(.{ .slot = in_slot }, 0, 8, .{ .word = 0x8123_4567_89ab_cdef });
+        try interp.store(.{ .slot = in_slot }, 8, 8, .{ .word = 0x0f1e_2d3c_4b5a_6978 });
+        _ = try interp.call(orig_id, &.{ .{ .slot = in_slot }, .{ .slot = out_rot_a }, .{ .slot = out_sh_a } });
+        _ = try interp.call(opt_id, &.{ .{ .slot = in_slot }, .{ .slot = out_rot_b }, .{ .slot = out_sh_b } });
+        for ([_]u32{ 0, 8 }) |off| {
+            try testing.expectEqual(
+                try (try interp.load(.{ .slot = out_rot_a }, off, 8)).bits(),
+                try (try interp.load(.{ .slot = out_rot_b }, off, 8)).bits(),
+            );
+            try testing.expectEqual(
+                try (try interp.load(.{ .slot = out_sh_a }, off, 8)).bits(),
+                try (try interp.load(.{ .slot = out_sh_b }, off, 8)).bits(),
+            );
+        }
+    }
+    // Half-width rotations lower to a single REV on AArch64 and must stay `vroli` without
+    // materializing a redundant `vshli`, while still converting a constant-splat outer shift to `vshri`.
+    for ([_]bool{ false, true }) |splat_shift| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "half_rot", &.{ .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.load128(.u32x4, try b.param(0), 0);
+        const rot = try b.turned(.vroli, x, .{ .width = 32, .by = 16 });
+        const shifted = if (splat_shift)
+            try b.v128(.vshr_u32x4, rot, try b.v128(.vsplat64, try b.constU64(0x0000_0014_0000_0014), NONE))
+        else
+            try b.turned(.vshri, rot, .{ .width = 32, .by = 20 });
+        try b.store128(try b.param(1), rot, 0);
+        try b.store128(try b.param(2), shifted, 0);
+        try b.ret(null);
+        var f = try b.finish();
+        _ = try @import("pass.zig").optimizePass(.release, a, &f, a, &.{}, false, null);
+        _ = try @import("pass.zig").optimizePass(.release, a, &f, a, &.{}, false, null);
+        try ssa.validateFunc(a, &f, null);
+        var roli_count: u32 = 0;
+        var shli_count: u32 = 0;
+        var shri_count: u32 = 0;
+        for (f.insts.items(.op), f.insts.items(.aux)) |op, aux| {
+            if (op != .v128) continue;
+            const vop = ssa.VectorOp.decode(aux) orelse continue;
+            if (vop == .vroli) roli_count += 1;
+            if (vop == .vshli) shli_count += 1;
+            if (vop == .vshri) shri_count += 1;
+        }
+        try testing.expectEqual(@as(u32, 1), roli_count);
+        try testing.expectEqual(@as(u32, 0), shli_count);
+        try testing.expectEqual(@as(u32, 1), shri_count);
     }
 }
