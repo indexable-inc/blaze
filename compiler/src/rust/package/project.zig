@@ -166,6 +166,7 @@ pub fn fromOutside(c: *graph.Cache, dir: S) anyerror!?m.Package {
         // These are of the package that the command is about.
         opts.features = &.{};
         opts.all_features = false;
+        opts.default_features = true;
         try p.start(&.{}, opts);
     }
     const p = slot.value_ptr.*;
@@ -264,7 +265,10 @@ pub const Provider = struct {
         p.opts = opts;
         for (p.project.members) |member| {
             const known = p.factsOf(member);
-            try p.turnOn(member, known.default);
+            const use_default = opts.default_features or opts.all_features or for (chosen) |c| {
+                if (eq(c.dir, member.dir)) break false;
+            } else true;
+            if (use_default) try p.turnOn(member, known.default);
             if (opts.testing) try p.turnOn(member, known.@"test");
         }
         for (p.project.file.packages) |override| {
@@ -535,22 +539,31 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
     // What the package there pins, its own project checks.
     if (generated(provider.project) != null) return result;
     const sync = @import("project_lock.zig").sync;
+    const custom_features = !opts.default_features or opts.all_features or opts.features.len != 0;
     if (!write) {
         // Most projects have identical pins with and without the test harness.
-        sync(a, c.io, l.root, external.items, false, !eq(l.dir, l.root), &c.clash) catch |err| {
-            if (err != error.StaleProjectLock or !eq(l.dir, l.root)) return err;
+        sync(a, c.io, l.root, external.items, false, !eq(l.dir, l.root) or custom_features, &c.clash) catch |err| {
+            if (err != error.StaleProjectLock or !eq(l.dir, l.root) or custom_features) return err;
             // Only extra lines can belong to the other configuration.
             try sync(a, c.io, l.root, external.items, false, true, &c.clash);
             c.clash = "";
             var other = opts;
             other.testing = !opts.testing;
             _ = try resolve(&provider, l, chosen, other, false, &external);
+            var all = opts;
+            all.all_features = true;
+            all.testing = true;
+            _ = try resolve(&provider, l, chosen, all, false, &external);
             try sync(a, c.io, l.root, external.items, false, false, &c.clash);
         };
     } else {
         var tests = opts;
         tests.testing = true;
         _ = try resolve(&provider, l, chosen, tests, true, &external);
+        var all = opts;
+        all.all_features = true;
+        all.testing = true;
+        _ = try resolve(&provider, l, chosen, all, true, &external);
         try sync(a, c.io, l.root, external.items, true, false, &c.clash);
     }
     return result;
@@ -583,9 +596,13 @@ fn resolve(
             c.io,
             if (generated(provider.project)) |dir| try graph.workspaceDir(a, c, dir) else l.root,
         );
+    var solve_opts = opts;
+    solve_opts.features = &.{};
+    solve_opts.all_features = false;
+    solve_opts.default_features = true;
     const nodes = graph.resolve(a, provider, .{
         .roots = roots,
-        .opts = opts,
+        .opts = solve_opts,
         .clash = &c.clash,
         .lock = lock,
     }) catch |err| {
@@ -598,6 +615,19 @@ fn resolve(
         return err;
     };
     c.clash = "";
+    // Replace the synthetic `default` container on project members with the exact enabled feature set.
+    for (nodes) |*node| {
+        if (!provider.by_dir.contains(node.pkg.dir)) continue;
+        if (provider.on.get(node.pkg.dir)) |on| {
+            const names = try a.dupe(S, on.keys());
+            mem.sort(S, names, {}, struct {
+                fn less(_: void, lhs: S, rhs: S) bool {
+                    return mem.order(u8, lhs, rhs) == .lt;
+                }
+            }.less);
+            node.features = names;
+        } else node.features = &.{};
+    }
     if (opts.testing) try @import("test_writes.zig").settle(a, c.io, l.root, .project, nodes, &c.clash);
     // Semver precedence ignores build metadata. An explicit pin includes it.
     for (nodes) |node| {
@@ -873,5 +903,76 @@ test "rust.package only a project's own packages may name its files, and none th
         try t.expectEqualStrings("rusty", planned[0].package.name);
         try t.expectEqual(null, planned[0].package.workspace);
         try t.expectEqualStrings(root, planned[1].package.workspace.?);
+    }
+}
+
+test "rust.package project honors default_features, named features and all_features" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
+    for ([_][2]S{
+        .{ "project.bl", "name: \"featproj\", uses: (ext: \"1.0.0\")" },
+        .{ "vendor/ext/Cargo.toml", "[package]\nname='ext'\nversion='1.0.0'\nedition='2021'\n" },
+        .{ "vendor/ext/src/lib.rs", "pub fn ping() {}" },
+        .{ "packages/app/package.bl", "features: (base: [], alt: [\"dep/extra\"]), default: [\"base\"]" },
+        .{
+            "packages/app/src/main.bl",
+            "#[cfg(feature = \"alt\")] use ext::ping; fn main() { dep::go(); #[cfg(feature = \"alt\")] ping(); }",
+        },
+        .{ "packages/dep/package.bl", "features: (kept: [], extra: []), default: [\"kept\"]" },
+        .{ "packages/dep/src/lib.bl", "pub fn go() {}" },
+    }) |f| {
+        try tmp.dir.createDirPath(io, path.dirname(f[0]) orelse ".");
+        try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+    }
+    try updateLock(a, &cache, root);
+    const app = try path.join(a, &.{ root, "packages", "app" });
+    const findUnit = struct {
+        fn findUnit(list: []const units.Unit, name: S) !units.Unit {
+            for (list) |u| if (eq(u.package.name, name)) return u;
+            return error.MissingUnit;
+        }
+    }.findUnit;
+    // Default activates exact sets (no synthetic `default`) and validates against the lock.
+    {
+        const planned = try graph.plan(a, &cache, app, .own);
+        try t.expectEqual(2, planned.len);
+        try t.expectEqualDeep(@as([]const S, &.{"kept"}), (try findUnit(planned, "featproj-dep")).features);
+        try t.expectEqualDeep(@as([]const S, &.{"base"}), (try findUnit(planned, "featproj-app")).features);
+    }
+    // Disabling default features skips app's default, keeps dep's default, forwards `dep/extra`, and uses locked `ext`.
+    {
+        var opts: m.Options = .own;
+        opts.default_features = false;
+        opts.features = &.{"alt"};
+        const planned = try graph.plan(a, &cache, app, opts);
+        try t.expectEqual(3, planned.len);
+        try t.expectEqualDeep(@as([]const S, &.{ "extra", "kept" }), (try findUnit(planned, "featproj-dep")).features);
+        try t.expectEqualDeep(@as([]const S, &.{}), (try findUnit(planned, "ext")).features);
+        try t.expectEqualDeep(@as([]const S, &.{"alt"}), (try findUnit(planned, "featproj-app")).features);
+    }
+    // At the project root, `--no-default-features` validates as a subset of blaze.lock without false staleness.
+    {
+        var opts: m.Options = .own;
+        opts.default_features = false;
+        const planned = try graph.plan(a, &cache, root, opts);
+        try t.expectEqualDeep(@as([]const S, &.{}), (try findUnit(planned, "featproj-app")).features);
+    }
+    // All features enables every declared feature even when default_features is false (still no synthetic `default`).
+    {
+        var opts: m.Options = .own;
+        opts.default_features = false;
+        opts.all_features = true;
+        const planned = try graph.plan(a, &cache, app, opts);
+        try t.expectEqual(3, planned.len);
+        try t.expectEqualDeep(@as([]const S, &.{ "extra", "kept" }), (try findUnit(planned, "featproj-dep")).features);
+        try t.expectEqualDeep(@as([]const S, &.{}), (try findUnit(planned, "ext")).features);
+        try t.expectEqualDeep(@as([]const S, &.{ "alt", "base" }), (try findUnit(planned, "featproj-app")).features);
     }
 }
