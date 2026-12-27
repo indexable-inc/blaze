@@ -512,6 +512,22 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
         }
     }
     const flags = try @import("../rust/package/cfg.zig").flags(o.target, .target);
+    var features: []const S = &.{};
+    if (o.features.len != 0) {
+        const sorted = try a.dupe(S, o.features);
+        mem.sort(S, sorted, {}, struct {
+            fn less(_: void, lhs: S, rhs: S) bool {
+                return mem.order(u8, lhs, rhs) == .lt;
+            }
+        }.less);
+        var unique: ArrayList(S) = .empty;
+        for (sorted) |feat| {
+            if (unique.items.len == 0 or !mem.eql(u8, unique.items[unique.items.len - 1], feat)) {
+                try unique.append(a, feat);
+            }
+        }
+        features = unique.items;
+    }
     return .{
         .package = .{ .dir = dir, .name = name, .version = "0.0.0" },
         .primary = true,
@@ -519,7 +535,7 @@ fn alone(a: A, dir: S, file: S, o: graph.Options) !Unit {
         .crate_name = crate_name,
         .root = try path.join(a, &.{ dir, file }),
         .edition = if (mem.endsWith(u8, file, ".bl")) .blaze2027 else .rust2024,
-        .features = &.{},
+        .features = features,
         .cfgs = if (o.testing) try mem.concat(a, S, &.{ flags, &.{"test"} }) else flags,
         .env = &.{},
         .run_env = &.{},

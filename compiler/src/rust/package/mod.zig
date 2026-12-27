@@ -954,3 +954,91 @@ test "rust.package locked git rejects ambiguous duplicates and never falls back 
         cache.resolveGit("https://github.com/org/dup", rev, "dup", "2.0.0", "*"),
     );
 }
+
+test "rust.package default_features affects only the root and interacts with all_features" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c: Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = "", .index_dir = "" };
+    const data =
+        \\{"name":"dep","vers":"1.0.0","deps":[],"features":{"default":["dep_def"],"dep_def":[],"dep_extra":[]},"yanked":false}
+    ;
+    const nodef_data =
+        \\{"name":"nodef","vers":"1.0.0","deps":[],"features":{"default":["n_def"],"n_def":[]},"yanked":false}
+    ;
+    try c.headers.put(a, "dep", try index.parse(a, data));
+    try c.headers.put(a, "nodef", try index.parse(a, nodef_data));
+    const root: m.Package = .{
+        .name = "app",
+        .version = "0.1.0",
+        .deps = &.{
+            .{ .package = "dep", .name = "dep", .req = "1", .default_features = true },
+            .{ .package = "nodef", .name = "nodef", .req = "1", .default_features = false },
+        },
+        .features = &.{
+            .{ .name = "default", .values = &.{"bad_default"} },
+            .{ .name = "bad_default", .values = &.{} },
+            .{ .name = "alt", .values = &.{} },
+        },
+    };
+    const Case = struct {
+        opts: Options,
+        root_features: []const S,
+        dep_features: []const S,
+    };
+    for ([_]Case{
+        .{
+            .opts = .own,
+            .root_features = &.{ "bad_default", "default" },
+            .dep_features = &.{ "default", "dep_def" },
+        },
+        .{
+            .opts = .{ .host = m.machine, .target = m.machine, .default_features = false },
+            .root_features = &.{},
+            .dep_features = &.{ "default", "dep_def" },
+        },
+        .{
+            .opts = .{ .host = m.machine, .target = m.machine, .default_features = false, .features = &.{"alt"} },
+            .root_features = &.{"alt"},
+            .dep_features = &.{ "default", "dep_def" },
+        },
+        .{
+            .opts = .{ .host = m.machine, .target = m.machine, .all_features = true },
+            .root_features = &.{ "alt", "bad_default", "default" },
+            .dep_features = &.{ "default", "dep_def" },
+        },
+        .{
+            .opts = .{ .host = m.machine, .target = m.machine, .default_features = false, .all_features = true },
+            .root_features = &.{ "alt", "bad_default", "default" },
+            .dep_features = &.{ "default", "dep_def" },
+        },
+        .{
+            .opts = .{
+                .host = m.machine,
+                .target = m.machine,
+                .default_features = false,
+                .all_features = true,
+                .features = &.{"dep/dep_extra"},
+            },
+            .root_features = &.{ "alt", "bad_default", "default" },
+            .dep_features = &.{ "default", "dep_def", "dep_extra" },
+        },
+    }) |case| {
+        const nodes = try resolve(a, Historical{ .c = &c }, .{ .roots = &.{root}, .opts = case.opts });
+        try t.expectEqual(3, nodes.len);
+        try t.expectEqualDeep(case.root_features, nodes[0].features);
+        try t.expectEqualDeep(case.dep_features, nodes[1].features);
+        // A dependency with default_features = false stays without defaults even under root --all-features.
+        try t.expectEqualDeep(@as([]const S, &.{}), nodes[2].features);
+    }
+    var clash: S = "";
+    try t.expectError(
+        error.UnknownFeature,
+        resolve(a, Historical{ .c = &c }, .{
+            .roots = &.{root},
+            .opts = .{ .host = m.machine, .target = m.machine, .all_features = true, .features = &.{"absent"} },
+            .clash = &clash,
+        }),
+    );
+}
