@@ -5,6 +5,9 @@ const manifest = @import("build_inputs.zig");
 const targets = @import("targets.zig");
 const toml = @import("toml.zig");
 const profile = @import("profile.zig");
+const discover = @import("discover.zig");
+const project_file = @import("project_file.zig");
+const units = @import("units.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const S = m.S;
@@ -12,8 +15,11 @@ const path = std.fs.path;
 const ArrayList = std.ArrayList;
 const StringHashMapUnmanaged = std.StringHashMapUnmanaged;
 const mem = std.mem;
+const assert = std.debug.assert;
 
 const cargo_toml = "Cargo.toml";
+const project_bl = "project.bl";
+const package_bl = "package.bl";
 const workspace_key = "workspace";
 const package_key = "package";
 
@@ -243,27 +249,136 @@ const AncestorWs = struct {
     }
 };
 
-/// Cargo locates the package by name anywhere in the pinned tree. Inspect the
-/// entire tree before opening a manifest so a link cannot bypass path checks.
+fn inIgnoredProjectDir(root: S, folder: S) bool {
+    assert(within(root, folder));
+    if (eq(root, folder)) return false;
+    const rel = mem.trimStart(u8, folder[root.len..], "/\\");
+    var parts = mem.tokenizeAny(u8, rel, "/\\");
+    while (parts.next()) |part| if (!discover.searched(part)) return true;
+    return false;
+}
+
+fn inPackageOwnDir(root: S, folder: S, package_dirs: *const StringHashMapUnmanaged(void)) bool {
+    assert(within(root, folder));
+    var cur = folder;
+    while (!eq(cur, root)) {
+        const parent = path.dirname(cur) orelse break;
+        if (parent.len >= cur.len) break;
+        const base = path.basename(cur);
+        if ((eq(base, "src") or eq(base, "tests") or eq(base, "examples") or eq(base, "benches")) and
+            package_dirs.contains(parent))
+        {
+            return true;
+        }
+        cur = parent;
+    }
+    return false;
+}
+
+fn appendGitPackage(
+    a: A,
+    lists: *StringHashMapUnmanaged(ArrayList(GitPackage)),
+    name: S,
+    pkg: GitPackage,
+) !void {
+    const entry = try lists.getOrPut(a, name);
+    if (!entry.found_existing) entry.value_ptr.* = .empty;
+    try entry.value_ptr.append(a, pkg);
+}
+
+fn collectProjectGitPackages(
+    a: A,
+    io: Io,
+    root: S,
+    project_manifests: []const S,
+    workspaces: []const AncestorWs,
+    manifest_dirs: *const StringHashMapUnmanaged(void),
+    cargo_pkg_dirs: *const StringHashMapUnmanaged(void),
+    cargo_primary_names: *const StringHashMapUnmanaged(void),
+    lists: *StringHashMapUnmanaged(ArrayList(GitPackage)),
+) !void {
+    assert(path.isAbsolute(root));
+    var package_dirs: StringHashMapUnmanaged(void) = .empty;
+    var cargo_it = cargo_pkg_dirs.keyIterator();
+    while (cargo_it.next()) |dir| try package_dirs.put(a, dir.*, {});
+    for (project_manifests) |folder| {
+        if (inTargetDir(root, folder, manifest_dirs) or
+            inIgnoredProjectDir(root, folder) or
+            inPackageOwnDir(root, folder, &package_dirs))
+        {
+            continue;
+        }
+        const file = try path.join(a, &.{ folder, project_bl });
+        // Propagate filesystem and I/O errors; skip only malformed or source-file project.bl fixtures.
+        const src = try Io.Dir.cwd().readFileAlloc(io, file, a, .limited(4 << 20));
+        var why: S = "";
+        const parsed = project_file.parse(a, src, &why) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        const members = discover.members(a, io, folder, parsed.name, &why) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.DuplicatePackageName => continue,
+            else => return err,
+        };
+        var taken: StringHashMapUnmanaged(void) = .empty;
+        for (members) |member| {
+            try package_dirs.put(a, member.dir, {});
+            if (member.lib != null) try taken.put(a, try units.normalized(a, member.name), {});
+        }
+        for (parsed.uses) |use| try taken.put(a, try units.normalized(a, use.name), {});
+        for (members) |member| {
+            if (member.lib == null or cargo_pkg_dirs.contains(member.dir)) continue;
+            // A checkout root directory is named after its commit hash, not a stable package name.
+            if (eq(member.dir, root) and parsed.name.len == 0) continue;
+            var excluded = false;
+            for (workspaces) |ws| {
+                if (ws.excludes(member.dir)) {
+                    excluded = true;
+                    break;
+                }
+            }
+            const pkg: GitPackage = .{ .dir = member.dir, .excluded = excluded };
+            try appendGitPackage(a, lists, member.name, pkg);
+            if (eq(member.short, member.name)) continue;
+            const short_norm = try units.normalized(a, member.short);
+            if (discover.reserved(short_norm) or taken.contains(short_norm)) continue;
+            if (cargo_primary_names.contains(short_norm)) continue;
+            try appendGitPackage(a, lists, member.short, pkg);
+        }
+    }
+}
+
+/// Locate packages by name anywhere in the pinned tree (`Cargo.toml` or `project.bl`).
+/// Inspect the entire tree before opening a manifest so a link cannot bypass path checks.
 pub fn gitPackages(a: A, io: Io, root: S) !StringHashMapUnmanaged([]const GitPackage) {
-    std.debug.assert(path.isAbsolute(root));
+    assert(path.isAbsolute(root));
     var dir = try Io.Dir.cwd().openDir(io, root, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
     var walk = try dir.walk(a);
     defer walk.deinit();
     var manifests: ArrayList(S) = .empty;
+    var project_manifests: ArrayList(S) = .empty;
     var destinations: StringHashMapUnmanaged(void) = .empty;
     while (try walk.next(io)) |entry| {
+        const base = path.basename(entry.path);
         if (entry.kind == .sym_link) {
-            if (eq(path.basename(entry.path), cargo_toml)) return error.UnsupportedGitEntry;
+            if (eq(base, cargo_toml) or eq(base, project_bl) or eq(base, package_bl)) return error.UnsupportedGitEntry;
             var buf: [std.fs.max_path_bytes]u8 = undefined;
             const n = try dir.readLink(io, entry.path, &buf);
             try destinations.put(a, try linkDestination(a, entry.path, buf[0..n]), {});
             continue;
         }
         if (entry.kind != .file and entry.kind != .directory) return error.UnsupportedGitEntry;
-        if (entry.kind == .file and eq(path.basename(entry.path), cargo_toml) and !inHiddenDir(entry.path)) {
-            try manifests.append(a, try path.resolveAlloc(a, &.{ root, path.dirname(entry.path) orelse "" }));
+        if (entry.kind == .file and !inHiddenDir(entry.path)) {
+            if (eq(base, cargo_toml)) {
+                try manifests.append(a, try path.resolveAlloc(a, &.{ root, path.dirname(entry.path) orelse "" }));
+            } else if (eq(base, project_bl)) {
+                try project_manifests.append(
+                    a,
+                    try path.resolveAlloc(a, &.{ root, path.dirname(entry.path) orelse "" }),
+                );
+            }
         }
     }
     // A second walk only for trees with links keeps memory proportional to the
@@ -277,13 +392,17 @@ pub fn gitPackages(a: A, io: Io, root: S) !StringHashMapUnmanaged([]const GitPac
         }
         if (destinations.count() != 0) return error.UnsupportedGitEntry;
     }
-    mem.sortUnstable(S, manifests.items, {}, struct {
+    const less = struct {
         fn before(_: void, x: S, y: S) bool {
             return mem.lessThan(u8, x, y);
         }
-    }.before);
+    }.before;
+    mem.sortUnstable(S, manifests.items, {}, less);
+    mem.sortUnstable(S, project_manifests.items, {}, less);
     var workspaces: ArrayList(AncestorWs) = .empty;
     var manifest_dirs: StringHashMapUnmanaged(void) = .empty;
+    var cargo_pkg_dirs: StringHashMapUnmanaged(void) = .empty;
+    var cargo_primary_names: StringHashMapUnmanaged(void) = .empty;
     var lists: StringHashMapUnmanaged(ArrayList(GitPackage)) = .empty;
     for (manifests.items) |folder| {
         if (inTargetDir(root, folder, &manifest_dirs)) continue;
@@ -306,10 +425,21 @@ pub fn gitPackages(a: A, io: Io, root: S) !StringHashMapUnmanaged([]const GitPac
         if (d.get(workspace_key)) |ws_table| try workspaces.append(a, try AncestorWs.init(a, folder, ws_table));
         const pkg = d.get(package_key) orelse continue;
         const name = pkg.get("name") orelse continue;
-        const entry = try lists.getOrPut(a, name);
-        if (!entry.found_existing) entry.value_ptr.* = .empty;
-        try entry.value_ptr.append(a, .{ .dir = folder, .excluded = excluded });
+        try cargo_pkg_dirs.put(a, folder, {});
+        if (!excluded) try cargo_primary_names.put(a, try units.normalized(a, name), {});
+        try appendGitPackage(a, &lists, name, .{ .dir = folder, .excluded = excluded });
     }
+    try collectProjectGitPackages(
+        a,
+        io,
+        root,
+        project_manifests.items,
+        workspaces.items,
+        &manifest_dirs,
+        &cargo_pkg_dirs,
+        &cargo_primary_names,
+        &lists,
+    );
     var packages: StringHashMapUnmanaged([]const GitPackage) = .empty;
     var it = lists.iterator();
     while (it.next()) |entry| try packages.put(a, entry.key_ptr.*, entry.value_ptr.items);

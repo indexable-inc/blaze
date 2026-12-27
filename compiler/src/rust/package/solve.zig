@@ -189,7 +189,8 @@ const Solver = struct {
                 break :blk i;
             };
             const p = s.nodes.items[id].p;
-            if (!eq(p.name, d.package) or (!eq(d.req, "*") and !req.matches(try sv.Version.parse(p.version)))) {
+            const name_ok = eq(p.name, d.package) or (p.alias != null and eq(p.alias.?, d.package));
+            if (!name_ok or (!eq(d.req, "*") and !req.matches(try sv.Version.parse(p.version)))) {
                 return error.PathVersionMismatch;
             }
             return s.domain(id, host);
