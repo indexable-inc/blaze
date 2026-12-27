@@ -1616,3 +1616,154 @@ test "rust.host a confined dynamic binary loads its transitive system DT_NEEDED 
     // `unrelated` in `/usr/lib` and `other/secret` remain refused (exit 0 -> Status.done).
     try t.expectEqual(worker.Status.done, try runProgram(a, job));
 }
+
+test "rust.host a confined process writes its per-run HOME and XDG_CACHE_HOME without exec or host HOME access" {
+    if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var temp = t.tmpDir(.{});
+    defer temp.cleanup();
+    for ([_]S{
+        "work",                "work/source",     "work/out",  "work/out.home",
+        "work/out.home/cache", "work/shims",      "work/priv", "work/priv/ask",
+        "other",               "other/host_home",
+    }) |sub| try temp.dir.createDir(t.io, sub, .fromMode(0o755));
+    for ([_]S{ "work/image", "other/host_home/secret" }) |file| {
+        try temp.dir.writeFile(t.io, .{ .sub_path = file, .data = "x", .flags = .{ .permissions = .fromMode(0o644) } });
+    }
+    try Io.Dir.cwd().copyFile("/usr/bin/true", temp.dir, "work/out.home/ran", t.io, .{});
+
+    const top = try temp.dir.realPathFileAlloc(t.io, ".", a);
+    const atPath = struct {
+        fn f(b: mem.Allocator, root: S, name: S) ![:0]const u8 {
+            return fmt.allocPrintSentinel(b, "{s}/{s}", .{ root, name }, 0);
+        }
+    }.f;
+    const image = try atPath(a, top, "work/image");
+    const source = try atPath(a, top, "work/source");
+    const out = try atPath(a, top, "work/out");
+    const home = try atPath(a, top, "work/out.home");
+    const shims = try atPath(a, top, "work/shims");
+    const priv = try atPath(a, top, "work/priv");
+    const above = try atPath(a, top, "work");
+    const home_file = try atPath(a, top, "work/out.home/state");
+    const cache_file = try atPath(a, top, "work/out.home/cache/item");
+    const cache_moved = try atPath(a, top, "work/out.home/cache/moved");
+    const home_exec = try atPath(a, top, "work/out.home/ran");
+    const host_secret = try atPath(a, top, "other/host_home/secret");
+    const real_home: Z = if (t.environ.getPosix("HOME")) |h|
+        (try a.dupeSentinel(u8, h, 0)).ptr
+    else
+        host_secret.ptr;
+
+    const p: Place = .{
+        .source = source.ptr,
+        .input = home.ptr,
+        .new_input = home_file.ptr,
+        .out = out.ptr,
+        .made = cache_file.ptr,
+        .moved = cache_moved.ptr,
+        .link = real_home,
+        .ran = home_exec.ptr,
+        .secret = host_secret.ptr,
+        .loose = host_secret.ptr,
+        .secret_from_source = "",
+        .above = above.ptr,
+        .environment = "",
+        .stranger = 0,
+    };
+
+    // Unconfined control: executing the binary in home and reading host secret both succeed.
+    const free_exec = try attempt(a, &p, struct {
+        fn f(pl: *const Place) usize {
+            return tryExec(pl.ran);
+        }
+    }.f, null);
+    try t.expectEqual(@as(?usize, 0), free_exec.result);
+    const free_secret = try attempt(a, &p, struct {
+        fn f(pl: *const Place) usize {
+            return reads(pl.secret);
+        }
+    }.f, null);
+    try t.expect(ok(free_secret.result.?));
+
+    const limits_arg: [:0]const u8 = "2,4194304,3000000000,60000000000,67108864,16";
+    const jobs = [_]worker.Job{
+        try worker.parse(a, &.{ "worker", limits_arg, image, source, out, "+exec", "+home", home }),
+        try worker.parse(a, &.{
+            "worker", limits_arg, image, source, out, "+exec", "+tools", shims, priv, "+home", home,
+        }),
+    };
+    for (jobs) |job| {
+        const rw = try attempt(a, &p, struct {
+            fn f(pl: *const Place) usize {
+                if (modeOf(pl.above) != 0o40755) return refusal(1);
+                for ([_]usize{
+                    writes(pl.new_input),
+                    reads(pl.new_input),
+                    writes(pl.made),
+                    linux.rename(pl.made, pl.moved),
+                    reads(pl.moved),
+                    linux.syscall3(.fchmodat, cwd, @intFromPtr(pl.moved), 0o600),
+                    linux.unlink(pl.moved),
+                    linux.unlink(pl.new_input),
+                }) |r| {
+                    if (!ok(r)) return r;
+                }
+                return 0;
+            }
+        }.f, job);
+        try t.expectEqual(worker.Status.done, rw.status);
+        try t.expectEqual(@as(?usize, 0), rw.result);
+
+        // Setuid chmod inside HOME, reading simulated/real host HOME, and execve inside HOME are all refused.
+        const denied_acts = [_]*const fn (*const Place) usize{
+            struct {
+                fn f(pl: *const Place) usize {
+                    _ = writes(pl.new_input);
+                    defer _ = linux.unlink(pl.new_input);
+                    return linux.syscall3(.fchmodat, cwd, @intFromPtr(pl.new_input), 0o4755);
+                }
+            }.f,
+            struct {
+                fn f(pl: *const Place) usize {
+                    return reads(pl.secret);
+                }
+            }.f,
+            struct {
+                fn f(pl: *const Place) usize {
+                    return stat(pl.secret);
+                }
+            }.f,
+            struct {
+                fn f(pl: *const Place) usize {
+                    const argv = [_:null]?Z{pl.ran};
+                    const env = [_:null]?Z{};
+                    return linux.execve(pl.ran, &argv, &env);
+                }
+            }.f,
+        };
+        for (denied_acts) |act| {
+            const bound = try attempt(a, &p, act, job);
+            try t.expectEqual(worker.Status.done, bound.status);
+            try t.expect(refuses(linux.errno(bound.result.?)));
+        }
+        // Real host HOME cannot be opened as a directory either (when distinct from our tmpdir ancestor).
+        if (!mem.startsWith(u8, top, mem.span(real_home))) {
+            const host_open = try attempt(a, &p, struct {
+                fn f(pl: *const Place) usize {
+                    return opened(pl.link, .{ .DIRECTORY = true });
+                }
+            }.f, job);
+            try t.expectEqual(worker.Status.done, host_open.status);
+            try t.expect(refuses(linux.errno(host_open.result.?)));
+        }
+    }
+    // OUT_DIR stayed untouched (no home/cache files written into it).
+    var out_dir = try temp.dir.openDir(t.io, "work/out", .{ .iterate = true });
+    defer out_dir.close(t.io);
+    var it = out_dir.iterate();
+    try t.expectEqual(@as(?Io.Dir.Entry, null), try it.next(t.io));
+}

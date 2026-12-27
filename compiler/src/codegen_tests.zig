@@ -18,12 +18,14 @@ comptime {
     _ = @import("codegen/assembler.zig");
     _ = @import("codegen/carries.zig");
     _ = @import("codegen/executable_memory.zig");
+    _ = @import("codegen/fn_layout.zig");
     _ = @import("codegen/fn_summary.zig");
     _ = @import("codegen/forward.zig");
     _ = @import("codegen/frozen.zig");
     _ = @import("codegen/glibc.zig");
     _ = @import("codegen/gpu/msl.zig");
     _ = @import("codegen/inline_asm.zig");
+    _ = @import("codegen/jit.zig");
     _ = @import("codegen/jit_image.zig");
     _ = @import("codegen/low_parts.zig");
     _ = @import("codegen/macho.zig");

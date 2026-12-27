@@ -698,18 +698,29 @@ fn xmmRR38(c: anytype, opcode: u8, dst: u4, src: u4) !void {
     try c.b.appendSlice(c.a, &.{ 0x0f, 0x38, opcode, 0xc0 | (@as(u8, dst & 7) << 3) | (src & 7) });
 }
 
-fn emitEncodedSse(c: anytype, kind: ssa.Encoded.X86.Kind, opcode: u8, dst: u4, src: u4) !void {
-    switch (kind) {
+fn emitEncodedSse(c: anytype, x86: ssa.Encoded.X86, dst: u4, src: u4) !void {
+    if (c.cpu.avx) switch (x86.kind) {
+        .op_66_0f38 => return vexRR(c, 2, 1, false, x86.opcode, dst, if (x86.onto) dst else 0, src),
+        .op_66_0f => return vexRR(c, 1, 1, false, x86.opcode, dst, if (x86.onto) dst else 0, src),
+        .op_0f38, .op_0f38_xmm0 => {},
+    };
+    switch (x86.kind) {
         .op_66_0f38, .op_66_0f => try c.b.append(c.a, 0x66),
         .op_0f38, .op_0f38_xmm0 => {},
     }
     try rexXmm(c, false, dst, src);
     try c.b.append(c.a, 0x0f);
-    switch (kind) {
+    switch (x86.kind) {
         .op_0f38, .op_0f38_xmm0, .op_66_0f38 => try c.b.append(c.a, 0x38),
         .op_66_0f => {},
     }
-    try c.b.appendSlice(c.a, &.{ opcode, modrmReg(dst, src) });
+    try c.b.appendSlice(c.a, &.{ x86.opcode, modrmReg(dst, src) });
+}
+
+fn palignrSse(c: anytype, dst: u4, src: u4, imm8: u8) !void {
+    try c.b.append(c.a, 0x66);
+    try rexXmm(c, false, dst, src);
+    try c.b.appendSlice(c.a, &.{ 0x0f, 0x3a, 0x0f, modrmReg(dst, src), imm8 });
 }
 
 pub fn vzeroupper(b: anytype, a: Allocator) !void {
@@ -2373,12 +2384,71 @@ pub fn vector(
         },
         .vwindow => {
             const by = ssa.VectorOp.turn(aux).?.by;
+            assert(by >= 1);
+            assert(by <= 15);
+            if (c.cpu.avx) {
+                const lo = try operandXmm(c, args[0], 0);
+                const hi = try operandXmm(c, args[1], 1);
+                assert(lo != 1);
+                assert(hi != 0);
+                const out: u5 = c.vecReg(args[2]) orelse 0;
+                if (out < 16 and hi < 16 and lo < 16) {
+                    try vexRR(c, 3, 1, false, 0x0f, @intCast(out), @intCast(hi), @intCast(lo));
+                    try b.append(a, by);
+                } else if (c.cpu.avx512bw) {
+                    assert(c.cpu.avx512f and c.cpu.avx512vl);
+                    try evex.rri(b, a, 3, 1, false, .v128, 0x0f, out, hi, lo, by);
+                } else {
+                    const lo_4: u4 = if (lo >= 16) blk: {
+                        try xmmMov(c, 0, lo);
+                        break :blk 0;
+                    } else @intCast(lo);
+                    const hi_4: u4 = if (hi >= 16) blk: {
+                        try xmmMov(c, 1, hi);
+                        break :blk 1;
+                    } else @intCast(hi);
+                    const out_4: u4 = if (out >= 16) 0 else @intCast(out);
+                    try vexRR(c, 3, 1, false, 0x0f, out_4, hi_4, lo_4);
+                    try b.append(a, by);
+                    if (out >= 16) try xmmMov(c, out, 0);
+                }
+                if (c.vecReg(args[2]) == null) try storeXmm(c, args[2], 0);
+                return;
+            }
+            if (c.cpu.ssse3) {
+                const lo_home = c.vecReg(args[0]);
+                if (c.vecReg(args[2])) |rd| {
+                    if (lo_home != rd) {
+                        try readXmm(c, args[1], rd);
+                        const lo_4: u4 = @intCast(try operandXmm(c, args[0], 1));
+                        return palignrSse(c, @intCast(rd), lo_4, by);
+                    }
+                }
+                try readXmm(c, args[1], 0);
+                const lo_4: u4 = @intCast(try operandXmm(c, args[0], 1));
+                try palignrSse(c, 0, lo_4, by);
+                return storeXmm(c, args[2], 0);
+            }
             try readXmm(c, args[0], 0);
             try readXmm(c, args[1], 1);
             // The end of the first moves down, the start of the second up: psrldq xmm0; pslldq xmm1; por.
             try xmmShiftImm(c, 0x73, 3, 0, by);
             try xmmShiftImm(c, 0x73, 7, 1, 16 - by);
             try xmmRR(c, 0x66, 0xeb, 0, 1);
+        },
+        .vshuf_u32x4 => {
+            if (c.f.insts.items(.op)[args[1]] != .const_u64) return error.UnsupportedOp;
+            const imm8 = std.math.cast(u8, c.f.constValueAt(args[1])) orelse return error.UnsupportedOp;
+            const src = try operandXmm(c, args[0], 0);
+            const out: u5 = c.vecReg(args[2]) orelse 0;
+            if (out >= 16 or src >= 16) {
+                assert(c.cpu.avx512f and c.cpu.avx512vl);
+                try evex.rri(b, a, 1, 1, false, .v128, 0x70, out, 0, src, imm8);
+            } else {
+                try xmmRRI(c, 0x66, 0x70, @intCast(out), @intCast(src), imm8);
+            }
+            if (c.vecReg(args[2]) == null) try storeXmm(c, args[2], 0);
+            return;
         },
         .vshl_u32x4, .vshr_u32x4, .vshr_i32x4, .vshl_u64x2, .vshr_u64x2, .vshr_i64x2 => {
             const has_native_shift = if (op == .vshr_i64x2)
@@ -2541,7 +2611,7 @@ pub fn vector(
                 if (x86.onto) try readXmm(c, dst_id, 1);
                 break :blk 1;
             };
-            try emitEncodedSse(c, x86.kind, x86.opcode, d_lo, s_lo);
+            try emitEncodedSse(c, x86, d_lo, s_lo);
             if (dst_home) |dr| {
                 if (dr >= 16) try xmmMov(c, dr, d_lo);
             } else {

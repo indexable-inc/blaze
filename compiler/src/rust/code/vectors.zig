@@ -457,6 +457,49 @@ fn table(c: *C, op: Op, len: u32, dest: V, x: V, y: V, idx: lanes.Indices) !void
     return b.store128(dest, out, 0);
 }
 
+/// Byte source of output byte `byte_i` (`0..15`): which input (`x` vs `y`) and its byte offset (`0..15`).
+fn byteSource(op: Op, len: u32, idx: lanes.Indices, byte_i: usize) struct { from_x: bool, off: u32 } {
+    const lane = idx.at(byte_i / op.lane);
+    return .{
+        .from_x = lane < len,
+        .off = (lane % len) * op.lane + @as(u32, @intCast(byte_i)) % op.lane,
+    };
+}
+
+/// Every 32-bit lane of the 16-byte result comes intact from a single input (`pshufd` / `vpshufd`).
+fn shuffle32(op: Op, len: u32, same_input: bool, idx: lanes.Indices) ?struct { from_x: bool, imm8: u8 } {
+    const first_x = byteSource(op, len, idx, 0).from_x;
+    var imm8: u8 = 0;
+    for (0..4) |d| {
+        const head = byteSource(op, len, idx, 4 * d);
+        if (!same_input and head.from_x != first_x) return null;
+        if (head.off % 4 != 0) return null;
+        for (1..4) |k| {
+            const b = byteSource(op, len, idx, 4 * d + k);
+            if ((!same_input and b.from_x != first_x) or b.off != head.off + k) return null;
+        }
+        imm8 |= @as(u8, @intCast(head.off / 4)) << @intCast(2 * d);
+    }
+    return .{ .from_x = first_x, .imm8 = imm8 };
+}
+
+/// Each 64-bit half of the 16-byte result comes intact from either half of `x` or `y`.
+fn halves64(op: Op, len: u32, idx: lanes.Indices) ?struct { x: [2]bool, hi: [2]bool } {
+    var from_x: [2]bool = undefined;
+    var is_hi: [2]bool = undefined;
+    for (0..2) |h| {
+        const head = byteSource(op, len, idx, 8 * h);
+        if (head.off != 0 and head.off != 8) return null;
+        for (1..8) |k| {
+            const b = byteSource(op, len, idx, 8 * h + k);
+            if (b.from_x != head.from_x or b.off != head.off + k) return null;
+        }
+        from_x[h] = head.from_x;
+        is_hi[h] = head.off == 8;
+    }
+    return .{ .x = from_x, .hi = is_hi };
+}
+
 /// Lanes that stay neighbours move as one word. Every load comes before the
 /// first store, because the result may be an input.
 fn shuffle(c: *C, op: Op, len: u32, dest: V, x: V, y: V, idx: lanes.Indices) !void {
@@ -475,6 +518,24 @@ fn shuffle(c: *C, op: Op, len: u32, dest: V, x: V, y: V, idx: lanes.Indices) !vo
                 try b.window(first, try b.load128(.u8x16, if (w.y) x else y, 0), @intCast(w.from * op.lane)),
                 0,
             );
+        }
+        if (shuffle32(op, len, x == y, idx)) |sh| {
+            const src = try b.load128(.u32x4, if (sh.from_x) x else y, 0);
+            const out = if (sh.imm8 == 0xe4) src else try b.v128(.vshuf_u32x4, src, try b.constU64(sh.imm8));
+            return b.store128(dest, out, 0);
+        }
+        if (halves64(op, len, idx)) |h| {
+            const first = try b.load128(.u64x2, if (h.x[0]) x else y, 0);
+            const second = try b.load128(.u64x2, if (h.x[1]) x else y, 0);
+            const out = if (!h.hi[0] and !h.hi[1])
+                try b.v128(.vlow_u64x2, first, second)
+            else if (h.hi[0] and h.hi[1])
+                try b.v128(.vhigh_u64x2, first, second)
+            else if (h.hi[0] and !h.hi[1])
+                try b.window(first, second, 8)
+            else
+                try b.v128(.vlow_u64x2, first, try b.v128(.vshuf_u32x4, second, try b.constU64(0xee)));
+            return b.store128(dest, out, 0);
         }
     }
     // SSE2 has no table.

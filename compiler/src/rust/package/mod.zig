@@ -32,6 +32,7 @@ const fmt = std.fmt;
 const fs = std.fs;
 const heap = std.heap;
 const mem = std.mem;
+const process = std.process;
 
 test {
     _ = fetch;
@@ -77,9 +78,10 @@ pub const Cache = struct {
     projects: StringHashMapUnmanaged(*project.Provider) = .empty,
     options: m.Options = .own,
     home: ?S = null,
-    download: ?struct { allocator: A, log: *Io.Writer, env: *const std.process.Environ.Map } = null,
+    download: ?struct { allocator: A, log: *Io.Writer, env: *const process.Environ.Map } = null,
     sources: StringHashMapUnmanaged(m.Package) = .empty,
     checkouts: StringHashMapUnmanaged(StringHashMapUnmanaged([]const ws.GitPackage)) = .empty,
+    checkout_specs: StringHashMapUnmanaged(S) = .empty,
     git_sources: StringHashMapUnmanaged(m.Package) = .empty,
     decoded: std.AutoHashMapUnmanaged(usize, m.Package) = .empty,
 
@@ -120,12 +122,35 @@ pub const Cache = struct {
         return out;
     }
 
-    pub fn local(c: *Cache, dir: S) !m.Package {
+    pub fn checkoutRoot(c: *const Cache, dir: S) ?S {
+        var best: ?S = null;
         var roots = c.checkouts.keyIterator();
         while (roots.next()) |root| {
             if (!ws.within(root.*, dir)) continue;
+            if (best == null or root.*.len > best.?.len) best = root.*;
+        }
+        return best;
+    }
+
+    pub fn recordCheckoutSpec(c: *Cache, dir: S, spec: S) !void {
+        const root = c.checkoutRoot(dir) orelse return;
+        try c.checkout_specs.put(c.a, root, try c.a.dupe(u8, spec));
+    }
+
+    pub fn checkoutSpec(c: *const Cache, dir: S) ?S {
+        const root = c.checkoutRoot(dir) orelse return null;
+        return c.checkout_specs.get(root);
+    }
+
+    pub fn local(c: *Cache, dir: S) !m.Package {
+        if (c.checkoutRoot(dir)) |root| {
             if (c.git_sources.get(dir)) |p| return p;
-            var p = try ws.singleBelow(c.a, c.io, dir, root.*);
+            var p = ws.singleBelow(c.a, c.io, dir, root) catch |err| blk: {
+                if (err == error.FileNotFound or err == error.MissingPackage) {
+                    if (try project.fromOutsideBelow(c, dir, root)) |found| break :blk found;
+                }
+                return err;
+            };
             p.overflowing = .capped;
             try no_script.check(c, p.dir, p.edition, p.targets);
             try c.git_sources.put(c.a, p.dir, p);
@@ -325,6 +350,7 @@ fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
         .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{},
     });
     c.clash = "";
+    try project.settleFeatures(a, c, null, nodes);
     if (w.profile.len != 0) {
         for (nodes) |*n| {
             n.checks = try @import("profile.zig").of(w.profile, n.pkg, n.root or ws.within(w.dir, n.pkg.dir));
@@ -764,8 +790,11 @@ test "rust.package locked git permits links only to regular files in the same tr
         try t.expectError(error.OutsideGitCheckout, ws.gitPackages(a, t.io, root));
         try tmp.dir.deleteFile(t.io, probe);
     }
-    try tmp.dir.symLink(t.io, "../LICENSE", "repo/impl/Cargo.toml", .{});
-    try t.expectError(error.UnsupportedGitEntry, ws.gitPackages(a, t.io, root));
+    for ([_]S{ "repo/impl/Cargo.toml", "repo/impl/project.bl", "repo/impl/package.bl" }) |file| {
+        try tmp.dir.symLink(t.io, "../LICENSE", file, .{});
+        try t.expectError(error.UnsupportedGitEntry, ws.gitPackages(a, t.io, root));
+        try tmp.dir.deleteFile(t.io, file);
+    }
 }
 
 test "rust.package local file git workspace resolves members, excludes fixtures and caches offline" {
@@ -833,10 +862,10 @@ test "rust.package local file git workspace resolves members, excludes fixtures 
             "-m",                   "init",
         },
     }) |argv| {
-        const res = try std.process.run(a, io, .{ .argv = argv, .environ_map = &env });
+        const res = try process.run(a, io, .{ .argv = argv, .environ_map = &env });
         try t.expect(res.term == .exited and res.term.exited == 0);
     }
-    const rev_res = try std.process.run(a, io, .{
+    const rev_res = try process.run(a, io, .{
         .argv = &.{ "git", "-C", repo, "rev-parse", "HEAD" },
         .environ_map = &env,
     });
@@ -953,4 +982,314 @@ test "rust.package locked git rejects ambiguous duplicates and never falls back 
         error.GitVersionMismatch,
         cache.resolveGit("https://github.com/org/dup", rev, "dup", "2.0.0", "*"),
     );
+}
+
+test "rust.package default_features affects only the root and interacts with all_features" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c: Cache = .{ .until = null, .a = a, .io = t.io, .src_dir = "", .index_dir = "" };
+    const data =
+        \\{"name":"dep","vers":"1.0.0","deps":[],"features":{"default":["dep_def"],"dep_def":[],"dep_extra":[]},"yanked":false}
+    ;
+    const nodef_data =
+        \\{"name":"nodef","vers":"1.0.0","deps":[],"features":{"default":["n_def"],"n_def":[]},"yanked":false}
+    ;
+    try c.headers.put(a, "dep", try index.parse(a, data));
+    try c.headers.put(a, "nodef", try index.parse(a, nodef_data));
+    const root: m.Package = .{
+        .name = "app",
+        .version = "0.1.0",
+        .deps = &.{
+            .{ .package = "dep", .name = "dep", .req = "1", .default_features = true },
+            .{ .package = "nodef", .name = "nodef", .req = "1", .default_features = false },
+        },
+        .features = &.{
+            .{ .name = "default", .values = &.{"bad_default"} },
+            .{ .name = "bad_default", .values = &.{} },
+            .{ .name = "alt", .values = &.{} },
+        },
+    };
+    const Case = struct {
+        opts: Options,
+        root_features: []const S,
+        dep_features: []const S,
+    };
+    for ([_]Case{
+        .{
+            .opts = .own,
+            .root_features = &.{ "bad_default", "default" },
+            .dep_features = &.{ "default", "dep_def" },
+        },
+        .{
+            .opts = .{ .host = m.machine, .target = m.machine, .default_features = false },
+            .root_features = &.{},
+            .dep_features = &.{ "default", "dep_def" },
+        },
+        .{
+            .opts = .{ .host = m.machine, .target = m.machine, .default_features = false, .features = &.{"alt"} },
+            .root_features = &.{"alt"},
+            .dep_features = &.{ "default", "dep_def" },
+        },
+        .{
+            .opts = .{ .host = m.machine, .target = m.machine, .all_features = true },
+            .root_features = &.{ "alt", "bad_default", "default" },
+            .dep_features = &.{ "default", "dep_def" },
+        },
+        .{
+            .opts = .{ .host = m.machine, .target = m.machine, .default_features = false, .all_features = true },
+            .root_features = &.{ "alt", "bad_default", "default" },
+            .dep_features = &.{ "default", "dep_def" },
+        },
+        .{
+            .opts = .{
+                .host = m.machine,
+                .target = m.machine,
+                .default_features = false,
+                .all_features = true,
+                .features = &.{"dep/dep_extra"},
+            },
+            .root_features = &.{ "alt", "bad_default", "default" },
+            .dep_features = &.{ "default", "dep_def", "dep_extra" },
+        },
+    }) |case| {
+        const nodes = try resolve(a, Historical{ .c = &c }, .{ .roots = &.{root}, .opts = case.opts });
+        try t.expectEqual(3, nodes.len);
+        try t.expectEqualDeep(case.root_features, nodes[0].features);
+        try t.expectEqualDeep(case.dep_features, nodes[1].features);
+        // A dependency with default_features = false stays without defaults even under root --all-features.
+        try t.expectEqualDeep(@as([]const S, &.{}), nodes[2].features);
+    }
+    var clash: S = "";
+    try t.expectError(
+        error.UnknownFeature,
+        resolve(a, Historical{ .c = &c }, .{
+            .roots = &.{root},
+            .opts = .{ .host = m.machine, .target = m.machine, .all_features = true, .features = &.{"absent"} },
+            .clash = &clash,
+        }),
+    );
+}
+
+test "rust.package local file git project.bl workspace resolves sibling deps, editions, features and locks" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2]S{
+        .{
+            "repo/project.bl",
+            "name: \"kit\", packages: (hash: (features: [\"fast\"])), older: (\"2024\": [\"crypto\", \"hash\"])",
+        },
+        .{ "repo/packages/hash/package.bl", "features: (fast: [])" },
+        .{ "repo/packages/hash/src/lib.bl", "pub fn sum() -> i32 { 40 }\n" },
+        // Empty source file named project.bl inside src/ must not be treated as a workspace manifest.
+        .{ "repo/packages/hash/src/project.bl", "" },
+        .{ "repo/packages/helper/src/lib.rs", "pub fn two() -> i32 { 2 }\n" },
+        .{
+            "repo/packages/crypto/src/lib.bl",
+            "mod project; pub fn val() -> i32 { kit_hash::sum() + helper::two() + dual::dual() }\n",
+        },
+        .{ "repo/packages/crypto/src/project.bl", "pub fn ignored() {}\n" },
+        .{ "repo/packages/modern/src/lib.bl", "pub fn fresh() -> i32 { 7 }\n" },
+        .{ "repo/packages/binonly/src/main.bl", "fn main() {}\n" },
+        // Hybrid member with Cargo.toml keeps Cargo precedence without duplicating into AmbiguousGitPackage.
+        .{
+            "repo/packages/dual/Cargo.toml",
+            "[package]\nname = \"dual\"\nversion = \"1.2.3\"\nedition = \"2021\"\n[features]\ndefault = [\"keep\"]\nkeep = []\n",
+        },
+        .{ "repo/packages/dual/src/lib.rs", "pub fn dual() -> i32 { 9 }\n" },
+        // Cargo package with hyphen blocks project.bl short alias with underscore, while full name stays available.
+        .{ "repo/crates/Cargo.toml", "[workspace]\nmembers = [\"foo-bar\"]\n" },
+        .{
+            "repo/crates/foo-bar/Cargo.toml",
+            "[package]\nname = \"foo-bar\"\nversion = \"0.5.0\"\nedition = \"2021\"\n",
+        },
+        .{ "repo/crates/foo-bar/src/lib.rs", "pub fn cargo_ver() -> i32 { 5 }\n" },
+        .{ "repo/packages/foo_bar/src/lib.bl", "pub fn proj_ver() -> i32 { 6 }\n" },
+        // Nested project.bl workspace in a subdirectory.
+        .{ "repo/sub/project.bl", "name: \"nested\"" },
+        .{ "repo/sub/packages/util/src/lib.bl", "pub fn tag() -> i32 { 1 }\n" },
+        // Ignored vendor/ directory must not expose nested project.bl packages.
+        .{ "repo/vendor/hidden/project.bl", "name: \"vend\"" },
+        .{ "repo/vendor/hidden/src/lib.bl", "pub fn nope() -> i32 { 0 }\n" },
+        .{
+            "app/src/main.bl",
+            "fn main() { let _ = crypto::val() + util::tag() + kit_modern::fresh() + dual::dual(); }\n",
+        },
+        .{ "cargo_app/src/lib.rs", "pub fn go() -> i32 { crypto::val() }\n" },
+    }) |f| {
+        try tmp.dir.createDirPath(io, fs.path.dirname(f[0]) orelse ".");
+        try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+    }
+    try tmp.dir.createDirPath(io, "home");
+    const repo = try tmp.dir.realPathFileAlloc(io, "repo", a);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", a);
+    const app = try tmp.dir.realPathFileAlloc(io, "app", a);
+    const cargo_app = try tmp.dir.realPathFileAlloc(io, "cargo_app", a);
+    var env = try t.environ.createMap(a);
+    try env.put("GIT_TERMINAL_PROMPT", "0");
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+    for ([_][]const S{
+        &.{ "git", "-c", "core.hooksPath=/dev/null", "init", "--quiet", "-b", "main", "--", repo },
+        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "config", "user.email", "test@example.invalid" },
+        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "config", "user.name", "Test" },
+        &.{ "git", "-c", "core.hooksPath=/dev/null", "-C", repo, "add", "." },
+        &.{
+            "git",                  "-c",     "core.hooksPath=/dev/null",
+            "-C",                   repo,     "-c",
+            "commit.gpgsign=false", "commit", "--quiet",
+            "-m",                   "init",
+        },
+    }) |argv| {
+        const res = try process.run(a, io, .{ .argv = argv, .environ_map = &env });
+        try t.expect(res.term == .exited and res.term.exited == 0);
+    }
+    const rev_res = try process.run(a, io, .{
+        .argv = &.{ "git", "-C", repo, "rev-parse", "HEAD" },
+        .environ_map = &env,
+    });
+    try t.expect(rev_res.term == .exited and rev_res.term.exited == 0);
+    const rev = mem.trimEnd(u8, rev_res.stdout, "\r\n");
+    const url = try fmt.allocPrint(a, "file://{s}", .{repo});
+    const spec = try fmt.allocPrint(a, "git+{s}#{s}", .{ url, rev });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/project.bl", .data = try fmt.allocPrint(
+        a,
+        "uses: (crypto: \"{s}\", util: \"{s}\", \"kit-modern\": \"{s}\", dual: \"{s}\")",
+        .{ spec, spec, spec, spec },
+    ) });
+
+    var offline: Cache = .{ .until = null, .a = a, .io = io, .home = home, .src_dir = "", .index_dir = "" };
+    try t.expectError(error.MissingRegistrySource, updateLock(a, &offline, app));
+
+    var log: Io.Writer.Allocating = .init(a);
+    var online: Cache = .{
+        .until = null,
+        .a = a,
+        .io = io,
+        .home = home,
+        .src_dir = "",
+        .index_dir = "",
+        .download = .{ .allocator = a, .log = &log.writer, .env = &env },
+    };
+    try updateLock(a, &online, app);
+    const lock_bytes = try tmp.dir.readFileAlloc(io, "app/blaze.lock", a, .limited(1 << 20));
+    // Direct and transitive workspace siblings from the Git checkout all carry the pinned Git spec.
+    for ([_]S{ "kit-crypto", "kit-hash", "kit-helper", "kit-modern", "nested-util", "dual" }) |pkg_name| {
+        const needle = try fmt.allocPrint(a, "{s} {s} ", .{ pkg_name, spec });
+        try t.expect(mem.indexOf(u8, lock_bytes, needle) != null);
+    }
+    // Ignored vendor/ project.bl and binary-only members are not exposed as Git library packages.
+    try t.expectError(error.MissingGitPackage, online.resolveGit(url, rev, "vend", "", "*"));
+    try t.expectError(error.MissingGitPackage, online.resolveGit(url, rev, "binonly", "", "*"));
+    // Normalized Cargo primary name `foo-bar` blocks `foo_bar` short alias; full `kit-foo_bar` stays addressable.
+    try t.expectError(error.MissingGitPackage, online.resolveGit(url, rev, "foo_bar", "", "*"));
+    const proj_foobar = try online.resolveGit(url, rev, "kit-foo_bar", "", "*");
+    try t.expect(mem.endsWith(u8, proj_foobar, "/packages/foo_bar"));
+
+    // Warm offline plan succeeds with exact editions, features, and extern crate names.
+    var cached: Cache = .{ .until = null, .a = a, .io = io, .home = home, .src_dir = "", .index_dir = "" };
+    const units = try plan(a, &cached, app, .own);
+    try t.expectEqual(7, units.len);
+    var saw_crypto = false;
+    var saw_hash = false;
+    var saw_modern = false;
+    var saw_dual = false;
+    for (units) |u| {
+        if (mem.eql(u8, u.package.name, "kit-crypto")) {
+            saw_crypto = true;
+            try t.expectEqual(m.Edition.rust2024, u.edition);
+            try t.expectEqual(m.Overflowing.capped, u.package.overflowing);
+        } else if (mem.eql(u8, u.package.name, "kit-hash")) {
+            saw_hash = true;
+            try t.expectEqual(m.Edition.rust2024, u.edition);
+            try t.expectEqualDeep(@as([]const S, &.{"fast"}), u.features);
+        } else if (mem.eql(u8, u.package.name, "kit-modern")) {
+            saw_modern = true;
+            try t.expectEqual(m.Edition.blaze2027, u.edition);
+        } else if (mem.eql(u8, u.package.name, "dual")) {
+            saw_dual = true;
+            try t.expectEqualStrings("1.2.3", u.package.version);
+            try t.expectEqual(m.Edition.rust2021, u.edition);
+            try t.expectEqualDeep(@as([]const S, &.{ "default", "keep" }), u.features);
+        }
+    }
+    try t.expect(saw_crypto and saw_hash and saw_modern and saw_dual);
+
+    // Cargo consumer can depend on a project.bl package by its short alias with an explicit commit rev.
+    try tmp.dir.writeFile(io, .{ .sub_path = "cargo_app/Cargo.toml", .data = try fmt.allocPrint(a,
+        \\[package]
+        \\name = "cargo-app"
+        \\version = "0.1.0"
+        \\edition = "2024"
+        \\[dependencies]
+        \\crypto = {{ git = "{s}", rev = "{s}" }}
+        \\
+    , .{ url, rev }) });
+    var cargo_cache: Cache = .{ .until = null, .a = a, .io = io, .home = home, .src_dir = "", .index_dir = "" };
+    const cargo_units = try plan(a, &cargo_cache, cargo_app, .own);
+    try t.expectEqual(5, cargo_units.len);
+    for (cargo_units) |u| {
+        if (mem.eql(u8, u.package.name, "kit-hash")) {
+            try t.expectEqualDeep(@as([]const S, &.{"fast"}), u.features);
+        } else if (mem.eql(u8, u.package.name, "dual")) {
+            try t.expectEqualDeep(@as([]const S, &.{ "default", "keep" }), u.features);
+        }
+    }
+    const root_unit = cargo_units[cargo_units.len - 1];
+    try t.expectEqualStrings("cargo_app", root_unit.crate_name);
+    try t.expectEqual(1, root_unit.dependencies.len);
+    try t.expectEqualStrings("crypto", root_unit.dependencies[0].extern_name);
+
+    // Unnamed root project.bl package does not expose the checkout directory's commit hash as a package name.
+    try tmp.dir.createDirPath(io, "unnamed/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "unnamed/project.bl", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "unnamed/src/lib.bl", .data = "pub fn x() {}\n" });
+    const unnamed_root = try tmp.dir.realPathFileAlloc(io, "unnamed", a);
+    const unnamed_pkgs = try ws.gitPackages(a, io, unnamed_root);
+    try t.expectEqual(0, unnamed_pkgs.count());
+    try t.expect((try project.fromOutsideBelow(&cargo_cache, unnamed_root, unnamed_root)) == null);
+
+    // Reusing one Cache across projects with different Git URL spellings keeps each project's own lock spec.
+    try tmp.dir.createDirPath(io, "app2/src");
+    const alt_spec = try fmt.allocPrint(a, "git+{s}.git#{s}", .{ url, rev });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "app2/project.bl",
+        .data = try fmt.allocPrint(a, "uses: (crypto: \"{s}\")", .{alt_spec}),
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app2/src/main.bl", .data = "fn main() { let _ = crypto::val(); }\n" });
+    const app2 = try tmp.dir.realPathFileAlloc(io, "app2", a);
+    try updateLock(a, &online, app2);
+    const lock2 = try tmp.dir.readFileAlloc(io, "app2/blaze.lock", a, .limited(1 << 20));
+    try t.expect(mem.indexOf(u8, lock2, try fmt.allocPrint(a, "kit-hash {s} ", .{alt_spec})) != null);
+    try t.expect(mem.indexOf(u8, lock2, try fmt.allocPrint(a, "kit-hash {s} ", .{spec})) == null);
+
+    // Bounded project.bl loading refuses checkout escapes via dir or `path:` uses.
+    try tmp.dir.createDirPath(io, "escape/sub/src");
+    try tmp.dir.createDirPath(io, "outside/src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "outside/Cargo.toml",
+        .data = "[package]\nname='out'\nversion='1.0.0'\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/src/lib.rs", .data = "" });
+    const outside_dir = try tmp.dir.realPathFileAlloc(io, "outside", a);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "escape/project.bl",
+        .data = try fmt.allocPrint(a, "uses: (out: \"path:{s}\")", .{outside_dir}),
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "escape/sub/src/lib.bl", .data = "pub fn x() { out::y(); }\n" });
+    const escape_root = try tmp.dir.realPathFileAlloc(io, "escape", a);
+    const escape_sub = try tmp.dir.realPathFileAlloc(io, "escape/sub", a);
+    var esc_cache: Cache = .{ .until = null, .a = a, .io = io, .src_dir = "", .index_dir = "" };
+    // Even after an unbounded load caches the project provider, a bounded Git load must still enforce `limit`.
+    const unbounded = (try project.fromOutside(&esc_cache, escape_sub)).?;
+    try t.expectEqualStrings("sub", unbounded.name);
+    try t.expectError(error.OutsideGitCheckout, project.fromOutsideBelow(&esc_cache, outside_dir, escape_root));
+    try t.expectError(error.OutsideGitCheckout, project.fromOutsideBelow(&esc_cache, escape_sub, escape_root));
 }

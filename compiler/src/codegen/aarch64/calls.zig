@@ -6,6 +6,7 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const Function = ssa.Function;
 const ValueId = ssa.ValueId;
 const types = @import("types.zig");
+const common = @import("../common.zig");
 const CodegenMode = types.CodegenMode;
 const CodegenError = types.CodegenError;
 const SP = types.SP;
@@ -27,11 +28,13 @@ const vector_registers = @import("vector_registers.zig");
 const frame = @import("frame.zig");
 const regalloc = @import("regalloc.zig");
 const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const math = std.math;
 
 const Calls = @This();
 allocator: Allocator,
 code: *ArrayListUnmanaged(u32),
 func: *const Function,
+ref_sites: common.RefSites,
 mode: CodegenMode,
 locs: []const types.Loc,
 /// Calls with a landing pad, for the caller's unwind tables.
@@ -188,7 +191,7 @@ pub fn call(
                 try call_patches.append(patch_allocator, .{
                     .word_idx = @intCast(self.code.items.len),
                     .callee = callee,
-                    .site = i,
+                    .site = self.ref_sites.at(self.func, i),
                 });
                 try self.code.append(self.allocator, enc.b(1));
             },
@@ -200,7 +203,11 @@ pub fn call(
         .direct => |callee| {
             const patch_idx: u32 = @intCast(self.code.items.len);
             try self.code.append(self.allocator, enc.NOP);
-            try call_patches.append(patch_allocator, .{ .word_idx = patch_idx, .callee = callee, .site = i });
+            try call_patches.append(patch_allocator, .{
+                .word_idx = patch_idx,
+                .callee = callee,
+                .site = self.ref_sites.at(self.func, i),
+            });
         },
     }
     if (self.func.unwinds(i)) {
@@ -394,7 +401,7 @@ pub fn encoded(self: Calls, i: ValueId) CodegenError!void {
 fn home(self: Calls, v: ValueId, at: u12) CodegenError!struct { base: u5, at: u12 } {
     const loc = self.locs[v];
     if (loc.tag == .stack_obj and loc.val % 16 == 0) {
-        if (std.math.cast(u12, loc.val / 16 + at)) |all| return .{ .base = types.SP, .at = all };
+        if (math.cast(u12, loc.val / 16 + at)) |all| return .{ .base = types.SP, .at = all };
     }
     return .{ .base = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, loc, SCR0), .at = at };
 }
@@ -544,7 +551,7 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
         .vcode1, .vcode2, .vcode3, .vonto1, .vonto2 => code: {
             const given = args[neon.sources().?];
             if (self.func.insts.items(.op)[given] != .const_u64) return error.UnsupportedOp;
-            const word: ssa.Encoded = @bitCast(std.math.cast(u32, self.func.constValueAt(given)) orelse
+            const word: ssa.Encoded = @bitCast(math.cast(u32, self.func.constValueAt(given)) orelse
                 return error.UnsupportedOp);
             break :code word.with(out_reg, ([3]u5{ n, m, third })[0..neon.sources().?]);
         },
@@ -661,7 +668,7 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
             });
             // neg
             if (!left) try self.code.append(self.allocator, 0x6e20b800 | @as(u32, hands.spare) << 5 | hands.spare);
-            const size = @as(u32, std.math.log2_int(u8, width)) << 22;
+            const size = @as(u32, math.log2_int(u8, width)) << 22;
             break :shift enc.neonBinary(
                 size | @as(u32, if (signed) 0x4e204400 else 0x6e204400),
                 out_reg,
@@ -719,6 +726,22 @@ pub fn vector(self: Calls, i: ValueId, inst_mir: @import("../mfunc.zig").Inst) C
             const shift = self.func.constValueAt(args[1]);
             if (shift == 0 or shift > 8) return error.UnsupportedOp;
             break :blk_shift 0x0f008400 | (@as(u32, n) << 5) | (@as(u32, @intCast(16 - shift)) << 16);
+        },
+        .vshuf_u32x4 => shuf: {
+            if (self.func.insts.items(.op)[args[1]] != .const_u64) return error.UnsupportedOp;
+            const imm8 = math.cast(u8, self.func.constValueAt(args[1])) orelse return error.UnsupportedOp;
+            if (imm8 == 0xe4) break :shuf enc.orr16B(out_reg, n, n);
+            const to: u5 = if (out_reg != n) out_reg else hands.spare;
+            try self.code.append(self.allocator, 0x4f00e400 | @as(u32, to));
+            inline for (0..4) |lane| {
+                const src_lane: u32 = (imm8 >> @intCast(2 * lane)) & 3;
+                // INS Vto.S[lane], Vn.S[src_lane]
+                try self.code.append(
+                    self.allocator,
+                    0x6e040400 | (@as(u32, @intCast(lane)) << 19) | (src_lane << 13) | (@as(u32, n) << 5) | to,
+                );
+            }
+            break :shuf if (to == out_reg) null else enc.orr16B(out_reg, to, to);
         },
         .vpair256, .vlo128, .vhi128, .vpair512, .vlo256, .vhi256 => return error.UnsupportedOp,
     };

@@ -301,6 +301,8 @@ test "rust.code unwind tables of x86-64 say where its prologue keeps each regist
         const x = try b.param(0);
         const y = try b.mul(x, x);
         const z = try b.mul(y, x);
+        const w = try b.add(z, x);
+        const u = try b.add(w, y);
         const got = try b.call(1, .u64, &.{ try b.reinterpret(own, .u64), y, z });
         const normal = try b.createBlock();
         const pad = try b.createBlock();
@@ -309,7 +311,7 @@ test "rust.code unwind tables of x86-64 say where its prologue keeps each regist
             try b.sealBlock(block);
             b.switchToBlock(block);
             const first = if (block == pad) try b.reinterpret(try b.caught(.cleanup), .u64) else got;
-            try b.ret(try b.add(try b.add(first, x), try b.add(y, z)));
+            try b.ret(try b.add(try b.add(first, x), try b.add(try b.add(y, z), try b.add(w, u))));
         }
         _ = try m.addFunction(a, try b.finish());
         var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{ .u64, .u64, .u64 }, .u64);

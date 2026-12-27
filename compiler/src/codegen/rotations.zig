@@ -34,15 +34,15 @@ pub fn lower(scratch: mem.Allocator, original: *const F, lowered: *?F) !void {
     if (!whole and !halves) return;
     if (lowered.* == null) lowered.* = try original.clone(scratch);
     const f = &lowered.*.?;
-    const uses = try scratch.alloc(u32, f.insts.len);
     if (whole) {
-        for (0..uses.len) |i| {
+        for (0..f.insts.len) |i| {
             if (match(f, @intCast(i))) |found| {
                 f.insts.set(i, .{ .op = .ror, .ty = .u64, .lhs = found.word, .rhs = found.by });
             }
         }
     }
     if (halves and !try turnHalves(scratch, f) and !whole) return;
+    const uses = try scratch.alloc(u32, f.insts.len);
     sweep(f, uses);
 }
 
@@ -129,15 +129,29 @@ fn turnHalves(scratch: mem.Allocator, f: *F) !bool {
     defer scratch.free(wanted.bits);
     const bits = BitCount.init(f);
     var turned_any = false;
+    var plan: opt.Rewrite = .{ .a = scratch, .base = f.insts.len };
+    defer plan.deinit();
     for (0..f.insts.len) |i| {
         const found = matchHalf(f, @intCast(i)) orelse continue;
         if (!short[found.shifted] or !found.masked and wanted.bits[i] > low_half) continue;
         // As in `match`.
         if (found.middle and bits.reversed(found.word, u32, 8, 8) != null) continue;
-        f.insts.set(i, .{ .op = .ror32, .ty = .u64, .lhs = found.word, .rhs = found.by });
+        if (found.by != ssa.NONE) {
+            f.insts.set(i, .{ .op = .ror32, .ty = .u64, .lhs = found.word, .rhs = found.by });
+        } else {
+            const by = try plan.emit(ssa.Inst.makeConst(.u64, found.by_imm));
+            _ = try plan.emit(.{ .op = .ror32, .ty = .u64, .lhs = found.word, .rhs = by });
+            try plan.stage(@intCast(i), .replace);
+        }
         turned_any = true;
     }
     if (!turned_any) return false;
+    if (plan.edits.items.len != 0) {
+        _ = plan.commit(scratch, f) catch |e| switch (e) {
+            error.OutOfMemory => |full| return full,
+            error.InvalidRewrite => unreachable,
+        };
+    }
     // A rotation reads and leaves no high half, so masks before and after it go.
     const ops = f.insts.items(.op);
     for (0..f.insts.len) |i| {
@@ -147,7 +161,7 @@ fn turnHalves(scratch: mem.Allocator, f: *F) !bool {
             if (inner != input.value and ops[inner] == .ror32) input.set(f, i, inner);
         }
     }
-    // Two shifts stay two here: one would need a new constant.
+    // `opt.Rewrite` inserts constants in-place without altering block CFG, so `order` stays valid.
     var later: opt.wanted.Later = .{};
     defer later.deinit(scratch);
     _ = try opt.wanted.reread(f, &.{}, order, &later, scratch);
@@ -195,7 +209,8 @@ fn isShort(f: *const F, short: []const bool, i: usize) bool {
 }
 
 /// `shifted` is what the right shift reads: `word`, perhaps with a mask that a rotation does not need.
-const Half = struct { word: Id, shifted: Id, by: Id, masked: bool, middle: bool };
+/// When `by == ssa.NONE`, `by_imm` holds the 32-bit rotate amount synthesized from a folded high-half shift.
+const Half = struct { word: Id, shifted: Id, by: Id, by_imm: u64 = 0, masked: bool, middle: bool };
 
 /// A rotation in 32 bits if the high half of `shifted` is zero.
 fn matchHalf(f: *const F, i: Id) ?Half {
@@ -213,13 +228,34 @@ fn matchHalf(f: *const F, i: Id) ?Half {
     if (ops[left] != .shl or ops[right] != .lsr) return null;
     const up = f.insts.get(left);
     const down = f.insts.get(right);
+    if (up.ty != .u64 or down.ty != .u64) return null;
     if (ops[up.rhs] != .const_u64 or ops[down.rhs] != .const_u64) return null;
     const s = f.constValueAt(up.rhs);
     const t = f.constValueAt(down.rhs);
-    if (s == 0 or s >= 32 or t != 32 - s) return null;
-    const word = strip(f, down.lhs);
-    if (word != strip(f, up.lhs) or f.insts.items(.ty)[word] != .u64) return null;
-    return .{ .word = word, .shifted = down.lhs, .by = down.rhs, .masked = left != outer, .middle = s == 16 };
+    if (s == 0 or s >= 32) return null;
+    if (t == 32 - s) {
+        const word = strip(f, down.lhs);
+        if (word != strip(f, up.lhs) or f.insts.items(.ty)[word] != .u64) return null;
+        return .{ .word = word, .shifted = down.lhs, .by = down.rhs, .masked = left != outer, .middle = s == 16 };
+    }
+    // Folded high-half rotation: `((base >> 32) << s) | (base >> (64 - s))` == `ror32(base >> 32, 32 - s)`.
+    if (t == 64 - s) {
+        const up_word = strip(f, up.lhs);
+        const hi = f.insts.get(up_word);
+        if (hi.op == .lsr and hi.ty == .u64 and hi.lhs == down.lhs and
+            ops[hi.rhs] == .const_u64 and f.constValueAt(hi.rhs) == 32)
+        {
+            return .{
+                .word = up_word,
+                .shifted = up_word,
+                .by = ssa.NONE,
+                .by_imm = 32 - s,
+                .masked = left != outer,
+                .middle = s == 16,
+            };
+        }
+    }
+    return null;
 }
 
 /// A word with the same low half, if `id` is that half alone: with a mask, or shifted out and back again.
@@ -521,4 +557,43 @@ fn value(f: *const F, params: [2]u64) u64 {
         };
     }
     unreachable;
+}
+
+test "folded high-half 32-bit rotation turns into ror32" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "hi_ror32", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    const pair = try b.param(0);
+    const hi = try b.lsr(pair, try b.constU64(32));
+    const up = try b.shl(hi, try b.constU64(25));
+    const down = try b.lsr(pair, try b.constU64(39));
+    const rot = try b.bitAnd(try b.bitOr(up, down), try b.constU64(low_half));
+    try b.ret(rot);
+    var before = try b.finish();
+    defer before.deinit(a);
+    var after = try turned(&before);
+    defer after.deinit(a);
+    const ror_idx = mem.findScalar(ssa.Op, after.insts.items(.op), .ror32) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(u64, 7), after.constValueAt(after.insts.items(.rhs)[ror_idx]));
+    try same(&before, &after, &.{ 0, 1, 0x8000_0001_0000_0000, 0xdead_beef_cafe_babe, math.maxInt(u64) });
+
+    // Negative guard: narrow `.u16` shifts truncate to 16 bits and must NOT fold into `ror32`.
+    for ([_]bool{ false, true }) |narrow_down| {
+        var nb = try ssa.SsaBuilder.init(a, "narrow_shift", &.{ .u64, .u64 }, .u64);
+        defer nb.deinit();
+        nb.switchToBlock(try nb.createBlock());
+        const np = try nb.param(0);
+        const nhi = try nb.lsr(np, try nb.constU64(32));
+        const nup = try nb.binop(.shl, if (narrow_down) .u64 else .u16, nhi, try nb.constU64(8));
+        const ndown = try nb.binop(.lsr, if (narrow_down) .u16 else .u64, np, try nb.constU64(56));
+        const nrot = try nb.bitAnd(try nb.bitOr(nup, ndown), try nb.constU64(low_half));
+        try nb.ret(nrot);
+        var nf = try nb.finish();
+        defer nf.deinit(a);
+        var nafter = try turned(&nf);
+        defer nafter.deinit(a);
+        try t.expectEqual(@as(?usize, null), mem.findScalar(ssa.Op, nafter.insts.items(.op), .ror32));
+    }
 }

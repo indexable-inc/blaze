@@ -616,7 +616,8 @@ pub fn infer(checker: anytype, expression: E, expected: ?T) anyerror!T {
             if (x.raw) try place(checker, x.value);
             // Borrowing is no coercion site, but what is expected behind the reference is a hint: `&(k, v)` for a `&(&str,
             // u8)` coerces `k`. No value has an unsized type; an array takes the elements of one, a closure its call.
-            const target: ?T = if (hint) |k| switch (k) {
+            const known = if (expected) |v| checker.ts.get(try calls.known(checker, v)) else null;
+            const target: ?T = if (known) |k| switch (k) {
                 // `map.get(&(k, v))`: only the bound on the map's key says what the tuple holds.
                 inline .ref, .ptr => |r| try calls.known(checker, r.ty),
                 else => null,
@@ -653,13 +654,20 @@ pub fn infer(checker: anytype, expression: E, expected: ?T) anyerror!T {
         },
         .array => |r| {
             const children = checker.b.list(r);
-            if (hint != null and (hint.? == .adt or hint.? == .ref)) {
+            const resolved = if (expected) |v| try calls.known(checker, v) else null;
+            const known = if (resolved) |v| checker.ts.get(v) else null;
+            if (known != null and (known.? == .adt or known.? == .ref)) {
                 const len = try arrayLength(checker.ts, r.len);
-                if (try literals.convert(checker, expression, expected, .{ .list = len })) |v| return v;
+                if (try literals.convert(checker, expression, resolved, .{ .list = len })) |v| return v;
             }
-            if (element(hint)) |elem| {
-                for (children) |child| _ = try checker.expr(child, elem);
-                return array(checker.ts, elem, r.len);
+            if (element(known)) |expected_elem| {
+                // An unbound element variable is the destination of the whole join, as for `if` and `match`.
+                const elem = try calls.known(checker, expected_elem);
+                const k = checker.ts.get(elem);
+                if (k != .infer or k.infer.kind != .general) {
+                    for (children) |child| _ = try checker.expr(child, elem);
+                    return array(checker.ts, elem, r.len);
+                }
             }
             var elem: Join = .{ .ty = if (r.len == 0) try checker.fresh(.general) else .never };
             // The first element's type is the hint for the others: `[(1, x as &dyn D), (2, &y)]`.
@@ -669,7 +677,12 @@ pub fn infer(checker: anytype, expression: E, expected: ?T) anyerror!T {
                 if (first == null and t != T.never) first = t;
                 try elem.add(checker, child, t);
             }
-            for (children) |child| _ = try coerce(checker, child, checker.expr_ty[@backingInt(child)], elem.ty);
+            if (elem.ty == T.never) elem.ty = try checker.fresh(.general);
+            const target = try checker.table.resolve(elem.ty);
+            for (children) |child| {
+                const actual = checker.expr_ty[@backingInt(child)];
+                if (try checker.table.resolve(actual) != target) _ = try coerce(checker, child, actual, elem.ty);
+            }
             return array(checker.ts, elem.ty, r.len);
         },
         .member => |x| return @import("comptime.zig").member(checker, expression, x),
