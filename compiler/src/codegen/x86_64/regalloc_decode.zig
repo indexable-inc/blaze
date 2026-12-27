@@ -97,6 +97,63 @@ pub fn canUseR15(f: *const ssa.Function) bool {
     return true;
 }
 
+/// Whether a native function omits the frame pointer (`!c.has_fp` and `push_saves`) and can allocate rbp.
+pub fn canUseRbp(f: *const ssa.Function) bool {
+    const aux = f.insts.items(.aux);
+    const rhs = f.insts.items(.rhs);
+    for (f.insts.items(.op), 0..) |op, i| switch (op) {
+        .call, .call_indirect, .unwind, .caught, .argument_area, .thread_addr => return false,
+        .stack_alloc => if (aux[i] != ssa.NONE or rhs[i] > 16) return false,
+        .syscall => if (ssa.VectorOp.decode(aux[i]) == null and aux[i] != ssa.SMULH) return false,
+        else => {},
+    };
+    return true;
+}
+
+fn vectorUsesRcx(aux: u32) bool {
+    const vop = ssa.VectorOp.decode(aux) orelse return false;
+    return switch (vop) {
+        .cas128, .tbl, .vshl_u64x2, .vshr_u64x2, .vshr_i64x2 => true,
+        else => false,
+    };
+}
+
+fn vectorUsesRdx(aux: u32) bool {
+    const vop = ssa.VectorOp.decode(aux) orelse return false;
+    return vop == .cas128 or vop == .tbl;
+}
+
+/// Whether no non-call instruction in `f` implicitly writes `rcx` (variable shifts, CAS/bit-RMW, memchr, TLS, syscall).
+pub fn canUseRcx(f: *const ssa.Function) bool {
+    const ops = f.insts.items(.op);
+    const rhs = f.insts.items(.rhs);
+    const aux = f.insts.items(.aux);
+    for (ops, 0..) |op, i| switch (op) {
+        .shl, .lsr, .asr, .ror, .ror32 => if (ops[rhs[i]] != .const_u64) return false,
+        .atomic_cas, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .memchr, .thread_addr => return false,
+        .syscall => if (ssa.VectorOp.decode(aux[i]) != null) {
+            if (vectorUsesRcx(aux[i])) return false;
+        } else if (aux[i] != ssa.SMULH) return false,
+        .vector => if (vectorUsesRcx(aux[i])) return false,
+        else => {},
+    };
+    return true;
+}
+
+/// Whether no non-call instruction in `f` implicitly writes `rdx` (div/rem, wide mul, memchr, cas128, tbl, syscall).
+pub fn canUseRdx(f: *const ssa.Function) bool {
+    const aux = f.insts.items(.aux);
+    for (f.insts.items(.op), 0..) |op, i| switch (op) {
+        .udiv, .urem, .sdiv, .umulh, .smulh, .memchr => return false,
+        .syscall => if (ssa.VectorOp.decode(aux[i]) != null) {
+            if (vectorUsesRdx(aux[i])) return false;
+        } else return false,
+        .vector => if (vectorUsesRdx(aux[i])) return false,
+        else => {},
+    };
+    return true;
+}
+
 /// Refuses the function when a register or slot does not hold what its
 /// reader expects.
 pub fn verify(

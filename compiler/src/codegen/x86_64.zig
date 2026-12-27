@@ -1758,7 +1758,8 @@ fn emitShift(c: *Lower, i: usize, x: ssa.Inst, narrow32_src: ?u32) CodegenError!
         if (!c.strict and c.cpu.bmi2 and x.ty != .u16 and (op == .ror or op == .ror32) and
             (k != 0 or op == .ror32))
         {
-            const src = try c.regOr(lhs_id, target);
+            // Load spilled operands into scratch `r10` so `rorx` does not clobber the cached reload.
+            const src = try c.regOr(lhs_id, if (c.loc[lhs_id].tag == .spill) .r10 else target);
             if (op == .ror)
                 try enc.rorxImm64(b, a, target, src, k)
             else
@@ -2528,7 +2529,6 @@ fn ArchConfig(comptime win: bool) type {
         /// Whether the back end saves live caller-saved registers around calls.
         pub const SAVES = true;
         pub const TWO_ADDRESS = true;
-        pub const NATIVE_CALLER_REGS = CALLER_REGS;
         pub const MAX_FRAME = math.maxInt(u24);
 
         pub fn guardedFrame(_: @This().CodegenMode) bool {
@@ -2542,16 +2542,37 @@ fn ArchConfig(comptime win: bool) type {
         pub const MAX_REGS = 16;
         pub const ARG_REGS: []const u5 = row.gp;
         pub const RESULT_REGS: []const u5 = row.result_gp;
-        // rax, r10, r11 are scratch. Shifts and division own rcx and rdx.
+        // rax, r10, r11 are scratch. rcx and rdx are added in native mode when unused by shifts/div/atomics.
         pub const CALLER_REGS: []const u5 = if (win) &.{ 8, 9 } else &.{ 7, 6, 8, 9 };
-        // Indexed sandbox accesses read r15; only native leaf functions without SFI accesses allocate it.
-        pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 12, 13, 14, 15 };
-        const CALLEE_REGS_NATIVE_NO_R15: []const u5 = &.{ 3, 12, 13, 14 };
+        pub const NATIVE_CALLER_REGS: []const u5 = if (win) &.{ 1, 2, 8, 9 } else &.{ 7, 6, 2, 1, 8, 9 };
+        const NATIVE_CALLER_RDX: []const u5 = if (win) &.{ 2, 8, 9 } else &.{ 7, 6, 2, 8, 9 };
+        const NATIVE_CALLER_RCX: []const u5 = if (win) &.{ 1, 8, 9 } else &.{ 7, 6, 1, 8, 9 };
+
+        pub fn callerRegs(func: *const ssa.Function, mode: @This().CodegenMode) []const u5 {
+            if (mode.isSfi()) return CALLER_REGS;
+            const use_rdx = check.canUseRdx(func);
+            const use_rcx = check.canUseRcx(func);
+            if (use_rdx and use_rcx) return NATIVE_CALLER_REGS;
+            if (use_rdx) return NATIVE_CALLER_RDX;
+            if (use_rcx) return NATIVE_CALLER_RCX;
+            return CALLER_REGS;
+        }
+
+        // Indexed sandbox accesses read r15; frameless leaf functions also allocate rbp and r15.
+        pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 3, 5, 12, 13, 14, 15 };
+        const CALLEE_REGS_NATIVE_NO_RBP: []const u5 = &.{ 3, 12, 13, 14, 15 };
+        const CALLEE_REGS_NATIVE_NO_R15: []const u5 = &.{ 3, 5, 12, 13, 14 };
+        const CALLEE_REGS_NATIVE_BASE: []const u5 = &.{ 3, 12, 13, 14 };
         pub const CALLEE_REGS_SFI: []const u5 = &.{};
 
         pub fn calleeRegs(func: *const ssa.Function, mode: @This().CodegenMode) []const u5 {
             if (mode.isSfi()) return CALLEE_REGS_SFI;
-            return if (check.canUseR15(func)) CALLEE_REGS_NATIVE else CALLEE_REGS_NATIVE_NO_R15;
+            const use_rbp = check.canUseRbp(func);
+            const use_r15 = check.canUseR15(func);
+            if (use_rbp and use_r15) return CALLEE_REGS_NATIVE;
+            if (use_r15) return CALLEE_REGS_NATIVE_NO_RBP;
+            if (use_rbp) return CALLEE_REGS_NATIVE_NO_R15;
+            return CALLEE_REGS_NATIVE_BASE;
         }
 
         // xmm0 and xmm1 are scalar scratch; xmm8 is scratch for SysV quad_lo/quad_hi shuffles.
@@ -2579,7 +2600,7 @@ fn ArchConfig(comptime win: bool) type {
 
         comptime {
             const saved = ssa.convention.set(CALLEE_REGS_NATIVE);
-            if (saved & row.clobbers.gp != 0 or ssa.convention.set(CALLER_REGS) & ~row.clobbers.gp != 0) {
+            if (saved & row.clobbers.gp != 0 or ssa.convention.set(NATIVE_CALLER_REGS) & ~row.clobbers.gp != 0) {
                 @compileError("allocator register sets disagree with the calling convention");
             }
             const fp_saved = ssa.convention.set(FP_CALLEE_REGS_NATIVE);
@@ -2960,6 +2981,7 @@ const Lower = struct {
         c.frame = @intCast(frame);
         c.sub_frame = @intCast(sub_frame);
         c.push_saves = push_saves;
+        for (c.saves) |r| assert(r != @backingInt(Reg.rbp) or !c.has_fp);
     }
 
     /// Goes on with `f`, where instruction `i` of the old function is `map[i]`.
@@ -4745,15 +4767,15 @@ test "x86 MFunc keeps scalar banks across blocks and sign extends only represent
         var code = try compileModule(a, &m, mode);
         defer code.deinit(a);
         const bytes = code.functionBytes(integer);
-        const add_imm: []const u8 = if (mode == .native) "\x48\x83\xc7\x7f" else "\x49\x83\xc0\x7f";
+        const add_imm: []const u8 = if (mode == .native) "\x48\x83\xc7\x7f" else "\x48\x83\xc1\x7f";
         const sub_imm: []const u8 = if (mode == .native)
             "\x48\x81\xef\x80\x00\x00\x00"
         else
-            "\x49\x81\xe8\x80\x00\x00\x00";
+            "\x48\x81\xe9\x80\x00\x00\x00";
         const bad_xor: []const u8 = if (mode == .native)
             "\x48\x81\xf7\x00\x00\x00\x80"
         else
-            "\x49\x81\xf0\x00\x00\x00\x80";
+            "\x48\x81\xf1\x00\x00\x00\x80";
         try t.expect(mem.find(u8, bytes, add_imm) != null);
         try t.expect(mem.find(u8, bytes, sub_imm) != null);
         try t.expect(mem.find(u8, bytes, bad_xor) == null);
@@ -10770,7 +10792,9 @@ test "x86 vector-to-GPR extractions emit directly into low and extended GPRs wit
         const w0 = try b.vector(.vword0, vs[4], ssa.NONE, ssa.NONE);
         const m0 = try b.vector(.vmask_u8x16, vs[4], ssa.NONE, ssa.NONE);
         const m1 = try b.vector(.vmask_u8x16, vs[5], ssa.NONE, ssa.NONE);
-        const vals = [_]u32{ w0, w1, m0, m1, s64, s32, mx, mn, sm, pc, sh, mem_w0, mem_s64, w1_2 };
+        // Place `w0`/`m0`/`m1` last in `vals` so shorter earlier extractions claim low GPRs first
+        // and high-XMM extractions exercise extended GPR (`r8..r15`) encodings.
+        const vals = [_]u32{ s32, mx, sh, mn, s64, sm, w1_2, pc, w1, mem_w0, mem_s64, w0, m0, m1 };
         for (vals, 0..) |v, idx| try b.store64(out, v, @intCast(idx * 8));
         try b.ret(ssa.NONE);
         break :blk try m.addFunction(a, try b.finish());
@@ -10890,7 +10914,7 @@ test "x86 vector-to-GPR extractions emit directly into low and extended GPRs wit
                     var got: [14]u64 = @splat(0);
                     runVec(&b0, &b1, &got);
                     const want = [14]u64{
-                        w0, y1, m0, m1, y0 +% y1, s32, 0xff, 20, sm, pc, sh, y0, w0 +% w1, w1,
+                        s32, 0xff, sh, 20, y0 +% y1, sm, w1, pc, y1, y0, w0 +% w1, w0, m0, m1,
                     };
                     try t.expectEqualSlices(u64, &want, &got);
                     try t.expectEqual(w0 +% w1, runAlias(&b0));
