@@ -513,7 +513,7 @@ const Check = struct {
         };
         const wide = w >> 31 == 1;
         switch (x.kind) {
-            .nop => {},
+            .nop, .vzeroupper => {},
             .imm => set(s, x.rd, try c.constant(x.imm)),
             .insert => {
                 const from = try c.get(s, x.rd);

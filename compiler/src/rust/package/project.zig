@@ -72,18 +72,28 @@ const Location = struct {
 };
 
 pub fn locate(a: A, c: *graph.Cache, dir: S) !?Location {
-    if (c.cargo) return null;
+    return locateBelow(a, c, dir, null);
+}
+
+fn locateBelow(a: A, c: *graph.Cache, dir: S, limit: ?S) !?Location {
+    if (limit == null and c.cargo) return null;
     const abs = if (path.isAbsolute(dir))
         try path.resolveAlloc(a, &.{dir})
     else
         try cwd().realPathFileAlloc(c.io, dir, a);
-    if (c.src_dir.len != 0 and @import("workspace.zig").within(c.src_dir, abs)) return null;
+    if (limit) |base| {
+        if (!@import("workspace.zig").within(base, abs)) return error.OutsideGitCheckout;
+    } else if (c.src_dir.len != 0 and @import("workspace.zig").within(c.src_dir, abs)) return null;
     var here: S = abs;
     while (true) {
         if (try exists(c.io, try path.join(a, &.{ here, "project.bl" }))) return .{ .root = here, .dir = abs };
+        if (limit) |base| if (eq(here, base)) return null;
         // As in `discover.members`: what the project does not have is not of it.
         if (!discover.searched(path.basename(here)) or try discover.workspace(a, c.io, here)) return null;
-        here = path.dirname(here) orelse return null;
+        const parent = path.dirname(here) orelse return null;
+        if (parent.len >= here.len) return null;
+        if (limit) |base| if (!@import("workspace.zig").within(base, parent)) return null;
+        here = parent;
     }
 }
 
@@ -120,10 +130,7 @@ pub fn packagesIn(a: A, c: *graph.Cache, dir: S) !?[]const Written {
 const Candidate = union(enum) { member: Member, outside: file.Use };
 const Visible = std.StringArrayHashMapUnmanaged(Candidate);
 
-pub fn reserved(name: S) bool {
-    for ([_]S{ "std", "core", "alloc", "proc_macro", "test" }) |taken| if (eq(name, taken)) return true;
-    return false;
-}
+pub const reserved = discover.reserved;
 
 /// First segments available to every member, including its own library.
 fn visiblePackages(a: A, project: Project, why: *S) !Visible {
@@ -153,22 +160,40 @@ fn visiblePackages(a: A, project: Project, why: *S) !Visible {
 
 /// The package in `dir` of a project, for a program outside it that has a path to it. Null when no project has it.
 pub fn fromOutside(c: *graph.Cache, dir: S) anyerror!?m.Package {
-    const l = try locate(c.a, c, dir) orelse return null;
-    const slot = try c.projects.getOrPut(c.a, l.root);
+    return fromOutsideAt(c, dir, null);
+}
+
+/// Like `fromOutside`, bounded to a Git checkout at `limit` so neither workspace discovery nor `path:` escapes it.
+pub fn fromOutsideBelow(c: *graph.Cache, dir: S, limit: S) anyerror!?m.Package {
+    std.debug.assert(path.isAbsolute(limit));
+    return fromOutsideAt(c, dir, limit);
+}
+
+fn fromOutsideAt(c: *graph.Cache, dir: S, limit: ?S) anyerror!?m.Package {
+    const l = try locateBelow(c.a, c, dir, limit) orelse return null;
+    const key = if (limit) |base| try mem.concat(c.a, u8, &.{ base, "\x00", l.root }) else l.root;
+    const slot = try c.projects.getOrPut(c.a, key);
     if (!slot.found_existing) {
+        errdefer _ = c.projects.remove(key);
         const p = try c.a.create(Provider);
-        p.* = Provider.init(c.a, c, l.root) catch |err| {
-            _ = c.projects.remove(l.root);
-            return err;
-        };
-        slot.value_ptr.* = p;
+        p.* = try Provider.init(c.a, c, l.root);
+        p.limit = limit;
         var opts = c.options;
         // These are of the package that the command is about.
         opts.features = &.{};
         opts.all_features = false;
+        opts.default_features = true;
+        if (limit != null) opts.testing = false;
         try p.start(&.{}, opts);
+        slot.value_ptr.* = p;
     }
     const p = slot.value_ptr.*;
+    if (limit) |base| {
+        std.debug.assert(p.limit != null);
+        std.debug.assert(eq(p.limit.?, base));
+        // A checkout root directory is named after its commit hash, not a stable package name.
+        if (eq(l.dir, base) and p.project.file.name.len == 0) return null;
+    }
     return try p.package(p.by_dir.get(l.dir) orelse return null, false);
 }
 
@@ -184,9 +209,12 @@ pub const Provider = struct {
     on: StringHashMapUnmanaged(Names) = .empty,
     opts: m.Options = .own,
     github_dirs: StringHashMapUnmanaged(S) = .empty,
+    checkout_specs: StringHashMapUnmanaged(S) = .empty,
     vendor: Vendor,
     /// The canonical directory of the project, whose members may name files in it.
     workspace: S,
+    /// When loaded from a Git checkout, no `path:` dependency may escape this root.
+    limit: ?S = null,
 
     /// "PACKAGE -> PACKAGE" and the first place that names it.
     named: StringHashMapUnmanaged(references.Place) = .empty,
@@ -264,7 +292,10 @@ pub const Provider = struct {
         p.opts = opts;
         for (p.project.members) |member| {
             const known = p.factsOf(member);
-            try p.turnOn(member, known.default);
+            const use_default = opts.default_features or opts.all_features or for (chosen) |c| {
+                if (eq(c.dir, member.dir)) break false;
+            } else true;
+            if (use_default) try p.turnOn(member, known.default);
             if (opts.testing) try p.turnOn(member, known.@"test");
         }
         for (p.project.file.packages) |override| {
@@ -284,9 +315,30 @@ pub const Provider = struct {
         return editionOf(p.older.get(member.dir), source);
     }
 
+    fn recordGitSpec(p: *Provider, dir: S, spec: S) !void {
+        try p.github_dirs.put(p.a, dir, spec);
+        if (p.c.checkoutRoot(dir)) |root| {
+            const slot = try p.checkout_specs.getOrPut(p.a, root);
+            if (!slot.found_existing) slot.value_ptr.* = spec;
+        }
+        try p.c.recordCheckoutSpec(dir, spec);
+    }
+
     fn dependency(p: *Provider, name: S, candidate: Candidate) !m.Dep {
         switch (candidate) {
-            .member => |child| return .{ .name = name, .package = child.name, .renamed = true, .path = child.dir },
+            .member => |child| {
+                // In a Git checkout, `Cache.local` loads a sibling's `Cargo.toml` before `project.bl`,
+                // so match its Cargo package name when present without recursing into sibling source.
+                const pkg_name = if (p.limit) |base| blk: {
+                    if (@import("workspace.zig").singleBelow(p.a, p.c.io, child.dir, base)) |cargo_pkg|
+                        break :blk cargo_pkg.name
+                    else |err| switch (err) {
+                        error.FileNotFound, error.MissingPackage => break :blk child.name,
+                        else => return err,
+                    }
+                } else child.name;
+                return .{ .name = name, .package = pkg_name, .renamed = true, .path = child.dir };
+            },
             .outside => |use| {
                 var dep: m.Dep = .{
                     .name = use.name,
@@ -297,10 +349,15 @@ pub const Provider = struct {
                 };
                 if (mem.startsWith(u8, use.version, "github:") or mem.startsWith(u8, use.version, "git+")) {
                     const dir = try p.vendor.git(use.name, use.version);
-                    try p.github_dirs.put(p.a, dir, use.version);
+                    try p.recordGitSpec(dir, use.version);
+                    dep.package = (try p.c.local(dir)).name;
                     dep.path = dir;
                     dep.fetched = true;
                 } else if (mem.cutPrefix(u8, use.version, "path:")) |dir| {
+                    if (p.limit) |base| {
+                        const resolved = try path.resolveAlloc(p.a, &.{dir});
+                        if (!@import("workspace.zig").within(base, resolved)) return error.OutsideGitCheckout;
+                    }
                     dep.package = (try p.c.local(dir)).name;
                     dep.path = dir;
                 } else dep.req = try mem.concat(p.a, u8, &.{ "=", use.version });
@@ -467,7 +524,7 @@ pub const Provider = struct {
     pub fn git(p: *Provider, pin: @import("lock.zig").Lock.GitPin, req: S) !S {
         const dir = try p.c.resolveGit(pin.url, pin.commit, pin.name, pin.version, req);
         const spec = try fmt.allocPrint(p.a, "{s}#{s}", .{ pin.source, pin.commit });
-        try p.github_dirs.put(p.a, dir, spec);
+        try p.recordGitSpec(dir, spec);
         return dir;
     }
 
@@ -536,22 +593,31 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
     // What the package there pins, its own project checks.
     if (generated(provider.project) != null) return result;
     const sync = @import("project_lock.zig").sync;
+    const custom_features = !opts.default_features or opts.all_features or opts.features.len != 0;
     if (!write) {
         // Most projects have identical pins with and without the test harness.
-        sync(a, c.io, l.root, external.items, false, !eq(l.dir, l.root), &c.clash) catch |err| {
-            if (err != error.StaleProjectLock or !eq(l.dir, l.root)) return err;
+        sync(a, c.io, l.root, external.items, false, !eq(l.dir, l.root) or custom_features, &c.clash) catch |err| {
+            if (err != error.StaleProjectLock or !eq(l.dir, l.root) or custom_features) return err;
             // Only extra lines can belong to the other configuration.
             try sync(a, c.io, l.root, external.items, false, true, &c.clash);
             c.clash = "";
             var other = opts;
             other.testing = !opts.testing;
             _ = try resolve(&provider, l, chosen, other, false, &external);
+            var all = opts;
+            all.all_features = true;
+            all.testing = true;
+            _ = try resolve(&provider, l, chosen, all, false, &external);
             try sync(a, c.io, l.root, external.items, false, false, &c.clash);
         };
     } else {
         var tests = opts;
         tests.testing = true;
         _ = try resolve(&provider, l, chosen, tests, true, &external);
+        var all = opts;
+        all.all_features = true;
+        all.testing = true;
+        _ = try resolve(&provider, l, chosen, all, true, &external);
         try sync(a, c.io, l.root, external.items, true, false, &c.clash);
     }
     return result;
@@ -561,6 +627,37 @@ pub fn plan(a: A, c: *graph.Cache, l: Location, opts: m.Options, write: bool) ![
 fn generated(p: Project) ?S {
     for (p.file.uses) |use| if (mem.cutPrefix(u8, use.version, "path:")) |dir| return dir;
     return null;
+}
+
+/// Replace the synthetic `default` container on project members (local or external) with their exact enabled features.
+/// Must run before `build_reads.settle`, while `pkg.workspace` is set only on packages built by `Provider`.
+pub fn settleFeatures(a: A, c: *const graph.Cache, primary: ?*const Provider, nodes: []m.Node) !void {
+    const less = struct {
+        fn less(_: void, lhs: S, rhs: S) bool {
+            return mem.order(u8, lhs, rhs) == .lt;
+        }
+    }.less;
+    for (nodes) |*node| {
+        const ws = node.pkg.workspace orelse continue;
+        const owner: *const Provider = blk: {
+            if (primary) |p| if (eq(ws, p.workspace) and p.by_dir.contains(node.pkg.dir)) break :blk p;
+            const limit = c.checkoutRoot(node.pkg.dir);
+            var it = c.projects.valueIterator();
+            while (it.next()) |p| {
+                const same_limit = if (limit) |base|
+                    p.*.limit != null and eq(p.*.limit.?, base)
+                else
+                    p.*.limit == null;
+                if (same_limit and eq(ws, p.*.workspace) and p.*.by_dir.contains(node.pkg.dir)) break :blk p.*;
+            }
+            continue;
+        };
+        if (owner.on.get(node.pkg.dir)) |on| {
+            const names = try a.dupe(S, on.keys());
+            mem.sort(S, names, {}, less);
+            node.features = names;
+        } else node.features = &.{};
+    }
 }
 
 fn resolve(
@@ -584,9 +681,13 @@ fn resolve(
             c.io,
             if (generated(provider.project)) |dir| try graph.workspaceDir(a, c, dir) else l.root,
         );
+    var solve_opts = opts;
+    solve_opts.features = &.{};
+    solve_opts.all_features = false;
+    solve_opts.default_features = true;
     const nodes = graph.resolve(a, provider, .{
         .roots = roots,
-        .opts = opts,
+        .opts = solve_opts,
         .clash = &c.clash,
         .lock = lock,
     }) catch |err| {
@@ -599,6 +700,7 @@ fn resolve(
         return err;
     };
     c.clash = "";
+    try settleFeatures(a, c, provider, nodes);
     if (opts.testing) try @import("test_writes.zig").settle(a, c.io, l.root, .project, nodes, &c.clash);
     // Semver precedence ignores build metadata. An explicit pin includes it.
     for (nodes) |node| {
@@ -615,7 +717,10 @@ fn resolve(
     for (nodes) |node| {
         var pkg = node.pkg;
         if (provider.by_dir.contains(pkg.dir)) continue;
-        if (provider.github_dirs.get(pkg.dir)) |spec| pkg.version = spec;
+        const spec = provider.github_dirs.get(pkg.dir) orelse
+            (if (c.checkoutRoot(pkg.dir)) |root| provider.checkout_specs.get(root) else null) orelse
+            c.checkoutSpec(pkg.dir);
+        if (spec) |s| pkg.version = s;
         try external.append(a, pkg);
     }
     return result;
@@ -876,5 +981,76 @@ test "rust.package only a project's own packages may name its files, and none th
         try t.expectEqual(.capped, std.meta.activeTag(planned[0].package.lints));
         try t.expectEqual(.ruled, std.meta.activeTag(planned[1].package.lints));
         try t.expectEqualStrings(root, planned[1].package.workspace.?);
+    }
+}
+
+test "rust.package project honors default_features, named features and all_features" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var cache: graph.Cache = .{ .a = a, .io = io, .until = null, .src_dir = "", .index_dir = root };
+    for ([_][2]S{
+        .{ "project.bl", "name: \"featproj\", uses: (ext: \"1.0.0\")" },
+        .{ "vendor/ext/Cargo.toml", "[package]\nname='ext'\nversion='1.0.0'\nedition='2021'\n" },
+        .{ "vendor/ext/src/lib.rs", "pub fn ping() {}" },
+        .{ "packages/app/package.bl", "features: (base: [], alt: [\"dep/extra\"]), default: [\"base\"]" },
+        .{
+            "packages/app/src/main.bl",
+            "#[cfg(feature = \"alt\")] use ext::ping; fn main() { dep::go(); #[cfg(feature = \"alt\")] ping(); }",
+        },
+        .{ "packages/dep/package.bl", "features: (kept: [], extra: []), default: [\"kept\"]" },
+        .{ "packages/dep/src/lib.bl", "pub fn go() {}" },
+    }) |f| {
+        try tmp.dir.createDirPath(io, path.dirname(f[0]) orelse ".");
+        try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+    }
+    try updateLock(a, &cache, root);
+    const app = try path.join(a, &.{ root, "packages", "app" });
+    const findUnit = struct {
+        fn findUnit(list: []const units.Unit, name: S) !units.Unit {
+            for (list) |u| if (eq(u.package.name, name)) return u;
+            return error.MissingUnit;
+        }
+    }.findUnit;
+    // Default activates exact sets (no synthetic `default`) and validates against the lock.
+    {
+        const planned = try graph.plan(a, &cache, app, .own);
+        try t.expectEqual(2, planned.len);
+        try t.expectEqualDeep(@as([]const S, &.{"kept"}), (try findUnit(planned, "featproj-dep")).features);
+        try t.expectEqualDeep(@as([]const S, &.{"base"}), (try findUnit(planned, "featproj-app")).features);
+    }
+    // Disabling default features skips app's default, keeps dep's default, forwards `dep/extra`, and uses locked `ext`.
+    {
+        var opts: m.Options = .own;
+        opts.default_features = false;
+        opts.features = &.{"alt"};
+        const planned = try graph.plan(a, &cache, app, opts);
+        try t.expectEqual(3, planned.len);
+        try t.expectEqualDeep(@as([]const S, &.{ "extra", "kept" }), (try findUnit(planned, "featproj-dep")).features);
+        try t.expectEqualDeep(@as([]const S, &.{}), (try findUnit(planned, "ext")).features);
+        try t.expectEqualDeep(@as([]const S, &.{"alt"}), (try findUnit(planned, "featproj-app")).features);
+    }
+    // At the project root, `--no-default-features` validates as a subset of blaze.lock without false staleness.
+    {
+        var opts: m.Options = .own;
+        opts.default_features = false;
+        const planned = try graph.plan(a, &cache, root, opts);
+        try t.expectEqualDeep(@as([]const S, &.{}), (try findUnit(planned, "featproj-app")).features);
+    }
+    // All features enables every declared feature even when default_features is false (still no synthetic `default`).
+    {
+        var opts: m.Options = .own;
+        opts.default_features = false;
+        opts.all_features = true;
+        const planned = try graph.plan(a, &cache, app, opts);
+        try t.expectEqual(3, planned.len);
+        try t.expectEqualDeep(@as([]const S, &.{ "extra", "kept" }), (try findUnit(planned, "featproj-dep")).features);
+        try t.expectEqualDeep(@as([]const S, &.{}), (try findUnit(planned, "ext")).features);
+        try t.expectEqualDeep(@as([]const S, &.{ "alt", "base" }), (try findUnit(planned, "featproj-app")).features);
     }
 }

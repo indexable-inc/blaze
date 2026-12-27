@@ -1,4 +1,6 @@
+const std = @import("std");
 const enc = @import("enc.zig");
+const evex = @import("enc_evex.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 
 pub fn emit(c: anytype, x: ssa.Inst) !void {
@@ -93,28 +95,126 @@ const bind = enc.bind;
 fn memchr(c: anytype, x: ssa.Inst) !void {
     const b = c.b;
     const a = c.a;
+    const avx512 = !c.strict and c.cpu.avx512f and c.cpu.avx512bw;
+    const avx2 = !c.strict and c.cpu.avx and c.cpu.avx2;
     try c.read(x.lhs, .rcx);
     try c.read(x.rhs, .r10);
     try c.read(x.aux, .r11);
     try enc.xorReg32(b, a, .rax, .rax);
-    try b.appendSlice(a, &.{
-        0x66, 0x41, 0x0f, 0x6e, 0xc2, // movd xmm0,r10d
-        0x66, 0x0f, 0x60, 0xc0, // punpcklbw xmm0,xmm0
-        0x66, 0x0f, 0x61, 0xc0, // punpcklwd xmm0,xmm0
-        0x66, 0x0f, 0x70, 0xc0, 0, // pshufd xmm0,xmm0,0
-    });
+    if (avx512) {
+        std.debug.assert(c.has_ymm);
+        try evex.vpbroadcastbGpr(b, a, .v512, 0, .r10);
+        const scan64 = b.items.len;
+        try enc.cmpImm64(b, a, .r11, 64);
+        const tail64 = try forward(c, .b);
+        try evex.vmovdqu8LoadIndexed(b, a, .v512, 1, .rcx, .rax, .x1, 0);
+        try evex.vpcmpeqb(b, a, .v512, 1, 1, 0);
+        try evex.kmovqGpr(b, a, .rdx, 1);
+        try enc.testReg64(b, a, .rdx, .rdx);
+        const hit64 = try forward(c, .ne);
+        try enc.addImm64(b, a, .rax, 64);
+        try enc.subImm64(b, a, .r11, 64);
+        try enc.jmpRel8(b, a, back(c, scan64));
+
+        bind(c, tail64);
+        var hit32: ?usize = null;
+        if (avx2) {
+            try enc.cmpImm64(b, a, .r11, 32);
+            const skip32 = try forward(c, .b);
+            try b.appendSlice(a, &.{
+                0xc5, 0xfe, 0x6f, 0x0c, 0x01, // vmovdqu ymm1, [rcx+rax]
+                0xc5, 0xf5, 0x74, 0xc8, // vpcmpeqb ymm1, ymm1, ymm0
+                0xc5, 0xfd, 0xd7, 0xd1, // vpmovmskb edx, ymm1
+                0x85, 0xd2, // test edx, edx
+            });
+            hit32 = try forward(c, .ne);
+            try enc.addImm64(b, a, .rax, 32);
+            try enc.subImm64(b, a, .r11, 32);
+            bind(c, skip32);
+        }
+        try enc.cmpImm64(b, a, .r11, 16);
+        const skip16 = try forward(c, .b);
+        if (c.cpu.avx) {
+            try b.appendSlice(a, &.{
+                0xc5, 0xfa, 0x6f, 0x0c, 0x01, // vmovdqu xmm1, [rcx+rax]
+                0xc5, 0xf1, 0x74, 0xc8, // vpcmpeqb xmm1, xmm1, xmm0
+                0xc5, 0xf9, 0xd7, 0xd1, // vpmovmskb edx, xmm1
+                0x85, 0xd2, // test edx, edx
+            });
+        } else {
+            try b.appendSlice(a, &.{
+                0xf3, 0x0f, 0x6f, 0x0c, 0x01, // movdqu xmm1, [rcx+rax]
+                0x66, 0x0f, 0x74, 0xc8, // pcmpeqb xmm1, xmm0
+                0x66, 0x0f, 0xd7, 0xd1, // pmovmskb edx, xmm1
+                0x85, 0xd2, // test edx, edx
+            });
+        }
+        const hit16 = try forward(c, .ne);
+        try enc.addImm64(b, a, .rax, 16);
+        try enc.subImm64(b, a, .r11, 16);
+        bind(c, skip16);
+
+        try enc.testReg64(b, a, .r11, .r11);
+        const empty = try forward(c, .e);
+        const scalar = b.items.len;
+        try b.appendSlice(a, &.{ 0x44, 0x38, 0x14, 0x01 }); // cmp [rcx+rax], r10b
+        const done = try forward(c, .e);
+        try enc.addImm64(b, a, .rax, 1);
+        try enc.subImm64(b, a, .r11, 1);
+        try enc.jccRel8(b, a, .ne, back(c, scalar));
+        bind(c, empty);
+        try enc.movImmAuto(b, a, .rax, 0xffffffffffffffff);
+        try enc.jmpRel8(b, a, 0);
+        const miss = b.items.len;
+        bind(c, hit64);
+        if (hit32) |h| bind(c, h);
+        bind(c, hit16);
+        if (c.cpu.bmi1) {
+            try enc.tzcntReg64(b, a, .rdx, .rdx);
+        } else {
+            try enc.bsfReg64(b, a, .rdx, .rdx);
+        }
+        try enc.addReg64(b, a, .rax, .rdx);
+        bind(c, done);
+        bind(c, miss);
+        return;
+    }
+    const step: i32 = if (avx2) 32 else 16;
+    if (avx2) {
+        std.debug.assert(c.has_ymm);
+        try b.appendSlice(a, &.{
+            0xc4, 0xc1, 0x79, 0x6e, 0xc2, // vmovd xmm0, r10d
+            0xc4, 0xe2, 0x7d, 0x78, 0xc0, // vpbroadcastb ymm0, xmm0
+        });
+    } else {
+        try b.appendSlice(a, &.{
+            0x66, 0x41, 0x0f, 0x6e, 0xc2, // movd xmm0,r10d
+            0x66, 0x0f, 0x60, 0xc0, // punpcklbw xmm0,xmm0
+            0x66, 0x0f, 0x61, 0xc0, // punpcklwd xmm0,xmm0
+            0x66, 0x0f, 0x70, 0xc0, 0, // pshufd xmm0,xmm0,0
+        });
+    }
     const scan = b.items.len;
-    try enc.cmpImm64(b, a, .r11, 16);
+    try enc.cmpImm64(b, a, .r11, step);
     const tail = try forward(c, .b);
-    try b.appendSlice(a, &.{
-        0xf3, 0x0f, 0x6f, 0x0c, 0x01, // movdqu xmm1,[rcx+rax]
-        0x66, 0x0f, 0x74, 0xc8, // pcmpeqb xmm1,xmm0
-        0x66, 0x0f, 0xd7, 0xd1, // pmovmskb edx,xmm1
-        0x85, 0xd2, // test edx,edx
-    });
+    if (avx2) {
+        try b.appendSlice(a, &.{
+            0xc5, 0xfe, 0x6f, 0x0c, 0x01, // vmovdqu ymm1,[rcx+rax]
+            0xc5, 0xf5, 0x74, 0xc8, // vpcmpeqb ymm1,ymm1,ymm0
+            0xc5, 0xfd, 0xd7, 0xd1, // vpmovmskb edx,ymm1
+            0x85, 0xd2, // test edx,edx
+        });
+    } else {
+        try b.appendSlice(a, &.{
+            0xf3, 0x0f, 0x6f, 0x0c, 0x01, // movdqu xmm1,[rcx+rax]
+            0x66, 0x0f, 0x74, 0xc8, // pcmpeqb xmm1,xmm0
+            0x66, 0x0f, 0xd7, 0xd1, // pmovmskb edx,xmm1
+            0x85, 0xd2, // test edx,edx
+        });
+    }
     const hit = try forward(c, .ne);
-    try enc.addImm64(b, a, .rax, 16);
-    try enc.subImm64(b, a, .r11, 16);
+    try enc.addImm64(b, a, .rax, step);
+    try enc.subImm64(b, a, .r11, step);
     try enc.jmpRel8(b, a, back(c, scan));
 
     bind(c, tail);
@@ -131,7 +231,11 @@ fn memchr(c: anytype, x: ssa.Inst) !void {
     try enc.jmpRel8(b, a, 0);
     const miss = b.items.len;
     bind(c, hit);
-    try b.appendSlice(a, &.{ 0x0f, 0xbc, 0xd2 }); // bsf edx,edx
+    if (avx2 and c.cpu.bmi1) {
+        try enc.tzcntReg32(b, a, .rdx, .rdx);
+    } else {
+        try enc.bsfReg32(b, a, .rdx, .rdx);
+    }
     try enc.addReg64(b, a, .rax, .rdx);
     bind(c, done);
     bind(c, miss);

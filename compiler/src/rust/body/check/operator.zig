@@ -602,8 +602,9 @@ fn missing(c: anytype, e: E, last: T, hidden: ?T) !T {
 pub fn reaches(c: anytype, e: E, from: T, to: T) anyerror!bool {
     const dest = c.ts.get(to);
     if (dest != .ref or c.ts.tag(from) != .ref) return false;
-    const target = c.table.shallow(dest.ref.ty);
-    if (c.ts.tag(target) == .infer) return false;
+    const target = try calls.known(c, dest.ref.ty);
+    const target_kind = c.ts.get(target);
+    if (target_kind == .infer and target_kind.infer.kind == .general) return false;
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
     var base = from;
     for (0..recursion.of(c.q) + 1) |_| {
@@ -616,7 +617,8 @@ pub fn reaches(c: anytype, e: E, from: T, to: T) anyerror!bool {
             else => return false,
         };
         base = try calls.known(c, base);
-        if (c.ts.tag(base) == .infer) return false;
+        const base_kind = c.ts.get(base);
+        if (base_kind == .infer and base_kind.infer.kind == .general) return false;
         if (try eq(&c.table, base, target)) return true;
     }
     return c.fault(e, .endless_deref, from, .err);

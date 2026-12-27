@@ -35,6 +35,7 @@ const Id = ssa.ValueId;
 const NONE = ssa.NONE;
 const heap = std.heap;
 const mem = std.mem;
+const math = std.math;
 
 const Use = struct {
     slot: Id,
@@ -53,16 +54,25 @@ const Use = struct {
         return a.slot == b.slot and a.offset == b.offset and a.width == b.width;
     }
 };
-/// `writes`: the callee may write there. `made`: the bytes in which it makes its result, so nobody reads what was
-/// there.
+/// `writes`: the callee may write there. `written`: known sub-range of the slot that may be written (`end == 0`: all).
+/// `made`: the bytes in which it makes its result, so nobody reads what was there.
 const Loan = struct {
     slot: Id,
     call: Id,
     writes: bool,
+    written: struct { first: u64 = 0, end: u64 = 0 } = .{},
     made: struct { first: u64 = 0, end: u64 = 0 } = .{},
 
     fn empties(loan: Loan, field: Field) bool {
         return loan.made.first <= field.offset and @as(u64, field.offset) + field.width <= loan.made.end;
+    }
+
+    fn writesField(loan: Loan, field: Field) bool {
+        if (!loan.writes) return false;
+        if (loan.written.end == 0) return true;
+        const f_start: u64 = field.offset;
+        const f_end: u64 = f_start + field.width;
+        return f_start < loan.written.end and loan.written.first < f_end;
     }
 };
 /// A field that gets a slot of its own. `read` is one of its loads. `slot` is the local or the input that it is in.
@@ -77,15 +87,52 @@ const Lent = struct {
     loans: std.ArrayListUnmanaged(Loan) = .empty,
     /// Slots of which somebody may keep the address, or that are used in a way that is not looked at here.
     kept: std.DynamicBitSetUnmanaged,
+    /// Canonical ValueId for each parameter index so duplicate `.param` instructions share one root identity.
+    param_root: [ssa.MAX_PARAMS]Id = @splat(NONE),
+    param_room: [ssa.MAX_PARAMS]?u64 = @splat(null),
+
+    fn indexParams(l: *Lent) void {
+        const entry_end = l.f.blocks.items[0].inst_end;
+        var count: [ssa.MAX_PARAMS]u32 = @splat(0);
+        for (l.f.insts.items(.op), l.f.insts.items(.aux), 0..) |op, aux, i| {
+            if (op != .param or aux >= ssa.MAX_PARAMS) continue;
+            const id: Id = @intCast(i);
+            count[aux] += 1;
+            // Prefer an entry-block parameter so the canonical root dominates every use and reload.
+            if (l.param_root[aux] == NONE or (l.param_root[aux] >= entry_end and i < entry_end)) {
+                l.param_root[aux] = id;
+            }
+            if (room(l.f, id)) |bytes| {
+                l.param_room[aux] = if (l.param_room[aux]) |old| @min(old, bytes) else bytes;
+            }
+        }
+        // Multiple parameters without an entry-block root lack a dominating canonical slot: decline promotion.
+        for (0..ssa.MAX_PARAMS) |aux| {
+            if (count[aux] > 1 and l.param_root[aux] != NONE and l.param_root[aux] >= entry_end) {
+                l.kept.set(l.param_root[aux]);
+            }
+        }
+    }
+
+    fn slotSize(l: *const Lent, root: Id) ?u64 {
+        const x = l.f.insts.get(root);
+        if (x.op == .param and x.aux < ssa.MAX_PARAMS) return l.param_room[x.aux];
+        return room(l.f, root);
+    }
 
     fn slotOf(l: *const Lent, v: Id) ?Place {
         const ops = l.f.insts.items(.op);
         switch (ops[v]) {
-            .stack_alloc, .param, .add, .gep, .copy, .reinterpret => {},
+            .stack_alloc, .param, .add, .sub, .gep, .copy, .reinterpret => {},
             else => return null,
         }
-        const place = Place.of(l.f, v, true);
-        return if (room(l.f, place.from) != null) place else null;
+        var place = Place.of(l.f, v, true);
+        if (ops[place.from] == .param) {
+            const aux = l.f.insts.items(.aux)[place.from];
+            if (aux >= ssa.MAX_PARAMS or l.param_root[aux] == NONE) return null;
+            place.from = l.param_root[aux];
+        }
+        return if (l.slotSize(place.from) != null) place else null;
     }
 
     /// The program reads it after this function.
@@ -104,7 +151,7 @@ const Lent = struct {
             if (width != 0) {
                 if (l.slotOf(base)) |place| {
                     const offset = place.at +% if (op.isStore()) f.insts.items(.aux)[i] else f.insts.items(.rhs)[i];
-                    const size = room(l.f, place.from).?;
+                    const size = l.slotSize(place.from).?;
                     if (place.known and offset <= size and width <= size - offset) {
                         try l.uses.append(l.a, .{
                             .slot = place.from,
@@ -121,21 +168,38 @@ const Lent = struct {
                 const place = l.slotOf(input.value) orelse continue;
                 if (width != 0 and k == 0) continue;
                 if (place.known and derived: {
-                    const onward = if (op == .add or op == .gep or op == .copy or op == .reinterpret)
+                    const onward = if (op == .add or op == .sub or op == .gep or op == .copy or op == .reinterpret)
                         l.slotOf(at)
                     else
                         null;
                     break :derived onward != null and onward.?.known and onward.?.from == place.from;
                 }) continue;
                 if (op == .call and l.borrows(at, k)) {
+                    const target = f.insts.items(.aux)[at];
+                    const does = l.callees[target];
                     var loan: Loan = .{
                         .slot = place.from,
                         .call = at,
                         .writes = !ssa.Attributes.takes(l.callees, .unwritten, f, at, k),
                     };
                     // Where the call may unwind, the way out of it could still look at what was there.
-                    if (k == 0 and !f.unwinds(at)) {
-                        loan.made = .{ .first = place.at, .end = place.at +| l.callees[f.insts.items(.aux)[at]].made };
+                    if (k == 0 and !f.unwinds(at) and place.known) {
+                        if (does.made != 0) {
+                            if (math.add(u64, place.at, does.made)) |made_end| {
+                                loan.made = .{ .first = place.at, .end = made_end };
+                            } else |_| {}
+                        }
+                        if (loan.writes and !f.insts.items(.ty)[at].isPair() and
+                            does.writes_only_arg0 and does.written_end > does.written_first)
+                        {
+                            // Translate callee offset using wrapping arithmetic; if the interval wraps u64,
+                            // discard the narrow range and reload all fields conservatively.
+                            const first = place.at +% does.written_first;
+                            const span: u64 = does.written_end - does.written_first;
+                            if (math.add(u64, first, span)) |end| {
+                                loan.written = .{ .first = first, .end = end };
+                            } else |_| {}
+                        }
                     }
                     try l.lend(loan);
                     continue;
@@ -152,6 +216,7 @@ const Lent = struct {
             k -= 1;
             if (l.loans.items[k].slot != loan.slot) continue;
             l.loans.items[k].writes = l.loans.items[k].writes or loan.writes;
+            l.loans.items[k].written = .{};
             l.loans.items[k].made = .{};
             return;
         }
@@ -192,6 +257,7 @@ pub fn run(a: Allocator, f: *ssa.Function, callees: ssa.CalleeFacts, scratch: Al
         mem.findScalar(ssa.Op, ops, .call) != null;
     if (f.param_noalias_mask == 0 and !locals) return false;
     var lent: Lent = .{ .f = f, .callees = callees, .a = scratch, .kept = try .initEmpty(scratch, ops.len) };
+    lent.indexParams();
     try lent.find();
     if (lent.uses.items.len == 0) return false;
     const often = try frequency.run(scratch, f, ssa.Attributes, callees, ssa.Attributes.rare);
@@ -308,8 +374,8 @@ fn rewrite(a: Allocator, scratch: Allocator, l: *Lent, fields: []Field, home: []
 /// The fields of what a call borrows, `out` to where it looks for them or `back` from there.
 fn copy(plan: *Plan, l: *const Lent, fields: []const Field, call: Id, way: enum { out, back }) !void {
     const from = std.sort.lowerBound(Loan, l.loans.items, call, struct {
-        fn order(at: Id, loan: Loan) std.math.Order {
-            return std.math.order(at, loan.call);
+        fn order(at: Id, loan: Loan) math.Order {
+            return math.order(at, loan.call);
         }
     }.order);
     for (l.loans.items[from..]) |loan| {
@@ -317,8 +383,10 @@ fn copy(plan: *Plan, l: *const Lent, fields: []const Field, call: Id, way: enum 
         // What an input points to always has the fields.
         if (if (way == .out) l.outlives(loan.slot) else !loan.writes) continue;
         for (fields) |field| {
-            if (field.slot != loan.slot or (way == .out and loan.empties(field))) continue;
-            if (way == .out) try move(plan, field, field.own, 0, field.slot, field.offset) else try fetch(plan, field);
+            if (field.slot != loan.slot) continue;
+            if (way == .out) {
+                if (!loan.empties(field)) try move(plan, field, field.own, 0, field.slot, field.offset);
+            } else if (loan.writesField(field)) try fetch(plan, field);
         }
     }
 }
@@ -561,5 +629,175 @@ test "a field behind an exclusive input is read once and again where a call may 
         );
         // The caller finds it where it was.
         try t.expectEqual(1, mem.countScalar(ssa.Op, ops, .store64));
+    }
+}
+
+test "lent skips reloading fields outside a callee's written arg0 byte range" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b = try ssa.SsaBuilder.init(a, "partial_loan", &.{.u64}, .u64);
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const body = try b.createBlock();
+    const rare = try b.createBlock();
+    const exit = try b.createBlock();
+    b.switchToBlock(entry);
+    const end = try b.param(0);
+    const state = try b.stackAlloc(16, 8);
+    try b.store64(state, try b.constU64(1), 0);
+    try b.store64(state, try b.constU64(0), 8);
+    try b.jump(head);
+    b.switchToBlock(head);
+    try b.branch(try b.cmp(.cmp_ult, try b.load64(state, 8), end), body, exit);
+    b.switchToBlock(body);
+    const k = try b.load64(state, 0);
+    const pos = try b.load64(state, 8);
+    try b.store64(state, try b.add(pos, k), 8);
+    try b.branch(try b.bitAnd(pos, try b.constU64(63)), head, rare);
+    b.switchToBlock(rare);
+    _ = try b.call(0, .void, &.{state});
+    try b.jump(head);
+    b.switchToBlock(exit);
+    try b.ret(try b.add(try b.load64(state, 0), try b.load64(state, 8)));
+    for (0..b.blocks.items.len) |idx| try b.sealBlock(@intCast(idx));
+    var f = try b.finish();
+    // Callee borrows arg0 and only writes bytes [8, 16), never [0, 8).
+    const facts = [_]ssa.Attributes{.{
+        .cold = true,
+        .lent = 1,
+        .writes_only_arg0 = true,
+        .written_first = 8,
+        .written_end = 16,
+    }};
+    try t.expect(try run(a, &f, &facts, a));
+    try ssa.validateFunc(a, &f, null);
+    try t.expect(try @import("sroa.zig").runSroa(a, &f));
+    try ssa.validateFunc(a, &f, null);
+    // Only field [8, 16) is reloaded after the call (1 load64 total, not 2!).
+    try t.expectEqual(1, mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+}
+
+test "lent handles wrapping negative displacement and duplicate param instructions soundly" {
+    const t = std.testing;
+    // 1. Negative displacement `sub(s, 8)` + callee writes [8, 16) => actually writes s + [0, 8), MUST reload!
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "neg_disp", &.{.u64}, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const rare = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const end = try b.param(0);
+        const s = try b.stackAlloc(16, 8);
+        try b.store64(s, try b.constU64(7), 0);
+        const shifted = try b.sub(s, try b.constU64(8));
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, end), body, exit);
+        b.switchToBlock(body);
+        const x = try b.load64(s, 0);
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.branch(x, head, rare);
+        b.switchToBlock(rare);
+        _ = try b.call(0, .void, &.{shifted});
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(try b.load64(s, 0));
+        for (0..b.blocks.items.len) |idx| try b.sealBlock(@intCast(idx));
+        var f = try b.finish();
+        const facts = [_]ssa.Attributes{.{
+            .cold = true,
+            .lent = 1,
+            .writes_only_arg0 = true,
+            .written_first = 8,
+            .written_end = 16,
+        }};
+        try t.expect(try run(a, &f, &facts, a));
+        try ssa.validateFunc(a, &f, null);
+        _ = try @import("sroa.zig").runSroa(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        // Field [0, 8) WAS written by `(s - 8) + [8, 16)`, so it MUST be reloaded after the call!
+        try t.expectEqual(1, mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+    }
+
+    // 2. Duplicate `.param 0` instructions (`p` read in loop, `q` passed to mutating callee): MUST reload `p`!
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "dup_param", &.{ .ptr, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const rare = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const p = try b.param(0);
+        const q = try b.param(0);
+        const borrow: u32 = @bitCast(ssa.Borrow{ .input = 0, .exclusive = true, .alignment = 8, .bytes = 8 });
+        b.insts.items(.rhs)[p] = borrow;
+        b.insts.items(.rhs)[q] = borrow;
+        const end = try b.param(1);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const i = try b.readVar(0, head);
+        try b.branch(try b.cmp(.cmp_ult, i, end), body, exit);
+        b.switchToBlock(body);
+        const x = try b.load64(p, 0);
+        try b.writeVar(0, body, try b.add(i, try b.constU64(1)));
+        try b.branch(x, head, rare);
+        b.switchToBlock(rare);
+        _ = try b.call(0, .void, &.{q});
+        try b.jump(head);
+        b.switchToBlock(exit);
+        try b.ret(try b.load64(p, 0));
+        for (0..b.blocks.items.len) |idx| try b.sealBlock(@intCast(idx));
+        var f = try b.finish();
+        f.param_noalias_mask = 1;
+        const facts = [_]ssa.Attributes{.{ .cold = true, .lent = 1 }};
+        try t.expect(try run(a, &f, &facts, a));
+        try ssa.validateFunc(a, &f, null);
+        _ = try @import("sroa.zig").runSroa(a, &f);
+        try ssa.validateFunc(a, &f, null);
+        // One initial load at entry + one reload after the call to `q` = 2 loads!
+        try t.expectEqual(2, mem.countScalar(ssa.Op, f.insts.items(.op), .load64));
+    }
+
+    // 3. Duplicate `.param 0` instructions in non-entry sibling branches: no dominating root, must decline cleanly!
+    {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var b = try ssa.SsaBuilder.init(a, "sibling_param", &.{ .ptr, .u64 }, .u64);
+        const entry = try b.createBlock();
+        const left = try b.createBlock();
+        const right = try b.createBlock();
+        b.switchToBlock(entry);
+        const cond = try b.param(1);
+        try b.branch(cond, left, right);
+        b.switchToBlock(left);
+        const p = try b.param(0);
+        const borrow: u32 = @bitCast(ssa.Borrow{ .input = 0, .exclusive = true, .alignment = 8, .bytes = 8 });
+        b.insts.items(.rhs)[p] = borrow;
+        try b.ret(try b.load64(p, 0));
+        b.switchToBlock(right);
+        const q = try b.param(0);
+        b.insts.items(.rhs)[q] = borrow;
+        const sum = try b.add(try b.load64(q, 0), try b.add(try b.load64(q, 0), try b.load64(q, 0)));
+        try b.ret(sum);
+        for (0..b.blocks.items.len) |idx| try b.sealBlock(@intCast(idx));
+        var f = try b.finish();
+        f.param_noalias_mask = 1;
+        try t.expect(!try run(a, &f, &.{}, a));
+        try ssa.validateFunc(a, &f, null);
     }
 }

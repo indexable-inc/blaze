@@ -2,16 +2,21 @@ const std = @import("std");
 const general = @import("../../fast/general.zig").general;
 const Allocator = std.mem.Allocator;
 const ssa = @import("../../ir/ssa/mod.zig");
+const frequency = ssa.frequency;
 const common = @import("../common.zig");
 const saved = @import("../native_store.zig");
 const tables = @import("../unwind_tables.zig");
 const work_pool = @import("../../fast/work_pool.zig");
+const decode = @import("regalloc_decode.zig");
 const x86 = @import("../x86_64.zig");
+const fn_layout = @import("../fn_layout.zig");
 const CodegenMode = x86.CodegenMode;
 const CodegenError = x86.CodegenError;
 const ArrayListUnmanaged = std.ArrayListUnmanaged;
+const heap = std.heap;
 const math = std.math;
 const mem = std.mem;
+const assert = std.debug.assert;
 
 pub const CompiledModule = struct {
     bytes: ArrayListUnmanaged(u8) = .empty,
@@ -71,6 +76,11 @@ pub const CompiledModule = struct {
 /// The bytes that the address of a thread-local takes, whatever the system: Windows needs all of them.
 /// The code there may change rcx and the flags, and leaves the address in rax.
 pub const thread_site = 26;
+const thread_lost: u32 = (1 << 0) | (1 << 1);
+
+pub fn fullCallerSaved(mode: CodegenMode) u32 {
+    return ssa.convention.of(if (mode == .native_windows) .win64 else .sysv).clobbers.gp;
+}
 
 const Bytes = ArrayListUnmanaged(u8);
 // The patch index counts output elements (bytes here, u32 words on Arm).
@@ -97,6 +107,8 @@ pub const FunctionCode = struct {
     landings: ArrayListUnmanaged(common.Landing) = .empty,
     frame: CodegenError!u32 = undefined,
     unwinding: ?tables.Frame = null,
+    is_leaf: bool = true,
+    clobber_mask: u32 = 0,
 
     pub const Saved = struct {
         bytes: []u8,
@@ -104,10 +116,14 @@ pub const FunctionCode = struct {
         landings: []common.Landing,
         frame: u32,
         unwinding: ?saved.Frame,
+        mask: u32,
 
         pub fn rebind(x: Saved, f: *const ssa.Function) bool {
             for (x.refs) |*ref| {
-                if (ref.* == .call and !ref.call.rebind(f)) return false;
+                const ok = switch (ref.*) {
+                    inline else => |*p| p.rebind(f),
+                };
+                if (!ok) return false;
             }
             return true;
         }
@@ -120,34 +136,78 @@ pub const FunctionCode = struct {
             .landings = r.landings.items,
             .frame = size,
             .unwinding = saved.Frame.of(&r.unwinding),
+            .mask = r.clobber_mask,
         };
     }
 
     pub fn restore(r: *FunctionCode, x: Saved) void {
+        const is_leaf = r.is_leaf;
         r.* = .{
             .bytes = .fromOwnedSlice(x.bytes),
             .refs = .fromOwnedSlice(x.refs),
             .landings = .fromOwnedSlice(x.landings),
             .frame = x.frame,
             .unwinding = if (x.unwinding) |u| u.unpack() else null,
+            .is_leaf = is_leaf,
+            .clobber_mask = x.mask,
         };
     }
+
+    fn summarize(r: *const FunctionCode, masks: []const u32, full_mask: u32) u32 {
+        // A return through a landing pad passed the unwinder, which keeps no volatile registers.
+        if (r.bytes.items.len == 0 or r.landings.items.len != 0) return full_mask;
+        for (r.refs.items) |ref| {
+            if (ref == .external) return full_mask;
+        }
+        var mask = decode.clobberMask(r.bytes.items, r.refs.items, full_mask);
+        for (r.refs.items) |ref| switch (ref) {
+            .call => |p| {
+                if (p.callee >= masks.len) return full_mask;
+                mask |= masks[p.callee];
+            },
+            .global => |p| if (p.target == .thread) {
+                mask |= thread_lost;
+            } else {
+                mask |= @as(u32, 1) << p.rd;
+            },
+            inline .function, .data => |p| mask |= @as(u32, 1) << p.rd,
+            .external => unreachable,
+        };
+        return mask & full_mask;
+    }
 };
+
+const CpuFeatures = @import("../../cpu_features.zig").CpuFeatures;
 
 const CompileFn = *const fn (
     Allocator,
     *const ssa.Function,
     CodegenMode,
+    CpuFeatures,
+    ?[]const u32,
     *FunctionCode,
     ?*@import("../../ir/explain.zig").Trace,
 ) CodegenError!u32;
 const Batch = struct {
     module: *const ssa.Module,
     mode: CodegenMode,
+    cpu: CpuFeatures,
+    full_abi: u32,
+    masks: ?[]const u32,
     results: []FunctionCode,
     order: []usize,
     lower: CompileFn,
     store: ?*saved.Store,
+
+    fn leaf(f: *const ssa.Function) bool {
+        for (f.insts.items(.op)) |op| if (op == .call or op == .call_indirect) return false;
+        return true;
+    }
+
+    /// What a callee loses is known now. Whether it is rare was known before.
+    fn learn(mask: *u32, result: *const FunctionCode) void {
+        mask.* = (mask.* & frequency.rare) | result.clobber_mask;
+    }
 
     fn heavier(m: *const ssa.Module, i: usize, j: usize) bool {
         return m.functions.items[i].insts.len > m.functions.items[j].insts.len;
@@ -158,13 +218,15 @@ const Batch = struct {
     }
 
     fn emit(self: *const Batch, a: Allocator, i: usize) void {
+        const f = &self.module.functions.items[i];
         const result = &self.results[i];
-        if (self.module.functions.items[i].absent()) {
+        result.clobber_mask = self.full_abi;
+        if (f.absent()) {
             result.frame = 0;
             return;
         }
         if (self.store) |store| {
-            const found = store.take(a, i, &self.module.functions.items[i], null, result) catch |err| {
+            const found = store.take(a, i, f, self.masks, result) catch |err| {
                 result.frame = err;
                 return;
             };
@@ -172,8 +234,10 @@ const Batch = struct {
         }
         result.frame = self.lower(
             a,
-            &self.module.functions.items[i],
+            f,
             self.mode,
+            self.cpu,
+            self.masks,
             result,
             @import("../../ir/explain.zig").Trace.get(self.module, i),
         );
@@ -181,10 +245,112 @@ const Batch = struct {
         if (result.landings.items.len != 0 and (self.module.personality == null or self.mode != .native)) {
             result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
         }
+        if (result.frame) |_| {
+            if (f.machine == null and f.convention == .system) {
+                if (self.masks) |masks| result.clobber_mask = result.summarize(masks, self.full_abi);
+            }
+        } else |_| {}
+    }
+
+    fn dispatch(self: *Batch, a: Allocator, team: ?*work_pool.WorkPool, jobs: []usize) void {
+        if (jobs.len == 0) return;
+        if (team) |pool| {
+            mem.sortUnstable(usize, jobs, self.module, heavier);
+            self.order = jobs;
+            pool.parallelForLpt(jobs.len, self, run);
+        } else {
+            for (jobs) |i| self.emit(a, i);
+        }
+    }
+
+    fn callers(
+        self: *Batch,
+        a: Allocator,
+        team: ?*work_pool.WorkPool,
+        order: []usize,
+        masks: []u32,
+    ) CodegenError!void {
+        assert(order.len == self.results.len);
+        assert(masks.len == self.results.len);
+        if (team != null) {
+            // Only publish leaf masks after workers join. Non-leaf targets
+            // retain the full ABI throughout the parallel caller pass.
+            var count: usize = 0;
+            for (self.results, 0..) |*result, i| {
+                if (result.is_leaf) {
+                    learn(&masks[i], result);
+                } else {
+                    assert(count < order.len);
+                    order[count] = i;
+                    count += 1;
+                }
+            }
+            self.dispatch(a, team, order[0..count]);
+            return;
+        }
+        // Small serial modules propagate transitive masks without pool barriers.
+        var scratch_arena = heap.ArenaAllocator.init(a);
+        defer scratch_arena.deinit();
+        const scratch = scratch_arena.allocator();
+        const Node = struct {
+            remaining: usize = 0,
+            callers: ArrayListUnmanaged(ssa.FnId) = .empty,
+        };
+        const nodes = try scratch.alloc(Node, order.len);
+        @memset(nodes, .{});
+        var non_leaves: usize = 0;
+        var end: usize = 0;
+        for (self.results, 0..) |*result, i| {
+            if (result.is_leaf) {
+                learn(&masks[i], result);
+                continue;
+            }
+            non_leaves += 1;
+            const f = &self.module.functions.items[i];
+            for (f.insts.items(.op), f.insts.items(.aux)) |op, target| {
+                if (op != .call or target >= nodes.len) continue;
+                if (self.results[target].is_leaf) continue;
+                try nodes[target].callers.append(scratch, @intCast(i));
+                nodes[i].remaining += 1;
+            }
+            if (nodes[i].remaining == 0) {
+                assert(end < order.len);
+                order[end] = i;
+                end += 1;
+            }
+        }
+        var start: usize = 0;
+        while (start < end) {
+            const jobs = order[start..end];
+            self.dispatch(a, null, jobs);
+            start = end;
+            for (jobs) |i| {
+                learn(&masks[i], &self.results[i]);
+                for (nodes[i].callers.items) |caller| {
+                    assert(nodes[caller].remaining > 0);
+                    nodes[caller].remaining -= 1;
+                    if (nodes[caller].remaining == 0) {
+                        assert(end < order.len);
+                        order[end] = caller;
+                        end += 1;
+                    }
+                }
+            }
+        }
+        // Remaining functions are recursive or transitively call a cycle.
+        // Their initial full masks are already the conservative fixed point.
+        for (nodes, 0..) |node, i| {
+            if (node.remaining == 0) continue;
+            assert(end < order.len);
+            order[end] = i;
+            end += 1;
+        }
+        assert(end == non_leaves);
+        self.dispatch(a, null, order[start..end]);
     }
 };
 
-/// Makes the references to what the module itself defines direct: `mov rax, [rip + slot]` becomes a `lea`, and
+/// Makes the references to what the module itself defines direct: `mov rd, [rip + slot]` becomes a `lea`, and
 /// `call [rip + slot]` a call with a prefix that means nothing to it.
 fn settle(out: *CompiledModule, a: Allocator, settled: common.Settled) CodegenError!void {
     var kept: usize = 0;
@@ -201,7 +367,7 @@ fn settle(out: *CompiledModule, a: Allocator, settled: common.Settled) CodegenEr
         const called = before[1] == 0xFF and before[2] == 0x15;
         if (called and place == .code) {
             before[1..3].* = .{ 0x67, 0xE8 };
-        } else if (!called and mem.eql(u8, before, "\x48\x8b\x05")) {
+        } else if (!called and (before[0] & 0xfb) == 0x48 and before[1] == 0x8b and (before[2] & 0xc7) == 0x05) {
             before[1] = 0x8D;
         } else return error.UnsupportedOp;
         switch (place) {
@@ -210,7 +376,7 @@ fn settle(out: *CompiledModule, a: Allocator, settled: common.Settled) CodegenEr
             .global => |at| try out.global_patches.append(a, .{
                 .word_idx = p.word_idx,
                 .target = .{ .global = at },
-                .rd = 0,
+                .rd = p.rd,
             }),
         }
     }
@@ -221,8 +387,43 @@ pub fn compile(
     a: Allocator,
     m: *const ssa.Module,
     mode: CodegenMode,
+    cpu: CpuFeatures,
     lower: CompileFn,
     store: ?*saved.Store,
+) CodegenError!CompiledModule {
+    return compileImpl(true, a, m, mode, cpu, lower, store, false);
+}
+
+pub fn compileWithLayout(
+    a: Allocator,
+    m: *const ssa.Module,
+    mode: CodegenMode,
+    cpu: CpuFeatures,
+    lower: CompileFn,
+    store: ?*saved.Store,
+    order_functions: bool,
+) CodegenError!CompiledModule {
+    return compileImpl(true, a, m, mode, cpu, lower, store, order_functions);
+}
+
+pub fn compileFullAbi(
+    a: Allocator,
+    m: *const ssa.Module,
+    mode: CodegenMode,
+    lower: CompileFn,
+) CodegenError!CompiledModule {
+    return compileImpl(false, a, m, mode, .{}, lower, null, false);
+}
+
+fn compileImpl(
+    comptime ipra: bool,
+    a: Allocator,
+    m: *const ssa.Module,
+    mode: CodegenMode,
+    cpu: CpuFeatures,
+    lower: CompileFn,
+    store: ?*saved.Store,
+    order_functions: bool,
 ) CodegenError!CompiledModule {
     var out: CompiledModule = .{};
     errdefer out.deinit(a);
@@ -237,7 +438,7 @@ pub fn compile(
     try out.fn_byte_offsets.ensureTotalCapacity(a, count);
     try out.fn_byte_lens.ensureTotalCapacity(a, count);
     try out.fn_frame_sizes.ensureTotalCapacity(a, count);
-    const parallel = count >= 8;
+    const parallel = count >= 16;
     const backing = if (parallel) general else a;
     const results = try a.alloc(FunctionCode, count);
     defer a.free(results);
@@ -247,42 +448,78 @@ pub fn compile(
         result.refs.deinit(backing);
         result.landings.deinit(backing);
     };
-    const order = try a.alloc(usize, if (parallel) count else 0);
+    const full_abi = fullCallerSaved(mode);
+    const masks = if (ipra and !mode.isSfi() and count != 0) try a.alloc(u32, count) else null;
+    defer if (masks) |table| a.free(table);
+    if (masks) |table| {
+        for (table, m.functions.items) |*mask, *f| {
+            mask.* = full_abi | if (f.attrs.cold or f.attrs.noreturn_) frequency.rare else 0;
+        }
+    }
+    const order = try a.alloc(usize, count);
     defer a.free(order);
-    const batch: Batch = .{
+    const lease = if (parallel) work_pool.acquireSharedPool() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.WorkerPoolUnavailable,
+    } else null;
+    defer if (lease) |owned| owned.release();
+    const team = if (lease) |owned| owned.pool else null;
+    var batch: Batch = .{
         .store = store,
         .module = m,
         .mode = mode,
+        .cpu = cpu,
+        .full_abi = full_abi,
+        .masks = masks,
         .results = results,
-        .order = order,
+        .order = &.{},
         .lower = lower,
     };
-    if (parallel) {
-        for (order, 0..) |*idx, i| idx.* = i;
-        mem.sortUnstable(usize, order, m, Batch.heavier);
-        const lease = work_pool.acquireSharedPool() catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.WorkerPoolUnavailable,
-        };
-        defer lease.release();
-        lease.pool.parallelForLpt(count, &batch, Batch.run);
-    } else for (0..count) |i| batch.emit(a, i);
+    var first: usize = 0;
+    for (m.functions.items, results, 0..) |*f, *r, i| {
+        if (masks != null) r.is_leaf = Batch.leaf(f);
+        if (masks == null or r.is_leaf) {
+            order[first] = i;
+            first += 1;
+        }
+    }
+    batch.dispatch(a, team, order[0..first]);
+    if (masks) |table| try batch.callers(a, team, order, table);
 
     // Worker completion order cannot change layout or error precedence.
-    var total: u32 = 0;
-    for (results, m.functions.items) |result, *f| {
+    for (results) |result| {
         out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
+        const len = math.cast(u32, result.bytes.items.len) orelse return error.BranchOutOfRange;
+        out.fn_byte_lens.appendAssumeCapacity(len);
+    }
+    var layout_arena = heap.ArenaAllocator.init(a);
+    defer layout_arena.deinit();
+    const layout_order = if (order_functions and !mode.isSfi() and count > 2)
+        try fn_layout.order(layout_arena.allocator(), m, out.fn_byte_lens.items)
+    else blk: {
+        const seq = try layout_arena.allocator().alloc(u32, count);
+        for (seq, 0..) |*slot, i| slot.* = @intCast(i);
+        break :blk seq;
+    };
+    out.fn_byte_offsets.items.len = count;
+    var total: u32 = 0;
+    for (layout_order) |id| {
+        const result = results[id];
+        const f = &m.functions.items[id];
         if (f.machine) |x| {
             total = math.cast(u32, mem.alignForward(u64, total, x.alignment)) orelse return error.BranchOutOfRange;
+        } else if (!mode.isSfi() and result.bytes.items.len != 0) {
+            total = math.cast(u32, mem.alignForward(u64, total, 16)) orelse return error.BranchOutOfRange;
         }
-        out.fn_byte_offsets.appendAssumeCapacity(total);
-        const len = math.cast(u32, result.bytes.items.len) orelse return error.BranchOutOfRange;
-        total = math.add(u32, total, len) catch return error.BranchOutOfRange;
-        out.fn_byte_lens.appendAssumeCapacity(len);
+        out.fn_byte_offsets.items[id] = total;
+        total = math.add(u32, total, out.fn_byte_lens.items[id]) catch return error.BranchOutOfRange;
     }
     if (store) |s| try s.capture(results);
     try out.bytes.ensureTotalCapacity(a, total);
-    for (results, out.fn_byte_offsets.items, m.functions.items) |result, base, f| {
+    for (layout_order) |id| {
+        const result = results[id];
+        const base = out.fn_byte_offsets.items[id];
+        const f = m.functions.items[id];
         if (f.machine) |machine| {
             for (machine.fields) |field| {
                 var p = field;
@@ -370,12 +607,14 @@ pub fn compile(
             if (id >= count) return error.UnsupportedOp;
             var list: std.ArrayList(tables.Function) = try .initCapacity(a, count);
             defer list.deinit(a);
-            for (results, out.fn_byte_offsets.items, out.fn_byte_lens.items) |*r, start, len| {
+            for (layout_order) |fn_id| {
+                const start = out.fn_byte_offsets.items[fn_id];
+                const len = out.fn_byte_lens.items[fn_id];
                 if (len != 0) list.appendAssumeCapacity(.{
                     .start = start,
                     .end = start + len,
-                    .frame = if (r.unwinding) |*frame| frame else null,
-                    .landings = r.landings.items,
+                    .frame = if (results[fn_id].unwinding) |*frame| frame else null,
+                    .landings = results[fn_id].landings.items,
                 });
             }
             const functions = list.items;
@@ -387,4 +626,92 @@ pub fn compile(
         }
     }
     return out;
+}
+
+test "x86 native store callers survive private leaf edits and invalidate on clobber changes" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const Case = struct { sum: bool = false, value: u64 = 42, hits: usize };
+    // Serial (2 functions): private constant edit reuses caller; clobber expansion invalidates caller.
+    for ([_]Case{
+        .{ .value = 42, .hits = 0 },
+        .{ .value = 42, .hits = 2 },
+        .{ .value = 99, .hits = 1 },
+        .{ .sum = true, .hits = 0 },
+        .{ .sum = true, .hits = 2 },
+    }) |case| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: ssa.Module = .{};
+        var leaf = try ssa.SsaBuilder.init(a, "dep", &.{ .u64, .u64 }, .u64);
+        defer leaf.deinit();
+        leaf.switchToBlock(try leaf.createBlock());
+        const x = try leaf.param(0);
+        const y = try leaf.param(1);
+        try leaf.ret(if (case.sum)
+            try leaf.sub(try leaf.add(x, y), try leaf.mul(x, y))
+        else
+            try leaf.constU64(case.value));
+        const dep = try m.addFunction(a, try leaf.finish());
+        var caller = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+        defer caller.deinit();
+        caller.switchToBlock(try caller.createBlock());
+        const live = try caller.param(0);
+        const res = try caller.call(dep, .u64, &.{ live, try caller.constU64(7) });
+        try caller.ret(try caller.add(res, live));
+        _ = try m.addFunction(a, try caller.finish());
+
+        var cache = try saved.Store.open(a, t.io, root, .{ .name = "x86-ipra-serial" }, .x86_64_linux, .{}, &m);
+        const expected = try x86.compileModule(a, &m, .native);
+        const actual = try x86.compileStored(a, &m, .native, .{}, &cache);
+        try t.expectEqual(case.hits, cache.pack.hits);
+        try t.expectEqualSlices(u8, expected.bytes.items, actual.bytes.items);
+        try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
+    }
+    // Parallel (17 functions >= 16): tracks register clobbers and unwind tables across store reuse.
+    for ([_]Case{
+        .{ .hits = 0 },
+        .{ .hits = 17 },
+        .{ .sum = true, .hits = 0 },
+        .{ .sum = true, .hits = 17 },
+    }) |case| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var m: ssa.Module = .{ .personality = 16 };
+        for (0..16) |i| {
+            var b = try ssa.SsaBuilder.init(a, "client", &.{.u64}, .u64);
+            defer b.deinit();
+            b.switchToBlock(try b.createBlock());
+            const live = try b.param(0);
+            const first = try b.call(16, .u64, &.{ live, try b.constU64(i) });
+            const second = try b.call(16, .u64, &.{ first, live });
+            try b.ret(try b.add(second, live));
+            _ = try m.addFunction(a, try b.finish());
+        }
+        var leaf = try ssa.SsaBuilder.init(a, "dep", &.{ .u64, .u64 }, .u64);
+        defer leaf.deinit();
+        leaf.switchToBlock(try leaf.createBlock());
+        const x = try leaf.param(0);
+        const y = try leaf.param(1);
+        try leaf.ret(if (case.sum)
+            try leaf.sub(try leaf.add(x, y), try leaf.mul(x, y))
+        else
+            try leaf.constU64(42));
+        _ = try m.addFunction(a, try leaf.finish());
+
+        var cache = try saved.Store.open(a, t.io, root, .{ .name = "x86-ipra-parallel" }, .x86_64_linux, .{}, &m);
+        const expected = try x86.compileModule(a, &m, .native);
+        const actual = try x86.compileStored(a, &m, .native, .{}, &cache);
+        try t.expectEqual(case.hits, cache.pack.hits);
+        try t.expectEqualSlices(u8, expected.bytes.items, actual.bytes.items);
+        try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
+        try t.expectEqualSlices(u32, expected.fn_byte_offsets.items, actual.fn_byte_offsets.items);
+        try t.expectEqualDeep(expected.unwind, actual.unwind);
+        for (actual.unwind.entries, 0..) |entry, i| try t.expectEqual(i != 16, entry.at != null);
+    }
 }

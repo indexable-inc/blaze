@@ -68,7 +68,7 @@ pub fn add(h: anytype, x: anytype) void {
 
 const Instructions = @FieldType(ssa.Function, "insts");
 
-/// Only the native store rebinds direct calls by instruction on read.
+/// Only the native store rebinds module references by instruction site on read.
 pub fn nativeBody(h: anytype, f: ssa.Function) void {
     inline for (comptime meta.fieldNames(ssa.Function)) |name| {
         if (comptime mem.eql(u8, name, "name")) continue;
@@ -87,11 +87,22 @@ fn instructions(h: anytype, x: Instructions, comptime relocate: bool) void {
             const aux = columns.items(.aux);
             var start: usize = 0;
             for (columns.items(.op), 0..) |op, i| {
-                if (op != .call) continue;
+                if (op != .call and op != .fn_ptr) continue;
                 h.update(mem.sliceAsBytes(aux[start..i]));
                 start = i + 1;
             }
             h.update(mem.sliceAsBytes(aux[start..]));
+            continue;
+        }
+        if (comptime relocate and field == .lhs) {
+            const lhs = columns.items(.lhs);
+            var start: usize = 0;
+            for (columns.items(.op), 0..) |op, i| {
+                if (op != .str_ptr and op != .global_addr and op != .extern_addr and op != .thread_addr) continue;
+                h.update(mem.sliceAsBytes(lhs[start..i]));
+                start = i + 1;
+            }
+            h.update(mem.sliceAsBytes(lhs[start..]));
             continue;
         }
         const T = @FieldType(ssa.Inst, @tagName(field));

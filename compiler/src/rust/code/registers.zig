@@ -25,8 +25,10 @@ pub const Machine = struct {
     ts: ty.Types,
     /// Null for a dry run, which finds out whether every step has an instruction and emits none.
     b: ?*ssa.SsaBuilder,
-    /// Whether the target shifts each lane by a number of its own. SSE2 does not.
+    /// Whether the target has vector shifts.
     shifts: bool,
+    /// Whether the target has even-lane narrowing (`veven_*`).
+    narrowing: bool = true,
 
     pub const V = struct {
         id: ssa.ValueId,
@@ -262,7 +264,7 @@ pub const Machine = struct {
 
     /// Integer lanes as lanes of half the width: those of `x`, then those of `y`.
     pub fn narrow(m: Machine, x: V, y: V) !V {
-        if (!m.shifts or x.lane.kind != .signed and x.lane.kind != .unsigned) return error.NoVectorForm;
+        if (!m.narrowing or x.lane.kind != .signed and x.lane.kind != .unsigned) return error.NoVectorForm;
         const op = try sized(x.lane.width / 2, .{ .veven_u8x16, .veven_u16x8, .veven_u32x4, null });
         return m.of(try m.emit(op, x.id, y.id), try recipes.integer(x.lane.width / 2, x.lane.kind == .signed));
     }
