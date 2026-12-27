@@ -461,6 +461,41 @@ test "rust.sig names anonymous type and const arguments and identifies the decla
         try t.expect(mem.find(u8, out.written(), part) != null);
 }
 
+test "rust.sig leaves out the size that every trait asks for" {
+    try packageGoldens("blaze-2027",
+        \\#[lang="pointee_sized"] trait PointeeSized {}
+        \\#[lang="meta_sized"] trait MetaSized: PointeeSized {}
+        \\#[lang="sized"] trait Sized: MetaSized {}
+        \\trait Plain { type Item; }
+        \\trait Above: Plain {}
+        \\fn each<I: Plain>(x: &I::Item) {}
+        \\fn wide<I: Plain + ?Sized>(x: &I::Item) {}
+    , "", &.{
+        .{ .path = "Plain", .expected =
+        \\src/lib.rs:4
+        \\rust   pub trait Plain
+        \\
+        },
+        .{ .path = "Above", .expected =
+        \\src/lib.rs:5
+        \\rust   pub trait Above where Self: Plain
+        \\
+        },
+        .{ .path = "each", .expected =
+        \\src/lib.rs:6
+        \\blaze  fn each<I: Plain>(x: &I::Item) / {}
+        \\rust   pub fn each<'a, I>(x: &'a <I as Plain>::Item) where I: Plain, I: Sized
+        \\
+        },
+        .{ .path = "wide", .expected =
+        \\src/lib.rs:7
+        \\blaze  fn wide<I: Plain + ?Sized>(x: &I::Item) / {}
+        \\rust   pub fn wide<'a, I>(x: &'a <I as Plain>::Item) where I: Plain, I: MetaSized
+        \\
+        },
+    });
+}
+
 test "rust.sig marks specialization on the written callback but leaves pointers alone" {
     try packageGoldens("blaze-2027",
         \\#[lang="sized"] trait Sized {}

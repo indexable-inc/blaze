@@ -398,8 +398,15 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             for (c.ts.items(args)) |x| try c.type_(x.term());
             c.conditional = tr.constness != .not;
             c.owes = false;
-            for (try q.predicates(tr.def)) |p| try c.whole(try fold.substEraseFree(c.ts, p, args));
-            if (c.owes) try c.lasting(c.owner, try q.predicates(tr.def), tr.args, null);
+            const written = try q.predicates(tr.def);
+            for (written) |p| try c.whole(try fold.substEraseFree(c.ts, p, args));
+            // What nobody wrote, such as the default size of `Self`.
+            for (try q.superPredicates(tr.def)) |p| {
+                if (std.mem.findScalar(Term, written, p) == null) {
+                    try c.whole(try fold.substEraseFree(c.ts, p, args));
+                }
+            }
+            if (c.owes) try c.lasting(c.owner, written, tr.args, null);
             c.conditional = false;
             // `trait T where Self: U` is a supertrait too, and `predicates` has it already.
             for ((try q.trait(tr.def)).items) |decl| {

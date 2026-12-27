@@ -42,6 +42,23 @@ const Set = struct {
         if (said == .relaxed) if (q.lang(.meta_sized)) |meta| try s.positive(q, subject, meta);
     }
 
+    /// What a trait or an alias asks of `Self`, with the clauses of `which`.
+    fn above(s: *Set, q: anytype, d: Def, which: Clauses) Error!void {
+        const sub = try lower.selfType(q, d);
+        try s.bounds(q, d, .{}, sub, try traitBounds(q, d));
+        // The default of a trait is above it and no clause of its header.
+        if (which == .of_self or q.kind(d) == .trait_alias) try s.measured(q, d, sub);
+        try s.clauses(q, d, which);
+    }
+
+    /// A trait or an alias whose bounds say nothing about the size of `Self`, which is `sub`, asks for one that is
+    /// known at runtime. An auto trait asks for none: it can be implemented for a type without any.
+    fn measured(s: *Set, q: anytype, d: Def, sub: Term) Error!void {
+        const meta = q.lang(.meta_sized) orelse return;
+        if (s.sizedness.contains(sub) or d == meta or d == q.lang(.pointee_sized)) return;
+        if (!(try q.trait(d)).flags.auto) try s.positive(q, sub, meta);
+    }
+
     fn bounds(s: *Set, q: anytype, d: Def, base: Context, subject: Term, list: tree.List) Error!void {
         for (q.source(d).tree.list(list)) |n| try s.bound(q, d, base, subject, n);
     }
@@ -404,11 +421,10 @@ pub fn declared(q: anytype, d: Def) Error![]const ty.Pred {
             else => return q.fail(d, "generic parameter node"),
         }
     }
-    if (q.kind(d) == .trait or q.kind(d) == .trait_alias) {
-        const sub = try lower.selfType(q, d);
-        try s.bounds(q, d, .{}, sub, try traitBounds(q, d));
+    switch (q.kind(d)) {
+        .trait, .trait_alias => try s.above(q, d, .all),
+        else => try s.clauses(q, d, .all),
     }
-    try s.clauses(q, d, .all);
     for (g.own) |p| if (p.sort == .ty and p.def != d) try s.sized(q, d, try q.param(p.def));
     return s.preds.items;
 }
@@ -462,12 +478,7 @@ pub fn traitBounds(q: anytype, d: Def) Error!tree.List {
 pub fn superPredicates(q: anytype, d: Def) Error![]const ty.Pred {
     if (q.kind(d) == .trait_alias) return q.predicates(d);
     var s: Set = .{};
-    const sub = try lower.selfType(q, d);
-    try s.bounds(q, d, .{}, sub, try traitBounds(q, d));
-    try s.clauses(q, d, .of_self);
-    if (!s.sizedness.contains(sub) and d != q.lang(.pointee_sized) and d != q.lang(.meta_sized)) {
-        if (q.lang(.meta_sized)) |meta| try s.positive(q, sub, meta);
-    }
+    try s.above(q, d, .of_self);
     return s.preds.items;
 }
 
