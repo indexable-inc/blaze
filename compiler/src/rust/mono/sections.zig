@@ -159,10 +159,18 @@ const Bound = struct {
                 if (!mem.startsWith(u8, symbol, prefix)) continue;
                 const rest = symbol[prefix.len..];
                 const at = mem.findScalar(u8, rest, '$') orelse return null;
-                return .{ .segment = rest[0..at], .name = rest[at + 1 ..], .end = end == 1 };
+                const segment = rest[0..at];
+                const name = rest[at + 1 ..];
+                if (segment.len == 0 or segment.len > 16 or name.len == 0 or name.len > 16) return null;
+                return .{ .segment = segment, .name = name, .end = end == 1 };
             },
-            .linux => for ([_]S{ "__start_", "__stop_" }, 0..) |prefix, end| {
-                if (mem.startsWith(u8, symbol, prefix)) return .{ .name = symbol[prefix.len..], .end = end == 1 };
+            .linux => {
+                const name = mem.cutPrefix(u8, symbol, "\x01") orelse symbol;
+                for ([_]S{ "__start_", "__stop_" }, 0..) |prefix, end| {
+                    if (mem.startsWith(u8, name, prefix) and name.len > prefix.len) {
+                        return .{ .name = name[prefix.len..], .end = end == 1 };
+                    }
+                }
             },
             .windows => {},
         }
@@ -563,6 +571,12 @@ test "rust.mono sections are read as each system's linker reads them" {
         try t.expectEqual(case.order.number, order.number);
         try t.expectEqualStrings(case.order.text, order.text);
     }
+    try t.expectEqual(null, Bound.parse(.macos, "\x01section$start$__DATA$"));
+    try t.expectEqual(null, Bound.parse(.macos, "\x01section$start$$__list"));
+    try t.expectEqual(null, Bound.parse(.macos, "\x01section$start$__DATA$a_name_with_17_ch"));
+    try t.expectEqual(null, Bound.parse(.linux, "\x01__start_"));
+    try t.expectEqualStrings("items", Bound.parse(.linux, "\x01__start_items").?.name);
+    try t.expectEqualStrings("__list", Bound.parse(.macos, "\x01section$start$__DATA$__list").?.name);
 }
 
 test "rust.mono text puts data only in sections whose flags its statics have too" {

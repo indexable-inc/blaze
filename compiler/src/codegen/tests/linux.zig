@@ -546,3 +546,62 @@ test "Linux images name a library of the system only when they use it, and the v
         }
     }
 }
+
+test "Linux images strip the literal symbol prefix and preserve exact names" {
+    const a = testing.allocator;
+    const code: [16]u8 = @splat(0);
+    for (enums.values(elf64.Machine)) |machine| {
+        const bytes = try elf64.emitLinkedElf(a, machine, .{
+            .code = &code,
+            .extern_syms = &.{ "\x01foo", "\x01_bar", "\x01sin", "\x01pow" },
+        });
+        defer a.free(bytes);
+        const r = try Reader.init(bytes);
+        try r.check(machine);
+        const strings = (try r.section(".dynstr")).?.addr;
+        const symbols = (try r.section(".dynsym")).?.addr;
+        const dynamic = (try r.section(".dynamic")).?;
+        for ([_][]const u8{ "libc.so.6", "libm.so.6" }, 0..) |lib, i| {
+            try testing.expectEqual(elf.DT_NEEDED, try r.word(dynamic.addr + 16 * i));
+            try testing.expectEqualStrings(
+                lib,
+                mem.sliceTo(try r.data(strings + try r.word(dynamic.addr + 16 * i + 8)), 0),
+            );
+        }
+        for ([_][]const u8{ "foo", "_bar", "sin", "pow", "__libc_start_main" }, 0..) |name, i| {
+            const sym_off: u32 = @truncate(try r.word(symbols + 24 * (i + 1)));
+            try testing.expectEqualStrings(name, mem.sliceTo(try r.data(strings + sym_off), 0));
+        }
+        const need = (try r.section(".gnu.version_r")).?;
+        const file = try r.data(need.addr);
+        const version = file[mem.readInt(u32, file[8..12], .little)..];
+        try testing.expectEqualStrings(
+            "GLIBC_2.29",
+            mem.sliceTo(try r.data(strings + mem.readInt(u32, version[8..12], .little)), 0),
+        );
+        for ([_][]const u8{ "\x01", "\x01?", "lib!\x01", "\x01a\x01b", "\x01a\nb" }) |bad| {
+            try testing.expectError(
+                error.InvalidSymbol,
+                elf64.emitLinkedElf(a, machine, .{ .code = &code, .extern_syms = &.{bad} }),
+            );
+        }
+    }
+    // Exported/local function symbols in `.symtab` strip leading `\x01`.
+    var compiled: x86_64.CompiledModule = .{};
+    defer compiled.deinit(a);
+    try compiled.bytes.appendSlice(a, &.{ 0xc3, 0xc3 });
+    compiled.code_len = 2;
+    try compiled.fn_byte_offsets.appendSlice(a, &.{ 0, 1 });
+    compiled.names = &.{ "\x01raw_fn", "plain_fn" };
+    const exe = try elf64.emitExecutable(a, .{ .x86_64 = &compiled }, 0);
+    defer a.free(exe);
+    const r = try Reader.init(exe);
+    const symtab = (try r.section(".symtab")).?;
+    const strtab = (try r.section(".strtab")).?;
+    const syms = exe[symtab.offset..][0..symtab.size];
+    const strs = exe[strtab.offset..][0..strtab.size];
+    for ([_][]const u8{ "raw_fn", "plain_fn" }, 1..) |want, i| {
+        const off = mem.readInt(u32, syms[i * 24 ..][0..4], .little);
+        try testing.expectEqualStrings(want, mem.sliceTo(strs[off..], 0));
+    }
+}

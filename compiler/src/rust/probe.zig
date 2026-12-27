@@ -436,7 +436,8 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
             for (root.rows.items(.kind), 0..) |kind, i| {
                 const d = try ids.Def.init(root.options.id, @intCast(i));
                 if (kind != .fn_ and kind != .static or q.kind(q.parent(d) orelse continue) != .foreign_mod) continue;
-                const name = q.text(q.fact(d, .shell).metadata.items[d.index].link_name orelse q.name(d));
+                const raw = q.text(q.fact(d, .shell).metadata.items[d.index].link_name orelse q.name(d));
+                const name = std.mem.cutPrefix(u8, raw, "\x01") orelse raw;
                 const known = for (opts.linked.items) |l| {
                     if (l.has(name)) |is| break is;
                 } else null;

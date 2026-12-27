@@ -67,6 +67,9 @@ pub const Options = struct {
     reads: []const S,
     env: []const Env,
     probes: ?probes.Records,
+    /// Maximum concurrent tool requests handled simultaneously. Null reads `NUM_JOBS` from `env`
+    /// (clamped to `1..Broker.max_concurrent_limit`), defaulting to `Broker.max_concurrent_limit`.
+    max_concurrent: ?u32 = null,
 };
 
 pub const Broker = struct {
@@ -77,8 +80,19 @@ pub const Broker = struct {
     target: S,
     ask: Dir,
     answer: Dir,
+    max_concurrent: u32,
     done: std.atomic.Value(bool) = .init(false),
     task: ?Io.Future(void) = null,
+    lock: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    stopping: bool = false,
+    active: u32 = 0,
+    peak_active: u32 = 0,
+    spawned_workers: u32 = 0,
+    workers: [max_concurrent_limit]?Io.Future(void) = @splat(null),
+    queue: ArrayList(S) = .empty,
+    in_flight: std.StringHashMapUnmanaged(void) = .empty,
+    temp_seq: std.atomic.Value(u64) = .init(0),
     failed: ?anyerror = null,
     why: S = "",
     /// Commands of the C toolchain so far.
@@ -97,15 +111,16 @@ pub const Broker = struct {
     /// compiler may then read them and the system's headers. The script itself never reads them.
     headers: bool = false,
     includes: ArrayList(S) = .empty,
-    /// One for a request, one for what outlives it. The runner's own allocator belongs to another thread.
+    /// Holds state that outlives individual requests. Guarded by `lock` while workers run.
     kept: heap.ArenaAllocator,
-    arena: heap.ArenaAllocator,
     tool_limits: host.Limits = host.Limits.tool,
 
+    pub const max_concurrent_limit: u32 = 8;
     const suffix = ".json";
     const max_request_bytes: usize = 4 << 20;
 
     comptime {
+        debug.assert(max_concurrent_limit > 0);
         const max_stdin_encoded = base64.standard.Encoder.calcSize(native_tool.stdin_limit_bytes);
         debug.assert(max_stdin_encoded + (1 << 20) <= max_request_bytes);
     }
@@ -115,6 +130,9 @@ pub const Broker = struct {
         // One that is left belongs to a run that was stopped.
         try Dir.cwd().deleteTree(io, dir);
         for ([_]S{ "ask", "answer", "cache" }) |name| try Dir.cwd().createDirPath(io, try join(a, &.{ dir, name }));
+        const max_concurrent = resolveMaxConcurrent(o);
+        debug.assert(max_concurrent >= 1);
+        debug.assert(max_concurrent <= max_concurrent_limit);
         return .{
             .io = io,
             .o = o,
@@ -123,10 +141,23 @@ pub const Broker = struct {
             .target = try variable(o.env, "TARGET"),
             .ask = try Dir.cwd().openDir(io, try join(a, &.{ dir, "ask" }), .{ .iterate = true }),
             .answer = try Dir.cwd().openDir(io, try join(a, &.{ dir, "answer" }), .{}),
+            .max_concurrent = max_concurrent,
             .kept = .init(heap.smp_allocator),
             .log = .init(heap.smp_allocator),
-            .arena = .init(heap.smp_allocator),
         };
+    }
+
+    fn resolveMaxConcurrent(o: Options) u32 {
+        const raw: u32 = o.max_concurrent orelse blk: {
+            for (o.env) |v| {
+                if (mem.eql(u8, v.name, "NUM_JOBS")) {
+                    const parsed = fmt.parseInt(u32, v.value, 10) catch break :blk max_concurrent_limit;
+                    break :blk if (parsed == 0) 1 else parsed;
+                }
+            }
+            break :blk max_concurrent_limit;
+        };
+        return std.math.clamp(raw, 1, max_concurrent_limit);
     }
 
     fn variable(env: []const Env, name: S) !S {
@@ -139,13 +170,17 @@ pub const Broker = struct {
         b.ask.close(b.io);
         b.answer.close(b.io);
         Dir.cwd().deleteTree(b.io, b.dir) catch |err| debug.print("{s}: {t}\n", .{ b.dir, err });
-        b.arena.deinit();
+        var it = b.in_flight.keyIterator();
+        while (it.next()) |key| heap.smp_allocator.free(key.*);
+        b.in_flight.deinit(heap.smp_allocator);
+        b.queue.deinit(heap.smp_allocator);
         b.kept.deinit();
         b.log.deinit();
     }
 
     /// `text`: what the script said. A configure script asks a hundred things, and a refusal has room for the last.
     pub fn keepLog(b: *Broker, a: A, text: []const S) !void {
+        debug.assert(b.active == 0);
         for (text) |part| try b.log.writer.writeAll(part);
         try Dir.cwd().writeFile(b.io, .{
             .sub_path = try mem.concat(a, u8, &.{ b.o.out, ".log" }),
@@ -154,60 +189,265 @@ pub const Broker = struct {
     }
 
     pub fn start(b: *Broker) !void {
+        debug.assert(b.task == null);
+        debug.assert(b.max_concurrent >= 1);
         b.task = try b.io.concurrent(serve, .{b});
     }
 
-    /// Returns once no tool runs.
+    /// Returns once no tool runs, with collected metadata canonically ordered.
     pub fn finish(b: *Broker) void {
+        b.lock.lockUncancelable(b.io);
         b.done.store(true, .release);
+        b.cond.broadcast(b.io);
+        b.lock.unlock(b.io);
         if (b.task) |*task| task.await(b.io);
         b.task = null;
+        debug.assert(b.active == 0);
+        debug.assert(b.spawned_workers == 0);
+        b.sortResults();
     }
 
     fn serve(b: *Broker) void {
+        defer b.stopWorkers();
+        var scan_arena = heap.ArenaAllocator.init(heap.smp_allocator);
+        defer scan_arena.deinit();
+        // Terminates when `finish()` sets `b.done` or scanning `ask/` fails.
         while (!b.done.load(.acquire)) {
-            const found = b.next() catch |err| {
+            const dispatched = b.dispatch(&scan_arena) catch |err| {
                 b.fail(err, "requests");
+                b.stopWorkers();
                 // Else the script's clock stands still until the last limit.
                 b.ask.deleteTree(b.io, ".") catch {};
                 return;
             };
+            if (dispatched) continue;
+            if (b.waitIfSaturated()) continue;
             // Without an answer the script waits, and its supervisor would too.
-            if (!found) Io.sleep(b.io, .fromMilliseconds(1), .awake) catch return;
+            Io.sleep(b.io, .fromMilliseconds(1), .awake) catch return;
         }
     }
 
-    fn fail(b: *Broker, err: anyerror, why: S) void {
-        if (b.failed != null) return;
-        b.failed = err;
-        b.why = b.kept.allocator().dupe(u8, why[0..@min(why.len, 4096)]) catch "";
+    fn stopWorkers(b: *Broker) void {
+        b.lock.lockUncancelable(b.io);
+        b.stopping = true;
+        b.cond.broadcast(b.io);
+        b.lock.unlock(b.io);
+        for (b.workers[0..b.spawned_workers]) |*slot| {
+            if (slot.*) |*worker_task| {
+                worker_task.await(b.io);
+                slot.* = null;
+            }
+        }
+        b.spawned_workers = 0;
     }
 
-    fn next(b: *Broker) !bool {
-        _ = b.arena.reset(.retain_capacity);
-        const a = b.arena.allocator();
+    fn waitIfSaturated(b: *Broker) bool {
+        b.lock.lockUncancelable(b.io);
+        defer b.lock.unlock(b.io);
+        if (b.active < b.max_concurrent) return false;
+        // Terminates when a worker decrements `b.active` or `finish()` sets `b.done`.
+        while (b.active >= b.max_concurrent and !b.done.load(.acquire)) {
+            b.cond.waitUncancelable(b.io, &b.lock);
+        }
+        return true;
+    }
+
+    fn dispatch(b: *Broker, scan_arena: *heap.ArenaAllocator) !bool {
+        _ = scan_arena.reset(.retain_capacity);
+        const a = scan_arena.allocator();
+        const capacity: u32 = blk: {
+            b.lock.lockUncancelable(b.io);
+            defer b.lock.unlock(b.io);
+            if (b.active >= b.max_concurrent) return false;
+            break :blk b.max_concurrent - b.active;
+        };
+        debug.assert(capacity > 0);
+        debug.assert(capacity <= b.max_concurrent);
+        var found: ArrayList(S) = .empty;
         var it = b.ask.iterate();
         while (try it.next(b.io)) |entry| {
             if (!mem.endsWith(u8, entry.name, suffix)) continue;
-            const file = try a.dupe(u8, entry.name);
-            const name = file[0 .. file.len - suffix.len];
-            var why: S = file;
-            const status: S = if (b.answered(a, file, name, &why)) |code| code else |err| blk: {
-                b.fail(err, why);
-                break :blk "1";
+            const claimed = blk: {
+                b.lock.lockUncancelable(b.io);
+                defer b.lock.unlock(b.io);
+                break :blk b.in_flight.contains(entry.name);
             };
-            try b.write(a, name, ".status", status);
-            // The script's clock runs again from here.
-            try b.ask.deleteFile(b.io, file);
-            return true;
+            if (claimed) continue;
+            // Re-check existence without following symlinks after `!in_flight`: a buffered directory entry may belong
+            // to a request that finished, deleted its `.json` file, and left `in_flight` before this scan reached it.
+            _ = b.ask.statFile(b.io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            try found.append(a, try a.dupe(u8, entry.name));
         }
-        return false;
+        if (found.items.len == 0) return false;
+        // Sort discovered request filenames so batch dispatch order never depends on filesystem readdir order.
+        mem.sort(S, found.items, {}, lessString);
+        const take = @min(found.items.len, @as(usize, capacity));
+        for (found.items[0..take]) |entry_name| try b.enqueueOrRun(entry_name);
+        return true;
+    }
+
+    fn enqueueOrRun(b: *Broker, entry_name: S) !void {
+        debug.assert(mem.endsWith(u8, entry_name, suffix));
+        const owned = try heap.smp_allocator.dupe(u8, entry_name);
+        errdefer heap.smp_allocator.free(owned);
+        var need_worker = false;
+        {
+            b.lock.lockUncancelable(b.io);
+            defer b.lock.unlock(b.io);
+            debug.assert(!b.in_flight.contains(owned));
+            try b.in_flight.put(heap.smp_allocator, owned, {});
+            errdefer _ = b.in_flight.remove(owned);
+            try b.queue.append(heap.smp_allocator, owned);
+            b.active += 1;
+            if (b.active > b.peak_active) b.peak_active = b.active;
+            debug.assert(b.active <= b.max_concurrent);
+            need_worker = b.spawned_workers < b.active;
+            b.cond.broadcast(b.io);
+        }
+        if (!need_worker) return;
+        debug.assert(b.spawned_workers < b.workers.len);
+        if (b.io.concurrent(workerLoop, .{b})) |task| {
+            b.workers[b.spawned_workers] = task;
+            b.spawned_workers += 1;
+        } else |err| switch (err) {
+            error.ConcurrencyUnavailable => if (b.spawned_workers == 0) {
+                var inline_arena = heap.ArenaAllocator.init(heap.smp_allocator);
+                defer inline_arena.deinit();
+                const inline_file = blk: {
+                    b.lock.lockUncancelable(b.io);
+                    defer b.lock.unlock(b.io);
+                    debug.assert(b.queue.items.len > 0);
+                    break :blk b.queue.orderedRemove(0);
+                };
+                b.processFile(&inline_arena, inline_file);
+            },
+            // Otherwise existing workers in `b.workers[0..b.spawned_workers]` will drain `b.queue`.
+        }
+    }
+
+    fn workerLoop(b: *Broker) void {
+        var req_arena = heap.ArenaAllocator.init(heap.smp_allocator);
+        defer req_arena.deinit();
+        // Terminates when `stopWorkers()` sets `b.stopping = true` and `b.queue` is drained.
+        while (true) {
+            const file: S = blk: {
+                b.lock.lockUncancelable(b.io);
+                defer b.lock.unlock(b.io);
+                while (b.queue.items.len == 0 and !b.stopping) {
+                    b.cond.waitUncancelable(b.io, &b.lock);
+                }
+                if (b.queue.items.len == 0) return;
+                break :blk b.queue.orderedRemove(0);
+            };
+            b.processFile(&req_arena, file);
+        }
+    }
+
+    fn processFile(b: *Broker, req_arena: *heap.ArenaAllocator, file: S) void {
+        debug.assert(mem.endsWith(u8, file, suffix));
+        var removed_from_disk = false;
+        defer {
+            b.lock.lockUncancelable(b.io);
+            debug.assert(b.active > 0);
+            b.active -= 1;
+            if (removed_from_disk) {
+                const removed = b.in_flight.remove(file);
+                debug.assert(removed);
+            }
+            b.cond.broadcast(b.io);
+            b.lock.unlock(b.io);
+            if (removed_from_disk) heap.smp_allocator.free(file);
+        }
+        _ = req_arena.reset(.retain_capacity);
+        const a = req_arena.allocator();
+        const name = file[0 .. file.len - suffix.len];
+        var why: S = file;
+        const status: S = if (b.done.load(.acquire))
+            "1"
+        else if (b.answered(a, file, name, &why)) |code|
+            code
+        else |err| blk: {
+            b.fail(err, why);
+            break :blk "1";
+        };
+        b.write(a, name, ".status", status) catch |err| b.fail(err, file);
+        // The script's clock runs again from here, and only after removal from disk may `in_flight` release `file`.
+        // Keeping an undeletable filename in `in_flight` (freed in `deinit`) prevents re-dispatching it in a tight
+        // loop.
+        if (b.ask.deleteFile(b.io, file)) |_| {
+            removed_from_disk = true;
+        } else |err| switch (err) {
+            error.FileNotFound => removed_from_disk = true,
+            else => b.fail(err, file),
+        }
+    }
+
+    /// Records the failure deterministically: when concurrent requests fail simultaneously, the canonically smallest
+    /// `(@errorName(err), why)` wins so the verdict never depends on worker completion order.
+    fn fail(b: *Broker, err: anyerror, why: S) void {
+        b.lock.lockUncancelable(b.io);
+        defer b.lock.unlock(b.io);
+        const clipped = why[0..@min(why.len, 4096)];
+        if (b.failed) |old| {
+            const order = mem.order(u8, @errorName(err), @errorName(old));
+            if (order == .gt or (order == .eq and !mem.lessThan(u8, clipped, b.why))) return;
+        }
+        b.failed = err;
+        b.why = b.kept.allocator().dupe(u8, clipped) catch "";
+    }
+
+    fn hasFailed(b: *Broker) bool {
+        b.lock.lockUncancelable(b.io);
+        defer b.lock.unlock(b.io);
+        return b.failed != null;
+    }
+
+    fn nextTempId(b: *Broker) u64 {
+        return b.temp_seq.fetchAdd(1, .monotonic);
+    }
+
+    fn appendAskedLocked(b: *Broker, asked: probes.Asked) !bool {
+        for (b.asked.items) |old| {
+            if (std.meta.eql(old, asked)) return false;
+        }
+        try b.asked.append(b.kept.allocator(), asked);
+        return true;
+    }
+
+    fn appendIncludeLocked(b: *Broker, dir: S) !void {
+        for (b.includes.items) |old| {
+            if (mem.eql(u8, old, dir)) return;
+        }
+        try b.includes.append(b.kept.allocator(), try b.kept.allocator().dupe(u8, dir));
+        mem.sort(S, b.includes.items, {}, lessString);
+    }
+
+    fn sortResults(b: *Broker) void {
+        b.lock.lockUncancelable(b.io);
+        defer b.lock.unlock(b.io);
+        mem.sort(probes.Asked, b.asked.items, {}, lessAsked);
+        mem.sort(S, b.missing.items, {}, lessString);
+    }
+
+    fn lessString(_: void, l: S, r: S) bool {
+        return mem.lessThan(u8, l, r);
+    }
+
+    fn lessAsked(_: void, l: probes.Asked, r: probes.Asked) bool {
+        return switch (mem.order(u8, &l.question, &r.question)) {
+            .lt => true,
+            .gt => false,
+            .eq => mem.lessThan(u8, &l.answer, &r.answer),
+        };
     }
 
     /// The script writes every byte of a request, so nothing in it is followed or trusted.
     fn answered(b: *Broker, a: A, file: S, name: S, why: *S) !S {
         // Later commands of a script that failed already.
-        if (b.failed != null) return "1";
+        if (b.hasFailed()) return "1";
         const text = blk: {
             const f = try b.ask.openFile(b.io, file, .{ .follow_symlinks = false });
             defer f.close(b.io);
@@ -227,11 +467,13 @@ pub const Broker = struct {
         if (!try b.granted(a, request.cwd)) return error.ToolOutsideGrants;
         if (mem.eql(u8, request.program, "rustc")) return b.probed(a, name, request, why);
         if (mem.eql(u8, request.program, "pkg-config")) return b.library(a, name, request.args);
+        const nowhere = try join(a, &.{ b.dir, "cache", try fmt.allocPrint(a, "null-{d}", .{b.nextTempId()}) });
+        defer deleteIgnoreMissing(b.io, Dir.cwd(), nowhere);
         const call: native_tool.Call = .{
             .host = b.host,
             .source = b.o.source,
             .out = b.o.out,
-            .nowhere = try join(a, &.{ b.dir, "cache", "null" }),
+            .nowhere = nowhere,
         };
         why.* = file;
         const effective = try b.prepareNativeRequest(a, call, name, request, why) orelse return "1";
@@ -249,14 +491,27 @@ pub const Broker = struct {
         why.* = effective.program;
         // The output would be refused in the end, after all that is still to compile. The first command comes after the
         // links of cxx-build. Each time the number doubles, one look more costs little.
-        b.commands += 1;
-        if (std.math.isPowerOfTwo(b.commands)) {
+        const command_count = blk: {
+            b.lock.lockUncancelable(b.io);
+            defer b.lock.unlock(b.io);
+            b.commands += 1;
+            break :blk b.commands;
+        };
+        if (std.math.isPowerOfTwo(command_count)) {
             if (try cache.escape(a, b.io, b.o.out, try mem.concat(a, S, &.{ &.{b.o.source}, b.o.reads }))) |link| {
                 why.* = link;
                 return error.UnsupportedHostFile;
             }
         }
         const sdk = try b.apple(a, effective.cwd, command, stdin_text, why);
+        const machine_includes: ?[]const S = if (sdk == null and
+            (mem.eql(u8, command[0], "cc") or mem.eql(u8, command[0], "c++")))
+        blk: {
+            b.lock.lockUncancelable(b.io);
+            defer b.lock.unlock(b.io);
+            if (!b.headers) break :blk null;
+            break :blk try a.dupe(S, b.includes.items);
+        } else null;
         const ran = if (sdk) |one|
             try b.runWithStdin(
                 a,
@@ -265,7 +520,7 @@ pub const Broker = struct {
                 &.{one.dir},
                 stdin_text,
             )
-        else if (b.headers and (mem.eql(u8, command[0], "cc") or mem.eql(u8, command[0], "c++"))) ran: {
+        else if (machine_includes) |includes| ran: {
             // After a library of this machine, a compiler reads its headers, and those of the system after Zig's, as
             // with the SDK. `ar` would take `-idirafter` for its letters.
             const system = try libraries.present(a, b.io, &libraries.include);
@@ -276,11 +531,15 @@ pub const Broker = struct {
                 a,
                 effective.cwd,
                 words.items,
-                try mem.concat(a, S, &.{ system, b.includes.items }),
+                try mem.concat(a, S, &.{ system, includes }),
                 stdin_text,
             );
         } else try b.runWithStdin(a, effective.cwd, command, &.{}, stdin_text);
-        try b.log.writer.print("+ {s} {f}\n{s}", .{ effective.program, json.fmt(effective.args, .{}), ran.stderr });
+        {
+            b.lock.lockUncancelable(b.io);
+            defer b.lock.unlock(b.io);
+            try b.log.writer.print("+ {s} {f}\n{s}", .{ effective.program, json.fmt(effective.args, .{}), ran.stderr });
+        }
         host.Runner.ended(ran.term) catch |err| {
             why.* = try fmt.allocPrint(a, "{s}: {s}", .{
                 effective.program,
@@ -308,7 +567,14 @@ pub const Broker = struct {
             const asks = for (effective.args) |arg| {
                 if (mem.eql(u8, arg, "-?")) break true;
             } else false;
-            if (!asks) b.said = try b.kept.allocator().dupe(u8, why.*[0..@min(why.len, 4096)]);
+            if (!asks) {
+                b.lock.lockUncancelable(b.io);
+                defer b.lock.unlock(b.io);
+                const clipped = why.*[0..@min(why.len, 4096)];
+                if (b.said.len == 0 or mem.lessThan(u8, clipped, b.said)) {
+                    b.said = try b.kept.allocator().dupe(u8, clipped);
+                }
+            }
         };
         try b.write(a, name, ".out", ran.stdout);
         try b.write(a, name, ".err", ran.stderr);
@@ -344,6 +610,8 @@ pub const Broker = struct {
         if (command.len < 4 or !mem.eql(u8, command[1], "-target") or mem.find(u8, command[2], "-macos") == null) {
             return null;
         }
+        b.lock.lockUncancelable(b.io);
+        defer b.lock.unlock(b.io);
         const keep = b.kept.allocator();
         if (b.finder == null) {
             b.finder = .{
@@ -357,10 +625,7 @@ pub const Broker = struct {
         const finder = &b.finder.?;
         const header = try finder.needWithStdin(a, cwd, command[3..], stdin_text) orelse return null;
         const asked = apple_sdk.asked(finder.sdk);
-        for (b.asked.items) |old| {
-            if (std.meta.eql(old, asked)) break;
-        } else {
-            try b.asked.append(keep, asked);
+        if (try b.appendAskedLocked(asked)) {
             if (b.o.probes) |records| if (finder.sdk) |sdk| try records.named(a, asked, sdk.version, sdk.build);
         }
         why.* = header;
@@ -372,7 +637,14 @@ pub const Broker = struct {
         const records = b.o.probes orelse return error.UnansweredCompilerProbe;
         const q: probes.Question = try .placed(a, b.host, b.target, r.args, r.files, b.o.source, b.o.out);
         var asked: probes.Asked = undefined;
-        const kind: S, const text: S, const status: S = switch (try records.answer(a, q, &asked)) {
+        const reply = blk: {
+            b.lock.lockUncancelable(b.io);
+            defer b.lock.unlock(b.io);
+            const ans = try records.answer(a, q, &asked);
+            if (ans != .gap) _ = try b.appendAskedLocked(asked);
+            break :blk ans;
+        };
+        const kind: S, const text: S, const status: S = switch (reply) {
             .stdout => |text| .{ ".out", text, "0" },
             .rejected => |text| .{ ".err", try mem.concat(a, u8, &.{ "error: ", text, "\n" }), "1" },
             .gap => |text| {
@@ -380,32 +652,32 @@ pub const Broker = struct {
                 return error.UnansweredCompilerProbe;
             },
         };
-        for (b.asked.items) |old| {
-            if (std.meta.eql(old, asked)) break;
-        } else try b.asked.append(b.kept.allocator(), asked);
         try b.write(a, name, kind, text);
         return status;
     }
 
     fn library(b: *Broker, a: A, name: S, args: []const S) !S {
-        const keep = b.kept.allocator();
         var have: ArrayList(libraries.Library) = .empty;
         try have.appendSlice(a, b.o.tools.libraries);
         // What the tool set lacks, this machine may have: each name that the script asked for is in its record.
         if (b.o.tools.machine and try libraries.answer(a, have.items, args) == .missing) {
             for (try libraries.asks(a, args)) |want| {
-                const found = try libraries.machine(keep, b.io, &libraries.places, want);
+                const found = try libraries.machine(a, b.io, &libraries.places, want);
                 const asked = libraries.asked(want, found);
-                for (b.asked.items) |old| {
-                    if (std.meta.eql(old, asked)) break;
-                } else {
-                    try b.asked.append(keep, asked);
-                    if (b.o.probes) |records| try records.library(a, asked, want);
+                const dirs = if (found.library) |lib| try libraries.headers(a, b.io, lib) else &[_]S{};
+                {
+                    b.lock.lockUncancelable(b.io);
+                    defer b.lock.unlock(b.io);
+                    if (try b.appendAskedLocked(asked)) {
+                        if (b.o.probes) |records| try records.library(a, asked, want);
+                    }
+                    if (found.library != null) {
+                        b.headers = true;
+                        for (dirs) |dir| try b.appendIncludeLocked(dir);
+                    }
                 }
                 const lib = found.library orelse continue;
                 try have.append(a, lib);
-                b.headers = true;
-                try b.includes.appendSlice(keep, try libraries.headers(keep, b.io, lib));
             }
         }
 
@@ -415,9 +687,13 @@ pub const Broker = struct {
                 return "0";
             },
             .missing => |what| blk: {
-                for (b.missing.items) |old| {
-                    if (mem.eql(u8, old, what)) break;
-                } else try b.missing.append(b.kept.allocator(), try b.kept.allocator().dupe(u8, what));
+                {
+                    b.lock.lockUncancelable(b.io);
+                    defer b.lock.unlock(b.io);
+                    for (b.missing.items) |old| {
+                        if (mem.eql(u8, old, what)) break;
+                    } else try b.missing.append(b.kept.allocator(), try b.kept.allocator().dupe(u8, what));
+                }
                 break :blk try fmt.allocPrint(a, "Package {s} was not found in the pkg-config search path.\n", .{what});
             },
             .unknown => |what| try fmt.allocPrint(a, "pkg-config: {s}\n", .{what}),
@@ -440,26 +716,22 @@ pub const Broker = struct {
         more: []const S,
         stdin_text: ?S,
     ) !process.RunResult {
+        const temp_id = b.nextTempId();
         var stdin_path: ?S = null;
-        defer if (stdin_path) |path| {
-            Dir.cwd().deleteFile(b.io, path) catch |err| switch (err) {
-                error.FileNotFound => {},
-                else => debug.print("{s}: {t}\n", .{ path, err }),
-            };
-        };
+        defer if (stdin_path) |path| deleteIgnoreMissing(b.io, Dir.cwd(), path);
         if (stdin_text) |text| {
             debug.assert(text.len <= native_tool.stdin_limit_bytes);
-            const path = try join(a, &.{ b.dir, "cache", "stdin" });
+            const path = try join(a, &.{ b.dir, "cache", try fmt.allocPrint(a, "stdin-{d}", .{temp_id}) });
             const f = try Dir.cwd().createFile(b.io, path, .{ .exclusive = true });
             stdin_path = path;
             defer f.close(b.io);
             try f.writeStreamingAll(b.io, text);
         }
         if (@import("builtin").os.tag == .linux) {
-            // One broker services commands serially. Keep the intermediate out of the script's output.
-            const temporary = try join(a, &.{ b.dir, "cache", "assembly.s" });
+            // Each concurrent invocation gets a unique intermediate outside the script's output.
+            const temporary = try join(a, &.{ b.dir, "cache", try fmt.allocPrint(a, "assembly-{d}.s", .{temp_id}) });
             if (try native_tool.assembly(a, command, temporary)) |jobs| {
-                defer Dir.cwd().deleteFile(b.io, temporary) catch {};
+                defer deleteIgnoreMissing(b.io, Dir.cwd(), temporary);
                 const pre = try b.job(a, cwd, jobs.preprocess, more, stdin_path, null);
                 if (pre.term != .exited or pre.term.exited != 0) return pre;
                 return b.job(a, cwd, jobs.assemble, more, null, pre);
@@ -1596,7 +1868,7 @@ test "rust.host broker runs confined zig cc with stdin dash" {
         },
     });
     defer b.deinit();
-    const stdin_cache = try join(a, &.{ b.dir, "cache", "stdin" });
+    const cache_dir = try join(a, &.{ b.dir, "cache" });
     var why: S = "";
 
     // 1. `cc -E -` reads stdin and resolves `#include "local.h"` from cwd.
@@ -1607,7 +1879,7 @@ test "rust.host broker runs confined zig cc with stdin dash" {
         .stdin_b64 = try encodeB64(a, "#include \"local.h\"\nint v = LOCAL_VAL;\n"),
     }, &why));
     try t.expect(mem.find(u8, try b.answer.readFileAlloc(t.io, "e.out", a, .limited(1 << 20)), "int v = 77;") != null);
-    try t.expectError(error.FileNotFound, Dir.cwd().access(t.io, stdin_cache, .{}));
+    try expectNoStagedTemps(t.io, cache_dir);
 
     // 2. `cc -E -o - -` writes preprocessed output to stdout even when cwd is outside OUT_DIR.
     try t.expectEqualStrings("0", try askBroker(&b, a, "eo", .{
@@ -1643,7 +1915,7 @@ test "rust.host broker runs confined zig cc with stdin dash" {
     }, &why));
     const nox_err = try b.answer.readFileAlloc(t.io, "nox.err", a, .limited(1 << 20));
     try t.expect(mem.find(u8, nox_err, "-E or -x required") != null);
-    try t.expectError(error.FileNotFound, Dir.cwd().access(t.io, stdin_cache, .{}));
+    try expectNoStagedTemps(t.io, cache_dir);
 
     // 5. `c++ -x c++ -E -` and `cc -x assembler-with-cpp -c - -o out/asm.o` work from stdin on Linux and macOS.
     try t.expectEqualStrings("0", try askBroker(&b, a, "cpp", .{
@@ -2263,4 +2535,554 @@ test "rust.host shim and broker handle response files with stdin" {
 
     b.finish();
     try t.expectEqual(@as(?anyerror, null), b.failed);
+}
+
+fn expectNoStagedTemps(io: Io, cache_dir: S) !void {
+    var dir = try Dir.cwd().openDir(io, cache_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (mem.startsWith(u8, entry.name, "stdin-") or
+            mem.startsWith(u8, entry.name, "assembly-") or
+            mem.startsWith(u8, entry.name, "null-"))
+        {
+            debug.print("leftover staged temp file: {s}\n", .{entry.name});
+            return error.LeftoverStagedTempFile;
+        }
+    }
+}
+
+fn builtShimPath(a: A) !?S {
+    const t = testing;
+    if (t.environ.getPosix("BLAZE_HOST_FIXTURE")) |root| {
+        const p = try join(a, &.{ root, "shims", "cc" });
+        if (Dir.cwd().access(t.io, p, .{})) |_| return p else |_| {}
+    }
+    if (Dir.cwd().realPathFileAlloc(t.io, "zig-out/bin/blaze-host-tool", a)) |p| return p else |_| {}
+    return null;
+}
+
+fn builtParentsPath(a: A) !?S {
+    const t = testing;
+    const lib_name = if (@import("builtin").os.tag == .macos)
+        "libblaze-host-parents.dylib"
+    else
+        "libblaze-host-parents.so";
+    if (t.environ.getPosix("BLAZE_HOST_FIXTURE")) |root| {
+        const p = try join(a, &.{ root, "shims", lib_name });
+        if (Dir.cwd().access(t.io, p, .{})) |_| return p else |_| {}
+    }
+    if (Dir.cwd().realPathFileAlloc(t.io, try join(a, &.{ "zig-out/bin", lib_name }), a)) |p| return p else |_| {}
+    return null;
+}
+
+test "rust.host broker runs 8 concurrent cc requests with stdin, assembly, and /dev/null identically to sequential" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tooling = try confinedTooling(a);
+    const shim_src = try builtShimPath(a) orelse return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const src = try join(a, &.{ base, "src" });
+    const shims = try join(a, &.{ base, "shims" });
+    const out_seq = try join(a, &.{ base, "out_seq" });
+    const out_par = try join(a, &.{ base, "out_par" });
+    for ([_]S{ "src", "shims", "out_seq", "out_par" }) |sub| try tmp.dir.createDirPath(t.io, sub);
+    const cc_shim = try join(a, &.{ shims, "cc" });
+    try Dir.cwd().copyFile(shim_src, Dir.cwd(), cc_shim, t.io, .{});
+
+    for ([_][2]S{
+        .{ "src/c0.c", "int f0(int x) { return x * 3 + 1; }\n" },
+        .{ "src/c1.c", "int f1(int x) { return x * 5 + 2; }\n" },
+        .{ "src/c2.c", "int f2(int x) { return x * 7 + 3; }\n" },
+        .{ "src/a0.S", "#define V0 11\n.data\n.globl sym0\nsym0:\n.long V0\n" },
+        .{ "src/a1.S", "#define V1 22\n.data\n.globl sym1\nsym1:\n.long V1\n" },
+    }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+
+    const JobSpec = struct {
+        out_name: ?S,
+        args: []const S,
+        stdin_text: S = "",
+    };
+    const makeSpecs = struct {
+        fn build(alloc: A, out_dir: S) ![8]JobSpec {
+            return .{
+                .{
+                    .out_name = "c0.o",
+                    .args = try alloc.dupe(S, &.{ "-O2", "-c", "c0.c", "-o", try join(alloc, &.{ out_dir, "c0.o" }) }),
+                },
+                .{
+                    .out_name = "c1.o",
+                    .args = try alloc.dupe(S, &.{ "-O2", "-c", "c1.c", "-o", try join(alloc, &.{ out_dir, "c1.o" }) }),
+                },
+                .{
+                    .out_name = "c2.o",
+                    .args = try alloc.dupe(S, &.{ "-O2", "-c", "c2.c", "-o", try join(alloc, &.{ out_dir, "c2.o" }) }),
+                },
+                .{
+                    .out_name = "a0.o",
+                    .args = try alloc.dupe(S, &.{ "-c", "a0.S", "-o", try join(alloc, &.{ out_dir, "a0.o" }) }),
+                },
+                .{
+                    .out_name = "a1.o",
+                    .args = try alloc.dupe(S, &.{ "-c", "a1.S", "-o", try join(alloc, &.{ out_dir, "a1.o" }) }),
+                },
+                .{
+                    .out_name = "s0.o",
+                    .args = try alloc.dupe(
+                        S,
+                        &.{ "-x", "c", "-O2", "-c", "-", "-o", try join(alloc, &.{ out_dir, "s0.o" }) },
+                    ),
+                    .stdin_text = "int s0(int x) { return x + 101; }\n",
+                },
+                .{
+                    .out_name = "s1.o",
+                    .args = try alloc.dupe(
+                        S,
+                        &.{ "-x", "c", "-O2", "-c", "-", "-o", try join(alloc, &.{ out_dir, "s1.o" }) },
+                    ),
+                    .stdin_text = "int s1(int x) { return x + 202; }\n",
+                },
+                .{ .out_name = null, .args = &.{ "-c", "c0.c", "-o", "/dev/null" } },
+            };
+        }
+    }.build;
+
+    const seq_specs = try makeSpecs(a, out_seq);
+    var seq_broker = try Broker.init(a, t.io, .{
+        .worker = tooling.worker,
+        .tools = .{ .zig = tooling.zig_dir, .shims = shims, .digest = @splat(0) },
+        .source = src,
+        .out = out_seq,
+        .reads = &.{},
+        .probes = null,
+        .env = &.{
+            .{ .name = "HOST", .value = tooling.host_triple },
+            .{ .name = "TARGET", .value = tooling.host_triple },
+            .{ .name = "NUM_JOBS", .value = "1" },
+        },
+    });
+    defer seq_broker.deinit();
+    try t.expectEqual(@as(u32, 1), seq_broker.max_concurrent);
+    try seq_broker.start();
+    for (seq_specs) |spec| {
+        const res = try runShim(a, t.io, cc_shim, src, seq_broker.dir, spec.args, spec.stdin_text);
+        errdefer debug.print("seq stderr: {s}\n", .{res.stderr});
+        try t.expectEqual(process.Child.Term{ .exited = 0 }, res.term);
+    }
+    seq_broker.finish();
+    try t.expectEqual(@as(?anyerror, null), seq_broker.failed);
+    try t.expectEqual(@as(u32, 1), seq_broker.peak_active);
+
+    const par_specs = try makeSpecs(a, out_par);
+    var par_broker = try Broker.init(a, t.io, .{
+        .worker = tooling.worker,
+        .tools = .{ .zig = tooling.zig_dir, .shims = shims, .digest = @splat(0) },
+        .source = src,
+        .out = out_par,
+        .reads = &.{},
+        .probes = null,
+        .env = &.{
+            .{ .name = "HOST", .value = tooling.host_triple },
+            .{ .name = "TARGET", .value = tooling.host_triple },
+            .{ .name = "NUM_JOBS", .value = "8" },
+        },
+    });
+    defer par_broker.deinit();
+    try t.expectEqual(@as(u32, 8), par_broker.max_concurrent);
+    try par_broker.start();
+
+    const RunSlot = struct {
+        io: Io,
+        cc_shim: S,
+        cwd: S,
+        tools_dir: S,
+        spec: JobSpec,
+        err: ?anyerror = null,
+        exited: ?u8 = null,
+
+        fn run(slot: *@This()) void {
+            var local = heap.ArenaAllocator.init(heap.smp_allocator);
+            defer local.deinit();
+            const res = runShim(
+                local.allocator(),
+                slot.io,
+                slot.cc_shim,
+                slot.cwd,
+                slot.tools_dir,
+                slot.spec.args,
+                slot.spec.stdin_text,
+            ) catch |err| {
+                slot.err = err;
+                return;
+            };
+            slot.exited = switch (res.term) {
+                .exited => |code| code,
+                else => 255,
+            };
+        }
+    };
+    var slots: [par_specs.len]RunSlot = undefined;
+    var group: Io.Group = .init;
+    defer group.cancel(t.io);
+    for (&slots, par_specs) |*slot, spec| {
+        slot.* = .{ .io = t.io, .cc_shim = cc_shim, .cwd = src, .tools_dir = par_broker.dir, .spec = spec };
+        try group.concurrent(t.io, RunSlot.run, .{slot});
+    }
+    try group.await(t.io);
+    par_broker.finish();
+    try t.expectEqual(@as(?anyerror, null), par_broker.failed);
+    try t.expect(par_broker.peak_active >= 2);
+    try expectNoStagedTemps(t.io, try join(a, &.{ par_broker.dir, "cache" }));
+    for (slots, par_specs) |slot, spec| {
+        try t.expectEqual(@as(?anyerror, null), slot.err);
+        try t.expectEqual(@as(?u8, 0), slot.exited);
+        if (spec.out_name) |out_name| {
+            const seq_bytes = try Dir.cwd().readFileAlloc(
+                t.io,
+                try join(a, &.{ out_seq, out_name }),
+                a,
+                .limited(1 << 20),
+            );
+            const par_bytes = try Dir.cwd().readFileAlloc(
+                t.io,
+                try join(a, &.{ out_par, out_name }),
+                a,
+                .limited(1 << 20),
+            );
+            try t.expect(seq_bytes.len > 0);
+            try t.expectEqualSlices(u8, seq_bytes, par_bytes);
+        }
+    }
+}
+
+test "rust.host broker propagates concurrent failure cleanly and orders metadata canonically" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tooling = try confinedTooling(a);
+    const shim_src = try builtShimPath(a) orelse return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const src = try join(a, &.{ base, "src" });
+    const shims = try join(a, &.{ base, "shims" });
+    const out = try join(a, &.{ base, "out" });
+    for ([_]S{ "src", "shims", "out" }) |sub| try tmp.dir.createDirPath(t.io, sub);
+    const cc_shim = try join(a, &.{ shims, "cc" });
+    try Dir.cwd().copyFile(shim_src, Dir.cwd(), cc_shim, t.io, .{});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/ok.c", .data = "int ok(void) { return 7; }\n" });
+
+    // `resolveMaxConcurrent` honors explicit override, clamps `NUM_JOBS` to `1..max_concurrent_limit`, and defaults to
+    // max.
+    try t.expectEqual(@as(u32, 4), Broker.resolveMaxConcurrent(.{
+        .worker = "",
+        .tools = .{ .zig = "", .shims = "", .digest = @splat(0) },
+        .source = "",
+        .out = "",
+        .reads = &.{},
+        .probes = null,
+        .env = &.{.{ .name = "NUM_JOBS", .value = "4" }},
+    }));
+    try t.expectEqual(Broker.max_concurrent_limit, Broker.resolveMaxConcurrent(.{
+        .worker = "",
+        .tools = .{ .zig = "", .shims = "", .digest = @splat(0) },
+        .source = "",
+        .out = "",
+        .reads = &.{},
+        .probes = null,
+        .env = &.{.{ .name = "NUM_JOBS", .value = "99" }},
+    }));
+    try t.expectEqual(@as(u32, 1), Broker.resolveMaxConcurrent(.{
+        .worker = "",
+        .tools = .{ .zig = "", .shims = "", .digest = @splat(0) },
+        .source = "",
+        .out = "",
+        .reads = &.{},
+        .probes = null,
+        .env = &.{.{ .name = "NUM_JOBS", .value = "0" }},
+    }));
+    try t.expectEqual(@as(u32, 3), Broker.resolveMaxConcurrent(.{
+        .worker = "",
+        .tools = .{ .zig = "", .shims = "", .digest = @splat(0) },
+        .source = "",
+        .out = "",
+        .reads = &.{},
+        .probes = null,
+        .env = &.{.{ .name = "NUM_JOBS", .value = "8" }},
+        .max_concurrent = 3,
+    }));
+
+    // Canonical ordering of `missing` regardless of request arrival order.
+    var order_a = try Broker.init(a, t.io, .{
+        .worker = tooling.worker,
+        .tools = .{ .zig = tooling.zig_dir, .shims = shims, .digest = @splat(0) },
+        .source = src,
+        .out = try join(a, &.{ out, "ma" }),
+        .reads = &.{},
+        .probes = null,
+        .env = &.{
+            .{ .name = "HOST", .value = tooling.host_triple },
+            .{ .name = "TARGET", .value = tooling.host_triple },
+        },
+    });
+    defer order_a.deinit();
+    var order_b = try Broker.init(a, t.io, .{
+        .worker = tooling.worker,
+        .tools = .{ .zig = tooling.zig_dir, .shims = shims, .digest = @splat(0) },
+        .source = src,
+        .out = try join(a, &.{ out, "mb" }),
+        .reads = &.{},
+        .probes = null,
+        .env = &.{
+            .{ .name = "HOST", .value = tooling.host_triple },
+            .{ .name = "TARGET", .value = tooling.host_triple },
+        },
+    });
+    defer order_b.deinit();
+    var why: S = "";
+    _ = try askBroker(
+        &order_a,
+        a,
+        "z",
+        .{ .program = "pkg-config", .cwd = src, .args = &.{ "--libs", "z-missing" } },
+        &why,
+    );
+    _ = try askBroker(
+        &order_a,
+        a,
+        "a",
+        .{ .program = "pkg-config", .cwd = src, .args = &.{ "--libs", "a-missing" } },
+        &why,
+    );
+    _ = try askBroker(
+        &order_b,
+        a,
+        "a",
+        .{ .program = "pkg-config", .cwd = src, .args = &.{ "--libs", "a-missing" } },
+        &why,
+    );
+    _ = try askBroker(
+        &order_b,
+        a,
+        "z",
+        .{ .program = "pkg-config", .cwd = src, .args = &.{ "--libs", "z-missing" } },
+        &why,
+    );
+    const q1: probes.Asked = .{ .question = @splat(1), .answer = @splat(9) };
+    const q2: probes.Asked = .{ .question = @splat(2), .answer = @splat(3) };
+    try order_a.asked.appendSlice(order_a.kept.allocator(), &.{ q2, q1 });
+    try order_b.asked.appendSlice(order_b.kept.allocator(), &.{ q1, q2 });
+    order_a.fail(error.UnsupportedNativeFlag, "-fplugin=z.so");
+    order_a.fail(error.NativeOutputOutsideOutDir, "a.o");
+    order_b.fail(error.NativeOutputOutsideOutDir, "a.o");
+    order_b.fail(error.UnsupportedNativeFlag, "-fplugin=z.so");
+    order_a.finish();
+    order_b.finish();
+    try t.expectEqualDeep(&[_]S{ "a-missing", "z-missing" }, order_a.missing.items);
+    try t.expectEqualDeep(order_a.missing.items, order_b.missing.items);
+    try t.expectEqualDeep(&[_]probes.Asked{ q1, q2 }, order_a.asked.items);
+    try t.expectEqualDeep(order_a.asked.items, order_b.asked.items);
+    try t.expectEqual(@as(?anyerror, error.NativeOutputOutsideOutDir), order_a.failed);
+    try t.expectEqual(order_a.failed, order_b.failed);
+    try t.expectEqualStrings("a.o", order_a.why);
+    try t.expectEqualStrings(order_a.why, order_b.why);
+
+    // Concurrent failure drains all in-flight tasks cleanly without hangs or use-after-free.
+    var b = try Broker.init(a, t.io, .{
+        .worker = tooling.worker,
+        .tools = .{ .zig = tooling.zig_dir, .shims = shims, .digest = @splat(0) },
+        .source = src,
+        .out = out,
+        .reads = &.{},
+        .probes = null,
+        .env = &.{
+            .{ .name = "HOST", .value = tooling.host_triple },
+            .{ .name = "TARGET", .value = tooling.host_triple },
+        },
+        .max_concurrent = 4,
+    });
+    defer b.deinit();
+    try b.start();
+
+    const Slot = struct {
+        io: Io,
+        cc_shim: S,
+        cwd: S,
+        tools_dir: S,
+        args: []const S,
+        err: ?anyerror = null,
+        exited: ?u8 = null,
+
+        fn run(slot: *@This()) void {
+            var local = heap.ArenaAllocator.init(heap.smp_allocator);
+            defer local.deinit();
+            const res = runShim(
+                local.allocator(),
+                slot.io,
+                slot.cc_shim,
+                slot.cwd,
+                slot.tools_dir,
+                slot.args,
+                "",
+            ) catch |err| {
+                slot.err = err;
+                return;
+            };
+            slot.exited = switch (res.term) {
+                .exited => |code| code,
+                else => 255,
+            };
+        }
+    };
+    const cases = [_][]const S{
+        &.{ "-c", "ok.c", "-o", try join(a, &.{ out, "ok0.o" }) },
+        &.{ "-fplugin=x.so", "-c", "ok.c", "-o", try join(a, &.{ out, "bad.o" }) },
+        &.{ "-c", "ok.c", "-o", try join(a, &.{ out, "ok1.o" }) },
+        &.{ "-c", "ok.c", "-o", try join(a, &.{ out, "ok2.o" }) },
+    };
+    var slots: [cases.len]Slot = undefined;
+    var group: Io.Group = .init;
+    defer group.cancel(t.io);
+    for (&slots, cases) |*slot, args| {
+        slot.* = .{ .io = t.io, .cc_shim = cc_shim, .cwd = src, .tools_dir = b.dir, .args = args };
+        try group.concurrent(t.io, Slot.run, .{slot});
+    }
+    try group.await(t.io);
+    b.finish();
+    for (slots) |slot| {
+        try t.expectEqual(@as(?anyerror, null), slot.err);
+        try t.expect(slot.exited != null);
+    }
+    try t.expectEqual(@as(?u8, 1), slots[1].exited);
+    try t.expectEqual(@as(?anyerror, error.UnsupportedNativeFlag), b.failed);
+    try t.expect(mem.find(u8, b.why, "-fplugin=x.so") != null);
+}
+
+test "rust.host confined +tools script runs 8 parallel cc jobs and make -j8 under builder limits" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tooling = try confinedTooling(a);
+    const shim_src = try builtShimPath(a) orelse return error.SkipZigTest;
+    const parents_src = try builtParentsPath(a) orelse return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const src = try join(a, &.{ base, "src" });
+    const shims = try join(a, &.{ base, "shims" });
+    const out_par = try join(a, &.{ base, "out_par" });
+    const out_seq = try join(a, &.{ base, "out_seq" });
+    for ([_]S{ "src", "shims", "out_par", "out_seq" }) |sub| try tmp.dir.createDirPath(t.io, sub);
+
+    const parents_name = if (builtin.os.tag == .macos) "libblaze-host-parents.dylib" else "libblaze-host-parents.so";
+    try Dir.cwd().copyFile(parents_src, Dir.cwd(), try join(a, &.{ shims, parents_name }), t.io, .{});
+    for ([_]S{ "sh", "make", "cc", "ar", "ranlib", "echo", "rm", "cat" }) |tool_name| {
+        try Dir.cwd().copyFile(shim_src, Dir.cwd(), try join(a, &.{ shims, tool_name }), t.io, .{});
+    }
+    for (0..8) |i| {
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = try fmt.allocPrint(a, "src/s{d}.c", .{i}),
+            .data = try fmt.allocPrint(a, "int fn_{d}(int x) {{ return x + {d}; }}\n", .{ i, i + 10 }),
+        });
+    }
+    const driver_c = try join(a, &.{ base, "driver.c" });
+    const driver_bin = try join(a, &.{ base, "driver" });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "driver.c",
+        .data =
+        \\#include <spawn.h>
+        \\#include <stdio.h>
+        \\#include <stdlib.h>
+        \\#include <sys/wait.h>
+        \\#include <unistd.h>
+        \\extern char **environ;
+        \\static int run_sh(const char *cmd) {
+        \\    char sh_path[4096];
+        \\    snprintf(sh_path, sizeof(sh_path), "%s/sh", getenv("PATH"));
+        \\    char *argv[] = {"sh", "-c", (char *)cmd, NULL};
+        \\    pid_t pid;
+        \\    if (posix_spawn(&pid, sh_path, NULL, NULL, argv, environ) != 0) return 1;
+        \\    int st = 0;
+        \\    if (waitpid(pid, &st, 0) != pid) return 1;
+        \\    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+        \\}
+        \\int main(void) {
+        \\    const char *jobs = getenv("NUM_JOBS");
+        \\    if (!jobs || atoi(jobs) < 1) return 2;
+        \\    if (run_sh(
+        \\        "cc -O2 -c s0.c -o \"$OUT_DIR/p0.o\" &\n"
+        \\        "cc -O2 -c s1.c -o \"$OUT_DIR/p1.o\" &\n"
+        \\        "cc -O2 -c s2.c -o \"$OUT_DIR/p2.o\" &\n"
+        \\        "cc -O2 -c s3.c -o \"$OUT_DIR/p3.o\" &\n"
+        \\        "cc -O2 -c s4.c -o \"$OUT_DIR/p4.o\" &\n"
+        \\        "cc -O2 -c s5.c -o \"$OUT_DIR/p5.o\" &\n"
+        \\        "cc -O2 -c s6.c -o \"$OUT_DIR/p6.o\" &\n"
+        \\        "cc -O2 -c s7.c -o \"$OUT_DIR/p7.o\" &\n"
+        \\        "wait\n"
+        \\    ) != 0) return 3;
+        \\    if (run_sh(
+        \\        "cat > \"$OUT_DIR/Makefile\" <<'EOF'\n"
+        \\        "all: libmade.a\n"
+        \\        "m0.o: s0.c ; @$(CC) -O2 -c $< -o $@\n"
+        \\        "m1.o: s1.c ; @$(CC) -O2 -c $< -o $@\n"
+        \\        "m2.o: s2.c ; @$(CC) -O2 -c $< -o $@\n"
+        \\        "m3.o: s3.c ; @$(CC) -O2 -c $< -o $@\n"
+        \\        "libmade.a: m0.o m1.o m2.o m3.o ; @$(AR) rcs $@ $^\n"
+        \\        "EOF\n"
+        \\        "make -C \"$OUT_DIR\" VPATH=\"$CARGO_MANIFEST_DIR\" -j\"$NUM_JOBS\" CC=cc AR=ar all\n"
+        \\    ) != 0) return 4;
+        \\    puts("cargo:ok=1");
+        \\    return 0;
+        \\}
+        ,
+    });
+    const compiled = try process.run(a, t.io, .{
+        .argv = &.{ try join(a, &.{ tooling.zig_dir, "zig" }), "cc", driver_c, "-o", driver_bin },
+    });
+    errdefer debug.print("driver build failed: {s}\n", .{compiled.stderr});
+    try t.expectEqual(process.Child.Term{ .exited = 0 }, compiled.term);
+
+    var runner: host.Runner = .{
+        .io = t.io,
+        .worker = tooling.worker,
+        .program = .{ .script = .{ .zig = tooling.zig_dir, .shims = shims, .digest = @splat(0) } },
+    };
+    for ([_]struct { out: S, jobs: S }{
+        .{ .out = out_par, .jobs = "8" },
+        .{ .out = out_seq, .jobs = "1" },
+    }) |case| {
+        const res = runner.run(a, driver_bin, src, case.out, &.{
+            .{ .name = "HOST", .value = tooling.host_triple },
+            .{ .name = "TARGET", .value = tooling.host_triple },
+            .{ .name = "PATH", .value = shims },
+            .{ .name = "NUM_JOBS", .value = case.jobs },
+            .{ .name = "TMPDIR", .value = try @import("environment.zig").temporary(a, case.out) },
+        }) catch |err| {
+            debug.print("confined parallel script (NUM_JOBS={s}) failed: {s}\n", .{ case.jobs, runner.diagnostic });
+            return err;
+        };
+        try t.expectEqualStrings("cargo:ok=1\n", res.stdout);
+    }
+
+    for ([_]S{
+        "p0.o", "p1.o", "p2.o", "p3.o", "p4.o",      "p5.o", "p6.o", "p7.o",
+        "m0.o", "m1.o", "m2.o", "m3.o", "libmade.a",
+    }) |art| {
+        const par_bytes = try Dir.cwd().readFileAlloc(t.io, try join(a, &.{ out_par, art }), a, .limited(1 << 20));
+        const seq_bytes = try Dir.cwd().readFileAlloc(t.io, try join(a, &.{ out_seq, art }), a, .limited(1 << 20));
+        try t.expect(par_bytes.len > 0);
+        try t.expectEqualSlices(u8, seq_bytes, par_bytes);
+    }
 }

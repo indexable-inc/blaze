@@ -457,7 +457,8 @@ pub fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
     // Without a row of its own, a function of the C library does what is known of its name, as `reach.zig` has it, and
     // what its declaration says: the handler for no memory ends the program, and counts as an allocation.
     if (foreign and q.node(d) == .item_fn and q.node(d).item_fn.effects.start == q.node(d).item_fn.effects.end) {
-        if (symbols.of(try dispatch.linkName(q, d))) |known| {
+        const name = dispatch.normalizeFor(dispatch.crateUnderscored(q, d), try dispatch.linkName(q, d));
+        if (symbols.of(name)) |known| {
             out.allowed &= symbolRow(known) | out.seeds;
         }
     }
@@ -630,7 +631,8 @@ const flow = @import("../../flow/effects.zig");
 
 fn externalCaps(queue: anytype, d: Def) !u16 {
     // Match Queue.demand: a compiler intrinsic can name a different C function.
-    const name = try queue.dispatch.symbol(queue, d) orelse try dispatch.linkName(queue.q, d);
+    const name = try queue.dispatch.symbol(queue, d) orelse
+        dispatch.normalize(queue.out.target, try dispatch.linkName(queue.q, d));
     const known = symbols.of(name) orelse return opaque_call;
     const mask = comptime symbols.Set.initMany(&symbols.capabilities).bits.mask;
     return (known.yes.bits.mask | known.perhaps.bits.mask) & mask;
@@ -784,7 +786,7 @@ pub fn check(queue: anytype) !void {
         const given = if (queue.out.loads == null)
             null
         else
-            @import("../module.zig").givenRow(try dispatch.linkName(queue.q, d));
+            @import("../module.zig").givenRow(dispatch.normalize(queue.out.target, try dispatch.linkName(queue.q, d)));
         local[i] = given orelse said.allowed;
         if (caps) |bits| bits[i] = try externalCaps(queue, d);
     }

@@ -624,7 +624,8 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         for (libraries) |library| {
             for (input.extern_syms) |s| {
                 const import = try ssa.Import.parse(s);
-                if (!library.has(import.name) or
+                const name = import.symbol();
+                if (!library.has(name) or
                     import.library != null and library.prefixes.len != 0 and library.prefixes[0].len != 0)
                 {
                     continue;
@@ -640,6 +641,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
                 input.extern_syms[i]
             else
                 "__libc_start_main");
+            const name = import.symbol();
             const from: ?*const system_libraries.Library = if (import.library) |wanted|
                 system_libraries.ofFile(wanted) orelse blk: {
                     // A library of this machine that a script or `#[link]` named, which has no row: `needed` has its
@@ -648,18 +650,18 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
                     return error.UnsupportedLibrary;
                 }
             else
-                system_libraries.owner(input.libraries, import.name);
+                system_libraries.owner(input.libraries, name);
             const version: ?glibc.Version = if (from) |l| blk: {
                 for (&system_libraries.table, &used) |*library, *is| {
                     if (library == l) {
                         is.* = true;
                     }
                 }
-                break :blk if (l.meant(import.name)) |name| .{ .file = l.file, .name = name } else null;
-            } else if (glibc.row(machine == .aarch64, import.name)) |row| glibc.rows[row].version else null;
-            if (import.name.len > limit - strings.items.len) return error.ImageTooLarge;
+                break :blk if (l.meant(name)) |v| .{ .file = l.file, .name = v } else null;
+            } else if (glibc.row(machine == .aarch64, name)) |row| glibc.rows[row].version else null;
+            if (name.len > limit - strings.items.len) return error.ImageTooLarge;
             slot.* = .{ .name = @intCast(strings.items.len), .weak = import.weak, .version = null };
-            try strings.print(a, "{s}\x00", .{import.name});
+            try strings.print(a, "{s}\x00", .{name});
             const wanted = version orelse continue;
             slot.version = for (versions.items, 0..) |old, at| {
                 if (mem.eql(u8, old.version.file, wanted.file) and mem.eql(u8, old.version.name, wanted.name)) break at;
@@ -1097,7 +1099,7 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
                 };
                 if (len == 0) continue;
                 functions.appendAssumeCapacity(.{
-                    .name = name,
+                    .name = mem.cutPrefix(u8, name, "\x01") orelse name,
                     .at = starts[i],
                     .len = math.cast(u32, len) orelse return error.ImageTooLarge,
                 });

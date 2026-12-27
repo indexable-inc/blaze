@@ -213,8 +213,8 @@ real, once free and once confined, and `zig build test` runs it on both Linux ma
 
 | rule | by |
 |---|---|
-| read only sources, `OUT_DIR` and grants; also through links, `..` and `/proc` | Landlock |
-| write, truncate, make, move, link and remove only below `OUT_DIR` | Landlock |
+| read only sources, `OUT_DIR`, per-run `HOME` and grants; also through links, `..` and `/proc` | Landlock |
+| write, truncate, make, move, link and remove only below `OUT_DIR` and per-run `HOME` (non-executable, deleted after the run) | Landlock |
 | start only programs that a grant names | Landlock; the loader is one, so libraries are granted by file |
 | learn nothing about other files (`stat`, `statx`, `access`, `readlink`, `chdir`) | seccomp asks the supervisor |
 | no file opened as a mere place (`O_PATH`), which Landlock does not judge | seccomp |

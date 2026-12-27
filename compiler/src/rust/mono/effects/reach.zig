@@ -824,7 +824,10 @@ const One = struct {
                     return;
                 }
                 if (try o.written(f.def, true)) return;
-                return o.known(try dispatch.linkName(q, f.def));
+                return o.known(dispatch.normalizeFor(
+                    dispatch.crateUnderscored(q, f.def),
+                    try dispatch.linkName(q, f.def),
+                ));
             },
             .trait => given: {
                 if (o.e.question != .world and try o.objects(f)) {

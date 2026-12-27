@@ -38,6 +38,26 @@ const assert = std.debug.assert;
 pub const Goal = enum { build, speed, size };
 pub const Profile = @import("../package/cfg.zig").Profile;
 
+/// Maximum concurrent compiler/tool jobs advertised via `NUM_JOBS` to confined `+tools` build scripts.
+pub const max_script_jobs: u32 = 8;
+
+comptime {
+    assert(max_script_jobs > 0);
+    assert(max_script_jobs == host.tool_broker.Broker.max_concurrent_limit);
+}
+
+/// Chooses bounded script concurrency from an explicit override, `BLAZE_JOBS`, or host CPU count.
+pub fn scriptJobs(requested: ?u32) !u32 {
+    const raw: u32 = requested orelse
+        try @import("../../fast/work_pool.zig").requestedJobs() orelse
+        std.math.cast(u32, std.Thread.getCpuCount() catch 1) orelse max_script_jobs;
+    if (raw == 0) return error.MissingJobCapacity;
+    const bounded = @min(raw, max_script_jobs);
+    assert(bounded >= 1);
+    assert(bounded <= max_script_jobs);
+    return bounded;
+}
+
 /// Target build configuration that a non-host build script observes in its runtime environment.
 /// - `.build`: `OPT_LEVEL=0`, `PROFILE=debug`, `DEBUG=true`, `effective_cfg = null` (preserves corpus/replay keys).
 /// - `.speed`: `OPT_LEVEL=3`, `PROFILE=release`, `DEBUG=false`, `effective_cfg` from target consumer cfgs.
@@ -50,6 +70,9 @@ pub const Build = struct {
     profile: Profile = .dev,
     /// Selected target-reachable units from `targetReachable`, computed once per plan.
     target_units: ?[]const bool = null,
+    /// Optional explicit `NUM_JOBS` override for build scripts (bounded to `1..max_script_jobs`).
+    /// Never enters `modules.run`, so cache keys and output directories remain identical across machines.
+    jobs: ?u32 = null,
 };
 
 /// Units reachable from target roots through normal (non-proc-macro) dependency edges.
@@ -566,11 +589,14 @@ pub const Store = struct {
         // Isolate v2 output directories and transcript keys from legacy v1 stores even when tool identities match.
         if (!self.legacy) cache.add(&h, @import("records.zig").version);
         // Its own directory is the one thing that it is told and that follows from the rest.
+        // Like `Limits`, `NUM_JOBS` is a concurrency budget rather than a semantic build input; keep the canonical
+        // value (`1`) in `run` so cache keys and output directories stay identical across machines and core counts.
         const run = host.modules.run(cache.finish(&h), try environment.ofScript(a, unit, runtime, metadata), before);
         runtime.out_dir = try join(
             a,
             &.{ self.home, try hex(a, id), try mem.concat(a, u8, &.{ "out-", (try hex(a, run))[0..16] }) },
         );
+        runtime.jobs = try scriptJobs(build.jobs);
         return .{
             .module_id = id,
             .run = run,
@@ -1630,6 +1656,35 @@ test "rust.host build goals set OPT_LEVEL, PROFILE, DEBUG, effective_cfg, and di
     try t.expectError(
         error.MissingEffectiveCfg,
         store.imageBy(a, &bare, 0, @splat(9), &.{null}, @splat(5), .{ .goal = .speed, .profile = .optimized }),
+    );
+
+    // Varying `build.jobs` sets `NUM_JOBS` (clamped to `max_script_jobs`) while keeping `run` and `out_dir` invariant.
+    const job_units = try @import("../package/units.zig").emit(a, &nodes, .{
+        .host = "x86_64-unknown-linux-gnu",
+        .target = "x86_64-unknown-linux-gnu",
+        .profile = .dev,
+    });
+    const job_script = findScript(job_units, "app");
+    const job_outputs = try a.alloc(?host.Output, job_units.len);
+    @memset(job_outputs, null);
+    for ([_]struct { req: ?u32, want: S }{
+        .{ .req = 1, .want = "1" },
+        .{ .req = 4, .want = "4" },
+        .{ .req = 8, .want = "8" },
+        .{ .req = 32, .want = "8" },
+        .{ .req = null, .want = "2" },
+    }) |case| {
+        const img = try store.imageBy(a, job_units, job_script, @splat(2), job_outputs, @splat(5), .{
+            .jobs = case.req,
+        });
+        try t.expectEqual(runs[0], img.run);
+        try t.expectEqualStrings(out_dirs[0], img.runtime.out_dir);
+        const env = try environment.ofScript(a, job_units[job_script], img.runtime, &.{});
+        try t.expectEqualStrings(case.want, envVal(env, "NUM_JOBS").?);
+    }
+    try t.expectError(
+        error.MissingJobCapacity,
+        store.imageBy(a, job_units, job_script, @splat(2), job_outputs, @splat(5), .{ .jobs = 0 }),
     );
 }
 

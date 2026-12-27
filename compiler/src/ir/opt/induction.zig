@@ -10,7 +10,8 @@ const Block = ssa.BlockId;
 const NONE = ssa.NONE;
 const full = std.math.maxInt(u64);
 
-/// A loop that adds one to a counter on every way back, and goes on only while the counter is below a bound.
+/// A loop that adds a constant step to a counter on every way back, and goes on only while the counter is below a
+/// bound.
 const Counted = struct {
     phi: Id,
     /// The counter, or its low bits when the source counts in a narrower type.
@@ -18,6 +19,7 @@ const Counted = struct {
     mask: u64,
     from: Id,
     bound: Id,
+    step: u64 = 1,
     inclusive: bool,
     outside: Block,
     /// The test is for the next turn, at the end of this one.
@@ -26,29 +28,40 @@ const Counted = struct {
 
 /// Before the walk reads the phis of block `h`. Every value from outside of the loop has its range by then.
 pub fn prove(s: *facts.Store, h: Block) !void {
-    const l = find(s, h) orelse return;
     const because: facts.Because = .{ .induction = h };
+    var counted_phi: Id = NONE;
+    if (find(s, h)) |l| {
+        if (try proveCounted(s, h, l, because)) counted_phi = l.phi;
+    }
+    try proveBoundedPhis(s, h, counted_phi, because);
+}
+
+fn proveCounted(s: *facts.Store, h: Block, l: Counted, because: facts.Because) !bool {
+    std.debug.assert(l.step >= 1);
     const from = s.of(l.from);
     const limit = s.estimate(l.bound, 3).umax;
-    // The counter is below its bound when one is added, so it does not wrap, and it only grows.
-    if (l.inclusive and limit == full) return;
+    const overshoot = (l.step - 1) +| @intFromBool(l.inclusive);
+    // The counter is below its bound when `step` is added, so it does not wrap, and it only grows.
+    if (limit > full - overshoot) return false;
     // A counter above its mask would start again from its low bits.
-    if (l.tested != l.phi and (limit > l.mask or from.umax > l.mask)) return;
+    if (l.tested != l.phi and (l.step != 1 or limit > l.mask or from.umax > l.mask)) return false;
     try s.settle(l.phi, .{ .umin = from.umin }, because);
     try s.precede(l.from, l.phi, 0, because);
-    if (from.umax > limit) return;
-    const past = if (l.ahead) @max(from.umax, limit -| 1) else limit +| @intFromBool(l.inclusive);
-    const gap: i128 = if (l.ahead) -1 else @intFromBool(l.inclusive);
+    if (from.umax > limit) return true;
+    const past = if (l.ahead) @max(from.umax, limit -| 1) else limit +| overshoot;
+    const gap: i128 = if (l.ahead) -1 else overshoot;
     const fixed = l.bound < s.home.len and !s.tree.dominates(h, s.home[l.bound]);
     if (fixed and s.bounded(l.from, l.bound, gap)) try s.precede(l.phi, l.bound, gap, because);
     try s.settle(l.phi, .{ .umin = from.umin, .umax = past }, because);
-    const turns = @as(u128, past - from.umin);
+    std.debug.assert(past >= from.umin);
+    const turns = @as(u128, (past - from.umin) / l.step);
     const b = s.f.blocks.items[h];
     const ops = s.f.insts.items(.op);
     var phi = b.inst_start + 1;
     while (ops[phi] == .phi) : (phi += 1) {
         if (phi != l.phi) try sum(s, l, phi, turns, because);
     }
+    return true;
 }
 
 /// What one turn does to a value: it adds something to it, or starts again from something else and adds to that.
@@ -88,8 +101,10 @@ fn sum(s: *facts.Store, l: Counted, phi: Id, turns: u128, because: facts.Because
     // A product that does not fit stays at the end of its type, so what is added to it must too.
     const most = first.umax +| turns *| t.up;
     if (most <= full) try s.settle(phi, .{ .umin = first.umin, .umax = @intCast(most) }, because);
-    // It grows by one at most when the counter does, so it stays as far from it as at the start.
-    if (t.up <= 1 and t.again == null) try s.precede(phi, l.phi, @as(i128, first.umax) - s.of(l.from).umin, because);
+    // It grows no faster than the counter, so it stays as far from it as at the start.
+    if (t.up <= l.step and t.again == null) {
+        try s.precede(phi, l.phi, @as(i128, first.umax) - s.of(l.from).umin, because);
+    }
     const count: i128 = @intCast(turns);
     const low = first.smin +| count *| @min(t.low, 0);
     const high = first.smax +| count *| @max(t.high, 0);
@@ -147,9 +162,9 @@ fn below(s: *const facts.Store, h: Block) ?Counted {
     const guard = f.insts.get(end.lhs);
     if (guard.op == .cmp_eq or guard.op == .cmp_ne) return until(s, h, last, guard, end);
     if (guard.op != .cmp_ult or end.rhs != h) return null;
-    const l = counter(s, h, last, guard.lhs, guard.rhs) orelse return null;
-    // The first turn is not tested. From the last word it would go on at zero.
-    return if (s.of(l.from).umax == full) null else l;
+    const l = counter(s, h, last, guard.lhs, guard.rhs, false) orelse return null;
+    // The first turn is not tested. If `from + step` can wrap, it would go on past zero.
+    return if (s.of(l.from).umax > full - l.step) null else l;
 }
 
 /// A loop that goes on until its counter is the bound. It gets there if the counter starts below it.
@@ -160,12 +175,12 @@ fn until(s: *const facts.Store, h: Block, at: ?Block, guard: ssa.Inst, end: ssa.
         if (pair[0] >= f.insts.len) continue;
         if (at) |last| {
             if (on != h) continue;
-            const l = counter(s, h, last, pair[0], pair[1]) orelse continue;
+            const l = counter(s, h, last, pair[0], pair[1], true) orelse continue;
             if (s.bounded(l.from, l.bound, -1)) return l;
             continue;
         }
         if (f.predsOf(on).len != 1) continue;
-        const l = counter(s, h, null, pair[0], pair[1]) orelse continue;
+        const l = counter(s, h, null, pair[0], pair[1], true) orelse continue;
         if (!s.bounded(l.from, l.bound, 0)) continue;
         // Only where the test let the counter in.
         for (f.predsOf(h)) |from| {
@@ -176,14 +191,22 @@ fn until(s: *const facts.Store, h: Block, at: ?Block, guard: ssa.Inst, end: ssa.
 }
 
 /// `tested` is the counter of the loop at `h`, or what it is in the next turn if the test is `at` the way back.
-fn counter(s: *const facts.Store, h: Block, at: ?Block, tested: Id, bound: Id) ?Counted {
+fn counter(s: *const facts.Store, h: Block, at: ?Block, tested: Id, bound: Id, unit_only: bool) ?Counted {
     const f = s.f;
     if (tested >= f.insts.len) return null;
     var phi = tested;
+    var step_val: u64 = 0;
     if (at != null) {
         const x = f.insts.get(tested);
         if (x.op != .add or x.ty != .u64) return null;
-        phi = if (s.of(x.rhs).single() == 1) x.lhs else if (s.of(x.lhs).single() == 1) x.rhs else return null;
+        if (s.of(x.rhs).single()) |c| {
+            phi = x.lhs;
+            step_val = c;
+        } else if (s.of(x.lhs).single()) |c| {
+            phi = x.rhs;
+            step_val = c;
+        } else return null;
+        if (step_val == 0 or (unit_only and step_val != 1)) return null;
     }
     if (phi >= f.insts.len or bound >= f.insts.len or s.tree.dominates(h, s.home[bound])) return null;
     const x = f.insts.get(phi);
@@ -194,10 +217,12 @@ fn counter(s: *const facts.Store, h: Block, at: ?Block, tested: Id, bound: Id) ?
         .mask = full,
         .from = NONE,
         .bound = bound,
+        .step = if (step_val != 0) step_val else 1,
         .inclusive = false,
         .outside = NONE,
         .ahead = at != null,
     };
+    var saw_back = false;
     for (f.phiArgsOf(phi)) |arg| {
         if (s.tree.rpo_num[arg.block] == NONE) return null;
         if (!s.tree.dominates(h, arg.block)) {
@@ -206,6 +231,7 @@ fn counter(s: *const facts.Store, h: Block, at: ?Block, tested: Id, bound: Id) ?
             l.from = arg.value;
             continue;
         }
+        saw_back = true;
         if (at != null) {
             if (arg.value != tested) return null;
             continue;
@@ -214,9 +240,13 @@ fn counter(s: *const facts.Store, h: Block, at: ?Block, tested: Id, bound: Id) ?
         const step_ = f.insts.get(arg.value);
         if (step_.op != .add or step_.ty != .u64) return null;
         const by = if (step_.lhs == phi) step_.rhs else if (step_.rhs == phi) step_.lhs else return null;
-        if (s.of(by).single() != 1) return null;
+        const c = s.of(by).single() orelse return null;
+        if (c == 0 or (unit_only and c != 1)) return null;
+        if (step_val == 0) step_val = c else if (step_val != c) return null;
     }
-    return if (l.outside == NONE) null else l;
+    if (l.outside == NONE or !saw_back) return null;
+    l.step = if (step_val != 0) step_val else 1;
+    return l;
 }
 
 /// The test is in the header.
@@ -247,6 +277,8 @@ fn above(s: *const facts.Store, h: Block) ?Counted {
     if (l.phi >= f.insts.len) return null;
     const phi = f.insts.get(l.phi);
     if (phi.op != .phi or phi.aux != h or phi.ty != .u64) return null;
+    var step_val: u64 = 0;
+    var saw_back = false;
     for (f.phiArgsOf(l.phi)) |arg| {
         if (s.tree.rpo_num[arg.block] == NONE) return null;
         if (!s.tree.dominates(h, arg.block)) {
@@ -255,13 +287,421 @@ fn above(s: *const facts.Store, h: Block) ?Counted {
             l.from = arg.value;
             continue;
         }
+        saw_back = true;
         // Only where the test let the counter in.
         if (!s.tree.dominates(end.rhs, arg.block) or arg.value >= f.insts.len) return null;
         const next = f.insts.get(arg.value);
         if (next.op != .add or next.ty != .u64) return null;
         const by = if (next.lhs == l.tested) next.rhs else if (next.rhs == l.tested) next.lhs else return null;
         // The test is one where it let the counter in.
-        if (by != end.lhs and s.of(by).single() != 1) return null;
+        const c: u64 = if (by == end.lhs) 1 else (s.of(by).single() orelse return null);
+        if (c == 0) return null;
+        if (step_val == 0) step_val = c else if (step_val != c) return null;
     }
-    return if (l.outside == NONE) null else l;
+    if (l.outside == NONE or !saw_back or step_val == 0) return null;
+    l.step = step_val;
+    return l;
+}
+
+/// Proves loop-invariant upper/lower bounds on monotonic header phis guarded inside the loop body:
+/// - Upward strided/offset-guarded counters (`phi + k <= bound` or `bound - phi >= step`, `phi += step`)
+/// - Downward countdown counters (`phi >= step`, `phi -= step`)
+fn proveBoundedPhis(s: *facts.Store, h: Block, counted_phi: Id, because: facts.Because) !void {
+    const f = s.f;
+    const preds = f.predsOf(h);
+    if (preds.len < 2) return;
+    var is_header = false;
+    for (preds) |p| {
+        if (s.tree.rpo_num[p] != NONE and s.tree.dominates(h, p)) {
+            is_header = true;
+            break;
+        }
+    }
+    if (!is_header) return;
+
+    const b = f.blocks.items[h];
+    const ops = f.insts.items(.op);
+    var phi = b.inst_start + 1;
+    while (ops[phi] == .phi) : (phi += 1) {
+        if (phi == counted_phi or f.insts.items(.ty)[phi] != .u64) continue;
+        try proveBoundedPhi(s, h, phi, because);
+    }
+}
+
+const BackUpdate = struct {
+    edge_blk: Block,
+    step: u64,
+    down: bool,
+};
+
+fn proveBoundedPhi(s: *facts.Store, h: Block, phi: Id, because: facts.Because) !void {
+    const f = s.f;
+    var from: Id = NONE;
+    var updates: [16]BackUpdate = undefined;
+    var n_updates: usize = 0;
+
+    for (f.phiArgsOf(phi)) |arg| {
+        if (s.tree.rpo_num[arg.block] == NONE) return;
+        if (!s.tree.dominates(h, arg.block)) {
+            if (from != NONE) return;
+            from = arg.value;
+            continue;
+        }
+        if (!collectUpdate(s, h, phi, arg.block, arg.value, &updates, &n_updates)) return;
+    }
+    if (from == NONE or n_updates == 0) return;
+
+    const down = updates[0].down;
+    for (updates[1..n_updates]) |u| if (u.down != down) return;
+
+    if (down) {
+        for (updates[0..n_updates]) |u| {
+            if (!hasLowerGuard(s, h, phi, u.edge_blk, u.step)) return;
+        }
+        try s.precede(phi, from, 0, because);
+        try s.settle(phi, .upTo(s.of(from).umax), because);
+        return;
+    }
+
+    var bounds: [8]Id = undefined;
+    const n_bounds = collectCandidateBounds(s, h, phi, updates[0].edge_blk, &bounds);
+    for (bounds[0..n_bounds]) |bound| {
+        if (!s.bounded(from, bound, 0)) continue;
+        const bound_max = s.estimate(bound, 3).umax;
+        var all_ok = true;
+        var all_nowrap = true;
+        for (updates[0..n_updates]) |u| {
+            const verdict = checkUpperGuard(s, h, phi, bound, bound_max, u.edge_blk, u.step);
+            if (!verdict.preserves) {
+                all_ok = false;
+                break;
+            }
+            all_nowrap = all_nowrap and verdict.nowrap;
+        }
+        if (!all_ok) continue;
+        try s.precede(phi, bound, 0, because);
+        if (all_nowrap) {
+            try s.precede(from, phi, 0, because);
+            try s.settle(phi, .{ .umin = s.of(from).umin, .umax = bound_max }, because);
+        } else {
+            try s.settle(phi, .upTo(bound_max), because);
+        }
+        return;
+    }
+}
+
+/// Unwraps copies and at most one loop-internal merge phi to record constant add/sub steps on `phi`.
+fn collectUpdate(
+    s: *const facts.Store,
+    h: Block,
+    phi: Id,
+    edge_blk: Block,
+    raw_val: Id,
+    updates: *[16]BackUpdate,
+    n_updates: *usize,
+) bool {
+    const f = s.f;
+    const val = unwrapCopy(f, raw_val);
+    if (val == phi) return true;
+    if (val >= f.insts.len) return false;
+    const inst = f.insts.get(val);
+    if (inst.op == .phi) {
+        const inner_blk = s.home[val];
+        if (inner_blk == h or !s.tree.dominates(h, inner_blk) or inst.rhs == 0 or inst.rhs > 8) return false;
+        for (f.phiArgsOf(val)) |inc| {
+            if (s.tree.rpo_num[inc.block] == NONE) return false;
+            if (s.tree.dominates(inner_blk, inc.block)) return false;
+            const inc_val = unwrapCopy(f, inc.value);
+            if (inc_val == phi) continue;
+            const one = matchStep(s, phi, inc_val) orelse return false;
+            if (n_updates.* >= updates.len) return false;
+            updates[n_updates.*] = .{ .edge_blk = inc.block, .step = one.step, .down = one.down };
+            n_updates.* += 1;
+        }
+        return true;
+    }
+    const one = matchStep(s, phi, val) orelse return false;
+    if (n_updates.* >= updates.len) return false;
+    updates[n_updates.*] = .{ .edge_blk = edge_blk, .step = one.step, .down = one.down };
+    n_updates.* += 1;
+    return true;
+}
+
+fn unwrapCopy(f: *const F, id: Id) Id {
+    var v = id;
+    for (0..8) |_| {
+        if (v >= f.insts.len or f.insts.items(.op)[v] != .copy) return v;
+        v = f.insts.items(.lhs)[v];
+    }
+    return v;
+}
+
+fn matchStep(s: *const facts.Store, phi: Id, val: Id) ?struct { step: u64, down: bool } {
+    const f = s.f;
+    if (val >= f.insts.len) return null;
+    const x = f.insts.get(val);
+    if (x.ty != .u64) return null;
+    if (x.op == .add) {
+        if (unwrapCopy(f, x.lhs) == phi) {
+            const c = s.of(x.rhs).single() orelse return null;
+            return if (c >= 1) .{ .step = c, .down = false } else null;
+        }
+        if (unwrapCopy(f, x.rhs) == phi) {
+            const c = s.of(x.lhs).single() orelse return null;
+            return if (c >= 1) .{ .step = c, .down = false } else null;
+        }
+    } else if (x.op == .sub and unwrapCopy(f, x.lhs) == phi) {
+        const c = s.of(x.rhs).single() orelse return null;
+        return if (c >= 1) .{ .step = c, .down = true } else null;
+    }
+    return null;
+}
+
+const Cond = struct { id: Id, truth: bool };
+
+/// Extracts up to 4 conjunctive condition literals that hold on the edge `parent -> cur`.
+fn edgeConds(s: *const facts.Store, parent: Block, cur: Block, out: *[4]Cond) usize {
+    const f = s.f;
+    const term = f.terminator(parent);
+    if (term.op != .branch or term.rhs == term.aux or term.lhs >= f.insts.len) return 0;
+    if (term.rhs != cur and term.aux != cur) return 0;
+    var stack: [4]Cond = undefined;
+    stack[0] = .{ .id = term.lhs, .truth = term.rhs == cur };
+    var top: usize = 1;
+    var n: usize = 0;
+    for (0..8) |_| {
+        if (top == 0 or n >= out.len) break;
+        top -= 1;
+        const item = stack[top];
+        const id = unwrapCopy(f, item.id);
+        if (id >= f.insts.len) continue;
+        const x = f.insts.get(id);
+        if (s.flag(x)) |fl| {
+            if (top < stack.len) {
+                stack[top] = .{ .id = fl.id, .truth = fl.truth == item.truth };
+                top += 1;
+                continue;
+            }
+        }
+        if ((x.op == .bit_and or x.op == .bit_or) and (x.op == .bit_and) == item.truth and
+            x.lhs < f.insts.len and x.rhs < f.insts.len and top + 2 <= stack.len)
+        {
+            stack[top] = .{ .id = x.lhs, .truth = item.truth };
+            stack[top + 1] = .{ .id = x.rhs, .truth = item.truth };
+            top += 2;
+            continue;
+        }
+        out[n] = .{ .id = id, .truth = item.truth };
+        n += 1;
+    }
+    return n;
+}
+
+fn unsignedOrder(f: *const F, cond: Cond) ?struct { small: Id, great: Id, strict: bool } {
+    const x = f.insts.get(cond.id);
+    if (x.lhs >= f.insts.len or x.rhs >= f.insts.len) return null;
+    if (f.insts.items(.ty)[x.lhs] != .u64 or f.insts.items(.ty)[x.rhs] != .u64) return null;
+    return switch (x.op) {
+        .cmp_ult, .cmp_ule => .{
+            .small = unwrapCopy(f, if (cond.truth) x.lhs else x.rhs),
+            .great = unwrapCopy(f, if (cond.truth) x.rhs else x.lhs),
+            .strict = (x.op == .cmp_ult) == cond.truth,
+        },
+        .subs_b => if (x.ty == .u64 or x.ty == .i1) .{
+            .small = unwrapCopy(f, if (cond.truth) x.lhs else x.rhs),
+            .great = unwrapCopy(f, if (cond.truth) x.rhs else x.lhs),
+            .strict = cond.truth,
+        } else null,
+        else => null,
+    };
+}
+
+fn isInvariant(s: *const facts.Store, h: Block, v: Id) bool {
+    return v < s.home.len and s.f.insts.items(.ty)[v] == .u64 and s.home[v] != h and s.tree.dominates(s.home[v], h);
+}
+
+/// Walks up the dominator tree from `edge_blk` to `h` collecting candidate invariant upper bounds for `phi`.
+fn collectCandidateBounds(s: *const facts.Store, h: Block, phi: Id, edge_blk: Block, bounds: *[8]Id) usize {
+    const f = s.f;
+    var n: usize = 0;
+    var cur = edge_blk;
+    for (0..16) |_| {
+        if (cur == h or cur == NONE) break;
+        const parent = s.tree.idom[cur];
+        if (parent == NONE or !s.tree.dominates(h, parent)) break;
+        if (f.predsOf(cur).len == 1 and f.predsOf(cur)[0] == parent) {
+            var conds: [4]Cond = undefined;
+            const nc = edgeConds(s, parent, cur, &conds);
+            for (conds[0..nc]) |c| {
+                const ord = unsignedOrder(f, c) orelse continue;
+                var cand: Id = NONE;
+                if (isInvariant(s, h, ord.great)) {
+                    if (ord.small == phi) {
+                        cand = ord.great;
+                    } else if (matchStep(s, phi, ord.small)) |st| {
+                        if (!st.down) cand = ord.great;
+                    }
+                }
+                if (cand == NONE and ord.great < f.insts.len) {
+                    const gv = f.insts.get(ord.great);
+                    if (gv.op == .sub and gv.ty == .u64 and unwrapCopy(f, gv.rhs) == phi and
+                        isInvariant(s, h, unwrapCopy(f, gv.lhs)) and s.of(ord.small).single() != null)
+                    {
+                        cand = unwrapCopy(f, gv.lhs);
+                    }
+                }
+                if (cand != NONE and std.mem.indexOfScalar(Id, bounds[0..n], cand) == null and n < bounds.len) {
+                    bounds[n] = cand;
+                    n += 1;
+                }
+            }
+        }
+        cur = parent;
+    }
+    return n;
+}
+
+/// Inductive step checker for `phi <= bound` (caller verifies base case `from <= bound` and single entry at `h`).
+/// Under induction hypothesis `phi_t <= bound`:
+/// - Form A (`(phi_t +% k) <= bound`): when `k == step_val`, the exact u64 backedge value `phi_t +% step_val` satisfies
+///   `<= bound` unconditionally (even if modular addition wrapped), while `nowrap` (needed for `from <= phi`) requires
+///   `bound_max <= full - k` or a dominating no-wrap guard. When `k != step_val`, `off_nowrap` is required so
+///   `phi_t + step_val <= phi_t + k <= bound`.
+/// - Form B (`(bound -% phi_t) >= need` with `need >= step_val`): by induction hypothesis `phi_t <= bound`, the
+///   subtraction cannot underflow, so `bound - phi_t >= step_val` implies `phi_t + step_val <= bound <= full` with
+///   neither underflow nor overflow on any reachable iteration.
+fn checkUpperGuard(
+    s: *const facts.Store,
+    h: Block,
+    phi: Id,
+    bound: Id,
+    bound_max: u64,
+    edge_blk: Block,
+    step_val: u64,
+) struct { preserves: bool, nowrap: bool } {
+    const f = s.f;
+    var preserves = false;
+    var nowrap = false;
+    var nowrap_k: u64 = 0;
+    var cur = edge_blk;
+    // First pass: check if an explicit add-no-wrap guard on `phi + k` dominates `edge_blk`.
+    for (0..16) |_| {
+        if (cur == h or cur == NONE) break;
+        const parent = s.tree.idom[cur];
+        if (parent == NONE or !s.tree.dominates(h, parent)) break;
+        if (f.predsOf(cur).len == 1 and f.predsOf(cur)[0] == parent) {
+            var conds: [4]Cond = undefined;
+            const nc = edgeConds(s, parent, cur, &conds);
+            for (conds[0..nc]) |c| {
+                if (unsignedOrder(f, c)) |ord| {
+                    if (!ord.strict and ord.small == phi) {
+                        if (matchStep(s, phi, ord.great)) |st| {
+                            if (!st.down and st.step > nowrap_k) nowrap_k = st.step;
+                        }
+                    }
+                } else {
+                    const cx = f.insts.get(c.id);
+                    if (cx.op == .adds_c and !c.truth) {
+                        if (unwrapCopy(f, cx.lhs) == phi) {
+                            if (s.of(cx.rhs).single()) |k| {
+                                if (k > nowrap_k) {
+                                    nowrap_k = k;
+                                }
+                            }
+                        } else if (unwrapCopy(f, cx.rhs) == phi) {
+                            if (s.of(cx.lhs).single()) |k| {
+                                if (k > nowrap_k) {
+                                    nowrap_k = k;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = parent;
+    }
+
+    cur = edge_blk;
+    for (0..16) |_| {
+        if (cur == h or cur == NONE) break;
+        const parent = s.tree.idom[cur];
+        if (parent == NONE or !s.tree.dominates(h, parent)) break;
+        if (f.predsOf(cur).len == 1 and f.predsOf(cur)[0] == parent) {
+            var conds: [4]Cond = undefined;
+            const nc = edgeConds(s, parent, cur, &conds);
+            for (conds[0..nc]) |c| {
+                const ord = unsignedOrder(f, c) orelse continue;
+                // Form A: `phi + k <= bound` / `phi + k < bound` (or `phi < bound` for `step == 1`).
+                if (ord.great == bound) {
+                    const k: u64 = if (ord.small == phi)
+                        0
+                    else if (matchStep(s, phi, ord.small)) |st|
+                        if (!st.down) st.step else continue
+                    else
+                        continue;
+                    const off_nowrap = k == 0 or bound_max <= full - k or nowrap_k >= k;
+                    if (k == step_val) {
+                        preserves = true;
+                        nowrap = nowrap or off_nowrap;
+                    } else if (k +| @intFromBool(ord.strict) >= step_val and off_nowrap) {
+                        preserves = true;
+                        nowrap = true;
+                    }
+                }
+                // Form B: `bound - phi >= need` with `need >= step`.
+                if (ord.great < f.insts.len) {
+                    const gv = f.insts.get(ord.great);
+                    if (gv.op == .sub and gv.ty == .u64 and unwrapCopy(f, gv.lhs) == bound and
+                        unwrapCopy(f, gv.rhs) == phi)
+                    {
+                        const c_val = s.of(ord.small).single() orelse continue;
+                        if (ord.strict and c_val == full) continue;
+                        const need = c_val + @intFromBool(ord.strict);
+                        if (need >= step_val) {
+                            preserves = true;
+                            nowrap = true;
+                        }
+                    }
+                }
+            }
+        }
+        cur = parent;
+    }
+    return .{ .preserves = preserves, .nowrap = nowrap };
+}
+
+/// Checks whether a guard dominating `edge_blk` proves `phi >= step` (so `phi - step` cannot underflow).
+fn hasLowerGuard(s: *const facts.Store, h: Block, phi: Id, edge_blk: Block, step_val: u64) bool {
+    const f = s.f;
+    var cur = edge_blk;
+    for (0..16) |_| {
+        if (cur == h or cur == NONE) break;
+        const parent = s.tree.idom[cur];
+        if (parent == NONE or !s.tree.dominates(h, parent)) break;
+        if (f.predsOf(cur).len == 1 and f.predsOf(cur)[0] == parent) {
+            var conds: [4]Cond = undefined;
+            const nc = edgeConds(s, parent, cur, &conds);
+            for (conds[0..nc]) |c| {
+                if (unsignedOrder(f, c)) |ord| {
+                    if (ord.great == phi) {
+                        const c_val = s.of(ord.small).single() orelse continue;
+                        if (ord.strict and c_val == full) continue;
+                        if (c_val + @intFromBool(ord.strict) >= step_val) return true;
+                    }
+                } else if (step_val == 1) {
+                    const cx = f.insts.get(c.id);
+                    if ((cx.op == .cmp_ne and c.truth) or (cx.op == .cmp_eq and !c.truth)) {
+                        const lhs = unwrapCopy(f, cx.lhs);
+                        const rhs = unwrapCopy(f, cx.rhs);
+                        if ((lhs == phi and s.of(rhs).single() == 0) or (rhs == phi and s.of(lhs).single() == 0)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        cur = parent;
+    }
+    return false;
 }

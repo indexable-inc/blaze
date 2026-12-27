@@ -1503,6 +1503,7 @@ test "splits excludes late parameters defined outside entry from splitting and e
     var b = try ssa.SsaBuilder.init(a, "late_param_split", &.{ .u64, .u64, .u64, .u64, .u64 }, .u64);
     const entry = try b.createBlock();
     const loop = try b.createBlock();
+    const loop2 = try b.createBlock();
     const exit = try b.createBlock();
     b.switchToBlock(entry);
     try b.sealBlock(entry);
@@ -1512,8 +1513,10 @@ test "splits excludes late parameters defined outside entry from splitting and e
     const outer = try b.param(4);
     try b.declareVar(0, .u64);
     try b.declareVar(1, .u64);
+    try b.declareVar(2, .u64);
     try b.writeVar(0, entry, n);
     try b.writeVar(1, entry, extra);
+    try b.writeVar(2, entry, n);
     try b.jump(loop);
 
     b.switchToBlock(loop);
@@ -1523,14 +1526,24 @@ test "splits excludes late parameters defined outside entry from splitting and e
     const next_i = try b.sub(i, try b.constU64(1));
     try b.writeVar(0, loop, next_i);
     try b.writeVar(1, loop, next_acc);
-    try b.branch(next_i, loop, exit);
+    try b.branch(next_i, loop, loop2);
     try b.sealBlock(loop);
+
+    b.switchToBlock(loop2);
+    const j = try b.readVar(2, loop2);
+    const acc2 = try b.readVar(1, loop2);
+    const next_acc2 = try b.add(try b.bitXor(acc2, outer), try b.add(j, outer));
+    const next_j = try b.sub(j, try b.constU64(1));
+    try b.writeVar(2, loop2, next_j);
+    try b.writeVar(1, loop2, next_acc2);
+    try b.branch(next_j, loop2, exit);
+    try b.sealBlock(loop2);
 
     b.switchToBlock(exit);
     try b.sealBlock(exit);
     // Late `.param` instruction placed outside block 0.
     const late = try b.param(1);
-    try b.ret(try b.add(try b.add(next_acc, late), try b.add(hot, outer)));
+    try b.ret(try b.add(try b.add(next_acc2, late), try b.add(hot, outer)));
     const f = try b.finish();
 
     const prev = regalloc.withheld;
@@ -1560,6 +1573,8 @@ test "splits excludes late parameters defined outside entry from splitting and e
         var exp: u64 = 9;
         var ii: u64 = 6;
         while (ii > 0) : (ii -= 1) exp = (exp ^ 13) +% (ii +% 13);
+        ii = 6;
+        while (ii > 0) : (ii -= 1) exp = (exp ^ 77) +% (ii +% 77);
         try t.expectEqual(exp +% 42 +% 13 +% 77, run(6, 42, 13, 9, 77));
     }
 }

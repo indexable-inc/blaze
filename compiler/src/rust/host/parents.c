@@ -17,7 +17,7 @@
 #include <unistd.h>
 
 #ifndef BLAZE_MACRO_PARENTS
-enum { OWN = 2 };
+enum { OWN = 3 };
 static char *own[OWN];
 static void find_shells(void *here);
 #define REFUSED(path) ((void)0)
@@ -25,11 +25,13 @@ static void find_shells(void *here);
 // Before `main`, so that no script can name other directories. A script does not see the variable either, and the
 // programs that it starts do not load this file.
 __attribute__((constructor)) static void start(void) {
-    const char *names[] = {"CARGO_MANIFEST_DIR", "OUT_DIR"};
+    const char *names[] = {"CARGO_MANIFEST_DIR", "OUT_DIR", "HOME"};
     for (int i = 0; i < 2; i++) {
         const char *path = getenv(names[i]);
         if (!path || !(own[i] = strdup(path))) _exit(68);
     }
+    const char *home = getenv(names[2]);
+    if (home && home[0] == '/' && !(own[2] = strdup(home))) _exit(68);
     unsetenv("DYLD_INSERT_LIBRARIES");
     find_shells((void *)start);
 }
