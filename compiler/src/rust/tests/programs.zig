@@ -1437,3 +1437,87 @@ test "rust.code array literals lower deref coercions across heterogeneous refere
     ;
     try expectSource(source, 37);
 }
+
+test "rust.code literal link_name calls local, foreign and archive symbols" {
+    const t = testing;
+    const prefix = if (@import("builtin").os.tag.isDarwin()) "\\x01_" else "\\x01";
+    try expectAcross(
+        "#[lang=\"sized\"] pub trait Sized {} #[lang=\"copy\"] pub trait Copy {} #[unsafe(no_mangle)] pub static BASE:i32 = 12;",
+        "#![no_main] use dep::Sized; mod local { #[unsafe(no_mangle)] pub extern \"C\" fn add_ten(x:i32)->i32 { x + 10 } #[unsafe(export_name=\"" ++
+            prefix ++
+            "exported_val\")] pub extern \"C\" fn hidden()->i32 { 5 } }" ++
+            " unsafe extern \"C\" { #[link_name=\"" ++
+            prefix ++
+            "add_ten\"] fn call_add(x:i32)->i32; #[link_name=\"" ++
+            prefix ++
+            "BASE\"] static REF_BASE:i32; fn exported_val()->i32; #[link_name=\"" ++
+            prefix ++
+            "abs\"] fn c_abs(x:i32)->i32; }" ++
+            " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe { call_add(REF_BASE) + exported_val() + c_abs(-10) } }",
+        .{ .rust2024, .rust2024 },
+        37,
+    );
+    const start = mono.fixture[0..comptime mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    const Case = struct {
+        target: @import("../../ir/ssa/mod.zig").convention.Target,
+        os: []const u8,
+        archive: mono.Archive,
+        decl: []const u8,
+        linked: bool,
+    };
+    for ([_]Case{
+        .{
+            .target = .sysv,
+            .os = "linux",
+            .archive = .{ .name = "answer", .bytes = @embedFile("x86_64-linux-gnu.a") },
+            .decl = "#[link(name=\"answer\",kind=\"static\")] unsafe extern \"C\" { #[link_name=\"\\x01answer\"] fn run()->i32; }",
+            .linked = true,
+        },
+        .{
+            .target = .win64,
+            .os = "windows",
+            .archive = .{ .name = "answer", .bytes = @embedFile("x86_64-windows-gnu.a") },
+            .decl = "#[link(name=\"answer\",kind=\"static\")] unsafe extern \"C\" { #[link_name=\"\\x01answer\"] fn run()->i32; }",
+            .linked = true,
+        },
+        .{
+            .target = .aapcs64,
+            .os = "linux",
+            .archive = .{ .name = "given", .bytes = @embedFile("archive_linux.a") },
+            .decl = "#[link(name=\"given\",kind=\"static\")] unsafe extern \"C\" { #[link_name=\"\\x01first\"] fn run(x:i32)->i32; }",
+            .linked = true,
+        },
+        .{
+            .target = .apple_arm64,
+            .os = "macos",
+            .archive = .{ .name = "given", .bytes = @embedFile("archive.a") },
+            .decl = "#[link(name=\"given\",kind=\"static\")] unsafe extern \"C\" { #[link_name=\"\\x01_first\"] fn run(x:i32)->i32; }",
+            .linked = true,
+        },
+        // On Mach-O, `\x01first` (without `_`) must not match the archive's `_first`.
+        .{
+            .target = .apple_arm64,
+            .os = "macos",
+            .archive = .{ .name = "given", .bytes = @embedFile("archive.a") },
+            .decl = "#[link(name=\"given\",kind=\"static\")] unsafe extern \"C\" { #[link_name=\"\\x01first\"] fn run(x:i32)->i32; }",
+            .linked = false,
+        },
+    }) |case| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{
+            .target = case.target,
+            .cfg = &.{.{ .key = "target_os", .value = case.os }},
+            .archives = &.{case.archive},
+        };
+        errdefer debug.print("{t} {s}: {?s}\n", .{ case.target, case.decl, out.fault });
+        const body = if (mem.eql(u8, case.archive.name, "answer"))
+            "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe { run() } }"
+        else
+            "#[unsafe(no_mangle)] pub extern \"C\" fn from_rust(x:i32)->i32 { x + 6 } #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe { run(0) } }";
+        try compile.single(a, try mem.concat(a, u8, &.{ start, case.decl, body }), null, &out);
+        const missing = try @import("../mono/linked.zig").unlinked(&out.module);
+        try t.expectEqual(case.linked, missing == null);
+    }
+}
