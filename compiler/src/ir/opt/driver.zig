@@ -20,16 +20,19 @@ const OptStats = pipeline.OptStats;
 /// Whoever keeps optimized functions from one build to the next. What it gives for a function has to be what the
 /// passes would make of it, so its key has all that they read: the body, the facts on its callees and `layout`.
 pub const Kept = struct {
+    pub const Stage = union(enum) { round: usize, final };
+
     context: *anyopaque,
     calls: *const struct {
         /// Before the workers of a round start.
         open: *const fn (
             *anyopaque,
-            round: usize,
+            stage: Stage,
             *const Module,
             ssa.CalleeFacts,
             []const u64,
             layout: bool,
+            settled: ?[]const bool,
         ) anyerror!void,
         /// From any worker, once for each function. True if `f` now is the result.
         take: *const fn (*anyopaque, Allocator, function: usize, f: *Function) anyerror!bool,
@@ -51,7 +54,7 @@ pub const OptimizeOptions = struct {
 
 const Round = struct {
     kept: ?Kept = null,
-    round: usize = 0,
+    stage: Kept.Stage = .{ .round = 0 },
     layout: bool = false,
     borrowed: bool = false,
     /// Nothing looks at a division after this round.
@@ -117,6 +120,7 @@ fn each(
     var n: usize = 0;
     for (module.functions.items, 0..) |*f, i| {
         if (modified) |mask| if (!mask[i]) continue;
+        if (f.absent()) continue;
         // A constant or a call of nothing cannot get smaller.
         if (goal == .compact and f.insts.len < 5) continue;
         if (choices.sleeps(i)) continue;
@@ -149,7 +153,15 @@ fn each(
         for (module.functions.items, counts) |*f, *slot| slot.* = f.profile_count;
         break :blk counts;
     } else &.{};
-    if (round.kept) |kept| try kept.calls.open(kept.context, round.round, module, callees, callee_counts, round.layout);
+    if (round.kept) |kept| try kept.calls.open(
+        kept.context,
+        round.stage,
+        module,
+        callees,
+        callee_counts,
+        round.layout,
+        round.settled,
+    );
     var batch: Batch = .{
         .module = module,
         .callees = callees,
@@ -231,7 +243,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         }
         total.merge(try each(.release, allocator, module, modified, team, .{
             .kept = opts.kept,
-            .round = round,
+            .stage = .{ .round = round },
             .layout = opts.hot_cold_layout,
             .borrowed = round == 0 and opts.borrowed,
             .last = false,
@@ -265,6 +277,12 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
         if (peval_hits == 0 and inlined == 0 and module.functions.items.len == before) break;
         @memset(changes[before..module.functions.items.len], true);
     }
+    // Inlining leaves most callees unreachable; drop them before post-inlining passes and final cleanup.
+    try @import("reach.zig").run(allocator, module, .functions);
+    std.debug.assert(module.functions.items.len <= changes.len);
+    for (module.functions.items, 0..) |*f, i| {
+        if (f.absent()) changes[i] = false;
+    }
     if (runs(.tail_cycles)) try @import("tail_cycle.zig").run(allocator, scratch, module, changes);
     try Trace.capture(module, "tail-cycle");
     if (opts.vectors and runs(.transfers)) try @import("transfers.zig").comparisons(allocator, module, changes);
@@ -279,6 +297,7 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     @memset(settled, false);
     var copies: @import("short_copies.zig") = .{};
     for (module.functions.items, 0..) |*f, i| {
+        if (f.absent()) continue;
         const forgot = pipeline.forget(f, .words);
         var local = heap.ArenaAllocator.init(heap.smp_allocator);
         defer local.deinit();
@@ -309,6 +328,8 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
     const again = mem.findScalar(bool, changes[0..module.functions.items.len], true) != null;
     if (pending == null and again) {
         total.merge(try each(.release, allocator, module, changes[0..module.functions.items.len], team, .{
+            .kept = opts.kept,
+            .stage = .final,
             .settled = settled,
             .layout = opts.hot_cold_layout,
             .vectors = opts.vectors,

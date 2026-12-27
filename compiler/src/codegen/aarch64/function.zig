@@ -581,12 +581,14 @@ const Emitter = struct {
                         .word_idx = patch_idx,
                         .target_fn = aux,
                         .rd = rd,
+                        .site = i,
                     });
                 } else {
                     try e.rodata_patches.append(e.patch_allocator, .{
                         .word_idx = patch_idx,
                         .rodata_offset = lhs,
                         .rd = rd,
+                        .site = i,
                     });
                 }
                 if (dst.tag != .reg) try emitStoreToLoc(e.allocator, e.code, dst, rd);
@@ -597,12 +599,18 @@ const Emitter = struct {
                 const patch_idx: u32 = @intCast(e.code.items.len);
                 try e.code.appendSlice(e.allocator, &.{ enc.NOP, enc.NOP });
                 if (op == .extern_addr) {
-                    try e.extern_patches.append(e.allocator, .{ .word_idx = patch_idx, .sym_id = lhs, .rd = rd });
+                    try e.extern_patches.append(e.allocator, .{
+                        .word_idx = patch_idx,
+                        .sym_id = lhs,
+                        .rd = rd,
+                        .site = i,
+                    });
                 } else {
                     try e.global_patches.append(e.allocator, .{
                         .word_idx = patch_idx,
                         .target = .{ .global = lhs },
                         .rd = rd,
+                        .site = i,
                     });
                 }
                 if (dst.tag != .reg) try emitStoreToLoc(e.allocator, e.code, dst, rd);
@@ -615,6 +623,7 @@ const Emitter = struct {
                     .word_idx = patch_idx,
                     .target = .{ .thread = lhs },
                     .rd = 0,
+                    .site = i,
                 });
                 try emitStoreToLoc(e.allocator, e.code, dst, 0);
             },

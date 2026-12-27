@@ -26,6 +26,24 @@ pub const GlobalPatch = struct {
     /// Bytes after the start of a thread-local, for a part of an address.
     offset: u32 = 0,
     rd: u5,
+    /// Machine input has no SSA site and never enters the native store.
+    site: ssa.ValueId = ssa.NONE,
+
+    pub fn rebind(p: *GlobalPatch, f: *const Function) bool {
+        if (p.site >= f.insts.len) return false;
+        const op = f.insts.items(.op)[p.site];
+        switch (p.target) {
+            .global => {
+                if (op != .global_addr) return false;
+                p.target = .{ .global = f.insts.items(.lhs)[p.site] };
+            },
+            .thread => {
+                if (op != .thread_addr) return false;
+                p.target = .{ .thread = f.insts.items(.lhs)[p.site] };
+            },
+        }
+        return true;
+    }
 
     /// How many instructions of aarch64 the site is. An `adrp` and an `add` or a load give any other address.
     pub fn words(p: GlobalPatch) u32 {
@@ -50,6 +68,14 @@ pub const ExternPatch = struct {
     part: Part = .site,
     sym_id: u32,
     rd: u5,
+    /// Machine input has no SSA site and never enters the native store.
+    site: ssa.ValueId = ssa.NONE,
+
+    pub fn rebind(p: *ExternPatch, f: *const Function) bool {
+        if (p.site >= f.insts.len or f.insts.items(.op)[p.site] != .extern_addr) return false;
+        p.sym_id = f.insts.items(.lhs)[p.site];
+        return true;
+    }
 
     /// Like `GlobalPatch.words`.
     pub fn words(p: ExternPatch) u32 {
@@ -114,12 +140,28 @@ pub const FnAddrPatch = struct {
     part: Part = .site,
     target_fn: FnId,
     rd: u5,
+    /// Machine input has no SSA site and never enters the native store.
+    site: ssa.ValueId = ssa.NONE,
+
+    pub fn rebind(p: *FnAddrPatch, f: *const Function) bool {
+        if (p.site >= f.insts.len or f.insts.items(.op)[p.site] != .fn_ptr) return false;
+        p.target_fn = f.insts.items(.aux)[p.site];
+        return true;
+    }
 };
 
 pub const RodataPatch = struct {
     word_idx: u32,
     rodata_offset: u32,
     rd: u5,
+    /// Machine input has no SSA site and never enters the native store.
+    site: ssa.ValueId = ssa.NONE,
+
+    pub fn rebind(p: *RodataPatch, f: *const Function) bool {
+        if (p.site >= f.insts.len or f.insts.items(.op)[p.site] != .str_ptr) return false;
+        p.rodata_offset = f.insts.items(.lhs)[p.site];
+        return true;
+    }
 };
 
 /// What replaces references to the imports that the module itself defines.
