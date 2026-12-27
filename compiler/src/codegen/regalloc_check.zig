@@ -1454,6 +1454,43 @@ pub fn For(comptime Isa: type) type {
             return null;
         }
 
+        /// Explicit native SSA load/store targeting a `stack_alloc` at its exact SSA offset when
+        /// `[off, off + width)` exceeds the object's size (e.g. a dynamically unreachable branch).
+        /// Never applies in SFI mode and never matches a spill/reload or a mismatched offset/width.
+        fn outOfBoundsStackObject(c: *Self, s: Step, offset: i64, k: usize) ?u28 {
+            if (c.in.sfi or c.block == NONE) return null;
+            const u: u32 = switch (s.kind) {
+                .store => blk: {
+                    if (k == 0 and c.last == c.first + 1) break :blk c.first;
+                    if (s.b != NO and c.last == c.first + 2) break :blk c.first + @as(u32, @intCast(k));
+                    return null;
+                },
+                .load => blk: {
+                    if (s.signed) {
+                        if (k != 0 or !c.signedLoadOk(s.width)) return null;
+                        break :blk c.lhs[c.lhs[c.first]];
+                    }
+                    if (c.ops[c.first].isLoad()) {
+                        if (k == 0 and (c.last == c.first + 1 or s.mem_arith != .none)) break :blk c.first;
+                        if (s.rd2 != NO and c.last == c.first + 2) break :blk c.first + @as(u32, @intCast(k));
+                    }
+                    return null;
+                },
+                else => return null,
+            };
+            const op = c.ops[u];
+            if (if (s.kind == .store) !op.isStore() else !op.isLoad()) return null;
+            if (s.width != op.accessWidth()) return null;
+            const ptr = c.lhs[u];
+            if (ptr >= c.ops.len or c.ops[ptr] != .stack_alloc) return null;
+            const base = c.objectAt(ptr) orelse return null;
+            const ssa_off: i64 = if (s.kind == .store) c.aux[u] else c.rhs[u];
+            if (offset != base + ssa_off) return null;
+            const bit = c.leaf(ptr) orelse return null;
+            c.seen |= bit;
+            return bit;
+        }
+
         /// Reject reading a vector or opmask register whose available width is narrower than the consumer requires.
         fn checkVecWidth(c: *Self, r: u8, want: u8) Error!void {
             if (r >= K0 and r < K0 + 8) {
@@ -2087,7 +2124,15 @@ pub fn For(comptime Isa: type) type {
                     c.write(rd, .junk);
                     continue;
                 }
-                if (c.object(o, s.width)) |bit| {
+                var oob_stack = false;
+                const obj_bit = c.object(o, s.width) orelse blk: {
+                    if (c.outOfBoundsStackObject(s, o, k)) |bit| {
+                        oob_stack = true;
+                        break :blk bit;
+                    }
+                    break :blk null;
+                };
+                if (obj_bit) |bit| {
                     if (s.signed) {
                         const load_id = c.lhs[c.lhs[c.first]];
                         if (c.objectAt(c.lhs[load_id])) |base| {
@@ -2099,7 +2144,7 @@ pub fn For(comptime Isa: type) type {
                     try c.checkMemArith(s, old, old_temp_val, bit);
                     try c.addressed(s, bit);
                     var cell = c.temp(bit | old, @intCast(k));
-                    if (s.width == 8 and c.ops[c.last - 1] == .ret) {
+                    if (!oob_stack and s.width == 8 and c.ops[c.last - 1] == .ret) {
                         cell = .{ .tag = .mem, .deps = bit, .val = @intCast(o) };
                     }
                     c.write(rd, cell);
@@ -2157,14 +2202,19 @@ pub fn For(comptime Isa: type) type {
                 }
                 var where: u28 = 0;
                 if (offset) |base| {
-                    where = c.object(base, s.width) orelse {
+                    var oob_stack = false;
+                    where = c.object(base, s.width) orelse blk: {
+                        if (c.outOfBoundsStackObject(s, base, 0)) |bit| {
+                            oob_stack = true;
+                            break :blk bit;
+                        }
                         const at_slot = c.slotOf(base) orelse
                             return c.fail(.frame_overlap, @intCast(@max(base, 0)), NONE, .junk);
                         if (s.width != 8) return c.fail(.unsupported, SLOTS + at_slot, NONE, .junk);
                         try c.setSlot(at_slot, try c.constant(s.imm));
                         return;
                     };
-                    if (c.slotOf(base)) |at_slot| try c.setSlot(at_slot, .junk);
+                    if (!oob_stack) if (c.slotOf(base)) |at_slot| try c.setSlot(at_slot, .junk);
                     if (c.ops[c.first] == .call or c.ops[c.first] == .call_indirect) {
                         return c.fail(.unsupported, NONE, NONE, .junk);
                     }
@@ -2216,7 +2266,12 @@ pub fn For(comptime Isa: type) type {
                 var where: u28 = 0;
                 if (offset) |base| {
                     const o = base + @as(i64, @intCast(k)) * s.width;
-                    where = c.object(o, s.width) orelse {
+                    var oob_stack = false;
+                    where = c.object(o, s.width) orelse blk: {
+                        if (c.outOfBoundsStackObject(s, o, k)) |bit| {
+                            oob_stack = true;
+                            break :blk bit;
+                        }
                         if (c.block == NONE and o >= c.lo and o < c.hi) continue; // va_list register save
                         const at_slot = c.slotOf(o) orelse
                             return c.fail(.frame_overlap, @intCast(@max(o, 0)), NONE, .junk);
@@ -2232,7 +2287,7 @@ pub fn For(comptime Isa: type) type {
                         continue;
                     };
                     // A store through an argument area ends what its slot held.
-                    if (c.slotOf(o)) |at_slot| try c.setSlot(at_slot, .junk);
+                    if (!oob_stack) if (c.slotOf(o)) |at_slot| try c.setSlot(at_slot, .junk);
                     if (c.ops[c.first] == .call or c.ops[c.first] == .call_indirect) {
                         try c.storeHalf(o, r);
                         continue;
