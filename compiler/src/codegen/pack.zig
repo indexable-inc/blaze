@@ -8,14 +8,28 @@ const squeeze = @import("../fast/squeeze.zig");
 const add = ssa.digest.add;
 const publication = @import("../store/publication.zig");
 
-const Hash = std.crypto.hash.sha2.Sha256;
+const Hash = std.crypto.hash.Blake3;
 const mem = std.mem;
+const testing = std.testing;
 pub const Key = [32]u8;
 const A = std.mem.Allocator;
 const S = []const u8;
 const Io = std.Io;
 
 pub const Goal = enum { build, speed, size };
+
+/// Which cache file and namespace a pack serves.
+pub const Stage = union(enum) {
+    native,
+    round: usize,
+    final,
+};
+
+fn finish(h: *Hash) Key {
+    var out: Key = undefined;
+    h.final(&out);
+    return out;
+}
 
 pub const Options = struct {
     files: if (builtin.is_test) ?*Files else void = if (builtin.is_test) null else {},
@@ -61,10 +75,10 @@ fn namespace(
     target: S,
     cpu: @import("../cpu_features.zig").CpuFeatures,
     personality: bool,
-    round: ?usize,
+    stage: Stage,
 ) Key {
     var h = Hash.init(.{});
-    h.update("blaze.pack.v2");
+    h.update("blaze.pack.v3");
     h.update(&@import("sources").native);
     add(&h, @as(S, builtin.zig_version_string));
     add(&h, .{
@@ -72,24 +86,28 @@ fn namespace(
         builtin.mode,              builtin.is_test,
         target,                    cpu.mask(),
         personality,               options.goal,
-        round,                     @import("../ir/opt.zig").passes.key(),
+        stage,                     @import("../ir/opt.zig").passes.key(),
     });
     if (builtin.is_test) add(&h, options.omit_instructions);
-    return h.finalResult();
+    return finish(&h);
 }
 
 test "native pack domain ignores output paths and topology but distinguishes instructions" {
-    const a = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{}, false, null);
+    const a = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{}, false, .native);
     const b = namespace(
         .{ .name = "/b/out" },
         "aarch64_macos",
         .{ .perflevel0_cpus = 4, .l1d_bytes = 65536 },
         false,
-        null,
+        .native,
     );
-    const c = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{ .crc32 = true }, false, null);
-    try std.testing.expectEqualSlices(u8, &a, &b);
-    try std.testing.expect(!mem.eql(u8, &a, &c));
+    const c = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{ .crc32 = true }, false, .native);
+    const d = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{}, false, .{ .round = 0 });
+    const e = namespace(.{ .name = "/a/out" }, "aarch64_macos", .{}, false, .final);
+    try testing.expectEqualSlices(u8, &a, &b);
+    try testing.expect(!mem.eql(u8, &a, &c));
+    try testing.expect(!mem.eql(u8, &a, &d));
+    try testing.expect(!mem.eql(u8, &d, &e));
 }
 
 pub const Store = struct {
@@ -110,19 +128,28 @@ pub const Store = struct {
         target: S,
         cpu: @import("../cpu_features.zig").CpuFeatures,
         m: *const ssa.Module,
-        round: ?usize,
+        stage: Stage,
     ) !Store {
-        const domain = namespace(options, target, cpu, m.personality != null, round);
+        const domain = namespace(options, target, cpu, m.personality != null, stage);
         const slot: u8 = @truncate(std.hash.Wyhash.hash(0, options.name));
-        const path = if (round) |r|
-            try std.fmt.allocPrint(a, "{s}/.blaze/store/opt-1/{x:0>2}.{s}.{d}", .{
+        const path = switch (stage) {
+            .round => |r| try std.fmt.allocPrint(a, "{s}/.blaze/store/opt-1/{x:0>2}.{s}.{d}", .{
                 home,
                 slot,
                 @tagName(options.goal),
                 r,
-            })
-        else
-            try std.fmt.allocPrint(a, "{s}/.blaze/store/native-1/{x:0>2}", .{ home, slot });
+            }),
+            .final => try std.fmt.allocPrint(a, "{s}/.blaze/store/opt-1/{x:0>2}.{s}.final", .{
+                home,
+                slot,
+                @tagName(options.goal),
+            }),
+            .native => try std.fmt.allocPrint(a, "{s}/.blaze/store/native-1/{x:0>2}.{s}", .{
+                home,
+                slot,
+                @tagName(options.goal),
+            }),
+        };
         var s: Store = .{
             .a = a,
             .io = io,
@@ -148,11 +175,13 @@ pub const Store = struct {
         var h = Hash.init(.{});
         h.update(&s.domain);
         h.update(bytes);
-        return h.finalResult();
+        return finish(&h);
     }
 
     fn read(s: *Store, bytes: S, base: bool) !void {
         if (bytes.len < 32 or !mem.eql(u8, bytes[0..32], &s.sum(bytes[32..]))) return;
+        const estimate: u32 = @intCast(@min(s.keys.len, bytes.len / 64));
+        if (estimate != 0) try s.rows.ensureUnusedCapacity(s.a, estimate);
         var rest = bytes[32..];
         while (rest.len >= 36) {
             const n = mem.readInt(u32, rest[32..36], .little);
@@ -171,11 +200,13 @@ pub const Store = struct {
         return .{ .by = {}, .bytes = old.bytes };
     }
 
-    pub fn publish(s: *Store, results: anytype, comptime encode: anytype) A.Error!void {
+    pub fn publish(s: *Store, results: anytype, ctx: anytype, comptime encode: anytype) A.Error!void {
+        var checked: usize = 0;
         var outside: usize = 0;
         var made: usize = 0;
         for (s.keys) |maybe| {
             const key = maybe orelse continue;
+            checked += 1;
             if (s.rows.get(key)) |old| {
                 s.hits += 1;
                 if (old.base) continue;
@@ -183,28 +214,34 @@ pub const Store = struct {
             outside += 1;
         }
         if (made == 0) return;
-        const replace = outside > s.keys.len / 8;
+        const replace = outside > checked / 8;
         var w: squeeze.Writer = .{ .by = {}, .a = s.a };
         var seen: std.AutoHashMapUnmanaged(Key, void) = .empty;
         var misses: usize = 0;
         var payload_bytes: usize = 0;
-        for (s.keys, results) |maybe, *result| {
+        for (s.keys, results, 0..) |maybe, *result, i| {
             const key = maybe orelse continue;
             const old = s.rows.get(key);
             if (!replace and old != null and old.?.base) continue;
-            if ((try seen.getOrPut(s.a, key)).found_existing) continue;
+            if (seen.contains(key)) continue;
+            const row_start = w.bytes.items.len;
             try w.bytes.appendSlice(s.a, &key);
             const pos = w.bytes.items.len;
             try w.bytes.appendNTimes(s.a, 0, 4);
             if (old) |row| {
                 try w.bytes.appendSlice(s.a, row.bytes);
             } else {
-                if (!try encode(&w, result)) return;
+                if (!try encode(&w, ctx, i, result)) {
+                    w.bytes.items.len = row_start;
+                    continue;
+                }
                 misses += 1;
                 payload_bytes += w.bytes.items.len - pos - 4;
             }
+            try seen.put(s.a, key, {});
             mem.writeInt(u32, w.bytes.items[pos..][0..4], @intCast(w.bytes.items.len - pos - 4), .little);
         }
+        if (misses == 0) return;
         if (@import("../accel/platform.zig").timing()) {
             std.debug.print("pack {s} missing functions {d} distinct {d} key bytes {d} payload bytes {d}\n", .{
                 s.paths[0],    made, misses, misses * @sizeOf(Key),
@@ -296,7 +333,7 @@ pub const Batch = struct {
 };
 
 test "native pack keeps the code of a program whatever its size" {
-    const t = std.testing;
+    const t = testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -304,7 +341,7 @@ test "native pack keeps the code of a program whatever its size" {
     const a = arena.allocator();
     const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "pack" });
     const large = struct {
-        fn save(w: *squeeze.Writer, result: *const u8) A.Error!bool {
+        fn save(w: *squeeze.Writer, _: void, _: usize, result: *const u8) A.Error!bool {
             try w.bytes.appendNTimes(w.a, result.*, 33 << 20);
             return true;
         }
@@ -322,13 +359,13 @@ test "native pack keeps the code of a program whatever its size" {
         };
         if (try publication.read(t.io, Io.Dir.cwd(), path, a, .@"1")) |bytes| try s.read(bytes, true);
         for (results, 0..) |x, i| if (s.lookup(i, @splat(x))) |r| try t.expectEqual(x, r.bytes[r.bytes.len - 1]);
-        try s.publish(&results, large);
+        try s.publish(&results, {}, large);
         try t.expectEqual(hits, s.hits);
     }
 }
 
 test "native pack exchange loses repeats and reorders replies" {
-    const t = std.testing;
+    const t = testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -375,4 +412,87 @@ test "native pack exchange loses repeats and reorders replies" {
         const got = local.lookup(i, @splat(@intCast(i))) orelse return error.TestUnexpectedResult;
         try t.expectEqualSlices(u8, expected, got.bytes);
     }
+}
+
+test "native pack compacts sparse rounds against checked entries and separates goals" {
+    const t = testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files: Files = .{ .a = a };
+    defer files.deinit();
+    var m: ssa.Module = .{};
+    for (0..64) |_| _ = try m.addFunction(a, .{ .name = "" });
+    const results: [64]u8 = @splat(9);
+    const save = struct {
+        fn run(w: *squeeze.Writer, _: void, _: usize, x: *const u8) A.Error!bool {
+            try w.one(u8, x);
+            return true;
+        }
+    }.run;
+
+    var speed = try Store.openPack(
+        a,
+        t.io,
+        "home",
+        .{ .name = "sparse", .goal = .speed, .files = &files },
+        "x86_64_linux",
+        .{},
+        &m,
+        .native,
+    );
+    // Only 2 of 64 module slots are checked: must promote straight to base rather than rewriting .changes.
+    for ([_]usize{ 0, 1 }) |idx| _ = speed.lookup(idx, @splat(@intCast(idx + 1)));
+    try speed.publish(&results, {}, save);
+    try t.expect(files.contents.contains(speed.paths[0]));
+    try t.expect(!files.contents.contains(speed.paths[1]));
+
+    // A build-goal native pack uses a distinct path and must not evict the speed pack.
+    var dev = try Store.openPack(
+        a,
+        t.io,
+        "home",
+        .{ .name = "sparse", .goal = .build, .files = &files },
+        "x86_64_linux",
+        .{},
+        &m,
+        .native,
+    );
+    try t.expect(!mem.eql(u8, speed.paths[0], dev.paths[0]));
+    _ = dev.lookup(0, @splat(99));
+    try dev.publish(&results, {}, save);
+
+    var reopened = try Store.openPack(
+        a,
+        t.io,
+        "home",
+        .{ .name = "sparse", .goal = .speed, .files = &files },
+        "x86_64_linux",
+        .{},
+        &m,
+        .native,
+    );
+    for ([_]usize{ 0, 1 }) |idx| try t.expect(reopened.lookup(idx, @splat(@intCast(idx + 1))) != null);
+
+    // If every new row fails encoding on a replace batch, keep the existing base pack intact.
+    const before = try a.dupe(u8, files.contents.get(speed.paths[0]).?);
+    const fail = struct {
+        fn run(_: *squeeze.Writer, _: void, _: usize, _: *const u8) A.Error!bool {
+            return false;
+        }
+    }.run;
+    var failing = try Store.openPack(
+        a,
+        t.io,
+        "home",
+        .{ .name = "sparse", .goal = .speed, .files = &files },
+        "x86_64_linux",
+        .{},
+        &m,
+        .native,
+    );
+    _ = failing.lookup(0, @splat(77));
+    try failing.publish(&results, {}, fail);
+    try t.expectEqualSlices(u8, before, files.contents.get(speed.paths[0]).?);
+    try t.expect(!files.contents.contains(speed.paths[1]));
 }

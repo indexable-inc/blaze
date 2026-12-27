@@ -120,7 +120,10 @@ pub const FunctionCode = struct {
 
         pub fn rebind(x: Saved, f: *const ssa.Function) bool {
             for (x.refs) |*ref| {
-                if (ref.* == .call and !ref.call.rebind(f)) return false;
+                const ok = switch (ref.*) {
+                    inline else => |*p| p.rebind(f),
+                };
+                if (!ok) return false;
             }
             return true;
         }

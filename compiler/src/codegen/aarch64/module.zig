@@ -59,7 +59,9 @@ const FnCompiled = struct {
         mask: u32,
 
         pub fn rebind(x: Saved, f: *const ssa.Function) bool {
-            for (x.calls) |*p| if (!p.rebind(f)) return false;
+            inline for (.{ x.calls, x.addresses, x.rodata, x.globals, x.externs }) |patches| {
+                for (patches) |*p| if (!p.rebind(f)) return false;
+            }
             return true;
         }
     };

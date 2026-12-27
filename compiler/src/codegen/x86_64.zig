@@ -4381,26 +4381,31 @@ const Lower = struct {
                 }
                 const code_offset = math.cast(u32, machine_code.items.len) orelse return error.RipOutOfRange;
                 const rd: u5 = @backingInt(dst_reg);
+                const site: ssa.ValueId = @intCast(inst_index);
                 try lowering.refs.append(a, switch (ssa_inst.op) {
                     .global_addr => .{ .global = .{
                         .word_idx = code_offset - 4,
                         .target = .{ .global = ssa_inst.lhs },
                         .rd = rd,
+                        .site = site,
                     } },
                     .extern_addr => .{ .external = .{
                         .word_idx = code_offset - 4,
                         .sym_id = ssa_inst.lhs,
                         .rd = rd,
+                        .site = site,
                     } },
                     .str_ptr => .{ .data = .{
                         .word_idx = code_offset - 4,
                         .rodata_offset = ssa_inst.lhs,
                         .rd = rd,
+                        .site = site,
                     } },
                     .fn_ptr => .{ .function = .{
                         .word_idx = code_offset - 4,
                         .target_fn = ssa_inst.aux,
                         .rd = rd,
+                        .site = site,
                     } },
                     else => unreachable,
                 });
@@ -4414,6 +4419,7 @@ const Lower = struct {
                     .word_idx = code_offset,
                     .target = .{ .thread = ssa_inst.lhs },
                     .rd = 0,
+                    .site = @intCast(inst_index),
                 } });
             },
             .v128, .encoded, .load128, .peek128, .store128 => return error.UnsupportedOp,
