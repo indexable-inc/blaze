@@ -8,6 +8,7 @@ const A = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
 const heap = std.heap;
+const assert = std.debug.assert;
 
 const apple = "-apple-";
 const target_flag = "-target";
@@ -52,6 +53,24 @@ pub const names = blk: {
 
 /// Maximum standard input bytes forwarded from the shim for a single C/C++ compiler invocation.
 pub const stdin_limit_bytes: usize = 1 << 20;
+/// Maximum bytes read from a single `@<file>` response file.
+pub const response_file_limit_bytes: usize = 1 << 20;
+/// Maximum total arguments produced after expanding `@<file>` response files.
+pub const response_args_limit: u32 = 4096;
+/// Maximum total argument bytes produced after expanding `@<file>` response files.
+pub const response_total_bytes_limit: usize = 1 << 20;
+/// Maximum nesting depth of `@<file>` response files.
+pub const response_depth_limit: u32 = 4;
+/// Maximum response files opened for a single tool command.
+pub const response_files_limit: u32 = 64;
+
+comptime {
+    assert(response_file_limit_bytes > 0);
+    assert(response_file_limit_bytes <= response_total_bytes_limit);
+    assert(response_args_limit > 0);
+    assert(response_depth_limit > 0);
+    assert(response_files_limit > 0);
+}
 
 /// One command as the shim wrote it down. The script can write anything here.
 /// `files` are those that a `rustc` command names; `stdin_b64` holds base64-encoded standard input
@@ -93,6 +112,145 @@ fn isToldFlag(arg: S) bool {
 
 fn takesValue(arg: S) bool {
     return equals(arg, &.{ target_flag, "--target", "-arch", "-o", "--param", "-z", "-Wl,-z" }) or equals(arg, paired);
+}
+
+/// Whether `program` is a known C/C++ compiler command.
+pub fn isCompiler(program: S) bool {
+    for (installed) |tool| {
+        if (mem.eql(u8, tool.name, program)) return tool.mode == .cc or tool.mode == .@"c++";
+    }
+    return false;
+}
+
+/// Whether `program` is a known C toolchain command whose `@<file>` arguments are expanded.
+/// macOS `ar` treats `@<file>` as a literal filename (refused in `unknown()`).
+pub fn expandsResponseFiles(call: Call, program: S) bool {
+    if (mem.eql(u8, program, "ar") and mem.find(u8, call.host, apple) != null) return false;
+    for (installed) |tool| {
+        if (mem.eql(u8, tool.name, program)) return true;
+    }
+    return false;
+}
+
+fn isResponseSpace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0b or c == 0x0c;
+}
+
+fn isDoubleQuoteEscape(c: u8) bool {
+    return c == '"' or c == '\\' or c == '$' or c == '`';
+}
+
+fn appendResponseByte(
+    a: A,
+    buf: *ArrayList(u8),
+    total_bytes: *usize,
+    max_bytes: usize,
+    c: u8,
+    why: *S,
+) Refused!void {
+    if (total_bytes.* >= max_bytes) {
+        why.* = try std.fmt.allocPrint(a, "response file arguments exceed {d} bytes", .{max_bytes});
+        return error.InvalidNativeArgument;
+    }
+    total_bytes.* += 1;
+    try buf.append(a, c);
+}
+
+fn flushResponseToken(a: A, out: *ArrayList(S), buf: *ArrayList(u8), max_tokens: u32, why: *S) Refused!void {
+    if (out.items.len >= max_tokens) {
+        why.* = try std.fmt.allocPrint(a, "response file exceeds {d} arguments", .{max_tokens});
+        return error.InvalidNativeArgument;
+    }
+    try out.append(a, try a.dupe(u8, buf.items));
+    buf.clearRetainingCapacity();
+}
+
+const TokenState = struct {
+    out: ArrayList(S) = .empty,
+    buf: ArrayList(u8) = .empty,
+    in_token: bool = false,
+    quote: enum { none, single, double } = .none,
+    total_bytes: usize = 0,
+};
+
+fn stepUnquoted(
+    a: A,
+    st: *TokenState,
+    text: S,
+    i: *usize,
+    max_tokens: u32,
+    max_bytes: usize,
+    why: *S,
+) Refused!void {
+    const c = text[i.*];
+    if (isResponseSpace(c)) {
+        if (!st.in_token) return;
+        try flushResponseToken(a, &st.out, &st.buf, max_tokens, why);
+        st.in_token = false;
+    } else if (c == '\'') {
+        st.in_token = true;
+        st.quote = .single;
+    } else if (c == '"') {
+        st.in_token = true;
+        st.quote = .double;
+    } else if (c == '\\') {
+        i.* += 1;
+        if (i.* == text.len) {
+            why.* = "unterminated escape in response file";
+            return error.InvalidNativeArgument;
+        }
+        if (text[i.*] == '\n') return;
+        if (text[i.*] == 0) {
+            why.* = "NUL byte in response file";
+            return error.InvalidNativeArgument;
+        }
+        st.in_token = true;
+        try appendResponseByte(a, &st.buf, &st.total_bytes, max_bytes, text[i.*], why);
+    } else {
+        st.in_token = true;
+        try appendResponseByte(a, &st.buf, &st.total_bytes, max_bytes, c, why);
+    }
+}
+
+/// Splits response-file text using GNU libiberty quoting rules: whitespace separates tokens,
+/// `'...'` quotes literally, `"..."` quotes with `\"`, `\\`, `\$`, `` \` ``, and `\<LF>` line
+/// continuation, and `\` outside quotes removes `\<LF>` or escapes the next byte.
+/// Intentionally stricter than libiberty: rejects NUL bytes, unterminated quotes, trailing `\`,
+/// and token/byte budgets (`max_tokens`, `max_bytes`).
+pub fn tokenizeResponseFile(a: A, text: S, max_tokens: u32, max_bytes: usize, why: *S) Refused![]const S {
+    assert(max_bytes <= response_total_bytes_limit);
+    assert(max_tokens <= response_args_limit + response_files_limit);
+    var st: TokenState = .{};
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == 0) {
+            why.* = "NUL byte in response file";
+            return error.InvalidNativeArgument;
+        }
+        switch (st.quote) {
+            .none => try stepUnquoted(a, &st, text, &i, max_tokens, max_bytes, why),
+            .single => if (c == '\'') {
+                st.quote = .none;
+            } else try appendResponseByte(a, &st.buf, &st.total_bytes, max_bytes, c, why),
+            .double => if (c == '"') {
+                st.quote = .none;
+            } else if (c == '\\' and i + 1 < text.len and text[i + 1] == '\n') {
+                i += 1;
+            } else if (c == '\\' and i + 1 < text.len and isDoubleQuoteEscape(text[i + 1])) {
+                i += 1;
+                try appendResponseByte(a, &st.buf, &st.total_bytes, max_bytes, text[i], why);
+            } else try appendResponseByte(a, &st.buf, &st.total_bytes, max_bytes, c, why),
+        }
+    }
+    if (st.quote != .none) {
+        why.* = "unterminated quote in response file";
+        return error.InvalidNativeArgument;
+    }
+    if (st.in_token) try flushResponseToken(a, &st.out, &st.buf, max_tokens, why);
+    assert(st.out.items.len <= max_tokens);
+    assert(st.total_bytes <= max_bytes);
+    return st.out.items;
 }
 
 /// Whether a C/C++ compiler invocation reads standard input via a single standalone `-` input operand.
@@ -1005,4 +1163,112 @@ test "rust.host native tool detects standalone dash standard input only for C an
     }) |case| {
         try t.expectEqual(case[2], readsStdin(case[0], try words(a, case[1])));
     }
+}
+
+test "rust.host native tool response file eligibility preserves macOS ar refusal" {
+    const t = std.testing;
+    const mac: Call = .{ .host = "aarch64-apple-darwin", .source = "/s", .out = "/o", .nowhere = "/n" };
+    var linux = mac;
+    linux.host = "x86_64-unknown-linux-gnu";
+    for ([_]struct { Call, S, bool }{
+        .{ mac, "cc", true },
+        .{ mac, "c++", true },
+        .{ mac, "clang", true },
+        .{ mac, "gcc", true },
+        .{ mac, "x86_64-linux-gnu-ar", true },
+        .{ mac, "ranlib", true },
+        .{ mac, "ar", false },
+        .{ linux, "ar", true },
+        .{ linux, "cc", true },
+        .{ linux, "x86_64-linux-gnu-gcc", true },
+        .{ linux, "ld", false },
+        .{ linux, "rustc", false },
+    }) |case| {
+        try t.expectEqual(case[2], expandsResponseFiles(case[0], case[1]));
+    }
+}
+
+test "rust.host native tool tokenizes response files with GNU quoting and bounds" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var why: S = "";
+
+    try t.expectEqualDeep(
+        @as([]const S, &.{}),
+        try tokenizeResponseFile(a, " \t\r\n\x0b\x0c ", response_args_limit, response_total_bytes_limit, &why),
+    );
+    try t.expectEqualDeep(
+        @as([]const S, &.{ "-DFOO=1", "-I", "my dir", "a.c", "-o", "/o/a.o" }),
+        try tokenizeResponseFile(
+            a,
+            " -DFOO=1\t-I\r\nmy\\ dir\x0ba.c\x0c-o /o/a.o\r\n",
+            response_args_limit,
+            response_total_bytes_limit,
+            &why,
+        ),
+    );
+    try t.expectEqualDeep(
+        @as([]const S, &.{
+            "-DA=a\"b\\c\\nd",
+            "-DB=a\\b \"c\"",
+            "-DC=x yz",
+            "",
+            "",
+            "a\\b",
+            "a\"b",
+            "axb",
+        }),
+        try tokenizeResponseFile(
+            a,
+            "-DA=\"a\\\"b\\\\c\\nd\" '-DB=a\\b \"c\"' -D\"C=x y\"'z' \"\" '' a\\\\b a\\\"b a\\xb",
+            response_args_limit,
+            response_total_bytes_limit,
+            &why,
+        ),
+    );
+    try t.expectEqualDeep(
+        @as([]const S, &.{"abc\\"}),
+        try tokenizeResponseFile(a, "\"abc\\\\\"", response_args_limit, response_total_bytes_limit, &why),
+    );
+    // GNU libiberty line continuation (`\<LF>`) and double-quoted `\$` / `` \` `` escapes.
+    try t.expectEqualDeep(
+        @as([]const S, &.{ "-DFOO=ab", "-DBAR=xy", "-DDOLLAR=a$b", "-DTICK=a`b", "-DLONE=1" }),
+        try tokenizeResponseFile(
+            a,
+            "-DFOO=a\\\nb -DBAR=\"x\\\ny\" -DDOLLAR=\"a\\$b\" -DTICK=\"a\\`b\" \\\n-DLONE=1",
+            response_args_limit,
+            response_total_bytes_limit,
+            &why,
+        ),
+    );
+
+    for ([_]S{
+        "\"unterminated",
+        "'unterminated",
+        "\"trailing\\\"",
+        "trailing\\",
+        "bad\x00byte",
+        "bad\\\x00byte",
+        "'bad\x00byte'",
+        "\"bad\x00byte\"",
+    }) |bad| {
+        try t.expectError(
+            error.InvalidNativeArgument,
+            tokenizeResponseFile(a, bad, response_args_limit, response_total_bytes_limit, &why),
+        );
+    }
+
+    try t.expectError(
+        error.InvalidNativeArgument,
+        tokenizeResponseFile(a, "a b c", 2, response_total_bytes_limit, &why),
+    );
+    try t.expect(mem.find(u8, why, "2") != null);
+
+    try t.expectError(
+        error.InvalidNativeArgument,
+        tokenizeResponseFile(a, "abcd", response_args_limit, 3, &why),
+    );
+    try t.expect(mem.find(u8, why, "3") != null);
 }

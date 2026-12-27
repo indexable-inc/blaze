@@ -126,8 +126,8 @@ test "every x86-64 encoder is decoded with the registers that it was given" {
                 const use: Use = comptime if (named(name, .{ "loadBase8", "loadRsp8" }))
                     "ur" // The upper bits stay.
                 else if (starts(name, .{
-                    "mov",  "load",  "lea",   "pop", "imulImm", "shlx", "sarx", "shrx", "rorx",
-                    "andn", "tzcnt", "lzcnt", "bsf", "bsr",
+                    "mov",  "load", "lea",  "pop",    "imulImm", "shlx",  "sarx",  "shrx", "rorx",
+                    "andn", "blsr", "blsi", "blsmsk", "bzhi",    "tzcnt", "lzcnt", "bsf",  "bsr",
                 }))
                     "wrr"
                 else if (starts(name, .{ "cmp", "test", "bt", "push", "store", "call", "jmp" }))
@@ -527,7 +527,12 @@ fn around(
         in.params[0] = try b.select(.u64, in.params[1], in.params[0], in.params[2]);
     }
     const v = if (vector) |lanes| blk: {
-        const second = if (lanes == .shrn) try b.constU64(4) else if (lanes.binary()) try in.p(1) else ssa.NONE;
+        const second = if (lanes.hasConstArg())
+            try b.constU64(if (lanes == .shrn) 4 else 0x0e)
+        else if (lanes.binary())
+            try in.p(1)
+        else
+            ssa.NONE;
         const to = if (lanes.vectorResult()) try in.p(2) else ssa.NONE;
         const out = if (lanes.immediate()) turned: {
             if (lanes == .vwindow) {

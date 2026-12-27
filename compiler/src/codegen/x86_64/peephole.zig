@@ -644,6 +644,32 @@ fn isPlainRspLoad64(it: *const Inst) bool {
         !it.step.flags_out;
 }
 
+/// True only for 64-bit `add/or/and/sub/xor r64, [rsp + disp]` reading a plain stack slot.
+fn isPlainRspAlu64(it: *const Inst) bool {
+    if (it.kind != .normal or it.ref_idx != NONE or it.len < 4) return false;
+    const rex = it.bytes[0];
+    if (rex != 0x48 and rex != 0x4c) return false;
+    switch (it.bytes[1]) {
+        0x03, 0x0b, 0x23, 0x2b, 0x33 => {},
+        else => return false,
+    }
+    return it.step.kind == .load and
+        it.step.width == 8 and
+        it.step.base == SP and
+        it.step.index == NO and
+        it.step.rd < 16 and
+        it.step.rd != 4 and
+        it.step.rd2 == NO and
+        it.step.c == it.step.rd;
+}
+
+fn writeAluReg64(it: *Inst, op_rr: u8, dst: u4, src: u4) void {
+    const rex: u8 = 0x48 | (@as(u8, src >> 3) << 2) | (dst >> 3);
+    it.bytes[0..3].* = .{ rex, op_rr, 0xc0 | (@as(u8, src & 7) << 3) | (dst & 7) };
+    it.len = 3;
+    it.step = (decode.Decoder{ .code = it.bytes[0..3] }).decode(0).?;
+}
+
 /// Matches `cmp r64, 0` (`48/49 83 f8+r 00` or `48/49 81 f8+r 00*4`) and rewrites to 3-byte `test r64, r64`.
 fn foldCmpZero(it: *Inst) bool {
     if (it.kind != .normal or it.pinned or it.ref_idx != NONE) return false;
@@ -792,11 +818,29 @@ fn clobbersAllStatusFlags(it: *const Inst) bool {
     const op = it.bytes[at];
     if (op == 0x0f) return at + 1 < it.len and it.bytes[at + 1] == 0x2e;
     return switch (op) {
-        0x01, 0x03, 0x08, 0x09, 0x0b, 0x20, 0x21, 0x23, 0x29, 0x2b, 0x31, 0x33, 0x38, 0x39, 0x3b, 0x85 => true,
+        0x01,
+        0x03,
+        0x08,
+        0x09,
+        0x0b,
+        0x11,
+        0x19,
+        0x20,
+        0x21,
+        0x23,
+        0x29,
+        0x2b,
+        0x31,
+        0x33,
+        0x38,
+        0x39,
+        0x3b,
+        0x85,
+        => true,
         0x81, 0x83 => blk: {
             if (at + 1 >= it.len) break :blk false;
             const ext = (it.bytes[at + 1] >> 3) & 7;
-            break :blk ext == 0 or ext == 1 or ext == 4 or ext == 5 or ext == 6 or ext == 7;
+            break :blk ext <= 7;
         },
         0xf7 => blk: {
             if (at + 1 >= it.len) break :blk false;
@@ -1462,7 +1506,7 @@ fn isMemorySync(it: *const Inst) bool {
     return at + 1 < it.len and it.bytes[at] == 0x0f and it.bytes[at + 1] == 0xae;
 }
 
-/// Multi-slot straight-line `[rsp + disp]` 64-bit store-to-load forwarding across up to 8 slots
+/// Multi-slot straight-line `[rsp + disp]` 64-bit store-to-load and load-to-load forwarding across up to 8 slots
 /// and a 16-instruction window. Any non-plain-RSP store, SP update, fence, call, or branch resets
 /// the table so aliasing stack pointers or synchronization can never observe stale values.
 fn rspStoreForwardPass(
@@ -1486,15 +1530,28 @@ fn rspStoreForwardPass(
             table.record(it.step.disp, @intCast(it.step.a), live_step);
             continue;
         }
-        if (!it.pinned and isPlainRspLoad64(it)) {
+        if (isPlainRspLoad64(it)) {
             const dst: u4 = @intCast(it.step.rd);
-            if (table.lookup(it.step.disp, live_step)) |src| {
-                if (dst == src) {
-                    assert(incoming[i] == 0);
-                    it.dead = true;
+            if (!it.pinned) {
+                if (table.lookup(it.step.disp, live_step)) |src| {
+                    if (dst == src) {
+                        assert(incoming[i] == 0);
+                        it.dead = true;
+                        continue;
+                    }
+                    writeMov64(it, dst, src);
+                    table.killReg(dst);
                     continue;
                 }
-                writeMov64(it, dst, src);
+            }
+            table.killReg(dst);
+            table.record(it.step.disp, dst, live_step);
+            continue;
+        }
+        if (!it.pinned and isPlainRspAlu64(it)) {
+            const dst: u4 = @intCast(it.step.rd);
+            if (table.lookup(it.step.disp, live_step)) |src| {
+                writeAluReg64(it, it.bytes[1] - 2, dst, src);
                 table.killReg(dst);
                 continue;
             }
@@ -1520,7 +1577,8 @@ fn rspStoreForwardPass(
     }
 }
 
-const FlagAlu64 = struct { reg: u4, logic: bool };
+const FlagKind = enum { all_logic, zsf_pf, zsf_only };
+const FlagAlu64 = struct { reg: u4, flags: FlagKind };
 
 fn matchTestSelf64(it: *const Inst) ?u4 {
     if (it.kind != .normal or it.ref_idx != NONE or it.len != 3) return null;
@@ -1533,10 +1591,32 @@ fn matchTestSelf64(it: *const Inst) ?u4 {
     return reg;
 }
 
-/// Matches 64-bit flag-setting `add`/`sub`/`and`/`or`/`xor` writing a GPR (`reg != RSP`).
+/// Matches 64-bit flag-setting `add`/`adc`/`sub`/`sbb`/`and`/`or`/`xor` and BMI1/BMI2
+/// `andn`/`blsr`/`blsmsk`/`blsi`/`bzhi` writing a GPR (`reg != RSP`).
 /// Excludes `lea`, `mov`, `imul`, shifts, memory destinations, and 8/16/32-bit ops.
 fn matchFlagAlu64(it: *const Inst) ?FlagAlu64 {
     if (it.kind != .normal or it.ref_idx != NONE or it.len < 3) return null;
+    if (it.bytes[0] == 0xc4) {
+        if (it.len != 5) return null;
+        const b1 = it.bytes[1];
+        const b2 = it.bytes[2];
+        const op = it.bytes[3];
+        const modrm = it.bytes[4];
+        // VEX.LZ.0F38.W1 (pp == 0, mod == 3): `andn` (F2), `blsr`/`blsmsk`/`blsi` (F3 /1..3), `bzhi` (F5).
+        if ((b1 & 0x1f) != 2 or (b2 & 0x87) != 0x80 or (modrm >> 6) != 3) return null;
+        if (op == 0xf2 or op == 0xf5) {
+            const dst: u4 = @intCast(((modrm >> 3) & 7) | ((~b1 >> 7 & 1) << 3));
+            return if (dst != 4) .{ .reg = dst, .flags = .zsf_only } else null;
+        }
+        if (op == 0xf3) {
+            const r_bit = (~b1 >> 7) & 1;
+            const ext = (modrm >> 3) & 7;
+            if (r_bit != 0 or (ext != 1 and ext != 2 and ext != 3)) return null;
+            const dst: u4 = @intCast((~b2 >> 3) & 0xf);
+            return if (dst != 4) .{ .reg = dst, .flags = .zsf_only } else null;
+        }
+        return null;
+    }
     const rex = it.bytes[0];
     if ((rex & 0xf8) != 0x48) return null;
     const op = it.bytes[1];
@@ -1545,13 +1625,13 @@ fn matchFlagAlu64(it: *const Inst) ?FlagAlu64 {
     const reg: u4 = @intCast(((modrm >> 3) & 7) | ((rex >> 2 & 1) << 3));
     const rm: u4 = @intCast((modrm & 7) | ((rex & 1) << 3));
     return switch (op) {
-        0x01, 0x29 => if (mod == 3 and rm != 4) .{ .reg = rm, .logic = false } else null,
-        0x21, 0x09, 0x31 => if (mod == 3 and rm != 4) .{ .reg = rm, .logic = true } else null,
-        0x03, 0x2b => if (reg != 4) .{ .reg = reg, .logic = false } else null,
-        0x23, 0x0b, 0x33 => if (reg != 4) .{ .reg = reg, .logic = true } else null,
+        0x01, 0x11, 0x19, 0x29 => if (mod == 3 and rm != 4) .{ .reg = rm, .flags = .zsf_pf } else null,
+        0x21, 0x09, 0x31 => if (mod == 3 and rm != 4) .{ .reg = rm, .flags = .all_logic } else null,
+        0x03, 0x2b => if (reg != 4) .{ .reg = reg, .flags = .zsf_pf } else null,
+        0x23, 0x0b, 0x33 => if (reg != 4) .{ .reg = reg, .flags = .all_logic } else null,
         0x81, 0x83 => if (mod != 3 or rm == 4) null else switch ((modrm >> 3) & 7) {
-            0, 5 => .{ .reg = rm, .logic = false },
-            1, 4, 6 => .{ .reg = rm, .logic = true },
+            0, 2, 3, 5 => .{ .reg = rm, .flags = .zsf_pf },
+            1, 4, 6 => .{ .reg = rm, .flags = .all_logic },
             else => null,
         },
         else => null,
@@ -1568,10 +1648,17 @@ fn modifiesFlags(it: *const Inst) bool {
     };
 }
 
-fn ccReadsOnlyZsfPf(cc: u4) bool {
-    return switch (cc) {
-        0x4, 0x5, 0x8, 0x9, 0xa, 0xb => true, // e, ne, s, ns, p, np
-        else => false,
+fn ccMatchesFlagKind(cc: u4, flags: FlagKind) bool {
+    return switch (flags) {
+        .all_logic => true,
+        .zsf_pf => switch (cc) {
+            0x4, 0x5, 0x8, 0x9, 0xa, 0xb => true, // e, ne, s, ns, p, np
+            else => false,
+        },
+        .zsf_only => switch (cc) {
+            0x4, 0x5, 0x8, 0x9 => true, // e, ne, s, ns (BMI1/BMI2 leave PF undefined)
+            else => false,
+        },
     };
 }
 
@@ -1596,8 +1683,9 @@ const flag_scan_steps_max: u32 = 32;
 
 /// Bounded proof that every reachable flag consumer starting at `start` (before all five status
 /// flags are overwritten or the function returns/calls/traps) reads only flags matching the
-/// preceding 64-bit ALU op (`allow_all_cc` for `and`/`or`/`xor`/`test`; ZF/SF/PF only for `add`/`sub`).
-fn flagConsumersSafe(items: []const Inst, start: usize, allow_all_cc: bool) bool {
+/// preceding 64-bit ALU op (`all_logic` for `and`/`or`/`xor`/`test`; `zsf_pf` for `add`/`adc`/`sub`/`sbb`;
+/// `zsf_only` for BMI1/BMI2 `andn`/`blsr`/`blsmsk`/`blsi`/`bzhi`).
+fn flagConsumersSafe(items: []const Inst, start: usize, flags: FlagKind) bool {
     var work: [flag_scan_work_max]usize = undefined;
     var work_len: u32 = 1;
     work[0] = start;
@@ -1626,7 +1714,7 @@ fn flagConsumersSafe(items: []const Inst, start: usize, allow_all_cc: bool) bool
                     continue;
                 },
                 .jcc => {
-                    if (!allow_all_cc and !ccReadsOnlyZsfPf(it.cc)) return false;
+                    if (!ccMatchesFlagKind(it.cc, flags)) return false;
                     if (it.target_idx >= items.len or work_len >= flag_scan_work_max) return false;
                     work[work_len] = it.target_idx;
                     work_len += 1;
@@ -1637,7 +1725,7 @@ fn flagConsumersSafe(items: []const Inst, start: usize, allow_all_cc: bool) bool
             }
             if (it.step.flags_in) {
                 const cc = normalFlagConsumerCc(it) orelse return false;
-                if (!allow_all_cc and !ccReadsOnlyZsfPf(cc)) return false;
+                if (!ccMatchesFlagKind(cc, flags)) return false;
             }
             switch (it.step.kind) {
                 .ret, .trap, .call, .call_reg => break,
@@ -1652,7 +1740,7 @@ fn flagConsumersSafe(items: []const Inst, start: usize, allow_all_cc: bool) bool
 }
 
 /// Eliminates redundant `test r64, r64` (including folded `cmp r64, 0`) immediately or straight-line
-/// after a 64-bit `add`/`sub`/`and`/`or`/`xor` writing `r64` (or an earlier `test r64, r64`).
+/// after a 64-bit flag-setting ALU/BMI op writing `r64` (or an earlier `test r64, r64`).
 fn redundantTestPass(
     items: []Inst,
     landing_pads: []u32,
@@ -1666,13 +1754,13 @@ fn redundantTestPass(
         if (incoming[i] != 0) flag_alu = null;
         if (matchTestSelf64(it)) |reg| {
             if (!it.pinned and flag_alu != null and flag_alu.?.reg == reg and
-                flagConsumersSafe(items, nextLive(items, i), flag_alu.?.logic))
+                flagConsumersSafe(items, nextLive(items, i), flag_alu.?.flags))
             {
                 assert(incoming[i] == 0);
                 it.dead = true;
                 continue;
             }
-            flag_alu = .{ .reg = reg, .logic = true };
+            flag_alu = .{ .reg = reg, .flags = .all_logic };
             continue;
         }
         if (matchFlagAlu64(it)) |alu| {
@@ -2425,8 +2513,7 @@ test "x86 peephole contracts 3-operand VEX-128 scalar FP into FMA3 with liveness
     //    without clobber). (b) Self-add of product: vmulsd xmm0, xmm0, xmm1; vaddsd xmm0, xmm0, xmm0; ret. (c)
     //    Upper-lane provenance mismatch: vmulsd xmm0, xmm1, xmm0; vsubsd xmm0, xmm2, xmm0; ret (upper lane from xmm2).
     //    (d) Upper-lane provenance mismatch: vmulsd xmm2, xmm1, xmm3; vsubsd xmm0, xmm2, xmm0; ret (upper lane from
-    //    xmm1). (e) Partial VEX write `vcvtsi2ss xmm2, xmm2, rax` must NOT kill xmm2. (f) Stack store followed by
-    //    memory-operand `add rbx, [rsp+8]` must NOT forward into `mov rbx, rax`.
+    //    xmm1). (e) Partial VEX write `vcvtsi2ss xmm2, xmm2, rax` must NOT kill xmm2.
     const no_fuse = [_][]const u8{
         &.{ 0xc4, 0xe1, 0x6b, 0x59, 0xc3, 0xc4, 0xe1, 0x7b, 0x58, 0xc4, 0xc3 },
         &.{ 0xc4, 0xe1, 0x7b, 0x59, 0xc1, 0xc4, 0xe1, 0x7b, 0x58, 0xc0, 0xc3 },
@@ -2437,11 +2524,6 @@ test "x86 peephole contracts 3-operand VEX-128 scalar FP into FMA3 with liveness
             0xc4, 0xe1, 0x7b, 0x58, 0xc2, // vaddsd xmm0, xmm0, xmm2
             0xc4, 0xe1, 0xea, 0x2a, 0xd0, // vcvtsi2ss xmm2, xmm2, rax
             0xc4, 0xe1, 0xf9, 0x7e, 0xd0, // vmovq rax, xmm2
-            0xc3,
-        },
-        &.{
-            0x48, 0x89, 0x44, 0x24, 0x08, // mov [rsp+8], rax
-            0x48, 0x03, 0x5c, 0x24, 0x08, // add rbx, [rsp+8]
             0xc3,
         },
         // 2-byte VEX self-add of product must NOT fuse.
@@ -3522,6 +3604,56 @@ test "x86 peephole performs multi-slot RSP store-load forwarding with strict ali
         try optimize(arena.allocator(), a, &far, .{}, .strict, .{});
         try testing.expectEqual(@as(usize, 1), mem.count(u8, far.items, "\x48\x8b\x44\x24\x08"));
     }
+
+    // 5. Load-to-load forwarding and ALU `[rsp+disp]` forwarding across straight-line sequences.
+    {
+        // Repeated reload of `[rsp+8]` into `r10` (deleted) and `rdi` (forwarded from `r10`) across `rorx`.
+        const load_fwd_in = [_]u8{
+            0x4c, 0x8b, 0x54, 0x24, 0x08, // mov r10, [rsp+8]
+            0xc4, 0xc3, 0x7b, 0xf0, 0xf2, 0x07, // rorx esi, r10d, 7
+            0x4c, 0x8b, 0x54, 0x24, 0x08, // mov r10, [rsp+8] (redundant -> deleted)
+            0xc4, 0xc3, 0x7b, 0xf0, 0xfa, 0x12, // rorx edi, r10d, 18
+            0x48, 0x31, 0xfe, // xor rsi, rdi
+            0x48, 0x8b, 0x7c, 0x24, 0x08, // mov rdi, [rsp+8] (forwarded -> mov rdi, r10)
+            0xc3,
+        };
+        const load_fwd_want = [_]u8{
+            0x4c, 0x8b, 0x54, 0x24, 0x08,
+            0xc4, 0xc3, 0x7b, 0xf0, 0xf2,
+            0x07, 0xc4, 0xc3, 0x7b, 0xf0,
+            0xfa, 0x12, 0x48, 0x31, 0xfe,
+            0x4c, 0x89, 0xd7, // mov rdi, r10
+            0xc3,
+        };
+        var buf: ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, &load_fwd_in);
+        try optimize(arena.allocator(), a, &buf, .{ .bmi2 = true }, .strict, .{});
+        try testing.expectEqualSlices(u8, &load_fwd_want, buf.items);
+
+        // Store followed by memory-operand `add`/`or`/`and`/`sub`/`xor r64, [rsp+8]` forwards to 3-byte reg-reg ALU.
+        for ([_]struct { mem_op: u8, reg_op: u8 }{
+            .{ .mem_op = 0x03, .reg_op = 0x01 },
+            .{ .mem_op = 0x0b, .reg_op = 0x09 },
+            .{ .mem_op = 0x23, .reg_op = 0x21 },
+            .{ .mem_op = 0x2b, .reg_op = 0x29 },
+            .{ .mem_op = 0x33, .reg_op = 0x31 },
+        }) |case| {
+            var alu_buf: ArrayListUnmanaged(u8) = .empty;
+            defer alu_buf.deinit(a);
+            try alu_buf.appendSlice(a, &.{
+                0x48, 0x89, 0x44, 0x24, 0x08, // mov [rsp+8], rax
+                0x48, case.mem_op, 0x5c, 0x24, 0x08, // op rbx, [rsp+8]
+                0xc3,
+            });
+            try optimize(arena.allocator(), a, &alu_buf, .{}, .strict, .{});
+            try testing.expectEqualSlices(u8, &.{
+                0x48, 0x89, 0x44, 0x24, 0x08,
+                0x48, case.reg_op, 0xc3, // op rbx, rax
+                0xc3,
+            }, alu_buf.items);
+        }
+    }
 }
 
 test "x86 peephole compacts mov r32/r64, 0 to xor r32, r32 only when status flags are dead" {
@@ -3737,5 +3869,82 @@ test "x86 peephole outlines marked cold blocks and preserves jump table offsets 
             try testing.expectEqual(@as(u64, 99), run_jt(2));
             try testing.expectEqual(@as(u64, 99), run_jt(math.maxInt(u64)));
         }
+    }
+}
+
+test "x86 peephole redundantTestPass handles BMI1/BMI2 ZSF-only flags and adc/sbb flag reads" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. `blsr rax, rdi; test rax, rax; jz +1; ret` -> `test` deleted (ZF valid).
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.blsrReg64(&code, a, .rax, .rdi);
+        try x86.enc.testReg64(&code, a, .rax, .rax);
+        try x86.enc.jccRel8(&code, a, .e, 0);
+        try x86.enc.ret(&code, a);
+        const before = code.items.len;
+        try optimize(arena.allocator(), a, &code, .{ .bmi1 = true }, .strict, .{});
+        try testing.expectEqual(before - 3, code.items.len);
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, code.items, "\x48\x85\xc0"));
+    }
+
+    // 2. `blsr rax, rdi; test rax, rax; jp +1; ret` -> `test` MUST stay (BMI1 leaves PF undefined).
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.blsrReg64(&code, a, .rax, .rdi);
+        try x86.enc.testReg64(&code, a, .rax, .rax);
+        try x86.enc.jccRel8(&code, a, .p, 0);
+        try x86.enc.ret(&code, a);
+        const before = code.items.len;
+        try optimize(arena.allocator(), a, &code, .{ .bmi1 = true }, .strict, .{});
+        try testing.expectEqual(before, code.items.len);
+    }
+
+    // 3. `bzhi rax, rdi, rsi; test rax, rax; jns +1; ret` -> `test` deleted (SF valid),
+    //    while `jb` (CF) MUST keep `test`.
+    for ([_]struct { cc: x86.enc.Cond, drop: bool }{
+        .{ .cc = .ns, .drop = true },
+        .{ .cc = .b, .drop = false },
+    }) |tc| {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.bzhiReg64(&code, a, .rax, .rdi, .rsi);
+        try x86.enc.testReg64(&code, a, .rax, .rax);
+        try x86.enc.jccRel8(&code, a, tc.cc, 0);
+        try x86.enc.ret(&code, a);
+        const before = code.items.len;
+        try optimize(arena.allocator(), a, &code, .{ .bmi2 = true }, .strict, .{});
+        try testing.expectEqual(if (tc.drop) before - 3 else before, code.items.len);
+    }
+
+    // 4. `add rax, rdi; test rax, rax; adc rdx, rsi; ret` -> `test` MUST NOT be dropped before `adc` (CF!).
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.addReg64(&code, a, .rax, .rdi);
+        try x86.enc.testReg64(&code, a, .rax, .rax);
+        try x86.enc.adcReg64(&code, a, .rdx, .rsi);
+        try x86.enc.ret(&code, a);
+        const before = code.items.len;
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{});
+        try testing.expectEqual(before, code.items.len);
+    }
+
+    // 5. `add rax, rdi; adc rdx, rsi; test rdx, rdx; jz +0; ret` -> `test` after `adc` deleted.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.addReg64(&code, a, .rax, .rdi);
+        try x86.enc.adcReg64(&code, a, .rdx, .rsi);
+        try x86.enc.testReg64(&code, a, .rdx, .rdx);
+        try x86.enc.jccRel8(&code, a, .e, 0);
+        try x86.enc.ret(&code, a);
+        const before = code.items.len;
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{});
+        try testing.expectEqual(before - 3, code.items.len);
     }
 }

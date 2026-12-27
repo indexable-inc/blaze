@@ -97,6 +97,70 @@ pub fn canUseR15(f: *const ssa.Function) bool {
     return true;
 }
 
+/// Whether a native function omits the frame pointer (`!c.has_fp` and `push_saves`) and can allocate rbp.
+pub fn canUseRbp(f: *const ssa.Function) bool {
+    const aux = f.insts.items(.aux);
+    const rhs = f.insts.items(.rhs);
+    for (f.insts.items(.op), 0..) |op, i| switch (op) {
+        .call, .call_indirect, .unwind, .caught, .argument_area, .thread_addr => return false,
+        .stack_alloc => if (aux[i] != ssa.NONE or rhs[i] > 16) return false,
+        .syscall => if (ssa.VectorOp.decode(aux[i]) == null and aux[i] != ssa.SMULH) return false,
+        else => {},
+    };
+    return true;
+}
+
+fn vectorUsesRcx(aux: u32) bool {
+    const vop = ssa.VectorOp.decode(aux) orelse return false;
+    return switch (vop) {
+        .cas128, .tbl, .vshl_u64x2, .vshr_u64x2, .vshr_i64x2 => true,
+        else => false,
+    };
+}
+
+fn vectorUsesRdx(aux: u32) bool {
+    const vop = ssa.VectorOp.decode(aux) orelse return false;
+    return vop == .cas128 or vop == .tbl;
+}
+
+/// Whether no non-call instruction in `f` implicitly writes `rcx`
+/// (variable shifts without BMI2, variable rotates, CAS/bit-RMW, memchr, TLS, syscall).
+pub fn canUseRcx(f: *const ssa.Function, bmi2: bool) bool {
+    const ops = f.insts.items(.op);
+    const tys = f.insts.items(.ty);
+    const lhs = f.insts.items(.lhs);
+    const rhs = f.insts.items(.rhs);
+    const aux = f.insts.items(.aux);
+    for (ops, 0..) |op, i| switch (op) {
+        .shl, .lsr, .asr => if (ops[rhs[i]] != .const_u64) {
+            // BMI2 `shlx`/`shrx`/`sarx` avoid `rcx` except on `.u16` shifts or `.u16`-input `asr`.
+            if (!bmi2 or tys[i] == .u16 or (op == .asr and tys[lhs[i]] == .u16)) return false;
+        },
+        .ror, .ror32 => if (ops[rhs[i]] != .const_u64) return false,
+        .atomic_cas, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .memchr, .thread_addr => return false,
+        .syscall => if (ssa.VectorOp.decode(aux[i]) != null) {
+            if (vectorUsesRcx(aux[i])) return false;
+        } else if (aux[i] != ssa.SMULH) return false,
+        .vector => if (vectorUsesRcx(aux[i])) return false,
+        else => {},
+    };
+    return true;
+}
+
+/// Whether no non-call instruction in `f` implicitly writes `rdx` (div/rem, wide mul, memchr, cas128, tbl, syscall).
+pub fn canUseRdx(f: *const ssa.Function) bool {
+    const aux = f.insts.items(.aux);
+    for (f.insts.items(.op), 0..) |op, i| switch (op) {
+        .udiv, .urem, .sdiv, .umulh, .smulh, .memchr => return false,
+        .syscall => if (ssa.VectorOp.decode(aux[i]) != null) {
+            if (vectorUsesRdx(aux[i])) return false;
+        } else return false,
+        .vector => if (vectorUsesRdx(aux[i])) return false,
+        else => {},
+    };
+    return true;
+}
+
 /// Refuses the function when a register or slot does not hold what its
 /// reader expects.
 pub fn verify(
@@ -363,18 +427,44 @@ pub const Decoder = struct {
         return s;
     }
 
-    /// The x86-64 128-bit SSE instruction `code` with any XMM0..15 registers, or null if the bytes do not match.
+    /// The x86-64 128-bit SSE (or VEX-128 for `66 0F 38` / `66 0F`) instruction `code` with any XMM0..15 registers,
+    /// or null if the bytes do not match.
     pub fn given(self: Decoder, pos: u32, code: ssa.Encoded, sources: u8, words: bool) ?Step {
         if (words) return null;
         const x86 = ssa.Encoded.X86.decode(code) orelse return null;
         const want_sources: u8 = if (x86.kind == .op_0f38_xmm0) 2 else 1;
         if (sources != want_sources) return null;
         var r = Reader{ .code = self.code, .at = pos };
+        const first = r.byte();
+        if (first == 0xc4 or first == 0xc5) {
+            const want_map: u8 = switch (x86.kind) {
+                .op_66_0f38 => 2,
+                .op_66_0f => 1,
+                .op_0f38, .op_0f38_xmm0 => return null,
+            };
+            const v = readVex(&r, first);
+            if (v.map != want_map or v.pp != 1 or v.w != 0 or v.wide_vec or v.x != 0) return null;
+            if (!x86.onto and v.vvvv != 0) return null;
+            if (v.op != x86.opcode) return null;
+            const modrm_byte = r.byte();
+            if (r.short or (modrm_byte & 0xc0) != 0xc0 or r.at - pos > 15) return null;
+            const rd = vec(((modrm_byte >> 3) & 7) | (v.r << 3));
+            const rm = vec((modrm_byte & 7) | (v.b << 3));
+            var s: Step = .{ .kind = .op, .next = r.at, .rd = rd, .a = rm, .width = 16 };
+            if (x86.onto) {
+                s.b = vec(v.vvvv);
+                s.order = .arith;
+            }
+            return s;
+        }
+        var b = first;
         switch (x86.kind) {
-            .op_66_0f38, .op_66_0f => if (r.byte() != 0x66) return null,
+            .op_66_0f38, .op_66_0f => {
+                if (b != 0x66) return null;
+                b = r.byte();
+            },
             .op_0f38, .op_0f38_xmm0 => {},
         }
-        var b = r.byte();
         if ((b & 0xf0) == 0x40) {
             if ((b & 0x0a) != 0) return null;
             r.rex = b;
@@ -609,6 +699,8 @@ fn instruction(r: *Reader) ?Step {
         0xc5 => return if (prefix != .none or r.rex != null) null else decodeVex2(r),
         0x01,
         0x03,
+        0x11,
+        0x19,
         0x29,
         0x2b,
         0x21,
@@ -760,6 +852,23 @@ fn instruction(r: *Reader) ?Step {
     }
     switch (op) {
         0x01, 0x21, 0x09 => return .{ .kind = .op, .rd = rm, .a = rm, .b = reg, .flags_out = true },
+        0x11 => return if (prefix != .none) null else .{
+            .kind = .op,
+            .rd = rm,
+            .a = rm,
+            .b = reg,
+            .flags_in = true,
+            .flags_out = true,
+        },
+        0x19 => return if (prefix != .none) null else .{
+            .kind = .op,
+            .rd = rm,
+            .a = rm,
+            .b = reg,
+            .order = .arith,
+            .flags_in = true,
+            .flags_out = true,
+        },
         0x29 => return .{ .kind = .op, .rd = rm, .a = rm, .b = reg, .order = .arith, .flags_out = true },
         0x31 => {
             if (rm == reg and width >= 4) return .{ .kind = .imm, .rd = rm, .imm = 0, .flags_out = true };
@@ -789,6 +898,7 @@ fn instruction(r: *Reader) ?Step {
                 else
                     .{ .kind = .op, .rd = rm, .a = rm, .flags_out = true },
                 1, 4, 6 => .{ .kind = .op, .rd = rm, .a = rm, .flags_out = true },
+                2, 3 => .{ .kind = .op, .rd = rm, .a = rm, .flags_in = true, .flags_out = true },
                 7 => .{ .kind = .op, .a = rm, .flags_out = true },
                 else => null,
             };
@@ -920,6 +1030,18 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
                 0x40 => .{ .kind = .op, .rd = d3, .a = d3, .b = n3 },
                 else => null,
             };
+        },
+        // 3-byte 66 0F 3A opcodes (SSSE3 palignr).
+        0x3a => {
+            if (prefix != .op16) return null;
+            if (r.byte() != 0x0f) return null;
+            const m3 = modrm(r) orelse return null;
+            if (m3.rm == NO) return null;
+            _ = r.byte();
+            const d3 = vec(m3.reg);
+            const n3 = vec(m3.rm);
+            // PALIGNR dst(hi), src(lo), imm8: vwindow expects `.arith` order (lo, hi).
+            return .{ .kind = .op, .rd = d3, .a = n3, .b = d3, .order = .arith };
         },
         else => {},
     }
@@ -1092,33 +1214,68 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
     };
 }
 
+const Vex = struct {
+    map: u8,
+    pp: u8,
+    w: u8,
+    wide_vec: bool,
+    vvvv: u8,
+    r: u8,
+    x: u8,
+    b: u8,
+    op: u8,
+};
+
+/// Reads the prefix bytes and opcode following `0xC4` (3-byte VEX) or `0xC5` (2-byte VEX).
+fn readVex(r: *Reader, lead: u8) Vex {
+    std.debug.assert(lead == 0xc4 or lead == 0xc5);
+    if (lead == 0xc5) {
+        const b1 = r.byte();
+        const op = r.byte();
+        return .{
+            .map = 1,
+            .pp = b1 & 3,
+            .w = 0,
+            .wide_vec = (b1 & 4) != 0,
+            .vvvv = (~b1 >> 3) & 15,
+            .r = (~b1 >> 7) & 1,
+            .x = 0,
+            .b = 0,
+            .op = op,
+        };
+    }
+    const b1 = r.byte();
+    const b2 = r.byte();
+    const op = r.byte();
+    return .{
+        .map = b1 & 0x1f,
+        .pp = b2 & 3,
+        .w = (b2 >> 7) & 1,
+        .wide_vec = (b2 & 4) != 0,
+        .vvvv = (~b2 >> 3) & 15,
+        .r = (~b1 >> 7) & 1,
+        .x = (~b1 >> 6) & 1,
+        .b = (~b1 >> 5) & 1,
+        .op = op,
+    };
+}
+
 /// 2-byte VEX (`0xC5`): `vzeroupper` (`C5 F8 77`) and compact `0F.W0` (`X=0, B=0`) encodings.
 fn decodeVex2(r: *Reader) ?Step {
-    const b1 = r.byte();
-    const op = r.byte();
-    if (op == 0x77) return if (b1 == 0xf8) .{ .kind = .vzeroupper } else null;
-    return decodeVexBody(r, 1, b1 & 3, 0, b1 & 4 != 0, ~b1 >> 3 & 15, ~b1 >> 7 & 1, 0, 0, op);
+    const v = readVex(r, 0xc5);
+    if (v.op == 0x77) {
+        const canonical = v.r == 0 and v.vvvv == 0 and !v.wide_vec and v.pp == 0;
+        return if (canonical) .{ .kind = .vzeroupper } else null;
+    }
+    return decodeVexBody(r, v.map, v.pp, v.w, v.wide_vec, v.vvvv, v.r, v.x, v.b, v.op);
 }
 
 /// 3-byte 128-bit (L=0) and 256-bit (L=1) VEX: BMI1/BMI2 GPR ops, FMA3, VEX loads/stores/moves,
 /// broadcasts, 3-op scalar FP and vector ALU, conversions, shifts, AVX2 variable shifts, and
 /// `vinserti128`/`vextracti128`.
 fn decodeVex(r: *Reader) ?Step {
-    const x = r.byte();
-    const y = r.byte();
-    const op = r.byte();
-    return decodeVexBody(
-        r,
-        x & 0x1f,
-        y & 3,
-        y >> 7 & 1,
-        y & 4 != 0,
-        ~y >> 3 & 15,
-        ~x >> 7 & 1,
-        ~x >> 6 & 1,
-        ~x >> 5 & 1,
-        op,
-    );
+    const v = readVex(r, 0xc4);
+    return decodeVexBody(r, v.map, v.pp, v.w, v.wide_vec, v.vvvv, v.r, v.x, v.b, v.op);
 }
 
 fn decodeVexBody(
@@ -1169,12 +1326,26 @@ fn decodeVexBody(
         };
         return null;
     }
-    // BMI1 `andn` (`0F38.W0/W1 F2`) and BMI2 `shlx`/`sarx`/`shrx` (`66/F3/F2.0F38.W0/W1 F7`), L=0 only.
+    // BMI1 `andn` (`0F38 F2`), `blsr`/`blsmsk`/`blsi` (`0F38 F3 /1..3`),
+    // and BMI2 `bzhi` (`0F38 F5`), `shlx`/`sarx`/`shrx` (`66/F3/F2.0F38 F7`), L=0 only.
     if (!wide_vec and map == 2) {
         if (pp == 0 and op == 0xf2) {
             const rd = gpr(m.reg);
             if (rd == SP) return null;
             return .{ .kind = .op, .rd = rd, .a = gpr(m.rm), .b = gpr(vvvv), .order = .arith, .flags_out = true };
+        }
+        if (pp == 0 and op == 0xf3) {
+            if (r_bit != 0) return null;
+            const ext = m.reg & 7;
+            if (ext != 1 and ext != 2 and ext != 3) return null;
+            const rd = gpr(vvvv);
+            if (rd == SP) return null;
+            return .{ .kind = .op, .rd = rd, .a = gpr(m.rm), .flags_clobber = true };
+        }
+        if (pp == 0 and op == 0xf5) {
+            const rd = gpr(m.reg);
+            if (rd == SP) return null;
+            return .{ .kind = .op, .rd = rd, .a = gpr(m.rm), .b = gpr(vvvv), .order = .arith, .flags_clobber = true };
         }
         if ((pp == 1 or pp == 2 or pp == 3) and op == 0xf7) {
             const rd = gpr(m.reg);
@@ -1199,14 +1370,21 @@ fn decodeVexBody(
     const reg_x = vec(m.reg);
     const rm_x = vec(m.rm);
     const vvvv_x = vec(vvvv);
-    if (map == 3 and pp == 1 and w == 0 and wide_vec) {
-        if (op == 0x38) {
+    if (map == 3 and pp == 1 and w == 0) {
+        if (op == 0x0f) {
             _ = r.byte();
-            return .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .width = 32, .order = .arith };
+            // VPALIGNR dst, src1(hi), src2(lo), imm8: vwindow expects `.arith` order (lo, hi).
+            return .{ .kind = .op, .rd = reg_x, .a = rm_x, .b = vvvv_x, .width = vec_width, .order = .arith };
         }
-        if (op == 0x39 and vvvv == 0) {
-            _ = r.byte();
-            return .{ .kind = .op, .rd = rm_x, .a = reg_x, .width = 16 };
+        if (wide_vec) {
+            if (op == 0x38) {
+                _ = r.byte();
+                return .{ .kind = .op, .rd = reg_x, .a = vvvv_x, .b = rm_x, .width = 32, .order = .arith };
+            }
+            if (op == 0x39 and vvvv == 0) {
+                _ = r.byte();
+                return .{ .kind = .op, .rd = rm_x, .a = reg_x, .width = 16 };
+            }
         }
         return null;
     }
@@ -1422,6 +1600,11 @@ fn decodeEvex(r: *Reader) ?Step {
     const vvvv_x = vec(vvvv);
 
     if (map == 3 and pp == 1) {
+        if (w == 0 and op == 0x0f) {
+            _ = r.byte();
+            // EVEX VPALIGNR dst, src1(hi), src2(lo), imm8: vwindow expects `.arith` order (lo, hi).
+            return .{ .kind = .op, .rd = reg_x, .a = rm_x, .b = vvvv_x, .width = vec_width, .order = .arith };
+        }
         if (op == 0x25) {
             const imm = r.byte();
             // Bitwise select `0xca`: `(reg & vvvv) | (~reg & rm)` where `reg` is mask, `vvvv` is yes, `rm` is no.
@@ -2544,4 +2727,162 @@ test "x86_64 decoder handles EVEX 128/256/512, xmm16..31, disp8*N, and rejects m
     }) |bad| {
         try t.expectEqual(@as(?Step, null), (Decoder{ .code = bad }).decode(0));
     }
+}
+
+test "x86_64 decoder handles SSE/VEX/EVEX palignr and VEX given encodings" {
+    const t = std.testing;
+    // Legacy SSSE3 `palignr xmm10, xmm9, 4` (`66 45 0F 3A 0F D1 04`): a=lo(xmm9), b=hi(xmm10), rd=xmm10.
+    {
+        const s = (Decoder{ .code = "\x66\x45\x0f\x3a\x0f\xd1\x04" }).decode(0).?;
+        try t.expectEqual(.op, s.kind);
+        try t.expectEqual(@as(u8, FP + 10), s.rd);
+        try t.expectEqual(@as(u8, FP + 9), s.a);
+        try t.expectEqual(@as(u8, FP + 10), s.b);
+        try t.expectEqual(check.Order.arith, s.order);
+        try t.expectEqual(@as(u32, 7), s.next);
+    }
+    // VEX 128-bit `vpalignr xmm4, xmm10, xmm9, 4` (`C4 C3 29 0F E1 04`): a=lo(xmm9), b=hi(xmm10), rd=xmm4.
+    {
+        const s = (Decoder{ .code = "\xc4\xc3\x29\x0f\xe1\x04" }).decode(0).?;
+        try t.expectEqual(.op, s.kind);
+        try t.expectEqual(@as(u8, FP + 4), s.rd);
+        try t.expectEqual(@as(u8, FP + 9), s.a);
+        try t.expectEqual(@as(u8, FP + 10), s.b);
+        try t.expectEqual(@as(u8, 16), s.width);
+        try t.expectEqual(check.Order.arith, s.order);
+        try t.expectEqual(@as(u32, 6), s.next);
+    }
+    // EVEX 128-bit `vpalignr xmm16, xmm18, xmm17, 4` (`62 A3 6D 00 0F C1 04`).
+    {
+        const s = (Decoder{ .code = "\x62\xa3\x6d\x00\x0f\xc1\x04" }).decode(0).?;
+        try t.expectEqual(.op, s.kind);
+        try t.expectEqual(@as(u8, FP + 16), s.rd);
+        try t.expectEqual(@as(u8, FP + 17), s.a);
+        try t.expectEqual(@as(u8, FP + 18), s.b);
+        try t.expectEqual(@as(u8, 16), s.width);
+        try t.expectEqual(check.Order.arith, s.order);
+        try t.expectEqual(@as(u32, 7), s.next);
+    }
+    // Reject truncated imm8, memory ModRM, missing 0x66, wrong opcode, or W=1 on palignr/vpalignr.
+    for ([_][]const u8{
+        "\x66\x0f\x3a\x0f\xc1", // truncated legacy palignr
+        "\x0f\x3a\x0f\xc1\x04", // missing 0x66
+        "\x66\x0f\x3a\x0f\x07\x04", // memory ModRM
+        "\x66\x0f\x3a\x0e\xc1\x04", // wrong 0F3A opcode
+        "\xc4\xc3\x29\x0f\xe1", // truncated VEX vpalignr
+        "\xc4\xc3\xa9\x0f\xe1\x04", // VEX W=1
+        "\x62\xa3\x6d\x00\x0f\xc1", // truncated EVEX vpalignr
+        "\x62\xa3\xed\x00\x0f\xc1\x04", // EVEX W=1
+    }) |bad| {
+        try t.expectEqual(@as(?Step, null), (Decoder{ .code = bad }).decode(0));
+    }
+
+    // VEX `Decoder.given` for `66 0F 38` (`vpshufb`, `vaesenc`, `vaesimc`) and `66 0F` (`vpackssdw` C5/C4).
+    const sha256rnds2 = (ssa.Encoded.X86{ .kind = .op_0f38_xmm0, .opcode = 0xcb, .onto = true }).encode();
+    const sha256msg1 = (ssa.Encoded.X86{ .kind = .op_0f38, .opcode = 0xcc, .onto = true }).encode();
+    const pshufb = (ssa.Encoded.X86{ .kind = .op_66_0f38, .opcode = 0x00, .onto = true }).encode();
+    const aesenc = (ssa.Encoded.X86{ .kind = .op_66_0f38, .opcode = 0xdc, .onto = true }).encode();
+    const aesimc = (ssa.Encoded.X86{ .kind = .op_66_0f38, .opcode = 0xdb, .onto = false }).encode();
+    const packssdw = (ssa.Encoded.X86{ .kind = .op_66_0f, .opcode = 0x6b, .onto = true }).encode();
+
+    // `vpshufb xmm5, xmm5, xmm14` (`C4 C2 51 00 EE`)
+    const s_shufb = (Decoder{ .code = "\xc4\xc2\x51\x00\xee" }).given(0, pshufb, 1, false).?;
+    try t.expectEqual(@as(u8, FP + 5), s_shufb.rd);
+    try t.expectEqual(@as(u8, FP + 14), s_shufb.a);
+    try t.expectEqual(@as(u8, FP + 5), s_shufb.b);
+    try t.expectEqual(check.Order.arith, s_shufb.order);
+    try t.expectEqual(@as(u32, 5), s_shufb.next);
+
+    // `vaesenc xmm8, xmm8, xmm9` (`C4 42 39 DC C1`)
+    const s_vaes = (Decoder{ .code = "\xc4\x42\x39\xdc\xc1" }).given(0, aesenc, 1, false).?;
+    try t.expectEqual(@as(u8, FP + 8), s_vaes.rd);
+    try t.expectEqual(@as(u8, FP + 9), s_vaes.a);
+    try t.expectEqual(@as(u8, FP + 8), s_vaes.b);
+    try t.expectEqual(check.Order.arith, s_vaes.order);
+
+    // `vaesimc xmm8, xmm9` (`C4 42 79 DB C1`)
+    const s_vimc = (Decoder{ .code = "\xc4\x42\x79\xdb\xc1" }).given(0, aesimc, 1, false).?;
+    try t.expectEqual(@as(u8, FP + 8), s_vimc.rd);
+    try t.expectEqual(@as(u8, FP + 9), s_vimc.a);
+    try t.expectEqual(NO, s_vimc.b);
+
+    // 2-byte VEX `vpackssdw xmm1, xmm1, xmm2` (`C5 F1 6B CA`)
+    const s_pack = (Decoder{ .code = "\xc5\xf1\x6b\xca" }).given(0, packssdw, 1, false).?;
+    try t.expectEqual(@as(u8, FP + 1), s_pack.rd);
+    try t.expectEqual(@as(u8, FP + 2), s_pack.a);
+    try t.expectEqual(@as(u8, FP + 1), s_pack.b);
+    try t.expectEqual(check.Order.arith, s_pack.order);
+    try t.expectEqual(@as(u32, 4), s_pack.next);
+
+    // Reject VEX on SHA-NI, L=1, W=1, X=1, pp!=1, wrong map, non-zero vvvv on unary, and memory ModRM.
+    try t.expectEqual(@as(?Step, null), (Decoder{ .code = "\xc4\xe2\x59\xcc\xe5" }).given(0, sha256msg1, 1, false));
+    try t.expectEqual(@as(?Step, null), (Decoder{ .code = "\xc4\xe2\x59\xcb\xe5" }).given(0, sha256rnds2, 2, false));
+    try t.expectEqual(@as(?Step, null), (Decoder{ .code = "\xc4\xc2\x55\x00\xee" }).given(0, pshufb, 1, false)); // L=1
+    try t.expectEqual(@as(?Step, null), (Decoder{ .code = "\xc4\xc2\xd1\x00\xee" }).given(0, pshufb, 1, false)); // W=1
+    try t.expectEqual(@as(?Step, null), (Decoder{ .code = "\xc4\x82\x51\x00\xee" }).given(0, pshufb, 1, false)); // X=1
+    try t.expectEqual(@as(?Step, null), (Decoder{ .code = "\xc4\xc2\x50\x00\xee" }).given(0, pshufb, 1, false)); // pp=0
+    // vvvv!=0
+    try t.expectEqual(@as(?Step, null), (Decoder{ .code = "\xc4\x42\x71\xdb\xc1" }).given(0, aesimc, 1, false));
+    try t.expectEqual(@as(?Step, null), (Decoder{ .code = "\xc5\xf1\x00\xca" }).given(0, pshufb, 1, false)); // map=1!=2
+    try t.expectEqual(@as(?Step, null), (Decoder{ .code = "\xc5\xf5\x6b\xca" }).given(0, packssdw, 1, false)); // C5 L=1
+    try t.expectEqual(@as(?Step, null), (Decoder{ .code = "\xc5\xf1\x6b\x07" }).given(0, packssdw, 1, false)); // mem
+}
+
+test "x86 decode handles BMI1 blsr/blsmsk/blsi, BMI2 bzhi, and adc/sbb while rejecting invalid forms" {
+    const t = std.testing;
+    // `blsr r8, r15` (`C4 C2 B8 F3 CF`), `blsmsk r14, r11` (`C4 C2 88 F3 D3`), `blsi r15, r10` (`C4 C2 80 F3 DA`)
+    const s_blsr = (Decoder{ .code = "\xc4\xc2\xb8\xf3\xcf" }).decode(0).?;
+    try t.expectEqual(Step{ .kind = .op, .next = 5, .rd = 8, .a = 15, .flags_clobber = true }, s_blsr);
+    const s_blsmsk = (Decoder{ .code = "\xc4\xc2\x88\xf3\xd3" }).decode(0).?;
+    try t.expectEqual(Step{ .kind = .op, .next = 5, .rd = 14, .a = 11, .flags_clobber = true }, s_blsmsk);
+    const s_blsi = (Decoder{ .code = "\xc4\xc2\x80\xf3\xda" }).decode(0).?;
+    try t.expectEqual(Step{ .kind = .op, .next = 5, .rd = 15, .a = 10, .flags_clobber = true }, s_blsi);
+    // `bzhi r8, r9, r10` (`C4 42 A8 F5 C1`) and `bzhi r11d, r12d, r13d` (`C4 42 10 F5 DC`)
+    const s_bzhi64 = (Decoder{ .code = "\xc4\x42\xa8\xf5\xc1" }).decode(0).?;
+    try t.expectEqual(
+        Step{ .kind = .op, .next = 5, .rd = 8, .a = 9, .b = 10, .order = .arith, .flags_clobber = true },
+        s_bzhi64,
+    );
+    const s_bzhi32 = (Decoder{ .code = "\xc4\x42\x10\xf5\xdc" }).decode(0).?;
+    try t.expectEqual(
+        Step{ .kind = .op, .next = 5, .rd = 11, .a = 12, .b = 13, .order = .arith, .flags_clobber = true },
+        s_bzhi32,
+    );
+    // `adc r8, r9`, `adc rax, 0`, `sbb r10, r11`, `sbb r12, 0`
+    const s_adc = (Decoder{ .code = "\x4d\x11\xc8" }).decode(0).?;
+    try t.expectEqual(
+        Step{ .kind = .op, .next = 3, .rd = 8, .a = 8, .b = 9, .flags_in = true, .flags_out = true },
+        s_adc,
+    );
+    const s_adc0 = (Decoder{ .code = "\x48\x83\xd0\x00" }).decode(0).?;
+    try t.expectEqual(Step{ .kind = .op, .next = 4, .rd = 0, .a = 0, .flags_in = true, .flags_out = true }, s_adc0);
+    const s_sbb = (Decoder{ .code = "\x4d\x19\xda" }).decode(0).?;
+    try t.expectEqual(
+        Step{
+            .kind = .op,
+            .next = 3,
+            .rd = 10,
+            .a = 10,
+            .b = 11,
+            .order = .arith,
+            .flags_in = true,
+            .flags_out = true,
+        },
+        s_sbb,
+    );
+    const s_sbb0 = (Decoder{ .code = "\x49\x83\xdc\x00" }).decode(0).?;
+    try t.expectEqual(Step{ .kind = .op, .next = 4, .rd = 12, .a = 12, .flags_in = true, .flags_out = true }, s_sbb0);
+    // Reject invalid BMI encodings: R'=0 (r_bit=1) on F3, bad ext /0 or /4 on F3, L=1, dst=rsp, and 66-prefixed
+    // adc/sbb.
+    for ([_][]const u8{
+        "\xc4\x62\xf8\xf3\xcf", // blsr with R=1
+        "\xc4\xe2\xf8\xf3\xc7", // F3 /0
+        "\xc4\xe2\xf8\xf3\xe7", // F3 /4
+        "\xc4\xe2\xfc\xf3\xcf", // blsr with L=1
+        "\xc4\xe2\xd8\xf3\xcf", // blsr rsp, rdi
+        "\xc4\xe2\xf4\xf5\xc3", // bzhi with L=1
+        "\xc4\xe2\xf0\xf5\xe3", // bzhi rsp, rbx, rcx
+        "\x66\x11\xc8", // 16-bit adc
+        "\x66\x19\xc8", // 16-bit sbb
+    }) |bad| try t.expectEqual(@as(?Step, null), (Decoder{ .code = bad }).decode(0));
 }

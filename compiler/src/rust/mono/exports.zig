@@ -16,27 +16,31 @@ pub fn make(queue: *mono.Queue, root: *const names.Crate, workers: anytype, meas
     for (root.rows.items(.kind), 0..) |kind, i| {
         if (kind != .fn_ and kind != .assoc_fn and kind != .static) continue;
         const d = try Def.init(root.options.id, @intCast(i));
-        const name = @import("dispatch.zig").exported(q, d) orelse continue;
+        const dispatch = @import("dispatch.zig");
+        const raw = dispatch.exported(q, d) orelse continue;
         errdefer if (queue.out.at == Def.none) {
             queue.out.at = d;
         };
+        const text = q.text(raw);
+        if (!dispatch.validSymbol(text)) return error.GapForeignName;
+        const name = dispatch.normalize(queue.out.target, text);
         if (kind == .static) return error.GapStaticExport;
         if ((try q.generics(d)).count() != 0) return error.GapGenericExport;
         const sig = queue.ts.get((try q.signature(d)).sig).sig;
         if (sig.abi == .empty or sig.flags.variadic or queue.follows(sig.abi) != queue.out.target) {
-            return refuse(queue, q.text(name), "is not `extern \"C\"`", error.GapExportAbi);
+            return refuse(queue, name, "is not `extern \"C\"`", error.GapExportAbi);
         }
         const id = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
         try queue.seed(d);
         std.debug.assert(queue.jobs.items.len == id + 1);
         const all = queue.ts.items(sig.tys);
         const params = try queue.a.alloc(ssa.IrType, all.len - 1);
-        for (params, all[0..params.len]) |*to, t| to.* = try seen(queue, q.text(name), t.term(), false);
+        for (params, all[0..params.len]) |*to, t| to.* = try seen(queue, name, t.term(), false);
         try list.append(queue.a, .{
-            .name = q.text(name),
+            .name = name,
             .function = id,
             .params = params,
-            .result = try seen(queue, q.text(name), all[params.len].term(), true),
+            .result = try seen(queue, name, all[params.len].term(), true),
         });
     }
     if (list.items.len == 0) return error.MissingExport;

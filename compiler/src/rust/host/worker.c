@@ -62,6 +62,25 @@ static int inside_store(const char *store, const char *path) {
     return 1;
 }
 
+static int valid_home(const char *path) {
+    if (!path || path[0] != '/' || !path[1]) return 0;
+    for (const char *p = path + 1; *p;) {
+        const char *slash = strchr(p, '/');
+        const size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        if (len == 0 || (len == 1 && p[0] == '.') || (len == 2 && p[0] == '.' && p[1] == '.')) return 0;
+        p = slash ? slash + 1 : p + len;
+        if (slash && !*p) return 0;
+    }
+    return 1;
+}
+
+static int overlaps(const char *a, const char *b) {
+    const size_t na = strlen(a), nb = strlen(b);
+    if (na == nb) return !strcmp(a, b);
+    if (na > nb) return !strncmp(a, b, nb) && a[nb] == '/';
+    return !strncmp(b, a, na) && b[na] == '/';
+}
+
 static int guest(int argc, char **argv, const struct bounds *b) {
     const int tool = is_tool(argc, argv);
     if (limit(RLIMIT_CORE, 0) || limit(RLIMIT_CPU, b->cpu) ||
@@ -78,9 +97,10 @@ static int guest(int argc, char **argv, const struct bounds *b) {
     // "+library" also lets it open one named library. "+tools SHIMS PRIVATE" also lets it start the programs
     // in SHIMS, which only write a request to PRIVATE/ask and wait for
     // PRIVATE/answer, and "+exec-read DIR" after it lets the script start programs in immutable dependency
-    // directories. "+tool CACHE CWD" runs IMAGE with the arguments after "--"; it may start itself again.
+    // directories. "+home DIR" grants a non-executable per-run home/cache scratch directory and sets HOME and
+    // XDG_CACHE_HOME. "+tool CACHE CWD" runs IMAGE with the arguments after "--"; it may start itself again.
     int first = 4, program = 0;
-    const char *library = argv[1], *shims = NULL, *private = NULL, *store = NULL;
+    const char *library = argv[1], *shims = NULL, *private = NULL, *store = NULL, *home = NULL;
     if (tool) {
         program = 1;
         store = argv[5];
@@ -170,7 +190,28 @@ static int guest(int argc, char **argv, const struct bounds *b) {
     } else if (first < argc && !strcmp(argv[first], "+exec-read")) {
         return 64;
     }
+    if (!tool && first < argc && !strcmp(argv[first], "+home")) {
+        if (first + 1 >= argc || !valid_home(argv[first+1])) return 64;
+        home = argv[first+1];
+        if (overlaps(home, argv[1]) || overlaps(home, argv[2]) || overlaps(home, argv[3])) return 64;
+        if (library != argv[1] && overlaps(home, library)) return 64;
+        if (shims && overlaps(home, shims)) return 64;
+        if (private && overlaps(home, private)) return 64;
+        for (int i = 0; i < dep; i++) if (overlaps(home, params[FIXED+1+2*i])) return 64;
+        params[FIXED+2*dep] = "HOME";
+        params[FIXED+1+2*dep] = home;
+        int n = snprintf(profile+pos, room-pos, "(allow file-read* file-write* (subpath (param \"HOME\")))");
+        if (n < 0 || (size_t)n >= room-pos) return 64;
+        pos += n;
+        dep++;
+        first += 2;
+    }
+    if (!tool && first < argc && (!strcmp(argv[first], "+exec") || !strcmp(argv[first], "+tools") ||
+        !strcmp(argv[first], "+library") || !strcmp(argv[first], "+exec-read") || !strcmp(argv[first], "+home"))) {
+        return 64;
+    }
     while (first < argc && argv[first][0] == '/') {
+        if (home && overlaps(home, argv[first])) return 64;
         snprintf(names[dep], sizeof(names[dep]), "DEP%d", dep);
         params[FIXED+2*dep] = names[dep];
         params[FIXED+1+2*dep] = argv[first++];
@@ -180,7 +221,7 @@ static int guest(int argc, char **argv, const struct bounds *b) {
         pos += n;
         dep++;
     }
-    if (first < argc && !strcmp(argv[first], "+exec-read")) return 64;
+    if (first < argc && (!strcmp(argv[first], "+exec-read") || !strcmp(argv[first], "+home"))) return 64;
     // The last rule that fits decides, so this one stands after all that allow writing.
     int denied = snprintf(profile+pos, room-pos, "(deny file-write-setugid)");
     if (denied < 0 || (size_t)denied >= room-pos) return 64;
@@ -197,6 +238,11 @@ static int guest(int argc, char **argv, const struct bounds *b) {
         if (putenv(argv[last])) return 68;
     }
     if (!tool && (setenv("CARGO_MANIFEST_DIR", argv[2], 1) || setenv("OUT_DIR", argv[3], 1))) return 68;
+    if (!tool && home) {
+        char cache[4096];
+        if (snprintf(cache, sizeof(cache), "%s/cache", home) >= (int)sizeof(cache) ||
+            setenv("HOME", home, 1) || setenv("XDG_CACHE_HOME", cache, 1)) return 68;
+    }
     if (private && setenv("BLAZE_TOOLS", private, 1)) return 68;
     if (program) {
         // The loader reads this environment, so it must not carry loader variables.
@@ -380,7 +426,7 @@ int main(int argc, char **argv) {
     if (confined) return guest(argc, argv, &limits);
     const int tool = is_tool(argc, argv);
     const unsigned long long takes = limits.memory < TAKES_BYTES_MAX ? limits.memory : TAKES_BYTES_MAX;
-    // Every guest that runs counts here, whoever started it.
+    // As in linux_worker.zig: every guest counts with what it holds now, whoever started it.
     for (int waits = 0; available() < takes + SPARE; waits++) {
         if (waits == 600) return 75;
         usleep(100000);

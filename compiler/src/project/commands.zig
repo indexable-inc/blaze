@@ -1,5 +1,4 @@
 //! `blaze check`, `blaze build` and `blaze run` for a package or a single source file on disk.
-// TODO: Let check, build and test select named features, all features or no defaults through the same options as world.
 const std = @import("std");
 const Arena = @import("../fast/arena.zig");
 const general = @import("../fast/general.zig").general;
@@ -231,6 +230,7 @@ const How = struct {
     records: ?*Records = null,
     features: []const S = &.{},
     all_features: bool = false,
+    default_features: bool = true,
     until: ?S = null,
     profile: @FieldType(graph.Options, "profile") = .dev,
     opt: native.Goal = .build,
@@ -527,6 +527,7 @@ fn openQueries(
         .single_package = how.single_package,
         .features = how.features,
         .all_features = how.all_features,
+        .default_features = how.default_features,
         .profile = how.profile,
     };
     if (!builtin.is_test) try inputs.need(a, io, pins.library, try session.pinned(a), messages);
@@ -602,7 +603,7 @@ fn openQueries(
     const witness = try a.create(files.Witness);
     witness.* = .{ .a = a, .io = io };
     const what: ?S = switch (how.from) {
-        .kept => "",
+        .kept => try checkIdentity(a, how.features, how.all_features, how.default_features),
         .built => |b| b.what,
         .fresh, .verdicts => null,
     };
@@ -946,6 +947,9 @@ fn checkWith(io: Io, target: Target, o: CheckOptions, w: *Io.Writer, requested: 
         .rows = rows,
         .from = o.from,
         .depth = .flow,
+        .features = o.features,
+        .all_features = o.all_features,
+        .default_features = o.default_features,
         .rust_version = o.rust_version,
     }) catch |err| {
         if (err == error.Unchanged) return 0;
@@ -1052,6 +1056,80 @@ const Words = struct {
     }
 };
 
+const FeatureArgs = struct {
+    list: ArrayList(S) = .empty,
+    all_features: bool = false,
+    no_default_features: bool = false,
+
+    const Match = enum { consumed, unmatched, invalid };
+    const Flag = enum {
+        @"--features",
+        @"--all-features",
+        @"--no-default-features",
+    };
+
+    fn take(self: *FeatureArgs, a: A, arg: S, words: *Words) A.Error!Match {
+        const flag = meta.stringToEnum(Flag, arg) orelse return .unmatched;
+        switch (flag) {
+            .@"--all-features" => {
+                if (self.all_features) return .invalid;
+                self.all_features = true;
+            },
+            .@"--no-default-features" => {
+                if (self.no_default_features) return .invalid;
+                self.no_default_features = true;
+            },
+            .@"--features" => {
+                const raw = words.nonempty() orelse return .invalid;
+                if (raw[0] == '-') return .invalid;
+                const before = self.list.items.len;
+                var it = std.mem.tokenizeAny(u8, raw, ", \t\r\n");
+                while (it.next()) |name| {
+                    if (name[0] == '-') return .invalid;
+                    try self.list.append(a, name);
+                }
+                if (self.list.items.len == before) return .invalid;
+            },
+        }
+        return .consumed;
+    }
+
+    fn apply(self: FeatureArgs, target: anytype) void {
+        target.features = self.list.items;
+        target.all_features = self.all_features;
+        target.default_features = !self.no_default_features;
+    }
+};
+
+fn featureKey(a: A, features: []const S, all_features: bool, default_features: bool) !S {
+    if (default_features and !all_features and features.len == 0) return "";
+    var out: Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    if (!default_features) try w.writeAll("no-default ");
+    if (all_features) try w.writeAll("all-features ");
+    if (features.len != 0) {
+        const sorted = try a.dupe(S, features);
+        std.mem.sort(S, sorted, {}, struct {
+            fn less(_: void, lhs: S, rhs: S) bool {
+                return std.mem.order(u8, lhs, rhs) == .lt;
+            }
+        }.less);
+        try w.writeAll("features ");
+        var prev: ?S = null;
+        for (sorted) |name| {
+            if (prev) |p| if (std.mem.eql(u8, p, name)) continue;
+            prev = name;
+            try w.print("{d}:{s} ", .{ name.len, name });
+        }
+    }
+    return out.written();
+}
+
+fn checkIdentity(a: A, features: []const S, all_features: bool, default_features: bool) !S {
+    const key = try featureKey(a, features, all_features, default_features);
+    return if (key.len == 0) "" else fmt.allocPrint(a, "check {s}", .{key});
+}
+
 pub const Rename = struct { id: S, label: S };
 
 /// One selected crate, one checked fix. The rows writer still owns the
@@ -1118,6 +1196,7 @@ pub const WorldOptions = struct {
     /// Beside the default ones.
     features: []const S = &.{},
     all_features: bool = false,
+    default_features: bool = true,
     /// Each crate that `test` builds, one record after the other.
     tests: bool = false,
     both: bool = false,
@@ -1125,7 +1204,7 @@ pub const WorldOptions = struct {
     /// Null for what the usage does not have.
     pub fn parse(a: A, args: []const S) !?WorldOptions {
         var o: WorldOptions = .{ .dir = "" };
-        var features: ArrayList(S) = .empty;
+        var feature_args: FeatureArgs = .{};
         var words: Words = .{ .args = args };
         const Flag = enum {
             @"--definition",
@@ -1134,11 +1213,14 @@ pub const WorldOptions = struct {
             @"--reached",
             @"--tests",
             @"--both",
-            @"--all-features",
             @"--bin",
-            @"--features",
         };
         while (words.next()) |arg| {
+            switch (try feature_args.take(a, arg, &words)) {
+                .consumed => continue,
+                .invalid => return null,
+                .unmatched => {},
+            }
             if (std.mem.eql(u8, arg, "--facts") or std.mem.startsWith(u8, arg, "--facts=")) {
                 if (o.facts != null) return null;
                 o.facts = .{
@@ -1165,16 +1247,11 @@ pub const WorldOptions = struct {
                 .@"--reached" => o.reached = true,
                 .@"--tests" => o.tests = true,
                 .@"--both" => o.both = true,
-                .@"--all-features" => o.all_features = true,
                 .@"--bin" => o.bin = if (o.bin == null) words.nonempty() orelse return null else return null,
-                .@"--features" => {
-                    var it = std.mem.tokenizeAny(u8, words.nonempty() orelse return null, ", ");
-                    while (it.next()) |name| try features.append(a, name);
-                },
             }
         }
         if (o.facts != null and (o.graphs or o.duplicates)) return null;
-        o.features = features.items;
+        feature_args.apply(&o);
         if (o.duplicates and (o.graphs or o.both)) return null;
         return if (o.dir.len == 0 or (o.reached and !o.graphs) or (o.both and (o.graphs or o.tests))) null else o;
     }
@@ -1255,6 +1332,7 @@ fn worldPlan(
         .records = &asking,
         .features = o.features,
         .all_features = o.all_features,
+        .default_features = o.default_features,
     }) catch |err| {
         try notDone(a, w, read_word, dir, err);
         return 2;
@@ -1391,17 +1469,33 @@ const Optimization = struct {
 
 /// A later pass must see the original argument even if it looks like another flag.
 fn expectsValue(args: []const S, i: usize) bool {
-    return i != 0 and std.mem.eql(u8, args[i - 1], "--opt");
+    if (i == 0) return false;
+    const prev = args[i - 1];
+    return std.mem.eql(u8, prev, "--opt") or std.mem.eql(u8, prev, "--features");
 }
 
-pub const CheckOptions = struct { dir: S, from: From, stays: bool = false, rust_version: ?[3]u16 = null };
+pub const CheckOptions = struct {
+    dir: S,
+    from: From,
+    stays: bool = false,
+    features: []const S = &.{},
+    all_features: bool = false,
+    default_features: bool = true,
+    rust_version: ?[3]u16 = null,
+};
 
-pub fn checkOptions(args: []const S) ?CheckOptions {
+pub fn checkOptions(a: A, args: []const S) !?CheckOptions {
     var fresh = false;
     var selected: ?S = null;
     var release: ?[3]u16 = null;
+    var feature_args: FeatureArgs = .{};
     var words: Words = .{ .args = args };
     while (words.next()) |arg| {
+        switch (try feature_args.take(a, arg, &words)) {
+            .consumed => continue,
+            .invalid => return null,
+            .unmatched => {},
+        }
         if (std.mem.eql(u8, arg, "--fresh")) {
             if (fresh) return null;
             fresh = true;
@@ -1413,22 +1507,31 @@ pub fn checkOptions(args: []const S) ?CheckOptions {
             selected = arg;
         }
     }
-    return .{ .dir = selected orelse ".", .from = if (fresh) .fresh else .kept, .rust_version = release };
+    var o: CheckOptions = .{
+        .dir = selected orelse ".",
+        .from = if (fresh) .fresh else .kept,
+        .rust_version = release,
+    };
+    feature_args.apply(&o);
+    return o;
 }
 
 test "rust.check rust-version accepts a single explicit release" {
     const t = testing;
-    const selected = checkOptions(&.{ "pkg", "--rust-version", "1.81", "--fresh" }).?;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const selected = (try checkOptions(a, &.{ "pkg", "--rust-version", "1.81", "--fresh" })).?;
     try t.expectEqualStrings("pkg", selected.dir);
     try t.expect(selected.from == .fresh);
     try t.expectEqual([3]u16{ 1, 81, 0 }, selected.rust_version.?);
-    try t.expectEqual(null, checkOptions(&.{}).?.rust_version);
+    try t.expectEqual(null, (try checkOptions(a, &.{})).?.rust_version);
     for ([_][]const S{
         &.{"--rust-version"},
         &.{ "--rust-version", "old" },
         &.{ "--rust-version", "1.81", "--rust-version", "1.82" },
     }) |args| {
-        try t.expect(checkOptions(args) == null);
+        try t.expect(try checkOptions(a, args) == null);
     }
 }
 
@@ -1461,6 +1564,10 @@ pub const BuildOptions = struct {
     target: ?Target = null,
     /// The programs that run the package's tests, in place of its own.
     tests: bool = false,
+    /// Feature selection for the root package(s).
+    features: []const S = &.{},
+    all_features: bool = false,
+    default_features: bool = true,
     /// Those of them that are to run, or null for all. The programs have all of them in any case.
     select: ?passed.Filter = null,
     /// See `scripts.Command`.
@@ -1471,12 +1578,13 @@ pub const BuildOptions = struct {
     each: bool = false,
 
     /// Null when the words do not fit.
-    pub fn parse(args: []const S) ?BuildOptions {
-        return parseArgs(args, true);
+    pub fn parse(a: A, args: []const S) !?BuildOptions {
+        return parseArgs(a, args, true);
     }
 
-    fn parseArgs(args: []const S, allow_dir: bool) ?BuildOptions {
+    fn parseArgs(a: A, args: []const S, allow_dir: bool) !?BuildOptions {
         var o: BuildOptions = .{};
+        var feature_args: FeatureArgs = .{};
         var has_goal = false;
         var given = !allow_dir;
         var words: Words = .{ .args = args };
@@ -1494,6 +1602,11 @@ pub const BuildOptions = struct {
             @"-o",
         };
         while (words.next()) |arg| {
+            switch (try feature_args.take(a, arg, &words)) {
+                .consumed => continue,
+                .invalid => return null,
+                .unmatched => {},
+            }
             const flag = meta.stringToEnum(Flag, arg) orelse {
                 if (given or std.mem.startsWith(u8, arg, "-")) return null;
                 given = true;
@@ -1530,6 +1643,7 @@ pub const BuildOptions = struct {
                 .@"-o" => o.output = if (o.output == null) word else return null,
             }
         }
+        feature_args.apply(&o);
         if (o.explain_only != null and o.explain == null) return null;
         if (o.explain != null and o.module != null) return null;
         if (o.freeze != null and (o.goal != .speed or o.module != null)) return null;
@@ -1547,13 +1661,20 @@ pub const BuildOptions = struct {
             .build => "",
             inline .speed, .size => |goal| @tagName(goal) ++ " ",
         };
-        return fmt.allocPrint(a, "{s}{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}", .{
-            try o.withoutKey(a),                      if (o.sample_run) "sample-map " else "",
-            prefix,                                   if (o.single_package) "package " else "",
-            target,                                   o.tests,
-            o.stored_macros,                          o.each,
-            o.until orelse "",                        o.bin orelse "",
-            if (o.module == null) "" else " module ", o.module orelse "",
+        return fmt.allocPrint(a, "{s}{s}{s}{s}{s}{t} {} {} {} {s} {s}{s}{s}", .{
+            try o.withoutKey(a),
+            if (o.sample_run) "sample-map " else "",
+            prefix,
+            if (o.single_package) "package " else "",
+            try featureKey(a, o.features, o.all_features, o.default_features),
+            target,
+            o.tests,
+            o.stored_macros,
+            o.each,
+            o.until orelse "",
+            o.bin orelse "",
+            if (o.module == null) "" else " module ",
+            o.module orelse "",
         });
     }
 };
@@ -1665,7 +1786,7 @@ pub const RunOptions = struct {
         {
             return null;
         }
-        o.build = BuildOptions.parseArgs(rest.items, o.member == null) orelse return null;
+        o.build = try BuildOptions.parseArgs(a, rest.items, o.member == null) orelse return null;
         if (o.build.explain != null or o.build.profile != null) return null;
         o.build.limits = limits.items;
         o.build.caps_default = caps_default;
@@ -2184,7 +2305,7 @@ pub const TestOptions = struct {
             flag.* = true;
         }
         if (o.inventory and o.list) return null;
-        o.build = BuildOptions.parse(rest.items) orelse return null;
+        o.build = try BuildOptions.parse(a, rest.items) orelse return null;
         if (o.build.explain != null or o.build.profile != null) return null;
         if (!o.weak and o.limit != null) return null;
         if (o.weak and (o.rerun or o.why or o.inventory or o.list or o.build.output != null or o.build.bin != null)) {
@@ -2351,6 +2472,9 @@ pub fn make(
         .single_package = build_options.single_package,
         .tests = build_options.tests,
         .stored_macros = build_options.stored_macros,
+        .features = build_options.features,
+        .all_features = build_options.all_features,
+        .default_features = build_options.default_features,
         .until = build_options.until,
         .opt = build_options.goal,
         .profile = if (build_options.goal == .build or build_options.tests) .dev else .optimized,
@@ -2634,10 +2758,7 @@ pub fn make(
                 // Use the bytes just installed. Another build may replace the file.
                 const bytes = try image.install(a, io, out, checked_program.product.entry, name);
                 defer a.free(bytes);
-                const data = if (image.* == .aarch64_macos)
-                    try machMap(a, profile.template, image, bytes, dest.owners)
-                else
-                    profile.template;
+                const data = try profileMap(a, profile.template, image, bytes, dest.owners);
                 writeSideFile(io, profile.file, data) catch |err| {
                     try notDone(a, messages, "write", profile.file, err);
                     return .{ .status = 2, .library = loaded_package.library };
@@ -2748,10 +2869,50 @@ const ProfileMap = struct {
     template: S = "",
 };
 
+pub fn profileMap(a: A, template: S, image: *const executable.Image, bytes: S, owners: usize) !S {
+    return switch (image.*) {
+        .aarch64_macos => machMap(a, template, image, bytes, owners),
+        .x86_64_linux, .aarch64_linux => elfMap(a, template, image, bytes, owners),
+        .x86_64_windows, .wasm32 => template,
+    };
+}
+
+pub fn elfMap(a: A, template: S, image: *const executable.Image, bytes: S, owners: usize) !S {
+    const layout = try @import("../codegen/elf64.zig").debugLayout(bytes);
+    const offsets, const lens = switch (image.*) {
+        .x86_64_linux => |*c| .{ c.fn_byte_offsets.items, c.fn_byte_lens.items },
+        .aarch64_linux => |*c| .{ c.fn_byte_offsets.items, c.fn_byte_lens.items },
+        else => return error.InvalidElf,
+    };
+    if (owners > offsets.len or lens.len != offsets.len) return error.InvalidMap;
+    return samples.elfMapSpans(
+        a,
+        template,
+        layout.digest,
+        layout.text_addr,
+        layout.text_offset,
+        layout.text_size,
+        offsets[0..owners],
+        lens[0..owners],
+    );
+}
+
 pub fn machMap(a: A, template: S, image: *const executable.Image, bytes: S, owners: usize) !S {
     const layout = try @import("../codegen/macho.zig").debugLayout(bytes);
     // Private specializations have no source row.
     const offsets = image.aarch64_macos.fn_byte_offsets.items;
+    const lens = image.aarch64_macos.fn_byte_lens.items;
+    if (lens.len == offsets.len) {
+        return samples.machMapSpans(
+            a,
+            template,
+            layout.uuid,
+            layout.text_offset,
+            layout.text_size,
+            offsets[0..owners],
+            lens[0..owners],
+        );
+    }
     const end = if (owners < offsets.len) offsets[owners] else layout.text_size;
     return samples.machMap(a, template, layout.uuid, layout.text_offset, end, offsets[0..owners]);
 }
@@ -3356,17 +3517,23 @@ fn path(w: *Io.Writer, q: *session.Database.Worker, d: ids.Def) !void {
 
 test "rust.check build options name one directory, one program and one output" {
     const t = testing;
-    const o = BuildOptions.parse(&.{ "app", "--bin", "x", "-o", "y" }).?;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o = (try BuildOptions.parse(a, &.{ "app", "--bin", "x", "-o", "y" })).?;
     try t.expectEqualStrings("app", o.dir);
     try t.expectEqualStrings("x", o.bin.?);
     try t.expectEqualStrings("y", o.output.?);
-    try t.expectEqual(.aarch64_linux, BuildOptions.parse(&.{ "--target", "aarch64-unknown-linux-gnu" }).?.target.?);
-    try t.expectEqualStrings("step", BuildOptions.parse(&.{ "app", "--module", "step" }).?.module.?);
+    try t.expectEqual(
+        .aarch64_linux,
+        (try BuildOptions.parse(a, &.{ "--target", "aarch64-unknown-linux-gnu" })).?.target.?,
+    );
+    try t.expectEqualStrings("step", (try BuildOptions.parse(a, &.{ "app", "--module", "step" })).?.module.?);
     for ([_][]const S{
         &.{ "--bin", "x", "--module", "y" }, &.{ "a", "b" },                    &.{"--bin"},
         &.{"--release"},                     &.{ "--target", "wasm32-wasip1" }, &.{ "-o", "x", "-o", "y" },
     }) |bad| {
-        try t.expect(BuildOptions.parse(bad) == null);
+        try t.expect(try BuildOptions.parse(a, bad) == null);
     }
 }
 
@@ -3376,17 +3543,23 @@ test "native samples belong to a single speed build and key the whole executable
     defer mem.deinit();
     const a = mem.allocator();
     const args = &.{ "--opt", "speed", "--profile", "counts" };
-    try t.expectEqualStrings("counts", BuildOptions.parse(args).?.profile.?.counts);
-    try t.expectEqualStrings("map", BuildOptions.parse(&.{ "--profile-map", "map", "--opt", "speed" }).?.profile.?.map);
-    try t.expect(BuildOptions.parse(&.{ "--without", "facts,loads" }).?.without.contains(.loads));
-    try t.expectEqual(null, BuildOptions.parse(&.{ "--without", "nothing" }));
-    try t.expectEqual(null, BuildOptions.parse(&.{ "--explain-only", "f" }));
-    try t.expectEqual(null, BuildOptions.parse(&.{ "--explain", "x", "--explain", "y" }));
-    try t.expectEqualStrings("f", BuildOptions.parse(&.{ "--explain", "x", "--explain-only", "f" }).?.explain_only.?);
+    try t.expectEqualStrings("counts", (try BuildOptions.parse(a, args)).?.profile.?.counts);
+    try t.expectEqualStrings(
+        "map",
+        (try BuildOptions.parse(a, &.{ "--profile-map", "map", "--opt", "speed" })).?.profile.?.map,
+    );
+    try t.expect((try BuildOptions.parse(a, &.{ "--without", "facts,loads" })).?.without.contains(.loads));
+    try t.expectEqual(null, try BuildOptions.parse(a, &.{ "--without", "nothing" }));
+    try t.expectEqual(null, try BuildOptions.parse(a, &.{ "--explain-only", "f" }));
+    try t.expectEqual(null, try BuildOptions.parse(a, &.{ "--explain", "x", "--explain", "y" }));
+    try t.expectEqualStrings(
+        "f",
+        (try BuildOptions.parse(a, &.{ "--explain", "x", "--explain-only", "f" })).?.explain_only.?,
+    );
     try t.expectEqual(null, try TestOptions.parse(a, args));
     try t.expectEqual(null, try RunOptions.parse(a, args));
-    try t.expectEqual(null, BuildOptions.parse(&.{ "--opt", "size", "--profile", "f" }));
-    try t.expectEqual(null, BuildOptions.parse(&.{ "--opt", "speed", "--profile", "f", "--profile-map", "g" }));
+    try t.expectEqual(null, try BuildOptions.parse(a, &.{ "--opt", "size", "--profile", "f" }));
+    try t.expectEqual(null, try BuildOptions.parse(a, &.{ "--opt", "speed", "--profile", "f", "--profile-map", "g" }));
     var opt: Optimization = .{ .goal = .speed, .counts = "first" };
     const key = try opt.identity(a, "program");
     opt.counts = "second";
@@ -3398,13 +3571,13 @@ test "native optimization goals select distinct executable records across build,
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const default = BuildOptions.parse(&.{}).?;
+    const default = (try BuildOptions.parse(a, &.{})).?;
     try t.expectEqual(native.Goal.build, default.goal);
     const key = try default.identity(a, .aarch64_linux);
     var keys: std.EnumArray(native.Goal, S) = undefined;
     for (std.enums.values(native.Goal)) |goal| {
         const args = &.{ "--opt", @tagName(goal) };
-        const build_opts = BuildOptions.parse(args).?;
+        const build_opts = (try BuildOptions.parse(a, args)).?;
         try t.expectEqual(goal, build_opts.goal);
         try t.expectEqual(goal, (try RunOptions.parse(a, args)).?.build.goal);
         try t.expectEqual(goal, (try TestOptions.parse(a, args)).?.build.goal);
@@ -3418,7 +3591,7 @@ test "native optimization goals select distinct executable records across build,
         &.{ "--opt", "build", "--opt", "speed" }, &.{ "--opt", "--rerun", "size" },
         &.{ "--opt", "--grant", "net", "speed" },
     }) |bad| {
-        try t.expectEqual(null, BuildOptions.parse(bad));
+        try t.expectEqual(null, try BuildOptions.parse(a, bad));
         try t.expectEqual(null, try RunOptions.parse(a, bad));
         try t.expectEqual(null, try TestOptions.parse(a, bad));
     }
@@ -6652,4 +6825,368 @@ test "rust.world typed facts one forty-line function and a package cold and warm
             past = .{ .key = past.key, .bytes = past.left orelse past.bytes };
         }
     }
+}
+
+test "project.commands feature flags parse consistently across check, build, test, run and world" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const args = &.{ "app", "--no-default-features", "--features", "a,b", "--features", "c d", "--all-features" };
+    const want: []const S = &.{ "a", "b", "c", "d" };
+
+    const chk = (try checkOptions(a, args)).?;
+    try t.expectEqualStrings("app", chk.dir);
+    try t.expect(!chk.default_features and chk.all_features);
+    try t.expectEqualDeep(want, chk.features);
+
+    const bld = (try BuildOptions.parse(a, args)).?;
+    try t.expectEqualStrings("app", bld.dir);
+    try t.expect(!bld.default_features and bld.all_features);
+    try t.expectEqualDeep(want, bld.features);
+
+    const tst = (try TestOptions.parse(
+        a,
+        &.{ "--rerun", "--no-default-features", "--features", "a,b", "--features", "c d", "app" },
+    )).?;
+    try t.expect(tst.rerun and !tst.build.default_features and !tst.build.all_features);
+    try t.expectEqualDeep(want, tst.build.features);
+
+    const rn = (try RunOptions.parse(a, &.{ "--grant", "net", "--no-default-features", "--features", "a b", "app" })).?;
+    try t.expect(rn.net and !rn.build.default_features and !rn.build.all_features);
+    try t.expectEqualDeep(@as([]const S, &.{ "a", "b" }), rn.build.features);
+
+    const wrld = (try WorldOptions.parse(a, args)).?;
+    try t.expectEqualStrings("app", wrld.dir);
+    try t.expect(!wrld.default_features and wrld.all_features);
+    try t.expectEqualDeep(want, wrld.features);
+
+    for ([_][]const S{
+        &.{ "app", "--features" },
+        &.{ "app", "--features", "" },
+        &.{ "app", "--features", " , " },
+        &.{ "app", "--features", "--all-features" },
+        &.{ "app", "--features", "a,-b" },
+        &.{ "app", "--all-features", "--all-features" },
+        &.{ "app", "--no-default-features", "--no-default-features" },
+    }) |bad| {
+        try t.expectEqual(null, try checkOptions(a, bad));
+        try t.expectEqual(null, try BuildOptions.parse(a, bad));
+        try t.expectEqual(null, try TestOptions.parse(a, bad));
+        try t.expectEqual(null, try RunOptions.parse(a, bad));
+        try t.expectEqual(null, try WorldOptions.parse(a, bad));
+    }
+    try t.expectEqual(null, try TestOptions.parse(a, &.{ "--features", "--rerun", "app" }));
+    try t.expectEqual(null, try RunOptions.parse(a, &.{ "--features", "--grant", "net", "app" }));
+}
+
+test "project.commands check and build select features for packages and standalone files" {
+    if (Target.host == null) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "bad/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "bad/Cargo.toml", .data =
+        \\[package]
+        \\name = "bad"
+        \\version = "1.0.0"
+        \\edition = "2021"
+        \\[features]
+        \\default = ["bad_default"]
+        \\bad_default = []
+        \\alt = []
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "bad/src/main.rs", .data =
+        \\#![no_main]
+        \\#[cfg(feature = "bad_default")]
+        \\fn broken() { let _: bool = 1u8; }
+        \\#[unsafe(no_mangle)]
+        \\extern "C" fn main() -> i32 {
+        \\    #[cfg(feature = "alt")]
+        \\    { return 42; }
+        \\    #[cfg(not(feature = "alt"))]
+        \\    { return 1; }
+        \\}
+    });
+    const bad_dir = try tmp.dir.realPathFileAlloc(t.io, "bad", a);
+    var out: Io.Writer.Allocating = .init(a);
+    try t.expectEqual(1, try checkWith(t.io, checked, .{ .dir = bad_dir, .from = .fresh }, &out.writer, null));
+    try t.expectEqual(
+        0,
+        try checkWith(
+            t.io,
+            checked,
+            .{ .dir = bad_dir, .from = .fresh, .default_features = false, .features = &.{"alt"} },
+            &out.writer,
+            null,
+        ),
+    );
+    try t.expectEqual(
+        1,
+        try checkWith(t.io, checked, .{ .dir = bad_dir, .from = .fresh, .all_features = true }, &out.writer, null),
+    );
+    try t.expectEqual(
+        1,
+        try checkWith(
+            t.io,
+            checked,
+            .{ .dir = bad_dir, .from = .fresh, .default_features = false, .all_features = true },
+            &out.writer,
+            null,
+        ),
+    );
+    try t.expectEqual(1, try build(t.io, .{ .dir = bad_dir }, &out.writer));
+    try t.expectEqual(
+        0,
+        try build(t.io, .{ .dir = bad_dir, .default_features = false, .features = &.{"alt"} }, &out.writer),
+    );
+
+    // Standalone file honors explicit `--features` cfg flags.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "solo.rs", .data =
+        \\#![no_main]
+        \\#[cfg(not(feature = "alt"))]
+        \\fn broken() { let _: bool = 1u8; }
+        \\#[unsafe(no_mangle)]
+        \\extern "C" fn main() -> i32 { 0 }
+    });
+    const solo = try tmp.dir.realPathFileAlloc(t.io, "solo.rs", a);
+    try t.expectEqual(1, try checkWith(t.io, checked, .{ .dir = solo, .from = .fresh }, &out.writer, null));
+    try t.expectEqual(
+        0,
+        try checkWith(t.io, checked, .{ .dir = solo, .from = .fresh, .features = &.{"alt"} }, &out.writer, null),
+    );
+}
+
+test "project.commands run selects features and alternates without stale binaries" {
+    if (Target.host == null) return error.SkipZigTest;
+    confined.supported() catch return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "pick/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pick/Cargo.toml", .data =
+        \\[package]
+        \\name = "pick"
+        \\version = "1.0.0"
+        \\edition = "2021"
+        \\[features]
+        \\default = ["bad_default"]
+        \\bad_default = []
+        \\alt = []
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pick/src/main.rs", .data =
+        \\#![no_main]
+        \\#[unsafe(no_mangle)]
+        \\extern "C" fn main() -> i32 {
+        \\    let mut code: i32 = 0;
+        \\    #[cfg(feature = "bad_default")]
+        \\    { code |= 1; }
+        \\    #[cfg(feature = "alt")]
+        \\    { code |= 42; }
+        \\    code
+        \\}
+    });
+    const pick_dir = try tmp.dir.realPathFileAlloc(t.io, "pick", a);
+    var out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}", .{out.written()});
+    try t.expectEqual(1, try run(t.io, .{ .build = .{ .dir = pick_dir } }, &.{}, &out.writer));
+    try t.expectEqual(
+        42,
+        try run(
+            t.io,
+            .{ .build = .{ .dir = pick_dir, .default_features = false, .features = &.{"alt"} } },
+            &.{},
+            &out.writer,
+        ),
+    );
+    try t.expectEqual(
+        43,
+        try run(t.io, .{ .build = .{ .dir = pick_dir, .all_features = true } }, &.{}, &out.writer),
+    );
+    try t.expectEqual(
+        43,
+        try run(
+            t.io,
+            .{ .build = .{ .dir = pick_dir, .default_features = false, .all_features = true } },
+            &.{},
+            &out.writer,
+        ),
+    );
+    try t.expectEqual(
+        0,
+        try run(t.io, .{ .build = .{ .dir = pick_dir, .default_features = false } }, &.{}, &out.writer),
+    );
+    // Alternating back to default never returns the previous binary.
+    try t.expectEqual(1, try run(t.io, .{ .build = .{ .dir = pick_dir } }, &.{}, &out.writer));
+}
+
+test "project.commands feature identity isolates check and build settled records" {
+    if (Target.host == null) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const host = Target.host.?;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "pick/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pick/Cargo.toml", .data =
+        \\[package]
+        \\name = "pick"
+        \\version = "1.0.0"
+        \\edition = "2021"
+        \\[features]
+        \\default = ["bad_default"]
+        \\bad_default = []
+        \\alt = []
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pick/src/main.rs", .data = "fn main() {}\n" });
+    const pick_dir = try tmp.dir.realPathFileAlloc(t.io, "pick", a);
+
+    const id_default = try (BuildOptions{ .dir = pick_dir }).identity(a, host);
+    const id_no_def = try (BuildOptions{ .dir = pick_dir, .default_features = false }).identity(a, host);
+    const id_alt = try (BuildOptions{ .dir = pick_dir, .default_features = false, .features = &.{"alt"} }).identity(
+        a,
+        host,
+    );
+    const id_with_def_alt = try (BuildOptions{ .dir = pick_dir, .features = &.{"alt"} }).identity(a, host);
+    const id_all = try (BuildOptions{ .dir = pick_dir, .all_features = true }).identity(a, host);
+    const id_no_def_all = try (BuildOptions{
+        .dir = pick_dir,
+        .default_features = false,
+        .all_features = true,
+    }).identity(
+        a,
+        host,
+    );
+    const id_ab = try (BuildOptions{ .dir = pick_dir, .features = &.{ "a", "b" } }).identity(a, host);
+    const id_ba_dup = try (BuildOptions{ .dir = pick_dir, .features = &.{ "b", "a", "b" } }).identity(a, host);
+    try t.expectEqualStrings(id_ab, id_ba_dup);
+    const ids_list = [_]S{ id_default, id_no_def, id_alt, id_with_def_alt, id_all, id_no_def_all };
+    for (ids_list, 0..) |lhs, i| {
+        for (ids_list[i + 1 ..]) |rhs| try t.expect(!std.mem.eql(u8, lhs, rhs));
+    }
+    const chk_default = try checkIdentity(a, &.{}, false, true);
+    const chk_alt = try checkIdentity(a, &.{"alt"}, false, false);
+    try t.expectEqualStrings("", chk_default);
+    try t.expect(!std.mem.eql(u8, chk_default, chk_alt));
+    try t.expect(!std.mem.eql(u8, chk_alt, id_alt));
+
+    var cache: graph.Cache = .{ .a = a, .io = t.io, .index_dir = "", .src_dir = "", .until = null };
+    const opt_def: project.Options = .{ .dir = pick_dir, .backing = t.allocator, .goal = .targets };
+    var opt_alt = opt_def;
+    opt_alt.graph.default_features = false;
+    opt_alt.graph.features = &.{"alt"};
+    const ready_def = try project.Ready.of(a, &cache, null, opt_def);
+    const ready_alt = try project.Ready.of(a, &cache, null, opt_alt);
+    var witness_def: files.Witness = .{ .a = a, .io = t.io };
+    var opened_def = try ready_def.open(a, null, t.io, opt_def, &witness_def);
+    opened_def.release();
+    var witness_alt: files.Witness = .{ .a = a, .io = t.io };
+    var opened_alt = try ready_alt.open(a, null, t.io, opt_alt, &witness_alt);
+    opened_alt.release();
+
+    // Check settled records stay isolated between feature sets.
+    var rec_chk_alt = Settled.of(t.io, pick_dir, @splat(1), @splat(2), &ready_alt, pick_dir, null, chk_alt);
+    var rec_chk_def = Settled.of(t.io, pick_dir, @splat(1), @splat(2), &ready_def, pick_dir, null, chk_default);
+    try t.expect(!std.mem.eql(u8, &rec_chk_alt.key, &rec_chk_def.key));
+    try rec_chk_alt.keep(a, .{}, &witness_alt, try opened_alt.made(a), null);
+    try t.expectEqual(.yes, try rec_chk_alt.holds(a, pick_dir, ready_alt.reader(t.io), .{}));
+    try t.expectEqual(.no, try rec_chk_def.holds(a, pick_dir, ready_def.reader(t.io), .{}));
+
+    // Build settled records invalidate when another feature build overwrites the output program.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pick/prog", .data = "default-bin" });
+    const prog = try fs.path.join(a, &.{ pick_dir, "prog" });
+    var rec_bld_def = Settled.of(t.io, pick_dir, @splat(1), @splat(2), &ready_def, pick_dir, null, id_default);
+    var rec_bld_alt = Settled.of(t.io, pick_dir, @splat(1), @splat(2), &ready_alt, pick_dir, null, id_alt);
+    try rec_bld_def.keep(a, .{}, &witness_def, &.{}, .{ .made = &.{prog} });
+    try t.expectEqual(.yes, try rec_bld_def.holds(a, pick_dir, ready_def.reader(t.io), .{}));
+    try t.expectEqual(.no, try rec_bld_alt.holds(a, pick_dir, ready_alt.reader(t.io), .{}));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pick/prog", .data = "alt-bin-different-len" });
+    try rec_bld_alt.keep(a, .{}, &witness_alt, &.{}, .{ .made = &.{prog} });
+    try t.expectEqual(.yes, try rec_bld_alt.holds(a, pick_dir, ready_alt.reader(t.io), .{}));
+    try t.expectEqual(.no, try rec_bld_def.holds(a, pick_dir, ready_def.reader(t.io), .{}));
+}
+
+test "project.commands test respects --no-default-features, --features and --all-features" {
+    if (comptime Target.host == null) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var trial: Trial = undefined;
+    try trial.open(a);
+    defer trial.close();
+    try trial.tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data =
+        \\[package]
+        \\name = "app"
+        \\version = "1.0.0"
+        \\edition = "2024"
+        \\[features]
+        \\default = ["bad_default"]
+        \\bad_default = []
+        \\alt = []
+    });
+    try trial.tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data =
+        \\#[cfg(feature = "bad_default")]
+        \\fn broken() { let _: bool = 1u8; }
+        \\pub fn value() -> i32 {
+        \\    let mut v = 0;
+        \\    #[cfg(feature = "alt")]
+        \\    { v += 42; }
+        \\    v
+        \\}
+        \\#[test]
+        \\fn selected_features() {
+        \\    assert_eq!(value(), 42);
+        \\}
+    });
+    var out: Io.Writer.Allocating = .init(a);
+    errdefer debug.print("{s}", .{out.written()});
+
+    // Default features activate `bad_default` and fail to compile.
+    const def_made = try make(
+        a,
+        t.io,
+        trial.dir,
+        &trial.lib,
+        .{ .dir = trial.dir, .tests = true, .target = trial.host },
+        trial.lease.pool,
+        &out.writer,
+    );
+    try t.expectEqual(1, def_made.status);
+
+    // `--all-features` also activates `bad_default` and fails to compile.
+    const all_made = try make(
+        a,
+        t.io,
+        trial.dir,
+        &trial.lib,
+        .{ .dir = trial.dir, .tests = true, .all_features = true, .target = trial.host },
+        trial.lease.pool,
+        &out.writer,
+    );
+    try t.expectEqual(1, all_made.status);
+
+    // `--no-default-features --features alt` skips `bad_default`, compiles, and passes the test.
+    const alt_build: BuildOptions = .{
+        .dir = trial.dir,
+        .tests = true,
+        .default_features = false,
+        .features = &.{"alt"},
+        .target = trial.host,
+    };
+    const alt_made = try make(a, t.io, trial.dir, &trial.lib, alt_build, trial.lease.pool, &out.writer);
+    try t.expectEqual(0, alt_made.status);
+    try t.expectEqual(
+        0,
+        try runMade(a, t.io, alt_made, .{ .build = alt_build, .quiet = true }, &.{}, &out.writer),
+    );
 }

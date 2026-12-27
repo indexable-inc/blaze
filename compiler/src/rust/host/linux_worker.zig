@@ -174,6 +174,7 @@ pub fn parse(a: A, args: []const Z) !Job {
     var tools: ?Z = null;
     var shims: ?Z = null;
     var library: ?Z = null;
+    var home: ?Z = null;
     if (rest.len > 2 and is(rest[0], "+tool")) {
         job.tool = true;
         job.forks = true;
@@ -227,9 +228,22 @@ pub fn parse(a: A, args: []const Z) !Job {
                 rest = rest[2..];
             }
         }
+        // Per-run writable home/cache scratch directory, kept non-executable and separate from OUT_DIR.
+        if (rest.len != 0 and is(rest[0], "+home")) {
+            if (rest.len < 2 or !validHome(rest[1])) return error.HostArguments;
+            for (known.items) |path| if (overlaps(rest[1], path)) return error.HostArguments;
+            if (overlaps(rest[1], image)) return error.HostArguments;
+            if (library) |lib| if (overlaps(rest[1], lib)) return error.HostArguments;
+            if (shims) |path| if (overlaps(rest[1], path)) return error.HostArguments;
+            if (tools) |path| if (overlaps(rest[1], path)) return error.HostArguments;
+            home = rest[1];
+            try grants.append(a, .{ .path = rest[1], .rights = rules.Rights.own, .required = true });
+            try known.append(a, rest[1]);
+            rest = rest[2..];
+        }
     } else return error.HostLibrary;
     if (rest.len != 0 and (is(rest[0], "+exec") or is(rest[0], "+tools") or is(rest[0], "+library") or
-        is(rest[0], "+exec-read")))
+        is(rest[0], "+exec-read") or is(rest[0], "+home")))
     {
         return error.HostArguments;
     }
@@ -237,10 +251,11 @@ pub fn parse(a: A, args: []const Z) !Job {
     // A script knows by name what it may read, as a `build-reads` path or the directory of a dependency, so the
     // directories above it are there for it: `realpath` asks of each whether it is a link.
     while (rest.len != 0 and rest[0].len != 0 and rest[0][0] == '/') : (rest = rest[1..]) {
+        if (home) |dir| if (overlaps(dir, rest[0])) return error.HostArguments;
         try grants.append(a, .{ .path = rest[0], .rights = .read, .required = true });
         try known.append(a, rest[0]);
     }
-    if (rest.len != 0 and is(rest[0], "+exec-read")) return error.HostArguments;
+    if (rest.len != 0 and (is(rest[0], "+exec-read") or is(rest[0], "+home"))) return error.HostArguments;
     try grants.append(a, .{ .path = "/dev/null", .rights = .{ .read_file = true, .write_file = true } });
     if (job.forks) try grants.appendSlice(a, &random);
     // It is not there on a system whose programs are all static.
@@ -274,6 +289,10 @@ pub fn parse(a: A, args: []const Z) !Job {
         for ([_]S{ "CARGO_MANIFEST_DIR", "OUT_DIR" }, [_]Z{ source, out }) |name, value| {
             try set(a, &env, try fmt.allocPrintSentinel(a, "{s}={s}", .{ name, value }, 0));
         }
+        if (home) |dir| {
+            try set(a, &env, try fmt.allocPrintSentinel(a, "HOME={s}", .{dir}, 0));
+            try set(a, &env, try fmt.allocPrintSentinel(a, "XDG_CACHE_HOME={s}/cache", .{dir}, 0));
+        }
     }
     // After the variables of the script, of which none may be the loader's.
     if (shims) |path| {
@@ -296,6 +315,21 @@ pub fn parse(a: A, args: []const Z) !Job {
 
 fn is(word: S, option: S) bool {
     return mem.eql(u8, word, option);
+}
+
+fn validHome(path: S) bool {
+    if (path.len < 2 or path[0] != '/' or path[path.len - 1] == '/') return false;
+    var parts = mem.splitScalar(u8, path[1..], '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or mem.eql(u8, part, ".") or mem.eql(u8, part, "..")) return false;
+    }
+    return true;
+}
+
+fn overlaps(x: S, y: S) bool {
+    return mem.eql(u8, x, y) or
+        (mem.startsWith(u8, x, y) and x[y.len] == '/') or
+        (mem.startsWith(u8, y, x) and y[x.len] == '/');
 }
 
 fn insideStore(store: S, path: S) bool {
@@ -726,8 +760,8 @@ fn enough(limit: u64, all: u64, free: u64) bool {
     return free >= takes + @min(spare, all / 4);
 }
 
-/// Waits until a new run with this limit has room, as the system estimates it. Every guest that runs counts, whoever
-/// started it.
+/// Waits until a new run with this limit has room, as the system estimates it. Every guest counts with what it holds
+/// now, whoever started it, so tools that start together do not see what the others will take.
 fn room(limit: u64) !void {
     for (0..600) |_| {
         var text: [4096]u8 = undefined;
@@ -1645,4 +1679,83 @@ test "rust.host linux worker parse grants transitive system DT_NEEDED for +exec 
         try t.expect(!mem.eql(u8, mem.span(g.path), ssl_path));
         try t.expect(!mem.eql(u8, mem.span(g.path), crypto_path));
     }
+}
+
+test "rust.host linux worker grants non-executable +home and injects HOME and XDG_CACHE_HOME" {
+    if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = "/x/out.home";
+    const cases = [_][]const Z{
+        &.{
+            "worker",   "1,1,1,1,1,16",    "/x/image",            "/ws/a", "/x/out", "+exec", "+home", home,
+            "/ws/docs", "HOME=/host/home", "XDG_CACHE_HOME=/bad",
+        },
+        &.{
+            "worker",          "1,1,1,1,1,16", "/x/image", "/ws/a",    "/x/out",
+            "+exec",           "+tools",       "/x/shims", "/x/priv",  "+exec-read",
+            "/deps/bin",       "+home",        home,       "/ws/docs", "HOME=/host/home",
+            "XDG_CACHE_HOME=",
+        },
+        &.{
+            "worker",   "1,1,1,1,1,16",    "/x/image", "/ws/a", "/x/out", "+exec", "+library", "/x/lib", "+home", home,
+            "/ws/docs", "HOME=/host/home",
+        },
+    };
+    for (cases) |argv| {
+        const job = try parse(a, argv);
+        var saw_home_grant = false;
+        for (job.grants) |g| {
+            if (mem.eql(u8, mem.span(g.path), home)) {
+                try t.expectEqual(rules.Rights.own, g.rights);
+                try t.expect(!g.rights.execute);
+                try t.expect(g.required);
+                saw_home_grant = true;
+            }
+        }
+        try t.expect(saw_home_grant);
+        var saw_known = false;
+        for (job.known) |k| {
+            if (mem.eql(u8, k, home)) {
+                saw_known = true;
+            }
+        }
+        try t.expect(saw_known);
+        var saw_home_env = false;
+        var saw_xdg_env = false;
+        for (job.start.program.env) |entry| {
+            const pair = mem.span(entry.?);
+            if (mem.startsWith(u8, pair, "HOME=")) {
+                try t.expectEqualStrings("HOME=/x/out.home", pair);
+                saw_home_env = true;
+            } else if (mem.startsWith(u8, pair, "XDG_CACHE_HOME=")) {
+                try t.expectEqualStrings("XDG_CACHE_HOME=/x/out.home/cache", pair);
+                saw_xdg_env = true;
+            }
+        }
+        try t.expect(saw_home_env);
+        try t.expect(saw_xdg_env);
+    }
+    const invalid = [_][]const Z{
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home" },
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "rel" },
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/" },
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/out.home/" },
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/../y" },
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/./y" },
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/out" },
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/out/sub" },
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/ws/a" },
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/image" },
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/a", "+home", "/x/b" },
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "/ws/docs", "+home", home },
+        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/ws/docs", "/ws/docs" },
+        &.{
+            "worker",   "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+tool",
+            "/x/cache", "/ws/a",        "+home",    home,    "--",     "cc",
+        },
+    };
+    for (invalid) |argv| try t.expectError(error.HostArguments, parse(a, argv));
 }

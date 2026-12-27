@@ -19,6 +19,8 @@ const fs = std.fs;
 const mem = std.mem;
 const process = std.process;
 const ArrayList = std.ArrayList;
+const assert = std.debug.assert;
+const heap = std.heap;
 
 pub const Output = struct {
     digest: [32]u8,
@@ -88,16 +90,24 @@ pub const Limits = struct {
     /// Living processes of the run.
     processes: u64 = default_processes,
 
-    /// Default and maximum process limits accepted by the workers.
+    /// Default, `+tools` builder, and maximum process limits accepted by the workers.
     pub const default_processes: u64 = 16;
+    pub const builder_processes: u64 = 64;
     pub const max_processes: u64 = 1024;
+
+    comptime {
+        assert(default_processes > 0);
+        assert(default_processes <= builder_processes);
+        assert(builder_processes <= max_processes);
+    }
 
     pub const library: Limits = .{ .cpu = 5, .wall = 5, .all = 900 };
     /// Generators such as those of cranelift need tens of seconds of the processor, and a script that builds a compiler
     /// from C++ waits for its tools for half an hour.
     pub const program: Limits = .{ .cpu = 120, .wall = 180, .all = 3600 };
     /// A program with tools may build a library and run its tests: libsodium had passed 54 of its 77 after 120 s.
-    pub const builder: Limits = .{ .cpu = 600, .wall = 180, .all = 3600 };
+    /// Parallel builds (`NUM_JOBS` up to 8) may run a build driver, subshells, and tool shims concurrently.
+    pub const builder: Limits = .{ .cpu = 600, .wall = 180, .all = 3600, .processes = builder_processes };
     /// wasm_bindgen takes 231 MB for web-sys as leptos has it, the most of the crates that were measured.
     pub const macros: Limits = .{ .cpu = 120, .wall = 180, .all = 3600, .memory = 512 << 20 };
     /// Has room for one large source file, and for Zig's parallel C/C++ runtime compiles on many-core machines.
@@ -112,8 +122,8 @@ pub const Limits = struct {
 
     /// The worker's first argument.
     pub fn text(l: Limits, a: A) !S {
-        std.debug.assert(l.processes > 0);
-        std.debug.assert(l.processes <= max_processes);
+        assert(l.processes > 0);
+        assert(l.processes <= max_processes);
         return fmt.allocPrint(a, "{d},{d},{d},{d},{d},{d}", .{
             l.cpu,                     l.file,   l.wall * std.time.ns_per_s,
             l.all * std.time.ns_per_s, l.memory, l.processes,
@@ -202,7 +212,40 @@ pub const Runner = struct {
         return self.spawn(a, image, source, out, env, .none);
     }
 
-    fn validateGrant(self: *Runner, a: A, path: S, out: S) !void {
+    fn pathsOverlap(x: S, y: S) bool {
+        return mem.eql(u8, x, y) or
+            (mem.startsWith(u8, x, y) and fs.path.isSep(x[y.len])) or
+            (mem.startsWith(u8, y, x) and fs.path.isSep(y[x.len]));
+    }
+
+    const ConfinedHome = struct {
+        io: Io,
+        dir: S,
+        cleaned: bool = false,
+
+        fn init(a: A, io: Io, dir: S) !ConfinedHome {
+            assert(dir.len >= 2);
+            assert(fs.path.isAbsolute(dir));
+            // One that is left belongs to a run that was stopped.
+            try Io.Dir.cwd().deleteTree(io, dir);
+            try Io.Dir.cwd().createDirPath(io, try fs.path.join(a, &.{ dir, "cache" }));
+            return .{ .io = io, .dir = dir };
+        }
+
+        fn clean(self: *ConfinedHome) !void {
+            if (self.cleaned) return;
+            self.cleaned = true;
+            try Io.Dir.cwd().deleteTree(self.io, self.dir);
+        }
+
+        fn deinit(self: *ConfinedHome) void {
+            if (self.cleaned) return;
+            self.cleaned = true;
+            Io.Dir.cwd().deleteTree(self.io, self.dir) catch |err| std.debug.print("{s}: {t}\n", .{ self.dir, err });
+        }
+    };
+
+    fn validateGrant(self: *Runner, a: A, path: S, out: S, home: ?S) !void {
         self.diagnostic = path;
         if (path.len < 2 or !fs.path.isAbsolute(path) or mem.findScalar(u8, path, 0) != null) {
             return error.InvalidDependencyGrant;
@@ -210,10 +253,7 @@ pub const Runner = struct {
         if (!mem.eql(u8, path, try Io.Dir.cwd().realPathFileAlloc(self.io, path, a))) {
             return error.NonCanonicalHostPath;
         }
-        if (mem.eql(u8, path, out) or
-            (mem.startsWith(u8, path, out) and path[out.len] == '/') or
-            (mem.startsWith(u8, out, path) and out[path.len] == '/'))
-        {
+        if (pathsOverlap(path, out) or (home != null and pathsOverlap(path, home.?))) {
             return error.OverlappingHostPaths;
         }
     }
@@ -248,21 +288,23 @@ pub const Runner = struct {
         a: A,
         args: *ArrayList(S),
         out: S,
+        home: ?S,
         allow_exec: bool,
     ) !void {
         var emitted_exec: ArrayList(S) = .empty;
         if (allow_exec) {
             for (self.exec_reads) |path| {
                 if (containsPath(emitted_exec.items, path)) continue;
-                try self.validateGrant(a, path, out);
+                try self.validateGrant(a, path, out, home);
                 try emitted_exec.append(a, path);
                 try args.appendSlice(a, &.{ "+exec-read", path });
             }
         }
+        if (home) |dir| try args.appendSlice(a, &.{ "+home", dir });
         var emitted_read: ArrayList(S) = .empty;
         for (self.reads) |path| {
             if (containsPath(emitted_exec.items, path) or containsPath(emitted_read.items, path)) continue;
-            try self.validateGrant(a, path, out);
+            try self.validateGrant(a, path, out, home);
             try emitted_read.append(a, path);
             try args.append(a, path);
         }
@@ -270,7 +312,7 @@ pub const Runner = struct {
         if (!allow_exec) {
             for (self.exec_reads) |path| {
                 if (containsPath(emitted_read.items, path)) continue;
-                try self.validateGrant(a, path, out);
+                try self.validateGrant(a, path, out, home);
                 try emitted_read.append(a, path);
                 try args.append(a, path);
             }
@@ -331,14 +373,18 @@ pub const Runner = struct {
                 },
             }
         }
+        const home_dir = try mem.concat(a, u8, &.{ out, ".home" });
         for ([_]S{ source, image, self.worker }) |path| {
-            if (mem.eql(u8, path, out) or (mem.startsWith(u8, path, out) and fs.path.isSep(path[out.len]))) {
-                return error.OverlappingHostPaths;
-            }
+            if (pathsOverlap(path, out) or pathsOverlap(path, home_dir)) return error.OverlappingHostPaths;
         }
-        if (mem.startsWith(u8, out, source) and fs.path.isSep(out[source.len])) return error.OverlappingHostPaths;
+        if (self.program) |program| switch (program) {
+            .macro_library => |path| if (pathsOverlap(path, out) or pathsOverlap(path, home_dir)) {
+                return error.OverlappingHostPaths;
+            },
+            .script => {},
+        };
         if (broker) |b| try args.appendSlice(a, &.{ "+tools", b.o.tools.shims, b.dir });
-        try self.appendGrants(a, &args, out, broker != null);
+        try self.appendGrants(a, &args, out, home_dir, broker != null);
         for (env) |v| {
             if (v.name.len == 0 or
                 v.name[0] == '/' or
@@ -352,6 +398,9 @@ pub const Runner = struct {
             }
             try args.append(a, try fmt.allocPrint(a, "{s}={s}", .{ v.name, v.value }));
         }
+        // Per-run isolated HOME / XDG_CACHE_HOME outside OUT_DIR so stray caches never pollute published outputs.
+        var home = try ConfinedHome.init(a, self.io, home_dir);
+        defer home.deinit();
         var clean = process.Environ.Map.init(a);
         defer clean.deinit();
         self.diagnostic = self.worker;
@@ -395,6 +444,7 @@ pub const Runner = struct {
             if (err == error.HostGuestFailed) try self.lacks(a);
             return err;
         };
+        try home.clean();
         return result;
     }
 
@@ -423,7 +473,7 @@ test "rust.host confined program runs only itself and the shims" {
     const t = std.testing;
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const root = t.environ.getPosix("BLAZE_HOST_FIXTURE") orelse return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const shims = try fs.path.join(a, &.{ root, "shims" });
@@ -483,6 +533,10 @@ test "rust.host confined program runs only itself and the shims" {
     };
     try t.expectEqual(2, result.ordered.len);
     try t.expect(mem.find(u8, result.stdout, "VERSION=1.2.3") != null);
+    try t.expectError(
+        error.FileNotFound,
+        Io.Dir.cwd().access(t.io, try mem.concat(a, u8, &.{ outs[0], ".home" }), .{}),
+    );
     // The version, and a source that is good and one that is not.
     try t.expectEqual(3, runner.asked.len);
     try t.expectError(error.UnansweredCompilerProbe, runner.run(a, image, src, outs[1], &env));
@@ -562,13 +616,14 @@ test "rust.host command authority belongs to the script runtime only" {
 test "rust.host runner emits executable dependency grants only with tools and validates all paths" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     for ([_]S{ "out", "dep", "docs" }) |dir| try tmp.dir.createDirPath(t.io, dir);
     const out = try tmp.dir.realPathFileAlloc(t.io, "out", a);
+    const home = try mem.concat(a, u8, &.{ out, ".home" });
     const dep = try tmp.dir.realPathFileAlloc(t.io, "dep", a);
     const docs = try tmp.dir.realPathFileAlloc(t.io, "docs", a);
     var runner: Runner = .{
@@ -578,38 +633,195 @@ test "rust.host runner emits executable dependency grants only with tools and va
         .exec_reads = &.{ dep, dep },
     };
     var with_tools: ArrayList(S) = .empty;
-    try runner.appendGrants(a, &with_tools, out, true);
-    try t.expectEqualDeep(@as([]const S, &.{ "+exec-read", dep, docs }), with_tools.items);
+    try runner.appendGrants(a, &with_tools, out, home, true);
+    try t.expectEqualDeep(@as([]const S, &.{ "+exec-read", dep, "+home", home, docs }), with_tools.items);
 
     var without_tools: ArrayList(S) = .empty;
-    try runner.appendGrants(a, &without_tools, out, false);
-    try t.expectEqualDeep(@as([]const S, &.{ docs, dep }), without_tools.items);
+    try runner.appendGrants(a, &without_tools, out, home, false);
+    try t.expectEqualDeep(@as([]const S, &.{ "+home", home, docs, dep }), without_tools.items);
 
     runner.reads = &.{};
     runner.exec_reads = &.{"relative"};
-    try t.expectError(error.InvalidDependencyGrant, runner.appendGrants(a, &with_tools, out, true));
+    try t.expectError(error.InvalidDependencyGrant, runner.appendGrants(a, &with_tools, out, home, true));
     runner.exec_reads = &.{out};
-    try t.expectError(error.OverlappingHostPaths, runner.appendGrants(a, &with_tools, out, true));
+    try t.expectError(error.OverlappingHostPaths, runner.appendGrants(a, &with_tools, out, home, true));
+    try tmp.dir.createDirPath(t.io, "out.home");
+    runner.exec_reads = &.{home};
+    try t.expectError(error.OverlappingHostPaths, runner.appendGrants(a, &with_tools, out, home, true));
 }
 
 test "rust.host limits format and report their process cap" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try t.expectEqualStrings(
-        "600,67108864,180000000000,3600000000000,268435456,16",
+        "120,67108864,180000000000,3600000000000,268435456,16",
+        try Limits.program.text(a),
+    );
+    try t.expectEqualStrings(
+        "600,67108864,180000000000,3600000000000,268435456,64",
         try Limits.builder.text(a),
     );
     try t.expectEqualStrings(
         "600,1073741824,600000000000,600000000000,4294967296,256",
         try Limits.tool.text(a),
     );
-    try t.expectEqualStrings("the limit of 16 processes", (try Limits.builder.met(a, .{ .exited = 76 })).?);
+    try t.expectEqualStrings("the limit of 16 processes", (try Limits.program.met(a, .{ .exited = 76 })).?);
+    try t.expectEqualStrings("the limit of 64 processes", (try Limits.builder.met(a, .{ .exited = 76 })).?);
     try t.expectEqualStrings("the limit of 256 processes", (try Limits.tool.met(a, .{ .exited = 76 })).?);
     if (builtin.os.tag == .linux) {
         const tree = @import("linux_tree.zig");
         try t.expectEqual(@as(u64, tree.most), Limits.default_processes);
         try t.expectEqual(@as(u64, tree.max), Limits.max_processes);
     }
+}
+
+test "rust.host confined home creates fresh cache directory, clears stale state, and cleans up" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "out");
+    try tmp.dir.createDirPath(t.io, "out.home");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out.home/stale", .data = "old" });
+    const out = try tmp.dir.realPathFileAlloc(t.io, "out", a);
+    const home_dir = try mem.concat(a, u8, &.{ out, ".home" });
+    {
+        var home = try Runner.ConfinedHome.init(a, t.io, home_dir);
+        defer home.deinit();
+        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out.home/stale", .{}));
+        try tmp.dir.access(t.io, "out.home/cache", .{});
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "out.home/cache/item", .data = "v" });
+        try home.clean();
+        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out.home", .{}));
+    }
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out.home", .{}));
+    var out_dir = try tmp.dir.openDir(t.io, "out", .{ .iterate = true });
+    defer out_dir.close(t.io);
+    var it = out_dir.iterate();
+    try t.expectEqual(@as(?Io.Dir.Entry, null), try it.next(t.io));
+}
+
+test "rust.host confined script sees writable per-run HOME and XDG_CACHE_HOME without polluting OUT_DIR" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const worker_path: S = blk: {
+        if (t.environ.getPosix("BLAZE_HOST_FIXTURE")) |root| {
+            const p = try fs.path.join(a, &.{ root, "worker" });
+            if (Io.Dir.cwd().access(t.io, p, .{})) |_| break :blk p else |_| {}
+        }
+        if (Io.Dir.cwd().realPathFileAlloc(t.io, "zig-out/bin/blaze-host-worker", a)) |p| break :blk p else |_| {}
+        return error.SkipZigTest;
+    };
+    const zig_path: S = blk: {
+        if (t.environ.getPosix("BLAZE_HOST_ZIG")) |z| break :blk z;
+        if (t.environ.getPosix("HOME")) |h| {
+            const p = try fs.path.join(a, &.{ h, ".blaze", "zig", "0.17.1", "zig" });
+            if (Io.Dir.cwd().access(t.io, p, .{})) |_| break :blk p else |_| {}
+        }
+        return error.SkipZigTest;
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]S{ "src", "out", "host_home" }) |sub| try tmp.dir.createDirPath(t.io, sub);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "host_home/secret", .data = "host" });
+    const guest_c =
+        \\#include <errno.h>
+        \\#include <fcntl.h>
+        \\#include <stdio.h>
+        \\#include <stdlib.h>
+        \\#include <string.h>
+        \\#include <sys/stat.h>
+        \\#include <unistd.h>
+        \\static int write_and_read(const char *path, const char *want) {
+        \\    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        \\    if (fd < 0) return 0;
+        \\    if (write(fd, want, strlen(want)) != (ssize_t)strlen(want)) { close(fd); return 0; }
+        \\    if (lseek(fd, 0, SEEK_SET) != 0) { close(fd); return 0; }
+        \\    char buf[32] = {0};
+        \\    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        \\    close(fd);
+        \\    return n == (ssize_t)strlen(want) && strcmp(buf, want) == 0;
+        \\}
+        \\int main(void) {
+        \\    const char *home = getenv("HOME");
+        \\    const char *xdg = getenv("XDG_CACHE_HOME");
+        \\    const char *out = getenv("OUT_DIR");
+        \\    const char *want_home = getenv("EXPECT_HOME");
+        \\    const char *secret = getenv("HOST_SECRET");
+        \\    if (!home || !xdg || !out || !want_home || !secret) return 10;
+        \\    if (strcmp(home, want_home) != 0) return 11;
+        \\    char want_xdg[4096];
+        \\    snprintf(want_xdg, sizeof(want_xdg), "%s/cache", want_home);
+        \\    if (strcmp(xdg, want_xdg) != 0) return 12;
+        \\    struct stat st;
+        \\    if (stat(home, &st) != 0 || !S_ISDIR(st.st_mode)) return 13;
+        \\    if (stat(xdg, &st) != 0 || !S_ISDIR(st.st_mode)) return 14;
+        \\    char p1[4096], p2[4096], p3[4096];
+        \\    snprintf(p1, sizeof(p1), "%s/config.txt", home);
+        \\    snprintf(p2, sizeof(p2), "%s/entry.bin", xdg);
+        \\    snprintf(p3, sizeof(p3), "%s/generated.rs", out);
+        \\    if (!write_and_read(p1, "cfg")) return 15;
+        \\    if (!write_and_read(p2, "cache")) return 16;
+        \\    if (open(secret, O_RDONLY) >= 0 || (errno != EACCES && errno != EPERM)) return 17;
+        \\    if (getenv("FAIL")) return 23;
+        \\    if (!write_and_read(p3, "pub const OK: u8 = 1;")) return 18;
+        \\    printf("cargo:rustc-cfg=confined_home_ok\n");
+        \\    return 0;
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "guest.c", .data = guest_c });
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const src_c = try fs.path.join(a, &.{ root, "guest.c" });
+    const guest_bin = try fs.path.join(a, &.{ root, "guest" });
+    const compiled = try process.run(a, t.io, .{
+        .argv = &.{ zig_path, "cc", "-O1", src_c, "-o", guest_bin },
+    });
+    try t.expectEqual(process.Child.Term{ .exited = 0 }, compiled.term);
+
+    const src = try fs.path.join(a, &.{ root, "src" });
+    const out = try fs.path.join(a, &.{ root, "out" });
+    const home = try mem.concat(a, u8, &.{ out, ".home" });
+    const secret = try fs.path.join(a, &.{ root, "host_home", "secret" });
+    var runner: Runner = .{
+        .io = t.io,
+        .worker = worker_path,
+        .program = .{ .script = null },
+    };
+    const base_env = [_]Env{
+        .{ .name = "HOME", .value = "/host/should-be-overridden" },
+        .{ .name = "XDG_CACHE_HOME", .value = "/host/cache-should-be-overridden" },
+        .{ .name = "EXPECT_HOME", .value = home },
+        .{ .name = "HOST_SECRET", .value = secret },
+    };
+    const result = runner.run(a, guest_bin, src, out, &base_env) catch |err| {
+        std.debug.print("runner failed: {s}\n", .{runner.diagnostic});
+        return err;
+    };
+    try t.expectEqual(@as(usize, 1), result.ordered.len);
+    try t.expectEqualStrings("confined_home_ok", result.ordered[0].cfg);
+    // Per-run home/cache directory is removed after the script finishes.
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out.home", .{}));
+    // OUT_DIR contains only the script's generated output, with no home/cache pollution.
+    var out_dir = try tmp.dir.openDir(t.io, "out", .{ .iterate = true });
+    defer out_dir.close(t.io);
+    var it = out_dir.iterate();
+    var count: usize = 0;
+    while (try it.next(t.io)) |entry| {
+        try t.expectEqualStrings("generated.rs", entry.name);
+        count += 1;
+    }
+    try t.expectEqual(@as(usize, 1), count);
+
+    // Per-run home/cache directory is also cleaned up when the script fails.
+    const fail_env = base_env ++ [_]Env{.{ .name = "FAIL", .value = "1" }};
+    try t.expectError(error.HostGuestFailed, runner.run(a, guest_bin, src, out, &fail_env));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out.home", .{}));
 }

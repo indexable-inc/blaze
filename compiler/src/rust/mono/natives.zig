@@ -242,9 +242,10 @@ pub const Natives = struct {
         // In every descriptor. The image writes its own (`codegen/macho_threads.zig`).
         if (x.object.format == .macho and mem.eql(u8, name, "__tlv_bootstrap")) return;
         const apple = queue.out.target.? == .apple_arm64;
-        const plain = if (apple) mem.cutPrefix(u8, name, "_") else name;
+        const plain: ?S = if (apple) (if (name.len > 1 and name[0] == '_') name[1..] else null) else name;
         // Rust's own files come first for a linker.
-        if (plain) |c| if (try assembly.provided(queue, c, 1)) |s| return n.outside.put(n.a, name, switch (s) {
+        const own = plain orelse try mem.concat(n.a, u8, &.{ "\x01", name });
+        if (try assembly.provided(queue, own, 1)) |s| return n.outside.put(n.a, name, switch (s) {
             .function => |id| .{ .function = id },
             .data => |home| if (home.global)
                 .{ .global = home.offset }
@@ -275,11 +276,25 @@ pub const Natives = struct {
         const module = &queue.out.module;
         for (module.extern_syms.items, 0..) |known, i| {
             const import = try ssa.Import.parse(known);
-            if (import.library != null and !import.fromHost() and import.found() and mem.eql(u8, import.name, c)) {
-                return n.outside.put(n.a, name, .{ .import = @intCast(i) });
-            }
+            if (import.library == null or import.fromHost() or !import.found()) continue;
+            const matches = if (x.object.format == .coff)
+                mem.eql(u8, import.symbol(), c)
+            else if (import.literal()) |lit|
+                mem.eql(u8, lit, name)
+            else if (apple)
+                plain != null and mem.eql(u8, import.name, plain.?)
+            else
+                mem.eql(u8, import.name, name);
+            if (matches) return n.outside.put(n.a, name, .{ .import = @intCast(i) });
         }
-        const sym = try module.internExternSym(queue.a, if (weak) try mem.concat(n.a, u8, &.{ c, "?" }) else c);
+        const encoded = @import("dispatch.zig").encodeImport(n.a, null, c) catch |err| switch (err) {
+            error.GapForeignName => return n.refuse(queue, error.GapObjectSymbol, n.members.items[x.member].name, name),
+            else => return err,
+        };
+        const sym = try module.internExternSym(
+            queue.a,
+            if (weak) try mem.concat(n.a, u8, &.{ encoded, "?" }) else encoded,
+        );
         try n.outside.put(n.a, name, .{ .import = sym });
     }
 
