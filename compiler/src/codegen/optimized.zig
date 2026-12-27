@@ -25,16 +25,62 @@ pub const Session = struct {
     target: []const u8,
     cpu: @import("../cpu_features.zig").CpuFeatures,
     hits: usize = 0,
+    arena: ?heap.ArenaAllocator = null,
+    store: ?pack.Store = null,
+    global_pieces: []const GlobalPiece = &.{},
+    global_pieces_source_len: usize = 0,
+    /// Distinct keys checked across all rounds in this session, in first-seen order.
+    touched: std.AutoArrayHashMapUnmanaged(pack.Key, void) = .empty,
+    /// Newly encoded rows produced by misses across all rounds in this session.
+    pending: std.AutoHashMapUnmanaged(pack.Key, []const u8) = .empty,
+    checked: usize = 0,
+    outside: usize = 0,
+    made: usize = 0,
+    pending_payload_bytes: usize = 0,
     round: ?Round = null,
 
     pub fn kept(s: *Session) Kept {
         return .{ .context = s, .calls = &.{ .open = open, .take = take, .close = close } };
     }
 
-    /// A round that failed is still open.
     pub fn deinit(s: *Session) void {
         if (s.round) |*r| r.deinit();
         s.round = null;
+        if (s.arena) |*a| a.deinit();
+        s.arena = null;
+        s.store = null;
+    }
+
+    /// Publish all newly optimized rows collected across the session's rounds in one pack write.
+    pub fn finish(s: *Session) A.Error!void {
+        const store = &(s.store orelse return);
+        if (s.pending.count() == 0) return;
+        const sa = s.arena.?.allocator();
+        const replace = s.outside > s.checked / 8;
+        var w: squeeze.Writer = .{ .by = {}, .a = sa };
+        var misses: usize = 0;
+        for (s.touched.keys()) |key| {
+            const old = store.rows.get(key);
+            if (!replace and old != null and old.?.base) continue;
+            const bytes = if (old) |row| row.bytes else s.pending.get(key) orelse continue;
+            if (old == null) misses += 1;
+            try w.bytes.appendSlice(sa, &key);
+            const pos = w.bytes.items.len;
+            try w.bytes.appendNTimes(sa, 0, 4);
+            try w.bytes.appendSlice(sa, bytes);
+            mem.writeInt(u32, w.bytes.items[pos..][0..4], @intCast(bytes.len), .little);
+        }
+        if (misses == 0) return;
+        if (@import("../accel/platform.zig").timing()) {
+            std.debug.print("pack {s} missing functions {d} distinct {d} key bytes {d} payload bytes {d}\n", .{
+                store.paths[0],          s.made, misses, misses * @sizeOf(pack.Key),
+                s.pending_payload_bytes,
+            });
+        }
+        const lease = @import("../fast/work_pool.zig").acquireSharedPool() catch null;
+        defer if (lease) |owned| owned.release();
+        const team = if (lease) |owned| owned.pool else null;
+        try store.writePack(replace, w.bytes.items, team);
     }
 
     fn of(context: *anyopaque) *Session {
@@ -49,44 +95,95 @@ pub const Session = struct {
         callee_counts: []const u64,
         layout: bool,
         settled: ?[]const bool,
+        team: ?*ssa.jobs.Team,
     ) !void {
         const s = of(context);
         assert(s.round == null);
+        if (s.arena == null) s.arena = .init(heap.smp_allocator);
+        const sa = s.arena.?.allocator();
+        if (s.store == null) {
+            s.store = try pack.Store.openPackWithTeam(
+                sa,
+                s.io,
+                s.home,
+                s.options,
+                s.target,
+                s.cpu,
+                m,
+                .opt,
+                team,
+            );
+        }
+        if (s.global_pieces.len == 0 or s.global_pieces_source_len != m.pieces.items.len) {
+            s.global_pieces = try collectGlobalPieces(sa, m);
+            s.global_pieces_source_len = m.pieces.items.len;
+        }
+        const smp = heap.smp_allocator;
+        const n = m.functions.items.len;
+        const slots = try smp.alloc(Slot, n);
+        errdefer smp.free(slots);
+        @memset(slots, .{});
+        const refs = try smp.alloc(SavedRefs, n);
+        errdefer smp.free(refs);
+        @memset(refs, .{});
         s.round = .{
-            .arena = .init(heap.smp_allocator),
-            .store = undefined,
+            .session = s,
+            .is_final = stage == .final,
             .callees = callees,
             .callee_counts = callee_counts,
             .layout = layout,
             .settled = settled,
             .module = m,
-            .refs = &.{},
-            .global_pieces = &.{},
+            .slots = slots,
+            .refs = refs,
         };
-        errdefer s.deinit();
-        const r = &s.round.?;
-        const ra = r.arena.allocator();
-        const pack_stage: pack.Stage = switch (stage) {
-            .round => |idx| .{ .round = idx },
-            .final => .final,
-        };
-        r.store = try .openPack(ra, s.io, s.home, s.options, s.target, s.cpu, m, pack_stage);
-        r.refs = try ra.alloc(SavedRefs, m.functions.items.len);
-        @memset(r.refs, .{});
-        r.global_pieces = try collectGlobalPieces(ra, m);
     }
 
-    fn take(context: *anyopaque, a: A, i: usize, f: *F) !bool {
-        return of(context).round.?.take(a, i, f);
+    fn take(context: *anyopaque, a: A, scratch: A, i: usize, f: *F) !bool {
+        return of(context).round.?.take(a, scratch, i, f);
     }
 
     fn close(context: *anyopaque, m: *const ssa.Module) !void {
         const s = of(context);
         const r = &s.round.?;
-        try r.store.publish(m.functions.items, r, encode);
-        s.hits += r.store.hits;
-        s.deinit();
+        defer {
+            r.deinit();
+            s.round = null;
+        }
+        const store = &s.store.?;
+        const sa = s.arena.?.allocator();
+        var scratch_arena = heap.ArenaAllocator.init(heap.smp_allocator);
+        defer scratch_arena.deinit();
+        var w: squeeze.Writer = .{ .by = {}, .a = scratch_arena.allocator() };
+        for (r.slots, m.functions.items, 0..) |slot, *f, i| {
+            const key = slot.key orelse continue;
+            s.checked += 1;
+            try s.touched.put(sa, key, {});
+            if (slot.hit) {
+                s.hits += 1;
+                if (store.rows.get(key)) |old| {
+                    if (!old.base) s.outside += 1;
+                } else {
+                    s.outside += 1;
+                }
+                continue;
+            }
+            s.made += 1;
+            s.outside += 1;
+            if (store.rows.contains(key) or s.pending.contains(key)) continue;
+            _ = scratch_arena.reset(.retain_capacity);
+            w = .{ .by = {}, .a = scratch_arena.allocator() };
+            if (!try encode(&w, r, i, f)) continue;
+            const copy = try sa.dupe(u8, w.bytes.items);
+            try s.pending.put(sa, key, copy);
+            s.pending_payload_bytes += copy.len;
+        }
     }
+};
+
+const Slot = struct {
+    key: ?pack.Key = null,
+    hit: bool = false,
 };
 
 const IdTable = struct {
@@ -274,47 +371,53 @@ fn hashRodata(h: *Hash, m: *const ssa.Module, offset: u32, len: u32) void {
 }
 
 const Round = struct {
-    arena: heap.ArenaAllocator,
-    store: pack.Store,
+    session: *const Session,
+    is_final: bool,
     callees: ssa.CalleeFacts,
     callee_counts: []const u64,
     layout: bool,
     settled: ?[]const bool,
     module: *const ssa.Module,
+    slots: []Slot,
     /// Per-function saved reference tables for cache misses, allocated from `smp_allocator`.
     refs: []SavedRefs,
-    global_pieces: []const GlobalPiece,
 
     fn deinit(c: *Round) void {
         const smp = heap.smp_allocator;
         for (c.refs) |*r| r.deinit(smp);
-        c.arena.deinit();
+        smp.free(c.refs);
+        smp.free(c.slots);
     }
 
-    fn take(c: *Round, a: A, i: usize, f: *F) !bool {
+    fn take(c: *Round, a: A, scratch: A, i: usize, f: *F) !bool {
         if (f.machine != null or f.insts.len == 0) return false;
-        const smp = heap.smp_allocator;
         var refs: Refs = .{};
-        defer refs.deinit(smp);
 
         var h = Hash.init(.{});
-        try hashCanonicalBody(&h, smp, f, &refs);
+        try hashCanonicalBody(&h, scratch, f, &refs);
+        digest.add(&h, c.is_final);
         digest.add(&h, c.layout);
         digest.add(&h, if (c.settled) |s| s[i] else false);
-        if (!try c.hashModuleFacts(&h, smp, f, &refs)) return false;
+        if (!try c.hashModuleFacts(&h, scratch, f, &refs)) return false;
 
         var key: pack.Key = undefined;
         h.final(&key);
-        if (c.store.lookup(i, key)) |reader_val| {
-            var reader = reader_val;
+        const bytes: ?[]const u8 = if (c.session.store.?.rows.get(key)) |row|
+            row.bytes
+        else
+            c.session.pending.get(key);
+        if (bytes) |payload| {
+            var reader: squeeze.Reader = .{ .by = {}, .bytes = payload };
             try restore(&reader, a, f, &refs);
+            c.slots[i] = .{ .key = key, .hit = true };
             return true;
         }
-        c.refs[i] = try refs.save(smp);
+        c.slots[i] = .{ .key = key, .hit = false };
+        c.refs[i] = try refs.save(heap.smp_allocator);
         return false;
     }
 
-    fn hashModuleFacts(c: *const Round, h: *Hash, smp: A, f: *const F, refs: *Refs) A.Error!bool {
+    fn hashModuleFacts(c: *const Round, h: *Hash, scratch: A, f: *const F, refs: *Refs) A.Error!bool {
         const m = c.module;
         for (refs.externs.slice()) |sym_id| {
             if (sym_id >= m.extern_syms.items.len) return false;
@@ -327,16 +430,16 @@ const Round = struct {
         for (ops, lhss, rhss) |op, lhs, rhs| {
             if (op == .str_ptr) hashRodata(h, m, lhs, rhs);
         }
-        try hashRodataOverlaps(h, smp, f, refs);
+        try hashRodataOverlaps(h, scratch, f, refs);
 
         const initial_globals = refs.globals.slice().len;
         for (0..initial_globals) |g_idx| {
             const off = refs.globals.slice()[g_idx];
-            if (!try hashFixedGlobal(h, smp, m, off, refs)) return false;
+            if (!try hashFixedGlobal(h, scratch, m, off, refs)) return false;
         }
-        try hashGlobalOverlaps(h, smp, m, c.global_pieces, refs.globals.slice()[0..initial_globals]);
+        try hashGlobalOverlaps(h, scratch, m, c.session.global_pieces, refs.globals.slice()[0..initial_globals]);
 
-        if (c.store.options.goal == .speed) {
+        if (c.session.options.goal == .speed) {
             for (ops, auxs) |op, id| {
                 if (op != .call) continue;
                 if (id >= c.callees.len) return false;

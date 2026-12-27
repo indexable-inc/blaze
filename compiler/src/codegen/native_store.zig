@@ -129,9 +129,15 @@ pub const Store = struct {
         const T = std.meta.Child(@TypeOf(result));
         const x = r.one(a, T.Saved) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.OutOfStep => return false,
+            error.OutOfStep => {
+                s.pack.keys[i] = null;
+                return false;
+            },
         };
-        if (!x.rebind(f)) return false;
+        if (!x.rebind(f)) {
+            s.pack.keys[i] = null;
+            return false;
+        }
         result.restore(x);
         return true;
     }

@@ -406,6 +406,7 @@ fn optimizeCached(a: A, temp: A, input: *const ssa.Module, goal: Goal, vectors: 
     } else {
         try opt.compactModule(a, &view, kept);
     }
+    if (reuse) |s| try s.finish();
     // The tables that the optimizer made.
     const tables = mem.alignForward(usize, constants, 8);
     if (view.entries != null and view.rodata.items.len > tables)
@@ -1151,4 +1152,82 @@ fn replay(a: A, target: executable.Target, input: *const ssa.Module, bytes: []co
     }
     const image = try emit(a, target, &m, .build);
     try t.expectEqualSlices(u8, file, try image.link(a, entry.?, "start"));
+}
+
+test "codegen.native lowered loops and splits rebind str_ptr, global_addr, fn_ptr, and call across targets" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    // Build a module with a rotatable counted loop that references rodata, globals, fn_ptr, and a direct call,
+    // then shift rodata and global offsets on the second build to prove 100% native cache hits and exact rebind.
+    for ([_]executable.Target{ .x86_64_linux, .aarch64_macos }) |target| {
+        const opts: saved.Options = .{ .name = @tagName(target), .goal = .speed };
+        for ([_]u32{ 0, 1 }) |shift| {
+            var m: ssa.Module = .{};
+            if (shift != 0) {
+                _ = try m.addRodata(a, "leading_padding_bytes_to_shift_rodata!");
+                try m.globals.appendNTimes(a, 0xaa, 16);
+            }
+            const s_off = try m.addRodata(a, "abcdefgh");
+            const g_off: u32 = @intCast(m.globals.items.len);
+            try m.globals.appendNTimes(a, 0, 8);
+            mem.writeInt(u64, m.globals.items[g_off..][0..8], 0x12345678, .little);
+
+            // fn 0: leaf helper (never inline so call stays direct)
+            var helper = try ssa.SsaBuilder.init(a, "helper", &.{.u64}, .u64);
+            defer helper.deinit();
+            helper.switchToBlock(try helper.createBlock());
+            try helper.ret(try helper.add(try helper.param(0), try helper.constU64(3)));
+            var hf = try helper.finish();
+            hf.attrs.inlining = .never;
+            const helper_id = try m.addFunction(a, hf);
+
+            // fn 1: counted loop referencing str_ptr, global_addr, fn_ptr, and call(helper)
+            var main_b = try ssa.SsaBuilder.init(a, "loop_refs", &.{.u64}, .u64);
+            defer main_b.deinit();
+            const entry = try main_b.createBlock();
+            const hdr = try main_b.createBlock();
+            const body = try main_b.createBlock();
+            const exit = try main_b.createBlock();
+            main_b.switchToBlock(entry);
+            const n = try main_b.param(0);
+            try main_b.writeVar(0, entry, try main_b.constU64(0));
+            try main_b.writeVar(1, entry, try main_b.constU64(0));
+            try main_b.jump(hdr);
+            main_b.switchToBlock(hdr);
+            const idx = try main_b.readVar(0, hdr);
+            const acc = try main_b.readVar(1, hdr);
+            try main_b.branch(try main_b.cmp(.cmp_ult, idx, n), body, exit);
+            main_b.switchToBlock(body);
+            const sp = try main_b.strPtr(s_off, 8);
+            const b0 = try main_b.load8(sp, 0);
+            const gp = try main_b.globalAddr(g_off);
+            const gv = try main_b.load64(gp, 0);
+            const fp = try main_b.fnPtr(helper_id);
+            const fp_u = try main_b.reinterpret(fp, .u64);
+            const called = try main_b.call(helper_id, .u64, &.{idx});
+            const sum1 = try main_b.add(acc, b0);
+            const sum2 = try main_b.add(sum1, gv);
+            const sum3 = try main_b.add(sum2, fp_u);
+            const sum4 = try main_b.add(sum3, called);
+            try main_b.writeVar(0, body, try main_b.add(idx, try main_b.constU64(1)));
+            try main_b.writeVar(1, body, sum4);
+            try main_b.jump(hdr);
+            main_b.switchToBlock(exit);
+            try main_b.ret(acc);
+            const main_id = try m.addFunction(a, try main_b.finish());
+            m.entries = try a.dupe(ssa.FnId, &.{main_id});
+
+            var hits: usize = 0;
+            const cached = try build(a, t.io, home, target, &m, &hits, opts);
+            const fresh = try emit(a, target, &m, .speed);
+            if (shift != 0) try t.expectEqual(@as(usize, 2), hits);
+            try t.expectEqualSlices(u8, try fresh.link(a, main_id, "m"), try cached.link(a, main_id, "m"));
+        }
+    }
 }

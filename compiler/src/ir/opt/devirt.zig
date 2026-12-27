@@ -93,6 +93,18 @@ pub fn run(a: Allocator, m: *ssa.Module, id: usize) !u32 {
 }
 
 pub fn promote(a: Allocator, m: *ssa.Module, id: usize, speculate: bool) !u32 {
+    return promoteWith(a, m, id, m.functions.items, speculate);
+}
+
+/// Like `promote`, but reads callee signatures from the immutable `funcs` snapshot so callers
+/// can run concurrently without racing against in-place updates to other functions.
+pub fn promoteWith(
+    a: Allocator,
+    m: *ssa.Module,
+    id: usize,
+    funcs: []const ssa.Function,
+    speculate: bool,
+) !u32 {
     const f = &m.functions.items[id];
     if (std.mem.findScalar(ssa.Op, f.insts.items(.op), .call_indirect) == null) return 0;
     var count: u32 = 0;
@@ -102,8 +114,8 @@ pub fn promote(a: Allocator, m: *ssa.Module, id: usize, speculate: bool) !u32 {
         var domain: Domain = .{ .module = m };
         domain.visit(f, f.insts.items(.aux)[i]);
         const target = domain.target orelse continue;
-        if (target >= m.functions.items.len) continue;
-        const callee = &m.functions.items[target];
+        if (target >= funcs.len) continue;
+        const callee = &funcs[target];
         const args = f.physicalArgs(i);
         if (callee.param_count != args.len or callee.ret_type != f.insts.items(.ty)[i]) continue;
         for (args, 0..) |arg, j| {
