@@ -191,7 +191,7 @@ fn copy(a: A, io: Io, root: S, dest: S) !void {
 
 /// The package in `scratch`, below which every local folder keeps its whole path. So relative dependencies and what a
 /// package takes from its workspace stay right. What comes from the registry has sources of its own.
-fn mirror(a: A, io: Io, root: S, scratch: S) !S {
+fn mirror(a: A, io: Io, root: S, scratch: S, build: commands.BuildOptions) !S {
     var cache = try @import("package.zig").registry(a, io, null);
     const workspace = try graph.workspaceDir(a, &cache, root);
     var folders: ArrayList(S) = .empty;
@@ -200,7 +200,14 @@ fn mirror(a: A, io: Io, root: S, scratch: S) !S {
     var named: std.StringArrayHashMapUnmanaged(void) = .empty;
     // Such folders must be there, with what they hold. A `target`, where this copy lies too, starts empty.
     var writes: std.StringArrayHashMapUnmanaged(void) = .empty;
-    for (try graph.plan(a, &cache, root, .{ .host = graph.machine, .target = graph.machine, .testing = true })) |u| {
+    for (try graph.plan(a, &cache, root, .{
+        .host = graph.machine,
+        .target = graph.machine,
+        .testing = true,
+        .features = build.features,
+        .all_features = build.all_features,
+        .default_features = build.default_features,
+    })) |u| {
         if (u.package.checksum == null) try folders.append(a, u.package.dir);
         for (try @import("../rust/host/foreseen.zig").files(a, io, u)) |file| try named.put(a, file, {});
         for (u.package.test_writes.paths) |given| {
@@ -284,7 +291,7 @@ pub fn run(a: A, io: Io, asked: commands.TestOptions, pool: *Pool, w: *Io.Writer
     defer cwd().deleteTree(io, scratch) catch |err| std.debug.print("not removed: {s}: {t}\n", .{ scratch, err });
 
     var first = asked;
-    first.build.dir = mirror(a, io, root, scratch) catch |err| {
+    first.build.dir = mirror(a, io, root, scratch, asked.build) catch |err| {
         try w.print("the copy of {s} could not be made: {t}\n", .{ root, err });
         return 2;
     };

@@ -108,6 +108,7 @@ pub fn build(
         const x = webs.find(m.value);
         const y = webs.find(m.other);
         if (x == y) continue;
+        if (f.insts.items(.ty)[m.value].isFloat() != f.insts.items(.ty)[m.other].isFloat()) continue;
         const apart = given.len != 0 and !std.meta.eql(given[m.value], given[m.other]);
         if (apart or alive_.meet(webs.web[x].spans, webs.web[y].spans)) {
             try wishes.append(a, m);

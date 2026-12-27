@@ -182,7 +182,7 @@ pub const Routine = enum {
     bcmp,
 
     pub fn of(import: ssa.Import) ?Routine {
-        return if (import.library == null) std.meta.stringToEnum(Routine, import.name) else null;
+        return if (import.library == null) std.meta.stringToEnum(Routine, import.symbol()) else null;
     }
 };
 

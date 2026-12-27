@@ -54,6 +54,22 @@ fn zeroPrefix(f: *const F, dest: ssa.ValueId, i: usize) bool {
     return zeros >= 8;
 }
 
+/// Read-only check for whether `run` has any matching `memcpy` site in function `id`.
+pub fn hasCandidate(m: *const ssa.Module, id: usize) bool {
+    const f = &m.functions.items[id];
+    if (f.insts.len > std.math.maxInt(u16)) return false;
+    for (f.insts.items(.op), 0..) |op, i| {
+        if (op != .call_indirect or f.unwinds(i) or f.tailCall(i)) continue;
+        const args = f.callArgsOf(i);
+        const append_ok = args.len == 4 and
+            !(f.insts.items(.op)[args[3]] == .const_u64 and f.constValueAt(args[3]) < wide);
+        const packed_ok = args.len == 3 and
+            f.insts.items(.op)[args[2]] != .const_u64 and zeroPrefix(f, args[0], i);
+        if ((append_ok or packed_ok) and @import("derived.zig").library(m, f, i) == .memcpy) return true;
+    }
+    return false;
+}
+
 /// Whether a copy in function `id` became loads and stores.
 pub fn run(c: *Copies, a: A, m: *ssa.Module, id: usize, scratch: A) !bool {
     const f = &m.functions.items[id];

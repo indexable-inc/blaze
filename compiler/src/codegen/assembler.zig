@@ -164,10 +164,13 @@ pub const Output = struct {
     }
 
     /// The name in the source, or null for a name that ends with the text.
-    fn source(o: *const Output, name: []const u8) ?[]const u8 {
+    fn source(o: *const Output, name: []const u8) Error!?[]const u8 {
         if (ascii.isDigit(name[0]) or name[0] == '.' or name[0] == target_mark) return null;
         if (!o.underscore) return name;
-        return if (name.len > 1 and name[0] == '_') name[1..] else null;
+        if (name.len > 1 and name[0] == '_') return name[1..];
+        // Mach-O local labels (`L...`) stay local; other un-underscored names are literal linker symbols.
+        if (name[0] == 'L') return null;
+        return try mem.concat(o.a, u8, &.{ "\x01", name });
     }
 
     /// The alignment that the code from `start` to `end` asks of its place.
@@ -196,7 +199,7 @@ pub const Output = struct {
                 try o.parts.append(o.a, .{ .start = l.at, .end = o.here(), .alignment = 1, .names = .empty });
             }
             const part = &o.parts.items[o.parts.items.len - 1];
-            try part.names.append(o.a, o.source(l.name) orelse return error.UnknownLabel);
+            try part.names.append(o.a, (try o.source(l.name)) orelse return error.UnknownLabel);
         }
         for (o.parts.items) |*p| p.alignment = try o.alignment(p.start, p.end);
     }
@@ -239,7 +242,7 @@ pub const Output = struct {
                 // A place of this text is known outside of its function only as the start of another.
                 const name = if (found) |at| for (o.parts.items) |p| {
                     if (p.start == at) break p.names.items[0];
-                } else return error.UnknownLabel else o.source(f.label) orelse return error.UnknownLabel;
+                } else return error.UnknownLabel else (try o.source(f.label)) orelse return error.UnknownLabel;
                 if (f.kind == .adr and o.global != null) {
                     const rd: u5 = @truncate(o.bytes.items[f.at]);
                     mem.writeInt(u32, o.bytes.items[f.at..][0..4], 0xd503201f, .little);
@@ -480,7 +483,7 @@ fn directive(o: *Output, name: []const u8, args: []const u8, target: anytype) Er
     }
     if (mem.eql(u8, name, ".weak")) {
         if (o.global == null) return error.UnknownInstruction;
-        for (list) |x| try o.weak.append(o.a, o.source(x) orelse return error.UnknownLabel);
+        for (list) |x| try o.weak.append(o.a, (try o.source(x)) orelse return error.UnknownLabel);
         return;
     }
     const Data = struct { []const u8, u8 };

@@ -149,7 +149,7 @@ pub const Output = struct {
     }
 
     fn writeMap(o: Output, a: A, io: Io, image: *const executable.Image, bytes: S) !void {
-        const map = try @import("commands.zig").machMap(a, o.sampler_map, image, bytes, o.owners);
+        const map = try @import("commands.zig").profileMap(a, o.sampler_map, image, bytes, o.owners);
         const path = try mem.concat(a, u8, &.{ o.file, ".sample-map" });
         try publication.write(io, Io.Dir.cwd(), path, &.{map}, .{ .kind = .private });
     }

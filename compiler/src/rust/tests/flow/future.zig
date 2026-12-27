@@ -4,6 +4,10 @@ const g = @import("../../flow/graph.zig");
 const ty = @import("../../types/ty.zig");
 const A = std.mem.Allocator;
 const testing = std.testing;
+const ArrayList = std.ArrayList;
+const fmt = std.fmt;
+const heap = std.heap;
+const mem = std.mem;
 
 test "rust.flow coroutines are two machines over what they captured" {
     const rust = @import("../../mod.zig");
@@ -28,7 +32,7 @@ test "rust.flow coroutines are two machines over what they captured" {
             ;
         }
     };
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(rust.names.Symbols);
@@ -63,13 +67,13 @@ test "rust.flow coroutines are two machines over what they captured" {
         .{ "blocks", &.{ 5, 3, 3, 3 } },
     }) |row| {
         for (names.children(names.table.root)) |owner| {
-            if (!std.mem.eql(u8, symbols.get(q.name(owner)), row[0])) continue;
+            if (!mem.eql(u8, symbols.get(q.name(owner)), row[0])) continue;
             seen += 1;
             errdefer std.debug.print("{s}\n", .{row[0]});
             const h = try rust.body.lower(a, &names, owner, symbols);
             const t = try rust.body.check(a, ts, &q, &h);
             const sig = ts.items(ts.get((try q.signature(owner)).sig).sig.tys);
-            var children: std.ArrayList(g.Body) = .empty;
+            var children: ArrayList(g.Body) = .empty;
             var cache: flow.Cache = .{};
             const parent = try flow.family(
                 a,
@@ -133,11 +137,11 @@ test "rust.flow what a raw pointer reaches is not known after a suspension" {
         }
     };
     for (rows) |row| {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena = heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         errdefer std.debug.print("{s}\n", .{row[0]});
         const a = arena.allocator();
-        Source.text = try std.mem.concat(a, u8, &.{ row[0], tasks, @import("../flow.zig").markers });
+        Source.text = try mem.concat(a, u8, &.{ row[0], tasks, @import("../flow.zig").markers });
         const symbols = try a.create(rust.names.Symbols);
         try symbols.init(a);
         const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
@@ -163,13 +167,13 @@ test "rust.flow what a raw pointer reaches is not known after a suspension" {
         var q = db.worker(a, 0);
         try q.buildIndex();
         const owner = for (names.children(names.table.root)) |d| {
-            if (std.mem.eql(u8, symbols.get(q.name(d)), "f")) break d;
+            if (mem.eql(u8, symbols.get(q.name(d)), "f")) break d;
         } else unreachable;
         const h = try rust.body.lower(a, &names, owner, symbols);
         const t = try rust.body.check(a, ts, &q, &h);
         try testing.expectEqual(0, t.faults.len);
         const sig = ts.items(ts.get((try q.signature(owner)).sig).sig.tys);
-        var children: std.ArrayList(g.Body) = .empty;
+        var children: ArrayList(g.Body) = .empty;
         var cache: flow.Cache = .{};
         const parent = try flow.family(
             a,
@@ -572,6 +576,169 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
             1,
         },
         .{ "fn f(){spawn(async {let y=mk::<(Owned,N)>(); tick().await; use_(y)})}" ++ owned, 277 },
+        // Held locals and hidden types that mention lifetimes or closures still pay their impl debts.
+        .{
+            "fn f(x:&[u8]){send(run(x))} async fn run(x:&[u8]){let p=(x,mk::<Owned>()); tick().await; use_(p)}" ++
+                owned,
+            0,
+        },
+        .{
+            "fn f(x:&[u8]){send(run(x))} struct Ctx<'a>(&'a [u8],Owned); async fn run(x:&[u8]){let c=Ctx(x,mk::<Owned>()); tick().await; use_(c)}" ++ owned,
+            0,
+        },
+        .{
+            "fn f(x:&[u8]){send(outer(x))} async fn leaf(x:&[u8]){let o=mk::<Owned>(); tick().await; use_((o,x))} async fn outer(x:&[u8]){leaf(x).await}" ++ owned,
+            0,
+        },
+        .{
+            "fn f(x:&[u8]){send(make(x))} impl Az for (&[u8],Owned){} fn make(x:&[u8])->impl Az+'_{ (x,mk::<Owned>()) }" ++ owned,
+            0,
+        },
+        .{
+            "fn f(){send(run())} async fn run(){let o=mk::<Owned>(); let c=move||use_(o); tick().await; c()}" ++ owned,
+            0,
+        },
+        .{
+            "fn f(){send(run())} async fn run(){let g=async{let o=mk::<Owned>(); tick().await; use_(o)}; tick().await; g.await}" ++ owned,
+            0,
+        },
+        .{
+            "fn f(){send(make())} fn make()->impl FnOnce(){let o=mk::<Owned>(); move||use_(o)}" ++ owned,
+            0,
+        },
+        .{
+            "fn f(s:&Svc,x:&[u8]){send(s.go(x))} trait Go{async fn go(&self,x:&[u8]);} struct Svc; impl Go for Svc{async fn go(&self,x:&[u8]){let o=mk::<Owned>(); tick().await; use_((o,x))}}" ++ owned,
+            0,
+        },
+        .{
+            "fn f(s:&Svc,x:&[u8]){send(s.go(x))} trait Go{async fn go(&self,x:&[u8]){let o=mk::<Owned>(); tick().await; use_((o,x))}} struct Svc; impl Go for Svc{}" ++ owned,
+            0,
+        },
+        .{
+            "fn f(x:&[u8]){send(async move{let o=mk::<Owned>(); let p=(x,o); tick().await; use_(p)})}" ++ owned,
+            0,
+        },
+        .{
+            "fn f(s:&Svc,x:&[u8]){send(async move{s.go(x).await})} trait Go{async fn go(&self,x:&[u8]);} struct Svc; impl Go for Svc{async fn go(&self,x:&[u8]){let n=N(1); tick().await; use_((n,x))}}" ++ owned,
+            277,
+        },
+        .{
+            "fn f(x:&[u8]){send(async move{let p=(x,N(1)); tick().await; use_(p)})}" ++ owned,
+            277,
+        },
+        .{
+            "fn f(x:&[u8]){send(run(x))} trait Pr{type St:Send;} struct Q<D>(D); struct S0<D>(D); impl<D:Send+'static> Pr for Q<D>{type St=S0<D>;} struct Sy<P:Pr>(P::St); async fn run(x:&[u8]){let y=mk::<Sy<Q<&'static u8>>>(); tick().await; use_((y,x))}" ++ owned,
+            0,
+        },
+        .{
+            "fn f(s:&Svc,x:&[u8]){send(s.go(x))} trait Pr{type St:Send;} struct Q<D>(D); struct S0<D>(D); impl<D:Send+'static> Pr for Q<D>{type St=S0<D>;} struct Sy<P:Pr>(P::St); trait Go{async fn go(&self,x:&[u8]);} struct Svc; impl Go for Svc{async fn go(&self,x:&[u8]){let y=mk::<Sy<Q<&'static u8>>>(); tick().await; use_((y,x))}}" ++ owned,
+            0,
+        },
+        .{
+            "fn f(x:&u8){send(run(x))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} struct Gd<'a>((Bs<'static>,&'a u8)); async fn run(x:&u8){let y=mk::<Gd<'_>>(); tick().await; use_((y,x))}" ++ owned,
+            0,
+        },
+        .{
+            "fn f(x:&u8){send(run(mk::<Bs<'static>>(),x))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} async fn run<T>(a:T,x:&u8){tick().await; use_((a,x))}" ++ owned,
+            0,
+        },
+        .{
+            "fn f<'a>(x:&'a u8){send(run(mk::<Bs<'a>>(),x))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} async fn run<T>(a:T,x:&u8){tick().await; use_((a,x))}" ++ owned,
+            1,
+        },
+        .{
+            "fn f(s:&Svc,x:&u8){send(s.go(mk::<Bs<'static>>(),x))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} trait Go{async fn go<T>(&self,a:T,x:&u8);} struct Svc; impl Go for Svc{async fn go<T>(&self,a:T,x:&u8){tick().await; use_((a,x))}}" ++ owned,
+            0,
+        },
+        .{
+            "fn f<'a>(s:&Svc,x:&'a u8){send(s.go(mk::<Bs<'a>>(),x))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} trait Go{async fn go<T>(&self,a:T,x:&u8);} struct Svc; impl Go for Svc{async fn go<T>(&self,a:T,x:&u8){tick().await; use_((a,x))}}" ++ owned,
+            1,
+        },
+        .{
+            "fn f(s:&Svc,x:&u8){send(s.go(mk::<Bs<'static>>(),x))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} trait Go{async fn go<T>(&self,a:T,x:&u8){tick().await; use_((a,x))}} struct Svc; impl Go for Svc{}" ++ owned,
+            0,
+        },
+        .{
+            "fn f<'a>(s:&Svc,x:&'a u8){send(s.go(mk::<Bs<'a>>(),x))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} trait Go{async fn go<T>(&self,a:T,x:&u8){tick().await; use_((a,x))}} struct Svc; impl Go for Svc{}" ++ owned,
+            1,
+        },
+        // Non-coroutine default trait method returning a lifetime-sensitive concrete type.
+        .{
+            "fn f(s:&Svc,x:Bs<'static>){send(s.go(x))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} struct Wp<T>(T); impl<T> Az for Wp<T>{} trait Go{fn go<T>(&self,x:T)->impl Az{Wp(x)}} struct Svc; impl Go for Svc{}" ++ owned,
+            0,
+        },
+        .{
+            "fn f<'a>(s:&Svc,x:Bs<'a>){send(s.go(x))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} struct Wp<T>(T); impl<T> Az for Wp<T>{} trait Go{fn go<T>(&self,x:T)->impl Az{Wp(x)}} struct Svc; impl Go for Svc{}" ++ owned,
+            1,
+        },
+        // Default and overridden trait methods returning opaques with swapped lifetime-bearing arguments.
+        .{
+            "fn f<'a>(s:&Svc,x:Bs<'static>,y:Bs<'a>){send(s.go(x,y))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} struct Wp<T>(T); impl<T> Az for Wp<T>{} fn hold<A,B>(a:A,_:B)->impl Az{Wp(a)} trait Go<A,B>{fn go(&self,a:A,b:B)->impl Az{hold(b,a)}} struct Svc; impl<A,B> Go<A,B> for Svc{}" ++ owned,
+            1,
+        },
+        .{
+            "fn f<'a>(s:&Svc,x:Bs<'a>,y:Bs<'static>){send(s.go(x,y))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} struct Wp<T>(T); impl<T> Az for Wp<T>{} fn hold<A,B>(a:A,_:B)->impl Az{Wp(a)} trait Go<A,B>{fn go(&self,a:A,b:B)->impl Az{hold(b,a)}} struct Svc; impl<A,B> Go<A,B> for Svc{}" ++ owned,
+            0,
+        },
+        .{
+            "fn f<'a>(s:&Svc,x:Bs<'static>,y:Bs<'a>){send(s.go(x,y))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} struct Wp<T>(T); impl<T> Az for Wp<T>{} fn hold<A,B>(a:A,_:B)->impl Az{Wp(a)} trait Go<A,B>{fn go(&self,a:A,b:B)->impl Az;} struct Svc; impl<X,Y> Go<X,Y> for Svc{fn go(&self,a:X,b:Y)->impl Az{hold(b,a)}}" ++ owned,
+            1,
+        },
+        .{
+            "fn f<'a>(s:&Svc,x:Bs<'a>,y:Bs<'static>){send(s.go(x,y))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} struct Wp<T>(T); impl<T> Az for Wp<T>{} fn hold<A,B>(a:A,_:B)->impl Az{Wp(a)} trait Go<A,B>{fn go(&self,a:A,b:B)->impl Az;} struct Svc; impl<X,Y> Go<X,Y> for Svc{fn go(&self,a:X,b:Y)->impl Az{hold(b,a)}}" ++ owned,
+            0,
+        },
+        .{
+            "fn f<'a>(x:&'a u8){send(run(mk::<Bd<'a>>(),x))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} struct Bd<'a>((Bs<'a>,&'a u8)); async fn run<T>(y:T,x:&u8){tick().await; use_((y,x))}" ++ owned,
+            1,
+        },
+        // Nested opaque inside a trait method's associated-type bound preserves caller lifetimes.
+        .{
+            "fn f(s:&Svc,x:Bs<'static>){send(hv(s.go(x)))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} struct Wp<T>(T); impl<T> Az for Wp<T>{} struct Ig<T>(T); impl<T> It for Ig<T>{type V=Wp<T>;} trait Go{fn go<T>(&self,x:T)->impl It<V=impl Az>;} struct Svc; impl Go for Svc{fn go<T>(&self,x:T)->Ig<T>{Ig(x)}}" ++ owned,
+            0,
+        },
+        .{
+            "fn f<'a>(s:&Svc,x:Bs<'a>){send(hv(s.go(x)))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} struct Wp<T>(T); impl<T> Az for Wp<T>{} struct Ig<T>(T); impl<T> It for Ig<T>{type V=Wp<T>;} trait Go{fn go<T>(&self,x:T)->impl It<V=impl Az>;} struct Svc; impl Go for Svc{fn go<T>(&self,x:T)->Ig<T>{Ig(x)}}" ++ owned,
+            1,
+        },
+        // Nested projection inside a tuple return normalizes while preserving caller lifetimes.
+        .{
+            "fn f(s:&Svc,x:Bs<'static>){send(s.go(x))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} struct Wp<T>(T); impl<T> Az for Wp<T>{} struct Ig<T>(T); impl<T> It for Ig<T>{type V=(Wp<T>,u8);} trait Go{fn go<T>(&self,x:T)->(u8,(impl Az,u8));} struct Svc; impl Go for Svc{fn go<T>(&self,x:T)->(u8,<Ig<T> as It>::V){(0,(Wp(x),1))}}" ++ owned,
+            0,
+        },
+        .{
+            "fn f<'a>(s:&Svc,x:Bs<'a>){send(s.go(x))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} struct Wp<T>(T); impl<T> Az for Wp<T>{} struct Ig<T>(T); impl<T> It for Ig<T>{type V=(Wp<T>,u8);} trait Go{fn go<T>(&self,x:T)->(u8,(impl Az,u8));} struct Svc; impl Go for Svc{fn go<T>(&self,x:T)->(u8,<Ig<T> as It>::V){(0,(Wp(x),1))}}" ++ owned,
+            1,
+        },
+        // Caller-supplied lifetime-sensitive value paired with a local borrow across await.
+        .{
+            "fn f(){send(run(mk::<Bs<'static>>()))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} async fn run<T>(a:T){let n=1u8; let p=(a,&n); tick().await; use_(p)}" ++ owned,
+            0,
+        },
+        .{
+            "fn f<'a>(a:Bs<'a>){send(run(a))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} async fn run<T>(a:T){let n=1u8; let p=(a,&n); tick().await; use_(p)}" ++ owned,
+            1,
+        },
+        .{
+            "fn f(){send(run(mk::<Bs<'static>>()))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} struct Pair<A,B>(A,B); async fn run<T>(a:T){let n=1u8; let p=Pair(a,&n); tick().await; use_(p)}" ++ owned,
+            0,
+        },
+        .{
+            "fn f<'a>(a:Bs<'a>){send(run(a))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} struct Pair<A,B>(A,B); async fn run<T>(a:T){let n=1u8; let p=Pair(a,&n); tick().await; use_(p)}" ++ owned,
+            1,
+        },
+        .{
+            "fn f(s:&Svc,x:&[u8]){send(async move{s.go(x).await})} trait Go{async fn go(&self,x:&[u8]){tick().await; use_(x)}} struct Svc; impl Go for Svc{async fn go(&self,x:&[u8]){let n=N(1); tick().await; use_((n,x))}}" ++ owned,
+            277,
+        },
+        .{
+            "fn f(s:&Svc,x:&[u8]){send(s.go(x))} trait Go{async fn go(&self,x:&[u8]){let n=N(1); tick().await; use_((n,x))}} struct Svc; impl Go for Svc{async fn go(&self,x:&[u8]){let o=mk::<Owned>(); tick().await; use_((o,x))}}" ++ owned,
+            0,
+        },
+        .{
+            "fn f(x:&[u8]){send(top(x))} async fn leaf(x:&[u8]){let o=mk::<Owned>(); tick().await; use_((o,x))} async fn mid(x:&[u8]){let a=leaf(x); let b=leaf(x); tick().await; a.await; b.await} async fn top(x:&[u8]){let a=mid(x); let b=mid(x); tick().await; a.await; b.await}" ++ owned,
+            0,
+        },
         // The body that made an opaque type proved the projections in it.
         .{
             "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hi(z),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items,
@@ -691,7 +858,412 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
                 items,
             1,
         },
+        .{
+            {},
+            "fn f(){send(run())} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} async fn run(){let n=1u8; let b=Bs(&n); tick().await; use_(b)}" ++ tasks ++ kinds,
+            1,
+        },
+        .{
+            {},
+            "fn f(x:&'static u8){send(run(x))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} async fn run(x:&u8){let n=1u8; let b=Bs(&n); tick().await; use_((b,x))}" ++ tasks ++ kinds,
+            1,
+        },
+        .{
+            {},
+            "fn f(x:&'static u8){send(Bs(x)); let m=1u8; send(run(&m))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} async fn run(x:&u8){let n=1u8; let b=Bs(&n); tick().await; use_((b,x))}" ++ tasks ++ kinds,
+            1,
+        },
+        .{
+            {},
+            "fn f(x:&u8){send(run(x))} struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{} struct Bd<'a>((Bs<'a>,&'a u8)); async fn run(x:&u8){let y=mk::<Bd<'_>>(); tick().await; use_((y,x))}" ++ owned,
+            1,
+        },
     });
+    // Exact gap errors for unproved erased opaque locals and depth-exhausted auto-trait wrappers.
+    {
+        var arena = heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const markers = @import("../flow.zig").markers;
+        const bs = " struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{}";
+        const gap_cases = .{
+            "fn f(){send(run())} async fn run(){let n=1u8; let b=Bs(&n); tick().await; use_(b)}" ++
+                bs ++ tasks ++ kinds ++ markers,
+            "fn f(x:&'static u8){send(run(x))} async fn run(x:&u8){let n=1u8; let b=Bs(&n); tick().await; use_((b,x))}" ++
+                bs ++ tasks ++ kinds ++ markers,
+            "fn f(x:&'static u8){send(Bs(x)); let m=1u8; send(run(&m))} async fn run(x:&u8){let n=1u8; let b=Bs(&n); tick().await; use_((b,x))}" ++
+                bs ++ tasks ++ kinds ++ markers,
+            "fn f(x:&u8){send(run(x))} struct Bd<'a>((Bs<'a>,&'a u8)); async fn run(x:&u8){let y=mk::<Bd<'_>>(); tick().await; use_((y,x))}" ++
+                bs ++ owned ++ markers,
+            "fn f(){send(run())} unsafe impl<'a> Send for (&'a u8,) where 'a:'static{} async fn run(){let n=1u8; let p=(&n,); tick().await; use_(p)}" ++
+                tasks ++ kinds ++ markers,
+        };
+        inline for (gap_cases) |src| {
+            const res = try @import("../flow.zig").single(a, src);
+            try testing.expectError(error.GapOutlives, res.out);
+        }
+        const open = "(((((((((((((((((((((((((((((((((((((((((((((((((";
+        const close =
+            ",),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),),)";
+        const wrapped = try @import("../flow.zig").single(
+            a,
+            "fn f(){send(" ++ open ++ "run()" ++ close ++
+                ")} async fn run(){let n=1u8; let b=Bs(&n); tick().await; use_(b)}" ++
+                bs ++ tasks ++ kinds ++ markers,
+        );
+        try testing.expectError(error.GapOutlives, wrapped.out);
+        const limit = ty.nesting_limit;
+        var deep_src: ArrayList(u8) = .empty;
+        try deep_src.appendSlice(
+            a,
+            try fmt.allocPrint(
+                a,
+                "#![recursion_limit=\"{d}\"] fn f(){{send(wrap(run()))}} fn wrap<T>(_:T)->W0<T>{{loop{{}}}} async fn run(){{let n=1u8; let b=Bs(&n); tick().await; use_(b)}} ",
+                .{limit + 44},
+            ),
+        );
+        for (0..limit + 1) |i| {
+            if (i == limit) {
+                try deep_src.appendSlice(a, try fmt.allocPrint(a, "struct W{d}<T>(T); ", .{limit}));
+            } else {
+                try deep_src.appendSlice(a, try fmt.allocPrint(a, "struct W{d}<T>(W{d}<T>); ", .{ i, i + 1 }));
+            }
+        }
+        try deep_src.appendSlice(a, bs ++ tasks ++ kinds ++ markers);
+        const deep = try @import("../flow.zig").single(a, deep_src.items);
+        try testing.expectError(error.GapRegionDepth, deep.out);
+    }
+}
+
+test "rust.flow deep async chains, combinators, sequential awaits and recursive held ADTs" {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bs = " struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{}";
+    const ph = " #[lang=\"phantom_data\"] struct Ph<T:?S>;";
+    var rows: ArrayList(struct { []const u8, u16 }) = .empty;
+
+    // 1. Large sequential multi-await async fn (100 awaits with locals, slices, closures, and Send checks).
+    {
+        var seq_ok: ArrayList(u8) = .empty;
+        try seq_ok.appendSlice(
+            a,
+            "enum Res<T,E>{Ok(T),Err(E)} struct Err; fn step(_:&[u8],_:u8)->impl Future<Output=Res<u8,Err>>{async{tick().await; Res::Ok(1)}} ",
+        );
+        try seq_ok.appendSlice(
+            a,
+            "async fn big<T>(xs:&[u8],b:T)->Res<(),Err>{let mut acc=0u8; let add=|x:u8,y:u8|x; ",
+        );
+        for (0..100) |i| {
+            try seq_ok.appendSlice(a, try fmt.allocPrint(
+                a,
+                "let v{d}=match step(xs,{d}).await{{Res::Ok(v)=>v,Res::Err(e)=>return Res::Err(e)}}; acc=add(acc,v{d}); ",
+                .{ i, i % 251, i },
+            ));
+        }
+        try seq_ok.appendSlice(a, "use_((acc,v0,v99,b)); Res::Ok(())} ");
+        const common = try mem.concat(a, u8, &.{ seq_ok.items, bs, tasks, kinds });
+        try rows.append(
+            a,
+            .{ try mem.concat(a, u8, &.{ "fn f(xs:&'static [u8],x:&'static u8){send(big(xs,Bs(x)))} ", common }), 0 },
+        );
+        try rows.append(
+            a,
+            .{ try mem.concat(a, u8, &.{ "fn f(xs:&'static [u8]){let n=1u8; send(big(xs,Bs(&n)))} ", common }), 597 },
+        );
+
+        var seq_nonsend: ArrayList(u8) = .empty;
+        try seq_nonsend.appendSlice(a, "fn f(n:N){send(async move{let mut acc=0u8; ");
+        for (0..80) |i| {
+            try seq_nonsend.appendSlice(
+                a,
+                try fmt.allocPrint(a, "tick().await; let l{d}=acc; acc=l{d}; ", .{ i, i }),
+            );
+        }
+        try seq_nonsend.appendSlice(a, "use_((acc,n));})} " ++ tasks ++ kinds);
+        try rows.append(a, .{ seq_nonsend.items, 277 });
+    }
+
+    // 2. Deep nested async fn chain (40 levels) with lifetime-dependent Send.
+    {
+        var chain: ArrayList(u8) = .empty;
+        try chain.appendSlice(a, "async fn a0<T>(x:T)->T{tick().await; x} ");
+        for (1..41) |i| {
+            try chain.appendSlice(
+                a,
+                try fmt.allocPrint(a, "async fn a{d}<T>(x:T)->T{{a{d}(x).await}} ", .{ i, i - 1 }),
+            );
+        }
+        const common = try mem.concat(a, u8, &.{ chain.items, bs, tasks, kinds });
+        try rows.append(a, .{ try mem.concat(a, u8, &.{ "fn f(x:&'static u8){send(a40(Bs(x)))} ", common }), 0 });
+        try rows.append(a, .{ try mem.concat(a, u8, &.{ "fn f(){let n=1u8; send(a40(Bs(&n)))} ", common }), 597 });
+    }
+
+    // 3. Deep nested combinator wrapper (60 levels) with lifetime-dependent Send.
+    {
+        var comb: ArrayList(u8) = .empty;
+        for (0..60) |i| {
+            if (i == 59) {
+                try comb.appendSlice(a, "struct C59<T>(T); ");
+            } else {
+                try comb.appendSlice(a, try fmt.allocPrint(a, "struct C{d}<T>(C{d}<T>); ", .{ i, i + 1 }));
+            }
+        }
+        try comb.appendSlice(a, "fn wrap<T>(_:T)->C0<T>{loop{}} ");
+        const common = try mem.concat(a, u8, &.{ comb.items, bs, tasks, kinds });
+        try rows.append(a, .{ try mem.concat(a, u8, &.{ "fn f(x:&'static u8){send(wrap(Bs(x)))} ", common }), 0 });
+        try rows.append(a, .{ try mem.concat(a, u8, &.{ "fn f(){let n=1u8; send(wrap(Bs(&n)))} ", common }), 597 });
+    }
+
+    // 4. Recursive ADT with mixed caller and erased local lifetimes held across await, including replay across calls.
+    {
+        const common =
+            "struct Rec<'b,T>(T,&'b u8,Ph<Rec<'b,T>>); async fn run<T>(x:T){let n=1u8; let r=Rec(x,&n,Ph); tick().await; use_(r)} " ++
+            ph ++ bs ++ tasks ++ kinds;
+        try rows.append(a, .{ "fn f(x:&'static u8){send(run(Bs(x)))} " ++ common, 0 });
+        try rows.append(a, .{ "fn f(x:&'static u8){send(run(Bs(x))); send(run(Bs(x)))} " ++ common, 0 });
+        try rows.append(a, .{ "fn f(){let m=1u8; send(run(Bs(&m)))} " ++ common, 597 });
+        try rows.append(a, .{ "fn f(x:&'static u8){send(run(Bs(x))); let m=1u8; send(run(Bs(&m)))} " ++ common, 597 });
+    }
+
+    // 5. Mutually recursive coinductive cycle must not cache a dependent type as lifetime-independent when its root
+    //    fails.
+    {
+        const order1 = "struct Ma<'a>(Ph<Mb<'a>>,Bs<'a>); struct Mb<'a>(Ph<Ma<'a>>,&'a u8); " ++
+            ph ++ bs ++ tasks ++ kinds;
+        const order2 = "struct Ma<'a>(Bs<'a>,Ph<Mb<'a>>); struct Mb<'a>(Ph<Ma<'a>>,&'a u8); " ++
+            ph ++ bs ++ tasks ++ kinds;
+        try rows.append(a, .{
+            "fn f<'a>(x:&'a u8) where 'a:'static {send(Ma(Ph,Bs(x))); send(Mb(Ph,x));} " ++ order1,
+            0,
+        });
+        try rows.append(
+            a,
+            .{
+                "fn f<'a>(x:&'a u8) where 'a:'static {send(Ma(Ph,Bs(x))); let n=1u8; send(Mb(Ph,&n));} " ++ order1,
+                597,
+            },
+        );
+        try rows.append(
+            a,
+            .{
+                "fn f<'a>(x:&'a u8) where 'a:'static {send(Ma(Bs(x),Ph)); let n=1u8; send(Mb(Ph,&n));} " ++ order2,
+                597,
+            },
+        );
+    }
+
+    // 6. Branching projection chain inside an ADT field forces `Plain.visit` and stays linear via memoization.
+    {
+        var proj: ArrayList(u8) = .empty;
+        try proj.appendSlice(
+            a,
+            "trait P{type O;} struct L0; impl P for L0{type O=u8;} struct Inner<'a,U>(&'a u8,U); struct Outer<'a,T:P>(Inner<'a,<T as P>::O>); ",
+        );
+        for (1..25) |i| {
+            try proj.appendSlice(
+                a,
+                try fmt.allocPrint(a, "struct L{d}; impl P for L{d}{{type O=(<L{d} as P>::O,<L{d} as P>::O);}} ", .{
+                    i, i, i - 1, i - 1,
+                }),
+            );
+        }
+        try proj.appendSlice(a, "fn mk<T>()->T{loop{}} ");
+        const common = try mem.concat(a, u8, &.{ proj.items, tasks, kinds });
+        try rows.append(
+            a,
+            .{ try mem.concat(a, u8, &.{ "fn f<'a>(x:&'a u8){send(mk::<Outer<'a,L24>>())} ", common }), 0 },
+        );
+    }
+
+    // 7. Exact adjacent depth boundary around `ty.nesting_limit`: `limit - 2` wrappers pass/reject cleanly,
+    //    while `limit - 1` wrappers with the exact same construction exhaust `max_depth` with `GapRegionDepth`.
+    {
+        const limit = ty.nesting_limit;
+        const attr = try fmt.allocPrint(a, "#![recursion_limit=\"{d}\"] ", .{limit + 44});
+        var accept_defs: ArrayList(u8) = .empty;
+        for (0..limit - 2) |i| {
+            if (i == limit - 3) {
+                try accept_defs.appendSlice(a, try fmt.allocPrint(a, "struct D{d}<T>(T); ", .{limit - 3}));
+            } else {
+                try accept_defs.appendSlice(a, try fmt.allocPrint(a, "struct D{d}<T>(D{d}<T>); ", .{ i, i + 1 }));
+            }
+        }
+        try accept_defs.appendSlice(a, "fn wrap<T>(_:T)->Ph<D0<T>>{Ph} ");
+        const accept_common = try mem.concat(a, u8, &.{ accept_defs.items, ph, bs, tasks, kinds });
+        try rows.append(
+            a,
+            .{ try mem.concat(a, u8, &.{ attr, "fn f(x:&'static u8){send(wrap(Bs(x)))} ", accept_common }), 0 },
+        );
+        try rows.append(
+            a,
+            .{ try mem.concat(a, u8, &.{ attr, "fn f(){let n=1u8; send(wrap(Bs(&n)))} ", accept_common }), 597 },
+        );
+
+        const markers = @import("../flow.zig").markers;
+        var exceed_defs: ArrayList(u8) = .empty;
+        try exceed_defs.appendSlice(a, attr);
+        try exceed_defs.appendSlice(a, "fn f(x:&'static u8){send(wrap(Bs(x)))} fn wrap<T>(_:T)->Ph<E0<T>>{Ph} ");
+        for (0..limit - 1) |i| {
+            if (i == limit - 2) {
+                try exceed_defs.appendSlice(a, try fmt.allocPrint(a, "struct E{d}<T>(T); ", .{limit - 2}));
+            } else {
+                try exceed_defs.appendSlice(a, try fmt.allocPrint(a, "struct E{d}<T>(E{d}<T>); ", .{ i, i + 1 }));
+            }
+        }
+        try exceed_defs.appendSlice(a, ph ++ bs ++ tasks ++ kinds ++ markers);
+        const exceeded = try @import("../flow.zig").single(a, exceed_defs.items);
+        try testing.expectError(error.GapRegionDepth, exceeded.out);
+    }
+
+    try @import("../flow.zig").sources(false, rows.items);
+}
+
+const hrtb_items =
+    \\ trait Source:Send+'static{type Item:Send+'static; fn next(&mut self)->impl Future<Output=Self::Item>+Send;}
+    \\ struct Wrap<'a,L:Source>(&'a L::Item);
+    \\ trait Maker<A>{type Out; type Fut:Future<Output=Self::Out>; fn call(&mut self,a:A)->Self::Fut;}
+    \\ trait SendFut:Future+Send{}
+    \\ struct Runner<L,M,S>{l:L,m:M,s:fn()->S}
+    \\ fn spawn<F:Future+Send+'static>(_:F){}
+    \\ fn mk<T>()->T{loop{}}
+    \\ struct Pair<'a,'b>(N,fn(&'a u8)->&'a u8,fn(&'b u8)->&'b u8);
+    \\ struct FnWrap<F:?S>(N,F); fn mk_fn<'r>(_:&'r u8)->FnWrap<for<'b> fn(&'r u8,&'b u8)>{loop{}}
+    \\ struct Hold<M,A>(<M as Maker<A>>::Out) where M:Maker<A>;
+    \\ trait Tag<'a>{} struct Gate<T>(*const T); unsafe impl<T> Send for Gate<T> where for<'a> T:Tag<'a>{}
+    \\ trait Base<'a,'b>{} trait Sub<'a>:for<'b> Base<'a,'b>{}
+    \\ struct Gate2<T>(*const T); unsafe impl<T> Send for Gate2<T> where for<'a,'b> T:Base<'a,'b>{}
+    \\ struct Ck<X,Y>(X,Y); trait Sv{type V;} impl<X,T:'static> Sv for Ck<X,T>{type V=T;}
+    \\ struct Hc<X:Sv>(X::V); struct Owned(Hc<Ck<u8,&'static u8>>);
+    \\ async fn step<L:Source,M,S>(m:&mut M,io:L::Item)
+    \\ where M:for<'a> Maker<Wrap<'a,L>,Out=S>+Send+'static,
+    \\   for<'a> <M as Maker<Wrap<'a,L>>>::Fut:Send, S:Send+'static
+    \\ { let _=m.call(Wrap(&io)).await; }
+    \\ async fn run_one<L:Source,M,S>(mut r:Runner<L,M,S>)
+    \\ where M:for<'a> Maker<Wrap<'a,L>,Out=S>+Send+'static,
+    \\   for<'a> <M as Maker<Wrap<'a,L>>>::Fut:Send, S:Send+'static
+    \\ { let io=r.l.next().await; step::<L,M,S>(&mut r.m,io).await; }
+    \\ async fn run_stop<L:Source,M,S,F>(mut r:Runner<L,M,S>,sig:F)
+    \\ where M:for<'a> Maker<Wrap<'a,L>,Out=S>+Send+'static,
+    \\   for<'a> <M as Maker<Wrap<'a,L>>>::Fut:Send, S:Send+'static, F:Future<Output=()>+Send+'static
+    \\ { spawn(async move{sig.await;}); let io=r.l.next().await; step::<L,M,S>(&mut r.m,io).await; }
+;
+
+test "rust.flow higher-ranked bounds in scope prove coroutine Send" {
+    const base = tasks ++ kinds ++ hrtb_items;
+    const h = "where M:for<'a> Maker<Wrap<'a,L>,Out=S>+Send+'static, for<'a> <M as Maker<Wrap<'a,L>>>::Fut:";
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<L:Source,M,S>(r:Runner<L,M,S>) " ++ h ++ "Send, S:Send+'static " ++
+            "{spawn(async move{run_one(r).await})}" ++ base, 0 },
+        .{ "fn f<L:Source,M,S,F>(r:Runner<L,M,S>,sig:F) " ++ h ++
+            "Send, S:Send+'static, F:Future<Output=()>+Send+'static " ++
+            "{spawn(async move{run_stop(r,sig).await;})}" ++ base, 0 },
+        .{ "fn f<L:Source,M,S>(mut m:M,io:L::Item) " ++ h ++ "SendFut, S:Send+'static " ++
+            "{spawn(async move{let _=m.call(Wrap(&io)).await;})}" ++ base, 0 },
+        .{ "fn f<L:Source,M,S>(r:Runner<L,M,S>) " ++ h ++ "Send, S:Send+'static " ++
+            "{spawn(async move{let o=mk::<Owned>(); run_one(r).await; use_(o)})}" ++ base, 0 },
+        .{ "fn f() where for<'a,'b> Pair<'a,'b>:Send " ++
+            "{send(async{let a=1u8; let b=2u8; let p:Pair<'_,'_>=mk(); tick().await; use_((p,&a,&b))})}" ++ base, 0 },
+        .{ "fn f() where for<'a> FnWrap<for<'b> fn(&'a u8,&'b u8)>:Send " ++
+            "{send(async{let n=1u8; let w=mk_fn(&n); tick().await; use_(w)})}" ++ base, 0 },
+        .{ "fn f() where for<'a,'c,'d> FnWrap<&'d (dyn for<'b> Base<'a,'b>+'c)>:Send " ++
+            "{send(async{let n=1u8; let w:FnWrap<&(dyn for<'b> Base<'_,'b>+'_)>=mk(); " ++
+            "tick().await; use_((w,&n))})}" ++ base, 0 },
+        .{ "fn f<T>() where for<'a> T:Tag<'a> {send(async{let g=mk::<Gate<T>>(); tick().await; use_(g)})}" ++
+            base, 0 },
+        .{ "fn f<T>() where for<'a> T:Sub<'a> {send(async{let g=mk::<Gate2<T>>(); tick().await; use_(g)})}" ++
+            base, 0 },
+        .{ "fn f<L:Source,M,S>(io:L::Item) where M:for<'a> Maker<Wrap<'a,L>,Out=S>+Send+'static, S:Send+'static " ++
+            "{send(async move{let h:Hold<M,Wrap<'_,L>>=mk(); tick().await; use_((h,&io))})}" ++ base, 0 },
+        .{ "fn f<L:Source,M,S>(mut m:M,io:L::Item) where M:for<'a> Maker<Wrap<'a,L>,Out=S>+Send+'static, " ++
+            "S:Send+'static {spawn(async move{let _=m.call(Wrap(&io)).await;})}" ++ base, 277 },
+        .{ "fn f<L:Source,M,S>(io:L::Item) where M:for<'a> Maker<Wrap<'a,L>,Out=S>+Send+'static, S:'static " ++
+            "{send(async move{let h:Hold<M,Wrap<'_,L>>=mk(); tick().await; use_((h,&io))})}" ++ base, 277 },
+        .{ "fn f<L:Source,M,S>(mut m:M,io:L::Item) where M:Maker<Wrap<'static,L>,Out=S>+Send+'static, " ++
+            "<M as Maker<Wrap<'static,L>>>::Fut:Send, S:Send+'static " ++
+            "{spawn(async move{let _=m.call(Wrap(&io)).await;})}" ++ base, 597 },
+    });
+}
+
+test "rust.flow higher-ranked bounds reject lifetime-specific and shadowed cases" {
+    const extra =
+        \\ trait Has{type A;} struct PairT<'a,'b,T>(N,fn(&'a u8)->&'a u8,fn(&'b u8)->&'b u8,T);
+        \\ struct Bs<'a>(&'a u8); unsafe impl<'a> Send for Bs<'a> where 'a:'static{}
+        \\ async fn run_mix<T>(a:T) { let n=1u8; let t=(a,N(1),&n); tick().await; use_(t) }
+        \\ async fn hold_op<'b,L:Source,M,S>(io:L::Item) where M:for<'a> Maker<Wrap<'a,L>>, M:Maker<Wrap<'b,L>,Out=S>
+        \\ { let h:Hold<M,Wrap<'_,L>>=mk(); tick().await; use_((h,&io)) }
+    ;
+    const base = tasks ++ kinds ++ hrtb_items ++ extra;
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'r>(x:Pair<'r,'r>) where for<'a> Pair<'a,'a>:Send {send(async move{tick().await; use_(x)})}" ++
+            base, 0 },
+        .{ "fn f(x:Pair<'static,'static>) where for<'a> Pair<'a,'a>:Send {send(async move{tick().await; use_(x)})}" ++
+            base, 0 },
+        .{ "fn f<'r1,'r2>(x:Pair<'r1,'r2>) where for<'a> Pair<'a,'a>:Send {send(async move{tick().await; use_(x)})}" ++
+            base, 1 },
+        .{ "fn f<'r>(x:Pair<'static,'r>) where for<'a> Pair<'a,'a>:Send {send(async move{tick().await; use_(x)})}" ++
+            base, 1 },
+        .{ "fn f<'r>(x:Pair<'r,'static>) where for<'a> Pair<'a,'a>:Send {send(async move{tick().await; use_(x)})}" ++
+            base, 1 },
+        .{ "fn f<'b,'r1,'r2>(x:Pair<'r1,'r2>) where for<'a> Pair<'a,'b>:Send " ++
+            "{send(async move{tick().await; use_(x)})}" ++ base, 1 },
+        .{ "fn f<'b,'c,L:Source,M,S>(x:<M as Maker<Wrap<'c,L>>>::Fut) " ++
+            "where M:for<'a> Maker<Wrap<'a,L>,Out=S>, <M as Maker<Wrap<'b,L>>>::Fut:Send " ++
+            "{send(async move{tick().await; use_(x)})}" ++ base, 1 },
+        .{ "fn f<'r>(b:Bs<'r>) {send(async move{run_mix(b).await})}" ++ base, 1 },
+        .{ "fn f(b:Bs<'static>) {send(async move{run_mix(b).await})}" ++ base, 277 },
+        .{ "fn f(d:V) {let _=async move{let n=1u8; let r:&'static u8=&n; tick().await; use_(r)}; " ++
+            "use_(d); use_(d)}" ++ base, 382 },
+    });
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const markers = @import("../flow.zig").markers;
+    const reject_cases = .{
+        "fn f<'b,L:Source,M,S>(mut m:M,io:L::Item) where M:for<'a> Maker<Wrap<'a,L>,Out=S>+Send+'static, " ++
+            "<M as Maker<Wrap<'b,L>>>::Fut:Send, S:Send+'static " ++
+            "{send(async move{let _=m.call(Wrap(&io)).await;})}" ++ base ++ markers,
+        "fn f() where for<'a> Pair<'a,'a>:Send " ++
+            "{send(async{let a=1u8; let b=2u8; let p:Pair<'_,'_>=mk(); tick().await; use_((p,&a,&b))})}" ++
+            base ++ markers,
+        "fn f<'b>() where for<'a> Pair<'a,'b>:Send " ++
+            "{send(async{let a=1u8; let b=2u8; let p:Pair<'_,'_>=mk(); tick().await; use_((p,&a,&b))})}" ++
+            base ++ markers,
+        "fn f<'b,T:Has<A=u8>>() where PairT<'b,'b,T::A>:Send " ++
+            "{send(async{let a=1u8; let b=2u8; let p:PairT<'_,'_,u8>=mk(); tick().await; use_((p,&a,&b))})}" ++
+            base ++ markers,
+        "fn f<'b,T:Has<A=u8>>() where PairT<'b,'b,u8>:Send " ++
+            "{send(async{let a=1u8; let b=2u8; let p:PairT<'_,'_,T::A>=mk(); tick().await; use_((p,&a,&b))})}" ++
+            base ++ markers,
+        "fn f<'b,L:Source,M,S>(io:L::Item) where M:for<'a> Maker<Wrap<'a,L>>, M:Maker<Wrap<'b,L>,Out=S>, S:Send " ++
+            "{send(hold_op::<'b,L,M,S>(io))}" ++ base ++ markers,
+    };
+    inline for (reject_cases) |src| {
+        const res = try @import("../flow.zig").single(a, src);
+        try testing.expectError(error.GapOutlives, res.out);
+    }
+    var multi_src: ArrayList(u8) = .empty;
+    const limit = ty.nesting_limit;
+    try multi_src.appendSlice(a, try fmt.allocPrint(a, "#![recursion_limit=\"{d}\"] ", .{limit + 44}));
+    try multi_src.appendSlice(
+        a,
+        "fn f<'b>() where for<'a> Pair<'a,'b>:Send {" ++
+            "let _=async{let n=1u8; let r:&'static u8=&n; tick().await; use_(r)}; " ++
+            "let _=async{send(wrap_bs(hold_bs()))}; " ++
+            "send(async{let a=1u8; let b=2u8; let p:Pair<'_,'_>=mk(); tick().await; use_((p,&a,&b))})" ++
+            "} async fn hold_bs(){let n=1u8; let b=Bs(&n); tick().await; use_(b)} " ++
+            "fn wrap_bs<T>(_:T)->W0<T>{loop{}} ",
+    );
+    for (0..limit + 1) |i| {
+        if (i == limit) {
+            try multi_src.appendSlice(a, try fmt.allocPrint(a, "struct W{d}<T>(T); ", .{limit}));
+        } else {
+            try multi_src.appendSlice(a, try fmt.allocPrint(a, "struct W{d}<T>(W{d}<T>); ", .{ i, i + 1 }));
+        }
+    }
+    try multi_src.appendSlice(a, base ++ markers);
+    const multi_child = try @import("../flow.zig").single(a, multi_src.items);
+    try testing.expectError(error.GapRegionDepth, multi_child.out);
 }
 
 const calls =

@@ -317,7 +317,7 @@ pub const Globals = struct {
     }
 
     pub fn demand(self: *Globals, queue: anytype, name: []const u8, depth: u32) anyerror!?ssa.FnId {
-        const home = self.names.get(name) orelse return null;
+        const home = self.names.get(@import("dispatch.zig").normalize(queue.out.target, name)) orelse return null;
         if (self.made.get(home)) |id| return id;
         const b = &self.blocks.items[home.block].block;
         const part = b.o.parts.items[home.part];

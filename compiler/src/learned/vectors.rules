@@ -19,6 +19,13 @@ rule (sari (sari x A) B) => (sari x A+B) if (bit_and (cmp_ult A W) (cmp_ult B (s
 rule (shli (shli x A) B) => 0 if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_ule W (add A B)))
 rule (shri (shri x A) B) => 0 if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_ule W (add A B)))
 rule (sari (sari x A) B) => (sari x W-1) if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_ule W (add A B)))
+# Bits shifted past the lane width by an outer shift contribute nothing across `or` or `xor`.
+rule (shri (or x (shri y A)) B) => (shri x B) if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_ule W (add A B)))
+rule (shli (or x (shli y A)) B) => (shli x B) if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_ule W (add A B)))
+rule (shri (xor x (shri y A)) B) => (shri x B) if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_ule W (add A B)))
+rule (shli (xor x (shli y A)) B) => (shli x B) if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_ule W (add A B)))
+# Shifting a left rotation right by at least its count drops the rotated-in low bits.
+rule (shri (roli x A) B) => (shri (shli x A) B) if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_ule A B))
 # A library makes a mask of the signs before it reads one, and this was a mask already.
 rule (sari m A) => m
 
@@ -66,3 +73,6 @@ wrong (gt m 0) => m
 wrong (eq x 0) => (not x)
 wrong (sari x A) => x
 wrong (shri m A) => m
+wrong (shri (or x (shri y A)) B) => (shri x B) if (bit_and (cmp_ult A W) (cmp_ult B (sub W A)))
+wrong (shli (or x (shli y A)) B) => (shli x B) if (bit_and (cmp_ult A W) (cmp_ult B (sub W A)))
+wrong (shri (roli x A) B) => (shri (shli x A) B) if (bit_and (bit_and (cmp_ult A W) (cmp_ult B W)) (cmp_ult B A))

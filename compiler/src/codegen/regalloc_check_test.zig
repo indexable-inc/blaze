@@ -50,7 +50,11 @@ fn Faulty(comptime Isa: type) type {
 
         fn changed(self: Self, pos: u32, step: Step) Step {
             var s = step;
-            if (mem.findScalar(u32, self.dropped, pos) != null) return .{ .kind = .nop, .next = s.next };
+            if (mem.findScalar(u32, self.dropped, pos) != null) {
+                if (s.kind == .push) return .{ .kind = .sp_set, .a = check.SP, .disp = -8, .next = s.next };
+                if (s.kind == .pop) return .{ .kind = .sp_set, .a = check.SP, .disp = 8, .next = s.next };
+                return .{ .kind = .nop, .next = s.next };
+            }
             if (self.exchanged == pos) mem.swap(u8, &s.a, &s.b);
             if (self.crossed) |pair| {
                 if (pos == pair[0] or pos == pair[1]) {
@@ -176,6 +180,17 @@ fn Planter(comptime decode: type) type {
             return s.base == check.SP or (s.base != check.NO and s.base == in.abi.frame);
         }
 
+        /// The `stack_alloc` object containing `[s.disp, s.disp + s.width)`, if `s` is a direct SP load from one.
+        fn stackObject(in: check.Input, s: Step) ?usize {
+            if (s.kind != .load or s.base != check.SP) return null;
+            for (in.f.insts.items(.op), in.locs, 0..) |op, loc, i| {
+                if (op != .stack_alloc or loc.tag != .stack_obj) continue;
+                const size = in.f.insts.items(.lhs)[i];
+                if (s.disp >= loc.val and s.disp + s.width <= loc.val + size) return i;
+            }
+            return null;
+        }
+
         fn plant(self: *Self, kind: Plant, in: check.Input, isa: Faulty(Isa)) !void {
             self.tried.getPtr(kind).* += 1;
             var fault: check.Fault = .{};
@@ -214,15 +229,19 @@ fn Planter(comptime decode: type) type {
                     try self.plant(.exchange_operands, in, .{ .isa = isa, .exchanged = pos });
                 if (s.kind == .move or (s.kind == .load and s.rd2 == check.NO and frame)) {
                     if (last) |l| {
-                        if (l[0] >= in.starts[0]) {
+                        // Exchanging field offsets within the same stack object is not an allocation fault.
+                        const same_object = if (stackObject(in, l[1])) |obj| stackObject(in, s) == obj else false;
+                        if (l[0] >= in.starts[0] and !same_object) {
                             try self.plant(.exchange_sources, in, .{ .isa = isa, .crossed = .{ l[0], pos } });
                         }
                     }
                     last = .{ pos, s };
                 } else last = null;
-                if (s.kind == .store and pos < in.starts[0]) {
+                if ((s.kind == .store or s.kind == .push) and pos < in.starts[0]) {
                     for ([_]u8{ s.a, s.b }) |r| {
-                        if (r < 64 and in.abi.preserved >> @intCast(r) & 1 != 0) try saves.put(a, r, {});
+                        if (r < 64 and r != in.abi.frame and in.abi.preserved >> @intCast(r) & 1 != 0) {
+                            try saves.put(a, r, {});
+                        }
                     }
                 }
                 pos = s.next;
@@ -232,7 +251,8 @@ fn Planter(comptime decode: type) type {
                 pos = 0;
                 while (pos < in.end) {
                     const s = isa.decode(pos).?;
-                    if (framed(in, s) and
+                    const is_save_op = framed(in, s) or s.kind == .push or s.kind == .pop;
+                    if (is_save_op and
                         (if (pos < in.starts[0]) s.a == r or s.b == r else s.rd == r or s.rd2 == r) and
                         (pos < in.starts[0] or pos >= in.marks[in.marks.len - 1].pos)) try dropped.append(a, pos);
                     pos = s.next;
@@ -594,7 +614,7 @@ fn callForms(a: Allocator, callee: ssa.FnId) !void {
                 try testing.expectEqual(@intFromBool(form != .plain), caller.landings);
                 if (form != .plain) try testing.expectEqual(caller.volatiles, caller.lost);
             }
-            if (isa == 0 and callee == 1) try testing.expect(seen[0].lost & 0xffff != seen[0].volatiles & 0xffff);
+            if (callee == 1) try testing.expect(seen[0].lost & 0xffff != seen[0].volatiles & 0xffff);
             try testing.expect(seen[0].code.len != 0);
             if (callee == 0) try testing.expect(mem.startsWith(u8, seen[1].code, seen[0].code));
         }

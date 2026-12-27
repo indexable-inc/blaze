@@ -451,14 +451,20 @@ pub fn validateFuncWithScratch(
                     try uses.operands(i, b_idx);
                 },
                 .v128 => {
+                    if (ssa.VectorOp.isWideAny(auxs[i])) return error.TypeMismatch;
                     const vector = ssa.VectorOp.decode(auxs[i]) orelse return error.TypeMismatch;
                     if (!vector.valued() or ty != vector.valueType()) return error.TypeMismatch;
                     if (reachable) try uses.operands(i, b_idx);
                     for ([2]ValueId{ lhss[i], rhss[i] }, 0..) |v, j| {
-                        const unary = !vector.binary() and vector != .shrn;
+                        const unary = !vector.binary() and !vector.hasConstArg();
                         if (unary and v != lhss[i]) return error.TypeMismatch;
                         if (v >= tys.len) return error.OperandOutOfBounds;
                         if (!vector.accepts(if (unary) 0 else j, tys[v])) return error.TypeMismatch;
+                    }
+                    if (vector == .vshuf_u32x4 and
+                        (ops[rhss[i]] != .const_u64 or !vector.validConstArg(func.constValueAt(rhss[i]))))
+                    {
+                        return error.TypeMismatch;
                     }
                 },
                 .encoded => {
@@ -480,11 +486,28 @@ pub fn validateFuncWithScratch(
                         return error.OperandOutOfBounds;
                     }
                     if (ssa.VectorOp.decode(auxs[i])) |vector| {
+                        const wide = ssa.VectorOp.isWideAny(auxs[i]);
+                        if (wide and (op == .syscall or !vector.supportsWide())) return error.TypeMismatch;
+                        if (op == .syscall and (vector == .vpair256 or vector == .vlo128 or vector == .vhi128 or
+                            vector == .vpair512 or vector == .vlo256 or vector == .vhi256))
+                        {
+                            return error.TypeMismatch;
+                        }
                         if (argc != vector.arity()) return error.CallArgCountMismatch;
                         if (ty != vector.resultType()) return error.TypeMismatch;
-                        for (func.call_args.items[start .. start + argc]) |a| {
+                        for (func.call_args.items[start .. start + argc], 0..) |a, j| {
                             try uses.check(i, b_idx, a);
                             if (tys[a].isVector()) return error.TypeMismatch;
+                            const need_bytes = vector.slotBytes(auxs[i], j);
+                            if (need_bytes > 0 and ops[a] == .stack_alloc and lhss[a] < need_bytes) {
+                                return error.TypeMismatch;
+                            }
+                        }
+                        if (vector == .vshuf_u32x4) {
+                            const imm_id = func.call_args.items[start + 1];
+                            if (ops[imm_id] != .const_u64 or !vector.validConstArg(func.constValueAt(imm_id))) {
+                                return error.TypeMismatch;
+                            }
                         }
                         continue;
                     } else if (op == .vector) {
