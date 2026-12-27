@@ -522,6 +522,7 @@ pub fn For(comptime Ra: type) type {
                 var best: ?Offer = null;
                 for ([_][]const u5{ p.pool, p.kept }) |pool| {
                     for (pool) |r| {
+                        if (costs[r] >= gain) continue;
                         const net = 2 * (gain - costs[r]) - moved[r];
                         if (net <= (if (best) |b| b.net else 0) or !p.free(r, spans)) continue;
                         best = .{ .net = net, .register = r };
@@ -679,7 +680,7 @@ pub fn For(comptime Ra: type) type {
                 var best: ?Theft = null;
                 for ([_][]const u5{ p.pool, p.kept }) |pool| {
                     for (pool) |r| {
-                        if (!p.allowed(r)) continue;
+                        if (!p.allowed(r) or costs[r] >= Ra.Placing.never) continue;
                         const bound = if (best) |b| b.net else least;
                         var x: Theft = .{
                             .net = 2 * (gain - costs[r]) - moved[r],
@@ -1893,4 +1894,89 @@ test "splits handles negative-loss call-crossing victims and respects step and p
     const split = try X86Splits.run(a, &f, .native, null);
     try t.expect(split.plan.cost() <= plan.cost());
     if (split.map.len != 0) try splits_check.prove(a, &f, split.plan.func, split.map);
+}
+
+test "splits promotes a spilled hot loop value into a register while leaving its cold trap arm in memory" {
+    const t = std.testing;
+    const regalloc = @import("regalloc.zig");
+    const frequency = ssa.frequency;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Under a 3-register caller-saved bank, `hot_val` crosses 5 clobbering calls in `pre`
+    // (save cost 10*once > worth 9*once+1, forcing a spill in the unsplit plan) and is read in `loop`
+    // plus a cold callee + `.trap` arm. Splitting reloads `hot_val` into a register for `loop`,
+    // leaves `cold_trap` in memory, strictly lowers cost, and passes `splits_check.prove`.
+    var b = try ssa.SsaBuilder.init(a, "split_hot_vs_cold_trap", &.{ .u64, .u64, .u64 }, .u64);
+    const entry = try b.createBlock();
+    const pre = try b.createBlock();
+    const loop = try b.createBlock();
+    const exit = try b.createBlock();
+    const cold_trap = try b.createBlock();
+    const done = try b.createBlock();
+    b.switchToBlock(entry);
+    try b.sealBlock(entry);
+    const n = try b.param(0);
+    const seed = try b.param(1);
+    const hot_val = try b.param(2);
+    try b.jump(pre);
+    b.switchToBlock(pre);
+    try b.sealBlock(pre);
+    var cur = seed;
+    for (0..5) |_| cur = try b.call(1, .u64, &.{cur});
+    try b.declareVar(0, .u64);
+    try b.declareVar(1, .u64);
+    try b.writeVar(0, pre, n);
+    try b.writeVar(1, pre, cur);
+    try b.jump(loop);
+    b.switchToBlock(loop);
+    const i = try b.readVar(0, loop);
+    const acc = try b.readVar(1, loop);
+    const next_acc = try b.bitXor(acc, hot_val);
+    const next_i = try b.sub(i, try b.constU64(1));
+    try b.writeVar(0, loop, next_i);
+    try b.writeVar(1, loop, next_acc);
+    try b.branch(next_i, loop, exit);
+    try b.sealBlock(loop);
+    b.switchToBlock(exit);
+    try b.sealBlock(exit);
+    try b.branch(next_acc, cold_trap, done);
+    b.switchToBlock(cold_trap);
+    try b.sealBlock(cold_trap);
+    const err_res = try b.call(0, .u64, &.{hot_val});
+    _ = try b.add(err_res, hot_val);
+    try b.trap();
+    b.switchToBlock(done);
+    try b.sealBlock(done);
+    try b.ret(next_acc);
+    const f = try b.finish();
+
+    const prev = regalloc.withheld;
+    defer regalloc.withheld = prev;
+    Sample.only(&.{ 7, 6, 8 });
+    const X86Splits = For(X86TestArch);
+    const masks = [_]u32{ 0xffff | frequency.rare, 0xffff };
+    const whole = try X86Splits.Plan.init(a, &f, .native, &masks, &.{});
+    try t.expect(whole.cold[cold_trap]);
+    try t.expectEqual(frequency.cold_weight, whole.often[cold_trap]);
+    const hot_param: Id = for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, aux, idx| {
+        if (op == .param and aux == 2) break @intCast(idx);
+    } else unreachable;
+    try t.expectEqual(.spill, whole.at(hot_param).tag);
+
+    const split = try X86Splits.run(a, &f, .native, &masks);
+    try t.expect(split.map.len != 0);
+    try t.expect(split.plan.cost() < whole.cost());
+    try splits_check.prove(a, &f, split.plan.func, split.map);
+    // Inside `loop`, the value read by `bit_xor` must now reside in a register, while `cold_trap` reads memory.
+    const sf = split.plan.func;
+    const loop_blk = sf.blocks.items[loop];
+    const loop_xor = mem.findScalarPos(ssa.Op, sf.insts.items(.op), loop_blk.inst_start, .bit_xor).?;
+    const loop_hot_use = sf.insts.items(.rhs)[loop_xor];
+    try t.expectEqual(.reg, split.plan.at(loop_hot_use).tag);
+    const trap_blk = sf.blocks.items[cold_trap];
+    const trap_call = mem.findScalarPos(ssa.Op, sf.insts.items(.op), trap_blk.inst_start, .call).?;
+    const trap_arg = sf.callArgsOf(trap_call)[0];
+    try t.expectEqual(.spill, split.plan.at(trap_arg).tag);
 }
