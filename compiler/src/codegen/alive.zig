@@ -31,7 +31,7 @@ pub fn chunksOf(f: *const Function) usize {
 
 /// Whether the result may go where an operand dies. A call has moved its arguments away before it makes its result.
 /// Other instructions may be several in the machine, of which an early one writes and a late one reads.
-fn readsFirst(op: ssa.Op, comptime two_address: bool) bool {
+pub fn readsFirst(op: ssa.Op, comptime two_address: bool) bool {
     return switch (op) {
         .add,
         .sub,

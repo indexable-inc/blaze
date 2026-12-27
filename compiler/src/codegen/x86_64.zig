@@ -12444,26 +12444,28 @@ test "x86 direct spill-operand folding handles GP ALU, both CMP orders, scalar f
         const base_v = try b.param(1);
         const aligned = try b.stackAlloc(64, 64);
         try b.store64(aligned, base_v, 0);
-        var vs: [12]ssa.ValueId = undefined;
+        var vs: [14]ssa.ValueId = undefined;
         for (&vs, 0..) |*v, idx| v.* = try b.load64(arr, @intCast(idx * 8));
         // Asymmetric 64-bit mixing across every op (add, sub, xor, or, and) so no wave cancels or masks another.
         var acc = base_v;
         for (vs, 0..) |v, idx| {
             acc = try b.add(acc, v);
             acc = try b.bitXor(v, try b.shl(acc, try b.constU64(1)));
-            acc = try b.sub(acc, vs[(idx + 5) % 12]);
-            acc = try b.add(acc, try b.bitOr(acc, vs[(idx + 7) % 12]));
-            acc = try b.add(acc, try b.bitAnd(vs[(idx + 3) % 12], acc));
+            acc = try b.sub(acc, vs[(idx + 5) % 14]);
+            acc = try b.add(acc, try b.bitOr(acc, vs[(idx + 7) % 14]));
+            acc = try b.add(acc, try b.bitAnd(vs[(idx + 3) % 14], acc));
         }
         // Standalone cmp (reg vs spill and spill vs reg) + fused cmp_select + fused cmp_branch.
         const c1 = try b.cmp(.cmp_lt, acc, vs[10]);
         const c2 = try b.cmp(.cmp_ult, vs[11], acc);
         const picked = try b.select(.u64, try b.cmp(.cmp_le, vs[10], acc), vs[0], vs[1]);
         var sum = try b.add(try b.add(acc, picked), try b.add(c1, c2));
-        // Exercise both cmp orders across every live value so spilled slots hit both `cmp_reg_mem` and `cmp_mem_reg`.
+        // Exercise both cmp orders and ordered `sub` across every live value so spilled slots hit
+        // `sub_reg_mem`, `cmp_reg_mem`, and `cmp_mem_reg` beyond the RSP forwarding window.
         for (vs) |v| {
             sum = try b.add(sum, try b.cmp(.cmp_lt, sum, v));
             sum = try b.add(sum, try b.cmp(.cmp_ult, v, sum));
+            sum = try b.sub(sum, v);
         }
         // Second use of all 12 values keeps them live across the entire ALU/CMP sequence above.
         var keep = try b.load64(aligned, 0);
@@ -12622,27 +12624,28 @@ test "x86 direct spill-operand folding handles GP ALU, both CMP orders, scalar f
                         .{ .x86_64_sysv = .{} }
                     else
                         .{ .x86_64_win = .{} };
-                    const runGp = try jit.getFn(*const fn (*const [12]u64, u64) callconv(abi) u64, gp_spill_id);
+                    const runGp = try jit.getFn(*const fn (*const [14]u64, u64) callconv(abi) u64, gp_spill_id);
                     const runF64 = try jit.getFn(*const fn (*const [24]f64, f64) callconv(abi) f64, f64_spill_id);
                     const runF32 = try jit.getFn(*const fn (*const [24]f32, f32) callconv(abi) f32, f32_spill_id);
                     const runAligned = try jit.getFn(
                         *const fn (u64, u64, u64, u64, u64, u64, u64, u64) callconv(abi) u64,
                         aligned_args_id,
                     );
-                    const g_in = [12]u64{
+                    const g_in = [14]u64{
                         0x1020_3040_0000_0011, 0x0506_0708_0000_0025, 0x0f0e_0d0c_1234_5678,
                         0x8001_0002_0000_1010, 0x2468_ace0_0000_aa55, 0x1357_9bdf_0000_002a,
                         0x0123_4567_0000_33cc, 0x7654_3210_0000_8001, 0x00ff_00ff_7000_0007,
                         0x0a0b_0c0d_0000_0003, 0x4000_0000_0000_03e7, 0x0001_0002_0000_000a,
+                        0x3344_5566_7788_0019, 0x99aa_bbcc_ddee_0031,
                     };
                     const base_v: u64 = 0x0102_0304_0506_0708;
                     var want_acc = base_v;
                     for (g_in, 0..) |v, idx| {
                         want_acc +%= v;
                         want_acc = v ^ (want_acc << 1);
-                        want_acc -%= g_in[(idx + 5) % 12];
-                        want_acc +%= want_acc | g_in[(idx + 7) % 12];
-                        want_acc +%= g_in[(idx + 3) % 12] & want_acc;
+                        want_acc -%= g_in[(idx + 5) % 14];
+                        want_acc +%= want_acc | g_in[(idx + 7) % 14];
+                        want_acc +%= g_in[(idx + 3) % 14] & want_acc;
                     }
                     try t.expect(want_acc != 0);
                     const c1: u64 = @intFromBool(@as(i64, @bitCast(want_acc)) < @as(i64, @bitCast(g_in[10])));
@@ -12655,6 +12658,7 @@ test "x86 direct spill-operand folding handles GP ALU, both CMP orders, scalar f
                     for (g_in) |v| {
                         want_sum +%= @intFromBool(@as(i64, @bitCast(want_sum)) < @as(i64, @bitCast(v)));
                         want_sum +%= @intFromBool(v < want_sum);
+                        want_sum -%= v;
                     }
                     var keep: u64 = base_v;
                     for (g_in) |v| keep ^= v;
