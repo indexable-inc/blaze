@@ -6,19 +6,22 @@ const digest = ssa.digest;
 const A = std.mem.Allocator;
 const S = []const u8;
 const fmt = std.fmt;
+const Io = std.Io;
+const math = std.math;
 
 pub const max_bytes = 64 << 20;
 
 const mach_prefix = "blaze-macho-v1 ";
 const mach_prefix_v2 = "blaze-macho-v2 ";
+const elf_prefix = "blaze-elf-v1 ";
 
 /// Relative PCs survive ASLR and symbol stripping. Keep the sampler metadata
 /// on a separate line so the same template also accepts manual counts.
 pub fn machMap(a: A, template: S, uuid: [16]u8, start: u32, size: u64, offsets: []const u32) !S {
-    var text: std.Io.Writer.Allocating = .init(a);
+    var text: Io.Writer.Allocating = .init(a);
     try text.writer.print(mach_prefix ++ "{s} {x}", .{
         fmt.bytesToHex(uuid, .lower),
-        try std.math.add(u64, start, size),
+        try math.add(u64, start, size),
     });
     for (offsets) |offset| try text.writer.print(" {x}", .{@as(u64, start) + offset});
     try text.writer.writeByte('\n');
@@ -38,13 +41,70 @@ pub fn machMapSpans(
     lens: []const u32,
 ) !S {
     std.debug.assert(offsets.len == lens.len);
-    var text: std.Io.Writer.Allocating = .init(a);
+    var text: Io.Writer.Allocating = .init(a);
     try text.writer.print(mach_prefix_v2 ++ "{s} {x}", .{
         fmt.bytesToHex(uuid, .lower),
-        try std.math.add(u64, start, size),
+        try math.add(u64, start, size),
     });
     for (offsets, lens) |offset, len| {
         try text.writer.print(" {x}:{x}", .{ @as(u64, start) + offset, len });
+    }
+    try text.writer.writeByte('\n');
+    if (text.written().len > max_bytes -| template.len) return error.ProfileTooLarge;
+    try text.writer.writeAll(template);
+    return text.written();
+}
+
+/// Explicit `.text`-relative `offset:len` spans for Linux ELF executables.
+/// Validates the same span invariants as `sample_report.convert`: non-empty code, non-overlapping
+/// nonempty spans within `text_size`, and overflow-free `text_addr` and `text_offset` ranges.
+pub fn elfMapSpans(
+    a: A,
+    template: S,
+    img_digest: [16]u8,
+    text_addr: u64,
+    text_offset: u64,
+    text_size: u64,
+    offsets: []const u32,
+    lens: []const u32,
+) !S {
+    std.debug.assert(offsets.len == lens.len);
+    if (text_size == 0) return error.InvalidMap;
+    _ = math.add(u64, text_addr, text_size) catch return error.InvalidMap;
+    _ = math.add(u64, text_offset, text_size) catch return error.InvalidMap;
+    const Span = struct {
+        start: u64,
+        end: u64,
+
+        fn before(_: void, x: @This(), y: @This()) bool {
+            return if (x.start != y.start) x.start < y.start else x.end < y.end;
+        }
+    };
+    const spans = try a.alloc(Span, offsets.len);
+    defer a.free(spans);
+    var nonempty: usize = 0;
+    for (offsets, lens) |offset, len| {
+        const span_end = @as(u64, offset) + @as(u64, len);
+        if (span_end > text_size) return error.InvalidMap;
+        if (len != 0) {
+            spans[nonempty] = .{ .start = offset, .end = span_end };
+            nonempty += 1;
+        }
+    }
+    if (nonempty == 0) return error.InvalidMap;
+    std.mem.sort(Span, spans[0..nonempty], {}, Span.before);
+    for (1..nonempty) |i| {
+        if (spans[i].start < spans[i - 1].end) return error.InvalidMap;
+    }
+    var text: Io.Writer.Allocating = .init(a);
+    try text.writer.print(elf_prefix ++ "{s} {x} {x} {x}", .{
+        fmt.bytesToHex(img_digest, .lower),
+        text_addr,
+        text_offset,
+        text_size,
+    });
+    for (offsets, lens) |offset, len| {
+        try text.writer.print(" {x}:{x}", .{ offset, len });
     }
     try text.writer.writeByte('\n');
     if (text.written().len > max_bytes -| template.len) return error.ProfileTooLarge;
@@ -132,7 +192,7 @@ pub const Program = struct {
     }
 
     pub fn template(p: Program, a: A) !S {
-        var text: std.Io.Writer.Allocating = .init(a);
+        var text: Io.Writer.Allocating = .init(a);
         try text.writer.print("{s}\n", .{try p.header(a)});
         for (p.symbols, 0..) |name, id| {
             if (std.mem.findScalar(u8, name, '\n') != null) return error.InvalidProfileSymbol;
@@ -147,7 +207,9 @@ pub const Program = struct {
     pub fn apply(p: Program, a: A, text: S) !ssa.Module {
         var lines = std.mem.splitScalar(u8, text, '\n');
         const first = lines.first();
-        const key = if (std.mem.startsWith(u8, first, mach_prefix) or std.mem.startsWith(u8, first, mach_prefix_v2))
+        const key = if (std.mem.startsWith(u8, first, mach_prefix) or
+            std.mem.startsWith(u8, first, mach_prefix_v2) or
+            std.mem.startsWith(u8, first, elf_prefix))
             lines.next() orelse return error.IncompleteProfile
         else
             first;
@@ -244,4 +306,53 @@ test "native samples reject stale bodies and keep unmeasured functions unchanged
     m.functions.items[0].insts.items(.lhs)[1] = 42;
     try t.expectEqual(0, (try p.reuse(a, rows)).functions.items[0].profile_count);
     try t.expectError(error.StaleProfile, p.apply(a, counts));
+}
+
+test "elfMapSpans emits blaze-elf-v1 metadata accepted by apply and rejects invalid spans" {
+    const t = std.testing;
+    var mem = std.heap.ArenaAllocator.init(t.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    var m: ssa.Module = .{};
+    var b = try ssa.SsaBuilder.init(a, "hot", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.ret(try b.constU64(7));
+    _ = try m.addFunction(a, try b.finish());
+    _ = try m.addFunction(a, .{ .name = "cold", .attrs = .{ .cold = true } });
+    const p: Program = .{ .module = &m, .target = "x86_64-unknown-linux-gnu", .symbols = &.{ "hot", "cold" } };
+    const counts = try std.mem.concat(a, u8, &.{ try p.header(a), "\n42\thot\n0\tcold\n" });
+    const mapped = try elfMapSpans(a, counts, @splat(0xcd), 0x401000, 0x1000, 0x40, &.{ 0x20, 0x0 }, &.{ 0x20, 0x10 });
+    try t.expect(std.mem.startsWith(
+        u8,
+        mapped,
+        "blaze-elf-v1 cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd 401000 1000 40 20:20 0:10\n",
+    ));
+    const view = try p.apply(a, mapped);
+    try t.expectEqual(@as(u64, 42), view.functions.items[0].profile_count);
+    try t.expect(!view.functions.items[0].attrs.cold);
+    try t.expect(view.functions.items[1].attrs.cold);
+    // End-boundary empty span sharing a boundary with real code is valid.
+    _ = try elfMapSpans(a, counts, @splat(0xcd), 0x401000, 0x1000, 0x40, &.{ 0x0, 0x40 }, &.{ 0x20, 0x0 });
+    // Reject out-of-bounds, partial overlap, duplicate nonempty start, all-empty, and file-offset overflow.
+    try t.expectError(
+        error.InvalidMap,
+        elfMapSpans(a, counts, @splat(0xcd), 0x401000, 0x1000, 0x20, &.{ 0x18, 0x0 }, &.{ 0x10, 0x8 }),
+    );
+    try t.expectError(
+        error.InvalidMap,
+        elfMapSpans(a, counts, @splat(0xcd), 0x401000, 0x1000, 0x40, &.{ 0x0, 0x10 }, &.{ 0x20, 0x20 }),
+    );
+    try t.expectError(
+        error.InvalidMap,
+        elfMapSpans(a, counts, @splat(0xcd), 0x401000, 0x1000, 0x40, &.{ 0x10, 0x10 }, &.{ 0x10, 0x8 }),
+    );
+    try t.expectError(
+        error.InvalidMap,
+        elfMapSpans(a, counts, @splat(0xcd), 0x401000, 0x1000, 0x40, &.{ 0x0, 0x20 }, &.{ 0x0, 0x0 }),
+    );
+    try t.expectError(
+        error.InvalidMap,
+        elfMapSpans(a, counts, @splat(0xcd), 0x401000, math.maxInt(u64) - 8, 0x20, &.{ 0x0, 0x10 }, &.{ 0x10, 0x10 }),
+    );
 }

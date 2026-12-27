@@ -475,6 +475,7 @@ pub fn For(comptime Config: type) type {
             func: *const Function,
             often: []const u32,
             depth: []const u32,
+            cold: []const bool,
             alive: *const Alive,
             loose: []const bool,
             worth: []const u64,
@@ -517,11 +518,22 @@ pub fn For(comptime Config: type) type {
                     .func = func,
                     .often = often,
                     .depth = profile.depth,
+                    .cold = profile.cold,
                     .alive = alive,
                     .loose = loose,
                     .worth = worth,
                     .wishes = wishes.items,
-                    .placing = try Placing.init(scratch, func, mode, alive, often, webs, wishes.items, callee_clobbers),
+                    .placing = try Placing.init(
+                        scratch,
+                        func,
+                        mode,
+                        alive,
+                        often,
+                        profile.cold,
+                        webs,
+                        wishes.items,
+                        callee_clobbers,
+                    ),
                     .saves = &.{},
                 };
                 const order = try self.placing.byWorth(loose);
@@ -624,7 +636,9 @@ pub fn For(comptime Config: type) type {
                 const initial_cost = self.cost();
                 var owners: [Config.MAX_REGS]ArrayListUnmanaged(u32) = @splat(.empty);
                 var spilled: ArrayListUnmanaged(u32) = .empty;
-                const min_evict_worth: u64 = 2 * @as(u64, frequency.once) + 1;
+                // Allow normal-path webs (worth >= 1.25 * once, e.g. entry def + normal-branch use = 2047)
+                // to evict lower-worth cold-only-read webs (entry def + cold-arm use = 1025).
+                const min_evict_worth: u64 = @as(u64, frequency.once) + @as(u64, frequency.once) / 4;
                 const tys = self.func.insts.items(.ty);
                 for (order) |w| {
                     const loc = p.where[w];
@@ -1123,6 +1137,7 @@ pub fn For(comptime Config: type) type {
             func: *const Function,
             alive: *const Alive,
             often: []const u32,
+            cold: []const bool,
             webs: webs_.Webs,
             /// Sorted by web, both ways for two values.
             wishes: []const webs_.Wish,
@@ -1157,6 +1172,7 @@ pub fn For(comptime Config: type) type {
                 mode: CodegenMode,
                 alive: *const Alive,
                 often: []const u32,
+                cold: []const bool,
                 webs: webs_.Webs,
                 moves: []const webs_.Wish,
                 masks: ?[]const u32,
@@ -1170,6 +1186,7 @@ pub fn For(comptime Config: type) type {
                     .func = func,
                     .alive = alive,
                     .often = often,
+                    .cold = cold,
                     .webs = webs,
                     .wishes = &.{},
                     .first_wish = &.{},
@@ -1382,34 +1399,45 @@ pub fn For(comptime Config: type) type {
                 web: u32,
                 /// Worth for the room it takes.
                 rate: u64,
+                /// Live exclusively inside cold blocks: allocate after all normal/hot webs so
+                /// `worth / room` scale-invariance never ranks a trap-only temporary ahead of hot state.
+                cold: bool,
 
                 fn before(_: void, x: Next, y: Next) bool {
+                    if (x.cold != y.cold) return !x.cold;
                     return if (x.rate != y.rate) x.rate > y.rate else x.web < y.web;
                 }
             };
 
-            /// The moments, each as often as it passes: a register that is taken where nothing runs is no loss.
-            /// Under `two_address`, zero-code `.stack_alloc` pseudo-ops are excluded so unrelated stack
-            /// declarations do not inflate a live web's moment count and perturb priority order.
-            fn room(self: *const Placing, spans: []const alive_.Span) u64 {
+            const SpanMetrics = struct { room: u64, cold_only: bool };
+
+            /// Computes weighted live-range occupancy and whether every live moment lies in cold blocks
+            /// in one pass. Under `two_address`, zero-code `.stack_alloc` pseudo-ops are excluded so
+            /// unrelated stack declarations do not inflate a live web's moment count.
+            fn spanMetrics(self: *const Placing, spans: []const alive_.Span) SpanMetrics {
                 const home = self.alive.home;
                 const ops = self.func.insts.items(.op);
                 var sum: u64 = 0;
+                var cold_only = true;
                 for (spans) |s| {
                     const first = 32 * @as(usize, s.chunk);
                     const last = @min(first + 31, home.len - 1);
                     if (!self.has_stack_alloc and home[@min(first, last)] == home[last]) {
-                        sum += @as(u64, @popCount(s.bits)) * self.often[home[last]];
+                        const b = home[last];
+                        sum += @as(u64, @popCount(s.bits)) * self.often[b];
+                        if (!self.cold[b]) cold_only = false;
                         continue;
                     }
                     var bits = s.bits;
                     while (bits != 0) : (bits &= bits - 1) {
                         const idx = @min(first + @ctz(bits) / 2, last);
+                        const b = home[idx];
+                        if (!self.cold[b]) cold_only = false;
                         if (self.has_stack_alloc and ops[idx] == .stack_alloc) continue;
-                        sum += self.often[home[idx]];
+                        sum += self.often[b];
                     }
                 }
-                return sum;
+                return .{ .room = sum, .cold_only = cold_only };
             }
 
             fn reset(self: *Placing) void {
@@ -1429,9 +1457,11 @@ pub fn For(comptime Config: type) type {
                     const web = self.webs.web[v];
                     if (l or self.webs.of[v] != v or web.spans.len == 0) continue;
                     // A block that no way leads to never runs, so what lives only there takes no room.
+                    const metrics = self.spanMetrics(web.spans);
                     try next.append(self.a, .{
                         .web = @intCast(v),
-                        .rate = web.worth *| 1024 / @max(1, self.room(web.spans)),
+                        .rate = web.worth *| 1024 / @max(1, metrics.room),
+                        .cold = metrics.cold_only,
                     });
                 }
                 mem.sort(Next, next.items, {}, Next.before);
@@ -2749,4 +2779,232 @@ test "regalloc straight-line eviction keeps heavily-reused state in registers ov
     eplan.placing.reset();
     try eplan.applyOrder(edensity, &.{});
     try t.expect(ecost <= eplan.cost());
+}
+
+const TightColdArch = For(struct {
+    pub const CodegenMode = @import("x86_64.zig").CodegenMode;
+    pub const CodegenError = @import("x86_64.zig").CodegenError;
+    pub const MAX_PARAMS = 16;
+    pub const row = ssa.convention.of(.sysv);
+    pub const LINK_REGISTER = false;
+    pub const THREAD_LOST: ?u16 = null;
+    pub const REMAT_CONSTANTS = true;
+    pub const SAVES = true;
+    pub const TWO_ADDRESS = true;
+    pub const MAX_REGS = 16;
+    pub const ARG_REGS: []const u5 = row.gp;
+    pub const RESULT_REGS: []const u5 = row.result_gp;
+    pub const CALLER_REGS: []const u5 = &.{ 7, 6, 8, 9 };
+    pub const NATIVE_CALLER_REGS = CALLER_REGS;
+    pub const CALLEE_REGS_NATIVE: []const u5 = &.{};
+    pub const FP_CALLER_REGS: []const u5 = &.{ 2, 3 };
+    pub const FP_CALLEE_REGS_NATIVE: []const u5 = &.{};
+    pub const MAX_FRAME = math.maxInt(u24);
+
+    pub fn guardedFrame(_: CodegenMode) bool {
+        return false;
+    }
+
+    pub fn validAlignment(_: u32) bool {
+        return true;
+    }
+
+    pub fn vectorKeepsWords(_: ?ssa.VectorOp) bool {
+        return true;
+    }
+
+    pub fn savedVector(_: u5) bool {
+        return false;
+    }
+
+    pub fn canFoldConst(_: *const Function, _: ValueId, _: u32, _: bool) bool {
+        return false;
+    }
+
+    pub fn prefersRegister(_: *const Function, _: u32, _: []const u32) bool {
+        return false;
+    }
+
+    pub fn constMaterializeCost(_: u64) u32 {
+        return 1;
+    }
+
+    pub fn canRepeat(_: ssa.VectorOp, _: u64) bool {
+        return false;
+    }
+
+    pub fn calleeRegs(_: *const Function, _: CodegenMode) []const u5 {
+        return CALLEE_REGS_NATIVE;
+    }
+
+    pub fn fpClobbers(_: *const Function, _: usize) u16 {
+        return 0;
+    }
+});
+
+test "regalloc spills cold-trap arm variables before normal-path state" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 5 parameters live out of entry under a 4-GPR bank: `p_cold` is used solely in a `.trap` arm;
+    // params 1..4 are used on the normal path (peak live count 4) and must all stay in registers.
+    var b = try ssa.SsaBuilder.init(a, "trap_spills_first", &.{ .u64, .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const normal = try b.createBlock();
+    const cold_trap = try b.createBlock();
+    b.switchToBlock(entry);
+    const p_cold = try b.param(0);
+    const p1 = try b.param(1);
+    const p2 = try b.param(2);
+    const p3 = try b.param(3);
+    const p4 = try b.param(4);
+    try b.branch(p1, normal, cold_trap);
+    b.switchToBlock(cold_trap);
+    const c_tmp = try b.add(p_cold, p_cold);
+    _ = try b.bitXor(c_tmp, p_cold);
+    try b.trap();
+    b.switchToBlock(normal);
+    var acc = try b.add(p1, p2);
+    acc = try b.bitXor(acc, try b.constU64(17));
+    acc = try b.add(acc, p3);
+    acc = try b.bitXor(acc, try b.constU64(31));
+    acc = try b.add(acc, try b.constU64(43));
+    try b.ret(try b.add(acc, p4));
+    const f = try b.finish();
+
+    const plan = try TightColdArch.Plan.init(a, &f, .native, null, &.{});
+    try t.expect(plan.cold[cold_trap]);
+    try t.expectEqual(frequency.cold_weight, plan.often[cold_trap]);
+    var p_ids: [5]ValueId = @splat(NONE);
+    for (f.insts.items(.op), f.insts.items(.aux), 0..) |op, aux, idx| {
+        if (op == .param and aux < 5) p_ids[aux] = @intCast(idx);
+    }
+    try t.expectEqual(.spill, plan.at(p_ids[0]).tag);
+    for (p_ids[1..]) |pid| try t.expectEqual(.reg, plan.at(pid).tag);
+
+    // Verify full codegen + `regalloc_check` on both x86-64 and AArch64.
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, f);
+    var arm_img = try @import("aarch64.zig").compileModule(a, &m, .native, .{});
+    defer arm_img.deinit(a);
+    var x64_img = try @import("x86_64.zig").compileModule(a, &m, .native);
+    defer x64_img.deinit(a);
+}
+
+test "regalloc keeps hot loop values in registers over cold-callee exit arguments and verifies codegen" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var lb = try ssa.SsaBuilder.init(a, "loop_beats_cold_exit", &.{ .u64, .u64, .u64, .u64, .u64 }, .u64);
+    defer lb.deinit();
+    const l_entry = try lb.createBlock();
+    const l_outer = try lb.createBlock();
+    const l_inner = try lb.createBlock();
+    const l_cold = try lb.createBlock();
+    const l_exit = try lb.createBlock();
+    lb.switchToBlock(l_entry);
+    try lb.sealBlock(l_entry);
+    const l_cold_arg = try lb.param(0);
+    const l_n = try lb.param(1);
+    const l_k1 = try lb.param(2);
+    const l_k2 = try lb.param(3);
+    const l_k3 = try lb.param(4);
+    try lb.declareVar(0, .u64);
+    try lb.declareVar(1, .u64);
+    try lb.writeVar(0, l_entry, l_n);
+    try lb.writeVar(1, l_entry, l_k1);
+    try lb.jump(l_outer);
+    lb.switchToBlock(l_outer);
+    const oi = try lb.readVar(0, l_outer);
+    const oacc = try lb.readVar(1, l_outer);
+    try lb.branch(oi, l_inner, l_exit);
+    lb.switchToBlock(l_inner);
+    const step = try lb.add(try lb.bitXor(oacc, l_k2), l_k3);
+    const next_oi = try lb.sub(oi, try lb.constU64(1));
+    try lb.writeVar(0, l_inner, next_oi);
+    try lb.writeVar(1, l_inner, step);
+    try lb.branch(step, l_outer, l_cold);
+    try lb.sealBlock(l_inner);
+    try lb.sealBlock(l_outer);
+    lb.switchToBlock(l_cold);
+    try lb.sealBlock(l_cold);
+    _ = try lb.call(0, .void, &.{l_cold_arg});
+    try lb.trap();
+    lb.switchToBlock(l_exit);
+    try lb.sealBlock(l_exit);
+    try lb.ret(oacc);
+    const lf = try lb.finish();
+
+    const cold_masks = [_]u32{frequency.rare};
+    const lplan = try TightColdArch.Plan.init(a, &lf, .native, &cold_masks, &.{});
+    try t.expect(lplan.cold[l_cold]);
+    try t.expectEqual(frequency.cold_weight, lplan.often[l_cold]);
+    var lp_ids: [5]ValueId = @splat(NONE);
+    for (lf.insts.items(.op), lf.insts.items(.aux), 0..) |op, aux, idx| {
+        if (op == .param and aux < 5) lp_ids[aux] = @intCast(idx);
+    }
+    try t.expectEqual(.spill, lplan.at(lp_ids[0]).tag);
+    for ([_]ValueId{ lp_ids[2], lp_ids[3], lp_ids[4] }) |hot_id| {
+        try t.expectEqual(.reg, lplan.at(hot_id).tag);
+    }
+
+    var cold_fn_b = try ssa.SsaBuilder.init(a, "cold_sink", &.{.u64}, .void);
+    defer cold_fn_b.deinit();
+    cold_fn_b.switchToBlock(try cold_fn_b.createBlock());
+    _ = try cold_fn_b.param(0);
+    try cold_fn_b.trap();
+    var cold_fn = try cold_fn_b.finish();
+    cold_fn.attrs = .{ .cold = true, .noreturn_ = true };
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, cold_fn);
+    _ = try m.addFunction(a, lf);
+    var arm_img = try @import("aarch64.zig").compileModule(a, &m, .native, .{});
+    defer arm_img.deinit(a);
+    var x64_img = try @import("x86_64.zig").compileModule(a, &m, .native);
+    defer x64_img.deinit(a);
+}
+
+test "regalloc lowered eviction threshold verifies emitted code on branchy pressure without cold blocks" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var b = try ssa.SsaBuilder.init(a, "no_cold_evict", &.{ .u64, .u64, .u64, .u64, .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const left = try b.createBlock();
+    const right = try b.createBlock();
+    b.switchToBlock(entry);
+    const cond = try b.param(0);
+    const v1 = try b.param(1);
+    const v2 = try b.param(2);
+    const v3 = try b.param(3);
+    const v4 = try b.param(4);
+    const v5 = try b.param(5);
+    try b.branch(cond, left, right);
+    b.switchToBlock(left);
+    var lacc = try b.add(v1, v2);
+    lacc = try b.bitXor(lacc, v3);
+    lacc = try b.add(lacc, v4);
+    try b.ret(try b.add(lacc, v5));
+    b.switchToBlock(right);
+    try b.ret(try b.add(v1, v2));
+    const f = try b.finish();
+
+    const prev = withheld;
+    defer withheld = prev;
+    withheld = ~((@as(u32, 1) << 7) | (@as(u32, 1) << 6) | (@as(u32, 1) << 8) | (@as(u32, 1) << 9));
+    var m: ssa.Module = .{};
+    _ = try m.addFunction(a, f);
+    var x64_img = try @import("x86_64.zig").compileModule(a, &m, .native);
+    defer x64_img.deinit(a);
+    withheld = 0;
+    var arm_img = try @import("aarch64.zig").compileModule(a, &m, .native, .{});
+    defer arm_img.deinit(a);
 }

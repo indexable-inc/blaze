@@ -2758,10 +2758,7 @@ pub fn make(
                 // Use the bytes just installed. Another build may replace the file.
                 const bytes = try image.install(a, io, out, checked_program.product.entry, name);
                 defer a.free(bytes);
-                const data = if (image.* == .aarch64_macos)
-                    try machMap(a, profile.template, image, bytes, dest.owners)
-                else
-                    profile.template;
+                const data = try profileMap(a, profile.template, image, bytes, dest.owners);
                 writeSideFile(io, profile.file, data) catch |err| {
                     try notDone(a, messages, "write", profile.file, err);
                     return .{ .status = 2, .library = loaded_package.library };
@@ -2871,6 +2868,34 @@ const ProfileMap = struct {
     file: S,
     template: S = "",
 };
+
+pub fn profileMap(a: A, template: S, image: *const executable.Image, bytes: S, owners: usize) !S {
+    return switch (image.*) {
+        .aarch64_macos => machMap(a, template, image, bytes, owners),
+        .x86_64_linux, .aarch64_linux => elfMap(a, template, image, bytes, owners),
+        .x86_64_windows, .wasm32 => template,
+    };
+}
+
+pub fn elfMap(a: A, template: S, image: *const executable.Image, bytes: S, owners: usize) !S {
+    const layout = try @import("../codegen/elf64.zig").debugLayout(bytes);
+    const offsets, const lens = switch (image.*) {
+        .x86_64_linux => |*c| .{ c.fn_byte_offsets.items, c.fn_byte_lens.items },
+        .aarch64_linux => |*c| .{ c.fn_byte_offsets.items, c.fn_byte_lens.items },
+        else => return error.InvalidElf,
+    };
+    if (owners > offsets.len or lens.len != offsets.len) return error.InvalidMap;
+    return samples.elfMapSpans(
+        a,
+        template,
+        layout.digest,
+        layout.text_addr,
+        layout.text_offset,
+        layout.text_size,
+        offsets[0..owners],
+        lens[0..owners],
+    );
+}
 
 pub fn machMap(a: A, template: S, image: *const executable.Image, bytes: S, owners: usize) !S {
     const layout = try @import("../codegen/macho.zig").debugLayout(bytes);
