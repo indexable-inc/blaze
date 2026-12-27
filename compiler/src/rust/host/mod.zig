@@ -89,16 +89,24 @@ pub const Limits = struct {
     /// Living processes of the run.
     processes: u64 = default_processes,
 
-    /// Default and maximum process limits accepted by the workers.
+    /// Default, `+tools` builder, and maximum process limits accepted by the workers.
     pub const default_processes: u64 = 16;
+    pub const builder_processes: u64 = 64;
     pub const max_processes: u64 = 1024;
+
+    comptime {
+        assert(default_processes > 0);
+        assert(default_processes <= builder_processes);
+        assert(builder_processes <= max_processes);
+    }
 
     pub const library: Limits = .{ .cpu = 5, .wall = 5, .all = 900 };
     /// Generators such as those of cranelift need tens of seconds of the processor, and a script that builds a compiler
     /// from C++ waits for its tools for half an hour.
     pub const program: Limits = .{ .cpu = 120, .wall = 180, .all = 3600 };
     /// A program with tools may build a library and run its tests: libsodium had passed 54 of its 77 after 120 s.
-    pub const builder: Limits = .{ .cpu = 600, .wall = 180, .all = 3600 };
+    /// Parallel builds (`NUM_JOBS` up to 8) may run a build driver, subshells, and tool shims concurrently.
+    pub const builder: Limits = .{ .cpu = 600, .wall = 180, .all = 3600, .processes = builder_processes };
     /// wasm_bindgen takes 231 MB for web-sys as leptos has it, the most of the crates that were measured.
     pub const macros: Limits = .{ .cpu = 120, .wall = 180, .all = 3600, .memory = 512 << 20 };
     /// Has room for one large source file, and for Zig's parallel C/C++ runtime compiles on many-core machines.
@@ -647,14 +655,19 @@ test "rust.host limits format and report their process cap" {
     defer arena.deinit();
     const a = arena.allocator();
     try t.expectEqualStrings(
-        "600,67108864,180000000000,3600000000000,268435456,16",
+        "120,67108864,180000000000,3600000000000,268435456,16",
+        try Limits.program.text(a),
+    );
+    try t.expectEqualStrings(
+        "600,67108864,180000000000,3600000000000,268435456,64",
         try Limits.builder.text(a),
     );
     try t.expectEqualStrings(
         "600,1073741824,600000000000,600000000000,4294967296,256",
         try Limits.tool.text(a),
     );
-    try t.expectEqualStrings("the limit of 16 processes", (try Limits.builder.met(a, .{ .exited = 76 })).?);
+    try t.expectEqualStrings("the limit of 16 processes", (try Limits.program.met(a, .{ .exited = 76 })).?);
+    try t.expectEqualStrings("the limit of 64 processes", (try Limits.builder.met(a, .{ .exited = 76 })).?);
     try t.expectEqualStrings("the limit of 256 processes", (try Limits.tool.met(a, .{ .exited = 76 })).?);
     if (builtin.os.tag == .linux) {
         const tree = @import("linux_tree.zig");
