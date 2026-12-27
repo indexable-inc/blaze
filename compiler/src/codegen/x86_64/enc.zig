@@ -206,8 +206,18 @@ pub fn addReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0x01, num(src), dst);
 }
 
+pub fn adcReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    try rr(b, a, true, 0x11, num(src), dst);
+}
+
 pub fn subReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
     try rr(b, a, true, 0x29, num(src), dst);
+}
+
+pub fn sbbReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    try rr(b, a, true, 0x19, num(src), dst);
 }
 
 pub fn andReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
@@ -448,8 +458,18 @@ pub fn addImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
     try alu(b, a, 0, dst, v);
 }
 
+pub fn adcImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
+    assert(dst != .rsp);
+    try alu(b, a, 2, dst, v);
+}
+
 pub fn subImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
     try alu(b, a, 5, dst, v);
+}
+
+pub fn sbbImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
+    assert(dst != .rsp);
+    try alu(b, a, 3, dst, v);
 }
 
 pub fn andImm64(b: Buf, a: Allocator, dst: Reg, v: i32) !void {
@@ -626,6 +646,54 @@ pub fn andnReg64(b: Buf, a: Allocator, dst: Reg, inv: Reg, src: Reg) !void {
 pub fn andnReg32(b: Buf, a: Allocator, dst: Reg, inv: Reg, src: Reg) !void {
     assert(dst != .rsp);
     try vexGpr(b, a, 2, 0, false, 0xf2, dst, @backingInt(inv), src);
+}
+
+/// BMI1 `blsr dst, src` (`dst = src & (src - 1)`, sets ZF/SF/CF, clears OF).
+pub fn blsrReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    try vexGpr(b, a, 2, 0, true, 0xf3, @fromBackingInt(1), @backingInt(dst), src);
+}
+
+/// BMI1 `blsr dst32, src32` (`dst = (src & (src - 1)) & 0xffffffff`, sets ZF/SF/CF, clears OF).
+pub fn blsrReg32(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    try vexGpr(b, a, 2, 0, false, 0xf3, @fromBackingInt(1), @backingInt(dst), src);
+}
+
+/// BMI1 `blsmsk dst, src` (`dst = src ^ (src - 1)`, sets ZF/SF/CF, clears OF).
+pub fn blsmskReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    try vexGpr(b, a, 2, 0, true, 0xf3, @fromBackingInt(2), @backingInt(dst), src);
+}
+
+/// BMI1 `blsmsk dst32, src32` (`dst = (src ^ (src - 1)) & 0xffffffff`, sets ZF/SF/CF, clears OF).
+pub fn blsmskReg32(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    try vexGpr(b, a, 2, 0, false, 0xf3, @fromBackingInt(2), @backingInt(dst), src);
+}
+
+/// BMI1 `blsi dst, src` (`dst = src & (-src)`, sets ZF/SF/CF, clears OF).
+pub fn blsiReg64(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    try vexGpr(b, a, 2, 0, true, 0xf3, @fromBackingInt(3), @backingInt(dst), src);
+}
+
+/// BMI1 `blsi dst32, src32` (`dst = (src & (-src)) & 0xffffffff`, sets ZF/SF/CF, clears OF).
+pub fn blsiReg32(b: Buf, a: Allocator, dst: Reg, src: Reg) !void {
+    assert(dst != .rsp);
+    try vexGpr(b, a, 2, 0, false, 0xf3, @fromBackingInt(3), @backingInt(dst), src);
+}
+
+/// BMI2 `bzhi dst, src, index` (`dst = src & ((1 << (index & 0xff)) - 1)`, saturates to `src` for index >= 64).
+pub fn bzhiReg64(b: Buf, a: Allocator, dst: Reg, src: Reg, index: Reg) !void {
+    assert(dst != .rsp);
+    try vexGpr(b, a, 2, 0, true, 0xf5, dst, @backingInt(index), src);
+}
+
+/// BMI2 `bzhi dst32, src32, index32` (zero-extends 32-bit result to 64 bits, saturates for index >= 32).
+pub fn bzhiReg32(b: Buf, a: Allocator, dst: Reg, src: Reg, index: Reg) !void {
+    assert(dst != .rsp);
+    try vexGpr(b, a, 2, 0, false, 0xf5, dst, @backingInt(index), src);
 }
 
 pub fn neg64(b: Buf, a: Allocator, r: Reg) !void {

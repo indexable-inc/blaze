@@ -1619,7 +1619,8 @@ test "x86 native allocates rbp, rcx, and rdx when unused by frame pointer, shift
         try b.ret(acc);
         const f = try b.finish();
         try testing.expectEqual(true, decode.canUseRbp(&f));
-        try testing.expectEqual(kind != .var_shift, decode.canUseRcx(&f));
+        try testing.expectEqual(kind != .var_shift, decode.canUseRcx(&f, false));
+        try testing.expectEqual(true, decode.canUseRcx(&f, true));
         try testing.expectEqual(kind != .has_div, decode.canUseRdx(&f));
         const id = try m.addFunction(a, f);
 
@@ -1640,6 +1641,37 @@ test "x86 native allocates rbp, rcx, and rdx when unused by frame pointer, shift
                 try expect((written_regs & (@as(u16, 1) << 5)) != 0);
                 try expect((written_regs & (@as(u16, 1) << 1)) != 0);
                 try expect((written_regs & (@as(u16, 1) << 2)) != 0);
+            }
+            if (kind == .var_shift) {
+                // With BMI2, variable shifts use `shlx`/`shrx`/`sarx` and unlock `rcx` as a 12th GPR.
+                var bmi2_code = try x.compileModuleFor(a, &m, mode, .{ .bmi2 = true });
+                defer bmi2_code.deinit(a);
+                const bmi2_bytes = bmi2_code.functionBytes(id);
+                const bmi2_dec = decode.Decoder{ .code = bmi2_bytes };
+                var bmi2_written: u16 = 0;
+                var bmi2_pos: u32 = 0;
+                while (bmi2_pos < bmi2_bytes.len) {
+                    const s = bmi2_dec.decode(bmi2_pos).?;
+                    if (s.rd < 16) bmi2_written |= @as(u16, 1) << @intCast(s.rd);
+                    bmi2_pos = s.next;
+                }
+                try expect((bmi2_written & (@as(u16, 1) << 1)) != 0);
+                if (comptime live_x86) {
+                    if (@import("../../cpu_features.zig").CpuFeatures.native().bmi2) {
+                        var jit = try JitArena.load(a, &bmi2_code);
+                        defer jit.deinit();
+                        const abi: lang.CallingConvention = if (mode == .native)
+                            .{ .x86_64_sysv = .{} }
+                        else
+                            .{ .x86_64_win = .{} };
+                        const run = try jit.getFn(*const fn (u64, u64) callconv(abi) u64, id);
+                        const s_val: u64 = 0x1234_5678 << 3;
+                        var want = s_val;
+                        for (0..12) |idx| want +%= s_val +% (@as(u64, idx) * 13 + 3);
+                        for (0..12) |idx| want ^= s_val +% (@as(u64, idx) * 13 + 3);
+                        try testing.expectEqual(want, run(0x1234_5678, 3));
+                    }
+                }
             }
             if (comptime live_x86) {
                 var jit = try JitArena.load(a, &code);
@@ -1663,5 +1695,22 @@ test "x86 native allocates rbp, rcx, and rdx when unused by frame pointer, shift
                 try testing.expectEqual(want, run(arg0, arg1));
             }
         }
+    }
+
+    // Negative controls: variable rotates and `.u16` variable shifts still reserve `rcx` even with BMI2.
+    for ([_]struct { op: ssa.Op, ty: ssa.IrType }{
+        .{ .op = .ror, .ty = .u64 },
+        .{ .op = .ror32, .ty = .u64 },
+        .{ .op = .shl, .ty = .u16 },
+        .{ .op = .asr, .ty = .u16 },
+    }) |neg| {
+        var b = try Builder.init(a, "keep_rcx", &.{ neg.ty, .u64 }, neg.ty);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.binop(neg.op, neg.ty, try b.param(0), try b.param(1)));
+        var f = try b.finish();
+        defer f.deinit(a);
+        try testing.expectEqual(false, decode.canUseRcx(&f, false));
+        try testing.expectEqual(false, decode.canUseRcx(&f, true));
     }
 }

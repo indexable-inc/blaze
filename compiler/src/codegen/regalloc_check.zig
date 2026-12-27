@@ -1212,10 +1212,16 @@ pub fn For(comptime Isa: type) type {
                 (c.ops[v] == .shl or c.ops[v] == .lsr or c.ops[v] == .ror);
         }
 
+        fn isChangedOp(c: *const Self, v: u32) bool {
+            return c.deferred[v] and (c.ops[v] == .bit_xor or c.ops[v] == .sub);
+        }
+
         /// The inverse or the negative of a value that its user makes: one of the two registers of that, and not any
         /// one.
         fn changedOperand(c: *const Self, v: u32) bool {
-            return c.deferred[v] and (c.ops[v] == .bit_xor or c.ops[v] == .sub);
+            if (c.isChangedOp(v)) return true;
+            return c.deferred[v] and c.ops[v] == .bit_and and
+                (c.isChangedOp(c.lhs[v]) or c.isChangedOp(c.rhs[v]));
         }
 
         fn member(c: *Self, i: u32) Error!void {
