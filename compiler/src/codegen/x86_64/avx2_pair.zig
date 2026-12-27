@@ -4230,3 +4230,114 @@ test "x86 AVX-512 ZMM covers dot_f64, FMA, vector ops, calls, Win64 XMM6..15, an
         }
     }
 }
+
+test "x86 AVX2 YMM pairs loop_lanes u8 xor reduction and slp 8x u32 straight-line kernel bit-exactly" {
+    const a = testing.allocator;
+    const host = @import("builtin");
+    const opt = @import("../../ir/opt.zig");
+    const avx2_cpu: CpuFeatures = .{ .avx = true, .avx2 = true, .fma = true };
+
+    // 1. u8 XOR reduction vectorized by loop_lanes -> paired into 256-bit AVX2 vmovdqu + vpxor.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "xor_bytes", &.{ .ptr, .u64 }, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const head = try b.createBlock();
+        const body = try b.createBlock();
+        const exit = try b.createBlock();
+        b.switchToBlock(entry);
+        const ptr = try b.param(0);
+        const n = try b.param(1);
+        try b.declareVar(0, .u64);
+        try b.declareVar(1, .u64);
+        try b.writeVar(0, entry, try b.constU64(0));
+        try b.writeVar(1, entry, try b.constU64(0));
+        try b.jump(head);
+        b.switchToBlock(head);
+        const idx = try b.readVar(0, head);
+        const acc = try b.readVar(1, head);
+        try b.branch(try b.cmp(.cmp_ult, idx, n), body, exit);
+        b.switchToBlock(body);
+        const elem = try b.load8(try b.gep(ptr, idx, 1), 0);
+        try b.writeVar(1, body, try b.bitXor(acc, elem));
+        try b.writeVar(0, body, try b.add(idx, try b.constU64(1)));
+        try b.jump(head);
+        try b.sealBlock(head);
+        b.switchToBlock(exit);
+        try b.sealBlock(exit);
+        try b.ret(acc);
+        const id = try m.addFunction(a, try b.finish());
+        try testing.expect(try opt.testing.loop_lanes.run(a, &m.functions.items[id], a));
+        _ = try opt.optimizeModule(a, &m);
+
+        var avx2_img = try x86.compileModuleFor(a, &m, .native, avx2_cpu);
+        defer avx2_img.deinit(a);
+        const stats = inspectAvx2(avx2_img.functionBytes(id));
+        try testing.expect(stats.loads_256 >= 4);
+        try testing.expect(stats.vex_l1_total >= 8);
+        try testing.expect(stats.vzeroupper_before_all_exits);
+
+        if (comptime host.cpu.arch == .x86_64) {
+            if (CpuFeatures.native().avx2) {
+                var arena = try @import("../jit.zig").JitArena.load(a, &avx2_img);
+                defer arena.deinit();
+                const run_fn = try arena.getFn(*const fn ([*]const u8, u64) callconv(.c) u64, id);
+                var data: [600]u8 = undefined;
+                for (&data, 0..) |*slot, k| slot.* = @truncate(k *% 131 +% 7);
+                for ([_]usize{ 0, 1, 15, 16, 31, 32, 63, 64, 127, 255, 256, 257, 600 }) |len| {
+                    var want: u64 = 0;
+                    for (data[0..len]) |v| want ^= v;
+                    try testing.expectEqual(want, run_fn(&data, len));
+                }
+            }
+        }
+    }
+
+    // 2. 8x u32 straight-line kernel vectorized by slp -> paired into 256-bit AVX2 vmovdqu + vpaddd + vmovdqu.
+    {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try ssa.SsaBuilder.init(a, "add8_u32", &.{ .ptr, .ptr, .ptr }, .void);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const pa = try b.param(0);
+        const pb = try b.param(1);
+        const po = try b.param(2);
+        var sums: [8]Id = undefined;
+        for (0..8) |k| {
+            const off: u32 = @intCast(k * 4);
+            sums[k] = try b.add(try b.load32(pa, off), try b.load32(pb, off));
+        }
+        for (0..8) |k| {
+            try b.store32(po, sums[k], @intCast(k * 4));
+        }
+        try b.ret(NONE);
+        var f = try b.finish();
+        f.param_noalias_mask = 0b111;
+        const id = try m.addFunction(a, f);
+        try testing.expect(try opt.testing.slp.run(a, &m.functions.items[id], a));
+        _ = try opt.optimizeModule(a, &m);
+
+        var avx2_img = try x86.compileModuleFor(a, &m, .native, avx2_cpu);
+        defer avx2_img.deinit(a);
+        const stats = inspectAvx2(avx2_img.functionBytes(id));
+        try testing.expect(stats.loads_256 >= 2);
+        try testing.expect(stats.stores_256 >= 1);
+        try testing.expect(stats.vzeroupper_before_all_exits);
+
+        if (comptime host.cpu.arch == .x86_64) {
+            if (CpuFeatures.native().avx2) {
+                var arena = try @import("../jit.zig").JitArena.load(a, &avx2_img);
+                defer arena.deinit();
+                const run_fn = try arena.getFn(*const fn ([*]const u32, [*]const u32, [*]u32) callconv(.c) void, id);
+                const va = [_]u32{ 10, 20, 30, 40, 0xffff_ffff, 100, 200, 300 };
+                const vb = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+                var vo: [8]u32 = @splat(0);
+                run_fn(&va, &vb, &vo);
+                for (0..8) |k| try testing.expectEqual(va[k] +% vb[k], vo[k]);
+            }
+        }
+    }
+}
