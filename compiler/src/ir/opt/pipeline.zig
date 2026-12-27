@@ -419,7 +419,11 @@ const Passes = struct {
         const unrolled = runs(.loop_lanes) and
             try @import("loop_unroll.zig").run(p.allocator, p.func, p.scratch.allocator());
         try p.done("loop_unroll", unrolled);
-        if (!laned and !unrolled) return;
+        p.begin();
+        const slped = runs(.slp) and
+            try @import("slp.zig").run(p.allocator, p.func, p.scratch.allocator());
+        try p.done("slp", slped);
+        if (!laned and !unrolled and !slped) return;
         if (laned) {
             // A pair made inside the loop can feed a scalar sum on the way out.
             p.begin();

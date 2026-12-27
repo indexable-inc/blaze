@@ -1,0 +1,718 @@
+//! Complete FIPS 204 (August 2024 final standard) `ML-DSA-87` post-quantum digital signatures.
+//!
+//! Pure `#![no_std]`, zero `unsafe`, `#![blaze::limit(io)]`, zero heap allocation,
+//! zero integer narrowing `as` casts, zero panicking slice indexing, and zero ambient RNG.
+//!
+//! # Parameters (`ML-DSA-87`, FIPS 204 Table 1 & Table 2)
+//!
+//! - `q = 8_380_417` (`2^23 - 2^13 + 1`), `n = 256`, primitive 512th root `zeta = 1753`.
+//! - `d = 13`, `k = 8`, `l = 7`, `eta = 2`, `tau = 60`, `beta = 120`.
+//! - `gamma1 = 2^19 = 524_288`, `gamma2 = (q - 1) / 32 = 261_888`, `omega = 75`, `lambda = 256`.
+//! - Public key: `2592` bytes (`rho (32) || t1 (8 * 320)`).
+//! - Secret key: `4896` bytes (`rho (32) || K (32) || tr (64) || s1 (672) || s2 (768) || t0 (3328)`).
+//! - Signature: `4627` bytes (`c_tilde (64) || z (4480) || h (83)`).
+//!
+//! # Security properties
+//!
+//! - Exact FIPS 204 domain separation in KeyGen (`SHAKE256(seed || k || l, 128)`), Sign (`H(tr || M')`,
+//!   `H(K || rnd || mu)`), and Pure ML-DSA (`M' = 0x00 || len(ctx) || ctx || M`, `ctx.len() <= 255`).
+//! - Shares the constant-time Montgomery NTT/INTT, `Decompose`/`MakeHint`/`UseHint`, and
+//!   combined candidate-rejection engine with [`crate::mldsa65`] (outer rejection-sampling loops
+//!   and public-input `ExpandA`/`SampleInBall` run a data-dependent number of iterations per
+//!   FIPS 204).
+//! - Strict canonical verification: enforces `||z||_inf < gamma1 - beta` and all three FIPS 204
+//!   Algorithm 21 canonical hint invariants (monotonic bounds `<= omega`, strictly increasing
+//!   per-polynomial indices, and zero unused padding bytes).
+//! - [`MlDsa87SecretKey`] redacts itself in `Debug` and zeroizes its backing bytes on `Drop`.
+
+#![blaze::limit(io)]
+
+use crate::ct::Choice;
+use crate::ct_eq;
+pub use crate::mldsa::MlDsaError;
+use crate::mldsa::{
+    POLY_T0_PACKED_LEN, POLY_T1_PACKED_LEN, POLY_W1_PACKED_LEN, POLY_Z_PACKED_LEN, Poly, S1_OFFSET,
+    derive_pk_from_sk_bytes, i32_to_u32_bits, keygen_raw, pure_context_prefix, sign_internal_parts, u32_low_u8,
+    validate_secret_key_into, validate_signature_bytes, verify_internal_parts,
+};
+
+/// `ML-DSA-87` public key length in bytes (`32 + 8 * 320 = 2592`).
+pub const ML_DSA_87_PK_LEN: usize = 2592;
+/// `ML-DSA-87` secret key length in bytes (`32 + 32 + 64 + 7 * 96 + 8 * 96 + 8 * 416 = 4896`).
+pub const ML_DSA_87_SK_LEN: usize = 4896;
+/// `ML-DSA-87` signature length in bytes (`64 + 7 * 640 + 83 = 4627`).
+pub const ML_DSA_87_SIG_LEN: usize = 4627;
+/// `ML-DSA-87` key generation seed length in bytes (`xi`, 256 bits).
+pub const ML_DSA_87_SEED_LEN: usize = 32;
+/// `ML-DSA-87` signing randomness length in bytes (`rnd`, 256 bits; all-zero = deterministic mode).
+pub const ML_DSA_87_RND_LEN: usize = 32;
+
+const K: usize = 8;
+const L: usize = 7;
+const ETA: i32 = 2;
+const TWO_ETA_U8: u8 = 4;
+const TAU: usize = 60;
+const BETA: i32 = 120; // TAU * ETA
+const OMEGA: usize = 75;
+const C_TILDE_LEN: usize = 64; // lambda / 4 = 256 / 4
+
+const POLY_ETA_PACKED_LEN: usize = 96; // 256 * 3 / 8
+const W1_PACKED_LEN: usize = K * POLY_W1_PACKED_LEN; // 1024
+const HINT_PACKED_LEN: usize = OMEGA + K; // 83
+
+const S2_OFFSET: usize = S1_OFFSET + L * POLY_ETA_PACKED_LEN; // 800
+const T0_OFFSET: usize = S2_OFFSET + K * POLY_ETA_PACKED_LEN; // 1568
+
+const SIG_Z_OFFSET: usize = C_TILDE_LEN; // 64
+const SIG_HINT_OFFSET: usize = SIG_Z_OFFSET + L * POLY_Z_PACKED_LEN; // 4544
+
+const DET_RND: [u8; ML_DSA_87_RND_LEN] = [0u8; ML_DSA_87_RND_LEN];
+
+const _: () = {
+    assert!(ML_DSA_87_PK_LEN == 32 + K * POLY_T1_PACKED_LEN);
+    assert!(ML_DSA_87_SK_LEN == T0_OFFSET + K * POLY_T0_PACKED_LEN);
+    assert!(ML_DSA_87_SIG_LEN == SIG_HINT_OFFSET + HINT_PACKED_LEN);
+};
+
+// ---------------------------------------------------------------------------
+// Parameter-set-specific eta = 2 sampling & 3-bit bit-packing
+// ---------------------------------------------------------------------------
+
+/// FIPS 204 Algorithm 15 (`CoeffFromHalfByte`, `eta = 2`): maps a nibble `< 15` into `[-2, 2]`
+/// via `2 - (z mod 5)` without division (`floor(205 * z / 1024) == floor(z / 5)` on `0..=14`).
+#[inline]
+fn coeff_from_half_byte(z: u8) -> Option<i32> {
+    if z < 15 {
+        let q = u8::try_from((205u16 * u16::from(z)) >> 10).unwrap_or(0);
+        let r = z.wrapping_sub(q.wrapping_mul(5));
+        Some(ETA - i32::from(r))
+    } else {
+        None
+    }
+}
+
+/// `BitPack(s, eta, eta)` for `eta = 2`: packs 256 3-bit values (`2 - s[i]`) into 96 bytes
+/// (8 coeffs -> 3 bytes).
+fn pack_eta(poly: &Poly, out: &mut [u8]) {
+    for (chunk, dst) in poly.0.chunks_exact(8).zip(out.chunks_exact_mut(3)) {
+        let &[a0, a1, a2, a3, a4, a5, a6, a7] = chunk else { continue };
+        let [d0, d1, d2] = dst else { continue };
+        let t0 = i32_to_u32_bits(ETA - a0) & 0x07;
+        let t1 = i32_to_u32_bits(ETA - a1) & 0x07;
+        let t2 = i32_to_u32_bits(ETA - a2) & 0x07;
+        let t3 = i32_to_u32_bits(ETA - a3) & 0x07;
+        let t4 = i32_to_u32_bits(ETA - a4) & 0x07;
+        let t5 = i32_to_u32_bits(ETA - a5) & 0x07;
+        let t6 = i32_to_u32_bits(ETA - a6) & 0x07;
+        let t7 = i32_to_u32_bits(ETA - a7) & 0x07;
+        *d0 = u32_low_u8(t0 | (t1 << 3) | (t2 << 6));
+        *d1 = u32_low_u8((t2 >> 2) | (t3 << 1) | (t4 << 4) | (t5 << 7));
+        *d2 = u32_low_u8((t5 >> 1) | (t6 << 2) | (t7 << 5));
+    }
+}
+
+/// `BitUnpack(s, eta, eta)` for `eta = 2`: unpacks 96 bytes into 256 coefficients in `[-2, 2]`.
+fn unpack_eta(bytes: &[u8], out: &mut Poly) {
+    for (chunk, coeffs) in bytes.chunks_exact(3).zip(out.0.chunks_exact_mut(8)) {
+        let &[b0, b1, b2] = chunk else { continue };
+        let [d0, d1, d2, d3, d4, d5, d6, d7] = coeffs else { continue };
+        *d0 = ETA - i32::from(b0 & 0x07);
+        *d1 = ETA - i32::from((b0 >> 3) & 0x07);
+        *d2 = ETA - i32::from(((b0 >> 6) | (b1 << 2)) & 0x07);
+        *d3 = ETA - i32::from((b1 >> 1) & 0x07);
+        *d4 = ETA - i32::from((b1 >> 4) & 0x07);
+        *d5 = ETA - i32::from(((b1 >> 7) | (b2 << 1)) & 0x07);
+        *d6 = ETA - i32::from((b2 >> 2) & 0x07);
+        *d7 = ETA - i32::from((b2 >> 5) & 0x07);
+    }
+}
+
+/// Constant-time check that every 3-bit value in `bytes` satisfies `val <= 2 * ETA` (`<= 4`).
+fn validate_eta_packed_ct(bytes: &[u8]) -> Choice {
+    let mut ok = Choice::TRUE;
+    for chunk in bytes.chunks_exact(3) {
+        let &[b0, b1, b2] = chunk else { continue };
+        ok = ok.and(Choice::from_u8_gt(b0 & 0x07, TWO_ETA_U8).not());
+        ok = ok.and(Choice::from_u8_gt((b0 >> 3) & 0x07, TWO_ETA_U8).not());
+        ok = ok.and(Choice::from_u8_gt(((b0 >> 6) | (b1 << 2)) & 0x07, TWO_ETA_U8).not());
+        ok = ok.and(Choice::from_u8_gt((b1 >> 1) & 0x07, TWO_ETA_U8).not());
+        ok = ok.and(Choice::from_u8_gt((b1 >> 4) & 0x07, TWO_ETA_U8).not());
+        ok = ok.and(Choice::from_u8_gt(((b1 >> 7) | (b2 << 1)) & 0x07, TWO_ETA_U8).not());
+        ok = ok.and(Choice::from_u8_gt((b2 >> 2) & 0x07, TWO_ETA_U8).not());
+        ok = ok.and(Choice::from_u8_gt((b2 >> 5) & 0x07, TWO_ETA_U8).not());
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Public Key, Secret Key, Signature, and KeyPair wire types
+// ---------------------------------------------------------------------------
+
+/// FIPS 204 `ML-DSA-87` public (verifying) key (`2592` bytes).
+#[derive(Clone, Eq, Debug)]
+pub struct MlDsa87PublicKey {
+    bytes: [u8; ML_DSA_87_PK_LEN],
+}
+
+impl PartialEq for MlDsa87PublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq(&self.bytes, &other.bytes)
+    }
+}
+
+impl MlDsa87PublicKey {
+    /// Decode the fixed-size wire representation, rejecting any other length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlDsaError> {
+        let bytes = crate::wire_bytes(bytes, |expected, got| MlDsaError::InvalidLength { expected, got })?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; ML_DSA_87_PK_LEN] {
+        &self.bytes
+    }
+
+    /// Verify a pure FIPS 204 `ML-DSA-87` signature over `msg` with empty context (`b""`).
+    pub fn verify(&self, msg: &[u8], sig: &MlDsa87Signature) -> Result<(), MlDsaError> {
+        ml_dsa_87_verify(self, msg, sig)
+    }
+
+    /// Verify a pure FIPS 204 `ML-DSA-87` signature over `(msg, ctx)` (`ctx.len() <= 255`).
+    pub fn verify_with_context(&self, msg: &[u8], ctx: &[u8], sig: &MlDsa87Signature) -> Result<(), MlDsaError> {
+        ml_dsa_87_verify_with_context(self, msg, ctx, sig)
+    }
+
+    /// Verify an internal FIPS 204 Algorithm 8 signature over pre-formatted `msg`.
+    ///
+    /// Intended for interoperability, ACVP test vectors, and higher-level standardized
+    /// constructions; applications should prefer [`Self::verify`] or [`Self::verify_with_context`].
+    pub fn verify_internal(&self, msg: &[u8], sig: &MlDsa87Signature) -> Result<(), MlDsaError> {
+        ml_dsa_87_verify_internal(self, msg, sig)
+    }
+}
+
+/// FIPS 204 `ML-DSA-87` secret (signing) key (`4896` bytes).
+///
+/// Redacts itself in `Debug` and zeroizes its backing bytes on `Drop`.
+pub struct MlDsa87SecretKey {
+    bytes: [u8; ML_DSA_87_SK_LEN],
+}
+
+impl MlDsa87SecretKey {
+    /// Decode and validate a 4896-byte `ML-DSA-87` secret key, checking `s1`/`s2` 3-bit bounds
+    /// (`<= 2 * eta`), the packed low bits `t0`, and `tr == SHAKE256(pk, 64)`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlDsaError> {
+        let encoded: &[u8; ML_DSA_87_SK_LEN] =
+            bytes.try_into().map_err(|_| MlDsaError::InvalidLength { expected: ML_DSA_87_SK_LEN, got: bytes.len() })?;
+        let mut sk = Self { bytes: [0u8; ML_DSA_87_SK_LEN] };
+        validate_secret_key_into::<K, L, ML_DSA_87_PK_LEN, ML_DSA_87_SK_LEN>(
+            encoded,
+            &mut sk.bytes,
+            POLY_ETA_PACKED_LEN,
+            T0_OFFSET,
+            validate_eta_packed_ct,
+            unpack_eta,
+        )?;
+        Ok(sk)
+    }
+
+    /// Borrow the 4896-byte wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; ML_DSA_87_SK_LEN] {
+        &self.bytes
+    }
+
+    /// Derive the corresponding 2592-byte [`MlDsa87PublicKey`] directly from `(rho, s1, s2)`.
+    #[must_use]
+    pub fn derive_public_key(&self) -> MlDsa87PublicKey {
+        MlDsa87PublicKey {
+            bytes: derive_pk_from_sk_bytes::<K, L, ML_DSA_87_PK_LEN, ML_DSA_87_SK_LEN>(
+                &self.bytes,
+                POLY_ETA_PACKED_LEN,
+                T0_OFFSET,
+                unpack_eta,
+                None,
+            ),
+        }
+    }
+
+    /// Sign `msg` deterministically (`rnd = [0; 32]`) with empty context (`b""`).
+    pub fn sign_deterministic(&self, msg: &[u8]) -> Result<MlDsa87Signature, MlDsaError> {
+        ml_dsa_87_sign_deterministic(self, msg)
+    }
+
+    /// Sign `(msg, ctx)` deterministically (`rnd = [0; 32]`) using pure FIPS 204 `ML-DSA-87`
+    /// (`ctx.len() <= 255`).
+    pub fn sign_deterministic_with_context(&self, msg: &[u8], ctx: &[u8]) -> Result<MlDsa87Signature, MlDsaError> {
+        ml_dsa_87_sign_deterministic_with_context(self, msg, ctx)
+    }
+
+    /// Sign `msg` in hedged mode with caller-supplied 32-byte `rnd` and empty context (`b""`).
+    pub fn sign_hedged(&self, msg: &[u8], rnd: &[u8; ML_DSA_87_RND_LEN]) -> Result<MlDsa87Signature, MlDsaError> {
+        ml_dsa_87_sign_hedged(self, msg, rnd)
+    }
+
+    /// Sign `(msg, ctx)` in hedged mode with caller-supplied 32-byte `rnd` (`ctx.len() <= 255`).
+    pub fn sign_hedged_with_context(
+        &self,
+        msg: &[u8],
+        ctx: &[u8],
+        rnd: &[u8; ML_DSA_87_RND_LEN],
+    ) -> Result<MlDsa87Signature, MlDsaError> {
+        ml_dsa_87_sign_hedged_with_context(self, msg, ctx, rnd)
+    }
+
+    /// Sign pre-formatted `msg` using FIPS 204 Algorithm 7 (`ML-DSA.Sign_internal`).
+    ///
+    /// Intended for interoperability, ACVP test vectors, and higher-level standardized
+    /// constructions; applications should prefer [`Self::sign_deterministic`],
+    /// [`Self::sign_deterministic_with_context`], [`Self::sign_hedged`], or
+    /// [`Self::sign_hedged_with_context`].
+    pub fn sign_internal(&self, msg: &[u8], rnd: &[u8; ML_DSA_87_RND_LEN]) -> Result<MlDsa87Signature, MlDsaError> {
+        ml_dsa_87_sign_internal(self, msg, rnd)
+    }
+}
+
+impl core::fmt::Debug for MlDsa87SecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("MlDsa87SecretKey([REDACTED])")
+    }
+}
+
+impl Drop for MlDsa87SecretKey {
+    fn drop(&mut self) {
+        crate::zeroize_bytes(&mut self.bytes);
+    }
+}
+
+/// FIPS 204 `ML-DSA-87` signature (`4627` bytes).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MlDsa87Signature {
+    bytes: [u8; ML_DSA_87_SIG_LEN],
+}
+
+impl MlDsa87Signature {
+    /// Reject malformed hints and out-of-bound responses before exposing a signature.
+    /// Authenticity still requires verification with the public key and message.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlDsaError> {
+        let bytes =
+            bytes.try_into().map_err(|_| MlDsaError::InvalidLength { expected: ML_DSA_87_SIG_LEN, got: bytes.len() })?;
+        validate_signature_bytes::<K, L, OMEGA, C_TILDE_LEN, ML_DSA_87_SIG_LEN>(&bytes, BETA)?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; ML_DSA_87_SIG_LEN] {
+        &self.bytes
+    }
+}
+
+/// FIPS 204 `ML-DSA-87` key pair.
+pub struct MlDsa87KeyPair {
+    pk: MlDsa87PublicKey,
+    sk: MlDsa87SecretKey,
+}
+
+impl MlDsa87KeyPair {
+    /// Deterministically generate an `ML-DSA-87` key pair from a 32-byte seed `xi`.
+    #[must_use]
+    pub fn generate(seed: &[u8; ML_DSA_87_SEED_LEN]) -> Self {
+        let (pk, sk) = ml_dsa_87_keygen(seed);
+        Self { pk, sk }
+    }
+
+    /// Borrow the 2592-byte public key.
+    #[inline]
+    #[must_use]
+    pub const fn public_key(&self) -> &MlDsa87PublicKey {
+        &self.pk
+    }
+
+    /// Borrow the 4896-byte secret key.
+    #[inline]
+    #[must_use]
+    pub const fn secret_key(&self) -> &MlDsa87SecretKey {
+        &self.sk
+    }
+
+    /// Split into `(MlDsa87PublicKey, MlDsa87SecretKey)`.
+    #[inline]
+    #[must_use]
+    pub fn into_parts(self) -> (MlDsa87PublicKey, MlDsa87SecretKey) {
+        (self.pk, self.sk)
+    }
+}
+
+impl core::fmt::Debug for MlDsa87KeyPair {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MlDsa87KeyPair").field("pk", &self.pk).field("sk", &"[REDACTED]").finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public FIPS 204 ML-DSA-87 entry points
+// ---------------------------------------------------------------------------
+
+/// FIPS 204 Algorithm 6 (`ML-DSA.KeyGen_internal`): deterministically generates an `ML-DSA-87`
+/// `(pk, sk)` key pair from a 32-byte seed `xi`.
+#[must_use]
+pub fn ml_dsa_87_keygen(seed: &[u8; ML_DSA_87_SEED_LEN]) -> (MlDsa87PublicKey, MlDsa87SecretKey) {
+    let mut sk = MlDsa87SecretKey { bytes: [0u8; ML_DSA_87_SK_LEN] };
+    let pk_bytes = keygen_raw::<K, L, ML_DSA_87_PK_LEN, ML_DSA_87_SK_LEN>(
+        seed,
+        POLY_ETA_PACKED_LEN,
+        T0_OFFSET,
+        coeff_from_half_byte,
+        pack_eta,
+        &mut sk.bytes,
+    );
+    (MlDsa87PublicKey { bytes: pk_bytes }, sk)
+}
+
+/// FIPS 204 Algorithm 7 (`ML-DSA.Sign_internal`): sign raw/pre-formatted `msg` with explicit
+/// 32-byte `rnd` (`[0u8; 32]` = deterministic mode; caller entropy = hedged mode).
+///
+/// Intended for interoperability, ACVP test vectors, and higher-level standardized constructions;
+/// applications should prefer the pure domain-separated `ml_dsa_87_sign_*` functions.
+pub fn ml_dsa_87_sign_internal(
+    sk: &MlDsa87SecretKey,
+    msg: &[u8],
+    rnd: &[u8; ML_DSA_87_RND_LEN],
+) -> Result<MlDsa87Signature, MlDsaError> {
+    let bytes = sign_internal_parts::<K, L, TAU, OMEGA, C_TILDE_LEN, W1_PACKED_LEN, ML_DSA_87_SK_LEN, ML_DSA_87_SIG_LEN>(
+        &sk.bytes,
+        &[msg],
+        rnd,
+        BETA,
+        POLY_ETA_PACKED_LEN,
+        T0_OFFSET,
+        unpack_eta,
+    )?;
+    Ok(MlDsa87Signature { bytes })
+}
+
+/// FIPS 204 Algorithm 8 (`ML-DSA.Verify_internal`): verify raw/pre-formatted `msg`.
+///
+/// Intended for interoperability, ACVP test vectors, and higher-level standardized constructions;
+/// applications should prefer [`ml_dsa_87_verify`] or [`ml_dsa_87_verify_with_context`].
+pub fn ml_dsa_87_verify_internal(pk: &MlDsa87PublicKey, msg: &[u8], sig: &MlDsa87Signature) -> Result<(), MlDsaError> {
+    verify_internal_parts::<K, L, TAU, OMEGA, C_TILDE_LEN, W1_PACKED_LEN, ML_DSA_87_PK_LEN, ML_DSA_87_SIG_LEN>(
+        &pk.bytes,
+        &[msg],
+        &sig.bytes,
+        BETA,
+    )
+}
+
+/// FIPS 204 Algorithm 2 (`ML-DSA.Sign`): deterministic pure `ML-DSA-87` signing with empty context.
+pub fn ml_dsa_87_sign_deterministic(sk: &MlDsa87SecretKey, msg: &[u8]) -> Result<MlDsa87Signature, MlDsaError> {
+    ml_dsa_87_sign_hedged_with_context(sk, msg, b"", &DET_RND)
+}
+
+/// FIPS 204 Algorithm 2 (`ML-DSA.Sign`): deterministic pure `ML-DSA-87` signing with explicit
+/// context `ctx` (`ctx.len() <= 255`).
+pub fn ml_dsa_87_sign_deterministic_with_context(
+    sk: &MlDsa87SecretKey,
+    msg: &[u8],
+    ctx: &[u8],
+) -> Result<MlDsa87Signature, MlDsaError> {
+    ml_dsa_87_sign_hedged_with_context(sk, msg, ctx, &DET_RND)
+}
+
+/// FIPS 204 Algorithm 2 (`ML-DSA.Sign`): hedged pure `ML-DSA-87` signing with explicit 32-byte
+/// `rnd` and empty context.
+pub fn ml_dsa_87_sign_hedged(
+    sk: &MlDsa87SecretKey,
+    msg: &[u8],
+    rnd: &[u8; ML_DSA_87_RND_LEN],
+) -> Result<MlDsa87Signature, MlDsaError> {
+    ml_dsa_87_sign_hedged_with_context(sk, msg, b"", rnd)
+}
+
+/// FIPS 204 Algorithm 2 (`ML-DSA.Sign`): hedged pure `ML-DSA-87` signing with context string
+/// `ctx` (`ctx.len() <= 255`) and explicit 32-byte `rnd` (`[0u8; 32]` = deterministic).
+pub fn ml_dsa_87_sign_hedged_with_context(
+    sk: &MlDsa87SecretKey,
+    msg: &[u8],
+    ctx: &[u8],
+    rnd: &[u8; ML_DSA_87_RND_LEN],
+) -> Result<MlDsa87Signature, MlDsaError> {
+    let prefix = pure_context_prefix(ctx)?;
+    let bytes = sign_internal_parts::<K, L, TAU, OMEGA, C_TILDE_LEN, W1_PACKED_LEN, ML_DSA_87_SK_LEN, ML_DSA_87_SIG_LEN>(
+        &sk.bytes,
+        &[&prefix, ctx, msg],
+        rnd,
+        BETA,
+        POLY_ETA_PACKED_LEN,
+        T0_OFFSET,
+        unpack_eta,
+    )?;
+    Ok(MlDsa87Signature { bytes })
+}
+
+/// FIPS 204 Algorithm 3 (`ML-DSA.Verify`): pure `ML-DSA-87` verification with empty context.
+pub fn ml_dsa_87_verify(pk: &MlDsa87PublicKey, msg: &[u8], sig: &MlDsa87Signature) -> Result<(), MlDsaError> {
+    ml_dsa_87_verify_with_context(pk, msg, b"", sig)
+}
+
+/// FIPS 204 Algorithm 3 (`ML-DSA.Verify`): pure `ML-DSA-87` verification with context string
+/// `ctx` (`ctx.len() <= 255`).
+pub fn ml_dsa_87_verify_with_context(
+    pk: &MlDsa87PublicKey,
+    msg: &[u8],
+    ctx: &[u8],
+    sig: &MlDsa87Signature,
+) -> Result<(), MlDsaError> {
+    let prefix = pure_context_prefix(ctx)?;
+    verify_internal_parts::<K, L, TAU, OMEGA, C_TILDE_LEN, W1_PACKED_LEN, ML_DSA_87_PK_LEN, ML_DSA_87_SIG_LEN>(
+        &pk.bytes,
+        &[&prefix, ctx, msg],
+        &sig.bytes,
+        BETA,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::decode_hex;
+    use crate::mldsa::{GAMMA1, N, POLY_Z_PACKED_LEN, Poly, pack_hints, pack_z, unpack_hints};
+    use crate::sha3::sha3_256;
+
+    use super::{
+        BETA, K, ML_DSA_87_PK_LEN, ML_DSA_87_SIG_LEN, ML_DSA_87_SK_LEN, MlDsa87KeyPair, MlDsa87PublicKey,
+        MlDsa87SecretKey, MlDsa87Signature, MlDsaError, OMEGA, POLY_ETA_PACKED_LEN, SIG_HINT_OFFSET, SIG_Z_OFFSET,
+        T0_OFFSET, ml_dsa_87_keygen, ml_dsa_87_sign_deterministic, ml_dsa_87_sign_deterministic_with_context,
+        ml_dsa_87_sign_hedged, ml_dsa_87_sign_hedged_with_context, ml_dsa_87_sign_internal, ml_dsa_87_verify,
+        ml_dsa_87_verify_internal, ml_dsa_87_verify_with_context, pack_eta, unpack_eta, validate_eta_packed_ct,
+    };
+
+    #[test]
+    fn eta2_packing_and_strict_hint_canonicality() {
+        let mut p_eta = Poly::ZERO;
+        for (i, slot) in p_eta.0.iter_mut().enumerate() {
+            let idx = i32::try_from(i).unwrap_or(0);
+            *slot = (idx % 5) - 2;
+        }
+        let mut buf_eta = [0u8; POLY_ETA_PACKED_LEN];
+        let mut out_eta = Poly::ZERO;
+        pack_eta(&p_eta, &mut buf_eta);
+        assert!(validate_eta_packed_ct(&buf_eta).declassify_bool());
+        unpack_eta(&buf_eta, &mut out_eta);
+        assert_eq!(out_eta.0, p_eta.0);
+
+        // Invalid 3-bit values {5, 6, 7} (> 2 * eta = 4) rejected in every bit position 0..8
+        // (including cross-byte positions 2 and 5).
+        for pos in 0usize..8 {
+            for bad_val in 5u32..=7 {
+                let mut bits = u32::from(buf_eta[0]) | (u32::from(buf_eta[1]) << 8) | (u32::from(buf_eta[2]) << 16);
+                let shift = pos * 3;
+                bits = (bits & !(0x07u32 << shift)) | (bad_val << shift);
+                let [b0, b1, b2, _] = bits.to_le_bytes();
+                let mut bad_eta = buf_eta;
+                bad_eta[0] = b0;
+                bad_eta[1] = b1;
+                bad_eta[2] = b2;
+                assert!(
+                    !validate_eta_packed_ct(&bad_eta).declassify_bool(),
+                    "eta value {bad_val} at 3-bit position {pos} must be rejected"
+                );
+            }
+        }
+
+        let mut hints = [[0u8; N]; K];
+        hints[0][5] = 1;
+        hints[0][200] = 1;
+        hints[7][255] = 1;
+        let mut packed = [0u8; OMEGA + K];
+        pack_hints::<K, OMEGA>(&hints, &mut packed);
+        assert_eq!(unpack_hints::<K, OMEGA>(&packed), Some(hints));
+
+        let mut bad_pad = packed;
+        bad_pad[10] = 1;
+        assert_eq!(unpack_hints::<K, OMEGA>(&bad_pad), None);
+
+        let mut bad_order = packed;
+        bad_order[0] = 200;
+        bad_order[1] = 5;
+        assert_eq!(unpack_hints::<K, OMEGA>(&bad_order), None);
+
+        let mut bad_omega = packed;
+        bad_omega[OMEGA + 7] = u8::try_from(OMEGA + 1).unwrap_or(76);
+        assert_eq!(unpack_hints::<K, OMEGA>(&bad_omega), None);
+    }
+
+    #[test]
+    fn signature_import_checks_length_norm_and_canonical_hints() {
+        let mut bytes = [0u8; ML_DSA_87_SIG_LEN];
+        assert!(MlDsa87Signature::from_bytes(&bytes[..ML_DSA_87_SIG_LEN - 1]).is_err());
+        assert!(MlDsa87Signature::from_bytes(&[0; ML_DSA_87_SIG_LEN + 1]).is_err());
+        let response = &mut bytes[SIG_Z_OFFSET..SIG_HINT_OFFSET];
+        for chunk in response.chunks_exact_mut(POLY_Z_PACKED_LEN) {
+            pack_z(&Poly::ZERO, chunk);
+        }
+        assert!(MlDsa87Signature::from_bytes(&bytes).is_ok());
+        for boundary in [GAMMA1 - BETA, BETA - GAMMA1] {
+            let mut bad = bytes;
+            pack_z(&Poly([boundary; N]), &mut bad[SIG_Z_OFFSET..SIG_HINT_OFFSET]);
+            assert_eq!(MlDsa87Signature::from_bytes(&bad), Err(MlDsaError::VerificationFailed));
+        }
+        bytes[SIG_HINT_OFFSET..SIG_HINT_OFFSET + 2].fill(1);
+        bytes[SIG_HINT_OFFSET + OMEGA..].fill(2);
+        assert_eq!(MlDsa87Signature::from_bytes(&bytes), Err(MlDsaError::VerificationFailed));
+    }
+
+    #[test]
+    fn fips204_acvp_mldsa87_keygen_and_deterministic_sign_kat() {
+        // NIST ACVP ML-DSA-keyGen-FIPS204 (ML-DSA-87, tcId 51) seed and expected key digests,
+        // paired with OpenSSL 3.6.5 FIPS 204 ML-DSA-87 deterministic signing oracle digests.
+        let seed = decode_hex::<32>(b"8998d24ac3c5bc14f7a882db264ad148bda19ca0245b5ff3619c23886eaae8e8");
+        let (pk, sk) = ml_dsa_87_keygen(&seed);
+
+        assert_eq!(
+            sha3_256(pk.as_bytes()),
+            decode_hex::<32>(b"f85fd04b0e65c0c21f8e4806e9c95580f28f9f4b8cf97b6a2ed8481dc391226f")
+        );
+        assert_eq!(
+            sha3_256(sk.as_bytes()),
+            decode_hex::<32>(b"68d0d3619c8c91a8aac848cab071bcb102883da23a0af1900a9318646030ed25")
+        );
+        assert_eq!(sk.derive_public_key(), pk);
+
+        let msg = b"FIPS 204 ML-DSA-87 deterministic known-answer test";
+
+        let sig_empty = crate::ok(sk.sign_deterministic(msg), "det sign empty ctx");
+        assert_eq!(
+            sha3_256(sig_empty.as_bytes()),
+            decode_hex::<32>(b"e906ec3539ce5c6e976f4c87d0cf684c0f677fe6fcb40c340e455b61a7e57193")
+        );
+        assert_eq!(pk.verify(msg, &sig_empty), Ok(()));
+
+        let ctx = b"fips204-kat-v1";
+        let sig_ctx = crate::ok(sk.sign_deterministic_with_context(msg, ctx), "det sign with ctx");
+        assert_eq!(
+            sha3_256(sig_ctx.as_bytes()),
+            decode_hex::<32>(b"cab8e2826643c42dce5bfab7ba8054508e68fde166d2092a0ea107e40c342730")
+        );
+        assert_eq!(pk.verify_with_context(msg, ctx, &sig_ctx), Ok(()));
+
+        let sig_internal = crate::ok(sk.sign_internal(msg, &[0u8; 32]), "det internal sign");
+        assert_eq!(
+            sha3_256(sig_internal.as_bytes()),
+            decode_hex::<32>(b"cc517f71464abcabe4d093eea67a63d2b4901f3c7b09ad624164a5cf8c9341a2")
+        );
+        assert_eq!(pk.verify_internal(msg, &sig_internal), Ok(()));
+
+        // OpenSSL 3.6.5 FIPS 204 ML-DSA-87 hedged signing oracle with explicit non-zero rnd.
+        let hedged_rnd = decode_hex::<32>(b"0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
+        let sig_hedged = crate::ok(sk.sign_hedged_with_context(msg, ctx, &hedged_rnd), "hedged ctx sign");
+        assert_eq!(
+            sha3_256(sig_hedged.as_bytes()),
+            decode_hex::<32>(b"20fb630a7892c6269c9a26b8b8433f15ecbd4cd9281bf1edc29e6c55295530ec")
+        );
+        assert_eq!(pk.verify_with_context(msg, ctx, &sig_hedged), Ok(()));
+    }
+
+    #[test]
+    fn mldsa87_round_trip_context_separation_and_tamper_rejection() {
+        assert!(core::mem::needs_drop::<MlDsa87SecretKey>());
+        let seed = [0x5au8; 32];
+        let kp = MlDsa87KeyPair::generate(&seed);
+        assert!(format!("{kp:?}").contains("[REDACTED]"));
+        assert_eq!(format!("{:?}", kp.secret_key()), "MlDsa87SecretKey([REDACTED])");
+        let (pk, sk) = kp.into_parts();
+        assert_eq!(pk.as_bytes().len(), ML_DSA_87_PK_LEN);
+        assert_eq!(sk.as_bytes().len(), ML_DSA_87_SK_LEN);
+        assert_eq!(sk.derive_public_key(), pk);
+
+        let pk_rt = crate::ok(MlDsa87PublicKey::from_bytes(pk.as_bytes()), "pk round-trip");
+        let sk_rt = crate::ok(MlDsa87SecretKey::from_bytes(sk.as_bytes()), "sk round-trip");
+        assert_eq!(pk_rt, pk);
+
+        let msg = b"fips 204 ml-dsa-87 pure and hedged signature test";
+        let sig_det1 = crate::ok(ml_dsa_87_sign_deterministic(&sk_rt, msg), "det 1");
+        let sig_det2 = crate::ok(ml_dsa_87_sign_deterministic(&sk_rt, msg), "det 2");
+        assert_eq!(sig_det1, sig_det2);
+        assert_eq!(sig_det1.as_bytes().len(), ML_DSA_87_SIG_LEN);
+        assert_eq!(ml_dsa_87_verify(&pk_rt, msg, &sig_det1), Ok(()));
+
+        let rnd = [0xa5u8; 32];
+        let sig_hedged = crate::ok(ml_dsa_87_sign_hedged(&sk_rt, msg, &rnd), "hedged");
+        assert_ne!(sig_hedged, sig_det1);
+        assert_eq!(ml_dsa_87_verify(&pk_rt, msg, &sig_hedged), Ok(()));
+
+        // Explicit context separation (max 255 bytes accepted; 256 rejected).
+        let ctx1 = b"domain-context-alpha";
+        let ctx2 = b"domain-context-beta";
+        let sig_ctx = crate::ok(ml_dsa_87_sign_deterministic_with_context(&sk, msg, ctx1), "det ctx");
+        assert_eq!(ml_dsa_87_verify_with_context(&pk, msg, ctx1, &sig_ctx), Ok(()));
+        assert_eq!(ml_dsa_87_verify_with_context(&pk, msg, ctx2, &sig_ctx), Err(MlDsaError::VerificationFailed));
+        assert_eq!(ml_dsa_87_verify(&pk, msg, &sig_ctx), Err(MlDsaError::VerificationFailed));
+
+        let max_ctx = [b'c'; 255];
+        let sig_max_ctx = crate::ok(ml_dsa_87_sign_hedged_with_context(&sk, msg, &max_ctx, &rnd), "max ctx");
+        assert_eq!(ml_dsa_87_verify_with_context(&pk, msg, &max_ctx, &sig_max_ctx), Ok(()));
+
+        let long_ctx = [b'x'; 256];
+        assert_eq!(
+            ml_dsa_87_sign_deterministic_with_context(&sk, msg, &long_ctx),
+            Err(MlDsaError::ContextTooLong { len: 256 })
+        );
+        assert_eq!(
+            ml_dsa_87_sign_hedged_with_context(&sk, msg, &long_ctx, &rnd),
+            Err(MlDsaError::ContextTooLong { len: 256 })
+        );
+        assert_eq!(
+            ml_dsa_87_verify_with_context(&pk, msg, &long_ctx, &sig_ctx),
+            Err(MlDsaError::ContextTooLong { len: 256 })
+        );
+
+        // Internal sign/verify round-trip.
+        let sig_int = crate::ok(ml_dsa_87_sign_internal(&sk, msg, &rnd), "internal sign");
+        assert_eq!(ml_dsa_87_verify_internal(&pk, msg, &sig_int), Ok(()));
+
+        // Single-bit tamper in message rejected.
+        let mut bad_msg = *msg;
+        bad_msg[0] ^= 0x01;
+        assert_eq!(ml_dsa_87_verify_with_context(&pk, &bad_msg, ctx1, &sig_ctx), Err(MlDsaError::VerificationFailed));
+
+        // Single-bit tamper in public key rejected.
+        let mut bad_pk_bytes = *pk.as_bytes();
+        bad_pk_bytes[40] ^= 0x01;
+        let bad_pk = crate::ok(MlDsa87PublicKey::from_bytes(&bad_pk_bytes), "pk len");
+        assert_eq!(ml_dsa_87_verify_with_context(&bad_pk, msg, ctx1, &sig_ctx), Err(MlDsaError::VerificationFailed));
+
+        // Single-bit tamper in signature (c_tilde, z, and hint regions) rejected.
+        for flip_pos in [0usize, 32, 64, 1024, SIG_HINT_OFFSET + OMEGA] {
+            let mut bad_sig_bytes = *sig_ctx.as_bytes();
+            bad_sig_bytes[flip_pos] ^= 0x01;
+            let result = MlDsa87Signature::from_bytes(&bad_sig_bytes)
+                .and_then(|bad_sig| ml_dsa_87_verify_with_context(&pk, msg, ctx1, &bad_sig));
+            assert_eq!(result, Err(MlDsaError::VerificationFailed), "tamper at byte {flip_pos} must fail verification");
+        }
+
+        // Cross-key verification rejected.
+        let kp_other = MlDsa87KeyPair::generate(&[0x5bu8; 32]);
+        assert_eq!(
+            kp_other.public_key().verify_with_context(msg, ctx1, &sig_ctx),
+            Err(MlDsaError::VerificationFailed)
+        );
+
+        // Corrupted secret key eta (3-bit value >= 5), tr, and t0 rejected in from_bytes.
+        let mut bad_eta_sk = *sk.as_bytes();
+        bad_eta_sk[128] = (bad_eta_sk[128] & !0x07) | 5;
+        assert_eq!(MlDsa87SecretKey::from_bytes(&bad_eta_sk).err(), Some(MlDsaError::InvalidSecretKey));
+
+        let mut bad_tr_sk = *sk.as_bytes();
+        bad_tr_sk[64] ^= 0x01;
+        assert_eq!(MlDsa87SecretKey::from_bytes(&bad_tr_sk).err(), Some(MlDsaError::InvalidSecretKey));
+
+        let mut bad_t0_sk = *sk.as_bytes();
+        bad_t0_sk[T0_OFFSET] ^= 0x01;
+        assert_eq!(MlDsa87SecretKey::from_bytes(&bad_t0_sk).err(), Some(MlDsaError::InvalidSecretKey));
+    }
+}

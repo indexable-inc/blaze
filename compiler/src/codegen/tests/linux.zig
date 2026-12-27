@@ -605,3 +605,71 @@ test "Linux images strip the literal symbol prefix and preserve exact names" {
         try testing.expectEqualStrings(want, mem.sliceTo(strs[off..], 0));
     }
 }
+
+test "elf64 debugLayout extracts text bounds and digest for x86_64 and aarch64 executables" {
+    const a = testing.allocator;
+    const code: [32]u8 = @splat(0x90);
+    for (enums.values(elf64.Machine)) |machine| {
+        const bytes = try elf64.emitLinkedElf(a, machine, .{
+            .code = &code,
+            .functions = &.{.{ .name = "entry", .at = 0, .len = code.len }},
+        });
+        defer a.free(bytes);
+        const r = try Reader.init(bytes);
+        const text = (try r.section(".text")).?;
+        const layout = try elf64.debugLayout(bytes);
+        try testing.expectEqual(text.addr, layout.text_addr);
+        try testing.expectEqual(text.offset, layout.text_offset);
+        try testing.expectEqual(text.size, layout.text_size);
+        const layout2 = try elf64.debugLayout(bytes);
+        try testing.expectEqualSlices(u8, &layout.digest, &layout2.digest);
+    }
+    try testing.expectError(error.InvalidElf, elf64.debugLayout("not an elf"));
+
+    // Reject malformed section headers: zero shoff, non-STRTAB shstrtab, NOBITS/non-exec .text, unterminated name.
+    const base = try elf64.emitLinkedElf(a, .x86_64, .{
+        .code = &code,
+        .functions = &.{.{ .name = "entry", .at = 0, .len = code.len }},
+    });
+    defer a.free(base);
+    const shoff = mem.readInt(u64, base[40..48], .little);
+    const shentsize = mem.readInt(u16, base[58..60], .little);
+    const shnum = mem.readInt(u16, base[60..62], .little);
+    const shstrndx = mem.readInt(u16, base[62..64], .little);
+
+    const bad_shoff = try a.dupe(u8, base);
+    defer a.free(bad_shoff);
+    mem.writeInt(u64, bad_shoff[40..48], 0, .little);
+    try testing.expectError(error.InvalidElf, elf64.debugLayout(bad_shoff));
+
+    const bad_strtab = try a.dupe(u8, base);
+    defer a.free(bad_strtab);
+    const str_hdr: usize = @intCast(shoff + @as(u64, shstrndx) * shentsize);
+    mem.writeInt(u32, bad_strtab[str_hdr + 4 ..][0..4], elf.SHT_PROGBITS, .little);
+    try testing.expectError(error.InvalidElf, elf64.debugLayout(bad_strtab));
+
+    const str_off: usize = @intCast(mem.readInt(u64, base[str_hdr + 24 ..][0..8], .little));
+    const str_size: usize = @intCast(mem.readInt(u64, base[str_hdr + 32 ..][0..8], .little));
+    var text_hdr: usize = 0;
+    for (0..shnum) |i| {
+        const off: usize = @intCast(shoff + @as(u64, i) * shentsize);
+        const name_off = mem.readInt(u32, base[off..][0..4], .little);
+        if (mem.eql(u8, mem.sliceTo(base[str_off + name_off .. str_off + str_size], 0), ".text")) text_hdr = off;
+    }
+    try testing.expect(text_hdr != 0);
+
+    const bad_text_type = try a.dupe(u8, base);
+    defer a.free(bad_text_type);
+    mem.writeInt(u32, bad_text_type[text_hdr + 4 ..][0..4], elf.SHT_NOBITS, .little);
+    try testing.expectError(error.InvalidElf, elf64.debugLayout(bad_text_type));
+
+    const bad_text_flags = try a.dupe(u8, base);
+    defer a.free(bad_text_flags);
+    mem.writeInt(u64, bad_text_flags[text_hdr + 8 ..][0..8], elf.SHF_ALLOC, .little);
+    try testing.expectError(error.InvalidElf, elf64.debugLayout(bad_text_flags));
+
+    const bad_str_nul = try a.dupe(u8, base);
+    defer a.free(bad_str_nul);
+    @memset(bad_str_nul[str_off..][0..str_size], 'x');
+    try testing.expectError(error.InvalidElf, elf64.debugLayout(bad_str_nul));
+}

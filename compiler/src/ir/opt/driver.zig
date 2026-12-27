@@ -416,7 +416,9 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             if (self.vectors and
                 !self.changes[i] and
                 !self.short_copy_cand[i] and
-                (@import("loop_lanes.zig").candidate(f) or @import("loop_unroll.zig").candidate(f)))
+                (@import("loop_lanes.zig").candidate(f) or
+                    @import("loop_unroll.zig").candidate(f) or
+                    @import("slp.zig").candidate(f)))
             {
                 self.changes[i] = true;
                 self.settled[i] = true;
@@ -451,7 +453,9 @@ pub fn rounds(allocator: Allocator, module: *Module, opts: OptimizeOptions, pend
             settled[i] = false;
         } else if (opts.vectors and
             !changes[i] and
-            (@import("loop_lanes.zig").candidate(f) or @import("loop_unroll.zig").candidate(f)))
+            (@import("loop_lanes.zig").candidate(f) or
+                @import("loop_unroll.zig").candidate(f) or
+                @import("slp.zig").candidate(f)))
         {
             changes[i] = true;
             settled[i] = true;

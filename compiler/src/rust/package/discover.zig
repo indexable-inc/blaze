@@ -81,6 +81,12 @@ pub fn searched(name: S) bool {
     return name.len == 0 or (name[0] != '.' and !eq(name, "vendor") and !eq(name, "target"));
 }
 
+/// Crate names reserved by the Rust standard library and test harness, never taken by a short project alias.
+pub fn reserved(name: S) bool {
+    for ([_]S{ "std", "core", "alloc", "proc_macro", "test" }) |taken| if (eq(name, taken)) return true;
+    return false;
+}
+
 /// Whether Cargo has a workspace of its own in `base`, which is then another project.
 pub fn workspace(a: A, io: Io, base: S) !bool {
     const bytes = Io.Dir.cwd().readFileAlloc(
