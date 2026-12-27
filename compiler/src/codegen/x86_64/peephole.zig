@@ -644,6 +644,32 @@ fn isPlainRspLoad64(it: *const Inst) bool {
         !it.step.flags_out;
 }
 
+/// True only for 64-bit `add/or/and/sub/xor r64, [rsp + disp]` reading a plain stack slot.
+fn isPlainRspAlu64(it: *const Inst) bool {
+    if (it.kind != .normal or it.ref_idx != NONE or it.len < 4) return false;
+    const rex = it.bytes[0];
+    if (rex != 0x48 and rex != 0x4c) return false;
+    switch (it.bytes[1]) {
+        0x03, 0x0b, 0x23, 0x2b, 0x33 => {},
+        else => return false,
+    }
+    return it.step.kind == .load and
+        it.step.width == 8 and
+        it.step.base == SP and
+        it.step.index == NO and
+        it.step.rd < 16 and
+        it.step.rd != 4 and
+        it.step.rd2 == NO and
+        it.step.c == it.step.rd;
+}
+
+fn writeAluReg64(it: *Inst, op_rr: u8, dst: u4, src: u4) void {
+    const rex: u8 = 0x48 | (@as(u8, src >> 3) << 2) | (dst >> 3);
+    it.bytes[0..3].* = .{ rex, op_rr, 0xc0 | (@as(u8, src & 7) << 3) | (dst & 7) };
+    it.len = 3;
+    it.step = (decode.Decoder{ .code = it.bytes[0..3] }).decode(0).?;
+}
+
 /// Matches `cmp r64, 0` (`48/49 83 f8+r 00` or `48/49 81 f8+r 00*4`) and rewrites to 3-byte `test r64, r64`.
 fn foldCmpZero(it: *Inst) bool {
     if (it.kind != .normal or it.pinned or it.ref_idx != NONE) return false;
@@ -1462,7 +1488,7 @@ fn isMemorySync(it: *const Inst) bool {
     return at + 1 < it.len and it.bytes[at] == 0x0f and it.bytes[at + 1] == 0xae;
 }
 
-/// Multi-slot straight-line `[rsp + disp]` 64-bit store-to-load forwarding across up to 8 slots
+/// Multi-slot straight-line `[rsp + disp]` 64-bit store-to-load and load-to-load forwarding across up to 8 slots
 /// and a 16-instruction window. Any non-plain-RSP store, SP update, fence, call, or branch resets
 /// the table so aliasing stack pointers or synchronization can never observe stale values.
 fn rspStoreForwardPass(
@@ -1486,15 +1512,28 @@ fn rspStoreForwardPass(
             table.record(it.step.disp, @intCast(it.step.a), live_step);
             continue;
         }
-        if (!it.pinned and isPlainRspLoad64(it)) {
+        if (isPlainRspLoad64(it)) {
             const dst: u4 = @intCast(it.step.rd);
-            if (table.lookup(it.step.disp, live_step)) |src| {
-                if (dst == src) {
-                    assert(incoming[i] == 0);
-                    it.dead = true;
+            if (!it.pinned) {
+                if (table.lookup(it.step.disp, live_step)) |src| {
+                    if (dst == src) {
+                        assert(incoming[i] == 0);
+                        it.dead = true;
+                        continue;
+                    }
+                    writeMov64(it, dst, src);
+                    table.killReg(dst);
                     continue;
                 }
-                writeMov64(it, dst, src);
+            }
+            table.killReg(dst);
+            table.record(it.step.disp, dst, live_step);
+            continue;
+        }
+        if (!it.pinned and isPlainRspAlu64(it)) {
+            const dst: u4 = @intCast(it.step.rd);
+            if (table.lookup(it.step.disp, live_step)) |src| {
+                writeAluReg64(it, it.bytes[1] - 2, dst, src);
                 table.killReg(dst);
                 continue;
             }
@@ -2425,8 +2464,7 @@ test "x86 peephole contracts 3-operand VEX-128 scalar FP into FMA3 with liveness
     //    without clobber). (b) Self-add of product: vmulsd xmm0, xmm0, xmm1; vaddsd xmm0, xmm0, xmm0; ret. (c)
     //    Upper-lane provenance mismatch: vmulsd xmm0, xmm1, xmm0; vsubsd xmm0, xmm2, xmm0; ret (upper lane from xmm2).
     //    (d) Upper-lane provenance mismatch: vmulsd xmm2, xmm1, xmm3; vsubsd xmm0, xmm2, xmm0; ret (upper lane from
-    //    xmm1). (e) Partial VEX write `vcvtsi2ss xmm2, xmm2, rax` must NOT kill xmm2. (f) Stack store followed by
-    //    memory-operand `add rbx, [rsp+8]` must NOT forward into `mov rbx, rax`.
+    //    xmm1). (e) Partial VEX write `vcvtsi2ss xmm2, xmm2, rax` must NOT kill xmm2.
     const no_fuse = [_][]const u8{
         &.{ 0xc4, 0xe1, 0x6b, 0x59, 0xc3, 0xc4, 0xe1, 0x7b, 0x58, 0xc4, 0xc3 },
         &.{ 0xc4, 0xe1, 0x7b, 0x59, 0xc1, 0xc4, 0xe1, 0x7b, 0x58, 0xc0, 0xc3 },
@@ -2437,11 +2475,6 @@ test "x86 peephole contracts 3-operand VEX-128 scalar FP into FMA3 with liveness
             0xc4, 0xe1, 0x7b, 0x58, 0xc2, // vaddsd xmm0, xmm0, xmm2
             0xc4, 0xe1, 0xea, 0x2a, 0xd0, // vcvtsi2ss xmm2, xmm2, rax
             0xc4, 0xe1, 0xf9, 0x7e, 0xd0, // vmovq rax, xmm2
-            0xc3,
-        },
-        &.{
-            0x48, 0x89, 0x44, 0x24, 0x08, // mov [rsp+8], rax
-            0x48, 0x03, 0x5c, 0x24, 0x08, // add rbx, [rsp+8]
             0xc3,
         },
         // 2-byte VEX self-add of product must NOT fuse.
@@ -3521,6 +3554,56 @@ test "x86 peephole performs multi-slot RSP store-load forwarding with strict ali
         try far.append(a, 0xc3);
         try optimize(arena.allocator(), a, &far, .{}, .strict, .{});
         try testing.expectEqual(@as(usize, 1), mem.count(u8, far.items, "\x48\x8b\x44\x24\x08"));
+    }
+
+    // 5. Load-to-load forwarding and ALU `[rsp+disp]` forwarding across straight-line sequences.
+    {
+        // Repeated reload of `[rsp+8]` into `r10` (deleted) and `rdi` (forwarded from `r10`) across `rorx`.
+        const load_fwd_in = [_]u8{
+            0x4c, 0x8b, 0x54, 0x24, 0x08, // mov r10, [rsp+8]
+            0xc4, 0xc3, 0x7b, 0xf0, 0xf2, 0x07, // rorx esi, r10d, 7
+            0x4c, 0x8b, 0x54, 0x24, 0x08, // mov r10, [rsp+8] (redundant -> deleted)
+            0xc4, 0xc3, 0x7b, 0xf0, 0xfa, 0x12, // rorx edi, r10d, 18
+            0x48, 0x31, 0xfe, // xor rsi, rdi
+            0x48, 0x8b, 0x7c, 0x24, 0x08, // mov rdi, [rsp+8] (forwarded -> mov rdi, r10)
+            0xc3,
+        };
+        const load_fwd_want = [_]u8{
+            0x4c, 0x8b, 0x54, 0x24, 0x08,
+            0xc4, 0xc3, 0x7b, 0xf0, 0xf2,
+            0x07, 0xc4, 0xc3, 0x7b, 0xf0,
+            0xfa, 0x12, 0x48, 0x31, 0xfe,
+            0x4c, 0x89, 0xd7, // mov rdi, r10
+            0xc3,
+        };
+        var buf: ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(a);
+        try buf.appendSlice(a, &load_fwd_in);
+        try optimize(arena.allocator(), a, &buf, .{ .bmi2 = true }, .strict, .{});
+        try testing.expectEqualSlices(u8, &load_fwd_want, buf.items);
+
+        // Store followed by memory-operand `add`/`or`/`and`/`sub`/`xor r64, [rsp+8]` forwards to 3-byte reg-reg ALU.
+        for ([_]struct { mem_op: u8, reg_op: u8 }{
+            .{ .mem_op = 0x03, .reg_op = 0x01 },
+            .{ .mem_op = 0x0b, .reg_op = 0x09 },
+            .{ .mem_op = 0x23, .reg_op = 0x21 },
+            .{ .mem_op = 0x2b, .reg_op = 0x29 },
+            .{ .mem_op = 0x33, .reg_op = 0x31 },
+        }) |case| {
+            var alu_buf: ArrayListUnmanaged(u8) = .empty;
+            defer alu_buf.deinit(a);
+            try alu_buf.appendSlice(a, &.{
+                0x48, 0x89, 0x44, 0x24, 0x08, // mov [rsp+8], rax
+                0x48, case.mem_op, 0x5c, 0x24, 0x08, // op rbx, [rsp+8]
+                0xc3,
+            });
+            try optimize(arena.allocator(), a, &alu_buf, .{}, .strict, .{});
+            try testing.expectEqualSlices(u8, &.{
+                0x48, 0x89, 0x44, 0x24, 0x08,
+                0x48, case.reg_op, 0xc3, // op rbx, rax
+                0xc3,
+            }, alu_buf.items);
+        }
     }
 }
 

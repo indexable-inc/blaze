@@ -844,7 +844,7 @@ test "x86 native caller saves survive unwinding landing pads and r15 respects sf
         try expect(code.unwind.pads and code.unwind.entries.len == 3);
         const bytes = code.functionBytes(id);
         const decoder = decode.Decoder{ .code = bytes };
-        // Verify at least one caller-saved GPR (rsi=6, rdi=7, r8=8, r9=9) is saved before the call
+        // Verify at least one caller-saved GPR (rcx=1, rdx=2, rsi=6, rdi=7, r8=8, r9=9) is saved before the call
         // and reloaded both on the normal return path (before its ret) and in the landing pad (after that ret).
         var call_pos: u32 = 0;
         var normal_ret_pos: u32 = 0;
@@ -857,7 +857,7 @@ test "x86 native caller saves survive unwinding landing pads and r15 respects sf
             if (step.kind == .call) call_pos = pos;
             if (call_pos != 0 and normal_ret_pos == 0 and step.kind == .ret) normal_ret_pos = pos;
             if (call_pos == 0 and step.kind == .store and step.base == regalloc_check.SP and
-                (step.a == 6 or step.a == 7 or step.a == 8 or step.a == 9))
+                (step.a == 1 or step.a == 2 or step.a == 6 or step.a == 7 or step.a == 8 or step.a == 9))
             {
                 saved_slot = .{ .reg = step.a, .disp = step.disp };
             }
@@ -887,11 +887,11 @@ test "x86 native caller saves survive unwinding landing pads and r15 respects sf
         try sfi_callee.ret(try sfi_callee.sfiLoad64(try sfi_callee.param(0)));
         const callee_id = try m.addFunction(a, try sfi_callee.finish());
 
-        const pts: [10]ssa.IrType = @splat(.u64);
+        const pts: [13]ssa.IrType = @splat(.u64);
         var b = try Builder.init(a, "pressure", &pts, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
-        var vs: [10]ssa.ValueId = undefined;
+        var vs: [13]ssa.ValueId = undefined;
         for (&vs, 0..) |*v, idx| v.* = try b.param(@intCast(idx));
         var sum = switch (case) {
             .leaf_plain => try b.add(vs[0], vs[1]),
@@ -1590,5 +1590,78 @@ test "x86 vshuf_u32x4 and vwindow live JIT execution matches reference semantics
         const self_aux = (ssa.VectorOp.Turn{ .width = 16, .by = 4 }).encode(.vwindow);
         const want_self = ssa.meaning.packet(self_aux, in_x, in_x).?;
         try testing.expectEqualSlices(u8, mem.asBytes(&want_self), out_buf[slot .. slot + 16]);
+    }
+}
+
+test "x86 native allocates rbp, rcx, and rdx when unused by frame pointer, shifts, or div" {
+    const decode = @import("../x86_64/regalloc_decode.zig");
+    const Kind = enum { leaf_full, var_shift, has_div };
+    for (std.enums.values(Kind)) |kind| {
+        var m: ssa.Module = .{};
+        defer m.deinit(a);
+        var b = try Builder.init(a, "gpr12", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const p0 = try b.param(0);
+        const p1 = try b.param(1);
+        const seed = switch (kind) {
+            .leaf_full => try b.binop(.ror32, .u64, p0, try b.constU64(7)),
+            .var_shift => try b.shl(p0, p1),
+            .has_div => try b.udiv(p0, try b.bitOr(p1, try b.constU64(1))),
+        };
+        // Materialize 12 simultaneously-live computed values from 2 params so rbp, rcx, and rdx must
+        // be allocated as real computed destinations rather than mere incoming ABI argument reads.
+        var vs: [12]ssa.ValueId = undefined;
+        for (&vs, 0..) |*v, idx| v.* = try b.add(seed, try b.constU64(@as(u64, idx) * 13 + 3));
+        var acc = seed;
+        for (vs) |v| acc = try b.add(acc, v);
+        for (vs) |v| acc = try b.bitXor(acc, v);
+        try b.ret(acc);
+        const f = try b.finish();
+        try testing.expectEqual(true, decode.canUseRbp(&f));
+        try testing.expectEqual(kind != .var_shift, decode.canUseRcx(&f));
+        try testing.expectEqual(kind != .has_div, decode.canUseRdx(&f));
+        const id = try m.addFunction(a, f);
+
+        inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+            var code = try x.compileModule(a, &m, mode);
+            defer code.deinit(a);
+            const bytes = code.functionBytes(id);
+            const dec = decode.Decoder{ .code = bytes };
+            var written_regs: u16 = 0;
+            var pos: u32 = 0;
+            while (pos < bytes.len) {
+                const s = dec.decode(pos).?;
+                if (s.rd < 16) written_regs |= @as(u16, 1) << @intCast(s.rd);
+                pos = s.next;
+            }
+            // Frameless leaf under 12-value pressure allocates rbp (5), rcx (1), and rdx (2) as destinations.
+            if (kind == .leaf_full) {
+                try expect((written_regs & (@as(u16, 1) << 5)) != 0);
+                try expect((written_regs & (@as(u16, 1) << 1)) != 0);
+                try expect((written_regs & (@as(u16, 1) << 2)) != 0);
+            }
+            if (comptime live_x86) {
+                var jit = try JitArena.load(a, &code);
+                defer jit.deinit();
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const Fn = *const fn (u64, u64) callconv(abi) u64;
+                const run = try jit.getFn(Fn, id);
+                const arg0: u64 = 0x1234_5678;
+                const arg1: u64 = 3;
+                const s_val: u64 = switch (kind) {
+                    .leaf_full => std.math.rotr(u32, @truncate(arg0), 7),
+                    .var_shift => arg0 << @intCast(arg1 & 63),
+                    .has_div => arg0 / (arg1 | 1),
+                };
+                var want = s_val;
+                for (0..12) |idx| want +%= s_val +% (@as(u64, idx) * 13 + 3);
+                for (0..12) |idx| want ^= s_val +% (@as(u64, idx) * 13 + 3);
+                try testing.expectEqual(want, run(arg0, arg1));
+            }
+        }
     }
 }
