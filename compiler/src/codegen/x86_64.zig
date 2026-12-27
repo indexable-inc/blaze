@@ -578,7 +578,14 @@ fn survive(c: *const Lower, m: *const mir.MFunc, values: [2]u32, i: u32, u: u32)
                 if (save.store and save.place.tag == loc.tag and save.place.val == loc.val) return false;
                 if (save.load and loc.tag == .reg and loc.val == save.register) return false;
             }
-            if (m.op(@intCast(g)) == .folded) continue;
+            const gap_op = m.op(@intCast(g));
+            if (gap_op == .folded) continue;
+            if (gap_op == .adds_adc or gap_op == .subs_sbc) {
+                const lo_id: usize = if (inst_ops[g] == .cmp_ult) g + 1 else g;
+                const hi_id: usize = m.get(@intCast(g)).result.id();
+                if (locEq(c.loc[lo_id], loc) or locEq(c.loc[hi_id], loc)) return false;
+                continue;
+            }
             if (c.counts.len != 0 and c.counts[g] == .dead) continue;
             const gap = c.loc[g];
             if (gap.tag == loc.tag and gap.val == loc.val) return false;
@@ -1384,6 +1391,7 @@ fn selectScalar(c: *const Lower) !Selected {
             const u = c.single_user[i];
             if (u <= i or u >= block.inst_end) continue;
             if (c.counts.len != 0 and c.counts[u] != .ordinary) continue;
+            if (m.op(u) == .folded or m.op(u) == .adds_adc or m.op(u) == .subs_sbc) continue;
             if (try tryFoldLoadSext(c, &sel, i, u, block.inst_end)) continue;
             if (condition(inst_ops[i]) != null and
                 inst_ops[u] == .select and

@@ -13,6 +13,7 @@ const debug = std.debug;
 const mem = std.mem;
 const testing = std.testing;
 const lang = std.lang;
+const math = std.math;
 
 test "x86 native module covers every SSA opcode and rebases address patches" {
     var m: ssa.Module = .{};
@@ -414,7 +415,7 @@ test "x86 live SSE2 memchr vector boundaries scalar tail and miss" {
         try testing.expectEqual(@as(u64, i), try arena.call1(scan, @intFromPtr(&bytes)));
         bytes[i] = 0;
     }
-    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), try arena.call1(scan, @intFromPtr(&bytes)));
+    try testing.expectEqual(@as(u64, math.maxInt(u64)), try arena.call1(scan, @intFromPtr(&bytes)));
 }
 
 test "x86 live eight arguments recursive call and fused cmp jcc" {
@@ -1685,7 +1686,7 @@ test "x86 native allocates rbp, rcx, and rdx when unused by frame pointer, shift
                 const arg0: u64 = 0x1234_5678;
                 const arg1: u64 = 3;
                 const s_val: u64 = switch (kind) {
-                    .leaf_full => std.math.rotr(u32, @truncate(arg0), 7),
+                    .leaf_full => math.rotr(u32, @truncate(arg0), 7),
                     .var_shift => arg0 << @intCast(arg1 & 63),
                     .has_div => arg0 / (arg1 | 1),
                 };
@@ -1832,7 +1833,7 @@ test "x86 native allows out-of-bounds stack_alloc accesses in dynamically unreac
     defer regalloc.withheld = prev;
     // Force `saved` into spill slot at offset 32 (right past the 24 + 8 byte stack objects)
     // to verify the out-of-bounds store at +32 neither triggers `frame_overlap` nor clobbers spill state.
-    regalloc.withheld = std.math.maxInt(u32);
+    regalloc.withheld = math.maxInt(u32);
 
     inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
         var code = try x.compileModule(a, &m, mode);
@@ -1847,6 +1848,62 @@ test "x86 native allows out-of-bounds stack_alloc accesses in dynamically unreac
             const Fn = *const fn (u64, u64, u64) callconv(abi) u64;
             const run = try jit.getFn(Fn, id);
             try testing.expectEqual(@as(u64, 10 +% 25 +% (10 +% 25)), run(0, 10, 25));
+        }
+    }
+}
+
+test "x86 instruction folding does not defer an operand across a carry chain writing its register" {
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const id = blk: {
+        var b = try Builder.init(a, "fold_across_carry", &.{ .u64, .u64 }, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x_lo = try b.param(0);
+        const x_hi = try b.param(1);
+        const all_ones = try b.constU64(math.maxInt(u64));
+        // `not_lo` has a single user after the 128-bit borrow chain whose high result reuses
+        // `x_lo`'s register.
+        const not_lo = try b.bitXor(x_lo, all_ones);
+        const not_hi = try b.bitXor(x_hi, all_ones);
+        const one = try b.constU64(1);
+        const zero = try b.constU64(0);
+        const borrow = try b.cmp(.cmp_ult, x_lo, one);
+        const sub_lo = try b.sub(x_lo, one);
+        const sub_hi0 = try b.sub(x_hi, zero);
+        const sub_hi = try b.sub(sub_hi0, borrow);
+        const lo_bits = try b.bitAnd(not_lo, sub_lo);
+        const hi_bits = try b.bitAnd(not_hi, sub_hi);
+        try b.ret(try b.bitXor(lo_bits, hi_bits));
+        break :blk try m.addFunction(a, try b.finish());
+    };
+
+    const bmi_cpu = @import("../../cpu_features.zig").CpuFeatures{ .bmi1 = true, .bmi2 = true };
+    const host_cpu = @import("../../cpu_features.zig").CpuFeatures.native();
+    inline for ([_]x.CodegenMode{ .native, .native_windows }) |mode| {
+        var code = try x.compileModuleFor(a, &m, mode, bmi_cpu);
+        defer code.deinit(a);
+        if (comptime live_x86) {
+            if (host_cpu.bmi1 and host_cpu.bmi2) {
+                var jit = try JitArena.load(a, &code);
+                defer jit.deinit();
+                const abi: lang.CallingConvention = if (mode == .native)
+                    .{ .x86_64_sysv = .{} }
+                else
+                    .{ .x86_64_win = .{} };
+                const run = try jit.getFn(*const fn (u64, u64) callconv(abi) u64, id);
+                for ([_][2]u64{
+                    .{ 0, 0 },
+                    .{ 0, 1 },
+                    .{ 1, 0 },
+                    .{ 0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210 },
+                }) |pair| {
+                    const x128: u128 = @as(u128, pair[0]) | (@as(u128, pair[1]) << 64);
+                    const y128: u128 = (~x128) & (x128 -% 1);
+                    const want: u64 = @as(u64, @truncate(y128)) ^ @as(u64, @truncate(y128 >> 64));
+                    try testing.expectEqual(want, run(pair[0], pair[1]));
+                }
+            }
         }
     }
 }
