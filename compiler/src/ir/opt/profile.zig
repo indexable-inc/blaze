@@ -10,6 +10,7 @@ const fmt = std.fmt;
 pub const max_bytes = 64 << 20;
 
 const mach_prefix = "blaze-macho-v1 ";
+const mach_prefix_v2 = "blaze-macho-v2 ";
 
 /// Relative PCs survive ASLR and symbol stripping. Keep the sampler metadata
 /// on a separate line so the same template also accepts manual counts.
@@ -20,6 +21,31 @@ pub fn machMap(a: A, template: S, uuid: [16]u8, start: u32, size: u64, offsets: 
         try std.math.add(u64, start, size),
     });
     for (offsets) |offset| try text.writer.print(" {x}", .{@as(u64, start) + offset});
+    try text.writer.writeByte('\n');
+    if (text.written().len > max_bytes -| template.len) return error.ProfileTooLarge;
+    try text.writer.writeAll(template);
+    return text.written();
+}
+
+/// Explicit start:len spans for layouts where functions are reordered in `.text`.
+pub fn machMapSpans(
+    a: A,
+    template: S,
+    uuid: [16]u8,
+    start: u32,
+    size: u64,
+    offsets: []const u32,
+    lens: []const u32,
+) !S {
+    std.debug.assert(offsets.len == lens.len);
+    var text: std.Io.Writer.Allocating = .init(a);
+    try text.writer.print(mach_prefix_v2 ++ "{s} {x}", .{
+        fmt.bytesToHex(uuid, .lower),
+        try std.math.add(u64, start, size),
+    });
+    for (offsets, lens) |offset, len| {
+        try text.writer.print(" {x}:{x}", .{ @as(u64, start) + offset, len });
+    }
     try text.writer.writeByte('\n');
     if (text.written().len > max_bytes -| template.len) return error.ProfileTooLarge;
     try text.writer.writeAll(template);
@@ -121,7 +147,7 @@ pub const Program = struct {
     pub fn apply(p: Program, a: A, text: S) !ssa.Module {
         var lines = std.mem.splitScalar(u8, text, '\n');
         const first = lines.first();
-        const key = if (std.mem.startsWith(u8, first, mach_prefix))
+        const key = if (std.mem.startsWith(u8, first, mach_prefix) or std.mem.startsWith(u8, first, mach_prefix_v2))
             lines.next() orelse return error.IncompleteProfile
         else
             first;

@@ -18,6 +18,7 @@ comptime {
     _ = @import("codegen/assembler.zig");
     _ = @import("codegen/carries.zig");
     _ = @import("codegen/executable_memory.zig");
+    _ = @import("codegen/fn_layout.zig");
     _ = @import("codegen/fn_summary.zig");
     _ = @import("codegen/forward.zig");
     _ = @import("codegen/frozen.zig");

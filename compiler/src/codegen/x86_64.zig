@@ -2453,8 +2453,19 @@ pub fn compileStored(
     cpu: CpuFeatures,
     store: ?*@import("native_store.zig").Store,
 ) CodegenError!CompiledModule {
+    return compileStoredWithLayout(a, m, mode, cpu, store, false);
+}
+
+pub fn compileStoredWithLayout(
+    a: Allocator,
+    m: *const ssa.Module,
+    mode: CodegenMode,
+    cpu: CpuFeatures,
+    store: ?*@import("native_store.zig").Store,
+    order_functions: bool,
+) CodegenError!CompiledModule {
     try regalloc_check.signatures(m);
-    return image.compile(a, m, mode, cpu, compileFunction, store);
+    return image.compileWithLayout(a, m, mode, cpu, compileFunction, store, order_functions);
 }
 
 const common = @import("common.zig");

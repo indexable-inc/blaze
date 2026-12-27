@@ -283,7 +283,13 @@ fn emitImage(
     if (compiled.names.len != 0 and compiled.names.len != compiled.fn_byte_offsets.items.len) {
         return error.InvalidSymbol;
     }
-    const names: wire.Names = try .of(wire.alignUp64(fixups_off + fixups_size, 8), compiled.names, starts_of, code_len);
+    const names: wire.Names = try .of(
+        wire.alignUp64(fixups_off + fixups_size, 8),
+        compiled.names,
+        starts_of,
+        compiled.fn_byte_lens.items,
+        code_len,
+    );
     const exports_at = wire.alignUp64(names.end(), 8);
     const exports: []const u8 = switch (kind) {
         .program => &.{},
@@ -561,7 +567,7 @@ fn emitImage(
         w.u32Le(aarch64.enc.ldr64Imm(ep.rd, ep.rd, @intCast((target_vm & 0xFFF) >> 3)));
     }
 
-    names.write(img, compiled.names, compiled.fn_byte_offsets.items, code_off, code_len);
+    names.write(img, compiled.names, compiled.fn_byte_offsets.items, compiled.fn_byte_lens.items, code_off, code_len);
     @memcpy(img[@intCast(exports_at)..][0..exports.len], exports);
     signature.write(&w, text_seg_size, kind == .program);
 
@@ -591,10 +597,17 @@ fn emitImage(
 
     if (capture) |layout| {
         const offsets = compiled.fn_byte_offsets.items;
+        const lens = compiled.fn_byte_lens.items;
         const slots = try allocator.alloc(DeltaLayout.Slot, offsets.len);
         errdefer allocator.free(slots);
+        const has_lens = lens.len == offsets.len;
         for (slots, offsets, 0..) |*slot, start, i| {
-            const end = if (i + 1 < offsets.len) offsets[i + 1] else code_len;
+            const end = if (has_lens)
+                @as(u64, start) + lens[i]
+            else if (i + 1 < offsets.len)
+                offsets[i + 1]
+            else
+                code_len;
             if (start > end or end > code_len or start % 4 != 0) return error.InvalidEntryFn;
             slot.* = .{ .offset = code_off + start, .capacity = end - start };
         }
@@ -648,15 +661,11 @@ pub const FnPatch = struct {
     fn_id: FnId,
     /// Fully relocated little-endian ARM64 instructions.
     code: []const u8,
-
-    fn before(_: void, lhs: FnPatch, rhs: FnPatch) bool {
-        return lhs.fn_id < rhs.fn_id;
-    }
 };
 pub const DeltaStats = struct { dirty_pages: usize };
 
 /// Publish a fresh inode only after every modified page has been signed.
-/// Source-order slots let us coalesce pages with constant scratch per patch.
+/// Physical-offset slot order lets us coalesce pages with constant scratch per patch.
 pub fn patchDeltaExecutable(
     allocator: Allocator,
     io: std.Io,
@@ -665,12 +674,24 @@ pub fn patchDeltaExecutable(
     layout: DeltaLayout,
     patches: []const FnPatch,
 ) !DeltaStats {
+    for (patches) |patch| {
+        if (patch.fn_id >= layout.slots.len) return error.InvalidEntryFn;
+    }
     const sorted = try allocator.dupe(FnPatch, patches);
     defer allocator.free(sorted);
-    mem.sortUnstable(FnPatch, sorted, {}, FnPatch.before);
+    const OrderCtx = struct {
+        slots: []const DeltaLayout.Slot,
+
+        fn lessThan(ctx: @This(), lhs: FnPatch, rhs: FnPatch) bool {
+            const lo = ctx.slots[lhs.fn_id].offset;
+            const ro = ctx.slots[rhs.fn_id].offset;
+            if (lo != ro) return lo < ro;
+            return lhs.fn_id < rhs.fn_id;
+        }
+    };
+    mem.sortUnstable(FnPatch, sorted, OrderCtx{ .slots = layout.slots }, OrderCtx.lessThan);
     var previous_end: usize = wire.CS_PAGE_SIZE;
     for (sorted) |patch| {
-        if (patch.fn_id >= layout.slots.len) return error.InvalidEntryFn;
         const slot = layout.slots[patch.fn_id];
         if (patch.code.len > slot.capacity) return error.SlotOverflow;
         if (patch.code.len == 0 or patch.code.len % 4 != 0) return error.InvalidCode;

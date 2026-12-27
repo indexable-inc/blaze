@@ -1077,16 +1077,31 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
             }
             const bytes = c.asBytes();
             const starts = c.fn_byte_offsets.items;
+            const lens = c.fn_byte_lens.items;
             if (c.names.len != 0 and c.names.len != starts.len) return error.InvalidSymbol;
+            const has_lens = lens.len == starts.len;
+            var monotonic = true;
+            for (1..starts.len) |i| {
+                if (starts[i] < starts[i - 1]) {
+                    monotonic = false;
+                    break;
+                }
+            }
             var functions: ArrayList(Function) = try .initCapacity(scratch, c.names.len);
             for (c.names, 0..) |name, i| {
-                const end = if (i + 1 < starts.len) starts[i + 1] else code_len;
                 // A function that nothing calls keeps its number, but not its code.
-                if (end <= starts[i]) continue;
+                if (has_lens and lens[i] == 0) continue;
+                const len: usize = if (has_lens and !monotonic)
+                    lens[i]
+                else blk: {
+                    const end = if (i + 1 < starts.len) starts[i + 1] else code_len;
+                    break :blk if (end > starts[i]) end - starts[i] else 0;
+                };
+                if (len == 0) continue;
                 functions.appendAssumeCapacity(.{
                     .name = mem.cutPrefix(u8, name, "\x01") orelse name,
                     .at = starts[i],
-                    .len = math.cast(u32, end - starts[i]) orelse return error.ImageTooLarge,
+                    .len = math.cast(u32, len) orelse return error.ImageTooLarge,
                 });
             }
             return emitLinkedElf(a, machine, .{

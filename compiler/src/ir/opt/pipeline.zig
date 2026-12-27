@@ -8,6 +8,7 @@ const cfg = @import("cfg.zig");
 const licm = @import("licm.zig");
 const sroa = @import("sroa.zig");
 const optimizePass = @import("pass.zig").optimizePass;
+const optimizePassWithProfile = @import("pass.zig").optimizePassWithProfile;
 const runs = @import("../passes.zig").runs;
 const Before = @import("honest.zig").Before;
 const Bitset = @import("../../fast/bitset.zig").Bitset;
@@ -79,6 +80,8 @@ pub const To = struct {
     settled: bool = false,
     /// Where the read-only data is that the function points at.
     module: ?*const ssa.Module = null,
+    /// Optional per-callee sample counts for profile-guided basic-block layout.
+    callee_counts: []const u64 = &.{},
 };
 
 pub fn optimize(
@@ -90,13 +93,23 @@ pub fn optimize(
     to: To,
     trace: ?*Trace,
 ) !OptStats {
-    if (level == .dev) return optimizePass(.dev, allocator, func, scratch.allocator(), callees, to.layout, trace);
+    if (level == .dev) return optimizePassWithProfile(
+        .dev,
+        allocator,
+        func,
+        scratch.allocator(),
+        callees,
+        to.callee_counts,
+        to.layout,
+        trace,
+    );
     if (func.insts.len == 0 or func.blocks.items.len == 0) return .{};
     var passes: Passes = .{
         .allocator = allocator,
         .func = func,
         .scratch = scratch,
         .callees = callees,
+        .callee_counts = to.callee_counts,
         .module = to.module,
         .layout = to.layout,
         .vectors = to.vectors,
@@ -210,6 +223,7 @@ const Passes = struct {
     func: *Function,
     scratch: *ssa.jobs.Scratch,
     callees: ssa.CalleeFacts,
+    callee_counts: []const u64 = &.{},
     module: ?*const ssa.Module,
     layout: bool,
     vectors: bool,
@@ -229,12 +243,13 @@ const Passes = struct {
     }
 
     fn scalar(p: *Passes) !void {
-        p.stats.merge(try optimizePass(
+        p.stats.merge(try optimizePassWithProfile(
             .release,
             p.allocator,
             p.func,
             p.scratch.allocator(),
             p.callees,
+            p.callee_counts,
             p.layout,
             p.trace,
         ));

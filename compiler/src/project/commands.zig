@@ -2876,6 +2876,18 @@ pub fn machMap(a: A, template: S, image: *const executable.Image, bytes: S, owne
     const layout = try @import("../codegen/macho.zig").debugLayout(bytes);
     // Private specializations have no source row.
     const offsets = image.aarch64_macos.fn_byte_offsets.items;
+    const lens = image.aarch64_macos.fn_byte_lens.items;
+    if (lens.len == offsets.len) {
+        return samples.machMapSpans(
+            a,
+            template,
+            layout.uuid,
+            layout.text_offset,
+            layout.text_size,
+            offsets[0..owners],
+            lens[0..owners],
+        );
+    }
     const end = if (owners < offsets.len) offsets[owners] else layout.text_size;
     return samples.machMap(a, template, layout.uuid, layout.text_offset, end, offsets[0..owners]);
 }

@@ -457,12 +457,18 @@ pub const Names = struct {
     pub const empty: Names = .{ .at = 0, .count = 0, .text = 0 };
     pub const row = 16;
 
-    pub fn of(at: u64, names: []const []const u8, starts: []const u32, code_len: u64) error{ImageTooLarge}!Names {
+    pub fn of(
+        at: u64,
+        names: []const []const u8,
+        starts: []const u32,
+        lens: []const u32,
+        code_len: u64,
+    ) error{ImageTooLarge}!Names {
         // An offset of zero means that there is no name.
         var text: u64 = 1;
         var count: u32 = 0;
         for (names, 0..) |name, i| {
-            if (hasCode(starts, i, code_len)) {
+            if (hasCode(starts, lens, i, code_len)) {
                 text += if (mem.cutPrefix(u8, name, "\x01")) |lit| lit.len + 1 else name.len + 2;
                 count = math.add(u32, count, 1) catch return error.ImageTooLarge;
             }
@@ -472,7 +478,8 @@ pub const Names = struct {
     }
 
     /// A function that nothing calls keeps its number, but not its code.
-    fn hasCode(starts: []const u32, i: usize, code_len: u64) bool {
+    fn hasCode(starts: []const u32, lens: []const u32, i: usize, code_len: u64) bool {
+        if (lens.len == starts.len) return lens[i] != 0;
         return (if (i + 1 < starts.len) starts[i + 1] else code_len) > starts[i];
     }
 
@@ -489,6 +496,7 @@ pub const Names = struct {
         image: []u8,
         names: []const []const u8,
         starts: []const u32,
+        lens: []const u32,
         code: u64,
         code_len: u64,
     ) void {
@@ -496,7 +504,7 @@ pub const Names = struct {
         var w: Writer = .{ .buf = image, .pos = @intCast(self.at) };
         var text: Writer = .{ .buf = image[@intCast(self.textAt())..][0..self.text], .pos = 1 };
         for (names, starts, 0..) |name, start, i| {
-            if (hasCode(starts, i, code_len)) {
+            if (hasCode(starts, lens, i, code_len)) {
                 w.u32Le(@intCast(text.pos));
                 w.u8Byte(0x0e); // N_SECT: local, in the section
                 w.u8Byte(1); // __text

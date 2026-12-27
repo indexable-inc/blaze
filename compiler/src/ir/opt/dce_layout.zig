@@ -15,6 +15,7 @@ const OptStats = @import("pipeline.zig").OptStats;
 const Added = @import("scalar.zig").Added;
 const ArrayListUnmanaged = std.ArrayListUnmanaged;
 const mem = std.mem;
+const assert = std.debug.assert;
 
 const BlockOrder = struct {
     order: []BlockId = &.{},
@@ -211,10 +212,668 @@ fn computeLoopRpo(
     return count;
 }
 
+const max_ext_tsp_blocks: usize = 2048;
+const max_ext_tsp_edges: usize = 8192;
+const max_split_chain_len: usize = 64;
+const max_neighbor_eval: usize = 64;
+const max_split_points: usize = 16;
+const ext_tsp_fallthrough_weight: u64 = 1024;
+const ext_tsp_forward_weight: u64 = 102;
+const ext_tsp_backward_weight: u64 = 102;
+const ext_tsp_forward_dist: u32 = 1024;
+const ext_tsp_backward_dist: u32 = 640;
+const base_block_freq: u64 = 1024;
+const loop_turn_mult: u64 = 10;
+const max_block_freq: u64 = 1 << 30;
+
+const HotEdge = struct {
+    from: u32,
+    to: u32,
+    weight: u64,
+};
+
+const MergeMode = enum(u1) { concat, split_insert };
+
+const MergeCandidate = struct {
+    gain: i64,
+    dst: u32,
+    src: u32,
+    split_idx: u32,
+    dst_gen: u32,
+    src_gen: u32,
+    head_dst: u32,
+    head_src: u32,
+    mode: MergeMode,
+
+    fn order(_: void, a: MergeCandidate, b: MergeCandidate) std.math.Order {
+        if (a.gain != b.gain) return if (a.gain > b.gain) .lt else .gt;
+        if (a.mode != b.mode) return if (a.mode == .concat) .lt else .gt;
+        const a_fwd = a.head_dst < a.head_src;
+        const b_fwd = b.head_dst < b.head_src;
+        if (a_fwd != b_fwd) return if (a_fwd) .lt else .gt;
+        if (a.head_dst != b.head_dst) return if (a.head_dst < b.head_dst) .lt else .gt;
+        if (a.head_src != b.head_src) return if (a.head_src < b.head_src) .lt else .gt;
+        if (a.split_idx != b.split_idx) return if (a.split_idx < b.split_idx) .lt else .gt;
+        return .eq;
+    }
+};
+
+const ExtTspChain = struct {
+    blocks: ArrayListUnmanaged(u32) = .empty,
+    offsets: ArrayListUnmanaged(u32) = .empty,
+    total_size: u32 = 0,
+    total_freq: u64 = 0,
+    gen: u32 = 0,
+    alive: bool = true,
+};
+
+fn edgeScore(weight: u64, dist: i64) i64 {
+    if (weight == 0) return 0;
+    if (dist == 0) return @intCast(@as(u128, weight) * ext_tsp_fallthrough_weight);
+    if (dist > 0 and dist <= ext_tsp_forward_dist) {
+        const rem: u128 = @intCast(ext_tsp_forward_dist - dist);
+        return @intCast((@as(u128, weight) * ext_tsp_forward_weight * rem) / ext_tsp_forward_dist);
+    }
+    if (dist < 0 and -dist <= ext_tsp_backward_dist) {
+        const rem: u128 = @intCast(ext_tsp_backward_dist + dist);
+        return @intCast((@as(u128, weight) * ext_tsp_backward_weight * rem) / ext_tsp_backward_dist);
+    }
+    return 0;
+}
+
+const BlockSummary = struct {
+    size_bytes: u32,
+    has_call: bool,
+    profile_heat: u64,
+};
+
+fn summarizeBlock(func: *const Function, blk_id: BlockId, callee_counts: []const u64) BlockSummary {
+    const blk = func.blocks.items[blk_id];
+    const ops = func.insts.items(.op);
+    const auxs = func.insts.items(.aux);
+    var inst_count: u32 = 0;
+    var has_call = false;
+    var heat: u64 = 0;
+    for (blk.inst_start..blk.inst_end) |i| {
+        const op = ops[i];
+        switch (op) {
+            .block, .phi, .nop, .param => {},
+            else => inst_count += 1,
+        }
+        if (op == .call or op == .call_indirect) has_call = true;
+        if (op == .call and auxs[i] < callee_counts.len) {
+            heat = @max(heat, callee_counts[auxs[i]]);
+        }
+    }
+    return .{
+        .size_bytes = @max(@as(u32, 4), @min(@as(u32, 4096), inst_count * 4)),
+        .has_call = has_call,
+        .profile_heat = heat,
+    };
+}
+
+fn branchShare(
+    src_blk: BlockId,
+    t_blk: BlockId,
+    f_blk: BlockId,
+    src_h: u32,
+    t_h: u32,
+    f_h: u32,
+    loop_depth: []const u32,
+    has_call: []const bool,
+    profile_heat: []const u64,
+    any_profile: bool,
+) u64 {
+    if (any_profile) {
+        const ht = profile_heat[t_h];
+        const hf = profile_heat[f_h];
+        if (ht != hf and (ht != 0 or hf != 0)) {
+            const wt: u128 = @min(ht, max_block_freq) + 1;
+            const wf: u128 = @min(hf, max_block_freq) + 1;
+            const raw: u64 = @intCast((wt * 1024) / (wt + wf));
+            return @max(@as(u64, 64), @min(@as(u64, 960), raw));
+        }
+    }
+    const d_src = loop_depth[src_blk];
+    const t_stays = loop_depth[t_blk] >= d_src;
+    const f_stays = loop_depth[f_blk] >= d_src;
+    if (t_stays != f_stays) return if (t_stays) 922 else 102;
+    const t_deeper = loop_depth[t_blk] > d_src;
+    const f_deeper = loop_depth[f_blk] > d_src;
+    if (t_deeper != f_deeper) return if (t_deeper) 819 else 205;
+    const t_back = t_h <= src_h;
+    const f_back = f_h <= src_h;
+    if (t_back != f_back) return if (t_back) 819 else 205;
+    const t_calls = has_call[t_h];
+    const f_calls = has_call[f_h];
+    if (t_calls != f_calls) return if (t_calls) 256 else 768;
+    return 512;
+}
+
+const ExtTspGraph = struct {
+    hot_count: usize,
+    sizes: []const u32,
+    freqs: []const u64,
+    edges: []const HotEdge,
+    out_start: []const u32,
+    out_idx: []const u32,
+    in_start: []const u32,
+    in_idx: []const u32,
+};
+
+fn buildExtTspGraph(
+    scratch: Allocator,
+    func: *const Function,
+    hot_rpo: []const BlockId,
+    block_to_hot: []const u32,
+    loop_depth: []const u32,
+    callee_counts: []const u64,
+) Allocator.Error!?ExtTspGraph {
+    const hot_count = hot_rpo.len;
+    assert(hot_count >= 2);
+    assert(hot_rpo[0] == 0);
+    if (hot_count > max_ext_tsp_blocks) return null;
+
+    const any_profile = callee_counts.len != 0;
+    const sizes = try scratch.alloc(u32, hot_count);
+    const has_call = try scratch.alloc(bool, hot_count);
+    const profile_heat = try scratch.alloc(u64, hot_count);
+    for (hot_rpo, 0..) |b, h_idx| {
+        const summary = summarizeBlock(func, b, callee_counts);
+        sizes[h_idx] = summary.size_bytes;
+        has_call[h_idx] = summary.has_call;
+        profile_heat[h_idx] = summary.profile_heat;
+    }
+
+    const freqs = try scratch.alloc(u64, hot_count);
+    const into = try scratch.alloc(u64, hot_count);
+    @memset(into, 0);
+    into[0] = base_block_freq;
+
+    var edges: ArrayListUnmanaged(HotEdge) = .empty;
+    try edges.ensureTotalCapacity(scratch, @min(max_ext_tsp_edges, hot_count * 2));
+
+    for (hot_rpo, 0..) |b, h_idx| {
+        const h: u32 = @intCast(h_idx);
+        var is_header = false;
+        if (loop_depth[b] > 0) {
+            for (func.predsOf(b)) |p| {
+                const ph = block_to_hot[p];
+                if (ph != NONE and ph >= h) {
+                    is_header = true;
+                    break;
+                }
+            }
+        }
+        const here = @max(
+            @as(u64, 1),
+            @min(max_block_freq, into[h_idx] * @as(u64, if (is_header) loop_turn_mult else 1)),
+        );
+        freqs[h_idx] = here;
+        const info = func.blocks.items[b];
+        if (info.inst_end <= info.inst_start) continue;
+        const e = func.terminator(b).edges();
+        const t_h: u32 = if (e[0] < block_to_hot.len) block_to_hot[e[0]] else NONE;
+        const f_h: u32 = if (e[1] < block_to_hot.len) block_to_hot[e[1]] else NONE;
+        if (t_h == NONE and f_h == NONE) continue;
+        if (t_h != NONE and f_h != NONE and t_h != f_h) {
+            const share = branchShare(b, e[0], e[1], h, t_h, f_h, loop_depth, has_call, profile_heat, any_profile);
+            const wt = @max(@as(u64, 1), (here * share) >> 10);
+            const wf = @max(@as(u64, 1), here -| wt);
+            if (t_h > h) into[t_h] = @min(max_block_freq, into[t_h] +| wt);
+            if (f_h > h) into[f_h] = @min(max_block_freq, into[f_h] +| wf);
+            if (t_h != h) {
+                if (edges.items.len >= max_ext_tsp_edges) return null;
+                try edges.append(scratch, .{ .from = h, .to = t_h, .weight = wt });
+            }
+            if (f_h != h) {
+                if (edges.items.len >= max_ext_tsp_edges) return null;
+                try edges.append(scratch, .{ .from = h, .to = f_h, .weight = wf });
+            }
+        } else {
+            const dst = if (t_h != NONE) t_h else f_h;
+            if (dst > h) into[dst] = @min(max_block_freq, into[dst] +| here);
+            if (dst != h) {
+                if (edges.items.len >= max_ext_tsp_edges) return null;
+                try edges.append(scratch, .{ .from = h, .to = dst, .weight = here });
+            }
+        }
+    }
+
+    const out_deg = try scratch.alloc(u32, hot_count);
+    const in_deg = try scratch.alloc(u32, hot_count);
+    @memset(out_deg, 0);
+    @memset(in_deg, 0);
+    for (edges.items) |edge| {
+        out_deg[edge.from] += 1;
+        in_deg[edge.to] += 1;
+    }
+
+    const out_start = try scratch.alloc(u32, hot_count + 1);
+    const in_start = try scratch.alloc(u32, hot_count + 1);
+    out_start[0] = 0;
+    in_start[0] = 0;
+    for (0..hot_count) |i| {
+        out_start[i + 1] = out_start[i] + out_deg[i];
+        in_start[i + 1] = in_start[i] + in_deg[i];
+    }
+    const out_idx = try scratch.alloc(u32, edges.items.len);
+    const in_idx = try scratch.alloc(u32, edges.items.len);
+    @memset(out_deg, 0);
+    @memset(in_deg, 0);
+    for (edges.items, 0..) |edge, ei| {
+        out_idx[out_start[edge.from] + out_deg[edge.from]] = @intCast(ei);
+        out_deg[edge.from] += 1;
+        in_idx[in_start[edge.to] + in_deg[edge.to]] = @intCast(ei);
+        in_deg[edge.to] += 1;
+    }
+
+    return .{
+        .hot_count = hot_count,
+        .sizes = sizes,
+        .freqs = freqs,
+        .edges = edges.items,
+        .out_start = out_start,
+        .out_idx = out_idx,
+        .in_start = in_start,
+        .in_idx = in_idx,
+    };
+}
+
+fn evalConcatGain(
+    g: *const ExtTspGraph,
+    chains: []const ExtTspChain,
+    block_chain: []const u32,
+    block_pos: []const u32,
+    cx: u32,
+    cy: u32,
+) i64 {
+    const x = &chains[cx];
+    const y = &chains[cy];
+    var gain: i64 = 0;
+    if (x.blocks.items.len <= y.blocks.items.len) {
+        for (x.blocks.items, x.offsets.items) |u, u_off| {
+            const u_end: i64 = @as(i64, u_off) + g.sizes[u];
+            for (g.out_idx[g.out_start[u]..g.out_start[u + 1]]) |ei| {
+                const e = g.edges[ei];
+                if (block_chain[e.to] != cy) continue;
+                const v_off: i64 = y.offsets.items[block_pos[e.to]];
+                const dist = (@as(i64, x.total_size) - u_end) + v_off;
+                gain += edgeScore(e.weight, dist);
+            }
+            for (g.in_idx[g.in_start[u]..g.in_start[u + 1]]) |ei| {
+                const e = g.edges[ei];
+                if (block_chain[e.from] != cy) continue;
+                const v_end: i64 = @as(i64, y.offsets.items[block_pos[e.from]]) + g.sizes[e.from];
+                const dist = -((@as(i64, x.total_size) - @as(i64, u_off)) + v_end);
+                gain += edgeScore(e.weight, dist);
+            }
+        }
+    } else {
+        for (y.blocks.items, y.offsets.items) |v, v_off| {
+            const v_end: i64 = @as(i64, v_off) + g.sizes[v];
+            for (g.in_idx[g.in_start[v]..g.in_start[v + 1]]) |ei| {
+                const e = g.edges[ei];
+                if (block_chain[e.from] != cx) continue;
+                const u_end: i64 = @as(i64, x.offsets.items[block_pos[e.from]]) + g.sizes[e.from];
+                const dist = (@as(i64, x.total_size) - u_end) + @as(i64, v_off);
+                gain += edgeScore(e.weight, dist);
+            }
+            for (g.out_idx[g.out_start[v]..g.out_start[v + 1]]) |ei| {
+                const e = g.edges[ei];
+                if (block_chain[e.to] != cx) continue;
+                const u_off: i64 = x.offsets.items[block_pos[e.to]];
+                const dist = -((@as(i64, x.total_size) - u_off) + v_end);
+                gain += edgeScore(e.weight, dist);
+            }
+        }
+    }
+    return gain;
+}
+
+fn evalSplitInsertGain(
+    g: *const ExtTspGraph,
+    chains: []const ExtTspChain,
+    block_chain: []const u32,
+    block_pos: []const u32,
+    cx: u32,
+    cy: u32,
+    split_idx: usize,
+) i64 {
+    const x = &chains[cx];
+    const y = &chains[cy];
+    assert(split_idx >= 1);
+    assert(split_idx < x.blocks.items.len);
+    const split_off: i64 = x.offsets.items[split_idx];
+    const y_size: i64 = y.total_size;
+    var delta: i64 = 0;
+
+    // Cross edges between X and Y in X[0..split] . Y . X[split..].
+    for (y.blocks.items, y.offsets.items) |v, v_off_raw| {
+        const v_off = split_off + @as(i64, v_off_raw);
+        const v_end = v_off + g.sizes[v];
+        for (g.in_idx[g.in_start[v]..g.in_start[v + 1]]) |ei| {
+            const e = g.edges[ei];
+            if (block_chain[e.from] != cx) continue;
+            const pos = block_pos[e.from];
+            const u_off: i64 = x.offsets.items[pos] + (if (pos >= split_idx) y_size else 0);
+            delta += edgeScore(e.weight, v_off - (u_off + g.sizes[e.from]));
+        }
+        for (g.out_idx[g.out_start[v]..g.out_start[v + 1]]) |ei| {
+            const e = g.edges[ei];
+            if (block_chain[e.to] != cx) continue;
+            const pos = block_pos[e.to];
+            const u_off: i64 = x.offsets.items[pos] + (if (pos >= split_idx) y_size else 0);
+            delta += edgeScore(e.weight, u_off - v_end);
+        }
+    }
+
+    // Internal edges of X that cross the split boundary shift by +/- y_size.
+    for (x.blocks.items, x.offsets.items, 0..) |u, u_off_raw, u_pos| {
+        const u_left = u_pos < split_idx;
+        const old_u_end: i64 = @as(i64, u_off_raw) + g.sizes[u];
+        for (g.out_idx[g.out_start[u]..g.out_start[u + 1]]) |ei| {
+            const e = g.edges[ei];
+            if (block_chain[e.to] != cx) continue;
+            const v_pos = block_pos[e.to];
+            const v_left = v_pos < split_idx;
+            if (u_left == v_left) continue;
+            const old_dist: i64 = @as(i64, x.offsets.items[v_pos]) - old_u_end;
+            const new_dist = if (u_left) old_dist + y_size else old_dist - y_size;
+            delta += edgeScore(e.weight, new_dist) - edgeScore(e.weight, old_dist);
+        }
+    }
+    return delta;
+}
+
+fn evalBestMerge(
+    g: *const ExtTspGraph,
+    chains: []const ExtTspChain,
+    block_chain: []const u32,
+    block_pos: []const u32,
+    cx: u32,
+    cy: u32,
+) ?MergeCandidate {
+    const x = &chains[cx];
+    const y = &chains[cy];
+    var best: MergeCandidate = .{
+        .gain = evalConcatGain(g, chains, block_chain, block_pos, cx, cy),
+        .dst = cx,
+        .src = cy,
+        .split_idx = 0,
+        .dst_gen = x.gen,
+        .src_gen = y.gen,
+        .head_dst = x.blocks.items[0],
+        .head_src = y.blocks.items[0],
+        .mode = .concat,
+    };
+
+    if (x.blocks.items.len >= 2 and x.blocks.items.len <= max_split_chain_len) {
+        var splits: [max_split_points]u32 = undefined;
+        var split_len: usize = 0;
+        for (y.blocks.items) |v| {
+            for (g.out_idx[g.out_start[v]..g.out_start[v + 1]]) |ei| {
+                const e = g.edges[ei];
+                if (block_chain[e.to] != cx) continue;
+                const pos = block_pos[e.to];
+                if (pos == 0 or pos >= x.blocks.items.len) continue;
+                if (mem.findScalar(u32, splits[0..split_len], pos) == null and split_len < max_split_points) {
+                    splits[split_len] = pos;
+                    split_len += 1;
+                }
+            }
+            for (g.in_idx[g.in_start[v]..g.in_start[v + 1]]) |ei| {
+                const e = g.edges[ei];
+                if (block_chain[e.from] != cx) continue;
+                const pos = block_pos[e.from] + 1;
+                if (pos == 0 or pos >= x.blocks.items.len) continue;
+                if (mem.findScalar(u32, splits[0..split_len], pos) == null and split_len < max_split_points) {
+                    splits[split_len] = pos;
+                    split_len += 1;
+                }
+            }
+        }
+        mem.sort(u32, splits[0..split_len], {}, std.sort.asc(u32));
+        for (splits[0..split_len]) |split_idx| {
+            const cand: MergeCandidate = .{
+                .gain = evalSplitInsertGain(g, chains, block_chain, block_pos, cx, cy, split_idx),
+                .dst = cx,
+                .src = cy,
+                .split_idx = split_idx,
+                .dst_gen = x.gen,
+                .src_gen = y.gen,
+                .head_dst = x.blocks.items[0],
+                .head_src = y.blocks.items[0],
+                .mode = .split_insert,
+            };
+            if (MergeCandidate.order({}, cand, best) == .lt) best = cand;
+        }
+    }
+    return if (best.gain > 0) best else null;
+}
+
+fn recomputeChainOffsets(
+    g: *const ExtTspGraph,
+    chain: *ExtTspChain,
+    block_chain: []u32,
+    block_pos: []u32,
+    cid: u32,
+) void {
+    var off: u32 = 0;
+    for (chain.blocks.items, chain.offsets.items, 0..) |h, *slot, pos| {
+        slot.* = off;
+        off += g.sizes[h];
+        block_chain[h] = cid;
+        block_pos[h] = @intCast(pos);
+    }
+    chain.total_size = off;
+}
+
+const MergeQueue = std.PriorityQueue(MergeCandidate, void, MergeCandidate.order);
+
+fn applyChainMerge(
+    scratch: Allocator,
+    g: *const ExtTspGraph,
+    chains: []ExtTspChain,
+    block_chain: []u32,
+    block_pos: []u32,
+    cand: MergeCandidate,
+) Allocator.Error!void {
+    const dst = &chains[cand.dst];
+    const src = &chains[cand.src];
+    const new_len = dst.blocks.items.len + src.blocks.items.len;
+    try dst.blocks.ensureTotalCapacity(scratch, new_len);
+    try dst.offsets.resize(scratch, new_len);
+    switch (cand.mode) {
+        .concat => dst.blocks.appendSliceAssumeCapacity(src.blocks.items),
+        .split_insert => {
+            const tail_len = dst.blocks.items.len - cand.split_idx;
+            dst.blocks.items.len = new_len;
+            mem.copyBackwards(
+                u32,
+                dst.blocks.items[cand.split_idx + src.blocks.items.len .. new_len],
+                dst.blocks.items[cand.split_idx .. cand.split_idx + tail_len],
+            );
+            @memcpy(dst.blocks.items[cand.split_idx..][0..src.blocks.items.len], src.blocks.items);
+        },
+    }
+    dst.total_freq = @min(max_block_freq * 64, dst.total_freq +| src.total_freq);
+    dst.gen += 1;
+    src.alive = false;
+    recomputeChainOffsets(g, dst, block_chain, block_pos, cand.dst);
+}
+
+fn enqueueNeighborMerges(
+    scratch: Allocator,
+    g: *const ExtTspGraph,
+    chains: []const ExtTspChain,
+    block_chain: []const u32,
+    block_pos: []const u32,
+    pq: *MergeQueue,
+    cid: u32,
+) Allocator.Error!void {
+    var neighbors: [max_neighbor_eval]u32 = undefined;
+    var nb_len: usize = 0;
+    for (chains[cid].blocks.items) |u| {
+        for (g.out_idx[g.out_start[u]..g.out_start[u + 1]]) |ei| {
+            const nb = block_chain[g.edges[ei].to];
+            if (nb == cid or !chains[nb].alive) continue;
+            if (mem.findScalar(u32, neighbors[0..nb_len], nb) == null) {
+                neighbors[nb_len] = nb;
+                nb_len += 1;
+                if (nb_len == max_neighbor_eval) break;
+            }
+        }
+        if (nb_len == max_neighbor_eval) break;
+        for (g.in_idx[g.in_start[u]..g.in_start[u + 1]]) |ei| {
+            const nb = block_chain[g.edges[ei].from];
+            if (nb == cid or !chains[nb].alive) continue;
+            if (mem.findScalar(u32, neighbors[0..nb_len], nb) == null) {
+                neighbors[nb_len] = nb;
+                nb_len += 1;
+                if (nb_len == max_neighbor_eval) break;
+            }
+        }
+        if (nb_len == max_neighbor_eval) break;
+    }
+    mem.sort(u32, neighbors[0..nb_len], {}, std.sort.asc(u32));
+    const cur_entry = block_chain[0];
+    for (neighbors[0..nb_len]) |nb| {
+        if (nb != cur_entry) {
+            if (evalBestMerge(g, chains, block_chain, block_pos, cid, nb)) |c| try pq.push(scratch, c);
+        }
+        if (cid != cur_entry) {
+            if (evalBestMerge(g, chains, block_chain, block_pos, nb, cid)) |c| try pq.push(scratch, c);
+        }
+    }
+}
+
+fn emitExtTspChains(
+    scratch: Allocator,
+    g: *const ExtTspGraph,
+    chains: []const ExtTspChain,
+    block_chain: []const u32,
+    hot_rpo: []const BlockId,
+    out_order: []BlockId,
+) Allocator.Error!void {
+    const hot_count = hot_rpo.len;
+    assert(out_order.len == hot_count);
+    var remaining: ArrayListUnmanaged(u32) = .empty;
+    try remaining.ensureTotalCapacity(scratch, hot_count);
+    const entry_chain = block_chain[0];
+    for (chains, 0..) |c, cid| {
+        if (c.alive and cid != entry_chain) remaining.appendAssumeCapacity(@intCast(cid));
+    }
+
+    var cursor: usize = 0;
+    for (chains[entry_chain].blocks.items) |h| {
+        out_order[cursor] = hot_rpo[h];
+        cursor += 1;
+    }
+    var last_chain = entry_chain;
+
+    while (remaining.items.len != 0) {
+        var best_idx: usize = 0;
+        var best_edge_w: u64 = 0;
+        for (remaining.items, 0..) |cid, idx| {
+            var edge_w: u64 = 0;
+            for (chains[last_chain].blocks.items) |u| {
+                for (g.out_idx[g.out_start[u]..g.out_start[u + 1]]) |ei| {
+                    const e = g.edges[ei];
+                    if (block_chain[e.to] == cid) edge_w +|= e.weight;
+                }
+            }
+            if (idx == 0) {
+                best_edge_w = edge_w;
+                continue;
+            }
+            const cur_best = remaining.items[best_idx];
+            const better = if (edge_w != best_edge_w)
+                edge_w > best_edge_w
+            else blk: {
+                const a = &chains[cid];
+                const b = &chains[cur_best];
+                const lhs = @as(u128, a.total_freq) * @max(@as(u32, 1), b.total_size);
+                const rhs = @as(u128, b.total_freq) * @max(@as(u32, 1), a.total_size);
+                break :blk if (lhs != rhs) lhs > rhs else a.blocks.items[0] < b.blocks.items[0];
+            };
+            if (better) {
+                best_idx = idx;
+                best_edge_w = edge_w;
+            }
+        }
+        const chosen = remaining.orderedRemove(best_idx);
+        for (chains[chosen].blocks.items) |h| {
+            out_order[cursor] = hot_rpo[h];
+            cursor += 1;
+        }
+        last_chain = chosen;
+    }
+    assert(cursor == hot_count);
+    assert(out_order[0] == 0);
+}
+
+fn orderHotExtTsp(
+    scratch: Allocator,
+    func: *const Function,
+    hot_rpo: []const BlockId,
+    block_to_hot: []const u32,
+    loop_depth: []const u32,
+    callee_counts: []const u64,
+    out_order: []BlockId,
+) Allocator.Error!bool {
+    const hot_count = hot_rpo.len;
+    assert(out_order.len == hot_count);
+    if (hot_count <= 2) return false;
+    const g = (try buildExtTspGraph(scratch, func, hot_rpo, block_to_hot, loop_depth, callee_counts)) orelse
+        return false;
+    if (g.edges.len == 0) return false;
+
+    const chains = try scratch.alloc(ExtTspChain, hot_count);
+    const block_chain = try scratch.alloc(u32, hot_count);
+    const block_pos = try scratch.alloc(u32, hot_count);
+    for (chains, 0..) |*c, i| {
+        const id: u32 = @intCast(i);
+        c.* = .{ .total_size = g.sizes[i], .total_freq = g.freqs[i] };
+        try c.blocks.append(scratch, id);
+        try c.offsets.append(scratch, 0);
+        block_chain[i] = id;
+        block_pos[i] = 0;
+    }
+
+    var pq: MergeQueue = .empty;
+    try pq.ensureTotalCapacity(scratch, @min(g.edges.len * 2, max_ext_tsp_edges * 2));
+    for (g.edges) |e| {
+        if (e.to != 0) {
+            if (evalBestMerge(&g, chains, block_chain, block_pos, e.from, e.to)) |cand| try pq.push(scratch, cand);
+        }
+        if (e.from != 0) {
+            if (evalBestMerge(&g, chains, block_chain, block_pos, e.to, e.from)) |cand| try pq.push(scratch, cand);
+        }
+    }
+
+    const max_queue_pops = max_ext_tsp_edges * 4;
+    var pops: usize = 0;
+    while (pq.pop()) |cand| {
+        pops += 1;
+        if (pops > max_queue_pops) break;
+        const entry_chain = block_chain[0];
+        if (cand.dst == cand.src or cand.src == entry_chain) continue;
+        if (!chains[cand.dst].alive or !chains[cand.src].alive) continue;
+        if (chains[cand.dst].gen != cand.dst_gen or chains[cand.src].gen != cand.src_gen) continue;
+        try applyChainMerge(scratch, &g, chains, block_chain, block_pos, cand);
+        try enqueueNeighborMerges(scratch, &g, chains, block_chain, block_pos, &pq, cand.dst);
+    }
+
+    try emitExtTspChains(scratch, &g, chains, block_chain, hot_rpo, out_order);
+    return true;
+}
+
 fn computeHotColdBlockOrder(
     scratch: Allocator,
     func: *const Function,
     callees: ssa.CalleeFacts,
+    callee_counts: []const u64,
     dom_opt: ?DomInfo,
     sink_returns: bool,
 ) !BlockOrder {
@@ -245,19 +904,46 @@ fn computeHotColdBlockOrder(
         rpo = loop_rpo[0..len];
         nums = loop_nums;
     }
+
+    const hot_rpo = try scratch.alloc(BlockId, rpo.len);
+    const block_to_hot = try scratch.alloc(u32, n);
+    @memset(block_to_hot, NONE);
+    var hot_count: usize = 0;
+    for (rpo) |b| {
+        if (cold.get(b)) continue;
+        block_to_hot[b] = @intCast(hot_count);
+        hot_rpo[hot_count] = b;
+        hot_count += 1;
+    }
+
     var cursor: usize = 0;
-    for ([_]bool{ false, true }) |tail| {
-        for (rpo) |b| {
-            if (cold.get(b) != tail) continue;
-            order[cursor] = b;
-            cursor += 1;
-        }
+    if (hot_count > 2 and
+        try orderHotExtTsp(
+            scratch,
+            func,
+            hot_rpo[0..hot_count],
+            block_to_hot,
+            loop_depth,
+            callee_counts,
+            order[0..hot_count],
+        ))
+    {
+        cursor = hot_count;
+    } else {
+        @memcpy(order[0..hot_count], hot_rpo[0..hot_count]);
+        cursor = hot_count;
+    }
+    for (rpo) |b| {
+        if (!cold.get(b)) continue;
+        order[cursor] = b;
+        cursor += 1;
     }
     for (nums, 0..) |num, b| {
         if (num != NONE) continue;
         order[cursor] = @intCast(b);
         cursor += 1;
     }
+    assert(cursor == n);
     var changed = false;
     for (order, 0..) |b, i| {
         inverse[b] = @intCast(i);
@@ -267,16 +953,35 @@ fn computeHotColdBlockOrder(
 }
 
 pub fn orderHotColdBlocks(allocator: Allocator, func: *Function, callees: ssa.CalleeFacts) !bool {
-    return orderBlocks(allocator, func, callees, false);
+    return orderBlocksWithProfile(allocator, func, callees, &.{}, false);
+}
+
+pub fn orderHotColdBlocksWithProfile(
+    allocator: Allocator,
+    func: *Function,
+    callees: ssa.CalleeFacts,
+    callee_counts: []const u64,
+) !bool {
+    return orderBlocksWithProfile(allocator, func, callees, callee_counts, false);
 }
 
 /// In a state cycle a return executes at most once per activation.
 /// Keep paths that can take another transition together in RPO.
 pub fn orderBlocks(allocator: Allocator, func: *Function, callees: ssa.CalleeFacts, sink_returns: bool) !bool {
+    return orderBlocksWithProfile(allocator, func, callees, &.{}, sink_returns);
+}
+
+pub fn orderBlocksWithProfile(
+    allocator: Allocator,
+    func: *Function,
+    callees: ssa.CalleeFacts,
+    callee_counts: []const u64,
+    sink_returns: bool,
+) !bool {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const layout = try computeHotColdBlockOrder(scratch, func, callees, null, sink_returns);
+    const layout = try computeHotColdBlockOrder(scratch, func, callees, callee_counts, null, sink_returns);
     if (layout.order.len == 0) return false;
     const canonical = try scratch.alloc(ValueId, func.insts.len);
     const live = try Bitset.init(scratch, func.insts.len);
@@ -354,6 +1059,7 @@ pub fn compactAndDce(
     canonical: []const ValueId,
     has_stack_alloc: bool,
     callees: ssa.CalleeFacts,
+    callee_counts: []const u64,
     dom_opt: ?DomInfo,
     hot_cold_layout: bool,
     stats: *OptStats,
@@ -479,7 +1185,7 @@ pub fn compactAndDce(
     }
 
     const layout: BlockOrder = if (hot_cold_layout)
-        try computeHotColdBlockOrder(scratch, func, callees, dom_opt, false)
+        try computeHotColdBlockOrder(scratch, func, callees, callee_counts, dom_opt, false)
     else
         .{};
     if (layout.order.len != 0) stats.blocks_reordered += 1;
@@ -872,4 +1578,128 @@ test "layout sinks noreturn callee blocks and keeps checked loop hot blocks cont
     try t.expectEqual(ssa.Op.ret, f.terminator(4).op);
     try t.expect(callsRareCallee(&f, 5, &facts));
     try t.expect(!try orderHotColdBlocks(a, &f, &facts));
+}
+
+test "ext-tsp orders hot loop fallthrough chain before slower call arm and cold tail" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = try ssa.SsaBuilder.init(a, "loop_hot_chain", &.{ .u64, .u64 }, .u64);
+    defer b.deinit();
+    const entry = try b.createBlock();
+    const head = try b.createBlock();
+    const call_arm = try b.createBlock();
+    const fast_arm = try b.createBlock();
+    const latch = try b.createBlock();
+    const exit = try b.createBlock();
+    const trap_blk = try b.createBlock();
+    b.switchToBlock(entry);
+    const n = try b.param(0);
+    const k = try b.param(1);
+    try b.writeVar(0, entry, try b.constU64(0));
+    try b.branch(try b.cmp(.cmp_eq, n, try b.constU64(0)), trap_blk, head);
+    b.switchToBlock(head);
+    const i = try b.readVar(0, head);
+    // Deliberately put the slower call-containing arm on rhs (true) and the hot call-free arm on aux (false).
+    try b.branch(try b.cmp(.cmp_eq, i, k), call_arm, fast_arm);
+    b.switchToBlock(call_arm);
+    const r0 = try b.call(0, .u64, &.{i});
+    try b.writeVar(1, call_arm, r0);
+    try b.jump(latch);
+    b.switchToBlock(fast_arm);
+    try b.writeVar(1, fast_arm, try b.add(i, try b.constU64(1)));
+    try b.jump(latch);
+    b.switchToBlock(latch);
+    const next = try b.readVar(1, latch);
+    try b.writeVar(0, latch, next);
+    try b.branch(try b.cmp(.cmp_ult, next, n), head, exit);
+    b.switchToBlock(exit);
+    try b.ret(next);
+    b.switchToBlock(trap_blk);
+    try b.trap();
+    var f = try b.finish();
+    defer f.deinit(a);
+
+    try t.expect(try orderHotColdBlocks(a, &f, &.{}));
+    try ssa.validateFunc(a, &f, null);
+    // Ext-TSP chains all 4 loop blocks (`fast_arm -> latch -> head -> call_arm`) into 3 consecutive
+    // fallthrough edges (1 taken branch/iter on both arms), with `trap` strictly at the tail.
+    const head_new = f.terminator(0).aux;
+    const fast_new = f.terminator(head_new).aux;
+    const call_new = f.terminator(head_new).rhs;
+    const latch_new = f.terminator(fast_new).aux;
+    try t.expectEqual(fast_new + 1, latch_new);
+    try t.expectEqual(latch_new + 1, head_new);
+    try t.expectEqual(head_new + 1, call_new);
+    // Cold trap block must be at the tail (block 6).
+    try t.expectEqual(ssa.Op.trap, f.terminator(6).op);
+    try t.expect(!try orderHotColdBlocks(a, &f, &.{}));
+}
+
+test "ext-tsp respects PGO callee profile counts when choosing fallthrough arm" {
+    const t = std.testing;
+    const a = t.allocator;
+    for ([_]bool{ false, true }) |second_hotter| {
+        var b = try ssa.SsaBuilder.init(a, "pgo_branch", &.{.u64}, .u64);
+        defer b.deinit();
+        const entry = try b.createBlock();
+        const arm_a = try b.createBlock();
+        const arm_b = try b.createBlock();
+        const join = try b.createBlock();
+        b.switchToBlock(entry);
+        const x = try b.param(0);
+        try b.branch(x, arm_a, arm_b);
+        b.switchToBlock(arm_a);
+        try b.writeVar(0, arm_a, try b.call(0, .u64, &.{x}));
+        try b.jump(join);
+        b.switchToBlock(arm_b);
+        try b.writeVar(0, arm_b, try b.call(1, .u64, &.{x}));
+        try b.jump(join);
+        b.switchToBlock(join);
+        try b.ret(try b.readVar(0, join));
+        var f = try b.finish();
+        defer f.deinit(a);
+
+        const counts = if (second_hotter) [_]u64{ 5, 5000 } else [_]u64{ 5000, 5 };
+        _ = try orderHotColdBlocksWithProfile(a, &f, &.{}, &counts);
+        try ssa.validateFunc(a, &f, null);
+        // The hotter callee's arm must become block 1 (fallthrough after entry) and fall through into join (block 2).
+        const expected_callee: u32 = if (second_hotter) 1 else 0;
+        const hot_call = f.insts.get(f.bodyOf(1));
+        try t.expectEqual(ssa.Op.call, hot_call.op);
+        try t.expectEqual(expected_callee, hot_call.aux);
+        try t.expectEqual(@as(BlockId, 2), f.terminator(1).aux);
+        try t.expectEqual(ssa.Op.ret, f.terminator(2).op);
+        try t.expect(!try orderHotColdBlocksWithProfile(a, &f, &.{}, &counts));
+    }
+}
+
+test "ext-tsp large-CFG cap falls back cleanly while preserving entry and cold tail" {
+    const t = std.testing;
+    const a = t.allocator;
+    const n_hot = max_ext_tsp_blocks + 8;
+    var b = try ssa.SsaBuilder.init(a, "large_cfg", &.{.u64}, .u64);
+    defer b.deinit();
+    const blks = try a.alloc(BlockId, n_hot + 1);
+    defer a.free(blks);
+    for (blks) |*slot| slot.* = try b.createBlock();
+    const trap_id = blks[1];
+    b.switchToBlock(blks[0]);
+    const x = try b.param(0);
+    try b.branch(x, trap_id, blks[2]);
+    b.switchToBlock(trap_id);
+    try b.trap();
+    for (2..n_hot) |idx| {
+        b.switchToBlock(blks[idx]);
+        try b.jump(blks[idx + 1]);
+    }
+    b.switchToBlock(blks[n_hot]);
+    try b.ret(x);
+    var f = try b.finish();
+    defer f.deinit(a);
+
+    try t.expect(try orderHotColdBlocks(a, &f, &.{}));
+    try ssa.validateFunc(a, &f, null);
+    try t.expectEqual(ssa.Op.branch, f.terminator(0).op);
+    try t.expectEqual(ssa.Op.trap, f.terminator(@intCast(n_hot)).op);
+    try t.expect(!try orderHotColdBlocks(a, &f, &.{}));
 }
