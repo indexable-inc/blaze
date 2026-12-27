@@ -144,11 +144,35 @@ fn generate(
         c.hits.* = saved_store.?.pack.hits;
     };
     const x86 = @import("x86_64.zig");
+    const order_functions = goal == .speed;
     const image: Image = switch (target) {
-        .aarch64_macos => .{ .aarch64_macos = try arm.compileStored(a, &module, .native, cpu, store) },
-        .aarch64_linux => .{ .aarch64_linux = try arm.compileStored(a, &module, .linux, cpu, store) },
-        .x86_64_linux => .{ .x86_64_linux = try x86.compileStored(a, &module, .native, cpu, store) },
-        .x86_64_windows => .{ .x86_64_windows = try x86.compileStored(a, &module, .native_windows, cpu, store) },
+        .aarch64_macos => .{ .aarch64_macos = try arm.compileStoredWithLayout(
+            a,
+            &module,
+            .native,
+            cpu,
+            store,
+            order_functions,
+        ) },
+        .aarch64_linux => .{ .aarch64_linux = try arm.compileStoredWithLayout(
+            a,
+            &module,
+            .linux,
+            cpu,
+            store,
+            order_functions,
+        ) },
+        .x86_64_linux => .{ .x86_64_linux = try x86.compileStoredWithLayout(
+            a,
+            &module,
+            .native,
+            cpu,
+            store,
+            order_functions,
+        ) },
+        .x86_64_windows => .{
+            .x86_64_windows = try x86.compileStoredWithLayout(a, &module, .native_windows, cpu, store, order_functions),
+        },
         .wasm32 => .{ .wasm32 = try @import("wasm.zig").compileModule(a, &module) },
     };
     if (ex) |log| {
@@ -529,6 +553,67 @@ test "rust.mono reuse optimized callers across private edits but track callee he
             };
             try t.expectEqual(hits, session.hits);
         }
+    }
+}
+
+test "rust.mono parallel optimizer cache tracks callee profile count changes without races" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const digest = ssa.digest;
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var session: Session = .{
+        .home = home,
+        .io = t.io,
+        .target = "x86_64_linux",
+        .cpu = .{},
+        .options = .{ .name = "pgo_cache", .goal = .speed },
+    };
+    const counts = [_][2]u64{ .{ 5000, 5 }, .{ 5000, 5 }, .{ 5, 5000 }, .{ 5, 5000 } };
+    const expected_hits = [_]usize{ 0, 50, 0, 50 };
+    for (counts, expected_hits) |pair, want_hits| {
+        var m: ssa.Module = .{};
+        for (0..2) |k| {
+            var leaf = try ssa.SsaBuilder.init(a, "leaf", &.{.u64}, .u64);
+            defer leaf.deinit();
+            leaf.switchToBlock(try leaf.createBlock());
+            try leaf.ret(try leaf.add(try leaf.param(0), try leaf.constU64(k + 1)));
+            var f = try leaf.finish();
+            f.attrs.inlining = .never;
+            f.profile_count = pair[k];
+            _ = try m.addFunction(a, f);
+        }
+        for (0..24) |i| {
+            var b = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            const arm_a = try b.createBlock();
+            const arm_b = try b.createBlock();
+            const join = try b.createBlock();
+            b.switchToBlock(entry);
+            const x = try b.param(0);
+            try b.branch(x, arm_a, arm_b);
+            b.switchToBlock(arm_a);
+            try b.writeVar(0, arm_a, try b.call(0, .u64, &.{x}));
+            try b.jump(join);
+            b.switchToBlock(arm_b);
+            try b.writeVar(0, arm_b, try b.call(1, .u64, &.{x}));
+            try b.jump(join);
+            b.switchToBlock(join);
+            try b.ret(try b.add(try b.readVar(0, join), try b.constU64(i)));
+            _ = try m.addFunction(a, try b.finish());
+        }
+        session.hits = 0;
+        const actual = try optimizeCached(a, t.allocator, &m, .speed, executable.host_vectors, &session);
+        const expected = try optimized(a, t.allocator, &m, .speed);
+        try t.expectEqual(expected.functions.items.len, actual.functions.items.len);
+        for (expected.functions.items, actual.functions.items) |*x, *y| {
+            try t.expectEqual(digest.of(x), digest.of(y));
+        }
+        try t.expectEqual(want_hits, session.hits);
     }
 }
 

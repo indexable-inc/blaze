@@ -23,7 +23,14 @@ pub const Kept = struct {
     context: *anyopaque,
     calls: *const struct {
         /// Before the workers of a round start.
-        open: *const fn (*anyopaque, round: usize, *const Module, ssa.CalleeFacts, layout: bool) anyerror!void,
+        open: *const fn (
+            *anyopaque,
+            round: usize,
+            *const Module,
+            ssa.CalleeFacts,
+            []const u64,
+            layout: bool,
+        ) anyerror!void,
         /// From any worker, once for each function. True if `f` now is the result.
         take: *const fn (*anyopaque, Allocator, function: usize, f: *Function) anyerror!bool,
         /// After the last worker, unless one failed.
@@ -68,6 +75,7 @@ fn each(
     const Batch = struct {
         module: *Module,
         callees: ssa.CalleeFacts,
+        callee_counts: []const u64,
         output: ssa.jobs.Output,
         stats: []OptStats,
         failed: ssa.jobs.First(anyerror),
@@ -98,6 +106,7 @@ fn each(
                     .vectors = self.round.vectors,
                     .settled = if (self.round.settled) |s| s[i] else false,
                     .module = self.module,
+                    .callee_counts = self.callee_counts,
                 },
                 trace,
             ));
@@ -126,10 +135,25 @@ fn each(
         &.{}
     else
         try @import("effects.zig").infer(arena.allocator(), module);
-    if (round.kept) |kept| try kept.calls.open(kept.context, round.round, module, callees, round.layout);
+    var any_profile = false;
+    if (goal != .compact) {
+        for (module.functions.items) |*f| {
+            if (f.profile_count != 0) {
+                any_profile = true;
+                break;
+            }
+        }
+    }
+    const callee_counts: []const u64 = if (any_profile) blk: {
+        const counts = try arena.allocator().alloc(u64, module.functions.items.len);
+        for (module.functions.items, counts) |*f, *slot| slot.* = f.profile_count;
+        break :blk counts;
+    } else &.{};
+    if (round.kept) |kept| try kept.calls.open(kept.context, round.round, module, callees, callee_counts, round.layout);
     var batch: Batch = .{
         .module = module,
         .callees = callees,
+        .callee_counts = callee_counts,
         .output = .{ .child = allocator },
         .stats = stats,
         .failed = try .init(arena.allocator(), workers),

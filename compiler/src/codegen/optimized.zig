@@ -31,13 +31,21 @@ pub const Session = struct {
         return @ptrCast(@alignCast(context));
     }
 
-    fn open(context: *anyopaque, index: usize, m: *const ssa.Module, callees: ssa.CalleeFacts, layout: bool) !void {
+    fn open(
+        context: *anyopaque,
+        index: usize,
+        m: *const ssa.Module,
+        callees: ssa.CalleeFacts,
+        callee_counts: []const u64,
+        layout: bool,
+    ) !void {
         const s = of(context);
         std.debug.assert(s.round == null);
         s.round = .{
             .arena = .init(std.heap.smp_allocator),
             .store = undefined,
             .callees = callees,
+            .callee_counts = callee_counts,
             .layout = layout,
             .module = m,
         };
@@ -62,6 +70,7 @@ const Round = struct {
     arena: std.heap.ArenaAllocator,
     store: pack.Store,
     callees: ssa.CalleeFacts,
+    callee_counts: []const u64,
     layout: bool,
     module: *const ssa.Module,
 
@@ -80,6 +89,8 @@ const Round = struct {
                 if (op != .call) continue;
                 if (id >= c.callees.len) return false;
                 digest.add(&h, c.callees[id]);
+                const count: u64 = if (id < c.callee_counts.len) c.callee_counts[id] else 0;
+                digest.add(&h, count);
             }
         }
         var reader = c.store.lookup(i, h.finalResult()) orelse return false;

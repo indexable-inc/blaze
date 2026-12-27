@@ -72,5 +72,6 @@ pub const testing = if (@import("builtin").is_test) struct {
     pub const loop_lanes = @import("opt/loop_lanes.zig");
     pub const random_loops = @import("opt/tests/loop_lanes.zig");
     pub const inlineSmallFunctions = @import("opt/inliner.zig").inlineSmallFunctions;
+    pub const orderHotColdBlocks = @import("opt/dce_layout.zig").orderHotColdBlocks;
     pub const valId = @import("opt/poly_dedup.zig").valId;
 } else struct {};

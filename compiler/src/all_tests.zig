@@ -142,6 +142,7 @@ comptime {
     _ = @import("project/replay.zig");
     _ = @import("project/report.zig");
     _ = @import("project/rows.zig");
+    _ = @import("project/sample_report.zig");
     _ = @import("project/scripts.zig");
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");

@@ -216,7 +216,9 @@ pub const Heat = struct {
                 if (layout.offsets[mid] <= pc) lo = mid + 1 else hi = mid;
             }
             if (lo == 0) continue;
-            h.keys[h.next] = layout.keys[lo - 1];
+            const key = layout.keys[lo - 1];
+            if (key == 0) continue;
+            h.keys[h.next] = key;
             h.next = (h.next + 1) % h.keys.len;
             h.len = @min(h.len + 1, h.keys.len);
         }
@@ -351,11 +353,28 @@ pub fn build(
     defer image.deinit(a);
     const code = &image.aarch64_macos;
     const offsets = code.fn_byte_offsets.items;
+    const Entry = struct { offset: u32, key: u64, id: usize };
+    const entries = try a.alloc(Entry, offsets.len);
+    for (offsets, 0..) |off, i| {
+        entries[i] = .{ .offset = off, .key = if (i < keys.len) keys[i] else 0, .id = i };
+    }
+    mem.sort(Entry, entries, {}, struct {
+        fn lessThan(_: void, l: Entry, r: Entry) bool {
+            if (l.offset != r.offset) return l.offset < r.offset;
+            return l.id < r.id;
+        }
+    }.lessThan);
+    const sorted_offsets = try feedback.a.alloc(u32, entries.len);
+    const sorted_keys = try feedback.a.alloc(u64, entries.len);
+    for (entries, sorted_offsets, sorted_keys) |e, *off, *key| {
+        off.* = e.offset;
+        key.* = e.key;
+    }
     feedback.layout = .{
         .entry = offsets[out.entry],
-        .end = if (keys.len < offsets.len) offsets[keys.len] else @as(u64, code.code_words) * 4,
-        .offsets = try feedback.a.dupe(u32, offsets[0..keys.len]),
-        .keys = keys,
+        .end = @as(u64, code.code_words) * 4,
+        .offsets = sorted_offsets,
+        .keys = sorted_keys,
     };
     try executable.writeCell(&image, a, io, path, out.entry);
     return &.{};
