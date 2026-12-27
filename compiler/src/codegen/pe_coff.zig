@@ -242,13 +242,14 @@ pub const Import = struct {
     }
 
     pub fn of(import: ssa.Import) !Import {
+        const name = import.symbol();
         if (import.library) |wanted| {
             // It becomes a string that ends at a zero, and its length is a `u32`.
             if (wanted.len > 260 or mem.findScalar(u8, wanted, 0) != null) return error.InvalidSymbol;
-            return .{ .library = wanted, .name = import.name };
+            return .{ .library = wanted, .name = name };
         }
-        if (own.get(import.name)) |name| return .{ .library = libraries[1], .name = name };
-        return .{ .library = libraries[@intFromBool(!std.ascii.isUpper(import.name[0]))], .name = import.name };
+        if (own.get(name)) |mapped| return .{ .library = libraries[1], .name = mapped };
+        return .{ .library = libraries[@intFromBool(!std.ascii.isUpper(name[0]))], .name = name };
     }
 };
 

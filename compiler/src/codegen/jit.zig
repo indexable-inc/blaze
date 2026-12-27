@@ -292,11 +292,16 @@ pub const JitArena = struct {
         const is_darwin = comptime builtin.os.tag.isDarwin();
         const rtld_default: ?*anyopaque = if (is_darwin) @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))) else null;
         const import = ssa.Import.parse(sym) catch return error.UnresolvedExternSymbol;
-        var name = import.name;
-        if (name.len != 0 and name[0] == 1) {
-            name = name[1..];
-            if (is_darwin and std.mem.startsWith(u8, name, "_")) name = name[1..];
-        }
+        const name = if (import.literal()) |lit|
+            if (is_darwin)
+                if (lit.len > 1 and lit[0] == '_')
+                    lit[1..]
+                else
+                    return if (import.weak) 0 else error.UnresolvedExternSymbol
+            else
+                lit
+        else
+            import.name;
         if (name.len == 0 or std.mem.findScalar(u8, name, 0) != null) return error.UnresolvedExternSymbol;
         // `dlopen` would search for it.
         if (is_darwin and !import.found()) return error.UnresolvedExternSymbol;
@@ -825,6 +830,13 @@ pub const Lazy = struct {
         @atomicStore(usize, &slot.target, @intFromPtr(dest.ptr), .release);
     }
 };
+
+test "JIT lookup handles literal weak and unresolved symbols" {
+    const t = std.testing;
+    try t.expectEqual(0, try JitArena.lookup(t.allocator, "\x01_?"));
+    try t.expectEqual(0, try JitArena.lookup(t.allocator, "\x01blaze_no_such_symbol?"));
+    try t.expectError(error.UnresolvedExternSymbol, JitArena.lookup(t.allocator, "\x01blaze_no_such_symbol"));
+}
 
 test {
     _ = @import("x86_64/jit_data_test.zig");

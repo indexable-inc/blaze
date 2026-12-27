@@ -518,15 +518,14 @@ fn emitImage(
         defer allocator.free(words);
         for (syms, imports.ordinals, words) |sym, ordinal, *word| {
             const import = try ssa.Import.parse(sym);
-            const name = import.name;
             word.* = (@as(u32, @intCast(pool.pos)) << 9) | @as(u32, @intFromBool(import.weak)) << 8 | ordinal;
             w.u32Le(word.*);
             if (distant != 0) w.u32Le(0);
-            if (mem.startsWith(u8, name, "\x01")) {
-                pool.bytes(name[1..]);
+            if (import.literal()) |lit| {
+                pool.bytes(lit);
             } else {
                 pool.u8Byte('_');
-                pool.bytes(name);
+                pool.bytes(import.name);
             }
             pool.u8Byte(0);
         }
