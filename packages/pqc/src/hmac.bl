@@ -1,9 +1,12 @@
-//! Pure `#![no_std]`, zero-`unsafe` RFC 2104 HMAC over SHA-256 and SHA-384.
+//! Pure `#![no_std]`, zero-`unsafe` RFC 2104 HMAC and RFC 5869 HKDF over SHA-256 and SHA-384.
 //!
-//! Redacts itself in `Debug` and wipes all key pad buffers on `Drop`.
+//! Redacts key material in `Debug` and wipes all key pad and intermediate KDF buffers on exit /
+//! `Drop`.
+
+use core::fmt;
 
 use blaze_ed25519::sha512::{self, Sha384};
-use blaze_sha256::Sha256;
+use blaze_sha256::HmacSha256;
 
 use crate::ct::zeroize_bytes;
 
@@ -11,11 +14,34 @@ use crate::ct::zeroize_bytes;
 pub const SHA256_BLOCK_LEN: usize = 64;
 /// SHA-256 digest / HMAC-SHA256 tag length in bytes.
 pub const SHA256_TAG_LEN: usize = 32;
+/// Maximum RFC 5869 §2.3 HKDF-SHA256 output length in bytes (`255 * 32 = 8160`).
+pub const HKDF_SHA256_MAX_OUTPUT_LEN: usize = 255 * SHA256_TAG_LEN;
 
 /// SHA-384 block size in bytes.
 pub const SHA384_BLOCK_LEN: usize = 128;
 /// SHA-384 digest / HMAC-SHA384 tag length in bytes.
 pub const SHA384_TAG_LEN: usize = 48;
+/// Maximum RFC 5869 §2.3 HKDF-SHA384 output length in bytes (`255 * 48 = 12240`).
+pub const HKDF_SHA384_MAX_OUTPUT_LEN: usize = 255 * SHA384_TAG_LEN;
+
+/// Failure returned by RFC 5869 HKDF key expansion.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HkdfError {
+    /// Requested output length exceeded `255 * HashLen` bytes (RFC 5869 §2.3).
+    OutputTooLong { requested: usize, max: usize },
+}
+
+impl fmt::Display for HkdfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            HkdfError::OutputTooLong { requested, max } => {
+                write!(f, "blaze-pqc::hmac: requested {requested} bytes exceeds RFC 5869 maximum of {max} bytes")
+            }
+        }
+    }
+}
+
+impl core::error::Error for HkdfError {}
 
 #[derive(Clone)]
 struct Pads<const BLOCK: usize> {
@@ -56,36 +82,29 @@ impl<const BLOCK: usize> Pads<BLOCK> {
     }
 }
 
-/// Reusable HMAC key owning both pads so every clone can wipe them on drop.
+/// Reusable HMAC key owning precomputed inner/outer SHA-256 states that clear on drop.
 #[derive(Clone)]
 pub struct HmacSha256Key {
-    pads: Pads<SHA256_BLOCK_LEN>,
+    base: HmacSha256,
 }
 
 impl HmacSha256Key {
-    /// Derive the inner and outer key pads from `key` (RFC 2104 §2).
+    /// Derive the inner and outer key states from `key` (RFC 2104 §2).
     #[must_use]
     pub fn new(key: &[u8]) -> Self {
-        Self { pads: Pads::new(key, blaze_sha256::digest) }
+        Self { base: HmacSha256::new(key) }
     }
 
     /// Compute the HMAC tag over `first || middle[0] || ... || last`.
     #[must_use]
     pub fn sign_concat(&self, first: &[u8], middle: &[&[u8]], last: &[u8]) -> [u8; SHA256_TAG_LEN] {
-        let mut inner = Sha256::new();
-        inner.update(&self.pads.ipad);
-        inner.update(first);
+        let mut mac = self.base.clone();
+        mac.update(first);
         for &part in middle {
-            inner.update(part);
+            mac.update(part);
         }
-        inner.update(last);
-        let mut inner_tag = inner.finish();
-
-        let mut outer = Sha256::new();
-        outer.update(&self.pads.opad);
-        outer.update(&inner_tag);
-        zeroize_bytes(&mut inner_tag);
-        outer.finish()
+        mac.update(last);
+        mac.finish()
     }
 
     /// Compute the HMAC tag over `parts` concatenated.
@@ -176,10 +195,110 @@ pub fn hmac_sha384_parts(key: &[u8], parts: &[&[u8]]) -> [u8; SHA384_TAG_LEN] {
     HmacSha384Key::new(key).sign_parts(parts)
 }
 
+// ---------------------------------------------------------------------------
+// RFC 5869 HKDF over SHA-256 and SHA-384
+// ---------------------------------------------------------------------------
+
+fn hkdf_expand_blocks<const TAG: usize>(out: &mut [u8], mut step: impl FnMut(&[u8], u8) -> [u8; TAG]) {
+    debug_assert!(out.len() <= 255 * TAG);
+    let mut prev = [0u8; TAG];
+    for (counter, chunk) in (1u8..=255u8).zip(out.chunks_mut(TAG)) {
+        let prev_slice: &[u8] = if counter == 1 { &[] } else { &prev };
+        prev = step(prev_slice, counter);
+        if let Some(src) = prev.get(..chunk.len()) {
+            chunk.copy_from_slice(src);
+        }
+    }
+    zeroize_bytes(&mut prev);
+}
+
+/// RFC 5869 §2.2 `HKDF-Extract` using HMAC-SHA256.
+///
+/// An empty `salt` is treated as `SHA256_TAG_LEN` zero bytes per RFC 5869 §2.2. Callers own the
+/// returned PRK array and should wipe it with [`crate::zeroize_bytes`] when no longer needed.
+#[must_use]
+pub fn hkdf_sha256_extract(salt: &[u8], ikm: &[u8]) -> [u8; SHA256_TAG_LEN] {
+    let zero_salt = [0u8; SHA256_TAG_LEN];
+    let effective_salt = if salt.is_empty() { &zero_salt[..] } else { salt };
+    hmac_sha256_parts(effective_salt, &[ikm])
+}
+
+/// RFC 5869 §2.3 `HKDF-Expand` using HMAC-SHA256.
+///
+/// Rejects `out.len() > 255 * SHA256_TAG_LEN` with [`HkdfError::OutputTooLong`] without modifying
+/// `out`.
+pub fn hkdf_sha256_expand(prk: &[u8; SHA256_TAG_LEN], info: &[u8], out: &mut [u8]) -> Result<(), HkdfError> {
+    if out.len() > HKDF_SHA256_MAX_OUTPUT_LEN {
+        return Err(HkdfError::OutputTooLong { requested: out.len(), max: HKDF_SHA256_MAX_OUTPUT_LEN });
+    }
+    let key = HmacSha256Key::new(prk);
+    hkdf_expand_blocks(out, |prev, counter| key.sign_concat(prev, &[info], &[counter]));
+    Ok(())
+}
+
+/// One-shot RFC 5869 `HKDF-SHA256` deriving a compile-time-sized `[u8; N]` output.
+///
+/// Enforces `N <= 255 * SHA256_TAG_LEN` at compile time and wipes the intermediate PRK before
+/// returning.
+#[must_use]
+pub fn hkdf_sha256_array<const N: usize>(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; N] {
+    const { assert!(N <= HKDF_SHA256_MAX_OUTPUT_LEN) }
+    let mut prk = hkdf_sha256_extract(salt, ikm);
+    let key = HmacSha256Key::new(&prk);
+    zeroize_bytes(&mut prk);
+    let mut out = [0u8; N];
+    hkdf_expand_blocks(&mut out, |prev, counter| key.sign_concat(prev, &[info], &[counter]));
+    out
+}
+
+/// RFC 5869 §2.2 `HKDF-Extract` using HMAC-SHA384.
+///
+/// An empty `salt` is treated as `SHA384_TAG_LEN` zero bytes per RFC 5869 §2.2. Callers own the
+/// returned PRK array and should wipe it with [`crate::zeroize_bytes`] when no longer needed.
+#[must_use]
+pub fn hkdf_sha384_extract(salt: &[u8], ikm: &[u8]) -> [u8; SHA384_TAG_LEN] {
+    let zero_salt = [0u8; SHA384_TAG_LEN];
+    let effective_salt = if salt.is_empty() { &zero_salt[..] } else { salt };
+    hmac_sha384_parts(effective_salt, &[ikm])
+}
+
+/// RFC 5869 §2.3 `HKDF-Expand` using HMAC-SHA384.
+///
+/// Rejects `out.len() > 255 * SHA384_TAG_LEN` with [`HkdfError::OutputTooLong`] without modifying
+/// `out`.
+pub fn hkdf_sha384_expand(prk: &[u8; SHA384_TAG_LEN], info: &[u8], out: &mut [u8]) -> Result<(), HkdfError> {
+    if out.len() > HKDF_SHA384_MAX_OUTPUT_LEN {
+        return Err(HkdfError::OutputTooLong { requested: out.len(), max: HKDF_SHA384_MAX_OUTPUT_LEN });
+    }
+    let key = HmacSha384Key::new(prk);
+    hkdf_expand_blocks(out, |prev, counter| key.sign_concat(prev, &[info], &[counter]));
+    Ok(())
+}
+
+/// One-shot RFC 5869 `HKDF-SHA384` deriving a compile-time-sized `[u8; N]` output.
+///
+/// Enforces `N <= 255 * SHA384_TAG_LEN` at compile time and wipes the intermediate PRK before
+/// returning.
+#[must_use]
+pub fn hkdf_sha384_array<const N: usize>(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; N] {
+    const { assert!(N <= HKDF_SHA384_MAX_OUTPUT_LEN) }
+    let mut prk = hkdf_sha384_extract(salt, ikm);
+    let key = HmacSha384Key::new(&prk);
+    zeroize_bytes(&mut prk);
+    let mut out = [0u8; N];
+    hkdf_expand_blocks(&mut out, |prev, counter| key.sign_concat(prev, &[info], &[counter]));
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{HmacSha256Key, HmacSha384Key, SHA256_TAG_LEN, SHA384_TAG_LEN, hmac_sha256_parts, hmac_sha384_parts};
+    use super::{
+        HKDF_SHA256_MAX_OUTPUT_LEN, HKDF_SHA384_MAX_OUTPUT_LEN, HkdfError, HmacSha256Key, HmacSha384Key,
+        SHA256_TAG_LEN, SHA384_TAG_LEN, hkdf_sha256_array, hkdf_sha256_expand, hkdf_sha256_extract, hkdf_sha384_array,
+        hkdf_sha384_expand, hkdf_sha384_extract, hmac_sha256_parts, hmac_sha384_parts,
+    };
     use crate::decode_hex;
+    use crate::sha3::sha3_256;
 
     #[test]
     fn verification_rejects_extended_and_truncated_tags() {
@@ -204,6 +323,7 @@ mod tests {
         assert!(core::mem::needs_drop::<HmacSha256Key>());
         assert!(core::mem::needs_drop::<HmacSha384Key>());
         let key = HmacSha256Key::new(b"key");
+        assert_eq!(format!("{key:?}"), "HmacSha256Key([REDACTED])");
         let mut tag = key.sign_parts(&[b"message"]);
         assert!(key.verify_parts(&[b"mes", b"sage"], &tag));
         let [first, rest @ ..] = &mut tag;
@@ -212,6 +332,7 @@ mod tests {
         assert!(!key.verify_parts(&[b"message"], &tag));
 
         let key = HmacSha384Key::new(&[0xaa; 131]);
+        assert_eq!(format!("{key:?}"), "HmacSha384Key([REDACTED])");
         let mut tag = key.sign_parts(&[]);
         assert!(key.verify_parts(&[], &tag));
         let [.., last] = &mut tag;
@@ -262,5 +383,134 @@ mod tests {
                 b"4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd11f05033ac4c60c2ef6ab4030fe8296248df163f44952"
             )
         );
+    }
+
+    #[test]
+    fn rfc5869_hkdf_sha256_appendix_a_vectors() {
+        // RFC 5869 Appendix A.1: basic test case with SHA-256.
+        let ikm1 = [0x0bu8; 22];
+        let salt1 = decode_hex::<13>(b"000102030405060708090a0b0c");
+        let info1 = decode_hex::<10>(b"f0f1f2f3f4f5f6f7f8f9");
+        let prk1_exp = decode_hex::<32>(b"077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
+        let okm1_exp = decode_hex::<42>(
+            b"3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+        );
+
+        let prk1 = hkdf_sha256_extract(&salt1, &ikm1);
+        assert_eq!(prk1, prk1_exp);
+        let mut okm1 = [0u8; 42];
+        assert_eq!(hkdf_sha256_expand(&prk1, &info1, &mut okm1), Ok(()));
+        assert_eq!(okm1, okm1_exp);
+        assert_eq!(hkdf_sha256_array::<42>(&salt1, &ikm1, &info1), okm1_exp);
+
+        // RFC 5869 Appendix A.2: longer inputs/outputs with SHA-256.
+        let mut ikm2 = [0u8; 80];
+        let mut salt2 = [0u8; 80];
+        let mut info2 = [0u8; 80];
+        for i in 0..80usize {
+            let b = u8::try_from(i).unwrap_or(0);
+            ikm2[i] = b;
+            salt2[i] = b.wrapping_add(0x60);
+            info2[i] = b.wrapping_add(0xb0);
+        }
+        let prk2_exp = decode_hex::<32>(b"06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244");
+        let okm2_exp = decode_hex::<82>(
+            b"b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c\
+              59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71\
+              cc30c58179ec3e87c14c01d5c1f3434f1d87",
+        );
+
+        let prk2 = hkdf_sha256_extract(&salt2, &ikm2);
+        assert_eq!(prk2, prk2_exp);
+        let mut okm2 = [0u8; 82];
+        assert_eq!(hkdf_sha256_expand(&prk2, &info2, &mut okm2), Ok(()));
+        assert_eq!(okm2, okm2_exp);
+        assert_eq!(hkdf_sha256_array::<82>(&salt2, &ikm2, &info2), okm2_exp);
+
+        // RFC 5869 Appendix A.3: zero-length salt and info with SHA-256.
+        let prk3_exp = decode_hex::<32>(b"19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04");
+        let okm3_exp = decode_hex::<42>(
+            b"8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8",
+        );
+
+        let prk3 = hkdf_sha256_extract(b"", &ikm1);
+        assert_eq!(prk3, prk3_exp);
+        let mut okm3 = [0u8; 42];
+        assert_eq!(hkdf_sha256_expand(&prk3, b"", &mut okm3), Ok(()));
+        assert_eq!(okm3, okm3_exp);
+        assert_eq!(hkdf_sha256_array::<42>(b"", &ikm1, b""), okm3_exp);
+    }
+
+    #[test]
+    fn rfc5869_hkdf_sha384_kats_and_boundary_checks() {
+        let ikm = [0x0bu8; 22];
+        let salt = decode_hex::<13>(b"000102030405060708090a0b0c");
+        let info = decode_hex::<10>(b"f0f1f2f3f4f5f6f7f8f9");
+        let prk_exp = decode_hex::<48>(
+            b"704b39990779ce1dc548052c7dc39f303570dd13fb39f7acc564680bef80e8dec70ee9a7e1f3e293ef68eceb072a5ade",
+        );
+        let okm_exp = decode_hex::<64>(
+            b"9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f7\
+              48b6457763e4f0204fc5d95d1da3e62587b22eb8943d0fab6bb631a2fe9df1a6",
+        );
+
+        let prk = hkdf_sha384_extract(&salt, &ikm);
+        assert_eq!(prk, prk_exp);
+        let mut okm = [0u8; 64];
+        assert_eq!(hkdf_sha384_expand(&prk, &info, &mut okm), Ok(()));
+        assert_eq!(okm, okm_exp);
+        assert_eq!(hkdf_sha384_array::<64>(&salt, &ikm, &info), okm_exp);
+
+        // Empty salt & info with SHA-384.
+        let prk_empty_exp = decode_hex::<48>(
+            b"10e40cf072a4c5626e43dd22c1cf727d4bb140975c9ad0cbc8e45b40068f8f0ba57cdb598af9dfa6963a96899af047e5",
+        );
+        let okm_empty_exp = decode_hex::<42>(
+            b"c8c96e710f89b0d7990bca68bcdec8cf854062e54c73a7abc743fade9b242daacc1cea5670415b52849c",
+        );
+        let prk_empty = hkdf_sha384_extract(b"", &ikm);
+        assert_eq!(prk_empty, prk_empty_exp);
+        assert_eq!(hkdf_sha384_array::<42>(b"", &ikm, b""), okm_empty_exp);
+
+        // Zero-length output succeeds (RFC 5869 §2.3 N = 0).
+        let prk256 = hkdf_sha256_extract(&salt, &ikm);
+        assert_eq!(hkdf_sha256_expand(&prk256, &info, &mut []), Ok(()));
+        assert_eq!(hkdf_sha384_expand(&prk, &info, &mut []), Ok(()));
+        assert_eq!(hkdf_sha256_array::<0>(&salt, &ikm, &info), []);
+        assert_eq!(hkdf_sha384_array::<0>(&salt, &ikm, &info), []);
+
+        // Exact max length (255 * HashLen) produces verified block 0xff; max + 1 returns
+        // OutputTooLong and leaves sentinel bytes untouched.
+        let mut max256 = [0u8; HKDF_SHA256_MAX_OUTPUT_LEN];
+        assert_eq!(hkdf_sha256_expand(&prk256, b"max", &mut max256), Ok(()));
+        assert_eq!(
+            sha3_256(&max256),
+            decode_hex::<32>(b"e9e4df446525b9fc0ac453ee8982e2c1d5a8a1d3d11fe7b25cb385451c1a6595")
+        );
+        let mut over256 = [0xaau8; HKDF_SHA256_MAX_OUTPUT_LEN + 1];
+        assert_eq!(
+            hkdf_sha256_expand(&prk256, b"max", &mut over256),
+            Err(HkdfError::OutputTooLong {
+                requested: HKDF_SHA256_MAX_OUTPUT_LEN + 1,
+                max: HKDF_SHA256_MAX_OUTPUT_LEN,
+            })
+        );
+        assert!(over256.iter().all(|&b| b == 0xaa));
+
+        let mut max384 = [0u8; HKDF_SHA384_MAX_OUTPUT_LEN];
+        assert_eq!(hkdf_sha384_expand(&prk, b"max", &mut max384), Ok(()));
+        assert_eq!(
+            sha3_256(&max384),
+            decode_hex::<32>(b"8129d1c030c2afb72ca7bf91f888b805c2d3a6bf0836c1c96a613709ad040228")
+        );
+        let mut over384 = [0xaau8; HKDF_SHA384_MAX_OUTPUT_LEN + 1];
+        assert_eq!(
+            hkdf_sha384_expand(&prk, b"max", &mut over384),
+            Err(HkdfError::OutputTooLong {
+                requested: HKDF_SHA384_MAX_OUTPUT_LEN + 1,
+                max: HKDF_SHA384_MAX_OUTPUT_LEN,
+            })
+        );
+        assert!(over384.iter().all(|&b| b == 0xaa));
     }
 }
